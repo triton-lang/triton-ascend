@@ -2,6 +2,18 @@
 
 Triton-Ascend 版本提供了一个稳定的代码基础快照，封装成可以通过 PyPI 轻松安装的二进制包。此外，版本发布代表着开发团队可以向社区正式宣布新功能的可用性、已完成的改进以及可能影响用户的变化（例如破坏性变更）。
 
+## 发布兼容性矩阵
+
+以下是 Triton-Ascend 版本的发布兼容性矩阵：
+
+| Triton-Ascend 版本  | Manylinux 版本 | 硬件平台 | 硬件产品 |
+| --- | --- | --- | --- |
+| 3.6.0 | glibc 2.27+, x86-64, aarch64  | Ascend NPU | Atlas A2系列产品、Atlas A3系列产品、Ascend 950PR&950DT系列产品|
+| 3.2.2.post1 | glibc 2.27+, x86-64, aarch64  | Ascend NPU | Atlas A2系列产品、Atlas A3系列产品、Ascend 950PR&950DT系列产品|
+| 3.2.2 | glibc 2.27+, x86-64, aarch64  | Ascend NPU | Atlas A2系列产品、Atlas A3系列产品、Ascend 950PR&950DT系列产品|
+| 3.2.1 | glibc 2.27+, x86-64, aarch64  | Ascend NPU | Atlas A2系列产品、Atlas A3系列产品、Ascend 950PR&950DT系列产品|
+| 3.2.0 | glibc 2.27+, x86-64, aarch64  | Ascend NPU | Atlas A2系列产品、Atlas A3系列产品|
+
 ## 发布计划
 
 以下是 Triton-Ascend 的发布计划。请注意：补丁版本是可选的。
@@ -58,15 +70,16 @@ Triton-Ascend 遵循 [PEP 440](https://peps.python.org/pep-0440/) 版本规范�
 
 <a id="version-compatibility-matrix"></a>
 
-## 版本推荐配套
+## 版本配套说明
 
-| Triton-Ascend |  PyTorch | TorchNPU安装包     | CANN    | SHMEM  | LLVM commit hash | Python              | LLVM 补丁 |
-|---------------|---------|-----------------|---------|--------|------------------|---------------------|-----------|
-| `main`        | `2.10.0` | `2.10.0.post7`  | `9.2.0` | `v1.7.0` | `f6ded0b`        | `3.9~3.13`          | [llvm_patch_f6ded0b.patch](https://github.com/triton-lang/triton-ascend/blob/main/third_party/ascend/patch/llvm_patch_f6ded0b.patch) |
-| `3.6.0`       | `2.10.0` | `2.10.0.post7`  | `9.2.0` | `v1.7.0` | `f6ded0b`        | `3.10~3.13`             | - |
-| `3.2.2`       | `2.7.1` | `2.7.1.post8`   | `9.1.0` | -      | `b5cc222`        | `3.9`(x86), `3.10-3.13` | -         |
-| `3.2.1`       | `2.7.1` | `2.7.1.post8`   | `9.0.0` | -      | `b5cc222`        | `3.9`(x86), `3.10-3.13` | -         |
-| `3.2.0`       | `2.6.0` | `2.6.0`         | `8.5.0` | -      | `b5cc222`        | `3.9-3.11`       | -         |
+| Triton-Ascend | Triton  | PyTorch  | TorchNPU安装包 | CANN    | LLVM commit hash | Python              | LLVM 补丁 |
+|---------------|---------|----------|----------|---------|------------------|---------------------|-----------|
+| `main`        | `3.6.0` | `2.10.0` | `2.10.0.post7` | `9.2.0` | `f6ded0b`        | `3.9~3.13`          | [llvm_patch_f6ded0b.patch](https://github.com/triton-lang/triton-ascend/blob/main/third_party/ascend/patch/llvm_patch_f6ded0b.patch) |
+| `3.6.0`       | `3.6.0` | `2.10.0` | `2.10.0.post7` | `9.2.0` | `f6ded0b`        | `3.10~3.13`          | - |
+| `3.2.2.post1`       | `3.2.0` | `2.7.1`  | `2.7.1.post11` | `9.1.0` | `b5cc222`        | `3.9`(x86), `3.10-3.13` | -         |
+| `3.2.2`       | `3.2.0` | `2.7.1`  | `2.7.1.post8` | `9.1.0` | `b5cc222`        | `3.9`(x86), `3.10-3.13` | -         |
+| `3.2.1`       | `3.2.0` | `2.7.1`  | `2.7.1.post8` | `9.0.0` | `b5cc222`        | `3.9`(x86), `3.10-3.13` | -         |
+| `3.2.0`       | `3.2.0` | `2.6.0`  | `2.6.0` | `8.5.0` | `b5cc222`        | `3.9-3.11`          | -         |
 
 ## 版本兼容性说明
 
@@ -82,20 +95,21 @@ Triton-Ascend 遵循 [PEP 440](https://peps.python.org/pep-0440/) 版本规范�
     </tr>
     <tr>
       <td>2.6.0</td>
-      <td>2.7.1</td>
-      <td>2.8.0</td>
-      <td>2.9.0</td>
-      <td>2.10.0</td>
+      <td>2.7.1.post8</td>
+      <td>2.7.1.post11</td>
+      <td>2.9.0.post6</td>
+      <td>2.9.0.post9</td>
+      <td>2.10.0.post4</td>
+      <td>2.10.0.post7</td>
       <td>2.13.0</td>
     </tr>
   </thead>
   <tbody>
-    <tr><td>3.2.0</td><td>2.6.0</td><td>/</td><td>/</td><td>/</td><td>/</td><td>/</td></tr>
-    <tr><td>3.2.1</td><td>/</td><td>2.7.1</td><td>2.8.0</td><td>2.9.1</td><td>2.10.0</td><td>/</td></tr>
-    <tr><td>3.2.2</td><td>/</td><td>2.7.1.post8</td><td>/</td><td>2.9.0.post6</td><td>2.10.0.post4</td><td>/</td></tr>
-    <tr><td>3.2.2.post2</td><td>/</td><td>2.7.1.post11</td><td>/</td><td>2.9.0.post9</td><td>2.10.0.post7</td><td>/</td></tr>
-    <tr><td>3.6.0</td><td>/</td><td>/</td><td>/</td><td>/</td><td>2.10.0.post7</td><td>2.13.0</td></tr>
-    <tr><td>3.6.0.post2</td><td>/</td><td>/</td><td>/</td><td>/</td><td>2.10.0.post7</td><td>2.13.0</td></tr>
+    <tr><td>3.2.0</td><td>Y</td><td>/</td><td>/</td><td>/</td><td>/</td><td>/</td><td>/</td><td>/</td></tr>
+    <tr><td>3.2.1</td><td>Y</td><td>Y</td><td>Y</td><td>Y</td><td>/</td><td>/</td><td>/</td><td>/</td></tr>
+    <tr><td>3.2.2</td><td>Y</td><td>Y</td><td>Y</td><td>Y</td><td>/</td><td>/</td><td>/</td><td>/</td></tr>
+    <tr><td>3.2.2.post1</td><td>Y</td><td>Y</td><td>Y</td><td>Y</td><td>Y</td><td>Y</td><td>Y</td><td>/</td></tr>
+    <tr><td>3.6.0</td><td>Y</td><td>Y</td><td>Y</td><td>Y</td><td>Y</td><td>Y</td><td>Y</td><td>Y</td></tr>
   </tbody>
 </table>
 
@@ -104,18 +118,10 @@ Triton-Ascend 遵循 [PEP 440](https://peps.python.org/pep-0440/) 版本规范�
 <table class="table">
   <thead>
     <tr>
-      <th rowspan="3">Triton-Ascend</th>
-      <th colspan="8" style="text-align:left">CANN版本</th>
+      <th rowspan="2">Triton-Ascend</th>
+      <th colspan="4" style="text-align:left">CANN版本</th>
     </tr>
     <tr>
-      <th colspan="4" style="text-align:left">Atlas A2系列产品、Atlas A3系列产品</th>
-      <th colspan="4" style="text-align:left">Ascend 950PR&950DT系列产品</th>
-    </tr>
-    <tr>
-      <td>8.5.0</td>
-      <td>9.0.0</td>
-      <td>9.1.0</td>
-      <td>9.2.0</td>
       <td>8.5.0</td>
       <td>9.0.0</td>
       <td>9.1.0</td>
@@ -123,11 +129,12 @@ Triton-Ascend 遵循 [PEP 440](https://peps.python.org/pep-0440/) 版本规范�
     </tr>
   </thead>
   <tbody>
-    <tr><td>3.2.0</td><td>Y</td><td>/</td><td>/</td><td>/</td><td>/</td><td>/</td><td>/</td><td>/</td></tr>
-    <tr><td>3.2.1</td><td>/</td><td>Y</td><td>/</td><td>/</td><td>/</td><td>Y</td><td>/</td><td>/</td></tr>
-    <tr><td>3.2.2</td><td>/</td><td>Y</td><td>Y</td><td>/</td><td>/</td><td>Y</td><td>Y</td><td>/</td></tr>
-    <tr><td>3.2.2.post2</td><td>Y</td><td>Y</td><td>Y</td><td>Y</td><td>/</td><td>/</td><td>Y</td><td>Y</td></tr>
-    <tr><td>3.6.0</td><td>Y</td><td>Y</td><td>Y</td><td>Y</td><td>/</td><td>/</td><td>Y</td><td>Y</td></tr>
-    <tr><td>3.6.0.post2</td><td>Y</td><td>Y</td><td>Y</td><td>Y</td><td>/</td><td>/</td><td>Y</td><td>Y</td></tr>
+    <tr><td>3.2.0</td><td>Y</td><td>/</td><td>/</td><td>/</td></tr>
+    <tr><td>3.2.1</td><td>Y</td><td>Y</td><td>/</td><td>/</td></tr>
+    <tr><td>3.2.2</td><td>Y</td><td>Y</td><td>Y</td><td>/</td></tr>
+    <tr><td>3.2.2.post1</td><td>Y</td><td>Y</td><td>Y</td><td>Y</td></tr>
+    <tr><td>3.6.0</td><td>Y</td><td>Y</td><td>Y</td><td>Y</td></tr>
   </tbody>
 </table>
+
+注：**Ascend 950PR&950DT products**硬件产品不支持CANN 8.5.0版本。

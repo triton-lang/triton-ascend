@@ -241,7 +241,5 @@
   "CUPTI",
   "shmem",
   "SHMEM",
-  "msdebug",
-  "LLDB",
-  "msDebug"
+  "msdebug"
 ]

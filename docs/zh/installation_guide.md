@@ -51,7 +51,7 @@ pip install ninja cmake wheel pybind11 # build-time dependencies
 git clone https://github.com/triton-lang/triton-ascend.git
 cd triton-ascend
 git checkout main
-pip install -e .
+pip install -e . --extra-index-url=https://repo.huaweicloud.com/repository/pypi/simple
 ```
 
 ### 自定义LLVM构建（可选）

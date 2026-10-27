@@ -2547,11 +2547,15 @@ class AutoTilingTuner(Autotuner):
             max_workers = min(psutil.cpu_count(logical=False) * 3 // 4, len(kernels_call))
             future_kernels = []
             failed_submission = None
+            submitted = None
             try:
                 with (
                         ThreadPoolExecutor(max_workers=max_workers) as executor,
                         triton.AsyncCompileMode(executor) as mode,
                 ):
+                    # AsyncCompileMode replaces its containers on exit. Keep the originals
+                    # until the executor has joined, including submissions that failed late.
+                    submitted = mode.raw_futures, mode.future_kernels
                     for config, fn in kernels_call.items():
                         self._record_user_config(config, "compiling", "Compilation did not complete.")
                         try:
@@ -2586,15 +2590,15 @@ class AutoTilingTuner(Autotuner):
                         # it cannot identify a failure in this pending config.
                         self._record_user_config(pending, "not_evaluated", "Parallel compilation interrupted:", exc=e)
             finally:
-                mode_obj = locals().get("mode") if "mode" in locals() else None
-                if mode_obj is not None:
-                    for raw in mode_obj.raw_futures:
+                if submitted is not None:
+                    raw_futures, kernels_by_key = submitted
+                    for raw in raw_futures:
                         e2 = getattr(raw, "_exception", None)
                         if e2 is not None:
                             e2.__traceback__ = None
                             e2.__context__ = None
                             e2.__cause__ = None
-                    for fk in mode_obj.future_kernels.values():
+                    for fk in kernels_by_key.values():
                         raw = getattr(fk, "future", None)
                         if raw is not None:
                             e2 = getattr(raw, "_exception", None)
@@ -2602,8 +2606,8 @@ class AutoTilingTuner(Autotuner):
                                 e2.__traceback__ = None
                                 e2.__context__ = None
                                 e2.__cause__ = None
-                    mode_obj.raw_futures.clear()
-                    mode_obj.future_kernels.clear()
+                    raw_futures.clear()
+                    kernels_by_key.clear()
         else:
             for config, fn in kernels_call.items():
                 self._record_user_config(config, "compiling", "Compilation or initial execution did not complete.")

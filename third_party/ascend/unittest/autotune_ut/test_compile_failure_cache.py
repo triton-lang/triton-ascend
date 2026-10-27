@@ -278,3 +278,26 @@ def test_batch_bench_raises_when_all_configs_are_cached_failures():
         tuner._batch_bench(configs=[bad])
 
     assert kernel_calls[bad] == 0
+
+
+def test_parallel_bench_releases_failed_future_traceback():
+    from triton.runtime._async_compile import active_mode
+
+    tuner, _ = _make_batch_bench_tuner()
+    tuner.compile_parallel = True
+    error = OutOfResources(2, 1, "UB")
+
+    def reject():
+        raise error
+
+    def submit(warmup):
+        return active_mode.get().submit("bad", reject, lambda _: None)
+
+    tuner._make_kernel_call = lambda *args, **kwargs: submit
+    bad = Config({"ID": "bad"})
+    with pytest.raises(RuntimeError, match="No valid triton configs"):
+        tuner._batch_bench(configs=[bad])
+
+    assert tuner._compile_failed_configs == [bad]
+    assert error.__traceback__ is None
+    assert active_mode.get() is None

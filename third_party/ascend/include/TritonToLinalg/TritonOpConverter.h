@@ -24,9 +24,8 @@
 #ifndef TRITON_ADAPTER_TRITONOPCONVERTER_H
 #define TRITON_ADAPTER_TRITONOPCONVERTER_H
 
+#include "TritonToLinalg/MemoryPointer.h"
 #include "TritonToLinalg/TritonToLinalgPass.h"
-#include "ascend/include/Dialect/TritonAscend/IR/TritonAscendDialect.h"
-#include "ascend/include/TritonToLinalg/BlockPtrAnalysis.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
@@ -632,11 +631,18 @@ public:
 //   %base = hivm.pointer_cast %selected_addr : i64 to memref<?xf32>
 class PointerSelectConverter : public OpConversionPattern<arith::SelectOp> {
 public:
-  using OpConversionPattern<arith::SelectOp>::OpConversionPattern;
+  PointerSelectConverter(const TypeConverter &converter, MLIRContext *context,
+                         const MemoryPointerInfos &infos,
+                         PatternBenefit benefit = PatternBenefit(1))
+      : OpConversionPattern<arith::SelectOp>(converter, context, benefit),
+        pointerInfos(infos) {}
 
   LogicalResult
   matchAndRewrite(arith::SelectOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override;
+
+private:
+  const MemoryPointerInfos &pointerInfos;
 };
 
 // Convert the yields of an IfConverter-created scf.if to its carrier result
@@ -645,50 +651,25 @@ public:
 // their owning conversions.
 class YieldConverter : public OpConversionPattern<scf::YieldOp> {
 public:
-  using OpConversionPattern<scf::YieldOp>::OpConversionPattern;
+  YieldConverter(MLIRContext *context, const MemoryPointerInfos &infos,
+                 PatternBenefit benefit = PatternBenefit(1))
+      : OpConversionPattern<scf::YieldOp>(context, benefit),
+        pointerInfos(infos) {}
 
   LogicalResult
   matchAndRewrite(scf::YieldOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override;
+
+private:
+  const MemoryPointerInfos &pointerInfos;
 };
 
-template <typename LoopOpTy,
-          typename = std::enable_if_t<std::is_same_v<LoopOpTy, scf::ForOp> ||
-                                      std::is_same_v<LoopOpTy, scf::WhileOp>>>
-class LoopConverter : public OpConversionPattern<LoopOpTy> {
-public:
-  using OpConversionPattern<LoopOpTy>::OpConversionPattern;
-
-  LogicalResult
-  matchAndRewrite(LoopOpTy op,
-                  typename OpConversionPattern<LoopOpTy>::OpAdaptor adaptor,
-                  ConversionPatternRewriter &rewriter) const override {
-    // CFO-expanded descriptor loops already carry pointer-free policy values
-    // and remain structurally unchanged. This legacy BlockData rewrite is only
-    // valid for explicitly marked legacy loops.
-    if (!op->hasAttr("UnhandledLoopOp"))
-      return failure();
-    llvm::SmallDenseMap<Value, BlockData> known;
-
-    rewriter.modifyOpInPlace(op, [&]() { op->removeAttr("UnhandledLoopOp"); });
-    return BlockDataParser::rewriteLoopOp(op, rewriter, known, {});
-  }
-};
-
-class AdvanceConverter : public OpConversionPattern<triton::AdvanceOp> {
-public:
-  using OpConversionPattern<triton::AdvanceOp>::OpConversionPattern;
-  LogicalResult
-  matchAndRewrite(triton::AdvanceOp op, OpAdaptor adaptor,
-                  ConversionPatternRewriter &rewriter) const override;
-};
-
+// Compatibility entry for consumers that still lower pointer producers first.
+// The main TritonToLinalg pass materializes views at memory operations instead.
 class MakeTensorPtrConverter
     : public OpConversionPattern<triton::MakeTensorPtrOp> {
 public:
   using OpConversionPattern<triton::MakeTensorPtrOp>::OpConversionPattern;
-  explicit MakeTensorPtrConverter(MLIRContext *context)
-      : OpConversionPattern<triton::MakeTensorPtrOp>(context) {}
 
   LogicalResult
   matchAndRewrite(triton::MakeTensorPtrOp op, OpAdaptor adaptor,
@@ -706,11 +687,17 @@ public:
 
 class BitcastConverter : public OpConversionPattern<triton::BitcastOp> {
 public:
-  using OpConversionPattern<triton::BitcastOp>::OpConversionPattern;
+  BitcastConverter(MLIRContext *context, const MemoryPointerInfos &infos,
+                   PatternBenefit benefit = PatternBenefit(1))
+      : OpConversionPattern<triton::BitcastOp>(context, benefit),
+        pointerInfos(infos) {}
 
   LogicalResult
   matchAndRewrite(triton::BitcastOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override;
+
+private:
+  const MemoryPointerInfos &pointerInfos;
 };
 
 class TritonMulhiuiConverter : public OpConversionPattern<triton::MulhiUIOp> {
@@ -765,32 +752,6 @@ struct MatmulConverter : public OpConversionPattern<triton::DotOp> {
                   ConversionPatternRewriter &rewriter) const override;
 };
 
-struct DotConverter : public OpConversionPattern<triton::ascend::DotOp> {
-  using OpConversionPattern<triton::ascend::DotOp>::OpConversionPattern;
-
-  LogicalResult
-  matchAndRewrite(triton::ascend::DotOp op, OpAdaptor adaptor,
-                  ConversionPatternRewriter &rewriter) const override;
-};
-
-struct FlipOpConverter : public OpConversionPattern<triton::ascend::FlipOp> {
-  using OpConversionPattern<triton::ascend::FlipOp>::OpConversionPattern;
-
-  LogicalResult
-  matchAndRewrite(triton::ascend::FlipOp op, OpAdaptor adaptor,
-                  ConversionPatternRewriter &rewriter) const override;
-
-  static constexpr StringRef baseFuncName = "triton_flip";
-};
-
-struct SortOpConverter : public OpConversionPattern<triton::ascend::SortOp> {
-  using OpConversionPattern<triton::ascend::SortOp>::OpConversionPattern;
-
-  LogicalResult
-  matchAndRewrite(triton::ascend::SortOp op, OpAdaptor adaptor,
-                  ConversionPatternRewriter &rewriter) const override;
-};
-
 struct DotScaledConverter : public OpConversionPattern<triton::DotScaledOp> {
   using OpConversionPattern<triton::DotScaledOp>::OpConversionPattern;
 
@@ -801,10 +762,22 @@ struct DotScaledConverter : public OpConversionPattern<triton::DotScaledOp> {
 
 class PtrToIntConverter : public OpConversionPattern<triton::PtrToIntOp> {
 public:
-  using OpConversionPattern<triton::PtrToIntOp>::OpConversionPattern;
+  // The context-only entry consumes a previously converted descriptor.
+  explicit PtrToIntConverter(MLIRContext *context,
+                             PatternBenefit benefit = PatternBenefit(1))
+      : OpConversionPattern<triton::PtrToIntOp>(context, benefit) {}
+
+  PtrToIntConverter(MLIRContext *context, const MemoryPointerInfos &infos,
+                    PatternBenefit benefit = PatternBenefit(1))
+      : OpConversionPattern<triton::PtrToIntOp>(context, benefit),
+        pointerInfos(&infos) {}
+
   LogicalResult
   matchAndRewrite(triton::PtrToIntOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override;
+
+private:
+  const MemoryPointerInfos *pointerInfos = nullptr;
 };
 
 class IntToPtrConverter : public OpConversionPattern<triton::IntToPtrOp> {

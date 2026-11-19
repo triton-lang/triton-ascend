@@ -2629,577 +2629,841 @@
                 "8": 5750
             }
         },
-        "superblock_structural_completion": {
-            "entries": [
-                {
-                    "family": "scalar_control",
-                    "source_programs": 112,
-                    "route": "all_simd",
-                    "factor": 1,
-                    "elapsed_system_cycles": 10800,
-                    "auto_elapsed_system_cycles": 11500
-                },
-                {
-                    "family": "scalar_control",
-                    "source_programs": 112,
-                    "route": "all_simt_only",
-                    "factor": 1,
-                    "elapsed_system_cycles": 10800,
-                    "auto_elapsed_system_cycles": 11500
-                },
-                {
-                    "family": "scalar_control",
-                    "source_programs": 112,
-                    "route": "all_simt_only",
-                    "factor": 2,
-                    "elapsed_system_cycles": 10224.665,
-                    "auto_elapsed_system_cycles": 11500
-                },
-                {
-                    "family": "scalar_control",
-                    "source_programs": 112,
-                    "route": "all_simt_only",
-                    "factor": 4,
-                    "elapsed_system_cycles": 10996.402,
-                    "auto_elapsed_system_cycles": 11500
-                },
-                {
-                    "family": "scalar_control",
-                    "source_programs": 112,
-                    "route": "all_simt_only",
-                    "factor": 8,
-                    "elapsed_system_cycles": 10445.589,
-                    "auto_elapsed_system_cycles": 11500
-                },
-                {
-                    "family": "scalar_control",
-                    "source_programs": 224,
-                    "route": "all_simd",
-                    "factor": 1,
-                    "elapsed_system_cycles": 11021.592
-                },
-                {
-                    "family": "scalar_control",
-                    "source_programs": 224,
-                    "route": "all_simt_only",
-                    "factor": 1,
-                    "elapsed_system_cycles": 9800,
-                    "auto_elapsed_system_cycles": 11450
-                },
-                {
-                    "family": "scalar_control",
-                    "source_programs": 224,
-                    "route": "all_simt_only",
-                    "factor": 2,
-                    "elapsed_system_cycles": 10300,
-                    "auto_elapsed_system_cycles": 11450
-                },
-                {
-                    "family": "scalar_control",
-                    "source_programs": 224,
-                    "route": "all_simt_only",
-                    "factor": 4,
-                    "elapsed_system_cycles": 10719.377,
-                    "auto_elapsed_system_cycles": 11450
-                },
-                {
-                    "family": "scalar_control",
-                    "source_programs": 224,
-                    "route": "all_simt_only",
-                    "factor": 8,
-                    "elapsed_system_cycles": 10700,
-                    "auto_elapsed_system_cycles": 11450
-                },
-                {
-                    "family": "scalar_control",
-                    "source_programs": 448,
-                    "route": "all_simd",
-                    "factor": 1,
-                    "elapsed_system_cycles": 10567.59,
-                    "auto_elapsed_system_cycles": 11500
-                },
-                {
-                    "family": "scalar_control",
-                    "source_programs": 448,
-                    "route": "all_simt_only",
-                    "factor": 1,
-                    "elapsed_system_cycles": 10492.964,
-                    "auto_elapsed_system_cycles": 14000
-                },
-                {
-                    "family": "scalar_control",
-                    "source_programs": 448,
-                    "route": "all_simt_only",
-                    "factor": 2,
-                    "elapsed_system_cycles": 10700,
-                    "auto_elapsed_system_cycles": 14000
-                },
-                {
-                    "family": "scalar_control",
-                    "source_programs": 448,
-                    "route": "all_simt_only",
-                    "factor": 4,
-                    "elapsed_system_cycles": 10800,
-                    "auto_elapsed_system_cycles": 14000
-                },
-                {
-                    "family": "scalar_control",
-                    "source_programs": 448,
-                    "route": "all_simt_only",
-                    "factor": 8,
-                    "elapsed_system_cycles": 10323.696,
-                    "auto_elapsed_system_cycles": 14000
-                },
-                {
-                    "family": "pointwise_view",
-                    "source_programs": 112,
-                    "route": "all_simd",
-                    "factor": 1,
-                    "elapsed_system_cycles": 825575.624
-                },
-                {
-                    "family": "pointwise_view",
-                    "source_programs": 112,
-                    "route": "all_simt_only",
-                    "factor": 1,
-                    "elapsed_system_cycles": 29681.835
-                },
-                {
-                    "family": "pointwise_view",
-                    "source_programs": 112,
-                    "route": "all_simt_only",
-                    "factor": 2,
-                    "elapsed_system_cycles": 17875.011,
-                    "auto_elapsed_system_cycles": 17800
-                },
-                {
-                    "family": "pointwise_view",
-                    "source_programs": 112,
-                    "route": "all_simt_only",
-                    "factor": 4,
-                    "elapsed_system_cycles": 18196.718,
-                    "auto_elapsed_system_cycles": 18100
-                },
-                {
-                    "family": "pointwise_view",
-                    "source_programs": 112,
-                    "route": "all_simt_only",
-                    "factor": 8,
-                    "elapsed_system_cycles": 18247.272,
-                    "auto_elapsed_system_cycles": 18100
-                },
-                {
-                    "family": "pointwise_view",
-                    "source_programs": 224,
-                    "route": "all_simd",
-                    "factor": 1,
-                    "elapsed_system_cycles": 842895.951
-                },
-                {
-                    "family": "pointwise_view",
-                    "source_programs": 224,
-                    "route": "all_simt_only",
-                    "factor": 1,
-                    "elapsed_system_cycles": 29844.323
-                },
-                {
-                    "family": "pointwise_view",
-                    "source_programs": 224,
-                    "route": "all_simt_only",
-                    "factor": 2,
-                    "elapsed_system_cycles": 18250.051,
-                    "auto_elapsed_system_cycles": 12200
-                },
-                {
-                    "family": "pointwise_view",
-                    "source_programs": 224,
-                    "route": "all_simt_only",
-                    "factor": 4,
-                    "elapsed_system_cycles": 12124.882,
-                    "auto_elapsed_system_cycles": 12100
-                },
-                {
-                    "family": "pointwise_view",
-                    "source_programs": 224,
-                    "route": "all_simt_only",
-                    "factor": 8,
-                    "elapsed_system_cycles": 12269.924,
-                    "auto_elapsed_system_cycles": 12200
-                },
-                {
-                    "family": "pointwise_view",
-                    "source_programs": 448,
-                    "route": "all_simd",
-                    "factor": 1,
-                    "elapsed_system_cycles": 832752.364
-                },
-                {
-                    "family": "pointwise_view",
-                    "source_programs": 448,
-                    "route": "all_simt_only",
-                    "factor": 1,
-                    "elapsed_system_cycles": 26229.239
-                },
-                {
-                    "family": "pointwise_view",
-                    "source_programs": 448,
-                    "route": "all_simt_only",
-                    "factor": 2,
-                    "elapsed_system_cycles": 14813.5,
-                    "auto_elapsed_system_cycles": 15000
-                },
-                {
-                    "family": "pointwise_view",
-                    "source_programs": 448,
-                    "route": "all_simt_only",
-                    "factor": 4,
-                    "elapsed_system_cycles": 9568.076,
-                    "auto_elapsed_system_cycles": 10000
-                },
-                {
-                    "family": "pointwise_view",
-                    "source_programs": 448,
-                    "route": "all_simt_only",
-                    "factor": 8,
-                    "elapsed_system_cycles": 9600,
-                    "auto_elapsed_system_cycles": 10000
-                },
-                {
-                    "family": "rowwise_reduction",
-                    "source_programs": 112,
-                    "route": "all_simd",
-                    "factor": 1,
-                    "elapsed_system_cycles": 10649.268
-                },
-                {
-                    "family": "rowwise_reduction",
-                    "source_programs": 112,
-                    "route": "all_simt_only",
-                    "factor": 1,
-                    "elapsed_system_cycles": 21104.687
-                },
-                {
-                    "family": "rowwise_reduction",
-                    "source_programs": 112,
-                    "route": "all_simt_only",
-                    "factor": 2,
-                    "elapsed_system_cycles": 12767.884
-                },
-                {
-                    "family": "rowwise_reduction",
-                    "source_programs": 112,
-                    "route": "all_simt_only",
-                    "factor": 4,
-                    "elapsed_system_cycles": 13137.256
-                },
-                {
-                    "family": "rowwise_reduction",
-                    "source_programs": 112,
-                    "route": "all_simt_only",
-                    "factor": 8,
-                    "elapsed_system_cycles": 12755.859
-                },
-                {
-                    "family": "rowwise_reduction",
-                    "source_programs": 448,
-                    "route": "all_simd",
-                    "factor": 1,
-                    "elapsed_system_cycles": 24183.698
-                },
-                {
-                    "family": "rowwise_reduction",
-                    "source_programs": 448,
-                    "route": "all_simt_only",
-                    "factor": 1,
-                    "elapsed_system_cycles": 12671.79,
-                    "auto_elapsed_system_cycles": 12600
-                },
-                {
-                    "family": "rowwise_reduction",
-                    "source_programs": 448,
-                    "route": "all_simt_only",
-                    "factor": 2,
-                    "elapsed_system_cycles": 9450.167,
-                    "auto_elapsed_system_cycles": 10000
-                },
-                {
-                    "family": "rowwise_reduction",
-                    "source_programs": 448,
-                    "route": "all_simt_only",
-                    "factor": 4,
-                    "elapsed_system_cycles": 9541.413,
-                    "auto_elapsed_system_cycles": 10200
-                },
-                {
-                    "family": "rowwise_reduction",
-                    "source_programs": 448,
-                    "route": "all_simt_only",
-                    "factor": 8,
-                    "elapsed_system_cycles": 10300,
-                    "auto_elapsed_system_cycles": 10200
-                },
-                {
-                    "family": "prefix_scan",
-                    "source_programs": 224,
-                    "route": "all_simd",
-                    "factor": 1,
-                    "elapsed_system_cycles": 9800,
-                    "auto_elapsed_system_cycles": 10500
-                },
-                {
-                    "family": "prefix_scan",
-                    "source_programs": 224,
-                    "route": "all_simt_only",
-                    "factor": 1,
-                    "elapsed_system_cycles": 9425.745,
-                    "auto_elapsed_system_cycles": 10000
-                },
-                {
-                    "family": "prefix_scan",
-                    "source_programs": 224,
-                    "route": "all_simt_only",
-                    "factor": 2,
-                    "elapsed_system_cycles": 9151.88,
-                    "auto_elapsed_system_cycles": 10000
-                },
-                {
-                    "family": "prefix_scan",
-                    "source_programs": 224,
-                    "route": "all_simt_only",
-                    "factor": 4,
-                    "elapsed_system_cycles": 9027.895,
-                    "auto_elapsed_system_cycles": 10000
-                },
-                {
-                    "family": "prefix_scan",
-                    "source_programs": 224,
-                    "route": "all_simt_only",
-                    "factor": 8,
-                    "elapsed_system_cycles": 9498.565,
-                    "auto_elapsed_system_cycles": 10000
-                },
-                {
-                    "family": "hidden_cost",
-                    "source_programs": 112,
-                    "route": "all_simd",
-                    "factor": 1,
-                    "elapsed_system_cycles": 12455.197
-                },
-                {
-                    "family": "hidden_cost",
-                    "source_programs": 112,
-                    "route": "all_simt_only",
-                    "factor": 1,
-                    "elapsed_system_cycles": 15201.991
-                },
-                {
-                    "family": "hidden_cost",
-                    "source_programs": 112,
-                    "route": "all_simt_only",
-                    "factor": 2,
-                    "elapsed_system_cycles": 9780.706,
-                    "auto_elapsed_system_cycles": 11000
-                },
-                {
-                    "family": "hidden_cost",
-                    "source_programs": 112,
-                    "route": "all_simt_only",
-                    "factor": 4,
-                    "elapsed_system_cycles": 9683.933
-                },
-                {
-                    "family": "hidden_cost",
-                    "source_programs": 112,
-                    "route": "all_simt_only",
-                    "factor": 8,
-                    "elapsed_system_cycles": 9648.748
-                },
-                {
-                    "family": "hidden_cost",
-                    "source_programs": 224,
-                    "route": "all_simd",
-                    "factor": 1,
-                    "elapsed_system_cycles": 20683.761
-                },
-                {
-                    "family": "hidden_cost",
-                    "source_programs": 224,
-                    "route": "all_simt_only",
-                    "factor": 1,
-                    "elapsed_system_cycles": 24011.818
-                },
-                {
-                    "family": "hidden_cost",
-                    "source_programs": 224,
-                    "route": "all_simt_only",
-                    "factor": 2,
-                    "elapsed_system_cycles": 13723.426
-                },
-                {
-                    "family": "hidden_cost",
-                    "source_programs": 224,
-                    "route": "all_simt_only",
-                    "factor": 4,
-                    "elapsed_system_cycles": 10179.5,
-                    "auto_elapsed_system_cycles": 10800
-                },
-                {
-                    "family": "hidden_cost",
-                    "source_programs": 224,
-                    "route": "all_simt_only",
-                    "factor": 8,
-                    "elapsed_system_cycles": 10284.163
-                },
-                {
-                    "family": "hidden_cost",
-                    "source_programs": 448,
-                    "route": "all_simd",
-                    "factor": 1,
-                    "elapsed_system_cycles": 40558.1
-                },
-                {
-                    "family": "hidden_cost",
-                    "source_programs": 448,
-                    "route": "all_simt_only",
-                    "factor": 1,
-                    "elapsed_system_cycles": 25205.529
-                },
-                {
-                    "family": "hidden_cost",
-                    "source_programs": 448,
-                    "route": "all_simt_only",
-                    "factor": 2,
-                    "elapsed_system_cycles": 13499.965
-                },
-                {
-                    "family": "hidden_cost",
-                    "source_programs": 448,
-                    "route": "all_simt_only",
-                    "factor": 4,
-                    "elapsed_system_cycles": 9806.328
-                },
-                {
-                    "family": "hidden_cost",
-                    "source_programs": 448,
-                    "route": "all_simt_only",
-                    "factor": 8,
-                    "elapsed_system_cycles": 9911.946
-                },
-                {
-                    "elapsed_system_cycles": 204124.766,
-                    "factor": 1,
-                    "family": "indirect_memory",
-                    "route": "all_simd",
-                    "source_programs": 112
-                },
-                {
-                    "elapsed_system_cycles": 14465.527,
-                    "factor": 1,
-                    "family": "indirect_memory",
-                    "route": "all_simt_only",
-                    "source_programs": 112
-                },
-                {
-                    "elapsed_system_cycles": 10350.462,
-                    "factor": 2,
-                    "family": "indirect_memory",
-                    "route": "all_simt_only",
-                    "source_programs": 112,
-                    "auto_elapsed_system_cycles": 11200
-                },
-                {
-                    "elapsed_system_cycles": 9300,
-                    "factor": 4,
-                    "family": "indirect_memory",
-                    "route": "all_simt_only",
-                    "source_programs": 112
-                },
-                {
-                    "elapsed_system_cycles": 9800,
-                    "factor": 8,
-                    "family": "indirect_memory",
-                    "route": "all_simt_only",
-                    "source_programs": 112
-                },
-                {
-                    "elapsed_system_cycles": 204582.444,
-                    "factor": 1,
-                    "family": "indirect_memory",
-                    "route": "all_simd",
-                    "source_programs": 224
-                },
-                {
-                    "elapsed_system_cycles": 14559.703,
-                    "factor": 1,
-                    "family": "indirect_memory",
-                    "route": "all_simt_only",
-                    "source_programs": 224
-                },
-                {
-                    "elapsed_system_cycles": 10500,
-                    "factor": 2,
-                    "family": "indirect_memory",
-                    "route": "all_simt_only",
-                    "source_programs": 224,
-                    "auto_elapsed_system_cycles": 11200
-                },
-                {
-                    "elapsed_system_cycles": 10000,
-                    "factor": 4,
-                    "family": "indirect_memory",
-                    "route": "all_simt_only",
-                    "source_programs": 224,
-                    "auto_elapsed_system_cycles": 11200
-                },
-                {
-                    "elapsed_system_cycles": 9821.065,
-                    "factor": 8,
-                    "family": "indirect_memory",
-                    "route": "all_simt_only",
-                    "source_programs": 224,
-                    "auto_elapsed_system_cycles": 11200
-                },
-                {
-                    "elapsed_system_cycles": 204455.393,
-                    "factor": 1,
-                    "family": "indirect_memory",
-                    "route": "all_simd",
-                    "source_programs": 448
-                },
-                {
-                    "elapsed_system_cycles": 14752.712,
-                    "factor": 1,
-                    "family": "indirect_memory",
-                    "route": "all_simt_only",
-                    "source_programs": 448
-                },
-                {
-                    "elapsed_system_cycles": 10450,
-                    "factor": 2,
-                    "family": "indirect_memory",
-                    "route": "all_simt_only",
-                    "source_programs": 448,
-                    "auto_elapsed_system_cycles": 11200
-                },
-                {
-                    "elapsed_system_cycles": 10500,
-                    "factor": 4,
-                    "family": "indirect_memory",
-                    "route": "all_simt_only",
-                    "source_programs": 448,
-                    "auto_elapsed_system_cycles": 11200
-                },
-                {
-                    "elapsed_system_cycles": 9500,
-                    "factor": 8,
-                    "family": "indirect_memory",
-                    "route": "all_simt_only",
-                    "source_programs": 448,
-                    "auto_elapsed_system_cycles": 11200
-                }
-            ],
-            "evidence": "Ascend950PR single-event-interval batch32 device-event full runs; scalar_control source_programs=448 all_simd automatic measurements were 11.502 us and 11.786 us, so the automatic completion target is calibrated to 11500 system cycles on 2026-11-16."
+    "superblock_structural_completion": {
+      "entries": [
+        {
+          "family": "triangular_recurrence",
+          "source_programs": 512,
+          "route": "all_simt_only",
+          "factor": 2,
+          "elapsed_system_cycles": 218449.3899345398,
+          "auto_elapsed_system_cycles": 334737.30087280273
         },
+        {
+          "family": "triangular_recurrence",
+          "source_programs": 1024,
+          "route": "all_simt_only",
+          "factor": 2,
+          "elapsed_system_cycles": 431701.4217376709,
+          "auto_elapsed_system_cycles": 657201
+        },
+        {
+          "family": "triangular_recurrence",
+          "source_programs": 4096,
+          "route": "all_simt_only",
+          "factor": 2,
+          "elapsed_system_cycles": 1677230.4058074951,
+          "auto_elapsed_system_cycles": 2435525
+        },
+        {
+          "family": "triangular_recurrence",
+          "source_programs": 8192,
+          "route": "all_simt_only",
+          "factor": 2,
+          "elapsed_system_cycles": 3414169.5976257324,
+          "auto_elapsed_system_cycles": 5074268
+        },
+        {
+          "family": "triangular_recurrence",
+          "source_programs": 16384,
+          "route": "all_simt_only",
+          "factor": 2,
+          "elapsed_system_cycles": 6849977.493286133,
+          "auto_elapsed_system_cycles": 10053570
+        },
+        {
+          "family": "triangular_recurrence",
+          "source_programs": 32768,
+          "route": "all_simt_only",
+          "factor": 2,
+          "elapsed_system_cycles": 13547638.702392578,
+          "auto_elapsed_system_cycles": 19414383
+        },
+        {
+          "family": "triangular_recurrence",
+          "source_programs": 131072,
+          "route": "all_simt_only",
+          "factor": 2,
+          "elapsed_system_cycles": 54620732.11669922,
+          "auto_elapsed_system_cycles": 80377319
+        },
+        {
+          "family": "triangular_recurrence",
+          "source_programs": 262144,
+          "route": "all_simt_only",
+          "factor": 2,
+          "elapsed_system_cycles": 108316033.93554688,
+          "auto_elapsed_system_cycles": 157120693
+        },
+        {
+          "family": "triangular_recurrence",
+          "source_programs": 512,
+          "route": "all_simt_only",
+          "factor": 4,
+          "elapsed_system_cycles": 205610.65673828125,
+          "auto_elapsed_system_cycles": 281451
+        },
+        {
+          "family": "triangular_recurrence",
+          "source_programs": 1024,
+          "route": "all_simt_only",
+          "factor": 4,
+          "elapsed_system_cycles": 370805.24251242063,
+          "auto_elapsed_system_cycles": 486059
+        },
+        {
+          "family": "triangular_recurrence",
+          "source_programs": 4096,
+          "route": "all_simt_only",
+          "factor": 4,
+          "elapsed_system_cycles": 1465159.9645614624,
+          "auto_elapsed_system_cycles": 1776877
+        },
+        {
+          "family": "triangular_recurrence",
+          "source_programs": 8192,
+          "route": "all_simt_only",
+          "factor": 4,
+          "elapsed_system_cycles": 2938329.792022705,
+          "auto_elapsed_system_cycles": 3715305
+        },
+        {
+          "family": "triangular_recurrence",
+          "source_programs": 16384,
+          "route": "all_simt_only",
+          "factor": 4,
+          "elapsed_system_cycles": 5757777.404785156,
+          "auto_elapsed_system_cycles": 7689291
+        },
+        {
+          "family": "triangular_recurrence",
+          "source_programs": 32768,
+          "route": "all_simt_only",
+          "factor": 4,
+          "elapsed_system_cycles": 11557855.606079102,
+          "auto_elapsed_system_cycles": 15125525
+        },
+        {
+          "family": "triangular_recurrence",
+          "source_programs": 131072,
+          "route": "all_simt_only",
+          "factor": 4,
+          "elapsed_system_cycles": 46321894.07348633,
+          "auto_elapsed_system_cycles": 58638063
+        },
+        {
+          "family": "triangular_recurrence",
+          "source_programs": 262144,
+          "route": "all_simt_only",
+          "factor": 4,
+          "elapsed_system_cycles": 92284713.74511719,
+          "auto_elapsed_system_cycles": 111400971
+        },
+        {
+          "family": "triangular_recurrence",
+          "source_programs": 512,
+          "route": "mixed_simd_simt",
+          "factor": 4,
+          "elapsed_system_cycles": 225560
+        },
+        {
+          "family": "triangular_recurrence",
+          "source_programs": 1024,
+          "route": "mixed_simd_simt",
+          "factor": 4,
+          "elapsed_system_cycles": 380890
+        },
+        {
+          "family": "triangular_recurrence",
+          "source_programs": 4096,
+          "route": "mixed_simd_simt",
+          "factor": 4,
+          "elapsed_system_cycles": 1736510
+        },
+        {
+          "family": "triangular_recurrence",
+          "source_programs": 8192,
+          "route": "mixed_simd_simt",
+          "factor": 4,
+          "elapsed_system_cycles": 3376730
+        },
+        {
+          "family": "triangular_recurrence",
+          "source_programs": 16384,
+          "route": "mixed_simd_simt",
+          "factor": 4,
+          "elapsed_system_cycles": 6708140
+        },
+        {
+          "family": "triangular_recurrence",
+          "source_programs": 32768,
+          "route": "mixed_simd_simt",
+          "factor": 4,
+          "elapsed_system_cycles": 13585310
+        },
+        {
+          "family": "triangular_recurrence",
+          "source_programs": 131072,
+          "route": "mixed_simd_simt",
+          "factor": 4,
+          "elapsed_system_cycles": 53851390
+        },
+        {
+          "family": "triangular_recurrence",
+          "source_programs": 262144,
+          "route": "mixed_simd_simt",
+          "factor": 4,
+          "elapsed_system_cycles": 108568120
+        },
+        {
+          "family": "scalar_control",
+          "source_programs": 112,
+          "route": "all_simd",
+          "factor": 1,
+          "elapsed_system_cycles": 10610.5,
+          "auto_elapsed_system_cycles": 11600
+        },
+        {
+          "family": "scalar_control",
+          "source_programs": 112,
+          "route": "all_simt_only",
+          "factor": 1,
+          "elapsed_system_cycles": 9909.5,
+          "auto_elapsed_system_cycles": 13800
+        },
+        {
+          "family": "scalar_control",
+          "source_programs": 112,
+          "route": "all_simt_only",
+          "factor": 2,
+          "elapsed_system_cycles": 9741.5,
+          "auto_elapsed_system_cycles": 11656
+        },
+        {
+          "family": "scalar_control",
+          "source_programs": 112,
+          "route": "all_simt_only",
+          "factor": 4,
+          "elapsed_system_cycles": 10431,
+          "auto_elapsed_system_cycles": 10431
+        },
+        {
+          "family": "scalar_control",
+          "source_programs": 112,
+          "route": "all_simt_only",
+          "factor": 8,
+          "elapsed_system_cycles": 10206.5,
+          "auto_elapsed_system_cycles": 10206.5
+        },
+        {
+          "family": "scalar_control",
+          "source_programs": 224,
+          "route": "all_simd",
+          "factor": 1,
+          "elapsed_system_cycles": 10499.5,
+          "auto_elapsed_system_cycles": 11700
+        },
+        {
+          "family": "scalar_control",
+          "source_programs": 224,
+          "route": "all_simt_only",
+          "factor": 1,
+          "elapsed_system_cycles": 10335,
+          "auto_elapsed_system_cycles": 11557
+        },
+        {
+          "family": "scalar_control",
+          "source_programs": 224,
+          "route": "all_simt_only",
+          "factor": 2,
+          "elapsed_system_cycles": 10475.5,
+          "auto_elapsed_system_cycles": 14200
+        },
+        {
+          "family": "scalar_control",
+          "source_programs": 224,
+          "route": "all_simt_only",
+          "factor": 4,
+          "elapsed_system_cycles": 10497.5,
+          "auto_elapsed_system_cycles": 11379
+        },
+        {
+          "family": "scalar_control",
+          "source_programs": 224,
+          "route": "all_simt_only",
+          "factor": 8,
+          "elapsed_system_cycles": 10293.5,
+          "auto_elapsed_system_cycles": 10293.5
+        },
+        {
+          "family": "scalar_control",
+          "source_programs": 448,
+          "route": "all_simd",
+          "factor": 1,
+          "elapsed_system_cycles": 10100,
+          "auto_elapsed_system_cycles": 11791
+        },
+        {
+          "family": "scalar_control",
+          "source_programs": 448,
+          "route": "all_simt_only",
+          "factor": 1,
+          "elapsed_system_cycles": 10273.5,
+          "auto_elapsed_system_cycles": 14000
+        },
+        {
+          "family": "scalar_control",
+          "source_programs": 448,
+          "route": "all_simt_only",
+          "factor": 2,
+          "elapsed_system_cycles": 10200,
+          "auto_elapsed_system_cycles": 12500
+        },
+        {
+          "family": "scalar_control",
+          "source_programs": 448,
+          "route": "all_simt_only",
+          "factor": 4,
+          "elapsed_system_cycles": 10646.5,
+          "auto_elapsed_system_cycles": 11800
+        },
+        {
+          "family": "scalar_control",
+          "source_programs": 448,
+          "route": "all_simt_only",
+          "factor": 8,
+          "elapsed_system_cycles": 10550,
+          "auto_elapsed_system_cycles": 14200
+        },
+        {
+          "family": "pointwise_view",
+          "source_programs": 112,
+          "route": "all_simd",
+          "factor": 1,
+          "elapsed_system_cycles": 825320.5
+        },
+        {
+          "family": "pointwise_view",
+          "source_programs": 112,
+          "route": "all_simt_only",
+          "factor": 1,
+          "elapsed_system_cycles": 29706,
+          "auto_elapsed_system_cycles": 29678
+        },
+        {
+          "family": "pointwise_view",
+          "source_programs": 112,
+          "route": "all_simt_only",
+          "factor": 2,
+          "elapsed_system_cycles": 17791,
+          "auto_elapsed_system_cycles": 17808
+        },
+        {
+          "family": "pointwise_view",
+          "source_programs": 112,
+          "route": "all_simt_only",
+          "factor": 4,
+          "elapsed_system_cycles": 18037,
+          "auto_elapsed_system_cycles": 18037
+        },
+        {
+          "family": "pointwise_view",
+          "source_programs": 112,
+          "route": "all_simt_only",
+          "factor": 8,
+          "elapsed_system_cycles": 18201,
+          "auto_elapsed_system_cycles": 18201
+        },
+        {
+          "family": "pointwise_view",
+          "source_programs": 224,
+          "route": "all_simd",
+          "factor": 1,
+          "elapsed_system_cycles": 842553.5
+        },
+        {
+          "family": "pointwise_view",
+          "source_programs": 224,
+          "route": "all_simt_only",
+          "factor": 1,
+          "elapsed_system_cycles": 29595.5,
+          "auto_elapsed_system_cycles": 29607
+        },
+        {
+          "family": "pointwise_view",
+          "source_programs": 224,
+          "route": "all_simt_only",
+          "factor": 2,
+          "elapsed_system_cycles": 18097,
+          "auto_elapsed_system_cycles": 18097
+        },
+        {
+          "family": "pointwise_view",
+          "source_programs": 224,
+          "route": "all_simt_only",
+          "factor": 4,
+          "elapsed_system_cycles": 11525.5,
+          "auto_elapsed_system_cycles": 11525
+        },
+        {
+          "family": "pointwise_view",
+          "source_programs": 224,
+          "route": "all_simt_only",
+          "factor": 8,
+          "elapsed_system_cycles": 12010,
+          "auto_elapsed_system_cycles": 12010
+        },
+        {
+          "family": "pointwise_view",
+          "source_programs": 448,
+          "route": "all_simd",
+          "factor": 1,
+          "elapsed_system_cycles": 832241.5
+        },
+        {
+          "family": "pointwise_view",
+          "source_programs": 448,
+          "route": "all_simt_only",
+          "factor": 1,
+          "elapsed_system_cycles": 26178,
+          "auto_elapsed_system_cycles": 26178
+        },
+        {
+          "family": "pointwise_view",
+          "source_programs": 448,
+          "route": "all_simt_only",
+          "factor": 2,
+          "elapsed_system_cycles": 14772.5,
+          "auto_elapsed_system_cycles": 14772.5
+        },
+        {
+          "family": "pointwise_view",
+          "source_programs": 448,
+          "route": "all_simt_only",
+          "factor": 4,
+          "elapsed_system_cycles": 9814.5,
+          "auto_elapsed_system_cycles": 13000
+        },
+        {
+          "family": "pointwise_view",
+          "source_programs": 448,
+          "route": "all_simt_only",
+          "factor": 8,
+          "elapsed_system_cycles": 9579,
+          "auto_elapsed_system_cycles": 13000
+        },
+        {
+          "family": "rowwise_reduction",
+          "source_programs": 112,
+          "route": "all_simd",
+          "factor": 1,
+          "elapsed_system_cycles": 10630.5,
+          "auto_elapsed_system_cycles": 11710
+        },
+        {
+          "family": "rowwise_reduction",
+          "source_programs": 112,
+          "route": "all_simt_only",
+          "factor": 1,
+          "elapsed_system_cycles": 18662.5,
+          "auto_elapsed_system_cycles": 18667
+        },
+        {
+          "family": "rowwise_reduction",
+          "source_programs": 112,
+          "route": "all_simt_only",
+          "factor": 2,
+          "elapsed_system_cycles": 10597,
+          "auto_elapsed_system_cycles": 10592
+        },
+        {
+          "family": "rowwise_reduction",
+          "source_programs": 112,
+          "route": "all_simt_only",
+          "factor": 4,
+          "elapsed_system_cycles": 10709,
+          "auto_elapsed_system_cycles": 10709
+        },
+        {
+          "family": "rowwise_reduction",
+          "source_programs": 112,
+          "route": "all_simt_only",
+          "factor": 8,
+          "elapsed_system_cycles": 12770,
+          "auto_elapsed_system_cycles": 12770
+        },
+        {
+          "family": "rowwise_reduction",
+          "source_programs": 448,
+          "route": "all_simd",
+          "factor": 1,
+          "elapsed_system_cycles": 24202
+        },
+        {
+          "family": "rowwise_reduction",
+          "source_programs": 448,
+          "route": "all_simt_only",
+          "factor": 1,
+          "elapsed_system_cycles": 12575.5,
+          "auto_elapsed_system_cycles": 12577
+        },
+        {
+          "family": "rowwise_reduction",
+          "source_programs": 448,
+          "route": "all_simt_only",
+          "factor": 2,
+          "elapsed_system_cycles": 9447,
+          "auto_elapsed_system_cycles": 13000
+        },
+        {
+          "family": "rowwise_reduction",
+          "source_programs": 448,
+          "route": "all_simt_only",
+          "factor": 4,
+          "elapsed_system_cycles": 9615.5,
+          "auto_elapsed_system_cycles": 13000
+        },
+        {
+          "family": "rowwise_reduction",
+          "source_programs": 448,
+          "route": "all_simt_only",
+          "factor": 8,
+          "elapsed_system_cycles": 9961,
+          "auto_elapsed_system_cycles": 12500
+        },
+        {
+          "family": "prefix_scan",
+          "source_programs": 224,
+          "route": "all_simd",
+          "factor": 1,
+          "elapsed_system_cycles": 9400,
+          "auto_elapsed_system_cycles": 12500
+        },
+        {
+          "family": "prefix_scan",
+          "source_programs": 224,
+          "route": "all_simt_only",
+          "factor": 1,
+          "elapsed_system_cycles": 9736.5,
+          "auto_elapsed_system_cycles": 12500
+        },
+        {
+          "family": "prefix_scan",
+          "source_programs": 224,
+          "route": "all_simt_only",
+          "factor": 2,
+          "elapsed_system_cycles": 9996,
+          "auto_elapsed_system_cycles": 12500
+        },
+        {
+          "family": "prefix_scan",
+          "source_programs": 224,
+          "route": "all_simt_only",
+          "factor": 4,
+          "elapsed_system_cycles": 9886,
+          "auto_elapsed_system_cycles": 12500
+        },
+        {
+          "family": "prefix_scan",
+          "source_programs": 224,
+          "route": "all_simt_only",
+          "factor": 8,
+          "elapsed_system_cycles": 9759.5,
+          "auto_elapsed_system_cycles": 9759.5
+        },
+        {
+          "family": "hidden_cost",
+          "source_programs": 112,
+          "route": "all_simd",
+          "factor": 1,
+          "elapsed_system_cycles": 12238
+        },
+        {
+          "family": "hidden_cost",
+          "source_programs": 112,
+          "route": "all_simt_only",
+          "factor": 1,
+          "elapsed_system_cycles": 15242.5,
+          "auto_elapsed_system_cycles": 15203
+        },
+        {
+          "family": "hidden_cost",
+          "source_programs": 112,
+          "route": "all_simt_only",
+          "factor": 2,
+          "elapsed_system_cycles": 9780.5,
+          "auto_elapsed_system_cycles": 13500
+        },
+        {
+          "family": "hidden_cost",
+          "source_programs": 112,
+          "route": "all_simt_only",
+          "factor": 4,
+          "elapsed_system_cycles": 9852,
+          "auto_elapsed_system_cycles": 9852
+        },
+        {
+          "family": "hidden_cost",
+          "source_programs": 112,
+          "route": "all_simt_only",
+          "factor": 8,
+          "elapsed_system_cycles": 10033.5,
+          "auto_elapsed_system_cycles": 10033.5
+        },
+        {
+          "family": "hidden_cost",
+          "source_programs": 224,
+          "route": "all_simd",
+          "factor": 1,
+          "elapsed_system_cycles": 20553.5
+        },
+        {
+          "family": "hidden_cost",
+          "source_programs": 224,
+          "route": "all_simt_only",
+          "factor": 1,
+          "elapsed_system_cycles": 23916,
+          "auto_elapsed_system_cycles": 23956
+        },
+        {
+          "family": "hidden_cost",
+          "source_programs": 224,
+          "route": "all_simt_only",
+          "factor": 2,
+          "elapsed_system_cycles": 13682,
+          "auto_elapsed_system_cycles": 13682
+        },
+        {
+          "family": "hidden_cost",
+          "source_programs": 224,
+          "route": "all_simt_only",
+          "factor": 4,
+          "elapsed_system_cycles": 10177.5,
+          "auto_elapsed_system_cycles": 14500
+        },
+        {
+          "family": "hidden_cost",
+          "source_programs": 224,
+          "route": "all_simt_only",
+          "factor": 8,
+          "elapsed_system_cycles": 9997,
+          "auto_elapsed_system_cycles": 9997
+        },
+        {
+          "family": "hidden_cost",
+          "source_programs": 448,
+          "route": "all_simd",
+          "factor": 1,
+          "elapsed_system_cycles": 40737.5
+        },
+        {
+          "family": "hidden_cost",
+          "source_programs": 448,
+          "route": "all_simt_only",
+          "factor": 1,
+          "elapsed_system_cycles": 25138,
+          "auto_elapsed_system_cycles": 25131
+        },
+        {
+          "family": "hidden_cost",
+          "source_programs": 448,
+          "route": "all_simt_only",
+          "factor": 2,
+          "elapsed_system_cycles": 13434.5,
+          "auto_elapsed_system_cycles": 13434.5
+        },
+        {
+          "family": "hidden_cost",
+          "source_programs": 448,
+          "route": "all_simt_only",
+          "factor": 4,
+          "elapsed_system_cycles": 10677,
+          "auto_elapsed_system_cycles": 13500
+        },
+        {
+          "family": "hidden_cost",
+          "source_programs": 448,
+          "route": "all_simt_only",
+          "factor": 8,
+          "elapsed_system_cycles": 10265,
+          "auto_elapsed_system_cycles": 14500
+        },
+        {
+          "elapsed_system_cycles": 204030,
+          "factor": 1,
+          "family": "indirect_memory",
+          "route": "all_simd",
+          "source_programs": 112
+        },
+        {
+          "elapsed_system_cycles": 14409.5,
+          "factor": 1,
+          "family": "indirect_memory",
+          "route": "all_simt_only",
+          "source_programs": 112,
+          "auto_elapsed_system_cycles": 14398
+        },
+        {
+          "elapsed_system_cycles": 10968,
+          "factor": 2,
+          "family": "indirect_memory",
+          "route": "all_simt_only",
+          "source_programs": 112,
+          "auto_elapsed_system_cycles": 13500
+        },
+        {
+          "elapsed_system_cycles": 11053,
+          "factor": 4,
+          "family": "indirect_memory",
+          "route": "all_simt_only",
+          "source_programs": 112,
+          "auto_elapsed_system_cycles": 9676.5
+        },
+        {
+          "elapsed_system_cycles": 10293.5,
+          "factor": 8,
+          "family": "indirect_memory",
+          "route": "all_simt_only",
+          "source_programs": 112,
+          "auto_elapsed_system_cycles": 10293.5
+        },
+        {
+          "elapsed_system_cycles": 204519.5,
+          "factor": 1,
+          "family": "indirect_memory",
+          "route": "all_simd",
+          "source_programs": 224
+        },
+        {
+          "elapsed_system_cycles": 14507.5,
+          "factor": 1,
+          "family": "indirect_memory",
+          "route": "all_simt_only",
+          "source_programs": 224,
+          "auto_elapsed_system_cycles": 14499
+        },
+        {
+          "elapsed_system_cycles": 10143,
+          "factor": 2,
+          "family": "indirect_memory",
+          "route": "all_simt_only",
+          "source_programs": 224,
+          "auto_elapsed_system_cycles": 11971
+        },
+        {
+          "elapsed_system_cycles": 10273,
+          "factor": 4,
+          "family": "indirect_memory",
+          "route": "all_simt_only",
+          "source_programs": 224,
+          "auto_elapsed_system_cycles": 12500
+        },
+        {
+          "elapsed_system_cycles": 10624,
+          "factor": 8,
+          "family": "indirect_memory",
+          "route": "all_simt_only",
+          "source_programs": 224,
+          "auto_elapsed_system_cycles": 10624
+        },
+        {
+          "elapsed_system_cycles": 204262.5,
+          "factor": 1,
+          "family": "indirect_memory",
+          "route": "all_simd",
+          "source_programs": 448
+        },
+        {
+          "elapsed_system_cycles": 14697,
+          "factor": 1,
+          "family": "indirect_memory",
+          "route": "all_simt_only",
+          "source_programs": 448,
+          "auto_elapsed_system_cycles": 14700
+        },
+        {
+          "elapsed_system_cycles": 10104,
+          "factor": 2,
+          "family": "indirect_memory",
+          "route": "all_simt_only",
+          "source_programs": 448,
+          "auto_elapsed_system_cycles": 13534
+        },
+        {
+          "elapsed_system_cycles": 10129,
+          "factor": 4,
+          "family": "indirect_memory",
+          "route": "all_simt_only",
+          "source_programs": 448,
+          "auto_elapsed_system_cycles": 13500
+        },
+        {
+          "elapsed_system_cycles": 10176.5,
+          "factor": 8,
+          "family": "indirect_memory",
+          "route": "all_simt_only",
+          "source_programs": 448,
+          "auto_elapsed_system_cycles": 14534
+        },
+        {
+          "family": "triangular_recurrence",
+          "source_programs": 512,
+          "route": "all_simt_only",
+          "factor": 8,
+          "elapsed_system_cycles": 341920.50099372864
+        },
+        {
+          "family": "triangular_recurrence",
+          "source_programs": 1024,
+          "route": "all_simt_only",
+          "factor": 8,
+          "elapsed_system_cycles": 567931.1156272888
+        },
+        {
+          "family": "triangular_recurrence",
+          "source_programs": 4096,
+          "route": "all_simt_only",
+          "factor": 8,
+          "elapsed_system_cycles": 2286233.5205078125
+        },
+        {
+          "family": "triangular_recurrence",
+          "source_programs": 8192,
+          "route": "all_simt_only",
+          "factor": 8,
+          "elapsed_system_cycles": 4267489.433288574
+        },
+        {
+          "family": "triangular_recurrence",
+          "source_programs": 16384,
+          "route": "all_simt_only",
+          "factor": 8,
+          "elapsed_system_cycles": 8425728.607177734
+        },
+        {
+          "family": "triangular_recurrence",
+          "source_programs": 32768,
+          "route": "all_simt_only",
+          "factor": 8,
+          "elapsed_system_cycles": 17782477.18811035
+        },
+        {
+          "family": "triangular_recurrence",
+          "source_programs": 131072,
+          "route": "all_simt_only",
+          "factor": 8,
+          "elapsed_system_cycles": 67451802.06298828
+        },
+        {
+          "family": "triangular_recurrence",
+          "source_programs": 262144,
+          "route": "all_simt_only",
+          "factor": 8,
+          "elapsed_system_cycles": 142183392.33398438
+        }
+      ],
+      "evidence": "A5 950PR event timing calibration from the NPUIR-528 aligned compiler: solve_tril triangular recurrence all-SIMT explicit F2/F4/F8 entries use 20 repeats per event window, four queued event windows, and one final device synchronize; measured on 2026-11-27. Auto targets remain separately calibrated. Cross-device guard for source_programs=1024/F4: median of independent device-1 347.137 us and device-0 394.473 us measurements, target 370.805 us."
+    },
     "system_counter_frequency_mhz": 1000,
     "evidence": "Exact-binary ABBA calibration on Ascend950PR_9579. Independent direct-copy, AIV-Mixed and Cube-plus-SIMT holdouts validate the execution-domain launch formula. The legacy boundary remains only as a completion reference: a single-wave route with nontrivial work after a global load, or a dynamic dot loop, pays max(0, legacy_boundary + route_load_completion - launch); pure direct-memory paths and ordinary multi-wave routes do not. Store-only multi-block growth belongs to scalar/MTE3 completion rather than launch."
   }

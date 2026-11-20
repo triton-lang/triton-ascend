@@ -192,3 +192,85 @@ def test_unrelated_ucc_is_left_alone(tmp_path):
     module = _run_bridge_adapter(tmp_path, text)
     assert module.verify()
     assert len(_ops(module, "builtin.unrealized_conversion_cast")) == 1
+
+
+@tla.jit
+def configured_simt(X, WARPS: tl.constexpr, FACTOR: tl.constexpr):
+    with tla.scope.simt(num_warps=WARPS, super_block_factor=FACTOR):
+        tl.store(X, 1.0)
+
+
+@pytest.mark.parametrize("warps,factor", [(1, 1), (64, 1), (1, 4), (1, 64)])
+def test_per_vf_configuration_is_preserved(warps, factor):
+    module = _lower(configured_simt, {"X": "*fp32"}, {"WARPS": warps, "FACTOR": factor})
+    text = str(module)
+    assert f'"num-warps" = {warps} : i32' in text
+    if factor > 1:
+        assert f'"super-block-factor" = {factor} : i32' in text
+    else:
+        assert "super-block-factor" not in text
+
+
+@tla.jit
+def simt_default_warps(X, FACTOR: tl.constexpr):
+    with tla.scope.simt(super_block_factor=FACTOR):
+        tl.store(X, 1.0)
+
+
+@pytest.mark.parametrize("factor", [1, 4])
+def test_simt_default_warps_follow_factor(factor):
+    module = _lower(simt_default_warps, {"X": "*fp32"}, {"FACTOR": factor})
+    text = str(module)
+    if factor == 1:
+        assert "num-warps" not in text and "super-block-factor" not in text
+    else:
+        assert '"num-warps" = 1 : i32' in text
+
+
+@pytest.mark.parametrize("warps,factor,message", [
+    (0, 1, "num_warps must be a compile-time"),
+    (3, 1, "num_warps must be a compile-time"),
+    (128, 1, "num_warps must be a compile-time"),
+    (True, 1, "num_warps must be a compile-time"),
+    (1.0, 1, "num_warps must be a compile-time"),
+    (1, 0, "super_block_factor must be a compile-time"),
+    (1, 3, "super_block_factor must be a compile-time"),
+    (1, 128, "super_block_factor must be a compile-time"),
+    (1, True, "super_block_factor must be a compile-time"),
+    (1, 4.0, "super_block_factor must be a compile-time"),
+    (2, 4, "requires num_warps=1"),
+])
+def test_invalid_vf_configuration_is_rejected(warps, factor, message):
+    with pytest.raises(Exception, match=message):
+        _lower(configured_simt, {"X": "*fp32"}, {"WARPS": warps, "FACTOR": factor})
+
+
+@tla.jit
+def dynamic_simt_configuration(X, CONFIG, FACTOR: tl.constexpr):
+    if FACTOR:
+        with tla.scope.simt(super_block_factor=CONFIG):
+            tl.store(X, 1.0)
+    else:
+        with tla.scope.simt(num_warps=CONFIG):
+            tl.store(X, 1.0)
+
+
+@pytest.mark.parametrize("factor,option", [(True, "super_block_factor"), (False, "num_warps")])
+def test_runtime_vf_configuration_is_rejected(factor, option):
+    with pytest.raises(Exception, match=option + " must be a compile-time"):
+        _lower(dynamic_simt_configuration, {"X": "*fp32", "CONFIG": "i32"}, {"FACTOR": factor})
+
+
+@tla.jit
+def task_id_outside_simt(X, VECTOR: tl.constexpr):
+    if VECTOR:
+        with tla.scope.vector():
+            tl.store(X, tla.simt.task_id())
+    else:
+        tl.store(X, tla.simt.task_id())
+
+
+@pytest.mark.parametrize("vector", [False, True])
+def test_task_id_requires_simt_scope(vector):
+    with pytest.raises(Exception, match="tla.simt.task_id must be called inside SIMT VF"):
+        _lower(task_id_outside_simt, {"X": "*i32"}, {"VECTOR": vector})

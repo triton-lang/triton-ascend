@@ -132,6 +132,11 @@ class simd(scope):
 class simt(scope):
     """Mark a tile-level SIMT VF on the Vector core.
 
+    ``num_warps`` configures this VF independently. With ``super_block_factor=1``,
+    omission inherits the kernel configuration. A factor greater than 1 runs
+    multiple single-warp tasks in one launch; ``num_warps`` then defaults to 1
+    and must equal 1. Both options are compile-time powers of two in [1, 64].
+    Use ``tla.simt.task_id`` to index each task's work.
     Use standard Triton Tensor operations and ``tl.load/store`` for GM access.
     TTIR is preserved for subsequent SIMT module extraction; target compilation
     requires an NPUIR affinity pipeline with SIMT VF lowering support.

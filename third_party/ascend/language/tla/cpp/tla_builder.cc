@@ -31,6 +31,7 @@
 #include "bishengir/Dialect/Scope/IR/Scope.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Utils/ReshapeOpsUtils.h"
@@ -1654,6 +1655,31 @@ void init_tla_builder(py::module &&m) {
            [](TLABuilder &self, Value source, Type pointerType) -> Value {
              return self.create<UnrealizedConversionCastOp>(pointerType, source)
                  .getResult(0);
+           })
+      .def("create_tla_simt_task_id",
+           [](TLABuilder &self) -> Value {
+             auto &builder = self.getBuilder();
+             Block *block = builder.getInsertionBlock();
+             Operation *parent = block ? block->getParentOp() : nullptr;
+             auto scopeOp = dyn_cast_or_null<scope::ScopeOp>(parent);
+             if (parent && !scopeOp)
+               scopeOp = parent->getParentOfType<scope::ScopeOp>();
+             if (!scopeOp)
+               throw std::logic_error(
+                   "cannot find an enclosing scope for tla.simt.task_id");
+             auto factor =
+                 scopeOp->getAttrOfType<IntegerAttr>("super-block-factor");
+             if (!factor || factor.getInt() == 1)
+               return self.create<arith::ConstantIntOp>(0, 32);
+             Value warpId =
+                 self.create<gpu::SubgroupIdOp>(builder.getIndexType(),
+                                                IntegerAttr{})
+                     .getResult();
+             Value warp =
+                 self.create<arith::IndexCastOp>(builder.getI32Type(), warpId);
+             Value mask = self.create<arith::ConstantIntOp>(factor.getInt() - 1,
+                                                            32);
+             return self.create<arith::AndIOp>(warp, mask);
            })
       .def("create_tla_alloc",
            [](TLABuilder &self, Type type) -> Value {

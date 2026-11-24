@@ -228,14 +228,20 @@ void init_triton_ascend_passes_ttir(py::module &&m) {
     pm.addPass(mlir::triton::createAutoBlockifyPass(opts));
   });
 
-  m.def("add_triton_to_structure",
-        [](mlir::PassManager &pm, bool enableMaskFallbackConversion,
-           bool optimizeDynamicOffset, bool compileOn91095,
-           bool forceExplicitLoadTranspose) {
-          pm.addPass(mlir::triton::createTritonToStructuredPass(
-              enableMaskFallbackConversion, optimizeDynamicOffset,
-              compileOn91095, forceExplicitLoadTranspose));
-        });
+  m.def(
+      "add_triton_to_structure",
+      [](mlir::PassManager &pm, bool enableMaskFallbackConversion,
+         bool optimizeDynamicOffset, bool compileOn91095,
+         bool forceExplicitLoadTranspose, bool enablePackedLoadRewrite) {
+        pm.addPass(mlir::triton::createTritonToStructuredPass(
+            enableMaskFallbackConversion, optimizeDynamicOffset, compileOn91095,
+            forceExplicitLoadTranspose, enablePackedLoadRewrite));
+      },
+      py::arg("pm"), py::arg("enable_mask_fallback_conversion"),
+      py::arg("optimize_dynamic_offset"),
+      py::arg("compile_on_910_95") = false,
+      py::arg("force_explicit_load_transpose") = false,
+      py::arg("enable_packed_load_rewrite") = true);
 
   m.def("add_triton_control_flow_opt", [](mlir::PassManager &pm) {
     pm.addPass(mlir::triton::createTritonControlFlowOptPass());

@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1270" height="216" viewBox="0 0 1270 216" role="img" aria-labelledby="title desc">
+  <title id="title">Triton backend before and after the CVPipeline changes</title>
+  <desc id="desc">Triton backend. Base pipeline. Key by target and libdevice state, Lower Triton IR to ttadapter, Pass existing compiler options. With our changes. Add toolchain fingerprint to the cache key (added), Lower Triton IR to ttadapter (unchanged), Validate and forward CVP options (modified).</desc>
+  <rect x="0" y="0" width="1270" height="216" fill="#ffffff" stroke="none" rx="8" />
+  <rect x="844" y="14" width="132" height="30" fill="#eef1f3" stroke="#a0adb5" rx="8" />
+  <text x="910" y="34" font-size="15" fill="#445665" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">Unchanged</text>
+  <rect x="984" y="14" width="132" height="30" fill="#e3effa" stroke="#5386b1" rx="8" />
+  <text x="1050" y="34" font-size="15" fill="#20568a" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">Modified</text>
+  <rect x="1124" y="14" width="132" height="30" fill="#e4f3ec" stroke="#4f967f" rx="8" />
+  <text x="1190" y="34" font-size="15" fill="#166656" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">Added</text>
+  <rect x="14" y="58" width="591" height="144" fill="#f5f7f9" stroke="#a6b3bd" rx="12" />
+  <rect x="20" y="64" width="579" height="40" fill="#e7ecf0" stroke="none" rx="7" />
+  <text x="309.5" y="91" font-size="22" fill="#334958" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">Before · Base pipeline</text>
+  <rect x="665" y="58" width="591" height="144" fill="#f3f8fc" stroke="#7ca5c1" rx="12" />
+  <rect x="671" y="64" width="579" height="40" fill="#dcebf6" stroke="none" rx="7" />
+  <text x="960.5" y="91" font-size="22" fill="#20568a" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">After · With our changes</text>
+  <rect x="28.0" y="119" width="175.0" height="70" fill="#eef1f3" stroke="#a0adb5" rx="8" />
+  <text x="115.5" y="150.5" font-size="16" fill="#445665" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">Key by target and</text>
+  <text x="115.5" y="169.5" font-size="16" fill="#445665" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">libdevice state</text>
+  <path d="M206.0 154.0h11m-4 -4 4 4-4 4" fill="none" stroke="#6e8290" stroke-width="1.5" />
+  <rect x="222.0" y="119" width="175.0" height="70" fill="#eef1f3" stroke="#a0adb5" rx="8" />
+  <text x="309.5" y="150.5" font-size="16" fill="#445665" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">Lower Triton IR to</text>
+  <text x="309.5" y="169.5" font-size="16" fill="#445665" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">ttadapter</text>
+  <path d="M400.0 154.0h11m-4 -4 4 4-4 4" fill="none" stroke="#6e8290" stroke-width="1.5" />
+  <rect x="416.0" y="119" width="175.0" height="70" fill="#eef1f3" stroke="#a0adb5" rx="8" />
+  <text x="503.5" y="150.5" font-size="16" fill="#445665" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">Pass existing</text>
+  <text x="503.5" y="169.5" font-size="16" fill="#445665" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">compiler options</text>
+  <rect x="679.0" y="119" width="175.0" height="70" fill="#e4f3ec" stroke="#4f967f" rx="8" />
+  <text x="766.5" y="141.0" font-size="16" fill="#166656" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">Add toolchain</text>
+  <text x="766.5" y="160.0" font-size="16" fill="#166656" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">fingerprint to the</text>
+  <text x="766.5" y="179.0" font-size="16" fill="#166656" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">cache key</text>
+  <path d="M857.0 154.0h11m-4 -4 4 4-4 4" fill="none" stroke="#6e8290" stroke-width="1.5" />
+  <rect x="873.0" y="119" width="175.0" height="70" fill="#eef1f3" stroke="#a0adb5" rx="8" />
+  <text x="960.5" y="150.5" font-size="16" fill="#445665" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">Lower Triton IR to</text>
+  <text x="960.5" y="169.5" font-size="16" fill="#445665" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">ttadapter</text>
+  <path d="M1051.0 154.0h11m-4 -4 4 4-4 4" fill="none" stroke="#6e8290" stroke-width="1.5" />
+  <rect x="1067.0" y="119" width="175.0" height="70" fill="#e3effa" stroke="#5386b1" rx="8" />
+  <text x="1154.5" y="141.0" font-size="16" fill="#20568a" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">Validate and</text>
+  <text x="1154.5" y="160.0" font-size="16" fill="#20568a" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">forward CVP</text>
+  <text x="1154.5" y="179.0" font-size="16" fill="#20568a" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">options</text>
+</svg>

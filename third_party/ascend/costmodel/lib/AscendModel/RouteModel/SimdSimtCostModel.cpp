@@ -2963,6 +2963,35 @@ loadCandidateProfileUncached(llvm::StringRef pathRef,
       else
         simdProfile.storeOperationSetupCycles = reader.optionalNumber(
             *memory, "store_operation_startup_system_cycles", 0.0);
+      if (const auto *nd2nz = memory->getObject("nd2nz_fractal_load")) {
+        const std::string path = "simd.memory.nd2nz_fractal_load";
+        simdProfile.nd2nzFractalLoad.streamBytesPerCycle =
+            reader.number(*nd2nz, "stream_bytes_per_system_cycle", path);
+        simdProfile.nd2nzFractalLoad.floorSmallCycles = reader.optionalNumber(
+            *nd2nz, "floor_small_system_cycles", 0.0);
+        simdProfile.nd2nzFractalLoad.floorSmallMaxBytes =
+            static_cast<int64_t>(std::llround(
+                reader.optionalNumber(*nd2nz, "floor_small_max_bytes", 0.0)));
+        simdProfile.nd2nzFractalLoad.floorMidCycles = reader.optionalNumber(
+            *nd2nz, "floor_mid_system_cycles", 0.0);
+        simdProfile.nd2nzFractalLoad.validMinBytes =
+            static_cast<int64_t>(std::llround(
+                reader.optionalNumber(*nd2nz, "valid_min_bytes", 0.0)));
+        simdProfile.nd2nzFractalLoad.validMaxBytes =
+            static_cast<int64_t>(std::llround(
+                reader.optionalNumber(*nd2nz, "valid_max_bytes", 0.0)));
+        simdProfile.nd2nzFractalLoad.elementBits =
+            static_cast<int64_t>(std::llround(
+                reader.optionalNumber(*nd2nz, "element_bits", 0.0)));
+        // All-or-nothing: a partially specified block must not silently
+        // switch only some copies onto the calibrated curve.  A present but
+        // incomplete block is a profile authoring error and fails the load;
+        // profiles without the block keep the generic setup+bytes law.
+        if (!simdProfile.nd2nzFractalLoad.enabled())
+          reader.setError(path + ": incomplete nd2nz_fractal_load block — "
+                               "all coefficients are required and must be "
+                               "positive");
+      }
       if (const auto *group =
               memory->getObject("independent_loop_load_group")) {
         const std::string path = "simd.memory.independent_loop_load_group";

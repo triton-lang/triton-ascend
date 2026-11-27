@@ -293,6 +293,38 @@ struct StageAtomicRate {
   bool isValid() const;
 };
 
+/// Measured ND2NZ (GM->L1 fractal load on the Cube MTE2) pricing for cube
+/// dot operands, model nd2nz_aic_dav_c310_v2:
+///   cycles = max(total_bytes / stream_bytes_per_cycle, floor)
+/// with a two-tier latency floor (floor_small for copies up to
+/// floor_small_max_bytes, floor_mid above).  Pipelined steady-state regime
+/// (back-to-back copies, ping-pong L1 destinations), calibrated on
+/// Ascend950PR in the SYS_CNT system-cycle domain — the same domain as every
+/// other *_system_cycle coefficient in these profiles, so no clock-domain
+/// conversion applies.  Validity: b16 tensors with total bytes inside
+/// [valid_min_bytes, valid_max_bytes]; other shapes stay on the generic
+/// setup+bytes path.  The plain byte division underprices small fractal
+/// copies by up to ~35x; the floors are the measured steady-state per-copy
+/// totals, so no extra startup term is added on top.
+struct Nd2nzFractalLoadCost {
+  double streamBytesPerCycle = 0.0;
+  double floorSmallCycles = 0.0;
+  int64_t floorSmallMaxBytes = 0;
+  double floorMidCycles = 0.0;
+  int64_t validMinBytes = 0;
+  int64_t validMaxBytes = 0;
+  int64_t elementBits = 0;
+
+  /// All-or-nothing: a half-loaded entry silently degrades mid-model, so
+  /// the block is only active when every coefficient parsed positive.
+  bool enabled() const {
+    return streamBytesPerCycle > 0.0 && floorSmallCycles > 0.0 &&
+           floorSmallMaxBytes > 0 && floorMidCycles > 0.0 &&
+           validMinBytes > 0 && validMaxBytes > validMinBytes &&
+           elementBits > 0;
+  }
+};
+
 struct StageModeProfile {
   /// Warps per logical SIMT scan, excluding other SuperBlock programs.
   int64_t prefixScanWarpCount = 0;
@@ -330,6 +362,9 @@ struct StageModeProfile {
   /// Startup cost of one logical load/store operation.
   double loadOperationSetupCycles = 0.0;
   double storeOperationSetupCycles = 0.0;
+  /// Measured ND2NZ GM->L1 fractal-load curve for cube dot operands
+  /// (inactive unless every coefficient parsed, see enabled()).
+  Nd2nzFractalLoadCost nd2nzFractalLoad;
   /// SIMD independent-loop MTE2 envelope for two or more uninterrupted FP32
   /// load streams.
   double independentLoadGroupKernelStartupCycles = 0.0;

@@ -2915,3 +2915,135 @@ TEST(SimdSimtCostModelTest, ReductionRemappingPreservesStridedShortCompletion) {
   EXPECT_GT(cost.resources.load, 0);
   EXPECT_DOUBLE_EQ(cost.resources.load, old.resources.load);
 }
+
+namespace {
+
+// A cube stage whose only memory traffic is one dot-operand GM->L1 load.
+LogicalStage nd2nzCubeStage(mlir::ascend::StageMemoryAccess access,
+                            double loadBytes, double loadOperations,
+                            double warpInstructions) {
+  LogicalStage stage = logicalStage("cube", StageCostModelKind::CubeRoofline,
+                                    StageScheduleKind::IndependentPipelined, 1);
+  stage.features.hasDot = true;
+  stage.workload.operationCounts.clear();
+  stage.workload.memoryAccesses.push_back(std::move(access));
+  stage.workload.loadBytes = loadBytes;
+  stage.workload.loadOperations = loadOperations;
+  stage.workload.loadWarpInstructions = warpInstructions;
+  return stage;
+}
+
+// The archived nd2nz_aic_dav_c310_v2 coefficients (SYS_CNT system-cycle
+// domain) plus a generic setup term so fallback assertions distinguish the
+// setup+bytes law from the calibrated one.
+HardwareProfile nd2nzProfile() {
+  HardwareProfile profile = hardwareProfile();
+  profile.simd.loadOperationSetupCycles = 5.0;
+  profile.simd.nd2nzFractalLoad.streamBytesPerCycle = 165.03;
+  profile.simd.nd2nzFractalLoad.floorSmallCycles = 30.81;
+  profile.simd.nd2nzFractalLoad.floorSmallMaxBytes = 512;
+  profile.simd.nd2nzFractalLoad.floorMidCycles = 49.28;
+  profile.simd.nd2nzFractalLoad.validMinBytes = 128;
+  profile.simd.nd2nzFractalLoad.validMaxBytes = 131072;
+  profile.simd.nd2nzFractalLoad.elementBits = 16;
+  return profile;
+}
+
+} // namespace
+
+TEST(SimdSimtCostModelTest, Nd2nzCalibratedCurvePricesCubeDotOperands) {
+  // 128x64 b16 operand = 16KB: max(16384/165.03, 49.28) = 99.28 -> 100.  The
+  // generic law would price the same copy at 5 + 16384/32 = 517.
+  mlir::ascend::StageMemoryAccess access;
+  access.shape = {128, 64};
+  access.strides = {64, 1};
+  access.elementBits = 16;
+  access.consumedByDotOperand = true;
+  auto table = evaluateOneStage(
+      nd2nzCubeStage(std::move(access), 16384.0, 1.0, 256.0), nd2nzProfile());
+  if (!table)
+    FAIL() << llvm::toString(table.takeError());
+  const auto &simd = table->stages.front().implementations.front();
+  ASSERT_EQ(simd.implementation.mode, StageMode::SIMD);
+  EXPECT_DOUBLE_EQ(simd.resources.load, 100.0);
+}
+
+TEST(SimdSimtCostModelTest, Nd2nzSmallTileUsesMeasuredFloor) {
+  // 16x16 b16 operand = 512B: max(512/165.03, 30.81) = 30.81 -> 31.  The
+  // generic law prices the same copy at 5 + 512/32 = 21 — the measured
+  // latency floor dominates.
+  mlir::ascend::StageMemoryAccess access;
+  access.shape = {16, 16};
+  access.strides = {16, 1};
+  access.elementBits = 16;
+  access.consumedByDotOperand = true;
+  auto table = evaluateOneStage(
+      nd2nzCubeStage(std::move(access), 512.0, 1.0, 8.0), nd2nzProfile());
+  if (!table)
+    FAIL() << llvm::toString(table.takeError());
+  const auto &simd = table->stages.front().implementations.front();
+  ASSERT_EQ(simd.implementation.mode, StageMode::SIMD);
+  EXPECT_DOUBLE_EQ(simd.resources.load, 31.0);
+}
+
+TEST(SimdSimtCostModelTest, Nd2nzMaskedF32AndOutOfDomainStayGeneric) {
+  // Masked loads are outside the measured regime: 5 + 512/32 = 21.
+  mlir::ascend::StageMemoryAccess masked;
+  masked.shape = {16, 16};
+  masked.strides = {16, 1};
+  masked.elementBits = 16;
+  masked.consumedByDotOperand = true;
+  masked.masked = true;
+  auto maskedTable = evaluateOneStage(
+      nd2nzCubeStage(std::move(masked), 512.0, 1.0, 8.0), nd2nzProfile());
+  if (!maskedTable)
+    FAIL() << llvm::toString(maskedTable.takeError());
+  EXPECT_DOUBLE_EQ(
+      maskedTable->stages.front().implementations.front().resources.load, 21.0);
+
+  // f32 never matches the b16 calibration: 16x16 f32 = 1KB -> 5 + 1024/32 = 37.
+  mlir::ascend::StageMemoryAccess f32;
+  f32.shape = {16, 16};
+  f32.strides = {16, 1};
+  f32.elementBits = 32;
+  f32.consumedByDotOperand = true;
+  auto f32Table = evaluateOneStage(
+      nd2nzCubeStage(std::move(f32), 1024.0, 1.0, 8.0), nd2nzProfile());
+  if (!f32Table)
+    FAIL() << llvm::toString(f32Table.takeError());
+  EXPECT_DOUBLE_EQ(
+      f32Table->stages.front().implementations.front().resources.load, 37.0);
+
+  // 16x8192 b16 = 256KB exceeds valid_max_bytes -> 5 + 262144/32 = 8197.
+  mlir::ascend::StageMemoryAccess huge;
+  huge.shape = {16, 8192};
+  huge.strides = {8192, 1};
+  huge.elementBits = 16;
+  huge.consumedByDotOperand = true;
+  auto hugeTable = evaluateOneStage(
+      nd2nzCubeStage(std::move(huge), 262144.0, 1.0, 4096.0), nd2nzProfile());
+  if (!hugeTable)
+    FAIL() << llvm::toString(hugeTable.takeError());
+  EXPECT_DOUBLE_EQ(
+      hugeTable->stages.front().implementations.front().resources.load, 8197.0);
+}
+
+TEST(SimdSimtCostModelTest, Nd2nzDisabledProfileKeepsGenericLaw) {
+  // A half-specified coefficient block is inactive (all-or-nothing), so the
+  // dot-operand load is priced exactly as before the calibration existed.
+  mlir::ascend::StageMemoryAccess access;
+  access.shape = {16, 16};
+  access.strides = {16, 1};
+  access.elementBits = 16;
+  access.consumedByDotOperand = true;
+  HardwareProfile profile = nd2nzProfile();
+  profile.simd.nd2nzFractalLoad.floorMidCycles = 0.0;
+  ASSERT_FALSE(profile.simd.nd2nzFractalLoad.enabled());
+  auto table = evaluateOneStage(
+      nd2nzCubeStage(std::move(access), 512.0, 1.0, 8.0), profile);
+  if (!table)
+    FAIL() << llvm::toString(table.takeError());
+  const auto &simd = table->stages.front().implementations.front();
+  ASSERT_EQ(simd.implementation.mode, StageMode::SIMD);
+  EXPECT_DOUBLE_EQ(simd.resources.load, 21.0);
+}

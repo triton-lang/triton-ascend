@@ -134,6 +134,16 @@
       "store_throughput_measurement": "simd.memory.store.throughput",
       "load_startup_measurement": "simd.memory.load.startup",
       "store_startup_measurement": "simd.memory.store.startup",
+      "nd2nz_fractal_load": {
+        "description": "Measured ND2NZ GM->L1 fractal-load pricing for b16 cube dot operands, model nd2nz_aic_dav_c310_v2: cycles = max(total_bytes/stream_bytes_per_system_cycle, floor); floor = floor_small_system_cycles when bytes <= floor_small_max_bytes else floor_mid_system_cycles. Pipelined steady-state regime (back-to-back copies, ping-pong L1 destinations, the double-buffer regime a real kernel runs in); sweep evidence nd2nz_sweep_raw_20261127.txt (rows/K/ndNum/L2-residency axes collapse onto one total-bytes curve; >=16KB strictly linear 165 GB/s at sys_cnt 1 GHz). Calibrated in the SYS_CNT system-cycle domain, the same domain as every other *_system_cycle coefficient here, so no clock-domain conversion applies. Validity: b16 static tiles with total bytes in [valid_min_bytes, valid_max_bytes]; masked, indirect or out-of-domain loads stay on the generic setup+bytes path. Known measured structure kept verbatim: the two-tier floor is discontinuous at 512B and the worst in-sample point (r16_t) deviates -37%; the floors are steady-state per-copy totals, so no extra startup term is added.",
+        "stream_bytes_per_system_cycle": 165.03,
+        "floor_small_system_cycles": 30.81,
+        "floor_small_max_bytes": 512,
+        "floor_mid_system_cycles": 49.28,
+        "valid_min_bytes": 128,
+        "valid_max_bytes": 131072,
+        "element_bits": 16
+      },
       "independent_loop_load_group": {
         "description": "Generic MTE2 envelope for one to four uninterrupted contiguous FP32 load streams in one independent loop. One full-grid kernel startup is followed by one shared iteration startup plus aggregate bytes divided by the fitted group rate.",
         "kernel_startup_system_cycles": 546.076851852,

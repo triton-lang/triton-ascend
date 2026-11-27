@@ -244,6 +244,11 @@ struct StageMemoryAccess {
   /// Nonempty only when every use is a direct dot input in the same block.
   /// A composite dot profile may then own this load instead of the GM model.
   std::vector<std::string> dotConsumerPaths;
+  /// True when every use is a direct tt.dot/tt.dot_scaled operand input
+  /// (lhs/rhs slot) in the same block, regardless of dtype.  Cube ND2NZ
+  /// candidates are detected from this flag plus shape/dtype; unlike
+  /// dotConsumerPaths it does not claim a composite profile slot.
+  bool consumedByDotOperand = false;
 
   int64_t effectiveRank() const;
   int64_t contiguousAxisBytes() const;

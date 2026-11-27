@@ -15,13 +15,17 @@
 #include "mlir/Pass/PassManager.h"
 
 #include "bishengir/Dialect/Scope/IR/Scope.h"
+#include "triton/Dialect/Triton/IR/Dialect.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/JSON.h"
+#include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/Path.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <gtest/gtest.h>
 
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -910,4 +914,84 @@ module attributes {
   EXPECT_FALSE(mlir::ascend::simt_selection::isModelControlled(addOp));
   EXPECT_TRUE(mlir::ascend::simt_selection::shouldUseSimtTemplate(
       addOp, /*legacyForceSimt=*/true));
+}
+
+// An f16 cube dot whose operands are plain-pointer b16 loads: both loads feed
+// tt.dot only, so the 950PR profile's nd2nz_fractal_load calibration owns
+// their pricing.  Stripping the calibration block must move the all_simd
+// score — the differential proves the measured curve reaches route selection.
+TEST(CostModelPassesTest, SimdSimtSelectionReflectsNd2nzCalibration) {
+  constexpr const char *kF16DotModule = R"mlir(
+module {
+  func.func @main(%arg0: !tt.ptr<tensor<128x64xf16>>,
+                  %arg1: !tt.ptr<tensor<64x128xf16>>) -> tensor<128x128xf32>
+      attributes {ta.auto_blockify_v1} {
+    %acc = arith.constant dense<0.000000e+00> : tensor<128x128xf32>
+    %a = tt.load %arg0 : !tt.ptr<tensor<128x64xf16>>
+    %b = tt.load %arg1 : !tt.ptr<tensor<64x128xf16>>
+    %d = tt.dot %a, %b, %acc : tensor<128x64xf16> * tensor<64x128xf16> -> tensor<128x128xf32>
+    return %d : tensor<128x128xf32>
+  }
+}
+)mlir";
+
+  auto allSimdScoreFor = [](llvm::StringRef profilePath) -> std::optional<double> {
+    mlir::MLIRContext context;
+    context.getOrLoadDialect<mlir::triton::TritonDialect>();
+    auto module = parseModule(context, kF16DotModule);
+    if (!module)
+      return std::nullopt;
+    SelectSimdSimtCostModelPassOptions options;
+    options.mode = "report";
+    options.profilePath = profilePath.str();
+    options.actualTarget = "Ascend950PR_9579";
+    options.numWarps = 4;
+    options.compileOn91095 = true;
+    if (!runPasses(*module, createSelectSimdSimtCostModelPass(options)))
+      return std::nullopt;
+    auto attr = (*module)->getAttrOfType<mlir::FloatAttr>(
+        "ascend.simt_costmodel.all_simd_score");
+    if (!attr)
+      return std::nullopt;
+    return attr.getValue().convertToDouble();
+  };
+
+  // Copy of the shipped 950PR profile with the nd2nz block textually removed:
+  // the calibration block sits directly before independent_loop_load_group.
+  llvm::ErrorOr<std::unique_ptr<llvm::MemoryBuffer>> profileBuffer =
+      llvm::MemoryBuffer::getFile(TRITON_ASCEND_950PR_TEST_PROFILE_PATH);
+  ASSERT_TRUE(profileBuffer && !profileBuffer->get()->getBuffer().empty());
+  llvm::StringRef raw = profileBuffer->get()->getBuffer();
+  const size_t begin = raw.find("\"nd2nz_fractal_load\"");
+  ASSERT_NE(begin, std::string::npos);
+  const size_t end = raw.find("\"independent_loop_load_group\"", begin);
+  ASSERT_NE(end, std::string::npos);
+  const std::string stripped = (raw.substr(0, begin) + raw.substr(end)).str();
+
+  // The stripped profile must live in the SAME directory as the original:
+  // its dependent profile references (prefixscan, ...) resolve relative to
+  // the profile file's directory.
+  llvm::StringRef profileDir =
+      llvm::sys::path::parent_path(TRITON_ASCEND_950PR_TEST_PROFILE_PATH);
+  llvm::SmallString<160> strippedPattern(profileDir);
+  llvm::sys::path::append(strippedPattern, "ut_950pr_no_nd2nz-%%%%%%.json");
+  llvm::SmallString<160> strippedPath;
+  int strippedFd = -1;
+  ASSERT_FALSE(
+      llvm::sys::fs::createUniqueFile(strippedPattern, strippedFd, strippedPath));
+  {
+    llvm::raw_fd_ostream strippedFile(strippedFd, true);
+    strippedFile << stripped;
+  }
+
+  auto calibrated = allSimdScoreFor(TRITON_ASCEND_950PR_TEST_PROFILE_PATH);
+  auto generic = allSimdScoreFor(strippedPath);
+  llvm::sys::fs::remove(strippedPath);
+  ASSERT_TRUE(calibrated);
+  ASSERT_TRUE(generic);
+  EXPECT_NE(*calibrated, *generic);
+  // Both 16KB operands: calibrated max(bytes/rate, floor)=100 per copy
+  // versus generic setup+bytes=105.31+16384/167.56=203.1 — the calibrated
+  // score must be the lower one.
+  EXPECT_LT(*calibrated, *generic);
 }

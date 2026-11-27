@@ -1325,6 +1325,70 @@ static void mapCompositeDotPaths(StageWorkload &work,
   }
 }
 
+/// Transfer ownership of cube dot-operand GM->L1 loads onto the measured
+/// ND2NZ curve (nd2nz_aic_dav_c310_v2), never price them twice — same
+/// ownership-transfer idiom as mapCompositeDotPaths: the covered bytes and
+/// operations leave the generic GM-load pool (including the continuous-curve
+/// pool) and are charged by max(bytes/rate, floor) instead.  Masked,
+/// indirect or out-of-domain loads keep the generic setup+bytes law.
+static void mapNd2nzDotOperandLoads(StageWorkload &work,
+                                    const StageModeProfile &profile,
+                                    StageResourceCycles &resources) {
+  if (!profile.nd2nzFractalLoad.enabled())
+    return;
+  const auto &nd2nz = profile.nd2nzFractalLoad;
+  for (auto &access : work.memoryAccesses) {
+    if (access.store || access.count <= 0.0 || !access.consumedByDotOperand ||
+        access.masked || access.addressDependsOnLoadedIndex ||
+        access.addressHasNonAffineTensorComputation ||
+        access.addressHasTensorControlFlowSelection ||
+        access.elementBits != nd2nz.elementBits)
+      continue;
+    // Static tile shape is required, but strides are not: describeMemoryAccess
+    // leaves them unknown for plain-pointer loads, and the measured total-bytes
+    // curve is stride-independent inside the calibrated regime (the sweep held
+    // row pitch and alignment constant in cost).
+    if (access.shape.empty() ||
+        !llvm::all_of(access.shape, [](int64_t extent) { return extent > 0; }))
+      continue;
+    int64_t elements = 1;
+    bool overflowed = false;
+    for (int64_t extent : access.shape) {
+      if (elements > std::numeric_limits<int64_t>::max() / extent) {
+        overflowed = true;
+        break;
+      }
+      elements *= extent;
+    }
+    if (overflowed)
+      continue;
+    const int64_t bytes = elements * (access.elementBits / 8);
+    if (bytes < nd2nz.validMinBytes || bytes > nd2nz.validMaxBytes)
+      continue;
+    const double count = access.count;
+    const double streamCycles =
+        static_cast<double>(bytes) / nd2nz.streamBytesPerCycle;
+    const double floor = bytes <= nd2nz.floorSmallMaxBytes
+                             ? nd2nz.floorSmallCycles
+                             : nd2nz.floorMidCycles;
+    resources.load += count * std::ceil(std::max(streamCycles, floor));
+    const double warps =
+        llvm::divideCeil(elements, int64_t(32)) * count;
+    work.loadBytes = std::max(0.0, work.loadBytes - static_cast<double>(bytes) * count);
+    work.loadOperations = std::max(0.0, work.loadOperations - count);
+    work.loadWarpInstructions =
+        std::max(0.0, work.loadWarpInstructions - warps);
+    work.issueElements = std::max(0.0, work.issueElements - 32 * warps);
+    if (access.isFlatContiguous()) {
+      const std::pair<int64_t, int64_t> shapeKey{bytes, elements};
+      auto found = work.continuousLoadCounts.find(shapeKey);
+      if (found != work.continuousLoadCounts.end())
+        found->second = std::max(0.0, found->second - count);
+    }
+    access.count = 0.0;
+  }
+}
+
 // v3.1 warp-shape-aware SIMT 1D scan cost.  The ScanOpToLLVM lowering has
 // three structural regimes (single-warp fast path / cross-warp Sklansky merge
 // / general path) keyed off N and the kernel warp count; the segment cost
@@ -1359,6 +1423,8 @@ mapWorkload(const LogicalStage &stage, const StageModeProfile &profile,
   }
   if (wholeSimt)
     mapCompositeDotPaths(work, profile, superblockFactor, resources);
+  if (simd)
+    mapNd2nzDotOperandLoads(work, profile, resources);
   resources.setup = work.paysKernelSetup ? profile.setupCycles : 0.0;
   if (simd) {
     StageWorkload completionWork = work;

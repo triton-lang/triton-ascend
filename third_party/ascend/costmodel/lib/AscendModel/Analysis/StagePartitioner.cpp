@@ -1112,6 +1112,20 @@ static void accumulateOneOperation(
       }
       paths.push_back(*path);
     }
+    // Dtype-agnostic cube ND2NZ candidate: every use feeds a tt.dot /
+    // tt.dot_scaled lhs/rhs slot in the same block.  Unlike
+    // dotConsumerPaths this carries no composite-profile claim; the
+    // calibrated pricing gate still checks dtype, mask and domain.
+    if (name == "tt.load") {
+      work.memoryAccesses.back().consumedByDotOperand =
+          !result.use_empty() &&
+          llvm::all_of(result.getUses(), [operation](OpOperand &use) {
+            Operation *consumer = use.getOwner();
+            return consumer->getBlock() == operation->getBlock() &&
+                   isDotOperationName(consumer->getName().getStringRef()) &&
+                   use.getOperandNumber() < 2;
+          });
+    }
     const bool indirect =
         name == "tt.gather" || isLoadedIndexDependentMemoryOp(operation);
     work.memoryAccesses.back().addressDependsOnLoadedIndex = indirect;

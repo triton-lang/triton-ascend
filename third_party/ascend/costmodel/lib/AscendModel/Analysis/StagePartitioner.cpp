@@ -1152,6 +1152,37 @@ static void accumulateOneOperation(
       }
       paths.push_back(*path);
     }
+    // Dtype-agnostic cube ND2NZ candidate: every use feeds a tt.dot /
+    // tt.dot_scaled lhs/rhs slot in the same block, either directly or
+    // through a chain of tt.trans ops — an ND2NZ fractal descriptor
+    // performs the layout transform in hardware, so a transposed dot
+    // operand is priced by the same calibrated curve as a direct one.
+    // Unlike dotConsumerPaths this carries no composite-profile claim;
+    // the calibrated pricing gate still checks dtype, mask and domain.
+    if (name == "tt.load") {
+      auto reachesDotOperand = [&](Value v, unsigned transDepth,
+                                   auto &&reachesDotOperand) -> bool {
+        for (OpOperand &use : v.getUses()) {
+          Operation *consumer = use.getOwner();
+          if (consumer->getBlock() != operation->getBlock())
+            return false;
+          llvm::StringRef consumerName = consumer->getName().getStringRef();
+          if (consumerName == "tt.trans") {
+            if (transDepth >= 4 || consumer->getNumResults() != 1 ||
+                !reachesDotOperand(consumer->getResult(0), transDepth + 1,
+                                   reachesDotOperand))
+              return false;
+            continue;
+          }
+          if (!isDotOperationName(consumerName) || use.getOperandNumber() >= 2)
+            return false;
+        }
+        return true;
+      };
+      work.memoryAccesses.back().consumedByDotOperand =
+          !result.use_empty() &&
+          reachesDotOperand(result, 0, reachesDotOperand);
+    }
     const bool indirect =
         name == "tt.gather" || isLoadedIndexDependentMemoryOp(operation);
     work.memoryAccesses.back().addressDependsOnLoadedIndex = indirect;

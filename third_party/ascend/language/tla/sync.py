@@ -28,11 +28,13 @@ synchronization and buffer rotation. SIMD memory barriers are managed separately
 
 import enum
 
-from triton.language.core import builtin, _unwrap_if_constexpr, tensor, int64
+from .view import view
+
+from triton.language.core import builtin, _unwrap_if_constexpr, tensor, int1, int32, int64
 
 __all__ = [
     "barrier", "set_flag", "wait_flag", "sync_all", "block_set_flag", "block_wait_flag", "mutex_lock", "mutex_unlock",
-    "sub_block_id", "MODE", "PIPE"
+    "sub_block_id", "pbarrier_arrive", "pbarrier_wait", "pbarrier_try_wait", "create_pbarriers", "MODE", "PIPE"
 ]
 
 # Hardware ID bounds. The C++ builder further narrows the INTRA upper bound
@@ -290,3 +292,104 @@ def mutex_unlock(bufid, pipe, mode=False, _semantic=None):
 def sub_block_id(_semantic=None):
     """Index of the current AIV sub-block within its associated Cube block."""
     return tensor(_semantic.builder.create_tla_get_sub_block_idx(), int64)
+
+
+def create_pbarriers(count=1, *, device="npu"):
+    """Allocate zeroed counting barriers on the host for an Ascend950 kernel.
+
+    Pass the returned tensor directly to the kernel. Its shape is (count,).
+    After completion, read the counts by logical index or with .cpu().tolist().
+    """
+    import torch
+    from triton._C.libtriton.ascend import ir as ascend_ir
+
+    if type(count) is not int or count <= 0:
+        raise ValueError("pbarrier count must be a positive integer")
+    device = torch.device(device)
+    if device.type != "npu":
+        raise ValueError("pbarriers require an NPU device")
+    with torch.npu.device(device):
+        pitch = ascend_ir._pbarrier_stride(torch.npu.get_device_name())
+        storage = torch.zeros(count * pitch, dtype=torch.int32, device=device)
+        return storage[::pitch]
+
+
+def _pbarrier_slot(barriers, index, semantic):
+    if not isinstance(barriers, tensor) or not barriers.dtype.is_ptr() or barriers.dtype.element_ty != int32:
+        raise TypeError("pbarrier expects the i32 GM pointer returned by create_pbarriers")
+    index = _unwrap_if_constexpr(index)
+    if isinstance(index, tensor):
+        if index.type.is_block() or not index.dtype.is_int() or index.dtype.is_bool():
+            raise TypeError("pbarrier index must be an integer scalar")
+    elif type(index) is not int:
+        raise TypeError("pbarrier index must be an integer scalar")
+    elif not 0 <= index <= int64.get_int_max_value():
+        raise ValueError("pbarrier index must be nonnegative and fit in i64")
+    pitch = semantic.builder.get_tla_pbarrier_stride()
+    return view(barriers, (1,), strides=(pitch,), offsets=(index,), _semantic=semantic).handle
+
+
+def _pbarrier_threshold(value, semantic):
+    """Threshold: a compile-time int folds to an immediate, a scalar stays i32."""
+    value = _unwrap_if_constexpr(value)
+    if isinstance(value, tensor):
+        if value.type.is_block() or not value.dtype.is_int() or value.dtype.is_bool():
+            raise TypeError("pbarrier threshold must be an integer scalar (not bool)")
+        return semantic.cast(value, int32).handle
+    if type(value) is not int:
+        raise TypeError("pbarrier threshold must be a compile-time int or an integer scalar")
+    if not 1 <= value <= int32.get_int_max_value():
+        raise ValueError("pbarrier threshold must be positive and fit in i32")
+    return value
+
+
+@builtin
+def pbarrier_arrive(barriers, index, _semantic=None):
+    """Signal arrival at a counting barrier in Global Memory.
+
+    Complete GM writes issued by this execution context, then increment its
+    selected counter. Clean dirty scalar payload lines before arrival.
+    Each executing AIC or AIV sub-block contributes one arrival.
+
+    :param barriers: Kernel argument backed by :func:`create_pbarriers`.
+    :param index: In-bounds counter index, a constant or runtime scalar integer.
+    """
+    _semantic.builder.create_tla_pbarrier_arrive(_pbarrier_slot(barriers, index, _semantic))
+
+
+@builtin
+def pbarrier_wait(barriers, index, threshold, _semantic=None):
+    """Block until a counting barrier reaches ``threshold`` arrivals.
+
+    Returns after observing at least ``threshold`` arrivals and acquiring the
+    published data. The caller must ensure the producers can run while
+    consumers wait. The counter counts all arrivals, including those of a
+    faster producer in a later iteration. Use a separate counter per phase
+    when arrivals from different phases can overlap.
+
+    :param barriers: Counter array as for :func:`pbarrier_arrive`.
+    :param index: In-bounds counter index.
+    :param threshold: Constant or runtime scalar integer in [1, 2**31 - 1].
+        The total arrivals per counter must also fit in signed i32.
+    """
+    _semantic.builder.create_tla_pbarrier_wait(_pbarrier_slot(barriers, index, _semantic),
+                                               _pbarrier_threshold(threshold, _semantic))
+
+
+@builtin
+def pbarrier_try_wait(barriers, index, threshold, _semantic=None):
+    """Probe a counting barrier once, without blocking.
+
+    Lets a scheduler take other work instead of occupying a core on a barrier
+    that is not ready, which is what a work-stealing loop over several
+    barriers needs.
+
+    :param barriers: Base of the counter array, as for :func:`pbarrier_arrive`.
+    :param index: Barrier to probe, a constant or a runtime scalar integer.
+    :param threshold: Expected arrivals as for :func:`pbarrier_wait`.
+    :return: Whether the barrier has reached its threshold.
+    :rtype: triton.language.tensor of int1
+    """
+    return tensor(
+        _semantic.builder.create_tla_pbarrier_try_wait(_pbarrier_slot(barriers, index, _semantic),
+                                                       _pbarrier_threshold(threshold, _semantic)), int1)

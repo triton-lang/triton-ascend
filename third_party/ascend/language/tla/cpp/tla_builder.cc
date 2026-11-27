@@ -120,6 +120,28 @@ Value predicateByteView(TLABuilder &self, Value ptr, Value byteOffset) {
   return self.create<memref::ViewOp>(bitsTy, ptr, byteOffset, ValueRange{});
 }
 
+// Host allocation and kernel indexing must select the same layout.
+int64_t pbarrierStride(const std::string &target) {
+  if (!AscendNPUIROpBuilder::is_910_95(target))
+    throw std::invalid_argument("pbarrier requires an Ascend950 target");
+  return hivm::CreatePBarriersOp::kDefaultStride;
+}
+
+// Threshold: a compile-time int stays an attribute so it folds to an
+// immediate; a runtime scalar is forwarded as an i32 value.
+std::pair<IntegerAttr, Value> getPBarrierThreshold(TLABuilder &self,
+                                                   const py::object &value) {
+  auto &b = self.getBuilder();
+  if (py::isinstance<py::int_>(value) && !py::isinstance<py::bool_>(value)) {
+    auto threshold = value.cast<int32_t>();
+    return {b.getI32IntegerAttr(threshold), Value{}};
+  }
+  auto v = value.cast<Value>();
+  if (!v.getType().isInteger(32))
+    throw std::invalid_argument("pbarrier threshold must be an i32 scalar");
+  return {IntegerAttr{}, v};
+}
+
 // Core type of the enclosing TLA core-mode scope, defaulting to the AIV
 // (vector) core that plain TLA kernels run on.
 hivm::TCoreType enclosingCoreType(OpBuilder &builder) {
@@ -567,6 +589,7 @@ void init_tla_builder(py::module &&m) {
       .def_readonly("has_multi_buffer", &TLAKernelFeatures::hasMultiBuffer)
       .def_readonly("uses_pipeline", &TLAKernelFeatures::usesPipeline)
       .def_readonly("pipeline_preload", &TLAKernelFeatures::pipelinePreload);
+  m.def("_pbarrier_stride", &pbarrierStride, py::arg("target"));
   m.def("get_tla_kernel_features", &getTLAKernelFeatures, py::arg("module"));
   m.def("lower_tla_sync_all", &lowerTlaSyncAll, py::arg("module"));
   py::class_<TLABuilder, AscendNPUIROpBuilder>(
@@ -649,6 +672,38 @@ void init_tla_builder(py::module &&m) {
             createBufferSync<hivm::RlsBufOp>(self, buf_id, pipe, nonblocking);
           },
           py::arg("buf_id"), py::arg("pipe"), py::arg("nonblocking") = false)
+      // The Python builtin selects a single slot before emitting the HIVM op.
+      .def("get_tla_pbarrier_stride", [](TLABuilder &self) {
+        return pbarrierStride(self.target);
+      })
+      .def(
+          "create_tla_pbarrier_arrive",
+          [](TLABuilder &self, Value barriers) {
+            self.create<hivm::PBarrierArriveOp>(
+                barriers, self.create<arith::ConstantIndexOp>(0));
+          },
+          py::arg("barriers"))
+      .def(
+          "create_tla_pbarrier_wait",
+          [](TLABuilder &self, Value barriers,
+             const py::object &threshold) {
+            auto [attr, value] = getPBarrierThreshold(self, threshold);
+            self.create<hivm::PBarrierWaitOp>(
+                barriers, self.create<arith::ConstantIndexOp>(0), attr, value);
+          },
+          py::arg("barriers"), py::arg("threshold"))
+      .def(
+          "create_tla_pbarrier_try_wait",
+          [](TLABuilder &self, Value barriers,
+             const py::object &threshold) -> Value {
+            auto [attr, value] = getPBarrierThreshold(self, threshold);
+            return self
+                .create<hivm::PBarrierTryWaitOp>(
+                    self.getBuilder().getI1Type(),
+                    barriers, self.create<arith::ConstantIndexOp>(0), attr, value)
+                .getResult();
+          },
+          py::arg("barriers"), py::arg("threshold"))
       // SIMD vector-register ops (AVE dialect, ave.hir.*).
       .def(
           "create_simd_vgatherb",

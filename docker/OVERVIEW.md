@@ -4,7 +4,7 @@
 
 ## Quick Reference
 
-- Triton-Ascend is maintained by[triton-ascend Code Repository](https://github.com/triton-lang/triton-ascend/)
+- Triton-Ascend is maintained by [triton-ascend Code Repository](https://github.com/triton-lang/triton-ascend/)
 - Where to get help
     - [triton-Ascend Code Repository](https://github.com/triton-lang/triton-ascend/)
     - [Triton-Ascend Data Website](https://triton-ascend.readthedocs.io/zh-cn/latest/index.html)
@@ -20,7 +20,7 @@ Triton-Ascend is a Triton compilation framework built for the Ascend platform, a
 
 ## Tag specifications
 
-Tags follow the following format：<br/>
+Tags follow the following format: <br/>
 `{triton-ascend version}-{CANN version}-{torch_npu version}-{applicable product}-{os version}-{python version}`
 
 | Field                 | Example Value               |

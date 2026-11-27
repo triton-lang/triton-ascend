@@ -1,8 +1,8 @@
-# Libdevice 开发者手册
+# Libdevice开发者手册
 
-## SIMT 编译示例
+## SIMT编译示例
 
-使用 SIMT 编译的 Triton Kernel 示例。通过 Kernel 启动参数设置 `compile_mode='simt_only'`，即可启用纯 SIMT 编译。
+使用SIMT编译的Triton Kernel示例。通过Kernel启动参数设置 `compile_mode='simt_only'`，即可启用纯SIMT编译。
 
 ```python
 # Enable libdevice SIMT compilation
@@ -257,7 +257,7 @@ triton.language.extra.cann.libdevice.atan(x, _builder=None)
 
 ### OP概述
 
-反正切函数，计算 x / y 的反正切值。
+反正切函数，计算x / y的反正切值。
 
 原型：
 
@@ -270,7 +270,7 @@ triton.language.extra.cann.libdevice.atan2(x, y, _builder=None)
 - x: `float32`
 - y: `float32`
 
-返回值： `tl.tensor`, 返回 x / y 的反正切值，取值范围 \[-π, π] 弧度。
+返回值： `tl.tensor`, 返回x / y的反正切值，取值范围 \[-π, π] 弧度。
 
 返回类型：`float32`
 
@@ -324,7 +324,7 @@ triton.language.extra.cann.libdevice.brev(x, _builder=None)
 
 ### OP概述
 
-字节排列操作，从两个32位整数中选择字节组成新整数。输入整数 x 和 y 的字节顺序如下。
+字节排列操作，从两个32位整数中选择字节组成新整数。输入整数 x 和 y 的字节顺序如下:
 
 ```cpp
 input[0] = x<7:0>     input[1] = x<15:8>
@@ -333,7 +333,7 @@ input[4] = y<7:0>     input[5] = y<15:8>
 input[6] = y<23:16>   input[7] = y<31:24>
 ```
 
-字节选择参数 s 为32位整数，各比特位与字节选择对应关系如下。
+字节选择参数 s 为32位整数，各比特位与字节选择对应关系如下:
 
 ```cpp
 selector[0] = s<2:0>    selector[1] = s<6:4>
@@ -420,7 +420,7 @@ triton.language.extra.cann.libdevice.clz(x, _builder=None)
 
 - x: `int32`
 
-返回值： `tl.tensor`, 返回输入参数的前导零数量。范围 \[0, 32]。
+返回值： `tl.tensor`, 返回输入参数的前导零数量，范围 \[0, 32]。
 
 返回类型：`int32`
 
@@ -430,7 +430,7 @@ triton.language.extra.cann.libdevice.clz(x, _builder=None)
 
 ### OP概述
 
-生成一个浮点数，其绝对值等于 x 的绝对值，符号与 y 相同。
+生成一个浮点数，其绝对值等于x的绝对值，符号与y相同。
 
 原型：
 
@@ -443,7 +443,7 @@ triton.language.extra.cann.libdevice.copysign(x, y, _builder=None)
 - x: `float32`
 - y: `float32`
 
-返回值： `tl.tensor`, 返回一个浮点数，其绝对值等于 x 的绝对值，符号与 y 相同。
+返回值： `tl.tensor`, 返回一个浮点数，其绝对值等于x的绝对值，符号与y相同。
 
 返回类型：`float32`
 
@@ -677,7 +677,7 @@ triton.language.extra.cann.libdevice.erf(x, _builder=None)
 
 ### OP概述
 
-计算输入参数的互补误差函数值，即 1 - erf(x)。
+计算输入参数的互补误差函数值，即1 - erf(x)。
 
 原型：
 
@@ -699,7 +699,7 @@ triton.language.extra.cann.libdevice.erfc(x, _builder=None)
 
 ### OP概述
 
-逆互补误差函数，找到满足 x = erfc(y) 的值 y。
+逆互补误差函数，找到满足x = erfc(y)的值y。
 
 原型：
 
@@ -743,7 +743,7 @@ triton.language.extra.cann.libdevice.erfcx(x, _builder=None)
 
 ### OP概述
 
-逆误差函数，找到满足 x = erf(y) 的值 y。
+逆误差函数，找到满足x = erf(y)的值y。
 
 原型：
 
@@ -765,7 +765,7 @@ triton.language.extra.cann.libdevice.erfinv(x, _builder=None)
 
 ### OP概述
 
-指数函数，计算 e 的 x 次方。
+指数函数，计算e的x次方。
 
 原型：
 
@@ -777,7 +777,7 @@ triton.language.extra.cann.libdevice.exp(x, _builder=None)
 
 - x: `float32`
 
-返回值： `tl.tensor`, 返回 e 的 x 次方的计算结果。
+返回值： `tl.tensor`, 返回e的x次方的计算结果。
 
 返回类型：`float32`
 
@@ -787,7 +787,7 @@ triton.language.extra.cann.libdevice.exp(x, _builder=None)
 
 ### OP概述
 
-以 10 为底的指数函数，计算 10 的 x 次方。
+以 10 为底的指数函数，计算10的x次方。   
 
 原型：
 
@@ -799,7 +799,7 @@ triton.language.extra.cann.libdevice.exp10(x, _builder=None)
 
 - x: `float32`
 
-返回值： `tl.tensor`, 返回 10 的 x 次方的计算结果。
+返回值： `tl.tensor`, 返回10的x次方的计算结果。
 
 返回类型：`float32`
 
@@ -809,7 +809,7 @@ triton.language.extra.cann.libdevice.exp10(x, _builder=None)
 
 ### OP概述
 
-以 2 为底的指数函数，计算 2 的 x 次方。
+以 2 为底的指数函数，计算2的x次方。
 
 原型：
 
@@ -821,7 +821,7 @@ triton.language.extra.cann.libdevice.exp2(x, _builder=None)
 
 - x: `float32`
 
-返回值： `tl.tensor`, 返回 2 的 x 次方的计算结果。
+返回值： `tl.tensor`, 返回2的x次方的计算结果。
 
 返回类型：`float32`
 
@@ -831,7 +831,7 @@ triton.language.extra.cann.libdevice.exp2(x, _builder=None)
 
 ### OP概述
 
-计算 e 的 x 次方减 1 的结果。
+计算e的x次方减1的结果。
 
 原型：
 
@@ -843,7 +843,7 @@ triton.language.extra.cann.libdevice.expm1(x, _builder=None)
 
 - x: `float32`
 
-返回值： `tl.tensor`, 返回 e 的 x 次方减 1 的计算结果。
+返回值： `tl.tensor`, 返回e的x次方减1的计算结果。 
 
 返回类型：`float32`
 
@@ -932,7 +932,7 @@ triton.language.extra.cann.libdevice.fast_exp10f(x, _builder=None)
 
 - x: `float32`
 
-返回值： `tl.tensor`, 返回快速近似以 10 为底的指数函数的结果。
+返回值： `tl.tensor`, 返回快速近似以10为底的指数函数的结果。
 
 返回类型：`float32`
 
@@ -964,7 +964,7 @@ triton.language.extra.cann.libdevice.fast_logf(x, _builder=None)
 
 ### OP概述
 
-快速近似以 10 为底的对数函数。
+快速近似以10为底的对数函数。
 
 原型：
 
@@ -976,7 +976,7 @@ triton.language.extra.cann.libdevice.fast_log10f(x, _builder=None)
 
 - x: `float32`
 
-返回值： `tl.tensor`, 返回快速近似以 10 为底的对数函数的结果。
+返回值： `tl.tensor`, 返回快速近似以10为底的对数函数的结果。
 
 返回类型：`float32`
 
@@ -986,7 +986,7 @@ triton.language.extra.cann.libdevice.fast_log10f(x, _builder=None)
 
 ### OP概述
 
-快速近似以 2 为底的对数函数。
+快速近似以2为底的对数函数。
 
 原型：
 
@@ -998,7 +998,7 @@ triton.language.extra.cann.libdevice.fast_log2f(x, _builder=None)
 
 - x: `float32`
 
-返回值： `tl.tensor`, 返回快速近似以 2 为底的对数函数的结果。
+返回值： `tl.tensor`, 返回快速近似以2为底的对数函数的结果。
 
 返回类型：`float32`
 
@@ -1075,7 +1075,7 @@ triton.language.extra.cann.libdevice.fast_tanf(x, _builder=None)
 
 ### OP概述
 
-使用快速近似算法计算 x 的双曲正切值。
+使用快速近似算法计算x的双曲正切值。
 
 原型：
 
@@ -1087,7 +1087,7 @@ triton.language.extra.cann.libdevice.fast_tanhf(x, _builder=None)
 
 - x: `float32`
 
-返回值： `tl.tensor`, 返回 x 的双曲正切快速近似值。
+返回值： `tl.tensor`, 返回x的双曲正切快速近似值。
 
 返回类型：`float32`
 
@@ -1097,7 +1097,7 @@ triton.language.extra.cann.libdevice.fast_tanhf(x, _builder=None)
 
 ### OP概述
 
-计算 x 与 y 的正差。当 x > y 时，返回 x - y，否则返回 0。
+计算x与y的正差。当x > y时，返回x - y，否则返回0。
 
 原型：
 
@@ -1110,7 +1110,7 @@ triton.language.extra.cann.libdevice.fdim(x, y, _builder=None)
 - x: `float32`
 - y: `float32`
 
-返回值： `tl.tensor`, 返回 x 与 y 之间的正差。
+返回值： `tl.tensor`, 返回x与y之间的正差。
 
 返回类型：`float32`
 
@@ -1154,7 +1154,7 @@ triton.language.extra.cann.libdevice.finitef(x, _builder=None)
 
 - x: `float32`
 
-返回值： `tl.tensor`, 若输入为有限值返回 True，否则返回 False。
+返回值： `tl.tensor`, 若输入为有限值，返回True，否则返回False。
 
 返回类型：`bool`
 
@@ -1208,7 +1208,7 @@ triton.language.extra.cann.libdevice.float_as_uint(x, _builder=None)
 
 ### OP概述
 
-使用最近偶数舍入模式将 x 从 32 位浮点数转换为 16 位浮点数。
+使用最近偶数舍入模式将x从32位浮点数转换为16位浮点数。
 
 原型：
 
@@ -1220,7 +1220,7 @@ triton.language.extra.cann.libdevice.float2half_rn(x, _builder=None)
 
 - x: `float32`
 
-返回值： `tl.tensor`, 返回转换后的 16 位浮点数。
+返回值： `tl.tensor`, 返回转换后的16位浮点数。
 
 返回类型：`float16`
 
@@ -3207,7 +3207,7 @@ triton.language.extra.cann.libdevice.signbit(x, _builder=None)
 
 ### OP概述
 
-计算输入参数 x （弧度）的正弦值。
+计算输入参数 x（弧度）的正弦值。
 
 原型：
 

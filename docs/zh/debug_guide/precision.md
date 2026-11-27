@@ -12,48 +12,7 @@
 
 3. **对比判断**：使用`torch.testing.assert_close`判断是否满足精度要求
 
-### 示例：向量加法（Vector Add）
-
-```text
-import torch
-import torch_npu
-import triton
-import triton.language as tl
-
-
-def test_vector_add(n, dtype):
-    # 1. 输入数据
-    x = torch.randn(n, dtype=dtype, device="cpu")
-    y = torch.randn(n, dtype=dtype, device="cpu")
-
-    # 2. 参考结果（PyTorch CPU）
-    torch_ref = x + y
-
-    # 3. Triton kernel
-    @triton.jit
-    def add_kernel(in0_ptr, in1_ptr, out_ptr, n: tl.constexpr):
-        idx = tl.arange(0, n)
-        a = tl.load(in0_ptr + idx)
-        b = tl.load(in1_ptr + idx)
-        tl.store(out_ptr + idx, a + b)
-
-    def triton_func(x, y):
-        x_dev = x.npu()
-        y_dev = y.npu()
-        out = torch.empty_like(x_dev)
-        add_kernel[(1,)](x_dev, y_dev, out, n=x.numel())
-        return out
-
-    triton_cal = triton_func(x, y)
-
-    # 4. 精度对比
-    compare_precision(triton_cal.cpu(), torch_ref)
-
-# 5. 运行测试
-test_vector_add(16,torch.float16)
-```
-
-## 2. 精度对比函数
+### 精度对比函数
 
 ```python
 def compare_precision(cal, ref, rtol=1e-3, atol=1e-3):
@@ -93,7 +52,50 @@ def compare_precision(cal, ref, rtol=1e-3, atol=1e-3):
     print(f"dtype: {tensor_dtype} — Precision check passed.")
 ```
 
-## 3. 精度判定标准
+### 示例：向量加法（Vector Add）
+
+> 注：示例中调用了 `compare_precision`，需按“先定义、后调用”的顺序拼接代码：先定义 `compare_precision`，再定义并调用 `test_vector_add`。
+
+```python
+import torch
+import torch_npu
+import triton
+import triton.language as tl
+
+
+def test_vector_add(n, dtype):
+    # 1. 输入数据
+    x = torch.randn(n, dtype=dtype, device="cpu")
+    y = torch.randn(n, dtype=dtype, device="cpu")
+
+    # 2. 参考结果（PyTorch CPU）
+    torch_ref = x + y
+
+    # 3. Triton kernel
+    @triton.jit
+    def add_kernel(in0_ptr, in1_ptr, out_ptr, n: tl.constexpr):
+        idx = tl.arange(0, n)
+        a = tl.load(in0_ptr + idx)
+        b = tl.load(in1_ptr + idx)
+        tl.store(out_ptr + idx, a + b)
+
+    def triton_func(x, y):
+        x_dev = x.npu()
+        y_dev = y.npu()
+        out = torch.empty_like(x_dev)
+        add_kernel[(1,)](x_dev, y_dev, out, n=x.numel())
+        return out
+
+    triton_cal = triton_func(x, y)
+
+    # 4. 精度对比
+    compare_precision(triton_cal.cpu(), torch_ref)
+
+# 5. 运行测试
+test_vector_add(16,torch.float16)
+```
+
+## 2. 精度判定标准
 
 ### 判定规则
 
@@ -121,7 +123,7 @@ def compare_precision(cal, ref, rtol=1e-3, atol=1e-3):
 | `int8/16/32/64` | — | — | 必须完全一致（`torch.equal`） |
 | `bool` | — | — | 必须完全一致（`torch.equal`） |
 
-## 4. 注意事项
+## 3. 注意事项
 
 ### NaN / Inf处理
 

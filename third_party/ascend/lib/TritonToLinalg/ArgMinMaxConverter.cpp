@@ -173,12 +173,14 @@ struct FoldOneHotGatherAfterReduceWithIndex
     if (op.getDimensionsAttr() != reduceWithIndex.getDimensionsAttr())
       return failure();
 
-    Value maxInput = reduceWithIndex.getInputs()[0];
-    auto selectOp = maxInput.getDefiningOp<arith::SelectOp>();
-    if (selectOp && selectOp.getTrueValue() != logits &&
-        selectOp.getFalseValue() != logits)
+    // Fold is valid only if `max` is the logit the one-hot gather selects:
+    // no mask, or a -inf fill that argmax can never select (issue #2585).
+    if (!matchMaxReplacesGather(reduceWithIndex.getInputs()[0], logits))
       return failure();
-    if (!selectOp && maxInput != logits)
+
+    // ... and only if the one-hot row has exactly one set bit.
+    if (!matchUniqueIndexSource(arangeBase,
+                                getReducedExtent(op, reduceWithIndex)))
       return failure();
 
     if (op.getResult(0).getType() != reduceWithIndex.getResult(0).getType())
@@ -189,6 +191,64 @@ struct FoldOneHotGatherAfterReduceWithIndex
   }
 
 private:
+  /// True if `max` is also the logit selected by the one-hot gather.
+  static bool matchMaxReplacesGather(Value maxInput, Value logits) {
+    if (maxInput == logits)
+      return true;
+    auto select = maxInput.getDefiningOp<arith::SelectOp>();
+    if (!select)
+      return false;
+    Value lhs = select.getTrueValue();
+    Value rhs = select.getFalseValue();
+    if (lhs != logits && rhs != logits)
+      return false;
+    return isNegativeInfSplat(lhs == logits ? rhs : lhs);
+  }
+
+  /// True if `index` is a tt.make_range not replicated along the reduced
+  /// dimension. A dynamic extent (-1) is accepted.
+  static bool matchUniqueIndexSource(Value index, int64_t extent) {
+    auto generic = index.getDefiningOp<linalg::GenericOp>();
+    if (!generic || !generic->hasAttr("tt.from_make_range"))
+      return false;
+    auto size = generic->getAttrOfType<IntegerAttr>("tt.make_range_size");
+    if (!size)
+      return false;
+    return extent < 0 || size.getInt() == extent;
+  }
+
+  /// Size of the reduced dimension, or -1 if unknown.
+  static int64_t getReducedExtent(linalg::ReduceOp sumOp,
+                                  linalg::ReduceOp reduceWithIndex) {
+    if (sumOp.getDimensions().size() != 1)
+      return -1;
+    auto inputType =
+        dyn_cast<RankedTensorType>(reduceWithIndex.getInputs()[0].getType());
+    if (!inputType || !inputType.hasStaticShape())
+      return -1;
+    return inputType.getDimSize(sumOp.getDimensions()[0]);
+  }
+
+  /// True for a -inf splat, directly or through a linalg.fill.
+  static bool isNegativeInfSplat(Value value) {
+    if (auto fill = value.getDefiningOp<linalg::FillOp>()) {
+      if (fill.getInputs().empty())
+        return false;
+      value = fill.getInputs()[0];
+    }
+    auto constant = value.getDefiningOp<arith::ConstantOp>();
+    if (!constant)
+      return false;
+    Attribute attr = constant.getValue();
+    if (auto dense = dyn_cast<DenseElementsAttr>(attr)) {
+      if (!dense.isSplat())
+        return false;
+      attr = dense.getSplatValue<Attribute>();
+    }
+    auto floatAttr = dyn_cast<FloatAttr>(attr);
+    return floatAttr && floatAttr.getValue().isNegInfinity();
+  }
+
   static bool isAddFReduction(linalg::ReduceOp op) {
     Region &region = op.getRegion();
     if (!region.hasOneBlock())

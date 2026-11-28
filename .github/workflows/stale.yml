@@ -4,34 +4,80 @@ on:
   schedule:
     - cron: "37 3 * * *" # Runs daily at UTC 3:37
   workflow_dispatch:       # Manual trigger supported
+  issue_comment:
+    types: [created]
 
 permissions:
   issues: write
   pull-requests: write
 
 jobs:
-  stale:
+  remove-wait-feedback-on-comment:
+    if: ${{ github.event_name == 'issue_comment' && contains(github.event.issue.labels.*.name, 'wait-feedback') }}
     runs-on: ubuntu-latest
+    permissions:
+      issues: write
     steps:
-      - uses: actions/stale@v9
-        with:
-          # Issues
-          days-before-issue-stale: 30
-          days-before-issue-close: 7
-          stale-issue-label: "stale"
-          stale-issue-message: >
-            This issue has been automatically marked as **stale** because it has not had
-            recent activity in the past 30 days. It will be closed in 14 days if no further
-            activity occurs. To keep it open, simply leave a comment and the stale label
-            will be removed automatically.
-          close-issue-message: >
-            This issue has been automatically closed due to prolonged inactivity.
-            If the problem still exists, feel free to reopen or create a new issue.
+      # When an issue tagged with "wait-feedback" receives a new response, remove the label.
+      - run: gh issue edit "${{ github.event.issue.number }}" --remove-label "wait-feedback" --repo "${{ github.repository }}"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-          # PRs
+  stale:
+    if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+      pull-requests: write
+    steps:
+      # Step 1: Only issues labeled `resolved`
+      - uses: actions/stale@v11
+        with:
+          any-of-labels: 'resolved'
+          operations-per-run: 1000
+          days-before-stale: 7
+          days-before-close: 14
+          stale-issue-label: 'stale'
+          stale-issue-message: |
+            This issue has been marked as `resolved` but has not received any feedback for some time, so it is now labeled as `stale`.
+            If you feel this was a mistake, please leave a comment to have the `stale` label removed.
+            `Stale` issues will automatically be closed after 14 days of inactivity.
+          close-issue-message: |
+            This issue is being closed due to a lack of recent activity.
+            If you have any further questions or requirements, please feel free to reopen this issue or create a new one.
+          remove-stale-when-updated: true
+          labels-to-remove-when-unstale: 'resolved'
+          days-before-pr-stale: -1
+          days-before-pr-close: -1
+
+      # Step 2: Only issues labeled `wait-feedback`
+      - uses: actions/stale@v11
+        with:
+          any-of-labels: 'wait-feedback'
+          operations-per-run: 1000
+          days-before-stale: 7
+          days-before-close: 14
+          stale-issue-label: 'stale'
+          stale-issue-message: |
+            This issue has been marked as `wait-feedback` but has not received any feedback for some time, so it is now labeled as `stale`.
+            To more accurately locate and resolve the issue, we need you to provide the relevant information mentioned above.
+            `Stale` issues will automatically be closed after 14 days of inactivity.
+          close-issue-message: |
+            This issue is being closed due to a lack of recent activity.
+            If you have any further questions or requirements, please feel free to reopen this issue or create a new one.
+          remove-stale-when-updated: true
+          labels-to-remove-when-unstale: 'wait-feedback'
+          days-before-pr-stale: -1
+          days-before-pr-close: -1
+
+      # Step 3: PRs only — timing and exemptions unchanged from prior policy
+      - uses: actions/stale@v11
+        with:
+          days-before-issue-stale: -1
+          days-before-issue-close: -1
           days-before-pr-stale: 45
           days-before-pr-close: 14
-          stale-pr-label: "stale"
+          stale-pr-label: 'stale'
           stale-pr-message: >
             This PR has been automatically marked as **stale** because it has not had
             recent activity in the past 45 days. It will be closed in 14 days if no further
@@ -40,16 +86,6 @@ jobs:
           close-pr-message: >
             This PR has been automatically closed due to prolonged inactivity.
             If it still needs to be merged, feel free to reopen.
-
-          # Labels to exempt from stale checks
-          exempt-issue-labels: "P0,bug,enhancement,community-task,tracking"
-          exempt-pr-labels: "P0,WIP"
-
-          # Auto-remove stale label when activity occurs
+          exempt-pr-labels: 'P0,WIP'
           remove-stale-when-updated: true
-
-          # Use last-update time instead of creation time
-          days-before-stale-override: true
-
-          # Per-run limit to avoid closing too many at once
           operations-per-run: 30

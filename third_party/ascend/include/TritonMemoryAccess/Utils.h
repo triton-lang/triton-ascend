@@ -66,6 +66,9 @@ FailureOr<llvm::APInt> getIntegerConstant(OpFoldResult value, unsigned width);
 /// Bounded divisibility proof from local integer expressions and hints.
 bool isKnownMultiple(OpFoldResult operand, uint64_t divisor,
                      unsigned depth = 8);
+/// Return a constant lane of the complete i64 offset tensor that is not
+/// divisible by the positive divisor, or std::nullopt if none is known.
+std::optional<int64_t> findNondivisibleOffset(Value full, int64_t divisor);
 /// Local sign proof for address decompositions. Add/mul follow the analysis's
 /// no-overflow assumption; narrowing casts do not preserve the proof.
 bool isKnownNonNegative(OpFoldResult operand, unsigned depth = 8);

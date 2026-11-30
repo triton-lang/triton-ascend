@@ -27,7 +27,6 @@
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/Diagnostics.h"
 #include "mlir/IR/Dominance.h"
-#include "mlir/IR/IRMapping.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "llvm/ADT/ScopeExit.h"
 #include <limits>
@@ -973,78 +972,6 @@ FailureOr<PtrInfo> PtrAnalysis::parseAddPtr(triton::AddPtrOp op) {
   if (failed(info))
     return failure();
   return PtrInfo(std::move(*info));
-}
-
-// Collect constant address arithmetic before folding it. A runtime input (in
-// particular a load or block argument) needs no compile-time divisibility
-// check.
-static bool collectConstantOffsetOps(Value value, llvm::DenseSet<Value> &seen,
-                                     SmallVectorImpl<Operation *> &ops) {
-  if (!seen.insert(value).second)
-    return true;
-  Operation *op = value.getDefiningOp();
-  if (!op || op->getNumResults() != 1)
-    return false;
-  if (auto type = dyn_cast<ShapedType>(value.getType());
-      type && !type.hasStaticShape())
-    return false;
-  if (!isa_and_nonnull<arith::ArithDialect>(op->getDialect()) &&
-      !isa<triton::MakeRangeOp, triton::SplatOp, triton::BroadcastOp,
-           triton::ExpandDimsOp, triton::ReshapeOp>(op))
-    return false;
-  for (Value operand : op->getOperands())
-    if (!collectConstantOffsetOps(operand, seen, ops))
-      return false;
-  ops.push_back(op);
-  return true;
-}
-
-// Fold the complete i64 offset, preserving the types (and wrapping) of each
-// source operation. Descriptor origins and strides may describe partial terms.
-static std::optional<int64_t> findNondivisibleOffset(Value full,
-                                                     int64_t divisor) {
-  if (isKnownMultiple(full, divisor))
-    return std::nullopt;
-  llvm::DenseSet<Value> seen;
-  SmallVector<Operation *> ops;
-  if (!collectConstantOffsetOps(full, seen, ops))
-    return std::nullopt;
-
-  // Remap every operand to its folded constant. Run folders on scratch IR:
-  // some of them rewrite their operands in place.
-  Block scratch;
-  OpBuilder builder(full.getContext());
-  builder.setInsertionPointToEnd(&scratch);
-  IRMapping constants;
-  for (Operation *op : ops) {
-    Value result = op->getResult(0);
-    if (isa<arith::ConstantOp>(op)) {
-      constants.map(result, result);
-    } else if (auto range = dyn_cast<triton::MakeRangeOp>(op)) {
-      auto indices = llvm::to_vector(llvm::seq<int32_t>(
-          range.getStartAttr().getInt(), range.getEndAttr().getInt()));
-      auto attr = DenseIntElementsAttr::get(range.getType(), ArrayRef(indices));
-      constants.map(result,
-                    builder.create<arith::ConstantOp>(op->getLoc(), attr));
-    } else {
-      Operation *copy = builder.clone(*op, constants);
-      SmallVector<Value> folded;
-      if (failed(builder.tryFold(copy, folded)) || folded.size() != 1 ||
-          !folded.front().getDefiningOp<arith::ConstantOp>())
-        return std::nullopt;
-      constants.map(result, folded.front());
-    }
-  }
-  auto constant = constants.lookup(full).getDefiningOp<arith::ConstantOp>();
-  auto lanes = dyn_cast<DenseIntElementsAttr>(constant.getValue());
-  if (!lanes)
-    return std::nullopt;
-  auto values = lanes.getValues<int64_t>();
-  int64_t count = lanes.isSplat() ? 1 : lanes.getNumElements();
-  for (int64_t i = 0; i < count; ++i)
-    if (values[i] % divisor)
-      return values[i];
-  return std::nullopt;
 }
 
 FailureOr<PtrInfo> PtrAnalysis::parseBitcast(triton::BitcastOp op) {

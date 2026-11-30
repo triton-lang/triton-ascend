@@ -291,6 +291,13 @@ def _compute_strides(shape):
     return strides
 
 
+def _normalize_bounded_index(index, boundary):
+    index = int(index)
+    if index < 0:
+        index += boundary
+    return index if 0 <= index < boundary else -1
+
+
 class AscendInterpreterBuilder(InterpreterBuilder):
     """
     Extended InterpreterBuilder with Ascend-specific extension operations.
@@ -774,8 +781,8 @@ class AscendInterpreterBuilder(InterpreterBuilder):
             src_coord = []
             for d in range(index_rank):
                 if d == dim:
-                    index_value = index_tensor.data[coord]
-                    if index_value >= index_boundary:
+                    index_value = _normalize_bounded_index(index_tensor.data[coord], index_boundary)
+                    if index_value == -1:
                         src_coord.append(-1)
                     else:
                         src_coord.append(start_offset_vals[d] + index_value)
@@ -843,8 +850,8 @@ class AscendInterpreterBuilder(InterpreterBuilder):
         addresses = []
         valid_mask = []
         for _, coord in enumerate(all_coords):
-            index_value = index_tensor.data[coord]
-            if index_value >= index_boundary:
+            index_value = _normalize_bounded_index(index_tensor.data[coord], index_boundary)
+            if index_value == -1:
                 addresses.append(0)
                 valid_mask.append(False)
             else:
@@ -903,8 +910,8 @@ class AscendInterpreterBuilder(InterpreterBuilder):
         values_to_store = []
         for i, coord in enumerate(all_coords):
             index_pos = coord[dim]
-            index_value = index_tensor.data[index_pos]
-            if index_value >= index_boundary:
+            index_value = _normalize_bounded_index(index_tensor.data[index_pos], index_boundary)
+            if index_value == -1:
                 addresses.append(0)
                 valid_mask.append(False)
             else:

@@ -764,32 +764,41 @@ static triton::LoadOp rewriteSimdDiscreteMaskLoad(triton::LoadOp op,
   return load;
 }
 
-// Peel the broadcasts used for a gather mask or row offset. The expanded
-// dimension is constant across the corresponding row or column.
-static Value getGatherVector(Value tile, unsigned axis) {
+// A row predicate may vary across the indirect loop coordinates. It must
+// be constant across every axis kept in the block, including batch axes.
+static Value getGatherRows(Value tile, ArrayRef<bool> structuredAxes) {
   auto broadcast = tile.getDefiningOp<triton::BroadcastOp>();
   if (!broadcast)
     return {};
-  auto expand = broadcast.getSrc().getDefiningOp<triton::ExpandDimsOp>();
-  return expand && expand.getAxis() == axis ? expand.getSrc() : Value{};
+  Value rows = broadcast.getSrc();
+  auto shape = cast<RankedTensorType>(rows.getType()).getShape();
+  for (auto [size, structured] : llvm::zip_equal(shape, structuredAxes))
+    if (structured && size != 1)
+      return {};
+  while (auto expand = rows.getDefiningOp<triton::ExpandDimsOp>())
+    rows = expand.getSrc();
+  return rows;
+}
+
+static Value stripLeadingGatherDims(Value value) {
+  while (auto expand = value.getDefiningOp<triton::ExpandDimsOp>()) {
+    if (expand.getAxis() + 1 ==
+        cast<RankedTensorType>(expand.getType()).getRank())
+      break;
+    value = expand.getSrc();
+  }
+  return value;
 }
 
 static bool isGatherRangeBound(Value source, bool columnAxis) {
   if (!source)
     return false;
-  auto expand = source.getDefiningOp<triton::ExpandDimsOp>();
-  if (expand && expand.getAxis() == 0)
-    source = expand.getSrc();
+  source = stripLeadingGatherDims(source);
   auto cmp = source.getDefiningOp<arith::CmpIOp>();
   if (!cmp || cmp.getPredicate() != arith::CmpIPredicate::slt ||
       !cmp.getRhs().getDefiningOp<triton::SplatOp>())
     return false;
-  Value columns = cmp.getLhs();
-  if (auto expanded = columns.getDefiningOp<triton::ExpandDimsOp>()) {
-    if (expanded.getAxis() != 0)
-      return false;
-    columns = expanded.getSrc();
-  }
+  Value columns = stripLeadingGatherDims(cmp.getLhs());
   if (auto range = columns.getDefiningOp<triton::MakeRangeOp>())
     return range.getStart() == 0;
   auto add = columns.getDefiningOp<arith::AddIOp>();
@@ -800,6 +809,7 @@ static bool isGatherRangeBound(Value source, bool columnAxis) {
     std::swap(lanes, origin);
   if (auto extend = lanes.getDefiningOp<arith::ExtSIOp>())
     lanes = extend.getIn();
+  lanes = stripLeadingGatherDims(lanes);
   auto range = lanes.getDefiningOp<triton::MakeRangeOp>();
   auto splat = origin.getDefiningOp<triton::SplatOp>();
   if (!range || range.getStart() != 0 || !splat)
@@ -816,29 +826,92 @@ static bool isGatherRangeBound(Value source, bool columnAxis) {
          isConstantIntValue(loop.getStep(), range.getEnd());
 }
 
-static bool canKeepGatherMask(triton::LoadOp load, Value offsets) {
+// Follow the row-dependent term of the offset through batch bases, row
+// strides and column offsets. Stop if two terms vary across indirect rows.
+static bool usesGatherRowIndex(Value offset, Value index, ArrayRef<bool> axes,
+                               ArrayRef<int64_t> rowShape) {
+  auto invariant = [&](Value term) {
+    // Pointer analysis may widen a broadcast column offset to i64.
+    while (auto *def = term.getDefiningOp()) {
+      if (!isa<arith::ExtSIOp, arith::ExtUIOp>(def))
+        break;
+      term = def->getOperand(0);
+    }
+    if (term.getDefiningOp<triton::SplatOp>() || matchPattern(term, m_Zero()))
+      return true;
+    if (auto broadcast = term.getDefiningOp<triton::BroadcastOp>())
+      term = broadcast.getSrc();
+    auto shape = cast<RankedTensorType>(term.getType()).getShape();
+    for (auto [size, structured] : llvm::zip_equal(shape, axes))
+      if (!structured && size != 1)
+        return false;
+    return true;
+  };
+  bool scaled = false;
+  while (Operation *def = offset.getDefiningOp()) {
+    if (auto broadcast = dyn_cast<triton::BroadcastOp>(def)) {
+      offset = broadcast.getSrc();
+      continue;
+    }
+    if (!isa<arith::AddIOp, arith::MulIOp>(def))
+      break;
+    Value lhs = def->getOperand(0), rhs = def->getOperand(1);
+    if (invariant(rhs))
+      offset = lhs;
+    else if (invariant(lhs))
+      offset = rhs;
+    else
+      return false;
+    scaled |= isa<arith::MulIOp>(def);
+  }
+  if (!scaled ||
+      cast<RankedTensorType>(offset.getType()).getShape() != rowShape)
+    return false;
+  while (auto expand = offset.getDefiningOp<triton::ExpandDimsOp>())
+    offset = expand.getSrc();
+  return offset == index;
+}
+
+static bool canKeepGatherMask(triton::LoadOp load, Value offsets,
+                              ArrayRef<bool> structuredAxes) {
   if (!load->hasOneUse() || load.getIsVolatile() || !load.getOther() ||
       !matchPattern(load.getOther(), m_AnyZeroFloat()))
     return false;
   auto store = dyn_cast<triton::StoreOp>(*load->getUsers().begin());
-  auto mask = load.getMask().getDefiningOp<arith::AndIOp>();
-  if (!store || store.getValue() != load || !mask ||
-      store.getMask() != mask.getLhs())
+  if (!store || store.getValue() != load || !store.getMask())
     return false;
-  auto bounds = store.getMask().getDefiningOp<arith::AndIOp>();
-  if (!bounds ||
-      !isGatherRangeBound(getGatherVector(bounds.getLhs(), 1), false))
+  Value loadMask = load.getMask(), storeMask = store.getMask();
+  // A shared row index can broadcast the entire predicate across batches.
+  if (auto outer = loadMask.getDefiningOp<triton::BroadcastOp>()) {
+    auto other = storeMask.getDefiningOp<triton::BroadcastOp>();
+    if (!other || other.getSrc().getType() != outer.getSrc().getType())
+      return false;
+    loadMask = outer.getSrc();
+    storeMask = other.getSrc();
+  }
+  auto mask = loadMask.getDefiningOp<arith::AndIOp>();
+  if (!mask || storeMask != mask.getLhs())
+    return false;
+  auto bounds = storeMask.getDefiningOp<arith::AndIOp>();
+  if (!bounds)
+    return false;
+  Value outputRows = getGatherRows(bounds.getLhs(), structuredAxes);
+  if (!isGatherRangeBound(outputRows, false))
     return false;
   auto columns = bounds.getRhs().getDefiningOp<triton::BroadcastOp>();
-  if (!columns || !isGatherRangeBound(columns.getSrc(), true))
+  if (!columns ||
+      !llvm::all_of(cast<RankedTensorType>(columns.getSrc().getType())
+                        .getShape()
+                        .drop_back(),
+                    [](int64_t size) { return size == 1; }) ||
+      !isGatherRangeBound(columns.getSrc(), true))
     return false;
 
   // Only the source-row range check may be missing from the store predicate.
   // Its row index already supplies the base offset of this contiguous slice.
-  Value row = getGatherVector(mask.getRhs(), 1);
+  Value row = getGatherRows(mask.getRhs(), structuredAxes);
   auto valid = row ? row.getDefiningOp<arith::AndIOp>() : arith::AndIOp{};
-  auto add = offsets.getDefiningOp<arith::AddIOp>();
-  if (!valid || !add)
+  if (!valid)
     return false;
   auto lower = valid.getLhs().getDefiningOp<arith::CmpIOp>();
   auto upper = valid.getRhs().getDefiningOp<arith::CmpIOp>();
@@ -848,28 +921,10 @@ static bool canKeepGatherMask(triton::LoadOp load, Value offsets) {
       upper.getLhs() != lower.getLhs() ||
       !upper.getRhs().getDefiningOp<triton::SplatOp>())
     return false;
-  return llvm::any_of(add->getOperands(), [&](Value term) {
-    auto broad = term.getDefiningOp<triton::BroadcastOp>();
-    if (!broad)
-      return false;
-    Value rowOffset = broad.getSrc();
-    if (auto base = rowOffset.getDefiningOp<arith::AddIOp>()) {
-      if (base.getLhs().getDefiningOp<triton::SplatOp>() ||
-          matchPattern(base.getLhs(), m_Zero()))
-        rowOffset = base.getRhs();
-      else if (base.getRhs().getDefiningOp<triton::SplatOp>() ||
-               matchPattern(base.getRhs(), m_Zero()))
-        rowOffset = base.getLhs();
-    }
-    auto mul = rowOffset.getDefiningOp<arith::MulIOp>();
-    if (!mul)
-      return false;
-    return llvm::any_of(mul->getOperands(), [&](Value operand) {
-      auto expanded = operand.getDefiningOp<triton::ExpandDimsOp>();
-      return expanded && expanded.getAxis() == 1 &&
-             expanded.getSrc() == lower.getLhs();
-    });
-  });
+  auto rowTile = mask.getRhs().getDefiningOp<triton::BroadcastOp>().getSrc();
+  return usesGatherRowIndex(
+      offsets, lower.getLhs(), structuredAxes,
+      cast<RankedTensorType>(rowTile.getType()).getShape());
 }
 
 template <typename MemAccOpTy>
@@ -999,13 +1054,13 @@ LogicalResult UnstructuredMemAccessConverter<MemAccOpTy>::matchAndRewrite(
   if constexpr (std::is_same_v<MemAccOpTy, triton::LoadOp>) {
     keepGatherMask =
         simdDiscreteMask && !compileOn91095Flag && !forceScalarizeMode &&
-        !fromTensorArgument && !info.block && rank == 2 && !structuredAxes[0] &&
-        structuredAxes[1] &&
-        isConstantIntValue(info.offsets.axes[1].stride, 1) &&
-        ptrType.getDimSize(1) *
+        !fromTensorArgument && !info.block && rank >= 2 && !isStructured() &&
+        structuredAxes.back() &&
+        isConstantIntValue(info.offsets.axes.back().stride, 1) &&
+        ptrType.getShape().back() *
                 getTypeSizeInByte(getResultElementType(ptrType)) % 32 ==
             0 &&
-        op.getMask() && canKeepGatherMask(op, ptrOffset);
+        op.getMask() && canKeepGatherMask(op, ptrOffset, structuredAxes);
     if (!keepGatherMask &&
         (simdDiscreteMask || (axisDiscreteMask && isStructured()))) {
       op = rewriteSimdDiscreteMaskLoad(op, rewriter);

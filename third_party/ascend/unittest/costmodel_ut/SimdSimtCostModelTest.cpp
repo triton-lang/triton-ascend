@@ -3122,3 +3122,97 @@ TEST(SimdSimtCostModelTest,
   EXPECT_TRUE(contiguousLoopRoutes->allSimd.legal);
   EXPECT_TRUE(contiguousLoopRoutes->mixed.legal);
 }
+
+TEST(SimdSimtCostModelTest,
+     InferStridesPreservesInnerContiguityAcrossSelectedLoadedOuterIndex) {
+  mlir::MLIRContext context;
+  context.getOrLoadDialect<mlir::arith::ArithDialect>();
+  context.getOrLoadDialect<mlir::triton::TritonDialect>();
+  auto module = mlir::parseSourceString<mlir::ModuleOp>(R"mlir(
+    module {
+      tt.func @selected_paged_mla_kv(%slot_ptr: !tt.ptr<i32>,
+                                     %kv_ptr: !tt.ptr<bf16>) {
+        %c0 = arith.constant dense<0> : tensor<16xi32>
+        %c576 = arith.constant dense<576> : tensor<16x1xi32>
+        %c0_bf16_128 = arith.constant dense<0.0> : tensor<16x128xbf16>
+        %c0_bf16_64 = arith.constant dense<0.0> : tensor<16x64xbf16>
+        %r_row = tt.make_range {start = 0 : i32, end = 16 : i32} : tensor<16xi32>
+        %r_col128 = tt.make_range {start = 0 : i32, end = 128 : i32} : tensor<128xi32>
+        %r_col64 = tt.make_range {start = 0 : i32, end = 64 : i32} : tensor<64xi32>
+        %slot_base = tt.splat %slot_ptr : !tt.ptr<i32> -> tensor<16x!tt.ptr<i32>>
+        %slot_addrs = tt.addptr %slot_base, %r_row : tensor<16x!tt.ptr<i32>>, tensor<16xi32>
+        %slot = tt.load %slot_addrs : tensor<16x!tt.ptr<i32>>
+        %valid = arith.cmpi sge, %slot, %c0 : tensor<16xi32>
+        %page = arith.select %valid, %slot, %c0 : tensor<16xi1>, tensor<16xi32>
+        %page_2d = tt.expand_dims %page {axis = 1 : i32} : tensor<16xi32> -> tensor<16x1xi32>
+        %row_off = arith.muli %page_2d, %c576 : tensor<16x1xi32>
+        %kv_base_1d = tt.splat %kv_ptr : !tt.ptr<bf16> -> tensor<16x1x!tt.ptr<bf16>>
+        %kv_row_ptr = tt.addptr %kv_base_1d, %row_off : tensor<16x1x!tt.ptr<bf16>>, tensor<16x1xi32>
+        %valid_2d = tt.expand_dims %valid {axis = 1 : i32} : tensor<16xi1> -> tensor<16x1xi1>
+
+        %kv_bcast128 = tt.broadcast %kv_row_ptr : tensor<16x1x!tt.ptr<bf16>> -> tensor<16x128x!tt.ptr<bf16>>
+        %col128_2d = tt.expand_dims %r_col128 {axis = 0 : i32} : tensor<128xi32> -> tensor<1x128xi32>
+        %col128_bcast = tt.broadcast %col128_2d : tensor<1x128xi32> -> tensor<16x128xi32>
+        %addrs128 = tt.addptr %kv_bcast128, %col128_bcast : tensor<16x128x!tt.ptr<bf16>>, tensor<16x128xi32>
+        %mask128 = tt.broadcast %valid_2d : tensor<16x1xi1> -> tensor<16x128xi1>
+        %kv0 = tt.load %addrs128, %mask128, %c0_bf16_128 : tensor<16x128x!tt.ptr<bf16>>
+
+        %kv_bcast64 = tt.broadcast %kv_row_ptr : tensor<16x1x!tt.ptr<bf16>> -> tensor<16x64x!tt.ptr<bf16>>
+        %col64_2d = tt.expand_dims %r_col64 {axis = 0 : i32} : tensor<64xi32> -> tensor<1x64xi32>
+        %col64_bcast = tt.broadcast %col64_2d : tensor<1x64xi32> -> tensor<16x64xi32>
+        %addrs64 = tt.addptr %kv_bcast64, %col64_bcast : tensor<16x64x!tt.ptr<bf16>>, tensor<16x64xi32>
+        %mask64 = tt.broadcast %valid_2d : tensor<16x1xi1> -> tensor<16x64xi1>
+        %kv_tail = tt.load %addrs64, %mask64, %c0_bf16_64 : tensor<16x64x!tt.ptr<bf16>>
+        tt.return
+      }
+    }
+  )mlir",
+                                                        &context);
+  ASSERT_TRUE(module);
+
+  StagePartition partition;
+  partition.operationOwnershipComplete = true;
+  auto stage = logicalStage("selected_mla_kv_load",
+                            StageCostModelKind::PartialContinuousTileMemory);
+  module->walk([&](mlir::triton::FuncOp function) {
+    for (mlir::Operation &operation : function.getBody().front())
+      if (!operation.hasTrait<mlir::OpTrait::IsTerminator>())
+        stage.operations.push_back(&operation);
+  });
+  partition.stages.push_back(std::move(stage));
+
+  mlir::ascend::StageMemoryPatternAnalysis patterns(*module);
+  if (auto error = StageWorkloadAnalysis().analyze(partition, 8, &patterns))
+    FAIL() << llvm::toString(std::move(error));
+
+  const auto &work = partition.stages.front().workload;
+  const mlir::ascend::StageMemoryAccess *kv128 = nullptr;
+  const mlir::ascend::StageMemoryAccess *kv64 = nullptr;
+  for (const auto &access : work.memoryAccesses) {
+    if (!access.store && access.shape == std::vector<int64_t>({16, 128}))
+      kv128 = &access;
+    if (!access.store && access.shape == std::vector<int64_t>({16, 64}))
+      kv64 = &access;
+  }
+  ASSERT_NE(kv128, nullptr);
+  ASSERT_NE(kv64, nullptr);
+  for (const auto &[access, expectedContig] :
+       {std::pair{kv128, int64_t(128)}, std::pair{kv64, int64_t(64)}}) {
+    EXPECT_TRUE(access->addressDependsOnLoadedIndex);
+    EXPECT_TRUE(access->masked);
+    ASSERT_EQ(access->strides.size(), 2u);
+    EXPECT_FALSE(access->strides[0].has_value());
+    ASSERT_TRUE(access->strides[1].has_value());
+    EXPECT_EQ(*access->strides[1], 1);
+    EXPECT_EQ(access->provenContiguousElements(), expectedContig);
+    EXPECT_FALSE(access->hasStaticLayout());
+  }
+  const auto key128 =
+      std::make_tuple(int64_t(4096), int64_t(2048), int64_t(128));
+  const auto key64 = std::make_tuple(int64_t(2048), int64_t(1024), int64_t(64));
+  ASSERT_TRUE(work.segmentedIndirectLoadCounts.count(key128));
+  EXPECT_DOUBLE_EQ(work.segmentedIndirectLoadCounts.at(key128), 1.0);
+  ASSERT_TRUE(work.segmentedIndirectLoadCounts.count(key64));
+  EXPECT_DOUBLE_EQ(work.segmentedIndirectLoadCounts.at(key64), 1.0);
+  EXPECT_TRUE(work.indirectLoadCounts.empty());
+}

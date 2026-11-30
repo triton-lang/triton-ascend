@@ -1226,6 +1226,7 @@ CONSTRAINTS = {
     },
     "triton.language.load": {
         "constraints": [
+            "HiFloat8 loads on Ascend 950 currently support only unmasked access (omit both ``mask`` and ``other``).",
             "``cache_modifier``: Ascend 950PR&950DT products SIMT-only accepts the Triton upstream strings (``''``, ``'.ca'``, ``'.cg'``, ``'.cv'``); the backend folds them to a two-level cache / uncache mapping (``'.ca'`` -> cache, ``'.cg'`` / ``'.cv'`` -> uncache). Effective on global memory; ignored on shared memory. Atlas A2 products/Atlas A3 products and non-SIMT-only paths ignore the modifier.",
             "``eviction_policy``: has no effect on Ascend.",
             "``volatile``: ``bool``; on Ascend 950PR&950DT products SIMT-only, guarantees memory ordering and prevents the compiler/hardware from hoisting or eliding the load. Effective on both global and shared memory. Atlas A2 products/Atlas A3 products and non-SIMT-only paths ignore the modifier.",

@@ -3271,9 +3271,9 @@ class AscendBackend(BaseBackend):
             # The native Route Model may select all-SIMT during the ttadapter
             # stage, in which case ttadapter carries TTIR forward and the npubin
             # stage must dispatch to the pure-SIMT compiler at run time.
-                # The native Route Model may select all-SIMT during the ttadapter
-                # stage, in which case ttadapter carries TTIR forward and the npubin
-                # stage must dispatch to the pure-SIMT compiler at run time.
+            # The native Route Model may select all-SIMT during the ttadapter
+            # stage, in which case ttadapter carries TTIR forward and the npubin
+            # stage must dispatch to the pure-SIMT compiler at run time.
             if options.compile_on_910_95:
                 stages["npubin"] = (lambda src, metadata: ttir_to_npubin(src, metadata, options) if metadata.get(
                     "force_simt_only", False) else linalg_to_bin_enable_npu_compile_910_95(src, metadata, options))

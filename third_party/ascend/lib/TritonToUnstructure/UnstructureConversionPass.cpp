@@ -435,9 +435,9 @@ LogicalResult tryRewriteUnstructuredLoadStoreFastPath(
         loc, op.getType(), base, ptrOffset,
         rewriter.getDenseI64ArrayAttr(unstructuredDims), op.getMask(),
         op.getOther(), op.getCacheAttr(), op.getEvictAttr(),
-        rewriter.getBoolAttr(op.getIsVolatile() ||
-                             ConverterUtils::requiresVolatileIndirectLoad(
-                                 op.getPtr(), op)));
+        rewriter.getBoolAttr(
+            op.getIsVolatile() ||
+            ConverterUtils::requiresVolatileIndirectLoad(op.getPtr(), op)));
     rewriter.replaceOp(op, unstructuredLoad.getResult());
     LLVM_DEBUG({
       auto &os = llvm::dbgs();

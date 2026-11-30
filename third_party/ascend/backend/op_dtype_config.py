@@ -347,7 +347,6 @@ OP_DTYPE_RULES = {
         "unsupported": {
             "a2a3": ["uint16", "uint32", "uint64", "fp64", "fp8e4m3", "fp8e5m2", "hif8"],
             "a5": ["fp64"],
-            "a6": ["hif8"],
         },
         "supported": {
             "a2a3": ["uint8", "int8", "int16", "int32", "int64", "fp16", "fp32", "bf16", "bool"],
@@ -499,7 +498,6 @@ OP_DTYPE_RULES = {
         "unsupported": {
             "a2a3": ["fp64", "fp8e4m3", "fp8e5m2", "hif8"],
             "a5": ["fp64"],
-            "a6": ["hif8"],
         },
         "supported": {
             "a2a3": ["int4", "int8", "fp16", "fp32", "bf16"],
@@ -634,7 +632,6 @@ OP_DTYPE_RULES = {
         "unsupported": {
             "a2a3": ["fp64", "fp8e4m3", "fp8e5m2", "hif8"],
             "a5": ["fp64"],
-            "a6": ["hif8"],
         },
         "supported": {
             "a2a3": ["uint8", "int8", "int16", "int32", "int64", "fp16", "fp32", "bf16", "bool"],
@@ -772,7 +769,6 @@ OP_DTYPE_RULES = {
         "unsupported": {
             "a2a3": ["fp64", "fp8e4m3", "fp8e5m2", "hif8"],
             "a5": ["fp64"],
-            "a6": ["hif8"],
         },
         "supported": {
             "a2a3":
@@ -1317,7 +1313,6 @@ OP_DTYPE_RULES = {
         "unsupported": {
             "a2a3": ["fp64", "fp8e4m3", "fp8e5m2", "hif8"],
             "a5": ["fp64"],
-            "a6": ["hif8"],
         },
         "supported": {
             "a2a3":

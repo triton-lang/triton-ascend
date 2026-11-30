@@ -309,7 +309,7 @@ class TestDotAscendPatch:
         assert semantic.builder.create_dot.call_args[0][4] == 0
 
 
-@pytest.mark.parametrize("bucket", ["a2a3", "a5", "a6"])
+@pytest.mark.parametrize("bucket", ["a2a3", "a5"])
 def test_dot_hifloat8_dtype_guard(bucket):
     from triton.backends.ascend.dtype_guard import UnsupportedDtypeError, validate
 

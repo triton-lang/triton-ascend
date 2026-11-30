@@ -1,4 +1,4 @@
-# Triton-Ascend AOT编译使用指南
+# Triton Ascend AOT编译使用指南
 
 ## 简介
 
@@ -14,7 +14,7 @@ AOT不用于运行期调优：特化参数在构建期固化，运行期不会�
 
 ## 使用前准备
 
-- **构建环境**：与JIT相同的依赖（Python、CANN、torch_npu、triton-ascend），另需gcc（以及可选的g++）用于编译生成的C代码或C++调用程序；工具以模块方式提供：`python -m triton.tools.compile`与`python -m triton.tools.link`；
+- **构建环境**：与JIT相同的依赖（Python、CANN、torch_npu、Triton Ascend），另需gcc（以及可选的g++）用于编译生成的C代码或C++调用程序；工具以模块方式提供：`python -m triton.tools.compile`与`python -m triton.tools.link`；
 - **运行环境**：昇腾驱动与CANN运行库，以及launcher运行时依赖的动态库（torch_npu/torch的库目录与libpython共享库）；不需要Python解释器与编译器工具链。
 
 一次编译的产物包括：
@@ -31,7 +31,7 @@ AOT不用于运行期调优：特化参数在构建期固化，运行期不会�
 本文以固定形状的fp16矩阵乘为例，从编写kernel开始，到用`torch.matmul`完成精度比对结束：
 
 1. 构建环境完成“编写kernel、编译特化、链接分发器、构建调用程序”四步；
-2. 运行环境执行kernel并导出结果，再由Python脚本在具备torch的环境（通常是构建环境）做精度比对。示例代码用C编写，C++的调用方式见4.2末尾。
+2. 运行环境执行kernel并导出结果，再由Python脚本在具备Torch的环境（通常是构建环境）做精度比对。示例代码用C编写，C++的调用方式见4.2末尾。
 
 ### 1. 编写kernel
 
@@ -300,7 +300,7 @@ print(f"matmul_fp16 M={M} N={N} K={K}: {'PASS' if mismatches == 0 else 'FAIL'}")
 sys.exit(0 if mismatches == 0 else 1)
 ```
 
-脚本需要Python与torch，在具备该环境的位置执行（通常是构建环境；独立运行环境可以把三个`.bin`文件拷回构建环境再比对）。
+脚本需要Python与Torch，在具备该环境的位置执行（通常是构建环境；独立运行环境可以把三个`.bin`文件拷回构建环境再比对）。
 
 #### 4.4 运行并比对精度
 
@@ -338,7 +338,7 @@ matmul_fp16 M=32 N=32 K=32: PASS
 |---|---|
 | `demo` | 已链接AOT产物的可执行文件 |
 | `launcher_export.so` | 通用launcher运行时，与可执行文件放在同一目录（经`$ORIGIN`找到） |
-| `npu_utils.so` | launcher运行时依赖的辅助库，构建时生成在triton缓存中 |
+| `npu_utils.so` | launcher运行时依赖的辅助库，构建时生成在Triton缓存中 |
 
 `npu_utils.so`的路径可以在构建环境中查询：
 
@@ -348,7 +348,7 @@ python -c "from triton.backends.ascend.driver import NPUUtils; print(NPUUtils().
 
 把它按`<TRITON_CACHE_DIR>/<hash>/npu_utils.so`的布局拷贝到运行环境，并设置`TRITON_CACHE_DIR`指向缓存根目录（运行环境与构建环境相同时，缓存已存在，无需额外设置）。运行环境还需要设置好`LD_LIBRARY_PATH`：CANN运行库、torch_npu/torch的库目录与libpython共享库。
 
-`./demo`运行后在当前目录写出`A.bin`/`B.bin`/`C.bin`；`compare_precision.py`属于验证工具（需要Python与torch），不随运行环境部署。
+`./demo`运行后在当前目录写出`A.bin`/`B.bin`/`C.bin`；`compare_precision.py`属于验证工具（需要Python与Torch），不随运行环境部署。
 
 如果把多个kernel打包成共享库，部署时还需把`libkernel.so`与可执行文件放在同一目录。
 
@@ -419,6 +419,6 @@ relu_fp32_default(stream, dX, dY, n);
 ## 约束
 
 - 多kernel需分别链接：link.py的模型是“单kernel多特化”，同一文件里的多个不同kernel应逐个单独link（`-o dispatch_<name>`），再把各自的`dispatch_*.c`一起编入同一个程序（可执行文件或共享库）；
-- 并行执行多个编译进程时，torch的privateuse1后端自动加载可能静默失败，建议编译进程先显式`import torch_npu`；
+- 并行执行多个编译进程时，Torch的privateuse1后端自动加载可能静默失败，建议编译进程先显式`import torch_npu`；
 - 生成的C stub自包含（`launcher_cann.h`提供`NPUresult/NPUstream`与`ASCEND_*`定义）；`launcher_cann.h`只在编译C程序时需要，运行环境不需要提供；
 - 构建环境与运行环境的配置建议保持一致（如CANN版本、驱动版本、环境变量等），若不一致可能出现未知问题。

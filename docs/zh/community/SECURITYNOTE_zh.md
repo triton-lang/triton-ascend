@@ -1,6 +1,6 @@
 # 安全声明
 
-本文档介绍Triton-Ascend的安全声明，涵盖系统安全加固、运行用户建议、文件权限控制、构建安全声明与公网地址声明，适用于安装和使用Triton-Ascend的用户。
+本文档介绍Triton Ascend的安全声明，涵盖系统安全加固、运行用户建议、文件权限控制、构建安全声明与公网地址声明，适用于安装和使用Triton Ascend的用户。
 
 ## 系统安全加固
 
@@ -12,7 +12,7 @@ echo 2 > /proc/sys/kernel/randomize_va_space
 
 ## 运行用户建议
 
-从安全性及权限最小化角度考虑，不建议通过root等管理员类型账户使用Triton-Ascend。
+从安全性及权限最小化角度考虑，不建议通过root等管理员类型账户使用Triton Ascend。
 
 ## 文件权限控制
 
@@ -46,11 +46,11 @@ echo 2 > /proc/sys/kernel/randomize_va_space
 
 ## 构建安全声明
 
-Triton-Ascend支持源码编译安装，在编译时会下载依赖的第三方库并执行构建shell脚本，在编译过程中会产生临时程序文件和编译目录。用户可根据需要自行对源代码目录内的文件进行权限管控，降低安全风险。
+Triton Ascend支持源码编译安装，在编译时会下载依赖的第三方库并执行构建shell脚本，在编译过程中会产生临时程序文件和编译目录。用户可根据需要自行对源代码目录内的文件进行权限管控，降低安全风险。
 
 ## 公网地址声明
 
-在Triton-Ascend的配置文件和脚本中存在[公网IP地址](#public-network-addresses)。
+在Triton Ascend的配置文件和脚本中存在[公网IP地址](#public-network-addresses)。
 
 <a id="public-network-addresses"></a>
 
@@ -58,7 +58,7 @@ Triton-Ascend支持源码编译安装，在编译时会下载依赖的第三方�
 
 | 类型     | 开源代码地址                                                                                     | 文件名                                      | 公网IP地址/公网URL地址/域名/邮箱地址                                                                 | 用途说明                          |
 |----------|------------------------------------------------------------------------------------------------|-------------------------------------------|------------------------------------------------------------------------------------------------------|-----------------------------------|
-| 开源引入 | <https://gitcode.com/Ascend/AscendNPU-IR.git> | .gitmodules | <https://gitcode.com/Ascend/AscendNPU-IR.git> | AscendNPU IR源码仓地址。 |
+| 开源引入 | <https://gitcode.com/Ascend/AscendNPU-IR.git> | .gitmodules | <https://gitcode.com/Ascend/AscendNPU-IR.git> | AscendNPU IR源码仓地址 |
 | 自主创新 | 不涉及 | docker/3.2.1-*/Dockerfile & docker/3.2.2-*/Dockerfile & docker/triton_ascend-cann-torch_npu.Dockerfile | <https://ascend-repo.obs.cn-east-2.myhuaweicloud.com/CANN/> | CANN工具包与算子包：Ascend-cann-{toolkit,910b-ops,950-ops,A3-ops}_{version}_linux-${ARCH}.run。 |
 | 开源引入 | <https://mirrors.ustc.edu.cn> | docker/3.2.1-*/Dockerfile & docker/3.2.2-*/Dockerfile & docker/triton_ascend-cann-torch_npu.Dockerfile | <https://mirrors.ustc.edu.cn/pypi/simple> | 默认Python pip源（PIP_SOURCE）。 |
 | 开源引入 | <https://www.python.org/> | docker/3.2.1-*/Dockerfile & docker/3.2.2-*/Dockerfile & docker/triton_ascend-cann-torch_npu.Dockerfile | <https://repo.huaweicloud.com/python/${PYTHON_VERSION}/Python-${PYTHON_VERSION}.tgz> | Python源码包下载（版本化镜像中为3.11.15，通用Dockerfile使用${PYTHON_VERSION}）。 |

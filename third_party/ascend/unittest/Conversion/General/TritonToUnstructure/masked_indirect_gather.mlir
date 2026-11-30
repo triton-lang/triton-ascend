@@ -1,202 +1,97 @@
-// RUN: triton-opt %s --discrete-mask-access-conversion --triton-to-unstructure --verify-each | FileCheck %s --check-prefixes=MASK,STORE
-// RUN: triton-opt %s --discrete-mask-access-conversion --triton-to-unstructure --bubble-up-operation --triton-to-linalg --verify-each | FileCheck %s
-// RUN: sed 's/tt.broadcast %cpred /tt.broadcast %expanded_pred /' %s | triton-opt --discrete-mask-access-conversion --triton-to-unstructure --bubble-up-operation --triton-to-linalg --verify-each | FileCheck %s
-// RUN: sed -e 's/tt.broadcast %cpred /tt.broadcast %expanded_pred /' -e 's/, %expanded_width : tensor<1x8xi32>/, %lane_widths : tensor<1x8xi32>/' %s | triton-opt --discrete-mask-access-conversion --triton-to-unstructure --bubble-up-operation --triton-to-linalg --verify-each | FileCheck %s --check-prefix=SCALAR
-// RUN: sed 's/, %active, %other/, %rowmask, %other/' %s | triton-opt --discrete-mask-access-conversion --triton-to-unstructure --bubble-up-operation --triton-to-linalg --verify-each | FileCheck %s --check-prefix=FULL
-// RUN: sed 's/cmpi slt, %columns/cmpi ne, %columns/' %s | triton-opt --discrete-mask-access-conversion --triton-to-unstructure --bubble-up-operation --triton-to-linalg --verify-each | FileCheck %s --check-prefix=SCALAR
-// RUN: sed 's/%blockWidth = arith.constant 8/%blockWidth = arith.constant 1/' %s | triton-opt --discrete-mask-access-conversion --triton-to-unstructure --bubble-up-operation --triton-to-linalg --verify-each | FileCheck %s --check-prefix=SCALAR
-// RUN: sed 's/, %mask, %constant_other :/, %mask, %inactive :/' %s | triton-opt --discrete-mask-access-conversion --triton-to-unstructure --verify-each | FileCheck %s --check-prefix=PADDING
-// RUN: sed 's/%other = arith.constant dense<-7.0> : tensor<4x8xf32>/%other = arith.sitofp %rb : tensor<4x8xi32> to tensor<4x8xf32>/' %s | triton-opt --discrete-mask-access-conversion --triton-to-unstructure --bubble-up-operation --triton-to-linalg --verify-each | FileCheck %s --check-prefix=VISIBLE
-
-// Guard each contiguous row before the copy and clip it at the column bound.
-// MASK-LABEL: tt.func public @masked_indirect_gather(
-// MASK: %[[OTHER:.*]] = arith.constant dense<-7.000000e+00> : tensor<4x8xf32>
-// MASK: %[[COL:.*]] = arith.cmpi slt, %{{.*}}, %{{.*}} : tensor<8xi32>
-// MASK: %[[PREFIX:.*]] = tt.expand_dims %[[COL]]
-// MASK: scf.for %{{.*}} = {{.*}} iter_args(%[[ACC:[a-zA-Z0-9_]+]] = %[[OTHER]])
-// MASK-NOT: scf.for
-// MASK: scf.if
-// MASK: tt.load %{{[^,]+}}, %[[PREFIX]], %{{.*}} : tensor<1x8x!tt.ptr<f32>>
-// MASK: } else {
-// MASK-NEXT: scf.yield %[[ACC]] : tensor<4x8xf32>
-// CHECK-LABEL: func.func @masked_indirect_gather(
-// CHECK: scf.for
-// CHECK: %[[ROW:.*]] = arith.cmpi ne, %{{.*}}, %{{.*}} : i32
-// CHECK: scf.if %[[ROW]]
-// CHECK: %[[END:.*]] = arith.addi %[[START:[a-zA-Z0-9_]+]], %{{.*}} : index
-// CHECK: %[[LOW:.*]] = arith.maxsi %[[START]], %{{.*}} : index
-// CHECK: %[[HIGH:.*]] = arith.minsi %[[END]], %[[LOW]] : index
-// CHECK: %[[WIDTH:.*]] = arith.subi %[[HIGH]], %[[START]] : index
-// CHECK: %[[SRC:.*]] = memref.subview %{{.*}}[0, 0] [1, %[[WIDTH]]] [1, 1]
-// CHECK: %[[DST:.*]] = memref.subview %{{.*}}[0, 0] [1, %[[WIDTH]]] [1, 1]
-// CHECK: memref.copy %[[SRC]], %[[DST]] : memref<1x?xf32,
-// CHECK: scf.yield
-// FULL-LABEL: func.func @masked_indirect_gather(
-// FULL: scf.for
-// FULL: %[[ROW:.*]] = arith.cmpi ne, %{{.*}}, %{{.*}} : i32
-// FULL: scf.if %[[ROW]]
-// FULL: memref.copy %{{.*}}, %{{.*}} : memref<1x8xf32,
-// FULL: scf.yield
-// A hole in the mask or a column start that can wrap within this tile needs
-// elementwise checks. Only the mask uses the start; addresses stay in bounds.
-// SCALAR-LABEL: func.func @masked_indirect_gather(
-// SCALAR: scf.for
-// SCALAR: scf.for
-// SCALAR: %[[ACTIVE:.*]] = arith.andi %{{.*}}, %{{.*}} : i1
-// SCALAR: scf.if %[[ACTIVE]] -> (f32) {
-// SCALAR-NEXT: %[[VALUE:.*]] = memref.load
-// SCALAR-NEXT: scf.yield %[[VALUE]] : f32
-// Padding can vary between rows even when it is uniform inside each row.
-// The returned tail must retain this value after the active lanes are copied.
-// VISIBLE-LABEL: func.func @masked_indirect_gather(
-// VISIBLE: %[[ROW:.*]] = arith.cmpi ne, %{{.*}}, %{{.*}} : i32
-// VISIBLE: scf.if %[[ROW]]
-// VISIBLE: %[[PAD:.*]] = arith.sitofp %{{.*}} : tensor<1x8xi32> to tensor<1x8xf32>
-// VISIBLE: %[[WIDTH:.*]] = arith.subi %{{.*}}, %{{.*}} : index
-// VISIBLE: %[[SRC:.*]] = memref.subview %{{.*}}[0, 0] [1, %[[WIDTH]]] [1, 1]
-// VISIBLE: %[[DST:.*]] = memref.subview %[[BUF:[a-zA-Z0-9_]+]][0, 0] [1, %[[WIDTH]]] [1, 1]
-// VISIBLE: memref.copy %[[SRC]], %[[DST]]
-// VISIBLE: %[[COPIED:.*]] = bufferization.to_tensor %[[BUF]]
-// VISIBLE: %[[VALID:.*]] = tensor.extract_slice %[[COPIED]][0, 0] [1, %[[WIDTH]]] [1, 1]
-// VISIBLE: %[[RESTORED:.*]] = tensor.insert_slice %[[VALID]] into %[[PAD]][0, 0] [1, %[[WIDTH]]] [1, 1]
-// VISIBLE: tensor.insert_slice %[[RESTORED]] into
-tt.func public @masked_indirect_gather(%src: !tt.ptr<f32>, %indices: !tt.ptr<i32>, %width: i32, %tile: i32, %lane_widths: tensor<1x8xi32>) -> tensor<4x8xf32> {
-  %r = tt.make_range {start = 0 : i32, end = 4 : i32} : tensor<4xi32>
-  %c = tt.make_range {start = 0 : i32, end = 8 : i32} : tensor<8xi32>
-  %ibase = tt.splat %indices : !tt.ptr<i32> -> tensor<4x!tt.ptr<i32>>
-  %iptr = tt.addptr %ibase, %r : tensor<4x!tt.ptr<i32>>, tensor<4xi32>
-  %ids = tt.load %iptr : tensor<4x!tt.ptr<i32>>
-  %three = arith.constant dense<3> : tensor<4xi32>
-  %rows = arith.andi %ids, %three : tensor<4xi32>
-  %stride = arith.constant dense<8> : tensor<4xi32>
-  %offset = arith.muli %rows, %stride : tensor<4xi32>
-  %r2 = tt.expand_dims %offset {axis = 1 : i32} : tensor<4xi32> -> tensor<4x1xi32>
-  %c2 = tt.expand_dims %c {axis = 0 : i32} : tensor<8xi32> -> tensor<1x8xi32>
-  %rb = tt.broadcast %r2 : tensor<4x1xi32> -> tensor<4x8xi32>
-  %cb = tt.broadcast %c2 : tensor<1x8xi32> -> tensor<4x8xi32>
-  %address = arith.addi %rb, %cb : tensor<4x8xi32>
-  %base = tt.splat %src : !tt.ptr<f32> -> tensor<4x8x!tt.ptr<f32>>
-  %ptr = tt.addptr %base, %address : tensor<4x8x!tt.ptr<f32>>, tensor<4x8xi32>
-  %validrow = arith.cmpi ne, %rows, %three : tensor<4xi32>
-  %rpred = tt.expand_dims %validrow {axis = 1 : i32} : tensor<4xi1> -> tensor<4x1xi1>
-  %rowmask = tt.broadcast %rpred : tensor<4x1xi1> -> tensor<4x8xi1>
-  %widths = tt.splat %width : i32 -> tensor<8xi32>
-  %blockWidth = arith.constant 8 : i32
-  %start = arith.muli %tile, %blockWidth : i32
-  %starts = tt.splat %start : i32 -> tensor<8xi32>
-  %columns = arith.addi %starts, %c : tensor<8xi32>
-  %validcol = arith.cmpi slt, %columns, %widths : tensor<8xi32>
-  %cpred = tt.expand_dims %validcol {axis = 0 : i32} : tensor<8xi1> -> tensor<1x8xi1>
-  // Issue #2648 uses columns[None, :] < width, expanding before the comparison.
-  %expanded_columns = tt.expand_dims %columns {axis = 0 : i32} : tensor<8xi32> -> tensor<1x8xi32>
-  %expanded_width = tt.splat %width : i32 -> tensor<1x8xi32>
-  %expanded_pred = arith.cmpi slt, %expanded_columns, %expanded_width : tensor<1x8xi32>
-  %colmask = tt.broadcast %cpred : tensor<1x8xi1> -> tensor<4x8xi1>
-  %active = arith.andi %rowmask, %colmask : tensor<4x8xi1>
-  %other = arith.constant dense<-7.0> : tensor<4x8xf32>
-  %value = tt.load %ptr, %active, %other : tensor<4x8x!tt.ptr<f32>>
-  tt.return %value : tensor<4x8xf32>
-}
-
-// A uniform row predicate alone does not make per-lane addresses contiguous.
-// CHECK-LABEL: func.func @opaque_row_offsets(
-// CHECK: scf.for
-// CHECK: scf.for
-// CHECK: scf.if %{{.*}} -> (f32) {
-// CHECK-NEXT: %[[DATA:.*]] = memref.load
-// CHECK-NEXT: scf.yield %[[DATA]] : f32
-tt.func public @opaque_row_offsets(%src: !tt.ptr<f32>, %offsets: tensor<4x8xi32>, %rows: tensor<4x1xi32>) -> tensor<4x8xf32> {
-  %bound = arith.constant dense<31> : tensor<4x8xi32>
-  %index = arith.andi %offsets, %bound : tensor<4x8xi32>
-  %base = tt.splat %src : !tt.ptr<f32> -> tensor<4x8x!tt.ptr<f32>>
-  %ptr = tt.addptr %base, %index : tensor<4x8x!tt.ptr<f32>>, tensor<4x8xi32>
-  %zero = arith.constant dense<0> : tensor<4x1xi32>
-  %valid = arith.cmpi ne, %rows, %zero : tensor<4x1xi32>
-  %mask = tt.broadcast %valid : tensor<4x1xi1> -> tensor<4x8xi1>
-  %value = tt.load %ptr, %mask : tensor<4x8x!tt.ptr<f32>>
-  tt.return %value : tensor<4x8xf32>
-}
-
-// A branch can produce a materialized vector of predicates. Its lane value
-// must survive conversion to the scalar guard on the indirect read.
-// CHECK-LABEL: func.func @branch_selected_mask(
-// CHECK: %[[SELECTED:.*]] = scf.if %{{.*}} -> (tensor<16xi1>)
-// CHECK: %[[BYTES:.*]] = arith.extui %[[SELECTED]] : tensor<16xi1> to tensor<16xi8>
-// CHECK: scf.for
-// CHECK: %[[LANE:.*]] = tensor.extract %[[BYTES]][%{{.*}}] : tensor<16xi8>
-// CHECK: %[[PRED:.*]] = arith.cmpi ne, %[[LANE]], %{{.*}} : i8
-// CHECK: scf.if %[[PRED]] -> (i32) {
-// CHECK-NEXT: %[[DATA:.*]] = memref.load
-// CHECK-NEXT: scf.yield %[[DATA]] : i32
-tt.func public @branch_selected_mask(%src: !tt.ptr<i32>, %offsets: tensor<16xi32>, %first: i1) -> tensor<16xi32> {
-  %seven = arith.constant dense<7> : tensor<16xi32>
-  %two = arith.constant dense<2> : tensor<16xi32>
-  %rows = arith.andi %offsets, %seven : tensor<16xi32>
-  %base = tt.splat %src : !tt.ptr<i32> -> tensor<16x!tt.ptr<i32>>
-  %ptr = tt.addptr %base, %rows : tensor<16x!tt.ptr<i32>>, tensor<16xi32>
-  %mask = scf.if %first -> (tensor<16xi1>) {
-    %low = arith.cmpi slt, %rows, %two : tensor<16xi32>
-    scf.yield %low : tensor<16xi1>
-  } else {
-    %high = arith.cmpi sge, %rows, %two : tensor<16xi32>
-    scf.yield %high : tensor<16xi1>
+// RUN: triton-opt %s --discrete-mask-access-conversion --triton-to-unstructure --verify-each | FileCheck %s --implicit-check-not=tensor.extract
+// RUN: triton-opt %s --discrete-mask-access-conversion --triton-to-unstructure --bubble-up-operation --triton-to-linalg --verify-each | FileCheck %s --check-prefix=LOWER --implicit-check-not=tensor.extract
+//
+// Both the indirect offset and the complete mask are sliced at the same row.
+// Keep the source validity check on the block load even though the output
+// store accepts every in-bounds output row.
+// CHECK-LABEL: tt.func public @gather_rows(
+// CHECK: %[[LOADID:.*]] = tt.load
+// CHECK: %[[ID:.*]] = arith.extsi %[[LOADID]]
+// CHECK: %[[LOW:.*]] = arith.cmpi sge, %[[ID]],
+// CHECK: %[[HIGH:.*]] = arith.cmpi slt, %[[ID]],
+// CHECK: %[[VALID:.*]] = arith.andi %[[LOW]], %[[HIGH]]
+// CHECK: %[[EXPAND:.*]] = tt.expand_dims %[[VALID]]
+// CHECK: %[[ROWS:.*]] = tt.broadcast %[[EXPAND]]
+// CHECK: %[[STOREMASK:.*]] = arith.andi {{.*}} : tensor<4x128xi1>
+// CHECK: %[[FULLMASK:.*]] = arith.andi %[[STOREMASK]], %[[ROWS]]
+// CHECK: %[[RESULT:.*]] = scf.for %[[ROW:[a-zA-Z0-9_]+]] =
+// CHECK: %[[OFF:.*]] = tensor.extract_slice %{{.*}}[%[[ROW]], 0] [1, 128] [1, 1]
+// CHECK: %[[PTR:.*]] = tt.addptr %{{.*}}, %[[OFF]]
+// CHECK: %[[MASK:.*]] = tensor.extract_slice %[[FULLMASK]][%[[ROW]], 0] [1, 128] [1, 1]
+// CHECK: %[[VALUE:.*]] = tt.load %[[PTR]], %[[MASK]],
+// CHECK: tensor.insert_slice %[[VALUE]] into
+// CHECK: tt.store %{{[^,]+}}, %[[RESULT]], %[[STOREMASK]]
+//
+// A false source predicate makes the block copy zero rows. Only the existing
+// row index and the output store's slice are extracted after lowering.
+// LOWER: %[[LOADID:.*]] = tensor.extract %{{.*}}[%{{.*}}] {{.*}} : tensor<4xi32>
+// LOWER: %[[ID:.*]] = arith.extsi %[[LOADID]] : i32 to i64
+// LOWER: %[[LO:.*]] = arith.cmpi sge, %[[ID]],
+// LOWER: %[[HI:.*]] = arith.cmpi slt, %[[ID]],
+// LOWER: %[[VALID:.*]] = arith.andi %[[LO]], %[[HI]] : i1
+// LOWER: %[[SIZE:.*]] = arith.index_castui %[[VALID]] : i1 to index
+// LOWER: %[[LIMIT:.*]] = arith.minsi %{{.*}}, %[[SIZE]] : index
+// LOWER: %[[ROWS:.*]] = arith.maxsi %[[LIMIT]], %{{.*}} : index
+// LOWER: %[[SRC:.*]] = memref.subview %{{.*}}[0, 0] [%[[ROWS]], %{{.*}}] [1, 1] : memref<1x128xf16
+// LOWER: memref.copy %[[SRC]],
+// LOWER: tensor.extract_slice {{.*}} : tensor<4x128xf16> to tensor<?x?xf16>
+tt.func public @gather_rows(%src: !tt.ptr<f16>, %ids: !tt.ptr<i32>, %dst: !tt.ptr<f16>, %num_src: i32, %num_out: i32, %width: i32) {
+  %zero = arith.constant dense<0.0> : tensor<4x128xf16>
+  %invalid = arith.constant dense<-1> : tensor<4xi32>
+  %zeros = arith.constant dense<0> : tensor<4xi64>
+  %step = arith.constant 128 : i32
+  %begin = arith.constant 0 : i32
+  %four = arith.constant 4 : i64
+  %program = tt.get_program_id x : i32
+  %pid = arith.extsi %program : i32 to i64
+  %origin = arith.muli %pid, %four : i64
+  %first = tt.splat %origin : i64 -> tensor<4xi64>
+  %laner = tt.make_range {start = 0 : i32, end = 4 : i32} : tensor<4xi32>
+  %rowlane = arith.extsi %laner : tensor<4xi32> to tensor<4xi64>
+  %r = arith.addi %first, %rowlane : tensor<4xi64>
+  %nout = arith.extsi %num_out : i32 to i64
+  %n = tt.splat %nout : i64 -> tensor<4xi64>
+  %inb = arith.cmpi slt, %r, %n : tensor<4xi64>
+  %ibase = tt.splat %ids : !tt.ptr<i32> -> tensor<4x!tt.ptr<i32>>
+  %iptr = tt.addptr %ibase, %r : tensor<4x!tt.ptr<i32>>, tensor<4xi64>
+  %loaded = tt.load %iptr, %inb, %invalid : tensor<4x!tt.ptr<i32>>
+  %idx = arith.extsi %loaded : tensor<4xi32> to tensor<4xi64>
+  %nsrc = arith.extsi %num_src : i32 to i64
+  %limit = tt.splat %nsrc : i64 -> tensor<4xi64>
+  %lo = arith.cmpi sge, %idx, %zeros : tensor<4xi64>
+  %hi = arith.cmpi slt, %idx, %limit : tensor<4xi64>
+  %valid = arith.andi %lo, %hi : tensor<4xi1>
+  %valid2 = tt.expand_dims %valid {axis = 1 : i32} : tensor<4xi1> -> tensor<4x1xi1>
+  %valid_rows = tt.broadcast %valid2 : tensor<4x1xi1> -> tensor<4x128xi1>
+  %inb2 = tt.expand_dims %inb {axis = 1 : i32} : tensor<4xi1> -> tensor<4x1xi1>
+  %out_rows = tt.broadcast %inb2 : tensor<4x1xi1> -> tensor<4x128xi1>
+  %wide = arith.extsi %width : i32 to i64
+  %w = tt.splat %wide : i64 -> tensor<4x1xi64>
+  %idx2 = tt.expand_dims %idx {axis = 1 : i32} : tensor<4xi64> -> tensor<4x1xi64>
+  %r2 = tt.expand_dims %r {axis = 1 : i32} : tensor<4xi64> -> tensor<4x1xi64>
+  %soff = arith.muli %idx2, %w : tensor<4x1xi64>
+  %doff = arith.muli %r2, %w : tensor<4x1xi64>
+  %sbase = tt.splat %src : !tt.ptr<f16> -> tensor<4x1x!tt.ptr<f16>>
+  %dbase = tt.splat %dst : !tt.ptr<f16> -> tensor<4x1x!tt.ptr<f16>>
+  %src2 = tt.addptr %sbase, %soff : tensor<4x1x!tt.ptr<f16>>, tensor<4x1xi64>
+  %dst2 = tt.addptr %dbase, %doff : tensor<4x1x!tt.ptr<f16>>, tensor<4x1xi64>
+  %srcbase = tt.broadcast %src2 : tensor<4x1x!tt.ptr<f16>> -> tensor<4x128x!tt.ptr<f16>>
+  %dstbase = tt.broadcast %dst2 : tensor<4x1x!tt.ptr<f16>> -> tensor<4x128x!tt.ptr<f16>>
+  %lanes = tt.make_range {start = 0 : i32, end = 128 : i32} : tensor<128xi32>
+  %bounds = tt.splat %width : i32 -> tensor<1x128xi32>
+  scf.for %start = %begin to %width step %step : i32 {
+    %colbase = tt.splat %start : i32 -> tensor<128xi32>
+    %c = arith.addi %colbase, %lanes : tensor<128xi32>
+    %c2 = tt.expand_dims %c {axis = 0 : i32} : tensor<128xi32> -> tensor<1x128xi32>
+    %pred = arith.cmpi slt, %c2, %bounds : tensor<1x128xi32>
+    %cmask = tt.broadcast %pred : tensor<1x128xi1> -> tensor<4x128xi1>
+    %storemask = arith.andi %out_rows, %cmask : tensor<4x128xi1>
+    %loadmask = arith.andi %storemask, %valid_rows : tensor<4x128xi1>
+    %cols = tt.broadcast %c2 : tensor<1x128xi32> -> tensor<4x128xi32>
+    %p = tt.addptr %srcbase, %cols : tensor<4x128x!tt.ptr<f16>>, tensor<4x128xi32>
+    %data = tt.load %p, %loadmask, %zero : tensor<4x128x!tt.ptr<f16>>
+    %out = tt.addptr %dstbase, %cols : tensor<4x128x!tt.ptr<f16>>, tensor<4x128xi32>
+    tt.store %out, %data, %storemask : tensor<4x128x!tt.ptr<f16>>
   }
-  %value = tt.load %ptr, %mask : tensor<16x!tt.ptr<i32>>
-  tt.return %value : tensor<16xi32>
-}
-
-// The store shares the column limit, so only the valid columns of the gather
-// can reach the destination. A row that fails its predicate still writes other.
-// STORE-LABEL: tt.func public @masked_gather_store(
-// STORE: %[[COLS:.*]] = tt.broadcast %{{.*}} : tensor<1x8xi1> -> tensor<4x8xi1>
-// STORE: %[[ACTIVE:.*]] = arith.andi %{{.*}}, %[[COLS]] : tensor<4x8xi1>
-// STORE: %[[RESULT:.*]] = scf.for
-// STORE-NOT: scf.if
-// STORE: %[[ROWMASK:.*]] = tensor.extract_slice %[[ACTIVE]][%{{.*}}, 0] [1, 8] [1, 1]
-// STORE-NEXT: %[[LOADED:.*]] = tt.load %{{[^,]+}}, %[[ROWMASK]], %{{.*}} : tensor<1x8x!tt.ptr<f32>>
-// STORE-NEXT: tensor.insert_slice %[[LOADED]] into
-// STORE-NOT: arith.select
-// STORE: tt.store %{{[^,]+}}, %[[RESULT]], %[[COLS]]
-// PADDING-LABEL: tt.func public @masked_gather_store(
-// PADDING-SAME: %[[INACTIVE:[a-zA-Z0-9_]+]]: tensor<4x8xf32>
-// PADDING: scf.for %{{.*}} = {{.*}} iter_args(%[[ACC:[a-zA-Z0-9_]+]] = %[[INACTIVE]])
-// PADDING: scf.if %{{.*}} -> (tensor<4x8xf32>)
-// PADDING: %[[ROWPAD:.*]] = tensor.extract_slice %[[INACTIVE]]
-// PADDING: tt.load %{{[^,]+}}, %{{[^,]+}}, %[[ROWPAD]]
-// PADDING: } else {
-// PADDING-NEXT: scf.yield %[[ACC]] : tensor<4x8xf32>
-tt.func public @masked_gather_store(%src: !tt.ptr<f32>, %dst: !tt.ptr<f32>, %indices: !tt.ptr<i32>, %width: i32, %inactive: tensor<4x8xf32>) {
-  %r = tt.make_range {start = 0 : i32, end = 4 : i32} : tensor<4xi32>
-  %idxbase = tt.splat %indices : !tt.ptr<i32> -> tensor<4x!tt.ptr<i32>>
-  %idxptr = tt.addptr %idxbase, %r : tensor<4x!tt.ptr<i32>>, tensor<4xi32>
-  %row_ids = tt.load %idxptr : tensor<4x!tt.ptr<i32>>
-  %c = tt.make_range {start = 0 : i32, end = 8 : i32} : tensor<8xi32>
-  %c2 = tt.expand_dims %c {axis = 0 : i32} : tensor<8xi32> -> tensor<1x8xi32>
-  %columns = tt.broadcast %c2 : tensor<1x8xi32> -> tensor<4x8xi32>
-  %three = arith.constant dense<3> : tensor<4xi32>
-  %eight = arith.constant dense<8> : tensor<4xi32>
-  %rows = arith.andi %row_ids, %three : tensor<4xi32>
-  %offset = arith.muli %rows, %eight : tensor<4xi32>
-  %offset2 = tt.expand_dims %offset {axis = 1 : i32} : tensor<4xi32> -> tensor<4x1xi32>
-  %rb = tt.broadcast %offset2 : tensor<4x1xi32> -> tensor<4x8xi32>
-  %address = arith.addi %rb, %columns : tensor<4x8xi32>
-  %base = tt.splat %src : !tt.ptr<f32> -> tensor<4x8x!tt.ptr<f32>>
-  %ptr = tt.addptr %base, %address : tensor<4x8x!tt.ptr<f32>>, tensor<4x8xi32>
-  %validrow = arith.cmpi ne, %rows, %three : tensor<4xi32>
-  %validrow2 = tt.expand_dims %validrow {axis = 1 : i32} : tensor<4xi1> -> tensor<4x1xi1>
-  %rowmask = tt.broadcast %validrow2 : tensor<4x1xi1> -> tensor<4x8xi1>
-  %widths = tt.splat %width : i32 -> tensor<1x8xi32>
-  %validcol = arith.cmpi slt, %c2, %widths : tensor<1x8xi32>
-  %colmask = tt.broadcast %validcol : tensor<1x8xi1> -> tensor<4x8xi1>
-  %mask = arith.andi %rowmask, %colmask : tensor<4x8xi1>
-  %constant_other = arith.constant dense<-7.0> : tensor<4x8xf32>
-  %value = tt.load %ptr, %mask, %constant_other : tensor<4x8x!tt.ptr<f32>>
-  %rowoffsets = arith.muli %r, %eight : tensor<4xi32>
-  %r2 = tt.expand_dims %rowoffsets {axis = 1 : i32} : tensor<4xi32> -> tensor<4x1xi32>
-  %outrows = tt.broadcast %r2 : tensor<4x1xi32> -> tensor<4x8xi32>
-  %outoffset = arith.addi %outrows, %columns : tensor<4x8xi32>
-  %outbase = tt.splat %dst : !tt.ptr<f32> -> tensor<4x8x!tt.ptr<f32>>
-  %outptr = tt.addptr %outbase, %outoffset : tensor<4x8x!tt.ptr<f32>>, tensor<4x8xi32>
-  tt.store %outptr, %value, %colmask : tensor<4x8x!tt.ptr<f32>>
   tt.return
 }

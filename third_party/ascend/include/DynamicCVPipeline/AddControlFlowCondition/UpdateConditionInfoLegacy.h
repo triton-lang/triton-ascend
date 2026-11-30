@@ -235,6 +235,15 @@ private:
       bool isAIC, Value zeroConst, DenseMap<int, Value> &precomputedPtrs,
       SmallVector<SmallVector<Value>> ssbufferPtrs);
 
+  // Apply the producer credit overrides of the module to the cross-core
+  // groups. Every override must match an edge of the module and its credit
+  // must not be larger than the buffer depth of the edge. Fills
+  // crossCoreGroupCredit.
+  int applyProducerCreditOverrides(
+      ModuleOp module,
+      DenseMap<int, DenseMap<Operation *, SmallVector<Operation *>>>
+          &crossCoreBuffers);
+
   // Part 3: Update control variables in then block
   void updateCrossCoreControlVars(
       OpBuilder &builder, Location loc, scf::IfOp ifOp,
@@ -251,6 +260,10 @@ private:
   // Record each ifOp as the variables that need to be controlled when it acts
   // as a consumer or a producer
   llvm::DenseMap<scf::IfOp, TensorIterArgIfOpVars> tensorIterArgIfOpVars;
+  // The producer credit of the cross-core dependency groups whose credit was
+  // overridden. The groups that are not in the map use the depth of their
+  // buffer.
+  DenseMap<int, int> crossCoreGroupCredit;
 
   template <typename FuncTy>
   auto createSsbufLoads(OpBuilder &builder, Location loc, bool isAIC,

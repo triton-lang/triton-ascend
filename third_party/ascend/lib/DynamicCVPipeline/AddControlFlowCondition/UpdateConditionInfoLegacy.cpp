@@ -54,6 +54,7 @@
 #include "ascend/include/DynamicCVPipeline/AddControlFlowCondition/Utils.h"
 #include "ascend/include/DynamicCVPipeline/Common/BufferCountManager.h"
 #include "ascend/include/DynamicCVPipeline/Common/LoopScheduleAttrs.h"
+#include "ascend/include/DynamicCVPipeline/Common/ProducerCredit.h"
 #include "ascend/include/DynamicCVPipeline/Common/SSBufferManager.h"
 #include "ascend/include/DynamicCVPipeline/Common/Utils.h"
 
@@ -704,6 +705,87 @@ auto UpdateConditionInfoPassLegacy::createSsbufLoads(
   return res;
 }
 
+// The edges of the module: for every cross-core dependency group, its
+// consumer block, the blocks of its producers and the depth of its buffer.
+//
+// A group of the legacy scheme holds one consumer op and the producer ops it
+// depends on. The group is the edge between the block of its consumer and the
+// blocks of its producers.
+//
+// The groups whose blocks cannot be identified are skipped: they are not
+// edges the user can refer to. The pass does not fail because of them, the
+// override of such a group is reported as an unknown edge.
+static void collectCrossCoreEdges(
+    DenseMap<int, DenseMap<Operation *, SmallVector<Operation *>>>
+        &crossCoreBuffers,
+    DenseMap<int, int> &groupConsumerBlock,
+    DenseMap<int, DenseSet<int>> &groupProducerBlocks,
+    DenseMap<int, int> &groupDepth) {
+  for (auto &groupEntry : crossCoreBuffers) {
+    int groupIdx = groupEntry.first;
+
+    // The depth of the buffer of the group: the number of the producers it
+    // holds. It is the count the guard of the group compares against.
+    int depth = 0;
+    for (auto &consumerEntry : groupEntry.second)
+      depth += consumerEntry.second.size();
+
+    int consumerId = -1;
+    bool consumerFound = false;
+    bool consumerAmbiguous = false;
+    DenseSet<int> producerBlocks;
+
+    for (auto &consumerEntry : groupEntry.second) {
+      Operation *consumerOp = consumerEntry.first;
+      scf::IfOp consumerBlock = findIfOpContainingOp(consumerOp);
+      if (!consumerBlock) {
+        LDBG("The consumer of the cross-core group "
+             << groupIdx << " is not inside any ssbuffer.if block!\n");
+        continue;
+      }
+      int id = -1;
+      if (getIfBlockId(consumerBlock, id) == UPDATE_CONDITION_INFO_FAILED) {
+        continue;
+      }
+      if (consumerFound && consumerId != id) {
+        consumerAmbiguous = true;
+        break;
+      }
+      consumerFound = true;
+      consumerId = id;
+
+      for (Operation *producerOp : consumerEntry.second) {
+        scf::IfOp producerBlock = findIfOpContainingOp(producerOp);
+        if (!producerBlock) {
+          LDBG("The producer of the cross-core group "
+               << groupIdx << " is not inside any ssbuffer.if block!\n");
+          continue;
+        }
+        int producerId = -1;
+        if (getIfBlockId(producerBlock, producerId) ==
+            UPDATE_CONDITION_INFO_FAILED) {
+          continue;
+        }
+        producerBlocks.insert(producerId);
+      }
+    }
+
+    // A group whose consumer is not unique does not describe a single edge:
+    // the user cannot refer to it.
+    if (!consumerFound)
+      continue;
+    if (consumerAmbiguous) {
+      LDBG("The cross-core group " << groupIdx
+                                   << " has consumers in several blocks!\n");
+      continue;
+    }
+
+    groupConsumerBlock[groupIdx] = consumerId;
+    groupProducerBlocks[groupIdx] = producerBlocks;
+    groupDepth[groupIdx] = depth;
+  }
+}
+
 // Part 2: Add cross-core conditions
 Value UpdateConditionInfoPassLegacy::addCrossCoreConditions(
     OpBuilder &builder, Location loc, SmallVector<int> crossCoreInputValues,
@@ -747,8 +829,16 @@ Value UpdateConditionInfoPassLegacy::addCrossCoreConditions(
                              << " not found in any buffers map!" << "\n");
       return nullptr;
     }
+
+    // The producer may run ahead of the consumer by `credit` rounds. The
+    // credit is the buffer depth of the group, unless it was overridden.
+    int credit = outputCount;
+    auto creditIt = crossCoreGroupCredit.find(outputGroupIdx);
+    if (creditIt != crossCoreGroupCredit.end())
+      credit = creditIt->second;
+
     Value bufferNum =
-        builder.create<arith::ConstantIntOp>(loc, outputCount, CONST_INT_TYPE);
+        builder.create<arith::ConstantIntOp>(loc, credit, CONST_INT_TYPE);
     auto conds = createSsbufLoads(
         builder, loc, isAIC, outputGroupIdx, VectorSSBufferPtrs, ssbufferPtrs,
         [&](Value cond, auto) {
@@ -763,6 +853,91 @@ Value UpdateConditionInfoPassLegacy::addCrossCoreConditions(
   }
 
   return conditions;
+}
+
+// Apply the producer credit overrides of the module to the cross-core
+// groups.
+//
+// The overrides are read from the ssbuffer.producer_credit attribute or from
+// the TRITON_SSBUFFER_PRODUCER_CREDIT environment variable. Every override
+// must match an edge of the module, a wrong block id would silently change
+// nothing.
+//
+// The legacy scheme counts the rounds of the whole group and shares one
+// counter among its producers, so the credit of an edge describes the same
+// quantity as in the normal preload scheme only when every producer of the
+// group lives in the block that produces it. The credit of the other groups
+// is rejected.
+//
+// The credit of a group must not be larger than the depth of its buffer: the
+// producer waits for a token inside its block body and the blocks behind it
+// never run again.
+int UpdateConditionInfoPassLegacy::applyProducerCreditOverrides(
+    ModuleOp module,
+    DenseMap<int, DenseMap<Operation *, SmallVector<Operation *>>>
+        &crossCoreBuffers) {
+  crossCoreGroupCredit.clear();
+
+  CVPipeline::ProducerCreditOverrides overrides =
+      CVPipeline::getProducerCreditOverrides(module);
+  if (overrides.failed) {
+    LDBG("Invalid producer credit overrides: " << overrides.error << "\n");
+    return UPDATE_CONDITION_INFO_FAILED;
+  }
+  if (overrides.credits.empty())
+    return UPDATE_CONDITION_INFO_SUCCESS;
+
+  DenseMap<int, int> groupConsumerBlock;
+  DenseMap<int, DenseSet<int>> groupProducerBlocks;
+  DenseMap<int, int> groupDepth;
+  collectCrossCoreEdges(crossCoreBuffers, groupConsumerBlock,
+                        groupProducerBlocks, groupDepth);
+
+  for (const auto &entry : overrides.credits) {
+    int producerId = entry.first.first;
+    int consumerId = entry.first.second;
+    int credit = entry.second;
+    bool found = false;
+
+    for (auto &groupEntry : groupDepth) {
+      int groupIdx = groupEntry.first;
+      auto consumerIt = groupConsumerBlock.find(groupIdx);
+      if (consumerIt == groupConsumerBlock.end() ||
+          consumerIt->second != consumerId)
+        continue;
+      auto producerIt = groupProducerBlocks.find(groupIdx);
+      if (producerIt == groupProducerBlocks.end() ||
+          !producerIt->second.count(producerId))
+        continue;
+
+      found = true;
+      if (producerIt->second.size() != 1) {
+        LDBG("The producers of the cross-core group "
+             << groupIdx << " do not live in the block " << producerId
+             << ", the producer credit of the edge " << producerId << " -> "
+             << consumerId << " does not apply to it!\n");
+        return UPDATE_CONDITION_INFO_FAILED;
+      }
+      if (credit > groupEntry.second) {
+        LDBG("The producer credit "
+             << credit << " of the edge " << producerId << " -> " << consumerId
+             << " is larger than the buffer depth " << groupEntry.second
+             << "!\n");
+        return UPDATE_CONDITION_INFO_FAILED;
+      }
+      crossCoreGroupCredit[groupIdx] = credit;
+      LDBG("The producer credit of the edge "
+           << producerId << " -> " << consumerId << " is " << credit << ".\n");
+    }
+
+    if (!found) {
+      LDBG("There is no cross-core edge between the blocks "
+           << producerId << " and " << consumerId << "!\n");
+      return UPDATE_CONDITION_INFO_FAILED;
+    }
+  }
+
+  return UPDATE_CONDITION_INFO_SUCCESS;
 }
 
 // Return true when `op` is textually after `latestOp` in `thenBlock`.
@@ -1954,6 +2129,14 @@ int UpdateConditionInfoPassLegacy::updateIfConds(
       intraCoreBuffersMap;
   collectDependencyBuffers(module, mainLoopOps, crossCoreBuffers,
                            intraCoreBuffersMap);
+
+  // Step0.5: Apply the producer credit overrides of the module to the
+  // cross-core edges. The pass is not changed when there is no override.
+  if (applyProducerCreditOverrides(module, crossCoreBuffers) ==
+      UPDATE_CONDITION_INFO_FAILED) {
+    LDBG("applyProducerCreditOverrides failed!");
+    return UPDATE_CONDITION_INFO_FAILED;
+  }
 
   for (Operation *loopOp : mainLoopOps) {
     controlVarToLatestValue.clear();

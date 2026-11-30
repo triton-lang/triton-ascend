@@ -391,9 +391,18 @@ void AddControlFlowConditionPass::runOnOperation() {
   // The kernels of legacyKernel keep the control flow conditions of the
   // upstream implementation: they are not rewritten by the normal preload
   // scheme.
-  constexpr llvm::StringLiteral legacyKernel[] = {
-      "_sdpa_infer_kernel", "fwd_kernel",
-      "parallel_nsa_compression_bwd_kernel_dkv"};
+  //
+  // The producer credit of a cross core edge is implemented by both schemes.
+  // The normal preload scheme counts the rounds of the two blocks, the legacy
+  // scheme counts the rounds of the dependency group and shares one counter
+  // among its producers: the two describe the same quantity only when the
+  // producers of the group live in a single block, the legacy path rejects
+  // the credit of the other groups.
+  // The nsa compression backward kernel is therefore not blacklisted: its
+  // pipeline is a tree of the normal preload scheme and its edges carry the
+  // producer credit.
+  constexpr llvm::StringLiteral legacyKernel[] = {"_sdpa_infer_kernel",
+                                                  "fwd_kernel"};
   // The normal preload scheme is only enabled for the kernels whose pipeline
   // dependency matches one of the validated shapes of the cross core pattern:
   // a linear chain of four or five blocks, two independent chains of four

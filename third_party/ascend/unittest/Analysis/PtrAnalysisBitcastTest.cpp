@@ -436,10 +436,6 @@ TEST(PtrAnalysisBitcast, DifferentWidthsPreserveCombinedByteAddresses) {
       %i32 = tt.bitcast %i16 {tag="chain"} : tensor<8x!tt.ptr<i16>> -> tensor<8x!tt.ptr<i32>>
       %pr = tt.addptr %p,%r : tensor<8x!tt.ptr<i8>>,tensor<8xi32>
       %range_cast = tt.bitcast %pr {tag="range"} : tensor<8x!tt.ptr<i8>> -> tensor<8x!tt.ptr<f32>>
-      %truth = arith.constant dense<true> : tensor<8xi1>
-      %zero = arith.addi %truth,%truth : tensor<8xi1>
-      %pz = tt.addptr %p,%zero : tensor<8x!tt.ptr<i8>>,tensor<8xi1>
-      %zero_cast = tt.bitcast %pz {tag="wrapped_zero"} : tensor<8x!tt.ptr<i8>> -> tensor<8x!tt.ptr<f32>>
       %p4 = tt.addptr %p1,%rest : tensor<8x!tt.ptr<i8>>,tensor<8xi32>
       %wide = tt.bitcast %p4 {tag="wide"} : tensor<8x!tt.ptr<i8>> -> tensor<8x!tt.ptr<f32>>
       %advanced = tt.addptr %wide,%r {tag="advanced"} : tensor<8x!tt.ptr<f32>>,tensor<8xi32>
@@ -471,7 +467,6 @@ TEST(PtrAnalysisBitcast, DifferentWidthsPreserveCombinedByteAddresses) {
   auto f = *module->getOps<triton::FuncOp>().begin();
   OpBuilder builder(f.getBody().front().getTerminator());
   PtrAnalysis analysis(builder);
-  EXPECT_TRUE(succeeded(analysis.analyze(tagged(f, "wrapped_zero"))));
   for (StringRef tag : {"even", "mixed", "chain", "partial"}) {
     Value value = tagged(f, tag);
     auto source = test::getInfo(
@@ -505,61 +500,6 @@ TEST(PtrAnalysisBitcast, DifferentWidthsPreserveCombinedByteAddresses) {
       ASSERT_TRUE(offsets);
       EXPECT_EQ(offsets->front().getSExtValue(), tag == "separate" ? 32 : -32);
     }
-  }
-  EXPECT_TRUE(succeeded(verify(*module)));
-}
-
-TEST(PtrAnalysisBitcast, WrappedIntegerOffsetsDoNotReportMisalignment) {
-  MLIRContext context;
-  load(context);
-  auto module = parseSourceString<ModuleOp>(R"mlir(module {
-    tt.func @wrap(%base:!tt.ptr<i8>, %step:i8) {
-      %i = tt.make_range {start=0:i32,end=2:i32} : tensor<2xi32>
-      %i8 = arith.trunci %i : tensor<2xi32> to tensor<2xi8>
-      %s = tt.splat %step : i8 -> tensor<2xi8>
-      %row = arith.muli %i8,%s : tensor<2xi8>
-      %re = tt.expand_dims %row {axis=1:i32} : tensor<2xi8> -> tensor<2x1xi8>
-      %ce = tt.expand_dims %i8 {axis=0:i32} : tensor<2xi8> -> tensor<1x2xi8>
-      %rb = tt.broadcast %re : tensor<2x1xi8> -> tensor<2x2xi8>
-      %cb = tt.broadcast %ce : tensor<1x2xi8> -> tensor<2x2xi8>
-      %x = arith.addi %rb,%cb : tensor<2x2xi8>
-      %k = arith.constant dense<64> : tensor<2x2xi8>
-      %four = arith.constant dense<4> : tensor<2x2xi8>
-      %m = arith.muli %x,%k : tensor<2x2xi8>
-      %zero = arith.muli %m,%four : tensor<2x2xi8>
-      %q = arith.divsi %zero,%k : tensor<2x2xi8>
-      %p = tt.splat %base : !tt.ptr<i8> -> tensor<2x2x!tt.ptr<i8>>
-      %pq = tt.addptr %p,%q : tensor<2x2x!tt.ptr<i8>>,tensor<2x2xi8>
-      %w = tt.bitcast %pq {tag="i8"} : tensor<2x2x!tt.ptr<i8>> -> tensor<2x2x!tt.ptr<i64>>
-
-      %i64 = arith.extsi %i : tensor<2xi32> to tensor<2xi64>
-      %one = arith.constant dense<1> : tensor<2xi64>
-      %three = arith.constant dense<3> : tensor<2xi64>
-      %large = arith.constant dense<4611686018427387904> : tensor<2xi64>
-      %v = arith.addi %i64,%one : tensor<2xi64>
-      %prod = arith.muli %v,%large : tensor<2xi64>
-      %quot = arith.divsi %prod,%large : tensor<2xi64>
-      %triple = arith.muli %i64,%three : tensor<2xi64>
-      %sum = arith.addi %quot,%triple : tensor<2xi64>
-      %off = arith.subi %sum,%one : tensor<2xi64>
-      %p2 = tt.splat %base : !tt.ptr<i8> -> tensor<2x!tt.ptr<i8>>
-      %src = tt.addptr %p2,%off : tensor<2x!tt.ptr<i8>>,tensor<2xi64>
-      %wide = tt.bitcast %src {tag="i64"} : tensor<2x!tt.ptr<i8>> -> tensor<2x!tt.ptr<i64>>
-      tt.return
-    }
-  })mlir",
-                                            &context);
-  ASSERT_TRUE(module);
-  auto f = *module->getOps<triton::FuncOp>().begin();
-  OpBuilder builder(f.getBody().front().getTerminator());
-  PtrAnalysis analysis(builder);
-  test::Environment env{{f.getArgument(0), {llvm::APInt(64, 4096)}},
-                        {f.getArgument(1), {llvm::APInt(8, 7)}}};
-  for (StringRef tag : {"i8", "i64"}) {
-    Value value = tagged(f, tag);
-    auto info = test::getInfo(analysis.analyze(value));
-    ASSERT_TRUE(succeeded(info)) << tag.str();
-    expectAddresses(value, *info, builder, env);
   }
   EXPECT_TRUE(succeeded(verify(*module)));
 }

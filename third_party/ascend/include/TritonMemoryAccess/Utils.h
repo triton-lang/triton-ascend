@@ -144,10 +144,6 @@ void divideDecomposition(OffsetInfo &info, uint64_t divisor, OpBuilder &builder,
                          Location loc);
 
 // Range proofs for an existing decomposition.
-/// Wrap the origin of source-width arithmetic. Fail if known lanes cannot
-/// share the resulting decomposition across signed wraparound.
-LogicalResult normalizeIntegerDecomposition(OffsetInfo &info,
-                                            OpBuilder &builder);
 bool decompositionFitsSigned(const OffsetInfo &info, unsigned width);
 /// Bounds of the mathematical decomposition, not the wrapped fullOffsets.
 std::optional<llvm::ConstantRange>

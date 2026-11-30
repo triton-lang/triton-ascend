@@ -29,6 +29,7 @@
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Traits.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/Support/MathExtras.h"
 #include <limits>
 
@@ -656,73 +657,43 @@ bool decompositionFitsSigned(const OffsetInfo &info, unsigned width) {
          constantDecompositionRange(info, width).has_value();
 }
 
-// An unknown stride precludes a bound on the entire tensor. Setting its
-// coordinate to zero still leaves every combination of known digits reachable.
-static std::optional<llvm::ConstantRange>
-getDecompositionRange(const OffsetInfo &info, unsigned width, bool &overflows) {
-  overflows = false;
+std::optional<llvm::ConstantRange>
+constantDecompositionRange(const OffsetInfo &info, unsigned width) {
   if (!info.hasStructuredDecomposition() || width == 0 || width > 64)
     return std::nullopt;
+  // Descriptor coefficients are index values. Do not truncate them to the
+  // source width: an i8 tensor can legitimately have index stride 200.
   auto origin = getIntegerConstant(info.scalarOffset, 64);
-  bool complete = succeeded(origin);
-  __int128 minimum = complete ? origin->getSExtValue() : 0, maximum = minimum;
-  const __int128 limit = __int128(1) << (width - 1);
-  auto outside = [&] {
-    // Without a constant origin, only a span wider than the whole type proves
-    // that at least two lanes require different wraps.
-    return succeeded(origin) ? minimum < -limit || maximum >= limit
-                             : maximum - minimum >= 2 * limit;
-  };
-  overflows = outside();
-  // Keep index-width strides: an i8 tensor can have a valid stride of 200.
+  if (failed(origin))
+    return std::nullopt;
+  __int128 minimum = origin->getSExtValue(), maximum = minimum;
   auto account = [&](OpFoldResult coefficient, int64_t size) {
-    if (overflows || size == 1)
-      return;
     auto stride = getIntegerConstant(coefficient, 64);
-    if (failed(stride) || size <= 0) {
-      complete = false;
-      return;
-    }
+    if (failed(stride) || size <= 0)
+      return false;
     __int128 term = __int128(size - 1) * stride->getSExtValue();
-    minimum += std::min<__int128>(0, term);
-    maximum += std::max<__int128>(0, term);
-    overflows = outside();
+    return !__builtin_add_overflow(minimum, std::min<__int128>(0, term),
+                                   &minimum) &&
+           !__builtin_add_overflow(maximum, std::max<__int128>(0, term),
+                                   &maximum);
   };
-  for (auto [axis, extent] : llvm::zip_equal(info.axes, info.getShape())) {
-    if (axis.subAxes.empty())
-      account(axis.stride, extent);
-    else
-      for (const auto &sub : axis.subAxes)
-        account(sub.stride, sub.shape);
+  for (unsigned i = 0; i < info.axes.size(); ++i) {
+    const auto &axis = info.axes[i];
+    if (!axis.subAxes.empty()) {
+      for (const auto &sub : axis.subAxes) {
+        if (!account(sub.stride, sub.shape))
+          return std::nullopt;
+      }
+    } else if (!account(axis.stride, info.getShape()[i])) {
+      return std::nullopt;
+    }
   }
-  if (!complete || overflows)
+  if (minimum < -(__int128(1) << (width - 1)) ||
+      maximum > (__int128(1) << (width - 1)) - 1)
     return std::nullopt;
   return llvm::ConstantRange::getNonEmpty(
       llvm::APInt(width, uint64_t(minimum), true),
       llvm::APInt(width, uint64_t(maximum), true) + 1);
-}
-
-std::optional<llvm::ConstantRange>
-constantDecompositionRange(const OffsetInfo &info, unsigned width) {
-  bool overflows;
-  return getDecompositionRange(info, width, overflows);
-}
-
-LogicalResult normalizeIntegerDecomposition(OffsetInfo &info,
-                                            OpBuilder &builder) {
-  if (!info.hasStructuredDecomposition())
-    return success();
-  unsigned width = *getIntegerWidth(info.valueType);
-  if (width < 64) {
-    if (auto origin = getIntegerConstant(info.scalarOffset, width);
-        succeeded(origin))
-      info.scalarOffset = builder.getIndexAttr(origin->getSExtValue());
-  }
-  if (info.isUniform())
-    return success();
-  bool overflows;
-  getDecompositionRange(info, width, overflows);
-  return failure(overflows);
 }
 
 } // namespace mlir::triton::ptr::detail

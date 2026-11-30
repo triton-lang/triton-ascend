@@ -117,6 +117,17 @@ def triton_dot_2_ignore_tf32(output_ptr, x_ptr, y_ptr, B: tl.constexpr, C: tl.co
     tl.store(output_ptr + oidx, ret, mask=out_mask)
 
 
+@triton.jit
+def triton_dot_2_hifloat8(output_ptr, x_ptr, y_ptr, B: tl.constexpr, C: tl.constexpr, D: tl.constexpr):
+    bidx = tl.arange(0, B)
+    cidx = tl.arange(0, C)
+    didx = tl.arange(0, D)
+    x = tl.load(x_ptr + bidx[:, None] * C + cidx[None, :])
+    y = tl.load(y_ptr + cidx[:, None] * D + didx[None, :])
+    z = tl.dot(x, y, out_dtype=tl.float32)
+    tl.store(output_ptr + bidx[:, None] * D + didx[None, :], z)
+
+
 testlist1 = [
     (10, 13, 35, 39),
 ]
@@ -181,18 +192,8 @@ def test_dot_2_ignore_tf32(sigtype, B, C, D):
     torch.testing.assert_close(z, z_ref, rtol=3e-02, atol=3e-02, equal_nan=True)
 
 
-@triton.jit
-def _triton_dot_hifloat8(a_ptr, b_ptr, out_ptr):
-    m = tl.arange(0, 16)
-    n = tl.arange(0, 16)
-    k = tl.arange(0, 32)
-    lhs = tl.load(a_ptr + m[:, None] * 32 + k[None, :])
-    rhs = tl.load(b_ptr + k[:, None] * 16 + n[None, :])
-    out = tl.dot(lhs, rhs, out_dtype=tl.float32)
-    tl.store(out_ptr + m[:, None] * 16 + n[None, :], out)
-
-
-def test_dot_hifloat8():
+@pytest.mark.parametrize("B, C, D", testlist2)
+def test_dot_hifloat8(B, C, D):
     from triton.backends.ascend.dtype_guard import arch_bucket
 
     if arch_bucket(triton.runtime.driver.active.get_current_target().arch) != "a5":
@@ -200,26 +201,15 @@ def test_dot_hifloat8():
 
     encodings = torch.tensor([0x00, 0x08, 0x88, 0x0C], dtype=torch.uint8)
     values = torch.tensor([0.0, 1.0, -1.0, 1.5], dtype=torch.float32)
-    a_indices = (torch.arange(16 * 32).reshape(16, 32) // 5) % len(values)
-    b_indices = (torch.arange(32 * 16).reshape(32, 16) // 3) % len(values)
-    a = triton.reinterpret(encodings[a_indices].npu(), tl.hifloat8)
-    b = triton.reinterpret(encodings[b_indices].npu(), tl.hifloat8)
-    out = torch.empty((16, 16), dtype=torch.float32, device="npu")
+    x_indices = (torch.arange(B * C).reshape(B, C) // 5) % len(values)
+    y_indices = (torch.arange(C * D).reshape(C, D) // 3) % len(values)
+    x = triton.reinterpret(encodings[x_indices].npu(), tl.hifloat8)
+    y = triton.reinterpret(encodings[y_indices].npu(), tl.hifloat8)
+    z_ref = torch_dot_None(values[x_indices], values[y_indices])
+    z = torch.zeros((B, D), dtype=torch.float32).npu()
 
-    _triton_dot_hifloat8[(1, )](a, b, out, enable_dynamic_cv_pipeline=False)
-    torch.testing.assert_close(out.cpu(), values[a_indices] @ values[b_indices], atol=0, rtol=0)
-
-
-@pytest.mark.parametrize("bucket", ["a2a3", "a5", "a6"])
-def test_dot_hifloat8_dtype_guard(bucket):
-    from triton.backends.ascend.dtype_guard import UnsupportedDtypeError, validate
-
-    operand = tl.tensor(None, tl.block_type(tl.hifloat8, [16, 32]))
-    if bucket == "a5":
-        validate("dot", (operand, operand), bucket)
-    else:
-        with pytest.raises(UnsupportedDtypeError, match="operator 'dot' does not support dtype 'hif8'"):
-            validate("dot", (operand, operand), bucket)
+    triton_dot_2_hifloat8[1, 1, 1](z, x, y, B, C, D, enable_dynamic_cv_pipeline=False)
+    torch.testing.assert_close(z.cpu(), z_ref, rtol=0, atol=0)
 
 
 # =============================================================================
@@ -317,3 +307,15 @@ class TestDotAscendPatch:
 
         assert "max_num_imprecise_acc" not in capsys.readouterr().out
         assert semantic.builder.create_dot.call_args[0][4] == 0
+
+
+@pytest.mark.parametrize("bucket", ["a2a3", "a5", "a6"])
+def test_dot_hifloat8_dtype_guard(bucket):
+    from triton.backends.ascend.dtype_guard import UnsupportedDtypeError, validate
+
+    operand = tl.tensor(None, tl.block_type(tl.hifloat8, [16, 32]))
+    if bucket == "a5":
+        validate("dot", (operand, operand), bucket)
+    else:
+        with pytest.raises(UnsupportedDtypeError, match="operator 'dot' does not support dtype 'hif8'"):
+            validate("dot", (operand, operand), bucket)

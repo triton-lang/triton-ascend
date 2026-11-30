@@ -113,6 +113,7 @@ DTYPE_DISPLAY_NAMES = {
     "fp64": "float64",
     "fp8e4m3": "float8e4m3",
     "fp8e5m2": "float8e5m2",
+    "hif8": "hifloat8",
     "bool": "bool",
     "int1": "int1",
     "fp8e4nv": "float8e4m3fn",
@@ -134,6 +135,8 @@ def _canonical_token(name):
     """
     if name == "int1":
         return "bool"
+    if name == "hifloat8":
+        return "hif8"
     if name in FP8E4_DTYPES:
         return "fp8e4m3"
     if name in FP8E5_DTYPES:
@@ -197,9 +200,8 @@ def _extract_scalar_name(value, read_pointer=False):
 def _unsupported_tokens(rule, bucket):
     """Return the unsupported-dtype blacklist for a bucket, or ``None``.
 
-    ``None`` means "no dtype restriction on that architecture" (a missing
-    bucket, see the rule schema in op_dtype_config.py); it must NOT fall back
-    to the other bucket's list. An empty list means nothing is rejected.
+    ``None`` means there is no blacklist for that architecture. A missing
+    bucket never falls back to another bucket's list.
     """
     unsupported = rule.get("unsupported")
     if not isinstance(unsupported, dict) or bucket not in unsupported:
@@ -239,17 +241,14 @@ def _supported_tokens(rule, bucket):
     the restriction; for blacklist rules (currently ``dot_scaled``) it
     advertises dtypes intentionally narrower than the blacklist complement.
 
-    A missing bucket means "no dtype restriction on that architecture", so
-    every dtype is accepted there.
+    A missing bucket imposes no blacklist restrictions. HiFloat8 requires
+    an explicit supported entry on every architecture.
     """
     explicit = rule.get("supported")
     if isinstance(explicit, dict) and bucket in explicit:
         return explicit[bucket]
-    unsupported = _unsupported_tokens(rule, bucket)
-    if unsupported is None:
-        return list(ALL_SCALAR_DTYPES)
-    blocked = set(unsupported)
-    return [token for token in ALL_SCALAR_DTYPES if token not in blocked]
+    blocked = set(_unsupported_tokens(rule, bucket) or ())
+    return [token for token in ALL_SCALAR_DTYPES if token != "hif8" and token not in blocked]
 
 
 def _format_supported_list(tokens):
@@ -302,17 +301,9 @@ def validate(rule_id, args, bucket, op_label=None, kws=None, fn=None):
     signature so keyword dst-dtypes land on their configured position.
     """
     rule = OP_DTYPE_RULES[rule_id]
-    tokens = _unsupported_tokens(rule, bucket)
-    # Blacklist mode (or "no dtype restriction" -> both are None).
-    blocked = set(tokens) if tokens is not None else None
-    if blocked is None:
-        # Whitelist mode: "supported" without "unsupported" -- every dtype
-        # NOT listed is rejected (math ops with a frontend @_check_dtype).
-        allowed = _whitelist_tokens(rule, bucket)
-        if allowed is None:
-            # A missing bucket means "no dtype restriction" on this arch.
-            return
-        allowed_set = set(allowed)
+    blocked = set(_unsupported_tokens(rule, bucket) or ())
+    allowed = _whitelist_tokens(rule, bucket)
+    allowed_set = set(allowed) if allowed is not None else None
 
     operands = _align_operands(fn, args, kws) if fn is not None else list(args)
 
@@ -327,7 +318,7 @@ def validate(rule_id, args, bucket, op_label=None, kws=None, fn=None):
     # The message tells the user which dtypes ARE supported: for a whitelist
     # rule that is the whitelist itself, for a blacklist rule the complement
     # of the blacklist (both resolved by ``_supported_tokens``).
-    supported_list = _format_supported_list(_supported_tokens(rule, bucket))
+    supported = _supported_tokens(rule, bucket)
 
     for index in positions:
         if index >= len(operands):
@@ -336,8 +327,11 @@ def validate(rule_id, args, bucket, op_label=None, kws=None, fn=None):
         if name is None:
             continue
         token = _canonical_token(name)
-        rejected = (token in blocked) if blocked is not None else (token not in allowed_set)
+        rejected = token in blocked or (allowed_set is not None and token not in allowed_set)
+        if token == "hif8" and token not in supported:
+            rejected = True
         if rejected:
+            supported_list = _format_supported_list(supported)
             raise UnsupportedDtypeError(
                 f"operator '{label}' does not support dtype '{_display_dtype(name)}'"
                 f" (operand #{index + 1}); supported dtypes on {arch_name}: {supported_list}."

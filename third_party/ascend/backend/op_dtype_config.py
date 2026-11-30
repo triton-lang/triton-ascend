@@ -47,6 +47,7 @@
 #       # uniform "unsupported" blacklist. The "dot" rule is the only
 #       # exception that keeps its own non-uniform blacklist (parameter
 #       # level int8 constraint).
+#       # HiFloat8 requires an explicit "hif8" entry in "supported".
 #       "unsupported": {"a2a3": [...], "a5": [...]},   # blacklist mode
 #       "supported":   {"a2a3": [...], "a5": [...]},   # whitelist mode
 #   }
@@ -355,7 +356,7 @@ OP_DTYPE_RULES = {
             "a2a3": ["uint8", "int8", "int16", "int32", "int64", "fp16", "fp32", "bf16", "bool"],
             "a5": [
                 "uint8", "int8", "uint16", "int16", "uint32", "int32", "uint64", "int64", "fp16", "fp32", "bf16",
-                "fp8e4m3", "fp8e5m2", "bool"
+                "fp8e4m3", "fp8e5m2", "hif8", "bool"
             ],
         },
     },
@@ -504,7 +505,7 @@ OP_DTYPE_RULES = {
         },
         "supported": {
             "a2a3": ["int4", "int8", "fp16", "fp32", "bf16"],
-            "a5": ["int8", "fp16", "fp32", "bf16", "fp8e4m3", "fp8e5m2"],
+            "a5": ["int8", "fp16", "fp32", "bf16", "fp8e4m3", "fp8e5m2", "hif8"],
         },
     },
     "dot_scaled": {
@@ -638,8 +639,10 @@ OP_DTYPE_RULES = {
         },
         "supported": {
             "a2a3": ["uint8", "int8", "int16", "int32", "int64", "fp16", "fp32", "bf16", "bool"],
-            "a5":
-            ["uint8", "int8", "uint16", "int16", "uint32", "int32", "uint64", "int64", "fp16", "fp32", "bf16", "bool"],
+            "a5": [
+                "uint8", "int8", "uint16", "int16", "uint32", "int32", "uint64", "int64", "fp16", "fp32", "bf16",
+                "hif8", "bool"
+            ],
         },
     },
     "gather": {
@@ -776,7 +779,7 @@ OP_DTYPE_RULES = {
             ["uint8", "int8", "uint16", "int16", "uint32", "int32", "uint64", "int64", "fp16", "fp32", "bf16", "bool"],
             "a5": [
                 "uint8", "int8", "uint16", "int16", "uint32", "int32", "uint64", "int64", "fp16", "fp32", "bf16",
-                "fp8e4m3", "fp8e5m2", "bool"
+                "fp8e4m3", "fp8e5m2", "hif8", "bool"
             ],
         },
     },
@@ -1320,7 +1323,7 @@ OP_DTYPE_RULES = {
             ["uint8", "int8", "uint16", "int16", "uint32", "int32", "uint64", "int64", "fp16", "fp32", "bf16", "bool"],
             "a5": [
                 "uint8", "int8", "uint16", "int16", "uint32", "int32", "uint64", "int64", "fp16", "fp32", "bf16",
-                "fp8e4m3", "fp8e5m2", "bool"
+                "fp8e4m3", "fp8e5m2", "hif8", "bool"
             ],
         },
     },
@@ -1495,18 +1498,6 @@ OP_DTYPE_RULES = {
 }
 
 
-def _configure_hifloat8():
-    a5_ops = {"cast", "dot", "full", "load", "store"}
-    for name, rule in OP_DTYPE_RULES.items():
-        unsupported = rule.setdefault("unsupported", {})
-        supported = rule.get("supported", {})
-        for arch in ("a2a3", "a5", "a6"):
-            if arch == "a5" and name in a5_ops:
-                supported[arch].append("hif8")
-            elif arch in unsupported or arch not in supported:
-                unsupported.setdefault(arch, []).append("hif8")
-
-
 def _build_lookup_indexes():
     by_name = {}
     for rule_id, rule in OP_DTYPE_RULES.items():
@@ -1515,5 +1506,4 @@ def _build_lookup_indexes():
     return by_name
 
 
-_configure_hifloat8()
 RULES_BY_NAME = _build_lookup_indexes()

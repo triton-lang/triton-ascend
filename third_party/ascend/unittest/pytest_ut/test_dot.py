@@ -316,6 +316,9 @@ def test_dot_hifloat8_dtype_guard(bucket):
     operand = tl.tensor(None, tl.block_type(tl.hifloat8, [16, 32]))
     if bucket == "a5":
         validate("dot", (operand, operand), bucket)
+        fp64_operand = tl.tensor(None, tl.block_type(tl.float64, [16, 32]))
+        with pytest.raises(UnsupportedDtypeError, match=r"supported dtypes on [^:]+: [^.]*\bhifloat8\b"):
+            validate("dot", (fp64_operand, operand), bucket)
     else:
-        with pytest.raises(UnsupportedDtypeError, match="operator 'dot' does not support dtype 'hif8'"):
+        with pytest.raises(UnsupportedDtypeError, match="operator 'dot' does not support dtype 'hifloat8'"):
             validate("dot", (operand, operand), bucket)

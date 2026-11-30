@@ -597,13 +597,21 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
     if (ret.has_value())
       lastStride = *ret;
   }
+  auto memRefShape = memRefType.getShape();
+  auto memRefElementType = memRefType.getElementType();
+  bool isPackedMask =
+      memRefElementType.isInteger(8) && !memRefShape.empty() &&
+      llvm::all_of(memRefShape, [](int64_t size) { return size > 0; }) &&
+      llvm::any_of(op.getResult().getUsers(), [](Operation *user) {
+        return isa<hfusion::PackedMaskViewOp>(user);
+      });
+  // Packed views preserve the byte-to-bit coordinates. Do not annotate their
+  // backing allocation or tensor for the ordinary implicit transpose path.
   bool mayImplicitTransposeWithLastAxis =
-      (existDotFlag) &&
+      !isPackedMask && (existDotFlag) &&
       (!op->hasAttr(ConverterUtils::GeneratedByMakeTensorPtrTAG)) &&
       (lastStride != 1 &&
        mlir::ConverterUtils::isaPermutedMemRefType(memRefType));
-  auto memRefShape = memRefType.getShape();
-  auto memRefElementType = memRefType.getElementType();
 
   Value allocOp;
   Value allocOpTmp;
@@ -671,8 +679,42 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
                                   insertSliceOp.getDest(), insertSliceOp);
     rewriter.eraseOp(insertSliceOp);
   } else {
-    allocOp = rewriter.create<memref::AllocOp>(
-        loc, MemRefType::get(memRefShape, memRefElementType));
+    if (isPackedMask && memRefShape.back() % 32 != 0) {
+      // The hint's physical access remains MxB bytes. Reserve 32-byte rows
+      // for the backend's predicate loads without expanding the GM access.
+      int64_t bytes = memRefShape.back();
+      int64_t rowBytes = llvm::alignTo(bytes, int64_t(32));
+      SmallVector<int64_t> paddedShape(memRefShape);
+      paddedShape.back() = rowBytes;
+      int64_t totalBytes = 1;
+      for (int64_t size : paddedShape) {
+        if (llvm::MulOverflow(totalBytes, size, totalBytes))
+          return rewriter.notifyMatchFailure(op,
+                                             "packed allocation size overflow");
+      }
+      auto rawType = MemRefType::get({totalBytes}, memRefElementType);
+      auto raw = rewriter.create<memref::AllocOp>(loc, rawType);
+      raw.setAlignmentAttr(rewriter.getI64IntegerAttr(32));
+      Value zero = rewriter.create<arith::ConstantIndexOp>(loc, 0);
+      auto paddedType = MemRefType::get(paddedShape, memRefElementType);
+      Value padded = rewriter.create<memref::ViewOp>(loc, paddedType, raw, zero,
+                                                     ValueRange{});
+      SmallVector<OpFoldResult> offsets(memRefShape.size(),
+                                        rewriter.getIndexAttr(0));
+      SmallVector<OpFoldResult> sizes;
+      for (int64_t size : memRefShape)
+        sizes.push_back(rewriter.getIndexAttr(size));
+      SmallVector<OpFoldResult> strides(memRefShape.size(),
+                                        rewriter.getIndexAttr(1));
+      allocOp = rewriter.create<memref::SubViewOp>(loc, padded, offsets, sizes,
+                                                   strides);
+    } else {
+      auto alloc = rewriter.create<memref::AllocOp>(
+          loc, MemRefType::get(memRefShape, memRefElementType));
+      if (isPackedMask)
+        alloc.setAlignmentAttr(rewriter.getI64IntegerAttr(32));
+      allocOp = alloc;
+    }
   }
 
   // Deinterleaving must preserve the write that replaced the discrete loop's

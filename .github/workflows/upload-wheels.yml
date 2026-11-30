@@ -10,6 +10,14 @@ on:
         required: false
         default: false
         type: boolean
+      npuir_source:
+        description: >-
+          npuir upload only. Source of the tarballs to republish:
+          "version" pulls the official per-arch daily builds from
+          npu-ir/version/, "pr" pulls a PR check build from npu-ir/pr/.
+        required: false
+        default: "version"
+        type: string
       wheel_urls:
         description: >-
           Wheel upload only. Provide prebuilt .whl URLs separated by newlines or spaces.
@@ -30,17 +38,32 @@ on:
         default: "auto"
         type: string
       npuir_archive:
-        description: "Source archive directory (npu-ir-latest or a timestamped build such as stable_20261116080055)"
+        description: "npuir_source=version only: source archive directory (npu-ir-latest or a timestamped build such as stable_20261116080055)"
         required: false
         default: "npu-ir-latest"
         type: string
+      npuir_pr:
+        description: "npuir_source=pr only: the npu-ir PR number whose check build to republish (e.g. 5675)"
+        required: false
+        default: ""
+        type: string
+      npuir_pr_dir:
+        description: "npuir_source=pr only: x86_64 subdirectory under npu-ir/pr/<n>/ (llvm19-latest or a timestamped build such as llvm19-20261130102922)"
+        required: false
+        default: "llvm19-latest"
+        type: string
+      npuir_pr_arm_dir:
+        description: "npuir_source=pr only: aarch64 subdirectory under npuir/pr/<n>/ on the ascendnpu-ir-pkg bucket (arm-latest or arm-YYYYMMDDHHMMSS). That bucket denies anonymous listing, so the object must be addressed by name."
+        required: false
+        default: "arm-latest"
+        type: string
       npuir_version:
-        description: "Version in the source and published npuir filenames (e.g. 2.0.0)"
+        description: "Version in the published npuir filename, and in version mode the source filename (e.g. 2.0.0)"
         required: false
         default: "2.0.0"
         type: string
       npuir_tag:
-        description: "Optional tag appended after linux-<arch> in the npuir tarball filename (e.g. 1102)"
+        description: "Optional tag appended after linux-<arch> in the npuir tarball filename (e.g. 1102). Empty in pr mode defaults to pr_<npuir_pr>."
         required: false
         default: ""
         type: string
@@ -299,35 +322,132 @@ jobs:
         shell: bash
         working-directory: ${{ runner.temp }}
         env:
+          SOURCE: ${{ inputs.npuir_source }}
           ARCHIVE: ${{ inputs.npuir_archive }}
+          PR: ${{ inputs.npuir_pr }}
+          PR_DIR: ${{ inputs.npuir_pr_dir }}
+          ARM_DIR: ${{ inputs.npuir_pr_arm_dir }}
           VERSION: ${{ inputs.npuir_version }}
           TAG: ${{ inputs.npuir_tag }}
         run: |
           set -euo pipefail
-          if [[ "$ARCHIVE" != npu-ir-latest && ! "$ARCHIVE" =~ ^stable_[0-9]{14}$ ]]; then
-            echo "Invalid npuir_archive. Use npu-ir-latest or stable_YYYYMMDDHHMMSS."
-            exit 1
-          fi
           if [[ ! "$VERSION" =~ ^[0-9][0-9A-Za-z.+_]*$ || ! "$TAG" =~ ^[0-9A-Za-z._-]*$ ]]; then
             echo "Invalid npuir_version or npuir_tag for the tarball filename."
             exit 1
           fi
 
-          base_url="https://ascend-cann-open.obs.cn-north-4.myhuaweicloud.com/Triton_Innersource/npu-ir/version/${ARCHIVE}"
+          base_url="https://ascend-cann-open.obs.cn-north-4.myhuaweicloud.com/Triton_Innersource/npu-ir"
+          arm_base="https://ascendnpu-ir-pkg.obs.cn-south-1.myhuaweicloud.com"
           name="ascendnpu-ir_${VERSION}_linux"
           mkdir -p dist
-          for arch in aarch64 x86_64; do
-            url="${base_url}/${name}-${arch}.tar.gz"
-            # The source calls this architecture x86_64, while cann/ uses x86.
-            dest="dist/${name}-${arch%_64}${TAG:+-${TAG}}.tar.gz"
-            echo "Downloading ${url} -> ${dest}"
-            curl -fL --retry 3 --retry-delay 5 "$url" -o "$dest"
-            # Consumers unpack the tarball directly into the compiler directory.
-            tar -tzf "$dest" | grep -Ex '(\./)?bin/bishengir-compile' > /dev/null || {
-              echo "Invalid npuir archive or missing bin/bishengir-compile: ${url}"
+
+          case "$SOURCE" in
+            version)
+              # Official daily builds: one tarball per arch.
+              if [[ "$ARCHIVE" != npu-ir-latest && ! "$ARCHIVE" =~ ^stable_[0-9]{14}$ ]]; then
+                echo "Invalid npuir_archive. Use npu-ir-latest or stable_YYYYMMDDHHMMSS."
+                exit 1
+              fi
+              for arch in aarch64 x86_64; do
+                url="${base_url}/version/${ARCHIVE}/${name}-${arch}.tar.gz"
+                # The source calls this architecture x86_64, while cann/ uses x86.
+                dest="dist/${name}-${arch%_64}${TAG:+-${TAG}}.tar.gz"
+                echo "Downloading ${url} -> ${dest}"
+                curl -fL --retry 3 --retry-delay 5 "$url" -o "$dest"
+                # Consumers unpack the tarball directly into the compiler directory.
+                tar -tzf "$dest" | grep -Ex '(\./)?bin/bishengir-compile' > /dev/null || {
+                  echo "Invalid npuir archive or missing bin/bishengir-compile: ${url}"
+                  exit 1
+                }
+              done
+              ;;
+            pr)
+              # PR check builds: the two arches come from two different
+              # buckets. The x86_64 package (ascend-cann-open, cn-north-4) is
+              # the raw build tree; the aarch64 package (ascendnpu-ir-pkg,
+              # cn-south-1) already carries the official layout. The arm
+              # bucket denies anonymous listing, so its objects are addressed
+              # by name.
+              if [[ ! "$PR" =~ ^[0-9]+$ ]]; then
+                echo "Invalid npuir_pr '$PR': set it to the npu-ir PR number (e.g. 5675)."
+                exit 1
+              fi
+              if [[ "$PR_DIR" != llvm19-latest && ! "$PR_DIR" =~ ^llvm19-[0-9]{14}$ ]]; then
+                echo "Invalid npuir_pr_dir '$PR_DIR'. Use llvm19-latest or llvm19-YYYYMMDDHHMMSS."
+                exit 1
+              fi
+              if [[ "$ARM_DIR" != arm-latest && ! "$ARM_DIR" =~ ^arm-[0-9]{14}$ ]]; then
+                echo "Invalid npuir_pr_arm_dir '$ARM_DIR'. Use arm-latest or arm-YYYYMMDDHHMMSS."
+                exit 1
+              fi
+              command -v python3 >/dev/null || { echo "python3 is required on the runner."; exit 1; }
+
+              # Repack one downloaded package into the official
+              # collect-binary layout (build.sh --collect-binary): only
+              # bin/{bishengir-compile,bishengir-opt,hivmc,hivmc-a5} and the
+              # lib/*.bc bitcode files are consumed downstream; the raw
+              # x86_64 tree's static libs, .so and CMakeFiles are dropped.
+              # Member names may or may not carry a leading ./ depending on
+              # the upstream packer, so extract both spellings and rely on
+              # the explicit file checks below (tar exits non-zero for
+              # patterns that match nothing).
+              repack() {
+                local pkg="$1" suffix="$2" expect="$3"
+                rm -rf payload clean
+                mkdir -p payload
+                tar -xzf "$pkg" -C payload --wildcards 'bin/*' './bin/*' 'lib/*.bc' './lib/*.bc' 2>/dev/null || true
+                test -f payload/bin/bishengir-compile || { echo "Missing bin/bishengir-compile in ${pkg}"; exit 1; }
+                test -f payload/bin/bishengir-opt || { echo "Missing bin/bishengir-opt in ${pkg}"; exit 1; }
+                python3 - payload/bin/bishengir-compile "$expect" <<'PYEOF'
+          import struct, sys
+          path, expected = sys.argv[1], sys.argv[2]
+          machine = {62: "x86_64", 183: "aarch64"}
+          try:
+              with open(path, "rb") as f:
+                  hdr = f.read(20)
+          except OSError as e:
+              sys.exit(f"cannot read {path}: {e}")
+          if hdr[:4] != b"\x7fELF":
+              sys.exit(f"{path} is not an ELF binary (magic {hdr[:4]!r})")
+          got = machine.get(struct.unpack("<H", hdr[18:20])[0])
+          if got != expected:
+              sys.exit(f"{path}: expected {expected} ELF, found {got or 'unknown machine'}")
+          print(f"{path}: {got} OK")
+          PYEOF
+                mkdir -p clean/bin clean/lib
+                cp payload/bin/bishengir-compile payload/bin/bishengir-opt clean/bin/
+                if [ -f payload/bin/hivmc ]; then
+                  cp payload/bin/hivmc clean/bin/hivmc
+                  cp payload/bin/hivmc clean/bin/hivmc-a5
+                fi
+                shopt -s nullglob
+                bc_files=(payload/lib/*.bc)
+                [ "${#bc_files[@]}" -gt 0 ] || { echo "No lib/*.bc files in ${pkg}"; exit 1; }
+                cp "${bc_files[@]}" clean/lib/
+                dest="dist/${name}-${suffix}-${TAG_EFF}.tar.gz"
+                tar czf "$dest" -C clean .
+                rm -rf payload clean
+                echo "Repacked ${pkg} -> ${dest}"
+                tar -tzf "$dest" | grep -Ex '(\./)?bin/bishengir-compile' > /dev/null
+              }
+
+              TAG_EFF="${TAG:-pr_${PR}}"
+              x86_url="${base_url}/pr/${PR}/${PR_DIR}/bishengir_package.tar.gz"
+              echo "Downloading ${x86_url}"
+              curl -fL --retry 3 --retry-delay 5 "$x86_url" -o dist/bishengir_package_x86_64.tar.gz
+              repack dist/bishengir_package_x86_64.tar.gz x86 x86_64
+
+              arm_url="${arm_base}/npuir/pr/${PR}/${ARM_DIR}/bishengir_package.tar.gz"
+              echo "Downloading ${arm_url}"
+              curl -fL --retry 3 --retry-delay 5 "$arm_url" -o dist/bishengir_package_aarch64.tar.gz
+              repack dist/bishengir_package_aarch64.tar.gz aarch64 aarch64
+              rm -f dist/bishengir_package_x86_64.tar.gz dist/bishengir_package_aarch64.tar.gz
+              ;;
+            *)
+              echo "Invalid npuir_source '$SOURCE'. Use version or pr."
               exit 1
-            }
-          done
+              ;;
+          esac
 
       - name: Setup obsutil and upload npuir tarballs
         shell: bash

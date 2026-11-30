@@ -621,7 +621,7 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=True):
         if _is_a5_target_arch(getattr(metadata.get("target"), "arch", None)):
             ascend.passes.ttir.add_merge_concat_load_buffer(pm)
         target_arch = metadata.get("target_arch", metadata.get("arch", ""))
-        if metadata["enable_dynamic_cv_pipeline"] and _is_a5_target_arch(target_arch):
+        if metadata["enable_dynamic_cv_pipeline"] and (_is_a5_target_arch(target_arch) or is_kirin_arch(target_arch)):
             metadata["set_workspace_multibuffer"] = 0
             metadata["enable_mixed_cv"] = True
             metadata["disable_auto_inject_block_sync"] = True
@@ -2025,9 +2025,9 @@ class AscendBackend(BaseBackend):
             # Frontend identity comes from the source.
             # A launch keyword alone cannot select TLA.
             object.__setattr__(options, "enable_tla_mode", frontend_kind == "tla")
-            # DynamicCV is A5-only. A6 remains register-based but must not
-            # enter the DynamicCV lowering or pass its compiler flags.
-            if not _is_a5_target_arch(self.target.arch):
+            # DynamicCV is supported on A5 and Kirin targets. A6 remains
+            # register-based but must not enter DynamicCV lowering.
+            if not (_is_a5_target_arch(self.target.arch) or is_kirin_arch(self.target.arch)):
                 object.__setattr__(options, "enable_dynamic_cv_pipeline", False)
             elif options.enable_dynamic_cv_pipeline is None:
                 object.__setattr__(options, "enable_dynamic_cv_pipeline", options.compile_on_910_95)

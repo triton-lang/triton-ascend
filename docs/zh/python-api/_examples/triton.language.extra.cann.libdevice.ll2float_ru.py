@@ -40,7 +40,19 @@ def test_ll2float_ru():
     torch.testing.assert_close(out, ref, rtol=1e-04, atol=1e-04, equal_nan=True)
 
 
+def test_ll2float_ru_simd():
+    x0 = (torch.randint(1, 16, (8, ), dtype=torch.int64)).to(torch.int64)
+    ref = (torch_ll2float_ru_reference(x0)).npu()
+    x0 = x0.npu()
+    out = torch.empty(8, dtype=torch.float32, device='npu')
+    triton_kernel[(1, )](x0, out, 8, XBLOCK=8, XBLOCK_SUB=8, compile_mode='simd')
+    out = out.cpu()
+    ref = ref.cpu()
+    torch.testing.assert_close(out, ref, rtol=1e-04, atol=1e-04, equal_nan=True)
+
+
 if __name__ == "__main__":
+    test_ll2float_ru_simd()
     if not _is_a5_target_arch(NPUUtils().get_arch()):
         print(_SIMT_SKIP_MSG)
     else:

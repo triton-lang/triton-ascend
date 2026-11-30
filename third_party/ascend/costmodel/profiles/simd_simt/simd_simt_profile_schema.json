@@ -3692,6 +3692,10 @@
               "type": "number",
               "minimum": 0
             },
+            "uniform_load_group_max_reads": {
+              "type": "integer",
+              "minimum": 2
+            },
             "mte3_store_prep_system_cycles": {
               "type": "number",
               "minimum": 0

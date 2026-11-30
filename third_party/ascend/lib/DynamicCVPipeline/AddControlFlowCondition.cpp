@@ -392,12 +392,12 @@ void AddControlFlowConditionPass::runOnOperation() {
   // upstream implementation: they are not rewritten by the normal preload
   // scheme.
   //
-  // The producer credit of a cross core edge is a property of the normal
-  // preload scheme: the guard it replaces is the difference of the two block
-  // counters, (Pc - Cc) < b, and the credit is bounded by the depth of the
-  // edge, edge.bufferNum. The legacy path counts the rounds of a dependency
-  // group instead and shares one counter among the producers of the group,
-  // so the credit of an edge does not describe the same quantity there.
+  // The producer credit of a cross core edge is implemented by both schemes.
+  // The normal preload scheme counts the rounds of the two blocks, the legacy
+  // scheme counts the rounds of the dependency group and shares one counter
+  // among its producers: the two describe the same quantity only when the
+  // producers of the group live in a single block, the legacy path rejects
+  // the credit of the other groups.
   // The nsa compression backward kernel is therefore not blacklisted: its
   // pipeline is a tree of the normal preload scheme and its edges carry the
   // producer credit.

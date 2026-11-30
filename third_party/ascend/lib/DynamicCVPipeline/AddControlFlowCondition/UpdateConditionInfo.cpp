@@ -122,6 +122,13 @@ static int getIfBlockId(scf::IfOp ifOp, int &outBlockId) {
   return UPDATE_CONDITION_INFO_SUCCESS;
 }
 
+// The block id of a computation block, -1 when it has none.
+static int getBlockIdOf(scf::IfOp ifOp) {
+  int blockId = -1;
+  getIfBlockId(ifOp, blockId);
+  return blockId;
+}
+
 // for: body region iter args; while-do: after-region args.
 static int getLoopRegionIterArgs(Operation *loopOp,
                                  MutableArrayRef<BlockArgument> &outArgs) {
@@ -314,16 +321,10 @@ int UpdateConditionInfoPass::applyProducerCreditOverrides(
   if (overrides.credits.empty())
     return UPDATE_CONDITION_INFO_SUCCESS;
 
-  auto blockIdOf = [](scf::IfOp ifOp) {
-    int blockId = -1;
-    getIfBlockId(ifOp, blockId);
-    return blockId;
-  };
-
   DenseSet<std::pair<int, int>> matched;
   for (CrossCoreBlockEdge &edge : edges) {
-    int producerId = blockIdOf(edge.producer);
-    int consumerId = blockIdOf(edge.consumer);
+    int producerId = getBlockIdOf(edge.producer);
+    int consumerId = getBlockIdOf(edge.consumer);
     auto it = overrides.credits.find({producerId, consumerId});
     if (it == overrides.credits.end())
       continue;
@@ -435,19 +436,14 @@ int UpdateConditionInfoPass::buildCrossCoreBlockEdges(ModuleOp module) {
   }
 
   // Sort the edges by block id to get a deterministic slot assignment.
-  auto blockIdOf = [](scf::IfOp ifOp) {
-    int blockId = -1;
-    getIfBlockId(ifOp, blockId);
-    return blockId;
-  };
   llvm::sort(edges,
              [&](const CrossCoreBlockEdge &a, const CrossCoreBlockEdge &b) {
-               int aProducer = blockIdOf(a.producer);
-               int bProducer = blockIdOf(b.producer);
+               int aProducer = getBlockIdOf(a.producer);
+               int bProducer = getBlockIdOf(b.producer);
                if (aProducer != bProducer) {
                  return aProducer < bProducer;
                }
-               return blockIdOf(a.consumer) < blockIdOf(b.consumer);
+               return getBlockIdOf(a.consumer) < getBlockIdOf(b.consumer);
              });
 
   // The producer side credit of an edge may be overridden. The override is

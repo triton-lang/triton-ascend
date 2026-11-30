@@ -62,7 +62,7 @@
 FP8E4_DTYPES = ["fp8e4nv", "fp8e4b8", "fp8e4b15"]
 FP8E5_DTYPES = ["fp8e5", "fp8e5b16"]
 
-# The 15 scalar-dtype columns of the documented ``dtype_support`` tables, in
+# The scalar-dtype columns of the documented ``dtype_support`` tables, in
 # table order. Each rule's "unsupported" list is a subset of this universe; the
 # accepted dtypes for a rule are the complement of that list.
 ALL_SCALAR_DTYPES = [
@@ -80,6 +80,7 @@ ALL_SCALAR_DTYPES = [
     "bf16",
     "fp8e4m3",
     "fp8e5m2",
+    "hif8",
     "bool",
 ]
 
@@ -1494,6 +1495,18 @@ OP_DTYPE_RULES = {
 }
 
 
+def _configure_hifloat8():
+    a5_ops = {"cast", "dot", "full", "load", "store"}
+    for name, rule in OP_DTYPE_RULES.items():
+        unsupported = rule.setdefault("unsupported", {})
+        supported = rule.get("supported", {})
+        for arch in ("a2a3", "a5", "a6"):
+            if arch == "a5" and name in a5_ops:
+                supported[arch].append("hif8")
+            elif arch in unsupported or arch not in supported:
+                unsupported.setdefault(arch, []).append("hif8")
+
+
 def _build_lookup_indexes():
     by_name = {}
     for rule_id, rule in OP_DTYPE_RULES.items():
@@ -1502,4 +1515,5 @@ def _build_lookup_indexes():
     return by_name
 
 
+_configure_hifloat8()
 RULES_BY_NAME = _build_lookup_indexes()

@@ -854,6 +854,11 @@ void UpdateConditionInfoPassLegacy::collectCrossCoreBlockIds(
 
   for (auto &groupEntry : crossCoreBuffers) {
     int groupIdx = groupEntry.first;
+    int consumerId = -1;
+    bool consumerFound = false;
+    bool consumerAmbiguous = false;
+    SmallVector<int> producerIds;
+
     for (auto &consumerEntry : groupEntry.second) {
       Operation *consumerOp = consumerEntry.first;
       scf::IfOp consumerBlock = findIfOpContainingOp(consumerOp);
@@ -862,22 +867,16 @@ void UpdateConditionInfoPassLegacy::collectCrossCoreBlockIds(
              << groupIdx << " is not inside any ssbuffer.if block!\n");
         continue;
       }
-      int consumerId = -1;
-      if (getIfBlockId(consumerBlock, consumerId) ==
-          UPDATE_CONDITION_INFO_FAILED) {
+      int id = -1;
+      if (getIfBlockId(consumerBlock, id) == UPDATE_CONDITION_INFO_FAILED) {
         continue;
       }
-
-      auto consumerIt = crossCoreGroupConsumerBlock.find(groupIdx);
-      if (consumerIt != crossCoreGroupConsumerBlock.end() &&
-          consumerIt->second != consumerId) {
-        LDBG("The cross-core group " << groupIdx
-                                     << " has consumers in several blocks!\n");
-        crossCoreGroupConsumerBlock.erase(groupIdx);
-        crossCoreBlockPairs.clear();
-        continue;
+      if (consumerFound && consumerId != id) {
+        consumerAmbiguous = true;
+        break;
       }
-      crossCoreGroupConsumerBlock[groupIdx] = consumerId;
+      consumerFound = true;
+      consumerId = id;
 
       for (Operation *producerOp : consumerEntry.second) {
         scf::IfOp producerBlock = findIfOpContainingOp(producerOp);
@@ -891,9 +890,24 @@ void UpdateConditionInfoPassLegacy::collectCrossCoreBlockIds(
             UPDATE_CONDITION_INFO_FAILED) {
           continue;
         }
-        crossCoreBlockPairs.insert({producerId, consumerId});
+        producerIds.push_back(producerId);
       }
     }
+
+    // A group whose consumer is not unique does not describe a single edge:
+    // the user cannot refer to it. The group is skipped and its override is
+    // reported as an unknown edge.
+    if (!consumerFound)
+      continue;
+    if (consumerAmbiguous) {
+      LDBG("The cross-core group " << groupIdx
+                                   << " has consumers in several blocks!\n");
+      continue;
+    }
+
+    crossCoreGroupConsumerBlock[groupIdx] = consumerId;
+    for (int producerId : producerIds)
+      crossCoreBlockPairs.insert({producerId, consumerId});
   }
 }
 

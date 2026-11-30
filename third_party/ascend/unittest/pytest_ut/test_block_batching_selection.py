@@ -791,6 +791,9 @@ class TestHostIntegration(unittest.TestCase):
         capture = patch.object(self.batching, "_capture_state", return_value=False)
         self.capture = capture.start()
         self.addCleanup(capture.stop)
+        cores = patch.object(self.batching, "_available_vector_cores", return_value=56)
+        cores.start()
+        self.addCleanup(cores.stop)
         self.backend = SimpleNamespace(target=SimpleNamespace(arch="Ascend950"),
                                        prepare_block_compile_options=lambda values, **_: dict(values))
         self.fn = SimpleNamespace(fn=lambda: None, cache_key="test-kernel", arg_names=["x", "size", "BLOCK"],
@@ -877,13 +880,13 @@ class TestHostIntegration(unittest.TestCase):
 
         self.tail = tail
         large = self.run_handler((512, ))
-        small = self.run_handler((4, ), warmup=True)
+        small = self.run_handler((128, ), warmup=True)
         self.assertIsNot(large, small)
-        self.assertIs(self.run_handler((4, 1, 1)), small)
+        self.assertIs(self.run_handler((128, 1, 1)), small)
         self.assertIs(self.run_handler((512, )), large)
-        self.assertEqual(compiled, [(512, ), (4, )])
+        self.assertEqual(compiled, [(512, ), (128, )])
         self.fn.device_caches[0][0].clear()
-        self.assertIsNot(self.run_handler((4, )), small)
+        self.assertIsNot(self.run_handler((128, )), small)
         self.assertEqual(len(compiled), 3)
 
     def test_vv_shapes_keep_ordinary_specialization_reuse(self):
@@ -895,7 +898,7 @@ class TestHostIntegration(unittest.TestCase):
 
         self.tail = tail
         first = self.run_handler((512, ))
-        self.assertIs(self.run_handler((4, )), first)
+        self.assertIs(self.run_handler((128, )), first)
         self.assertEqual(keys[0], keys[1])
 
     def test_omitted_factor_matches_explicit_auto(self):

@@ -205,7 +205,8 @@ class TestVV:
             explicit_auto = pointwise[(8, )](x, y, 1003, 128, block_batching_factor="auto")
             torch.npu.synchronize()
             assert default is explicit_auto
-            assert default.block_auto_selection['selected_factor'] in (1, 2, 4)
+            assert not hasattr(default, 'block_auto_selection')
+            assert not hasattr(default, 'candidate')
             assert not hasattr(kernel, 'block_auto_selection')
             assert not hasattr(kernel, 'candidate')  # Explicit F1 disables selection.
             torch.testing.assert_close(y.cpu(), cpu * 2 + 1, rtol=0, atol=0)
@@ -245,6 +246,38 @@ class TestVV:
         assert kernel.block_auto_selection['reason'] == 'LOWEST_TTIR_SCORE'
         assert kernel.block_auto_selection['selected_factor'] in (2, 4)
         assert_applied(kernel, kernel.block_auto_selection['selected_factor'])
+
+    def test_small_grid_boundary_and_large_grid_cache_switch(self, monkeypatch):
+        from triton.backends.ascend import block_batching
+        from unittest.mock import Mock
+        cores = triton.runtime.driver.active.utils.get_aivector_core_num()
+        # Reading num_programs makes the varying grid part of kernel semantics,
+        # without an unrelated fixed-grid coalescing contract on the baseline.
+        out = torch.empty(1024, device='npu', dtype=torch.float32)
+        handles = {}
+        for blocks in (1024, cores, cores - 1, 1, 1024, cores):
+            out.fill_(-123.)
+            grid = Mock(return_value=(blocks, ))
+            with monkeypatch.context() as scoped:
+                if blocks <= cores:
+
+                    def forbidden(*args, **kwargs):
+                        raise AssertionError('small grid entered automatic argument inspection')
+
+                    scoped.setattr(block_batching, '_argument', forbidden)
+                kernel = grid_values[grid](out)
+            grid.assert_called_once()
+            torch.npu.synchronize()
+            assert (out[:blocks] == blocks + 10100).all()
+            assert (out[blocks:] == -123).all()
+            small = blocks <= cores
+            if small:
+                assert kernel.metadata.block_batching_factor == 1
+                assert not hasattr(kernel, 'block_auto_selection') and not hasattr(kernel, 'candidate')
+            else:
+                assert hasattr(kernel, 'block_auto_selection')
+            assert kernel is handles.setdefault(small, kernel)
+        assert handles[True] is not handles[False]
 
     @pytest.mark.parametrize('explicit', [None, 'auto', 2])
     @pytest.mark.parametrize('generic', [False, True])
@@ -336,10 +369,14 @@ class TestVV:
         automatic = grouped_dot[(blocks, )](a, b, out, m, n, k, mode, False, False)
         torch.npu.synchronize()
         torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
-        selection = automatic.block_auto_selection
-        assert selection['selected_factor'] in (1, 2, 4)
-        assert selection['candidate_plan']['candidates']
-        assert selection['model'] == 'ttir-relative-v3'
+        if blocks <= triton.runtime.driver.active.utils.get_aivector_core_num():
+            assert not hasattr(automatic, 'block_auto_selection') and not hasattr(automatic, 'candidate')
+            assert automatic.metadata.block_batching_factor == 1
+        else:
+            selection = automatic.block_auto_selection
+            assert selection['selected_factor'] in (1, 2, 4)
+            assert selection['candidate_plan']['candidates']
+            assert selection['model'] == 'ttir-relative-v3'
 
     def test_graph_capture_uses_baseline(self):
         x = torch.arange(1024, device='npu', dtype=torch.float32)
@@ -467,9 +504,12 @@ class TestCV:
         assert (out[1022:] == -12345).all()
         assert (storage[:64] == -12345).all() and (storage[-64:] == -12345).all()
 
-    def test_auto_batch_reselects_large_and_small_grids(self):
+    def test_auto_batch_reselects_large_and_small_grids(self, monkeypatch):
+        from triton.backends.ascend import block_batching
         if not triton.runtime.driver.active.get_current_target().arch.startswith('Ascend950'):
             pytest.skip('The automatic batch MMA policy is limited to Ascend950')
+        utils = triton.runtime.driver.active.utils
+        aic, aiv = utils.get_aicore_num(), utils.get_aivector_core_num()
         torch.manual_seed(882)
         acpu = torch.randint(-4, 5, (512, 32, 32)).half()
         bcpu = torch.randint(-4, 5, acpu.shape).half()
@@ -481,18 +521,27 @@ class TestCV:
         torch.npu.synchronize()
         assert (out == -12345).all()
         handles = {512: warmed}
-        for groups in (512, 4, 8, 128, 512, 4):
+        for groups in (512, 4, aic, aic + 1, aiv - 1, aiv, aiv + 1, 128, 512, 4):
             out.fill_(-12345)
-            kernel = batched_dot_grid[(groups, )](a, b, out, 0)
+            with monkeypatch.context() as scoped:
+                if groups <= aiv:
+
+                    def forbidden(*args, **kwargs):
+                        raise AssertionError('small CV grid entered automatic argument inspection')
+
+                    scoped.setattr(block_batching, '_argument', forbidden)
+                kernel = batched_dot_grid[(groups, )](a, b, out, 0)
             torch.npu.synchronize()
-            factor = kernel.block_auto_selection['selected_factor']
-            if groups <= 8:
-                assert factor == 2
-            assert kernel.block_auto_cache_grid == (groups, 1, 1)
-            assert kernel.block_auto_selection['candidates']['unmerged']['blocks'] == groups
-            if factor > 1:
-                assert_applied(kernel, factor)
-                assert kernel.candidate.metadata.enable_hivm_batch_matmul is True
+            if groups <= aiv:
+                assert not hasattr(kernel, 'block_auto_selection') and not hasattr(kernel, 'candidate')
+                assert kernel.metadata.mix_mode in ('aic', 'mix')
+            else:
+                factor = kernel.block_auto_selection['selected_factor']
+                assert kernel.block_auto_cache_grid == (groups, 1, 1)
+                assert kernel.block_auto_selection['candidates']['unmerged']['blocks'] == groups
+                if factor > 1:
+                    assert_applied(kernel, factor)
+                    assert kernel.candidate.metadata.enable_hivm_batch_matmul is True
             torch.testing.assert_close(out[:groups].cpu(), product[:groups] * groups, rtol=0, atol=0)
             assert (out[groups:] == -12345).all()
             if groups in handles:
@@ -514,13 +563,13 @@ class TestCV:
         for groups in (4, 512, 4):
             kernel = batched_dot_grid[(groups, )](a, b, out, 0, TILE=tile)
             torch.npu.synchronize()
-            selection = kernel.block_auto_selection
-            if tile > 64:
+            if groups == 4:
+                assert not hasattr(kernel, 'block_auto_selection') and not hasattr(kernel, 'candidate')
+            elif tile > 64:
+                selection = kernel.block_auto_selection
                 assert selection['selected_factor'] == 1
                 assert selection['reason'] == 'CV_BATCH_TILE_LIMIT_EXCEEDED'
                 assert kernel.candidate is None
-            elif groups == 4:
-                assert_applied(kernel, 2)
             torch.testing.assert_close(out[:groups].cpu(), product[:groups] * groups, rtol=0, atol=0)
             if groups == 4:
                 assert kernel is warmed
@@ -537,20 +586,22 @@ class TestCV:
         torch.testing.assert_close(out[:4].cpu(), product[:4] * 4, rtol=0, atol=0)
 
     def test_auto_batch_handle_keeps_capture_and_alias_fallbacks(self):
-        cpu_a = torch.arange(4 * 32 * 32).reshape(4, 32, 32).remainder(7).float()
+        groups = 2 * triton.runtime.driver.active.utils.get_aivector_core_num()
+        cpu_a = torch.arange(groups * 32 * 32).reshape(groups, 32, 32).remainder(7).half()
         cpu_b = cpu_a.flip([2]).contiguous()
-        expected = cpu_a @ cpu_b
+        expected = (cpu_a.float() @ cpu_b.float()).half()
         a, b = cpu_a.npu(), cpu_b.npu()
         out = torch.empty_like(a)
         constants = (32, 32, 32, 2, False, False, 32)
-        bundle = grouped_dot[(4, )](a, b, out, *constants, enable_hivm_batch_matmul=True)
+        bundle = grouped_dot[(groups, )](a, b, out, *constants, enable_hivm_batch_matmul=True)
         torch.npu.synchronize()
-        assert bundle.block_auto_selection['selected_factor'] == 2
-        assert_applied(bundle, 2)
+        factor = bundle.block_auto_selection['selected_factor']
+        assert factor > 1, bundle.block_auto_selection
+        assert_applied(bundle, factor)
         torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
 
         # Reuse the same warmed handle: capture cannot compile or load F1.
-        launch = bundle[(4, 1, 1)]
+        launch = bundle[(groups, 1, 1)]
         out.zero_()
         graph = torch.npu.NPUGraph()
         with torch.npu.graph(graph):
@@ -613,10 +664,8 @@ class TestCV:
             torch.npu.synchronize()
             torch.testing.assert_close(c.cpu(), expected, rtol=0, atol=0)
             assert (storage[:64] == -12345).all() and (storage[-64:] == -12345).all()
-            selection = default.block_auto_selection
-            assert selection['selected_factor'] in (1, 2, 4)
-            if selection['selected_factor'] > 1:
-                assert_applied(default, selection['selected_factor'])
+            assert not hasattr(default, 'block_auto_selection') and not hasattr(default, 'candidate')
+            assert default.metadata.block_batching_factor == 1
 
 
 class TestMemoryViews:

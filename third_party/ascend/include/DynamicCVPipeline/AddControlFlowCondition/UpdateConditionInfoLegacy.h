@@ -45,6 +45,7 @@
 #include "mlir/Pass/Pass.h"
 
 #include "third_party/ascend/include/DynamicCVPipeline/AddControlFlowCondition.h"
+#include "third_party/ascend/include/DynamicCVPipeline/Common/ProducerCredit.h"
 
 namespace mlir {
 namespace triton {
@@ -232,8 +233,25 @@ private:
       SmallVector<int> crossCoreOutputValues,
       DenseMap<int, DenseMap<Operation *, SmallVector<Operation *>>>
           &crossCoreBuffers,
-      bool isAIC, Value zeroConst, DenseMap<int, Value> &precomputedPtrs,
+      int producerBlockId, bool isAIC, Value zeroConst,
+      DenseMap<int, Value> &precomputedPtrs,
       SmallVector<SmallVector<Value>> ssbufferPtrs);
+
+  // Collect the block id of the consumer of every cross-core dependency
+  // group and the block pairs of every cross-core edge of the module.
+  // Fills crossCoreGroupConsumerBlock and crossCoreBlockPairs. The groups
+  // whose blocks cannot be identified are skipped.
+  void collectCrossCoreBlockIds(
+      DenseMap<int, DenseMap<Operation *, SmallVector<Operation *>>>
+          &crossCoreBuffers);
+
+  // Apply the producer credit overrides of the module to the cross-core
+  // groups. Every override must match an edge of the module and its credit
+  // must not be larger than the buffer depth of the edge.
+  int applyProducerCreditOverrides(
+      ModuleOp module,
+      DenseMap<int, DenseMap<Operation *, SmallVector<Operation *>>>
+          &crossCoreBuffers);
 
   // Part 3: Update control variables in then block
   void updateCrossCoreControlVars(
@@ -251,6 +269,15 @@ private:
   // Record each ifOp as the variables that need to be controlled when it acts
   // as a consumer or a producer
   llvm::DenseMap<scf::IfOp, TensorIterArgIfOpVars> tensorIterArgIfOpVars;
+  // The block id of the consumer of every cross-core dependency group.
+  DenseMap<int, int> crossCoreGroupConsumerBlock;
+  // The block pairs of every cross-core edge of the module.
+  DenseSet<std::pair<int, int>> crossCoreBlockPairs;
+  // The producer credit overrides of the module.
+  CVPipeline::ProducerCreditMap producerCreditOverrides;
+  // Set when a producer credit is larger than the depth of its edge. The
+  // pass has to fail, the kernel would deadlock otherwise.
+  bool producerCreditFailed = false;
 
   template <typename FuncTy>
   auto createSsbufLoads(OpBuilder &builder, Location loc, bool isAIC,

@@ -217,6 +217,12 @@ private:
   // info->crossCoreBlockEdges.
   int buildCrossCoreBlockEdges(ModuleOp module);
 
+  // Apply the producer credit overrides of the module to the cross-core
+  // edges. Every override must match an edge and its credit must not be
+  // larger than the buffer depth of the edge.
+  int applyProducerCreditOverrides(ModuleOp module,
+                                   SmallVectorImpl<CrossCoreBlockEdge> &edges);
+
   // Give every computation block taking part in a cross-core dependency a
   // counter slot. Fills info->blockCounterSlots and blockCounterOwners.
   int assignBlockCounterSlots(ModuleOp module);

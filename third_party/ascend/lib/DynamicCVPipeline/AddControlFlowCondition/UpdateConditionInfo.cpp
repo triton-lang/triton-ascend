@@ -46,6 +46,7 @@
 #include "ascend/include/DynamicCVPipeline/AddControlFlowCondition.h"
 #include "ascend/include/DynamicCVPipeline/AddControlFlowCondition/Utils.h"
 #include "ascend/include/DynamicCVPipeline/Common/BufferCountManager.h"
+#include "ascend/include/DynamicCVPipeline/Common/ProducerCredit.h"
 #include "ascend/include/DynamicCVPipeline/Common/SSBufferManager.h"
 #include "ascend/include/DynamicCVPipeline/Common/Utils.h"
 
@@ -292,6 +293,67 @@ static bool getScopeCoreType(scope::ScopeOp scopeOp, bool &isAIC, bool &isAIV) {
   return false;
 }
 
+// Apply the producer credit overrides of the module to the cross-core edges.
+//
+// The overrides are read from the ssbuffer.producer_credit attribute or from
+// the TRITON_SSBUFFER_PRODUCER_CREDIT environment variable. Every override
+// must match an edge of the module and its credit must not be larger than
+// the depth of the edge: a credit larger than the number of token slots
+// deadlocks the producer inside its block body.
+//
+// The overrides are applied after the sort, they do not change the slot
+// assignment.
+int UpdateConditionInfoPass::applyProducerCreditOverrides(
+    ModuleOp module, SmallVectorImpl<CrossCoreBlockEdge> &edges) {
+  CVPipeline::ProducerCreditOverrides overrides =
+      CVPipeline::getProducerCreditOverrides(module);
+  if (overrides.failed) {
+    LDBG("Invalid producer credit overrides: " << overrides.error << "\n");
+    return UPDATE_CONDITION_INFO_FAILED;
+  }
+  if (overrides.credits.empty())
+    return UPDATE_CONDITION_INFO_SUCCESS;
+
+  auto blockIdOf = [](scf::IfOp ifOp) {
+    int blockId = -1;
+    getIfBlockId(ifOp, blockId);
+    return blockId;
+  };
+
+  DenseSet<std::pair<int, int>> matched;
+  for (CrossCoreBlockEdge &edge : edges) {
+    int producerId = blockIdOf(edge.producer);
+    int consumerId = blockIdOf(edge.consumer);
+    auto it = overrides.credits.find({producerId, consumerId});
+    if (it == overrides.credits.end())
+      continue;
+    matched.insert({producerId, consumerId});
+    if (it->second > edge.bufferNum) {
+      LDBG("The producer credit " << it->second << " of the edge " << producerId
+                                  << " -> " << consumerId
+                                  << " is larger than the buffer depth "
+                                  << edge.bufferNum << "!\n");
+      return UPDATE_CONDITION_INFO_FAILED;
+    }
+    edge.producerCredit = it->second;
+    LDBG("The producer credit of the edge "
+         << producerId << " -> " << consumerId << " is " << it->second
+         << ".\n");
+  }
+
+  // Every override must match an edge, a wrong block id would silently
+  // change nothing.
+  for (const auto &entry : overrides.credits) {
+    if (!matched.count(entry.first)) {
+      LDBG("There is no cross-core edge between the blocks "
+           << entry.first.first << " and " << entry.first.second << "!\n");
+      return UPDATE_CONDITION_INFO_FAILED;
+    }
+  }
+
+  return UPDATE_CONDITION_INFO_SUCCESS;
+}
+
 // Build the block level cross-core edges out of the op level dependency map.
 // One dependency group becomes one edge per producer computation block: the
 // edge depth is the number of producer ops of the group living in that block.
@@ -387,6 +449,12 @@ int UpdateConditionInfoPass::buildCrossCoreBlockEdges(ModuleOp module) {
                }
                return blockIdOf(a.consumer) < blockIdOf(b.consumer);
              });
+
+  // The producer side credit of an edge may be overridden. The override is
+  // applied after the sort, so that it does not change the slot assignment.
+  if (applyProducerCreditOverrides(module, edges) !=
+      UPDATE_CONDITION_INFO_SUCCESS)
+    return UPDATE_CONDITION_INFO_FAILED;
 
   for (const CrossCoreBlockEdge &edge : edges) {
     info->crossCoreBlockEdges[edge.producer].push_back(edge);
@@ -1505,10 +1573,14 @@ Value UpdateConditionInfoPass::addCrossCoreBlockConditions(
       Value diff =
           builder.create<arith::SubIOp>(loc, producerValue, consumerValue);
       if (currentIsProducer) {
-        Value bufferNum = builder.create<arith::ConstantIntOp>(
-            loc, edge.bufferNum, CONST_INT_TYPE);
+        // The producer may run ahead of the consumer by `credit` rounds. The
+        // credit is the buffer depth of the edge, unless it was overridden.
+        int credit =
+            edge.producerCredit > 0 ? edge.producerCredit : edge.bufferNum;
+        Value creditValue =
+            builder.create<arith::ConstantIntOp>(loc, credit, CONST_INT_TYPE);
         combineCondition(builder.create<arith::CmpIOp>(
-            loc, arith::CmpIPredicate::slt, diff, bufferNum));
+            loc, arith::CmpIPredicate::slt, diff, creditValue));
       } else {
         combineCondition(builder.create<arith::CmpIOp>(
             loc, arith::CmpIPredicate::sgt, diff, zeroConst));

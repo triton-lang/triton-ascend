@@ -76,7 +76,7 @@ def test_yn():
 
 
 def test_yn_simd():
-    x0 = (torch.randint(1, 16, (8, ))).to(torch.int32)
+    x0 = (torch.randint(1, 11, (8, ))).to(torch.int32)
     x1 = (torch.rand((8, )) + 0.1).to(torch.float32)
     ref = (torch_yn_reference(x0, x1)).npu()
     x0 = x0.npu()

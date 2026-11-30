@@ -919,13 +919,14 @@ Value MemOpTransformer::createNewMask(Value oldMask, const Location loc,
 }
 
 static Value remapSplatOther(Value other, RankedTensorType targetType,
-                            Location loc, PatternRewriter &rewriter) {
+                             Location loc, PatternRewriter &rewriter) {
   if (auto splat = other.getDefiningOp<triton::SplatOp>())
     return rewriter.create<triton::SplatOp>(loc, targetType, splat.getSrc());
   if (auto constant = other.getDefiningOp<arith::ConstantOp>()) {
     auto value = dyn_cast<DenseElementsAttr>(constant.getValue());
     if (value && value.isSplat()) {
-      return rewriter.create<arith::ConstantOp>(loc, value.resizeSplat(targetType));
+      return rewriter.create<arith::ConstantOp>(loc,
+                                                value.resizeSplat(targetType));
     }
   }
   return nullptr;

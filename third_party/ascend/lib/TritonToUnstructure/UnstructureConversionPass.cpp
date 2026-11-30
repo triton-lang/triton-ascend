@@ -998,7 +998,7 @@ LogicalResult UnstructuredMemAccessConverter<MemAccOpTy>::matchAndRewrite(
   bool keepGatherMask = false;
   if constexpr (std::is_same_v<MemAccOpTy, triton::LoadOp>) {
     keepGatherMask =
-        (simdDiscreteMask || axisDiscreteMask) && !forceScalarizeMode &&
+        simdDiscreteMask && !compileOn91095Flag && !forceScalarizeMode &&
         !fromTensorArgument && !info.block && rank == 2 && !structuredAxes[0] &&
         structuredAxes[1] &&
         isConstantIntValue(info.offsets.axes[1].stride, 1) &&

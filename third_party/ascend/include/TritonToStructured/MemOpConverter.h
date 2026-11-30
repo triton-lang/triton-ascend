@@ -138,7 +138,8 @@ public:
   SmallVector<int32_t>
   getBoundaryCheck(ArrayRef<int32_t> oldBoundaryCheck) const;
 
-  bool applyPermuteOnMask();
+  bool canApplyPermuteOnMask();
+  bool canApplyPermuteOnOther(Value other);
 };
 
 // Create local lock var

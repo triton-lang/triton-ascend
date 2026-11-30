@@ -3063,8 +3063,8 @@ TEST(SimdSimtCostModelTest, RowwisePredicatedTailInterpolatesGmLoadRate) {
       const double rate = 2.0 * std::clamp<int64_t>(active, 2, 32);
       const double shuffle = std::max(active * (4 * 31.0 / 32), 10.0);
       // Scalar latency and private-load rates keep their original prices.
-      const double expected = 7.0 + shuffle +
-                              active * (64 + 4 * 31 + 1.0 + 16.0 / rate);
+      const double expected =
+          7.0 + shuffle + active * (64 + 4 * 31 + 1.0 + 16.0 / rate);
       EXPECT_NEAR(group.predicatedTailBodyCycles[active - 1], expected, 1e-9)
           << "active warps: " << active << ", indirect: " << indirectMemory;
     }
@@ -3072,7 +3072,8 @@ TEST(SimdSimtCostModelTest, RowwisePredicatedTailInterpolatesGmLoadRate) {
 }
 
 TEST(SimdSimtCostModelTest, DisjointLoadCreditKeepsIssuedWorkAndStartups) {
-  LogicalStage stage = logicalStage("masked", StageCostModelKind::PartialContinuousTileMemory);
+  LogicalStage stage =
+      logicalStage("masked", StageCostModelKind::PartialContinuousTileMemory);
   stage.features.hasIndirectMemory = true;
   stage.workload.loadBytes = 1024;
   stage.workload.loadOperations = 2;
@@ -3111,7 +3112,8 @@ TEST(SimdSimtCostModelTest, IndependentScalarReadsShareGroupWait) {
         return
       }
     }
-  )mlir", &context);
+  )mlir",
+                                                        &context);
   ASSERT_TRUE(module);
 
   auto stage = logicalStage("reads", StageCostModelKind::ScalarLoad);

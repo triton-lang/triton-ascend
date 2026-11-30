@@ -1883,8 +1883,8 @@ static Value getRowMask(Value mask, int64_t rows) {
     op = mask.getDefiningOp();
   }
   auto type = dyn_cast<RankedTensorType>(mask.getType());
-  if (!op || !type || type.getRank() != 2 ||
-      type.getShape()[0] != rows || type.getShape()[1] != 1 ||
+  if (!op || !type || type.getRank() != 2 || type.getShape()[0] != rows ||
+      type.getShape()[1] != 1 ||
       op->getName().getStringRef() != "tt.expand_dims")
     return {};
   auto axis = op->getAttrOfType<IntegerAttr>("axis");
@@ -1912,9 +1912,8 @@ static int64_t activeRowPrefixBound(Value mask, int64_t rows,
   return std::clamp(*limit, int64_t(0), rows);
 }
 
-static std::optional<int64_t> disjointRowMaskUnionBound(Value a, Value b,
-                                                       int64_t rows,
-                                                       unsigned depth = 0) {
+static std::optional<int64_t>
+disjointRowMaskUnionBound(Value a, Value b, int64_t rows, unsigned depth = 0) {
   if (!a || !b || depth > 8)
     return std::nullopt;
   auto lhs = a.getDefiningOp<arith::CmpIOp>();
@@ -1951,20 +1950,19 @@ struct ComplementaryLoadContext {
 
   void record(Operation *op, StageWorkload &work, double multiplicity,
               const StageMemoryPatternAnalysis *memoryPatterns) {
-    if (op->getName().getStringRef() != "tt.load" ||
-        op->getNumResults() != 1)
+    if (op->getName().getStringRef() != "tt.load" || op->getNumResults() != 1)
       return;
     auto type = dyn_cast<RankedTensorType>(op->getResult(0).getType());
     auto maskIndex = getMemoryMaskOperandIndex(op);
     if (!type || type.getRank() != 2 || !type.hasStaticShape() ||
-        type.getShape()[1] < 32 || type.getShape()[1] % 32 != 0 ||
-        !maskIndex || *maskIndex >= op->getNumOperands())
+        type.getShape()[1] < 32 || type.getShape()[1] % 32 != 0 || !maskIndex ||
+        *maskIndex >= op->getNumOperands())
       return;
     Value rowMask = getRowMask(op->getOperand(*maskIndex), type.getShape()[0]);
     if (!rowMask)
       return;
-    StageMemoryAccess access = describeMemoryAccess(
-        op, op->getOperand(0), type, /*store=*/false);
+    StageMemoryAccess access =
+        describeMemoryAccess(op, op->getOperand(0), type, /*store=*/false);
     const auto tile = getPartialContinuousTile(op, memoryPatterns);
     const bool contiguousRows =
         access.provenContiguousElements() >= type.getShape()[1] ||
@@ -1976,7 +1974,8 @@ struct ComplementaryLoadContext {
     const int64_t activeRows = activeRowPrefixBound(rowMask, rows);
     const double rowWork = (type.getShape()[1] / 32) * multiplicity;
     for (auto it = pending.begin(); it != pending.end(); ++it) {
-      if (it->type != type || it->access.layoutClass() != access.layoutClass() ||
+      if (it->type != type ||
+          it->access.layoutClass() != access.layoutClass() ||
           it->multiplicity != multiplicity)
         continue;
       auto unionBound = disjointRowMaskUnionBound(it->rowMask, rowMask, rows);
@@ -2589,7 +2588,8 @@ static int64_t enclosingSplitLoopTripCount(Operation *root,
        parent = parent->getParentOp()) {
     if (!shouldSplitLoopBodyIntoStages(parent))
       continue;
-    const int64_t factor = getLoopTripCount(parent, 1, nullptr, logicalProgramCountHint);
+    const int64_t factor =
+        getLoopTripCount(parent, 1, nullptr, logicalProgramCountHint);
     trips = multiplyTripCounts(trips, factor);
   }
   return trips;
@@ -2603,7 +2603,8 @@ static double semanticRootEntryMultiplicity(Operation *root,
   // A split loop shell is entered once per enclosing invocation. Its own
   // backedges are already counted by accumulateDynamicOperationTree; adding
   // its trip count here would charge a t-trip shell t² times.
-  return static_cast<double>(enclosingSplitLoopTripCount(root, logicalProgramCountHint));
+  return static_cast<double>(
+      enclosingSplitLoopTripCount(root, logicalProgramCountHint));
 }
 
 /// Classify one transitive semantic ownership unit.
@@ -2680,15 +2681,20 @@ static int64_t semanticRootIterationCount(Operation *root,
                                           int64_t logicalProgramCountHint = 0) {
   if (!root || root->hasAttr("ta.auto_blockify_v1.loop"))
     return 1;
-  const int64_t enclosingIterations = enclosingSplitLoopTripCount(root, logicalProgramCountHint);
+  const int64_t enclosingIterations =
+      enclosingSplitLoopTripCount(root, logicalProgramCountHint);
   if (shouldSplitLoopBodyIntoStages(root))
-    return multiplyTripCounts(enclosingIterations, getLoopTripCount(root, 1, nullptr, logicalProgramCountHint));
+    return multiplyTripCounts(
+        enclosingIterations,
+        getLoopTripCount(root, 1, nullptr, logicalProgramCountHint));
   if (enclosingIterations == 0)
     return 0;
   int64_t iterations = 1;
   root->walk([&](Operation *operation) {
     if (!operation->hasAttr("ta.auto_blockify_v1.loop"))
-      iterations = std::max(iterations, getLoopTripCount(operation, 1, nullptr, logicalProgramCountHint));
+      iterations =
+          std::max(iterations, getLoopTripCount(operation, 1, nullptr,
+                                                logicalProgramCountHint));
   });
   // Exposed body roots inherit their enclosing split loops' trip counts.
   return std::max(iterations, enclosingIterations);
@@ -3641,8 +3647,9 @@ llvm::Error StageWorkloadAnalysis::analyze(
     // itself belongs to another stage. The launch hint is available here.
     if (stage.iterationCount > 0 && logicalProgramCountHint > 0)
       for (Operation *root : stage.operations)
-        stage.iterationCount = std::max(stage.iterationCount,
-            semanticRootIterationCount(root, logicalProgramCountHint));
+        stage.iterationCount =
+            std::max(stage.iterationCount,
+                     semanticRootIterationCount(root, logicalProgramCountHint));
     const int64_t loopCount = countAlgorithmLoops(stage);
     const int64_t fallbackLoopTripCount =
         loopCount > 0 ? std::max<int64_t>(1, stage.iterationCount / loopCount)
@@ -3651,7 +3658,8 @@ llvm::Error StageWorkloadAnalysis::analyze(
     stage.features.unknownTripCountLoopCount = 0;
     for (Operation *root : stage.operations)
       accumulateDynamicOperationTree(
-          root, work, semanticRootEntryMultiplicity(root, logicalProgramCountHint),
+          root, work,
+          semanticRootEntryMultiplicity(root, logicalProgramCountHint),
           fallbackLoopTripCount, stage.features, logicalProgramCountHint, {},
           false, &stage.reductionContributions, memoryPatterns, &fullLoads);
     StageWorkload external;
@@ -3662,7 +3670,8 @@ llvm::Error StageWorkloadAnalysis::analyze(
     auto ignoredFeatures = stage.features;
     for (Operation *root : stage.operations)
       accumulateDynamicOperationTree(
-          root, external, semanticRootEntryMultiplicity(root, logicalProgramCountHint),
+          root, external,
+          semanticRootEntryMultiplicity(root, logicalProgramCountHint),
           fallbackLoopTripCount, ignoredFeatures, logicalProgramCountHint, {},
           true, nullptr, memoryPatterns, &externalLoads);
     external.scale(1.0 / std::max<int64_t>(1, stage.iterationCount));

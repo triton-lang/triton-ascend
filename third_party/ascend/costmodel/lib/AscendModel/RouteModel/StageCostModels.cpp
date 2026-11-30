@@ -152,10 +152,10 @@ static double controlBody(const StageResourceCycles &resources) {
 }
 
 static double serialExecution(const StageResourceCycles &resources) {
-  return resources.scalar + resources.load + resources.store + resources.atomic +
-         resources.indirectLoadGroup + resources.sharedLayout + resources.compute +
-         resources.predicate + resources.reduction + resources.shuffle +
-         resources.dot;
+  return resources.scalar + resources.load + resources.store +
+         resources.atomic + resources.indirectLoadGroup +
+         resources.sharedLayout + resources.compute + resources.predicate +
+         resources.reduction + resources.shuffle + resources.dot;
 }
 
 static double serialBody(const StageResourceCycles &resources) {
@@ -1595,7 +1595,8 @@ mapWorkload(const LogicalStage &stage, const StageModeProfile &profile,
         count * depth * profile.prefixScanStepLatencyCycles;
   }
   const bool priceInactiveRows =
-      wholeSimt && stage.costModelKind == StageCostModelKind::RowwiseReduction &&
+      wholeSimt &&
+      stage.costModelKind == StageCostModelKind::RowwiseReduction &&
       stage.features.insideAutoBlockifyV1Loop && !stage.features.hasDot;
   const double inactiveRowLoadWarpCredit =
       priceInactiveRows ? work.inactiveRowLoadWarpServiceCredit : 0.0;
@@ -1651,7 +1652,8 @@ mapWorkload(const LogicalStage &stage, const StageModeProfile &profile,
     const bool useFactorGridStrideLoad =
         dynamicGridStride &&
         factorGridStrideLoad !=
-            profile.gridStrideIndirectLoadCyclesByFactorAndWarpInstructions.end();
+            profile.gridStrideIndirectLoadCyclesByFactorAndWarpInstructions
+                .end();
     const bool usePerProgramGridStrideLoad =
         dynamicGridStride && !useFactorGridStrideLoad &&
         !profile.gridStrideIndirectLoadCyclesByWarpInstructions.empty();
@@ -1783,10 +1785,10 @@ mapWorkload(const LogicalStage &stage, const StageModeProfile &profile,
     // discount. For generic service, complementary row masks bound the union
     // by one tile; the two issued operations/startups are still paid below.
     const bool genericLoadService = curvedLoadBytes == 0.0 && !fitted.load;
-    const double loadBytesCredit = genericLoadService
-                                       ? work.complementaryLoadBytesCredit : 0.0;
-    const double loadWarpCredit = genericLoadService
-        ? work.complementaryLoadWarpServiceCredit : 0.0;
+    const double loadBytesCredit =
+        genericLoadService ? work.complementaryLoadBytesCredit : 0.0;
+    const double loadWarpCredit =
+        genericLoadService ? work.complementaryLoadWarpServiceCredit : 0.0;
     const double uncoveredLoadBytes =
         std::max(0.0, work.loadBytes - curvedLoadBytes - loadBytesCredit);
     const double uncoveredLoadOperations =
@@ -1831,12 +1833,12 @@ mapWorkload(const LogicalStage &stage, const StageModeProfile &profile,
           uncoveredStoreOperations * profile.storeOperationSetupCycles +
           uncoveredStoreBytes / profile.storeBytesPerCycle;
     } else {
-      const double rowCredit = genericLoadService ? inactiveRowLoadWarpCredit : 0.0;
+      const double rowCredit =
+          genericLoadService ? inactiveRowLoadWarpCredit : 0.0;
       resources.genericGmLoadWarpInstructions =
           std::max(0.0, uncoveredLoadWarpInstructions - rowCredit);
-      resources.load +=
-          resources.genericGmLoadWarpInstructions /
-          profile.loadWarpInstructionsPerCycle;
+      resources.load += resources.genericGmLoadWarpInstructions /
+                        profile.loadWarpInstructionsPerCycle;
       resources.store += uncoveredStoreWarpInstructions /
                          profile.storeWarpInstructionsPerCycle;
     }
@@ -2257,9 +2259,9 @@ mapWorkload(const LogicalStage &stage, const StageModeProfile &profile,
                                 curvedLoad.warpInstructions == 0.0 &&
                                 work.complementaryLoadWarpServiceCredit == 0.0;
       const double rowCredit = genericTiles ? inactiveRowLoadWarpCredit : 0.0;
-      resources.genericGmLoadWarpInstructions =
-          std::max(0.0, work.loadWarpInstructions - layout.loadWarpInstructions -
-                            curvedLoad.warpInstructions - rowCredit);
+      resources.genericGmLoadWarpInstructions = std::max(
+          0.0, work.loadWarpInstructions - layout.loadWarpInstructions -
+                   curvedLoad.warpInstructions - rowCredit);
       resources.load += resources.genericGmLoadWarpInstructions /
                         profile.loadWarpInstructionsPerCycle;
       resources.store += std::max(0.0, work.storeWarpInstructions -
@@ -2953,9 +2955,9 @@ static bool hasIndependentScalarReadBatch(const LogicalStage &stage,
   if (stage.costModelKind != StageCostModelKind::ScalarLoad ||
       !stage.features.insideAutoBlockifyV1Loop || stage.features.hasLoop ||
       stage.iterationCount != 1 || work.scalarLoadCount < 2.0 ||
-      work.scalarLoadCount > maxReads ||
-      work.loadBytes != 0.0 || work.storeBytes != 0.0 ||
-      work.scalarStoreCount != 0.0 || work.addressPatterns.empty() ||
+      work.scalarLoadCount > maxReads || work.loadBytes != 0.0 ||
+      work.storeBytes != 0.0 || work.scalarStoreCount != 0.0 ||
+      work.addressPatterns.empty() ||
       work.addressPatterns.size() != work.scalarLoadCount ||
       llvm::any_of(work.addressPatterns, [](const AddressPatternSummary &a) {
         return a.memoryOp != "tt.load" || a.dependsOnLoadedValue;
@@ -2985,7 +2987,8 @@ static bool hasIndependentScalarReadBatch(const LogicalStage &stage,
 static double scalarReadGroupBody(const StageResourceCycles &resources,
                                   double activePrograms) {
   const double readWait = resources.uniformScalarLoad;
-  const double perProgram = std::max(0.0, serialExecution(resources) - readWait);
+  const double perProgram =
+      std::max(0.0, serialExecution(resources) - readWait);
   const double extra = resources.operationCompletion +
                        resources.privateStackCombinedFloor +
                        controlBody(resources) + resources.spill;
@@ -3008,8 +3011,8 @@ static double rowwiseSuperBlockBody(const LogicalStage &stage,
   // Peel off program latency and the combined shuffle bound before scaling.
   const double sharedWork =
       resources.load + resources.store - uniformMemory +
-      std::max(0.0, resources.criticalPath -
-                        resources.fittedReductionLatency - shuffleBody) +
+      std::max(0.0, resources.criticalPath - resources.fittedReductionLatency -
+                        shuffleBody) +
       gmLoadCyclesAdjustment;
   const double groupShuffle =
       std::max(activePrograms * resources.rowwiseShuffleService,
@@ -3037,57 +3040,61 @@ static void priceGridStrideTailBodies(const LogicalStage &stage,
   const auto &r = cost.resources;
   if (r.continuousLoadGroup > 0.0 || r.continuousStoreGroup > 0.0 ||
       r.indirectLoadGroup > 0.0 || r.sharedLayout > 0.0 ||
-      r.privateStackCombinedFloor > 0.0 || r.spill > 0.0 || controlBody(r) > 0.0)
+      r.privateStackCombinedFloor > 0.0 || r.spill > 0.0 ||
+      controlBody(r) > 0.0)
     return;
 
   const auto &work = stage.workload;
   const bool memoryStage =
       stage.costModelKind == StageCostModelKind::ContinuousTileMemory ||
       stage.costModelKind == StageCostModelKind::ContinuousTileStore;
-  const bool scanStage = stage.costModelKind == StageCostModelKind::PrefixScan &&
-                         r.gridStridePrefixScanBody > 0.0 &&
-                         r.load == 0.0 && r.store == 0.0;
+  const bool scanStage =
+      stage.costModelKind == StageCostModelKind::PrefixScan &&
+      r.gridStridePrefixScanBody > 0.0 && r.load == 0.0 && r.store == 0.0;
   if (!memoryStage && !scanStage)
     return;
   if (memoryStage &&
       (work.memoryAccesses.empty() || stage.features.hasIndirectMemory ||
-       !llvm::all_of(work.memoryAccesses, [](const StageMemoryAccess &access) {
-         return !access.masked && access.isFlatContiguous() &&
-                !access.fromDotAccumulator && access.dotConsumerPaths.empty();
-       }) ||
+       !llvm::all_of(work.memoryAccesses,
+                     [](const StageMemoryAccess &access) {
+                       return !access.masked && access.isFlatContiguous() &&
+                              !access.fromDotAccumulator &&
+                              access.dotConsumerPaths.empty();
+                     }) ||
        // Reprice stages whose memory service is entirely covered by the
        // generic instruction rates. Layout-specific receipts stay with their
        // original estimator.
        !fullyDescribed(r.load, r.genericGmLoadWarpInstructions /
-                                    modeProfile.loadWarpInstructionsPerCycle) ||
+                                   modeProfile.loadWarpInstructionsPerCycle) ||
        !fullyDescribed(r.store, work.storeWarpInstructions /
-                                     modeProfile.storeWarpInstructionsPerCycle)))
+                                    modeProfile.storeWarpInstructionsPerCycle)))
     return;
 
   // Retain the compiled factor's scan curve and one-time costs. Generic GM
   // throughput uses the warps executing the predicated body in this round.
   const auto rateFor = [](const std::map<int64_t, double> &curve,
                           double fallback, int64_t warps) {
-    return curve.empty()
-               ? fallback
-               : interpolateOperationCost(
-                     curve, std::clamp(warps, curve.begin()->first,
-                                       curve.rbegin()->first));
+    return curve.empty() ? fallback
+                         : interpolateOperationCost(
+                               curve, std::clamp(warps, curve.begin()->first,
+                                                 curve.rbegin()->first));
   };
   cost.predicatedTailBodyCycles.reserve(factor - 1);
   for (int64_t activePrograms = 1; activePrograms < factor; ++activePrograms) {
     auto tail = r;
     if (memoryStage) {
       const int64_t activeWarps = profile.baseSimtWarpCount * activePrograms;
-      tail.load = r.genericGmLoadWarpInstructions /
-                  rateFor(modeProfile.loadWarpInstructionsPerCycleByWarpCount,
-                          modeProfile.loadWarpInstructionsPerCycle, activeWarps);
-      tail.store = work.storeWarpInstructions /
-                   rateFor(modeProfile.storeWarpInstructionsPerCycleByWarpCount,
-                           modeProfile.storeWarpInstructionsPerCycle, activeWarps);
+      tail.load =
+          r.genericGmLoadWarpInstructions /
+          rateFor(modeProfile.loadWarpInstructionsPerCycleByWarpCount,
+                  modeProfile.loadWarpInstructionsPerCycle, activeWarps);
+      tail.store =
+          work.storeWarpInstructions /
+          rateFor(modeProfile.storeWarpInstructionsPerCycleByWarpCount,
+                  modeProfile.storeWarpInstructionsPerCycle, activeWarps);
     }
-    const double body = estimateStage(stage, profile, StageMode::SIMT, tail) -
-                        tail.setup;
+    const double body =
+        estimateStage(stage, profile, StageMode::SIMT, tail) - tail.setup;
     cost.predicatedTailBodyCycles.push_back(
         activePrograms * std::max(body, iterations(stage) * tail.issue));
   }
@@ -4462,14 +4469,16 @@ StageCostEvaluator::evaluate(const StagePartition &partition,
       StageImplementationCost cost;
       cost.implementation = implementation;
       const int64_t factor = implementation.superblockFactor;
-      if (implementation.mode == StageMode::SIMT && !implementation.localScope &&
-          implementation.aivSubblocks == 1 && factor > 1 &&
+      if (implementation.mode == StageMode::SIMT &&
+          !implementation.localScope && implementation.aivSubblocks == 1 &&
+          factor > 1 &&
           stage.costModelKind == StageCostModelKind::RowwiseReduction &&
           stage.features.insideAutoBlockifyV1Loop && !stage.features.hasDot &&
           resources->rowwiseReductionGroupBody <= 0.0 && !fitted.densityRange) {
         const auto &loadRates =
             modeProfile.loadWarpInstructionsPerCycleByWarpCount;
-        const int64_t baseWarps = std::max<int64_t>(1, profile.baseSimtWarpCount);
+        const int64_t baseWarps =
+            std::max<int64_t>(1, profile.baseSimtWarpCount);
         const double genericLoadWork = resources->genericGmLoadWarpInstructions;
         cost.predicatedTailBodyCycles.reserve(factor - 1);
         for (int64_t activePrograms = 1; activePrograms < factor;
@@ -4485,8 +4494,9 @@ StageCostEvaluator::evaluate(const StagePartition &partition,
                   genericLoadWork / tailRate -
                   genericLoadWork / modeProfile.loadWarpInstructionsPerCycle;
           }
-          const double body = rowwiseSuperBlockBody(
-              executionStage, *resources, activePrograms, gmLoadCyclesAdjustment);
+          const double body =
+              rowwiseSuperBlockBody(executionStage, *resources, activePrograms,
+                                    gmLoadCyclesAdjustment);
           cost.predicatedTailBodyCycles.push_back(std::max(0.0, body));
         }
       }
@@ -4683,10 +4693,11 @@ StageCostEvaluator::evaluate(const StagePartition &partition,
                           estimateStage(executionStage, profile,
                                         implementation.mode, *resources),
                           &cost.predicatedTailBodyCycles);
-      if (implementation.mode == StageMode::SIMT && !implementation.localScope &&
-          factor > 1 && resources->uniformScalarLoad > 0.0 &&
-          hasIndependentScalarReadBatch(executionStage,
-                                        modeProfile.simtUniformLoadGroupMaxReads)) {
+      if (implementation.mode == StageMode::SIMT &&
+          !implementation.localScope && factor > 1 &&
+          resources->uniformScalarLoad > 0.0 &&
+          hasIndependentScalarReadBatch(
+              executionStage, modeProfile.simtUniformLoadGroupMaxReads)) {
         cost.totalCycles =
             resources->setup + scalarReadGroupBody(*resources, factor);
         cost.predicatedTailBodyCycles.reserve(factor - 1);

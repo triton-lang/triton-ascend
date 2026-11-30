@@ -1190,8 +1190,10 @@ llvm::json::Object StageWorkload::toJSON() const {
       objectsToJSON(tensorOperationWorkloads);
   result["scalar_operations_per_iteration"] = scalarOperations;
   result["load_bytes_per_iteration"] = loadBytes;
-  result["complementary_load_bytes_credit_per_iteration"] = complementaryLoadBytesCredit;
-  result["complementary_load_warp_service_credit_per_iteration"] = complementaryLoadWarpServiceCredit;
+  result["complementary_load_bytes_credit_per_iteration"] =
+      complementaryLoadBytesCredit;
+  result["complementary_load_warp_service_credit_per_iteration"] =
+      complementaryLoadWarpServiceCredit;
   result["inactive_row_load_warp_service_credit_per_iteration"] =
       inactiveRowLoadWarpServiceCredit;
   result["store_bytes_per_iteration"] = storeBytes;
@@ -1530,9 +1532,10 @@ bool StageImplementationCost::isValid() const {
          std::isfinite(cvPartitionInefficiencyCorrectionCycles) &&
          cvPartitionInefficiencyCorrectionCycles >= 0.0 &&
          resources.isFiniteAndNonNegative() &&
-         llvm::all_of(predicatedTailBodyCycles, [](double cycles) {
-           return std::isfinite(cycles) && cycles >= 0.0;
-         }) &&
+         llvm::all_of(predicatedTailBodyCycles,
+                      [](double cycles) {
+                        return std::isfinite(cycles) && cycles >= 0.0;
+                      }) &&
          (!perAivWorkload || perAivWorkload->isFiniteAndNonNegative());
 }
 
@@ -2564,6 +2567,77 @@ static void applySingleResultReductionCompletion(
   plan.diagnostic<std::string>(base + "evidence") = fit.evidence;
 }
 
+// The SIMD grid-stride scan curve measures a complete load/scan/store trip.
+static bool simdScanOwnsDirectMemoryStage(const StageCostTable &table,
+                                          const StageRoutePlan &plan,
+                                          size_t index) {
+  const LogicalStageCost &memory = table.stages[index];
+  const bool isStore = memory.model == "continuous_tile_store";
+  if (!memory.features.insideGridStrideLoopBody ||
+      (!isStore && memory.model != "continuous_tile_memory"))
+    return false;
+  if (isStore ? index < 2 : table.stages.size() - index < 3)
+    return false;
+
+  const size_t scanIndex = isStore ? index - 1 : index + 1;
+  const LogicalStageCost &load = table.stages[scanIndex - 1];
+  const LogicalStageCost &scan = table.stages[scanIndex];
+  const LogicalStageCost &store = table.stages[scanIndex + 1];
+  if (scan.model != "prefix_scan" || !scan.features.insideGridStrideLoopBody ||
+      scan.enclosingLoopStages.empty() ||
+      scan.workload.prefixScanCounts.size() != 1 ||
+      plan.implementations[scanIndex].mode != StageMode::SIMD)
+    return false;
+  const auto *scanCost =
+      findImplementationCost(scan, plan.implementations[scanIndex]);
+  if (!scanCost || scanCost->resources.gridStridePrefixScanBody <= 0.0)
+    return false;
+
+  const auto &[geometry, count] = *scan.workload.prefixScanCounts.begin();
+  const auto &shape = std::get<10>(geometry);
+  if (count != 1.0 || shape.size() != 1 || std::get<3>(geometry) != 1 ||
+      std::get<6>(geometry) != "i32" ||
+      std::get<11>(geometry) != "arith.addi" || !std::get<12>(geometry))
+    return false;
+
+  const auto matchesMemory = [&](size_t memoryIndex, bool storeAccess) {
+    const auto &stage = table.stages[memoryIndex];
+    const auto &work = stage.workload;
+    // Only the transfer and its folded addressing are covered by the curve.
+    if (stage.model != (storeAccess ? "continuous_tile_store"
+                                    : "continuous_tile_memory") ||
+        !stage.features.insideGridStrideLoopBody ||
+        stage.enclosingLoopStages != scan.enclosingLoopStages ||
+        stage.iterationCount != scan.iterationCount ||
+        plan.implementations[memoryIndex].mode != StageMode::SIMD ||
+        work.memoryAccesses.size() != 1 ||
+        !llvm::all_of(work.operationCounts, [](const auto &op) {
+          return op.getKey() == "simd.folded_flat_address";
+        }))
+      return false;
+    const auto &access = work.memoryAccesses.front();
+    return access.count == 1.0 && access.store == storeAccess &&
+           !access.masked && !access.addressDependsOnLoadedIndex &&
+           access.elementBits == 32 && access.shape == shape &&
+           access.isFlatContiguous();
+  };
+  if (!matchesMemory(scanIndex - 1, false) ||
+      !matchesMemory(scanIndex + 1, true))
+    return false;
+
+  const int64_t tensorBytes = load.workload.memoryAccesses.front().rowBytes();
+  const auto hasDataEdge = [&](const LogicalStageCost &source,
+                               const LogicalStageCost &target) {
+    return llvm::any_of(table.dependencies, [&](const StageDependency &edge) {
+      return edge.kind == StageDependencyKind::IntraIterationData &&
+             edge.loopStage == scan.enclosingLoopStages.back() &&
+             edge.sourceStage == source.id && edge.targetStage == target.id &&
+             edge.carriedValueBytes == tensorBytes;
+    });
+  };
+  return tensorBytes > 0 && hasDataEdge(load, scan) && hasDataEdge(scan, store);
+}
+
 /// Compose one-group Stage costs according to the schedule that the backend
 /// actually materializes on the most-loaded scheduling slot.
 ///
@@ -2875,6 +2949,15 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
       }
     }
 
+    if (hasGridStrideLoop &&
+        simdScanOwnsDirectMemoryStage(costTable, plan, index)) {
+      plan.diagnostic<bool>("grid_stride_simd_scan_memory_ownership_applied") =
+          true;
+      plan.diagnostic<double>(
+          "grid_stride_simd_scan_memory_ownership_system_cycles") +=
+          std::max(0.0, scaledStageCycles - setup);
+      scaledStageCycles = setup;
+    }
     scaledStageCycles += scaledHandoffCycles;
     plan.logicalStageCycles[index] = scaledStageCycles;
     plan.scopeHandoffCycles[index] = scaledHandoffCycles;

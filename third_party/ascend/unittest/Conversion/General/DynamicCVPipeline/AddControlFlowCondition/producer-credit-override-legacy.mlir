@@ -16,13 +16,18 @@
 // counters of the cross-core edges are read from the ssbuffer memory. The
 // implicit check forbids the scf.while of the normal preload scheme.
 //
+// The dependency graph of the module of this test is a chain of four blocks,
+// a shape the normal preload scheme knows. The black list has the priority
+// over the shape, so the kernel keeps the conditions of the upstream
+// implementation.
+//
 // The dependency chain of the two modules of this test is:
 //   cube block 0 -> vector block 1 -> cube block 2 -> vector block 3
 // The edge 1 -> 2 is the only one that is overridden.
 //
 // The first module has no producer credit: the credit of the edge 1 -> 2 is
 // the buffer depth of the edge, 2.
-// LEGACY-LABEL: func.func @parallel_nsa_compression_bwd_kernel_dkv
+// LEGACY-LABEL: func.func @fwd_kernel
 // The guard of the vector block 1: the consumer condition of the group 0 and
 // the producer condition of the group 1, the edge 1 -> 2.
 // LEGACY:      %[[CCOND:.*]] = arith.cmpi sgt, %{{.*}}, %{{.*}} : i32
@@ -39,7 +44,7 @@
 //
 // The second module overrides the credit of the edge 1 -> 2 with the
 // ssbuffer.producer_credit attribute of the module.
-// LEGACY-LABEL: func.func @parallel_nsa_compression_bwd_kernel_dkv
+// LEGACY-LABEL: func.func @fwd_kernel
 // LEGACY:      %[[CCOND2:.*]] = arith.cmpi sgt, %{{.*}}, %{{.*}} : i32
 // LEGACY-NEXT: %[[CREDIT2:.*]] = arith.constant 1 : i32
 // LEGACY-NEXT: %[[LOAD2:.*]] = memref.load %{{.*}}[] : memref<i32, #hivm.address_space<ssbuf>>
@@ -54,13 +59,13 @@
 //
 // The environment variable has the priority over the attribute of the module:
 // the two modules use the credit 1.
-// OVR-LABEL: func.func @parallel_nsa_compression_bwd_kernel_dkv
+// OVR-LABEL: func.func @fwd_kernel
 // OVR:      %[[CCOND:.*]] = arith.cmpi sgt, %{{.*}}, %{{.*}} : i32
 // OVR-NEXT: %[[CREDIT:.*]] = arith.constant 1 : i32
 // OVR-NEXT: %[[LOAD:.*]] = memref.load %{{.*}}[] : memref<i32, #hivm.address_space<ssbuf>>
 // OVR-NEXT: annotation.mark %[[LOAD]] {memref_ext.volatile} : i32
 // OVR-NEXT: %[[PCOND:.*]] = arith.cmpi slt, %[[LOAD]], %[[CREDIT]] : i32
-// OVR-LABEL: func.func @parallel_nsa_compression_bwd_kernel_dkv
+// OVR-LABEL: func.func @fwd_kernel
 // OVR:      %[[CCOND2:.*]] = arith.cmpi sgt, %{{.*}}, %{{.*}} : i32
 // OVR-NEXT: %[[CREDIT2:.*]] = arith.constant 1 : i32
 // OVR-NEXT: %[[LOAD2:.*]] = memref.load %{{.*}}[] : memref<i32, #hivm.address_space<ssbuf>>
@@ -79,7 +84,7 @@
 // NOTPOS: triton_ascend.dynamic_cv_pipeline.rc = 1 : i32
 
 module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
-  func.func @parallel_nsa_compression_bwd_kernel_dkv(%arg0: memref<?xi8>, %arg1: memref<?xi8>, %arg2: memref<?xf16> {tt.divisibility = 16 : i32, tt.tensor_kind = 0 : i32}, %arg3: memref<?xf16> {tt.divisibility = 16 : i32, tt.tensor_kind = 0 : i32}, %arg4: memref<?xf16> {tt.divisibility = 16 : i32, tt.tensor_kind = 1 : i32}, %arg5: i32 {tt.divisibility = 16 : i32}, %arg6: i32 {tt.divisibility = 16 : i32}, %arg7: i32 {tt.divisibility = 16 : i32}, %arg8: i32, %arg9: i32, %arg10: i32, %arg11: i32, %arg12: i32, %arg13: i32) attributes {SyncBlockLockArgIdx = 0 : i64, WorkspaceArgIdx = 1 : i64, global_kernel = "local", mix_mode = "mix", parallel_mode = "simd", ssbuffer.inter_core_buf_count = 2 : i32, ssbuffer.intra_buf_count = 3 : i32} {
+  func.func @fwd_kernel(%arg0: memref<?xi8>, %arg1: memref<?xi8>, %arg2: memref<?xf16> {tt.divisibility = 16 : i32, tt.tensor_kind = 0 : i32}, %arg3: memref<?xf16> {tt.divisibility = 16 : i32, tt.tensor_kind = 0 : i32}, %arg4: memref<?xf16> {tt.divisibility = 16 : i32, tt.tensor_kind = 1 : i32}, %arg5: i32 {tt.divisibility = 16 : i32}, %arg6: i32 {tt.divisibility = 16 : i32}, %arg7: i32 {tt.divisibility = 16 : i32}, %arg8: i32, %arg9: i32, %arg10: i32, %arg11: i32, %arg12: i32, %arg13: i32) attributes {SyncBlockLockArgIdx = 0 : i64, WorkspaceArgIdx = 1 : i64, global_kernel = "local", mix_mode = "mix", parallel_mode = "simd", ssbuffer.inter_core_buf_count = 2 : i32, ssbuffer.intra_buf_count = 3 : i32} {
     %c8192_i32 = arith.constant {ssbuffer.block_id = 8 : i32} 8192 : i32
     %c128_i32 = arith.constant {ssbuffer.block_id = 8 : i32} 128 : i32
     %c0_i32 = arith.constant {ssbuffer.block_id = 8 : i32} 0 : i32
@@ -148,7 +153,7 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
 // -----
 
 module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">, ssbuffer.producer_credit = [[1, 2, 1]]} {
-  func.func @parallel_nsa_compression_bwd_kernel_dkv(%arg0: memref<?xi8>, %arg1: memref<?xi8>, %arg2: memref<?xf16> {tt.divisibility = 16 : i32, tt.tensor_kind = 0 : i32}, %arg3: memref<?xf16> {tt.divisibility = 16 : i32, tt.tensor_kind = 0 : i32}, %arg4: memref<?xf16> {tt.divisibility = 16 : i32, tt.tensor_kind = 1 : i32}, %arg5: i32 {tt.divisibility = 16 : i32}, %arg6: i32 {tt.divisibility = 16 : i32}, %arg7: i32 {tt.divisibility = 16 : i32}, %arg8: i32, %arg9: i32, %arg10: i32, %arg11: i32, %arg12: i32, %arg13: i32) attributes {SyncBlockLockArgIdx = 0 : i64, WorkspaceArgIdx = 1 : i64, global_kernel = "local", mix_mode = "mix", parallel_mode = "simd", ssbuffer.inter_core_buf_count = 2 : i32, ssbuffer.intra_buf_count = 3 : i32} {
+  func.func @fwd_kernel(%arg0: memref<?xi8>, %arg1: memref<?xi8>, %arg2: memref<?xf16> {tt.divisibility = 16 : i32, tt.tensor_kind = 0 : i32}, %arg3: memref<?xf16> {tt.divisibility = 16 : i32, tt.tensor_kind = 0 : i32}, %arg4: memref<?xf16> {tt.divisibility = 16 : i32, tt.tensor_kind = 1 : i32}, %arg5: i32 {tt.divisibility = 16 : i32}, %arg6: i32 {tt.divisibility = 16 : i32}, %arg7: i32 {tt.divisibility = 16 : i32}, %arg8: i32, %arg9: i32, %arg10: i32, %arg11: i32, %arg12: i32, %arg13: i32) attributes {SyncBlockLockArgIdx = 0 : i64, WorkspaceArgIdx = 1 : i64, global_kernel = "local", mix_mode = "mix", parallel_mode = "simd", ssbuffer.inter_core_buf_count = 2 : i32, ssbuffer.intra_buf_count = 3 : i32} {
     %c8192_i32 = arith.constant {ssbuffer.block_id = 8 : i32} 8192 : i32
     %c128_i32 = arith.constant {ssbuffer.block_id = 8 : i32} 128 : i32
     %c0_i32 = arith.constant {ssbuffer.block_id = 8 : i32} 0 : i32

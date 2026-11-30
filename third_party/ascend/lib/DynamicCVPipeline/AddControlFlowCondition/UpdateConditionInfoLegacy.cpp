@@ -705,6 +705,34 @@ auto UpdateConditionInfoPassLegacy::createSsbufLoads(
   return res;
 }
 
+// The block the producers of a cross-core group live in.
+//
+// The legacy scheme counts the rounds of the whole group and shares one
+// counter among its producers, so the producer credit of an edge is the
+// credit of the group only when all the producers of the group live in the
+// same block. A group whose producers are spread over several blocks has no
+// edge to attach the credit to.
+static bool getGroupProducerBlock(
+    DenseMap<int, DenseMap<Operation *, SmallVector<Operation *>>>
+        &crossCoreBuffers,
+    int groupIdx, int &outBlockId) {
+  outBlockId = -1;
+  for (auto &entry : crossCoreBuffers[groupIdx]) {
+    for (Operation *producerOp : entry.second) {
+      scf::IfOp producerBlock = findIfOpContainingOp(producerOp);
+      int blockId = -1;
+      if (!producerBlock ||
+          getIfBlockId(producerBlock, blockId) != UPDATE_CONDITION_INFO_SUCCESS)
+        return false;
+      if (outBlockId == -1)
+        outBlockId = blockId;
+      else if (outBlockId != blockId)
+        return false;
+    }
+  }
+  return outBlockId != -1;
+}
+
 // Part 2: Add cross-core conditions
 Value UpdateConditionInfoPassLegacy::addCrossCoreConditions(
     OpBuilder &builder, Location loc, SmallVector<int> crossCoreInputValues,
@@ -758,6 +786,23 @@ Value UpdateConditionInfoPassLegacy::addCrossCoreConditions(
       auto it =
           producerCreditOverrides.find({producerBlockId, consumerIt->second});
       if (it != producerCreditOverrides.end()) {
+        // The legacy scheme counts the rounds of the whole group and shares
+        // one counter among its producers. The credit of an edge describes
+        // the same quantity only when every producer of the group lives in
+        // the block that produces it: a group whose producers are spread
+        // over several blocks has no edge to attach the credit to.
+        int groupProducerBlock = -1;
+        if (!getGroupProducerBlock(crossCoreBuffers, outputGroupIdx,
+                                   groupProducerBlock) ||
+            groupProducerBlock != producerBlockId) {
+          LDBG("The producers of the cross-core group "
+               << outputGroupIdx << " do not live in the block "
+               << producerBlockId << ", the producer credit of the edge "
+               << producerBlockId << " -> " << consumerIt->second
+               << " does not apply to it!\n");
+          producerCreditFailed = true;
+          return nullptr;
+        }
         if (it->second > outputCount) {
           LDBG("The producer credit "
                << it->second << " of the edge " << producerBlockId << " -> "

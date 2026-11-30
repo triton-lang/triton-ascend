@@ -1,5 +1,5 @@
-// RUN: not triton-opt --triton-to-unstructure %s 2>&1 | FileCheck %s
-// RUN: not triton-opt --triton-to-linalg %s 2>&1 | FileCheck %s
+// RUN: not triton-opt --triton-to-unstructure %s 2>&1 | FileCheck %s --implicit-check-not="warning: cannot prove"
+// RUN: not triton-opt --triton-to-linalg %s 2>&1 | FileCheck %s --implicit-check-not="warning: cannot prove"
 
 // The origin of 65 + 4*i diagnoses the large range without enumerating it.
 // CHECK: error: 'tt.bitcast' op widening pointer bitcast requires offsets divisible by 4 in source elements, but found 65

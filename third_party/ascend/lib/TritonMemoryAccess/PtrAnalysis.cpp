@@ -1028,6 +1028,11 @@ FailureOr<PtrInfo> PtrAnalysis::parseBitcast(triton::BitcastOp op) {
         return op.emitOpError()
                << "widening pointer bitcast requires offsets divisible by "
                << ratio << " in source elements, but found " << *offset;
+      if (!canDivideDecomposition(info.offsets, ratio))
+        op.emitWarning()
+            << "cannot prove that all offsets of this widening pointer bitcast "
+               "are divisible by "
+            << ratio << " in source elements. Ensure divisibility at runtime";
     }
     // Materialize the complete offset and the element-size conversion factor.
     auto full = materializeFullOffset(

@@ -6,6 +6,7 @@
 // RUN: sed 's/cmpi slt, %columns/cmpi ne, %columns/' %s | triton-opt --discrete-mask-access-conversion --triton-to-unstructure --bubble-up-operation --triton-to-linalg --verify-each | FileCheck %s --check-prefix=SCALAR
 // RUN: sed 's/%blockWidth = arith.constant 8/%blockWidth = arith.constant 1/' %s | triton-opt --discrete-mask-access-conversion --triton-to-unstructure --bubble-up-operation --triton-to-linalg --verify-each | FileCheck %s --check-prefix=SCALAR
 // RUN: sed 's/, %mask, %constant_other :/, %mask, %inactive :/' %s | triton-opt --discrete-mask-access-conversion --triton-to-unstructure --verify-each | FileCheck %s --check-prefix=PADDING
+// RUN: sed 's/%other = arith.constant dense<-7.0> : tensor<4x8xf32>/%other = arith.sitofp %rb : tensor<4x8xi32> to tensor<4x8xf32>/' %s | triton-opt --discrete-mask-access-conversion --triton-to-unstructure --bubble-up-operation --triton-to-linalg --verify-each | FileCheck %s --check-prefix=VISIBLE
 
 // Guard each contiguous row before the copy and clip it at the column bound.
 // MASK-LABEL: tt.func public @masked_indirect_gather(
@@ -45,6 +46,20 @@
 // SCALAR: scf.if %[[ACTIVE]] -> (f32) {
 // SCALAR-NEXT: %[[VALUE:.*]] = memref.load
 // SCALAR-NEXT: scf.yield %[[VALUE]] : f32
+// Padding can vary between rows even when it is uniform inside each row.
+// The returned tail must retain this value after the active lanes are copied.
+// VISIBLE-LABEL: func.func @masked_indirect_gather(
+// VISIBLE: %[[ROW:.*]] = arith.cmpi ne, %{{.*}}, %{{.*}} : i32
+// VISIBLE: scf.if %[[ROW]]
+// VISIBLE: %[[PAD:.*]] = arith.sitofp %{{.*}} : tensor<1x8xi32> to tensor<1x8xf32>
+// VISIBLE: %[[WIDTH:.*]] = arith.subi %{{.*}}, %{{.*}} : index
+// VISIBLE: %[[SRC:.*]] = memref.subview %{{.*}}[0, 0] [1, %[[WIDTH]]] [1, 1]
+// VISIBLE: %[[DST:.*]] = memref.subview %[[BUF:[a-zA-Z0-9_]+]][0, 0] [1, %[[WIDTH]]] [1, 1]
+// VISIBLE: memref.copy %[[SRC]], %[[DST]]
+// VISIBLE: %[[COPIED:.*]] = bufferization.to_tensor %[[BUF]]
+// VISIBLE: %[[VALID:.*]] = tensor.extract_slice %[[COPIED]][0, 0] [1, %[[WIDTH]]] [1, 1]
+// VISIBLE: %[[RESTORED:.*]] = tensor.insert_slice %[[VALID]] into %[[PAD]][0, 0] [1, %[[WIDTH]]] [1, 1]
+// VISIBLE: tensor.insert_slice %[[RESTORED]] into
 tt.func public @masked_indirect_gather(%src: !tt.ptr<f32>, %indices: !tt.ptr<i32>, %width: i32, %tile: i32, %lane_widths: tensor<1x8xi32>) -> tensor<4x8xf32> {
   %r = tt.make_range {start = 0 : i32, end = 4 : i32} : tensor<4xi32>
   %c = tt.make_range {start = 0 : i32, end = 8 : i32} : tensor<8xi32>

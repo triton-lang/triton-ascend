@@ -202,3 +202,36 @@ def test_gather_rows_masked_indices():
     output = torch.full_like(expected, -7.0, device="npu")
     _gather_rows[(2, )](source, indices.npu(), output, len(indices), len(source), hidden, ROWS=4, BLOCK_H=128)
     torch.testing.assert_close(output.cpu(), expected, rtol=0, atol=0)
+
+
+@triton.jit
+def _gather_rows_visible_tail(src_ptr, index_ptr, out_ptr, num_out_rows, num_src_rows, hidden,
+                              out_stride: tl.constexpr):
+    rows = tl.program_id(0).to(tl.int64) * 4 + tl.arange(0, 4)
+    index = tl.load(index_ptr + rows, rows < num_out_rows, other=-1).to(tl.int64)
+    valid = (rows < num_out_rows) & (index >= 0) & (index < num_src_rows)
+    for start in range(0, hidden, 128):
+        cols = start + tl.arange(0, 128)
+        mask = valid[:, None] & (cols < hidden)[None, :]
+        other = (-8 - (3 * rows[:, None] + cols[None, :]) % 13).to(tl.float16)
+        values = tl.load(src_ptr + index[:, None] * hidden + cols[None, :], mask, other=other)
+        tl.store(out_ptr + rows[:, None] * out_stride + cols[None, :], values)
+
+
+@pytest.mark.parametrize("hidden", [93, 257])
+def test_gather_rows_visible_tail(hidden):
+    num_src_rows, num_out_rows = 5, 7
+    indices = torch.tensor([4, -1, 2, 0, 5, 3, 1, 6], dtype=torch.int32)
+    out_stride = triton.cdiv(hidden, 128) * 128
+    # Include a guard row on both ends and enough storage for a full final block.
+    backing = (torch.arange((num_src_rows + 2) * hidden + out_stride) % 509).half()
+    rows = torch.arange(len(indices))[:, None]
+    cols = torch.arange(out_stride)[None, :]
+    expected = (-8 - (3 * rows + cols) % 13).half()
+    valid = (rows[:, 0] < num_out_rows) & (indices >= 0) & (indices < num_src_rows)
+    source_rows = backing[hidden:(num_src_rows + 1) * hidden].reshape(num_src_rows, hidden)
+    expected[valid, :hidden] = source_rows[indices[valid].long()]
+    output = torch.full_like(expected, -999.0, device="npu")
+    _gather_rows_visible_tail[(2, )](backing.npu()[hidden:], indices.npu(), output, num_out_rows, num_src_rows, hidden,
+                                     out_stride)
+    torch.testing.assert_close(output.cpu(), expected, rtol=0, atol=0)

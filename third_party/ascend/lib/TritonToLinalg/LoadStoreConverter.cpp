@@ -767,6 +767,32 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
                                     rewriter);
   }
 
+  if (op->hasAttr(ConverterUtils::discreteAttrName) &&
+      op->hasAttr(ConverterUtils::simdDiscreteMaskAttrName)) {
+    // The same predicate controls every address in this slice. Propagate the
+    // original padding, including nonuniform tensors, on the false path.
+    if (Value active = ConverterUtils::getScalarValue(mask, loc, rewriter)) {
+      auto guard = rewriter.create<scf::IfOp>(loc, active,
+                                              /*withElseRegion=*/bool(other));
+      {
+        OpBuilder::InsertionGuard insertGuard(rewriter);
+        rewriter.setInsertionPointToStart(guard.thenBlock());
+        auto copy = rewriter.create<memref::CopyOp>(loc, ptr, allocOp);
+        propagateWasBoolToInt8Attr(op, copy, rewriter);
+        if (other) {
+          rewriter.setInsertionPointToStart(guard.elseBlock());
+          auto write =
+              rewriter.create<bufferization::MaterializeInDestinationOp>(
+                  loc, adaptor.getOther(), allocOp);
+          write.setWritable(true);
+        }
+      }
+      return toTensorAndReplace(op, tensorType, allocOp,
+                                mayImplicitTransposeWithLastAxis, loc,
+                                rewriter);
+    }
+  }
+
   MaskState mstate;
   auto isContMask = mstate.parse(mask, loc, rewriter);
   if (isContMask.failed()) {

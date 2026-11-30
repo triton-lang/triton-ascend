@@ -842,6 +842,44 @@ static bool hasMaskFactor(Value mask, Value factor) {
                   hasMaskFactor(both.getRhs(), factor));
 }
 
+// Values that depend only on the other loop coordinates can guard the whole
+// slice. Unknown producers, including loads, are only uniform on unit axes.
+static bool isUniformOnAxis(Value value, unsigned axis,
+                            DenseMap<std::pair<Value, unsigned>, bool> &cache) {
+  auto type = dyn_cast<RankedTensorType>(value.getType());
+  if (!type)
+    return !isa<ShapedType>(value.getType());
+  if (type.getDimSize(axis) == 1)
+    return true;
+  auto key = std::make_pair(value, axis);
+  if (auto it = cache.find(key); it != cache.end())
+    return it->second;
+
+  auto *def = value.getDefiningOp();
+  DenseElementsAttr constant;
+  bool uniform = false;
+  if (value.getDefiningOp<triton::SplatOp>())
+    uniform = true;
+  else if (matchPattern(value, m_Constant(&constant)))
+    uniform = constant.isSplat();
+  else if (auto broadcast = value.getDefiningOp<triton::BroadcastOp>())
+    uniform = isUniformOnAxis(broadcast.getSrc(), axis, cache);
+  else if (auto expand = value.getDefiningOp<triton::ExpandDimsOp>()) {
+    unsigned insertedAxis = expand.getAxis();
+    uniform = axis == insertedAxis ||
+              isUniformOnAxis(expand.getSrc(),
+                              axis < insertedAxis ? axis : axis - 1, cache);
+  } else if (def && isa<arith::ArithDialect>(def->getDialect()) &&
+             def->hasTrait<OpTrait::Elementwise>() && def->getNumOperands())
+    uniform = llvm::all_of(def->getOperands(), [&](Value operand) {
+      auto shaped = dyn_cast<RankedTensorType>(operand.getType());
+      return (!shaped || shaped.getShape() == type.getShape()) &&
+             isUniformOnAxis(operand, axis, cache);
+    });
+  cache.try_emplace(key, uniform);
+  return uniform;
+}
+
 template <typename MemAccOpTy>
 UnstructuredMemAccessConverter<MemAccOpTy>::UnstructuredMemAccessConverter(
     MLIRContext *context, bool forceScalarizeMode,
@@ -967,21 +1005,46 @@ LogicalResult UnstructuredMemAccessConverter<MemAccOpTy>::matchAndRewrite(
   bool maskRewritten = false;
   SmallVector<Value> rowPredicates;
   Value gatherRows, gatherColumns, columnMask;
+  bool canOmitRowGuard = false;
+  bool restoreColumnPadding = false;
   bool keepSlicedLoad = false;
+  bool preserveLoadMask = false;
   if constexpr (std::is_same_v<MemAccOpTy, triton::LoadOp>) {
     if (simdDiscreteMask &&
         (!info.hasScalarBase() || !info.offsets.hasStructuredForm())) {
-      // Only keep row copies for live, nonvolatile 2D gathers with indirect
-      // rows and unit-stride columns. The mask must split into a row guard and
-      // an optional column prefix. Otherwise scalarize and keep the full mask.
-      if (rank != 2 || structuredAxes[0] || !structuredAxes[1] ||
-          ptrType.getDimSize(1) <= 1 ||
-          !isConstantIntValue(info.offsets.axes[1].stride, 1) ||
-          !op.getMask() || op->use_empty() || op.getIsVolatile() ||
-          !splitGatherRowMask(op.getMask(), rowPredicates, columnMask) ||
-          rowPredicates.empty()) {
-        rowPredicates.clear();
+      if (!op.getMask() || op->use_empty() || op.getIsVolatile() ||
+          info.block || isStructured()) {
         llvm::fill(structuredAxes, false);
+      } else if (rank != 2 || structuredAxes[0] || !structuredAxes[1] ||
+                 ptrType.getDimSize(1) <= 1 ||
+                 !isConstantIntValue(info.offsets.axes[1].stride, 1) ||
+                 !splitGatherRowMask(op.getMask(), rowPredicates, columnMask) ||
+                 rowPredicates.empty()) {
+        // A single predicate guards a block only on axes where it is constant.
+        // Other axes, including arbitrary per-element masks, stay scalar.
+        rowPredicates.clear();
+        DenseMap<std::pair<Value, unsigned>, bool> uniform;
+        for (unsigned axis = 0; axis < rank; ++axis) {
+          if (!structuredAxes[axis] || ptrType.getDimSize(axis) == 1)
+            continue;
+          structuredAxes[axis] = isUniformOnAxis(op.getMask(), axis, uniform);
+          preserveLoadMask |= structuredAxes[axis];
+        }
+        if (!preserveLoadMask)
+          llvm::fill(structuredAxes, false);
+      } else if (columnMask && op.getOther()) {
+        DenseElementsAttr padding;
+        bool splatPadding = matchPattern(op.getOther(), m_Constant(&padding)) &&
+                            padding.isSplat();
+        bool tailHidden = llvm::all_of(op->getUsers(), [&](Operation *user) {
+          auto store = dyn_cast<triton::StoreOp>(user);
+          return store && store.getValue() == op.getResult() &&
+                 hasMaskFactor(store.getMask(), columnMask);
+        });
+        canOmitRowGuard = splatPadding && tailHidden;
+        // A tensor fill may become scalar within a slice. Restore its visible
+        // tail after the clipped copy, which can overwrite inactive DMA lanes.
+        restoreColumnPadding = !splatPadding && !tailHidden;
       }
     } else if (simdDiscreteMask || (axisDiscreteMask && isStructured())) {
       op = rewriteSimdDiscreteMaskLoad(op, rewriter);
@@ -1011,7 +1074,11 @@ LogicalResult UnstructuredMemAccessConverter<MemAccOpTy>::matchAndRewrite(
     os << scalarLike << "\n";
   });
 
-  std::optional<MaskState> mstate = runMaskAnalysis(op, rewriter);
+  // The general masked-load path covers the whole tile. Its sliced load
+  // handles masked lanes, even when the full predicate contains holes.
+  std::optional<MaskState> mstate;
+  if (!preserveLoadMask)
+    mstate = runMaskAnalysis(op, rewriter);
 
   normalizeDiscreteMaskAccessForFallback(op, structuredAxes, rewriter);
 
@@ -1052,20 +1119,17 @@ LogicalResult UnstructuredMemAccessConverter<MemAccOpTy>::matchAndRewrite(
   if (continuousSize % 32 != 0) {
     llvm::fill(structuredAxes, false);
   }
+  if (preserveLoadMask &&
+      llvm::none_of(structuredAxes, [](bool v) { return v; })) {
+    preserveLoadMask = false;
+    mstate = runMaskAnalysis(op, rewriter);
+  }
   if constexpr (std::is_same_v<MemAccOpTy, triton::LoadOp>) {
     if (!rowPredicates.empty() && structuredAxes[1]) {
       // A masked store that shares the column prefix cannot observe the DMA
       // padding past the valid columns. The sliced load supplies the splat
       // value for invalid rows, so neither a row guard nor a select is needed.
-      DenseElementsAttr padding;
-      keepSlicedLoad = columnMask && !mstate && op.getOther() &&
-                       matchPattern(op.getOther(), m_Constant(&padding)) &&
-                       padding.isSplat() &&
-                       llvm::all_of(op->getUsers(), [&](Operation *user) {
-                         auto store = dyn_cast<triton::StoreOp>(user);
-                         return store && store.getValue() == op.getResult() &&
-                                hasMaskFactor(store.getMask(), columnMask);
-                       });
+      keepSlicedLoad = canOmitRowGuard && !mstate;
       if (!keepSlicedLoad) {
         gatherRows = rowPredicates.front();
         for (Value predicate : llvm::drop_begin(rowPredicates))
@@ -1376,6 +1440,16 @@ LogicalResult UnstructuredMemAccessConverter<MemAccOpTy>::matchAndRewrite(
   if constexpr (std::is_same_v<MemAccOpTy, triton::LoadOp>) {
     // Preserve the mask on retained dimensions, just as stores and atomics do.
     // BubbleUpOperation exposes the sliced mask for structured lowering.
+    if (preserveLoadMask) {
+      OpBuilder::InsertionGuard guard(rewriter);
+      rewriter.setInsertionPoint(accessedOp);
+      Value active = createExtractOp(loc, op.getMask(), rewriter, offsets);
+      Value mask = rewriter.create<triton::SplatOp>(
+          loc, accessedOp.getMask().getType(), active);
+      accessedOp.getMaskMutable().assign(mask);
+      accessedOp->setAttr(ConverterUtils::simdDiscreteMaskAttrName,
+                          rewriter.getUnitAttr());
+    }
     if (gatherRows) {
       if (gatherColumns)
         accessedOp.getMaskMutable().assign(gatherColumns);
@@ -1420,6 +1494,13 @@ LogicalResult UnstructuredMemAccessConverter<MemAccOpTy>::matchAndRewrite(
     assert(iterArg && "Load case must have iterArg in for loop");
 
     Value value = accessedOp->getResult(0);
+    if constexpr (std::is_same_v<MemAccOpTy, triton::LoadOp>) {
+      // Keep the sliced other on the load as well. A partial DMA used for
+      // the prefix can otherwise overwrite observable tail elements.
+      if (restoreColumnPadding && gatherColumns)
+        value = rewriter.create<arith::SelectOp>(loc, gatherColumns, value,
+                                                 accessedOp.getOther());
+    }
     Value result;
     if (!isa<RankedTensorType>(value.getType()) &&
         (std::is_same_v<MemAccOpTy, triton::AtomicRMWOp> ||
@@ -1447,7 +1528,7 @@ LogicalResult UnstructuredMemAccessConverter<MemAccOpTy>::matchAndRewrite(
     rewriter.restoreInsertionPoint(insertPoint);
     if constexpr (std::is_same_v<MemAccOpTy, triton::LoadOp>) {
       if (op.getMask() && op.getOther() && !destinationPadding && !gatherRows &&
-          !keepSlicedLoad) {
+          !keepSlicedLoad && !preserveLoadMask) {
         rewriter
             .replaceOpWithNewOp<arith::SelectOp>(op, op.getMask(), newOpResult,
                                                  op.getOther())

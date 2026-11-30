@@ -1,5 +1,11 @@
 // RUN: triton-opt %s --discrete-mask-access-conversion --triton-to-unstructure --verify-each | FileCheck %s --implicit-check-not=tensor.extract
 // RUN: triton-opt %s --discrete-mask-access-conversion --triton-to-unstructure --bubble-up-operation --triton-to-linalg --verify-each | FileCheck %s --check-prefix=LOWER --implicit-check-not=tensor.extract
+// RUN: echo 'module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {' > %t.a5.mlir
+// RUN: cat %s >> %t.a5.mlir
+// RUN: echo '}' >> %t.a5.mlir
+// RUN: triton-opt %t.a5.mlir '--discrete-mask-access-conversion=compile-on-910-95=true compile-mode=simd' '--triton-to-unstructure=compile-on-910-95=true compile-mode=simd' '--bubble-up-operation=compile-on-910-95=true' '--triton-to-linalg=compile-on-910-95=true compile-mode=simd' --verify-each | FileCheck %s --check-prefix=LOWER --implicit-check-not=tensor.extract
+// RUN: triton-opt %t.a5.mlir '--discrete-mask-access-conversion=compile-on-910-95=true compile-mode=simd_simt_template' '--triton-to-unstructure=compile-on-910-95=true compile-mode=simd_simt_template' '--bubble-up-operation=compile-on-910-95=true' '--triton-to-linalg=compile-on-910-95=true compile-mode=simd_simt_template' --verify-each | FileCheck %s --check-prefix=LOWER --implicit-check-not=tensor.extract
+// RUN: sed 's/Ascend950PR_9579/Ascend910_9391/' %t.a5.mlir | triton-opt '--discrete-mask-access-conversion=compile-on-910-95=false compile-mode=simd_simt_template' '--triton-to-unstructure=compile-on-910-95=false compile-mode=simd_simt_template' '--bubble-up-operation=compile-on-910-95=false' '--triton-to-linalg=compile-on-910-95=false compile-mode=simd_simt_template' --verify-each | FileCheck %s --check-prefix=LOWER --implicit-check-not=tensor.extract
 //
 // Both the indirect offset and the complete mask are sliced at the same row.
 // Keep the source validity check on the block load even though the output

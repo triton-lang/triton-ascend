@@ -737,16 +737,20 @@ FailureOr<PtrInfo> PtrAnalysis::parseBinaryArithmetic(Value value) {
   const auto &lhs = *lhsInfo, &rhs = *rhsInfo;
   builder.setInsertionPointAfter(op);
 
-  // Add or subtract the origins and corresponding axis contributions.
-  // Preserve the legacy no-overflow assumption for index descriptors. Dynamic
-  // origins and strides do not need a separate propagated range proof.
-  if (isa<arith::AddIOp, arith::SubIOp>(op)) {
-    auto offsets = addOffsetInfo(value, lhs.offsets, rhs.offsets,
-                                 isa<arith::SubIOp>(op), builder, op->getLoc());
+  auto finishArithmetic =
+      [&](FailureOr<OffsetInfo> offsets) -> FailureOr<PtrInfo> {
     if (failed(offsets))
       return failure();
+    if (failed(normalizeIntegerDecomposition(*offsets, builder)))
+      return combineElementwise(value, lhs, rhs, builder);
     return PtrInfo{{}, std::move(*offsets)};
-  }
+  };
+
+  // Add or subtract the origins and corresponding axis contributions.
+  if (isa<arith::AddIOp, arith::SubIOp>(op))
+    return finishArithmetic(addOffsetInfo(value, lhs.offsets, rhs.offsets,
+                                          isa<arith::SubIOp>(op), builder,
+                                          op->getLoc()));
 
   // A uniform multiplier scales the other operand's origin and axis strides.
   if (isa<arith::MulIOp>(op)) {
@@ -754,11 +758,8 @@ FailureOr<PtrInfo> PtrAnalysis::parseBinaryArithmetic(Value value) {
     if (lhsUniform || rhs.offsets.isUniform()) {
       const auto &varying = lhsUniform ? rhs.offsets : lhs.offsets;
       const auto &scale = lhsUniform ? lhs.offsets : rhs.offsets;
-      auto offsets = scaleOffsetInfo(value, varying, scale.scalarOffset,
-                                     builder, op->getLoc());
-      if (failed(offsets))
-        return failure();
-      return PtrInfo{{}, std::move(*offsets)};
+      return finishArithmetic(scaleOffsetInfo(
+          value, varying, scale.scalarOffset, builder, op->getLoc()));
     }
   }
 
@@ -1022,6 +1023,12 @@ FailureOr<PtrInfo> PtrAnalysis::parseBitcast(triton::BitcastOp op) {
     uint64_t ratio = std::max(sourceElementWidth, targetElementWidth) /
                      std::min(sourceElementWidth, targetElementWidth);
     bool widenElement = sourceElementWidth < targetElementWidth;
+    if (widenElement) {
+      if (auto offset = findNondivisibleOffset(info.offsets, ratio))
+        return op.emitOpError()
+               << "widening pointer bitcast requires offsets divisible by "
+               << ratio << " in source elements, but found " << *offset;
+    }
     // Materialize the complete offset and the element-size conversion factor.
     auto full = materializeFullOffset(
         info.offsets, addressStorageType(info.offsets.valueType, builder),
@@ -1032,10 +1039,6 @@ FailureOr<PtrInfo> PtrAnalysis::parseBitcast(triton::BitcastOp op) {
     Value factor = builder.create<arith::ConstantOp>(
         op.getLoc(), DenseIntElementsAttr::get(fullType, int64_t(ratio)));
     if (widenElement) {
-      if (auto offset = findNondivisibleOffset(*full, ratio))
-        return op.emitOpError()
-               << "widening pointer bitcast requires offsets divisible by "
-               << ratio << " in source elements, but found " << *offset;
       // The caller supplies divisibility for runtime displacements.
       info.offsets.fullOffsets =
           builder.create<arith::DivSIOp>(op.getLoc(), *full, factor)

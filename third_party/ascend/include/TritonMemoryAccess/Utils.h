@@ -66,9 +66,6 @@ FailureOr<llvm::APInt> getIntegerConstant(OpFoldResult value, unsigned width);
 /// Bounded divisibility proof from local integer expressions and hints.
 bool isKnownMultiple(OpFoldResult operand, uint64_t divisor,
                      unsigned depth = 8);
-/// Return a constant lane of the complete i64 offset tensor that is not
-/// divisible by the positive divisor, or std::nullopt if none is known.
-std::optional<int64_t> findNondivisibleOffset(Value full, int64_t divisor);
 /// Local sign proof for address decompositions. Add/mul follow the analysis's
 /// no-overflow assumption; narrowing casts do not preserve the proof.
 bool isKnownNonNegative(OpFoldResult operand, unsigned depth = 8);
@@ -132,6 +129,10 @@ SmallVector<OpFoldResult> axisStrides(const OffsetInfo &info);
 OpFoldResult inferAxisStride(ArrayRef<SubAxisInfo> subAxes, OpBuilder &builder);
 
 // Divisibility proofs and exact unit conversion.
+/// Return a concrete nondivisible displacement from a complete decomposition.
+/// Unknown coefficients and opaque full offsets provide no counterexample.
+std::optional<int64_t> findNondivisibleOffset(const OffsetInfo &info,
+                                              int64_t divisor);
 bool canDivideDecomposition(const OffsetInfo &info, uint64_t divisor);
 /// Fold or materialize exact division of an index descriptor field.
 /// The caller guarantees divisibility by the positive divisor.
@@ -143,6 +144,10 @@ void divideDecomposition(OffsetInfo &info, uint64_t divisor, OpBuilder &builder,
                          Location loc);
 
 // Range proofs for an existing decomposition.
+/// Wrap the origin of source-width arithmetic. Fail if known lanes cannot
+/// share the resulting decomposition across signed wraparound.
+LogicalResult normalizeIntegerDecomposition(OffsetInfo &info,
+                                            OpBuilder &builder);
 bool decompositionFitsSigned(const OffsetInfo &info, unsigned width);
 /// Bounds of the mathematical decomposition, not the wrapped fullOffsets.
 std::optional<llvm::ConstantRange>

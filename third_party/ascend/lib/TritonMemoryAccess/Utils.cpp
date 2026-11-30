@@ -25,12 +25,10 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/BuiltinAttributes.h"
-#include "mlir/IR/IRMapping.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Traits.h"
-#include "llvm/ADT/DenseSet.h"
 #include "llvm/Support/MathExtras.h"
 #include <limits>
 
@@ -141,81 +139,6 @@ bool isKnownMultiple(OpFoldResult operand, uint64_t divisor, unsigned depth) {
     }
   }
   return false;
-}
-
-namespace {
-
-// Collect constant address arithmetic before folding it. A runtime input (in
-// particular a load or block argument) needs no compile-time divisibility
-// check.
-bool collectConstantOffsetOps(Value value, llvm::DenseSet<Value> &seen,
-                              SmallVectorImpl<Operation *> &ops) {
-  if (!seen.insert(value).second)
-    return true;
-  Operation *op = value.getDefiningOp();
-  if (!op || op->getNumResults() != 1)
-    return false;
-  if (auto type = dyn_cast<ShapedType>(value.getType());
-      type && !type.hasStaticShape())
-    return false;
-  if (!isa_and_nonnull<arith::ArithDialect>(op->getDialect()) &&
-      !isa<triton::MakeRangeOp, triton::SplatOp, triton::BroadcastOp,
-           triton::ExpandDimsOp, triton::ReshapeOp>(op))
-    return false;
-  for (Value operand : op->getOperands())
-    if (!collectConstantOffsetOps(operand, seen, ops))
-      return false;
-  ops.push_back(op);
-  return true;
-}
-
-} // namespace
-
-// Fold the complete i64 offset, preserving the types (and wrapping) of each
-// source operation. Descriptor origins and strides may describe partial terms.
-std::optional<int64_t> findNondivisibleOffset(Value full, int64_t divisor) {
-  if (isKnownMultiple(full, divisor))
-    return std::nullopt;
-  llvm::DenseSet<Value> seen;
-  SmallVector<Operation *> ops;
-  if (!collectConstantOffsetOps(full, seen, ops))
-    return std::nullopt;
-
-  // Remap every operand to its folded constant. Run folders on scratch IR:
-  // some of them rewrite their operands in place.
-  Block scratch;
-  OpBuilder builder(full.getContext());
-  builder.setInsertionPointToEnd(&scratch);
-  IRMapping constants;
-  for (Operation *op : ops) {
-    Value result = op->getResult(0);
-    if (isa<arith::ConstantOp>(op)) {
-      constants.map(result, result);
-    } else if (auto range = dyn_cast<triton::MakeRangeOp>(op)) {
-      auto indices = llvm::to_vector(llvm::seq<int32_t>(
-          range.getStartAttr().getInt(), range.getEndAttr().getInt()));
-      auto attr = DenseIntElementsAttr::get(range.getType(), ArrayRef(indices));
-      constants.map(result,
-                    builder.create<arith::ConstantOp>(op->getLoc(), attr));
-    } else {
-      Operation *copy = builder.clone(*op, constants);
-      SmallVector<Value> folded;
-      if (failed(builder.tryFold(copy, folded)) || folded.size() != 1 ||
-          !folded.front().getDefiningOp<arith::ConstantOp>())
-        return std::nullopt;
-      constants.map(result, folded.front());
-    }
-  }
-  auto constant = constants.lookup(full).getDefiningOp<arith::ConstantOp>();
-  auto lanes = dyn_cast<DenseIntElementsAttr>(constant.getValue());
-  if (!lanes)
-    return std::nullopt;
-  auto values = lanes.getValues<int64_t>();
-  int64_t count = lanes.isSplat() ? 1 : lanes.getNumElements();
-  for (int64_t i = 0; i < count; ++i)
-    if (values[i] % divisor)
-      return values[i];
-  return std::nullopt;
 }
 
 bool isKnownNonNegative(OpFoldResult operand, unsigned depth) {
@@ -652,6 +575,35 @@ OpFoldResult inferAxisStride(ArrayRef<SubAxisInfo> subAxes,
 }
 
 // Divisibility proofs and exact unit conversion.
+std::optional<int64_t> findNondivisibleOffset(const OffsetInfo &info,
+                                              int64_t divisor) {
+  if (!info.hasStructuredDecomposition() ||
+      llvm::is_contained(info.getShape(), 0))
+    return std::nullopt;
+  auto origin = getIntegerConstant(info.scalarOffset, 64);
+  if (failed(origin))
+    return std::nullopt;
+  if (origin->getSExtValue() % divisor)
+    return origin->getSExtValue();
+
+  // With all coordinates zero except one digit set to one, the displacement
+  // is origin + stride. Such a lane exists only when the digit has size > 1.
+  for (auto [axis, extent] : llvm::zip_equal(info.axes, info.getShape())) {
+    SubAxisInfo linear{extent, axis.stride};
+    ArrayRef<SubAxisInfo> digits = axis.subAxes.empty()
+                                       ? ArrayRef<SubAxisInfo>(linear)
+                                       : ArrayRef<SubAxisInfo>(axis.subAxes);
+    for (const auto &digit : digits) {
+      if (digit.shape <= 1)
+        continue;
+      auto stride = getIntegerConstant(digit.stride, 64);
+      if (succeeded(stride) && stride->getSExtValue() % divisor)
+        return (*origin + *stride).getSExtValue();
+    }
+  }
+  return std::nullopt;
+}
+
 bool canDivideDecomposition(const OffsetInfo &info, uint64_t divisor) {
   return info.hasStructuredDecomposition() &&
          isKnownMultiple(info.scalarOffset, divisor) &&
@@ -704,43 +656,73 @@ bool decompositionFitsSigned(const OffsetInfo &info, unsigned width) {
          constantDecompositionRange(info, width).has_value();
 }
 
-std::optional<llvm::ConstantRange>
-constantDecompositionRange(const OffsetInfo &info, unsigned width) {
+// An unknown stride precludes a bound on the entire tensor. Setting its
+// coordinate to zero still leaves every combination of known digits reachable.
+static std::optional<llvm::ConstantRange>
+getDecompositionRange(const OffsetInfo &info, unsigned width, bool &overflows) {
+  overflows = false;
   if (!info.hasStructuredDecomposition() || width == 0 || width > 64)
     return std::nullopt;
-  // Descriptor coefficients are index values. Do not truncate them to the
-  // source width: an i8 tensor can legitimately have index stride 200.
   auto origin = getIntegerConstant(info.scalarOffset, 64);
-  if (failed(origin))
-    return std::nullopt;
-  __int128 minimum = origin->getSExtValue(), maximum = minimum;
-  auto account = [&](OpFoldResult coefficient, int64_t size) {
-    auto stride = getIntegerConstant(coefficient, 64);
-    if (failed(stride) || size <= 0)
-      return false;
-    __int128 term = __int128(size - 1) * stride->getSExtValue();
-    return !__builtin_add_overflow(minimum, std::min<__int128>(0, term),
-                                   &minimum) &&
-           !__builtin_add_overflow(maximum, std::max<__int128>(0, term),
-                                   &maximum);
+  bool complete = succeeded(origin);
+  __int128 minimum = complete ? origin->getSExtValue() : 0, maximum = minimum;
+  const __int128 limit = __int128(1) << (width - 1);
+  auto outside = [&] {
+    // Without a constant origin, only a span wider than the whole type proves
+    // that at least two lanes require different wraps.
+    return succeeded(origin) ? minimum < -limit || maximum >= limit
+                             : maximum - minimum >= 2 * limit;
   };
-  for (unsigned i = 0; i < info.axes.size(); ++i) {
-    const auto &axis = info.axes[i];
-    if (!axis.subAxes.empty()) {
-      for (const auto &sub : axis.subAxes) {
-        if (!account(sub.stride, sub.shape))
-          return std::nullopt;
-      }
-    } else if (!account(axis.stride, info.getShape()[i])) {
-      return std::nullopt;
+  overflows = outside();
+  // Keep index-width strides: an i8 tensor can have a valid stride of 200.
+  auto account = [&](OpFoldResult coefficient, int64_t size) {
+    if (overflows || size == 1)
+      return;
+    auto stride = getIntegerConstant(coefficient, 64);
+    if (failed(stride) || size <= 0) {
+      complete = false;
+      return;
     }
+    __int128 term = __int128(size - 1) * stride->getSExtValue();
+    minimum += std::min<__int128>(0, term);
+    maximum += std::max<__int128>(0, term);
+    overflows = outside();
+  };
+  for (auto [axis, extent] : llvm::zip_equal(info.axes, info.getShape())) {
+    if (axis.subAxes.empty())
+      account(axis.stride, extent);
+    else
+      for (const auto &sub : axis.subAxes)
+        account(sub.stride, sub.shape);
   }
-  if (minimum < -(__int128(1) << (width - 1)) ||
-      maximum > (__int128(1) << (width - 1)) - 1)
+  if (!complete || overflows)
     return std::nullopt;
   return llvm::ConstantRange::getNonEmpty(
       llvm::APInt(width, uint64_t(minimum), true),
       llvm::APInt(width, uint64_t(maximum), true) + 1);
+}
+
+std::optional<llvm::ConstantRange>
+constantDecompositionRange(const OffsetInfo &info, unsigned width) {
+  bool overflows;
+  return getDecompositionRange(info, width, overflows);
+}
+
+LogicalResult normalizeIntegerDecomposition(OffsetInfo &info,
+                                            OpBuilder &builder) {
+  if (!info.hasStructuredDecomposition())
+    return success();
+  unsigned width = *getIntegerWidth(info.valueType);
+  if (width < 64) {
+    if (auto origin = getIntegerConstant(info.scalarOffset, width);
+        succeeded(origin))
+      info.scalarOffset = builder.getIndexAttr(origin->getSExtValue());
+  }
+  if (info.isUniform())
+    return success();
+  bool overflows;
+  getDecompositionRange(info, width, overflows);
+  return failure(overflows);
 }
 
 } // namespace mlir::triton::ptr::detail

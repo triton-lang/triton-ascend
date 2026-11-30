@@ -832,12 +832,10 @@ def _normalize_precision(precision, op):
     precise tier.  vexp's subnormal-preserving tier has a concrete TileLang
     algorithm but no AVE IR yet, so it raises instead of degrading silently.
     """
+    precision = _unwrap_if_constexpr(precision)
     if precision is None:
         return None
-    if isinstance(precision, PRECISION):
-        name = precision.value
-    else:
-        name = str(_unwrap_if_constexpr(precision)).upper()
+    name = precision.value if isinstance(precision, PRECISION) else str(precision).upper()
     if name in _PRECISION_HW:
         return None
     if op == "vdiv" and name in _PRECISION_VDIV_EXACT:

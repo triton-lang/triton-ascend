@@ -973,8 +973,7 @@ def test_vdiv_exact_uses_vdivfhp_and_forwards_mask():
     for dtype in (tl.float16, tl.int32, tl.uint32):
         with pytest.raises(ValueError, match="requires float32"):
             simd.vdiv(_vec(64, dtype), _vec(64, dtype), precision=simd.PRECISION.EXACT, _semantic=_Semantic())
-    # a tier that vdiv does not accept is still rejected (vdiv accepts all three
-    # members, so this exercises the generic path with a foreign value)
+    # a string is not a PRECISION member, even if it names a CANN tier
     with pytest.raises(ValueError, match="precision must be a tla.simd.PRECISION member"):
         simd.vdiv(_vec(64, tl.float32), _vec(64, tl.float32), precision="FTZ_FALSE", _semantic=_Semantic())
 

@@ -11,8 +11,10 @@ f32 kernel rows (64 lanes each):
 
 Two device paths that IR alone cannot settle are pinned here:
 
-* ``precision='exact'`` selects ``ave.hir.vdivfhp`` (0ULP); the result is
-  compared bit-for-bit against IEEE f32 division with the caller mask forwarded.
+* ``precision=PRECISION.EXACT`` / ``PRECISION.VDIV_0ULP_FTZ_TRUE`` select
+  ``ave.hir.vdivfhp`` (0ULP); the result is compared bit-for-bit against IEEE
+  f32 division with the caller mask forwarded.  Only ``tla.simd.PRECISION``
+  members are accepted; plain strings are rejected.
 * unsigned 16/32-bit division under a caller-supplied ZEROING mask: the AVE
   software sequence does not zero inactive lanes by itself, so the frontend
   appends ``vsel(result, 0)``.  The device check requires every inactive lane to

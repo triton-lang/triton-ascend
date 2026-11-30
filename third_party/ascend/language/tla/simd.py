@@ -73,10 +73,11 @@ previous value.  The 16/32-bit unsigned integer division software sequence
 does not itself guarantee zero inactive lanes, so ``ZEROING`` appends a
 masked select when a caller mask is supplied; ``MERGING``'s builder-side
 select covers the same case, so the two select paths never stack.
-``precision`` accepts the hardware-SFU tier (``None``/``'ftz_true'``) and, for
-**f32 vdiv only**, the precise tiers (``'exact'`` / ``'vdiv_0ulp_ftz_true'``),
-which map onto ``ave.hir.vdivfhp``.  ``vexp``'s ``'ftz_false'`` software tier
-still has no AVE lowering and raises ``NotImplementedError``.
+``precision`` accepts the hardware-SFU tier (``None`` / ``PRECISION.FTZ_TRUE``)
+and, for **f32 vdiv only**, the precise tiers (``PRECISION.EXACT`` /
+``PRECISION.VDIV_0ULP_FTZ_TRUE``), which map onto ``ave.hir.vdivfhp``.  Plain
+strings are not accepted.  ``vexp``'s FTZ-false software tier has no AVE
+lowering, so it is not exposed as a ``PRECISION`` member.
 
 The two supported decode chains (see ``TileKernels``
 ``quant/cast_back_asc.py`` / ``engram/engram_fused_weight_asc.py``):
@@ -349,10 +350,9 @@ class PRED_DIST(str, enum.Enum):
 class PRECISION(str, enum.Enum):
     """Precision / FTZ selector of :func:`vdiv`, :func:`vexp` and :func:`vsqrt`.
 
-    Mirrors the documented ``tla.simd.PRECISION`` members.  The plain string of
-    the same name is still accepted, but it must match the member spelling
-    exactly (upper case); anything else is rejected.  ``None`` keeps the
-    hardware SFU instruction.
+    Mirrors the documented ``tla.simd.PRECISION`` members.  Only members (or a
+    ``tl.constexpr`` wrapping one) and ``None`` are accepted; plain strings are
+    rejected.  ``None`` keeps the hardware SFU instruction.
     """
 
     FTZ_TRUE = "FTZ_TRUE"
@@ -818,42 +818,38 @@ def _check_zeroing_only(mode, op):
 # same 0ULP error-correction sequence TileLang exposes as
 # vdiv_0ulp_ftz_true.  It is f32-only, exactly like TileLang's
 # ``_precision_annotation`` (the C++ wrapper hardcodes float32).
-# vexp's ftz_false tier would need the multi-op vexp_1ulp_ftz_false algorithm;
-# it has no committed AVE lowering yet, so it is rejected explicitly instead of
-# silently falling back to the FTZ hardware instruction.
+# vexp's FTZ-false tier would need the multi-op vexp_1ulp_ftz_false algorithm; it
+# has no committed AVE lowering yet, so PRECISION does not expose it at all
+# (instead of exposing a member that only ever raises).
 _PRECISION_HW = ("FTZ_TRUE", )
 _PRECISION_VDIV_EXACT = ("EXACT", "VDIV_0ULP_FTZ_TRUE")
-_PRECISION_VEXP_FTZ_FALSE = ("FTZ_FALSE", "VEXP_1ULP_FTZ_FALSE")
 
 
 def _normalize_precision(precision, op):
     """Validate a per-op precision selector.
 
-    Accepts a :class:`PRECISION` member (or the exact upper-case member
-    spelling as a string, including a ``tl.constexpr`` wrapping either one);
-    the comparison is case-sensitive, so lower-case spellings are rejected.
+    Only a :class:`PRECISION` member (optionally wrapped in ``tl.constexpr``) or
+    ``None`` is accepted; plain strings are rejected so callers cannot depend on
+    a spelling the enum may rename.
 
     Returns ``None`` for the hardware SFU tier and ``'exact'`` for vdiv's
-    precise tier.  vexp's subnormal-preserving tier has a concrete TileLang
-    algorithm but no AVE IR yet, so it raises instead of degrading silently.
+    precise tier.
     """
     precision = _unwrap_if_constexpr(precision)
     if precision is None:
         return None
-    name = precision.value if isinstance(precision, PRECISION) else str(precision)
+    if not isinstance(precision, PRECISION):
+        raise ValueError(f"{op}: precision must be a tla.simd.PRECISION member or None, "
+                         f"got {type(precision).__name__} {precision!r}")
+    name = precision.value
     if name in _PRECISION_HW:
         return None
     if op == "vdiv" and name in _PRECISION_VDIV_EXACT:
         return "exact"
-    if op == "vexp" and name in _PRECISION_VEXP_FTZ_FALSE:
-        raise NotImplementedError(f"{op}: precision={precision!r} needs TileLang's "
-                                  "vexp_1ulp_ftz_false algorithm (exp(x/2)^2 + a subnormal-boundary "
-                                  "select); it has no AVE IR representation yet, so it is rejected "
-                                  "instead of emitting the FTZ hardware instruction. supported: "
-                                  "precision=None, PRECISION.FTZ_TRUE")
-    raise ValueError(f"{op}: invalid precision {precision!r}; "
-                     f"supported: None, PRECISION.FTZ_TRUE" +
-                     (", PRECISION.EXACT, PRECISION.VDIV_0ULP_FTZ_TRUE" if op == "vdiv" else ""))
+    supported = "None, PRECISION.FTZ_TRUE"
+    if op == "vdiv":
+        supported += ", PRECISION.EXACT, PRECISION.VDIV_0ULP_FTZ_TRUE"
+    raise ValueError(f"{op}: unsupported precision {precision!r}; supported: {supported}")
 
 
 def _is_unsigned(dtype_):
@@ -1909,12 +1905,12 @@ def vdiv(src0, src1, mask=None, mode=MODE.ZEROING, precision=None, _semantic=Non
         the old dst/``src0`` lanes (see :class:`MODE`)
     :param precision: ``None`` or ``PRECISION.FTZ_TRUE`` keep the hardware SFU
         instruction.  ``PRECISION.EXACT`` / ``PRECISION.VDIV_0ULP_FTZ_TRUE``
-        select the real
-        high-precision AVE op (``ave.hir.vdivfhp``, VFDivFHPOp), whose pinned
-        regbase lowering is TileLang's 0ULP ``vdiv_0ulp_ftz_true`` sequence;
-        it is f32-only, matching TileLang, and f16 raises ``ValueError``.  The
-        plain string of a member name is accepted only in its exact upper-case
-        spelling.  The caller mask is forwarded unchanged.  Note this differs from TileLang,
+        select the real high-precision AVE op (``ave.hir.vdivfhp``, VFDivFHPOp),
+        whose pinned regbase lowering is TileLang's 0ULP ``vdiv_0ulp_ftz_true``
+        sequence; it is f32-only, matching TileLang, and f16 raises
+        ``ValueError``.  Only ``tla.simd.PRECISION`` members are accepted (plain
+        strings are rejected).  The caller mask is forwarded unchanged.  Note
+        this differs from TileLang,
         where ``precision=None`` follows the global fast-math flag; TLA has no
         such flag and always emits the hardware instruction.
     :return: vector register, same type as ``src0``
@@ -2085,12 +2081,10 @@ def vexp(src, mask=None, mode=MODE.ZEROING, precision=None, _semantic=None) -> v
         MERGING is not CANN's native dst-preserving predicate and does not keep
         the old dst/``src0`` lanes (see :class:`MODE`)
     :param precision: ``None`` / ``PRECISION.FTZ_TRUE`` keep the hardware SFU
-        instruction.  TileLang's ``ftz_false`` tier
-        (``vexp_1ulp_ftz_false``)
-        subnormal-preserving wrapper is ``exp(x/2)**2`` with a boundary select;
-        TLA has the constituent ops but no committed lowering for that
-        sequence, so this raises ``NotImplementedError`` instead of silently
-        emitting the FTZ instruction.
+        instruction; any other member is rejected.  TileLang's FTZ-false tier
+        (``vexp_1ulp_ftz_false``, ``exp(x/2)**2`` with a boundary select) has no
+        committed AVE lowering, so it is not exposed as a ``PRECISION`` member
+        rather than being accepted and rejected later.
     Inactive lanes are ``+0`` for both modes: ZEROING relies on the masked AVE
     op, MERGING explicitly selects a ``+0`` merge source in the C++ builder.
     Supported element types: f16/f32 (VFExpOp has no other lowering).
@@ -3107,10 +3101,10 @@ def vsqrt(src, mask=None, mode=MODE.ZEROING, precision=None, _semantic=None) -> 
         preserve previous destination lanes.
     :type mode: tla.simd.MODE
     :param precision: ``None`` or ``PRECISION.FTZ_TRUE`` keeps the hardware SFU
-        instruction.  Other precision tiers have no committed AVE lowering
-        and are rejected.  A plain string is accepted only in its exact
-        upper-case spelling.
-    :type precision: tla.simd.PRECISION or str or None
+        instruction.  Other precision tiers have no committed AVE lowering and
+        are rejected.  Only ``tla.simd.PRECISION`` members are accepted (plain
+        strings are rejected).
+    :type precision: tla.simd.PRECISION or None
     :return: Vector with the same dtype and lane count as ``src``.
     :rtype: tla.vector
     """

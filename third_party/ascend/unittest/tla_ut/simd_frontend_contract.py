@@ -922,39 +922,39 @@ def test_vcvt_rejects_merging():
 
 
 def test_precision_tiers():
-    # hardware tiers are accepted and change nothing
-    for precision in (None, "FTZ_TRUE", tl.constexpr("FTZ_TRUE"), simd.PRECISION.FTZ_TRUE):
+    # hardware tiers are accepted (member, or a constexpr wrapping one) and change nothing
+    for precision in (None, simd.PRECISION.FTZ_TRUE, tl.constexpr(simd.PRECISION.FTZ_TRUE)):
         for op, args in ((simd.vdiv, (_vec(64, tl.float32), _vec(64, tl.float32))),
                          (simd.vexp, (_vec(64, tl.float32), )), (simd.vsqrt, (_vec(64, tl.float32), ))):
             sem = _Semantic()
             op(*args, precision=precision, _semantic=sem)
             assert "divfhp" not in str(sem.builder.calls[-1])
-    # precision is matched case-sensitively: lower-case spellings are rejected
-    for op, args in ((simd.vdiv, (_vec(64, tl.float32), _vec(64, tl.float32))), (simd.vexp, (_vec(64, tl.float32), ))):
-        with pytest.raises(ValueError, match="invalid precision"):
-            op(*args, precision="ftz_true", _semantic=_Semantic())
-    with pytest.raises(ValueError, match="invalid precision"):
-        simd.vsqrt(_vec(64, tl.float32), precision="ftz_true", _semantic=_Semantic())
-    # the undocumented TileLang-free 'intrinsic' alias is not exposed
-    with pytest.raises(ValueError, match="invalid precision"):
-        simd.vdiv(_vec(64, tl.float32), _vec(64, tl.float32), precision="intrinsic", _semantic=_Semantic())
-    with pytest.raises(ValueError, match="invalid precision"):
-        simd.vexp(_vec(64, tl.float32), precision="intrinsic", _semantic=_Semantic())
-    with pytest.raises(ValueError, match="invalid precision"):
-        simd.vsqrt(_vec(64, tl.float32), precision="intrinsic", _semantic=_Semantic())
-    # vexp's subnormal-preserving algorithm has no committed AVE lowering:
-    # explicit NotImplementedError, never a silent FTZ fallback.
-    for precision in ("FTZ_FALSE", "VEXP_1ULP_FTZ_FALSE"):
-        with pytest.raises(NotImplementedError, match="vexp_1ulp_ftz_false"):
-            simd.vexp(_vec(64, tl.float32), precision=precision, _semantic=_Semantic())
-    with pytest.raises(ValueError, match="invalid precision"):
-        simd.vdiv(_vec(64, tl.float32), _vec(64, tl.float32), precision="0ulp", _semantic=_Semantic())
+    # precision takes PRECISION members only: strings are rejected outright,
+    # so a caller cannot depend on a spelling the enum may rename.
+    for value in ("FTZ_TRUE", "ftz_true", "intrinsic", "0ulp"):
+        with pytest.raises(ValueError, match="precision must be a tla.simd.PRECISION member"):
+            simd.vdiv(_vec(64, tl.float32), _vec(64, tl.float32), precision=value, _semantic=_Semantic())
+        with pytest.raises(ValueError, match="precision must be a tla.simd.PRECISION member"):
+            simd.vexp(_vec(64, tl.float32), precision=value, _semantic=_Semantic())
+        with pytest.raises(ValueError, match="precision must be a tla.simd.PRECISION member"):
+            simd.vsqrt(_vec(64, tl.float32), precision=value, _semantic=_Semantic())
+    # non-PRECISION objects are rejected the same way
+    for value in (simd.MODE.ZEROING, 1, True):
+        with pytest.raises(ValueError, match="precision must be a tla.simd.PRECISION member"):
+            simd.vdiv(_vec(64, tl.float32), _vec(64, tl.float32), precision=value, _semantic=_Semantic())
+    # vexp's FTZ-false tier has no AVE lowering, so it is not a PRECISION member
+    # and any other member is rejected for that op.
+    assert {m.name for m in simd.PRECISION} == {"FTZ_TRUE", "EXACT", "VDIV_0ULP_FTZ_TRUE"}
+    with pytest.raises(ValueError, match="vexp: unsupported precision"):
+        simd.vexp(_vec(64, tl.float32), precision=simd.PRECISION.EXACT, _semantic=_Semantic())
+    with pytest.raises(ValueError, match="vsqrt: unsupported precision"):
+        simd.vsqrt(_vec(64, tl.float32), precision=simd.PRECISION.EXACT, _semantic=_Semantic())
 
 
 def test_vdiv_exact_uses_vdivfhp_and_forwards_mask():
-    """f32 exact aliases map onto the real VFDivFHPOp, never VFDivOp."""
+    """f32 exact tiers map onto the real VFDivFHPOp, never VFDivOp."""
     mask = _mask(64)
-    for precision in ("EXACT", "VDIV_0ULP_FTZ_TRUE", simd.PRECISION.EXACT, simd.PRECISION.VDIV_0ULP_FTZ_TRUE):
+    for precision in (simd.PRECISION.EXACT, simd.PRECISION.VDIV_0ULP_FTZ_TRUE, tl.constexpr(simd.PRECISION.EXACT)):
         sem = _Semantic()
         simd.vdiv(_vec(64, tl.float32), _vec(64, tl.float32), mask=mask, precision=precision, _semantic=sem)
         name, call = _last(sem)
@@ -965,16 +965,17 @@ def test_vdiv_exact_uses_vdivfhp_and_forwards_mask():
     # MERGING on the precise path still reaches the builder while the dtype
     # restriction is unchanged.
     sem = _Semantic()
-    simd.vdiv(_vec(64, tl.float32), _vec(64, tl.float32), mask=mask, precision="EXACT", mode=simd.MODE.MERGING,
-              _semantic=sem)
+    simd.vdiv(_vec(64, tl.float32), _vec(64, tl.float32), mask=mask, precision=simd.PRECISION.EXACT,
+              mode=simd.MODE.MERGING, _semantic=sem)
     assert _last(sem)[1][0] == "divfhp"
     assert _last(sem)[1][4] == "merging"
     # exact is f32-only, matching TileLang's fp32-only precise wrappers
     for dtype in (tl.float16, tl.int32, tl.uint32):
         with pytest.raises(ValueError, match="requires float32"):
-            simd.vdiv(_vec(64, dtype), _vec(64, dtype), precision="EXACT", _semantic=_Semantic())
-    # ftz_false is not a vdiv tier
-    with pytest.raises(ValueError, match="invalid precision"):
+            simd.vdiv(_vec(64, dtype), _vec(64, dtype), precision=simd.PRECISION.EXACT, _semantic=_Semantic())
+    # a tier that vdiv does not accept is still rejected (vdiv accepts all three
+    # members, so this exercises the generic path with a foreign value)
+    with pytest.raises(ValueError, match="precision must be a tla.simd.PRECISION member"):
         simd.vdiv(_vec(64, tl.float32), _vec(64, tl.float32), precision="FTZ_FALSE", _semantic=_Semantic())
 
 

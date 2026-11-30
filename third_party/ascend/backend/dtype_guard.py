@@ -242,9 +242,6 @@ def _supported_tokens(rule, bucket):
     (``supported`` without ``unsupported``, see ``_whitelist_tokens``) it IS
     the restriction; for blacklist rules (currently ``dot_scaled``) it
     advertises dtypes intentionally narrower than the blacklist complement.
-
-    With no explicit rule for an architecture, only HiFloat8 requires
-    explicit support.
     """
     explicit = rule.get("supported")
     if isinstance(explicit, dict) and bucket in explicit:

@@ -1247,9 +1247,9 @@ def _capture_multibuffer_command(compiler, monkeypatch, is_a5, requested, derive
     monkeypatch.setattr(compiler, "_get_npucompiler_path", lambda: ("/fake/compiler", {}))
     monkeypatch.setattr(
         compiler, "NPUUtils",
-        lambda: SimpleNamespace(get_device_limit=lambda: (False, None, None),
-                                has_device_limit=lambda: False, get_arch=lambda: options.target_arch,
-                                get_aicore_num=lambda: 28, get_aivector_core_num=lambda: 56))
+        lambda: SimpleNamespace(get_device_limit=lambda:
+                                (False, None, None), has_device_limit=lambda: False, get_arch=lambda: options.
+                                target_arch, get_aicore_num=lambda: 28, get_aivector_core_num=lambda: 56))
     monkeypatch.delenv("TRITON_ENABLE_LIBDEVICE", raising=False)
 
     class CommandCaptured(BaseException):

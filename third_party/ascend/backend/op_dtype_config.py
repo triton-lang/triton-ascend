@@ -43,11 +43,7 @@
 #       # the transcribed per-operator support table from
 #       # docs/zh/python-api/_ascend_constraints.py (complement of that
 #       # table's x marks over ALL_SCALAR_DTYPES, in universe order). It
-#       # drives the error message; interception itself always uses the
-#       # uniform "unsupported" blacklist. The "dot" rule is the only
-#       # exception that keeps its own non-uniform blacklist (parameter
-#       # level int8 constraint).
-#       # HiFloat8 requires an explicit "hif8" entry in "supported".
+#       # drives the error message and opts in dtypes requiring explicit support.
 #       "unsupported": {"a2a3": [...], "a5": [...]},   # blacklist mode
 #       "supported":   {"a2a3": [...], "a5": [...]},   # whitelist mode
 #   }
@@ -62,6 +58,9 @@
 
 FP8E4_DTYPES = ["fp8e4nv", "fp8e4b8", "fp8e4b15"]
 FP8E5_DTYPES = ["fp8e5", "fp8e5b16"]
+
+# Dtypes that must appear in the operator's supported list for the target.
+EXPLICIT_SUPPORT_DTYPES = frozenset({"hif8"})
 
 # The scalar-dtype columns of the documented ``dtype_support`` tables, in
 # table order. Each rule's "unsupported" list is a subset of this universe; the
@@ -500,9 +499,8 @@ OP_DTYPE_RULES = {
         "names": ["triton.language.dot"],
         "tensor_args": [0, 1],
         "unsupported": {
-            "a2a3": ["fp64", "fp8e4m3", "fp8e5m2", "hif8"],
+            "a2a3": ["fp64", "fp8e4m3", "fp8e5m2"],
             "a5": ["fp64"],
-            "a6": ["hif8"],
         },
         "supported": {
             "a2a3": ["int4", "int8", "fp16", "fp32", "bf16"],

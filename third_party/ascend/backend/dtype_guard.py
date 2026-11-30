@@ -32,6 +32,7 @@ from .op_dtype_config import (
     OP_DTYPE_RULES,
     RULES_BY_NAME,
     ALL_SCALAR_DTYPES,
+    EXPLICIT_SUPPORT_DTYPES,
     FP8E4_DTYPES,
     FP8E5_DTYPES,
 )
@@ -198,16 +199,17 @@ def _extract_scalar_name(value, read_pointer=False):
 
 
 def _unsupported_tokens(rule, bucket):
-    """Return the unsupported-dtype blacklist for a bucket, or ``None``.
-
-    ``None`` means "no dtype restriction on that architecture" (a missing
-    bucket, see the rule schema in op_dtype_config.py); it must NOT fall back
-    to the other bucket's list. An empty list means nothing is rejected.
-    """
+    """Return the effective blacklist, or ``None`` outside blacklist mode."""
     unsupported = rule.get("unsupported")
-    if not isinstance(unsupported, dict) or bucket not in unsupported:
+    blocked = unsupported.get(bucket) if isinstance(unsupported, dict) else None
+    supported = rule.get("supported", {}).get(bucket)
+    if blocked is None and supported is not None:
+        # The whitelist already enforces explicit support.
         return None
-    return unsupported[bucket]
+    missing = EXPLICIT_SUPPORT_DTYPES.difference(supported or (), blocked or ())
+    if missing:
+        return [*(blocked or ()), *sorted(missing)]
+    return blocked
 
 
 def _whitelist_tokens(rule, bucket):
@@ -218,7 +220,7 @@ def _whitelist_tokens(rule, bucket):
     listed is rejected. Used by the math operators whose frontend carries an
     ``@_check_dtype`` whitelist (``exp``/``sqrt``/...). Rules that combine
     ``unsupported`` with ``supported`` (``dot_scaled``) stay in blacklist
-    mode; their ``supported`` only narrows the error message.
+    mode. Their ``supported`` list also opts in dtypes in EXPLICIT_SUPPORT_DTYPES.
     """
     unsupported = rule.get("unsupported")
     if isinstance(unsupported, dict) and bucket in unsupported:
@@ -241,9 +243,6 @@ def _supported_tokens(rule, bucket):
     (``supported`` without ``unsupported``, see ``_whitelist_tokens``) it IS
     the restriction; for blacklist rules (currently ``dot_scaled``) it
     advertises dtypes intentionally narrower than the blacklist complement.
-
-    A missing bucket means "no dtype restriction on that architecture", so
-    every dtype is accepted there.
     """
     explicit = rule.get("supported")
     if isinstance(explicit, dict) and bucket in explicit:

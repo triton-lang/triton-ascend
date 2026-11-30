@@ -500,8 +500,9 @@ OP_DTYPE_RULES = {
         "names": ["triton.language.dot"],
         "tensor_args": [0, 1],
         "unsupported": {
-            "a2a3": ["fp64", "fp8e4m3", "fp8e5m2"],
+            "a2a3": ["fp64", "fp8e4m3", "fp8e5m2", "hif8"],
             "a5": ["fp64"],
+            "a6": ["hif8"],
         },
         "supported": {
             "a2a3": ["int4", "int8", "fp16", "fp32", "bf16"],

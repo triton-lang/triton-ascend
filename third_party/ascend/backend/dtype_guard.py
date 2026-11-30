@@ -200,15 +200,14 @@ def _extract_scalar_name(value, read_pointer=False):
 def _unsupported_tokens(rule, bucket):
     """Return the unsupported-dtype blacklist for a bucket, or ``None``.
 
-    HiFloat8 requires an explicit supported entry. An architecture with
-    only a whitelist keeps using that whitelist.
+    ``None`` means "no dtype restriction on that architecture" (a missing
+    bucket, see the rule schema in op_dtype_config.py); it must NOT fall back
+    to the other bucket's list. An empty list means nothing is rejected.
     """
     unsupported = rule.get("unsupported")
-    supported = rule.get("supported", {}).get(bucket)
     if not isinstance(unsupported, dict) or bucket not in unsupported:
-        return ["hif8"] if supported is None else None
-    blocked = unsupported[bucket]
-    return blocked if supported is not None and "hif8" in supported else [*blocked, "hif8"]
+        return None
+    return unsupported[bucket]
 
 
 def _whitelist_tokens(rule, bucket):
@@ -242,6 +241,9 @@ def _supported_tokens(rule, bucket):
     (``supported`` without ``unsupported``, see ``_whitelist_tokens``) it IS
     the restriction; for blacklist rules (currently ``dot_scaled``) it
     advertises dtypes intentionally narrower than the blacklist complement.
+
+    A missing bucket means "no dtype restriction on that architecture", so
+    every dtype is accepted there.
     """
     explicit = rule.get("supported")
     if isinstance(explicit, dict) and bucket in explicit:

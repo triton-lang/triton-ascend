@@ -11,8 +11,10 @@ f32 kernel rows (64 lanes each):
 
 Two device paths that IR alone cannot settle are pinned here:
 
-* ``precision='exact'`` selects ``ave.hir.vdivfhp`` (0ULP); the result is
-  compared bit-for-bit against IEEE f32 division with the caller mask forwarded.
+* ``precision=PRECISION.EXACT`` / ``PRECISION.VDIV_0ULP_FTZ_TRUE`` select
+  ``ave.hir.vdivfhp`` (0ULP); the result is compared bit-for-bit against IEEE
+  f32 division with the caller mask forwarded.  Only ``tla.simd.PRECISION``
+  members are accepted; plain strings are rejected.
 * unsigned 16/32-bit division under a caller-supplied ZEROING mask: the AVE
   software sequence does not zero inactive lanes by itself, so the frontend
   appends ``vsel(result, 0)``.  The device check requires every inactive lane to
@@ -79,10 +81,10 @@ def vdiv_exact(X, Y, O, N: tl.constexpr, ACTIVE: tl.constexpr, MASKPAT: tl.const
         idx = tla.simd.vci(0)
         prefix = tla.simd.pset(2048 // N, MASKPAT)
         none = tla.simd.vcmp(idx, idx, op=tla.simd.CMP.NE)
-        tla.simd.vsts(ob[0, 0], tla.simd.vdiv(a, b, precision="exact"))
-        tla.simd.vsts(ob[1, 0], tla.simd.vdiv(a, b, mask=prefix, precision="exact"))
-        tla.simd.vsts(ob[2, 0], tla.simd.vdiv(a, b, mask=none, precision="exact"))
-        tla.simd.vsts(ob[3, 0], tla.simd.vdiv(a, b, mask=prefix, precision="vdiv_0ulp_ftz_true"))
+        tla.simd.vsts(ob[0, 0], tla.simd.vdiv(a, b, precision=tla.simd.PRECISION.EXACT))
+        tla.simd.vsts(ob[1, 0], tla.simd.vdiv(a, b, mask=prefix, precision=tla.simd.PRECISION.EXACT))
+        tla.simd.vsts(ob[2, 0], tla.simd.vdiv(a, b, mask=none, precision=tla.simd.PRECISION.EXACT))
+        tla.simd.vsts(ob[3, 0], tla.simd.vdiv(a, b, mask=prefix, precision=tla.simd.PRECISION.VDIV_0ULP_FTZ_TRUE))
     tla.store_ub_to_gm(ob, tla.view(O, (4, N)))
 
 

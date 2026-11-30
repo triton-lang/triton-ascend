@@ -892,7 +892,7 @@ Value MemOpTransformer::createNewMask(Value oldMask, const Location loc,
 
   maskState.stateInfo = newMaskInfo;
 
-  if (ptrState.isPermuted && !applyPermuteOnMask()) {
+  if (ptrState.isPermuted && !canApplyPermuteOnMask()) {
     LLVM_DEBUG({
       llvm::dbgs() << "----------------------------------------------\n";
       llvm::dbgs() << "MaskAnalysis: failed to apply permute on mask.\n";
@@ -918,10 +918,32 @@ Value MemOpTransformer::createNewMask(Value oldMask, const Location loc,
   return newMask;
 }
 
+static Value remapSplatOther(Value other, RankedTensorType targetType,
+                             Location loc, PatternRewriter &rewriter) {
+  if (auto splat = other.getDefiningOp<triton::SplatOp>())
+    return rewriter.create<triton::SplatOp>(loc, targetType, splat.getSrc());
+  if (auto constant = other.getDefiningOp<arith::ConstantOp>()) {
+    auto value = dyn_cast<DenseElementsAttr>(constant.getValue());
+    if (value && value.isSplat()) {
+      return rewriter.create<arith::ConstantOp>(loc,
+                                                value.resizeSplat(targetType));
+    }
+  }
+  return nullptr;
+}
+
 Value MemOpTransformer::createNewOther(Value oldOther, const Location loc,
                                        PatternRewriter &rewriter) {
   if (!oldOther || !maskState.newMask)
     return nullptr;
+
+  if (ptrState.isPermuted) {
+    auto maskType = dyn_cast<RankedTensorType>(maskState.newMask.getType());
+    if (!maskType || !canApplyPermuteOnOther(oldOther))
+      return nullptr;
+    auto targetType = maskType.clone(getElementTypeOrSelf(oldOther.getType()));
+    return remapSplatOther(oldOther, targetType, loc, rewriter);
+  }
 
   auto ptrType = dyn_cast<triton::PointerType>(ptrState.source.getType());
   if (!ptrType) {
@@ -998,7 +1020,7 @@ MemOpTransformer::getBoundaryCheck(ArrayRef<int32_t> oldBoundaryCheck) const {
   return newBoundaryCheck;
 }
 
-bool MemOpTransformer::applyPermuteOnMask() {
+bool MemOpTransformer::canApplyPermuteOnMask() {
   if (!ptrState.isPermuted || maskState.isEmpty()) {
     return true;
   }
@@ -1017,6 +1039,19 @@ bool MemOpTransformer::applyPermuteOnMask() {
   }
   maskState.stateInfo = newMaskInfo;
   return true;
+}
+
+bool MemOpTransformer::canApplyPermuteOnOther(Value other) {
+  if (!ptrState.isPermuted) {
+    return true;
+  }
+  if (other.getDefiningOp<triton::SplatOp>())
+    return true;
+  if (auto constant = other.getDefiningOp<arith::ConstantOp>()) {
+    auto value = dyn_cast<DenseElementsAttr>(constant.getValue());
+    return value && value.isSplat();
+  }
+  return false;
 }
 
 hivm::CreateSyncBlockLockOp createSyncBlockLockVar(OpBuilder &builder,

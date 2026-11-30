@@ -83,7 +83,7 @@ Speaker: Sayce Falk (Google), Cicie Wang (Meta), Jason Knight (Nvidia), Keren Zh
 Speaker: Adnan Aziz (Meta)
 
 * Phil, Elena Mithra & Adnan Aziz pulled together last year's Triton Developers' Summit.
-* Mlir tutorials, keynotes, closed-end backends, OSS projects, Intel Triton efforts.
+* MLIR tutorials, keynotes, closed-end backends, OSS projects, Intel Triton efforts.
 * Heterogeneous hardware.
 * Over 500 people attended!
 * Microsoft running it in 2025.

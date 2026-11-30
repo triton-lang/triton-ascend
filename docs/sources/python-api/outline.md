@@ -143,11 +143,11 @@
 
 - umulhi: 不支持负数输入
 
-- mod: int64仅支持处理 -2^24 ~ 2^24范围内的数值
+- mod: int64仅支持处理-2^24 ~ 2^24范围内的数值
 
 - rand类op: 所支持的数据类型仅针对算子的输出。
 
-- tensor_descriptor类op: 当前仅支持绑定使用，即 make/load/store_tensor_descriptor 需配套使用
+- tensor_descriptor类op: 当前仅支持绑定使用，即make/load/store_tensor_descriptor需配套使用
 
 - ALL: int8类型由于特殊处理，会占用更大的片上空间，编译时容易造成UB overflow报错，通常调整tiling即可解决
 - ALL: Triton kernel中同时存在所有tensor总和不能超过96KB，若关闭double buffer，则不能超过192KB

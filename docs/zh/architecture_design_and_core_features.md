@@ -2,7 +2,7 @@
 
 本文档介绍Triton Ascend的架构设计与核心特性，涵盖逻辑架构、代码结构与目录划分，以及Triton core语言扩展、编译选项、SIMD/SIMT编译器与Ascend亲和算子等内容，适用于需要了解Triton Ascend整体设计与实现原理的开发者。
 
-## 1逻辑架构
+## 1 逻辑架构
 
 ![图像](./figures/architectural_diagram.png)
 **Triton Ascend架构说明**
@@ -33,9 +33,9 @@
 - **`driver`**
   提供Triton运行时与Ascend软件栈（CANN）之间的对接能力，加载由BiSheng Compiler生成的设备侧可执行内核 `kernel*.o`。
 
-## 2代码结构
+## 2 代码结构
 
-### 2.1代码结构原则
+### 2.1 代码结构原则
 
 本项目在标准Triton基础上，扩展支持华为Ascend NPU（通过CANN软件栈）。整体设计遵循以下**代码原则**：
 
@@ -52,7 +52,7 @@
 > - 确需改动社区代码（Triton core或LLVM/MLIR）时，不直接修改源文件，而是沉淀为独立 `.patch`，统一放在 `third_party/ascend/patch/`，在构建准备阶段通过 `git apply` 打入；
 > - 补丁需与明确的社区基线版本 / 提交对应（文件名体现版本号或commit）；硬件无关的通用改进优先向上游社区贡献，从源头减少本地补丁存量。
 
-### 2.2目录结构与功能说明
+### 2.2 目录结构与功能说明
 
 | 目录或文件 | 对应架构层级 | 功能说明 |
 | --- | --- | --- |
@@ -68,11 +68,11 @@
 | `third_party/ascend/AscendNPU-IR/` | compiler | Ascend NPU相关IR与BiSheng编译链适配内容，是从Triton Ascend编译流程继续下沉到硬件侧代码生成的重要组成部分。 |
 | `third_party/ascend/tutorials/` 和 `third_party/ascend/unittest/` | 示例与测试 | 提供Ascend平台上的Triton示例、迁移样例、Python单元测试和MLIR转换测试，用于验证Ascend后端能力。 |
 
-## 3模块
+## 3 模块
 
 ### 3.1 Triton core增强
 
-#### 3.1.1语言扩展
+#### 3.1.1 语言扩展
 
 为支持更灵活的张量子区域操作与单元素访问，语言层扩展了以下算子：
 
@@ -86,7 +86,7 @@
 
 ### 3.2 Triton Ascend
 
-#### 3.2.1编译选项
+#### 3.2.1 编译选项
 
 NPUOptions是控制**单个kernel编译策略**的参数，可通过 `triton.Config`、Autotune参数或kernel launch meta-parameter传入，在编译期作用于TTIR → Linalg IR → AscendNPU IR的各阶段。按用途可分为以下几类：
 
@@ -209,7 +209,7 @@ TritonToLinalg用于将TTIR转换为Linalg IR。
 | PtrToIntConverter                          | triton::PtrToIntOp to memref::ExtractAlignedPointerAsIndexOp, arith::IndexCastOp |
 | MakeTensorPtrConverter                     | triton::MakeTensorPtrOp to memref::ReinterpretCastOp         |
 
-##### 3.2.2.4其他Pass
+##### 3.2.2.4 其他Pass
 
 | Pass名称 | 功能描述 | 核心转换器 | 转换器描述 |
 |---|---|---|---|
@@ -252,7 +252,7 @@ kernel[grid](..., compile_mode="simd_simt_template")
 kernel[grid](..., compile_mode="simt_only", num_warps=32)
 ```
 
-##### 3.2.3.2三种模式的编译分流
+##### 3.2.3.2 三种模式的编译分流
 
 ```mermaid
 flowchart TD
@@ -301,7 +301,7 @@ flowchart TD
 | 非结构化访存 | 展开为标量循环 | 尽量转为SIMT间接访存（维数 ≤ 5）；失败则回退标量循环 | 不运行 |
 | TritonToLinalg | 常规Linalg IR降级 | 常规Linalg IR降级 | 不运行 |
 
-##### 3.2.3.3混合模式：只对离散访存走SIMT
+##### 3.2.3.3 混合模式：只对离散访存走SIMT
 
 混合模式**不会**把整个kernel切到SIMT，只对离散 / 非结构化访存点走SIMT，其余仍走SIMD：
 
@@ -318,7 +318,7 @@ flowchart TD
 3. **TritonToLinalg**
    - 常规Linalg IR降级。
 
-##### 3.2.3.4纯SIMT（`simt_only`）
+##### 3.2.3.4 纯SIMT（`simt_only`）
 
 `simt_only` 直接下发Triton IR交给AscendNPU IR做纯SIMT编译。
 

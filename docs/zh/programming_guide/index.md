@@ -7,7 +7,7 @@
 本指南将通用开发原则和按硬件执行单元划分的算子开发路径分开组织：
 
 - 本页介绍所有Triton Ascend算子都需要关注的通用问题，包括分核、片上内存、访存、Tiling和Autotune。
-- [Vector算子开发](./vector_operator.md) 介绍主要由Vector Core执行的逐元素、归约、Gather/Scatter 等算子。
+- [Vector算子开发](./vector_operator.md) 介绍主要由Vector Core执行的逐元素、归约、Gather/Scatter等算子。
 - [Cube算子开发](./cube_operator.md) 介绍以 `tl.dot`、矩阵乘、批量矩阵乘为核心的算子。
 - [CV融合算子开发](./cv_fusion_operator.md) 介绍同一个算子中同时存在Cube计算和Vector后处理、归约、Softmax或跨核协同的场景。
 

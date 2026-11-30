@@ -106,7 +106,7 @@ python -m triton.tools.link matmul_fp16.*.h -o kernel --backend npu
 
 下面的`main.c`是完整的调用示例（C++调用见4.2末尾）：生成fp16输入、启动AOT kernel，并把输入与结果导出为`A.bin`/`B.bin`/`C.bin`。`main.c`和`torch.matmul`的精度比对由4.3的Python脚本完成。
 
-#### 4.1编写main.c
+#### 4.1 编写main.c
 
 ```c
 // main.c
@@ -195,7 +195,7 @@ int main(void) {
 }
 ```
 
-#### 4.2生成编译/链接参数并构建
+#### 4.2 生成编译/链接参数并构建
 
 C程序需要CANN、torch_npu与Python头文件/库的路径。为避免硬编码，下面这段脚本在构建环境中查询后端构建`npu_utils`时使用的同一套参数，并写成`aot_flags.sh`导入这些参数（只需要在构建环境执行一次，运行环境不需要执行该脚本）：
 
@@ -264,7 +264,7 @@ gcc main.c matmul_fp16.*.c kernel.c -I. $INC $LINK $PYLIB -Wl,-rpath,'$ORIGIN' -
 
 两种方式得到的调用签名、运行方式与运行结果都与上面的C程序一致。
 
-#### 4.3精度对比脚本
+#### 4.3 精度对比脚本
 
 `main.c`导出三个按行主序连续存放的二进制文件：`A.bin`（M×K，fp16）、`B.bin`（K×N，fp16）、`C.bin`（M×N，fp32）。下面的脚本读取这三个文件，用`torch.matmul`以float32累加计算作为参考结果，与kernel输出的全部M×N个元素逐一比较（不是抽样）：
 
@@ -302,7 +302,7 @@ sys.exit(0 if mismatches == 0 else 1)
 
 脚本需要Python与Torch，在具备该环境的位置执行（通常是构建环境；独立运行环境可以把三个`.bin`文件拷回构建环境再比对）。
 
-#### 4.4运行并比对精度
+#### 4.4 运行并比对精度
 
 ```bash
 # Load CANN environment variables (replace with the actual installation path)
@@ -330,7 +330,7 @@ max_abs_err=0.000000e+00 at out[0,0]  max_rel_err=0.000000e+00  mismatches(>0.00
 matmul_fp16 M=32 N=32 K=32: PASS
 ```
 
-#### 4.5部署到运行环境
+#### 4.5 部署到运行环境
 
 运行环境只需要可执行文件与运行时文件，不需要Python解释器、gcc或生成的C源码：
 
@@ -352,7 +352,7 @@ python -c "from triton.backends.ascend.driver import NPUUtils; print(NPUUtils().
 
 如果把多个kernel打包成共享库，部署时还需把`libkernel.so`与可执行文件放在同一目录。
 
-#### 4.6多个kernel打包到同一个库
+#### 4.6 多个kernel打包到同一个库
 
 一个`kernel.py`里可以有多个`@triton.jit` kernel。把它们编进同一个库（或同一个可执行文件）时，对每个kernel各执行一次compile即可（例如用一个for循环依次编译），关键是`--out-name`（以及`-o`）要按kernel取不同的值。例如在matmul之外再增加一个relu kernel（示例取n=1024）：
 

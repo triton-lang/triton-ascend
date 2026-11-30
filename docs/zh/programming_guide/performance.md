@@ -135,7 +135,7 @@
   - **案例**：FA v8 fwd/bwd — 3D Grid `(blocks_m, q_head, batch)` → 1D Grid `(AICORE_NUM,)` + interleaved循环
   - **案例**：RoPE — 3D Grid `(seq_blocks, bs, head)` → 1D Grid `(bs,)` + 核内遍历 seq\_len 和head
 - 3.2自适应分核：按任务量缩减核数
-  - **问题**：当任务总量小于总核数时（如 batch\_size=4而 num\_vectorcore=80），部分核心分不到任务，产生空转——`range(pid, total_tasks, num_cores)` 中 `pid >= total_tasks` 的核心循环体为空，属于无效启动、造成资源空转。
+  - **问题**：当任务总量小于总核数时（如batch\_size=4而num\_vectorcore=80），部分核心分不到任务，产生空转——`range(pid, total_tasks, num_cores)` 中 `pid >= total_tasks` 的核心循环体为空，属于无效启动、造成资源空转。
   - **方案**：根据实际任务量动态缩减Grid核心数，确保每个核心至少分到一个完整任务块，避免无效核心参与调度
 
   ```python
@@ -432,7 +432,7 @@
 >
 > **（2）候选值约束。** NPU的BLOCK候选值受UB容量硬约束——大BLOCK提升Cube利用率和数据复用，但超出UB容量则编译失败（`ub overflow`）。经验公式：`最大Tiling元素数 ≈ UB_SIZE / (dtype_bytes × buffer数量)`，如FP16（2B）3 buffers时 248KB/(2×3) ≈ 40960元素。此外，NPU的BLOCK值应满足32B对齐（FP16须为16的倍数），使用2的幂次值（32/64/128/256/512/1024/2048）天然满足对齐要求。非2的幂的值（如100、86）也可使用，但需确保对齐。
 >
-> **（3）key参数化与缓存。** `key` 参数指定调优触发维度——当key值变化时重新调优，相同值复用缓存。NPU上需要特别注意：不同dtype（fp16 vs bf16）的UB占用不同（bf16和fp16都是2B，但中间计算可能不同），应将dtype加入key；不同算子属性（如FA的 QK\_DIM/V\_DIM/MASK\_FN/SPARSE\_OPT）影响最优Tiling，也应加入key。Autotune的首次运行会尝试所有候选Config，配置数过多会显著增加首次运行时间——建议总配置数控制在20个以内，使用 `prune_configs_by` 提前剪枝不可行配置。
+> **（3）Key参数化与缓存。** `key` 参数指定调优触发维度——当key值变化时重新调优，相同值复用缓存。NPU上需要特别注意：不同dtype（fp16 vs bf16）的UB占用不同（bf16和fp16都是2B，但中间计算可能不同），应将dtype加入key；不同算子属性（如FA的 QK\_DIM/V\_DIM/MASK\_FN/SPARSE\_OPT）影响最优Tiling，也应加入key。Autotune的首次运行会尝试所有候选Config，配置数过多会显著增加首次运行时间——建议总配置数控制在20个以内，使用 `prune_configs_by` 提前剪枝不可行配置。
 
 - 5.1 BLOCK尺寸搜索：从小BLOCK起步逐步增大
   - **问题**：固定小BLOCK导致Cube利用率低和数据复用差，但盲目增大可能溢出UB。开发者难以人工判断特定shape下的最优BLOCK值
@@ -494,7 +494,7 @@
 
   - **案例**：SwiGLU — 从单config扩展到BM×BN×BK三维搜索
 - 5.3 Key参数化：按形状/dtype 缓存最优config
-  - **问题**：不同输入形状/属性的最优config不同，无key参数化时跨形状重复调优（每次shape变化都重新搜索全部Config）。更隐蔽的问题：不同dtype（fp16 vs bf16）的UB占用和计算路径不同，但若dtype不在key中，fp16选出的config可能对bf16不是最优
+  - **问题**：不同输入形状/属性的最优config不同，无Key参数化时跨形状重复调优（每次shape变化都重新搜索全部Config）。更隐蔽的问题：不同dtype（fp16 vs bf16）的UB占用和计算路径不同，但若dtype不在Key中，fp16选出的config可能对bf16不是最优
   - **方案**：按输入形状/属性缓存最优config；将dtype也加入key（通过 `X_ptr.dtype` 引用指针的dtype）
 
   ```python
@@ -896,7 +896,7 @@
 
   - **案例**：RMSNorm — 持久化kernel + weight/col\_offsets 循环外加载
 - 7.2循环手动展开：双路并行增加流水线深度
-  - **问题**：单路循环的流水线深度有限——每轮只有一个load和一个compute，load/compute 重叠不充分（MTE2搬入一块后Vector计算一块，MTE2空闲等待Vector完成）
+  - **问题**：单路循环的流水线深度有限——每轮只有一个load和一个compute，load/compute重叠不充分（MTE2搬入一块后Vector计算一块，MTE2空闲等待Vector完成）
   - **方案**：每轮处理2个（或更多）数据块，双路 load/compute/store——路0的compute与路1的load重叠，MTE2和Vector都满载
 
   ```python

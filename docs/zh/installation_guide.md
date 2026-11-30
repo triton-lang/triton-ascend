@@ -126,7 +126,7 @@ pip install -e . --extra-index-url=https://repo.huaweicloud.com/repository/pypi/
 
 4. **（可选）Triton-distributed-ascend**：若使用[Triton-distributed-ascend](https://gitcode.com/Ascend/Triton-distributed-ascend)的功能，需源码编译shmem v1.7.0组件。
 
-4.1获取源码：
+4.1 获取源码：
 
   ```bash
     git clone https://gitcode.com/cann/shmem.git
@@ -134,7 +134,7 @@ pip install -e . --extra-index-url=https://repo.huaweicloud.com/repository/pypi/
     git checkout v1.7.0
   ```
 
-4.2源码编译：
+4.2 源码编译：
 
 请参考[shmem项目](https://gitcode.com/cann/shmem) README.md中“安装”->“方式三：源码编译”章节。
 

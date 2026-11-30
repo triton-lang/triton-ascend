@@ -414,6 +414,7 @@ def _make_opt(
         superblock_factor=superblock_factor,
         compile_on_910_95=compile_on_910_95,
         enable_partition_and_bind_sub_block="off",
+        auto_simt_scope_mode="off",
     )
 
 
@@ -539,6 +540,10 @@ def _run_linalg_to_npubin(compiler, monkeypatch, function_name, has_blacklist_op
 
         def get_device_limit(self):
             return False, None, None
+
+        @staticmethod
+        def has_device_limit():
+            return False
 
         def get_arch(self):
             return "Ascend910B"
@@ -1088,6 +1093,8 @@ def test_ttir_to_linalg_merge_concat_load_buffer_is_a5_only(
         compile_mode="simd",
         target_arch=arch or "Ascend910B1",
         enable_tla_mode=False,
+        auto_simt_scope_mode="off",
+        enable_auto_blockify=None,
     )
 
     assert compiler_module.ttir_to_linalg(_FakeModule(events), metadata, options) == "module {}"
@@ -1160,6 +1167,8 @@ def test_ttir_to_linalg_dynamic_cv_pipeline_is_a5_only(
         compile_mode="simd",
         target_arch=arch,
         enable_tla_mode=False,
+        auto_simt_scope_mode="off",
+        enable_auto_blockify=None,
     )
 
     assert compiler_module.ttir_to_linalg(_FakeModule(events), metadata, options) == "module {}"
@@ -1238,7 +1247,8 @@ def _capture_multibuffer_command(compiler, monkeypatch, is_a5, requested, derive
     monkeypatch.setattr(compiler, "_get_npucompiler_path", lambda: ("/fake/compiler", {}))
     monkeypatch.setattr(
         compiler, "NPUUtils",
-        lambda: SimpleNamespace(get_device_limit=lambda: (False, None, None), get_arch=lambda: options.target_arch,
+        lambda: SimpleNamespace(get_device_limit=lambda: (False, None, None),
+                                has_device_limit=lambda: False, get_arch=lambda: options.target_arch,
                                 get_aicore_num=lambda: 28, get_aivector_core_num=lambda: 56))
     monkeypatch.delenv("TRITON_ENABLE_LIBDEVICE", raising=False)
 

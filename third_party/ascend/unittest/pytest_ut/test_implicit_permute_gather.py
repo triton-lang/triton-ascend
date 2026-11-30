@@ -37,6 +37,27 @@ def row_gather_load_kernel(in_ptr0, in_ptr1, out_ptr0, N, M, BLOCK_N: tl.constex
     tl.store(out_ptr0 + (row * M + col), val, mask=mask)
 
 
+@triton.jit
+def implicit_permute_offset_gather_kernel(
+    indices_outer,
+    indices_inner,
+    data,
+    output,
+    D: tl.constexpr,
+    N: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    # Keep a leading singleton axis: dynamic-offset rewriting represents this
+    # gather load as [1, BLOCK_D, BLOCK_N] on the SIMD path.
+    d = tl.arange(0, BLOCK_D)[None, :, None]
+    n = tl.arange(0, BLOCK_N)[None, None, :]
+    outer = tl.load(indices_outer + n)
+    inner = tl.load(indices_inner + n)
+    value = tl.load(data + outer * D + inner + d)
+    tl.store(output + d * N + n, value)
+
+
 @pytest.mark.parametrize("N,M", [
     (128, 64),
     (100, 50),
@@ -62,6 +83,35 @@ def test_implicit_permute_gather(variant, N, M):
     grid = (triton.cdiv(N, block_n), )
     kernel[grid](indices.npu(), data.npu(), output, N, M, BLOCK_N=block_n, BLOCK_M=block_m, compile_mode="simd")
     test_common.validate_cmp("float32", output, expected)
+
+
+@pytest.mark.parametrize(
+    "index_dtype",
+    [torch.int16, torch.int32, torch.int64],
+    ids=["int16_offsets", "int32_offsets", "int64_offsets"],
+)
+def test_implicit_permute_gather_offset_dtypes(index_dtype):
+    rows, D, BD, N, BN = 32, 64, 32, 16, 16
+    indices_outer = torch.arange(1, N + 1, dtype=torch.int32).to(index_dtype)
+    indices_inner = torch.arange(N, dtype=torch.int32).to(index_dtype)
+    data = test_common.generate_tensor((rows * D, ), "float32")
+
+    expected_offsets = (indices_outer.long()[None, :] * D + indices_inner.long()[None, :] + torch.arange(BD)[:, None])
+    expected = data[expected_offsets]
+    output = torch.empty((BD, N), dtype=torch.float32, device="npu")
+
+    implicit_permute_offset_gather_kernel[(1, )](
+        indices_outer.npu(),
+        indices_inner.npu(),
+        data.npu(),
+        output,
+        D,
+        N,
+        BLOCK_D=BD,
+        BLOCK_N=BN,
+        compile_mode="simd",
+    )
+    torch.testing.assert_close(output.cpu(), expected, atol=0, rtol=0)
 
 
 @triton.jit

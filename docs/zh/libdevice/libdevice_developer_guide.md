@@ -2313,7 +2313,7 @@ triton.language.extra.cann.libdevice.log1p(x, _builder=None)
 
 - x: `float32`
 
-返回值：`tl.tensor`, 返回log(1 + x) 的计算结果。
+返回值：`tl.tensor`, 返回log(1 + x)的计算结果。
 
 返回类型：`float32`
 
@@ -3263,7 +3263,7 @@ triton.language.extra.cann.libdevice.sinpi(x, _builder=None)
 
 - x: `float32`
 
-返回值：`tl.tensor`, 返回sin(π × x) 的值。
+返回值：`tl.tensor`, 返回sin(π × x)的值。
 
 返回类型：`float32`
 

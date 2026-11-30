@@ -180,7 +180,7 @@ docker run -u 0 -dit --shm-size=512g --name=triton-ascend_container \
 quay.io/ascend/triton:3.6.0-cann9.2.0-torch_npu2.10.0.post7-910b-ubuntu24.04-py3.11 \
 /bin/bash
 
-# The image has installed the basic components(such as CANN, TorchNPU, and Triton-Ascend) required by the operators
+# The image has installed the basic components(such as CANN, TorchNPU, and Triton Ascend) required by the operators
 # and can directly run the sample.
 docker exec -u root -it triton-ascend_container /bin/bash
 ```

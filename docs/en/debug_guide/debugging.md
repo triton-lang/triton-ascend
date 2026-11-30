@@ -37,7 +37,7 @@ Understanding the complete compilation chain is the basis for effective debuggin
 | **MLIR compilation and code generation**| `ttadapter.mlir` | `.o` (executable object file)| BiSheng compiler (`bishengir-compile`)| The adapter IR is further compiled and optimized to generate binary code that can be executed on the NPU.|
 
 ```bash
-# Triton-Ascend compilation process
+# Triton Ascend compilation process
 [Python Kernel]
      ↓ (triton.compile)
 [ttir.mlir]

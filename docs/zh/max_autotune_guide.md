@@ -53,7 +53,7 @@ def kernel(
 - 用户提供的调优参数：`enable_hivm_auto_cv_balance`（2种）、`tile_mix_vector_loop`（2种）；
 - 使用默认值的参数：`set_workspace_multibuffer`（2种）、`tile_mix_cube_loop`（2种）、其他参数各1种。
 
-总配置数量：`2 × 2 × 2 × 2 × 2 = 32` 个配置。
+总配置数量：`2 × 2 × 2 × 2 × 2 = 32`个配置。
 
 > 注：`kernel_type="mix"` 支持的参数较多，未显式提供的参数会使用默认值参与展开。如果希望某个参数不参与展开，可在基础 `Config` 的 `kwargs` 中固定其值。
 

@@ -1,6 +1,6 @@
 # Agenda
 
-* Community discussion:*Gluon, TLX, CuTeDSL, cuTile, tileIR etc.... with so many choices, how do I decide on what I should use to write my next kernel/model*
+* Community discussion: *Gluon, TLX, CuTeDSL, cuTile, tileIR etc.... with so many choices, how do I decide on what I should use to write my next kernel/model*
 * Post Triton Conference discussion:
     * Ofer: recap of the event.
     * What did you like
@@ -11,7 +11,7 @@
 # Notes
 
 * Post Triton Conference discussion:
-    * Luka - Liked the breadth and interest in Triton, extensions and examples. Liked talks on warp specialization. Interests: vLLM,torch.compile() and abstractions.
+    * Luka - Liked the breadth and interest in Triton, extensions and examples. Liked talks on warp specialization. Interests: vLLM, torch.compile() and abstractions.
     * Simon Waters, kernelize.ai - Lots of great content. Next time, try and get presentations on the big screen center stage.
     * Bryan Bowyer, kernelize.ai - Liked the step by step walk throughs. Lets you see exactly how to use Triton/extensions. Would like to see more talks about novel AI hardware. Knows more devices are ready. Would like to see more Triton demos/especially hardware demos.
     * Puyan Lotfi, Meta - Also saw good talks at [PTC 2025](https://pytorch.org/event/pytorch-conference-2025/) & [2025 LLVM Developers Meeting](https://llvm.swoogo.com/2025devmtg/home)- quite a few DSL extensions for more hardware features. Would like a more unified extension system. Proposed/saw an interesting idea: creating an MLIR dialect that doesn’t take fixed sized tensors, imbeds them in inline assembly. Maybe we could do this in Triton.

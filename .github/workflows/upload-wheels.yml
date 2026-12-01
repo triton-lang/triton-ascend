@@ -3,14 +3,28 @@ name: Upload Wheels
 on:
   workflow_dispatch:
     inputs:
+      upload_npuir:
+        description: >-
+          Upload only the archived aarch64 and x86_64 npuir tarballs to obs://triton-ascend-artifacts/cann/.
+          Leave unchecked to upload wheels.
+        required: false
+        default: false
+        type: boolean
+      npuir_source:
+        description: >-
+          npuir upload only. Source of the tarballs to republish:
+          "version" pulls the official per-arch daily builds from
+          npu-ir/version/, "pr" pulls a PR check build from npu-ir/pr/.
+        required: false
+        default: "version"
+        type: string
       wheel_urls:
         description: >-
-          List of prebuilt wheel (.whl) URLs to download and upload to OBS,
-          separated by newlines and/or spaces.
-        required: true
+          Wheel upload only. Provide prebuilt .whl URLs separated by newlines or spaces.
+        required: false
         type: string
       obs_dir:
-        description: "Target OBS directory"
+        description: "Target OBS directory for wheels"
         required: false
         default: "obs://ascend-artifcat-packages/pypi/packages/ascend/repos/pypi/nightly/triton-ascend/"
         type: string
@@ -23,21 +37,33 @@ on:
         required: false
         default: "auto"
         type: string
-      upload_npuir:
-        description: >-
-          Also extract the npuir (bishengir) payload bundled inside the wheels
-          and publish it to OBS cann/ as
-          ascendnpu-ir_<version>_linux-<arch>[-<tag>].tar.gz tarballs.
+      npuir_archive:
+        description: "npuir_source=version only: source archive directory (npu-ir-latest or a timestamped build such as stable_20261116080055)"
         required: false
-        default: false
-        type: boolean
+        default: "npu-ir-latest"
+        type: string
+      npuir_pr:
+        description: "npuir_source=pr only: the npu-ir PR number whose check build to republish (e.g. 5675)"
+        required: false
+        default: ""
+        type: string
+      npuir_pr_dir:
+        description: "npuir_source=pr only: x86_64 subdirectory under npu-ir/pr/<n>/ (llvm19-latest or a timestamped build such as llvm19-20261130102922)"
+        required: false
+        default: "llvm19-latest"
+        type: string
+      npuir_pr_arm_dir:
+        description: "npuir_source=pr only: aarch64 subdirectory under npuir/pr/<n>/ on the ascendnpu-ir-pkg bucket (arm-latest or arm-YYYYMMDDHHMMSS). That bucket denies anonymous listing, so the object must be addressed by name."
+        required: false
+        default: "arm-latest"
+        type: string
       npuir_version:
-        description: "Version used in the npuir tarball filename (e.g. 2.0.0)"
+        description: "Version in the published npuir filename, and in version mode the source filename (e.g. 2.0.0)"
         required: false
         default: "2.0.0"
         type: string
       npuir_tag:
-        description: "Optional tag appended after linux-<arch> in the npuir tarball filename (e.g. 1102)"
+        description: "Optional tag appended after linux-<arch> in the npuir tarball filename (e.g. 1102). Empty in pr mode defaults to pr_<npuir_pr>."
         required: false
         default: ""
         type: string
@@ -59,6 +85,7 @@ jobs:
 
   Upload-Wheels:
     name: Upload prebuilt wheels to OBS
+    if: ${{ !inputs.upload_npuir }}
     runs-on: linux-amd64-cpu-8
     timeout-minutes: 60
 
@@ -95,7 +122,7 @@ jobs:
             head -c 2 "wheelhouse/$fname" | grep -q 'PK' \
               || { echo "Downloaded file is not a valid zip/wheel: $fname"; exit 1; }
           done
-          [ "${#urls[@]}" -gt 0 ] || { echo "No URLs provided."; exit 1; }
+          [ "${#urls[@]}" -gt 0 ] || { echo "Provide wheel_urls or enable upload_npuir."; exit 1; }
           shopt -s nullglob
           wheels=(wheelhouse/*.whl)
           [ "${#wheels[@]}" -gt 0 ] || { echo "No wheels downloaded."; exit 1; }
@@ -282,13 +309,8 @@ jobs:
           obsutil/obsutil cp index.html "${OBS_DIR}"
 
   Upload-Npuir:
-    name: Extract and upload npuir payload
-    # Opt-in via the upload_npuir boolean input. format() renders the input as
-    # 'true'/'false' on dispatch ('' if the workflow is ever triggered without
-    # inputs — treated as false). Runs independently of Upload-Wheels: both
-    # jobs download the same wheel_urls, but keeping them self-contained avoids
-    # passing multi-hundred-MB wheels through artifacts.
-    if: format('{0}', inputs.upload_npuir) == 'true'
+    name: Upload archived npuir to OBS
+    if: inputs.upload_npuir
     runs-on: linux-amd64-cpu-8
     timeout-minutes: 60
 
@@ -296,169 +318,140 @@ jobs:
       contents: read
 
     steps:
-
-      - name: Download wheels
+      - name: Download npuir tarballs
         shell: bash
+        working-directory: ${{ runner.temp }}
         env:
-          WHEEL_URLS: ${{ github.event.inputs.wheel_urls }}
+          SOURCE: ${{ inputs.npuir_source }}
+          ARCHIVE: ${{ inputs.npuir_archive }}
+          PR: ${{ inputs.npuir_pr }}
+          PR_DIR: ${{ inputs.npuir_pr_dir }}
+          ARM_DIR: ${{ inputs.npuir_pr_arm_dir }}
+          VERSION: ${{ inputs.npuir_version }}
+          TAG: ${{ inputs.npuir_tag }}
         run: |
-          set -eu
-          mkdir -p wheelhouse
-          # Accept URLs separated by newlines, spaces, or a mix of both
-          # (workflow_dispatch multi-line input may arrive as one line).
-          mapfile -t urls < <(tr -s '[:space:]' '\n' <<< "$WHEEL_URLS" | grep -v '^$' || true)
-          for url in "${urls[@]}"; do
-            case "$url" in
-              https://*) ;;
-              *) echo "Only https:// URLs are allowed: $url"; exit 1 ;;
-            esac
-            fname="$(basename "${url%%\?*}")"
-            # Wheel filenames percent-encode '+' (local version separator).
-            fname="${fname//%2B/+}"
-            case "$fname" in
-              *.whl) ;;
-              *) echo "Not a .whl file: $fname"; exit 1 ;;
-            esac
-            echo "Downloading $url -> wheelhouse/$fname"
-            curl -fL --retry 3 --retry-delay 5 "$url" -o "wheelhouse/$fname"
-            # Sanity check: a wheel is a zip archive.
-            head -c 2 "wheelhouse/$fname" | grep -q 'PK' \
-              || { echo "Downloaded file is not a valid zip/wheel: $fname"; exit 1; }
-          done
-          [ "${#urls[@]}" -gt 0 ] || { echo "No URLs provided."; exit 1; }
-          shopt -s nullglob
-          wheels=(wheelhouse/*.whl)
-          [ "${#wheels[@]}" -gt 0 ] || { echo "No wheels downloaded."; exit 1; }
-          echo "Downloaded ${#wheels[@]} wheel(s):"
-          ls -l "${wheels[@]}"
-
-      - name: Extract npuir payload and pack tarballs
-        shell: bash
-        env:
-          NPUIR_VERSION: ${{ github.event.inputs.npuir_version }}
-          NPUIR_TAG: ${{ github.event.inputs.npuir_tag }}
-        run: |
-          set -eu
-          # Each triton_ascend wheel bundles the AscendNPU-IR (bishengir)
-          # payload under triton/backends/ascend/bishengir/. This step pulls
-          # that payload back out and packs one tarball per architecture,
-          # following the naming and layout of npuir-build.yml's publish job:
-          #   ascendnpu-ir_<version>_linux-<arch>[-<tag>].tar.gz
-          # with bin/, lib/, manifest.xml at the archive root (the same shape
-          # the official .run installer unpacks into
-          # /usr/local/bisheng/tools/bishengir/).
-          printf '%s' "$NPUIR_VERSION" | grep -qE '^[0-9][0-9A-Za-z.+_]*$' \
-            || { echo "Invalid npuir_version '$NPUIR_VERSION' (e.g. 2.0.0)."; exit 1; }
-          # The tag is optional; only validate it when non-empty (printf '%s'
-          # of an empty string gives grep no line at all, which fails even a
-          # *$ pattern).
-          if [ -n "$NPUIR_TAG" ]; then
-            printf '%s\n' "$NPUIR_TAG" | grep -qE '^[0-9A-Za-z._-]*$' \
-              || { echo "Invalid npuir_tag '$NPUIR_TAG' (letters, digits, . _ - only)."; exit 1; }
+          set -euo pipefail
+          if [[ ! "$VERSION" =~ ^[0-9][0-9A-Za-z.+_]*$ || ! "$TAG" =~ ^[0-9A-Za-z._-]*$ ]]; then
+            echo "Invalid npuir_version or npuir_tag for the tarball filename."
+            exit 1
           fi
-          command -v python3 >/dev/null || { echo "python3 is required on the runner."; exit 1; }
 
-          cat > extract_npuir.py <<'PYEOF'
-          import os, shutil, sys, zipfile
-
-          WHEELHOUSE = "wheelhouse"
-          PROBE = "bin/bishengir-compile"
-
-          def arch_name(platform_field):
-              # Official release naming: x86_64 payloads are "linux-x86".
-              if "aarch64" in platform_field:
-                  return "aarch64"
-              if "x86_64" in platform_field:
-                  return "x86"
-              return None
-
-          picked = {}   # arch -> wheel filename (first one wins)
-          skipped = []  # (filename, reason)
-          for fname in sorted(os.listdir(WHEELHOUSE)):
-              if not fname.endswith(".whl"):
-                  continue
-              parts = fname[:-4].split("-")
-              if len(parts) < 5:
-                  sys.exit(f"{fname}: not a valid wheel filename")
-              arch = arch_name(parts[-1])
-              if arch is None:
-                  skipped.append((fname, "unrecognized linux platform"))
-                  continue
-              if arch in picked:
-                  # The payload is python-version independent; one wheel per
-                  # arch is enough.
-                  print(f"note: {fname} ignored — {arch} payload already taken from {picked[arch]}")
-                  continue
-              picked[arch] = fname
-
-          if not picked:
-              sys.exit("no wheel with a recognized linux platform found in wheelhouse")
-
-          extracted = []
-          for arch, fname in sorted(picked.items()):
-              src = os.path.join(WHEELHOUSE, fname)
-              with zipfile.ZipFile(src) as z:
-                  probe = [n for n in z.namelist() if n.endswith("/bishengir/" + PROBE)]
-                  if not probe:
-                      skipped.append((fname, "no bundled bishengir payload"))
-                      continue
-                  prefix = probe[0][: -len(PROBE)]
-                  out_root = f"npuir-{arch}"
-                  count = 0
-                  for info in z.infolist():
-                      name = info.filename
-                      if not name.startswith(prefix) or name.endswith("/"):
-                          continue
-                      rel = name[len(prefix):]
-                      if rel.startswith("/") or ".." in rel.split("/"):
-                          sys.exit(f"{fname}: unsafe path inside wheel: {name}")
-                      dest = os.path.join(out_root, rel)
-                      parent = os.path.dirname(dest)
-                      if parent:
-                          os.makedirs(parent, exist_ok=True)
-                      with z.open(info) as fsrc, open(dest, "wb") as fdst:
-                          shutil.copyfileobj(fsrc, fdst)
-                      # Restore the unix mode stored in the zip (wheels keep
-                      # 0o755 on bin/ and the .so files).
-                      mode = (info.external_attr >> 16) & 0o7777
-                      os.chmod(dest, mode if mode else 0o644)
-                      count += 1
-              if not os.path.isfile(os.path.join(out_root, PROBE)):
-                  sys.exit(f"{fname}: payload extracted but {PROBE} is missing")
-              # Free disk early — this job needs nothing else from the wheel.
-              os.remove(src)
-              extracted.append(arch)
-              print(f"extracted {count} file(s) from {fname} -> {out_root}/")
-
-          for fname, why in skipped:
-              print(f"warning: skipped {fname} ({why})")
-          if not extracted:
-              sys.exit("no npuir payload extracted from any wheel")
-          print(f"payloads ready for: {', '.join(sorted(extracted))}")
-          PYEOF
-
-          python3 extract_npuir.py
-
-          # Safety net mirroring npuir-build.yml: artifact/zip round-trips can
-          # drop permission bits, and bin/ must be executable.
-          chmod -R a+x npuir-*/bin
-
+          base_url="https://ascend-cann-open.obs.cn-north-4.myhuaweicloud.com/Triton_Innersource/npu-ir"
+          arm_base="https://ascendnpu-ir-pkg.obs.cn-south-1.myhuaweicloud.com"
+          name="ascendnpu-ir_${VERSION}_linux"
           mkdir -p dist
-          for d in npuir-*/; do
-            arch="${d#npuir-}"
-            arch="${arch%/}"
-            NAME="ascendnpu-ir_${NPUIR_VERSION}_linux-${arch}"
-            if [ -n "$NPUIR_TAG" ]; then
-              NAME="${NAME}-${NPUIR_TAG}"
-            fi
-            tar czf "dist/${NAME}.tar.gz" -C "$d" .
-            echo "packed dist/${NAME}.tar.gz"
-          done
-          ls -l dist/
-          sha256sum dist/*.tar.gz
+
+          case "$SOURCE" in
+            version)
+              # Official daily builds: one tarball per arch.
+              if [[ "$ARCHIVE" != npu-ir-latest && ! "$ARCHIVE" =~ ^stable_[0-9]{14}$ ]]; then
+                echo "Invalid npuir_archive. Use npu-ir-latest or stable_YYYYMMDDHHMMSS."
+                exit 1
+              fi
+              for arch in aarch64 x86_64; do
+                url="${base_url}/version/${ARCHIVE}/${name}-${arch}.tar.gz"
+                # The source calls this architecture x86_64, while cann/ uses x86.
+                dest="dist/${name}-${arch%_64}${TAG:+-${TAG}}.tar.gz"
+                echo "Downloading ${url} -> ${dest}"
+                curl -fL --retry 3 --retry-delay 5 "$url" -o "$dest"
+                # Consumers unpack the tarball directly into the compiler directory.
+                tar -tzf "$dest" | grep -Ex '(\./)?bin/bishengir-compile' > /dev/null || {
+                  echo "Invalid npuir archive or missing bin/bishengir-compile: ${url}"
+                  exit 1
+                }
+              done
+              ;;
+            pr)
+              # PR check builds: the two arches come from two different
+              # buckets. The x86_64 package (ascend-cann-open, cn-north-4) is
+              # the raw build tree; the aarch64 package (ascendnpu-ir-pkg,
+              # cn-south-1) already carries the official layout. The arm
+              # bucket denies anonymous listing, so its objects are addressed
+              # by name.
+              if [[ ! "$PR" =~ ^[0-9]+$ ]]; then
+                echo "Invalid npuir_pr '$PR': set it to the npu-ir PR number (e.g. 5675)."
+                exit 1
+              fi
+              if [[ "$PR_DIR" != llvm19-latest && ! "$PR_DIR" =~ ^llvm19-[0-9]{14}$ ]]; then
+                echo "Invalid npuir_pr_dir '$PR_DIR'. Use llvm19-latest or llvm19-YYYYMMDDHHMMSS."
+                exit 1
+              fi
+              if [[ "$ARM_DIR" != arm-latest && ! "$ARM_DIR" =~ ^arm-[0-9]{14}$ ]]; then
+                echo "Invalid npuir_pr_arm_dir '$ARM_DIR'. Use arm-latest or arm-YYYYMMDDHHMMSS."
+                exit 1
+              fi
+              command -v python3 >/dev/null || { echo "python3 is required on the runner."; exit 1; }
+
+              # Repack one downloaded package into the official
+              # collect-binary layout (build.sh --collect-binary): only
+              # bin/{bishengir-compile,bishengir-opt,hivmc,hivmc-a5} and the
+              # lib/*.bc bitcode files are consumed downstream; the raw
+              # x86_64 tree's static libs, .so and CMakeFiles are dropped.
+              # Member names may or may not carry a leading ./ depending on
+              # the upstream packer, so extract both spellings and rely on
+              # the explicit file checks below (tar exits non-zero for
+              # patterns that match nothing).
+              repack() {
+                local pkg="$1" suffix="$2" expect="$3"
+                rm -rf payload clean
+                mkdir -p payload
+                tar -xzf "$pkg" -C payload --wildcards 'bin/*' './bin/*' 'lib/*.bc' './lib/*.bc' 2>/dev/null || true
+                test -f payload/bin/bishengir-compile || { echo "Missing bin/bishengir-compile in ${pkg}"; exit 1; }
+                test -f payload/bin/bishengir-opt || { echo "Missing bin/bishengir-opt in ${pkg}"; exit 1; }
+                python3 - payload/bin/bishengir-compile "$expect" <<'PYEOF'
+          import struct, sys
+          path, expected = sys.argv[1], sys.argv[2]
+          machine = {62: "x86_64", 183: "aarch64"}
+          try:
+              with open(path, "rb") as f:
+                  hdr = f.read(20)
+          except OSError as e:
+              sys.exit(f"cannot read {path}: {e}")
+          if hdr[:4] != b"\x7fELF":
+              sys.exit(f"{path} is not an ELF binary (magic {hdr[:4]!r})")
+          got = machine.get(struct.unpack("<H", hdr[18:20])[0])
+          if got != expected:
+              sys.exit(f"{path}: expected {expected} ELF, found {got or 'unknown machine'}")
+          print(f"{path}: {got} OK")
+          PYEOF
+                mkdir -p clean/bin clean/lib
+                cp payload/bin/bishengir-compile payload/bin/bishengir-opt clean/bin/
+                if [ -f payload/bin/hivmc ]; then
+                  cp payload/bin/hivmc clean/bin/hivmc
+                  cp payload/bin/hivmc clean/bin/hivmc-a5
+                fi
+                shopt -s nullglob
+                bc_files=(payload/lib/*.bc)
+                [ "${#bc_files[@]}" -gt 0 ] || { echo "No lib/*.bc files in ${pkg}"; exit 1; }
+                cp "${bc_files[@]}" clean/lib/
+                dest="dist/${name}-${suffix}-${TAG_EFF}.tar.gz"
+                tar czf "$dest" -C clean .
+                rm -rf payload clean
+                echo "Repacked ${pkg} -> ${dest}"
+                tar -tzf "$dest" | grep -Ex '(\./)?bin/bishengir-compile' > /dev/null
+              }
+
+              TAG_EFF="${TAG:-pr_${PR}}"
+              x86_url="${base_url}/pr/${PR}/${PR_DIR}/bishengir_package.tar.gz"
+              echo "Downloading ${x86_url}"
+              curl -fL --retry 3 --retry-delay 5 "$x86_url" -o dist/bishengir_package_x86_64.tar.gz
+              repack dist/bishengir_package_x86_64.tar.gz x86 x86_64
+
+              arm_url="${arm_base}/npuir/pr/${PR}/${ARM_DIR}/bishengir_package.tar.gz"
+              echo "Downloading ${arm_url}"
+              curl -fL --retry 3 --retry-delay 5 "$arm_url" -o dist/bishengir_package_aarch64.tar.gz
+              repack dist/bishengir_package_aarch64.tar.gz aarch64 aarch64
+              rm -f dist/bishengir_package_x86_64.tar.gz dist/bishengir_package_aarch64.tar.gz
+              ;;
+            *)
+              echo "Invalid npuir_source '$SOURCE'. Use version or pr."
+              exit 1
+              ;;
+          esac
 
       - name: Setup obsutil and upload npuir tarballs
         shell: bash
+        working-directory: ${{ runner.temp }}
         env:
           AK: ${{ secrets.OBS_AK }}
           SK: ${{ secrets.OBS_SK }}
@@ -480,14 +473,21 @@ jobs:
           # https://triton-ascend-artifacts.obs.cn-southwest-2.myhuaweicloud.com/cann/
           obsutil/obsutil config -i="${AK}" -k="${SK}" -e=https://obs.cn-southwest-2.myhuaweicloud.com
           OBS_DIR="obs://triton-ascend-artifacts/cann/"
+          # Check both names before copying so a conflict on the second archive
+          # does not leave only the first architecture published.
+          if [ "${OVERWRITE}" != "true" ]; then
+            for f in dist/*.tar.gz; do
+              target="${OBS_DIR}${f##*/}"
+              if result=$(obsutil/obsutil stat "$target" 2>&1); then
+                echo "$target already exists. Re-dispatch with npuir_overwrite=true to replace it."
+                exit 1
+              elif [[ "$result" != *"Status [404]"* ]]; then
+                echo "Could not check $target: $result" >&2
+                exit 1
+              fi
+            done
+          fi
           for f in dist/*.tar.gz; do
-            base="$(basename "$f")"
-            # Guard: never silently replace an existing object unless the
-            # dispatch explicitly asked for it (same policy as npuir-build.yml).
-            if [ "${OVERWRITE}" != "true" ] && obsutil/obsutil stat "${OBS_DIR}${base}" >/dev/null 2>&1; then
-              echo "Object cann/${base} already exists on OBS; re-dispatch with npuir_overwrite=true to replace it."
-              exit 1
-            fi
             # -f without -u: when npuir_overwrite=true the whole point is to
             # replace a same-name object whose content changed.
             obsutil/obsutil cp -f "$f" "${OBS_DIR}"

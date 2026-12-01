@@ -2804,16 +2804,14 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
         plan.candidate == StageKernelRouteKind::AllSIMT && factor == 1 &&
         plan.implementations[index].mode == StageMode::SIMT &&
         !plan.implementations[index].localScope;
-    if (wholeKernelF1Recurrence &&
-        stage.model == "loop_carried_recurrence" &&
+    if (wholeKernelF1Recurrence && stage.model == "loop_carried_recurrence" &&
         runtime.loopIterationCount > 0) {
       const double completionPerIteration = std::min(
-          10000.0, 6200.0 +
-                          38.0 * static_cast<double>(runtime.loopIterationCount));
+          10000.0,
+          6200.0 + 38.0 * static_cast<double>(runtime.loopIterationCount));
       fullBody += completionPerIteration;
       plan.diagnostic<bool>("simt_recurrence_completion_applied") = true;
-      plan.diagnostic<double>(
-          "simt_recurrence_completion_system_cycles") +=
+      plan.diagnostic<double>("simt_recurrence_completion_system_cycles") +=
           completionPerIteration;
       plan.diagnostic<int64_t>("simt_recurrence_completion_iterations") =
           runtime.loopIterationCount;
@@ -2835,11 +2833,10 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
         runtime.loopIterationCount > 0;
     if (shortMixedLocalRecurrence) {
       const double completionPerIteration = std::min(
-          10000.0, 6200.0 +
-                          38.0 * static_cast<double>(runtime.loopIterationCount));
+          10000.0,
+          6200.0 + 38.0 * static_cast<double>(runtime.loopIterationCount));
       fullBody += completionPerIteration;
-      plan.diagnostic<bool>("mixed_short_recurrence_completion_applied") =
-          true;
+      plan.diagnostic<bool>("mixed_short_recurrence_completion_applied") = true;
       plan.diagnostic<double>(
           "mixed_short_recurrence_completion_system_cycles") +=
           completionPerIteration;
@@ -3055,8 +3052,7 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
     // Mixed route; SIMT scopes and pure SIMD retain their measured formulas.
     if (plan.candidate == StageKernelRouteKind::Mixed &&
         plan.implementations[index].mode == StageMode::SIMD &&
-        stage.features.hasDot && factor > 1 &&
-        programsPerSchedulingSlot > 0) {
+        stage.features.hasDot && factor > 1 && programsPerSchedulingSlot > 0) {
       const double perProgramDotCycles =
           selected->resources.dot > 0.0
               ? selected->resources.dot
@@ -3069,8 +3065,8 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
       if (overlapCycles > 0.0) {
         scaledStageCycles = std::max(setup, scaledStageCycles - overlapCycles);
         plan.diagnostic<bool>("mixed_dot_overlap_credit_applied") = true;
-        plan.diagnostic<double>(
-            "mixed_dot_overlap_credit_system_cycles") += overlapCycles;
+        plan.diagnostic<double>("mixed_dot_overlap_credit_system_cycles") +=
+            overlapCycles;
         plan.diagnostic<double>("mixed_dot_overlap_credit_programs") +=
             overlapPrograms;
       }

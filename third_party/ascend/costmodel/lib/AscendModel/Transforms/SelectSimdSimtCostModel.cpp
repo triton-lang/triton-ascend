@@ -218,10 +218,14 @@ struct SelectSimdSimtCostModelPass
                       llvm::StringRef(detailedReport) != "0");
     options.includeDiagnosticStageDetailsInJSON = includeDiagnosticStageDetails;
     options.collectCalibrationEstimates = includeDiagnosticStageDetails;
-    // Auto is a whole-kernel decision: it may choose all-SIMD or all-SIMT,
-    // but it must not materialize a mixed SIMD/SIMT scope. Mixed plans remain
-    // available to explicit report-mode callers for diagnostics and tests.
-    options.allowMixedCandidate = !autoMode;
+    // Auto is a whole-kernel route decision and may now also materialize a
+    // mixed SIMD/SIMT scope when the model marks it legal. Mixed candidacy is
+    // still gated by the explicit-scope, lowerability and stage-model legality
+    // checks, so this only widens Auto's candidate set. An env kill switch
+    // keeps the previous pure-route policy available without a rebuild.
+    const char *autoAllowMixed = std::getenv("TRITON_ASCEND_AUTO_ALLOW_MIXED");
+    options.allowMixedCandidate =
+        !autoMode || !autoAllowMixed || llvm::StringRef(autoAllowMixed) != "0";
     options.compileOn91095 = compileOn91095.getValue();
     options.wholeKernelSuperblockMaterializable =
         wholeKernelSuperblockMaterializable.getValue();

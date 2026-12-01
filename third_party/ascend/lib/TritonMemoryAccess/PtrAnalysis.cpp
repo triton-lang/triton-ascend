@@ -1010,7 +1010,8 @@ FailureOr<PtrInfo> PtrAnalysis::parseBitcast(triton::BitcastOp op) {
   auto sourceInfo = analyze(op.getSrc());
   if (failed(sourceInfo))
     return failure();
-  assert(!sourceInfo->block && "an ordinary pointer cannot carry block metadata");
+  assert(!sourceInfo->block &&
+         "an ordinary pointer cannot carry block metadata");
   PtrInfo info = *sourceInfo;
   builder.setInsertionPoint(op);
 
@@ -1074,8 +1075,10 @@ FailureOr<PtrInfo> PtrAnalysis::parseBitcast(triton::BitcastOp op) {
                 .getResult();
         divideDecomposition(info.offsets, ratio, builder, op.getLoc());
       } else {
-        // Smaller elements scale up both the complete offset and its descriptor.
-        Value scaled = builder.create<arith::MulIOp>(op.getLoc(), *full, factor);
+        // Smaller elements scale up both the complete offset and its
+        // descriptor.
+        Value scaled =
+            builder.create<arith::MulIOp>(op.getLoc(), *full, factor);
         auto offsets =
             scaleOffsetInfo(scaled, info.offsets, builder.getIndexAttr(ratio),
                             builder, op.getLoc());

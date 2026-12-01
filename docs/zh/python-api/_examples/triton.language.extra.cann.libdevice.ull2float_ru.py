@@ -41,11 +41,11 @@ def test_ull2float_ru():
 
 
 def test_ull2float_ru_simd():
-    x0 = (torch.randint(0, 100, (8, ), dtype=torch.int64)).to(torch.uint64)
+    x0 = (torch.randint(0, 100, (32, ), dtype=torch.int64)).to(torch.uint64)
     ref = (torch_ull2float_ru_reference(x0)).npu()
     x0 = x0.npu()
-    out = torch.empty(8, dtype=torch.float32, device='npu')
-    triton_kernel[(1, )](x0, out, 8, XBLOCK=8, XBLOCK_SUB=8, compile_mode='simd')
+    out = torch.empty(32, dtype=torch.float32, device='npu')
+    triton_kernel[(1, )](x0, out, 32, XBLOCK=32, XBLOCK_SUB=32, compile_mode='simd')
     out = out.cpu()
     ref = ref.cpu()
     torch.testing.assert_close(out, ref, rtol=1e-04, atol=1e-04, equal_nan=True)

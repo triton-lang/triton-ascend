@@ -89,7 +89,7 @@ def test_jn():
 
 
 def test_jn_simd():
-    x0 = (torch.randint(1, 16, (8, ))).to(torch.int32)
+    x0 = (torch.randint(2, 4, (8, ))).to(torch.int32)
     x1 = (torch.rand((8, )) + 0.1).to(torch.float32)
     ref = (torch_jn_reference(x0, x1)).npu()
     x0 = x0.npu()

@@ -1,10 +1,10 @@
-# Triton-Ascend max_autotune使用指南
+# Triton Ascend max_autotune使用指南
 
-本文档介绍Triton-Ascend max_autotune装饰器的使用方法，包括其与 `@triton.autotune` 的区别、不同kernel_type调优参数的选取、笛卡尔积展开逻辑及使用注意事项，适用于已熟悉Triton-Ascend自动调优机制、希望减少手工枚举配置的用户。
+本文档介绍Triton Ascend max_autotune装饰器的使用方法，包括其与 `@triton.autotune` 的区别、不同kernel_type调优参数的选取、笛卡尔积展开逻辑及使用注意事项，适用于已熟悉Triton Ascend自动调优机制、希望减少手工枚举配置的用户。
 
 ## 文档定位
 
-本文面向已经熟悉Triton-Ascend自动调优机制的用户，介绍 `max_autotune` 装饰器的高级用法：
+本文面向已经熟悉Triton Ascend自动调优机制的用户，介绍 `max_autotune` 装饰器的高级用法：
 
 - `max_autotune` 与标准 `@triton.autotune` 的区别与联系；
 - 如何利用笛卡尔积展开机制批量生成候选配置；
@@ -53,7 +53,7 @@ def kernel(
 - 用户提供的调优参数：`enable_hivm_auto_cv_balance`（2种）、`tile_mix_vector_loop`（2种）；
 - 使用默认值的参数：`set_workspace_multibuffer`（2种）、`tile_mix_cube_loop`（2种）、其他参数各1种。
 
-总配置数量：`2 × 2 × 2 × 2 × 2 = 32` 个配置。
+总配置数量：`2 × 2 × 2 × 2 × 2 = 32`个配置。
 
 > 注：`kernel_type="mix"` 支持的参数较多，未显式提供的参数会使用默认值参与展开。如果希望某个参数不参与展开，可在基础 `Config` 的 `kwargs` 中固定其值。
 
@@ -194,7 +194,7 @@ enable_hivm_auto_cv_balance=True  # 将导致验证错误
 ### 3. 配置数量增长
 
 展开后的配置数量等于：
-基础配置数量 × Π（每个 `tuning_params` 中的列表长度）
+基础配置数量 × Π（每个`tuning_params`中的列表长度）
 
 例如，2个基础配置 × 3个参数（列表长度分别为2、3、2）= 24个展开配置。
 
@@ -284,7 +284,7 @@ def vector_kernel(...):
 
 ## 小结
 
-`max_autotune` 是Triton-Ascend提供的高级自动调优工具，适合以下场景：
+`max_autotune` 是Triton Ascend提供的高级自动调优工具，适合以下场景：
 
 1. 已知Tiling参数空间，希望减少手工枚举配置的工作量；
 2. 需要联合调优多个Ascend编译参数（如 `num_stages`、`enable_hivm_auto_cv_balance` 等）；

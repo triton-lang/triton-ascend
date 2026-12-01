@@ -1,4 +1,4 @@
-Triton-Ascend
+Triton Ascend
 =============
 
 .. raw:: html

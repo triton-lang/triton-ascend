@@ -9,8 +9,13 @@ from dataclasses import dataclass
 from enum import Enum, IntEnum
 
 from triton.language.core import (builtin, dtype as triton_dtype, float32, float16, bfloat16, int8, int16, int32,
-                                  _unwrap_if_constexpr)
+                                  float8e4nv, float8e5, _unwrap_if_constexpr)
+from ._decorator import experimental
 from .core import buffer, _row_major_strides
+
+
+def _is_fp8_buffer(value):
+    return isinstance(value, buffer) and value.dtype in (float8e4nv, float8e5)
 
 
 class L2CachePolicy(Enum):
@@ -459,19 +464,21 @@ def store_ub_to_gm(src, dst, _semantic=None):
     _semantic.builder.create_tla_store(src.handle, dst.handle)
 
 
+@experimental(when=lambda src, dst, *args, **kwargs: _is_fp8_buffer(src) or _is_fp8_buffer(dst), feature="FP8")
 @builtin
 def load_gm_to_l1(src, dst, params=None, _semantic=None):
     """Loads GM data into L1 with ND-to-NZ conversion using ``hivm.hir.nd2nz``.
 
     :param src: GM source in ND layout with a contiguous last dimension.
         On Ascend950, source and destination use matching float16,
-        bfloat16 or float32. For float32, effective addresses, source
-        row stride and transfer width must be 32-byte aligned.
+        bfloat16, float32, or experimental FP8 (E4M3FN or E5M2). For float32,
+        effective addresses, source row stride and transfer width must be
+        32-byte aligned.
     :type src: tla.buffer
     :param dst: L1 destination with ``space="l1"`` in NZ layout. For
         a logical source shape ``(M, N)``, the physical shape is
         ``(N // C, M // 16, 16, C)`` with C=8 for float32 and C=16 for
-        float16 and bfloat16.
+        float16 and bfloat16, or C=32 for FP8.
     :type dst: tla.buffer
     :param params: Configuration object. ``None`` (default) constructs
         ``tla.LoadGM2L1Params()``.
@@ -485,6 +492,8 @@ def load_gm_to_l1(src, dst, params=None, _semantic=None):
         backend checks dtype and layout alignment.
     """
     _route(src, dst, (("gm", "l1"), ))
+    if (_is_fp8_buffer(src) or _is_fp8_buffer(dst)) and (len(dst.shape) != 4 or dst.shape[-1] != 32):
+        raise ValueError("tla.load_gm_to_l1 FP8 requires a 4-D NZ destination with last dimension 32")
     p = _params(params, LoadGM2L1Params)
     mode = _unwrap_if_constexpr(p.mode)
     if not isinstance(mode, LoadGM2L1Mode):

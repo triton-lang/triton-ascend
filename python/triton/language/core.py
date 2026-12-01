@@ -1970,12 +1970,10 @@ def cast(input, dtype: dtype, fp_downcast_rounding: Optional[str] = None, bitcas
     :param dtype: The target data type.
     :type dtype: tl.dtype
     :param fp_downcast_rounding: The rounding mode for downcasting
-        floating-point values. Conversions to :code:`tl.hifloat8` support
-        :code:`"rta"` (round to nearest with ties away from zero, used by
-        default) and :code:`"hybrid"` (uses hardware-defined thresholds to
-        decide when to round up the magnitude). Other floating-point
-        downcasts support :code:`"rtne"` (round to nearest, ties to even)
-        and :code:`"rtz"` (round towards zero).
+        floating-point values. This parameter is only used when self is a
+        floating-point tensor and dtype is a floating-point type with a
+        smaller bitwidth. Supported values are :code:`"rtne"` (round to
+        nearest, ties to even) and :code:`"rtz"` (round towards zero).
     :type fp_downcast_rounding: str, optional
     :param bitcast: If true, the tensor is bitcasted to the given
         :code:`dtype`, instead of being numerically casted.

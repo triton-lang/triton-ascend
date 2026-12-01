@@ -645,49 +645,178 @@
             "evidence"
           ],
           "properties": {
-            "loop_system_cycles": {"type": "number", "exclusiveMinimum": 0},
-            "grid_indirect_system_cycles": {"type": "number", "exclusiveMinimum": 0},
-            "grid_indirect_factor12_system_cycles": {"type": "number", "exclusiveMinimum": 0},
-            "grid_indirect_factor4_simt_system_cycles": {"type": "number", "exclusiveMinimum": 0},
-            "grid_indirect_simd_system_cycles": {"type": "number", "exclusiveMinimum": 0},
-            "grid_indirect_dot_system_cycles": {"type": "number", "exclusiveMinimum": 0},
-            "grid_indirect_complex_system_cycles": {"type": "number", "exclusiveMinimum": 0},
-            "grid_reduction_system_cycles": {"type": "number", "exclusiveMinimum": 0},
-            "indirect_system_cycles": {"type": "number", "exclusiveMinimum": 0},
-            "indirect_complex_system_cycles": {"type": "number", "exclusiveMinimum": 0},
-            "indirect_store_system_cycles": {"type": "number", "exclusiveMinimum": 0},
-            "indirect_store_simt_system_cycles": {"type": "number", "exclusiveMinimum": 0},
-            "indirect_store_only_system_cycles": {"type": "number", "exclusiveMinimum": 0},
-            "indirect_partial_system_cycles": {"type": "number", "exclusiveMinimum": 0},
-            "reduction_loop_system_cycles": {"type": "number", "exclusiveMinimum": 0},
-            "reduction_simd_long_system_cycles": {"type": "number", "exclusiveMinimum": 0},
-            "reduction_generic_system_cycles": {"type": "number", "exclusiveMinimum": 0},
-            "reduction_simple_system_cycles": {"type": "number", "exclusiveMinimum": 0},
-            "reduction_complex_system_cycles": {"type": "number", "exclusiveMinimum": 0},
-            "reduction_small_shuffle_system_cycles": {"type": "number", "exclusiveMinimum": 0},
-            "reduction_large_shuffle_system_cycles": {"type": "number", "exclusiveMinimum": 0},
-            "reduction_multiple_system_cycles": {"type": "number", "exclusiveMinimum": 0},
-            "reduction_factor2_system_cycles": {"type": "number", "exclusiveMinimum": 0},
-            "atomic_max_system_cycles": {"type": "number", "exclusiveMinimum": 0},
-            "atomic_max_simt_system_cycles": {"type": "number", "exclusiveMinimum": 0},
-            "atomic_max_simd_system_cycles": {"type": "number", "exclusiveMinimum": 0},
-            "atomic_add_contiguous_system_cycles": {"type": "number", "exclusiveMinimum": 0},
-            "atomic_discrete_system_cycles": {"type": "number", "exclusiveMinimum": 0},
-            "loop_minimum_base_system_cycles": {"type": "number", "minimum": 0},
-            "loop_direct_long_system_cycles": {"type": "number", "exclusiveMinimum": 0},
-            "direct_simd_loop_system_cycles": {"type": "number", "exclusiveMinimum": 0},
-            "grid_loop_system_cycles": {"type": "number", "exclusiveMinimum": 0},
-            "grid_large_memory_system_cycles": {"type": "number", "exclusiveMinimum": 0},
-            "straight_line_memory_system_cycles": {"type": "number", "exclusiveMinimum": 0},
-            "dot_system_cycles": {"type": "number", "exclusiveMinimum": 0},
-            "sort_system_cycles": {"type": "number", "exclusiveMinimum": 0},
-            "scalar_math_system_cycles": {"type": "number", "exclusiveMinimum": 0},
-            "scalar_exp_system_cycles": {"type": "number", "exclusiveMinimum": 0},
-            "prefix_scan_system_cycles": {"type": "number", "exclusiveMinimum": 0},
-            "complex_indirect_minimum_stage_count": {"type": "integer", "minimum": 1},
-            "reduction_minimum_stage_count": {"type": "integer", "minimum": 1},
-            "reduction_minimum_shuffle_lane_steps": {"type": "number", "minimum": 0},
-            "evidence": {"type": "string", "minLength": 1}
+            "loop_system_cycles": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "grid_indirect_system_cycles": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "grid_indirect_factor12_system_cycles": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "grid_indirect_factor4_simt_system_cycles": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "grid_indirect_simd_system_cycles": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "grid_indirect_dot_system_cycles": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "grid_indirect_complex_system_cycles": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "grid_reduction_system_cycles": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "indirect_system_cycles": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "indirect_complex_system_cycles": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "indirect_store_system_cycles": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "indirect_store_simt_system_cycles": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "indirect_store_only_system_cycles": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "indirect_partial_system_cycles": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "reduction_loop_system_cycles": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "reduction_simd_long_system_cycles": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "reduction_generic_system_cycles": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "reduction_simple_system_cycles": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "reduction_complex_system_cycles": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "reduction_small_shuffle_system_cycles": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "reduction_large_shuffle_system_cycles": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "reduction_multiple_system_cycles": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "reduction_factor2_system_cycles": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "atomic_max_system_cycles": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "atomic_max_simt_system_cycles": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "atomic_max_simd_system_cycles": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "atomic_add_contiguous_system_cycles": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "atomic_discrete_system_cycles": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "loop_minimum_base_system_cycles": {
+              "type": "number",
+              "minimum": 0
+            },
+            "loop_direct_long_system_cycles": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "direct_simd_loop_system_cycles": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "grid_loop_system_cycles": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "grid_large_memory_system_cycles": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "straight_line_memory_system_cycles": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "dot_system_cycles": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "sort_system_cycles": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "scalar_math_system_cycles": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "scalar_exp_system_cycles": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "prefix_scan_system_cycles": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "complex_indirect_minimum_stage_count": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "reduction_minimum_stage_count": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "reduction_minimum_shuffle_lane_steps": {
+              "type": "number",
+              "minimum": 0
+            },
+            "evidence": {
+              "type": "string",
+              "minLength": 1
+            }
           },
           "additionalProperties": false
         },

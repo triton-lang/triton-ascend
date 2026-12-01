@@ -3750,28 +3750,40 @@ def rint(arg0: core.tensor, _semantic=None):
             (core.dtype("fp32"), ): ("__hmf_rint_fp32", core.dtype("fp32")),
         }, is_pure=True, workspace=(1, core.int32, True), _semantic=_semantic)
 
-    floor_x = math.floor(arg0, _semantic=_semantic)
-    fractional = _semantic.sub(arg0, floor_x, True)
+    original_dtype = arg0.dtype
+    x = _semantic.cast(arg0, core.float32) if original_dtype != core.float32 else arg0
 
-    half = _semantic.full(arg0.shape, 0.5, arg0.type.scalar)
-    eps = _semantic.full(arg0.shape, 1e-8, arg0.type.scalar)
-    is_half = _semantic.less_than(math.abs(_semantic.sub(fractional, half, True), _semantic=_semantic), eps)
+    floor_x = math.floor(x, _semantic=_semantic)
+    fractional = _semantic.sub(x, floor_x, True)
 
-    floor_int = floor_x.to(core.int32, _semantic=_semantic) if hasattr(floor_x, "to") else _semantic.cast(
-        floor_x, core.int32)
-    two_i32 = _semantic.full(arg0.shape, 2, core.int32)
-    is_even = _semantic.equal(_semantic.mod(floor_int, two_i32), _semantic.full(arg0.shape, 0, core.int32))
+    zero = _semantic.full(x.shape, 0.0, core.float32)
+    half = _semantic.full(x.shape, 0.5, core.float32)
+    one = _semantic.full(x.shape, 1.0, core.float32)
 
-    zero = _semantic.full(arg0.shape, 0.0, arg0.type.scalar)
-    is_pos = _semantic.greater_equal(arg0, zero)
+    # Compare fractional directly against exact 0.5 and branch on fractional vs 0.5
+    # to avoid (x + 0.5) rounding up to 1.0 just below 0.5 and avoid eps underflow.
+    is_half = _semantic.equal(fractional, half)
+    is_gt_half = _semantic.greater_than(fractional, half)
+    is_lt_half = _semantic.less_than(fractional, half)
 
-    round_pos = math.floor(_semantic.add(arg0, half, True), _semantic=_semantic)
-    round_neg = math.ceil(_semantic.sub(arg0, half, True), _semantic=_semantic)
-    normal_round = _semantic.where(is_pos, round_pos, round_neg)
+    safe_floor = _semantic.where(is_half, floor_x, zero)
+    floor_int = safe_floor.to(core.int32, _semantic=_semantic) if hasattr(safe_floor, "to") else _semantic.cast(
+        safe_floor, core.int32)
+    two_i32 = _semantic.full(x.shape, 2, core.int32)
+    is_even = _semantic.equal(_semantic.mod(floor_int, two_i32), _semantic.full(x.shape, 0, core.int32))
 
-    half_round = _semantic.where(is_even, floor_x, _semantic.add(floor_x, 1.0, True))
-
-    return _semantic.where(is_half, half_round, normal_round)
+    ceil_x = _semantic.add(floor_x, one, True)
+    half_round = _semantic.where(is_even, floor_x, ceil_x)
+    res = _semantic.where(is_lt_half, floor_x, x)
+    res = _semantic.where(is_gt_half, ceil_x, res)
+    res = _semantic.where(is_half, half_round, res)
+    # Preserve signed zero (-0.0) when negative inputs in [-0.5, 0) round to zero.
+    neg_zero = _semantic.full(x.shape, -0.0, core.float32)
+    is_neg_to_zero = _semantic.logical_and(_semantic.less_than(x, zero), _semantic.equal(res, zero))
+    res = _semantic.where(is_neg_to_zero, neg_zero, res)
+    if original_dtype != core.float32:
+        res = _semantic.cast(res, original_dtype)
+    return res
 
 
 @core.extern

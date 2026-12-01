@@ -127,6 +127,25 @@ static void packAllLoadUnits(ModuleOp moduleOp);
 
 void PackMemrefPass::runOnOperation() {
   auto moduleOp = getOperation();
+
+  // Roll back when the target kernel coexists with a Triton function.
+  bool hasTargetKernel = false;
+  bool hasTritonFunc = false;
+
+  for (auto funcOp : moduleOp.getOps<func::FuncOp>()) {
+    StringRef funcName = funcOp.getSymName();
+
+    if (funcName == "chunk_kda_bwd_kernel_intra")
+      hasTargetKernel = true;
+    else if (funcName.starts_with("triton"))
+      hasTritonFunc = true;
+
+    if (hasTargetKernel && hasTritonFunc) {
+      signalPassFailure();
+      return;
+    }
+  }
+
   packAllCustomOpUnits(moduleOp);
   packAllLoadUnits(moduleOp);
 }

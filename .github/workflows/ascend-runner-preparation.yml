@@ -103,25 +103,32 @@ jobs:
             echo 'matrix-ASCEND<<MATRIX_EOF' >> $GITHUB_OUTPUT
             echo '[
               {
-                "runs_on": ["linux-aarch64-a3-800i-4", "cn12-001"],
+                "runs_on": ["linux-aarch64-a3-800i-4-triton-karc-fed-2"],
                 "chip_type": "a3",
                 "cann_version": "8.5.0",
                 "os": "ubuntu22.04",
                 "python_version": "3.10"
               },
               {
-                "runs_on": ["linux-aarch64-a3-800i-4", "cn12-001"],
+                "runs_on": ["linux-aarch64-a3-800i-triton-karc-fed-4"],
                 "chip_type": "a3",
                 "cann_version": "8.5.0",
                 "os": "ubuntu22.04",
                 "python_version": "3.11"
               },
               {
-                "runs_on": ["linux-amd64-a5-2"],
-                "chip_type": "950",
-                "cann_version": "9.1.0",
+                "runs_on": ["linux-aarch64-a3-800i-triton-karc-fed-8"],
+                "chip_type": "a3",
+                "cann_version": "8.5.0",
                 "os": "ubuntu22.04",
-                "python_version": "3.12"
+                "python_version": "3.11"
+              },
+              {
+                "runs_on": ["linux-aarch64-a3-800i-triton-karc-fed-16"],
+                "chip_type": "a3",
+                "cann_version": "8.5.0",
+                "os": "ubuntu22.04",
+                "python_version": "3.11"
               }
             ]' >> $GITHUB_OUTPUT
             echo 'MATRIX_EOF' >> $GITHUB_OUTPUT

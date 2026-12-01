@@ -98,15 +98,26 @@ def test_load_store(param_list):
     test_common.validate_cmp(dtype, y_cal, y_ref)
 
 
-@pytest.mark.parametrize("output_dtype, expected_bytes", [
-    pytest.param(torch.bool, [0, 1, 1, 1], id="bool"),
-    pytest.param(torch.int8, [0, 2, 0, 0], id="int8"),
+_FLOAT_STORE_SAMPLES = (-0.0, 0.5, -0.5, 2.0)
+
+
+@pytest.mark.parametrize("input_dtype, samples", [
+    pytest.param(torch.int32, (0, 2, 256, -256), id="int32"),
+    pytest.param(torch.int8, (0, 2, -1, -128), id="int8"),
+    pytest.param(torch.uint8, (0, 2, 128, 255), id="uint8"),
+    pytest.param(torch.float16, _FLOAT_STORE_SAMPLES, id="fp16"),
+    pytest.param(torch.bfloat16, _FLOAT_STORE_SAMPLES, id="bf16"),
+    pytest.param(torch.float32, _FLOAT_STORE_SAMPLES, id="fp32"),
 ])
-def test_store_int32_to_byte_output(output_dtype, expected_bytes):
-    values = torch.tensor([0, 2, 256, -256], dtype=torch.int32, device="npu")
-    out = torch.empty_like(values, dtype=output_dtype)
+@pytest.mark.parametrize("output_dtype", [torch.bool, torch.int8], ids=["bool", "int8"])
+def test_store_numeric_to_byte_output(input_dtype, samples, output_dtype):
+    if input_dtype.is_floating_point and output_dtype == torch.bool:
+        samples += (0.0, float("nan"), float("inf"), float("-inf"))
+    values = torch.tensor(samples, dtype=input_dtype, device="cpu")
+    expected_bytes = values.to(output_dtype).view(torch.uint8).tolist()
+    out = torch.empty_like(values, dtype=output_dtype, device="npu")
     n = values.numel()
-    triton_load_store[(1, )](values, out, n, n, n)
+    triton_load_store[(1, )](values.npu(), out, n, n, n)
     assert out.view(torch.uint8).cpu().tolist() == expected_bytes
 
 

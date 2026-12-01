@@ -298,8 +298,10 @@ def test_compile_mode_env_enables_costmodel_without_launch_options(monkeypatch, 
         (True, "npubin", "report", False, False),
     ],
 )
-def test_costmodel_compile_fallback(monkeypatch, tmp_path, enabled, failure_stage, scope_mode, retry_fails, expect_retry):
+def test_costmodel_compile_fallback(monkeypatch, tmp_path, enabled, failure_stage, scope_mode, retry_fails,
+                                    expect_retry):
     from triton.compiler import compiler as core_compiler
+    from triton.compiler.errors import MLIRCompilationError
 
     monkeypatch.setenv("TRITON_ASCEND_COMPILE_MODE", "simd_simt")
     monkeypatch.setenv("TRITON_ASCEND_AUTO_SIMT_SCOPE", scope_mode)
@@ -312,6 +314,7 @@ def test_costmodel_compile_fallback(monkeypatch, tmp_path, enabled, failure_stag
     fallback_error = subprocess.CalledProcessError(2, ["bishengir-compile"])
 
     class Source(core_compiler.ASTSource):
+
         def __init__(self):
             self.name = "costmodel_fallback"
             self.language = core_compiler.Language.TRITON
@@ -360,11 +363,12 @@ def test_costmodel_compile_fallback(monkeypatch, tmp_path, enabled, failure_stag
     target = GPUTarget("npu", "Ascend950PR_9579", 32)
     raw = {} if enabled is None else {"enable_costmodel_compile_fallback": enabled}
     if not expect_retry or retry_fails:
-        with pytest.raises(RuntimeError if failure_stage == "ttadapter" else subprocess.CalledProcessError) as exc:
+        with pytest.raises(MLIRCompilationError) as exc:
             core_compiler.compile(Source(), target, raw)
-        assert exc.value is (fallback_error if retry_fails else primary_error)
+        assert exc.value.stage_name == "ConvertLinalgIRToBinary"
+        assert exc.value.__cause__ is (fallback_error if retry_fails else primary_error)
         if retry_fails:
-            assert exc.value.__cause__ is primary_error
+            assert fallback_error.__context__ is primary_error
     else:
         compiled = core_compiler.compile(Source(), target, raw)
         assert compiled.metadata.compile_mode == "simd_simt_template"

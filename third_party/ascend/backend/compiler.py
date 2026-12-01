@@ -3191,9 +3191,9 @@ class AscendBackend(BaseBackend):
         else:
             return None
 
-        logging.getLogger(__name__).warning(
-            "CostModel route %s failed in %s (%s). Retrying with simd_simt_template.",
-            route or "selection", stage, type(error).__name__)
+        logging.getLogger(__name__).warning("CostModel route %s failed in %s (%s). Retrying with simd_simt_template.",
+                                            route or "selection", stage,
+                                            type(error).__name__)
         return replace(
             options,
             arch=options.target_arch,

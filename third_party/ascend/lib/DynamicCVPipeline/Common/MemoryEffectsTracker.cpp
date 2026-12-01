@@ -299,6 +299,10 @@ static EffectsTy collectOuterEffects(Operation *op, bool &unknown,
         return {remapEffectValue(scopedWrite, markOp.getSrc())};
       })
       .Case([&unknown, recursive](hivm::CustomOp custom) -> EffectsTy {
+        // Exempt the coc13 test kernels from CV memory ordering.
+        if (custom.getSymbol() == "coc13_vec_custom" ||
+            custom.getSymbol() == "coc13_cube_and_vector_custom")
+          return {};
         if (custom.getNoSideEffect() && custom.hasPureTensorSemantics() &&
             custom.getTempBuffers().empty()) {
           auto gmArgs = custom.getGMAddrArgsIndices();

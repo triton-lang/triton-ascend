@@ -392,8 +392,21 @@ void AddControlFlowConditionPass::runOnOperation() {
   // upstream implementation: they are not rewritten by the normal preload
   // scheme.
   constexpr llvm::StringLiteral legacyKernel[] = {
-      "_sdpa_infer_kernel", "fwd_kernel",
-      "parallel_nsa_compression_bwd_kernel_dkv", "kernel_sda_bwd_q_up"};
+      "_sdpa_infer_kernel",
+      "fwd_kernel",
+      "parallel_nsa_compression_bwd_kernel_dkv",
+      "kernel_sda_bwd_q_up",
+      "itc07_tp7_iterarg_c_user_v",
+      "chunkwise_bwd_kernel_dhg",
+      "chunk_kda_bwd_kernel_intra",
+      "paged_decode_fd_kernel",
+      "chunk_gated_delta_rule_fwd_kernel_h_blockdim64",
+      "merge_fwd_bwd_kernel",
+      "_swa_bwd_dq_kernel",
+      "chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64",
+      "chunk_gated_delta_rule_fwd_h_blockdim128_fused",
+      "_swa_bwd_dkdv_kernel",
+  };
   // The normal preload scheme is enabled for every kernel that is not
   // blacklisted. The cross core pattern is still analyzed and reported, but
   // it no longer gates the choice of the control flow scheme: it only

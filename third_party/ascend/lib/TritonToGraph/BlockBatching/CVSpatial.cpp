@@ -20,6 +20,10 @@ namespace {
 // unchanged. The guard checks the union of ORIGINAL program memory domains.
 // A full group makes that union exactly the enlarged tile's coordinates.
 class SpatialBuilder {
+  // No merge dimension is recorded. This alone does not prove that a
+  // value is invariant within a tile; widenUniform checks that separately.
+  static constexpr int NoMergeDim = -1;
+
   ModuleOp module;
   triton::FuncOp function;
   int axis;
@@ -43,7 +47,7 @@ class SpatialBuilder {
   }
   int dim(Value v) const {
     auto it = expanded.find(v);
-    return it == expanded.end() ? -1 : it->second;
+    return it == expanded.end() ? NoMergeDim : it->second;
   }
   RankedTensorType wider(Type old, int d) {
     auto t = dyn_cast<RankedTensorType>(old);
@@ -81,7 +85,7 @@ class SpatialBuilder {
       return it->second;
     auto type = wider(v.getType(), d);
     Operation *op = v.getDefiningOp();
-    if (!type || !op || dim(v) != -1 || depth > 128)
+    if (!type || !op || dim(v) != NoMergeDim || depth > 128)
       return {};
     Value result;
     if (auto c = dyn_cast<arith::ConstantOp>(op)) {
@@ -227,7 +231,7 @@ class SpatialBuilder {
           for (auto [init, arg, end, result] :
                llvm::zip(loop.getInitArgs(), loop.getRegionIterArgs(),
                          yield.getOperands(), loop.getResults())) {
-            int d = -1;
+            int d = NoMergeDim;
             if (failed(join({init, arg, end, result}, d)) ||
                 failed(mark(arg, d)) || failed(mark(result, d)))
               return failure();
@@ -254,7 +258,7 @@ class SpatialBuilder {
           int a = dim(dot.getA()), b = dim(dot.getB());
           if (a < 0 && b < 0)
             continue; // An outer recurrence may become known next iteration.
-          if (!((a == 0 && b == -1) || (a == -1 && b == 1)))
+          if (!((a == 0 && b == NoMergeDim) || (a == NoMergeDim && b == 1)))
             return reject("CV_SPATIAL_DOT_AXIS_NOT_PROVEN");
           int d = a == 0 ? 0 : 1;
           if (dim(dot.getC()) >= 0 && dim(dot.getC()) != d)
@@ -263,7 +267,7 @@ class SpatialBuilder {
             return failure();
           continue;
         }
-        int d = -1;
+        int d = NoMergeDim;
         if (failed(join(op->getOperands(), d)))
           return failure();
         if (d < 0)
@@ -415,33 +419,22 @@ class SpatialBuilder {
       rw.create<scf::YieldOp>(op->getLoc(), operands);
       return success();
     }
-    int d = -1;
+    int d = NoMergeDim;
     for (Value v : op->getOperands())
-      if (dim(v) != -1) {
-        if (d != -1 && d != dim(v))
+      if (dim(v) != NoMergeDim) {
+        if (d != NoMergeDim && d != dim(v))
           return reject("CV_SPATIAL_MIXED_AXES");
         d = dim(v);
       }
     if (auto dot = dyn_cast<triton::DotOp>(op)) {
       int a = dim(dot.getA()), b = dim(dot.getB());
-      if (!((a == 0 && b == -1) || (a == -1 && b == 1)))
+      if (!((a == 0 && b == NoMergeDim) || (a == NoMergeDim && b == 1)))
         return reject("CV_SPATIAL_DOT_AXIS_NOT_PROVEN");
       d = a == 0 ? 0 : 1;
-      if (dim(dot.getC()) != -1 && dim(dot.getC()) != d)
+      if (dim(dot.getC()) != NoMergeDim && dim(dot.getC()) != d)
         return reject("CV_SPATIAL_ACCUMULATOR_AXIS_NOT_PROVEN");
-      if (dim(dot.getC()) == -1) {
-        auto c = dot.getC().getDefiningOp<arith::ConstantOp>();
-        auto fp = c ? dyn_cast<DenseFPElementsAttr>(c.getValue())
-                    : DenseFPElementsAttr{};
-        auto integer = c ? dyn_cast<DenseIntElementsAttr>(c.getValue())
-                         : DenseIntElementsAttr{};
-        bool zero =
-            (fp && fp.isSplat() && fp.getSplatValue<APFloat>().isZero()) ||
-            (integer && integer.isSplat() &&
-             integer.getSplatValue<APInt>().isZero());
-        if (!zero)
-          return reject("CV_SPATIAL_REQUIRES_ZERO_ACCUMULATOR");
-      }
+      // A shared initial value must be proved invariant along the concatenated
+      // axis by materialize before it can be widened.
       Value acc = materialize(dot.getC(), d);
       if (!acc)
         return reject("CV_SPATIAL_UNIFORM_VALUE_NOT_PROVEN");
@@ -454,9 +447,9 @@ class SpatialBuilder {
       return success();
     }
     if (auto store = dyn_cast<triton::StoreOp>(op);
-        store && dim(store.getPtr()) == -1)
+        store && dim(store.getPtr()) == NoMergeDim)
       return reject("CV_SPATIAL_STORE_NOT_CONCATENATED");
-    if (d == -1) {
+    if (d == NoMergeDim) {
       rw.clone(*op, mapped);
       return success();
     }
@@ -484,7 +477,7 @@ class SpatialBuilder {
     SmallVector<Value> operands;
     for (Value v : op->getOperands()) {
       Value next = mapped.lookup(v);
-      if (!shape && isa<RankedTensorType>(v.getType()) && dim(v) == -1)
+      if (!shape && isa<RankedTensorType>(v.getType()) && dim(v) == NoMergeDim)
         next = widenUniform(v, d);
       if (!next)
         return reject("CV_SPATIAL_UNIFORM_VALUE_NOT_PROVEN");

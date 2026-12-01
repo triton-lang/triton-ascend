@@ -312,8 +312,11 @@ O rankTtir(const O &request) {
     if (!spatial &&
         contract.getBoolean("cv_empirical_short_batch").value_or(true))
       for (const O *row : ready)
+        // The short-batch speedup was measured with a batched matmul.
+        // Cloned rank-two programs must compete on their estimated cost.
         if (str(*row, "merge_kind") == "batch" &&
             integer(*row, "factor") == 2 &&
+            row->getBoolean("batched_dot").value_or(true) &&
             product(array(contract, "grid")) <= integer(*row, "cores") &&
             llvm::count_if(array(contract, "grid"),
                            [](const V &v) { return integer(v) > 1; }) == 1) {
@@ -345,10 +348,12 @@ O rankTtir(const O &request) {
 // A frontend estimate: these are relative costs, not final instruction counts.
 struct TtirWork {
   double vector = 0, vectorPath = 0, cube = 0, scalar = 0;
+  double serialLoopStalls = 0;
   double simt = 0;
   double loads = 0, stores = 0, readBytes = 0, writeBytes = 0;
   int64_t maxDotOutputExtent = 0;
   bool boundedLoops = false;
+  bool batchedDot = false;
 };
 
 // Seed launch dimensions, then let MLIR propagate all arithmetic ranges.
@@ -471,10 +476,50 @@ static double ttirIterations(Operation *op, DataFlowSolver &solver,
   return count;
 }
 
+// Advancing the origin of a block pointer preserves its strides. Follow a
+// loop-carried pointer only when every iteration preserves that same layout.
+static mlir::Value stripAdvances(mlir::Value ptr) {
+  while (auto advance = ptr.getDefiningOp<mlir::triton::AdvanceOp>())
+    ptr = advance.getPtr();
+  return ptr;
+}
+
+static int64_t blockPointerContiguity(mlir::Value ptr, RankedTensorType tile) {
+  while (true) {
+    ptr = stripAdvances(ptr);
+    if (auto make = ptr.getDefiningOp<mlir::triton::MakeTensorPtrOp>()) {
+      int64_t longest = 1;
+      for (auto [stride, extent] : llvm::zip(make.getStrides(), tile.getShape()))
+        if (matchPattern(stride, m_One()))
+          longest = std::max(longest, extent);
+      return longest;
+    }
+    scf::ForOp loop;
+    unsigned index;
+    if (auto arg = dyn_cast<BlockArgument>(ptr)) {
+      loop = dyn_cast<scf::ForOp>(arg.getOwner()->getParentOp());
+      if (!loop || arg.getArgNumber() == 0)
+        return 1;
+      index = arg.getArgNumber() - 1;
+    } else {
+      loop = ptr.getDefiningOp<scf::ForOp>();
+      if (!loop)
+        return 1;
+      index = cast<OpResult>(ptr).getResultNumber();
+    }
+    if (stripAdvances(loop.getBody()->getTerminator()->getOperand(index)) !=
+        loop.getRegionIterArgs()[index])
+      return 1;
+    ptr = loop.getInitArgs()[index];
+  }
+}
+
 static TtirWork ttirWork(ModuleOp module, const Profile &profile,
-                         const A &grid) {
+                         const A &grid, bool cv) {
   TtirWork work;
   DenseMap<mlir::Value, double> ready;
+  DenseMap<mlir::Value, double> loopReady;
+  DenseMap<Operation *, std::pair<double, double>> loopVectorCosts;
   mlir::triton::ModuleAxisInfoAnalysis axes(module);
   DataFlowSolver solver;
   solver.load<dataflow::DeadCodeAnalysis>();
@@ -501,6 +546,22 @@ static TtirWork ttirWork(ModuleOp module, const Profile &profile,
         ready[value] = end;
       work.vector += iterations * throughput;
       work.vectorPath = std::max(work.vectorPath, end);
+      // Separate top-level loops execute in sequence. Throughput from a later
+      // loop cannot fill a dependence stall in an earlier one. This matters
+      // when an independent CV batch clones each program's whole loop nest.
+      auto loop = dyn_cast<scf::ForOp>(op->getParentOp());
+      if (cv && loop && isa<mlir::triton::FuncOp>(loop->getParentOp())) {
+        double start = 0;
+        for (mlir::Value value : op->getOperands())
+          if (value.getParentBlock() == op->getBlock())
+            start = std::max(start, loopReady.lookup(value));
+        double finish = start + iterations * latency;
+        for (mlir::Value value : op->getResults())
+          loopReady[value] = finish;
+        auto &[throughputCost, pathCost] = loopVectorCosts[loop];
+        throughputCost += iterations * throughput;
+        pathCost = std::max(pathCost, finish);
+      }
     };
     Type type;
     if (op->getNumResults())
@@ -521,6 +582,9 @@ static TtirWork ttirWork(ModuleOp module, const Profile &profile,
       int64_t contiguous = info && !info->getContiguity().empty()
                                ? *llvm::max_element(info->getContiguity())
                                : 1;
+      if (cv && mlir::triton::isTensorPointerType(op->getOperand(0).getType()))
+        contiguous = blockPointerContiguity(op->getOperand(0),
+                                            cast<RankedTensorType>(type));
       double bytes = elements * std::max(8u, bits) / 8.0;
       // Account for fragmented transactions, without pretending unknown
       // pointer strides are a contiguous full-bandwidth DMA.
@@ -545,6 +609,7 @@ static TtirWork ttirWork(ModuleOp module, const Profile &profile,
       int64_t k = lhs.getShape().back(), n = rhs.getShape().back();
       work.maxDotOutputExtent = std::max({work.maxDotOutputExtent, m, n});
       double batch = double(lhs.getNumElements()) / (m * k);
+      work.batchedDot |= batch > 1;
       // Cube tile work; packing, conversion and scheduling are still estimates.
       work.cube += iterations * batch * std::ceil(m / 16.0) *
                    std::ceil(n / 16.0) * std::ceil(k / 16.0) * 16;
@@ -677,6 +742,10 @@ static TtirWork ttirWork(ModuleOp module, const Profile &profile,
     record(throughput, latency);
     return WalkResult::advance();
   });
+  for (const auto &entry : loopVectorCosts) {
+    auto [throughput, path] = entry.second;
+    work.serialLoopStalls += std::max(0.0, path - throughput);
+  }
   return work;
 }
 } // namespace mlir::triton::ascend::blockauto
@@ -761,7 +830,7 @@ std::string scoreBlockTtir(ModuleOp module, llvm::StringRef request) {
           "unsupported automatic selection target");
     Profile profile(cv);
     auto specialized = specializeTtir(module, input);
-    TtirWork work = ttirWork(*specialized, profile, grid);
+    TtirWork work = ttirWork(*specialized, profile, grid, cv);
     auto live = mlir::triton::cfg::estimatePeakLiveBytes(*specialized);
     // TTIR tensor liveness is a pressure estimate, never an actual UB proof.
     double pressure =
@@ -772,7 +841,8 @@ std::string scoreBlockTtir(ModuleOp module, llvm::StringRef request) {
         (work.readBytes + work.writeBytes) / profile.localBandwidth +
         (work.loads + work.stores) * 32;
     double compute =
-        std::max(work.vector, work.vectorPath) + work.cube + work.simt + 8;
+        std::max(work.vector + work.serialLoopStalls, work.vectorPath) +
+        work.cube + work.simt + 8;
     double perBlock = memory + compute + work.scalar;
     double waves = std::ceil(double(blocks) / cores);
     double score =
@@ -797,6 +867,8 @@ std::string scoreBlockTtir(ModuleOp module, llvm::StringRef request) {
                      {"cores", cores},
                      {"vector_work", work.vector},
                      {"cube_work", work.cube},
+                     {"batched_dot", work.batchedDot},
+                     {"serial_loop_stalls", work.serialLoopStalls},
                      {"max_dot_output_extent", work.maxDotOutputExtent},
                      {"vector_critical_path", work.vectorPath},
                      {"memory_cycles", memory},

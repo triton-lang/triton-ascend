@@ -24,7 +24,7 @@ def kernel(
     out_ptr
 ):
     pid = tl.program_id(0)
-    offset = pid * BLOCK_SIZE + tl.arange(0,BLOCK_SIZE)
+    offset = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     x = tl.load(x_ptr + offset)
     tl.store(out_ptr + offset, x)
 size = 1024 * 128

@@ -246,9 +246,12 @@ AI Core进行计算的时候要先将数据搬运至片上内存，而片上内�
 如果你关注Triton Ascend上 `configs=[]` 的推荐用法、自动Tiling的适用边界，可进一步参考 [Triton Ascend autotune使用指南](../autotune_guide.md)。
 
 **核心作用**
-自动遍历参数空间：针对BLOCK_SIZE、BLOCK_SIZE_SUB等constexpr类型的分块参数，批量测试不同取值的性能。
-性能基准对比：以算子的执行耗时为指标，筛选出适配当前硬件的最优参数。
-缓存调优结果：调优后的最优配置会被缓存，后续调用算子时直接复用，避免重复调优。
+
+- 自动遍历参数空间：针对BLOCK_SIZE、BLOCK_SIZE_SUB等constexpr类型的分块参数，批量测试不同取值的性能。
+
+- 性能基准对比：以算子的执行耗时为指标，筛选出适配当前硬件的最优参数。
+
+- 缓存调优结果：调优后的最优配置会被缓存，后续调用算子时直接复用，避免重复调优。
 
 **简单示例**
 
@@ -433,7 +436,7 @@ large or block number is more than what user expect due to multi-buffer feature 
 | --- | --- |
 | 编码前估算UB占用 | 单个tile的UB占用（bit）≈ tile元素数 × 每元素字节数 × buffer份数 × 8；实际还需叠加多个中间张量与对齐开销，应预留充足余量。建议BLOCK_SIZE_SUB从1024~4096起步并以autotune实测为准 |
 | 优先使用autotune | 用`triton.autotune`枚举多组BLOCK_SIZE（可含`multibuffer`开关）配置，由运行时自动选择不溢出且性能最优的组合，避免手工反复试错（参见本文档 [Triton Autotune自动调优](#triton-autotune自动调优) 章节） |
-| 关注multi-buffer影响 | 编译器默认开启存算并行（`multiBuffer=True`），多缓冲使UB占用按buffer份数成倍增加；UB紧张时在Config中设置`multibuffer=False`（参见本文档[存算并行](#存算并行) 章节） |
+| 关注multi-buffer影响 | 编译器默认开启存算并行（`multiBuffer=True`），多缓冲使UB占用按buffer份数成倍增加；UB紧张时在Config中设置`multibuffer=False`（参见本文档 [存算并行](#存算并行) 章节） |
 | 长序列分批处理 | 当序列长度导致单tile估算占用接近或超过UB上限时，在核函数内用for循环按序列维度分块load/计算/store，避免单次整段搬运 |
 
 UB占用估算示例：65536个float32元素（4Byte）、双缓冲（2份）时，仅该张量即需65536×4×2×8 = 4194304 bit，已超过Atlas A2系列产品可用的1572864 bit；按Atlas A2系列产品1572864 bit上限反推，单个float16张量、双缓冲下的理论上限约49152个元素（1572864÷8÷2÷2 = 49152）。

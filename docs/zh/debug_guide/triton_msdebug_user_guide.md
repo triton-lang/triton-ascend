@@ -375,7 +375,7 @@ Normally, 'memory read' will not read over 1024 bytes of data.
 
 修改上限前应先验证地址、元素类型和读取范围。
 
-#### `x`、`y`、`z` 地址与PC生命周期
+#### `x`、`y`、`output` 地址与PC生命周期
 
 以下是一个典型而非绝对的生命周期：
 

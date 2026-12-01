@@ -1147,10 +1147,13 @@ rewriteImpl(ModuleOp module, BatchRequest request,
         sharedCV |=
             !control.isVarying(dot.getA()) || !control.isVarying(dot.getB());
         // Broadcasting a loaded nonzero accumulator triggered a device
-        // exception in the packaged rank-three path. Only the canonical
-        // uniform zero initializer, or a lane-varying accumulator, is admitted.
+        // exception in the packaged rank-three path. Exactly one varying
+        // operand can only use rank-two spatial concatenation, whose proof must
+        // also establish that the accumulator can be widened along that axis.
+        bool oneOperandVaries =
+            control.isVarying(dot.getA()) != control.isVarying(dot.getB());
         if (!cvControlFlow && !control.isVarying(dot.getC())) {
-          if (!constantZero(dot.getC())) {
+          if (!constantZero(dot.getC()) && !oneOperandVaries) {
             diagnosticOp = op;
             return reject("CV_SHARED_ACCUMULATOR_NOT_VALIDATED");
           }

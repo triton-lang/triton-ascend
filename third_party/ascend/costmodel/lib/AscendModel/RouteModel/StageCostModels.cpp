@@ -3104,10 +3104,29 @@ static void priceGridStrideTailBodies(const LogicalStage &stage,
 static double
 applySuperBlock(const LogicalStage &stage, const StageResourceCycles &resources,
                 const StageImplementation &implementation,
-                const HardwareProfile &profile, double stageCycles,
-                std::vector<double> *indirectLoadTailBodies = nullptr) {
+                const HardwareProfile &profile,
+                std::vector<double> *predicatedTailBodies = nullptr,
+                std::string *formulaEvidence = nullptr) {
   if (stage.iterationCount == 0)
     return 0.0;
+
+  const int64_t groupSize = implementation.superblockFactor;
+  if (implementation.mode == StageMode::SIMT && !implementation.localScope &&
+      groupSize > 1 && resources.uniformScalarLoad > 0.0 &&
+      hasIndependentScalarReadBatch(
+          stage, profile.simt.simtUniformLoadGroupMaxReads)) {
+    if (predicatedTailBodies) {
+      predicatedTailBodies->reserve(groupSize - 1);
+      for (int64_t active = 1; active < groupSize; ++active)
+        predicatedTailBodies->push_back(scalarReadGroupBody(resources, active));
+    }
+    if (formulaEvidence)
+      *formulaEvidence += "+overlapped_scalar_read_group_wait";
+    return resources.setup + scalarReadGroupBody(resources, groupSize);
+  }
+
+  const double stageCycles =
+      estimateStage(stage, profile, implementation.mode, resources);
   if (implementation.mode != StageMode::SIMT ||
       implementation.superblockFactor == 1)
     return stageCycles;
@@ -3191,12 +3210,12 @@ applySuperBlock(const LogicalStage &stage, const StageResourceCycles &resources,
           otherIndirectLoad + programsInGroup * perProgramLoad;
       return estimateStage(stage, profile, implementation.mode, grouped);
     };
-    if (indirectLoadTailBodies && !stage.features.hasDot) {
-      indirectLoadTailBodies->reserve(implementation.superblockFactor - 1);
+    if (predicatedTailBodies && !stage.features.hasDot) {
+      predicatedTailBodies->reserve(implementation.superblockFactor - 1);
       // Keep the existing full-group prices for other resources in the tail.
       for (int64_t active = 1; active < implementation.superblockFactor;
            ++active)
-        indirectLoadTailBodies->push_back(
+        predicatedTailBodies->push_back(
             std::max(0.0, estimateGroup(active) - fixed));
     }
     return estimateGroup(implementation.superblockFactor);
@@ -4688,24 +4707,9 @@ StageCostEvaluator::evaluate(const StagePartition &partition,
       }
       if (resources->rowwiseReductionGroupBody > 0.0)
         cost.formulaEvidence += "+bounded_ttir_row_extent_surface";
-      cost.totalCycles =
-          applySuperBlock(executionStage, *resources, implementation, profile,
-                          estimateStage(executionStage, profile,
-                                        implementation.mode, *resources),
-                          &cost.predicatedTailBodyCycles);
-      if (implementation.mode == StageMode::SIMT &&
-          !implementation.localScope && factor > 1 &&
-          resources->uniformScalarLoad > 0.0 &&
-          hasIndependentScalarReadBatch(
-              executionStage, modeProfile.simtUniformLoadGroupMaxReads)) {
-        cost.totalCycles =
-            resources->setup + scalarReadGroupBody(*resources, factor);
-        cost.predicatedTailBodyCycles.reserve(factor - 1);
-        for (int64_t active = 1; active < factor; ++active)
-          cost.predicatedTailBodyCycles.push_back(
-              scalarReadGroupBody(*resources, active));
-        cost.formulaEvidence += "+overlapped_scalar_read_group_wait";
-      }
+      cost.totalCycles = applySuperBlock(
+          executionStage, *resources, implementation, profile,
+          &cost.predicatedTailBodyCycles, &cost.formulaEvidence);
       if (fitted.nativeSimdEnvelope)
         cost.formulaEvidence += "+native_simd_target_loop_completion";
       if (fitted.densityRange) {
@@ -4714,9 +4718,7 @@ StageCostEvaluator::evaluate(const StagePartition &partition,
             fitted.densityRange->second - fitted.densityRange->first;
         std::vector<double> upperTailBodies;
         const double high = applySuperBlock(
-            executionStage, upper, implementation, profile,
-            estimateStage(executionStage, profile, implementation.mode, upper),
-            &upperTailBodies);
+            executionStage, upper, implementation, profile, &upperTailBodies);
         cost.totalCycles = (cost.totalCycles + high) / 2;
         for (size_t i = 0; i < upperTailBodies.size(); ++i)
           cost.predicatedTailBodyCycles[i] =
@@ -4739,9 +4741,7 @@ StageCostEvaluator::evaluate(const StagePartition &partition,
           if (!fullResources)
             continue;
           const double unpartitionedTotal =
-              applySuperBlock(stage, *fullResources, implementation, profile,
-                              estimateStage(stage, profile, implementation.mode,
-                                            *fullResources));
+              applySuperBlock(stage, *fullResources, implementation, profile);
           cost.cvPartitionInefficiencyCorrectionCycles =
               (1.0 - cost.cvPartitionPayloadEfficiency) *
               std::max(0.0, unpartitionedTotal - cost.totalCycles);

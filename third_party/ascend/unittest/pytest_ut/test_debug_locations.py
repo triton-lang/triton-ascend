@@ -45,3 +45,43 @@ def test_overflow_check_does_not_inherit_assignment_name(monkeypatch):
     assert str(multiply_locations["i32"]) == str(named_location)
     assert assertion_locations == [str(source_location)]
     assert "tt.auto_overflow_assert" in str(module)
+
+
+@triton.jit
+def load_location_kernel(indices, weights, out, index, stride):
+    tmp0 = tl.load(indices + index * stride)
+    x = tl.load(weights + index, mask=index < stride, other=0.0)
+    y = tl.load(weights + index + 1)
+    alias = x
+    tl.store(out, tmp0.to(tl.float32) + alias + y)
+
+
+def test_load_assignment_names_only_the_loaded_values(monkeypatch):
+    pytest.importorskip("triton.backends.ascend.compiler")
+    monkeypatch.setenv("TRITON_DISABLE_LINE_INFO", "0")
+    target = GPUTarget("npu", "Ascend950", 0)
+    backend = make_backend(target)
+    options = backend.parse_options({"compile_mode": "simt_only", "debug": True, "sanitize_overflow": False})
+    context = ir.context()
+    ir.load_dialects(context)
+    backend.load_dialects(context)
+    source = ASTSource(load_location_kernel,
+                       {"indices": "*i64", "weights": "*fp32", "out": "*fp32", "index": "i32", "stride": "i32"})
+    module = source.make_ir(target, options, backend.get_codegen_implementation(options), backend.get_module_map(),
+                            context)
+
+    assignments = {"tmp0": [], "x": [], "y": [], "alias": []}
+
+    def collect(op):
+        if op.get_num_results() == 0:
+            return
+        value = op.get_result(0)
+        loc = str(value.get_loc())
+        for name in assignments:
+            if loc.startswith(f'loc("{name}"('):
+                assignments[name].append((op.get_name(), str(value.get_type())))
+
+    module.walk(collect)
+    assert assignments == {
+        "tmp0": [("tt.load", "i64")], "x": [("tt.load", "f32")], "y": [("tt.load", "f32")], "alias": []
+    }

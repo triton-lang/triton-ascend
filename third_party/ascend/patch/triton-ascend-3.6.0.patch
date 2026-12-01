@@ -513,7 +513,7 @@ index a3cf0ff0c..df22d9fe9 100644
      "void": 0,
  }
 diff --git a/python/triton/compiler/code_generator.py b/python/triton/compiler/code_generator.py
-index c572f81e3..4b4332368 100644
+index c572f81e3..73cb35fd5 100644
 --- a/python/triton/compiler/code_generator.py
 +++ b/python/triton/compiler/code_generator.py
 @@ -10,8 +10,16 @@ from dataclasses import dataclass
@@ -579,7 +579,22 @@ index c572f81e3..4b4332368 100644
          # dict of functions provided by the backend. Below are the list of possible functions:
          # Convert custom types not natively supported on HW.
          # convert_custom_types(input_tensor, dtype, fp_downcast_rounding=None, _builder=None)
-@@ -451,17 +481,19 @@ class CodeGenerator(ast.NodeVisitor):
+@@ -429,9 +459,12 @@ class CodeGenerator(ast.NodeVisitor):
+
+     @contextlib.contextmanager
+     def _name_loc_prefix(self, prefix):
++        previous = self.name_loc_as_prefix
+         self.name_loc_as_prefix = prefix
+-        yield
+-        self.name_loc_as_prefix = None
++        try:
++            yield
++        finally:
++            self.name_loc_as_prefix = previous
+
+     def _maybe_set_loc_to_name(self, val, name):
+         if isinstance(val, (ir.value, ir.block_argument)):
+@@ -451,17 +484,19 @@ class CodeGenerator(ast.NodeVisitor):
          self.lscope[name] = value
          self.local_defs[name] = value
  
@@ -605,7 +620,7 @@ index c572f81e3..4b4332368 100644
  
      def _find_carries(self, node, liveins, ignore: set[str] = set()):
          # create loop body block
-@@ -980,6 +1012,26 @@ class CodeGenerator(ast.NodeVisitor):
+@@ -980,6 +1015,26 @@ class CodeGenerator(ast.NodeVisitor):
                  return self.visit(node.orelse)
  
      def visit_With(self, node):
@@ -632,7 +647,7 @@ index c572f81e3..4b4332368 100644
          # Lower `with` statements by constructing context managers and calling their enter/exit hooks
          # Instantiate each context manager with builder injection
          cm_list = []
-@@ -1147,7 +1199,7 @@ class CodeGenerator(ast.NodeVisitor):
+@@ -1147,7 +1202,7 @@ class CodeGenerator(ast.NodeVisitor):
          flatten = False
          warp_specialize = False
          disable_licm = False
@@ -641,7 +656,7 @@ index c572f81e3..4b4332368 100644
              iterator = IteratorClass(*iter_args, **iter_kwargs)
              # visit iterator arguments
              # note: only `range` iterator is supported now
-@@ -1224,7 +1276,9 @@ class CodeGenerator(ast.NodeVisitor):
+@@ -1224,7 +1279,9 @@ class CodeGenerator(ast.NodeVisitor):
              if warp_specialize:
                  for_op.set_attr("tt.warp_specialize", self.builder.get_unit_attr())
              if disable_licm:
@@ -652,7 +667,7 @@ index c572f81e3..4b4332368 100644
  
              self.scf_stack.append(node)
              for_op_body = for_op.get_body(0)
-@@ -1286,7 +1340,7 @@ class CodeGenerator(ast.NodeVisitor):
+@@ -1286,7 +1343,7 @@ class CodeGenerator(ast.NodeVisitor):
          args = inspect.getcallargs(fn.fn, *args, **kwargs)
          args = [args[name] for name in fn.arg_names]
          for i, arg in enumerate(args):
@@ -661,7 +676,7 @@ index c572f81e3..4b4332368 100644
                  args[i] = language.core.constexpr(arg)
          args_cst = find_paths_if(args, lambda _, x: _is_constexpr(x))
          args_cst = {path: get_iterable_path(args, path) for path in args_cst}
-@@ -1340,6 +1394,11 @@ class CodeGenerator(ast.NodeVisitor):
+@@ -1340,6 +1397,11 @@ class CodeGenerator(ast.NodeVisitor):
              return self.call_JitFunction(fn, args, kws)
          if (hasattr(fn, '__self__') and _is_triton_value(fn.__self__)) or language.core.is_builtin(fn) or isinstance(
                  fn, ConstexprFunction):
@@ -673,7 +688,7 @@ index c572f81e3..4b4332368 100644
              extra_kwargs = dict()
  
              if isinstance(fn, ConstexprFunction):
-@@ -1355,6 +1414,9 @@ class CodeGenerator(ast.NodeVisitor):
+@@ -1355,6 +1417,9 @@ class CodeGenerator(ast.NodeVisitor):
                  # builtin functions return plain tuples for readability
                  if isinstance(ret, tuple):
                      ret = language.tuple(ret)
@@ -683,7 +698,45 @@ index c572f81e3..4b4332368 100644
                  return ret
              except Exception as e:
                  if knobs.compilation.front_end_debugging:
-@@ -1594,6 +1656,7 @@ class CodeGenerator(ast.NodeVisitor):
+@@ -1399,17 +1464,27 @@ class CodeGenerator(ast.NodeVisitor):
+                 error_message.append(mur)
+             raise CompilationError(self.jit_fn.src, node, " ".join(error_message))
+
+-        kws = dict(self.visit(keyword) for keyword in node.keywords)
+-        args = []
+-        for arg in node.args:
+-            if isinstance(arg, ast.Starred):
+-                arg = self.visit(arg.value)
+-                assert isinstance(arg, language.core.tuple)
+-                args.extend(arg.values)
+-            else:
+-                args.append(self.visit(arg))
++        load_name = None
++        if fn is language.load and getattr(self.builder.options, "compile_mode", None) == "simt_only":
++            load_name = self.name_loc_as_prefix
++
++        # The address, mask and casts generated for a load are not assignments
++        # to the loaded variable. Preserve their source coordinates only.
++        with self._name_loc_prefix(None) if load_name is not None else contextlib.nullcontext():
++            kws = dict(self.visit(keyword) for keyword in node.keywords)
++            args = []
++            for arg in node.args:
++                if isinstance(arg, ast.Starred):
++                    arg = self.visit(arg.value)
++                    assert isinstance(arg, language.core.tuple)
++                    args.extend(arg.values)
++                else:
++                    args.append(self.visit(arg))
+
+-        return self.call_Function(node, fn, args, kws)
++            result = self.call_Function(node, fn, args, kws)
++        if load_name is not None:
++            self._maybe_set_loc_to_name(result, load_name)
++        return result
+
+     def visit_Constant(self, node):
+         return constexpr(node.value)
+@@ -1594,6 +1669,7 @@ class CodeGenerator(ast.NodeVisitor):
          ttgl.static_print: static_executor(print),
          int: static_executor(int),
          len: static_executor(len),

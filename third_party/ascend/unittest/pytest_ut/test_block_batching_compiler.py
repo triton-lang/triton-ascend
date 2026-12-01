@@ -17,6 +17,63 @@ pytestmark = pytest.mark.backend('native')
 # Normalized computation domains
 
 
+def _shared_accumulator_ir(direction, initializer):
+    path = Path(__file__).parents[1] / 'Conversion/General/BlockBatching/cv.mlir'
+    section = 'n' if direction == 'n' else 'm'
+    source = path.read_text().split(f'//--- cv-spatial-{section}.mlir\n')[1].split('//---')[0]
+    source = source.replace('%limit: i32)', '%limit: i32, %init: !tt.ptr<f32>)')
+    if direction == 'batch':
+        source = source.replace('%bp = tt.addptr %yp, %boff', '%bp = tt.addptr %yp, %coff')
+    if initializer == 'constant':
+        setup = '%initial = arith.constant dense<1.25> : tensor<4x4xf32>'
+    elif initializer == 'scalar':
+        setup = '''%loaded = tt.load %init : !tt.ptr<f32>
+    %initial = tt.splat %loaded : f32 -> tensor<4x4xf32>'''
+    elif initializer == 'matrix':
+        pointer = '%ap' if direction == 'n' else '%bp'
+        setup = f'%initial = tt.load {pointer} : tensor<4x4x!tt.ptr<f32>>'
+    else:
+        axis, shape = (0, '1x4') if initializer == 'column' else (1, '4x1')
+        setup = f'''%ip = tt.splat %init : !tt.ptr<f32> -> tensor<4x!tt.ptr<f32>>
+    %ix = tt.addptr %ip, %range : tensor<4x!tt.ptr<f32>>, tensor<4xi32>
+    %loaded = tt.load %ix : tensor<4x!tt.ptr<f32>>
+    %expanded = tt.expand_dims %loaded {{axis = {axis} : i32}} : tensor<4xf32> -> tensor<{shape}xf32>
+    %initial = tt.broadcast %expanded : tensor<{shape}xf32> -> tensor<4x4xf32>'''
+    return source.replace('    %dot =', f'    {setup}\n    %dot =').replace('%a, %b, %zero,', '%a, %b, %initial,')
+
+
+@pytest.mark.parametrize('factor', [2, 4])
+@pytest.mark.parametrize('direction,initializer', [('m', 'constant'), ('m', 'scalar'), ('m', 'column'),
+                                                   ('n', 'constant'), ('n', 'scalar'), ('n', 'row')])
+def test_spatial_widens_shared_accumulator(tmp_path, factor, direction, initializer):
+    module = parse(tmp_path, _shared_accumulator_ir(direction, initializer))
+    report = dict(ascend.passes.ttir.rewrite_block_batching(module, factor, 0, 'semantic_only', True, None))
+    assert report['compile_status'] == 'REWRITTEN', report
+    assert report['cv_lowering'] == f'{direction}_concat_matmul'
+    assert module.verify()
+    dot, = [line for line in str(module).splitlines() if ' = tt.dot ' in line]
+    a, b, c = ((f'{4 * factor}x4', '4x4', f'{4 * factor}x4') if direction == 'm' else
+               ('4x4', f'4x{4 * factor}', f'4x{4 * factor}'))
+    assert f'tensor<{a}xf32> * tensor<{b}xf32> -> tensor<{c}xf32>' in dot
+
+
+@pytest.mark.parametrize('direction,initializer,reason', [
+    ('m', 'matrix', 'CV_SPATIAL_UNIFORM_VALUE_NOT_PROVEN'),
+    ('m', 'row', 'CV_SPATIAL_UNIFORM_VALUE_NOT_PROVEN'),
+    ('n', 'column', 'CV_SPATIAL_UNIFORM_VALUE_NOT_PROVEN'),
+    ('n', 'matrix', 'CV_SPATIAL_UNIFORM_VALUE_NOT_PROVEN'),
+    ('batch', 'constant', 'CV_SHARED_ACCUMULATOR_NOT_VALIDATED'),
+    ('batch', 'scalar', 'CV_SHARED_ACCUMULATOR_NOT_VALIDATED'),
+])
+def test_shared_accumulator_keeps_unproven_paths_rejected(tmp_path, direction, initializer, reason):
+    module = parse(tmp_path, _shared_accumulator_ir(direction, initializer))
+    before = str(module)
+    report = dict(ascend.passes.ttir.rewrite_block_batching(module, 2, 0, 'semantic_only', True, None))
+    assert report['compile_status'] == 'REJECTED', report
+    assert report['reason'] == reason, report
+    assert str(module) == before
+
+
 def test_default_batch_mma_keeps_control_flow_on_existing_lowering(tmp_path):
     path = Path(__file__).parents[1] / 'Conversion/General/BlockBatching/cv.mlir'
     source = path.read_text().split('//--- cv-batch-loop.mlir\n')[1]

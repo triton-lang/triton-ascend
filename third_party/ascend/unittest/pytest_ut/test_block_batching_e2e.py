@@ -88,6 +88,38 @@ def _independent_rows(X, Y, O, N, SX, SO, B: tl.constexpr):
 
 
 @triton.jit
+def shared_spatial_initializer(A, B, Bias, C, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr,
+                               DIRECTION: tl.constexpr, INIT: tl.constexpr, ACTIVATE: tl.constexpr,
+                               T: tl.constexpr = 32):
+    local = tl.arange(0, T)
+    rows = tl.arange(0, T)
+    cols = tl.arange(0, T)
+    ks = tl.arange(0, T)
+    if DIRECTION == 'm':
+        rows = tl.program_id(0) * T + rows
+    else:
+        cols = tl.program_id(0) * T + cols
+    a = tl.load(A + rows[:, None] * K + ks[None, :], (rows[:, None] < M) & (ks[None, :] < K), 0)
+    b = tl.load(B + ks[:, None] * N + cols[None, :], (ks[:, None] < K) & (cols[None, :] < N), 0)
+    if INIT == 'constant':
+        initial = tl.full((T, T), 1.25, tl.float32)
+    elif INIT == 'scalar':
+        initial = tl.full((T, T), 0, tl.float32) + tl.load(Bias)
+    elif INIT == 'matrix':
+        initial = tl.load(Bias + local[:, None] * T + local[None, :])
+    elif INIT == 'row':
+        bias = tl.load(Bias + local, local < M, 0)
+        initial = tl.broadcast_to(bias[:, None], (T, T))
+    else:
+        bias = tl.load(Bias + local, local < N, 0)
+        initial = tl.broadcast_to(bias[None, :], (T, T))
+    value = tl.dot(a, b, initial, input_precision='ieee')
+    if ACTIVATE:
+        value = value / (1 + tl.exp(-value))
+    tl.store(C + rows[:, None] * N + cols[None, :], value, (rows[:, None] < M) & (cols[None, :] < N))
+
+
+@triton.jit
 def batched_dot_grid(A, B, C, AXIS: tl.constexpr, TILE: tl.constexpr = 32):
     x, y, z = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     p = x + tl.num_programs(0) * (y + tl.num_programs(1) * z)
@@ -377,6 +409,77 @@ class TestVV:
             assert selection['selected_factor'] in (1, 2, 4)
             assert selection['candidate_plan']['candidates']
             assert selection['model'] == 'ttir-relative-v3'
+
+    @pytest.mark.parametrize('dtype', [torch.float16, torch.bfloat16])
+    @pytest.mark.parametrize('factor', [2, 4, 'auto'])
+    @pytest.mark.parametrize('activate', [False, True])
+    def test_spatial_m_shared_bias(self, dtype, factor, activate):
+        self._check_shared_spatial_initializer('m', 4096, dtype, factor, 'column', activate)
+
+    @pytest.mark.parametrize('dtype', [torch.float16, torch.bfloat16])
+    @pytest.mark.parametrize('factor', [2, 4, 'auto'])
+    @pytest.mark.parametrize('activate', [False, True])
+    def test_spatial_n_shared_bias(self, dtype, factor, activate):
+        self._check_shared_spatial_initializer('n', 4096, dtype, factor, 'row', activate)
+
+    @pytest.mark.parametrize('m,initializer', [(4096, 'constant'), (4096, 'scalar'), (4093, 'column'), (4097, 'column'),
+                                               (4096, 'matrix')])
+    def test_spatial_m_initializer_boundaries(self, m, initializer):
+        self._check_shared_spatial_initializer('m', m, torch.float16, 4, initializer, False)
+
+    @pytest.mark.parametrize('n,initializer', [(4096, 'constant'), (4096, 'scalar'), (4093, 'row'), (4097, 'row'),
+                                               (4096, 'matrix'), (4096, 'column')])
+    def test_spatial_n_initializer_boundaries(self, n, initializer):
+        self._check_shared_spatial_initializer('n', n, torch.float16, 4, initializer, False)
+
+    def _check_shared_spatial_initializer(self, direction, extent, dtype, factor, initializer, activate):
+        m, n = (extent, 32) if direction == 'm' else (32, extent)
+        k = 32
+        a = torch.empty((m, k), device='npu', dtype=dtype)
+        b = torch.empty((k, n), device='npu', dtype=dtype)
+        bias = torch.empty((32, 32) if initializer == 'matrix' else (32, ), device='npu')
+        storage = torch.full((m * n + 64, ), -12345., device='npu')
+        out = storage[32:-32].view(m, n)
+        for seed in range(3):
+            generator = torch.Generator().manual_seed(3700 + seed)
+            acpu = (torch.randn((m, k), generator=generator) * 0.25).to(dtype)
+            bcpu = (torch.randn((k, n), generator=generator) * 0.25).to(dtype)
+            initial = torch.randn(bias.shape, generator=generator) * 4
+            if seed == 1:
+                acpu.zero_()  # Isolate bias initialization from matrix products.
+            elif seed == 2:
+                initial.zero_()  # A loaded zero remains a runtime value.
+            a.copy_(acpu)
+            b.copy_(bcpu)
+            bias.copy_(initial)
+            expected = acpu.float() @ bcpu.float()
+            if initializer == 'constant':
+                expected += 1.25
+            elif initializer == 'scalar':
+                expected += initial[0]
+            elif initializer == 'matrix':
+                expected += initial.repeat(triton.cdiv(m, 32), triton.cdiv(n, 32))[:m, :n]
+            elif initializer == 'row':
+                expected += initial.repeat(triton.cdiv(m, 32))[:m, None]
+            else:
+                expected += initial.repeat(triton.cdiv(n, 32))[:n]
+            if activate:
+                expected = torch.nn.functional.silu(expected)
+            out.fill_(float('nan'))
+            kernel = shared_spatial_initializer[(triton.cdiv(extent,
+                                                             32), )](a, b, bias, out, m, n, k, direction, initializer,
+                                                                     activate, block_batching_factor=factor)
+            torch.npu.synchronize()
+            torch.testing.assert_close(out.cpu(), expected, rtol=1e-3, atol=1e-3)
+            assert (storage[:32] == -12345).all() and (storage[-32:] == -12345).all()
+            unsupported = initializer == 'matrix' or (direction == 'n' and initializer == 'column')
+            if unsupported or (factor != 'auto' and triton.cdiv(extent, 32) % factor):
+                assert kernel.last_launch['applied_factor'] == 1
+            elif factor != 'auto':
+                assert_applied(kernel, factor)
+                assert kernel.block_batching['cv_lowering'] == f'{direction}_concat_matmul'
+            else:
+                assert kernel.last_launch['applied_factor'] in (1, 2, 4)
 
     def test_graph_capture_uses_baseline(self):
         x = torch.arange(1024, device='npu', dtype=torch.float32)

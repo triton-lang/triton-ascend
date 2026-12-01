@@ -17,6 +17,7 @@ BACKEND = Path(__file__).resolve().parents[2] / "backend"
 
 _ARCH_FUNCTIONS = {
     "_match_arch_entry",
+    "_resolve_arch",
     "arch_generation",
     "is_register_based_arch",
     "rf_size_in_kbytes_for_arch",

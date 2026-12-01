@@ -98,6 +98,18 @@ def test_load_store(param_list):
     test_common.validate_cmp(dtype, y_cal, y_ref)
 
 
+@pytest.mark.parametrize("output_dtype, expected_bytes", [
+    pytest.param(torch.bool, [0, 1, 1, 1], id="bool"),
+    pytest.param(torch.int8, [0, 2, 0, 0], id="int8"),
+])
+def test_store_int32_to_byte_output(output_dtype, expected_bytes):
+    values = torch.tensor([0, 2, 256, -256], dtype=torch.int32, device="npu")
+    out = torch.empty_like(values, dtype=output_dtype)
+    n = values.numel()
+    triton_load_store[(1, )](values, out, n, n, n)
+    assert out.view(torch.uint8).cpu().tolist() == expected_bytes
+
+
 @pytest.mark.parametrize('param_list', [
     ['float32', (8, 4, 16, 16)],
     ['float16', (8, 4, 16, 16)],

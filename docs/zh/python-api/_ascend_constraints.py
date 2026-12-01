@@ -501,11 +501,7 @@ CONSTRAINTS = {
         "example": "triton.language.broadcast_to",
     },
     "triton.language.cast": {
-        "constraints": [
-            "``fp_downcast_rounding``: When converting to ``tl.hifloat8``, ``rta`` "
-            "(round to nearest with ties away from zero) is the default. ``hybrid`` "
-            "uses hardware-defined thresholds to decide when to round up the magnitude.",
-        ],
+        "constraints": [],
         "dtype_support":
         """
             +-------------------------------------+-------+------+--------+-------+--------+-------+--------+-------+------+------+------+------+------------+-------------+----------+------+
@@ -516,6 +512,21 @@ CONSTRAINTS = {
             | Ascend 950PR&950DT products         | √     | √    | √      | √     | √      | √     | √      | √     | √    | √    | ×    | √    | √          | √           |    √     | √    |
             +-------------------------------------+-------+------+--------+-------+--------+-------+--------+-------+------+------+------+------+------------+-------------+----------+------+
             """,
+        "replace_docstring": [
+            "Casts a tensor to the given :code:`dtype`.",
+            "",
+            ":param dtype: The target data type.",
+            ":type dtype: tl.dtype",
+            ":param fp_downcast_rounding: The rounding mode for downcasting floating-point values.",
+            "  For conversions to :code:`tl.hifloat8`, :code:`\"rta\"` (round to nearest with ties away from zero)",
+            "  is the default. :code:`\"hybrid\"` uses hardware-defined thresholds to decide when",
+            "  to round up the magnitude. Other floating-point downcasts support :code:`\"rtne\"`",
+            "  (round to nearest, ties to even) and :code:`\"rtz\"` (round towards zero).",
+            ":type fp_downcast_rounding: str, optional",
+            ":param bitcast: If true, the tensor is bitcasted to the given",
+            "  :code:`dtype`, instead of being numerically casted.",
+            ":type bitcast: bool, optional",
+        ],
         "example":
         "triton.language.cast",
     },

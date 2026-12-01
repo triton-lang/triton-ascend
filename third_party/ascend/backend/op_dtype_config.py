@@ -59,9 +59,7 @@
 FP8E4_DTYPES = ["fp8e4nv", "fp8e4b8", "fp8e4b15"]
 FP8E5_DTYPES = ["fp8e5", "fp8e5b16"]
 
-# The scalar-dtype columns of the documented ``dtype_support`` tables, in
-# table order. Each rule's "unsupported" list is a subset of this universe; the
-# accepted dtypes for a rule are the complement of that list.
+# Common scalar dtypes in table order, used to derive fallback support lists.
 ALL_SCALAR_DTYPES = [
     "uint8",
     "int8",
@@ -77,7 +75,6 @@ ALL_SCALAR_DTYPES = [
     "bf16",
     "fp8e4m3",
     "fp8e5m2",
-    "hif8",
     "bool",
 ]
 

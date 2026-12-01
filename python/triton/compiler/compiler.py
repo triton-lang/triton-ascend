@@ -224,6 +224,11 @@ class CompileTimer:
 
 
 def compile(src, target=None, options=None, _env_vars=None):
+    return _compile(src, target, options, _env_vars)
+
+
+def _compile(source, target, options, env_vars, *, retry_options=None):
+    src = source
     compilation_listener = knobs.compilation.listener
     if compilation_listener:
         timer = CompileTimer()
@@ -239,10 +244,15 @@ def compile(src, target=None, options=None, _env_vars=None):
         context = ir.context()
         src = IRSource(src, context, backend)
 
-    extra_options = src.parse_options()
-    options = backend.parse_options(dict(options or dict(), **extra_options))
+    # A retry has already resolved its backend options, including overrides
+    # that apply to this attempt only.
+    if retry_options is None:
+        extra_options = src.parse_options()
+        options = backend.parse_options(dict(options or dict(), **extra_options))
+    else:
+        options = retry_options
     # create cache manager
-    env_vars = get_cache_invalidating_env_vars() if _env_vars is None else _env_vars
+    env_vars = get_cache_invalidating_env_vars() if env_vars is None else env_vars
     key = get_cache_key(src, backend, options, env_vars=env_vars)
     hash = hashlib.sha256(key.encode("utf-8")).hexdigest()
     fn_cache_manager = get_cache_manager(hash)
@@ -321,7 +331,19 @@ def compile(src, target=None, options=None, _env_vars=None):
     if compilation_listener:
         timer.finished_ir_initialization()
     for ext, compile_ir in list(stages.items())[first_stage:]:
-        next_module = compile_ir(module, metadata)
+        try:
+            next_module = compile_ir(module, metadata)
+        except Exception as error:
+            fallback_options = getattr(backend, "get_compile_fallback_options", None)
+            if retry_options is not None or fallback_options is None:
+                raise
+            fallback = fallback_options(options, ext, error, metadata)
+            if fallback is None:
+                raise
+            try:
+                return _compile(source, target, None, env_vars, retry_options=fallback)
+            except Exception as fallback_error:
+                raise fallback_error from error
         ir_filename = f"{file_name}.{ext}"
         if fn_override_manager is None:
             # Users can override kernels at scale by setting `ir_override` in autotune config

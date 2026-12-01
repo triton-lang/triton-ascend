@@ -42,8 +42,9 @@ from triton.language.core import (
     tensor,
     _unwrap_if_constexpr,
 )
+from ._decorator import experimental
 from .core import buffer, _row_major_strides
-from .dma import _boolean, _unit_flag_args
+from .dma import _boolean, _is_fp8_buffer, _unit_flag_args
 
 __all__ = ["MxFormat", "mmad", "mmad_l0", "mmad_mx"]
 
@@ -124,6 +125,7 @@ def _logical_shape(shape):
     raise ValueError("tla.mmad buffers must be 2-D ND or 4-D zN")
 
 
+@experimental(when=lambda a, b, *args, **kwargs: _is_fp8_buffer(a) or _is_fp8_buffer(b), feature="FP8")
 @builtin
 def mmad(a, b, acc, transpose_a=False, transpose_b=False, clear_accum=False, unit_flag_ctrl=None, *,
          unit_flag_group_id=None, real_m=None, real_k=None, real_n=None, _semantic=None):
@@ -141,6 +143,8 @@ def mmad(a, b, acc, transpose_a=False, transpose_b=False, clear_accum=False, uni
     :param acc: L0C accumulator with logical shape ``(real_m, real_n)``. Its
         element type must be a backend-supported accumulator type for ``a``
         and ``b``.
+        On Ascend950, matching experimental FP8 inputs (`tl.float8e4nv`
+        or `tl.float8e5`) use a float32 accumulator.
     :type acc: tla.buffer
     :param transpose_a: Compile-time native A-transpose flag. Defaults to
         ``False``. The transpose is carried by MMAD rather than a separate

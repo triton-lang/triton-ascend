@@ -975,24 +975,22 @@ FailureOr<PtrInfo> PtrAnalysis::parseAddPtr(triton::AddPtrOp op) {
 }
 
 FailureOr<PtrInfo> PtrAnalysis::parseBitcast(triton::BitcastOp op) {
-  // A scalar cast is already an exact base, including across element widths.
-  // Do not reinterpret offsets accumulated before that scalar boundary.
-  if (isa<triton::PointerType>(op.getType()))
-    return buildPointerInfo(op.getResult(), builder);
-
-  // Reusing offsets requires identical shapes and encodings. The verifier
-  // permits compatible dynamic shapes and an encoding on only one side.
-  auto sourceType = cast<RankedTensorType>(op.getSrc().getType());
-  auto targetType = cast<RankedTensorType>(op.getType());
-  if (sourceType.getShape() != targetType.getShape() ||
-      sourceType.getEncoding() != targetType.getEncoding())
-    return failure();
-  // The verifier guarantees pointer elements with the same address space.
-  auto sourcePtrType = cast<triton::PointerType>(sourceType.getElementType());
-  auto targetPtrType = cast<triton::PointerType>(targetType.getElementType());
+  Type sourcePtrType = op.getSrc().getType();
+  Type targetPtrType = op.getType();
+  auto targetTensor = dyn_cast<RankedTensorType>(targetPtrType);
+  if (targetTensor) {
+    auto sourceTensor = cast<RankedTensorType>(sourcePtrType);
+    // Offset reuse requires identical shapes and encodings.
+    if (sourceTensor.getShape() != targetTensor.getShape() ||
+        sourceTensor.getEncoding() != targetTensor.getEncoding())
+      return failure();
+    sourcePtrType = sourceTensor.getElementType();
+    targetPtrType = targetTensor.getElementType();
+  }
 
   // Restrict element-unit conversion to the supported storage widths.
-  auto storageWidth = [](Type type) -> unsigned {
+  auto storageWidth = [](Type ptrType) -> unsigned {
+    Type type = cast<triton::PointerType>(ptrType).getPointeeType();
     if (!isa<IntegerType, FloatType>(type))
       return 0;
     // Boolean pointers address bytes, including before bool-to-i8 lowering.
@@ -1001,59 +999,101 @@ FailureOr<PtrInfo> PtrAnalysis::parseBitcast(triton::BitcastOp op) {
     unsigned width = type.getIntOrFloatBitWidth();
     return width == 8 || width == 16 || width == 32 || width == 64 ? width : 0;
   };
-  unsigned sourceElementWidth = storageWidth(sourcePtrType.getPointeeType());
-  unsigned targetElementWidth = storageWidth(targetPtrType.getPointeeType());
-  if (!sourceElementWidth || !targetElementWidth)
+  unsigned sourceElementWidth = storageWidth(sourcePtrType);
+  unsigned targetElementWidth = storageWidth(targetPtrType);
+  if (!sourceElementWidth || !targetElementWidth) {
+    // An opaque scalar cast can still serve as an exact address.
+    if (!targetTensor)
+      return buildPointerInfo(op.getResult(), builder);
     return failure();
+  }
 
-  // Recover the base and element offsets of the source pointer tensor.
+  // Recover the base and element offsets of the source pointer.
   auto sourceInfo = analyze(op.getSrc());
   if (failed(sourceInfo))
     return failure();
-  assert(!sourceInfo->block && "a pointer tensor cannot carry block metadata");
+  assert(!sourceInfo->block &&
+         "an ordinary pointer cannot carry block metadata");
   PtrInfo info = *sourceInfo;
   builder.setInsertionPoint(op);
+
+  // Imported scalar facts can carry the complete offset without an origin.
+  if (!targetTensor && !info.offsets.scalarOffset) {
+    auto origin = materializeOffsetAt(info.offsets, {}, builder, op.getLoc());
+    if (failed(origin))
+      return failure();
+    info.offsets.scalarOffset = *origin;
+  }
 
   // Equal-width casts reuse offsets; other casts must change their units.
   if (sourceElementWidth != targetElementWidth) {
     // Rescaling uses a dense factor tensor and therefore needs static extents.
-    if (!targetType.hasStaticShape())
+    if (targetTensor && !targetTensor.hasStaticShape())
       return failure();
     uint64_t ratio = std::max(sourceElementWidth, targetElementWidth) /
                      std::min(sourceElementWidth, targetElementWidth);
     bool widenElement = sourceElementWidth < targetElementWidth;
-    // Materialize the complete offset and the element-size conversion factor.
-    auto full = materializeFullOffset(
-        info.offsets, addressStorageType(info.offsets.valueType, builder),
-        builder, op.getLoc());
-    if (failed(full))
-      return failure();
-    auto fullType = cast<RankedTensorType>((*full).getType());
-    Value factor = builder.create<arith::ConstantOp>(
-        op.getLoc(), DenseIntElementsAttr::get(fullType, int64_t(ratio)));
-    if (widenElement) {
-      // The caller guarantees that the complete displacement is divisible at
-      // runtime. Individual strides still need a proof before we reuse them.
-      info.offsets.fullOffsets =
-          builder.create<arith::DivSIOp>(op.getLoc(), *full, factor)
-              .getResult();
-      divideDecomposition(info.offsets, ratio, builder, op.getLoc());
+    if (widenElement && !canDivideDecomposition(info.offsets, ratio)) {
+      if (auto offset = findNondivisibleOffset(info.offsets, ratio))
+        return op.emitOpError()
+               << "widening pointer bitcast requires offsets divisible by "
+               << ratio << " in source elements, but found " << *offset;
+      op.emitWarning()
+          << "cannot prove that all offsets of this widening pointer bitcast "
+             "are divisible by "
+          << ratio << " in source elements. Ensure divisibility at runtime";
+    }
+    if (!targetTensor) {
+      // A scalar pointer has a single displacement in destination elements.
+      OpFoldResult offset = info.offsets.scalarOffset;
+      if (widenElement) {
+        offset = divideIndex(offset, ratio, builder, op.getLoc());
+      } else {
+        ConcreteArithmetic arithmetic{builder.getIndexType(), builder,
+                                      op.getLoc()};
+        auto scaled = arithmetic.multiply(offset, builder.getIndexAttr(ratio));
+        if (failed(scaled))
+          return failure();
+        offset = *scaled;
+      }
+      info.offsets.scalarOffset = offset;
+      info.offsets.fullOffsets = offset;
     } else {
-      // Smaller elements scale up both the complete offset and its descriptor.
-      Value scaled = builder.create<arith::MulIOp>(op.getLoc(), *full, factor);
-      auto offsets =
-          scaleOffsetInfo(scaled, info.offsets, builder.getIndexAttr(ratio),
-                          builder, op.getLoc());
-      if (failed(offsets))
+      // Materialize the complete offset and the element-size conversion factor.
+      auto full = materializeFullOffset(
+          info.offsets, addressStorageType(info.offsets.valueType, builder),
+          builder, op.getLoc());
+      if (failed(full))
         return failure();
-      info.offsets = std::move(*offsets);
+      auto fullType = cast<RankedTensorType>((*full).getType());
+      Value factor = builder.create<arith::ConstantOp>(
+          op.getLoc(), DenseIntElementsAttr::get(fullType, int64_t(ratio)));
+      if (widenElement) {
+        // The caller guarantees that the complete displacement is divisible at
+        // runtime. Individual strides still need a proof before we reuse them.
+        info.offsets.fullOffsets =
+            builder.create<arith::DivSIOp>(op.getLoc(), *full, factor)
+                .getResult();
+        divideDecomposition(info.offsets, ratio, builder, op.getLoc());
+      } else {
+        // Smaller elements scale up both the complete offset and its
+        // descriptor.
+        Value scaled =
+            builder.create<arith::MulIOp>(op.getLoc(), *full, factor);
+        auto offsets =
+            scaleOffsetInfo(scaled, info.offsets, builder.getIndexAttr(ratio),
+                            builder, op.getLoc());
+        if (failed(offsets))
+          return failure();
+        info.offsets = std::move(*offsets);
+      }
     }
   }
 
   // Express scalar or per-lane bases in the destination pointer type.
-  Type baseType = info.hasScalarBase() ? Type(targetPtrType) : Type(targetType);
+  Type baseType = info.hasScalarBase() ? targetPtrType : op.getType();
   if (info.base == op.getSrc()) {
-    // This cast already is the retyped per-lane base. Reuse it when consumers
+    // This cast already is the retyped base. Reuse it when consumers
     // follow the base back through pointer analysis.
     info.base = op.getResult();
   } else if (info.base.getType() != baseType) {

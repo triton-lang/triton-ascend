@@ -576,6 +576,35 @@ OpFoldResult inferAxisStride(ArrayRef<SubAxisInfo> subAxes,
 }
 
 // Divisibility proofs and exact unit conversion.
+std::optional<int64_t> findNondivisibleOffset(const OffsetInfo &info,
+                                              int64_t divisor) {
+  if (!info.hasStructuredDecomposition() ||
+      llvm::is_contained(info.getShape(), 0))
+    return std::nullopt;
+  auto origin = getIntegerConstant(info.scalarOffset, 64);
+  if (failed(origin))
+    return std::nullopt;
+  if (origin->getSExtValue() % divisor)
+    return origin->getSExtValue();
+
+  // With all coordinates zero except one digit set to one, the displacement
+  // is origin + stride. Such a lane exists only when the digit has size > 1.
+  for (auto [axis, extent] : llvm::zip_equal(info.axes, info.getShape())) {
+    SubAxisInfo linear{extent, axis.stride};
+    ArrayRef<SubAxisInfo> digits = axis.subAxes.empty()
+                                       ? ArrayRef<SubAxisInfo>(linear)
+                                       : ArrayRef<SubAxisInfo>(axis.subAxes);
+    for (const auto &digit : digits) {
+      if (digit.shape <= 1)
+        continue;
+      auto stride = getIntegerConstant(digit.stride, 64);
+      if (succeeded(stride) && stride->getSExtValue() % divisor)
+        return (*origin + *stride).getSExtValue();
+    }
+  }
+  return std::nullopt;
+}
+
 bool canDivideDecomposition(const OffsetInfo &info, uint64_t divisor) {
   return info.hasStructuredDecomposition() &&
          isKnownMultiple(info.scalarOffset, divisor) &&

@@ -975,20 +975,22 @@ FailureOr<PtrInfo> PtrAnalysis::parseAddPtr(triton::AddPtrOp op) {
 }
 
 FailureOr<PtrInfo> PtrAnalysis::parseBitcast(triton::BitcastOp op) {
-  auto targetType = dyn_cast<RankedTensorType>(op.getType());
-  if (targetType) {
-    auto sourceType = cast<RankedTensorType>(op.getSrc().getType());
-    if (sourceType.getShape() != targetType.getShape() ||
-        sourceType.getEncoding() != targetType.getEncoding())
+  Type sourcePtrType = op.getSrc().getType();
+  Type targetPtrType = op.getType();
+  auto targetTensor = dyn_cast<RankedTensorType>(targetPtrType);
+  if (targetTensor) {
+    auto sourceTensor = cast<RankedTensorType>(sourcePtrType);
+    // Offset reuse requires identical shapes and encodings.
+    if (sourceTensor.getShape() != targetTensor.getShape() ||
+        sourceTensor.getEncoding() != targetTensor.getEncoding())
       return failure();
+    sourcePtrType = sourceTensor.getElementType();
+    targetPtrType = targetTensor.getElementType();
   }
-  auto sourcePtrType = cast<triton::PointerType>(
-      detail::getElementTypeOrSelf(op.getSrc().getType()));
-  auto targetPtrType =
-      cast<triton::PointerType>(detail::getElementTypeOrSelf(op.getType()));
 
   // Restrict element-unit conversion to the supported storage widths.
-  auto storageWidth = [](Type type) -> unsigned {
+  auto storageWidth = [](Type ptrType) -> unsigned {
+    Type type = cast<triton::PointerType>(ptrType).getPointeeType();
     if (!isa<IntegerType, FloatType>(type))
       return 0;
     // Boolean pointers address bytes, including before bool-to-i8 lowering.
@@ -997,11 +999,11 @@ FailureOr<PtrInfo> PtrAnalysis::parseBitcast(triton::BitcastOp op) {
     unsigned width = type.getIntOrFloatBitWidth();
     return width == 8 || width == 16 || width == 32 || width == 64 ? width : 0;
   };
-  unsigned sourceElementWidth = storageWidth(sourcePtrType.getPointeeType());
-  unsigned targetElementWidth = storageWidth(targetPtrType.getPointeeType());
+  unsigned sourceElementWidth = storageWidth(sourcePtrType);
+  unsigned targetElementWidth = storageWidth(targetPtrType);
   if (!sourceElementWidth || !targetElementWidth) {
     // An opaque scalar cast can still serve as an exact address.
-    if (!targetType)
+    if (!targetTensor)
       return buildPointerInfo(op.getResult(), builder);
     return failure();
   }
@@ -1016,7 +1018,7 @@ FailureOr<PtrInfo> PtrAnalysis::parseBitcast(triton::BitcastOp op) {
   builder.setInsertionPoint(op);
 
   // Imported scalar facts can carry the complete offset without an origin.
-  if (!targetType && !info.offsets.scalarOffset) {
+  if (!targetTensor && !info.offsets.scalarOffset) {
     auto origin = materializeOffsetAt(info.offsets, {}, builder, op.getLoc());
     if (failed(origin))
       return failure();
@@ -1026,7 +1028,7 @@ FailureOr<PtrInfo> PtrAnalysis::parseBitcast(triton::BitcastOp op) {
   // Equal-width casts reuse offsets; other casts must change their units.
   if (sourceElementWidth != targetElementWidth) {
     // Rescaling uses a dense factor tensor and therefore needs static extents.
-    if (targetType && !targetType.hasStaticShape())
+    if (targetTensor && !targetTensor.hasStaticShape())
       return failure();
     uint64_t ratio = std::max(sourceElementWidth, targetElementWidth) /
                      std::min(sourceElementWidth, targetElementWidth);
@@ -1042,7 +1044,7 @@ FailureOr<PtrInfo> PtrAnalysis::parseBitcast(triton::BitcastOp op) {
                "are divisible by "
             << ratio << " in source elements. Ensure divisibility at runtime";
     }
-    if (!targetType) {
+    if (!targetTensor) {
       // A scalar pointer has a single displacement in destination elements.
       OpFoldResult offset = info.offsets.scalarOffset;
       if (widenElement) {
@@ -1090,7 +1092,7 @@ FailureOr<PtrInfo> PtrAnalysis::parseBitcast(triton::BitcastOp op) {
   }
 
   // Express scalar or per-lane bases in the destination pointer type.
-  Type baseType = info.hasScalarBase() ? Type(targetPtrType) : Type(targetType);
+  Type baseType = info.hasScalarBase() ? targetPtrType : op.getType();
   if (info.base == op.getSrc()) {
     // This cast already is the retyped base. Reuse it when consumers
     // follow the base back through pointer analysis.

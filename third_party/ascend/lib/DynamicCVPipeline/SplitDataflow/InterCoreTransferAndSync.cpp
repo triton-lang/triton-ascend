@@ -1697,7 +1697,7 @@ InterCoreTransferAndSyncPass::matchCubeToVectorDirectStorePattern(
         continue;
       }
 
-      continue;
+      return std::nullopt;
     }
   }
   return std::nullopt;
@@ -2221,7 +2221,7 @@ LogicalResult InterCoreTransferAndSyncPass::handleCubeToCube(
   for (Operation *user : users) {
     auto userBlockIdOpt = CVPipeline::getOpBlockId(user);
     if (userBlockIdOpt && *userBlockIdOpt == dep.iniConsumerBlockId) {
-      if (isa<hivm::FixpipeOp>(user)) {
+      if (user == fixpipeOp) {
         continue;
       }
       if (auto matmulUser = dyn_cast<linalg::MatmulOp>(user)) {

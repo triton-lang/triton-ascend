@@ -658,23 +658,23 @@ StageMemoryCost IndirectGatherMemoryCostModel::cost(
     const auto &work = stage.workload;
     const auto &pattern = work.addressPatterns.front();
     if (stage.costModelKind == StageCostModelKind::IndirectGatherMemory &&
-        implementation.superblockFactor > 0 &&
-        profile.baseSimtWarpCount > 0 &&
-        profile.baseSimtWarpCount <=
-            64 / implementation.superblockFactor &&
+        implementation.superblockFactor > 0 && profile.baseSimtWarpCount > 0 &&
+        profile.baseSimtWarpCount <= 64 / implementation.superblockFactor &&
         pattern.memoryOp == "tt.load" && pattern.stageId == stage.id &&
         pattern.dependsOnLoadedValue && pattern.axes.size() == 1 &&
         work.indirectStoreBytes == 0 && work.indirectLoadCounts.size() == 1 &&
-        work.memoryAccesses.size() == 1 &&
-        work.memoryAccesses.front().masked &&
+        work.memoryAccesses.size() == 1 && work.memoryAccesses.front().masked &&
         work.memoryAccesses.front().addressDependsOnLoadedIndex) {
       const auto &[bytes, elements] = work.indirectLoadCounts.begin()->first;
       const auto &access = work.memoryAccesses.front();
-      const int64_t bits = access.elementBits > 0
-                               ? access.elementBits
-                               : elements > 0 ? (bytes * 8) / elements : 0;
-      const int group = bits == 8 ? 0 : bits == 16 ? 1 : bits == 32 ? 2
-                                                 : bits == 64 ? 3 : -1;
+      const int64_t bits = access.elementBits > 0 ? access.elementBits
+                           : elements > 0         ? (bytes * 8) / elements
+                                                  : 0;
+      const int group = bits == 8    ? 0
+                        : bits == 16 ? 1
+                        : bits == 32 ? 2
+                        : bits == 64 ? 3
+                                     : -1;
       const int64_t extent = pattern.axes.front().extent;
       if (group >= 0 && elements > 0 && extent == elements &&
           bytes == elements * bits / 8) {

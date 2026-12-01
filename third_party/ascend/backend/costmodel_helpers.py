@@ -1132,7 +1132,7 @@ def _run_cpp_simd_simt_selection_pass(mod, selection_mode, profile, opt,
 
 
 def _force_auto_pure_route_candidate(probe_report, capability_json):
-    """Restrict legacy Auto reports to the cheapest whole-kernel candidate."""
+    """Restrict legacy Auto reports to the cheapest materializable candidate."""
     try:
         # A backend resource probe may have already selected a concrete
         # whole-kernel reroute.  Preserve that decision across the second
@@ -1140,13 +1140,20 @@ def _force_auto_pure_route_candidate(probe_report, capability_json):
         # undo the backend evidence and materialize a different route.
         capability = dict(json.loads(capability_json))
         forced_candidate = capability.get("backend_forced_route_candidate")
-        if forced_candidate in ("all_simd", "all_simt_only"):
+        if forced_candidate in ("all_simd", "all_simt_only", "mixed_simd_simt"):
             return capability_json
         probe_data = json.loads(probe_report)
         selectable = set(probe_data.get("selectable_candidates", []))
         costs = probe_data.get("candidate_elapsed_costs", {})
-        pure_candidates = [candidate for candidate in ("all_simd", "all_simt_only")
-                           if candidate in selectable and isinstance(costs.get(candidate), (int, float))]
+        # Mixed is a fully materializable candidate for the native pass; keep
+        # it in the Auto decision set so the cheapest route can win. Only
+        # candidates the report marks selectable may be forced: forcing a
+        # candidate outside selectable_candidates would bypass the legality
+        # checks and fail the materialization pass.
+        pure_candidates = [
+            candidate for candidate in ("all_simd", "all_simt_only", "mixed_simd_simt")
+            if candidate in selectable and isinstance(costs.get(candidate), (int, float))
+        ]
         if pure_candidates:
             forced = min(pure_candidates, key=lambda candidate: (float(costs[candidate]), candidate))
             capability["backend_forced_route_candidate"] = forced

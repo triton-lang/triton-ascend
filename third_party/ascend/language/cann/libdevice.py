@@ -2446,12 +2446,9 @@ def acos(arg0: core.tensor, _semantic=None):
     """
     arg0 = _semantic.to_tensor(arg0)
     if arg0.dtype == core.float16 and _is_a3_target(_semantic):
-        # The FP16 CCE entry point reuses fixed scratch for each 64-lane tile.
-        result = _libdevice_elementwise("", "", [arg0], {
+        return _libdevice_elementwise("", "", [arg0], {
             (core.float16, ): ("__hmf_acos_fp16", core.float16),
         }, is_pure=True, workspace=_a3_arc_fp16_workspace(arg0), _semantic=_semantic)
-        # The CCE negation can produce -0 at x == 1. Keep acos(1) positive zero.
-        return math.abs(result, _semantic=_semantic)
 
     if arg0.dtype == core.dtype("fp32") and (_is_a5_target(_semantic) or _is_a3_target(_semantic)
                                              or _is_a6_target(_semantic)):

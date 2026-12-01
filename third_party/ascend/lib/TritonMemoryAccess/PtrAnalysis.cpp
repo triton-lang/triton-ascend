@@ -1033,16 +1033,15 @@ FailureOr<PtrInfo> PtrAnalysis::parseBitcast(triton::BitcastOp op) {
     uint64_t ratio = std::max(sourceElementWidth, targetElementWidth) /
                      std::min(sourceElementWidth, targetElementWidth);
     bool widenElement = sourceElementWidth < targetElementWidth;
-    if (widenElement) {
+    if (widenElement && !canDivideDecomposition(info.offsets, ratio)) {
       if (auto offset = findNondivisibleOffset(info.offsets, ratio))
         return op.emitOpError()
                << "widening pointer bitcast requires offsets divisible by "
                << ratio << " in source elements, but found " << *offset;
-      if (!canDivideDecomposition(info.offsets, ratio))
-        op.emitWarning()
-            << "cannot prove that all offsets of this widening pointer bitcast "
-               "are divisible by "
-            << ratio << " in source elements. Ensure divisibility at runtime";
+      op.emitWarning()
+          << "cannot prove that all offsets of this widening pointer bitcast "
+             "are divisible by "
+          << ratio << " in source elements. Ensure divisibility at runtime";
     }
     if (!targetTensor) {
       // A scalar pointer has a single displacement in destination elements.

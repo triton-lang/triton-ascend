@@ -526,8 +526,16 @@ getCheckedTileSlice(OpFoldResult coordinate, OpFoldResult parent,
                                              limit);
       count = builder.create<arith::ConstantIndexOp>(loc, extent);
     } else {
+      // A signed index_cast preserves the sign of the i32 block offset.
+      // Compare the original offset to avoid widening it for this test.
+      Value signZero = zeroValue;
+      if (auto cast = x.getDefiningOp<arith::IndexCastOp>();
+          cast && cast.getIn().getType().isInteger(32)) {
+        x = cast.getIn();
+        signZero = builder.create<arith::ConstantIntOp>(loc, 0, 32);
+      }
       active = builder.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sge, x,
-                                             zeroValue);
+                                             signZero);
       auto available = maxOpFoldResult(
           zero, subOpFoldResult(parent, gmCoordinate, loc, builder), loc,
           builder);

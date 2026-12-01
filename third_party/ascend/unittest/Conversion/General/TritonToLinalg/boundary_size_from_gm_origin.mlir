@@ -175,10 +175,13 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
 // covers the whole parent column axis or none of it. Negative starts on
 // either axis give an empty transfer. Both local offsets are static zero.
 // CHECK-LABEL: func.func @tile_aligned_boundary(
+// CHECK-DAG: %[[ZERO32:.*]] = arith.constant 0 : i32
+// CHECK-DAG: %[[TILE32:.*]] = arith.constant 32 : i32
 // CHECK-DAG: %[[ZERO:.*]] = arith.constant 0 : index
 // CHECK-DAG: %[[TILE:.*]] = arith.constant 32 : index
 // CHECK-DAG: %[[COLS:.*]] = arith.constant 128 : index
-// CHECK: %[[ROW_OK:.*]] = arith.cmpi sge, %{{.*}}, %[[ZERO]] : index
+// CHECK: %[[ROW:.*]] = arith.muli %{{.*}}, %[[TILE32]] : i32
+// CHECK: %[[ROW_OK:.*]] = arith.cmpi sge, %[[ROW]], %[[ZERO32]] : i32
 // CHECK: %[[ROW_COUNT:.*]] = arith.minsi {{.*}}, %[[TILE]] : index
 // CHECK: %[[ROWS_VALID:.*]] = arith.select %[[ROW_OK]], %[[ROW_COUNT]], %[[ZERO]] : index
 // CHECK: %[[COL_OK:.*]] = arith.cmpi ult, %{{.*}}, %[[COLS]] : index

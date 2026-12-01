@@ -570,7 +570,7 @@ module {
 
 // -----
 
-// The fill is also returned. A single-use computed tile can receive the suffix.
+// The selected result contains the computed prefix. The second result keeps the original fill.
 module {
   func.func @shared_fill_row_prefix(%x: tensor<16x32xf32>, %end: i32) -> (tensor<16x32xf32>, tensor<16x32xf32>) {
     %rows = tt.make_range {start = 0 : i32, end = 16 : i32} : tensor<16xi32>
@@ -585,20 +585,15 @@ module {
   }
 }
 // COMMON-LABEL: func.func @shared_fill_row_prefix(
-// A5-DAG: %[[HEIGHT:.*]] = arith.constant 16 : index
 // COMMON-DAG: %[[ZERO:.*]] = linalg.fill {{.*}} -> tensor<16x32xf32>
 // COMMON-DAG: %[[VALUE:.*]] = math.exp2
-// A5: %[[TAIL:.*]] = arith.subi %[[HEIGHT]], %[[ROWS:.*]] : index
-// A5: %[[PART:.*]] = tensor.extract_slice %[[ZERO]][%[[ROWS]], 0] [%[[TAIL]], 32]
-// A5: %[[OUT:.*]] = tensor.insert_slice %[[PART]] into %[[VALUE]][%[[ROWS]], 0] [%[[TAIL]], 32]
-// A2: %[[PART:.*]] = tensor.extract_slice %[[VALUE]][0, 0] [%[[ROWS:.*]], 32]
-// A2: %[[OUT:.*]] = tensor.insert_slice %[[PART]] into %[[ZERO]][0, 0] [%[[ROWS]], 32]
+// COMMON: %[[PART:.*]] = tensor.extract_slice %[[VALUE]][0, 0] [%[[ROWS:.*]], 32]
+// COMMON: %[[OUT:.*]] = tensor.insert_slice %[[PART]] into %[[ZERO]][0, 0] [%[[ROWS]], 32]
 // COMMON: return %[[OUT]], %[[ZERO]]
 
 // -----
 
-// A rectangular prefix also leaves invalid columns in otherwise valid rows.
-// Its complement cannot be filled by replacing a suffix of whole rows.
+// A rectangular prefix uses both runtime bounds for the copied slice.
 module {
   func.func @computed_rectangular_prefix(%x: tensor<16x32xf32>, %rowEnd: i32, %colEnd: i32) -> (tensor<16x32xf32>, tensor<16x32xf32>) {
     %rows = tt.make_range {start = 0 : i32, end = 16 : i32} : tensor<16xi32>

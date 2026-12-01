@@ -504,11 +504,21 @@ void OpClassifierPass::matchStorePattern(Operation *user) {
 //   %memref[%offset] : tensor<256x256xf32> to memref
 // Matching Logic
 //   1. Check if matmul result's user is tensor.extract_slice
-//   2. In the matmul's block, mark the slice and its direct stores as CUBE
-//   3. Across blocks, follow consecutive slices and seed CUBE colouring only
-//      for paths reaching a store; stop at other operations
+//   2. Require the slice to feed a CUBE-side write-back (hivm.store /
+//      materialize_in_destination) before coloring it CUBE
+//   3. If that write-back exists: in the matmul's block, mark the slice and
+//      its direct stores as CUBE; across blocks, follow consecutive slices and
+//      seed CUBE colouring only for paths reaching a store, stopping at other
+//      operations
 // Purpose: After tiled matrix computation, slice and store operations on CUBE
 // improve local data transfer efficiency.
+//
+// The slice itself is pure data movement: its only reason to run on CUBE is
+// the write-back it feeds. Coloring an extract_slice CUBE unconditionally
+// (when every consumer is VECTOR, e.g. a VECTOR addf) manufactures a
+// CUBE_AND_VECTOR whose CUBE clone has no CUBE user, and drags the slice's
+// offset scalar chain onto CUBE as well. Such a slice is a VECTOR slice and
+// should be classified as one.
 // ============================================================================
 void OpClassifierPass::matchExtractSlicePattern(Operation *user,
                                                 bool sameBlock) {
@@ -517,8 +527,24 @@ void OpClassifierPass::matchExtractSlicePattern(Operation *user,
     return;
   }
 
-  // Preserve the original matching for slices in the matmul's block.
+  // The slice is pure data movement: it only belongs on CUBE when it feeds a
+  // CUBE-side write-back (hivm.store / materialize_in_destination). Coloring a
+  // VECTOR-only slice CUBE manufactures a CUBE_AND_VECTOR whose CUBE clone has
+  // no CUBE user, and drags the slice's offset scalar chain onto CUBE as well.
   if (sameBlock) {
+    // Preserve the original matching for slices in the matmul's block, but
+    // only when the slice actually feeds a write-back.
+    bool hasCubeStoreUser = false;
+    for (Operation *sliceUser : extractSliceOp->getUsers()) {
+      if (isa<hivm::StoreOp, bufferization::MaterializeInDestinationOp>(
+              sliceUser)) {
+        hasCubeStoreUser = true;
+        break;
+      }
+    }
+    if (!hasCubeStoreUser) {
+      return;
+    }
     markCube(extractSliceOp);
     cubeSeeds.push_back(extractSliceOp);
     for (Operation *sliceUser : extractSliceOp->getUsers()) {

@@ -45,7 +45,7 @@ from utils.tla_test_utils import get_stages, compile_offline, lower_offline, che
 N = 256
 DTYPES = {
     "f32": dict(dtype=tl.float32, torch_dtype=torch.float32, signature="*fp32", values=(0.0, 1.0, -1.0)),
-    "bf16": dict(dtype=tl.bfloat16, torch_dtype=torch.bfloat16, signature="*bf16", values=(0.0, 1.0, -1.0)),
+    "bf16": dict(dtype=tl.bfloat16, torch_dtype=torch.bfloat16, signature="*bf16", values=(0, 1, -1)),
     "i32": dict(dtype=tl.int32, torch_dtype=torch.int32, signature="*i32", values=(0, 1, -1)),
 }
 
@@ -56,6 +56,8 @@ def _configs():
         for index, value in enumerate(spec["values"]):
             cases.append(dict(name=f"{tag}_{index}", tag=tag, value=value, shape=(N, ), reshape=False))
         cases.append(dict(name=f"{tag}_2d", tag=tag, value=spec["values"][1], shape=(16, 16), reshape=False))
+        cases.append(dict(name=f"{tag}_3d", tag=tag, value=spec["values"][1], shape=(4, 8, 8), reshape=False))
+        cases.append(dict(name=f"{tag}_4d", tag=tag, value=spec["values"][2], shape=(2, 4, 4, 8), reshape=False))
         cases.append(dict(name=f"{tag}_reshape", tag=tag, value=spec["values"][1], shape=(N, ), reshape=True))
     return cases
 
@@ -73,7 +75,11 @@ def fill_kernel(Y, SHAPE: tl.constexpr, DTYPE: tl.constexpr, VALUE: tl.constexpr
             tla.store_ub_to_gm(dst, tla.view(Y, (SHAPE[0] // 4, 4)))
         else:
             tla.fill(buf, VALUE)
-            tla.store_ub_to_gm(buf, tla.view(Y, SHAPE))
+            if len(SHAPE) > 2:
+                # Flatten only the readback so this test isolates the rank supported by fill.
+                tla.store_ub_to_gm(tla.reshape(buf, (256, )), tla.view(Y, (256, )))
+            else:
+                tla.store_ub_to_gm(buf, tla.view(Y, SHAPE))
 
 
 def signature(case):
@@ -115,8 +121,8 @@ def _launch(case, compile_only=False):
     device_y = y.npu()
     args = (device_y, )
     if compile_only:
-        return fill_kernel.warmup(*args, grid=(1, ), **constants(case))
-    kernel = fill_kernel[(1, )](*args, **constants(case))
+        return fill_kernel.warmup(*args, grid=(1, ), enable_auto_bind_sub_block=False, **constants(case))
+    kernel = fill_kernel[(1, )](*args, enable_auto_bind_sub_block=False, **constants(case))
     torch.npu.synchronize()
     # Return the device tensor: ``y`` is a separate host allocation and is
     # never written by the kernel.

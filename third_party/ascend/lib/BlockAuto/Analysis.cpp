@@ -471,8 +471,8 @@ static double ttirIterations(Operation *op, DataFlowSolver &solver,
   return count;
 }
 
-static TtirWork ttirWork(ModuleOp module, const Profile &profile,
-                         const A &grid) {
+static TtirWork ttirWork(ModuleOp module, const Profile &profile, const A &grid,
+                         bool cv) {
   TtirWork work;
   DenseMap<mlir::Value, double> ready;
   mlir::triton::ModuleAxisInfoAnalysis axes(module);
@@ -517,10 +517,22 @@ static TtirWork ttirWork(ModuleOp module, const Profile &profile,
         element.isIntOrFloat() ? element.getIntOrFloatBitWidth() : 64;
     unsigned lanes = std::max(1u, 2048u / std::max(8u, bits));
     if (name == "tt.load" || name == "tt.store") {
-      auto *info = axes.getAxisInfo(op->getOperand(0));
+      mlir::Value ptr = op->getOperand(0);
+      auto *info = axes.getAxisInfo(ptr);
       int64_t contiguous = info && !info->getContiguity().empty()
                                ? *llvm::max_element(info->getContiguity())
                                : 1;
+      if (cv) {
+        // tt.advance changes offsets but preserves the block pointer's strides.
+        while (auto advance = ptr.getDefiningOp<mlir::triton::AdvanceOp>())
+          ptr = advance.getPtr();
+        if (auto make = ptr.getDefiningOp<mlir::triton::MakeTensorPtrOp>()) {
+          auto shape = cast<RankedTensorType>(type).getShape();
+          for (auto [stride, extent] : llvm::zip(make.getStrides(), shape))
+            if (matchPattern(stride, m_One()))
+              contiguous = std::max(contiguous, extent);
+        }
+      }
       double bytes = elements * std::max(8u, bits) / 8.0;
       // Account for fragmented transactions, without pretending unknown
       // pointer strides are a contiguous full-bandwidth DMA.
@@ -761,7 +773,7 @@ std::string scoreBlockTtir(ModuleOp module, llvm::StringRef request) {
           "unsupported automatic selection target");
     Profile profile(cv);
     auto specialized = specializeTtir(module, input);
-    TtirWork work = ttirWork(*specialized, profile, grid);
+    TtirWork work = ttirWork(*specialized, profile, grid, cv);
     auto live = mlir::triton::cfg::estimatePeakLiveBytes(*specialized);
     // TTIR tensor liveness is a pressure estimate, never an actual UB proof.
     double pressure =

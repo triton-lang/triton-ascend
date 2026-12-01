@@ -375,7 +375,7 @@ TEST(PtrAnalysisBitcast, StructuredHalfWidthCastPreservesSubAxes) {
   EXPECT_TRUE(succeeded(verify(*module)));
 }
 
-TEST(PtrAnalysisBitcast, DifferentWidthScalarStartsANewBase) {
+TEST(PtrAnalysisBitcast, ScalarBitcastPreservesBaseAndRescalesOffset) {
   MLIRContext context;
   load(context);
   auto module = parseSourceString<ModuleOp>(R"mlir(module {
@@ -391,23 +391,48 @@ TEST(PtrAnalysisBitcast, DifferentWidthScalarStartsANewBase) {
   auto f = *module->getOps<triton::FuncOp>().begin();
   OpBuilder builder(f.getBody().front().getTerminator());
   PtrAnalysis analysis(builder);
-  unsigned n = count(*module);
   auto root = test::getInfo(analysis.analyze(tagged(f, "root")));
   ASSERT_TRUE(succeeded(root));
-  EXPECT_EQ(count(*module), n);
-  EXPECT_EQ(root->base, tagged(f, "root"));
-  EXPECT_EQ(test::evaluate(root->offsets.fullOffsets)->front(),
-            llvm::APInt(64, 0));
+  auto baseCast = root->base.getDefiningOp<triton::BitcastOp>();
+  ASSERT_TRUE(baseCast);
+  EXPECT_EQ(baseCast.getSrc(), f.getArgument(0));
   auto after = test::getInfo(analysis.analyze(tagged(f, "after")));
   ASSERT_TRUE(succeeded(after));
-  EXPECT_EQ(after->base, tagged(f, "root"));
+  EXPECT_EQ(after->base, root->base);
   test::Environment env{{f.getArgument(0), {llvm::APInt(64, 4096)}},
                         {f.getArgument(1), {llvm::APInt(32, -3, true)}},
                         {f.getArgument(2),
                          {llvm::APInt(32, -5, true), llvm::APInt(32, 0),
                           llvm::APInt(32, 1), llvm::APInt(32, 7)}}};
+  expectAddresses(tagged(f, "root"), *root, builder, env);
   expectAddresses(tagged(f, "after"), *after, builder, env);
   EXPECT_TRUE(succeeded(verify(*module)));
+}
+
+TEST(PtrAnalysisBitcast, WideningScalarUsesCombinedOffsetInTargetElements) {
+  MLIRContext context;
+  load(context);
+  auto module = parseSourceString<ModuleOp>(R"mlir(module {
+    tt.func @scalar(%base: !tt.ptr<i8>) {
+      %one = arith.constant 1 : i32
+      %three = arith.constant 3 : i32
+      %first = tt.addptr %base, %one : !tt.ptr<i8>, i32
+      %second = tt.addptr %first, %three : !tt.ptr<i8>, i32
+      %cast = tt.bitcast %second {tag="cast"} : !tt.ptr<i8> -> !tt.ptr<i32>
+      tt.return
+    }})mlir",
+                                            &context);
+  ASSERT_TRUE(module);
+  auto f = *module->getOps<triton::FuncOp>().begin();
+  OpBuilder builder(f.getBody().front().getTerminator());
+  PtrAnalysis analysis(builder);
+  auto info = analysis.analyze(tagged(f, "cast"));
+  ASSERT_TRUE(succeeded(info));
+  auto base = info->base.getDefiningOp<triton::BitcastOp>();
+  ASSERT_TRUE(base);
+  EXPECT_EQ(base.getSrc(), f.getArgument(0));
+  EXPECT_EQ(getConstantIntValue(info->offsets.scalarOffset), 1);
+  EXPECT_EQ(info->offsets.fullOffsets, info->offsets.scalarOffset);
 }
 
 TEST(PtrAnalysisBitcast, DifferentWidthsPreserveCombinedByteAddresses) {

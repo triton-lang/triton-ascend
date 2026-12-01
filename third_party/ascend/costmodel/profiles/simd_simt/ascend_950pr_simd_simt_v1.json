@@ -342,10 +342,10 @@
           "intercept_system_cycles": 233.13893010359232,
           "coefficient_system_cycles": [
             0.2451482631596979,
-            99.292319920040171,
+            99.29231992004017,
             0.6014874004037386,
             0.026348222847080462,
-            0.038518219183032401
+            0.0385182191830324
           ],
           "structural_constants": [],
           "evidence": "data_provider/strided_ldst/pre-explore/results/final/errors_masked_store.csv, stride>=3 branch; 384 points (int8/float16/float32, n=4..512, stride=3/4/5/6/8/16/32/64/128, 15 rank-two shapes), MAPE 6.96%. Masked-only: a runtime mask makes the SIMD store read the destination back, so the fit carries an extra 1 KB aggregate term. Worst regime is stride>=32 with n<=16 (40-56%, 15/384 points), see README 3.5(a)."
@@ -673,6 +673,9 @@
           "1": {
             "8": {
               "32": "simd.segmented_indirect_load.fp32.segments_8.contiguous_32.factor_1.incremental_cost"
+            },
+            "64": {
+              "64": "simd.segmented_indirect_load.fp32.segments_64.contiguous_64.factor_1.incremental_cost"
             }
           }
         },
@@ -680,6 +683,27 @@
           "8": "simd.indirect_store.fp32.segments_8.incremental_cost",
           "32": "simd.indirect_store.fp32.segments_32.incremental_cost",
           "128": "simd.indirect_store.fp32.segments_128.incremental_cost"
+        },
+        "segmented_load_transposed_fp32_group_system_cycle_measurements": {
+          "1": {
+            "64": {
+              "64": "simd.segmented_indirect_load_transposed.fp32.segments_64.contiguous_64.factor_1.incremental_cost"
+            }
+          }
+        },
+        "segmented_load_group_system_cycle_measurements": {
+          "1": {
+            "64": {
+              "64": "simd.segmented_indirect_load.fp16.segments_64.contiguous_64.factor_1.incremental_cost"
+            }
+          }
+        },
+        "segmented_load_transposed_group_system_cycle_measurements": {
+          "1": {
+            "64": {
+              "64": "simd.segmented_indirect_load_transposed.fp16.segments_64.contiguous_64.factor_1.incremental_cost"
+            }
+          }
         }
       },
       "source": "Ascend950PR versioned microbenchmark evidence. The loaded-index slope is measured independently by probe_indirect_gather_rate.py. data_provider/950pr_simd_indirect_startup_ownership_20261006.json shows why the raw one-wave count-fit intercept is not added: it already contains the separately modeled 56-program kernel boundary and final-store/control stages. Its transaction-count parameter is shared by scalarized FP16/FP32 SIMD accesses; uncovered transfers retain explicit analytical fallback.",
@@ -1090,19 +1114,19 @@
         "factor_scale": {
           "rows2": [
             6.8651,
-            13.301600000000001
+            13.3016
           ],
           "rows8": [
-            1.7555000000000001,
+            1.7555,
             5.1448
           ],
           "rows16": [
-            1.4025000000000001,
-            5.5961999999999996
+            1.4025,
+            5.5962
           ],
           "rows64": [
-            2.1575000000000002,
-            8.4451000000000001
+            2.1575,
+            8.4451
           ]
         },
         "description": "Closed-form StridedWide (rank-2, one unit-stride axis, run>=32B, unmasked, inner) completion fits.  Calibrated on the WIDE2/LOADV1 sweeps; a slot is a steady-state per-iteration cost in SYS_CNT nanoseconds (== system cycles at 1 GHz).  Admission is bounded to the swept domain; anything outside keeps the fallback mechanisms. Masked SIMT slots (store and load, rows 2/8/64/W-split and rows16/W-split) are separate linear fits: the measured masked unmasked ratio is only uniform for SIMD (median 1.000, 99.2% within 5%), while the SIMT masked store/load relationship is not a smooth offset, so sharing one formula degraded segment MAPE to 12-22%.",

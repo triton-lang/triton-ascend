@@ -1117,10 +1117,20 @@ static void accumulateOneOperation(
     work.memoryAccesses.back().addressDependsOnLoadedIndex = indirect;
     const int64_t contiguousElements =
         work.memoryAccesses.back().provenContiguousElements();
-    if (indirect && contiguousElements > 1)
-      work.segmentedIndirectLoadCounts[{
+    if (indirect && contiguousElements > 1) {
+      const std::tuple<int64_t, int64_t, int64_t> segmentedKey{
           static_cast<int64_t>(std::llround(bytes)),
-          static_cast<int64_t>(elements), contiguousElements}] += 1.0;
+          static_cast<int64_t>(elements), contiguousElements};
+      work.segmentedIndirectLoadCounts[segmentedKey] += 1.0;
+      const auto &segmentedAccess = work.memoryAccesses.back();
+      bool unitStrideOnInnerAxis = false;
+      for (size_t axis = 0; axis < segmentedAccess.shape.size(); ++axis)
+        if (segmentedAccess.shape[axis] > 1 && segmentedAccess.strides[axis] &&
+            *segmentedAccess.strides[axis] == 1)
+          unitStrideOnInnerAxis = (axis + 1 == segmentedAccess.shape.size());
+      if (!unitStrideOnInnerAxis)
+        work.transposedSegmentedIndirectLoadCounts[segmentedKey] += 1.0;
+    }
     else if (indirect)
       work.indirectLoadCounts[{static_cast<int64_t>(std::llround(bytes)),
                                static_cast<int64_t>(elements)}] += 1.0;

@@ -6,7 +6,9 @@ from pathlib import Path
 _CASE_DIR = Path(__file__).resolve().parent
 sys.path[:] = [p for p in sys.path if Path(p or ".").resolve() != _CASE_DIR]
 sys.path.insert(0, str(_CASE_DIR.parent))
+import pytest
 import torch
+from triton.compiler.errors import CompilationError
 import triton.language as tl
 import triton.language.extra.tla as tla
 from utils.tla_test_utils import (compile_offline, lower_offline, get_stages, check_kernel_binary, matrix)
@@ -17,6 +19,7 @@ CONFIGS = [
     for dtype in ("fp32", "fp16", "bf16")
 ]
 CONFIGS += [
+    dict(name="ub_default", target="ub", dtype="fp32", mode=tla.FixpipeDMAMode.NZ2NZ, default_params=True),
     dict(name="gm_nz", target="gm", dtype="fp32", mode=tla.FixpipeDMAMode.NZ2NZ),
     dict(name="gm_transpose", target="gm", dtype="fp32", mode=tla.FixpipeDMAMode.NZ2DN),
     dict(name="l1_nz", target="l1", dtype="fp16", mode=tla.FixpipeDMAMode.NZ2NZ),
@@ -30,6 +33,8 @@ DTYPES = {
 
 
 def params(case):
+    if case.get("default_params"):
+        return None
     cls = {"gm": tla.FixpipeL0C2GMParams, "ub": tla.FixpipeL0C2UBParams, "l1": tla.FixpipeL0C2L1Params}[case["target"]]
     quant = {
         "fp32": tla.FixpipePreQuantMode.NO_QUANT, "fp16": tla.FixpipePreQuantMode.F322F16, "bf16":
@@ -44,7 +49,9 @@ def params(case):
 
 @tla.jit
 def product(A, B, Y, P: tl.constexpr, TARGET: tl.constexpr, DTYPE: tl.constexpr, MODE: tl.constexpr):
-    if TARGET == "ub" or TARGET == "l1":
+    if TARGET == "ub" and MODE == tla.FixpipeDMAMode.NZ2NZ:
+        out = tla.alloc((2, 1, 16, 16), DTYPE)
+    elif TARGET == "ub" or TARGET == "l1":
         out = tla.alloc((16, 32), DTYPE)
     with tla.scope.cube():
         a = tla.alloc((1, 1, 16, 16), tl.float16, space="l1")
@@ -75,7 +82,7 @@ def product(A, B, Y, P: tl.constexpr, TARGET: tl.constexpr, DTYPE: tl.constexpr,
             # single-target Fixpipe/L12UB writes only sub-block 0's UB.
             tla.sync.block_wait_flag(tla.sync.MODE.BLOCK, tla.sync.PIPE.S, 0)
             if tla.sub_block_id() == 0:
-                tla.store_ub_to_gm(out, tla.view(Y, (16, 32)))
+                tla.store_ub_to_gm(out, tla.view(Y, out.shape))
 
 
 @tla.jit
@@ -116,6 +123,34 @@ def constants(case):
     return dict(P=params(case), TARGET=case["target"], DTYPE=DTYPES[case["dtype"]][0], MODE=case["mode"])
 
 
+def check_invalid_ub_params():
+    signature = {
+        "src": tla.buffer_type((2, 1, 16, 16), tl.float32, "l0c"),
+        "dst": tla.buffer_type((16, 32), tl.float32, "ub"),
+    }
+    with pytest.raises(CompilationError, match="NZ2NZ requires a 4D blocked destination"):
+        compile_offline(config_ir, signature, {"P": None, "TARGET": "ub"})
+    with pytest.raises(CompilationError, match="requires dma_mode to be a FixpipeDMAMode"):
+        compile_offline(config_ir, signature, {"P": tla.FixpipeL0C2UBParams(dma_mode=None), "TARGET": "ub"})
+
+
+def test_ub_nz2nz_dst_stride():
+    p = tla.FixpipeL0C2UBParams(pre_quant=tla.FixpipePreQuantMode.F322F16)
+    for m in (4080, 4096):
+        shape = (1, m // 16, 16, 16)
+        signature = {
+            "src": tla.buffer_type(shape, tl.float32, "l0c"),
+            "dst": tla.buffer_type(shape, tl.float16, "ub"),
+        }
+        constexprs = {"P": p, "TARGET": "ub"}
+        if m == 4080:
+            mod, _ = compile_offline(config_ir, signature, constexprs)
+            assert "fixpipe" in str(mod)
+        else:
+            with pytest.raises(CompilationError, match="destination block stride 65536 exceeds 65535 elements"):
+                compile_offline(config_ir, signature, constexprs)
+
+
 @matrix(CONFIGS)
 def test_ir(case, output_dir=None):
     mod, ctx = compile_offline(product, {"A": "*fp16", "B": "*fp16", "Y": "*" + case["dtype"]}, constants(case),
@@ -131,6 +166,9 @@ def test_ir(case, output_dir=None):
         assert text.count("hivm.hir.sync_block_set") == 1
         assert text.count("hivm.hir.sync_block_wait") == 1
         assert "hivm.hir.get_sub_block_idx" in text
+    if case.get("default_params"):
+        check_invalid_ub_params()
+        test_ub_nz2nz_dst_stride()
     if case["name"] == "gm_fp32":
         check_params()
     print("IR PASS:", case["name"])
@@ -152,7 +190,7 @@ def launch(case, compile_only=False, seed=42):
         expected = expected.clamp_min(0)
     if case["mode"] == tla.FixpipeDMAMode.NZ2DN:
         expected = expected.T.contiguous()
-    if case["mode"] == tla.FixpipeDMAMode.NZ2NZ and case["target"] == "gm":
+    if case["mode"] == tla.FixpipeDMAMode.NZ2NZ and case["target"] in ("gm", "ub"):
         expected = expected.reshape(1, 16, 2, 16).permute(2, 0, 1, 3).contiguous()
     return y.cpu().flatten(), expected.to(y.dtype).flatten()
 

@@ -104,8 +104,9 @@ module {
     return
   }
 
-  // Preserve the original slice seeding in the matmul's own block, including
-  // the CUBE copy when the slice is also required by VECTOR compute.
+  // Two pure-data-movement slices in the matmul's own block, consumed only by
+  // VECTOR compute (no CUBE-side write-back): both slices stay VECTOR and the
+  // dead CUBE clone is gone, matching the file-level contract above.
   // CHECK-LABEL: func.func @two_slices_for_vector_compute
   func.func @two_slices_for_vector_compute(%a: tensor<64x64xf16>, %b: tensor<64x256xf16>, %init: tensor<64x256xf32>, %other: tensor<16x256xf32>) -> tensor<16x256xf32> {
     // CHECK: %[[MM:.*]] = linalg.matmul {ssbuffer.core_type = "CUBE"}
@@ -114,7 +115,6 @@ module {
     // CHECK-NEXT: %[[S0:.*]] = tensor.extract_slice %[[MM]]{{.*}} {ssbuffer.core_type = "VECTOR"}
     %s0 = tensor.extract_slice %mm[0, 0] [32, 256] [1, 1]
         : tensor<64x256xf32> to tensor<32x256xf32>
-    // CHECK-NEXT: %{{.*}} = tensor.extract_slice %[[MM]]{{.*}} {ssbuffer.core_type = "CUBE"}
     // CHECK-NEXT: %[[S1:.*]] = tensor.extract_slice %[[S0]]{{.*}} {ssbuffer.core_type = "VECTOR"}
     %s1 = tensor.extract_slice %s0[0, 0] [16, 256] [1, 1]
         : tensor<32x256xf32> to tensor<16x256xf32>

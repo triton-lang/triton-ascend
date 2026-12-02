@@ -894,14 +894,13 @@ static bool canKeepGatherMask(triton::LoadOp load, Value offsets,
   if (!matchPattern(load.getOther(), m_AnyZeroFloat()))
     return false;
   auto store = dyn_cast<triton::StoreOp>(*load->getUsers().begin());
-  if (!store || store.getValue() != load || !store.getMask())
+  if (!store || !store.getMask())
     return false;
   Value loadMask = load.getMask(), storeMask = store.getMask();
   // A shared row index can broadcast the entire predicate across batches.
   if (auto loadBroadcast = loadMask.getDefiningOp<triton::BroadcastOp>()) {
     auto storeBroadcast = storeMask.getDefiningOp<triton::BroadcastOp>();
-    if (!storeBroadcast ||
-        storeBroadcast.getSrc().getType() != loadBroadcast.getSrc().getType())
+    if (!storeBroadcast)
       return false;
     loadMask = loadBroadcast.getSrc();
     storeMask = storeBroadcast.getSrc();

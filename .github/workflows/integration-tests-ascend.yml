@@ -162,8 +162,15 @@ jobs:
         run: |
           source /usr/local/Ascend/cann/set_env.sh
           export PATH="/usr/local/bisheng/tools/bishengir/bin:$PATH"
+          NPU_COUNT=$("${PYTHON}" -c 'import torch, torch_npu; print(torch.npu.device_count())')
+          if ! [ "$NPU_COUNT" -gt 0 ]; then
+            echo "Expected a positive visible NPU count from torch, got '$NPU_COUNT'." >&2
+            exit 1
+          fi
           NUM_PROCS=$(( $(nproc) / 9 ))
           if [ "$NUM_PROCS" -lt 1 ]; then NUM_PROCS=1; fi
+          if [ "$NUM_PROCS" -gt "$NPU_COUNT" ]; then NUM_PROCS=$NPU_COUNT; fi
+          echo "Running NPU tests with $NUM_PROCS pytest workers on $NPU_COUNT visible NPUs."
           ${PYTHON} -m pytest -s -v -n "$NUM_PROCS" --dist=loadfile third_party/ascend/unittest/pytest_ut
           ${PYTHON} -m pytest -s -v -n "$NUM_PROCS" --dist=loadfile third_party/ascend/unittest/autotune_ut
           ${PYTHON} -m pytest -s -v -n "$NUM_PROCS" --dist=loadfile third_party/ascend/unittest/reuse_ut

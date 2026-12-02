@@ -90,14 +90,14 @@ def test_invalid_pipeline(invalid, message):
 def ranked_loads(X, count, FIRST: tl.constexpr, SECOND: tl.constexpr, SHARED: tl.constexpr):
     for i in tla.pipeline(count):
         with tla.scope.vector().task("a", stage=0, issue_order=FIRST):
-            a = tla.alloc((32,), tl.float32, space="ub")
-            tla.load_gm_to_ub(tla.view(X + i * 96, (32,)), a)
+            a = tla.alloc((32, ), tl.float32, space="ub")
+            tla.load_gm_to_ub(tla.view(X + i * 96, (32, )), a)
         with tla.scope.vector().task("b", stage=2, issue_order=SECOND):
-            b = tla.alloc((32,), tl.float32, space="ub")
-            tla.load_gm_to_ub(tla.view(X + i * 96 + 32, (32,)), b)
+            b = tla.alloc((32, ), tl.float32, space="ub")
+            tla.load_gm_to_ub(tla.view(X + i * 96 + 32, (32, )), b)
         with tla.scope.vector().task("c", stage=2, issue_order=SHARED):
-            c = tla.alloc((32,), tl.float32, space="ub")
-            tla.load_gm_to_ub(tla.view(X + i * 96 + 64, (32,)), c)
+            c = tla.alloc((32, ), tl.float32, space="ub")
+            tla.load_gm_to_ub(tla.view(X + i * 96 + 64, (32, )), c)
 
 
 @pytest.mark.parametrize("second,shared", [(0, None), (None, 0), (0, 0)])

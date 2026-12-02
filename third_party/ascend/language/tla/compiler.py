@@ -33,8 +33,13 @@ from triton.language import constexpr, str_to_ty
 from triton.compiler.code_generator import ASTFunction, get_jit_fn_file_line
 
 from ._options import (
-    _ORDERED_PIPELINE, _PIPELINE_MODE, _PRELOAD_OPTION, _SCHEDULE_OPTION,
-    infer_sync_options, preload_override, schedule_override,
+    _ORDERED_PIPELINE,
+    _PIPELINE_MODE,
+    _PRELOAD_OPTION,
+    _SCHEDULE_OPTION,
+    infer_sync_options,
+    preload_override,
+    schedule_override,
 )
 from .code_generator import TLACodeGenerator
 

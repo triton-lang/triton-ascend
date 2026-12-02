@@ -134,8 +134,14 @@ jobs:
           fi
 
           ccache --zero-stats
-          NUM_PROCS=$(( $(nproc) / 3 ))
-          if [ "$NUM_PROCS" -lt 1 ]; then NUM_PROCS=1; fi
+          source .github/workflows/build/cgroup-resources.sh
+          build_cpus=$(cg_cpus)
+          build_mem=$(cg_mem_bytes)
+          cpu_budget=$(( $(nproc) / 3 ))
+          if [ "$cpu_budget" -gt "$build_cpus" ]; then cpu_budget=$build_cpus; fi
+          MAX_JOBS=$(cg_build_jobs "$cpu_budget" "$build_mem")
+          export MAX_JOBS
+          echo "Build resources: $build_cpus CPUs, $((build_mem / 1024 / 1024)) MiB, MAX_JOBS=$MAX_JOBS"
           if [ -f setup_ascend.py ]; then
             SETUP_DIR="./"
             SETUP_PY="setup_ascend.py"
@@ -150,7 +156,6 @@ jobs:
             exit 1
           fi
           cd "$SETUP_DIR"
-          MAX_JOBS="$NUM_PROCS" \
           ${PYTHON} ${SETUP_PY} bdist_wheel
           ${PYTHON} -m pip install dist/*.whl
 

@@ -41,6 +41,7 @@ def setup_unified_builder(main_builder, ascend_builder):
     from .dispatch import register_with_dispatch
 
     register_with_dispatch()
+    main_builder._tla_builder = ascend_builder
     # Only attach TLA-specific methods.  The cann setup_unified_builder owns
     # _ascend_builder and the shared methods; re-attaching or reassigning them
     # here would shadow the cann versions for every kernel.
@@ -57,6 +58,7 @@ def setup_unified_builder(main_builder, ascend_builder):
         'create_tla_vector_type',
         'create_tla_alloc',
         'create_tla_load_scalar',
+        'create_tla_scalar_atomic',
         'create_tla_store_scalar',
         'create_tla_pipeline',
         'create_tla_stage',

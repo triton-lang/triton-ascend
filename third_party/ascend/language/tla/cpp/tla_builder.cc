@@ -26,6 +26,7 @@
 
 #include "bishengir/Dialect/Annotation/IR/Annotation.h"
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
+#include "bishengir/Dialect/HIVM/Utils/Utils.h"
 #include "bishengir/Dialect/HIVMAVE/IR/HIVMAVE.h"
 #include "bishengir/Dialect/Scope/IR/Scope.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -517,6 +518,61 @@ Value applySimdMode(TLABuilder &self, Value result, Value mask,
       .getResult();
 }
 
+// Check the TLA contract after helper inlining and core-mode inference.
+// NPU-IR remains responsible only for the underlying operation invariants.
+void verifyTlaScalarAtomics(ModuleOp module, bool enablePreload) {
+  module.walk([&](Operation *op) {
+    if (!isa<hivm::ScalarAtomicCasOp, hivm::ScalarAtomicXchgOp,
+             hivm::ScalarAtomicAddOp, hivm::ScalarAtomicMaxOp,
+             hivm::ScalarAtomicMinOp>(op))
+      return;
+    auto func = op->getParentOfType<func::FuncOp>();
+    auto funcCore = func->getAttrOfType<hivm::TFuncCoreTypeAttr>(
+        hivm::TFuncCoreTypeAttr::name);
+    auto owner = cast<hivm::InferCoreTypeInterface>(op).inferCoreType();
+    if (funcCore && funcCore.getFuncCoreType() == hivm::TFuncCoreType::MIX) {
+      auto scope = op->getParentOfType<scope::ScopeOp>();
+      while (scope && !scope->hasAttr(hivm::TCoreTypeAttr::name))
+        scope = scope->getParentOfType<scope::ScopeOp>();
+      auto core = scope ? scope->getAttrOfType<hivm::TCoreTypeAttr>(
+                              hivm::TCoreTypeAttr::name)
+                        : hivm::TCoreTypeAttr{};
+      if (!core || !owner || core.getTcoretype() != *owner ||
+          scope->getNumResults() != 0)
+        throw py::value_error(
+            "[TLA-ATOMIC-CORE] Keep the atomic, its retry loop and old-value "
+            "consumers in the same tla.scope.cube()/vector(). For a cross-core "
+            "handoff, use shared memory and explicit synchronization. Separate "
+            "atomics on the same GM address are allowed.");
+    } else if (funcCore && owner) {
+      auto core = funcCore.getFuncCoreType();
+      if ((core == hivm::TFuncCoreType::AIV &&
+           *owner != hivm::TCoreType::VECTOR) ||
+          (core == hivm::TFuncCoreType::AIC && *owner != hivm::TCoreType::CUBE))
+        throw py::value_error(
+            "[TLA-ATOMIC-CORE] Atomic execution core disagrees with its "
+            "function; use the enclosing function's core.");
+    }
+    if (!enablePreload)
+      return;
+    for (auto loop = op->getParentOfType<scf::ForOp>(); loop;
+         loop = loop->getParentOfType<scf::ForOp>()) {
+      bool staged = loop->hasAttr(hivm::CVPipelinedLoopAttr::name);
+      // Match CreatePreload's direct stages, not unrelated nested pipelines.
+      for (auto stage : loop.getBody()->getOps<scope::ScopeOp>())
+        staged |= stage->hasAttr(hivm::PreloadNumAttr::name) ||
+                  stage->hasAttr(hivm::MaxPreloadNumAttr::name);
+      if (staged)
+        throw py::value_error(
+            "[TLA-ATOMIC-PRELOAD] Move the atomic reservation/update outside "
+            "this tla.pipeline loop (reserve a range only when semantics "
+            "permit), or use range for this loop. Preload cannot preserve "
+            "atomic ordering and old values. Keep unrelated pipeline loops "
+            "enabled; no need to disable pipelining or DCache for the kernel.");
+    }
+  });
+}
+
 struct TLAKernelFeatures {
   bool hasIntraCoreSync = false;
   bool hasCrossCoreSync = false;
@@ -567,6 +623,8 @@ void init_tla_builder(py::module &&m) {
       .def_readonly("uses_pipeline", &TLAKernelFeatures::usesPipeline)
       .def_readonly("pipeline_preload", &TLAKernelFeatures::pipelinePreload);
   m.def("get_tla_kernel_features", &getTLAKernelFeatures, py::arg("module"));
+  m.def("verify_tla_scalar_atomics", &verifyTlaScalarAtomics, py::arg("module"),
+        py::arg("enable_preload"));
   m.def("lower_tla_sync_all", &lowerTlaSyncAll, py::arg("module"));
   py::class_<TLABuilder, AscendNPUIROpBuilder>(
       m, "tla_builder", py::module_local(), py::dynamic_attr())
@@ -1594,21 +1652,73 @@ void init_tla_builder(py::module &&m) {
                    "TLA alloc requires a static memref");
              return self.create<memref::AllocOp>(memrefType).getResult();
            })
+      .def("create_tla_scalar_atomic",
+           [](TLABuilder &self, const std::string &kind, Value dest,
+              const std::vector<Value> &values, bool isUnsigned,
+              const std::string &core) -> Value {
+             auto type = cast<MemRefType>(dest.getType());
+             auto element = type.getElementType();
+             if (!(element.isInteger(32) || element.isInteger(64) ||
+                   element.isF32()))
+               throw std::invalid_argument("unsupported scalar atomic dtype");
+             if (values.size() != (kind == "cas" ? 2u : 1u) ||
+                 llvm::any_of(values, [&](Value v) { return v.getType() != element; }))
+               throw std::invalid_argument("scalar atomic operand type mismatch");
+             if (!core.empty() && core != "cube" && core != "vector")
+               throw std::invalid_argument("scalar atomic requires cube/vector placement");
+             Value zero = self.create<arith::ConstantIndexOp>(0);
+             SmallVector<Value> indices(type.getRank(), zero);
+             auto attr = self.getBuilder().getBoolAttr(isUnsigned);
+             Value old;
+             if (kind == "cas")
+               old = self.create<hivm::ScalarAtomicCasOp>(
+                   element, dest, values[0], values[1], indices).getOld();
+             else if (kind == "add")
+               old = self.create<hivm::ScalarAtomicAddOp>(
+                   element, dest, values[0], indices, attr).getOld();
+             else if (kind == "max")
+               old = self.create<hivm::ScalarAtomicMaxOp>(
+                   element, dest, values[0], indices, attr).getOld();
+             else if (kind == "min")
+               old = self.create<hivm::ScalarAtomicMinOp>(
+                   element, dest, values[0], indices, attr).getOld();
+             else if (kind == "xchg")
+               old = self.create<hivm::ScalarAtomicXchgOp>(
+                   element, dest, values[0], indices, attr).getOld();
+             else
+               throw std::invalid_argument("unknown scalar atomic kind: " + kind);
+             if (!core.empty())
+               old.getDefiningOp()->setAttr(
+                   hivm::TCoreTypeAttr::name,
+                   hivm::TCoreTypeAttr::get(self.getContext(),
+                       core == "cube" ? hivm::TCoreType::CUBE : hivm::TCoreType::VECTOR));
+             return old;
+           },
+           py::arg("kind"), py::arg("dest"), py::arg("values"),
+           py::arg("is_unsigned"), py::arg("core") = "")
       .def("create_tla_load_scalar",
-           [](TLABuilder &self, Value source) {
+           [](TLABuilder &self, Value source, bool bypassDCache) {
              Value zero = self.create<arith::ConstantIndexOp>(0);
              SmallVector<Value> indices(
                  cast<MemRefType>(source.getType()).getRank(), zero);
-             return self.create<memref::LoadOp>(source, ValueRange(indices))
-                 .getResult();
-           })
+             auto op = self.create<memref::LoadOp>(source, ValueRange(indices));
+             if (bypassDCache)
+               op->setAttr(hivm::kDisableDCacheAttr,
+                           self.getBuilder().getI32IntegerAttr(0));
+             return op.getResult();
+           },
+           py::arg("source"), py::arg("bypass_dcache") = false)
       .def("create_tla_store_scalar",
-           [](TLABuilder &self, Value dest, Value value) {
+           [](TLABuilder &self, Value dest, Value value, bool bypassDCache) {
              Value zero = self.create<arith::ConstantIndexOp>(0);
              SmallVector<Value> indices(
                  cast<MemRefType>(dest.getType()).getRank(), zero);
-             self.create<memref::StoreOp>(value, dest, ValueRange(indices));
-           })
+             auto op = self.create<memref::StoreOp>(value, dest, ValueRange(indices));
+             if (bypassDCache)
+               op->setAttr(hivm::kDisableDCacheAttr,
+                           self.getBuilder().getI32IntegerAttr(0));
+           },
+           py::arg("dest"), py::arg("value"), py::arg("bypass_dcache") = false)
       // Scalar broadcast into one buffer: hivm.hir.vbrc with an empty
       // broadcast_dims array, which the verifier requires for scalar sources.
       // Only UB is enabled: InferCoreType maps UB to VECTOR and rejects other
@@ -1718,16 +1828,20 @@ void init_tla_builder(py::module &&m) {
       .def(
           "create_tla_load",
           [](TLABuilder &self, Value src, Value dst,
-             std::optional<Attribute> l2CacheCtrl) {
+             std::optional<Attribute> l2CacheCtrl, bool bypassDCache) {
             checkDmaBuffers(src, dst);
             auto op = self.create<hivm::LoadOp>(
                 TypeRange{}, src, dst, hivm::PadModeAttr{}, Value{}, Value{},
                 Value{});
+            if (bypassDCache)
+              op->setAttr(hivm::kDisableDCacheAttr,
+                          self.getBuilder().getI32IntegerAttr(0));
             if (l2CacheCtrl)
               op->setAttr("eviction_policy", *l2CacheCtrl);
           },
           py::arg("src"), py::arg("dst"),
-          py::arg("l2_cache_ctrl") = std::nullopt)
+          py::arg("l2_cache_ctrl") = std::nullopt,
+          py::arg("bypass_dcache") = false)
       .def(
           "create_tla_store",
           [](TLABuilder &self, Value src, Value dst) {

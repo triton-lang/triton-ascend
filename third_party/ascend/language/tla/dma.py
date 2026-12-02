@@ -410,7 +410,7 @@ def _route(src, dst, spaces):
 
 
 @builtin
-def load_gm_to_ub(src, dst, params=None, _semantic=None):
+def load_gm_to_ub(src, dst, params=None, *, bypass_dcache=False, _semantic=None):
     """Loads global memory into UB using ``hivm.hir.load``.
 
     :param src: GM source with ``space="gm"``, typically created with ``tla.view``.
@@ -421,6 +421,10 @@ def load_gm_to_ub(src, dst, params=None, _semantic=None):
     :param params: Configuration object. ``None`` (default) constructs
         ``tla.LoadGM2UBParams()``. See :class:`LoadGM2UBParams` for field formats.
     :type params: tla.LoadGM2UBParams or None
+    :param bypass_dcache: Compile-time bool. True makes any scalar GM-read
+        fallback bypass DCache; DMA instructions and L2 policy are unchanged.
+        False preserves the existing compiler policy. This is not atomicity,
+        volatile semantics, synchronization, or a dirty-cache flush.
     :return: None. The destination buffer is updated in place.
     :rtype: None
 
@@ -434,13 +438,14 @@ def load_gm_to_ub(src, dst, params=None, _semantic=None):
         tla.load_gm_to_ub(tla.view(X, (16, 32)), tile)
     """
     _route(src, dst, (("gm", "ub"), ))
+    bypass_dcache = _boolean(bypass_dcache, "bypass_dcache")
     p = _params(params, LoadGM2UBParams)
     l2_cache_ctrl = _unwrap_if_constexpr(p.l2_cache_ctrl)
     if l2_cache_ctrl is None:
         l2_cache_ctrl = L2CachePolicy.NORMAL_FV
     # Keep the public cache control independent of HIVM attribute names.
     eviction = _enum_attr(l2_cache_ctrl, L2CachePolicy, "eviction_policy", _semantic)
-    _semantic.builder.create_tla_load(src.handle, dst.handle, eviction)
+    _semantic.builder.create_tla_load(src.handle, dst.handle, eviction, bypass_dcache)
 
 
 @builtin

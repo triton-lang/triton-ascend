@@ -64,29 +64,51 @@ def _check_scalar_buffer(buf, name):
     return buf
 
 
+def _check_dcache_bypass(buf, bypass):
+    bypass = tl._unwrap_if_constexpr(bypass)
+    if type(bypass) is not bool:
+        raise TypeError("bypass_dcache must be a compile-time bool")
+    if bypass and buf.space != "gm":
+        raise ValueError("bypass_dcache=True requires a GM buffer")
+    return bypass
+
+
 @tl.builtin
-def load_scalar(buf, _semantic=None):
-    """Load the only element of a GM or UB buffer outside a SIMD VF."""
+def load_scalar(buf, *, bypass_dcache=False, _semantic=None):
+    """Load the only element of a GM or UB buffer outside a SIMD VF.
+
+    bypass_dcache=True requests a GM read bypassing scalar DCache.
+    False preserves the existing compiler cache policy; it does not force
+    caching. This compile-time bool is independent of L2 policy and provides
+    neither atomicity, volatile semantics, nor synchronization. All aliases and
+    accesses sharing cache lines with atomic state must follow a consistent
+    policy. Callers must handle dirty cached state before switching regimes.
+    """
     _check_not_in_simd("tla.load_scalar", _semantic)
     buf = _check_scalar_buffer(buf, "tla.load_scalar")
-    handle = _semantic.builder.create_tla_load_scalar(buf.handle)
+    bypass_dcache = _check_dcache_bypass(buf, bypass_dcache)
+    handle = _semantic.builder.create_tla_load_scalar(buf.handle, bypass_dcache)
     return tl.tensor(handle, buf.dtype)
 
 
 @tl.builtin
-def store_scalar(buf, value, _semantic=None):
+def store_scalar(buf, value, *, bypass_dcache=False, _semantic=None):
     """Store to the only element of a GM or UB buffer outside a SIMD VF.
 
     Conversion to the buffer element type follows the numeric conversion
-    restrictions of ``tla.cast``.
+    restrictions of tla.cast. bypass_dcache has the same contract as
+    load_scalar: True requests a GM write bypassing scalar DCache. It does
+    not make this store atomic, order unrelated accesses, or clean previous
+    cached writes.
     """
     _check_not_in_simd("tla.store_scalar", _semantic)
     buf = _check_scalar_buffer(buf, "tla.store_scalar")
+    bypass_dcache = _check_dcache_bypass(buf, bypass_dcache)
     value = _check_scalar(value, "tla.store_scalar value", allow_bfloat16=True)
     value = _semantic.to_tensor(value)
     if value.dtype != buf.dtype:
         value = cast(value, buf.dtype, _semantic=_semantic)
-    _semantic.builder.create_tla_store_scalar(buf.handle, value.handle)
+    _semantic.builder.create_tla_store_scalar(buf.handle, value.handle, bypass_dcache)
 
 
 @tl.builtin

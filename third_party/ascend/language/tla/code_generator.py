@@ -33,7 +33,8 @@ __all__ = ["TLACodeGenerator", "handle_scope_with"]
 class _TLACallerContext:
     """Carry the effective core and VF modes into JIT helper specializations."""
 
-    def __init__(self, core_mode, vf_mode):
+    def __init__(self, core_mode, vf_mode, builder):
+        self.builder = builder
         self.core_mode = core_mode
         self.vf_mode = vf_mode
 
@@ -44,6 +45,9 @@ class _TLACallerContext:
         return suffix
 
     def initialize_callee(self, function, builder):
+        from .builder import setup_unified_builder
+
+        setup_unified_builder(builder, self.builder)
         builder._tla_context = self
 
 
@@ -64,7 +68,8 @@ def handle_scope_with(generator, node):
 
     previous_context = generator.caller_context
     previous_tla_context = getattr(generator.builder, "_tla_context", None)
-    generator.caller_context = _TLACallerContext(scope_kind.core_mode, scope_kind.vf_mode)
+    generator.caller_context = _TLACallerContext(scope_kind.core_mode, scope_kind.vf_mode,
+                                                 generator.builder._tla_builder)
     generator.builder._tla_context = generator.caller_context
     try:
         with enter_sub_region(generator):

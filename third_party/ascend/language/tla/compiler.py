@@ -53,13 +53,13 @@ def lower_for_backend(module, options):
         raise ValueError("tla.pipeline requires a register-based Ascend target")
     extra = options.npuir_extra_options
     inferred = infer_sync_options(features, options.disable_auto_inject_block_sync, extra)
-    lower_ttir(module, module.context)
+    lower_ttir(module, module.context, enable_preload=preload_override(extra) is not False)
     if preload and preload_override(extra) is None:
         inferred += (f"--{_PRELOAD_OPTION}=true", )
     return inferred + extra
 
 
-def lower_ttir(module, context, output_dir=None):
+def lower_ttir(module, context, output_dir=None, *, enable_preload=True):
     """Lower an inlined TLA TTIR module in place and return it."""
     from triton._C.libtriton import ir
     from triton._C.libtriton import passes
@@ -89,6 +89,7 @@ def lower_ttir(module, context, output_dir=None):
     if not module.verify():
         raise RuntimeError("tla_to_linalg produced invalid IR")
     _infer_tla_kernel_mode(module, context)
+    ascend_binding.ir.verify_tla_scalar_atomics(module, enable_preload)
     ascend_binding.ir.remove_attr(module, _PIPELINE_MODE)
     ascend_binding.ir.lower_tla_sync_all(module)
     if output_dir is not None:
@@ -131,6 +132,18 @@ def infer_func_core_type(module):
     if "AIC" in core_types:
         return "AIC"
     if "AIV" in core_types:
+        return "AIV"
+    # A scalar-only atomic entry has one AIV execution context. Do not infer
+    # placement from an atomic's consumers or override other hardware work.
+    names = set()
+    module.walk(lambda op: names.add(op.get_name()))
+    atomics = {name for name in names if name.startswith("hivm.hir.scalar_atomic_")}
+    scalar_ids = {
+        "hivm.hir.get_block_idx", "hivm.hir.get_block_num", "hivm.hir.get_sub_block_idx", "hivm.hir.get_sub_block_num"
+    }
+    other_hardware = any(
+        name.startswith(("hivm.", "hivm_")) and name not in atomics and name not in scalar_ids for name in names)
+    if atomics and not other_hardware:
         return "AIV"
     return None
 

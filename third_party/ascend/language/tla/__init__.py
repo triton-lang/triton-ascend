@@ -74,6 +74,7 @@ from ._decorator import experimental
 from .core import AddressSpace, buffer, buffer_type, vector, vector_type
 from .scope import pipeline, scope
 from .alloc import alloc
+from .atomic import atomic_cas, atomic_xchg, atomic_add, atomic_max, atomic_min
 from .fill import fill
 from .dma import (
     L2CachePolicy,
@@ -148,6 +149,11 @@ def jit(fn=None, **kwargs):
 
 
 __all__ = [
+    "atomic_cas",
+    "atomic_xchg",
+    "atomic_add",
+    "atomic_max",
+    "atomic_min",
     # scalar dtypes (shared with triton.language)
     "bfloat16",
     "dtype",

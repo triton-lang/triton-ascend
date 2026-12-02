@@ -46,16 +46,16 @@ def _is_a6_target(_semantic) -> bool:
 # (row count, storage dtype, operation-sized rows[, minimum row size]).
 # Sizes are element counts. Fixed rows contain 64 lanes; operation-sized
 # rows are rounded to 8 elements to keep 32-bit row starts 32-byte aligned.
-def _libdevice_elementwise(lib_name, lib_path, args, arg_type_symbol_dict, is_pure, workspace, _semantic=None,
-                          *, max_workspace_row_size=None):
+def _libdevice_elementwise(lib_name, lib_path, args, arg_type_symbol_dict, is_pure, workspace, _semantic=None, *,
+                           max_workspace_row_size=None):
     if _is_a3_target(_semantic):
         return _extern_elementwise(lib_name, lib_path, args, arg_type_symbol_dict, is_pure, workspace, _semantic,
                                    max_workspace_row_size=max_workspace_row_size)
     return core.extern_elementwise(lib_name, lib_path, args, arg_type_symbol_dict, is_pure=is_pure, _semantic=_semantic)
 
 
-def _extern_elementwise(lib_name, lib_path, args, arg_type_symbol_dict, is_pure, workspace, _semantic=None,
-                        *, max_workspace_row_size=None):
+def _extern_elementwise(lib_name, lib_path, args, arg_type_symbol_dict, is_pure, workspace, _semantic=None, *,
+                        max_workspace_row_size=None):
     args = [_semantic.to_tensor(arg) for arg in args]
     result = core.extern_elementwise(lib_name, lib_path, args, arg_type_symbol_dict, is_pure=is_pure,
                                      _semantic=_semantic)

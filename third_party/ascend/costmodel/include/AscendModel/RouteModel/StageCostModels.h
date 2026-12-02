@@ -341,6 +341,12 @@ struct StageModeProfile {
   int64_t computedAddressScalarizedLoadMaximumElements = 0;
   double computedAddressScalarizedLoadCyclesPerElement = 0.0;
   std::string computedAddressScalarizedLoadEvidence;
+  /// SIMD per-element completion of a masked loaded-index gather that
+  /// lowers to scalar lane service.
+  int64_t scalarizedLoadedIndexLoadMinimumElements = 0;
+  int64_t scalarizedLoadedIndexLoadMaximumElements = 0;
+  double scalarizedLoadedIndexLoadCyclesPerElement = 0.0;
+  std::string scalarizedLoadedIndexLoadEvidence;
   /// Residual SIMD completion curve for a rank-one FP32 load whose tensor
   /// address is selected by scalar control flow and lowered lane by lane.
   std::map<int64_t, double>

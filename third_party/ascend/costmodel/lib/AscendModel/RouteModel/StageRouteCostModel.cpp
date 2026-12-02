@@ -4225,13 +4225,10 @@ mlir::ascend::solveStageRoutes(const StageCostTable &costTable,
     plan.candidate = kind;
     plan.routeSuperblockFactor = factor;
     // Row coalescing can turn a scalar, loaded-index access into a masked
-    // vector gather.
-    if (kind == StageKernelRouteKind::Mixed &&
-        hasUnlowerableSimdMaskedLoadedIndexVector) {
-      plan.ineligibilityReason = "masked_loaded_index_vector_gather_not_"
-                                 "materializable_in_simd_backend";
-      return plan;
-    }
+    // vector gather.  The backend lowers such accesses through
+    // DiscreteMaskAccessConversionPass (masked scalar-loop SIMD lowering), so
+    // this is a pricing concern, not a route legality gate.  See the
+    // diagnostic emitted for all_simd below.
     struct MixedChoice {
       const StageImplementationCost *simd = nullptr;
       const StageImplementationCost *simt = nullptr;
@@ -4492,11 +4489,20 @@ mlir::ascend::solveStageRoutes(const StageCostTable &costTable,
     result.allSimd.diagnostic<double>(
         "simd_multi_result_prefix_scan_adjustment_system_cycles") += adjustment;
   }
-  if (hasUnlowerableSimdMaskedLoadedIndexVector && result.allSimd.legal) {
-    result.allSimd.legal = false;
-    result.allSimd.diagnosticCostAvailable = true;
-    result.allSimd.ineligibilityReason =
-        "masked_loaded_index_vector_gather_not_materializable_in_simd_backend";
+  if (hasUnlowerableSimdMaskedLoadedIndexVector)
+    result.allSimd.diagnostic<bool>(
+        "simd_masked_loaded_index_gather_scalarized") = true;
+
+  // A Mixed route exists to offload work to a local SIMT scope.  When the only
+  // materializable SIMT scope is a net loss (the Mixed stage sum is no better
+  // than all-SIMD), the backend's simd_simt default does not materialize it and
+  // the route degenerates to all-SIMD.  Report it as such instead of exporting
+  // an all-SIMT-like pessimistic total.
+  if (result.mixed.legal && result.allSimd.legal &&
+      result.mixed.totalCycles >= result.allSimd.totalCycles) {
+    result.mixed = result.allSimd;
+    result.mixed.candidate = StageKernelRouteKind::Mixed;
+    result.mixed.diagnostic<bool>("mixed_degenerated_to_all_simd") = true;
   }
 
   return result;

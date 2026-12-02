@@ -1715,8 +1715,24 @@ mapWorkload(const LogicalStage &stage, const StageModeProfile &profile,
       const bool supportedElementWidth =
           bytes == elements * 2 ||
           (useElementLoadCurve && bytes == elements * 4);
-      if (!supportedElementWidth || loadCurve.empty() || startupCurve.empty())
+      if (!supportedElementWidth || loadCurve.empty() || startupCurve.empty()) {
+        // SIMD scalarizes a loaded-index gather lane by lane.  The fp32
+        // grid-stride indirect curve is uncalibrated, so price the uncovered
+        // transfer with the measured scalarized loaded-index rate instead of
+        // falling back to the direct-load byte rate.
+        if (simd && bytes == elements * 4 &&
+            profile.scalarizedLoadedIndexLoadCyclesPerElement > 0.0 &&
+            elements >= profile.scalarizedLoadedIndexLoadMinimumElements &&
+            elements <= profile.scalarizedLoadedIndexLoadMaximumElements) {
+          resources.load +=
+              count * static_cast<double>(elements) *
+              profile.scalarizedLoadedIndexLoadCyclesPerElement;
+          curvedLoadBytes += count * bytes;
+          curvedLoadOperations += count;
+          curvedLoadWarpInstructions += count * warpInstructions;
+        }
         continue;
+      }
       const int64_t loadCurveWork =
           useElementLoadCurve ? elements : warpInstructions;
       resources.indirectLoadGroup +=

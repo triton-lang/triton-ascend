@@ -3000,6 +3000,19 @@ loadCandidateProfileUncached(llvm::StringRef pathRef,
             reader.string(*completion, "evidence", path);
       }
       if (const auto *completion =
+              memory->getObject("scalarized_loaded_index_load")) {
+        const std::string path =
+            "simd.memory.scalarized_loaded_index_load";
+        simdProfile.scalarizedLoadedIndexLoadMinimumElements =
+            reader.integer(*completion, "minimum_elements", path);
+        simdProfile.scalarizedLoadedIndexLoadMaximumElements =
+            reader.integer(*completion, "maximum_elements", path);
+        simdProfile.scalarizedLoadedIndexLoadCyclesPerElement =
+            reader.number(*completion, "system_cycles_per_element", path);
+        simdProfile.scalarizedLoadedIndexLoadEvidence =
+            reader.string(*completion, "evidence", path);
+      }
+      if (const auto *completion =
               memory->getObject("control_flow_address_scalarized_load")) {
         const std::string path =
             "simd.memory.control_flow_address_scalarized_load";

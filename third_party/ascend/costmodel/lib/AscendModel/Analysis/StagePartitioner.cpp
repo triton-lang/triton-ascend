@@ -2477,28 +2477,32 @@ static int64_t multiplyTripCounts(int64_t left, int64_t right) {
   return left * right;
 }
 
-static int64_t enclosingSplitLoopTripCount(Operation *root) {
+static int64_t enclosingSplitLoopTripCount(Operation *root,
+                                           int64_t logicalProgramCountHint) {
   int64_t trips = 1;
   if (!root)
     return trips;
+  const int64_t hint = logicalProgramCountHint > 0 ? logicalProgramCountHint : 1;
   for (Operation *parent = root->getParentOp(); parent;
        parent = parent->getParentOp()) {
     if (!shouldSplitLoopBodyIntoStages(parent))
       continue;
-    const int64_t factor = getLoopTripCount(parent, 1);
+    const int64_t factor = getLoopTripCount(parent, 1, nullptr, hint);
     trips = multiplyTripCounts(trips, factor);
   }
   return trips;
 }
 
 /// Entry multiplicity for one root when accumulating dynamic Stage work.
-static double semanticRootEntryMultiplicity(Operation *root) {
+static double semanticRootEntryMultiplicity(Operation *root,
+                                            int64_t logicalProgramCountHint) {
   if (!root)
     return 1.0;
   // A split loop shell is entered once per enclosing invocation. Its own
   // backedges are already counted by accumulateDynamicOperationTree; adding
   // its trip count here would charge a t-trip shell t² times.
-  return static_cast<double>(enclosingSplitLoopTripCount(root));
+  return static_cast<double>(
+      enclosingSplitLoopTripCount(root, logicalProgramCountHint));
 }
 
 /// Classify one transitive semantic ownership unit.
@@ -2571,18 +2575,22 @@ static StageScheduleKind scheduleForSemanticRoot(Operation *root,
   return StageScheduleKind::StraightLine;
 }
 
-static int64_t semanticRootIterationCount(Operation *root) {
+static int64_t semanticRootIterationCount(Operation *root,
+                                          int64_t logicalProgramCountHint) {
   if (!root || root->hasAttr("ta.auto_blockify_v1.loop"))
     return 1;
-  const int64_t enclosingIterations = enclosingSplitLoopTripCount(root);
+  const int64_t hint = logicalProgramCountHint > 0 ? logicalProgramCountHint : 1;
+  const int64_t enclosingIterations = enclosingSplitLoopTripCount(root, hint);
   if (shouldSplitLoopBodyIntoStages(root))
-    return multiplyTripCounts(enclosingIterations, getLoopTripCount(root, 1));
+    return multiplyTripCounts(enclosingIterations,
+                              getLoopTripCount(root, 1, nullptr, hint));
   if (enclosingIterations == 0)
     return 0;
   int64_t iterations = 1;
   root->walk([&](Operation *operation) {
     if (!operation->hasAttr("ta.auto_blockify_v1.loop"))
-      iterations = std::max(iterations, getLoopTripCount(operation, 1));
+      iterations = std::max(
+          iterations, getLoopTripCount(operation, 1, nullptr, hint));
   });
   // Exposed body roots inherit their enclosing split loops' trip counts.
   return std::max(iterations, enclosingIterations);
@@ -3151,7 +3159,8 @@ buildAnchorGroups(const ProgramStructure &structure,
 
 llvm::Expected<StagePartition> StageBoundaryAnalysis::analyze(
     const ProgramStructure &structure, const SimtAnchorPlan &anchorPlan,
-    const StageMemoryPatternAnalysis *memoryPatterns) const {
+    const StageMemoryPatternAnalysis *memoryPatterns,
+    int64_t logicalProgramCountHint) const {
   if (structure.rootOperations.empty())
     return llvm::createStringError(
         std::errc::invalid_argument,
@@ -3182,7 +3191,8 @@ llvm::Expected<StagePartition> StageBoundaryAnalysis::analyze(
     StageScheduleKind schedule = scheduleForSemanticRoot(root, kind);
     LogicalStage stage;
     stage.operations.push_back(root);
-    stage.iterationCount = semanticRootIterationCount(root);
+    stage.iterationCount =
+        semanticRootIterationCount(root, logicalProgramCountHint);
     stage.localSimtMaterializable = anchorGroup >= 0;
     if (stage.localSimtMaterializable)
       stage.localSimtFactors = {1};
@@ -3222,8 +3232,9 @@ llvm::Expected<StagePartition> StageBoundaryAnalysis::analyze(
             std::errc::invalid_argument,
             "StageBoundaryAnalysis overlaps semantic root ownership");
       stage.operations.push_back(candidate);
-      stage.iterationCount =
-          std::max(stage.iterationCount, semanticRootIterationCount(candidate));
+      stage.iterationCount = std::max(
+          stage.iterationCount,
+          semanticRootIterationCount(candidate, logicalProgramCountHint));
       if (semanticKindPriority(candidateKind) > semanticKindPriority(kind)) {
         kind = candidateKind;
         schedule = candidateSchedule;
@@ -3542,7 +3553,8 @@ llvm::Error StageWorkloadAnalysis::analyze(
     stage.features.unknownTripCountLoopCount = 0;
     for (Operation *root : stage.operations)
       accumulateDynamicOperationTree(
-          root, work, semanticRootEntryMultiplicity(root),
+          root, work,
+          semanticRootEntryMultiplicity(root, logicalProgramCountHint),
           fallbackLoopTripCount, stage.features, logicalProgramCountHint, {},
           false, &stage.reductionContributions, memoryPatterns);
     StageWorkload external;
@@ -3553,7 +3565,8 @@ llvm::Error StageWorkloadAnalysis::analyze(
     auto ignoredFeatures = stage.features;
     for (Operation *root : stage.operations)
       accumulateDynamicOperationTree(
-          root, external, semanticRootEntryMultiplicity(root),
+          root, external,
+          semanticRootEntryMultiplicity(root, logicalProgramCountHint),
           fallbackLoopTripCount, ignoredFeatures, logicalProgramCountHint, {},
           true, nullptr, memoryPatterns);
     external.scale(1.0 / std::max<int64_t>(1, stage.iterationCount));
@@ -3813,8 +3826,8 @@ StagePartitioner::partition(ModuleOp module, const SimtAnchorPlan &anchorPlan,
   if (!structure)
     return structure.takeError();
   StageMemoryPatternAnalysis memoryPatterns(module);
-  auto result =
-      StageBoundaryAnalysis().analyze(*structure, anchorPlan, &memoryPatterns);
+  auto result = StageBoundaryAnalysis().analyze(
+      *structure, anchorPlan, &memoryPatterns, options.logicalProgramCountHint);
   if (!result)
     return result.takeError();
   StageWorkloadAnalysis workloadAnalysis;

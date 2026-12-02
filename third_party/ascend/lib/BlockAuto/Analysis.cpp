@@ -345,6 +345,7 @@ O rankTtir(const O &request) {
 // A frontend estimate: these are relative costs, not final instruction counts.
 struct TtirWork {
   double vector = 0, vectorPath = 0, cube = 0, scalar = 0;
+  double serialLoopStalls = 0;
   double simt = 0;
   double loads = 0, stores = 0, readBytes = 0, writeBytes = 0;
   int64_t maxDotOutputExtent = 0;
@@ -475,6 +476,8 @@ static TtirWork ttirWork(ModuleOp module, const Profile &profile, const A &grid,
                          bool cv) {
   TtirWork work;
   DenseMap<mlir::Value, double> ready;
+  DenseMap<mlir::Value, double> loopReady;
+  DenseMap<Operation *, std::pair<double, double>> loopVectorCosts;
   mlir::triton::ModuleAxisInfoAnalysis axes(module);
   DataFlowSolver solver;
   solver.load<dataflow::DeadCodeAnalysis>();
@@ -501,6 +504,21 @@ static TtirWork ttirWork(ModuleOp module, const Profile &profile, const A &grid,
         ready[value] = end;
       work.vector += iterations * throughput;
       work.vectorPath = std::max(work.vectorPath, end);
+      // Count dependency stalls per top-level CV loop. Later loops execute
+      // after the current loop finishes.
+      auto loop = dyn_cast<scf::ForOp>(op->getParentOp());
+      if (cv && loop && isa<mlir::triton::FuncOp>(loop->getParentOp())) {
+        double start = 0;
+        for (mlir::Value value : op->getOperands())
+          if (value.getParentBlock() == op->getBlock())
+            start = std::max(start, loopReady.lookup(value));
+        double finish = start + iterations * latency;
+        for (mlir::Value value : op->getResults())
+          loopReady[value] = finish;
+        auto &[throughputCost, pathCost] = loopVectorCosts[loop];
+        throughputCost += iterations * throughput;
+        pathCost = std::max(pathCost, finish);
+      }
     };
     Type type;
     if (op->getNumResults())
@@ -689,6 +707,10 @@ static TtirWork ttirWork(ModuleOp module, const Profile &profile, const A &grid,
     record(throughput, latency);
     return WalkResult::advance();
   });
+  for (const auto &entry : loopVectorCosts) {
+    auto [throughput, path] = entry.second;
+    work.serialLoopStalls += std::max(0.0, path - throughput);
+  }
   return work;
 }
 } // namespace mlir::triton::ascend::blockauto
@@ -784,7 +806,8 @@ std::string scoreBlockTtir(ModuleOp module, llvm::StringRef request) {
         (work.readBytes + work.writeBytes) / profile.localBandwidth +
         (work.loads + work.stores) * 32;
     double compute =
-        std::max(work.vector, work.vectorPath) + work.cube + work.simt + 8;
+        std::max(work.vector + work.serialLoopStalls, work.vectorPath) +
+        work.cube + work.simt + 8;
     double perBlock = memory + compute + work.scalar;
     double waves = std::ceil(double(blocks) / cores);
     double score =

@@ -137,7 +137,7 @@ python your_triton_program.py
 
 ### 3.4 IR文件解析
 
-以示范测试用例  [01-vector-add.py](../../../third_party/ascend/tutorials/01-vector-add.py#) 举例说明编译流程：
+以示范测试用例 [01-vector-add.py](../../../third_party/ascend/tutorials/01-vector-add.py#) 举例说明编译流程：
 这是一个简单的两个tensor的加法计算，计算逻辑请参考示范用例中的注解。
 通过TRITON_DEBUG=1开启dump文件输出，TRITON_ALWAYS_COMPILE=1禁用缓存确保重新编译，可以获取到kernel.ttir.mlir和kernel.ttadapter.mlir。
 
@@ -294,7 +294,7 @@ export TRITON_INTERPRET=0
 
 ### 5.1 打印调试方法
 
-### 5.1.1 静态打印调试方法
+#### 5.1.1 静态打印调试方法
 
 此方法使用 `tl.static_print` 在编译时打印常量表达式的值，适用于调试编译时已知的配置参数和常量。
 
@@ -350,7 +350,7 @@ export TRITON_DEVICE_PRINT=1
 python your_program.py
 ```
 
-### 5.1.2 运行时调试方法
+#### 5.1.2 运行时调试方法
 
 此方法使用`tl.device_print`时可以灵活打印需要观察的变量的值。
 设置环境变量`TRITON_DEVICE_PRINT=1`可启用`tl.device_print`功能。此函数允许在kernel内部打印张量值，是分阶段验证计算精度的高效方法。
@@ -358,29 +358,29 @@ python your_program.py
 
 1. 在Triton kernel中，为需要打印的变量增加`tl.device_print`的语句。
 
-```python
-import triton
-import triton.language as tl
+    ```python
+    import triton
+    import triton.language as tl
 
-@triton.jit
-def triton_kernel(out_ptr0, in_ptr0, in_ptr1, XBLOCK: tl.constexpr):
-    idx = tl.arange(0, XBLOCK)
-    tmp0 = tl.load(in_ptr0 + idx)
-    tmp1 = tl.load(in_ptr1 + idx)
-    tmp2 = tmp0 + tmp1
-    tl.device_print("tmp2 after addition = ", tmp2)  # 打印中间结果
-    tl.store(out_ptr0 + idx, tmp2)
-```
+    @triton.jit
+    def triton_kernel(out_ptr0, in_ptr0, in_ptr1, XBLOCK: tl.constexpr):
+        idx = tl.arange(0, XBLOCK)
+        tmp0 = tl.load(in_ptr0 + idx)
+        tmp1 = tl.load(in_ptr1 + idx)
+        tmp2 = tmp0 + tmp1
+        tl.device_print("tmp2 after addition = ", tmp2)  # 打印中间结果
+        tl.store(out_ptr0 + idx, tmp2)
+    ```
 
-2.设置环境变量`TRITON_DEVICE_PRINT=1`并运行程序，终端将打印出该变量的值。
+2. 设置环境变量`TRITON_DEVICE_PRINT=1`并运行程序，终端将打印出该变量的值。
 
-```bash
-# 启用Triton调试输出（包含device_print）
-export TRITON_DEVICE_PRINT=1
+    ```bash
+    # 启用Triton调试输出（包含device_print）
+    export TRITON_DEVICE_PRINT=1
 
-# 运行Python程序，会在运行阶段看到打印输出
-python your_program.py
-```
+    # 运行Python程序，会在运行阶段看到打印输出
+    python your_program.py
+    ```
 
 运行后，`tl.device_print` 打印的变量内容会显示在 `HiIPU Print` 区块内，示例如下：
 
@@ -396,7 +396,7 @@ python your_program.py
 - 注：打印长度限制：
 tl.device_print在张量打印时有长度限制，具体表现为：当张量长度超过一定阈值时，输出会被截断。
 
-### 5.1.3 对比两种打印方法
+#### 5.1.3 对比两种打印方法
 
 | 特性 | `tl.device_print` | `tl.static_print` |
 |------|-------------------|-------------------|
@@ -419,7 +419,7 @@ TRITON_DEBUG=1：启用所有调试输出（包括编译时和运行时打印）
 当 `ttir.mlir` → `ttadapter.mlir` 的转换过程失败，无法生成`ttadapter.mlir`，报错`MLIRCompilationError`。
 需要进入Triton Ascend代码层面定位问题。Triton Ascend包含Python和C++ 代码层，需根据报错日志中的调用栈信息，定位到具体的报错代码片段，并采用相应的调试方法。
 
-### 5.2.1 Python代码调试方法
+#### 5.2.1 Python代码调试方法
 
 当调用栈信息显示错误源自Triton Ascend的Python层代码时，可以使用Python内置的调试器pdb进行交互式调试。pdb允许你设置断点、单步执行、检查变量状态，是定位Python代码逻辑错误的有效工具。
 
@@ -441,7 +441,7 @@ def compile_fn(ttir):
     import pdb; pdb.set_trace()  # 兼容所有Python版本
 ```
 
-**示例:**
+**示例：**
 假设在 `compiler.py` 的第123行设置了断点，程序暂停后：
 
 ```text
@@ -458,11 +458,11 @@ python
 (Pdb) p result  # 查看结果
 ```
 
-### 5.2.2 环境变量调试方法
+#### 5.2.2 环境变量调试方法
 
 在开发或调试Triton算子时，可通过设置以下环境变量启用不同阶段的中间表示（IR）打印，帮助定位问题。以下是两个关键调试开关的详细说明。
 
-#### 5.2.2.1 `MLIR_ENABLE_DUMP=1`
+##### 5.2.2.1 `MLIR_ENABLE_DUMP=1`
 
 **功能**
 启用 **MLIR高层IR的自动dump**。在每个MLIR Pass执行前后，将当前函数的IR以可读文本形式输出到 `stderr`。
@@ -483,7 +483,7 @@ export TRITON_DEBUG=1
 python your_triton_script.py
 ```
 
-#### 5.2.2.2 `TRITON_ENABLE_LLVM_DEBUG=1`
+##### 5.2.2.2 `TRITON_ENABLE_LLVM_DEBUG=1`
 
 **功能**
 启用LLVM后端CodeGen阶段的全量调试日志，包括指令选择、寄存器分配、指令调度、机器码生成等底层过程。

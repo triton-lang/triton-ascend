@@ -27,7 +27,7 @@ Please follow the coding guidelines below to keep Triton Ascend easy to develop,
 
 - Unit Testing Guidelines
 
-  Please use the unified unit testing style of the Triton Ascend community. The recommended Python unit testing style is [pytest](http://www.pytest.org/en/latest/), and the recommended C++ unit testing style is the [Googletest Primer](https://github.com/google/googletest/blob/main/docs/primer.md). The design intent of a test case should be reflected by its comment name. For test case design, refer to the [gather test case](https://github.com/triton-lang/triton-ascend/blob/main/third_party/ascend/unittest/pytest_ut/test_gather.py) and the [layer_norm test case](https://github.com/triton-lang/triton-ascend/blob/main/third_party/ascend/tutorials/05-layer-norm.py).
+  Please use the unified unit testing style of the Triton Ascend community. The recommended Python unit testing style is [pytest](https://www.pytest.org/en/latest/), and the recommended C++ unit testing style is the [Googletest Primer](https://github.com/google/googletest/blob/main/docs/primer.md). The design intent of a test case should be reflected by its comment name. For test case design, refer to the [gather test case](https://github.com/triton-lang/triton-ascend/blob/main/third_party/ascend/unittest/pytest_ut/test_gather.py) and the [layer_norm test case](https://github.com/triton-lang/triton-ascend/blob/main/third_party/ascend/tutorials/05-layer-norm.py).
 
 - Refactoring Guidelines
 
@@ -66,14 +66,16 @@ Please follow the coding guidelines below to keep Triton Ascend easy to develop,
 
    After completing your code changes, check whether your changes pass the tests:
 
-   Write test cases for your code under the ascend/examples/pytest_ut path of your local code branch, and verify your test scripts in the local environment to ensure your changes pass the tests.
+   Write test cases for your code under the third_party/ascend/unittest/pytest_ut path of your local code branch, and verify your test scripts in the local environment to ensure your changes pass the tests.
 
 5. Push code to the remote repository
 
    After the code is updated and tested, push your commit to your remote repository.
 
    ```shell
-   git add .
+   # pip install pre-commit
+   pre-commit run --files {file1} {file2}
+   git add xxx
    git status #Check the updated files
    git commit -s -m "your commit message"
    git push origin {your_new_branch_name}
@@ -81,7 +83,7 @@ Please follow the coding guidelines below to keep Triton Ascend easy to develop,
 
 6. Create a Pull Request to the Triton Ascend main repository
 
-   After pushing the code to your remote repository, you need to create a Pull Request between your new branch and the Triton Ascend main branch. After the merge request is created, "Jenkins CI" will automatically set up a build pipeline test for you. Please merge your Pull Request into the upstream main branch as soon as possible to reduce merge risks.
+   After pushing the code to your remote repository, you need to create a Pull Request between your new branch and the Triton Ascend main branch. After the Pull Request is created, "GitHub Actions CI" will automatically run a build pipeline test for you. Please merge your Pull Request into the upstream main branch as soon as possible to reduce merge risks.
 
 ### CI Gate Exception Handling
 

@@ -83,6 +83,7 @@ Triton Ascend
    贡献指南 <community/CONTRIBUTING>
    贡献者公约 <community/CODE_OF_CONDUCT>
    治理机制 <community/GOVERNANCE>
+   Roadmap指南 <community/roadmap_guide>
    技术例会 <community/community_technical_meeting>
    Maintainers <community/MAINTAINERS>
    Contributors <community/CONTRIBUTOR>

@@ -148,16 +148,16 @@ PR: [Related PR link]         [optional]
 ### 4.3 Issue
 
 - **含义**：关联的GitHub Issue
-- **格式**：`Issue：<Issue链接>`
+- **格式**：`Issue:<Issue链接>`
 - **用法**：跟踪详细设计和讨论
-- **示例**：`[Triton-Ascend Issues](https://github.com/triton-lang/triton-ascend/issues)`
+- **示例**：`Issue:[Triton-Ascend Issues](https://github.com/triton-lang/triton-ascend/issues)`
 
 ### 4.4 PR（Pull Request）
 
 - **含义**：相关实现PR
-- **格式**：`PR：<PR链接>`
+- **格式**：`PR:<PR链接>`
 - **用法**：关联实现工作
-- **示例**：`[Triton-Ascend Pull Requests](https://github.com/triton-lang/triton-ascend/pulls)`
+- **示例**：`PR:[Triton-Ascend Pull Requests](https://github.com/triton-lang/triton-ascend/pulls)`
 
 ## 5可选补充内容
 

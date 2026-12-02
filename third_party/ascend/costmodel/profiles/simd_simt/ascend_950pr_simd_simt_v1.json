@@ -157,6 +157,12 @@
         "system_cycles_per_element": 69.6,
         "evidence": "Fresh A5 forced-SIMD non-affine computed-address sweep recorded in microbench/data_provider/950pr_simd_computed_address_scalarization_20261009.json. NPUIR lowers each logical lane to scalar float address computation followed by scalar GM load. BLOCK 16 and 64 determine the bounded per-lane completion rate; BLOCK 8 and 32 are fit holdouts, and BLOCK 24 and 48 are untouched holdouts. Selection uses only the TTIR address DAG, unknown rank-one layout, element count and absence of loaded-index dependence."
       },
+      "scalarized_loaded_index_load": {
+        "minimum_elements": 32,
+        "maximum_elements": 65536,
+        "system_cycles_per_element": 0.350,
+        "evidence": "Fresh A5 forced-SIMD 128x128 glm5 stage-18 body sweep inside a grid-stride loop (probe_glm5_stage18.py), 64 physical programs, 256/512/1024 tiles: 0.0985 us per tile slope, i.e. 6304 SYS_CNT per program iteration (0.3848 per element), reproduced to within 4% of the measured glm5 kernel. This covers the block-table load, min/max, paged address computation, runtime branch, masked scalarized gather and weighted row sum; the separately modeled reduction (569 SYS_CNT) is subtracted, giving 0.350 per element. A direct-load control measures 780 SYS_CNT per tile. Used only for fp32 loaded-index transfers whose SIMD grid-stride curve is uncalibrated."
+      },
       "control_flow_address_scalarized_load": {
         "residual_system_cycles_by_elements": {
           "8": 234.783593913,

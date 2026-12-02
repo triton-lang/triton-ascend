@@ -2164,6 +2164,35 @@
           },
           "additionalProperties": false
         },
+        "scalarized_loaded_index_load": {
+          "type": "object",
+          "description": "Per-element SIMD completion rate for a masked loaded-index gather that lowers to scalar lane service.",
+          "required": [
+            "minimum_elements",
+            "maximum_elements",
+            "system_cycles_per_element",
+            "evidence"
+          ],
+          "properties": {
+            "minimum_elements": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "maximum_elements": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "system_cycles_per_element": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "evidence": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "additionalProperties": false
+        },
         "control_flow_address_scalarized_load": {
           "type": "object",
           "description": "Bounded residual completion curve for SIMD FP32 tensor loads whose rank-one address is selected by scalar control flow and lowered to scalar lane service.",

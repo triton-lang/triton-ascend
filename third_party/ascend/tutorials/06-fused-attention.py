@@ -278,6 +278,13 @@ class _attention(torch.autograd.Function):
         assert HEAD_DIM_Q == HEAD_DIM_K and HEAD_DIM_K == HEAD_DIM_V
         assert HEAD_DIM_K in {16, 32, 64, 128, 256}
 
+        if HEAD_DIM_K >= 256:
+            BM = min(BM, 32)
+            if causal:
+                BN = min(BN, 32)
+            else:
+                BN = min(BN, 64)
+
         out = torch.empty_like(q)
         stage = 3 if causal else 1
         extra_kern_args = {}

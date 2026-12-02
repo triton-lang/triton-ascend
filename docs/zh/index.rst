@@ -55,6 +55,7 @@ Triton Ascend
 
    triton <python-api/triton>
    triton.language <python-api/triton.language>
+   tla <python-api/tla>
    triton.testing <python-api/triton.testing>
    triton.language.extra.cann.extension <python-api/triton.language.extra.cann.extension>
    triton.language.extra.cann.libdevice <python-api/triton.language.extra.cann.libdevice>

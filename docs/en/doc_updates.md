@@ -6,6 +6,12 @@ Release plans, maintenance policies, and version compatibility information are o
 
 > **Security Notice**: If you discover a security issue during use, report it through the channels provided in the [Security Note](https://triton-ascend.readthedocs.io/en/latest/community/SECURITYNOTE.html) and do not disclose it in public channels.
 
+## December 2026
+
+| No. | Category | Description | Related Document |
+| --- | --- | --- | --- |
+| 1 | Added | Added the TLA (Triton Language for Ascend) API reference for this release, covering memory and data movement, Vector/Cube execution scopes, SIMD, synchronization, programming-model, and compilation APIs. | [TLA API](./python-api/tla) |
+
 ## October 2026
 
 | No. | Category | Description | Related Document |

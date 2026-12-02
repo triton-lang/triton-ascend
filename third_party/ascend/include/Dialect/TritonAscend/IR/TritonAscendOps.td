@@ -575,14 +575,16 @@ def DotOp : TT_Ascend_Op<"dot", [
     Pure,
     DeclareOpInterfaceMethods<InferTypeOpInterface>
 ]> {
-    let summary = "Matmul D = A * B with per-operand fractal (zN) control";
+    let summary = "Matmul D = A * B (+ C) with per-operand fractal (zN) control";
     let description = [{
-        Computes `D = A * B`, declaring per operand whether it is stored in a
-        fractal (zN) layout: `fractal_a` / `fractal_b` mark input A / B as
+        Computes `D = A * B + C`, declaring per operand whether it is stored in
+        a fractal (zN) layout: `fractal_a` / `fractal_b` mark input A / B as
         fractal (converted to ND before the multiply); `fractal_c` produces D in
-        fractal layout. The result carries the cube accumulator dtype (f32 for
-        float inputs, i32 for int8), and its type is inferred from A, B and
-        these flags.
+        fractal layout. The optional accumulator `C` is fed to the matmul as its
+        init value (`outs`), so it accumulates in the cube accumulator rather
+        than through a separate elementwise add. The result carries the cube
+        accumulator dtype (f32 for float inputs, i32 for int8), and its type is
+        inferred from A, B and these flags.
 
         zN convention (non-transpose; inner block [16, b], b = 32 / elem_bytes,
         i.e. f16/bf16 -> b=16, f32 -> b=8, int8 -> b=32):
@@ -595,11 +597,19 @@ def DotOp : TT_Ascend_Op<"dot", [
         %d = ascend.dot %a, %b {fractal_a = true, fractal_c = true}
              : tensor<1x1x16x16xf16>, tensor<16x16xf16> -> tensor<1x1x16x16xf32>
         ```
+
+        Example with the accumulator (`%c` is the L0C accumulator init value):
+        ```mlir
+        %d = ascend.dot %a, %b, %c {fractal_a = true, fractal_c = true}
+             : tensor<1x1x16x16xf16>, tensor<16x16xf16>, tensor<1x1x16x16xf32>
+               -> tensor<1x1x16x16xf32>
+        ```
     }];
 
     let arguments = (ins
         TT_Tensor:$a,
         TT_Tensor:$b,
+        Optional<TT_Tensor>:$c,
         DefaultValuedAttr<BoolAttr, "false">:$fractal_a,
         DefaultValuedAttr<BoolAttr, "false">:$fractal_b,
         DefaultValuedAttr<BoolAttr, "false">:$fractal_c
@@ -608,7 +618,7 @@ def DotOp : TT_Ascend_Op<"dot", [
     let results = (outs TT_Tensor:$d);
 
     let assemblyFormat = [{
-        $a `,` $b attr-dict `:` type($a) `,` type($b) `->` type($d)
+        $a `,` $b (`,` $c^)? attr-dict `:` type($a) `,` type($b) (`,` type($c)^)? `->` type($d)
     }];
 
     let hasVerifier = 1;

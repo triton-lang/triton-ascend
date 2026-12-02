@@ -2346,16 +2346,21 @@ def atan2(arg0, arg1, _semantic=None):
                        f"Expected dtype fp16/fp32/bf16, but got {core.constexpr(arg0.dtype)}", _semantic=_semantic)
 
     half_pi: core.constexpr = 0.5 * pi
+    quarter_pi: core.constexpr = 0.25 * pi
+    three_quarter_pi: core.constexpr = 0.75 * pi
     arg0_fp32 = arg0.to(core.dtype("fp32"), _semantic=_semantic)
     arg1_fp32 = arg1.to(core.dtype("fp32"), _semantic=_semantic)
     atan_input = _semantic.truediv(arg0_fp32, arg1_fp32)
 
     # Ordering comparisons cannot tell -0.0 from +0.0, so the sign bit decides
     # the quadrant of a zero operand: atan2(-0.0, -1.0) is -pi, not +pi.
-    y_negative = signbit(arg0_fp32, _semantic=_semantic)
+    y_sb = signbit(arg0_fp32, _semantic=_semantic)
+    y_negative = y_sb if y_sb.dtype == core.int1 else _semantic.not_equal(y_sb, 0)
+    x_sb = signbit(arg1_fp32, _semantic=_semantic)
+    x_negative = x_sb if x_sb.dtype == core.int1 else _semantic.not_equal(x_sb, 0)
     x_is_zero = _semantic.equal(arg1_fp32, 0)
     y_is_zero = _semantic.equal(arg0_fp32, 0)
-    x_is_negative_zero = _semantic.logical_and(x_is_zero, signbit(arg1_fp32, _semantic=_semantic))
+    x_is_negative_zero = _semantic.logical_and(x_is_zero, x_negative)
 
     # y / x is not finite at x == 0, so those quadrants are selected directly:
     # +-pi / 2 for a non-zero y, and +-0.0 (or +-pi when x == -0.0) for y == 0.
@@ -2366,6 +2371,21 @@ def atan2(arg0, arg1, _semantic=None):
     # x < 0 rotates the result by +-pi, with the sign taken from y.
     rotated = _semantic.where(y_negative, _semantic.sub(base, pi, True), _semantic.add(base, pi, True))
     ret = _semantic.where(_semantic.less_than(arg1_fp32, 0), rotated, base)
+
+    # IEEE-754 special cases: (+-inf, +-inf) -> +-pi/4 or +-3*pi/4, and any NaN
+    # operand must propagate as NaN rather than being masked by x == 0.
+    pos_inf = _semantic.full(arg0_fp32.shape, float("inf"), core.float32)
+    abs_y = core.tensor(_semantic.builder.create_fabs(arg0_fp32.handle), arg0_fp32.type)
+    abs_x = core.tensor(_semantic.builder.create_fabs(arg1_fp32.handle), arg1_fp32.type)
+    both_inf = _semantic.logical_and(_semantic.equal(abs_y, pos_inf), _semantic.equal(abs_x, pos_inf))
+    inf_mag = _semantic.where(x_negative, three_quarter_pi, quarter_pi)
+    inf_val = _semantic.where(y_negative, _semantic.mul(inf_mag, -1.0, True), inf_mag)
+    ret = _semantic.where(both_inf, inf_val, ret)
+
+    either_nan = _semantic.logical_or(_semantic.not_equal(arg0_fp32, arg0_fp32),
+                                      _semantic.not_equal(arg1_fp32, arg1_fp32))
+    nan_val = _semantic.full(arg0_fp32.shape, float("nan"), core.float32)
+    ret = _semantic.where(either_nan, nan_val, ret)
     return ret.to(arg1.dtype, _semantic=_semantic)
 
 

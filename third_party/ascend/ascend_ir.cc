@@ -1124,19 +1124,26 @@ void init_ascend_ir(py::module &&m) {
           py::arg("input"), py::arg("weight"), py::arg("bias"),
           py::arg("stride"), py::arg("padding"), py::arg("dilation"),
           py::arg("groups"), py::arg("output_type"))
-      // dot: D = A * B with per-operand fractal (zN) flags; result type
-      // inferred from A, B and the flags.
+      // dot: D = A * B (+ C) with per-operand fractal (zN) flags; result type
+      // inferred from A, B and the flags. `c` is the optional accumulator and
+      // is passed as the matmul init value by the lowering.
       .def(
           "create_dot",
-          [](AscendNPUIROpBuilder &self, Value &a, Value &b, bool fractalA,
-             bool fractalB, bool fractalC) -> Value {
+          [](AscendNPUIROpBuilder &self, Value &a, Value &b, py::object c,
+             bool fractalA, bool fractalB, bool fractalC) -> Value {
+            Value cValue;
+            if (!c.is_none()) {
+              cValue = c.cast<Value>();
+            } else {
+              cValue = Value();
+            }
             auto &builder = self.getBuilder();
             auto op = self.create<triton::ascend::DotOp>(
-                a, b, builder.getBoolAttr(fractalA),
+                a, b, cValue, builder.getBoolAttr(fractalA),
                 builder.getBoolAttr(fractalB), builder.getBoolAttr(fractalC));
             return op.getResult();
           },
-          py::arg("a"), py::arg("b"), py::arg("fractal_a"),
+          py::arg("a"), py::arg("b"), py::arg("c"), py::arg("fractal_a"),
           py::arg("fractal_b"), py::arg("fractal_c"))
       // conv2d operation
       .def(

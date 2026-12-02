@@ -745,8 +745,9 @@ def copy_l0c_to_ub(src, dst, params=None, _semantic=None):
         type must match the selected layout and quantization mode.
     :type dst: tla.buffer
     :param params: Configuration object. ``None`` (default) constructs
-        ``tla.FixpipeL0C2UBParams()``. See :class:`FixpipeL0C2UBParams` for
-        conversion and AIV destination-selection fields.
+        ``tla.FixpipeL0C2UBParams()``. The default ``NZ2NZ`` requires a
+        four-dimensional blocked destination. Select ``NZ2ND`` explicitly
+        for a two-dimensional row-major destination.
     :type params: tla.FixpipeL0C2UBParams or None
     :return: None. The destination buffer is updated in place.
     :rtype: None
@@ -757,9 +758,26 @@ def copy_l0c_to_ub(src, dst, params=None, _semantic=None):
         with a split mode, each AIV must use its own output portion. Writing
         back unconditionally from both sub-blocks can overwrite valid data.
         Mode, dtype and alignment restrictions are checked by the backend.
+        For four-dimensional NZ2NZ, a statically known destination block
+        stride must fit in 16 bits (up to 4080 rows for 16-element blocks).
     """
     _route(src, dst, (("l0c", "ub"), ))
-    _fixpipe(src, dst, _params(params, FixpipeL0C2UBParams), _semantic)
+    p = _params(params, FixpipeL0C2UBParams)
+    mode = _unwrap_if_constexpr(p.dma_mode)
+    if not isinstance(mode, FixpipeDMAMode):
+        raise TypeError("tla.copy_l0c_to_ub requires dma_mode to be a FixpipeDMAMode")
+    if mode == FixpipeDMAMode.NZ2NZ:
+        if len(dst.shape) != 4:
+            raise ValueError("tla.copy_l0c_to_ub with NZ2NZ requires a 4D blocked destination; "
+                             "select NZ2ND for a 2D row-major destination")
+        _, m1, m0, _ = dst.shape
+        if len(src.shape) == 4 and m1 is not None and m0 is not None:
+            # RegBase encodes the destination stride as M * 16 elements.
+            dst_stride = m1 * m0 * 16
+            if dst_stride > 65535:
+                raise ValueError(
+                    f"tla.copy_l0c_to_ub NZ2NZ destination block stride {dst_stride} exceeds 65535 elements")
+    _fixpipe(src, dst, p, _semantic)
 
 
 @builtin

@@ -6,6 +6,12 @@ Release plans, maintenance policies, and version compatibility information are o
 
 > **Security Notice**: If you discover a security issue during use, report it through the channels provided in the [Security Note](https://triton-ascend.readthedocs.io/en/latest/community/SECURITYNOTE.html) and do not disclose it in public channels.
 
+## December 2026
+
+| No. | Category | Description | Related Document |
+| --- | --- | --- | --- |
+| 1 | Added | Added the Proton user guide for profiling and linked it from the documentation site navigation. | [Proton User Guide](./debug_guide/proton_guide.md) |
+
 ## October 2026
 
 | No. | Category | Description | Related Document |

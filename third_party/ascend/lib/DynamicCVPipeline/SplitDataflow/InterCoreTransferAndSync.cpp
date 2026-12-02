@@ -1261,9 +1261,8 @@ Operation *InterCoreTransferAndSyncPass::insertCubeToVectorTransfer(
   return fixpipeOp;
 }
 
-TransferPipeConfig
-InterCoreTransferAndSyncPass::getTransferPipeConfig(Operation *transferOp,
-                                                    bool isStoreDirectly) {
+TransferPipeConfig InterCoreTransferAndSyncPass::getTransferPipeConfig(
+    Operation *transferOp, bool isStoreDirectly, bool useScalarPipe) {
   auto cubeCoreAttr =
       hivm::TCoreTypeAttr::get(module.getContext(), hivm::TCoreType::CUBE);
   auto vecCoreAttr =
@@ -1279,6 +1278,17 @@ InterCoreTransferAndSyncPass::getTransferPipeConfig(Operation *transferOp,
       config.forReadTPipe = pipeFixAttr;
       config.forReadPipe = pipeMte3Attr;
       config.forWriteTPipe = pipeMte3Attr;
+      config.forWritePipe = pipeFixAttr;
+      config.srcCoreAttr = cubeCoreAttr;
+      config.dstCoreAttr = vecCoreAttr;
+      config.srcCoreType = CVPipeline::kCoreTypeCube;
+      config.dstCoreType = CVPipeline::kCoreTypeVector;
+    } else if (useScalarPipe) {
+      // The consumer only runs scalar computation on the transferred data,
+      // so the vector side use PIPE_S instead of PIPE_V.
+      config.forReadTPipe = pipeFixAttr;
+      config.forReadPipe = pipeSAttr;
+      config.forWriteTPipe = pipeSAttr;
       config.forWritePipe = pipeFixAttr;
       config.srcCoreAttr = cubeCoreAttr;
       config.dstCoreAttr = vecCoreAttr;
@@ -1357,11 +1367,52 @@ bool InterCoreTransferAndSyncPass::isStoreDirectlyInUserChain(
   return hasStore;
 }
 
+// Classify how a value fixpiped to ub is consumed: every user path is walked
+// until it reaches a tensor.extract or vf op
+ScalerUserChainKind
+InterCoreTransferAndSyncPass::analyzeScalerUserChain(Value toTensorValue) {
+  llvm::SmallVector<Value> workList = {toTensorValue};
+  llvm::DenseSet<Value> visited;
+  bool hasScalerUser = false;
+  bool hasVectorUser = false;
+  while (!workList.empty()) {
+    Value currVal = workList.pop_back_val();
+    if (!visited.insert(currVal).second) {
+      continue;
+    }
+
+    for (Operation *user : currVal.getUsers()) {
+      // tensor.extract turns the transferred data into a scalar
+      if (isa<tensor::ExtractOp>(user)) {
+        hasScalerUser = true;
+        continue;
+      }
+
+      if (isNotVFOperation(user)) {
+        for (Value result : user->getResults()) {
+          if (!visited.count(result)) {
+            workList.push_back(result);
+          }
+        }
+        continue;
+      }
+
+      // Any other user performs vector computation on the transferred data.
+      hasVectorUser = true;
+    }
+  }
+  if (hasScalerUser && hasVectorUser) {
+    return ScalerUserChainKind::Mixed;
+  }
+  return hasScalerUser ? ScalerUserChainKind::ScalarOnly
+                       : ScalerUserChainKind::VectorOnly;
+}
+
 void InterCoreTransferAndSyncPass::insertInterCoreSync(
     OpBuilder &builder, Operation *transferOp, DependencyInfo &dep,
     TransferSyncInsertPoint &insertPoint, int flag, Location loc,
     int transferIndex, FlagIdReuseManager &flagIdReuseManager,
-    Operation *consumedDataOp, bool isStoreDirectly) {
+    Operation *consumedDataOp, bool isStoreDirectly, bool useScalarPipe) {
   LOG_DEBUG("Inserting inter-core synchronization for transferOp: "
             << *transferOp << "\n");
   if (dep.flagId < 0) {
@@ -1374,7 +1425,8 @@ void InterCoreTransferAndSyncPass::insertInterCoreSync(
   int consumerBlockId =
       CVPipeline::getOpBlockId(insertPoint.consStart).value_or(-1);
 
-  auto config = getTransferPipeConfig(transferOp, isStoreDirectly);
+  auto config =
+      getTransferPipeConfig(transferOp, isStoreDirectly, useScalarPipe);
 
   builder.setInsertionPointAfter(transferOp);
   auto setOpForRead = builder.create<SyncBlockSetOp>(
@@ -2071,6 +2123,22 @@ LogicalResult InterCoreTransferAndSyncPass::handleCubeToVector(
 
   bool isStoreDirectly =
       isStoreDirectlyInUserChain(consumedDataOp->getResult(0));
+  // A scaler user only runs scalar computation on the VECTOR side, so the
+  // fixpipe sync pair must ride PIPE_S instead of PIPE_V. A chain mixed with
+  // vector computation cannot be covered by a single sync pair: fall back.
+  ScalerUserChainKind scalerKind = ScalerUserChainKind::VectorOnly;
+  if (!isStoreDirectly) {
+    scalerKind = analyzeScalerUserChain(consumedDataOp->getResult(0));
+    if (scalerKind == ScalerUserChainKind::Mixed) {
+      LOG_DEBUG("[C->V] Mixed scaler/vector consumer chain is unsupported: "
+                "block "
+                << dep.producerBlockId << " -> block " << dep.consumerBlockId
+                << "\n");
+      CVPipeline::setFallbackAttr(module, CVPipeline::ERRCODE_FAILED);
+      return failure();
+    }
+  }
+  bool useScalarPipe = scalerKind == ScalerUserChainKind::ScalarOnly;
 
   if (dep.consumerBlockId == dep.iniConsumerBlockId) {
     auto newconsumerPoint = getConsumerWaitPoint(transferIndex);
@@ -2089,7 +2157,7 @@ LogicalResult InterCoreTransferAndSyncPass::handleCubeToVector(
   }
   insertInterCoreSync(builder, transferOp, dep, insertPoint, flagId, loc,
                       transferIndex, flagIdReuseManager, consumedDataOp,
-                      isStoreDirectly);
+                      isStoreDirectly, useScalarPipe);
 
   transferIndex++;
   LOG_DEBUG("Inserted C->V transfer and sync: block "

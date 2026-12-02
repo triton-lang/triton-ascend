@@ -46,13 +46,16 @@ def _is_a6_target(_semantic) -> bool:
 # (row count, storage dtype, operation-sized rows[, minimum row size]).
 # Sizes are element counts. Fixed rows contain 64 lanes; operation-sized
 # rows are rounded to 8 elements to keep 32-bit row starts 32-byte aligned.
-def _libdevice_elementwise(lib_name, lib_path, args, arg_type_symbol_dict, is_pure, workspace, _semantic=None):
+def _libdevice_elementwise(lib_name, lib_path, args, arg_type_symbol_dict, is_pure, workspace, _semantic=None,
+                          *, max_workspace_row_size=None):
     if _is_a3_target(_semantic):
-        return _extern_elementwise(lib_name, lib_path, args, arg_type_symbol_dict, is_pure, workspace, _semantic)
+        return _extern_elementwise(lib_name, lib_path, args, arg_type_symbol_dict, is_pure, workspace, _semantic,
+                                   max_workspace_row_size=max_workspace_row_size)
     return core.extern_elementwise(lib_name, lib_path, args, arg_type_symbol_dict, is_pure=is_pure, _semantic=_semantic)
 
 
-def _extern_elementwise(lib_name, lib_path, args, arg_type_symbol_dict, is_pure, workspace, _semantic=None):
+def _extern_elementwise(lib_name, lib_path, args, arg_type_symbol_dict, is_pure, workspace, _semantic=None,
+                        *, max_workspace_row_size=None):
     args = [_semantic.to_tensor(arg) for arg in args]
     result = core.extern_elementwise(lib_name, lib_path, args, arg_type_symbol_dict, is_pure=is_pure,
                                      _semantic=_semantic)
@@ -71,6 +74,8 @@ def _extern_elementwise(lib_name, lib_path, args, arg_type_symbol_dict, is_pure,
         extent = ((elements + 7) // 8) * 8
         if minimum_size and extent < minimum_size[0]:
             extent = minimum_size[0]
+        if max_workspace_row_size is not None and extent > max_workspace_row_size:
+            extent = max_workspace_row_size
     builder = _semantic.builder
     result.handle.set_attr("extra_buffers_types", builder.get_type_array_attr([dtype.to_ir(builder)]))
     result.handle.set_attr("extra_buffers_sizes", builder.get_i64_array_attr([rows * extent]))
@@ -498,7 +503,7 @@ def pow(arg0, arg1, _semantic=None):
                                              or _is_a6_target(_semantic)):
         return _libdevice_elementwise("", "", [arg0, arg1], {
             (core.dtype("fp32"), core.dtype("fp32")): ("__hmf_pow_fp32", core.dtype("fp32")),
-        }, is_pure=True, workspace={"__hmf_pow_fp32": (8, core.float32, False)}, _semantic=_semantic)
+        }, is_pure=True, workspace=(5, core.float32, True), _semantic=_semantic, max_workspace_row_size=4096)
     return core.extern_elementwise(
         "", "", [arg0, arg1], {
             (core.dtype("fp32"), core.dtype("fp32")): ("__hmf_powf", core.dtype("fp32")),
@@ -591,7 +596,7 @@ def clz(arg0, _semantic=None):
         core.static_assert(False)
     return _libdevice_elementwise("", "", [arg0], {
         (core.dtype("int32"), ): ("__hmf_clz_i32", core.dtype("int32")),
-    }, is_pure=True, workspace=(9, core.int32, True), _semantic=_semantic)
+    }, is_pure=True, workspace=(1, core.int32, True), _semantic=_semantic)
 
 
 @core.extern
@@ -1626,7 +1631,7 @@ def fast_powf(arg0, arg1, _semantic=None):
         core.static_assert(False)
     return _libdevice_elementwise("", "", [arg0, arg1], {
         (core.dtype("fp32"), core.dtype("fp32")): ("__hmf_fast_pow_fp32", core.dtype("fp32")),
-    }, is_pure=True, workspace=(5, core.float32, True), _semantic=_semantic)
+    }, is_pure=True, workspace=(5, core.float32, True), _semantic=_semantic, max_workspace_row_size=4096)
 
 
 @core.extern
@@ -2671,7 +2676,7 @@ def nextafter(arg0: core.tensor, arg1: core.tensor, _semantic=None):
                                              or _is_a6_target(_semantic)):
         return _libdevice_elementwise("", "", [arg0, arg1], {
             (core.dtype("fp32"), core.dtype("fp32")): ("__hmf_nextafter_fp32", core.dtype("fp32")),
-        }, is_pure=True, workspace=(8, core.int32, False), _semantic=_semantic)
+        }, is_pure=True, workspace=(6, core.int32, True), _semantic=_semantic, max_workspace_row_size=4096)
     else:
         x = _semantic.to_tensor(arg0)
         y = _semantic.to_tensor(arg1)

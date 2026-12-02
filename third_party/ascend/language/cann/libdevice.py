@@ -2501,12 +2501,30 @@ def sinh(arg0: core.tensor, _semantic=None):
             (core.dtype("fp32"), ): ("__hmf_sinh_fp32", core.dtype("fp32")),
         }, is_pure=True, workspace=(1, core.float32, True), _semantic=_semantic)
     else:
-        arg0 = _semantic.to_tensor(arg0)
-        exp0 = core.tensor(_semantic.builder.create_exp(arg0.handle), arg0.type)
-        exp1 = _semantic.truediv(1.0, exp0)
-        tmp = _semantic.sub(exp0, exp1, True)
-        ret = _semantic.truediv(tmp, 2.0)
-        return ret
+        orig_dtype = arg0.dtype
+        x = _semantic.cast(arg0, core.float32) if orig_dtype != core.float32 else arg0
+        abs_x = core.tensor(_semantic.builder.create_fabs(x.handle), x.type)
+
+        # Avoid catastrophic cancellation in exp(x) - exp(-x) for small |x| via odd Taylor polynomial.
+        x2 = _semantic.mul(x, x, True)
+        poly = _semantic.add(_semantic.mul(x2, 1.0 / 362880.0, True), 1.0 / 5040.0, True)
+        poly = _semantic.add(_semantic.mul(x2, poly, True), 1.0 / 120.0, True)
+        poly = _semantic.add(_semantic.mul(x2, poly, True), 1.0 / 6.0, True)
+        small_res = _semantic.mul(x, _semantic.add(_semantic.mul(x2, poly, True), 1.0, True), True)
+
+        exp_pos = core.tensor(_semantic.builder.create_exp(x.handle), x.type)
+        neg_x = _semantic.mul(x, -1.0, True)
+        exp_neg = core.tensor(_semantic.builder.create_exp(neg_x.handle), neg_x.type)
+        med_res = _semantic.mul(_semantic.sub(exp_pos, exp_neg, True), 0.5, True)
+
+        # Shift by -ln(2) before exp to avoid premature overflow when 0.5 * exp(|x|) is still finite.
+        shifted = _semantic.sub(abs_x, 0.6931471805599453, True)
+        large_mag = core.tensor(_semantic.builder.create_exp(shifted.handle), shifted.type)
+        large_res = _semantic.where(_semantic.less_than(x, 0.0), _semantic.mul(large_mag, -1.0, True), large_mag)
+
+        ret = _semantic.where(_semantic.less_equal(abs_x, 0.5), small_res, med_res)
+        ret = _semantic.where(_semantic.greater_than(abs_x, 20.0), large_res, ret)
+        return _semantic.cast(ret, orig_dtype) if orig_dtype != core.float32 else ret
 
 
 @core.builtin
@@ -2527,12 +2545,21 @@ def cosh(arg0: core.tensor, _semantic=None):
             (core.dtype("fp32"), ): ("__hmf_cosh_fp32", core.dtype("fp32")),
         }, is_pure=True, workspace=(1, core.float32, True), _semantic=_semantic)
     else:
-        arg0 = _semantic.to_tensor(arg0)
-        exp0 = core.tensor(_semantic.builder.create_exp(arg0.handle), arg0.type)
-        exp1 = _semantic.truediv(1.0, exp0)
-        tmp = _semantic.add(exp0, exp1, True)
-        ret = _semantic.truediv(tmp, 2.0)
-        return ret
+        orig_dtype = arg0.dtype
+        x = _semantic.cast(arg0, core.float32) if orig_dtype != core.float32 else arg0
+        abs_x = core.tensor(_semantic.builder.create_fabs(x.handle), x.type)
+
+        exp_pos = core.tensor(_semantic.builder.create_exp(abs_x.handle), abs_x.type)
+        neg_abs_x = _semantic.mul(abs_x, -1.0, True)
+        exp_neg = core.tensor(_semantic.builder.create_exp(neg_abs_x.handle), neg_abs_x.type)
+        med_res = _semantic.mul(_semantic.add(exp_pos, exp_neg, True), 0.5, True)
+
+        # Shift by -ln(2) before exp to avoid premature overflow when 0.5 * exp(|x|) is still finite.
+        shifted = _semantic.sub(abs_x, 0.6931471805599453, True)
+        large_res = core.tensor(_semantic.builder.create_exp(shifted.handle), shifted.type)
+
+        ret = _semantic.where(_semantic.greater_than(abs_x, 20.0), large_res, med_res)
+        return _semantic.cast(ret, orig_dtype) if orig_dtype != core.float32 else ret
 
 
 @core.builtin

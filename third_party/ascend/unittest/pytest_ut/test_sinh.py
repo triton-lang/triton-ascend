@@ -87,3 +87,33 @@ def test_sinh_issue_3294():
     actual = y.cpu()
     torch.testing.assert_close(actual.double(), expected.double(), rtol=1e-5, atol=0)
     assert torch.equal(torch.signbit(actual), torch.signbit(expected))
+
+
+@pytest.mark.parametrize('dtype', ['float32', 'float16', 'bfloat16'])
+def test_sinh_small_and_near_overflow_boundaries(dtype):
+    torch_dtype = getattr(torch, dtype)
+    if dtype == 'float16':
+        vals = [
+            -11.75, -11.5, -11.2, -1e-4, -0.0, 0.0, 1e-4, 2e-4, 11.2, 11.5, 11.75, 20.0,
+            float('-inf'),
+            float('inf'),
+            float('nan'), 1.0
+        ]
+    else:
+        vals = [
+            -89.0, -25.0, -1e-3, -1e-10, -0.0, 0.0, 1e-10, 1e-3, 1.0, 25.0, 89.0, 100.0,
+            float('-inf'),
+            float('inf'),
+            float('nan'), 5.0
+        ]
+    x_cpu = torch.tensor(vals, dtype=torch_dtype)
+    expected = torch.sinh(x_cpu.double()).to(torch_dtype)
+    y = torch.empty_like(expected).npu()
+    triton_sinh[(1, )](x_cpu.npu(), y, x_cpu.numel(), x_cpu.numel())
+
+    actual = y.cpu()
+    assert torch.equal(torch.isnan(actual), torch.isnan(expected))
+    non_nan = ~torch.isnan(expected)
+    rtol = 1e-5 if dtype == 'float32' else 2e-2
+    torch.testing.assert_close(actual[non_nan].float(), expected[non_nan].float(), rtol=rtol, atol=0)
+    assert torch.equal(torch.signbit(actual[non_nan]), torch.signbit(expected[non_nan]))

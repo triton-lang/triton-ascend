@@ -32,7 +32,6 @@
 #include "mlir/Analysis/AliasAnalysis.h"
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
-#include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/Block.h"
 #include "mlir/IR/IRMapping.h"
@@ -324,18 +323,6 @@ cloneEarlierCubesInto(ArrayRef<CubeBlock> earlierCubes, int laterBlockId,
   if (toClone.empty()) {
     return success();
   }
-  // Reject matmul duplication before cloning any part of this dependency
-  // chain, including matmuls nested in regions. Propagate failure so the
-  // existing fallback path disables dynamic CV pipelining with rc = 1.
-  for (Operation *op : toClone) {
-    WalkResult result =
-        op->walk([](linalg::MatmulOp) { return WalkResult::interrupt(); });
-    if (result.wasInterrupted()) {
-      LDBG("cannot clone matmul in cube dependency chain");
-      return failure();
-    }
-  }
-
   llvm::sort(toClone,
              [](Operation *a, Operation *b) { return a->isBeforeInBlock(b); });
 

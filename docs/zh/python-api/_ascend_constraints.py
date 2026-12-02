@@ -1967,11 +1967,13 @@ CONSTRAINTS = {
     "triton.language.extra.cann.extension.dot": {
         "constraints": [
             "DataType: Ascend supports f16, bf16, f32, int8. A and B must have the same dtype.",
-            "format_a/b/c: must be ``\"fractal\"`` (zN 4D), ``\"nd\"`` (2D), or ``\"\"`` (default ND).",
+            "format_a/b/c/d: must be ``\"fractal\"`` (zN 4D), ``\"nd\"`` (2D), or ``\"\"`` (default ND).",
+            "``format_d`` defaults to ``format_c`` when omitted, matching the pre-accumulator API.",
             "Fractal operand must be 4D (zN); ND operand must be 2D.",
             "Fractal block_col must be 32/elem_bytes (f16/bf16→16, f32→8, int8→32).",
             "Fractal block_row must be 16; for int8 the right operand requires 32 (zN[N/32, K/32, 32, 32]).",
             "Output dtype: f32 for float inputs, i32 for int8 (cube L0C accumulator dtype).",
+            "Optional accumulator ``c``: ``d = a * b + c``, where ``c`` is the ``ascend.dot`` accumulator (matmul init value) and accumulates inside the cube; its layout is given by ``format_c``: ND ``[M, N]`` or zN ``[N1, M1, 16, 16]``; dtype must be f32 for float inputs or i32 for int8.",
         ],
         "example":
         "triton.language.extra.cann.extension.dot",

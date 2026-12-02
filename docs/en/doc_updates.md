@@ -10,7 +10,7 @@ Release plans, maintenance policies, and version compatibility information are o
 
 | No. | Category | Description | Related Document |
 | --- | --- | --- | --- |
-| 1 | Added | Added the TLA (Triton Language for Ascend) API reference for this release, covering memory and data movement, Vector/Cube execution scopes, SIMD, synchronization, programming-model, and compilation APIs. | [TLA API](./python-api/tla) |
+| 1 | Added | Added a TLA (Triton Language for Ascend) programming guide with a complete vector addition example and a 41-API reference covering parameters, hardware constraints, and usage examples. | [Programming guide](./programming_guide/tla.md), [TLA API](./python-api/tla) |
 
 ## October 2026
 

@@ -10,7 +10,7 @@
 
 | 序号 | 分类 | 更新说明 | 相关文档 |
 | --- | --- | --- | --- |
-| 1 | 新增 | 新增 TLA（Triton Language for Ascend）亲和接口参考，覆盖本次发布的内存与数据搬运、Vector/Cube 执行域、SIMD、同步、编程模型及编译接口。 | [TLA API](./python-api/tla) |
+| 1 | 新增 | 新增 TLA（Triton Language for Ascend）亲和编程指南及 41 个接口的参考文档，包含完整向量加法示例、接口参数、硬件约束与调用示例。 | [编程指南](./programming_guide/tla.md)、[TLA API](./python-api/tla) |
 
 ## 2026年10月
 

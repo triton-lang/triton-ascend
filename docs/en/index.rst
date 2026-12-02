@@ -44,6 +44,7 @@ Triton Ascend
    :caption: Development Guide
 
    Triton Ascend Operator Programming <programming_guide/index>
+   TLA Programming Guide <programming_guide/tla>
    Triton Ascend Operator Migration <migration_guide/index>
    Triton Ascend Operator Debugging and Profiling <debug_guide/index>
    Environment Variables and Compiler Options <environment_variable_and_compiler_options_reference>

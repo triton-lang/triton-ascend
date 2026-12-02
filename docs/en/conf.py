@@ -214,16 +214,6 @@ def setup(app):
     lexers['plaintext'] = get_lexer_by_name('text')
     app.add_css_file('custom.css')
 
-    def _hide_tla_internal_params(app, what, name, obj, options, signature, return_annotation):
-        """Hide compiler-injected parameters from public TLA signatures."""
-        if signature and name.startswith("triton.language.extra.tla"):
-            signature = signature.replace(", *, _semantic=None", "")
-            signature = signature.replace(", _semantic=None", "")
-            signature = signature.replace("(_semantic=None)", "()")
-        return signature, return_annotation
-
-    app.connect('autodoc-process-signature', _hide_tla_internal_params)
-
     _load_module(
         "docs.en.python_api._inject_ascend_notes",
         os.path.join(_HERE, "python-api", "_inject_ascend_notes.py"),

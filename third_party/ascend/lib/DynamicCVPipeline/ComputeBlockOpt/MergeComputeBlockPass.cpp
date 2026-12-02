@@ -23,7 +23,6 @@
 #include "ComputeBlockOpt/SplitIfByBlockId/Common.h"
 #include "ascend/include/DynamicCVPipeline/Common/BufferCountManager.h"
 #include "ascend/include/DynamicCVPipeline/Common/DependencyHelper.h"
-#include "ascend/include/DynamicCVPipeline/Common/ScopeOpUtils.h"
 #include "ascend/include/DynamicCVPipeline/ComputeBlockOpt/Common.h"
 #include "ascend/include/DynamicCVPipeline/ComputeBlockOpt/Passes.h"
 #include "ascend/include/DynamicCVPipeline/PlanComputeBlock/Common.h"
@@ -169,16 +168,39 @@ static void collectAllDeps(Operation *startOp,
   }
 }
 
-/// Returns Load in CubePre that Cube depends on.
+/// Check if the memref.copy feeding \p toTensor (the copy writing the buffer
+/// consumed by to_tensor) loads its data from global memory (external func
+/// argument). If no feeding copy is found, the to_tensor itself is
+/// considered to come from global memory.
+static bool
+isToTensorFedByGlobalCopy(bufferization::ToTensorOp toTensor,
+                          const CVPipeline::MemoryDependenceGraph &memGraph) {
+  for (Operation *def : memGraph.getMemDefs(toTensor.getOperation())) {
+    auto copyOp = dyn_cast<memref::CopyOp>(def);
+    if (!copyOp) {
+      continue;
+    }
+    SetVector<Operation *> viewOps;
+    if (!CVPipeline::collectViewOpsAndCheckGlobalMemory(copyOp.getSource(),
+                                                        viewOps)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/// Returns the bufferization::ToTensorOp in CubePre that Cube depends on,
 /// only to_tensor ops whose feeding memref.copy loads data from GM (external
 /// func argument).
 static SmallVector<Operation *>
-findLoadDeps(const ComputeBlock *cubePre,
-             const DenseSet<Operation *> &edgeSrcOps) {
+findToTensorDeps(const ComputeBlock *cubePre,
+                 const DenseSet<Operation *> &edgeSrcOps,
+                 const CVPipeline::MemoryDependenceGraph &memGraph) {
   SmallVector<Operation *> result;
   for (Operation *srcOp : edgeSrcOps) {
-    if (CVPipeline::isLoadScope(srcOp) &&
-        llvm::is_contained(cubePre->ops, srcOp)) {
+    auto toTensor = dyn_cast<bufferization::ToTensorOp>(srcOp);
+    if (toTensor && llvm::is_contained(cubePre->ops, srcOp) &&
+        isToTensorFedByGlobalCopy(toTensor, memGraph)) {
       result.push_back(srcOp);
     }
   }
@@ -225,12 +247,8 @@ static void cloneOpCrossCubeDep(
     }
     Operation *cloned = builder.clone(*op, mapper);
     record.clonedOps.push_back(cloned);
-    // A cloned load scope keeps its atomicity: stamp the scope, not its body.
-    cloned->walk<WalkOrder::PreOrder>([&](Operation *innerOp) {
-      bm.updateBlockId(innerOp, cube->id);
-      return CVPipeline::isLoadScope(innerOp) ? WalkResult::skip()
-                                              : WalkResult::advance();
-    });
+    cloned->walk(
+        [&](Operation *innerOp) { bm.updateBlockId(innerOp, cube->id); });
   }
 
   // Remap Cube's original ops' operands: replace references to old CubePre
@@ -324,12 +342,12 @@ static void markSubBlock(const ComputeBlock &predV, const ComputeBlock &succV) {
 /// to break the cycle.
 static SmallPtrSet<Operation *, kCloneDepSetInlineSize>
 collectDepOpsInCubePre(const ComputeBlock &cubePre,
-                       ArrayRef<Operation *> loadOps,
+                       ArrayRef<Operation *> toTensorOps,
                        const CVPipeline::MemoryDependenceGraph &memGraph) {
   SmallPtrSet<Operation *, kCloneDepSetInlineSize> opsToClone;
   SmallPtrSet<Operation *, kCloneDepSetInlineSize> depOps;
-  for (Operation *loadOp : loadOps) {
-    collectAllDeps(loadOp, memGraph, depOps);
+  for (Operation *toTensor : toTensorOps) {
+    collectAllDeps(toTensor, memGraph, depOps);
   }
   for (Operation *op : depOps) {
     if (llvm::is_contained(cubePre.ops, op))
@@ -359,12 +377,12 @@ tryCloneFromCubePre(const VectorMergeEdge &edge,
 
   // c. Check if Cube depends on CubePre via to_tensor whose feeding
   // memref.copy loads data from GM (external func argument).
-  SmallVector<Operation *> loadOps;
+  SmallVector<Operation *> toTensorOps;
   auto edgeIt = cube->inEdgeSrcOps.find(cubePre);
   if (edgeIt != cube->inEdgeSrcOps.end()) {
-    loadOps = findLoadDeps(cubePre, edgeIt->second);
+    toTensorOps = findToTensorDeps(cubePre, edgeIt->second, memGraph);
   }
-  if (loadOps.empty()) {
+  if (toTensorOps.empty()) {
     LOG_DEBUG("Cube(" << cube->id << ") depends on CubePre(" << cubePre->id
                       << ") not for load data, skipping clone");
     return false;
@@ -373,7 +391,7 @@ tryCloneFromCubePre(const VectorMergeEdge &edge,
   // d. Trace back all transitive dependencies of the to_tensor ops and
   // keep the ones in CubePre; clone them to Cube.
   SmallPtrSet<Operation *, kCloneDepSetInlineSize> opsToClone =
-      collectDepOpsInCubePre(*cubePre, loadOps, memGraph);
+      collectDepOpsInCubePre(*cubePre, toTensorOps, memGraph);
   cloneOpCrossCubeDep(cubePre, cube, opsToClone, bm, record);
   return true;
 }

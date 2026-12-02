@@ -1914,6 +1914,7 @@ def vdiv(src0, src1, mask=None, mode=MODE.ZEROING, precision=None, _semantic=Non
         where ``precision=None`` follows the global fast-math flag; TLA has no
         such flag and always emits the hardware instruction.
     :return: vector register, same type as ``src0``
+
     Inactive lanes are ``+0`` for both modes (there is no dst to preserve):
     ZEROING relies on the masked AVE op, MERGING explicitly selects a ``+0``
     merge source in the C++ builder.  For unsigned 16/32-bit operands with a
@@ -1995,6 +1996,7 @@ def vmax(src0, src1, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
         merges a same-typed ``+0`` SSA vector into the inactive lanes.
         MERGING is not CANN's native dst-preserving predicate and does not keep
         the old dst/``src0`` lanes (see :class:`MODE`)
+
     Inactive lanes are ``+0`` for both modes: ZEROING relies on the masked AVE
     op, MERGING explicitly selects a ``+0`` merge source in the C++ builder.
     Supported element types: f16/bf16/f32/i8/i16/i32/i64 (u8/u16/u32/u64).
@@ -2085,6 +2087,7 @@ def vexp(src, mask=None, mode=MODE.ZEROING, precision=None, _semantic=None) -> v
         (``vexp_1ulp_ftz_false``, ``exp(x/2)**2`` with a boundary select) has no
         committed AVE lowering, so it is not exposed as a ``PRECISION`` member
         rather than being accepted and rejected later.
+
     Inactive lanes are ``+0`` for both modes: ZEROING relies on the masked AVE
     op, MERGING explicitly selects a ``+0`` merge source in the C++ builder.
     Supported element types: f16/f32 (VFExpOp has no other lowering).
@@ -2120,6 +2123,7 @@ def vdup(scalar, dtype, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
         merges a same-typed ``+0`` SSA vector into the inactive lanes.
         MERGING is not CANN's native dst-preserving predicate and does not keep
         the old dst/``src0`` lanes (see :class:`MODE`)
+
     Inactive lanes are ``+0`` for both modes: ZEROING relies on the masked AVE
     op, MERGING explicitly selects a ``+0`` merge source in the C++ builder.
     Supported element types: i8/i16/i32/bf16/f16/f32/fp8e4nv (u8/u16/u32).
@@ -2164,6 +2168,7 @@ def vdupv(src, mask=None, pos=POS.LOWEST, mode=MODE.ZEROING, _semantic=None) -> 
         ``MODE.MERGING`` emits it plus an ``ave.hir.vsel`` that merges a
         same-typed ``+0`` SSA vector into the inactive lanes.  MERGING is not
         CANN's native dst-preserving predicate (see :class:`MODE`)
+
     Supported element types: the same set as :func:`vdup` plus i64/u64.
     Unlike the masked scalar ``vdups`` path (whose 64-bit wrapper drops the
     predicate), ``vector_broadcast`` has a real 64-lane library entry

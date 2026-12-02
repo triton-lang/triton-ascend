@@ -10,6 +10,12 @@
 | --- | --- | --- | --- |
 | 1 | 新增 | 新增 Proton 调优工具使用指南，并接入文档站导航索引。 | [Proton 使用指南](./debug_guide/proton_guide.md) |
 
+## 2026年12月
+
+| 序号 | 分类 | 更新说明 | 相关文档 |
+| --- | --- | --- | --- |
+| 1 | 新增 | 新增 TLA（Triton Language for Ascend）亲和接口参考，覆盖本次发布的内存与数据搬运、Vector/Cube 执行域、SIMD、同步、编程模型及编译接口。 | [TLA API](./python-api/tla) |
+
 ## 2026年10月
 
 | 序号 | 分类 | 更新说明 | 相关文档 |

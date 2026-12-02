@@ -20,23 +20,32 @@
  * THE SOFTWARE.
  */
 
-#include "DynamicCVPipeline/Common/MemoryEffectsTracker.h"
-#include "DynamicCVPipeline/Common/Utils.h"
+#include "ascend/include/DynamicCVPipeline/Common/MemoryEffectsTracker.h"
+#include "ascend/include/DynamicCVPipeline/Common/Utils.h"
 #include "ascend/include/DynamicCVPipeline/ComputeBlockOpt/Common.h"
 #include "ascend/include/DynamicCVPipeline/ComputeBlockOpt/Passes.h"
 #include "ascend/include/DynamicCVPipeline/PlanComputeBlock/Common.h"
 #include "ascend/include/DynamicCVPipeline/PlanComputeBlock/ComputeBlockIdManager.h"
 #include "mlir/Analysis/AliasAnalysis.h"
+#include "mlir/Analysis/TopologicalSortUtils.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
+#include "mlir/IR/IRMapping.h"
 #include "mlir/IR/OpDefinition.h"
+#include "mlir/IR/PatternMatch.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Interfaces/ViewLikeInterface.h"
+#include "llvm/ADT/SetVector.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/TypeSize.h"
+
+#include <optional>
+#include <utility>
 
 static constexpr const char *DEBUG_TYPE = "unify-alloc-block";
 #define LOG_DEBUG(...)                                                         \
@@ -201,66 +210,73 @@ static bool hasOtherOpsInIf(const FillInfo &info) {
 /// Trace back along the view-like chain from \p copyOp's source and collect
 /// all ops. Only ops in the same Block as the copyOp are collected.
 static void traceViewChain(memref::CopyOp copyOp,
-                           SmallVectorImpl<Operation *> &result) {
+                           llvm::SetVector<Operation *> &result) {
   for (Value v = copyOp.getSource(); auto *defOp = v.getDefiningOp();) {
     if (defOp->getBlock() != copyOp->getBlock())
       break;
     if (auto viewOp = dyn_cast<ViewLikeOpInterface>(defOp))
-      result.push_back(viewOp), v = viewOp.getViewSource();
+      result.insert(viewOp), v = viewOp.getViewSource();
     else if (auto sliceOp = dyn_cast<tensor::ExtractSliceOp>(defOp))
-      result.push_back(sliceOp), v = sliceOp.getSource();
+      result.insert(sliceOp), v = sliceOp.getSource();
     else
       break;
   }
 }
 
-/**
- * @brief Collect source view chain ops from memref.copy's source operand
- *
- * For each memref.copy found by penetrating ViewLike direct users (subview of
- * alloc), trace back the copy's source operand along the ViewLikeOpInterface /
- * tensor.extract_slice chain (e.g., memref.subview -> memref.reinterpret_cast
- * -> tensor.extract_slice), and collect all ops in the chain.
- *
- * @param directUsers Direct users of alloc result (containing ViewLike ops
- *                    whose users include memref.copy)
- * @return SmallVector<Operation*> Collected source view chain ops
- *
- */
-static SmallVector<Operation *>
-collectSourceViewChainOps(ArrayRef<Operation *> directUsers) {
-  SmallVector<Operation *> chainOps;
+/// Collect the copy source operands that feed the current allocation.
+static llvm::SetVector<OpOperand *>
+collectCopySources(ArrayRef<Operation *> directUsers, int targetBlockId) {
+  llvm::SetVector<OpOperand *> copySources;
+  llvm::SetVector<Operation *> worklist;
   for (Operation *op : directUsers) {
-    if (!isa<ViewLikeOpInterface, tensor::ExtractSliceOp>(op)) {
-      continue;
-    }
-    // Penetrate through view-like ops to find memref.copy users
-    SmallVector<Operation *> worklist = {op};
-    while (!worklist.empty()) {
-      Operation *cur = worklist.pop_back_val();
-      for (auto *user : cur->getUsers()) {
-        if (auto copyOp = dyn_cast<memref::CopyOp>(user)) {
-          traceViewChain(copyOp, chainOps);
+    if (isa<ViewLikeOpInterface, tensor::ExtractSliceOp>(op))
+      worklist.insert(op);
+  }
+
+  for (unsigned i = 0; i < worklist.size(); ++i) {
+    for (Value result : worklist[i]->getResults()) {
+      for (Operation *user : result.getUsers()) {
+        if (auto copy = dyn_cast<memref::CopyOp>(user)) {
+          if (copy.getTarget() == result &&
+              CVPipeline::getOpBlockId(copy) == targetBlockId)
+            copySources.insert(&copy.getSourceMutable());
         } else if (isa<ViewLikeOpInterface, tensor::ExtractSliceOp>(user)) {
-          worklist.push_back(user);
+          worklist.insert(user);
         }
       }
     }
   }
-  return chainOps;
+  return copySources;
+}
+
+/// Keep the original definitions required by users outside the rewrite.
+static llvm::SmallPtrSet<Operation *, 8>
+findSharedViewOps(const llvm::SetVector<Operation *> &views,
+                  const llvm::SetVector<OpOperand *> &copySources) {
+  llvm::SmallPtrSet<Operation *, 8> shared;
+  for (Operation *view : llvm::reverse(views)) {
+    for (OpOperand &use : view->getUses()) {
+      Operation *user = use.getOwner();
+      if (!copySources.contains(&use) &&
+          (!views.contains(user) || shared.contains(user))) {
+        shared.insert(view);
+        break;
+      }
+    }
+  }
+  return shared;
 }
 
 /**
  * @brief Try to unify block_id for a single alloc operation
  *
  * @param allocOp The memref.alloc operation to process
- * @param memGraph Memory dependence graph for cycle detection
  * @return LogicalResult Returns success if unification was performed, failure
  * otherwise
  */
 static LogicalResult
-tryUnifyForAlloc(memref::AllocOp allocOp,
-                 const CVPipeline::MemoryDependenceGraph &memGraph,
+tryUnifyForAlloc(memref::AllocOp allocOp, ModuleOp module, AliasAnalysis &aa,
+                 std::optional<CVPipeline::MemoryDependenceGraph> &memGraph,
                  CVPipeline::ComputeBlockIdManager &bm) {
   // Step1: Collect direct users (excluding linalg.fill)
   Value allocResult = allocOp.getResult();
@@ -292,23 +308,80 @@ tryUnifyForAlloc(memref::AllocOp allocOp,
     return success();
   }
 
-  // Step5: collect allocOp, ifOp, fillOp, directUsers and ViewChainOps
-  SmallVector<Operation *> coreOps = {
-      allocOp.getOperation(),
-      fillInfo.fillOp.getOperation(),
-      fillInfo.parentIf.getOperation(),
-  };
-  coreOps.append(directUsers);
-  coreOps.append(collectSourceViewChainOps(directUsers));
+  llvm::SetVector<Operation *> coreOps;
+  coreOps.insert(allocOp);
+  coreOps.insert(fillInfo.fillOp);
+  coreOps.insert(fillInfo.parentIf);
+  coreOps.insert(directUsers.begin(), directUsers.end());
 
-  // Step6: Cycle detection and block_id assignment
-  if (CVPipeline::willCreateCycle(coreOps, memGraph, targetBlockId, bm)) {
+  auto copySources = collectCopySources(directUsers, targetBlockId);
+  llvm::SetVector<Operation *> views;
+  for (OpOperand *source : copySources)
+    traceViewChain(cast<memref::CopyOp>(source->getOwner()), views);
+  views = mlir::topologicalSort(views);
+  auto shared = findSharedViewOps(views, copySources);
+
+  IRRewriter rewriter(module.getContext());
+  IRMapping mapping;
+  SmallVector<Operation *> clones;
+  SmallVector<std::pair<OpOperand *, Value>> originalOperands;
+  auto remapOperand = [&](OpOperand &operand) {
+    if (Value replacement = mapping.lookupOrNull(operand.get())) {
+      originalOperands.emplace_back(&operand, operand.get());
+      rewriter.modifyOpInPlace(operand.getOwner(),
+                               [&] { operand.set(replacement); });
+    }
+  };
+  auto rollback = [&] {
+    for (const auto &edit : llvm::reverse(originalOperands))
+      rewriter.modifyOpInPlace(edit.first->getOwner(),
+                               [&] { edit.first->set(edit.second); });
+    for (Operation *clone : llvm::reverse(clones)) {
+      bm.forgetOp(clone);
+      rewriter.eraseOp(clone);
+    }
+  };
+
+  // Remap only operands in the selected copy chains, leaving other users
+  // attached to the original shared definitions.
+  for (Operation *view : views) {
+    if (!shared.contains(view)) {
+      for (OpOperand &operand : view->getOpOperands())
+        remapOperand(operand);
+      coreOps.insert(view);
+      continue;
+    }
+    bool hasRemappedOperand = llvm::any_of(
+        view->getOperands(), [&](Value v) { return mapping.contains(v); });
+    if (CVPipeline::getOpBlockId(view) == targetBlockId && !hasRemappedOperand)
+      continue;
+    if (!isMemoryEffectFree(view)) {
+      LOG_DEBUG("cannot clone a shared view with memory effects");
+      rollback();
+      return failure();
+    }
+    rewriter.setInsertionPointAfter(view);
+    Operation *clone = rewriter.clone(*view, mapping);
+    bm.updateBlockId(clone, targetBlockId);
+    clones.push_back(clone);
+    coreOps.insert(clone);
+  }
+  for (OpOperand *source : copySources)
+    remapOperand(*source);
+
+  // Operand rewrites change which SSA values describe the memory accesses.
+  if (!clones.empty())
+    memGraph.emplace(module, aa);
+  if (CVPipeline::willCreateCycle(coreOps.getArrayRef(), *memGraph,
+                                  targetBlockId, bm)) {
+    if (!clones.empty())
+      memGraph.reset();
+    rollback();
     LOG_DEBUG("[error] Find cycle, have unsupport IR! Should Check!!");
     return failure();
   }
-  for (auto *op : coreOps) {
+  for (Operation *op : coreOps)
     bm.updateBlockId(op, targetBlockId);
-  }
   LOG_DEBUG("[tryUnifyForAlloc] Successfully unify block_id to "
             << targetBlockId << " for allocOp: " << *allocOp);
   return success();
@@ -339,7 +412,8 @@ public:
 
     LOG_DEBUG("Before: " << *module << "\n");
     auto &aa = getAnalysis<AliasAnalysis>();
-    CVPipeline::MemoryDependenceGraph memGraph(module, aa);
+    std::optional<CVPipeline::MemoryDependenceGraph> memGraph(std::in_place,
+                                                              module, aa);
     auto bm = CVPipeline::ComputeBlockIdManager(module);
 
     llvm::SmallVector<memref::AllocOp> allocOps;
@@ -347,7 +421,7 @@ public:
     module.walk([&](memref::AllocOp allocOp) { allocOps.push_back(allocOp); });
 
     for (memref::AllocOp allocOp : allocOps) {
-      if (failed(tryUnifyForAlloc(allocOp, memGraph, bm))) {
+      if (failed(tryUnifyForAlloc(allocOp, module, aa, memGraph, bm))) {
         CVPipeline::setFallbackAttr(module, CVPipeline::ERRCODE_FAILED);
         return;
       }

@@ -253,19 +253,8 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
   //===----------------------------------------------------------------------===//
   // Test Case: @test_block_boundary_source_chain
   //===----------------------------------------------------------------------===//
-  // Verify that when the source view chain of a memref.copy spans across MLIR
-  // Block boundaries, only ops in the same Block as the copyOp are collected
-  // and unified. Ops in different Blocks are skipped.
-  //
-  // Scenario:
-  //   - arg_subview/reinterpret_cast from external arg, defined in parent block
-  //   - outer memref.copy (block_id=15) in the same parent block
-  //   - inner memref.copy (block_id=2) inside scf.for, also using arg_subview
-  // Expected:
-  //   - arg_subview/reinterpret_cast unified to block_id=15 (same block as
-  //     outer copy)
-  //   - inner copy does NOT affect arg_subview (different block -> skipped)
-  //===----------------------------------------------------------------------===//
+  // The outer copy uses its own cloned view chain. The inner copy retains
+  // the parent block definitions it already used.
   // CHECK-LABEL: func.func @test_block_boundary_source_chain
   func.func @test_block_boundary_source_chain(%arg0: memref<?xf16>) {
     %c0 = arith.constant 0 : index
@@ -273,8 +262,11 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
     %c32 = arith.constant 32 : index
     %cst = arith.constant 0.000000e+00 : f16
 
+    // CHECK: %[[ORIGINAL_CAST:.*]] = memref.reinterpret_cast {{.*}} {ssbuffer.block_id = 10 : i32
+    // CHECK: %[[OUTER_CAST:.*]] = memref.reinterpret_cast {{.*}} {ssbuffer.block_id = 15 : i32
     %reinterpret_cast = memref.reinterpret_cast %arg0 to offset: [%c0], sizes: [32, 32], strides: [%c32, %c1] {ssbuffer.block_id = 10 : i32, ssbuffer.core_type = "CUBE"} : memref<?xf16> to memref<32x32xf16, strided<[?, ?], offset: ?>>
-    // CHECK: %{{.*}} = memref.subview {{.*}} {ssbuffer.block_id = 15 : i32, ssbuffer.core_type = "CUBE"}
+    // CHECK: %[[ORIGINAL_VIEW:.*]] = memref.subview %[[ORIGINAL_CAST]][{{.*}} {ssbuffer.block_id = 10 : i32
+    // CHECK: %[[OUTER_VIEW:.*]] = memref.subview %[[OUTER_CAST]][{{.*}} {ssbuffer.block_id = 15 : i32
     %arg_subview = memref.subview %reinterpret_cast[0, 0] [%c32, %c32] [1, 1] {ssbuffer.block_id = 10 : i32, ssbuffer.core_type = "CUBE"} : memref<32x32xf16, strided<[?, ?], offset: ?>> to memref<?x?xf16, strided<[?, ?], offset: ?>>
 
     %outer_cond = arith.constant 1 : i1
@@ -287,7 +279,7 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
     } {hivm.unlikely_condition}
     // CHECK: %{{.*}} = memref.subview {{.*}} {ssbuffer.block_id = 15 : i32, ssbuffer.core_type = "CUBE"}
     %dst_subview = memref.subview %alloc[0, 0] [%c32, %c32] [1, 1] {ssbuffer.block_id = 3 : i32, ssbuffer.core_type = "CUBE"} : memref<32x32xf16> to memref<?x?xf16, strided<[32, 1]>>
-    // CHECK: memref.copy{{.*}}{ssbuffer.block_id = 15 : i32, ssbuffer.core_type = "CUBE"}
+    // CHECK: memref.copy %[[OUTER_VIEW]], {{.*}}{ssbuffer.block_id = 15 : i32, ssbuffer.core_type = "CUBE"}
     memref.copy %arg_subview, %dst_subview {ssbuffer.block_id = 15 : i32, ssbuffer.core_type = "CUBE"} : memref<?x?xf16, strided<[?, ?], offset: ?>> to memref<?x?xf16, strided<[32, 1]>>
 
     scf.for %iv = %c0 to %c1 step %c1 {
@@ -301,10 +293,37 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
       } {hivm.unlikely_condition}
       // CHECK: %{{.*}} = memref.subview {{.*}} {ssbuffer.block_id = 2 : i32, ssbuffer.core_type = "CUBE"}
       %inner_dst = memref.subview %inner_alloc[0, 0] [%c32, %c32] [1, 1] {ssbuffer.block_id = 5 : i32, ssbuffer.core_type = "CUBE"} : memref<32x32xf16> to memref<?x?xf16, strided<[32, 1]>>
-      // CHECK: memref.copy{{.*}}{ssbuffer.block_id = 2 : i32, ssbuffer.core_type = "CUBE"}
+      // CHECK: memref.copy %[[ORIGINAL_VIEW]], {{.*}}{ssbuffer.block_id = 2 : i32, ssbuffer.core_type = "CUBE"}
       memref.copy %arg_subview, %inner_dst {ssbuffer.block_id = 2 : i32, ssbuffer.core_type = "CUBE"} : memref<?x?xf16, strided<[?, ?], offset: ?>> to memref<?x?xf16, strided<[32, 1]>>
       scf.yield
     }
+    return
+  }
+
+  // CHECK-LABEL: func.func @test_shared_copy_source
+  func.func @test_shared_copy_source(%src: memref<?xf32>, %dst: memref<4xf32>, %offset: index, %cond: i1) {
+    %zero = arith.constant 0 : index
+    %zero_f32 = arith.constant 0.0 : f32
+    // CHECK: %[[OFFSET:.*]] = arith.addi {{.*}} {ssbuffer.block_id = 22 : i32}
+    %base = arith.addi %offset, %zero {ssbuffer.block_id = 22 : i32} : index
+    // CHECK: %[[CAST22:.*]] = memref.reinterpret_cast {{.*}} offset: [%[[OFFSET]]]{{.*}} {ssbuffer.block_id = 22 : i32}
+    // CHECK: %[[CAST24:.*]] = memref.reinterpret_cast {{.*}} offset: [%[[OFFSET]]]{{.*}} {ssbuffer.block_id = 24 : i32}
+    %cast = memref.reinterpret_cast %src to offset: [%base], sizes: [4], strides: [1] {ssbuffer.block_id = 22 : i32} : memref<?xf32> to memref<4xf32, strided<[1], offset: ?>>
+    // CHECK: %[[VIEW22:.*]] = memref.subview %[[CAST22]][{{.*}} {ssbuffer.block_id = 22 : i32}
+    // CHECK: %[[VIEW24:.*]] = memref.subview %[[CAST24]][{{.*}} {ssbuffer.block_id = 24 : i32}
+    %shared = memref.subview %cast[0] [4] [1] {ssbuffer.block_id = 22 : i32} : memref<4xf32, strided<[1], offset: ?>> to memref<4xf32, strided<[1], offset: ?>>
+    // CHECK: memref.copy %[[VIEW22]], {{.*}}{ssbuffer.block_id = 22 : i32}
+    memref.copy %shared, %dst {ssbuffer.block_id = 22 : i32} : memref<4xf32, strided<[1], offset: ?>> to memref<4xf32>
+
+    // CHECK: %[[ALLOC:.*]] = memref.alloc() {ssbuffer.block_id = 24 : i32}
+    %alloc = memref.alloc() {ssbuffer.block_id = 23 : i32} : memref<4xf32>
+    scf.if %cond {
+      linalg.fill {ssbuffer.block_id = 23 : i32} ins(%zero_f32 : f32) outs(%alloc : memref<4xf32>)
+    } {hivm.unlikely_condition, ssbuffer.block_id = 23 : i32}
+    // CHECK: %[[DST:.*]] = memref.subview %[[ALLOC]][{{.*}} {ssbuffer.block_id = 24 : i32}
+    %target = memref.subview %alloc[0] [4] [1] {ssbuffer.block_id = 23 : i32} : memref<4xf32> to memref<4xf32>
+    // CHECK: memref.copy %[[VIEW24]], %[[DST]] {ssbuffer.block_id = 24 : i32}
+    memref.copy %shared, %target {ssbuffer.block_id = 24 : i32} : memref<4xf32, strided<[1], offset: ?>> to memref<4xf32>
     return
   }
 }

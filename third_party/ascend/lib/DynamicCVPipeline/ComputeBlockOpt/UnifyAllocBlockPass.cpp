@@ -308,6 +308,13 @@ tryUnifyForAlloc(memref::AllocOp allocOp,
   }
   for (auto *op : coreOps) {
     bm.updateBlockId(op, targetBlockId);
+    if (auto ifOp = dyn_cast<scf::IfOp>(op)) {
+      for (Region &region : ifOp->getRegions()) {
+        for (Block &block : region) {
+          bm.updateBlockId(block.getTerminator(), targetBlockId);
+        }
+      }
+    }
   }
   LOG_DEBUG("[tryUnifyForAlloc] Successfully unify block_id to "
             << targetBlockId << " for allocOp: " << *allocOp);

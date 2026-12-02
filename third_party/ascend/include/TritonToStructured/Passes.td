@@ -18,7 +18,10 @@ def TritonToStructured : Pass<"triton-to-structured", "mlir::ModuleOp"> {
             "Use register-based target constraints when rewriting memory accesses.">,
         Option<"forceExplicitLoadTranspose", "force-explicit-load-transpose",
             "bool", /*default*/"false",
-            "Force an explicit restoring transpose for eligible ordinary loads when compile-on-910-95 is set.">
+            "Force an explicit restoring transpose for eligible ordinary loads when compile-on-910-95 is set.">,
+        Option<"enablePackedLoadRewrite", "enable-packed-load-rewrite",
+            "bool", /*default*/"true",
+            "Coalesce sub-element replicated tensor loads into compact loads">
     ];
 }
 

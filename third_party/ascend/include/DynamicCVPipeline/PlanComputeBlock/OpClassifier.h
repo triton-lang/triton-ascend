@@ -206,6 +206,13 @@ private:
       Operation *op, llvm::DenseSet<Operation *> &processedOps,
       llvm::DenseMap<Operation *, Operation *> &opToVectorClone);
 
+  // Step 7.5: After the CUBE_AND_VECTOR split, give the VECTOR-side buffer
+  // clone of a single-fill zero-pad guard an unguarded fill. The guard itself
+  // stays CUBE_ONLY (it is result-less, so the split never clones it), leaving
+  // the VECTOR clone never zero-filled; an unguarded fill is equivalent for
+  // the zero-then-copy idiom and needs no changes to the split.
+  int repairSplitFillGuards();
+
   // Step 7: Process SCF yield results
   int handleSCFYield();
 

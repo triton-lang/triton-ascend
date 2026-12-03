@@ -269,6 +269,17 @@ void addReduceWithIndexAttr(ReduceWithIndexParams params,
                             ConversionPatternRewriter &rewriter,
                             linalg::ReduceOp reduceOp);
 
+/// Returns true when `index` is the zero-based arange that the front end
+/// synthesizes for a reduce-with-index (`tt.make_range` with start 0, possibly
+/// expanded and broadcast over the non-reduced dimensions). Such an index
+/// equals the position inside the reduced dimension and carries no information
+/// of its own.
+bool isSynthesizedReduceIndex(Value index);
+
+/// Marks the index input of a reduce-with-index so that BiShengIR keeps the
+/// index channel instead of regenerating it from the reduction position.
+void markReduceIndexInput(OpBuilder &builder, Location loc, Value index);
+
 enum class TypelessValue { Undefined = 0, Zero = 1, Min = 2, Max = 3 };
 
 FailureOr<TypedAttr> specializeTypelessValueToAttr(TypelessValue, Type,

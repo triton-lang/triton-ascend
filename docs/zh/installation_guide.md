@@ -301,7 +301,7 @@ pip install triton-ascend==3.2.1 --extra-index-url=https://mirrors.huaweicloud.c
 答复：Triton Ascend是基于Triton进行的二次开发，与Triton安装目录同名。若用户安装Triton Ascend之后，再次安装Triton或依赖Triton的三方件，会覆盖Triton目录，导致Triton Ascend功能受损。
 因此通过增加Triton依赖，当Triton被覆盖安装时会有如下提醒：
 
-```output
+```text
 ERROR: pip's dependency resolver does not currently take into account all the packages that are installed. This behaviour is the source of the following dependency conflicts.
 triton-ascend 3.2.1 requires triton==3.5.0, but you have triton 3.5.1 which is incompatible.
 ```

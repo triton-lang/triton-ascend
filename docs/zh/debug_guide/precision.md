@@ -17,16 +17,16 @@
 ```python
 def compare_precision(cal, ref, rtol=1e-3, atol=1e-3):
     """
-    精度对比函数：根据数据类型选择合适的比对策略。
+    Compare precision based on the tensor dtype.
 
-    参数：
-        cal: 计算结果
-        ref: 参考结果
-        rtol: 相对误差容限
-        atol: 绝对误差容限
+    Args:
+        cal: computed result
+        ref: reference result
+        rtol: relative tolerance
+        atol: absolute tolerance
 
-    异常：
-        AssertionError: 精度不达标时抛出
+    Raises:
+        AssertionError: if the precision requirement is not met
     """
     assert cal.dtype == ref.dtype, f"dtype mismatch: {cal.dtype} vs {ref.dtype}"
     tensor_dtype = cal.dtype

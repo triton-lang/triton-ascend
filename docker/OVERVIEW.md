@@ -1,20 +1,20 @@
-# Triton compilation framework Triton-Ascend
+# Triton compilation framework Triton Ascend
 
 > [English] | [中文](./OVERVIEW.zh.md)
 
 ## Quick Reference
 
-- Triton-Ascend is maintained by [Triton-Ascend Code Repository](https://github.com/triton-lang/triton-ascend/)
+- Triton Ascend is maintained by [Triton Ascend Code Repository](https://github.com/triton-lang/triton-ascend/)
 - Where to get help
-  - [Triton-Ascend Code Repository](https://github.com/triton-lang/triton-ascend/)
-  - [Triton-Ascend Data Website](https://triton-ascend.readthedocs.io/zh-cn/latest/index.html)
+  - [Triton Ascend Code Repository](https://github.com/triton-lang/triton-ascend/)
+  - [Triton Ascend Data Website](https://triton-ascend.readthedocs.io/zh-cn/latest/index.html)
   - [Issue Tracker](https://github.com/triton-lang/triton-ascend/issues)
 
 ---
 
-## Triton-Ascend
+## Triton Ascend
 
-Triton-Ascend is a Triton compilation framework built for the Ascend platform, aiming to enable Triton code to run efficiently on Ascend hardware. For details, see [Triton-Ascend](https://github.com/triton-lang/triton-ascend/blob/main/README.md).
+Triton Ascend is a Triton compilation framework built for the Ascend platform, aiming to enable Triton code to run efficiently on Ascend hardware. For details, see [Triton Ascend](https://github.com/triton-lang/triton-ascend/blob/main/README.md).
 
 ## Supported Tags and Dockerfile
 
@@ -32,7 +32,7 @@ Tags follow the following format：<br/>
 | os version            | ubuntu24.04, openeuler24.03 |
 | python version        | py3.11                      |
 
-## Triton-Ascend Images
+## Triton Ascend Images
 
 ### Release 3.6.0
 
@@ -40,7 +40,7 @@ Tags follow the following format：<br/>
 
 | 组件              | 版本           |
 |-----------------|--------------|
-| Triton-Ascend   | 3.6.0        |
+| Triton Ascend   | 3.6.0        |
 | CANN            | 9.2.0        |
 | Torch-NPU       | 2.10.0.post7 |
 
@@ -64,7 +64,7 @@ Tags follow the following format：<br/>
 
 | Components      | Version     |
 |-----------------|-------------|
-| Triton-Ascend   | 3.2.2       |
+| Triton Ascend   | 3.2.2       |
 | CANN            | 9.1.0       |
 | Torch-NPU       | 2.7.1.post8 |
 
@@ -88,7 +88,7 @@ Tags follow the following format：<br/>
 
 | Components      | Version     |
 |-----------------|-------------|
-| Triton-Ascend   | 3.2.1       |
+| Triton Ascend   | 3.2.1       |
 | CANN            | 9.0.0       |
 | Torch-NPU       | 2.7.1.post4 |
 
@@ -108,7 +108,7 @@ Tags follow the following format：<br/>
 
 ## Quick Start
 
-### Running the Triton-Ascend Container
+### Running the Triton Ascend Container
 
 ```bash
 # Assume that your NPU device model is A3, the device is installed in /dev/davinci0, and the NPU driver is installed in /usr/local/Ascend:
@@ -175,5 +175,5 @@ RUN apt update -y && \
 
 ## License
 
-View the license information of the CANN, Torch-NPU and Triton-Ascend software contained in the image. For details, visit [License](https://www.hiascend.com/en/software/protocol).<br/>
+View the license information of the CANN, Torch-NPU and Triton Ascend software contained in the image. For details, visit [License](https://www.hiascend.com/en/software/protocol).<br/>
 As with all container images, the pre-installed software packages (such as Python and system libraries) may be subject to their own licenses.

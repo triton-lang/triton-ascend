@@ -218,6 +218,46 @@ class TestVV:
     def batching_target(self, monkeypatch):
         require_batching_target(monkeypatch, include_legacy=True)
 
+    @pytest.mark.parametrize('explicit_auto', [False, True])
+    def test_primed_baseline_reuses_dynamic_shapes_without_compilation(self, monkeypatch, explicit_auto):
+
+        @triton.jit(do_not_specialize=['start', 'end'])
+        def lookup(X, Y, start, end, B: tl.constexpr):
+            row = tl.program_id(0)
+            col = tl.arange(0, B)
+            value = tl.load(X + row * B + col)
+            tl.store(Y + row * B + col, tl.where((row >= start) & (row < end), value, 0))
+
+        options = dict(block_batching_factor='auto') if explicit_auto else {}
+        x = torch.arange(32, device='npu', dtype=torch.float32).reshape(1, 32)
+        out = torch.empty_like(x)
+        baseline = lookup[(1, )](x, out, 0, 1, 32, **options)
+        torch.npu.synchronize()
+
+        def forbidden(*args, **kwargs):
+            raise AssertionError('lookup recompiled after eager priming')
+
+        monkeypatch.setattr(lookup, 'compile', forbidden)
+        for rows, start in ((16, 1), (17, 16), (32, 0), (256, 37), (4096, 37)):
+            x = torch.arange(rows * 32, device='npu', dtype=torch.float32).reshape(rows, 32)
+            out = torch.empty_like(x)
+            assert lookup[(rows, )](x, out, start, rows - 1, 32, **options) is baseline
+            expected = x.cpu()
+            expected[:start] = 0
+            expected[-1] = 0
+            torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+        graph = torch.npu.NPUGraph()
+        try:
+            with torch.npu.graph(graph):
+                lookup[(rows, )](x, out, start, rows - 1, 32, **options)
+            x.fill_(3)
+            graph.replay()
+            expected[start:-1] = 3
+            torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+        finally:
+            torch.npu.synchronize()
+            graph.reset()
+
     @pytest.mark.parametrize('factor', [1, 3])
     def test_factor_tail_and_default(self, factor):
         cpu = torch.arange(1003, dtype=torch.float32)

@@ -151,18 +151,87 @@ def test_vector_core_boundary_is_independent_of_mode(host, monkeypatch, mode, gr
 
 
 @pytest.mark.parametrize("grids", [(16, 256, 56, 256, 16), (256, 56, 16, 256, 56)])
-def test_small_and_large_grids_keep_separate_cached_executables(host, grids):
+def test_small_and_large_grids_reuse_first_specialization(host, grids):
     kernels = {}
+    automatic = grids[0] > 56
     for grid in grids:
-        key = grid > 56
+        key = automatic and grid > 56
         kernel = host.run((grid, ))
         assert kernel.function is key
         assert kernel is kernels.setdefault(key, kernel)
-    assert kernels[False] is not kernels[True]
-    assert host.run((256, ), block_batching_factor="auto") is kernels[True]
+    if automatic:
+        assert kernels[False] is not kernels[True]
+    assert host.run((256, ), block_batching_factor="auto") is kernels[automatic]
     assert host.run((56, ), block_batching_factor="auto") is kernels[False]
-    expected_compiles = 1 if grids[0] > 56 else 2
-    assert len([e for e in host.events if isinstance(e, tuple) and e[0] == "compile"]) == expected_compiles
+    assert len([e for e in host.events if isinstance(e, tuple) and e[0] == "compile"]) == 1
+
+
+@pytest.mark.parametrize("grid_kind", ["tuple", "list", "callable"])
+@pytest.mark.parametrize("explicit_auto", [False, True])
+def test_primed_baseline_reuses_dynamic_grids_without_auto_preparation(host, monkeypatch, grid_kind, explicit_auto):
+    options = dict(block_batching_factor="auto") if explicit_auto else {}
+    baseline = host.run((1, ), **options)
+    forbidden = Mock(side_effect=AssertionError("primed specialization entered automatic compilation"))
+    monkeypatch.setattr(host.fn, "_do_compile", forbidden)
+    monkeypatch.setattr(host.batching, "_argument", forbidden)
+    monkeypatch.setattr(host.batching.json, "dumps", forbidden)
+    host.backend.prepare_block_compile_options = forbidden
+    host.events.clear()
+    for blocks in (16, 17, 32, 56, 57, 256, 4096, 65536):
+        grid = (blocks, ) if grid_kind == "tuple" else [blocks]
+        if grid_kind == "callable":
+            grid = Mock(return_value=(blocks, ))
+        assert host.run(grid, **options) is baseline
+        if grid_kind == "callable":
+            grid.assert_called_once()
+        assert ("launch", False, (blocks, 1, 1)) in host.events
+    forbidden.assert_not_called()
+    assert host.events.count("bind") == 8
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+def test_plain_warmup_is_reused_after_grid_growth(host, monkeypatch, deferred):
+    host.state.deferred = deferred
+    warmed = host.run((1, ), warmup=True)
+    baseline = warmed.result() if deferred else warmed
+    monkeypatch.setattr(host.fn, "_do_compile", Mock(side_effect=AssertionError("warmup compiled twice")))
+    assert host.run((256, )) is baseline
+
+
+def test_primed_baseline_does_not_hide_new_specializations_options_or_manual_factors(host):
+    baseline = host.run((1, ))
+    assert host.run((256, ), enable_hivm_batch_matmul=True).function is True
+    assert host.run((256, )) is baseline
+    binder = host.fn.device_caches[0][4]
+
+    def changed_dtype(*args, **kwargs):
+        bound, specialization, options = binder(*args, **kwargs)
+        specialization[0] = ("*fp16", None)
+        return bound, specialization, options
+
+    host.fn.device_caches[0][4] = changed_dtype
+    assert host.run((256, )).function is True
+    host.fn.device_caches[0][4] = binder
+    assert host.run((256, ), block_batching_factor=2) is not baseline
+    assert host.run((256, )) is baseline
+
+
+def test_clearing_executables_allows_automatic_selection_again(host):
+    host.run((1, ))
+    host.fn.device_caches[0][0].clear()
+    assert host.run((256, )).function is True
+
+
+def test_existing_cv_bundle_keeps_grid_dependent_selection(host):
+    automatic = host.run((256, ))
+    assert host.run((1, )) is automatic.baseline
+    kernels, cache = host.fn.device_caches[0][:2]
+    auto_key = next(key for key, kernel in kernels.items() if kernel is automatic)
+    cache[("block_auto_cache_grid", auto_key)] = (256, 1, 1)
+    changed = host.run((512, ))
+    assert changed is not automatic and changed.function is True
+    assert host.run((512, )) is changed
+    assert host.run((256, )) is automatic
 
 
 @pytest.mark.parametrize("grid", [(28, ), (56, ), (2, 7, 4), [28], [2, 7, 4]])
@@ -267,7 +336,8 @@ def test_device_limit_snapshot_and_cache_lifetime(host, monkeypatch):
     assert host.properties.call_count == 2
     host.fn.device_caches[0][1].clear()
     assert host.run((16, )).function is False
-    assert host.run((17, )).function is True
+    # A smaller effective limit does not invalidate an already compiled F1.
+    assert host.run((17, )).function is False
     assert host.properties.call_count == 3
     host.fn.device_caches[0][1].clear()
     host.run((16, ))
@@ -305,7 +375,7 @@ def test_cached_grid_preserves_changed_options_and_list_mutation(host):
     grid = [28]
     assert host.run(grid).function is False
     grid[0] = 256
-    assert host.run(grid).function is True
+    assert host.run(grid) is baseline
 
 
 @pytest.mark.parametrize("bind_handler", [False, True])

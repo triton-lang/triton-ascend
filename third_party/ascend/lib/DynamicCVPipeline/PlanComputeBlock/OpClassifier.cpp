@@ -1977,11 +1977,10 @@ int OpClassifierPass::handleCubeAndVector() {
 // CUBE-side buffer is zero-filled; the VECTOR clone keeps uninitialized
 // out-of-bounds data.
 //
-// Rather than teaching the split to clone the guard (and its scalar condition
-// chain) for the VECTOR side, emit an unguarded fill on the VECTOR clone.
-// For the zero-then-copy idiom this is equivalent: full tiles are entirely
-// overwritten by the following copy, boundary tiles get their out-of-bounds
-// region zeroed just like the guarded CUBE fill.
+// The fix clones the guard for the VECTOR side: the cloned scf.if keeps its
+// fill, redirected to the VECTOR buffer clone and stamped VECTOR_ONLY; the
+// condition is shared (not cloned) and SeparateCVScope keeps one guard per
+// scope.
 int OpClassifierPass::repairSplitFillGuards() {
   LLVM_DEBUG(DBGS() << "--- Step 7.5: repair fill guards after split --->\n");
 
@@ -2058,18 +2057,44 @@ int OpClassifierPass::repairSplitFillGuards() {
       continue;
     }
 
-    // Emit the fill (with a VECTOR copy of its constant input) right before
-    // the guard, so it runs unconditionally before the copy.
+    // Emit a VECTOR-side copy of the guard: clone the scf.if (regions and all)
+    // and redirect the cloned fill's output to the VECTOR-side buffer. The
+    // condition %rare is deliberately NOT mapped: both guards share it, and the
+    // scope-splitting pass forwards it (control-flow gating uses) into
+    // whichever scope holds the guard body.
     OpBuilder builder(ifOp);
+    // The VECTOR side gets its own copy of the constant so no CUBE-side value
+    // leaks into the VECTOR pipe.
     Operation *newConst = builder.clone(*constOp);
     opCoreTypes[newConst] = OP_VECTOR_ONLY;
     allOps.push_back(newConst);
-    auto newFill = builder.create<linalg::FillOp>(
-        fillOp.getLoc(), ValueRange{newConst->getResult(0)},
-        ValueRange{vectorAlloc->getResult(0)});
+    IRMapping mapping;
+    mapping.map(constOp->getResult(0), newConst->getResult(0));
+    mapping.map(fillOp.getDpsInits().front(), vectorAlloc->getResult(0));
+    Operation *newIf = builder.clone(*ifOp.getOperation(), mapping);
+    // Find the cloned fill inside the cloned guard and stamp it VECTOR so the
+    // scope-splitting pass keeps this guard in the VECTOR scope.
+    linalg::FillOp newFill;
+    for (Region &region : newIf->getRegions()) {
+      for (Block &block : region) {
+        for (Operation &inner : block) {
+          if (!inner.hasTrait<OpTrait::IsTerminator>()) {
+            if (auto candidate = dyn_cast<linalg::FillOp>(&inner)) {
+              newFill = candidate;
+            }
+          }
+        }
+      }
+    }
+    if (!newFill) {
+      // The guard was matched as exactly one fill, so the clone must contain
+      // one; bail out defensively rather than leaving an unstamped fill.
+      newIf->erase();
+      continue;
+    }
     opCoreTypes[newFill.getOperation()] = OP_VECTOR_ONLY;
     allOps.push_back(newFill.getOperation());
-    LLVM_DEBUG(DBGS() << "repair VECTOR-side fill: " << *newFill << "\n");
+    LLVM_DEBUG(DBGS() << "repair VECTOR-side guard: " << *newIf << "\n");
   }
 
   return 0;

@@ -16,10 +16,16 @@
 //   uninitialized memory (GEN-1571: 2D float32 unaligned shape (31, 63),
 //   mismatch=2/31).
 //
-//   The fix emits an unguarded fill on the VECTOR-side buffer clone right
-//   before the guard. For the zero-then-copy idiom this is equivalent to the
-//   guarded fill (full tiles are fully overwritten by the copy afterwards)
-//   and needs no change to the split itself.
+//   The fix clones the guard for the VECTOR side: the cloned fill writes the
+//   VECTOR buffer clone and is stamped VECTOR_ONLY, while the condition is
+//   shared (not cloned). The scope-splitting pass (SeparateCVScope) later
+//   keeps one guard per scope and forwards the condition into each scope, so
+//   each core zero-pads its buffer under the same %rare condition. No change
+//   to the split itself.
+//
+//   End-to-end companion: test_op_classifier_fill_guard_scope_split.mlir
+//   drives the repaired IR through SeparateCVScope and checks that the cloned
+//   guard (and the shared condition) survive the scope split.
 
 module {
   // CHECK-LABEL: func.func @fill_guard_duplicated_for_vector_side
@@ -31,14 +37,14 @@ module {
     // The buffer chain is split into a CUBE copy and a VECTOR copy.
     // CHECK: [[VALLOC:%[A-Za-z0-9_]+]] = memref.alloc() {ssbuffer.core_type = "VECTOR"} : memref<16x16xf32>
     // CHECK: [[CALLOC:%[A-Za-z0-9_]+]] = memref.alloc() {ssbuffer.core_type = "CUBE"} : memref<16x16xf32>
-    // The VECTOR clone is zero-filled by an unguarded fill before the guard
-    // (before the fix this fill was missing and the VECTOR-side copy was
-    // never zero-filled)...
+    // The guard is cloned for the VECTOR side: the clone (inserted before the
+    // original guard) holds a VECTOR fill writing the VECTOR buffer, and the
+    // original guard keeps filling the CUBE-side buffer. Both share %rare...
+    // CHECK: scf.if
     // CHECK: linalg.fill {ssbuffer.core_type = "VECTOR"} ins({{.*}} : f32) outs([[VALLOC]] : memref<16x16xf32>)
-    // ...while the single remaining guard keeps filling the CUBE-side buffer.
     // CHECK: scf.if
     // CHECK: linalg.fill {ssbuffer.core_type = "CUBE"} ins({{.*}} : f32) outs([[CALLOC]] : memref<16x16xf32>)
-    // No VECTOR-side guard is cloned: the only guard is the CUBE one.
+    // Only these two guards exist: one per side.
     // CHECK-NOT: scf.if
     // Each side copies GM into its own buffer and exposes it as a tensor.
     // CHECK: memref.copy {{.*}} {ssbuffer.core_type = "VECTOR"}

@@ -2,7 +2,7 @@
 
 TLA (Triton Language for Ascend) is the Triton Ascend programming interface for direct control of Ascend NPU execution. A kernel can select Vector and Cube scopes, allocate on-chip buffers, schedule transfers, and express dependencies between cores. Use TLA for operators that need control over on-chip layouts, SIMD registers, or Vector/Cube data handoffs. This guide uses Ascend 950 (RegBase) for its hardware examples.
 
-This guide uses APIs from this release. See the {doc}`../python-api/tla` for all 41 entries.
+For details on the APIs in this guide, see the {doc}`../python-api/tla`.
 
 ```python
 import triton.language as tl

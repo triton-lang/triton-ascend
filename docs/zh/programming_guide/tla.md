@@ -2,7 +2,7 @@
 
 TLA（Triton Language for Ascend）是 Triton Ascend 面向昇腾 NPU 的硬件亲和编程接口。内核开发者可以显式选择 Vector 或 Cube 执行域、分配片上缓冲区、安排数据搬运，并指定两个核之间的数据依赖。它适用于需要控制片上布局、SIMD 寄存器运算或 Vector/Cube 数据交接的算子。本指南中的硬件约束以 Ascend 950（RegBase）为例。
 
-本指南以本次发布的 41 个接口为范围。完整清单见 {doc}`../python-api/tla`。
+本指南发布的接口详细见 {doc}`../python-api/tla`。
 
 ```python
 import triton.language as tl

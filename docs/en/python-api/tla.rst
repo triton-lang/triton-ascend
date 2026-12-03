@@ -2,9 +2,9 @@ tla
 ===
 
 TLA (Triton Language for Ascend) provides hardware-affine programming APIs
-for Ascend NPUs. This reference covers the 41 APIs available in this version.
-Each entry includes its public signature, parameters, return value, constraints,
-and an example. See each page for target-specific restrictions.
+for Ascend NPUs. This reference describes the APIs available in this version,
+including their public signatures, parameters, return values, constraints,
+and examples. See each page for target-specific restrictions.
 
 Start with :doc:`../programming_guide/tla` for the execution model, memory
 hierarchy, data flow, and a complete vector addition example.

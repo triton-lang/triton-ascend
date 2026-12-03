@@ -1138,10 +1138,27 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
                                    memRefType.getShape().back());
           }
           if (allZeroOffset && allStaticDims && shapeOk && rankOk && !allFull &&
-              !deinterleaveCandidate &&
-              tailFillDimsAligned(bufTy, mstate.dims) && staticCostOk) {
+              !deinterleaveCandidate && staticCostOk &&
+              tailFillDimsAligned(bufTy, mstate.dims)) {
             tailFillEligible = true;
             std::cout << "[YJY]in the static load mask " << std::endl;
+          } else if (allZeroOffset && allStaticDims && shapeOk && rankOk &&
+                     !allFull && !deinterleaveCandidate && staticCostOk &&
+                     tailFillBufferBytes(bufTy) >= tailFillMinBytes() &&
+                     dynamicTailFillEligible(allocOp) &&
+                     !tailFillCompileTimeFullTile(ptr, bufTy)) {
+            // [TAIL-FILL-DYN][static-unaligned] The 32B-aligned head-hole
+            // hazard is handled by the 3-segment form (narrow head fill
+            // [valid, alignUp) + aligned main tail), so a *static* mask whose
+            // valid extent is not 32B-aligned can also defer the fill through
+            // it. The head is at most K-1 elements, the main tail starts at a
+            // 32B boundary, and both are disjoint from the prefix copy.
+            dynamicTailFill = true;
+            tailFillEligible = true;
+            std::cout << "[YJY]in the static unaligned load mask (3-segment) "
+                      << std::endl;
+            Operation *allocDef = allocOp.getDefiningOp();
+            tailFillGroup = allocDef ? nextTailFillGroup(allocDef) : -1;
           } else if (allZeroOffset && shapeOk && rankOk && !allFull &&
                      !deinterleaveCandidate && staticCostOk &&
                      tailFillBufferBytes(bufTy) >= tailFillMinBytes() &&

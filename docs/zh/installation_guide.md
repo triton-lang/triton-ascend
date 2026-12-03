@@ -128,7 +128,7 @@ pip install -e . --extra-index-url=https://repo.huaweicloud.com/repository/pypi/
     | `TRITON_BUILD_TD`             | OFF           | 是否构建TD（Triton-distributed-ascend）相关组件，默认关闭。 |
     | `TRITON_BUILD_NPUIR`          | OFF           | 是否在安装过程中同步编译AscendNPU-IR。设为 `ON` 时会触发 `build_npuir.py` 流程；AscendNPU-IR编译依赖CANN，需source /usr/local/Ascend/ascend-toolkit/set_env.sh（以root用户默认安装路径为例）且可用磁盘大于30GB。 |
     | `TRITON_WHEEL_NAME`           | triton_ascend | 生成的wheel包名称，一般无需修改。 |
-    | `TRITON_APPEND_CMAKE_ARGS`    | `-DTRITON_BUILD_UT=OFF` | 传给 CMake 的附加参数，多个参数用空格分隔。默认关闭 C++ 单元测试的构建。 |
+    | `TRITON_APPEND_CMAKE_ARGS`    | None          | 追加透传给CMake的参数，多个参数用空格分隔。例如追加 `-DTRITON_BUILD_UT=OFF` 可关闭单元测试构建。 |
     | `TRITON_OFFLINE_BUILD`        | OFF           | 设为 `ON` 后禁止构建过程中访问网络下载依赖（会自动关闭需联网拉取googletest的单元测试构建），用于离线环境。 |
     | `MAX_JOBS`                    | 2 × CPU core  | 编译并行任务数。内存紧张时可调小，例如 `export MAX_JOBS=8`。 |
     | `TRITON_PARALLEL_LINK_JOBS`   | None          | 并行链接任务数。链接阶段占用内存较大，内存不足时可设为 `1`。 |

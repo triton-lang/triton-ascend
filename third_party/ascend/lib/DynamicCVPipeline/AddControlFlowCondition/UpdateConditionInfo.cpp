@@ -27,6 +27,7 @@
 
 #include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
@@ -39,6 +40,7 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/IR/Builders.h"
+#include "mlir/IR/Diagnostics.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/Location.h"
 #include "mlir/IR/ValueRange.h"
@@ -46,6 +48,7 @@
 #include "ascend/include/DynamicCVPipeline/AddControlFlowCondition.h"
 #include "ascend/include/DynamicCVPipeline/AddControlFlowCondition/Utils.h"
 #include "ascend/include/DynamicCVPipeline/Common/BufferCountManager.h"
+#include "ascend/include/DynamicCVPipeline/Common/ProducerCredit.h"
 #include "ascend/include/DynamicCVPipeline/Common/SSBufferManager.h"
 #include "ascend/include/DynamicCVPipeline/Common/Utils.h"
 
@@ -119,6 +122,13 @@ static int getIfBlockId(scf::IfOp ifOp, int &outBlockId) {
   }
   outBlockId = static_cast<int>(attr.getInt());
   return UPDATE_CONDITION_INFO_SUCCESS;
+}
+
+// The block id of a computation block, -1 when it has none.
+static int getBlockIdOf(scf::IfOp ifOp) {
+  int blockId = -1;
+  getIfBlockId(ifOp, blockId);
+  return blockId;
 }
 
 // for: body region iter args; while-do: after-region args.
@@ -292,6 +302,177 @@ static bool getScopeCoreType(scope::ScopeOp scopeOp, bool &isAIC, bool &isAIV) {
   return false;
 }
 
+// Apply the producer credit overrides of the module to the cross-core edges.
+// An override must match an edge of the module and its credit must not be
+// larger than the buffer depth of the edge, else the producer deadlocks.
+int UpdateConditionInfoPass::applyProducerCreditOverrides(
+    ModuleOp module, SmallVectorImpl<CrossCoreBlockEdge> &edges) {
+  CVPipeline::ProducerCreditOverrides overrides =
+      CVPipeline::getProducerCreditOverrides(module);
+  if (overrides.failed) {
+    mlir::emitWarning(module.getLoc(),
+                      "Invalid producer credit overrides: " + overrides.error +
+                          ". The cross core conditions are not applied.");
+    return UPDATE_CONDITION_INFO_FAILED;
+  }
+  if (overrides.credits.empty())
+    return UPDATE_CONDITION_INFO_SUCCESS;
+
+  DenseSet<std::pair<int, int>> matched;
+  for (CrossCoreBlockEdge &edge : edges) {
+    int producerId = getBlockIdOf(edge.producer);
+    int consumerId = getBlockIdOf(edge.consumer);
+    auto it = overrides.credits.find({producerId, consumerId});
+    if (it == overrides.credits.end())
+      continue;
+    matched.insert({producerId, consumerId});
+    if (it->second > edge.bufferNum) {
+      mlir::emitWarning(module.getLoc(),
+                        "The producer credit " + std::to_string(it->second) +
+                            " of the edge " + std::to_string(producerId) +
+                            " -> " + std::to_string(consumerId) +
+                            " is larger than the buffer depth " +
+                            std::to_string(edge.bufferNum) +
+                            ". The cross core conditions are not applied.");
+      return UPDATE_CONDITION_INFO_FAILED;
+    }
+    edge.producerCredit = it->second;
+    LDBG("The producer credit of the edge "
+         << producerId << " -> " << consumerId << " is " << it->second
+         << ".\n");
+  }
+
+  // Every override must match an edge, a wrong block id does nothing.
+  for (const auto &entry : overrides.credits) {
+    if (!matched.count(entry.first)) {
+      mlir::emitWarning(module.getLoc(),
+                        "There is no cross-core edge between the blocks " +
+                            std::to_string(entry.first.first) + " and " +
+                            std::to_string(entry.first.second) +
+                            ". The cross core conditions are not applied.");
+      return UPDATE_CONDITION_INFO_FAILED;
+    }
+  }
+
+  return UPDATE_CONDITION_INFO_SUCCESS;
+}
+
+// The producer credit of the join edge of a cross-core chain.
+//
+// A join block is a block that more than one producer block feeds. The join
+// edge is the edge of the producer that consumes cross-core data itself and
+// has the greatest chain depth. Its credit is 1: the producer runs one round
+// ahead of the consumer instead of two.
+//
+// The other edges keep the credit of their buffer depth: lowering the edge of
+// the first block of the chain makes it wait for the join block, which waits
+// for the last block of the chain: a deadlock.
+constexpr int kJoinEdgeCredit = 1;
+
+// The length of the longest path of the cross-core edges that ends in a
+// block. A block that no cross-core edge feeds has the depth 0.
+static int getChainDepth(scf::IfOp block, ArrayRef<CrossCoreBlockEdge> edges,
+                         DenseMap<scf::IfOp, int> &depths,
+                         DenseSet<scf::IfOp> &onPath) {
+  auto known = depths.find(block);
+  if (known != depths.end())
+    return known->second;
+
+  // The edges of a pipeline are acyclic, the guard keeps the recursion finite.
+  if (!onPath.insert(block).second)
+    return 0;
+
+  int depth = 0;
+  for (const CrossCoreBlockEdge &edge : edges) {
+    if (edge.consumer != block)
+      continue;
+    int producerDepth = getChainDepth(edge.producer, edges, depths, onPath);
+    if (producerDepth + 1 > depth)
+      depth = producerDepth + 1;
+  }
+
+  onPath.erase(block);
+  depths[block] = depth;
+  return depth;
+}
+
+// Lower the producer credit of the join edge of every cross-core chain.
+static void
+lowerJoinEdgeProducerCredit(SmallVectorImpl<CrossCoreBlockEdge> &edges) {
+  if (edges.empty())
+    return;
+
+  // The blocks that consume the data of the other core. A producer that is
+  // one of them is not the first block of a chain.
+  DenseSet<scf::IfOp> consumers;
+  for (const CrossCoreBlockEdge &edge : edges)
+    consumers.insert(edge.consumer);
+
+  // The edges that feed each block.
+  DenseMap<scf::IfOp, SmallVector<CrossCoreBlockEdge *>> incomingEdges;
+  for (CrossCoreBlockEdge &edge : edges) {
+    if (edge.producer == edge.consumer)
+      continue;
+    incomingEdges[edge.consumer].push_back(&edge);
+  }
+
+  DenseMap<scf::IfOp, int> depths;
+  DenseSet<scf::IfOp> onPath;
+
+  for (auto &entry : incomingEdges) {
+    scf::IfOp joinBlock = entry.first;
+    SmallVectorImpl<CrossCoreBlockEdge *> &incoming = entry.second;
+
+    // A join block is a block that more than one producer block feeds.
+    if (incoming.size() < 2)
+      continue;
+
+    // The join edge is the edge of the last block of the chain: its producer
+    // consumes the data of the other core itself.
+    CrossCoreBlockEdge *joinEdge = nullptr;
+    int joinEdgeDepth = -1;
+    bool ambiguous = false;
+    for (CrossCoreBlockEdge *edge : incoming) {
+      if (!consumers.contains(edge->producer))
+        continue;
+      int depth = getChainDepth(edge->producer, edges, depths, onPath);
+      if (depth < joinEdgeDepth)
+        continue;
+      if (depth > joinEdgeDepth) {
+        joinEdgeDepth = depth;
+        joinEdge = edge;
+        ambiguous = false;
+      } else {
+        // Another producer has the same depth: the shape does not tell which
+        // one is the tail of the chain.
+        ambiguous = true;
+      }
+    }
+    // Two producers of the same depth are two tails of the chain, the depth
+    // does not tell which one leads the chain. Lowering one of them would
+    // pick an arbitrary edge, the block ids decide which one and they carry
+    // no meaning for the pipeline. The edges keep the credit of their buffer
+    // depth then.
+    if (ambiguous) {
+      LDBG("The block " << getBlockIdOf(joinBlock)
+                        << " has several producers of the depth "
+                        << joinEdgeDepth
+                        << ", no edge of it is a join edge.\n");
+      continue;
+    }
+    if (!joinEdge)
+      continue;
+    if (joinEdge->producerCredit <= kJoinEdgeCredit)
+      continue;
+
+    joinEdge->producerCredit = kJoinEdgeCredit;
+    LDBG("The producer credit of the edge "
+         << getBlockIdOf(joinEdge->producer) << " -> "
+         << getBlockIdOf(joinEdge->consumer) << " is " << kJoinEdgeCredit
+         << ".\n");
+  }
+}
+
 // Build the block level cross-core edges out of the op level dependency map.
 // One dependency group becomes one edge per producer computation block: the
 // edge depth is the number of producer ops of the group living in that block.
@@ -373,20 +554,29 @@ int UpdateConditionInfoPass::buildCrossCoreBlockEdges(ModuleOp module) {
   }
 
   // Sort the edges by block id to get a deterministic slot assignment.
-  auto blockIdOf = [](scf::IfOp ifOp) {
-    int blockId = -1;
-    getIfBlockId(ifOp, blockId);
-    return blockId;
-  };
   llvm::sort(edges,
              [&](const CrossCoreBlockEdge &a, const CrossCoreBlockEdge &b) {
-               int aProducer = blockIdOf(a.producer);
-               int bProducer = blockIdOf(b.producer);
+               int aProducer = getBlockIdOf(a.producer);
+               int bProducer = getBlockIdOf(b.producer);
                if (aProducer != bProducer) {
                  return aProducer < bProducer;
                }
-               return blockIdOf(a.consumer) < blockIdOf(b.consumer);
+               return getBlockIdOf(a.consumer) < getBlockIdOf(b.consumer);
              });
+
+  // The producer of an edge may run ahead of its consumer by the credit of
+  // the edge, the depth of the buffer of the edge by default.
+  for (CrossCoreBlockEdge &edge : edges)
+    edge.producerCredit = edge.bufferNum;
+
+  // The join edge of the cross-core chains has a credit of its own.
+  lowerJoinEdgeProducerCredit(edges);
+
+  // The user may override the credit of an edge. The override is applied
+  // after the sort, it does not change the slot assignment.
+  if (applyProducerCreditOverrides(module, edges) !=
+      UPDATE_CONDITION_INFO_SUCCESS)
+    return UPDATE_CONDITION_INFO_FAILED;
 
   for (const CrossCoreBlockEdge &edge : edges) {
     info->crossCoreBlockEdges[edge.producer].push_back(edge);
@@ -1426,8 +1616,9 @@ UpdateConditionInfoPass::computeVectorSSBufferMemrefs(OpBuilder &builder,
 //                                    the consumer consumed
 //   producer side: c_P - c_C < N_e  the producer is less than N_e rounds
 //                                    ahead of the consumer
-// A cube block consuming a vector block additionally waits until both vector
-// cores produced the same number of rounds (c_V0 == c_V1).
+// A cube block consuming a vector block does not wait until the two vector
+// cores produced the same number of rounds: the consumer side conditions
+// already make the two halves of the slot come from the same round.
 //
 // A vector block only ever looks at the counter copy of its own core: the
 // number of rounds the other core produced does not constrain it.
@@ -1505,25 +1696,15 @@ Value UpdateConditionInfoPass::addCrossCoreBlockConditions(
       Value diff =
           builder.create<arith::SubIOp>(loc, producerValue, consumerValue);
       if (currentIsProducer) {
-        Value bufferNum = builder.create<arith::ConstantIntOp>(
-            loc, edge.bufferNum, CONST_INT_TYPE);
+        // The producer may run ahead of the consumer by the credit.
+        Value creditValue = builder.create<arith::ConstantIntOp>(
+            loc, edge.producerCredit, CONST_INT_TYPE);
         combineCondition(builder.create<arith::CmpIOp>(
-            loc, arith::CmpIPredicate::slt, diff, bufferNum));
+            loc, arith::CmpIPredicate::slt, diff, creditValue));
       } else {
         combineCondition(builder.create<arith::CmpIOp>(
             loc, arith::CmpIPredicate::sgt, diff, zeroConst));
       }
-    }
-
-    // A cube block reads the whole slot filled by the two vector cores: it
-    // has to wait until both cores produced the same number of rounds.
-    if (!currentIsProducer && isAIC && producerIsVector) {
-      Value core0Value =
-          loadCounter(builder, loc, producerMemrefs[0], loadedCounters);
-      Value core1Value =
-          loadCounter(builder, loc, producerMemrefs[1], loadedCounters);
-      combineCondition(builder.create<arith::CmpIOp>(
-          loc, arith::CmpIPredicate::eq, core0Value, core1Value));
     }
   }
 

@@ -1,7 +1,9 @@
 # Maintainers
-This document lists the current maintainers of the Triton-Ascend project. You can also refer to the [CODEOWNERS](https://github.com/triton-lang/triton-ascend/blob/main/.github/CODEOWNERS) file for concrete file-level ownership and reviewers.
+
+This document lists the current maintainers of the Triton Ascend project. You can also refer to the [CODEOWNERS](https://github.com/triton-lang/triton-ascend/blob/main/.github/CODEOWNERS) file for concrete file-level ownership and reviewers.
 
 ## Active Maintainers
+
 > Sorted alphabetically by GitHub handle
 
 | Name | ID | Join Date |
@@ -26,7 +28,8 @@ This document lists the current maintainers of the Triton-Ascend project. You ca
 | Wei Zhan | zhanwei33 | 2026-09-17 |
 
 ## Emeritus Maintainers
-Maintainers who have contributed to Triton-Ascend significantly in the past (thank you!) but no longer active:
+
+Maintainers who have contributed to Triton Ascend significantly in the past (thank you!) but no longer active:
 
 | Name | ID | Join Date |
 |---|---|---|

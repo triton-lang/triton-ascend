@@ -249,7 +249,7 @@ module {
 
 TTAdapter IR是Triton Ascend编译流程中将TTIR转换为适配昇腾NPU架构的中间表示，采用标准MLIR dialect（如 `memref`、`linalg`、`scf` 等），并引入NPU特定的约束和优化策略。在 `kernel.ttadapter.mlir` 中：
 
-- 函数签名已从 Triton 指针类型转换为 `memref<?xi8>` 或带属性的 `memref<?xf32>`，其中 `tt.divisibility = 16` 表示内存对齐要求，`tt.tensor_kind` 区分输入（0）与输出（1）。此外，签名中新增了 `SyncBlockLockArgIdx = 0` 和 `WorkspaceArgIdx = 1` 两个 `memref<?xi8>` 参数（分别对应同步锁和工作区），以及 `%arg6`~`%arg11` 六个 i32 参数，这些由 Triton-Ascend 后端自动注入。
+- 函数签名已从Triton指针类型转换为 `memref<?xi8>` 或带属性的 `memref<?xf32>`，其中 `tt.divisibility = 16` 表示内存对齐要求，`tt.tensor_kind` 区分输入（0）与输出（1）。此外，签名中新增了 `SyncBlockLockArgIdx = 0` 和 `WorkspaceArgIdx = 1` 两个 `memref<?xi8>` 参数（分别对应同步锁和工作区），以及 `%arg6`~`%arg11` 六个i32参数，这些由Triton Ascend后端自动注入。
 - 全局偏移通过 `memref.reinterpret_cast` 重构为固定大小（1024）的局部视图，便于后续向量化处理。
 - 引入边界检查逻辑：计算有效元素数量 `%6`，并通过 `scf.if` 控制是否对尾部填充零（`linalg.fill`），确保SIMD宽度对齐且不越界。
 - 使用 `memref.alloc` 分配本地暂存buffer，通过 `memref.copy` 将全局内存数据安全拷贝至本地，再经 `bufferization.to_tensor` 转为tensor供算子使用。

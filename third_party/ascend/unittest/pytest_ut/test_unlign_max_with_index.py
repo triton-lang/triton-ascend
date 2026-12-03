@@ -98,7 +98,9 @@ def test_max_with_index_dim0(param_list):
     assert (ncore * xblock * shape[-1] == numel)
 
     b = test_common.generate_tensor(shape, dtype).npu()
-    idx = torch.zeros((shape), device='npu', dtype=torch.int32)
+    # 索引载荷取 dim 0 的位置，保证与归约位置一致。
+    idx = torch.arange(shape[0], dtype=torch.int32).view(-1, 1)\
+        .expand(shape).contiguous().npu()
     c, d = torch.max(b, dim=0)
 
     print(f"std_ret = {c[0:4]}")

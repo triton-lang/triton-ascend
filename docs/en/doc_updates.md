@@ -10,12 +10,6 @@ Release plans, maintenance policies, and version compatibility information are o
 | --- | --- | --- | --- |
 | 1 | Added | Added the Proton user guide for profiling and linked it from the documentation site navigation. | [Proton User Guide](./debug_guide/proton_guide.md) |
 
-## December 2026
-
-| No. | Category | Description | Related Document |
-| --- | --- | --- | --- |
-| 1 | Added | Added a TLA (Triton Language for Ascend) programming guide with a complete vector addition example and a 41-API reference covering parameters, hardware constraints, and usage examples. | [Programming guide](./programming_guide/tla.md), [TLA API](./python-api/tla) |
-
 ## October 2026
 
 | No. | Category | Description | Related Document |

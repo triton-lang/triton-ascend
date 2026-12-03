@@ -64,6 +64,7 @@ def example():
     block = tla.program_id(0)
 ```
 
+(tla-sub-block-id)=
 ## tla.sub_block_id
 
 签名：`tla.sub_block_id()`

@@ -153,6 +153,55 @@ def test_small_and_large_grids_keep_separate_cached_executables(host, grids):
     assert len([e for e in host.events if isinstance(e, tuple) and e[0] == "compile"]) == expected_compiles
 
 
+@pytest.mark.parametrize("grid", [(28, ), (56, ), (2, 7, 4), [28], [2, 7, 4]])
+@pytest.mark.parametrize("explicit_auto", [False, True])
+def test_warm_static_small_grid_skips_auto_preparation(host, monkeypatch, grid, explicit_auto):
+    options = dict(block_batching_factor="auto") if explicit_auto else {}
+    baseline = host.run(grid, **options)
+    host.events.clear()
+    forbidden = Mock(side_effect=AssertionError("warm small grid entered automatic preparation"))
+    monkeypatch.setattr(host.batching, "_prepare_launch", forbidden)
+    monkeypatch.setattr(host.batching, "_capture_state", forbidden)
+    host.properties.side_effect = forbidden
+    assert host.run(grid, **options) is baseline
+    assert host.events == ["bind", ("launch", False, (*grid, *((1, ) * (3 - len(grid)))))]
+    assert host.run(grid, warmup=True, **options) is baseline
+    assert forbidden.call_count == 0
+
+
+def test_single_block_needs_no_device_snapshot(host, monkeypatch):
+    forbidden = Mock(side_effect=AssertionError("single block entered automatic preparation"))
+    monkeypatch.setattr(host.batching, "_prepare_launch", forbidden)
+    host.properties.side_effect = forbidden
+    first = host.run((1, ), block_batching_factor="auto")
+    assert host.run((1, 1, 1)) is first
+    assert first.function is False
+    assert forbidden.call_count == 0
+
+
+def test_warm_small_grid_keeps_dynamic_reuse_owner(host, monkeypatch):
+    host.run((28, ))
+    package = host.batching.__package__
+    monkeypatch.setattr(sys.modules[package + ".reuse.config"], "enabled", lambda: True)
+    handler = SimpleNamespace(run=Mock(return_value="reused"))
+    bridge = ModuleType(package + ".reuse.bridge")
+    bridge.get_handler = lambda: handler
+    monkeypatch.setitem(sys.modules, bridge.__name__, bridge)
+    assert host.run((28, )) == "reused"
+    handler.run.assert_called_once()
+
+
+@pytest.mark.parametrize("factor", [1, 2, 4, "auto"])
+def test_fast_path_preserves_explicit_factors_and_kernel_arguments(host, monkeypatch, factor):
+    host.run((28, ))
+    if factor == "auto":
+        host.fn.arg_names.append("block_batching_factor")
+    prepare = Mock(wraps=host.batching._prepare_launch)
+    monkeypatch.setattr(host.batching, "_prepare_launch", prepare)
+    host.run((28, ), block_batching_factor=factor)
+    prepare.assert_called_once()
+
+
 def test_auto_warm_launch_keeps_plain_capture_cache_ready(host, monkeypatch):
     automatic = host.run((256, ))
     host.events.clear()

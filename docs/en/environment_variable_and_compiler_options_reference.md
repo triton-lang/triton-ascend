@@ -43,7 +43,6 @@ Compilation mode restrictions are defined before the [compiler option table](#co
 | Compilation | `TRITON_F32_DEFAULT` | Sets the default F32 input precision for `tl.dot`; Ascend uses `ieee` or `hf32`, and maps compatibility input `tf32` to `hf32`. | Unset; backend uses `ieee` | Yes | Yes |
 | Compilation | `TRITON_ALLOW_NON_CONSTEXPR_GLOBALS` | Allows non-`constexpr` globals in the JIT frontend. | Off | Yes | Yes |
 | Compilation | `TRITON_ENABLE_LIBDEVICE` | Adds a libdevice link on the Atlas A2 products/Atlas A3 products compiler path. Any nonempty value, including `"0"`, enables it. | Unset | Yes | — |
-| Compilation | `TRITON_ENABLE_LIBDEVICE_SIMT` | Selects SIMT libdevice extern symbols on Ascend 950PR&950DT products. Any nonempty value, including `"0"`, enables it. | Unset | — | Yes |
 | Cache and autotuning | `TRITON_ASCEND_ENABLE_DYNAMIC_REUSE` | Controls automatic reuse of kernels across changes to eligible `constexpr` parameters: `0` disables reuse, `1` enables dynamic reuse, and `2` also enables tile reuse and background compilation. | `0` | Yes | Yes; tile reuse excludes `simt_only` |
 | Cache and autotuning | `TRITON_HOME` | Sets the base for cache, dump, and override directories. | User home | Yes | Yes |
 | Cache and autotuning | `TRITON_CACHE_DIR` | Sets the compilation cache directory. | `$TRITON_HOME/.triton/cache` | Yes | Yes |
@@ -408,4 +407,5 @@ Remove the following variables from launch scripts or the runtime environment; t
 | `TRITON_ASCEND_COMPILE_SPEED_OPT` | No replacement. |
 | `TRITON_BACKEND` | The variable no longer selects Ascend backend policy. |
 | `TRITON_DISABLE_FFTS` | The compilation target determines FFTS policy. |
+| `TRITON_ENABLE_LIBDEVICE_SIMT` | SIMT and SIMD libdevice implementations are selected by the target architecture and `compile_mode`. |
 | `TRITON_REGISTER_TENSOR_MSPROF` | Environment variables no longer control tensor-shape registration with msprof. |

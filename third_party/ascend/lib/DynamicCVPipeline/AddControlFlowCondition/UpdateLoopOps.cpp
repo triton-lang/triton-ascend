@@ -200,13 +200,75 @@ createMainLoopOpAndMigrateBody(Operation *oldLoopOp,
   return nullptr;
 }
 
+// The order of the ssbuffer.if ops of the main loop, the order the condition
+// pass walks them in. The index of an op is its position in that order.
+static void collectIfOpOrder(Operation *loopOp,
+                             llvm::DenseMap<Operation *, unsigned> &ifOpIndex) {
+  Block *body = MainLoop(loopOp).getBody();
+  if (!body) {
+    return;
+  }
+  body->walk([&](Operation *op) {
+    if (op->hasAttr(CVPipeline::kIf)) {
+      unsigned index = ifOpIndex.size();
+      ifOpIndex[op] = index;
+    }
+    return WalkResult::advance();
+  });
+}
+
+// The initial value of the handshake counter of every tensor iter arg
+// relation, one value per consumer of the relation.
+//
+// A relation is a one slot handshake between a producer block and a consumer
+// block: the producer fills the slot, the counter goes up by one, the consumer
+// empties it, the counter goes down by one. Every consumer owns its counter,
+// the producer updates all of them.
+//
+// The value a counter starts with tells which of the two blocks runs first:
+//
+// - the producer runs before the consumer: the consumer empties the slot that
+//   the producer fills in the same round, the slot is empty when the round
+//   starts and the counter starts at zero.
+// - the consumer runs before the producer: the consumer empties the slot that
+//   the producer filled in the previous round, the slot is full when the
+//   round starts and the counter starts at one.
+//
+// The two blocks can be on either side of each other, so the value is decided
+// per consumer and not per relation.
+static void computeTensorIterArgInitValues(
+    Operation *loopOp, llvm::ArrayRef<TensorIterArgIfOpRelation> relations,
+    llvm::SmallVector<int64_t> &initValues) {
+  llvm::DenseMap<Operation *, unsigned> ifOpIndex;
+  collectIfOpOrder(loopOp, ifOpIndex);
+
+  for (const TensorIterArgIfOpRelation &relation : relations) {
+    scf::IfOp producer = relation.producer;
+    auto producerIt = ifOpIndex.find(producer.getOperation());
+
+    for (scf::IfOp consumer : relation.consumers) {
+      auto consumerIt = ifOpIndex.find(consumer.getOperation());
+      if (producerIt == ifOpIndex.end() || consumerIt == ifOpIndex.end()) {
+        // The position is unknown, keep the value the handshake has always
+        // started with.
+        initValues.push_back(1);
+        continue;
+      }
+
+      bool producerFirst = producerIt->second < consumerIt->second;
+      initValues.push_back(producerFirst ? 0 : 1);
+    }
+  }
+}
+
 // Computes extra-arg counts (block counters / inner dep conds / tensor
 // iter_args) for `oldLoopOp`. Returns depsVecCopy so the caller can move it
 // into info later.
 static void computeMainLoopExtraArgs(
     Operation *oldLoopOp, ControlFlowConditionInfo *info, int &numBlockCounters,
     int &numInnerDepConds, int &numTensorIterArgs,
-    llvm::SmallVector<TensorIterArgIfOpRelation> &depsVecCopy) {
+    llvm::SmallVector<TensorIterArgIfOpRelation> &depsVecCopy,
+    llvm::SmallVector<int64_t> &tensorIterArgInitValues) {
   numBlockCounters = info->blockCounterNums.lookup(oldLoopOp);
   numInnerDepConds = info->intraCoreDependentMap.count(oldLoopOp)
                          ? (int)info->intraCoreDependentMap[oldLoopOp].size()
@@ -219,6 +281,8 @@ static void computeMainLoopExtraArgs(
     for (auto &entry : depsVecCopy) {
       numTensorIterArgs += entry.consumers.size();
     }
+    computeTensorIterArgInitValues(oldLoopOp, depsVecCopy,
+                                   tensorIterArgInitValues);
   }
 }
 
@@ -233,11 +297,15 @@ static unsigned getMainLoopBaseIdx(Operation *oldLoopOp, bool isWhile) {
 // - block counters: forOp reuses lowerBound; whileOp creates a fresh i32(0)
 //   per counter (distinct SSA values)
 // - inner dep conds: i32(0)
-// - tensor iter_args: i32(1)
-static void buildMainLoopExtraInitArgs(
-    OpBuilder &builder, Location loc, Value forOpLowerBound, bool isWhile,
-    int numBlockCounters, int numInnerDepConds, int numTensorIterArgs,
-    llvm::SmallVector<Value> &extraInitArgs) {
+// - tensor iter_args: the initial value of the handshake counter of the
+//   consumer, i32(0) when the producer runs before it, i32(1) when it runs
+//   before the producer
+static void
+buildMainLoopExtraInitArgs(OpBuilder &builder, Location loc,
+                           Value forOpLowerBound, bool isWhile,
+                           int numBlockCounters, int numInnerDepConds,
+                           llvm::ArrayRef<int64_t> tensorIterArgInitValues,
+                           llvm::SmallVector<Value> &extraInitArgs) {
   for (int i = 0; i < numBlockCounters; ++i) {
     if (isWhile) {
       extraInitArgs.push_back(builder.create<arith::ConstantOp>(
@@ -250,9 +318,9 @@ static void buildMainLoopExtraInitArgs(
     extraInitArgs.push_back(builder.create<arith::ConstantOp>(
         loc, builder.getI32Type(), builder.getI32IntegerAttr(0)));
   }
-  for (int i = 0; i < numTensorIterArgs; ++i) {
+  for (int64_t initValue : tensorIterArgInitValues) {
     extraInitArgs.push_back(builder.create<arith::ConstantOp>(
-        loc, builder.getI32Type(), builder.getI32IntegerAttr(1)));
+        loc, builder.getI32Type(), builder.getI32IntegerAttr(initValue)));
   }
 }
 
@@ -331,8 +399,10 @@ extendMainLoopOpWithExtraArgs(Operation *oldLoopOp,
                               ControlFlowConditionInfo *info) {
   int numBlockCounters, numInnerDepConds, numTensorIterArgs;
   llvm::SmallVector<TensorIterArgIfOpRelation> depsVecCopy;
+  llvm::SmallVector<int64_t> tensorIterArgInitValues;
   computeMainLoopExtraArgs(oldLoopOp, info, numBlockCounters, numInnerDepConds,
-                           numTensorIterArgs, depsVecCopy);
+                           numTensorIterArgs, depsVecCopy,
+                           tensorIterArgInitValues);
 
   int totalExtraArgs = numBlockCounters + numInnerDepConds + numTensorIterArgs;
   if (totalExtraArgs == 0) {
@@ -358,7 +428,7 @@ extendMainLoopOpWithExtraArgs(Operation *oldLoopOp,
   llvm::SmallVector<Value> extraInitArgs;
   buildMainLoopExtraInitArgs(builder, oldLoopOp->getLoc(), forOpLowerBound,
                              isWhile, numBlockCounters, numInnerDepConds,
-                             numTensorIterArgs, extraInitArgs);
+                             tensorIterArgInitValues, extraInitArgs);
 
   Operation *newOp = createMainLoopOpAndMigrateBody(oldLoopOp, extraInitArgs);
   if (!newOp) {

@@ -2,6 +2,8 @@
 
 TLA（Triton Language for Ascend）是 Triton Ascend 面向昇腾 NPU 的硬件亲和编程接口。内核开发者可以显式选择 Vector 或 Cube 执行域、分配片上缓冲区、安排数据搬运，并指定两个核之间的数据依赖。它适用于需要控制片上布局、SIMD 寄存器运算或 Vector/Cube 数据交接的算子。本指南中的硬件约束以 Ascend 950（RegBase）为例。
 
+本指南以本次发布的 41 个接口为范围。完整清单见 {doc}`../python-api/tla`。
+
 ```python
 import triton.language as tl
 from triton.language.extra import tla
@@ -16,7 +18,7 @@ from triton.language.extra import tla
 | `tla.buffer` | 带 dtype、地址空间、形状、元素步长和偏移的内存视图。`tla.view` 包装 GM 指针，`tla.alloc` 分配 UB、L1 或 L0C 缓冲区。`subview` 和 `reshape` 产生共享存储的视图。 |
 | `tla.vector` | 带 dtype 和 lane 数的一维 SIMD 寄存器值。`vlds` 从 UB 地址加载，`vsts` 将结果写回 UB。单个常规寄存器为 2048 位，因此可容纳 64 个 float32 元素。 |
 | `with tla.scope.vector():` | 标记 Vector 核（AIV）区域，承载 GM↔UB 搬运、标量控制流及嵌套的 SIMD 区域。 |
-| `with tla.scope.simd():` | 标记 AIV 的 SIMD 向量函数（VF）。通过 `buf[i, ...]` 提供 UB 地址，或将寄存器值传给 `tla.simd.*`。 |
+| `with tla.scope.simd():` | 标记 AIV 的 SIMD 向量函数（VF）。通过 `buf[i, ...]` 为 `vlds` 和 `vsts` 提供 UB 地址，寄存器值可用于 `vadd` 等运算。 |
 | `with tla.scope.cube():` | 标记 Cube 核（AIC）区域，承载 GM→L1 搬运、矩阵乘加及 Fixpipe 写出。 |
 
 ## 数据流与同步

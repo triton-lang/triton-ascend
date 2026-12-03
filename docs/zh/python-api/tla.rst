@@ -7,7 +7,7 @@ tla
 初次使用请阅读 :doc:`../programming_guide/tla`，其中介绍了执行域、内存层次、
 数据流和完整的向量加法示例。
 
-硬件约束参考 `TLA 接口规格 <https://github.com/patchliu/tla-spec/tree/842a14b79462253dc5eea0af8b55176c60787960/spec>`_，签名和调用方式按发布分支核对。
+接口范围和硬件约束以 `TLA 接口规格 <https://github.com/patchliu/tla-spec/tree/842a14b79462253dc5eea0af8b55176c60787960/spec>`_ 为参考。各章节会注明本版本与规格不同的调用方式和行为，以及尚待验证的硬件组合。
 
 .. toctree::
    :maxdepth: 2

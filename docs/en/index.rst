@@ -84,6 +84,7 @@ Triton Ascend
    Contributing Guide <community/CONTRIBUTING>
    Code of Conduct <community/CODE_OF_CONDUCT>
    Governance <community/GOVERNANCE>
+   Issue Workflow Guidelines <community/issue-workflow-guidelines>
    Community Technical Meeting <community/community_technical_meeting>
    Maintainers <community/MAINTAINERS>
    Contributors <community/CONTRIBUTOR>

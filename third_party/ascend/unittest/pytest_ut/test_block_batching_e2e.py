@@ -317,6 +317,7 @@ class TestVV:
         from triton.runtime.autotuner import autotune as generic_autotune
 
         seen = []
+        handles = []
 
         def bench(fn, quantiles):
             fn()
@@ -345,22 +346,30 @@ class TestVV:
             warmed = tuned.warmup(x, out, x.numel(), grid=grid, **options)
             for item in warmed:
                 if hasattr(item, 'result'):
-                    item.result()
+                    item = item.result()
+                handles.append(item)
             torch.npu.synchronize()
             assert (out == -123).all()
             kernel = tuned[grid](x, out, x.numel(), **options)
-            tuned[grid](x, out, x.numel(), **options)  # Best-config cache hit.
+            handles.append(kernel)
+            handles.append(tuned[grid](x, out, x.numel(), **options))  # Best-config cache hit.
             tuned.compile_parallel = False
             tuned.cache.clear()
-            tuned[grid](x, out, x.numel(), **options)  # Sequential candidate path.
+            handles.append(tuned[grid](x, out, x.numel(), **options))  # Sequential candidate path.
         torch.npu.synchronize()
-        assert seen and set(seen) == {1 if explicit is None else explicit}
         torch.testing.assert_close(out, x * 2 + 1, rtol=0, atol=0)
         if explicit is None:
-            assert not hasattr(kernel, 'block_auto_selection') and not hasattr(kernel, 'candidate')
+            # Explicit F1 can reach ordinary JIT without automatic preparation.
+            assert set(seen) <= {1}
+            assert handles
+            for handle in handles:
+                assert handle.metadata.block_batching_factor == 1
+                assert not hasattr(handle, 'block_auto_selection') and not hasattr(handle, 'candidate')
         elif explicit == 'auto':
+            assert seen and set(seen) == {'auto'}
             assert hasattr(kernel, 'block_auto_selection')
         else:
+            assert seen and set(seen) == {explicit}
             assert_applied(kernel, explicit)
 
     @pytest.mark.parametrize('block_pointer', [False, True])

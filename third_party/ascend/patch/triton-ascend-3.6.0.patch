@@ -1832,9 +1832,18 @@ index cd871cb2e..82eb6960d 100644
                  if triton.knobs.compilation.front_end_debugging:
                      raise
 diff --git a/python/triton/runtime/jit.py b/python/triton/runtime/jit.py
-index 0f506818f..9961a4eb2 100644
+index 0f50681..133ec12 100644
 --- a/python/triton/runtime/jit.py
 +++ b/python/triton/runtime/jit.py
+@@ -9,7 +9,7 @@ import re
+ import textwrap
+ from collections import defaultdict
+ from dataclasses import dataclass
+-from functools import cached_property
++from functools import cached_property, partial
+ from typing import Callable, Generic, Iterable, Optional, TypeVar, overload, Dict, Any, Tuple
+ 
+ from triton.backends import BaseBackend
 @@ -398,33 +398,49 @@ def create_function_from_signature(sig, kparams, backend):
      assert len(sig.parameters) == len(kparams)
      # Create the function argument list and the dict entries for the return statement
@@ -1891,17 +1900,32 @@ index 0f506818f..9961a4eb2 100644
      specialization = [{','.join(specialization)}]
      return params, specialization, options
  """
-@@ -704,20 +720,39 @@ class JITFunction(JITCallable, KernelInterface[T]):
+@@ -666,7 +682,17 @@ class JITFunction(JITCallable, KernelInterface[T]):
+         self.compile = compile
+         self.ASTSource = ASTSource
+         binder = create_function_from_signature(self.signature, self.params, backend)
+-        return {}, {}, target, backend, binder
++        kernel_cache, key_cache = {}, {}
++        get_handler = getattr(backend, "get_jit_reuse_handler", None)
++        handler = get_handler() if get_handler is not None else None
++        backend.jit_run = self._run_jit_tail
++        if handler is not None:
++            create_cache = getattr(handler, "create_key_cache", dict)
++            key_cache = create_cache()
++            bind = getattr(handler, "bind", None)
++            backend.jit_run = (bind(self, backend, self._run_jit_tail, key_cache) if bind is not None else
++                               partial(handler.run, self, backend=backend, jit_tail=self._run_jit_tail))
++        return kernel_cache, key_cache, target, backend, binder
+ 
+     def _pack_args(self, backend, kwargs, bound_args, specialization, options):
+         # options
+@@ -704,20 +730,35 @@ class JITFunction(JITCallable, KernelInterface[T]):
          for hook in self.pre_run_hooks:
              hook(*args, **kwargs)
  
 -        kernel_cache, kernel_key_cache, target, backend, binder = self.device_caches[device]
 +        _, _, _, backend, _ = self.device_caches[device]
-+        get_handler = getattr(backend, "get_jit_reuse_handler", None)
-+        handler = get_handler() if get_handler is not None else None
-+        if handler is not None:
-+            return handler.run(self, args, kwargs, grid, warmup, device, stream, backend, self._run_jit_tail)
-+        return self._run_jit_tail(args, kwargs, grid, warmup, device, stream)
++        return getattr(backend, "jit_run", self._run_jit_tail)(args, kwargs, grid, warmup, device, stream)
 +
 +    def _run_jit_tail(self, args, kwargs, grid, warmup, device, stream, *, owner=None, prepared=None,
 +                      bound=None, specialization=None, raw_options=None, memory_key=None,
@@ -1937,7 +1961,7 @@ index 0f506818f..9961a4eb2 100644
              if kernel is None:
                  return None
  
-@@ -731,7 +766,9 @@ class JITFunction(JITCallable, KernelInterface[T]):
+@@ -731,7 +772,9 @@ class JITFunction(JITCallable, KernelInterface[T]):
          if not warmup:
              # canonicalize grid
              assert grid is not None
@@ -1948,7 +1972,7 @@ index 0f506818f..9961a4eb2 100644
                  grid = grid(bound_args)
              grid_size = len(grid)
              grid_0 = grid[0]
-@@ -739,6 +776,14 @@ class JITFunction(JITCallable, KernelInterface[T]):
+@@ -739,6 +782,14 @@ class JITFunction(JITCallable, KernelInterface[T]):
              grid_2 = grid[2] if grid_size > 2 else 1
              if hasattr(kernel, "result"):
                  kernel = kernel.result()

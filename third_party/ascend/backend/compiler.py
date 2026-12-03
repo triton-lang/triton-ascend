@@ -594,7 +594,11 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=True):
         ascend.passes.ttir.add_triton_to_structure(pm, False, False, compile_on_910_95, force_explicit_load_transpose)
         ascend.passes.ttir.add_discrete_mask_access_conversion(pm, compile_on_910_95, compile_mode)
         ascend.passes.ttir.add_triton_to_annotation(pm)
-        ascend.passes.ttir.add_triton_to_unstructure(pm, compile_on_910_95, compile_mode)
+        # Purely discrete gather masks are faster on the SIMT template path
+        # unless bishengir metaop optimization is on (--enable-optimized-metaop).
+        keep_pure_discrete_gather_on_simt = not is_cann_version_at_least(9, 2, 0)
+        ascend.passes.ttir.add_triton_to_unstructure(pm, compile_on_910_95, compile_mode,
+                                                     keep_pure_discrete_gather_on_simt)
         ascend.passes.ttir.add_triton_to_hivm(pm)
         ascend.passes.ttir.add_triton_to_hfusion(pm, compile_on_910_95)
         ascend.passes.ttir.add_triton_to_llvm(pm)

@@ -9,6 +9,7 @@ Overview: This document introduces debugging methods and performance profiling t
 - [Precision Analysis](./precision.md) — Analyzing and resolving operator precision issues
 - [msDebug User Guide](./triton_msdebug_user_guide.md) — Debugging Triton kernels with msDebug
 - [do_bench_npu guide](./do_bench_npu_guide.md) — Methods for using do_bench_npu
+- [Warmup User Guide](./warmup_guide.md) — How to compile plain JIT and autotune kernels ahead of execution
 
 ```{toctree}
 :maxdepth: 3
@@ -20,4 +21,5 @@ precision.md
 triton_msdebug_user_guide.md
 ub_overflow.md
 do_bench_npu_guide.md
+warmup_guide.md
 ```

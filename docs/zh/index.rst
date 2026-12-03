@@ -80,10 +80,10 @@ Triton Ascend
    :titlesonly:
    :caption: 社区
 
-   贡献指南 <community/CONTRIBUTING_zh>
-   贡献者公约 <community/CODE_OF_CONDUCT_zh>
-   治理机制 <community/GOVERNANCE_zh>
+   贡献指南 <community/CONTRIBUTING>
+   贡献者公约 <community/CODE_OF_CONDUCT>
+   治理机制 <community/GOVERNANCE>
    技术例会 <community/community_technical_meeting>
    Maintainers <community/MAINTAINERS>
    Contributors <community/CONTRIBUTOR>
-   安全声明 <community/SECURITYNOTE_zh>
+   安全声明 <community/SECURITYNOTE>

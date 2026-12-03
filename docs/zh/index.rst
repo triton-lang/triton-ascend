@@ -89,4 +89,5 @@ Triton Ascend
    技术例会 <community/community_technical_meeting>
    Maintainers <community/MAINTAINERS>
    Contributors <community/CONTRIBUTOR>
+   Issue 工作流指南 <community/issue-workflow-guidelines>
    安全声明 <community/SECURITYNOTE>

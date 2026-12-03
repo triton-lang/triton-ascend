@@ -90,4 +90,5 @@ Triton Ascend
    Community Technical Meeting <community/community_technical_meeting>
    Maintainers <community/MAINTAINERS>
    Contributors <community/CONTRIBUTOR>
+   Issue Workflow Guidelines <community/issue-workflow-guidelines>
    Security Note <community/SECURITYNOTE>

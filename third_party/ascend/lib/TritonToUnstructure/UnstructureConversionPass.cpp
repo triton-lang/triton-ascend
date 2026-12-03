@@ -1079,10 +1079,9 @@ LogicalResult UnstructuredMemAccessConverter<MemAccOpTy>::matchAndRewrite(
   if constexpr (std::is_same_v<MemAccOpTy, triton::LoadOp>) {
     // Keep the source-row bounds on the block load so invalid rows read
     // nothing.
-    const bool useSimdGather = simdDiscreteMask;
     const bool canLoadBlock =
         !forceScalarizeMode && !fromTensorArgument && !info.block;
-    if (useSimdGather && canLoadBlock &&
+    if (simdDiscreteMask && canLoadBlock &&
         hasGatherBlockLayout(ptrType, info, structuredAxes))
       keepGatherMask = canKeepGatherMask(op, ptrOffset, rank - 2);
     if (!keepGatherMask &&

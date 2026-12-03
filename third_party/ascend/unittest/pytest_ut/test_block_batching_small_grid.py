@@ -379,10 +379,15 @@ def test_cached_grid_preserves_changed_options_and_list_mutation(host):
 
 
 @pytest.mark.parametrize("bind_handler", [False, True])
-def test_packaged_jit_prepares_backend_runner_once(host, bind_handler):
+def test_packaged_jit_prepares_backend_runner_once(host, monkeypatch, bind_handler):
     fn, namespace, backend = host.fn, host.namespace, host.backend
     handler = host.batching.get_launch_handler()
-    if not bind_handler:
+    if bind_handler:
+        create_cache = Mock(wraps=handler.create_key_cache)
+        bind_runner = Mock(wraps=handler.bind)
+        monkeypatch.setattr(handler, "create_key_cache", create_cache)
+        monkeypatch.setattr(handler, "bind", bind_runner)
+    else:
         handler = SimpleNamespace(run=handler.run)
     backend.get_jit_reuse_handler = Mock(return_value=handler)
     namespace["driver"] = SimpleNamespace(active=SimpleNamespace(
@@ -397,8 +402,19 @@ def test_packaged_jit_prepares_backend_runner_once(host, bind_handler):
     fn.device_caches[0] = namespace["create_binder"](fn)
     assert callable(backend.jit_run)
     for _ in range(3):
+        prepared_run = backend.jit_run
+        launch = Mock(wraps=prepared_run)
+        backend.jit_run = launch
         namespace["run"](fn, host.tensor, 4096, grid=(28, ), warmup=False)
+        launch.assert_called_once()
+        if backend.jit_run is launch:
+            backend.jit_run = prepared_run
     backend.get_jit_reuse_handler.assert_called_once()
+    if bind_handler:
+        create_cache.assert_called_once_with()
+        bind_runner.assert_called_once_with(fn, backend, fn._run_jit_tail, fn.device_caches[0][1])
+        assert isinstance(fn.device_caches[0][1], host.batching._BatchLaunchCache)
+        assert callable(fn.device_caches[0][1].reset_launch)
     assert host.events.count("bind") == 3
     assert len([event for event in host.events if isinstance(event, tuple) and event[0] == "launch"]) == 3
 

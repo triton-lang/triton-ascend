@@ -2,7 +2,7 @@
 
 ## 简介
 
-**AOT（Ahead-of-Time，提前编译）** 把Triton kernel的编译从“首次调用时”提前到“构建期”：在构建环境中，`compile.py`按固化的特化参数（constexpr参数、dtype与对齐hint）把`@triton.jit`装饰的kernel编译成自包含C启动器的设备二进制（npubin）；`link.py`把同一kernel的多个特化版本链接成单一入口的分发器；生成的C代码与用户程序一起用gcc构建后，即可在运行环境由纯C/C++进程加载启动，执行结果与JIT（Just-In-Time，即时编译）一致。
+**AOT（Ahead-of-Time，提前编译）** 把Triton kernel的编译从“首次调用时”提前到“构建期”：在构建环境中，`compile.py`按固化的特化参数（constexpr参数、dtype与对齐hint）把`@triton.jit`装饰的kernel编译成自包含C启动器的设备二进制（npubin）；`link.py`把同一kernel的多个特化版本链接成单一入口的分发器；生成的C代码与用户程序一起用gcc构建后，即可在运行环境由纯C/C++进程加载启动。AOT编译阶段复用了JIT的编译流水线，计算语义与JIT（Just-In-Time，即时编译）相同；计算结果与JIT方式在容差范围内一致。
 
 AOT适合以下场景：
 
@@ -25,6 +25,17 @@ AOT不用于运行期调优：特化参数在构建期固化，运行期不会�
 | `launcher_export.so` | 通用launcher运行时（启动策略随各kernel的C stub分发），同目录多个kernel共用，纯C进程经dlopen调用 |
 | `launcher_cann.h` | NPU共享实现头（二进制注册与启动封装），编译C程序时需要 |
 | `kernel.h / kernel.c` | link.py生成的单入口分发器 |
+
+### CANN版本与AOT启动接口
+
+AOT生成的C stub在构建期根据CANN版本选择二进制注册与kernel启动接口，构建环境与运行环境应使用相同的CANN版本：
+
+| CANN版本 | 二进制注册接口 | kernel启动接口 |
+|---|---|---|
+| < 9.1.0 | `rtDevBinaryRegister` + `rtFunctionRegister` | `rtKernelLaunch` / `rtKernelLaunchWithFlagV2` |
+| >= 9.1.0 | `aclrtBinaryLoadFromData` + `aclrtBinaryGetFunction` | `aclrtLaunchKernelWithHostArgs` |
+
+接口选择由 `triton.tools.compile` 生成stub时确定：CANN >= 9.1.0 时 `use_acl_load` 为1，使用 `aclrt*` 接口；否则（包括无法从CANN安装信息中解析出版本的情况）使用 `rt*` 接口。AOT对CANN版本要求和JIT一致；如果构建环境与运行环境的CANN版本不一致，请使用运行环境对应的CANN重新生成stub。
 
 ## 使用步骤
 
@@ -417,6 +428,14 @@ relu_fp32_default(stream, dX, dY, n);
 - 所有kernel共用同一份`launcher_export.so`，部署时与库/可执行文件放在同一目录即可。
 
 ## 约束
+
+### 不支持的场景
+
+- **需要global scratch的kernel**：`compile.py`检测到`global_scratch_size > 0`时会直接报错（`AOT compiling kernels with global scratch requirements is not yet implemented`）。这类kernel需要在运行期额外分配设备工作区，请改用JIT，或改写kernel以避免global scratch。
+- **需要profile scratch的kernel**：带Proton等性能采集插桩、`profile_scratch_size > 0`的kernel会被`compile.py`拒绝（`AOT compiling kernels with profile scratch requirements is not yet implemented`）。
+- **autotune动态选优**：`@triton.autotune`/`max_autotune`在运行期benchmark并选择配置，AOT要求构建期固定一组特化参数。请在构建期确定配置后直接编译`@triton.jit` kernel；运行期的多特化分发由`link.py`生成的分发器按signature hint匹配，不包含autotune的搜索与选优。
+
+### 其他约束
 
 - 多kernel需分别链接：link.py的模型是“单kernel多特化”，同一文件里的多个不同kernel应逐个单独link（`-o dispatch_<name>`），再把各自的`dispatch_*.c`一起编入同一个程序（可执行文件或共享库）；
 - 并行执行多个编译进程时，Torch的privateuse1后端自动加载可能静默失败，建议编译进程先显式`import torch_npu`；

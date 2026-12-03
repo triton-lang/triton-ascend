@@ -1,4 +1,4 @@
-# Triton-Ascend Security Note
+# Triton Ascend Security Note
 
 ## System Security Hardening
 
@@ -40,11 +40,11 @@ To ensure security and minimize permissions, you are advised not to use administ
 
 ## Build Security Statement
 
-Triton-Ascend can be installed through source code compilation. During the compilation process, dependent third-party libraries are downloaded and the shell build script is executed. This results in the generation of temporary program files and compilation directories. You can control permissions on files in the source code directory as required to prevent security risks.
+Triton Ascend can be installed through source code compilation. During the compilation process, dependent third-party libraries are downloaded and the shell build script is executed. This results in the generation of temporary program files and compilation directories. You can control permissions on files in the source code directory as required to prevent security risks.
 
 ## Public IP Address Statement
 
-Public IP addresses are used in the configuration files and scripts of Triton-Ascend. For details, see the "Public IP Addresses" section.
+Public IP addresses are used in the configuration files and scripts of Triton Ascend. For details, see the "Public IP Addresses" section.
 
 ### Public IP addresses
 
@@ -66,7 +66,7 @@ Public IP addresses are used in the configuration files and scripts of Triton-As
 | Introduced by open source | <https://github.com/pytorch/pytorch> | docker/Dockerfile & docker/3.2.1-*/Dockerfile | <https://download.pytorch.org/whl/cpu> | PyTorch CPU wheel index. |
 | Self-developed | N/A | docker/Dockerfile | <https://swr.cn-southwest-2.myhuaweicloud.com> | Default CANN base image (CANN_BASE_IMAGE) pulled from Huawei Cloud SWR. |
 | Self-developed | N/A | third_party/ascend/build/setup_patch.py | <https://gitcode.com/Ascend/Triton-distributed-ascend.git> | Triton-distributed submodule repository. |
-| Self-developed | N/A | third_party/ascend/build/setup_patch.py | <https://github.com/triton-lang/triton-ascend/> | Triton-Ascend project URL injected into package metadata. |
+| Self-developed | N/A | third_party/ascend/build/setup_patch.py | <https://github.com/triton-lang/triton-ascend/> | Triton Ascend project URL injected into package metadata. |
 | Self-developed | N/A | third_party/ascend/build/setup_patch.py & third_party/ascend/Triton-distributed-ascend/python/setup.py | `https://triton-ascend-artifacts.obs.myhuaweicloud.com/llvm-builds/{name}.tar.gz` | Download address of the prepared LLVM tool. |
 | Introduced by open source | <https://llvm.org/LICENSE.txt> | third_party/ascend/include/Dialect/TritonAscend/IR/ & third_party/ascend/lib/Dialect/TritonAscend/IR/ | <https://llvm.org/LICENSE.txt> | Apache License notice in source files. |
 | Introduced by open source | <https://netlib.org/cephes/> | third_party/ascend/language/cann/libdevice.py | <https://netlib.org/cephes/> | Function source statement. |

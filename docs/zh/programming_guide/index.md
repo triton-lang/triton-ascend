@@ -19,7 +19,7 @@
 
 在一个Triton算子中，通常使用grid进行分核操作。对于GPU而言，其计算核心SM通常是几十到几百量级。但是对于昇腾NPU平台而言，其计算核心AI Core的数量在几十个的量级。\
 虽然运行时接口允许下发并发任务数最大为65535，但超过物理核数的部分是通过新一轮的下发来完成的。如果直接将GPU上的Triton算子拿到昇腾平台上运行，这些大量的任务会引入可观的核启动和核初始化时的额外开销，影响到算子性能表现。\
-因此，需要针对昇腾平台特性修改分核逻辑。最推荐的做法是**将分核的数量直接固定为硬件的物理核数**，在核内做更为细致的数据分块：
+因此，需要针对昇腾平台特性修改分核逻辑。最推荐的做法是**将分核的数量直接固定为硬件的物理核数**，在核内做更为细致的数据分块。对于逻辑核相互独立且通过IR安全分析的kernel，后端默认开启的AutoBlockify也可以把GPU式逻辑grid折叠到物理核上循环执行（受op黑名单、row coalescing等条件限制）；固定物理核数仍是更可控的持久化写法，未通过安全分析的kernel不会启用该折叠。
 
 - 对于纯Vector算子，分核数等于**Vector核数量**。
 - 对于CV融合算子，分核数等于**Cube核数量**（通常为Vector核数量的一半），算子执行时会按1:2的比例调用Vector核。
@@ -300,11 +300,11 @@ max_autotune是专为Ascend NPU设计的扩展装饰器（位于triton.backends.
 
     @max_autotune(
         configs=[
-            triton.Config({'BLOCK_SIZE': 128}),
-            triton.Config({'BLOCK_SIZE': 256}),
+            triton.Config({'BLOCK_SIZE': 128}, num_stages=2),
+            triton.Config({'BLOCK_SIZE': 256}, num_stages=2),
         ],
         key=['n_elements'],
-        kernel_type="vector",           # 算子类型，支持 cube/mix/vector
+        kernel_type="vector",           # 算子类型，支持 cube/mixcv/vector，默认 mixcv
         enable_ubuf_saving=[True, False] # 可选，默认已包含
     )
     @triton.jit
@@ -517,7 +517,7 @@ UB占用估算示例：65536个float32元素（4Byte）、双缓冲（2份）时
 
     - 块级数据处理：每个计算块负责一小段数据，保证并行性。
 
-    - 边界检查：使用mask或if (tid < N) 避免越界。
+    - 边界检查：使用 `mask` 保护 `tl.load`/`tl.store` 避免越界。
 
     - 块大小选择：合理设置block和grid。
 
@@ -669,6 +669,8 @@ def matmul_kernel(a_ptr, b_ptr, c_ptr, M, N, K,
 ### 三维及以上张量切分：以Batched GEMM为例
 
 处理三维张量（如 `[Batch, M, N]`）时，可以将 `Batch` 维度（B）直接映射到Triton的 `Grid` 维度上，或者将其与 `M/N` 维度展平后重新映射。
+
+> 这种写法按逻辑任务量设置grid，与“固定物理核数”的持久化写法并不冲突：对于逻辑核相互独立且通过IR安全分析的kernel，后端默认开启的AutoBlockify会把多个逻辑Block折叠到物理核上循环执行；如果kernel依赖严格的Block执行顺序，或未通过安全分析，应改用固定`grid=物理核数`并在核内用`for`循环处理多个tile的写法。
 
 #### 启动 `Grid` 时增加 `Batch` 维度
 

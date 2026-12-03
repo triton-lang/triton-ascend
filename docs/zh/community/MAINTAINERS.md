@@ -1,5 +1,5 @@
 # Maintainers
-本文档列出 Triton-Ascend 项目当前的 Maintainer。具体文件级归属与评审人也可参考 [CODEOWNERS](https://github.com/triton-lang/triton-ascend/blob/main/.github/CODEOWNERS)。
+本文档列出 Triton Ascend 项目当前的 Maintainer。具体文件级归属与评审人也可参考 [CODEOWNERS](https://github.com/triton-lang/triton-ascend/blob/main/.github/CODEOWNERS)。
 
 ## Active Maintainers
 > 按 GitHub handle 字母序排列
@@ -26,7 +26,7 @@
 | Wei Zhan | zhanwei33 | 2026-09-17 |
 
 ## Emeritus Maintainers
-曾对 Triton-Ascend 做出重要贡献、现已转为荣誉身份的 Maintainer（感谢！）：
+曾对 Triton Ascend 做出重要贡献、现已转为荣誉身份的 Maintainer（感谢！）：
 
 | Name | ID | Join Date |
 |---|---|---|

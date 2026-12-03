@@ -43,7 +43,6 @@ Compilation mode restrictions are defined before the [compiler option table](#co
 | Compilation | `TRITON_F32_DEFAULT` | Sets the default F32 input precision for `tl.dot`; Ascend uses `ieee` or `hf32`, and maps compatibility input `tf32` to `hf32`. | Unset; backend uses `ieee` | Yes | Yes |
 | Compilation | `TRITON_ALLOW_NON_CONSTEXPR_GLOBALS` | Allows non-`constexpr` globals in the JIT frontend. | Off | Yes | Yes |
 | Compilation | `TRITON_ENABLE_LIBDEVICE` | Adds a libdevice link on the Atlas A2 products/Atlas A3 products compiler path. Any nonempty value, including `"0"`, enables it. | Unset | Yes | — |
-| Compilation | `TRITON_ENABLE_LIBDEVICE_SIMT` | Selects SIMT libdevice extern symbols on Ascend 950PR&950DT products. Any nonempty value, including `"0"`, enables it. | Unset | — | Yes |
 | Cache and autotuning | `TRITON_ASCEND_ENABLE_DYNAMIC_REUSE` | Controls automatic reuse of kernels across changes to eligible `constexpr` parameters: `0` disables reuse, `1` enables dynamic reuse, and `2` also enables tile reuse and background compilation. | `0` | Yes | Yes; tile reuse excludes `simt_only` |
 | Cache and autotuning | `TRITON_HOME` | Sets the base for cache, dump, and override directories. | User home | Yes | Yes |
 | Cache and autotuning | `TRITON_CACHE_DIR` | Sets the compilation cache directory. | `$TRITON_HOME/.triton/cache` | Yes | Yes |
@@ -298,7 +297,7 @@ The table lists Ascend backend defaults and notes any different `triton.Config` 
 | Operator optimization | `enable_preload` | Controls NPU compiler preload optimization. | `None`; boolean | Yes | Normal path |
 | Operator optimization | `enable_flatten` | Controls the NPU compiler flatten pass. | `None`; boolean | Yes | Normal path |
 | Operator optimization | `enable_auto_vectorize_v2` | Controls NPU compiler AutoVectorizeV2. | `None`; boolean | Yes | Normal path |
-| Operator optimization | `vf_fusion_mode` | Selects the VF fusion strategy. | `None`, switch omitted; `"max-parallel"`, `"all-op"`, `"ub-aware-op"` | — | Normal path |
+| Operator optimization | `vf_fusion_mode` | Selects the VF fusion strategy. `"all-op"` is currently skipped by the pass (equivalent to disabling VF fusion); the effective strategies are `"max-parallel"` and `"ub-aware-op"`. | `None`, switch omitted; `"max-parallel"`, `"ub-aware-op"` | — | Normal path |
 | Operator optimization | `enable_vf_stack_limit` | Limits fusion based on vector function (VF) stack-usage estimates during BiShengIR compilation to reduce the risk of stack overflow. | `False`; boolean | — | Normal path |
 | Operator optimization | `hfusion_enable_multiple_consumer_fusion` | Controls multiple-consumer HFusion. | `None`; boolean | — | Normal path |
 | Operator optimization | `enable_hivm_batch_matmul` | Enables batch matmul in BiShengIR compilation. | `False`; boolean | — | Normal path |
@@ -368,6 +367,7 @@ Remove the following options from kernel launch arguments and `triton.Config`; t
 | `enable_drop_unit_dims` | Use `enable_flatten` instead when flattening is intended. |
 | `enable_linearize` | No replacement. |
 | `enable_simt_reorder_instruction` | Use `simt_optimization_mode`. |
+| `simt_reorder_instruction` | Folded into the first digit of `simt_optimization_mode`. |
 | `enable_vf_fusion` | This switch is no longer forwarded to the NPU compiler. |
 | `enable_mask_fallback_conversion` | The backend fixes mask fallback conversion to disabled. |
 | `enable_nd2nz_on_vector` | The backend fixes Vector ND2NZ conversion to disabled. |
@@ -376,7 +376,7 @@ Remove the following options from kernel launch arguments and `triton.Config`; t
 | `enable_ub_refine_opt` | The backend fixes UB refine optimization to disabled. |
 | `graph_optimize_emit_remarks` | Graph Optimization remarks are fixed to disabled by the backend. |
 | `graph_optimize_max_rewrites_per_function` | The maximum rewrites per function is fixed to 64 by the backend. |
-| `graph_optimize_rule_mask` | The old field is ignored. |
+| `graph_optimize_rule_mask` | The old field is ignored; use `rule_mask` to select Graph Optimization rules. |
 | `graph_optimize_ub_capacity_bytes` | The Graph Optimization UB budget is derived from the target product. |
 | `grid_num_tiles` | The backend injects this value automatically from a static grid. |
 | `has_auto_blockify_blacklist_op` | The compiler derives the safety marker by scanning TTIR. |

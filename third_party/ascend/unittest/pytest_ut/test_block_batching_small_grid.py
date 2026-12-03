@@ -77,9 +77,10 @@ def host(monkeypatch, jit_source):
         events.append("bind")
         return dict(x=x, n=n), [("*fp32", None), ("i32", None)], options
 
-    fn = SimpleNamespace(fn=lambda: None, arg_names=["x", "n"], cache_key="source", used_global_vals={},
-                         device_caches={d: [{}, {}, None, backend, bind]
-                                        for d in (0, 1)})
+    fn = SimpleNamespace(
+        fn=lambda: None, arg_names=["x", "n"], cache_key="source", used_global_vals={},
+        device_caches={d: [{}, batching.get_launch_handler().create_key_cache(), None, backend, bind]
+                       for d in (0, 1)})
     fn._pack_args = lambda backend, kwargs, bound, spec, options: (options, {}, {}, {})
 
     def compile_kernel(key, signature, device, constexprs, options, attrs, warmup):
@@ -105,8 +106,12 @@ def host(monkeypatch, jit_source):
     def run(grid, *, warmup=False, device=0, **options):
         if device not in launches:
             tail = lambda *a, **k: namespace["_run_jit_tail"](fn, *a, **k)
-            launches[device] = batching.get_launch_handler().bind(fn, backend, tail, fn.device_caches[device][1])
-        return launches[device]((tensor, 4096), options, grid, warmup, device, 42)
+            device_backend = SimpleNamespace(**vars(backend))
+            fn.device_caches[device][3] = device_backend
+            device_backend.jit_run = batching.get_launch_handler().bind(fn, device_backend, tail,
+                                                                        fn.device_caches[device][1])
+            launches[device] = device_backend
+        return launches[device].jit_run((tensor, 4096), options, grid, warmup, device, 42)
 
     return SimpleNamespace(run=run, events=events, state=state, fn=fn, batching=batching, backend=backend,
                            properties=properties, scope=scope, namespace=namespace, module=module, tensor=tensor)

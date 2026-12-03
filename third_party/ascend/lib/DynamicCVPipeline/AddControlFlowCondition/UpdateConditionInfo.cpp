@@ -428,18 +428,20 @@ lowerJoinEdgeProducerCredit(SmallVectorImpl<CrossCoreBlockEdge> &edges) {
       continue;
 
     // The join edge is the edge of the last block of the chain: its producer
-    // consumes the data of the other core itself.
+    // consumes the data of the other core itself. The producers of the join
+    // block are compared with the depth of the chain that ends in them, the
+    // depth of the join block itself is not part of the comparison.
     CrossCoreBlockEdge *joinEdge = nullptr;
-    int joinEdgeDepth = -1;
+    int joinEdgeProducerDepth = -1;
     bool ambiguous = false;
     for (CrossCoreBlockEdge *edge : incoming) {
       if (!consumers.contains(edge->producer))
         continue;
-      int depth = getChainDepth(edge->producer, edges, depths, onPath);
-      if (depth < joinEdgeDepth)
+      int producerDepth = getChainDepth(edge->producer, edges, depths, onPath);
+      if (producerDepth < joinEdgeProducerDepth)
         continue;
-      if (depth > joinEdgeDepth) {
-        joinEdgeDepth = depth;
+      if (producerDepth > joinEdgeProducerDepth) {
+        joinEdgeProducerDepth = producerDepth;
         joinEdge = edge;
         ambiguous = false;
       } else {
@@ -456,7 +458,7 @@ lowerJoinEdgeProducerCredit(SmallVectorImpl<CrossCoreBlockEdge> &edges) {
     if (ambiguous) {
       LDBG("The block " << getBlockIdOf(joinBlock)
                         << " has several producers of the depth "
-                        << joinEdgeDepth
+                        << joinEdgeProducerDepth
                         << ", no edge of it is a join edge.\n");
       continue;
     }

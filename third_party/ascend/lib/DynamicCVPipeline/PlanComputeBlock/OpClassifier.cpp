@@ -21,6 +21,7 @@
  */
 
 #include <queue>
+#include <utility>
 
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseSet.h"
@@ -1961,6 +1962,137 @@ int OpClassifierPass::handleCubeAndVector() {
 }
 
 // ============================================================================
+// Step 7.5: Repair fill guards after the CUBE_AND_VECTOR split
+// ============================================================================
+// The boundary-masked load zero-pad idiom lowers to
+//   %alloc = memref.alloc()
+//   scf.if %rare { linalg.fill 0.0, outs(%alloc) }   // zero-pad guard
+//   memref.copy %src, subview(%alloc)
+//   %t = bufferization.to_tensor %alloc
+// When %t feeds both a CUBE consumer (linalg.matmul) and a VECTOR consumer
+// (e.g. linalg.reduce), handleCubeAndVector splits the buffer chain into a
+// CUBE-side original and a VECTOR-side clone. The guard stays CUBE_ONLY: it
+// is result-less (never on a value def chain) and the fill is not the buffer's
+// last writer (the copy is), so VECTOR propagation never reaches it. Only the
+// CUBE-side buffer is zero-filled; the VECTOR clone keeps uninitialized
+// out-of-bounds data.
+//
+// The fix clones the guard for the VECTOR side: the cloned scf.if keeps its
+// fill, redirected to the VECTOR buffer clone and stamped VECTOR_ONLY; the
+// condition is shared (not cloned) and SeparateCVScope keeps one guard per
+// scope.
+int OpClassifierPass::repairSplitFillGuards() {
+  LLVM_DEBUG(DBGS() << "--- Step 7.5: repair fill guards after split --->\n");
+
+  // Collect candidates first: the emission loop below appends new ops to
+  // allOps, so it must not run while iterating over it.
+  llvm::SmallVector<std::pair<scf::IfOp, linalg::FillOp>> guards;
+  for (Operation *op : allOps) {
+    if (!op || !op->getBlock()) {
+      continue;
+    }
+    auto ifOp = dyn_cast<scf::IfOp>(op);
+    // Only result-less CUBE guards; real control flow keeps its classification.
+    if (!ifOp || !ifOp.getResults().empty() ||
+        opCoreTypes.lookup(ifOp) != OP_CUBE_ONLY ||
+        preClassifiedOps.contains(ifOp)) {
+      continue;
+    }
+    // Match the bug shape exactly: one fill and nothing else in the body.
+    llvm::SmallVector<Operation *> bodyOps;
+    for (Region &region : ifOp->getRegions()) {
+      for (Block &block : region) {
+        for (Operation &inner : block) {
+          if (!inner.hasTrait<OpTrait::IsTerminator>()) {
+            bodyOps.push_back(&inner);
+          }
+        }
+      }
+    }
+    if (bodyOps.size() != 1) {
+      continue;
+    }
+    auto fillOp = dyn_cast<linalg::FillOp>(bodyOps.front());
+    if (!fillOp) {
+      continue;
+    }
+    // Only the direct-memref form (the verified bug shape). A fill through a
+    // subview would need that view rebuilt on the VECTOR clone and is left to
+    // the old behaviour.
+    Value outs = fillOp.getDpsInits().front();
+    Operation *outsDef = outs.getDefiningOp();
+    Operation *rootDef = getViewSource(outs).getDefiningOp();
+    if (!outsDef || outsDef != rootDef || !CloneOpMap.count(rootDef)) {
+      continue;
+    }
+    guards.push_back({ifOp, fillOp});
+  }
+
+  // Track VECTOR-side buffers that already got a repair fill.
+  llvm::DenseSet<Operation *> repairedAllocs;
+  for (auto [ifOp, fillOp] : guards) {
+    Operation *rootDef =
+        getViewSource(fillOp.getDpsInits().front()).getDefiningOp();
+    Operation *partner = CloneOpMap.lookup(rootDef);
+    Operation *vectorAlloc = nullptr;
+    if (opCoreTypes.lookup(rootDef) == OP_VECTOR_ONLY) {
+      vectorAlloc = rootDef;
+    } else if (opCoreTypes.lookup(partner) == OP_VECTOR_ONLY) {
+      vectorAlloc = partner;
+    }
+    if (!vectorAlloc) {
+      continue;
+    }
+    // Only the constant form (the actual zero-pad idiom) is repaired.
+    // Reusing a non-constant scalar could break dominance (it may be defined
+    // inside the guard) or leak a CUBE-side value into the VECTOR pipe, so
+    // those are conservatively left to the old behaviour.
+    Value fillValue = fillOp.getDpsInputs().front();
+    auto constOp = fillValue.getDefiningOp<arith::ConstantOp>();
+    if (!constOp) {
+      continue;
+    }
+    // At most one repair fill per VECTOR-side buffer.
+    if (!repairedAllocs.insert(vectorAlloc).second) {
+      continue;
+    }
+
+    // Emit a VECTOR-side copy of the guard: clone the scf.if (regions and all)
+    // and redirect the cloned fill's output to the VECTOR-side buffer. The
+    // condition %rare is deliberately NOT mapped: both guards share it, and the
+    // scope-splitting pass forwards it (control-flow gating uses) into
+    // whichever scope holds the guard body.
+    OpBuilder builder(ifOp);
+    // The VECTOR side gets its own copy of the constant so no CUBE-side value
+    // leaks into the VECTOR pipe.
+    Operation *newConst = builder.clone(*constOp);
+    opCoreTypes[newConst] = OP_VECTOR_ONLY;
+    allOps.push_back(newConst);
+    IRMapping mapping;
+    mapping.map(constOp->getResult(0), newConst->getResult(0));
+    mapping.map(fillOp.getDpsInits().front(), vectorAlloc->getResult(0));
+    Operation *newIf = builder.clone(*ifOp.getOperation(), mapping);
+    // Find the cloned fill inside the cloned guard and stamp it VECTOR so the
+    // scope-splitting pass keeps this guard in the VECTOR scope.
+    // The guard was matched as exactly one fill, so walk over the clone to
+    // find it (a FillOp is never a terminator, so no terminator check needed).
+    linalg::FillOp newFill;
+    newIf->walk([&](linalg::FillOp candidate) { newFill = candidate; });
+    if (!newFill) {
+      // The guard was matched as exactly one fill, so the clone must contain
+      // one; bail out defensively rather than leaving an unstamped fill.
+      newIf->erase();
+      continue;
+    }
+    opCoreTypes[newFill.getOperation()] = OP_VECTOR_ONLY;
+    allOps.push_back(newFill.getOperation());
+    LLVM_DEBUG(DBGS() << "repair VECTOR-side guard: " << *newIf << "\n");
+  }
+
+  return 0;
+}
+
+// ============================================================================
 // Step 9: Stamp Core Type to IR
 // ============================================================================
 
@@ -2158,6 +2290,12 @@ void OpClassifierPass::runOnOperation() {
 
   // Step 7: Handle CUBE_AND_VECTOR operations
   if (handleCubeAndVector() != 0) {
+    CVPipeline::setFallbackAttr(module, CVPipeline::ERRCODE_FAILED);
+    return;
+  }
+
+  // Step 7.5: Repair single-fill zero-pad guards on the split VECTOR clones
+  if (repairSplitFillGuards() != 0) {
     CVPipeline::setFallbackAttr(module, CVPipeline::ERRCODE_FAILED);
     return;
   }

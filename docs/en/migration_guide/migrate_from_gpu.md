@@ -366,10 +366,10 @@ Improper data tiling can lead to excessive unaligned memory access or computatio
 
 ### Discrete Memory Access and Inefficient Scalar Mapping Observed by Line-by-Line Code Comparison
 
-Set the environment variable *TRITON_DEBUG* to **1**, save **~/.triton/cache/xxx.ttadapter**, and execute:
+Set the environment variable *TRITON_DEBUG* to **1**, take **kernel.ttadapter.mlir** from `~/.triton/dump/<hash>/` after compilation (the root directory can be set with **TRITON_DUMP_DIR**), and execute:
 
 ```diff
-bishengir-compile xxx.ttadapter --target=Ascend910B3 --enable-auto-multi-buffer=True --enable-hfusion-compile=true --enable-hivm-compile=true --enable-triton-kernel-compile=true --hivm-compile-args=bishengir-print-ir-after=hivm-inject-sync
+bishengir-compile kernel.ttadapter.mlir --target=Ascend910B3 --enable-auto-multi-buffer=True --enable-hfusion-compile=true --enable-hivm-compile=true --enable-triton-kernel-compile=true --hivm-compile-args=bishengir-print-ir-after=hivm-inject-sync
 ```
 
 Compare the Triton kernel's logic with the internal operations of the output intermediate representations (IRs) to identify any operations that are not mapped to instructions.

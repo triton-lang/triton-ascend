@@ -43,7 +43,7 @@ TRITON_DEBUG=1 python3 run_kernel.py
 | 编译 | `TRITON_F32_DEFAULT` | 设置 `tl.dot` 的默认F32输入精度；Ascend使用 `ieee`、`hf32`，兼容输入 `tf32` 会映射为 `hf32`。 | 未设置，使用后端的 `ieee` | 支持 | 支持 |
 | 编译 | `TRITON_ALLOW_NON_CONSTEXPR_GLOBALS` | 允许JIT前端引用非 `constexpr` 全局变量。 | 关闭 | 支持 | 支持 |
 | 编译 | `TRITON_ENABLE_LIBDEVICE` | 在Atlas A2 products/Atlas A3 products编译路径额外链接libdevice；非空字符串均视为开启，包括 `"0"`。 | 未设置 | 支持 | — |
-| 编译 | `TRITON_ENABLE_LIBDEVICE_SIMT` | 在Ascend 950PR&950DT products上为libdevice调用选择SIMT版本；非空字符串均视为开启，包括 `"0"`。 | 未设置 | — | 支持 |
+| 缓存与调优 | `TRITON_ASCEND_ENABLE_DYNAMIC_REUSE` | 控制kernel在部分 `constexpr` 参数变化时自动复用：`0` 关闭复用，`1` 启用动态复用，`2` 额外启用tile复用和后台编译。 | `0` | 支持 | 支持；tile复用不适用于 `simt_only` |
 | 缓存与调优 | `TRITON_HOME` | 设置Triton缓存、dump和override目录的根位置。 | 用户主目录 | 支持 | 支持 |
 | 缓存与调优 | `TRITON_CACHE_DIR` | 指定编译缓存目录。 | `$TRITON_HOME/.triton/cache` | 支持 | 支持 |
 | 缓存与调优 | `TRITON_CACHE_AUTOTUNING` | 缓存autotune的选择结果。 | 关闭 | 支持 | 支持 |
@@ -297,7 +297,7 @@ configs = [
 | 算子优化 | `enable_preload` | 控制NPU编译器的preload优化。 | `None`；布尔值 | 支持 | 常规路径 |
 | 算子优化 | `enable_flatten` | 控制NPU编译器的flatten pass。 | `None`；布尔值 | 支持 | 常规路径 |
 | 算子优化 | `enable_auto_vectorize_v2` | 控制NPU编译器的AutoVectorizeV2。 | `None`；布尔值 | 支持 | 常规路径 |
-| 算子优化 | `vf_fusion_mode` | 选择VF fusion策略。 | `None`，不传开关；`"max-parallel"`、`"all-op"`、`"ub-aware-op"` | — | 常规路径 |
+| 算子优化 | `vf_fusion_mode` | 选择VF fusion策略。当前`"all-op"`会被pass直接跳过（等价于关闭VF fusion），有效策略为`"max-parallel"`和`"ub-aware-op"`。 | `None`，不传开关；`"max-parallel"`、`"ub-aware-op"` | — | 常规路径 |
 | 算子优化 | `enable_vf_stack_limit` | 在BiShengIR编译中根据向量函数（VF）的栈占用估算限制融合，降低栈溢出风险。 | `False`；布尔值 | — | 常规路径 |
 | 算子优化 | `hfusion_enable_multiple_consumer_fusion` | 控制多个消费者的HFusion。 | `None`；布尔值 | — | 常规路径 |
 | 算子优化 | `enable_hivm_batch_matmul` | 为BiShengIR编译启用batch matmul。 | `False`；布尔值 | — | 常规路径 |
@@ -367,6 +367,7 @@ triton.Config({"multibuffer_mode": {"gm": 1, "l1": 2, "l0c": 1, "ub": 1}})
 | `enable_drop_unit_dims` | 如果目的是启用flatten，改用 `enable_flatten`。 |
 | `enable_linearize` | 无替代项。 |
 | `enable_simt_reorder_instruction` | 改用 `simt_optimization_mode`。 |
+| `simt_reorder_instruction` | 已并入 `simt_optimization_mode` 的首位。 |
 | `enable_vf_fusion` | 不再向NPU编译器透传。 |
 | `enable_mask_fallback_conversion` | 后端将mask fallback conversion固定为关闭。 |
 | `enable_nd2nz_on_vector` | 后端将Vector ND2NZ conversion固定为关闭。 |
@@ -375,7 +376,7 @@ triton.Config({"multibuffer_mode": {"gm": 1, "l1": 2, "l0c": 1, "ub": 1}})
 | `enable_ub_refine_opt` | 后端将UB refine optimization固定为关闭。 |
 | `graph_optimize_emit_remarks` | Graph Optimization remarks由后端固定为关闭。 |
 | `graph_optimize_max_rewrites_per_function` | 每个函数的最大重写次数由后端固定为64。 |
-| `graph_optimize_rule_mask` | 旧字段的取值被忽略。 |
+| `graph_optimize_rule_mask` | 旧字段的取值被忽略；改用 `rule_mask` 选择Graph Optimization规则。 |
 | `graph_optimize_ub_capacity_bytes` | Graph Optimization UB预算由后端根据目标产品推导。 |
 | `grid_num_tiles` | 该值由后端根据静态grid自动注入。 |
 | `has_auto_blockify_blacklist_op` | 安全标记由编译器扫描TTIR生成。 |

@@ -23,11 +23,11 @@ from triton.backends.ascend.runtime import max_autotune
 
 @max_autotune(
     configs=[
-        triton.Config(kwargs={'BLOCK_M': 128, 'BLOCK_N': 128}),
-        triton.Config(kwargs={'BLOCK_M': 64, 'BLOCK_N': 256}),
+        triton.Config(kwargs={'BLOCK_M': 128, 'BLOCK_N': 128}, num_stages=2),
+        triton.Config(kwargs={'BLOCK_M': 64, 'BLOCK_N': 256}, num_stages=2),
     ],
     key=["M", "N"],
-    kernel_type="mix",
+    kernel_type="mixcv",
     # Additional tuning parameters, each value must be a list
     enable_hivm_auto_cv_balance=[True, False],
     tile_mix_vector_loop=[2, 4],
@@ -39,8 +39,7 @@ def kernel(
     M,
     N,
     BLOCK_M: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    **META
+    BLOCK_N: tl.constexpr
 ):
     ...
 ```
@@ -53,7 +52,9 @@ The equivalent number of configurations after expansion:
 
 Total configuration count: `2 × 2 × 2 × 2 × 2 = 32` configurations.
 
-> Note: `kernel_type="mix"` supports many parameters. Parameters not explicitly provided will use default values for expansion. If you want a specific parameter to not participate in expansion, you can fix its value in the base `Config`'s `kwargs`.
+> Note: `kernel_type="mixcv"` supports many parameters. Parameters not explicitly provided will use default values for expansion. If you want a specific parameter to not participate in expansion, you can fix its value in the base `Config`'s `kwargs`.
+>
+> Note: A `triton.Config` defaults to `num_stages=3` when `num_stages` is not set. If `num_stages` is also absent from `tuning_params`, `max_autotune` validates against the base configuration's `3` and raises an error. Set `num_stages=2` explicitly in the base configuration, or provide `num_stages=[1, 2]` in `tuning_params`.
 
 ### 2. Relationship between `max_autotune` and `@triton.autotune`
 
@@ -77,9 +78,9 @@ from triton.backends.ascend.runtime import max_autotune
 
 ### Parameter Support Matrix
 
-| Parameter | cube | mix | vector | Default Value | Valid Values | Description |
+| Parameter | cube | mixcv | vector | Default Value | Valid Values | Description |
 |------|:----:|:---:|:------:|--------|--------|------|
-| `num_stages` | ✅ | ✅ | ✅ | `[2]` | `[1, 2]` | Number of pipeline stages |
+| `num_stages` | ✅ | ✅ | ✅ | `[2]` | `[1, 2]` | Automatic multi-buffer switch (1 disables, 2 enables) |
 | `unit_flag` | ✅ | ✅ | ❌ | `[False]` | Boolean list | Cube related synchronization optimization |
 | `limit_auto_multi_buffer_of_local_buffer` | ✅ | ✅ | ❌ | `["no-l0c"]` | `["no-limit", "no-l0c"]` | Configure the scope of automatic multi-buffer for local buffer |
 | `limit_auto_multi_buffer_only_for_local_buffer` | ❌ | ✅ | ❌ | `[False]` | Boolean list | Limit automatic multi-buffer to only apply to local buffer |
@@ -93,7 +94,7 @@ from triton.backends.ascend.runtime import max_autotune
 
 - **cube**: Pure cube (matrix multiplication-like) operators, supporting the fewest tuning parameters;
 - **vector**: Pure vector operators, only supporting `num_stages` and `enable_ubuf_saving`;
-- **mix**: Mixed cube+vector operators (default type), supporting the most complete set of tuning parameters.
+- **mixcv**: Mixed cube+vector operators (default type), supporting the most complete set of tuning parameters.
 
 ## Parameter Value Priority and Expansion Logic
 
@@ -210,7 +211,7 @@ Too many configurations will increase the initial tuning time. It is recommended
 
 ### 1. Combining Multiple Tuning Parameters
 
-For mixed type operators (`kernel_type="mix"`), you can simultaneously tune multiple parameters:
+For mixed type operators (`kernel_type="mixcv"`), you can simultaneously tune multiple parameters:
 
 ```python
 @max_autotune(
@@ -219,7 +220,7 @@ For mixed type operators (`kernel_type="mix"`), you can simultaneously tune mult
         triton.Config(kwargs={'BLOCK_M': 128, 'BLOCK_N': 128}),
     ],
     key=["M", "N", "K"],
-    kernel_type="mix",
+    kernel_type="mixcv",
     num_stages=[1, 2],
     enable_hivm_auto_cv_balance=[True, False],
     tile_mix_vector_loop=[2, 4, 8],

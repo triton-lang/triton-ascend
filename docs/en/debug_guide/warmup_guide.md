@@ -108,6 +108,6 @@ Compared with a plain kernel, there are three differences:
 
 ## Notes
 
-- Warmup does not read or write input/output tensors, and it cannot detect runtime problems such as out-of-bounds access, numerical errors, or UB overflow;
+- Warmup does not read or write input/output tensors, and it cannot detect runtime problems such as out-of-bounds access or numerical errors. UB overflow, however, is a compile-time error: warmup performs the full compilation and can therefore surface it early;
 - Warmup's benefit depends on cache hits: the real launch should use the same Triton cache directory (`TRITON_CACHE_DIR`) and compiler options as warmup;
 - Set `TRITON_DEBUG=1` to confirm a cache hit: once the real launch hits the cache, that kernel's compilation logs no longer appear.

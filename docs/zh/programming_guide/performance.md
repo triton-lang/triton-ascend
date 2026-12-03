@@ -11,10 +11,11 @@
     - 开发者只需按逻辑任务量设置Grid（如 `cdiv(N, BLOCK_SIZE)`），硬件负责调度
   - NPU：SIMD执行模型（默认），一个Program绑定一个AI Core，无线程概念
     - Grid与物理核**强绑定**：Grid规模超出物理核数时，Block需分批（轮转）调度，每次切换都会产生额外的设备侧开销（Block调度与参数装载、核内上下文初始化等）；且跨Block的存算流水线无法并行，前一个Block需排空流水线后，下一个Block才重新预热启动。
-    - `num_warps` / `num_stages` **无效**（NPU无Warp、无GPU式软件流水线）
+    - `num_warps` 在默认SIMD模式下**不参与分核**（NPU无Warp）；只有SIMT编译路径才映射为线程组大小（`num_warps × 32` 线程）
+    - `num_stages` 在Ascend上只映射为自动多缓冲开关：`1`关闭、非`1`值开启
     - 开发者需主动查询核心数并将Grid对齐：`grid = (num_cores,)` + 核内for循环
   - **对Triton代码的影响**：
-    - 迁移第一步：删除 `num_warps`、`num_stages`，加入 `multibuffer` 参数
+    - 迁移第一步：SIMD kernel删除 `num_warps`；`num_stages` 若要保留，只应使用 `1`/`2`，或改用语义更直接的 `multibuffer` 参数
     - Grid设计从"逻辑分块"变为"物理核持久化"（Persistent Kernel模式）
     - 纯Vector算子用 `num_vectorcore`（910\_95 为aicore的2倍），CV融合算子用 `num_aicore`
 - 1.2片上存储管理：Shared Memory手动管理 → UB编译器管理
@@ -44,7 +45,7 @@
     - 采集schedule设计（wait / warmup / active / repeat）
   - msprof op命令行：单算子级性能剖析
   - 仿真流水图（离线采集）
-  - 辅助分析环境变量：`TRITON_PRINT_AUTOTUNING` / `TRITON_ALL_BLOCKS_PARALLEL` / `TRITON_DEBUG` / `TRITON_BENCH_METHOD`
+  - 辅助分析环境变量：`TRITON_PRINT_AUTOTUNING` / `TRITON_DEBUG` / `TRITON_BENCH_METHOD`（`TRITON_ALL_BLOCKS_PARALLEL` 已废弃，设置后只打印告警，不再改变自动block映射）
   - **仓库文档参考**（部分覆盖，按内容相关度排序）：
     - 上板采集与PipeUtilization数据解读（走msprof命令行路径，非 torch\_npu.profiler）：[profiling.md](../debug_guide/profiling.md)
     - `torch_npu.profiler` 计时路径的实现与"设置预热和运行次数"（warmup/repeat，do\_bench\_npu 内部机制）：[do\_bench\_npu\_guide.md](../debug_guide/do_bench_npu_guide.md)
@@ -76,7 +77,7 @@
 >
 > **（1）Grid与物理核的强绑定关系。** GPU的Grid与物理SM解耦——开发者只需按逻辑任务量设置Grid（如 `cdiv(N, BLOCK_SIZE)`），硬件自动排队调度，可以启动远超SM数量的Block（如A100有108个SM，但Grid可以是数万个Block），硬件的Block Scheduler负责将Block分配到空闲SM。NPU则完全不同：一个Program绑定一个AI Core，Grid与物理核**强绑定**。当Grid超出物理核数时，硬件分批调度（如 910\_95 有 \~40 个AICore，Grid=120时分3批执行），每批切换有额外的设备侧初始化开销（寄存器清零、流水线冲刷），核启动开销急剧增加。因此NPU上的最佳实践是Grid = 物理核数，让每个核通过核内循环持久化处理多个任务块。
 >
-> **（2）核心数查询API与核型选择。** NPU的AI Core包含1个Cube（矩阵乘单元）+ 2个Vector（向量计算单元）。因此有两种核心数：`num_aicore`（AI Core总数，含Cube+Vector）和 `num_vectorcore`（Vector核数，910\_95 上为aicore的2倍）。查询方式：`import triton.runtime.driver as driver; properties = driver.active.utils.get_device_properties(device); aicore_num = properties["num_aicore"]; vector_num = properties["num_vectorcore"]`。选择规则：**纯Vector算子**（无 `tl.dot`，如RMSNorm、RoPE、Softcap）使用 `num_vectorcore` 分核，充分利用2倍的Vector核数；**CV融合算子**（含 `tl.dot`，如Flash Attention、Fused MatMul）使用 `num_aicore` 分核，因为Cube单元是计算瓶颈。选错核型会导致Vector算子只用一半Vector核，或CV算子无法启用Cube。
+> **（2）核心数查询API与核型选择。** NPU的AI Core包含1个Cube（矩阵乘单元）+ 2个Vector（向量计算单元）。设备属性暴露两种核心数：`num_aicore` 对应 `cube_core_num`（Cube核/AI Core数量）和 `num_vectorcore` 对应 `vector_core_num`（Vector核数，910\_95 上为aicore的2倍）。查询方式：`import triton.runtime.driver as driver; properties = driver.active.utils.get_device_properties(device); aicore_num = properties["num_aicore"]; vector_num = properties["num_vectorcore"]`。选择规则：**纯Vector算子**（无 `tl.dot`，如RMSNorm、RoPE、Softcap）使用 `num_vectorcore` 分核，充分利用2倍的Vector核数；**CV融合算子**（含 `tl.dot`，如Flash Attention、Fused MatMul）使用 `num_aicore` 分核，因为Cube单元是计算瓶颈。选错核型会导致Vector算子只用一半Vector核，或CV算子无法启用Cube。
 >
 > **（3）coreDim硬件约束。** NPU的Grid各维度乘积受 `coreDim ≤ 65535 (UINT16_MAX)` 硬件约束——这是硬件调度器用16位整数索引 program\_id 的限制。多维Grid（如 `(blocks_m, q_head, batch)` = `(128, 32, 8)` = 32768）在head数和batch数较大时容易触及上限，编译报错 `coreDim exceeds UINT16_MAX`。展平为一维 `(NUM_CORES,)` 可彻底规避此约束。
 
@@ -428,7 +429,7 @@
 
 > **核心理念**：NPU的最优BLOCK尺寸取决于UB容量、数据类型、矩阵形状和硬件架构的复杂交互，人工试错效率低下。Autotune让调优器自动搜索最优配置，是NPU算子调优的标准武器。
 >
-> **（1）Config内容差异。** GPU的 `triton.Config` 包含Tiling参数 + `num_stages`（软件流水线深度，1\~4）+ `num_warps`（线程束数量，4/8/16/32）。NPU的Config **仅含Tiling参数**——`num_stages` 和 `num_warps` 在NPU上无意义（NPU无GPU式warp和软件流水线stage），必须移除。NPU的流水线并行通过 `multibuffer`（UB双缓冲）和核内 `for` 循环实现，而非 `num_stages`。此外，NPU的Config可以将编译参数（如 `multibuffer`、`vf_fusion_mode`）作为搜索维度。
+> **（1）Config内容差异。** GPU的 `triton.Config` 包含Tiling参数 + `num_stages`（软件流水线深度，1\~4）+ `num_warps`（线程束数量，4/8/16/32）。NPU上这些字段的语义不同：`num_warps` 在默认SIMD模式下不影响分核，只有SIMT编译路径才映射为线程组大小；`num_stages` 仅映射为自动多缓冲开关（`1`关闭、非`1`值开启；`max_autotune`只接受`[1, 2]`），而 `triton.Config` 未显式设置时默认是`3`，直接用于`max_autotune`会报错。NPU的流水线并行通过 `multibuffer`（UB双缓冲）和核内 `for` 循环实现。NPU的Config也可以将编译参数（如 `multibuffer`、`vf_fusion_mode`）作为搜索维度，但 `num_warps`/`num_stages` 不应再按GPU语义使用。
 >
 > **（2）候选值约束。** NPU的BLOCK候选值受UB容量硬约束——大BLOCK提升Cube利用率和数据复用，但超出UB容量则编译失败（`ub overflow`）。经验公式：`最大Tiling元素数 ≈ UB_SIZE / (dtype_bytes × buffer数量)`，如FP16（2B）3 buffers时 248KB/(2×3) ≈ 40960元素。此外，NPU的BLOCK值应满足32B对齐（FP16须为16的倍数），使用2的幂次值（32/64/128/256/512/1024/2048）天然满足对齐要求。非2的幂的值（如100、86）也可使用，但需确保对齐。
 >
@@ -564,18 +565,17 @@
   # ── include compile parameters in the search ──
   @triton.autotune(
       configs=[
-          # try multibuffer and vf_fusion_mode once each for the same BLOCK
+          # try multibuffer and the supported vf_fusion_mode values for the same BLOCK
           triton.Config({"BLOCK_M": 8}, multibuffer=True, vf_fusion_mode="max-parallel"),
           triton.Config({"BLOCK_M": 8}, multibuffer=True, vf_fusion_mode="ub-aware-op"),
-          triton.Config({"BLOCK_M": 8}, multibuffer=True, vf_fusion_mode="all-op"),
           triton.Config({"BLOCK_M": 8}, multibuffer=False, vf_fusion_mode="max-parallel"),
           triton.Config({"BLOCK_M": 8}, multibuffer=False, vf_fusion_mode="ub-aware-op"),
-          triton.Config({"BLOCK_M": 8}, multibuffer=False, vf_fusion_mode="all-op"),
       ],
       key=["M", "N"],
   )
   ```
 
+  - **注意**：当前NPUIR中 `vf_fusion_mode="all-op"` 会被VFFusion pass直接跳过（等价于关闭VF fusion），因此不要把它作为有效搜索维度；可用的取值是 `"max-parallel"`（默认）和 `"ub-aware-op"`，`None` 表示使用编译器默认值。
   - **案例**：RMSNorm — `enable_vf_fusion` 作为搜索维度加入autotune configs（注意：`enable_vf_fusion` 已废弃，不再透传给NPU编译器，请改用 `vf_fusion_mode`）
   - **案例**：RoPE — `multibuffer` 作为搜索维度加入autotune configs
 - 5.6 autotune结果磁盘缓存：避免重复调优
@@ -838,7 +838,7 @@
 >
 > **（1）专用DMA引擎与物理分离。** GPU上 `tl.load` / `tl.store` 通过SM内部的 LD/ST 队列执行，与计算共享Warp调度资源——需要 `cp.async` + `num_stages` 显式管理异步拷贝才能实现存算重叠，否则load和compute串行执行。NPU则有**物理独立的专用DMA引擎**：MTE2（GM↔L1/UB，数据搬入引擎）和MTE3（UB→GM/L1，数据搬出引擎），与 Vector/Cube 计算单元是不同的硬件Pipeline（PIPE\_MTE2/PIPE\_MTE3 vs PIPE\_V/PIPE\_M）。这意味着DMA搬运和计算**天然并行**——当MTE2搬入下一块数据时，Vector可以同时处理当前块数据，无需开发者显式管理异步操作。
 >
-> **（2）multibuffer双缓冲机制。** `multibuffer=True` 启用UB双缓冲（Ping-Pong）：将UB分为两份，一份供当前块计算（Vector读取），另一份供下一块搬入（MTE2写入），两份交替使用。这使得下一块的MTE2搬入与当前块的Vector计算**自动重叠**——无需修改代码逻辑，只需开启参数。权衡：开启后UB可用空间减半（910\_95 从248KB → 124KB，910B从192KB → 96KB），可能需要减小 BLOCK\_SIZE。910\_95 的multibuffer **默认关闭**（需显式 `multibuffer=True`），910B默认开启。
+> **（2）multibuffer双缓冲机制。** `multibuffer=True` 启用UB双缓冲（Ping-Pong）：将UB分为两份，一份供当前块计算（Vector读取），另一份供下一块搬入（MTE2写入），两份交替使用。这使得下一块的MTE2搬入与当前块的Vector计算**自动重叠**——无需修改代码逻辑，只需开启参数。权衡：开启后UB可用空间减半（910\_95 从248KB → 124KB，910B从192KB → 96KB），可能需要减小 BLOCK\_SIZE。需要区分两层默认值：直接launch时编译器选项 `multibuffer` 默认是 `True`（910B与910\_95相同），只有显式 `multibuffer=False` 或 `num_stages=1` 才会关闭；autotune层另有自己的默认——910\_95（register-based）autotune默认关闭multibuffer，910B默认开启，配置展开时会按相反默认值生成一组对比配置。
 >
 > **（3）核内for循环——存算并行的标准模式。** 持久化kernel（Grid = 物理核数）的核内 `for` 循环天然形成软件流水线——上一轮compute与下一轮load自动重叠。这是因为循环内 `tl.load`（MTE2）和 `tl.dot`/计算（Cube/Vector）分属不同PIPE，编译器自动调度它们并行执行。循环不变量外提（hoisting）和指针基址+offset重算（避免 `+=`）直接影响DMA并行效率——循环内重复加载不变量或使用 `+=` 引入RAW依赖都会阻止MTE2并行发射。
 
@@ -935,7 +935,7 @@
   - **案例**：RMSNorm — 每轮处理2行（`pid*2` 步长），双路 load/compute/store
 - 7.3 multibuffer启用：Ping-Pong双缓冲
   - **问题**：当不启用Ping-Pong双缓冲时，load和compute串行执行——MTE2搬入完成后Vector才能开始计算，MTE2在Vector计算期间空闲
-  - **方案**：当前multibuffer已默认开启，或者通过设置 `multibuffer=True` 的方式手动启用，UB双缓冲使下一tile的内存加载与当前tile的计算重叠。Ping-Pong模式：buffer A供当前tile计算，buffer B供下一tile搬入，交替使用
+  - **方案**：直接launch时编译器选项 `multibuffer` 默认是 `True`，也可以用 `multibuffer=True` 显式启用；UB双缓冲使下一tile的内存加载与当前tile的计算重叠。Ping-Pong模式：buffer A供当前tile计算，buffer B供下一tile搬入，交替使用。autotune场景下910\_95的默认值不同（默认关闭），如需开启请在`triton.Config`中显式设置`multibuffer=True`
   - **权衡**：开启后UB可用空间减半（248KB → 124KB），需评估对 BLOCK\_SIZE 的影响——可能需要减小 BLOCK\_SIZE 或减少核内同时存活的tensor
 
   ```python
@@ -2103,7 +2103,7 @@
     | 开关                            | 作用                                           | 默认           |
     | ----------------------------- | -------------------------------------------- | ------------ |
     | `--enable-auto-multi-buffer`  | 自动多缓冲总开关                                     | true         |
-    | `--vf-fusion-mode`            | VF融合模式（max-parallel / ub-aware-op / all-op） | max-parallel |
+    | `--vf-fusion-mode`            | VF融合模式（max-parallel / ub-aware-op）；`all-op` 当前被pass直接跳过，等价于关闭VF fusion | max-parallel |
     | `--set-workspace-multibuffer` | GM Workspace多缓冲数量（950默认2，A3/A2 默认4）      | 随硬件          |
 
 - 11.8干预手段

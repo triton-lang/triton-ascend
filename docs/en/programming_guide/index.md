@@ -19,7 +19,7 @@ For simple operators, refer to this repository's [docs/en/examples/](https://git
 
 In a Triton operator, the grid is usually used for core allocation. For GPUs, it contains dozens or hundreds of core SMs. However, for the Ascend NPU platform, it contains dozens of AI Cores for computation.\
 Although the runtime interface allows a maximum of 65,535 concurrent tasks to be delivered, the tasks that exceed the number of physical cores are delivered in a new round. If the Triton operator on the GPU is directly executed on the Ascend platform, a large number of tasks will introduce considerable overhead during core startup and initialization, affecting the operator performance.\
-Therefore, the core allocation logic needs to be modified based on the Ascend platform features. The most recommended method is to **fix the number of cores to the number of physical cores of the hardware** and perform more detailed data block division within the cores.
+Therefore, the core allocation logic needs to be modified based on the Ascend platform features. The most recommended method is to **fix the number of cores to the number of physical cores of the hardware** and perform more detailed data block division within the cores. For kernels whose logical programs are independent and pass the IR safety analysis, the backend enables AutoBlockify by default and can fold a GPU-style logical grid onto physical cores with an inner loop (subject to the op blacklist, row coalescing, and similar conditions); fixing the physical core count remains the more controllable persistent-kernel form, and kernels that fail the safety analysis do not get this folding.
 
 * For pure vector operators, the number of cores is equal to the **number of vector cores**.
 * For CV fusion operators, the number of cores is equal to the **number of cube cores** (usually half of the number of vector cores). During operator execution, vector cores are called at a ratio of 1:2.
@@ -300,11 +300,11 @@ Developers only need to provide a few base configurations (such as BLOCK_SIZE), 
 
     @max_autotune(
         configs=[
-            triton.Config({'BLOCK_SIZE': 128}),
-            triton.Config({'BLOCK_SIZE': 256}),
+            triton.Config({'BLOCK_SIZE': 128}, num_stages=2),
+            triton.Config({'BLOCK_SIZE': 256}, num_stages=2),
         ],
         key=['n_elements'],
-        kernel_type="vector",           # Operator type, supports cube/mix/vector
+        kernel_type="vector",           # Operator type, supports cube/mixcv/vector; default is mixcv
         enable_ubuf_saving=[True, False] # Optional, already included by default
     )
     @triton.jit
@@ -516,7 +516,7 @@ f'{torch.max(torch.abs(output_torch - output_triton))}')
 3.Key points of single-kernel computation
 -Block-level data processing: Each computing block is responsible for a small segment of data, ensuring parallelism.
 
--Boundary check: Use **mask** or **if (tid < N)** to avoid out-of-bounds access.
+-Boundary check: Use a **mask** on `tl.load`/`tl.store` to avoid out-of-bounds access.
 
 -Block size selection: Properly set the block and grid.
 
@@ -667,6 +667,8 @@ def matmul_kernel(a_ptr, b_ptr, c_ptr, M, N, K,
 ### Three-Dimensional and Higher Tensor Tiling: A Batched GEMM Example
 
 When processing a three-dimensional tensor (e.g. `[Batch, M, N]`), the `Batch` dimension (B) can be mapped directly to a Triton `Grid` dimension, or it can be flattened together with the M/N dimensions and remapped.
+
+> This form sizes the grid by logical work and does not conflict with the persistent "fix the physical core count" form: for kernels whose logical programs are independent and pass the IR safety analysis, the backend enables AutoBlockify by default and folds multiple logical blocks onto physical cores in an inner loop. If the kernel depends on strict block execution order or fails the safety analysis, use `grid = physical core count` and process multiple tiles with an in-kernel `for` loop instead.
 
 #### Adding a `Batch` dimension to the Grid launch
 

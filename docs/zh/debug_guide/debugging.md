@@ -298,7 +298,7 @@ export TRITON_INTERPRET=0
 
 此方法使用 `tl.static_print` 在编译时打印常量表达式的值，适用于调试编译时已知的配置参数和常量。
 
-设置环境变量 `TRITON_DEVICE_PRINT=1` 可启用 `tl.static_print` 功能。此函数允许在kernel编译阶段打印常量值，是验证配置参数和常量表达式的有效方法。
+`tl.static_print` 由编译器前端在编译期直接打印，不需要设置环境变量。此函数允许在kernel编译阶段打印常量值，是验证配置参数和常量表达式的有效方法。
 
 特性说明：
 
@@ -340,13 +340,10 @@ def triton_kernel(
     tl.store(out_ptr0 + idx, tmp2)
 ```
 
-2.设置环境变量并运行程序进行编译
+2.直接运行程序进行编译
 
 ```bash
-# 启用Triton调试输出（包含static_print）
-export TRITON_DEVICE_PRINT=1
-
-# 运行Python程序，会在编译阶段看到打印输出
+# static_print在编译期打印，不需要设置环境变量
 python your_program.py
 ```
 
@@ -404,13 +401,13 @@ tl.device_print在张量打印时有长度限制，具体表现为：当张量�
 | **输出位置** | 运行时标准输出 | 编译器标准输出 |
 | **可打印内容** | 运行时张量值、变量 | 编译时常量、常量表达式 |
 | **性能影响** | 有运行时开销 | 无运行时开销 |
-| **启用环境变量** | `TRITON_DEVICE_PRINT=1` | `TRITON_DEVICE_PRINT=1` |
+| **启用环境变量** | 需要 `TRITON_DEVICE_PRINT=1` | 不需要（编译期直接打印） |
 
 环境变量说明：
 
-TRITON_DEVICE_PRINT=1：启用运行时打印，同时也会启用编译时打印。
+TRITON_DEVICE_PRINT=1：启用 `tl.device_print` 的运行时打印；它不影响 `tl.static_print`。
 
-TRITON_DEBUG=1：启用所有调试输出（包括编译时和运行时打印）。
+TRITON_DEBUG=1：启用编译过程调试（TTIR/后端IR与二进制dump等），不会启用 `tl.device_print` 或 `tl.static_print`。
 
 <a id="debug-compilation-error"></a>
 
@@ -550,6 +547,6 @@ python your_triton_script.py
 | `TRITON_DEBUG=1`         | 启用中间IR转储                 |
 | `TRITON_ALWAYS_COMPILE=1` | 启用重编译，不复用缓存               |
 | `TRITON_INTERPRET=1`     | 使用CPU解释器执行kernel       |
-| `TRITON_DEVICE_PRINT=1`  | 启用运行时打印输出，同时也会启用编译时打印输出      |
+| `TRITON_DEVICE_PRINT=1`  | 启用 `tl.device_print` 的运行时打印输出（不影响 `tl.static_print`）      |
 | `MLIR_ENABLE_DUMP=1`  | 启用MLIR高层IR的自动dump。在每个MLIR Pass执行前后，将当前函数的IR以可读文本形式输出 |
 | `TRITON_ENABLE_LLVM_DEBUG=1`  | 启用LLVM后端CodeGen阶段的全量调试日志，包括指令选择、寄存器分配、指令调度、机器码生成等底层过程 |

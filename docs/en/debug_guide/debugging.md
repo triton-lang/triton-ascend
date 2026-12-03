@@ -298,7 +298,7 @@ export TRITON_INTERPRET=0
 
 This method uses `tl.static_print` to print the value of a constant expression during compilation. It is applicable to debugging configuration parameters and constants that are known during compilation.
 
-Setting the environment variable `TRITON_DEVICE_PRINT` to `1` can enable the `tl.static_print` function. This function allows constant values to be printed during kernel compilation. It is an effective method for verifying configuration parameters and constant expressions.
+`tl.static_print` is printed directly by the compiler frontend at compile time and does not require an environment variable. This function allows constant values to be printed during kernel compilation. It is an effective method for verifying configuration parameters and constant expressions.
 
 Features:
 
@@ -340,13 +340,10 @@ def triton_kernel(
     tl.store(out_ptr0 + idx, tmp2)
 ```
 
-2.Set the environment variable and run the program for compilation.
+2.Run the program for compilation directly.
 
 ```bash
-# Enable Triton debugging output (including static_print).
-export TRITON_DEVICE_PRINT=1
-
-# Run the Python program. The output is displayed in the compilation phase.
+# static_print is printed at compile time and needs no environment variable.
 python your_program.py
 ```
 
@@ -405,13 +402,13 @@ The length of the tensor printed by `tl.device_print` is limited. When the tenso
 | **Output location**| Runtime standard output| Compiler standard output|
 | **Print content**| Runtime tensor values and variables| Compilation constants and constant expressions|
 | **Impact on performance**| There is runtime overhead.| No runtime overhead.|
-| **Enabling environment variables**| `TRITON_DEVICE_PRINT=1` | `TRITON_DEVICE_PRINT=1` |
+| **Enabling environment variables**| `TRITON_DEVICE_PRINT=1` | Not required (printed at compile time) |
 
 Description of environment variables:
 
-**TRITON_DEVICE_PRINT=1**: enables runtime printing and compilation printing.
+**TRITON_DEVICE_PRINT=1**: enables runtime printing for `tl.device_print`; it does not affect `tl.static_print`.
 
-**TRITON_DEBUG=1**: enables all debugging outputs (including compilation and runtime printing).
+**TRITON_DEBUG=1**: enables compilation debugging (TTIR/backend IR and binary dumps, etc.); it does not enable `tl.device_print` or `tl.static_print`.
 
 <a id="debug-compilation-error"></a>
 
@@ -551,6 +548,6 @@ Do not directly enable `TRITON_ENABLE_LLVM_DEBUG=1`.
 | `TRITON_DEBUG=1`         | Enables intermediate IR dump.                |
 | `TRITON_ALWAYS_COMPILE=1` | Enable recompilation and disable cache reuse. |
 | `TRITON_INTERPRET=1`     | Uses the CPU interpreter to execute the kernel.      |
-| `TRITON_DEVICE_PRINT=1`  | Enables runtime print output and compilation print output.     |
+| `TRITON_DEVICE_PRINT=1`  | Enables runtime printing for `tl.device_print` (does not affect `tl.static_print`).     |
 | `MLIR_ENABLE_DUMP=1`  | Enables automatic dump of the MLIR high-level IR. Outputs the IR of the current function in readable text before and after each MLIR pass is executed.|
 | `TRITON_ENABLE_LLVM_DEBUG=1`  | Enables full debugging logs in the LLVM backend CodeGen phase, including instruction selection, register allocation, instruction scheduling, and machine code generation.|

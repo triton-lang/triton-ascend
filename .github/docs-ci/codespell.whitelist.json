@@ -307,5 +307,7 @@
   "Tensorize",
   "PTSM",
   "Referer",
-  "dagre"
+  "dagre",
+  "mixcv",
+  "NPUIR"
 ]

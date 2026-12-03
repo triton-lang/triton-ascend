@@ -103,7 +103,7 @@ RUN set -eux; \
     rm -rf /tmp/*
 
 
-# Stage 2: install CANN, PyTorch, torch_npu, and Triton-Ascend.
+# Stage 2: install CANN, PyTorch, torch_npu, and Triton Ascend.
 FROM python-installer AS cann-installer
 
 ARG BASE_IMAGE
@@ -330,8 +330,8 @@ ENV ASCEND_HOME_PATH=${ASCEND_TOOLKIT_HOME}
 ENV CMAKE_PREFIX_PATH=${TOOLCHAIN_HOME}/tools/tikicpulib/lib/cmake:${ASCEND_TOOLKIT_HOME}/lib64/cmake
 ENV LLVM_INSTALL_PREFIX=/usr/local/llvm-install
 
-LABEL org.opencontainers.image.title="Triton-Ascend"
-LABEL org.opencontainers.image.description="Triton-Ascend ${TRITON_ASCEND_VERSION} with CANN ${CANN_VERSION} for ${DEVICE_TYPE}"
+LABEL org.opencontainers.image.title="Triton Ascend"
+LABEL org.opencontainers.image.description="Triton Ascend ${TRITON_ASCEND_VERSION} with CANN ${CANN_VERSION} for ${DEVICE_TYPE}"
 LABEL triton-ascend.version="${TRITON_ASCEND_VERSION}"
 LABEL cann.version="${CANN_VERSION}"
 LABEL torch.version="${PYTORCH_VERSION}"

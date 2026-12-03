@@ -1,7 +1,7 @@
 <!-- markdownlint-disable-file MD041 -->
 
 <h3 align="center"><font size="68">
-Triton-Ascend
+Triton Ascend
 </font></h3>
 
 <p align="center">
@@ -22,22 +22,22 @@ Triton-Ascend
 
 ## 🔥 Latest News
 
-- [2026.10.29] Triton-Ascend 3.6.0.post2 official releases are now available
-- [2026.10.15] Triton-Ascend 3.2.2.post2 and 3.6.0 official releases are now available
-- [2026.07.31] Triton-Ascend 3.2.2 official release is now available
-- [2026.04.30] Triton-Ascend 3.2.1 official release is now available
-- [2026.01.20] Triton-Ascend 3.2.0 official release is now available
+- [2026.10.29] Triton Ascend 3.6.0.post2 official releases are now available
+- [2026.10.15] Triton Ascend 3.2.2.post2 and 3.6.0 official releases are now available
+- [2026.07.31] Triton Ascend 3.2.2 official release is now available
+- [2026.04.30] Triton Ascend 3.2.1 official release is now available
+- [2026.01.20] Triton Ascend 3.2.0 official release is now available
 
 <div style="margin-left:1em">
 <details>
 <summary>More latest news</summary>
 
-- [2025.11.14] Triton-Ascend 3.2.0rc4 pre-release is now available:<br>- [Extended the tt.fp_to_fp interface to add FP8 type conversion support](https://gitcode.com/Ascend/triton-ascend/pull/891) <br>- [Added the scatter_ub_to_out interface to support efficient data scatter operations from UB to GM](https://gitcode.com/Ascend/triton-ascend/pull/864)
+- [2025.11.14] Triton Ascend 3.2.0rc4 pre-release is now available:<br>- [Extended the tt.fp_to_fp interface to add FP8 type conversion support](https://gitcode.com/Ascend/triton-ascend/pull/891) <br>- [Added the scatter_ub_to_out interface to support efficient data scatter operations from UB to GM](https://gitcode.com/Ascend/triton-ascend/pull/864)
 - [2025.09.30] Improved Scan/Sort Triton Python APIs, supporting non-contiguous memory access, and completed adaptation of key Triton operators in vLLM and SGLang open-source repositories
-- [2025.09.19] Supported Triton-Ascend [nightly package](https://test.pypi.org/project/triton-ascend/#history) extraction
+- [2025.09.19] Supported Triton Ascend [nightly package](https://test.pypi.org/project/triton-ascend/#history) extraction
 - [2025.08.15] Improved Atomic-class Triton Python API support, completed adaptation of key Triton operators in the FlagGems open-source repository, and provided reference examples for high-performance implementations of simple operators such as Matmul
 - [2025.06.30] Supported 85% of Triton Python APIs, supporting contiguous memory access, covering basic usage scenarios
-- [2025.05.20] Triton-Ascend is open-sourced, Gitcode repository is alive.
+- [2025.05.20] Triton Ascend is open-sourced, Gitcode repository is alive.
 
 </details>
 </div>
@@ -46,7 +46,7 @@ Triton-Ascend
 
 ## Introduction
 
-**Triton-Ascend** is an optimized version of Triton adapted for Huawei Ascend processors. It is used for efficient automatic kernel tuning, operator compilation, and deployment. By remaining compatible with Triton's core syntax while being deeply optimized for Huawei Ascend NPU features, it helps users quickly develop and deploy high-performance computing tasks on the Huawei Ascend platform.
+**Triton Ascend** is an optimized version of Triton adapted for Huawei Ascend processors. It is used for efficient automatic kernel tuning, operator compilation, and deployment. By remaining compatible with Triton's core syntax while being deeply optimized for Huawei Ascend NPU features, it helps users quickly develop and deploy high-performance computing tasks on the Huawei Ascend platform.
 
 ## 📖 Quick Installation
 
@@ -113,7 +113,7 @@ update-alternatives --install /usr/bin/clang++ clang++ /usr/bin/clang++-15 100
 pip install ninja cmake wheel pybind11 # build-time dependencies
 ```
 
-#### Build Triton-Ascend
+#### Build Triton Ascend
 
 ```bash
 git clone https://github.com/triton-lang/triton-ascend.git && cd triton-ascend
@@ -126,7 +126,7 @@ pip install -e . --extra-index-url=https://repo.huaweicloud.com/repository/pypi/
 #### Custom LLVM Build (Optional)
 
 ```bash
-# If you need to customize the LLVM build process, you can execute this step first before compiling Triton-Ascend
+# If you need to customize the LLVM build process, you can execute this step first before compiling Triton Ascend
 # Check out the specified version of LLVM source code and apply patches
 git clone --no-checkout https://github.com/llvm/llvm-project.git
 cd llvm-project
@@ -153,7 +153,7 @@ cmake ../llvm \
     -DCMAKE_INSTALL_PREFIX=${LLVM_INSTALL_PREFIX}
 ninja install
 
-# Compile Triton-Ascend
+# Compile Triton Ascend
 git clone https://github.com/triton-lang/triton-ascend.git && cd triton-ascend
 
 LLVM_SYSPATH=${LLVM_INSTALL_PREFIX} \
@@ -179,7 +179,7 @@ If the output is:
 triton-ascend version: <version>
 ```
 
-Triton-Ascend is installed successfully.
+Triton Ascend is installed successfully.
 
 </details>
 </div>
@@ -256,6 +256,6 @@ docker exec -u root -it triton-ascend_container /bin/bash
 
 ## 🤝 Community and Contribution
 
-- Welcome to participate in Triton-Ascend development and code contribution. For details, please refer to the [Contribution Guide](./docs/en/community/CONTRIBUTING.md)
+- Welcome to participate in Triton Ascend development and code contribution. For details, please refer to the [Contribution Guide](./docs/en/community/CONTRIBUTING.md)
 
 - Please report any bugs you encounter via [Issue](https://github.com/triton-lang/triton-ascend/issues).

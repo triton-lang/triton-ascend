@@ -7,6 +7,7 @@ This module always launches a complete baseline or candidate executable.
 from collections import namedtuple
 from copy import deepcopy
 from dataclasses import dataclass, field
+from functools import partial
 import hashlib
 import json
 import math
@@ -116,12 +117,14 @@ def _baseline_options(values):
 
 
 def _available_vector_cores(fn, device):
-    # Keep the snapshot with the device's JIT cache, and refresh changed limits.
+    # Like an initialized launcher, keep the device limit for this JIT cache's
+    # lifetime. Set NPU_DEVICE_LIMIT before using the device; clearing the device
+    # cache also discards this snapshot.
     cache = fn.device_caches[device][1]
-    limit = os.getenv("NPU_DEVICE_LIMIT")
     saved = cache.get("block_auto_vector_cores")
-    if saved is None or saved[0] != limit:
+    if saved is None:
         from triton.runtime import driver
+        limit = os.getenv("NPU_DEVICE_LIMIT")
         properties = driver.active.utils.get_device_properties(device)
         saved = (limit, properties["num_vectorcore"])
         cache["block_auto_vector_cores"] = saved
@@ -252,16 +255,51 @@ class _BaselineFuture:
 class _BatchLaunchHandler:
     """Block-batching policy behind the existing backend JIT continuation."""
 
+    def bind(self, fn, backend, jit_tail, cache):
+        """Prepare immutable policy once, alongside the device's JIT binder."""
+        from .reuse.config import enabled
+
+        fallback = partial(self.run, fn, backend=backend, jit_tail=jit_tail)
+        if enabled() or "block_batching_factor" in fn.arg_names:
+            return fallback
+
+        def launch(args, kwargs, grid, warmup, device, stream):
+            factor = kwargs.get("block_batching_factor", "auto")
+            if factor == 1:
+                return jit_tail(args, kwargs, grid, warmup, device, stream)
+            automatic = factor == "auto"
+            key = None
+            if automatic and type(grid) is tuple:
+                try:
+                    key = ("block_auto_plain_grid", grid)
+                    plain = cache.get(key)
+                except TypeError:
+                    # An unhashable grid retains ordinary validation/errors.
+                    key = None
+                    plain = False
+                if plain:
+                    if "block_batching_factor" in kwargs or "block_auto_contract" in kwargs:
+                        kwargs = _baseline_options(kwargs)
+                    return jit_tail(args, kwargs, grid, warmup, device, stream)
+            kernel = fallback(args, kwargs, grid, warmup, device, stream)
+            if key is not None and 1 <= len(grid) <= 3 and all(type(n) is int and 0 < n <= 2147483647 for n in grid):
+                blocks = math.prod(grid)
+                saved = cache.get("block_auto_vector_cores")
+                if blocks == 1 or saved is not None and blocks <= saved[1]:
+                    cache[key] = True
+            return kernel
+
+        return launch
+
     def run(self, fn, args, kwargs, grid, warmup, device, stream, backend, jit_tail):
         if (kwargs.get("block_batching_factor", "auto") == "auto" and "block_batching_factor" not in fn.arg_names
                 and type(grid) in (tuple, list) and 1 <= len(grid) <= 3
                 and all(type(n) is int and 0 < n <= 2147483647 for n in grid)):
             blocks = math.prod(grid)
             saved = fn.device_caches[device][1].get("block_auto_vector_cores")
-            # Recheck this launch's grid against the existing device snapshot.
-            # Cold or changed limits use normal preparation, which validates
-            # and refreshes the snapshot without querying devices in capture.
-            if blocks == 1 or (saved is not None and blocks <= saved[1] and saved[0] == os.getenv("NPU_DEVICE_LIMIT")):
+            # A new grid can use the existing device snapshot. The bound runner
+            # remembers validated small tuples in the same JIT cache.
+            if blocks == 1 or (saved is not None and blocks <= saved[1]):
                 from .reuse.config import enabled
 
                 if not enabled():

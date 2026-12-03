@@ -258,6 +258,7 @@
   "manylinux",
   "NVTX",
   "CUPTI",
+  "MSPTI",
   "shmem",
   "SHMEM",
   "msdebug",

@@ -471,10 +471,70 @@ static double ttirIterations(Operation *op, DataFlowSolver &solver,
   return count;
 }
 
+// Independent iterations can issue successive vector operations at their
+// throughput rate. An unknown memory dependence or nested control flow keeps
+// the serial estimate for the whole loop.
+static bool collectPipelinedOps(scf::ForOp loop,
+                                DenseSet<Operation *> &pipelinedOps) {
+  if (!isa<mlir::triton::FuncOp>(loop->getParentOp()))
+    return false;
+  auto body = loop.getBody()->without_terminator();
+  if (!llvm::all_of(body, [](Operation &op) {
+        if (auto load = dyn_cast<mlir::triton::LoadOp>(op))
+          return !load.getIsVolatile();
+        return !op.getNumRegions() && isMemoryEffectFree(&op);
+      }))
+    return false;
+
+  DenseSet<mlir::Value> carried(loop.getRegionIterArgs().begin(),
+                                loop.getRegionIterArgs().end());
+  for (Operation &op : body) {
+    if (llvm::any_of(op.getOperands(), [&](mlir::Value value) {
+          return carried.contains(value);
+        }))
+      carried.insert(op.result_begin(), op.result_end());
+    else
+      pipelinedOps.insert(&op);
+  }
+  return true;
+}
+
+// Only a path from an iter_arg back to its own yield constrains every
+// successive iteration. Cross-argument recurrences are omitted from this
+// issue bound. Independent chains can issue while earlier results retire.
+static double lastLoopIssue(scf::ForOp loop, double entry, double trips,
+                            const DenseMap<mlir::Value, double> &ready,
+                            const DenseMap<Operation *, double> &latencies) {
+  double last = entry;
+  for (auto [arg, init, yielded] :
+       llvm::zip(loop.getRegionIterArgs(), loop.getInitArgs(),
+                 loop.getBody()->getTerminator()->getOperands())) {
+    DenseMap<mlir::Value, double> path;
+    path[arg] = 0;
+    for (Operation &op : loop.getBody()->without_terminator()) {
+      double begin = -1;
+      for (mlir::Value value : op.getOperands())
+        if (auto it = path.find(value); it != path.end())
+          begin = std::max(begin, it->second);
+      if (begin >= 0)
+        for (mlir::Value value : op.getResults())
+          path[value] = begin + latencies.lookup(&op);
+    }
+    double recurrence = path.lookup(yielded);
+    if (recurrence > 0)
+      last = std::max(last, std::max(entry, ready.lookup(init)) +
+                                (trips - 1) * recurrence);
+  }
+  return last;
+}
+
 static TtirWork ttirWork(ModuleOp module, const Profile &profile, const A &grid,
                          bool cv) {
   TtirWork work;
   DenseMap<mlir::Value, double> ready;
+  DenseSet<Operation *> pipelinedLoops, pipelinedOps;
+  DenseMap<Operation *, double> loopLatencies;
+  double nextLoopIssue = 0;
   mlir::triton::ModuleAxisInfoAnalysis axes(module);
   DataFlowSolver solver;
   solver.load<dataflow::DeadCodeAnalysis>();
@@ -483,6 +543,28 @@ static TtirWork ttirWork(ModuleOp module, const Profile &profile, const A &grid,
         "TTIR integer range analysis failed");
   module.walk<WalkOrder::PreOrder>([&](Operation *op) {
     StringRef name = op->getName().getStringRef();
+    if (isa<mlir::triton::FuncOp>(op))
+      nextLoopIssue = 0;
+    if (auto loop = dyn_cast<scf::ForOp>(op);
+        cv && loop && collectPipelinedOps(loop, pipelinedOps)) {
+      pipelinedLoops.insert(op);
+      loopLatencies.clear();
+      for (auto [arg, init] :
+           llvm::zip(loop.getRegionIterArgs(), loop.getInitArgs()))
+        ready[arg] = ready.lookup(init);
+    } else if (name == "scf.yield" &&
+               pipelinedLoops.contains(op->getParentOp())) {
+      auto loop = cast<scf::ForOp>(op->getParentOp());
+      double trips = ttirIterations(op, solver, work.boundedLoops);
+      // The next loop can start after the last iteration has issued. The
+      // current iteration's remaining latency is carried only by SSA results.
+      if (trips > 0)
+        nextLoopIssue =
+            lastLoopIssue(loop, nextLoopIssue, trips, ready, loopLatencies);
+      for (auto [result, value, init] :
+           llvm::zip(loop.getResults(), op->getOperands(), loop.getInitArgs()))
+        ready[result] = ready.lookup(trips > 0 ? value : init);
+    }
     if (name == "builtin.module" || name == "tt.func" || name == "scf.for" ||
         name == "scf.if")
       return WalkResult::advance();
@@ -494,9 +576,16 @@ static TtirWork ttirWork(ModuleOp module, const Profile &profile, const A &grid,
     double iterations = ttirIterations(op, solver, work.boundedLoops);
     auto record = [&](double throughput, double latency) {
       double begin = 0;
+      if (pipelinedLoops.contains(op->getParentOp())) {
+        loopLatencies[op] = latency;
+        begin = nextLoopIssue;
+      }
       for (mlir::Value value : op->getOperands())
         begin = std::max(begin, ready.lookup(value));
-      double end = begin + iterations * latency;
+      double span = iterations * latency;
+      if (iterations > 1 && pipelinedOps.contains(op))
+        span = latency + (iterations - 1) * throughput;
+      double end = begin + span;
       for (mlir::Value value : op->getResults())
         ready[value] = end;
       work.vector += iterations * throughput;
@@ -516,6 +605,11 @@ static TtirWork ttirWork(ModuleOp module, const Profile &profile, const A &grid,
     unsigned bits =
         element.isIntOrFloat() ? element.getIntOrFloatBitWidth() : 64;
     unsigned lanes = std::max(1u, 2048u / std::max(8u, bits));
+    // Memory and Cube work have separate costs, but a value produced by
+    // either can carry a vector dependency through the loop.
+    if (pipelinedLoops.contains(op->getParentOp()) &&
+        (name == "tt.load" || name == "tt.dot"))
+      record(0, 0);
     if (name == "tt.load" || name == "tt.store") {
       mlir::Value ptr = op->getOperand(0);
       auto *info = axes.getAxisInfo(ptr);

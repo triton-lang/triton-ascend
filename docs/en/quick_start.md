@@ -47,15 +47,17 @@ source /usr/local/Ascend/ascend-toolkit/set_env.sh
 # Clone the triton-ascend source repository and examples
 git clone https://github.com/triton-lang/triton-ascend.git
 # Run the tutorials example
-python3 ./triton-ascend/third_party/ascend/tutorials/01-vector-add.py
+cd triton-ascend
+python3 third_party/ascend/tutorials/01-vector-add.py
 ```
 
 If you observe similar output, the environment is configured correctly.
 
-```shell
-tensor([0.8329, 1.0024, 1.3639,  ..., 1.0796, 1.0406, 1.5811], device='npu:0')
-tensor([0.8329, 1.0024, 1.3639,  ..., 1.0796, 1.0406, 1.5811], device='npu:0')
+```output
+output_torch: tensor([0.8329, 1.0024, 1.3639,  ..., 1.0796, 1.0406, 1.5811], device='npu:0')
+output_triton: tensor([0.8329, 1.0024, 1.3639,  ..., 1.0796, 1.0406, 1.5811], device='npu:0')
 The maximum difference between torch and triton is 0.0
+======Vector Add Test Passed!======
 ```
 
 ## Next Steps: From Examples to Full Development

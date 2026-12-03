@@ -46,7 +46,7 @@ The complete parameter list of `do_bench_npu` is as follows (based on source cod
 
 | Parameter | Type | Default | Description |
 |:---|:---|:---|:---|
-| `fn` | Callable or List[Callable] | (required) | The callable function or list of functions to benchmark. When a list is passed, a list of corresponding times is returned. |
+| `funcs` | Callable or List[Callable] | (required) | The callable function or list of functions to benchmark. When a list is passed, a list of corresponding times is returned. |
 | `warmup` | int | 5 | Warmup iterations. The number of times `fn` is run before actual timing, used to stabilize performance. |
 | `active` | int | 30 | Active iterations to record for timing. The final result is the average over these iterations. |
 | `clear_l2_cache` | bool | False | Whether to clear the L2 cache before each `fn` execution. Used to measure worst-case performance or simulate cold-start scenarios. |

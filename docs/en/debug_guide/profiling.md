@@ -35,7 +35,7 @@ The command for generating the operator simulation pipeline diagram is similar t
 
 ```bash
 # Path of the source simulator
-export LD_LIBRARY_PATH=$HOME/CANN/Install_CANN/Ascend/ascend_toolkit/latest/tools/simulator/{soc-version}/lib:$LD_LIBRARY_PATH
+export LD_LIBRARY_PATH=$CANN_INSTALL_PATH/Ascend/ascend_toolkit/latest/tools/simulator/{soc-version}/lib:$LD_LIBRARY_PATH
 # Collecting the operator simulation pipeline diagram
 msprof op simulator --kernel-name=_layer_norm_fwd_fused --soc-version={soc-version} python3 03-layer-norm.py
 ```
@@ -111,7 +111,7 @@ By default, the simulation pipeline files (`trace.json` / `visualize_data.bin`) 
 [WARN] Lack of code info of files
 ```
 
-A Triton kernel does not need a manual `-g`. The Triton Ascend backend controls whether `--enable-debug-info=true` is appended to the `bishengir-compile` command via the environment variable `TRITON_DISABLE_LINE_INFO`. Note that Triton Ascend defaults this to `true` (i.e. line-number information is **off** by default, the opposite of upstream Triton, which enables it by default), so it must be set to `false` explicitly:
+A Triton kernel does not need a manual `-g`. The Triton Ascend backend controls whether `--enable-debug-info=true` is appended to the `bishengir-compile` command via the environment variable `TRITON_DISABLE_LINE_INFO`. Note that Triton Ascend defaults this to `true` (i.e. line-number information is **off** by default, the opposite of upstream Triton, which enables it by default), so it must be set to `0` (equivalent to `false`) explicitly:
 
 ```bash
 export TRITON_DISABLE_LINE_INFO=0

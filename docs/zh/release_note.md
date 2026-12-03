@@ -13,9 +13,9 @@ Triton Ascend版本提供了一个稳定的代码基础快照，封装成可以�
 | 3.2.2.post2 | 2026年9月30日  | 2026年10月15日 | 补丁版本 |
 | 3.2.2       | 2026年7月15日  | 2026年7月31日  | 正式版本 |
 | 3.2.1       | 2026年4月15日  | 2026年5月6日   | 正式版本 |
-| 3.2.0       | 2025年12月08日 | 2026年1月     | 正式版本 |
+| 3.2.0       | 2025年12月08日 | 2026年1月22日 | 正式版本 |
 
-注：3.2.0版本在[gitcode（AtomGit）](https://gitcode.com/Ascend/triton-ascend/releases) 上归档，3.2.1版本及以上均已迁移至[github](https://github.com/triton-lang/triton-ascend/releases)。
+注：3.2.0版本在[gitcode（AtomGit）](https://gitcode.com/Ascend/triton-ascend/releases) 上归档，3.2.1版本及以上均已迁移至[GitHub](https://github.com/triton-lang/triton-ascend/releases)。
 
 ## 版本发布策略
 
@@ -31,7 +31,7 @@ Triton Ascend遵循 [PEP 440](https://peps.python.org/pep-0440/) 版本规范，
 ### 分支策略
 
 - `main` 分支为最新开发分支，跟踪最新上游Triton版本
-- 每个发布版本创建对应的发布开发分支（如 `release/3.2.x`），与社区发布具有相同的commit id
+- 每个发布版本创建对应的发布开发分支（如 `release/3.2.x`），与社区发布具有相同的commit ID
 - 功能开发应在fork仓库中进行，通过 `PR` 合入Triton Ascend仓库
 
 ### 维护分支与生命周期
@@ -79,7 +79,7 @@ Triton Ascend遵循 [PEP 440](https://peps.python.org/pep-0440/) 版本规范，
   <thead>
     <tr>
       <th rowspan="2">Triton Ascend</th>
-      <th colspan="8" style="text-align:left">TorchNPU安装包版本</th>
+      <th colspan="6" style="text-align:left">TorchNPU安装包版本</th>
     </tr>
     <tr>
       <td>2.6.0</td>

@@ -39,7 +39,7 @@ msprof op --kernel-name=_layer_norm_fwd_fused python3 03-layer-norm.py
 
 ```bash
 # source simulator路径
-export LD_LIBRARY_PATH=$HOME/CANN/Install_CANN/Ascend/ascend_toolkit/latest/tools/simulator/{soc-version}/lib:$LD_LIBRARY_PATH
+export LD_LIBRARY_PATH=$CANN_INSTALL_PATH/Ascend/ascend_toolkit/latest/tools/simulator/{soc-version}/lib:$LD_LIBRARY_PATH
 # 执行算子仿真流水图采集
 msprof op simulator --kernel-name=_layer_norm_fwd_fused --soc-version={soc-version} python3 03-layer-norm.py
 ```
@@ -115,7 +115,7 @@ visualize_data.bin支持在MindStudio Insight可视化呈现：
 [WARN] Lack of code info of files
 ```
 
-Triton算子无需手动添加`-g`，Triton Ascend后端通过环境变量`TRITON_DISABLE_LINE_INFO`控制是否在`bishengir-compile`命令中追加`--enable-debug-info=true`。注意Triton Ascend默认值为`true`（即默认**关闭**行号信息，与社区Triton默认开启相反），需显式置为`False`：
+Triton算子无需手动添加`-g`，Triton Ascend后端通过环境变量`TRITON_DISABLE_LINE_INFO`控制是否在`bishengir-compile`命令中追加`--enable-debug-info=true`。注意Triton Ascend默认值为`true`（即默认**关闭**行号信息，与社区Triton默认开启相反），需显式置为`0`（等价于`false`）：
 
 ```bash
 export TRITON_DISABLE_LINE_INFO=0

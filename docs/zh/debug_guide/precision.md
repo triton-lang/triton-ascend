@@ -6,15 +6,15 @@
 
 ### 基本步骤
 
-1. **获取参考结果**（Golden）：使用等价Torch算子在CPU/GPU/NPU上计算结果或者相同Triton算子在CPU/GPU上的计算结果
+1. **获取参考结果**（Golden）：使用等价Torch算子在CPU/GPU/NPU上计算结果或者相同Triton算子在CPU/GPU上的计算结果。
 
-2. **获取Triton结果**：在昇腾NPU上运行Triton kernel得到计算结果
+2. **获取Triton结果**：在昇腾NPU上运行Triton kernel得到计算结果。
 
-3. **对比判断**：使用`torch.testing.assert_close`判断是否满足精度要求
+3. **对比判断**：使用`torch.testing.assert_close`判断是否满足精度要求。
 
 ### 示例：向量加法（Vector Add）
 
-```text
+```python
 import torch
 import torch_npu
 import triton
@@ -46,16 +46,19 @@ def test_vector_add(n, dtype):
 
     triton_cal = triton_func(x, y)
 
-    # 4. 精度对比
+    # 4. 精度对比（compare_precision 定义见第 2 节，需先定义）
     compare_precision(triton_cal.cpu(), torch_ref)
 
 # 5. 运行测试
-test_vector_add(16,torch.float16)
+test_vector_add(16, torch.float16)
 ```
 
 ## 2. 精度对比函数
 
 ```python
+import torch
+
+
 def compare_precision(cal, ref, rtol=1e-3, atol=1e-3):
     """
     精度对比函数：根据数据类型选择合适的比对策略。

@@ -151,14 +151,14 @@ Each work item should contain the following key information:
 - **Meaning**: Associated GitHub Issue
 - **Format**: `Issue: <Issue link>`
 - **Usage**: Track detailed design and discussion
-- **Example**: `Issue: https://github.com/triton-lang/triton-ascend/issues`
+- **Example**: `Issue: [Triton-Ascend Issues](https://github.com/triton-lang/triton-ascend/issues)`
 
 ### 4.4 PR (Pull Request)
 
 - **Meaning**: Related implementation PR
 - **Format**: `PR: <PR link>`
 - **Usage**: Link implementation work
-- **Example**: `PR: https://github.com/triton-lang/triton-ascend/pulls`
+- **Example**: `PR: [Triton-Ascend Pull Requests](https://github.com/triton-lang/triton-ascend/pulls)`
 
 ## 5. Optional Supplementary Content
 

@@ -7,6 +7,7 @@ This module always launches a complete baseline or candidate executable.
 from collections import namedtuple
 from copy import deepcopy
 from dataclasses import dataclass, field
+from functools import partial
 import hashlib
 import json
 import math
@@ -116,12 +117,14 @@ def _baseline_options(values):
 
 
 def _available_vector_cores(fn, device):
-    # Keep the snapshot with the device's JIT cache, and refresh changed limits.
+    # Like an initialized launcher, keep the device limit for this JIT cache's
+    # lifetime. Set NPU_DEVICE_LIMIT before using the device; clearing the device
+    # cache also discards this snapshot.
     cache = fn.device_caches[device][1]
-    limit = os.getenv("NPU_DEVICE_LIMIT")
     saved = cache.get("block_auto_vector_cores")
-    if saved is None or saved[0] != limit:
+    if saved is None:
         from triton.runtime import driver
+        limit = os.getenv("NPU_DEVICE_LIMIT")
         properties = driver.active.utils.get_device_properties(device)
         saved = (limit, properties["num_vectorcore"])
         cache["block_auto_vector_cores"] = saved
@@ -249,8 +252,86 @@ class _BaselineFuture:
         return baseline
 
 
+class _BatchLaunchCache(dict):
+    """Reset the bound launch policy when its device's key cache is cleared."""
+
+    reset_launch = None
+
+    def clear(self):
+        super().clear()
+        if self.reset_launch is not None:
+            self.reset_launch()
+
+
+def _bind_small_grid_launch(jit_tail, fallback, vector_cores):
+    """Use the prepared Vector limit directly, without a per-grid decision cache."""
+
+    def launch(args, kwargs, grid, warmup, device, stream):
+        factor = kwargs.get("block_batching_factor", "auto")
+        if factor == 1:
+            return jit_tail(args, kwargs, grid, warmup, device, stream)
+        if factor == "auto" and type(grid) is tuple:
+            dims = len(grid)
+            if dims == 1:
+                blocks = grid[0]
+                small = type(blocks) is int and 0 < blocks <= vector_cores
+            elif dims == 2:
+                x, y = grid
+                small = (type(x) is int and type(y) is int and 0 < x <= vector_cores and 0 < y <= vector_cores
+                         and x * y <= vector_cores)
+            elif dims == 3:
+                x, y, z = grid
+                small = (type(x) is int and type(y) is int and type(z) is int and 0 < x <= vector_cores
+                         and 0 < y <= vector_cores and 0 < z <= vector_cores and x * y * z <= vector_cores)
+            else:
+                small = False
+            if small:
+                if "block_batching_factor" in kwargs or "block_auto_contract" in kwargs:
+                    kwargs = _baseline_options(kwargs)
+                return jit_tail(args, kwargs, grid, warmup, device, stream)
+        return fallback(args, kwargs, grid, warmup, device, stream)
+
+    return launch
+
+
 class _BatchLaunchHandler:
     """Block-batching policy behind the existing backend JIT continuation."""
+
+    @staticmethod
+    def create_key_cache():
+        return _BatchLaunchCache()
+
+    def bind(self, fn, backend, jit_tail, cache):
+        """Bind the Vector threshold once when an automatic launch needs it."""
+        from triton import knobs
+        from triton.runtime.autotuner import _autotuning_kernel
+        from .reuse.config import enabled
+
+        fallback = partial(self.run, fn, backend=backend, jit_tail=jit_tail)
+        if (enabled() or "block_batching_factor" in fn.arg_names or knobs.ascend.compile_only
+                or getattr(getattr(fn, "ASTSource", None), "frontend_kind", "triton") != "triton"
+                or not supports_target(backend.target.arch)):
+            return fallback
+
+        def initialize(args, kwargs, grid, warmup, device, stream):
+            factor = kwargs.get("block_batching_factor", "auto")
+            if factor == 1:
+                return jit_tail(args, kwargs, grid, warmup, device, stream)
+            if (factor == "auto" and type(grid) is tuple and 1 <= len(grid) <= 3
+                    and all(type(n) is int and 0 < n <= 2147483647 for n in grid)):
+                if max(grid) == 1:
+                    return jit_tail(args, _baseline_options(kwargs), grid, warmup, device, stream)
+                if (("block_batching_factor" in kwargs or _autotuning_kernel.get() is not fn.fn)
+                        and _capture_state() is False):
+                    # Device properties are resolved once, before preparing the
+                    # hot continuation. New tuple grids then need no cache entry.
+                    vector_cores = _available_vector_cores(fn, device)
+                    backend.jit_run = _bind_small_grid_launch(jit_tail, fallback, vector_cores)
+                    return backend.jit_run(args, kwargs, grid, warmup, device, stream)
+            return fallback(args, kwargs, grid, warmup, device, stream)
+
+        cache.reset_launch = lambda: setattr(backend, "jit_run", initialize)
+        return initialize
 
     def run(self, fn, args, kwargs, grid, warmup, device, stream, backend, jit_tail):
         if (kwargs.get("block_batching_factor", "auto") == "auto" and "block_batching_factor" not in fn.arg_names
@@ -258,10 +339,8 @@ class _BatchLaunchHandler:
                 and all(type(n) is int and 0 < n <= 2147483647 for n in grid)):
             blocks = math.prod(grid)
             saved = fn.device_caches[device][1].get("block_auto_vector_cores")
-            # Recheck this launch's grid against the existing device snapshot.
-            # Cold or changed limits use normal preparation, which validates
-            # and refreshes the snapshot without querying devices in capture.
-            if blocks == 1 or (saved is not None and blocks <= saved[1] and saved[0] == os.getenv("NPU_DEVICE_LIMIT")):
+            # Lists and callers without a bound runner retain the snapshot path.
+            if blocks == 1 or (saved is not None and blocks <= saved[1]):
                 from .reuse.config import enabled
 
                 if not enabled():

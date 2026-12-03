@@ -3,11 +3,12 @@
 import ast
 from contextvars import ContextVar
 import importlib
+from functools import partial
 from pathlib import Path
 import shutil
 import subprocess
 import sys
-from types import ModuleType, SimpleNamespace
+from types import MethodType, ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -33,15 +34,18 @@ def jit_source(tmp_path_factory):
     tree = ast.parse(path.read_text())
     key = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "compute_cache_key")
     cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "JITFunction")
-    tail = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "_run_jit_tail")
-    return ast.Module(body=[key, tail], type_ignores=[])
+    methods = [
+        n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in ("create_binder", "run", "_run_jit_tail")
+    ]
+    return ast.Module(body=[key, *methods], type_ignores=[])
 
 
 @pytest.fixture
 def host(monkeypatch, jit_source):
     knobs = SimpleNamespace(ascend=SimpleNamespace(compile_only=False),
                             runtime=SimpleNamespace(launch_enter_hook=None, launch_exit_hook=None))
-    namespace = dict(knobs=knobs, is_namedtuple=lambda value: False, JITCallable=type("JITCallable", (), {}))
+    namespace = dict(knobs=knobs, is_namedtuple=lambda value: False, JITCallable=type("JITCallable", (), {}),
+                     partial=partial, __package__="triton.runtime")
     exec(compile(jit_source, "packaged-jit.py", "exec"), namespace)
     package = "_small_grid_test"
 
@@ -73,9 +77,10 @@ def host(monkeypatch, jit_source):
         events.append("bind")
         return dict(x=x, n=n), [("*fp32", None), ("i32", None)], options
 
-    fn = SimpleNamespace(fn=lambda: None, arg_names=["x", "n"], cache_key="source", used_global_vals={},
-                         device_caches={d: [{}, {}, None, backend, bind]
-                                        for d in (0, 1)})
+    fn = SimpleNamespace(
+        fn=lambda: None, arg_names=["x", "n"], cache_key="source", used_global_vals={},
+        device_caches={d: [{}, batching.get_launch_handler().create_key_cache(), None, backend, bind]
+                       for d in (0, 1)})
     fn._pack_args = lambda backend, kwargs, bound, spec, options: (options, {}, {}, {})
 
     def compile_kernel(key, signature, device, constexprs, options, attrs, warmup):
@@ -96,13 +101,20 @@ def host(monkeypatch, jit_source):
 
     fn._do_compile = compile_kernel
     tensor = SimpleNamespace(dtype="float32", shape=(4096, ), stride=lambda: (1, ), storage_offset=lambda: 0)
+    launches = {}
 
     def run(grid, *, warmup=False, device=0, **options):
-        return batching.get_launch_handler().run(fn, (tensor, 4096), options, grid, warmup, device, 42, backend,
-                                                 lambda *a, **k: namespace["_run_jit_tail"](fn, *a, **k))
+        if device not in launches:
+            tail = lambda *a, **k: namespace["_run_jit_tail"](fn, *a, **k)
+            device_backend = SimpleNamespace(**vars(backend))
+            fn.device_caches[device][3] = device_backend
+            device_backend.jit_run = batching.get_launch_handler().bind(fn, device_backend, tail,
+                                                                        fn.device_caches[device][1])
+            launches[device] = device_backend
+        return launches[device].jit_run((tensor, 4096), options, grid, warmup, device, 42)
 
     return SimpleNamespace(run=run, events=events, state=state, fn=fn, batching=batching, backend=backend,
-                           properties=properties, scope=scope)
+                           properties=properties, scope=scope, namespace=namespace, module=module, tensor=tensor)
 
 
 @pytest.mark.parametrize("mode", ["aiv", "aic", "mix"])
@@ -180,7 +192,6 @@ def test_single_block_needs_no_device_snapshot(host, monkeypatch):
 
 
 def test_warm_small_grid_keeps_dynamic_reuse_owner(host, monkeypatch):
-    host.run((28, ))
     package = host.batching.__package__
     monkeypatch.setattr(sys.modules[package + ".reuse.config"], "enabled", lambda: True)
     handler = SimpleNamespace(run=Mock(return_value="reused"))
@@ -193,13 +204,16 @@ def test_warm_small_grid_keeps_dynamic_reuse_owner(host, monkeypatch):
 
 @pytest.mark.parametrize("factor", [1, 2, 4, "auto"])
 def test_fast_path_preserves_explicit_factors_and_kernel_arguments(host, monkeypatch, factor):
-    host.run((28, ))
     if factor == "auto":
         host.fn.arg_names.append("block_batching_factor")
+    host.run((28, ))
     prepare = Mock(wraps=host.batching._prepare_launch)
     monkeypatch.setattr(host.batching, "_prepare_launch", prepare)
     host.run((28, ), block_batching_factor=factor)
-    prepare.assert_called_once()
+    if factor == 1:
+        prepare.assert_not_called()
+    else:
+        prepare.assert_called_once()
 
 
 def test_auto_warm_launch_keeps_plain_capture_cache_ready(host, monkeypatch):
@@ -239,7 +253,7 @@ def test_consumed_compile_request_does_not_retry_or_launch(host):
     assert host.events == ["bind", ("compile", False, False)]
 
 
-def test_device_limit_refresh_and_cache_lifetime(host, monkeypatch):
+def test_device_limit_snapshot_and_cache_lifetime(host, monkeypatch):
     for grid in (16, 28, 56):
         host.run((grid, ))
     host.properties.assert_called_once_with(0)
@@ -247,12 +261,76 @@ def test_device_limit_refresh_and_cache_lifetime(host, monkeypatch):
     assert host.properties.call_count == 2
     monkeypatch.setenv("NPU_DEVICE_LIMIT", "8,16")
     host.properties.return_value = dict(num_aicore=8, num_vectorcore=16)
+    # Existing launchers and their small-grid policy retain their snapshot.
+    assert host.run((28, )).function is False
+    assert host.run((17, )).function is False
+    assert host.properties.call_count == 2
+    host.fn.device_caches[0][1].clear()
     assert host.run((16, )).function is False
     assert host.run((17, )).function is True
     assert host.properties.call_count == 3
     host.fn.device_caches[0][1].clear()
     host.run((16, ))
     assert host.properties.call_count == 4
+
+
+@pytest.mark.parametrize("explicit_auto", [False, True])
+def test_cached_small_grid_does_not_read_or_revalidate_policy(host, monkeypatch, explicit_auto):
+    options = dict(block_batching_factor="auto") if explicit_auto else {}
+    baseline = host.run((2, 7, 4), **options)
+    forbidden = Mock(side_effect=AssertionError("repeated launch policy work"))
+    monkeypatch.setattr(host.batching, "_prepare_launch", forbidden)
+    monkeypatch.setattr(host.batching.os, "getenv", forbidden)
+    monkeypatch.setattr(host.batching.math, "prod", forbidden)
+    monkeypatch.setattr(sys.modules[host.batching.__package__ + ".reuse.config"], "enabled", forbidden)
+    host.properties.side_effect = forbidden
+    host.events.clear()
+    assert host.run((2, 7, 4), **options) is baseline
+    assert host.events == ["bind", ("launch", False, (2, 7, 4))]
+    forbidden.assert_not_called()
+
+
+def test_cached_small_grid_does_not_retry_a_failed_launch(host):
+    kernel = host.run((28, ))
+    kernel.run = Mock(side_effect=TypeError("launch failed"))
+    with pytest.raises(TypeError, match="launch failed"):
+        host.run((28, ))
+    kernel.run.assert_called_once()
+
+
+def test_cached_grid_preserves_changed_options_and_list_mutation(host):
+    baseline = host.run((28, ))
+    assert host.run((28, ), enable_hivm_batch_matmul=True) is not baseline
+    assert host.run((28, )) is baseline
+    grid = [28]
+    assert host.run(grid).function is False
+    grid[0] = 256
+    assert host.run(grid).function is True
+
+
+@pytest.mark.parametrize("bind_handler", [False, True])
+def test_packaged_jit_prepares_backend_runner_once(host, bind_handler):
+    fn, namespace, backend = host.fn, host.namespace, host.backend
+    handler = host.batching.get_launch_handler()
+    if not bind_handler:
+        handler = SimpleNamespace(run=handler.run)
+    backend.get_jit_reuse_handler = Mock(return_value=handler)
+    namespace["driver"] = SimpleNamespace(active=SimpleNamespace(
+        get_current_device=lambda: 0, get_current_stream=lambda device: 42, get_current_target=lambda: backend.target))
+    namespace["create_function_from_signature"] = lambda *args: fn.device_caches[0][4]
+    host.module("triton.compiler", CompiledKernel=object, compile=lambda: None,
+                ASTSource=SimpleNamespace(frontend_kind="triton"), make_backend=lambda target: backend)
+    fn.signature, fn.params, fn.debug, fn.pre_run_hooks = None, [], False, []
+    namespace["knobs"].runtime.debug = False
+    namespace["knobs"].compilation = SimpleNamespace(instrumentation_mode=None)
+    fn._run_jit_tail = MethodType(namespace["_run_jit_tail"], fn)
+    fn.device_caches[0] = namespace["create_binder"](fn)
+    assert callable(backend.jit_run)
+    for _ in range(3):
+        namespace["run"](fn, host.tensor, 4096, grid=(28, ), warmup=False)
+    backend.get_jit_reuse_handler.assert_called_once()
+    assert host.events.count("bind") == 3
+    assert len([event for event in host.events if isinstance(event, tuple) and event[0] == "launch"]) == 3
 
 
 def test_explicit_factors_and_autotune_do_not_query_new_policy(host):

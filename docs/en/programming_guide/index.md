@@ -11,7 +11,7 @@ This guide separates common development rules and operator-specific development 
 - [Cube Operator Development](./cube_operator.md) describes operators whose main computation is `tl.dot`, matrix multiplication, or batched matrix multiplication.
 - [CV Fusion Operator Development](./cv_fusion_operator.md) describes operators that combine Cube computation with Vector post-processing, reductions, softmax, or cross-core coordination.
 
-For simple operators, refer to this repository's `docs/en/examples/` and `third_party/ascend/tutorials/`. For complex operators, refer to complete optimization cases in `tutorial/best_practice/` of [Ascend/triton-ascend-ops](https://github.com/Ascend/triton-ascend-ops).
+For simple operators, refer to this repository's [docs/en/examples/](https://github.com/triton-lang/triton-ascend/tree/main/docs/en/examples) and [third_party/ascend/tutorials/](https://github.com/triton-lang/triton-ascend/tree/main/third_party/ascend/tutorials). For complex operators, refer to complete optimization cases in `tutorial/best_practice/` of [Ascend/triton-ascend-ops](https://github.com/Ascend/triton-ascend-ops).
 
 ## Common Multi-Core Task Parallelism
 
@@ -91,6 +91,7 @@ def _attn_fwd(Q, K, V, M, Out, acc, scale,
 Take **add_kernel** as an example. The variables and operations determine the on-chip memory usage. You can change the value of **BLOCK_SIZE** to adjust the size of the data block in the loop and the size of the intermediate result. If the upper limit is exceeded, the expected usage size is displayed and an error is reported during operator compilation. To achieve the maximum compute-to-memory ratio, **BLOCK_SIZE** needs to be as large as possible without exceeding the on-chip space. You can set different **BLOCK_SIZE** values in advance by using [autotune](../examples/06_autotune_example.md) of Triton Ascend. The optimal setting is automatically selected during running.
 
 ```python
+import triton
 import triton.language as tl
 
 @triton.jit
@@ -129,18 +130,18 @@ def add_kernel(x_ptr,
 [Description] Various operations on tensors with shapes (2048,3) and (2048,1) in the model suffer noticeable performance degradation due to automatic padding. In this case, consider transposing the alignment axis to a lower dimension, and transpose it back to the original state only when storing, thereby avoiding automatic padding and improving computation speed.
 Since the transpose operation itself is also affected by the automatic padding rule, special techniques are needed to avoid padding. The following lists a "borrowing axis for transpose" tip, applicable to the scenario where **tensor.numel() % 256Byte == 0**:
 
-- Note: VV operators indicate that only Vector Core is used during operator computation. CV operators indicate that both AI Core and Vector Core are used during operator computation.
+- Note: VV operators indicate that only Vector Core is used during operator computation. CV operators indicate that both Cube Core and Vector Core are used during operator computation.
 - Example
 
 ```python
 # conv_state = tensor([2048, 3], bfloat16)
 conv_state = tl.load(conv_state_ptr + conv_batch_offs * conv_batch_stride + doffs * 3 + tl.arange(0, 2048 * 3)) # It is considered as the 1D tensor load. In this case, numel is aligned and no padding is performed.
-conv_state_T = conv_state.reshape(128, 16 * 3).transpose().reshape(16, 3 * 128).transpose().reshape(3 * 2048,) # The long axis (2048) is split into an aligned axis (16) and lent to the short axis (3) to align the two axes.
+conv_state_T = conv_state.reshape(128, 16 * 3).trans().reshape(16, 3 * 128).trans().reshape(3 * 2048,) # The long axis (2048) is split into an aligned axis (16) and lent to the short axis (3) to align the two axes.
 ```
 
 ### Transferring Data to the UB and Then Selecting the Target Value from the UB
 
-[Description] In the discrete scenario of the NPU, data can be transferred to the UB and then the target value can be selected from **share**.
+[Description] In the discrete scenario of the NPU, data can be transferred to the UB and then the target value can be selected from UB.
 
 - Example
 
@@ -307,7 +308,7 @@ Developers only need to provide a few base configurations (such as BLOCK_SIZE), 
         enable_ubuf_saving=[True, False] # Optional, already included by default
     )
     @triton.jit
-    def add_kernel(x_ptr, y_ptr, output_ptr, n_elements, BLOCK_SIZE: tl.constexpr, **META):
+    def add_kernel(x_ptr, y_ptr, output_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
         pid = tl.program_id(axis=0)
         block_start = pid * BLOCK_SIZE
         offsets = block_start + tl.arange(0, BLOCK_SIZE)
@@ -329,7 +330,7 @@ The following is the Triton compilation failure log echoed by pytest: the `E` at
 ```text
 E triton.compiler.errors.MLIRCompilationError:
 E ///--------------------- [ERROR][Triton][BEG]-------------------------
-E [ConvertLinalgRToBinary] encounters error:
+E [ConvertLinalgIRToBinary] encounters error:
 E loc("/tmp/tmpsb6qkdih/kernel.ttadapter.mlir":2:1): error: Failed to run BishengHIR pipeline
 E
 E loc("/tmp/tmpsb6qkdih/kernel.ttadapter.mlir":3:3): error: ub overflow, requires 3072256 bits while 1572864 bits available! (possible reason
@@ -349,7 +350,7 @@ The key log fields are interpreted as follows:
 | Log Key Field | Meaning |
 | --- | --- |
 | `triton.compiler.errors.MLIRCompilationError` | Compilation error thrown by the Triton compiler during the MLIR compilation phase; the kernel did not generate an executable binary |
-| `[ConvertLinalgRToBinary] encounters error`, `Failed to run BishengHIR pipeline` | The Ascend backend failed during the MLIR-to-binary conversion phase |
+| `[ConvertLinalgIRToBinary] encounters error`, `Failed to run BishengHIR pipeline` | The Ascend backend failed during the MLIR-to-binary conversion phase |
 | `ub overflow` | UB (Unified Buffer) overflow: the estimated on-chip buffer requirement during compilation exceeds the hardware capacity limit |
 | `requires 3072256 bits` | UB bits required for a single tile in this compilation: 3,072,256 bits (approximately 375 KB) |
 | `1572864 bits available` | Current hardware available UB upper limit: 1,572,864 bits, i.e., 192 KB (Atlas A2 products) |
@@ -402,8 +403,8 @@ Process in the following order; recompile and verify after each step; stop once 
     ```python
     @triton.autotune(
         configs=[
-            triton.Config({'BLOCK_SIZE': 1024}, multibuffer=False),
-            triton.Config({'BLOCK_SIZE': 2048}, multibuffer=False),
+            triton.Config({'BLOCK_SIZE': 1024, 'multibuffer': False}),
+            triton.Config({'BLOCK_SIZE': 2048, 'multibuffer': False}),
         ],
         key=['n_elements'],
     )
@@ -433,7 +434,7 @@ Process in the following order; recompile and verify after each step; stop once 
 | --- | --- |
 | Estimate UB usage before coding | The UB usage (bit) of a single tile ≈ number of tile elements × bytes per element × number of buffer copies × 8; in practice, additional intermediate tensors and alignment overhead must be added, so leave sufficient margin. It is recommended to start with BLOCK_SIZE_SUB from 1024 to 4096 and verify with autotune |
 | Prioritize autotune | Use `triton.autotune` to enumerate multiple BLOCK_SIZE configurations (including the `multibuffer` switch), and let the runtime automatically select the combination that does not overflow and has the best performance, avoiding manual trial and error (see the "triton.autotune Automatic Tuning" section of this document) |
-| Pay attention to multi-buffer impact | The compiler enables parallel storage and computation by default (`multiBuffer=True`), and multi-buffering increases UB usage proportionally with the number of buffer copies; when UB is tight, set `multibuffer=False` in Config (see the "Parallel Storage and Computation" section of this document) |
+| Pay attention to multi-buffer impact | The compiler enables parallel storage and computation by default (`multiBuffer=True`), and multi-buffering increases UB usage proportionally with the number of buffer copies; when UB is tight, set `multibuffer=False` in the Config kwargs dictionary (see the "Parallel Storage and Computation" section of this document) |
 | Batch processing for long sequences | When the sequence length causes the estimated usage of a single tile to approach or exceed the UB limit, use a for loop within the kernel to load/compute/store in blocks along the sequence dimension, avoiding transferring the entire segment at once |
 
 UB usage estimation example: With 65,536 float32 elements (4 bytes) and double buffering (2 copies), a single tensor requires 65,536 × 4 × 2 × 8 = 4,194,304 bits, which already exceeds the Atlas A2 products available 1,572,864 bits; based on the Atlas A2 products 1,572,864 bits limit, the theoretical upper limit for a single float16 tensor with double buffering is approximately 49,152 elements (1,572,864 ÷ 8 ÷ 2 ÷ 2 = 49,152).
@@ -645,8 +646,8 @@ def matmul_kernel(a_ptr, b_ptr, c_ptr, M, N, K,
     # 3. Loop over the K dimension to perform accumulation.
     accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float16)
     for k in range(0, K, BLOCK_K):
-        a = tl.load(a_ptrs, mask=(offs_am[:, None] < M) & (offs_k[None, :] < K))
-        b = tl.load(b_ptrs, mask=(offs_k[:, None] < K) & (offs_bn[None, :] < N))
+        a = tl.load(a_ptrs, mask=(offs_am[:, None] < M) & (offs_k[None, :] + k < K), other=0.0)
+        b = tl.load(b_ptrs, mask=(offs_k[:, None] + k < K) & (offs_bn[None, :] < N), other=0.0)
         accumulator += tl.dot(a, b)
 
         a_ptrs += BLOCK_K * stride_ak

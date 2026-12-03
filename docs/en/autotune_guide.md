@@ -302,7 +302,7 @@ In the standard community style, users enumerate all candidate configurations ma
     key=["M", "N", "K"],
 )
 @triton.jit
-def matmul_kernel(a, b, M, N, K, BLOCK_M, BLOCK_N, BLOCK_K, GROUP_SIZE_M):
+def matmul_kernel(a, b, M, N, K, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr, GROUP_SIZE_M: tl.constexpr):
     ...
 ```
 
@@ -331,7 +331,7 @@ In Triton Ascend, if you still want to use manual enumeration, you can also put 
     key=["M", "N", "K"],
 )
 @triton.jit
-def matmul_kernel(a, b, M, N, K, BLOCK_M, BLOCK_N, BLOCK_K, GROUP_SIZE_M):
+def matmul_kernel(a, b, M, N, K, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr, GROUP_SIZE_M: tl.constexpr):
     ...
 ```
 
@@ -349,7 +349,7 @@ If you want tiling parameters to continue being generated automatically through 
     },
 )
 @triton.jit
-def matmul_kernel(a, b, M, N, K, BLOCK_M, BLOCK_N, BLOCK_K, GROUP_SIZE_M):
+def matmul_kernel(a, b, M, N, K, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr, GROUP_SIZE_M: tl.constexpr):
     ...
 
 

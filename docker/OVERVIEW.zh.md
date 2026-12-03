@@ -111,17 +111,10 @@ Tag遵循以下格式：<br/>
 ## 运行Triton-Ascend容器
 
 ```bash
-# 假设您的NPU设备型号是A3,且设备安装在/dev/davinci1上，并且您的NPU驱动程序安装在/usr/local/Ascend上：
+# 假设您的NPU设备型号是A3,且设备安装在/dev/davinci0上，并且您的NPU驱动程序安装在/usr/local/Ascend上：
 docker run -u 0 -dit --shm-size=512g --name=triton-ascend_container \
 --security-opt seccomp=unconfined \
 --device=/dev/davinci0 \
---device=/dev/davinci1 \
---device=/dev/davinci2 \
---device=/dev/davinci3 \
---device=/dev/davinci4 \
---device=/dev/davinci5 \
---device=/dev/davinci6 \
---device=/dev/davinci7 \
 --device=/dev/davinci_manager \
 --device=/dev/devmm_svm \
 --device=/dev/hisi_hdc \

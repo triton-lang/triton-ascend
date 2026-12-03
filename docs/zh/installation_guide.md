@@ -4,6 +4,16 @@
 
 本指南指导开发者在**Ubuntu**环境下安装**Triton Ascend**，涵盖快速安装、源码安装及镜像安装三种方式，并包含环境验证与常见问题排查。
 
+## 安装方式概览
+
+本文档提供以下三种安装方式，安装前请先完成[环境准备](#environment-preparation)：
+
+- [快速安装](#quick-installation)
+- [源码安装](#install-from-source)
+- [镜像安装](#container-image-installation)
+
+<a id="environment-preparation"></a>
+
 ## 环境准备
 
 **硬件要求**
@@ -23,6 +33,8 @@
 - TorchNPU版本：2.10.0.post7
 
 注：更多配套关系请参考[版本说明表](./release_note.md#version-compatibility-matrix)。
+
+<a id="quick-installation"></a>
 
 ## 快速安装
 
@@ -70,13 +82,11 @@ pip install -e . --extra-index-url=https://repo.huaweicloud.com/repository/pypi/
     git apply llvm_patch_f6ded0b.patch
     ```
 
-2. **构建LLVM**：路径`/path/llvm-install`为用户规划的LLVM安装路径，需根据实际调整；路径`{PATH_TO}`为第一步中检出LLVM源码的路径。
+2. **构建LLVM**：路径`/path/llvm-install`为用户规划的LLVM安装路径，需根据实际调整。
 
     ```bash
     export LLVM_INSTALL_PREFIX=/path/llvm-install
-    cd {PATH_TO}/llvm-project
-    mkdir build
-    cd build
+    mkdir build && cd build
     cmake ../llvm \
         -G Ninja \
         -DCMAKE_C_COMPILER=/usr/bin/clang-15 \
@@ -90,7 +100,7 @@ pip install -e . --extra-index-url=https://repo.huaweicloud.com/repository/pypi/
         -DCMAKE_INSTALL_PREFIX=${LLVM_INSTALL_PREFIX}
     ninja install
 
-    cp  {PATH_TO}/llvm-project/build/bin/FileCheck ${LLVM_INSTALL_PREFIX}/bin/FileCheck
+    cp bin/FileCheck ${LLVM_INSTALL_PREFIX}/bin/FileCheck
     ```
 
 3. **编译Triton Ascend**：通过配置LLVM路径定位依赖库，启用ccache加速编译，并关闭Proton和单元测试来减少构建开销。
@@ -138,6 +148,8 @@ pip install -e . --extra-index-url=https://repo.huaweicloud.com/repository/pypi/
 
 请参考[shmem项目](https://gitcode.com/cann/shmem) README.md中“安装”->“方式三：源码编译”章节。
 
+<a id="container-image-installation"></a>
+
 ## 镜像安装
 
 **表2**Triton Ascend部分镜像表
@@ -163,13 +175,6 @@ pip install -e . --extra-index-url=https://repo.huaweicloud.com/repository/pypi/
 docker run -u 0 -dit --shm-size=512g --name=triton-ascend_container \
 --security-opt seccomp=unconfined \
 --device=/dev/davinci0 \
---device=/dev/davinci1 \
---device=/dev/davinci2 \
---device=/dev/davinci3 \
---device=/dev/davinci4 \
---device=/dev/davinci5 \
---device=/dev/davinci6 \
---device=/dev/davinci7 \
 --device=/dev/davinci_manager \
 --device=/dev/devmm_svm \
 --device=/dev/hisi_hdc \
@@ -200,7 +205,7 @@ python3 -c "import triton.backends.ascend as ascend;print('triton-ascend version
 
 如果输出：
 
-```bash
+```output
 triton-ascend version: 版本号
 ```
 
@@ -218,9 +223,10 @@ python3 ./triton-ascend/third_party/ascend/tutorials/01-vector-add.py
 观察到类似的输出即说明环境配置正确：
 
 ``` output
-tensor([0.8329, 1.0024, 1.3639,  ..., 1.0796, 1.0406, 1.5811], device='npu:0')
-tensor([0.8329, 1.0024, 1.3639,  ..., 1.0796, 1.0406, 1.5811], device='npu:0')
+output_torch: tensor([0.8329, 1.0024, 1.3639,  ..., 1.0796, 1.0406, 1.5811], device='npu:0')
+output_triton: tensor([0.8329, 1.0024, 1.3639,  ..., 1.0796, 1.0406, 1.5811], device='npu:0')
 The maximum difference between torch and triton is 0.0
+======Vector Add Test Passed!======
 ```
 
 ### 运行单元测试（可选）

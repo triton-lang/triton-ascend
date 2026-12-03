@@ -5,10 +5,10 @@ Use GitHub Issues to track and manage each organization's plans and mid-to-long-
 Below is a complete Roadmap Issue example demonstrating the practical application of all recommended elements. It is recommended to review this example first for an overall impression, then read the detailed specification instructions that follow.
 
 ```markdown
-Create Issue title: [Roadmap] Triton-Ascend Roadmap 2026 Q2
+Create Issue title: [Roadmap] Triton Ascend Roadmap 2026 Q2
 
 ---
-# Triton-Ascend Roadmap 2026 Q2
+# Triton Ascend Roadmap 2026 Q2
 
 This quarter focuses on upstream Triton compatibility alignment, Ascend NPU backend performance optimization, and operator coverage expansion, continuously improving compiler stability and ecosystem integration capability.
 
@@ -59,7 +59,7 @@ Issue: [Related Issue link]
 
 ## Sub-issues
 
-[Triton-Ascend Roadmap 2026 Q1 #xxx](link)
+[Triton Ascend Roadmap 2026 Q1 #xxx](link)
 [FP8 Support Phase 2 #xxx](link)
 
 ```
@@ -70,8 +70,8 @@ Issue: [Related Issue link]
 
 **Examples:**
 
-- `[Roadmap] Triton-Ascend Roadmap 2026 Q2`
-- `[Roadmap] Triton-Ascend Roadmap 2026 H1`
+- `[Roadmap] Triton Ascend Roadmap 2026 Q2`
+- `[Roadmap] Triton Ascend Roadmap 2026 H1`
 
 ## 2. Top-level Content
 
@@ -185,6 +185,6 @@ List cross-cycle related Roadmap Issues or breakdown Issues for large work items
 ```markdown
 ## Sub-issues
 
-[Triton-Ascend Roadmap 2026 Q1 #xxx](link)  <!-- Related previous quarter Roadmap -->
+[Triton Ascend Roadmap 2026 Q1 #xxx](link)  <!-- Related previous quarter Roadmap -->
 [FP8 Support Phase 2 #xxx](link)            <!-- Breakdown of a large work item -->
 ```

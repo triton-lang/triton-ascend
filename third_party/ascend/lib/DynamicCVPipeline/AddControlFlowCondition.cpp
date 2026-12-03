@@ -448,6 +448,17 @@ void AddControlFlowConditionPass::runOnOperation() {
            << ", pattern matched: " << patternMatched
            << ", main loops matched: " << mainLoopsMatched << "\n";
   });
+  // The return pattern selects between two alternative pipelines whose mixed
+  // single and double buffered transfers the normal preload scheme does not
+  // model. Bail out of the dynamic CV pipeline (ERRCODE_IGNORED) instead of
+  // rewriting the conditions with the legacy scheme.
+  if (pattern.shape == CrossCoreShape::ReturnPattern) {
+    LDBG("The return pattern is not modelled; falling back with "
+         "ERRCODE_IGNORED.");
+    CVPipeline::setFallbackAttr(module, CVPipeline::ERRCODE_IGNORED);
+    return;
+  }
+
   // The outer main loop scheduling feature is built on the control flow
   // scheme of the upstream implementation: its static ordinal schedule and its
   // native credit handshake are not modelled by the normal preload scheme.

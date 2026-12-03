@@ -26,6 +26,7 @@
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
 #include "bishengir/Dialect/Scope/IR/Scope.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/BuiltinTypes.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
@@ -94,6 +95,21 @@ constexpr unsigned kTreeMaxBlocks = 7;
 constexpr unsigned kForestBuffersPerTransfer = 1;
 constexpr unsigned kForestChains = 4;
 constexpr unsigned kForestBlocks = kForestChains * kShortChainLength;
+
+// The return pattern holds two alternative pipelines of eleven or twelve
+// blocks. Every direction carries a single or a double buffered transfer and
+// exactly three directions are double buffered, the mixed case the normal
+// preload scheme does not model.
+constexpr unsigned kReturnPatternMinBlocks = 11;
+constexpr unsigned kReturnPatternMaxBlocks = 12;
+constexpr unsigned kReturnPatternPipelines = 2;
+// The cross core interactions of the pre-process backward kernel.
+constexpr unsigned kReturnPatternMinDirections = 9;
+constexpr unsigned kReturnPatternMaxDirections = 10;
+constexpr unsigned kReturnPatternDoubledDirections = 3;
+// The number of operations of the pre-process backward kernel that use its
+// output tile in UB; the reduction tile has to be used at least once.
+constexpr unsigned kReturnPatternTileUsers = 12;
 
 // The core of the block that owns `op`: the core of the scope holding it, or
 // the core the op declares itself when it does not live in a scope.
@@ -496,6 +512,140 @@ bool isTreePipeline(const llvm::SmallVector<llvm::SmallVector<Edge>> &succs,
   return true;
 }
 
+// Whether the type is a UB memref of the given tile shape.
+bool isUbTile(Type type, llvm::ArrayRef<int64_t> shape) {
+  auto memref = llvm::dyn_cast<MemRefType>(type);
+  if (!memref || memref.getShape() != shape || !memref.getElementType().isF32())
+    return false;
+  auto space =
+      llvm::dyn_cast_or_null<hivm::AddressSpaceAttr>(memref.getMemorySpace());
+  return space && space.getAddressSpace() == hivm::AddressSpace::UB;
+}
+
+// The operations of the module that use a UB memref of the given tile shape on
+// one of their operands or results.
+unsigned countUbTileUsers(ModuleOp module, llvm::ArrayRef<int64_t> shape) {
+  unsigned users = 0;
+  module.walk([&](Operation *op) {
+    bool uses =
+        llvm::any_of(op->getOperandTypes(),
+                     [&](Type type) { return isUbTile(type, shape); }) ||
+        llvm::any_of(op->getResultTypes(),
+                     [&](Type type) { return isUbTile(type, shape); });
+    if (uses)
+      ++users;
+  });
+  return users;
+}
+
+// The return pattern is the pre-process backward kernel: its output tile in UB
+// is used by twelve operations and its reduction tile by at least one, which
+// narrows the pattern down from the other kernels of the same graph.
+bool hasReturnPatternBuffers(ModuleOp module) {
+  static constexpr int64_t kOutputTile[] = {128, 128};
+  static constexpr int64_t kReductionTile[] = {64, 128};
+  unsigned outputUsers = countUbTileUsers(module, kOutputTile);
+  unsigned reductionUsers = countUbTileUsers(module, kReductionTile);
+  LLVM_DEBUG(DBGS() << "The return pattern holds " << outputUsers
+                    << " users of the output tile and " << reductionUsers
+                    << " users of the reduction tile\n");
+  return outputUsers == kReturnPatternTileUsers && reductionUsers > 0;
+}
+
+// Whether the blocks that carry a condition form the return pattern of the
+// pre_process backward pipeline: two alternative pipelines, each a small
+// acyclic graph whose directions carry single or double buffered transfers.
+// The normal preload scheme models neither the two alternatives nor the mixed
+// buffer counts, so AddControlFlowCondition falls back with ERRCODE_IGNORED
+// when it is seen.
+bool isReturnPattern(const llvm::SmallVector<llvm::SmallVector<Edge>> &succs,
+                     const llvm::SmallDenseSet<unsigned> &blocks,
+                     unsigned &pipelines, unsigned &entries) {
+  if (blocks.size() < kReturnPatternMinBlocks ||
+      blocks.size() > kReturnPatternMaxBlocks) {
+    LLVM_DEBUG(DBGS() << "The return pattern holds " << blocks.size()
+                      << " blocks\n");
+    return false;
+  }
+  // The number of cross core interactions and the buffers they carry.
+  unsigned directions = 0;
+  unsigned bufferCount = 0;
+  for (unsigned node : blocks) {
+    for (const Edge &edge : succs[node]) {
+      // A direction carries a whole single or double buffered transfer.
+      if (edge.buffers.empty() || edge.buffers.size() > kBuffersPerTransfer) {
+        LLVM_DEBUG(DBGS() << "The direction of the block " << node
+                          << " carries " << edge.buffers.size()
+                          << " buffers\n");
+        return false;
+      }
+      bufferCount += edge.buffers.size();
+      ++directions;
+    }
+  }
+
+  // The number of cross core interactions has to stay within the range of the
+  // pre-process backward kernel.
+  if (directions < kReturnPatternMinDirections ||
+      directions > kReturnPatternMaxDirections) {
+    LLVM_DEBUG(DBGS() << "The return pattern holds " << directions
+                      << " cross core directions\n");
+    return false;
+  }
+
+  // The blocks form two pipelines: the number of the weakly connected
+  // components of the graph.
+  llvm::SmallVector<llvm::SmallVector<unsigned>> neighbours(succs.size());
+  for (unsigned node : blocks) {
+    for (const Edge &edge : succs[node]) {
+      if (!blocks.contains(edge.consumer))
+        continue;
+      neighbours[node].push_back(edge.consumer);
+      neighbours[edge.consumer].push_back(node);
+    }
+  }
+  llvm::SmallVector<unsigned> stack;
+  llvm::SmallDenseSet<unsigned> visited;
+  unsigned components = 0;
+  for (unsigned node : blocks) {
+    if (visited.contains(node))
+      continue;
+    ++components;
+    visited.insert(node);
+    stack.push_back(node);
+    while (!stack.empty()) {
+      unsigned current = stack.pop_back_val();
+      for (unsigned neighbour : neighbours[current])
+        if (visited.insert(neighbour).second)
+          stack.push_back(neighbour);
+    }
+  }
+  if (components != kReturnPatternPipelines) {
+    LLVM_DEBUG(DBGS() << "The return pattern holds " << components
+                      << " components and not " << kReturnPatternPipelines
+                      << "\n");
+    return false;
+  }
+
+  // Exactly three directions are double buffered; the other directions carry a
+  // single buffer.
+  if (bufferCount - directions != kReturnPatternDoubledDirections) {
+    LLVM_DEBUG(DBGS() << "The return pattern holds " << directions
+                      << " directions and " << bufferCount << " buffers\n");
+    return false;
+  }
+
+  // The entry blocks: the blocks that no other block feeds.
+  llvm::SmallDenseSet<unsigned> fed;
+  for (unsigned node : blocks)
+    for (const Edge &edge : succs[node])
+      if (blocks.contains(edge.consumer))
+        fed.insert(edge.consumer);
+  pipelines = components;
+  entries = blocks.size() - fed.size();
+  return true;
+}
+
 // The blocks of the chains that belong to one pipeline. Two chains that share
 // a block are two views of the same pipeline, so they count once.
 class ChainGroups {
@@ -680,9 +830,20 @@ triton::CrossCorePattern triton::analyzeCrossCorePattern(ModuleOp module,
              << pattern.entries << " entries\n";
   });
 
-  // The shape of the graph.
-  if (conditionedCrossCoreBlocks == chainLength ||
-      conditionedCrossCoreBlocks == chainLength + 1) {
+  // The shape of the graph. The return pattern is checked before the numeric
+  // shapes because its twelve block variant shares its block count with the
+  // short chain forest.
+  unsigned returnPipelines = 0;
+  unsigned returnEntries = 0;
+  if (conditionedBlocks.size() == conditionedCrossCoreBlocks &&
+      isReturnPattern(succs, conditionedCrossCore, returnPipelines,
+                      returnEntries) &&
+      hasReturnPatternBuffers(module)) {
+    pattern.shape = CrossCoreShape::ReturnPattern;
+    pattern.pipelines = returnPipelines;
+    pattern.entries = returnEntries;
+  } else if (conditionedCrossCoreBlocks == chainLength ||
+             conditionedCrossCoreBlocks == chainLength + 1) {
     // A single pipeline: the mla pipeline holds four computation blocks and
     // the paged decode pipeline five.
     if (pattern.pipelines == 1 && pattern.entries == 1)
@@ -748,6 +909,8 @@ triton::CrossCorePattern triton::analyzeCrossCorePattern(ModuleOp module,
                : pattern.shape == CrossCoreShape::Tree       ? "tree"
                : pattern.shape == CrossCoreShape::ShortChainForest
                    ? "short chain forest"
+               : pattern.shape == CrossCoreShape::ReturnPattern
+                   ? "return pattern"
                    : "unknown")
            << "\n";
   });

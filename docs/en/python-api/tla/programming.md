@@ -33,6 +33,7 @@ Returns the zero-based ID of the current program along the specified launch axis
 | --- | --- | --- | --- |
 | `axis` | Compile-time integer | Launch-grid axis `0`, `1`, or `2`. | Required |
 
+(tla-sub-block-id)=
 ## tla.sub_block_id
 
 `tla.sub_block_id()`

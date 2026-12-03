@@ -2,6 +2,7 @@
 
 The layout and transfer constraints below apply to Ascend 950 (RegBase).
 
+(tla-cube-mmad)=
 ## tla.cube.mmad
 
 `tla.cube.mmad(a, b, acc, transpose_a=False, transpose_b=False, clear_accum=False, *, real_m=None, real_k=None, real_n=None)`

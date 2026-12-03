@@ -2,6 +2,7 @@
 
 以下布局与搬运约束适用于 Ascend 950（RegBase）。
 
+(tla-cube-mmad)=
 ## tla.cube.mmad
 
 签名：`tla.cube.mmad(a, b, acc, transpose_a=False, transpose_b=False, clear_accum=False, *, real_m=None, real_k=None, real_n=None)`

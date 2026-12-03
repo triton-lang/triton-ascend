@@ -24,6 +24,7 @@ import pytest
 import test_common
 import torch
 import torch_npu
+from triton.backends.ascend.utils import is_compile_on_910_95
 
 types_all = [
     (torch.float32, 'float32'),
@@ -203,3 +204,27 @@ def test_atomic_cas_spinlock():
     atomic_cas_spinlock_inc[(n_programs, )](counter, lock)
     assert counter.item() == n_programs
     assert lock.item() == 0
+
+
+@pytest.mark.parametrize('dtype_str', ['int32', 'float16'])
+@pytest.mark.parametrize('size', [1, 4])
+def test_tensor_atomic_use_result(dtype_str, size):
+    target = triton.runtime.driver.active.get_current_target()
+    if not is_compile_on_910_95(target.arch):
+        pytest.skip('uint32 index cast not supported')
+
+    @triton.jit
+    def kernel(index_ptr, out_ptr, size: tl.constexpr):
+        write_index = tl.atomic_cas(
+            index_ptr + tl.arange(0, size)[:, None],
+            cmp=tl.zeros((size, ), dtype=index_ptr.dtype.element_ty)[:, None],
+            val=tl.arange(0, size).to(index_ptr.dtype.element_ty)[:, None],
+            sem='relaxed',
+        )
+        tl.store(out_ptr + write_index.to(tl.uint32) * size + tl.arange(0, size)[None, :], 5)
+
+    dtype = getattr(torch, dtype_str)
+    index = torch.arange(0, size).to(dtype=dtype).npu()
+    out = torch.zeros((size, size), dtype=dtype).npu()
+    kernel[(1, )](index, out, size)
+    assert torch.all(out == 5).item()

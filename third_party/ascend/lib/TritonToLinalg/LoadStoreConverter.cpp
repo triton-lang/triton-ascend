@@ -1132,29 +1132,16 @@ AtomicCASConverter::matchAndRewrite(triton::AtomicCASOp op, OpAdaptor adaptor,
         op, "AtomicCASOp expects a memref, not a memref of pointers");
   }
 
-  auto dstOriType = cast<MemRefType>(ptr.getType());
-  MemRefType dstType =
-      MemRefType::get(dstOriType.getShape(), dstOriType.getElementType());
-
-  auto toMemref = [&](Value v) -> Value {
-    if (isa<MemRefType>(v.getType()))
-      return v;
-    return rewriter.create<bufferization::ToMemrefOp>(loc, dstType, v);
-  };
-  // hfusion.atomic_cas: ins(cmp=expected, val=new) outs(dst=GM)
-  Value cmpMemref = toMemref(cmp);
-  Value inputMemref = toMemref(val);
-
   bool hasUsedReturn = !op.getResult().use_empty();
   if (hasUsedReturn) {
     auto tensorType =
         RankedTensorType::get(type.getShape(), type.getElementType());
     auto casOp = rewriter.create<hfusion::AtomicCasOp>(
-        loc, TypeRange{tensorType}, ValueRange{cmpMemref, inputMemref}, ptr);
+        loc, TypeRange{tensorType}, ValueRange{cmp, val}, ptr);
     rewriter.replaceOp(op, casOp.getOutput());
   } else {
-    rewriter.create<hfusion::AtomicCasOp>(
-        loc, TypeRange(), ValueRange{cmpMemref, inputMemref}, ptr);
+    rewriter.create<hfusion::AtomicCasOp>(loc, TypeRange(),
+                                          ValueRange{cmp, val}, ptr);
     rewriter.eraseOp(op);
   }
   return success();

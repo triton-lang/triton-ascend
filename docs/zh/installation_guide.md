@@ -316,7 +316,7 @@ triton-ascend 3.2.1 requires triton==3.5.0, but you have triton 3.5.1 which is i
 
 可以使用npu-smi命令查看系统上的NPU型号。例如，在npu-smi info命令的输出中，“910B4”对应芯片类型Atlas A2系列产品：
 
-```output
+```text
 root@localhost:/# npu-smi  info
 +------------------------------------------------------------------------------------------------------------------+
 | npu-smi 26.0.rc1                            Version: 26.0.rc1                                                    |

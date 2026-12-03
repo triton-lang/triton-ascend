@@ -325,7 +325,7 @@ python compare_precision.py
 
 预期输出如下：
 
-```output
+```text
 matmul_fp16 M=32 N=32 K=32: wrote A.bin (32x32 fp16), B.bin (32x32 fp16), C.bin (32x32 fp32)
 compared 32x32 = 1024 elements
 max_abs_err=0.000000e+00 at out[0,0]  max_rel_err=0.000000e+00  mismatches(>0.001)=0/1024

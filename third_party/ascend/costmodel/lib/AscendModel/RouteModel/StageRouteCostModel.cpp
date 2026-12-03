@@ -893,7 +893,8 @@ void StageWorkload::merge(StageWorkload from) {
   llvm::append_range(atomicWorkloads, std::move(from.atomicWorkloads));
   mergeCounts(indirectLoadCounts, from.indirectLoadCounts);
   mergeCounts(segmentedIndirectLoadCounts, from.segmentedIndirectLoadCounts);
-  mergeCounts(transposedSegmentedIndirectLoadCounts, from.transposedSegmentedIndirectLoadCounts);
+  mergeCounts(transposedSegmentedIndirectLoadCounts,
+              from.transposedSegmentedIndirectLoadCounts);
   mergeCounts(indirectStoreCounts, from.indirectStoreCounts);
   mergeCounts(segmentedIndirectStoreCounts, from.segmentedIndirectStoreCounts);
   mergeCounts(continuousLoadCounts, from.continuousLoadCounts);

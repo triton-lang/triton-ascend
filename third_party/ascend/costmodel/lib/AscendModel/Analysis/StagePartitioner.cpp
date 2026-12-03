@@ -1130,8 +1130,7 @@ static void accumulateOneOperation(
           unitStrideOnInnerAxis = (axis + 1 == segmentedAccess.shape.size());
       if (!unitStrideOnInnerAxis)
         work.transposedSegmentedIndirectLoadCounts[segmentedKey] += 1.0;
-    }
-    else if (indirect)
+    } else if (indirect)
       work.indirectLoadCounts[{static_cast<int64_t>(std::llround(bytes)),
                                static_cast<int64_t>(elements)}] += 1.0;
     else if (blockPointerCanUseFlatMemoryCurve(operation->getOperand(0),

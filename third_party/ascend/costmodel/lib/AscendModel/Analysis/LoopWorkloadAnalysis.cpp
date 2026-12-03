@@ -142,16 +142,19 @@ static bool dependsOnProgramQuery(Value value, llvm::StringRef query,
 static std::optional<int64_t>
 gridStrideTripCount(Operation *loop, int64_t logicalProgramCountHint) {
   if (!loop || loop->getName().getStringRef() != "scf.for" ||
-      loop->getNumOperands() < 3 || logicalProgramCountHint <= 0)
+      loop->getNumOperands() < 3 || logicalProgramCountHint <= 0) {
     return std::nullopt;
+  }
   const auto upper = integerConstant(loop->getOperand(1));
-  if (!upper)
+  if (!upper) {
     return std::nullopt;
+  }
   if (*upper <= 0)
     return int64_t{0};
   if (!dependsOnProgramQuery(loop->getOperand(0), "tt.get_program_id") ||
-      !dependsOnProgramQuery(loop->getOperand(2), "tt.get_num_programs"))
+      !dependsOnProgramQuery(loop->getOperand(2), "tt.get_num_programs")) {
     return std::nullopt;
+  }
   const uint64_t extent = static_cast<uint64_t>(*upper);
   const uint64_t programs = static_cast<uint64_t>(logicalProgramCountHint);
   return static_cast<int64_t>(extent / programs + (extent % programs != 0));

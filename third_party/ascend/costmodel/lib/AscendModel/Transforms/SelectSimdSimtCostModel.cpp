@@ -254,6 +254,13 @@ struct SelectSimdSimtCostModelPass
           options.physicalVectorCoreCountHint = std::max<int64_t>(0, *count);
         if (auto count = object->getInteger("physical_aicore_count_hint"))
           options.physicalAiCoreCountHint = std::max<int64_t>(0, *count);
+        // logicalProgramCountHint fallback: compile-time grid is unknown, so
+        // approximate the launch grid with the physical core count.
+        if (options.logicalProgramCountHint <= 0)
+          options.logicalProgramCountHint =
+              options.physicalVectorCoreCountHint > 0
+                  ? options.physicalVectorCoreCountHint
+                  : options.physicalAiCoreCountHint;
         if (auto count = object->getInteger("cv_aiv_subblock_count")) {
           if (*count != 1 && *count != 2) {
             module.emitError("invalid CV AIV subblock count");

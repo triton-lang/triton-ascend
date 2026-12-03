@@ -206,6 +206,9 @@ private:
       Operation *op, llvm::DenseSet<Operation *> &processedOps,
       llvm::DenseMap<Operation *, Operation *> &opToVectorClone);
 
+  // Step 7.5: Clone the single-fill zero-pad guard for the VECTOR side.
+  int repairSplitFillGuards();
+
   // Step 7: Process SCF yield results
   int handleSCFYield();
 

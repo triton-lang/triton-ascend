@@ -43,7 +43,7 @@ TRITON_DEBUG=1 python3 run_kernel.py
 | 编译 | `TRITON_F32_DEFAULT` | 设置 `tl.dot` 的默认F32输入精度；Ascend使用 `ieee`、`hf32`，兼容输入 `tf32` 会映射为 `hf32`。 | 未设置，使用后端的 `ieee` | 支持 | 支持 |
 | 编译 | `TRITON_ALLOW_NON_CONSTEXPR_GLOBALS` | 允许JIT前端引用非 `constexpr` 全局变量。 | 关闭 | 支持 | 支持 |
 | 编译 | `TRITON_ENABLE_LIBDEVICE` | 在Atlas A2 products/Atlas A3 products编译路径额外链接libdevice；非空字符串均视为开启，包括 `"0"`。 | 未设置 | 支持 | — |
-| 编译 | `TRITON_ENABLE_LIBDEVICE_SIMT` | 在Ascend 950PR&950DT products上为libdevice调用选择SIMT版本；非空字符串均视为开启，包括 `"0"`。 | 未设置 | — | 支持 |
+| 缓存与调优 | `TRITON_ASCEND_ENABLE_DYNAMIC_REUSE` | 控制符合条件的 `constexpr` 参数值变化时能否复用已编译的 kernel。`0` 关闭复用，`1` 启用动态复用，`2` 还启用 tile 复用和后台编译。 | `0` | 支持 | 支持，`simt_only` 模式下仅支持动态复用 |
 | 缓存与调优 | `TRITON_HOME` | 设置Triton缓存、dump和override目录的根位置。 | 用户主目录 | 支持 | 支持 |
 | 缓存与调优 | `TRITON_CACHE_DIR` | 指定编译缓存目录。 | `$TRITON_HOME/.triton/cache` | 支持 | 支持 |
 | 缓存与调优 | `TRITON_CACHE_AUTOTUNING` | 缓存autotune的选择结果。 | 关闭 | 支持 | 支持 |
@@ -274,6 +274,7 @@ configs = [
 | Triton通用 | `ir_override` | 用给定文件覆盖同扩展名的编译阶段产物。 | `None`；文件路径 | 支持 | 支持 |
 | 编译模式与图优化 | `compile_mode` | `simd` 使用SIMD；`simd_simt_template` 在Atlas A2 products/Atlas A3 products使用SIMD，在Ascend 950PR&950DT products启用模板SIMT子路径；`simt_only` 使用纯SIMT。 | `"simd_simt_template"`；另可选 `"simd"`、`"simt_only"` | 支持前两项 | 支持全部 |
 | 编译模式与图优化 | `enable_graph_optimize` | 控制TTIR Graph Optimization。 | `True`；布尔值 | 支持 | 支持 |
+| 编译模式与图优化 | `rule_mask` | 启用 `enable_graph_optimize` 后，选择允许执行的 TTIR 图优化规则。 | `0x40BFF`（整数位掩码） | 支持 | 支持 |
 | 多缓冲 | `multibuffer` | 控制自动多缓冲总开关；`num_stages=1` 也会将其关闭。 | `True`；布尔值 | 支持 | 常规路径 |
 | 多缓冲 | `multibuffer_mode` | 按 `gm`、`l1`、`l0c`、`ub` 设置多缓冲槽数；`1` 关闭该层多缓冲，大于 `1` 指定槽数。受 `multibuffer` 总开关控制，不能与 `num_stages` 同时显式设置。 | `None`；必须包含四个层级的字典，值为正的32位有符号整数 | 支持 | 常规路径 |
 | 多缓冲 | `set_workspace_multibuffer` | 设置workspace多缓冲级别；显式设置 `multibuffer_mode` 且 `gm>1` 时，NPU IR使用该GM槽数覆盖本值。 | `None`；整数，具体范围由NPU编译器决定 | 支持 | 常规路径 |
@@ -375,7 +376,7 @@ triton.Config({"multibuffer_mode": {"gm": 1, "l1": 2, "l0c": 1, "ub": 1}})
 | `enable_ub_refine_opt` | 后端将UB refine optimization固定为关闭。 |
 | `graph_optimize_emit_remarks` | Graph Optimization remarks由后端固定为关闭。 |
 | `graph_optimize_max_rewrites_per_function` | 每个函数的最大重写次数由后端固定为64。 |
-| `graph_optimize_rule_mask` | 旧字段的取值被忽略。 |
+| `graph_optimize_rule_mask` | 使用 `rule_mask` 选择图优化规则。 |
 | `graph_optimize_ub_capacity_bytes` | Graph Optimization UB预算由后端根据目标产品推导。 |
 | `grid_num_tiles` | 该值由后端根据静态grid自动注入。 |
 | `has_auto_blockify_blacklist_op` | 安全标记由编译器扫描TTIR生成。 |
@@ -387,6 +388,7 @@ triton.Config({"multibuffer_mode": {"gm": 1, "l1": 2, "l0c": 1, "ub": 1}})
 | `ops_reorder` | 无替代项。 |
 | `optimize_dynamic_offset` | 后端将dynamic-offset optimization固定为关闭。 |
 | `parallel_mode` | parallel mode由 `compile_mode` 和Linalg IR推导。 |
+| `simt_reorder_instruction` | 使用 `simt_optimization_mode` 的第一位数字控制指令重排。 |
 | `storage_align` | 无替代项。 |
 | `stream` | 执行流由运行时和驱动管理。 |
 | `sync_solver` | Atlas A2 products/Atlas A3 products和Ascend 950PR&950DT products使用NPU编译器默认的同步策略。 |

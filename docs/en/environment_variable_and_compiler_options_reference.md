@@ -43,7 +43,6 @@ Compilation mode restrictions are defined before the [compiler option table](#co
 | Compilation | `TRITON_F32_DEFAULT` | Sets the default F32 input precision for `tl.dot`; Ascend uses `ieee` or `hf32`, and maps compatibility input `tf32` to `hf32`. | Unset; backend uses `ieee` | Yes | Yes |
 | Compilation | `TRITON_ALLOW_NON_CONSTEXPR_GLOBALS` | Allows non-`constexpr` globals in the JIT frontend. | Off | Yes | Yes |
 | Compilation | `TRITON_ENABLE_LIBDEVICE` | Adds a libdevice link on the Atlas A2 products/Atlas A3 products compiler path. Any nonempty value, including `"0"`, enables it. | Unset | Yes | — |
-| Compilation | `TRITON_ENABLE_LIBDEVICE_SIMT` | Selects SIMT libdevice extern symbols on Ascend 950PR&950DT products. Any nonempty value, including `"0"`, enables it. | Unset | — | Yes |
 | Cache and autotuning | `TRITON_ASCEND_ENABLE_DYNAMIC_REUSE` | Controls automatic reuse of kernels across changes to eligible `constexpr` parameters: `0` disables reuse, `1` enables dynamic reuse, and `2` also enables tile reuse and background compilation. | `0` | Yes | Yes; tile reuse excludes `simt_only` |
 | Cache and autotuning | `TRITON_HOME` | Sets the base for cache, dump, and override directories. | User home | Yes | Yes |
 | Cache and autotuning | `TRITON_CACHE_DIR` | Sets the compilation cache directory. | `$TRITON_HOME/.triton/cache` | Yes | Yes |
@@ -275,6 +274,7 @@ The table lists Ascend backend defaults and notes any different `triton.Config` 
 | Shared Triton | `ir_override` | Replaces a compilation-stage artifact with a file of the same extension. | `None`; file path | Yes | Yes |
 | Compilation mode and graph optimization | `compile_mode` | `simd` uses SIMD; `simd_simt_template` uses SIMD on Atlas A2 products/Atlas A3 products and enables template-SIMT subpaths on Ascend 950PR&950DT products; `simt_only` uses pure SIMT. | `"simd_simt_template"`; also `"simd"`, `"simt_only"` | First two | All three |
 | Compilation mode and graph optimization | `enable_graph_optimize` | Controls TTIR Graph Optimization. | `True`; boolean | Yes | Yes |
+| Compilation mode and graph optimization | `rule_mask` | Selects which TTIR graph optimization rules may run when `enable_graph_optimize` is enabled. | `0x40BFF` (integer bitmask) | Yes | Yes |
 | Multibuffering | `multibuffer` | Controls the automatic multi-buffering master switch; `num_stages=1` also turns it off. | `True`; boolean | Yes | Normal path |
 | Multibuffering | `multibuffer_mode` | Sets multi-buffer slot counts for `gm`, `l1`, `l0c`, and `ub`; `1` disables multi-buffering at that level, and values greater than `1` specify the slot count. Controlled by `multibuffer`; cannot be explicitly combined with `num_stages`. | `None`; a dictionary containing all four levels, with positive signed 32-bit integer values | Yes | Normal path |
 | Multibuffering | `set_workspace_multibuffer` | Sets workspace multi-buffering level. With explicit `multibuffer_mode` and `gm>1`, NPU IR overrides this value with the GM slot count. | `None`; compiler-defined integer | Yes | Normal path |
@@ -376,7 +376,7 @@ Remove the following options from kernel launch arguments and `triton.Config`; t
 | `enable_ub_refine_opt` | The backend fixes UB refine optimization to disabled. |
 | `graph_optimize_emit_remarks` | Graph Optimization remarks are fixed to disabled by the backend. |
 | `graph_optimize_max_rewrites_per_function` | The maximum rewrites per function is fixed to 64 by the backend. |
-| `graph_optimize_rule_mask` | The old field is ignored. |
+| `graph_optimize_rule_mask` | Use `rule_mask` to select graph optimization rules. |
 | `graph_optimize_ub_capacity_bytes` | The Graph Optimization UB budget is derived from the target product. |
 | `grid_num_tiles` | The backend injects this value automatically from a static grid. |
 | `has_auto_blockify_blacklist_op` | The compiler derives the safety marker by scanning TTIR. |
@@ -388,6 +388,7 @@ Remove the following options from kernel launch arguments and `triton.Config`; t
 | `ops_reorder` | No replacement. |
 | `optimize_dynamic_offset` | The backend fixes dynamic-offset optimization to disabled. |
 | `parallel_mode` | Parallel mode is derived from `compile_mode` and Linalg IR. |
+| `simt_reorder_instruction` | Use the first digit of `simt_optimization_mode` to control instruction reordering. |
 | `storage_align` | No replacement. |
 | `stream` | Execution streams are managed by the runtime and driver. |
 | `sync_solver` | Synchronization uses the NPU compiler defaults on Atlas A2 products/Atlas A3 products and Ascend 950PR&950DT products. |

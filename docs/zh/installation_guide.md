@@ -128,7 +128,7 @@ pip install -e . --extra-index-url=https://repo.huaweicloud.com/repository/pypi/
     | `TRITON_BUILD_TD`             | OFF           | 是否构建TD（Triton-distributed-ascend）相关组件，默认关闭。 |
     | `TRITON_BUILD_NPUIR`          | OFF           | 是否在安装过程中同步编译AscendNPU-IR。设为 `ON` 时会触发 `build_npuir.py` 流程；AscendNPU-IR编译依赖CANN，需source /usr/local/Ascend/ascend-toolkit/set_env.sh（以root用户默认安装路径为例）且可用磁盘大于30GB。 |
     | `TRITON_WHEEL_NAME`           | triton_ascend | 生成的wheel包名称，一般无需修改。 |
-    | `TRITON_APPEND_CMAKE_ARGS`    | None          | 追加透传给CMake的参数，多个参数用空格分隔。例如追加 `-DTRITON_BUILD_UT=OFF` 可关闭单元测试构建。 |
+    | `TRITON_APPEND_CMAKE_ARGS`    | `-DTRITON_BUILD_UT=OFF` | 传给 CMake 的附加参数，多个参数用空格分隔。默认关闭 C++ 单元测试的构建。 |
     | `TRITON_OFFLINE_BUILD`        | OFF           | 设为 `ON` 后禁止构建过程中访问网络下载依赖（会自动关闭需联网拉取googletest的单元测试构建），用于离线环境。 |
     | `MAX_JOBS`                    | 2 × CPU core  | 编译并行任务数。内存紧张时可调小，例如 `export MAX_JOBS=8`。 |
     | `TRITON_PARALLEL_LINK_JOBS`   | None          | 并行链接任务数。链接阶段占用内存较大，内存不足时可设为 `1`。 |
@@ -187,7 +187,7 @@ docker run -u 0 -dit --shm-size=512g --name=triton-ascend_container \
 quay.io/ascend/triton:3.6.0-cann9.2.0-torch_npu2.10.0.post7-910b-ubuntu24.04-py3.11 \
 /bin/bash
 
-# 镜像已安装运行算子所需的基础组件（CANN、TorchNPU、Triton-Ascend等），可直接运行样例
+# 镜像已安装运行算子所需的基础组件（CANN、TorchNPU、Triton Ascend 等），可直接运行样例
 docker exec -u root -it triton-ascend_container /bin/bash
 ```
 
@@ -214,7 +214,7 @@ triton-ascend version: 版本号
 ```bash
 # 设置CANN环境变量（以root用户默认安装路径`/usr/local/Ascend`为例）
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
-# 拉取triton-ascend源码仓及用例（使用源码安装Triton-Ascend的无需重复拉取）
+# 拉取 Triton Ascend 源码和样例（从源码安装的用户可跳过此步）
 git clone https://github.com/triton-lang/triton-ascend.git
 # 运行tutorials示例
 python3 ./triton-ascend/third_party/ascend/tutorials/01-vector-add.py

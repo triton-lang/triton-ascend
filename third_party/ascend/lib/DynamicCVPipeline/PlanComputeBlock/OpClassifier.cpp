@@ -2074,18 +2074,10 @@ int OpClassifierPass::repairSplitFillGuards() {
     Operation *newIf = builder.clone(*ifOp.getOperation(), mapping);
     // Find the cloned fill inside the cloned guard and stamp it VECTOR so the
     // scope-splitting pass keeps this guard in the VECTOR scope.
+    // The guard was matched as exactly one fill, so walk over the clone to
+    // find it (a FillOp is never a terminator, so no terminator check needed).
     linalg::FillOp newFill;
-    for (Region &region : newIf->getRegions()) {
-      for (Block &block : region) {
-        for (Operation &inner : block) {
-          if (!inner.hasTrait<OpTrait::IsTerminator>()) {
-            if (auto candidate = dyn_cast<linalg::FillOp>(&inner)) {
-              newFill = candidate;
-            }
-          }
-        }
-      }
-    }
+    newIf->walk([&](linalg::FillOp candidate) { newFill = candidate; });
     if (!newFill) {
       // The guard was matched as exactly one fill, so the clone must contain
       // one; bail out defensively rather than leaving an unstamped fill.

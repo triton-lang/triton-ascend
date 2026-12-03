@@ -1129,14 +1129,14 @@ AtomicCASConverter::matchAndRewrite(triton::AtomicCASOp op, OpAdaptor adaptor,
   MemRefType dstType =
       MemRefType::get(dstOriType.getShape(), dstOriType.getElementType());
 
-  auto toMemref = [&](Value v) -> Value {
-    if (isa<MemRefType>(v.getType()))
-      return v;
-    return rewriter.create<bufferization::ToMemrefOp>(loc, dstType, v);
-  };
-  // hfusion.atomic_cas: ins(cmp=expected, val=new) outs(dst=GM)
-  Value cmpMemref = toMemref(cmp);
-  Value inputMemref = toMemref(val);
+  // auto toMemref = [&](Value v) -> Value {
+  //   if (isa<MemRefType>(v.getType()))
+  //     return v;
+  //   return rewriter.create<bufferization::ToMemrefOp>(loc, dstType, v);
+  // };
+  // // hfusion.atomic_cas: ins(cmp=expected, val=new) outs(dst=GM)
+  // Value cmpMemref = toMemref(cmp);
+  // Value inputMemref = toMemref(val);
 
   bool hasUsedReturn = !op.getResult().use_empty();
   if (hasUsedReturn) {

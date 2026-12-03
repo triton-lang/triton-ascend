@@ -8,7 +8,7 @@
 // CHECK-LABEL: func.func @atomic_cas_used_return
 // CHECK-NOT: GenericAtomicRMW
 // CHECK-NOT: Software
-// CHECK: %[[OLD:.*]] = hfusion.atomic_cas ins(%{{.*}}, %{{.*}} : memref<8xi32>, memref<8xi32>) outs(%{{.*}} : memref<8xi32, strided<[1]>>) -> tensor<8xi32>
+// CHECK: %[[OLD:.*]] = hfusion.atomic_cas ins(%{{.*}}, %{{.*}} : tensor<8xi32>, tensor<8xi32>) outs(%{{.*}} : memref<8xi32, strided<[1]>>) -> tensor<8xi32>
 // CHECK: bufferization.materialize_in_destination %[[OLD]] in writable %{{.*}}
 module attributes {hacc.target = #hacc.target<"Ascend910B2">} {
   tt.func public @atomic_cas_used_return(%ptr: !tt.ptr<i32> {tt.divisibility = 16 : i32}, %cmp: !tt.ptr<i32> {tt.divisibility = 16 : i32}, %val: !tt.ptr<i32> {tt.divisibility = 16 : i32}, %out: !tt.ptr<i32> {tt.divisibility = 16 : i32}) attributes {noinline = false} {
@@ -34,7 +34,7 @@ module attributes {hacc.target = #hacc.target<"Ascend910B2">} {
 // CHECK-LABEL: func.func @atomic_cas_unused_return
 // CHECK-NOT: GenericAtomicRMW
 // CHECK-NOT: Software
-// CHECK: hfusion.atomic_cas ins(%{{.*}}, %{{.*}} : memref<8xi32>, memref<8xi32>) outs(%{{.*}} : memref<8xi32, strided<[1]>>)
+// CHECK: hfusion.atomic_cas ins(%{{.*}}, %{{.*}} : tensor<8xi32>, tensor<8xi32>) outs(%{{.*}} : memref<8xi32, strided<[1]>>)
 // CHECK-NOT: hfusion.atomic_cas {{.*}} ->
 module attributes {hacc.target = #hacc.target<"Ascend910B2">} {
   tt.func public @atomic_cas_unused_return(%ptr: !tt.ptr<i32> {tt.divisibility = 16 : i32}, %cmp: !tt.ptr<i32> {tt.divisibility = 16 : i32}, %val: !tt.ptr<i32> {tt.divisibility = 16 : i32}) attributes {noinline = false} {
@@ -61,7 +61,7 @@ module attributes {hacc.target = #hacc.target<"Ascend910B2">} {
 // CHECK-NOT: GenericAtomicRMW
 // CHECK: scf.while
 // CHECK-NOT: memref.copy
-// CHECK: %[[OLD:.*]] = hfusion.atomic_cas ins(%{{.*}}, %{{.*}} : memref<1xi32>, memref<1xi32>) outs(%{{.*}} : memref<1xi32, strided<[1]>>) -> tensor<1xi32>
+// CHECK: %[[OLD:.*]] = hfusion.atomic_cas ins(%{{.*}}, %{{.*}} : tensor<1xi32>, tensor<1xi32>) outs(%{{.*}} : memref<1xi32, strided<[1]>>) -> tensor<1xi32>
 // CHECK: %[[EXTRACTED:.*]] = tensor.extract %[[OLD]][%{{.*}}] : tensor<1xi32>
 // CHECK: arith.cmpi eq, %[[EXTRACTED]], %{{.*}}
 // CHECK: scf.condition
@@ -76,6 +76,34 @@ module attributes {hacc.target = #hacc.target<"Ascend910B2">} {
     } do {
       scf.yield
     }
+    tt.return
+  }
+}
+
+// -----
+
+// Issue 85: column-vector CAS, old value consumed as the store offset.
+// cmp/val stay tensors. A to_memref of those values is what showed up in the
+// failing ttadapter IR ahead of arith.extui on the tensor result.
+// CHECK-LABEL: func.func @atomic_cas_column_index
+// CHECK-NOT: GenericAtomicRMW
+// CHECK-NOT: bufferization.to_memref
+// CHECK: hfusion.atomic_cas ins(%{{.*}}, %{{.*}} : tensor<1x1xi32>, tensor<1x1xi32>) outs(%{{.*}} : memref<1x1xi32, strided<[1, 1]>>) -> tensor<1x1xi32>
+// CHECK: tensor.extract
+// CHECK: arith.index_cast
+// CHECK: bufferization.materialize_in_destination
+module attributes {hacc.target = #hacc.target<"Ascend910B2">} {
+  tt.func public @atomic_cas_column_index(%index: !tt.ptr<i32> {tt.divisibility = 16 : i32}, %out: !tt.ptr<i32> {tt.divisibility = 16 : i32}) attributes {noinline = false} {
+    %row = tt.make_range {end = 1 : i32, start = 0 : i32} : tensor<1xi32>
+    %col = tt.expand_dims %row {axis = 1 : i32} : tensor<1xi32> -> tensor<1x1xi32>
+    %index_splat = tt.splat %index : !tt.ptr<i32> -> tensor<1x1x!tt.ptr<i32>>
+    %out_splat = tt.splat %out : !tt.ptr<i32> -> tensor<1x1x!tt.ptr<i32>>
+    %index_ptrs = tt.addptr %index_splat, %col : tensor<1x1x!tt.ptr<i32>>, tensor<1x1xi32>
+    %zero = arith.constant dense<0> : tensor<1x1xi32>
+    %old = tt.atomic_cas acq_rel, gpu, %index_ptrs, %zero, %zero : (tensor<1x1x!tt.ptr<i32>>, tensor<1x1xi32>, tensor<1x1xi32>) -> tensor<1x1xi32>
+    %out_ptrs = tt.addptr %out_splat, %old : tensor<1x1x!tt.ptr<i32>>, tensor<1x1xi32>
+    %five = arith.constant dense<5> : tensor<1x1xi32>
+    tt.store %out_ptrs, %five : tensor<1x1x!tt.ptr<i32>>
     tt.return
   }
 }

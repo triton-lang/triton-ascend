@@ -253,6 +253,20 @@ class _BatchLaunchHandler:
     """Block-batching policy behind the existing backend JIT continuation."""
 
     def run(self, fn, args, kwargs, grid, warmup, device, stream, backend, jit_tail):
+        if (kwargs.get("block_batching_factor", "auto") == "auto" and "block_batching_factor" not in fn.arg_names
+                and type(grid) in (tuple, list) and 1 <= len(grid) <= 3
+                and all(type(n) is int and 0 < n <= 2147483647 for n in grid)):
+            blocks = math.prod(grid)
+            saved = fn.device_caches[device][1].get("block_auto_vector_cores")
+            # Recheck this launch's grid against the existing device snapshot.
+            # Cold or changed limits use normal preparation, which validates
+            # and refreshes the snapshot without querying devices in capture.
+            if blocks == 1 or (saved is not None and blocks <= saved[1] and saved[0] == os.getenv("NPU_DEVICE_LIMIT")):
+                from .reuse.config import enabled
+
+                if not enabled():
+                    # Ordinary JIT still owns binding, cache lookup and launch.
+                    return jit_tail(args, _baseline_options(kwargs), grid, warmup, device, stream)
         binding = {}
         kwargs, grid, family = _prepare_launch(fn, args, kwargs, grid, warmup, device, backend, binding=binding)
         if binding and kwargs.get("block_batching_factor", 1) == 1:

@@ -181,12 +181,12 @@ tl.load() 和tl.store()
 
 | 选项      | 能力       | 默认值与取值范围 |
 | ----------------- | ------------ | ----------------- |
-| multibuffer                                   | 开启流水并行数据搬运  | 默认true；true , false。autotune中可配置                     |
-| unit_flag                                     | Cube搬出的一个优化项                                         | 默认None；true , false。autotune中可配置                     |
-| limit_auto_multi_buffer_only_for_local_buffer | CV算子一个优化项，Cube搬出的一个优化项                         | 默认None；true , false。autotune中可配置 |
-| limit_auto_multi_buffer_of_local_buffer       | Cube算子开启double buffer具体的scope                         | 默认None；可取值 "no-limit" 或 "no-l0c"。autotune中可配置           |
+| multibuffer                                   | 开启流水并行数据搬运  | 默认true；true, false。autotune中可配置                     |
+| unit_flag                                     | Cube搬出的一个优化项                                         | 默认None；true, false。autotune中可配置                     |
+| limit_auto_multi_buffer_only_for_local_buffer | CV算子一个优化项，Cube搬出的一个优化项                         | 默认None；true, false。autotune中可配置 |
+| limit_auto_multi_buffer_of_local_buffer       | Cube算子开启double buffer具体的scope                         | 默认None；可取值"no-limit"或"no-l0c"。autotune中可配置           |
 | set_workspace_multibuffer                     | 配置workspace multi-buffer档位，用于为workspace相关数据搬运启用多缓冲。 | 默认None；可取单个值，如2或4。autotune中可配置候选值                            |
-| enable_hivm_auto_cv_balance                   | 启用或禁用自动CV balance，用于在CV融合场景下平衡Cube与Vector执行。 | 默认None；true , false。autotune中可配置 |
+| enable_hivm_auto_cv_balance                   | 启用或禁用自动CV balance，用于在CV融合场景下平衡Cube与Vector执行。 | 默认None；true, false。autotune中可配置 |
 | tile_mix_vector_loop                          | CV算子的一个优化项，当前Vector可以切几份                        | 默认None；可取单个值，如2、4或8。autotune中可配置候选值                       |
 | tile_mix_cube_loop                            | CV算子一个优化项，当前Cube可以切几份      | 默认None；可取单个值，如2、4或8。autotune中可配置候选值                      |
 

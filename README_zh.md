@@ -89,6 +89,8 @@ pip install triton-ascend --extra-index-url=https://mirrors.huaweicloud.com/asce
 pip install triton-ascend --extra-index-url=https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly
 ```
 
+> 注意：若已安装正式版 `triton-ascend`，pip 可能提示 `Requirement already satisfied` 并保留旧版本。请先执行 `pip uninstall -y triton-ascend triton`，或在命令中显式指定 nightly 版本。
+
 所有Nightly包可在[历史列表](https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly/triton-ascend/)中查看。
 
 > 注意：Nightly包为测试版本，不建议生产环境使用。
@@ -204,16 +206,9 @@ docker build \
 - 根据该镜像启动容器，可以参考下面的命令：
 
 ```bash
-docker run -u 0 -dit --shm-size=512g --name=triton-ascend_container --net=host --privileged \
+docker run -u 0 -dit --shm-size=512g --name=triton-ascend_container \
 --security-opt seccomp=unconfined \
 --device=/dev/davinci0 \
---device=/dev/davinci1 \
---device=/dev/davinci2 \
---device=/dev/davinci3 \
---device=/dev/davinci4 \
---device=/dev/davinci5 \
---device=/dev/davinci6 \
---device=/dev/davinci7 \
 --device=/dev/davinci_manager \
 --device=/dev/devmm_svm \
 --device=/dev/hisi_hdc \

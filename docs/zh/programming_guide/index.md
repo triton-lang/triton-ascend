@@ -11,7 +11,7 @@
 - [Cube算子开发](./cube_operator.md) 介绍以 `tl.dot`、矩阵乘、批量矩阵乘为核心的算子。
 - [CV融合算子开发](./cv_fusion_operator.md) 介绍同一个算子中同时存在Cube计算和Vector后处理、归约、Softmax或跨核协同的场景。
 
-简单算子优先参考本仓 `docs/zh/examples/` 和 `third_party/ascend/tutorials/`；复杂算子优先参考GitHub上的 [Ascend/triton-ascend-ops](https://github.com/Ascend/triton-ascend-ops) 中 `tutorial/best_practice/` 的完整优化案例。
+简单算子优先参考本仓 [docs/zh/examples/](https://github.com/triton-lang/triton-ascend/tree/main/docs/zh/examples) 和 [third_party/ascend/tutorials/](https://github.com/triton-lang/triton-ascend/tree/main/third_party/ascend/tutorials)；复杂算子优先参考 GitHub 上的 [Ascend/triton-ascend-ops](https://github.com/Ascend/triton-ascend-ops) 中 `tutorial/best_practice/` 的完整优化案例。
 
 ## 通用多核任务并行
 
@@ -91,6 +91,7 @@ def _attn_fwd(Q, K, V, M, Out, acc, scale,
 以add_kernel为例，变量和操作共同决定了片上内存的空间占用大小，通过修改BLOCK_SIZE大小可以调整循环内数据分块和计算中间结果占用的大小。如果超过上限则算子编译时会提示预期占用大小并报错。要达到最大计算访存比，BLOCK_SIZE需要在不超出片上内存的空间时尽可能大，这可以通过Triton Ascend的[Autotune](../examples/06_autotune_example.md)预先设置不同的BLOCK_SIZE，运行时会自动选取最优设置。
 
 ```python
+import triton
 import triton.language as tl
 
 @triton.jit
@@ -129,18 +130,18 @@ def add_kernel(x_ptr,
 【描述】对模型中shape为(2048,3)和(2048,1)Tensor的种种操作，都会因为自动补齐导致性能明显恶化，此时可考虑通过转置操作将对齐轴转到低维，直到store时再转置为原始状态，从而规避自动补齐，优化计算速度。
 同时由于转置操作本身也受自动补齐规则的影响，因此同样需要特殊技巧来规避补齐。这里列出一个“借轴转置”的tip，适用于**tensor.numel() % 256Byte == 0**的场景，具体操作如下：
 
-- 注：VV类算子表示该类算子在运算过程中只使用了Vector Core；CV类算子表示该类算子运算过程中既使用了AI Core又使用了Vector Core。
+- 注：VV类算子表示该类算子在运算过程中只使用了Vector Core；CV类算子表示该类算子运算过程中既使用了Cube Core又使用了Vector Core。
 - 示例
 
 ```python
 # conv_state = tensor([2048, 3], bfloat16)
 conv_state = tl.load(conv_state_ptr + conv_batch_offs * conv_batch_stride + doffs * 3 + tl.arange(0, 2048 * 3)) # 当成1D tensor load，此时由于numel对齐，不会自动补齐。
-conv_state_T = conv_state.reshape(128, 16 * 3).transpose().reshape(16, 3 * 128).transpose().reshape(3 * 2048,) # 长轴(2048)裂出一根对齐轴(16)借给短轴(3)，从而让两个轴都对齐
+conv_state_T = conv_state.reshape(128, 16 * 3).trans().reshape(16, 3 * 128).trans().reshape(3 * 2048,) # 长轴(2048)裂出一根对齐轴(16)借给短轴(3)，从而让两个轴都对齐
 ```
 
 ### 先将数据搬运到UB上，再从UB中select目标值
 
-【描述】在NPU的离散场景下，可以先将数据搬运到UB，再从shared中select目标值。
+【描述】在NPU的离散场景下，可以先将数据搬运到UB，再从UB中select目标值。
 
 - 示例
 
@@ -307,7 +308,7 @@ max_autotune是专为Ascend NPU设计的扩展装饰器（位于triton.backends.
         enable_ubuf_saving=[True, False] # 可选，默认已包含
     )
     @triton.jit
-    def add_kernel(x_ptr, y_ptr, output_ptr, n_elements, BLOCK_SIZE: tl.constexpr, **META):
+    def add_kernel(x_ptr, y_ptr, output_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
         pid = tl.program_id(axis=0)
         block_start = pid * BLOCK_SIZE
         offsets = block_start + tl.arange(0, BLOCK_SIZE)
@@ -329,7 +330,7 @@ max_autotune是专为Ascend NPU设计的扩展装饰器（位于triton.backends.
 ```output
 E triton.compiler.errors.MLIRCompilationError:
 E ///--------------------- [ERROR][Triton][BEG]-------------------------
-E [ConvertLinalgRToBinary] encounters error:
+E [ConvertLinalgIRToBinary] encounters error:
 E loc("/tmp/tmpsb6qkdih/kernel.ttadapter.mlir":2:1): error: Failed to run BishengHIR pipeline
 E
 E loc("/tmp/tmpsb6qkdih/kernel.ttadapter.mlir":3:3): error: ub overflow, requires 3072256 bits while 1572864 bits available! (possible reason
@@ -349,7 +350,7 @@ large or block number is more than what user expect due to multi-buffer feature 
 | 日志关键字段 | 含义 |
 | --- | --- |
 | `triton.compiler.errors.MLIRCompilationError` | Triton编译器在MLIR编译阶段抛出的编译错误，核函数未生成可执行二进制 |
-| `[ConvertLinalgRToBinary] encounters error`、`Failed to run BishengHIR pipeline` | 昇腾后端在MLIR到二进制的转换阶段失败 |
+| `[ConvertLinalgIRToBinary] encounters error`、`Failed to run BishengHIR pipeline` | 昇腾后端在MLIR到二进制的转换阶段失败 |
 | `ub overflow` | UB（统一缓冲区）溢出：编译期估算的片上缓冲区需求量超过硬件容量上限 |
 | `requires 3072256 bits` | 本次编译中单个tile所需的UB位数：3072256 bit（约375 KB） |
 | `1572864 bits available` | 当前硬件可用UB上限：1572864 bit，即192 KB（Atlas A2系列产品） |
@@ -402,8 +403,8 @@ large or block number is more than what user expect due to multi-buffer feature 
     ```python
     @triton.autotune(
         configs=[
-            triton.Config({'BLOCK_SIZE': 1024}, multibuffer=False),
-            triton.Config({'BLOCK_SIZE': 2048}, multibuffer=False),
+            triton.Config({'BLOCK_SIZE': 1024, 'multibuffer': False}),
+            triton.Config({'BLOCK_SIZE': 2048, 'multibuffer': False}),
         ],
         key=['n_elements'],
     )
@@ -433,7 +434,7 @@ large or block number is more than what user expect due to multi-buffer feature 
 | --- | --- |
 | 编码前估算UB占用 | 单个tile的UB占用（bit）≈ tile元素数 × 每元素字节数 × buffer份数 × 8；实际还需叠加多个中间张量与对齐开销，应预留充足余量。建议BLOCK_SIZE_SUB从1024~4096起步并以autotune实测为准 |
 | 优先使用autotune | 用`triton.autotune`枚举多组BLOCK_SIZE（可含`multibuffer`开关）配置，由运行时自动选择不溢出且性能最优的组合，避免手工反复试错（参见本文档「Triton Autotune自动调优」章节） |
-| 关注multi-buffer影响 | 编译器默认开启存算并行（`multiBuffer=True`），多缓冲使UB占用按buffer份数成倍增加；UB紧张时在Config中设置`multibuffer=False`（参见本文档「存算并行」章节） |
+| 关注multi-buffer影响 | 编译器默认开启存算并行（`multiBuffer=True`），多缓冲使UB占用按buffer份数成倍增加；UB紧张时在Config的kwargs字典中设置`multibuffer=False`（参见本文档「存算并行」章节） |
 | 长序列分批处理 | 当序列长度导致单tile估算占用接近或超过UB上限时，在核函数内用for循环按序列维度分块load/计算/store，避免单次整段搬运 |
 
 UB占用估算示例：65536个float32元素（4Byte）、双缓冲（2份）时，仅该张量即需65536×4×2×8 = 4194304 bit，已超过Atlas A2系列产品可用的1572864 bit；按Atlas A2系列产品1572864 bit上限反推，单个float16张量、双缓冲下的理论上限约49152个元素（1572864÷8÷2÷2 = 49152）。
@@ -647,8 +648,8 @@ def matmul_kernel(a_ptr, b_ptr, c_ptr, M, N, K,
     # 3. 循环迭代 K 维度进行累加计算
     accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
     for k in range(0, K, BLOCK_K):
-        a = tl.load(a_ptrs, mask=(offs_am[:, None] < M) & (offs_k[None, :] < K), other=0.0)
-        b = tl.load(b_ptrs, mask=(offs_k[:, None] < K) & (offs_bn[None, :] < N), other=0.0)
+        a = tl.load(a_ptrs, mask=(offs_am[:, None] < M) & (offs_k[None, :] + k < K), other=0.0)
+        b = tl.load(b_ptrs, mask=(offs_k[:, None] + k < K) & (offs_bn[None, :] < N), other=0.0)
         accumulator += tl.dot(a, b)
 
         a_ptrs += BLOCK_K * stride_ak

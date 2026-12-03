@@ -4,6 +4,16 @@
 
 This guide instructs developers to install **Triton Ascend** on **Ubuntu**, covering three installation methods: quick installation, source installation and container image installation. It also includes environment validation and common issue troubleshooting.
 
+## Installation Methods
+
+This guide provides the following three installation methods. Complete [Environment Preparation](#environment-preparation) first:
+
+- [Quick Installation](#quick-installation): Install directly with pip, suitable for quick trials and general use.
+- [Source Installation](#install-from-source): Build from source, suitable for developers who need to modify the source code or customize the LLVM build.
+- [Container Image Installation](#container-image-installation): Use a prebuilt container image, suitable for a complete runtime environment or containerized deployment.
+
+<a id="environment-preparation"></a>
+
 ## Environment Preparation
 
 **Hardware Requirements**
@@ -23,6 +33,8 @@ Determine the CANN, Python, and TorchNPU software versions and install them. For
 - TorchNPU version: 2.10.0.post7
 
 Note: For more compatibility relationships, refer to the [Release Notes](./release_note.md#version-compatibility-matrix).
+
+<a id="quick-installation"></a>
 
 ## Quick Installation
 
@@ -69,13 +81,11 @@ If you need to customize the LLVM build process, follow the steps below to compi
     git apply llvm_patch_f6ded0b.patch
     ```
 
-2. **Build LLVM**: The path `/path/llvm-install` is the LLVM installation path planned by the user, which needs to be adjusted according to the actual situation; the path `{PATH_TO}` refers to the root directory of the llvm-project source you checked out in step 1.
+2. **Build LLVM**: The path `/path/llvm-install` is the LLVM installation path planned by the user, which needs to be adjusted according to the actual situation.
 
     ```bash
     export LLVM_INSTALL_PREFIX=/path/llvm-install
-    cd {PATH_TO}/llvm-project
-    mkdir build
-    cd build
+    mkdir build && cd build
     cmake ../llvm \
         -G Ninja \
         -DCMAKE_C_COMPILER=/usr/bin/clang-15 \
@@ -89,7 +99,7 @@ If you need to customize the LLVM build process, follow the steps below to compi
         -DCMAKE_INSTALL_PREFIX=${LLVM_INSTALL_PREFIX}
     ninja install
 
-    cp  {PATH_TO}/llvm-project/build/bin/FileCheck ${LLVM_INSTALL_PREFIX}/bin/FileCheck
+    cp bin/FileCheck ${LLVM_INSTALL_PREFIX}/bin/FileCheck
     ```
 
 3. **Compile Triton Ascend**
@@ -136,6 +146,8 @@ If you need to customize the LLVM build process, follow the steps below to compi
 
 Refer to the **'Installation' -> 'Method 3: Source Code Compilation'** section in the README.md of the [shmem project](https://gitcode.com/cann/shmem).
 
+<a id="container-image-installation"></a>
+
 ## Container Image Installation
 
 **Table 2** Selected Triton Ascend Container Images
@@ -161,13 +173,6 @@ For more images,please refer to [OVERVIEW.md](https://github.com/triton-lang/tri
 docker run -u 0 -dit --shm-size=512g --name=triton-ascend_container \
 --security-opt seccomp=unconfined \
 --device=/dev/davinci0 \
---device=/dev/davinci1 \
---device=/dev/davinci2 \
---device=/dev/davinci3 \
---device=/dev/davinci4 \
---device=/dev/davinci5 \
---device=/dev/davinci6 \
---device=/dev/davinci7 \
 --device=/dev/davinci_manager \
 --device=/dev/devmm_svm \
 --device=/dev/hisi_hdc \
@@ -199,7 +204,7 @@ python3 -c "import triton.backends.ascend as ascend;print('triton-ascend version
 
 If the output is:
 
-```bash
+```output
 triton-ascend version: <version>
 ```
 
@@ -216,10 +221,11 @@ python3 ./triton-ascend/third_party/ascend/tutorials/01-vector-add.py
 
 If you see similar output, the environment is configured correctly:
 
-```text
-tensor([0.8329, 1.0024, 1.3639,  ..., 1.0796, 1.0406, 1.5811], device='npu:0')
-tensor([0.8329, 1.0024, 1.3639,  ..., 1.0796, 1.0406, 1.5811], device='npu:0')
+```output
+output_torch: tensor([0.8329, 1.0024, 1.3639,  ..., 1.0796, 1.0406, 1.5811], device='npu:0')
+output_triton: tensor([0.8329, 1.0024, 1.3639,  ..., 1.0796, 1.0406, 1.5811], device='npu:0')
 The maximum difference between torch and triton is 0.0
+======Vector Add Test Passed!======
 ```
 
 ### Run Unit Tests (Optional)

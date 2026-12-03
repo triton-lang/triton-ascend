@@ -6,16 +6,17 @@ This document describes how to perform precision comparison and error analysis f
 
 ### Basic Steps
 
-1. **Obtain Reference Result (Golden)**: Compute results using equivalent Torch operators on CPU/GPU/NPU, or results from the same Triton operator on CPU/GPU
+1. **Obtain Reference Result (Golden)**: Compute results using equivalent Torch operators on CPU/GPU/NPU, or results from the same Triton operator on CPU/GPU.
 
-2. **Obtain Triton Result**: Run the Triton kernel on Ascend NPU to get the computation result
+2. **Obtain Triton Result**: Run the Triton kernel on Ascend NPU to get the computation result.
 
-3. **Compare and Evaluate**: Use `torch.testing.assert_close` to determine whether the precision requirements are met
+3. **Compare and Evaluate**: Use `torch.testing.assert_close` to determine whether the precision requirements are met.
 
 ### Example: Vector Add
 
 ```python
 import torch
+import torch_npu
 import triton
 import triton.language as tl
 
@@ -45,16 +46,19 @@ def test_vector_add(n, dtype):
 
     triton_cal = triton_func(x, y)
 
-    # 4. Accuracy Comparison
+    # 4. Accuracy Comparison (compare_precision is defined in section 2 and must be defined first)
     compare_precision(triton_cal.cpu(), torch_ref)
 
 # 5. Run the testcase
-test_vector_add(16,torch.float16)
+test_vector_add(16, torch.float16)
 ```
 
 ## 2. Precision Comparison Function
 
 ```python
+import torch
+
+
 def compare_precision(cal, ref, rtol=1e-3, atol=1e-3):
     """
     Precision comparison function: selects the appropriate comparison

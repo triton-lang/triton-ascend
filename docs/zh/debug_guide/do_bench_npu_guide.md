@@ -46,7 +46,7 @@ print(f"Kernel execution time: {ms} ms")
 
 | 参数名 | 类型 | 默认值 | 说明 |
 |:---|:---|:---|:---|
-| `fn` | Callable或List[Callable] | （必填） | 待基准测试的可调用函数或函数列表。传入列表时返回对应的时间列表。 |
+| `funcs` | Callable或List[Callable] | （必填） | 待基准测试的可调用函数或函数列表。传入列表时返回对应的时间列表。 |
 | `warmup` | int | 5 | 预热迭代次数。在实际计时前运行`fn`的次数，用于稳定性能。 |
 | `active` | int | 30 | 实际计时的迭代次数。最终结果为这些迭代耗时的平均值。 |
 | `clear_l2_cache` | bool | False | 是否在每次`fn`执行前清除L2缓存。用于测量最坏情况性能或模拟冷启动场景。 |

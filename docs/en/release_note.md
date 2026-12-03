@@ -11,9 +11,9 @@ The following is the Triton Ascend release schedule. Note that patch releases ar
 | 3.6.0.post2 | October 15, 2026      | October 29, 2026 | Patch version |
 | 3.6.0       | September 30, 2026      | October 15, 2026 | Official release |
 | 3.2.2.post2 | September 30, 2026      | October 15, 2026 | Patch version    |
-| 3.2.2       | July 15,2026            | July 31,2026     | Official release          |
-| 3.2.1       | April 15,2026           | May 6,2026       | Official release          |
-| 3.2.0       | December 8,2025         | January 21,2026  | Official release          |
+| 3.2.2       | July 15, 2026            | July 31, 2026     | Official release          |
+| 3.2.1       | April 15, 2026           | May 6, 2026       | Official release          |
+| 3.2.0       | December 8, 2025        | January 22, 2026 | Official release          |
 
 Note: Version 3.2.0 is archived on [gitcode (AtomGit)](https://gitcode.com/Ascend/triton-ascend/releases), while version 3.2.1 and later have been migrated to [GitHub](https://github.com/triton-lang/triton-ascend/releases).
 
@@ -78,7 +78,7 @@ Maintenance branch statuses include:
   <thead>
     <tr>
       <th rowspan="2">Triton Ascend</th>
-      <th colspan="8" style="text-align:left">TorchNPU Package Version</th>
+      <th colspan="6" style="text-align:left">TorchNPU Package Version</th>
     </tr>
     <tr>
       <td>2.6.0</td>

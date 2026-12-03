@@ -4,10 +4,10 @@
 
 **Q: How can I correctly install Triton Ascend? Is it possible to install it directly using pip?**
 
-A: You can directly use pip to install it.
+A: Triton Ascend 3.2 can be installed directly with pip; version 3.6 and later require specifying the installation URL:
 
 ```bash
-pip install triton-ascend
+pip install triton-ascend --extra-index-url=https://mirrors.huaweicloud.com/ascend/repos/pypi
 ```
 
 **Q: Can community Triton and Triton Ascend coexist?**
@@ -15,8 +15,9 @@ pip install triton-ascend
 A: For Triton Ascend 3.2.0 and earlier versions, you need to uninstall the community Triton first before installing Triton Ascend.
 For Triton Ascend 3.2.1 and later versions, Triton Ascend declares Triton as an installation dependency to mitigate the installation overwriting issue. When installing Triton Ascend, the community Triton is installed first, and the Triton Ascend overwrites the directory with the same name.
 This prevents the installation of Triton from overwriting Triton Ascend when other software packages that depend on Triton are installed.
-The reason why x86 and arm use different versions of the community Triton installation package is that the community provides the arm installation package only from version 3.2.1 onwards.
+For Triton Ascend 3.2, the reason why x86 and arm use different versions of the community Triton installation package is that the community provides the arm installation package only from version 3.5 onwards.
 Specifically, x86 depends on triton==3.2.0, and arm depends on triton==3.5.0.
+Version 3.6 and later depend on the same community Triton version.
 
 - Note: If you install a third-party software or Triton itself that depends on Triton after installing Triton Ascend, the installed Triton Ascend directory will be overwritten.
 In this case, you also need to uninstall the community Triton and Triton Ascend first before installing Triton Ascend.
@@ -24,7 +25,7 @@ In this case, you also need to uninstall the community Triton and Triton Ascend 
 ```bash
 pip uninstall triton
 pip uninstall triton-ascend
-pip install triton-ascend
+pip install triton-ascend --extra-index-url=https://mirrors.huaweicloud.com/ascend/repos/pypi
 ```
 
 **Q: Can Triton Ascend be used on non-Ascend hardware (such as CUDA AMD)?**

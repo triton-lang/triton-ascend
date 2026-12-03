@@ -4,10 +4,10 @@
 
 **Q: 如何正确安装Triton Ascend？是否支持pip直接安装？**
 
-A: 可以直接使用pip安装。
+A: Triton Ascend 3.2版本可以直接使用pip安装，3.6及以上版本需要指定安装url：
 
 ```bash
-pip install triton-ascend
+pip install triton-ascend --extra-index-url=https://mirrors.huaweicloud.com/ascend/repos/pypi
 ```
 
 **Q: 社区Triton和Triton Ascend能否同时存在？**
@@ -15,14 +15,15 @@ pip install triton-ascend
 A: `triton-ascend 3.2.0` 及以下不可以。需要先卸载社区Triton，再安装Triton Ascend。
 `triton-ascend 3.2.1` 及以上，Triton Ascend通过将Triton声明为安装依赖来缓解安装覆盖问题。
 安装Triton Ascend时会先安装社区Triton，再由Triton Ascend覆盖同名目录，从而避免后续安装其他依赖Triton的软件包时再次安装Triton而覆盖Triton Ascend。
-x86与ARM使用不同版本的社区Triton安装包的原因是社区从3.5版本开始才提供ARM版本安装包：x86依赖 `triton==3.2.0`，ARM依赖 `triton==3.5.0`。
+Triton Ascend 3.2版本在x86与ARM使用不同版本的社区Triton安装包的原因是社区从3.5版本开始才提供ARM版本安装包：x86依赖 `triton==3.2.0`，ARM依赖 `triton==3.5.0`。
+3.6版本后依赖社区同版本Triton。
 
 - 注：若安装Triton Ascend后，再安装依赖Triton的第三方软件包或者Triton本身，将覆盖掉已安装的Triton Ascend目录。此时需要先卸载社区Triton和Triton Ascend，再安装Triton Ascend。
 
 ```bash
 pip uninstall triton
 pip uninstall triton-ascend
-pip install triton-ascend
+pip install triton-ascend --extra-index-url=https://mirrors.huaweicloud.com/ascend/repos/pypi
 ```
 
 **Q: 能否在非Ascend硬件（如CUDA、AMD）上使用Triton Ascend？**
@@ -69,7 +70,7 @@ A: 有集成性能分析工具（profiler），请参考 [算子性能调优方�
 
 ## 7. UB Overflow常见问题
 
-**Q: 编译时报 "UB Overflow" 错误，如何解决？**
+**Q: 编译时报“UB Overflow”错误，如何解决？**
 
 A: UB Overflow是Triton Ascend开发中常见的问题，请参考 [UB Overflow问题排查指南](./debug_guide/ub_overflow.md) 排查问题。如果不知道如何减小Tiling来减少UB占用，可以使用Autotune来自动选择最优配置，Autotune的使用请参考[Triton Ascend autotune使用指南](./autotune_guide.md)。
 此外，Ascend 950PR&950DT系列产品上可运行的算子迁移到Atlas A2系列产品、Atlas A3系列产品时，由于UB大小的差异可能导致UB Overflow。如果手动排查不出问题，也可采用Autotune自动选择最优配置。

@@ -29,7 +29,7 @@ git commit -s -m "your commit message"
 
 - 单元测试指南
 
-  请使用Triton Ascend社区统一的单元测试风格，Python建议的单元测试风格是[pytest](http://www.pytest.org/en/latest/)，C++建议的单元测试风格是[Googletest Primer](https://github.com/google/googletest/blob/main/docs/primer.md)。测试用例的设计意图应该通过它的注释名称来反映。Python侧测试用例设计可参考[gather测试用例](https://github.com/triton-lang/triton-ascend/blob/main/third_party/ascend/unittest/pytest_ut/test_gather.py)、[layer_norm测试用例](https://github.com/triton-lang/triton-ascend/blob/main/third_party/ascend/tutorials/05-layer-norm.py)；编译器/MLIR转换（C++ 后端）的测试用例可参考 [lit MLIR测试目录](https://github.com/triton-lang/triton-ascend/tree/main/third_party/ascend/unittest/Conversion) 下的示例。
+  请使用Triton Ascend社区统一的单元测试风格，Python建议的单元测试风格是[pytest](https://www.pytest.org/en/latest/)，C++建议的单元测试风格是[Googletest Primer](https://github.com/google/googletest/blob/main/docs/primer.md)。测试用例的设计意图应该通过它的注释名称来反映。Python侧测试用例设计可参考[gather测试用例](https://github.com/triton-lang/triton-ascend/blob/main/third_party/ascend/unittest/pytest_ut/test_gather.py)、[layer_norm测试用例](https://github.com/triton-lang/triton-ascend/blob/main/third_party/ascend/tutorials/05-layer-norm.py)；编译器/MLIR转换（C++ 后端）的测试用例可参考 [lit MLIR测试目录](https://github.com/triton-lang/triton-ascend/tree/main/third_party/ascend/unittest/Conversion) 下的示例。
 
 - 重构指南
 
@@ -74,9 +74,9 @@ git commit -s -m "your commit message"
     代码更新&测试完成&代码静态检查后，推送你的commit到你的远程仓库。
 
     ```bash
-    git add .
     # pip install pre-commit
     pre-commit run --files {file1} {file2}
+    git add xxx
     git status #Check the updated files
     git commit -s -m "your commit message"
     git push origin {your_new_branch_name}
@@ -84,7 +84,7 @@ git commit -s -m "your commit message"
 
 6. 向Triton Ascend主仓创建Pull Request
 
-    代码推送至你的远程仓库后，你需要在你的新分支和Triton Ascend main分支之间新建Pull Request。完成新建Pull Request后，“Jenkins CI”将自动为你设置构建流水线测试。你的Pull Request请尽快合并到上游main分支，以降低合并风险。
+    代码推送至你的远程仓库后，你需要在你的新分支和Triton Ascend main分支之间新建Pull Request。完成新建Pull Request后，“GitHub Actions CI”将自动为你运行构建流水线测试。你的Pull Request请尽快合并到上游main分支，以降低合并风险。
 
 ### 代码门禁异常处理
 

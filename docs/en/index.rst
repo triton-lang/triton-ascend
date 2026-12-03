@@ -84,6 +84,7 @@ Triton Ascend
    Contributing Guide <community/CONTRIBUTING>
    Code of Conduct <community/CODE_OF_CONDUCT>
    Governance <community/GOVERNANCE>
+   Roadmap Guide <community/roadmap_guide>
    Community Technical Meeting <community/community_technical_meeting>
    Maintainers <community/MAINTAINERS>
    Contributors <community/CONTRIBUTOR>

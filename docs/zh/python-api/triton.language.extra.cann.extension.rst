@@ -51,6 +51,7 @@ Vector Operations
     sub_vec_id
     sub_vec_num
     conv1d
+    conv2d
     dot
 
 Enums
@@ -61,6 +62,8 @@ Enums
     :nosignatures:
 
     PIPE
+    EVENT_ID
+    SYNC_HINT
     MODE
     CORE
     SYNC_IN_VF
@@ -71,7 +74,7 @@ Enums
     FixpipePreReluMode
 
 Vector/Memory Extension Ops
---------------------------
+---------------------------
 
 .. autosummary::
     :toctree: generated

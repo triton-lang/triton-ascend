@@ -348,7 +348,7 @@ The compatibility value `compile_mode="unstructured_in_simt"` is equivalent to `
 
 ### Deprecated Compiler Options
 
-Remove the following options from kernel launch arguments and `triton.Config`; the compiler ignores their values.
+Remove the following options from kernel launch arguments and `triton.Config`; the compiler ignores their values:
 
 | Deprecated option | Replacement or current behavior |
 |-------------------|----------------------------------------|
@@ -397,7 +397,7 @@ Remove the following options from kernel launch arguments and `triton.Config`; t
 
 ### Deprecated Environment Variables
 
-Remove the following variables from launch scripts or the runtime environment; the compiler ignores their values.
+Remove the following variables from launch scripts or the runtime environment; the compiler ignores their values:
 
 | Deprecated environment variable | Replacement or current behavior |
 |---------------------------------|----------------------------------------|

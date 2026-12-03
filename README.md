@@ -89,6 +89,8 @@ We provide weekly-updated nightly test packages. Use the command below to instal
 pip install triton-ascend --extra-index-url=https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly
 ```
 
+> Note: If a release version of `triton-ascend` is already installed, pip may report `Requirement already satisfied` and keep the old version. Uninstall it first (`pip uninstall -y triton-ascend triton`) or pin the nightly version explicitly.
+
 All nightly packages can be found in the [package list](https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly/triton-ascend/).
 
 > Note: Nightly builds are for testing only and not intended for production.
@@ -204,16 +206,9 @@ docker build \
 - To start a container from this image, you can refer to the following command:
 
 ```bash
-docker run -u 0 -dit --shm-size=512g --name=triton-ascend_container --net=host --privileged \
+docker run -u 0 -dit --shm-size=512g --name=triton-ascend_container \
 --security-opt seccomp=unconfined \
 --device=/dev/davinci0 \
---device=/dev/davinci1 \
---device=/dev/davinci2 \
---device=/dev/davinci3 \
---device=/dev/davinci4 \
---device=/dev/davinci5 \
---device=/dev/davinci6 \
---device=/dev/davinci7 \
 --device=/dev/davinci_manager \
 --device=/dev/devmm_svm \
 --device=/dev/hisi_hdc \

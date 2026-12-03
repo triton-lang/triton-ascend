@@ -92,7 +92,7 @@ for item in items:
         latencies[config] = latency_us
 
 for config, latency_us in sorted(latencies.items(), key=lambda item: item[1]):
-    print(f"{config}: {latency_us:.3f} us")
+    print(f"{config}: {latency_us:.3f} μs")
 ```
 
 ## TTIR示例
@@ -102,7 +102,7 @@ for config, latency_us in sorted(latencies.items(), key=lambda item: item[1]):
 ```output
 #("/usr/local/lib/python3.11/site-packages/triton/language/standard.py":433:9-433:14)
 module {
-  tt.func public @add_kernel(%arg0: !tt.ptr<f32> {tt.divisibility = 32 : i32}, ...) -> !tt.ptr<f32> {
+  tt.func public @add_kernel(%arg0: !tt.ptr<f32> {tt.divisibility = 32 : i32}, ...) {
     %c0 = arith.constant 0 : i32
     %0 = tt.get_program_id x : i32
     %1 = arith.muli %0, %c1024_i32 : i32
@@ -120,9 +120,9 @@ module {
 不同版本的costmodel参数可能会使具体数值略有不同，但输出结构类似：
 
 ```text
-block256: 0.098 us
-block1024: 0.110 us
-block2048: 0.126 us
+block256: 0.098 μs
+block1024: 0.110 μs
+block2048: 0.126 μs
 ```
 
 `costmodel_bench` 每次评估一个item，返回 `(config, latency_us)`。上层autotune逻辑可以逐个调用并汇总成字典，再按预测耗时排序，优先保留预测更快的config。

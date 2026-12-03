@@ -2,6 +2,8 @@
 
 TLA (Triton Language for Ascend) is the Triton Ascend programming interface for direct control of Ascend NPU execution. A kernel can select Vector and Cube scopes, allocate on-chip buffers, schedule transfers, and express dependencies between cores. Use TLA for operators that need control over on-chip layouts, SIMD registers, or Vector/Cube data handoffs. This guide uses Ascend 950 (RegBase) for its hardware examples.
 
+This guide uses APIs from this release. See the {doc}`../python-api/tla` for all 41 entries.
+
 ```python
 import triton.language as tl
 from triton.language.extra import tla
@@ -16,7 +18,7 @@ Define kernels with `@tla.jit` and launch them on the host with `kernel[grid](..
 | `tla.buffer` | A memory view with an element dtype, address space, shape, element strides, and offset. `tla.view` wraps a GM pointer, and `tla.alloc` allocates UB, L1, or L0C buffers. `subview` and `reshape` share the source storage. |
 | `tla.vector` | A one-dimensional SIMD register value with an element dtype and lane count. `vlds` loads from a UB address and `vsts` writes to UB. An ordinary 2048-bit register holds 64 float32 elements. |
 | `with tla.scope.vector():` | Marks a Vector core (AIV) region for GM↔UB transfers, scalar control flow, and nested SIMD regions. |
-| `with tla.scope.simd():` | Marks an AIV SIMD vector function (VF). Pass `buf[i, ...]` as a UB address or use register values with `tla.simd.*`. |
+| `with tla.scope.simd():` | Marks an AIV SIMD vector function (VF). Pass `buf[i, ...]` as the UB address for `vlds` and `vsts`. Use the register values with operations such as `vadd`. |
 | `with tla.scope.cube():` | Marks a Cube core (AIC) region for GM→L1 transfers, matrix multiply-accumulate, and Fixpipe writes. |
 
 ## Data flow and synchronization

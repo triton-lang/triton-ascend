@@ -164,6 +164,8 @@ jobs:
 
       - name: Run unit tests on NPU
         shell: bash
+        env:
+          PYTEST_UT_WORKERS_PER_NPU: ${{ matrix.config.pytest_ut_workers_per_npu || 1 }}
         run: |
           source /usr/local/Ascend/cann/set_env.sh
           export PATH="/usr/local/bisheng/tools/bishengir/bin:$PATH"
@@ -172,36 +174,24 @@ jobs:
             echo "Expected a positive visible NPU count from torch, got '$NPU_COUNT'." >&2
             exit 1
           fi
-          NUM_PROCS=$(( $(nproc) / 9 ))
-          if [ "$NUM_PROCS" -lt 1 ]; then NUM_PROCS=1; fi
-          if [ "$NUM_PROCS" -gt "$NPU_COUNT" ]; then NUM_PROCS=$NPU_COUNT; fi
-          echo "Running NPU tests with $NUM_PROCS pytest workers on $NPU_COUNT visible NPUs."
-          source .github/workflows/build/cgroup-resources.sh
-          candidate=$(( $(cg_cpus) / 9 ))
-          if (( candidate > 2 * NPU_COUNT )); then candidate=$((2 * NPU_COUNT)); fi
-          if (( candidate <= NUM_PROCS )); then
-            echo "No CPU headroom for the worker comparison" >&2
+          if [[ ! "$PYTEST_UT_WORKERS_PER_NPU" =~ ^[1-9][0-9]*$ ]]; then
+            echo "Invalid pytest_ut workers per NPU: '$PYTEST_UT_WORKERS_PER_NPU'" >&2
             exit 1
           fi
-          result=0
-          trial=0
-          for workers in "$NUM_PROCS" "$candidate" "$candidate" "$NUM_PROCS"; do
-            trial=$((trial + 1))
-            cache_dir=$(mktemp -d)
-            start=$SECONDS
-            status=0
-            TRITON_CACHE_DIR="$cache_dir/triton" "${PYTHON}" -m pytest -s -v -n "$workers" \
-              --dist=loadfile -o "cache_dir=$cache_dir/pytest" third_party/ascend/unittest/pytest_ut || status=$?
-            echo "pytest_ut trial=$trial workers=$workers elapsed_s=$((SECONDS - start)) exit=$status" | tee -a "$GITHUB_STEP_SUMMARY"
-            rm -rf -- "$cache_dir"
-            if (( status != 0 )); then result=$status; fi
-          done
-          if (( result != 0 )); then exit "$result"; fi
-          ${PYTHON} -m pytest -s -v -n "$NUM_PROCS" --dist=loadfile third_party/ascend/unittest/autotune_ut
-          ${PYTHON} -m pytest -s -v -n "$NUM_PROCS" --dist=loadfile third_party/ascend/unittest/reuse_ut
+          source .github/workflows/build/cgroup-resources.sh
+          cpu_workers=$(( $(cg_cpus) / 9 ))
+          if (( cpu_workers < 1 )); then cpu_workers=1; fi
+          pytest_ut_workers=$(( NPU_COUNT * PYTEST_UT_WORKERS_PER_NPU ))
+          if (( pytest_ut_workers > cpu_workers )); then pytest_ut_workers=$cpu_workers; fi
+          default_workers=$NPU_COUNT
+          if (( default_workers > cpu_workers )); then default_workers=$cpu_workers; fi
+          echo "Visible NPUs=$NPU_COUNT; pytest_ut workers=$pytest_ut_workers; autotune_ut and reuse_ut workers=$default_workers"
+          ${PYTHON} -m pytest -s -v -n "$pytest_ut_workers" --dist=loadfile third_party/ascend/unittest/pytest_ut
+          ${PYTHON} -m pytest -s -v -n "$default_workers" --dist=loadfile third_party/ascend/unittest/autotune_ut
+          ${PYTHON} -m pytest -s -v -n "$default_workers" --dist=loadfile third_party/ascend/unittest/reuse_ut
           # NOTE: kernel tests are temporarily disabled due to intermittent failures
           # that cause CI instability. TODO: Fix flaky kernel tests and re-enable.
-          # ${PYTHON} -m pytest -s -v -n "$NUM_PROCS" --dist=loadfile third_party/ascend/unittest/kernels/test_triton_kernel.py
+          # ${PYTHON} -m pytest -s -v -n "$default_workers" --dist=loadfile third_party/ascend/unittest/kernels/test_triton_kernel.py
 
       - name: Run compiler unit and MLIR tests
         shell: bash

@@ -1,4 +1,4 @@
-aarch64: ascendnpu-ir_2.0.0_linux-aarch64-1204.tar.gz
-aarch64_sha256: 0b9c4c8480f8341230e858de42c010cdaa496665eb58d33b495914eb8bd9f70c
-x86_64: ascendnpu-ir_2.0.0_linux-x86-1204.tar.gz
-x86_64_sha256: 9bef0328c77fba106ea73b6409e2af405b822bbdf5f2dab7e62c94a6b5007cbb
+aarch64: ascendnpu-ir_2.0.0_linux-aarch64-pr-5778.tar.gz
+aarch64_sha256: 3025734c14fb5833b2d4c7cf8feda3f409d82def7daafcc73f5f8de0050713c6
+x86_64: ascendnpu-ir_2.0.0_linux-x86-pr-5778.tar.gz
+x86_64_sha256: fe516d3c07b98458e6033a9c26663f64263b95a5336911d093ff9f4d8a211181

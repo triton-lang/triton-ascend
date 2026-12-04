@@ -47,7 +47,8 @@ def test_get_or_build_npu_artifact_invalid_entry_is_retired_not_replaced(tmp_pat
         fp.write(b"corrupted")
     # A peer that already opened the entry must keep reading the old content.
     with open(entry, "rb") as holder:
-        result = _get_or_build_npu_artifact(cache, "compiler-version.json", lambda: b"rebuilt", validate=lambda _: False)
+        result = _get_or_build_npu_artifact(cache, "compiler-version.json", lambda: b"rebuilt",
+                                            validate=lambda _: False)
 
         assert result == entry
         with open(entry, "rb") as fp:

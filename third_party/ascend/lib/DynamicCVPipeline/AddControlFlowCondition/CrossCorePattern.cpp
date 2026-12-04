@@ -552,102 +552,8 @@ bool hasReturnPatternBuffers(ModuleOp module) {
   return outputUsers == kReturnPatternTileUsers && reductionUsers > 0;
 }
 
-// Whether the blocks that carry a condition form the return pattern of the
-// pre_process backward pipeline: two alternative pipelines, each a small
-// acyclic graph whose directions carry single or double buffered transfers.
-// The normal preload scheme models neither the two alternatives nor the mixed
-// buffer counts, so AddControlFlowCondition falls back with ERRCODE_IGNORED
-// when it is seen.
-bool isReturnPattern(const llvm::SmallVector<llvm::SmallVector<Edge>> &succs,
-                     const llvm::SmallDenseSet<unsigned> &blocks,
-                     unsigned &pipelines, unsigned &entries) {
-  if (blocks.size() < kReturnPatternMinBlocks ||
-      blocks.size() > kReturnPatternMaxBlocks) {
-    LLVM_DEBUG(DBGS() << "The return pattern holds " << blocks.size()
-                      << " blocks\n");
-    return false;
-  }
-  // The number of cross core interactions and the buffers they carry.
-  unsigned directions = 0;
-  unsigned bufferCount = 0;
-  for (unsigned node : blocks) {
-    for (const Edge &edge : succs[node]) {
-      // A direction carries a whole single or double buffered transfer.
-      if (edge.buffers.empty() || edge.buffers.size() > kBuffersPerTransfer) {
-        LLVM_DEBUG(DBGS() << "The direction of the block " << node
-                          << " carries " << edge.buffers.size()
-                          << " buffers\n");
-        return false;
-      }
-      bufferCount += edge.buffers.size();
-      ++directions;
-    }
-  }
-
-  // The number of cross core interactions has to stay within the range of the
-  // pre-process backward kernel.
-  if (directions < kReturnPatternMinDirections ||
-      directions > kReturnPatternMaxDirections) {
-    LLVM_DEBUG(DBGS() << "The return pattern holds " << directions
-                      << " cross core directions\n");
-    return false;
-  }
-
-  // The blocks form two pipelines: the number of the weakly connected
-  // components of the graph.
-  llvm::SmallVector<llvm::SmallVector<unsigned>> neighbours(succs.size());
-  for (unsigned node : blocks) {
-    for (const Edge &edge : succs[node]) {
-      if (!blocks.contains(edge.consumer))
-        continue;
-      neighbours[node].push_back(edge.consumer);
-      neighbours[edge.consumer].push_back(node);
-    }
-  }
-  llvm::SmallVector<unsigned> stack;
-  llvm::SmallDenseSet<unsigned> visited;
-  unsigned components = 0;
-  for (unsigned node : blocks) {
-    if (visited.contains(node))
-      continue;
-    ++components;
-    visited.insert(node);
-    stack.push_back(node);
-    while (!stack.empty()) {
-      unsigned current = stack.pop_back_val();
-      for (unsigned neighbour : neighbours[current])
-        if (visited.insert(neighbour).second)
-          stack.push_back(neighbour);
-    }
-  }
-  if (components != kReturnPatternPipelines) {
-    LLVM_DEBUG(DBGS() << "The return pattern holds " << components
-                      << " components and not " << kReturnPatternPipelines
-                      << "\n");
-    return false;
-  }
-
-  // Exactly three directions are double buffered; the other directions carry a
-  // single buffer.
-  if (bufferCount - directions != kReturnPatternDoubledDirections) {
-    LLVM_DEBUG(DBGS() << "The return pattern holds " << directions
-                      << " directions and " << bufferCount << " buffers\n");
-    return false;
-  }
-
-  // The entry blocks: the blocks that no other block feeds.
-  llvm::SmallDenseSet<unsigned> fed;
-  for (unsigned node : blocks)
-    for (const Edge &edge : succs[node])
-      if (blocks.contains(edge.consumer))
-        fed.insert(edge.consumer);
-  pipelines = components;
-  entries = blocks.size() - fed.size();
-  return true;
-}
-
-// The blocks of the chains that belong to one pipeline. Two chains that share
-// a block are two views of the same pipeline, so they count once.
+// The blocks that one pipeline holds. Blocks joined by an edge belong to the
+// same pipeline, so two chains that share a block count once.
 class ChainGroups {
   llvm::DenseMap<unsigned, unsigned> parent;
 
@@ -677,6 +583,76 @@ public:
     return roots.size();
   }
 };
+
+// Whether the condition blocks form the pre_process backward return pattern:
+// two alternative small acyclic pipelines with mixed single/double buffered
+// transfers, it falls back with ERRCODE_IGNORED.
+bool isReturnPattern(ModuleOp module,
+                     const llvm::SmallVector<llvm::SmallVector<Edge>> &outEdges,
+                     const llvm::SmallDenseSet<unsigned> &blocks,
+                     unsigned &pipelines, unsigned &entries) {
+  if (blocks.size() < kReturnPatternMinBlocks ||
+      blocks.size() > kReturnPatternMaxBlocks) {
+    LLVM_DEBUG(DBGS() << "The return pattern holds " << blocks.size()
+                      << " blocks\n");
+    return false;
+  }
+  // One pass over the edges of the blocks: the cross core directions and the
+  // buffers they carry, the pipelines they join, and the blocks they feed.
+  unsigned directions = 0;
+  unsigned bufferCount = 0;
+  ChainGroups groups;
+  llvm::SmallDenseSet<unsigned> fed; // The blocks fed by an internal edge.
+  for (unsigned node : blocks) {
+    groups.find(node);
+    for (const Edge &edge : outEdges[node]) {
+      // A direction carries a whole single or double buffered transfer.
+      if (edge.buffers.empty() || edge.buffers.size() > kBuffersPerTransfer)
+        return false;
+      bufferCount += edge.buffers.size();
+      ++directions;
+      if (!blocks.contains(edge.consumer))
+        continue;
+      groups.unite(node, edge.consumer);
+      fed.insert(edge.consumer);
+    }
+  }
+
+  // The number of cross core interactions has to stay within the range of the
+  // pre-process backward kernel.
+  if (directions < kReturnPatternMinDirections ||
+      directions > kReturnPatternMaxDirections) {
+    LLVM_DEBUG(DBGS() << "The return pattern holds " << directions
+                      << " cross core directions\n");
+    return false;
+  }
+
+  // The blocks form two pipelines: the number of the weakly connected
+  // components of the graph, which means there are two mainLoops in one scope.
+  pipelines = static_cast<unsigned>(groups.size());
+  if (pipelines != kReturnPatternPipelines) {
+    LLVM_DEBUG(DBGS() << "The return pattern holds " << pipelines
+                      << " main loops and not " << kReturnPatternPipelines
+                      << "\n");
+    return false;
+  }
+
+  // Exactly three directions are double TCB buffered; the other directions
+  // carry a single buffer.
+  if (bufferCount - directions != kReturnPatternDoubledDirections) {
+    LLVM_DEBUG(DBGS() << "The return pattern holds " << directions
+                      << " directions and " << bufferCount << " buffers\n");
+    return false;
+  }
+
+  // The buffers of the kernel: the pattern is the pre-process backward kernel.
+  if (!hasReturnPatternBuffers(module))
+    return false;
+
+  // The entry blocks are the blocks that no other block feeds.
+  entries = blocks.size() - fed.size();
+  return true;
+}
 
 } // namespace
 
@@ -836,9 +812,8 @@ triton::CrossCorePattern triton::analyzeCrossCorePattern(ModuleOp module,
   unsigned returnPipelines = 0;
   unsigned returnEntries = 0;
   if (conditionedBlocks.size() == conditionedCrossCoreBlocks &&
-      isReturnPattern(succs, conditionedCrossCore, returnPipelines,
-                      returnEntries) &&
-      hasReturnPatternBuffers(module)) {
+      isReturnPattern(module, succs, conditionedCrossCore, returnPipelines,
+                      returnEntries)) {
     pattern.shape = CrossCoreShape::ReturnPattern;
     pattern.pipelines = returnPipelines;
     pattern.entries = returnEntries;

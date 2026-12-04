@@ -380,16 +380,14 @@ bishengir-compile kernel.ttadapter.mlir --target=Ascend910B3 --enable-auto-multi
 b[1024, 32] = a[1024, 32] Triton原先写法利用thread的方式将线程块绑定到[1024, 32]中的最低维度32，再对1024切16，分为[64, 16, 32]，再对64绑定线程块。
 
 ```python
-chunk_fwd_kernel_o[(NT, B * H)](
-    p_g = tl.make_block_ptr(g, (T,), (H,), (i_t * BT,), (BT,), (0,))
-    block_ptr = tl.make_block_ptr(
-        base=input_ptr,
-        shape=(1024,), # 一维张量
-        strides=(32,), # 连续内存
-        offsets=(i_t * 16,), # 从起始位置开始
-        block_shape=(BT,), # 块大小
-        order=(0,) # 连续访问
-    )
+# 原始写法：一维 shape/stride，沿用 thread 思维绑定最内层32
+block_ptr = tl.make_block_ptr(
+    base=input_ptr,
+    shape=(1024,), # 一维张量
+    strides=(32,), # 连续内存
+    offsets=(i_t * 16,), # 从起始位置开始
+    block_shape=(BT,), # 块大小
+    order=(0,) # 连续访问
 )
 ```
 

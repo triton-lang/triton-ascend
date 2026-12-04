@@ -154,6 +154,43 @@ def test_store_scalar_supported_conversion(source, destination, conversion):
     assert len(_ops(module, "arith.truncf")) == int(conversion)
 
 
+@tla.jit
+def _scalar_cache_roundtrip(source, out, ub_offset, BYPASS_DCACHE: tl.constexpr):
+    with tla.scope.vector():
+        src_view = tla.view(source, (1, ))
+        dst_view = tla.view(out, (1, ))
+        ub = tla.alloc((8, ), tl.int32)
+        if BYPASS_DCACHE is None:
+            value = tla.load_scalar(src_view)
+            tla.store_scalar(tla.subview(ub, (0, ), (1, )), value)
+            value = tla.load_scalar(tla.subview(ub, (ub_offset, ), (1, )))
+            tla.store_scalar(dst_view, value)
+        else:
+            value = tla.load_scalar(src_view, bypass_dcache=BYPASS_DCACHE)
+            tla.store_scalar(tla.subview(ub, (0, ), (1, )), value, bypass_dcache=BYPASS_DCACHE)
+            value = tla.load_scalar(tla.subview(ub, (ub_offset, ), (1, )), bypass_dcache=BYPASS_DCACHE)
+            tla.store_scalar(dst_view, value, bypass_dcache=BYPASS_DCACHE)
+
+
+@pytest.mark.parametrize("bypass_dcache,expect_bypass", [(None, True), (True, True), (False, False)])
+def test_scalar_memory_bypass_dcache(bypass_dcache, expect_bypass):
+    signature = {"source": "*i32", "out": "*i32", "ub_offset": "i32"}
+    module = _lower(_scalar_cache_roundtrip, signature, {"BYPASS_DCACHE": bypass_dcache})
+    scalar_ops = [line for line in str(module).splitlines() if "memref.load " in line or "memref.store " in line]
+    assert len(scalar_ops) == 4
+    assert [line for line in scalar_ops
+            if "disableDCache = 0 : i32" in line] == ([scalar_ops[0], scalar_ops[-1]] if expect_bypass else [])
+    assert all("#hivm.address_space<ub>" in line for line in scalar_ops[1:-1])
+
+
+@pytest.mark.parametrize("bypass_dcache", [0, None, tl.tensor(None, tl.int1)])
+def test_scalar_memory_rejects_non_constexpr_bool_bypass_dcache(bypass_dcache):
+    buf = tla.buffer(None, tla.buffer_type((1, ), tl.int32))
+    for operation, operands in ((tla.load_scalar, (buf, )), (tla.store_scalar, (buf, 1))):
+        with pytest.raises(TypeError, match="bypass_dcache must be a compile-time bool"):
+            operation(*operands, bypass_dcache=bypass_dcache, _semantic=object())
+
+
 def _scalar_frontend(operation, operands, **kwargs):
     """Emit real scalar IR without requiring the TLA-specific native builder."""
     ctx = ir.context()

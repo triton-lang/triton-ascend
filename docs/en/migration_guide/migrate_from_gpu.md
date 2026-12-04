@@ -378,17 +378,15 @@ Check whether pure scalar transfer or computation exists in the HIVM IR phase wi
 Problem: Discrete memory access and inefficient scalar mapping
 Given `b[1024, 32] = a[1024, 32]`, the original Triton code binds thread blocks to the lowest dimension `32` in `[1024, 32]`, and then splits `1024` into `16` parts, yielding `[64, 16, 32]`. Finally, it binds thread blocks to dimension `64`.
 
-```diff
-chunk_fwd_kernel_o[(NT, B * H)](
-    p_g = tl.make_block_ptr(g, (T,), (H,), (i_t * BT,), (BT,), (0,))
-    block_ptr = tl.make_block_ptr(
-        base=input_ptr,
-        shape=(1024,), # 1D tensor
-        strides=(32,), # Contiguous memory
-        offsets=(i_t * 16,), # Start position
-        block_shape=(BT,), # Block size
-        order=(0,) # Sequential access
-    )
+```python
+# Original: 1D shape/stride, binding the innermost 32 with a thread-style mindset
+block_ptr = tl.make_block_ptr(
+    base=input_ptr,
+    shape=(1024,), # 1D tensor
+    strides=(32,), # Contiguous memory
+    offsets=(i_t * 16,), # Start position
+    block_shape=(BT,), # Block size
+    order=(0,), # Sequential access
 )
 ```
 

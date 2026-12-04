@@ -808,6 +808,8 @@ class TestHostIntegration(unittest.TestCase):
 
     def tail(self, *args, **kwargs):
         self.calls.append((args, kwargs))
+        if kwargs.get("memory_key") is not None:
+            self.fn.device_caches[0][0][kwargs["memory_key"]] = self.result
         return self.result
 
     def run_handler(self, grid=(256, ), warmup=False):
@@ -830,6 +832,7 @@ class TestHostIntegration(unittest.TestCase):
 
         def tail(args, kwargs, *more, **hooks):
             seen.append((args[1:], json.loads(kwargs["block_auto_contract"])["arguments"]))
+            self.fn.device_caches[0][0][hooks["memory_key"]] = kernel
             return kernel
 
         def launch(seed, offset=32):

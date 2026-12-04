@@ -218,6 +218,46 @@ class TestVV:
     def batching_target(self, monkeypatch):
         require_batching_target(monkeypatch, include_legacy=True)
 
+    @pytest.mark.parametrize('explicit_auto', [False, True])
+    def test_primed_baseline_reuses_dynamic_shapes_without_compilation(self, monkeypatch, explicit_auto):
+
+        @triton.jit(do_not_specialize=['start', 'end'])
+        def lookup(X, Y, start, end, B: tl.constexpr):
+            row = tl.program_id(0)
+            col = tl.arange(0, B)
+            value = tl.load(X + row * B + col)
+            tl.store(Y + row * B + col, tl.where((row >= start) & (row < end), value, 0))
+
+        options = dict(block_batching_factor='auto') if explicit_auto else {}
+        x = torch.arange(32, device='npu', dtype=torch.float32).reshape(1, 32)
+        out = torch.empty_like(x)
+        baseline = lookup[(1, )](x, out, 0, 1, 32, **options)
+        torch.npu.synchronize()
+
+        def forbidden(*args, **kwargs):
+            raise AssertionError('lookup recompiled after eager priming')
+
+        monkeypatch.setattr(lookup, 'compile', forbidden)
+        for rows, start in ((16, 1), (17, 16), (32, 0), (256, 37), (4096, 37)):
+            x = torch.arange(rows * 32, device='npu', dtype=torch.float32).reshape(rows, 32)
+            out = torch.empty_like(x)
+            assert lookup[(rows, )](x, out, start, rows - 1, 32, **options) is baseline
+            expected = x.cpu()
+            expected[:start] = 0
+            expected[-1] = 0
+            torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+        graph = torch.npu.NPUGraph()
+        try:
+            with torch.npu.graph(graph):
+                lookup[(rows, )](x, out, start, rows - 1, 32, **options)
+            x.fill_(3)
+            graph.replay()
+            expected[start:-1] = 3
+            torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+        finally:
+            torch.npu.synchronize()
+            graph.reset()
+
     @pytest.mark.parametrize('factor', [1, 3])
     def test_factor_tail_and_default(self, factor):
         cpu = torch.arange(1003, dtype=torch.float32)
@@ -662,7 +702,8 @@ class TestCV:
         assert handles[512] is not handles[4]
 
     @pytest.mark.parametrize('tile', [64, 128])
-    def test_auto_batch_tile_limit_preserves_warmup_and_explicit_merging(self, tile):
+    def test_auto_batch_tile_limit_preserves_warmup_and_explicit_merging(self, monkeypatch, tile):
+        batched_dot_grid.device_caches.clear()
         torch.manual_seed(883)
         acpu = torch.randint(-4, 5, (512, tile, tile)).half()
         bcpu = torch.randint(-4, 5, acpu.shape).half()
@@ -672,19 +713,31 @@ class TestCV:
         warmed = batched_dot_grid.warmup(a, b, out, 0, TILE=tile, grid=(4, ))
         torch.npu.synchronize()
         assert (out == -12345).all()
-        for groups in (4, 512, 4):
-            kernel = batched_dot_grid[(groups, )](a, b, out, 0, TILE=tile)
-            torch.npu.synchronize()
-            if groups == 4:
-                assert not hasattr(kernel, 'block_auto_selection') and not hasattr(kernel, 'candidate')
-            elif tile > 64:
-                selection = kernel.block_auto_selection
-                assert selection['selected_factor'] == 1
-                assert selection['reason'] == 'CV_BATCH_TILE_LIMIT_EXCEEDED'
-                assert kernel.candidate is None
-            torch.testing.assert_close(out[:groups].cpu(), product[:groups] * groups, rtol=0, atol=0)
-            if groups == 4:
+        with monkeypatch.context() as scoped:
+
+            def forbidden(*args, **kwargs):
+                raise AssertionError('batch matmul recompiled after eager priming')
+
+            scoped.setattr(batched_dot_grid, 'compile', forbidden)
+            for groups in (4, 512, 4):
+                out.fill_(-12345)
+                kernel = batched_dot_grid[(groups, )](a, b, out, 0, TILE=tile)
+                torch.npu.synchronize()
                 assert kernel is warmed
+                assert not hasattr(kernel, 'block_auto_selection') and not hasattr(kernel, 'candidate')
+                torch.testing.assert_close(out[:groups].cpu(), product[:groups] * groups, rtol=0, atol=0)
+                assert (out[groups:] == -12345).all()
+
+        # Without a primed executable, the original automatic tile limit applies.
+        batched_dot_grid.device_caches.clear()
+        kernel = batched_dot_grid[(512, )](a, b, out, 0, TILE=tile)
+        torch.npu.synchronize()
+        if tile > 64:
+            selection = kernel.block_auto_selection
+            assert selection['selected_factor'] == 1
+            assert selection['reason'] == 'CV_BATCH_TILE_LIMIT_EXCEEDED'
+            assert kernel.candidate is None
+        torch.testing.assert_close(out.cpu(), product * 512, rtol=0, atol=0)
 
         kernel = batched_dot_grid[(4, )](a, b, out, 0, TILE=tile, block_batching_factor=2)
         torch.npu.synchronize()

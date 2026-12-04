@@ -120,6 +120,21 @@ void AddDynamicCVPipelinePass::runOnOperation() {
     return;
   }
 
+  // Preserve scalar/RMW packed bool transactions. Their complete private
+  // tensors cannot be asynchronously prefetched/ring-cached.
+  bool disablePackedSubblock =
+      moduleOp
+          .walk([](Operation *op) {
+            return op->hasAttr("hivm.packed_bool_disable_subblock")
+                       ? WalkResult::interrupt()
+                       : WalkResult::advance();
+          })
+          .wasInterrupted();
+  if (disablePackedSubblock) {
+    CVPipeline::setFallbackAttr(moduleOp, CVPipeline::ERRCODE_IGNORED);
+    return;
+  }
+
   ScopedDiagnosticHandler handler(&getContext(), [&](Diagnostic &diag) {
     LLVM_DEBUG({
       // In debug mode, continue to other handlers, i.e. print to stderr

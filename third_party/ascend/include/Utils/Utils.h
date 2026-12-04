@@ -246,6 +246,16 @@ inline constexpr unsigned kDotAccIntWidth = 32;
 
 } // namespace ascend
 
+// Physical i1 rows include a complete 32-byte predicate-load window.
+struct PackedBoolBuffer {
+  memref::AllocOp storage;
+  Value physical;
+  Value logical;
+};
+
+FailureOr<PackedBoolBuffer>
+createPackedBoolBuffer(OpBuilder &builder, Location loc, ShapedType type);
+
 } // namespace triton
 
 class OpBuilder;

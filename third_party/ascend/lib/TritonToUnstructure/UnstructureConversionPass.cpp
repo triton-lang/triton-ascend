@@ -24,6 +24,7 @@
 #include "TritonMemoryAccess/PtrAnalysis.h"
 #include "TritonMemoryAccess/Utils.h"
 #include "TritonToLinalg/MaskAnalysis.h"
+#include "TritonToLinalg/PackedBool.h"
 #include "TritonToStructured/CannonicalizerConverter.h"
 #include "TritonToUnstructure/IndirectAtomicUtils.h"
 #include "Utils/PtrAnalysisUtils.h"
@@ -777,6 +778,7 @@ UnstructuredMemAccessConverter<MemAccOpTy>::UnstructuredMemAccessConverter(
 template <typename MemAccOpTy>
 LogicalResult UnstructuredMemAccessConverter<MemAccOpTy>::matchAndRewrite(
     MemAccOpTy op, PatternRewriter &rewriter) const {
+
   auto loc = op.getLoc();
 
   auto ptr = op.getPtr();
@@ -1389,6 +1391,13 @@ static bool isFromTensorArg(Value v,
 template <typename OpTy>
 static LogicalResult lowerMemoryAccess(OpTy op, bool forceScalarize,
                                        PatternRewriter &rewriter) {
+  // This driver treats failure as a fatal pass error, not a pattern miss.
+  // Leave the contract intact for packed lowering before ordinary pointer
+  // analysis can classify a selected tensor as an indirect byte-bool access.
+  if (op->hasAttr(triton::kPackedBoolAttr) ||
+      triton::isPackedBoolPointer(op.getPtr()))
+    return success();
+
   if (!resolvePtrTensorType(op.getPtr()) ||
       op->hasAttr(ConverterUtils::discreteAttrName))
     return success();

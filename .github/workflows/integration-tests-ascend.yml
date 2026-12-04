@@ -176,7 +176,27 @@ jobs:
           if [ "$NUM_PROCS" -lt 1 ]; then NUM_PROCS=1; fi
           if [ "$NUM_PROCS" -gt "$NPU_COUNT" ]; then NUM_PROCS=$NPU_COUNT; fi
           echo "Running NPU tests with $NUM_PROCS pytest workers on $NPU_COUNT visible NPUs."
-          ${PYTHON} -m pytest -s -v -n "$NUM_PROCS" --dist=loadfile third_party/ascend/unittest/pytest_ut
+          source .github/workflows/build/cgroup-resources.sh
+          candidate=$(( $(cg_cpus) / 9 ))
+          if (( candidate > 2 * NPU_COUNT )); then candidate=$((2 * NPU_COUNT)); fi
+          if (( candidate <= NUM_PROCS )); then
+            echo "No CPU headroom for the worker comparison" >&2
+            exit 1
+          fi
+          result=0
+          trial=0
+          for workers in "$NUM_PROCS" "$candidate" "$candidate" "$NUM_PROCS"; do
+            trial=$((trial + 1))
+            cache_dir=$(mktemp -d)
+            start=$SECONDS
+            status=0
+            TRITON_CACHE_DIR="$cache_dir/triton" "${PYTHON}" -m pytest -s -v -n "$workers" \
+              --dist=loadfile -o "cache_dir=$cache_dir/pytest" third_party/ascend/unittest/pytest_ut || status=$?
+            echo "pytest_ut trial=$trial workers=$workers elapsed_s=$((SECONDS - start)) exit=$status" | tee -a "$GITHUB_STEP_SUMMARY"
+            rm -rf -- "$cache_dir"
+            if (( status != 0 )); then result=$status; fi
+          done
+          if (( result != 0 )); then exit "$result"; fi
           ${PYTHON} -m pytest -s -v -n "$NUM_PROCS" --dist=loadfile third_party/ascend/unittest/autotune_ut
           ${PYTHON} -m pytest -s -v -n "$NUM_PROCS" --dist=loadfile third_party/ascend/unittest/reuse_ut
           # NOTE: kernel tests are temporarily disabled due to intermittent failures

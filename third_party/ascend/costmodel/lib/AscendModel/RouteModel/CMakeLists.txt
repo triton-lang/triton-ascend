@@ -22,6 +22,7 @@ add_mlir_library(AscendModelRouteModel
   Models/IndirectGatherMemoryCostModel.cpp
   Models/IndirectMemoryChainCostModel.cpp
   Models/StridedShortCostModel.cpp
+  Models/StridedWideCostModel.cpp
   OrdinaryStoreRound4Main.cpp
   OrdinaryLoadMain.cpp
   StageRouteCostModel.cpp
@@ -48,3 +49,12 @@ add_mlir_library(AscendModelRouteModel
   MLIRTransformUtils
   LLVMSupport
 )
+
+# The RouteModel object library reads HIVM public headers through OffsetAnalysis.
+# Carry the dialect's compile definitions to the object compilation.
+if(LLVM_MAJOR_VERSION_22_COMPATIBLE AND TARGET obj.AscendModelRouteModel
+   AND TARGET BiShengIRHIVMDialect)
+  target_compile_definitions(obj.AscendModelRouteModel PRIVATE
+    $<TARGET_PROPERTY:BiShengIRHIVMDialect,INTERFACE_COMPILE_DEFINITIONS>
+  )
+endif()

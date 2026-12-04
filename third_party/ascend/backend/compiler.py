@@ -1802,12 +1802,17 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=True):
         ascend.passes.ttir.add_triton_to_structure(pm, False, False, compile_on_910_95, force_explicit_load_transpose)
         ascend.passes.ttir.add_discrete_mask_access_conversion(pm, compile_on_910_95, compile_mode)
         ascend.passes.ttir.add_triton_to_annotation(pm)
-        ascend.passes.ttir.add_triton_to_unstructure(pm, compile_on_910_95, compile_mode)
+        # Purely discrete gather masks are faster on the SIMT template path
+        # unless bishengir metaop optimization is on (--enable-optimized-metaop).
+        keep_pure_discrete_gather_on_simt = not is_cann_version_at_least(9, 2, 0)
+        ascend.passes.ttir.add_triton_to_unstructure(pm, compile_on_910_95, compile_mode,
+                                                     keep_pure_discrete_gather_on_simt)
         ascend.passes.ttir.add_triton_to_hivm(pm)
         ascend.passes.ttir.add_triton_to_hfusion(pm, compile_on_910_95)
         ascend.passes.ttir.add_triton_to_llvm(pm)
         ascend.passes.ttir.add_bubble_up_operation(pm, compile_on_910_95)
         ascend.passes.ttir.add_triton_to_structure(pm, False, False, compile_on_910_95, force_explicit_load_transpose)
+        ascend.passes.ttir.add_mark_redundant_reduce_index(pm)
         ascend.passes.ttir.add_triton_to_linalg(pm, False, named_ops, False, enable_select_analysis, compile_on_910_95,
                                                 compile_mode)
         # MergeConcatLoadBuffer is A5-only; A6 must not be enabled by its register-based flag.
@@ -2415,6 +2420,9 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
                 "--enable-hfusion-compile=true",
                 "--enable-triton-kernel-compile=true",
             ]
+            if metadata.get("parallel_mode") == "mix_simd_simt":
+                num_warps = metadata.get("num_warps") or opt.num_warps
+                _compile_option_list += [f"--num-warps={num_warps}"]
             if (_needs_lib_call_no_inline(metadata)
                     and _npu_compiler_supports_option(npu_compiler_path, "--enable-lib-call-no-inline")):
                 _compile_option_list += ["--enable-lib-call-no-inline=false"]
@@ -3701,9 +3709,13 @@ class AscendBackend(BaseBackend):
 
     def add_stages(self, stages, options, language):
         if self.target.backend == "npu":
-            stages["ttir"] = lambda src, metadata: make_ttir(src, metadata, options)
-            if not options.is_pure_simt:
-                stages["ttadapter"] = lambda src, metadata: ttir_to_linalg(src, metadata, options)
+            if options.enable_tla_mode:
+                stages["ttir"] = lambda src, metadata: make_tla_ttir(src, metadata, options)
+                stages["ttadapter"] = lambda src, metadata: tla_to_ttadapter(src, metadata, options)
+            else:
+                stages["ttir"] = lambda src, metadata: make_ttir(src, metadata, options)
+                if not options.is_pure_simt:
+                    stages["ttadapter"] = lambda src, metadata: ttir_to_linalg(src, metadata, options)
             # The native Route Model may select all-SIMT during the ttadapter
             # stage, in which case ttadapter carries TTIR forward and the npubin
             # stage must dispatch to the pure-SIMT compiler at run time.

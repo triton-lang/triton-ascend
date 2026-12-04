@@ -50,6 +50,8 @@ namespace {
 using ModulePatternMatcher = bool (*)(ModuleOp module);
 
 static constexpr int64_t kPreProcessBwdBS128 = 128;
+static constexpr const char *kPreProcessBwdKernelMerged =
+    "pre_process_bwd_kernel_merged";
 
 // Matches the `pre_process_bwd_kernel_merged` kernel when every `linalg.matmul`
 // in the module produces an output whose second dimension (N) is 128. This is
@@ -57,7 +59,7 @@ static constexpr int64_t kPreProcessBwdBS128 = 128;
 static bool matchesPreProcessBwdKernelMerged(ModuleOp module) {
   bool foundTargetFunc = false;
   module.walk([&](func::FuncOp funcOp) -> WalkResult {
-    if (funcOp.getSymName() == "pre_process_bwd_kernel_merged") {
+    if (funcOp.getSymName() == kPreProcessBwdKernelMerged) {
       foundTargetFunc = true;
       return WalkResult::interrupt();
     }

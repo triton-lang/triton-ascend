@@ -28,6 +28,11 @@ def TritonToLinalg : Pass<"triton-to-linalg", "mlir::ModuleOp"> {
     ];
 }
 
+def NormalizePackedBoolPointerJoins : Pass<"normalize-packed-bool-pointer-joins", "mlir::ModuleOp"> {
+    let summary = "Separate packed bool bases and bit offsets at pointer joins";
+    let constructor = "triton::createNormalizePackedBoolPointerJoinsPass()";
+}
+
 def MarkRedundantReduceIndex : Pass<"mark-redundant-reduce-index", "mlir::ModuleOp"> {
     let summary = "Mark zero-based one-dimensional reduction index inputs as redundant";
     let description = [{

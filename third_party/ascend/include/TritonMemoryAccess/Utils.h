@@ -51,6 +51,9 @@ FailureOr<OpFoldResult> materializeOffsetAt(const OffsetInfo &offsets,
                                             ValueRange indices,
                                             OpBuilder &builder, Location loc);
 
+/// Returns nullopt when the bounded use walk cannot determine the ABI.
+std::optional<bool> hasPackedBoolUser(Value pointer);
+
 namespace detail {
 
 // Integer types, constants, and source-width arithmetic.

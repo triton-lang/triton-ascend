@@ -400,8 +400,6 @@ static int64_t tailFillBufferBytes(MemRefType ty) {
   return bytes;
 }
 
-static int64_t tailFillMinBytes() { return int64_t{32}; }
-
 // [TAIL-FILL] Every static mask extent fully covers its buffer dim: there is
 // nothing to pad, so the load must not defer its fill (that would only block
 // the deinterleave fast path).
@@ -1042,8 +1040,6 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
                                tailFillStaticAllFull(bcTy, boundarySizes);
           if (allStaticSizes && allZeroOffsets && bcTy.hasStaticShape() &&
               rankOk && !allFull &&
-              tailFillStaticValidBytes(bcTy, boundarySizes) >=
-                  tailFillMinBytes() &&
               tailFillDimsAligned(bcTy, boundarySizes))
             bcTailFillEligible = true;
         }
@@ -1162,9 +1158,10 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
                                tailFillStaticAllFull(bufTy, mstate.dims);
           // Dynamic extents cannot be priced at compile time; fall back to the
           // buffer-size gate below for them.
-          const bool staticCostOk =
-              !allStaticDims || tailFillStaticValidBytes(bufTy, mstate.dims) >=
-                                    tailFillMinBytes();
+          // Deferred fill is a pure reorder for static paths and
+          // adds ~3 scalar ops for dynamic; the disjoint-write
+          // parallelism holds for every size. No byte gate needed.
+          const bool staticCostOk = true;
           // [TAIL-FILL] Deinterleave keeps priority: it consumes the pre-copy
           // whole-buffer fill and saves MTE2 bandwidth, which outweighs the
           // tail-fill win for the same load. Only skip deferral when the load
@@ -1188,7 +1185,6 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
             tailFillEligible = true;
           } else if (allZeroOffset && allStaticDims && shapeOk && rankOk &&
                      !allFull && !deinterleaveCandidate && staticCostOk &&
-                     tailFillBufferBytes(bufTy) >= tailFillMinBytes() &&
                      dynamicTailFillEligible(allocOp) &&
                      !tailFillCompileTimeFullTile(ptr, bufTy)) {
             // [TAIL-FILL-DYN][static-unaligned] The 32B-aligned head-hole
@@ -1203,7 +1199,6 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
             tailFillGroup = allocDef ? nextTailFillGroup(allocDef) : -1;
           } else if (allZeroOffset && shapeOk && rankOk && !allFull &&
                      !deinterleaveCandidate && staticCostOk &&
-                     tailFillBufferBytes(bufTy) >= tailFillMinBytes() &&
                      dynamicTailFillEligible(allocOp) &&
                      !tailFillCompileTimeFullTile(ptr, bufTy)) {
             // [TAIL-FILL-DYN] relax the static-dims gate: rank-1 with a

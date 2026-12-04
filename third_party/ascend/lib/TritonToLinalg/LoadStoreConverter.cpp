@@ -400,7 +400,7 @@ static int64_t tailFillBufferBytes(MemRefType ty) {
   return bytes;
 }
 
-static int64_t tailFillMinBytes() { return int64_t{2048}; }
+static int64_t tailFillMinBytes() { return int64_t{32}; }
 
 // [TAIL-FILL] Every static mask extent fully covers its buffer dim: there is
 // nothing to pad, so the load must not defer its fill (that would only block

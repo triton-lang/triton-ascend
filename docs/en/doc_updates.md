@@ -4,8 +4,6 @@ This page describes the latest additions and changes to the official Triton Asce
 
 Release plans, maintenance policies, and version compatibility information are out of scope for this page; see the [Release Notes](./release_note.md).
 
-> **Security Notice**: If you discover a security issue during use, report it through the channels provided in the [Security Note](https://triton-ascend.readthedocs.io/en/latest/community/SECURITYNOTE.html) and do not disclose it in public channels.
-
 ## December 2026
 
 | No. | Category | Description | Related Document |

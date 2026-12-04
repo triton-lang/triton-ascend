@@ -37,7 +37,7 @@
 | **MLIR编译与代码生成** | `ttadapter.mlir` | `.o`（可执行对象文件）| 毕昇编译器 (`bishengir-compile`) | 将适配器IR进一步编译并优化，生成可在NPU上执行的二进制代码。 |
 
 ```output
-# Triton-Ascend编译流程示意
+# Triton Ascend编译流程示意
 [Python Kernel]
      ↓ (triton.compile)
 [ttir.mlir]

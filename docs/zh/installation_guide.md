@@ -398,6 +398,11 @@ pip install triton-ascend --extra-index-url=https://mirrors.huaweicloud.com/asce
 
 另外，部分用例依赖三方Python包（例如`einops`、`scipy`），若未安装，相关用例将无法运行，请按需安装，例如：`pip install einops scipy`。
 
+> **运行全部用例前请先安装开发依赖。** 这些依赖以及其余测试专用依赖都列在`requirements_dev.txt`中。
+> 若只按上文安装`pytest`、`pytest-xdist`，pytest会在收集阶段报`ModuleNotFoundError`
+> （实测一次约15个模块收集失败），这并不代表Triton Ascend安装失败。
+> 请先执行`pip install -r requirements_dev.txt`，或只运行需要的测试文件。
+
 <a id="installation-faq"></a>
 
 ## 安装常见问题

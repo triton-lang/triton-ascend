@@ -52,7 +52,7 @@ inline auto *deviceContext() {
 inline void bindDevice() {
   deviceContext()->device_res_manager_->BindDeviceToCurrentThread(false);
 }
-inline Allocation allocate(uint64_t size, cann_stream stream, bool) {
+inline Allocation allocate(uint64_t size, cann_stream stream) {
   auto owner = std::make_shared<mindspore::kernel::pyboost::MemBlock>(
       deviceContext(), size, reinterpret_cast<uint64_t>(stream));
   return {owner->ptr_, owner};
@@ -64,8 +64,6 @@ inline void submit(std::function<cann_error()> call, const char *) {
 struct BackendApi {
   void *(*workspace)(uint64_t, void *);
   void (*releaseWorkspace)(void *);
-  void *(*lock)(uint64_t, void *, void **);
-  void (*release)(void *);
   void (*async)(void *, const char *);
 
   BackendApi() {
@@ -74,9 +72,6 @@ struct BackendApi {
         handle, "triton_allocate_workspace_on_stream");
     releaseWorkspace =
         resolve<decltype(releaseWorkspace)>(handle, "triton_release_workspace");
-    lock = resolve<decltype(lock)>(handle, "triton_allocate_sync_block_lock");
-    release =
-        resolve<decltype(release)>(handle, "triton_release_retained_tensor");
     async = resolve<decltype(async)>(handle, "triton_async_launch");
   }
 };
@@ -85,20 +80,12 @@ inline BackendApi &backendApi() {
   return api;
 }
 inline void bindDevice() {}
-inline Allocation allocate(uint64_t size, cann_stream stream, bool isLock) {
+inline Allocation allocate(uint64_t size, cann_stream stream) {
   auto &api = backendApi();
-  if (!isLock) {
-    void *data = api.workspace(size, stream);
-    if (!data)
-      throw std::runtime_error("workspace allocation failed");
-    return {data, std::shared_ptr<void>(data, api.releaseWorkspace)};
-  }
-  void *handle = nullptr;
-  void *data = api.lock(size, stream, &handle);
-  std::shared_ptr<void> owner(handle, api.release);
+  void *data = api.workspace(size, stream);
   if (!data)
-    throw std::runtime_error("sync block lock allocation failed");
-  return {data, std::move(owner)};
+    throw std::runtime_error("workspace allocation failed");
+  return {data, std::shared_ptr<void>(data, api.releaseWorkspace)};
 }
 inline void submit(std::function<cann_error()> call, const char *name) {
   backendApi().async(&call, name);

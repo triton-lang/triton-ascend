@@ -9,48 +9,30 @@
 // protocol:
 //   producer: control_var == 0, then +1
 //   consumer: control_var == 1, then -1
-// The first participant of the handshake in the body reads the raw loop
-// carried counter, the later one reads the value the former handed over.
-// The producer comes first here, so the slot is empty when the round starts
-// and UpdateLoopOps seeds the control arg with 0. With the consumer first
-// (see while-update-condition-tensor-iterarg.mlir) the slot starts full and
+// The producer fills the slot and the consumer empties it, so the producer has
+// to run after the consumer. A producer that runs first has no slot to fill
+// and the consumer waits for a flag that is never set.
+//
+// The legacy scheme refuses the module in that case and the normal scheme
+// refuses it too: the module falls back to the compilation without the
+// dynamic CV pipeline. With the consumer first (see
+// while-update-condition-tensor-iterarg.mlir) the handshake is generated and
 // the control arg is seeded with 1.
 
+// CHECK: triton_ascend.dynamic_cv_pipeline.rc = 1 : i32
 // CHECK-LABEL: func.func @for_update_condition_tensor_iterarg_producer_first
 
-// The tensor-iter control arg is seeded with 0: the producer block runs first
-// in the loop body, so the handshake slot is empty when the round starts.
-// The for carries (iv, tensor); after the for to while conversion the tensor
-// handshake counter is the last of the five init args of the while.
-// CHECK: %[[FZERO:[a-zA-Z0-9_]+]] = arith.constant 0 : i32
-// CHECK: %[[FILLED:[a-zA-Z0-9_]+]] = linalg.fill
-// CHECK: %[[TINIT:.*]] = arith.constant 0 : i32
-// CHECK: scf.while
-// CHECK-SAME: %{{[a-zA-Z0-9_]+}} = %[[FZERO]],
-// CHECK-SAME: %{{[a-zA-Z0-9_]+}} = %[[FILLED]],
-// CHECK-SAME: %{{[a-zA-Z0-9_]+}} = %[[FZERO]],
-// CHECK-SAME: %{{[a-zA-Z0-9_]+}} = %[[FZERO]],
-// CHECK-SAME: %[[TARG:[a-zA-Z0-9_]+]] = %[[TINIT]])
-
-// The producer (block 6) is the first participant of the handshake: it reads
-// the raw loop carried counter, requires it to be 0 and increments it.
-// The preload condition of the producer comes before its tensor condition.
-// CHECK: %[[PRE:.*]] = arith.cmpi sle
-// CHECK: %[[ZERO:.*]] = arith.constant 0 : i32
-// CHECK: %[[PCOND:.*]] = arith.cmpi eq, %[[TARG]], %[[ZERO]] : i32
-// CHECK: %[[PIF:[0-9]+]]:3 = scf.if
-// CHECK: %[[INC1:.*]] = arith.constant 1 : i32
-// CHECK: %[[INC:.*]] = arith.addi %[[TARG]], %[[INC1]] : i32
+// The main loop is still an scf.for, the handshake of the tensor iter arg was
+// not computed and the blocks of the loop body keep the placeholder condition
+// of CreateIfOps.
+// CHECK: scf.for
+// CHECK: %[[TRUE:.*]] = arith.constant true
+// CHECK: scf.if %[[TRUE]]
 // CHECK: } {{.*}}ssbuffer.if = 6 : i32
-
-// The consumer (block 5) comes second: it reads the value the producer
-// handed over, requires it to be 1 and decrements it.
-// CHECK: %[[AND:.*]] = arith.andi
-// CHECK: %[[ONE:.*]] = arith.constant 1 : i32
-// CHECK: %[[CCOND:.*]] = arith.cmpi eq, %[[PIF]]#1, %[[ONE]] : i32
-// CHECK: %[[CIF:[0-9]+]]:2 = scf.if
-// CHECK: %[[DEC1:.*]] = arith.constant 1 : i32
-// CHECK: %[[DEC:.*]] = arith.subi %[[PIF]]#1, %[[DEC1]] : i32
+// The consumer block as well, its counter is never decremented.
+// CHECK: %[[TRUE2:.*]] = arith.constant true
+// CHECK: scf.if %[[TRUE2]]
+// CHECK-NOT: arith.subi
 // CHECK: } {{.*}}ssbuffer.if = 5 : i32
 module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
   func.func @for_update_condition_tensor_iterarg_producer_first(%arg0: memref<?xi8>, %arg1: memref<?xi8>, %arg2: memref<?xf16> {tt.divisibility = 16 : i32, tt.tensor_kind = 0 : i32}, %arg3: memref<?xf16> {tt.divisibility = 16 : i32, tt.tensor_kind = 0 : i32}, %arg4: memref<?xf16> {tt.divisibility = 16 : i32, tt.tensor_kind = 1 : i32}, %arg5: i32 {tt.divisibility = 16 : i32}, %arg6: i32 {tt.divisibility = 16 : i32}, %arg7: i32 {tt.divisibility = 16 : i32}, %arg8: i32, %arg9: i32, %arg10: i32, %arg11: i32, %arg12: i32, %arg13: i32) attributes {SyncBlockLockArgIdx = 0 : i64, WorkspaceArgIdx = 1 : i64, global_kernel = "local", mix_mode = "mix", parallel_mode = "simd"} {

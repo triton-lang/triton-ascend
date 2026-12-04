@@ -6,55 +6,32 @@
 // tensor of the yield.
 //
 // Every consumer of a relation owns its own handshake counter, the producer
-// updates all of them. The counter of a consumer is seeded with the value
-// that tells which of the two runs first:
-//   the consumer runs before the producer: the slot of the handshake is full
-//   when the round starts, the counter starts at 1 and the consumer empties
-//   the slot the producer filled in the previous round.
-//   the consumer runs after the producer: the slot is empty when the round
-//   starts, the counter starts at 0, the producer fills it and the consumer
-//   empties it in the same round.
-// So the counter of block 5 starts at 1 and the counter of block 7 starts at
-// 0, they are not seeded with the same value.
+// updates all of them. The producer fills the slot of the handshake and the
+// consumers empty it, so the producer has to run after every consumer of the
+// relation. A consumer that runs after the producer waits for a slot that the
+// producer never fills.
+//
+// The legacy scheme refuses the module in that case and the normal scheme
+// refuses it too: the module falls back to the compilation without the
+// dynamic CV pipeline.
 
+// CHECK: triton_ascend.dynamic_cv_pipeline.rc = 1 : i32
 // CHECK-LABEL: func.func @while_update_condition_tensor_iterarg_mixed_order
 
-// The relation has two consumers, so it has two handshake counters, one per
-// consumer. The counter of the consumer that runs before the producer is
-// seeded with 1, the counter of the consumer that runs after it with 0. The
-// counters are allocated in the order the consumers use the tensor in the
-// loop body, so the one of block 5 comes first. The name of a constant
-// carries its value, c1_i32 is the constant 1 and c0_i32 the constant 0.
-// CHECK: scf.while
-// CHECK-SAME: %[[T1:[a-zA-Z0-9_]+]] = %c1_i32{{[0-9_]*}},
-// CHECK-SAME: %[[T2:[a-zA-Z0-9_]+]] = %c0_i32{{[0-9_]*}})
-
-// The consumer of block 5 runs before the producer: it is the first
-// participant of the handshake, it reads the raw loop carried counter and
-// requires it to be 1. The counter of block 5 is the one seeded with 1.
-// CHECK: %[[ACOND:.*]] = arith.cmpi eq, %[[T1]], %c1_i32{{[0-9_]*}} : i32
-// CHECK: %[[AIF:[0-9]+]]:2 = scf.if
-// CHECK: %[[ADEC:.*]] = arith.subi %[[T1]], %c1_i32{{[0-9_]*}} : i32
+// The blocks of the loop body keep the placeholder condition of CreateIfOps,
+// the handshake of the tensor iter arg was not computed.
+// CHECK: %[[TRUE:.*]] = arith.constant true
+// CHECK: scf.if %[[TRUE]]
 // CHECK: } {{.*}}ssbuffer.if = 5 : i32
-
-// The producer requires the counter of block 5, the value block 5 handed
-// over, and the counter of block 7, which has not run yet in this round and
-// is still the raw loop carried value, to be 0. It adds one to both. The
-// tensor counters are the last results of the if op.
-// CHECK: %[[PC1:.*]] = arith.cmpi eq, %[[AIF]]#1, %c0_i32{{[0-9_]*}} : i32
-// CHECK: %[[PC2:.*]] = arith.cmpi eq, %[[T2]], %c0_i32{{[0-9_]*}} : i32
-// CHECK: %[[PIF:[0-9]+]]:5 = scf.if
-// CHECK-DAG: %[[AINC:.*]] = arith.addi %[[AIF]]#1, %c1_i32{{[0-9_]*}} : i32
-// CHECK-DAG: %[[BINC:.*]] = arith.addi %[[T2]], %c1_i32{{[0-9_]*}} : i32
+// CHECK: %[[TRUE2:.*]] = arith.constant true
+// CHECK: scf.if %[[TRUE2]]
 // CHECK: } {{.*}}ssbuffer.if = 6 : i32
-
-// The consumer of block 7 runs after the producer: it reads the value the
-// producer handed over, the counter of block 7, and requires it to be 1.
-// CHECK: %[[BCOND:.*]] = arith.cmpi eq, %[[PIF]]#4, %c1_i32{{[0-9_]*}} : i32
-// CHECK: %[[BIF:[0-9]+]]:2 = scf.if
-// CHECK: %[[BDEC:.*]] = arith.subi %[[PIF]]#4, %c1_i32{{[0-9_]*}} : i32
+// The consumer that runs after the producer as well, its counter is never
+// decremented.
+// CHECK: %[[TRUE3:.*]] = arith.constant true
+// CHECK: scf.if %[[TRUE3]]
+// CHECK-NOT: arith.subi
 // CHECK: } {{.*}}ssbuffer.if = 7 : i32
-
 module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
   func.func @while_update_condition_tensor_iterarg_mixed_order(%arg0: memref<?xi8>, %arg1: memref<?xi8>, %arg2: memref<?xf16> {tt.divisibility = 16 : i32, tt.tensor_kind = 0 : i32}, %arg3: memref<?xf16> {tt.divisibility = 16 : i32, tt.tensor_kind = 0 : i32}, %arg4: memref<?xf16> {tt.divisibility = 16 : i32, tt.tensor_kind = 1 : i32}, %arg5: i32 {tt.divisibility = 16 : i32}, %arg6: i32 {tt.divisibility = 16 : i32}, %arg7: i32 {tt.divisibility = 16 : i32}, %arg8: i32, %arg9: i32, %arg10: i32, %arg11: i32, %arg12: i32, %arg13: i32) attributes {SyncBlockLockArgIdx = 0 : i64, WorkspaceArgIdx = 1 : i64, global_kernel = "local", mix_mode = "mix", parallel_mode = "simd"} {
     %c0_i32 = arith.constant 0 : i32

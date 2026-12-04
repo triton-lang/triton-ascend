@@ -46,10 +46,6 @@ enum class CrossCoreShape {
   /// A forest of four chains of three blocks sharing no block and no
   /// buffer: the flex attention backward pipeline.
   ShortChainForest,
-  /// Two alternative pipelines that the kernel selects between, eleven blocks
-  /// in total, whose directions carry mixed single and double buffered
-  /// transfers: the pre_process backward pipeline.
-  ReturnPattern,
 };
 
 /// The shape of the cross-core dependency graph of a module.

@@ -399,6 +399,47 @@ def test_cube_vector_workspace(monkeypatch, record_property, taskqueue):
     assert torch.equal(args[3].cpu(), expected)
 
 
+@pytest.mark.parametrize("taskqueue", [False, True])
+def test_sync_block_lock_graph_allocation(monkeypatch, taskqueue):
+    from test_atomic_xchg import atomic_xchg
+    from triton.backends.ascend.utils import is_cann_version_at_least
+
+    if not taskqueue and not is_cann_version_at_least(9, 1, 0):
+        pytest.skip("the direct launcher synchronizes the capture stream on CANN < 9.1")
+    monkeypatch.setenv("TRITON_ENABLE_TASKQUEUE", str(taskqueue))
+    values = torch.arange(256, dtype=torch.int32, device="npu")
+    target = torch.zeros_like(values)
+    old = torch.empty_like(values)
+    args = (values, target, old, 256, 64)
+    grid = (4, 1, 1)
+    compiled = atomic_xchg.warmup(*args, grid=grid)
+    if not getattr(compiled.metadata, "sync_block_lock_layout", 0):
+        pytest.skip("atomic exchange on this target does not require a lock buffer")
+    instance = _native(compiled)
+    assert instance.launch_spec.workspace_size == 0
+    _run(instance, compiled, args, grid=grid)
+    torch.npu.synchronize()
+
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        # All tensor arguments already exist. The lock is the only device
+        # allocation the launcher must make while capturing this kernel.
+        before = torch.npu.memory_stats()["allocation.all.allocated"]
+        _run(instance, compiled, args, grid=grid, barrier=False)
+        after = torch.npu.memory_stats()["allocation.all.allocated"]
+    assert after == before + 1
+    pool = graph.pool()
+    assert any(segment["segment_pool_id"] == pool for segment in torch.npu.memory_snapshot())
+
+    target.fill_(-1)
+    old.fill_(-2)
+    torch.npu.synchronize()
+    graph.replay()
+    torch.npu.synchronize()
+    assert torch.equal(target.cpu(), values.cpu())
+    assert torch.all(old.cpu() == -1)
+
+
 def _workspace_instance(compiled):
     from types import SimpleNamespace
 

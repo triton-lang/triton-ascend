@@ -394,6 +394,7 @@ void AddControlFlowConditionPass::runOnOperation() {
   constexpr llvm::StringLiteral legacyKernel[] = {
       "_sdpa_infer_kernel",
       "fwd_kernel",
+      "parallel_nsa_compression_bwd_kernel_dkv",
       "kernel_sda_bwd_q_up",
       "itc07_tp7_iterarg_c_user_v",
       "chunkwise_bwd_kernel_dhg",

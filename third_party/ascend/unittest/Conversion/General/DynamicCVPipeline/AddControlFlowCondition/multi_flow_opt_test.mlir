@@ -172,6 +172,8 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">, ssbuffer.inte
         // CHECK:       arith.cmpi sgt, %[[C4]]
         // CHECK:       %[[C5:.+]] = arith.subi %[[V5C1]], %[[CB1]]
         // CHECK:       arith.cmpi sgt, %[[C5]]
+        // The two vector cores of the producer block must be aligned.
+        // CHECK:       arith.cmpi eq, %[[V5C0]], %[[V5C1]]
         // CHECK:       arith.andi
         // The cube block 1 is on the second level of the cube core, it has no
         // block above it: it has no preload condition.

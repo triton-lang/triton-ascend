@@ -2,6 +2,8 @@
 
 This article systematically outlines the differences between the two platforms regarding core architecture, programming rules, and optimization techniques. It breaks down the specific development features and adaptation requirements for Ascend NPU Triton, helping developers quickly adopt the appropriate development mindset, accurately execute operator migration, code adaptation, and performance tuning, and avoid common migration pitfalls.
 
+<a id="multi-core-task-parallelism-strategy"></a>
+
 ## Multi-Core Task Parallelism Strategy
 
 In Triton multi-core parallelism, NPUs use a strong physical-core binding model by default (with auto-blockify, a logical grid is folded into an in-core loop), which is a core difference from the GPU model of logical-dimension parallelism with automatic hardware mapping. The core comparison is shown in the following table:
@@ -19,11 +21,13 @@ In NPUs, Vector Cores and Cube Cores are physical execution resources, and the n
 Ascend NPUs have multiple computing cores. Properly allocating and fully utilizing all available cores is one of the key factors to improve operator performance.
 When calling Triton kernel functions, the launch grid specifies the number of logical programs. Take the GELU operator as an example:
 
-```python
+```Python
 triton_gelu[n, 1, 1](...)  # The first parameter indicates the number of cores in use. n indicates that n cores are in use.
 ```
 
 By optimizing the number of cores, you can fully schedule and utilize all computing resources, thereby maximizing the degree of parallelism (DOP) and throughput. Without `auto-blockify` (see below), the total number of programs in one launch (the product of the grid dimensions) must not exceed 65,535. Physical cores can execute these programs in multiple rounds.
+
+<a id="auto-blockify"></a>
 
 ### Auto-Blockify: lifting the 65,535 logical-block limit
 
@@ -50,11 +54,9 @@ When you write Triton kernel functions, a proper data tiling strategy is essenti
 
 Common tiling parameters include:
 
-```text
-ncore: the number of cores in use (cross-core tiling)
-xblock: the size of inter-core data blocks (inter-core tiling)
-xblock_sub: the granularity of intra-core tiling (fine-grained intra-core tiling)
-```
+- `ncore` is the number of cores in use; it is a positive integer chosen from the available device cores and the workload.
+- `xblock` is the number of elements each core claims at a time; it is a positive integer.
+- `xblock_sub` is the number of elements processed inside the core at a time; it is a positive integer. Choose it based on the on-chip buffer capacity, and add masks for the tail block when needed.
 
 By manually selecting the optimal tiling configurations based on your actual scenario, you can maximize the utilization of on-chip memory during each computation cycle, preventing performance bottlenecks caused by frequent access to the global memory.
 
@@ -76,7 +78,7 @@ The following demonstrates the development of an example GELU operator with thre
 
 After computing the input `tensor x0`, PyTorch implements the GELU operator and returns the result value.
 
-```python
+```Python
 def standard_unary(x0):
     res = x0 * 0.5 * (1.0 + torch.erf(x0 / torch.sqrt(torch.tensor(2.0))))
     return res
@@ -86,7 +88,7 @@ def standard_unary(x0):
 
 The following is an example of a simple kernel written in Triton, demonstrating how to define and call a basic Triton kernel function. This example implements a simple mathematical operation (GELU activation function).
 
-```python
+```Python
 import torch
 import torch_npu
 
@@ -108,7 +110,7 @@ triton_easy_kernel[1, 1, 1](x0, out1, x0.numel())
 
 ```
 
-**Precautions**
+**Precautions:**
 
 1. Memory limit: In the preceding writing, all input data is loaded to memory at a time for computation. If the input tensor is too large, it may exceed the on-chip memory capacity of a single kernel, resulting in a memory overflow error.
 Therefore, this simple writing is suitable for computing small-scale tensors or for understanding the basic writing and call method of Triton kernels.
@@ -120,7 +122,7 @@ Therefore, this simple writing is suitable for computing small-scale tensors or 
 When using Triton to write high-performance operators on Ascend NPUs, developers need to use a data tiling strategy to fully utilize hardware resources, prevent memory overflow, and improve execution efficiency.
 The following is an example of an optimized Triton kernel implementation suitable for large-scale tensor computation.
 
-```python
+```Python
 import torch
 import torch_npu
 
@@ -161,7 +163,7 @@ The following table lists the compilation options for Ascend NPU IR optimization
 **Usage**: During the autotune configuration phase, pass the values of the compilation options.
 For example, to enable the `multibuffer` option, pass `'multibuffer': True` to `triton.Config` during the autotune configuration phase. For details, see [Autotune Example](../examples/06_autotune_example.md).
 
-```python
+```Python
     def get_autotune_config():
         return [
             triton.Config({'XS': 1 * 128, 'multibuffer': True}),]

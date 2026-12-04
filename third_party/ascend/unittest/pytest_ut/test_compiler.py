@@ -603,3 +603,60 @@ def test_failing_dlclose_warns_without_failing_the_compilation(monkeypatch):
         _load_metadata_by_callback("/nonexistent/libkernel.so", metadata)
 
     assert metadata == {"kernel_name": "triton_add", **_CALLBACK_METADATA}
+
+
+@pytest.mark.parametrize("mix_mode", ["aiv", "mix"])
+@pytest.mark.parametrize("marker", ["ordering = #hivm.ordering<unordered>", "sync_block_lock_unordered"])
+def test_parse_native_and_legacy_unordered_lock_metadata(mix_mode, marker):
+    linalg = f'''
+module attributes {{mix_mode = "{mix_mode}", parallel_mode = "simd"}} {{
+  func.func @packed_store(%lock: memref<1xi64>) {{
+    hivm.hir.sync_block_lock {{{marker}}} lock_var(%lock : memref<1xi64>)
+    return
+  }}
+}}
+'''
+    _, metadata = compiler._parse_linalg_metadata(linalg, {})
+    assert metadata["has_unordered_sync_block_lock"]
+    assert not metadata.get("has_auto_blockify_blacklist_op", False)
+    assert metadata["sync_block_lock_layout"] == 1 << 32
+    assert metadata["lock_init_val"] == 0
+    assert metadata["auto_tile_and_bind_subblock"] == (mix_mode == "mix")
+
+
+@pytest.mark.parametrize("mode, packed, locked, slots, expected", [
+    ("mix", True, True, None, 1),
+    ("mix", True, True, 2, 2),
+    ("mix", True, True, 0, 0),
+    ("mix", True, False, None, None),
+    ("mix", False, True, None, None),
+    ("aiv", True, True, None, None),
+])
+def test_packed_store_workspace_slots(mode, packed, locked, slots, expected):
+    marker = "hivm.packed_bool_disable_subblock," if packed else ""
+    lock = "hivm.hir.sync_block_lock {ordering = #hivm.ordering<unordered>} lock_var(%lock : memref<1xi64>)"
+    linalg = f"""
+module {{
+  func.func @store(%lock: memref<1xi64>) attributes {{{marker} mix_mode = "{mode}", parallel_mode = "simd"}} {{
+    {lock if locked else ""}
+    return
+  }}
+}}
+"""
+    _, metadata = compiler._parse_linalg_metadata(linalg, {"set_workspace_multibuffer": slots})
+    assert metadata["set_workspace_multibuffer"] == expected
+
+
+def test_parse_ordered_lock_keeps_ordered_launch_policy():
+    linalg = '''
+module attributes {mix_mode = "aiv", parallel_mode = "simd"} {
+  func.func @ordered_store(%lock: memref<1xi64>) {
+    hivm.hir.sync_block_lock lock_var(%lock : memref<1xi64>)
+    return
+  }
+}
+'''
+    _, metadata = compiler._parse_linalg_metadata(linalg, {})
+    assert not metadata["has_unordered_sync_block_lock"]
+    assert metadata["has_auto_blockify_blacklist_op"]
+    assert "sync_block_lock_layout" not in metadata

@@ -1049,6 +1049,7 @@ def test_ttir_to_linalg_merge_concat_load_buffer_is_a5_only(
         add_triton_to_llvm=noop,
         add_bubble_up_operation=noop,
         add_mark_redundant_reduce_index=noop,
+        add_normalize_packed_bool_pointer_joins=noop,
         add_triton_to_linalg=noop,
         add_merge_concat_load_buffer=lambda _pm: merge_calls.append(arch),
     )
@@ -1121,6 +1122,7 @@ def test_ttir_to_linalg_dynamic_cv_pipeline_is_a5_only(
         add_triton_to_llvm=noop,
         add_bubble_up_operation=noop,
         add_mark_redundant_reduce_index=noop,
+        add_normalize_packed_bool_pointer_joins=noop,
         add_triton_to_linalg=noop,
         add_merge_concat_load_buffer=noop,
         set_enable_buffer_insert_optimization=noop,

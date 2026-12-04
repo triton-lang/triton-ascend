@@ -66,6 +66,11 @@ def compile_hint(ptr, hint_name, hint_val=None, _semantic=None):
     optimization decisions. The hint is attached to ``ptr`` and serialized as an
     MLIR annotation in the generated code.
 
+    ``packed_bool`` declares LSB-first packed storage for a scalar pointer
+    explicitly typed as ``tl.pointer_type(tl.int1)``. Offsets and strides count
+    logical bits. This hint requires Ascend 950 SIMD. The name alone enables
+    packed storage. Any ``hint_val`` is ignored, including ``False`` and ``0``.
+
     :param ptr: The tensor to annotate with the compiler hint.
     :type ptr: tensor
     :param hint_name: Hint identifier string (e.g., ``"hivm.multi_buffer"``).
@@ -74,21 +79,32 @@ def compile_hint(ptr, hint_name, hint_val=None, _semantic=None):
         integers (serialized as an i64 array attribute).
     :type hint_val: bool | int | constexpr | list[int] | None
     """
+    hint_name = _unwrap_if_constexpr(hint_name)
+    builder = _semantic.builder
+    if hint_name == "packed_bool":
+        if not ptr.type.is_ptr() or ptr.type.element_ty != tl.int1:
+            raise ValueError("packed_bool requires an explicitly typed scalar pointer_type(tl.int1)")
+        if not hasattr(builder, "is_packed_bool_pointer") or builder.is_simt_mode():
+            raise ValueError("packed_bool requires the Ascend SIMD backend")
+        from triton.backends.ascend.utils import AscendArchGen, arch_generation
+        arch = builder.options.arch
+        if arch_generation(arch or "") != AscendArchGen.GEN5:
+            raise ValueError(f"packed_bool requires an Ascend 950 (A5) SIMD target, got {arch!r}")
+        return compile_hint_impl(ptr, hint_name, None, builder)
     # simt mode does not support hint annotations
-    if _semantic.builder.is_simt_mode():
+    if builder.is_simt_mode():
         return
 
     def _unwrap(val):
         return _unwrap_if_constexpr(val) if val else val
 
-    hint_name = _unwrap_if_constexpr(hint_name)
     assert isinstance(hint_name, str), f"hint name: {hint_name} is not string"
     if isinstance(hint_val, (list, core.tuple)):
         hint_val = [_unwrap(val) for val in hint_val]
     else:
         hint_val = _unwrap(hint_val)
     hint_val = _unwrap_if_constexpr(hint_val) if hint_val else hint_val
-    compile_hint_impl(ptr, hint_name, hint_val, _semantic.builder)
+    compile_hint_impl(ptr, hint_name, hint_val, builder)
 
 
 @builtin

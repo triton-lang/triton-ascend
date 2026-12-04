@@ -1473,6 +1473,16 @@ CONSTRAINTS = {
             """,
         "example":
         "triton.language.max",
+        "replace_docstring": [
+            "input (Tensor) -- the input values",
+            "axis (int) -- the dimension along which the reduction should be done. If None, reduce all dimensions",
+            "keep_dims (bool) -- if true, keep the reduced dimensions with length 1",
+            "return_indices (bool) -- if true, return index corresponding to the maximum value",
+            "return_indices_tie_break_left (bool) -- if true, in case of a tie (i.e., multiple elements have the same maximum value), return the left-most index for values that aren't NaN",
+            "propagate_nan (tl.PropagateNan) -- whether to propagate NaN values;defaults to tl.PropagateNan.NONE;",
+            "With ``propagate_nan=PropagateNan.NONE``, if every element along the reduction axis is NaN,The result may return the reduction's neutral element (``-inf``) instead of NaN.",
+            "It is more recommended use ``propagate_nan=PropagateNan.ALL`` to guarantee NaN propagation.",
+        ]
     },
     "triton.language.max_constancy": {
         "constraints": [
@@ -1557,6 +1567,16 @@ CONSTRAINTS = {
             """,
         "example":
         "triton.language.min",
+        "replace_docstring": [
+            "input (Tensor) -- the input values",
+            "axis (int) -- the dimension along which the reduction should be done. If None, reduce all dimensions",
+            "keep_dims (bool) -- if true, keep the reduced dimensions with length 1",
+            "return_indices (bool) -- if true, return index corresponding to the minimum value",
+            "return_indices_tie_break_left (bool) -- if true, in case of a tie (i.e., multiple elements have the same minimum value), return the left-most index for values that aren't NaN",
+            "propagate_nan (tl.PropagateNan) -- whether to propagate NaN values;defaults to tl.PropagateNan.NONE;",
+            "With ``propagate_nan=PropagateNan.NONE``, if every element along the reduction axis is NaN,The result may return the reduction's neutral element (``+inf``) instead of NaN.",
+            "It is more recommended use ``propagate_nan=PropagateNan.ALL`` to guarantee NaN propagation.",
+        ]
     },
     "triton.language.minimum": {
         "constraints": [],

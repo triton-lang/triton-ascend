@@ -22,6 +22,8 @@
  */
 
 #include "ascend/include/TritonToLinalg/TritonOpConverter.h"
+#include "TritonMemoryAccess/Utils.h"
+#include "TritonToLinalg/PackedBool.h"
 #include "ascend/include/TritonMemoryAccess/MemoryAccessTags.h"
 #include "ascend/include/TritonToGraph/BlockBatching/ElementwiseModels.h"
 #include "ascend/include/TritonToLinalg/MarkRedundantReduceIndexPass.h"
@@ -660,6 +662,17 @@ BitcastCanonicalizer::matchAndRewrite(triton::BitcastOp bitcastOp,
 
   auto origBitwidth = getPointeeBitWidth(castSrc.getType());
   auto castBitwidth = getPointeeBitWidth(castRes.getType());
+
+  // Packed i1 offsets count bits, unlike ordinary byte-backed bool pointers.
+  // Keep this unit boundary: moving an i8 addptr after the cast unchanged
+  // would turn its byte displacement into bits. PtrAnalysis treats a packed
+  // scalar cast as an exact base, so the load can keep byte and bit offsets
+  // separate.
+  if ((origBitwidth == 1 || castBitwidth == 1) &&
+      (isPackedBoolPointer(castSrc) || isPackedBoolPointer(castRes) ||
+       mlir::triton::ptr::hasPackedBoolUser(castRes)))
+    return rewriter.notifyMatchFailure(bitcastOp,
+                                       "preserve packed bool address units");
 
   if (origBitwidth == 1)
     origBitwidth = 8;

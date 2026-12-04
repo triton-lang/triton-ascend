@@ -51,6 +51,9 @@ FailureOr<OpFoldResult> materializeOffsetAt(const OffsetInfo &offsets,
                                             ValueRange indices,
                                             OpBuilder &builder, Location loc);
 
+/// Whether a pointer may feed packed storage; unknown use graphs return true.
+bool hasPackedBoolUser(Value pointer);
+
 namespace detail {
 
 // Integer types, constants, and source-width arithmetic.

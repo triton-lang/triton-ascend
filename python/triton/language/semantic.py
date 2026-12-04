@@ -992,14 +992,18 @@ class TritonSemantic(Generic[TensorTy]):
             return sorted(boundary_check)
         return ()
 
-    def _load_block_pointer(self, ptr, mask, other, boundary_check, padding, cache, eviction, is_volatile):
+    def _is_packed_bool_pointer(self, pointer):
+        return (hasattr(self.builder, "is_packed_bool_pointer") and self.builder.is_packed_bool_pointer(pointer.handle))
+
+    def _load_block_pointer(self, ptr, mask, other, boundary_check, padding, cache, eviction, is_volatile, packed_bool):
         # Load by a block pointer: `pointer_type<block_type<>>`
         # Block pointer can not have `mask` and `other` arguments
         if mask is not None or other is not None:
             raise ValueError("`mask` and `other` arguments cannot be specified for loading block pointers")
 
         elt_ty = ptr.type.element_ty.element_ty
-        assert elt_ty != tl.int1, "`tl.int1` should be rewritten in `tl.make_block_ptr`"
+        assert elt_ty != tl.int1 or packed_bool, \
+            "`tl.int1` should be rewritten in `tl.make_block_ptr`"
         if elt_ty.is_int() and padding == ir.PADDING_OPTION.PAD_NAN:
             raise ValueError("Padding option `nan` is not supported for integer block pointers")
 
@@ -1014,7 +1018,7 @@ class TritonSemantic(Generic[TensorTy]):
             self.builder.create_tensor_pointer_load(ptr.handle, boundary_check, padding, cache, eviction, is_volatile),
             dst_ty)
 
-    def _load_legacy(self, ptr, mask, other, boundary_check, padding, cache, eviction, is_volatile):
+    def _load_legacy(self, ptr, mask, other, boundary_check, padding, cache, eviction, is_volatile, packed_bool):
         # Load by a tensor of pointers or a pointer of scalar: `block_type<pointer_type<>>` or `pointer_type<>`
         if not ptr.type.scalar.is_ptr():
             raise ValueError(f"Unsupported ptr type {ptr.type.__repr__()} in `tl.load`")
@@ -1046,7 +1050,7 @@ class TritonSemantic(Generic[TensorTy]):
         elt_ty = ptr_ty.element_ty
 
         # Treat `pointer_type<tl.int1>` as `pointer_type<tl.int8>`
-        is_bool = elt_ty == tl.int1
+        is_bool = elt_ty == tl.int1 and not packed_bool
         if is_bool:
             elt_ty = tl.int8
             ptr_ty = tl.pointer_type(elt_ty, ptr_ty.address_space)
@@ -1081,12 +1085,18 @@ class TritonSemantic(Generic[TensorTy]):
         eviction = self._str_to_eviction_policy(eviction_policy)
         padding = self._str_to_padding_option(padding_option)
 
-        if ptr.type.is_ptr() and ptr.type.element_ty.is_block():
-            # Load by a block pointer: `pointer_type<block_type<>>`
-            return self._load_block_pointer(ptr, mask, other, boundary_check, padding, cache, eviction, is_volatile)
-        else:
-            # Load by a tensor of pointers or a pointer of scalar: `block_type<pointer_type<>>` or `pointer_type<>`
-            return self._load_legacy(ptr, mask, other, boundary_check, padding, cache, eviction, is_volatile)
+        block_ptr = ptr.type.is_ptr() and ptr.type.element_ty.is_block()
+        elt_ty = ptr.type.element_ty.element_ty if block_ptr else (
+            ptr.type.scalar.element_ty if ptr.type.scalar.is_ptr() else None)
+        packed_bool = elt_ty == tl.int1 and self._is_packed_bool_pointer(ptr)
+        if packed_bool and mask is not None and other is None:
+            # Packed loads define their default masked-out bit as false.
+            other = self.full((), False, tl.int1)
+        load = self._load_block_pointer if block_ptr else self._load_legacy
+        result = load(ptr, mask, other, boundary_check, padding, cache, eviction, is_volatile, packed_bool)
+        if packed_bool:
+            self.builder.mark_packed_bool_load(result.handle)
+        return result
 
     def descriptor_load(self, desc: tl.tensor_descriptor_base, offsets, cache_modifier: str,
                         eviction_policy: str) -> TensorTy:
@@ -1224,7 +1234,9 @@ class TritonSemantic(Generic[TensorTy]):
         assert ptr.type.element_ty.element_ty == val.type.element_ty, f"Block element type({ptr.type.element_ty.element_ty}) and value element type({val.type.element_ty}) mismatch"
 
         elt_ty = ptr.type.element_ty.element_ty
-        assert elt_ty != tl.int1, "`tl.int1` should be rewritten in `tl.make_block_ptr`"
+        packed_bool = elt_ty == tl.int1 and self._is_packed_bool_pointer(ptr)
+        assert elt_ty != tl.int1 or packed_bool, \
+            "`tl.int1` should be rewritten in `tl.make_block_ptr`"
 
         # Check `boundary_check` argument
         boundary_check = self._canonicalize_boundary_check(boundary_check, block_shape)
@@ -1233,6 +1245,10 @@ class TritonSemantic(Generic[TensorTy]):
         val = self.cast(val, elt_ty)
 
         # Build IR
+        if packed_bool:
+            return self.tensor(
+                self.builder.create_packed_bool_store(ptr.handle, val.handle, None, boundary_check, cache, eviction),
+                tl.void)
         return self.tensor(
             self.builder.create_tensor_pointer_store(ptr.handle, val.handle, boundary_check, cache, eviction), tl.void)
 
@@ -1268,7 +1284,8 @@ class TritonSemantic(Generic[TensorTy]):
         elt_ty = ptr_ty.element_ty
 
         # Treat `pointer_type<tl.int1>` as `pointer_type<tl.int8>`
-        if elt_ty == tl.int1:
+        packed_bool = elt_ty == tl.int1 and self._is_packed_bool_pointer(ptr)
+        if elt_ty == tl.int1 and not packed_bool:
             elt_ty = tl.int8
             ptr_ty = tl.pointer_type(elt_ty, ptr_ty.address_space)
             ptr = self.cast(ptr, ptr_ty)
@@ -1277,10 +1294,14 @@ class TritonSemantic(Generic[TensorTy]):
         val = self.cast(val, elt_ty)
 
         # Build IR
+        if mask is not None and not mask.type.scalar.is_bool():
+            raise ValueError("Mask must have boolean scalar type")
+        if packed_bool:
+            return self.tensor(
+                self.builder.create_packed_bool_store(ptr.handle, val.handle, mask.handle if mask is not None else None,
+                                                      [], cache, eviction), tl.void)
         if mask is None:
             return self.tensor(self.builder.create_store(ptr.handle, val.handle, cache, eviction), tl.void)
-        if not mask.type.scalar.is_bool():
-            raise ValueError("Mask must have boolean scalar type")
         return self.tensor(self.builder.create_masked_store(ptr.handle, val.handle, mask.handle, cache, eviction),
                            tl.void)
 
@@ -1890,7 +1911,7 @@ class TritonSemantic(Generic[TensorTy]):
             raise ValueError("Expected `base` to be a pointer type (but not a block pointer type or others)")
 
         # Treat `pointer_type<tl.int1>` as `pointer_type<tl.int8>`
-        if base.type.element_ty == tl.int1:
+        if base.type.element_ty == tl.int1 and not self._is_packed_bool_pointer(base):
             base = self.cast(base, tl.pointer_type(tl.int8, base.type.address_space))
 
         # Check whether `block_shape` is static

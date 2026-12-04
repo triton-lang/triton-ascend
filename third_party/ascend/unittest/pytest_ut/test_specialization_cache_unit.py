@@ -8,7 +8,7 @@ import inspect
 
 import pytest
 import torch
-from triton.backends.ascend.compiler import AscendBackend
+from triton.backends.ascend.compiler import AscendBackend, NPUOptions
 from triton.backends.compiler import GPUTarget
 from triton.runtime.jit import KernelParam, compute_cache_key, create_function_from_signature
 
@@ -68,6 +68,18 @@ SIMT_OPTIONS = [
     pytest.param({"force_simt_only": True}, id="force-simt-only"),
     pytest.param({"compile_mode": "simd", "force_simt_only": True}, id="force-simt-overrides-mode"),
 ]
+
+
+def test_binder_uses_default_compile_mode_for_alignment(monkeypatch):
+    monkeypatch.setattr(NPUOptions, "compile_mode", "simt_only")
+    binder = make_binder()
+
+    _, implicit, _ = binder(16, PointerArg(0x1000))
+    _, explicit, _ = binder(16, PointerArg(0x1000), compile_mode="simt_only")
+    _, simd, _ = binder(16, PointerArg(0x1000), compile_mode="simd")
+
+    assert implicit == explicit == [("i32", "D"), ("*fp32", "D")]
+    assert simd == [("i32", ""), ("*fp32", "")]
 
 
 def test_alignment_policy_is_evaluated_once_per_binder_call():

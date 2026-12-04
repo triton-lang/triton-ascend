@@ -1956,7 +1956,7 @@ class AscendBackend(BaseBackend):
         # The binder runs before parse_options. Normalize its option copy so
         # legacy selectors affect alignment specialization and the cache key.
         normalized = _remove_deprecated_npu_options(options, in_place=True)
-        return normalized.get("compile_mode") == "simt_only"
+        return normalized.get("compile_mode", NPUOptions.compile_mode) == "simt_only"
 
     def __init__(self, target: GPUTarget) -> None:
         super().__init__(target)

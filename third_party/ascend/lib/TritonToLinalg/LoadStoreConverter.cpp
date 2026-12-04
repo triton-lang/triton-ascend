@@ -1039,8 +1039,7 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
                                rankOk &&
                                tailFillStaticAllFull(bcTy, boundarySizes);
           if (allStaticSizes && allZeroOffsets && bcTy.hasStaticShape() &&
-              rankOk && !allFull &&
-              tailFillDimsAligned(bcTy, boundarySizes))
+              rankOk && !allFull && tailFillDimsAligned(bcTy, boundarySizes))
             bcTailFillEligible = true;
         }
       }

@@ -4202,10 +4202,12 @@ mlir::ascend::solveStageRoutes(const StageCostTable &costTable,
   };
   const bool hasUnlowerableSimdMaskedLoadedIndexVector =
       llvm::any_of(costTable.stages, [](const LogicalStageCost &stage) {
-        // All-D GM stages support masked scalar-loop SIMD lowering. Keep the
-        // historical row-coalescing protection for other stage kinds: model
-        // applicability (and density knowledge) is not backend legality.
-        if (stage.model == "indirect_gather_memory")
+        // All-D GM stages support masked scalar-loop SIMD lowering, and
+        // partial-continuous tile stages lower via contiguous row DMA loops.
+        // Keep the historical row-coalescing protection for other stage kinds:
+        // model applicability (and density knowledge) is not backend legality.
+        if (stage.model == "indirect_gather_memory" ||
+            stage.model == "partial_continuous_tile_memory")
           return false;
         return llvm::any_of(
             stage.workload.memoryAccesses, [](const StageMemoryAccess &access) {

@@ -968,6 +968,24 @@ def npu_extension_fingerprint(obj_name, *, extra_cflags=()):
     }
 
 
+def _retire_npu_artifact(cache, filename):
+    """Move an existing cache entry aside before it is rebuilt.
+
+    FileCacheManager.put() replaces the entry with os.replace(), which deletes the
+    old inode. On shared storage that stales the descriptors and mappings other
+    nodes still hold on the artifact. Renaming the old entry away under a unique
+    name keeps it readable while put() publishes the rebuild under the real name.
+    """
+    import uuid
+
+    path = os.path.join(cache.cache_dir, filename)
+    try:
+        os.rename(path, path + ".old-" + uuid.uuid4().hex)
+    except OSError:
+        # No old entry, or it cannot be moved: let put() publish as before.
+        pass
+
+
 def _get_or_build_npu_artifact(cache, filename, build, *, validate=None):
     """Coordinate default file-cache misses; preserve custom manager queries."""
     from triton.runtime.cache import FileCacheManager
@@ -992,6 +1010,7 @@ def _get_or_build_npu_artifact(cache, filename, build, *, validate=None):
         path = cached()
         if path is not None:
             return path
+        _retire_npu_artifact(cache, filename)
         return cache.put(build(), filename, binary=True)
 
 

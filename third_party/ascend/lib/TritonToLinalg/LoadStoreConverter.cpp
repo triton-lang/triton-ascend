@@ -674,9 +674,6 @@ static void fillTailWithOtherDynamicScenario(
   }
 }
 
-LoadConverter::LoadConverter(MLIRContext *context)
-    : OpConversionPattern<triton::LoadOp>(context) {}
-
 // Masked load whose `other` is a non-scalar tensor.
 // ---------------------------------------------------------------------------
 // Case 1: other = mask   (Python: tl.load(ptr, mask=mask, other=mask))

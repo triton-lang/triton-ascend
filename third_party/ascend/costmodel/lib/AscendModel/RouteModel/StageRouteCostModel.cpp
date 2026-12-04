@@ -2578,10 +2578,17 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
   const int64_t wholeKernelGroupIterations = parentSchedule.wholeIterations;
   const int64_t mixedLoopIterations = parentSchedule.mixedIterations;
 
+  const bool hasV1Schedule =
+      llvm::any_of(costTable.stages, [](const LogicalStageCost &stage) {
+        return stage.model == "auto_blockify_dispatch" ||
+               stage.model == "auto_blockify_loop";
+      });
+  // V1 keeps the logical grid in its launcher ABI; newer grid contracts
+  // materialize F logical programs in each physical block.
   // A whole-kernel SIMT SuperBlock materializes F logical programs in one
   // physical block.
   const int64_t launchedPhysicalPrograms =
-      plan.candidate == StageKernelRouteKind::AllSIMT
+      plan.candidate == StageKernelRouteKind::AllSIMT && !hasV1Schedule
           ? ceilDivNonNegative(logicalPrograms, factor)
           : logicalPrograms;
   plan.runtimePhysicalProgramCount =
@@ -2602,11 +2609,6 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
     break;
   }
 
-  const bool hasV1Schedule =
-      llvm::any_of(costTable.stages, [](const LogicalStageCost &stage) {
-        return stage.model == "auto_blockify_dispatch" ||
-               stage.model == "auto_blockify_loop";
-      });
   const bool hasGridStrideLoop =
       llvm::any_of(costTable.stages, [](const LogicalStageCost &stage) {
         return stage.features.isGridStrideLoopShell;

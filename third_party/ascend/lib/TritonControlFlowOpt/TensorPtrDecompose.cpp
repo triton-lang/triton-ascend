@@ -21,6 +21,7 @@
  */
 
 #include "TritonControlFlowOpt/TensorPtrDecompose.h"
+#include "TritonToLinalg/PackedBool.h"
 
 #include "TritonControlFlowOpt/ControlFlowRewrite.h"
 #include "Utils/Utils.h"
@@ -1812,6 +1813,12 @@ normalizeOffsetComponents(DecomposedValue &value,
 class TensorPtrDecomposePolicy final : public ControlFlowRewritePolicy {
 public:
   bool matches(Type type) const override { return isTensorPointerType(type); }
+
+  bool isDecompositionTarget(Value value) const override {
+    // Packed pointer joins carry logical bit offsets, not byte displacements.
+    // Their source normalization keeps that boundary separate until lowering.
+    return matches(value.getType()) && !isPackedBoolPointer(value);
+  }
 
   FailureOr<AnalyzedValue>
   analyzeValue(Value value,

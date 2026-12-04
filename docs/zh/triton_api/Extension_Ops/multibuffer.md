@@ -49,6 +49,11 @@ triton.language.multibuffer(
 以下示例展示了如何在 kernel 中为张量 `tmp0` 设置多缓冲，并结合其他编译提示使用：
 
 ```python
+import triton
+import triton.language as tl
+import triton.language.extra.cann.extension as al
+
+
 @triton.jit
 def triton_compile_hint(in_ptr0, out_ptr0, xnumel, XBLOCK: tl.constexpr, XBLOCK_SUB: tl.constexpr):
     xoffset = tl.program_id(0) * XBLOCK
@@ -58,10 +63,10 @@ def triton_compile_hint(in_ptr0, out_ptr0, xnumel, XBLOCK: tl.constexpr, XBLOCK_
         x0 = xindex
         tmp0 = tl.load(in_ptr0 + (x0), xmask)
         # 为 tmp0 设置双缓冲
-        tl.multibuffer(tmp0, 2)
+        al.multibuffer(tmp0, 2)
         tmp2 = tmp0
-        tl.compile_hint(tmp2, "hint_b", 42)
-        tl.compile_hint(tmp2, "hint_c", True)
-        tl.compile_hint(tmp2, "hint_d", [XBLOCK, XBLOCK_SUB])
+        al.compile_hint(tmp2, "hint_b", 42)
+        al.compile_hint(tmp2, "hint_c", True)
+        al.compile_hint(tmp2, "hint_d", [XBLOCK, XBLOCK_SUB])
         tl.store(out_ptr0 + (xindex), tmp2, xmask)
 ```

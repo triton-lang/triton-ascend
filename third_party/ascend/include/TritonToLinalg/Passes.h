@@ -30,6 +30,8 @@
 
 namespace mlir::triton {
 
+std::unique_ptr<Pass> createNormalizePackedBoolPointerJoinsPass();
+
 #define GEN_PASS_REGISTRATION
 #include "ascend/include/TritonToLinalg/Passes.h.inc"
 

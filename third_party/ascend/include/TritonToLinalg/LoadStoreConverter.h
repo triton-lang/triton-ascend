@@ -39,6 +39,8 @@
 
 #include "TritonToLinalg/MemoryPointer.h"
 
+#include <optional>
+
 namespace LoadStoreConverter {
 
 using namespace mlir;

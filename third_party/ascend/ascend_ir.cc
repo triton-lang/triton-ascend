@@ -33,6 +33,7 @@
 #include "ascend/include/TritonToGraph/ProgramAxisDependenceAnalysis.h"
 #include "ascend/include/TritonToGraph/ProgramGridTransform.h"
 #include "ascend/include/TritonToGraph/ProgramMappingScalarSpecialization.h"
+#include "ascend/include/TritonToLinalg/PackedBool.h"
 #include "bishengir/Dialect/Annotation/IR/Annotation.h"
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
 #include "bishengir/Dialect/HIVMAVE/IR/HIVMAVE.h"
@@ -1410,6 +1411,33 @@ void init_ascend_ir(py::module &&m) {
                                             pre_relu_mode_attr, channel_split);
                return py::none();
              }
+           })
+      .def("is_packed_bool_pointer",
+           [](TritonOpBuilder &, Value pointer) {
+             return triton::isPackedBoolPointer(pointer);
+           })
+      .def("mark_packed_bool_load",
+           [](TritonOpBuilder &self, Value loaded) {
+             auto load = cast<triton::LoadOp>(loaded.getDefiningOp());
+             load->setAttr(triton::kPackedBoolAttr,
+                           self.getBuilder().getUnitAttr());
+           })
+      .def("create_packed_bool_store",
+           [](TritonOpBuilder &self, Value pointer, Value value,
+              std::optional<Value> mask, std::vector<int32_t> boundaryCheck,
+              triton::CacheModifier cache, triton::EvictionPolicy eviction) {
+             triton::StoreOp store;
+             if (isa<triton::PointerType>(pointer.getType()) &&
+                 isa<RankedTensorType>(
+                     cast<triton::PointerType>(pointer.getType())
+                         .getPointeeType()))
+               store = self.create<triton::StoreOp>(
+                   pointer, value, boundaryCheck, cache, eviction);
+             else
+               store = self.create<triton::StoreOp>(
+                   pointer, value, mask.value_or(Value()), cache, eviction);
+             store->setAttr(triton::kPackedBoolAttr,
+                            self.getBuilder().getUnitAttr());
            })
       .def("create_annotation_mark",
            [](TritonOpBuilder &self, Value &ptr, const std::string &attrKey,

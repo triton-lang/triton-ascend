@@ -23,6 +23,7 @@
 #include "ascend/include/TritonToLinalg/LoadStoreConverter.h"
 #include "TritonMemoryAccess/PtrAnalysis.h"
 #include "TritonMemoryAccess/Utils.h"
+#include "TritonToLinalg/PackedBool.h"
 #include "Utils/PtrAnalysisUtils.h"
 #include "ascend/include/TritonToLinalg/MaskAnalysis.h"
 #include "ascend/include/TritonToLinalg/TritonToLinalgPass.h"
@@ -158,6 +159,9 @@ namespace {
 // users retain their original ordering, predicates, and atomic attributes.
 template <typename OpTy>
 LogicalResult scalarizeIndirectAccess(OpTy op, IRRewriter &rewriter) {
+  if (op->hasAttr(kPackedBoolAttr) || isPackedBoolPointer(op.getPtr()))
+    return success();
+
   auto type = dyn_cast<RankedTensorType>(op.getPtr().getType());
   if (!type)
     return success();
@@ -488,6 +492,11 @@ static bool skipNonComplementaryStaticDeinterleave(triton::LoadOp lhs) {
 LogicalResult
 LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
                                ConversionPatternRewriter &rewriter) const {
+  if (op->hasAttr(kPackedBoolAttr)) {
+    if (!pointerInfos)
+      return op.emitError("packed_bool requires source pointer analysis");
+    return lowerPackedBoolLoad(op, *pointerInfos, rewriter);
+  }
   if (!pointerInfos &&
       succeeded(rewriteLegacyIndirectLoad(op, adaptor, rewriter)))
     return success();
@@ -1503,6 +1512,8 @@ storeWithUnitBoundaryGuard(triton::StoreOp op, Value value, Value pointer,
 LogicalResult
 StoreConverter::matchAndRewrite(triton::StoreOp op, OpAdaptor adaptor,
                                 ConversionPatternRewriter &rewriter) const {
+  if (op->hasAttr(kPackedBoolAttr))
+    return lowerPackedBoolStore(op, adaptor.getValue(), pointerInfos, rewriter);
 
   // triton store op basic
   auto mask = op.getMask();

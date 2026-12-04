@@ -3,6 +3,7 @@ add_triton_library(TritonToLinalg
         TLAToLinalgPass.cpp
         OffsetLoopRewrite.cpp
         MemoryPointer.cpp
+        PackedBool.cpp
         LoadStoreConverter.cpp
         LegacyPointerConverters.cpp
         FunctionConverter.cpp

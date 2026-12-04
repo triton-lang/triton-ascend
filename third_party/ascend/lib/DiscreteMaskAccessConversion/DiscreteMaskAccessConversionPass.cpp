@@ -20,6 +20,7 @@
  * THE SOFTWARE.
  */
 
+#include "TritonToLinalg/PackedBool.h"
 #include "Utils/Utils.h"
 #include "ascend/include/DiscreteMaskAccessConversion/Passes.h"
 
@@ -431,6 +432,12 @@ struct DiscreteMaskStoreConversion : OpRewritePattern<triton::StoreOp> {
 
   LogicalResult matchAndRewrite(triton::StoreOp op,
                                 PatternRewriter &rewriter) const final {
+    // Keep bit-addressed accesses intact until packed lowering has proved the
+    // byte read/write range. Ordinary bool normalization changes their ABI.
+    if (op->hasAttr(triton::kPackedBoolAttr) ||
+        triton::isPackedBoolPointer(op.getPtr()))
+      return failure();
+
     if (op->hasAttr(ConverterUtils::mixCompileDiscreteMaskAttrName))
       return failure();
 
@@ -519,6 +526,12 @@ struct DiscreteMaskLoadConversion : OpRewritePattern<triton::LoadOp> {
 
   LogicalResult matchAndRewrite(triton::LoadOp op,
                                 PatternRewriter &rewriter) const final {
+    // Keep bit-addressed accesses intact until packed lowering has proved the
+    // byte read/write range. Ordinary bool normalization changes their ABI.
+    if (op->hasAttr(triton::kPackedBoolAttr) ||
+        triton::isPackedBoolPointer(op.getPtr()))
+      return failure();
+
     if (op->hasAttr(ConverterUtils::mixCompileDiscreteMaskAttrName) ||
         op->hasAttr(ConverterUtils::simdDiscreteMaskAttrName) ||
         op->hasAttr(ConverterUtils::axisDiscreteMaskAttrName))

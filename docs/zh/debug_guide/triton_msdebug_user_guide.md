@@ -147,13 +147,14 @@ def add_kernel(
 
     block_start = pid * BLOCK_SIZE
     offsets = block_start + tl.arange(0, BLOCK_SIZE)
+    mask = offsets < n_elements
 
-    x = tl.load(x_ptr + offsets)
-    y = tl.load(y_ptr + offsets)
+    x = tl.load(x_ptr + offsets, mask=mask)
+    y = tl.load(y_ptr + offsets, mask=mask)
 
     output = x + y
 
-    tl.store(output_ptr + offsets, output)
+    tl.store(output_ptr + offsets, output, mask=mask)
 
 
 def vector_add(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
@@ -206,7 +207,7 @@ msdebug python triton_msdebug_demo.py
 msdebug 26.0.0
 (msdebug) target create "python"
 Current executable set to '/usr/local/python3.11.13/bin/python' (x86_64).
-(msdebug) settings set -- target.run-args  "multibuffer.py"
+(msdebug) settings set -- target.run-args  "triton_msdebug_demo.py"
 Cannot read termcap database;
 using dumb terminal settings.
 (msdebug)
@@ -303,7 +304,7 @@ Triton源码中的变量可能位于寄存器、UB或GM，也可能只是编译�
 - 寄存器和UB会在变量最后一次使用后复用；
 - `tl.load` 的mask为false时，部分lane的数据可能无效；
 - `-f`内存显示格式必须与真实元素类型一致，不指定时默认十六进制表示；
-- 不使用`-c`时指定打印行数默认为打印`4`行，不使用`-s`时指定每行打印字节数默认为`128`字节。
+- 不使用`-c`指定打印行数默认为打印4行，不使用`-s`指定每行打印字节数默认为128字节。
 
 ### 使用示例
 
@@ -312,7 +313,7 @@ Triton源码中的变量可能位于寄存器、UB或GM，也可能只是编译�
 ```text
 (msdebug) p x
 (msdebug) p y
-(msdebug) p z
+(msdebug) p output
 ```
 
 若变量信息可用，msDebug会显示变量值、地址或其所在位置；如果显示 `<unavailable>`，应判断当前PC是否处于变量有效范围。
@@ -331,7 +332,7 @@ Triton编译后的变量名可能与Python源码名不同，也可能只保留�
 
 ```text
 (msdebug) x -m UB -f float32 x
-(msdebug) x -m UB -f float32 z -s 32
+(msdebug) x -m UB -f float32 output -s 32
 ```
 
 如果 `x` 对应一组128个 `float32` 元素，`-s 32` 表示每行显示32字节，即每行8个 `float32`；因此可能看到4行或更多行，具体总长度由变量调试信息和命令参数共同决定。
@@ -374,17 +375,17 @@ Normally, 'memory read' will not read over 1024 bytes of data.
 
 修改上限前应先验证地址、元素类型和读取范围。
 
-#### `x`、`y`、`z` 地址与PC生命周期
+#### `x`、`y`、`output` 地址与PC生命周期
 
 以下是一个典型而非绝对的生命周期：
 
-| 当前停点 | `x` | `y` | `z` |
+| 当前停点 | `x` | `y` | `output` |
 |---|---|---|---|
 | `tl.load(x)` 执行前 | 尚未产生 | 尚未产生 | 尚未产生 |
 | `tl.load(x)` 执行后 | 可能位于寄存器或UB | 尚未产生 | 尚未产生 |
 | `tl.load(y)` 执行后 | 可能可用 | 可能可用 | 尚未产生 |
-| `z = x + y` 执行后 | 可能仍可用，也可能开始复用 | 可能仍可用，也可能开始复用 | 可能位于寄存器或UB |
-| `tl.store(z)` 执行后 | 可能失效 | 可能失效 | 可能失效或只剩GM输出 |
+| `output = x + y` 执行后 | 可能仍可用，也可能开始复用 | 可能仍可用，也可能开始复用 | 可能位于寄存器或UB |
+| `tl.store(output)` 执行后 | 可能失效 | 可能失效 | 可能失效或只剩GM输出 |
 
 建议在多个连续停点分别执行：
 
@@ -392,7 +393,7 @@ Normally, 'memory read' will not read over 1024 bytes of data.
 (msdebug) n
 (msdebug) p x
 (msdebug) p y
-(msdebug) p z
+(msdebug) p output
 (msdebug) register read -a
 ```
 

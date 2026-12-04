@@ -23,7 +23,10 @@ def kernel(
     x_ptr,
     out_ptr
 ):
-    pass
+    pid = tl.program_id(0)
+    offset = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    x = tl.load(x_ptr + offset)
+    tl.store(out_ptr + offset, x)
 size = 1024 * 128
 x = torch.randn(size, device='npu')
 out = torch.empty(size, device='npu')

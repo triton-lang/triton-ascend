@@ -170,4 +170,4 @@ Layer Normalization 128,128 torch.float32 PASSED!
 
 “Layer Normalization 128,128 torch.float16 PASSED!”、\
 “Layer Normalization 128,128 torch.bfloat16 PASSED!”、\
-“Layer Normalization 128,128 torch.float32 PASSED!” 表明Triton和PyTorch上float16、bfloat16、float32数据类型的输出结果在误差允许范围内一致（atol=1e-2）。
+“Layer Normalization 128,128 torch.float32 PASSED!”表明Triton和PyTorch上float16、bfloat16、float32数据类型的输出结果在误差允许范围内一致（atol=1e-2）。

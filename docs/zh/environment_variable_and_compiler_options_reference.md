@@ -159,7 +159,7 @@ triton.knobs.propagate_env = False  # 之后的赋值不再写回os.environ
 | `always_compile` | `TRITON_ALWAYS_COMPILE` | `False` | `True` / `False` | 忽略命中的编译缓存，强制重新编译。 |
 | `use_ir_loc` | `USE_IR_LOC` | `None` | `None` 或 `"ttir"` | 按TTIR文件的行号重建位置信息。直接以文本IR文件为输入时，可为输入文件创建位置快照。`ttadapter` 和 `npubin` 不支持作为阶段值。 |
 | `enable_asan` | `TRITON_ENABLE_ASAN` | `False` | `True` / `False` | Ascend不支持。 |
-| `disable_line_info` | `TRITON_DISABLE_LINE_INFO` | `False` | `True` / `False` | 禁止向毕昇编译器请求行号信息。Ascend后端直接读取该环境变量，未设置时按 `True` 处理。 |
+| `disable_line_info` | `TRITON_DISABLE_LINE_INFO` | `True` | `True` / `False` | 禁止向毕昇编译器请求行号信息。Ascend后端直接读取该环境变量，未设置时按 `True` 处理。 |
 | `front_end_debugging` | `TRITON_FRONT_END_DEBUGGING` | `False` | `True` / `False` | 前端错误发生时保留原始Python异常堆栈。 |
 | `allow_non_constexpr_globals` | `TRITON_ALLOW_NON_CONSTEXPR_GLOBALS` | `False` | `True` / `False` | 允许JIT前端引用非 `constexpr` 全局变量。 |
 | `instrumentation_mode` | `TRITON_INSTRUMENTATION_MODE` | `""` | `""`（关闭）、`"consan"` | Ascend不支持。 |

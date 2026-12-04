@@ -266,7 +266,7 @@ zeros_kernel[grid_fn](out, N, BLOCK_SIZE=optimal_block_size)
 return out
 ```
 
-### 处理复合问题：coreDim + UB溢出
+### 处理复合问题：coreDim与UB溢出
 
 问题分析：
 在某些情况下，解决了coreDim问题后可能引发新的UB溢出问题。这通常发生在增大BLOCK_SIZE后，单个线程块需要处理的数据量超出了NPU的UB缓存容量。
@@ -361,9 +361,9 @@ def masked_fill(inp, expand_mask, value):
     return out
 ```
 
-### 为什么会出现UBSIZE超出内存的错误
+### 为什么会出现UB空间大小超限的错误
 
-切分不合理，存在过多的非对齐访存或者运算，例如对(64, 32)二维数据搬运，对应stride(12832, 128)，如果是对齐数据的访存，对应的stride(32, 1)。对于非对齐访问的数据，在最内轴新增一个大小为16的轴，变为(64, 32, 16)，由于硬件要求Vector算子场景UB内存32Byte对齐，假设type=float16，对应stride应该为(512, 16, 1)。
+切分不合理，存在过多的非对齐访存或者运算，例如对(64, 32)二维数据搬运，对应stride(12832, 128)，如果是对齐数据的访存，对应的stride(32, 1)。对于非对齐访问的数据，在最内轴新增一个大小为16的轴，变为(64, 32, 16)，由于硬件要求Vector算子场景UB内存32Byte对齐，假设type = float16，对应stride应该为(512, 16, 1)。
 
 ### 离散访存代码逐行对比观察scalar低效映射
 

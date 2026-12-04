@@ -536,6 +536,11 @@ void FixpipeOptPass::runOnOperation() {
                                                matchedOps.getArrayRef(), false};
     closure.collect();
     for (auto op : closure.scalarOps) {
+      // cloneScalarOpsForCrossBlockUses only clones single-result scalar ops.
+      // Leave multi-result producers in their current compute block so shared
+      // results cannot introduce a cycle when the matched ops move.
+      if (op->getNumResults() > 1)
+        continue;
       matchedOps.insert(op);
     }
     CVPipeline::cloneScalarOpsForCrossBlockUses(bm, matchedOps, targetBlockId);

@@ -12,7 +12,7 @@
 
 ### 一、指令并行优化核心原则
 
-Triton算子在NPU上执行时，为了提升性能，NPU底层提供multi buffer、指令并行等并行机制，将“数据搬入/数据计算/数据搬出”并行起来，以此来提升性能；但是某些场景下存在multi buffer无法使能问题，影响并行度，导致算子执行性能降低；在性能优化过程中，存在此类问题时，可以参考以下几点做排查，并按照代码示例优化：\
+Triton算子在NPU上执行时，为了提升性能，NPU底层提供multi buffer、指令并行等并行机制，将“数据搬入/数据计算/数据搬出”并行起来；但是某些场景下存在multi buffer无法使能问题，影响并行度，导致算子执行性能降低；在性能优化过程中，存在此类问题时，可以参考以下几点做排查，并按照代码示例优化：\
 1、数据搬运和计算存在数据依赖，产生同步，必须依赖Vector运算后，才能触发MTE搬运，导致并行度低；\
 2、算子内，无多个数据加载或者单次执行完成无Tiling切分，该场景下无法使能multi buffer；\
 3、multi buffer需要额外增加UB空间的使用量，计算过程中UB空间不足，无法使能multi buffer。
@@ -108,7 +108,7 @@ Atlas A2系列产品、Atlas A3系列产品向量运算单元的部分运算操�
 
 ### 二、代码示例
 
-- Vector Add Triton算子示例代码
+- Vector ADD Triton算子示例代码
 
     如下Triton算子，当x、y两个input tensor使用int64数据类型时，x1+y1运算会展开为Scalar运算，从而降低性能。在不影响精度的情况下，建议使用int32数据类型。
 
@@ -130,7 +130,7 @@ Atlas A2系列产品、Atlas A3系列产品向量运算单元的部分运算操�
         tl.store(z + offset, z1, mask=len_mask)
     ```
 
-- Vector Cmp Triton算子示例代码
+- Vector CMP Triton算子示例代码
 
     如下Triton算子，做Mask运算时，使用到了Cmp操作，Cmp不支持int64/int32数据类型，会导致cols < N运算展开为Scalar运算，降低性能。在不影响精度的情况下，建议使用fp32数据类型。
     在Triton算子编程中，Mask运算经常运用在load/store/where等语法中，在性能优化过程中，需要特别注意这类运算导致的性能下降。

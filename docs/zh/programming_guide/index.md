@@ -1,6 +1,6 @@
 # Triton算子开发指南
 
-概述：本文着重介绍了在NPU上进行Triton算子开发中值得注意的问题，分为三个方面：多核任务并行、单核数据搬运、单核数据运算。首先在多核任务并行中介绍了设置最大硬件核数的依据以及具体的实现。然后在单核数据搬运中具体描述了如何设置合适的循环内数据分块大小，并且介绍了过程中常用的优化手段，还补充了可能面临的UB OVERFLOW问题的处理方式。最后回归单个算子，在单核数据运算层面着重介绍了如何开发Triton算子，并强调了相关的关键点。
+概述：本文着重介绍了在NPU上进行Triton算子开发中值得注意的问题，分为四个方面：多核任务并行、单核数据搬运、单核数据运算、多维张量切分。首先在多核任务并行中介绍了设置最大硬件核数的依据以及具体的实现。然后在单核数据搬运中具体描述了如何设置合适的循环内数据分块大小，并且介绍了过程中常用的优化手段，还补充了可能面临的UB OVERFLOW问题的处理方式。最后回归单个算子，在单核数据运算层面着重介绍了如何开发Triton算子，并强调了相关的关键点。
 
 ## 文档组织
 
@@ -246,12 +246,15 @@ AI Core进行计算的时候要先将数据搬运至片上内存，而片上内�
 
 如果你关注Triton Ascend上 `configs=[]` 的推荐用法、自动Tiling的适用边界，可进一步参考 [Triton Ascend autotune使用指南](../autotune_guide.md)。
 
-- 核心作用
-自动遍历参数空间：针对BLOCK_SIZE、BLOCK_SIZE_SUB等constexpr类型的分块参数，批量测试不同取值的性能。
-性能基准对比：以算子的执行耗时为指标，筛选出适配当前硬件的最优参数。
-缓存调优结果：调优后的最优配置会被缓存，后续调用算子时直接复用，避免重复调优。
+**核心作用**
 
-- 简单示例
+- 自动遍历参数空间：针对BLOCK_SIZE、BLOCK_SIZE_SUB等constexpr类型的分块参数，批量测试不同取值的性能。
+
+- 性能基准对比：以算子的执行耗时为指标，筛选出适配当前硬件的最优参数。
+
+- 缓存调优结果：调优后的最优配置会被缓存，后续调用算子时直接复用，避免重复调优。
+
+**简单示例**
 
     ```python
     import triton.language as tl
@@ -277,7 +280,7 @@ AI Core进行计算的时候要先将数据搬运至片上内存，而片上内�
         tl.store(output_ptr + offsets, output, mask=mask)
     ```
 
-- 注：设置以下环境变量，便可打印出最优参数信息。
+注：设置以下环境变量，便可打印出最优参数信息。
 
     ```bash
     export TRITON_PRINT_AUTOTUNING=1
@@ -319,7 +322,7 @@ max_autotune是专为Ascend NPU设计的扩展装饰器（位于triton.backends.
         tl.store(output_ptr + offsets, output, mask=mask)
     ```
 
-### 如何在NPU上避免UB OVERFLOW
+### 避免UB溢出
 
 【描述】在NPU上，UB（Unified Buffer，统一缓冲区）与L1（一级片上缓存）等片上内存的容量存在硬件上限。当核函数单个tile（分块）搬运、计算所需的片上缓冲区超过该上限时，编译器会在编译期报`ub overflow`错误，核函数无法编译通过。该错误高发于以下场景：块大小参数（如BLOCK_SIZE）设置过大、长序列被一次性整段搬运、核函数内中间张量过多，以及multi-buffer（存算并行多缓冲）默认开启导致部分张量需要保留多份副本。出现该错误时，需要减少单次搬运的数据量：调小块大小参数，或在核函数内以for循环按序列维度分块处理长序列场景。
 
@@ -424,7 +427,7 @@ large or block number is more than what user expect due to multi-buffer feature 
     add_kernel[grid](x, y, out, n_elements, BLOCK_SIZE=1024, multibuffer=False)
     ```
 
-    关闭multi-buffer会降低搬运与计算的流水重叠度、可能影响性能，建议仅在UB紧张时使用，并优先通过autotune在多组配置间对比取舍（参见本文档「存算并行」章节）。
+    关闭multi-buffer会降低搬运与计算的流水重叠度、可能影响性能，建议仅在UB紧张时使用，并优先通过autotune在多组配置间对比取舍（参见本文档 [存算并行](#存算并行) 章节）。
 
 4. **重新编译验证。** 重新运行核函数编译或测试用例，确认日志中不再出现`ub overflow`、`MLIRCompilationError`报错，核函数编译通过且输出结果与预期一致，即为解决。若以上步骤全部执行后仍溢出，请对照日志中`requires`与`available`两个数值继续减小分块参数，并核对目标产品的UB规格（见本节末规格表）。
 
@@ -433,8 +436,8 @@ large or block number is more than what user expect due to multi-buffer feature 
 | 预防措施 | 说明 |
 | --- | --- |
 | 编码前估算UB占用 | 单个tile的UB占用（bit）≈ tile元素数 × 每元素字节数 × buffer份数 × 8；实际还需叠加多个中间张量与对齐开销，应预留充足余量。建议BLOCK_SIZE_SUB从1024~4096起步并以autotune实测为准 |
-| 优先使用autotune | 用`triton.autotune`枚举多组BLOCK_SIZE（可含`multibuffer`开关）配置，由运行时自动选择不溢出且性能最优的组合，避免手工反复试错（参见本文档「Triton Autotune自动调优」章节） |
-| 关注multi-buffer影响 | 编译器默认开启存算并行（`multiBuffer=True`），多缓冲使UB占用按buffer份数成倍增加；UB紧张时在Config的kwargs字典中设置`multibuffer=False`（参见本文档「存算并行」章节） |
+| 优先使用autotune | 用`triton.autotune`枚举多组BLOCK_SIZE（可含`multibuffer`开关）配置，由运行时自动选择不溢出且性能最优的组合，避免手工反复试错（参见本文档 [Triton Autotune自动调优](#triton-autotune自动调优) 章节） |
+| 关注multi-buffer影响 | 编译器默认开启存算并行（`multiBuffer=True`），多缓冲使UB占用按buffer份数成倍增加；UB紧张时在Config的kwargs字典中设置`multibuffer=False`（参见本文档 [存算并行](#存算并行) 章节） |
 | 长序列分批处理 | 当序列长度导致单tile估算占用接近或超过UB上限时，在核函数内用for循环按序列维度分块load/计算/store，避免单次整段搬运 |
 
 UB占用估算示例：65536个float32元素（4Byte）、双缓冲（2份）时，仅该张量即需65536×4×2×8 = 4194304 bit，已超过Atlas A2系列产品可用的1572864 bit；按Atlas A2系列产品1572864 bit上限反推，单个float16张量、双缓冲下的理论上限约49152个元素（1572864÷8÷2÷2 = 49152）。
@@ -453,7 +456,7 @@ UB占用估算示例：65536个float32元素（4Byte）、双缓冲（2份）时
 
 在昇腾NPU单核上实现基础数据运算算子（如加减乘除、激活函数、简单矩阵元素运算）。保证算子在单核内高效执行，为后续多核并行和分布式扩展打下基础。
 
-### 开发步骤
+### 开发步骤与要点
 
 1. 确定算子功能
     -明确输入/输出张量的形状、数据类型（float16/float32/int32等）。

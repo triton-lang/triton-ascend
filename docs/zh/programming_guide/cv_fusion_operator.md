@@ -45,12 +45,12 @@ tl.store(c_ptrs, c, mask=c_mask)
 4. **流水和同步层**：通过 `multibuffer`、`set_workspace_multibuffer`、`tile_mix_vector_loop`、`tile_mix_cube_loop` 等编译选项探索Cube与Vector的重叠执行。
 5. **分核层**：CV融合算子通常按Cube Core数量发射grid；运行时会以约1:2的比例协同Vector Core。不要简单沿用GPU上的大grid。
 
-对于attention类CV融合，推荐先让非causal、短序列、小head_dim的case跑通，再逐步加入：
+对于attention类CV融合，推荐先让非causal、短序列、小HEAD_DIM的case跑通，再逐步加入：
 
-- causal mask分阶段处理。
-- 长序列K/V block循环。
-- `m_i`/`l_i` 的数值稳定softmax更新。
-- HEAD_DIM较大时的accumulator workspace和子块切分。
-- KV cache离散索引下的load重排。
+1. causal mask分阶段处理
+2. 长序列K/V block循环
+3. `m_i`/`l_i` 的数值稳定softmax更新
+4. HEAD_DIM较大时的accumulator workspace和子块切分
+5. KV cache离散索引下的load重排
 
 复杂CV融合调优时，优先观察profiling中Cube、Vector、MTE2的时间占比。如果Cube等待Vector，考虑减少Vector后处理粒度或打开CV balance相关选项；如果Vector等待搬运，优先检查离散访存、tail-axis padding和multibuffer配置。

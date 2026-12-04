@@ -92,6 +92,8 @@ from triton.backends.ascend.runtime import max_autotune
 | `tile_mix_cube_loop` | ❌ | ✅ | ❌ | `[2, 4]` | `[2, 4, 8]` | 配置Cube loop的切分份数 |
 | `enable_ubuf_saving` | ❌ | ✅ | ✅ | `[True]` | 布尔列表 | 是否启用ubuf节省 |
 
+> 注：表中✅表示支持，❌表示不支持。
+
 ### Kernel类型说明
 
 - **cube**：纯cube（矩阵乘法类）算子，支持 `num_stages`、`unit_flag` 和 `limit_auto_multi_buffer_of_local_buffer`；
@@ -140,7 +142,7 @@ configs=[
 ]
 ```
 
-### 在基础配置中固定参数
+### 基础配置中的固定参数
 
 如果希望某个调优参数不参与展开，可以在基础配置中直接固定：
 
@@ -193,7 +195,7 @@ enable_hivm_auto_cv_balance=True  # 将导致验证错误
 ### 3. 配置数量增长
 
 展开后的配置数量等于：
-基础配置数量 × Π（每个tuning_param的列表长度）
+基础配置数量 × Π（每个`tuning_params`中的列表长度）
 
 例如，2个基础配置 × 3个参数（列表长度分别为2、3、2）= 24个展开配置。
 

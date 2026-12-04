@@ -1,5 +1,7 @@
 # Triton Ascend AOT编译使用指南
 
+本文档介绍Triton-Ascend AOT编译，把Triton kernel的编译从首次调用时提前到构建期，生成自包含C启动器的设备二进制与单入口分发器，适用于运行环境没有Python与编译器工具链、需部署纯C/C++程序的用户。
+
 ## 简介
 
 **AOT（Ahead-of-Time，提前编译）** 把Triton kernel的编译从“首次调用时”提前到“构建期”：在构建环境中，`compile.py`按固化的特化参数（constexpr参数、dtype与对齐hint）把`@triton.jit`装饰的kernel编译成自包含C启动器的设备二进制（npubin）；`link.py`把同一kernel的多个特化版本链接成单一入口的分发器；生成的C代码与用户程序一起用gcc构建后，即可在运行环境由纯C/C++进程加载启动。AOT编译阶段复用了JIT的编译流水线，计算语义与JIT（Just-In-Time，即时编译）相同；计算结果与JIT方式在容差范围内一致。
@@ -136,7 +138,7 @@ static uint16_t fp16_from_int(int v) {
     unsigned a = (unsigned)(v < 0 ? -v : v);
     if (a == 0) return sign;
     int e = 31 - __builtin_clz(a);
-    unsigned mant = ((a << 10) >> e) & 0x3FFu;
+    unsigned mant = ((a << 10) >> e) & 0x3FFu;/* 10位尾数掩码 */
     return (uint16_t)(sign | ((uint16_t)(e + 15) << 10) | (uint16_t)mant);
 }
 
@@ -275,7 +277,7 @@ gcc main.c matmul_fp16.*.c kernel.c -I. $INC $LINK $PYLIB -Wl,-rpath,'$ORIGIN' -
 
 两种方式得到的调用签名、运行方式与运行结果都与上面的C程序一致。
 
-#### 4.3 精度对比脚本
+#### 4.3 编写精度对比脚本
 
 `main.c`导出三个按行主序连续存放的二进制文件：`A.bin`（M×K，fp16）、`B.bin`（K×N，fp16）、`C.bin`（M×N，fp32）。下面的脚本读取这三个文件，用`torch.matmul`以float32累加计算作为参考结果，与kernel输出的全部M×N个元素逐一比较（不是抽样）：
 
@@ -363,9 +365,9 @@ python -c "from triton.backends.ascend.driver import NPUUtils; print(NPUUtils().
 
 如果把多个kernel打包成共享库，部署时还需把`libkernel.so`与可执行文件放在同一目录。
 
-#### 4.6 多个kernel打包到同一个库
+#### 4.6 打包多个kernel到同一个库
 
-一个`kernel.py`里可以有多个`@triton.jit` kernel。把它们编进同一个库（或同一个可执行文件）时，对每个kernel各执行一次compile即可（例如用一个for循环依次编译），关键是`--out-name`（以及`-o`）要按kernel取不同的值。例如在matmul之外再增加一个relu kernel（示例取n=1024）：
+一个`kernel.py`里可以有多个`@triton.jit` kernel。把它们编进同一个库（或同一个可执行文件）时，对每个kernel各执行一次compile即可（例如用一个for循环依次编译），关键是`--out-name`（以及`-o`）要按kernel取不同的值。例如在matmul之外再增加一个relu kernel（示例取n = 1024）：
 
 ```python
 @triton.jit
@@ -395,7 +397,7 @@ python -m triton.tools.link matmul_fp16.*.h -o dispatch_matmul --backend npu
 python -m triton.tools.link relu_fp32.*.h   -o dispatch_relu   --backend npu
 ```
 
-然后把两个kernel的stub与各自的dispatcher一起编进同一个共享库（下面两条构建命令需要在已source过`aot_flags.sh`的同一个shell中执行，`$INC`/`$LINK`/`$PYLIB`不会导出到子进程）：
+然后把两个kernel的stub与各自的分发器一起编进同一个共享库（下面两条构建命令需要在已source过`aot_flags.sh`的同一个shell中执行，`$INC`/`$LINK`/`$PYLIB`不会导出到子进程）：
 
 ```bash
 gcc -fPIC -c matmul_fp16.*.c relu_fp32.*.c dispatch_matmul.c dispatch_relu.c -I. $INC

@@ -1,4 +1,4 @@
-# Triton Ascend autotune使用指南
+# Triton Ascend Autotune使用指南
 
 ## 文档定位
 

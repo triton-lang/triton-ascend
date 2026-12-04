@@ -41,7 +41,7 @@ pip install triton-ascend --extra-index-url=https://mirrors.huaweicloud.com/asce
 > ⚠️ 下述命令需在bash环境下执行。若使用POSIX sh，请将 `source` 替换为 `.`。
 
 ```bash
-# 设置CANN环境变量（以root用户默认安装路径`/usr/local/Ascend`为例）
+# 设置CANN环境变量（以root用户默认安装路径/usr/local/Ascend为例）
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 # 拉取triton-ascend源码仓及用例
 git clone https://github.com/triton-lang/triton-ascend.git
@@ -84,5 +84,5 @@ The maximum difference between torch and triton is 0.0
 | [Vector算子开发](./programming_guide/vector_operator.md) | 逐元素、归约、Gather/Scatter等Vector Core算子 |
 | [Cube算子开发](./programming_guide/cube_operator.md) | 以 `tl.dot`、矩阵乘为核心的Cube算子 |
 | [融合算子开发](./programming_guide/cv_fusion_operator.md) | 同一Kernel中Cube + Vector协同的CV融合场景 |
-| [Triton Ascend autotune](./autotune_guide.md) | Autotune推荐用法与自动Tiling适用边界 |
+| [Triton Ascend Autotune](./autotune_guide.md) | Autotune推荐用法与自动Tiling适用边界 |
 | [典型算子样例](./examples/index.md) | Softmax、LayerNorm、Attention、Matmul等端到端样例 |

@@ -1,6 +1,6 @@
 # 融合Softmax（Fused Softmax）
 
-在本节中，我们将使用Triton编写一个融合的softmax操作的程序。
+本文档介绍如何使用Triton编写融合Softmax操作的程序。涵盖内核融合对带宽受限操作的优势以及Triton中的缩减操作，适用于需要优化Softmax计算性能的开发者。
 在此过程中，你会学习到：
 
 - 内核融合对于带宽受限操作的优势
@@ -43,7 +43,7 @@ def naive_softmax(x):
 ## 计算内核
 
 softmax内核工作原理如下：每个计算单元（program）以程序数量为步长加载输入矩阵X的一组行数据，执行归一化处理后，将结果写入输出矩阵Y。
-注意：Triton的一个重要限制是每个块必须包含2的幂个元素，因此，如果我们要处理任意可能的输入形状，需要在内部「填充」每一行，并确保内存操作正确性。
+注意：Triton的一个重要限制是每个块必须包含2的幂个元素，因此，如果我们要处理任意可能的输入形状，需要在内部“填充”每一行，并确保内存操作正确性。
 
 ```python
 @triton.jit
@@ -73,7 +73,7 @@ def softmax_kernel(output_ptr, input_ptr, input_row_stride, output_row_stride, n
         tl.store(output_ptrs, softmax_output, mask=mask)
 ```
 
-我们可以创建一个辅助函数，该函数能够将内核及其元参数加入执行队列，以处理任意给定的输入张量。
+可创建一个辅助函数，该函数能够将内核及其元参数加入执行队列，以处理任意给定的输入张量。
 
 ```python
 kernels = {}

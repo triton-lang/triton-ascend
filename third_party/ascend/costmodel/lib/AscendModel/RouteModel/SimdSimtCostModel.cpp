@@ -13,6 +13,7 @@
 #include "AscendModel/RouteModel/Models/IndirectGatherMemoryCostModel.h"
 #include "AscendModel/RouteModel/NormalSegmentsLoadCandidate.h"
 #include "AscendModel/RouteModel/NormalSegmentsStoreCandidate.h"
+#include "AscendModel/RouteModel/SimtSegmentsCandidate.h"
 #include "AscendModel/RouteModel/StageCostModels.h"
 #include "ascend/include/Utils/SuperBlockFactor.h"
 
@@ -50,7 +51,8 @@ using namespace mlir::ascend;
 static bool hasCalibratedMemoryStage(const StageRoutePlan &plan) {
   return plan.diagnostic<bool>(
              "qualified_normal_segments_load_bundle_applied") ||
-         plan.diagnostic<bool>("qualified_normal_segments_bundle_applied");
+         plan.diagnostic<bool>("qualified_normal_segments_bundle_applied") ||
+         simt_segments::usesCalibratedSegments(plan);
 }
 
 static bool finiteValues(std::initializer_list<double> values) {
@@ -4149,7 +4151,10 @@ static llvm::Expected<StageCostModelSummary> evaluateStageModel(
       nativeChain = true;
     }
   }
-  if (nativeChain) {
+  const bool calibratedSimtSegments = simt_segments::apply(
+      *partition, *costTable, hardwareProfile, options,
+      profile.kernelTiming.systemCounterFrequencyMHz, numWarps, *routes);
+  if (nativeChain || calibratedSimtSegments) {
     // Compare complete elapsed costs for factors; the native envelope already
     // includes fixed/setup/helper costs and supersedes old route residuals.
     const StageRoutePlan *best = nullptr;

@@ -1,4 +1,3 @@
-#include <iostream>
 /*
  * Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
  *
@@ -1192,7 +1191,6 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
               !deinterleaveCandidate && staticCostOk &&
               tailFillDimsAligned(bufTy, mstate.dims)) {
             tailFillEligible = true;
-            std::cout << "[YJY]in the static load mask " << std::endl;
           } else if (allZeroOffset && allStaticDims && shapeOk && rankOk &&
                      !allFull && !deinterleaveCandidate && staticCostOk &&
                      tailFillBufferBytes(bufTy) >= tailFillMinBytes() &&
@@ -1206,8 +1204,6 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
             // 32B boundary, and both are disjoint from the prefix copy.
             dynamicTailFill = true;
             tailFillEligible = true;
-            std::cout << "[YJY]in the static unaligned load mask (3-segment) "
-                      << std::endl;
             Operation *allocDef = allocOp.getDefiningOp();
             tailFillGroup = allocDef ? nextTailFillGroup(allocDef) : -1;
           } else if (allZeroOffset && shapeOk && rankOk && !allFull &&
@@ -1221,7 +1217,6 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
             // the whole-buffer fill guarded by scf.if.
             dynamicTailFill = true;
             tailFillEligible = true;
-            std::cout << "[YJY]in the dynamic load mask " << std::endl;
             Operation *allocDef = allocOp.getDefiningOp();
             tailFillGroup = allocDef ? nextTailFillGroup(allocDef) : -1;
             // [TAIL-FILL] Clamp the runtime valid extent to the padded size so

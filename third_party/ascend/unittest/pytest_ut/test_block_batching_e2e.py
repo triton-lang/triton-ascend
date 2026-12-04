@@ -702,7 +702,8 @@ class TestCV:
         assert handles[512] is not handles[4]
 
     @pytest.mark.parametrize('tile', [64, 128])
-    def test_auto_batch_tile_limit_preserves_warmup_and_explicit_merging(self, tile):
+    def test_auto_batch_tile_limit_preserves_warmup_and_explicit_merging(self, monkeypatch, tile):
+        batched_dot_grid.device_caches.clear()
         torch.manual_seed(883)
         acpu = torch.randint(-4, 5, (512, tile, tile)).half()
         bcpu = torch.randint(-4, 5, acpu.shape).half()
@@ -712,19 +713,31 @@ class TestCV:
         warmed = batched_dot_grid.warmup(a, b, out, 0, TILE=tile, grid=(4, ))
         torch.npu.synchronize()
         assert (out == -12345).all()
-        for groups in (4, 512, 4):
-            kernel = batched_dot_grid[(groups, )](a, b, out, 0, TILE=tile)
-            torch.npu.synchronize()
-            if groups == 4:
-                assert not hasattr(kernel, 'block_auto_selection') and not hasattr(kernel, 'candidate')
-            elif tile > 64:
-                selection = kernel.block_auto_selection
-                assert selection['selected_factor'] == 1
-                assert selection['reason'] == 'CV_BATCH_TILE_LIMIT_EXCEEDED'
-                assert kernel.candidate is None
-            torch.testing.assert_close(out[:groups].cpu(), product[:groups] * groups, rtol=0, atol=0)
-            if groups == 4:
+        with monkeypatch.context() as scoped:
+
+            def forbidden(*args, **kwargs):
+                raise AssertionError('batch matmul recompiled after eager priming')
+
+            scoped.setattr(batched_dot_grid, 'compile', forbidden)
+            for groups in (4, 512, 4):
+                out.fill_(-12345)
+                kernel = batched_dot_grid[(groups, )](a, b, out, 0, TILE=tile)
+                torch.npu.synchronize()
                 assert kernel is warmed
+                assert not hasattr(kernel, 'block_auto_selection') and not hasattr(kernel, 'candidate')
+                torch.testing.assert_close(out[:groups].cpu(), product[:groups] * groups, rtol=0, atol=0)
+                assert (out[groups:] == -12345).all()
+
+        # Without a primed executable, the original automatic tile limit applies.
+        batched_dot_grid.device_caches.clear()
+        kernel = batched_dot_grid[(512, )](a, b, out, 0, TILE=tile)
+        torch.npu.synchronize()
+        if tile > 64:
+            selection = kernel.block_auto_selection
+            assert selection['selected_factor'] == 1
+            assert selection['reason'] == 'CV_BATCH_TILE_LIMIT_EXCEEDED'
+            assert kernel.candidate is None
+        torch.testing.assert_close(out.cpu(), product * 512, rtol=0, atol=0)
 
         kernel = batched_dot_grid[(4, )](a, b, out, 0, TILE=tile, block_batching_factor=2)
         torch.npu.synchronize()

@@ -157,7 +157,8 @@ export TRITON_DISABLE_LINE_INFO=0
     对于更一般的情况，例如MTE2搬运的实际场景：三个输入矩阵的shape分别为(128,128)、(128,1)、(128,1)，数据类型为float16。当前算法为Two-pass方法，因此有三次X的搬入，以及W、B的各一次搬入，由此可以计算出总共需要搬运的数据量，继而通过[理论参数](#theoretical-parameters)中介绍的搬运流水理论耗时计算方法计算出理论值为 `sizeof(float16) * (128 * 128 * 3 + 128 + 128) / 1.8 TB/s ≈ 55ns`（按照1 TB = $10^{12}$ Byte来计算），与实际性能数据aiv_mte2_time存在比较大的差距。经分析，输入数据的总大小小于UB空间的大小（A2型号为192KB）。因此MTE2时间过长可能是Tiling计算得到的基本块太小，导致发射冗余的搬运指令。需要结合流水优化和Tiling优化手段进行优化。可参考方法三，查看仿真流水图，进一步分析各条流水的情况。
 
 - 方法二：通过上板Profiling分析Tiling情况 \
-先前示例中使用的AI处理器，可以通过硬件平台查看到有48个Vector核，_layer_norm_fwd_fused算子是一个纯Vector算子，但是有些场景下发了过多的Block（Block Dim > 48），造成Host调度开销过大。那么下一步的主要优化方向为Tiling优化。
+
+    - **关于 `Block Dim` 与 Triton `grid` 的关系**：msprof op 详情中的 `Block Dim` 既不是核数，也不是 Triton 的 `grid`，而是本次 launch 的 block 维度，编码为 `(mix_ratio << 16) + blocks`（见 `third_party/ascend/backend/launcher_src/launcher_profiler.h`）：低 16 位是本 kernel 实际下发的 block 数，高 16 位是 AIC/AIV 混合比；纯 Vector 算子（`mix_mode="aiv"`）的 `mix_ratio` 为 0，因此 `Block Dim` 就等于 block 数。Triton 的 `grid` 是 program 实例数（软件维度），每个 program 对应一个 block；硬件并行度上限为 Vector 核数（上例 48），`Block Dim` 超过核数时 block 需分多轮执行，Host 侧调度与尾块开销随之上升，这就是上文“下发了过多的 Block”的含义。读数建议：`Block Dim` 明显小于核数说明并行度不足（grid 太小或 tiling 切得过大）；远大于核数说明多轮调度，优先增大每个 block 的工作量或调整 block 尺寸（Tiling 优化）。
 
 - 方法三：通过仿真流水图分析流水情况 \
 ![analyse_data_waveform](../figures/performance_analysis_analyse_data_waveform.png) \

@@ -26,6 +26,7 @@
 
 #include "bishengir/Dialect/Annotation/IR/Annotation.h"
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
+#include "bishengir/Dialect/HIVM/Utils/Utils.h"
 #include "bishengir/Dialect/HIVMAVE/IR/HIVMAVE.h"
 #include "bishengir/Dialect/Scope/IR/Scope.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -1595,19 +1596,26 @@ void init_tla_builder(py::module &&m) {
              return self.create<memref::AllocOp>(memrefType).getResult();
            })
       .def("create_tla_load_scalar",
-           [](TLABuilder &self, Value source) {
+           [](TLABuilder &self, Value source, bool bypassDCache) {
              Value zero = self.create<arith::ConstantIndexOp>(0);
              SmallVector<Value> indices(
                  cast<MemRefType>(source.getType()).getRank(), zero);
-             return self.create<memref::LoadOp>(source, ValueRange(indices))
-                 .getResult();
+             auto load = self.create<memref::LoadOp>(source, ValueRange(indices));
+             if (bypassDCache)
+               load->setAttr(hivm::kDisableDCacheAttr,
+                             self.getBuilder().getI32IntegerAttr(0));
+             return load.getResult();
            })
       .def("create_tla_store_scalar",
-           [](TLABuilder &self, Value dest, Value value) {
+           [](TLABuilder &self, Value dest, Value value, bool bypassDCache) {
              Value zero = self.create<arith::ConstantIndexOp>(0);
              SmallVector<Value> indices(
                  cast<MemRefType>(dest.getType()).getRank(), zero);
-             self.create<memref::StoreOp>(value, dest, ValueRange(indices));
+             auto store =
+                 self.create<memref::StoreOp>(value, dest, ValueRange(indices));
+             if (bypassDCache)
+               store->setAttr(hivm::kDisableDCacheAttr,
+                              self.getBuilder().getI32IntegerAttr(0));
            })
       // Scalar broadcast into one buffer: hivm.hir.vbrc with an empty
       // broadcast_dims array, which the verifier requires for scalar sources.

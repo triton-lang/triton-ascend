@@ -1,6 +1,7 @@
 //===- StageCostModels.cpp - Per-stage analytical models -----------------===//
 
 #include "AscendModel/RouteModel/StageCostModels.h"
+#include "AscendModel/RouteModel/Models/ContiguousMemoryCostModel.h"
 #include "AscendModel/RouteModel/Models/IndirectGatherMemoryCostModel.h"
 #include "mlir/IR/BuiltinTypes.h"
 
@@ -572,6 +573,70 @@ static void mapStridedWideMemoryCompletion(
       layout.loadWarpInstructions += warpInstructions;
     }
   }
+}
+
+static void mapContiguousMemoryCompletion(
+    const LogicalStage &stage, const StageWorkload &work,
+    const StageModeProfile &profile, StageMode mode, int64_t superblockFactor,
+    const HardwareProfile *hardwareProfile, bool allowContiguousModel,
+    StageResourceCycles &resources, LayoutCoverage &layout,
+    std::vector<const StageMemoryAccess *> &claimed,
+    std::vector<ContiguousOpDesc> *outContiguousOps) {
+  if (!allowContiguousModel || !hardwareProfile ||
+      !hardwareProfile->contiguousMemoryParameters ||
+      !ContiguousMemoryCostModel::isStageEligible(stage, resources))
+    return;
+
+  std::vector<ContiguousOpDesc> claimedContig;
+  for (const StageMemoryAccess &access : work.memoryAccesses) {
+    if (llvm::is_contained(claimed, &access))
+      continue;
+    if (!ContiguousMemoryCostModel::isAccessEligible(access, profile))
+      continue;
+    const auto shape = accessShape(access);
+    if (!shape)
+      continue;
+    claimedContig.push_back(ContiguousMemoryCostModel::describeOp(access));
+    claimed.push_back(&access);
+    const double normalizedWarps = llvm::divideCeil(shape->second, int64_t(32));
+    if (access.store) {
+      layout.storeBytes += access.count * shape->first;
+      layout.storeOperations += access.count;
+      layout.storeWarpInstructions += access.count * normalizedWarps;
+      layout.storeShapes[*shape] += access.count;
+    } else {
+      layout.loadBytes += access.count * shape->first;
+      layout.loadOperations += access.count;
+      layout.loadWarpInstructions += access.count * normalizedWarps;
+      layout.loadShapes[*shape] += access.count;
+    }
+  }
+  if (claimedContig.empty())
+    return;
+
+  resources.contiguousMemoryClaimed = true;
+  resources.contiguousMemoryClaimedOps =
+      static_cast<int64_t>(claimedContig.size());
+  const int64_t logicalPrograms =
+      std::max<int64_t>(1, hardwareProfile->logicalProgramCountHint);
+  const int64_t physicalCores = hardwareProfile->physicalCoreCountHint > 0
+                                    ? hardwareProfile->physicalCoreCountHint
+                                    : 56;
+  const bool isLoop = stage.features.hasLoop && stage.iterationCount > 1;
+  const int64_t wsBytes = static_cast<int64_t>(std::min(
+      1e15,
+      (work.loadBytes + work.storeBytes) *
+          static_cast<double>(std::max<int64_t>(1, stage.iterationCount)) *
+          static_cast<double>(logicalPrograms)));
+  const bool isCold = ContiguousMemoryCostModel::inferIsCold(wsBytes);
+  auto eval = ContiguousMemoryCostModel::evaluateStageOps(
+      *hardwareProfile->contiguousMemoryParameters, mode, claimedContig,
+      logicalPrograms, physicalCores, hardwareProfile->baseSimtWarpCount,
+      superblockFactor, std::max<int64_t>(1, stage.iterationCount), isLoop,
+      stage.features.hasReduction, isCold, /*productionAutoBlockify=*/true);
+  resources.contiguousMemoryTotal = eval.waveWindowCycles;
+  if (outContiguousOps)
+    *outContiguousOps = std::move(claimedContig);
 }
 /// The single string form of a slot: the profile JSON key.
 
@@ -1334,7 +1399,10 @@ static std::optional<StageResourceCycles>
 mapWorkload(const LogicalStage &stage, const StageModeProfile &profile,
             StageMode mode, int64_t superblockFactor, bool wholeSimt,
             std::optional<double> calibratedReduction = std::nullopt,
-            StageMemoryCost fitted = {}) {
+            StageMemoryCost fitted = {},
+            const HardwareProfile *hardwareProfile = nullptr,
+            std::vector<ContiguousOpDesc> *outContiguousOps = nullptr,
+            bool allowContiguousModel = true) {
   StageResourceCycles resources;
   // Accesses priced by the closed-form strided-direct mechanism.  The masked
   // strided copy floor yields on them and stays in force for everything else.
@@ -1829,11 +1897,16 @@ mapWorkload(const LogicalStage &stage, const StageModeProfile &profile,
     mapStridedWideMemoryCompletion(stage, work, profile, resources, simd,
                                    superblockFactor, layout,
                                    stridedAlreadyClaimed);
+    mapContiguousMemoryCompletion(stage, work, profile, mode, superblockFactor,
+                                  hardwareProfile, allowContiguousModel,
+                                  resources, layout, stridedAlreadyClaimed,
+                                  outContiguousOps);
     // The store-group curve below must not price a store this pass already did.
     const bool storesClaimedByClosedForm = std::any_of(
         stridedAlreadyClaimed.begin(), stridedAlreadyClaimed.end(),
         [](const StageMemoryAccess *access) { return access->store; });
-    if (pipelinedSimd && profile.independentLoadGroupBytesPerCycle > 0.0) {
+    if (pipelinedSimd && !resources.contiguousMemoryClaimed &&
+        profile.independentLoadGroupBytesPerCycle > 0.0) {
       std::vector<const StageMemoryAccess *> flatPrefix;
       bool reachedFirstLoad = false;
       bool allLoadsRankOne = true;
@@ -2800,7 +2873,7 @@ mapOrdinaryReduction(const LogicalStage &stage,
                             implementation.superblockFactor,
                             implementation.mode == StageMode::SIMT &&
                                 !implementation.localScope,
-                            cycles, fitted);
+                            cycles, fitted, &hardware);
   if (!mapped)
     return std::nullopt;
   result.resources = *mapped;
@@ -2919,6 +2992,20 @@ static double applySuperBlock(const LogicalStage &stage,
     return stageCycles;
 
   const double factor = static_cast<double>(implementation.superblockFactor);
+  if (resources.contiguousMemoryClaimed &&
+      resources.contiguousMemoryTotal > 0.0) {
+    // ContiguousMemoryCostModel already evaluates all F programs on one core at
+    // R = W * F resident warps; only replicate non-contiguous residual terms.
+    auto grouped = resources;
+    for (double *term :
+         {&grouped.scalar, &grouped.load, &grouped.store, &grouped.sharedLayout,
+          &grouped.compute, &grouped.operationCompletion, &grouped.predicate,
+          &grouped.reduction, &grouped.scalarizedMultiResultReduction,
+          &grouped.sort, &grouped.shuffle, &grouped.dot,
+          &grouped.privateStackCombinedFloor, &grouped.issue})
+      *term *= factor;
+    return estimateStage(stage, profile, implementation.mode, grouped);
+  }
   if (stage.costModelKind == StageCostModelKind::RowwiseReduction &&
       resources.rowwiseReductionGroupBody > 0.0)
     return stageCycles;
@@ -3025,6 +3112,56 @@ static double estimateStageBase(const LogicalStage &stage,
   const double count = iterations(stage);
   if (count == 0.0)
     return 0.0;
+  if (r.contiguousMemoryClaimed && r.contiguousMemoryTotal > 0.0) {
+    // contiguousMemoryTotal already spans all `count` iterations of one wave.
+    const double memTotal =
+        r.contiguousMemoryTotal +
+        count * (r.load + r.store + r.continuousLoadGroup +
+                 r.continuousStoreGroup + r.indirectLoadGroup + r.sharedLayout);
+    if (stage.costModelKind == StageCostModelKind::PrefixScan) {
+      const double scanExec = r.compute + r.predicate + r.reduction + r.shuffle;
+      const double scanCrit = std::max(scanExec, r.prefixScanCriticalPath);
+      return r.setup +
+             std::max(memTotal + count * (r.scalar + r.scanCompletionCycles +
+                                          scanCrit),
+                      count * r.issue);
+    }
+    if (mode == StageMode::SIMD) {
+      if (stage.costModelKind == StageCostModelKind::RowwiseReduction &&
+          !stage.features.hasLoop) {
+        const double vectorExec =
+            r.predicate + std::max(r.compute + r.dot, r.reduction + r.shuffle) +
+            r.irregularPhysicalMaterialization + r.irregularTailMaterialization;
+        return r.setup +
+               std::max({memTotal + count * vectorExec,
+                         count * r.irregularMaskedTileFloor,
+                         count * (r.scalar + r.predicate), count * r.issue});
+      }
+      // In memory-dominated SIMD stages (including loop reductions whose
+      // red_overhead is already inside contiguousMemoryTotal), overlap
+      // lightweight compute with GM transfer and let heavier compute dominate.
+      const double compTotal = count * (r.scalar + r.predicate + r.compute +
+                                        r.dot + r.reduction + r.shuffle);
+      return r.setup + std::max({memTotal, compTotal, count * r.issue});
+    }
+    // SIMT
+    if (stage.features.hasLoop && stage.iterationCount > 1 &&
+        !stage.features.hasDot) {
+      // In memory-dominated SIMT loops, lightweight elementwise ALU (acc += x)
+      // and loop red_delta(W, I) overlap with or are already included inside
+      // contiguousMemoryTotal; only let non-memory compute dominate if heavier.
+      const double compTotal =
+          stage.features.hasReduction
+              ? count * (r.scalar + r.compute + r.predicate + r.atomic)
+              : count * (r.scalar + r.compute + r.predicate + r.reduction +
+                         r.shuffle + r.dot + r.atomic);
+      return r.setup + std::max({memTotal, compTotal, count * r.issue});
+    }
+    const double compTotal =
+        count * (r.scalar + r.compute + r.predicate + r.reduction + r.shuffle +
+                 r.dot + r.atomic);
+    return r.setup + std::max(memTotal + compTotal, count * r.issue);
+  }
   const double serial = r.setup + count * serialBody(r);
   switch (stage.costModelKind) {
   case StageCostModelKind::VectorIssue:
@@ -3203,10 +3340,15 @@ static double estimateStage(const LogicalStage &stage,
   base.divergence = 0.0;
   base.synchronization = 0.0;
   base.spill = 0.0;
+  const double extraSpill =
+      (r.contiguousMemoryClaimed && r.contiguousMemoryTotal > 0.0 &&
+       mode == StageMode::SIMT)
+          ? 0.0
+          : r.spill;
   return estimateStageBase(stage, profile, mode, base) +
          iterations(stage) *
              (r.operationCompletion + r.privateStackCombinedFloor +
-              controlBody(r) + r.spill);
+              controlBody(r) + extraSpill);
 }
 
 static bool modeSupportsPrefixScan(const LogicalStage &stage,
@@ -4181,6 +4323,23 @@ StageCostEvaluator::evaluate(const StagePartition &partition,
       profile.simd.mixedParentMemoryCyclesPerExcessIteration;
   table.mixedParentMemoryCompletionEvidence =
       profile.simd.mixedParentMemoryCompletionEvidence;
+  table.contiguousMemoryParameters = profile.contiguousMemoryParameters;
+  const bool kernelHasSpecializedNonContigStage =
+      llvm::any_of(partition.stages, [](const LogicalStage &st) {
+        if (st.features.hasIndirectMemory || st.features.hasDot ||
+            st.features.hasPrefixScan || st.features.hasAtomicMemory ||
+            (st.costModelKind == StageCostModelKind::RowwiseReduction &&
+             !st.features.hasLoop) ||
+            (st.costModelKind == StageCostModelKind::LoopCarriedRecurrence &&
+             (st.features.loopBackedgeCount > 1 ||
+              st.workload.loopBackedges > 1.0)))
+          return true;
+        return llvm::any_of(
+            st.workload.memoryAccesses, [](const StageMemoryAccess &a) {
+              return a.count > 0.0 && !a.shape.empty() && a.elementBits > 0 &&
+                     !a.isFlatContiguous() && !a.isRuntimeRowContiguous();
+            });
+      });
   llvm::StringSet<> stageIds;
 
   for (const LogicalStage &stage : partition.stages) {
@@ -4270,11 +4429,17 @@ StageCostEvaluator::evaluate(const StagePartition &partition,
           perAivStage(stage, implementation.aivSubblocks);
       const StageMemoryCost fitted = IndirectGatherMemoryCostModel().cost(
           executionStage, profile, implementation);
+      std::vector<ContiguousOpDesc> claimedContiguousOps;
+      const bool allowContiguousForStage =
+          !(kernelHasSpecializedNonContigStage && !stage.features.hasLoop &&
+            stage.iterationCount <= 1 &&
+            (stage.workload.loadBytes + stage.workload.storeBytes) <= 4096.0);
       std::optional<StageResourceCycles> resources = mapWorkload(
           executionStage, modeProfile, implementation.mode,
           implementation.superblockFactor,
           implementation.mode == StageMode::SIMT && !implementation.localScope,
-          std::nullopt, fitted);
+          std::nullopt, fitted, &profile, &claimedContiguousOps,
+          allowContiguousForStage);
       if (!resources)
         continue;
       auto mapping =
@@ -4287,6 +4452,8 @@ StageCostEvaluator::evaluate(const StagePartition &partition,
         resources = calibrated->resources;
       StageImplementationCost cost;
       cost.implementation = implementation;
+      cost.contiguousOps = std::move(claimedContiguousOps);
+      cost.contiguousMemoryStageCycles = resources->contiguousMemoryTotal;
       cost.calibratedTailReduction = calibrated && calibrated->tail;
       cost.calibratedFirstReduction = calibrated && calibrated->first;
       cost.calibratedMiddleReduction = calibrated && calibrated->middle;
@@ -4362,6 +4529,8 @@ StageCostEvaluator::evaluate(const StagePartition &partition,
       if (resources->swideLoadCompletion > 0.0 ||
           resources->swideStoreCompletion > 0.0)
         cost.formulaEvidence += "+strided_wide_completion";
+      if (resources->contiguousMemoryClaimed)
+        cost.formulaEvidence += "+contiguous_memory_v2";
       if (!stage.workload.segmentedIndirectLoadCounts.empty())
         cost.formulaEvidence +=
             resources->indirectMemoryAnalyticalFallback

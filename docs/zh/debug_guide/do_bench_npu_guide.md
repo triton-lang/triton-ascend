@@ -179,6 +179,27 @@ export TRITON_BENCH_METHOD="npu"
 
 对于执行时间短的kernel，建议使用此方法，否则Host侧启动延迟将主导社区`do_bench`的测量结果，从而导致选择的配置非Device侧最优。
 
+## 与社区`do_bench`的缓存策略差异
+
+两者的默认测量条件不同，结果不能直接比较：
+
+| 工具 | 每次计时前清L2缓存 | 默认值 | 测得的是 |
+|:---|:---|:---|:---|
+| 社区`triton.testing.do_bench()` | 是（`runtime.driver.active.clear_cache(...)`，见`python/triton/testing.py`） | 启用 | Cache冷态 |
+| Triton Ascend`do_bench_npu()` | 否（`clear_l2_cache=False`，见`third_party/ascend/backend/testing.py`） | 关闭 | Cache热态 |
+
+影响：对数据规模较小、可部分或全部驻留L2的算子（访存密集型尤甚），热态结果会明显优于冷态，
+同一算子在两种工具下的数字不具备直接可比性。
+
+建议：
+
+1. 与社区`do_bench`或其他框架对比时统一缓存策略：需要冷态时两边都清缓存，`do_bench_npu(..., clear_l2_cache=True)`对应社区`do_bench`的默认行为；
+2. 在性能报告中注明`clear_l2_cache`的取值，避免把热态数据当作一般情况下的算子性能；
+3. 热态测量本身有实际价值（更接近推理中反复访问同一buffer的场景），关键是不要跨条件比较。
+
+注意：`clear_l2_cache=True`时，用于清缓存的虚拟kernel会被自动过滤，不参与计时
+（详见"计时收集的范围与行为"）。
+
 ## 总结
 
 `do_bench_npu`相对于社区`do_bench`的关键扩展在于从基于事件的计时过渡到基于profiler的计时。对于大多数用户，推荐用法是：

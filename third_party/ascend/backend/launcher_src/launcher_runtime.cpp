@@ -54,6 +54,7 @@ struct Invocation {
   cann_stream stream;
   LaunchGrid grid;
   Allocation workspace;
+  Allocation lock;
   std::vector<ProfileTensor> tensors;
   // Most launches fit without a second allocation. The object itself is owned
   // by the taskqueue handler, including the stack-sized argument storage.
@@ -142,19 +143,19 @@ static cann_error initializeLocks(const TritonNpuLaunchSpecV1 &spec,
 }
 
 static cann_error execute(Invocation &call) {
-  // Framework queues can retain copies of the handler after it has run. Keep
-  // the workspace owner on this execution's stack, not in the retained call.
+  // Framework queues can retain the handler after it runs. Release both
+  // allocations when this execution finishes submitting work to the stream.
   auto workspace = std::exchange(call.workspace, Allocation{});
+  auto lock = std::exchange(call.lock, Allocation{});
   const auto &spec = call.plan->spec;
   const auto &layout = call.plan->layout;
   auto blocks = call.grid.physicalBlocks;
   bindDevice();
-  // A framework retry must acquire a fresh workspace after the previous
-  // execution released its owner.
+  // A framework retry needs fresh allocations on the same stream.
   if (spec.workspace_size && !workspace.owner)
     workspace =
         allocate(checkedMultiply(spec.workspace_size, call.grid.logicalBlocks),
-                 call.stream, false);
+                 call.stream);
   if ((spec.flags & TRITON_NPU_GRID_WARNING) &&
       call.grid.logicalBlocks > spec.physical_blocks &&
       !call.plan->warned.exchange(true))
@@ -170,10 +171,10 @@ static cann_error execute(Invocation &call) {
     call.put(layout.ffts, address);
   }
 
-  Allocation lock;
   if (spec.ordered_locks || spec.unordered_locks) {
     auto locks = prepareLocks(spec, blocks);
-    lock = allocate(locks.bytes, call.stream, true);
+    if (!lock.owner)
+      lock = allocate(locks.bytes, call.stream);
     cann_error ret;
     if (!spec.unordered_locks && !spec.lock_init_value) {
       ret = cann_memset_async(lock.data, locks.bytes, 0, locks.bytes,
@@ -230,10 +231,14 @@ static int enqueue(std::shared_ptr<Invocation> call) {
     return 0;
   const auto &spec = call->plan->spec;
   bindDevice();
+  // Allocate on the submitting thread while its graph capture pool is active.
   if (spec.workspace_size)
     call->workspace =
         allocate(checkedMultiply(spec.workspace_size, call->grid.logicalBlocks),
-                 call->stream, false);
+                 call->stream);
+  if (spec.ordered_locks || spec.unordered_locks)
+    call->lock = allocate(prepareLocks(spec, call->grid.physicalBlocks).bytes,
+                          call->stream);
   if (spec.flags & TRITON_NPU_TASKQUEUE) {
     // No borrowed Python references, caller buffers or stack references are
     // captured. npu_utils copies the std::function into the framework queue.

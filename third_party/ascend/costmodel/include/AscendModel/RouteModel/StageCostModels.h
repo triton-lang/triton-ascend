@@ -610,10 +610,14 @@ struct StageModeProfile {
 };
 
 class IndirectMemoryParameters;
+class ContiguousMemoryParameters;
 
 struct HardwareProfile {
   std::shared_ptr<const IndirectMemoryParameters> indirectMemoryParameters;
+  std::shared_ptr<const ContiguousMemoryParameters> contiguousMemoryParameters;
   std::optional<ReductionProfile> reductionProfile;
+  int64_t logicalProgramCountHint = 0;
+  int64_t physicalCoreCountHint = 0;
   std::string profileVersion;
   std::string target;
   /// Explicit opt-in to a target-specific random-address, matched-ALU fit.

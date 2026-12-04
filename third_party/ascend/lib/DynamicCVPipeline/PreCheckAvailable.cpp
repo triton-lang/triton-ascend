@@ -53,6 +53,7 @@ void PreCheckAvailablePass::runOnOperation() {
 
   LDBG("Before PreCheck:\n" << module);
   pm.addPass(createPreCheckBlacklistPass());
+  pm.addPass(createTcbBufferReuseBlacklistPass());
   pm.addPass(createPreCheckMatmulPass());
   pm.addPass(createPreCheckDisablePreloadPass());
 
@@ -75,6 +76,7 @@ void registerPreCheckAvailablePasses() {
   registerPass(createPreCheckBlacklistPass);
   registerPass(createPreCheckMatmulPass);
   registerPass(createPreCheckDisablePreloadPass);
+  registerPass(createTcbBufferReuseBlacklistPass);
   registerPass(createPreCheckAvailablePass);
 }
 

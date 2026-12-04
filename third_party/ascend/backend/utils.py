@@ -84,24 +84,53 @@ def _match_arch_entry(arch):
     return None
 
 
+def _resolve_arch(arch):
+    """Return *arch*, resolving an omitted argument from the active driver.
+
+    Only ``None`` means "the caller did not name a target".  An explicit empty
+    string is a real value here: ``NPUOptions`` leaves its injected arch empty
+    when no target was supplied, and offline callers pass ``""`` for an unknown
+    target, so both must keep classifying as ``LEGACY`` rather than switching
+    to the register-based pipeline of whichever machine is running the test.
+    """
+    if arch is not None:
+        return arch
+    try:
+        from triton.runtime import driver
+        return getattr(driver.active.get_current_target(), "arch", None)
+    except Exception:
+        return None
+
+
 def arch_generation(arch: str = None) -> AscendArchGen:
     """Resolve the target generation for a (possibly partial) arch string.
 
-    Unknown / empty / non-string targets resolve to ``AscendArchGen.LEGACY``.
+    An omitted *arch* resolves through the active driver's current target; an
+    explicit empty string stays ``LEGACY`` (see ``_resolve_arch``).
+    Unknown / empty / non-string targets resolve to ``AscendArchGen.LEGACY``;
+    runtime lookup failures fall back to ``AscendArchGen.LEGACY``.
     """
-    entry = _match_arch_entry(arch)
+    entry = _match_arch_entry(_resolve_arch(arch))
     return entry[0] if entry is not None else AscendArchGen.LEGACY
 
 
 def is_register_based_arch(arch: str = None) -> bool:
-    """Return whether the target uses the register-based (A5/A6) compile pipeline."""
-    entry = _match_arch_entry(arch)
+    """Return whether the target uses the register-based (A5/A6) compile pipeline.
+
+    An omitted *arch* resolves through the active driver's current target; an
+    explicit empty string stays ``LEGACY`` (see ``_resolve_arch``).
+    """
+    entry = _match_arch_entry(_resolve_arch(arch))
     return entry is not None and entry[0] in (AscendArchGen.GEN5, AscendArchGen.GEN6)
 
 
 def rf_size_in_kbytes_for_arch(arch: str = None):
-    """Return the raw RF capacity (KiB) for *arch*, or None when not applicable."""
-    entry = _match_arch_entry(arch)
+    """Return the raw RF capacity (KiB) for *arch*, or None when not applicable.
+
+    An omitted *arch* resolves through the active driver's current target; an
+    explicit empty string stays ``LEGACY`` (see ``_resolve_arch``).
+    """
+    entry = _match_arch_entry(_resolve_arch(arch))
     return entry[2] if entry is not None else None
 
 
@@ -220,6 +249,8 @@ _DEPRECATED_NPU_OPTION_ROUTE_PRECEDENCE = (
 # Renamed value options preserve the complete user value.  A simultaneously
 # supplied canonical option wins via setdefault below.
 _DEPRECATED_NPU_OPTION_ALIASES = {
+    "intra_cache_num": "buf_slot_num_of_veccore",
+    "inter_cache_num": "buf_slot_num_of_crosscore",
     "load_cache_num": "buf_slot_num_of_gm",
     "enable_bishengir_simt_optimization": "simt_optimization_mode",
 }
@@ -258,8 +289,6 @@ _DEPRECATED_NPU_OPTION_DETAILS = {
     "graph_optimize_ub_capacity_bytes":
     "it is ignored; the backend derives an 80%-of-raw-UB graph budget from the target architecture.",
     "has_auto_blockify_blacklist_op": "it is ignored; the safety flag is derived by scanning TTIR.",
-    "inter_cache_num": "it is ignored; use 'buf_slot_num_of_crosscore' to set the inter-core buffer count.",
-    "intra_cache_num": "it is ignored; use 'buf_slot_num_of_veccore' to set the intra-core buffer count.",
     "kernel_name": "it is ignored; the kernel name is derived from TTIR.",
     "llvm_version": "it is ignored; this option has no replacement because it had no effective consumer.",
     "mix_mode": "it is ignored; mix mode is derived from Linalg IR as internal metadata.",
@@ -417,10 +446,6 @@ AUTO_BLOCKIFY_BLACKLIST_RULES = (
     (
         re.compile(r"\btt\.load\b[^\n]*\bisVolatile\s*=\s*true\b"),
         "loads with volatile",
-    ),
-    (
-        re.compile(r"\btt\.(?:load|store)\b[^\n]*\bcacheModifier\s*="),
-        "loads or stores with cache modifiers",
     ),
 )
 

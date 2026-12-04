@@ -17,7 +17,7 @@ Core Types
     address_space
 
 Memory Management
-----------------
+-----------------
 
 .. autosummary::
     :toctree: generated

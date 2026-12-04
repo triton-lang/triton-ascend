@@ -21,6 +21,7 @@ Triton Ascend
    :titlesonly:
    :caption: 从这里开始
 
+   最新动态 <doc_updates>
    版本说明 <release_note>
    快速入门 <quick_start>
    安装指南 <installation_guide>
@@ -79,10 +80,11 @@ Triton Ascend
    :titlesonly:
    :caption: 社区
 
-   贡献指南 <community/CONTRIBUTING_zh>
-   贡献者公约 <community/CODE_OF_CONDUCT_zh>
-   治理机制 <community/GOVERNANCE_zh>
+   贡献指南 <community/CONTRIBUTING>
+   贡献者公约 <community/CODE_OF_CONDUCT>
+   治理机制 <community/GOVERNANCE>
+   Roadmap指南 <community/roadmap_guide>
    技术例会 <community/community_technical_meeting>
    Maintainers <community/MAINTAINERS>
    Contributors <community/CONTRIBUTOR>
-   安全声明 <community/SECURITYNOTE_zh>
+   安全声明 <community/SECURITYNOTE>

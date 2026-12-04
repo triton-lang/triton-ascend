@@ -502,7 +502,8 @@ CONSTRAINTS = {
     },
     "triton.language.cast": {
         "constraints": [],
-        "dtype_support": """
+        "dtype_support":
+        """
             +-------------------------------------+-------+------+--------+-------+--------+-------+--------+-------+------+------+------+------+------------+-------------+----------+------+
             |                                     | uint8 | int8 | uint16 | int16 | uint32 | int32 | uint64 | int64 | fp16 | fp32 | fp64 | bf16 |  fp8e4m3   |   fp8e5m2   | hifloat8 | bool |
             +=====================================+=======+======+========+=======+========+=======+========+=======+======+======+======+======+============+=============+==========+======+
@@ -511,7 +512,23 @@ CONSTRAINTS = {
             | Ascend 950PR&950DT products         | √     | √    | √      | √     | √      | √     | √      | √     | √    | √    | ×    | √    | √          | √           |    √     | √    |
             +-------------------------------------+-------+------+--------+-------+--------+-------+--------+-------+------+------+------+------+------------+-------------+----------+------+
             """,
-        "example": "triton.language.cast",
+        "replace_docstring": [
+            "Casts a tensor to the given :code:`dtype`.",
+            "",
+            ":param dtype: The target data type.",
+            ":type dtype: tl.dtype",
+            ":param fp_downcast_rounding: The rounding mode for downcasting floating-point values.",
+            "  For conversions to :code:`tl.hifloat8`, :code:`\"rta\"` (round to nearest with ties away from zero)",
+            "  is the default. :code:`\"hybrid\"` uses hardware-defined thresholds to decide when",
+            "  to round up the magnitude. Other floating-point downcasts support :code:`\"rtne\"`",
+            "  (round to nearest, ties to even) and :code:`\"rtz\"` (round towards zero).",
+            ":type fp_downcast_rounding: str, optional",
+            ":param bitcast: If true, the tensor is bitcasted to the given",
+            "  :code:`dtype`, instead of being numerically casted.",
+            ":type bitcast: bool, optional",
+        ],
+        "example":
+        "triton.language.cast",
     },
     "triton.language.cat": {
         "constraints": [
@@ -1950,11 +1967,13 @@ CONSTRAINTS = {
     "triton.language.extra.cann.extension.dot": {
         "constraints": [
             "DataType: Ascend supports f16, bf16, f32, int8. A and B must have the same dtype.",
-            "format_a/b/c: must be ``\"fractal\"`` (zN 4D), ``\"nd\"`` (2D), or ``\"\"`` (default ND).",
+            "format_a/b/c/d: must be ``\"fractal\"`` (zN 4D), ``\"nd\"`` (2D), or ``\"\"`` (default ND).",
+            "``format_d`` defaults to ``format_c`` when omitted, matching the pre-accumulator API.",
             "Fractal operand must be 4D (zN); ND operand must be 2D.",
             "Fractal block_col must be 32/elem_bytes (f16/bf16→16, f32→8, int8→32).",
             "Fractal block_row must be 16; for int8 the right operand requires 32 (zN[N/32, K/32, 32, 32]).",
             "Output dtype: f32 for float inputs, i32 for int8 (cube L0C accumulator dtype).",
+            "Optional accumulator ``c``: ``d = a * b + c``, where ``c`` is the ``ascend.dot`` accumulator (matmul init value) and accumulates inside the cube; its layout is given by ``format_c``: ND ``[M, N]`` or zN ``[N1, M1, 16, 16]``; dtype must be f32 for float inputs or i32 for int8.",
         ],
         "example":
         "triton.language.extra.cann.extension.dot",

@@ -171,10 +171,13 @@ class NPUUtils(object):
                              f"It should be like '14,28' (cube_core_num,vector_core_num) "
                              f"and it must be a positive number.")
 
-    @functools.lru_cache()
     def get_device_core(self):
         import torch
-        device = torch.npu.current_device()
+        return self._get_device_core(torch.npu.current_device())
+
+    @functools.lru_cache()
+    def _get_device_core(self, device):
+        import torch
         prop = torch.npu.get_device_properties(device)
         cube_core_num, vector_core_num = prop.cube_core_num, prop.vector_core_num
         return cube_core_num, vector_core_num
@@ -319,6 +322,7 @@ class NPUDriver(DriverBase):
     def map_python_to_cpp_type(self, ty: str) -> str:
         return ty_to_cpp(ty)
 
+    @functools.lru_cache(maxsize=1)
     def get_current_target(self):
         backend = "npu"
         arch = self.utils.get_arch()

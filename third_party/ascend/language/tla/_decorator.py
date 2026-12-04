@@ -20,21 +20,25 @@
 """Decorators for TLA builtins."""
 
 import warnings
-from functools import wraps
+from functools import partial, wraps
 from inspect import Parameter, signature
 
 
-def experimental(fn):
-    """Emit a UserWarning at the kernel call site when compiling a call to this TLA builtin."""
+def experimental(fn=None, *, when=None, feature=None):
+    """Warn at the kernel call site, optionally only for selected builtin arguments."""
+    if fn is None:
+        return partial(experimental, when=when, feature=feature)
+
     sig = signature(fn)
     takes_generator = "_generator" in sig.parameters
+    subject = fn.__name__ if feature is None else f"{fn.__name__} {feature}"
 
     @wraps(fn)
     def wrapper(*args, **kwargs):
         generator = kwargs.get("_generator") if takes_generator else kwargs.pop("_generator", None)
-        if generator is not None:
+        if generator is not None and (when is None or when(*args, **kwargs)):
             warnings.warn_explicit(
-                f"TLA API {fn.__name__} is experimental and may change without notice.",
+                f"TLA API {subject} is experimental and may change without notice.",
                 category=UserWarning,
                 filename=generator.file_name,
                 lineno=generator.begin_line + generator.cur_node.lineno,

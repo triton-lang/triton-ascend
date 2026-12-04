@@ -4,15 +4,15 @@ This article systematically outlines the differences between the two platforms r
 
 ## Multi-Core Task Parallelism Strategy
 
-In Triton multi-core parallelism, NPUs use a strong physical-core binding model, which is a core difference from the GPU model of logical-dimension parallelism with automatic hardware mapping. The core comparison is shown in the following table:
+In Triton multi-core parallelism, NPUs use a strong physical-core binding model by default (with auto-blockify, a logical grid is folded into an in-core loop), which is a core difference from the GPU model of logical-dimension parallelism with automatic hardware mapping. The core comparison is shown in the following table:
 
 |Dimension      |GPU (NVIDIA)|Ascend|
 |-----------|--------------|-----------|
 |Essence of grids| Logical task dimension (decoupled from physical cores)| Physical core group mapping (bound to the AI core topology)|
-|Limit on the number of cores/dimensions| No hard limit on the grid dimensions/sizes| Grid size ≤ Total number of AI cores; topology matching required by 2D|
+|Limit on the number of cores/dimensions| No hard limit on the grid dimensions/sizes| Without auto-blockify, each dispatch round is limited to the total number of AI cores and any excess runs in additional rounds, with the grid size ≤ 65,535; with auto-blockify, the logical grid may exceed the physical core count|
 
-GPUs can be bound to multiple dimensions (a 3D grid of `[n, m, l]` is equivalent to`n × m × l` parallel threads). Each thread corresponds to only one kernel execution and executes only once.\
-In NPUs, vector cores and cube cores belong to multiple physical cores. The number of cores varies with the generation of hardware. Each core executes only one block and can schedule the block execution repeatedly.
+GPUs can be bound to multiple dimensions (a 3D grid of `[n, m, l]` is equivalent to`n × m × l` parallel threads). Each thread corresponds to only one kernel execution.\
+In NPUs, vector cores and cube cores are physical cores, and the number of cores varies with the hardware generation. Without auto-blockify, one program binds to one physical-core dispatch unit and each core executes one block at a time. With auto-blockify, the backend folds multiple logical blocks onto physical cores and executes them one after another in an in-core loop.
 
 ### Full Utilization of Cores
 

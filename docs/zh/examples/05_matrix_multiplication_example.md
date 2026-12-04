@@ -128,7 +128,7 @@ def validate_cmp(dtype, y_cal, y_ref):
 
 ## 参数化测试
 
-使用 `pytest` 对 `triton_dot_2_Bias` 内核进行参数化功能验证，覆盖不同矩阵维度和数据类型组合。
+使用 `pytest` 对 `triton_dot_2_Bias` 内核进行参数化功能验证。
 
 ```python
 # 测试用例配置：(A, B, C) 表示矩阵x: (A,B), y: (B,C), bias/output: (A,C)
@@ -180,4 +180,4 @@ if __name__ == "__main__":
 Test matmul with dtype=float16, shape=(16,16,16) PASSED!
 ```
 
-上面的输出日志表明Triton和PyTorch上的输出结果完全一致。
+上面的输出日志表明Triton和PyTorch上的输出结果在float16容差（rtol=1e-3、atol=1e-3）范围内一致。

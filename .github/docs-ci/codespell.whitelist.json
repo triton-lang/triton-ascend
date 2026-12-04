@@ -256,6 +256,7 @@
   "manylinux",
   "NVTX",
   "CUPTI",
+  "MSPTI",
   "shmem",
   "SHMEM",
   "msdebug",
@@ -306,5 +307,7 @@
   "Tensorize",
   "PTSM",
   "Referer",
-  "dagre"
+  "dagre",
+  "mixcv",
+  "NPUIR"
 ]

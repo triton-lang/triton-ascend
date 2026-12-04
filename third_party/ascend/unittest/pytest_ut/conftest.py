@@ -21,8 +21,15 @@
 import pytest
 
 
+def pytest_addoption(parser):
+    parser.addoption("--proton-live", action="store_true",
+                     help="also run Proton tests that need a device profiling channel")
+
+
 def pytest_configure(config):
     config.addinivalue_line("markers", "backend(name): select the runtime backend for a test module")
+    config.addinivalue_line("markers", "proton_live_capture: requires live instrumentation capture on the selected NPU")
+    config.addinivalue_line("markers", "proton_live_mspti: requires a working real MSPTI device activity channel")
 
 
 @pytest.fixture(scope="module", autouse=True)

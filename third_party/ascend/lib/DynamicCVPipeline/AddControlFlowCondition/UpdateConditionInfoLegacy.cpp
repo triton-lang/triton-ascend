@@ -51,6 +51,8 @@
 
 #include "ascend/include/DynamicCVPipeline/AddControlFlowCondition.h"
 #include "ascend/include/DynamicCVPipeline/AddControlFlowCondition/OuterEventSchedule.h"
+#include "ascend/include/DynamicCVPipeline/AddControlFlowCondition/Utils.h"
+#include "ascend/include/DynamicCVPipeline/Common/BufferCountManager.h"
 #include "ascend/include/DynamicCVPipeline/Common/LoopScheduleAttrs.h"
 #include "ascend/include/DynamicCVPipeline/Common/SSBufferManager.h"
 #include "ascend/include/DynamicCVPipeline/Common/Utils.h"
@@ -266,29 +268,54 @@ UpdateConditionInfoPassLegacy::allocSSBuffer(ModuleOp module) {
     return ssbufferMemrefs;
   }
 
-  module->walk([&](Operation *op) {
-    if (auto scopeOp = dyn_cast<scope::ScopeOp>(op)) {
-      builder.setInsertionPoint(scopeOp);
-      auto loc = scopeOp.getLoc();
-      auto zeroConst = builder.create<arith::ConstantOp>(
-          scopeOp->getLoc(), i32Type, builder.getIntegerAttr(i32Type, 0));
-
-      for (int i = 0; i < numBuffers; i++) {
-        auto memref0 =
-            createPointerCastOp(builder, loc, i * VALUE_SSBUF_OFFSET);
-        auto memref1 = createPointerCastOp(
-            builder, loc, VECTOR_SSBUF_OFFSET + i * VALUE_SSBUF_OFFSET);
-
-        builder.create<memref::StoreOp>(scopeOp->getLoc(), zeroConst, memref0);
-        builder.create<memref::StoreOp>(scopeOp->getLoc(), zeroConst, memref1);
-
-        ssbufferVec0Memrefs.push_back(memref0.getResult());
-        ssbufferVec1Memrefs.push_back(memref1.getResult());
-      }
-      return mlir::WalkResult::interrupt();
+  scope::ScopeOp firstScope, vectorScope;
+  module.walk<WalkOrder::PreOrder>([&](scope::ScopeOp scopeOp) {
+    if (!firstScope)
+      firstScope = scopeOp;
+    bool isCube, isVector;
+    if (succeeded(getScopeType(scopeOp, isCube, isVector)) && isVector) {
+      vectorScope = scopeOp;
+      return WalkResult::interrupt();
     }
-    return mlir::WalkResult::advance();
+    return WalkResult::advance();
   });
+
+  // Cube accesses both counter banks through these fixed addresses.
+  if (firstScope) {
+    builder.setInsertionPoint(firstScope);
+    auto loc = firstScope.getLoc();
+    for (int i = 0; i < numBuffers; i++) {
+      auto memref0 = createPointerCastOp(builder, loc, i * VALUE_SSBUF_OFFSET);
+      auto memref1 = createPointerCastOp(
+          builder, loc, VECTOR_SSBUF_OFFSET + i * VALUE_SSBUF_OFFSET);
+      ssbufferVec0Memrefs.push_back(memref0.getResult());
+      ssbufferVec1Memrefs.push_back(memref1.getResult());
+    }
+  }
+
+  // Reset the counters at the beginning of the vector block instead of in front
+  // of the first scope: every sub block only resets the copy it owns
+  // (i * 4 + sub_block_idx * 1024). Resetting both copies from every sub block
+  // clears the counters of the other sub block, which may still be consuming
+  // the state of the previous round.
+  if (vectorScope) {
+    builder.setInsertionPointToStart(&vectorScope->getRegion(0).front());
+    auto loc = vectorScope.getLoc();
+    auto zeroConst = builder.create<arith::ConstantOp>(
+        loc, i32Type, builder.getIntegerAttr(i32Type, 0));
+    Value stride = builder.create<arith::ConstantIntOp>(
+        loc, VECTOR_SSBUF_OFFSET, ADDR_INT_TYPE);
+    auto subIdOp = builder.create<GetSubBlockIdxOp>(loc, i64Type);
+    Value subBlockOffset = builder.create<arith::MulIOp>(loc, subIdOp, stride);
+    for (int i = 0; i < numBuffers; i++) {
+      Value baseAddr = builder.create<arith::ConstantIntOp>(
+          loc, i * VALUE_SSBUF_OFFSET, ADDR_INT_TYPE);
+      Value ownAddr =
+          builder.create<arith::AddIOp>(loc, baseAddr, subBlockOffset);
+      auto memref = builder.create<PointerCastOp>(loc, memrefType, ownAddr);
+      builder.create<memref::StoreOp>(loc, zeroConst, memref);
+    }
+  }
 
   ssbufferMemrefs.push_back(ssbufferVec0Memrefs);
   ssbufferMemrefs.push_back(ssbufferVec1Memrefs);
@@ -975,7 +1002,7 @@ void UpdateConditionInfoPassLegacy::collectIntraCoreInputConditions(
 
 // Collect the conditions for intra-core producer values.
 int UpdateConditionInfoPassLegacy::collectIntraCoreOutputConditions(
-    OpBuilder &builder, Location loc,
+    ModuleOp module, OpBuilder &builder, Location loc,
     DenseMap<int, DenseMap<Operation *, SmallVector<Operation *>>>
         &intraCoreBuffers,
     SmallVector<int> &intraCoreOutputValues, DenseMap<int, Value> &idxToVar,
@@ -992,8 +1019,13 @@ int UpdateConditionInfoPassLegacy::collectIntraCoreOutputConditions(
                         outputGroups) == UPDATE_CONDITION_INFO_FAILED) {
     return UPDATE_CONDITION_INFO_FAILED;
   }
+  // Get intra-core buffer count from module attribute
+  BufferCountManager bcm(module);
+  int intraBufCount =
+      bcm.getBufferCountByType(BufferCountManager::DepType::IntraCore);
+
   for (auto &group : outputGroups) {
-    int size = group.outputs.size();
+    int size = intraBufCount;
     Value limitVal =
         builder.create<arith::ConstantIntOp>(loc, size, CONST_INT_TYPE);
     for (Value var : group.inputVars) {
@@ -1178,8 +1210,8 @@ int UpdateConditionInfoPassLegacy::setIntraCoreCondition(
                                   conditions, usedVarsSet, varUpdateTypes);
   // Collect the conditions for intra-core producer values.
   if (collectIntraCoreOutputConditions(
-          builder, loc, intraCoreBuffers, intraCoreOutputValues, idxToVar,
-          conditions, usedVarsSet,
+          module, builder, loc, intraCoreBuffers, intraCoreOutputValues,
+          idxToVar, conditions, usedVarsSet,
           varUpdateTypes) == UPDATE_CONDITION_INFO_FAILED) {
     return UPDATE_CONDITION_INFO_FAILED;
   }
@@ -1208,6 +1240,23 @@ int UpdateConditionInfoPassLegacy::setIntraCoreCondition(
   return UPDATE_CONDITION_INFO_SUCCESS;
 }
 
+// Return true when `sourceIfOp` and `currentIfOp` are one producer/consumer
+// pair in `relations`.
+static bool isTensorIterArgIfPair(ArrayRef<TensorIterArgIfOpRelation> relations,
+                                  scf::IfOp sourceIfOp, scf::IfOp currentIfOp) {
+  for (const TensorIterArgIfOpRelation &relation : relations) {
+    bool sourceIsProducer = relation.producer == sourceIfOp;
+    bool currentIsProducer = relation.producer == currentIfOp;
+    bool sourceIsConsumer = llvm::is_contained(relation.consumers, sourceIfOp);
+    bool currentIsConsumer =
+        llvm::is_contained(relation.consumers, currentIfOp);
+    if ((sourceIsProducer && currentIsConsumer) ||
+        (currentIsProducer && sourceIsConsumer))
+      return true;
+  }
+  return false;
+}
+
 // Set the FlowOpt extra condition for the third if block in the DAG
 int UpdateConditionInfoPassLegacy::setFlowOptCondition(scf::IfOp currentIfOp,
                                                        Operation *loopOp,
@@ -1228,14 +1277,22 @@ int UpdateConditionInfoPassLegacy::setFlowOptCondition(scf::IfOp currentIfOp,
   // Check if flowOpt condition is needed based on buffer counts
   // - Cross-core buffer count > CROSS_CORE_BUFFER_COUNT_THRESHOLD
   // - Intra-core buffer count > INTRA_CORE_BUFFER_COUNT_THRESHOLD
-  if (info->crossCoreBufferCount <= CROSS_CORE_BUFFER_COUNT_THRESHOLD ||
-      info->intraCoreBufferCount <= INTRA_CORE_BUFFER_COUNT_THRESHOLD) {
+  if (!isFlowOptEnabled(info)) {
     flowOptCond = nullptr;
     return UPDATE_CONDITION_INFO_SUCCESS;
   }
 
   // Get the start node
   scf::IfOp sourceIfOp = info->flowOptIfOpPairs[currentIfOp];
+  // Same-iteration tensor iter-arg pairs cannot add flowopt condition.
+  auto depsIt = info->tensorIterArgDepsMap.find(loopOp);
+  if (depsIt != info->tensorIterArgDepsMap.end() &&
+      isTensorIterArgIfPair(depsIt->second, sourceIfOp, currentIfOp)) {
+    LDBG("Flowopt pair is a tensor iter-arg pair, skip flowopt. currentIfOp="
+         << currentIfOp << ", sourceIfOp=" << sourceIfOp << "\n");
+    flowOptCond = nullptr;
+    return UPDATE_CONDITION_INFO_SUCCESS;
+  }
   if (!info->cntArgs.count(sourceIfOp)) {
     LDBG("[Error] Start node has no counter in cntArgs, cannot build flowOpt "
          "condition. currentIfOp="

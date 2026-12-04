@@ -88,14 +88,14 @@ def add_cmp(A_ptr, B_ptr, C_ptr, S_ptr, MX_ptr, MN_ptr, M_ptr, C2_ptr, I_ptr, J_
     tla.load_gm_to_ub(j, j_ub)
 
     with tla.scope.simd():
-        av = tla.simd.vlds(a_ub[0], dist="NORM")
-        bv = tla.simd.vlds(b_ub[0], dist="NORM")
-        iv = tla.simd.vlds(i_ub[0], dist="NORM")
-        jv = tla.simd.vlds(j_ub[0], dist="NORM")
+        av = tla.simd.vlds(a_ub[0], dist=tla.simd.LOAD_DIST.NORM)
+        bv = tla.simd.vlds(b_ub[0], dist=tla.simd.LOAD_DIST.NORM)
+        iv = tla.simd.vlds(i_ub[0], dist=tla.simd.LOAD_DIST.NORM)
+        jv = tla.simd.vlds(j_ub[0], dist=tla.simd.LOAD_DIST.NORM)
 
         # vadd: default zeroing and explicit merging under a half mask.
         tla.simd.vsts(c_ub[0], tla.simd.vadd(av, bv), dist="NORM_B32")
-        half = tla.simd.pge(32, N)
+        half = tla.simd.pset(2048 // N, tla.simd.PAT.VL32)
         tla.simd.vsts(c2_ub[0], tla.simd.vadd(av, bv, mask=half, mode=tla.simd.MODE.MERGING), dist="NORM_B32")
 
         # vadds: vector + scalar.
@@ -106,12 +106,10 @@ def add_cmp(A_ptr, B_ptr, C_ptr, S_ptr, MX_ptr, MN_ptr, M_ptr, C2_ptr, I_ptr, J_
         tla.simd.vsts(mn_ub[0], tla.simd.vcmin(av), dist="ONEPT_B32")
 
         # vcmp: CMP enum + mask, materialize the predicate as i32 0/1.
-        one = tla.simd.vsplat(1.0, tl.int32)
-        zero = tla.simd.vsplat(0.0, tl.int32)
+        one = tla.simd.vdup(1, tl.int32)
+        zero = tla.simd.vdup(0, tl.int32)
         gt = tla.simd.vcmp(av, bv, op=tla.simd.CMP.GT)
-        # tla.where(mask, x, y) is the vector form of vsel; keep the other
-        # selects below on the explicit tla.simd.vsel spelling.
-        tla.simd.vsts(m_ub[0], tla.where(gt, one, zero), dist="NORM_B32")
+        tla.simd.vsts(m_ub[0], tla.simd.vsel(gt, one, zero), dist="NORM_B32")
 
         # vaddc: int32 sum + two's-complement carry-out.
         sv, cv = tla.simd.vaddc(iv, jv)

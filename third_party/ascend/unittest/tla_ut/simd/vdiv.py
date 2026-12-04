@@ -11,8 +11,10 @@ f32 kernel rows (64 lanes each):
 
 Two device paths that IR alone cannot settle are pinned here:
 
-* ``precision='exact'`` selects ``ave.hir.vdivfhp`` (0ULP); the result is
-  compared bit-for-bit against IEEE f32 division with the caller mask forwarded.
+* ``precision=PRECISION.EXACT`` / ``PRECISION.VDIV_0ULP_FTZ_TRUE`` select
+  ``ave.hir.vdivfhp`` (0ULP); the result is compared bit-for-bit against IEEE
+  f32 division with the caller mask forwarded.  Only ``tla.simd.PRECISION``
+  members are accepted; plain strings are rejected.
 * unsigned 16/32-bit division under a caller-supplied ZEROING mask: the AVE
   software sequence does not zero inactive lanes by itself, so the frontend
   appends ``vsel(result, 0)``.  The device check requires every inactive lane to
@@ -45,7 +47,7 @@ EXACT_B = [3.0, 7.0, 3e-30, 0.1, 3.0, 3.0, 3.0, 7e-21, 3.0, 7.0, 13.0, 7.0]
 
 
 @tla.jit
-def vdiv(X, Y, T, O, N: tl.constexpr, ACTIVE: tl.constexpr):
+def vdiv(X, Y, T, O, N: tl.constexpr, ACTIVE: tl.constexpr, MASKPAT: tl.constexpr):
     xy = tla.alloc((2, N), tl.float32, space="ub")
     tb = tla.alloc((N, ), tl.int32, space="ub")
     ob = tla.alloc((6, N), tl.float32, space="ub")
@@ -56,7 +58,7 @@ def vdiv(X, Y, T, O, N: tl.constexpr, ACTIVE: tl.constexpr):
         b = tla.simd.vlds(xy[1, 0])
         t = tla.simd.vlds(tb[0])
         idx = tla.simd.vci(0)
-        prefix = tla.simd.pge(ACTIVE, N)
+        prefix = tla.simd.pset(2048 // N, MASKPAT)
         arb = tla.simd.vcmp(idx, t, op=tla.simd.CMP.LT)
         none = tla.simd.vcmp(idx, idx, op=tla.simd.CMP.NE)
         tla.simd.vsts(ob[0, 0], tla.simd.vdiv(a, b, mode=tla.simd.MODE.ZEROING))
@@ -69,7 +71,7 @@ def vdiv(X, Y, T, O, N: tl.constexpr, ACTIVE: tl.constexpr):
 
 
 @tla.jit
-def vdiv_exact(X, Y, O, N: tl.constexpr, ACTIVE: tl.constexpr):
+def vdiv_exact(X, Y, O, N: tl.constexpr, ACTIVE: tl.constexpr, MASKPAT: tl.constexpr):
     xy = tla.alloc((2, N), tl.float32, space="ub")
     ob = tla.alloc((4, N), tl.float32, space="ub")
     tla.load_gm_to_ub(tla.view(X, (2, N)), xy)
@@ -77,17 +79,17 @@ def vdiv_exact(X, Y, O, N: tl.constexpr, ACTIVE: tl.constexpr):
         a = tla.simd.vlds(xy[0, 0])
         b = tla.simd.vlds(xy[1, 0])
         idx = tla.simd.vci(0)
-        prefix = tla.simd.pge(ACTIVE, N)
+        prefix = tla.simd.pset(2048 // N, MASKPAT)
         none = tla.simd.vcmp(idx, idx, op=tla.simd.CMP.NE)
-        tla.simd.vsts(ob[0, 0], tla.simd.vdiv(a, b, precision="exact"))
-        tla.simd.vsts(ob[1, 0], tla.simd.vdiv(a, b, mask=prefix, precision="exact"))
-        tla.simd.vsts(ob[2, 0], tla.simd.vdiv(a, b, mask=none, precision="exact"))
-        tla.simd.vsts(ob[3, 0], tla.simd.vdiv(a, b, mask=prefix, precision="vdiv_0ulp_ftz_true"))
+        tla.simd.vsts(ob[0, 0], tla.simd.vdiv(a, b, precision=tla.simd.PRECISION.EXACT))
+        tla.simd.vsts(ob[1, 0], tla.simd.vdiv(a, b, mask=prefix, precision=tla.simd.PRECISION.EXACT))
+        tla.simd.vsts(ob[2, 0], tla.simd.vdiv(a, b, mask=none, precision=tla.simd.PRECISION.EXACT))
+        tla.simd.vsts(ob[3, 0], tla.simd.vdiv(a, b, mask=prefix, precision=tla.simd.PRECISION.VDIV_0ULP_FTZ_TRUE))
     tla.store_ub_to_gm(ob, tla.view(O, (4, N)))
 
 
 @tla.jit
-def vdiv_u32(X, Y, T, O, N: tl.constexpr, ACTIVE: tl.constexpr):
+def vdiv_u32(X, Y, T, O, N: tl.constexpr, ACTIVE: tl.constexpr, MASKPAT: tl.constexpr):
     xy = tla.alloc((2, N), tl.uint32, space="ub")
     tb = tla.alloc((N, ), tl.int32, space="ub")
     ob = tla.alloc((6, N), tl.uint32, space="ub")
@@ -98,7 +100,7 @@ def vdiv_u32(X, Y, T, O, N: tl.constexpr, ACTIVE: tl.constexpr):
         b = tla.simd.vlds(xy[1, 0])
         t = tla.simd.vlds(tb[0])
         idx = tla.simd.vci(0)
-        prefix = tla.simd.pge(ACTIVE, N)
+        prefix = tla.simd.pset(2048 // N, MASKPAT)
         arb = tla.simd.vcmp(idx, t, op=tla.simd.CMP.LT)
         none = tla.simd.vcmp(idx, idx, op=tla.simd.CMP.NE)
         tla.simd.vsts(ob[0, 0], tla.simd.vdiv(a, b, mode=tla.simd.MODE.ZEROING))
@@ -111,7 +113,7 @@ def vdiv_u32(X, Y, T, O, N: tl.constexpr, ACTIVE: tl.constexpr):
 
 
 @tla.jit
-def vdiv_u16(X, Y, I, T, O, N: tl.constexpr, ACTIVE: tl.constexpr):
+def vdiv_u16(X, Y, I, T, O, N: tl.constexpr, ACTIVE: tl.constexpr, MASKPAT: tl.constexpr):
     xy = tla.alloc((2, N), tl.uint16, space="ub")
     ib = tla.alloc((N, ), tl.int16, space="ub")
     tb = tla.alloc((N, ), tl.int16, space="ub")
@@ -124,7 +126,7 @@ def vdiv_u16(X, Y, I, T, O, N: tl.constexpr, ACTIVE: tl.constexpr):
         b = tla.simd.vlds(xy[1, 0])
         idx = tla.simd.vlds(ib[0])
         t = tla.simd.vlds(tb[0])
-        prefix = tla.simd.pge(ACTIVE, N)
+        prefix = tla.simd.pset(2048 // N, MASKPAT)
         arb = tla.simd.vcmp(idx, t, op=tla.simd.CMP.LT)
         none = tla.simd.vcmp(idx, idx, op=tla.simd.CMP.NE)
         tla.simd.vsts(ob[0, 0], tla.simd.vdiv(a, b, mode=tla.simd.MODE.ZEROING), dist="NORM_B16")
@@ -137,7 +139,10 @@ def vdiv_u16(X, Y, I, T, O, N: tl.constexpr, ACTIVE: tl.constexpr):
 
 
 def constexprs(lanes=None, active=None):
-    return {"N": SHAPE["lanes"] if lanes is None else lanes, "ACTIVE": SHAPE["active"] if active is None else active}
+    return {
+        "N": SHAPE["lanes"] if lanes is None else lanes, "ACTIVE": SHAPE["active"] if active is None else active,
+        "MASKPAT": "VL%d" % (SHAPE["active"] if active is None else active)
+    }
 
 
 def test_ir(output_dir=None):

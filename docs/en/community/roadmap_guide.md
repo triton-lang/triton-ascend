@@ -5,10 +5,10 @@ Use GitHub Issues to track and manage each organization's plans and mid-to-long-
 Below is a complete Roadmap Issue example demonstrating the practical application of all recommended elements. It is recommended to review this example first for an overall impression, then read the detailed specification instructions that follow.
 
 ```markdown
-Create Issue title: [Roadmap] Triton-Ascend Roadmap 2026 Q2
+Create Issue title: [Roadmap] Triton Ascend Roadmap 2026 Q2
 
 ---
-# Triton-Ascend Roadmap 2026 Q2
+# Triton Ascend Roadmap 2026 Q2
 
 This quarter focuses on upstream Triton compatibility alignment, Ascend NPU backend performance optimization, and operator coverage expansion, continuously improving compiler stability and ecosystem integration capability.
 
@@ -59,7 +59,7 @@ Issue: [Related Issue link]
 
 ## Sub-issues
 
-[Triton-Ascend Roadmap 2026 Q1 #xxx](link)
+[Triton Ascend Roadmap 2026 Q1 #xxx](link)
 [FP8 Support Phase 2 #xxx](link)
 
 ```
@@ -70,14 +70,14 @@ Issue: [Related Issue link]
 
 **Examples:**
 
-- `[Roadmap] Triton-Ascend Roadmap 2026 Q2`
-- `[Roadmap] Triton-Ascend Roadmap 2026 H1`
+- `[Roadmap] Triton Ascend Roadmap 2026 Q2`
+- `[Roadmap] Triton Ascend Roadmap 2026 H1`
 
 ## 2. Top-level Content
 
 ### 2.1 Opening Description (optional)
 
-Provide a project overview, vision, or brief summary of the overall direction. For example, a brief description of Triton-Ascend's current quarter goals in upstream alignment, backend performance, and operator coverage.
+Provide a project overview, vision, or brief summary of the overall direction. For example, a brief description of Triton Ascend's current quarter goals in upstream alignment, backend performance, and operator coverage.
 
 ### 2.2 Focus Section
 
@@ -151,14 +151,14 @@ Each work item should contain the following key information:
 - **Meaning**: Associated GitHub Issue
 - **Format**: `Issue: <Issue link>`
 - **Usage**: Track detailed design and discussion
-- **Example**: `Issue: https://github.com/triton-lang/triton-ascend/issues`
+- **Example**: `Issue: [Triton-Ascend Issues](https://github.com/triton-lang/triton-ascend/issues)`
 
 ### 4.4 PR (Pull Request)
 
 - **Meaning**: Related implementation PR
 - **Format**: `PR: <PR link>`
 - **Usage**: Link implementation work
-- **Example**: `PR: https://github.com/triton-lang/triton-ascend/pulls`
+- **Example**: `PR: [Triton-Ascend Pull Requests](https://github.com/triton-lang/triton-ascend/pulls)`
 
 ## 5. Optional Supplementary Content
 
@@ -185,6 +185,6 @@ List cross-cycle related Roadmap Issues or breakdown Issues for large work items
 ```markdown
 ## Sub-issues
 
-[Triton-Ascend Roadmap 2026 Q1 #xxx](link)  <!-- Related previous quarter Roadmap -->
+[Triton Ascend Roadmap 2026 Q1 #xxx](link)  <!-- Related previous quarter Roadmap -->
 [FP8 Support Phase 2 #xxx](link)            <!-- Breakdown of a large work item -->
 ```

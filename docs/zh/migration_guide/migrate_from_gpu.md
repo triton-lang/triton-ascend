@@ -367,10 +367,10 @@ def masked_fill(inp, expand_mask, value):
 
 ### 离散访存代码逐行对比观察scalar低效映射
 
-设置环境变量TRITON_DEBUG=1，保存~/.triton/cache/xxx.ttadapter，然后执行：
+设置环境变量 `TRITON_DEBUG=1`，编译后在 `~/.triton/dump/<hash>/` 目录下获取 `kernel.ttadapter.mlir`（根目录可用 `TRITON_DUMP_DIR` 指定），然后执行：
 
 ```bash
-bishengir-compile xxx.ttadapter --target=Ascend910B3 --enable-auto-multi-buffer=True --enable-hfusion-compile=true --enable-hivm-compile=true --enable-triton-kernel-compile=true --hivm-compile-args=bishengir-print-ir-after=hivm-inject-sync
+bishengir-compile kernel.ttadapter.mlir --target=Ascend910B3 --enable-auto-multi-buffer=True --enable-hfusion-compile=true --enable-hivm-compile=true --enable-triton-kernel-compile=true --hivm-compile-args=bishengir-print-ir-after=hivm-inject-sync
 ```
 
 会输出IR，对比Triton算子逻辑与IR内部的操作，观察是否有未映射成指令的操作。

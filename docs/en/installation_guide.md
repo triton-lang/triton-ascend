@@ -1,8 +1,18 @@
 # Installation Guide
 
-**Triton-Ascend** is an optimized version of Triton adapted for Huawei Ascend processors. It provides automatic kernel tuning, operator compilation and deployment capabilities. It supports Atlas A2 products/Atlas A3 products/Ascend 950PR&950DT products, is compatible with core Triton syntax, and has been deeply optimized for Huawei Ascend NPU features, including automatic parsing of kernel parameters, optimized memory access logic, and improved secure deployment mechanisms.
+**Triton Ascend** is an optimized version of Triton adapted for Huawei Ascend processors. It provides automatic kernel tuning, operator compilation and deployment capabilities. It supports Atlas A2 products/Atlas A3 products/Ascend 950PR&950DT products, is compatible with core Triton syntax, and has been deeply optimized for Huawei Ascend NPU features, including automatic parsing of kernel parameters, optimized memory access logic, and improved secure deployment mechanisms.
 
-This guide instructs developers to install **Triton-Ascend** on **Ubuntu**, covering three installation methods: quick installation, source installation and container image installation. It also includes environment validation and common issue troubleshooting.
+This guide instructs developers to install **Triton Ascend** on **Ubuntu**, covering three installation methods: quick installation, source installation and container image installation. It also includes environment validation and common issue troubleshooting.
+
+## Installation Methods
+
+This guide provides the following three installation methods. Complete [Environment Preparation](#environment-preparation) first:
+
+- [Quick Installation](#quick-installation): Install directly with pip, suitable for quick trials and general use.
+- [Source Installation](#install-from-source): Build from source, suitable for developers who need to modify the source code or customize the LLVM build.
+- [Container Image Installation](#container-image-installation): Use a prebuilt container image, suitable for a complete runtime environment or containerized deployment.
+
+<a id="environment-preparation"></a>
 
 ## Environment Preparation
 
@@ -23,6 +33,8 @@ Determine the CANN, Python, and TorchNPU software versions and install them. For
 - TorchNPU version: 2.10.0.post7
 
 Note: For more compatibility relationships, refer to the [Release Notes](./release_note.md#version-compatibility-matrix).
+
+<a id="quick-installation"></a>
 
 ## Quick Installation
 
@@ -45,7 +57,7 @@ update-alternatives --install /usr/bin/clang++ clang++ /usr/bin/clang++-15 100
 pip install ninja cmake wheel pybind11 # build-time dependencies
 ```
 
-### Compile Triton-Ascend
+### Compile Triton Ascend
 
 ```bash
 git clone https://github.com/triton-lang/triton-ascend.git && cd triton-ascend
@@ -57,7 +69,7 @@ pip install -e . --extra-index-url=https://repo.huaweicloud.com/repository/pypi/
 
 ### Custom LLVM Build (Optional)
 
-If you need to customize the LLVM build process, follow the steps below to compile Triton-Ascend.
+If you need to customize the LLVM build process, follow the steps below to compile Triton Ascend.
 
 1. **Prepare the source code**: Check out the LLVM source code of the specified version with `git checkout` and apply the patch.
 
@@ -69,13 +81,11 @@ If you need to customize the LLVM build process, follow the steps below to compi
     git apply llvm_patch_f6ded0b.patch
     ```
 
-2. **Build LLVM**: The path `/path/llvm-install` is the LLVM installation path planned by the user, which needs to be adjusted according to the actual situation; the path `{PATH_TO}` refers to the root directory of the llvm-project source you checked out in step 1.
+2. **Build LLVM**: The path `/path/llvm-install` is the LLVM installation path planned by the user, which needs to be adjusted according to the actual situation.
 
     ```bash
     export LLVM_INSTALL_PREFIX=/path/llvm-install
-    cd {PATH_TO}/llvm-project
-    mkdir build
-    cd build
+    mkdir build && cd build
     cmake ../llvm \
         -G Ninja \
         -DCMAKE_C_COMPILER=/usr/bin/clang-15 \
@@ -89,10 +99,10 @@ If you need to customize the LLVM build process, follow the steps below to compi
         -DCMAKE_INSTALL_PREFIX=${LLVM_INSTALL_PREFIX}
     ninja install
 
-    cp  {PATH_TO}/llvm-project/build/bin/FileCheck ${LLVM_INSTALL_PREFIX}/bin/FileCheck
+    cp bin/FileCheck ${LLVM_INSTALL_PREFIX}/bin/FileCheck
     ```
 
-3. **Compile Triton-Ascend**
+3. **Compile Triton Ascend**
 
     ```bash
     git clone https://github.com/triton-lang/triton-ascend.git && cd triton-ascend
@@ -136,9 +146,11 @@ If you need to customize the LLVM build process, follow the steps below to compi
 
 Refer to the **'Installation' -> 'Method 3: Source Code Compilation'** section in the README.md of the [shmem project](https://gitcode.com/cann/shmem).
 
+<a id="container-image-installation"></a>
+
 ## Container Image Installation
 
-**Table 2** Selected Triton-Ascend Container Images
+**Table 2** Selected Triton Ascend Container Images
 
 | Chip | Image Tag | Pull Command |
 |----------|----------|-------------|
@@ -161,13 +173,6 @@ For more images,please refer to [OVERVIEW.md](https://github.com/triton-lang/tri
 docker run -u 0 -dit --shm-size=512g --name=triton-ascend_container \
 --security-opt seccomp=unconfined \
 --device=/dev/davinci0 \
---device=/dev/davinci1 \
---device=/dev/davinci2 \
---device=/dev/davinci3 \
---device=/dev/davinci4 \
---device=/dev/davinci5 \
---device=/dev/davinci6 \
---device=/dev/davinci7 \
 --device=/dev/davinci_manager \
 --device=/dev/devmm_svm \
 --device=/dev/hisi_hdc \
@@ -180,7 +185,7 @@ docker run -u 0 -dit --shm-size=512g --name=triton-ascend_container \
 quay.io/ascend/triton:3.6.0-cann9.2.0-torch_npu2.10.0.post7-910b-ubuntu24.04-py3.11 \
 /bin/bash
 
-# The image has installed the basic components(such as CANN, TorchNPU, and Triton-Ascend) required by the operators
+# The image has installed the basic components(such as CANN, TorchNPU, and Triton Ascend) required by the operators
 # and can directly run the sample.
 docker exec -u root -it triton-ascend_container /bin/bash
 ```
@@ -199,11 +204,11 @@ python3 -c "import triton.backends.ascend as ascend;print('triton-ascend version
 
 If the output is:
 
-```bash
+```output
 triton-ascend version: <version>
 ```
 
-The Triton-Ascend package is installed successfully. Continue by running the vector-add example in the tutorials to verify that the backend compiled successfully. Vector-add example: [01-vector-add.py](../../third_party/ascend/tutorials/01-vector-add.py).
+The Triton Ascend package is installed successfully. Continue by running the vector-add example in the tutorials to verify that the backend compiled successfully. Vector-add example: [01-vector-add.py](../../third_party/ascend/tutorials/01-vector-add.py).
 
 ```bash
 # Set CANN environment variables (using root user default install path `/usr/local/Ascend` as example)
@@ -216,10 +221,11 @@ python3 ./triton-ascend/third_party/ascend/tutorials/01-vector-add.py
 
 If you see similar output, the environment is configured correctly:
 
-```text
-tensor([0.8329, 1.0024, 1.3639,  ..., 1.0796, 1.0406, 1.5811], device='npu:0')
-tensor([0.8329, 1.0024, 1.3639,  ..., 1.0796, 1.0406, 1.5811], device='npu:0')
+```output
+output_torch: tensor([0.8329, 1.0024, 1.3639,  ..., 1.0796, 1.0406, 1.5811], device='npu:0')
+output_triton: tensor([0.8329, 1.0024, 1.3639,  ..., 1.0796, 1.0406, 1.5811], device='npu:0')
 The maximum difference between torch and triton is 0.0
+======Vector Add Test Passed!======
 ```
 
 ### Run Unit Tests (Optional)
@@ -261,13 +267,13 @@ python -m pytest -sv -n 8 third_party/ascend/unittest/pytest_ut
 
 **Solution**
 
-You can try installing torch manually first and then installing TorchNPU:
+You can try installing Torch manually first and then installing TorchNPU:
 
 ```bash
 pip install torch==2.7.1+cpu --index-url https://download.pytorch.org/whl/cpu
 ```
 
-**Question 2: When compiling and installing Triton-Ascend, if GCC < 9.4.0, the error "ld.lld: error: unable to find library -lstdc++fs" may be reported**
+**Question 2: When compiling and installing Triton Ascend, if GCC < 9.4.0, the error "ld.lld: error: unable to find library -lstdc++fs" may be reported**
 
 **Solution**
 
@@ -284,20 +290,20 @@ endif()
 
 **Root Cause Analysis**
 
-The triton-ascend directory is overwritten by triton, which damages the functionality of triton-ascend.
+The Triton Ascend directory is overwritten by Triton, which damages the functionality of Triton Ascend.
 
 **Solution**
 
-Uninstall the corrupted triton-ascend and reinstall it. Taking version 3.2.1 as an example, you can run the following commands to fix the issue:
+Uninstall the corrupted Triton Ascend and reinstall it. Taking version 3.2.1 as an example, you can run the following commands to fix the issue:
 
 ```bash
 pip uninstall triton-ascend triton
 pip install triton-ascend==3.2.1 --extra-index-url=https://mirrors.huaweicloud.com/ascend/repos/pypi
 ```
 
-**Question 4: Why does Triton-Ascend 3.2.1 add a dependency on triton?**
+**Question 4: Why does Triton Ascend 3.2.1 add a dependency on Triton?**
 
-Answer: Triton-Ascend is a secondary development based on Triton and shares the same name as the Triton installation directory. If users install Triton or third-party packages that depend on Triton after installing Triton-Ascend, the Triton directory will be overwritten, which damages the functionality of Triton-Ascend.
+Answer: Triton Ascend is a secondary development based on Triton and shares the same name as the Triton installation directory. If users install Triton or third-party packages that depend on Triton after installing Triton Ascend, the Triton directory will be overwritten, which damages the functionality of Triton Ascend.
 Therefore, by adding a dependency on Triton, the following reminder will be shown when Triton is overwritten:
 
 ```text
@@ -305,7 +311,7 @@ ERROR: pip's dependency resolver does not currently take into account all the pa
 triton-ascend 3.2.1 requires triton==3.5.0, but you have triton 3.5.1 which is incompatible.
 ```
 
-If you encounter this issue and want to restore the functionality of Triton-Ascend, you can do the following:
+If you encounter this issue and want to restore the functionality of Triton Ascend, you can do the following:
 
 ```bash
 pip uninstall triton-ascend triton
@@ -313,7 +319,7 @@ pip install triton-ascend==3.2.1 --extra-index-url=https://mirrors.huaweicloud.c
 
 ```
 
-**Question 5: Why are the Triton versions depended on by Triton-Ascend 3.2.1 inconsistent?**
+**Question 5: Why are the Triton versions depended on by Triton Ascend 3.2.1 inconsistent?**
 
 Answer: X86 and Arm use different versions of community Triton installation packages because the community has provided X86 installation packages since Triton 3.2, while Arm installation packages have been provided only since Triton 3.5.
 

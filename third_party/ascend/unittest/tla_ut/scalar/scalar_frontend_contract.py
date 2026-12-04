@@ -23,9 +23,15 @@ Own parameter validation, type promotion, literals, diagnostics, constant foldin
 scalar-only adapter IR, and JIT helper composition. A TLA-enabled native build is
 required; no NPU launch is performed.
 
+Frontend dtype checks are verified through ``compile_tla``, the production
+``tla.jit`` entry; those cases skip when the host has no Ascend toolkit.
+Structural IR assertions still stop at the ttadapter boundary because these
+contract kernels are not complete kernels.
+
 Per-interface files own test_ir/test_compile/test_run for their writeback kernels,
 including buffer/VF structure, target objects, and device accuracy.
 """
+import os
 import re
 import sys
 import warnings
@@ -34,13 +40,33 @@ from types import SimpleNamespace
 import pytest
 import triton as tr
 import triton.language as tl
+from triton.backends.compiler import GPUTarget
 from triton.language.extra import tla
 from triton.compiler.errors import CompilationError
 from triton.language.core import builtin
+from triton.language.extra.tla._backend import compile_tla
+from triton.language.extra.tla.jit import TLASTSource
 from triton.language.semantic import TritonSemantic
 from triton._C.libtriton import ir
 
-from utils.tla_test_utils import compile_offline, lower_offline, make_context, matrix
+from utils.tla_test_utils import Options, compile_offline, lower_offline, make_context, matrix
+
+
+def _requires_ascend_toolkit():
+    """Compilation through ``compile_tla`` needs a toolkit for its cache key."""
+    if not os.environ.get("ASCEND_HOME_PATH"):
+        pytest.skip("compile_tla requires an Ascend toolkit; source <toolkit>/set_env.sh")
+
+
+def _compile_tla(fn, signature, constants=None):
+    """Compile through the production ``tla.jit`` entry (``compile_tla``).
+
+    Building the backend options installs the same frontend dtype checks as an
+    on-device compile, so no test-only Ascend patch is needed.  Used by cases
+    that abort in the frontend (dtype rejection), which never reach npubin.
+    """
+    target = GPUTarget("npu", Options.arch, 32)
+    return compile_tla(TLASTSource(fn, signature, constants or {}), target=target)
 
 
 @tr.jit
@@ -49,6 +75,12 @@ def _select_expression(condition, x, y):
 
 
 def _lower(fn, signature, constants=None):
+    """Stop at the ttadapter boundary for scalar contract kernels.
+
+    These kernels exercise scalar frontend behaviour only (no AIV/AIC scope or
+    output buffer), so they cannot be lowered to npubin.  ``compile_tla`` is
+    used separately where the production compile path matters.
+    """
     module, ctx = compile_offline(fn, signature, constants or {})
     return lower_offline(module, ctx)
 
@@ -60,6 +92,66 @@ def _ops(module, name):
 
 
 SCALAR_TYPES = ("i1", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "fp16", "bf16", "fp32", "fp64")
+
+FLOAT8_TYPES = (tl.float8e5, tl.float8e5b16, tl.float8e4nv, tl.float8e4b8, tl.float8e4b15)
+
+
+@pytest.mark.parametrize("dtype", FLOAT8_TYPES)
+def test_scalar_interfaces_reject_float8(dtype):
+    value = tl.tensor(None, dtype)
+    buf = tla.buffer(None, tla.buffer_type((1, ), dtype))
+    int_value = tl.tensor(None, tl.int8)
+    int_buf = tla.buffer(None, tla.buffer_type((1, ), tl.int8))
+    semantic = SimpleNamespace(to_tensor=lambda x: x)
+    for operation, operands in (
+        (tla.load_scalar, (buf, )),
+        (tla.store_scalar, (buf, 1)),
+        (tla.store_scalar, (int_buf, value)),
+        (tla.select, (True, 1, value)),
+        (tla.abs, (value, )),
+        (tla.maximum, (value, 1)),
+        (tla.minimum, (1, value)),
+        (tla.cast, (value, tl.int8)),
+        (tla.cast, (int_value, dtype)),
+        (tla.cdiv, (1, value)),
+        (tla.clamp, (1.0, 0.0, value)),
+    ):
+        with pytest.raises(TypeError, match=rf"tla[.]{operation.__name__}.*float8"):
+            operation(*operands, _semantic=semantic)
+
+
+@tla.jit
+def _store_scalar_value(out, value):
+    tla.store_scalar(tla.view(out, (1, )), value)
+
+
+@pytest.mark.parametrize("source,destination,message", [
+    ("fp64", "fp32", "does not support fp64 narrowing"),
+    ("fp64", "fp16", "does not support fp64 narrowing"),
+    ("bf16", "fp32", "input does not support bfloat16"),
+    ("fp32", "bf16", "does not support bfloat16"),
+])
+def test_store_scalar_rejects_unsupported_conversion(source, destination, message):
+    with pytest.raises(CompilationError, match=f"tla.cast {message}"):
+        compile_offline(_store_scalar_value, {"out": "*" + destination, "value": source}, {})
+
+
+@tla.jit
+def _store_scalar_literal(out, VALUE: tl.constexpr):
+    tla.store_scalar(tla.view(out, (1, )), VALUE)
+
+
+@pytest.mark.parametrize("value", [1e100, 1e-100])
+def test_store_scalar_rejects_fp64_literal_narrowing(value):
+    with pytest.raises(CompilationError, match="tla.cast does not support fp64 narrowing"):
+        compile_offline(_store_scalar_literal, {"out": "*fp32"}, {"VALUE": value})
+
+
+@pytest.mark.parametrize("source,destination,conversion", [("bf16", "bf16", False), ("fp32", "fp16", True)])
+def test_store_scalar_supported_conversion(source, destination, conversion):
+    module = _lower(_store_scalar_value, {"out": "*" + destination, "value": source})
+    assert len(_ops(module, "memref.store")) == 1
+    assert len(_ops(module, "arith.truncf")) == int(conversion)
 
 
 def _scalar_frontend(operation, operands, **kwargs):
@@ -120,10 +212,9 @@ def test_abs_literals_match_triton(value):
     assert _scalar_frontend(tla.abs, (value, )) == _scalar_frontend(tl.abs, (value, ))
 
 
-@pytest.mark.parametrize("dtype", [tl.float8e5, tl.float8e4nv, tl.float8e4b15, tl.float64])
 @pytest.mark.parametrize("wrapped", [False, True])
-def test_abs_rejects_unsupported_floats(dtype, wrapped):
-    value = tl.tensor(None, dtype)
+def test_abs_rejects_fp64(wrapped):
+    value = tl.tensor(None, tl.float64)
     with pytest.raises(TypeError, match="tla.abs does not support dtype"):
         tla.abs(tl.constexpr(value) if wrapped else value, _semantic=object())
 
@@ -135,10 +226,14 @@ def _abs_expression(x):
 
 @pytest.mark.parametrize("dtype", SCALAR_TYPES)
 def test_abs_scalar_ir(dtype):
-    if dtype in ("bf16", "fp64"):
-        message = "does not support bfloat16" if dtype == "bf16" else "does not support dtype fp64"
-        with pytest.raises(CompilationError, match=message):
+    if dtype == "bf16":
+        with pytest.raises(CompilationError, match="does not support bfloat16"):
             _lower(_abs_expression, {"x": dtype})
+        return
+    if dtype == "fp64":
+        _requires_ascend_toolkit()
+        with pytest.raises(CompilationError, match="operator 'abs' does not support dtype 'float64'"):
+            _compile_tla(_abs_expression, {"x": dtype})
         return
     module = _lower(_abs_expression, {"x": dtype})
     if dtype.startswith("u") or dtype == "i1":
@@ -194,8 +289,8 @@ def test_abs_composes_in_jit_helper():
 
 
 @pytest.mark.parametrize("condition", SCALAR_TYPES)
-@pytest.mark.parametrize("left", SCALAR_TYPES + ("fp8e5", ))
-@pytest.mark.parametrize("right", SCALAR_TYPES + ("fp8e5", ))
+@pytest.mark.parametrize("left", SCALAR_TYPES)
+@pytest.mark.parametrize("right", SCALAR_TYPES)
 def test_select_matches_triton_frontend(condition, left, right):
     operands = tuple(tl.str_to_ty(dtype, None) for dtype in (condition, left, right))
     if "bf16" in (condition, left, right):
@@ -233,8 +328,8 @@ def test_select_literals_match_triton(condition, operands):
 
 @pytest.mark.parametrize("is_max", [True, False], ids=["maximum", "minimum"])
 @pytest.mark.parametrize("propagate_nan", [tl.PropagateNan.NONE, tl.PropagateNan.ALL])
-@pytest.mark.parametrize("left", SCALAR_TYPES + ("fp8e5", ))
-@pytest.mark.parametrize("right", SCALAR_TYPES + ("fp8e5", ))
+@pytest.mark.parametrize("left", SCALAR_TYPES)
+@pytest.mark.parametrize("right", SCALAR_TYPES)
 def test_minmax_matches_triton_frontend(left, right, propagate_nan, is_max):
     operands = (tl.str_to_ty(left, None), tl.str_to_ty(right, None))
     operation = tla.maximum if is_max else tla.minimum
@@ -298,6 +393,11 @@ def test_minmax_rejects_16bit_float_inputs(is_max, position, name, dtype, dtype_
 
 @pytest.mark.parametrize("dtype", SCALAR_TYPES)
 def test_select_ir(dtype):
+    if dtype == "fp64":
+        _requires_ascend_toolkit()
+        with pytest.raises(CompilationError, match="operator 'device_print' does not support dtype 'float64'"):
+            _compile_tla(_select_expression, {"condition": "i1", "x": dtype, "y": dtype})
+        return
     if dtype == "bf16":
         with pytest.raises(Exception, match="does not support bfloat16"):
             _lower(_select_expression, {"condition": "i1", "x": dtype, "y": dtype})
@@ -433,6 +533,12 @@ def _extremum_opcode(dtype, is_max):
 @pytest.mark.parametrize("is_max", [True, False], ids=["maximum", "minimum"])
 @pytest.mark.parametrize("dtype", SCALAR_TYPES)
 def test_minmax_ir(dtype, is_max):
+    if dtype == "fp64":
+        operator = "maximum" if is_max else "minimum"
+        _requires_ascend_toolkit()
+        with pytest.raises(CompilationError, match=f"operator '{operator}' does not support dtype 'float64'"):
+            _compile_tla(_minmax_expression, {"x": dtype, "y": dtype}, {"IS_MAX": is_max})
+        return
     if dtype in ("fp16", "bf16"):
         name = "float16" if dtype == "fp16" else "bfloat16"
         with pytest.raises(Exception, match=f"does not support {name}"):
@@ -461,6 +567,12 @@ def test_minmax_ir(dtype, is_max):
     ("fp64", "u64", "fp64"),
 ])
 def test_minmax_type_matching(left, right, result, is_max):
+    if "fp64" in (left, right):
+        operator = "maximum" if is_max else "minimum"
+        _requires_ascend_toolkit()
+        with pytest.raises(CompilationError, match=f"operator '{operator}' does not support dtype 'float64'"):
+            _compile_tla(_minmax_expression, {"x": left, "y": right}, {"IS_MAX": is_max})
+        return
     if "fp16" in (left, right):
         with pytest.raises(Exception, match="does not support float16"):
             _lower(_minmax_expression, {"x": left, "y": right}, {"IS_MAX": is_max})
@@ -616,6 +728,11 @@ def test_scalar_cast_rejects_fp64_narrowing_literals(value, destination):
 @pytest.mark.parametrize("source", SCALAR_TYPES)
 @pytest.mark.parametrize("destination", SCALAR_TYPES)
 def test_scalar_cast_numeric_ir(source, destination):
+    if destination == "fp64":
+        _requires_ascend_toolkit()
+        with pytest.raises(CompilationError, match="operator 'cast' does not support dtype 'float64'"):
+            _compile_tla(_cast_expression, {"x": source}, {"DTYPE": tl.float64, "BITCAST": False, "ROUND": None})
+        return
     if "bf16" in (source, destination):
         with pytest.raises(Exception, match="does not support bfloat16"):
             _lower(_cast_expression, {"x": source},
@@ -635,8 +752,7 @@ def test_scalar_cast_numeric_ir(source, destination):
     assert not _ops(module, "memref.alloc")
 
 
-@pytest.mark.parametrize("destination",
-                         [tl.float16, tl.float32, tl.float8e5, tl.float8e4nv, tl.float8e4b8, tl.float8e5b16])
+@pytest.mark.parametrize("destination", [tl.float16, tl.float32])
 @pytest.mark.parametrize("rounding", [None, "rtne", "rtz"])
 def test_scalar_fp64_narrowing_rejected(destination, rounding):
     outcome, _ = _scalar_frontend(tla.cast, (tl.float64, ), dtype=destination, fp_downcast_rounding=rounding)
@@ -673,6 +789,11 @@ def test_scalar_fp64_narrowing_in_jit_helper_rejected():
     ("u64", "fp64"),
 ])
 def test_scalar_cast_bitcast_ir(source, destination):
+    if destination == "fp64":
+        _requires_ascend_toolkit()
+        with pytest.raises(CompilationError, match="operator 'cast' does not support dtype 'float64'"):
+            _compile_tla(_cast_expression, {"x": source}, {"DTYPE": tl.float64, "BITCAST": True, "ROUND": None})
+        return
     module = _lower(_cast_expression, {"x": source},
                     {"DTYPE": tl.str_to_ty(destination, None), "BITCAST": True, "ROUND": None})
     op, = _ops(module, "arith.bitcast")
@@ -943,13 +1064,13 @@ def _clamp_expression(x, lo, hi, PROPAGATE_NAN: tl.constexpr):
 def test_clamp_scalar_lowering(propagate_nan):
     module = _lower(_clamp_expression, {"x": "fp32", "lo": "fp32", "hi": "fp32"}, {"PROPAGATE_NAN": propagate_nan})
     suffix = "numf" if propagate_nan == tl.PropagateNan.NONE else "imumf"
-    minimum, = _ops(module, "arith.min" + suffix)
     maximum, = _ops(module, "arith.max" + suffix)
-    assert maximum.get_operand(1).id() == minimum.get_result(0).id()
-    assert str(maximum.get_result(0).get_type()) == "f32"
+    minimum, = _ops(module, "arith.min" + suffix)
+    assert minimum.get_operand(0).id() == maximum.get_result(0).id()
+    assert str(minimum.get_result(0).get_type()) == "f32"
     debug, = _ops(module, "hivm.hir.debug")
     assert str(debug.get_operand(0).get_type()) == "f32"
-    assert debug.get_operand(0).id() == maximum.get_result(0).id()
+    assert debug.get_operand(0).id() == minimum.get_result(0).id()
     assert not _ops(module, "arith.cmpf") and not _ops(module, "arith.select")
     text = str(module)
     assert "tt." not in text and "tensor<" not in text and "memref.alloc" not in text
@@ -1073,7 +1194,7 @@ def test_max_value_reject_string_dtype(dtype, wrapped):
         tla.max_value(dtype, _semantic=SimpleNamespace())
 
 
-@pytest.mark.parametrize("dtype", [tl.void, tl.float8e5, tl.float8e4nv])
+@pytest.mark.parametrize("dtype", (tl.void, ) + FLOAT8_TYPES)
 def test_max_value_reject_unsupported_dtype(dtype):
     with pytest.raises(ValueError, match="tla.max_value does not support dtype"):
         tla.max_value(dtype, _semantic=SimpleNamespace())

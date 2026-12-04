@@ -147,14 +147,15 @@ index c774e5f41d85c09a929e0fca56f7fc1f2312c0be..2dba446281781b29325fb6e2cd6b1d4f
    // Device type that generated the trace
    Device device;
 diff --git a/third_party/proton/common/include/TraceDataIO/TraceWriter.h b/third_party/proton/common/include/TraceDataIO/TraceWriter.h
-index 9558661f8a62fd41853fafcd5a91e63bbfd3a2b5..a00827b5a854235297f126ea8f1d0ae01ec2fb85 100644
+index 9558661f8a62fd41853fafcd5a91e63bbfd3a2b5..42c3f9d8d0235fe2d292b05daed7d2ce2b5bc073 100644
 --- a/third_party/proton/common/include/TraceDataIO/TraceWriter.h
 +++ b/third_party/proton/common/include/TraceDataIO/TraceWriter.h
-@@ -16,6 +16,8 @@ struct KernelMetadata {
+@@ -16,6 +16,9 @@ struct KernelMetadata {
    std::map<int, std::string> scopeName;
    std::string kernelName;
    std::vector<std::string> callStack;
 +  double cycleCounterFreqMhz = 1000.0;
++  std::map<int, double> channelFreqMhz;
 +  bool channelTrace = false;
  };
  
@@ -199,7 +200,7 @@ index 819db452449f47d12fe62255d223d31ee2d5c081..1f44a4acd9451a67cb7b12b9128201c6
  
    throw e;
 diff --git a/third_party/proton/common/lib/TraceDataIO/TraceWriter.cpp b/third_party/proton/common/lib/TraceDataIO/TraceWriter.cpp
-index 320a4f193a0f857cb86479cacd1ce67cec1cb1a2..99c62f93696235499f4c0c903a4558cd6f1a1985 100644
+index 320a4f193a0f857cb86479cacd1ce67cec1cb1a2..935e1eb86107ea6d6286ae4fd44595b05e1a195c 100644
 --- a/third_party/proton/common/lib/TraceDataIO/TraceWriter.cpp
 +++ b/third_party/proton/common/lib/TraceDataIO/TraceWriter.cpp
 @@ -1,5 +1,6 @@
@@ -213,14 +214,14 @@ index 320a4f193a0f857cb86479cacd1ce67cec1cb1a2..99c62f93696235499f4c0c903a4558cd
                                            const uint64_t minInitTime) {
    auto result = kernelTrace.first;
    auto metadata = kernelTrace.second;
-+  if (!std::isfinite(metadata->cycleCounterFreqMhz) ||
-+      metadata->cycleCounterFreqMhz <= 0)
++  if (!metadata->channelTrace && (!std::isfinite(metadata->cycleCounterFreqMhz) ||
++                                  metadata->cycleCounterFreqMhz <= 0))
 +    throw std::invalid_argument(
 +        "Cycle counter frequency must be positive and finite");
  
    json callStack = json::array();
    for (auto const &frame : metadata->callStack) {
-@@ -204,14 +209,20 @@ void StreamChromeTraceWriter::writeKernel(json &object,
+@@ -204,14 +209,21 @@ void StreamChromeTraceWriter::writeKernel(json &object,
                  " CTA" + std::to_string(ctaId);
            tid = "warp " + std::to_string(warpId) + " (line " +
                  std::to_string(lineId) + ")";
@@ -239,11 +240,28 @@ index 320a4f193a0f857cb86479cacd1ce67cec1cb1a2..99c62f93696235499f4c0c903a4558cd
 -          // Unit: MHz, we assume freq is 1000MHz (1GHz)
 -          double freq = 1000.0;
 +          // Unit: MHz; backends override the 1GHz default via KernelMetadata.
-+          double freq = metadata->cycleCounterFreqMhz;
++          double freq = metadata->channelTrace ? metadata->channelFreqMhz.at(ctaId)
++                                               : metadata->cycleCounterFreqMhz;
  
            // Global time is in `ns` unit. With 1GHz assumption, we
            // could subtract with blockToMInCycle: (ns - ns) / 1GHz - cycle
-@@ -236,6 +247,17 @@ void StreamChromeTraceWriter::writeKernel(json &object,
+@@ -229,13 +241,32 @@ void StreamChromeTraceWriter::writeKernel(json &object,
+           element["ph"] = "X";
+           element["pid"] = pid;
+           element["tid"] = tid;
+-          element["ts"] = static_cast<double>(ts) / freq;
+-          element["dur"] = static_cast<double>(dur) / freq;
++          if (freq > 0) {
++            element["ts"] = static_cast<double>(ts) / freq;
++            element["dur"] = static_cast<double>(dur) / freq;
++          } else {
++            // Uncalibrated channel: expose the cycle pair without inventing a duration.
++            element["ph"] = "i";
++            element["s"] = "t";
++            element["ts"] = 0;
++          }
+           json args;
+           args["Finalization Time (ns)"] = bt->postFinalTime - bt->preFinalTime;
            args["Frequency (MHz)"] = freq;
            element["args"] = args;
            element["args"]["call_stack"] = callStack;
@@ -252,7 +270,8 @@ index 320a4f193a0f857cb86479cacd1ce67cec1cb1a2..99c62f93696235499f4c0c903a4558cd
 +            element["args"]["all_logical_blocks"] = false;
 +            element["args"]["channel_id_is_core_id"] = false;
 +            element["args"]["clock_domain"] =
-+                "channel-relative; not host synchronized";
++                freq > 0 ? "channel-relative; not host synchronized"
++                         : "uncalibrated; raw cycles only";
 +            element["args"]["start_cycle"] = event.first->cycle;
 +            element["args"]["end_cycle"] = event.second->cycle;
 +            element["args"]["channel_id"] = ctaId;
@@ -631,10 +650,20 @@ index ba3d67f44e4a21d9d9d1f39f48ae7b78bf143f6c..2d7ade79ad294ea280cb3bf27c2bea6b
  
  /*static*/ thread_local std::map<OpInterface *, bool> OpInterface::opInProgress;
 diff --git a/third_party/proton/csrc/lib/Data/TraceData.cpp b/third_party/proton/csrc/lib/Data/TraceData.cpp
-index 38728127faa7b73f058a8f683833ce3054651031..662323a1b714b42cf8cb4ad91349f151b27107e9 100644
+index 38728127faa7b73f058a8f683833ce3054651031..63b3061ccd325595310590b4c682b2690a75392e 100644
 --- a/third_party/proton/csrc/lib/Data/TraceData.cpp
 +++ b/third_party/proton/csrc/lib/Data/TraceData.cpp
-@@ -404,6 +404,9 @@ convertToTimelineTrace(TraceData::Trace *trace,
+@@ -326,6 +326,9 @@ convertToTimelineTrace(TraceData::Trace *trace,
+ 
+       const auto &blockEvent = sortedEvents[eventIndex];
+       uint32_t currentBlockId = getBlockId(blockEvent);
++      if (blockEvent.cycleMetric->isChannelTrace())
++        metadata->channelFreqMhz[currentBlockId] =
++            blockEvent.cycleMetric->getCycleCounterFreqMhz();
+       uint32_t currentProcId =
+           getInt64Value(blockEvent.cycleMetric, CycleMetric::ProcessorId);
+ 
+@@ -404,6 +407,9 @@ convertToTimelineTrace(TraceData::Trace *trace,
          getStringValue(kernelEvent.cycleMetric, CycleMetric::KernelName);
      metadata->scopeName = scopeIdToName;
      metadata->callStack = std::move(callStack);
@@ -996,7 +1025,7 @@ index 0000000000000000000000000000000000000000..70f1dc719d0253d28d5fb055d75412ba
 +
 +} // namespace proton
 diff --git a/third_party/proton/csrc/lib/Profiler/Instrumentation/InstrumentationProfiler.cpp b/third_party/proton/csrc/lib/Profiler/Instrumentation/InstrumentationProfiler.cpp
-index aa0868fe8fc3a119c528cbcba5d7e9a37ccd36aa..ff47b9472a40b17b37ec6ea48fd43ffa358e2d3f 100644
+index aa0868fe8fc3a119c528cbcba5d7e9a37ccd36aa..f67010e3ec9dce96e435ffe840609133bbca4d35 100644
 --- a/third_party/proton/csrc/lib/Profiler/Instrumentation/InstrumentationProfiler.cpp
 +++ b/third_party/proton/csrc/lib/Profiler/Instrumentation/InstrumentationProfiler.cpp
 @@ -1,9 +1,16 @@
@@ -1035,7 +1064,7 @@ index aa0868fe8fc3a119c528cbcba5d7e9a37ccd36aa..ff47b9472a40b17b37ec6ea48fd43ffa
 +        "Instrumentation events require an active NPU instrumentation session");
 +  auto &contexts = functionScopeIdContexts.at(functionId);
 +  for (const auto &r : records) {
-+    if (r[0] < 11 || r[0] > 28 || r[1] > 10 || r[4] < r[3] || r[5] == 0 ||
++    if (r[0] < 11 || r[0] > 28 || r[1] > 10 || r[4] < r[3] ||
 +        !contexts.count(r[2]))
 +      throw std::runtime_error("Invalid instrumentation scope event");
 +  }
@@ -1742,13 +1771,16 @@ index a672722a1279f68cf80d5fde3d0b654100611d7a..c59e4d63797650f49f014f34f1c7921c
      # active hooks
      active_hooks: list[Hook] = []
 diff --git a/third_party/proton/proton/hooks/instrumentation.py b/third_party/proton/proton/hooks/instrumentation.py
-index aac27ad1887339d44c3d16e47ce48c456b474d4c..2ce6e898fad4ebfce96864c73cc582c3bc21e452 100644
+index aac27ad1887339d44c3d16e47ce48c456b474d4c..87d486c12e19a1e6541df3f0235b0f5a5e3b7b88 100644
 --- a/third_party/proton/proton/hooks/instrumentation.py
 +++ b/third_party/proton/proton/hooks/instrumentation.py
-@@ -42,6 +42,30 @@ class CudaAllocator:
+@@ -42,6 +42,33 @@ class CudaAllocator:
          return buffer
  
  
++_PERF_MONITOR_COLLECTIONS = ("perf_monitor", "a5_perf_monitor", "mspti")
++
++
 +class NpuAllocator:
 +    """Profile scratch allocator for Ascend NPU; torch_npu is imported lazily."""
 +
@@ -1776,7 +1808,7 @@ index aac27ad1887339d44c3d16e47ce48c456b474d4c..2ce6e898fad4ebfce96864c73cc582c3
  class Instrumentation:
  
      def __init__(self, ir_map: Dict[str, Any]):
-@@ -61,6 +85,20 @@ class Instrumentation:
+@@ -61,6 +88,20 @@ class Instrumentation:
          triton_proton.load_dialects(ctx)
  
  
@@ -1797,7 +1829,7 @@ index aac27ad1887339d44c3d16e47ce48c456b474d4c..2ce6e898fad4ebfce96864c73cc582c3
  def _interpret_mode(mode_obj: Union[str, mode.InstrumentationMode]) -> mode.InstrumentationMode:
      if isinstance(mode_obj, mode.InstrumentationMode):
          return mode_obj
-@@ -121,6 +159,8 @@ def _get_backend_name() -> str:
+@@ -121,6 +162,8 @@ def _get_backend_name() -> str:
          return "nvidia"
      elif backend == "hip":
          return "amd"
@@ -1806,7 +1838,7 @@ index aac27ad1887339d44c3d16e47ce48c456b474d4c..2ce6e898fad4ebfce96864c73cc582c3
      else:
          raise RuntimeError(f"Unsupported backend: {backend}")
  
-@@ -139,9 +179,15 @@ class InstrumentationHook(Hook):
+@@ -139,9 +182,14 @@ class InstrumentationHook(Hook):
          # Mapping of function objects to their scope ID pairs
          self.mode: mode.InstrumentationMode = _interpret_mode(mode_obj)
  
@@ -1816,14 +1848,13 @@ index aac27ad1887339d44c3d16e47ce48c456b474d4c..2ce6e898fad4ebfce96864c73cc582c3
 +        self.allocator = NpuAllocator(self) if _get_backend_name() == "ascend" else CudaAllocator(self)
          self.buffer = None
          self.metadata_path: Dict[Any, Optional[str]] = {}
-+        self._perf_monitor_functions = set()
 +        self._perf_monitor = None
 +        self._warmup_remaining = {}
 +        self._skipping_warmup = False
  
      def activate(self):
          if InstrumentationHook.active_count > 0:
-@@ -152,8 +198,14 @@ class InstrumentationHook(Hook):
+@@ -152,8 +200,14 @@ class InstrumentationHook(Hook):
          flags.instrumentation_on = True
  
          device = triton.runtime.driver.active.get_current_device()
@@ -1839,7 +1870,7 @@ index aac27ad1887339d44c3d16e47ce48c456b474d4c..2ce6e898fad4ebfce96864c73cc582c3
  
          def to_llvmir_passes(pm):
              is_long_clk = False if mode.Optimize.CLOCK32 in self.mode.optimizations else True
-@@ -181,12 +233,27 @@ class InstrumentationHook(Hook):
+@@ -181,12 +235,27 @@ class InstrumentationHook(Hook):
                  arch = triton.runtime.driver.active.utils.get_device_properties(device)["arch"].split(":")[0]
                  triton_proton.add_convert_proton_amd_gpu_to_llvm(pm, arch)
  
@@ -1873,7 +1904,7 @@ index aac27ad1887339d44c3d16e47ce48c456b474d4c..2ce6e898fad4ebfce96864c73cc582c3
  
          # Set up the profiling allocator
          set_profile_allocator(self.allocator)
-@@ -198,6 +265,9 @@ class InstrumentationHook(Hook):
+@@ -198,6 +267,9 @@ class InstrumentationHook(Hook):
          if InstrumentationHook.active_count == 0:
              return
  
@@ -1883,7 +1914,7 @@ index aac27ad1887339d44c3d16e47ce48c456b474d4c..2ce6e898fad4ebfce96864c73cc582c3
          InstrumentationHook.active_count -= 1
  
          backend_name = _get_backend_name()
-@@ -225,18 +295,55 @@ class InstrumentationHook(Hook):
+@@ -225,18 +297,46 @@ class InstrumentationHook(Hook):
              return
  
          # Find the IR path in metadata
@@ -1899,7 +1930,9 @@ index aac27ad1887339d44c3d16e47ce48c456b474d4c..2ce6e898fad4ebfce96864c73cc582c3
 +            import json
 +            with open(metadata_path) as file:
 +                compiled_metadata = json.load(file)
-+            if compiled_metadata.get("proton_collection") in ("perf_monitor", "a5_perf_monitor", "mspti"):
++            if compiled_metadata.get("proton_collection") == "none":
++                return
++            if compiled_metadata.get("proton_collection") in _PERF_MONITOR_COLLECTIONS:
 +                entries = compiled_metadata.get("proton_metadata", [])
 +                if len(entries) != 1 or entries[0]["proton"]["format_version"] != 2:
 +                    raise RuntimeError(
@@ -1908,17 +1941,6 @@ index aac27ad1887339d44c3d16e47ce48c456b474d4c..2ce6e898fad4ebfce96864c73cc582c3
 +                names = [(s["start_region_id"] & 0x3ff, s["name"]) for s in scopes]
 +                parents = [(s["start_region_id"] & 0x3ff, s["parent_id"]) for s in scopes if s["parent_id"] >= 0]
 +                libproton.init_function_metadata(function, name, names, parents, metadata_path)
-+                self._perf_monitor_functions.add(function)
-+                import os
-+                import warnings
-+                warmup = int(os.environ.get("PROTON_INSTRUMENTATION_WARMUP_LAUNCHES", "0"))
-+                if not 0 <= warmup <= 100:
-+                    raise ValueError("PROTON_INSTRUMENTATION_WARMUP_LAUNCHES must be between 0 and 100")
-+                self._warmup_remaining[function] = warmup
-+                if warmup:
-+                    warnings.warn(
-+                        f"Hardware instrumentation: the first {warmup} launch(es) of {name} are explicit warmup and not collected"
-+                    )
 +                return
 +
          if ir_path:
@@ -1941,11 +1963,26 @@ index aac27ad1887339d44c3d16e47ce48c456b474d4c..2ce6e898fad4ebfce96864c73cc582c3
              triton_proton.load_dialects(context)
              module = triton_ir.parse_mlir_module(ir_path, context)
              module.context = context
-@@ -252,6 +359,16 @@ class InstrumentationHook(Hook):
+@@ -252,6 +352,31 @@ class InstrumentationHook(Hook):
  
      def enter(self, metadata: LazyDict) -> None:
          func = metadata.data.get("function")
-+        if func in self._perf_monitor_functions:
++        collection = getattr(metadata, "_proton_collection", None)
++        if collection == "none":
++            return
++        if collection in _PERF_MONITOR_COLLECTIONS:
++            if func not in self._warmup_remaining:
++                import os
++                import warnings
++                warmup = int(os.environ.get("PROTON_INSTRUMENTATION_WARMUP_LAUNCHES", "0"))
++                if not 0 <= warmup <= 100:
++                    raise ValueError("PROTON_INSTRUMENTATION_WARMUP_LAUNCHES must be between 0 and 100")
++                self._warmup_remaining[func] = warmup
++                if warmup:
++                    name = metadata.data["name"]
++                    warnings.warn(
++                        f"Hardware instrumentation: the first {warmup} launch(es) of {name} are explicit warmup and not collected"
++                    )
 +            if self._perf_monitor is None:
 +                from ..ascend_perf_monitor import PerfMonitorCollector
 +                self._perf_monitor = PerfMonitorCollector()
@@ -1958,11 +1995,14 @@ index aac27ad1887339d44c3d16e47ce48c456b474d4c..2ce6e898fad4ebfce96864c73cc582c3
          stream = metadata.data.get("stream")
          alloc_size = 0 if self.buffer is None else self.buffer.element_size() * self.buffer.numel()
          libproton.enter_instrumented_op(stream, func, self._data_ptr(), alloc_size)
-@@ -260,6 +377,15 @@ class InstrumentationHook(Hook):
+@@ -260,6 +385,18 @@ class InstrumentationHook(Hook):
  
      def exit(self, metadata: LazyDict) -> None:
          func = metadata.data.get("function")
-+        if func in self._perf_monitor_functions:
++        collection = getattr(metadata, "_proton_collection", None)
++        if collection == "none":
++            return
++        if collection in _PERF_MONITOR_COLLECTIONS:
 +            if self._skipping_warmup:
 +                import torch
 +                torch.npu.synchronize()
@@ -1974,7 +2014,7 @@ index aac27ad1887339d44c3d16e47ce48c456b474d4c..2ce6e898fad4ebfce96864c73cc582c3
          stream = metadata.data.get("stream")
          alloc_size = 0 if self.buffer is None else self.buffer.element_size() * self.buffer.numel()
          libproton.exit_instrumented_op(stream, func, self._data_ptr(), alloc_size)
-@@ -279,6 +405,9 @@ class InstrumentationHook(Hook):
+@@ -279,6 +416,9 @@ class InstrumentationHook(Hook):
                      return 1
                  elif target["backend"] == "hip":
                      return 2
@@ -1986,10 +2026,10 @@ index aac27ad1887339d44c3d16e47ce48c456b474d4c..2ce6e898fad4ebfce96864c73cc582c3
              alloc_size = 0 if self.buffer is None else self.buffer.element_size() * self.buffer.numel()
 diff --git a/third_party/proton/proton/ascend_perf_monitor.py b/third_party/proton/proton/ascend_perf_monitor.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..3ecab1c937369697b548fff7ae73ba2b083f9605
+index 0000000000000000000000000000000000000000..613b235fe7bbaee32ee38784057c9ef9b535e980
 --- /dev/null
 +++ b/third_party/proton/proton/ascend_perf_monitor.py
-@@ -0,0 +1,237 @@
+@@ -0,0 +1,240 @@
 +"""Serialized Hardware sampling. The device ABI is supplied by CANN and the driver."""
 +import ctypes as C
 +import json
@@ -2071,7 +2111,8 @@ index 0000000000000000000000000000000000000000..3ecab1c937369697b548fff7ae73ba2b
 +        u, p = C.c_uint32, C.c_void_p
 +        self.physical = _bind(C.CDLL("libruntime.so"), "rtGetDevicePhyIdByIndex", u, C.POINTER(u))
 +        self.command = _bind(C.CDLL("libprofapi.so"), "profSetProfCommand", p, u)
-+        self.info = _bind(hal, "halGetDeviceInfo", u, C.c_int, C.c_int, C.POINTER(C.c_int64))
++        self.info = (_bind(hal, "halGetDeviceInfo", u, C.c_int, C.c_int, C.POINTER(C.c_int64))
++                     if hasattr(hal, "halGetDeviceInfo") else None)
 +        self.start = _bind(hal, "prof_drv_start", u, u, C.POINTER(_Start))
 +        self.read = _bind(hal, "prof_channel_read", u, u, p, u)
 +        self.flush = _bind(hal, "halProfDataFlush", u, u, C.POINTER(u))
@@ -2087,9 +2128,11 @@ index 0000000000000000000000000000000000000000..3ecab1c937369697b548fff7ae73ba2b
 +        values = []
 +        for module in (4, 7):  # AICORE / VECTOR_CORE, DRV_INFO_TYPE_FREQUE, in MHz.
 +            value = C.c_int64()
-+            _check(self.info(device, module, 4, C.byref(value)), "clock lookup")
-+            if not 0 < value.value <= 0xffffffff:
-+                raise RuntimeError(f"Invalid device clock: {value.value}")
++            rc = self.info(device, module, 4, C.byref(value)) if self.info else None
++            if rc != 0 or not 0 < value.value <= 0xffffffff:
++                warnings.warn(f"Device {device} module {module}: clock unavailable (rc={rc}, MHz={value.value}); "
++                              "reporting cycles without wall time", RuntimeWarning, stacklevel=2)
++                value.value = 0
 +            values.append(value.value)
 +        return values
 +

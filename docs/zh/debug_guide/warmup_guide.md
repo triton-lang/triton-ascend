@@ -110,6 +110,6 @@ kernels = [h.result() if hasattr(h, "result") else h for h in handles]
 
 ## 注意事项
 
-- warmup不会读写输入输出，也不会发现越界、数值错误、UB溢出等运行时问题；
+- warmup不会读写输入输出，也不会发现越界、数值错误等运行期问题；但UB overflow是编译期错误，warmup会执行完整编译，因此可以在warmup阶段提前发现；
 - warmup的收益依赖缓存命中：真实launch应与warmup使用相同的Triton缓存目录（`TRITON_CACHE_DIR`）和编译选项；
 - 可以开启 `TRITON_DEBUG=1` 确认是否命中：真实launch命中缓存后，不会再出现该kernel的编译日志。

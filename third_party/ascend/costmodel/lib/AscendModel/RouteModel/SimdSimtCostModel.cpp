@@ -4390,11 +4390,9 @@ completeCandidateCosts(const SimdSimtCostReport &report,
   return scores;
 }
 
-static void
-populateSelectedRouteElapsedPrediction(SimdSimtCostReport &report,
-                                       const CandidateProfile &profile,
-                                       int64_t kernelArgumentCount,
-                                       int64_t numWarps) {
+static void populateSelectedRouteElapsedPrediction(
+    SimdSimtCostReport &report, const CandidateProfile &profile,
+    int64_t kernelArgumentCount, int64_t numWarps) {
   auto &prediction = report.selectedRouteElapsed;
   const StageRoutePlan *plan = nullptr;
   double baseScore = 0.0;

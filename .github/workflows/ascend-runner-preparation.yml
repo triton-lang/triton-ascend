@@ -115,20 +115,6 @@ jobs:
                 "cann_version": "9.2.1",
                 "os": "ubuntu22.04",
                 "python_version": "3.11"
-              },
-              {
-                "runs_on": ["linux-aarch64-a3-800i-triton-karc-fed-8"],
-                "chip_type": "a3",
-                "cann_version": "9.2.2",
-                "os": "ubuntu22.04",
-                "python_version": "3.11"
-              },
-              {
-                "runs_on": ["linux-aarch64-a3-800i-triton-karc-fed-16"],
-                "chip_type": "a3",
-                "cann_version": "9.2.2",
-                "os": "ubuntu22.04",
-                "python_version": "3.11"
               }
             ]' >> $GITHUB_OUTPUT
             echo 'MATRIX_EOF' >> $GITHUB_OUTPUT

@@ -124,11 +124,10 @@ def _available_vector_cores(fn, device):
     saved = cache.get("block_auto_vector_cores")
     if saved is None:
         from triton.runtime import driver
-        limit = os.getenv("NPU_DEVICE_LIMIT")
         properties = driver.active.utils.get_device_properties(device)
-        saved = (limit, properties["num_vectorcore"])
+        saved = properties["num_vectorcore"]
         cache["block_auto_vector_cores"] = saved
-    return saved[1]
+    return saved
 
 
 def _prepare_launch(fn, args, kwargs, grid, warmup, device, backend, binding=None):
@@ -179,6 +178,14 @@ def _prepare_launch(fn, args, kwargs, grid, warmup, device, backend, binding=Non
     # Treat grids within one vector-core wave as already tuned, for VV and CV.
     # Decide before inspecting layouts or compiling anything to discover mode.
     if math.prod(extents) <= _available_vector_cores(fn, device):
+        return baseline()
+    from triton.runtime.jit import compute_cache_key
+    kernels, key_cache = fn.device_caches[device][:2]
+    baseline_key = compute_cache_key(key_cache, specialization, _baseline_options(raw_options))
+    # A plain eager specialization also serves later grids. Do not trigger
+    # optional auto compilation merely because a warmed grid grows; existing
+    # automatic bundles retain their selection and grid-dependent CV policy.
+    if kernels.get(baseline_key) is not None and kernels.get(baseline_key + ":block_auto") is None:
         return baseline()
     arguments = {
         name: _argument(value)
@@ -340,7 +347,7 @@ class _BatchLaunchHandler:
             blocks = math.prod(grid)
             saved = fn.device_caches[device][1].get("block_auto_vector_cores")
             # Lists and callers without a bound runner retain the snapshot path.
-            if blocks == 1 or (saved is not None and blocks <= saved[1]):
+            if blocks == 1 or (saved is not None and blocks <= saved):
                 from .reuse.config import enabled
 
                 if not enabled():

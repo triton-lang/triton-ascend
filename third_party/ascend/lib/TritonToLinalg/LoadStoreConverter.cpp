@@ -452,9 +452,9 @@ static int64_t nextTailFillGroup(Operation *anchor) {
   int64_t id = 0;
   if (auto attr = top->getAttrOfType<IntegerAttr>(kTailFillGroupCounter))
     id = attr.getInt();
-  top->setAttr(kTailFillGroupCounter,
-               IntegerAttr::get(IntegerType::get(anchor->getContext(), 64),
-                                id + 1));
+  top->setAttr(
+      kTailFillGroupCounter,
+      IntegerAttr::get(IntegerType::get(anchor->getContext(), 64), id + 1));
   return id;
 }
 
@@ -518,7 +518,6 @@ fillTailWithOtherForMaskScenario(Value other, Value localMem,
   }
 }
 
-
 // [TAIL-FILL-DYN] Eligibility for the dynamic-prefix relaxation: rank-1
 // static-shaped buffer with int/float elements whose size divides 32B. The
 // last dim of mstate.dims may be a runtime SSA value; prefix-from-zero is
@@ -530,8 +529,8 @@ fillTailWithOtherForMaskScenario(Value other, Value localMem,
 static bool tailFillCompileTimeFullTile(Value ptr, MemRefType bufTy) {
   Value src = ptr;
   for (int i = 0; i < 4; ++i) {
-    if (auto cast = dyn_cast_or_null<memref::ReinterpretCastOp>(
-            src.getDefiningOp())) {
+    if (auto cast =
+            dyn_cast_or_null<memref::ReinterpretCastOp>(src.getDefiningOp())) {
       src = cast.getSource();
     } else {
       break;
@@ -542,7 +541,8 @@ static bool tailFillCompileTimeFullTile(Value ptr, MemRefType bufTy) {
     return false;
   int64_t srcLast = srcTy.getShape().back();
   int64_t bufLast = bufTy.getShape().back();
-  if (srcLast == ShapedType::kDynamic || bufLast == ShapedType::kDynamic || bufLast <= 0)
+  if (srcLast == ShapedType::kDynamic || bufLast == ShapedType::kDynamic ||
+      bufLast <= 0)
     return false;
   return srcLast % bufLast == 0;
 }
@@ -596,8 +596,7 @@ static void emitDynamicTailSegments(OpBuilder &b, Location loc, Value other,
   // two REM + SUB + ADD, which used to be expanded into a long sequence of
   // shift / insert / saturating ops on the scalar unit (measured ~+78
   // instructions per deferred load before this change).
-  Value kMinusOneVal =
-      b.create<arith::ConstantOp>(loc, b.getIndexAttr(K - 1));
+  Value kMinusOneVal = b.create<arith::ConstantOp>(loc, b.getIndexAttr(K - 1));
   Value kAlignMaskVal = b.create<arith::ConstantOp>(
       loc, b.getIndexAttr(~static_cast<int64_t>(K - 1)));
   Value alignBias = b.create<arith::AddIOp>(loc, validClamped, kMinusOneVal);
@@ -610,8 +609,7 @@ static void emitDynamicTailSegments(OpBuilder &b, Location loc, Value other,
   // at worst (still cheaper than the manual scalar loop).
   Value headSize = b.create<arith::SubIOp>(loc, alignUp, validVal);
   auto headView = b.create<memref::SubViewOp>(
-      loc, localMem,
-      ArrayRef<OpFoldResult>{validVal},
+      loc, localMem, ArrayRef<OpFoldResult>{validVal},
       ArrayRef<OpFoldResult>{headSize},
       ArrayRef<OpFoldResult>{b.getIndexAttr(1)});
   if (group >= 0) {
@@ -628,8 +626,7 @@ static void emitDynamicTailSegments(OpBuilder &b, Location loc, Value other,
       ArrayRef<OpFoldResult>{tailSize},
       ArrayRef<OpFoldResult>{b.getIndexAttr(1)});
   if (group >= 0) {
-    subView->setAttr(kTailFillGroupAttr,
-                     b.getI64IntegerAttr(group));
+    subView->setAttr(kTailFillGroupAttr, b.getI64IntegerAttr(group));
     subView->setAttr(kTailFillAttr, b.getUnitAttr());
   }
   b.create<linalg::FillOp>(loc, ValueRange{other},
@@ -642,8 +639,7 @@ static void fillTailWithOtherDynamicScenario(
   auto loc = localMem.getLoc();
   auto memRefType = cast<MemRefType>(localMem.getType());
   const int64_t padded = memRefType.getShape().back();
-  const unsigned elemBits =
-      memRefType.getElementType().getIntOrFloatBitWidth();
+  const unsigned elemBits = memRefType.getElementType().getIntOrFloatBitWidth();
 
   Value validVal;
   if (isa<Attribute>(maskDim.back())) {
@@ -653,8 +649,8 @@ static void fillTailWithOtherDynamicScenario(
     validVal = cast<Value>(maskDim.back());
   }
   if (!validVal.getType().isIndex()) {
-    validVal = rewriter.create<arith::IndexCastOp>(
-        loc, rewriter.getIndexType(), validVal);
+    validVal = rewriter.create<arith::IndexCastOp>(loc, rewriter.getIndexType(),
+                                                   validVal);
   }
 
   // Conditional form: a mask-saturated iteration skips head/tail entirely.
@@ -1041,9 +1037,9 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
         if (auto bcTy = dyn_cast<MemRefType>(allocOp.getType())) {
           const bool rankOk =
               static_cast<size_t>(bcTy.getRank()) == boundarySizes.size();
-          const bool allFull =
-              allStaticSizes && bcTy.hasStaticShape() && rankOk &&
-              tailFillStaticAllFull(bcTy, boundarySizes);
+          const bool allFull = allStaticSizes && bcTy.hasStaticShape() &&
+                               rankOk &&
+                               tailFillStaticAllFull(bcTy, boundarySizes);
           if (allStaticSizes && allZeroOffsets && bcTy.hasStaticShape() &&
               rankOk && !allFull &&
               tailFillStaticValidBytes(bcTy, boundarySizes) >=
@@ -1135,8 +1131,8 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
       ptrStrides.back() == 2 && memRefType.getShape().back() % 2 == 0;
 
   Value tensorOtherBase;
-  Value deferredTailFillOther; // [TAIL-FILL] non-null => fill deferred to
-                               // after the copy op
+  Value deferredTailFillOther;  // [TAIL-FILL] non-null => fill deferred to
+                                // after the copy op
   bool dynamicTailFill = false; // [TAIL-FILL-DYN] use the 3-segment form
   int64_t tailFillGroup = -1;   // [TAIL-FILL] contract id, -1 = untagged
   if (other) {
@@ -1167,9 +1163,8 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
           // Dynamic extents cannot be priced at compile time; fall back to the
           // buffer-size gate below for them.
           const bool staticCostOk =
-              !allStaticDims ||
-              tailFillStaticValidBytes(bufTy, mstate.dims) >=
-                  tailFillMinBytes();
+              !allStaticDims || tailFillStaticValidBytes(bufTy, mstate.dims) >=
+                                    tailFillMinBytes();
           // [TAIL-FILL] Deinterleave keeps priority: it consumes the pre-copy
           // whole-buffer fill and saves MTE2 bandwidth, which outweighs the
           // tail-fill win for the same load. Only skip deferral when the load
@@ -1228,11 +1223,10 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
                 v = rewriter.create<arith::IndexCastOp>(
                     loc, rewriter.getIndexType(), v);
               Value paddedC = rewriter.create<arith::ConstantOp>(
-                  loc, rewriter.getIndexAttr(
-                           bufTy.getDimSize(bufTy.getRank() - 1)));
+                  loc,
+                  rewriter.getIndexAttr(bufTy.getDimSize(bufTy.getRank() - 1)));
               mstate.dims.back() =
-                  rewriter.create<arith::MinUIOp>(loc, v, paddedC)
-                      .getResult();
+                  rewriter.create<arith::MinUIOp>(loc, v, paddedC).getResult();
             }
           }
         }
@@ -1241,8 +1235,7 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
       // accumulator pre-fill) over a deferred strip fill: re-filling the
       // complement of an already-filled buffer is pure overhead. Keep row
       // fills for the deinterleave consumer.
-      if (tailFillEligible &&
-          !samePaddingValue(reusablePadding, scalarOther)) {
+      if (tailFillEligible && !samePaddingValue(reusablePadding, scalarOther)) {
         deferredTailFillOther = scalarOther;
       } else if (mayDeinterleave ||
                  !samePaddingValue(reusablePadding, scalarOther)) {

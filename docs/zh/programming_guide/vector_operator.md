@@ -47,7 +47,7 @@ def add_kernel(x_ptr, y_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
 
 1. **按物理核切分外层任务**：用 `num_vectorcore` 作为grid，每个program负责一段indices或token。
 2. **按UB容量切分hidden维**：对 `num_columns` 使用 `block_x` 分块，并预留double buffer、索引和临时张量的空间。
-3. **用 `SUB_BLOCK_SIZE` 合并小粒度离散任务**：一次加载一组indices，在UB中组织成连续临时块，减少GM标量访存和多次store。
+3. **用 `sub_block_size` 合并小粒度离散任务**：一次加载一组indices，在UB中组织成连续临时块，减少GM标量访存和多次store。
 4. **用扩展语义管理UB内局部数据**：先通过 `import triton.language.extra.cann.extension as extension` 引入扩展模块，再使用 `extension.insert_slice` 合并多行数据，使用 `extension.extract_slice` 取出子块后再分散写回。
 5. **为尾块保留统一Mask**：复杂gather/scatter中同时存在index Mask、column Mask和expert/bin边界，建议分别命名并只在load/store处组合。
 
@@ -74,4 +74,4 @@ sub_block_size = max((ub_budget - block_x * element_bytes) //
 - grid是否远大于物理Vector Core数，导致多轮下发。
 - 离散访存是否可转化为“批量搬入UB后在UB内选择”。
 - 尾轴（最后一个维度）是否满足32Byte对齐；不满足时是否可用转置或借轴转置规避自动padding。
-- `BLOCK_X` 和 `SUB_BLOCK_SIZE` 是否造成UB overflow或过小的搬运粒度。
+- `block_x` 和 `sub_block_size` 是否造成UB overflow或过小的搬运粒度。

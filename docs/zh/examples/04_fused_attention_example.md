@@ -54,7 +54,7 @@ def _attn_fwd_inner(acc_ptr, l_i, m_i, q,  # 累加器，局部l，局部m，查
         lo, hi = 0, N_CTX  # 处理整个上下文
 
     # 将K和V块指针调整到起始位置 `lo`
-    K_block_ptr = tl.advance(K_block_ptr, (lo, 0))  # K的形状为 [HEAD_DIM, N_CTX]，沿第二维偏移lo
+    K_block_ptr = tl.advance(K_block_ptr, (lo, 0))  # K的形状为 [N_CTX, HEAD_DIM]，沿第一维偏移lo
     V_block_ptr = tl.advance(V_block_ptr, (lo, 0))  # V的形状为 [N_CTX, HEAD_DIM]，沿第一维偏移lo
 
     # 累加器的索引映射，用于HEAD_DIM >= 256时的切片

@@ -13,7 +13,7 @@ UB Overflow是Triton Ascend开发中常见的问题。本文档详细介绍UB Ov
 #### `tl.maximum`、`tl.minimum`、`tl.clamp` 接口的 `propagate_nan` 参数
 
 **问题描述：**
-当设置 `propagate_nan=tl.PropagateNan.NONE` 时，系统会自动添加NaN值检测和处理逻辑。
+由于 `propagate_nan` 默认值为 `tl.PropagateNan.NONE`，系统会自动添加NaN值检测和处理逻辑（用于抑制NaN传播，返回非NaN值）。
 
 **影响：**
 

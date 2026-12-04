@@ -10,9 +10,51 @@
 
 2. **获取Triton结果**：在昇腾NPU上运行Triton kernel得到计算结果。
 
-3. **对比判断**：使用`torch.testing.assert_close`判断是否满足精度要求。
+3. **对比判断**：使用`torch.testing.assert_close`判断是否满足精度要求
+
+### 精度对比函数
+
+```python
+def compare_precision(cal, ref, rtol=1e-3, atol=1e-3):
+    """
+    Compare precision based on the tensor dtype.
+
+    Args:
+        cal: computed result
+        ref: reference result
+        rtol: relative tolerance
+        atol: absolute tolerance
+
+    Raises:
+        AssertionError: if the precision requirement is not met
+    """
+    assert cal.dtype == ref.dtype, f"dtype mismatch: {cal.dtype} vs {ref.dtype}"
+    tensor_dtype = cal.dtype
+
+    if tensor_dtype == torch.float16:
+        torch.testing.assert_close(cal, ref, rtol=rtol, atol=atol, equal_nan=True)
+
+    elif tensor_dtype == torch.bfloat16:
+        torch.testing.assert_close(cal, ref, rtol=5e-3, atol=5e-3, equal_nan=True)
+
+    elif tensor_dtype == torch.float32:
+        torch.testing.assert_close(cal, ref, rtol=1e-5, atol=1e-5, equal_nan=True)
+
+    elif tensor_dtype in [torch.int64, torch.int32, torch.int16, torch.int8]:
+        assert torch.equal(cal, ref), f"Integer tensors are not equal for dtype {tensor_dtype}"
+
+    elif tensor_dtype == torch.bool:
+        assert torch.equal(cal, ref), "Boolean tensors are not equal"
+
+    else:
+        raise ValueError(f"Unsupported tensor dtype: {tensor_dtype}")
+
+    print(f"dtype: {tensor_dtype} — Precision check passed.")
+```
 
 ### 示例：向量加法（Vector Add）
+
+> 注：示例中调用了 `compare_precision`，需按“先定义、后调用”的顺序拼接代码：先定义 `compare_precision`，再定义并调用 `test_vector_add`。
 
 ```python
 import torch
@@ -53,50 +95,7 @@ def test_vector_add(n, dtype):
 test_vector_add(16, torch.float16)
 ```
 
-## 2. 精度对比函数
-
-```python
-import torch
-
-
-def compare_precision(cal, ref, rtol=1e-3, atol=1e-3):
-    """
-    精度对比函数：根据数据类型选择合适的比对策略。
-
-    参数：
-        cal: 计算结果
-        ref: 参考结果
-        rtol: 相对误差容限
-        atol: 绝对误差容限
-
-    异常：
-        AssertionError: 精度不达标时抛出
-    """
-    assert cal.dtype == ref.dtype, f"dtype mismatch: {cal.dtype} vs {ref.dtype}"
-    tensor_dtype = cal.dtype
-
-    if tensor_dtype == torch.float16:
-        torch.testing.assert_close(cal, ref, rtol=rtol, atol=atol, equal_nan=True)
-
-    elif tensor_dtype == torch.bfloat16:
-        torch.testing.assert_close(cal, ref, rtol=5e-3, atol=5e-3, equal_nan=True)
-
-    elif tensor_dtype == torch.float32:
-        torch.testing.assert_close(cal, ref, rtol=1e-5, atol=1e-5, equal_nan=True)
-
-    elif tensor_dtype in [torch.int64, torch.int32, torch.int16, torch.int8]:
-        assert torch.equal(cal, ref), f"Integer tensors are not equal for dtype {tensor_dtype}"
-
-    elif tensor_dtype == torch.bool:
-        assert torch.equal(cal, ref), "Boolean tensors are not equal"
-
-    else:
-        raise ValueError(f"Unsupported tensor dtype: {tensor_dtype}")
-
-    print(f"dtype: {tensor_dtype} — Precision check passed.")
-```
-
-## 3. 精度判定标准
+## 2. 精度判定标准
 
 ### 判定规则
 
@@ -124,7 +123,7 @@ def compare_precision(cal, ref, rtol=1e-3, atol=1e-3):
 | `int8/16/32/64` | — | — | 必须完全一致（`torch.equal`） |
 | `bool` | — | — | 必须完全一致（`torch.equal`） |
 
-## 4. 注意事项
+## 3. 注意事项
 
 ### NaN / Inf处理
 

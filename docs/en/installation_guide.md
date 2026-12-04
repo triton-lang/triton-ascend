@@ -190,7 +190,7 @@ quay.io/ascend/triton:3.6.0-cann9.2.0-torch_npu2.10.0.post7-910b-ubuntu24.04-py3
 docker exec -u root -it triton-ascend_container /bin/bash
 ```
 
-Note: If you want to compile Triton‑Ascend from source inside this container, first uninstall pre‑installed packages: `pip uninstall triton‑ascend triton`.
+Note: If you want to compile Triton Ascend from source inside this container, first uninstall pre‑installed packages: `pip uninstall triton‑ascend triton`.
 
 ## Installation Verification & Testing
 

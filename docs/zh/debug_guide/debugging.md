@@ -452,6 +452,7 @@ python
 
 (Pdb) p ttir  # 检查输入参数
 (Pdb) n  # 单步执行到下一行
+(Pdb) n  # 再执行一行，进入 result 赋值
 (Pdb) p result  # 查看结果
 ```
 

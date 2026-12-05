@@ -1,0 +1,375 @@
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+#ifndef ASCENDMODEL_SIMT_SEGMENTS_CANDIDATE_H
+#define ASCENDMODEL_SIMT_SEGMENTS_CANDIDATE_H
+
+#include "AscendModel/RouteModel/SegmentsStoreOwnershipAdapter.h"
+#include "AscendModel/RouteModel/SimdSimtCostModel.h"
+#include "AscendModel/RouteModel/SimtSegmentsF2Store.h"
+#include "llvm/ADT/STLExtras.h"
+#include <algorithm>
+#include <cmath>
+
+namespace mlir::ascend::simt_segments {
+
+using namespace specialized_segments_ownership;
+
+struct Geometry {
+  int64_t rows;
+  int64_t columns;
+  bool isLoad;
+  F2StoreShape fullGroupStoreShape;
+};
+
+// Prefix masks occur in either expanded comparison form after canonicalization.
+inline std::optional<int64_t> prefixBound(Value mask, int64_t size,
+                                          int64_t expansionAxis) {
+  if (auto known = bound(mask, size, expansionAxis))
+    return known;
+  Operation *b = def(mask);
+  if (!named(b, "tt.broadcast") || b->getNumOperands() != 1)
+    return std::nullopt;
+  Operation *expand = def(b->getOperand(0));
+  if (!named(expand, "tt.expand_dims") || expand->getNumOperands() != 1 ||
+      !axis(expand, expansionAxis))
+    return std::nullopt;
+  auto cmp = dyn_cast_or_null<arith::CmpIOp>(def(expand->getOperand(0)));
+  if (!cmp || cmp.getPredicate() != arith::CmpIPredicate::slt ||
+      !range(cmp.getLhs(), size))
+    return std::nullopt;
+  auto active = uniformInteger(peelViews(cmp.getRhs()));
+  if (!active || *active <= 0 || *active > size)
+    return std::nullopt;
+  return active;
+}
+
+inline std::optional<Geometry> match(Operation *op,
+                                     bool fullGroupStore = false) {
+  Value value, address, mask;
+  auto load = dyn_cast<triton::LoadOp>(op);
+  if (load) {
+    if (fullGroupStore || load.getIsVolatile() ||
+        load.getCache() != triton::CacheModifier::NONE ||
+        load.getEvict() != triton::EvictionPolicy::NORMAL ||
+        !load.getBoundaryCheck().empty() || !load.getResult().hasOneUse())
+      return std::nullopt;
+    auto consumer =
+        dyn_cast<triton::StoreOp>(*load.getResult().getUsers().begin());
+    if (!consumer || consumer.getValue() != load.getResult() ||
+        consumer->getBlock() != op->getBlock())
+      return std::nullopt;
+    value = load.getResult();
+    address = load.getPtr();
+    mask = load.getMask();
+  } else {
+    auto store = dyn_cast<triton::StoreOp>(op);
+    if (!store || store.getCache() != triton::CacheModifier::NONE ||
+        store.getEvict() != triton::EvictionPolicy::NORMAL ||
+        !store.getBoundaryCheck().empty() ||
+        !store.getValue().getDefiningOp<triton::LoadOp>())
+      return std::nullopt;
+    value = store.getValue();
+    address = store.getPtr();
+    mask = store.getMask();
+  }
+
+  auto type = dyn_cast<RankedTensorType>(value.getType());
+  auto ptrType = dyn_cast<RankedTensorType>(address.getType());
+  if (!type || type.getRank() != 2 || type.getEncoding() || !ptrType)
+    return std::nullopt;
+  Type element = type.getElementType();
+  int64_t bytes = 4;
+  if (!fullGroupStore) {
+    if (!element.isF32())
+      return std::nullopt;
+  } else if (element.isSignlessInteger(8)) {
+    bytes = 1;
+  } else if (element.isF16() || element.isBF16()) {
+    bytes = 2;
+  } else if (element.isSignlessInteger(64)) {
+    bytes = 8;
+  } else if (!element.isF32() && !element.isSignlessInteger(32)) {
+    return std::nullopt;
+  }
+  auto leaf = dyn_cast<triton::PointerType>(ptrType.getElementType());
+  if (!leaf || leaf.getAddressSpace() != 1)
+    return std::nullopt;
+  if (fullGroupStore && (leaf.getPointeeType() != element ||
+                         ptrType.getShape() != type.getShape()))
+    return std::nullopt;
+  const int64_t r = type.getDimSize(0), c = type.getDimSize(1);
+  if (r < 2 || c < 2 || r > 4096 || c > 4096 || r * c > 8192)
+    return std::nullopt;
+  Operation *add = def(address);
+  if (!named(add, "tt.addptr") || add->getNumOperands() != 2)
+    return std::nullopt;
+  Value rowOffset, columnOffset;
+  Operation *sum = def(add->getOperand(1));
+  if (named(sum, "arith.addi") && sum->getNumOperands() == 2) {
+    rowOffset = sum->getOperand(0);
+    columnOffset = sum->getOperand(1);
+  } else {
+    Operation *rowAdd = def(add->getOperand(0));
+    if (!named(rowAdd, "tt.addptr") || rowAdd->getNumOperands() != 2)
+      return std::nullopt;
+    rowOffset = rowAdd->getOperand(1);
+    columnOffset = add->getOperand(1);
+  }
+  if (!rectangularAxisRange(columnOffset, r, c, 0))
+    return std::nullopt;
+
+  Operation *mul = def(rowOffset);
+  if (named(mul, "tt.broadcast") && mul->getNumOperands() == 1)
+    mul = def(mul->getOperand(0));
+  if (!named(mul, "arith.muli") || mul->getNumOperands() != 2)
+    return std::nullopt;
+  const auto pitch = uniformInteger(mul->getOperand(1));
+  if (!pitch)
+    return std::nullopt;
+  if (fullGroupStore) {
+    if (*pitch < c || (*pitch != 256 && *pitch != 1024 && *pitch != 32768))
+      return std::nullopt;
+  } else if (*pitch != 32768) {
+    return std::nullopt;
+  }
+  Operation *expanded = def(mul->getOperand(0));
+  if (named(expanded, "tt.broadcast") && expanded->getNumOperands() == 1)
+    expanded = def(expanded->getOperand(0));
+  if (!named(expanded, "tt.expand_dims") || expanded->getNumOperands() != 1 ||
+      !axis(expanded, 1))
+    return std::nullopt;
+  auto indexType =
+      dyn_cast<RankedTensorType>(expanded->getOperand(0).getType());
+  if (!expanded->getOperand(0).getDefiningOp<triton::LoadOp>() || !indexType ||
+      indexType.getRank() != 1 || indexType.getDimSize(0) != r ||
+      !indexType.getElementType().isSignlessInteger(32))
+    return std::nullopt;
+
+  const auto makeGeometry = [&](int64_t h, int64_t k) {
+    return Geometry{
+        h, k, bool(load),
+        F2StoreShape{r, c, h, k, bytes, element.isSignlessInteger(8)}};
+  };
+  if (!mask)
+    return makeGeometry(r, c);
+  if (fullGroupStore) {
+    if (auto h = prefixBound(mask, r, 1))
+      return makeGeometry(*h, c);
+    if (auto k = prefixBound(mask, c, 0))
+      return makeGeometry(r, *k);
+  }
+  Operation *both = def(mask);
+  if (!named(both, "arith.andi") || both->getNumOperands() != 2)
+    return std::nullopt;
+  auto h = prefixBound(both->getOperand(0), r, 1);
+  auto k = prefixBound(both->getOperand(1), c, 0);
+  if (fullGroupStore && (!h || !k)) {
+    h = prefixBound(both->getOperand(1), r, 1);
+    k = prefixBound(both->getOperand(0), c, 0);
+  }
+  if (!h || !k)
+    return std::nullopt;
+  return makeGeometry(*h, *k);
+}
+
+inline double fittedStageCycles(const Geometry &g, int64_t factor) {
+  const double bytes512 = (4.0 * g.rows * g.columns) / 512.0;
+  if (factor == 1 && !g.isLoad) {
+    // CLOCK fit converted by the same-host, same-card observed slope.
+    return 90.89628013415748 + 2.142226752600542 * std::min(bytes512, 8.0) +
+           4.453014597025224 * (4.0 * g.columns / 512.0);
+  }
+  // SYS1000 from matched device-event A/B. A higher F in this scope is a
+  // one-live-program predicated tail, so there is no factor multiplier.
+  if (factor == 1)
+    return 43.46427574221577 + 108.32142184621522 * bytes512;
+  if (factor == 2)
+    return 57.999949370111736 + 99.49999595327037 * bytes512;
+  return g.isLoad ? 88.11789032604013 + 27.76425930538348 * bytes512
+                  : 66.41425591494355 + 4.921431121017251 * bytes512;
+}
+
+inline bool usesCalibratedSegments(const StageRoutePlan &plan) {
+  return plan.diagnostic<bool>("calibrated_simt_segments_applied");
+}
+
+inline bool priceCompatibleSchedule(const StageRoutePlan &plan, int64_t factor,
+                                    const SimdSimtCostModelOptions &options) {
+  const int64_t programs = factor == 1 ? 1 : 4;
+  if (!plan.legal || options.logicalProgramCountHint != programs ||
+      options.sourceLogicalProgramCountHint != programs ||
+      plan.runtimePhysicalProgramCount != programs ||
+      plan.runtimeSchedulingSlotCount != programs ||
+      plan.runtimeLogicalProgramsPerSchedulingSlot != 1 ||
+      plan.runtimeLoopIterationCount != 1 ||
+      plan.diagnostic<bool>("native_indirect_chain_applied"))
+    return false;
+  if (factor == 1)
+    return plan.runtimeFullGroupCount == 1 && plan.runtimeTailProgramCount == 0;
+  return options.compileOn91095 &&
+         options.wholeKernelSuperblockMaterializable &&
+         options.physicalVectorCoreCountHint == 56 &&
+         plan.runtimeFullGroupCount == 0 && plan.runtimeTailProgramCount == 1;
+}
+
+// This measurement owns the two concurrent logical programs of one full
+// physical group. A V1 launch with one live program per slot has its own fit.
+inline bool fullF2StoreSchedule(const StageRoutePlan &plan,
+                                const SimdSimtCostModelOptions &options) {
+  return plan.legal && options.compileOn91095 &&
+         options.wholeKernelSuperblockMaterializable &&
+         options.logicalProgramCountHint == 2 &&
+         options.sourceLogicalProgramCountHint == 2 &&
+         plan.runtimePhysicalProgramCount == 1 &&
+         plan.runtimeSchedulingSlotCount == 1 &&
+         plan.runtimeLogicalProgramsPerSchedulingSlot == 2 &&
+         plan.runtimeFullGroupCount == 1 && plan.runtimeTailProgramCount == 0 &&
+         plan.runtimeLoopIterationCount == 1 &&
+         !plan.diagnostic<bool>("native_indirect_chain_applied");
+}
+
+inline bool apply(const StagePartition &partition, const StageCostTable &table,
+                  const HardwareProfile &hardware,
+                  const SimdSimtCostModelOptions &options, double mhz,
+                  unsigned warps, StageCostModelSummary &routes) {
+  if (hardware.target != "Ascend950PR/dav-c310" ||
+      options.actualTarget != "Ascend950PR_9579" || mhz != 1000 ||
+      !supportsF2StoreWarps(warps) || !partition.operationOwnershipComplete ||
+      partition.stages.size() != table.stages.size())
+    return false;
+  const bool hasV1Schedule = llvm::any_of(table.stages, [](const auto &stage) {
+    return stage.model == "auto_blockify_dispatch" ||
+           stage.model == "auto_blockify_loop";
+  });
+  const auto fullF2 = routes.allSimtFactorPlans.find(2);
+  const bool canQuoteFullStore = !hasV1Schedule &&
+                                 fullF2 != routes.allSimtFactorPlans.end() &&
+                                 fullF2StoreSchedule(fullF2->second, options);
+
+  std::vector<std::pair<size_t, Geometry>> targets;
+  std::vector<std::pair<size_t, Geometry>> fullStoreTargets;
+  for (size_t i = 0; i < partition.stages.size(); ++i) {
+    const auto &s = partition.stages[i];
+    if (table.stages[i].model != "partial_continuous_tile_memory" ||
+        s.operations.size() != 1 || s.iterationCount != 1 ||
+        s.workload.paysKernelSetup)
+      continue;
+    if (warps == 4) {
+      if (auto geometry = match(s.operations.front()))
+        targets.emplace_back(i, *geometry);
+    }
+    if (canQuoteFullStore) {
+      if (auto geometry = match(s.operations.front(), /*fullGroupStore=*/true))
+        fullStoreTargets.emplace_back(i, *geometry);
+    }
+  }
+  if (targets.empty() && fullStoreTargets.empty())
+    return false;
+
+  bool changed = false;
+  for (auto &entry : routes.allSimtFactorPlans) {
+    const int64_t factor = entry.first;
+    auto &baseline = entry.second;
+    const bool fullGroupStore = factor == 2 && canQuoteFullStore;
+    const auto &selectedTargets = fullGroupStore ? fullStoreTargets : targets;
+    if (selectedTargets.empty())
+      continue;
+    if (!fullGroupStore &&
+        ((factor != 1 && factor != 2 && factor != 4) ||
+         !priceCompatibleSchedule(baseline, factor, options)))
+      continue;
+    StageCostTable priced = table;
+    std::map<size_t, double> quotes;
+    for (const auto &[index, geometry] : selectedTargets) {
+      // F2 Store calibration is defined only for a full two-program group.
+      if (factor == 2 && !fullGroupStore && !geometry.isLoad)
+        continue;
+      const auto &s = partition.stages[index];
+      if (index >= baseline.implementations.size() ||
+          index >= baseline.runtimeStages.size())
+        continue;
+      const auto &impl = baseline.implementations[index];
+      const auto &run = baseline.runtimeStages[index];
+      if (impl.mode != StageMode::SIMT || impl.localScope ||
+          impl.superblockFactor != factor || impl.aivSubblocks != 1 ||
+          run.loopIterationCount != 1)
+        continue;
+      if (fullGroupStore) {
+        if (run.logicalProgramsPerSchedulingSlot != 2 ||
+            run.schedulingSlotCount != 1 || run.fullGroupCount != 1 ||
+            run.tailProgramCount != 0 || run.tailMode != "factorF_only" ||
+            s.features.insideAutoBlockifyV1Loop)
+          continue;
+      } else if (run.logicalProgramsPerSchedulingSlot != 1 ||
+                 (factor > 1 && (!s.features.insideAutoBlockifyV1Loop ||
+                                 run.tailMode != "factorF_predicated_tail"))) {
+        continue;
+      }
+      auto &costs = priced.stages[index].implementations;
+      auto it = llvm::find_if(costs, [&](const auto &cost) {
+        const auto &p = cost.implementation;
+        return p.mode == StageMode::SIMT && !p.localScope &&
+               p.superblockFactor == factor && p.aivSubblocks == 1;
+      });
+      if (it == costs.end())
+        continue;
+      const double price =
+          fullGroupStore
+              ? fittedF2StoreSystemCycles(geometry.fullGroupStoreShape, warps)
+              : fittedStageCycles(geometry, factor);
+      if (!std::isfinite(price) || price <= 0)
+        continue;
+      it->totalCycles = price;
+      it->resources = StageResourceCycles{};
+      if (geometry.isLoad) {
+        it->resources.load = price;
+        it->indirectLoadPricing = "calibrated_simt_segments";
+      } else {
+        it->resources.store = price;
+        it->indirectStorePricing =
+            fullGroupStore ? "calibrated_simt_segments_f2_full_store"
+                           : "calibrated_simt_segments";
+      }
+      quotes.emplace(index, price);
+    }
+    if (quotes.empty())
+      continue;
+    auto updated = solveStageRoutes(priced, hardware.scopeHandoff);
+    if (!updated) {
+      llvm::consumeError(updated.takeError());
+      continue;
+    }
+    auto result = updated->allSimtFactorPlans.find(factor);
+    if (result == updated->allSimtFactorPlans.end())
+      continue;
+    auto &plan = result->second;
+    const bool schedulePreserved =
+        fullGroupStore ? fullF2StoreSchedule(plan, options)
+                       : priceCompatibleSchedule(plan, factor, options);
+    if (!schedulePreserved ||
+        plan.logicalStageCycles.size() != baseline.logicalStageCycles.size() ||
+        plan.scopeHandoffCycles != baseline.scopeHandoffCycles)
+      continue;
+    bool preserved = true;
+    for (size_t i = 0; i < plan.logicalStageCycles.size(); ++i) {
+      auto quote = quotes.find(i);
+      const double expected = quote == quotes.end()
+                                  ? baseline.logicalStageCycles[i]
+                                  : quote->second;
+      preserved &= std::abs(plan.logicalStageCycles[i] - expected) < 1.e-8;
+    }
+    if (!preserved)
+      continue;
+    plan.diagnostic<bool>("calibrated_simt_segments_applied") = true;
+    if (fullGroupStore)
+      plan.diagnostic<bool>("calibrated_simt_segments_f2_full_store_applied") =
+          true;
+    plan.diagnostic<int64_t>("calibrated_simt_segments_owner_count") =
+        static_cast<int64_t>(quotes.size());
+    baseline = std::move(plan);
+    changed = true;
+  }
+  return changed;
+}
+
+} // namespace mlir::ascend::simt_segments
+#endif

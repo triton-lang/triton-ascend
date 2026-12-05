@@ -181,10 +181,20 @@ def _collect_prof_result(
 
     df = pd.read_csv(kernel_details_file, keep_default_na=False)
     if use_task_time:
-        is_placeholder = df["kernel_name"].astype(str).str.strip() == "N/A"
-        if not df.empty and is_placeholder.iloc[0]:
+        # Captures differ: some add N/A placeholder rows, others add
+        # PROFILING_ENABLE/PROFILING_DISABLE control rows, and some (for example
+        # Ascend 950DT) contain only kernel records. Strip the first and last rows
+        # only when they actually carry one of those markers, otherwise valid
+        # kernel records would be dropped.
+        control_markers = {"PROFILING_ENABLE", "PROFILING_DISABLE"}
+
+        def _is_control_row(row):
+            return str(row["kernel_name"]).strip() == "N/A" or any(
+                str(value).strip() in control_markers for value in row)
+
+        if not df.empty and _is_control_row(df.iloc[0]):
             df = df.iloc[1:]
-        if not df.empty and is_placeholder.iloc[-1]:
+        if not df.empty and _is_control_row(df.iloc[-1]):
             df = df.iloc[:-1]
 
     if df.empty:

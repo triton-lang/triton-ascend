@@ -3,13 +3,13 @@
 ## Items
 
 1. Gluon update (Jeff Niu, OpenAI)
-2. Interest and requirements for a nightly performance regression suite (Simon Waters,  kernelize.ai)
+2. Interest and requirements for a nightly performance regression suite (Simon Waters, kernelize.ai)
 3. Triton developers’ summit update (Ofer Dekel, Microsoft)
 4. Open mic for other topics.
 
 ## Minutes
 
-Recording link [here](https://youtu.be/zoSY_WXHmF0)
+[Meeting recording](https://youtu.be/zoSY_WXHmF0)
 
 1. Triton developers’ summit update (Ofer Dekel, Microsoft)
     - 3rd Annual Triton Developer conference
@@ -20,7 +20,7 @@ Recording link [here](https://youtu.be/zoSY_WXHmF0)
     - Everyone interested in Triton, developers, developers working on extensions, etc.
     - Registration website is imminent! (possibly in a week).
     - Talks (proposed):
-        - Nvidia - Blackwell optimizations
+        - NVIDIA - Blackwell optimizations
         - AMD - MI300/MI350
         - OpenAI - Gluon
         - Microsoft/LinkedIn - Liger-kernel
@@ -59,25 +59,25 @@ Recording link [here](https://youtu.be/zoSY_WXHmF0)
         - harder to write
     - Implementation
         - @peterbell10 did most of the work.
-        - Focus on blackwell, but some H100 support
+        - Focus on Blackwell, but some H100 support
     - Example: FMHA on B200
-        - Still slower than cudnn
-        - But much better than out of the box triton.
+        - Still slower than cuDNN
+        - But much better than out of the box Triton.
     - Future work
         - Very experimental
         - Need better layout management functions
         - *Not planning on accepting contributions now*
     - Q> Gluon is for specific type of GPU. What about other GPUs/generations?
     - A> Don't need to rewrite everything. To get best performance on newer generations, yes, you will need to do rewrites.  Kernels have bells and whistles. Triton kernels program are a declarative specification for what the kernel should do. The Triton compiler figures out how to make that spec performant. With Gluon, you will need to do this yourself.
-    - Q> In the future, will certain ops be implemented in Gluon vs in the compiler? E.g. tl.histogram written as a gluon kernel.
+    - Q> In the future, will certain ops be implemented in Gluon vs in the compiler? E.g. tl.histogram written as a Gluon kernel.
     - A> Probably not. Triton ops are tile-level. These aren't exposed in Gluon. Idea of interop between Gluon & Triton exist but may not be implemented.
     - Q> Pushing onus like scheduling to kernel writers, Any thoughts about tooling to help guide the kernel writers like timeline views?
-    - A> 1) intrakernel profiler with proton (very important, NCU stall counts example of something that might not be on the critical path) complicated dependency graphs 2) more function calls in gluon. but you won't see them in cuda gdb. Tooling needs to catch up and we expect it to do so.
+    - A> 1) intrakernel profiler with Proton (very important, NCU stall counts example of something that might not be on the critical path) complicated dependency graphs 2) more function calls in Gluon. but you won't see them in CUDA-GDB. Tooling needs to catch up and we expect it to do so.
     - Q> Microkernel for hotloops. Is this what you're envisioning for interop?
     - A> No, we haven't thought about it that much. If you had a large kernel, but our kernels are small so its not worth it.
-    - Q> AMD other processors & gluon.
+    - Q> AMD other processors & Gluon.
     - A> AMD is as simple as adding the bindings and Python code. But its very early and we're focusing on executing on Blackwell.
-3. Interest and requirements for a nightly performance regression suite (Simon Waters,  kernelize.ai)
+3. Interest and requirements for a nightly performance regression suite (Simon Waters, kernelize.ai)
     - Brian Bowyer (kernelize.ai)
     - Nightly performance CI. In past we did the same at AMD while working on Triton compiler.
     - Noticed, almost every night, we would see performance regressions due to changes made during the day.
@@ -88,10 +88,10 @@ Recording link [here](https://youtu.be/zoSY_WXHmF0)
         - Where to store the data
         - Help on setting up and running CI & doing operations.
     - Proposal from kernelize.ai
-        - Nosql based cloud storage
+        - NoSQL-based cloud storage
         - pipelines on public cloud
         - Use torchbench to store tests
-        - visualization: <https://triton-bench.ai> (currently contains fake data)
+        - [Benchmark visualization](https://triton-bench.ai) (currently contains fake data)
         - discord for questions
         - Run on AWS (to start)
     - Demo of dashboard
@@ -119,7 +119,3 @@ Recording link [here](https://youtu.be/zoSY_WXHmF0)
     - Will post on slack and discord
 4. Open mic for other topics.
     - No additional topics.
-
-## Minutes
-
-Recording link [here](https://youtu.be/zoSY_WXHmF0)

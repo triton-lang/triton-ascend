@@ -12,8 +12,8 @@ Speakers: Hongtao Yu (Meta), Yuanwei (Kevin) Fang (Meta), Manman Ren (Meta)
 
 Notes:
 
-* Pytorch 2.6 with Triton release branch 3.2
-* Targeting: Nvidia Hopper arch, Blackwell coming soon.
+* PyTorch 2.6 with Triton release branch 3.2
+* Targeting: NVIDIA Hopper arch, Blackwell coming soon.
 * Performance
   * Meta’s FP8Rowwise GEMM (3-5% improvement, 1D persistent loop)
   * FlashAttention (10-15% improvement, could be faster with pipelining and pingpong scheduling).
@@ -22,7 +22,7 @@ Notes:
   * Use multi-way warp scheduler. Allows warps on a single core targeting different function units (e.g. memory, ALU, tensor core, etc.)  All run in parallel.
 * Comparison using GEMM **
   * Uniform warps: 8 warps, each loading/processing 1/8th of data.  Divided into two groups, each doing ½ the data. Good for GEMM but not for more complicated kernels.
-  * Warp specialized: 12 warps, 4 warps for producing data-only do load, 8 for wgmma-only do wmma.  Frees up more capacity for more complex kernels like flash attention.
+  * Warp specialized: 12 warps, 4 warps for producing data-only do load, 8 for wgmma-only do wmma.  Frees up more capacity for more complex kernels like FlashAttention.
 * Compiler implementation
   * How to enable warp specialization
     * Automatically enabled by adding two switches to autotune config.
@@ -46,7 +46,7 @@ Notes:
     * Multi-buffering multi-dimensional loops
     * Buffer reuse in over multiple regions in a single group
     * Complex control flows, partition schemes (ping-pong, support for Blackwell)
-* Case Study: Flash Attention - Kevin and Manman
+* Case Study: FlashAttention - Kevin and Manman
   * Without WS
     * Compute Throughput: 45%
     * Memory Throughput: 35%
@@ -58,7 +58,7 @@ Notes:
     * SM Busy: 71%
     * Interleaving (speed up due to):
       * Overlapping TMA with CUDA core op
-      * Overlapping cuda core and tensor core
+      * Overlapping CUDA core and tensor core
       * Overlapping tensor core and instruction issuing.
     * Data partitioning
     * Communication pipelining and ping-pong scheduling
@@ -73,10 +73,10 @@ Notes:
 * A> Yes. We allow users to annotate programs with their partitions in [facebookexperimental/triton](https://github.com/facebookexperimental/triton).  We want to see if more automation is possible.
 
 * Q> What should we target first? Warp specialization or software pipelining as an initial optimization? From your experience, which lowering is preferred?  Are you going to bring it to main?
-* A> Not mutually exclusive.  You need to figure out what makes sense for yourself.  WS benefit: outerloop support for pipelining. WS benefit: overlapping of cuda core and tensor core.
+* A> Not mutually exclusive.  You need to figure out what makes sense for yourself.  WS benefit: outerloop support for pipelining. WS benefit: overlapping of CUDA core and tensor core.
 
 * Q> What improvements are you seeing?
-* A> Flash attention: 20%  + computational pipelining and ping-pong scheduling approaches flash attention v3 performance.
+* A> FlashAttention: 20% + computational pipelining and ping-pong scheduling approaches FlashAttention v3 performance.
 
 ## Triton-shared (Progress and updates)
 
@@ -88,7 +88,7 @@ Notes:
 
 * Lower Triton IR to MLIR core dialects (linalg, memref, …)  Easier path to running on CPUs.
 * Focus on supporting strided memory access for accelerators
-* Open-sourced at <https://github.com/microsoft/triton-shared>
+* See the [triton-shared source repository](https://github.com/microsoft/triton-shared).
   * Trying to keep it in sync with OSS Triton (albeit a little delayed)
 
 ### Progress
@@ -116,15 +116,15 @@ Meta, Qualcomm and community
 ### Questions
 
 * Q> Future plans, what are the higher priority items you want to work on?
-* A> Many Triton kernel have memory access patterns  that can’t be detected. We don’t have fall back solutions (e.g. gather-scatter support). Need to wait for the MLIR pointer dialect to land so we can use it.  MxN loads pointer analysis fails if loads are contiguous. But rows may be contiguous so we can split analysis into multiple chunks (row scatter, row gather).
+* A> Many Triton kernel have memory access patterns that can’t be detected. We don’t have fall back solutions (e.g. gather-scatter support). Need to wait for the MLIR pointer dialect to land so we can use it.  MxN loads pointer analysis fails if loads are contiguous. But rows may be contiguous so we can split analysis into multiple chunks (row scatter, row gather).
 * A> In places where pointer analysis can’t extract information, we leave the IR intact so existing passes that can deal with them. We can handle loop iteration over tensors of pointers (common patterns). More complicated operations like if/else look like low hanging fruit.
 
 ## Questions about Generic Tensor Descriptor
 
-* Q> What is the progress on generic tensor descriptor programming?  Not Nvidia specific. (from last month).
+* Q> What is the progress on generic tensor descriptor programming?  Not NVIDIA specific. (from last month).
 * A> TMA accelerator will probably become more general across GPUs.
 * A> TMA (tensor descriptors) support should be landing over next few weeks.  Will add compatibility mode for GPUs without TMA (but will probably be slower).  And will be adding block pointer support.  We will deprecate host side tensor descriptors (only provided minor performance benefit for persistent kernels).  Allow user to autotune.
 
 ## Minutes
 
-Recording link [here](https://www.youtube.com/watch?v=cIW6ZL_LmGc)
+[Meeting recording](https://www.youtube.com/watch?v=cIW6ZL_LmGc)

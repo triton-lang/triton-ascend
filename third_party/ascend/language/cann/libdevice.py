@@ -2502,18 +2502,39 @@ def sinh(arg0: core.tensor, _semantic=None):
     :rtype: ``float32``
     """
     arg0 = _semantic.to_tensor(arg0)
-    if ((_is_a5_target(_semantic) or _is_a3_target(_semantic) or _is_a6_target(_semantic))
-            and arg0.dtype == core.dtype("fp32")):
-        return _libdevice_elementwise("", "", [arg0], {
+    orig_dtype = arg0.dtype
+    x = _semantic.cast(arg0, core.float32) if orig_dtype != core.float32 else arg0
+    is_a3 = _is_a3_target(_semantic)
+    if (_is_a5_target(_semantic) or _is_a6_target(_semantic)
+            or (is_a3 and orig_dtype in (core.dtype("fp32"), core.dtype("fp16")))):
+        res = _libdevice_elementwise("", "", [x], {
             (core.dtype("fp32"), ): ("__hmf_sinh_fp32", core.dtype("fp32")),
         }, is_pure=True, workspace=(1, core.float32, True), _semantic=_semantic)
+        if is_a3 and orig_dtype != core.float32:
+            # A3 __hmf_sinh_fp32(-0.0) returns +0.0; ORing the input sign bit preserves -0.0.
+            sign_mask = _semantic.full(x.shape, -0x80000000, core.int32)
+            sign_bits = _semantic.and_(_semantic.bitcast(x, core.int32), sign_mask)
+            res = _semantic.bitcast(_semantic.or_(_semantic.bitcast(res, core.int32), sign_bits), core.float32)
+        return _semantic.cast(res, orig_dtype) if orig_dtype != core.float32 else res
     else:
-        arg0 = _semantic.to_tensor(arg0)
-        exp0 = core.tensor(_semantic.builder.create_exp(arg0.handle), arg0.type)
-        exp1 = _semantic.truediv(1.0, exp0)
-        tmp = _semantic.sub(exp0, exp1, True)
-        ret = _semantic.truediv(tmp, 2.0)
-        return ret
+        abs_x = core.tensor(_semantic.builder.create_fabs(x.handle), x.type)
+        # sinh(|x|) = t - 0.25/t with t = exp(|x| - ln(2)) uses a single exp() and avoids
+        # premature overflow for |x| in [88.72, 89.41]. Use 2-step Horner polynomial on
+        # |x| <= 0.25 to avoid cancellation near zero.
+        shifted = _semantic.sub(abs_x, 0.6931471805599453, True)
+        t = core.tensor(_semantic.builder.create_exp(shifted.handle), shifted.type)
+        mag = _semantic.sub(t, _semantic.truediv(0.25, t), True)
+
+        x2 = _semantic.mul(abs_x, abs_x, True)
+        poly = _semantic.add(_semantic.mul(x2, 1.0 / 120.0, True), 1.0 / 6.0, True)
+        small_mag = _semantic.mul(abs_x, _semantic.add(_semantic.mul(x2, poly, True), 1.0, True), True)
+        mag = _semantic.where(_semantic.less_equal(abs_x, 0.25), small_mag, mag)
+
+        # Restore sign bit of x without branching (preserves -0.0, +-inf, and NaN).
+        sign_mask = _semantic.full(x.shape, -0x80000000, core.int32)
+        sign_bits = _semantic.and_(_semantic.bitcast(x, core.int32), sign_mask)
+        ret = _semantic.bitcast(_semantic.or_(_semantic.bitcast(mag, core.int32), sign_bits), core.float32)
+        return _semantic.cast(ret, orig_dtype) if orig_dtype != core.float32 else ret
 
 
 @core.builtin
@@ -2528,18 +2549,22 @@ def cosh(arg0: core.tensor, _semantic=None):
     :rtype: ``float32``
     """
     arg0 = _semantic.to_tensor(arg0)
-    if ((_is_a5_target(_semantic) or _is_a3_target(_semantic) or _is_a6_target(_semantic))
-            and arg0.dtype == core.dtype("fp32")):
-        return _libdevice_elementwise("", "", [arg0], {
+    orig_dtype = arg0.dtype
+    x = _semantic.cast(arg0, core.float32) if orig_dtype != core.float32 else arg0
+    if (_is_a5_target(_semantic) or _is_a6_target(_semantic)
+            or (_is_a3_target(_semantic) and orig_dtype in (core.dtype("fp32"), core.dtype("fp16")))):
+        res = _libdevice_elementwise("", "", [x], {
             (core.dtype("fp32"), ): ("__hmf_cosh_fp32", core.dtype("fp32")),
         }, is_pure=True, workspace=(1, core.float32, True), _semantic=_semantic)
+        return _semantic.cast(res, orig_dtype) if orig_dtype != core.float32 else res
     else:
-        arg0 = _semantic.to_tensor(arg0)
-        exp0 = core.tensor(_semantic.builder.create_exp(arg0.handle), arg0.type)
-        exp1 = _semantic.truediv(1.0, exp0)
-        tmp = _semantic.add(exp0, exp1, True)
-        ret = _semantic.truediv(tmp, 2.0)
-        return ret
+        abs_x = core.tensor(_semantic.builder.create_fabs(x.handle), x.type)
+        # cosh(x) = t + 0.25/t with t = exp(|x| - ln(2)) uses a single exp() without
+        # premature overflow for |x| in [88.72, 89.41].
+        shifted = _semantic.sub(abs_x, 0.6931471805599453, True)
+        t = core.tensor(_semantic.builder.create_exp(shifted.handle), shifted.type)
+        ret = _semantic.add(t, _semantic.truediv(0.25, t), True)
+        return _semantic.cast(ret, orig_dtype) if orig_dtype != core.float32 else ret
 
 
 @core.builtin

@@ -211,7 +211,7 @@ triton.knobs.propagate_env = False  # 之后的赋值不再写回os.environ
 | 字段 | 环境变量 | 默认值 | 取值范围 | 说明 |
 |------|----------|--------|----------|------|
 | `fp32_default` | `TRITON_F32_DEFAULT` | `None` | `None`、`"ieee"`、`"hf32"`、`"tf32"`（映射为 `hf32`） | `tl.dot` 的默认FP32输入精度；`None` 时使用后端默认值 `ieee`。 |
-| `default_fp_fusion` | `TRITON_DEFAULT_FP_FUSION` | `True` | `True` / `False` | 仅NVIDIA和AMD后端读取此项，用于设置 `enable_fp_fusion` 的默认值。Ascend接收 `enable_fp_fusion` 作为兼容字段，其值不控制浮点运算融合。Ascend 950纯SIMT的FMA控制见 `disable_fma`。 |
+| `default_fp_fusion` | `TRITON_DEFAULT_FP_FUSION` | `True` | `True` / `False` | 仅NVIDIA和AMD后端读取此项，用于设置 `enable_fp_fusion` 的默认值。Ascend接收 `enable_fp_fusion` 作为兼容字段，其值不控制浮点运算融合。Ascend 950PR/950DT 纯 SIMT的FMA控制见 `disable_fma`。 |
 
 <a id="knobs-build"></a>
 
@@ -274,7 +274,7 @@ configs = [
 | Triton通用 | `ir_override` | 用给定文件覆盖同扩展名的编译阶段产物。 | `None`；文件路径 | 支持 | 支持 |
 | 编译模式与图优化 | `compile_mode` | `simd` 使用SIMD；`simd_simt_template` 在Atlas A2 products/Atlas A3 products使用SIMD，在Ascend 950PR&950DT products启用模板SIMT子路径；`simt_only` 使用纯SIMT。 | `"simd_simt_template"`；另可选 `"simd"`、`"simt_only"` | 支持前两项 | 支持全部 |
 | 编译模式与图优化 | `enable_graph_optimize` | 控制TTIR Graph Optimization。 | `True`；布尔值 | 支持 | 支持 |
-| 多缓冲 | `multibuffer` | 控制自动多缓冲总开关；`num_stages=1` 也会将其关闭。 | `True`；布尔值 | 支持 | 常规路径 |
+| 多缓冲 | `multibuffer` | 允许编译器交替使用多份缓冲区，使数据搬运与计算重叠；`num_stages=1` 也会将其关闭。 | `True`；布尔值 | 支持 | 常规路径 |
 | 多缓冲 | `multibuffer_mode` | 按 `gm`、`l1`、`l0c`、`ub` 设置多缓冲槽数；`1` 关闭该层多缓冲，大于 `1` 指定槽数。受 `multibuffer` 总开关控制，不能与 `num_stages` 同时显式设置。 | `None`；必须包含四个层级的字典，值为正的32位有符号整数 | 支持 | 常规路径 |
 | 多缓冲 | `set_workspace_multibuffer` | 设置workspace多缓冲级别；显式设置 `multibuffer_mode` 且 `gm>1` 时，NPU IR使用该GM槽数覆盖本值。 | `None`；整数，具体范围由NPU编译器决定 | 支持 | 常规路径 |
 | 同步 | `unit_flag` | 控制HIVM unit-flag同步。 | `None`；布尔值 | 支持 | 常规路径 |

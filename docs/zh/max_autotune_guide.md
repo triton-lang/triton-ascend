@@ -68,7 +68,7 @@ def kernel(
 
 ### 3. 必须导入Ascend backend扩展
 
-与使用 `configs=[]` 自动Tiling一样，`max_autotune` 需要Ascend backend扩展支持。`max_autotune` 需要从Ascend backend模块单独导入：
+与使用 `configs=[]` 自动生成候选分块参数一样，`max_autotune` 需要Ascend backend扩展支持。`max_autotune` 需要从Ascend backend模块单独导入：
 
 ```python
 from triton.backends.ascend.runtime import max_autotune

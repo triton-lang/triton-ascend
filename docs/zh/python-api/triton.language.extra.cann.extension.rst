@@ -3,6 +3,8 @@
 triton.language.extra.cann.extension
 ====================================
 
+Use Ascend extensions for data movement, synchronization and vector operations in a Triton kernel.
+
 .. currentmodule:: triton.language.extra.cann.extension
 
 Core Types

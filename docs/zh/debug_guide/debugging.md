@@ -110,11 +110,11 @@ export TRITON_ALWAYS_COMPILE=1
 即使启用缓存，只要设置了TRITON_DEBUG=1，系统仍会在每次运行时重新生成转储文件（覆盖同名目录中的文件）。但若缓存命中且跳过编译，则可能不会触发IR转换，导致无新dump生成。因此调试时建议同时设置：
 
 ```bash
-# 在运行Triton程序前设置环境变量
+# Set the environment variable before running the Triton program.
 export TRITON_DEBUG=1
 export TRITON_ALWAYS_COMPILE=1
 
-# 运行Triton kernel
+# Run the Triton kernel.
 python your_triton_program.py
 ```
 
@@ -151,7 +151,7 @@ TRITON_DEBUG=1 TRITON_ALWAYS_COMPILE=1 python 01-vector-add.py
 
 ```output
 Dumping intermediate results to ~/.triton/dump/xxx
-# xxx是一串hash的唯一标识符
+# xxx stands for the unique hash in the dump directory name.
 ```
 
 进入该dump路径，查看kernel.ttir.mlir和kernel.ttadapter.mlir。
@@ -269,22 +269,22 @@ TTAdapter IR已完成从Triton抽象到适配昇腾NPU的格式转换。
 2. 在Triton kernel源码中需要检查的位置插入Python断点：
 
     ```python
-    breakpoint()  # Python内置断点函数
+    breakpoint()  # Use the built-in Python breakpoint.
     ```
 
 3. 程序执行到此处会暂停并进入Python调试器（`Pdb`）。可以打印和检查任意中间变量的值：
 
     ```text
-    (Pdb) p tmp0  # 打印变量tmp0的值
+    (Pdb) p tmp0  # Print the value of tmp0.
     ```
 
 - 注：解释器模式会在CPU上执行所有计算，显著降低运行效率。因此，在完成调试或验证后，务必取消设置环境变量TRITON_INTERPRET，或显式将其设为0，确保系统性能不受影响：
 
 ```bash
-# 取消该环境变量
+# Unset the environment variable.
 unset TRITON_INTERPRET
 
-# 显式将其设为0
+# Set the variable to 0 explicitly.
 export TRITON_INTERPRET=0
 ```
 
@@ -321,10 +321,10 @@ export TRITON_INTERPRET=0
        out_ptr0,
        in_ptr0,
        in_ptr1,
-       XBLOCK: tl.constexpr,  # 编译时常量参数
-       USE_FP16: tl.constexpr  # 编译时常量参数
+       XBLOCK: tl.constexpr,  # Compile-time constant
+       USE_FP16: tl.constexpr  # Compile-time constant
    ):
-       # 打印编译时常量参数
+       # Print the compile-time parameters.
        tl.static_print("XBLOCK = ", XBLOCK)
        tl.static_print("USE_FP16 = ", USE_FP16)
 
@@ -332,7 +332,7 @@ export TRITON_INTERPRET=0
        tmp0 = tl.load(in_ptr0 + idx)
        tmp1 = tl.load(in_ptr1 + idx)
 
-       # 打印常量计算结果
+       # Print the result of the compile-time calculation.
        elements_per_thread = XBLOCK // 32
        tl.static_print("Elements per thread = ", elements_per_thread)
 
@@ -343,7 +343,7 @@ export TRITON_INTERPRET=0
 2. 直接运行程序进行编译。
 
    ```bash
-   # static_print在编译期打印，不需要设置环境变量
+   # static_print runs at compile time and requires no environment variable.
    python your_program.py
    ```
 
@@ -365,17 +365,17 @@ export TRITON_INTERPRET=0
         tmp0 = tl.load(in_ptr0 + idx)
         tmp1 = tl.load(in_ptr1 + idx)
         tmp2 = tmp0 + tmp1
-        tl.device_print("tmp2 after addition = ", tmp2)  # 打印中间结果
+        tl.device_print("tmp2 after addition = ", tmp2)  # Print the intermediate result.
         tl.store(out_ptr0 + idx, tmp2)
     ```
 
 2. 设置环境变量`TRITON_DEVICE_PRINT=1`并运行程序，终端将打印出该变量的值。
 
     ```bash
-    # 启用Triton调试输出（包含device_print）
+    # Enable Triton debug output, including device_print.
     export TRITON_DEVICE_PRINT=1
 
-    # 运行Python程序，会在运行阶段看到打印输出
+    # Run the Python program to see the output at runtime.
     python your_program.py
     ```
 
@@ -435,7 +435,7 @@ File "/path/to/triton/ascend/compiler.py", line 123, in compile_fn
 
 ```python
 def compile_fn(ttir):
-    import pdb; pdb.set_trace()  # 兼容所有Python版本
+    import pdb; pdb.set_trace()  # Use pdb directly for compatibility with older Python versions.
 ```
 
 **示例：**

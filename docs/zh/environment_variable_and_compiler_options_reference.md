@@ -70,12 +70,12 @@ TRITON_DEBUG=1 python3 run_kernel.py
 
 ```python
 import triton
-import triton.backends.ascend.runtime  # 触发Ascend后端注册，安装triton.knobs.ascend
+import triton.backends.ascend.runtime  # Register the Ascend backend and expose triton.knobs.ascend.
 
-# 查看一个分组的全部字段和当前取值
+# List all fields in a group and their current values.
 print(triton.knobs.ascend.knobs)
 
-# 读取、修改某个字段
+# Read and update a field.
 print(triton.knobs.compilation.dump_ir)
 triton.knobs.ascend.device_print = True
 ```
@@ -97,7 +97,7 @@ triton.knobs.ascend.device_print = True
 with triton.knobs.ascend.scope():
     triton.knobs.ascend.device_print = True
     kernel[grid](x, y, out)
-# 退出with块后恢复
+# The previous setting is restored after the with block.
 ```
 
 #### 模块级字段
@@ -105,7 +105,7 @@ with triton.knobs.ascend.scope():
 `propagate_env` 作用于 `triton.knobs` 整体，不属于任何分组，也没有对应环境变量，只能通过Python赋值：
 
 ```python
-triton.knobs.propagate_env = False  # 之后的赋值不再写回os.environ
+triton.knobs.propagate_env = False  # Subsequent assignments no longer update os.environ.
 ```
 
 | 字段 | 环境变量 | 默认值 | 取值范围 | 说明 |

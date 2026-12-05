@@ -171,7 +171,7 @@ pip install -e . --extra-index-url=https://repo.huaweicloud.com/repository/pypi/
 **镜像使用**
 
 ```bash
-# 以 `3.6.0-cann9.2.0-torch_npu2.10.0.post7-910b-ubuntu24.04-py3.11` 为例
+# Example image tag: 3.6.0-cann9.2.0-torch_npu2.10.0.post7-910b-ubuntu24.04-py3.11
 docker run -u 0 -dit --shm-size=512g --name=triton-ascend_container \
 --security-opt seccomp=unconfined \
 --device=/dev/davinci0 \
@@ -187,7 +187,7 @@ docker run -u 0 -dit --shm-size=512g --name=triton-ascend_container \
 quay.io/ascend/triton:3.6.0-cann9.2.0-torch_npu2.10.0.post7-910b-ubuntu24.04-py3.11 \
 /bin/bash
 
-# 镜像已安装运行算子所需的基础组件（CANN、torch_npu、Triton-Ascend等），可直接运行样例
+# The image includes CANN, torch_npu, and Triton Ascend, so the examples are ready to run.
 docker exec -u root -it triton-ascend_container /bin/bash
 ```
 
@@ -212,11 +212,11 @@ triton-ascend version: 版本号
 说明Triton Ascend包安装成功了。继续运行tutorials中向量加法示例验证后端是否编译成功。向量加法示例：[01-vector-add.py](https://github.com/triton-lang/triton-ascend/blob/main/third_party/ascend/tutorials/01-vector-add.py)。
 
 ```bash
-# 设置CANN环境变量（以root用户默认安装路径`/usr/local/Ascend`为例）
+# Set up the CANN environment for the default root installation in /usr/local/Ascend.
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
-# 拉取triton-ascend源码仓及用例（使用源码安装Triton-Ascend的无需重复拉取）
+# Clone the triton-ascend repository and examples. Skip this step if you already have the source checkout.
 git clone https://github.com/triton-lang/triton-ascend.git
-# 运行tutorials示例
+# Run the tutorial example.
 python3 ./triton-ascend/third_party/ascend/tutorials/01-vector-add.py
 ```
 
@@ -234,11 +234,11 @@ The maximum difference between torch and triton is 0.0
 源码仓中提供了单OP测试用例，位于`third_party/ascend/unittest/pytest_ut`目录下。
 
 ```bash
-# 设置CANN环境变量（以root用户默认安装路径`/usr/local/Ascend`为例）
+# Set up the CANN environment for the default root installation in /usr/local/Ascend.
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
-# 安装pytest工具，如果有则跳过这一步
+# Install pytest if needed.
 pip install pytest pytest-xdist
-# 运行单个测试用例（以向量加法测试用例为例）
+# Run a single test, using vector addition as an example.
 python -m pytest third_party/ascend/unittest/pytest_ut/test_add.py
 ```
 
@@ -252,13 +252,13 @@ third_party/ascend/unittest/pytest_ut/test_add.py ......
 如需运行全部测试用例以及打印测试过程信息，可参考以下相关命令：
 
 ```bash
-# 串行运行全部用例
+# Run all tests sequentially.
 python -m pytest third_party/ascend/unittest/pytest_ut
 
-# 并行运行全部用例，加速测试（需安装pytest-xdist）
+# Run tests in parallel with pytest-xdist.
 python -m pytest -n 8 third_party/ascend/unittest/pytest_ut
 
-# 打印测试过程详细信息
+# Show detailed test output.
 python -m pytest -sv -n 8 third_party/ascend/unittest/pytest_ut
 ```
 

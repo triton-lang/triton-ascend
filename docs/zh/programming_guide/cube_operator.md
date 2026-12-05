@@ -19,8 +19,8 @@ import triton
 import triton.language as tl
 
 @triton.jit
-# Cube矩阵乘kernel：输入A[M,K]、B[K,N]，输出C[M,N]，沿K维分块用tl.dot累加到fp32累加器
-# stride_*为A/B/C各维步长，BLOCK_M/N/K为单次搬运与计算的分块大小
+# Cube matmul: multiply A[M, K] by B[K, N] and accumulate K tiles into C[M, N] in FP32 with tl.dot.
+# stride_* gives the per-dimension strides of A, B, and C. BLOCK_M, BLOCK_N, and BLOCK_K define the tile sizes.
 def matmul_kernel(a_ptr, b_ptr, c_ptr,
                   M, N, K,
                   stride_am, stride_ak,

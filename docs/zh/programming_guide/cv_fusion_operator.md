@@ -14,11 +14,11 @@ CV融合算子指同一个算子中同时使用Cube Core和Vector Core：Cube Co
 示例结构：
 
 ```python
-# 在matmul kernel内部，K循环完成后得到fp32 accumulator。
-acc = tl.dot(a, b, acc)  # a、b 分别为 M×K 和 K×N 的输入块，acc 为 M×N 的 FP32 累加块。
+# In the matmul kernel, acc holds the FP32 accumulation after the K loop.
+acc = tl.dot(a, b, acc)  # a and b are M-by-K and K-by-N input tiles. acc is the M-by-N FP32 accumulator tile.
 
-# 在写回前融合轻量Vector后处理。
-acc = tl.where(acc >= 0, acc, 0.01 * acc)  # Leaky ReLU 的负半轴斜率取 0.01
+# Fuse the lightweight vector operations before storing the result.
+acc = tl.where(acc >= 0, acc, 0.01 * acc)  # Use 0.01 as the negative slope for Leaky ReLU.
 c = acc.to(tl.float16)
 
 offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)

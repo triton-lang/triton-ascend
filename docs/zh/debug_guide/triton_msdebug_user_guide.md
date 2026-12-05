@@ -149,7 +149,7 @@ def add_kernel(
     offsets = block_start + tl.arange(0, BLOCK_SIZE)
     mask = offsets < n_elements
 
-    x = tl.load(x_ptr + offsets, mask=mask)  # BREAK_X：在这行设置设备源码断点
+    x = tl.load(x_ptr + offsets, mask=mask)  # BREAK_X: Set a device source breakpoint on this line.
     y = tl.load(y_ptr + offsets, mask=mask)
 
     output = x + y

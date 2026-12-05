@@ -67,11 +67,11 @@ import triton.language as tl
 
 
 def test_vector_add(n, dtype):
-    # 1. 输入数据
+    # 1. Prepare the inputs.
     x = torch.randn(n, dtype=dtype, device="cpu")
     y = torch.randn(n, dtype=dtype, device="cpu")
 
-    # 2. 参考结果（PyTorch CPU）
+    # 2. Compute the reference result with PyTorch on the CPU.
     torch_ref = x + y
 
     # 3. Triton kernel
@@ -91,10 +91,10 @@ def test_vector_add(n, dtype):
 
     triton_cal = triton_func(x, y)
 
-    # 4. 精度对比（compare_precision 定义见第 2 节，需先定义）
+    # 4. Compare the results using compare_precision from section 2.
     compare_precision(triton_cal.cpu(), torch_ref)
 
-# 5. 运行测试
+# 5. Run the test.
 test_vector_add(16, torch.float16)
 ```
 

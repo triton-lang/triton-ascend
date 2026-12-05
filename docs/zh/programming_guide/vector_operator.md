@@ -17,7 +17,7 @@ Vector 算子由向量核（Vector Core）执行，典型形态包括逐元素�
 import triton
 import triton.language as tl
 
-# 逐元素向量相加Kernel：x_ptr、y_ptr为输入地址，out_ptr为输出地址，n_elements为元素总数，BLOCK_SIZE为单个tile的元素数（受UB容量约束）
+# Elementwise vector addition: x_ptr and y_ptr point to the inputs, out_ptr to the output, and n_elements gives the vector length. BLOCK_SIZE is the number of elements per tile, limited by UB capacity.
 @triton.jit
 def add_kernel(x_ptr, y_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
     pid = tl.program_id(0)
@@ -57,7 +57,7 @@ def add_kernel(x_ptr, y_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
 典型的UB预算思路如下：
 
 ```python
-# 获取NPU硬件属性，详见“通用多核任务并行”一节
+# Query the NPU hardware properties as described in the multi-core task parallelism section.
 import torch_npu
 import triton
 import triton.runtime.driver as driver
@@ -66,7 +66,7 @@ properties = driver.active.utils.get_device_properties(device)
 num_core = properties["num_vectorcore"]
 
 block_size = triton.cdiv(indices_length, num_core)
-align_elems = 32 // element_bytes  # 将连续搬运的 32 字节换算为当前数据类型的元素数
+align_elems = 32 // element_bytes  # Convert a contiguous 32-byte transfer to an element count for the current dtype.
 block_x = triton.cdiv(min(num_columns, max_block_x), align_elems) * align_elems
 sub_block_size = max((ub_budget - block_x * element_bytes) //
                      (block_x * element_bytes + index_bytes), 1)

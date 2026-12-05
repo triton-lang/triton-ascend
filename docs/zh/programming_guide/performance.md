@@ -1405,7 +1405,7 @@
           y = x * 0.5 * (1.0 + libdevice.tanh(0.7978845608028654 * (x + 0.044715 * x * x * x)))
           tl.store(y_ptr + offs, y)  # no mask
 
-  # 每种形状分别比较始终加掩码和条件加掩码的结果。
+  # Check both the always-masked and conditionally masked kernels against the reference for each shape.
   for n_cols in (240, 256):
       block = 128
       x = torch.linspace(-4, 4, n_cols, dtype=torch.float32)

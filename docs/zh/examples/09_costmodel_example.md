@@ -43,7 +43,7 @@ def make_ttir(kernel, signature, constants):
 
     options = backend.parse_options(
         {
-            # num_warps=8 表示每个 CTA 使用 8 个 warp；num_stages 控制流水级数；multibuffer 关闭多缓冲；compile_mode 指定 simd 编译模式，上述选项共同决定生成 TTIR 的结果与预测耗时
+            # Each CTA uses eight warps. num_stages sets the pipeline depth, multibuffer disables multibuffering here, and compile_mode selects SIMD. These options affect the TTIR and the predicted latency.
             "num_warps": 8,
             "num_stages": 2,
             "debug": False,
@@ -79,8 +79,8 @@ for cfg in configs:
         {
             "config": cfg["name"],
             "ttir": ttir,
-            # n_elements是signature中的第4个参数，对应TTIR里的 %arg3。
-            # pid_x给tl.program_id(0) 一个静态估算值。
+            # n_elements is the fourth signature argument, corresponding to %arg3 in the TTIR.
+            # pid_x supplies a static estimate for tl.program_id(0).
             "arg_bindings": f"arg3={n_elements},pid_x=0",
         }
     )
@@ -100,7 +100,7 @@ for config, latency_us in sorted(latencies.items(), key=lambda item: item[1]):
 调用 `make_ttir` 生成的TTIR示例（截取关键部分）：
 
 ```output
-// BLOCK_SIZE=1024 时，每个 program 计算自己的 1024 个元素偏移；其余加载、加法和存储略。
+// With BLOCK_SIZE=1024, each program computes offsets for its own 1024 elements. Loads, addition, and stores are omitted.
 %pid = tt.get_program_id x : i32
 %width = arith.constant 1024 : i32
 %start = arith.muli %pid, %width : i32

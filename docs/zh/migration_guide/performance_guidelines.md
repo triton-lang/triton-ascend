@@ -25,13 +25,13 @@ Triton算子在NPU上执行时，为了提升性能，NPU底层提供多缓冲�
     ```python
     @triton.jit
     def alloc_extend_kernel(
-            pre_lens_ptr,     # [Tensor] 各请求已完成token数的指针
-            seq_lens_ptr,    # [Tensor] 各请求当前总token数的指针
-            free_page_ptr,    # [Tensor] 空闲page索引表的指针
-            out_indices,         # [Tensor] 输出token到page的映射索引
-            bs_upper: tl.constexpr,  # [Scalar] batch上界，参与mask计算
-            page_size: tl.constexpr,         # [Scalar] 每页可容纳的token数
-            max_num_extend_tokens: tl.constexpr,  # [Scalar] 最大extend token数
+            pre_lens_ptr,     # [Tensor] Pointer to the completed token count for each request.
+            seq_lens_ptr,    # [Tensor] Pointer to the current total token count for each request.
+            free_page_ptr,    # [Tensor] Pointer to the free page index table.
+            out_indices,         # [Tensor] Output indices mapping tokens to pages.
+            bs_upper: tl.constexpr,  # [Scalar] Upper bound on the batch size, used in the mask.
+            page_size: tl.constexpr,         # [Scalar] Number of tokens per page.
+            max_num_extend_tokens: tl.constexpr,  # [Scalar] Maximum number of extension tokens.
             BLOCK_SIZE: tl.constexpr = 1024, # Add Param BLOCK_SIZE
     ):
         pid = tl.program_id(0)
@@ -159,7 +159,7 @@ Atlas A2系列产品、Atlas A3系列产品向量运算单元的部分运算操�
         Out = Out + row * stride_out_row + group_n * N
 
         cols = tl.arange(0, BLOCK_N)
-        # FP32 可精确表示到 2**24 的整数；本示例要求所有列索引及 N 在此范围内。
+        # FP32 represents integers exactly up to 2**24. This example requires all column indices and N to be in that range.
         mask = cols.to(tl.float32) < N
         x = tl.load(X + cols, mask=mask, other=0.0).to(tl.float32)
 

@@ -242,13 +242,13 @@ Ascend 950PR&950DT系列产品在SIMD路径之外增加SIMT能力，用于加速
 用法示例：
 
 ```python
-# 纯SIMD
+# SIMD only
 kernel[grid](..., compile_mode="simd")
 
-# 混合（默认；Ascend 950PR&950DT系列产品 上离散访存优先走SIMT）
+# Mixed mode (default): prefer SIMT for noncontiguous memory accesses on Ascend 950PR/950DT.
 kernel[grid](..., compile_mode="simd_simt_template")
 
-# 纯SIMT
+# SIMT only
 kernel[grid](..., compile_mode="simt_only", num_warps=32)
 ```
 
@@ -260,10 +260,10 @@ flowchart TD
     A --> C["simd_simt_template"]
     A --> D["simt_only"]
 
-    %% simt_only分支
+    %% simt_only branch
     D --> D1[直接下发Triton IR，纯SIMT编译，Triton IR → AscendNPU IR]
 
-    %% simd完整链路
+    %% SIMD pipeline
     B --> B1[discrete-mask-access-conversion]
     B1 --> B2[拆成连续/离散后用SIMD方式处理]
     B2 --> B3[triton-to-unstructured]
@@ -271,7 +271,7 @@ flowchart TD
     B4 --> B5[TritonToLinalg]
     B5 --> B6[AscendNPU IR]
 
-    %% simd_simt_template完整链路
+    %% simd_simt_template pipeline
     C --> C1[discrete-mask-access-conversion]
     C1 --> C2[满足条件打上标记，下发下层SIMT处理]
     C2 --> C3[triton-to-unstructured]
@@ -280,14 +280,14 @@ flowchart TD
     C4 -- 否 --> C5[回退标量循环]
     C5 --> B5
 
-    %% 样式定义（低饱和度钢蓝 / 青灰 / 中性灰，稳重严肃）
+    %% Define the muted steel-blue, teal-gray, and neutral-gray styles.
     classDef root fill:#d6dee8,stroke:#2c4257,stroke-width:2px,color:#1f2d3d
     classDef mode fill:#e4eaf1,stroke:#3c5872,color:#1f2d3d
     classDef pass fill:#eef2f6,stroke:#4d6580,color:#23303d
     classDef logic fill:#f0f3f2,stroke:#5f7a72,color:#26322d
     classDef simtOnly fill:#f1f1f1,stroke:#707070,color:#2b2b2b
 
-    %% 绑定样式
+    %% Apply styles to the nodes.
     class A root
     class B,C mode
     class B1,C1,B3,C3,B5,B6 pass

@@ -59,8 +59,8 @@ import triton.language as tl
 def kernel(C, A, B, M, N, K,
            stride_cm, stride_cn, stride_am, stride_ak, stride_bk, stride_bn,
            BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr):
-    # A[M,K] 与 B[K,N] 相乘后写入 C[M,N]；六个 stride 以元素为单位。
-    # 每个 program 负责一个输出块，K 维尾部以零填充，M/N 边界在写回时屏蔽。
+    # Multiply A[M,K] by B[K,N] and store the result in C[M,N]. All six strides are in elements.
+    # Each program computes one output tile. Zero-pad the final K tile and mask stores at the M and N boundaries.
     pid_m = tl.program_id(0)
     pid_n = tl.program_id(1)
     offs_am = (pid_m * BLOCK_M + tl.arange(0, BLOCK_M)) % M
@@ -140,7 +140,7 @@ static uint16_t fp16_from_int(int v) {
     unsigned a = (unsigned)(v < 0 ? -v : v);
     if (a == 0) return sign;
     int e = 31 - __builtin_clz(a);
-    unsigned mant = ((a << 10) >> e) & 0x3FFu;/* 10位尾数掩码 */
+    unsigned mant = ((a << 10) >> e) & 0x3FFu;/* 10-bit mantissa mask */
     return (uint16_t)(sign | ((uint16_t)(e + 15) << 10) | (uint16_t)mant);
 }
 

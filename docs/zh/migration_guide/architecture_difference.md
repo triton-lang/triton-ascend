@@ -20,7 +20,7 @@ NPU的Vector核、Cube核是物理核，不同代际硬件核数不同。未启�
 在调用Triton内核函数时，通过设置launch参数控制使用的核数量。以GELU算子为例：
 
 ```Python
-triton_gelu[n, 1, 1](...)  # 第一个参数表示使用的核数，n表示使用n个核
+triton_gelu[n, 1, 1](...)  # The first grid dimension specifies the core count. Here it is n.
 ```
 
 通过对核数的调优，可实现对所有计算资源的充分调度和利用，从而最大化并行度与吞吐量。未启用 `auto-blockify`（见下节）时，启动grid的核数需小于等于AI Core总数（同时grid各维度大小受65,535上限约束）。
@@ -89,7 +89,7 @@ import torch_npu
 import triton
 import triton.language as tl
 
-# 定义triton_kernel核函数
+# Define triton_kernel.
 @triton.jit
 def triton_easy_kernel(in_ptr0, out_ptr0, NUMEL: tl.constexpr):
     idx_block = tl.arange(0, NUMEL)
@@ -97,7 +97,7 @@ def triton_easy_kernel(in_ptr0, out_ptr0, NUMEL: tl.constexpr):
     ret = x * 0.5 * (1.0 + tl.erf(x / tl.sqrt(2.0)))
     tl.store(out_ptr0 + idx_block, ret)
 
-# 调用triton_kernel核函数
+# Launch triton_kernel.
 x0 = torch.rand(32768, device='npu')
 out1 = torch.empty_like(x0)
 triton_easy_kernel[1, 1, 1](x0, out1, x0.numel())
@@ -124,7 +124,7 @@ import torch_npu
 import triton
 import triton.language as tl
 
-# 定义triton_kernel核函数
+# Define triton_kernel.
 @triton.jit
 def triton_better_kernel(in_ptr0, out_ptr0, xnumel, XBLOCK: tl.constexpr, XBLOCK_SUB: tl.constexpr):
     xoffset = tl.program_id(0) * XBLOCK
@@ -140,7 +140,7 @@ xblock = 32768
 xblock_sub = 8192
 x0 = torch.rand(ncore * xblock, device='npu')
 out1 = torch.empty_like(x0)
-# 调用triton_kernel核函数
+# Launch triton_kernel.
 triton_better_kernel[ncore, 1, 1](x0, out1, x0.numel(), xblock, xblock_sub)
 ```
 
@@ -162,7 +162,7 @@ triton_better_kernel[ncore, 1, 1](x0, out1, x0.numel(), xblock, xblock_sub)
 import triton
 
 def get_autotune_config():
-    # XS 是每个程序处理的元素数。
+    # XS is the number of elements per program.
     return [triton.Config({'XS': 128, 'multibuffer': True})]
 ```
 

@@ -41,11 +41,11 @@ pip install triton-ascend --extra-index-url=https://mirrors.huaweicloud.com/asce
 > ⚠️ 下述命令需在bash环境下执行。若使用POSIX sh，请将 `source` 替换为 `.`。
 
 ```bash
-# 设置CANN环境变量（以root用户默认安装路径/usr/local/Ascend为例）
+# Set up the CANN environment for the default root installation in /usr/local/Ascend.
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
-# 拉取triton-ascend源码仓及用例
+# Clone the triton-ascend repository and examples.
 git clone https://github.com/triton-lang/triton-ascend.git
-# 运行tutorials示例
+# Run the tutorial example.
 cd triton-ascend
 python3 third_party/ascend/tutorials/01-vector-add.py
 ```

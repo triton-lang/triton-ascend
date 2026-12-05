@@ -100,10 +100,10 @@ if __name__ == "__main__":
 您可以传入单个可调用对象，也可以传入可调用对象的列表：
 
 ```python
-# 单个函数: 返回浮点数
+# For one callable, do_bench_npu returns a float.
 time_ms = do_bench_npu(fn_A)
 
-# 多个函数: 返回浮点数列表
+# For a list of callables, do_bench_npu returns a list of floats.
 times_ms = do_bench_npu([fn_A, fn_B, fn_C])
 ```
 

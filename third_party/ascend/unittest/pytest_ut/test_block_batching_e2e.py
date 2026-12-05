@@ -18,6 +18,43 @@ def pointwise(X, Y, N: tl.constexpr, B: tl.constexpr):
 
 
 @triton.jit
+def indirect_scatter_rows(X, Rows, Y, B: tl.constexpr):
+    rows = tl.program_id(0) * 2 + tl.arange(0, 2)
+    col = tl.arange(0, B)
+    x = tl.load(X + rows[:, None] * B + col[None, :])
+    for k in range(2):
+        dst = tl.load(Rows + rows * 2 + k)
+        tl.store(Y + dst[:, None] * B + col[None, :], x)
+
+
+def test_static_decline_reuses_bundle_without_launch_preparation(monkeypatch):
+    require_batching_target(monkeypatch)
+    from triton.backends.ascend import block_batching
+
+    indirect_scatter_rows.device_caches.clear()
+    x = torch.randn((512, 32), device="npu")
+    rows = torch.randperm(1024, device="npu", dtype=torch.int32)
+    y = torch.empty((1024, 32), device="npu")
+    first = indirect_scatter_rows[(128, )](x, rows, y, B=32)
+    assert first._block_auto_static_decline
+    torch.testing.assert_close(y[rows[:512].long()], x[:256].repeat_interleave(2, dim=0), rtol=0, atol=0)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("static refusal repeated automatic launch preparation")
+
+    monkeypatch.setattr(block_batching, "_argument", forbidden)
+    monkeypatch.setattr(block_batching.json, "dumps", forbidden)
+    monkeypatch.setattr(indirect_scatter_rows, "_do_compile", forbidden)
+    rows = torch.randperm(1024, device="npu", dtype=torch.int32)
+    for grid in ((256, ), [256], lambda _: (256, )):
+        result = indirect_scatter_rows[grid](x, rows, y, B=32)
+        assert result is first
+        assert result.last_launch["applied_factor"] == 1
+        assert result.last_launch["original_grid"] == (256, 1, 1)
+        torch.testing.assert_close(y[rows.long()], x.repeat_interleave(2, dim=0), rtol=0, atol=0)
+
+
+@triton.jit
 def grid_values(Y):
     x, y, z = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     gx, gy, gz = tl.num_programs(0), tl.num_programs(1), tl.num_programs(2)

@@ -22,10 +22,10 @@ import triton.language as tl
 # Cube矩阵乘kernel：输入A[M,K]、B[K,N]，输出C[M,N]，沿K维分块用tl.dot累加到fp32累加器
 # stride_*为A/B/C各维步长，BLOCK_M/N/K为单次搬运与计算的分块大小
 def matmul_kernel(a_ptr, b_ptr, c_ptr,
-                  M: tl.constexpr, N: tl.constexpr, K: tl.constexpr,
-                  stride_am: tl.constexpr, stride_ak: tl.constexpr,
-                  stride_bk: tl.constexpr, stride_bn: tl.constexpr,
-                  stride_cm: tl.constexpr, stride_cn: tl.constexpr,
+                  M, N, K,
+                  stride_am, stride_ak,
+                  stride_bk, stride_bn,
+                  stride_cm, stride_cn,
                   BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr):
     pid = tl.program_id(0)
     num_pid_n = tl.cdiv(N, BLOCK_N)

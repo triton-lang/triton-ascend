@@ -34,6 +34,18 @@ add_triton_ut(
   LIBS MLIRIR
 )
 
+add_triton_ut(
+  NAME TestBlockPtrBaseOp
+  SRCS TritonControlFlowOpt/BlockPtrBaseOpTest.cpp
+  LIBS
+    TritonControlFlowOpt
+    TritonNvidiaGPUTransforms
+    TritonAscendIR
+    BiShengIRAnnotationDialect
+    BiShengIRHIVMDialect
+    MLIRParser
+)
+
 # The owned-fact codec and the affine profile acceptance domain are pinned by
 # two regressions that provide their own main() and deliberately link no MLIR,
 # so they cannot go through add_triton_ut (which links GTest's main). They were

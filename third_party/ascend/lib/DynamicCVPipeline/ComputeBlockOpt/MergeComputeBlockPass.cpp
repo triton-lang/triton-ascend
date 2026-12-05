@@ -169,16 +169,44 @@ static void collectAllDeps(Operation *startOp,
   }
 }
 
-/// Returns Load in CubePre that Cube depends on.
-/// only to_tensor ops whose feeding memref.copy loads data from GM (external
-/// func argument).
+/// Check if the memref.copy feeding \p toTensor (the copy writing the buffer
+/// consumed by to_tensor) loads its data from global memory (external func
+/// argument). If no feeding copy is found, the to_tensor itself is
+/// considered to come from global memory.
+static bool
+isToTensorFedByGlobalCopy(bufferization::ToTensorOp toTensor,
+                          const CVPipeline::MemoryDependenceGraph &memGraph) {
+  for (Operation *def : memGraph.getMemDefs(toTensor.getOperation())) {
+    auto copyOp = dyn_cast<memref::CopyOp>(def);
+    if (!copyOp) {
+      continue;
+    }
+    SetVector<Operation *> viewOps;
+    if (!CVPipeline::collectViewOpsAndCheckGlobalMemory(copyOp.getSource(),
+                                                        viewOps)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/// Find the load values on which the downstream CUBE block depends.
+/// For the legacy pipeline, trace raw to_tensor ops back to their GM copy.
 static SmallVector<Operation *>
 findLoadDeps(const ComputeBlock *cubePre,
-             const DenseSet<Operation *> &edgeSrcOps) {
+             const DenseSet<Operation *> &edgeSrcOps,
+             const CVPipeline::MemoryDependenceGraph &memGraph) {
   SmallVector<Operation *> result;
   for (Operation *srcOp : edgeSrcOps) {
-    if (CVPipeline::isLoadScope(srcOp) &&
-        llvm::is_contained(cubePre->ops, srcOp)) {
+    if (!llvm::is_contained(cubePre->ops, srcOp)) {
+      continue;
+    }
+    if (CVPipeline::usesLegacyLoadPipeline(srcOp)) {
+      auto toTensor = dyn_cast<bufferization::ToTensorOp>(srcOp);
+      if (toTensor && isToTensorFedByGlobalCopy(toTensor, memGraph)) {
+        result.push_back(srcOp);
+      }
+    } else if (CVPipeline::isLoadScope(srcOp)) {
       result.push_back(srcOp);
     }
   }
@@ -362,7 +390,7 @@ tryCloneFromCubePre(const VectorMergeEdge &edge,
   SmallVector<Operation *> loadOps;
   auto edgeIt = cube->inEdgeSrcOps.find(cubePre);
   if (edgeIt != cube->inEdgeSrcOps.end()) {
-    loadOps = findLoadDeps(cubePre, edgeIt->second);
+    loadOps = findLoadDeps(cubePre, edgeIt->second, memGraph);
   }
   if (loadOps.empty()) {
     LOG_DEBUG("Cube(" << cube->id << ") depends on CubePre(" << cubePre->id

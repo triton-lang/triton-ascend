@@ -191,6 +191,32 @@ void OpClassifierPass::markCube(Operation *op) {
   }
 }
 
+static bool isExtractedLoadStoreRelated(Operation *op) {
+  if (!op) {
+    return false;
+  }
+  return llvm::TypeSwitch<Operation *, bool>(op)
+      .Case([](bufferization::ToTensorOp toTensorOp) {
+        return isExtractedLoadStoreRelated(
+            toTensorOp.getBuffer().getDefiningOp());
+      })
+      .Case([](memref::AllocOp allocOp) {
+        Value memref = allocOp.getMemref();
+        for (auto user : memref.getUsers()) {
+          auto forOp = user->getParentOfType<scf::ForOp>();
+          if (forOp && forOp->hasAttr(hivm::ExtractLoadStoreAttr)) {
+            return true;
+          }
+        }
+        return false;
+      })
+      .Case([](ViewLikeOpInterface viewOp) {
+        return isExtractedLoadStoreRelated(
+            viewOp.getViewSource().getDefiningOp());
+      })
+      .Default([](auto) { return false; });
+}
+
 // ============================================================================
 // Pattern: load unit -> matmul (Upstream)
 // ============================================================================
@@ -217,6 +243,11 @@ void OpClassifierPass::matchLoadPattern(Operation *def) {
   // keeps its raw to_tensor and reaches this fallback by design.
   auto toTensorOp = dyn_cast<bufferization::ToTensorOp>(def);
   if (!toTensorOp) {
+    return;
+  }
+
+  if (CVPipeline::usesLegacyLoadPipeline(getOperation()) &&
+      isExtractedLoadStoreRelated(toTensorOp)) {
     return;
   }
 
@@ -282,9 +313,10 @@ void OpClassifierPass::matchTransposePattern(Operation *def) {
 
   markCube(transposeOp);
 
+  const bool legacy = CVPipeline::usesLegacyLoadPipeline(getOperation());
   // CUBE-seed gate on the defining op of an operand.
-  auto shouldMarkCubeSeed = [](Operation *opDef) -> bool {
-    if (!opDef) {
+  auto shouldMarkCubeSeed = [legacy](Operation *opDef) -> bool {
+    if (!opDef || (legacy && isExtractedLoadStoreRelated(opDef))) {
       return false;
     }
     return (isa<bufferization::BufferizationDialect>(opDef->getDialect()) &&
@@ -518,7 +550,6 @@ void OpClassifierPass::matchExtractSlicePattern(Operation *user,
     return;
   }
 
-  // Preserve the original matching for slices in the matmul's block.
   if (sameBlock) {
     markCube(extractSliceOp);
     cubeSeeds.push_back(extractSliceOp);
@@ -907,6 +938,10 @@ bool OpClassifierPass::shouldSkipCubeUpstream(Operation *op) {
   if (isInsideNestedLinalgRegion(op)) {
     LLVM_DEBUG(DBGS() << "skip " << op->getName().getStringRef()
                       << ": inside linalg block\n");
+    return true;
+  }
+  if (CVPipeline::usesLegacyLoadPipeline(getOperation()) &&
+      isExtractedLoadStoreRelated(op)) {
     return true;
   }
   if (isa<scf::ForOp, scf::WhileOp, scf::IfOp>(op)) {

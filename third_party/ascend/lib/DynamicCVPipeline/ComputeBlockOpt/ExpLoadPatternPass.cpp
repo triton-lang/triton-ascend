@@ -72,14 +72,13 @@ static bool isExpLike(Operation *op) {
 /// The ops of a load unit that PackMemref left unpacked.
 /// That is the raw `alloc -> memref.copy -> to_tensor` chain behind
 /// `loadValue`.
-/// Post: fails unless every op of the chain already sits in \p blockId, which
-/// is what lets the whole unit travel to another block.
+/// The caller has checked the block ID of the op defining \p loadValue.
 static bool collectRawLoadUnit(Value loadValue,
                                CVPipeline::ComputeBlockIdManager &bm,
                                int blockId,
                                SmallVectorImpl<Operation *> &loadOps) {
   auto toTensorOp = loadValue.getDefiningOp<bufferization::ToTensorOp>();
-  if (!toTensorOp || bm.getBlockIdByOp(toTensorOp) != blockId) {
+  if (!toTensorOp) {
     return false;
   }
 

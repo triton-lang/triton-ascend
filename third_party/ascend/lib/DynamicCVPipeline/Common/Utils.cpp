@@ -118,6 +118,14 @@ void setFallbackAttr(ModuleOp module, int errorCode) {
                   builder.getI32IntegerAttr(errorCode));
 }
 
+bool usesLegacyLoadPipeline(Operation *op) {
+  auto module = dyn_cast<ModuleOp>(op);
+  if (!module) {
+    module = op->getParentOfType<ModuleOp>();
+  }
+  return module && module->hasAttr(kLegacyLoadPipeline);
+}
+
 bool hasFallbackAttr(ModuleOp module) {
   return module->hasAttr(CVPipeline::ERRCODE_ATTR);
 }
@@ -287,11 +295,12 @@ static CoreType getCoreTypeOfSimpleOpOrCfImpl(Operation *op) {
   CoreType coreType = CoreType::UNDETERMINED;
   Operation *failingOp = nullptr;
 
+  const bool legacy = usesLegacyLoadPipeline(op);
   // Recurse through control flow, but keep packed scopes atomic: they do
   // implement RegionBranchOpInterface, yet only their shell is classified.
   op->walk<WalkOrder::PreOrder>([&](Operation *subOp) -> WalkResult {
     if ((llvm::isa<RegionBranchOpInterface>(subOp) &&
-         !llvm::isa<scope::ScopeOp>(subOp)) ||
+         (legacy || !llvm::isa<scope::ScopeOp>(subOp))) ||
         subOp->hasTrait<OpTrait::IsTerminator>()) {
       return WalkResult::advance();
     }

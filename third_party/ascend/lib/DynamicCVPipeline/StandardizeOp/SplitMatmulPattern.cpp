@@ -560,8 +560,7 @@ static bool shouldSplitByInput(linalg::MatmulOp matmulOp, Value &outerOutValue,
     return false;
   }
 
-  if (operationIsFillZero(outerInValue.getDefiningOp()) ||
-      llvm::isa<tensor::EmptyOp>(outerInValue.getDefiningOp())) {
+  if (operationIsFillZero(outerInOp)) {
     LOG_DEBUG("Not split because bias is zero. " << matmulOp);
     return false;
   }

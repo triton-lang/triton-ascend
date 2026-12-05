@@ -69,6 +69,7 @@ private:
   mlir::Block *parentBlock = nullptr;
   bool includeParent = true;
   bool collectImpure = false;
+  bool legacy = false;
   llvm::ArrayRef<Operation *> ops;
   llvm::SetVector<Operation *> scalarOps;
 };

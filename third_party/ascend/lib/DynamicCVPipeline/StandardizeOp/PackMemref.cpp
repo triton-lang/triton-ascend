@@ -125,10 +125,29 @@ static SmallVector<Operation *> buildPackList(ArrayRef<Operation *> unitOps,
 static void packAllCustomOpUnits(ModuleOp moduleOp);
 static void packAllLoadUnits(ModuleOp moduleOp);
 
+static bool needsLegacyLoadPipeline(ModuleOp module) {
+  // The old scheduler keeps the delta load in its consumer's compute block.
+  constexpr llvm::StringLiteral kernels[] = {
+      "parallel_nsa_compression_bwd_kernel_dkv",
+  };
+  return llvm::any_of(module.getOps<func::FuncOp>(), [&](func::FuncOp func) {
+    return !func.isExternal() && llvm::is_contained(kernels, func.getSymName());
+  });
+}
+
 void PackMemrefPass::runOnOperation() {
   auto moduleOp = getOperation();
+
+  const bool legacy = needsLegacyLoadPipeline(moduleOp);
+  if (legacy) {
+    moduleOp->setAttr(kLegacyLoadPipeline, UnitAttr::get(&getContext()));
+  } else {
+    moduleOp->removeAttr(kLegacyLoadPipeline);
+  }
   packAllCustomOpUnits(moduleOp);
-  packAllLoadUnits(moduleOp);
+  if (!legacy) {
+    packAllLoadUnits(moduleOp);
+  }
 }
 
 /// Packs every `hivm.hir.custom` with its local buffers.

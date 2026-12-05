@@ -1,5 +1,6 @@
 // RUN: triton-opt --ssbuf-standardize-op-pack-memref %s | FileCheck %s --check-prefix=PACK
 // RUN: triton-opt --ssbuf-standardize-op-pack-memref --op-classifier %s | FileCheck %s --check-prefix=CORE
+// RUN: sed 's/@ordinary_annotation_matmul_input(/@parallel_nsa_compression_bwd_kernel_dkv(/' %s | triton-opt --ssbuf-standardize-op-pack-memref --op-classifier | FileCheck %s --check-prefix=LEGACY --implicit-check-not=scope.scope
 
 module {
   // A late annotation must move into the load without delaying the scope past
@@ -69,6 +70,10 @@ module {
   // CORE: %[[LOAD:.*]] = scope.scope
   // CORE: } {ssbuffer.core_type = "CUBE", ssbuffer.load}
   // CORE: linalg.matmul {{.*}}ssbuffer.core_type = "CUBE"{{.*}} ins(%[[LOAD]],
+  // LEGACY-LABEL: func.func @parallel_nsa_compression_bwd_kernel_dkv(
+  // LEGACY: memref.copy {{.*}}ssbuffer.core_type = "CUBE"
+  // LEGACY: %[[RAW:.*]] = bufferization.to_tensor {{.*}}ssbuffer.core_type = "CUBE"
+  // LEGACY: linalg.matmul {{.*}}ssbuffer.core_type = "CUBE"{{.*}} ins(%[[RAW]],
   func.func @ordinary_annotation_matmul_input(%gm: memref<4x4xf16>, %rhs: tensor<4x4xf16>, %init: tensor<4x4xf32>) -> tensor<4x4xf32> {
     %alloc = memref.alloc() : memref<4x4xf16>
     memref.copy %gm, %alloc : memref<4x4xf16> to memref<4x4xf16>

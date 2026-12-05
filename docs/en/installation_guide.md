@@ -261,6 +261,13 @@ python -m pytest -n 8 third_party/ascend/unittest/pytest_ut
 python -m pytest -sv -n 8 third_party/ascend/unittest/pytest_ut
 ```
 
+> **Install the development requirements before running the whole suite.** The `pytest_ut` directory
+> contains test modules whose dependencies are listed only in `requirements_dev.txt` (for example
+> `test_attn_cp.py` imports `einops`). With only `pip install pytest pytest-xdist` as described above,
+> pytest fails during collection with errors such as `ModuleNotFoundError: No module named 'einops'`
+> (about 15 modules fail to collect in practice); this does not mean Triton Ascend was installed
+> incorrectly. Run `pip install -r requirements_dev.txt` first, or run only the test files you need.
+
 ## Installation FAQ
 
 **Question 1: An error "ERROR: No matching distribution found for torch==2.7.1+cpu" is reported when installing TorchNPU**

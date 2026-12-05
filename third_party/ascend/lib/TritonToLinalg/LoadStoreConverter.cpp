@@ -1211,6 +1211,31 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
           const bool rankOk =
               mstate.getRank() == static_cast<int64_t>(bufTy.getRank());
           const bool shapeOk = bufTy.hasStaticShape();
+          // [TAIL-FILL][BF16-REDUCTION-GUARD] bf16 loads whose result feeds a
+          // reduction (rmsnorm row window + tl.sum) are mis-scheduled by GSS:
+          // the deferred fill ends up AFTER the reduction, so the reduction
+          // reads an uninitialized [alignUp, padded) region. Until the NPUIR
+          // fix (hard fill->consumer dependency) lands from load_mask5, keep
+          // the legacy whole-buffer fill for this shape only.
+          bool bf16ReductionConsumed = false;
+          if (bufTy.getElementType().isBF16()) {
+            for (OpOperand &use : op.getResult().getUses()) {
+              Operation *owner = use.getOwner();
+              if (isa<triton::ReduceOp>(owner)) {
+                bf16ReductionConsumed = true;
+                break;
+              }
+              if (auto ed = dyn_cast<triton::ExpandDimsOp>(owner)) {
+                for (Operation *eu : ed.getResult().getUsers())
+                  if (isa<triton::ReduceOp>(eu)) {
+                    bf16ReductionConsumed = true;
+                    break;
+                  }
+              }
+              if (bf16ReductionConsumed)
+                break;
+            }
+          }
           // [TAIL-FILL] Nothing to pad: leave the legacy (dead) fill alone so
           // the deinterleave fast path stays available.
           const bool allFull = allZeroOffset && allStaticDims && shapeOk &&
@@ -1241,10 +1266,12 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
           }
           if (allZeroOffset && allStaticDims && shapeOk && rankOk && !allFull &&
               !deinterleaveCandidate && staticCostOk &&
+              !bf16ReductionConsumed &&
               tailFillDimsAligned(bufTy, mstate.dims)) {
             tailFillEligible = true;
           } else if (allZeroOffset && allStaticDims && shapeOk && rankOk &&
                      !allFull && !deinterleaveCandidate && staticCostOk &&
+                     !bf16ReductionConsumed &&
                      dynamicTailFillEligible(allocOp) &&
                      !tailFillCompileTimeFullTile(ptr, bufTy)) {
             // [TAIL-FILL-DYN][static-unaligned] The 32B-aligned head-hole
@@ -1260,6 +1287,7 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
             tailFillGroup = allocDef ? nextTailFillGroup(allocDef) : -1;
           } else if (allZeroOffset && shapeOk && rankOk && !allFull &&
                      !deinterleaveCandidate && staticCostOk &&
+                     !bf16ReductionConsumed &&
                      dynamicTailFillEligible(allocOp) &&
                      !tailFillCompileTimeFullTile(ptr, bufTy)) {
             // [TAIL-FILL-DYN] relax the static-dims gate: rank-1 with a

@@ -10,7 +10,7 @@ TLA（Triton Language for Ascend）提供面向昇腾 NPU 的亲和编程接口�
 
 接口范围和硬件约束以 `TLA 接口规格 <https://github.com/patchliu/tla-spec/tree/842a14b79462253dc5eea0af8b55176c60787960/spec>`_ 为参考。各章节会注明本版本与规格不同的调用方式和行为，以及尚待验证的硬件组合。
 
-Cube 执行域中的 :ref:`tla.cube.mmad <tla-cube-mmad>` 以两个 L1 矩阵为输入，
+Cube 执行域中的 :ref:`tla.cube.mmad <tla-cube-matrix-multiply>` 以两个 L1 矩阵为输入，
 将乘加结果写入 L0C 累加器。Vector 执行域中的
 :ref:`tla.sub_block_id <tla-sub-block-id>` 返回当前 AIV 子块在所属 Cube 块内从 0 开始的索引。
 

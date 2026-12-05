@@ -25,13 +25,15 @@ def example():
         tile = tla.alloc((16, 16), tl.float16, space='ub')
 ```
 
+(tla-view)=
+
 ## tla.view
 
 签名：`tla.view(src, shape, strides=None, offsets=None)`
 
 返回：tla.buffer。
 
-视图固定为 GM，不提供地址空间参数。`src` 须为 GM kernel 指针，偏移按有符号 64 位元素索引计算，保留指针来源，并允许运行时标量参与指针地址计算。指针源的访问范围由调用者保证。不接受 tla.buffer 源，已有缓冲区的切片使用 [tla.subview](#tla-subview)，改秩使用 [tla.reshape](#tla-reshape)。
+视图固定为 GM，不提供地址空间参数。`src` 须为 GM kernel 指针，偏移按有符号 64 位元素索引计算，保留指针来源，并允许运行时标量参与指针地址计算。指针源的访问范围由调用者保证。不接受 tla.buffer 源，已有缓冲区的切片使用 {ref}`tla.subview <tla-subview>`，改秩使用 {ref}`tla.reshape <tla-reshape>`。
 
 仅支持静态形状与静态步长：`shape` 和 `strides` 须为编译期正整数；`offsets` 可为编译期整数或运行时整数标量。
 
@@ -51,6 +53,8 @@ def example(x, dst_ub):
     tla.load_gm_to_ub(tile, dst_ub)
 ```
 
+(tla-subview)=
+
 ## tla.subview
 
 签名：`tla.subview(src, offsets, sizes, strides=None)`
@@ -59,7 +63,7 @@ def example(x, dst_ub):
 
 编译表示：`memref.subview`。
 
-支持 GM 与片上空间：`src` 须为 tla.buffer，结果继承源空间，不改变地址空间。标量指针不能直接传入；GM 缓冲区须先经 [tla.view](#tla-view) 从 kernel 指针建立。
+支持 GM 与片上空间：`src` 须为 tla.buffer，结果继承源空间，不改变地址空间。标量指针不能直接传入；GM 缓冲区须先经 {ref}`tla.view <tla-view>` 从 kernel 指针建立。
 
 仅支持静态形状与静态步长：`sizes` 和 `strides` 须为编译期正整数；`offsets` 可为编译期整数或运行时整数标量。
 
@@ -80,6 +84,8 @@ def example(x_ub, y):
     tile = tla.subview(x_ub, (0, 0), (16, 16))
     tla.store_ub_to_gm(tile, tla.view(y, (16, 16)))
 ```
+
+(tla-reshape)=
 
 ## tla.reshape
 
@@ -117,7 +123,7 @@ def example(x_ub, y):
 | --- | --- | --- | --- | --- | --- |
 | `buf` | 源缓冲区 | tla.buffer | 地址空间：GM / UB<br />数据类型：<br />B8：int8 / uint8<br />B16：int16 / uint16 / float16 / bfloat16<br />B32：int32 / uint32 / float32<br />B64：int64 / uint64 / float64 | 单元素 Buffer，各维尺寸须在编译期为 1。 | 必填 |
 
-在 SIMD VF 外调用。用 [tla.view](#tla-view) 从 GM 指针构造视图，或用 [tla.subview](#tla-subview) 从已有 Buffer 选取一个元素。偏移可为运行时整数，调用者须保证访问在范围内。
+在 SIMD VF 外调用。用 {ref}`tla.view <tla-view>` 从 GM 指针构造视图，或用 {ref}`tla.subview <tla-subview>` 从已有 Buffer 选取一个元素。偏移可为运行时整数，调用者须保证访问在范围内。
 
 **调用示例**
 
@@ -127,6 +133,8 @@ def example(src, index):
     with tla.scope.vector():
         value = tla.load_scalar(tla.view(src, (1,), offsets=(index,)))
 ```
+
+(tla-load-gm-to-ub)=
 
 ## tla.load_gm_to_ub
 
@@ -183,7 +191,7 @@ def example(x):
 
 本接口在 `tla.scope.vector()` 内、向量函数区域外调用。
 
-以 `src` 的起始地址和布局为准，按 [UB 容量和行距规则](#tla-load-gm-to-ub) 预留空间。
+以 `src` 的起始地址和布局为准，按 {ref}`UB 容量和行距规则 <tla-load-gm-to-ub>` 预留空间。
 
 **调用示例**
 

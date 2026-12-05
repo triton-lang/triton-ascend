@@ -94,6 +94,7 @@ def _layer_norm(M, N, dtype, eps=1e-5, device='npu'):
     weight = torch.rand(w_shape, dtype=dtype, device=device, requires_grad=True)
     bias = torch.rand(w_shape, dtype=dtype, device=device, requires_grad=True)
     x = -2.3 + 0.5 * torch.randn(x_shape, dtype=dtype, device=device)
+    dy = .1 * torch.randn_like(x)
     x.requires_grad_(True)
     # Run the forward pass.
     y_tri = layer_norm(x, weight, bias, eps)

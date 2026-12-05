@@ -328,14 +328,14 @@ Triton编译后的变量名可能与Python源码名不同，也可能只保留�
 
 #### 按Triton变量读取UB
 
-在支持变量名解析的版本中，可以使用：
+如果当前断点处的变量名能解析为有效的 UB 偏移，可以直接用它读取内存：
 
 ```text
-(msdebug) x -m UB -f float32[] x
-(msdebug) x -m UB -f float32[] output -s 32
+(msdebug) x -m UB -f float32 x
+(msdebug) x -m UB -f float32 output -s 32
 ```
 
-如果 `x` 对应一组128个 `float32` 元素，`-s 32` 表示每行显示32字节，即每行8个 `float32`；因此可能看到4行或更多行，具体总长度由变量调试信息和命令参数共同决定。
+第二条命令每行读取 32 字节，即 8 个 `float32` 元素。省略 `-c` 时默认读取 4 行，共 128 字节。
 
 #### 按已知UB地址读取
 
@@ -385,7 +385,7 @@ Normally, 'memory read' will not read over 1024 bytes of data.
 | `tl.load(x)` 执行后 | 可能位于寄存器或UB | 尚未产生 | 尚未产生 |
 | `tl.load(y)` 执行后 | 可能可用 | 可能可用 | 尚未产生 |
 | `output = x + y` 执行后 | 可能仍可用，也可能开始复用 | 可能仍可用，也可能开始复用 | 可能位于寄存器或UB |
-| `tl.store(output)` 执行后 | 可能失效 | 可能失效 | 可能失效或只剩GM输出 |
+| `tl.store` 执行后 | 可能失效 | 可能失效 | 可能失效或只剩GM输出 |
 
 建议在多个连续停点分别执行：
 
@@ -562,12 +562,12 @@ Triton的`program_id`/Block会被调度到设备核执行。查询映射：
 (msdebug) ascend info blocks -d
 ```
 
-读取分核数据前，应先执行：
+先切换到目标 AIV，打印变量 `x`。如果 `x` 在该核的当前断点处能解析为有效的 UB 偏移，可以执行最后一条命令：
 
 ```text
 (msdebug) ascend aiv <core-id>
 (msdebug) p x
-(msdebug) x -m UB -f float32[] x
+(msdebug) x -m UB -f float32 x
 ```
 
 切换到另一个AIV后再次读取，即可比较不同Block/核的数据。两个核即使都显示`UB 0x600`，也代表各自核的局部UB数据，不是同一物理上下文。

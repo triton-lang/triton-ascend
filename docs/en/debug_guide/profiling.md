@@ -168,7 +168,7 @@ The AI processor used in the previous example has 48 vector cores. The _layer_no
 ### Example: i64/i32 Comparison Failing to Vectorize on NPU, Leading to Scalar Fallback
 
 [Description] The i64/i32 comparison (cmp) cannot enable Vector on the NPU, causing them to degenerate into scalar computation and reducing efficiency. The i64/i32 cmp is converted to fp32 to accelerate vector operations by using vec_cast and vec_cmp.
-[Note] When cmp is used within a mask in `tl.load` or `tl.store`, the compiler can typically auto-vectorize the operation. In this example, tl.where requires manual intervention to ensure vectorization.
+[Note] When cmp is used within a mask in tl.load or tl.store, the compiler can typically auto-vectorize the operation. In this example, tl.where requires manual intervention to ensure vectorization.
 
 ```diff
 import triton

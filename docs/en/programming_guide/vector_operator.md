@@ -55,7 +55,8 @@ Use this structure:
 4. **Manage UB-local data with extension semantics**: import the extension module with `import triton.language.extra.cann.extension as extension`, then use `extension.insert_slice` to merge multiple rows and `extension.extract_slice` to extract sub-blocks before scattered writes.
 5. **Keep a unified mask for tail blocks**: complex gather/scatter involves index masks, column masks, and expert/bin boundaries at the same time; name them separately and combine them only at load/store sites.
 
-The host-side example below budgets UB for gather/scatter. Supply the index count (`indices_length`), row width (`num_columns`), maximum tile width (`max_block_x`), available UB bytes (`ub_budget`), and the element and index sizes in bytes (`element_bytes` and `index_bytes`).
+The host-side example below budgets UB for gather. Supply the index count (`indices_length`), row width (`num_columns`), maximum tile width (`max_block_x`), and available bytes per pipeline stage (`ub_budget`).
+Use the data and index sizes in bytes for `element_bytes` and `index_bytes`. For example, BF16 data and INT32 indices use 2 and 4 bytes, respectively.
 
 ```python
 # Obtain NPU hardware properties (see "Multi-core Task Parallelism" section)
@@ -67,10 +68,14 @@ properties = driver.active.utils.get_device_properties(device)
 num_core = properties["num_vectorcore"]
 
 block_size = triton.cdiv(indices_length, num_core)
-align_elems = 16
-block_x = triton.cdiv(min(num_columns, max_block_x), align_elems) * align_elems
-sub_block_size = max((ub_budget - block_x * element_bytes) //
-                     (block_x * element_bytes + index_bytes), 1)
+align_elems = 32 // element_bytes
+# Reserve space for one data row, one output row, and one index.
+max_tile_width = min(max_block_x, (ub_budget - index_bytes) // (2 * element_bytes))
+block_x = min(triton.cdiv(num_columns, align_elems), max_tile_width // align_elems) * align_elems
+if block_x <= 0:
+    raise ValueError("No 32-byte-aligned tile fits the row width and UB limits.")
+row_bytes = block_x * element_bytes
+sub_block_size = (ub_budget - row_bytes) // (row_bytes + index_bytes)
 ```
 
 When the performance of a complex Vector operator is not as expected, first investigate the following:

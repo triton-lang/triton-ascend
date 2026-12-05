@@ -22,10 +22,10 @@ import triton.language as tl
 # Cube matmul: multiply A[M, K] by B[K, N] and accumulate K tiles into C[M, N] in FP32 with tl.dot.
 # stride_* gives the per-dimension strides of A, B, and C. BLOCK_M, BLOCK_N, and BLOCK_K define the tile sizes.
 def matmul_kernel(a_ptr, b_ptr, c_ptr,
-                  M, N, K,
-                  stride_am, stride_ak,
-                  stride_bk, stride_bn,
-                  stride_cm, stride_cn,
+                  M: tl.constexpr, N: tl.constexpr, K: tl.constexpr,
+                  stride_am: tl.constexpr, stride_ak: tl.constexpr,
+                  stride_bk: tl.constexpr, stride_bn: tl.constexpr,
+                  stride_cm: tl.constexpr, stride_cn: tl.constexpr,
                   BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr):
     pid = tl.program_id(0)
     num_pid_n = tl.cdiv(N, BLOCK_N)

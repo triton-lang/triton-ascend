@@ -616,26 +616,47 @@ static void emitStaticHeadEarly(OpBuilder &b, Location loc, Value other,
   Value alignBias = b.create<arith::AddIOp>(loc, validClamped, kMinusOneVal);
   Value alignRaw = b.create<arith::AndIOp>(loc, alignBias, kAlignMaskVal);
   Value alignUp = b.create<arith::MinSIOp>(loc, alignRaw, paddedVal);
-  // alignDown = valid & ~(H - 1)  (256B-aligned base)
-  Value alignDown = b.create<arith::AndIOp>(loc, validClamped, hAlignMaskVal);
-  // [FIX] The head must cover a FULL vector width H so the NPUIR vectorizer
-  // keeps a real vector store (vstsx1). (alignUp - alignDown) is only H when
-  // valid sits exactly at the end of the block; for a short head (e.g. 8
-  // elements) it falls back to the sub-vector vstus.post path that folds the
-  // predicate to a NOP. Fill min(H, padded - alignDown) and let the tail fill
-  // (and the copy for the overlap) overwrite the excess - same value.
-  Value hVal = b.create<arith::ConstantOp>(loc, b.getIndexAttr(H));
-  Value room = b.create<arith::SubIOp>(loc, paddedVal, alignDown);
-  Value headSize = b.create<arith::MinSIOp>(loc, hVal, room);
-  auto headView = b.create<memref::SubViewOp>(
-      loc, localMem, ArrayRef<OpFoldResult>{alignDown},
-      ArrayRef<OpFoldResult>{headSize},
-      ArrayRef<OpFoldResult>{b.getIndexAttr(1)});
-  if (group >= 0) {
-    headView->setAttr(kTailFillGroupAttr, b.getI64IntegerAttr(group));
+  // [ATTR-FORM] emitStaticHeadEarly only runs for a STATIC unaligned mask
+  // (validVal is a compile-time constant), so compute the aligned head bounds
+  // here and build the subview with ATTRIBUTE operands. A value-form subview
+  // gets canonicalized: the constant operands fold into attributes, a NEW op
+  // replaces the old one, and the hivm tag is NOT inherited -> GSS never
+  // claims the head fill -> bare vectorizer path -> pge(0,0) NOP.
+  if (auto cst = getConstantIntValue(validVal)) {
+    const int64_t v = *cst;
+    const int64_t alignDownV = v & ~(H - 1);
+    int64_t alignUpV = ((v + K - 1) / K) * K;
+    if (alignUpV > padded)
+      alignUpV = padded;
+    int64_t headSizeV = padded - alignDownV;
+    if (headSizeV < 0)
+      headSizeV = 0;
+    if (headSizeV > H)
+      headSizeV = H;
+    auto headView = b.create<memref::SubViewOp>(
+        loc, localMem,
+        ArrayRef<OpFoldResult>{b.getIndexAttr(alignDownV)},
+        ArrayRef<OpFoldResult>{b.getIndexAttr(headSizeV)},
+        ArrayRef<OpFoldResult>{b.getIndexAttr(1)});
+    if (group >= 0)
+      headView->setAttr(kTailFillGroupAttr, b.getI64IntegerAttr(group));
+    b.create<linalg::FillOp>(loc, ValueRange{other},
+                             ValueRange{headView.getResult()});
+  } else {
+    // Defensive fallback (unreachable for the static-unaligned caller).
+    Value alignDown = b.create<arith::AndIOp>(loc, validClamped, hAlignMaskVal);
+    Value hVal = b.create<arith::ConstantOp>(loc, b.getIndexAttr(H));
+    Value room = b.create<arith::SubIOp>(loc, paddedVal, alignDown);
+    Value headSize = b.create<arith::MinSIOp>(loc, hVal, room);
+    auto headView = b.create<memref::SubViewOp>(
+        loc, localMem, ArrayRef<OpFoldResult>{alignDown},
+        ArrayRef<OpFoldResult>{headSize},
+        ArrayRef<OpFoldResult>{b.getIndexAttr(1)});
+    if (group >= 0)
+      headView->setAttr(kTailFillGroupAttr, b.getI64IntegerAttr(group));
+    b.create<linalg::FillOp>(loc, ValueRange{other},
+                             ValueRange{headView.getResult()});
   }
-  b.create<linalg::FillOp>(loc, ValueRange{other},
-                           ValueRange{headView.getResult()});
 }
 
 // [TAIL-FILL-DYN] Emit clamp + narrow head + aligned tail at the builder's

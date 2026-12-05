@@ -670,7 +670,7 @@ def _private_stack_dependent_load_group_cycles(arch):
     profile_path = _costmodel_profiles_dir() / "microbench" / "ascend_950pr_v1.json"
     try:
         profile = json.loads(profile_path.read_text(encoding="utf-8"))
-        metric = profile["metrics"]["simt.private_stack.dependent_access.system_cycles"]
+        metric = profile["measurements"]["simt.private_stack.dependent_access.system_cycles"]
         return max(0.0, float(metric["value"]))
     except (KeyError, OSError, TypeError, ValueError, json.JSONDecodeError):
         return 0.0

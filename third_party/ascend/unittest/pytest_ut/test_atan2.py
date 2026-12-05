@@ -135,7 +135,14 @@ def test_atan2_special(dtype, sigtype, N, NUMEL, X, Y):
 
 
 @pytest.mark.parametrize('dtype,sigtype', [
-    (torch.float32, 'float32'),
+    pytest.param(
+        torch.float32,
+        'float32',
+        marks=pytest.mark.skipif(
+            triton.runtime.driver.active.get_current_target().arch.startswith(("Ascend910B", "Ascend910_93")),
+            reason="A2/A3 __hmf_atan2_fp32 bitcode returns NaN for (+-inf, +-inf)",
+        ),
+    ),
     (torch.float16, 'float16'),
     (torch.bfloat16, 'bfloat16'),
 ])

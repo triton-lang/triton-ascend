@@ -8,7 +8,7 @@
 
 ## What are the plans for existing block pointer programming model? (Context: Intel GPU backend relies heavily on it and will need time to fully move to tensor descriptor programming model)
 
-Speakers: Jianhui Li (Intel), Keren Zhou (George Mason University)
+Speakers: Jianhui Li (Intel), Keren Zhou (George Mason Univ)
 
 * Glad to see Triton moving toward generic tensor descriptor vs vendor-specific TMA.
 * Intel is still relying on older block pointer programming model. Will take some time to migrate to new tensor descriptor model
@@ -29,8 +29,8 @@ Speakers: Jianhui Li (Intel), Keren Zhou (George Mason University)
 * Q> OpenAI support both APIs? on the device and the off-site?
 * A> Yes
 * Q> Removing support for block pointers
-* A> Yes, I'm proposing removing block pointers from Triton. Tensor descriptor support all use-cases covered by block pointers.
-* Q> I've got a GEMM kernel written with block pointers, rewrote using on-device tensor descriptors and it works. Tensor descriptor doesn't have the offset information on the load, we need to look at the load & tensor descriptor to materialize the block pointer. Works interprocedurally because we can reconstruct the block pointer in the same function. Intraprocedurally, problematic, tensor descriptor is only in caller, not the callee (info not available to do reconstruction in callee)
+* A> Yes, I'm proposing removing block pointers from triton. Tensor descriptor support all use-cases covered by block pointers.
+* Q> I've got a GEMM kernel written with block pointers, rewrote using on-device tensor descriptors and it works. Tensor descriptor doesn't have the offset information on the load, we need to look at the load & tensor descriptor to materialize the block pointer. Works interprocedurally because we can reconstruct the block pointer in the same function. Intra procedurally, problematic, tensor descriptor is only in caller, not the callee (info not available to do reconstruction in callee)
 * A> Calling convention is a bit confusing if using non-inline functions.
 * Q> Concerning because we're using a lot of block pointers.
 * Q> We're also heavy users of block pointers and have wrappers on both APIs (creates either a block pointer or a tensor descriptor.)  Block pointer is superset of tensor descriptor. Just carry load params in a tuple. Limitation though. Least significant stride must be 1. All other strides must be a multiple of 16. No performance sensitive stuff using this. We use block pointers for some small writes and these aren't supported by TMA.
@@ -43,15 +43,15 @@ Speakers: Jianhui Li (Intel), Keren Zhou (George Mason University)
 
 ## Infrastructure for Triton performance tests
 
-Speaker: Sayce Falk (Google), Cicie Wang (Meta), Jason Knight (NVIDIA), Keren Zhou (George Mason University), Areg Melik-Adamyan (Intel)
+Speaker: Sayce Falk (Google), Cicie Wang (Meta), Jason Knight (Nvidia), Keren Zhou (George Mason University), Areg Melik-Adamyan (Intel)
 
-* Q> Any near term plans for setting up public benchmarks for NVIDIA's newest hardware? Maybe through PyTorch or TorchBench.
-* A> Cicie Wang (Meta): Meta discussed with NVIDIA about running TritonBench on B200. NVIDIA suggested working with OpenAI (OpenAI has hardware). We now have hardware. Jason from NVIDIA working on setting up CI. First steps: get TritonBench running on this hardware.
-* Q> Need DevOps/infra side to setup devrunners (complexity/security of setting up these machines is high). Possible to use existing GB200 Triton runner in Triton CI.
+* Q> Any near term plans for setting up public benchmarks for Nvidia's newest hardware? Maybe through PyTorch or TorchBench.
+* A> Cicie Wang (Meta): Meta discussed with Nvidia about running TritonBench on B200. Nvidia suggested working with OpenAI (OpenAI has hardware). We now have hardware. Jason from Nvidia working on setting up CI. First steps: get TritonBench running on this hardware.
+* Q> Need devops/infra side to setup devrunners (complexity/security of setting up these machines is high). Possible to use existing GB200 Triton runner in Triton CI.
 * Q> You want to run torchbench? Is this on the Triton main project?
 * A> Possibly using the facebookexperimental/triton repo. Maybe a second repo. Maybe the PyTorch repo?
-* A> Also looking at the AMD MI300X and AMD MI350X.
-* Q> Xu Zhao (Meta) is currently running TritonBench.
+* A> Also looking at the AMD MI300x and AMD MI350x.
+* Q> Xu Zhao (Meta) is currently running Triton bench.
 * A> Yes. But only for internal Meta consumption. Goal is to expose this externally.
 * Q> Maybe we can leverage Intel's backend? (to Jason Knight).
 * A> We currently have OpenAI's hosted Triton CI, PyTorch's CI & performance.
@@ -59,11 +59,11 @@ Speaker: Sayce Falk (Google), Cicie Wang (Meta), Jason Knight (NVIDIA), Keren Zh
 * A> Maybe talk to the PyTorch folks
 * A> DevOps support not up and running (months out) for B200.
 * Q> Where are the B200s hosted?
-* A> PyTorch Foundation: all cloud instances funded by credits (Top N cloud providers). CI for Triton.
+* A> Pytorch foundation: all cloud instances funded by credits (Top N cloud providers). CI for Triton.
 * A> Blackwell is in house for Triton.  We'd like have better sources (only one node per type for testing.)
 * Q> Jason do you have local hosted cloud?
 * A> Yea, but security is hard.
-* Q> Progress on PyTorch Foundation to get DevOps (Meta needs to look into this).
+* Q> Progress on PyTorch foundation to get DevOps (Meta needs to look into this).
 * Q> More interested in regression testing.  Are you finding regressions?
 * A> Intel is usually not seeing regressions from OpenAI (because they only have a 1 week lag).
 * Q> Google XLA experience - could you set this up?
@@ -91,13 +91,13 @@ Speaker: Adnan Aziz (Meta)
   * Tutorials for users: writing Triton code, kernel profilers
   * Panel of Triton users: power users and new users.
   * Keren: academic/scientific domains. Physicists are using Triton for simulations. Broader HPC.
-  * Jason: EVO and mosaic talks (embracing sharing). CUTLASS DSL, we should be learning from them.
+  * Jason: EVO and mosaic talks (embracing sharing). Cutlass dsl, we should be learning from them.
   * Cicie: do we have proposal submission process? No. We had a compressed timeframe-10 weeks. Some proposals didn't make it due to time.
 * Please give us feedback.
 * We promised to give Microsoft feedback to the process.
-* Triton summit will try to colocate with PyTorch conference. Probably at the Moscone Center in SF (but still needs to be verified from Microsoft).
+* Triton summit will try to colocate with PyTorch conference. Probably at the Mosconi Center in SF (but still needs to be verified from Microsoft).
 * What is Microsoft's timeline/plans?
 
 ### Minutes
 
-[Meeting recording](https://youtu.be/W16BrXc5BYE)
+Recording link [here](https://youtu.be/W16BrXc5BYE)

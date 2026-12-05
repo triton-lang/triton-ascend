@@ -22,7 +22,7 @@ def add_kernel(x_ptr,  # 指向第一个输入向量的指针。
                output_ptr,  # 指向输出向量的指针。
                n_elements,  # 向量的大小。
                BLOCK_SIZE: tl.constexpr,  # 每个程序应处理的元素数量,取值需为2的整数次幂。
-               # 注意：`constexpr` 将标记变量为常量。
+               # 注意：`constexpr` 将变量标记为编译期常量。
                ):
     # 不同的数据由不同的程序来处理，因此需要分配：
     pid = tl.program_id(axis=0)  # 使用1D启动网格，因此轴为0。
@@ -44,7 +44,7 @@ def add_kernel(x_ptr,  # 指向第一个输入向量的指针。
 创建一个辅助函数用于：
 
 - 生成z张量；
-- 用适当的grid/block sizes将上述内核加入队列。
+- 设置启动网格和块大小，然后调用上述内核。
 
 ```python
 def add(x: torch.Tensor, y: torch.Tensor):
@@ -66,7 +66,7 @@ def add(x: torch.Tensor, y: torch.Tensor):
 
 ## 运行与验证
 
-使用上述函数计算两个 `torch.tensor` 对象的element-wise sum，并测试其正确性：
+使用上述函数计算两个 `torch.tensor` 对象的逐元素和，并测试其正确性：
 
 ```python
 torch.manual_seed(0)

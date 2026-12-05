@@ -1,6 +1,6 @@
-# 层标准化（Layer Normalization）
+# 层归一化（Layer Normalization）
 
-本文档介绍基于Triton实现的高性能层标准化（Layer Normalization）内核，适用于需要在昇腾NPU上开发自定义归一化算子的开发者。通过将均值、方差计算和归一化融合到单个Kernel中，减少了全局内存的读写次数，相比PyTorch的逐操作实现可以获得更好的性能。
+本文档介绍基于Triton实现的层归一化（Layer Normalization）内核，按输入的最后一维求均值与方差，再应用逐元素权重和偏置，适用于需要在昇腾NPU上开发自定义归一化算子的开发者。通过将均值、方差计算和归一化融合到单个Kernel中，减少了全局内存的读写次数，相比PyTorch的逐操作实现可以获得更好的性能。
 
 ## 计算内核
 
@@ -61,7 +61,7 @@ def _layer_norm_fwd_fused(
         tl.store(Y + cols, y, mask=mask)
 ```
 
-## 自定义LayerNorm实现方式
+## 自定义层归一化（LayerNorm）
 
 ```python
 @torch.inference_mode()
@@ -94,7 +94,6 @@ def _layer_norm(M, N, dtype, eps=1e-5, device='npu'):
     weight = torch.rand(w_shape, dtype=dtype, device=device, requires_grad=True)
     bias = torch.rand(w_shape, dtype=dtype, device=device, requires_grad=True)
     x = -2.3 + 0.5 * torch.randn(x_shape, dtype=dtype, device=device)
-    dy = .1 * torch.randn_like(x)
     x.requires_grad_(True)
     # 前向传播
     y_tri = layer_norm(x, weight, bias, eps)

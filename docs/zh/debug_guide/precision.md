@@ -6,7 +6,7 @@
 
 ### 基本步骤
 
-1. **获取参考结果**（Golden）：使用等价Torch算子在CPU/GPU/NPU上计算结果或者相同Triton算子在CPU/GPU上的计算结果。
+1. **获取参考结果**（Golden）：使用等价的 PyTorch 算子在CPU/GPU/NPU上计算结果或者相同Triton算子在CPU/GPU上的计算结果。
 
 2. **获取Triton结果**：在昇腾NPU上运行Triton kernel得到计算结果。
 
@@ -15,6 +15,9 @@
 ### 精度对比函数
 
 ```python
+import torch
+
+
 def compare_precision(cal, ref, rtol=1e-3, atol=1e-3):
     """
     Compare precision based on the tensor dtype.
@@ -99,11 +102,11 @@ test_vector_add(16, torch.float16)
 
 ### 判定规则
 
-`torch.testing.assert_close`/`torch.equal` 不抛出异常 → **通过**，否则 **不通过**。
+`torch.testing.assert_close` 通过时正常返回，差异超出容差时抛出 `AssertionError`。`torch.equal` 返回布尔值，须检查返回值。
 
 * `torch.testing.assert_close`：如果张量在指定的容差范围内近似相等，则通过（不抛出异常）；否则不通过（抛出AssertionError）。
 
-* `torch.equal`：要求两个张量具有完全相同的形状，且所有元素在二进制位级别上绝对相等，才返回True，否则返回False。
+* `torch.equal`：当两个张量形状相同且对应元素的值相等时返回 `True`。此函数不区分 dtype，需要验证 dtype 时应另行检查。
 
 `torch.testing.assert_close` 的内部逻辑：
 

@@ -1,7 +1,5 @@
 # Triton msDebug User Guide
 
-## Introduction
-
 msDebug debugs device programs running on Ascend NPUs. It supports source breakpoints, stepping, variable and memory inspection, register reads, core switching, execution-state queries, and analysis of core dumps from failed operators.
 
 Use msDebug to investigate:
@@ -128,7 +126,7 @@ Format names may differ between versions. Check the installed version before use
 
 ### Preparing a Triton Debugging Example
 
-The following vector addition illustrates the workflow. Save it as `triton_msdebug_demo.py`:
+Each program adds up to `BLOCK_SIZE` elements of two vectors. The mask protects the four-element input in the example. Save the example as `triton_msdebug_demo.py`:
 
 ```python
 import torch
@@ -148,12 +146,12 @@ def add_kernel(
     block_start = pid * BLOCK_SIZE
     offsets = block_start + tl.arange(0, BLOCK_SIZE)
 
-    x = tl.load(x_ptr + offsets)
-    y = tl.load(y_ptr + offsets)
+    x = tl.load(x_ptr + offsets, mask=offsets < n_elements, other=0.0)
+    y = tl.load(y_ptr + offsets, mask=offsets < n_elements, other=0.0)
 
     output = x + y
 
-    tl.store(output_ptr + offsets, output)
+    tl.store(output_ptr + offsets, output, mask=offsets < n_elements)
 
 
 def vector_add(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
@@ -206,7 +204,7 @@ Typical output:
 msdebug 26.0.0
 (msdebug) target create "python"
 Current executable set to '/usr/local/python3.11.13/bin/python' (x86_64).
-(msdebug) settings set -- target.run-args  "multibuffer.py"
+(msdebug) settings set -- target.run-args "triton_msdebug_demo.py"
 Cannot read termcap database;
 using dumb terminal settings.
 (msdebug)
@@ -383,7 +381,7 @@ The following is a typical, but not guaranteed, lifetime:
 | Before `tl.load(x)` | Not yet produced | Not yet produced | Not yet produced |
 | After `tl.load(x)` | May be in registers or UB | Not yet produced | Not yet produced |
 | After `tl.load(y)` | May be available | May be available | Not yet produced |
-| After `z = x + y` | May still be available, or storage may be reused | May still be available, or storage may be reused | May be in registers or UB |
+| After `output = x + y` | May still be available, or storage may be reused | May still be available, or storage may be reused | May be in registers or UB |
 | After `tl.store(z)` | May be unavailable | May be unavailable | May be unavailable, or only the GM output may remain |
 
 At successive stops, try:

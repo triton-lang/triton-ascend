@@ -16,7 +16,7 @@ $$ \mathrm{output}[i, j] = \sum_{k} x[i, k] \cdot y[k, j] + z[i, j] $$
 - `z`（偏置）的形状为 `(A, C)`
 - 输出 `output` 的形状为 `(A, C)`
 
-该内核假设单个block负责整个输出矩阵的计算，适用于小规模矩阵（A、B、C较小且能被当前block完全覆盖）。
+该内核假设一个内核程序实例负责整个输出矩阵的计算，适用于小规模矩阵（A、B、C较小且能被当前block完全覆盖）。
 
 ```python
 import pytest
@@ -149,7 +149,7 @@ def test_dot_2_Bias(sigtype, A, B, C):
     x0 = generate_tensor(shape=(A, B), dtype=sigtype).npu()
     x1 = generate_tensor(shape=(B, C), dtype=sigtype).npu()
 
-    # 偏置项统一用float32生成（避免整数偏置导致精度问题）
+    # 浮点输入使用 float32 偏置；整数分支先生成 int32 偏置，再转换为 float32 计算
     if 'int' in sigtype:
         bias = generate_tensor(shape=(A, C), dtype='int32').npu()
         # 整数输入需转为float32计算后再转回目标类型

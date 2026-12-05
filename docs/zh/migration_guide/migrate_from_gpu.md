@@ -160,7 +160,7 @@ NPU的coreDim参数不能超过UINT16_MAX（65535）。当处理大规模数据�
 数据规模：N = 1073741824，原始BLOCK_SIZE = 2048，计算得到的coreDim = 524288 > 65535（超限）。
 
 解决思路1：
-后端会对通过IR安全分析的kernel自动启用block mapping，无需再设置环境变量。需要确认各逻辑program之间不存在顺序依赖；如果编译器提示自动block mapping已跳过，请采用解决思路2中的显式tiling。
+后端会对通过IR安全分析的kernel自动启用 block mapping，将多个独立的逻辑 program 分配到可用物理核上依次执行，无需再设置环境变量。需要确认各逻辑program之间不存在顺序依赖；如果编译器提示自动block mapping已跳过，请采用解决思路2中的显式tiling。
 
 解决思路2：
 通过增大BLOCK_SIZE来减少所需的核心数量，确保coreDim不超过限制。
@@ -258,12 +258,14 @@ def zeros_like(x, *, dtype=None, layout=None, device=None, pin_memory=None, memo
 ### 动态计算合适的BLOCK_SIZE以避免coreDim超限
 
 ```python
-optimal_block_size = 32768  # 根据计算得出的优化值
-
-grid_fn = lambda meta: (triton.cdiv(N, optimal_block_size),)
-
-zeros_kernel[grid_fn](out, N, BLOCK_SIZE=optimal_block_size)
-return out
+# 沿用上节的 zeros_kernel，按输入大小选择能满足 grid 上限的块宽。
+def zeros_like(x):
+    out = torch.empty_like(x)
+    n = out.numel()
+    if n:
+        block = triton.next_power_of_2(triton.cdiv(n, 65535))
+        zeros_kernel[(triton.cdiv(n, block),)](out, n, BLOCK_SIZE=block)
+    return out
 ```
 
 ### 处理复合问题：coreDim与UB溢出
@@ -365,7 +367,7 @@ def masked_fill(inp, expand_mask, value):
 
 切分不合理，存在过多的非对齐访存或者运算，例如对(64, 32)二维数据搬运，对应stride(12832, 128)，如果是对齐数据的访存，对应的stride(32, 1)。对于非对齐访问的数据，在最内轴新增一个大小为16的轴，变为(64, 32, 16)，由于硬件要求Vector算子场景UB内存32Byte对齐，假设type = float16，对应stride应该为(512, 16, 1)。
 
-### 离散访存代码逐行对比观察scalar低效映射
+### 离散访存代码逐行对比观察标量低效映射
 
 设置环境变量 `TRITON_DEBUG=1`，编译后在 `~/.triton/dump/<hash>/` 目录下获取 `kernel.ttadapter.mlir`（根目录可用 `TRITON_DUMP_DIR` 指定），然后执行：
 
@@ -374,9 +376,9 @@ bishengir-compile kernel.ttadapter.mlir --target=Ascend910B3 --enable-auto-multi
 ```
 
 会输出IR，对比Triton算子逻辑与IR内部的操作，观察是否有未映射成指令的操作。
-观察HIVM IR阶段是否存在纯scalar搬运或者计算，没有映射为SIMD指令，这会成为性能瓶颈。
+观察HIVM IR阶段是否存在纯标量搬运或者计算，没有映射为SIMD指令，这会成为性能瓶颈。
 
-问题：离散访存 && scalar低效映射
+问题：离散访存 && 标量低效映射
 b[1024, 32] = a[1024, 32] Triton原先写法利用thread的方式将线程块绑定到[1024, 32]中的最低维度32，再对1024切16，分为[64, 16, 32]，再对64绑定线程块。
 
 ```python

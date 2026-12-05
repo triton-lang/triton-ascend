@@ -1,6 +1,6 @@
 # Warmup使用指南
 
-本文档介绍Warmup使用指南，说明kernel.warmup只编译kernel、不执行，编译产物写入Triton缓存供后续真实launch直接命中，适用于需要在服务启动或CI阶段提前承担编译开销的用户。
+在服务启动或 CI 中调用 `warmup()` 可以提前编译 kernel。本页给出普通 JIT kernel 和 Autotune kernel 的调用方式，并说明何时需要传入真实张量。
 
 ## 概述
 
@@ -8,13 +8,13 @@
 
 以下场景推荐使用：
 
-- **降低首次推理时延**：真实请求不再等待编译，冷启动无卡顿；
+- **降低首次推理时延**：真实请求命中同一特化的缓存时，可以省去该次编译。
 - **提前暴露编译错误**：编译问题在启动或CI阶段即可发现，避免推迟到运行时；
 - **只验证编译、不执行**：可不分配输出、不实际运行，仅确认kernel能否编译。
 
 ## 普通JIT kernel使用
 
-以一个向量加法kernel为例：
+下面的向量加法从 `x_ptr` 和 `y_ptr` 读取输入，写入 `output_ptr`。`n_elements` 是元素总数，`BLOCK_SIZE` 是每个 program 处理的元素数。
 
 ```python
 import torch
@@ -105,7 +105,7 @@ kernels = [h.result() if hasattr(h, "result") else h for h in handles]
 与普通kernel相比，有三点不同：
 
 - 返回的是列表，每个候选配置对应一项；Ascend后端默认并行编译，元素可能是 `FutureKernel`，用 `.result()` 取到 `CompiledKernel` 后即可统一处理；
-- `configs=[]` 的自动Tiling同样支持；并行编译的异常会在 `warmup()` 返回前抛出；
+- `configs=[]` 时也支持自动 Tiling，即根据识别出的分块参数生成候选配置；并行编译的异常会在 `warmup()` 返回前抛出；
 - warmup **不做benchmark、不选最优配置**，选优仍发生在第一次真实launch，不要把warmup当作“选优预热”。
 
 ## 注意事项

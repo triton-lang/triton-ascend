@@ -1,6 +1,6 @@
 # Layer Normalization
 
-In this section, you will use Triton to write a high-performance layer normalization (Layer Normalization) kernel. By fusing the mean, variance computation, and normalization into a single kernel, the number of global memory reads and writes is reduced, which can achieve better performance than the PyTorch operation-by-operation implementation.
+In this section, you will use Triton to write a high-performance layer normalization kernel. By fusing the mean, variance computation, and normalization into a single kernel, the number of global memory reads and writes is reduced, which can achieve better performance than the PyTorch operation-by-operation implementation.
 
 ## Compute Kernel
 
@@ -86,7 +86,7 @@ def layer_norm(x, weight, bias, eps=1e-5):
     # Return the normalized output.
     return y
 
-# Call layer normalization during forward pass.
+# Compare the fused forward pass with PyTorch for the selected shape and dtype.
 def _layer_norm(M, N, dtype, eps=1e-5, device='npu'):
     # Construct data.
     x_shape = (M, N)
@@ -168,6 +168,4 @@ y_ref: tensor([[-0.2980,  0.2922,  0.6481,  ...,  0.9786,  0.7304,  0.8982],
 Layer Normalization 128,128 torch.float32 PASSED!
 ```
 
-"Layer Normalization 128,128 torch.float16 PASSED!", \
-"Layer Normalization 128,128 torch.bfloat16 PASSED!", \
-The result "Layer Normalization 128,128 torch.float32 PASSED!" indicates that the output of float16, bfloat16, and float32 data types on Triton is the same as that on PyTorch.
+Each `PASSED!` line indicates that the Triton output for that dtype agrees with the PyTorch reference within the test tolerance.

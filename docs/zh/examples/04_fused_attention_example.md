@@ -4,7 +4,7 @@
 
 - **因果（causal）与非因果注意力**
 - **分块计算（tiling）以处理长序列**
-- **数值稳定性优化（max-shifted softmax）**
+- **数值稳定性优化（逐行减去最大值后再求指数的 softmax）**
 
 整体结构包含两个核心Triton内核：
 
@@ -254,8 +254,9 @@ class _attention(torch.autograd.Function):
             v: Value张量（V），形状 [Z, H, N_CTX, HEAD_DIM]
             causal: 是否启用因果注意力
             sm_scale: QK乘积的缩放因子
-            BM: Q块大小（BLOCK_M）
-            BN: K/V块大小（BLOCK_N）
+            BM: 每个 Q 块包含的序列行数（正整数 BLOCK_M）
+            BN: 每个 K/V 块包含的序列行数（正整数 BLOCK_N）
+            Q、K、V 的 HEAD_DIM 必须相同，可选值为 16、32、64、128 或 256。
         返回：
             o: 注意力输出张量，形状 [Z, H, N_CTX, HEAD_DIM]
         """
@@ -271,8 +272,8 @@ class _attention(torch.autograd.Function):
         extra_kern_args = {}
 
 
-        # NPU核数（根据硬件调整）
-        num_cores = 20
+        # 融合内核按当前设备的 Cube 核数分配 Q 块。
+        num_cores = triton.runtime.driver.active.utils.get_device_properties(q.device.index)["num_aicore"]
         acc = torch.zeros((q.shape[0], q.shape[1], q.shape[2], HEAD_DIM_K), dtype=torch.float32, device=q.device)
         M = torch.empty((q.shape[0], q.shape[1], q.shape[2]), device=q.device, dtype=torch.float32)
 

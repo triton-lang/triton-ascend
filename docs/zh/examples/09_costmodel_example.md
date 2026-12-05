@@ -1,12 +1,12 @@
 # Costmodel端到端示例
 
-本示例展示costmodel后端的基本调用流程：
+本示例用性能模型（costmodel）估算同一个向量加法内核在不同分块配置下的设备执行时间。
 
 - 使用Triton前端Kernel生成TTIR；
 - 为多个候选config构造 `costmodel_bench` item；
 - 对每个item调用一次 `costmodel_bench`，并汇总每个config的预测耗时。
 
-这个流程适合在autotune前快速筛掉预计性能较差的config。示例只使用向量加法Kernel，便于聚焦costmodel的输入和返回值。
+比较各配置的预测耗时，适合在 autotune 前快速筛掉预计性能较差的config。示例只使用向量加法Kernel，便于聚焦costmodel的输入和返回值。
 
 ## 完整示例
 
@@ -100,19 +100,13 @@ for config, latency_us in sorted(latencies.items(), key=lambda item: item[1]):
 调用 `make_ttir` 生成的TTIR示例（截取关键部分）：
 
 ```output
-#("/usr/local/lib/python3.11/site-packages/triton/language/standard.py":433:9-433:14)
-module {
-  tt.func public @add_kernel(%arg0: !tt.ptr<f32> {tt.divisibility = 32 : i32}, ...) {
-    %c0 = arith.constant 0 : i32
-    %0 = tt.get_program_id x : i32
-    %1 = arith.muli %0, %c1024_i32 : i32
-    %2 = tt.make_range %arg3 end = 1024 : tensor<1024xi32>
-    %3 = arith.addi %1, %2 : tensor<1024xi32>
-    ...
-    tt.store %arg2, %7, %6 : !tt.ptr<f32>
-    tt.return
-  }
-}
+// BLOCK_SIZE=1024 时，每个 program 计算自己的 1024 个元素偏移；其余加载、加法和存储略。
+%pid = tt.get_program_id x : i32
+%width = arith.constant 1024 : i32
+%start = arith.muli %pid, %width : i32
+%base = tt.splat %start : i32 -> tensor<1024xi32>
+%lane = tt.make_range {start = 0 : i32, end = 1024 : i32} : tensor<1024xi32>
+%offsets = arith.addi %base, %lane : tensor<1024xi32>
 ```
 
 ## 输出结果

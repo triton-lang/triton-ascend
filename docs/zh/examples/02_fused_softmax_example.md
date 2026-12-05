@@ -1,10 +1,6 @@
 # 融合Softmax（Fused Softmax）
 
-本文档介绍如何使用Triton编写融合Softmax操作的程序。涵盖内核融合对带宽受限操作的优势以及Triton中的缩减操作，适用于需要优化Softmax计算性能的开发者。
-在此过程中，你会学习到：
-
-- 内核融合对于带宽受限操作的优势
-- Triton中的缩减操作
+本示例将逐行 Softmax 的最大值与求和规约（沿列合并为每行一个值）、取指数和归一化合成一次内核调用，减少中间结果在全局内存中的往返。下面先用 PyTorch 写出参考实现，再比较融合内核的输出。
 
 ## 原生PyTorch逐行进行Softmax计算
 
@@ -42,12 +38,14 @@ def naive_softmax(x):
 
 ## 计算内核
 
-softmax内核工作原理如下：每个计算单元（program）以程序数量为步长加载输入矩阵X的一组行数据，执行归一化处理后，将结果写入输出矩阵Y。
+softmax内核工作原理如下：每个内核程序实例（program）以程序数量为步长加载输入矩阵X的一组行数据，执行归一化处理后，将结果写入输出矩阵Y。
 注意：Triton的一个重要限制是每个块必须包含2的幂个元素，因此，如果我们要处理任意可能的输入形状，需要在内部“填充”每一行，并确保内存操作正确性。
 
 ```python
 @triton.jit
 def softmax_kernel(output_ptr, input_ptr, input_row_stride, output_row_stride, n_rows, n_cols, BLOCK_SIZE: tl.constexpr):
+    # 输入和输出是按行存储的矩阵；两个 row_stride 的单位是元素。
+    # BLOCK_SIZE 覆盖一行，尾部加载以负无穷填充，因此不影响归约。
     # 程序起始行
     row_start = tl.program_id(0)
     row_step = tl.num_programs(0)

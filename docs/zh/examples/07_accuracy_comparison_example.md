@@ -34,6 +34,8 @@ def add_kernel(out_ptr, in_ptr0, in_ptr1, XS: tl.constexpr):
 
 
 def accuracy_comparison(y_cal, y_ref):
+    """比较同形状、同 dtype 的结果张量与参考张量；任一元素超过该类型的容差即断言失败。"""
+    assert y_cal.shape == y_ref.shape
     assert y_cal.dtype == y_ref.dtype, f"dtype mismatch: {y_cal.dtype} vs {y_ref.dtype}"
     dtype = y_cal.dtype
 

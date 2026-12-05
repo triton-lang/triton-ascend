@@ -1,5 +1,7 @@
 # NPU High-Performance Programming Guide
 
+This guide covers grid mapping, pipelining, and data types when adapting Triton kernels to Ascend NPUs.
+
 ## Combining Grid Cores
 
 ### I. Principles for Automatically Combining Grid Cores
@@ -10,11 +12,11 @@ Some scenarios require migrating Triton operators from GPUs to NPUs. Due to arch
 
 ### I. Core Principles of Instruction Parallelism Optimization
 
-When executing Triton operators, NPUs leverage parallel mechanisms such as multi-buffer and instruction parallelism to parallelize data-in, computation, and data-out, thereby enhancing performance. However, in certain scenarios, the multi-buffer mechanism cannot be enabled, which reduces the degree of parallelism (DOP) and degrades operator execution performance. If this issue occurs during performance optimization, consider the following aspects and implement optimizations based on the provided code examples:\
+When executing Triton operators, NPUs leverage parallel mechanisms such as multi-buffer and instruction parallelism to parallelize data-in, computation, and data-out, thereby enhancing performance. However, in certain scenarios, the compiler cannot overlap transfer and computation by alternating between buffers, which reduces the degree of parallelism (DOP) and degrades operator execution performance. If this issue occurs during performance optimization, consider the following aspects and implement optimizations based on the provided code examples:\
 
-1. Data transfer and computation involve dependencies, which introduce synchronization. The memory transfer engine (MTE) can only be triggered after vector computation completes, resulting in low DOP.\
-2. In cases where the operator lacks multiple data loads or a single execution completes without tiling, the multi-buffer mechanism cannot be enabled.\
-3. The multi-buffer mechanism requires additional UB space. If the UB space is insufficient during computation, the multi-buffer mechanism cannot be enabled.
+1. Data transfer and computation involve dependencies, which introduce synchronization. The Memory Transfer Engine (MTE) can only be triggered after vector computation completes, resulting in low DOP.\
+2. In cases where the operator lacks multiple data loads or a single execution completes without tiling, the compiler cannot overlap transfer and computation by alternating between buffers.\
+3. The multi-buffer mechanism requires additional UB space. If the UB space is insufficient during computation, the compiler cannot overlap transfer and computation by alternating between buffers.
 
 ### II. Code Examples
 
@@ -23,7 +25,7 @@ When executing Triton operators, NPUs leverage parallel mechanisms such as multi
       In Triton operator programming, `mask` operations are frequently employed in syntax such as `load`, `store`, and `where`. During performance optimization, you should prioritize identifying performance degradation caused by these operations. When the logic within Triton operators executes sequentially in a single pass (Start -> Data-in -> Computation -> Data-out -> End), instructions cannot be parallelized, resulting in low execution efficiency. By introducing `for` loops to increase tiling, you can process data in multiple passes (with each pass handling a reduced data volume), enabling parallel execution of data-in, computation, and data-out. This approach reduces serial waiting time and improves overall performance. Additionally, compared to monolithic (non-tiled) data processing, the use of `for` loops for tiling reduces UB space consumption.
       Note: Mathematical equivalence is an important aspect to consider when you increase data tiling.
 
-      ```diff
+      ```python
       @triton.jit
       def alloc_extend_kernel(
               pre_lens_ptr,
@@ -98,7 +100,7 @@ When executing Triton operators, NPUs leverage parallel mechanisms such as multi
 ### I. Core Principles of Data Type Optimization
 
 Some operations of the Atlas A2 products/Atlas A3 products vector units do not support certain data types. In this case, the corresponding vector operations will degrade to scalar operations, affecting performance. If the overall operator accuracy is not affected, it is advisable to use supported data types to improve performance.
-The following operations are involved.
+The following operations are involved:
 
 |  **Operator Name** |  **Unsupported Data Type** |
 |---|---|
@@ -111,7 +113,7 @@ The following operations are involved.
 
     For the following Triton operator, when the input tensors `x` and `y` utilize the int64 data type, `x1 + y1` is expanded into a scalar operation, which degrades performance. Provided that computational accuracy remains unaffected, it is advisable to use the int32 data type.
 
-    ``` diff
+    ```python
     @triton.jit
     def npu_vector_add_kernel(
         x,                          # [Tensor] input tensor (1 x col)
@@ -121,7 +123,7 @@ The following operations are involved.
         BLOCK_SIZE: tl.constexpr
     ):
         pid = tl.program_id(axis=0)
-        offset = pid * BLOCK_SIZE + tl.arange(BLOCK_SIZE)
+        offset = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
         len_mask = offset < vector_len
         x1 = tl.load(x + offset, mask=len_mask)
         y1 = tl.load(y + offset, mask=len_mask)
@@ -134,7 +136,7 @@ The following operations are involved.
     In the following Triton operator, the `mask` operation utilizes Cmp. However, Cmp does not support the int64 or int32 data type, causing the condition `cols < N` to be expanded into a scalar operation, which reduces performance. Provided that computational accuracy remains unaffected, it is advisable to use the FP32 data type.
     In Triton operator programming, `mask` operations are frequently employed in syntax such as `load`, `store`, and `where`. During performance optimization, you should prioritize identifying performance degradation caused by these operations.
 
-    ``` diff
+    ```python
     @triton.jit
     def npu_vector_cmp_kernel(
         X,                 # [Tensor] input tensor (row x col)

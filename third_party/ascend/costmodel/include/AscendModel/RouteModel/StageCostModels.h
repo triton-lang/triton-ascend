@@ -535,6 +535,11 @@ struct StageModeProfile {
   /// FP32 counterpart of the segmented loaded-index surface.
   std::map<int64_t, std::map<int64_t, std::map<int64_t, double>>>
       segmentedIndirectLoadFp32GroupCyclesByFactorSegmentsAndContiguousElements;
+  /// Transposed counterpart: the unit-stride axis is not the innermost axis.
+  std::map<int64_t, std::map<int64_t, std::map<int64_t, double>>>
+      segmentedIndirectLoadTransposedGroupCyclesByFactorSegmentsAndContiguousElements;
+  std::map<int64_t, std::map<int64_t, std::map<int64_t, double>>>
+      segmentedIndirectLoadTransposedFp32GroupCyclesByFactorSegmentsAndContiguousElements;
   /// Dynamic grid-stride loops serialize successive source-loop bodies on one
   /// resident program.
   std::map<int64_t, double> gridStrideIndirectLoadCyclesByWarpInstructions;

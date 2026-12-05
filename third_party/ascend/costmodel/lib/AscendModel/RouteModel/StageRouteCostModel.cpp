@@ -858,6 +858,7 @@ void StageWorkload::scale(double factor) {
   }
   scaleCounts(indirectLoadCounts, factor);
   scaleCounts(segmentedIndirectLoadCounts, factor);
+  scaleCounts(transposedSegmentedIndirectLoadCounts, factor);
   scaleCounts(indirectStoreCounts, factor);
   scaleCounts(segmentedIndirectStoreCounts, factor);
   scaleCounts(continuousLoadCounts, factor);
@@ -892,6 +893,8 @@ void StageWorkload::merge(StageWorkload from) {
   llvm::append_range(atomicWorkloads, std::move(from.atomicWorkloads));
   mergeCounts(indirectLoadCounts, from.indirectLoadCounts);
   mergeCounts(segmentedIndirectLoadCounts, from.segmentedIndirectLoadCounts);
+  mergeCounts(transposedSegmentedIndirectLoadCounts,
+              from.transposedSegmentedIndirectLoadCounts);
   mergeCounts(indirectStoreCounts, from.indirectStoreCounts);
   mergeCounts(segmentedIndirectStoreCounts, from.segmentedIndirectStoreCounts);
   mergeCounts(continuousLoadCounts, from.continuousLoadCounts);
@@ -1058,6 +1061,7 @@ bool StageWorkload::isFiniteAndNonNegative() const {
          validCounts(predicateCounts) && validCounts(dotFlopCounts) &&
          validPrefixScans && validMemoryCounts(indirectLoadCounts) &&
          validSegmentedIndirect(segmentedIndirectLoadCounts) &&
+         validSegmentedIndirect(transposedSegmentedIndirectLoadCounts) &&
          validMemoryCounts(indirectStoreCounts) &&
          validSegmentedIndirect(segmentedIndirectStoreCounts) &&
          validNamedCounts(reductionCombineClassCounts) &&
@@ -1228,6 +1232,8 @@ llvm::json::Object StageWorkload::toJSON() const {
       memoryShapesToJSON(indirectLoadCounts, "warp_instructions_per_operation");
   result["segmented_indirect_load_shapes"] =
       segmentedMemoryShapesToJSON(segmentedIndirectLoadCounts);
+  result["transposed_segmented_indirect_load_shapes"] =
+      segmentedMemoryShapesToJSON(transposedSegmentedIndirectLoadCounts);
   result["indirect_store_shapes"] =
       memoryShapesToJSON(indirectStoreCounts, "segments_per_operation");
   result["segmented_indirect_store_shapes"] =

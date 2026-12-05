@@ -387,6 +387,10 @@ struct StageWorkload {
   std::map<std::pair<int64_t, int64_t>, double> indirectLoadCounts;
   std::map<std::tuple<int64_t, int64_t, int64_t>, double>
       segmentedIndirectLoadCounts;
+  /// Subset of segmentedIndirectLoadCounts whose unit-stride axis is not the
+  /// innermost axis (e.g. a [d, n] gather consumed as a dot RHS).
+  std::map<std::tuple<int64_t, int64_t, int64_t>, double>
+      transposedSegmentedIndirectLoadCounts;
   std::map<std::pair<int64_t, int64_t>, double> indirectStoreCounts;
   std::map<std::tuple<int64_t, int64_t, int64_t>, double>
       segmentedIndirectStoreCounts;

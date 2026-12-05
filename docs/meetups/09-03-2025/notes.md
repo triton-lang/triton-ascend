@@ -88,7 +88,7 @@
         * Peter Bell (OpenAI) - Gluon: tile-based GPU programming with low-level control.
         * Hongtao Y (Meta) - TLX
         * Wenlei Bao (ByteDance) - Triton - distributed computation and communication overlapping
-        * Yanming Chen (LinkedIn) - Evolution of Liger Kernels to post training
+        * Yanning Chen (LinkedIn) - Evolution of Liger Kernels to post training
 * Q> Who is using tritonbench? How are you using it? OpenAI?
     * [Kernelize.ai](https://kernelize.ai/) - vLLM testing tritonbench nightly. Built a visualization (noticed H100 and B200 regressions on Liger kernel and BF16).
     * OpenAI - not using tritonbench, using internal benchmarking system.  Lowtech stuff, OCaml (some of it is open sources in repo).  Simple benchmarking.

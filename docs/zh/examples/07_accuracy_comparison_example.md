@@ -34,6 +34,8 @@ def add_kernel(out_ptr, in_ptr0, in_ptr1, XS: tl.constexpr):
 
 
 def accuracy_comparison(y_cal, y_ref):
+    """Compare tensors of the same shape and dtype; fail if an element exceeds the tolerance for that dtype."""
+    assert y_cal.shape == y_ref.shape
     assert y_cal.dtype == y_ref.dtype, f"dtype mismatch: {y_cal.dtype} vs {y_ref.dtype}"
     dtype = y_cal.dtype
 

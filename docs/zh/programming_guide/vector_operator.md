@@ -1,6 +1,6 @@
 # Vector算子开发
 
-Vector算子主要由Vector Core执行，典型形态包括逐元素计算、行级归约、类型转换、Gather/Scatter、Mask更新以及不含 `tl.dot` 的小型融合算子。开发重点不是把grid切得越细越好，而是在固定物理Vector Core数量的前提下，让每个program在核内循环处理多个tile。
+Vector 算子由向量核（Vector Core）执行，典型形态包括逐元素计算、行级归约、类型转换、Gather/Scatter、Mask更新以及不含 `tl.dot` 的小型融合算子。开发重点不是把grid切得越细越好，而是在固定物理Vector Core数量的前提下，让每个program在核内循环处理多个数据分块（tile）。
 
 ## Vector简单算子开发
 
@@ -14,8 +14,11 @@ Vector算子主要由Vector Core执行，典型形态包括逐元素计算、行
 基础Kernel结构如下：
 
 ```python
+import triton
+import triton.language as tl
+
+# Elementwise vector addition: x_ptr and y_ptr point to the inputs, out_ptr to the output, and n_elements gives the vector length. BLOCK_SIZE is the number of elements per tile, limited by UB capacity.
 @triton.jit
-# 逐元素向量相加Kernel：x_ptr、y_ptr为输入地址，out_ptr为输出地址，n_elements为元素总数，BLOCK_SIZE为单个tile的元素数（受UB容量约束）
 def add_kernel(x_ptr, y_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
     pid = tl.program_id(0)
     num_core = tl.num_programs(0)
@@ -46,15 +49,16 @@ def add_kernel(x_ptr, y_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
 这类算子的组织方式通常是：
 
 1. **按物理核切分外层任务**：用 `num_vectorcore` 作为grid，每个program负责一段indices或token。
-2. **按UB容量切分hidden维**：对 `num_columns` 使用 `block_x` 分块，并预留double buffer、索引和临时张量的空间。
+2. **按UB容量切分hidden维**：对 `num_columns` 使用 `block_x` 分块，并为交替搬运和计算的双缓冲预留两份数据块空间，并预留索引和临时张量的空间。
 3. **用 `sub_block_size` 合并小粒度离散任务**：一次加载一组indices，在UB中组织成连续临时块，减少GM标量访存和多次store。
 4. **用扩展语义管理UB内局部数据**：先通过 `import triton.language.extra.cann.extension as extension` 引入扩展模块，再使用 `extension.insert_slice` 合并多行数据，使用 `extension.extract_slice` 取出子块后再分散写回。
 5. **为尾块保留统一Mask**：复杂gather/scatter中同时存在index Mask、column Mask和expert/bin边界，建议分别命名并只在load/store处组合。
 
-典型的UB预算思路如下：
+下面以 gather 为例估算 UB 用量。调用方提供索引数 `indices_length`、每行列数 `num_columns`、分块宽度上限 `max_block_x` 和每个流水阶段可用的字节数 `ub_budget`。
+数据元素大小 `element_bytes` 与索引大小 `index_bytes` 均以字节为单位，例如 BF16 数据和 INT32 索引分别占 2 和 4 字节。
 
 ```python
-# 获取NPU硬件属性，详见“通用多核任务并行”一节
+# Query the NPU hardware properties as described in the multi-core task parallelism section.
 import torch_npu
 import triton
 import triton.runtime.driver as driver
@@ -63,10 +67,14 @@ properties = driver.active.utils.get_device_properties(device)
 num_core = properties["num_vectorcore"]
 
 block_size = triton.cdiv(indices_length, num_core)
-align_elems = 16
-block_x = triton.cdiv(min(num_columns, max_block_x), align_elems) * align_elems
-sub_block_size = max((ub_budget - block_x * element_bytes) //
-                     (block_x * element_bytes + index_bytes), 1)
+align_elems = 32 // element_bytes
+# Reserve space for one data row, one output row, and one index.
+max_tile_width = min(max_block_x, (ub_budget - index_bytes) // (2 * element_bytes))
+block_x = min(triton.cdiv(num_columns, align_elems), max_tile_width // align_elems) * align_elems
+if block_x <= 0:
+    raise ValueError("No 32-byte-aligned tile fits the row width and UB limits.")
+row_bytes = block_x * element_bytes
+sub_block_size = (ub_budget - row_bytes) // (row_bytes + index_bytes)
 ```
 
 当复杂Vector算子性能不达预期时，优先从以下方向排查：

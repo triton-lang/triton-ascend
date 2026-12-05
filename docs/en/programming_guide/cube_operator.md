@@ -8,13 +8,18 @@ For a simple Cube operator, refer to the [Matrix Multiplication example](../exam
 
 1. Define input/output shapes and strides, for example `A[M, K]`, `B[K, N]`, and `C[M, N]`.
 2. Map `tl.program_id` to the output tile `(pid_m, pid_n)`.
-3. Build 2D offsets for A and B using `BLOCK_SIZE_M/N/K`.
-4. Loop over K, load A/B sub-blocks, and accumulate with `tl.dot` in fp32.
-5. Cast the accumulator to the output dtype and store with boundary masks.
+3. Build 2D offsets for A and B using `BLOCK_M/N/K`.
+4. Loop over K, load A/B sub-blocks, and accumulate with `tl.dot` in FP32.
+5. Store the accumulator with boundary masks. `tl.store` casts values to the output pointer’s element type.
 
 The core structure is as follows:
 
 ```python
+import triton
+import triton.language as tl
+
+
+# Each program computes one output tile of C = A @ B.
 @triton.jit
 def matmul_kernel(a_ptr, b_ptr, c_ptr,
                   M: tl.constexpr, N: tl.constexpr, K: tl.constexpr,
@@ -47,11 +52,11 @@ When tuning a simple Cube operator, prioritize the following:
 
 - Check whether `BLOCK_M/N/K` meets hardware support and UB/L1 capacity limits.
 - Check whether `multibuffer` can be enabled for the K-dimension loop to form a data movement and computation pipeline.
-- Check whether the output tile includes extra bias, scale, or activation. If the post-processing is light, the operator can still be classified as a Cube operator; if the post-processing involves obvious Vector reduction or cross-core synchronization, it should be organized as a CV fusion operator.
+- Check whether the output tile includes extra bias, scale, or activation. If the post-processing is light, the operator can still be classified as a Cube operator; if the post-processing involves obvious Vector reduction or cross-core synchronization, treat it as a [Cube/Vector fusion operator](./cv_fusion_operator.md), which combines Cube matrix operations with Vector processing.
 
 ## Complex Cube Operator Development
 
-Complex Cube cases often come from attention, batched matmul, grouped matmul, or irregular shapes. In the current main branch of [`Ascend/triton-ascend-ops`](https://github.com/Ascend/triton-ascend-ops), complex cases are mainly in `tutorial/best_practice/`. [`002-decode_grouped_attention.py`](https://github.com/Ascend/triton-ascend-ops/blob/main/tutorial/best_practice/002-decode_grouped_attention.py) is a useful reference for the Cube core because it contains QK and PV `tl.dot` stages and shows how to reorganize K/V memory access under discrete KV-cache indices.
+Complex Cube cases often come from attention, batched matmul, grouped matmul, or irregular shapes. In the current main branch of [`Ascend/triton-ascend-ops`](https://github.com/Ascend/triton-ascend-ops), complex cases are mainly in `tutorial/best_practice/`. [`002-decode_grouped_attention.py`](https://github.com/Ascend/triton-ascend-ops/blob/main/tutorial/best_practice/002-decode_grouped_attention.py) is a useful reference for the Cube Core because it contains QK and PV `tl.dot` stages and shows how to reorganize K/V memory access under discrete KV-cache indices.
 
 Recommended decomposition:
 

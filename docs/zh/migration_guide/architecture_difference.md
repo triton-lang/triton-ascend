@@ -20,7 +20,7 @@ NPU的Vector核、Cube核是物理核，不同代际硬件核数不同。未启�
 在调用Triton内核函数时，通过设置launch参数控制使用的核数量。以GELU算子为例：
 
 ```Python
-triton_gelu[n, 1, 1](...)  # 第一个参数表示使用的核数，n表示使用n个核
+triton_gelu[n, 1, 1](...)  # The first grid dimension specifies the core count. Here it is n.
 ```
 
 通过对核数的调优，可实现对所有计算资源的充分调度和利用，从而最大化并行度与吞吐量。未启用 `auto-blockify`（见下节）时，启动grid的核数需小于等于AI Core总数（同时grid各维度大小受65,535上限约束）。
@@ -29,7 +29,7 @@ triton_gelu[n, 1, 1](...)  # 第一个参数表示使用的核数，n表示使�
 
 社区Triton在NVIDIA GPU上把grid视为纯逻辑维度 —— `n` 个逻辑块按1:1映射到 `n` 个硬件块，运行时由硬件分发到各SM，每个块不需要内部循环。昇腾上由于[多核任务并行策略](#多核任务并行策略)中描述的物理核强绑定，可启动的grid上限被限制在65,535，对含百万级逻辑工作项的kernel（autotune后的reduce/scan、megablocks风格的稀疏kernel等）过于严苛。
 
-`auto-blockify`（`SIMTAutoBlockify` 编译期pass + 配套的运行期cap）通过"编译期视为逻辑、启动期折叠到物理核"消除该限制：
+`auto-blockify`（`SIMTAutoBlockify` 编译期pass + 配套的运行期cap）通过“编译期视为逻辑、启动期折叠到物理核”消除该限制：
 
 - **编译期**：Triton pass把kernel函数体包进一层 `scf.for`，迭代变量由 `gpu.linear_block_id` 提供。chunk大小 = `ceildiv(logical_block_count, physical_core_count)`，每个物理块依次跑 `chunk` 个逻辑block id。
 - **运行期**：传给launcher的block-count参数从逻辑grid clamp到 `physical_core_count`，与编译期的折叠保持一致。
@@ -50,11 +50,9 @@ triton_gelu[n, 1, 1](...)  # 第一个参数表示使用的核数，n表示使�
 
 常见的切分参数包括：
 
-```text
-ncore：使用的核数（跨核切分）
-xblock：核间数据块大小（核间切分）
-xblock_sub：核内切分粒度（核内细粒度划分）
-```
+- `ncore` 是参与计算的核数，为正整数，按设备可用核数和任务量选择。
+- `xblock` 是每个核一次领取的元素数，为正整数。
+- `xblock_sub` 是核内每次处理的元素数，为正整数。选择时考虑片上缓冲区容量；若尾块不足，需要在访存时加掩码。
 
 开发者可根据实际场景手动选择最优的切分配置，使得每次计算尽可能充分利用片上内存（On-chip Memory），避免频繁访问全局内存（Global Memory）造成的
 性能瓶颈。
@@ -67,11 +65,11 @@ xblock_sub：核内切分粒度（核内细粒度划分）
 
 GELU算子开发示例，使用3种方式计算结果。
 
-`standard_unary`为标准Torch计算；`triton_easy_kernel`为简单Triton实现；`triton_better_kernel`为更高效的Triton实现。
+`standard_unary`为标准 PyTorch计算；`triton_easy_kernel`为简单Triton实现；`triton_better_kernel`为更高效的Triton实现。
 
-#### 标准Torch写法
+#### 标准 PyTorch写法
 
-输入tensor x0，经过Torch计算实现GELU算子，返回结果值。
+输入张量 x0，经过Torch计算实现GELU算子，返回结果值。
 
 ```Python
 def standard_unary(x0):
@@ -91,7 +89,7 @@ import torch_npu
 import triton
 import triton.language as tl
 
-# 定义triton_kernel核函数
+# Define triton_kernel.
 @triton.jit
 def triton_easy_kernel(in_ptr0, out_ptr0, NUMEL: tl.constexpr):
     idx_block = tl.arange(0, NUMEL)
@@ -99,13 +97,13 @@ def triton_easy_kernel(in_ptr0, out_ptr0, NUMEL: tl.constexpr):
     ret = x * 0.5 * (1.0 + tl.erf(x / tl.sqrt(2.0)))
     tl.store(out_ptr0 + idx_block, ret)
 
-# 调用triton_kernel核函数
+# Launch triton_kernel.
 x0 = torch.rand(32768, device='npu')
 out1 = torch.empty_like(x0)
 triton_easy_kernel[1, 1, 1](x0, out1, x0.numel())
 ```
 
-注意事项
+**注意事项**
 
 1. 内存限制：上述写法中，所有输入数据一次性被加载到内存中进行计算。如果输入张量过大，可能会超出单个内核的片上内存容量，导致内存溢出错误。
 因此，这种简单的写法更适合于小规模张量的计算或用于理解Triton内核的基本写法和调用方式。
@@ -126,7 +124,7 @@ import torch_npu
 import triton
 import triton.language as tl
 
-# 定义triton_kernel核函数
+# Define triton_kernel.
 @triton.jit
 def triton_better_kernel(in_ptr0, out_ptr0, xnumel, XBLOCK: tl.constexpr, XBLOCK_SUB: tl.constexpr):
     xoffset = tl.program_id(0) * XBLOCK
@@ -142,28 +140,15 @@ xblock = 32768
 xblock_sub = 8192
 x0 = torch.rand(ncore * xblock, device='npu')
 out1 = torch.empty_like(x0)
-# 调用triton_kernel核函数
+# Launch triton_kernel.
 triton_better_kernel[ncore, 1, 1](x0, out1, x0.numel(), xblock, xblock_sub)
 ```
 
-关键代码解释：
+上述内核按两个层次切分输入：
 
-```Python
-# 计算当前核处理数据块的起始偏移地址，实现核间切分。每个核仅负责XBLOCK大小的数据范围。
-xoffset = tl.program_id(0) * XBLOCK
-
-# 在单个核内部进一步细分数据块，每次处理XBLOCK_SUB大小的数据，实现核内切分。
-for xoffset_sub in range(0, XBLOCK, XBLOCK_SUB):
-
-# 构造当前迭代的数据索引数组，用于访问输入和输出张量。
-x_index = xoffset + xoffset_sub + tl.arange(0, XBLOCK_SUB)[:]
-
-# 设置掩码以防止越界访问，确保只处理合法范围内的数据。
-xmask = x_index < xnumel
-
-# 分别用于从全局内存加载数据到片上内存，以及将计算结果写回全局内存。
-tl.load() 和tl.store()
-```
+- `tl.program_id(0) * XBLOCK` 给出每个 program 负责的数据块起点。
+- 核内循环每次前进 `XBLOCK_SUB` 个元素，`tl.arange(0, XBLOCK_SUB)` 生成本次迭代的索引。
+- `x_index < xnumel` 同时保护 `tl.load` 和 `tl.store` 的尾部访问。
 
 ## 编译优化能力
 
@@ -174,9 +159,11 @@ tl.load() 和tl.store()
 以开启`multibuffer`选项举例，在autotune的配置阶段，即`triton.Config`中，传入`'multibuffer': True`，详见[autotune示例](../examples/06_autotune_example.md)：
 
 ```Python
-    def get_autotune_config():
-        return [
-            triton.Config({'XS': 1 * 128, 'multibuffer': True}),]
+import triton
+
+def get_autotune_config():
+    # XS is the number of elements per program.
+    return [triton.Config({'XS': 128, 'multibuffer': True})]
 ```
 
 | 选项      | 能力       | 默认值与取值范围 |
@@ -191,5 +178,5 @@ tl.load() 和tl.store()
 | tile_mix_cube_loop                            | CV算子一个优化项，当前Cube可以切几份      | 默认None；可取单个值，如2、4或8。autotune中可配置候选值                      |
 
 - 注：优化编译选项位于 `third_party/ascend/backend/compiler.py`。
-- 注：CV算子表示该算子运算过程中既使用了AI Core又使用了Vector Core。
+- 注：CV 融合算子同时使用 Cube 矩阵计算单元和 Vector 向量计算单元。
 - 注：当前有效编译选项及废弃名称的迁移方式见 {ref}`编译选项清理与兼容性 <compiler-option-cleanup-and-compatibility>`。

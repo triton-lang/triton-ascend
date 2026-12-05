@@ -4,7 +4,7 @@
 
 ## 1 逻辑架构
 
-![图像](./figures/architectural_diagram.png)
+![Triton Ascend 架构：语言扩展和前端编译器、Ascend 后端与设备运行时](./figures/architectural_diagram.png)
 **Triton Ascend架构说明**
 
 **核心组件：**
@@ -63,7 +63,7 @@
 | `third_party/ascend/language/` | Ascend language extension | Ascend语言扩展目录，安装后会链接到 `triton.language.extra` 下，供Triton kernel通过 `triton.language.extra.cann` 使用。 |
 | `third_party/ascend/language/cann/libdevice.py` | Ascend language extension | 适配Ascend NPU的 `libdevice` Python接口，提供数学函数和底层算子封装，供Triton算子调用。 |
 | `third_party/ascend/backend/compiler.py` | compiler | Ascend编译器后端主入口，负责注册编译选项、组织TTIR到Ascend适配IR、Linalg/LLVM等阶段的转换，并调用后续工具链生成可执行二进制文件。 |
-| `third_party/ascend/backend/driver.py` | driver | Ascend运行时驱动模块，负责与CANN/TorchNPU等运行时环境对接，加载并启动已编译的设备侧可执行文件。 |
+| `third_party/ascend/backend/driver.py` | driver | Ascend运行时驱动模块，负责与CANN/torch_npu等运行时环境对接，加载并启动已编译的设备侧可执行文件。 |
 | `third_party/ascend/include/` 和 `third_party/ascend/lib/` | compiler | Ascend专属MLIR Dialect、Pass和转换实现，例如 `TritonToLinalg`、`TritonToStructured`、`DynamicCVPipeline`、`AutoBlockify` 等。 |
 | `third_party/ascend/AscendNPU-IR/` | compiler | Ascend NPU相关IR与BiSheng编译链适配内容，是从Triton Ascend编译流程继续下沉到硬件侧代码生成的重要组成部分。 |
 | `third_party/ascend/tutorials/` 和 `third_party/ascend/unittest/` | 示例与测试 | 提供Ascend平台上的Triton示例、迁移样例、Python单元测试和MLIR转换测试，用于验证Ascend后端能力。 |
@@ -92,12 +92,12 @@ NPUOptions是控制**单个kernel编译策略**的参数，可通过 `triton.Con
 
 | 类别 | 作用 | 典型选项 |
 | --- | --- | --- |
-| 编译模式与通用流水 | 选择SIMD/SIMT编译路径，控制ping-pong流水 | `compile_mode`、`multibuffer` |
+| 编译模式与通用流水 | 选择SIMD/SIMT编译路径，控制双缓冲流水，让相邻数据块的搬运与计算交替进行 | `compile_mode`、`multibuffer` |
 | 图优化 | TTIR层Graph Optimization开关 | `enable_graph_optimize` |
 | CV融合与tiling | 自动绑定sub-block、Cube/Vector平衡与切分 | `enable_auto_bind_sub_block`、`enable_hivm_auto_cv_balance`、`tile_mix_vector_loop`、`tile_mix_cube_loop` |
-| VF / HFusion | 950系列的VF融合策略与多consumer融合 | `vf_fusion_mode`、`hfusion_enable_multiple_consumer_fusion` |
+| VF / HFusion | Ascend 950PR/950DT 的 VF 融合策略与多consumer融合 | `vf_fusion_mode`、`hfusion_enable_multiple_consumer_fusion` |
 | 同步 | unit flag及barrier/block注入 | `unit_flag`、`inject_barrier_all`、`inject_block_all` |
-| 多缓冲与Workspace | 各内存层级的缓冲槽数与workspace多缓冲级别 | `multibuffer_mode`、`set_workspace_multibuffer` |
+| 多缓冲（交替使用多份缓冲区）与 Workspace | 各内存层级的缓冲槽数与workspace多缓冲级别 | `multibuffer_mode`、`set_workspace_multibuffer` |
 | DynamicCV缓冲 | veccore / 跨核 / GM的buffer slot数量 | `buf_slot_num_of_veccore`、`buf_slot_num_of_crosscore`、`buf_slot_num_of_gm` |
 
 完整选项清单、默认值 / 可选值与配置方式以参考文档为准（避免两处维护导致不一致）：见[环境变量与编译选项 · 编译选项参考表](https://triton-ascend.readthedocs.io/zh-cn/latest/environment_variable_and_compiler_options_reference.html#compiler-options-reference)；已废弃选项的兼容行为与更名映射见同文档[编译选项清理与兼容性](https://triton-ascend.readthedocs.io/zh-cn/latest/environment_variable_and_compiler_options_reference.html#compiler-option-cleanup-and-compatibility)。
@@ -109,7 +109,7 @@ NPUOptions是控制**单个kernel编译策略**的参数，可通过 `triton.Con
 | 1      | triton-to-structured   | linearize                                                             | ttir->ttir              |
 | 2      | triton-to-unstructured | convert indirect axis to loop                                        | ttir->ttir              |
 | 3      | triton-to-linalg       | memory/reduction/view/creation/math/arith/linear algebra to linalgir | ttir->linalgir          |
-| 4      | triton-to-other        | ttir->hivm/hfusion/llvm                                              | ttir->hivm/hfusion/llvm |
+| 4      | triton-to-other        | 将 Triton 运算转换为所选后端计算路径所需的中间表示                     | ttir->hivm/hfusion/llvm |
 
 ##### 3.2.2.1 TritonToStructured（结构化转换）
 
@@ -215,14 +215,14 @@ TritonToLinalg用于将TTIR转换为Linalg IR。
 |---|---|---|---|
 | triton-to-annotation | 处理Ascend NPU特有的编译提示指令（`extension.compile_hint`），将其转换为后端的Annotation方言，用于指导后续的硬件特定优化或资源配置。 | TritonAnnotationConversion | 将 `triton::AnnotationOp` 转换为 `annotation::MarkOp`，实现高级编译提示信息向底层注释标记的传递。 |
 | triton-to-hfusion | 将Triton中的`TTIR`转换为Ascend NPU硬件加速器`HFusion`方言中的对应操作。 | TritonHistogramToHFusionConversion | 将 `triton::HistogramOp` 转换为 `hfusion::HistogramOp`，使其能在NPU的专用硬件上高效执行。 |
-| triton-to-hivm | 处理Triton的块同步操作 (`extension.sync_block_all`, `extension.sync_block_set`, `extension.sync_block_wait`)，将其转换为Ascend NPU的`HIVM`方言中的跨核心同步指令。这些指令用于管理多核流水线中的同步与数据依赖，是流水优化的关键。 | TritonCustomOpToHIVMSyncOpConversion | 实现Triton同步指令到HIVM同步指令的转换：`sync_block_all`（全局块同步）；`sync_block_set`（设置同步点）；`sync_block_wait`（等待同步点） |
+| triton-to-hivm | 处理Triton的块同步操作 (`extension.sync_block_all`, `extension.sync_block_set`, `extension.sync_block_wait`)，将其转换为Ascend NPU的`HIVM`方言中的跨核同步指令。这些指令用于管理多核流水线中的同步与数据依赖，是流水优化的关键。 | TritonCustomOpToHIVMSyncOpConversion | 实现Triton同步指令到HIVM同步指令的转换：`sync_block_all`（全局块同步）；`sync_block_set`（设置同步点）；`sync_block_wait`（等待同步点） |
 | triton-to-llvm | 将Triton中的内联汇编操作（`extension.inline_assembly`）转换为LLVM方言的内联汇编，并最终映射为Ascend NPU的CCE硬件固有函数（Intrinsics） | ElementwiseInlineAsmOpConversion | 将 `triton::ElementwiseInlineAsmOp` 转换为 `LLVM::InlineAsmOp`。|
 
 <a id="dynamic-cv-pipeline"></a>
 
 ##### 3.2.2.5 DynamicCV流水优化（Ascend 950）
 
-DynamicCV用于优化同时包含Cube矩阵计算和Vector计算的kernel。编译器分析数据依赖、划分计算块，并插入多缓冲和核间同步，使可并行的计算与数据搬运交错执行，减少相互等待。
+DynamicCV用于优化同时包含Cube矩阵计算和Vector计算的kernel。编译器分析数据依赖、划分计算块，并为可重叠的计算与搬运插入多缓冲，并生成核间同步，使可并行的计算与数据搬运交错执行，减少相互等待。
 
 设置 `enable_dynamic_cv_pipeline=True` 后，编译器会尝试应用这项优化。若kernel不满足优化条件（例如不包含矩阵乘法），或优化无法完成，编译器会将IR **回退**到本次优化前的状态，将 `enable_dynamic_cv_pipeline` 置为 `False`，并恢复由该优化调整的编译选项，随后继续编译。开关的默认值、关联选项和缓冲槽配置见[编译选项参考表](./environment_variable_and_compiler_options_reference.md#compiler-options-reference)。
 
@@ -242,13 +242,13 @@ Ascend 950PR&950DT系列产品在SIMD路径之外增加SIMT能力，用于加速
 用法示例：
 
 ```python
-# 纯SIMD
+# SIMD only
 kernel[grid](..., compile_mode="simd")
 
-# 混合（默认；Ascend 950PR&950DT系列产品 上离散访存优先走SIMT）
+# Mixed mode (default): prefer SIMT for noncontiguous memory accesses on Ascend 950PR/950DT.
 kernel[grid](..., compile_mode="simd_simt_template")
 
-# 纯SIMT
+# SIMT only
 kernel[grid](..., compile_mode="simt_only", num_warps=32)
 ```
 
@@ -260,10 +260,10 @@ flowchart TD
     A --> C["simd_simt_template"]
     A --> D["simt_only"]
 
-    %% simt_only分支
+    %% simt_only branch
     D --> D1[直接下发Triton IR，纯SIMT编译，Triton IR → AscendNPU IR]
 
-    %% simd完整链路
+    %% SIMD pipeline
     B --> B1[discrete-mask-access-conversion]
     B1 --> B2[拆成连续/离散后用SIMD方式处理]
     B2 --> B3[triton-to-unstructured]
@@ -271,7 +271,7 @@ flowchart TD
     B4 --> B5[TritonToLinalg]
     B5 --> B6[AscendNPU IR]
 
-    %% simd_simt_template完整链路
+    %% simd_simt_template pipeline
     C --> C1[discrete-mask-access-conversion]
     C1 --> C2[满足条件打上标记，下发下层SIMT处理]
     C2 --> C3[triton-to-unstructured]
@@ -280,14 +280,14 @@ flowchart TD
     C4 -- 否 --> C5[回退标量循环]
     C5 --> B5
 
-    %% 样式定义（低饱和度钢蓝 / 青灰 / 中性灰，稳重严肃）
+    %% Define the muted steel-blue, teal-gray, and neutral-gray styles.
     classDef root fill:#d6dee8,stroke:#2c4257,stroke-width:2px,color:#1f2d3d
     classDef mode fill:#e4eaf1,stroke:#3c5872,color:#1f2d3d
     classDef pass fill:#eef2f6,stroke:#4d6580,color:#23303d
     classDef logic fill:#f0f3f2,stroke:#5f7a72,color:#26322d
     classDef simtOnly fill:#f1f1f1,stroke:#707070,color:#2b2b2b
 
-    %% 绑定样式
+    %% Apply styles to the nodes.
     class A root
     class B,C mode
     class B1,C1,B3,C3,B5,B6 pass

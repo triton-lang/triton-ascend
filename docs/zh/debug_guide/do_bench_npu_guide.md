@@ -16,29 +16,34 @@
 import torch
 import torch_npu
 import triton
+import triton.language as tl
 from triton.backends.ascend.testing import do_bench_npu
 
-@triton.jit
-def kernel(
-    x_ptr,
-    out_ptr
-):
-    pid = tl.program_id(0)
-    offset = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    x = tl.load(x_ptr + offset)
-    tl.store(out_ptr + offset, x)
-size = 1024 * 128
-x = torch.randn(size, device='npu')
-out = torch.empty(size, device='npu')
-grid = (1, )
-def fn():
-    kernel[grid](x, out)
 
-ms = do_bench_npu(fn)
-print(f"Kernel execution time: {ms} ms")
+@triton.jit
+def copy_kernel(x_ptr, out_ptr, n, BLOCK_SIZE: tl.constexpr):
+    offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = offsets < n
+    x = tl.load(x_ptr + offsets, mask=mask, other=0.0)
+    tl.store(out_ptr + offsets, x, mask=mask)
+
+
+if __name__ == "__main__":
+    x = torch.randn(128 * 1024 + 1, device="npu")
+    out = torch.full_like(x, float("nan"))
+    block_size = 256
+    grid = (triton.cdiv(x.numel(), block_size),)
+
+    def fn():
+        copy_kernel[grid](x, out, x.numel(), BLOCK_SIZE=block_size)
+
+    fn()
+    torch.testing.assert_close(out, x)
+    ms = do_bench_npu(fn)
+    print(f"Mean copy kernel time: {ms:.4f} ms")
 ```
 
-这表示：
+示例用一维 grid 将输入完整复制到输出并校验结果，最后打印每次复制的平均设备耗时（毫秒）。
 
 - `fn`的语义与社区`do_bench`相同，代表要进行基准测试的可调用函数；
 - `do_bench_npu`在Triton Ascend上的意思是“让NPU性能分析工具捕获纯Device侧kernel执行时间”，从而有效消除Host侧开销对测量的影响。
@@ -95,16 +100,16 @@ print(f"Kernel execution time: {ms} ms")
 您可以传入单个可调用对象，也可以传入可调用对象的列表：
 
 ```python
-# 单个函数: 返回浮点数
+# For one callable, do_bench_npu returns a float.
 time_ms = do_bench_npu(fn_A)
 
-# 多个函数: 返回浮点数列表
+# For a list of callables, do_bench_npu returns a list of floats.
 times_ms = do_bench_npu([fn_A, fn_B, fn_C])
 ```
 
 约束：
 
-- 当传入单个函数时，`do_bench_npu`会测量`fn`中所有指令的总时间，包括非kernel的指令。因此不要在传入的`fn`中包含无需测量的指令，或者使用`target_kernel_name` 参数。
+- 当传入单个函数时，`do_bench_npu`会测量`fn`中所有指令的总时间，包括非kernel的指令。因此不要在传入的`fn`中包含无需测量的指令，或者使用`target_kernel_name`参数。
 - 当传入多个函数时，`do_bench_npu`只有在每个函数只包含一个kernel时，才能准确返回每个函数的Device侧时间。如果函数包含多个kernel（包括非kernel的其他指令），`do_bench_npu`无法正确区分哪个kernel属于哪个函数。请避免测试复杂函数的列表。
 
 ### 2. 清除L2缓存
@@ -115,7 +120,7 @@ times_ms = do_bench_npu([fn_A, fn_B, fn_C])
 ms = do_bench_npu(fn, clear_l2_cache=True)
 ```
 
-启用后，`do_bench_npu`将在每次fn调用前执行一个虚拟缓冲区读取操作。`do_bench_npu`会自动过滤掉此缓存清除操作消耗的时间。
+启用后，`do_bench_npu`将在每次 `fn` 调用前执行一个虚拟缓冲区读取操作。`do_bench_npu`会自动过滤掉此缓存清除操作消耗的时间。
 
 ### 3. 按名称对特定kernel进行基准测试
 
@@ -146,7 +151,7 @@ ms = do_bench_npu(fn, prof_dir="./my_prof_results", keep_res=True)
 ms = do_bench_npu(fn, warmup=1, active=1)
 ```
 
-`warmup`代表在实际计时前运行fn的次数，用于预热。`active`代表fn实际的运行次数，最终结果是这active次迭代的平均值。
+`warmup` 是实际计时前调用 `fn` 的次数。`active` 是计时迭代次数，结果取这些迭代的平均值。
 
 ## 计时收集的范围与行为
 
@@ -180,5 +185,5 @@ export TRITON_BENCH_METHOD="npu"
 
 - 调用`do_bench_npu(fn)`获取纯Device侧执行时间；
 - 如果需要在复杂函数中隔离特定kernel，请使用`target_kernel_name`；
-- 如果需要稳定的最坏情况性能基线，请启用`clear_l2_cache=True`；
+- 测量 L2 冷缓存场景时，可设置 `clear_l2_cache=True`。
 - 确保安装了`mspti`，以保持与社区`do_bench`的运行时性能持平。

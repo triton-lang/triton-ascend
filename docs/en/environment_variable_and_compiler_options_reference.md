@@ -159,7 +159,7 @@ The table below lists each configuration group by purpose; the fields of each gr
 | `always_compile` | `TRITON_ALWAYS_COMPILE` | `False` | `True` / `False` | Ignores compilation cache hits and recompiles kernels. |
 | `use_ir_loc` | `USE_IR_LOC` | `None` | `None` or `"ttir"` | Rebuilds locations from TTIR file line numbers. Compiling directly from a text IR file can also create an input-file location snapshot. The values `ttadapter` and `npubin` are unsupported. |
 | `enable_asan` | `TRITON_ENABLE_ASAN` | `False` | `True` / `False` | Not supported on Ascend. |
-| `disable_line_info` | `TRITON_DISABLE_LINE_INFO` | `False` | `True` / `False` | Omits line information from the BiSheng request. The Ascend backend reads this variable directly and treats it as `True` when unset. |
+| `disable_line_info` | `TRITON_DISABLE_LINE_INFO` | `True` | `True` / `False` | Omits line information from the BiSheng request. The Ascend backend reads this variable directly and treats it as `True` when unset. |
 | `front_end_debugging` | `TRITON_FRONT_END_DEBUGGING` | `False` | `True` / `False` | Preserves the original Python traceback for frontend errors. |
 | `allow_non_constexpr_globals` | `TRITON_ALLOW_NON_CONSTEXPR_GLOBALS` | `False` | `True` / `False` | Allows non-`constexpr` globals in the JIT frontend. |
 | `instrumentation_mode` | `TRITON_INSTRUMENTATION_MODE` | `""` | `""` (off), `"consan"` | Not supported on Ascend. |
@@ -211,7 +211,7 @@ The table below lists each configuration group by purpose; the fields of each gr
 | Field | Environment variable | Default | Value range | Description |
 |-------|----------------------|---------|-------------|-------------|
 | `fp32_default` | `TRITON_F32_DEFAULT` | `None` | `None`, `"ieee"`, `"hf32"`, `"tf32"` (mapped to `hf32`) | Default FP32 input precision for `tl.dot`; `None` uses the backend default `ieee`. |
-| `default_fp_fusion` | `TRITON_DEFAULT_FP_FUSION` | `True` | `True` / `False` | Only the NVIDIA and AMD backends read this setting as the default for `enable_fp_fusion`. Ascend accepts `enable_fp_fusion` as a compatibility field with no effect on floating-point fusion. For pure-SIMT FMA control on Ascend 950, see `disable_fma`. |
+| `default_fp_fusion` | `TRITON_DEFAULT_FP_FUSION` | `True` | `True` / `False` | Only the NVIDIA and AMD backends read this setting as the default for `enable_fp_fusion`. Ascend accepts `enable_fp_fusion` as a compatibility field with no effect on floating-point fusion. For pure-SIMT FMA control on Ascend 950PR&950DT products, see `disable_fma`. |
 
 <a id="knobs-build"></a>
 
@@ -274,9 +274,9 @@ The table lists Ascend backend defaults and notes any different `triton.Config` 
 | Shared Triton | `ir_override` | Replaces a compilation-stage artifact with a file of the same extension. | `None`; file path | Yes | Yes |
 | Compilation mode and graph optimization | `compile_mode` | `simd` uses SIMD; `simd_simt_template` uses SIMD on Atlas A2 products/Atlas A3 products and enables template-SIMT subpaths on Ascend 950PR&950DT products; `simt_only` uses pure SIMT. | `"simd_simt_template"`; also `"simd"`, `"simt_only"` | First two | All three |
 | Compilation mode and graph optimization | `enable_graph_optimize` | Controls TTIR Graph Optimization. | `True`; boolean | Yes | Yes |
-| Multibuffering | `multibuffer` | Controls the automatic multi-buffering master switch; `num_stages=1` also turns it off. | `True`; boolean | Yes | Normal path |
-| Multibuffering | `multibuffer_mode` | Sets multi-buffer slot counts for `gm`, `l1`, `l0c`, and `ub`; `1` disables multi-buffering at that level, and values greater than `1` specify the slot count. Controlled by `multibuffer`; cannot be explicitly combined with `num_stages`. | `None`; a dictionary containing all four levels, with positive signed 32-bit integer values | Yes | Normal path |
-| Multibuffering | `set_workspace_multibuffer` | Sets workspace multi-buffering level. With explicit `multibuffer_mode` and `gm>1`, NPU IR overrides this value with the GM slot count. | `None`; compiler-defined integer | Yes | Normal path |
+| Multi-buffering | `multibuffer` | Controls the automatic multi-buffering master switch; `num_stages=1` also turns it off. | `True`; boolean | Yes | Normal path |
+| Multi-buffering | `multibuffer_mode` | Sets multi-buffer slot counts for `gm`, `l1`, `l0c`, and `ub`; `1` disables multi-buffering at that level, and values greater than `1` specify the slot count. Controlled by `multibuffer`; cannot be explicitly combined with `num_stages`. | `None`; a dictionary containing all four levels, with positive signed 32-bit integer values | Yes | Normal path |
+| Multi-buffering | `set_workspace_multibuffer` | Sets workspace multi-buffering level. With explicit `multibuffer_mode` and `gm>1`, NPU IR overrides this value with the GM slot count. | `None`; compiler-defined integer | Yes | Normal path |
 | Synchronization | `unit_flag` | Controls HIVM unit-flag synchronization. | `None`; boolean | Yes | Normal path |
 | Synchronization | `inject_barrier_all` | Controls automatic barrier injection. | `None`; boolean | Yes | Normal path |
 | Synchronization | `inject_block_all` | Controls automatic block synchronization injection. | `None`; boolean | Yes | Normal path |
@@ -306,7 +306,7 @@ The table lists Ascend backend defaults and notes any different `triton.Config` 
 | Pure SIMT | `simt_optimization_mode` | Sets the pure-SIMT multi-digit optimization mode. Explicit values on Atlas A2 products/Atlas A3 products or the Ascend 950PR&950DT products normal path emit a `UserWarning` and are ignored. | `0`; toolchain-defined integer | — | Pure SIMT only |
 | Pure SIMT | `shared_mem_dynamic_size` | Sets pure-SIMT dynamic shared memory size. | Uses `122880` bytes when omitted or set to `None`. Explicit values must be integers from `122880` to `221184` bytes, inclusive. | — | Pure SIMT only |
 | Pure SIMT | `disable_fma` | Disables FMA optimization on the pure-SIMT path. | `False`; boolean | — | Pure SIMT only |
-| Pure SIMT | `superblock_factor` | Sets the pure-SIMT superblock factor. The backend forwards values greater than `1` when automatic block mapping is active and row coalescing has not applied. | A power of two greater than or equal to `1`. The default `1` disables superblocking. | — | Pure SIMT only |
+| Pure SIMT | `superblock_factor` | Sets how many blocks are grouped into one superblock for pure-SIMT compilation. The backend forwards values greater than `1` when automatic block mapping is active and row coalescing has not applied. | A power of two greater than or equal to `1`. The default `1` disables superblocking. | — | Pure SIMT only |
 
 <a id="compiler-option-cleanup-and-compatibility"></a>
 

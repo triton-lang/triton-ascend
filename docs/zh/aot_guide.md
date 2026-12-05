@@ -1,10 +1,10 @@
 # Triton Ascend AOT编译使用指南
 
-本文档介绍Triton-Ascend AOT编译，把Triton kernel的编译从首次调用时提前到构建期，生成自包含C启动器的设备二进制与单入口分发器，适用于运行环境没有Python与编译器工具链、需部署纯C/C++程序的用户。
+本文档介绍 Triton Ascend AOT 编译，把Triton kernel的编译从首次调用时提前到构建期，生成自包含C启动器的设备二进制与单入口分发器，适用于运行环境没有Python与编译器工具链、需部署纯C/C++程序的用户。
 
 ## 简介
 
-**AOT（Ahead-of-Time，提前编译）** 把Triton kernel的编译从“首次调用时”提前到“构建期”：在构建环境中，`compile.py`按固化的特化参数（constexpr参数、dtype与对齐hint）把`@triton.jit`装饰的kernel编译成自包含C启动器的设备二进制（npubin）；`link.py`把同一kernel的多个特化版本链接成单一入口的分发器；生成的C代码与用户程序一起用gcc构建后，即可在运行环境由纯C/C++进程加载启动。AOT编译阶段复用了JIT的编译流水线，计算语义与JIT（Just-In-Time，即时编译）相同；计算结果与JIT方式在容差范围内一致。
+**AOT（Ahead-of-Time，提前编译）** 允许在构建期编译 Triton kernel，并在运行期由 C/C++ 程序启动。编译工具 `python -m triton.tools.compile` 根据确定的 `constexpr` 值、数据类型和对齐条件生成针对这组参数的设备二进制（npubin）及 C 启动器（launcher）。链接工具 `python -m triton.tools.link` 将同一 kernel 的多个版本组合成一个分发器，由它检查运行时参数并调用匹配的版本。AOT 与 JIT（即时编译）复用编译流水线。 生成的 C 代码与用户程序一起用 gcc 构建；两种编译方式的计算结果按相同容差比较。
 
 AOT适合以下场景：
 
@@ -12,12 +12,12 @@ AOT适合以下场景：
 - **消除首次调用延迟**：JIT在首次调用时现场编译，AOT把编译前移到构建期，提前编译好后在线服务启动即可执行；
 - **形状与调优参数固定的推理kernel**：shape、dtype、tile配置在构建期确定，一次构建、多机分发。
 
-AOT不用于运行期调优：特化参数在构建期固化，运行期不会重新编译；输入shape或对齐不满足任何已编译特化时，分发器会返回错误。需要按输入动态调优、或输入形状频繁变化的场景，请使用JIT方式。
+AOT不用于运行期调优：特化参数在构建期固化，运行期不会重新编译；输入形状或对齐不满足任何已编译特化时，分发器会返回错误。需要按输入动态调优、或输入形状频繁变化的场景，请使用JIT方式。
 
 ## 使用前准备
 
 - **构建环境**：与JIT相同的依赖（Python、CANN、torch_npu、Triton Ascend），另需gcc（以及可选的g++）用于编译生成的C代码或C++调用程序；工具以模块方式提供：`python -m triton.tools.compile`与`python -m triton.tools.link`；
-- **运行环境**：昇腾驱动与CANN运行库，以及launcher运行时依赖的动态库（torch_npu/torch的库目录与libpython共享库）；不需要Python解释器与编译器工具链。
+- **运行环境**：昇腾驱动与CANN运行库，以及launcher 运行时依赖的共享库（torch_npu/torch的库目录与libpython共享库）；不需要Python解释器与编译器工具链。
 
 一次编译的产物包括：
 
@@ -59,6 +59,8 @@ import triton.language as tl
 def kernel(C, A, B, M, N, K,
            stride_cm, stride_cn, stride_am, stride_ak, stride_bk, stride_bn,
            BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr):
+    # Multiply A[M,K] by B[K,N] and store the result in C[M,N]. All six strides are in elements.
+    # Each program computes one output tile. Zero-pad the final K tile and mask stores at the M and N boundaries.
     pid_m = tl.program_id(0)
     pid_n = tl.program_id(1)
     offs_am = (pid_m * BLOCK_M + tl.arange(0, BLOCK_M)) % M
@@ -83,7 +85,7 @@ def kernel(C, A, B, M, N, K,
 
 ### 2. 编译各特化版本
 
-每个固化参数组合执行一条compile.py命令，`--signature`描述参数类型与特化方式：
+每个固化参数组合调用一次编译模块。`-n` 指定 Python 文件中的内核函数名，`-o` 给出生成文件的路径前缀，`--out-name` 指定生成的内核名，`-w` 设置编译选项 `num_warps`（此例取默认值 1）。`--signature` 描述参数类型与特化方式；后续链接命令中的 `--backend npu` 选择昇腾后端。
 
 ```bash
 python -m triton.tools.compile kernel.py -n kernel --signature "*fp32, *fp16, *fp16, i32, i32, i32, i32, i32, i32, i32, i32, i32, 16, 16, 16" -o matmul_fp16 --out-name matmul_fp16 -g "M/16, N/16, 1" -w 1
@@ -138,7 +140,7 @@ static uint16_t fp16_from_int(int v) {
     unsigned a = (unsigned)(v < 0 ? -v : v);
     if (a == 0) return sign;
     int e = 31 - __builtin_clz(a);
-    unsigned mant = ((a << 10) >> e) & 0x3FFu;/* 10位尾数掩码 */
+    unsigned mant = ((a << 10) >> e) & 0x3FFu;/* 10-bit mantissa mask */
     return (uint16_t)(sign | ((uint16_t)(e + 15) << 10) | (uint16_t)mant);
 }
 
@@ -277,7 +279,7 @@ gcc main.c matmul_fp16.*.c kernel.c -I. $INC $LINK $PYLIB -Wl,-rpath,'$ORIGIN' -
 
 两种方式得到的调用签名、运行方式与运行结果都与上面的C程序一致。
 
-#### 4.3 编写精度对比脚本
+#### 4.3 编写精度比对脚本
 
 `main.c`导出三个按行主序连续存放的二进制文件：`A.bin`（M×K，fp16）、`B.bin`（K×N，fp16）、`C.bin`（M×N，fp32）。下面的脚本读取这三个文件，用`torch.matmul`以float32累加计算作为参考结果，与kernel输出的全部M×N个元素逐一比较（不是抽样）：
 

@@ -1,6 +1,6 @@
 # 安装指南
 
-**Triton Ascend**是适配华为昇腾处理器的Triton优化版本，提供核函数自动调优、算子编译及部署能力。支持Atlas A2系列产品、Atlas A3系列产品、Ascend 950PR&950DT系列产品，兼容Triton核心语法，并针对华为昇腾NPU特性进行了深度优化，包括自动解析核函数参数、优化内存访问逻辑、完善安全部署机制等。
+**Triton Ascend**是适配华为昇腾处理器的Triton优化版本，支持为核函数（由主机启动、在设备上执行的函数）自动调优、算子编译及部署能力。支持Atlas A2系列产品、Atlas A3系列产品、Ascend 950PR&950DT系列产品，兼容Triton核心语法，并针对华为昇腾NPU特性进行了深度优化，包括自动解析核函数参数、优化内存访问逻辑、完善安全部署机制等。
 
 本指南指导开发者在**Ubuntu**环境下安装**Triton Ascend**，涵盖快速安装、源码安装及镜像安装三种方式，并包含环境验证与常见问题排查。
 
@@ -26,11 +26,11 @@
 
 **软件依赖**
 
-确定CANN、Python和TorchNPU软件版本并安装。如需具体安装步骤，请参考华为昇腾社区官网[《CANN快速安装》](https://www.hiascend.com/cann/download)完成驱动与固件安装。
+确定CANN、Python和torch_npu软件版本并安装。如需具体安装步骤，请参考华为昇腾社区官网[《CANN快速安装》](https://www.hiascend.com/cann/download)完成驱动与固件安装。
 
 - CANN版本：9.2.0
 - Python版本：3.11
-- TorchNPU版本：2.10.0.post7
+- torch_npu版本：2.10.0.post7
 
 注：更多配套关系请参考[版本说明表](./release_note.md#version-compatibility-matrix)。
 
@@ -171,7 +171,7 @@ pip install -e . --extra-index-url=https://repo.huaweicloud.com/repository/pypi/
 **镜像使用**
 
 ```bash
-# 以 `3.6.0-cann9.2.0-torch_npu2.10.0.post7-910b-ubuntu24.04-py3.11` 为例
+# Example image tag: 3.6.0-cann9.2.0-torch_npu2.10.0.post7-910b-ubuntu24.04-py3.11
 docker run -u 0 -dit --shm-size=512g --name=triton-ascend_container \
 --security-opt seccomp=unconfined \
 --device=/dev/davinci0 \
@@ -187,7 +187,7 @@ docker run -u 0 -dit --shm-size=512g --name=triton-ascend_container \
 quay.io/ascend/triton:3.6.0-cann9.2.0-torch_npu2.10.0.post7-910b-ubuntu24.04-py3.11 \
 /bin/bash
 
-# 镜像已安装运行算子所需的基础组件（CANN、TorchNPU、Triton-Ascend等），可直接运行样例
+# The image includes CANN, torch_npu, and Triton Ascend, so the examples are ready to run.
 docker exec -u root -it triton-ascend_container /bin/bash
 ```
 
@@ -209,14 +209,14 @@ python3 -c "import triton.backends.ascend as ascend;print('triton-ascend version
 triton-ascend version: 版本号
 ```
 
-说明Triton Ascend包安装成功了。继续运行tutorials中向量加法示例验证后端是否编译成功。向量加法示例：[01-vector-add.py](../../third_party/ascend/tutorials/01-vector-add.py)。
+说明Triton Ascend包安装成功了。继续运行tutorials中向量加法示例验证后端是否编译成功。向量加法示例：[01-vector-add.py](https://github.com/triton-lang/triton-ascend/blob/main/third_party/ascend/tutorials/01-vector-add.py)。
 
 ```bash
-# 设置CANN环境变量（以root用户默认安装路径`/usr/local/Ascend`为例）
+# Set up the CANN environment for the default root installation in /usr/local/Ascend.
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
-# 拉取triton-ascend源码仓及用例（使用源码安装Triton-Ascend的无需重复拉取）
+# Clone the triton-ascend repository and examples. Skip this step if you already have the source checkout.
 git clone https://github.com/triton-lang/triton-ascend.git
-# 运行tutorials示例
+# Run the tutorial example.
 python3 ./triton-ascend/third_party/ascend/tutorials/01-vector-add.py
 ```
 
@@ -234,11 +234,11 @@ The maximum difference between torch and triton is 0.0
 源码仓中提供了单OP测试用例，位于`third_party/ascend/unittest/pytest_ut`目录下。
 
 ```bash
-# 设置CANN环境变量（以root用户默认安装路径`/usr/local/Ascend`为例）
+# Set up the CANN environment for the default root installation in /usr/local/Ascend.
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
-# 安装pytest工具，如果有则跳过这一步
+# Install pytest if needed.
 pip install pytest pytest-xdist
-# 运行单个测试用例（以向量加法测试用例为例）
+# Run a single test, using vector addition as an example.
 python -m pytest third_party/ascend/unittest/pytest_ut/test_add.py
 ```
 
@@ -252,23 +252,23 @@ third_party/ascend/unittest/pytest_ut/test_add.py ......
 如需运行全部测试用例以及打印测试过程信息，可参考以下相关命令：
 
 ```bash
-# 串行运行全部用例
+# Run all tests sequentially.
 python -m pytest third_party/ascend/unittest/pytest_ut
 
-# 并行运行全部用例，加速测试（需安装pytest-xdist）
+# Run tests in parallel with pytest-xdist.
 python -m pytest -n 8 third_party/ascend/unittest/pytest_ut
 
-# 打印测试过程详细信息
+# Show detailed test output.
 python -m pytest -sv -n 8 third_party/ascend/unittest/pytest_ut
 ```
 
 ## 安装常见问题
 
-**问题一：安装TorchNPU时出现报错“ERROR: No matching distribution found for torch==2.7.1+cpu”**
+**问题一：安装torch_npu时出现报错“ERROR: No matching distribution found for torch==2.7.1+cpu”**
 
 **解决措施**
 
-可以尝试手动安装Torch后再安装TorchNPU：
+可以尝试手动安装Torch后再安装torch_npu：
 
 ```bash
 pip install torch==2.7.1+cpu --index-url https://download.pytorch.org/whl/cpu
@@ -322,8 +322,11 @@ triton-ascend 3.2.1 requires triton==3.5.0, but you have triton 3.5.1 which is i
 
 可以使用npu-smi命令查看系统上的NPU型号。例如，在npu-smi info命令的输出中，“910B4”对应芯片类型Atlas A2系列产品：
 
+```bash
+npu-smi info
+```
+
 ```text
-root@localhost:/# npu-smi  info
 +------------------------------------------------------------------------------------------------------------------+
 | npu-smi 26.0.rc1                            Version: 26.0.rc1                                                    |
 +---------------------------+---------------+----------------------------------------------------------------------+

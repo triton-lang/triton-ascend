@@ -128,7 +128,7 @@ SIMD、SIMT、AIC、AIV、Core Dump和局部变量打印的支持范围可能不
 
 ### 准备Triton调试用例
 
-下面使用一个简单的向量加法示例进行说明。保存为 `triton_msdebug_demo.py`：
+将以下示例保存为 `triton_msdebug_demo.py`。每个 program 处理最多 `BLOCK_SIZE` 个元素，从 `x_ptr` 和 `y_ptr` 加载，逐元素相加后写入 `output_ptr`。示例输入的预期结果为 `[3, 6, 9, 12]`。
 
 ```python
 import torch
@@ -149,7 +149,7 @@ def add_kernel(
     offsets = block_start + tl.arange(0, BLOCK_SIZE)
     mask = offsets < n_elements
 
-    x = tl.load(x_ptr + offsets, mask=mask)
+    x = tl.load(x_ptr + offsets, mask=mask)  # BREAK_X: Set a device source breakpoint on this line.
     y = tl.load(y_ptr + offsets, mask=mask)
 
     output = x + y
@@ -256,10 +256,10 @@ msDebug可以在Triton Python Kernel源码的指定行设置断点。设备PC与
 
 #### 设置行断点
 
-假设 `BREAK_X` 位于第13行：
+用保存的脚本中 `BREAK_X` 注释所在的实际行号替换 `<行号>`：
 
 ```text
-(msdebug) b triton_msdebug_demo.py:13
+(msdebug) b triton_msdebug_demo.py:<行号>
 Breakpoint 1: no locations (pending on future shared library load).
 WARNING:  Unable to resolve breakpoint to any actual locations.
 (msdebug) r
@@ -267,7 +267,7 @@ WARNING:  Unable to resolve breakpoint to any actual locations.
 
 Kernel完成JIT装载后，预期出现类似信息：
 
-```text
+```output
 [Launch of Kernel add_kernel ...]
 1 location added to breakpoint 1
 Process ... stopped
@@ -304,7 +304,7 @@ Triton源码中的变量可能位于寄存器、UB或GM，也可能只是编译�
 - 寄存器和UB会在变量最后一次使用后复用；
 - `tl.load` 的mask为false时，部分lane的数据可能无效；
 - `-f`内存显示格式必须与真实元素类型一致，不指定时默认十六进制表示；
-- 不使用`-c`指定打印行数默认为打印4行，不使用`-s`指定每行打印字节数默认为128字节。
+- 默认打印 4 行，每行 128 字节。使用 `-c` 指定行数，使用 `-s` 指定每行字节数。
 
 ### 使用示例
 
@@ -328,14 +328,14 @@ Triton编译后的变量名可能与Python源码名不同，也可能只保留�
 
 #### 按Triton变量读取UB
 
-在支持变量名解析的版本中，可以使用：
+如果当前断点处的变量名能解析为有效的 UB 偏移，可以直接用它读取内存：
 
 ```text
 (msdebug) x -m UB -f float32 x
 (msdebug) x -m UB -f float32 output -s 32
 ```
 
-如果 `x` 对应一组128个 `float32` 元素，`-s 32` 表示每行显示32字节，即每行8个 `float32`；因此可能看到4行或更多行，具体总长度由变量调试信息和命令参数共同决定。
+第二条命令每行读取 32 字节，即 8 个 `float32` 元素。省略 `-c` 时默认读取 4 行，共 128 字节。
 
 #### 按已知UB地址读取
 
@@ -363,7 +363,7 @@ Triton编译后的变量名可能与Python源码名不同，也可能只保留�
 
 当读取超过默认上限时，msDebug可能提示：
 
-```text
+```output
 Normally, 'memory read' will not read over 1024 bytes of data.
 ```
 
@@ -385,7 +385,7 @@ Normally, 'memory read' will not read over 1024 bytes of data.
 | `tl.load(x)` 执行后 | 可能位于寄存器或UB | 尚未产生 | 尚未产生 |
 | `tl.load(y)` 执行后 | 可能可用 | 可能可用 | 尚未产生 |
 | `output = x + y` 执行后 | 可能仍可用，也可能开始复用 | 可能仍可用，也可能开始复用 | 可能位于寄存器或UB |
-| `tl.store(output)` 执行后 | 可能失效 | 可能失效 | 可能失效或只剩GM输出 |
+| `tl.store` 执行后 | 可能失效 | 可能失效 | 可能失效或只剩GM输出 |
 
 建议在多个连续停点分别执行：
 
@@ -562,7 +562,7 @@ Triton的`program_id`/Block会被调度到设备核执行。查询映射：
 (msdebug) ascend info blocks -d
 ```
 
-读取分核数据前，应先执行：
+先切换到目标 AIV，打印变量 `x`。如果 `x` 在该核的当前断点处能解析为有效的 UB 偏移，可以执行最后一条命令：
 
 ```text
 (msdebug) ascend aiv <core-id>

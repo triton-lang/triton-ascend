@@ -56,7 +56,7 @@ def add(x: torch.Tensor, y: torch.Tensor):
     # In this case, a 1D grid is used, where the size is the number of blocks:
     grid = lambda meta: (triton.cdiv(n_elements, meta['BLOCK_SIZE']), )
     # NOTE:
-    #  - Each torch.tensor object is implicitly converted into a pointer to its first element.
+    #  - Each torch.Tensor object is implicitly converted into a pointer to its first element.
     #  - The `triton.jit` function can be indexed with a launch grid to obtain a callable GPU kernel.
     #  - Meta-parameters must be passed as keyword arguments.
     add_kernel[grid](x, y, z, n_elements, BLOCK_SIZE=1024)
@@ -64,7 +64,7 @@ def add(x: torch.Tensor, y: torch.Tensor):
     return z
 ```
 
-Use the above function to compute the element-wise sum of two `torch.tensor` objects and test its correctness:
+Use the above function to compute the element-wise sum of two `torch.Tensor` objects and test its correctness:
 
 ```python
 torch.manual_seed(0)

@@ -31,8 +31,6 @@ from triton.runtime.libentry import libentry
 DEV = "npu"
 DTYPE = torch.float32
 SEQ_LEN = 2 * 1024
-device = torch.npu.current_device()
-stream = torch.npu.current_stream(device)
 
 
 def benchmark(func):
@@ -40,7 +38,7 @@ def benchmark(func):
     repeat = 100
 
     def wrapper(*args, **kwargs):
-        #
+        stream = torch.npu.current_stream()
         for _ in range(warmup):
             result = func(*args, **kwargs)
         stream.synchronize()

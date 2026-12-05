@@ -10,7 +10,7 @@ The contents of this document are as follows:
 |------|--------|
 | **1. Overview**| Describes the core objectives of debugging (focusing on the `ttir.mlir` → `ttadapter.mlir` conversion) and provides guidance on common issues.|
 | **2. Compilation Process Overview**| Describes the key phases of the Triton Ascend end-to-end compilation chain, providing a context basis for subsequent debugging.|
-| **3. Temporary File Guide**| Describes the storage locations and functions of intermediate files (such as the `.mlir`, `.ll`, and`.o` files) generated during the compilation, facilitating manual check.|
+| **3. Temporary File Guide**| Describes the storage locations and functions of intermediate files (such as the `.mlir`, `.ll`, and `.o` files) generated during the compilation, facilitating manual check.|
 | **4. Interpreter Mode**| Describes how to set `TRITON_INTERPRET` to `1` to run the kernel on the CPU and use the result as the accuracy benchmark of the NPU computing result.|
 | **5. Debugging Methods**| Provides practical debugging methods, including static/runtime printing and compilation error debugging.|
 | **Appendix A**| Provides a quick reference table of common environment variables to improve debugging efficiency.|
@@ -36,7 +36,7 @@ Understanding the complete compilation chain is the basis for effective debuggin
 | **Triton IR adaptation and transformation**| `ttir.mlir` | `ttadapter.mlir` | Ascend-adapted Triton backend| **Key debugging phase**. Converts TTIR into the adapter IR for the Ascend NPU backend.|
 | **MLIR compilation and code generation**| `ttadapter.mlir` | `.o` (executable object file)| BiSheng compiler (`bishengir-compile`)| The adapter IR is further compiled and optimized to generate binary code that can be executed on the NPU.|
 
-```bash
+```text
 # Triton Ascend compilation process
 [Python Kernel]
      ↓ (triton.compile)
@@ -122,7 +122,7 @@ python your_triton_program.py
 
 Understanding when these temporary files are generated and how they are cleared helps you better manage the debugging environment.
 
-File generation time table
+File generation time table:
 
 | File Type| Generation Phase| Triggering Condition| Clearance Suggestion|
 |----------|----------|----------|----------|
@@ -274,11 +274,11 @@ The core value of the interpreter is to **isolate hardware differences**. You ca
 
 3. The program execution is paused and you enter the Python debugger (`Pdb`). You can print and check the value of any intermediate variable.
 
-    ```python
+    ```text
     (Pdb) p tmp0  # Print the value of variable tmp0.
     ```
 
-- Note: The interpreter mode performs all computations on the CPU, which significantly reduces the running efficiency. Therefore, after debugging or verification, you must cancel the setting of the environment variable **TRITON_INTERPRET** or explicitly set it to **0** to ensure that the system performance is not affected.
+- Note: The interpreter mode performs all computations on the CPU, which significantly reduces the running efficiency. Therefore, after debugging or verification, you must cancel the setting of the environment variable `TRITON_INTERPRET` or explicitly set it to **0** to ensure that the system performance is not affected.
 
 ```bash
 # Cancel the environment variable.
@@ -310,7 +310,7 @@ Features:
 
 Usage:
 
-1.In the Triton kernel, add the `tl.static_print` statement for the constant parameters to be debugged.
+1. In the Triton kernel, add the `tl.static_print` statement for the constant parameters to be debugged.
 
 ```python
 import triton
@@ -376,7 +376,7 @@ Setting the environment variable `TRITON_DEVICE_PRINT` to `1` can enable the `tl
     # Enable Triton debugging output (including device_print).
     export TRITON_DEVICE_PRINT=1
 
-    # Run the Python program. The output is displayed in the compilation phase.
+    # Run the Python program. device_print emits values when the kernel executes.
     python your_program.py
     ```
 
@@ -423,7 +423,7 @@ When the call stack information shows that the error is caused by the Python lay
 
 Procedure:
 
-Locating faults
+Locating faults:
 In the error log, find the Python call stack information closest to the user code, which is usually near the top of the stack. For example:
 
 ```text
@@ -431,7 +431,7 @@ File "/path/to/triton/ascend/compiler.py", line 123, in compile_fn
     result = lower_function(...)
 ```
 
-Inserting a debugging breakpoint
+Inserting a debugging breakpoint:
 Insert a pdb breakpoint in the Python source file that is suspected to be faulty.
 
 ```python
@@ -442,8 +442,7 @@ def compile_fn(ttir):
 **Example:**
 Assume that a breakpoint is set in line 123 of `compiler.py`. After the program is suspended, the following information is displayed:
 
-```python
-python
+```text
 (Pdb) l  # View the current code context.
 118     def compile_fn(ttir):
 120         import pdb; pdb.set_trace()
@@ -546,7 +545,7 @@ Do not directly enable `TRITON_ENABLE_LLVM_DEBUG=1`.
 | Variable                     | Description                            |
 |--------------------------|----------------------------------|
 | `TRITON_DEBUG=1`         | Enables intermediate IR dump.                |
-| `TRITON_ALWAYS_COMPILE=1` | Enable recompilation and disable cache reuse. |
+| `TRITON_ALWAYS_COMPILE=1` | Forces recompilation and disables cache reuse. |
 | `TRITON_INTERPRET=1`     | Uses the CPU interpreter to execute the kernel.      |
 | `TRITON_DEVICE_PRINT=1`  | Enables runtime printing for `tl.device_print` (does not affect `tl.static_print`).     |
 | `MLIR_ENABLE_DUMP=1`  | Enables automatic dump of the MLIR high-level IR. Outputs the IR of the current function in readable text before and after each MLIR pass is executed.|

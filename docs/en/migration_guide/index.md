@@ -6,7 +6,7 @@ Overview: This document introduces migrating GPU Triton operators to the Ascend 
 
 - [Architecture Differences](./architecture_difference.md) — Architecture differences between GPU and NPU platforms
 - [GPU Triton Operator Migration](./migrate_from_gpu.md) — Detailed migration steps and FAQ
-- [Performance Tuning Guide](../programming_guide/performance.md) — Post-migration performance tuning and bottleneck analysis
+- [NPU High-Performance Programming Guide](./performance_guidelines.md) — Grid mapping, instruction parallelism, and data type optimization during migration
 
 ```{toctree}
 :maxdepth: 3
@@ -14,5 +14,6 @@ Overview: This document introduces migrating GPU Triton operators to the Ascend 
 
 architecture_difference.md
 migrate_from_gpu.md
+performance_guidelines.md
 
 ```

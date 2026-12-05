@@ -6,7 +6,7 @@
 
 - Triton Ascend上的推荐autotune写法；
 - `configs=[]` 在Ascend backend中的含义；
-- 自动Tiling模式的适用边界，以及何时回到手写 `triton.Config`。
+- 自动分块（自动 Tiling，即由后端生成候选分块参数）的适用边界，以及何时回到手写 `triton.Config`。
 
 ## 快速上手
 
@@ -215,7 +215,7 @@ Ascend自动生成的重点是kernel中与Tiling相关的 `tl.constexpr` 参数�
 
 Ascend backend在生成候选时，会结合NPU的片上内存容量、对齐约束、核数利用等边界做筛选，而不是单纯枚举一批配置再盲目benchmark。
 
-### 3. 自动Tiling模式的目标是方便给出“性能不错”的配置
+### 3. 自动分块的搜索范围与性能目标
 
 为了权衡寻优时间和寻优效果，当前自动Tiling会对生成配置数量做大量剪枝，因此并不保证自动生成结果一定能达到手工极致调优的性能上限。
 

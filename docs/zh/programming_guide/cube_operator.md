@@ -1,6 +1,6 @@
 # Cube算子开发
 
-Cube算子以矩阵乘或批量矩阵乘为主要计算负载，Triton代码中通常以 `tl.dot` 为核心。Cube算子的关键是围绕M/N/K三个维度设计tile，使A/B tile能高效搬运到片上并在Cube Core上完成累加。
+Cube算子以矩阵乘或批量矩阵乘为主要计算负载，Triton代码中通常以 `tl.dot` 为核心。Cube算子的关键是沿 M/N/K 三个维度划分每次参与矩阵乘法的数据块（tile），使A/B tile能高效搬运到片上并在Cube Core上完成累加。
 
 ## Cube简单算子开发
 
@@ -9,8 +9,8 @@ Cube算子以矩阵乘或批量矩阵乘为主要计算负载，Triton代码中�
 1. 明确输入输出shape和stride，例如 `A[M, K]`、`B[K, N]`、`C[M, N]`。
 2. 用 `tl.program_id` 映射当前program到输出矩阵的 `(pid_m, pid_n)` tile。
 3. 用 `BLOCK_M/N/K` 构造A/B的二维偏移。
-4. 沿K维循环加载A/B子块，并用 `tl.dot` 累加到fp32 accumulator。
-5. 将accumulator转为输出dtype，并用边界mask写回C。
+4. 沿K维循环加载A/B子块，并用 `tl.dot` 累加到 FP32 累加器。
+5. 将累加器中的结果转为输出数据类型，并用边界mask写回C。
 
 核心结构如下：
 
@@ -19,8 +19,8 @@ import triton
 import triton.language as tl
 
 @triton.jit
-# Cube矩阵乘kernel：输入A[M,K]、B[K,N]，输出C[M,N]，沿K维分块用tl.dot累加到fp32累加器
-# stride_*为A/B/C各维步长，BLOCK_M/N/K为单次搬运与计算的分块大小
+# Cube matmul: multiply A[M, K] by B[K, N] and accumulate K tiles into C[M, N] in FP32 with tl.dot.
+# stride_* gives the per-dimension strides of A, B, and C. BLOCK_M, BLOCK_N, and BLOCK_K define the tile sizes.
 def matmul_kernel(a_ptr, b_ptr, c_ptr,
                   M: tl.constexpr, N: tl.constexpr, K: tl.constexpr,
                   stride_am: tl.constexpr, stride_ak: tl.constexpr,

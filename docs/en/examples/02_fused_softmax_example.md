@@ -3,7 +3,7 @@
 In this section, you will use Triton to write a program of the fused softmax operation.
 In this process, you will learn:
 
-- The advantages of kernel fusion for bandwidth-bound operations.
+- How combining softmax operations in one kernel avoids intermediate memory transfers.
 - Reduction operations in Triton.
 
 ## Using Native PyTorch to Perform Softmax Operation on X Row by Row
@@ -35,7 +35,7 @@ def naive_softmax(x):
 
 ## Purpose of Kernel Fusion
 
-When implemented naively in PyTorch, computing `y = naive_softmax(x)` requires reading 5 × *MN* + 2 × *M* elements from DRAM and writing back 3 *MN* + 2 *M* elements. Obviously, this is very inefficient. A more efficient solution is to use a custom "fused" kernel that reads `x` only once and completes all necessary computations on the chip.
+When implemented naively in PyTorch, computing `y = naive_softmax(x)` requires reading 5 × *MN* + 2 × *M* elements from DRAM and writing back 3 × *MN* + 2 × *M* elements. Obviously, this is very inefficient. A more efficient solution is to use a custom "fused" kernel that reads `x` only once and completes all necessary computations on the chip.
 Doing so requires reading and writing back only 2 × *MN* elements. Therefore, the theoretical speedup ratio is about 4 times, that is, (8 × *MN* + 4 × *M*) / (2 × *MN*).
 
 `torch.jit.script` is designed to automatically perform this kind of "kernel fusion", but it is still far from ideal.
@@ -86,10 +86,10 @@ def softmax(x):
     # Allocate output space.
     y = torch.empty_like(x)
 
-    # Precompile the kernel to obtain the register usage and compute the thread occupancy.
+    # Reuse the kernel and launch size cached for this row width.
     kernel, num_programs = kernels.get(BLOCK_SIZE, (None, 0))
     if kernel is None:
-        num_programs = 32
+        num_programs = 32  # Example grid cap; the final launch uses at most n_rows programs.
         kernel = softmax_kernel
         kernels[BLOCK_SIZE] = (kernel, num_programs)
 

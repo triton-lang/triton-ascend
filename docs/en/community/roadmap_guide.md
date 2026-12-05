@@ -2,7 +2,7 @@
 
 Use GitHub Issues to track and manage each organization's plans and mid-to-long-term goals. This document provides references and specifications for community projects on writing Roadmap-type Issues, to help create and maintain high-quality Roadmaps.
 
-Below is a complete Roadmap Issue example demonstrating the practical application of all recommended elements. It is recommended to review this example first for an overall impression, then read the detailed specification instructions that follow.
+Below is a complete Roadmap Issue example illustrating focus areas and work items. Optional fields such as PR links can be added when available. It is recommended to review this example first for an overall impression, then read the detailed specification instructions that follow.
 
 ```markdown
 Create Issue title: [Roadmap] Triton Ascend Roadmap 2026 Q2
@@ -66,7 +66,7 @@ Issue: [Related Issue link]
 
 ## 1. Title Format
 
-**Format:** `[Roadmap] <Project Name> Roadmap <Time Range>`, quarterly releases use Q1/Q2/Q3/Q4 markers, semi-annual releases use H1/H2 markers
+**Format:** `[Roadmap] <Project Name> Roadmap <Time Range>`, quarterly releases use Q1/Q2/Q3/Q4 markers, semi-annual releases use H1/H2 markers.
 
 **Examples:**
 
@@ -86,11 +86,11 @@ List the 3-5 most critical focus areas for this cycle, recommended to be grouped
 ```markdown
 ## Focus
 
-• Upstream Compatibility: Align with upstream Triton compiler frontend and IR changes, reduce fork divergence
-• Backend Performance: Optimize Ascend NPU kernel generation and memory scheduling strategy
-• Operator Coverage: Expand supported Triton ops and data types, improve end-to-end model coverage
-• Usability: Improve debugging tools and error reporting for Ascend backend
-• Ecosystem Integration: Enhance integration with PyTorch, vLLM, and MindSpeed on Ascend backend
+- Upstream Compatibility: Align with upstream Triton compiler frontend and IR changes, reduce fork divergence
+- Backend Performance: Optimize Ascend NPU kernel generation and memory scheduling strategy
+- Operator Coverage: Expand supported Triton ops and data types, improve end-to-end model coverage
+- Usability: Improve debugging tools and error reporting for Ascend backend
+- Ecosystem Integration: Enhance integration with PyTorch, vLLM, and MindSpeed on Ascend backend
 ```
 
 **Characteristics:**

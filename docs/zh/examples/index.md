@@ -1,4 +1,6 @@
-# 典型算子样例
+# 典型算子示例
+
+前五个示例演示向量运算、归一化、注意力和矩阵乘法的实现，后四个示例演示如何选择配置、核对结果和预测性能。
 
 ## Triton示例列表
 
@@ -12,7 +14,7 @@
 | [06_autotune_example](./06_autotune_example.md)| 使用Autotune进行内核自动调优示例 |
 | [07_accuracy_comparison_example](./07_accuracy_comparison_example.md)| 精度比对示例 |
 | [08_max_autotune_example](./08_max_autotune_example.md)| 使用max_autotune进行内核自动调优示例 |
-| [09_costmodel_example](./09_costmodel_example.md)| Costmodel端到端预测示例 |
+| [09_costmodel_example](./09_costmodel_example.md)| 用性能模型预测不同内核配置的执行时间 |
 
 ```{toctree}
 :maxdepth: 3

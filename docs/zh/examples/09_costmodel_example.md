@@ -1,12 +1,12 @@
 # Costmodel端到端示例
 
-本示例展示costmodel后端的基本调用流程：
+本示例用性能模型（costmodel）估算同一个向量加法内核在不同分块配置下的设备执行时间。
 
 - 使用Triton前端Kernel生成TTIR；
 - 为多个候选config构造 `costmodel_bench` item；
 - 对每个item调用一次 `costmodel_bench`，并汇总每个config的预测耗时。
 
-这个流程适合在autotune前快速筛掉预计性能较差的config。示例只使用向量加法Kernel，便于聚焦costmodel的输入和返回值。
+比较各配置的预测耗时，适合在 autotune 前快速筛掉预计性能较差的config。示例只使用向量加法Kernel，便于聚焦costmodel的输入和返回值。
 
 ## 完整示例
 
@@ -43,7 +43,7 @@ def make_ttir(kernel, signature, constants):
 
     options = backend.parse_options(
         {
-            # num_warps=8 表示每个 CTA 使用 8 个 warp；num_stages 控制流水级数；multibuffer 关闭多缓冲；compile_mode 指定 simd 编译模式，上述选项共同决定生成 TTIR 的结果与预测耗时
+            # Each CTA uses eight warps. num_stages sets the pipeline depth, multibuffer disables multibuffering here, and compile_mode selects SIMD. These options affect the TTIR and the predicted latency.
             "num_warps": 8,
             "num_stages": 2,
             "debug": False,
@@ -79,8 +79,8 @@ for cfg in configs:
         {
             "config": cfg["name"],
             "ttir": ttir,
-            # n_elements是signature中的第4个参数，对应TTIR里的 %arg3。
-            # pid_x给tl.program_id(0) 一个静态估算值。
+            # n_elements is the fourth signature argument, corresponding to %arg3 in the TTIR.
+            # pid_x supplies a static estimate for tl.program_id(0).
             "arg_bindings": f"arg3={n_elements},pid_x=0",
         }
     )
@@ -100,19 +100,13 @@ for config, latency_us in sorted(latencies.items(), key=lambda item: item[1]):
 调用 `make_ttir` 生成的TTIR示例（截取关键部分）：
 
 ```output
-#("/usr/local/lib/python3.11/site-packages/triton/language/standard.py":433:9-433:14)
-module {
-  tt.func public @add_kernel(%arg0: !tt.ptr<f32> {tt.divisibility = 32 : i32}, ...) {
-    %c0 = arith.constant 0 : i32
-    %0 = tt.get_program_id x : i32
-    %1 = arith.muli %0, %c1024_i32 : i32
-    %2 = tt.make_range %arg3 end = 1024 : tensor<1024xi32>
-    %3 = arith.addi %1, %2 : tensor<1024xi32>
-    ...
-    tt.store %arg2, %7, %6 : !tt.ptr<f32>
-    tt.return
-  }
-}
+// With BLOCK_SIZE=1024, each program computes offsets for its own 1024 elements. Loads, addition, and stores are omitted.
+%pid = tt.get_program_id x : i32
+%width = arith.constant 1024 : i32
+%start = arith.muli %pid, %width : i32
+%base = tt.splat %start : i32 -> tensor<1024xi32>
+%lane = tt.make_range {start = 0 : i32, end = 1024 : i32} : tensor<1024xi32>
+%offsets = arith.addi %base, %lane : tensor<1024xi32>
 ```
 
 ## 输出结果

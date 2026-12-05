@@ -1,8 +1,10 @@
 # Architecture Design and Core Features
 
+This guide follows a Triton kernel from the Ascend language extension through compilation and device launch. It describes the backend’s execution modes and the hardware features they use.
+
 ## 1. Logical Architecture
 
-![Image](./figures/architectural_diagram.png)
+![Triton Ascend architecture showing the language extension, compiler and device driver](./figures/architectural_diagram.png)
 **Triton Ascend Architecture Description**
 
 **Core components:**
@@ -61,9 +63,9 @@ To stay synchronized with upstream Triton / LLVM and reduce merge conflicts duri
 | `third_party/ascend/language/` | Ascend language extension | Contains Ascend language extensions. During installation, this directory is linked under `triton.language.extra`, so Triton kernels can use `triton.language.extra.cann`. |
 | `third_party/ascend/language/cann/libdevice.py` | Ascend language extension | Provides the Ascend NPU-adapted Python `libdevice` interface, including math functions and low-level operator wrappers used by Triton kernels. |
 | `third_party/ascend/backend/compiler.py` | compiler | Main entry of the Ascend compiler backend. It registers compiler options, organizes TTIR lowering to Ascend-adapted IR, Linalg, LLVM, and related stages, and invokes the downstream toolchain to generate executable binaries. |
-| `third_party/ascend/backend/driver.py` | driver | Ascend runtime driver module. It connects Triton runtime with CANN/TorchNPU runtime environments and launches compiled device-side executables. |
+| `third_party/ascend/backend/driver.py` | driver | Ascend runtime driver module. It connects Triton runtime with CANN and `torch_npu` runtime environments and launches compiled device-side executables. |
 | `third_party/ascend/include/` and `third_party/ascend/lib/` | compiler | Contains Ascend-specific MLIR dialects, passes, and conversions, such as `TritonToLinalg`, `TritonToStructured`, `DynamicCVPipeline`, and `AutoBlockify`. |
-| `third_party/ascend/AscendNPU-IR/` | compiler | Contains Ascend NPU IR and BiSheng compilation-chain integration used by the Triton Ascend pipeline when lowering further toward hardware code generation. |
+| `third_party/ascend/AscendNPU-IR/` | compiler | Contains AscendNPU-IR and BiSheng compilation-chain integration used by the Triton Ascend pipeline when lowering further toward hardware code generation. |
 | `third_party/ascend/tutorials/` and `third_party/ascend/unittest/` | Examples and tests | Provides Triton examples on Ascend, migration examples, Python unit tests, and MLIR conversion tests for validating Ascend backend capabilities. |
 
 ## 3. Modules
@@ -90,7 +92,7 @@ NPUOptions are parameters that control the **compilation strategy of a single ke
 
 | Category | Purpose | Typical options |
 | --- | --- | --- |
-| Compilation mode and general pipeline | Select the SIMD/SIMT compilation path and control the ping-pong pipeline | `compile_mode`, `multibuffer` |
+| Compilation mode and general pipeline | Select the SIMD/SIMT compilation path and overlap transfers and computation by alternating between two buffers | `compile_mode`, `multibuffer` |
 | Graph optimization | Toggle Graph Optimization at the TTIR level | `enable_graph_optimize` |
 | CV fusion and tiling | Automatic sub-block binding, Cube/Vector balancing and splitting | `enable_auto_bind_sub_block`, `enable_hivm_auto_cv_balance`, `tile_mix_vector_loop`, `tile_mix_cube_loop` |
 | VF / HFusion | VF fusion strategy and multiple-consumer fusion on the 950 series | `vf_fusion_mode`, `hfusion_enable_multiple_consumer_fusion` |
@@ -159,7 +161,7 @@ The integer division and modulo operations in pointer expressions and mask expre
 
 ###### 3.2.2.3.1 triton-to-linalg
 
-TritonToLinalg converts ttir to linalg ir.
+TritonToLinalg converts TTIR to Linalg IR.
 
 | Converter                                  | Description                                                 |
 | ------------------------------------------ | ------------------------------------------------------------ |

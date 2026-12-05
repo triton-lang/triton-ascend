@@ -1,6 +1,6 @@
 # 贡献指南
 
-本文档介绍Triton Ascend项目的贡献流程与开发规范，涵盖开发者来源认证、编码与单元测试风格、Fork-Pull开发模式、代码门禁异常处理、ISSUE提交与Pull Request合入要求，适用于需要向Triton Ascend项目提交代码的贡献者。
+本文档介绍Triton Ascend项目的贡献流程与开发规范，涵盖开发者来源认证、编码与单元测试风格、Fork-Pull开发模式、代码门禁异常处理、Issue提交与Pull Request合入要求，适用于需要向Triton Ascend项目提交代码的贡献者。
 
 ## 入门
 
@@ -25,7 +25,7 @@ git commit -s -m "your commit message"
 
 - 编码指南
 
-  请使用Triton Ascend社区统一的编码风格，Python建议的编码风格是[PEP 8编码样式](https://pep8.org/)，C++编码所建议的风格是[LLVM编码规范](https://llvm.org/docs/CodingStandards.html)。可以使用[clang-tidy](https://github.com/llvm/llvm-project/blob/main/.clang-tidy)，[CppLint](https://github.com/cpplint/cpplint)、[CppCheck](http://cppcheck.sourceforge.net/)、[CMakeLint](https://github.com/cmake-lint/cmake-lint)、[CodeSpell](https://github.com/codespell-project/codespell)、[ShellCheck](https://github.com/koalaman/shellcheck)和[pylint](https://pylint.org/)检查代码的格式，建议在你的IDE中安装这些插件。
+  请使用Triton Ascend社区统一的编码风格，Python建议的编码风格是[PEP 8编码样式](https://pep8.org/)，C++编码所建议的风格是[LLVM编码规范](https://llvm.org/docs/CodingStandards.html)。可以使用[clang-tidy](https://github.com/llvm/llvm-project/blob/main/.clang-tidy)、[CppLint](https://github.com/cpplint/cpplint)、[CppCheck](http://cppcheck.sourceforge.net/)、[CMakeLint](https://github.com/cmake-lint/cmake-lint)、[CodeSpell](https://github.com/codespell-project/codespell)、[ShellCheck](https://github.com/koalaman/shellcheck)和[pylint](https://pylint.org/)检查代码的格式，建议在你的IDE中安装这些插件。
 
 - 单元测试指南
 
@@ -88,7 +88,7 @@ git commit -s -m "your commit message"
 
 ### 代码门禁异常处理
 
-代码门禁异常主要包含以下几种情况：请根据相关提示信息解决门禁异常问题。
+提交 PR 后，CI 会运行编译、静态检查和测试。根据失败步骤的日志，可按下列方式排查。
 
 - 编译失败
 
@@ -102,7 +102,7 @@ git commit -s -m "your commit message"
 
   请根据提示信息，查找出CI流水线未通过的测试用例并检查原因，解决后重新运行CI流水线。
 
-### ISSUE规范
+### Issue规范
 
 在报告问题时，请参考以下格式：
 

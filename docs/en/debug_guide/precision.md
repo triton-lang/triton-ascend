@@ -6,7 +6,7 @@ This document describes how to perform precision comparison and error analysis f
 
 ### Basic Steps
 
-1. **Obtain Reference Result (Golden)**: Compute results using equivalent Torch operators on CPU/GPU/NPU, or results from the same Triton operator on CPU/GPU.
+1. **Obtain Reference Result (Golden)**: Compute results using equivalent PyTorch operators on CPU/GPU/NPU, or results from the same Triton operator on CPU/GPU.
 
 2. **Obtain Triton Result**: Run the Triton kernel on Ascend NPU to get the computation result.
 
@@ -109,7 +109,7 @@ def compare_precision(cal, ref, rtol=1e-3, atol=1e-3):
 
 Internal logic of `torch.testing.assert_close`:
 
-```python
+```text
 |cal - ref| <= atol + rtol * |ref|
 ```
 

@@ -1,6 +1,6 @@
 # Contributors
 
-Every release of Triton Ascend would not have been possible without the following contributors:
+This table lists contributors to Triton Ascend releases, their first contribution date and the corresponding pull request.
 
 Updated on 2026-05-06:
 

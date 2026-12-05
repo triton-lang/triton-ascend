@@ -1,10 +1,10 @@
 # 快速入门
 
+本文以**Ubuntu**环境下通过软件包部署方式在线安装并运行向量加法示例为例，指导用户快速上手使用**Triton Ascend**。如需了解更多安装方式请阅读[安装指南](./installation_guide.md)文档。
+
 ## 项目介绍
 
 **Triton Ascend**是适配华为昇腾处理器的Triton优化版本，用于高效进行核函数自动调优、算子编译及部署，通过兼容Triton核心语法并针对华为昇腾NPU特性进行深度优化，能够帮助用户在华为昇腾平台上快速开发和部署高性能计算任务。
-
-本文以**Ubuntu**环境下通过软件包部署方式在线安装并运行向量加法示例为例，指导用户快速上手使用**Triton Ascend**。如需了解更多安装方式请阅读[安装指南](./installation_guide.md)文档。
 
 ## 环境准备
 
@@ -18,11 +18,11 @@
 
 **软件依赖**
 
-确定CANN、Python和TorchNPU软件版本并安装。其中，可以参考华为昇腾社区官网《[CANN快速安装](https://www.hiascend.com/cann/download)》完成驱动与固件安装。
+确定CANN、Python和torch_npu软件版本并安装。其中，可以参考华为昇腾社区官网《[CANN快速安装](https://www.hiascend.com/cann/download)》完成驱动与固件安装。
 
 - CANN版本：9.2.0
 - Python版本：3.11
-- TorchNPU版本：2.10.0.post7
+- torch_npu版本：2.10.0.post7
 
 注：更多配套关系请参考[版本说明表](./release_note.md#version-compatibility-matrix)。
 
@@ -36,16 +36,16 @@ pip install triton-ascend --extra-index-url=https://mirrors.huaweicloud.com/asce
 
 **运行tutorials中的向量加法示例验证结果**
 
-向量加法示例：[01-vector-add.py](../../third_party/ascend/tutorials/01-vector-add.py)。
+向量加法示例：[01-vector-add.py](https://github.com/triton-lang/triton-ascend/blob/main/third_party/ascend/tutorials/01-vector-add.py)。
 通过对比Triton算子与PyTorch原生计算的输出结果，证明华为昇腾NPU设备可正确调用Triton算子并保证计算精度。
 > ⚠️ 下述命令需在bash环境下执行。若使用POSIX sh，请将 `source` 替换为 `.`。
 
 ```bash
-# 设置CANN环境变量（以root用户默认安装路径/usr/local/Ascend为例）
+# Set up the CANN environment for the default root installation in /usr/local/Ascend.
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
-# 拉取triton-ascend源码仓及用例
+# Clone the triton-ascend repository and examples.
 git clone https://github.com/triton-lang/triton-ascend.git
-# 运行tutorials示例
+# Run the tutorial example.
 cd triton-ascend
 python3 third_party/ascend/tutorials/01-vector-add.py
 ```
@@ -64,7 +64,7 @@ The maximum difference between torch and triton is 0.0
 本页帮助您完成安装与首个样例验证。若希望继续上手算子开发全流程，可按下面路径推进：
 
 1. **算子开发**：按算子类型阅读Vector / Cube / 融合开发教程，再对照典型样例修改Kernel，完成开发、编译、验证闭环。
-2. **自动调优**：使用Autotune选择合适的Tiling配置。
+2. **自动调优**：使用 Autotune 比较不同数据分块（Tiling）配置的性能。
 3. **调试与调优**：掌握打印调试与性能采集方法。
 4. **迁移与进阶**：从GPU Triton迁移到华为昇腾，或查阅环境变量与编译选项。
 

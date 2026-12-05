@@ -128,7 +128,7 @@ def validate_cmp(dtype, y_cal, y_ref):
 
 ## Parameterized Test
 
-Use `pytest` to verify the parameterization function of the `triton_dot_2_Bias` kernel.
+Use `pytest` to run the parameterized test for the `triton_dot_2_Bias` kernel.
 
 ```python
 # Test case configuration: (A, B, C) indicates that matrix x is (A, B), y is (B, C), and bias/output is (A, C).
@@ -156,7 +156,7 @@ def test_dot_2_Bias(sigtype, A, B, C):
         ans = torch_dot_Bias(x0.to(torch.float32), x1.to(torch.float32), bias.to(torch.float32)).to(dtype)
     else:
         bias = generate_tensor(shape=(A, C), dtype='float32').npu()
-        ans = torch_dot_Bias(x0, x1, bias).to(eval(f"torch.{dtype}"))
+        ans = torch_dot_Bias(x0, x1, bias).to(dtype)
 
     # Initialize the output tensor.
     output = torch.zeros((A, C), dtype=dtype).npu()

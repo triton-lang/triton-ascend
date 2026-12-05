@@ -53,11 +53,11 @@ NPU与GPU的计算单元和支持的数据类型存在差异。迁移后应先�
 
 ```python
 import torch
-import torch_npu  # 【新增】导入昇腾NPU PyTorch适配库，提供NPU设备支持
+import torch_npu  # Added: import the PyTorch extension for Ascend NPU support.
 import triton
 import triton.language as tl
 
-# DEVICE = triton.runtime.driver.active.get_active_torch_device()  # 【删除】GPU设备自动获取，NPU无需此逻辑
+# DEVICE = triton.runtime.driver.active.get_active_torch_device()  # Removed: automatic GPU device selection is unnecessary on the NPU.
 
 @triton.jit
 def add_kernel(
@@ -78,7 +78,7 @@ def add_kernel(
 
 def add(x: torch.Tensor, y: torch.Tensor):
     output = torch.empty_like(x)
-    # assert x.device == DEVICE and y.device == DEVICE and output.device == DEVICE  # 【删除】GPU设备一致性校验，NPU无需显式断言
+    # assert x.device == DEVICE and y.device == DEVICE and output.device == DEVICE  # Removed: an explicit GPU device check is unnecessary on the NPU.
     n_elements = output.numel()
     grid = lambda meta: (triton.cdiv(n_elements, meta['BLOCK_SIZE']), )
     add_kernel[grid](x, y, output, n_elements, BLOCK_SIZE=1024)
@@ -86,10 +86,10 @@ def add(x: torch.Tensor, y: torch.Tensor):
 
 torch.manual_seed(0)
 size = 98432
-# x = torch.rand(size, device='cuda')  # 【删除】GPU设备指定
-x = torch.rand(size, device='npu')  # 【修改】指定为昇腾NPU设备
-# y = torch.rand(size, device='cuda')  # 【删除】GPU设备指定
-y = torch.rand(size, device='npu')  # 【修改】指定为昇腾NPU设备
+# x = torch.rand(size, device='cuda')  # Removed: explicit CUDA device selection.
+x = torch.rand(size, device='npu')  # Changed: select the Ascend NPU device.
+# y = torch.rand(size, device='cuda')  # Removed: explicit CUDA device selection.
+y = torch.rand(size, device='npu')  # Changed: select the Ascend NPU device.
 output_torch = x + y
 output_triton = add(x, y)
 print(output_torch)
@@ -113,9 +113,9 @@ import triton.language as tl
 
 @triton.jit
 def fn_broadcast_1d(output_ptr, x_ptr, XS: tl.constexpr, YS: tl.constexpr):
-    # 用途：把一维输入张量x沿行方向广播为(YS, XS)二维结果并写入output_ptr
-    # 输入：x_ptr为一维输入张量指针，XS为输入长度，YS为广播行数；输出：output_ptr为(YS, XS)结果张量指针
-    # 预期结果：output与torch.broadcast_to(x, (YS, XS))完全相等
+    # Broadcast the one-dimensional input x across rows and write the (YS, XS) result to output_ptr.
+    # x_ptr points to XS input elements. YS is the number of output rows, and output_ptr points to the (YS, XS) result.
+    # The output should match torch.broadcast_to(x, (YS, XS)) exactly.
     xidx = tl.arange(0, XS)[None, :]
     base = tl.load(x_ptr + xidx)
     out = base.broadcast_to((YS, XS))
@@ -160,7 +160,7 @@ NPU的coreDim参数不能超过UINT16_MAX（65535）。当处理大规模数据�
 数据规模：N = 1073741824，原始BLOCK_SIZE = 2048，计算得到的coreDim = 524288 > 65535（超限）。
 
 解决思路1：
-后端会对通过IR安全分析的kernel自动启用block mapping，无需再设置环境变量。需要确认各逻辑program之间不存在顺序依赖；如果编译器提示自动block mapping已跳过，请采用解决思路2中的显式tiling。
+后端会对通过IR安全分析的kernel自动启用 block mapping，将多个独立的逻辑 program 分配到可用物理核上依次执行，无需再设置环境变量。需要确认各逻辑program之间不存在顺序依赖；如果编译器提示自动block mapping已跳过，请采用解决思路2中的显式tiling。
 
 解决思路2：
 通过增大BLOCK_SIZE来减少所需的核心数量，确保coreDim不超过限制。
@@ -213,7 +213,7 @@ def zeros_like(x, *, dtype=None, layout=None, device=None, pin_memory=None, memo
     N = x.numel()
     grid_fn = lambda meta: (triton.cdiv(N, meta["BLOCK_SIZE"]),)
 
-    zeros_kernel[grid_fn](out, N, BLOCK_SIZE=2048)  # 原始值过小
+    zeros_kernel[grid_fn](out, N, BLOCK_SIZE=2048)  # The original block size is too small.
     return out
 ```
 
@@ -248,7 +248,7 @@ def zeros_like(x, *, dtype=None, layout=None, device=None, pin_memory=None, memo
     out = torch.empty_like(x, device=device, dtype=dtype)
     N = x.numel()
     min_block_size = triton.next_power_of_2(triton.cdiv(N, 65535))
-    BLOCK_SIZE = max(32768, min_block_size) # 至少为32768
+    BLOCK_SIZE = max(32768, min_block_size) # Use a block size of at least 32768.
     grid_fn = lambda meta: (triton.cdiv(N, meta["BLOCK_SIZE"]),)
 
     zeros_kernel[grid_fn](out, N, BLOCK_SIZE=BLOCK_SIZE)
@@ -258,12 +258,14 @@ def zeros_like(x, *, dtype=None, layout=None, device=None, pin_memory=None, memo
 ### 动态计算合适的BLOCK_SIZE以避免coreDim超限
 
 ```python
-optimal_block_size = 32768  # 根据计算得出的优化值
-
-grid_fn = lambda meta: (triton.cdiv(N, optimal_block_size),)
-
-zeros_kernel[grid_fn](out, N, BLOCK_SIZE=optimal_block_size)
-return out
+# Reuse zeros_kernel from the previous section. Choose a block width that keeps the grid within the limit.
+def zeros_like(x):
+    out = torch.empty_like(x)
+    n = out.numel()
+    if n:
+        block = triton.next_power_of_2(triton.cdiv(n, 65535))
+        zeros_kernel[(triton.cdiv(n, block),)](out, n, BLOCK_SIZE=block)
+    return out
 ```
 
 ### 处理复合问题：coreDim与UB溢出
@@ -297,14 +299,14 @@ def masked_fill_kernel(inp, expand_mask, value, out, N, BLOCK_SIZE: tl.constexpr
     tl.store(out + offsets, value, fill_mask & mask)
 
 def masked_fill(inp, mask, value):
-    # ... 参数验证代码 ...
+    # ... argument validation ...
     # inp.device = "npu"
     out = torch.zeros_like(inp)
     N = inp.numel()
     if N == 0:
         return out
 
-    grid = lambda meta: (triton.cdiv(N, 4096),)  # 导致coreDim超限
+    grid = lambda meta: (triton.cdiv(N, 4096),)  # This launch exceeds the coreDim limit.
     masked_fill_kernel[grid](inp, mask.to(torch.int), value, out, N, 4096)
     return out
 ```
@@ -324,19 +326,19 @@ def masked_fill_kernel(inp, expand_mask, value, out, N,
     BLOCK_SIZE: tl.constexpr, BLOCK_SIZE_SUB: tl.constexpr):
     pid = tl.program_id(axis=0)
     base_offset = pid * BLOCK_SIZE
-    # 计算需要处理的子块数量
+    # Compute the number of sub-blocks to process.
     num_sub_blocks = tl.cdiv(BLOCK_SIZE, BLOCK_SIZE_SUB)
-    # 分块处理，避免UB溢出
+    # Process sub-blocks to avoid overflowing the UB.
     for sub_block_idx in range(num_sub_blocks):
         sub_offset = base_offset + sub_block_idx * BLOCK_SIZE_SUB
         offsets = sub_offset + tl.arange(0, BLOCK_SIZE_SUB)
         mask = offsets < N
-        # 分批加载和处理数据
+        # Load and process one sub-block at a time.
         input_vals = tl.load(inp + offsets, mask=mask, other=0)
         fill_mask_vals = tl.load(expand_mask + offsets, mask=mask, other=0).to(tl.int1)
-        # 先写入原始数据
+        # Write the original values first.
         tl.store(out + offsets, input_vals, mask=mask)
-        # 然后在需要填充的位置覆写目标值
+        # Overwrite the positions that require padding with the target value.
         value_to_write = tl.full([BLOCK_SIZE_SUB], value, dtype=input_vals.dtype)
         final_vals = tl.where(fill_mask_vals, value_to_write, input_vals)
         tl.store(out + offsets, final_vals, mask=mask)
@@ -345,15 +347,15 @@ def masked_fill(inp, expand_mask, value):
     logger.debug("GEMS MASKED FILL")
 
     out = torch.zeros_like(inp)
-    # ... 参数验证代码 ...
+    # ... argument validation ...
     # inp.device = "npu"
     N = inp.numel()
     if N == 0:
         return out
 
-    # 使用优化的参数配置
-    MAIN_BLOCK_SIZE = 32768  # 确保coreDim合规
-    SUB_BLOCK_SIZE = 1024    # 控制UB使用量
+    # Use the optimized configuration.
+    MAIN_BLOCK_SIZE = 32768  # Keep coreDim within the limit.
+    SUB_BLOCK_SIZE = 1024    # Limit UB usage.
 
     grid = lambda meta: (triton.cdiv(N, MAIN_BLOCK_SIZE),)
     masked_fill_kernel[grid](inp, expand_mask.to(torch.int), value, out, N,
@@ -365,7 +367,7 @@ def masked_fill(inp, expand_mask, value):
 
 切分不合理，存在过多的非对齐访存或者运算，例如对(64, 32)二维数据搬运，对应stride(12832, 128)，如果是对齐数据的访存，对应的stride(32, 1)。对于非对齐访问的数据，在最内轴新增一个大小为16的轴，变为(64, 32, 16)，由于硬件要求Vector算子场景UB内存32Byte对齐，假设type = float16，对应stride应该为(512, 16, 1)。
 
-### 离散访存代码逐行对比观察scalar低效映射
+### 离散访存代码逐行对比观察标量低效映射
 
 设置环境变量 `TRITON_DEBUG=1`，编译后在 `~/.triton/dump/<hash>/` 目录下获取 `kernel.ttadapter.mlir`（根目录可用 `TRITON_DUMP_DIR` 指定），然后执行：
 
@@ -374,20 +376,20 @@ bishengir-compile kernel.ttadapter.mlir --target=Ascend910B3 --enable-auto-multi
 ```
 
 会输出IR，对比Triton算子逻辑与IR内部的操作，观察是否有未映射成指令的操作。
-观察HIVM IR阶段是否存在纯scalar搬运或者计算，没有映射为SIMD指令，这会成为性能瓶颈。
+观察HIVM IR阶段是否存在纯标量搬运或者计算，没有映射为SIMD指令，这会成为性能瓶颈。
 
-问题：离散访存 && scalar低效映射
+问题：离散访存 && 标量低效映射
 b[1024, 32] = a[1024, 32] Triton原先写法利用thread的方式将线程块绑定到[1024, 32]中的最低维度32，再对1024切16，分为[64, 16, 32]，再对64绑定线程块。
 
 ```python
-# 原始写法：一维 shape/stride，沿用 thread 思维绑定最内层32
+# Original layout: the one-dimensional shape and stride map 32 elements along the innermost dimension, following the GPU thread layout.
 block_ptr = tl.make_block_ptr(
     base=input_ptr,
-    shape=(1024,), # 一维张量
-    strides=(32,), # 连续内存
-    offsets=(i_t * 16,), # 从起始位置开始
-    block_shape=(BT,), # 块大小
-    order=(0,) # 连续访问
+    shape=(1024,), # One-dimensional tensor.
+    strides=(32,), # Contiguous memory.
+    offsets=(i_t * 16,), # Start at the beginning of the tensor.
+    block_shape=(BT,), # Block size.
+    order=(0,) # Contiguous access.
 )
 ```
 
@@ -405,6 +407,6 @@ block_ptr = tl.make_block_ptr(
     strides=(32, 1),
     offsets=(i_t * BT, 0),
     block_shape=(BT, 32),
-    order=(1, 0) # 行优先布局：维度1最连续（stride 1），维度0最不连续
+    order=(1, 0) # Row-major layout: dimension 1 is contiguous (stride 1), and dimension 0 has the largest stride.
 )
 ```

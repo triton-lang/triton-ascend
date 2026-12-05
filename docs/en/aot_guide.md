@@ -1,7 +1,5 @@
 # Triton Ascend AOT Compile User Guide
 
-## Introduction
-
 **AOT (Ahead-of-Time)** moves Triton kernel compilation from "first invocation" to build time. In the build environment, `compile.py` compiles a `@triton.jit` kernel into a self-contained C launcher plus the device binary (npubin) for fixed specialization parameters (constexpr values, dtype and alignment hints); `link.py` links the specializations of one kernel into a single-entry dispatcher. The generated C code is built together with your program by gcc, and the runtime environment can load and launch the kernel from a pure C/C++ process. AOT reuses the JIT compilation pipeline at compile time: the computational semantics are identical to JIT (Just-In-Time) compilation, and the results agree with JIT within tolerance.
 
 AOT suits the following scenarios:
@@ -50,6 +48,8 @@ Identical to JIT; the constexpr parameters (BLOCK, etc.) are the specialization 
 import triton
 import triton.language as tl
 
+# Compute one tile of C[M, N] = A[M, K] @ B[K, N] with FP32 accumulation.
+# The strides are in elements; the masks exclude lanes outside M, N, or K.
 @triton.jit
 def kernel(C, A, B, M, N, K,
            stride_cm, stride_cn, stride_am, stride_ak, stride_bk, stride_bn,
@@ -366,7 +366,7 @@ If multiple kernels are packaged into a shared library, also place `libkernel.so
 
 #### 4.6 Package multiple kernels into one library
 
-A single `kernel.py` may define several `@triton.jit` kernels. To build them into one library (or one executable), compile each kernel once — a `for` loop over the kernel list is enough — with a distinct `--out-name` (and `-o`) per kernel. The example below adds a relu kernel alongside the matmul kernel (with n=1024):
+A single `kernel.py` may define several `@triton.jit` kernels. To build them into one library (or one executable), compile each kernel once — a `for` loop over the kernel list is enough — with a distinct `--out-name` (and `-o`) per kernel. The example below adds a relu kernel alongside the matmul kernel (with `n = 1024`):
 
 ```python
 @triton.jit

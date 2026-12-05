@@ -3769,7 +3769,7 @@ def rint(arg0: core.tensor, _semantic=None):
     res = _semantic.where(round_up, _semantic.add(floor_x, one, True), floor_x)
 
     # Preserve signed zero (-0.0) when negative inputs in [-0.5, 0) round to zero.
-    sign_mask = _semantic.bitcast(_semantic.full(x.shape, -0.0, core.float32), core.int32)
+    sign_mask = _semantic.full(x.shape, -0x80000000, core.int32)
     signed_zero = _semantic.bitcast(_semantic.and_(_semantic.bitcast(x, core.int32), sign_mask), core.float32)
     res = _semantic.where(_semantic.equal(res, zero), signed_zero, res)
     if original_dtype != core.float32:

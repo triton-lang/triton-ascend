@@ -409,7 +409,8 @@ void AddControlFlowConditionPass::runOnOperation() {
       "_kernel_matmul_fp8_row_no_fast_acc",
       "_hstu_attn_fwd",
       "kernel_sdpa_bwd_q",
-  };
+      "_kernel_matmul_fp8_row",
+      "simplicial_bwd_kv2q_kernel"};
   // The normal preload scheme is enabled for every kernel that is not
   // blacklisted. The cross core pattern is still analyzed and reported, but
   // it no longer gates the choice of the control flow scheme: it only

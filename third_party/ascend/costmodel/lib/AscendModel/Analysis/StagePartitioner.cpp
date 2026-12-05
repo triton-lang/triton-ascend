@@ -3719,8 +3719,19 @@ StageModeLegalityAnalysis::analyze(StagePartition &partition,
     }
     stage.legalSimtFactors = {1};
     // A pure-SIMT SuperBlock factor is a whole-kernel schedule, not a
-    // recurrence-only annotation.
-    for (int64_t factor = 2; factor <= maximum; factor *= 2)
+    // recurrence-only annotation.  Stacking F logical programs fills F*BV
+    // SIMT lanes, so it only pays until the 64-lane vector unit is full
+    // (measured on fused_recurrent, BV=8: F8 is the optimum, F16/F32 regress).
+    int64_t laneLimitedMaximum = maximum;
+    if (stage.costModelKind == StageCostModelKind::LoopCarriedRecurrence) {
+      int64_t lanesPerProgram = 0;
+      for (const auto &entry : stage.workload.reductionGeometryCounts)
+        lanesPerProgram = std::max(lanesPerProgram, std::get<0>(entry.first));
+      if (lanesPerProgram > 0)
+        laneLimitedMaximum =
+            std::min(maximum, std::max<int64_t>(1, 64 / lanesPerProgram));
+    }
+    for (int64_t factor = 2; factor <= laneLimitedMaximum; factor *= 2)
       stage.legalSimtFactors.push_back(factor);
     if (stage.localSimtMaterializable) {
       // The ABI-v2 scope materializer batches complete logical programs around

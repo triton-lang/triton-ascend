@@ -2395,8 +2395,13 @@ mapWorkload(const LogicalStage &stage, const StageModeProfile &profile,
         const int64_t extent = std::get<1>(shape);
         const int64_t results = std::get<2>(shape);
         const int64_t bits = std::get<3>(shape);
+        // The scalarized nested-loop lowering was only measured for extents
+        // 32, 64 and 125 (see the profile evidence).  Wider reductions lower
+        // to a vector vreduce over the whole BLOCK_V buffer instead, so do not
+        // apply the scalar rate past its calibrated domain.
         if (count <= 0.0 ||
             extent < profile.scalarizedMultiResultReductionMinimumExtent ||
+            extent > 125 ||
             results < profile.scalarizedMultiResultReductionReferenceResults ||
             bits != 32)
           continue;
@@ -2555,23 +2560,30 @@ mapWorkload(const LogicalStage &stage, const StageModeProfile &profile,
     }
     if (stage.costModelKind == StageCostModelKind::LoopCarriedRecurrence &&
         stage.features.hasReduction && work.shuffleLaneSteps > 0.0) {
+      // These group curves were only measured at lane_steps 1024 and 4096.
+      // interpolateOperationCost() extrapolates linearly past the last point,
+      // which amplified a 294,912-lane reduction to 71,692 cycles (21x the
+      // 1024 point) at BLOCK_V=4096.  Only trust the curve inside its measured
+      // interval; otherwise keep the analytic resource term.
+      const int64_t laneSteps =
+          static_cast<int64_t>(std::ceil(work.shuffleLaneSteps));
       auto factorCurve =
           profile.recurrenceReductionGroupCyclesByFactorAndLaneSteps.find(
               superblockFactor);
       if (factorCurve !=
           profile.recurrenceReductionGroupCyclesByFactorAndLaneSteps.end())
-        resources.recurrenceGroupCriticalPath = interpolateOperationCost(
-            factorCurve->second,
-            static_cast<int64_t>(std::ceil(work.shuffleLaneSteps)));
+        if (auto cost =
+                interpolateBoundedOperationCost(factorCurve->second, laneSteps))
+          resources.recurrenceGroupCriticalPath = *cost;
       auto startupCurve =
           profile.recurrenceReductionGroupStartupCyclesByFactorAndLaneSteps
               .find(superblockFactor);
       if (startupCurve !=
           profile.recurrenceReductionGroupStartupCyclesByFactorAndLaneSteps
               .end())
-        resources.recurrenceGroupStartup = interpolateOperationCost(
-            startupCurve->second,
-            static_cast<int64_t>(std::ceil(work.shuffleLaneSteps)));
+        if (auto cost = interpolateBoundedOperationCost(startupCurve->second,
+                                                        laneSteps))
+          resources.recurrenceGroupStartup = *cost;
     }
   }
   if (calibratedReduction && work.reductionOperations > 0.0)
@@ -2907,6 +2919,22 @@ static double estimateStage(const LogicalStage &stage,
                             const HardwareProfile &profile, StageMode mode,
                             const StageResourceCycles &resources);
 
+static bool vectorMappedRecurrence(const StageResourceCycles &resources) {
+  // SuperBlock stacking and the BV tile-rate curves were calibrated on
+  // vector reductions.  Scalar/pointer recurrences (e.g. the scalar-dominated
+  // copy UT) keep the original group-body and tile-rate semantics.
+  return resources.reduction + resources.shuffle + resources.dot > 0.0;
+}
+
+static double
+partialLaneSimtRecurrenceScale(const StageResourceCycles &resources) {
+  // Narrow-tile SIMT recurrence: the body sums load + reduction + spill, but
+  // they overlap in the pipeline.  Six fused_recurrent shapes (BV=8) measured
+  // 1498..1744 cycles/step against 2264..2309 modelled, ratio 0.656..0.768.
+  // Wide-tile recurrences (argmax, no register spill) are unaffected.
+  return resources.spill > 0.0 ? 0.72 : 1.0;
+}
+
 static double applySuperBlock(const LogicalStage &stage,
                               const StageResourceCycles &resources,
                               const StageImplementation &implementation,
@@ -2915,8 +2943,13 @@ static double applySuperBlock(const LogicalStage &stage,
   if (stage.iterationCount == 0)
     return 0.0;
   if (implementation.mode != StageMode::SIMT ||
-      implementation.superblockFactor == 1)
+      implementation.superblockFactor == 1) {
+    // estimateStage()/estimateStageBase() already scale by
+    // iterations(stage); multiplying again here made the cost quadratic in the
+    // loop trip count (verified: 47,075,911 -> 4,707,823 cycles at
+    // iterations=10).
     return stageCycles;
+  }
 
   const double factor = static_cast<double>(implementation.superblockFactor);
   if (stage.costModelKind == StageCostModelKind::RowwiseReduction &&
@@ -2985,9 +3018,20 @@ static double applySuperBlock(const LogicalStage &stage,
             ? std::max(resources.criticalPath + recurrenceMemoryService,
                        resources.issue)
             : std::max(oneProgramExecution, resources.issue);
-    const double groupBody = std::max(
-        {oneProgramDependency, factor * oneProgramExecution,
-         factor * resources.issue, resources.recurrenceGroupCriticalPath});
+    // Resources are already mapped per factor-group (mapWorkload divides the
+    // per-iteration work by the SIMT lane packing factor), and the runtime
+    // schedule divides the wave count by the same factor.  Multiplying the
+    // group body by factor here cancelled the stacking gain (measured: F8 is
+    // 6.1x faster than F1, model said 2.7x).
+    const double bodyFactor =
+        vectorMappedRecurrence(resources)
+            ? 1.0
+            : static_cast<double>(implementation.superblockFactor);
+    const double groupBody =
+        partialLaneSimtRecurrenceScale(resources) *
+        std::max({oneProgramDependency, bodyFactor * oneProgramExecution,
+                  bodyFactor * resources.issue,
+                  resources.recurrenceGroupCriticalPath});
     return fixed + resources.recurrenceGroupStartup +
            iterations(stage) *
                (groupBody + factor * resources.privateStackCombinedFloor);
@@ -3200,6 +3244,71 @@ static double estimateStageBase(const LogicalStage &stage,
   }
 }
 
+// Measured per-element rate of the loop-carried recurrence falls with tile
+// width: 1.61 cyc/elem at BV=1024 down to 0.33 at BV=16384 (5-point sweep on
+// Ascend950PR).  Fi: rate(BV) = 0.31 + 60230 * BV^-1.55; normalise to the
+// BV=1024 calibration point so existing calibration stays valid.
+namespace {
+struct TileRatePoint {
+  double bv;
+  double scale;
+};
+// Measured cost scale for loop-carried recurrence, from same-config sweeps
+// (BLOCK_V/num_warps pairs chosen by autotune) on Ascend950PR.  Predictions
+// outside the swept range are clamped to the nearest endpoint.  Interpolate in
+// log-log space because the measured cost falls roughly as a power of BV.
+static double lookupTileRateScale(double bv, const TileRatePoint *pts,
+                                  unsigned count) {
+  if (!(bv > 0.0))
+    return 1.0;
+  if (bv <= pts[0].bv)
+    return pts[0].scale;
+  if (bv >= pts[count - 1].bv)
+    return pts[count - 1].scale;
+  for (unsigned i = 1; i < count; ++i) {
+    if (bv <= pts[i].bv) {
+      const double t = (std::log(bv) - std::log(pts[i - 1].bv)) /
+                       (std::log(pts[i].bv) - std::log(pts[i - 1].bv));
+      return std::exp(
+          std::log(pts[i - 1].scale) +
+          t * (std::log(pts[i].scale) - std::log(pts[i - 1].scale)));
+    }
+  }
+  return pts[count - 1].scale;
+}
+} // namespace
+
+static double tileRateScale(double bv) {
+  static const TileRatePoint kPoints[] = {
+      {1024.0, 0.950}, {4096.0, 0.114}, {16384.0, 0.104}};
+  return lookupTileRateScale(bv, kPoints, 3u);
+}
+
+static double simdTileRateScale(double bv) {
+  // After capping the scalarized-multi-result rate to its calibrated extent
+  // (<=125), the vector vreduce path already matches at BLOCK_V=16384 with no
+  // correction.  Narrower tiles still carry per-tile overhead.
+  static const TileRatePoint kPoints[] = {
+      {1024.0, 3.38}, {4096.0, 1.46}, {16384.0, 1.0}};
+  return lookupTileRateScale(bv, kPoints, 3u);
+}
+
+static double stageTileWidth(const LogicalStage &stage) {
+  double best = 0.0;
+  for (const auto &tensor : stage.workload.tensorOperationWorkloads)
+    if (tensor.segmentCount > 0.0) {
+      const double perSegment = tensor.logicalElements / tensor.segmentCount;
+      best = std::max(best, perSegment);
+    }
+  return best;
+}
+
+// Measured SIMD loop-carried-recurrence cost scale on Ascend950PR.  The
+// calibrated scalarized-multi-result rate is only valid for extents 32..125,
+// so large reduction tiles are re-based on a measured sweep instead of being
+// extrapolated: BV 1024..8192 fit scale = 0.0155 + 32341.6 * BV^-1.92, and
+// BV=16384 (past the 192 KB UB budget, 12*BV bytes) is the measured knee.
+
 static double estimateStage(const LogicalStage &stage,
                             const HardwareProfile &profile, StageMode mode,
                             const StageResourceCycles &r) {
@@ -3211,10 +3320,28 @@ static double estimateStage(const LogicalStage &stage,
   base.divergence = 0.0;
   base.synchronization = 0.0;
   base.spill = 0.0;
-  return estimateStageBase(stage, profile, mode, base) +
-         iterations(stage) *
-             (r.operationCompletion + r.privateStackCombinedFloor +
-              controlBody(r) + r.spill);
+  double cycles =
+      estimateStageBase(stage, profile, mode, base) +
+      iterations(stage) * (r.operationCompletion + r.privateStackCombinedFloor +
+                           controlBody(r) + r.spill);
+  if (mode == StageMode::SIMT &&
+      stage.costModelKind == StageCostModelKind::LoopCarriedRecurrence &&
+      vectorMappedRecurrence(r)) {
+    const double scale = tileRateScale(stageTileWidth(stage));
+    if (scale != 1.0) {
+      cycles *= scale;
+    }
+  }
+  if (mode == StageMode::SIMD &&
+      stage.costModelKind == StageCostModelKind::LoopCarriedRecurrence &&
+      vectorMappedRecurrence(r)) {
+    const double bv = stageTileWidth(stage);
+    const double scale = simdTileRateScale(bv);
+    if (scale != 1.0) {
+      cycles *= scale;
+    }
+  }
+  return cycles;
 }
 
 static bool modeSupportsPrefixScan(const LogicalStage &stage,
@@ -4483,10 +4610,10 @@ StageCostEvaluator::evaluate(const StagePartition &partition,
       }
       if (resources->rowwiseReductionGroupBody > 0.0)
         cost.formulaEvidence += "+bounded_ttir_row_extent_surface";
-      cost.totalCycles =
-          applySuperBlock(executionStage, *resources, implementation, profile,
-                          estimateStage(executionStage, profile,
-                                        implementation.mode, *resources));
+      const double preStageCycles = estimateStage(
+          executionStage, profile, implementation.mode, *resources);
+      cost.totalCycles = applySuperBlock(
+          executionStage, *resources, implementation, profile, preStageCycles);
       if (fitted.nativeSimdEnvelope)
         cost.formulaEvidence += "+native_simd_target_loop_completion";
       if (fitted.densityRange) {

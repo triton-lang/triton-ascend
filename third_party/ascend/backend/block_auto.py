@@ -184,9 +184,6 @@ def _select_ttir(backend, frozen, options, env_vars, contract, scalar_arguments,
         config = dict(contract=contract, scalar_arguments=scalar_arguments, factor=factor, axis=selected_axis, cv=cv,
                       arch=arch, cores=cores, merge_kind=merge_kind,
                       preserve_grid=report.get("vv_lowering") == "sequential_iterations_v1")
-        if arch == "Ascend950PR_9579" and report.get("interleaved_field_stores"):
-            config["interleaved_field_stores"] = True
-            plan["field_store_policy"] = True
         row = json.loads(ascend.score_block_ttir(module, json.dumps(config, allow_nan=False)))
         row.update(cv=cv, merge_kind=merge_kind, requested_axis=requested_axis)
         rows.append(row)
@@ -210,9 +207,10 @@ def compile_auto_bundle(backend, src, options, compile_variant, *, env_vars):
     # keeping it would split F1 away from the entry a plain launch or a warmup
     # writes, and no automatic launch would ever hit the compilation cache.
     baseline_options = dict(common, block_batching_factor=1, block_batching_axis=-1, block_compile_context=None)
-    if not options.get("block_auto_contract"):
+    cache_input = options.get("block_auto_contract")
+    if not cache_input:
         return compile_variant(baseline_options)
-    contract = json.loads(options["block_auto_contract"])
+    contract = json.loads(cache_input)
     normalized = backend.parse_options(options)
     refusal = compilation._freeze_refusal(normalized) or compilation._candidate_refusal(backend, src, normalized)
     if refusal:
@@ -242,7 +240,7 @@ def compile_auto_bundle(backend, src, options, compile_variant, *, env_vars):
         if report is not None:
             try:
                 return _compile_selected(backend, frozen, common, baseline_options, compile_variant, env_vars,
-                                         positions, contract, report, output, saved=saved)
+                                         positions, contract, report, output, cache_input, saved=saved)
             except _SelectionMiss:
                 pass  # An evicted snapshot must not prevent normal compilation.
         body["output"] = str(output)
@@ -258,14 +256,14 @@ def compile_auto_bundle(backend, src, options, compile_variant, *, env_vars):
         # _compile_selected annotates the report when a candidate is rejected.
         record = json.loads(json.dumps(report)) if saved is not None and _cacheable_selection(report) else None
         result = _compile_selected(backend, frozen, common, baseline_options, compile_variant, env_vars, positions,
-                                   contract, report, output)
+                                   contract, report, output, cache_input)
         if record is not None and not result.block_auto_selection["compile_rejections"]:
             saved.store(record, output)
         return result
 
 
 def _compile_selected(backend, frozen, common, baseline_options, compile_variant, env_vars, positions, contract, report,
-                      output, *, saved=None):
+                      output, cache_input, *, saved=None):
     from . import block_batching as batching
     from .block_batching_worker import (BatchCompileError, CandidateCompiler, _variant_key, _candidate_cache,
                                         _remember_decline)
@@ -327,11 +325,10 @@ def _compile_selected(backend, frozen, common, baseline_options, compile_variant
     selection.pop("factor")
     result.block_auto_selection = dict(selection, selected_factor=factor, candidate_plan=plan,
                                        compile_rejections=declines)
-    if any(row.get("cv") for row in selection["candidates"].values()):
-        result.block_auto_cache_grid = tuple(contract["grid"])
-    elif plan.get("field_store_policy"):
-        # A different row width can change the TTIR score even at the same grid.
-        result.block_auto_cache_contract = json.dumps(contract, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    for row in selection["candidates"].values():
+        if row.get("cv") or "partial_wave_score" in row:
+            result.block_auto_cache_grid = tuple(contract["grid"]) if row.get("cv") else cache_input
+            break
     if "block_auto_data_arguments" in vars(frozen):
         result.block_auto_data_arguments = frozen.block_auto_data_arguments
     return result

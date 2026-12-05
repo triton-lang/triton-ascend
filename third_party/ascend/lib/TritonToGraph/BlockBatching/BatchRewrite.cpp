@@ -2151,14 +2151,6 @@ rewriteImpl(ModuleOp module, BatchRequest request,
         generated->getName() != access.sourceAccesses()[id]->getName())
       return module.emitError("missing or invalid planned memory effect"),
              failure();
-    // Lane widening leaves one strided store per field of the logical row.
-    if (!request.cv && request.factor == 2 &&
-        facts->effects()[id].consecutiveF32Stores &&
-        layouts[id].action == BatchLayoutPlan::Keep &&
-        control.isVarying(
-            cast<triton::StoreOp>(access.sourceAccesses()[id]).getPtr()))
-      report.hasInterleavedFieldStores = true;
-
     if (auto load = dyn_cast<triton::LoadOp>(generated)) {
       auto source = cast<triton::LoadOp>(access.sourceAccesses()[id]);
       if (load.getCache() != source.getCache() ||

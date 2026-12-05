@@ -1639,6 +1639,15 @@ LogicalResult ReduceConverter::convertToTargetOpExtended(
     return rewriter.notifyMatchFailure(op, "meaningless reduce operation");
   } else if (params->withIndexType != ReduceWithIndexType::None) {
     addReduceWithIndexAttr(*params, rewriter, linalgOp);
+    // BiShengIR regenerates the index from the position inside the reduced
+    // dimension when no index input is visible, which is only equivalent to the
+    // Triton semantics for the synthesized zero-based arange. Mark any other
+    // index input so that the index channel of the reduction is preserved.
+    if (!isSynthesizedReduceIndex(op.getOperand(1))) {
+      OpBuilder::InsertionGuard guard(rewriter);
+      rewriter.setInsertionPoint(linalgOp);
+      markReduceIndexInput(rewriter, loc, linalgOp.getInputs()[1]);
+    }
   }
 
   insertDebugNop(loc, rewriter);

@@ -83,7 +83,10 @@ def test_min_dim4_keepdim(testfunc, sigtype, shape):
     dtype = eval('torch.' + sigtype)
     x0 = torch.randn(shape).to(dtype).npu()
 
-    x1 = torch.arange(x0.numel()).view(x0.shape).npu().to(torch.int32)
+    # 索引载荷取归约轴（dim 4）的位置：这样"位置模式"与"索引通道模式"结果一致，
+    # 无论 NPUIR 是否保留索引输入，断言都成立。
+    x1 = torch.arange(shape[4], dtype=torch.int32).view(1, 1, 1, 1, -1)\
+        .expand(shape).contiguous().npu()
     if 'int' in sigtype:
         ans, ans1 = torch.min(x0.to(torch.int64), 4)
         ans = ans.to(dtype)

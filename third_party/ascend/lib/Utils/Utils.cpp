@@ -1029,6 +1029,36 @@ void addReduceWithIndexAttr(ReduceWithIndexParams params,
   reduceOp->setAttr(unsignedSrcRef, rewriter.getStringAttr(unsignedSrcStr));
 }
 
+bool isSynthesizedReduceIndex(Value index) {
+  Value value = index;
+  while (Operation *definingOp = value.getDefiningOp()) {
+    if (auto broadcastOp = dyn_cast<triton::BroadcastOp>(definingOp)) {
+      value = broadcastOp.getSrc();
+      continue;
+    }
+    if (auto expandOp = dyn_cast<triton::ExpandDimsOp>(definingOp)) {
+      value = expandOp.getSrc();
+      continue;
+    }
+    if (auto extendOp = dyn_cast<arith::ExtSIOp>(definingOp)) {
+      value = extendOp.getIn();
+      continue;
+    }
+    if (auto extendOp = dyn_cast<arith::ExtUIOp>(definingOp)) {
+      value = extendOp.getIn();
+      continue;
+    }
+    break;
+  }
+  auto rangeOp = value.getDefiningOp<triton::MakeRangeOp>();
+  return rangeOp && rangeOp.getStart() == 0;
+}
+
+void markReduceIndexInput(OpBuilder &builder, Location loc, Value index) {
+  auto markOp = builder.create<annotation::MarkOp>(loc, index);
+  markOp->setAttr("UseIndexInput", builder.getUnitAttr());
+}
+
 llvm::FailureOr<ReduceWithIndexParams>
 getReduceWithIndexParams(triton::ReduceOp op) {
   auto tritonReduceBlock = op.getBody();

@@ -2,7 +2,7 @@
 
 在 `tla.scope.simd()` 内调用这些接口。常规满寄存器为 2048 位，64 位数据向量按对应接口的 lane 数描述。
 
-## tla.simd.vlds
+## `tla.simd.vlds`
 
 签名：`tla.simd.vlds(ptr, offsets=None, *, dist=tla.simd.LOAD_DIST.NORM, elem=None)`
 
@@ -32,7 +32,7 @@ def example(x_ub):
 
 显式传入 `elem` 时须与缓冲区 dtype 一致。64 位满寄存器的读取范围仍需按目标设备验证。
 
-## tla.simd.vsts
+## `tla.simd.vsts`
 
 签名：`tla.simd.vsts(ptr, offsets_or_val, val=None, *, dist=None, mask=None)`
 
@@ -45,8 +45,8 @@ def example(x_ub):
 | `ptr` | 缓冲区或索引得到的地址 | tla.buffer / buffer_access | 地址空间：UB<br />数据类型：<br />B8：float8e4nv（E4M3FN） / float8e5（E5M2） / int8 / uint8<br />B16：int16 / uint16 / float16 / bfloat16<br />B32：int32 / uint32 / float32<br />B64：int64 / uint64 | 与待写入向量同 dtype；写入范围不得越界。 | 必填 |
 | `offsets_or_val` | 省略 val 时是待写入值，提供 val 时是显式偏移 | 整数序列 / tla.vector | 偏移按元素计<br />数据类型：<br />B8：float8e4nv（E4M3FN） / float8e5（E5M2） / int8 / uint8<br />B16：int16 / uint16 / float16 / bfloat16<br />B32：int32 / uint32 / float32<br />B64：int64 / uint64 | 偏移元数匹配地址秩。省略 val 时第二个参数是写值。 | 必填 |
 | `val` | 待写入向量 | tla.vector / None | 数据类型：<br />B8：float8e4nv（E4M3FN） / float8e5（E5M2） / int8 / uint8<br />B16：int16 / uint16 / float16 / bfloat16<br />B32：int32 / uint32 / float32<br />B64：int64 / uint64 | 使用显式 offsets 时必填；使用 buf[...] 时将写值作为第二个参数。 | None |
-| `dist` | 指令的分布模式 | 编译期 tla.simd.STORE_DIST 枚举或 None | None（STORE_DIST.NORM_B32） / STORE_DIST.NORM_B8 / STORE_DIST.NORM_B16 / STORE_DIST.NORM_B32 / STORE_DIST.NORM_B64 / STORE_DIST.ONEPT_B8 / STORE_DIST.ONEPT_B16 / STORE_DIST.ONEPT_B32 / STORE_DIST.ONEPT_B64 | 位宽后缀须与 val dtype 一致。None 固定为 NORM_B32，不按 dtype 推断。 | None |
-| `mask` | 控制各 lane 是否启用的谓词 | tla.vector / None | 数据类型：<br />B1：int1<br />元素个数：与待写入向量相同 | NORM：true 写入、false 保留目标内存；None 表示全写。ONEPT 仅使用 None。 | None |
+| `dist` | 指令的分布模式 | 编译期 tla.simd.STORE_DIST 枚举或 None | None（STORE_DIST.NORM_B32） / STORE_DIST.NORM_B8 / STORE_DIST.NORM_B16 / STORE_DIST.NORM_B32 / STORE_DIST.NORM_B64 / `STORE_DIST.ONEPT_B8` / `STORE_DIST.ONEPT_B16` / `STORE_DIST.ONEPT_B32` / `STORE_DIST.ONEPT_B64` | 位宽后缀须与 val dtype 一致。None 固定为 NORM_B32，不按 dtype 推断。 | None |
+| `mask` | 控制各 lane 是否启用的谓词 | tla.vector / None | 数据类型：<br />B1：int1<br />元素个数：与待写入向量相同 | NORM：true 写入、false 保留目标内存；None 表示全写。`ONEPT` 仅使用 None。 | None |
 
 | 分布 | 写入内容 | 地址要求 |
 | --- | --- | --- |
@@ -71,7 +71,7 @@ def example(x_ub, y_ub):
 
 本版本以表中的同名编译期字符串传递 `dist`，例如 `"NORM_B32"`。64 位满寄存器的写入范围仍需按目标设备验证。
 
-## tla.simd.vsstb
+## `tla.simd.vsstb`
 
 签名：`tla.simd.vsstb(src, dst, stride, mask=None, update=False)`
 
@@ -99,7 +99,7 @@ def example(x_ub, y_ub):
         tla.simd.vsstb(values, y_ub[0, 0], 16)
 ```
 
-## tla.simd.pset
+## `tla.simd.pset`
 
 签名：`tla.simd.pset(elem_width, dist=tla.simd.PAT.ALL)`
 
@@ -110,7 +110,7 @@ def example(x_ub, y_ub):
 | 参数名 | 参数含义 | 参数类型 | 合法参数范围 | 其他约束 | 默认值 |
 | --- | --- | --- | --- | --- | --- |
 | `elem_width` | 数据元素位宽 | 编译期 int | 8 / 16 / 32 / 64 | 输出 int1 谓词。elem_width 为 8、16、32、64 时，分别输出 256、128、64、32 个元素。 | 必填 |
-| `dist` | 谓词生成图样 | 编译期 tla.simd.PAT 枚举 | PAT.ALL / PAT.VL1 / PAT.VL2 / PAT.VL3 / PAT.VL4 / PAT.VL8 / PAT.VL16 / PAT.VL32 / PAT.VL64 / PAT.VL128 / PAT.M3 / PAT.M4 / PAT.H / PAT.Q / PAT.ALLF | 仅接受 PAT 枚举成员；图样须与谓词宽度匹配。 | PAT.ALL |
+| `dist` | 谓词生成图样 | 编译期 tla.simd.PAT 枚举 | PAT.ALL / PAT.VL1 / PAT.VL2 / PAT.VL3 / PAT.VL4 / PAT.VL8 / PAT.VL16 / PAT.VL32 / PAT.VL64 / PAT.VL128 / PAT.M3 / PAT.M4 / PAT.H / PAT.Q / `PAT.ALLF` | 仅接受 PAT 枚举成员；图样须与谓词宽度匹配。 | PAT.ALL |
 
 `PAT.ALL` 全部为 true；`PAT.ALLF` 全部为 false；`PAT.VL1`～`PAT.VL128` 中，数字表示置 true 的前缀长度，不得超过谓词长度。`PAT.H`、`PAT.Q` 分别将前一半、前四分之一置 true，其余为 false。
 

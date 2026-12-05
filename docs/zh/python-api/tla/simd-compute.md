@@ -2,7 +2,7 @@
 
 在 `tla.scope.simd()` 内调用这些接口。类型、lane 数和谓词行为以各接口的参数表为准。
 
-## tla.simd.vadd
+## `tla.simd.vadd`
 
 签名：`tla.simd.vadd(src0, src1, mask=None, mode=tla.simd.MODE.ZEROING)`
 
@@ -36,7 +36,7 @@ def example(a_ub, b_ub):
 
 表内的 64 位类型是规格范围，具体 dtype 与掩码、模式的组合仍需在目标设备验证。
 
-## tla.simd.vsub
+## `tla.simd.vsub`
 
 签名：`tla.simd.vsub(lhs, rhs, mask=None, mode=tla.simd.MODE.ZEROING)`
 
@@ -70,7 +70,7 @@ def example(a_ub, b_ub):
 
 表内的 64 位类型是规格范围，具体 dtype 与掩码、模式的组合仍需在目标设备验证。
 
-## tla.simd.vmul
+## `tla.simd.vmul`
 
 签名：`tla.simd.vmul(lhs, rhs, mask=None, mode=tla.simd.MODE.ZEROING)`
 
@@ -104,7 +104,7 @@ def example(a_ub, b_ub):
 
 表内的 64 位类型是规格范围，具体 dtype 与掩码、模式的组合仍需在目标设备验证。
 
-## tla.simd.vmula
+## `tla.simd.vmula`
 
 签名：`tla.simd.vmula(acc, src0, src1, mask=None, mode=tla.simd.MODE.ZEROING)`
 
@@ -136,7 +136,7 @@ def example(a_ub, b_ub, c_ub):
 
 本版本由 `acc` 提供非活跃位置的旧值。
 
-## tla.simd.vdiv
+## `tla.simd.vdiv`
 
 签名：`tla.simd.vdiv(src0, src1, mask=None, mode=tla.simd.MODE.ZEROING, precision=None)`
 
@@ -150,7 +150,7 @@ def example(a_ub, b_ub, c_ub):
 | `src1` | 第二个源操作数 | tla.vector | 数据类型：<br />B8：不支持<br />B16：int16 / uint16 / float16<br />B32：int32 / uint32 / float32<br />B64：int64 / uint64 | 两操作数必须同 dtype、同 lane 数，不一致直接报错，不做隐式转换或广播；每个向量最多包含：B16 128 个元素、B32 64 个元素、B64 64 个元素。 | 必填 |
 | `mask` | 控制各 lane 是否启用的谓词 | tla.vector / None | 数据类型：<br />B1：int1<br />元素个数：与 `src0` 相同 | None 生成全真 mask。 | None |
 | `mode` | 未写入位置的处理方式 | 编译期 tla.simd.MODE 枚举 | MODE.ZEROING / MODE.MERGING | ZEROING：未写入位置填 0；MERGING：保留目标向量对应位置的原值，目标须已初始化。 | MODE.ZEROING |
-| `precision` | 精度和 FTZ 方式 | 编译期 tla.simd.PRECISION 枚举或 None | None / PRECISION.FTZ_TRUE / PRECISION.EXACT / PRECISION.VDIV_0ULP_FTZ_TRUE | 仅接受上述枚举成员或 None。None 与 FTZ_TRUE 使用默认路径；EXACT / VDIV_0ULP_FTZ_TRUE 仅支持 float32。 | None |
+| `precision` | 精度和 FTZ 方式 | 编译期 tla.simd.PRECISION 枚举或 None | None / PRECISION.FTZ_TRUE / PRECISION.EXACT / `PRECISION.VDIV_0ULP_FTZ_TRUE` | 仅接受上述枚举成员或 None。None 与 FTZ_TRUE 使用默认路径；EXACT / `VDIV_0ULP_FTZ_TRUE` 仅支持 float32。 | None |
 
 **调用示例**
 
@@ -169,7 +169,7 @@ def example(a_ub, b_ub):
 
 本版本的 `MERGING` 使用零值合并，非活跃 lane 不保留旧目标值。
 
-## tla.simd.vmax
+## `tla.simd.vmax`
 
 签名：`tla.simd.vmax(src0, src1, mask=None, mode=tla.simd.MODE.ZEROING)`
 
@@ -201,7 +201,7 @@ def example(a_ub, b_ub):
 
 本版本的 `MERGING` 使用零值合并，非活跃 lane 不保留旧目标值。
 
-## tla.simd.vexp
+## `tla.simd.vexp`
 
 签名：`tla.simd.vexp(src, mask=None, mode=tla.simd.MODE.ZEROING, precision=None)`
 
@@ -232,7 +232,7 @@ def example(a_ub):
 
 本版本的 `MERGING` 使用零值合并，非活跃 lane 不保留旧目标值。
 
-## tla.simd.vdup
+## `tla.simd.vdup`
 
 签名：`tla.simd.vdup(scalar, dtype, mask=None, mode=tla.simd.MODE.ZEROING)`
 
@@ -262,7 +262,7 @@ def example():
 
 本版本的 `MERGING` 使用零值合并，非活跃 lane 不保留旧目标值。
 
-## tla.simd.vdupv
+## `tla.simd.vdupv`
 
 签名：`tla.simd.vdupv(src, mask=None, pos=tla.simd.POS.LOWEST, mode=tla.simd.MODE.ZEROING)`
 
@@ -293,7 +293,7 @@ def example(a_ub):
 
 本版本的 `MERGING` 使用零值合并，非活跃 lane 不保留旧目标值。
 
-## tla.simd.vcadd
+## `tla.simd.vcadd`
 
 签名：`tla.simd.vcadd(src, mask=None, mode=tla.simd.MODE.ZEROING)`
 
@@ -323,7 +323,7 @@ def example(x_ub):
         result = tla.simd.vcadd(src)
 ```
 
-## tla.simd.vcmax
+## `tla.simd.vcmax`
 
 签名：`tla.simd.vcmax(src, mask=None, mode=tla.simd.MODE.ZEROING)`
 
@@ -353,7 +353,7 @@ def example(a_ub):
 
 本版本的 `mode` 只接受 `MODE.ZEROING`。
 
-## tla.simd.vcmp
+## `tla.simd.vcmp`
 
 签名：`tla.simd.vcmp(src0, src1, mask=None, op=tla.simd.CMP.EQ)`
 
@@ -383,7 +383,7 @@ def example(a_ub, b_ub):
         result = tla.simd.vcmp(a, b)
 ```
 
-## tla.simd.vsel
+## `tla.simd.vsel`
 
 签名：`tla.simd.vsel(mask, true_val, false_val)`
 
@@ -410,7 +410,7 @@ def example(a_ub, b_ub):
         result = tla.simd.vsel(tla.simd.pset(32, dist=tla.simd.PAT.VL32), a, b)
 ```
 
-## tla.simd.vdintlv
+## `tla.simd.vdintlv`
 
 签名：`tla.simd.vdintlv(src1, src2)`
 
@@ -440,7 +440,7 @@ def example(a_ub, b_ub):
         even, odd = tla.simd.vdintlv(a, b)
 ```
 
-## tla.simd.vcvt
+## `tla.simd.vcvt`
 
 签名：`tla.simd.vcvt(src, target_dtype, mask=None, round=tla.simd.ROUND.R, sat=True, part=tla.simd.PART.EVEN, mode=tla.simd.MODE.ZEROING)`
 
@@ -453,7 +453,7 @@ def example(a_ub, b_ub):
 | `src` | 源数据 | tla.vector | 数据类型：<br />B8：int8 / uint8<br />B16：int16 / float16 / bfloat16<br />B32：int32 / float32<br />B64：不支持 | 使用满寄存器；源、目标类型须符合下表。 | 必填 |
 | `target_dtype` | 目标元素类型 | 编译期 tl.dtype | 数据类型：<br />B8：int8 / uint8<br />B16：int16 / float16 / bfloat16<br />B32：int32 / float32<br />B64：不支持 | 不接受字符串；不支持整数之间的转换。 | 必填 |
 | `mask` | 选择参与转换的源元素 | tla.vector / None | 数据类型：<br />B1：int1<br />元素个数：与 `src` 相同 | None 表示全部参与；类型或元素个数不符时报错。 | None |
-| `round` | 舍入方式 | 编译期 tla.simd.ROUND 枚举 | 按源、目标类型查阅 [round 支持表](#tla-vcvt-round) | 各模式含义见 [round 语义表](#tla-vcvt-round-modes)；ROUND.O 仅适用于本表的 float32 → float16。 | ROUND.R |
+| `round` | 舍入方式 | 编译期 tla.simd.ROUND 枚举 | 按源、目标类型查阅 {ref}`round 支持表 <tla-conversion-round>` | 各模式含义见 {ref}`round 语义表 <tla-conversion-round-modes>`；ROUND.O 仅适用于本表的 float32 → float16。 | ROUND.R |
 | `sat` | 是否启用饱和转换 | 编译期 bool | False / True | True 将超出范围的有限值限制在目标类型范围内；仅对下表标注 sat 的转换生效。 | True |
 | `part` | 选择偶数或奇数位置 | 编译期 tla.simd.PART 枚举 | PART.EVEN / PART.ODD | 仅对下表标注 part 的转换生效。 | PART.EVEN |
 | `mode` | 未写入位置的处理方式 | 编译期 tla.simd.MODE 枚举 | MODE.ZEROING / MODE.MERGING | ZEROING：未写入位置填 0；MERGING：保留目标向量对应位置的原值，目标须已初始化。 | MODE.ZEROING |
@@ -476,10 +476,10 @@ def example(a_ub, b_ub):
 | float32 | int16 | round、sat、part |
 | float32 | int32 | round、sat |
 
-(tla-vcvt-round)=
+(tla-conversion-round)=
 **round 支持表**
 
-下表依据 Ascend 950 ISA 第 13.1、13.2、13.4 节，覆盖上表的 16 个具体类型对。R / A / F / C / Z / O 分别表示对应的 `ROUND` 成员，含义见 [round 语义表](#tla-vcvt-round-modes)。✓ 表示该转换支持此舍入模式，✗ 表示不支持；— 表示指令不使用 `#rnd`，调用时保持默认 `ROUND.R`，不执行额外舍入。目标与版本差异见 [SIMD-023](https://github.com/patchliu/tla-spec/blob/842a14b79462253dc5eea0af8b55176c60787960/tracking/simd.md#simd-023)。
+下表依据 Ascend 950 ISA 第 13.1、13.2、13.4 节，覆盖上表的 16 个具体类型对。R / A / F / C / Z / O 分别表示对应的 `ROUND` 成员，含义见 {ref}`round 语义表 <tla-conversion-round-modes>`。✓ 表示该转换支持此舍入模式，✗ 表示不支持；— 表示指令不使用 `#rnd`，调用时保持默认 `ROUND.R`，不执行额外舍入。目标与版本差异见[SIMD-023](https://github.com/patchliu/tla-spec/blob/842a14b79462253dc5eea0af8b55176c60787960/tracking/simd.md#simd-023)。
 
 | 源类型 | 目标类型 | R | A | F | C | Z | O |
 | --- | --- | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -500,9 +500,9 @@ def example(a_ub, b_ub):
 | float32 | int16 | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ |
 | float32 | int32 | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ |
 
-例如 `float32 → int32`、`float16 → int16` 只支持 R / A / F / C / Z，传入 `ROUND.O` 属于不支持的组合；`float32 → float16` 支持 O。非法组合的前置诊断进度见 [SIMD-023](https://github.com/patchliu/tla-spec/blob/842a14b79462253dc5eea0af8b55176c60787960/tracking/simd.md#simd-023)。
+例如 `float32 → int32`、`float16 → int16` 只支持 R / A / F / C / Z，传入 `ROUND.O` 属于不支持的组合；`float32 → float16` 支持 O。非法组合的前置诊断进度见[SIMD-023](https://github.com/patchliu/tla-spec/blob/842a14b79462253dc5eea0af8b55176c60787960/tracking/simd.md#simd-023)。
 
-(tla-vcvt-round-modes)=
+(tla-conversion-round-modes)=
 **round 语义表**
 
 | TLA 枚举 | ISA `#rnd` | 舍入语义 |
@@ -512,11 +512,11 @@ def example(a_ub, b_ub):
 | ROUND.F | `#f` / `010` | 向负无穷方向舍入（floor）。 |
 | ROUND.C | `#c` / `011` | 向正无穷方向舍入（ceil）。 |
 | ROUND.Z | `#z` / `100` | 向零方向截断（truncation）。 |
-| ROUND.O | `#o` / `101` | Von Neumann round-to-odd：精确可表示的值保持；发生精度损失时，向零截断后将保留尾数的最低有效位置 1。 |
+| ROUND.O | `#o` / `101` | `Von Neumann round-to-odd`：精确可表示的值保持；发生精度损失时，向零截断后将保留尾数的最低有效位置 1。 |
 
 O 的“奇”指保留尾数的最低有效位为 1，不是“取最近值，中点取奇”。例如 `float32 → float16` 时，`1 + 2^-12` 在 O 模式下得到 `1 + 2^-10`，在 R 模式下得到 `1`；精确可表示的 `1` 在两种模式下都保持 `1`。舍入模式 `#rnd=#o` 与槽位选择 `#part=#o`（`PART.ODD`）是两个不同参数。
 
-uint8 ↔ float16 的元素位置仍待确认；FP8、64 位转换暂不列入支持范围，见 [SIMD-023](https://github.com/patchliu/tla-spec/blob/842a14b79462253dc5eea0af8b55176c60787960/tracking/simd.md#simd-023)。
+uint8 ↔ float16 的元素位置仍待确认；FP8、64 位转换暂不列入支持范围，见[SIMD-023](https://github.com/patchliu/tla-spec/blob/842a14b79462253dc5eea0af8b55176c60787960/tracking/simd.md#simd-023)。
 
 float16 → float32 时，EVEN / ODD 分别读取源的偶数 / 奇数位置；float32 → float16 时，分别写入结果的偶数 / 奇数位置。mask 对应源元素，未写入的结果位置按 mode 处理。
 
@@ -536,4 +536,4 @@ def example(a_ub):
 
 **当前实现**
 
-本版本的 `mode` 只接受 `MODE.ZEROING`。类型对和舍入组合按规格表选用，前端诊断和设备验证进度见 [SIMD-023](https://github.com/patchliu/tla-spec/blob/842a14b79462253dc5eea0af8b55176c60787960/tracking/simd.md#simd-023)。
+本版本的 `mode` 只接受 `MODE.ZEROING`。类型对和舍入组合按规格表选用，前端诊断和设备验证进度见[SIMD-023](https://github.com/patchliu/tla-spec/blob/842a14b79462253dc5eea0af8b55176c60787960/tracking/simd.md#simd-023)。

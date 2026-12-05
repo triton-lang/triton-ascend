@@ -31,6 +31,8 @@ namespace triton {
 
 std::unique_ptr<OperationPass<ModuleOp>> createUBUsageOptPass();
 std::unique_ptr<OperationPass<ModuleOp>> createMergeSameSourceAxisPass();
+std::unique_ptr<OperationPass<ModuleOp>> createUnifyAllocBlockPass();
+std::unique_ptr<OperationPass<ModuleOp>> createMoveLoadIntoUserPass();
 void registerMergeSameSourceAxisPass();
 std::unique_ptr<OperationPass<ModuleOp>> createMergeVectorIfBlockPass();
 std::unique_ptr<OperationPass<ModuleOp>> createMergeOuterVectorBlockPass();

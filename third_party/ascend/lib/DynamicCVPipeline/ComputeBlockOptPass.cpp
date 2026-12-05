@@ -45,11 +45,10 @@ void ComputeBlockOptPass::runOnOperation() {
 
   OpPassManager pm(module.getOperationName());
 
-  /**
-      First, perform UnifyAllocBlock to merge load semantic operations into a
-     unified block. Then, use UBUsageOpt to find the smallest UB dependency
-     location and divide the computation blocks.
-   */
+  const bool legacy = CVPipeline::usesLegacyLoadPipeline(module);
+  if (legacy) {
+    pm.addPass(createUnifyAllocBlockPass());
+  }
   pm.addPass(createExpLoadPatternPass());
   pm.addPass(createUBUsageOptPass());
   pm.addPass(createBroadcastUBOptPass());
@@ -58,6 +57,9 @@ void ComputeBlockOptPass::runOnOperation() {
   pm.addPass(createMergeSmallBlockPass());
   pm.addPass(createSinkI1ProducersIntoUsersPass());
   pm.addPass(createFixpipeOptPass());
+  if (legacy) {
+    pm.addPass(createMoveLoadIntoUserPass());
+  }
   pm.addPass(createUnifyStoreBlockPass());
   pm.addPass(createExpSubfPatternPass());
   pm.addPass(createMergeSmallBlockPass());
@@ -100,6 +102,7 @@ void registerComputeBlockOptPasses() {
   });
   registerPass(createUBUsageOptPass);
   registerPass(createMergeSameSourceAxisPass);
+  registerPass(createUnifyAllocBlockPass);
   registerPass(createMergeVectorIfBlockPass);
   registerPass(createFixpipeOptPass);
   registerPass(createUnifyStoreBlockPass);
@@ -107,6 +110,7 @@ void registerComputeBlockOptPasses() {
   registerPass(createExpLoadPatternPass);
   registerPass(createSinkI1ProducersIntoUsersPass);
   registerPass(createBroadcastUBOptPass);
+  registerPass(createMoveLoadIntoUserPass);
   registerPass(createPosMaskPatternPass);
   registerPass(createMergeSmallBlockPass);
   registerPass(createSplitIfByBlockIdPass);

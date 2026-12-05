@@ -361,6 +361,17 @@
           ],
           "structural_constants": [],
           "evidence": "data_provider/strided_ldst/pre-explore/results/final/errors_masked_store.csv, stride==2 branch; 100 points, MAPE 7.08%. Same shape as simd_store_masked_stride_gt2 with its own numbers: stride 2 lowers through DeinterleaveStatusOptimization (block move plus extract_slice), so the fixed and read-modify-write terms are visibly cheaper. Masked-only."
+        },
+        "simd_store_interleaved_pair": {
+          "intercept_system_cycles": 82.0,
+          "coefficient_system_cycles": [
+            0.00725,
+            0.00425
+          ],
+          "structural_constants": [
+            8192.0
+          ],
+          "evidence": "Ascend950PR_9579 56-core rotate-loop Event slope sweep (K=200/1000, 15 shapes across bf16/fp16/fp32, pairBytes=128..16384 B, unmasked and outer-dim masked); MAPE 3.4%. Models exact complementary even/odd stride-2 store pairs rewritten by TritonToLinalgPass::InterleaveStatusOptimization (or InterleaveStatusWithMaskOptimization) into in-UB VINTERLEAVE plus a single contiguous stride-1 store of pairBytes=2*n*eb bytes; each half owns 0.5 of the pair cost."
         }
       },
       "strided_wide_completion": {

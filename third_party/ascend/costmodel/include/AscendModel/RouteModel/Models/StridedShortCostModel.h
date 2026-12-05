@@ -13,6 +13,8 @@
 #include "AscendModel/RouteModel/StageRouteCostModel.h"
 
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 
 #include <array>
@@ -22,7 +24,14 @@
 #include <string>
 #include <utility>
 
+namespace mlir {
+class Operation;
+} // namespace mlir
+
 namespace mlir::ascend {
+
+struct LogicalStage;
+struct StagePartition;
 
 /// Fitted numbers of one slot.  The shape lives in StridedShortCostModel.cpp.
 struct StridedShortCompletionFit {
@@ -44,6 +53,9 @@ enum class StridedShortFormula {
   SimdStoreR2,
   SimdStoreMaskedStrideGT2, // masked: destination read-back, own shape
   SimdStoreMaskedStride2,   // masked at stride 2: block move + extract_slice
+  SimdStoreInterleavedPair, // exact even+odd stride-2 pair rewritten by
+                            // InterleaveStatusOptimization to UB interleave +
+                            // contiguous stride-1 store
   SimtLoadR1,
   SimtLoadR2,
   SimtStoreR1,
@@ -87,6 +99,22 @@ selectStridedShortFormula(const StageMemoryAccess &access,
 std::optional<double> evaluateStridedShortCompletionFormula(
     StridedShortFormula formula, const StridedShortCompletionFit &fit,
     const StridedAddressStats &stats, int64_t warps);
+
+/// Set of tt.store operations matched as SIMD interleaved stride-2 store pairs.
+using SimdInterleavedStorePairOps = llvm::DenseSet<mlir::Operation *>;
+
+/// Detect tt.store pairs satisfying TritonToLinalgPass::
+/// InterleaveStatusOptimization (and InterleaveStatusWithMaskOptimization)
+/// exact trigger preconditions across the function owning `partition`.
+SimdInterleavedStorePairOps
+collectSimdInterleavedStorePairOps(const StagePartition &partition);
+
+/// Collect one boolean flag per store access in `stage` indicating whether it
+/// belongs to `matchedOps`. Returns empty when no store in `stage` matches or
+/// when store counts do not align 1-to-1 with `work.memoryAccesses`.
+llvm::SmallVector<bool, 8> collectStageInterleavedStoreFlags(
+    const LogicalStage &stage, const StageWorkload &work,
+    const SimdInterleavedStorePairOps *matchedOps);
 
 } // namespace mlir::ascend
 

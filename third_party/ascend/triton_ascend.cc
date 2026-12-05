@@ -176,6 +176,8 @@ void init_triton_ascend_passes_ttir(py::module &&m) {
         report["cv_mode"] = result->cvMode;
         report["cv_lowering"] = result->cvLowering;
         report["vv_lowering"] = result->vvLowering;
+        if (result->status == "REWRITTEN" && result->hasInterleavedFieldStores)
+          report["interleaved_field_stores"] = true;
         report["structured_masks"] = result->structuredMasks;
         report["tail_policy"] = cv ? "full_groups_only" : "masked";
         return report;

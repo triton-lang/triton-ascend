@@ -48,6 +48,7 @@ struct BatchRewriteReport : BatchAnalysisReport {
   std::string cvMode = "disabled";
   std::string cvLowering = "disabled";
   std::string vvLowering = "disabled";
+  bool hasInterleavedFieldStores = false;
   unsigned structuredMasks = 0;
   int selectedAxis = -1;
   int64_t laneWidth = 1;

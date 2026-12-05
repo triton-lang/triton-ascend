@@ -184,6 +184,9 @@ def _select_ttir(backend, frozen, options, env_vars, contract, scalar_arguments,
         config = dict(contract=contract, scalar_arguments=scalar_arguments, factor=factor, axis=selected_axis, cv=cv,
                       arch=arch, cores=cores, merge_kind=merge_kind,
                       preserve_grid=report.get("vv_lowering") == "sequential_iterations_v1")
+        if arch == "Ascend950PR_9579" and report.get("interleaved_field_stores"):
+            config["interleaved_field_stores"] = True
+            plan["field_store_policy"] = True
         row = json.loads(ascend.score_block_ttir(module, json.dumps(config, allow_nan=False)))
         row.update(cv=cv, merge_kind=merge_kind, requested_axis=requested_axis)
         rows.append(row)
@@ -326,6 +329,9 @@ def _compile_selected(backend, frozen, common, baseline_options, compile_variant
                                        compile_rejections=declines)
     if any(row.get("cv") for row in selection["candidates"].values()):
         result.block_auto_cache_grid = tuple(contract["grid"])
+    elif plan.get("field_store_policy"):
+        # A different row width can change the TTIR score even at the same grid.
+        result.block_auto_cache_contract = json.dumps(contract, sort_keys=True, separators=(",", ":"), allow_nan=False)
     if "block_auto_data_arguments" in vars(frozen):
         result.block_auto_data_arguments = frozen.block_auto_data_arguments
     return result

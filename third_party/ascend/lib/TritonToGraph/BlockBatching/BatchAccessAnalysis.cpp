@@ -66,10 +66,22 @@ jointScalarStoreEffects(triton::FuncOp function,
     unsigned first = members.front().second;
     const auto &leader = accesses[first];
     bool contiguous = true;
+    // The measured writeback uses three ordinary f32 GM stores in field order.
+    bool plainRun = members.size() == 3 && !leader.normalizedPointer;
     for (auto [column, member] : llvm::enumerate(members)) {
       const auto &fact = accesses[member.second];
       contiguous &= member.first == static_cast<int64_t>(column) &&
                     fact.root == leader.root && fact.bytes == leader.bytes;
+      if (plainRun) {
+        auto store = cast<triton::StoreOp>(sources[member.second]);
+        auto ptr = dyn_cast<triton::PointerType>(store.getPtr().getType());
+        plainRun = member.second == first + column && ptr &&
+                   ptr.getAddressSpace() == 1 &&
+                   store.getValue().getType().isF32() &&
+                   store.getCache() == triton::CacheModifier::NONE &&
+                   store.getEvict() == triton::EvictionPolicy::NORMAL &&
+                   store->getDiscardableAttrs().empty();
+      }
     }
     if (!contiguous)
       continue;
@@ -78,6 +90,7 @@ jointScalarStoreEffects(triton::FuncOp function,
     auto &joint = effects[first];
     int64_t count = members.size();
     joint.jointWidth = count;
+    joint.consecutiveF32Stores = plainRun;
     joint.offset =
         add(leader.byteOffset,
             scale(K::leaf(K::Coordinate, 0, 32, count), leader.bytes));

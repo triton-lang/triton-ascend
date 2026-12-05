@@ -190,6 +190,7 @@ def _prepare_launch(fn, args, kwargs, grid, warmup, device, backend, binding=Non
         return baseline()
     if binding is not None:
         binding["baseline_key"] = baseline_key
+        binding["auto_cache_contract"] = getattr(kernel, "block_auto_cache_contract", None)
         if not warmup and getattr(kernel, "_block_auto_static_decline", False):
             # A TTIR refusal needs no new tensor-layout or JSON contract.
             # Keep the bundle itself for launch hooks and public diagnostics.
@@ -396,7 +397,11 @@ class _BatchLaunchHandler:
                 memory_key = baseline_key + ":block_auto"
                 grid_key = ("block_auto_cache_grid", memory_key)
                 selected_grid = cache.get(grid_key)
-                if selected_grid is not None and selected_grid != kwargs["block_batching_grid"]:
+                first_contract = binding["auto_cache_contract"]
+                if first_contract is not None and first_contract != kwargs["block_auto_contract"]:
+                    # The ordinary JIT option key already includes the full Auto contract.
+                    memory_key = None
+                elif selected_grid is not None and selected_grid != kwargs["block_batching_grid"]:
                     # CV factor selection depends on occupancy. Keep a decision
                     # per grid, while VV retains ordinary specialization reuse.
                     memory_key = f"{memory_key}:block_auto_cache_grid={kwargs['block_batching_grid']}"

@@ -255,7 +255,7 @@ O rankTtir(const O &request) {
   const A &candidates = array(request, "candidates");
   O records;
   std::vector<const O *> ready;
-  bool baselineReady = false;
+  const O *baseline = nullptr;
   bool batchTileLimited = false;
   for (const V &value : candidates) {
     const O &candidate = object(value);
@@ -264,7 +264,8 @@ O rankTtir(const O &request) {
     if (str(candidate, "status") != "TTIR_COST_ESTIMATED")
       continue;
     int64_t factor = integer(candidate, "factor");
-    baselineReady |= factor == 1;
+    if (factor == 1)
+      baseline = &candidate;
     // Temporarily keep large independent matmuls out of automatic BH merging.
     // Apply this before ranking, short-batch overrides and recovery ordering.
     if (flag(candidate, "cv") && factor > 1 &&
@@ -294,10 +295,10 @@ O rankTtir(const O &request) {
            std::make_tuple(number(*b, "score"), integer(*b, "factor"),
                            integer(*b, "axis"));
   });
-  const O *selected = baselineReady && !ready.empty() ? ready.front() : nullptr;
+  const O *selected = baseline && !ready.empty() ? ready.front() : nullptr;
   O result{{"model", "ttir-relative-v3"},
            {"device_timing_used", false},
-           {"model_complete", baselineReady},
+           {"model_complete", baseline != nullptr},
            {"factor", 1},
            {"selected_axis", -1},
            {"selected_key", "unmerged"},
@@ -321,6 +322,14 @@ O rankTtir(const O &request) {
           reason = "EMPIRICAL_SINGLE_TILE_SHORT_BATCH_X2";
           break;
         }
+    // Keep the original winner unless its field stores need the ideal
+    // partial-wave bandwidth estimate to beat the ordinary executable.
+    if (auto fullWave = selected->getNumber("field_store_full_wave_score")) {
+      if (*fullWave >= number(*baseline, "score")) {
+        selected = baseline;
+        reason = "VV_FIELD_STORE_PARTIAL_WAVE";
+      }
+    }
     update(result, O{{"factor", get(*selected, "factor")},
                      {"selected_axis", get(*selected, "axis")},
                      {"selected_key", key(*selected)},
@@ -328,7 +337,7 @@ O rankTtir(const O &request) {
   }
   result["candidates"] = std::move(records);
   A order;
-  if (baselineReady)
+  if (baseline)
     for (const O *row : ready)
       order.push_back(key(*row));
   if (selected) {
@@ -884,6 +893,9 @@ std::string scoreBlockTtir(ModuleOp module, llvm::StringRef request) {
     double score =
         std::max(waves * perBlock, blocks * (work.readBytes + work.writeBytes) /
                                        profile.globalBandwidth);
+    double pressureScale = 1 + std::pow(std::max(0.0, pressure - 0.5), 2);
+    if (flag(input, "interleaved_field_stores") && blocks % cores != 0)
+      output["field_store_full_wave_score"] = score * pressureScale;
     if (!cv) {
       // The VV per-core bandwidth is a share of the chip bandwidth, not a
       // private DMA limit. Charge traffic from actual blocks to this resource:
@@ -895,7 +907,7 @@ std::string scoreBlockTtir(ModuleOp module, llvm::StringRef request) {
       score = blocks * (work.readBytes + work.writeBytes) / bandwidth +
               waves * (32 * (work.loads + work.stores) + compute + work.scalar);
     }
-    score *= 1 + std::pow(std::max(0.0, pressure - 0.5), 2);
+    score *= pressureScale;
     update(output, O{{"status", "TTIR_COST_ESTIMATED"},
                      {"score", score},
                      {"blocks", blocks},

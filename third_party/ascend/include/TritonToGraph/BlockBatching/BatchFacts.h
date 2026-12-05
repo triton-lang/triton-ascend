@@ -26,6 +26,7 @@ public:
   struct EffectSlot {
     BatchExprRef offset, mask;
     int64_t jointWidth = 0;
+    bool consecutiveF32Stores = false;
   };
   static std::optional<BatchFacts>
   createChecked(llvm::SmallVector<Access, 0> accesses,

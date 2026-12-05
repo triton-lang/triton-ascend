@@ -1,7 +1,5 @@
 # Triton msDebug User Guide
 
-## Introduction
-
 msDebug debugs device programs running on Ascend NPUs. It supports source breakpoints, stepping, variable and memory inspection, register reads, core switching, execution-state queries, and analysis of core dumps from failed operators.
 
 Use msDebug to investigate:
@@ -128,7 +126,7 @@ Format names may differ between versions. Check the installed version before use
 
 ### Preparing a Triton Debugging Example
 
-The following vector addition illustrates the workflow. Save it as `triton_msdebug_demo.py`:
+Each program adds up to `BLOCK_SIZE` elements of two vectors. The mask protects the four-element input in the example. Save the example as `triton_msdebug_demo.py`:
 
 ```python
 import torch
@@ -148,12 +146,12 @@ def add_kernel(
     block_start = pid * BLOCK_SIZE
     offsets = block_start + tl.arange(0, BLOCK_SIZE)
 
-    x = tl.load(x_ptr + offsets)
-    y = tl.load(y_ptr + offsets)
+    x = tl.load(x_ptr + offsets, mask=offsets < n_elements, other=0.0)
+    y = tl.load(y_ptr + offsets, mask=offsets < n_elements, other=0.0)
 
     output = x + y
 
-    tl.store(output_ptr + offsets, output)
+    tl.store(output_ptr + offsets, output, mask=offsets < n_elements)
 
 
 def vector_add(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
@@ -206,7 +204,7 @@ Typical output:
 msdebug 26.0.0
 (msdebug) target create "python"
 Current executable set to '/usr/local/python3.11.13/bin/python' (x86_64).
-(msdebug) settings set -- target.run-args  "multibuffer.py"
+(msdebug) settings set -- target.run-args "triton_msdebug_demo.py"
 Cannot read termcap database;
 using dumb terminal settings.
 (msdebug)
@@ -312,7 +310,7 @@ A Triton source variable may reside in registers, UB, or GM, or exist only as a 
 ```text
 (msdebug) p x
 (msdebug) p y
-(msdebug) p z
+(msdebug) p output
 ```
 
 When variable information is available, msDebug displays the value, address, or storage location. If it shows `<unavailable>`, check whether the current PC is within the variable's valid range.
@@ -327,14 +325,14 @@ Compiled Triton variable names may differ from Python source names, and some var
 
 #### Reading UB Using a Triton Variable
 
-On versions that support variable-name resolution, use:
+If a variable name resolves to a valid UB offset at the current breakpoint, you can use it to read memory:
 
 ```text
 (msdebug) x -m UB -f float32 x
-(msdebug) x -m UB -f float32 z -s 32
+(msdebug) x -m UB -f float32 output -s 32
 ```
 
-If `x` represents 128 `float32` elements, `-s 32` prints 32 bytes per row, or eight `float32` values. You may see four or more rows; the total amount depends on the variable debug information and command arguments.
+The second command reads 32 bytes per row, or eight `float32` values. With `-c` omitted, it reads four rows by default, for a total of 128 bytes.
 
 #### Reading a Known UB Address
 
@@ -374,17 +372,17 @@ For a single forced read, use `--force` as described by the installed version's 
 
 Verify the address, element type, and read range before increasing the limit.
 
-#### Addresses and PC Lifetimes of `x`, `y`, and `z`
+#### Addresses and PC Lifetimes of `x`, `y`, and `output`
 
 The following is a typical, but not guaranteed, lifetime:
 
-| Stop Position | `x` | `y` | `z` |
+| Stop Position | `x` | `y` | `output` |
 |---|---|---|---|
 | Before `tl.load(x)` | Not yet produced | Not yet produced | Not yet produced |
 | After `tl.load(x)` | May be in registers or UB | Not yet produced | Not yet produced |
 | After `tl.load(y)` | May be available | May be available | Not yet produced |
-| After `z = x + y` | May still be available, or storage may be reused | May still be available, or storage may be reused | May be in registers or UB |
-| After `tl.store(z)` | May be unavailable | May be unavailable | May be unavailable, or only the GM output may remain |
+| After `output = x + y` | May still be available, or storage may be reused | May still be available, or storage may be reused | May be in registers or UB |
+| After `tl.store` | May be unavailable | May be unavailable | May be unavailable, or only the GM output may remain |
 
 At successive stops, try:
 
@@ -392,7 +390,7 @@ At successive stops, try:
 (msdebug) n
 (msdebug) p x
 (msdebug) p y
-(msdebug) p z
+(msdebug) p output
 (msdebug) register read -a
 ```
 
@@ -561,7 +559,7 @@ Triton `program_id` values/blocks are scheduled onto device cores. Query the map
 (msdebug) ascend info blocks -d
 ```
 
-Before reading per-core data, run:
+Switch to the target AIV and print `x`. Run the last command if `x` resolves to a valid UB offset on that core at the current breakpoint:
 
 ```text
 (msdebug) ascend aiv <core-id>

@@ -1,5 +1,7 @@
 # Triton Ascend性能分析方法
 
+本页介绍如何在真实昇腾 NPU 上采集算子耗时与流水利用率，再用仿真流水图和源码关联定位瓶颈。
+
 ## 获取性能数据
 
 在进行性能优化之前，需要获取准确的性能数据，了解性能现状，并根据性能现状分析下一步的优化方向。MindStudio提供了多种针对Triton算子的性能测试方法，包括上板Profiling、单算子性能仿真流水图等手段。
@@ -28,7 +30,7 @@ msprof op --kernel-name=_layer_norm_fwd_fused python3 03-layer-norm.py
 
 - 注：以下所有采集项的结果数据含义可参考《CANN性能调优工具用户指南》中的[op_summary（算子详细信息）](https://www.hiascend.com/document/detail/zh/canncommercial/83RC1/devaids/Profiling/atlasprofiling_16_0067.html)章节。
 **图1** PipeUtilization.csv（计算单元和搬运单元耗时占比）文件示例
-![alt text](../figures/time_consumed.png)
+![各算子的流水耗时与利用率统计表](../figures/time_consumed.png)
 
 <a id="operator-simulation-pipeline"></a>
 
@@ -38,9 +40,9 @@ msprof op --kernel-name=_layer_norm_fwd_fused python3 03-layer-norm.py
 生成算子仿真流水图的命令与算子上板性能数据采集的命令类似。同样以上述`03-layer-norm.py`为例，`--soc-version`用于指定当前机器的硬件版本，可在终端中输入`npu-smi info`查看：
 
 ```bash
-# source simulator路径
+# Add the simulator library directory to the search path.
 export LD_LIBRARY_PATH=$CANN_INSTALL_PATH/Ascend/ascend_toolkit/latest/tools/simulator/{soc-version}/lib:$LD_LIBRARY_PATH
-# 执行算子仿真流水图采集
+# Collect a simulated instruction pipeline trace for the kernel.
 msprof op simulator --kernel-name=_layer_norm_fwd_fused --soc-version={soc-version} python3 03-layer-norm.py
 ```
 
@@ -91,19 +93,19 @@ trace.json支持以下两种可视化呈现方式：
 - Chrome浏览器
   在Chrome浏览器中输入 `chrome://tracing` 地址，并将通过msprof op simulator生成的指令流水图文件（trace.json）拖到空白处打开，键盘上输入快捷键（W：放大；S：缩小；A：左移；D：右移）可进行查看。
   **图2** Chrome浏览器时间线界面
-![alt text](../figures/trace_json_with_chrome.png)
+![Chrome tracing 中并列显示的 SCALAR、VECTOR 和 MTE 指令时间线](../figures/trace_json_with_chrome.png)
 
 - [MindStudio Insight](https://www.hiascend.com/document/detail/zh/mindstudio/82RC1/GUI_baseddevelopmenttool/msascendinsightug/Insight_userguide_0005.html)可视化呈现
 MindStudio Insight工具以时序图方式为用户提供指令在昇腾AI处理器上的运行情况，用户可通过分析时序图中的指令详情、指令执行时间、指令关联代码的调用栈及指令/流水间同步连线等信息，识别微观指令的时序优化点。
   **图3** MindStudio Insight时间线界面
-  ![alt text](../figures/trace_json_with_insight.png)
+  ![MindStudio Insight 中各流水指令在同一时间轴上的执行区间](../figures/trace_json_with_insight.png)
 
 visualize_data.bin支持在MindStudio Insight可视化呈现：
 
 - 除了与trace.json一样可以采集到性能数据之外，visualize_data.bin还提供了与源代码（如：03-layer-norm.py）对应的指令关联看板。
   **图4** MindStudio Insight-visualize_data.bin指令关联\
   - 注：以下采集项的结果数据含义可参考《MindStudio Insight工具》的[算子调优](https://www.hiascend.com/document/detail/zh/mindstudio/82RC1/GUI_baseddevelopmenttool/msascendinsightug/Insight_userguide_0068.html)章节。
-  ![alt text](../figures/visualize_data_with_insight.png)
+  ![MindStudio Insight 的源码与关联指令视图](../figures/visualize_data_with_insight.png)
 
 #### 仿真流水图采集Triton算子Debug版本
 
@@ -138,7 +140,7 @@ export TRITON_DISABLE_LINE_INFO=0
 > - 多条搬运指令同时存在时，会存在共享带宽的情况，并不能每条都以接近理论带宽的速率搬运数据。比如，当MTE2/MTE3同时进行GM读写时，搬运流水线的耗时应该是（MTE2搬运量 + MTE3搬运量）/ GM带宽。
 > - 搬运不同大小的数据块时，对带宽的利用率（有效带宽/理论带宽）不一样。针对每次搬运数据量较小的情况，实测性能达不到理论带宽。
 >
-- 计算相关流水（Cube/Vector/Scalar等）的理论耗时 = 计算数据量（单位：Element）/ 理论算力。例如：某款AI处理器对float数据类型的Vector理论峰值算力为11.06 TOPS，想要进行一次32k float类型的Element单指令计算，计算的理论耗时是32k / 11.06TOPS = 3ns（按照1k = 1000来计算）。
+- 计算相关流水（Cube/Vector/Scalar等）的理论耗时 = 计算数据量（单位：Element）/ 理论算力。例如：某款AI处理器对float数据类型的Vector理论峰值算力为11.06 TOPS，想要进行一次32k float类型的Element单指令计算，计算的理论耗时是32k / 11.06 TOPS ≈ 2.9 ns（按照1k = 1000来计算）。
 
 <a id="locating-bottlenecks"></a>
 
@@ -148,23 +150,23 @@ export TRITON_DISABLE_LINE_INFO=0
 
 - 方法一：通过上板Profiling分析流水情况 \
 查看上板Profiling解析后的op_summary_\*.csv文件分析流水情况。注：“\*”表示时间戳。
-![analyse_data_op_summary](../figures/performance_analysis_analyse_data_op_summary.png)
+![_layer_norm_fwd_fused 各场景的算子耗时和流水利用率](../figures/performance_analysis_analyse_data_op_summary.png)
 
     每条流水线的利用率理想情况下应为100%，没有达到100%的流水就可能有提升空间。上图示例中为某款AI处理器上获取的数据，可以看到Vector算子_layer_norm_fwd_fused的第一个场景中，Vector流水的利用率aiv_vec_ratio小于10%，判断未充分发挥算力；Scalar流水的利用率aiv_scalar_ratio已经在60%左右，判断Scalar是最长的流水。
 
     当Scalar是最长的流水时：需要分析算子源码中是否对标量值进行复杂的运算，昇腾的SIMD微架构更适合多数据并行计算；另一种可能性是，由于一部分指令在硬件上不支持特定的数据类型，Triton栈将向量计算退化为标量计算。需要结合流水和标量优化手段进行优化，可参考方法三、查看仿真流水图，以及方法四、查看代码热点的情况进一步分析。
 
-    对于更一般的情况，例如MTE2搬运的实际场景：三个输入矩阵的shape分别为(128,128)、(128,1)、(128,1)，数据类型为float16。当前算法为Two-pass方法，因此有三次X的搬入，以及W、B的各一次搬入，由此可以计算出总共需要搬运的数据量，继而通过[理论参数](#theoretical-parameters)中介绍的搬运流水理论耗时计算方法计算出理论值为 `sizeof(float16) * (128 * 128 * 3 + 128 + 128) / 1.8 TB/s ≈ 55ns`（按照1 TB = $10^{12}$ Byte来计算），与实际性能数据aiv_mte2_time存在比较大的差距。经分析，输入数据的总大小小于UB空间的大小（A2型号为192KB）。因此MTE2时间过长可能是Tiling计算得到的基本块太小，导致发射冗余的搬运指令。需要结合流水优化和Tiling优化手段进行优化。可参考方法三，查看仿真流水图，进一步分析各条流水的情况。
+    对于更一般的情况，例如MTE2搬运的实际场景：三个输入矩阵的shape分别为(128,128)、(128,1)、(128,1)，数据类型为float16。当前算法为Two-pass方法，因此有三次X的搬入，以及W、B的各一次搬入，由此可以计算出总共需要搬运的数据量，继而通过[理论参数](#theoretical-parameters)中介绍的搬运流水理论耗时计算方法计算出理论值为 `sizeof(float16) * (128 * 128 * 3 + 128 + 128) / 1.8 TB/s ≈ 55ns`（按照1 TB = $10^{12}$ Byte来计算），与实际性能数据aiv_mte2_time存在比较大的差距。经分析，输入数据的总大小小于UB空间的大小（A2型号为192KB）。因此MTE2时间过长可能是分块（Tiling）得到的基本块太小，导致发射冗余的搬运指令。需要结合流水优化和Tiling优化手段进行优化。可参考方法三，查看仿真流水图，进一步分析各条流水的情况。
 
 - 方法二：通过上板Profiling分析Tiling情况 \
 先前示例中使用的AI处理器，可以通过硬件平台查看到有48个Vector核，_layer_norm_fwd_fused算子是一个纯Vector算子，但是有些场景下发了过多的Block（Block Dim > 48），造成Host调度开销过大。那么下一步的主要优化方向为Tiling优化。
 
 - 方法三：通过仿真流水图分析流水情况 \
-![analyse_data_waveform](../figures/performance_analysis_analyse_data_waveform.png) \
+![Vector 核的 MTE2 与 VECTOR 流水上反复出现空白区间](../figures/performance_analysis_analyse_data_waveform.png) \
     上图示例中为某款AI处理器仿真器上获取的数据，可以看到Vector核的SCALAR以及FLOWCTRL的指令饱和，可以结合算子逻辑分析，是否存在过多标量计算以及不支持的向量化操作。下一步的主要优化方向为标量计算优化。另一方面，可以看到Vector核的相关流水（veccore0的MTE2、VECTOR等）有规律性的断流现象，即大量无操作的空白段。可以结合算子逻辑分析，是否存在基本块切分过小等因素导致断流。主要优化方向为流水优化，其次结合Tiling优化和内存优化等手段进一步提升Vector流水利用率。
 
 - 方法四：通过代码热点分析情况 \
-![analyse_data_code_mapping](../figures/performance_analysis_analyse_data_code_mapping.png) \
+![左侧 load 源码关联到右侧按运行周期排序的汇编指令](../figures/performance_analysis_analyse_data_code_mapping.png) \
     上图示例中为某款AI处理器仿真器上获取的数据，可以看到左侧load接口对应到右侧的一组汇编指令中（已筛选仅显示代码行相关指令，并按运行周期数降序排序），标量指令占比高，不符合load作为访存接口应该是MTE占比高的情况。因此主要优化方向为标量计算。
 
 ### 示例：i64/i32的compare在NPU上无法启用Vector导致向量计算转为标量计算
@@ -215,7 +217,7 @@ def npu_vector_cmp_kernel(
     mean = tl.sum(x, axis=0) / N
     tl.store(Mean + row, mean)
 
--   xbar = tl.where(cols < N, x - mean, 0.0) # N为列数
+-   xbar = tl.where(cols < N, x - mean, 0.0) # N is the number of columns.
 
 +   # change cols(i64) into cols_cmp(f32) to enable vector processing
 +   cols_cmp = cols.to(tl.float32)

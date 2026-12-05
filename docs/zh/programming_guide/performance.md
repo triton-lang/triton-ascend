@@ -1,8 +1,10 @@
 # Triton算子性能调优指南
 
+本指南面向将 Triton 算子迁移到昇腾 NPU 或分析其性能的开发者。先通过性能数据定位瓶颈，再按分核、分块、流水或内存访问选择优化方法，并检查编译器实际采用的变换。
+
 ## 第一篇：基础篇 — 理解硬件差异，建立心智模型
 
-### 第1章GPU与NPU微架构差异：Triton算子开发迁移视角
+### 第1章 GPU与NPU微架构差异：Triton算子开发迁移视角
 
 - 1.1执行模型与Grid映射：Warp调度 → 物理核绑定
   - GPU：SIMT执行模型，32线程/Warp 锁步执行
@@ -16,8 +18,8 @@
     - 开发者需主动查询核心数并将Grid对齐：`grid = (num_cores,)` + 核内for循环
   - **对Triton代码的影响**：
     - 迁移第一步：SIMD kernel删除 `num_warps`；`num_stages` 若要保留，只应使用 `1`/`2`，或改用语义更直接的 `multibuffer` 参数
-    - Grid设计从"逻辑分块"变为"物理核持久化"（Persistent Kernel模式）
-    - 纯Vector算子用 `num_vectorcore`（910\_95 为aicore的2倍），CV融合算子用 `num_aicore`
+    - Grid设计从"逻辑分块"变为"物理核持久化"（Persistent Kernel，即用有限的 program 循环处理多个任务块）
+    - 纯Vector算子用 `num_vectorcore`（910\_95 为 AI Core 数的 2 倍），CV融合算子用 `num_aicore`
 - 1.2片上存储管理：Shared Memory手动管理 → UB编译器管理
   - GPU：Shared Memory（48-164 KB/SM）由程序员手动控制
     - 通过 `num_stages` 隐式控制Shared Memory多缓冲深度
@@ -55,7 +57,7 @@
   - 指标来源：采集阶段的 op\_summary / PipeUtilization.csv（见2.1）
   - `aiv_vec_ratio`（Vector利用率，理想 > 80%）
   - `aiv_mte2_ratio`（搬入占比，理想 < 50%）
-  - `aiv_scalar_ratio`（标量利用率，警惕 > 30% 的标量退化）
+  - `aiv_scalar_ratio`（标量利用率；占比偏高时检查原本可并行的运算是否被逐元素串行执行）
   - `aic_cube_ratio`（Cube利用率，理想 > 80%）
 - 2.3结果可视化与流水图解读（怎么直观呈现）
   - TensorBoard可视化与结果解读（当前仓库无直接覆盖，参考PyTorch profiler官方文档）
@@ -71,13 +73,25 @@
 
 ## 第三篇：调优篇 — 系统化性能优化方法论
 
-### 第3章Grid映射与分核策略：让所有核心都饱和
+### 第3章 Grid映射与分核策略：让所有核心都饱和
 
 > **核心理念**：NPU的Grid与物理核强绑定，分核策略直接决定硬件利用率。优化的第一步不是改算法，而是确保每个核心都有足够的工作量。
 >
-> **（1）Grid与物理核的强绑定关系。** GPU的Grid与物理SM解耦——开发者只需按逻辑任务量设置Grid（如 `cdiv(N, BLOCK_SIZE)`），硬件自动排队调度，可以启动远超SM数量的Block（如A100有108个SM，但Grid可以是数万个Block），硬件的Block Scheduler负责将Block分配到空闲SM。NPU则完全不同：一个Program绑定一个AI Core，Grid与物理核**强绑定**。当Grid超出物理核数时，硬件分批调度（如 910\_95 有 \~40 个AICore，Grid=120时分3批执行），每批切换有额外的设备侧初始化开销（寄存器清零、流水线冲刷），核启动开销急剧增加。因此NPU上的最佳实践是Grid = 物理核数，让每个核通过核内循环持久化处理多个任务块。
+> **（1）Grid与物理核的强绑定关系。** GPU的Grid与物理SM解耦——开发者只需按逻辑任务量设置Grid（如 `cdiv(N, BLOCK_SIZE)`），硬件自动排队调度，可以启动远超SM数量的Block（如A100有108个SM，但Grid可以是数万个Block），硬件的Block Scheduler负责将Block分配到空闲SM。NPU则完全不同：一个Program绑定一个AI Core，Grid与物理核**强绑定**。当Grid超出物理核数时，硬件分批调度（如 910\_95 有 \~40 个 AI Core，Grid=120时分3批执行），每批切换有额外的设备侧初始化开销（寄存器清零、流水线冲刷），核启动开销急剧增加。因此NPU上的最佳实践是Grid = 物理核数，让每个核通过核内循环持久化处理多个任务块。
 >
-> **（2）核心数查询API与核型选择。** NPU的AI Core包含1个Cube（矩阵乘单元）+ 2个Vector（向量计算单元）。设备属性暴露两种核心数：`num_aicore` 对应 `cube_core_num`（Cube核/AI Core数量）和 `num_vectorcore` 对应 `vector_core_num`（Vector核数，910\_95 上为aicore的2倍）。查询方式：`import triton.runtime.driver as driver; properties = driver.active.utils.get_device_properties(device); aicore_num = properties["num_aicore"]; vector_num = properties["num_vectorcore"]`。选择规则：**纯Vector算子**（无 `tl.dot`，如RMSNorm、RoPE、Softcap）使用 `num_vectorcore` 分核，充分利用2倍的Vector核数；**CV融合算子**（含 `tl.dot`，如Flash Attention、Fused MatMul）使用 `num_aicore` 分核，因为Cube单元是计算瓶颈。选错核型会导致Vector算子只用一半Vector核，或CV算子无法启用Cube。
+> **（2）核心数查询API与核型选择。** NPU的AI Core包含1个Cube（矩阵乘单元）+ 2个Vector（向量计算单元）。设备属性暴露两种核心数：`num_aicore` 对应 `cube_core_num`（Cube核/AI Core数量）和 `num_vectorcore` 对应 `vector_core_num`（Vector核数，910\_95 上为 AI Core 数的 2 倍）。查询当前设备的核数：
+>
+> ```python
+> import torch
+> import torch_npu
+> from triton.runtime import driver
+>
+> properties = driver.active.utils.get_device_properties(torch.npu.current_device())
+> aicore_num = properties["num_aicore"]
+> vector_num = properties["num_vectorcore"]
+> ```
+>
+> 选择规则：**纯Vector算子**（无 `tl.dot`，如RMSNorm、RoPE、Softcap）使用 `num_vectorcore` 分核，充分利用2倍的Vector核数；**CV融合算子**（含 `tl.dot`，如Flash Attention、Fused MatMul）使用 `num_aicore` 分核，因为Cube单元是计算瓶颈。选错核型会导致Vector算子只用一半Vector核，或CV算子无法启用Cube。
 >
 > **（3）coreDim硬件约束。** NPU的Grid各维度乘积受 `coreDim ≤ 65535 (UINT16_MAX)` 硬件约束——这是硬件调度器用16位整数索引 program\_id 的限制。多维Grid（如 `(blocks_m, q_head, batch)` = `(128, 32, 8)` = 32768）在head数和batch数较大时容易触及上限，编译报错 `coreDim exceeds UINT16_MAX`。展平为一维 `(NUM_CORES,)` 可彻底规避此约束。
 
@@ -207,7 +221,7 @@
 - 3.4 Sorted Round-Robin负载均衡：稀疏注意力的任务不均衡问题
   - **问题**：稀疏注意力（Flex Attention / SWA）与GQA场景中，不同任务块的工作量差异极大：causal mask使上三角全零，前几个query block只需处理少量key block，而最后一个query block要处理全部key block。此时若按stride方式遍历任务（`range(pid, total, num_cores)`），各核任务大小混杂不均，导致各核总工作量严重失衡：分配到靠后query block的核满载，分配到靠前的核大量空转。
   - **方案**：主机端先枚举所有任务 → 计算workload（如每个query block需处理的key block数）→ 按workload降序排序 → 以轮询方式分配到各核（round-robin）→ kernel端通过任务张量读取本核的任务列表
-  - **原理**：降序排序保证大任务优先被分配，轮询则让每个核在排序序列上等距采样（核0取第1、第C+1、第2C+1...大的任务），因此各核拿到的任务集合在大小分布上高度同构，总工作量趋于均衡；同时避免"最后才遇到一个超大任务，已无处摊平"的情况。
+  - **原理**：降序排序保证大任务优先被分配，轮询则让每个核在排序序列上等距采样（共有 C 个核时，核 0 领取按降序排列的第 1、第 C+1、第 2C+1 个任务，依此类推），因此各核拿到的任务集合在大小分布上高度同构，总工作量趋于均衡；同时避免"最后才遇到一个超大任务，已无处摊平"的情况。
 
   ```python
   # ── Before: stride traversal inside the kernel, workload heavily imbalanced across cores ──
@@ -253,7 +267,7 @@
   - **案例**：FlexAttention — 主机端sorted round-robin分配，消除causal mask导致的工作量不均
   - **案例**：SWA prefill — 滑动窗口场景的workload排序分配
 
-### 第4章Tiling与分块策略：在UB约束下找到最优分块
+### 第4章 Tiling与分块策略：在UB约束下找到最优分块
 
 > **核心理念**：BLOCK\_SIZE 不仅是Tiling参数，还直接决定UB占用——选错即 `ub overflow`。Tiling的本质是在UB容量、对齐约束和计算效率之间找到最优平衡点。
 >
@@ -444,7 +458,7 @@
 
   - **案例**：SWA prefill — 根据全局窗口占比选择合并或拆分策略
 
-### 第5章Autotune调优策略：让调优器替你找到最优配置
+### 第5章 Autotune调优策略：让调优器替你找到最优配置
 
 > **核心理念**：NPU的最优BLOCK尺寸取决于UB容量、数据类型、矩阵形状和硬件架构的复杂交互，人工试错效率低下。Autotune让调优器自动搜索最优配置，是NPU算子调优的标准武器。
 >
@@ -727,7 +741,7 @@
 
   **调优缓存与编译缓存需要分别处理**：缩小autotune key只减少benchmark次数。如果将每步变化的真实长度标为 `tl.constexpr`，即使命中调优缓存，JIT仍可能为每个长度编译新版本。上述示例将真实长度保留为运行时参数，并用 `do_not_specialize` 避免按该标量的值或对齐特征进一步特化；它不禁止 `seq_bucket` 作为autotune key。有限的 `BLOCK_SIZE: tl.constexpr` 仍会对应不同编译版本，可在上线前预热各桶或分派分支。`prune_configs_by` 只能减少每次搜索的候选数，无法消除大量精确长度带来的新key。
 
-### 第6章CV流水线优化：让Cube和Vector并行工作
+### 第6章 CV流水线优化：让Cube和Vector并行工作
 
 > **核心理念**：NPU的Cube和Vector是物理分离的两个执行单元——不优化则串行执行，流水线气泡严重。CV流水线优化的核心是让Cube和Vector并行工作，消除气泡。
 >
@@ -1235,7 +1249,7 @@
   - **案例**：GroupRMSNorm — `_group_rmsnorm_interleaved_kernel`
   - **案例**：Conv1D — 4次trans → 全程布局一致
 
-### 第9章Mask计算优化：最小化边界处理开销
+### 第9章 Mask计算优化：最小化边界处理开销
 
 > **核心理念**：Mask操作是纯开销——不产生有用的计算结果，只为保证边界正确性。Mask优化的目标是系统性地消除不必要的mask计算，将必要的mask开销降到最低。
 >
@@ -1354,21 +1368,27 @@
   - **方案**：用编译期常量（`tl.constexpr`）控制是否生成mask代码——将"是否对齐"的判断从运行时提升到编译时，编译器在编译期直接消除整段死代码
 
   ```python
+  import torch
+  import torch_npu
+  import triton
+  import triton.language as tl
+  from triton.language.extra.cann import libdevice
+
   # ── Before: always generates the mask (even when columns are aligned) ──
   @triton.jit
-  def gelu_fwd_kernel(x_ptr, y_ptr, n_cols, ...,
+  def gelu_masked(x_ptr, y_ptr, n_cols,
                       BLOCK_SIZE: tl.constexpr):
       pid = tl.program_id(0)
       offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
       # always generates the mask, even when n_cols % BLOCK_SIZE == 0 (mask is always True)
       mask = (offs < n_cols)
       x = tl.load(x_ptr + offs, mask=mask, other=0.0)
-      y = x * 0.5 * (1.0 + tl.tanh(0.7978 * (x + 0.0447 * x * x * x)))
+      y = x * 0.5 * (1.0 + libdevice.tanh(0.7978845608028654 * (x + 0.044715 * x * x * x)))
       tl.store(y_ptr + offs, y, mask=mask)
 
   # ── After: constexpr controls it, mask eliminated at compile time ──
   @triton.jit
-  def gelu_fwd_kernel(x_ptr, y_ptr, n_cols, ...,
+  def gelu_fwd_kernel(x_ptr, y_ptr, n_cols,
                       BLOCK_SIZE: tl.constexpr,
                       COL_ALIGNED: tl.constexpr):  # compile-time constant
       pid = tl.program_id(0)
@@ -1377,17 +1397,27 @@
           # generate mask code only when unaligned (decided at compile time)
           mask = (offs < n_cols)
           x = tl.load(x_ptr + offs, mask=mask, other=0.0)
-          y = x * 0.5 * (1.0 + tl.tanh(0.7978 * (x + 0.0447 * x * x * x)))
+          y = x * 0.5 * (1.0 + libdevice.tanh(0.7978845608028654 * (x + 0.044715 * x * x * x)))
           tl.store(y_ptr + offs, y, mask=mask)
       else:
-          # no mask when aligned (the compiler removes the if-not branch)
+          # no mask when aligned (the compiler removes the masked branch)
           x = tl.load(x_ptr + offs)  # no mask
-          y = x * 0.5 * (1.0 + tl.tanh(0.7978 * (x + 0.0447 * x * x * x)))
+          y = x * 0.5 * (1.0 + libdevice.tanh(0.7978845608028654 * (x + 0.044715 * x * x * x)))
           tl.store(y_ptr + offs, y)  # no mask
 
-  # Call site: COL_ALIGNED passed in at compile time
-  COL_ALIGNED = (n_cols % BLOCK_SIZE == 0)  # computed at compile time
-  gelu_fwd_kernel[grid](x, y, n_cols, COL_ALIGNED=COL_ALIGNED, ...)
+  # Check both the always-masked and conditionally masked kernels against the reference for each shape.
+  for n_cols in (240, 256):
+      block = 128
+      x = torch.linspace(-4, 4, n_cols, dtype=torch.float32)
+      expected = torch.nn.functional.gelu(x, approximate="tanh")
+      x = x.to("npu")
+      grid = (triton.cdiv(n_cols, block),)
+      y_masked = torch.full_like(x, float("nan"))
+      y = torch.full_like(x, float("nan"))
+      gelu_masked[grid](x, y_masked, n_cols, BLOCK_SIZE=block)
+      gelu_fwd_kernel[grid](x, y, n_cols, BLOCK_SIZE=block, COL_ALIGNED=n_cols % block == 0)
+      for actual in (y_masked, y):
+          torch.testing.assert_close(actual.cpu(), expected, atol=1e-5, rtol=1e-5)
   ```
 
   - **案例**：GELU — `COL_ALIGNED` constexpr消除mask
@@ -1849,7 +1879,7 @@
   ```
 
   - **收益**：在上图的 IR 中，合并后少用一个 tile 缓冲。只有拷贝覆盖所有后续读取的位置时，才可以省去两次填充；示例中可观察的尾部填充值必须保留。可用仓库的 [MLIR 回归用例](https://github.com/triton-lang/triton-ascend/blob/main/third_party/ascend/unittest/Conversion/General/TritonToGraph/merge_concat_load_buffer.mlir) 对照哪些拷贝和填充被保留。
-  - **约束**：只在 910\_95/950 上启用。910\_9362 的代码生成只保证紧邻 to\_tensor 的那次拷贝可见，合并后另一半tile会读到填充值，故该芯片上禁用；extract与insert的偏移、大小必须完全一致；填充必须发生在拷贝之前，否则放弃；只保留一个填充时，要求两个填充都是单纯fill且填充值相同
+  - **约束**：仅在 Ascend950（910\_95） 上启用。910\_9362 的代码生成只保证紧邻 to\_tensor 的那次拷贝可见，合并后另一半tile会读到填充值，故该芯片上禁用；extract与insert的偏移、大小必须完全一致；填充必须发生在拷贝之前，否则放弃；只保留一个填充时，要求两个填充都是单纯fill且填充值相同
 - 11.5.5 StridedAxisCoalescing：跨步轴折回
   - **触发模式**：kernel实现中把本来连续的H轴（如head数）摊到grid上，用 `pid % S` 取出自己负责的head，导致每个program读的数据在内存中每隔S个元素取一个
   - **DSL写法（触发示例）**：H轴摊到grid、`pid % S` 取head，用步长S的一维block pointer读
@@ -1878,7 +1908,7 @@
   ```
 
   - **收益**：改写前16个元素分散在16×4范围内、需16次离散访问；改写后是一整块连续内存一次DMA搬完；program数同时降为 1/4
-  - **约束**：只在 910\_95/950 + simd\_simt\_template 下运行，不受rule-mask控制；种子load必须是一维block pointer，步长为大于1的常量，且所有种子步长相同；kernel不能读对应轴的 num\_programs（grid被除以S后该值会变，读了就会算错）；子图只允许逐元素算子、类型转换、splat、沿T轴的 scan/reduce；不支持转置、矩阵乘、reshape，也不支持沿lane方向的归约；输出store也必须是同样步长的block pointer；i\_h 不能参与间接寻址；按整个module改写，任一条件不满足即整体放弃
+  - **约束**：仅在 Ascend950（910\_95） + simd\_simt\_template 下运行，不受rule-mask控制；种子load必须是一维block pointer，步长为大于1的常量，且所有种子步长相同；kernel不能读对应轴的 num\_programs（grid被除以S后该值会变，读了就会算错）；子图只允许逐元素算子、类型转换、splat、沿T轴的 scan/reduce；不支持转置、矩阵乘、reshape，也不支持沿lane方向的归约；输出store也必须是同样步长的block pointer；i\_h 不能参与间接寻址；按整个module改写，任一条件不满足即整体放弃
 - 11.5.6 ChunkCoalescing：小块合并
   - **触发模式**：对 `offs = pid * T + arange(T)` 这种标准分块写法，若每个tile太小导致连续字节数不足、DMA效率低，就把H个相邻tile合并到一个program，使单次连续访问至少达到512字节
   - **DSL写法（触发示例）**：`offs = pid * T + arange(T)` 的小tile分块 + 尾部掩码
@@ -1909,7 +1939,7 @@
   ```
 
   - **收益**：单次连续搬运从64字节增至1024字节（64字节远低于DMA高效传输长度，大部分时间消耗在启动开销上），program数降为 1/16
-  - **约束**：只在 910\_95/950 + simd\_simt\_template 下运行；对应grid轴只有一个 program\_id 且不读 num\_programs；pid派生链上不能出现 min/max/取余/除法；派生出的比较结果除作为那一个掩码外，只能流向 device\_assert（溢出检查默认开启，会给几乎每个pid派生下标插桩，必须明确放行）；不支持 boundary\_check；H取值范围为 \[max(2, ⌈512B ÷ tile字节⌉), min(16, 128KB ÷ 单tile占用)] 且必须整除总tile数，算不出合法H就不改；若StridedAxisCoalescing已设过 coalesce\_factor 则直接跳过
+  - **约束**：仅在 Ascend950（910\_95） + simd\_simt\_template 下运行；对应grid轴只有一个 program\_id 且不读 num\_programs；pid派生链上不能出现 min/max/取余/除法；派生出的比较结果除作为那一个掩码外，只能流向 device\_assert（溢出检查默认开启，会给几乎每个pid派生下标插桩，必须明确放行）；不支持 boundary\_check；H取值范围为 \[max(2, ⌈512B ÷ tile字节⌉), min(16, 128KB ÷ 单tile占用)] 且必须整除总tile数，算不出合法H就不改；若StridedAxisCoalescing已设过 coalesce\_factor 则直接跳过
 - 11.5.7 StridedLoadStoreRewrite：非2幂跨步改写
   - **触发模式**：硬件跨步DMA引擎只支持2的幂步长，遇到步长3、5、7这类会退化为极慢的逐元素标量访问
   - **DSL写法（触发示例）**：地址步长为非2的幂常量（3、5、7…）
@@ -1935,7 +1965,7 @@
   ```
 
   - **收益**：原本256个元素需靠标量循环逐个取，改写后交由SIMT并行访问单元处理，整个指针算术链一并消失
-  - **约束**：只在 910\_95/950 + simd\_simt\_template 下运行；以下情况有意不改写：步长1（本就连续）、步长2（走deinterleave路径）、步长为 ≥4的2的幂（走跨步DMA更快）、步长为运行时变量（可能运行时就是1或2的幂，保留SIMD路径更稳妥）、做过维度置换的布局（交由ImplicitPermute）；stride\_load 只支持 1\~3 维静态shape，快速路径最多5维；非浮点类型要求NaN填充时放弃；addptr路径会调用指针分析，可能留下无用辅助IR，需后续 CSE/canonicalize 清理（T2L pipeline已安排）
+  - **约束**：仅在 Ascend950（910\_95） + simd\_simt\_template 下运行；以下情况有意不改写：步长1（本就连续）、步长2（走deinterleave路径）、步长为 ≥4的2的幂（走跨步DMA更快）、步长为运行时变量（可能运行时就是1或2的幂，保留SIMD路径更稳妥）、做过维度置换的布局（交由ImplicitPermute）；stride\_load 只支持 1\~3 维静态shape，快速路径最多5维；非浮点类型要求NaN填充时放弃；addptr路径会调用指针分析，可能留下无用辅助IR，需后续 CSE/canonicalize 清理（T2L pipeline已安排）
 - 11.6程序映射与Grid变换pattern（AutoBlockifyV2）：合并program、提升单program吞吐
   - **共同目标**：把多个独立program合并成一个，用单program内的向量化/张量化计算换掉重复的标量地址计算——program数减少、Vector单次处理数据量增大、UB利用率提升，本质是"以program数换单program吞吐"。11.6.1–11.6.3均不受rule-mask控制；11.6.4默认关闭（opt-in）
 - 11.6.1 IndependentAxisTensorize：独立轴张量化（IAT）

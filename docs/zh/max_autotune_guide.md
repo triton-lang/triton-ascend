@@ -30,7 +30,7 @@ from triton.backends.ascend.runtime import max_autotune
     ],
     key=["M", "N"],
     kernel_type="mixcv",
-    # 额外的调优参数，每个值必须是列表
+    # Supply each additional tuning parameter as a list.
     enable_hivm_auto_cv_balance=[True, False],
     tile_mix_vector_loop=[2, 4],
 )
@@ -62,13 +62,13 @@ def kernel(
 
 `max_autotune` 本质上是先调用 `get_max_configs` 对基础配置进行展开，然后将展开后的配置列表传递给标准的 `@triton.autotune`。因此：
 
-- 所有 `@triton.autotune` 支持的参数（`key`、`prune_configs_by`、`reset_to_zero` 等）在 `max_autotune` 中同样有效；
-- `max_autotune` 额外增加了 `kernel_type` 参数和 `**tuning_params` 调优参数空间；
+- `max_autotune` 会把 `key`、`prune_configs_by`、`reset_to_zero` 等共用参数传给 `@triton.autotune`。
+- `max_autotune` 通过 `kernel_type` 和 `**tuning_params` 展开候选配置。对于混合 Cube/Vector 算子，`max_autotune` 使用 `kernel_type="mixcv"`。在 `@triton.autotune` 中显式指定同类算子的自动分块提示时，使用 `hints={"kernel_type": "mix"}`。
 - 最终仍然是 `@triton.autotune` 完成benchmark、选优和缓存。
 
 ### 3. 必须导入Ascend backend扩展
 
-与使用 `configs=[]` 自动Tiling一样，`max_autotune` 需要Ascend backend扩展支持。`max_autotune` 需要从Ascend backend模块单独导入：
+与使用 `configs=[]` 自动生成候选分块参数一样，`max_autotune` 需要Ascend backend扩展支持。`max_autotune` 需要从Ascend backend模块单独导入：
 
 ```python
 from triton.backends.ascend.runtime import max_autotune
@@ -154,7 +154,7 @@ configs=[
     key=["M", "N"],
     kernel_type="vector",
     num_stages=[1, 2],
-    # enable_ubuf_saving 已在基础配置中固定为 False，不会使用默认值 [True]
+    # The base config fixes enable_ubuf_saving at False, overriding the default [True].
 )
 @triton.jit
 def kernel(...):
@@ -168,12 +168,12 @@ def kernel(...):
 如果通过 `tuning_params` 传递了当前 `kernel_type` 不支持的参数，会产生警告并忽略该参数：
 
 ```python
-# 警告：tile_mix_vector_loop 不支持 kernel_type="vector"
+# The vector kernel type does not support tile_mix_vector_loop.
 @max_autotune(
     configs=[...],
     key=["M"],
     kernel_type="vector",
-    tile_mix_vector_loop=[2, 4],  # 将被忽略并产生警告
+    tile_mix_vector_loop=[2, 4],  # This parameter is ignored with a warning.
 )
 @triton.jit
 def kernel(...):
@@ -185,11 +185,11 @@ def kernel(...):
 `tuning_params` 中的每个值必须是列表或元组，且不能为空：
 
 ```python
-# 正确写法
+# Valid list of candidate values
 enable_hivm_auto_cv_balance=[True, False]
 
-# 错误写法：不是列表
-enable_hivm_auto_cv_balance=True  # 将导致验证错误
+# Invalid scalar value
+enable_hivm_auto_cv_balance=True  # Validation fails.
 ```
 
 ### 3. 配置数量增长

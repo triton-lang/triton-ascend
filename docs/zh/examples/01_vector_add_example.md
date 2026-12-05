@@ -17,60 +17,60 @@ import triton.language as tl
 
 
 @triton.jit
-def add_kernel(x_ptr,  # 指向第一个输入向量的指针。
-               y_ptr,  # 指向第二个输入向量的指针。
-               output_ptr,  # 指向输出向量的指针。
-               n_elements,  # 向量的大小。
-               BLOCK_SIZE: tl.constexpr,  # 每个程序应处理的元素数量,取值需为2的整数次幂。
-               # 注意：`constexpr` 将标记变量为常量。
+def add_kernel(x_ptr,  # Pointer to the first input vector.
+               y_ptr,  # Pointer to the second input vector.
+               output_ptr,  # Pointer to the output vector.
+               n_elements,  # Number of elements in each vector.
+               BLOCK_SIZE: tl.constexpr,  # Number of elements per program; must be a power of two.
+               # constexpr makes BLOCK_SIZE a compile-time constant.
                ):
-    # 不同的数据由不同的程序来处理，因此需要分配：
-    pid = tl.program_id(axis=0)  # 使用1D启动网格，因此轴为0。
-    # 该程序将处理相对初始数据偏移的输入。
-    # 例如，如果有一个长度为256、块大小为64的向量，程序将各自访问 [0:64, 64:128, 128:192, 192:256] 的元素。
-    # 注意offsets是元素偏移量列表：
+    # Each program computes a different block of the vector.
+    pid = tl.program_id(axis=0)  # The launch grid is one-dimensional, so use axis 0.
+    # Compute the input offsets for this program.
+    # For 256 elements and a block size of 64, the four programs cover [0:64], [64:128], [128:192], and [192:256].
+    # offsets contains element indices relative to the start of the vector.
     block_start = pid * BLOCK_SIZE
     offsets = block_start + tl.arange(0, BLOCK_SIZE)
-    # 创建掩码以防止内存操作超出边界访问。
+    # Mask out elements past the end of the vector.
     mask = offsets < n_elements
-    # 从DRAM加载x和y，如果输入不是块大小的整数倍，则屏蔽掉任何多余的元素。
+    # Load x and y from DRAM, masking any unused lanes in the final block.
     x = tl.load(x_ptr + offsets, mask=mask)
     y = tl.load(y_ptr + offsets, mask=mask)
     output = x + y
-    # 将x + y写回DRAM。
+    # Write x + y back to DRAM.
     tl.store(output_ptr + offsets, output, mask=mask)
 ```
 
 创建一个辅助函数用于：
 
 - 生成z张量；
-- 用适当的grid/block sizes将上述内核加入队列。
+- 设置启动网格和块大小，然后调用上述内核。
 
 ```python
 def add(x: torch.Tensor, y: torch.Tensor):
-    # 需要预分配输出。
+    # Allocate the output tensor before launching the kernel.
     z = torch.empty_like(x)
     n_elements = z.numel()
-    # 启动网格表示并行运行的内核实例的数量。
-    # 可以是Tuple[int]，也可以是Callable(metaparameters) -> Tuple[int]。
-    # 在本例中，使用1D网格，其中大小是块的数量：
+    # The launch grid specifies the number of kernel instances.
+    # It can be a tuple of integers or a callable that maps the kernel metadata to a tuple.
+    # Use a one-dimensional grid with one program per block.
     grid = lambda meta: (triton.cdiv(n_elements, meta['BLOCK_SIZE']), )
     # NOTE:
-    #  - 每个torch.tensor对象都会隐式转换为其第一个元素的指针。
-    #  - `triton.jit` 函数可以通过启动网格索引来获得可调用的NPU内核。
-    #  - 必须以关键字参数的形式传递元参数。
+    #  - Each torch.Tensor is implicitly converted to a pointer to its first element.
+    #  - Index the triton.jit function with the launch grid to obtain a callable NPU kernel.
+    #  - Pass the meta-parameters as keyword arguments.
     add_kernel[grid](x, y, z, n_elements, BLOCK_SIZE=1024)
-    # 返回z的句柄。
+    # Return the output tensor z.
     return z
 ```
 
 ## 运行与验证
 
-使用上述函数计算两个 `torch.tensor` 对象的element-wise sum，并测试其正确性：
+使用上述函数计算两个 `torch.tensor` 对象的逐元素和，并测试其正确性：
 
 ```python
 torch.manual_seed(0)
-size = 98432  # 向量长度，特意取非块大小整数倍的值以验证掩码分支的处理
+size = 98432  # Choose a length that is not a multiple of the block size to exercise the tail mask.
 x = torch.rand(size, device='npu')
 y = torch.rand(size, device='npu')
 output_torch = x + y

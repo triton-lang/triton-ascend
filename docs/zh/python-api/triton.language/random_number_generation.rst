@@ -1,6 +1,8 @@
 Random Number Generation
 ========================
 
+Generate pseudorandom integers or samples from uniform and normal distributions inside a kernel.
+
 .. currentmodule:: triton.language
 
 .. autosummary::

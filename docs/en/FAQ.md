@@ -15,8 +15,8 @@ pip install triton-ascend --extra-index-url=https://mirrors.huaweicloud.com/asce
 A: For Triton Ascend 3.2.0 and earlier versions, you need to uninstall the community Triton first before installing Triton Ascend.
 For Triton Ascend 3.2.1 and later versions, Triton Ascend declares Triton as an installation dependency to mitigate the installation overwriting issue. When installing Triton Ascend, the community Triton is installed first, and the Triton Ascend overwrites the directory with the same name.
 This prevents the installation of Triton from overwriting Triton Ascend when other software packages that depend on Triton are installed.
-For Triton Ascend 3.2, the reason why x86 and arm use different versions of the community Triton installation package is that the community provides the arm installation package only from version 3.5 onwards.
-Specifically, x86 depends on triton==3.2.0, and arm depends on triton==3.5.0.
+For Triton Ascend 3.2, the reason why x86 and Arm use different versions of the community Triton installation package is that the community provides the Arm installation package only from version 3.5 onwards.
+Specifically, x86 depends on triton==3.2.0, and Arm depends on triton==3.5.0.
 Version 3.6 and later depend on the same community Triton version.
 
 - Note: If you install a third-party software or Triton itself that depends on Triton after installing Triton Ascend, the installed Triton Ascend directory will be overwritten.
@@ -75,7 +75,7 @@ A: There is an integrated performance analysis tool (profiler). For details, see
 
 **Q: How to resolve "UB Overflow" errors during compilation?**
 
-A: UB Overflow is a common issue in Triton Ascend development. For details, see [UB Overflow Troubleshooting Guide](./debug_guide/ub_overflow.md) to troubleshoot the issue. If you're unsure how to reduce tiling to lower UB usage, you can use Autotune to automatically select the optimal configuration. For details, see [Triton Ascend Autotune Guide](./autotune_guide.md).
+A: UB overflow occurs when a kernel’s live tiles and temporary buffers exceed the available Unified Buffer (UB) space. Reduce the tile size or use autotuning to compare candidate configurations that compile and fit. See the [UB Overflow Troubleshooting Guide](./debug_guide/ub_overflow.md) and the [Autotune Guide](./autotune_guide.md).
 
 When migrating operators from Ascend 950PR&950DT products to Atlas A2 products/Atlas A3 products, UB size differences may cause UB Overflow. If manual troubleshooting doesn't resolve the issue, Autotune can also be used to automatically select the optimal configuration.
 
@@ -85,7 +85,7 @@ When migrating operators from Ascend 950PR&950DT products to Atlas A2 products/A
 
 A: The Triton Ascend compiler assumes at compile time that all externally input pointer parameters essentially point to different memory regions and cannot identify pointer alias scenarios. When multiple pointer parameters actually point to the same memory at runtime but this fact cannot be known at compile time, it may result in optimization failures or abnormal runtime results. For example:
 
-```Python
+```python
 @triton.jit
 def func(ptr0, ptr1):
     # load from ptr0 and do something

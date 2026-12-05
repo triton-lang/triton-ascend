@@ -6,7 +6,7 @@
 
 ## 基本使用示例
 
-以下示例演示了使用 `max_autotune` 对一个简单的向量加法kernel进行自动调优。与社区版 `autotune` 相比，`max_autotune` 还会自动将不同的编译器选项纳入调优空间，无需用户手动指定。
+以下示例演示了使用 `max_autotune` 对逐元素计算 exp(x0) + x1 + i 的内核进行自动调优。与社区版 `autotune` 相比，`max_autotune` 还会自动将不同的编译器选项纳入搜索空间，无需用户手动指定。
 
 ```python
 import torch
@@ -17,8 +17,8 @@ from triton.backends.ascend.runtime import max_autotune
 
 def test_max_autotune_default_expansion():
 
-    # 基础配置：只需提供分块大小，其他调优参数由装饰器自动生成
-    # num_stages 在 Ascend 上映射为自动多缓冲开关：1 关闭、2 开启；max_autotune 只接受 1/2
+    # The base Config specifies the block size. The decorator expands the other tuning parameters.
+    # On Ascend, num_stages=1 disables automatic multibuffering and 2 enables it. max_autotune accepts only these two values.
     base_configs = [
         triton.Config({'BLOCK_SIZE': 128}, num_stages=2),
         triton.Config({'BLOCK_SIZE': 256}, num_stages=2),
@@ -27,36 +27,37 @@ def test_max_autotune_default_expansion():
     @max_autotune(
         configs=base_configs,
         key=["numel"],
-        kernel_type="vector",          # 算子类型：cube / mixcv / vector，默认为 mixcv
+        kernel_type="vector",          # Kernel type: cube, mixcv, or vector. The default is mixcv.
     )
     @triton.jit
     def triton_calc_kernel(
         out_ptr0, in_ptr0, in_ptr1, numel,
-        BLOCK_SIZE: tl.constexpr
+        BLOCK_SIZE: tl.constexpr, REPEATS: tl.constexpr
     ):
         pid = tl.program_id(0)
         idx = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
         mask = idx < numel
 
-        # 模拟计算负载
-        for i in range(10000):
+        # Simulate a compute workload.
+        for i in range(REPEATS):
             tmp0 = tl.load(in_ptr0 + idx, mask=mask, other=0.0)
             tmp1 = tl.load(in_ptr1 + idx, mask=mask, other=0.0)
             tmp2 = tl.math.exp(tmp0) + tmp1 + i
             tl.store(out_ptr0 + idx, tmp2, mask=mask)
 
-    # 封装调用函数
+    # Wrap the kernel launch in a helper function.
     def triton_calc_func(x0, x1):
         n = x0.numel()
         y0 = torch.empty_like(x0)
         grid = lambda meta: (triton.cdiv(n, meta["BLOCK_SIZE"]),)
-        triton_calc_kernel[grid](y0, x0, x1, n)
+        triton_calc_kernel[grid](y0, x0, x1, n, REPEATS=repeats)
         return y0
 
-    # 与PyTorch参考结果对比
+    # Compare against the PyTorch reference.
     def torch_calc_func(x0, x1):
-        return torch.exp(x0) + x1 + 10000 - 1
+        return torch.exp(x0) + x1 + (repeats - 1)
 
+    repeats = 10000  # The last iteration writes i = repeats - 1.
     DEV = "npu"
     DTYPE = torch.float32
     N = 192 * 1024
@@ -80,36 +81,37 @@ if __name__ == "__main__":
 
 ```python
 import torch
+import torch_npu
 import triton
 import triton.language as tl
 from triton.backends.ascend.runtime import max_autotune
 
 def test_max_autotune_explicit_tuning():
 
-    # 基础配置：只需提供分块大小，其他调优参数由装饰器自动生成
+    # The base Config specifies the block size. The decorator expands the other tuning parameters.
     base_configs = [
         triton.Config({'BLOCK_SIZE': 128}, num_stages=2),
         triton.Config({'BLOCK_SIZE': 256}, num_stages=2),
     ]
 
     @max_autotune(
-        configs=base_configs,          # 基础配置列表
-        key=["numel"],                 # 当numel变化时触发重新调优
-        kernel_type="vector",          # 算子类型：cube / mixcv / vector，默认为 mixcv
-        # 以下参数为可选的调优列表，不提供时使用内置默认值
+        configs=base_configs,          # List of base configurations.
+        key=["numel"],                 # Retune when numel changes.
+        kernel_type="vector",          # Kernel type: cube, mixcv, or vector. The default is mixcv.
+        # Optional tuning values. Omitted parameters use their built-in defaults.
         num_stages=[1, 2],
         enable_ubuf_saving=[True, False]
     )
     @triton.jit
     def triton_calc_kernel(
         out_ptr0, in_ptr0, in_ptr1, numel,
-        BLOCK_SIZE: tl.constexpr
+        BLOCK_SIZE: tl.constexpr, REPEATS: tl.constexpr
     ):
         pid = tl.program_id(0)
         idx = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
         mask = idx < numel
 
-        for i in range(10000):
+        for i in range(REPEATS):
             tmp0 = tl.load(in_ptr0 + idx, mask=mask, other=0.0)
             tmp1 = tl.load(in_ptr1 + idx, mask=mask, other=0.0)
             tmp2 = tl.math.exp(tmp0) + tmp1 + i
@@ -119,12 +121,13 @@ def test_max_autotune_explicit_tuning():
         n = x0.numel()
         y0 = torch.empty_like(x0)
         grid = lambda meta: (triton.cdiv(n, meta["BLOCK_SIZE"]),)
-        triton_calc_kernel[grid](y0, x0, x1, n)
+        triton_calc_kernel[grid](y0, x0, x1, n, REPEATS=repeats)
         return y0
 
     def torch_calc_func(x0, x1):
-        return torch.exp(x0) + x1 + 10000 - 1
+        return torch.exp(x0) + x1 + (repeats - 1)
 
+    repeats = 10000  # The last iteration writes i = repeats - 1.
     DEV = "npu"
     DTYPE = torch.float32
     N = 192 * 1024

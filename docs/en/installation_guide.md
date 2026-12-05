@@ -18,7 +18,7 @@ This guide provides the following three installation methods. Complete [Environm
 
 **Hardware Requirements**
 
-- Huawei Ascend products: Atlas A2 products/Atlas A3 products\Ascend 950PR&950DT products.
+- Huawei Ascend products: Atlas A2 products/Atlas A3 products/Ascend 950PR&950DT products.
 
 - NPU configuration: at least 32 GB of memory per card is recommended.
 
@@ -122,9 +122,9 @@ If you need to customize the LLVM build process, follow the steps below to compi
     | `LLVM_SYSPATH`                | None                    | Path to a locally pre-built LLVM installation. When set, the prebuilt LLVM package is not downloaded; required for offline builds, pointing to the `${LLVM_INSTALL_PREFIX}` from the LLVM build step above.                                                                          |
     | `TRITON_BUILD_WITH_CLANG_LLD` | true                    | Use clang/clang++ as the compiler and lld as the linker; clang>=15 and lld>=15 must be installed in advance.                                                                                                                                                                         |
     | `TRITON_BUILD_WITH_CCACHE`    | true                    | Enable ccache to cache build results and speed up repeated builds; ccache must be installed in advance.                                                                                                                                                                              |
-    | `TRITON_BUILD_PROTON`         | OFF                     | Whether to build the Proton profiler. Set to `ON` when needed.                                                                                                                                                                                                                       |
+    | `TRITON_BUILD_PROTON`         | OFF                     | Builds the [Proton profiler](./debug_guide/proton_guide.md) for collecting execution metrics. Set to `ON` when needed.                                                                                                                                                                                                                       |
     | `TRITON_BUILD_TD`             | OFF                     | Whether to build the TD (Triton-distributed-ascend) components; disabled by default.                                                                                                                                                                                                 |
-    | `TRITON_BUILD_NPUIR`          | OFF                     | Whether to build AscendNPU-IR during installation. Setting it to `ON` triggers the `build_npuir.py` flow. AscendNPU-IR compilation depends on CANN,Source `/usr/local/Ascend/ascend-toolkit/set_env.sh` (example for default root install path) and ensure >30GB free disk space. |
+    | `TRITON_BUILD_NPUIR`          | OFF                     | Whether to build AscendNPU-IR during installation. Setting it to `ON` triggers the `build_npuir.py` flow. AscendNPU-IR compilation depends on CANN. Source `/usr/local/Ascend/ascend-toolkit/set_env.sh` (example for default root install path) and ensure >30GB free disk space. |
     | `TRITON_WHEEL_NAME`           | triton_ascend           | Name of the generated wheel package; usually no need to modify.                                                                                                                                                                                                                      |
     | `TRITON_APPEND_CMAKE_ARGS`    | None                    | Extra arguments passed through to CMake, separated by spaces. For example, append `-DTRITON_BUILD_UT=OFF` disables unit test compilation.                                                                                                                                              |
     | `TRITON_OFFLINE_BUILD`        | OFF                     | When set to `ON`, prevents the build from accessing the network to download dependencies (it also disables unit-test builds that fetch googletest); used in offline environments.                                                                                                    |
@@ -132,7 +132,7 @@ If you need to customize the LLVM build process, follow the steps below to compi
     | `TRITON_PARALLEL_LINK_JOBS`   | None                    | Number of parallel link jobs. Linking is memory intensive; set to `1` when memory is insufficient.                                                                                                                                                                                   |
     | `IS_MANYLINUX`                | OFF                     | When set to `ON`, the generated wheel package is built in the manylinux-compatible format, so it can be installed across different Linux distributions.                                                                                                                              |
 
-4. **(Optional)Triton-distributed-ascend**: If you use the features of [Triton-distributed-ascend](https://gitcode.com/Ascend/Triton-distributed-ascend), you need to compile the shmem v1.7.0 component from source.
+4. **(Optional) Triton-distributed-ascend**: If you use the features of [Triton-distributed-ascend](https://gitcode.com/Ascend/Triton-distributed-ascend), you need to build shmem v1.7.0, the shared-memory communication library, from source.
 
 4.1 Obtain the source code:
 
@@ -164,7 +164,7 @@ Refer to the **'Installation' -> 'Method 3: Source Code Compilation'** section i
 | 950 | 3.6.0-cann9.2.0-torch_npu2.10.0.post7-950-ubuntu24.04-py3.11 | `docker pull quay.io/ascend/triton:3.6.0-cann9.2.0-torch_npu2.10.0.post7-950-ubuntu24.04-py3.11` |
 | 950 | 3.6.0-cann9.2.0-torch_npu2.10.0.post7-950-openeuler24.03-py3.11 | `docker pull quay.io/ascend/triton:3.6.0-cann9.2.0-torch_npu2.10.0.post7-950-openeuler24.03-py3.11` |
 
-For more images,please refer to [OVERVIEW.md](https://github.com/triton-lang/triton-ascend/blob/main/docker/OVERVIEW.md)
+For more images, please refer to [OVERVIEW.md](https://github.com/triton-lang/triton-ascend/blob/main/docker/OVERVIEW.md).
 
 **Using the Image**
 
@@ -190,7 +190,7 @@ quay.io/ascend/triton:3.6.0-cann9.2.0-torch_npu2.10.0.post7-910b-ubuntu24.04-py3
 docker exec -u root -it triton-ascend_container /bin/bash
 ```
 
-Note: If you want to compile Triton Ascend from source inside this container, first uninstall pre‑installed packages: `pip uninstall triton‑ascend triton`.
+Note: If you want to compile Triton Ascend from source inside this container, first uninstall pre‑installed packages: `pip uninstall triton-ascend triton`.
 
 ## Installation Verification & Testing
 
@@ -208,7 +208,7 @@ If the output is:
 triton-ascend version: <version>
 ```
 
-The Triton Ascend package is installed successfully. Continue by running the vector-add example in the tutorials to verify that the backend compiled successfully. Vector-add example: [01-vector-add.py](../../third_party/ascend/tutorials/01-vector-add.py).
+The Triton Ascend package is installed successfully. Continue by running the vector-add example in the tutorials to verify that the backend compiled successfully. Vector-add example: [01-vector-add.py](https://github.com/triton-lang/triton-ascend/blob/main/third_party/ascend/tutorials/01-vector-add.py).
 
 ```bash
 # Set CANN environment variables (using root user default install path `/usr/local/Ascend` as example)
@@ -280,7 +280,7 @@ pip install torch==2.7.1+cpu --index-url https://download.pytorch.org/whl/cpu
 This error is usually caused by the linker being unable to find the stdc++fs library. This library is used to support the file system features of versions before GCC 9. In this case, you need to manually uncomment the following code snippet in the CMake file.
 File path: triton-ascend/CMakeLists.txt
 
-```bash
+```cmake
 if (NOT WIN32 AND NOT APPLE)
 link_libraries(stdc++fs)
 endif()
@@ -321,7 +321,7 @@ pip install triton-ascend==3.2.1 --extra-index-url=https://mirrors.huaweicloud.c
 
 **Question 5: Why are the Triton versions depended on by Triton Ascend 3.2.1 inconsistent?**
 
-Answer: X86 and Arm use different versions of community Triton installation packages because the community has provided X86 installation packages since Triton 3.2, while Arm installation packages have been provided only since Triton 3.5.
+Answer: x86 and Arm use different versions of community Triton installation packages because the community has provided x86 installation packages since Triton 3.2, while Arm installation packages have been provided only since Triton 3.5.
 
 **Question 6: How to confirm the chip type**
 

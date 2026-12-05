@@ -1,6 +1,8 @@
 Shape Manipulation Ops
 ======================
 
+Change a tensor's shape or dimension order, broadcast values, and combine or split tensors before further computation.
+
 .. currentmodule:: triton.language
 
 .. autosummary::

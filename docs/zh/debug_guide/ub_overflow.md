@@ -1,8 +1,8 @@
-﻿# UB Overflow问题排查指南
+# UB Overflow问题排查指南
 
 ## 概述
 
-UB Overflow是Triton Ascend开发中常见的问题。本文档详细介绍UB Overflow的常见原因、解决方案和调试方法。
+UB 溢出（UB Overflow）表示编译器为算子分配的片上统一缓冲区（Unified Buffer，UB）空间超过可用容量。可从算子中同时存活的张量、分块大小以及额外的临时缓冲区入手排查。
 
 ## 常见原因及解决方案
 
@@ -12,18 +12,16 @@ UB Overflow是Triton Ascend开发中常见的问题。本文档详细介绍UB Ov
 
 #### `tl.maximum`、`tl.minimum`、`tl.clamp` 接口的 `propagate_nan` 参数
 
-**问题描述：**
-由于 `propagate_nan` 默认值为 `tl.PropagateNan.NONE`，系统会自动添加NaN值检测和处理逻辑（用于抑制NaN传播，返回非NaN值）。
+**问题：**
+`propagate_nan` 是 `tl.PropagateNan` 枚举，默认值为 `NONE`，另一个取值为 `ALL`。对浮点 `tl.minimum` 和 `tl.maximum`，`NONE` 在只有一个输入是 NaN 时返回另一个输入，`ALL` 则传播 NaN。`tl.clamp` 的该选项只适用于输入 `x`，上下界包含 NaN 时结果未定义。
 
 **影响：**
 
-- 显著增加UB空间使用
-- 可能导致性能下降
+- 后端为实现选定的 NaN 语义可能增加检测、选择操作或临时缓冲区，具体 UB 占用取决于目标芯片和编译结果。
 
 **解决方案：**
 
-- 如果输入数据不包含NaN值或不需要严格的NaN处理语义，考虑调整 `propagate_nan` 参数值
-- 在UB空间紧张的场景下，优先选择不会触发额外NaN处理的参数配置
+- 先按算子需要的 NaN 语义选择参数。只有两种取值在输入范围内等价时，才适合比较它们的编译结果与 UB 占用。
 
 ### 2. 中间变量过多
 
@@ -43,7 +41,7 @@ Kernel中定义了大量临时张量或中间计算结果。
 
 **解决方案：**
 
-- 考虑将大Tensor分块处理
+- 考虑将大张量分块处理
 - 修改分块策略，减小每块的大小
 
 ## 调试建议

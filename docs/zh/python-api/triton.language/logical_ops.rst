@@ -1,6 +1,8 @@
 Logical Ops
 ===========
 
+Combine or invert masks and perform bitwise operations and shifts on tensor elements.
+
 .. currentmodule:: triton.language
 
 .. autosummary::

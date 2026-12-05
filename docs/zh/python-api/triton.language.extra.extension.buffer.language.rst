@@ -3,6 +3,8 @@
 triton.extension.buffer.language
 ================================
 
+Describe typed buffers and address spaces, allocate storage, and create tensors or views from buffers.
+
 .. currentmodule:: triton.extension.buffer.language
 
 Core Types

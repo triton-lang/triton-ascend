@@ -96,7 +96,7 @@ export TRITON_ALWAYS_COMPILE=1
 
 转储目录结构：
 
-- 默认路径: ~/.triton/dump/
+- 默认路径：`~/.triton/dump/`
 
 目录命名：每个编译会话会生成一个以时间戳或唯一ID命名的子目录。
 
@@ -110,11 +110,11 @@ export TRITON_ALWAYS_COMPILE=1
 即使启用缓存，只要设置了TRITON_DEBUG=1，系统仍会在每次运行时重新生成转储文件（覆盖同名目录中的文件）。但若缓存命中且跳过编译，则可能不会触发IR转换，导致无新dump生成。因此调试时建议同时设置：
 
 ```bash
-# 在运行Triton程序前设置环境变量
+# Set the environment variable before running the Triton program.
 export TRITON_DEBUG=1
 export TRITON_ALWAYS_COMPILE=1
 
-# 运行Triton kernel
+# Run the Triton kernel.
 python your_triton_program.py
 ```
 
@@ -151,7 +151,7 @@ TRITON_DEBUG=1 TRITON_ALWAYS_COMPILE=1 python 01-vector-add.py
 
 ```output
 Dumping intermediate results to ~/.triton/dump/xxx
-# xxx是一串hash的唯一标识符
+# xxx stands for the unique hash in the dump directory name.
 ```
 
 进入该dump路径，查看kernel.ttir.mlir和kernel.ttadapter.mlir。
@@ -269,22 +269,22 @@ TTAdapter IR已完成从Triton抽象到适配昇腾NPU的格式转换。
 2. 在Triton kernel源码中需要检查的位置插入Python断点：
 
     ```python
-    breakpoint()  # Python内置断点函数
+    breakpoint()  # Use the built-in Python breakpoint.
     ```
 
 3. 程序执行到此处会暂停并进入Python调试器（`Pdb`）。可以打印和检查任意中间变量的值：
 
-    ```python
-    (Pdb) p tmp0  # 打印变量tmp0的值
+    ```text
+    (Pdb) p tmp0  # Print the value of tmp0.
     ```
 
 - 注：解释器模式会在CPU上执行所有计算，显著降低运行效率。因此，在完成调试或验证后，务必取消设置环境变量TRITON_INTERPRET，或显式将其设为0，确保系统性能不受影响：
 
 ```bash
-# 取消该环境变量
+# Unset the environment variable.
 unset TRITON_INTERPRET
 
-# 显式将其设为0
+# Set the variable to 0 explicitly.
 export TRITON_INTERPRET=0
 ```
 
@@ -302,7 +302,7 @@ export TRITON_INTERPRET=0
 
 特性说明：
 
-- tl.static_print在编译时执行，而不是运行时
+- `tl.static_print` 在编译时执行。
 
 - 只能打印编译时常量（tl.constexpr参数、常量表达式）
 
@@ -310,42 +310,42 @@ export TRITON_INTERPRET=0
 
 使用方法：
 
-1.在Triton kernel中，为需要调试的常量参数添加tl.static_print语句。
+1. 在 Triton kernel 中，为需要调试的常量参数添加 `tl.static_print` 语句。
 
-```python
-import triton
-import triton.language as tl
+   ```python
+   import triton
+   import triton.language as tl
 
-@triton.jit
-def triton_kernel(
-    out_ptr0,
-    in_ptr0,
-    in_ptr1,
-    XBLOCK: tl.constexpr,  # 编译时常量参数
-    USE_FP16: tl.constexpr  # 编译时常量参数
-):
-    # 打印编译时常量参数
-    tl.static_print("XBLOCK = ", XBLOCK)
-    tl.static_print("USE_FP16 = ", USE_FP16)
+   @triton.jit
+   def triton_kernel(
+       out_ptr0,
+       in_ptr0,
+       in_ptr1,
+       XBLOCK: tl.constexpr,  # Compile-time constant
+       USE_FP16: tl.constexpr  # Compile-time constant
+   ):
+       # Print the compile-time parameters.
+       tl.static_print("XBLOCK = ", XBLOCK)
+       tl.static_print("USE_FP16 = ", USE_FP16)
 
-    idx = tl.arange(0, XBLOCK)
-    tmp0 = tl.load(in_ptr0 + idx)
-    tmp1 = tl.load(in_ptr1 + idx)
+       idx = tl.arange(0, XBLOCK)
+       tmp0 = tl.load(in_ptr0 + idx)
+       tmp1 = tl.load(in_ptr1 + idx)
 
-    # 打印常量计算结果
-    elements_per_thread = XBLOCK // 32
-    tl.static_print("Elements per thread = ", elements_per_thread)
+       # Print the result of the compile-time calculation.
+       elements_per_thread = XBLOCK // 32
+       tl.static_print("Elements per thread = ", elements_per_thread)
 
-    tmp2 = tmp0 + tmp1
-    tl.store(out_ptr0 + idx, tmp2)
-```
+       tmp2 = tmp0 + tmp1
+       tl.store(out_ptr0 + idx, tmp2)
+   ```
 
-2.直接运行程序进行编译
+2. 直接运行程序进行编译。
 
-```bash
-# static_print在编译期打印，不需要设置环境变量
-python your_program.py
-```
+   ```bash
+   # static_print runs at compile time and requires no environment variable.
+   python your_program.py
+   ```
 
 #### 5.1.2 运行时调试方法
 
@@ -365,17 +365,17 @@ python your_program.py
         tmp0 = tl.load(in_ptr0 + idx)
         tmp1 = tl.load(in_ptr1 + idx)
         tmp2 = tmp0 + tmp1
-        tl.device_print("tmp2 after addition = ", tmp2)  # 打印中间结果
+        tl.device_print("tmp2 after addition = ", tmp2)  # Print the intermediate result.
         tl.store(out_ptr0 + idx, tmp2)
     ```
 
 2. 设置环境变量`TRITON_DEVICE_PRINT=1`并运行程序，终端将打印出该变量的值。
 
     ```bash
-    # 启用Triton调试输出（包含device_print）
+    # Enable Triton debug output, including device_print.
     export TRITON_DEVICE_PRINT=1
 
-    # 运行Python程序，会在运行阶段看到打印输出
+    # Run the Python program to see the output at runtime.
     python your_program.py
     ```
 
@@ -391,7 +391,7 @@ python your_program.py
 ```
 
 - 注：打印长度限制：
-tl.device_print在张量打印时有长度限制，具体表现为：当张量长度超过一定阈值时，输出会被截断。
+`tl.device_print` 在张量打印时有长度限制，具体表现为：当张量长度超过一定阈值时，输出会被截断。
 
 #### 5.1.3 对比两种打印方法
 
@@ -405,9 +405,9 @@ tl.device_print在张量打印时有长度限制，具体表现为：当张量�
 
 环境变量说明：
 
-TRITON_DEVICE_PRINT=1：启用 `tl.device_print` 的运行时打印；它不影响 `tl.static_print`。
+`TRITON_DEVICE_PRINT=1`：启用 `tl.device_print` 的运行时打印；它不影响 `tl.static_print`。
 
-TRITON_DEBUG=1：启用编译过程调试（TTIR/后端IR与二进制dump等），不会启用 `tl.device_print` 或 `tl.static_print`。
+`TRITON_DEBUG=1`：启用编译过程调试（TTIR/后端IR与二进制dump等），不会启用 `tl.device_print` 或 `tl.static_print`。
 
 <a id="debug-compilation-error"></a>
 
@@ -425,7 +425,7 @@ TRITON_DEBUG=1：启用编译过程调试（TTIR/后端IR与二进制dump等）�
 定位问题入口
 在报错日志中找到最接近用户代码的Python调用栈信息，通常位于栈顶附近，例如：
 
-```text
+```output
 File "/path/to/triton/ascend/compiler.py", line 123, in compile_fn
     result = lower_function(...)
 ```
@@ -435,25 +435,24 @@ File "/path/to/triton/ascend/compiler.py", line 123, in compile_fn
 
 ```python
 def compile_fn(ttir):
-    import pdb; pdb.set_trace()  # 兼容所有Python版本
+    import pdb; pdb.set_trace()  # Use pdb directly for compatibility with older Python versions.
 ```
 
 **示例：**
-假设在 `compiler.py` 的第123行设置了断点，程序暂停后：
+示例中，`pdb.set_trace()` 已暂停程序。查看下一条要执行的语句，然后打印中间值：
 
 ```text
-python
-(Pdb) l  # 查看当前代码上下文
+(Pdb) l
 118     def compile_fn(ttir):
-120         import pdb; pdb.set_trace()
-121         # 检查输入参数
-122         print(f"ttir type: {type(ttir)}")
-123         result = lower_function(ttir)  # <-- 当前暂停位置
-
-(Pdb) p ttir  # 检查输入参数
-(Pdb) n  # 单步执行到下一行
-(Pdb) n  # 再执行一行，进入 result 赋值
-(Pdb) p result  # 查看结果
+119         import pdb
+120         pdb.set_trace()
+121  ->     print(f"ttir type: {type(ttir)}")
+122         result = lower_function(ttir)
+123         return result
+(Pdb) p ttir
+(Pdb) n
+(Pdb) n
+(Pdb) p result
 ```
 
 #### 5.2.2 环境变量调试方法
@@ -463,7 +462,7 @@ python
 ##### 5.2.2.1 `MLIR_ENABLE_DUMP=1`
 
 **功能**
-启用 **MLIR高层IR的自动dump**。在每个MLIR Pass执行前后，将当前函数的IR以可读文本形式输出到 `stderr`。
+启用 **MLIR高层IR的自动dump**。在每个 MLIR Pass（一次 IR 分析或变换）执行前后，将当前函数的IR以可读文本形式输出到 `stderr`。
 
 **特点**
 日志量小：通常几十至几百行，易于阅读。
@@ -539,7 +538,7 @@ python your_triton_script.py
 若MLIR正常但结果错误
 → 怀疑LLVM问题，再启用 `TRITON_ENABLE_LLVM_DEBUG=1 + TRITON_LLVM_DEBUG_ONLY`
 避免直接开启 `TRITON_ENABLE_LLVM_DEBUG=1`
-→ 日志过大易掩盖关键信息，且严重影响运行速度
+→ 日志过大易掩盖关键信息，且严重影响运行速度。
 
 ## 附录A：常用环境变量速查表
 
@@ -549,5 +548,5 @@ python your_triton_script.py
 | `TRITON_ALWAYS_COMPILE=1` | 启用重编译，不复用缓存               |
 | `TRITON_INTERPRET=1`     | 使用CPU解释器执行kernel       |
 | `TRITON_DEVICE_PRINT=1`  | 启用 `tl.device_print` 的运行时打印输出（不影响 `tl.static_print`）      |
-| `MLIR_ENABLE_DUMP=1`  | 启用MLIR高层IR的自动dump。在每个MLIR Pass执行前后，将当前函数的IR以可读文本形式输出 |
+| `MLIR_ENABLE_DUMP=1`  | 启用MLIR高层IR的自动dump。在每个 MLIR Pass（一次 IR 分析或变换）执行前后，将当前函数的IR以可读文本形式输出 |
 | `TRITON_ENABLE_LLVM_DEBUG=1`  | 启用LLVM后端CodeGen阶段的全量调试日志，包括指令选择、寄存器分配、指令调度、机器码生成等底层过程 |

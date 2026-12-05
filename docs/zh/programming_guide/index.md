@@ -17,7 +17,7 @@
 
 ### 设置最大硬件核数
 
-在一个Triton算子中，通常使用grid进行分核操作。对于GPU而言，其计算核心SM通常是几十到几百量级。但是对于昇腾NPU平台而言，其计算核心AI Core的数量在几十个的量级。\
+在一个Triton算子中，启动网格（grid）定义并行 program 的数量，各 program 通过自己的编号领取一份计算任务。对于GPU而言，其计算核心SM通常是几十到几百量级。但是对于昇腾NPU平台而言，其计算核心AI Core的数量在几十个的量级。\
 虽然运行时接口允许下发并发任务数最大为65535，但超过物理核数的部分是通过新一轮的下发来完成的。如果直接将GPU上的Triton算子拿到昇腾平台上运行，这些大量的任务会引入可观的核启动和核初始化时的额外开销，影响到算子性能表现。\
 因此，需要针对昇腾平台特性修改分核逻辑。最推荐的做法是**将分核的数量直接固定为硬件的物理核数**，在核内做更为细致的数据分块。对于逻辑核相互独立且通过IR安全分析的kernel，后端默认开启的AutoBlockify也可以把GPU式逻辑grid折叠到物理核上循环执行（受op黑名单、row coalescing等条件限制）；固定物理核数仍是更可控的持久化写法，未通过安全分析的kernel不会启用该折叠。
 
@@ -41,7 +41,7 @@ aicore_num = properties["num_aicore"]
 参考示例代码，先固定核数，再通过内部循环分批处理任务分块：
 
 ```python
-NUM_CORE = vectorcore_num  # 纯Vector算子使用 vectorcore_num；CV融合算子应使用 aicore_num
+NUM_CORE = vectorcore_num  # Use vectorcore_num for a vector-only operator and aicore_num for a fused Cube/Vector operator.
 grid = (NUM_CORE ,)
 _attn_fwd[grid](Q, K, V, M, Out, acc, scale, ...)
 
@@ -56,31 +56,31 @@ def _attn_fwd(Q, K, V, M, Out, acc, scale,
               BLOCK_N: tl.constexpr,
               STAGE: tl.constexpr
               ):
-    # 计算任务总量，将三维任务(Z,H,M)展平为一维总任务数
+    # Flatten the (Z, H, M) task grid to obtain the total number of tasks.
     NUM_BLOCKS_M = N_CTX // BLOCK_M
     NUM_BLOCKS = NUM_BLOCKS_M * Z * H
 
-    # 每个核根据自己标识选取要处理的任务
-    pid = tl.program_id(0)  # 当前核的唯一ID
-    NUM_CORE = tl.num_programs(0)  # 获取固定启动的总核数
-    # 循环规则：range(pid, NUM_BLOCKS, NUM_CORE) 实现"跨步分配任务"
-    # - 起始值pid：每个核从自己的ID开始取任务，避免任务重叠
-    # - 步长NUM_CORE：按总核数跨步，确保任务均匀分配到各个核
+    # Assign tasks to each core by its ID.
+    pid = tl.program_id(0)  # ID of the current core.
+    NUM_CORE = tl.num_programs(0)  # Total number of cores launched.
+    # range(pid, NUM_BLOCKS, NUM_CORE) distributes tasks in round-robin order.
+    # - Start at pid so each core gets a distinct first task.
+    # - Advance by NUM_CORE to distribute tasks evenly across cores.
     for block_idx in range(pid, NUM_BLOCKS, NUM_CORE):
-        # 计算每次任务的数据偏移
-        # 【核心：一维任务索引反向还原为原始多维索引】
-        # block_idx是展平后的一维任务索引，通过整除/取余拆分回原始维度
-        # 1.拆分Z+H合并轴 & M分块轴：
-        #   - 整除NUM_BLOCKS_M：提取Z+H合并轴的索引（task_hz_idx）
-        #   - 取余NUM_BLOCKS_M：提取M维度的分块索引（task_m_idx）
+        # Compute the data offsets for this task.
+        # Recover the original multidimensional indices from the flat task index.
+        # Use integer division and remainder to unpack block_idx.
+        # 1. Separate the combined Z and H dimensions from the M tile index.
+        #   - Divide by NUM_BLOCKS_M to obtain the combined Z and H index, task_hz_idx.
+        #   - Take the remainder modulo NUM_BLOCKS_M to obtain the M tile index, task_m_idx.
         task_hz_idx = block_idx // NUM_BLOCKS_M
         task_m_idx = block_idx % NUM_BLOCKS_M
-        # 2.拆分Z+H合并轴为原始Z轴和H轴：
-        #   - 整除H：还原Z轴索引（off_z）
-        #   - 取余H：还原H轴索引（off_h）
+        # 2. Split the combined index into Z and H.
+        #   - Divide by H to recover the Z index, off_z.
+        #   - Take the remainder modulo H to recover the H index, off_h.
         off_z = task_hz_idx // H
         off_h = task_hz_idx % H
-        # 3.计算数据偏移量：根据还原的Z/H索引，定位Q/K/V张量中对应的数据起始位置
+        # 3. Use the Z and H indices to locate the start of the task's Q, K, and V data.
         qvk_offset = off_z.to(tl.int64) * stride_qz + off_h.to(tl.int64) * stride_qh
 ```
 
@@ -98,18 +98,18 @@ import triton.language as tl
 def add_kernel(x_ptr,
                y_ptr,
                out_ptr,
-               n,  # 元素总数量。
-               BLOCK_SIZE: tl.constexpr,  # 分块元素数量。
+               n,  # Total number of elements.
+               BLOCK_SIZE: tl.constexpr,  # Number of elements per block.
                ):
     pid = tl.program_id(0)
     NUM_CORE = tl.num_programs(0)
     NUM_BLOCKS = tl.cdiv(n, BLOCK_SIZE)
     for block_idx in range(pid, NUM_BLOCKS, NUM_CORE):
         block_start = block_idx * BLOCK_SIZE
-        # 分块大小为 BLOCK_SIZE
+        # Each block contains BLOCK_SIZE elements.
         offsets = block_start + tl.arange(0, BLOCK_SIZE)
         mask = offsets < n
-        # 加载 x,y 数据到片上内存
+        # Load x and y into on-chip memory.
         x = tl.load(x_ptr + offsets, mask=mask)
         y = tl.load(y_ptr + offsets, mask=mask)
 
@@ -135,8 +135,8 @@ def add_kernel(x_ptr,
 
 ```python
 # conv_state = tensor([2048, 3], bfloat16)
-conv_state = tl.load(conv_state_ptr + conv_batch_offs * conv_batch_stride + doffs * 3 + tl.arange(0, 2048 * 3)) # 当成1D tensor load，此时由于numel对齐，不会自动补齐。
-conv_state_T = conv_state.reshape(128, 16 * 3).trans().reshape(16, 3 * 128).trans().reshape(3 * 2048,) # 长轴(2048)裂出一根对齐轴(16)借给短轴(3)，从而让两个轴都对齐
+conv_state = tl.load(conv_state_ptr + conv_batch_offs * conv_batch_stride + doffs * 3 + tl.arange(0, 2048 * 3)) # Load as a one-dimensional tensor. The element count is aligned, so no padding is inserted.
+conv_state_T = conv_state.reshape(128, 16 * 3).trans().reshape(16, 3 * 128).trans().reshape(3 * 2048,) # Split a factor of 16 from the long dimension (2048) and combine it with the short dimension (3) to align both.
 ```
 
 ### 先将数据搬运到UB上，再从UB中select目标值
@@ -163,9 +163,9 @@ def pick_kernel(
     idx = tl.load(idx_ptr + rn * stride_idx)
     mask = idx < M
 
-    # 原先写法
+    # Original load.
     # val = tl.load(x_ptr + idx * stride_x, mask=mask)
-    # 修改后写法
+    # Revised load.
     rm = tl.arange(0, M)
     x_shared = tl.load(x_ptr + rm * stride_x)  # [M]
     val = tl.gather(x_shared, idx, 0)
@@ -193,7 +193,7 @@ def pick_kernel(
 
 ### 存算并行
 
-Triton Ascend支持两种数据处理模式：存算串行和存算并行。
+Triton Ascend支持两种数据处理模式：存算串行和存算并行。串行模式先搬运数据再计算；并行模式让一个数据块的计算与另一块的数据搬运在时间上重叠。
 
 存算串行：先从全局内存搬运数据到片上内存，完成计算后，再搬运下一批数据。这种方式存在明显的空闲等待时间，效率较低。
 
@@ -216,12 +216,12 @@ AI Core进行计算的时候要先将数据搬运至片上内存，而片上内�
     pid = tl.program_id(axis=0)
 +   base_offset = pid * BLOCK_SIZE
 
-+   # 计算需要处理的块的总数
++   # Compute the total number of blocks to process.
 +   num_sub_blocks = tl.cdiv(BLOCK_SIZE, BLOCK_SIZE_SUB)
 
-+   # 针对每个子块进行循环处理
++   # Loop over the sub-blocks.
 +   for sub_block_idx in range(num_sub_blocks):
-+       # 计算当前子块的偏移量
++       # Compute the offset for this sub-block.
 +       sub_offset = base_offset + sub_block_idx * BLOCK_SIZE_SUB
 +       offsets = sub_offset + tl.arange(0, BLOCK_SIZE_SUB)
 -       offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
@@ -260,12 +260,12 @@ AI Core进行计算的时候要先将数据搬运至片上内存，而片上内�
     import triton.language as tl
 
     @triton.autotune(
-    configs=[ # 待测试的参数配置列表，参数候选值需要是2的幂次
+    configs=[ # Configurations to benchmark. Use powers of two for the candidate block sizes.
             triton.Config({'BLOCK_SIZE': 128}),
             triton.Config({'BLOCK_SIZE': 256}),
             triton.Config({'BLOCK_SIZE': 512}),
         ],
-        key=['n_elements'], # 调优维度：参数取值依赖的输入维度
+        key=['n_elements'], # Retune when the input dimensions listed in the key change.
     )
     @triton.jit
     def add_kernel(x_ptr, y_ptr, output_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
@@ -288,7 +288,7 @@ AI Core进行计算的时候要先将数据搬运至片上内存，而片上内�
 
 ### 进阶：使用max_autotune自动调优
 
-对于Ascend NPU算子，要想达到最优性能，除BLOCK_SIZE外，还需调优num_stages、enable_hivm_auto_cv_balance、tile_mix_vector_loop等多个硬件相关参数。若使用 @triton.autotune手动枚举所有组合，会导致配置列表爆炸式增长，代码难以维护。
+对于Ascend NPU算子，要想达到最优性能，除BLOCK_SIZE外，还需调优num_stages、enable_hivm_auto_cv_balance、tile_mix_vector_loop等多个硬件相关参数；各参数的作用、取值及架构限制见[环境变量与编译选项参考](../environment_variable_and_compiler_options_reference.md)。若使用 @triton.autotune手动枚举所有组合，会导致配置列表爆炸式增长，代码难以维护。
 
 max_autotune是专为Ascend NPU设计的扩展装饰器（位于triton.backends.ascend.runtime），允许用户仅提供基础配置，其余调优参数以列表形式传入，装饰器自动生成全部组合的Config列表。
 
@@ -307,8 +307,8 @@ max_autotune是专为Ascend NPU设计的扩展装饰器（位于triton.backends.
             triton.Config({'BLOCK_SIZE': 256}, num_stages=2),
         ],
         key=['n_elements'],
-        kernel_type="vector",           # 算子类型，支持 cube/mixcv/vector，默认 mixcv
-        enable_ubuf_saving=[True, False] # 可选，默认已包含
+        kernel_type="vector",           # Kernel type: cube, mixcv, or vector. The default is mixcv.
+        enable_ubuf_saving=[True, False] # Optional. Included by default.
     )
     @triton.jit
     def add_kernel(x_ptr, y_ptr, output_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
@@ -344,7 +344,7 @@ large or block number is more than what user expect due to multi-buffer feature 
 
 1. **触发阶段：** 该错误发生在核函数编译期——昇腾后端在将MLIR转换为二进制阶段失败，而非程序运行期；编译失败意味着核函数未生成可执行二进制。
 
-2. **直接原因：** 编译器估算单个tile所需UB为3072256 bit，而硬件可用UB上限为1572864 bit（Atlas A2系列产品，即192 KB），需求量超出上限1499392 bit（3072256 − 1572864 = 1499392），约为可用容量的1.95倍，因此判定ub overflow。
+2. **直接原因：** 编译器估算单个tile所需UB为3072256 bit，而硬件可用UB上限为1572864 bit（Atlas A2系列产品，即 192 KiB），需求量超出上限1499392 bit（3072256 − 1572864 = 1499392），约为可用容量的1.95倍，因此判定ub overflow。
 
 3. **根本原因：** ①块大小参数（如BLOCK_SIZE）过大，单个tile元素数过多；②编译器默认开启multi-buffer存算并行（编译器侧配置项为`multiBuffer=True`，用户在`triton.Config`或kernel launch中通过`multibuffer`参数控制，默认开启），为搬运与计算的流水重叠创建多份张量副本，部分算子需要额外local buffer，使UB占用成倍放大；③核函数内中间张量过多，累积占用超过上限。
 
@@ -356,7 +356,7 @@ large or block number is more than what user expect due to multi-buffer feature 
 | `[ConvertLinalgIRToBinary] encounters error`、`Failed to run BishengHIR pipeline` | 昇腾后端在MLIR到二进制的转换阶段失败 |
 | `ub overflow` | UB（统一缓冲区）溢出：编译期估算的片上缓冲区需求量超过硬件容量上限 |
 | `requires 3072256 bits` | 本次编译中单个tile所需的UB位数：3072256 bit（约375 KB） |
-| `1572864 bits available` | 当前硬件可用UB上限：1572864 bit，即192 KB（Atlas A2系列产品） |
+| `1572864 bits available` | 当前硬件可用UB上限：1572864 bit，即 192 KiB（Atlas A2系列产品） |
 | `multi-buffer feature is enabled and some ops need extra local buffer` | 编译器提示：multi-buffer（存算并行多缓冲）已开启，部分算子需要额外local buffer副本，会放大UB占用 |
 
 #### 解决步骤
@@ -386,10 +386,10 @@ large or block number is more than what user expect due to multi-buffer feature 
         pid = tl.program_id(axis=0)
         base_offset = pid * BLOCK_SIZE
 
-        # 计算当前program需要处理的子块总数
+        # Compute how many sub-blocks this program must process.
         num_sub_blocks = tl.cdiv(BLOCK_SIZE, BLOCK_SIZE_SUB)
 
-        # 按序列维度循环分块：每次只搬运/计算BLOCK_SIZE_SUB个元素
+        # Tile the sequence dimension. Load and process only BLOCK_SIZE_SUB elements per iteration.
         for sub_block_idx in range(num_sub_blocks):
             sub_offset = base_offset + sub_block_idx * BLOCK_SIZE_SUB
             offsets = sub_offset + tl.arange(0, BLOCK_SIZE_SUB)
@@ -459,8 +459,8 @@ UB占用估算示例：65536个float32元素（4Byte）、双缓冲（2份）时
 ### 开发步骤与要点
 
 1. 确定算子功能
-    -明确输入/输出张量的形状、数据类型（float16/float32/int32等）。
-    -确认是否需要广播、边界处理。
+    - 明确输入/输出张量的形状、数据类型（float16/float32/int32等）。
+    - 确认是否需要广播、边界处理。
 
 2. 编写核函数（kernel）
     单核运算通常对应块级的数据处理。
@@ -469,14 +469,14 @@ UB占用估算示例：65536个float32元素（4Byte）、双缓冲（2份）时
     ```python
 
     @triton.jit
-    def add_kernel(x_ptr, # 指向第一个输入向量的指针。
-        y_ptr, # 指向第二个输入向量的指针。
-        output_ptr, # output 向量的指针。
-        n_elements, # 向量的大小。
-        BLOCK_SIZE: tl.constexpr, # 每个程序需要处理的元素个数。
-        # 注意：constexpr属性表示它可以被用作shape值。
+    def add_kernel(x_ptr, # Pointer to the first input vector.
+        y_ptr, # Pointer to the second input vector.
+        output_ptr, # Pointer to the output vector.
+        n_elements, # Number of elements in each vector.
+        BLOCK_SIZE: tl.constexpr, # Number of elements each program processes.
+        # constexpr allows BLOCK_SIZE to be used as a shape.
     ):
-        pid = tl.program_id(axis=0) # 我们使用一维发射网格，所以axis是0。
+        pid = tl.program_id(axis=0) # Use axis 0 for the one-dimensional launch grid.
         block_start = pid * BLOCK_SIZE
         offsets = block_start + tl.arange(0, BLOCK_SIZE)
         mask = offsets < n_elements
@@ -534,26 +534,26 @@ UB占用估算示例：65536个float32元素（4Byte）、双缓冲（2份）时
     例：
 
     ```python
-    BLOCK_SIZE = 256  # 256 * 4 Byte = 1024 Byte，对齐良好
+    BLOCK_SIZE = 256  # 256 elements at 4 bytes each give an aligned 1024-byte block.
 
     @triton.jit
     def vec_add_kernel(X, Y, Z, N,
                     BLOCK_SIZE: tl.constexpr):
         pid = tl.program_id(axis=0)
 
-        # 计算当前 block 负责的 index 范围
+        # Compute the range of indices assigned to this block.
         offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
 
-        # mask 防止越界
+        # Mask out indices beyond the end of the tensor.
         mask = offsets < N
 
-        # 连续访存：offsets 是连续的
+        # Consecutive offsets give contiguous memory accesses.
         x = tl.load(X + offsets, mask=mask)
         y = tl.load(Y + offsets, mask=mask)
 
         z = x + y
 
-        # 连续写回
+        # Store the output contiguously.
         tl.store(Z + offsets, z, mask=mask)
 
 
@@ -561,10 +561,10 @@ UB占用估算示例：65536个float32元素（4Byte）、双缓冲（2份）时
         assert x.numel() == y.numel()
         N = x.numel()
 
-        # 分配对齐内存（PyTorch 默认已经对齐到 64 字节）
+        # Allocate aligned memory. PyTorch provides 64-byte alignment by default.
         z = torch.empty_like(x)
 
-        # grid：每个 block 处理 BLOCK_SIZE 个元素
+        # Each block processes BLOCK_SIZE elements.
         grid = lambda meta: (triton.cdiv(N, meta['BLOCK_SIZE']),)
 
         vec_add_kernel[grid](x, y, z, N, BLOCK_SIZE=BLOCK_SIZE)
@@ -578,9 +578,9 @@ UB占用估算示例：65536个float32元素（4Byte）、双缓冲（2份）时
     例：
 
     ```python
-    BLOCK_M = 64   # 每个 block 处理 64 行
-    BLOCK_N = 64   # 每个 block 处理 64 列
-    BLOCK_K = 32   # 内部累加维度
+    BLOCK_M = 64   # Each block processes 64 rows.
+    BLOCK_N = 64   # Each block processes 64 columns.
+    BLOCK_K = 32   # Tile size along the reduction dimension.
 
     @triton.jit
     def matmul_kernel(
@@ -591,18 +591,18 @@ UB占用估算示例：65536个float32元素（4Byte）、双缓冲（2份）时
         stride_cm, stride_cn,
         BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr
     ):
-        pid_m = tl.program_id(0)  # block 在 M 方向的 id
-        pid_n = tl.program_id(1)  # block 在 N 方向的 id
+        pid_m = tl.program_id(0)  # Block ID along M.
+        pid_n = tl.program_id(1)  # Block ID along N.
 
-        # 当前 block 对应的起始坐标
+        # Starting coordinates of this block.
         offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
         offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
         offs_k = tl.arange(0, BLOCK_K)
 
-        # 初始化累加器
+        # Initialize the accumulator.
         acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
 
-        # 循环分块计算
+        # Compute the product one tile at a time.
         for k in range(0, K, BLOCK_K):
             a = tl.load(
                 A + (offs_m[:, None] * stride_am + (offs_k[None, :] + k) * stride_ak),
@@ -616,7 +616,7 @@ UB占用估算示例：65536个float32元素（4Byte）、双缓冲（2份）时
             )
             acc += tl.dot(a, b)
 
-        # 写回结果
+        # Store the result.
         c = C + (offs_m[:, None] * stride_cm + offs_n[None, :] * stride_cn)
         tl.store(c, acc, mask=(offs_m[:, None] < M) & (offs_n[None, :] < N))
     ```
@@ -636,11 +636,11 @@ def matmul_kernel(a_ptr, b_ptr, c_ptr, M, N, K,
                   stride_bk, stride_bn,
                   stride_cm, stride_cn,
                   BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr):
-    # 1. 任务划分：计算当前 Block 在 M 和 N 维度上的坐标
+    # 1. Find this block's coordinates along M and N.
     pid_m = tl.program_id(0)
     pid_n = tl.program_id(1)
 
-    # 2. 定义块指针（Block Pointers），处理多维步长（Strides）
+    # 2. Define block pointers with strides for each dimension.
     offs_am = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     offs_bn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     offs_k = tl.arange(0, BLOCK_K)
@@ -648,7 +648,7 @@ def matmul_kernel(a_ptr, b_ptr, c_ptr, M, N, K,
     a_ptrs = a_ptr + offs_am[:, None] * stride_am + offs_k[None, :] * stride_ak
     b_ptrs = b_ptr + offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn
 
-    # 3. 循环迭代 K 维度进行累加计算
+    # 3. Accumulate over tiles of the K dimension.
     accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
     for k in range(0, K, BLOCK_K):
         a = tl.load(a_ptrs, mask=(offs_am[:, None] < M) & (offs_k[None, :] + k < K), other=0.0)
@@ -686,15 +686,15 @@ grid = lambda meta: (triton.cdiv(M, meta['BLOCK_M']), triton.cdiv(N, meta['BLOCK
 ```python
 @triton.jit
 def batched_matmul_kernel(a_ptr, b_ptr, c_ptr, M, N, K, B, ...):
-    # 获取当前 Batch 的索引
+    # Get the current batch index.
     pid_b = tl.program_id(2)
 
-    # 根据 Batch 索引计算全局内存的基地址偏移
+    # Offset each base pointer to the start of this batch.
     a_batch_ptr = a_ptr + pid_b * M * K
     b_batch_ptr = b_ptr + pid_b * K * N
     c_batch_ptr = c_ptr + pid_b * M * N
 
-    # 后续 M、N、K 维度的切分与二维 GEMM 完全一致，只需替换基地址指针即可
+    # The M, N, and K tiling matches the two-dimensional GEMM. Only the base pointers change.
     # ...
 ```
 

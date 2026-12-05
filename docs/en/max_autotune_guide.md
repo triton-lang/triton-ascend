@@ -60,8 +60,8 @@ Total configuration count: `2 × 2 × 2 × 2 × 2 = 32` configurations.
 
 `max_autotune` essentially calls `get_max_configs` to expand base configurations first, then passes the expanded configuration list to the standard `@triton.autotune`. Therefore:
 
-- All parameters supported by `@triton.autotune` (`key`, `prune_configs_by`, `reset_to_zero`, etc.) are also valid in `max_autotune`;
-- `max_autotune` additionally provides the `kernel_type` parameter and `**tuning_params` tuning parameter space;
+- `max_autotune` forwards shared parameters such as `key`, `prune_configs_by`, and `reset_to_zero` to `@triton.autotune`.
+- `max_autotune` uses `kernel_type` and `**tuning_params` to expand candidate configurations. For a mixed Cube/Vector kernel, use `kernel_type="mixcv"` with `max_autotune`. The explicit automatic tiling hint for the same kernel in `@triton.autotune` is `hints={"kernel_type": "mix"}`.
 - The benchmarking, selection, and caching are still performed by `@triton.autotune`.
 
 ### 3. Must Import Ascend Backend Extension
@@ -92,8 +92,8 @@ from triton.backends.ascend.runtime import max_autotune
 
 ### Kernel Type Description
 
-- **cube**: Pure cube (matrix multiplication-like) operators, supporting the fewest tuning parameters;
-- **vector**: Pure vector operators, only supporting `num_stages` and `enable_ubuf_saving`;
+- **cube**: Matrix multiplication and other Cube operators. Supported options include `num_stages`, `multibuffer_mode`, `unit_flag` and `limit_auto_multi_buffer_of_local_buffer`;
+- **vector**: Pure vector operators, supporting `num_stages`, `multibuffer_mode` and `enable_ubuf_saving`;
 - **mixcv**: Mixed cube+vector operators (default type), supporting the most complete set of tuning parameters.
 
 ## Parameter Value Priority and Expansion Logic
@@ -124,7 +124,7 @@ def kernel(...):
 
 Expansion process:
 
-1. `kernel_type="vector"` supports parameters `num_stages` and `enable_ubuf_saving`;
+1. `kernel_type="vector"` supports the `num_stages` and `enable_ubuf_saving` parameters used in this example;
 2. `num_stages` is provided in `tuning_params` as `[1, 2]`, with highest priority;
 3. `enable_ubuf_saving` is not provided, using default value `[True]`;
 4. Cartesian product expansion yields 2 configurations.
@@ -193,7 +193,7 @@ enable_hivm_auto_cv_balance=True  # Will cause validation error
 The number of expanded configurations equals:
 Base configuration count × Π(length of each tuning_param list)
 
-For example, 2 base configurations × 3 parameters (list lengths of 2, 3, 2) = 12 expanded configurations.
+For example, 2 base configurations and 3 parameters with list lengths 2, 3, and 2 produce 2 × 2 × 3 × 2 = 24 expanded configurations.
 
 Too many configurations will increase the initial tuning time. It is recommended to reasonably control the parameter space based on actual needs.
 
@@ -283,7 +283,7 @@ def vector_kernel(...):
 
 `max_autotune` is an advanced autotuning tool provided by Triton Ascend, suitable for the following scenarios:
 
-1. Known Tiling parameter space, want to reduce the workload of manually enumerating configurations;
+1. You know which tile sizes to try and want to avoid enumerating every configuration by hand;
 2. Need to jointly tune multiple Ascend compilation parameters (such as `num_stages`, `enable_hivm_auto_cv_balance`, etc.);
 3. Want to batch generate candidate configurations through Cartesian product.
 

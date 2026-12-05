@@ -36,7 +36,8 @@ using namespace mlir;
 using namespace triton;
 
 // Functions that should use at most double buffering.
-static const llvm::SmallVector<llvm::StringRef> kBlacklistFuncNames = {};
+static const llvm::SmallVector<llvm::StringRef> kBlacklistFuncNames = {
+    "_swa_paged_decode_kernel", "paged_decode_fd_kernel"};
 
 static constexpr const char *DEBUG_TYPE = "pre-check-disable-preload";
 #define DBGS() (llvm::dbgs() << '[' << DEBUG_TYPE << "] ")

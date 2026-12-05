@@ -538,11 +538,11 @@ collectKeepOpsFromCube(Block *block, SmallVector<Operation *> toProcess,
 
 // Cube producers have already been bypassed when their users become ready.
 // Defer joins with a later matmul until that matmul's own vector stage.
-static SetVector<Operation *> collectKdaVectorStage(
-    Block *block, const SmallVector<Operation *> &group,
-    const DenseMap<Operation *, bool> &visited,
-    const CVPipeline::MemoryDependenceGraph &memGraph,
-    ComputeBlockIdManager &bm) {
+static SetVector<Operation *>
+collectKdaVectorStage(Block *block, const SmallVector<Operation *> &group,
+                      const DenseMap<Operation *, bool> &visited,
+                      const CVPipeline::MemoryDependenceGraph &memGraph,
+                      ComputeBlockIdManager &bm) {
   DependencyHelper deps{memGraph};
   SmallVector<std::pair<int, Operation *>> consumers;
   std::optional<int> firstId;
@@ -591,7 +591,8 @@ void reverseRefineFuseGroup(Block *block,
                             ComputeBlockIdManager &bm) {
   auto func = block->getParentOp()->getParentOfType<func::FuncOp>();
   if (func && func.getSymName() == "chunk_kda_bwd_kernel_intra") {
-    auto keep = collectKdaVectorStage(block, nowFuseGroup, visited, memGraph, bm);
+    auto keep =
+        collectKdaVectorStage(block, nowFuseGroup, visited, memGraph, bm);
     if (!keep.empty() && keep.size() < nowFuseGroup.size()) {
       evictAndRestoreState(block, keep, nowFuseGroup, visited, candidates,
                            indegree, memGraph);

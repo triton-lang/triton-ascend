@@ -603,7 +603,15 @@ static void emitStaticHeadEarly(OpBuilder &b, Location loc, Value other,
   Value alignUp = b.create<arith::MinSIOp>(loc, alignRaw, paddedVal);
   // alignDown = valid & ~(H - 1)  (256B-aligned base)
   Value alignDown = b.create<arith::AndIOp>(loc, validClamped, hAlignMaskVal);
-  Value headSize = b.create<arith::SubIOp>(loc, alignUp, alignDown);
+  // [FIX] The head must cover a FULL vector width H so the NPUIR vectorizer
+  // keeps a real vector store (vstsx1). (alignUp - alignDown) is only H when
+  // valid sits exactly at the end of the block; for a short head (e.g. 8
+  // elements) it falls back to the sub-vector vstus.post path that folds the
+  // predicate to a NOP. Fill min(H, padded - alignDown) and let the tail fill
+  // (and the copy for the overlap) overwrite the excess - same value.
+  Value hVal = b.create<arith::ConstantOp>(loc, b.getIndexAttr(H));
+  Value room = b.create<arith::SubIOp>(loc, paddedVal, alignDown);
+  Value headSize = b.create<arith::MinSIOp>(loc, hVal, room);
   auto headView = b.create<memref::SubViewOp>(
       loc, localMem, ArrayRef<OpFoldResult>{alignDown},
       ArrayRef<OpFoldResult>{headSize},

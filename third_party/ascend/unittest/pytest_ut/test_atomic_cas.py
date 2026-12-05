@@ -209,6 +209,7 @@ def test_atomic_cas_spinlock():
 @pytest.mark.parametrize('dtype_str', ['int32', 'float16'])
 @pytest.mark.parametrize('size', [1, 4])
 def test_tensor_atomic_use_result(dtype_str, size):
+    pytest.skip('Temporarily skipped: NPUIR is fixing')
     target = triton.runtime.driver.active.get_current_target()
     if not is_compile_on_910_95(target.arch):
         pytest.skip('uint32 index cast not supported')

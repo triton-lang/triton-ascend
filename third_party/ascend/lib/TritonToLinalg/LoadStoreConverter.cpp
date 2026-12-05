@@ -618,7 +618,6 @@ static void emitStaticHeadEarly(OpBuilder &b, Location loc, Value other,
       ArrayRef<OpFoldResult>{b.getIndexAttr(1)});
   if (group >= 0) {
     headView->setAttr(kTailFillGroupAttr, b.getI64IntegerAttr(group));
-    headView->setAttr(kTailFillAttr, b.getUnitAttr());
   }
   b.create<linalg::FillOp>(loc, ValueRange{other},
                            ValueRange{headView.getResult()});
@@ -669,7 +668,6 @@ static void emitDynamicTailSegments(OpBuilder &b, Location loc, Value other,
         ArrayRef<OpFoldResult>{b.getIndexAttr(1)});
     if (group >= 0) {
       headView->setAttr(kTailFillGroupAttr, b.getI64IntegerAttr(group));
-      headView->setAttr(kTailFillAttr, b.getUnitAttr());
     }
     b.create<linalg::FillOp>(loc, ValueRange{other},
                              ValueRange{headView.getResult()});
@@ -683,7 +681,6 @@ static void emitDynamicTailSegments(OpBuilder &b, Location loc, Value other,
       ArrayRef<OpFoldResult>{b.getIndexAttr(1)});
   if (group >= 0) {
     subView->setAttr(kTailFillGroupAttr, b.getI64IntegerAttr(group));
-    subView->setAttr(kTailFillAttr, b.getUnitAttr());
   }
   b.create<linalg::FillOp>(loc, ValueRange{other},
                            ValueRange{subView.getResult()});
@@ -1333,7 +1330,6 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
       if (tailFillGroup >= 0) {
         dstSubView->setAttr(kTailFillGroupAttr,
                             rewriter.getI64IntegerAttr(tailFillGroup));
-        dstSubView->setAttr(kPrefixCopyAttr, rewriter.getUnitAttr());
       }
       // [HEAD-EARLY] Static unaligned mask: emit the head from an aligned
       // base BEFORE the copy, so the NPUIR vectorizer keeps a real vector

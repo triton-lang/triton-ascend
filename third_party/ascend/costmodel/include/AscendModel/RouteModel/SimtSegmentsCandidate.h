@@ -44,11 +44,13 @@ inline std::optional<Geometry> match(Operation *op) {
   Value value, address, mask;
   auto load = dyn_cast<triton::LoadOp>(op);
   if (load) {
-    if (load.getIsVolatile() || load.getCache() != triton::CacheModifier::NONE ||
+    if (load.getIsVolatile() ||
+        load.getCache() != triton::CacheModifier::NONE ||
         load.getEvict() != triton::EvictionPolicy::NORMAL ||
         !load.getBoundaryCheck().empty() || !load.getResult().hasOneUse())
       return std::nullopt;
-    auto consumer = dyn_cast<triton::StoreOp>(*load.getResult().getUsers().begin());
+    auto consumer =
+        dyn_cast<triton::StoreOp>(*load.getResult().getUsers().begin());
     if (!consumer || consumer.getValue() != load.getResult() ||
         consumer->getBlock() != op->getBlock())
       return std::nullopt;
@@ -59,7 +61,8 @@ inline std::optional<Geometry> match(Operation *op) {
     auto store = dyn_cast<triton::StoreOp>(op);
     if (!store || store.getCache() != triton::CacheModifier::NONE ||
         store.getEvict() != triton::EvictionPolicy::NORMAL ||
-        !store.getBoundaryCheck().empty() || !store.getValue().getDefiningOp<triton::LoadOp>())
+        !store.getBoundaryCheck().empty() ||
+        !store.getValue().getDefiningOp<triton::LoadOp>())
       return std::nullopt;
     value = store.getValue();
     address = store.getPtr();
@@ -107,7 +110,8 @@ inline std::optional<Geometry> match(Operation *op) {
   if (!named(expanded, "tt.expand_dims") || expanded->getNumOperands() != 1 ||
       !axis(expanded, 1))
     return std::nullopt;
-  auto indexType = dyn_cast<RankedTensorType>(expanded->getOperand(0).getType());
+  auto indexType =
+      dyn_cast<RankedTensorType>(expanded->getOperand(0).getType());
   if (!expanded->getOperand(0).getDefiningOp<triton::LoadOp>() || !indexType ||
       indexType.getRank() != 1 || indexType.getDimSize(0) != r ||
       !indexType.getElementType().isSignlessInteger(32))
@@ -129,8 +133,7 @@ inline double fittedStageCycles(const Geometry &g, int64_t factor) {
   const double bytes512 = (4.0 * g.rows * g.columns) / 512.0;
   if (factor == 1 && !g.isLoad) {
     // CLOCK fit converted by the same-host, same-card observed slope.
-    return 90.89628013415748 +
-           2.142226752600542 * std::min(bytes512, 8.0) +
+    return 90.89628013415748 + 2.142226752600542 * std::min(bytes512, 8.0) +
            4.453014597025224 * (4.0 * g.columns / 512.0);
   }
   // SYS1000 from matched device-event A/B. A higher F in this scope is a
@@ -161,7 +164,8 @@ inline bool priceCompatibleSchedule(const StageRoutePlan &plan, int64_t factor,
     return false;
   if (factor == 1)
     return plan.runtimeFullGroupCount == 1 && plan.runtimeTailProgramCount == 0;
-  return options.compileOn91095 && options.wholeKernelSuperblockMaterializable &&
+  return options.compileOn91095 &&
+         options.wholeKernelSuperblockMaterializable &&
          options.physicalVectorCoreCountHint == 56 &&
          plan.runtimeFullGroupCount == 0 && plan.runtimeTailProgramCount == 1;
 }
@@ -250,8 +254,9 @@ inline bool apply(const StagePartition &partition, const StageCostTable &table,
     bool preserved = true;
     for (size_t i = 0; i < plan.logicalStageCycles.size(); ++i) {
       auto quote = quotes.find(i);
-      const double expected = quote == quotes.end() ? baseline.logicalStageCycles[i]
-                                                   : quote->second;
+      const double expected = quote == quotes.end()
+                                  ? baseline.logicalStageCycles[i]
+                                  : quote->second;
       preserved &= std::abs(plan.logicalStageCycles[i] - expected) < 1.e-8;
     }
     if (!preserved)

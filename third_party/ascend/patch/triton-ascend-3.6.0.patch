@@ -1198,7 +1198,7 @@ index 582cd876c..034fe0f87 100644
  @core._tensor_member_fn
  def exp(x, _semantic=None):
 diff --git a/python/triton/language/semantic.py b/python/triton/language/semantic.py
-index 42bf7024f..0686d618f 100644
+index 42bf7024f..5bdd17f45 100644
 --- a/python/triton/language/semantic.py
 +++ b/python/triton/language/semantic.py
 @@ -66,6 +66,8 @@ class TritonSemantic(Generic[TensorTy]):
@@ -1473,26 +1473,7 @@ index 42bf7024f..0686d618f 100644
          return ret
  
      def load(self, ptr: TensorTy, mask: Optional[TensorTy], other: Optional[TensorTy], boundary_check: Tuple,
-@@ -1267,14 +1376,15 @@ class TritonSemantic(Generic[TensorTy]):
-         ptr_ty = ptr.type.scalar
-         elt_ty = ptr_ty.element_ty
-
-+        # Cast to the logical element type before choosing its storage type.
-+        val = self.cast(val, elt_ty)
-+
-         # Treat `pointer_type<tl.int1>` as `pointer_type<tl.int8>`
-         if elt_ty == tl.int1:
-             elt_ty = tl.int8
-             ptr_ty = tl.pointer_type(elt_ty, ptr_ty.address_space)
-             ptr = self.cast(ptr, ptr_ty)
--
--        # Cast to target data type
--        val = self.cast(val, elt_ty)
-+            val = self.cast(val, elt_ty)
-
-         # Build IR
-         if mask is None:
-@@ -1481,7 +1591,10 @@ class TritonSemantic(Generic[TensorTy]):
+@@ -1481,7 +1590,10 @@ class TritonSemantic(Generic[TensorTy]):
              max_num_imprecise_acc: int, out_dtype: tl.dtype) -> TensorTy:
          assert lhs.type.is_block() and rhs.type.is_block()
  
@@ -1504,7 +1485,7 @@ index 42bf7024f..0686d618f 100644
              # All combinations of supported fp8 x fp8 are permitted
              pass
          else:
-@@ -1837,12 +1950,17 @@ class TritonSemantic(Generic[TensorTy]):
+@@ -1837,12 +1949,17 @@ class TritonSemantic(Generic[TensorTy]):
          is_signed = [arg.dtype.is_int_signed() for arg in args]
          return self.tensor(self.builder.create_print(prefix, hex, new_args, is_signed), tl.void)
  

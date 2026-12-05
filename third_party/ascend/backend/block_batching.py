@@ -124,11 +124,10 @@ def _available_vector_cores(fn, device):
     saved = cache.get("block_auto_vector_cores")
     if saved is None:
         from triton.runtime import driver
-        limit = os.getenv("NPU_DEVICE_LIMIT")
         properties = driver.active.utils.get_device_properties(device)
-        saved = (limit, properties["num_vectorcore"])
+        saved = properties["num_vectorcore"]
         cache["block_auto_vector_cores"] = saved
-    return saved[1]
+    return saved
 
 
 def _prepare_launch(fn, args, kwargs, grid, warmup, device, backend, binding=None):
@@ -180,12 +179,17 @@ def _prepare_launch(fn, args, kwargs, grid, warmup, device, backend, binding=Non
     # Decide before inspecting layouts or compiling anything to discover mode.
     if math.prod(extents) <= _available_vector_cores(fn, device):
         return baseline()
+    from triton.runtime.jit import compute_cache_key
+    kernels, key_cache = fn.device_caches[device][:2]
+    baseline_key = compute_cache_key(key_cache, specialization, _baseline_options(raw_options))
+    kernel = kernels.get(baseline_key + ":block_auto")
+    # A plain eager specialization also serves later grids. Do not trigger
+    # optional auto compilation merely because a warmed grid grows; existing
+    # automatic bundles retain their selection and grid-dependent CV policy.
+    if kernels.get(baseline_key) is not None and kernel is None:
+        return baseline()
     if binding is not None:
-        from triton.runtime.jit import compute_cache_key
-
-        kernels, key_cache = fn.device_caches[device][:2]
-        binding["baseline_key"] = compute_cache_key(key_cache, specialization, _baseline_options(raw_options))
-        kernel = kernels.get(binding["baseline_key"] + ":block_auto")
+        binding["baseline_key"] = baseline_key
         if not warmup and getattr(kernel, "_block_auto_static_decline", False):
             # A TTIR refusal needs no new tensor-layout or JSON contract.
             # Keep the bundle itself for launch hooks and public diagnostics.
@@ -351,7 +355,7 @@ class _BatchLaunchHandler:
             blocks = math.prod(grid)
             saved = fn.device_caches[device][1].get("block_auto_vector_cores")
             # Lists and callers without a bound runner retain the snapshot path.
-            if blocks == 1 or (saved is not None and blocks <= saved[1]):
+            if blocks == 1 or (saved is not None and blocks <= saved):
                 from .reuse.config import enabled
 
                 if not enabled():

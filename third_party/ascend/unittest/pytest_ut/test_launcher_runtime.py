@@ -469,6 +469,106 @@ def test_workspace_streams_and_queued_plan_ownership(monkeypatch, record_propert
 
 
 @triton.jit
+def _atomic_xchg_lock(val_ptr, target_ptr, old_ptr, n_elements, BLOCK: tl.constexpr):
+    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offsets < n_elements
+    val = tl.load(val_ptr + offsets, mask=mask)
+    old = tl.atomic_xchg(target_ptr + offsets, val, mask=mask)
+    tl.store(old_ptr + offsets, old, mask=mask)
+
+
+def _lock_instance(compiled):
+    from types import SimpleNamespace
+
+    metadata = compiled.metadata._asdict()
+    if not metadata.get("sync_block_lock_layout", 0):
+        metadata["sync_block_lock_layout"] = 1
+    return driver.NPULauncher(compiled.src, SimpleNamespace(**metadata))
+
+
+@pytest.mark.parametrize("taskqueue", [False, True])
+def test_sync_block_lock_is_released_after_execution(monkeypatch, taskqueue):
+    monkeypatch.setenv("TRITON_ENABLE_TASKQUEUE", str(taskqueue))
+    n, block = 256, 64
+    grid = (n // block, 1, 1)
+    val = torch.arange(1, n + 1, dtype=torch.int32, device="npu")
+    init_target = torch.arange(1000, 1000 + n, dtype=torch.int32, device="npu")
+    target = init_target.clone()
+    old = torch.full_like(target, -1)
+    compiled = _atomic_xchg_lock.warmup(val, target, old, n, BLOCK=block, grid=(n // block, ))
+    compiled._init_handles()
+    if not compiled.metadata.compile_on_910_95:
+        assert getattr(compiled.metadata, "sync_block_lock_layout", 0) > 0
+    instance = _lock_instance(compiled)
+    assert instance.launch_spec.ordered_locks > 0 or instance.launch_spec.unordered_locks > 0
+    args = (val, target, old, n, block)
+    _run(instance, compiled, args, grid=grid)
+    torch.npu.synchronize()
+    assert torch.equal(target.cpu(), val.cpu())
+    assert torch.equal(old.cpu(), init_target.cpu())
+    before = torch.npu.memory_allocated()
+    for _ in range(64):
+        _run(instance, compiled, args, grid=grid, barrier=False)
+    torch.npu.synchronize()
+    after = torch.npu.memory_allocated()
+    assert after <= before + 1024**2
+
+
+@pytest.mark.parametrize("taskqueue", [False, True])
+def test_sync_block_lock_npu_graph_capture_and_replay(monkeypatch, taskqueue):
+    from triton.backends.ascend.utils import is_cann_version_at_least
+    if not taskqueue and not is_cann_version_at_least(9, 1, 0):
+        pytest.skip("queue-disabled NPUGraph capture requires CANN >= 9.1 capture-state query")
+    monkeypatch.setenv("TRITON_ENABLE_TASKQUEUE", str(taskqueue))
+    n, block = 256, 64
+    grid = (n // block, 1, 1)
+    val = torch.arange(1, n + 1, dtype=torch.int32, device="npu")
+    init_target = torch.arange(1000, 1000 + n, dtype=torch.int32, device="npu")
+    target = init_target.clone()
+    old = torch.full_like(target, -1)
+    compiled = _atomic_xchg_lock.warmup(val, target, old, n, BLOCK=block, grid=(n // block, ))
+    compiled._init_handles()
+    if not compiled.metadata.compile_on_910_95:
+        assert getattr(compiled.metadata, "sync_block_lock_layout", 0) > 0
+    instance = _lock_instance(compiled)
+    assert instance.launch_spec.ordered_locks > 0 or instance.launch_spec.unordered_locks > 0
+    args = (val, target, old, n, block)
+    _run(instance, compiled, args, grid=grid)
+    torch.npu.synchronize()
+    assert torch.equal(target.cpu(), val.cpu())
+    assert torch.equal(old.cpu(), init_target.cpu())
+
+    target.copy_(init_target)
+    old.fill_(-1)
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        _run(instance, compiled, args, grid=grid, barrier=False)
+    torch.npu.synchronize()
+
+    # Evict NPUWorkspaceAllocator blocks and allocate eager workspaces before
+    # replaying the captured graph.
+    torch.npu.empty_cache()
+    generator = torch.Generator().manual_seed(17)
+    lhs = torch.randint(-2, 3, (256, 256), generator=generator).half().npu()
+    rhs = torch.randint(-2, 3, (256, 256), generator=generator).half().npu()
+    ref_mm = torch.matmul(lhs, rhs).cpu()
+    torch.npu.synchronize()
+
+    for _ in range(4):
+        target.copy_(init_target)
+        old.fill_(-1)
+        graph.replay()
+        torch.npu.synchronize()
+        assert torch.equal(target.cpu(), val.cpu())
+        assert torch.equal(old.cpu(), init_target.cpu())
+    assert torch.equal(torch.matmul(lhs, rhs).cpu(), ref_mm)
+    del graph
+    gc.collect()
+    torch.npu.synchronize()
+
+
+@triton.jit
 def _nested_copy(out, values):
     x, pair = values
     n, bias = pair

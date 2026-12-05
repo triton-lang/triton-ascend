@@ -48,7 +48,6 @@
 #include <acl/acl.h>
 #include <functional>
 #include <torch_npu/csrc/core/npu/NPUCachingAllocator.h>
-#include <torch_npu/csrc/core/npu/NPUWorkspaceAllocator.h>
 #include <torch_npu/csrc/framework/OpCommand.h>
 #endif
 
@@ -495,7 +494,13 @@ struct RetainedTensorHandle {
       : tensor(std::move(tensor)), kind(std::move(kind)), size(size),
         data(const_cast<void *>(this->tensor.storage().data())) {}
 
+  RetainedTensorHandle(std::shared_ptr<void> owned, std::string kind,
+                       uint64_t size)
+      : owned(std::move(owned)), kind(std::move(kind)), size(size),
+        data(this->owned.get()) {}
+
   at::Tensor tensor;
+  std::shared_ptr<void> owned;
   std::string kind;
   uint64_t size;
   void *data;
@@ -571,9 +576,15 @@ extern "C" void *triton_allocate_sync_block_lock(uint64_t size, void *stream,
     return nullptr;
   }
   *handle = nullptr;
-  auto tensor = at_npu::native::allocate_workspace(
-      size, reinterpret_cast<cann_stream>(stream));
-  return retainTensor(std::move(tensor), handle, "sync_block_lock", size);
+  void *data = triton_allocate_workspace_on_stream(size, stream);
+  if (data == nullptr) {
+    return nullptr;
+  }
+  std::shared_ptr<void> owned(data, triton_release_workspace);
+  auto *retained =
+      new RetainedTensorHandle(std::move(owned), "sync_block_lock", size);
+  *handle = retained;
+  return retained->data;
 }
 
 extern "C" void triton_release_retained_tensor(void *handle) {

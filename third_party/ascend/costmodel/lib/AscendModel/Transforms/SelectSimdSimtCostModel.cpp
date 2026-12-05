@@ -198,6 +198,11 @@ struct SelectSimdSimtCostModelPass
       analysisModule = *parsedAnalysisModule;
     }
 
+    // Never reuse a prior native-analysis carrier from the source IR.
+    analysisModule->removeAttr(
+        "ascend.costmodel.ordinary_store.main_route_capability_json");
+    analysisModule->removeAttr(
+        "ascend.costmodel.ordinary_load.route_capability_json");
     // Resolve launch facts in a private route-neutral view as well as in the
     // transformed analysis view. Do not specialize the production TTIR.
     OwningOpRef<ModuleOp> loopWorkloadModule;
@@ -240,6 +245,18 @@ struct SelectSimdSimtCostModelPass
           signalPassFailure();
           return;
         }
+        // Explicit native-analysis contract only. The main Python backend
+        // does not produce it, and no JIT/cache-hit safety is asserted here.
+        // Reserved transport attrs do not participate in the IR fingerprint.
+        if (!autoMode)
+          analysisModule->setAttr(
+              "ascend.costmodel.ordinary_store.main_route_capability_json",
+              StringAttr::get(analysisModule.getContext(),
+                              routeTransformCapabilityJSON.getValue()));
+        analysisModule->setAttr(
+            "ascend.costmodel.ordinary_load.route_capability_json",
+            StringAttr::get(analysisModule.getContext(),
+                            routeTransformCapabilityJSON.getValue()));
         if (failed(attachRuntimeScalarValues(analysisModule, *object)) ||
             (loopWorkloadModule &&
              failed(attachRuntimeScalarValues(*loopWorkloadModule, *object)))) {

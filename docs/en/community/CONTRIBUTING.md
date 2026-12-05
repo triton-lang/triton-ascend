@@ -1,5 +1,7 @@
 # Contributing Guidelines
 
+Follow these steps to prepare a change in a fork, run the relevant checks, and submit an issue or pull request for review.
+
 ## Getting Started
 
 - Fork the Triton Ascend repository on [GitHub](https://github.com/triton-lang/triton-ascend).
@@ -76,7 +78,7 @@ Please follow the coding guidelines below to keep Triton Ascend easy to develop,
    # pip install pre-commit
    pre-commit run --files {file1} {file2}
    git add xxx
-   git status #Check the updated files
+   git status  # Check the updated files
    git commit -s -m "your commit message"
    git push origin {your_new_branch_name}
    ```
@@ -127,7 +129,7 @@ Issue consultation:
 - Propose your idea as an issue on [GitHub](https://github.com/triton-lang/triton-ascend).
 - If the new feature to be developed requires extensive design details, you should also submit a design proposal.
 - After the issue discussion and design proposal review reach a consensus, proceed with fork development and submit a PR.
-- No PR is allowed until you receive 2+ LGTM (Looks Good To Me) from Approvers. Note that approvers are not allowed to add LGTM to their own PRs.
+- No PR is allowed until you receive 2+ LGTM (Looks Good To Me) from Approvers. Note that Approvers are not allowed to add LGTM to their own PRs.
 - After the PR is fully discussed, it will be merged, rejected, or abandoned based on the discussion result.
 
 ## Notes

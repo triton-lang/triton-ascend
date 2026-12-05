@@ -1,8 +1,10 @@
 # Version Release Policy
 
+Use the versioning rules, branch lifecycle and compatibility matrix below to interpret a release number and check the supported software versions.
+
 ## Version Numbering
 
-Triton Ascend follows [PEP 440](https://peps.python.org/pep-0440/) version specification, with version numbers aligned with upstream Triton: `vMAJOR.MINOR.PATCH[rcN][.postN]`
+Triton Ascend follows [PEP 440](https://peps.python.org/pep-0440/) version specification, with version numbers aligned with upstream Triton: `MAJOR.MINOR.PATCH[rcN][.postN]`
 
 - **MAJOR.MINOR**: Corresponds one-to-one with upstream Triton versions, e.g., Triton Ascend `3.2` is based on Triton `3.2`
 - **PATCH**: Triton Ascend's `PATCH` version may be higher than upstream Triton, used for issue fixes or improvements at the `MAJOR.MINOR` level, e.g., both Triton Ascend `3.2.0` and `3.2.1` are based on Triton `3.2.0`
@@ -33,7 +35,7 @@ Maintenance branch statuses include:
 | ----------------- | -------- | ---------------- | ----------------------------------- | ------------ |
 | `main`            | `Active`   | `3.6.0`          | /                                   | /            |
 | `release/3.2.1` | `Active`   | `3.2.0`          | `3.2.1`                             | /            |
-| `release/3.2.x` | `Maintenance`   | `3.2.0`          | `3.2.0rc2`，`3.2.0rc3`，`3.2.0rc4`，`3.2.0` | /            |
+| `release/3.2.x` | `Maintenance`   | `3.2.0`          | `3.2.0rc2`, `3.2.0rc3`, `3.2.0rc4`, `3.2.0` | /            |
 
 ## Release Cycle
 
@@ -47,9 +49,9 @@ Maintenance branch statuses include:
 | ---------- | ------------------------ |
 | 2026-05-06 | Released stable version `3.2.1`   |
 | 2026-01-21 | Released stable version `3.2.0`   |
-| 2025-11-14 | Released preview version `3.2.0rc4` |
-| 2025-11-12 | Released preview version `3.2.0rc3` |
-| 2025-05-26 | Released preview version `3.2.0rc2` |
+| 2025-11-14 | Released release candidate `3.2.0rc4` |
+| 2025-11-12 | Released release candidate `3.2.0rc3` |
+| 2025-05-26 | Released release candidate `3.2.0rc2` |
 
 ## Version Compatibility Matrix
 

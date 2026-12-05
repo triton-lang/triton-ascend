@@ -2328,6 +2328,11 @@ def atan2(arg0, arg1, _semantic=None):
     """
     arg0 = _semantic.to_tensor(arg0)
     arg1 = _semantic.to_tensor(arg1)
+    if ((_is_a5_target(_semantic) or _is_a3_target(_semantic) or _is_a6_target(_semantic))
+            and arg0.dtype == core.dtype("fp32") and arg1.dtype == core.dtype("fp32")):
+        return _libdevice_elementwise("", "", [arg0, arg1], {
+            (core.dtype("fp32"), core.dtype("fp32")): ("__hmf_atan2_fp32", core.dtype("fp32")),
+        }, is_pure=True, workspace=(4, core.float32, True), _semantic=_semantic)
 
     _is_int8_type_x: core.constexpr = arg1.dtype.is_int8()
     core.static_assert(not _is_int8_type_x, "Expected dtype fp16/fp32/bf16, but got int8 or int1", _semantic=_semantic)
@@ -2350,7 +2355,26 @@ def atan2(arg0, arg1, _semantic=None):
     if ((_is_a5_target(_semantic) or _is_a3_target(_semantic) or _is_a6_target(_semantic))
             and arg0.dtype in (core.dtype("fp16"), core.dtype("bf16"), core.dtype("fp32"))
             and arg1.dtype in (core.dtype("fp16"), core.dtype("bf16"), core.dtype("fp32"))):
-        res = _libdevice_elementwise("", "", [arg0_fp32, arg1_fp32], {
+        y_in = arg0_fp32
+        x_in = arg1_fp32
+        if _is_a3_target(_semantic):
+            # A3 __hmf_atan2_fp32 returns NaN for (+-inf, +-inf); clearing bit 30 (0x40000000)
+            # maps +-inf (0x7f800000/0xff800000) to +-1.0 (0x3f800000/0xbf800000) while leaving
+            # all other inputs bitwise unchanged.
+            y_bits = _semantic.bitcast(arg0_fp32, core.int32)
+            x_bits = _semantic.bitcast(arg1_fp32, core.int32)
+            both_inf = _semantic.logical_and(
+                _semantic.equal(_semantic.and_(y_bits, 0x7fffffff), 0x7f800000),
+                _semantic.equal(_semantic.and_(x_bits, 0x7fffffff), 0x7f800000),
+            )
+            inf_mask = _semantic.where(
+                both_inf,
+                _semantic.full(both_inf.shape, -0x40000001, core.int32),
+                _semantic.full(both_inf.shape, -1, core.int32),
+            )
+            y_in = _semantic.bitcast(_semantic.and_(y_bits, inf_mask), core.float32)
+            x_in = _semantic.bitcast(_semantic.and_(x_bits, inf_mask), core.float32)
+        res = _libdevice_elementwise("", "", [y_in, x_in], {
             (core.dtype("fp32"), core.dtype("fp32")): ("__hmf_atan2_fp32", core.dtype("fp32")),
         }, is_pure=True, workspace=(4, core.float32, True), _semantic=_semantic)
         return res.to(ret_dtype, _semantic=_semantic) if ret_dtype != core.dtype("fp32") else res

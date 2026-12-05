@@ -26,6 +26,7 @@
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypes.h"
 
@@ -87,10 +88,52 @@ static bool matchesPreProcessBwdKernelMerged(ModuleOp module) {
   return hasMatmul && !result.wasInterrupted();
 }
 
+// Padded KDA (H == HV, K, dtype): shape2 (4, 64, f16),
+// shape4 (32, 128, bf16) and shape5 (96, 128, bf16).
+// B and T are runtime values. Match the Q/K and dA tile strides together;
+// varlen kernels have the same tiles but also take integer index buffers.
+static bool matchesPaddedKdaBwdIntra(ModuleOp module) {
+  auto func = module.lookupSymbol<func::FuncOp>("chunk_kda_bwd_kernel_intra");
+  if (!func)
+    return false;
+
+  for (Type type : func.getArgumentTypes()) {
+    auto memref = dyn_cast<MemRefType>(type);
+    if (memref && (memref.getElementType().isInteger(32) ||
+                   memref.getElementType().isInteger(64)))
+      return false;
+  }
+
+  constexpr int64_t kBlockSize = 32;
+  constexpr int64_t kChunkSize = 64;
+  auto matchesLayout = [&](int64_t heads, int64_t headDim, Type qkType) {
+    bool hasQK = false;
+    bool hasDA = false;
+    func.walk([&](memref::ReinterpretCastOp castOp) {
+      auto sizes = castOp.getStaticSizes();
+      auto strides = castOp.getStaticStrides();
+      if (sizes.size() != 2 || sizes[0] != kBlockSize || strides[1] != 1)
+        return;
+      Type element = castOp.getType().getElementType();
+      hasQK |= element == qkType && sizes[1] == headDim &&
+               strides[0] == heads * headDim;
+      hasDA |= element.isF32() && sizes[1] == kBlockSize &&
+               strides[0] == heads * kChunkSize;
+    });
+    return hasQK && hasDA;
+  };
+
+  auto *ctx = module.getContext();
+  return matchesLayout(4, 64, Float16Type::get(ctx)) ||
+         matchesLayout(32, 128, BFloat16Type::get(ctx)) ||
+         matchesLayout(96, 128, BFloat16Type::get(ctx));
+}
+
 // Add new module patterns here. Each matcher should be a small static helper
 // function above this table.
 static const llvm::SmallVector<ModulePatternMatcher> kRules = {
     matchesPreProcessBwdKernelMerged,
+    matchesPaddedKdaBwdIntra,
 };
 
 } // namespace

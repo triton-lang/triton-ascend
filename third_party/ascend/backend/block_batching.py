@@ -189,7 +189,7 @@ def _prepare_launch(fn, args, kwargs, grid, warmup, device, backend, binding=Non
     if kernels.get(baseline_key) is not None and kernel is None:
         return baseline()
     if binding is not None:
-        binding.update(baseline_key=baseline_key, auto_kernel=kernel)
+        binding["baseline_key"] = baseline_key
         if not warmup and getattr(kernel, "_block_auto_static_decline", False):
             # A TTIR refusal needs no new tensor-layout or JSON contract.
             # Keep the bundle itself for launch hooks and public diagnostics.
@@ -395,14 +395,8 @@ class _BatchLaunchHandler:
                 # other when the same specialization crosses the core boundary.
                 memory_key = baseline_key + ":block_auto"
                 grid_key = ("block_auto_cache_grid", memory_key)
-                # A completed asynchronous warmup can publish the primary kernel
-                # before its launch has recorded a grid in the key cache.
-                first_input = getattr(binding["auto_kernel"], "block_auto_cache_grid", None) or cache.get(grid_key)
-                if isinstance(first_input, str):
-                    if first_input != kwargs["block_auto_contract"]:
-                        # The ordinary JIT key already includes this request.
-                        memory_key = None
-                elif first_input is not None and first_input != kwargs["block_batching_grid"]:
+                selected_grid = cache.get(grid_key)
+                if selected_grid is not None and selected_grid != kwargs["block_batching_grid"]:
                     # CV factor selection depends on occupancy. Keep a decision
                     # per grid, while VV retains ordinary specialization reuse.
                     memory_key = f"{memory_key}:block_auto_cache_grid={kwargs['block_batching_grid']}"

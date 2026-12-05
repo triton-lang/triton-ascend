@@ -255,7 +255,7 @@ O rankTtir(const O &request) {
   const A &candidates = array(request, "candidates");
   O records;
   std::vector<const O *> ready;
-  const O *baseline = nullptr;
+  bool baselineReady = false;
   bool batchTileLimited = false;
   for (const V &value : candidates) {
     const O &candidate = object(value);
@@ -264,8 +264,7 @@ O rankTtir(const O &request) {
     if (str(candidate, "status") != "TTIR_COST_ESTIMATED")
       continue;
     int64_t factor = integer(candidate, "factor");
-    if (factor == 1)
-      baseline = &candidate;
+    baselineReady |= factor == 1;
     // Temporarily keep large independent matmuls out of automatic BH merging.
     // Apply this before ranking, short-batch overrides and recovery ordering.
     if (flag(candidate, "cv") && factor > 1 &&
@@ -295,10 +294,10 @@ O rankTtir(const O &request) {
            std::make_tuple(number(*b, "score"), integer(*b, "factor"),
                            integer(*b, "axis"));
   });
-  const O *selected = baseline && !ready.empty() ? ready.front() : nullptr;
+  const O *selected = baselineReady && !ready.empty() ? ready.front() : nullptr;
   O result{{"model", "ttir-relative-v3"},
            {"device_timing_used", false},
-           {"model_complete", baseline != nullptr},
+           {"model_complete", baselineReady},
            {"factor", 1},
            {"selected_axis", -1},
            {"selected_key", "unmerged"},
@@ -322,13 +321,6 @@ O rankTtir(const O &request) {
           reason = "EMPIRICAL_SINGLE_TILE_SHORT_BATCH_X2";
           break;
         }
-    // Recheck the original winner so a marginal x2 cannot promote a losing x4.
-    if (auto tailScore = selected->getNumber("partial_wave_score")) {
-      if (*tailScore >= number(*baseline, "score")) {
-        selected = baseline;
-        reason = "VV_PARTIAL_WAVE_COST";
-      }
-    }
     update(result, O{{"factor", get(*selected, "factor")},
                      {"selected_axis", get(*selected, "axis")},
                      {"selected_key", key(*selected)},
@@ -336,7 +328,7 @@ O rankTtir(const O &request) {
   }
   result["candidates"] = std::move(records);
   A order;
-  if (baseline)
+  if (baselineReady)
     for (const O *row : ready)
       order.push_back(key(*row));
   if (selected) {
@@ -355,7 +347,6 @@ struct TtirWork {
   double vector = 0, vectorPath = 0, cube = 0, scalar = 0;
   double simt = 0;
   double loads = 0, stores = 0, readBytes = 0, writeBytes = 0;
-  unsigned stridedStorePairs = 0;
   int64_t maxDotOutputExtent = 0;
   bool boundedLoops = false;
 };
@@ -538,9 +529,8 @@ static double lastLoopIssue(scf::ForOp loop, double entry, double trips,
 }
 
 static TtirWork ttirWork(ModuleOp module, const Profile &profile, const A &grid,
-                         bool cv, int64_t factor) {
+                         bool cv) {
   TtirWork work;
-  mlir::triton::StoreOp previousStore;
   DenseMap<mlir::Value, double> ready;
   DenseSet<Operation *> pipelinedLoops, pipelinedOps;
   DenseMap<Operation *, double> loopLatencies;
@@ -553,8 +543,6 @@ static TtirWork ttirWork(ModuleOp module, const Profile &profile, const A &grid,
         "TTIR integer range analysis failed");
   module.walk<WalkOrder::PreOrder>([&](Operation *op) {
     StringRef name = op->getName().getStringRef();
-    if (op->getNumRegions())
-      previousStore = nullptr;
     if (isa<mlir::triton::FuncOp>(op))
       nextLoopIssue = 0;
     if (auto loop = dyn_cast<scf::ForOp>(op);
@@ -645,33 +633,9 @@ static TtirWork ttirWork(ModuleOp module, const Profile &profile, const A &grid,
       double packet = contiguous * std::max(8u, bits) / 8.0;
       bytes *= std::max(1.0, 32.0 / packet);
       if (name == "tt.load") {
-        previousStore = nullptr;
         work.readBytes += iterations * bytes;
         work.loads += iterations;
       } else {
-        // Neighboring fields written separately across program lanes drain as
-        // strided writes. Inspect the pointers already visited by the scorer.
-        auto store = cast<mlir::triton::StoreOp>(op);
-        auto tensor = dyn_cast<RankedTensorType>(type);
-        auto pointer = dyn_cast<mlir::triton::PointerType>(
-            getElementTypeOrSelf(ptr.getType()));
-        if (!cv && factor == 2 && tensor && tensor.getRank() == 1 &&
-            elements == factor && info && contiguous == 1 && pointer &&
-            pointer.getAddressSpace() == 1 &&
-            isa<mlir::triton::FuncOp>(op->getParentOp()) &&
-            store.getCache() == mlir::triton::CacheModifier::NONE &&
-            store.getEvict() == mlir::triton::EvictionPolicy::NORMAL &&
-            store->getDiscardableAttrs().empty()) {
-          auto field = ptr.getDefiningOp<mlir::triton::AddPtrOp>();
-          if (previousStore && field &&
-              field.getPtr() == previousStore.getPtr() &&
-              store.getMask() == previousStore.getMask() &&
-              matchPattern(field.getOffset(), m_One()))
-            ++work.stridedStorePairs;
-          previousStore = store;
-        } else {
-          previousStore = nullptr;
-        }
         work.writeBytes += iterations * bytes;
         work.stores += iterations;
       }
@@ -903,7 +867,7 @@ std::string scoreBlockTtir(ModuleOp module, llvm::StringRef request) {
           "unsupported automatic selection target");
     Profile profile(cv);
     auto specialized = specializeTtir(module, input);
-    TtirWork work = ttirWork(*specialized, profile, grid, cv, factor);
+    TtirWork work = ttirWork(*specialized, profile, grid, cv);
     auto live = mlir::triton::cfg::estimatePeakLiveBytes(*specialized);
     // TTIR tensor liveness is a pressure estimate, never an actual UB proof.
     double pressure =
@@ -920,7 +884,6 @@ std::string scoreBlockTtir(ModuleOp module, llvm::StringRef request) {
     double score =
         std::max(waves * perBlock, blocks * (work.readBytes + work.writeBytes) /
                                        profile.globalBandwidth);
-    double pressureScale = 1 + std::pow(std::max(0.0, pressure - 0.5), 2);
     if (!cv) {
       // The VV per-core bandwidth is a share of the chip bandwidth, not a
       // private DMA limit. Charge traffic from actual blocks to this resource:
@@ -931,18 +894,8 @@ std::string scoreBlockTtir(ModuleOp module, llvm::StringRef request) {
                    std::min(blocks, cores) * profile.localBandwidth);
       score = blocks * (work.readBytes + work.writeBytes) / bandwidth +
               waves * (32 * (work.loads + work.stores) + compute + work.scalar);
-      if (work.stridedStorePairs && live.known) {
-        // A field write can expose the drain of the resident working set in
-        // the last wave. Streaming bytes from earlier iterations are complete.
-        double resident = std::min<double>(live.peakLiveBytes,
-                                           work.readBytes + work.writeBytes);
-        double tail =
-            std::max(0.0, waves / profile.localBandwidth - blocks / bandwidth);
-        output["partial_wave_score"] =
-            (score + tail * resident) * pressureScale;
-      }
     }
-    score *= pressureScale;
+    score *= 1 + std::pow(std::max(0.0, pressure - 0.5), 2);
     update(output, O{{"status", "TTIR_COST_ESTIMATED"},
                      {"score", score},
                      {"blocks", blocks},

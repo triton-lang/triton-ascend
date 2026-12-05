@@ -570,6 +570,21 @@ static bool dynamicTailFillEligible(Value localMem) {
 // carries no ordering dependency on the fill. The scalar narrow head (at
 // most K-1 iterations) removes the 32B head-hole hazard that the static-only
 // path guards against via tailFillDimsAligned.
+// [TAIL-FILL][NO-TAIL-GUARD] True when the main tail [alignUp, padded) is
+// empty (valid sits at/after the last 32B-aligned boundary). Without a main
+// tail there is no copy||tail parallelism to win, and head-early would only
+// add a serialized full-vector head write, so the caller keeps the legacy
+// whole-buffer fill for that shape.
+static bool tailFillHasNoMainTail(int64_t valid, int64_t padded, unsigned elemBits) {
+  const int64_t K = static_cast<int64_t>((32 * 8) / elemBits);
+  if (valid >= padded)
+    return true;
+  int64_t alignUp = ((valid + K - 1) / K) * K;
+  if (alignUp > padded)
+    alignUp = padded;
+  return alignUp >= padded;
+}
+
 // [TAIL-FILL][HEAD-EARLY] For a STATIC unaligned mask the head subview
 // [validVal, alignUp) starts at a non-32B-aligned offset, and the NPUIR
 // vectorizer folds the constant predicate + byte count into a NOP store
@@ -1280,9 +1295,19 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
             // valid extent is not 32B-aligned can also defer the fill through
             // it. The head is at most K-1 elements, the main tail starts at a
             // 32B boundary, and both are disjoint from the prefix copy.
+            // [NO-TAIL-GUARD] Without a main tail there is no copy||tail
+            // parallelism; keep the legacy whole-buffer fill instead.
             dynamicTailFill = true;
-            staticUnaligned = true;
-            tailFillEligible = true;
+            if (getConstantIntValue(mstate.dims.back()).has_value() &&
+                tailFillHasNoMainTail(
+                    *getConstantIntValue(mstate.dims.back()),
+                    bufTy.getShape().back(),
+                    bufTy.getElementType().getIntOrFloatBitWidth())) {
+              tailFillEligible = false;
+            } else {
+              staticUnaligned = true;
+              tailFillEligible = true;
+            }
             Operation *allocDef = allocOp.getDefiningOp();
             tailFillGroup = allocDef ? nextTailFillGroup(allocDef) : -1;
           } else if (allZeroOffset && shapeOk && rankOk && !allFull &&

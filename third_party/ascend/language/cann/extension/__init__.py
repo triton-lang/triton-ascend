@@ -1,3 +1,5 @@
+import warnings
+
 from triton.backends.ascend.utils import is_register_based_arch
 from triton._C.libtriton.ascend import ir as _ascend_ir
 
@@ -59,7 +61,42 @@ from .custom_op import (
 
 from . import builtin_custom_ops
 
-from .math_ops import (atan2, isfinited, finitef)
+# These three aliases are deprecated. Importing ``math_ops`` here would emit a
+# FutureWarning per alias at import time, because ``_deprecated`` warns while
+# decorating a JITFunction (it cannot wrap one without breaking the code
+# generator), so every ``import triton`` printed three warnings even when none
+# of the aliases was used. Resolve them lazily instead: the first access warns
+# once per name, later accesses stay quiet, and the returned object is still the
+# original JITFunction.
+_DEPRECATED_MATH_OPS = {
+    "atan2": "triton.language.extra.cann.libdevice.atan2",
+    "isfinited": "triton.language.extra.cann.libdevice.isfinited",
+    "finitef": "triton.language.extra.cann.libdevice.finitef",
+}
+_deprecated_math_ops_warned: set[str] = set()
+
+
+def __getattr__(name: str):
+    if name in _DEPRECATED_MATH_OPS:
+        with warnings.catch_warnings():
+            # Decorating the aliases re-emits the same message; the accessor
+            # below reports it once, for the name actually requested.
+            warnings.simplefilter("ignore", FutureWarning)
+            from . import math_ops
+
+        fn = getattr(math_ops, name)
+        if name not in _deprecated_math_ops_warned:
+            _deprecated_math_ops_warned.add(name)
+            # Kept byte-identical to the message `_deprecated` builds.
+            warnings.warn(
+                f"triton.language.extra.cann.extension.{name} is deprecated and "
+                f"will be removed in the next release; use "
+                f"{_DEPRECATED_MATH_OPS[name]} instead.",
+                FutureWarning,
+                stacklevel=2,
+            )
+        return fn
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 from .aux_ops import (
     parallel,

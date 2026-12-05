@@ -19,7 +19,7 @@
     * Operator-level latency
     * See OSDI ‘25 paper (accepted)
     * Approach
-        * Connecting tools like profilers, LLM agents, etc. to different profiling backends (like proton, ncu, nvbit, etc.)
+        * Connecting tools like profilers, LLM agents, etc. to different profiling backends (like proton, ncu, NVBit, etc.)
     * Requirements
         * Programmable interfaces
         * Eager execution (makes debugging easier)
@@ -51,7 +51,7 @@
             * Deadlocks
     * Case study 3: fine-grained IPC
         * Timing from proton intra kernel profiler
-        * Instruction type stats from nvbit or cutracer (developed by Meta)
+        * Instruction type stats from NVBit or cutracer (developed by Meta)
         * Can identify register pressure.
     * Conclusion
         * On top of proton, orchestrating profiling workflows
@@ -75,7 +75,7 @@
         * Please show up to the happy hour to mingle (probably the most important part).
         * Register.  You’ll also need it for the live-stream too.  Sorry, you will not be able to register on the day of conference.
         * When you register, status is pending.  Will take up to a week to get it approved. (Why? Its going through Microsoft security review).
-        * Please register with your institutional/professional email vs. yahoo/gmail/generic email. Generic email will take longer approve. You can ping Ofer if you haven’t seen your approval after 8+ days.
+        * Please register with your institutional/professional email instead of a Yahoo, Gmail, or other personal address. Generic email will take longer approve. You can ping Ofer if you haven’t seen your approval after 8+ days.
         * There will be busses to venue from SF.
         * Visa letter? Register soon so we can get you an invitation letter.
     * Program

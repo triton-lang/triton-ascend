@@ -62,8 +62,8 @@ def kernel(
 
 `max_autotune` 本质上是先调用 `get_max_configs` 对基础配置进行展开，然后将展开后的配置列表传递给标准的 `@triton.autotune`。因此：
 
-- 所有 `@triton.autotune` 支持的参数（`key`、`prune_configs_by`、`reset_to_zero` 等）在 `max_autotune` 中同样有效；
-- `max_autotune` 额外增加了 `kernel_type` 参数和 `**tuning_params` 调优参数空间；
+- `max_autotune` 会把 `key`、`prune_configs_by`、`reset_to_zero` 等共用参数传给 `@triton.autotune`。
+- `max_autotune` 通过 `kernel_type` 和 `**tuning_params` 展开候选配置。对于混合 Cube/Vector 算子，`max_autotune` 使用 `kernel_type="mixcv"`。在 `@triton.autotune` 中显式指定同类算子的自动分块提示时，使用 `hints={"kernel_type": "mix"}`。
 - 最终仍然是 `@triton.autotune` 完成benchmark、选优和缓存。
 
 ### 3. 必须导入Ascend backend扩展

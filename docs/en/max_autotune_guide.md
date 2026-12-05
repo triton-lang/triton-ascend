@@ -60,8 +60,8 @@ Total configuration count: `2 × 2 × 2 × 2 × 2 = 32` configurations.
 
 `max_autotune` essentially calls `get_max_configs` to expand base configurations first, then passes the expanded configuration list to the standard `@triton.autotune`. Therefore:
 
-- All parameters supported by `@triton.autotune` (`key`, `prune_configs_by`, `reset_to_zero`, etc.) are also valid in `max_autotune`;
-- `max_autotune` additionally provides the `kernel_type` parameter and `**tuning_params` tuning parameter space;
+- `max_autotune` forwards shared parameters such as `key`, `prune_configs_by`, and `reset_to_zero` to `@triton.autotune`.
+- `max_autotune` uses `kernel_type` and `**tuning_params` to expand candidate configurations. For a mixed Cube/Vector kernel, use `kernel_type="mixcv"` with `max_autotune`. The explicit automatic tiling hint for the same kernel in `@triton.autotune` is `hints={"kernel_type": "mix"}`.
 - The benchmarking, selection, and caching are still performed by `@triton.autotune`.
 
 ### 3. Must Import Ascend Backend Extension

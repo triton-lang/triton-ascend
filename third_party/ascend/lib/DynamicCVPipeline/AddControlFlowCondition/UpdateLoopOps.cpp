@@ -27,6 +27,7 @@
 #include "bishengir/Dialect/Scope/IR/Scope.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/BuiltinTypes.h"
+#include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/Debug.h"
@@ -198,6 +199,67 @@ createMainLoopOpAndMigrateBody(Operation *oldLoopOp,
   if (auto whileOp = dyn_cast<scf::WhileOp>(oldLoopOp))
     return createWhileOpAndMigrateBody(whileOp, extraInitArgs);
   return nullptr;
+}
+
+// The order of the ssbuffer.if ops of the main loop, the order the condition
+// pass walks them in. The index of an op is its position in that order.
+static void collectIfOpOrder(Operation *loopOp,
+                             llvm::DenseMap<Operation *, unsigned> &ifOpIndex) {
+  Block *body = MainLoop(loopOp).getBody();
+  if (!body) {
+    return;
+  }
+  body->walk([&](Operation *op) {
+    if (op->hasAttr(CVPipeline::kIf)) {
+      unsigned index = ifOpIndex.size();
+      ifOpIndex[op] = index;
+    }
+    return WalkResult::advance();
+  });
+}
+
+// Checks that the producer of every tensor iter arg relation runs after all of
+// its consumers in the main loop body.
+//
+// The handshake of a tensor iter arg has one slot: the producer fills the slot,
+// the counter goes up by one, the consumer empties it, the counter goes down by
+// one. The producer has to run after the consumer, a producer that runs first
+// has no slot to fill and the consumer waits for a flag that is never set.
+//
+// The legacy scheme refuses the module in that case, the normal scheme refuses
+// it too.
+static bool checkTensorIterArgProducerOrder(
+    Operation *loopOp, llvm::ArrayRef<TensorIterArgIfOpRelation> relations) {
+  llvm::DenseMap<Operation *, unsigned> ifOpIndex;
+  collectIfOpOrder(loopOp, ifOpIndex);
+
+  for (const TensorIterArgIfOpRelation &relation : relations) {
+    scf::IfOp producer = relation.producer;
+    auto producerIt = ifOpIndex.find(producer.getOperation());
+    if (producerIt == ifOpIndex.end()) {
+      LDBG("Producer ssbuffer.if not found in the main loop body.");
+      return false;
+    }
+
+    for (scf::IfOp consumer : relation.consumers) {
+      auto consumerIt = ifOpIndex.find(consumer.getOperation());
+      if (consumerIt == ifOpIndex.end()) {
+        LDBG("Consumer ssbuffer.if not found in the main loop body.");
+        return false;
+      }
+
+      if (producerIt->second <= consumerIt->second) {
+        LDBG("Producer ssbuffer.if runs before the consumer ssbuffer.if, the "
+             "one slot handshake has no slot to fill.");
+        LDBG("arg value: " << relation.iterArg);
+        LDBG("Producer ssbuffer.if index: " << producerIt->second);
+        LDBG("Consumer ssbuffer.if index: " << consumerIt->second);
+        return false;
+      }
+    }
+  }
+
+  return true;
 }
 
 // Computes extra-arg counts (block counters / inner dep conds / tensor
@@ -418,6 +480,9 @@ LogicalResult UpdateLoopOpsPass::analyzeTensorIterArgDependencies(
     // whileOp: getAfterArguments() (before-block args aren't visible in body).
     llvm::SmallVector<Value> iterArgsVec = MainLoop(op).getIterArgs();
 
+    // The tensor iter_arg relations of this main loop.
+    llvm::SmallVector<TensorIterArgIfOpRelation> relations;
+
     for (auto iterArg : iterArgsVec) {
       if (!mlir::isa<TensorType>(iterArg.getType())) {
         continue;
@@ -500,12 +565,23 @@ LogicalResult UpdateLoopOpsPass::analyzeTensorIterArgDependencies(
       relation.producer = producerIfOp;
       relation.consumers = consumerIfOps;
 
-      // Record into the map (keyed on Operation*; both scf.for and scf.while
-      // participate).
-      info->tensorIterArgDepsMap[op].push_back(relation);
+      relations.push_back(relation);
       LDBG("Recorded tensor iter_arg dependency: "
            << iterArg << " has 1 producer, " << relation.consumers.size()
            << " consumers");
+    }
+
+    // The producer of a relation has to run after all of its consumers,
+    // otherwise the one slot handshake has no slot to fill.
+    if (!checkTensorIterArgProducerOrder(op, relations)) {
+      failed = true;
+      return WalkResult::interrupt();
+    }
+
+    // Record into the map (keyed on Operation*; both scf.for and scf.while
+    // participate).
+    for (const TensorIterArgIfOpRelation &relation : relations) {
+      info->tensorIterArgDepsMap[op].push_back(relation);
     }
 
     return WalkResult::advance();

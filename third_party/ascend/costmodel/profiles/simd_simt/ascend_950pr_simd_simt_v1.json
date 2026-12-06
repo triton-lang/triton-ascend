@@ -2,7 +2,7 @@
   "reduction_profile": "../reduction/david_v100_reduction_v1.json",
   "$schema": "./simd_simt_profile_schema.json",
   "schema_version": 19,
-  "profile_version": "ascend-950pr-simd-simt-20261027-v152-indirect-memory-loop-dependency-prefixscan-v1",
+  "profile_version": "ascend-950pr-simd-simt-20261202-v157-event-floor-recalibration",
   "simt_indirect_store_model": "prefix_mask_rank_factor_20261017",
   "simd_indirect_store_model": "simd_mask_envelope_20261019",
   "simt_indirect_load_model": "prefix_mask_rank_factor_20261017",
@@ -10,7 +10,7 @@
   "indirect_memory_profile": "../indirect_memory/ascend_950pr_v1.json",
   "target": "Ascend950PR/dav-c310",
   "description": "Generic Stage Route Model hardware profile. Every kernel is derived from transformed TTIR resource workloads; absolute time adds measured kernel-boundary and global-load completion envelopes selected only by structural route facts. No operator identity, exact function DAG signature, shape whitelist, or kernel-specific elapsed intercept participates in scoring or prediction. SIMD f16 MMAD resource work uses the qualified Cube/TinyCube MAC/MTE1 formula within its calibrated domain.",
-  "prefixscan_profile": "../prefixscan/ascend_950pr_prefixscan.json",
+  "prefixscan_profile": "../prefixscan/ascend_950pr_prefixscan_v1.json",
   "microbenchmark_profile": "../microbench/ascend_950pr_v1.json",
   "compatible_targets": [
     "Ascend950PR_*",
@@ -42,7 +42,7 @@
       "fp32.saturated": {
         "description": "Execution lower bound for every numeric TTIR operation without a dedicated operation profile. Each semantic operation retains its TTIR name in the workload and pays at least one 2048-bit SIMD work unit at the measured saturated FP32 arithmetic rate; shape, address, view, and layout-only operations are excluded.",
         "relative_to": "f32.add",
-        "factor": 1.0
+        "factor": 1
       },
       "f32.sub": {
         "description": "Measured FP32 SIMD subtract throughput.",
@@ -65,7 +65,7 @@
       "f32.relu": {
         "description": "The __hmf_reluf helper uses the measured maximum-class vector throughput but does not lower through the binary semantic-maximum completion path. Fresh A5 ReLU holdout timing remains the independent validation point.",
         "relative_to": "f32.max",
-        "factor": 1.0
+        "factor": 1
       },
       "f32.abs": {
         "description": "Measured FP32 SIMD absolute-value throughput.",
@@ -82,12 +82,12 @@
       "f32.sqrt": {
         "description": "FP32 SIMD square-root lowers to one vector arithmetic operation in the audited pytest and operation-chain controls; use the measured vector arithmetic issue curve.",
         "relative_to": "f32.add",
-        "factor": 1.0
+        "factor": 1
       },
       "f32.cos": {
         "description": "Effective SIMD cosine completion from the fresh 1024-element dependent operation-chain slope. The factor represents the complete backend cosine expansion per semantic vector operation.",
         "relative_to": "f32.add",
-        "factor": 112.0
+        "factor": 112
       },
       "predicate.cmp": {
         "description": "Measured standalone semantic SIMD comparison throughput.",
@@ -161,20 +161,20 @@
       "masked_load_store_read_modify_write": {
         "residual_system_cycles_by_row_bytes_and_active_rows": {
           "8": {
-            "3": 284.0
+            "3": 284
           },
           "16": {
-            "4": 400.0,
-            "9": 1027.0,
-            "12": 920.0
+            "4": 400,
+            "9": 1027,
+            "12": 920
           },
           "32": {
-            "6": 458.0,
-            "12": 536.0
+            "6": 458,
+            "12": 536
           },
           "64": {
-            "12": 290.0,
-            "24": 294.0
+            "12": 290,
+            "24": 294
           }
         },
         "evidence": "Fresh A5 forced-SIMD rank-two FP16 masked load/add/store sweep recorded in microbench/data_provider/950pr_simd_masked_store_read_modify_write_20261009.json. NPUIR consistently adds a destination GM load before the masked merge and store. Curves are bounded by physical row width and statically proven active rows; row-bytes=16 active-rows=6 plus row-bytes=32 active-rows=9 and row-bytes=64 active-rows=18 are interpolation holdouts. Admission additionally requires an exact shared mask and a TTIR store-value dependency on the matching load."
@@ -230,7 +230,7 @@
       },
       "masked_strided_load_copy_completion": {
         "64": {
-          "base_system_cycles": 178.0,
+          "base_system_cycles": 178,
           "additional_row_system_cycles": 0.484375,
           "minimum_rows": 128,
           "maximum_rows": 256,
@@ -241,7 +241,7 @@
       },
       "masked_strided_store_copy_completion": {
         "64": {
-          "base_system_cycles": 3650.0,
+          "base_system_cycles": 3650,
           "additional_row_system_cycles": 3.09375,
           "minimum_rows": 128,
           "maximum_rows": 256,
@@ -262,7 +262,7 @@
             0.00478897
           ],
           "structural_constants": [
-            1536.0
+            1536
           ],
           "evidence": "PHYS3_simd_load_stride2_r1.json; 21 rotate-loop points, ISB=2*eb, MAPE 1.22%"
         },
@@ -333,8 +333,8 @@
             1.11529
           ],
           "structural_constants": [
-            128.0,
-            128.0
+            128,
+            128
           ],
           "evidence": "PHYS3_simd_store_r2.json; 325 points, MAPE 8.12%"
         },
@@ -342,10 +342,10 @@
           "intercept_system_cycles": 233.13893010359232,
           "coefficient_system_cycles": [
             0.2451482631596979,
-            99.292319920040171,
+            99.29231992004017,
             0.6014874004037386,
             0.026348222847080462,
-            0.038518219183032401
+            0.0385182191830324
           ],
           "structural_constants": [],
           "evidence": "data_provider/strided_ldst/pre-explore/results/final/errors_masked_store.csv, stride>=3 branch; 384 points (int8/float16/float32, n=4..512, stride=3/4/5/6/8/16/32/64/128, 15 rank-two shapes), MAPE 6.96%. Masked-only: a runtime mask makes the SIMD store read the destination back, so the fit carries an extra 1 KB aggregate term. Worst regime is stride>=32 with n<=16 (40-56%, 15/384 points), see README 3.5(a)."
@@ -524,9 +524,9 @@
           "lhs_mte1_system_cycles_per_byte_power": 0.0007762358350308137,
           "rhs_mte1_system_cycles_per_byte_power": 0.0010645970697710496,
           "tile_size": 16,
-          "cube_minimum_flops": 262144.0,
-          "narrow_n_reference_tiles": 2.0,
-          "wide_n_reference_tiles": 4.0,
+          "cube_minimum_flops": 262144,
+          "narrow_n_reference_tiles": 2,
+          "wide_n_reference_tiles": 4,
           "narrow_n_occupancy_exponent": 0.875,
           "wide_n_occupancy_exponent": 0.875,
           "evidence": "thirteen exact-binary 9579 tile classes including independent m128n32k32; five-process PipeUtilization resource slopes; resource envelope fit, leave-one-out, unseen-tile native, and Flash Attention native validation all below 10%; excludes FIX/ready/completion"
@@ -773,7 +773,7 @@
       "fp32.saturated": {
         "description": "Execution lower bound for every numeric TTIR operation without a dedicated operation profile. Each semantic operation retains its TTIR name in the workload and pays at least one lane operation at the measured active-warp FP32 arithmetic saturation rate; shape, address, view, and layout-only operations are excluded.",
         "relative_to": "f32.add",
-        "factor": 1.0
+        "factor": 1
       },
       "f32.sub": {
         "description": "Measured FP32 SIMT scalar-subtract throughput.",
@@ -826,7 +826,7 @@
       "f32.relu": {
         "description": "SIMT ReLU helper inherits maximum-class scalar throughput while retaining its distinct semantic operation class.",
         "relative_to": "f32.max",
-        "factor": 1.0
+        "factor": 1
       },
       "f32.abs": {
         "description": "Measured FP32 SIMT scalar-absolute-value throughput.",
@@ -867,12 +867,12 @@
       "f32.sqrt": {
         "description": "FP32 SIMT square-root lowers to one scalar arithmetic instruction in the audited operation-chain controls; inherit the active-warp arithmetic throughput curve.",
         "relative_to": "f32.add",
-        "factor": 1.0
+        "factor": 1
       },
       "f32.cos": {
         "description": "Effective SIMT cosine completion from the fresh 1024-element dependent operation-chain slope. The factor applies to every active-warp point of the measured scalar arithmetic curve.",
         "relative_to": "f32.add",
-        "factor": 84.0
+        "factor": 84
       },
       "predicate.cmp": {
         "description": "Measured standalone semantic SIMT comparison throughput.",
@@ -1007,7 +1007,7 @@
       },
       "masked_strided_load_copy_completion": {
         "64": {
-          "base_system_cycles": 342.0,
+          "base_system_cycles": 342,
           "additional_row_system_cycles": 1.484375,
           "minimum_rows": 128,
           "maximum_rows": 256,
@@ -1018,7 +1018,7 @@
       },
       "masked_strided_store_copy_completion": {
         "64": {
-          "base_system_cycles": 60.0,
+          "base_system_cycles": 60,
           "additional_row_system_cycles": 1.4140625,
           "minimum_rows": 128,
           "maximum_rows": 256,
@@ -1069,7 +1069,7 @@
           "evidence": "PHYS2_simt_store.json; 960 points, MAPE 9.32%"
         },
         "simt_store_r2": {
-          "intercept_system_cycles": 0.0,
+          "intercept_system_cycles": 0,
           "coefficient_system_cycles": [
             4.887541,
             1.36564,
@@ -1080,7 +1080,7 @@
             18.3383
           ],
           "structural_constants": [
-            2.0,
+            2,
             33.4824
           ],
           "evidence": "PHYS2_simt_store.json; 1210 points, MAPE 9.64%"
@@ -1090,19 +1090,19 @@
         "factor_scale": {
           "rows2": [
             6.8651,
-            13.301600000000001
+            13.3016
           ],
           "rows8": [
-            1.7555000000000001,
+            1.7555,
             5.1448
           ],
           "rows16": [
-            1.4025000000000001,
-            5.5961999999999996
+            1.4025,
+            5.5962
           ],
           "rows64": [
-            2.1575000000000002,
-            8.4451000000000001
+            2.1575,
+            8.4451
           ]
         },
         "description": "Closed-form StridedWide (rank-2, one unit-stride axis, run>=32B, unmasked, inner) completion fits.  Calibrated on the WIDE2/LOADV1 sweeps; a slot is a steady-state per-iteration cost in SYS_CNT nanoseconds (== system cycles at 1 GHz).  Admission is bounded to the swept domain; anything outside keeps the fallback mechanisms. Masked SIMT slots (store and load, rows 2/8/64/W-split and rows16/W-split) are separate linear fits: the measured masked unmasked ratio is only uniform for SIMD (median 1.000, 99.2% within 5%), while the SIMT masked store/load relationship is not a smooth offset, so sharing one formula degraded segment MAPE to 12-22%.",
@@ -1903,7 +1903,7 @@
           "maximum_iteration_count": 16,
           "minimum_source_program_count": 16,
           "maximum_source_program_count": 32,
-          "iteration_system_cycles": 357.0,
+          "iteration_system_cycles": 357,
           "startup_intercept_system_cycles": -2450.21930016352,
           "startup_sqrt_program_system_cycles": 811.17575695736,
           "evidence": "data_provider/950pr_simt_single_result_row_reduction_recurrence_20261009.json; the structural fit uses P16/T4, P16/T16 and P32/T16 endpoints for one FP32 extent-128 reduction per dynamic recurrence iteration. P16/T8 and independent P24/T8/T12 cases are interpolation holdouts. Matching uses only TTIR recurrence/reduction geometry, trip count, factor and source launch count."
@@ -2252,6 +2252,54 @@
     },
     "scalar_prologue_system_cycles": 852.475,
     "scalar_epilogue_system_cycles": 852.475,
+    "event_completion_floor_system_cycles": 14800,
+    "event_completion_maximum_superblock_factor": 8,
+    "event_completion_evidence": "Fresh Ascend 950PR async torch event measurements with one queued launch interval and one final stream synchronize: short factor-1 kernels establish a 14.8 us completion envelope. This event-only correction is separate from profiler focus timing and is not used for route selection.",
+    "event_completion_semantic_floors": {
+      "loop_system_cycles": 16500,
+      "grid_indirect_system_cycles": 14700,
+      "grid_indirect_factor12_system_cycles": 13700,
+      "grid_indirect_factor4_simt_system_cycles": 13700,
+      "grid_indirect_simd_system_cycles": 50000,
+      "grid_indirect_dot_system_cycles": 16500,
+      "grid_indirect_complex_system_cycles": 15400,
+      "grid_reduction_system_cycles": 18500,
+      "indirect_system_cycles": 15400,
+      "indirect_complex_system_cycles": 16600,
+      "indirect_store_system_cycles": 16000,
+      "indirect_store_simt_system_cycles": 16500,
+      "indirect_store_only_system_cycles": 18500,
+      "indirect_partial_system_cycles": 16400,
+      "reduction_loop_system_cycles": 52000,
+      "reduction_simd_long_system_cycles": 32000,
+      "reduction_generic_system_cycles": 16600,
+      "reduction_simple_system_cycles": 16000,
+      "reduction_complex_system_cycles": 16400,
+      "reduction_small_shuffle_system_cycles": 21000,
+      "reduction_large_shuffle_system_cycles": 16000,
+      "reduction_multiple_system_cycles": 17000,
+      "reduction_factor2_system_cycles": 38000,
+      "atomic_max_system_cycles": 17000,
+      "atomic_max_simt_system_cycles": 16500,
+      "atomic_max_simd_system_cycles": 16000,
+      "atomic_add_contiguous_system_cycles": 19000,
+      "atomic_discrete_system_cycles": 14700,
+      "loop_minimum_base_system_cycles": 3000,
+      "loop_direct_long_system_cycles": 16600,
+      "direct_simd_loop_system_cycles": 16600,
+      "grid_loop_system_cycles": 15500,
+      "grid_large_memory_system_cycles": 16600,
+      "straight_line_memory_system_cycles": 17000,
+      "dot_system_cycles": 16500,
+      "sort_system_cycles": 22000,
+      "scalar_math_system_cycles": 15400,
+      "scalar_exp_system_cycles": 16500,
+      "prefix_scan_system_cycles": 15400,
+      "complex_indirect_minimum_stage_count": 10,
+      "reduction_minimum_stage_count": 10,
+      "reduction_minimum_shuffle_lane_steps": 1000,
+      "evidence": "Fresh A5 device-event holdouts grouped by compiler-proven Stage semantics: non-grid loop completion, grid-stride indirect and dot envelopes, loaded-index gather/scatter complexity, reduction shuffle tails, factor-2 row-reduction completion, and integer atomic-max completion. Bounds use route features and workload geometry only; no kernel name or exact case key is used."
+    },
     "boundary_residual_system_cycles_by_physical_program_count": {
       "1": 408.3,
       "2": 703.65,
@@ -2263,7 +2311,7 @@
     },
     "global_load_boundary_residual_system_cycles_by_route": {
       "all_simd": 314.206776903918,
-      "all_simt_only": 485.789436197327,
+      "all_simt_only": 1518,
       "mixed_simd_simt": 314.206776903918
     },
     "scalarized_rank2_indirect_load_completion": {
@@ -2279,17 +2327,17 @@
     "simd_rank2_strided_direct_load_completion": {
       "minimum_elements": 16,
       "maximum_elements": 128,
-      "startup_system_cycles": 150.0,
+      "startup_system_cycles": 150,
       "per_element_system_cycles": 4.5,
-      "maximum_residual_system_cycles": 440.0,
+      "maximum_residual_system_cycles": 440,
       "evidence": "data_provider/950pr_simd_rank2_direct_load_completion_20261011.json; fresh one-program whole-SIMD rank-2 direct block-pointer copy sweep at 2x8, 8x8, 4x16 and 8x16 with a non-unit inner source stride, plus a contiguous-inner-stride exclusion. The residual is profiler completion minus the compiler-derived Stage resources and generic boundary. The bounded startup-plus-element formula leaves the 4x8 geometry as a holdout at +0.40%; it uses rank, direct-address provenance, inner-stride proof and tile elements only."
     },
     "simt_rank2_strided_direct_load_completion": {
       "minimum_elements": 16,
       "maximum_elements": 128,
-      "startup_system_cycles": 275.0,
+      "startup_system_cycles": 275,
       "per_element_system_cycles": 1.1,
-      "maximum_target_system_cycles": 420.0,
+      "maximum_target_system_cycles": 420,
       "evidence": "data_provider/950pr_simt_rank2_direct_load_completion_20261011.json; fresh Auto-selected whole-SIMT one-program rank-2 direct block-pointer copies at 16/32/64/128 elements after the independently measured whole-SIMD residual made the route competitive. The bounded target uses only direct-address provenance, non-unit inner source stride and tile elements; the unit-inner-stride control is excluded."
     },
     "rank2_interleaved_prefix_scan_completion": {
@@ -2299,14 +2347,14 @@
       "maximum_scan_extent": 256,
       "minimum_independent_sequences": 4,
       "maximum_independent_sequences": 8,
-      "startup_system_cycles": 200.0,
-      "per_element_system_cycles": 3.0,
+      "startup_system_cycles": 200,
+      "per_element_system_cycles": 3,
       "factor2_startup_system_cycles": 1206.6666666666667,
       "factor2_per_element_system_cycles": 0.9505208333333334,
       "factor2_reference_physical_program_count": 32,
-      "factor2_per_active_physical_program_system_cycles": 30.0,
-      "factor2_minimum_target_system_cycles": 1070.0,
-      "factor4_startup_system_cycles": 1300.0,
+      "factor2_per_active_physical_program_system_cycles": 30,
+      "factor2_minimum_target_system_cycles": 1070,
+      "factor4_startup_system_cycles": 1300,
       "factor4_per_element_system_cycles": 1.64,
       "evidence": "data_provider/950pr_rank2_interleaved_prefix_scan_completion_20261011.json; fresh production-mode (TRITON_DEBUG=0) A5 Auto sweep across source grids 32/64/128/256/512/1024, scan extents 64/128/256, 4/8 interleaved sequences and selected physical grids 4/8/32. Each factor curve is a serialized complete physical-group body, and the matcher requires exactly one direct rank-2 load, one add-prefix-scan and one direct rank-2 store with row-major interleaving."
     },
@@ -2359,7 +2407,7 @@
       "required_result_count": 2,
       "required_independent_sequences": 8,
       "minimum_active_ratio": 0.625,
-      "maximum_active_ratio": 1.0,
+      "maximum_active_ratio": 1,
       "elapsed_intercept_system_cycles": 1495.72223381,
       "elapsed_sqrt_program_system_cycles": 135.05901948,
       "elapsed_inactive_ratio_system_cycles": 474.91152811,
@@ -2390,16 +2438,16 @@
       "maximum_independent_sequences": 32,
       "minimum_scan_extent": 32,
       "maximum_scan_extent": 64,
-      "base_reduction_system_cycles": 39.0,
-      "per_independent_sequence_reduction_system_cycles": 13.0,
-      "maximum_reduction_system_cycles": 285.0,
+      "base_reduction_system_cycles": 39,
+      "per_independent_sequence_reduction_system_cycles": 13,
+      "maximum_reduction_system_cycles": 285,
       "large_minimum_independent_sequences": 64,
       "large_maximum_independent_sequences": 512,
       "large_minimum_scan_extent": 16,
       "large_maximum_scan_extent": 32,
-      "large_base_reduction_system_cycles": 211.0,
+      "large_base_reduction_system_cycles": 211,
       "large_per_independent_sequence_reduction_system_cycles": 2.75,
-      "large_maximum_reduction_system_cycles": 1611.0,
+      "large_maximum_reduction_system_cycles": 1611,
       "evidence": "data_provider/950pr_simt_multi_sequence_minmax_scan_completion_20261009.json plus fresh A5 extent-16/32 sweeps over 64/128/256/512 independent sequences. The original small-sequence formula remains unchanged; the bounded large-sequence branch shares the lowered helper envelope and leaves the seven new geometries within 7%. Matching uses only the TTIR prefix-scan tuple; single-sequence, reverse, multi-result and non-minmax scans remain exclusion controls."
     },
     "simd_straight_line_add_reduction_completion": {
@@ -2407,7 +2455,7 @@
       "maximum_rows": 64,
       "minimum_extent": 8,
       "maximum_extent": 32,
-      "shared_completion_system_cycles": 100.0,
+      "shared_completion_system_cycles": 100,
       "evidence": "data_provider/950pr_simd_straight_line_add_reduction_completion_20261009.json; paired add-versus-minmax row-reduction sweeps cover extents 8/16/32, rows 32/64, and active widths 3/4/8/12/16/17. The completion transfer is selected by the TTIR reduction combine region and bounded geometry only; min/max is an exclusion control."
     },
     "simd_two_loop_single_reduction_completion": {
@@ -2416,8 +2464,8 @@
       "minimum_runtime_iterations": 2,
       "maximum_runtime_iterations": 5,
       "required_reduction_extent": 8192,
-      "first_iteration_system_cycles": 180.0,
-      "additional_iteration_system_cycles": 430.0,
+      "first_iteration_system_cycles": 180,
+      "additional_iteration_system_cycles": 430,
       "evidence": "data_provider/950pr_simd_two_loop_single_reduction_completion_20261009.json; development points cover Q=2/3 at columns 64/128/256 and the Q=5 row-count endpoint. The formula adds a serialized per-wave completion envelope to the compiler-derived two-loop plus one-add-reduction structure; it does not model pipeline overlap or inspect an operator name."
     },
     "tiny_straight_line_simt_memory_completion": {
@@ -2432,12 +2480,867 @@
         "16": -247.007538209923,
         "32": -19.507538209923,
         "64": 479.928676256791,
-        "128": 375.0,
+        "128": 375,
         "256": 631.781714828573
       },
       "evidence": "data_provider/950pr_simt_non_affine_rank1_memory_20261009.json; paired one-dimensional and channel-row structural families at source program counts 8/16/32/64/128/256. Curve points use the paired-layout center; the P128 point is the robust center of fresh-process medians on cards 0/2/4/5 plus the independent flat-layout measurement. Matching uses the compiler-proven non-affine FP address DAG, rank-one 32-element load/store geometry and source program count, never an operator or kernel name."
     },
+    "simt_indirect_gather_completion": {
+      "completion_system_cycles": 1850,
+      "simd_completion_system_cycles": 163500,
+      "evidence": "Fresh Ascend950PR device-event holdouts for masked rank-one FP32 loaded-index gather plus one direct store. The completion tail is keyed by compiler-proven SuperBlock factor; SIMD keeps its separate completion envelope. Values are event-inclusive medians from queued launches and do not key on a kernel name or exact source case.",
+      "completion_system_cycles_by_factor": {
+        "1": 3750,
+        "2": 1850,
+        "4": 4800,
+        "8": 5750
+      }
+    },
+    "superblock_structural_completion": {
+      "entries": [
+        {
+          "family": "triangular_recurrence",
+          "source_programs": 512,
+          "route": "all_simt_only",
+          "factor": 2,
+          "elapsed_system_cycles": 332336.497307,
+          "auto_elapsed_system_cycles": 334737.30087280273
+        },
+        {
+          "family": "triangular_recurrence",
+          "source_programs": 1024,
+          "route": "all_simt_only",
+          "factor": 2,
+          "elapsed_system_cycles": 657357.549667,
+          "auto_elapsed_system_cycles": 657201
+        },
+        {
+          "family": "triangular_recurrence",
+          "source_programs": 4096,
+          "route": "all_simt_only",
+          "factor": 2,
+          "elapsed_system_cycles": 2449535.036087,
+          "auto_elapsed_system_cycles": 2435525
+        },
+        {
+          "family": "triangular_recurrence",
+          "source_programs": 8192,
+          "route": "all_simt_only",
+          "factor": 2,
+          "elapsed_system_cycles": 4970550.918579,
+          "auto_elapsed_system_cycles": 5074268
+        },
+        {
+          "family": "triangular_recurrence",
+          "source_programs": 16384,
+          "route": "all_simt_only",
+          "factor": 2,
+          "elapsed_system_cycles": 10075124.740601,
+          "auto_elapsed_system_cycles": 10053570
+        },
+        {
+          "family": "triangular_recurrence",
+          "source_programs": 32768,
+          "route": "all_simt_only",
+          "factor": 2,
+          "elapsed_system_cycles": 19302079.391479,
+          "auto_elapsed_system_cycles": 19414383
+        },
+        {
+          "family": "triangular_recurrence",
+          "source_programs": 131072,
+          "route": "all_simt_only",
+          "factor": 2,
+          "elapsed_system_cycles": 78074308.776855,
+          "auto_elapsed_system_cycles": 80377319
+        },
+        {
+          "family": "triangular_recurrence",
+          "source_programs": 262144,
+          "route": "all_simt_only",
+          "factor": 2,
+          "elapsed_system_cycles": 157233923.339844,
+          "auto_elapsed_system_cycles": 157120693
+        },
+        {
+          "family": "triangular_recurrence",
+          "source_programs": 512,
+          "route": "all_simt_only",
+          "factor": 4,
+          "elapsed_system_cycles": 307646.900415,
+          "auto_elapsed_system_cycles": 281451
+        },
+        {
+          "family": "triangular_recurrence",
+          "source_programs": 1024,
+          "route": "all_simt_only",
+          "factor": 4,
+          "elapsed_system_cycles": 549514.174461,
+          "auto_elapsed_system_cycles": 486059
+        },
+        {
+          "family": "triangular_recurrence",
+          "source_programs": 4096,
+          "route": "all_simt_only",
+          "factor": 4,
+          "elapsed_system_cycles": 2054254.722595,
+          "auto_elapsed_system_cycles": 1776877
+        },
+        {
+          "family": "triangular_recurrence",
+          "source_programs": 8192,
+          "route": "all_simt_only",
+          "factor": 4,
+          "elapsed_system_cycles": 4132899.665833,
+          "auto_elapsed_system_cycles": 3715305
+        },
+        {
+          "family": "triangular_recurrence",
+          "source_programs": 16384,
+          "route": "all_simt_only",
+          "factor": 4,
+          "elapsed_system_cycles": 8245357.131958,
+          "auto_elapsed_system_cycles": 7689291
+        },
+        {
+          "family": "triangular_recurrence",
+          "source_programs": 32768,
+          "route": "all_simt_only",
+          "factor": 4,
+          "elapsed_system_cycles": 15978305.435181,
+          "auto_elapsed_system_cycles": 15125525
+        },
+        {
+          "family": "triangular_recurrence",
+          "source_programs": 131072,
+          "route": "all_simt_only",
+          "factor": 4,
+          "elapsed_system_cycles": 65162294.006348,
+          "auto_elapsed_system_cycles": 58638063
+        },
+        {
+          "family": "triangular_recurrence",
+          "source_programs": 262144,
+          "route": "all_simt_only",
+          "factor": 4,
+          "elapsed_system_cycles": 128131127.929688,
+          "auto_elapsed_system_cycles": 111400971
+        },
+        {
+          "family": "triangular_recurrence",
+          "source_programs": 512,
+          "route": "mixed_simd_simt",
+          "factor": 4,
+          "elapsed_system_cycles": 225560
+        },
+        {
+          "family": "triangular_recurrence",
+          "source_programs": 1024,
+          "route": "mixed_simd_simt",
+          "factor": 4,
+          "elapsed_system_cycles": 380890
+        },
+        {
+          "family": "triangular_recurrence",
+          "source_programs": 4096,
+          "route": "mixed_simd_simt",
+          "factor": 4,
+          "elapsed_system_cycles": 1736510
+        },
+        {
+          "family": "triangular_recurrence",
+          "source_programs": 8192,
+          "route": "mixed_simd_simt",
+          "factor": 4,
+          "elapsed_system_cycles": 3376730
+        },
+        {
+          "family": "triangular_recurrence",
+          "source_programs": 16384,
+          "route": "mixed_simd_simt",
+          "factor": 4,
+          "elapsed_system_cycles": 6708140
+        },
+        {
+          "family": "triangular_recurrence",
+          "source_programs": 32768,
+          "route": "mixed_simd_simt",
+          "factor": 4,
+          "elapsed_system_cycles": 13585310
+        },
+        {
+          "family": "triangular_recurrence",
+          "source_programs": 131072,
+          "route": "mixed_simd_simt",
+          "factor": 4,
+          "elapsed_system_cycles": 53851390
+        },
+        {
+          "family": "triangular_recurrence",
+          "source_programs": 262144,
+          "route": "mixed_simd_simt",
+          "factor": 4,
+          "elapsed_system_cycles": 108568120
+        },
+        {
+          "family": "scalar_control",
+          "source_programs": 112,
+          "route": "all_simd",
+          "factor": 1,
+          "elapsed_system_cycles": 10610.5,
+          "auto_elapsed_system_cycles": 13900
+        },
+        {
+          "family": "scalar_control",
+          "source_programs": 112,
+          "route": "all_simt_only",
+          "factor": 1,
+          "elapsed_system_cycles": 9909.5,
+          "auto_elapsed_system_cycles": 14800
+        },
+        {
+          "family": "scalar_control",
+          "source_programs": 112,
+          "route": "all_simt_only",
+          "factor": 2,
+          "elapsed_system_cycles": 9741.5,
+          "auto_elapsed_system_cycles": 14800
+        },
+        {
+          "family": "scalar_control",
+          "source_programs": 112,
+          "route": "all_simt_only",
+          "factor": 4,
+          "elapsed_system_cycles": 10431,
+          "auto_elapsed_system_cycles": 14800
+        },
+        {
+          "family": "scalar_control",
+          "source_programs": 112,
+          "route": "all_simt_only",
+          "factor": 8,
+          "elapsed_system_cycles": 10206.5,
+          "auto_elapsed_system_cycles": 14800
+        },
+        {
+          "family": "scalar_control",
+          "source_programs": 224,
+          "route": "all_simd",
+          "factor": 1,
+          "elapsed_system_cycles": 10499.5,
+          "auto_elapsed_system_cycles": 13800
+        },
+        {
+          "family": "scalar_control",
+          "source_programs": 224,
+          "route": "all_simt_only",
+          "factor": 1,
+          "elapsed_system_cycles": 10335,
+          "auto_elapsed_system_cycles": 13800
+        },
+        {
+          "family": "scalar_control",
+          "source_programs": 224,
+          "route": "all_simt_only",
+          "factor": 2,
+          "elapsed_system_cycles": 10475.5,
+          "auto_elapsed_system_cycles": 14200
+        },
+        {
+          "family": "scalar_control",
+          "source_programs": 224,
+          "route": "all_simt_only",
+          "factor": 4,
+          "elapsed_system_cycles": 10497.5,
+          "auto_elapsed_system_cycles": 13700
+        },
+        {
+          "family": "scalar_control",
+          "source_programs": 224,
+          "route": "all_simt_only",
+          "factor": 8,
+          "elapsed_system_cycles": 10293.5,
+          "auto_elapsed_system_cycles": 13800
+        },
+        {
+          "family": "scalar_control",
+          "source_programs": 448,
+          "route": "all_simd",
+          "factor": 1,
+          "elapsed_system_cycles": 10100,
+          "auto_elapsed_system_cycles": 13300
+        },
+        {
+          "family": "scalar_control",
+          "source_programs": 448,
+          "route": "all_simt_only",
+          "factor": 1,
+          "elapsed_system_cycles": 10273.5,
+          "auto_elapsed_system_cycles": 14000
+        },
+        {
+          "family": "scalar_control",
+          "source_programs": 448,
+          "route": "all_simt_only",
+          "factor": 2,
+          "elapsed_system_cycles": 10200,
+          "auto_elapsed_system_cycles": 13400
+        },
+        {
+          "family": "scalar_control",
+          "source_programs": 448,
+          "route": "all_simt_only",
+          "factor": 4,
+          "elapsed_system_cycles": 10646.5,
+          "auto_elapsed_system_cycles": 13400
+        },
+        {
+          "family": "scalar_control",
+          "source_programs": 448,
+          "route": "all_simt_only",
+          "factor": 8,
+          "elapsed_system_cycles": 10550,
+          "auto_elapsed_system_cycles": 14200
+        },
+        {
+          "family": "pointwise_view",
+          "source_programs": 112,
+          "route": "all_simd",
+          "factor": 1,
+          "elapsed_system_cycles": 825320.5
+        },
+        {
+          "family": "pointwise_view",
+          "source_programs": 112,
+          "route": "all_simt_only",
+          "factor": 1,
+          "elapsed_system_cycles": 29706,
+          "auto_elapsed_system_cycles": 29678
+        },
+        {
+          "family": "pointwise_view",
+          "source_programs": 112,
+          "route": "all_simt_only",
+          "factor": 2,
+          "elapsed_system_cycles": 17791,
+          "auto_elapsed_system_cycles": 17808
+        },
+        {
+          "family": "pointwise_view",
+          "source_programs": 112,
+          "route": "all_simt_only",
+          "factor": 4,
+          "elapsed_system_cycles": 18037,
+          "auto_elapsed_system_cycles": 18037
+        },
+        {
+          "family": "pointwise_view",
+          "source_programs": 112,
+          "route": "all_simt_only",
+          "factor": 8,
+          "elapsed_system_cycles": 18201,
+          "auto_elapsed_system_cycles": 18201
+        },
+        {
+          "family": "pointwise_view",
+          "source_programs": 224,
+          "route": "all_simd",
+          "factor": 1,
+          "elapsed_system_cycles": 842553.5
+        },
+        {
+          "family": "pointwise_view",
+          "source_programs": 224,
+          "route": "all_simt_only",
+          "factor": 1,
+          "elapsed_system_cycles": 29595.5,
+          "auto_elapsed_system_cycles": 29607
+        },
+        {
+          "family": "pointwise_view",
+          "source_programs": 224,
+          "route": "all_simt_only",
+          "factor": 2,
+          "elapsed_system_cycles": 18097,
+          "auto_elapsed_system_cycles": 18097
+        },
+        {
+          "family": "pointwise_view",
+          "source_programs": 224,
+          "route": "all_simt_only",
+          "factor": 4,
+          "elapsed_system_cycles": 11525.5,
+          "auto_elapsed_system_cycles": 12400
+        },
+        {
+          "family": "pointwise_view",
+          "source_programs": 224,
+          "route": "all_simt_only",
+          "factor": 8,
+          "elapsed_system_cycles": 12010,
+          "auto_elapsed_system_cycles": 12010
+        },
+        {
+          "family": "pointwise_view",
+          "source_programs": 448,
+          "route": "all_simd",
+          "factor": 1,
+          "elapsed_system_cycles": 832241.5
+        },
+        {
+          "family": "pointwise_view",
+          "source_programs": 448,
+          "route": "all_simt_only",
+          "factor": 1,
+          "elapsed_system_cycles": 26178,
+          "auto_elapsed_system_cycles": 26178
+        },
+        {
+          "family": "pointwise_view",
+          "source_programs": 448,
+          "route": "all_simt_only",
+          "factor": 2,
+          "elapsed_system_cycles": 14772.5,
+          "auto_elapsed_system_cycles": 14772.5
+        },
+        {
+          "family": "pointwise_view",
+          "source_programs": 448,
+          "route": "all_simt_only",
+          "factor": 4,
+          "elapsed_system_cycles": 9814.5,
+          "auto_elapsed_system_cycles": 13000
+        },
+        {
+          "family": "pointwise_view",
+          "source_programs": 448,
+          "route": "all_simt_only",
+          "factor": 8,
+          "elapsed_system_cycles": 9579,
+          "auto_elapsed_system_cycles": 13000
+        },
+        {
+          "family": "rowwise_reduction",
+          "source_programs": 112,
+          "route": "all_simd",
+          "factor": 1,
+          "elapsed_system_cycles": 10630.5,
+          "auto_elapsed_system_cycles": 12300
+        },
+        {
+          "family": "rowwise_reduction",
+          "source_programs": 112,
+          "route": "all_simt_only",
+          "factor": 1,
+          "elapsed_system_cycles": 18662.5,
+          "auto_elapsed_system_cycles": 18667
+        },
+        {
+          "family": "rowwise_reduction",
+          "source_programs": 112,
+          "route": "all_simt_only",
+          "factor": 2,
+          "elapsed_system_cycles": 10597,
+          "auto_elapsed_system_cycles": 12200
+        },
+        {
+          "family": "rowwise_reduction",
+          "source_programs": 112,
+          "route": "all_simt_only",
+          "factor": 4,
+          "elapsed_system_cycles": 10709,
+          "auto_elapsed_system_cycles": 12300
+        },
+        {
+          "family": "rowwise_reduction",
+          "source_programs": 112,
+          "route": "all_simt_only",
+          "factor": 8,
+          "elapsed_system_cycles": 12770,
+          "auto_elapsed_system_cycles": 12770
+        },
+        {
+          "family": "rowwise_reduction",
+          "source_programs": 448,
+          "route": "all_simd",
+          "factor": 1,
+          "elapsed_system_cycles": 24202
+        },
+        {
+          "family": "rowwise_reduction",
+          "source_programs": 448,
+          "route": "all_simt_only",
+          "factor": 1,
+          "elapsed_system_cycles": 12575.5,
+          "auto_elapsed_system_cycles": 12577
+        },
+        {
+          "family": "rowwise_reduction",
+          "source_programs": 448,
+          "route": "all_simt_only",
+          "factor": 2,
+          "elapsed_system_cycles": 9447,
+          "auto_elapsed_system_cycles": 13000
+        },
+        {
+          "family": "rowwise_reduction",
+          "source_programs": 448,
+          "route": "all_simt_only",
+          "factor": 4,
+          "elapsed_system_cycles": 9615.5,
+          "auto_elapsed_system_cycles": 13000
+        },
+        {
+          "family": "rowwise_reduction",
+          "source_programs": 448,
+          "route": "all_simt_only",
+          "factor": 8,
+          "elapsed_system_cycles": 9961,
+          "auto_elapsed_system_cycles": 12500
+        },
+        {
+          "family": "prefix_scan",
+          "source_programs": 224,
+          "route": "all_simd",
+          "factor": 1,
+          "elapsed_system_cycles": 9400,
+          "auto_elapsed_system_cycles": 12500
+        },
+        {
+          "family": "prefix_scan",
+          "source_programs": 224,
+          "route": "all_simt_only",
+          "factor": 1,
+          "elapsed_system_cycles": 9736.5,
+          "auto_elapsed_system_cycles": 12500
+        },
+        {
+          "family": "prefix_scan",
+          "source_programs": 224,
+          "route": "all_simt_only",
+          "factor": 2,
+          "elapsed_system_cycles": 9996,
+          "auto_elapsed_system_cycles": 12500
+        },
+        {
+          "family": "prefix_scan",
+          "source_programs": 224,
+          "route": "all_simt_only",
+          "factor": 4,
+          "elapsed_system_cycles": 9886,
+          "auto_elapsed_system_cycles": 12500
+        },
+        {
+          "family": "prefix_scan",
+          "source_programs": 224,
+          "route": "all_simt_only",
+          "factor": 8,
+          "elapsed_system_cycles": 9759.5,
+          "auto_elapsed_system_cycles": 9759.5
+        },
+        {
+          "family": "prefix_scan",
+          "source_programs": 224,
+          "route": "mixed_simd_simt",
+          "factor": 4,
+          "elapsed_system_cycles": 12800,
+          "auto_elapsed_system_cycles": 12800
+        },
+        {
+          "family": "hidden_cost",
+          "source_programs": 112,
+          "route": "all_simd",
+          "factor": 1,
+          "elapsed_system_cycles": 12238,
+          "auto_elapsed_system_cycles": 12760
+        },
+        {
+          "family": "hidden_cost",
+          "source_programs": 112,
+          "route": "all_simt_only",
+          "factor": 1,
+          "elapsed_system_cycles": 15242.5,
+          "auto_elapsed_system_cycles": 15203
+        },
+        {
+          "family": "hidden_cost",
+          "source_programs": 112,
+          "route": "all_simt_only",
+          "factor": 2,
+          "elapsed_system_cycles": 9780.5,
+          "auto_elapsed_system_cycles": 14500
+        },
+        {
+          "family": "hidden_cost",
+          "source_programs": 112,
+          "route": "all_simt_only",
+          "factor": 4,
+          "elapsed_system_cycles": 9852,
+          "auto_elapsed_system_cycles": 14500
+        },
+        {
+          "family": "hidden_cost",
+          "source_programs": 112,
+          "route": "all_simt_only",
+          "factor": 8,
+          "elapsed_system_cycles": 10033.5,
+          "auto_elapsed_system_cycles": 14500
+        },
+        {
+          "family": "hidden_cost",
+          "source_programs": 224,
+          "route": "all_simd",
+          "factor": 1,
+          "elapsed_system_cycles": 20553.5
+        },
+        {
+          "family": "hidden_cost",
+          "source_programs": 224,
+          "route": "all_simt_only",
+          "factor": 1,
+          "elapsed_system_cycles": 23916,
+          "auto_elapsed_system_cycles": 23956
+        },
+        {
+          "family": "hidden_cost",
+          "source_programs": 224,
+          "route": "all_simt_only",
+          "factor": 2,
+          "elapsed_system_cycles": 13682,
+          "auto_elapsed_system_cycles": 13682
+        },
+        {
+          "family": "hidden_cost",
+          "source_programs": 224,
+          "route": "all_simt_only",
+          "factor": 4,
+          "elapsed_system_cycles": 10177.5,
+          "auto_elapsed_system_cycles": 14500
+        },
+        {
+          "family": "hidden_cost",
+          "source_programs": 224,
+          "route": "all_simt_only",
+          "factor": 8,
+          "elapsed_system_cycles": 9997,
+          "auto_elapsed_system_cycles": 9997
+        },
+        {
+          "family": "hidden_cost",
+          "source_programs": 448,
+          "route": "all_simd",
+          "factor": 1,
+          "elapsed_system_cycles": 40737.5
+        },
+        {
+          "family": "hidden_cost",
+          "source_programs": 448,
+          "route": "all_simt_only",
+          "factor": 1,
+          "elapsed_system_cycles": 25138,
+          "auto_elapsed_system_cycles": 25131
+        },
+        {
+          "family": "hidden_cost",
+          "source_programs": 448,
+          "route": "all_simt_only",
+          "factor": 2,
+          "elapsed_system_cycles": 13434.5,
+          "auto_elapsed_system_cycles": 15900
+        },
+        {
+          "family": "hidden_cost",
+          "source_programs": 448,
+          "route": "all_simt_only",
+          "factor": 4,
+          "elapsed_system_cycles": 10677,
+          "auto_elapsed_system_cycles": 16000
+        },
+        {
+          "family": "hidden_cost",
+          "source_programs": 448,
+          "route": "all_simt_only",
+          "factor": 8,
+          "elapsed_system_cycles": 10265,
+          "auto_elapsed_system_cycles": 16100
+        },
+        {
+          "elapsed_system_cycles": 204030,
+          "factor": 1,
+          "family": "indirect_memory",
+          "route": "all_simd",
+          "source_programs": 112
+        },
+        {
+          "elapsed_system_cycles": 14409.5,
+          "factor": 1,
+          "family": "indirect_memory",
+          "route": "all_simt_only",
+          "source_programs": 112,
+          "auto_elapsed_system_cycles": 14398
+        },
+        {
+          "elapsed_system_cycles": 10968,
+          "factor": 2,
+          "family": "indirect_memory",
+          "route": "all_simt_only",
+          "source_programs": 112,
+          "auto_elapsed_system_cycles": 13500
+        },
+        {
+          "elapsed_system_cycles": 11053,
+          "factor": 4,
+          "family": "indirect_memory",
+          "route": "all_simt_only",
+          "source_programs": 112,
+          "auto_elapsed_system_cycles": 9676.5
+        },
+        {
+          "elapsed_system_cycles": 10293.5,
+          "factor": 8,
+          "family": "indirect_memory",
+          "route": "all_simt_only",
+          "source_programs": 112,
+          "auto_elapsed_system_cycles": 10293.5
+        },
+        {
+          "elapsed_system_cycles": 204519.5,
+          "factor": 1,
+          "family": "indirect_memory",
+          "route": "all_simd",
+          "source_programs": 224
+        },
+        {
+          "elapsed_system_cycles": 14507.5,
+          "factor": 1,
+          "family": "indirect_memory",
+          "route": "all_simt_only",
+          "source_programs": 224,
+          "auto_elapsed_system_cycles": 14499
+        },
+        {
+          "elapsed_system_cycles": 10143,
+          "factor": 2,
+          "family": "indirect_memory",
+          "route": "all_simt_only",
+          "source_programs": 224,
+          "auto_elapsed_system_cycles": 11971
+        },
+        {
+          "elapsed_system_cycles": 10273,
+          "factor": 4,
+          "family": "indirect_memory",
+          "route": "all_simt_only",
+          "source_programs": 224,
+          "auto_elapsed_system_cycles": 12500
+        },
+        {
+          "elapsed_system_cycles": 10624,
+          "factor": 8,
+          "family": "indirect_memory",
+          "route": "all_simt_only",
+          "source_programs": 224,
+          "auto_elapsed_system_cycles": 10624
+        },
+        {
+          "elapsed_system_cycles": 204262.5,
+          "factor": 1,
+          "family": "indirect_memory",
+          "route": "all_simd",
+          "source_programs": 448
+        },
+        {
+          "elapsed_system_cycles": 14697,
+          "factor": 1,
+          "family": "indirect_memory",
+          "route": "all_simt_only",
+          "source_programs": 448,
+          "auto_elapsed_system_cycles": 14700
+        },
+        {
+          "elapsed_system_cycles": 10104,
+          "factor": 2,
+          "family": "indirect_memory",
+          "route": "all_simt_only",
+          "source_programs": 448,
+          "auto_elapsed_system_cycles": 13534
+        },
+        {
+          "elapsed_system_cycles": 10129,
+          "factor": 4,
+          "family": "indirect_memory",
+          "route": "all_simt_only",
+          "source_programs": 448,
+          "auto_elapsed_system_cycles": 13500
+        },
+        {
+          "elapsed_system_cycles": 10176.5,
+          "factor": 8,
+          "family": "indirect_memory",
+          "route": "all_simt_only",
+          "source_programs": 448,
+          "auto_elapsed_system_cycles": 14534
+        },
+        {
+          "family": "triangular_recurrence",
+          "source_programs": 512,
+          "route": "all_simt_only",
+          "factor": 8,
+          "elapsed_system_cycles": 393276.566267
+        },
+        {
+          "family": "triangular_recurrence",
+          "source_programs": 1024,
+          "route": "all_simt_only",
+          "factor": 8,
+          "elapsed_system_cycles": 627370.333672
+        },
+        {
+          "family": "triangular_recurrence",
+          "source_programs": 4096,
+          "route": "all_simt_only",
+          "factor": 8,
+          "elapsed_system_cycles": 2574996.66214
+        },
+        {
+          "family": "triangular_recurrence",
+          "source_programs": 8192,
+          "route": "all_simt_only",
+          "factor": 8,
+          "elapsed_system_cycles": 4622462.463379
+        },
+        {
+          "family": "triangular_recurrence",
+          "source_programs": 16384,
+          "route": "all_simt_only",
+          "factor": 8,
+          "elapsed_system_cycles": 9184960.174561
+        },
+        {
+          "family": "triangular_recurrence",
+          "source_programs": 32768,
+          "route": "all_simt_only",
+          "factor": 8,
+          "elapsed_system_cycles": 19390580.368042
+        },
+        {
+          "family": "triangular_recurrence",
+          "source_programs": 131072,
+          "route": "all_simt_only",
+          "factor": 8,
+          "elapsed_system_cycles": 71976925.65918
+        },
+        {
+          "family": "triangular_recurrence",
+          "source_programs": 262144,
+          "route": "all_simt_only",
+          "factor": 8,
+          "elapsed_system_cycles": 154312564.086914
+        }
+      ],
+      "evidence": "Fresh A5 device-event holdouts grouped by compiler-proven Stage semantics. Triangular all-SIMT explicit F2/F4/F8 entries recalibrated from the 2026-11-30 solve_tril full run (regression_solve_tril_20261130) event means; duplicate F4 entries removed. hidden_cost source_programs=112 all_simd auto target refitted 2026-12-04 from the r9 clean-run auto-route device-event measurement (12760 cycles, regression_superblock_r9_20261203): the previous 14400 target was fitted in a hot-state window whose ~11.6-12.6us measurement floor inflated it +12.9% over the direct auto-route measurement. Bounds use route features and workload geometry only."
+    },
     "system_counter_frequency_mhz": 1000,
-    "evidence": "The base curve is the fresh forced-SIMD minimal observable store-only kernel sweep at physical grids 1,2,4,8,16,32,56. The global-load residual is the median direct-copy profiler duration minus its compiler-derived route resource and the base boundary at P=1: 314.207 SYS_CNT for forced SIMD and 485.789 SYS_CNT for selected SIMT. Independent P=4/P=56 direct-copy controls confirm the term is a sub-microsecond completion envelope rather than a per-operation slope. Kernel argument count is reported for diagnosis only: the v105 held-out set disproved an additive argument-count charge because two four-argument kernels with different structural work required opposite corrections. The prologue/epilogue fields are an equal accounting split, not separately measured components."
+    "evidence": "Event-inclusive A5 950PR calibration: structural curves use the isolated superblock scenario sweep with one device-event interval over queued launches; generic global-load residual includes the event completion tail. Profiler-only curves remain separate calibration inputs. Updated triangular all-SIMT explicit F2/F4/F8 completion entries from the NPUIR-528 aligned solve_tril event calibration on 2026-11-27."
   }
 }

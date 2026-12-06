@@ -304,7 +304,9 @@ def _bind_small_grid_launch(jit_tail, fallback, vector_cores):
                          and 0 < y <= vector_cores and 0 < z <= vector_cores and x * y * z <= vector_cores)
             else:
                 small = False
-            if small:
+            if small or 0 in grid:
+                # A grid with an empty extent starts no program, so like a
+                # single block it has nothing to batch and stays ordinary.
                 if "block_batching_factor" in kwargs or "block_auto_contract" in kwargs:
                     kwargs = _baseline_options(kwargs)
                 return jit_tail(args, kwargs, grid, warmup, device, stream)
@@ -337,8 +339,8 @@ class _BatchLaunchHandler:
             if factor == 1:
                 return jit_tail(args, kwargs, grid, warmup, device, stream)
             if (factor == "auto" and type(grid) is tuple and 1 <= len(grid) <= 3
-                    and all(type(n) is int and 0 < n <= 2147483647 for n in grid)):
-                if max(grid) == 1:
+                    and all(type(n) is int and 0 <= n <= 2147483647 for n in grid)):
+                if max(grid) == 1 or 0 in grid:
                     return jit_tail(args, _baseline_options(kwargs), grid, warmup, device, stream)
                 if (("block_batching_factor" in kwargs or _autotuning_kernel.get() is not fn.fn)
                         and _capture_state() is False):
@@ -364,15 +366,16 @@ class _BatchLaunchHandler:
             if value is None or type(value) in (bool, int, float):
                 layouts.append((name, value))
             elif hasattr(value, "dtype") and hasattr(value, "shape"):
-                layouts.append((name, str(value.dtype), tuple(value.shape), tuple(value.stride()), value.storage_offset()))
+                layouts.append(
+                    (name, str(value.dtype), tuple(value.shape), tuple(value.stride()), value.storage_offset()))
             else:
                 layouts.append((name, "unsupported"))
         # Options may be replaced by lighter objects; only their values matter.
         ascend = getattr(knobs, "ascend", None)
-        key = ("block_auto_prepared", getattr(fn, "cache_key", None), tuple(specialization), str(options), tuple(grid), 
-               tuple(layouts),
-               getattr(ascend, "compile_only", False), getattr(ascend, "npu_compiler_path", None),
-               getattr(getattr(knobs, "cache", None), "dir", None),
+        key = ("block_auto_prepared", getattr(fn, "cache_key", None), tuple(specialization), str(options), tuple(grid),
+               tuple(layouts), getattr(ascend, "compile_only",
+                                       False), getattr(ascend, "npu_compiler_path",
+                                                       None), getattr(getattr(knobs, "cache", None), "dir", None),
                os.getenv("NPU_DEVICE_LIMIT"), os.getenv("ASCEND_HOME_PATH"), os.getenv("TA_BLOCK_BATCHING_CORE_FLOOR"))
         hit = cache.get(key)
         if hit is not None and hit[0] == "baseline" and hit[2] is not None \
@@ -405,8 +408,8 @@ class _BatchLaunchHandler:
         # Same entry conditions as _prepare_launch, so nothing extra binds or
         # compiles for manual factors, other frontends, capture or unsupported targets.
         if (not warmup and type(grid) in (tuple, list) and not _reuse_enabled()
-                and kwargs.get("block_batching_factor", "auto") == "auto" and "block_batching_factor" not in fn.arg_names
-                and _autotuning_kernel.get() is not fn.fn
+                and kwargs.get("block_batching_factor", "auto") == "auto"
+                and "block_batching_factor" not in fn.arg_names and _autotuning_kernel.get() is not fn.fn
                 and getattr(getattr(fn, "ASTSource", None), "frontend_kind", "triton") == "triton"
                 and supports_target(backend.target.arch) and _capture_state() is False
                 and not getattr(getattr(knobs, "ascend", None), "compile_only", False)):
@@ -418,17 +421,21 @@ class _BatchLaunchHandler:
                                     specialization=specialization, raw_options=_baseline_options(options),
                                     prepared=hit[2])
                 contract, family, memory_key, context = hit
-                kwargs = {k: v for k, v in kwargs.items() if k not in ("block_batching_factor", "block_batching_grid", "block_auto_contract")}
-                kwargs.update(block_batching_factor="auto",
-                              block_batching_grid=tuple(grid) + (1, ) * (3 - len(grid)), block_auto_contract=contract)
+                kwargs = {
+                    k: v
+                    for k, v in kwargs.items()
+                    if k not in ("block_batching_factor", "block_batching_grid", "block_auto_contract")
+                }
+                kwargs.update(block_batching_factor="auto", block_batching_grid=tuple(grid) + (1, ) * (3 - len(grid)),
+                              block_auto_contract=contract)
                 # Target preparation only depends on inputs already in the memo key.
                 if context is None:
                     kwargs = backend.prepare_block_compile_options(kwargs, cache=fn.device_caches[device][1])
                 else:
                     kwargs["block_compile_context"] = context
                 return jit_tail(args, kwargs, grid, warmup, device, stream, bound=bound, raw_options=options,
-                                memory_key=memory_key, initialize=lambda kernel: initialize_auto_kernel(
-                                    fn.device_caches[device][1], kernel))
+                                memory_key=memory_key,
+                                initialize=lambda kernel: initialize_auto_kernel(fn.device_caches[device][1], kernel))
         kwargs, grid, family = _prepare_launch(fn, args, kwargs, grid, warmup, device, backend, binding=binding,
                                                prebound=None if memo is None else (bound, specialization, options))
         if binding and kwargs.get("block_batching_factor", 1) == 1:

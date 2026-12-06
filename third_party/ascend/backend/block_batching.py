@@ -369,7 +369,8 @@ class _BatchLaunchHandler:
                 layouts.append((name, "unsupported"))
         # Options may be replaced by lighter objects; only their values matter.
         ascend = getattr(knobs, "ascend", None)
-        key = ("block_auto_prepared", tuple(specialization), str(options), tuple(grid), tuple(layouts),
+        key = ("block_auto_prepared", getattr(fn, "cache_key", None), tuple(specialization), str(options), tuple(grid), 
+               tuple(layouts),
                getattr(ascend, "compile_only", False), getattr(ascend, "npu_compiler_path", None),
                getattr(getattr(knobs, "cache", None), "dir", None),
                os.getenv("NPU_DEVICE_LIMIT"), os.getenv("ASCEND_HOME_PATH"), os.getenv("TA_BLOCK_BATCHING_CORE_FLOOR"))

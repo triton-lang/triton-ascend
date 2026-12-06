@@ -4,6 +4,7 @@
 
 #include "AscendModel/RouteModel/SegmentsStoreOwnershipAdapter.h"
 #include "AscendModel/RouteModel/SimdSimtCostModel.h"
+#include "AscendModel/RouteModel/SimtSegmentsF1Store.h"
 #include "AscendModel/RouteModel/SimtSegmentsF2Store.h"
 #include "llvm/ADT/STLExtras.h"
 #include <algorithm>
@@ -18,6 +19,7 @@ struct Geometry {
   int64_t columns;
   bool isLoad;
   F2StoreShape fullGroupStoreShape;
+  int64_t rowPitch;
 };
 
 // Prefix masks occur in either expanded comparison form after canonicalization.
@@ -147,7 +149,7 @@ inline std::optional<Geometry> match(Operation *op,
   const auto makeGeometry = [&](int64_t h, int64_t k) {
     return Geometry{
         h, k, bool(load),
-        F2StoreShape{r, c, h, k, bytes, element.isSignlessInteger(8)}};
+        F2StoreShape{r, c, h, k, bytes, element.isSignlessInteger(8)}, *pitch};
   };
   if (!mask)
     return makeGeometry(r, c);
@@ -173,11 +175,6 @@ inline std::optional<Geometry> match(Operation *op,
 
 inline double fittedStageCycles(const Geometry &g, int64_t factor) {
   const double bytes512 = (4.0 * g.rows * g.columns) / 512.0;
-  if (factor == 1 && !g.isLoad) {
-    // CLOCK fit converted by the same-host, same-card observed slope.
-    return 90.89628013415748 + 2.142226752600542 * std::min(bytes512, 8.0) +
-           4.453014597025224 * (4.0 * g.columns / 512.0);
-  }
   // SYS1000 from matched device-event A/B. A higher F in this scope is a
   // one-live-program predicated tail, so there is no factor multiplier.
   if (factor == 1)
@@ -233,7 +230,8 @@ inline bool apply(const StagePartition &partition, const StageCostTable &table,
                   unsigned warps, StageCostModelSummary &routes) {
   if (hardware.target != "Ascend950PR/dav-c310" ||
       options.actualTarget != "Ascend950PR_9579" || mhz != 1000 ||
-      !supportsF2StoreWarps(warps) || !partition.operationOwnershipComplete ||
+      (!supportsF2StoreWarps(warps) && warps != 64) ||
+      !partition.operationOwnershipComplete ||
       partition.stages.size() != table.stages.size())
     return false;
   const bool hasV1Schedule = llvm::any_of(table.stages, [](const auto &stage) {
@@ -241,11 +239,17 @@ inline bool apply(const StagePartition &partition, const StageCostTable &table,
            stage.model == "auto_blockify_loop";
   });
   const auto fullF2 = routes.allSimtFactorPlans.find(2);
-  const bool canQuoteFullStore = !hasV1Schedule &&
+  const bool canQuoteFullStore = supportsF2StoreWarps(warps) &&
+                                 !hasV1Schedule &&
                                  fullF2 != routes.allSimtFactorPlans.end() &&
                                  fullF2StoreSchedule(fullF2->second, options);
 
+  const auto f1 = routes.allSimtFactorPlans.find(1);
+  const bool canQuoteF1 = f1 != routes.allSimtFactorPlans.end() &&
+                          priceCompatibleSchedule(f1->second, 1, options);
+
   std::vector<std::pair<size_t, Geometry>> targets;
+  std::vector<std::pair<size_t, Geometry>> f1Targets;
   std::vector<std::pair<size_t, Geometry>> fullStoreTargets;
   for (size_t i = 0; i < partition.stages.size(); ++i) {
     const auto &s = partition.stages[i];
@@ -254,15 +258,23 @@ inline bool apply(const StagePartition &partition, const StageCostTable &table,
         s.workload.paysKernelSetup)
       continue;
     if (warps == 4) {
-      if (auto geometry = match(s.operations.front()))
+      if (auto geometry = match(s.operations.front())) {
         targets.emplace_back(i, *geometry);
+        if (canQuoteF1 && geometry->isLoad)
+          f1Targets.emplace_back(i, *geometry);
+      }
     }
-    if (canQuoteFullStore) {
-      if (auto geometry = match(s.operations.front(), /*fullGroupStore=*/true))
-        fullStoreTargets.emplace_back(i, *geometry);
+    if (canQuoteFullStore || canQuoteF1) {
+      if (auto geometry =
+              match(s.operations.front(), /*fullGroupStore=*/true)) {
+        if (canQuoteFullStore)
+          fullStoreTargets.emplace_back(i, *geometry);
+        if (canQuoteF1 && geometry->fullGroupStoreShape.rows <= 64)
+          f1Targets.emplace_back(i, *geometry);
+      }
     }
   }
-  if (targets.empty() && fullStoreTargets.empty())
+  if (targets.empty() && f1Targets.empty() && fullStoreTargets.empty())
     return false;
 
   bool changed = false;
@@ -270,7 +282,8 @@ inline bool apply(const StagePartition &partition, const StageCostTable &table,
     const int64_t factor = entry.first;
     auto &baseline = entry.second;
     const bool fullGroupStore = factor == 2 && canQuoteFullStore;
-    const auto &selectedTargets = fullGroupStore ? fullStoreTargets : targets;
+    const auto &selectedTargets =
+        factor == 1 ? f1Targets : (fullGroupStore ? fullStoreTargets : targets);
     if (selectedTargets.empty())
       continue;
     if (!fullGroupStore &&
@@ -312,10 +325,20 @@ inline bool apply(const StagePartition &partition, const StageCostTable &table,
       });
       if (it == costs.end())
         continue;
-      const double price =
-          fullGroupStore
-              ? fittedF2StoreSystemCycles(geometry.fullGroupStoreShape, warps)
-              : fittedStageCycles(geometry, factor);
+      const bool dev7Store = factor == 1 && !geometry.isLoad;
+      const auto &shape = geometry.fullGroupStoreShape;
+      double price;
+      if (dev7Store) {
+        price = fittedF1StoreSystemCycles(
+            F1StoreShape{shape.rows, shape.columns, shape.activeRows,
+                         shape.activeColumns, geometry.rowPitch,
+                         shape.elementBytes},
+            warps);
+      } else if (fullGroupStore) {
+        price = fittedF2StoreSystemCycles(shape, warps);
+      } else {
+        price = fittedStageCycles(geometry, factor);
+      }
       if (!std::isfinite(price) || price <= 0)
         continue;
       it->totalCycles = price;
@@ -326,8 +349,10 @@ inline bool apply(const StagePartition &partition, const StageCostTable &table,
       } else {
         it->resources.store = price;
         it->indirectStorePricing =
-            fullGroupStore ? "calibrated_simt_segments_f2_full_store"
-                           : "calibrated_simt_segments";
+            dev7Store
+                ? "calibrated_simt_segments_f1_dev7_store"
+                : (fullGroupStore ? "calibrated_simt_segments_f2_full_store"
+                                  : "calibrated_simt_segments");
       }
       quotes.emplace(index, price);
     }

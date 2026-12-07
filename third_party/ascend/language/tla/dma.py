@@ -116,6 +116,8 @@ class FixpipePreQuantMode(Enum):
     - ``S322I8``: ``int32`` to ``int8``.
     - ``QF322F32_PRE``: quantized ``float32`` to ``float32``.
     - ``F322BF16``: ``float32`` to ``bfloat16``.
+    - ``QF322BF16_PRE``: scale ``float32`` by ``quant_scale`` before rounding
+      to ``bfloat16`` on Ascend 950.
 
     The source and destination dtypes must match the selected conversion; the
     backend validates the combination.
@@ -126,6 +128,7 @@ class FixpipePreQuantMode(Enum):
     S322I8 = "S322I8"
     QF322F32_PRE = "QF322F32_PRE"
     F322BF16 = "F322BF16"
+    QF322BF16_PRE = "QF322BF16_PRE"
 
 
 class FixpipePreReluMode(Enum):
@@ -273,8 +276,7 @@ class FixpipeL0C2GMParams:
         preserves NZ, ``NZ2ND`` produces ND, and ``NZ2DN`` produces transposed ND.
     :type dma_mode: tla.FixpipeDMAMode
     :param pre_quant: Compile-time conversion mode. Defaults to ``NO_QUANT``.
-        Members include ``F322F16``, ``F322BF16``, ``S322I8`` and
-        ``QF322F32_PRE``. The backend validates the dtype/mode combination.
+        See :class:`FixpipePreQuantMode` for the supported conversions.
     :type pre_quant: tla.FixpipePreQuantMode
     :param pre_relu: Compile-time activation mode. Defaults to ``NO_RELU``.
         Other enum members are ``NORMAL_RELU``, ``LEAKY_RELU`` and ``P_RELU``;

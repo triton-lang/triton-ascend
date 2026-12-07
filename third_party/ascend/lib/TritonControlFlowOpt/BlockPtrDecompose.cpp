@@ -185,16 +185,14 @@ getAllComponentIndices(const AnalyzedValue &value) {
 }
 
 class BlockPtrPolicy final : public ControlFlowRewritePolicy {
-  StringRef baseOpName;
+  StringRef targetOpName;
 
 public:
-  explicit BlockPtrPolicy(StringRef baseOpName = {}) : baseOpName(baseOpName) {}
+  explicit BlockPtrPolicy(StringRef targetOpName = {})
+      : targetOpName(targetOpName) {}
 
-  bool isBaseOp(Operation *op) const {
-    return op && op->getName().getStringRef() == baseOpName &&
-           op->getNumResults() == 1 && op->getNumOperands() > 0 &&
-           op->getOperand(0).getType() == op->getResult(0).getType() &&
-           matches(op->getResult(0).getType());
+  bool isTargetOp(Operation *op) const {
+    return op && op->getName().getStringRef() == targetOpName;
   }
 
   bool matches(Type type) const override {
@@ -241,7 +239,7 @@ public:
       return result;
     }
 
-    if (Operation *op = value.getDefiningOp(); isBaseOp(op)) {
+    if (Operation *op = value.getDefiningOp(); isTargetOp(op)) {
       auto result = context.analyzeValue(op->getOperand(0));
       if (failed(result))
         return failure();
@@ -344,7 +342,7 @@ public:
   bool shouldDecomposeOperation(Operation *op) const override {
     // Recording each cloned advance lets downstream advances reuse its
     // flattened descriptor rather than walking through the rebuilt pointer.
-    return isa<triton::AdvanceOp>(op) || isBaseOp(op);
+    return isa<triton::AdvanceOp>(op) || isTargetOp(op);
   }
 
   bool requiresPointerDescriptorBoundaryMarker() const override { return true; }
@@ -383,7 +381,7 @@ public:
       return result;
     }
 
-    if (Operation *op = value.getDefiningOp(); isBaseOp(op)) {
+    if (Operation *op = value.getDefiningOp(); isTargetOp(op)) {
       auto result = decompose(op->getOperand(0), context, builder, loc);
       if (failed(result))
         return failure();
@@ -487,7 +485,7 @@ LogicalResult rewriteBlockPtrBaseOps(ModuleOp module, StringRef opName) {
   // remaining straight-line users in definition order, including advances.
   SmallVector<Operation *> ops;
   module.walk<WalkOrder::PreOrder>([&](Operation *op) {
-    if (policy.isBaseOp(op))
+    if (policy.isTargetOp(op) && policy.matches(op->getResult(0).getType()))
       ops.push_back(op);
   });
   IRMapping mapping;

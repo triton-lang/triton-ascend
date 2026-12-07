@@ -550,7 +550,8 @@ void OpClassifierPass::matchExtractSlicePattern(Operation *user,
     return;
   }
 
-  if (sameBlock) {
+  auto legacy = CVPipeline::usesLegacyLoadPipeline(getOperation());
+  if (sameBlock || legacy) {
     markCube(extractSliceOp);
     cubeSeeds.push_back(extractSliceOp);
     for (Operation *sliceUser : extractSliceOp->getUsers()) {

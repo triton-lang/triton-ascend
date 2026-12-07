@@ -128,8 +128,9 @@ static void packAllLoadUnits(ModuleOp moduleOp);
 static bool needsLegacyLoadPipeline(ModuleOp module) {
   // The old scheduler keeps the delta load in its consumer's compute block.
   constexpr llvm::StringLiteral kernels[] = {
-      "parallel_nsa_compression_bwd_kernel_dkv",
-  };
+      "parallel_nsa_compression_bwd_kernel_dkv", "parallel_path_fwd_kernel",
+      "chunk_gated_delta_rule_bwd_kernel_dhu_k128_blockdim128",
+      "chunk_bwd_kernel_dv_local"};
   return llvm::any_of(module.getOps<func::FuncOp>(), [&](func::FuncOp func) {
     return !func.isExternal() && llvm::is_contained(kernels, func.getSymName());
   });

@@ -496,6 +496,11 @@ struct StageResourceCycles {
   double singlePhysicalProgramAtomic = 0.0;
   bool hasSinglePhysicalProgramAtomicRate = false;
   double compute = 0.0;
+  /// Shared-memory transpose exchange cycles per logical program. Diagnostic
+  /// attribution only: already included in `compute`, not additive. The
+  /// predicated superblock tail credit scales this term with the active
+  /// program count of the final group.
+  double transposeExchange = 0.0;
   /// Serialized backend completion paid once per semantic tensor-operation
   /// instance.
   double operationCompletion = 0.0;
@@ -596,7 +601,11 @@ struct StageResourceCycles {
   llvm::json::Object toCompactJSON() const;
 };
 
+enum class WinningResource : uint8_t { Exec, Issue, Dep, Spill };
+
 struct StageImplementationCost {
+  std::vector<double> transposePartialStageCredits;
+  WinningResource winner = WinningResource::Exec;
   bool calibratedTailReduction = false;
   bool calibratedFirstReduction = false;
   bool calibratedMiddleReduction = false;
@@ -951,6 +960,10 @@ struct StageRouteDiagnostics {
 };
 
 struct StageRuntimeSchedule {
+  std::string exchangeGmConsumer;
+  int64_t exchangeIndependentPrograms = 0;
+  int64_t exchangeWarpsPerProgram = 0;
+  bool exchangeAcrossPrograms = false;
   int64_t schedulingSlotCount = 0;
   int64_t logicalProgramsPerSchedulingSlot = 0;
   int64_t fullGroupCount = 0;

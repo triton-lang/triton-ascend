@@ -16,6 +16,11 @@ add_mlir_library(AscendModelRouteModel
   Reduction/ReductionCostModel.cpp
   Reduction/ReductionLayoutModel.cpp
   PrefixScan/PrefixScanFormulaModel.cpp
+  Transpose/TransposeAggregation.cpp
+  Transpose/TransposeEngineModels.cpp
+  Transpose/TransposeProfile.cpp
+  Transpose/TransposeProjection.cpp
+  Transpose/TransposeWorkload.cpp
   StageCostModels.cpp
   Models/IndirectGatherMemoryCostModel.cpp
   Models/IndirectMemoryChainCostModel.cpp

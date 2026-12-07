@@ -1,5 +1,6 @@
 //===- StageRouteCostModel.cpp - Logical-stage route solver ---------------===//
 
+#include "AscendModel/RouteModel/Transpose/TransposeAggregation.h"
 #include "AscendModel/RouteModel/StageRouteCostModel.h"
 #include "llvm/Support/MathExtras.h"
 
@@ -369,6 +370,31 @@ static void removeAutoBlockifyCostFromAllSIMD(StageRoutePlan &plan,
     plan.scopeHandoffCycles[index] = 0.0;
   }
   plan.totalCycles = std::max(0.0, plan.totalCycles);
+}
+
+static double
+genericPredicatedTransposeTailCredit(const LogicalStageCost &stage,
+                                     const StageImplementationCost &selected,
+                                     int64_t tailPrograms) {
+  // The SIMT shared-memory exchange service is linear in the active warps of
+  // the group: inactive tail programs issue no exchange requests. Credit the
+  // inactive fraction back exactly like the predicated dot tail.
+  if (selected.implementation.mode != StageMode::SIMT ||
+      selected.implementation.localScope ||
+      selected.implementation.superblockFactor <= 1 || tailPrograms <= 0 ||
+      selected.resources.transposeExchange <= 0.0)
+    return 0.0;
+  const int64_t factor = selected.implementation.superblockFactor;
+  const int64_t active = std::min<int64_t>(tailPrograms, factor);
+  if (active <= static_cast<int64_t>(selected.transposePartialStageCredits.size()))
+    return selected.transposePartialStageCredits[active - 1];
+  const double inactiveFraction =
+      static_cast<double>(factor - active) / static_cast<double>(factor);
+  const double fullGroupTranspose =
+      static_cast<double>(factor) *
+      static_cast<double>(std::max<int64_t>(1, stage.iterationCount)) *
+      selected.resources.transposeExchange;
+  return inactiveFraction * fullGroupTranspose;
 }
 
 static double
@@ -1478,6 +1504,7 @@ llvm::json::Object StageResourceCycles::toJSON() const {
   llvm::json::Object scanFormulas;
   for (const auto &[id, count] : scanFormulaCounts)
     scanFormulas[id] = count;
+  result["transpose_exchange_per_iteration"] = transposeExchange;
   result["scan_formula_instances_per_iteration"] = std::move(scanFormulas);
   result["rowwise_additional_load_setups_owned_once"] =
       rowwiseAdditionalLoadSetupsOwnedOnce;
@@ -1773,10 +1800,23 @@ LogicalStageCost::toJSON(bool includeDiagnosticImplementations) const {
     result["simt_calibration_estimates"] = std::move(estimates);
   }
   llvm::json::Array costs;
-  for (const StageImplementationCost &implementation : implementations)
-    costs.push_back(includeDiagnosticImplementations
-                        ? implementation.toJSON()
-                        : implementation.toCompactJSON());
+  for (const auto &cost : implementations) {
+    auto row = includeDiagnosticImplementations ? cost.toJSON() : cost.toCompactJSON();
+    const auto factor = cost.implementation.superblockFactor;
+    const double instances = static_cast<double>(iterationCount) * factor;
+    row["transpose_direct_cycles"] = instances * cost.resources.transposeExchange;
+    row["peripheral_issue_cycles"] = instances * cost.resources.issue;
+    if (!cost.transposePartialStageCredits.empty()) {
+      llvm::json::Array credits;
+      for (double credit : cost.transposePartialStageCredits)
+        credits.push_back(credit);
+      row["partial_stage_credit_by_active_programs"] = std::move(credits);
+    }
+    row["stage_total_cycles"] = cost.totalCycles;
+    constexpr const char *labels[] = {"exec", "issue", "dep", "spill"};
+    row["winning_resource"] = labels[static_cast<unsigned>(cost.winner)];
+    costs.push_back(std::move(row));
+  }
   result["implementations"] = std::move(costs);
   return result;
 }
@@ -1911,6 +1951,12 @@ llvm::json::Object StageRoutePlan::toJSON() const {
       stage["runtime_loop_iteration_count"] = runtime.loopIterationCount;
       stage["runtime_execution_domain"] = runtime.executionDomain;
       stage["runtime_tail_mode"] = runtime.tailMode;
+      if (!runtime.exchangeGmConsumer.empty())
+        stage["transpose_region"] = llvm::json::Object{
+            {"gm_owner", runtime.exchangeGmConsumer},
+            {"independent_programs", runtime.exchangeIndependentPrograms},
+            {"warps_per_program", runtime.exchangeWarpsPerProgram},
+            {"across_programs", runtime.exchangeAcrossPrograms}};
     }
     stage["scope_handoff_system_cycles"] = scopeHandoffCycles[i];
     stage["logical_stage_system_cycles"] = logicalStageCycles[i];
@@ -2638,6 +2684,47 @@ static bool simdScanOwnsDirectMemoryStage(const StageCostTable &table,
   return tensorBytes > 0 && hasDataEdge(load, scan) && hasDataEdge(scan, store);
 }
 
+static void annotateExchangeRegions(StageRoutePlan &plan, const StageCostTable &table) {
+  if (plan.candidate != StageKernelRouteKind::AllSIMT || plan.runtimeStages.empty())
+    return;
+  for (size_t i = 0; i < table.stages.size(); ++i) {
+    const auto &src = table.stages[i];
+    const auto *cost = findImplementationCost(src, plan.implementations[i]);
+    if (!cost || cost->resources.transposeExchange <= 0)
+      continue;
+    auto &runtime = plan.runtimeStages[i];
+    for (const auto &edge : table.dependencies) {
+      if (edge.sourceStage != src.id || edge.carriedValueBytes <= 0)
+        continue;
+      auto dst = llvm::find_if(table.stages, [&](const auto &stage) {
+        return stage.id == edge.targetStage;
+      });
+      if (dst == table.stages.end() || !dst->features.hasContiguousMemory ||
+          dst->workload.storeBytes <= 0 || dst->features.hasAtomicMemory)
+        continue;
+      auto j = static_cast<size_t>(dst - table.stages.begin());
+      // The receiving stage owns GM. Phase 0 records opportunities only.
+      bool barrier = edge.iterationDistance != 0 || src.features.hasLoopCarriedDataDependency ||
+                     dst->features.hasLoopCarriedDataDependency;
+      for (size_t k = std::min(i, j); k <= std::max(i, j); ++k)
+        barrier |= table.stages[k].features.synchronizationCount > 0;
+      const int64_t active = std::min(plan.routeSuperblockFactor,
+                                      runtime.logicalProgramsPerSchedulingSlot);
+      transpose::OverlapEligibility eligibility{
+          runtime.executionDomain == "aiv_whole_kernel" &&
+              runtime.executionDomain == plan.runtimeStages[j].executionDomain &&
+              src.enclosingLoopStages == dst->enclosingLoopStages,
+          barrier, active};
+      runtime.exchangeGmConsumer = dst->id;
+      runtime.exchangeIndependentPrograms = active;
+      runtime.exchangeWarpsPerProgram = table.baseSimtWarpCount;
+      runtime.exchangeAcrossPrograms = eligibility.acrossPrograms();
+      if (runtime.exchangeAcrossPrograms)
+        break;
+    }
+  }
+}
+
 /// Compose one-group Stage costs according to the schedule that the backend
 /// actually materializes on the most-loaded scheduling slot.
 ///
@@ -2756,8 +2843,19 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
 
     const bool isScheduleShell = stage.model == "auto_blockify_dispatch" ||
                                  stage.model == "auto_blockify_loop";
-    const RuntimeSchedule &schedule =
-        isScheduleShell ? parentSchedule : perStageSchedule;
+    // An isolated, materialized UB exchange has vector-core ownership even
+    // when a sibling Cube stage gives the launch an AIC scheduling shell.
+    const bool vectorExchange = usesCubeExecution && !isScheduleShell &&
+        selected->implementation.mode == StageMode::SIMD &&
+        selected->resources.transposeExchange > 0 && !stage.features.hasDot &&
+        stage.workload.loadBytes == 0 && stage.workload.storeBytes == 0 &&
+        !stage.workload.operationCounts.empty() &&
+        llvm::all_of(stage.workload.operationCounts, [](const auto &entry) {
+          return transpose::isTransposeWorkload(entry.first());
+        });
+    const auto vectorSchedule = makeRuntimeSchedule(logicalPrograms, vectorCores, factor);
+    const RuntimeSchedule &schedule = vectorExchange ? vectorSchedule :
+        (isScheduleShell ? parentSchedule : perStageSchedule);
     if (plan.candidate == StageKernelRouteKind::AllSIMD && hasV1Schedule &&
         stage.features.insideAutoBlockifyV1Loop &&
         stage.model == "rowwise_reduction" &&
@@ -2833,7 +2931,7 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
         plan.candidate == StageKernelRouteKind::Mixed &&
         plan.implementations[index].mode == StageMode::SIMT &&
         plan.implementations[index].localScope && stage.localSimtMaterializable;
-    const bool stageUsesAiSchedule = usesCubeExecution;
+    const bool stageUsesAiSchedule = usesCubeExecution && !vectorExchange;
     StageRuntimeSchedule &runtime = plan.runtimeStages[index];
     runtime.schedulingSlotCount = schedule.slots;
     runtime.logicalProgramsPerSchedulingSlot = schedule.programsPerSlot;
@@ -2898,6 +2996,8 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
           scaledStageCycles =
               std::max(setup, scaledStageCycles -
                                   genericPredicatedDotTailCredit(
+                                      stage, *selected, schedule.tailPrograms) -
+                                  genericPredicatedTransposeTailCredit(
                                       stage, *selected, schedule.tailPrograms));
         scaledHandoffCycles *= repetitions;
       }
@@ -2925,6 +3025,8 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
           scaledStageCycles =
               std::max(setup, scaledStageCycles -
                                   genericPredicatedDotTailCredit(
+                                      stage, *selected, schedule.tailPrograms) -
+                                  genericPredicatedTransposeTailCredit(
                                       stage, *selected, schedule.tailPrograms));
         }
         scaledHandoffCycles *= schedule.wholeIterations;
@@ -3774,6 +3876,7 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
                   costTable.routeCompletions.twoLoopSingleReduction.evidence}});
     }
   }
+  annotateExchangeRegions(plan, costTable);
   return true;
 }
 

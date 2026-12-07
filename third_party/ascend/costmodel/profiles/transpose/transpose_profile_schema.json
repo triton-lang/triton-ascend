@@ -1,0 +1,36 @@
+{
+  "type": "object",
+  "required": [
+    "schema_version",
+    "target",
+    "simd",
+    "simt"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "target": {
+      "const": "Ascend950PR"
+    },
+    "simd": {
+      "type": "object",
+      "patternProperties": {
+        "^transpose\\.simd\\.": {
+          "type": "object"
+        }
+      },
+      "additionalProperties": false
+    },
+    "simt": {
+      "type": "object",
+      "patternProperties": {
+        "^transpose\\.simt\\.": {
+          "type": "object"
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

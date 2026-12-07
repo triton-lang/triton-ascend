@@ -4488,6 +4488,7 @@
       "type": "string",
       "minLength": 1
     },
+    "transpose_profile": {"type": "string", "minLength": 1},
     "prefixscan_profile": {
       "type": "string",
       "minLength": 1

@@ -4,8 +4,17 @@
 #include "AscendModel/Analysis/LoopWorkloadAnalysis.h"
 #include "AscendModel/Analysis/StageMemoryPatternAnalysis.h"
 #include "AscendModel/RouteModel/Reduction/ReductionAnalysis.h"
+#include "AscendModel/RouteModel/Transpose/TransposeProjection.h"
+#include "AscendModel/RouteModel/Transpose/TransposeEngineModels.h"
+#include "triton/Analysis/AxisInfo.h"
+#include "triton/Analysis/Utility.h"
+#include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
+#include "triton/Tools/GenericSwizzling.h"
+#include "triton/Tools/LayoutUtils.h"
 #include "ascend/include/Utils/SuperBlockFactor.h"
 
+#include "mlir/Analysis/SliceAnalysis.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/BuiltinAttributes.h"
@@ -26,6 +35,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <numeric>
 #include <optional>
 #include <system_error>
 #include <utility>
@@ -1028,10 +1038,690 @@ static bool isFoldedFlatAddressScaffolding(Operation *operation) {
   return proveFoldedFlatAddressUses(operation, visiting).valid;
 }
 
+namespace gpu = triton::gpu;
+
+static bool transposeView(Operation *op) {
+  auto name = op->getName().getStringRef();
+  return name == "tt.reshape" || name == "tt.expand_dims" ||
+         name == "tt.broadcast";
+}
+
+static bool orderedTransposeView(Operation *op) {
+  if (auto reshape = dyn_cast_or_null<triton::ReshapeOp>(op))
+    return !reshape.getAllowReorder() && !reshape.getEfficientLayout();
+  return isa_and_nonnull<triton::ExpandDimsOp>(op);
+}
+
+static bool transposeCast(Operation *op) {
+  auto name = op->getName().getStringRef();
+  return name == "arith.extf" || name == "arith.extsi" ||
+         name == "arith.extui" || name == "arith.truncf" ||
+         name == "arith.trunci" || name == "tt.fp_to_fp";
+}
+
+static bool legalCubeOperand(OpOperand &use) {
+  Operation *dot = use.getOwner();
+  if (dot->getName().getStringRef() != "tt.dot" || use.getOperandNumber() > 1 ||
+      dot->getNumOperands() < 3)
+    return false;
+  auto lhs = dyn_cast<RankedTensorType>(dot->getOperand(0).getType());
+  auto rhs = dyn_cast<RankedTensorType>(dot->getOperand(1).getType());
+  if (!lhs || !rhs || !lhs.hasStaticShape() || !rhs.hasStaticShape() ||
+      lhs.getRank() != 2 || rhs.getRank() != 2 ||
+      lhs.getDimSize(1) != rhs.getDimSize(0))
+    return false;
+  auto legal = [](Type type) {
+    return type.isF16() || type.isBF16() || type.isF32() || type.isInteger(8);
+  };
+  return legal(lhs.getElementType()) && legal(rhs.getElementType());
+}
+
+static transpose::Consumers transposeConsumers(Operation *op, bool cubeShape) {
+  Value result = op->getResult(0);
+  auto resultShape = cast<RankedTensorType>(result.getType()).getShape();
+  llvm::SmallVector<std::pair<Value, bool>, 8> pending{{result, cubeShape}};
+  std::array<llvm::DenseSet<Value>, 2> visited;
+  bool cubeDotUses = false;
+  bool otherDotUses = false;
+  bool nonDotUses = false;
+  while (!pending.empty()) {
+    auto [value, foldable] = pending.pop_back_val();
+    if (!visited[foldable].insert(value).second)
+      continue;
+    for (OpOperand &use : value.getUses()) {
+      Operation *user = use.getOwner();
+      if (isDotOperationName(user->getName().getStringRef()) &&
+          use.getOperandNumber() < 2) {
+        auto operand = dyn_cast<RankedTensorType>(value.getType());
+        if (foldable && operand && operand.getShape() == resultShape &&
+            legalCubeOperand(use))
+          cubeDotUses = true;
+        else
+          otherDotUses = true;
+      } else if (auto reshape = dyn_cast<triton::ReshapeOp>(user)) {
+        pending.emplace_back(reshape.getResult(),
+                             foldable && orderedTransposeView(user));
+      } else if (auto expand = dyn_cast<triton::ExpandDimsOp>(user)) {
+        pending.emplace_back(expand.getResult(), foldable);
+      } else if (user->getNumOperands() == 1 && user->getNumResults() == 1 &&
+                 transposeCast(user)) {
+        Value castResult = user->getResult(0);
+        auto from = dyn_cast<RankedTensorType>(value.getType());
+        auto to = dyn_cast<RankedTensorType>(castResult.getType());
+        // Reordering a pointwise cast before the transpose requires a single
+        // use. Broadcast is a materialized consumer and stops the walk.
+        pending.emplace_back(castResult, foldable && castResult.hasOneUse() &&
+                                             from && to &&
+                                             from.getShape() == to.getShape());
+      } else {
+        nonDotUses = true;
+      }
+    }
+  }
+  if (nonDotUses)
+    return transpose::Consumers::NonDot;
+  if (cubeDotUses && !otherDotUses)
+    return transpose::Consumers::CubeOnly;
+  if (cubeDotUses || otherDotUses)
+    return transpose::Consumers::DotOnly;
+  return transpose::Consumers::NonDot;
+}
+
+struct TransposeAnchor {
+  RankedTensorType tensor;
+  Value pointer;
+  Operation *memoryOp = nullptr;
+  int64_t bits = 0;
+};
+
+static Value transposeCarriedInit(BlockArgument arg) {
+  auto loop = dyn_cast<scf::ForOp>(arg.getOwner()->getParentOp());
+  if (!loop || arg.getArgNumber() == 0)
+    return {};
+  return loop.getInitArgs()[arg.getArgNumber() - 1];
+}
+
+static std::optional<TransposeAnchor>
+transposeSource(Value root, int64_t &exchangeBits, BlockArgument &carriedExchange,
+                BlockArgument &yieldExchange) {
+  auto tensor = cast<RankedTensorType>(root.getType());
+  TransposeAnchor anchor{tensor, {}, nullptr, exchangeBits};
+  bool legalizedNarrowPointwise = false;
+  bool singleUseRelocationPath = true;
+  bool singleUseForwardPath = true;
+  llvm::DenseSet<Value> visited;
+  for (Value value = root; value && visited.insert(value).second;) {
+    if (auto arg = dyn_cast<BlockArgument>(value)) {
+      value = transposeCarriedInit(arg);
+      if (legalizedNarrowPointwise) {
+        if (!value || !singleUseRelocationPath || !arg.hasOneUse() ||
+            !value.getDefiningOp<triton::LoadOp>())
+          return std::nullopt;
+        carriedExchange = arg;
+      } else if (singleUseForwardPath && arg.hasOneUse() && value &&
+                 value.getDefiningOp<triton::LoadOp>()) {
+        yieldExchange = arg;
+      }
+      continue;
+    }
+    Operation *def = value.getDefiningOp();
+    if (!def)
+      break;
+    if (auto load = dyn_cast<triton::LoadOp>(def)) {
+      auto ptr = dyn_cast<RankedTensorType>(load.getPtr().getType());
+      auto type = dyn_cast<RankedTensorType>(value.getType());
+      if (ptr && type && type.hasStaticShape() &&
+          type.getNumElements() == tensor.getNumElements() &&
+          (!legalizedNarrowPointwise || carriedExchange))
+        return TransposeAnchor{type, load.getPtr(), def, getScalarBitWidth(type)};
+      break;
+    }
+    if (def->getNumOperands() == 1 && transposeCast(def)) {
+      singleUseForwardPath = false;
+      const auto bits = getScalarBitWidth(def->getOperand(0).getType());
+      if (bits < exchangeBits && value.hasOneUse()) {
+        auto narrow = dyn_cast<RankedTensorType>(def->getOperand(0).getType());
+        if (!singleUseRelocationPath || !narrow ||
+            narrow.getShape() != tensor.getShape())
+          return std::nullopt;
+        exchangeBits = bits;
+        value = def->getOperand(0);
+        continue;
+      }
+      if (bits != exchangeBits)
+        break;
+    }
+    // Trace a single tensor input through a view or lane-wise computation.
+    // Multiple independent inputs give no unique layout anchor.
+    Value next;
+    if (transposeView(def) || transposeCast(def) ||
+        def->hasTrait<OpTrait::Elementwise>()) {
+      for (Value operand : def->getOperands()) {
+        auto type = dyn_cast<RankedTensorType>(operand.getType());
+        if (!type || !type.hasStaticShape() ||
+            type.getNumElements() != tensor.getNumElements() ||
+            operand.getDefiningOp<triton::SplatOp>() ||
+            operand.getDefiningOp<arith::ConstantOp>())
+          continue;
+        if (next) {
+          next = {};
+          break;
+        }
+        next = operand;
+      }
+    }
+    // LegalizeF16ForTriton expands narrow floating-point arith/math into
+    // extf, f32 elementwise arithmetic and truncf. Once a single live carried
+    // tensor remains, the convert can be hoisted before the widening input
+    // with the inverse of the result layout propagated through the views.
+    const auto name = def->getName().getStringRef();
+    Type type = getScalarElementType(value.getType());
+    const bool narrowPointwise =
+        (type.isF16() || type.isBF16()) && !transposeCast(def) &&
+        def->hasTrait<OpTrait::Elementwise>() &&
+        (name.starts_with("arith.") || name.starts_with("math."));
+    legalizedNarrowPointwise |= narrowPointwise;
+    singleUseForwardPath &= value.hasOneUse() &&
+        (orderedTransposeView(def) ||
+         (!narrowPointwise && !transposeCast(def) &&
+          def->hasTrait<OpTrait::Elementwise>() &&
+          (name.starts_with("arith.") || name.starts_with("math."))));
+    singleUseRelocationPath &=
+        value.hasOneUse() && (narrowPointwise || orderedTransposeView(def));
+    value = next;
+  }
+  return legalizedNarrowPointwise ? std::nullopt
+                                  : std::optional<TransposeAnchor>(anchor);
+}
+
+static bool proveCarriedTransposeOutput(Operation *op, BlockArgument carried,
+                                        Operation *memoryOp) {
+  auto store = dyn_cast_or_null<triton::StoreOp>(memoryOp);
+  auto loop = cast<scf::ForOp>(carried.getOwner()->getParentOp());
+  auto index = carried.getArgNumber() - 1;
+  Value result = loop.getResult(index);
+  if (op->getBlock() != carried.getOwner() || !store || !result.hasOneUse() ||
+      result != store.getValue())
+    return false;
+  Value yielded = loop.getBody()->getTerminator()->getOperand(index);
+  while (yielded != op->getResult(0)) {
+    auto *view = yielded.getDefiningOp();
+    if (!yielded.hasOneUse() || !orderedTransposeView(view))
+      return false;
+    yielded = view->getOperand(0);
+  }
+  return yielded.hasOneUse();
+}
+
+// A view of a flat, resident loop tile supplies the gather directly. A short
+// logical input row does not issue a separate unaligned vector load. Keep the
+// source row work for fused producers, which can materialize short rows.
+static bool gathersFromCarriedView(Operation *op, BlockArgument carried,
+                                   const TransposeAnchor &source,
+                                   const TransposeAnchor &sink) {
+  if (!carried || source.tensor.getRank() != 1 || sink.tensor != source.tensor ||
+      !proveCarriedTransposeOutput(op, carried, sink.memoryOp))
+    return false;
+  Value value = op->getOperand(0);
+  while (value != carried) {
+    auto *view = value.getDefiningOp();
+    if (!value.hasOneUse() || !orderedTransposeView(view))
+      return false;
+    value = view->getOperand(0);
+  }
+  return true;
+}
+
+static std::optional<TransposeAnchor> transposeSink(Value root) {
+  auto tensor = cast<RankedTensorType>(root.getType());
+  llvm::SmallVector<Value, 8> pending{root};
+  llvm::DenseSet<Value> visited;
+  std::optional<TransposeAnchor> anchor;
+  while (!pending.empty()) {
+    Value value = pending.pop_back_val();
+    if (!visited.insert(value).second)
+      continue;
+    for (OpOperand &use : value.getUses()) {
+      Operation *user = use.getOwner();
+      if (auto store = dyn_cast<triton::StoreOp>(user)) {
+        auto ptr = dyn_cast<RankedTensorType>(store.getPtr().getType());
+        auto type = dyn_cast<RankedTensorType>(value.getType());
+        if (use.getOperandNumber() != 1 || !ptr || !type ||
+            !type.hasStaticShape() ||
+            type.getNumElements() != tensor.getNumElements())
+          continue;
+        if (anchor && anchor->pointer != store.getPtr())
+          return std::nullopt;
+        anchor = TransposeAnchor{type, store.getPtr(), user,
+                                 getScalarBitWidth(type)};
+        continue;
+      }
+      if (auto yield = dyn_cast<scf::YieldOp>(user)) {
+        if (auto loop = dyn_cast<scf::ForOp>(yield->getParentOp()))
+          pending.push_back(loop.getResult(use.getOperandNumber()));
+        continue;
+      }
+      if (user->getNumResults() == 1 &&
+          (transposeView(user) || transposeCast(user) ||
+           user->hasTrait<OpTrait::Elementwise>())) {
+        Value result = user->getResult(0);
+        auto type = dyn_cast<RankedTensorType>(result.getType());
+        if (type && type.hasStaticShape() &&
+            type.getNumElements() == tensor.getNumElements())
+          pending.push_back(result);
+      }
+    }
+  }
+  return anchor.value_or(
+      TransposeAnchor{tensor, {}, nullptr, getScalarBitWidth(tensor)});
+}
+
+static llvm::SmallVector<unsigned>
+orderByContiguity(const triton::AxisInfo &info) {
+  llvm::SmallVector<unsigned> order(info.getContiguity().size());
+  std::iota(order.begin(), order.end(), 0);
+  llvm::stable_sort(order, [&](unsigned a, unsigned b) {
+    return info.getContiguity(a) > info.getContiguity(b);
+  });
+  return order;
+}
+
+static int64_t alignedElements(const triton::AxisInfo &info, unsigned axis,
+                               int64_t extent, int64_t bits) {
+  return std::min(
+      {info.getContiguity(axis), extent, 128 / bits,
+       std::max<int64_t>(1, info.getDivisibility(axis) / (bits / 8))});
+}
+
+// Coalesce permits loads to inherit a wider vector from related accesses
+// with the same shape and dimension order. Stores retain their own alignment.
+static int64_t transposeLoadAlignment(
+    const TransposeAnchor &anchor, ArrayRef<unsigned> order,
+    triton::ModuleAxisInfoAnalysis &axes, int64_t alignment) {
+  if (!isa_and_nonnull<triton::LoadOp>(anchor.memoryOp))
+    return alignment;
+  SetVector<Operation *> related;
+  related.insert(anchor.memoryOp);
+  BackwardSliceOptions options;
+  options.omitBlockArguments = true;
+  for (size_t i = 0; i < related.size(); ++i) {
+    Operation *op = related[i];
+    SetVector<Operation *> backward;
+    SetVector<Operation *> forward;
+    (void)getBackwardSlice(op, &backward, options);
+    getForwardSlice(op, &forward);
+    related.insert(backward.begin(), backward.end());
+    related.insert(forward.begin(), forward.end());
+    if (!isa<triton::LoadOp, triton::StoreOp>(op))
+      continue;
+    Value ptr = op->getOperand(0);
+    auto ptrType = dyn_cast<RankedTensorType>(ptr.getType());
+    if (!ptrType || ptrType.getShape() != anchor.tensor.getShape())
+      continue;
+    auto *info = axes.getAxisInfo(ptr);
+    auto dtype = dyn_cast<triton::PointerType>(ptrType.getElementType());
+    if (!info || !dtype || !llvm::equal(orderByContiguity(*info), order))
+      continue;
+    const auto bits = getScalarBitWidth(dtype.getPointeeType());
+    if (bits == 8 || bits == 16 || bits == 32)
+      alignment = std::max(alignment, alignedElements(
+          *info, order.front(), ptrType.getDimSize(order.front()), bits));
+  }
+  return alignment;
+}
+
+static std::optional<triton::LinearLayout>
+transposeAnchorLayout(const TransposeAnchor &anchor, int64_t warps,
+                      triton::ModuleAxisInfoAnalysis &axes) {
+  auto type = anchor.tensor;
+  auto shape = type.getShape();
+  if (llvm::any_of(shape, [](int64_t n) { return !llvm::isPowerOf2_64(n); }))
+    return std::nullopt;
+  auto *ctx = type.getContext();
+  if (Attribute encoding = type.getEncoding()) {
+    auto distributed = dyn_cast<gpu::DistributedEncodingTrait>(encoding);
+    if (!distributed)
+      return std::nullopt;
+    auto layout = distributed.toLinearLayout(shape);
+    auto warp = StringAttr::get(ctx, "warp");
+    if (layout.getInDimSize(warp) != warps)
+      return std::nullopt;
+    return layout;
+  }
+  if (!anchor.pointer)
+    return gpu::toLinearLayout(
+        shape, gpu::getDefaultBlockedEncoding(ctx, shape, warps,
+                                              transpose::warpLanes, 1));
+  auto *info = axes.getAxisInfo(anchor.pointer);
+  if (!info || info->getContiguity().size() != shape.size() ||
+      anchor.bits < 8 || anchor.bits > 32)
+    return std::nullopt;
+  auto order = orderByContiguity(*info);
+  unsigned leading = order.front();
+  int64_t alignment = alignedElements(*info, leading, shape[leading], anchor.bits);
+  alignment = transposeLoadAlignment(anchor, order, axes, alignment);
+  int64_t perThread = std::min(
+      alignment, std::max<int64_t>(1, type.getNumElements() /
+                                        (warps * transpose::warpLanes)));
+  if (perThread <= 0)
+    return std::nullopt;
+  llvm::SmallVector<unsigned> sizePerThread(shape.size(), 1);
+  sizePerThread[leading] = uint64_t{1} << llvm::Log2_64(perThread);
+  auto blocked = gpu::BlockedEncodingAttr::get(
+      ctx, shape, sizePerThread, order, warps, transpose::warpLanes, 1);
+  return gpu::toLinearLayout(shape, blocked);
+}
+
+using LaneAddresses = llvm::SmallVector<int64_t, transpose::warpLanes>;
+
+static int64_t bankWordTransactions(llvm::ArrayRef<LaneAddresses> addresses,
+                                    unsigned width, int64_t offset = 0) {
+  int64_t high = 0;
+  for (const auto &warp : addresses) {
+    std::array<llvm::SmallDenseSet<int64_t, 8>, transpose::sharedBanks> banks;
+    for (int64_t byte : warp) {
+      const auto start = (byte + offset) / transpose::sharedBankBytes;
+      const auto end = (byte + offset + width / 8 - 1) / transpose::sharedBankBytes;
+      for (auto word = start; word <= end; ++word)
+        banks[word % transpose::sharedBanks].insert(word);
+    }
+    for (const auto &bank : banks)
+      high = std::max<int64_t>(high, bank.size());
+  }
+  return high;
+}
+
+static bool countTransposeDirection(const triton::LinearLayout &total,
+                                    const triton::LinearLayout &repLayout,
+                                    int64_t numReps, int64_t bits, bool store,
+                                    transpose::SharedFeatures &feature,
+                                    MLIRContext *ctx) {
+  auto reg = StringAttr::get(ctx, "register");
+  auto lane = StringAttr::get(ctx, "lane");
+  auto warp = StringAttr::get(ctx, "warp");
+  auto offset = StringAttr::get(ctx, "offset");
+  auto perm = triton::regPermForDivide(total, repLayout, /*left=*/false);
+  if (!perm)
+    return false;
+  auto quotient = divideRight(perm->apply(total), repLayout);
+  if (!quotient)
+    return false;
+  auto flat = quotient->reshapeOuts({{offset, quotient->getTotalOutDimSize()}});
+  auto [vector, vectorPerm] = triton::largestVectorisation(ctx, flat, bits);
+  auto layout = vectorPerm.apply(flat);
+
+  // DPX shared load/store lowering emits at most 64 bits per LLVM access.
+  constexpr unsigned maxDpxAccessBits = 64;
+  const unsigned logicalWidth = static_cast<unsigned>(vector * bits);
+  const unsigned width = std::min(logicalWidth, maxDpxAccessBits);
+  llvm::SmallVector<llvm::SmallVector<LaneAddresses, 0>, 8> accesses;
+  for (int i = 0; i < layout.getInDimSize(reg); i += vector) {
+    for (unsigned byteOffset = 0; byteOffset < logicalWidth / 8;
+         byteOffset += width / 8) {
+      auto &addresses = accesses.emplace_back();
+      for (int w = 0; w < layout.getInDimSize(warp); ++w) {
+        auto &lanes = addresses.emplace_back();
+        for (int l = 0; l < layout.getInDimSize(lane); ++l)
+          lanes.push_back(
+              layout.apply({{reg, i}, {lane, l}, {warp, w}}).front().second *
+                  (bits / 8) +
+              byteOffset);
+      }
+    }
+  }
+  llvm::SmallDenseSet<size_t> merged;
+  for (size_t i = 0; i < accesses.size(); ++i) {
+    if (merged.contains(i))
+      continue;
+    const auto &address = accesses[i];
+    if (width == 64 && bits < 32) {
+      feature.add(store, 32, numReps, bankWordTransactions(address, 32));
+      feature.add(store, 32, numReps, bankWordTransactions(address, 32, 4));
+      continue;
+    }
+    if (width == 64 && bits == 32) {
+      auto low = address;
+      auto upper = address;
+      for (auto &warpAddresses : low)
+        for (auto &byte : warpAddresses)
+          byte &= ~int64_t{15};
+      for (auto &warpAddresses : upper)
+        for (auto &byte : warpAddresses)
+          byte = (byte & ~int64_t{15}) + 8;
+      if (address == low || address == upper) {
+        const auto &peer = address == low ? upper : low;
+        for (size_t j = i + 1; j < accesses.size(); ++j)
+          if (!merged.contains(j) && accesses[j] == peer) {
+            merged.insert(i);
+            merged.insert(j);
+            feature.add(store, 128, numReps, bankWordTransactions(low, 128));
+            break;
+          }
+      }
+      if (merged.contains(i))
+        continue;
+    }
+    feature.add(store, width, numReps, bankWordTransactions(address, width));
+  }
+  return true;
+}
+
+static transpose::SharedFeatures
+inferTransposeShared(Operation *op, const TransposeAnchor &input,
+                     const TransposeAnchor &output, ArrayRef<int32_t> axes,
+                     int64_t bits, int64_t warps,
+                     BlockArgument carriedExchange, BlockArgument yieldExchange,
+                     triton::ModuleAxisInfoAnalysis &analysis) {
+  RankedTensorType carriedType;
+  if (carriedExchange) {
+    carriedType = cast<RankedTensorType>(carriedExchange.getType());
+    if (input.tensor != carriedType || output.tensor != carriedType ||
+        !proveCarriedTransposeOutput(op, carriedExchange, output.memoryOp))
+      return {};
+    bits = getScalarBitWidth(carriedType);
+  }
+  auto src = transposeAnchorLayout(input, warps, analysis);
+  auto dst = transposeAnchorLayout(output, warps, analysis);
+  if (!src || !dst || (carriedType && *src != *dst) ||
+      (bits != 8 && bits != 16 && bits != 32))
+    return {};
+  auto *ctx = op->getContext();
+  auto inputType = cast<RankedTensorType>(op->getOperand(0).getType());
+  auto outputType = cast<RankedTensorType>(op->getResult(0).getType());
+  if (llvm::any_of(inputType.getShape(), [](int64_t n) { return !llvm::isPowerOf2_64(n); }))
+    return {};
+  auto srcShape = triton::reshapeLayout(ctx, *src, inputType.getShape());
+  auto dstShape = triton::reshapeLayout(ctx, *dst, outputType.getShape());
+  llvm::SmallVector<int32_t> inverse(axes.size());
+  for (auto [index, axis] : llvm::enumerate(axes))
+    inverse[axis] = index;
+  // The two proven loop anchors fix its layout. Compose the inverse transpose
+  // into that layout and run swizzle in the carried tensor's coordinates.
+  auto costShape = carriedType ? carriedType.getShape() : outputType.getShape();
+  auto srcLayout =
+      carriedType ? *src : triton::transposeLinearLayout(srcShape, axes);
+  auto dstLayout = carriedType
+                       ? triton::reshapeLayout(
+                             ctx, triton::transposeLinearLayout(dstShape, inverse),
+                             costShape)
+                       : dstShape;
+  // A view-only return to the loop's anchor layout puts the conversion
+  // after the last reshape. Swizzle chooses its bases in those coordinates.
+  // A conversion moved before legalized narrow arithmetic uses the inverse
+  // permutation above instead.
+  if (!carriedType && yieldExchange && input.tensor == output.tensor &&
+      input.tensor == yieldExchange.getType() && *src == *dst &&
+      proveCarriedTransposeOutput(op, yieldExchange, output.memoryOp)) {
+    costShape = input.tensor.getShape();
+    srcLayout = triton::reshapeLayout(ctx, srcLayout, costShape);
+    dstLayout = *dst;
+  }
+  auto reg = StringAttr::get(ctx, "register");
+  auto lane = StringAttr::get(ctx, "lane");
+  auto warp = StringAttr::get(ctx, "warp");
+  auto block = StringAttr::get(ctx, "block");
+  auto reps = StringAttr::get(ctx, "reps");
+  auto element = IntegerType::get(ctx, bits);
+  auto srcTy = RankedTensorType::get(costShape, element,
+                                     gpu::LinearEncodingAttr::get(ctx, srcLayout));
+  auto dstTy = RankedTensorType::get(costShape, element,
+                                     gpu::LinearEncodingAttr::get(ctx, dstLayout));
+  auto cvt = minimalCvtLayout(srcTy, dstTy);
+  if (cvt.hasInDim(block))
+    return {};
+  if (!cvt.hasInDim(lane) && !cvt.hasInDim(warp))
+    return {{}, 0, transpose::Provenance::RegisterOnly};
+  // Warp shuffles use a separate physical resource outside the shared model.
+  if (cvtNeedsWarpShuffle(srcTy, dstTy))
+    return {};
+  auto names = llvm::to_vector(srcLayout.getOutDimNames());
+  auto localSrc = srcLayout.sublayout({reg, lane, warp}, names);
+  auto localDst = dstLayout.sublayout({reg, lane, warp}, names);
+  auto shared = gpu::optimalSwizzlingLdSt(localSrc, localDst, bits);
+  auto nReps = shared.getInDimSize(reps);
+  auto repLayout = triton::LinearLayout::identity1D(nReps, reg, reps);
+  transpose::SharedFeatures feature;
+  if (!countTransposeDirection(localSrc.invertAndCompose(shared), repLayout,
+                               nReps, bits, true, feature, ctx) ||
+      !countTransposeDirection(localDst.invertAndCompose(shared), repLayout,
+                               nReps, bits, false, feature, ctx))
+    return {};
+  const bool encoded = input.tensor.getEncoding() && output.tensor.getEncoding();
+  feature.provenance = encoded ? transpose::Provenance::Ttgir
+                               : transpose::Provenance::TtirCoalesce;
+  return feature;
+}
+
+// Match a single carried exchange with an observed vector-function boundary.
+static transpose::VfMode inferVfMode(Operation *op, const transpose::Workload &work) {
+  using Mode = transpose::VfMode;
+  auto loop = dyn_cast_or_null<scf::ForOp>(op->getParentOp());
+  if (!loop || loop.getNumRegionIterArgs() != 1 || !work.simd ||
+      !op->getResult(0).hasOneUse())
+    return Mode::Unknown;
+  auto *sink = *op->getResult(0).user_begin();
+  if (!orderedTransposeView(sink) || !sink->getResult(0).hasOneUse() ||
+      *sink->getResult(0).user_begin() != loop.getBody()->getTerminator())
+    return Mode::Unknown;
+  auto *input = op->getOperand(0).getDefiningOp();
+  if (!input || !orderedTransposeView(input) || !input->getResult(0).hasOneUse())
+    return Mode::Unknown;
+  auto carried = loop.getRegionIterArgs().front();
+  const bool fullWidthGather = work.isFullWidthAlignedGather() &&
+      isa<FloatType>(cast<RankedTensorType>(carried.getType()).getElementType());
+  const bool f16Vsstb = (*work.simd)[transpose::VsstbWave] &&
+      cast<RankedTensorType>(carried.getType()).getElementType().isF16();
+  if (input->getOperand(0) == carried && sink->getNextNode() &&
+      sink->getNextNode()->getName().getStringRef() == "gpu.barrier" &&
+      input == &loop.getBody()->front() && input->getNextNode() == op &&
+      op->getNextNode() == sink && sink->getNextNode()->getNextNode() == loop.getBody()->getTerminator())
+  {
+    if (f16Vsstb)
+      return Mode::F16VsstbStandalone;
+    if ((*work.simd)[transpose::GatherIssue] && !(*work.simd)[transpose::ShortOut] &&
+        cast<RankedTensorType>(carried.getType()).getElementType().isF16())
+      return Mode::F16GatherStandalone;
+    return Mode::Standalone;
+  }
+  auto neg = input->getOperand(0).getDefiningOp<arith::SubFOp>();
+  if ((f16Vsstb || fullWidthGather) && neg && neg.getRhs() == carried && neg.getResult().hasOneUse() &&
+      neg.getOperation() == &loop.getBody()->front() && neg->getNextNode() == input &&
+      input->getNextNode() == op && op->getNextNode() == sink &&
+      sink->getNextNode() && sink->getNextNode()->getName().getStringRef() == "gpu.barrier" &&
+      sink->getNextNode()->getNextNode() == loop.getBody()->getTerminator()) {
+    if (auto constant = neg.getLhs().getDefiningOp<arith::ConstantOp>()) {
+      auto value = dyn_cast<DenseFPElementsAttr>(constant.getValue());
+      if (value && value.isSplat() && value.getSplatValue<llvm::APFloat>().isZero())
+        return f16Vsstb ? Mode::F16VsstbFusedNegate : Mode::Fused;
+    }
+  }
+  auto add = input->getOperand(0).getDefiningOp<arith::AddFOp>();
+  if (add && add.getLhs() == carried && add.getResult().hasOneUse() &&
+      add->getNextNode() == input && input->getNextNode() == op &&
+      op->getNextNode() == sink && sink->getNextNode() == loop.getBody()->getTerminator()) {
+    if (auto splat = add.getRhs().getDefiningOp<triton::SplatOp>()) {
+      auto element = cast<RankedTensorType>(carried.getType()).getElementType();
+      if ((*work.simd)[transpose::VsstbWave] && element.isF16())
+        return Mode::Fused;
+      // The scalar-selected add and short-row f32 exchange share the loop VF.
+      // Both arms issue that VF even when the exchange itself is removed.
+      if ((fullWidthGather || (element.isF32() && transpose::isSimdT4Short(*work.simd))) &&
+          splat.getSrc().getDefiningOp<arith::SelectOp>() &&
+          splat.getResult().hasOneUse() && splat->getNextNode() == add)
+        return Mode::Fused;
+    }
+  }
+  return Mode::Unknown;
+}
+
+class TransposeAnalysis {
+public:
+  std::string key(Operation *op, RankedTensorType input,
+                  ArrayRef<int32_t> order) {
+    auto found = keys.find(op);
+    if (found != keys.end())
+      return found->second;
+    transpose::Workload work;
+    work.fallbackInnerExtent = input.getDimSize(input.getRank() - 1);
+    auto element = input.getElementType();
+    const auto bits = getScalarBitWidth(element);
+    work.elementBits = bits;
+    work.shape.assign(input.getShape().begin(), input.getShape().end());
+    work.order.assign(order.begin(), order.end());
+    work.consumers = transposeConsumers(op, input.getRank() == 2 &&
+                                               order[0] == 1);
+    const bool vsstbType = element.isF16() || element.isBF16() || element.isF32() ||
+                         isa<Float8E4M3FNType, Float8E5M2Type>(element);
+    const bool fullI8Gather = element.isInteger(8) &&
+                             input.getDimSize(order.back()) % transpose::vectorBytes == 0;
+    if (bits >= 8 && bits <= 32 && bits % 8 == 0)
+      work.simd = transpose::simdFeatures(std::vector<int64_t>(input.getShape().begin(), input.getShape().end()),
+          std::vector<unsigned>(order.begin(), order.end()), bits / 8, vsstbType,
+          fullI8Gather);
+
+    work.vfMode = inferVfMode(op, work);
+    if (work.consumers == transpose::Consumers::NonDot) {
+      auto output = dyn_cast<RankedTensorType>(op->getResult(0).getType());
+      if (output && output.hasStaticShape()) {
+        if (!axisInfo)
+          if (auto module = op->getParentOfType<ModuleOp>()) {
+            module.getContext()->getOrLoadDialect<gpu::TritonGPUDialect>();
+            axisInfo.emplace(module);
+          }
+        if (axisInfo) {
+          int64_t exchangeBits = bits;
+          BlockArgument carriedExchange, yieldExchange;
+          auto source = transposeSource(op->getOperand(0), exchangeBits,
+                                        carriedExchange, yieldExchange);
+          auto sink = transposeSink(op->getResult(0));
+          if (source && sink) {
+            if (work.simd && input.getRank() == 2 && isa<FloatType>(element) &&
+                (bits == 16 || bits == 32) &&
+                (*work.simd)[transpose::GatherIssue] &&
+                (*work.simd)[transpose::ShortIn] &&
+                gathersFromCarriedView(op, yieldExchange, *source, *sink))
+              (*work.simd)[transpose::ShortIn] = 0;
+            for (auto [index, warps] : llvm::enumerate(transpose::baseWarpCounts))
+              work.shared[index] =
+                  inferTransposeShared(op, *source, *sink, order, exchangeBits,
+                                       warps, carriedExchange, yieldExchange, *axisInfo);
+          }
+        }
+      }
+    }
+    return keys.try_emplace(op, work.encode()).first->second;
+  }
+
+private:
+  llvm::DenseMap<Operation *, std::string> keys;
+  std::optional<triton::ModuleAxisInfoAnalysis> axisInfo;
+};
+
 static void accumulateOneOperation(
     Operation *operation, StageWorkload &work,
     RankedTensorType mappedTensor = {},
-    const StageMemoryPatternAnalysis *memoryPatterns = nullptr) {
+    const StageMemoryPatternAnalysis *memoryPatterns = nullptr,
+    TransposeAnalysis *transposeAnalysis = nullptr) {
   if (!operation || operation->hasTrait<OpTrait::IsTerminator>())
     return;
   const llvm::StringRef name = operation->getName().getStringRef();
@@ -1218,14 +1908,21 @@ static void accumulateOneOperation(
       bool identity = true;
       for (auto indexed : llvm::enumerate(order.asArrayRef()))
         identity &= indexed.value() == static_cast<int32_t>(indexed.index());
-      if (!identity) {
-        // The lowering exchanges every logical element across the moved
-        // innermost axis.
+      if (identity)
+        return;
+      if (llvm::all_of(order.asArrayRef(), [&](int32_t axis) {
+            return axis >= 0 && axis < input.getRank();
+          })) {
+        // A transpose preserves the number of logical tensor elements. The
+        // generic fallback has a separate historical cost unit.
         const int64_t inner = input.getDimSize(input.getRank() - 1);
         const int64_t logical = input.getNumElements();
         if (inner > 0 && logical > 0 &&
             logical <= std::numeric_limits<int64_t>::max() / inner) {
-          work.operationCounts["layout.transpose"][logical * inner] += 1.0;
+          auto key = transposeAnalysis
+                         ? transposeAnalysis->key(operation, input, order.asArrayRef())
+                         : std::string("layout.transpose");
+          work.operationCounts[key][transposeAnalysis ? logical : logical * inner] += 1.0;
           return;
         }
       }
@@ -2004,6 +2701,7 @@ static void accumulateDynamicOperationTree(
     bool skipReductionBodies = false,
     std::vector<StageWorkload> *reductions = nullptr,
     const StageMemoryPatternAnalysis *memoryPatterns = nullptr,
+    TransposeAnalysis *transposeAnalysis = nullptr,
     ComplementaryLoadContext *complementaryLoads = nullptr) {
   if (!operation)
     return;
@@ -2017,14 +2715,15 @@ static void accumulateDynamicOperationTree(
       accumulateDynamicOperationTree(operation, contribution, multiplicity,
                                      fallbackLoopTripCount, ignored,
                                      logicalProgramCountHint, mappedTensor,
-                                     false, nullptr, memoryPatterns);
+                                     false, nullptr, memoryPatterns, transposeAnalysis);
       reductions->push_back(std::move(contribution));
     }
   }
   if (complementaryLoads)
     complementaryLoads->record(operation, work, multiplicity, memoryPatterns);
   StageWorkload local;
-  accumulateOneOperation(operation, local, mappedTensor, memoryPatterns);
+  accumulateOneOperation(operation, local, mappedTensor, memoryPatterns,
+                         transposeAnalysis);
   const llvm::StringRef name = operation->getName().getStringRef();
   const bool schedulingLoop = operation->hasAttr("ta.auto_blockify_v1.loop");
   const double trips = schedulingLoop
@@ -2050,7 +2749,7 @@ static void accumulateDynamicOperationTree(
           accumulateDynamicOperationTree(
               &nested, regionWork, 1.0, fallbackLoopTripCount, estimates,
               logicalProgramCountHint, mappedTensor, skipReductionBodies,
-              nullptr, memoryPatterns);
+              nullptr, memoryPatterns, transposeAnalysis);
     local.prefixScanCombineWorkloads.emplace(
         local.prefixScanCounts.begin()->first, std::move(regionWork));
   }
@@ -2076,7 +2775,7 @@ static void accumulateDynamicOperationTree(
         accumulateDynamicOperationTree(
             &nested, work, childMultiplicity, fallbackLoopTripCount, estimates,
             logicalProgramCountHint, childMappedTensor, skipReductionBodies,
-            reductions, memoryPatterns, complementaryLoads);
+            reductions, memoryPatterns, transposeAnalysis, complementaryLoads);
 }
 
 static int64_t countAlgorithmLoops(const LogicalStage &stage) {
@@ -3627,6 +4326,7 @@ llvm::Error StageWorkloadAnalysis::analyze(
     return llvm::createStringError(
         std::errc::invalid_argument,
         "StageWorkloadAnalysis requires complete operation ownership");
+  TransposeAnalysis transposeAnalysis;
   for (LogicalStage &stage : partition.stages) {
     stage.reductionContributions.clear();
     ComplementaryLoadContext fullLoads, externalLoads;
@@ -3661,7 +4361,7 @@ llvm::Error StageWorkloadAnalysis::analyze(
           root, work,
           semanticRootEntryMultiplicity(root, logicalProgramCountHint),
           fallbackLoopTripCount, stage.features, logicalProgramCountHint, {},
-          false, &stage.reductionContributions, memoryPatterns, &fullLoads);
+          false, &stage.reductionContributions, memoryPatterns, &transposeAnalysis, &fullLoads);
     StageWorkload external;
     external.paysKernelSetup = work.paysKernelSetup;
     // Ordinary fitted reductions remove only pure combine work; their external
@@ -3673,7 +4373,7 @@ llvm::Error StageWorkloadAnalysis::analyze(
           root, external,
           semanticRootEntryMultiplicity(root, logicalProgramCountHint),
           fallbackLoopTripCount, ignoredFeatures, logicalProgramCountHint, {},
-          true, nullptr, memoryPatterns, &externalLoads);
+          true, nullptr, memoryPatterns, &transposeAnalysis, &externalLoads);
     external.scale(1.0 / std::max<int64_t>(1, stage.iterationCount));
     stage.reductionExternalWorkload = std::move(external);
     for (auto &contribution : stage.reductionContributions)

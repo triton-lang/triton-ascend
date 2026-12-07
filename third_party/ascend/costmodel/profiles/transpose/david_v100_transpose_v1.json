@@ -1,0 +1,237 @@
+{
+  "schema_version": 1,
+  "target": "Ascend950PR",
+  "simd": {
+    "transpose.simd.c_contig_row": {
+      "description": "Physical transpose rate (system_cycles), consumed by the v4 transpose model.",
+      "throughput_vector_instructions_per_system_cycle": 1.0,
+      "factor": 1.3924710283762332
+    },
+    "transpose.simd.c_gather_bank": {
+      "description": "Physical transpose rate (system_cycles), consumed by the v5 transpose model. Refit with the destination 32B write-block term on the 11 independent aligned-gather board slopes (VGATHER2+VSTI, input and output rows >= 32B): leave-geometry-group-out 99/99 predictions within 10%, median absolute error 2.73%; see calibration/transpose-family-20261127/v5/gather-service-loo.json.",
+      "throughput_vector_instructions_per_system_cycle": 1.0,
+      "factor": 0.5403523005787656
+    },
+    "transpose.simd.c_gather_write": {
+      "description": "Physical transpose rate (system_cycles), consumed by the v5 transpose model. Refit with the destination 32B write-block term on the 11 independent aligned-gather board slopes (VGATHER2+VSTI, input and output rows >= 32B): leave-geometry-group-out 99/99 predictions within 10%, median absolute error 2.73%; see calibration/transpose-family-20261127/v5/gather-service-loo.json. The write term counts destination 32-byte blocks (outputRows * ceil(outputRow/32B)); sub-32B output rows keep the short-output rate instead.",
+      "throughput_vector_instructions_per_system_cycle": 1.0,
+      "factor": 0.7293222636089329
+    },
+    "transpose.simd.c_vsstb_startup": {
+      "description": "Physical transpose rate (system_cycles at 1000 MHz), calibrated on all 6 clean accepted-3-round bf16+f32 VSSTB geometries (row-t4 8/16/32x4x16 bf16 + 8/16/32x4x8 f32; leak-free 6-group LGOO 6/6 within 10%, max round error 4.53%, see AGY-002/CDX-007/CDX-014 and phase1-offline-fits.json).",
+      "throughput_vector_instructions_per_system_cycle": 1.0,
+      "factor": 35.180908
+    },
+    "transpose.simd.c_gather_issue": {
+      "description": "Physical transpose rate (system_cycles), consumed by the v5 transpose model. Refit with the destination 32B write-block term on the 11 independent aligned-gather board slopes (VGATHER2+VSTI, input and output rows >= 32B): leave-geometry-group-out 99/99 predictions within 10%, median absolute error 2.73%; see calibration/transpose-family-20261127/v5/gather-service-loo.json.",
+      "throughput_vector_instructions_per_system_cycle": 1.0,
+      "factor": 1.7428486453158059
+    },
+    "transpose.simd.c_short_in": {
+      "description": "Physical transpose rate (system_cycles), consumed by the v4 transpose model.",
+      "throughput_vector_instructions_per_system_cycle": 1.0,
+      "factor": 3.2593703336941733
+    },
+    "transpose.simd.c_short_out": {
+      "description": "Physical T3 short-out (VGATHER2+VSTUI+VSTAI+SMEM_BAR.VST_VLD, output row <32B) per-row writeback service (system_cycles/row at 1000 MHz), decoupled from T4 short-row and calibrated on CDX-018 approved SIMD probes with locked c_vf_startup and v5 gather rates (LOO max 0.54%; CDX-025 blind holdouts 0.30% and 0.19%, AGY-005 / AGY-006).",
+      "throughput_vector_instructions_per_system_cycle": 1.0,
+      "factor": 19.619958
+    },
+    "transpose.simd.c_t4_short_row": {
+      "description": "Physical T4 short-row (VLDAS+VLDUI+VSTUI+VSTAI, input/output row <32B, no SMEM_BAR) wave-independent per-row service (system_cycles/row at 1000 MHz), calibrated on CDX-018 approved SIMD probes with locked c_vf_startup (CDX-025 blind holdout 6.10%, AGY-005 / AGY-006).",
+      "throughput_vector_instructions_per_system_cycle": 1.0,
+      "factor": 4.223811
+    },
+    "transpose.simd.c_vf_startup": {
+      "description": "Vector-function startup for short-row exchange and standalone last-axis-preserving contiguous or wide-row exchange.",
+      "throughput_vector_instructions_per_system_cycle": 1.0,
+      "factor": 35.180908
+    },
+    "transpose.simd.c_vec_wave": {
+      "description": "Physical transpose rate (system_cycles), consumed by the v4 transpose model.",
+      "throughput_vector_instructions_per_system_cycle": 1.0,
+      "factor": 1.0189443988608402
+    },
+    "transpose.simd.c_vsstb_wave": {
+      "description": "Physical transpose rate (system_cycles per 256B wave at 1000 MHz), calibrated on all 6 clean accepted-3-round bf16+f32 VSSTB geometries (row-t4 8/16/32x4x16 bf16 + 8/16/32x4x8 f32; leak-free 6-group LGOO 6/6 within 10%, max round error 4.53%, see AGY-002/CDX-007/CDX-014 and phase1-offline-fits.json).",
+      "throughput_vector_instructions_per_system_cycle": 1.0,
+      "factor": 5.360702
+    },
+    "transpose.simd.t1.absorbed": {
+      "description": "Legal Cube operand transpose is owned by the Cube dot.",
+      "throughput_vector_instructions_per_system_cycle": 1.0
+    },
+    "transpose.simd.v2_gather_fixed": {
+      "throughput_vector_instructions_per_system_cycle": 1.0,
+      "factor": 37.6040415464024,
+      "description": "Phase 2 compact training-only fit; calibration and scope recorded in the v2 parameter lock."
+    },
+    "transpose.simd.v2_gather_joint": {
+      "throughput_vector_instructions_per_system_cycle": 1.0,
+      "factor": 2.0167389694272178,
+      "description": "Phase 2 compact training-only fit; calibration and scope recorded in the v2 parameter lock."
+    },
+    "transpose.simd.v2_gather_bank": {
+      "throughput_vector_instructions_per_system_cycle": 1.0,
+      "factor": 0.6001635584758072,
+      "description": "Phase 2 compact training-only fit; calibration and scope recorded in the v2 parameter lock."
+    }
+  },
+  "simt": {
+    "transpose.simt.L_narrow": {
+      "description": "Physical transpose rate (system_cycles), consumed by the v4 transpose model.",
+      "throughput_scalar_ops_per_system_cycle": 1.0,
+      "factor": 51.476041830687606
+    },
+    "transpose.simt.L_wide": {
+      "description": "Physical transpose rate (system_cycles), consumed by the v4 transpose model.",
+      "throughput_scalar_ops_per_system_cycle": 1.0,
+      "factor": 238.24164164072806
+    },
+    "transpose.simt.c_b32_chain": {
+      "description": "Physical transpose rate (system_cycles), consumed by the v5 transpose model. 32-bit shared exchanges serialize as a dependent request chain (c_b32_chain per b32 request, lower-bounding the flat throughput service) plus a per-exchange sync overhead (c_b32_sync, W>1 only). Fitted on 50 b32 training geometries: in-sample 30/50 within 10% at 8.8% median, leave-geometry-group-out 29/50 at 8.9% (the previous flat-service model scored 3/50 at 28.5%). See calibration/transpose-family-20261127/v5/stage3-simt-dataset.json and doc_Q4/38 (2026-12-01).",
+      "factor": 7.5,
+      "throughput_scalar_ops_per_system_cycle": 1.0
+    },
+    "transpose.simt.c_b32_sync": {
+      "description": "Physical transpose rate (system_cycles), consumed by the v5 transpose model. 32-bit shared exchanges serialize as a dependent request chain (c_b32_chain per b32 request, lower-bounding the flat throughput service) plus a per-exchange sync overhead (c_b32_sync, W>1 only). Fitted on 50 b32 training geometries: in-sample 30/50 within 10% at 8.8% median, leave-geometry-group-out 29/50 at 8.9% (the previous flat-service model scored 3/50 at 28.5%). See calibration/transpose-family-20261127/v5/stage3-simt-dataset.json and doc_Q4/38 (2026-12-01). The sync term replaces the generic barrier pair for the b32 family only; other widths keep c_bar.",
+      "factor": 21.6,
+      "throughput_scalar_ops_per_system_cycle": 1.0
+    },
+    "transpose.simt.c_b128": {
+      "description": "Physical transpose rate (cycles_per_bank_word_transaction), consumed by the v4 transpose model.",
+      "throughput_scalar_ops_per_system_cycle": 1.0,
+      "factor": 2.50391859642437
+    },
+    "transpose.simt.c_b32": {
+      "description": "Physical transpose rate (cycles_per_bank_word_transaction), consumed by the v4 transpose model.",
+      "throughput_scalar_ops_per_system_cycle": 1.0,
+      "factor": 0.627110733121195
+    },
+    "transpose.simt.c_b64": {
+      "description": "Physical transpose rate (cycles_per_bank_word_transaction), consumed by the v4 transpose model.",
+      "throughput_scalar_ops_per_system_cycle": 1.0,
+      "factor": 1.2266803935931907
+    },
+    "transpose.simt.c_bar": {
+      "description": "Physical transpose rate (system_cycles), consumed by the v4 transpose model.",
+      "throughput_scalar_ops_per_system_cycle": 1.0,
+      "factor": 28.7969285249535
+    },
+    "transpose.simt.c_lds_sub": {
+      "description": "Physical transpose rate (cycles_per_bank_word_transaction), consumed by the v4 transpose model.",
+      "throughput_scalar_ops_per_system_cycle": 1.0,
+      "factor": 0.627110733121195
+    },
+    "transpose.simt.c_sts_b16": {
+      "description": "Physical transpose rate (cycles_per_bank_word_transaction), consumed by the v4 transpose model.",
+      "throughput_scalar_ops_per_system_cycle": 1.0,
+      "factor": 2.8066866380657234
+    },
+    "transpose.simt.c_sts_b8": {
+      "description": "Physical transpose rate (cycles_per_bank_word_transaction), consumed by the v4 transpose model.",
+      "throughput_scalar_ops_per_system_cycle": 1.0,
+      "factor": 4.414269105682349
+    },
+    "transpose.simt.c_b8_sync": {
+      "description": "Physical SIMT byte-involving (STS.b8/LDS.u8) per-barrier sync latency (system_cycles at 1000 MHz; W==1 pays 1x round-trip fill, W>1 pays 2x barrier), 4-param fit on 27 clean 3-round probes incl. CDX-020 (26/27 in-sample, 24/27 3-round LGOO, AGY-005 / phase2-simd-and-i8-fit.json).",
+      "throughput_scalar_ops_per_system_cycle": 1.0,
+      "factor": 24.925734
+    },
+    "transpose.simt.c_b8_chain": {
+      "description": "Physical SIMT byte-involving (STS.b8/LDS.u8) per-request serialized chain latency for non-STS.b8 requests (LDS.u8, STS.b16, STS.b32, LDS.b32; system_cycles/req at 1000 MHz), AGY-005 / phase2-simd-and-i8-fit.json.",
+      "throughput_scalar_ops_per_system_cycle": 1.0,
+      "factor": 5.861442
+    },
+    "transpose.simt.c_b8_st8_chain": {
+      "description": "Physical SIMT byte-involving (STS.b8/LDS.u8) per-request issue latency for fire-and-forget STS.b8 byte stores (system_cycles/req at 1000 MHz), AGY-005 / phase2-simd-and-i8-fit.json.",
+      "throughput_scalar_ops_per_system_cycle": 1.0,
+      "factor": 1.365675
+    },
+    "transpose.simt.c_b8_bw": {
+      "description": "Physical SIMT byte-involving (STS.b8/LDS.u8) subword shared-memory bank-word service time (system_cycles/bank_word at 1000 MHz, scaled by active warps W*F), AGY-005 / phase2-simd-and-i8-fit.json.",
+      "throughput_scalar_ops_per_system_cycle": 1.0,
+      "factor": 1.674923
+    },
+    "transpose.simt.c_hw_issue": {
+      "description": "Physical subword16 (STS.b16+LDS.u16) W1 per-pair issue latency (system_cycles/pair at 1000 MHz), D5_tied fit on 19 approved independent halfword probes (19/19 within 10%, max round err 9.64%; zero-shot 6/6 partial-tail probes within 4.17%, see AGY-004 / AGY-005 / phase2-halfword-tail-fit.json).",
+      "throughput_scalar_ops_per_system_cycle": 1.0,
+      "factor": 3.418258
+    },
+    "transpose.simt.c_hw_inc": {
+      "description": "Physical subword16 W1 cross-subcore per-extra-warp bank-word arbitration rate (system_cycles/bank_word/extra_warp at 1000 MHz), D5_tied fit (AGY-004 / AGY-005 / phase2-halfword-tail-fit.json).",
+      "throughput_scalar_ops_per_system_cycle": 1.0,
+      "factor": 0.344621
+    },
+    "transpose.simt.c_hw_wrap": {
+      "description": "Physical subword16 W1 4-scoreboard (ws:0..3) wrap-around stall rate (system_cycles/excess_pair at 1000 MHz; pays 4*c_hw_wrap pipeline-fill bubble when nPairs>4 plus (m-1)*c_hw_wrap*max(0,nPairs-4)), D5_tied fit (AGY-004 / AGY-005 / phase2-halfword-tail-fit.json).",
+      "throughput_scalar_ops_per_system_cycle": 1.0,
+      "factor": 1.455025
+    },
+    "transpose.simt.c_hw_bw": {
+      "description": "Physical subword16 W1 shared-memory bank-word service time (system_cycles/bank_word at 1000 MHz), D5_tied fit (AGY-004 / AGY-005 / phase2-halfword-tail-fit.json).",
+      "throughput_scalar_ops_per_system_cycle": 1.0,
+      "factor": 0.825046
+    },
+    "transpose.simt.c_hw_sb": {
+      "description": "Physical subword16 W1 dimensionless multi-warp-per-subcore (m>4) scoreboard-wrap (nPairs>4) throughput contention multiplier (1 + c_hw_sb), D5_tied fit (AGY-004 / AGY-005 / phase2-halfword-tail-fit.json).",
+      "throughput_scalar_ops_per_system_cycle": 1.0,
+      "factor": 0.826627
+    },
+    "transpose.simt.c_hw_w8_bar": {
+      "description": "W8 F1 pure halfword exchange, cycles per barrier at 1000 MHz. Locked on two independent Phase 1 training geometries.",
+      "throughput_scalar_ops_per_system_cycle": 1.0,
+      "factor": 13.517610067567555
+    },
+    "transpose.simt.c_hw_wgt1_bar": {
+      "description": "Physical SIMT pure 16-bit halfword (W in {2,4}, STS.b16+LDS.u16) per-barrier sync latency (system_cycles at 1000 MHz; paid 2x per exchange), 4-param fit on 33 clean 3-round W2/W4 probes incl. CDX-026 mSyNZX W2 F2; real-TTIR blind replay 4/4 PASS (CDX-036 / AGY-009).",
+      "throughput_scalar_ops_per_system_cycle": 1.0,
+      "factor": 14.209482
+    },
+    "transpose.simt.c_hw_wgt1_req": {
+      "description": "Physical SIMT pure 16-bit halfword (W in {2,4}) per-request issue/scoreboard chain cost across STS.b16 and LDS.u16 (system_cycles/req at 1000 MHz), AGY-007/AGY-009.",
+      "throughput_scalar_ops_per_system_cycle": 1.0,
+      "factor": 1.765499
+    },
+    "transpose.simt.c_hw_wgt1_bw": {
+      "description": "Physical SIMT pure 16-bit halfword (W in {2,4}) shared-memory bank-word service time (system_cycles/bank_word at 1000 MHz, scaled by active warps W*F), AGY-007/AGY-009.",
+      "throughput_scalar_ops_per_system_cycle": 1.0,
+      "factor": 1.916117
+    },
+    "transpose.simt.L_hw_wgt1": {
+      "description": "Physical SIMT pure 16-bit halfword (W in {2,4}) minimum round-trip exchange latency floor (system_cycles at 1000 MHz), AGY-007/AGY-009.",
+      "throughput_scalar_ops_per_system_cycle": 1.0,
+      "factor": 54.991497
+    },
+    "transpose.simt.v2_mixed_bar": {
+      "throughput_scalar_ops_per_system_cycle": 1.0,
+      "factor": 14.209482,
+      "description": "Phase 2 compact training-only fit; calibration and scope recorded in the v2 parameter lock."
+    },
+    "transpose.simt.v2_mixed_st16_joint": {
+      "throughput_scalar_ops_per_system_cycle": 1.0,
+      "factor": 34.73789574337956,
+      "description": "Phase 2 compact training-only fit; calibration and scope recorded in the v2 parameter lock."
+    },
+    "transpose.simt.v2_mixed_st32_joint": {
+      "throughput_scalar_ops_per_system_cycle": 1.0,
+      "factor": 15.445325992433794,
+      "description": "Phase 2 compact training-only fit; calibration and scope recorded in the v2 parameter lock."
+    },
+    "transpose.simt.v2_wide_bar": {
+      "throughput_scalar_ops_per_system_cycle": 1.0,
+      "factor": 14.209482,
+      "description": "Phase 2 compact training-only fit; calibration and scope recorded in the v2 parameter lock."
+    },
+    "transpose.simt.v2_wide_floor": {
+      "throughput_scalar_ops_per_system_cycle": 1.0,
+      "factor": 141.3104770938311,
+      "description": "Phase 2 compact training-only fit; calibration and scope recorded in the v2 parameter lock."
+    },
+    "transpose.simt.v2_wide_bw": {
+      "throughput_scalar_ops_per_system_cycle": 1.0,
+      "factor": 2.663883055484089,
+      "description": "Phase 2 compact training-only fit; calibration and scope recorded in the v2 parameter lock."
+    }
+  }
+}

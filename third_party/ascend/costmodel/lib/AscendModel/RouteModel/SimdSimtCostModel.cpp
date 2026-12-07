@@ -1,3 +1,4 @@
+#include "AscendModel/RouteModel/Transpose/TransposeProfile.h"
 //===- SimdSimtCostModel.cpp - Ascend SIMD/SIMT candidate model ----------===//
 //
 // The numerical model in this file is the versioned C++ candidate model.
@@ -2394,6 +2395,13 @@ loadCandidateProfileUncached(llvm::StringRef pathRef,
   if (!root)
     return llvm::createStringError(std::errc::invalid_argument,
                                    "SIMD/SIMT profile root must be an object");
+  if (auto reference = root->getString("transpose_profile")) {
+    auto resolved = resolveProfileReference(path, *reference);
+    if (dependencies)
+      dependencies->push_back(resolved);
+    if (auto err = mlir::ascend::transpose::loadRates(resolved, *root))
+      return std::move(err);
+  }
   if (auto reference = root->getString("prefixscan_profile")) {
     const std::string resolved = resolveProfileReference(path, *reference);
     if (dependencies)

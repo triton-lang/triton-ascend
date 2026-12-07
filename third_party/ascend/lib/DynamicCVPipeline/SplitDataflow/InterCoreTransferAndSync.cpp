@@ -1262,7 +1262,8 @@ Operation *InterCoreTransferAndSyncPass::insertCubeToVectorTransfer(
 }
 
 TransferPipeConfig InterCoreTransferAndSyncPass::getTransferPipeConfig(
-    Operation *transferOp, bool isStoreDirectly, bool useScalarPipe) {
+    Operation *transferOp, bool isStoreDirectly, bool useScalarPipe,
+    bool useMte3ToPipeFixForWrite) {
   auto cubeCoreAttr =
       hivm::TCoreTypeAttr::get(module.getContext(), hivm::TCoreType::CUBE);
   auto vecCoreAttr =
@@ -1323,6 +1324,10 @@ TransferPipeConfig InterCoreTransferAndSyncPass::getTransferPipeConfig(
     config.dstCoreAttr = cubeCoreAttr;
     config.srcCoreType = CVPipeline::kCoreTypeVector;
     config.dstCoreType = CVPipeline::kCoreTypeCube;
+  }
+  if (useMte3ToPipeFixForWrite) {
+    config.forWriteTPipe = pipeMte3Attr;
+    config.forWritePipe = pipeFixAttr;
   }
   return config;
 }
@@ -1425,8 +1430,8 @@ void InterCoreTransferAndSyncPass::insertInterCoreSync(
   int consumerBlockId =
       CVPipeline::getOpBlockId(insertPoint.consStart).value_or(-1);
 
-  auto config =
-      getTransferPipeConfig(transferOp, isStoreDirectly, useScalarPipe);
+  auto config = getTransferPipeConfig(transferOp, isStoreDirectly,
+                                      useScalarPipe, dep.isVFReuseAndStore);
 
   builder.setInsertionPointAfter(transferOp);
   auto setOpForRead = builder.create<SyncBlockSetOp>(
@@ -1486,13 +1491,6 @@ void InterCoreTransferAndSyncPass::insertInterCoreSync(
     }
     if (auto subBlockId = getSubBlockId(insertPoint.prodEnd)) {
       CVPipeline::setSubBlockId(setOpForWrite, *subBlockId);
-    }
-
-    if (isOutlineReuseBlacklistKernel(module)) {
-      Operation *mainLoopOp =
-          findMainLoopforTransfer(transferOp, insertPoint.consStart);
-      loopStartBound = mainLoopOp;
-      loopEndBound = mainLoopOp;
     }
 
     if (!dep.reuseStartEnd) {

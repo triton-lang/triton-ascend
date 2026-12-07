@@ -398,6 +398,95 @@ def test_warm_launch_uses_current_hooks_and_metadata(monkeypatch):
     assert torch.equal(y.cpu(), x.cpu() + 2)
 
 
+def test_warm_binding_reuses_current_tensors_grid_and_cache(monkeypatch):
+    import importlib
+    import weakref
+
+    jit = importlib.import_module("triton.runtime.jit")
+    calls = []
+    extent = [1]
+
+    def grid(meta):
+        calls.append(meta["y"].data_ptr())
+        return (min(extent[0], meta["n"] // meta["BLOCK"]), )
+
+    def launch(x, y, n=32, value=2, block=16):
+        return _copy_add[grid](x, y=y, n=n, value=value, BLOCK=block, block_batching_factor=1)
+
+    x = torch.arange(32, dtype=torch.float32, device="npu")
+    y = torch.empty_like(x)
+    first = launch(x, y)
+    for _ in range(3):
+        launch(x, y)
+    lookups = []
+    original = jit.compute_cache_key
+
+    def tracked(*args):
+        lookups.append(True)
+        return original(*args)
+
+    monkeypatch.setattr(jit, "compute_cache_key", tracked)
+
+    new_x = x + 11
+    new_y = torch.full_like(x, -7)
+    assert launch(new_x, new_y) is first
+    assert not lookups
+    assert calls[-1] == new_y.data_ptr()
+    assert torch.equal(new_y[:16].cpu(), (new_x[:16] + 2).cpu())
+    assert torch.all(new_y[16:].cpu() == -7)
+    extent[0] = 2
+    assert launch(new_x, new_y) is first
+    assert not lookups and torch.equal(new_y.cpu(), (new_x + 2).cpu())
+    previous = weakref.ref(new_x)
+    del new_x
+    gc.collect()
+    assert previous() is None
+
+    launch(x, new_y, n=32, value=3)
+    assert torch.equal(new_y.cpu(), (x + 3).cpu())
+    lookups.clear()
+    extent[0] = 4
+    assert launch(x, new_y, n=32, value=3, block=8) is not first
+    assert lookups
+
+    # Eviction must cause another ordinary lookup, even for identical inputs.
+    kernels = _copy_add.device_caches[torch.npu.current_device()][0]
+    original_kernels = dict(kernels)
+    try:
+        kernels.clear()
+        lookups.clear()
+        launch(x, new_y, n=32, value=3, block=8)
+        assert lookups and torch.equal(new_y.cpu(), (x + 3).cpu())
+    finally:
+        kernels.update(original_kernels)
+
+
+def test_warm_binding_rechecks_alignment_and_option_values(monkeypatch):
+    import inspect
+    from triton.backends.ascend.compiler import AscendBackend
+    from triton.runtime.jit import KernelParam, create_function_from_signature
+
+    backend = AscendBackend(driver.NPUDriver().get_current_target())
+    sig = inspect.signature(lambda x, value=2: None)
+    params = [KernelParam(i, param, False, False) for i, param in enumerate(sig.parameters.values())]
+    bind = create_function_from_signature(sig, params, backend)
+    cache = backend.get_warm_binding_cache(params)
+    aligned = torch.empty(32, dtype=torch.float32, device="npu")
+    opts = {"compile_mode": "simt_only"}
+    bound, spec, normalized = bind(aligned, **opts)
+    kernel, key = object(), "cached"
+    for _ in range(2):
+        cache.remember((aligned, ), opts, bound, spec, normalized, key)
+    live = torch.empty_like(aligned)
+    assert cache.lookup((live, ), opts, {key: kernel}) == ({"x": live, "value": 2}, kernel)
+    assert cache.lookup((live[1:], ), opts, {key: kernel}) is None
+    assert cache.lookup((live.to(torch.int32), ), opts, {key: kernel}) is None
+    assert cache.lookup((live, ), {"compile_mode": "auto"}, {key: kernel}) is None
+    assert cache.lookup((live, ), opts, {}) is None
+    monkeypatch.setattr(backend, "use_alignment_specialization", lambda _: False)
+    assert cache.lookup((live, ), opts, {key: kernel}) is None
+
+
 def test_multiple_signatures_share_runtime():
     x = torch.arange(16, dtype=torch.float32, device="npu")
     y = torch.empty_like(x)

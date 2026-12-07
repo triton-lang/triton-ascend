@@ -1,0 +1,88 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+# THE SOFTWARE.
+"""Reuse a warmed ordinary JIT binding without keeping its tensor arguments."""
+
+from functools import lru_cache
+
+from triton._C.libtriton import native_specialize_impl
+
+from . import utils
+from .compiler import NPUOptions
+from .driver import NPUUtils
+
+
+@lru_cache(maxsize=1)
+def _binding_factory():
+    return NPUUtils()._load_mod()._make_warm_rebinder
+
+
+class WarmBindingCache:
+
+    def __init__(self, params, backend):
+        import torch
+        self.tensor_type = torch.Tensor
+        self.params = params
+        self.names = tuple(param.name for param in params)
+        self.backend = backend
+        self.policy = backend.use_alignment_specialization
+        self.lookup = None
+        self.last_key = None
+
+    def remember(self, args, kwargs, bound, specialization, options, key):
+        # A replacement alignment policy may depend on arbitrary external state.
+        if self.policy is not self.backend.use_alignment_specialization:
+            return
+        # Avoid rebuilding a descriptor on every launch of alternating specializations.
+        if self.last_key != key:
+            self.last_key = key
+            return
+        alignment = None
+        supplied = set(self.names[:len(args)]).union(kwargs)
+        simple = (bool, int, float, str)
+        template = {}
+        descriptors = {}
+        # Keep a slot for every parameter, including omitted defaults, in
+        # signature order. Populate supplied positions from the live call.
+        for param, value, spec in zip(self.params, bound.values(), specialization):
+            name = param.name
+            kind = type(value)
+            if name in supplied and kind in (self.tensor_type, bool, int,
+                                             float) and not param.is_constexpr and not param.annotation_type:
+                specialize = not param.do_not_specialize
+                if alignment is None and specialize and not param.do_not_specialize_on_alignment:
+                    alignment = self.policy(options.copy())
+                align = bool(alignment and specialize and not param.do_not_specialize_on_alignment)
+                descriptors[name] = (kind, None if kind is self.tensor_type else value, param.is_const, specialize,
+                                     align, spec)
+            elif value is None or kind in simple:
+                descriptors[name] = value
+            else:
+                return
+            template[name] = None if name in supplied else value
+        if any(
+                type(n) is not str or (n not in template and v is not None and type(v) not in simple)
+                for n, v in kwargs.items()):
+            return
+        positional = tuple(descriptors[n] for n in self.names[:len(args)])
+        keywords = tuple(descriptors[n] if n in template else v for n, v in kwargs.items())
+        warned = utils._DEPRECATED_NPU_OPTIONS.intersection(n for n in kwargs if n not in template and n not in options)
+        self.lookup = _binding_factory()(positional, tuple(kwargs), keywords, template, self.names, key,
+                                         native_specialize_impl, self.backend, self.policy, NPUOptions,
+                                         NPUOptions.compile_mode, warned, utils)

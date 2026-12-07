@@ -487,6 +487,31 @@ def test_warm_binding_rechecks_alignment_and_option_values(monkeypatch):
     assert cache.lookup((live, ), opts, {key: kernel}) is None
 
 
+def test_warm_binding_does_not_rescan_unsupported_arguments():
+    import inspect
+    from triton.backends.ascend.compiler import AscendBackend
+    from triton.runtime.jit import KernelParam
+
+    backend = AscendBackend(driver.NPUDriver().get_current_target())
+    param = KernelParam(0, inspect.signature(lambda x: None).parameters["x"], False, False)
+    cache = backend.get_warm_binding_cache([param])
+    value = object()
+
+    class CountReads(dict):
+        calls = 0
+
+        def values(self):
+            self.calls += 1
+            return super().values()
+
+    bound = CountReads(x=value)
+    for key in ("first", "second"):
+        for _ in range(8):
+            cache.remember((value, ), {}, bound, [("*fp32", None)], {}, key)
+    assert bound.calls == 2
+    assert cache.lookup is None
+
+
 def test_multiple_signatures_share_runtime():
     x = torch.arange(16, dtype=torch.float32, device="npu")
     y = torch.empty_like(x)

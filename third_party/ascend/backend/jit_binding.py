@@ -44,6 +44,7 @@ class WarmBindingCache:
         self.policy = backend.use_alignment_specialization
         self.lookup = None
         self.last_key = None
+        self.checked_key = None
 
     def remember(self, args, kwargs, bound, specialization, options, key):
         # A replacement alignment policy may depend on arbitrary external state.
@@ -53,6 +54,11 @@ class WarmBindingCache:
         if self.last_key != key:
             self.last_key = key
             return
+        # The regular binder has already validated this call. Keep one plan per
+        # stable key and avoid rescanning unsupported arguments on every miss.
+        if self.checked_key == key:
+            return
+        self.checked_key = key
         alignment = None
         supplied = set(self.names[:len(args)]).union(kwargs)
         simple = (bool, int, float, str)

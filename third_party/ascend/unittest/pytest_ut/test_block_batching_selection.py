@@ -870,6 +870,34 @@ class TestHostIntegration(unittest.TestCase):
         self.fn.cache_key = "different-source"
         self.assertEqual(launch(8)["seed"]["value"], 8)
 
+    def test_argument_without_storage_offset_is_recorded_as_unsupported(self):
+
+        class StridedBuffer:
+            # Duck-typed tensor of the pointwise tests: no storage_offset to read.
+            dtype = "float32"
+            shape = (256, 512)
+
+            def stride(self):
+                return (512, 1)
+
+        tail = self.tail
+
+        def run():
+            return self.batching.get_launch_handler().run(self.fn, (StridedBuffer(), 131072), self.kwargs, (256, ),
+                                                          False, 0, 42, self.backend, tail)
+
+        key, _, _, _, hit = self.batching.get_launch_handler()._auto_memo(self.fn, (StridedBuffer(), 131072),
+                                                                          self.kwargs, (256, ), 0,
+                                                                          self.fn.device_caches[0][1])
+        self.assertIn(("x", "unsupported"), key[5])
+        self.assertIsNone(hit)
+        # Repeated launches take the ordinary preparation path instead of raising.
+        for _ in range(2):
+            self.assertIs(run(), self.result)
+        options = [c[0][1] for c in self.calls if isinstance(c, tuple) and "block_auto_contract" in c[0][1]][-1]
+        contract = json.loads(options["block_auto_contract"])
+        self.assertEqual(contract["arguments"]["x"], dict(kind="unsupported"))
+
     def test_auto_contract_resolves_grid_once_and_excludes_constexpr(self):
 
         def grid(bound):

@@ -575,7 +575,8 @@ extern "C" void triton_release_retained_tensor(void *handle) {
 
 extern "C" void triton_async_launch(void *func_obj, const char *name) {
   auto &func = *static_cast<std::function<cann_error()> *>(func_obj);
-  at_npu::native::OpCommand::RunOpApiV2(name, func);
+  at_npu::native::OpCommand cmd;
+  cmd.Name(name).SetCustomHandler(func).Run();
 }
 #endif
 

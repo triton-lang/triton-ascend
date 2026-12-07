@@ -217,6 +217,87 @@ static bool isExtractedLoadStoreRelated(Operation *op) {
       .Default([](auto) { return false; });
 }
 
+// Ops whose CUBE/VECTOR copies are buffer placements consumed by the
+// memory-side passes (AllocMultiCache & friends), not by IR users:
+//   - bufferization.to_tensor — tensor handle over a memref buffer
+//   - memref-typed results     — allocs, subviews, casts
+//   - scope.scope              — atomic load unit
+// The IR-user census in splitOperationForCubeAndVector Phase 0 cannot judge
+// these dead, so they are exempt from the no-CUBE-user reclassification.
+static bool isMemoryBufferOp(Operation *op) {
+  if (!op) {
+    return false;
+  }
+  return isa<bufferization::ToTensorOp>(op) || isa<scope::ScopeOp>(op) ||
+         llvm::any_of(op->getResultTypes(),
+                      [](Type t) { return isa<MemRefType>(t); });
+}
+
+// True when a scalar (transitively) produced by this op feeds the dynamic
+// *offset* of a view op (extract_slice / reinterpret_cast / subview): keeping
+// such chains split leaves the dead CUBE original that declines the CV
+// pipeline to legacy SSBUFFER, the UB safety net block-pointer kernels need.
+static bool feedsMemrefComputation(Operation *op) {
+  DenseSet<Value> visited;
+  SmallVector<Value, 16> worklist;
+  for (Value result : op->getResults()) {
+    // Seed with scalar results only: tensor results are normal data flow
+    // (loads/stores), not this chain's address arithmetic.
+    if (!isa<ShapedType>(result.getType())) {
+      worklist.push_back(result);
+    }
+  }
+  // Hard cap so pathological user graphs cannot blow up compile time.
+  unsigned budget = 512;
+  while (!worklist.empty() && budget-- > 0) {
+    Value v = worklist.pop_back_val();
+    if (!visited.insert(v).second) {
+      continue;
+    }
+    for (OpOperand &use : v.getUses()) {
+      Operation *user = use.getOwner();
+      // Follow loop-carried scalars through scf.for init -> iterArg, matching
+      // the value itself: lb/ub/step operand numbers overlap the iterArg
+      // index space, so bounds must not be misread as carried values.
+      if (auto forOp = dyn_cast<scf::ForOp>(user)) {
+        OperandRange inits = forOp.getInits();
+        ArrayRef<BlockArgument> iterArgs = forOp.getRegionIterArgs();
+        for (unsigned i = 0; i < inits.size(); ++i) {
+          if (inits[i] == v && !isa<ShapedType>(iterArgs[i].getType())) {
+            worklist.push_back(iterArgs[i]);
+            break;
+          }
+        }
+        continue;
+      }
+      // The chain counts when the value lands in the dynamic *offset*
+      // (address arithmetic) of a view op, tensor or memref. Values in
+      // sizes/strides do not count: their results are shaped, so the relay
+      // below ends those branches.
+      if (auto viewOp = dyn_cast<OffsetSizeAndStrideOpInterface>(user)) {
+        if (llvm::is_contained(viewOp.getOffsets(), v)) {
+          return true;
+        }
+      }
+      // Other memref consumers - views using this value as a size/stride
+      // (the PD-934/PD-1204 clamp rings), loads/stores/copies, memref
+      // calls - produce data, not address arithmetic: branch ends here.
+      if (llvm::any_of(user->getOperands(), [](Value operand) {
+            return isa<MemRefType, UnrankedMemRefType>(operand.getType());
+          })) {
+        continue;
+      }
+      // Follow the scalar results of scalar-only users.
+      for (Value result : user->getResults()) {
+        if (!isa<ShapedType>(result.getType())) {
+          worklist.push_back(result);
+        }
+      }
+    }
+  }
+  return false;
+}
+
 // ============================================================================
 // Pattern: to_tensor → matmul (Upstream)
 // ============================================================================
@@ -1834,6 +1915,65 @@ void OpClassifierPass::splitOperationForCubeAndVector(
   // Only split ops explicitly marked CUBE_AND_VECTOR
   if (opCoreTypes[op] != OP_CUBE_AND_VECTOR) {
     return;
+  }
+
+  // ------------------------------------------------------------------
+  // Phase 0: A split of a pure dataflow op must leave the CUBE original
+  // with at least one CUBE-side user. When every user of every result is
+  // VECTOR (e.g. a view op colored CUBE upstream whose consumers are all
+  // VECTOR), Phase 4 would redirect all users to the VECTOR clone and
+  // leave a dead CUBE original. That dead op later forms a phantom CUBE
+  // block that CloneCubeDepInIf and DataDependencyAnalysis cannot tell
+  // apart from a real one, materializing duplicate transfer/sync chains.
+  // Reclassify to VECTOR instead: no clone, users stay in place.
+  // Exemptions:
+  //   - pre-classified ops: an explicit core_type stamp is authoritative
+  //     and must still run on the cores it demands;
+  //   - memory-buffer ops (to_tensor / memref results / scope load units):
+  //     their CUBE copy is a buffer placement consumed by the memory-side
+  //     passes (cross-core multi-buffer recurrences), not by IR users, so
+  //     the user census below cannot judge them dead;
+  //   - zero-result ops (e.g. sync ops split on purpose for core pairing):
+  //     their split is not driven by result uses;
+  //   - ops whose scalar chain feeds a memref computation (see
+  //     feedsMemrefComputation): their dead CUBE original declines the
+  //     dynamic pipeline to legacy SSBUFFER, the safety net block-pointer
+  //     kernels (fused attention) need, so those ops keep the split.
+  // ------------------------------------------------------------------
+  if (op->getNumResults() > 0 && !preClassifiedOps.contains(op) &&
+      !isMemoryBufferOp(op)) {
+    bool hasCubeUser = false;
+    for (unsigned i = 0; i < op->getNumResults() && !hasCubeUser; ++i) {
+      for (OpOperand &use : op->getResult(i).getUses()) {
+        Operation *user = use.getOwner();
+        if (!user) {
+          continue;
+        }
+        OpCoreType coreType = getCoreType(user);
+        if (llvm::isa<scf::ForOp, scf::WhileOp>(user)) {
+          coreType = getForInitCoreType(&use);
+        }
+        if (coreType == OP_CUBE_ONLY) {
+          hasCubeUser = true;
+          break;
+        }
+      }
+    }
+    if (!hasCubeUser) {
+      if (feedsMemrefComputation(op)) {
+        LOG_DEBUG("keep split for " << *op
+                                    << ": no CUBE user but its scalar chain "
+                                       "feeds a memref computation (the "
+                                       "cross-block memref dep that declines "
+                                       "the dynamic pipeline)\n");
+      } else {
+        opCoreTypes[op] = OP_VECTOR_ONLY;
+        LOG_DEBUG("skip split for " << *op
+                                    << ": no CUBE user, reclassified as "
+                                       "VECTOR\n");
+        return;
+      }
+    }
   }
 
   // ------------------------------------------------------------------

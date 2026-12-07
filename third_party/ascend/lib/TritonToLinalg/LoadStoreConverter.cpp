@@ -1255,21 +1255,33 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
           // the legacy whole-buffer fill for this shape only.
           bool bf16ReductionConsumed = false;
           if (bufTy.getElementType().isBF16()) {
-            for (OpOperand &use : op.getResult().getUses()) {
-              Operation *owner = use.getOwner();
-              if (isa<triton::ReduceOp>(owner)) {
-                bf16ReductionConsumed = true;
-                break;
+            // [TAIL-FILL][BF16-REDUCTION-GUARD] Walk def->use chains instead
+            // of only direct users: rmsnorm-style consumption goes through
+            // elementwise intermediates (load -> x*x -> tl.sum), which the
+            // direct-only match missed, so bf16 reductions still hit the
+            // GSS mis-order and read an uninitialized tail. Bounded BFS over
+            // the dataflow; any reachable triton::ReduceOp counts.
+            SmallVector<Operation *, 16> visited;
+            SmallVector<Operation *, 16> worklist;
+            for (OpOperand &use : op.getResult().getUses())
+              worklist.push_back(use.getOwner());
+            for (int depth = 0; depth < 6 && !worklist.empty() &&
+                                 !bf16ReductionConsumed;
+                 ++depth) {
+              SmallVector<Operation *, 16> next;
+              for (Operation *cur : worklist) {
+                if (llvm::is_contained(visited, cur))
+                  continue;
+                visited.push_back(cur);
+                if (isa<triton::ReduceOp>(cur)) {
+                  bf16ReductionConsumed = true;
+                  break;
+                }
+                for (Value res : cur->getResults())
+                  for (Operation *u : res.getUsers())
+                    next.push_back(u);
               }
-              if (auto ed = dyn_cast<triton::ExpandDimsOp>(owner)) {
-                for (Operation *eu : ed.getResult().getUsers())
-                  if (isa<triton::ReduceOp>(eu)) {
-                    bf16ReductionConsumed = true;
-                    break;
-                  }
-              }
-              if (bf16ReductionConsumed)
-                break;
+              worklist = next;
             }
           }
           // [TAIL-FILL] Nothing to pad: leave the legacy (dead) fill alone so
@@ -1319,12 +1331,20 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
             // [NO-TAIL-GUARD] Without a main tail there is no copy||tail
             // parallelism; keep the legacy whole-buffer fill instead.
             dynamicTailFill = true;
-            if (getConstantIntValue(mstate.dims.back()).has_value() &&
-                tailFillHasNoMainTail(
-                    *getConstantIntValue(mstate.dims.back()),
-                    bufTy.getShape().back(),
-                    bufTy.getElementType().getIntOrFloatBitWidth())) {
+            if (getConstantIntValue(mstate.dims.back()).has_value()) {
+              // [CI-SAFE] Any static (compile-time) unaligned mask keeps the
+              // legacy whole-buffer fill: the stock CI NPUIR neither claims
+              // the deferred linalg.fill writers (94a85ee67 is lm4-only)
+              // nor executes the unrolled single-trip head fill
+              // (device-verified 12-05/07: the -8192 marker scan shows the
+              // unrolled head VF writes nothing while the looped main-tail
+              // VF does). The 3-segment form stays dormant until the NPUIR
+              // side ships in the CI compiler.
               tailFillEligible = false;
+              (void)tailFillHasNoMainTail(
+                  *getConstantIntValue(mstate.dims.back()),
+                  bufTy.getShape().back(),
+                  bufTy.getElementType().getIntOrFloatBitWidth());
             } else {
               staticUnaligned = true;
               tailFillEligible = true;

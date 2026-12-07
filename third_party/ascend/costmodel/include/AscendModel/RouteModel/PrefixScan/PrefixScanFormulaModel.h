@@ -49,7 +49,6 @@ estimatePrefixScanFormula(const StageWorkload::PrefixScanKey &scan,
                           const std::vector<PrefixScanFormula> &formulas);
 std::optional<PrefixScanEstimate>
 estimateFittedScan(const StageWorkload::PrefixScanKey &scan,
-                   const StageModeProfile &profile, bool simd,
-                   bool allowTableFormulas);
+                   const StageModeProfile &profile, bool simd);
 } // namespace mlir::ascend
 #endif

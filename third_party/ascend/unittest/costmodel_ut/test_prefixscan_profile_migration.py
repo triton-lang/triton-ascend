@@ -157,7 +157,8 @@ def test_missing_external_asset_is_rejected(tmp_path):
         evaluate(tmp_path, (32, ), profile=profile)
 
 
-def test_loop_scan_uses_same_calibration(tmp_path):
+@pytest.mark.parametrize('combine', ['arith.addf', 'arith.maxnumf'])
+def test_loop_scan_uses_same_calibration(tmp_path, combine):
     module = """module {
       tt.func public @main(%input: tensor<128xf32>) -> tensor<128xf32> {
         %c0 = arith.constant 0 : index
@@ -174,9 +175,38 @@ def test_loop_scan_uses_same_calibration(tmp_path):
         tt.return %out : tensor<128xf32>
       }
     }"""
-    report = evaluate(tmp_path, (128, ), module_text=module)
-    assert scan_costs(report, 'simd') == pytest.approx(316.821)
-    assert scan_costs(report, 'simt') == pytest.approx(195.8)
+    profile, asset, calibration = local_profile(tmp_path)
+    expected = {'simd': 316.821, 'simt': 195.8}
+    if combine == 'arith.maxnumf':
+        # Make the fitted dependency dominate issue and execution for every F.
+        expected = {'simd': 10000.0, 'simt': 12000.0}
+        for mode, branch in [('simd', 'short'), ('simt', 'cross_warp')]:
+            calibration[mode]['formulas'] = [{
+                'id':
+                'test_max_' + mode,
+                'domains': [
+                    dict(operation='cummax', data_type='f32', rank=1, axis=0, branch=branch,
+                         warps=4 if mode == 'simt' else 0)
+                ],
+                'terms': {'one': expected[mode]},
+            }]
+        asset.write_text(json.dumps(calibration))
+    report = evaluate(tmp_path, (128, ), profile=profile, module_text=module.replace('arith.addf', combine),
+                      factors=(1, 2, 4))
+    stage, = [
+        s for s in report['stage_model']['logical_stages'] if s['workload']['prefix_scan_instances_per_iteration']
+    ]
+    assert stage['model'] == 'loop_carried_recurrence'
+    impls = stage['implementations']
+    assert {i['implementation']['superblock_factor'] for i in impls} == {1, 2, 4}
+    for impl in impls:
+        mode = impl['implementation']['mode']
+        r = impl['resource_system_cycles']
+        assert r['prefix_scan_critical_path_per_iteration'] == pytest.approx(expected[mode])
+        assert r['scan_completion_per_iteration'] == 0
+        if combine == 'arith.maxnumf':
+            assert r['scan_formula_instances_per_iteration'] == {'test_max_' + mode: 1}
+            assert impl['total_system_cycles'] == pytest.approx(2 * expected[mode])
 
 
 @pytest.mark.parametrize('replacement', [('reverse = false', 'reverse = true'), ('f32', 'f16')])

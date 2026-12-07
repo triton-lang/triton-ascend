@@ -1212,8 +1212,7 @@ simtPrefixScan2dSegmentCost(const CalibratedPrefixScanProfile &simt,
 // and special-stage accounting to the caller.
 std::optional<PrefixScanEstimate>
 mlir::ascend::estimateFittedScan(const StageWorkload::PrefixScanKey &shape,
-                                 const StageModeProfile &profile, bool simd,
-                                 bool allowTableFormulas) {
+                                 const StageModeProfile &profile, bool simd) {
   if (std::get<0>(shape) <= 1 || std::get<1>(shape) <= 0 ||
       !std::get<12>(shape))
     return std::nullopt;
@@ -1223,12 +1222,9 @@ mlir::ascend::estimateFittedScan(const StageWorkload::PrefixScanKey &shape,
                                 ? profile.prefixScanWarpCount
                                 : profile.activeWarpCount;
   const auto &combine = std::get<11>(shape);
-  if (combine != "arith.addf" && combine != "arith.addi") {
-    if (allowTableFormulas)
-      return estimatePrefixScanFormula(shape, scanWarps, simd,
-                                       profile.calibratedPrefixScan.formulas);
-    return std::nullopt;
-  }
+  if (combine != "arith.addf" && combine != "arith.addi")
+    return estimatePrefixScanFormula(shape, scanWarps, simd,
+                                     profile.calibratedPrefixScan.formulas);
   const auto &calibration = profile.calibratedPrefixScan;
   if (!calibration.enabled || std::get<7>(shape) <= 0)
     return std::nullopt;

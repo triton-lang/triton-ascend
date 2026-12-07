@@ -2754,7 +2754,7 @@ struct OrdinaryReductionMapping {
 static llvm::Expected<std::optional<OrdinaryReductionMapping>>
 mapOrdinaryReduction(const LogicalStage &stage,
                      const StageImplementation &implementation,
-                     const HardwareProfile &hardware,
+                     int64_t reductionFactor, const HardwareProfile &hardware,
                      const StageModeProfile &modeProfile,
                      const StageResourceCycles &legacy,
                      const StageMemoryCost &fitted) {
@@ -2779,8 +2779,9 @@ mapOrdinaryReduction(const LogicalStage &stage,
       [&](const ReductionWorkload &work,
           const StageWorkload *contribution) -> llvm::Expected<bool> {
     occurrences += work.instances;
-    auto estimated = estimateReductionCycles(work, *hardware.reductionProfile,
-                                             mode, hardware.baseSimtWarpCount);
+    auto estimated =
+        estimateReductionCycles(work, *hardware.reductionProfile, mode,
+                                hardware.baseSimtWarpCount, reductionFactor);
     if (!estimated)
       return estimated.takeError();
     const auto &estimate = *estimated;
@@ -4307,7 +4308,8 @@ bool HardwareProfile::isValid() const {
 llvm::Expected<StageCostTable>
 StageCostEvaluator::evaluate(const StagePartition &partition,
                              const HardwareProfile &profile,
-                             bool collectCalibrationEstimates) const {
+                             bool collectCalibrationEstimates,
+                             int64_t wholeKernelProgramsPerSlot) const {
   if (partition.stages.empty())
     return llvm::createStringError(
         std::errc::invalid_argument,
@@ -4485,9 +4487,14 @@ StageCostEvaluator::evaluate(const StagePartition &partition,
           std::nullopt, fitted);
       if (!resources)
         continue;
-      auto mapping =
-          mapOrdinaryReduction(executionStage, implementation, profile,
-                               modeProfile, *resources, fitted);
+      const int64_t factor = implementation.superblockFactor;
+      const bool hasFullReductionGroup =
+          !implementation.localScope &&
+          stage.features.insideAutoBlockifyV1Loop &&
+          factor <= wholeKernelProgramsPerSlot;
+      auto mapping = mapOrdinaryReduction(
+          executionStage, implementation, hasFullReductionGroup ? factor : 1,
+          profile, modeProfile, *resources, fitted);
       if (!mapping)
         return mapping.takeError();
       const auto &calibrated = *mapping;
@@ -4495,7 +4502,6 @@ StageCostEvaluator::evaluate(const StagePartition &partition,
         resources = calibrated->resources;
       StageImplementationCost cost;
       cost.implementation = implementation;
-      const int64_t factor = implementation.superblockFactor;
       if (implementation.mode == StageMode::SIMT &&
           !implementation.localScope && implementation.aivSubblocks == 1 &&
           factor > 1 &&

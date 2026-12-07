@@ -11,7 +11,8 @@ struct FittedReductionEstimate {
 };
 llvm::Expected<std::optional<FittedReductionEstimate>>
 estimateReductionCycles(const ReductionWorkload &, const ReductionProfile &,
-                        ReductionMode, int64_t warps);
+                        ReductionMode, int64_t warps,
+                        int64_t superblockFactor = 1);
 
 std::optional<double>
 estimateTailAxisReductionCycles(const ReductionWorkload &work,

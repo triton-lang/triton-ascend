@@ -104,8 +104,15 @@ estimateSimdRankN(const ReductionWorkload &work,
     return (*p)[1] + (*p)[2] * g + (*p)[3] * g * h + (*p)[4] * g * shortK;
   }
   const std::string raw = reductionRoute(work);
+  const double combines = static_cast<double>(g) * (k - 1);
+  // Short linear parameters specify row alignment, maximum extent, and the
+  // floor and slope of the fitted combine cost.
+  const auto *shortRow =
+      getReductionParameters(profile, "rn_short_linear_" + raw, 4);
+  if (shortRow && (*shortRow)[0] > 0 && k <= (*shortRow)[1] &&
+      std::fmod(static_cast<double>(k), (*shortRow)[0]) == 0.0)
+    return std::max((*shortRow)[2], (*shortRow)[3] * combines);
   if (const auto *p = getReductionParameters(profile, "rn_linear_" + raw, 2)) {
-    const double combines = static_cast<double>(g) * (k - 1);
     return std::max((*p)[0], (*p)[1] * combines);
   }
   return std::nullopt;
@@ -471,15 +478,24 @@ mlir::ascend::estimateMiddleAxisReductionCycles(const ReductionWorkload &work,
 llvm::Expected<std::optional<FittedReductionEstimate>>
 mlir::ascend::estimateReductionCycles(const ReductionWorkload &work,
                                       const ReductionProfile &profile,
-                                      ReductionMode mode, int64_t warps) {
+                                      ReductionMode mode, int64_t warps,
+                                      int64_t superblockFactor) {
   if (!work.isFiniteAndNonNegative())
     return std::nullopt;
   ReductionAxisKind axis;
   std::optional<double> c;
   if (work.axis + 1 == work.shape.size()) {
     axis = ReductionAxisKind::Tail;
-    c = estimateTailAxisReductionCycles(work, profile.getModeProfile(mode),
-                                        mode, warps);
+    const auto &tail = profile.getModeProfile(mode);
+    if (mode == ReductionMode::SIMT && superblockFactor > 1 &&
+        work.shape.size() > 1) {
+      // Below the fitted group range, retain factor-aware shuffle pricing.
+      const auto *minExtent = getReductionParameters(
+          tail, "rn_grouped_min_extent_" + simtRankNBaseRoute(work), 1);
+      if (minExtent && work.shape.back() < (*minExtent)[0])
+        return std::nullopt;
+    }
+    c = estimateTailAxisReductionCycles(work, tail, mode, warps);
   } else if (work.axis == 0) {
     axis = ReductionAxisKind::First;
     auto result = estimateFirstAxisReductionCycles(work, profile, mode, warps);

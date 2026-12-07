@@ -14,7 +14,7 @@ def _return_kernel(x_ptr, BLOCK: tl.constexpr):
 def test_kernel_return_is_rejected(device):
     x = torch.randn(64, device=device)
     with pytest.raises(triton.CompilationError, match="returning values from a kernel"):
-        _return_kernel[(1,)](x, BLOCK=64)
+        _return_kernel[(1, )](x, BLOCK=64)
 
 
 def test_kernel_bare_return_is_allowed(device):
@@ -31,4 +31,4 @@ def test_kernel_bare_return_is_allowed(device):
     n = 64
     x = torch.randn(n, device=device)
     o = torch.empty(n, device=device)
-    k[(1,)](x, o, n, BLOCK=n)
+    k[(1, )](x, o, n, BLOCK=n)

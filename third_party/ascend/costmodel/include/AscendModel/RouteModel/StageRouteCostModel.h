@@ -350,6 +350,14 @@ struct StageWorkload {
   double storeOperations = 0.0;
   double loadWarpInstructions = 0.0;
   double storeWarpInstructions = 0.0;
+  /// Proven overlap of the full-tile bounds for disjoint row masks. Raw load
+  /// operations and issue work stay unchanged; only generic memory service
+  /// may subtract these credits when no measured transfer curve owns it.
+  double complementaryLoadBytesCredit = 0.0;
+  double complementaryLoadWarpServiceCredit = 0.0;
+  /// Always-masked whole rows, excluding work already covered by the
+  /// complementary-load credit. Used by generic SIMT load service only.
+  double inactiveRowLoadWarpServiceCredit = 0.0;
   /// Subsets of the total load/store fields whose address depends on loaded
   /// data (or is an explicit gather).  Keeping totals and subsets preserves
   /// report compatibility while allowing direct and indirect work to be
@@ -458,6 +466,11 @@ struct StageResourceCycles {
   double scalar = 0.0;
   double load = 0.0;
   double store = 0.0;
+  /// Per-program GM load instructions priced by the generic warp-rate curve.
+  double genericGmLoadWarpInstructions = 0.0;
+  /// Uniform scalar memory completion, already included in load/store.
+  double uniformScalarLoad = 0.0;
+  double uniformScalarStore = 0.0;
   bool rowwiseAdditionalLoadSetupsOwnedOnce = false;
   /// Generated-stream attribution.  These cycles are already included in
   /// `load`/`store`; they are diagnostic decomposition, not extra terms.
@@ -489,6 +502,8 @@ struct StageResourceCycles {
   double predicate = 0.0;
   /// Row-reduction execution envelope.
   double reduction = 0.0;
+  /// Single-program fitted reduction latency, already included in reduction.
+  double fittedReductionLatency = 0.0;
   /// SIMD scalar-loop service selected for structurally matched multi-result
   /// reductions.  It replaces the optimistic vector-reduction envelope.
   double scalarizedMultiResultReduction = 0.0;
@@ -501,6 +516,9 @@ struct StageResourceCycles {
   /// multi-result reduction lowering.
   double multiResultReductionGroupBody = 0.0;
   double shuffle = 0.0;
+  /// The two bounds combined by max in the generic row-reduction shuffle.
+  double rowwiseShuffleService = 0.0;
+  double rowwiseShuffleDependency = 0.0;
   /// Portion of shuffle attributed to tt.scan dependency levels.
   double scanShuffle = 0.0;
   double dot = 0.0;
@@ -544,8 +562,10 @@ struct StageResourceCycles {
   /// group.
   double continuousLoadGroup = 0.0;
   double continuousStoreGroup = 0.0;
-  /// Measured loaded-index envelope for one physical execution group.
+  /// Loaded-index read cost including any per-program grid-stride fallback.
   double indirectLoadGroup = 0.0;
+  /// Subset of indirectLoadGroup priced for one logical program.
+  double gridStrideIndirectLoadPerProgram = 0.0;
   /// Kernel-wide intercept of the loaded-index group curve.
   double indirectLoadGroupStartup = 0.0;
   /// Startup selected from isolated dynamic grid-stride resource sweeps.
@@ -568,7 +588,7 @@ struct StageResourceCycles {
   double criticalPath = 0.0;
   bool indirectMemoryAnalyticalFallback = false;
 
-  std::array<std::pair<llvm::StringRef, double>, 56> keyedValues() const;
+  std::array<std::pair<llvm::StringRef, double>, 63> keyedValues() const;
   bool isFiniteAndNonNegative() const;
   llvm::json::Object toJSON() const;
   /// Preserve every non-zero resource while omitting default-valued
@@ -600,6 +620,9 @@ struct StageImplementationCost {
   /// Per-AIV work before SuperBlock replication. LogicalStageCost::workload
   /// remains the original, mode-independent logical-program workload.
   std::optional<StageWorkload> perAivWorkload;
+  /// Predicated body cycles, indexed by active programs minus one.
+  /// Empty when no predicated-tail formula is available.
+  std::vector<double> predicatedTailBodyCycles;
 
   bool isValid() const;
   llvm::json::Object toJSON() const;
@@ -847,10 +870,6 @@ struct StageCostTable {
   std::string simdGridStrideIndirectDotCompositionEvidence;
   int64_t simdIrregularTileLargeWorkingSetFullPhysicalMinimumBytes = 0;
   std::string simdIrregularTileCompletionEvidence;
-  int64_t simtGridStrideResidentMemoryMaximumBytes = 0;
-  double simtGridStrideResidentLoadWarpInstructionsPerCycle = 0.0;
-  double simtGridStrideResidentStoreWarpInstructionsPerCycle = 0.0;
-  std::string simtGridStrideResidentMemoryEvidence;
   std::map<int64_t, std::map<int64_t, std::map<int64_t, double>>>
       simtGridStrideIndirectDotCompositionBodyResidualByFactorAndGeometry;
   std::map<int64_t, std::map<int64_t, std::map<int64_t, double>>>

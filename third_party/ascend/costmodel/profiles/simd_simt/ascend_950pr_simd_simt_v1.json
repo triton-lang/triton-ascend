@@ -2232,8 +2232,9 @@
         "uniform_load_prep_system_cycles": 3.2963333333333336,
         "uniform_load_fill_system_cycles": 263.7066666666667,
         "uniform_load_diff_line_issue_system_cycles": 0.5493888888888889,
+        "uniform_load_group_max_reads": 2,
         "uniform_store_base_system_cycles": 247.22500000000002,
-        "evidence": "Upstream 7e1107f89 target white-box coefficients from CAModel; resource-level target constants, independent of kernel identity."
+        "evidence": "Upstream 7e1107f89 white-box coefficients from CAModel. The shared group wait is supported by 950PR paired device timings of two independent i32 scalar reads."
       }
     }
   },

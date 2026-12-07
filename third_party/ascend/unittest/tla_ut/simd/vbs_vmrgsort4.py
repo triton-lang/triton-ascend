@@ -34,7 +34,9 @@ SIGNATURE = {"Scores": "*fp32", "Indices": "*u32", "Out": "*u32"}
 NEG_SIGNATURE = {"O": "*u32"}
 
 # (N, STAGES): STAGES = (N.bit_length() - 5) // 2 fully sorts N pairs.
-FULL_CASES = ((256, 2), (64, 1))
+# N -> merge stages; larger N also drives larger run_size and the 8192-word cap.
+FULL_CASES = ((64, 1), (256, 2), (1024, 3), (4096, 4))
+SCORE_PATTERNS = ('random', 'ties', 'equal', 'infinity', 'signed_zero')
 
 
 @tla.jit
@@ -176,15 +178,46 @@ def test_validation():
     print("VALIDATION PASS: vbs/vmrgsort4 dtype, shape, range, run-size and group errors")
 
 
-def _launch(n, stages):
+def _scores_for(n, pattern, seed=20261126):
+    """Score distribution for one device case."""
+    import numpy as np
+
+    rng = np.random.default_rng(seed)
+    if pattern == "random":
+        x = rng.normal(size=n)
+    elif pattern == "ties":
+        x = rng.integers(-4, 5, n)
+    elif pattern == "equal":
+        x = np.full(n, 7)
+    elif pattern == "infinity":
+        x = np.resize([-np.inf, np.inf, 1.0, -1.0], n)
+    elif pattern == "signed_zero":
+        x = np.resize([0.0, -0.0, 1.0, -1.0], n)
+    else:
+        raise AssertionError(pattern)
+    return np.asarray(x, dtype=np.float32)
+
+
+def _payload_for(n, high_bits, seed=20261126):
+    """Opaque payloads; the high-bit variant keeps the top bits set."""
+    import numpy as np
+
+    if high_bits:
+        words = (np.arange(n, dtype=np.uint32) * np.uint32(2654435761) + np.uint32(seed)).view(np.int32)
+    else:
+        words = np.random.default_rng(seed).permutation(n).astype(np.int32)
+    return words
+
+
+def _launch(n, stages, pattern="random", high_bits=False):
     import torch_npu  # noqa: F401: register the NPU backend only for device stages
 
-    gen = torch.Generator().manual_seed(20261126)
-    scores = torch.randn(n, generator=gen)
-    payload = torch.randperm(n, dtype=torch.int32, generator=gen)
+    scores = _scores_for(n, pattern)
+    payload = _payload_for(n, high_bits)
     out = torch.empty(2 * n, dtype=torch.int32, device="npu")
-    sort_kernel[(1, )](scores.npu(), triton.reinterpret(payload.npu(), tl.uint32), triton.reinterpret(out, tl.uint32), N=n,
-                       STAGES=stages)
+    sort_kernel[(1, )](torch.from_numpy(scores.copy()).npu(),
+                       triton.reinterpret(torch.from_numpy(payload.copy()).npu(), tl.uint32),
+                       triton.reinterpret(out, tl.uint32), N=n, STAGES=stages)
     torch.npu.synchronize()
     return scores, payload, out
 
@@ -198,17 +231,33 @@ def test_compile():
     print("COMPILE PASS: vbs/vmrgsort4 generated artifacts", len(artifacts), "->", artifacts[0])
 
 
+def _check_pairs(scores, payload, out):
+    import numpy as np
+    from collections import Counter
+
+    pairs = out.cpu().numpy().reshape(-1, 2)
+    values = pairs[:, 0].copy().view(np.float32)
+    assert not np.isnan(values).any(), "unexpected NaN in sorted output"
+    assert np.all(values[:-1] >= values[1:]), "not sorted descending"
+    expected = Counter(zip(scores.view(np.int32).tolist(), payload.tolist()))
+    assert Counter(map(tuple, pairs.tolist())) == expected, "score bits or payload changed"
+
+
 def test_run():
+    import numpy as np
+
     for n, stages in FULL_CASES:
-        scores, payload, out = _launch(n, stages)
-        pairs = out.cpu().reshape(-1, 2)
-        values = pairs[:, 0].contiguous().view(torch.float32)
-        indices = pairs[:, 1]
-        assert bool((values[:-1] >= values[1:]).all()), "not sorted descending"
-        assert sorted(indices.tolist()) == list(range(n)), "uint32 payload not preserved"
-        torch.testing.assert_close(values, scores.sort(descending=True).values)
-        assert set(indices.tolist()) == set(payload.tolist())
-        print("RUN PASS: vbs/vmrgsort4", n, "pairs fully sorted, payload preserved")
+        # Every legal run_size this N needs, over several score distributions.
+        for pattern in SCORE_PATTERNS:
+            scores, payload, out = _launch(n, stages, pattern)
+            _check_pairs(scores, payload, out)
+            np.testing.assert_array_equal(out.cpu().numpy().reshape(-1, 2)[:, 0].view(np.float32),
+                                          np.sort(scores)[::-1])
+            print("RUN PASS: vbs/vmrgsort4", n, "pairs,", stages, "stages,", pattern)
+        # High-bit payloads must survive the primitive chain unchanged.
+        scores, payload, out = _launch(n, stages, "random", high_bits=True)
+        _check_pairs(scores, payload, out)
+        print("RUN PASS: vbs/vmrgsort4", n, "pairs, high-bit payload")
 
 
 def main():

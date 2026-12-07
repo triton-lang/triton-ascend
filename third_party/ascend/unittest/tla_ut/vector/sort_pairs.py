@@ -79,6 +79,84 @@ def launch(n, pattern, seed, compile_only=False):
 
 
 @tla.jit
+def sort_kernel_multi(S, I, O, N: tl.constexpr):
+    """One row of N pairs per block; exercises grid > 1."""
+    with tla.scope.vector():
+        row = tl.program_id(0)
+        scores = tla.alloc((N, ), tl.float32)
+        indices = tla.alloc((N, ), tl.uint32)
+        dst = tla.alloc((2 * N, ), tl.uint32)
+        scratch = tla.alloc((2 * N, ), tl.uint32)
+        tla.load_gm_to_ub(tla.view(S, (N, ), offsets=(row * N, )), scores)
+        tla.load_gm_to_ub(tla.view(I, (N, ), offsets=(row * N, )), indices)
+        tla.sort_pairs(scores, indices, dst, scratch)
+        tla.store_ub_to_gm(dst, tla.view(O, (2 * N, ), offsets=(row * 2 * N, )))
+
+
+@tla.jit
+def sort_kernel_twice(S, I, O, S2, I2, O2, N: tl.constexpr):
+    """Two sorts in one kernel that reuse the same UB destination and workspace."""
+    with tla.scope.vector():
+        scores = tla.alloc((N, ), tl.float32)
+        indices = tla.alloc((N, ), tl.uint32)
+        dst = tla.alloc((2 * N, ), tl.uint32)
+        scratch = tla.alloc((2 * N, ), tl.uint32)
+        tla.load_gm_to_ub(tla.view(S, (N, )), scores)
+        tla.load_gm_to_ub(tla.view(I, (N, )), indices)
+        tla.sort_pairs(scores, indices, dst, scratch)
+        tla.store_ub_to_gm(dst, tla.view(O, (2 * N, )))
+        tla.load_gm_to_ub(tla.view(S2, (N, )), scores)
+        tla.load_gm_to_ub(tla.view(I2, (N, )), indices)
+        tla.sort_pairs(scores, indices, dst, scratch)
+        tla.store_ub_to_gm(dst, tla.view(O2, (2 * N, )))
+
+
+def _ids_for(n, seed):
+    return (np.arange(n, dtype=np.uint32) * np.uint32(2654435761) + np.uint32(seed)).view(np.int32)
+
+
+def _check_one_row(scores, ids, actual):
+    check_pairs(scores, ids, actual)
+
+
+def test_run_multi():
+    """grid > 1: every block sorts its own row and must not disturb the others."""
+    n, rows = 256, 4
+    patterns = ('random', 'equal', 'extremes', 'signed_zero')
+    scores = np.stack([scores_for(n, p, i) for i, p in enumerate(patterns)])
+    ids = np.stack([_ids_for(n, i) for i in range(rows)])
+    s_dev = torch.from_numpy(scores.copy()).npu()
+    i_dev = torch.from_numpy(ids.copy()).npu()
+    out = torch.empty(rows * 2 * n, dtype=torch.int32).npu()
+    u32 = lambda t: triton.reinterpret(t, tl.uint32)
+    sort_kernel_multi[(rows, )](s_dev, u32(i_dev), u32(out), N=n)
+    torch.npu.synchronize()
+    actual = out.cpu().numpy().reshape(rows, 2 * n)
+    for row in range(rows):
+        _check_one_row(scores[row], ids[row], actual[row])
+    print('RUN PASS: sort_pairs grid=%d rows, %s' % (rows, ','.join(patterns)))
+
+
+def test_run_twice():
+    """Two sorts in one kernel reusing the same UB dst/scratch."""
+    n = 512
+    a_scores, b_scores = scores_for(n, 'random', 7), scores_for(n, 'extremes', 8)
+    a_ids, b_ids = _ids_for(n, 1), _ids_for(n, 2)
+    u32 = lambda t: triton.reinterpret(t, tl.uint32)
+    s1 = torch.from_numpy(a_scores.copy()).npu()
+    i1 = torch.from_numpy(a_ids.copy()).npu()
+    s2 = torch.from_numpy(b_scores.copy()).npu()
+    i2 = torch.from_numpy(b_ids.copy()).npu()
+    o1 = torch.empty(2 * n, dtype=torch.int32).npu()
+    o2 = torch.empty(2 * n, dtype=torch.int32).npu()
+    sort_kernel_twice[(1, )](s1, u32(i1), u32(o1), s2, u32(i2), u32(o2), N=n)
+    torch.npu.synchronize()
+    _check_one_row(a_scores, a_ids, o1.cpu().numpy())
+    _check_one_row(b_scores, b_ids, o2.cpu().numpy())
+    print('RUN PASS: sort_pairs two sorts in one kernel, shared dst/scratch')
+
+
+@tla.jit
 def invalid_simd_scope():
     with tla.scope.simd():
         s = tla.alloc((32,), tl.float32)
@@ -134,6 +212,9 @@ def main():
             for seed,pattern in enumerate(PATTERNS+('random',)):
                 launch(n,pattern,seed)
             print('RUN PASS: sort_pairs',n,'offset 0, 10 inputs, exact pairs')
+    if run:
+        test_run_multi()
+        test_run_twice()
     print('ALL PASS: sort_pairs')
 
 if __name__=='__main__': main()

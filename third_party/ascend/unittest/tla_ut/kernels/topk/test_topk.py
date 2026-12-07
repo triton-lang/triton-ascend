@@ -74,6 +74,12 @@ def test_compile():
     check_kernel_binary(_kernels().native_topk.warmup(x, values, indices, 1, 256, 32, True, grid=(1, )))
 
 
+def _check_vsqz_no_stored(ir, expected_count):
+    vsqz_ops = [line for line in ir.splitlines() if "ave.hir.vsqz " in line]
+    assert len(vsqz_ops) == expected_count, vsqz_ops
+    assert all("squeeze_store = #ave.squeeze_store<no_stored>" in line for line in vsqz_ops), vsqz_ops
+
+
 def test_ir(tmp_path):
     module, context = compile_offline(
         _kernels().native_topk, {"X": "*fp32", "Values": "*fp32", "Indices": "*i32", "ROWS": "i32"}, {
@@ -83,7 +89,7 @@ def test_ir(tmp_path):
         }, output_dir=tmp_path)
     ir = str(lower_offline(module, context, output_dir=tmp_path))
     assert ir.count("ave.hir.chistv2") == 8
-    assert "ave.hir.vsqz" in ir
+    _check_vsqz_no_stored(ir, 2)
     assert "ave.hir.vselr" in ir
     assert "ave.hir.vscatter" in ir
     assert "tt.histogram" not in ir
@@ -103,6 +109,28 @@ def test_pair_sort_lowering(tmp_path, backend):
     else:
         assert "ave.hir.vbs" in ir
         assert ir.count("ave.hir.vmrgsort4") == 2
+
+
+@pytest.mark.parametrize("backend", ["template", "simd"])
+def test_proposal_sort_tail_ir(tmp_path, backend):
+    # Match the padded FP32 proposal route in test_proposal_sort_tail.
+    # DIRECT=False keeps the two radix squeezes; K=97 needs a padded sort.
+    module, context = compile_offline(
+        _kernels().native_topk, {"X": "*fp32", "Values": "*fp32", "Indices": "*i32", "ROWS": "i32"}, {
+            "N": 267, "K": 97, "LARGEST": True, "LAST_N": 0, "WIDE_INDEX": True, "Previous": None, "TILE_INDICES":
+            False, "FinalValues": None, "FinalIndices": None, "TILES": 0, "SORT_BACKEND": backend, "DIRECT": False,
+            "TILED_WIDE_INDEX": True
+        }, output_dir=tmp_path)
+    ir = str(lower_offline(module, context, output_dir=tmp_path))
+    _check_vsqz_no_stored(ir, 3)
+    sort_op = "hivm.hir.vsort_pairs" if backend == "template" else "ave.hir.vmrgsort4"
+    # The first two squeezes select candidates before sorting; the last skips
+    # padded positions after sorting and before the corresponding scatter.
+    before_sort, sep, after_sort = ir.rpartition(sort_op)
+    assert sep, ir
+    _check_vsqz_no_stored(before_sort, 2)
+    _check_vsqz_no_stored(after_sort, 1)
+    assert "ave.hir.vscatter" in after_sort.split("ave.hir.vsqz ", 1)[1]
 
 
 @cases

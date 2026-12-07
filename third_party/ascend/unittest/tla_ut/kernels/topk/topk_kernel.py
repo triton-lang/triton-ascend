@@ -277,8 +277,10 @@ def native_topk(
                             strict_mask = simd.vcmp(lanes, greater_count, op=simd.CMP.LT)
                             equal_mask = simd.vcmps(equal_offsets, K,
                                                     mask=simd.vcmp(lanes, equal_count, op=simd.CMP.LT), op=simd.CMP.LT)
-                            simd.vscatter(simd.vsqz(index, greater), picked, strict_offsets, strict_mask)
-                            simd.vscatter(simd.vsqz(index, equal), picked, equal_offsets, equal_mask)
+                            strict_indices = simd.vsqz(index, greater, mode=simd.SQUEEZE_STORE.NO_STORED)
+                            simd.vscatter(strict_indices, picked, strict_offsets, strict_mask)
+                            equal_indices = simd.vsqz(index, equal, mode=simd.SQUEEZE_STORE.NO_STORED)
+                            simd.vscatter(equal_indices, picked, equal_offsets, equal_mask)
                             strict_pos = simd.vadd(strict_pos, greater_count)
                             equal_pos = simd.vadd(equal_pos, equal_count)
 
@@ -389,7 +391,8 @@ def native_topk(
                                                       simd.vlds(proposals[2 * start + 64]))
                                 real = simd.vcmps(pos, 0xffffffff, op=simd.CMP.NE)
                                 count = simd.vdupv(simd.vreduce(simd.vdup(1, tl.uint32), "add", mask=real))
-                                simd.vscatter(simd.vsqz(pos, real), sorted_positions, simd.vadd(lane, written),
+                                packed_positions = simd.vsqz(pos, real, mode=simd.SQUEEZE_STORE.NO_STORED)
+                                simd.vscatter(packed_positions, sorted_positions, simd.vadd(lane, written),
                                               simd.vcmp(lane, count, op=simd.CMP.LT))
                                 written = simd.vadd(written, count)
                     # Split the interleaved score/position pairs for output.

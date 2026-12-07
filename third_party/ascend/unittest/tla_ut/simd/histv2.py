@@ -26,6 +26,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import torch
+import torch_npu  # noqa: F401: register the NPU backend for script-mode runs
 import triton.language as tl
 import triton.language.extra.tla as tla
 from utils.tla_test_utils import (get_stages, compile_offline, lower_offline, check_lowered_ir, check_compile_artifacts)
@@ -248,6 +249,19 @@ def _initial_acc():
     return (torch.arange(BINS, dtype=torch.int64) % 7).to(torch.uint16)
 
 
+EDGE_SOURCES = (
+    ("zeros", 0),
+    ("max", 255),
+    ("bin_low_edge", 127),
+    ("bin_high_edge", 128),
+)
+
+
+def _edge_source(value):
+    """Constant byte value across one source register."""
+    return torch.full((SRC_LANES, ), value, dtype=torch.uint8)
+
+
 def _source(seed=0):
     gen = torch.Generator().manual_seed(seed)
     return torch.randint(0, 256, (SRC_LANES, ), dtype=torch.uint8, generator=gen)
@@ -297,18 +311,29 @@ def test_compile():
     print("COMPILE PASS: histv2 generated artifacts", len(artifacts), "->", artifacts[0])
 
 
+def _check_hist_matrix(kind, op_name, bin_value, src, acc, label):
+    masks = _mask_tensors()
+    out = _launch_matrix(kind, bin_value, src, acc)
+    expected = torch.stack([_reference(kind, bin_value, src, acc, mask) for mask in masks])
+    torch.testing.assert_close(out.cpu().to(torch.int64), expected, rtol=0, atol=0)
+    # The all-false row must give the accumulator back untouched.
+    torch.testing.assert_close(out[ROW_NONE].cpu().to(torch.int64), acc.to(torch.int64), rtol=0, atol=0)
+    print("RUN PASS: histv2", op_name, "bin", bin_value, label)
+
+
 def test_run():
     src = _source(seed=3)
     acc = _initial_acc()
-    masks = _mask_tensors()
     for kind, op_name, _ in KINDS:
         for bin_value in BIN_VALUES:
-            out = _launch_matrix(kind, bin_value, src, acc)
-            expected = torch.stack([_reference(kind, bin_value, src, acc, mask) for mask in masks])
-            torch.testing.assert_close(out.cpu().to(torch.int64), expected, rtol=0, atol=0)
-            print("RUN PASS: histv2", op_name, "bin", bin_value, "five masks")
-            # The all-false row must give the accumulator back untouched.
-            torch.testing.assert_close(out[ROW_NONE].cpu().to(torch.int64), acc.to(torch.int64), rtol=0, atol=0)
+            _check_hist_matrix(kind, op_name, bin_value, src, acc, "five masks")
+    # Bin-window edges: the value that belongs to the low/high bin boundary and
+    # the two extremes must be counted exactly once per matching bin.
+    for label, value in EDGE_SOURCES:
+        edge = _edge_source(value)
+        for kind, op_name, _ in KINDS:
+            for bin_value in BIN_VALUES:
+                _check_hist_matrix(kind, op_name, bin_value, edge, acc, "edge " + label)
     # bin=0 and bin=1 from the same register must reconstruct all 256 bins.
     out = _launch_full(src)
     expected_full = torch.bincount(src.to(torch.int64), minlength=256).to(torch.int64)

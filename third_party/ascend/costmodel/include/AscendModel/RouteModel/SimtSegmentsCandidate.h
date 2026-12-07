@@ -4,6 +4,7 @@
 
 #include "AscendModel/RouteModel/SegmentsStoreOwnershipAdapter.h"
 #include "AscendModel/RouteModel/SimdSimtCostModel.h"
+#include "AscendModel/RouteModel/SimtSegmentsF1F2Load.h"
 #include "AscendModel/RouteModel/SimtSegmentsF1Store.h"
 #include "AscendModel/RouteModel/SimtSegmentsF2Store.h"
 #include "AscendModel/RouteModel/SimtSegmentsF4.h"
@@ -46,12 +47,15 @@ inline std::optional<int64_t> prefixBound(Value mask, int64_t size,
 }
 
 inline std::optional<Geometry> match(Operation *op, bool fullGroupStore = false,
-                                     bool fullGroupF4 = false) {
-  const bool generalizedPayload = fullGroupStore || fullGroupF4;
+                                     bool fullGroupF4 = false,
+                                     bool generalizedF1F2Load = false) {
+  const bool generalizedPayload =
+      fullGroupStore || fullGroupF4 || generalizedF1F2Load;
   Value value, address, mask;
   auto load = dyn_cast<triton::LoadOp>(op);
   if (load) {
-    if ((fullGroupStore && !fullGroupF4) || load.getIsVolatile() ||
+    if ((fullGroupStore && !fullGroupF4 && !generalizedF1F2Load) ||
+        load.getIsVolatile() ||
         load.getCache() != triton::CacheModifier::NONE ||
         load.getEvict() != triton::EvictionPolicy::NORMAL ||
         !load.getBoundaryCheck().empty() || !load.getResult().hasOneUse())
@@ -65,6 +69,8 @@ inline std::optional<Geometry> match(Operation *op, bool fullGroupStore = false,
     address = load.getPtr();
     mask = load.getMask();
   } else {
+    if (generalizedF1F2Load)
+      return std::nullopt;
     auto store = dyn_cast<triton::StoreOp>(op);
     if (!store || store.getCache() != triton::CacheModifier::NONE ||
         store.getEvict() != triton::EvictionPolicy::NORMAL ||
@@ -86,6 +92,8 @@ inline std::optional<Geometry> match(Operation *op, bool fullGroupStore = false,
     if (!element.isF32())
       return std::nullopt;
   } else if (element.isSignlessInteger(8)) {
+    if (generalizedF1F2Load)
+      return std::nullopt;
     bytes = 1;
   } else if (element.isF16() || element.isBF16()) {
     bytes = 2;
@@ -101,7 +109,7 @@ inline std::optional<Geometry> match(Operation *op, bool fullGroupStore = false,
                              ptrType.getShape() != type.getShape()))
     return std::nullopt;
   const int64_t r = type.getDimSize(0), c = type.getDimSize(1);
-  if (fullGroupF4) {
+  if (fullGroupF4 || generalizedF1F2Load) {
     if (r <= 0 || c <= 0 || r * c < 32 || r * c * bytes > 16384)
       return std::nullopt;
   } else if (r < 2 || c < 2 || r > 4096 || c > 4096 || r * c > 8192) {
@@ -133,7 +141,7 @@ inline std::optional<Geometry> match(Operation *op, bool fullGroupStore = false,
   const auto pitch = uniformInteger(mul->getOperand(1));
   if (!pitch)
     return std::nullopt;
-  if (fullGroupF4) {
+  if (fullGroupF4 || generalizedF1F2Load) {
     if (*pitch < c)
       return std::nullopt;
   } else if (fullGroupStore) {
@@ -296,10 +304,23 @@ inline bool apply(const StagePartition &partition, const StageCostTable &table,
         s.operations.size() != 1 || s.iterationCount != 1 ||
         s.workload.paysKernelSetup)
       continue;
+    bool f1Matched = false;
+    if (canQuoteF1 || canQuoteFullStore) {
+      if (auto geometry = match(s.operations.front(), /*fullGroupStore=*/false,
+                                /*fullGroupF4=*/false,
+                                /*generalizedF1F2Load=*/true)) {
+        if (canQuoteF1) {
+          f1Targets.emplace_back(i, *geometry);
+          f1Matched = true;
+        }
+        if (canQuoteFullStore)
+          fullStoreTargets.emplace_back(i, *geometry);
+      }
+    }
     if (warps == 4) {
       if (auto geometry = match(s.operations.front())) {
         targets.emplace_back(i, *geometry);
-        if (canQuoteF1 && geometry->isLoad)
+        if (canQuoteF1 && geometry->isLoad && !f1Matched)
           f1Targets.emplace_back(i, *geometry);
       }
     }
@@ -382,6 +403,9 @@ inline bool apply(const StagePartition &partition, const StageCostTable &table,
         continue;
       const bool dev7Store = factor == 1 && !geometry.isLoad;
       const auto &shape = geometry.fullGroupStoreShape;
+      const F1F2LoadShape f1f2LoadShape{shape.rows,        shape.columns,
+                                        shape.activeRows,  shape.activeColumns,
+                                        geometry.rowPitch, shape.elementBytes};
       double price;
       if (dev7Store) {
         price = fittedF1StoreSystemCycles(
@@ -389,8 +413,12 @@ inline bool apply(const StagePartition &partition, const StageCostTable &table,
                          shape.activeColumns, geometry.rowPitch,
                          shape.elementBytes},
             warps);
+      } else if (factor == 1 && geometry.isLoad &&
+                 f1f2_load_detail::isLegalLoadShape(f1f2LoadShape, warps, 1)) {
+        price = fittedF1LoadSystemCycles(f1f2LoadShape, warps);
       } else if (fullGroupStore) {
-        price = fittedF2StoreSystemCycles(shape, warps);
+        price = geometry.isLoad ? fittedF2LoadSystemCycles(f1f2LoadShape, warps)
+                                : fittedF2StoreSystemCycles(shape, warps);
       } else if (fullGroupF4) {
         const F4SegmentsShape f4Shape{shape.rows,        shape.columns,
                                       shape.activeRows,  shape.activeColumns,
@@ -409,9 +437,15 @@ inline bool apply(const StagePartition &partition, const StageCostTable &table,
       it->resources = StageResourceCycles{};
       if (geometry.isLoad) {
         it->resources.load = price;
-        it->indirectLoadPricing = fullGroupF4
-                                      ? "calibrated_simt_segments_f4_full_load"
-                                      : "calibrated_simt_segments";
+        it->indirectLoadPricing =
+            fullGroupF4
+                ? "calibrated_simt_segments_f4_full_load"
+                : (fullGroupStore
+                       ? "calibrated_simt_segments_f2_full_load"
+                       : (factor == 1 && f1f2_load_detail::isLegalLoadShape(
+                                             f1f2LoadShape, warps, 1)
+                              ? "calibrated_simt_segments_f1_load"
+                              : "calibrated_simt_segments"));
       } else {
         it->resources.store = price;
         it->indirectStorePricing =

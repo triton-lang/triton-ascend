@@ -102,9 +102,11 @@ inline LoadFeatures extractFeatures(const F1F2LoadShape &s, unsigned warps,
 
 } // namespace f1f2_load_detail
 
-// Frozen F1 full-group Rank-2 Segments Load formula (v1; independent blind DEV
-// MAPE = 9.17% across 140/140 inputs on b in {2, 4, 8} with unseen pitches
-// {384, 1536, 6144} @ 1650 MHz). Returns SYS1000 profile cycles.
+// Frozen F1 full-group Rank-2 Segments Load formula (v4; trained on 220 rows:
+// 140 C>=32 + 56 C<32 + 24 C=16 multi-wave; independent blind DEV MAPE = 9.65%
+// across 188/188 inputs: 140/140 C>=32 [9.76%] + 48/48 C<32 [9.32%] on b in
+// {2, 4, 8}, i32/i64 index, unseen pitches {24..6144} @ 1650 MHz). Returns
+// SYS1000 profile cycles.
 inline double fittedF1LoadSystemCycles(const F1F2LoadShape &s, unsigned warps) {
   if (!f1f2_load_detail::isLegalLoadShape(s, warps, 1))
     return std::numeric_limits<double>::quiet_NaN();
@@ -112,36 +114,62 @@ inline double fittedF1LoadSystemCycles(const F1F2LoadShape &s, unsigned warps) {
   double cMiss = 0.0;
   switch (warps) {
   case 1:
-    cMiss = 101.50302906029572;
+    cMiss = 116.63002178958814;
     break;
   case 2:
-    cMiss = 101.70180830557112;
+    cMiss = 119.37662507184487;
     break;
   case 4:
-    cMiss = 96.98914424486719;
+    cMiss = 115.02525776117456;
     break;
   case 8:
-    cMiss = 102.22044921703534;
+    cMiss = 114.18043150065719;
     break;
   case 16:
-    cMiss = 93.81670052212229;
+    cMiss = 107.95362371744466;
     break;
   case 32:
-    cMiss = 95.53156861229277;
+    cMiss = 106.24985480604582;
     break;
   case 64:
-    cMiss = 60.43385402063559;
+    cMiss = 66.96058054232452;
     break;
   default:
     return std::numeric_limits<double>::quiet_NaN();
   }
+  double igMissEff = f.igMiss;
+  double igHitEff = f.igHit;
+  const int64_t rowStrideBytes = s.rowPitch * s.elementBytes;
+  if (rowStrideBytes < 128 && s.activeRows >= 32) {
+    const double rowsPerCl = 128.0 / static_cast<double>(rowStrideBytes);
+    const double clDomain = 64.0 / rowsPerCl;
+    const double uniqFrac =
+        (clDomain * (1.0 - std::pow(1.0 - 1.0 / clDomain,
+                                    static_cast<double>(s.activeRows)))) /
+        static_cast<double>(s.activeRows);
+    igMissEff = f.igMiss * uniqFrac;
+    igHitEff = f.igHit + (f.igMiss - igMissEff);
+  }
+  const double subClStep =
+      (s.columns < 32 && s.columns * s.elementBytes < 128 && warps >= 4 &&
+       igMissEff >= 1.5)
+          ? 1.0
+          : 0.0;
+  const double subClC16m =
+      (s.columns == 16 && s.columns * s.elementBytes < 128 && warps >= 4)
+          ? std::max(0.0, igMissEff - 1.0)
+          : 0.0;
+  const double subClC8 = (s.columns == 8 && warps >= 4) ? 1.0 : 0.0;
+  const double subClW64 = (s.columns < 32 && warps == 64) ? 1.0 : 0.0;
   const double pred =
-      16.31797020845999 + (cMiss + 15.540397934064455) * f.igMiss +
-      12.538245400724605 * f.igHit + 1.4468174897401793 * f.rowCl128 +
-      0.008460860333220178 * f.bytesKb + 4.343659259972066 * f.colDiv +
-      0.0015700684180218376 * f.sb2k + 0.0 * f.igTail +
-      0.2688232468357733 * (f.rowCl128 * f.isI64) +
-      8.893699858093342 * (f.igMiss * f.isI64);
+      14.503627310206728 +
+      (cMiss + 10.06833903274904 * subClC8 + 14.812980958340416 * subClW64) *
+          igMissEff +
+      16.236736054969242 * igHitEff + 1.205331726776733 * f.rowCl128 +
+      3.370118346274019 * f.bytesKb + 10.458264251654269 * f.colDiv +
+      0.2983075369504807 * (f.rowCl128 * f.isI64) +
+      3.891900263574239 * (igMissEff * f.isI64) +
+      22.484674703937138 * subClStep + 0.17726032887032656 * subClC16m;
   return std::max(1.0, pred);
 }
 

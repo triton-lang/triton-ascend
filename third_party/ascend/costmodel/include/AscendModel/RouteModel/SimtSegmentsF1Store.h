@@ -681,7 +681,6 @@ inline double fittedF1StoreSystemCycles(const F1StoreShape &shape,
   const auto [r, c, h, k, pitch, bytes] = shape;
   if (!warps || warps > 64 || (warps & (warps - 1)) || h < 1 || h > r ||
       r > 64 || k < 1 || k > c || c > 4096 || r * c > 8192 || c > pitch ||
-      (pitch != 256 && pitch != 1024 && pitch != 32768) ||
       (bytes != 1 && bytes != 2 && bytes != 4 && bytes != 8))
     return std::numeric_limits<double>::quiet_NaN();
 

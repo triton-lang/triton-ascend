@@ -1,7 +1,5 @@
 """Functional coverage of direct comparisons against a prepared Vector limit."""
-from functools import partial
 import sys
-from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -10,11 +8,12 @@ from test_block_batching_small_grid import host, jit_source, assign_npu  # noqa:
 
 def direct(host, cores=56):
     tail = lambda *a, **k: host.namespace["_run_jit_tail"](host.fn, *a, **k)
-    fallback = partial(host.batching.get_launch_handler().run, host.fn, backend=host.backend, jit_tail=tail)
-    return host.batching._bind_small_grid_launch(tail, fallback, cores)
+    cache = host.fn.device_caches[0][1]
+    cache["block_auto_vector_cores"] = cores
+    return host.batching.get_launch_handler().bind(host.fn, host.backend, tail, cache)
 
 
-@pytest.mark.parametrize("grid", [(1, ), (28, ), (56, ), (28, 1, 1), (2, 7, 4)])
+@pytest.mark.parametrize("grid", [(0, ), (1, ), (28, ), (56, ), (28, 1, 1), (2, 7, 4)])
 @pytest.mark.parametrize("explicit_auto", [False, True])
 def test_new_small_grid_needs_no_policy_cache_or_device_query(host, monkeypatch, grid, explicit_auto):
     run = direct(host)
@@ -41,7 +40,7 @@ def test_boundary_grid_switch_and_changed_options(host):
     assert changed is not base
 
 
-@pytest.mark.parametrize("grid", [(), (0, ), (-1, ), (True, ), (1.0, ), (2147483648, ), (1, 1, 1, 1), ([1], )])
+@pytest.mark.parametrize("grid", [(), (0, -1), (-1, ), (True, ), (1.0, ), (2147483648, ), (1, 1, 1, 1), ([1], )])
 def test_invalid_or_unsupported_grid_retains_fallback(host, monkeypatch, grid):
     handler = host.batching.get_launch_handler()
     called = Mock(return_value="validated by original path")

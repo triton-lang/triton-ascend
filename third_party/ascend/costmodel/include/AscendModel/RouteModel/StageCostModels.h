@@ -318,6 +318,8 @@ struct StageModeProfile {
   double simtUniformLoadPrepCycles = 0.0;
   double simtUniformLoadFillCycles = 0.0;
   double simtUniformLoadDiffLineIssueCycles = 0.0;
+  /// Maximum scalar reads per program eligible for shared SIMT group latency.
+  double simtUniformLoadGroupMaxReads = 0.0;
   double mte3StorePrepCycles = 0.0;
   double mte3StoreFillCycles = 0.0;
   double simtUniformStoreBaseCycles = 0.0;

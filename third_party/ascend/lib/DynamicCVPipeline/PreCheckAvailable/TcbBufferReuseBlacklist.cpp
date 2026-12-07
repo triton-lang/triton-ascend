@@ -54,38 +54,50 @@ static constexpr int64_t kPreProcessBwdBS128 = 128;
 static constexpr const char *kPreProcessBwdKernelMerged =
     "pre_process_bwd_kernel_merged";
 
-// Matches the `pre_process_bwd_kernel_merged` kernel when every `linalg.matmul`
-// in the module produces an output whose second dimension (N) is 128. This is
-// the head/BS dimension that distinguishes the BS=128 configuration from BS=64.
-static bool matchesPreProcessBwdKernelMerged(ModuleOp module) {
-  bool foundTargetFunc = false;
+static bool hasPreProcessBwdKernelMergedFunc(ModuleOp module) {
+  bool found = false;
   module.walk([&](func::FuncOp funcOp) -> WalkResult {
     if (funcOp.getSymName() == kPreProcessBwdKernelMerged) {
-      foundTargetFunc = true;
+      found = true;
       return WalkResult::interrupt();
     }
     return WalkResult::advance();
   });
-  if (!foundTargetFunc) {
+  return found;
+}
+
+static bool matchesPreProcessBwdKernelMerged(ModuleOp module) {
+  if (!hasPreProcessBwdKernelMergedFunc(module)) {
     return false;
   }
 
   bool hasMatmul = false;
-  WalkResult result = module.walk([&](linalg::MatmulOp matmulOp) -> WalkResult {
+  bool allN128 = true;
+  bool has128x128 = false;
+  module.walk([&](linalg::MatmulOp matmulOp) -> WalkResult {
     hasMatmul = true;
     ValueRange outs = matmulOp.getDpsInits();
     if (outs.empty()) {
-      return WalkResult::interrupt();
+      allN128 = false;
+      return WalkResult::advance();
     }
     auto outType = dyn_cast<RankedTensorType>(outs.front().getType());
-    if (!outType || outType.getRank() < 2 ||
-        outType.getShape()[1] != kPreProcessBwdBS128) {
-      return WalkResult::interrupt();
+    if (!outType || outType.getRank() < 2) {
+      allN128 = false;
+      return WalkResult::advance();
+    }
+    if (outType.getShape()[1] != kPreProcessBwdBS128) {
+      allN128 = false;
+      return WalkResult::advance();
+    }
+    if (outType.getRank() == 2 &&
+        outType.getShape()[0] == kPreProcessBwdBS128) {
+      has128x128 = true;
     }
     return WalkResult::advance();
   });
 
-  return hasMatmul && !result.wasInterrupted();
+  return (hasMatmul && allN128) || has128x128;
 }
 
 // Padded KDA (H == HV, K, dtype): shape2 (4, 64, f16),

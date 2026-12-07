@@ -934,6 +934,18 @@ class TestHostIntegration(unittest.TestCase):
         self.assertIs(self.run_handler((128, )), first)
         self.assertEqual(keys[0], keys[1])
 
+    def test_resident_f1_requires_source_proof_for_every_declined_candidate(self):
+        planned = [dict(axis=-1, factor=f) for f in (2, 4)]
+        declines = [
+            dict(p, reason="UNSUPPORTED_EXTERNAL_FUNCTION", stage="ttir",
+                 analysis=dict(stage="source", operation="tt.extern_elementwise")) for p in planned
+        ]
+        plan = dict(candidates=planned, declines=declines)
+        kernel = SimpleNamespace(candidate=None, block_auto_selection=dict(selected_factor=1, candidate_plan=plan))
+        self.assertTrue(self.batching._static_auto_decline(kernel))
+        del declines[1]["analysis"]["operation"]
+        self.assertFalse(self.batching._static_auto_decline(kernel))
+
     def test_resident_f1_submits_live_arguments_and_preserves_the_auto_report(self):
         kernels = self.fn.device_caches[0][0]
         submitted = []

@@ -448,7 +448,7 @@ def _can_reuse_auto_handle(kernel):
 
 def _static_auto_decline(kernel):
     """Only complete, deterministic VV refusals can skip launch preparation."""
-    from .block_batching_worker import _cacheable_decline
+    from .block_batching_worker import _CAPABILITIES, _cacheable_decline
 
     selection = kernel.block_auto_selection
     plan = selection.get("candidate_plan", {})
@@ -460,11 +460,19 @@ def _static_auto_decline(kernel):
         return False
     planned = {(p["axis"], p["factor"]) for p in candidates}
     rejected = {(p["axis"], p["factor"]) for p in declines}
-    return planned == rejected and all(
-        _cacheable_decline({k: v
-                            for k, v in p.items()
-                            if k not in ("axis", "factor")})
-        for p in declines)
+    if planned != rejected:
+        return False
+    for decline in declines:
+        payload = {k: v for k, v in decline.items() if k not in ("axis", "factor")}
+        if _cacheable_decline(payload):
+            continue
+        # A rejected operation in the source IR belongs to this resident
+        # specialization. This proof is only used while its native slot exists.
+        analysis = payload.get("analysis")
+        if not (payload.get("stage") == "ttir" and payload.get("reason") in _CAPABILITIES
+                and isinstance(analysis, dict) and analysis.get("stage") == "source" and analysis.get("operation")):
+            return False
+    return True
 
 
 def initialize_auto_kernel(cache, kernel):

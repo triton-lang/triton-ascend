@@ -10,8 +10,18 @@
 #include <utility>
 namespace mlir::triton::cfg {
 // Candidate-only normalization; discard the clone on rejection.
-LogicalResult normalizeBatchMemory(ModuleOp module, Operation *&failedOp,
-                                   std::string &reason);
+LogicalResult
+normalizeBatchMemory(ModuleOp module, Block *vvEntry,
+                     SmallVectorImpl<std::pair<Operation *, unsigned>> &packed,
+                     Operation *&failedOp, std::string &reason);
+class BatchRewriteWorkspace;
+std::optional<std::string>
+describeBatchStoreDma(const BatchRewriteWorkspace &workspace,
+                      ArrayRef<std::pair<Operation *, unsigned>> packedStores,
+                      int axis);
+// Check the actual UB allocation and final GM descriptor for the packed stores.
+std::string inspectBatchStoreDma(llvm::StringRef path, llvm::StringRef records,
+                                 int64_t factor);
 bool isBatchBoolToByteCast(Operation *op);
 bool isBatchNormalizedBoolLoad(Operation *op);
 // Read-only observation of the lowered candidate. Does not alter its masks,

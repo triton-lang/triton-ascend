@@ -18,7 +18,7 @@ def _cacheable_candidate(row):
     """Whether this candidate reaches the same outcome on the same inputs."""
     from .block_batching_worker import _CACHEABLE_DECLINES, _DETERMINISTIC_MODEL_LIMITS
     status = row.get("status")
-    if status in ("TTIR_COST_ESTIMATED", "AUTO_POLICY_EXCLUDED"):
+    if status == "TTIR_COST_ESTIMATED":
         return True
     # _NotApplicable carries a modeled decline reason, never a frontend crash.
     if status == "COMPILE_REJECTED":
@@ -117,17 +117,18 @@ def candidate_plan(contract, *, probe, axis=-1):
     return _native("plan", contract, axis=axis, reports=reports)
 
 
-def _has_grouped_scalar_stores(report):
+def _separate_store_fields(report):
     if report.get("vv_lowering") != "vector_lanes_v1" or report["operations"].get("tt.store", 0) < 2:
-        return False
-    # jointScalarStoreEffects gives adjacent scalar fields one non-scalar write
-    # domain. If the layout kept the stores separate, each lane writes a different record.
+        return 0
+    # A joint effect has one leader. Its extent counts the individual fields
+    # that still issue independent strided stores across program lanes.
     effects = report["guard"]["accesses"]
+    fields = 0
     for layout in report["layout"]["accesses"]:
         effect = effects[layout["access_id"]]
         if effect["write"] and effect["shape"] and not layout["original_shape"] and not layout["rewritten"]:
-            return True
-    return False
+            fields += effect["shape"][0]
+    return fields
 
 
 def _select_ttir(backend, frozen, options, env_vars, contract, scalar_arguments, output):
@@ -193,15 +194,18 @@ def _select_ttir(backend, frozen, options, env_vars, contract, scalar_arguments,
             continue
         module, metadata, _ = frontends[requested_axis, factor]
         selected_axis = report.get("selected_axis", -1)
-        if _has_grouped_scalar_stores(report):
-            rows.append(
-                dict(factor=factor, axis=selected_axis, requested_axis=requested_axis, status="AUTO_POLICY_EXCLUDED",
-                     reason="VV_GROUPED_SCALAR_STORES"))
-            continue
         merge_kind = spec.get("merge_kind", "unmerged" if factor == 1 else "vv")
         config = dict(contract=contract, scalar_arguments=scalar_arguments, factor=factor, axis=selected_axis, cv=cv,
                       arch=arch, cores=cores, merge_kind=merge_kind,
-                      preserve_grid=report.get("vv_lowering") == "sequential_iterations_v1")
+                      preserve_grid=report.get("vv_lowering") == "sequential_iterations_v1",
+                      separate_store_fields=_separate_store_fields(report))
+        if records := report.get("packed_stores"):
+            config["packed_stores"] = records
+            # F1 executes one scalar store per field per original program.
+            rows[0]["field_stores"] = [
+                dict(root=r["root"], fields=r["fields"], payload_bytes=4 * r["fields"], contiguous_bytes=4,
+                     gm_segments=r["fields"]) for r in records
+            ]
         row = json.loads(ascend.score_block_ttir(module, json.dumps(config, allow_nan=False)))
         row.update(cv=cv, merge_kind=merge_kind, requested_axis=requested_axis)
         rows.append(row)

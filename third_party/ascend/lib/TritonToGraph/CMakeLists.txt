@@ -21,6 +21,7 @@ add_triton_library(TritonToGraph
   BlockBatching/BatchLayoutAnalysis.cpp
   BlockBatching/BatchMemoryView.cpp
   BlockBatching/MemoryModels.cpp
+  BlockBatching/StoreDma.cpp
   BlockBatching/MemoryPolicyNormalization.cpp
   BlockBatching/ReductionModels.cpp
   BlockBatching/ControlFlowModels.cpp
@@ -68,12 +69,16 @@ add_triton_library(TritonToGraph
 
   LINK_LIBS PUBLIC
   BiShengIRHACCUtils
+  BiShengIRHIVMDialect
   MLIRAnalysis
   MLIRArithDialect
   MLIRBufferizationDialect
   MLIRControlFlowDialect
   MLIRDialectUtils
   MLIRIR
+  MLIRLLVMDialect
+  MLIRParser
+  MLIRVectorDialect
   MLIRFuncDialect
   MLIRLinalgDialect
   MLIRMemRefDialect

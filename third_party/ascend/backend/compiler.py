@@ -49,6 +49,7 @@ from triton.backends.ascend.utils import (
     _check_bishengir_api_change,
     _check_bishengir_able_save_ir,
     _check_bishengir_is_regbased,
+    _probe_bishengir_compile_help,
     _enable_print_ub_bits,
     _enable_dump_memory_info,
     _enable_msdebug,
@@ -461,6 +462,11 @@ def make_ttir(mod, metadata, opt):
                 for key in ("selected_axis", "operations", "computation", "operation", "context", "location")
             }
             return BatchDecline(report["reason"], "ttir", analysis={"stage": "source", **analysis})
+        if packed := report.pop("packed_stores_json", None):
+            if (report["vv_lowering"] != "vector_lanes_v1" or not opt.compile_on_910_95
+                    or not _is_a5_target_arch(opt.target_arch)):
+                return BatchDecline("VV_RECORD_DMA_NOT_PROVEN", "ttir")
+            report["packed_stores"] = json.loads(packed)
         report["layout"] = json.loads(report.pop("layout_json"))
         report["layout"]["requested_policy"] = opt.block_batching_layout
         report["layout"]["selected_policy"] = layout_policy
@@ -1204,8 +1210,11 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
         if plan_memory_strategy is not None:
             _compile_option_list += [f"--plan-memory-strategy={plan_memory_strategy}"]
 
-        if opt.debug:
-            save_temps = _get_save_temps_dir(metadata["hash"])
+        packed = metadata.get("block_batching", {}).get("packed_stores")
+        if packed and "--save-temps" not in _probe_bishengir_compile_help():
+            return BatchDecline("VV_RECORD_DMA_NOT_PROVEN", "npubin")
+        if opt.debug or packed:
+            save_temps = _get_save_temps_dir(metadata["hash"]) if opt.debug else tmpdir
             _compile_option_list += [f"--save-temps={save_temps}"]
 
         masked_options = _masked_batch_compile_options(metadata)
@@ -1224,6 +1233,14 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
         ret = _run_vendor_npubin(cmd_list, env, opt, metadata, tmpdir, bin_path, cv_resources=True)
         if isinstance(ret, BatchDecline):
             return ret
+
+        if packed:
+            optimized = list(Path(save_temps).rglob("*.hivm.opt.mlir"))
+            proof = (ascend.inspect_block_store_dma(str(optimized[0]), json.dumps(packed), opt.block_batching_factor)
+                     if len(optimized) == 1 else None)
+            if not proof:
+                return BatchDecline("VV_RECORD_DMA_NOT_PROVEN", "npubin")
+            metadata["block_batching"]["packed_stores"] = json.loads(proof)
 
         if proton_metadata_path is not None:
             metadata["proton_metadata"] = json.loads(proton_metadata_path.read_text(encoding="utf-8"))

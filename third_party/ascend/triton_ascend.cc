@@ -171,6 +171,8 @@ void init_triton_ascend_passes_ttir(py::module &&m) {
         report["lane_width"] = result->laneWidth;
         report["guard_json"] = result->guardJSON;
         report["layout_json"] = result->layoutJSON;
+        if (!result->packedStoreJSON.empty())
+          report["packed_stores_json"] = result->packedStoreJSON;
         report["computation_json"] = result->computationJSON;
         report["operations"] = result->operations;
         report["cv_mode"] = result->cvMode;
@@ -688,6 +690,12 @@ void init_triton_ascend(py::module &&m) {
       py::call_guard<py::gil_scoped_release>());
   // load dialects
 
+  m.def(
+      "inspect_block_store_dma",
+      [](const std::string &path, const std::string &records, int64_t factor) {
+        return mlir::triton::cfg::inspectBatchStoreDma(path, records, factor);
+      },
+      py::call_guard<py::gil_scoped_release>());
   m.def("serialize_block_input", [](mlir::ModuleOp module) {
     std::string data;
     llvm::raw_string_ostream stream(data);

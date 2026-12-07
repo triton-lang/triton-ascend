@@ -45,6 +45,7 @@ struct BatchAnalysisReport {
 
 struct BatchRewriteReport : BatchAnalysisReport {
   std::string guardJSON;
+  std::string packedStoreJSON;
   std::string cvMode = "disabled";
   std::string cvLowering = "disabled";
   std::string vvLowering = "disabled";

@@ -177,18 +177,31 @@ def _prepare_launch(fn, args, kwargs, grid, warmup, device, backend, binding=Non
         return baseline()
     # Treat grids within one vector-core wave as already tuned, for VV and CV.
     # Decide before inspecting layouts or compiling anything to discover mode.
-    if math.prod(extents) <= _available_vector_cores(fn, device):
+    cores = _available_vector_cores(fn, device)
+    if math.prod(extents) <= cores:
         return baseline()
     from triton.runtime.jit import compute_cache_key
     kernels, key_cache = fn.device_caches[device][:2]
     baseline_key = compute_cache_key(key_cache, specialization, _baseline_options(raw_options))
-    kernel = kernels.get(baseline_key + ":block_auto")
+    auto_key = baseline_key + ":block_auto"
+    kernel = kernels.get(auto_key)
     # A plain eager specialization also serves later grids. Do not trigger
     # optional auto compilation merely because a warmed grid grows; existing
     # automatic bundles retain their selection and grid-dependent CV policy.
     if kernels.get(baseline_key) is not None and kernel is None:
         return baseline()
+    floor_override = os.getenv("TA_BLOCK_BATCHING_CORE_FLOOR")
     if binding is not None:
+        # When F4 would leave cores idle, F2 may still cover a full wave.
+        # Look up that occupancy range in its own native cache slot.
+        contract = vars(kernel).get("_contract") if type(kernel) is BatchKernel else None
+        if contract is not None and kernel._vv_mode and contract.factor == 4 and not contract.preserve_grid:
+            axis = contract.axis
+            floor = cores if floor_override is None else int(floor_override)
+            if _batched_blocks(extents, axis, 4) < floor <= _batched_blocks(extents, axis, 2):
+                auto_key += ":f2_occupancy"
+                kernel = kernels.get(auto_key)
+        binding["auto_key"] = auto_key
         binding["baseline_key"] = baseline_key
         if not warmup and getattr(kernel, "_block_auto_static_decline", False):
             # A TTIR refusal needs no new tensor-layout or JSON contract.
@@ -213,8 +226,8 @@ def _prepare_launch(fn, args, kwargs, grid, warmup, device, backend, binding=Non
             family = key
         else:
             _generalize_data_arguments(arguments, known)
-    contract = dict(grid=extents, arguments=arguments, argument_order=list(arguments),
-                    core_floor=os.getenv("TA_BLOCK_BATCHING_CORE_FLOOR"), device_limit=os.getenv("NPU_DEVICE_LIMIT"))
+    contract = dict(grid=extents, arguments=arguments, argument_order=list(arguments), core_floor=floor_override,
+                    device_limit=os.getenv("NPU_DEVICE_LIMIT"))
     # Inject the public default before JIT cache selection and the bundle hook.
     # Concrete compilation stages still receive numeric factors only.
     # Raw option order participates in the in-memory JIT key. Canonicalize our
@@ -393,7 +406,7 @@ class _BatchLaunchHandler:
                 baseline_key = binding["baseline_key"]
                 # Ordinary kernels and automatic bundles must never shadow each
                 # other when the same specialization crosses the core boundary.
-                memory_key = baseline_key + ":block_auto"
+                memory_key = binding["auto_key"]
                 grid_key = ("block_auto_cache_grid", memory_key)
                 selected_grid = cache.get(grid_key)
                 if selected_grid is not None and selected_grid != kwargs["block_batching_grid"]:

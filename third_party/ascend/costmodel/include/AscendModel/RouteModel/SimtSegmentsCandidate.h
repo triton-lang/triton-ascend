@@ -6,6 +6,7 @@
 #include "AscendModel/RouteModel/SimdSimtCostModel.h"
 #include "AscendModel/RouteModel/SimtSegmentsF1Store.h"
 #include "AscendModel/RouteModel/SimtSegmentsF2Store.h"
+#include "AscendModel/RouteModel/SimtSegmentsF4.h"
 #include "llvm/ADT/STLExtras.h"
 #include <algorithm>
 #include <cmath>
@@ -44,12 +45,13 @@ inline std::optional<int64_t> prefixBound(Value mask, int64_t size,
   return active;
 }
 
-inline std::optional<Geometry> match(Operation *op,
-                                     bool fullGroupStore = false) {
+inline std::optional<Geometry> match(Operation *op, bool fullGroupStore = false,
+                                     bool fullGroupF4 = false) {
+  const bool generalizedPayload = fullGroupStore || fullGroupF4;
   Value value, address, mask;
   auto load = dyn_cast<triton::LoadOp>(op);
   if (load) {
-    if (fullGroupStore || load.getIsVolatile() ||
+    if ((fullGroupStore && !fullGroupF4) || load.getIsVolatile() ||
         load.getCache() != triton::CacheModifier::NONE ||
         load.getEvict() != triton::EvictionPolicy::NORMAL ||
         !load.getBoundaryCheck().empty() || !load.getResult().hasOneUse())
@@ -80,7 +82,7 @@ inline std::optional<Geometry> match(Operation *op,
     return std::nullopt;
   Type element = type.getElementType();
   int64_t bytes = 4;
-  if (!fullGroupStore) {
+  if (!generalizedPayload) {
     if (!element.isF32())
       return std::nullopt;
   } else if (element.isSignlessInteger(8)) {
@@ -95,12 +97,16 @@ inline std::optional<Geometry> match(Operation *op,
   auto leaf = dyn_cast<triton::PointerType>(ptrType.getElementType());
   if (!leaf || leaf.getAddressSpace() != 1)
     return std::nullopt;
-  if (fullGroupStore && (leaf.getPointeeType() != element ||
-                         ptrType.getShape() != type.getShape()))
+  if (generalizedPayload && (leaf.getPointeeType() != element ||
+                             ptrType.getShape() != type.getShape()))
     return std::nullopt;
   const int64_t r = type.getDimSize(0), c = type.getDimSize(1);
-  if (r < 2 || c < 2 || r > 4096 || c > 4096 || r * c > 8192)
+  if (fullGroupF4) {
+    if (r <= 0 || c <= 0 || r * c < 32 || r * c * bytes > 16384)
+      return std::nullopt;
+  } else if (r < 2 || c < 2 || r > 4096 || c > 4096 || r * c > 8192) {
     return std::nullopt;
+  }
   Operation *add = def(address);
   if (!named(add, "tt.addptr") || add->getNumOperands() != 2)
     return std::nullopt;
@@ -127,7 +133,10 @@ inline std::optional<Geometry> match(Operation *op,
   const auto pitch = uniformInteger(mul->getOperand(1));
   if (!pitch)
     return std::nullopt;
-  if (fullGroupStore) {
+  if (fullGroupF4) {
+    if (*pitch < c)
+      return std::nullopt;
+  } else if (fullGroupStore) {
     if (*pitch < c || (*pitch != 256 && *pitch != 1024 && *pitch != 32768))
       return std::nullopt;
   } else if (*pitch != 32768) {
@@ -139,11 +148,17 @@ inline std::optional<Geometry> match(Operation *op,
   if (!named(expanded, "tt.expand_dims") || expanded->getNumOperands() != 1 ||
       !axis(expanded, 1))
     return std::nullopt;
-  auto indexType =
-      dyn_cast<RankedTensorType>(expanded->getOperand(0).getType());
-  if (!expanded->getOperand(0).getDefiningOp<triton::LoadOp>() || !indexType ||
+  Value indexLeaf = expanded->getOperand(0);
+  if (fullGroupF4) {
+    if (Operation *trunc = def(indexLeaf);
+        named(trunc, "arith.trunci") && trunc->getNumOperands() == 1)
+      indexLeaf = trunc->getOperand(0);
+  }
+  auto indexType = dyn_cast<RankedTensorType>(indexLeaf.getType());
+  if (!indexLeaf.getDefiningOp<triton::LoadOp>() || !indexType ||
       indexType.getRank() != 1 || indexType.getDimSize(0) != r ||
-      !indexType.getElementType().isSignlessInteger(32))
+      (!indexType.getElementType().isSignlessInteger(32) &&
+       !(fullGroupF4 && indexType.getElementType().isSignlessInteger(64))))
     return std::nullopt;
 
   const auto makeGeometry = [&](int64_t h, int64_t k) {
@@ -153,7 +168,7 @@ inline std::optional<Geometry> match(Operation *op,
   };
   if (!mask)
     return makeGeometry(r, c);
-  if (fullGroupStore) {
+  if (generalizedPayload) {
     if (auto h = prefixBound(mask, r, 1))
       return makeGeometry(*h, c);
     if (auto k = prefixBound(mask, c, 0))
@@ -164,7 +179,7 @@ inline std::optional<Geometry> match(Operation *op,
     return std::nullopt;
   auto h = prefixBound(both->getOperand(0), r, 1);
   auto k = prefixBound(both->getOperand(1), c, 0);
-  if (fullGroupStore && (!h || !k)) {
+  if (generalizedPayload && (!h || !k)) {
     h = prefixBound(both->getOperand(1), r, 1);
     k = prefixBound(both->getOperand(0), c, 0);
   }
@@ -181,8 +196,7 @@ inline double fittedStageCycles(const Geometry &g, int64_t factor) {
     return 43.46427574221577 + 108.32142184621522 * bytes512;
   if (factor == 2)
     return 57.999949370111736 + 99.49999595327037 * bytes512;
-  return g.isLoad ? 88.11789032604013 + 27.76425930538348 * bytes512
-                  : 66.41425591494355 + 4.921431121017251 * bytes512;
+  return std::numeric_limits<double>::quiet_NaN();
 }
 
 inline bool usesCalibratedSegments(const StageRoutePlan &plan) {
@@ -224,6 +238,25 @@ inline bool fullF2StoreSchedule(const StageRoutePlan &plan,
          !plan.diagnostic<bool>("native_indirect_chain_applied");
 }
 
+// Full-group F4 calibration covers four concurrent logical programs per
+// physical AIV block across B in {1, 2, 4, 8} (P = 4 * B, no tail group).
+inline bool fullF4Schedule(const StageRoutePlan &plan,
+                           const SimdSimtCostModelOptions &options) {
+  const int64_t blocks = plan.runtimePhysicalProgramCount;
+  if (blocks != 1 && blocks != 2 && blocks != 4 && blocks != 8)
+    return false;
+  const int64_t programs = 4 * blocks;
+  return plan.legal && options.compileOn91095 &&
+         options.wholeKernelSuperblockMaterializable &&
+         options.logicalProgramCountHint == programs &&
+         options.sourceLogicalProgramCountHint == programs &&
+         plan.runtimeSchedulingSlotCount == blocks &&
+         plan.runtimeLogicalProgramsPerSchedulingSlot == 4 &&
+         plan.runtimeFullGroupCount == 1 && plan.runtimeTailProgramCount == 0 &&
+         plan.runtimeLoopIterationCount == 1 &&
+         !plan.diagnostic<bool>("native_indirect_chain_applied");
+}
+
 inline bool apply(const StagePartition &partition, const StageCostTable &table,
                   const HardwareProfile &hardware,
                   const SimdSimtCostModelOptions &options, double mhz,
@@ -244,6 +277,11 @@ inline bool apply(const StagePartition &partition, const StageCostTable &table,
                                  fullF2 != routes.allSimtFactorPlans.end() &&
                                  fullF2StoreSchedule(fullF2->second, options);
 
+  const auto fullF4 = routes.allSimtFactorPlans.find(4);
+  const bool canQuoteFullF4 = supportsF4Warps(warps) && !hasV1Schedule &&
+                              fullF4 != routes.allSimtFactorPlans.end() &&
+                              fullF4Schedule(fullF4->second, options);
+
   const auto f1 = routes.allSimtFactorPlans.find(1);
   const bool canQuoteF1 = f1 != routes.allSimtFactorPlans.end() &&
                           priceCompatibleSchedule(f1->second, 1, options);
@@ -251,6 +289,7 @@ inline bool apply(const StagePartition &partition, const StageCostTable &table,
   std::vector<std::pair<size_t, Geometry>> targets;
   std::vector<std::pair<size_t, Geometry>> f1Targets;
   std::vector<std::pair<size_t, Geometry>> fullStoreTargets;
+  std::vector<std::pair<size_t, Geometry>> fullF4Targets;
   for (size_t i = 0; i < partition.stages.size(); ++i) {
     const auto &s = partition.stages[i];
     if (table.stages[i].model != "partial_continuous_tile_memory" ||
@@ -273,8 +312,14 @@ inline bool apply(const StagePartition &partition, const StageCostTable &table,
           f1Targets.emplace_back(i, *geometry);
       }
     }
+    if (canQuoteFullF4) {
+      if (auto geometry = match(s.operations.front(), /*fullGroupStore=*/false,
+                                /*fullGroupF4=*/true))
+        fullF4Targets.emplace_back(i, *geometry);
+    }
   }
-  if (targets.empty() && f1Targets.empty() && fullStoreTargets.empty())
+  if (targets.empty() && f1Targets.empty() && fullStoreTargets.empty() &&
+      fullF4Targets.empty())
     return false;
 
   bool changed = false;
@@ -282,12 +327,15 @@ inline bool apply(const StagePartition &partition, const StageCostTable &table,
     const int64_t factor = entry.first;
     auto &baseline = entry.second;
     const bool fullGroupStore = factor == 2 && canQuoteFullStore;
-    const auto &selectedTargets =
-        factor == 1 ? f1Targets : (fullGroupStore ? fullStoreTargets : targets);
+    const bool fullGroupF4 = factor == 4 && canQuoteFullF4;
+    const auto &selectedTargets = factor == 1      ? f1Targets
+                                  : fullGroupStore ? fullStoreTargets
+                                  : fullGroupF4    ? fullF4Targets
+                                                   : targets;
     if (selectedTargets.empty())
       continue;
-    if (!fullGroupStore &&
-        ((factor != 1 && factor != 2 && factor != 4) ||
+    if (!fullGroupStore && !fullGroupF4 &&
+        ((factor != 1 && factor != 2) ||
          !priceCompatibleSchedule(baseline, factor, options)))
       continue;
     StageCostTable priced = table;
@@ -310,6 +358,13 @@ inline bool apply(const StagePartition &partition, const StageCostTable &table,
         if (run.logicalProgramsPerSchedulingSlot != 2 ||
             run.schedulingSlotCount != 1 || run.fullGroupCount != 1 ||
             run.tailProgramCount != 0 || run.tailMode != "factorF_only" ||
+            s.features.insideAutoBlockifyV1Loop)
+          continue;
+      } else if (fullGroupF4) {
+        if (run.logicalProgramsPerSchedulingSlot != 4 ||
+            run.schedulingSlotCount != baseline.runtimePhysicalProgramCount ||
+            run.fullGroupCount != 1 || run.tailProgramCount != 0 ||
+            run.tailMode != "factorF_only" ||
             s.features.insideAutoBlockifyV1Loop)
           continue;
       } else if (run.logicalProgramsPerSchedulingSlot != 1 ||
@@ -336,6 +391,15 @@ inline bool apply(const StagePartition &partition, const StageCostTable &table,
             warps);
       } else if (fullGroupStore) {
         price = fittedF2StoreSystemCycles(shape, warps);
+      } else if (fullGroupF4) {
+        const F4SegmentsShape f4Shape{shape.rows,        shape.columns,
+                                      shape.activeRows,  shape.activeColumns,
+                                      geometry.rowPitch, shape.elementBytes};
+        price = geometry.isLoad
+                    ? fittedF4LoadSystemCycles(f4Shape, warps)
+                    : fittedF4StoreSystemCycles(
+                          f4Shape, warps, baseline.runtimePhysicalProgramCount,
+                          /*disableConf2kMultiBlock=*/true);
       } else {
         price = fittedStageCycles(geometry, factor);
       }
@@ -345,14 +409,18 @@ inline bool apply(const StagePartition &partition, const StageCostTable &table,
       it->resources = StageResourceCycles{};
       if (geometry.isLoad) {
         it->resources.load = price;
-        it->indirectLoadPricing = "calibrated_simt_segments";
+        it->indirectLoadPricing = fullGroupF4
+                                      ? "calibrated_simt_segments_f4_full_load"
+                                      : "calibrated_simt_segments";
       } else {
         it->resources.store = price;
         it->indirectStorePricing =
             dev7Store
                 ? "calibrated_simt_segments_f1_dev7_store"
-                : (fullGroupStore ? "calibrated_simt_segments_f2_full_store"
-                                  : "calibrated_simt_segments");
+                : (fullGroupStore
+                       ? "calibrated_simt_segments_f2_full_store"
+                       : (fullGroupF4 ? "calibrated_simt_segments_f4_full_store"
+                                      : "calibrated_simt_segments"));
       }
       quotes.emplace(index, price);
     }
@@ -368,8 +436,10 @@ inline bool apply(const StagePartition &partition, const StageCostTable &table,
       continue;
     auto &plan = result->second;
     const bool schedulePreserved =
-        fullGroupStore ? fullF2StoreSchedule(plan, options)
-                       : priceCompatibleSchedule(plan, factor, options);
+        fullGroupStore
+            ? fullF2StoreSchedule(plan, options)
+            : (fullGroupF4 ? fullF4Schedule(plan, options)
+                           : priceCompatibleSchedule(plan, factor, options));
     if (!schedulePreserved ||
         plan.logicalStageCycles.size() != baseline.logicalStageCycles.size() ||
         plan.scopeHandoffCycles != baseline.scopeHandoffCycles)
@@ -388,6 +458,8 @@ inline bool apply(const StagePartition &partition, const StageCostTable &table,
     if (fullGroupStore)
       plan.diagnostic<bool>("calibrated_simt_segments_f2_full_store_applied") =
           true;
+    if (fullGroupF4)
+      plan.diagnostic<bool>("calibrated_simt_segments_f4_full_applied") = true;
     plan.diagnostic<int64_t>("calibrated_simt_segments_owner_count") =
         static_cast<int64_t>(quotes.size());
     baseline = std::move(plan);

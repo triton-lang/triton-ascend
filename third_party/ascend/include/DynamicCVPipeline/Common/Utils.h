@@ -57,6 +57,10 @@ inline constexpr llvm::StringLiteral kLoadStoreBufCount =
     "ssbuffer.load_store_buf_count";
 inline constexpr llvm::StringLiteral kAnalyzeFlagId =
     "ssbuffer.analyze_flag_id";
+// The producer credit overrides of the cross-core edges. See
+// Common/ProducerCredit.h.
+inline constexpr llvm::StringLiteral kProducerCredit =
+    "ssbuffer.producer_credit";
 static constexpr llvm::StringLiteral kLoopDepthAttr = "ssbuffer.loop_depth";
 inline constexpr llvm::StringLiteral kLoopRegionAttr = "ssbuffer.loop_region";
 // Private read marker follows the proved value when scheduling clones the op.

@@ -1473,6 +1473,26 @@ CONSTRAINTS = {
             """,
         "example":
         "triton.language.max",
+        "replace_docstring": [
+            "Returns the maximum of all elements in the `input` tensor along the provided `axis`",
+            "",
+            ":param input: the input values",
+            ":type input: Tensor",
+            ":param axis: the dimension along which the reduction should be done. If None, reduce all dimensions",
+            ":type axis: int",
+            ":param keep_dims: if true, keep the reduced dimensions with length 1",
+            ":type keep_dims: bool",
+            ":param return_indices: if true, return index corresponding to the maximum value",
+            ":type return_indices: bool",
+            ":param return_indices_tie_break_left: if true, in case of a tie (i.e., multiple elements have the same maximum value), return the left-most index for values that aren't NaN",
+            ":type return_indices_tie_break_left: bool",
+            ":param propagate_nan: whether to propagate NaN values;defaults to tl.PropagateNan.NONE;",
+            "    With `propagate_nan=PropagateNan.NONE`, if every element along the reduction axis is NaN, the result may return the reduction's neutral element (`-inf`) instead of NaN.",
+            "    It is more recommended use `propagate_nan=PropagateNan.ALL` to guarantee NaN propagation.",
+            ":type propagate_nan: tl.PropagateNan",
+            "",
+            "This function can also be called as a member function on :py:class:`tensor`, as `x.max(...)` instead of `max(x, ...)`.",
+        ],
     },
     "triton.language.max_constancy": {
         "constraints": [

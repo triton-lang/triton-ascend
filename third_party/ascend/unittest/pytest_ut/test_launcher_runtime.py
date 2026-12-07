@@ -349,6 +349,55 @@ def test_python_argument_and_hook_errors():
     assert torch.equal(y.cpu(), torch.full((16, ), -1.0))
 
 
+def test_warm_launch_uses_current_hooks_and_metadata(monkeypatch):
+    from triton import knobs
+
+    enter, leave = knobs.HookChain(), knobs.HookChain(reversed=True)
+    monkeypatch.setattr(knobs.runtime, "launch_enter_hook", enter)
+    monkeypatch.setattr(knobs.runtime, "launch_exit_hook", leave)
+    x = torch.arange(16, dtype=torch.float32, device="npu")
+    y = torch.empty_like(x)
+
+    def launch():
+        return _copy_add[(1, )](x, y, 16, 2, BLOCK=16, block_batching_factor=1)
+
+    kernel = launch()
+    submit = kernel.run.launch
+    observed = []
+
+    def record(*args):
+        observed.append(args[6:9])
+        return submit(*args)
+
+    monkeypatch.setattr(kernel.run, "launch", record)
+    launch()
+    assert observed[-1] == (None, None, None)
+
+    events = []
+
+    def on_exit(metadata):
+        events.append(("exit", metadata.get()["function"]))
+
+    leave.add(on_exit)
+    launch()
+    assert events == [("exit", kernel.function)]
+    leave.remove(on_exit)
+
+    def on_enter(metadata):
+        events.append(("enter", metadata.get()["function"]))
+        leave.add(on_exit)
+
+    enter.add(on_enter)
+    launch()
+    assert events[-2:] == [("enter", kernel.function), ("exit", kernel.function)]
+    enter.remove(on_enter)
+    leave.remove(on_exit)
+    monkeypatch.setattr(kernel, "launch_metadata", lambda *args: {"observed": True})
+    launch()
+    assert observed[-1] == ({"observed": True}, enter, leave)
+    assert torch.equal(y.cpu(), x.cpu() + 2)
+
+
 def test_multiple_signatures_share_runtime():
     x = torch.arange(16, dtype=torch.float32, device="npu")
     y = torch.empty_like(x)

@@ -338,16 +338,14 @@ class _InternalNPUOptionInt(int):
     """Marks an integer option value produced by the Ascend backend itself."""
 
 
-def _is_internal_npu_option_value(value) -> bool:
-    return isinstance(value, _InternalNPUOptionInt)
-
-
-def _get_deprecated_npu_options(options) -> set[str]:
-    return {
-        name
-        for name in options.keys() & _DEPRECATED_NPU_OPTIONS
-        if not _is_internal_npu_option_value(options[name])
-    }
+@functools.lru_cache(maxsize=128)
+def _deprecated_npu_option_plan(keys):
+    names = _DEPRECATED_NPU_OPTIONS.intersection(keys)
+    aliases = tuple((name, _DEPRECATED_NPU_OPTION_ALIASES.get(name)) for name in sorted(names))
+    routes = tuple((name, _DEPRECATED_NPU_OPTION_ROUTES[name])
+                   for name in _DEPRECATED_NPU_OPTION_ROUTE_PRECEDENCE
+                   if name in names)
+    return aliases, routes
 
 
 def _warn_deprecated_npu_option(name: str) -> None:
@@ -379,15 +377,17 @@ def _warn_deprecated_npu_option(name: str) -> None:
 def _remove_deprecated_npu_options(options, *, in_place=False):
     """Normalize reserved legacy NPU options, copying by default."""
     normalized = options if in_place else dict(options)
-    deprecated = _get_deprecated_npu_options(normalized)
+    if _DEPRECATED_NPU_OPTIONS.isdisjoint(normalized):
+        return normalized
+    aliases, routes = _deprecated_npu_option_plan(tuple(normalized))
     active_routes = [
-        _DEPRECATED_NPU_OPTION_ROUTES[name]
-        for name in _DEPRECATED_NPU_OPTION_ROUTE_PRECEDENCE
-        if name in deprecated and normalized[name]
-    ]
-    for name in sorted(deprecated):
-        _warn_deprecated_npu_option(name)
-        alias = _DEPRECATED_NPU_OPTION_ALIASES.get(name)
+        route for name, route in routes if not isinstance(normalized[name], _InternalNPUOptionInt) and normalized[name]
+    ] if routes else ()
+    for name, alias in aliases:
+        if isinstance(normalized[name], _InternalNPUOptionInt):
+            continue
+        if name not in _WARNED_DEPRECATED_NPU_OPTIONS:
+            _warn_deprecated_npu_option(name)
         if alias is not None:
             normalized.setdefault(alias, normalized[name])
         normalized.pop(name)
@@ -397,8 +397,9 @@ def _remove_deprecated_npu_options(options, *, in_place=False):
 
 
 def _warn_deprecated_ascend_env_var(name: str) -> None:
-    if (name not in _DEPRECATED_ASCEND_ENV_VARS or name not in os.environ
-            or name in _WARNED_DEPRECATED_ASCEND_ENV_VARS):
+    # The default sentinel distinguishes an unset variable from an empty or false value.
+    if (name not in _DEPRECATED_ASCEND_ENV_VARS or name in _WARNED_DEPRECATED_ASCEND_ENV_VARS
+            or knobs.getenv_bool(name, None) is None):
         return
     _WARNED_DEPRECATED_ASCEND_ENV_VARS.add(name)
     detail = _DEPRECATED_ASCEND_ENV_VAR_DETAILS.get(name)

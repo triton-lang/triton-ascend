@@ -243,6 +243,8 @@ class NPULauncher(object):
             native = runtime.create_launcher(self.launch_spec.as_dict(), self._argument_types)
         self.profile_scratch_size = int(getattr(metadata, "profile_scratch_size", 0) or 0)
         self.profile_scratch_align = int(getattr(metadata, "profile_scratch_align", 128) or 128)
+        self.supports_empty_launch_hooks = not (self.compile_only or self.profile_scratch_size
+                                                or self._proton_collection is not None)
         self.launch = wrap_handle_tensordesc(native, self.signature, bool(self.profile_scratch_size))
         self._so_launcher_path = None
 
@@ -347,20 +349,16 @@ class NPUDriver(DriverBase):
         import torch
         return torch.npu.set_device(device)
 
-    def get_current_stream(self, device: Optional[int] = None) -> int:
-        """
-        Get stream for current device
-        """
-        import torch
+    @functools.cached_property
+    def _get_current_raw_stream(self):
         import torch_npu
+        getter = getattr(torch_npu._C, "_npu_getCurrentRawStreamNoWait", None)
+        return getter if getter is not None else torch_npu._C._npu_getCurrentRawStream
+
+    def get_current_stream(self, device: Optional[int] = None) -> int:
         if device is None:
-            device = torch.npu.current_device()
-        if hasattr(torch_npu._C, "_npu_getCurrentRawStreamNoWait"):
-            from torch_npu._C import _npu_getCurrentRawStreamNoWait
-            return _npu_getCurrentRawStreamNoWait(device)
-        else:
-            from torch_npu._C import _npu_getCurrentRawStream
-            return _npu_getCurrentRawStream(device)
+            device = self.get_current_device()
+        return self._get_current_raw_stream(device)
 
     def get_benchmarker(self):
         from triton.testing import do_bench

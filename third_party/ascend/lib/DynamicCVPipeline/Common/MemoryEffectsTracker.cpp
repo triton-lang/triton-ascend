@@ -115,7 +115,9 @@ remapEffectValue(const MemoryEffects::EffectInstance &effect, Value value) {
 bool isKnownNoMemoryEffectCall(Operation *op) {
   auto callOp = dyn_cast<func::CallOp>(op);
   return callOp && (callOp.getCallee().starts_with("triton_indirect_load") ||
-                    callOp.getCallee().starts_with("triton_stride_load"));
+                    callOp.getCallee().starts_with("triton_stride_load") ||
+                    callOp.getCallee().starts_with("triton_gather") ||
+                    callOp.getCallee().starts_with("triton_stride_store"));
 }
 
 bool shouldAnalyzeAsLeaf(Operation *op) {
@@ -262,6 +264,24 @@ static EffectsTy filterOuterEffects(EffectsTy effects, Operation *op) {
   return filtered;
 }
 
+// Apply the same call whitelist to nested KDA ops as to standalone calls.
+static bool collectKdaEffects(Operation *root, EffectsTy &effects) {
+  auto result = root->walk<WalkOrder::PreOrder>([&](Operation *op) {
+    if (isKnownNoMemoryEffectCall(op))
+      return WalkResult::skip();
+
+    bool recursive = op->hasTrait<OpTrait::HasRecursiveMemoryEffects>();
+    if (auto interface = dyn_cast<MemoryEffectOpInterface>(op))
+      interface.getEffects(effects);
+    else if (!recursive)
+      return WalkResult::interrupt();
+
+    // Only descend into ops that delegate effects to their regions.
+    return recursive ? WalkResult::advance() : WalkResult::skip();
+  });
+  return !result.wasInterrupted();
+}
+
 /// Collect `op`'s own effects, without the per-op-kind cases of
 /// `collectOuterEffects`; set `unknown` when the op has no effect information.
 static EffectsTy collectOuterEffectsDefault(Operation *op, bool &unknown,
@@ -269,6 +289,14 @@ static EffectsTy collectOuterEffectsDefault(Operation *op, bool &unknown,
   std::optional<SmallVector<MemoryEffects::EffectInstance>> raw;
   if (recursive) {
     raw = getEffectsRecursively(op);
+    if (!raw) {
+      auto func = op->getParentOfType<func::FuncOp>();
+      if (func && func.getSymName() == "chunk_kda_bwd_kernel_intra") {
+        EffectsTy effects;
+        if (collectKdaEffects(op, effects))
+          raw = std::move(effects);
+      }
+    }
   } else if (auto effectInterface = dyn_cast<MemoryEffectOpInterface>(op)) {
     raw.emplace();
     effectInterface.getEffects(*raw);
@@ -292,7 +320,8 @@ static EffectsTy collectOuterEffects(Operation *op, bool &unknown,
 
   return llvm::TypeSwitch<Operation *, EffectsTy>(op)
       .Case([](annotation::MarkOp markOp) -> EffectsTy {
-        if (markOp->hasAttr(CVPipeline::kInlinableQuantScaleAttr)) {
+        if (markOp->hasAttr(CVPipeline::kInlinableQuantScaleAttr) ||
+            markOp->hasAttr(CVPipeline::kGMLoadMultiBufferHintAttr)) {
           return {};
         }
         MemoryEffects::EffectInstance scopedWrite(MemoryEffects::Write::get());

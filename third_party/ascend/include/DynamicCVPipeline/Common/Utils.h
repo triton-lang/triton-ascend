@@ -38,6 +38,8 @@ namespace CVPipeline {
 
 inline constexpr llvm::StringLiteral kCoreType = "ssbuffer.core_type";
 inline constexpr llvm::StringLiteral kBlockId = "ssbuffer.block_id";
+inline constexpr llvm::StringLiteral kLegacyLoadPipeline =
+    "ssbuffer.legacy_load_pipeline";
 inline constexpr llvm::StringLiteral kExternalSync = "ssbuffer.external_sync";
 inline constexpr llvm::StringLiteral kTransferId = "ssbuffer.transfer_id";
 inline constexpr llvm::StringLiteral kCubeFirst = "ssbuffer.cube_first";
@@ -136,6 +138,7 @@ llvm::LogicalResult verifyOpBlockId(Operation *op);
 int getAvailableBlockId(ModuleOp module);
 void setFallbackAttr(ModuleOp module, int errorCode);
 bool hasFallbackAttr(ModuleOp module);
+bool usesLegacyLoadPipeline(Operation *op);
 bool isScfOp(Operation *op);
 bool isOnlyDirectlyUse(Operation *preOp, Operation *nextOp,
                        const CVPipeline::MemoryDependenceGraph &memGraph);

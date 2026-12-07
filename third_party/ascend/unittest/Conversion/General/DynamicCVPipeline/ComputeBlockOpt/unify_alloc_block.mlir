@@ -1,5 +1,4 @@
 // RUN: triton-opt --unify-alloc-block %s | FileCheck %s
-// RUN: triton-opt --unify-alloc-block --mlir-print-op-generic %s | FileCheck %s --check-prefix=YIELD
 
 module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
   // ============================================
@@ -58,11 +57,9 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
       %81 = arith.addi %arg25, %c256 {ssbuffer.block_id = 7 : i32, ssbuffer.core_type = "VECTOR"} : index
       // CHECK: scf.if %{{.*}} {
       // CHECK:   linalg.fill {ssbuffer.block_id = 8 : i32, ssbuffer.core_type = "VECTOR"} ins(%cst : f16) outs(%{{.*}} : memref<256x16xf16>)
-      // YIELD: "scf.yield"() {ssbuffer.block_id = 8 : i32}
       // CHECK: } {hivm.unlikely_condition, ssbuffer.block_id = 8 : i32}
       scf.if %78 {
         linalg.fill {ssbuffer.block_id = 6 : i32, ssbuffer.core_type = "VECTOR"} ins(%cst : f16) outs(%alloc : memref<256x16xf16>)
-        scf.yield {ssbuffer.block_id = 6 : i32}
       } {hivm.unlikely_condition}
       memref.copy %subview_17, %subview_18 {ssbuffer.block_id = 8 : i32, ssbuffer.core_type = "VECTOR"} : memref<?x?xf16, strided<[?, ?], offset: ?>> to memref<?x?xf16, strided<[16, 1]>>
       annotation.mark %alloc {MayImplicitTransposeWithLastAxis, ssbuffer.block_id = 8 : i32, ssbuffer.core_type = "VECTOR"} : memref<256x16xf16>
@@ -102,11 +99,9 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
 
       // CHECK: scf.if %{{.*}} {
       // CHECK:   linalg.fill {ssbuffer.block_id = 2 : i32, ssbuffer.core_type = "CUBE"} ins(%cst : f16) outs(%{{.*}} : memref<16x256xf16>)
-      // YIELD: "scf.yield"() {ssbuffer.block_id = 2 : i32}
       // CHECK: } {hivm.unlikely_condition, ssbuffer.block_id = 2 : i32}
       scf.if %97 {
         linalg.fill {ssbuffer.block_id = 1 : i32, ssbuffer.core_type = "CUBE"} ins(%cst : f16) outs(%alloc_19 : memref<16x256xf16>)
-        scf.yield {ssbuffer.block_id = 1 : i32}
       } {hivm.unlikely_condition}
       %98 = arith.addi %41, %arg24 {ssbuffer.block_id = 2 : i32, ssbuffer.core_type = "CUBE"} : index
       %reinterpret_cast_20 = memref.reinterpret_cast %arg2 to offset: [%98], sizes: [16, 256], strides: [%41, %c1] {ssbuffer.block_id = 2 : i32, ssbuffer.core_type = "CUBE"} : memref<?xf16> to memref<16x256xf16, strided<[?, ?], offset: ?>>

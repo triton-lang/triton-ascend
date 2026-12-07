@@ -1856,9 +1856,8 @@ static std::optional<StageResourceCycles> mapWorkload(
             profile.scalarizedLoadedIndexLoadCyclesPerElement > 0.0 &&
             elements >= profile.scalarizedLoadedIndexLoadMinimumElements &&
             elements <= profile.scalarizedLoadedIndexLoadMaximumElements) {
-          resources.load +=
-              count * static_cast<double>(elements) *
-              profile.scalarizedLoadedIndexLoadCyclesPerElement;
+          resources.load += count * static_cast<double>(elements) *
+                            profile.scalarizedLoadedIndexLoadCyclesPerElement;
           curvedLoadBytes += count * bytes;
           curvedLoadOperations += count;
           curvedLoadWarpInstructions += count * warpInstructions;

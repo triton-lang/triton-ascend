@@ -3210,8 +3210,7 @@ loadCandidateProfileUncached(llvm::StringRef pathRef,
       }
       if (const auto *completion =
               memory->getObject("scalarized_loaded_index_load")) {
-        const std::string path =
-            "simd.memory.scalarized_loaded_index_load";
+        const std::string path = "simd.memory.scalarized_loaded_index_load";
         simdProfile.scalarizedLoadedIndexLoadMinimumElements =
             reader.integer(*completion, "minimum_elements", path);
         simdProfile.scalarizedLoadedIndexLoadMaximumElements =

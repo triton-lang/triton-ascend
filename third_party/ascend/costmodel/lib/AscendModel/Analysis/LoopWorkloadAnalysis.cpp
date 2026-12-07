@@ -250,9 +250,8 @@ static std::optional<int64_t> constantExpressionValue(const Json &expr) {
     return values[0] | values[1];
   if (op == "arith.xori" && values.size() == 2)
     return values[0] ^ values[1];
-  if ((op == "arith.extsi" || op == "arith.extui" ||
-       op == "arith.trunci" || op == "arith.index_cast" ||
-       op == "arith.index_castui") &&
+  if ((op == "arith.extsi" || op == "arith.extui" || op == "arith.trunci" ||
+       op == "arith.index_cast" || op == "arith.index_castui") &&
       values.size() == 1)
     return values[0];
   if (op == "select" && values.size() == 3)
@@ -417,9 +416,8 @@ private:
     if (name == "tt.get_num_programs") {
       auto axis = op->getAttrOfType<IntegerAttr>("axis");
       if (axis && axis.getInt() >= 0 && axis.getInt() <= 2)
-        return Object{{"op", "num_programs"},
-                      {"bits", width},
-                      {"axis", axis.getInt()}};
+        return Object{
+            {"op", "num_programs"}, {"bits", width}, {"axis", axis.getInt()}};
       return unknown("unsupported num-programs axis", width);
     }
     if (auto flags = op->getAttr("overflowFlags")) {

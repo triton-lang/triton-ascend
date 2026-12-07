@@ -892,6 +892,36 @@ class TestHostIntegration(unittest.TestCase):
         self.assertIsNot(self.run_handler((128, )), small)
         self.assertEqual(len(compiled), 3)
 
+    def test_resident_vv_uses_live_arguments_and_observes_eviction(self):
+        kernels = self.fn.device_caches[0][0]
+
+        def tail(args, options, grid, *unused, memory_key=None, prepared=None, bound=None, **hooks):
+            if prepared is not None:
+                self.assertEqual(options.get("block_batching_factor"), "auto")
+                self.assertIs(bound["x"], args[0])
+                return prepared
+            if memory_key not in kernels:
+                kernel = object.__new__(self.batching.BatchKernel)
+                kernel.baseline = kernel._primary = SimpleNamespace(hash="vv")
+                kernel.block_batching = {}
+                kernel.block_auto_selection = {"selected_factor": 2}
+                kernel._init_handles = Mock()
+                kernel.candidate, kernel._vv_mode = object(), True
+                kernel._contract = SimpleNamespace(axis=0, factor=2, preserve_grid=False)
+                kernel.block_auto_data_arguments = ()
+                kernels[memory_key] = kernel
+            return hooks["initialize"](kernels[memory_key])
+
+        self.tail = tail
+        first = self.run_handler()
+        self.assertIs(self.run_handler(), first)
+        with patch.object(Tensor, "stride", side_effect=AssertionError("resident VV layout snapshot")):
+            self.assertIs(self.run_handler(), first)
+        kernels.clear()
+        with patch.object(self.batching, "_argument", wraps=self.batching._argument) as inspect:
+            self.run_handler()
+        inspect.assert_called()
+
     def test_vv_shapes_keep_ordinary_specialization_reuse(self):
         keys = []
 
@@ -903,6 +933,49 @@ class TestHostIntegration(unittest.TestCase):
         first = self.run_handler((512, ))
         self.assertIs(self.run_handler((128, )), first)
         self.assertEqual(keys[0], keys[1])
+
+    def test_resident_f1_submits_live_arguments_and_preserves_the_auto_report(self):
+        kernels = self.fn.device_caches[0][0]
+        submitted = []
+
+        def tail(args, options, grid, *unused, memory_key=None, prepared=None, bound=None, **hooks):
+            if prepared is not None:
+                self.assertEqual(options.get("block_batching_factor"), "auto")
+                self.assertIs(bound["x"], args[0])
+                self.assertEqual(grid, (256, 1, 1))
+                submitted.append(prepared)
+                return prepared
+            if memory_key not in kernels:
+                base = SimpleNamespace(hash="f1", metadata=SimpleNamespace(_asdict=dict), _init_handles=Mock())
+                kernel = self.batching.BatchKernel(base, None, self.batching.BatchRequest(), {"reason": "score"}, [],
+                                                   publish_manifest=False)
+                kernel.block_auto_selection = dict(
+                    selected_factor=1, model_complete=True, candidate_plan=dict(candidates=[dict(axis=-1, factor=2)]),
+                    candidates={name: dict(status="TTIR_COST_ESTIMATED")
+                                for name in ("unmerged", "a0_f2")})
+                kernel.block_auto_data_arguments = ()
+                kernels[memory_key] = kernel
+            return hooks["initialize"](kernels[memory_key])
+
+        self.tail = tail
+        kernel = self.run_handler()
+        grid = Mock(side_effect=lambda meta: [meta["size"] // meta["BLOCK"]])
+        with patch.object(Tensor, "stride", side_effect=AssertionError("resident F1 layout snapshot")):
+            self.assertIs(self.run_handler(), kernel)
+            self.assertIs(self.run_handler(grid), kernel)
+        grid.assert_called_once()
+        self.assertIs(submitted[-1], kernel.baseline)
+        self.assertEqual(kernel.last_launch["reason"], "score")
+        self.assertEqual(kernel.last_launch["batch_grid"], (256, 1, 1))
+        with patch.object(self, "tail", side_effect=RuntimeError("launch failed")):
+            kernel.block_batching["reason"] = "changed"
+            with self.assertRaisesRegex(RuntimeError, "launch failed"):
+                self.run_handler()
+        self.assertEqual(kernel.last_launch["reason"], "score")
+        kernels.clear()
+        with patch.object(self.batching, "_argument", wraps=self.batching._argument) as inspect:
+            self.run_handler()
+        inspect.assert_called()
 
     def test_omitted_factor_matches_explicit_auto(self):
         explicit, _ = self.dispatch.prepare_launch(self.fn, (Tensor(), 131072), self.kwargs, (256, ), False, 0,
@@ -1001,6 +1074,17 @@ class TestHostIntegration(unittest.TestCase):
     def test_incomplete_tensor_metadata_does_not_break_default_launch(self):
         wrapper = SimpleNamespace(dtype="fp32", shape=(256, 512), stride=lambda: (512, 1))
         self.assertEqual(self.dispatch._argument(wrapper), dict(kind="unsupported"))
+        grid = Mock(return_value=(256, ))
+        self.batching.get_launch_handler().run(self.fn, (wrapper, 131072), self.kwargs, grid, False, 0, 42,
+                                               self.backend, self.tail)
+        grid.assert_called_once()
+        contract = json.loads(self.calls[-1][0][1]["block_auto_contract"])
+        self.assertEqual(contract["arguments"]["x"], {"kind": "unsupported"})
+
+    def test_resolved_grid_propagates_layout_accessor_errors(self):
+        with patch.object(Tensor, "stride", side_effect=TypeError("layout read failed")):
+            with self.assertRaisesRegex(TypeError, "layout read failed"):
+                self.run_handler(lambda _: (256, ))
 
     def test_float_launch_arguments_keep_finite_values_only(self):
         for value in (0.75, float("inf"), float("nan")):

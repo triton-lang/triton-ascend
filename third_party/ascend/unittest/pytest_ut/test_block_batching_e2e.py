@@ -402,8 +402,10 @@ class TestVV:
 
         config_options = dict(block_batching_factor=2) if explicit == 2 else {}
         decorate = generic_autotune if generic else triton.autotune
+        # Each policy starts with its own in-memory launch cache.
+        jit_kernel = triton.jit(pointwise.fn)
         tuned = decorate(configs=[triton.Config(dict(B=b, **config_options)) for b in (256, 512)], key=['N'],
-                         do_bench=bench)(pointwise)
+                         do_bench=bench)(jit_kernel)
         x = torch.arange(131072, device='npu', dtype=torch.float32)
         out = torch.full_like(x, -123.)
         options = dict(block_batching_factor='auto') if explicit == 'auto' else {}

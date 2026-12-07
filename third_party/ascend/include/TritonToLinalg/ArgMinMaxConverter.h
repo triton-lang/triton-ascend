@@ -302,6 +302,16 @@ public:
     if (llvm::succeeded(reduceWithIndexParams) &&
         reduceWithIndexParams->tieBreakType != TieBreakType::None) {
       addReduceWithIndexAttr(*reduceWithIndexParams, rewriter, linalgOp);
+      // BiShengIR regenerates the index from the position inside the reduced
+      // dimension when it cannot see an index input. That is only equivalent to
+      // the Triton semantics for the zero-based arange synthesized by
+      // `tl.argmax` / `tl.argmin`; any other index input has to be marked so
+      // that the index channel is preserved.
+      if (!isSynthesizedReduceIndex(op.getOperand(1))) {
+        OpBuilder::InsertionGuard guard(rewriter);
+        rewriter.setInsertionPoint(linalgOp);
+        markReduceIndexInput(rewriter, loc, linalgOp.getInputs()[1]);
+      }
     }
 
     if (auto attr = op->getAttr(kRedundantReduceIndexAttr))

@@ -33,6 +33,7 @@ add_triton_library(TritonToLinalg
   MLIRSupport
   BiShengIRHIVMDialect
   BiShengIRScopeDialect
+  BiShengIRAnnotationDialect
   TritonIR
   TritonTransforms
   TritonAnalysis

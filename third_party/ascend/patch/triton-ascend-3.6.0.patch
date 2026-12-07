@@ -1844,7 +1844,7 @@ index cd871cb2e..82eb6960d 100644
                  if triton.knobs.compilation.front_end_debugging:
                      raise
 diff --git a/python/triton/runtime/jit.py b/python/triton/runtime/jit.py
-index 0f50681..4e4706d 100644
+index 0f50681..458d9d0 100644
 --- a/python/triton/runtime/jit.py
 +++ b/python/triton/runtime/jit.py
 @@ -9,7 +9,7 @@ import re
@@ -2006,7 +2006,7 @@ index 0f50681..4e4706d 100644
                  grid = grid(bound_args)
              grid_size = len(grid)
              grid_0 = grid[0]
-@@ -739,10 +795,27 @@ class JITFunction(JITCallable, KernelInterface[T]):
+@@ -739,10 +795,31 @@ class JITFunction(JITCallable, KernelInterface[T]):
              grid_2 = grid[2] if grid_size > 2 else 1
              if hasattr(kernel, "result"):
                  kernel = kernel.result()
@@ -2020,18 +2020,23 @@ index 0f50681..4e4706d 100644
 +                frame.before_launch()
              # launch kernel
 -            launch_metadata = kernel.launch_metadata(grid, stream, *bound_args.values())
+-            kernel.run(grid_0, grid_1, grid_2, stream, kernel.function, kernel.packed_metadata, launch_metadata,
+-                       knobs.runtime.launch_enter_hook, knobs.runtime.launch_exit_hook, *bound_args.values())
 +            arguments = bound_args.values()
 +            metadata = kernel.launch_metadata
 +            enter, exit = knobs.runtime.launch_enter_hook, knobs.runtime.launch_exit_hook
++            submit = None
 +            if (getattr(metadata, "__func__", None) is getattr(kernel, "_optional_launch_metadata", False)
 +                    and type(enter) is knobs.HookChain and type(exit) is knobs.HookChain and not enter.calls
 +                    and not exit.calls):
++                submit = getattr(kernel.run, "submit_without_hooks", None)
++            if submit is not None:
 +                launch_metadata = enter = exit = None
 +            else:
 +                launch_metadata = metadata(grid, stream, *arguments)
 +                enter, exit = knobs.runtime.launch_enter_hook, knobs.runtime.launch_exit_hook
-             kernel.run(grid_0, grid_1, grid_2, stream, kernel.function, kernel.packed_metadata, launch_metadata,
--                       knobs.runtime.launch_enter_hook, knobs.runtime.launch_exit_hook, *bound_args.values())
++                submit = kernel.run
++            submit(grid_0, grid_1, grid_2, stream, kernel.function, kernel.packed_metadata, launch_metadata,
 +                       enter, exit, *arguments)
          return kernel
 

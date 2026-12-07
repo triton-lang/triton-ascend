@@ -398,6 +398,47 @@ def test_warm_launch_uses_current_hooks_and_metadata(monkeypatch):
     assert torch.equal(y.cpu(), x.cpu() + 2)
 
 
+def test_warm_submit_checks_the_current_launcher(monkeypatch):
+    from triton import knobs
+    from triton.backends.ascend import utils
+
+    enter, leave = knobs.HookChain(), knobs.HookChain(reversed=True)
+    monkeypatch.setattr(knobs.runtime, "launch_enter_hook", enter)
+    monkeypatch.setattr(knobs.runtime, "launch_exit_hook", leave)
+    x = torch.arange(16, dtype=torch.float32, device="npu")
+    y = torch.empty_like(x)
+
+    def launch():
+        return _copy_add[(1, )](x, y, 16, 2, BLOCK=16, block_batching_factor=1)
+
+    kernel = launch()
+    launcher = kernel.run
+    submit = launcher.launch
+    observed = []
+
+    def custom(*args):
+        observed.append(args[6:9])
+        submit(*args)
+        return 1
+
+    monkeypatch.setattr(launcher, "launch", custom)
+    monkeypatch.setattr(utils, "TRITON_PROFILER_REGISTERED", False, raising=False)
+    monkeypatch.setattr(utils, "_WARNED_DEPRECATED_ASCEND_ENV_VARS", set())
+    monkeypatch.setenv("TRITON_REGISTER_TENSOR_MSPROF", "0")
+    with pytest.warns(FutureWarning, match="TRITON_REGISTER_TENSOR_MSPROF"):
+        launch()
+    assert observed[-1] == (None, None, None)
+    assert utils.TRITON_PROFILER_REGISTERED is True
+
+    # Replacing the launcher must restore the original metadata protocol.
+    monkeypatch.setattr(kernel, "_run", custom)
+    launch()
+    metadata, called_enter, called_leave = observed[-1]
+    assert metadata.get()["function"] == kernel.function
+    assert called_enter is enter and called_leave is leave
+    assert torch.equal(y.cpu(), x.cpu() + 2)
+
+
 def test_warm_binding_reuses_current_tensors_grid_and_cache(monkeypatch):
     import importlib
     import weakref
@@ -490,7 +531,7 @@ def test_warm_binding_rechecks_alignment_and_option_values(monkeypatch):
 def test_warm_binding_does_not_rescan_unsupported_arguments():
     import inspect
     from triton.backends.ascend.compiler import AscendBackend
-    from triton.runtime.jit import KernelParam
+    from triton.runtime.jit import KernelParam, create_function_from_signature
 
     backend = AscendBackend(driver.NPUDriver().get_current_target())
     param = KernelParam(0, inspect.signature(lambda x: None).parameters["x"], False, False)
@@ -510,6 +551,18 @@ def test_warm_binding_does_not_rescan_unsupported_arguments():
             cache.remember((value, ), {}, bound, [("*fp32", None)], {}, key)
     assert bound.calls == 2
     assert cache.lookup is None
+
+    # A tensor subclass and a plain tensor, or different mixtures of keyword
+    # and positional arguments, can have the same compiler specialization.
+    live = torch.empty(4, device="npu")
+    binder = create_function_from_signature(inspect.signature(lambda x: None), [param], backend)
+    normal, spec, options = binder(live)
+    kernel = object()
+    for args, kwargs in (((live, ), {}), ((), {"x": live})):
+        for _ in range(2):
+            cache.remember(args, kwargs, normal, spec, options, "second")
+        rebuilt, selected = cache.lookup(args, kwargs, {"second": kernel})
+        assert selected is kernel and rebuilt["x"] is live
 
 
 def test_multiple_signatures_share_runtime():

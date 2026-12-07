@@ -27,6 +27,8 @@ from . import utils
 from .compiler import NPUOptions
 from .driver import NPUUtils
 
+_LITERALS = (bool, int, float, str, type(None))
+
 
 @lru_cache(maxsize=1)
 def _binding_factory():
@@ -43,25 +45,30 @@ class WarmBindingCache:
         self.backend = backend
         self.policy = backend.use_alignment_specialization
         self.lookup = None
-        self.last_key = None
-        self.checked_key = None
+        self.last_form = None
+        self.unsupported = None
 
     def remember(self, args, kwargs, bound, specialization, options, key):
         # A replacement alignment policy may depend on arbitrary external state.
         if self.policy is not self.backend.use_alignment_specialization:
             return
-        # Avoid rebuilding a descriptor on every launch of alternating specializations.
-        if self.last_key != key:
-            self.last_key = key
+        # Recheck the specific field that declined a plan. A different argument
+        # type or calling convention can still produce the same kernel key.
+        if self.unsupported is not None:
+            previous_key, name, option = self.unsupported
+            if previous_key == key:
+                value = (kwargs if option else bound).get(name)
+                if type(value) not in _LITERALS and (option or type(value) is not self.tensor_type):
+                    return
+        names = tuple(kwargs)
+        if any(type(name) is not str for name in names):
             return
-        # The regular binder has already validated this call. Keep one plan per
-        # stable key and avoid rescanning unsupported arguments on every miss.
-        if self.checked_key == key:
+        form = (key, len(args), names)
+        if self.last_form != form:
+            self.last_form = form
             return
-        self.checked_key = key
         alignment = None
         supplied = set(self.names[:len(args)]).union(kwargs)
-        simple = (bool, int, float, str)
         template = {}
         descriptors = {}
         # Keep a slot for every parameter, including omitted defaults, in
@@ -77,18 +84,20 @@ class WarmBindingCache:
                 align = bool(alignment and specialize and not param.do_not_specialize_on_alignment)
                 descriptors[name] = (kind, None if kind is self.tensor_type else value, param.is_const, specialize,
                                      align, spec)
-            elif value is None or kind in simple:
+            elif kind in _LITERALS:
                 descriptors[name] = value
             else:
+                if kind is not self.tensor_type:
+                    self.unsupported = (key, name, False)
                 return
             template[name] = None if name in supplied else value
-        if any(
-                type(n) is not str or (n not in template and v is not None and type(v) not in simple)
-                for n, v in kwargs.items()):
-            return
+        for name, value in kwargs.items():
+            if name not in template and type(value) not in _LITERALS:
+                self.unsupported = (key, name, True)
+                return
         positional = tuple(descriptors[n] for n in self.names[:len(args)])
         keywords = tuple(descriptors[n] if n in template else v for n, v in kwargs.items())
         warned = utils._DEPRECATED_NPU_OPTIONS.intersection(n for n in kwargs if n not in template and n not in options)
-        self.lookup = _binding_factory()(positional, tuple(kwargs), keywords, template, self.names, key,
-                                         native_specialize_impl, self.backend, self.policy, NPUOptions,
-                                         NPUOptions.compile_mode, warned, utils)
+        self.lookup = _binding_factory()(positional, names, keywords, template, self.names, key, native_specialize_impl,
+                                         self.backend, self.policy, NPUOptions, NPUOptions.compile_mode, warned, utils)
+        self.unsupported = None

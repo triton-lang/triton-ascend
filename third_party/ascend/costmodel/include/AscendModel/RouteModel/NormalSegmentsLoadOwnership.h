@@ -18,6 +18,8 @@ struct LoadBundle {
   bool payloadIsI32 = false;
   bool payloadIsU8 = false;
   bool payloadIsI64 = false;
+  int64_t activeRows = 4;
+  int64_t activeColumns = 16;
 };
 inline bool f32Tile(Value v) {
   auto t = dyn_cast<RankedTensorType>(v.getType());
@@ -203,10 +205,13 @@ prepare(ModuleOp module, Operation *target, const StagePartition &original,
   if (!colRange)
     return reject("Load_column_stride_not_original_unit_ramp");
   Operation *mask = def(target->getOperand(1));
-  if (!named(mask, "arith.andi") || mask->getNumOperands() != 2 ||
-      bound(mask->getOperand(0), 4, 1) != std::optional<int64_t>(4) ||
-      bound(mask->getOperand(1), 16, 0) != std::optional<int64_t>(16))
-    return reject("Load_target_requires_full_literal_rectangle");
+  if (!named(mask, "arith.andi") || mask->getNumOperands() != 2)
+    return reject("Load_target_requires_calibrated_literal_rectangle");
+  auto activeRows = bound(mask->getOperand(0), 4, 1);
+  auto activeColumns = bound(mask->getOperand(1), 16, 0);
+  if (!activeRows || !activeColumns || *activeRows < 1 || *activeRows > 4 ||
+      *activeColumns < 1 || *activeColumns > 16)
+    return reject("Load_target_requires_calibrated_literal_rectangle");
   // Dense output with the same row/column axes is part of the matched consumer.
   if (!baseIs(sink->getOperand(0), block->getArgument(2)))
     return reject("Load_output_base_not_original_Output");
@@ -315,6 +320,8 @@ prepare(ModuleOp module, Operation *target, const StagePartition &original,
   result.payloadIsI32 = payloadType.isSignlessInteger(32);
   result.payloadIsU8 = payloadType.isSignlessInteger(8);
   result.payloadIsI64 = payloadType.isSignlessInteger(64);
+  result.activeRows = *activeRows;
+  result.activeColumns = *activeColumns;
   result.payloadBytes = result.payloadIsI64                             ? 8
                         : result.payloadIsU8                            ? 1
                         : (result.payloadIsF16 || result.payloadIsBF16) ? 2

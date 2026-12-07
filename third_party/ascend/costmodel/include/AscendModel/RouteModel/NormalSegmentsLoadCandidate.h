@@ -61,13 +61,30 @@ inline bool tryApplyLoadCandidate(ModuleOp module,
   const bool i32 = bundle->payloadIsI32;
   const bool u8 = bundle->payloadIsU8;
   const bool i64 = bundle->payloadIsI64;
-  const double quote = i64        ? 209.66814476007215
-                       : u8       ? 124.81353352697784 * 4.0
-                       : shared16 ? 92.66666666666667 + 26.666666666666664 * 4.0
-                       : f16      ? (189.0 / 4.0) + (513.0 / 16.0) * 4.0
-                                  : 48.0 + (519.0 / 16.0) * 4.0;
+  const int64_t activeRows = bundle->activeRows;
+  const int64_t activeColumns = bundle->activeColumns;
+  const bool tailMask = activeRows < 4 || activeColumns < 16;
+  const double H = static_cast<double>(activeRows);
+  const double K = static_cast<double>(activeColumns);
+  const double quote =
+      tailMask ? (u8         ? 61.67710657318711 + 73.06526390788964 * H +
+                                   1.236746220600414 * (H * K) +
+                                   (activeRows >= 2 ? 63.99358004936197 : 0.0)
+                  : shared16 ? 78.31734110944325 + 33.08733138933786 * H +
+                                   19.303660834498025
+                  : i64      ? 79.29154931590108 + 28.895862670451095 * H +
+                                   24.25005867651407
+                             : 82.16666666719803 + 31.916666666697594 * H +
+                                   22.416666666178067)
+               : (i64        ? 209.66814476007215
+                  : u8       ? 124.81353352697784 * 4.0
+                  : shared16 ? 92.66666666666667 + 26.666666666666664 * 4.0
+                  : f16      ? (189.0 / 4.0) + (513.0 / 16.0) * 4.0
+                             : 48.0 + (519.0 / 16.0) * 4.0);
   const char *modelSHA =
-      shared16
+      tailMask
+          ? "895db963e983d270f356458a964640d5d7ff83110aa897d09d57028ec89891b0"
+      : shared16
           ? "03e4981b281d247e37bb75f188abfb4a84e702713866deff7e6d2a81a8cd02dc"
       : i64 ? "15306aa153c1a77a7a516eb3f30f6ea68671aa88fa46bb83910ec855dd15f36d"
       : u8  ? "1bee66efa0bdc54332d73ece58109caea7ad5a84c0ad127098e0025adef66773"
@@ -76,7 +93,9 @@ inline bool tryApplyLoadCandidate(ModuleOp module,
           ? "a13f2f319f0fb3a291203bb7dee7704af23d4e4310ac2b6f4a29df6df765c886"
           : "50666579fb3180ad4b7fd7252c302cb1cc61d86ebf7be8895a05488025a758c6";
   const char *devSHA =
-      shared16
+      tailMask
+          ? "c31a8eaf5babc46b43d704a619dba8ef896ed10c69936c8d4d969e4c9cab071d"
+      : shared16
           ? "15b2a83b1f573e508064405d1b5605194b1992d20dc34d34dd2e41117bb5f135"
       : i64 ? "bb355aa3a478f2c8038825640badd0facec3237f39c84c508f4406ee0686089c"
       : u8  ? "7e5f92cea3f68050933416d35c30afaf67def0f2a22ea1d4ab386363dea334b7"
@@ -104,11 +123,16 @@ inline bool tryApplyLoadCandidate(ModuleOp module,
     priced.implementation = impl.implementation;
     priced.totalCycles = quote;
     priced.resources.load = quote;
-    priced.indirectLoadPricing = "qualified_normal_full4x16_producer_bundle";
+    priced.indirectLoadPricing =
+        tailMask ? "qualified_normal_tail4x16_producer_bundle"
+                 : "qualified_normal_full4x16_producer_bundle";
     priced.formulaEvidence =
-        shared16 ? "onceShared16TRAIN12_NNMAPELAD_a92p66666666666667_"
-                   "b26p666666666666664H;f16andbf16_separate6DEV_seen_"
-                   "disclosed;SYS1000"
+        tailMask
+            ? "SIMD_LOAD_R4C16_TAIL_MASK_FROZEN_V2;TRAIN84_DEV72_v2_5p34pct;"
+              "profileSYS1000"
+        : shared16 ? "onceShared16TRAIN12_NNMAPELAD_a92p66666666666667_"
+                     "b26p666666666666664H;f16andbf16_separate6DEV_seen_"
+                     "disclosed;SYS1000"
         : i64
             ? "own_frozen_literal_R4_209p66814476007215;newIndependentI64DEV6;"
               "profileSYS1000;countedR16R32_not_admitted"
@@ -238,8 +262,8 @@ inline bool tryApplyLoadCandidate(ModuleOp module,
       {"SIMD_F_parameter_applicable", false},
       {"rows", 4},
       {"columns", 16},
-      {"active_rows", 4},
-      {"active_columns", 16},
+      {"active_rows", activeRows},
+      {"active_columns", activeColumns},
       {"row_pitch_elements", 32768},
       {"target_system_cycles", quote},
       {"full_dependency_solver_body_system_cycles", plan.totalCycles},

@@ -25,6 +25,7 @@ CONFIGS += [
     dict(name="l1_nz", target="l1", dtype="fp16", mode=tla.FixpipeDMAMode.NZ2NZ),
     dict(name="gm_relu", target="gm", dtype="fp32", mode=tla.FixpipeDMAMode.NZ2ND, relu=True),
     dict(name="gm_scale", target="gm", dtype="fp32", mode=tla.FixpipeDMAMode.NZ2ND, scale=0.5),
+    dict(name="gm_scale_bf16", target="gm", dtype="bf16", mode=tla.FixpipeDMAMode.NZ2ND, scale=64.0),
     dict(name="gm_unit0", target="gm", dtype="fp32", mode=tla.FixpipeDMAMode.NZ2ND, unit=tla.UnitFlagMode.DISABLED)
 ]
 DTYPES = {
@@ -41,7 +42,8 @@ def params(case):
         tla.FixpipePreQuantMode.F322BF16
     }[case["dtype"]]
     if case.get("scale") is not None:
-        quant = tla.FixpipePreQuantMode.QF322F32_PRE
+        quant = (tla.FixpipePreQuantMode.QF322BF16_PRE
+                 if case["dtype"] == "bf16" else tla.FixpipePreQuantMode.QF322F32_PRE)
     return cls(dma_mode=case["mode"], pre_quant=quant,
                pre_relu=tla.FixpipePreReluMode.NORMAL_RELU if case.get("relu") else tla.FixpipePreReluMode.NO_RELU,
                quant_scale=case.get("scale"), unit_flag_ctrl=case.get("unit"))
@@ -161,7 +163,7 @@ def test_ir(case, output_dir=None):
     if case["mode"] != tla.FixpipeDMAMode.NZ2NZ:
         assert case["mode"].value in text
     if case.get("scale") is not None:
-        assert "quant_scale = %" in text and "QF322F32_PRE" in text
+        assert "quant_scale = %" in text and params(case).pre_quant.value in text
     if case["target"] in ("ub", "l1"):
         assert text.count("hivm.hir.sync_block_set") == 1
         assert text.count("hivm.hir.sync_block_wait") == 1

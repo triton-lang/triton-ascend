@@ -25,8 +25,10 @@
 #include "ascend/include/TritonMemoryAccess/OpFoldResultUtils.h"
 #include "ascend/include/TritonToLinalg/LoadStoreConverter.h"
 #include "ascend/include/TritonToLinalg/TritonOpConverter.h"
+#include "bishengir/Dialect/HACC/IR/HACC.h"
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
 
+#include "bishengir/Dialect/Annotation/IR/Annotation.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
@@ -74,13 +76,15 @@ public:
     TypeConverter::SignatureConversion signature(source.getNumArguments());
     auto runtimeArg =
         MemRefType::get({ShapedType::kDynamic}, rewriter.getI8Type());
-    signature.addInputs({runtimeArg, runtimeArg});
+    const bool device = source->hasAttr("export_device");
+    if (!device)
+      signature.addInputs({runtimeArg, runtimeArg});
     if (failed(typeConverter->convertSignatureArgs(
             source.getFunctionType().getInputs(), signature)))
       return rewriter.notifyMatchFailure(
           source, "TLA kernel arguments require scalar pointees");
-    SmallVector<Type> programTypes(6, rewriter.getI32Type());
-    signature.addInputs(programTypes);
+    if (!device)
+      signature.addInputs(SmallVector<Type>(6, rewriter.getI32Type()));
 
     auto target = rewriter.create<func::FuncOp>(
         source.getLoc(), source.getName(),
@@ -88,20 +92,27 @@ public:
     SmallVector<DictionaryAttr> argAttrs;
     source.getAllArgAttrs(argAttrs);
     for (auto [i, attrs] : llvm::enumerate(argAttrs))
-      target.setArgAttrs(i + 2, attrs);
-    target->setAttr("global_kernel", rewriter.getStringAttr("local"));
+      target.setArgAttrs(i + (device ? 0 : 2), attrs);
+    if (device) {
+      target->setAttr("export_device", rewriter.getUnitAttr());
+      target->setAttr(hacc::HACCFuncTypeAttr::name,
+                      hacc::HACCFuncTypeAttr::get(getContext(),
+                                                  hacc::HACCFuncType::DEVICE));
+    } else {
+      target->setAttr("global_kernel", rewriter.getStringAttr("local"));
+      target->setAttr("SyncBlockLockArgIdx", rewriter.getI64IntegerAttr(0));
+      target->setAttr("WorkspaceArgIdx", rewriter.getI64IntegerAttr(1));
+    }
     target->setAttr("mix_mode", rewriter.getStringAttr("aiv"));
     target->setAttr("parallel_mode", rewriter.getStringAttr("simd"));
-    target->setAttr("SyncBlockLockArgIdx", rewriter.getI64IntegerAttr(0));
-    target->setAttr("WorkspaceArgIdx", rewriter.getI64IntegerAttr(1));
 
     rewriter.inlineRegionBefore(source.getBody(), target.getBody(),
                                 target.getBody().end());
     Block *body = rewriter.applySignatureConversion(&target.getBody().front(),
                                                     signature, typeConverter);
     for (BlockArgument arg : body->getArguments())
-      if (arg.getArgNumber() < 2 ||
-          arg.getArgNumber() >= body->getNumArguments() - 6)
+      if (!device && (arg.getArgNumber() < 2 ||
+                      arg.getArgNumber() >= body->getNumArguments() - 6))
         arg.setLoc(source.getLoc());
     rewriter.eraseOp(source);
     return success();
@@ -243,6 +254,8 @@ public:
     auto entry = op->getParentOfType<func::FuncOp>();
     if (!entry || axis >= 3)
       return rewriter.notifyMatchFailure(op, "invalid TLA program ID axis");
+    if (entry->hasAttr("export_device"))
+      return op.emitOpError("requires a kernel launch grid in TLA");
     rewriter.replaceOp(op,
                        entry.getArgument(entry.getNumArguments() - 3 + axis));
     return success();
@@ -261,6 +274,8 @@ public:
     auto entry = op->getParentOfType<func::FuncOp>();
     if (!entry || axis >= 3)
       return rewriter.notifyMatchFailure(op, "invalid TLA program count axis");
+    if (entry->hasAttr("export_device"))
+      return op.emitOpError("requires a kernel launch grid in TLA");
     rewriter.replaceOp(op,
                        entry.getArgument(entry.getNumArguments() - 6 + axis));
     return success();
@@ -307,7 +322,8 @@ public:
   }
 
   void getDependentDialects(DialectRegistry &registry) const override {
-    registry.insert<arith::ArithDialect, func::FuncDialect, hivm::HIVMDialect,
+    registry.insert<annotation::AnnotationDialect, arith::ArithDialect,
+                    func::FuncDialect, hacc::HACCDialect, hivm::HIVMDialect,
                     memref::MemRefDialect, scf::SCFDialect>();
   }
 
@@ -332,6 +348,8 @@ public:
     TLATypeConverter typeConverter;
     RewritePatternSet patterns(&getContext());
     patterns.add<TLAKernelEntryConversion>(typeConverter, &getContext());
+    patterns.add<TTOpConverters::IntToPtrConverter>(typeConverter,
+                                                    &getContext());
     patterns.add<TLABufferBridgeConversion, TLABitcastConversion,
                  TLAProgramIdConversion, TLANumProgramsConversion,
                  TLAReturnConversion, TLAOverflowAssertConversion>(
@@ -347,11 +365,11 @@ public:
     // Convert only the operations owned by this pass, not the entire Triton
     // dialect. Other pointer-free operations may be handled by later stages;
     // this does not introduce SIMT scope support or a generic Tile pipeline.
-    target.addIllegalOp<triton::FuncOp, triton::ReturnOp, triton::AddPtrOp,
-                        triton::PtrToIntOp, triton::GetProgramIdOp,
-                        triton::GetNumProgramsOp, triton::AssertOp,
-                        triton::LoadOp, triton::MakeTensorPtrOp,
-                        triton::BitcastOp, triton::ClampFOp>();
+    target.addIllegalOp<
+        triton::FuncOp, triton::ReturnOp, triton::AddPtrOp, triton::PtrToIntOp,
+        triton::IntToPtrOp, triton::GetProgramIdOp, triton::GetNumProgramsOp,
+        triton::AssertOp, triton::LoadOp, triton::MakeTensorPtrOp,
+        triton::BitcastOp, triton::ClampFOp>();
     target.addDynamicallyLegalOp<UnrealizedConversionCastOp>(
         [&](Operation *op) {
           return !op->hasAttr("tla.gm_view") && typeConverter.isLegal(op);
@@ -366,6 +384,18 @@ public:
       signalPassFailure();
       return;
     }
+    module.walk([&](hivm::PointerCastOp pointer) {
+      if (!pointer->hasAttr("ScalarPointerCarrier") ||
+          !pointer->getParentOfType<func::FuncOp>()->hasAttr("export_device"))
+        return;
+      OpBuilder builder(pointer);
+      builder.setInsertionPointAfter(pointer);
+      auto mark = builder.create<annotation::MarkOp>(pointer.getLoc(),
+                                                     pointer.getResult());
+      mark->setAttr(
+          hivm::AddressSpaceAttr::getMnemonic(),
+          hivm::AddressSpaceAttr::get(&getContext(), hivm::AddressSpace::GM));
+    });
   }
 };
 

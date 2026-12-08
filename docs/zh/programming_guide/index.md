@@ -6,22 +6,22 @@
 
 本指南将通用开发原则和按硬件执行单元划分的算子开发路径分开组织：
 
-- 本页介绍所有Triton Ascend算子都需要关注的通用问题，包括分核、片上内存、访存、Tiling和Autotune。
-- [Vector算子开发](./vector_operator.md) 介绍主要由Vector Core执行的逐元素、归约、Gather/Scatter等算子。
-- [Cube算子开发](./cube_operator.md) 介绍以 `tl.dot`、矩阵乘、批量矩阵乘为核心的算子。
-- [CV融合算子开发](./cv_fusion_operator.md) 介绍同一个算子中同时存在Cube计算和Vector后处理、归约、Softmax或跨核协同的场景。
+- 本页介绍所有Triton Ascend算子都需要关注的通用问题，包括分核、片上内存、访存、Tiling和Autotune；
+- [Vector算子开发](./vector_operator.md)介绍主要由Vector Core执行的逐元素、归约、Gather/Scatter等算子；
+- [Cube算子开发](./cube_operator.md)介绍以`tl.dot`、矩阵乘、批量矩阵乘为核心的算子；
+- [CV融合算子开发](./cv_fusion_operator.md)介绍同一个算子中同时存在Cube计算和Vector后处理、归约、Softmax或跨核协同的场景。
 
-简单算子优先参考本仓 [docs/zh/examples/](https://github.com/triton-lang/triton-ascend/tree/main/docs/zh/examples) 和 [third_party/ascend/tutorials/](https://github.com/triton-lang/triton-ascend/tree/main/third_party/ascend/tutorials)；复杂算子优先参考 GitHub 上的 [Ascend/triton-ascend-ops](https://github.com/Ascend/triton-ascend-ops) 中 `tutorial/best_practice/` 的完整优化案例。
+简单算子优先参考本仓[docs/zh/examples/](https://github.com/triton-lang/triton-ascend/tree/main/docs/zh/examples)和[third_party/ascend/tutorials/](https://github.com/triton-lang/triton-ascend/tree/main/third_party/ascend/tutorials)；复杂算子优先参考GitHub上的[Ascend/triton-ascend-ops](https://github.com/Ascend/triton-ascend-ops)中`tutorial/best_practice/`的完整优化案例。
 
 ## 通用多核任务并行
 
 ### 设置最大硬件核数
 
-在一个Triton算子中，启动网格（grid）定义并行 program 的数量，各 program 通过自己的编号领取一份计算任务。对于GPU而言，其计算核心SM通常是几十到几百量级。但是对于昇腾NPU平台而言，其计算核心AI Core的数量在几十个的量级。\
+在一个Triton算子中，启动网格（grid）定义并行program的数量，各program通过自己的编号领取一份计算任务。对于GPU而言，其计算核心SM通常是几十到几百量级。但是对于昇腾NPU平台而言，其计算核心AI Core的数量在几十个的量级。\
 虽然运行时接口允许下发并发任务数最大为65535，但超过物理核数的部分是通过新一轮的下发来完成的。如果直接将GPU上的Triton算子拿到昇腾平台上运行，这些大量的任务会引入可观的核启动和核初始化时的额外开销，影响到算子性能表现。\
 因此，需要针对昇腾平台特性修改分核逻辑。最推荐的做法是**将分核的数量直接固定为硬件的物理核数**，在核内做更为细致的数据分块。对于逻辑核相互独立且通过IR安全分析的kernel，后端默认开启的AutoBlockify也可以把GPU式逻辑grid折叠到物理核上循环执行（受op黑名单、row coalescing等条件限制）；固定物理核数仍是更可控的持久化写法，未通过安全分析的kernel不会启用该折叠。
 
-- 对于纯Vector算子，分核数等于**Vector核数量**。
+- 对于纯Vector算子，分核数等于**Vector核数量**；
 - 对于CV融合算子，分核数等于**Cube核数量**（通常为Vector核数量的一半），算子执行时会按1:2的比例调用Vector核。
 
 一般而言，在NPU卡上，一个计算核心AI Core含有一个Cube核，每个Cube核配有两个Vector核，因此可以通过以下接口获取**Vector核数（vectorcore_num）**与**Cube核数量（aicore_num）**：
@@ -130,7 +130,7 @@ def add_kernel(x_ptr,
 【描述】对模型中shape为(2048,3)和(2048,1)Tensor的种种操作，都会因为自动补齐导致性能明显恶化，此时可考虑通过转置操作将对齐轴转到低维，直到store时再转置为原始状态，从而规避自动补齐，优化计算速度。
 同时由于转置操作本身也受自动补齐规则的影响，因此同样需要特殊技巧来规避补齐。这里列出一个“借轴转置”的tip，适用于**tensor.numel() % 256Byte == 0**的场景，具体操作如下：
 
-- 注：VV类算子表示该类算子在运算过程中只使用了Vector Core；CV类算子表示该类算子运算过程中既使用了Cube Core又使用了Vector Core。
+- 注：VV类算子表示该类算子在运算过程中只使用了Vector Core；CV类算子表示该类算子运算过程中既使用了Cube Core又使用了Vector Core；
 - 示例
 
 ```python
@@ -184,7 +184,7 @@ def pick_kernel(
 
 各指标含义说明：
 
-- **aiv_mte2_time(μs)**：AI Vector（AIV）核上MTE2（Memory Transfer Engine 2）搬运阶段耗时，单位为微秒（μs），反映数据从全局内存搬运到片上内存（UB）的时间开销。
+- **aiv_mte2_time(μs)**：AI Vector（AIV）核上MTE2（Memory Transfer Engine 2）搬运阶段耗时，单位为微秒（μs），反映数据从全局内存搬运到片上内存（UB）的时间开销；
 - **aiv_mte2_ratio**：MTE2搬运时间占算子总执行时间的比例，数值越大说明搬运耗时占比越高，可用于评估搬运与计算的重叠程度。
 
 通过分析表格中的数据可以发现，优化前后的aiv_mte2_time(μs)和aiv_mte2_ratio差距较大，优化方案通过先将大部分数据搬运到UB上，减少小批量数据通过L2搬运到UB的次数，减少了L2搬运到UB上的总时间。
@@ -244,9 +244,9 @@ AI Core进行计算的时候要先将数据搬运至片上内存，而片上内�
 
 在Tiling分块优化中，BLOCK_SIZE、BLOCK_SIZE_SUB等分块参数的取值直接影响算子性能，但手动调试参数组合效率低且难以找到最优值。triton.autotune是Triton框架提供的自动调优工具，能遍历预设的参数配置，通过实际运行对比性能，自动选择最优参数组合，是Tiling优化的核心配套手段。
 
-如果你关注Triton Ascend上 `configs=[]` 的推荐用法、自动Tiling的适用边界，可进一步参考 [Triton Ascend autotune使用指南](../autotune_guide.md)。
+如果你关注Triton Ascend上`configs=[]`的推荐用法、自动Tiling的适用边界，可进一步参考[Triton Ascend autotune使用指南](../autotune_guide.md)。
 
-**核心作用**
+#### 核心作用
 
 - 自动遍历参数空间：针对BLOCK_SIZE、BLOCK_SIZE_SUB等constexpr类型的分块参数，批量测试不同取值的性能。
 
@@ -254,37 +254,37 @@ AI Core进行计算的时候要先将数据搬运至片上内存，而片上内�
 
 - 缓存调优结果：调优后的最优配置会被缓存，后续调用算子时直接复用，避免重复调优。
 
-**简单示例**
+#### 简单示例
 
-    ```python
-    import triton.language as tl
+```python
+import triton.language as tl
 
-    @triton.autotune(
-    configs=[ # Configurations to benchmark. Use powers of two for the candidate block sizes.
-            triton.Config({'BLOCK_SIZE': 128}),
-            triton.Config({'BLOCK_SIZE': 256}),
-            triton.Config({'BLOCK_SIZE': 512}),
-        ],
-        key=['n_elements'], # Retune when the input dimensions listed in the key change.
-    )
-    @triton.jit
-    def add_kernel(x_ptr, y_ptr, output_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
-        pid = tl.program_id(axis=0)
-        block_start = pid * BLOCK_SIZE
-        offsets = block_start + tl.arange(0, BLOCK_SIZE)
-        mask = offsets < n_elements
+@triton.autotune(
+configs=[ # Configurations to benchmark. Use powers of two for the candidate block sizes.
+        triton.Config({'BLOCK_SIZE': 128}),
+        triton.Config({'BLOCK_SIZE': 256}),
+        triton.Config({'BLOCK_SIZE': 512}),
+    ],
+    key=['n_elements'], # Retune when the input dimensions listed in the key change.
+)
+@triton.jit
+def add_kernel(x_ptr, y_ptr, output_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
+    pid = tl.program_id(axis=0)
+    block_start = pid * BLOCK_SIZE
+    offsets = block_start + tl.arange(0, BLOCK_SIZE)
+    mask = offsets < n_elements
 
-        x = tl.load(x_ptr + offsets, mask=mask)
-        y = tl.load(y_ptr + offsets, mask=mask)
-        output = x + y
-        tl.store(output_ptr + offsets, output, mask=mask)
-    ```
+    x = tl.load(x_ptr + offsets, mask=mask)
+    y = tl.load(y_ptr + offsets, mask=mask)
+    output = x + y
+    tl.store(output_ptr + offsets, output, mask=mask)
+```
 
 注：设置以下环境变量，便可打印出最优参数信息。
 
-    ```bash
-    export TRITON_PRINT_AUTOTUNING=1
-    ```
+```bash
+export TRITON_PRINT_AUTOTUNING=1
+```
 
 ### 进阶：使用max_autotune自动调优
 
@@ -344,7 +344,7 @@ large or block number is more than what user expect due to multi-buffer feature 
 
 1. **触发阶段：** 该错误发生在核函数编译期——昇腾后端在将MLIR转换为二进制阶段失败，而非程序运行期；编译失败意味着核函数未生成可执行二进制。
 
-2. **直接原因：** 编译器估算单个tile所需UB为3072256 bit，而硬件可用UB上限为1572864 bit（Atlas A2系列产品，即 192 KiB），需求量超出上限1499392 bit（3072256 − 1572864 = 1499392），约为可用容量的1.95倍，因此判定ub overflow。
+2. **直接原因：** 编译器估算单个tile所需UB为3072256 bit，而硬件可用UB上限为1572864 bit（Atlas A2系列产品，即192 KiB），需求量超出上限1499392 bit（3072256 − 1572864 = 1499392），约为可用容量的1.95倍，因此判定ub overflow。
 
 3. **根本原因：** ①块大小参数（如BLOCK_SIZE）过大，单个tile元素数过多；②编译器默认开启multi-buffer存算并行（编译器侧配置项为`multiBuffer=True`，用户在`triton.Config`或kernel launch中通过`multibuffer`参数控制，默认开启），为搬运与计算的流水重叠创建多份张量副本，部分算子需要额外local buffer，使UB占用成倍放大；③核函数内中间张量过多，累积占用超过上限。
 
@@ -356,7 +356,7 @@ large or block number is more than what user expect due to multi-buffer feature 
 | `[ConvertLinalgIRToBinary] encounters error`、`Failed to run BishengHIR pipeline` | 昇腾后端在MLIR到二进制的转换阶段失败 |
 | `ub overflow` | UB（统一缓冲区）溢出：编译期估算的片上缓冲区需求量超过硬件容量上限 |
 | `requires 3072256 bits` | 本次编译中单个tile所需的UB位数：3072256 bit（约375 KB） |
-| `1572864 bits available` | 当前硬件可用UB上限：1572864 bit，即 192 KiB（Atlas A2系列产品） |
+| `1572864 bits available` | 当前硬件可用UB上限：1572864 bit，即192 KiB（Atlas A2系列产品） |
 | `multi-buffer feature is enabled and some ops need extra local buffer` | 编译器提示：multi-buffer（存算并行多缓冲）已开启，部分算子需要额外local buffer副本，会放大UB占用 |
 
 #### 解决步骤
@@ -427,7 +427,7 @@ large or block number is more than what user expect due to multi-buffer feature 
     add_kernel[grid](x, y, out, n_elements, BLOCK_SIZE=1024, multibuffer=False)
     ```
 
-    关闭multi-buffer会降低搬运与计算的流水重叠度、可能影响性能，建议仅在UB紧张时使用，并优先通过autotune在多组配置间对比取舍（参见本文档 [存算并行](#存算并行) 章节）。
+    关闭multi-buffer会降低搬运与计算的流水重叠度、可能影响性能，建议仅在UB紧张时使用，并优先通过autotune在多组配置间对比取舍（参见本文档[存算并行](#存算并行)章节）。
 
 4. **重新编译验证。** 重新运行核函数编译或测试用例，确认日志中不再出现`ub overflow`、`MLIRCompilationError`报错，核函数编译通过且输出结果与预期一致，即为解决。若以上步骤全部执行后仍溢出，请对照日志中`requires`与`available`两个数值继续减小分块参数，并核对目标产品的UB规格（见本节末规格表）。
 
@@ -436,8 +436,8 @@ large or block number is more than what user expect due to multi-buffer feature 
 | 预防措施 | 说明 |
 | --- | --- |
 | 编码前估算UB占用 | 单个tile的UB占用（bit）≈ tile元素数 × 每元素字节数 × buffer份数 × 8；实际还需叠加多个中间张量与对齐开销，应预留充足余量。建议BLOCK_SIZE_SUB从1024~4096起步并以autotune实测为准 |
-| 优先使用autotune | 用`triton.autotune`枚举多组BLOCK_SIZE（可含`multibuffer`开关）配置，由运行时自动选择不溢出且性能最优的组合，避免手工反复试错（参见本文档 [Triton Autotune自动调优](#triton-autotune自动调优) 章节） |
-| 关注multi-buffer影响 | 编译器默认开启存算并行（`multiBuffer=True`），多缓冲使UB占用按buffer份数成倍增加；UB紧张时在Config的kwargs字典中设置`multibuffer=False`（参见本文档 [存算并行](#存算并行) 章节） |
+| 优先使用autotune | 用`triton.autotune`枚举多组BLOCK_SIZE（可含`multibuffer`开关）配置，由运行时自动选择不溢出且性能最优的组合，避免手工反复试错（参见本文档[Triton Autotune自动调优](#triton-autotune自动调优)章节） |
+| 关注multi-buffer影响 | 编译器默认开启存算并行（`multiBuffer=True`），多缓冲使UB占用按buffer份数成倍增加；UB紧张时在Config的kwargs字典中设置`multibuffer=False`（参见本文档[存算并行](#存算并行)章节） |
 | 长序列分批处理 | 当序列长度导致单tile估算占用接近或超过UB上限时，在核函数内用for循环按序列维度分块load/计算/store，避免单次整段搬运 |
 
 UB占用估算示例：65536个float32元素（4Byte）、双缓冲（2份）时，仅该张量即需65536×4×2×8 = 4194304 bit，已超过Atlas A2系列产品可用的1572864 bit；按Atlas A2系列产品1572864 bit上限反推，单个float16张量、双缓冲下的理论上限约49152个元素（1572864÷8÷2÷2 = 49152）。
@@ -459,7 +459,7 @@ UB占用估算示例：65536个float32元素（4Byte）、双缓冲（2份）时
 ### 开发步骤与要点
 
 1. 确定算子功能
-    - 明确输入/输出张量的形状、数据类型（float16/float32/int32等）。
+    - 明确输入/输出张量的形状、数据类型（float16/float32/int32等）；
     - 确认是否需要广播、边界处理。
 
 2. 编写核函数（kernel）
@@ -520,15 +520,15 @@ UB占用估算示例：65536个float32元素（4Byte）、双缓冲（2份）时
 
     - 块级数据处理：每个计算块负责一小段数据，保证并行性。
 
-    - 边界检查：使用 `mask` 保护 `tl.load`/`tl.store` 避免越界。
+    - 边界检查：使用`mask`保护`tl.load`/`tl.store`避免越界。
 
     - 块大小选择：合理设置block和grid。
 
 4. 性能要点：
 
     （1）访存优化
-    - 保证连续访问。
-    - 使用对齐的stride，避免跨行/跨列跳跃式访问。
+    - 保证连续访问；
+    - 使用对齐的stride，避免跨行/跨列跳跃式访问；
     - 尽量让数据块大小对齐到32字节边界。
     输入输出buffer在分配时保证对齐，避免访存性能下降。
     例：
@@ -573,7 +573,7 @@ UB占用估算示例：65536个float32元素（4Byte）、双缓冲（2份）时
     ```
 
     （2）子块划分
-    - 将大矩阵分解为小block，每个block在UB内完成计算。
+    - 将大矩阵分解为小block，每个block在UB内完成计算；
     - 子块划分要兼顾访存连续性和计算单元利用率。
     例：
 
@@ -663,19 +663,19 @@ def matmul_kernel(a_ptr, b_ptr, c_ptr, M, N, K,
 
 **要点**：
 
-- `pid_m` / `pid_n` 分别对应M / N维度上的block编号
+- `pid_m` / `pid_n`分别对应M / N维度上的block编号
 
-- `stride_*` 显式处理多维步长，避免假设连续内存
+- `stride_*`显式处理多维步长，避免假设连续内存
 
 - K维度通过循环分块累加
 
 ### 三维及以上张量切分：以Batched GEMM为例
 
-处理三维张量（如 `[Batch, M, N]`）时，可以将 `Batch` 维度（B）直接映射到Triton的 `Grid` 维度上，或者将其与 `M/N` 维度展平后重新映射。
+处理三维张量（如`[Batch, M, N]`）时，可以将`Batch`维度（B）直接映射到Triton的`Grid`维度上，或者将其与`M/N`维度展平后重新映射。
 
 > 这种写法按逻辑任务量设置grid，与“固定物理核数”的持久化写法并不冲突：对于逻辑核相互独立且通过IR安全分析的kernel，后端默认开启的AutoBlockify会把多个逻辑Block折叠到物理核上循环执行；如果kernel依赖严格的Block执行顺序，或未通过安全分析，应改用固定`grid=物理核数`并在核内用`for`循环处理多个tile的写法。
 
-#### 启动 `Grid` 时增加 `Batch` 维度
+#### 启动`Grid`时增加`Batch`维度
 
 ```python
 grid = lambda meta: (triton.cdiv(M, meta['BLOCK_M']), triton.cdiv(N, meta['BLOCK_N']), B)
@@ -700,8 +700,8 @@ def batched_matmul_kernel(a_ptr, b_ptr, c_ptr, M, N, K, B, ...):
 
 **要点**：
 
-- `tl.program_id(2)` 取得Batch维度的索引
+- `tl.program_id(2)`取得Batch维度的索引
 
-- 每个Batch独立计算自己的 `a_batch_ptr` / `b_batch_ptr` / `c_batch_ptr`
+- 每个Batch独立计算自己的`a_batch_ptr` / `b_batch_ptr` / `c_batch_ptr`
 
 - 后续M / N / K维度的切分逻辑与二维GEMM一致

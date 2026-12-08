@@ -3,7 +3,7 @@
 本文档介绍使用Triton实现向量相加的完整流程，涵盖计算内核编写、辅助函数封装与结果验证，适用于需要了解Triton基本编程模式的开发者。
 在此过程中，你会学习到：
 
-- Triton的基本编程模式。
+- Triton的基本编程模式；
 - 用于定义Triton内核的`triton.jit`装饰器（decorator）。
 
 ## 定义计算内核
@@ -66,7 +66,7 @@ def add(x: torch.Tensor, y: torch.Tensor):
 
 ## 运行与验证
 
-使用上述函数计算两个 `torch.tensor` 对象的逐元素和，并测试其正确性：
+使用上述函数计算两个`torch.tensor`对象的逐元素和，并测试其正确性：
 
 ```python
 torch.manual_seed(0)

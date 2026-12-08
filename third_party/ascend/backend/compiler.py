@@ -1966,6 +1966,8 @@ class AscendBackend(BaseBackend):
         normalized = _remove_deprecated_npu_options(options, in_place=True)
         return normalized.get("compile_mode", NPUOptions.compile_mode) == "simt_only"
 
+    _warm_binding_policy = use_alignment_specialization
+
     def __init__(self, target: GPUTarget) -> None:
         super().__init__(target)
         if target.backend == "npu":

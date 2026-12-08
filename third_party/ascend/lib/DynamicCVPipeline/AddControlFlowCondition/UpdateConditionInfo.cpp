@@ -374,6 +374,32 @@ int UpdateConditionInfoPass::applyProducerCreditOverrides(
 // for the last block of the chain: a deadlock.
 constexpr int kJoinEdgeCredit = 1;
 
+// The kernels the join edge credit is lowered for.
+//
+// The rule follows the shape of the pipeline, so it lowers the credit of the
+// join edge of every kernel that has a join block at the end of a chain. The
+// pipeline of the kernels whose join block is in the middle of the chain does
+// not take the lowering well: the paged decode split kernel and the sparse gqa
+// chunk prefill kernel become slower. The rule is enabled for the nsa
+// compression backward kernel only, the credit of the edges of the other
+// kernels is the depth of their buffer. A kernel may still lower the credit
+// of one of its edges with the ssbuffer.producer_credit attribute.
+constexpr llvm::StringLiteral joinEdgeCreditKernel[] = {
+    "parallel_nsa_compression_bwd_kernel_dkv"};
+
+// The join edge credit is lowered for the nsa compression backward kernel
+// only.
+static bool hasJoinEdgeCredit(ModuleOp module) {
+  for (Operation &op : module.getOps()) {
+    auto funcOp = llvm::dyn_cast<func::FuncOp>(&op);
+    if (!funcOp)
+      continue;
+    if (llvm::is_contained(joinEdgeCreditKernel, funcOp.getSymName()))
+      return true;
+  }
+  return false;
+}
+
 // The length of the longest path of the cross-core edges that ends in a
 // block. A block that no cross-core edge feeds has the depth 0.
 static int getChainDepth(scf::IfOp block, ArrayRef<CrossCoreBlockEdge> edges,
@@ -403,9 +429,16 @@ static int getChainDepth(scf::IfOp block, ArrayRef<CrossCoreBlockEdge> edges,
 
 // Lower the producer credit of the join edge of every cross-core chain.
 static void
-lowerJoinEdgeProducerCredit(SmallVectorImpl<CrossCoreBlockEdge> &edges) {
+lowerJoinEdgeProducerCredit(ModuleOp module,
+                            SmallVectorImpl<CrossCoreBlockEdge> &edges) {
   if (edges.empty())
     return;
+
+  // The rule is enabled for the nsa compression backward kernel only.
+  if (!hasJoinEdgeCredit(module)) {
+    LDBG("The join edge credit is not lowered for this kernel.\n");
+    return;
+  }
 
   // The blocks that consume the data of the other core. A producer that is
   // one of them is not the first block of a chain.
@@ -593,7 +626,7 @@ int UpdateConditionInfoPass::buildCrossCoreBlockEdges(ModuleOp module) {
     edge.producerCredit = edge.bufferNum;
 
   // The join edge of the cross-core chains has a credit of its own.
-  lowerJoinEdgeProducerCredit(edges);
+  lowerJoinEdgeProducerCredit(module, edges);
 
   // The user may override the credit of an edge. The override is applied
   // after the sort, it does not change the slot assignment.

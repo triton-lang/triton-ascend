@@ -1,6 +1,4 @@
 // RUN: triton-opt --add-control-flow-condition --split-input-file %s | FileCheck %s --check-prefix=BASE
-// RUN: triton-opt --add-control-flow-condition --split-input-file %s | FileCheck %s --check-prefix=OVR
-// RUN: triton-opt --add-control-flow-condition --split-input-file %s | FileCheck %s --check-prefix=MID
 
 // The nsa_dkv kernel has a cube block that two vector blocks feed: the first
 // vector block feeds it directly and the second one feeds it after the cube
@@ -9,9 +7,9 @@
 // runs one round ahead of the cube scope instead of two, and the steady state
 // of the pipeline is V1V2V1V2 instead of V1V1V2V2.
 //
-// The credit is a property of the shape of the pipeline, not of the block ids
-// and not of the name of the kernel, so the shape is found in the edges
-// themselves:
+// The credit is a property of the shape of the pipeline and not of the block
+// ids, but the rule is enabled for the nsa_dkv kernel only: the lowering does
+// not suit every pipeline. The shape is found in the edges themselves:
 //   - the join block is the block that more than one producer block feeds,
 //   - the join edge is the edge of the producer that consumes cross core data
 //     itself, it is the last edge of the chain.
@@ -37,13 +35,13 @@
 // BASE-NEXT: %[[C3:.*]] = arith.constant 1 : i32
 // BASE-NEXT: %[[COND3:.*]] = arith.cmpi slt, %[[D3]], %[[C3]] : i32
 //
-// The second module has the same shape but another name: the rule follows the
-// dependencies of the pipeline and not the name of the kernel, so the credit
-// of its join edge is 1 as well.
+// The second module has the same shape but another name: the rule is enabled
+// for the nsa_dkv kernel only, so the credit of its join edge stays the depth
+// of its buffer.
 // BASE-LABEL: func.func @other_kernel
 // BASE:      %[[S2:.*]] = arith.cmpi sgt, %{{.*}}, %{{.*}} : i32
 // BASE-NEXT: %[[D4:.*]] = arith.subi %{{.*}}, %{{.*}} : i32
-// BASE-NEXT: %[[C4:.*]] = arith.constant 1 : i32
+// BASE-NEXT: %[[C4:.*]] = arith.constant 2 : i32
 // BASE-NEXT: %[[COND4:.*]] = arith.cmpi slt, %[[D4]], %[[C4]] : i32
 //
 // The third module has the same blocks but the vector block 1 does not feed
@@ -58,13 +56,13 @@
 // BASE-NEXT: %[[COND5:.*]] = arith.cmpi slt, %[[D5]], %[[C5]] : i32
 //
 // The fourth module is the nsa_dkv kernel with the ssbuffer.producer_credit
-// attribute of the module. The attribute has the priority over the shape of
-// the pipeline: the credit of the join edge is 2 again.
-// OVR-LABEL: func.func @nsa_dkv_with_credit_override
-// OVR:      %[[S4:.*]] = arith.cmpi sgt, %{{.*}}, %{{.*}} : i32
-// OVR-NEXT: %[[D6:.*]] = arith.subi %{{.*}}, %{{.*}} : i32
-// OVR-NEXT: %[[C6:.*]] = arith.constant 2 : i32
-// OVR-NEXT: %[[COND6:.*]] = arith.cmpi slt, %[[D6]], %[[C6]] : i32
+// attribute of the module. The attribute has the priority over the rule: the
+// credit of the join edge is 2 again.
+// BASE-LABEL: func.func @parallel_nsa_compression_bwd_kernel_dkv
+// BASE:      %[[S4:.*]] = arith.cmpi sgt, %{{.*}}, %{{.*}} : i32
+// BASE-NEXT: %[[D6:.*]] = arith.subi %{{.*}}, %{{.*}} : i32
+// BASE-NEXT: %[[C6:.*]] = arith.constant 2 : i32
+// BASE-NEXT: %[[COND6:.*]] = arith.cmpi slt, %[[D6]], %[[C6]] : i32
 //
 // The fifth module has the same blocks as the first one, but the cube block 2
 // produces the group 5 for the vector block 5: the chain goes on after the
@@ -74,11 +72,11 @@
 // chain away instead of rebalancing it, and the pipeline of the kernels whose
 // join block is in the middle of the chain (the paged decode split kernel and
 // the sparse gqa chunk prefill kernel) becomes slower.
-// MID-LABEL: func.func @kernel_with_join_in_the_middle
-// MID:      %[[S5:.*]] = arith.cmpi sgt, %{{.*}}, %{{.*}} : i32
-// MID-NEXT: %[[D7:.*]] = arith.subi %{{.*}}, %{{.*}} : i32
-// MID-NEXT: %[[C7:.*]] = arith.constant 2 : i32
-// MID-NEXT: %[[COND7:.*]] = arith.cmpi slt, %[[D7]], %[[C7]] : i32
+// BASE-LABEL: func.func @parallel_nsa_compression_bwd_kernel_dkv
+// BASE:      %[[S5:.*]] = arith.cmpi sgt, %{{.*}}, %{{.*}} : i32
+// BASE-NEXT: %[[D7:.*]] = arith.subi %{{.*}}, %{{.*}} : i32
+// BASE-NEXT: %[[C7:.*]] = arith.constant 2 : i32
+// BASE-NEXT: %[[COND7:.*]] = arith.cmpi slt, %[[D7]], %[[C7]] : i32
 
 module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
   func.func @parallel_nsa_compression_bwd_kernel_dkv(%arg0: memref<?xi8>, %arg1: memref<?xi8>, %arg2: memref<?xf16> {tt.divisibility = 16 : i32, tt.tensor_kind = 0 : i32}, %arg3: memref<?xf16> {tt.divisibility = 16 : i32, tt.tensor_kind = 0 : i32}, %arg4: memref<?xf16> {tt.divisibility = 16 : i32, tt.tensor_kind = 1 : i32}, %arg5: i32 {tt.divisibility = 16 : i32}, %arg6: i32 {tt.divisibility = 16 : i32}, %arg7: i32 {tt.divisibility = 16 : i32}, %arg8: i32, %arg9: i32, %arg10: i32, %arg11: i32, %arg12: i32, %arg13: i32) attributes {SyncBlockLockArgIdx = 0 : i64, WorkspaceArgIdx = 1 : i64, global_kernel = "local", mix_mode = "mix", parallel_mode = "simd", ssbuffer.inter_core_buf_count = 2 : i32, ssbuffer.intra_buf_count = 3 : i32} {
@@ -285,7 +283,7 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
 // -----
 
 module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">, ssbuffer.producer_credit = [[3, 2, 2]]} {
-  func.func @nsa_dkv_with_credit_override(%arg0: memref<?xi8>, %arg1: memref<?xi8>, %arg2: memref<?xf16> {tt.divisibility = 16 : i32, tt.tensor_kind = 0 : i32}, %arg3: memref<?xf16> {tt.divisibility = 16 : i32, tt.tensor_kind = 0 : i32}, %arg4: memref<?xf16> {tt.divisibility = 16 : i32, tt.tensor_kind = 1 : i32}, %arg5: i32 {tt.divisibility = 16 : i32}, %arg6: i32 {tt.divisibility = 16 : i32}, %arg7: i32 {tt.divisibility = 16 : i32}, %arg8: i32, %arg9: i32, %arg10: i32, %arg11: i32, %arg12: i32, %arg13: i32) attributes {SyncBlockLockArgIdx = 0 : i64, WorkspaceArgIdx = 1 : i64, global_kernel = "local", mix_mode = "mix", parallel_mode = "simd", ssbuffer.inter_core_buf_count = 2 : i32, ssbuffer.intra_buf_count = 3 : i32} {
+  func.func @parallel_nsa_compression_bwd_kernel_dkv(%arg0: memref<?xi8>, %arg1: memref<?xi8>, %arg2: memref<?xf16> {tt.divisibility = 16 : i32, tt.tensor_kind = 0 : i32}, %arg3: memref<?xf16> {tt.divisibility = 16 : i32, tt.tensor_kind = 0 : i32}, %arg4: memref<?xf16> {tt.divisibility = 16 : i32, tt.tensor_kind = 1 : i32}, %arg5: i32 {tt.divisibility = 16 : i32}, %arg6: i32 {tt.divisibility = 16 : i32}, %arg7: i32 {tt.divisibility = 16 : i32}, %arg8: i32, %arg9: i32, %arg10: i32, %arg11: i32, %arg12: i32, %arg13: i32) attributes {SyncBlockLockArgIdx = 0 : i64, WorkspaceArgIdx = 1 : i64, global_kernel = "local", mix_mode = "mix", parallel_mode = "simd", ssbuffer.inter_core_buf_count = 2 : i32, ssbuffer.intra_buf_count = 3 : i32} {
     %c8192_i32 = arith.constant {ssbuffer.block_id = 8 : i32} 8192 : i32
     %c128_i32 = arith.constant {ssbuffer.block_id = 8 : i32} 128 : i32
     %c0_i32 = arith.constant {ssbuffer.block_id = 8 : i32} 0 : i32
@@ -357,7 +355,7 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">, ssbuffer.prod
 // -----
 
 module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
-  func.func @kernel_with_join_in_the_middle(%arg0: memref<?xi8>, %arg1: memref<?xi8>, %arg2: memref<?xf16> {tt.divisibility = 16 : i32, tt.tensor_kind = 0 : i32}, %arg3: memref<?xf16> {tt.divisibility = 16 : i32, tt.tensor_kind = 0 : i32}, %arg4: memref<?xf16> {tt.divisibility = 16 : i32, tt.tensor_kind = 1 : i32}, %arg5: i32 {tt.divisibility = 16 : i32}, %arg6: i32 {tt.divisibility = 16 : i32}, %arg7: i32 {tt.divisibility = 16 : i32}, %arg8: i32, %arg9: i32, %arg10: i32, %arg11: i32, %arg12: i32, %arg13: i32) attributes {SyncBlockLockArgIdx = 0 : i64, WorkspaceArgIdx = 1 : i64, global_kernel = "local", mix_mode = "mix", parallel_mode = "simd", ssbuffer.inter_core_buf_count = 2 : i32, ssbuffer.intra_buf_count = 3 : i32} {
+  func.func @parallel_nsa_compression_bwd_kernel_dkv(%arg0: memref<?xi8>, %arg1: memref<?xi8>, %arg2: memref<?xf16> {tt.divisibility = 16 : i32, tt.tensor_kind = 0 : i32}, %arg3: memref<?xf16> {tt.divisibility = 16 : i32, tt.tensor_kind = 0 : i32}, %arg4: memref<?xf16> {tt.divisibility = 16 : i32, tt.tensor_kind = 1 : i32}, %arg5: i32 {tt.divisibility = 16 : i32}, %arg6: i32 {tt.divisibility = 16 : i32}, %arg7: i32 {tt.divisibility = 16 : i32}, %arg8: i32, %arg9: i32, %arg10: i32, %arg11: i32, %arg12: i32, %arg13: i32) attributes {SyncBlockLockArgIdx = 0 : i64, WorkspaceArgIdx = 1 : i64, global_kernel = "local", mix_mode = "mix", parallel_mode = "simd", ssbuffer.inter_core_buf_count = 2 : i32, ssbuffer.intra_buf_count = 3 : i32} {
     %c8192_i32 = arith.constant {ssbuffer.block_id = 8 : i32} 8192 : i32
     %c128_i32 = arith.constant {ssbuffer.block_id = 8 : i32} 128 : i32
     %c0_i32 = arith.constant {ssbuffer.block_id = 8 : i32} 0 : i32

@@ -19,15 +19,15 @@
 
 NORM 读取一个完整向量，起点按 32 字节对齐；BRC 只读取一个元素，起点按元素大小对齐。不接收 mask，不更新地址。
 
-**调用示例**
+### `tla.simd.vlds` 调用示例
 
-x_ub 为连续 64 个 float32 元素，起点按 32 字节对齐。
+`input_ub` 为连续 64 个 float32 元素，起点按 32 字节对齐。
 
 ```python
 @tla.jit
-def example(x_ub):
+def load_register_kernel(input_ub):
     with tla.scope.simd():
-        values = tla.simd.vlds(x_ub[0])
+        values = tla.simd.vlds(input_ub[0])
 ```
 
 显式传入 `elem` 时须与缓冲区 dtype 一致。64 位满寄存器的读取范围仍需按目标设备验证。
@@ -55,19 +55,19 @@ def example(x_ub):
 
 两种调用形式为 `vsts(buf[i, ...], values)` 与 `vsts(buf, [i, ...], values)`，偏移单位均为元素。
 
-**调用示例**
+### `tla.simd.vsts` 调用示例
 
 两个 UB 缓冲区均为 64 个 float32 元素。
 
 ```python
 @tla.jit
-def example(x_ub, y_ub):
+def store_register_kernel(input_ub, output_ub):
     with tla.scope.simd():
-        values = tla.simd.vlds(x_ub[0])
-        tla.simd.vsts(y_ub[0], values, dist="NORM_B32")
+        values = tla.simd.vlds(input_ub[0])
+        tla.simd.vsts(output_ub[0], values, dist="NORM_B32")
 ```
 
-**当前实现**
+### `tla.simd.vsts` 当前实现
 
 本版本以表中的同名编译期字符串传递 `dist`，例如 `"NORM_B32"`。64 位满寄存器的写入范围仍需按目标设备验证。
 
@@ -87,16 +87,16 @@ def example(x_ub, y_ub):
 | `mask` | 控制各 lane 是否启用的谓词 | tla.vector / None | 数据类型：<br />B1：int1<br />元素个数：与 `src` 相同 | None 生成全真 mask。 | None |
 | `update` | 请求将存储地址写回 | 编译期 bool | False | True 抛 NotImplementedError。 | False |
 
-**调用示例**
+### `tla.simd.vsstb` 调用示例
 
 源为 FP16 向量；目的缓冲区为二维 UB，stride=16 表示以 32 字节为一块。
 
 ```python
 @tla.jit
-def example(x_ub, y_ub):
+def store_strided_blocks_kernel(input_ub, output_ub):
     with tla.scope.simd():
-        values = tla.simd.vlds(x_ub[0])
-        tla.simd.vsstb(values, y_ub[0, 0], 16)
+        values = tla.simd.vlds(input_ub[0])
+        tla.simd.vsstb(values, output_ub[0, 0], 16)
 ```
 
 ## `tla.simd.pset`
@@ -116,13 +116,13 @@ def example(x_ub, y_ub):
 
 `pset(64)` 只有 32 个谓词元素，不能直接作为 64 元素数据向量的 mask。需要 64 个全真谓词时使用 `pset(32, dist=tla.simd.PAT.ALL)`。
 
-**调用示例**
+### `tla.simd.pset` 调用示例
 
 ```python
 @tla.jit
-def example():
+def create_full_mask_kernel():
     with tla.scope.simd():
-        mask = tla.simd.pset(32, dist=tla.simd.PAT.ALL)
+        active_mask = tla.simd.pset(32, dist=tla.simd.PAT.ALL)
 ```
 
 本版本通过 `tla.simd.PAT` 的同名常量成员指定图样。

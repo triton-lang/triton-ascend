@@ -17,7 +17,7 @@ Returns a TLA JIT function when given `fn`. Calling `tla.jit` with no `fn` retur
 
 `tla.constexpr(value)`
 
-Represents a compile-time value and is the same type as `tl.constexpr`. For example, `def kernel(X, BLOCK: tla.constexpr):` annotates `BLOCK` for use in compile-time expressions such as buffer shapes.
+Represents a compile-time value and is the same type as `tl.constexpr`. For example, `def allocate_tile_kernel(TILE_SIZE: tla.constexpr):` annotates `TILE_SIZE` for use in compile-time expressions such as buffer shapes.
 
 | Parameter | Type | Meaning and constraints | Default |
 | --- | --- | --- | --- |
@@ -27,7 +27,7 @@ Represents a compile-time value and is the same type as `tl.constexpr`. For exam
 
 `tla.program_id(axis)`
 
-Returns the zero-based ID of the current program along the specified launch axis as an int32 scalar `tl.tensor`. For example, `start = tla.program_id(0) * BLOCK` computes the tile start for a one-dimensional grid.
+Returns the zero-based ID of the current program along the specified launch axis as an int32 scalar `tl.tensor`. For example, `block_offset = tla.program_id(0) * BLOCK_SIZE` computes the tile start for a one-dimensional grid.
 
 | Parameter | Type | Meaning and constraints | Default |
 | --- | --- | --- | --- |
@@ -45,7 +45,7 @@ In a Vector scope, returns the zero-based int64 scalar index of the current AIV 
 
 `tla.range(arg1, arg2=None, step=None)`
 
-Creates a runtime `for` loop. `arg1` is the start if `arg2` is supplied, or the exclusive end if it is the only argument, with a start of zero. `step` defaults to 1 and can be any nonzero integer, including a negative one. The spec requires the bounds and step to be compile-time integers. The induction variable is a runtime integer scalar, and the frontend emits a loop in IR without static unrolling. `X` in the example contains at least nine elements.
+Creates a runtime `for` loop. `arg1` is the start if `arg2` is supplied, or the exclusive end if it is the only argument, with a start of zero. `step` defaults to 1 and can be any nonzero integer, including a negative one. The spec requires the bounds and step to be compile-time integers. The induction variable is a runtime integer scalar, and the frontend emits a loop in IR without static unrolling. `input_ptr` in the example contains at least nine elements.
 
 | Parameter | Type | Meaning and constraints | Default |
 | --- | --- | --- | --- |
@@ -54,15 +54,15 @@ Creates a runtime `for` loop. `arg1` is the start if `arg2` is supplied, or the 
 | `step` | Compile-time integer or `None` | Nonzero step, which may be negative. | `None` (step 1) |
 
 ```python
-for i in tla.range(1, 9, 2):
-    value = tla.load_scalar(tla.view(X, (1,), offsets=(i,)))
+for element_index in tla.range(1, 9, 2):
+    element_value = tla.load_scalar(tla.view(input_ptr, (1,), offsets=(element_index,)))
 ```
 
 ## tla.static_range
 
 `tla.static_range(arg1, arg2=None, step=None)`
 
-Fully unrolls a loop in the frontend. The induction variable is a compile-time integer. The arguments follow `tla.range` positional semantics, and all must be compile-time integers when supplied. The step can be negative and must be nonzero. `for i in tla.static_range(4, 0, -2):` expands to two iterations, for `i=4` and `i=2`. The frontend rejects runtime arguments. Large trip counts increase generated code size.
+Fully unrolls a loop in the frontend. The induction variable is a compile-time integer. The arguments follow `tla.range` positional semantics, and all must be compile-time integers when supplied. The step can be negative and must be nonzero. `for element_index in tla.static_range(4, 0, -2):` expands to two iterations, for `element_index = 4` and `element_index = 2`. The frontend rejects runtime arguments. Large trip counts increase generated code size.
 
 | Parameter | Type | Meaning and constraints | Default |
 | --- | --- | --- | --- |
@@ -74,7 +74,7 @@ Fully unrolls a loop in the frontend. The induction variable is a compile-time i
 
 `tla.scope.vector()`
 
-Use `with tla.scope.vector():` to mark a regular AIV region for GM↔UB transfers, control flow, and nested SIMD regions. It takes no arguments, has no `as` binding, and produces no standalone return value. For example, use `tla.load_gm_to_ub(tla.view(X, (64,)), tile_ub)` inside it.
+Use `with tla.scope.vector():` to mark a regular AIV region for GM↔UB transfers, control flow, and nested SIMD regions. It takes no arguments, has no `as` binding, and produces no standalone return value. For example, use `tla.load_gm_to_ub(tla.view(input_ptr, (64,)), tile_ub)` inside it.
 
 ## tla.scope.simd
 
@@ -84,8 +84,8 @@ Use `with tla.scope.simd():` to mark an AIV SIMD vector function (VF). The compi
 
 ```python
 with tla.scope.simd():
-    values = tla.simd.vlds(x_ub[0])
-    tla.simd.vsts(y_ub[0], values)
+    values = tla.simd.vlds(input_ub[0])
+    tla.simd.vsts(output_ub[0], values)
 ```
 
 Each UB buffer in the example holds 64 contiguous float32 elements. The SIMD memory and compute APIs in this reference require a SIMD scope.
@@ -98,7 +98,7 @@ Use `with tla.scope.cube():` to mark an AIC region for L1/L0C allocation, GM→L
 
 ```python
 with tla.scope.cube():
-    tla.cube.mmad(a_l1, b_l1, acc_l0c, clear_accum=True)
+    tla.cube.mmad(left_l1, right_l1, accumulator_l0c, clear_accum=True)
 ```
 
 The example uses populated L1 tiles `a_l1` and `b_l1` and an L0C buffer `acc_l0c` shaped for the product.

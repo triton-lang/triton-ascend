@@ -26,7 +26,7 @@ Multiplies matrices in a Cube scope, updates `acc` in place, and returns `None`.
 
 ```python
 with tla.scope.cube():
-    tla.cube.mmad(a_l1, b_l1, acc_l0c, clear_accum=True)
+    tla.cube.mmad(left_l1, right_l1, accumulator_l0c, clear_accum=True)
 ```
 
 ## tla.copy_l0c_to_ub
@@ -58,17 +58,17 @@ For the layouts and destination selections below, the spec allows all combinatio
 | `NZ2ND` | `ROW_SPLIT` | `(M//2, N)`, with `M` evenly divisible |
 | `NZ2ND` | `COLUMN_SPLIT` | `(M, N//2)`, with `N` a multiple of 32 |
 
-In the example below, `out_ub` is a row-major FP32 UB buffer for the product. After waiting on the producer flag, only AIV sub-block 0 consumes it. For a split, each AIV consumes its own rows or columns after synchronization.
+In the example below, `product_ub` is a row-major FP32 UB buffer for the product. After waiting on the producer flag, only AIV sub-block 0 consumes it. For a split, each AIV consumes its own rows or columns after synchronization.
 
 ```python
 with tla.scope.cube():
-    config: tla.constexpr = tla.FixpipeL0C2UBParams(dma_mode=tla.FixpipeDMAMode.NZ2ND)
-    tla.copy_l0c_to_ub(acc_l0c, out_ub, config)
+    fixpipe_params: tla.constexpr = tla.FixpipeL0C2UBParams(dma_mode=tla.FixpipeDMAMode.NZ2ND)
+    tla.copy_l0c_to_ub(accumulator_l0c, product_ub, fixpipe_params)
     tla.sync.block_set_flag(tla.sync.MODE.BLOCK, tla.sync.PIPE.F, 0)
 with tla.scope.vector():
     tla.sync.block_wait_flag(tla.sync.MODE.BLOCK, tla.sync.PIPE.S, 0)
     if tla.sub_block_id() == 0:
-        tla.store_ub_to_gm(out_ub, tla.view(Y, (M, N)))
+        tla.store_ub_to_gm(product_ub, tla.view(output_ptr, (ROWS, COLS)))
 ```
 
 ## tla.sync.block_set_flag
@@ -104,9 +104,9 @@ For a Vector-to-Cube handoff, only AIV sub-block 0 copies the UB tile into share
 ```python
 with tla.scope.vector():
     if tla.sub_block_id() == 0:
-        tla.copy_ub_to_l1(src_ub, a_l1)
+        tla.copy_ub_to_l1(left_ub, left_l1)
     tla.sync.block_set_flag(tla.sync.MODE.BLOCK, tla.sync.PIPE.MTE3, 0)
 with tla.scope.cube():
     tla.sync.block_wait_flag(tla.sync.MODE.BLOCK, tla.sync.PIPE.S, 0)
-    tla.cube.mmad(a_l1, b_l1, acc_l0c, clear_accum=True)
+    tla.cube.mmad(left_l1, right_l1, accumulator_l0c, clear_accum=True)
 ```

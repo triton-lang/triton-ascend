@@ -24,15 +24,15 @@
 | `real_k` | 实际使用的 K 维长度 | 编译期 int 或 None | None 或 16 的正整数倍，不超过对应 tile 维度 | None 使用全长。 | None |
 | `real_n` | 实际计算的 N 维长度 | 编译期 int 或 None | None 或 16 的正整数倍，不超过对应 tile 维度 | None 使用全长。 | None |
 
-**调用示例**
+### `tla.cube.mmad` 调用示例
 
-A、B 为布局相容的 L1 tile，例如 float16 输入，acc 为 float32 L0C。
+左、右矩阵块位于 L1，例如使用 float16 输入和 float32 L0C 累加器。
 
 ```python
 @tla.jit
-def example(a_l1, b_l1, acc_l0c):
+def matmul_kernel(left_l1, right_l1, accumulator_l0c):
     with tla.scope.cube():
-        tla.cube.mmad(a_l1, b_l1, acc_l0c, clear_accum=True)
+        tla.cube.mmad(left_l1, right_l1, accumulator_l0c, clear_accum=True)
 ```
 
 ## tla.copy_l0c_to_ub
@@ -52,11 +52,11 @@ def example(a_l1, b_l1, acc_l0c):
 | `params.dual_dst_mode` | AIV 目的切分 | tla.FixpipeDualDstMode | NO_DUAL：完整写入单个 UB；ROW_SPLIT：两个 UB 各接收一半行；COLUMN_SPLIT：各接收一半列 | ROW_SPLIT 要求 M 可均分；COLUMN_SPLIT 要求 N 为 32 的倍数；与 dma_mode、sub_block_idx 的互斥见组合表。 | NO_DUAL |
 | `params.sub_block_idx` | 单目标子块 | tla.FixpipeSubBlock / None | SUB_BLOCK_0：第一个 AIV 子块；SUB_BLOCK_1：第二个 AIV 子块；None：不单独选择 | 双目标必须显式设为 None，不能保留默认值。 | SUB_BLOCK_0 |
 
-**约束**
+### `tla.copy_l0c_to_ub` 约束
 
 - 长度：常规子集的 M、N 均为 16 的正整数倍且不超过 65520。
 
-**组合限制（Ascend950，常规浮点子集）**
+### 组合限制（Ascend950，常规浮点子集）
 
 - 以下常规子集中，`pre_quant` 与目的元素类型必须一一对应：`NO_QUANT→FP32`、`F322F16→FP16`、`F322BF16→BF16`。以下组合均允许 `pre_relu=NO_RELU` 或 `NORMAL_RELU`。
 
@@ -72,19 +72,19 @@ def example(a_l1, b_l1, acc_l0c):
 
 - AIC 完成写入后必须建立跨核依赖，再由对应 AIV 子块读取。单目标仅由指定子块消费；双目标分别消费对应行分块或列分块。
 
-**调用示例**
+### `tla.copy_l0c_to_ub` 调用示例
 
-例如在 Cube 域用行主序 FP32 UB `out_ub` 接收积矩阵。AIV 等待生产者标志后，只有子块 0 消费数据。
+例如在 Cube 域用行主序 FP32 UB `product_ub` 接收积矩阵。AIV 等待生产者标志后，只有子块 0 消费数据。
 
 ```python
 with tla.scope.cube():
-    config: tla.constexpr = tla.FixpipeL0C2UBParams(dma_mode=tla.FixpipeDMAMode.NZ2ND)
-    tla.copy_l0c_to_ub(acc_l0c, out_ub, config)
+    fixpipe_params: tla.constexpr = tla.FixpipeL0C2UBParams(dma_mode=tla.FixpipeDMAMode.NZ2ND)
+    tla.copy_l0c_to_ub(accumulator_l0c, product_ub, fixpipe_params)
     tla.sync.block_set_flag(tla.sync.MODE.BLOCK, tla.sync.PIPE.F, 0)
 with tla.scope.vector():
     tla.sync.block_wait_flag(tla.sync.MODE.BLOCK, tla.sync.PIPE.S, 0)
     if tla.sub_block_id() == 0:
-        tla.store_ub_to_gm(out_ub, tla.view(Y, (M, N)))
+        tla.store_ub_to_gm(product_ub, tla.view(output_ptr, (ROWS, COLS)))
 ```
 
 ## tla.sync.block_set_flag
@@ -101,20 +101,20 @@ with tla.scope.vector():
 | `pipe` | 同步关联的流水线 | 编译期 tla.sync.PIPE | S / V / M / MTE1 / MTE2 / MTE3 / F | Vector：S / V / MTE2 / MTE3。Cube：S / M / MTE1 / MTE2 / MTE3 / F。 | 必填 |
 | `flagid` | 同步标志编号 | int / 标量整数 tl.tensor | 0 至 15。INTRA 在 Cube 上可到 31。 | 运行时整数转换为 int64，由调用者保证范围；bool 不合法。 | 必填 |
 
-**调用示例**
+### `tla.sync.block_set_flag` 调用示例
 
 Vector 写入 L1 后发出标志，Cube 等待同一个标志后读取。
 
 ```python
 @tla.jit
-def handoff(src_ub, dst_l1, acc_l0c, rhs_l1):
+def matmul_with_handoff_kernel(left_ub, left_l1, accumulator_l0c, right_l1):
     with tla.scope.vector():
         if tla.sub_block_id() == 0:
-            tla.copy_ub_to_l1(src_ub, dst_l1)
+            tla.copy_ub_to_l1(left_ub, left_l1)
         tla.sync.block_set_flag(tla.sync.MODE.BLOCK, tla.sync.PIPE.MTE3, 0)
     with tla.scope.cube():
         tla.sync.block_wait_flag(tla.sync.MODE.BLOCK, tla.sync.PIPE.S, 0)
-        tla.cube.mmad(dst_l1, rhs_l1, acc_l0c, clear_accum=True)
+        tla.cube.mmad(left_l1, right_l1, accumulator_l0c, clear_accum=True)
 ```
 
 ## tla.sync.block_wait_flag
@@ -131,6 +131,6 @@ def handoff(src_ub, dst_l1, acc_l0c, rhs_l1):
 | `pipe` | 同步关联的流水线 | 编译期 tla.sync.PIPE | S / V / M / MTE1 / MTE2 / MTE3 / F | Vector：S / V / MTE2 / MTE3。Cube：S / M / MTE1 / MTE2 / MTE3 / F。 | 必填 |
 | `flagid` | 同步标志编号 | int / 标量整数 tl.tensor | 0 至 15。INTRA 在 Cube 上可到 31。 | 运行时整数转换为 int64，由调用者保证范围；bool 不合法。 | 必填 |
 
-**调用示例**
+### `tla.sync.block_wait_flag` 调用示例
 
 使用 `block_set_flag` 小节中的同一个 Vector→Cube 交接示例。

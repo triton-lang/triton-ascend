@@ -1,12 +1,12 @@
 # SIMD compute and conversion
 
-Call these APIs inside `tla.scope.simd()`. The types and predication requirements below follow the Ascend 950 (RegBase) spec. Vector lane counts are at most 256, 128, 64, and 64 for 8-, 16-, 32-, and supported 64-bit elements, respectively. The snippets use registers such as `a`, `b`, and `acc` loaded with `vlds`.
+Call these APIs inside `tla.scope.simd()`. The types and predication requirements below follow the Ascend 950 (RegBase) spec. Vector lane counts are at most 256, 128, 64, and 64 for 8-, 16-, 32-, and supported 64-bit elements, respectively. The examples use vector registers loaded with `vlds`.
 
 ## `tla.simd.vadd`
 
 `tla.simd.vadd(src0, src1, mask=None, mode=tla.simd.MODE.ZEROING)`
 
-Computes `src0 + src1` per lane and returns a same-type vector. For example, `result = tla.simd.vadd(a, b)`.
+Computes `src0 + src1` per lane and returns a same-type vector. For example, `sum_values = tla.simd.vadd(left_values, right_values)`.
 
 **IR**. `ave.hir.vadd`.
 
@@ -17,7 +17,7 @@ Computes `src0 + src1` per lane and returns a same-type vector. For example, `re
 | `mask` | `tla.vector` or `None` | Int1 predicate with the same lane count as `src0`. `None` enables all lanes. | `None` |
 | `mode` | Compile-time `tla.simd.MODE` | The spec defines `ZEROING` to fill unwritten lanes with zero and `MERGING` to preserve the initialized destination. | `MODE.ZEROING` |
 
-**Current implementation**
+### Current implementation of `tla.simd.vadd`
 
 This release merges inactive lanes with zero. The 64-bit entries are spec limits. Device coverage of dtype, mask, and mode combinations remains to be verified.
 
@@ -25,7 +25,7 @@ This release merges inactive lanes with zero. The 64-bit entries are spec limits
 
 `tla.simd.vsub(lhs, rhs, mask=None, mode=tla.simd.MODE.ZEROING)`
 
-Subtracts `rhs` from `lhs` per lane and returns a same-type vector. Integer results wrap at the element width. For example, `result = tla.simd.vsub(a, b)`.
+Subtracts `rhs` from `lhs` per lane and returns a same-type vector. Integer results wrap at the element width. For example, `differences = tla.simd.vsub(left_values, right_values)`.
 
 **IR**. `ave.hir.vsub`.
 
@@ -36,7 +36,7 @@ Subtracts `rhs` from `lhs` per lane and returns a same-type vector. Integer resu
 | `mask` | `tla.vector` or `None` | Int1 predicate with the same lane count as `lhs`. `None` enables all lanes. | `None` |
 | `mode` | Compile-time `tla.simd.MODE` | The spec defines `ZEROING` to fill unwritten lanes with zero and `MERGING` to preserve the initialized destination. | `MODE.ZEROING` |
 
-**Current implementation**
+### Current implementation of `tla.simd.vsub`
 
 This release merges inactive lanes with zero. The 64-bit entries are spec limits. Device coverage of dtype, mask, and mode combinations remains to be verified.
 
@@ -44,7 +44,7 @@ This release merges inactive lanes with zero. The 64-bit entries are spec limits
 
 `tla.simd.vmul(lhs, rhs, mask=None, mode=tla.simd.MODE.ZEROING)`
 
-Multiplies the operand values per lane and returns a same-type vector. Integer results wrap at the element width. For example, `result = tla.simd.vmul(a, b)`.
+Multiplies the operand values per lane and returns a same-type vector. Integer results wrap at the element width. For example, `products = tla.simd.vmul(left_values, right_values)`.
 
 **IR**. `ave.hir.vmul`.
 
@@ -55,7 +55,7 @@ Multiplies the operand values per lane and returns a same-type vector. Integer r
 | `mask` | `tla.vector` or `None` | Int1 predicate with the same lane count as `lhs`. `None` enables all lanes. | `None` |
 | `mode` | Compile-time `tla.simd.MODE` | The spec defines `ZEROING` to fill unwritten lanes with zero and `MERGING` to preserve the initialized destination. | `MODE.ZEROING` |
 
-**Current implementation**
+### Current implementation of `tla.simd.vmul`
 
 This release merges inactive lanes with zero. The 64-bit entries are spec limits. Device coverage of dtype, mask, and mode combinations remains to be verified.
 
@@ -63,7 +63,7 @@ This release merges inactive lanes with zero. The 64-bit entries are spec limits
 
 `tla.simd.vmula(acc, src0, src1, mask=None, mode=tla.simd.MODE.ZEROING)`
 
-Computes `acc + src0 * src1` per lane and returns a same-type vector. Ordinary types are int16, uint16, int32, uint32, float16, bfloat16, and float32. `MERGING` takes inactive lanes from `acc`. For example, `result = tla.simd.vmula(acc, a, b, mask=mask, mode=tla.simd.MODE.MERGING)`.
+Computes `acc + src0 * src1` per lane and returns a same-type vector. Ordinary types are int16, uint16, int32, uint32, float16, bfloat16, and float32. `MERGING` takes inactive lanes from `acc`. For example, `accumulated_values = tla.simd.vmula(accumulator, left_values, right_values, mask=active_mask, mode=tla.simd.MODE.MERGING)`.
 
 **IR**. `ave.hir.vmula`, `ave.hir.vsel`.
 
@@ -96,9 +96,9 @@ Divides `src0` by `src1` per lane and returns a same-type vector. Supports float
 | `None`, `tla.simd.PRECISION.FTZ_TRUE` | Ordinary path, using a hardware instruction for floats. FTZ means flush-to-zero for subnormal values. |
 | `tla.simd.PRECISION.EXACT`, `tla.simd.PRECISION.VDIV_0ULP_FTZ_TRUE` | High-precision 0 ULP FTZ path, for float32 only. |
 
-For example, use `result = tla.simd.vdiv(a, b, precision=tla.simd.PRECISION.EXACT)` for float32 registers.
+For example, use `quotients = tla.simd.vdiv(numerators, denominators, precision=tla.simd.PRECISION.EXACT)` for float32 registers.
 
-**Current implementation**
+### Current implementation of `tla.simd.vdiv`
 
 This release merges inactive lanes with zero.
 
@@ -106,7 +106,7 @@ This release merges inactive lanes with zero.
 
 `tla.simd.vmax(src0, src1, mask=None, mode=tla.simd.MODE.ZEROING)`
 
-Takes the larger value per lane and returns a same-type vector. Unsigned integers are compared as unsigned values. For example, `result = tla.simd.vmax(a, b)`.
+Takes the larger value per lane and returns a same-type vector. Unsigned integers are compared as unsigned values. For example, `max_values = tla.simd.vmax(left_values, right_values)`.
 
 **IR**. `ave.hir.vmax`, `ave.hir.vumax`.
 
@@ -117,7 +117,7 @@ Takes the larger value per lane and returns a same-type vector. Unsigned integer
 | `mask` | `tla.vector` or `None` | Int1 predicate with the same lane count as `src0`. `None` enables all lanes. | `None` |
 | `mode` | Compile-time `tla.simd.MODE` | The spec defines `ZEROING` to fill unwritten lanes with zero and `MERGING` to preserve the initialized destination. | `MODE.ZEROING` |
 
-**Current implementation**
+### Current implementation of `tla.simd.vmax`
 
 This release merges inactive lanes with zero.
 
@@ -125,7 +125,7 @@ This release merges inactive lanes with zero.
 
 `tla.simd.vexp(src, mask=None, mode=tla.simd.MODE.ZEROING, precision=None)`
 
-Computes the natural exponential `exp(src)` per active lane and returns a same-type vector. For example, `result = tla.simd.vexp(a)`.
+Computes the natural exponential `exp(src)` per active lane and returns a same-type vector. For example, `exp_values = tla.simd.vexp(input_values)`.
 
 **IR**. `ave.hir.vexp`.
 
@@ -136,7 +136,7 @@ Computes the natural exponential `exp(src)` per active lane and returns a same-t
 | `mode` | Compile-time `tla.simd.MODE` | The spec defines `ZEROING` to fill unwritten lanes with zero and `MERGING` to preserve the initialized destination. | `MODE.ZEROING` |
 | `precision` | Compile-time `tla.simd.PRECISION` or `None` | Use `None` or `FTZ_TRUE` for the hardware SFU. The supported path flushes subnormals to zero. | `None` |
 
-**Current implementation**
+### Current implementation of `tla.simd.vexp`
 
 This release merges inactive lanes with zero.
 
@@ -155,7 +155,7 @@ Broadcasts `scalar` to a full register of the specified `dtype`. `scalar` can be
 | `mask` | `tla.vector` or `None` | Int1 predicate with the same lane count as the returned vector. `None` enables all lanes. | `None` |
 | `mode` | Compile-time `tla.simd.MODE` | The spec defines `ZEROING` to fill unwritten lanes with zero and `MERGING` to preserve the initialized destination. | `MODE.ZEROING` |
 
-**Current implementation**
+### Current implementation of `tla.simd.vdup`
 
 This release merges inactive lanes with zero.
 
@@ -163,7 +163,7 @@ This release merges inactive lanes with zero.
 
 `tla.simd.vdupv(src, mask=None, pos=tla.simd.POS.LOWEST, mode=tla.simd.MODE.ZEROING)`
 
-Broadcasts one lane of `src` and returns a same-type vector. `pos` selects `POS.LOWEST` (lane 0, the default) or `POS.HIGHEST` (last lane). For example, `result = tla.simd.vdupv(a, pos=tla.simd.POS.HIGHEST)`.
+Broadcasts one lane of `src` and returns a same-type vector. `pos` selects `POS.LOWEST` (lane 0, the default) or `POS.HIGHEST` (last lane). For example, `broadcast_values = tla.simd.vdupv(input_values, pos=tla.simd.POS.HIGHEST)`.
 
 **IR**. `ave.hir.vector_broadcast`.
 
@@ -174,7 +174,7 @@ Broadcasts one lane of `src` and returns a same-type vector. `pos` selects `POS.
 | `pos` | Compile-time `tla.simd.POS` | `LOWEST` selects the first lane. `HIGHEST` selects the last lane. | `POS.LOWEST` |
 | `mode` | Compile-time `tla.simd.MODE` | The spec defines `ZEROING` to fill unwritten lanes with zero and `MERGING` to preserve the initialized destination. | `MODE.ZEROING` |
 
-**Current implementation**
+### Current implementation of `tla.simd.vdupv`
 
 This release merges inactive lanes with zero.
 
@@ -182,7 +182,7 @@ This release merges inactive lanes with zero.
 
 `tla.simd.vcadd(src, mask=None, mode=tla.simd.MODE.ZEROING)`
 
-Sums all active lanes into lane 0 of a same-type vector and zeroes the remaining lanes. The spec confirms 64-lane int32 and float32. Support on Ascend 960 (A6) still needs verification. `mode` supports only `ZEROING`. Floating-point addition follows the hardware reduction order. For example, use `summed = tla.simd.vcadd(a)` and `vsts(..., dist="ONEPT_B32")` to store lane 0.
+Sums all active lanes into lane 0 of a same-type vector and zeroes the remaining lanes. The spec confirms 64-lane int32 and float32. Support on Ascend 960 (A6) still needs verification. `mode` supports only `ZEROING`. Floating-point addition follows the hardware reduction order. For example, use `lane_sum = tla.simd.vcadd(input_values)` and `vsts(..., dist="ONEPT_B32")` to store lane 0.
 
 **IR**. `ave.hir.reduction`.
 
@@ -196,7 +196,7 @@ Sums all active lanes into lane 0 of a same-type vector and zeroes the remaining
 
 `tla.simd.vcmax(src, mask=None, mode=tla.simd.MODE.ZEROING)`
 
-Places the maximum active value in lane 0 of a same-type result. Read only lane 0 as the reduction result. Supports int8/16/32, uint8/16/32, float16, bfloat16, and float32. For example, `largest = tla.simd.vcmax(a, mask=mask)`.
+Places the maximum active value in lane 0 of a same-type result. Read only lane 0 as the reduction result. Supports int8/16/32, uint8/16/32, float16, bfloat16, and float32. For example, `lane_max = tla.simd.vcmax(input_values, mask=active_mask)`.
 
 **IR**. `ave.hir.reduction`.
 
@@ -206,7 +206,7 @@ Places the maximum active value in lane 0 of a same-type result. Read only lane 
 | `mask` | `tla.vector` or `None` | Int1 predicate with the same lane count as `src`. `None` enables all lanes. | `None` |
 | `mode` | Compile-time `tla.simd.MODE` | The spec defines `ZEROING` to fill unwritten lanes with zero and `MERGING` to preserve the initialized destination. Lane 0 always receives the reduction result. | `MODE.ZEROING` |
 
-**Current implementation**
+### Current implementation of `tla.simd.vcmax`
 
 This release accepts only `MODE.ZEROING`.
 
@@ -225,13 +225,13 @@ Compares two vectors per lane and returns an int1 predicate with the same lane c
 | `mask` | `tla.vector` or `None` | Int1 predicate with the same lane count as `src0`. Inactive lanes return false. | `None` |
 | `op` | Compile-time `tla.simd.CMP` | `EQ`, `NE`, `GT`, `GE`, `LT`, `LE`, `UGT`, `UGE`, `ULT`, or `ULE`. Ordered forms follow the dtype. The explicit unsigned forms only accept integers. | `CMP.EQ` |
 
-For example, `greater = tla.simd.vcmp(a, b, mask=mask, op=tla.simd.CMP.GT)`. If the first four lanes of `a` are `[4, 1, 4, 1]`, those of `b` are `[2, 2, 2, 2]`, and the mask is `[true, true, false, false]`, these four result lanes are `[true, false, false, false]`.
+For example, `greater_mask = tla.simd.vcmp(left_values, right_values, mask=active_mask, op=tla.simd.CMP.GT)`. If the first four lanes of `left_values` are `[4, 1, 4, 1]`, those of `right_values` are `[2, 2, 2, 2]`, and `active_mask` is `[true, true, false, false]`, these four result lanes are `[true, false, false, false]`.
 
 ## `tla.simd.vsel`
 
 `tla.simd.vsel(mask, true_val, false_val)`
 
-Selects `true_val` on true lanes and `false_val` on false lanes. The required int1 `mask` must match the lane count of both value vectors. Both values and the result have the same type. For example, `result = tla.simd.vsel(greater, a, b)`.
+Selects `true_val` on true lanes and `false_val` on false lanes. The required int1 `mask` must match the lane count of both value vectors. Both values and the result have the same type. For example, `selected_values = tla.simd.vsel(greater_mask, left_values, right_values)`.
 
 **IR**. `ave.hir.vsel`.
 
@@ -245,7 +245,7 @@ Selects `true_val` on true lanes and `false_val` on false lanes. The required in
 
 `tla.simd.vdintlv(src1, src2)`
 
-Logically concatenates two same-type registers and returns vectors of their even and odd positions as `(even, odd)`. Each result has the same type as the inputs. Supports int8/16/32, uint8/16/32, float8e4nv, float8e5, float16, bfloat16, and float32. For example, `even, odd = tla.simd.vdintlv(a, b)` gives `[a0, a2, ... , b0, b2, ...]` and `[a1, a3, ... , b1, b3, ...]`.
+Logically concatenates two same-type registers and returns vectors of their even and odd positions as `(even, odd)`. Each result has the same type as the inputs. Supports int8/16/32, uint8/16/32, float8e4nv, float8e5, float16, bfloat16, and float32. For example, `even_values, odd_values = tla.simd.vdintlv(first_values, second_values)` puts the even lanes from each input in `even_values` and the odd lanes in `odd_values`.
 
 **IR**. `ave.hir.vdintlv`.
 
@@ -301,8 +301,8 @@ Keep the default for arguments that have no effect for a type pair. The exact la
 | `Z` | Toward zero |
 | `O` | Preserve exact values. Otherwise truncate toward zero and set the low bit of the retained mantissa. |
 
-`ROUND.O` specifies rounding and `PART.ODD` selects lane slots. With float32→float16, `1 + 2^-12` rounds to `1 + 2^-10` under O and to `1` under R. Both preserve an exact `1`. For example, `result = tla.simd.vcvt(a, tl.float16, part=tla.simd.PART.ODD)` writes converted float32 values into the odd lanes of the FP16 result.
+`ROUND.O` specifies rounding and `PART.ODD` selects lane slots. With float32→float16, `1 + 2^-12` rounds to `1 + 2^-10` under O and to `1` under R. Both preserve an exact `1`. For example, `float16_values = tla.simd.vcvt(input_values, tl.float16, part=tla.simd.PART.ODD)` writes converted float32 values into the odd lanes of the FP16 result.
 
-**Current implementation**
+### Current implementation of `tla.simd.vcvt`
 
 This release accepts only `MODE.ZEROING`. The type-pair and rounding tables define the supported spec combinations. See [SIMD-023](https://github.com/patchliu/tla-spec/blob/842a14b79462253dc5eea0af8b55176c60787960/tracking/simd.md#simd-023) for target validation and diagnostics.

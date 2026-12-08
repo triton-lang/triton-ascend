@@ -48,26 +48,27 @@ from triton.language.extra import tla
 
 
 @tla.jit
-def vector_add(A, B, C, BLOCK: tla.constexpr):
-    start = tla.program_id(0) * BLOCK
+def add_kernel(left_ptr, right_ptr, output_ptr, BLOCK_SIZE: tla.constexpr):
+    block_offset = tla.program_id(0) * BLOCK_SIZE
     with tla.scope.vector():
-        a_ub = tla.alloc((BLOCK,), tl.float32)
-        b_ub = tla.alloc((BLOCK,), tl.float32)
-        c_ub = tla.alloc((BLOCK,), tl.float32)
-        tla.load_gm_to_ub(tla.view(A, (BLOCK,), offsets=(start,)), a_ub)
-        tla.load_gm_to_ub(tla.view(B, (BLOCK,), offsets=(start,)), b_ub)
+        left_ub = tla.alloc((BLOCK_SIZE,), tl.float32)
+        right_ub = tla.alloc((BLOCK_SIZE,), tl.float32)
+        sum_ub = tla.alloc((BLOCK_SIZE,), tl.float32)
+        tla.load_gm_to_ub(tla.view(left_ptr, (BLOCK_SIZE,), offsets=(block_offset,)), left_ub)
+        tla.load_gm_to_ub(tla.view(right_ptr, (BLOCK_SIZE,), offsets=(block_offset,)), right_ub)
         with tla.scope.simd():
-            a = tla.simd.vlds(a_ub[0])
-            b = tla.simd.vlds(b_ub[0])
-            tla.simd.vsts(c_ub[0], tla.simd.vadd(a, b))
-        tla.store_ub_to_gm(c_ub, tla.view(C, (BLOCK,), offsets=(start,)))
+            left_values = tla.simd.vlds(left_ub[0])
+            right_values = tla.simd.vlds(right_ub[0])
+            sum_values = tla.simd.vadd(left_values, right_values)
+            tla.simd.vsts(sum_ub[0], sum_values)
+        tla.store_ub_to_gm(sum_ub, tla.view(output_ptr, (BLOCK_SIZE,), offsets=(block_offset,)))
 
 
-a = torch.randn(1024, dtype=torch.float32, device="npu")
-b = torch.randn_like(a)
-c = torch.empty_like(a)
-vector_add[(16,)](a, b, c, BLOCK=64)
-torch.testing.assert_close(c, a + b)
+left_input = torch.randn(1024, dtype=torch.float32, device="npu")
+right_input = torch.randn_like(left_input)
+output = torch.empty_like(left_input)
+add_kernel[(16,)](left_input, right_input, output, BLOCK_SIZE=64)
+torch.testing.assert_close(output, left_input + right_input)
 ```
 
 形状、数据类型、对齐要求、掩码与同步配置见 {doc}`../python-api/tla`。

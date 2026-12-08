@@ -17,20 +17,20 @@
 | `mask` | 控制各 lane 是否启用的谓词 | tla.vector / None | 数据类型：<br />B1：int1<br />元素个数：与 `src0` 相同 | None 生成全真 mask。 | None |
 | `mode` | 未写入位置的处理方式 | 编译期 tla.simd.MODE 枚举 | MODE.ZEROING / MODE.MERGING | ZEROING：未写入位置填 0；MERGING：保留目标向量对应位置的原值，目标须已初始化。 | MODE.ZEROING |
 
-**调用示例**
+### `tla.simd.vadd` 调用示例
 
 输入为各含 64 个 float32 元素的连续 UB 缓冲区。
 
 ```python
 @tla.jit
-def example(a_ub, b_ub):
+def vadd_kernel(left_ub, right_ub):
     with tla.scope.simd():
-        a = tla.simd.vlds(a_ub[0])
-        b = tla.simd.vlds(b_ub[0])
-        result = tla.simd.vadd(a, b)
+        left_values = tla.simd.vlds(left_ub[0])
+        right_values = tla.simd.vlds(right_ub[0])
+        sum_values = tla.simd.vadd(left_values, right_values)
 ```
 
-**当前实现**
+### `tla.simd.vadd` 当前实现
 
 本版本的 `MERGING` 使用零值合并，非活跃 lane 不保留旧目标值。
 
@@ -51,20 +51,20 @@ def example(a_ub, b_ub):
 | `mask` | 控制各 lane 是否启用的谓词 | tla.vector / None | 数据类型：<br />B1：int1<br />元素个数：与 `lhs` 相同 | None 生成全真 mask。 | None |
 | `mode` | 未写入位置的处理方式 | 编译期 tla.simd.MODE 枚举 | MODE.ZEROING / MODE.MERGING | ZEROING：未写入位置填 0；MERGING：保留目标向量对应位置的原值，目标须已初始化。 | MODE.ZEROING |
 
-**调用示例**
+### `tla.simd.vsub` 调用示例
 
 输入为各含 64 个 float32 元素的连续 UB 缓冲区。
 
 ```python
 @tla.jit
-def example(a_ub, b_ub):
+def vsub_kernel(left_ub, right_ub):
     with tla.scope.simd():
-        a = tla.simd.vlds(a_ub[0])
-        b = tla.simd.vlds(b_ub[0])
-        result = tla.simd.vsub(a, b)
+        left_values = tla.simd.vlds(left_ub[0])
+        right_values = tla.simd.vlds(right_ub[0])
+        differences = tla.simd.vsub(left_values, right_values)
 ```
 
-**当前实现**
+### `tla.simd.vsub` 当前实现
 
 本版本的 `MERGING` 使用零值合并，非活跃 lane 不保留旧目标值。
 
@@ -85,20 +85,20 @@ def example(a_ub, b_ub):
 | `mask` | 控制各 lane 是否启用的谓词 | tla.vector / None | 数据类型：<br />B1：int1<br />元素个数：与 `lhs` 相同 | None 生成全真 mask。 | None |
 | `mode` | 未写入位置的处理方式 | 编译期 tla.simd.MODE 枚举 | MODE.ZEROING / MODE.MERGING | ZEROING：未写入位置填 0；MERGING：保留目标向量对应位置的原值，目标须已初始化。 | MODE.ZEROING |
 
-**调用示例**
+### `tla.simd.vmul` 调用示例
 
 输入为各含 64 个 float32 元素的连续 UB 缓冲区。
 
 ```python
 @tla.jit
-def example(a_ub, b_ub):
+def vmul_kernel(left_ub, right_ub):
     with tla.scope.simd():
-        a = tla.simd.vlds(a_ub[0])
-        b = tla.simd.vlds(b_ub[0])
-        result = tla.simd.vmul(a, b)
+        left_values = tla.simd.vlds(left_ub[0])
+        right_values = tla.simd.vlds(right_ub[0])
+        products = tla.simd.vmul(left_values, right_values)
 ```
 
-**当前实现**
+### `tla.simd.vmul` 当前实现
 
 本版本的 `MERGING` 使用零值合并，非活跃 lane 不保留旧目标值。
 
@@ -120,18 +120,18 @@ def example(a_ub, b_ub):
 | `mask` | 控制各 lane 是否启用的谓词 | tla.vector / None | 数据类型：<br />B1：int1<br />元素个数：与 `acc` 相同 | None 生成全真 mask。 | None |
 | `mode` | 未写入位置的处理方式 | 编译期 tla.simd.MODE 枚举 | MODE.ZEROING / MODE.MERGING | ZEROING：未写入位置填 0；MERGING：保留目标向量对应位置的原值，由 `acc` 提供。 | MODE.ZEROING |
 
-**调用示例**
+### `tla.simd.vmula` 调用示例
 
 输入为各含 64 个 float32 元素的连续 UB 缓冲区。
 
 ```python
 @tla.jit
-def example(a_ub, b_ub, c_ub):
+def vmula_kernel(accumulator_ub, left_ub, right_ub):
     with tla.scope.simd():
-        a = tla.simd.vlds(a_ub[0])
-        b = tla.simd.vlds(b_ub[0])
-        c = tla.simd.vlds(c_ub[0])
-        result = tla.simd.vmula(a, b, c)
+        accumulator = tla.simd.vlds(accumulator_ub[0])
+        left_values = tla.simd.vlds(left_ub[0])
+        right_values = tla.simd.vlds(right_ub[0])
+        accumulated_values = tla.simd.vmula(accumulator, left_values, right_values)
 ```
 
 本版本由 `acc` 提供非活跃位置的旧值。
@@ -152,20 +152,20 @@ def example(a_ub, b_ub, c_ub):
 | `mode` | 未写入位置的处理方式 | 编译期 tla.simd.MODE 枚举 | MODE.ZEROING / MODE.MERGING | ZEROING：未写入位置填 0；MERGING：保留目标向量对应位置的原值，目标须已初始化。 | MODE.ZEROING |
 | `precision` | 精度和 FTZ 方式 | 编译期 tla.simd.PRECISION 枚举或 None | None / PRECISION.FTZ_TRUE / PRECISION.EXACT / `PRECISION.VDIV_0ULP_FTZ_TRUE` | 仅接受上述枚举成员或 None。None 与 FTZ_TRUE 使用默认路径；EXACT / `VDIV_0ULP_FTZ_TRUE` 仅支持 float32。 | None |
 
-**调用示例**
+### `tla.simd.vdiv` 调用示例
 
 输入为各含 64 个 float32 元素的连续 UB 缓冲区。 示例使用非零的除数。
 
 ```python
 @tla.jit
-def example(a_ub, b_ub):
+def vdiv_kernel(numerator_ub, denominator_ub):
     with tla.scope.simd():
-        a = tla.simd.vlds(a_ub[0])
-        b = tla.simd.vlds(b_ub[0])
-        result = tla.simd.vdiv(a, b, precision=tla.simd.PRECISION.FTZ_TRUE)
+        numerators = tla.simd.vlds(numerator_ub[0])
+        denominators = tla.simd.vlds(denominator_ub[0])
+        quotients = tla.simd.vdiv(numerators, denominators, precision=tla.simd.PRECISION.FTZ_TRUE)
 ```
 
-**当前实现**
+### `tla.simd.vdiv` 当前实现
 
 本版本的 `MERGING` 使用零值合并，非活跃 lane 不保留旧目标值。
 
@@ -184,20 +184,20 @@ def example(a_ub, b_ub):
 | `mask` | 控制各 lane 是否启用的谓词 | tla.vector / None | 数据类型：<br />B1：int1<br />元素个数：与 `src0` 相同 | None 生成全真 mask。 | None |
 | `mode` | 未写入位置的处理方式 | 编译期 tla.simd.MODE 枚举 | MODE.ZEROING / MODE.MERGING | ZEROING：未写入位置填 0；MERGING：保留目标向量对应位置的原值，目标须已初始化。 | MODE.ZEROING |
 
-**调用示例**
+### `tla.simd.vmax` 调用示例
 
 输入为各含 64 个 float32 元素的连续 UB 缓冲区。
 
 ```python
 @tla.jit
-def example(a_ub, b_ub):
+def vmax_kernel(left_ub, right_ub):
     with tla.scope.simd():
-        a = tla.simd.vlds(a_ub[0])
-        b = tla.simd.vlds(b_ub[0])
-        result = tla.simd.vmax(a, b)
+        left_values = tla.simd.vlds(left_ub[0])
+        right_values = tla.simd.vlds(right_ub[0])
+        max_values = tla.simd.vmax(left_values, right_values)
 ```
 
-**当前实现**
+### `tla.simd.vmax` 当前实现
 
 本版本的 `MERGING` 使用零值合并，非活跃 lane 不保留旧目标值。
 
@@ -216,19 +216,19 @@ def example(a_ub, b_ub):
 | `mode` | 未写入位置的处理方式 | 编译期 tla.simd.MODE 枚举 | MODE.ZEROING / MODE.MERGING | ZEROING：未写入位置填 0；MERGING：保留目标向量对应位置的原值，目标须已初始化。 | MODE.ZEROING |
 | `precision` | 精度和 FTZ 方式 | 编译期 tla.simd.PRECISION 枚举或 None | None / PRECISION.FTZ_TRUE | 仅接受上述枚举成员或 None，均使用目标 SFU；不支持保留非规格化数的精度路径。 | None |
 
-**调用示例**
+### `tla.simd.vexp` 调用示例
 
 输入为各含 64 个 float32 元素的连续 UB 缓冲区。
 
 ```python
 @tla.jit
-def example(a_ub):
+def vexp_kernel(input_ub):
     with tla.scope.simd():
-        a = tla.simd.vlds(a_ub[0])
-        result = tla.simd.vexp(a, precision=tla.simd.PRECISION.FTZ_TRUE)
+        input_values = tla.simd.vlds(input_ub[0])
+        exp_values = tla.simd.vexp(input_values, precision=tla.simd.PRECISION.FTZ_TRUE)
 ```
 
-**当前实现**
+### `tla.simd.vexp` 当前实现
 
 本版本的 `MERGING` 使用零值合并，非活跃 lane 不保留旧目标值。
 
@@ -249,16 +249,16 @@ def example(a_ub):
 | `mask` | 控制各 lane 是否启用的谓词 | tla.vector / None | 数据类型：<br />B1：int1<br />元素个数：与返回向量相同 | None 生成全真 mask。 | None |
 | `mode` | 未写入位置的处理方式 | 编译期 tla.simd.MODE 枚举 | MODE.ZEROING / MODE.MERGING | ZEROING：未写入位置填 0；MERGING：保留目标向量对应位置的原值，目标须已初始化。 | MODE.ZEROING |
 
-**调用示例**
+### `tla.simd.vdup` 调用示例
 
 ```python
 @tla.jit
-def example():
+def vdup_kernel():
     with tla.scope.simd():
-        tile = tla.simd.vdup(1.0, tl.float32)
+        ones = tla.simd.vdup(1.0, tl.float32)
 ```
 
-**当前实现**
+### `tla.simd.vdup` 当前实现
 
 本版本的 `MERGING` 使用零值合并，非活跃 lane 不保留旧目标值。
 
@@ -277,19 +277,19 @@ def example():
 | `pos` | 选择广播的源 lane | 编译期 tla.simd.POS 枚举 | POS.LOWEST / POS.HIGHEST | 仅接受 POS 枚举成员。选择原向量的第一个或最后一个 lane。 | POS.LOWEST |
 | `mode` | 未写入位置的处理方式 | 编译期 tla.simd.MODE 枚举 | MODE.ZEROING / MODE.MERGING | ZEROING：未写入位置填 0；MERGING：保留目标向量对应位置的原值，目标须已初始化。 | MODE.ZEROING |
 
-**调用示例**
+### `tla.simd.vdupv` 调用示例
 
 输入为各含 64 个 float32 元素的连续 UB 缓冲区。
 
 ```python
 @tla.jit
-def example(a_ub):
+def vdupv_kernel(input_ub):
     with tla.scope.simd():
-        a = tla.simd.vlds(a_ub[0])
-        result = tla.simd.vdupv(a, pos=tla.simd.POS.LOWEST)
+        input_values = tla.simd.vlds(input_ub[0])
+        broadcast_values = tla.simd.vdupv(input_values, pos=tla.simd.POS.LOWEST)
 ```
 
-**当前实现**
+### `tla.simd.vdupv` 当前实现
 
 本版本的 `MERGING` 使用零值合并，非活跃 lane 不保留旧目标值。
 
@@ -311,16 +311,16 @@ def example(a_ub):
 
 Ascend960 / A6 的设备支持范围待确认。
 
-**调用示例**
+### `tla.simd.vcadd` 调用示例
 
 x_ub 为连续 64 个 float32 元素；只使用 result 的第 0 个 lane。
 
 ```python
 @tla.jit
-def example(x_ub):
+def vcadd_kernel(input_ub):
     with tla.scope.simd():
-        src = tla.simd.vlds(x_ub[0])
-        result = tla.simd.vcadd(src)
+        input_values = tla.simd.vlds(input_ub[0])
+        lane_sum = tla.simd.vcadd(input_values)
 ```
 
 ## `tla.simd.vcmax`
@@ -337,19 +337,19 @@ def example(x_ub):
 | `mask` | 控制各 lane 是否启用的谓词 | tla.vector / None | 数据类型：<br />B1：int1<br />元素个数：与 `src` 相同 | None 生成全真 mask。 | None |
 | `mode` | 未写入位置的处理方式 | 编译期 tla.simd.MODE 枚举 | MODE.ZEROING / MODE.MERGING | ZEROING：未写入位置填 0；MERGING：保留目标向量对应位置的原值，目标须已初始化。第 0 个元素始终写入归约结果。 | MODE.ZEROING |
 
-**调用示例**
+### `tla.simd.vcmax` 调用示例
 
 输入为各含 64 个 float32 元素的连续 UB 缓冲区。
 
 ```python
 @tla.jit
-def example(a_ub):
+def vcmax_kernel(input_ub):
     with tla.scope.simd():
-        a = tla.simd.vlds(a_ub[0])
-        result = tla.simd.vcmax(a)
+        input_values = tla.simd.vlds(input_ub[0])
+        lane_max = tla.simd.vcmax(input_values)
 ```
 
-**当前实现**
+### `tla.simd.vcmax` 当前实现
 
 本版本的 `mode` 只接受 `MODE.ZEROING`。
 
@@ -370,17 +370,17 @@ def example(a_ub):
 
 例如当 `op=CMP.GT` 时，输入 `[4, 1, 4, 1]` 和 `[2, 2, 2, 2]`，掩码为 `[true, true, false, false]`，比较结果为 `[true, false, false, false]`。此处只示意前 4 个 lane。
 
-**调用示例**
+### `tla.simd.vcmp` 调用示例
 
 输入为各含 64 个 float32 元素的连续 UB 缓冲区。
 
 ```python
 @tla.jit
-def example(a_ub, b_ub):
+def vcmp_kernel(left_ub, right_ub):
     with tla.scope.simd():
-        a = tla.simd.vlds(a_ub[0])
-        b = tla.simd.vlds(b_ub[0])
-        result = tla.simd.vcmp(a, b)
+        left_values = tla.simd.vlds(left_ub[0])
+        right_values = tla.simd.vlds(right_ub[0])
+        equal_mask = tla.simd.vcmp(left_values, right_values)
 ```
 
 ## `tla.simd.vsel`
@@ -397,17 +397,17 @@ def example(a_ub, b_ub):
 | `true_val` | mask 为 true 时选取的向量 | tla.vector | 数据类型：<br />B1：int1<br />B8：float8e4nv（E4M3FN） / float8e5（E5M2） / int8 / uint8<br />B16：int16 / uint16 / float16 / bfloat16<br />B32：int32 / uint32 / float32<br />B64：int64 / uint64 | 参与计算的向量需同 dtype（含符号性）、同 lane 数；不一致抛 ValueError，不隐式转换或广播。 B64 向量最多包含 64 个元素。 | 必填 |
 | `false_val` | mask 为 false 时选取的向量 | tla.vector | 数据类型：<br />B1：int1<br />B8：float8e4nv（E4M3FN） / float8e5（E5M2） / int8 / uint8<br />B16：int16 / uint16 / float16 / bfloat16<br />B32：int32 / uint32 / float32<br />B64：int64 / uint64 | 参与计算的向量需同 dtype（含符号性）、同 lane 数；不一致抛 ValueError，不隐式转换或广播。 B64 向量最多包含 64 个元素。 | 必填 |
 
-**调用示例**
+### `tla.simd.vsel` 调用示例
 
 输入为各含 64 个 float32 元素的连续 UB 缓冲区。
 
 ```python
 @tla.jit
-def example(a_ub, b_ub):
+def vsel_kernel(true_ub, false_ub):
     with tla.scope.simd():
-        a = tla.simd.vlds(a_ub[0])
-        b = tla.simd.vlds(b_ub[0])
-        result = tla.simd.vsel(tla.simd.pset(32, dist=tla.simd.PAT.VL32), a, b)
+        true_values = tla.simd.vlds(true_ub[0])
+        false_values = tla.simd.vlds(false_ub[0])
+        selected_values = tla.simd.vsel(tla.simd.pset(32, dist=tla.simd.PAT.VL32), true_values, false_values)
 ```
 
 ## `tla.simd.vdintlv`
@@ -427,17 +427,17 @@ def example(a_ub, b_ub):
 
 例如拼接 `[a0, a1, a2, a3]` 和 `[b0, b1, b2, b3]` 后，偶数结果为 `[a0, a2, b0, b2]`，奇数结果为 `[a1, a3, b1, b3]`。此处只示意元素排列。
 
-**调用示例**
+### `tla.simd.vdintlv` 调用示例
 
 输入为各含 64 个 float32 元素的连续 UB 缓冲区。
 
 ```python
 @tla.jit
-def example(a_ub, b_ub):
+def vdintlv_kernel(first_ub, second_ub):
     with tla.scope.simd():
-        a = tla.simd.vlds(a_ub[0])
-        b = tla.simd.vlds(b_ub[0])
-        even, odd = tla.simd.vdintlv(a, b)
+        first_values = tla.simd.vlds(first_ub[0])
+        second_values = tla.simd.vlds(second_ub[0])
+        even_values, odd_values = tla.simd.vdintlv(first_values, second_values)
 ```
 
 ## `tla.simd.vcvt`
@@ -522,18 +522,18 @@ float16 → float32 时，EVEN / ODD 分别读取源的偶数 / 奇数位置；f
 
 浮点转整数先舍入，再按 sat 决定是否饱和；sat=False 不保证溢出回绕。浮点特殊值按目标指令处理，整数转浮点和浮点缩窄可能丢失精度。
 
-**调用示例**
+### `tla.simd.vcvt` 调用示例
 
 a_ub 为连续 64 个 int32 元素；本例使用默认 ROUND.R。
 
 ```python
 @tla.jit
-def example(a_ub):
+def vcvt_kernel(input_ub):
     with tla.scope.simd():
-        a = tla.simd.vlds(a_ub[0])
-        result = tla.simd.vcvt(a, tl.float32, round=tla.simd.ROUND.R)
+        input_values = tla.simd.vlds(input_ub[0])
+        float32_values = tla.simd.vcvt(input_values, tl.float32, round=tla.simd.ROUND.R)
 ```
 
-**当前实现**
+### `tla.simd.vcvt` 当前实现
 
 本版本的 `mode` 只接受 `MODE.ZEROING`。类型对和舍入组合按规格表选用，前端诊断和设备验证进度见[SIMD-023](https://github.com/patchliu/tla-spec/blob/842a14b79462253dc5eea0af8b55176c60787960/tracking/simd.md#simd-023)。

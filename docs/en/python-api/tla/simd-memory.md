@@ -22,7 +22,7 @@ Returns one `tla.vector` register without updating the address.
 | `LOAD_DIST.NORM` (default) | Reads a full contiguous register, potentially crossing logical row boundaries | 32 bytes |
 | `LOAD_DIST.BRC_B8` / `BRC_B16` / `BRC_B32` / `BRC_B64` | Reads one element and broadcasts it to every lane | Element size |
 
-`vlds` has no mask. Reserve enough space for a full read when using `NORM` on tail data. For example, `values = tla.simd.vlds(ub[0])` reads one register from a contiguous 64-element float32 UB buffer.
+`vlds` has no mask. Reserve enough space for a full read when using `NORM` on tail data. For example, `values = tla.simd.vlds(input_ub[0])` reads one register from a contiguous 64-element float32 UB buffer.
 
 ## `tla.simd.vsts`
 
@@ -47,7 +47,7 @@ Stores a register into a same-dtype UB buffer and returns `None`. Use `vsts(buf[
 
 For example, `tla.simd.vsts(out_ub[0], values, dist="NORM_B16")` writes an FP16 vector.
 
-**Current implementation**
+### Current implementation of `tla.simd.vsts`
 
 Supply `dist` as a compile-time string, such as `"NORM_B32"`.
 

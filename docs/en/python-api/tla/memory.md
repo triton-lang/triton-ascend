@@ -14,7 +14,7 @@ Allocates a contiguous row-major on-chip buffer and returns a `tla.buffer`. `sha
 | `dtype` | Compile-time Triton dtype | Integer or floating-point type that can be stored in a buffer. It must satisfy memory planning and the subsequent operation. | Required |
 | `space` | Compile-time `tla.AddressSpace`, string, or `None` | UB, L1, or L0C. `None` selects UB. | `None` |
 
-For example, `tile = tla.alloc((16, 16), tl.float16, space="ub")`.
+For example, `tile_ub = tla.alloc((16, 16), tl.float16, space="ub")`.
 
 ## tla.view
 
@@ -29,7 +29,7 @@ Wraps a scalar GM pointer `src` as a `tla.buffer` and inherits its byte-addressa
 | `strides` | Tuple or list of compile-time integers, or `None` | Positive element strides, one per dimension. `None` selects row-major strides. | `None` |
 | `offsets` | Tuple of compile-time integers or integer scalars, or `None` | Starting indices in elements, one per dimension. `None` selects zero offsets. | `None` |
 
-For example, `tla.view(X, (16, 32), strides=(64, 1), offsets=(row, 0))` creates a matrix tile with a row pitch.
+For example, `tla.view(input_ptr, (16, 32), strides=(64, 1), offsets=(row_offset, 0))` creates a matrix tile with a row pitch.
 
 ## tla.subview
 
@@ -46,7 +46,7 @@ Slices a `tla.buffer` in GM, UB, L1, or L0C without changing rank. The returned 
 | `sizes` | Tuple or list of compile-time integers | Nonempty, positive extents in elements. | Required |
 | `strides` | Tuple or list of compile-time integers, or `None` | Positive relative steps. `None` selects a step of one on each axis. | `None` |
 
-For example, `tile = tla.subview(ub, (0, 0), (2, 30))` selects 30 elements per row of a `(2, 32)` allocation.
+For example, `valid_ub = tla.subview(padded_ub, (0, 0), (2, 30))` selects 30 elements per row of a `(2, 32)` allocation.
 
 ## tla.reshape
 
@@ -59,7 +59,7 @@ Returns a new `tla.buffer` view that shares storage and inherits dtype, address 
 | `src` | `tla.buffer` | Statically shaped, with contiguous row-major strides. A nonzero or runtime offset is allowed and preserved. | Required |
 | `shape` | Tuple or list of compile-time integers | Nonempty, positive extents with the same element count as the source. | Required |
 
-For example, `flat = tla.reshape(tile, (256,))` flattens a contiguous `(16, 16)` buffer.
+For example, `flat_ub = tla.reshape(tile_ub, (256,))` flattens a contiguous `(16, 16)` buffer.
 
 ## tla.load_scalar
 
@@ -73,7 +73,7 @@ Returns the only element of a GM or UB `tla.buffer` as a Triton scalar of the sa
 | --- | --- | --- | --- |
 | `buf` | `tla.buffer` | One element in GM or UB. Every extent is 1 at compile time. See supported dtypes below. | Required |
 
-For example, `value = tla.load_scalar(tla.view(X, (1,), offsets=(index,)))`.
+For example, `element_value = tla.load_scalar(tla.view(input_ptr, (1,), offsets=(element_index,)))`.
 
 ## tla.load_gm_to_ub
 
@@ -94,13 +94,13 @@ Reserve padding based on the UB layout for both directions of GM↔UB transfer. 
 
 ```python
 with tla.scope.vector():
-    ub = tla.alloc((2, 32), tl.float32)
-    valid = tla.subview(ub, (0, 0), (2, 30))
-    cache: tla.constexpr = tla.LoadGM2UBParams(l2_cache_ctrl=tla.L2CachePolicy.NORMAL_LV)
-    tla.load_gm_to_ub(tla.view(X, (2, 30)), valid, cache)
+    padded_ub = tla.alloc((2, 32), tl.float32)
+    valid_ub = tla.subview(padded_ub, (0, 0), (2, 30))
+    load_params: tla.constexpr = tla.LoadGM2UBParams(l2_cache_ctrl=tla.L2CachePolicy.NORMAL_LV)
+    tla.load_gm_to_ub(tla.view(input_ptr, (2, 30)), valid_ub, load_params)
 ```
 
-`X` points to 60 contiguous float32 elements. Each UB row reserves eight bytes of padding.
+`input_ptr` points to 60 contiguous float32 elements. Each UB row reserves eight bytes of padding.
 
 ## tla.store_ub_to_gm
 
@@ -115,7 +115,7 @@ Writes `src` (UB) to `dst` (GM) in a Vector scope outside a vector function and 
 | `src` | `tla.buffer` | UB. Align the effective address to 32 bytes. Reserve capacity and row pitch as for `load_gm_to_ub`. | Required |
 | `dst` | `tla.buffer` | GM. Align the effective address to the element size. Match the source rank, shape, and dtype, excluding float64. | Required |
 
-For example, `tla.store_ub_to_gm(valid, tla.view(Y, (2, 30)))` writes the valid elements from the previous example to a contiguous GM output.
+For example, `tla.store_ub_to_gm(valid_ub, tla.view(output_ptr, (2, 30)))` writes the valid elements from the previous example to a contiguous GM output.
 
 ## tla.load_gm_to_l1
 
@@ -135,8 +135,8 @@ Converts a two-dimensional GM matrix from ND to NZ in a Cube scope, writes the L
 
 ```python
 with tla.scope.cube():
-    tile = tla.alloc((2, 1, 16, 16), tl.float16, space="l1")
-    tla.load_gm_to_l1(tla.view(X, (16, 32)), tile)
+    matrix_l1 = tla.alloc((2, 1, 16, 16), tl.float16, space="l1")
+    tla.load_gm_to_l1(tla.view(input_ptr, (16, 32)), matrix_l1)
 ```
 
 ## tla.copy_ub_to_l1
@@ -152,4 +152,4 @@ Copies `src` (UB) to `dst` (L1) in a Vector scope, updates the destination, and 
 
 Let `A = 32 // sizeof(dtype)`. For a pitched 2-D transfer, the row count is at most 8189 and row pitches must be at least the row length and at most `(65535 // A) * A` elements. The row width and pitch must both be multiples of `A`, such as 16 elements for float16 or 8 for float32. Account for pitch in each buffer's access span and keep it within the actual allocation and available UB/L1 capacity. When multiple AIVs write to shared L1, their destination ranges must be disjoint. Synchronize before AIC reads the data.
 
-For example, call `tla.copy_ub_to_l1(src_ub, dst_l1)` inside `with tla.scope.vector():`. For a complete handoff, see {doc}`cube`.
+For example, call `tla.copy_ub_to_l1(input_ub, output_l1)` inside `with tla.scope.vector():`. For a complete handoff, see {doc}`cube`.

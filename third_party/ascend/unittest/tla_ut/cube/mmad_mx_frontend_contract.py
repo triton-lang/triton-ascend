@@ -91,7 +91,15 @@ def test_fp8_formats_are_inferred_and_emit_no_native_format():
     cube.mmad_mx(a, b, sa, sb, acc, clear_accum=True, _semantic=sem)
     assert sem.builder.calls == [((a.handle, b.handle, sa.handle, sb.handle, acc.handle),
                                   dict(init_condition=True, real_m=32, real_k=64, real_n=128, lhs_format=None,
-                                       rhs_format=None, transpose_a=False, transpose_b=False, per_channel_bias=None))]
+                                       rhs_format=None, transpose_a=False, transpose_b=False, per_channel_bias=None,
+                                       l0_double_buffer=False))]
+
+
+def test_explicit_l0_double_buffer():
+    a, b, sa, sb, acc, _ = mx()
+    sem = Semantic()
+    cube.mmad_mx(a, b, sa, sb, acc, l0_double_buffer=True, _semantic=sem)
+    assert sem.builder.calls[0][1]["l0_double_buffer"] is True
 
 
 @pytest.mark.parametrize("fmt,code", [(cube.MxFormat.E5M2, 1), (cube.MxFormat.E4M3, 2), (cube.MxFormat.E2M1, 3)])

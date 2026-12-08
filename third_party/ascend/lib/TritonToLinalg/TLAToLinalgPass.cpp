@@ -366,6 +366,25 @@ public:
       signalPassFailure();
       return;
     }
+    // All MX matmuls opting into manual L0 double buffering share one bank
+    // index per core. Create it after inlining, outside every K or tile loop.
+    Value l0Bank;
+    module.walk([&](hivm::MmadMxL1Op op) {
+      if (!op->removeAttr("tla.l0_double_buffer"))
+        return;
+      if (!l0Bank) {
+        auto func = op->getParentOfType<func::FuncOp>();
+        OpBuilder builder = OpBuilder::atBlockBegin(&func.getBody().front());
+        auto loc = func.getLoc();
+        auto type = MemRefType::get({}, builder.getI32Type());
+        auto slot = builder.create<memref::AllocaOp>(loc, type);
+        slot->setAttr(hivm::PingPongSignalAttr::name, builder.getUnitAttr());
+        l0Bank = slot.getResult();
+        auto zero = builder.create<arith::ConstantIntOp>(loc, 0, 32);
+        builder.create<memref::StoreOp>(loc, zero, l0Bank, ValueRange{});
+      }
+      op.setPingPongSignal(l0Bank);
+    });
   }
 };
 

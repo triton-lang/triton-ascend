@@ -732,7 +732,7 @@ def ffs(arg0, _semantic=None):
     """
     Finds the first bit set to 1 and returns the index of the lowest bit set to 1.
 
-    :param arg0: ``x``. Supported dtype(s): ``int32``.
+    :param arg0: ``x``. Supported dtype(s): ``int32`` or ``int64``.
     :type arg0: scalar or tl.tensor
     :return: The index of the lowest bit set to 1. Range: [0, 32] for int32, [0, 64] for int64.
     :rtype: ``int32``

@@ -422,10 +422,10 @@ Install the Docker environment image through Dockerfile. Use the quay.io/ascend/
 1.  Build image
 
     ```bash
-    # Here we take 9.0.0-a3-ubuntu22.04-py3.11 as an example
+    # Here we take 9.2.1-a3-ubuntu22.04-py3.11 as an example
     git clone https://github.com/triton-lang/triton-ascend.git && cd triton-ascend
     docker build \
-    --build-arg CANN_BASE_IMAGE=quay.io/ascend/cann:9.0.0-a3-ubuntu22.04-py3.11 \
+    --build-arg CANN_BASE_IMAGE=quay.io/ascend/cann:9.2.1-a3-ubuntu22.04-py3.11 \
     -t triton-ascend-image:latest -f ./docker/Dockerfile .
     ```
 

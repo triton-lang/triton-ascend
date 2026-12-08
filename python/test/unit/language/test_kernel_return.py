@@ -18,6 +18,16 @@ def _kernel_with_bare_return():
 
 
 @triton.jit
+def _void_helper():
+    tl.device_print("void helper")
+
+
+@triton.jit
+def _kernel_returning_void_helper_call():
+    return _void_helper()
+
+
+@triton.jit
 def _value_returning_helper(x):
     return x * 2 + 1
 
@@ -25,7 +35,7 @@ def _value_returning_helper(x):
 @triton.jit
 def _kernel_calling_value_returning_helper():
     x = tl.full((16, ), 1.0, tl.float32)
-    _value_returning_helper(x)
+    tl.device_print("helper result", _value_returning_helper(x))
 
 
 def test_kernel_value_return_is_rejected():
@@ -35,6 +45,11 @@ def test_kernel_value_return_is_rejected():
 
 def test_kernel_bare_return_is_allowed():
     run_parser(_kernel_with_bare_return)
+
+
+def test_kernel_can_return_void_helper_call():
+    module = run_parser(_kernel_returning_void_helper_call)
+    assert "tt.call @" in module.str_nodebug()
 
 
 def test_value_returning_helper_is_allowed():

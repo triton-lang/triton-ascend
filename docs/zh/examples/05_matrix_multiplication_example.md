@@ -11,10 +11,10 @@ $$ \mathrm{output}[i, j] = \sum_{k} x[i, k] \cdot y[k, j] + z[i, j] $$
 
 其中：
 
-- `x` 的形状为 `(A, B)`
-- `y` 的形状为 `(B, C)`
-- `z`（偏置）的形状为 `(A, C)`
-- 输出 `output` 的形状为 `(A, C)`
+- `x`的形状为`(A, B)`
+- `y`的形状为`(B, C)`
+- `z`（偏置）的形状为`(A, C)`
+- 输出`output`的形状为`(A, C)`
 
 该内核假设一个内核程序实例负责整个输出矩阵的计算，适用于小规模矩阵（A、B、C较小且能被当前block完全覆盖）。
 
@@ -128,7 +128,7 @@ def validate_cmp(dtype, y_cal, y_ref):
 
 ## 参数化测试
 
-使用 `pytest` 对 `triton_dot_2_Bias` 内核进行参数化功能验证。
+使用`pytest`对`triton_dot_2_Bias`内核进行参数化功能验证。
 
 ```python
 # Tensor shapes for each (A, B, C) case: x (A, B), y (B, C), bias and output (A, C).

@@ -3,14 +3,14 @@
 本示例用性能模型（costmodel）估算同一个向量加法内核在不同分块配置下的设备执行时间。
 
 - 使用Triton前端Kernel生成TTIR；
-- 为多个候选config构造 `costmodel_bench` item；
-- 对每个item调用一次 `costmodel_bench`，并汇总每个config的预测耗时。
+- 为多个候选config构造`costmodel_bench` item；
+- 对每个item调用一次`costmodel_bench`，并汇总每个config的预测耗时。
 
-比较各配置的预测耗时，适合在 autotune 前快速筛掉预计性能较差的config。示例只使用向量加法Kernel，便于聚焦costmodel的输入和返回值。
+比较各配置的预测耗时，适合在autotune前快速筛掉预计性能较差的config。示例只使用向量加法Kernel，便于聚焦costmodel的输入和返回值。
 
 ## 完整示例
 
-将下面的代码保存为 `costmodel_example.py` 后运行：
+将下面的代码保存为`costmodel_example.py`后运行：
 
 ```python
 from __future__ import annotations
@@ -97,7 +97,7 @@ for config, latency_us in sorted(latencies.items(), key=lambda item: item[1]):
 
 ## TTIR示例
 
-调用 `make_ttir` 生成的TTIR示例（截取关键部分）：
+调用`make_ttir`生成的TTIR示例（截取关键部分）：
 
 ```output
 // With BLOCK_SIZE=1024, each program computes offsets for its own 1024 elements. Loads, addition, and stores are omitted.
@@ -119,12 +119,12 @@ block1024: 0.110 μs
 block2048: 0.126 μs
 ```
 
-`costmodel_bench` 每次评估一个item，返回 `(config, latency_us)`。上层autotune逻辑可以逐个调用并汇总成字典，再按预测耗时排序，优先保留预测更快的config。
+`costmodel_bench`每次评估一个item，返回`(config, latency_us)`。上层autotune逻辑可以逐个调用并汇总成字典，再按预测耗时排序，优先保留预测更快的config。
 
 ## 关键点说明
 
-1. `ASTSource + ast_to_ttir` 只生成TTIR，不会真实编译或启动Kernel。
-2. `config` 会影响 `tl.constexpr`，例如 `BLOCK_SIZE`，因此每个候选config都需要生成各自的TTIR。
-3. `costmodel_bench` 每次只接收一个item。该item至少包含 `config` 和 `ttir`，也可以附带 `arg_bindings`。
-4. `arg_bindings` 用于把运行时整数参数绑定到TTIR中的 `%argN`。例如本例中 `n_elements=98432` 对应 `arg3=98432`。
-5. 如果Kernel中使用 `tl.program_id(0)`，通常需要传入 `pid_x=0`。如果还使用 `tl.num_programs(0)`，可额外传入 `num_programs_x=...`。
+1. `ASTSource + ast_to_ttir`只生成TTIR，不会真实编译或启动Kernel；
+2. `config`会影响`tl.constexpr`，例如`BLOCK_SIZE`，因此每个候选config都需要生成各自的TTIR；
+3. `costmodel_bench`每次只接收一个item。该item至少包含`config`和`ttir`，也可以附带`arg_bindings`；
+4. `arg_bindings`用于把运行时整数参数绑定到TTIR中的`%argN`。例如本例中`n_elements=98432`对应`arg3=98432`；
+5. 如果Kernel中使用`tl.program_id(0)`，通常需要传入`pid_x=0`。如果还使用`tl.num_programs(0)`，可额外传入`num_programs_x=...`。

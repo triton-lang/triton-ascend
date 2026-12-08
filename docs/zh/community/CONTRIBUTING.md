@@ -4,18 +4,18 @@
 
 ## 入门
 
-- 在[GitHub](https://github.com/triton-lang/triton-ascend)上fork Triton Ascend代码库。
+- 在[GitHub](https://github.com/triton-lang/triton-ascend)上fork Triton Ascend代码库；
 - 阅读[README_zh.md](https://github.com/triton-lang/triton-ascend/blob/main/README_zh.md)获取项目信息和构建开发环境。
 
 ## 开发者来源认证（DCO）
 
-所有提交需包含 `Signed-off-by:` 行，使用 `git commit -s` 自动添加：
+所有提交需包含`Signed-off-by:`行，使用`git commit -s`自动添加：
 
 ```bash
 git commit -s -m "your commit message"
 ```
 
-这会在提交信息末尾自动添加一行 `Signed-off-by: Your Name <your.email@example.com>`，表明你确认该贡献的来源和授权。
+这会在提交信息末尾自动添加一行`Signed-off-by: Your Name <your.email@example.com>`，表明你确认该贡献的来源和授权。
 
 ## 开发指导
 
@@ -29,7 +29,7 @@ git commit -s -m "your commit message"
 
 - 单元测试指南
 
-  请使用Triton Ascend社区统一的单元测试风格，Python建议的单元测试风格是[pytest](https://www.pytest.org/en/latest/)，C++建议的单元测试风格是[Googletest Primer](https://github.com/google/googletest/blob/main/docs/primer.md)。测试用例的设计意图应该通过它的注释名称来反映。Python侧测试用例设计可参考[gather测试用例](https://github.com/triton-lang/triton-ascend/blob/main/third_party/ascend/unittest/pytest_ut/test_gather.py)、[layer_norm测试用例](https://github.com/triton-lang/triton-ascend/blob/main/third_party/ascend/tutorials/05-layer-norm.py)；编译器/MLIR转换（C++ 后端）的测试用例可参考 [lit MLIR测试目录](https://github.com/triton-lang/triton-ascend/tree/main/third_party/ascend/unittest/Conversion) 下的示例。
+  请使用Triton Ascend社区统一的单元测试风格，Python建议的单元测试风格是[pytest](https://www.pytest.org/en/latest/)，C++建议的单元测试风格是[Googletest Primer](https://github.com/google/googletest/blob/main/docs/primer.md)。测试用例的设计意图应该通过它的注释名称来反映。Python侧测试用例设计可参考[gather测试用例](https://github.com/triton-lang/triton-ascend/blob/main/third_party/ascend/unittest/pytest_ut/test_gather.py)、[layer_norm测试用例](https://github.com/triton-lang/triton-ascend/blob/main/third_party/ascend/tutorials/05-layer-norm.py)；编译器/MLIR转换（C++ 后端）的测试用例可参考[lit MLIR测试目录](https://github.com/triton-lang/triton-ascend/tree/main/third_party/ascend/unittest/Conversion)下的示例。
 
 - 重构指南
 
@@ -88,7 +88,7 @@ git commit -s -m "your commit message"
 
 ### 代码门禁异常处理
 
-提交 PR 后，CI 会运行编译、静态检查和测试。根据失败步骤的日志，可按下列方式排查。
+提交PR后，CI会运行编译、静态检查和测试。根据失败步骤的日志，可按下列方式排查。
 
 - 编译失败
 
@@ -117,21 +117,21 @@ git commit -s -m "your commit message"
 
 问题咨询：
 
-- 如果你发现一个未解决的问题，而这个问题正是你要解决的，请对该问题发表评论，告诉其他人你将负责这个问题。
-- 如果问题已经打开一段时间，请你在解决该问题前进行预检查。
+- 如果你发现一个未解决的问题，而这个问题正是你要解决的，请对该问题发表评论，告诉其他人你将负责这个问题；
+- 如果问题已经打开一段时间，请你在解决该问题前进行预检查；
 - 如果你解决了自己报告的问题，在关闭该问题前还需要让其他人知道。
 
 ### 提出PR
 
-- 在[GitHub](https://github.com/triton-lang/triton-ascend)上提出你的想法作为问题。
-- 如果要开发的新功能需要大量设计细节，你还应提交设计方案。
-- 在问题讨论和设计方案审查达成共识后，再进行fork开发并提交PR。
-- 在从审批人那里收到2+LGTM（Looks Good To Me）前不允许合并任何PR。请注意审批人不允许在自己的PR上添加LGTM。
+- 在[GitHub](https://github.com/triton-lang/triton-ascend)上提出你的想法作为问题；
+- 如果要开发的新功能需要大量设计细节，你还应提交设计方案；
+- 在问题讨论和设计方案审查达成共识后，再进行fork开发并提交PR；
+- 在从审批人那里收到2+LGTM（Looks Good To Me）前不允许合并任何PR。请注意审批人不允许在自己的PR上添加LGTM；
 - 在PR被充分讨论后，将根据讨论结果对PR进行合并、拒绝或放弃。
 
 ## 注意事项
 
-- 应避免任何不相关的更改。
-- 确保你的提交历史是简洁有序的。
-- 创建PR前请rebase上游仓库最新代码。
+- 应避免任何不相关的更改；
+- 确保你的提交历史是简洁有序的；
+- 创建PR前请rebase上游仓库最新代码；
 - 对于错误修复PR，请确保关联所有相关Issue和PR。

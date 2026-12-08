@@ -8,41 +8,41 @@
 
 在修改具体Triton kernel前，先完成Python侧设备迁移：
 
-1. 在Python文件中增加 `import torch_npu`。
-2. 查找 `device="cuda"`、`device='cuda'`、`.cuda()` 和 `.to("cuda")` 等设备指定方式，改为 `device="npu"`、`device='npu'`、`.npu()` 或 `.to("npu")`。
-3. 查找 `torch.cuda.*`、CUDA stream、CUDA event、CUDA synchronize等GPU专属接口，改为NPU对应接口或删除不必要的同步逻辑。
-4. 删除只为GPU设备发现服务的逻辑，例如 `triton.runtime.driver.active.get_active_torch_device()` 相关设备断言。
+1. 在Python文件中增加`import torch_npu`；
+2. 查找`device="cuda"`、`device='cuda'`、`.cuda()`和`.to("cuda")`等设备指定方式，改为`device="npu"`、`device='npu'`、`.npu()`或`.to("npu")`；
+3. 查找`torch.cuda.*`、CUDA stream、CUDA event、CUDA synchronize等GPU专属接口，改为NPU对应接口或删除不必要的同步逻辑；
+4. 删除只为GPU设备发现服务的逻辑，例如`triton.runtime.driver.active.get_active_torch_device()`相关设备断言；
 5. 保持Triton kernel主体逻辑不变，先用NPU Tensor完成编译和正确性验证。
 
 ### 调整grid分核
 
 GPU上常见的写法会把grid设计为大量逻辑program，由硬件和运行时调度到SM上执行。迁移到NPU时，应优先考虑物理AI Core数量和算子类型：
 
-- grid优先使用1D；2D NPU适配写法也会合并为1D，例如 `(20,)` 与 `(4, 5)` 的效果相同。
-- Vector-only算子的并发任务数通常按Vector Core数量组织；包含 `tl.dot` 的算子通常按AI Core数量组织。
-- 当逻辑grid远大于物理核数时，后端会自动把符合条件且逻辑核相互独立的任务折叠到可用物理核。对于存在顺序依赖或未通过IR安全分析的kernel，应改成每个program内部循环处理多个tile。
-- coreDim不能超过 `UINT16_MAX`（65535），大shape算子需要结合BLOCK_SIZE或分块方式控制grid大小。
+- grid优先使用1D；2D NPU适配写法也会合并为1D，例如`(20,)`与`(4, 5)`的效果相同；
+- Vector-only算子的并发任务数通常按Vector Core数量组织；包含`tl.dot`的算子通常按AI Core数量组织；
+- 当逻辑grid远大于物理核数时，后端会自动把符合条件且逻辑核相互独立的任务折叠到可用物理核。对于存在顺序依赖或未通过IR安全分析的kernel，应改成每个program内部循环处理多个tile；
+- coreDim不能超过`UINT16_MAX`（65535），大shape算子需要结合BLOCK_SIZE或分块方式控制grid大小。
 
 | 维度 | 核心结构 | 算子类型 |
 |------|----------|----------|
-| 昇腾NPU (Neural-Network Processing Unit) | 多个AI Core，分为Cube Core（矩阵乘）和Vector Core（向量计算） | Vector-only算子 → 并发任务数 = Vector Core数；含 `tl.dot` 算子 → 并发任务数 = AI Core数 |
+| 昇腾NPU (Neural-Network Processing Unit) | 多个AI Core，分为Cube Core（矩阵乘）和Vector Core（向量计算） | Vector-only算子 → 并发任务数 = Vector Core数；含`tl.dot`算子 → 并发任务数 = AI Core数 |
 | GPU NVIDIA/AMD | 多个CUDA Core（标量/向量计算） + Tensor Core（矩阵乘） | GPU算子一般由编译器和硬件自动决定并发度 |
 
 ### 检查单核数据搬运
 
 完成设备替换后，需要继续检查单个program内的数据搬运方式：
 
-- Vector算子场景下要求32Byte访存对齐，Cube-Vector融合算子场景下要求512Byte对齐。
-- 保留tail mask，确认边界元素不会越界访问。
-- 检查一次tile的片上内存占用，避免触发UB空间溢出。
+- Vector算子场景下要求32Byte访存对齐，Cube-Vector融合算子场景下要求512Byte对齐；
+- 保留tail mask，确认边界元素不会越界访问；
+- 检查一次tile的片上内存占用，避免触发UB空间溢出；
 - 移除或替换GPU专属同步API，例如CUDA thread、stream、event或kernel synchronize相关接口。
 
 ### 检查单核数据运算
 
 NPU与GPU的计算单元和支持的数据类型存在差异。迁移后应先保证正确性，再根据性能问题调整：
 
-- 对整数索引、offset、长度等中间值，优先确认当前数据类型是否被NPU路径高效支持。
-- 对含 `tl.dot` 的算子，确认M/N/K tile、累加dtype和输出dtype是否符合NPU后端要求。
+- 对整数索引、offset、长度等中间值，优先确认当前数据类型是否被NPU路径高效支持；
+- 对含`tl.dot`的算子，确认M/N/K tile、累加dtype和输出dtype是否符合NPU后端要求；
 - 对长序列、长hidden size或大K维循环，优先通过tiling控制单次搬入和计算规模。
 
 ## 迁移示例
@@ -160,7 +160,7 @@ NPU的coreDim参数不能超过UINT16_MAX（65535）。当处理大规模数据�
 数据规模：N = 1073741824，原始BLOCK_SIZE = 2048，计算得到的coreDim = 524288 > 65535（超限）。
 
 解决思路1：
-后端会对通过IR安全分析的kernel自动启用 block mapping，将多个独立的逻辑 program 分配到可用物理核上依次执行，无需再设置环境变量。需要确认各逻辑program之间不存在顺序依赖；如果编译器提示自动block mapping已跳过，请采用解决思路2中的显式tiling。
+后端会对通过IR安全分析的kernel自动启用block mapping，将多个独立的逻辑program分配到可用物理核上依次执行，无需再设置环境变量。需要确认各逻辑program之间不存在顺序依赖；如果编译器提示自动block mapping已跳过，请采用解决思路2中的显式tiling。
 
 解决思路2：
 通过增大BLOCK_SIZE来减少所需的核心数量，确保coreDim不超过限制。
@@ -172,14 +172,14 @@ ceil(N / BLOCK_SIZE) <= 65535
 BLOCK_SIZE >= ceil(N / 65535)
 ```
 
-代入 `N = 1073741824` 可得：
+代入`N = 1073741824`可得：
 
 ```text
 ceil(1073741824 / 65535) = 16385
 triton.next_power_of_2(16385) = 32768
 ```
 
-因此，如果 `BLOCK_SIZE` 按2的幂取值，至少应设置为 `32768`。
+因此，如果`BLOCK_SIZE`按2的幂取值，至少应设置为`32768`。
 
 优化前的代码：
 
@@ -369,7 +369,7 @@ def masked_fill(inp, expand_mask, value):
 
 ### 离散访存代码逐行对比观察标量低效映射
 
-设置环境变量 `TRITON_DEBUG=1`，编译后在 `~/.triton/dump/<hash>/` 目录下获取 `kernel.ttadapter.mlir`（根目录可用 `TRITON_DUMP_DIR` 指定），然后执行：
+设置环境变量`TRITON_DEBUG=1`，编译后在`~/.triton/dump/<hash>/`目录下获取`kernel.ttadapter.mlir`（根目录可用`TRITON_DUMP_DIR`指定），然后执行：
 
 ```bash
 bishengir-compile kernel.ttadapter.mlir --target=Ascend910B3 --enable-auto-multi-buffer=True --enable-hfusion-compile=true --enable-hivm-compile=true --enable-triton-kernel-compile=true --hivm-compile-args=bishengir-print-ir-after=hivm-inject-sync

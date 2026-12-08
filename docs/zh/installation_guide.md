@@ -16,7 +16,7 @@
 
 ## 环境准备
 
-**硬件要求**
+### 硬件要求
 
 - 华为昇腾产品：支持Atlas A2系列产品、Atlas A3系列产品、Ascend 950PR&950DT系列产品。
 
@@ -24,7 +24,7 @@
 
 - 操作系统：需Linux系统，具体请参考[兼容性查询助手](https://www.hiascend.com/hardware/compatibility)。
 
-**软件依赖**
+### 软件依赖
 
 确定CANN、Python和torch_npu软件版本并安装。如需具体安装步骤，请参考华为昇腾社区官网[《CANN快速安装》](https://www.hiascend.com/cann/download)完成驱动与固件安装。
 
@@ -66,7 +66,7 @@ git checkout main
 pip install -e . --extra-index-url=https://repo.huaweicloud.com/repository/pypi/simple
 ```
 
-> 提醒：`pip install` 传入 `--no-build-isolation` 参数，可加快无变更构建速度。
+> 提醒：`pip install`传入`--no-build-isolation`参数，可加快无变更构建速度。
 
 ### 自定义LLVM构建（可选）
 
@@ -121,18 +121,18 @@ pip install -e . --extra-index-url=https://repo.huaweicloud.com/repository/pypi/
 
     | 参数（环境变量）                 | 默认值         | 说明               |
     |-------------------------------|---------------|------------------|
-    | `LLVM_SYSPATH`                | None          | 指定本地已编译好的LLVM安装路径。设置后不再下载LLVM预编译包，离线构建时必填，即上文构建LLVM步骤中的 `${LLVM_INSTALL_PREFIX}`。 |
-    | `TRITON_BUILD_WITH_CLANG_LLD` | true          | 使用 clang/clang++ 作为编译器、lld作为链接器，需提前安装clang>=15、lld>=15。 |
+    | `LLVM_SYSPATH`                | None          | 指定本地已编译好的LLVM安装路径。设置后不再下载LLVM预编译包，离线构建时必填，即上文构建LLVM步骤中的`${LLVM_INSTALL_PREFIX}`。 |
+    | `TRITON_BUILD_WITH_CLANG_LLD` | true          | 使用clang/clang++ 作为编译器、lld作为链接器，需提前安装clang>=15、lld>=15。 |
     | `TRITON_BUILD_WITH_CCACHE`    | true          | 启用ccache缓存编译结果，加速重复构建，需提前安装ccache。 |
-    | `TRITON_BUILD_PROTON`         | OFF           | 是否构建Proton性能分析器（profiler）。需要时设为 `ON`。 |
+    | `TRITON_BUILD_PROTON`         | OFF           | 是否构建Proton性能分析器（profiler）。需要时设为`ON`。 |
     | `TRITON_BUILD_TD`             | OFF           | 是否构建TD（Triton-distributed-ascend）相关组件，默认关闭。 |
-    | `TRITON_BUILD_NPUIR`          | OFF           | 是否在安装过程中同步编译AscendNPU-IR。设为 `ON` 时会触发 `build_npuir.py` 流程；AscendNPU-IR编译依赖CANN，需source /usr/local/Ascend/ascend-toolkit/set_env.sh（以root用户默认安装路径为例）且可用磁盘大于30GB。 |
+    | `TRITON_BUILD_NPUIR`          | OFF           | 是否在安装过程中同步编译AscendNPU-IR。设为`ON`时会触发`build_npuir.py`流程；AscendNPU-IR编译依赖CANN，需source /usr/local/Ascend/ascend-toolkit/set_env.sh（以root用户默认安装路径为例）且可用磁盘大于30GB。 |
     | `TRITON_WHEEL_NAME`           | triton_ascend | 生成的wheel包名称，一般无需修改。 |
-    | `TRITON_APPEND_CMAKE_ARGS`    | None          | 追加透传给CMake的参数，多个参数用空格分隔。例如追加 `-DTRITON_BUILD_UT=OFF` 可关闭单元测试构建。 |
-    | `TRITON_OFFLINE_BUILD`        | OFF           | 设为 `ON` 后禁止构建过程中访问网络下载依赖（会自动关闭需联网拉取googletest的单元测试构建），用于离线环境。 |
-    | `MAX_JOBS`                    | 2 × CPU core  | 编译并行任务数。内存紧张时可调小，例如 `export MAX_JOBS=8`。 |
-    | `TRITON_PARALLEL_LINK_JOBS`   | None          | 并行链接任务数。链接阶段占用内存较大，内存不足时可设为 `1`。 |
-    | `IS_MANYLINUX`                | OFF           | 设为 `ON` 后构建生成的wheel包为manylinux兼容格式，用于在不同Linux发行版上安装。 |
+    | `TRITON_APPEND_CMAKE_ARGS`    | None          | 追加透传给CMake的参数，多个参数用空格分隔。例如追加`-DTRITON_BUILD_UT=OFF`可关闭单元测试构建。 |
+    | `TRITON_OFFLINE_BUILD`        | OFF           | 设为`ON`后禁止构建过程中访问网络下载依赖（会自动关闭需联网拉取googletest的单元测试构建），用于离线环境。 |
+    | `MAX_JOBS`                    | 2 × CPU core  | 编译并行任务数。内存紧张时可调小，例如`export MAX_JOBS=8`。 |
+    | `TRITON_PARALLEL_LINK_JOBS`   | None          | 并行链接任务数。链接阶段占用内存较大，内存不足时可设为`1`。 |
+    | `IS_MANYLINUX`                | OFF           | 设为`ON`后构建生成的wheel包为manylinux兼容格式，用于在不同Linux发行版上安装。 |
 
 4. **（可选）Triton-distributed-ascend**：若使用[Triton-distributed-ascend](https://gitcode.com/Ascend/Triton-distributed-ascend)的功能，需源码编译shmem v1.7.0组件。
 
@@ -168,7 +168,7 @@ pip install -e . --extra-index-url=https://repo.huaweicloud.com/repository/pypi/
 
 > 更多镜像请参考[OVERVIEW.md](https://github.com/triton-lang/triton-ascend/blob/main/docker/OVERVIEW.zh.md)。
 
-**镜像使用**
+### 镜像使用
 
 ```bash
 # Example image tag: 3.6.0-cann9.2.0-torch_npu2.10.0.post7-910b-ubuntu24.04-py3.11
@@ -264,9 +264,9 @@ python -m pytest -sv -n 8 third_party/ascend/unittest/pytest_ut
 
 ## 安装常见问题
 
-**问题一：安装torch_npu时出现报错“ERROR: No matching distribution found for torch==2.7.1+cpu”**
+### 问题一：安装torch_npu时出现报错“ERROR: No matching distribution found for torch==2.7.1+cpu”
 
-**解决措施**
+**解决措施**：
 
 可以尝试手动安装Torch后再安装torch_npu：
 
@@ -274,9 +274,9 @@ python -m pytest -sv -n 8 third_party/ascend/unittest/pytest_ut
 pip install torch==2.7.1+cpu --index-url https://download.pytorch.org/whl/cpu
 ```
 
-**问题二：编译安装Triton Ascend时，如果GCC < 9.4.0，可能报错“ld.lld: error: unable to find library -lstdc++fs”**
+### 问题二：编译安装Triton Ascend时，如果GCC < 9.4.0，可能报错“ld.lld: error: unable to find library -lstdc++fs”
 
-**解决措施**
+**解决措施**：
 
 一般是链接器无法找到stdc++fs库引起的报错。该库用于支持GCC 9之前版本的文件系统特性。此时需要手动把CMake文件中以下相关代码片段的注释打开。
 文件路径：`triton-ascend/CMakeLists.txt`
@@ -287,13 +287,13 @@ link_libraries(stdc++fs)
 endif()
 ```
 
-**问题三：执行算子时报错“ModuleNotFoundError: No module named 'triton._C.libtriton.ascend'; 'triton._C.libtriton' is not a package”**
+### 问题三：执行算子时报错“ModuleNotFoundError: No module named 'triton._C.libtriton.ascend'; 'triton._C.libtriton' is not a package”
 
-**根因分析**
+**根因分析**：
 
 Triton Ascend目录被Triton覆盖，导致Triton Ascend功能受损。
 
-**解决措施**
+**解决措施**：
 
 卸载已损坏的Triton Ascend，重新安装即可。以3.2.1版本为例，可执行如下命令修复：
 

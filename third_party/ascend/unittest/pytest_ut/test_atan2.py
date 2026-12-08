@@ -132,3 +132,35 @@ def test_atan2_special(dtype, sigtype, N, NUMEL, X, Y):
     # -0.0 and +0.0 compare equal, so the sign of a zero result is checked
     # separately: atan2 must keep the sign of a negative zero y.
     assert torch.equal(torch.signbit(out.cpu()), torch.signbit(ans.cpu()))
+
+
+@pytest.mark.parametrize('dtype,sigtype', [
+    pytest.param(
+        torch.float32,
+        'float32',
+        marks=pytest.mark.skipif(
+            triton.runtime.driver.active.get_current_target().arch.startswith(("Ascend910B", "Ascend910_93")),
+            reason="A2/A3 __hmf_atan2_fp32 bitcode returns NaN for (+-inf, +-inf)",
+        ),
+    ),
+    (torch.float16, 'float16'),
+    (torch.bfloat16, 'bfloat16'),
+])
+def test_atan2_nan_and_inf_boundaries(dtype, sigtype):
+    inf = float('inf')
+    nan = float('nan')
+    y_vals = [nan, nan, 0.0, -0.0, inf, -inf, inf, -inf, inf, -inf, 1.0, -1.0, -0.0, 0.0, 1.0, -1.0]
+    x_vals = [0.0, -0.0, nan, nan, inf, inf, -inf, -inf, -1.0, -1.0, -inf, -inf, inf, -inf, 1.0, -1.0]
+    x0 = torch.tensor(x_vals, dtype=dtype)
+    y0 = torch.tensor(y_vals, dtype=dtype)
+    ans = torch.atan2(y0.float(), x0.float()).to(dtype)
+
+    out = torch.empty_like(ans).npu()
+    triton_elementwise_unary[1, 1, 1](x0.npu(), y0.npu(), out, N=len(x_vals), NUMEL=16, debug=True)
+
+    got = out.cpu()
+    assert torch.equal(torch.isnan(got), torch.isnan(ans))
+    finite_mask = ~torch.isnan(ans)
+    tol = 1e-3 if dtype == torch.float32 else 2e-2
+    torch.testing.assert_close(got[finite_mask].float(), ans[finite_mask].float(), rtol=tol, atol=tol)
+    assert torch.equal(torch.signbit(got[finite_mask]), torch.signbit(ans[finite_mask]))

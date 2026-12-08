@@ -364,6 +364,11 @@ int UpdateConditionInfoPass::applyProducerCreditOverrides(
 // has the greatest chain depth. Its credit is 1: the producer runs one round
 // ahead of the consumer instead of two.
 //
+// The join block must end the chain: the join edge is the edge of the last
+// block of the chain. A join block in the middle of a chain is not the last
+// block of it, the chain goes on after it, and lowering the credit of its
+// join edge takes the skew of the chain away instead of rebalancing it.
+//
 // The other edges keep the credit of their buffer depth: lowering the edge of
 // the first block of the chain makes it wait for the join block, which waits
 // for the last block of the chain: a deadlock.
@@ -408,6 +413,14 @@ lowerJoinEdgeProducerCredit(SmallVectorImpl<CrossCoreBlockEdge> &edges) {
   for (const CrossCoreBlockEdge &edge : edges)
     consumers.insert(edge.consumer);
 
+  // The blocks that produce the data of the other core. A join block that is
+  // one of them does not end the chain.
+  DenseSet<scf::IfOp> producers;
+  for (const CrossCoreBlockEdge &edge : edges) {
+    if (edge.producer != edge.consumer)
+      producers.insert(edge.producer);
+  }
+
   // The edges that feed each block.
   DenseMap<scf::IfOp, SmallVector<CrossCoreBlockEdge *>> incomingEdges;
   for (CrossCoreBlockEdge &edge : edges) {
@@ -425,6 +438,14 @@ lowerJoinEdgeProducerCredit(SmallVectorImpl<CrossCoreBlockEdge> &edges) {
 
     // A join block is a block that more than one producer block feeds.
     if (incoming.size() < 2)
+      continue;
+
+    // The join edge is the edge of the last block of the chain, so the join
+    // block must end the chain: no other block consumes the data it produces
+    // across the cores. A join block in the middle of a chain is not the last
+    // block of it, and lowering the credit of its join edge takes the skew of
+    // the chain away instead of rebalancing it.
+    if (producers.contains(joinBlock))
       continue;
 
     // The join edge is the edge of the last block of the chain: its producer

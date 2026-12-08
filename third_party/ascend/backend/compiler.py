@@ -1940,9 +1940,11 @@ class AscendBackend(BaseBackend):
 
     @staticmethod
     def get_jit_reuse_handler():
-        from .jit_binding import launch_handler
+        # Reuse the existing backend continuation; batching owns its launch
+        # hints and leaves the common JIT and reuse implementation unchanged.
+        from .block_batching import get_launch_handler
 
-        return launch_handler
+        return get_launch_handler()
 
     @staticmethod
     def get_exact_request_scope():

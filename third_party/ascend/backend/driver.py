@@ -347,16 +347,20 @@ class NPUDriver(DriverBase):
         import torch
         return torch.npu.set_device(device)
 
-    @functools.cached_property
-    def _get_current_raw_stream(self):
-        import torch_npu
-        getter = getattr(torch_npu._C, "_npu_getCurrentRawStreamNoWait", None)
-        return getter if getter is not None else torch_npu._C._npu_getCurrentRawStream
-
     def get_current_stream(self, device: Optional[int] = None) -> int:
+        """
+        Get stream for current device
+        """
+        import torch
+        import torch_npu
         if device is None:
-            device = self.get_current_device()
-        return self._get_current_raw_stream(device)
+            device = torch.npu.current_device()
+        if hasattr(torch_npu._C, "_npu_getCurrentRawStreamNoWait"):
+            from torch_npu._C import _npu_getCurrentRawStreamNoWait
+            return _npu_getCurrentRawStreamNoWait(device)
+        else:
+            from torch_npu._C import _npu_getCurrentRawStream
+            return _npu_getCurrentRawStream(device)
 
     def get_benchmarker(self):
         from triton.testing import do_bench

@@ -340,7 +340,9 @@ class TestVV:
         assert_applied(kernel, 2)
         torch.testing.assert_close(y.cpu(), (cpu * 2 + 1) * 2 + 1, rtol=0, atol=0)
 
-    def test_default_auto_large_pointwise(self):
+    def test_default_auto_large_pointwise(self, monkeypatch):
+        from triton.backends.ascend import block_batching
+
         x = torch.arange(131072, device='npu', dtype=torch.float32)
         out = torch.full_like(x, -123.)
         warmed = pointwise.warmup(x, out, x.numel(), 512, grid=(256, ))
@@ -354,7 +356,32 @@ class TestVV:
         assert kernel.block_auto_selection['model'] == 'ttir-relative-v3'
         assert kernel.block_auto_selection['reason'] == 'LOWEST_TTIR_SCORE'
         assert kernel.block_auto_selection['selected_factor'] in (2, 4)
-        assert_applied(kernel, kernel.block_auto_selection['selected_factor'])
+        factor = kernel.block_auto_selection['selected_factor']
+        assert_applied(kernel, factor)
+
+        def forbidden(*args, **kwargs):
+            pytest.fail('resident bundle repeated automatic launch preparation')
+
+        monkeypatch.setattr(block_batching, '_argument', forbidden)
+        monkeypatch.setattr(pointwise, '_do_compile', forbidden)
+        grids = []
+
+        def grid(meta):
+            grids.append(meta['Y'])
+            return (triton.cdiv(meta['N'], meta['B']), )
+
+        fresh = x + 3
+        for target in (fresh, out):
+            expected = fresh * 2 + 1
+            assert pointwise[grid](fresh, target, fresh.numel(), 512) is kernel
+            assert grids[-1] is target
+            if target is fresh:
+                assert kernel.last_launch['applied_factor'] == 1
+                assert kernel.last_launch['reason'] == 'WRITE_ALIAS'
+            else:
+                assert_applied(kernel, factor)
+            torch.testing.assert_close(target, expected, rtol=0, atol=0)
+        assert len(grids) == 2
 
     def test_small_grid_boundary_and_large_grid_cache_switch(self, monkeypatch):
         from triton.backends.ascend import block_batching

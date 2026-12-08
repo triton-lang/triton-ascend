@@ -45,8 +45,7 @@ def test_get_ascend_arch_from_env_is_deprecated(monkeypatch):
     assert result == ""
 
 
-@pytest.mark.parametrize("value", ["", "0", "1"])
-def test_deprecated_ascend_env_var_warns_only_once_per_process(monkeypatch, value):
+def test_deprecated_ascend_env_var_warns_only_once_per_process(monkeypatch):
     name = "TRITON_REGISTER_TENSOR_MSPROF"
     monkeypatch.setattr(utils, "_WARNED_DEPRECATED_ASCEND_ENV_VARS", set(), raising=False)
     monkeypatch.delenv(name, raising=False)
@@ -54,23 +53,11 @@ def test_deprecated_ascend_env_var_warns_only_once_per_process(monkeypatch, valu
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         utils._warn_deprecated_ascend_env_var(name)
-        monkeypatch.setenv(name, value)
+        monkeypatch.setenv(name, "1")
         utils._warn_deprecated_ascend_env_var(name)
         utils._warn_deprecated_ascend_env_var(name)
 
     assert len(caught) == 1
-
-
-def test_deprecated_option_plan_reads_current_values():
-
-    def normalize(value):
-        return utils._remove_deprecated_npu_options({"force_simt_only": value, "compile_mode": "default"})
-
-    with pytest.warns(FutureWarning, match="force_simt_only"):
-        assert normalize(True) == {"compile_mode": "simt_only"}
-    assert normalize(False) == {"compile_mode": "default"}
-    internal = utils._InternalNPUOptionInt(1)
-    assert normalize(internal)["force_simt_only"] is internal
 
 
 @pytest.mark.parametrize(

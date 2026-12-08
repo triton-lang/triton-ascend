@@ -510,88 +510,83 @@ def test_warm_binding_reuses_current_tensors_grid_and_cache(monkeypatch):
         kernels.update(original_kernels)
 
 
-def test_warm_binding_preserves_backend_continuations():
-    from types import SimpleNamespace
-    from triton.backends.ascend.jit_binding import WarmBindingCache
+def test_warm_launch_uses_the_live_alignment_policy(monkeypatch):
+    x = torch.arange(33, dtype=torch.float32, device="npu")
+    out = torch.empty_like(x)
+    device = torch.npu.current_device()
+    _copy_add[(1, )](x, out, 32, 2, BLOCK=32, block_batching_factor=1)
+    backend = _copy_add.device_caches[device][3]
+    original = backend.use_alignment_specialization
+    calls = []
 
-    # These calls belong to an existing backend decision or to kernel warmup.
-    # The ordinary binding cache must forward even explicit None values intact.
-    def tail(*args, **kwargs):
-        return args, kwargs
+    def live_policy(options):
+        # The ordinary binder both normalizes legacy options and queries alignment.
+        original(options)
+        calls.append(True)
+        return len(calls) % 2 == 1
 
-    owner, bound, prepared = object(), {"x": 3}, object()
-    cache = WarmBindingCache((), SimpleNamespace(use_alignment_specialization=None))
-    run = cache.bind(object(), tail)
-    args = ((3, ), {}, (1, ), False, 0, 11)
-    continuation = dict(owner=owner, bound=bound, prepared=prepared, initialize=None)
-    assert run(*args, **continuation) == (args, continuation)
-    warmup = (*args[:3], True, *args[4:])
-    assert run(*warmup) == (warmup, {})
+    monkeypatch.setattr(backend, "use_alignment_specialization", live_policy)
+    for i in range(4):
+        view = x[i % 2:][:32]
+        _copy_add[(1, )](view, out, 32, 2, BLOCK=32, block_batching_factor=1)
+        assert len(calls) == i + 1
+        torch.testing.assert_close(out[:32].cpu(), view.cpu() + 2, rtol=0, atol=0)
 
 
-def test_warm_binding_rechecks_alignment_and_option_values(monkeypatch):
-    import inspect
+def test_hooks_and_backend_policy_installed_before_first_launch(monkeypatch):
     from triton.backends.ascend.compiler import AscendBackend
-    from triton.backends.ascend.jit_binding import WarmBindingCache
-    from triton.runtime.jit import KernelParam, create_function_from_signature
+    from triton.compiler import CompiledKernel
 
-    backend = AscendBackend(driver.NPUDriver().get_current_target())
-    sig = inspect.signature(lambda x, value=2: None)
-    params = [KernelParam(i, param, False, False) for i, param in enumerate(sig.parameters.values())]
-    bind = create_function_from_signature(sig, params, backend)
-    cache = WarmBindingCache(params, backend)
-    aligned = torch.empty(32, dtype=torch.float32, device="npu")
-    opts = {"compile_mode": "simt_only"}
-    bound, spec, normalized = bind(aligned, **opts)
-    kernel, key = object(), "cached"
-    for _ in range(2):
-        cache.remember((aligned, ), opts, bound, spec, normalized, key)
-    live = torch.empty_like(aligned)
-    assert cache.lookup((live, ), opts, {key: kernel}) == ({"x": live, "value": 2}, kernel)
-    assert cache.lookup((live[1:], ), opts, {key: kernel}) is None
-    assert cache.lookup((live.to(torch.int32), ), opts, {key: kernel}) is None
-    assert cache.lookup((live, ), {"compile_mode": "auto"}, {key: kernel}) is None
-    assert cache.lookup((live, ), opts, {}) is None
-    monkeypatch.setattr(backend, "use_alignment_specialization", lambda _: False)
-    assert cache.lookup((live, ), opts, {key: kernel}) is None
+    @triton.jit
+    def copy(X, Y, BLOCK: tl.constexpr):
+        i = tl.arange(0, BLOCK)
+        tl.store(Y + i, tl.load(X + i))
+
+    original_policy = AscendBackend.use_alignment_specialization
+    original_metadata = CompiledKernel.launch_metadata
+    policy_calls, metadata_calls = [], []
+
+    def policy(options):
+        original_policy(options)
+        policy_calls.append(True)
+        return len(policy_calls) % 2 == 1
+
+    def metadata(kernel, grid, stream, *args):
+        metadata_calls.append(tuple(grid))
+        return original_metadata(kernel, grid, stream, *args)
+
+    monkeypatch.setattr(AscendBackend, "use_alignment_specialization", staticmethod(policy))
+    monkeypatch.setattr(CompiledKernel, "launch_metadata", metadata)
+    x = torch.arange(33, dtype=torch.float32, device="npu")
+    out = torch.empty_like(x)
+    for i in range(8):
+        view = x[:32] if i < 5 else x[1:]
+        copy[(1, )](view, out, 32, block_batching_factor=1)
+        assert len(policy_calls) == len(metadata_calls) == i + 1
+        torch.testing.assert_close(out[:32].cpu(), view.cpu(), rtol=0, atol=0)
 
 
-def test_warm_binding_does_not_rescan_unsupported_arguments():
-    import inspect
-    from triton.backends.ascend.compiler import AscendBackend
-    from triton.backends.ascend.jit_binding import WarmBindingCache
-    from triton.runtime.jit import KernelParam, create_function_from_signature
+def test_warm_launch_honors_a_custom_binder_from_the_first_call(monkeypatch):
+    @triton.jit
+    def copy(X, Y, BLOCK: tl.constexpr):
+        i = tl.arange(0, BLOCK)
+        tl.store(Y + i, tl.load(X + i))
 
-    backend = AscendBackend(driver.NPUDriver().get_current_target())
-    param = KernelParam(0, inspect.signature(lambda x: None).parameters["x"], False, False)
-    cache = WarmBindingCache([param], backend)
-    value = object()
+    device = torch.npu.current_device()
+    kernels, keys, target, backend, binder = copy.device_caches[device]
+    calls = []
 
-    class CountReads(dict):
-        calls = 0
+    def track(*args, **kwargs):
+        calls.append(True)
+        return binder(*args, **kwargs)
 
-        def values(self):
-            self.calls += 1
-            return super().values()
-
-    bound = CountReads(x=value)
-    for key in ("first", "second"):
-        for _ in range(8):
-            cache.remember((value, ), {}, bound, [("*fp32", None)], {}, key)
-    assert bound.calls == 2
-    assert cache.lookup is None
-
-    # A tensor subclass and a plain tensor, or different mixtures of keyword
-    # and positional arguments, can have the same compiler specialization.
-    live = torch.empty(4, device="npu")
-    binder = create_function_from_signature(inspect.signature(lambda x: None), [param], backend)
-    normal, spec, options = binder(live)
-    kernel = object()
-    for args, kwargs in (((live, ), {}), ((), {"x": live})):
-        for _ in range(2):
-            cache.remember(args, kwargs, normal, spec, options, "second")
-        rebuilt, selected = cache.lookup(args, kwargs, {"second": kernel})
-        assert selected is kernel and rebuilt["x"] is live
+    monkeypatch.setitem(copy.device_caches, device, (kernels, keys, target, backend, track))
+    x = torch.arange(16, device="npu", dtype=torch.float32)
+    y = torch.empty_like(x)
+    for i in range(6):
+        copy[(1, )](x, y, 16, block_batching_factor=1)
+        assert len(calls) == i + 1
+    torch.testing.assert_close(y.cpu(), x.cpu(), rtol=0, atol=0)
 
 
 def test_multiple_signatures_share_runtime():

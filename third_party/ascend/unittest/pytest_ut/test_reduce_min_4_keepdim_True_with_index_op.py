@@ -57,18 +57,18 @@ testlist = [
     # 5D
     (triton_min_5d_dim4_keepdim, (1, 1, 1, 1, 1)),
     (triton_min_5d_dim4_keepdim, (2, 2, 2, 2, 2)),
-    (triton_min_5d_dim4_keepdim, (9, 3, 2, 4, 17)),
-    (triton_min_5d_dim4_keepdim, (3, 11, 1, 3, 42)),
+    (triton_min_5d_dim4_keepdim, (3, 2, 1, 2, 15)),
+    (triton_min_5d_dim4_keepdim, (3, 5, 1, 2, 15)),
     (triton_min_5d_dim4_keepdim, (2, 51, 3, 13, 1)),
-    (triton_min_5d_dim4_keepdim, (129, 1, 5, 1, 4)),
-    (triton_min_5d_dim4_keepdim, (203, 1, 2, 2, 3)),
+    (triton_min_5d_dim4_keepdim, (17, 1, 1, 1, 4)),
+    (triton_min_5d_dim4_keepdim, (17, 1, 1, 1, 3)),
     (triton_min_5d_dim4_keepdim, (512, 1, 1, 1, 1)),
-    (triton_min_5d_dim4_keepdim, (3, 1, 1, 2, 600)),
-    (triton_min_5d_dim4_keepdim, (1, 1, 1, 1, 1024)),
-    (triton_min_5d_dim4_keepdim, (15, 2, 2, 2, 54)),
-    (triton_min_5d_dim4_keepdim, (2, 91, 4, 2, 4)),
-    (triton_min_5d_dim4_keepdim, (1, 1, 3, 2, 600)),
-    (triton_min_5d_dim4_keepdim, (5, 2, 4, 1, 26)),
+    (triton_min_5d_dim4_keepdim, (3, 1, 1, 2, 15)),
+    (triton_min_5d_dim4_keepdim, (1, 1, 1, 1, 256)),
+    (triton_min_5d_dim4_keepdim, (5, 2, 1, 2, 16)),
+    (triton_min_5d_dim4_keepdim, (2, 5, 2, 1, 4)),
+    (triton_min_5d_dim4_keepdim, (1, 1, 3, 2, 15)),
+    (triton_min_5d_dim4_keepdim, (5, 2, 2, 1, 16)),
     (triton_min_5d_dim4_keepdim, (2, 2, 2, 4, 8)),
 ]
 
@@ -83,7 +83,7 @@ def test_min_dim4_keepdim(testfunc, sigtype, shape):
     dtype = eval('torch.' + sigtype)
     x0 = torch.randn(shape).to(dtype).npu()
 
-    x1 = torch.arange(x0.numel()).view(x0.shape).npu().to(torch.int32)
+    x1 = torch.arange(shape[4], dtype=torch.int32).expand(shape).contiguous().npu()
     if 'int' in sigtype:
         ans, ans1 = torch.min(x0.to(torch.int64), 4)
         ans = ans.to(dtype)

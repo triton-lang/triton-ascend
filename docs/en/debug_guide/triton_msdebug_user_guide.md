@@ -78,7 +78,7 @@ Support may differ for SIMD, SIMT, AIC, AIV, core dumps, and local-variable insp
 | `continue` | `c` | Resume execution from a breakpoint | `c` |
 | `print <variable>` | `p` | Print a variable available at the current PC | `p x` |
 | `frame variable` | `var` | Print local variables in the current scope | `var` |
-| `memory read` | `x` | Read memory such as GM or UB | `x -m UB -f float32[] 0x600 -s 128 -c 1` |
+| `memory read` | `x` | Read memory such as GM or UB | `x -m UB -f float32 0x600 -s 128 -c 1` |
 | `thread step-over` | `n` | Step to the next executable source line | `n` |
 | `thread step-in` | `s` | Attempt to step into a function | `s` |
 | `thread step-out` | `finish` | Run until the current function returns | `finish` |
@@ -110,7 +110,7 @@ Common `memory read` options:
 | Option | Meaning |
 |---|---|
 | `-m` | Memory type, such as `GM`, `UB`, `L0A`, `L0B`, `L0C`, or `L1` |
-| `-f` | Memory display format, such as `float16[]`, `float32[]` (also accepted as `float32`), or `int32_t[]` |
+| `-f` | Display data type, such as `float16[]`, `float32`, or `int32_t[]` |
 | `-s` | Bytes printed per row |
 | `-c` | Number of rows to print |
 | `-E` / `--offset` | Number of elements to skip before printing |
@@ -337,7 +337,7 @@ The second command reads 32 bytes per row, or eight `float32` values. With `-c` 
 #### Reading a Known UB Address
 
 ```text
-(msdebug) x -m UB -f float32[] 0x600 -s 128 -c 1
+(msdebug) x -m UB -f float32 0x600 -s 128 -c 1
 ```
 
 This reads from UB offset `0x600` on the core in focus, interpreting the data as `float32`. It prints one row of 128 bytes, or at most 32 `float32` elements.
@@ -345,7 +345,7 @@ This reads from UB offset `0x600` on the core in focus, interpreting the data as
 #### Reading a Known GM Address
 
 ```text
-(msdebug) x -m GM -f float32[] 0x00001240c0037000 -s 128 -c 2
+(msdebug) x -m GM -f float32 0x00001240c0037000 -s 128 -c 2
 ```
 
 This prints two rows of 128 bytes from the specified GM address in `float32` format.
@@ -353,7 +353,7 @@ This prints two rows of 128 bytes from the specified GM address in `float32` for
 To skip elements from the starting address, use:
 
 ```text
-(msdebug) x -m GM -f float32[] 0x00001240c0037000 -s 128 -c 1 -E 16
+(msdebug) x -m GM -f float32 0x00001240c0037000 -s 128 -c 1 -E 16
 ```
 
 #### Handling the Default Read Limit

@@ -256,6 +256,52 @@ for _ in range(20):
             self.assertEqual(merged["status"], "TTIR_COST_ESTIMATED")
             self.assertGreater(merged["score"], original["score"])
 
+    def test_separate_record_fields_are_scored(self):
+        from triton.backends.ascend.block_auto import _separate_store_fields
+        report = dict(vv_lowering="vector_lanes_v1", operations={"tt.store": 3},
+                      guard={"accesses": [dict(write=True, shape=shape) for shape in ([3], [], [])]},
+                      layout={"accesses": [dict(access_id=i, original_shape=[], rewritten=False) for i in range(3)]})
+        text = "module { tt.func public @k() { tt.return } }"
+        fields = _separate_store_fields(report)
+        self.assertEqual(fields, 3)
+        separate = self.score(text, factor=2, axis=0, separate_store_fields=fields)
+        report["layout"]["accesses"][0]["original_shape"] = [4]
+        packed = self.score(text, factor=2, axis=0, separate_store_fields=_separate_store_fields(report))
+        self.assertEqual(separate["status"], "TTIR_COST_ESTIMATED")
+        self.assertGreater(separate["score"], packed["score"])
+        self.assertEqual(packed["separate_field_cycles"], 0)
+
+    def test_widened_tiles_shared_across_reductions(self):
+
+        def score_tile(columns, shared):
+            tile = f"tensor<4x{columns}xf32>"
+            red = '''
+              %RESULT = "tt.reduce"(%INPUT) ({
+              ^bb0(%a: f32, %b: f32):
+                %s = arith.addf %a, %b : f32
+                tt.reduce.return %s : f32
+              }) {axis = 1 : i32} : (TILE) -> tensor<4xf32>
+            '''.replace("TILE", tile)
+            second = red.replace("RESULT", "sum2").replace("INPUT", "square") if shared else ""
+            output = "%sum2" if shared else "%sum1"
+            text = f"""module {{
+              tt.func public @k(%src: tensor<4x{columns}x!tt.ptr<bf16>>, %dst: tensor<4x!tt.ptr<f32>>) {{
+                %x = tt.load %src : tensor<4x{columns}x!tt.ptr<bf16>>
+                %wide = arith.extf %x : tensor<4x{columns}xbf16> to {tile}
+                %square = arith.mulf %wide, %wide : {tile}
+                {red.replace("RESULT", "sum1").replace("INPUT", "wide")}
+                {second}
+                %out = arith.addf %sum1, {output} : tensor<4xf32>
+                tt.store %dst, %out : tensor<4x!tt.ptr<f32>>
+                tt.return
+              }}
+            }}"""
+            return self.score(text, factor=4, axis=0)["reduction_temporary_bytes"]
+
+        self.assertEqual(score_tile(64, True), 0)
+        self.assertEqual(score_tile(8192, False), 0)
+        self.assertGreater(score_tile(8192, True), 0)
+
     def test_small_predicted_gain_remains_eligible(self):
         request = dict(
             action="rank_ttir", contract=dict(grid=[256, 1, 1]), candidates=[
@@ -868,6 +914,37 @@ class TestHostIntegration(unittest.TestCase):
         self.assertEqual(contract["grid"], [256, 1, 1])
         self.assertEqual(contract["arguments"]["x"]["shape"], [256, 512])
         self.assertNotIn("block_auto_contract", self.kwargs)
+
+    def test_smaller_grid_can_use_f2_after_initial_f4(self):
+        kernels, cache = self.fn.device_caches[0][:2]
+        compiled = []
+
+        def tail(args, options, grid, *unused, memory_key=None, prepared=None, **hooks):
+            if prepared is not None:
+                return prepared
+            if memory_key not in kernels:
+                kernel = object.__new__(self.batching.BatchKernel)
+                kernel.baseline = kernel._primary = object()
+                kernel.candidate, kernel._vv_mode = object(), True
+                kernel.block_auto_data_arguments = ()
+                factor = 2 if compiled else 4
+                kernel._contract = SimpleNamespace(axis=1, factor=factor, preserve_grid=False)
+                compiled.append(tuple(grid))
+                kernels[memory_key] = kernel
+                cache[("block_auto_initialized", kernel)] = kernel
+            return kernels[memory_key]
+
+        self.tail = tail
+        wide = self.run_handler((2, 256))
+        middle = self.run_handler((2, 64))
+        self.assertIsNot(wide, middle)
+        self.assertIs(self.run_handler((2, 72)), middle)
+        self.assertIs(self.run_handler((2, 32)), wide)
+        self.assertIs(self.run_handler((2, 128)), wide)
+        self.assertIs(self.run_handler((2, 64)), middle)
+        with patch.dict(os.environ, {"TA_BLOCK_BATCHING_CORE_FLOOR": "100"}):
+            self.assertIs(self.run_handler((2, 128)), middle)
+        self.assertEqual(compiled, [(2, 256), (2, 64)])
 
     def test_cv_reselects_changed_grid_and_reuses_warm_decisions(self):
         compiled = []

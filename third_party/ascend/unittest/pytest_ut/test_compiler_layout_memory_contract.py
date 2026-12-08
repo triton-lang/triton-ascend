@@ -147,6 +147,7 @@ def compiler_module():
             "_get_kernel_target",
             "_get_triton_adapter_opt_path",
             "_get_triton_opt_path",
+            "_probe_bishengir_compile_help",
     ):
         setattr(utils_stub, name, lambda *_args, **_kwargs: "")
     utils_stub._get_npucompiler_path = lambda *_args, **_kwargs: ("", {})

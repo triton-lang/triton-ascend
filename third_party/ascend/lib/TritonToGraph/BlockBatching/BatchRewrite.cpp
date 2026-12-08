@@ -863,12 +863,15 @@ rewriteImpl(ModuleOp module, BatchRequest request,
     if (!size || size.getInt() != 1)
       return reject("G0_MAPPING_CONFLICT");
   }
+  auto &block = function.getBody().front();
   std::string normalizationReason;
-  if (failed(normalizeBatchMemory(module, diagnosticOp, normalizationReason)))
+  SmallVector<std::pair<Operation *, unsigned>> packedStores;
+  if (failed(normalizeBatchMemory(module, request.cv ? nullptr : &block,
+                                  packedStores, diagnosticOp,
+                                  normalizationReason)))
     return reject(normalizationReason);
   normalizeIdentityReductionReshapes(function);
   report.computationJSON = describeBatchComputation(function);
-  auto &block = function.getBody().front();
   SmallVector<Operation *> originals;
   bool axes[3] = {};
   SmallVector<Operation *> validated;
@@ -1064,6 +1067,12 @@ rewriteImpl(ModuleOp module, BatchRequest request,
         axis = candidate;
         break;
       }
+  }
+  if (!packedStores.empty()) {
+    auto records = describeBatchStoreDma(workspace, packedStores, axis);
+    if (!records)
+      return reject("VV_RECORD_DMA_NOT_PROVEN");
+    report.packedStoreJSON = std::move(*records);
   }
   report.guardJSON = llvm::formatv("{0}", batchEffectsJSON(*facts)).str();
   for (auto [id, fact] : llvm::enumerate(access.facts->accesses()))

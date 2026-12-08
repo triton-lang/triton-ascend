@@ -29,7 +29,7 @@ This guide provides the following three installation methods. Complete [Environm
 Determine the CANN, Python, and TorchNPU software versions and install them. For the driver and firmware installation, refer to [CANN Quick Installation](https://www.hiascend.com/cann/download) on the official Huawei Ascend community website.
 
 - CANN version: 9.2.0
-- Python version: 3.11 (recommended; supported range: 3.10-3.14; Python 3.14 requires the nightly package or a source build)
+- Python version: 3.11 (recommended; supported range: 3.10-3.13)
 - TorchNPU version: 2.10.0.post7
 
 Note: For more compatibility relationships, refer to the [Release Notes](./release_note.md#version-compatibility-matrix).

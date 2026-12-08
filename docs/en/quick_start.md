@@ -19,7 +19,7 @@ Minimum hardware configuration: 32 GB memory per card (recommended)
 Determine and install the CANN, Python, and TorchNPU software versions. For the driver and firmware installation, you can refer to [CANN Quick Installation](https://www.hiascend.com/cann/download) on the Huawei Ascend community official website.
 
 - CANN version: 9.2.0
-- Python version: 3.11 (recommended; supported range: 3.10-3.14; Python 3.14 requires the nightly package or a source build)
+- Python version: 3.11 (recommended; supported range: 3.10-3.13)
 - TorchNPU version: 2.10.0.post7
 
 Note: For more compatibility relationships, please refer to the [Version Description Table](./release_note.md#version-compatibility-matrix).
@@ -32,7 +32,7 @@ pip install triton-ascend --extra-index-url=https://mirrors.huaweicloud.com/asce
 
 ## Run the Example
 
-Run the vector addition example in tutorials to verify the results
+**Run the vector addition example in tutorials to verify the results:**
 
 Vector addition example: [01-vector-add.py](../../third_party/ascend/tutorials/01-vector-add.py)
 By comparing the output of the Triton kernel with that of native PyTorch computation, it proves that the Huawei Ascend NPU device can correctly call the Triton kernel and ensure computational accuracy.

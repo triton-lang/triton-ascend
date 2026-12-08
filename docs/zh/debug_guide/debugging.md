@@ -8,10 +8,10 @@
 
 | 章节 | 主要内容 |
 |------|--------|
-| **1. 引言** | 说明调试的核心目标（聚焦 `ttir.mlir` → `ttadapter.mlir` 转换），并对常见问题进行分类指引。 |
+| **1. 引言** | 说明调试的核心目标（聚焦`ttir.mlir` → `ttadapter.mlir`转换），并对常见问题进行分类指引。 |
 | **2. 编译流程概览** | 介绍Triton Ascend端到端编译链的关键阶段，为后续调试提供上下文基础。 |
-| **3. 临时文件指引** | 详解编译过程中生成的中间文件（如 `.mlir`、`.ll`、`.o` 等）的存储位置与用途，便于人工检查。 |
-| **4. 解释器模式** | 介绍如何通过 `TRITON_INTERPRET=1` 在CPU上运行kernel，作为NPU计算结果的精度基准。 |
+| **3. 临时文件指引** | 详解编译过程中生成的中间文件（如`.mlir`、`.ll`、`.o`等）的存储位置与用途，便于人工检查。 |
+| **4. 解释器模式** | 介绍如何通过`TRITON_INTERPRET=1`在CPU上运行kernel，作为NPU计算结果的精度基准。 |
 | **5. 调试方法** | 提供多种实用调试手段：静态/运行时打印、编译错误调试方法。 |
 | **附录A** | 常用环境变量速查表，提升调试效率。 |
 
@@ -24,7 +24,7 @@
 | 问题类型 | 典型表现/描述 | 推荐的首要调试方法 |
 | :--- | :--- | :--- |
 | **精度问题** | NPU运行结果与标杆参考结果（如PyTorch或Triton CPU解释器）存在差异。 | [4. 解释器模式](#debug-interpreter-mode)；[5.1打印调试方法](#debug-printing) |
-| **编译错误 (MLIRCompilationError)** | 在编译转换阶段失败，通常在Python端抛出 `MLIRCompilationError`。 | [5.2编译错误调试方法](#debug-compilation-error) |
+| **编译错误 (MLIRCompilationError)** | 在编译转换阶段失败，通常在Python端抛出`MLIRCompilationError`。 | [5.2编译错误调试方法](#debug-compilation-error) |
 
 ## 2 Triton Ascend编译流程概览
 
@@ -47,7 +47,7 @@
 [NPU可执行文件 .o]
 ```
 
-**本指南的调试重点**集中在第二阶段：`ttir.mlir` → `ttadapter.mlir` 的转换过程，此阶段是Triton Ascend调试的主要环节。
+**本指南的调试重点**集中在第二阶段：`ttir.mlir` → `ttadapter.mlir`的转换过程，此阶段是Triton Ascend调试的主要环节。
 
 ## 3 Triton Ascend临时文件指引
 
@@ -137,7 +137,7 @@ python your_triton_program.py
 
 ### 3.4 IR文件解析
 
-以示范测试用例 [01-vector-add.py](../../../third_party/ascend/tutorials/01-vector-add.py#) 举例说明编译流程：
+以示范测试用例[01-vector-add.py](../../../third_party/ascend/tutorials/01-vector-add.py#)举例说明编译流程：
 这是一个简单的两个tensor的加法计算，计算逻辑请参考示范用例中的注解。
 通过TRITON_DEBUG=1开启dump文件输出，TRITON_ALWAYS_COMPILE=1禁用缓存确保重新编译，可以获取到kernel.ttir.mlir和kernel.ttadapter.mlir。
 
@@ -188,15 +188,15 @@ module {
 
 - TTIR解析
 
-TTIR是Triton编译器前端生成的中间表示（Intermediate Representation），它以MLIR（Multi-Level IR）格式表达，保留了原始Triton Python内核的语义结构。在 `kernel.ttir.mlir` 中：
+TTIR是Triton编译器前端生成的中间表示（Intermediate Representation），它以MLIR（Multi-Level IR）格式表达，保留了原始Triton Python内核的语义结构。在`kernel.ttir.mlir`中：
 
-- 函数 `@add_kernel` 接收三个指针参数（分别对应输入A、B和输出C的设备内存地址）以及一个整型参数 `n` 表示向量长度。
-- 每个Triton program（向量化执行单元）处理1024个元素（由 `%c1024_i32` 常量体现），通过 `tt.get_program_id x` 获取当前block的ID，并计算其全局偏移。
-- 使用 `tt.make_range` 与 `tt.splat` 构造SIMD风格的索引张量，配合 `arith.addi` 生成每个线程处理的全局地址偏移。
-- 通过 `tt.addptr` 和 `tt.load` 实现向量化加载，使用掩码 `%6`（由 `arith.cmpi slt` 生成）防止越界访问。
-- 执行逐元素浮点加法 `arith.addf`，再通过 `tt.store` 将结果写回全局内存。
+- 函数`@add_kernel`接收三个指针参数（分别对应输入A、B和输出C的设备内存地址）以及一个整型参数`n`表示向量长度；
+- 每个Triton program（向量化执行单元）处理1024个元素（由`%c1024_i32`常量体现），通过`tt.get_program_id x`获取当前block的ID，并计算其全局偏移；
+- 使用`tt.make_range`与`tt.splat`构造SIMD风格的索引张量，配合`arith.addi`生成每个线程处理的全局地址偏移；
+- 通过`tt.addptr`和`tt.load`实现向量化加载，使用掩码`%6`（由`arith.cmpi slt`生成）防止越界访问；
+- 执行逐元素浮点加法`arith.addf`，再通过`tt.store`将结果写回全局内存。
 
-TTIR层面仍基于Triton原生抽象（如 `!tt.ptr<f32>`、`tt.load`/`tt.store` 等），尚未映射到底层硬件的具体内存模型或执行单元，是平台无关的高层次IR。
+TTIR层面仍基于Triton原生抽象（如`!tt.ptr<f32>`、`tt.load`/`tt.store`等），尚未映射到底层硬件的具体内存模型或执行单元，是平台无关的高层次IR。
 
 #### 3.4.2 TTAdapter IR（Target-Specific Adapter Representation）
 
@@ -247,13 +247,13 @@ module {
 
 - TTAdapter IR解析
 
-TTAdapter IR是Triton Ascend编译流程中将TTIR转换为适配昇腾NPU架构的中间表示，采用标准MLIR dialect（如 `memref`、`linalg`、`scf` 等），并引入NPU特定的约束和优化策略。在 `kernel.ttadapter.mlir` 中：
+TTAdapter IR是Triton Ascend编译流程中将TTIR转换为适配昇腾NPU架构的中间表示，采用标准MLIR dialect（如`memref`、`linalg`、`scf`等），并引入NPU特定的约束和优化策略。在`kernel.ttadapter.mlir`中：
 
-- 函数签名已从Triton指针类型转换为 `memref<?xi8>` 或带属性的 `memref<?xf32>`，其中 `tt.divisibility = 16` 表示内存对齐要求，`tt.tensor_kind` 区分输入（0）与输出（1）。
-- 全局偏移通过 `memref.reinterpret_cast` 重构为固定大小（1024）的局部视图，便于后续向量化处理。
-- 引入边界检查逻辑：计算有效元素数量 `%6`，并通过 `scf.if` 控制是否对尾部填充零（`linalg.fill`），确保SIMD宽度对齐且不越界。
-- 使用 `memref.alloc` 分配本地暂存buffer，通过 `memref.copy` 将全局内存数据安全拷贝至本地，再经 `bufferization.to_tensor` 转为tensor供算子使用。
-- 加法操作由 `arith.addf` 在tensor上执行，结果通过 `tensor.extract_slice` 截取有效部分，并用 `bufferization.materialize_in_destination` 写回目标memref。
+- 函数签名已从Triton指针类型转换为`memref<?xi8>`或带属性的`memref<?xf32>`，其中`tt.divisibility = 16`表示内存对齐要求，`tt.tensor_kind`区分输入（0）与输出（1）；
+- 全局偏移通过`memref.reinterpret_cast`重构为固定大小（1024）的局部视图，便于后续向量化处理；
+- 引入边界检查逻辑：计算有效元素数量`%6`，并通过`scf.if`控制是否对尾部填充零（`linalg.fill`），确保SIMD宽度对齐且不越界；
+- 使用`memref.alloc`分配本地暂存buffer，通过`memref.copy`将全局内存数据安全拷贝至本地，再经`bufferization.to_tensor`转为tensor供算子使用；
+- 加法操作由`arith.addf`在tensor上执行，结果通过`tensor.extract_slice`截取有效部分，并用`bufferization.materialize_in_destination`写回目标memref。
 
 TTAdapter IR已完成从Triton抽象到适配昇腾NPU的格式转换。
 
@@ -261,11 +261,11 @@ TTAdapter IR已完成从Triton抽象到适配昇腾NPU的格式转换。
 
 ## 4 解释器模式
 
-解释器的核心价值在于**隔离硬件差异**。通过环境变量 `TRITON_INTERPRET=1` 强制Triton在CPU上执行kernel计算，其结果可作为判断NPU计算精度的基准。
+解释器的核心价值在于**隔离硬件差异**。通过环境变量`TRITON_INTERPRET=1`强制Triton在CPU上执行kernel计算，其结果可作为判断NPU计算精度的基准。
 
 **使用方法：**
 
-1. 设置环境变量`TRITON_INTERPRET=1`并运行程序，使Triton kernel在CPU解释器上执行。
+1. 设置环境变量`TRITON_INTERPRET=1`并运行程序，使Triton kernel在CPU解释器上执行；
 2. 在Triton kernel源码中需要检查的位置插入Python断点：
 
     ```python
@@ -296,13 +296,13 @@ export TRITON_INTERPRET=0
 
 #### 5.1.1 静态打印调试方法
 
-此方法使用 `tl.static_print` 在编译时打印常量表达式的值，适用于调试编译时已知的配置参数和常量。
+此方法使用`tl.static_print`在编译时打印常量表达式的值，适用于调试编译时已知的配置参数和常量。
 
-`tl.static_print` 由编译器前端在编译期直接打印，不需要设置环境变量。此函数允许在kernel编译阶段打印常量值，是验证配置参数和常量表达式的有效方法。
+`tl.static_print`由编译器前端在编译期直接打印，不需要设置环境变量。此函数允许在kernel编译阶段打印常量值，是验证配置参数和常量表达式的有效方法。
 
 特性说明：
 
-- `tl.static_print` 在编译时执行。
+- `tl.static_print`在编译时执行。
 
 - 只能打印编译时常量（tl.constexpr参数、常量表达式）
 
@@ -310,7 +310,7 @@ export TRITON_INTERPRET=0
 
 使用方法：
 
-1. 在 Triton kernel 中，为需要调试的常量参数添加 `tl.static_print` 语句。
+1. 在Triton kernel中，为需要调试的常量参数添加`tl.static_print`语句。
 
    ```python
    import triton
@@ -379,7 +379,7 @@ export TRITON_INTERPRET=0
     python your_program.py
     ```
 
-运行后，`tl.device_print` 打印的变量内容会显示在 `HiIPU Print` 区块内，示例如下：
+运行后，`tl.device_print`打印的变量内容会显示在`HiIPU Print`区块内，示例如下：
 
 ```output
 -----------------------------------------------------------------------------
@@ -391,7 +391,7 @@ export TRITON_INTERPRET=0
 ```
 
 - 注：打印长度限制：
-`tl.device_print` 在张量打印时有长度限制，具体表现为：当张量长度超过一定阈值时，输出会被截断。
+`tl.device_print`在张量打印时有长度限制，具体表现为：当张量长度超过一定阈值时，输出会被截断。
 
 #### 5.1.3 对比两种打印方法
 
@@ -401,19 +401,19 @@ export TRITON_INTERPRET=0
 | **输出位置** | 运行时标准输出 | 编译器标准输出 |
 | **可打印内容** | 运行时张量值、变量 | 编译时常量、常量表达式 |
 | **性能影响** | 有运行时开销 | 无运行时开销 |
-| **启用环境变量** | 需要 `TRITON_DEVICE_PRINT=1` | 不需要（编译期直接打印） |
+| **启用环境变量** | 需要`TRITON_DEVICE_PRINT=1` | 不需要（编译期直接打印） |
 
 环境变量说明：
 
-`TRITON_DEVICE_PRINT=1`：启用 `tl.device_print` 的运行时打印；它不影响 `tl.static_print`。
+`TRITON_DEVICE_PRINT=1`：启用`tl.device_print`的运行时打印；它不影响`tl.static_print`。
 
-`TRITON_DEBUG=1`：启用编译过程调试（TTIR/后端IR与二进制dump等），不会启用 `tl.device_print` 或 `tl.static_print`。
+`TRITON_DEBUG=1`：启用编译过程调试（TTIR/后端IR与二进制dump等），不会启用`tl.device_print`或`tl.static_print`。
 
 <a id="debug-compilation-error"></a>
 
 ### 5.2 编译错误调试方法
 
-当 `ttir.mlir` → `ttadapter.mlir` 的转换过程失败，无法生成`ttadapter.mlir`，报错`MLIRCompilationError`。
+当`ttir.mlir` → `ttadapter.mlir`的转换过程失败，无法生成`ttadapter.mlir`，报错`MLIRCompilationError`。
 需要进入Triton Ascend代码层面定位问题。Triton Ascend包含Python和C++ 代码层，需根据报错日志中的调用栈信息，定位到具体的报错代码片段，并采用相应的调试方法。
 
 #### 5.2.1 Python代码调试方法
@@ -439,7 +439,7 @@ def compile_fn(ttir):
 ```
 
 **示例：**
-示例中，`pdb.set_trace()` 已暂停程序。查看下一条要执行的语句，然后打印中间值：
+示例中，`pdb.set_trace()`已暂停程序。查看下一条要执行的语句，然后打印中间值：
 
 ```text
 (Pdb) l
@@ -462,7 +462,7 @@ def compile_fn(ttir):
 ##### 5.2.2.1 `MLIR_ENABLE_DUMP=1`
 
 **功能**
-启用 **MLIR高层IR的自动dump**。在每个 MLIR Pass（一次 IR 分析或变换）执行前后，将当前函数的IR以可读文本形式输出到 `stderr`。
+启用 **MLIR高层IR的自动dump**。在每个MLIR Pass（一次IR分析或变换）执行前后，将当前函数的IR以可读文本形式输出到`stderr`。
 
 **特点**
 日志量小：通常几十至几百行，易于阅读。
@@ -470,9 +470,9 @@ def compile_fn(ttir):
 
 **使用建议**
 日常调试首选：90% 的Triton算子问题可通过此日志定位。
-配合 `TRITON_DEBUG=1` 可进一步增强信息。
+配合`TRITON_DEBUG=1`可进一步增强信息。
 
-**启用方式**
+**启用方式**：
 
 ```bash
 export MLIR_ENABLE_DUMP=1
@@ -494,7 +494,7 @@ python your_triton_script.py
 仅在怀疑LLVM后端bug时启用（如生成非法指令、性能异常）。
 配合TRITON_LLVM_DEBUG_ONLY限制输出范围。
 
-在启用 `TRITON_ENABLE_LLVM_DEBUG=1` 时，可通过 `TRITON_LLVM_DEBUG_ONLY` 环境变量指定仅输出特定模块的调试日志。以下是常用 `DEBUG_TYPE` 的简要解释：
+在启用`TRITON_ENABLE_LLVM_DEBUG=1`时，可通过`TRITON_LLVM_DEBUG_ONLY`环境变量指定仅输出特定模块的调试日志。以下是常用`DEBUG_TYPE`的简要解释：
 
 ```text
 ## `isel`（Instruction Selection）
@@ -523,7 +523,7 @@ python your_triton_script.py
 - **适用场景**：汇编语法错误、标签不匹配、或需要查看最终输出。
 ```
 
-**启用方式**
+**启用方式**：
 以指定仅输出`isel`为例。
 
 ```bash
@@ -533,11 +533,11 @@ python your_triton_script.py
 ```
 
 **调试流程推荐**
-先启用 `MLIR_ENABLE_DUMP=1`
+先启用`MLIR_ENABLE_DUMP=1`
 → 验证MLIR层转换是否正确（如ReduceOp → scf.for）
 若MLIR正常但结果错误
-→ 怀疑LLVM问题，再启用 `TRITON_ENABLE_LLVM_DEBUG=1 + TRITON_LLVM_DEBUG_ONLY`
-避免直接开启 `TRITON_ENABLE_LLVM_DEBUG=1`
+→ 怀疑LLVM问题，再启用`TRITON_ENABLE_LLVM_DEBUG=1 + TRITON_LLVM_DEBUG_ONLY`
+避免直接开启`TRITON_ENABLE_LLVM_DEBUG=1`
 → 日志过大易掩盖关键信息，且严重影响运行速度。
 
 ## 附录A：常用环境变量速查表
@@ -547,6 +547,6 @@ python your_triton_script.py
 | `TRITON_DEBUG=1`         | 启用中间IR转储                 |
 | `TRITON_ALWAYS_COMPILE=1` | 启用重编译，不复用缓存               |
 | `TRITON_INTERPRET=1`     | 使用CPU解释器执行kernel       |
-| `TRITON_DEVICE_PRINT=1`  | 启用 `tl.device_print` 的运行时打印输出（不影响 `tl.static_print`）      |
-| `MLIR_ENABLE_DUMP=1`  | 启用MLIR高层IR的自动dump。在每个 MLIR Pass（一次 IR 分析或变换）执行前后，将当前函数的IR以可读文本形式输出 |
+| `TRITON_DEVICE_PRINT=1`  | 启用`tl.device_print`的运行时打印输出（不影响`tl.static_print`）      |
+| `MLIR_ENABLE_DUMP=1`  | 启用MLIR高层IR的自动dump。在每个MLIR Pass（一次IR分析或变换）执行前后，将当前函数的IR以可读文本形式输出 |
 | `TRITON_ENABLE_LLVM_DEBUG=1`  | 启用LLVM后端CodeGen阶段的全量调试日志，包括指令选择、寄存器分配、指令调度、机器码生成等底层过程 |

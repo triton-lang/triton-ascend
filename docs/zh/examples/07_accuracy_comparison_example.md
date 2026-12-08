@@ -6,12 +6,12 @@
 
 示例使用同一个向量加法kernel，按输出dtype选择比对策略：
 
-- `float16` / `bfloat16`：使用 `torch.testing.assert_close`，`rtol=1e-3`、`atol=1e-3`；`bfloat16` 先转 `float32` 再比较；
+- `float16` / `bfloat16`：使用`torch.testing.assert_close`，`rtol=1e-3`、`atol=1e-3`；`bfloat16`先转`float32`再比较；
 - `float32`：`rtol=1e-4`、`atol=1e-4`；
 - `int8/16/32/64`：要求完全相等（`torch.equal`）；
-- `bool`：在CPU上用 `torch.equal` 比较，避免设备间布尔表示差异。
+- `bool`：在CPU上用`torch.equal`比较，避免设备间布尔表示差异。
 
-kernel使用单block，`XS` 是 `tl.constexpr`，运行时按输入元素个数特化；`grid=[1, 1, 1]` 仅用于演示kernel本身，实际大shape应按 `BLOCK_SIZE` 分核。
+kernel使用单block，`XS`是`tl.constexpr`，运行时按输入元素个数特化；`grid=[1, 1, 1]`仅用于演示kernel本身，实际大shape应按`BLOCK_SIZE`分核。
 
 ## 完整示例
 
@@ -78,4 +78,4 @@ if __name__ == "__main__":
         test_add(x0, x1)
 ```
 
-运行成功时，每种dtype都会打印一行成功信息；若精度超出容差，`torch.testing.assert_close` 会直接抛出异常并给出最大误差位置。
+运行成功时，每种dtype都会打印一行成功信息；若精度超出容差，`torch.testing.assert_close`会直接抛出异常并给出最大误差位置。

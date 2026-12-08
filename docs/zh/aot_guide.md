@@ -1,10 +1,10 @@
 # Triton Ascend AOT编译使用指南
 
-本文档介绍 Triton Ascend AOT 编译，把Triton kernel的编译从首次调用时提前到构建期，生成自包含C启动器的设备二进制与单入口分发器，适用于运行环境没有Python与编译器工具链、需部署纯C/C++程序的用户。
+本文档介绍Triton Ascend AOT编译，把Triton kernel的编译从首次调用时提前到构建期，生成自包含C启动器的设备二进制与单入口分发器，适用于运行环境没有Python与编译器工具链、需部署纯C/C++程序的用户。
 
 ## 简介
 
-**AOT（Ahead-of-Time，提前编译）** 允许在构建期编译 Triton kernel，并在运行期由 C/C++ 程序启动。编译工具 `python -m triton.tools.compile` 根据确定的 `constexpr` 值、数据类型和对齐条件生成针对这组参数的设备二进制（npubin）及 C 启动器（launcher）。链接工具 `python -m triton.tools.link` 将同一 kernel 的多个版本组合成一个分发器，由它检查运行时参数并调用匹配的版本。AOT 与 JIT（即时编译）复用编译流水线。 生成的 C 代码与用户程序一起用 gcc 构建；两种编译方式的计算结果按相同容差比较。
+**AOT（Ahead-of-Time，提前编译）** 允许在构建期编译Triton kernel，并在运行期由C/C++ 程序启动。编译工具`python -m triton.tools.compile`根据确定的`constexpr`值、数据类型和对齐条件生成针对这组参数的设备二进制（npubin）及C启动器（launcher）。链接工具`python -m triton.tools.link`将同一kernel的多个版本组合成一个分发器，由它检查运行时参数并调用匹配的版本。AOT与JIT（即时编译）复用编译流水线。 生成的C代码与用户程序一起用gcc构建；两种编译方式的计算结果按相同容差比较。
 
 AOT适合以下场景：
 
@@ -17,7 +17,7 @@ AOT不用于运行期调优：特化参数在构建期固化，运行期不会�
 ## 使用前准备
 
 - **构建环境**：与JIT相同的依赖（Python、CANN、torch_npu、Triton Ascend），另需gcc（以及可选的g++）用于编译生成的C代码或C++调用程序；工具以模块方式提供：`python -m triton.tools.compile`与`python -m triton.tools.link`；
-- **运行环境**：昇腾驱动与CANN运行库，以及launcher 运行时依赖的共享库（torch_npu/torch的库目录与libpython共享库）；不需要Python解释器与编译器工具链。
+- **运行环境**：昇腾驱动与CANN运行库，以及launcher运行时依赖的共享库（torch_npu/torch的库目录与libpython共享库）；不需要Python解释器与编译器工具链。
 
 一次编译的产物包括：
 
@@ -37,7 +37,7 @@ AOT生成的C stub在构建期根据CANN版本选择二进制注册与kernel启�
 | < 9.1.0 | `rtDevBinaryRegister` + `rtFunctionRegister` | `rtKernelLaunch` / `rtKernelLaunchWithFlagV2` |
 | >= 9.1.0 | `aclrtBinaryLoadFromData` + `aclrtBinaryGetFunction` | `aclrtLaunchKernelWithHostArgs` |
 
-接口选择由 `triton.tools.compile` 生成stub时确定：CANN >= 9.1.0 时 `use_acl_load` 为1，使用 `aclrt*` 接口；否则（包括无法从CANN安装信息中解析出版本的情况）使用 `rt*` 接口。AOT对CANN版本要求和JIT一致；如果构建环境与运行环境的CANN版本不一致，请使用运行环境对应的CANN重新生成stub。
+接口选择由`triton.tools.compile`生成stub时确定：CANN >= 9.1.0时`use_acl_load`为1，使用`aclrt*`接口；否则（包括无法从CANN安装信息中解析出版本的情况）使用`rt*`接口。AOT对CANN版本要求和JIT一致；如果构建环境与运行环境的CANN版本不一致，请使用运行环境对应的CANN重新生成stub。
 
 ## 使用步骤
 
@@ -85,7 +85,7 @@ def kernel(C, A, B, M, N, K,
 
 ### 2. 编译各特化版本
 
-每个固化参数组合调用一次编译模块。`-n` 指定 Python 文件中的内核函数名，`-o` 给出生成文件的路径前缀，`--out-name` 指定生成的内核名，`-w` 设置编译选项 `num_warps`（此例取默认值 1）。`--signature` 描述参数类型与特化方式；后续链接命令中的 `--backend npu` 选择昇腾后端。
+每个固化参数组合调用一次编译模块。`-n`指定Python文件中的内核函数名，`-o`给出生成文件的路径前缀，`--out-name`指定生成的内核名，`-w`设置编译选项`num_warps`（此例取默认值1）。`--signature`描述参数类型与特化方式；后续链接命令中的`--backend npu`选择昇腾后端。
 
 ```bash
 python -m triton.tools.compile kernel.py -n kernel --signature "*fp32, *fp16, *fp16, i32, i32, i32, i32, i32, i32, i32, i32, i32, 16, 16, 16" -o matmul_fp16 --out-name matmul_fp16 -g "M/16, N/16, 1" -w 1
@@ -435,8 +435,8 @@ relu_fp32_default(stream, dX, dY, n);
 
 ### 不支持的场景
 
-- **需要global scratch的kernel**：`compile.py`检测到`global_scratch_size > 0`时会直接报错（`AOT compiling kernels with global scratch requirements is not yet implemented`）。这类kernel需要在运行期额外分配设备工作区，请改用JIT，或改写kernel以避免global scratch。
-- **需要profile scratch的kernel**：带Proton等性能采集插桩、`profile_scratch_size > 0`的kernel会被`compile.py`拒绝（`AOT compiling kernels with profile scratch requirements is not yet implemented`）。
+- **需要global scratch的kernel**：`compile.py`检测到`global_scratch_size > 0`时会直接报错（`AOT compiling kernels with global scratch requirements is not yet implemented`）。这类kernel需要在运行期额外分配设备工作区，请改用JIT，或改写kernel以避免global scratch；
+- **需要profile scratch的kernel**：带Proton等性能采集插桩、`profile_scratch_size > 0`的kernel会被`compile.py`拒绝（`AOT compiling kernels with profile scratch requirements is not yet implemented`）；
 - **autotune动态选优**：`@triton.autotune`/`max_autotune`在运行期benchmark并选择配置，AOT要求构建期固定一组特化参数。请在构建期确定配置后直接编译`@triton.jit` kernel；运行期的多特化分发由`link.py`生成的分发器按signature hint匹配，不包含autotune的搜索与选优。
 
 ### 其他约束

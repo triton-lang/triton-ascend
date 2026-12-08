@@ -244,6 +244,17 @@ struct StageMemoryAccess {
   /// Nonempty only when every use is a direct dot input in the same block.
   /// A composite dot profile may then own this load instead of the GM model.
   std::vector<std::string> dotConsumerPaths;
+  /// Stable per-function root pointer ID for same-pointer store grouping.
+  uint64_t basePointerId = 0;
+  /// True when a masked load specifies an explicit `other` fill value.
+  bool hasMaskOther = false;
+  /// True when the memory mask is dynamic (not statically proven).
+  bool isDynamicMask = false;
+  /// True when a store's stored value depends on any memory load.
+  bool storeDependsOnLoad = true;
+  /// Element type classification for SIMT dtype multipliers.
+  bool isFloatElement = true;
+  bool isBf16Element = false;
 
   int64_t effectiveRank() const;
   int64_t contiguousAxisBytes() const;
@@ -259,9 +270,29 @@ struct StageMemoryAccess {
   bool hasUnitInnerStride() const;
   bool hasNonUnitInnerStride() const;
   bool isFlatContiguous() const;
+  bool isRuntimeRowContiguous() const;
   bool isValid() const;
   llvm::json::Object toJSON() const;
 };
+
+enum class ContiguousMaskKind { None, DynAllTrue, StatPart, DynPart };
+
+struct ContiguousOpDesc {
+  bool isStore = false;
+  int64_t bytes = 0;
+  int64_t blockBytes = 0;
+  int64_t elementBits = 32;
+  bool isFloat = true;
+  bool isBf16 = false;
+  ContiguousMaskKind maskKind = ContiguousMaskKind::None;
+  bool hasMaskOther = false;
+  uint64_t basePointerId = 0;
+  bool isStride2D = false;
+  bool depOnLoad = true;
+  double count = 1.0;
+};
+
+class ContiguousMemoryParameters;
 
 llvm::StringRef
 stringifyStageMemoryLayout(StageMemoryAccess::LayoutClass layout);
@@ -585,10 +616,15 @@ struct StageResourceCycles {
   /// decomposition only.
   double swideLoadCompletion = 0.0;
   double swideStoreCompletion = 0.0;
+  /// Unified contiguous load/store completion for all K iterations of one
+  /// physical superblock wave (not multiplied by K or F again).
+  double contiguousMemoryTotal = 0.0;
+  bool contiguousMemoryClaimed = false;
+  int64_t contiguousMemoryClaimedOps = 0;
   double criticalPath = 0.0;
   bool indirectMemoryAnalyticalFallback = false;
 
-  std::array<std::pair<llvm::StringRef, double>, 63> keyedValues() const;
+  std::array<std::pair<llvm::StringRef, double>, 64> keyedValues() const;
   bool isFiniteAndNonNegative() const;
   llvm::json::Object toJSON() const;
   /// Preserve every non-zero resource while omitting default-valued
@@ -623,6 +659,10 @@ struct StageImplementationCost {
   /// Predicated body cycles, indexed by active programs minus one.
   /// Empty when no predicated-tail formula is available.
   std::vector<double> predicatedTailBodyCycles;
+  /// Claimed contiguous ops and their single-wave cycle contribution for
+  /// route-level straight-line run coalescing and exact wave/tail roofline.
+  std::vector<ContiguousOpDesc> contiguousOps;
+  double contiguousMemoryStageCycles = 0.0;
 
   bool isValid() const;
   llvm::json::Object toJSON() const;
@@ -900,6 +940,7 @@ struct StageCostTable {
   std::string mixedParentMemoryCompletionEvidence;
   std::vector<LogicalStageCost> stages;
   std::vector<StageDependency> dependencies;
+  std::shared_ptr<const ContiguousMemoryParameters> contiguousMemoryParameters;
   /// Apply the generic predecessor/resource schedule to recurrence loops.
   bool stageDependencyScheduleEnabled = false;
 };

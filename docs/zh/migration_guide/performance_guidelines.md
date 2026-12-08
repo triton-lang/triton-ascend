@@ -131,7 +131,6 @@ Atlas A2系列产品、Atlas A3系列产品向量运算单元的部分运算操�
 - Vector Cmp Triton算子示例代码
 
     如下Triton算子，做Mask运算时，使用到了Cmp操作，Cmp不支持int64/int32数据类型，会导致cols < N运算展开为标量运算，降低性能。在不影响精度的情况下，建议使用FP32数据类型。
-    在Triton算子编程中，Mask运算经常运用在load/store/where等语法中，在性能优化过程中，需要特别注意这类运算导致的性能下降。
 
     ```python
     @triton.jit

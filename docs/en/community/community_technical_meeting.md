@@ -15,7 +15,7 @@ Triton Ascend holds regular community technical meetings as the core decision-ma
 - **Meeting Frequency**: Bi-weekly
 - **Meeting Time**: Thursday 14:15(UTC+8)
 - **Meeting Start Date**: 2026-09-03
-- **Meeting Link**: [Link](https://us06web.zoom.us/j/86540192059?pwd=X2N3pl5bnZH5CgiuX1zjyZoELItmjP.1)
+- **Meeting Link**: [Join the Zoom meeting](https://us06web.zoom.us/j/86540192059?pwd=X2N3pl5bnZH5CgiuX1zjyZoELItmjP.1)
 - **Meeting Room Number**: 865 4019 2059
 - **Meeting Room Password**: 123456
 - **Meeting Agenda and Minutes**: [Agenda&Minutes](https://docs.google.com/document/d/1qfat2wZtO2nfZb5FC2dWAcR6sTqgTNSvvh7MzTDoI4s/edit?pli=1&tab=t.0)

@@ -108,7 +108,7 @@ triton_easy_kernel[1, 1, 1](x0, out1, x0.numel())
 
 ```
 
-**Precautions**
+The grid `(1, 1, 1)` launches one program to process the whole input.
 
 1. Memory limit: In the preceding writing, all input data is loaded to memory at a time for computation. If the input tensor is too large, it may exceed the on-chip memory capacity of a single kernel, resulting in a memory overflow error.
 Therefore, this simple writing is suitable for computing small-scale tensors or for understanding the basic writing and call method of Triton kernels.

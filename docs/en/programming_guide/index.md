@@ -17,14 +17,14 @@ For simple operators, refer to this repository's [docs/en/examples/](https://git
 
 ### Setting the Maximum Number of Hardware Cores
 
-In a Triton operator, the grid is usually used for core allocation. For GPUs, it contains dozens or hundreds of core SMs. However, for the Ascend NPU platform, it contains dozens of AI Cores for computation.\
-Although the runtime interface allows a maximum of 65,535 concurrent tasks to be delivered, the tasks that exceed the number of physical cores are delivered in a new round. If the Triton operator on the GPU is directly executed on the Ascend platform, a large number of tasks will introduce considerable overhead during core startup and initialization, affecting the operator performance.\
-Therefore, the core allocation logic needs to be modified based on the Ascend platform features. The most recommended method is to **fix the number of cores to the number of physical cores of the hardware** and perform more detailed data block division within the cores. For kernels whose logical programs are independent and pass the IR safety analysis, the backend enables AutoBlockify by default and can fold a GPU-style logical grid onto physical cores with an inner loop (subject to the op blacklist, row coalescing, and similar conditions); fixing the physical core count remains the more controllable persistent-kernel form, and kernels that fail the safety analysis do not get this folding.
+The launch grid specifies the number of logical programs. On Ascend, programs can run in several rounds when their number exceeds the available cores. When the logical programs are independent and the kernel passes the backend’s safety checks, AutoBlockify can fold multiple programs into a loop on each participating core.
 
-* For pure vector operators, the number of cores is equal to the **number of Vector Cores**.
-* For CV fusion operators, the number of cores is equal to the **number of Cube Cores** (usually half of the number of vector cores). During operator execution, vector cores are called at a ratio of 1:2.
+A persistent kernel can also assign work explicitly by choosing its grid from the core counts reported by the current device.
 
-Generally, on an NPU card, a computing core (AI Core) consists of one cube core, with each cube core paired with two vector cores. So you can obtain the **number of vector cores(vectorcore_num)** and **number of cube cores(aicore_num)** through the following interfaces:
+- For a pure vector operator, use the available Vector Core count.
+- For a fused Cube and Vector operator, use the available Cube Core count.
+
+The device properties provide both counts.
 
 ```python
 import torch

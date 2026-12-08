@@ -4,14 +4,14 @@
 
 - **因果（causal）与非因果注意力**
 - **分块计算（tiling）以处理长序列**
-- **数值稳定性优化（逐行减去最大值后再求指数的 softmax）**
+- **数值稳定性优化（逐行减去最大值后再求指数的softmax）**
 
 整体结构包含两个核心Triton内核：
 
 1. `_attn_fwd_inner`：执行单个query block与key/value blocks的attention计算（分阶段处理causal mask）
 2. `_attn_fwd`：调度所有query blocks，并管理block指针、accumulator和归一化
 
-并通过PyTorch `autograd.Function` 封装为可调用的 `attention` 函数，与 `torch_npu.npu_fusion_attention` 进行精度对齐验证。
+并通过PyTorch `autograd.Function`封装为可调用的`attention`函数，与`torch_npu.npu_fusion_attention`进行精度对齐验证。
 
 ```python
 import pytest

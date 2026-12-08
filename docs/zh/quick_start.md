@@ -24,24 +24,33 @@
 - Python版本：3.11
 - torch_npu版本：2.10.0.post7
 
-torch_npu 需与 PyTorch、CANN 版本配套。请先完成 CANN 安装与配置，再执行以下命令安装配套的 PyTorch 与 torch_npu：
+TorchNPU 需与 PyTorch、CANN 版本配套。完成 CANN 安装与配置后，创建并激活 Python 3.11 虚拟环境。后续安装和运行示例均使用该环境。
 
 ```bash
-# 1. 安装配套的 PyTorch CPU 版本
-pip3 install torch==2.10.0+cpu --index-url https://download.pytorch.org/whl/cpu
-# 2. 安装配套的 torch_npu（版本号需与 PyTorch、CANN 配套）
-pip3 install torch-npu==2.10.0.post7 --extra-index-url https://ascend.devcloud.huaweicloud.com/pypi/simple/
+python3.11 -m venv .venv
+. .venv/bin/activate
 ```
 
-注：更多配套关系请参考[版本说明表](./release_note.md#version-compatibility-matrix)，torch_npu 的完整安装方法请参考华为昇腾社区官网[《PyTorch 安装指南》](https://github.com/Ascend/pytorch/blob/master/docs/zh/installation_guide/quick_install.md)。
+如果在 Ubuntu 上创建虚拟环境时提示缺少 `ensurepip`，请从安装 Python 3.11 的同一软件源安装 `python3.11-venv` 后重试。
+
+```bash
+# 安装配套的 PyTorch CPU 版本
+python -m pip install torch==2.10.0+cpu --index-url https://download.pytorch.org/whl/cpu
+# 安装配套的 TorchNPU
+python -m pip install torch-npu==2.10.0.post7 --extra-index-url https://ascend.devcloud.huaweicloud.com/pypi/simple/
+```
+
+如果安装 PyTorch 时 pip 提示 `No matching distribution found`，请确认命令使用了上面的 PyTorch CPU 索引。运行 `python --version` 确认 Python 版本为 3.11，再用 `python -m pip debug --verbose` 检查当前架构是否支持对应的 wheel 标签 `cp311-cp311-manylinux_2_28_x86_64` 或 `cp311-cp311-manylinux_2_28_aarch64`。
+
+本快速入门使用上面列出的版本。其他版本配套和 TorchNPU 通用安装说明请参阅[版本说明表](./release_note.md#version-compatibility-matrix)和[昇腾 PyTorch 安装指南](https://github.com/Ascend/pytorch/blob/master/docs/zh/installation_guide/quick_install.md)。
 
 ## 快速安装
 
 ```bash
-pip install triton-ascend --extra-index-url=https://mirrors.huaweicloud.com/ascend/repos/pypi
+python -m pip install triton-ascend --extra-index-url=https://mirrors.huaweicloud.com/ascend/repos/pypi
 ```
 
-注意：该命令只安装 triton-ascend，不会自动安装 torch_npu。运行后续示例前，请先按“软件依赖”一节完成 PyTorch 与 torch_npu 的安装。
+运行向量加法示例前，请按上文在同一个虚拟环境中单独安装 PyTorch 和 TorchNPU。
 
 ## 快速开始
 
@@ -58,7 +67,7 @@ source /usr/local/Ascend/ascend-toolkit/set_env.sh
 git clone https://github.com/triton-lang/triton-ascend.git
 # Run the tutorial example.
 cd triton-ascend
-python3 third_party/ascend/tutorials/01-vector-add.py
+python third_party/ascend/tutorials/01-vector-add.py
 ```
 
 观察到类似的输出即说明环境配置正确。

@@ -1,18 +1,14 @@
 // RUN: triton-opt --add-control-flow-condition --split-input-file %s | FileCheck %s --check-prefix=BASE
 
-// The nsa_dkv kernel has a cube block that two vector blocks feed: the first
-// vector block feeds it directly and the second one feeds it after the cube
-// block of the middle of the chain. The edge of the second vector block is
-// the last of the chain, and its producer credit is 1: the vector scope then
-// runs one round ahead of the cube scope instead of two, and the steady state
-// of the pipeline is V1V2V1V2 instead of V1V1V2V2.
+// The nsa_dkv kernel has a cube block that two vector blocks feed, and the edge
+// of the second vector block is the last of the chain: its producer credit is
+// 1, the vector scope runs one round ahead of the cube scope instead of two.
 //
-// The credit is a property of the shape of the pipeline and not of the block
-// ids, but the rule is enabled for the nsa_dkv kernel only: the lowering does
-// not suit every pipeline. The shape is found in the edges themselves:
-//   - the join block is the block that more than one producer block feeds,
-//   - the join edge is the edge of the producer that consumes cross core data
-//     itself, it is the last edge of the chain.
+// The credit is a property of the shape of the pipeline, but the rule is
+// enabled for the nsa_dkv kernel only: the lowering does not suit every
+// pipeline. The join block is the block that more than one producer block
+// feeds, the join edge is the edge of the producer that consumes cross core
+// data itself.
 //
 // The dependency chain of the modules of this test is:
 //   vector block 1 -> cube block 0 -> vector block 3 -> cube block 2
@@ -21,34 +17,31 @@
 //
 // The first module is the nsa_dkv kernel: the credit of the join edge is 1.
 // BASE-LABEL: func.func @parallel_nsa_compression_bwd_kernel_dkv
-// The two edges of the vector block 1 keep the buffer depth of their buffer.
+// The two edges of the vector block 1 keep the depth of their buffer.
 // BASE:      %[[D1:.*]] = arith.subi %{{.*}}, %{{.*}} : i32
 // BASE-NEXT: %[[C1:.*]] = arith.constant 2 : i32
 // BASE-NEXT: %[[COND1:.*]] = arith.cmpi slt, %[[D1]], %[[C1]] : i32
 // BASE:      %[[D2:.*]] = arith.subi %{{.*}}, %{{.*}} : i32
 // BASE-NEXT: %[[C2:.*]] = arith.constant 2 : i32
 // BASE-NEXT: %[[COND2:.*]] = arith.cmpi slt, %[[D2]], %[[C2]] : i32
-// The join edge 3 -> 2 follows the consumer side condition of the edge
-// 0 -> 3, it has a credit of 1.
+// The join edge 3 -> 2 has a credit of 1, its guard comes after the consumer
+// side condition of the edge 0 -> 3.
 // BASE:      %[[S:.*]] = arith.cmpi sgt, %{{.*}}, %{{.*}} : i32
 // BASE-NEXT: %[[D3:.*]] = arith.subi %{{.*}}, %{{.*}} : i32
 // BASE-NEXT: %[[C3:.*]] = arith.constant 1 : i32
 // BASE-NEXT: %[[COND3:.*]] = arith.cmpi slt, %[[D3]], %[[C3]] : i32
 //
-// The second module has the same shape but another name: the rule is enabled
-// for the nsa_dkv kernel only, so the credit of its join edge stays the depth
-// of its buffer.
+// The second module has the same shape but another name: the credit of its
+// join edge stays the depth of its buffer.
 // BASE-LABEL: func.func @other_kernel
 // BASE:      %[[S2:.*]] = arith.cmpi sgt, %{{.*}}, %{{.*}} : i32
 // BASE-NEXT: %[[D4:.*]] = arith.subi %{{.*}}, %{{.*}} : i32
 // BASE-NEXT: %[[C4:.*]] = arith.constant 2 : i32
 // BASE-NEXT: %[[COND4:.*]] = arith.cmpi slt, %[[D4]], %[[C4]] : i32
 //
-// The third module has the same blocks but the vector block 1 does not feed
-// the cube block 2 any more: the cube block 2 has a single producer then, it
-// is not a join block, and no edge of the module is a join edge. The credit
-// of every edge stays the depth of its buffer, the tail of the chain is not
-// lowered either.
+// The third module has the same blocks but the vector block 1 does not feed the
+// cube block 2: it has a single producer then, no edge of the module is a
+// join edge.
 // BASE-LABEL: func.func @kernel_without_join
 // BASE:      %[[S3:.*]] = arith.cmpi sgt, %{{.*}}, %{{.*}} : i32
 // BASE-NEXT: %[[D5:.*]] = arith.subi %{{.*}}, %{{.*}} : i32
@@ -56,8 +49,7 @@
 // BASE-NEXT: %[[COND5:.*]] = arith.cmpi slt, %[[D5]], %[[C5]] : i32
 //
 // The fourth module is the nsa_dkv kernel with the ssbuffer.producer_credit
-// attribute of the module. The attribute has the priority over the rule: the
-// credit of the join edge is 2 again.
+// attribute of the module, the attribute has the priority over the rule.
 // BASE-LABEL: func.func @parallel_nsa_compression_bwd_kernel_dkv
 // BASE:      %[[S4:.*]] = arith.cmpi sgt, %{{.*}}, %{{.*}} : i32
 // BASE-NEXT: %[[D6:.*]] = arith.subi %{{.*}}, %{{.*}} : i32
@@ -65,13 +57,9 @@
 // BASE-NEXT: %[[COND6:.*]] = arith.cmpi slt, %[[D6]], %[[C6]] : i32
 //
 // The fifth module has the same blocks as the first one, but the cube block 2
-// produces the group 5 for the vector block 5: the chain goes on after the
-// join block then. The join edge 3 -> 2 is not the edge of the last block of
-// the chain any more, it is the edge of a block in the middle of it, and its
-// credit stays the depth of its buffer: lowering it takes the skew of the
-// chain away instead of rebalancing it, and the pipeline of the kernels whose
-// join block is in the middle of the chain (the paged decode split kernel and
-// the sparse gqa chunk prefill kernel) becomes slower.
+// produces the group 5 for the vector block 5: the chain goes on after the join
+// block then, and the join edge 3 -> 2 is in the middle of the chain, whose
+// credit stays the depth of its buffer.
 // BASE-LABEL: func.func @parallel_nsa_compression_bwd_kernel_dkv
 // BASE:      %[[S5:.*]] = arith.cmpi sgt, %{{.*}}, %{{.*}} : i32
 // BASE-NEXT: %[[D7:.*]] = arith.subi %{{.*}}, %{{.*}} : i32

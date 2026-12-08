@@ -2,20 +2,17 @@
 // RUN: FileCheck %s --check-prefix=OK < %t.out
 // RUN: FileCheck %s --check-prefix=ERR < %t.err
 
-// The producer credit of a cross-core edge is the number of rounds the
-// producer of the edge may run ahead of its consumer. It is the buffer depth
-// of the edge by default. The ssbuffer.producer_credit attribute changes it,
-// one [producerBlockId, consumerBlockId, credit] triple per edge.
-//
-// The attribute of the function has the priority over the attribute of the
-// module.
+// The producer credit of a cross-core edge is the number of rounds the producer
+// may run ahead of its consumer, the buffer depth of the edge by default. The
+// ssbuffer.producer_credit attribute changes it, one [producerBlockId,
+// consumerBlockId, credit] triple per edge, the attribute of the function has
+// the priority over the attribute of the module.
 //
 // The dependency chain of the modules of this test is:
 //   cube block 0 -> vector block 1 -> cube block 2 -> vector block 3
 // The edge 1 -> 2 is the only one that is overridden.
 //
-// The first module has no producer credit: the credit of the edge 1 -> 2 is
-// the buffer depth of the edge, 2.
+// The first module has no producer credit: the credit of the edge 1 -> 2 is 2.
 // OK-LABEL: func.func @pattern_kernel_default_credit
 // OK:      %[[CDIFF:.*]] = arith.subi %{{.*}}, %{{.*}} : i32
 // OK-NEXT: %[[CCOND:.*]] = arith.cmpi sgt, %[[CDIFF]], %{{.*}} : i32
@@ -32,8 +29,8 @@
 // OK-NEXT: %[[CREDIT0:.*]] = arith.constant 2 : i32
 // OK-NEXT: %[[PCOND0:.*]] = arith.cmpi slt, %[[PDIFF0]], %[[CREDIT0]] : i32
 //
-// The second module overrides the credit of the edge 1 -> 2 with the
-// ssbuffer.producer_credit attribute of the module.
+// The second module overrides the credit of the edge 1 -> 2 with the module
+// attribute.
 // OK-LABEL: func.func @pattern_kernel_module_attribute
 // OK:      %[[CDIFF:.*]] = arith.subi %{{.*}}, %{{.*}} : i32
 // OK-NEXT: %[[CCOND:.*]] = arith.cmpi sgt, %[[CDIFF]], %{{.*}} : i32
@@ -51,8 +48,7 @@
 // OK-NEXT: %[[PCOND0:.*]] = arith.cmpi slt, %[[PDIFF0]], %[[CREDIT0]] : i32
 //
 // The third module has the attribute of the module and the attribute of the
-// function. The attribute of the function has the priority: the credit of the
-// edge 1 -> 2 is 1 and not the 2 of the attribute of the module.
+// function: the attribute of the function has the priority.
 // OK-LABEL: func.func @pattern_kernel_function_attribute
 // OK:      %[[CDIFF:.*]] = arith.subi %{{.*}}, %{{.*}} : i32
 // OK-NEXT: %[[CCOND:.*]] = arith.cmpi sgt, %[[CDIFF]], %{{.*}} : i32
@@ -70,8 +66,7 @@
 // OK-NEXT: %[[PCOND0:.*]] = arith.cmpi slt, %[[PDIFF0]], %[[CREDIT0]] : i32
 //
 // A credit larger than the buffer depth of the edge is a deadlock: the
-// producer waits for a token that the consumer never frees. The compilation
-// fails and the module falls back to an ordinary one.
+// compilation fails and the module falls back to an ordinary one.
 // ERR: warning: The producer credit 3 of the edge 1 -> 2 is larger than the buffer depth 2.
 // OK: triton_ascend.dynamic_cv_pipeline.rc = 1 : i32
 //
@@ -79,8 +74,7 @@
 // ERR: warning: There is no cross-core edge between the blocks 1 and 9.
 // OK: triton_ascend.dynamic_cv_pipeline.rc = 1 : i32
 //
-// A malformed entry fails. The attribute is read before the pipeline is
-// analyzed, so a module without any cross core edge fails as well.
+// A malformed entry fails, the attribute is read before the pipeline analysis.
 // ERR: warning: Invalid producer credit overrides: malformed producer credit attribute entry.
 // OK: triton_ascend.dynamic_cv_pipeline.rc = 1 : i32
 //

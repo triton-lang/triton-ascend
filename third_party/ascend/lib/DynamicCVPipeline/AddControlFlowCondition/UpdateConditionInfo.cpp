@@ -303,8 +303,6 @@ static bool getScopeCoreType(scope::ScopeOp scopeOp, bool &isAIC, bool &isAIV) {
 }
 
 // Apply the producer credit overrides of the module to the cross-core edges.
-// An override must match an edge of the module and its credit must not be
-// larger than the buffer depth of the edge, else the producer deadlocks.
 int UpdateConditionInfoPass::applyProducerCreditOverrides(
     ModuleOp module, SmallVectorImpl<CrossCoreBlockEdge> &edges) {
   CVPipeline::ProducerCreditOverrides overrides =
@@ -357,38 +355,17 @@ int UpdateConditionInfoPass::applyProducerCreditOverrides(
   return UPDATE_CONDITION_INFO_SUCCESS;
 }
 
-// The producer credit of the join edge of a cross-core chain.
-//
-// A join block is a block that more than one producer block feeds. The join
-// edge is the edge of the producer that consumes cross-core data itself and
-// has the greatest chain depth. Its credit is 1: the producer runs one round
-// ahead of the consumer instead of two.
-//
-// The join block must end the chain: the join edge is the edge of the last
-// block of the chain. A join block in the middle of a chain is not the last
-// block of it, the chain goes on after it, and lowering the credit of its
-// join edge takes the skew of the chain away instead of rebalancing it.
-//
-// The other edges keep the credit of their buffer depth: lowering the edge of
-// the first block of the chain makes it wait for the join block, which waits
-// for the last block of the chain: a deadlock.
+// The credit of the join edge of a cross-core chain: the edge of the last
+// block of the chain.
 constexpr int kJoinEdgeCredit = 1;
 
-// The kernels the join edge credit is lowered for.
-//
-// The rule follows the shape of the pipeline, so it lowers the credit of the
-// join edge of every kernel that has a join block at the end of a chain. The
-// pipeline of the kernels whose join block is in the middle of the chain does
-// not take the lowering well: the paged decode split kernel and the sparse gqa
-// chunk prefill kernel become slower. The rule is enabled for the nsa
-// compression backward kernel only, the credit of the edges of the other
-// kernels is the depth of their buffer. A kernel may still lower the credit
-// of one of its edges with the ssbuffer.producer_credit attribute.
+// The kernels the join edge credit is lowered for. The paged decode split and
+// the sparse gqa chunk prefill kernels become slower with the lowering, they
+// are not in the list.
 constexpr llvm::StringLiteral joinEdgeCreditKernel[] = {
     "parallel_nsa_compression_bwd_kernel_dkv"};
 
-// The join edge credit is lowered for the nsa compression backward kernel
-// only.
+// Whether the join edge credit is lowered for the kernel of the module.
 static bool hasJoinEdgeCredit(ModuleOp module) {
   for (Operation &op : module.getOps()) {
     auto funcOp = llvm::dyn_cast<func::FuncOp>(&op);
@@ -400,8 +377,7 @@ static bool hasJoinEdgeCredit(ModuleOp module) {
   return false;
 }
 
-// The length of the longest path of the cross-core edges that ends in a
-// block. A block that no cross-core edge feeds has the depth 0.
+// The length of the longest path of the cross-core edges that ends in a block.
 static int getChainDepth(scf::IfOp block, ArrayRef<CrossCoreBlockEdge> edges,
                          DenseMap<scf::IfOp, int> &depths,
                          DenseSet<scf::IfOp> &onPath) {
@@ -440,14 +416,12 @@ lowerJoinEdgeProducerCredit(ModuleOp module,
     return;
   }
 
-  // The blocks that consume the data of the other core. A producer that is
-  // one of them is not the first block of a chain.
+  // The blocks that consume the data of the other core.
   DenseSet<scf::IfOp> consumers;
   for (const CrossCoreBlockEdge &edge : edges)
     consumers.insert(edge.consumer);
 
-  // The blocks that produce the data of the other core. A join block that is
-  // one of them does not end the chain.
+  // The blocks that produce the data of the other core.
   DenseSet<scf::IfOp> producers;
   for (const CrossCoreBlockEdge &edge : edges) {
     if (edge.producer != edge.consumer)
@@ -473,18 +447,12 @@ lowerJoinEdgeProducerCredit(ModuleOp module,
     if (incoming.size() < 2)
       continue;
 
-    // The join edge is the edge of the last block of the chain, so the join
-    // block must end the chain: no other block consumes the data it produces
-    // across the cores. A join block in the middle of a chain is not the last
-    // block of it, and lowering the credit of its join edge takes the skew of
-    // the chain away instead of rebalancing it.
+    // The join block must end the chain: a join block in the middle of a
+    // chain does not take the lowering well.
     if (producers.contains(joinBlock))
       continue;
 
-    // The join edge is the edge of the last block of the chain: its producer
-    // consumes the data of the other core itself. The producers of the join
-    // block are compared with the depth of the chain that ends in them, the
-    // depth of the join block itself is not part of the comparison.
+    // The join edge is the edge of the producer that consumes cross-core data.
     CrossCoreBlockEdge *joinEdge = nullptr;
     int joinEdgeProducerDepth = -1;
     bool ambiguous = false;
@@ -499,16 +467,12 @@ lowerJoinEdgeProducerCredit(ModuleOp module,
         joinEdge = edge;
         ambiguous = false;
       } else {
-        // Another producer has the same depth: the shape does not tell which
-        // one is the tail of the chain.
+        // Another producer has the same depth.
         ambiguous = true;
       }
     }
-    // Two producers of the same depth are two tails of the chain, the depth
-    // does not tell which one leads the chain. Lowering one of them would
-    // pick an arbitrary edge, the block ids decide which one and they carry
-    // no meaning for the pipeline. The edges keep the credit of their buffer
-    // depth then.
+    // Two producers of the same depth are two tails of the chain, no edge of
+    // the block is a join edge then.
     if (ambiguous) {
       LDBG("The block " << getBlockIdOf(joinBlock)
                         << " has several producers of the depth "
@@ -620,16 +584,14 @@ int UpdateConditionInfoPass::buildCrossCoreBlockEdges(ModuleOp module) {
                return getBlockIdOf(a.consumer) < getBlockIdOf(b.consumer);
              });
 
-  // The producer of an edge may run ahead of its consumer by the credit of
-  // the edge, the depth of the buffer of the edge by default.
+  // The producer of an edge may run ahead of its consumer by the credit.
   for (CrossCoreBlockEdge &edge : edges)
     edge.producerCredit = edge.bufferNum;
 
   // The join edge of the cross-core chains has a credit of its own.
   lowerJoinEdgeProducerCredit(module, edges);
 
-  // The user may override the credit of an edge. The override is applied
-  // after the sort, it does not change the slot assignment.
+  // The user may override the credit of an edge.
   if (applyProducerCreditOverrides(module, edges) !=
       UPDATE_CONDITION_INFO_SUCCESS)
     return UPDATE_CONDITION_INFO_FAILED;
@@ -1672,9 +1634,8 @@ UpdateConditionInfoPass::computeVectorSSBufferMemrefs(OpBuilder &builder,
 //                                    the consumer consumed
 //   producer side: c_P - c_C < N_e  the producer is less than N_e rounds
 //                                    ahead of the consumer
-// A cube block consuming a vector block does not wait until the two vector
-// cores produced the same number of rounds: the consumer side conditions
-// already make the two halves of the slot come from the same round.
+// A cube block consuming a vector block does not wait for the two vector
+// cores to have produced the same number of rounds.
 //
 // A vector block only ever looks at the counter copy of its own core: the
 // number of rounds the other core produced does not constrain it.

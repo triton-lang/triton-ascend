@@ -38,21 +38,19 @@
 namespace mlir {
 namespace CVPipeline {
 
-// The credit of every overridden edge, indexed by the ids of the producer
-// and of the consumer blocks.
+// The credit of every overridden edge, indexed by the producer and consumer
+// ids.
 using ProducerCreditMap = llvm::DenseMap<std::pair<int, int>, int>;
 
-// The result of the parsing of the overrides. `failed` is set when one of the
-// entries is malformed: an entry silently ignored gives a schedule the user
-// did not ask for.
+// The result of the parsing of the overrides, `failed` is set when an entry
+// is malformed.
 struct ProducerCreditOverrides {
   ProducerCreditMap credits;
   bool failed = false;
   std::string error;
 };
 
-// Add the credit of an edge to the overrides. The credit must be positive: a
-// credit of zero would block the producer of the edge forever.
+// Add the credit of an edge to the overrides, the credit must be positive.
 inline bool addProducerCredit(ProducerCreditMap &out, int producerId,
                               int consumerId, int credit, std::string &error) {
   if (credit <= 0) {
@@ -64,8 +62,8 @@ inline bool addProducerCredit(ProducerCreditMap &out, int producerId,
   return true;
 }
 
-// Parse the ssbuffer.producer_credit attribute: an array of
-// [producerBlockId, consumerBlockId, credit] triples.
+// Parse the ssbuffer.producer_credit attribute: [producerBlockId,
+// consumerBlockId, credit] triples.
 inline bool parseProducerCreditAttr(ArrayAttr attr, ProducerCreditMap &out,
                                     std::string &error) {
   for (Attribute entry : attr) {
@@ -89,7 +87,7 @@ inline bool parseProducerCreditAttr(ArrayAttr attr, ProducerCreditMap &out,
   return true;
 }
 
-// Read the producer credit overrides of the module. The attribute of the
+// Read the producer credit overrides of the module, the attribute of the
 // function has the priority over the attribute of the module.
 inline ProducerCreditOverrides getProducerCreditOverrides(ModuleOp module) {
   ProducerCreditOverrides result;

@@ -86,10 +86,8 @@ struct CrossCoreBlockEdge {
   scf::IfOp producer;
   scf::IfOp consumer;
   int bufferNum = 1; // buffer depth of this edge
-  // The number of rounds the producer of the edge may run ahead of its
-  // consumer. It defaults to the buffer depth of the edge and it can only be
-  // lowered: a credit larger than the buffer depth would deadlock the
-  // producer, which waits for a token slot that does not exist.
+  // The number of rounds the producer may run ahead of its consumer, it
+  // defaults to the buffer depth of the edge.
   int producerCredit = 1;
 };
 

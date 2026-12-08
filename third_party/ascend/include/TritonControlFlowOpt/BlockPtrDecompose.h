@@ -32,6 +32,11 @@ namespace mlir::triton::controlflow {
 /// Decomposes block-pointer control-flow slots into descriptor components.
 LogicalResult runBlockPtrDecompose(ModuleOp module);
 
+/// Apply a type-preserving operation on a block pointer's scalar base.
+/// Operand zero and the single result are the pointer; trailing operands
+/// (e.g. a dependency token) are forwarded at the original operation site.
+LogicalResult rewriteBlockPtrBaseOps(ModuleOp module, StringRef opName);
+
 } // namespace mlir::triton::controlflow
 
 #endif // TRITON_ASCEND_TRITON_CONTROL_FLOW_OPT_BLOCK_PTR_DECOMPOSE_H

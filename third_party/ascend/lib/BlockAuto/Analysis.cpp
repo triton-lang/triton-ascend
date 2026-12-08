@@ -256,6 +256,7 @@ O rankTtir(const O &request) {
   O records;
   std::vector<const O *> ready;
   bool baselineReady = false;
+  double maxMergeScore = 0;
   bool batchTileLimited = false;
   for (const V &value : candidates) {
     const O &candidate = object(value);
@@ -265,6 +266,8 @@ O rankTtir(const O &request) {
       continue;
     int64_t factor = integer(candidate, "factor");
     baselineReady |= factor == 1;
+    if (factor == 1)
+      maxMergeScore = number(candidate, "score") * 0.95;
     // Temporarily keep large independent matmuls out of automatic BH merging.
     // Apply this before ranking, short-batch overrides and recovery ordering.
     if (flag(candidate, "cv") && factor > 1 &&
@@ -288,6 +291,12 @@ O rankTtir(const O &request) {
     }
     ready.push_back(&candidate);
   }
+  // Require at least 5% lower cost before ranking or short-batch overrides.
+  if (baselineReady)
+    llvm::erase_if(ready, [&](const O *candidate) {
+      return integer(*candidate, "factor") > 1 &&
+             number(*candidate, "score") > maxMergeScore;
+    });
   std::sort(ready.begin(), ready.end(), [](const O *a, const O *b) {
     return std::make_tuple(number(*a, "score"), integer(*a, "factor"),
                            integer(*a, "axis")) <

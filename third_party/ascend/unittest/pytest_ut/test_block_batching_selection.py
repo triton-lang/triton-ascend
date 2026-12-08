@@ -256,14 +256,32 @@ for _ in range(20):
             self.assertEqual(merged["status"], "TTIR_COST_ESTIMATED")
             self.assertGreater(merged["score"], original["score"])
 
-    def test_small_predicted_gain_remains_eligible(self):
+    def test_minimum_predicted_gain_threshold(self):
+        for score, expected_factor in ((95, 4), (95.01, 1)):
+            with self.subTest(score=score):
+                request = dict(
+                    action="rank_ttir", contract=dict(grid=[256, 1, 1]), candidates=[
+                        dict(factor=1, axis=-1, status="TTIR_COST_ESTIMATED", score=100, cores=56, blocks=256),
+                        dict(factor=4, axis=0, status="TTIR_COST_ESTIMATED", score=score, cores=56, blocks=64)
+                    ])
+                result = json.loads(ascend.select_block_candidates(json.dumps(request)))
+                self.assertEqual(result["factor"], expected_factor)
+                if expected_factor == 1:
+                    self.assertEqual(result["ranked_candidates"], ["unmerged"])
+
+    def test_minimum_predicted_gain_filters_before_short_batch_override(self):
         request = dict(
-            action="rank_ttir", contract=dict(grid=[256, 1, 1]), candidates=[
-                dict(factor=1, axis=-1, status="TTIR_COST_ESTIMATED", score=100, cores=56, blocks=256),
-                dict(factor=4, axis=0, status="TTIR_COST_ESTIMATED", score=99.5, cores=56, blocks=64)
+            action="rank_ttir", contract=dict(grid=[4, 1, 1]), candidates=[
+                dict(factor=1, axis=-1, status="TTIR_COST_ESTIMATED", score=100, cores=56, blocks=4, cv=True,
+                     merge_kind="unmerged"),
+                dict(factor=2, axis=0, status="TTIR_COST_ESTIMATED", score=96, cores=56, blocks=2, cv=True,
+                     merge_kind="batch"),
+                dict(factor=4, axis=0, status="TTIR_COST_ESTIMATED", score=94.9, cores=56, blocks=1, cv=True,
+                     merge_kind="batch")
             ])
         result = json.loads(ascend.select_block_candidates(json.dumps(request)))
         self.assertEqual(result["factor"], 4)
+        self.assertEqual(result["ranked_candidates"], ["a0_f4", "unmerged"])
 
     def test_missing_baseline_cost_forces_f1(self):
         request = dict(

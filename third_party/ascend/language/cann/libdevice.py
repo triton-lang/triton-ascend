@@ -2334,10 +2334,6 @@ def atan2(arg0, arg1, _semantic=None):
             (core.dtype("fp32"), core.dtype("fp32")): ("__hmf_atan2_fp32", core.dtype("fp32")),
         }, is_pure=True, workspace=(4, core.float32, True), _semantic=_semantic)
 
-    arg0 = _semantic.to_tensor(arg0)
-    arg1 = _semantic.to_tensor(arg1)
-    pi = 3.1415926536
-
     _is_int8_type_x: core.constexpr = arg1.dtype.is_int8()
     core.static_assert(not _is_int8_type_x, "Expected dtype fp16/fp32/bf16, but got int8 or int1", _semantic=_semantic)
 
@@ -2352,20 +2348,59 @@ def atan2(arg0, arg1, _semantic=None):
     core.static_assert(_is_floating_type_y == True,
                        f"Expected dtype fp16/fp32/bf16, but got {core.constexpr(arg0.dtype)}", _semantic=_semantic)
 
+    ret_dtype = arg1.dtype
+    arg0_fp32 = arg0.to(core.dtype("fp32"), _semantic=_semantic) if arg0.dtype != core.dtype("fp32") else arg0
+    arg1_fp32 = arg1.to(core.dtype("fp32"), _semantic=_semantic) if arg1.dtype != core.dtype("fp32") else arg1
+
+    if ((_is_a5_target(_semantic) or _is_a3_target(_semantic) or _is_a6_target(_semantic))
+            and arg0.dtype in (core.dtype("fp16"), core.dtype("bf16"), core.dtype("fp32"))
+            and arg1.dtype in (core.dtype("fp16"), core.dtype("bf16"), core.dtype("fp32"))):
+        y_in = arg0_fp32
+        x_in = arg1_fp32
+        if _is_a3_target(_semantic):
+            # A3 __hmf_atan2_fp32 returns NaN for (+-inf, +-inf); clearing bit 30 (0x40000000)
+            # maps +-inf (0x7f800000/0xff800000) to +-1.0 (0x3f800000/0xbf800000) while leaving
+            # all other inputs bitwise unchanged.
+            y_bits = _semantic.bitcast(arg0_fp32, core.int32)
+            x_bits = _semantic.bitcast(arg1_fp32, core.int32)
+            both_inf = _semantic.logical_and(
+                _semantic.equal(_semantic.and_(y_bits, 0x7fffffff), 0x7f800000),
+                _semantic.equal(_semantic.and_(x_bits, 0x7fffffff), 0x7f800000),
+            )
+            inf_mask = _semantic.where(
+                both_inf,
+                _semantic.full(both_inf.shape, -0x40000001, core.int32),
+                _semantic.full(both_inf.shape, -1, core.int32),
+            )
+            y_in = _semantic.bitcast(_semantic.and_(y_bits, inf_mask), core.float32)
+            x_in = _semantic.bitcast(_semantic.and_(x_bits, inf_mask), core.float32)
+        res = _libdevice_elementwise("", "", [y_in, x_in], {
+            (core.dtype("fp32"), core.dtype("fp32")): ("__hmf_atan2_fp32", core.dtype("fp32")),
+        }, is_pure=True, workspace=(4, core.float32, True), _semantic=_semantic)
+        return res.to(ret_dtype, _semantic=_semantic) if ret_dtype != core.dtype("fp32") else res
+
+    pi = 3.1415926536
     half_pi: core.constexpr = 0.5 * pi
-    arg0_fp32 = arg0.to(core.dtype("fp32"), _semantic=_semantic)
-    arg1_fp32 = arg1.to(core.dtype("fp32"), _semantic=_semantic)
-    atan_input = _semantic.truediv(arg0_fp32, arg1_fp32)
 
-    # Ordering comparisons cannot tell -0.0 from +0.0, so the sign bit decides
-    # the quadrant of a zero operand: atan2(-0.0, -1.0) is -pi, not +pi.
-    y_negative = signbit(arg0_fp32, _semantic=_semantic)
-    x_is_zero = _semantic.equal(arg1_fp32, 0)
+    # Extract sign bits directly via int32 bitcast (< 0) to avoid extern signbit calls.
+    y_bits = _semantic.bitcast(arg0_fp32, core.int32)
+    x_bits = _semantic.bitcast(arg1_fp32, core.int32)
+    y_negative = _semantic.less_than(y_bits, 0)
+    x_negative = _semantic.less_than(x_bits, 0)
+
+    # For (+-inf, +-inf), feed +-1.0 into atan so existing rotation yields exact +-pi/4 or +-3*pi/4.
+    both_inf = _semantic.logical_and(
+        _semantic.equal(_semantic.and_(y_bits, 0x7fffffff), 0x7f800000),
+        _semantic.equal(_semantic.and_(x_bits, 0x7fffffff), 0x7f800000),
+    )
+    inf_ratio = _semantic.where(_semantic.equal(y_negative, x_negative), 1.0, -1.0)
+    atan_input = _semantic.where(both_inf, inf_ratio, _semantic.truediv(arg0_fp32, arg1_fp32))
+
+    # Require y == y in x_is_zero so (NaN, +-0.0) falls through to atan(NaN) and propagates NaN.
+    x_is_zero = _semantic.logical_and(_semantic.equal(arg1_fp32, 0), _semantic.equal(arg0_fp32, arg0_fp32))
     y_is_zero = _semantic.equal(arg0_fp32, 0)
-    x_is_negative_zero = _semantic.logical_and(x_is_zero, signbit(arg1_fp32, _semantic=_semantic))
+    x_is_negative_zero = _semantic.logical_and(x_is_zero, x_negative)
 
-    # y / x is not finite at x == 0, so those quadrants are selected directly:
-    # +-pi / 2 for a non-zero y, and +-0.0 (or +-pi when x == -0.0) for y == 0.
     zero_axis = _semantic.where(y_is_zero, _semantic.where(x_is_negative_zero, pi, 0.0), half_pi)
     zero_axis = _semantic.where(y_negative, _semantic.mul(zero_axis, -1.0, True), zero_axis)
     base = _semantic.where(x_is_zero, zero_axis, atan(atan_input, _semantic=_semantic))
@@ -2373,7 +2408,7 @@ def atan2(arg0, arg1, _semantic=None):
     # x < 0 rotates the result by +-pi, with the sign taken from y.
     rotated = _semantic.where(y_negative, _semantic.sub(base, pi, True), _semantic.add(base, pi, True))
     ret = _semantic.where(_semantic.less_than(arg1_fp32, 0), rotated, base)
-    return ret.to(arg1.dtype, _semantic=_semantic)
+    return ret.to(ret_dtype, _semantic=_semantic)
 
 
 @core.builtin

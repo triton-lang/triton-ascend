@@ -61,6 +61,7 @@
 #include "triton/Tools/Sys/GetEnv.hpp"
 
 #include "bishengir/Dialect/Annotation/IR/Annotation.h"
+#include "bishengir/Dialect/HACC/IR/HACC.h"
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
 #include "bishengir/Dialect/Scope/IR/Scope.h"
 
@@ -1027,6 +1028,12 @@ void TritonToLinalgPass::convertTTFunc(triton::FuncOp func, const bool existDot,
   // Preserve the original visibility: private jit-function callees must stay
   // private.
   funcFunc.setVisibility(func.getVisibility());
+  if (auto exported = func->getAttr("export_device")) {
+    funcFunc->setAttr(hacc::HACCFuncTypeAttr::name,
+                      hacc::HACCFuncTypeAttr::get(builder.getContext(),
+                                                  hacc::HACCFuncType::DEVICE));
+    funcFunc->setAttr("export_device", exported);
+  }
   funcFunc.setAllArgAttrs(argAttrs);
   funcFunc.setAllResultAttrs(resAttrs);
   auto kernelAttr = func->getAttr(globalKernelAttr);
@@ -1878,13 +1885,13 @@ void TritonToLinalgPass::populateTritonToLinalgConversionPatterns(
 }
 
 void TritonToLinalgPass::getDependentDialects(DialectRegistry &registry) const {
-  registry
-      .insert<func::FuncDialect, arith::ArithDialect, math::MathDialect,
-              linalg::LinalgDialect, affine::AffineDialect, scf::SCFDialect,
-              tensor::TensorDialect, bufferization::BufferizationDialect,
-              memref::MemRefDialect, hfusion::HFusionDialect, hivm::HIVMDialect,
-              annotation::AnnotationDialect, LLVM::LLVMDialect,
-              triton::ascend::TritonAscendDialect, scope::ScopeDialect>();
+  registry.insert<func::FuncDialect, arith::ArithDialect, math::MathDialect,
+                  linalg::LinalgDialect, affine::AffineDialect, scf::SCFDialect,
+                  tensor::TensorDialect, bufferization::BufferizationDialect,
+                  memref::MemRefDialect, hfusion::HFusionDialect,
+                  hivm::HIVMDialect, annotation::AnnotationDialect,
+                  hacc::HACCDialect, LLVM::LLVMDialect,
+                  triton::ascend::TritonAscendDialect, scope::ScopeDialect>();
 }
 
 LogicalResult
@@ -2061,7 +2068,14 @@ void TritonToLinalgPass::runOnOperation() {
   // Calls that carry pointers cannot survive the memory stage: their
   // provenance is opaque there. Inline them first, before any rewrite starts
   // depending on the call ABI.
-  inlinePointerCarryingCallees(moduleOp);
+  // An exported entry has no trailing launch arguments to lend to scalar
+  // callees. Inline those calls before adding program information as well.
+  if (llvm::any_of(moduleOp.getOps<triton::FuncOp>(), [](triton::FuncOp f) {
+        return f->hasAttr("export_device");
+      }))
+    inlinePrivateCallees(moduleOp);
+  else
+    inlinePointerCarryingCallees(moduleOp);
 
   if (failed(triton::prepareDevicePrintOperands(moduleOp))) {
     signalPassFailure();
@@ -2200,6 +2214,19 @@ LogicalResult TritonToLinalgPass::prepareMemoryConversion(ModuleOp moduleOp) {
   // function signature conversion so both conversion stages observe the same
   // kernel ABI.
   for (auto func : getOperation().getOps<triton::FuncOp>()) {
+    if (func->hasAttr("export_device")) {
+      // These ops read trailing launch arguments, which device functions lack.
+      auto implicitProgramInfo = func.walk([](Operation *op) {
+        if (!isa<triton::GetProgramIdOp, triton::GetNumProgramsOp>(op))
+          return WalkResult::advance();
+        op->emitError("device functions require explicit program ID/count "
+                      "arguments from the caller");
+        return WalkResult::interrupt();
+      });
+      if (implicitProgramInfo.wasInterrupted())
+        return failure();
+      continue;
+    }
     addProgramInfo(func, globalKernel);
   }
 

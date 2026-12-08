@@ -112,3 +112,11 @@ The following table describes the options.
 | **Compiler pass** | `enable_linearize` | Version-dependent | Enables or disables the linearization pass. | `triton.Config` or launch meta-parameter |
 | **CV fusion/layout** | `enable_nd2nz_on_vector` | Default `False` | Enables or disables ND-to-NZ layout transformation on the Vector path. | `triton.Config` or launch meta-parameter |
 | **Large-grid optimization** | `auto_blockify_size` | Default `1` | Enables or disables AutoBlockify pass. Ignored when `TRITON_ALL_BLOCKS_PARALLEL` is not set. | launch meta-parameter or `triton.Config` |
+
+## Compiling a device function
+
+For separate compilation on Ascend 950, pass `options={"emit": "obj"}` to
+`triton.compile`. The result contains the relocatable object path and the
+exported symbol for each participating core. A caller imports the object
+through a CANN custom op. See the [device object example](../../third_party/ascend/examples/device_object/README.md)
+for the Python and command-line interfaces and the scalar calling convention.

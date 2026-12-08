@@ -95,7 +95,7 @@ def make_backend(target):
     return _TLABackend(target) if target.backend == "npu" else triton_compiler.make_backend(target)
 
 
-def compile_tla(src, target=None, options=None, _env_vars=None):
+def compile_tla(src, target=None, options=None, _env_vars=None, _prepared=None):
     # The inner compiler selects the backend used to construct the stages.
     compile_one = _bind(triton_compiler._compile, make_backend=make_backend)
-    return compile_one(src, target=target, options=options, _env_vars=_env_vars)
+    return compile_one(src, target=target, options=options, _env_vars=_env_vars, _prepared=_prepared)

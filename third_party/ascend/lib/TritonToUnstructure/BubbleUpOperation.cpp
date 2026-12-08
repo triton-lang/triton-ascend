@@ -23,6 +23,7 @@
 #include "TritonToUnstructure/BubbleUpOperation.h"
 #include "Utils/Utils.h"
 
+#include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "mlir/Transforms/Passes.h"
@@ -30,6 +31,56 @@
 #include <limits>
 
 #define DEBUG_TYPE "triton-bubble-up-operation"
+
+namespace {
+
+// Flattening uses the last dimension as the row stride. The input index is
+// row / width for a trailing broadcast and row % width for a leading broadcast.
+struct FoldExtractOfReshapedBroadcast : OpRewritePattern<tensor::ExtractOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(tensor::ExtractOp op,
+                                PatternRewriter &rewriter) const override {
+    auto reshape = op.getTensor().getDefiningOp<tensor::ReshapeOp>();
+    if (!reshape || op.getIndices().size() != 1)
+      return failure();
+    auto broadcast = reshape.getSource().getDefiningOp<linalg::BroadcastOp>();
+    if (!broadcast)
+      return failure();
+    auto dimensions = broadcast.getDimensions();
+    bool leadingBroadcast = dimensions == ArrayRef<int64_t>{0};
+    if (!leadingBroadcast && dimensions != ArrayRef<int64_t>{1})
+      return failure();
+    Value input = broadcast.getInput();
+    auto inputType = dyn_cast<RankedTensorType>(input.getType());
+    if (!inputType || inputType.getRank() != 1)
+      return failure();
+
+    auto matrixType = cast<RankedTensorType>(reshape.getSource().getType());
+    if (matrixType.getDimSize(1) == 0)
+      return failure();
+    Location loc = op.getLoc();
+    Value width =
+        rewriter.createOrFold<tensor::DimOp>(loc, broadcast.getInit(), 1);
+    if (matrixType.isDynamicDim(1)) {
+      // An empty broadcast has no valid row. Keep the index arithmetic defined
+      // even if an extract from a dynamically empty tensor is speculated.
+      Value one = rewriter.create<arith::ConstantIndexOp>(loc, 1);
+      width = rewriter.createOrFold<arith::MaxUIOp>(loc, width, one);
+    }
+    Value row = op.getIndices().front();
+    Value slot = leadingBroadcast
+                     ? rewriter.createOrFold<arith::RemUIOp>(loc, row, width)
+                     : rewriter.createOrFold<arith::DivUIOp>(loc, row, width);
+    auto extract =
+        rewriter.create<tensor::ExtractOp>(loc, input, ValueRange{slot});
+    extract->setAttrs(op->getAttrs());
+    rewriter.replaceOp(op, extract);
+    return success();
+  }
+};
+
+} // namespace
 
 template <typename ExtractOpTy>
 BubbleUpExtract<ExtractOpTy>::BubbleUpExtract(MLIRContext *context,
@@ -613,6 +664,8 @@ void BubbleUpOperationPass::runOnOperation() {
   patterns.add<BubbleUpExtract<tensor::ExtractOp>,
                BubbleUpExtract<tensor::ExtractSliceOp>>(
       ctx, enableAggressiveMode, compileOn91095);
+
+  patterns.add<FoldExtractOfReshapedBroadcast>(ctx);
 
   if (failed(applyPatternsGreedily(moduleOp, std::move(patterns)))) {
     moduleOp->emitError("failed to apply Patterns");

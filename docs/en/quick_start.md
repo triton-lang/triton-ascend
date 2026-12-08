@@ -22,33 +22,24 @@ Determine and install the CANN, Python, and TorchNPU software versions. For the 
 - Python version: 3.11
 - TorchNPU version: 2.10.0.post7
 
-TorchNPU must match the PyTorch and CANN versions. Finish installing and configuring CANN, then create and activate a Python 3.11 virtual environment. Keep it active for the remaining installation and example steps.
+torch_npu must match the PyTorch and CANN versions. Complete the CANN installation and configuration first, then install the matching PyTorch and torch_npu:
 
 ```bash
-python3.11 -m venv .venv
-. .venv/bin/activate
+# 1. Install the matching PyTorch CPU build.
+pip3 install torch==2.10.0+cpu --index-url https://download.pytorch.org/whl/cpu
+# 2. Install torch_npu (the version must match PyTorch and CANN).
+pip3 install torch-npu==2.10.0.post7 --extra-index-url https://ascend.devcloud.huaweicloud.com/pypi/simple/
 ```
 
-If Ubuntu's Python 3.11 reports a missing `ensurepip` module when creating the virtual environment, install `python3.11-venv` from the same package source as Python 3.11 and retry.
-
-```bash
-# Install the matching PyTorch CPU build.
-python -m pip install torch==2.10.0+cpu --index-url https://download.pytorch.org/whl/cpu
-# Install the matching TorchNPU package.
-python -m pip install torch-npu==2.10.0.post7 --extra-index-url https://ascend.devcloud.huaweicloud.com/pypi/simple/
-```
-
-If pip reports `No matching distribution found` for PyTorch, check that the command uses the PyTorch CPU index shown above. Use `python --version` to confirm Python 3.11 and `python -m pip debug --verbose` to look for the compatible wheel tag for your architecture, either `cp311-cp311-manylinux_2_28_x86_64` or `cp311-cp311-manylinux_2_28_aarch64`.
-
-Use the versions listed above for this quick start. For other version combinations and general TorchNPU installation instructions, see the [version compatibility matrix](./release_note.md#version-compatibility-matrix) and the [Ascend PyTorch installation guide (Chinese)](https://github.com/Ascend/pytorch/blob/master/docs/zh/installation_guide/quick_install.md).
+Note: For more compatibility relationships, please refer to the [Version Description Table](./release_note.md#version-compatibility-matrix). For the complete torch_npu installation guide, refer to the Huawei Ascend community [PyTorch Installation Guide](https://github.com/Ascend/pytorch/blob/master/docs/zh/installation_guide/quick_install.md).
 
 ## Quick Installation
 
 ```bash
-python -m pip install triton-ascend --extra-index-url=https://mirrors.huaweicloud.com/ascend/repos/pypi
+pip install triton-ascend --extra-index-url=https://mirrors.huaweicloud.com/ascend/repos/pypi
 ```
 
-Install PyTorch and TorchNPU separately in the same virtual environment before running the vector addition example.
+Note: This command only installs triton-ascend; it does not install torch_npu automatically. Before running the following examples, install PyTorch and torch_npu as described in the "Software Dependencies" section.
 
 ## Run the vector addition example in tutorials to verify the results
 
@@ -64,7 +55,7 @@ source /usr/local/Ascend/ascend-toolkit/set_env.sh
 git clone https://github.com/triton-lang/triton-ascend.git
 # Run the tutorials example
 cd triton-ascend
-python third_party/ascend/tutorials/01-vector-add.py
+python3 third_party/ascend/tutorials/01-vector-add.py
 ```
 
 If you observe similar output, the environment is configured correctly.

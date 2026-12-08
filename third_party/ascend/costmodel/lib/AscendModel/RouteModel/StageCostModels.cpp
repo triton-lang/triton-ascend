@@ -404,18 +404,62 @@ describeStridedShortAddresses(const StageMemoryAccess &access,
 static void mapStridedShortMemoryCompletion(
     const LogicalStage &stage, const StageWorkload &work,
     const StageModeProfile &profile, StageResourceCycles &resources, bool simd,
-    LayoutCoverage &layout, std::vector<const StageMemoryAccess *> &claimed) {
+    LayoutCoverage &layout, std::vector<const StageMemoryAccess *> &claimed,
+    const SimdInterleavedStorePairOps *interleavedStorePairs = nullptr) {
   if (profile.stridedShortCompletionFits.empty())
     return;
   if (stage.features.synchronizationCount != 0)
     return;
+  const llvm::SmallVector<bool, 8> interleavedStoreFlags =
+      simd ? collectStageInterleavedStoreFlags(stage, work,
+                                               interleavedStorePairs)
+           : llvm::SmallVector<bool, 8>{};
+  size_t storeAccessIndex = 0;
   // Static storage: binding an ArrayRef to a braced temporary is -Wdangling
   // and the tree builds with -Werror.
   static constexpr int64_t windowSizes[] = {64, 128, 256, 512, 1024};
   const llvm::ArrayRef<int64_t> windows = windowSizes;
   for (const StageMemoryAccess &access : work.memoryAccesses) {
+    const bool isInterleavedStorePair =
+        access.store && storeAccessIndex < interleavedStoreFlags.size() &&
+        interleavedStoreFlags[storeAccessIndex];
+    if (access.store)
+      ++storeAccessIndex;
     if (access.count <= 0.0)
       continue;
+    if (simd && isInterleavedStorePair && !access.addressDependsOnLoadedIndex &&
+        !access.addressHasNonAffineTensorComputation &&
+        !access.addressHasTensorControlFlowSelection &&
+        access.elementBits > 0 && access.elementBits % 8 == 0 &&
+        !access.strides.empty() && access.strides.back() &&
+        *access.strides.back() == 2) {
+      const auto shape = accessShape(access);
+      auto fit = profile.stridedShortCompletionFits.find(
+          stringifyStridedShortFormula(
+              StridedShortFormula::SimdStoreInterleavedPair)
+              .str());
+      if (shape && fit != profile.stridedShortCompletionFits.end()) {
+        StridedAddressStats pairStats;
+        pairStats.elements = shape->second;
+        pairStats.elementBytes = access.elementBits / 8;
+        pairStats.innerStrideBytes = 2 * pairStats.elementBytes;
+        auto cycles = evaluateStridedShortCompletionFormula(
+            StridedShortFormula::SimdStoreInterleavedPair, fit->second,
+            pairStats, profile.activeWarpCount);
+        if (cycles && *cycles > 0.0) {
+          const double total = *cycles * access.count;
+          const double warpInstructions =
+              access.count * llvm::divideCeil(shape->second, int64_t(32));
+          claimed.push_back(&access);
+          resources.store += total;
+          layout.storeBytes += access.count * shape->first;
+          layout.storeOperations += access.count;
+          layout.storeWarpInstructions += warpInstructions;
+          resources.stridedShortStoreCompletion += total;
+          continue;
+        }
+      }
+    }
     if (access.layoutClass() != StageMemoryAccess::LayoutClass::StridedShort)
       continue;
     // Masked accesses are admitted: the load and SIMT store fits were measured
@@ -1335,11 +1379,12 @@ static void mapCompositeDotPaths(StageWorkload &work,
 // / general path) keyed off N and the kernel warp count; the segment cost
 // replaces the legacy factor * laneSteps pricing for the whole 1D pool,
 // including its startups.
-static std::optional<StageResourceCycles>
-mapWorkload(const LogicalStage &stage, const StageModeProfile &profile,
-            StageMode mode, int64_t superblockFactor, bool wholeSimt,
-            std::optional<double> calibratedReduction = std::nullopt,
-            StageMemoryCost fitted = {}) {
+static std::optional<StageResourceCycles> mapWorkload(
+    const LogicalStage &stage, const StageModeProfile &profile, StageMode mode,
+    int64_t superblockFactor, bool wholeSimt,
+    std::optional<double> calibratedReduction = std::nullopt,
+    StageMemoryCost fitted = {},
+    const SimdInterleavedStorePairOps *interleavedStorePairs = nullptr) {
   StageResourceCycles resources;
   resources.fittedReductionLatency = calibratedReduction.value_or(0.0);
   // Accesses priced by the closed-form strided-direct mechanism.  The masked
@@ -1850,7 +1895,8 @@ mapWorkload(const LogicalStage &stage, const StageModeProfile &profile,
     // Runs before the load-group curve below, and before the masked-copy curve
     // further down, so both can see which accesses this pass already priced.
     mapStridedShortMemoryCompletion(stage, work, profile, resources, simd,
-                                    layout, stridedAlreadyClaimed);
+                                    layout, stridedAlreadyClaimed,
+                                    interleavedStorePairs);
     // Unmasked StridedWide accesses are claimed by their own calibrated
     // closed form, BEFORE the layout-memory curves: a profile that carries an
     // unmasked strided_wide fingerprint would otherwise price the same bytes
@@ -2601,7 +2647,11 @@ mapWorkload(const LogicalStage &stage, const StageModeProfile &profile,
           profile.recurrenceReductionGroupCyclesByFactorAndLaneSteps.find(
               superblockFactor);
       if (factorCurve !=
-          profile.recurrenceReductionGroupCyclesByFactorAndLaneSteps.end())
+              profile.recurrenceReductionGroupCyclesByFactorAndLaneSteps
+                  .end() &&
+          !factorCurve->second.empty() &&
+          work.shuffleLaneSteps <=
+              static_cast<double>(factorCurve->second.rbegin()->first))
         resources.recurrenceGroupCriticalPath = interpolateOperationCost(
             factorCurve->second,
             static_cast<int64_t>(std::ceil(work.shuffleLaneSteps)));
@@ -2609,8 +2659,11 @@ mapWorkload(const LogicalStage &stage, const StageModeProfile &profile,
           profile.recurrenceReductionGroupStartupCyclesByFactorAndLaneSteps
               .find(superblockFactor);
       if (startupCurve !=
-          profile.recurrenceReductionGroupStartupCyclesByFactorAndLaneSteps
-              .end())
+              profile.recurrenceReductionGroupStartupCyclesByFactorAndLaneSteps
+                  .end() &&
+          !startupCurve->second.empty() &&
+          work.shuffleLaneSteps <=
+              static_cast<double>(startupCurve->second.rbegin()->first))
         resources.recurrenceGroupStartup = interpolateOperationCost(
             startupCurve->second,
             static_cast<int64_t>(std::ceil(work.shuffleLaneSteps)));
@@ -4389,6 +4442,8 @@ StageCostEvaluator::evaluate(const StagePartition &partition,
       profile.simd.mixedParentMemoryCyclesPerExcessIteration;
   table.mixedParentMemoryCompletionEvidence =
       profile.simd.mixedParentMemoryCompletionEvidence;
+  const SimdInterleavedStorePairOps interleavedStorePairs =
+      collectSimdInterleavedStorePairOps(partition);
   llvm::StringSet<> stageIds;
 
   for (const LogicalStage &stage : partition.stages) {
@@ -4482,7 +4537,7 @@ StageCostEvaluator::evaluate(const StagePartition &partition,
           executionStage, modeProfile, implementation.mode,
           implementation.superblockFactor,
           implementation.mode == StageMode::SIMT && !implementation.localScope,
-          std::nullopt, fitted);
+          std::nullopt, fitted, &interleavedStorePairs);
       if (!resources)
         continue;
       auto mapping =

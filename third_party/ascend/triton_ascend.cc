@@ -17,7 +17,6 @@
 #endif
 #include "ascend/include/Dialect/TritonAscend/IR/TritonAscendDialect.h"
 #include "ascend/include/DiscreteMaskAccessConversion/Passes.h"
-#include "ascend/include/TritonControlFlowOpt/BlockPtrDecompose.h"
 #include "ascend/include/TritonControlFlowOpt/Passes.h"
 #include "ascend/include/TritonToAnnotation/Passes.h"
 #include "ascend/include/TritonToGraph/BlockBatching/BatchOpRegistry.h"
@@ -241,16 +240,6 @@ void init_triton_ascend_passes_ttir(py::module &&m) {
   m.def("add_triton_control_flow_opt", [](mlir::PassManager &pm) {
     pm.addPass(mlir::triton::createTritonControlFlowOptPass());
   });
-
-  m.def(
-      "rewrite_block_ptr_base_ops",
-      [](mlir::ModuleOp module, const std::string &opName) {
-        if (failed(mlir::triton::controlflow::rewriteBlockPtrBaseOps(module,
-                                                                     opName)))
-          throw std::runtime_error(
-              "Failed to rewrite block pointer bases for " + opName);
-      },
-      py::arg("module"), py::arg("op_name"));
 
   m.def("add_triton_to_annotation", [](mlir::PassManager &pm) {
     pm.addPass(mlir::triton::createTritonToAnnotationPass());
@@ -703,17 +692,12 @@ void init_triton_ascend(py::module &&m) {
     return py::bytes(data);
   });
 
-  m.def(
-      "load_dialects",
-      [](mlir::MLIRContext &context, bool allowUnregisteredDialects) {
-        if (allowUnregisteredDialects)
-          context.allowUnregisteredDialects();
-        mlir::DialectRegistry registry;
-        registry.insert<mlir::triton::ascend::TritonAscendDialect>();
-        context.appendDialectRegistry(registry);
-        context.loadAllAvailableDialects();
-      },
-      py::arg("context"), py::arg("allow_unregistered_dialects") = false);
+  m.def("load_dialects", [](mlir::MLIRContext &context) {
+    mlir::DialectRegistry registry;
+    registry.insert<mlir::triton::ascend::TritonAscendDialect>();
+    context.appendDialectRegistry(registry);
+    context.loadAllAvailableDialects();
+  });
 
   init_triton_ascend_passes_ttir(passes.def_submodule("ttir"));
 

@@ -528,28 +528,41 @@ static llvm::SmallVector<Operation *> getRealScanBodyOps(triton::ScanOp op) {
   return realOps;
 }
 
-// A tt.scan that is (1) a plain cumsum (combine body is a single add, matching
-// ScanConverter's triton_cumsum selection) and (2) collapses to a 1-D scan
-// after backend lowering, i.e. every dim except the scan axis has extent 1
-// (e.g. [1,1,128,1] with axis=2). Only this case is routed to the SIMT
-// (Sklansky) cumsum template; cumprod / generic scans and multi-dim cumsum stay
-// on SIMD.
-static bool isSimt1DCumsum(triton::ScanOp op) {
-  // (1) Must be a single-add combine body (only ops that feed the yielded
-  // result count, mirroring getRealReductionOps).
+// A tt.scan routed to the SIMT scan templates: a single add (cumsum) or mul
+// (>=16-bit cumprod) combine, either collapsed to 1-D (non-scan dims all
+// unit-sized) or, for cumprod only, scanning the innermost axis of any rank
+// (the last-axis 2D/3D templates are SIMT and require mix_simd_simt).
+// Everything else stays on SIMD.
+static bool isSimtScan(triton::ScanOp op) {
+  // Single add or mul combine body, mirroring getRealReductionOps.
   llvm::SmallVector<Operation *> realOps = getRealScanBodyOps(op);
-  if (realOps.size() != 1 ||
-      !isa<arith::AddFOp, arith::AddIOp>(realOps.front()))
+  if (realOps.size() != 1)
+    return false;
+  Operation *combineOp = realOps.front();
+  const bool isCumsum = isa<arith::AddFOp, arith::AddIOp>(combineOp);
+  const bool isCumprod = isa<arith::MulFOp, arith::MulIOp>(combineOp);
+  if (!isCumsum && !isCumprod)
     return false;
 
-  // (2) Must be the 1-D scenario: all non-scan dims are unit-sized.
   auto srcTy = dyn_cast<RankedTensorType>(op.getOperand(0).getType());
   if (!srcTy || !srcTy.hasRank())
+    return false;
+  // < 16 bits means 8-bit. GPU lowers 8-bit integer cumprod with truncation
+  // back to 8 bits after every multiply, i.e. arithmetic is mod 256, so the
+  // association order cannot change the result; 8-bit cumprod therefore
+  // stays on the original SIMD path.
+  if (isCumprod && srcTy.getElementTypeBitWidth() < 16)
     return false;
   int64_t axis = op.getAxis();
   ArrayRef<int64_t> shape = srcTy.getShape();
   if (axis < 0 || axis >= static_cast<int64_t>(shape.size()))
     return false;
+
+  // Innermost-axis cumprod: the last-axis 2D/3D templates are SIMT.
+  if (isCumprod && axis == static_cast<int64_t>(shape.size()) - 1)
+    return true;
+
+  // Otherwise the 1-D case: all non-scan dims unit-sized.
   for (int64_t i = 0; i < static_cast<int64_t>(shape.size()); ++i) {
     if (i != axis && shape[i] != 1)
       return false;
@@ -583,11 +596,12 @@ static bool isSIMTOp(Operation *op) {
     return true;
   }
 
-  // tt.scan: only a 1-D cumsum is treated as a SIMT op (drives the kernel
-  // parallel_mode -> mix_simd_simt -> enable_simt). Everything else stays SIMD.
+  // tt.scan: 1-D cumsum and >=16-bit 1-D cumprod are treated as SIMT ops
+  // (drives the kernel parallel_mode -> mix_simd_simt -> enable_simt).
+  // Everything else stays SIMD.
   if (compileOn91095Flag) {
     if (auto scan = dyn_cast<triton::ScanOp>(op)) {
-      return isSimt1DCumsum(scan);
+      return isSimtScan(scan);
     }
   }
 

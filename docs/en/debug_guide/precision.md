@@ -48,9 +48,6 @@ def test_vector_add(n, dtype):
 
     # 4. Accuracy Comparison (compare_precision is defined in section 2 and must be defined first)
     compare_precision(triton_cal.cpu(), torch_ref)
-
-# 5. Run the testcase
-test_vector_add(16, torch.float16)
 ```
 
 ## 2. Precision Comparison Function
@@ -95,6 +92,12 @@ def compare_precision(cal, ref, rtol=1e-3, atol=1e-3):
         raise ValueError(f"Unsupported tensor dtype: {tensor_dtype}")
 
     print(f"dtype: {tensor_dtype} — Precision check passed.")
+```
+
+After defining both functions, run the vector addition example:
+
+```python
+test_vector_add(16, torch.float16)
 ```
 
 ## 3. Precision Evaluation Criteria

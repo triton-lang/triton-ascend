@@ -128,14 +128,14 @@ def add_kernel(x_ptr,
 | CV类算子（Cube-Vector，Cube核与Vector核融合计算类算子） | 使用Cube核+Vector核 | 尾轴大小能被512Byte整除 |
 
 【描述】对模型中shape为(2048,3)和(2048,1)Tensor的种种操作，都会因为自动补齐导致性能明显恶化，此时可考虑通过转置操作将对齐轴转到低维，直到store时再转置为原始状态，从而规避自动补齐，优化计算速度。
-同时由于转置操作本身也受自动补齐规则的影响，因此同样需要特殊技巧来规避补齐。这里列出一个“借轴转置”的tip，适用于**tensor.numel() % 256Byte == 0**的场景，具体操作如下：
+下面的借轴转置示例中，张量总字节数是256的倍数。对于PyTorch张量，可用`(tensor.numel() * tensor.element_size()) % 256 == 0`检查。
 
 - 注：VV类算子只使用Vector核，CV类算子同时使用Cube核和Vector核；
 - 示例
 
 ```python
 # conv_state = tensor([2048, 3], bfloat16)
-conv_state = tl.load(conv_state_ptr + conv_batch_offs * conv_batch_stride + doffs * 3 + tl.arange(0, 2048 * 3)) # Load as a one-dimensional tensor. The element count is aligned, so no padding is inserted.
+conv_state = tl.load(conv_state_ptr + conv_batch_offs * conv_batch_stride + doffs * 3 + tl.arange(0, 2048 * 3)) # Load the contiguous BF16 elements as a 1D tile.
 conv_state_T = conv_state.reshape(128, 16 * 3).trans().reshape(16, 3 * 128).trans().reshape(3 * 2048,) # Split a factor of 16 from the long dimension (2048) and combine it with the short dimension (3) to align both.
 ```
 
@@ -299,6 +299,7 @@ max_autotune是专为Ascend NPU设计的扩展装饰器（位于triton.backends.
 
     ```python
     import triton
+    import triton.language as tl
     from triton.backends.ascend.runtime import max_autotune
 
     @max_autotune(

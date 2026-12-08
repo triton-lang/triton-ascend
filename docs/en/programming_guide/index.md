@@ -128,14 +128,14 @@ def add_kernel(x_ptr,
 | CV operators (Cube-Vector, Cube core and Vector core fusion computation operators) | Cube Core + Vector Core | Tail axis size must be divisible by 512B |
 
 [Description] Various operations on tensors with shapes (2048,3) and (2048,1) in the model suffer noticeable performance degradation due to automatic padding. In this case, consider transposing the alignment axis to a lower dimension, and transpose it back to the original state only when storing, thereby avoiding automatic padding and improving computation speed.
-Since the transpose operation itself is also affected by the automatic padding rule, special techniques are needed to avoid padding. The following lists a "borrowing axis for transpose" tip, applicable to the scenario where **tensor.numel() % 256Byte == 0**:
+The following transpose example uses a tensor whose size in bytes is a multiple of 256. For a PyTorch tensor, check `(tensor.numel() * tensor.element_size()) % 256 == 0`.
 
 - Note: VV operators indicate that only Vector Core is used during operator computation. CV operators indicate that both Cube Core and Vector Core are used during operator computation.
 - Example
 
 ```python
 # conv_state = tensor([2048, 3], bfloat16)
-conv_state = tl.load(conv_state_ptr + conv_batch_offs * conv_batch_stride + doffs * 3 + tl.arange(0, 2048 * 3)) # It is considered as the 1D tensor load. In this case, numel is aligned and no padding is performed.
+conv_state = tl.load(conv_state_ptr + conv_batch_offs * conv_batch_stride + doffs * 3 + tl.arange(0, 2048 * 3)) # Load the contiguous BF16 elements as a 1D tile.
 conv_state_T = conv_state.reshape(128, 16 * 3).trans().reshape(16, 3 * 128).trans().reshape(3 * 2048,) # The long axis (2048) is split into an aligned axis (16) and lent to the short axis (3) to align the two axes.
 ```
 
@@ -647,7 +647,7 @@ def matmul_kernel(a_ptr, b_ptr, c_ptr, M, N, K,
     b_ptrs = b_ptr + offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn
 
     # 3. Loop over the K dimension to perform accumulation.
-    accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float16)
+    accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
     for k in range(0, K, BLOCK_K):
         a = tl.load(a_ptrs, mask=(offs_am[:, None] < M) & (offs_k[None, :] + k < K), other=0.0)
         b = tl.load(b_ptrs, mask=(offs_k[:, None] + k < K) & (offs_bn[None, :] < N), other=0.0)
@@ -656,7 +656,8 @@ def matmul_kernel(a_ptr, b_ptr, c_ptr, M, N, K,
         a_ptrs += BLOCK_K * stride_ak
         b_ptrs += BLOCK_K * stride_bk
 
-    tl.store(c_ptr + offs_am[:, None] * stride_cm + offs_bn[None, :] * stride_cn, accumulator)
+    tl.store(c_ptr + offs_am[:, None] * stride_cm + offs_bn[None, :] * stride_cn, accumulator,
+             mask=(offs_am[:, None] < M) & (offs_bn[None, :] < N))
 ```
 
 **Key Points**:

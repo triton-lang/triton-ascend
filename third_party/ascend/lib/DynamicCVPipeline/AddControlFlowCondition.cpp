@@ -392,7 +392,7 @@ void AddControlFlowConditionPass::runOnOperation() {
   // upstream implementation: they are not rewritten by the normal preload
   // scheme.
   constexpr llvm::StringLiteral legacyKernel[] = {
-      "_sdpa_infer_kernel", "parallel_nsa_compression_bwd_kernel_dkv",
+      "_sdpa_infer_kernel",
       "chunk_kda_bwd_kernel_intra", "merge_fwd_bwd_kernel",
       "_swa_bwd_dq_kernel"};
   // The normal preload scheme is enabled for every kernel that is not

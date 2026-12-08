@@ -29,6 +29,7 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/ValueRange.h"
 #include "mlir/Support/LLVM.h"
@@ -90,7 +91,7 @@ static bool hasIncompatibleOpForCondition(Value val,
   if (!defOp) {
     return false;
   }
-  if (isVectorOnlyOp(defOp)) {
+  if (isVectorOnlyOp(defOp) || isa<tensor::ExtractOp>(defOp)) {
     LDBG("Fallback reason: incompatible upstream op for control flow: "
          << *defOp);
     return true;
@@ -113,6 +114,20 @@ static bool checkControlFlowOpInputs(Operation *cfOp) {
         // conditions, conservatively take all args
         auto operands = whileOp->getOperands();
         scalarOperands.append(operands.begin(), operands.end());
+        // The loop-carried values produced inside the loop are returned by the
+        // after-region scf.yield and, on the next iteration, become the args
+        // that feed the before-region condition. Backtrace their defining
+        // chains inside the CUBE scope as well.
+        scf::YieldOp yieldOp = whileOp.getYieldOp();
+        if (yieldOp) {
+          scalarOperands.append(yieldOp->operand_begin(),
+                                yieldOp->operand_end());
+        }
+        scf::ConditionOp conditionOp = whileOp.getConditionOp();
+        if (conditionOp) {
+          scalarOperands.append(conditionOp->operand_begin(),
+                                conditionOp->operand_end());
+        }
       })
       .Default([&](Operation *op) {
         // user passed in unknown op, conservatively take all operands

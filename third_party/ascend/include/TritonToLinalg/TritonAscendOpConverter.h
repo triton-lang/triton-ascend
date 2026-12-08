@@ -93,6 +93,25 @@ private:
   const MemoryPointerInfos &pointerInfos;
 };
 
+class EmbeddingGatherOpConverter
+    : public OpConversionPattern<triton::ascend::EmbeddingGatherOp> {
+public:
+  EmbeddingGatherOpConverter(MLIRContext *context,
+                              const MemoryPointerInfos &infos,
+                              PatternBenefit benefit = PatternBenefit(1))
+      : OpConversionPattern<triton::ascend::EmbeddingGatherOp>(context,
+                                                               benefit),
+        pointerInfos(infos) {}
+
+  LogicalResult
+  matchAndRewrite(triton::ascend::EmbeddingGatherOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override;
+
+private:
+  static constexpr llvm::StringRef funcNameBase = "triton_embedding_gather";
+  const MemoryPointerInfos &pointerInfos;
+};
+
 class ScatterUbToOutConverter
     : public OpConversionPattern<triton::ascend::ScatterUbToOutOp> {
 public:

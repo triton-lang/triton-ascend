@@ -517,6 +517,64 @@ LogicalResult GatherOutToUbConverter::matchAndRewrite(
   return success();
 }
 
+LogicalResult EmbeddingGatherOpConverter::matchAndRewrite(
+    triton::ascend::EmbeddingGatherOp op, OpAdaptor adaptor,
+    ConversionPatternRewriter &rewriter) const {
+  auto loc = op.getLoc();
+
+  auto moduleOp = op->getParentOfType<ModuleOp>();
+  rewriter.setInsertionPoint(moduleOp.getBody(),
+                             std::prev(moduleOp.getBody()->end()));
+
+  auto funcName =
+      ConverterUtils::generateUniqueFuncName(moduleOp, funcNameBase);
+
+  auto src = adaptor.getSrc();
+  {
+    OpBuilder::InsertionGuard guard(rewriter);
+    rewriter.setInsertionPoint(op);
+    auto pointer =
+        materializeMemoryPointer(op.getSrc(), src, pointerInfos, rewriter);
+    if (failed(pointer))
+      return rewriter.notifyMatchFailure(op,
+                                         "cannot materialize memory address");
+    src = *pointer;
+  }
+
+  auto res = op.getResult();
+  auto resTy = res.getType();
+
+  // convert !tt.ptr<f32> to memref<?xf32>
+  auto srcTy = dyn_cast<MemRefType>(src.getType());
+  if (!srcTy) {
+    return rewriter.notifyMatchFailure(op, "expected MemRefType for src");
+  }
+
+  // Operand order of the triton_embedding_gather adaptor in bishengir:
+  // src, index, index_boundary, blksiz, offsets[rank + 1], numels[rank + 1].
+  SmallVector<Type> inputTypes({srcTy, op.getIndex().getType(),
+                                op.getIndexBoundary().getType(),
+                                op.getBlockSize().getType()});
+  auto offsets = op.getOffsets();
+  auto numels = op.getNumels();
+  inputTypes.append(offsets.getTypes().begin(), offsets.getTypes().end());
+  inputTypes.append(numels.getTypes().begin(), numels.getTypes().end());
+
+  auto libFnType = rewriter.getFunctionType(inputTypes, {resTy});
+  auto funcOp = rewriter.create<func::FuncOp>(loc, funcName.str(), libFnType);
+  SymbolTable::setSymbolVisibility(funcOp, SymbolTable::Visibility::Private);
+
+  rewriter.setInsertionPoint(op);
+  SmallVector<Value> inputVals(
+      {src, op.getIndex(), op.getIndexBoundary(), op.getBlockSize()});
+  inputVals.append(offsets.begin(), offsets.end());
+  inputVals.append(numels.begin(), numels.end());
+  auto callOp = rewriter.create<func::CallOp>(loc, funcOp.getSymNameAttr(),
+                                              TypeRange({resTy}), inputVals);
+  rewriter.replaceOp(op, callOp);
+  return success();
+}
+
 LogicalResult ScatterUbToOutConverter::matchAndRewrite(
     triton::ascend::ScatterUbToOutOp op, OpAdaptor adaptor,
     ConversionPatternRewriter &rewriter) const {

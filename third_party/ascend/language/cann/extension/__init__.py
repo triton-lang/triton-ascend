@@ -79,6 +79,7 @@ from .vec_ops import (
 from .mem_ops import (
     index_put,
     gather_out_to_ub,
+    embedding_gather,
     scatter_ub_to_out,
     index_select_simd,
     sparse_gather_load_to_L1buffer,
@@ -161,6 +162,7 @@ __all__ = [
     # mem ops
     "index_put",
     "gather_out_to_ub",
+    "embedding_gather",
     "scatter_ub_to_out",
     "index_select_simd",
     "sparse_gather_load_to_L1buffer",

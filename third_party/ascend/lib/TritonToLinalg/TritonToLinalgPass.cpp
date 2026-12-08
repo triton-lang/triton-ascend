@@ -604,6 +604,7 @@ static bool isSIMTOp(Operation *op) {
   }
 
   return isa<triton::ascend::IndexPutOp, triton::ascend::GatherOutToUbOp,
+             triton::ascend::EmbeddingGatherOp,
              triton::ascend::ScatterUbToOutOp, triton::ascend::IndirectLoadOp,
              triton::ascend::StrideLoadOp, triton::ascend::StrideStoreOp,
              triton::ascend::IndirectStoreOp>(op);
@@ -1176,6 +1177,7 @@ static void addMemoryConversionLegalities(ConversionTarget &target,
       triton::ascend::IndirectLoadOp, triton::ascend::IndirectStoreOp,
       triton::ascend::StrideLoadOp, triton::ascend::StrideStoreOp,
       triton::ascend::GatherOutToUbOp, triton::ascend::ScatterUbToOutOp,
+      triton::ascend::EmbeddingGatherOp,
       triton::ascend::IndexSelectSimdOp, triton::ascend::IndexPutOp>();
 
   target.addDynamicallyLegalOp<triton::FuncOp>([&](triton::FuncOp op) {
@@ -1834,6 +1836,8 @@ void TritonToLinalgPass::populateTritonToLinalgConversionPatterns(
   patterns.add<TritonAscendOpConverters::IndirectStoreConverter>(
       patterns.getContext(), pointerInfos);
   patterns.add<TritonAscendOpConverters::GatherOutToUbConverter>(
+      patterns.getContext(), pointerInfos);
+  patterns.add<TritonAscendOpConverters::EmbeddingGatherOpConverter>(
       patterns.getContext(), pointerInfos);
   patterns.add<TritonAscendOpConverters::ScatterUbToOutConverter>(
       patterns.getContext(), pointerInfos);

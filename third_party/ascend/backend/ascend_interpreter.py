@@ -705,6 +705,34 @@ class AscendInterpreterBuilder(InterpreterBuilder):
         result = flat_result.reshape(index_shape)
         return TensorHandle(result, dtype_tt)
 
+    def create_embedding_gather(self, src_ptr, index_tensor, index_boundary, block_size, offsets, numels):
+        # out[i..., j] = src[index[i...] * numels[-1] + offsets[-1] + j], rows
+        # with an out-of-bound index or coordinate keep the dst value (zeros here).
+        bound = int(self.to_int_val(index_boundary))
+        block_size = int(self.to_int_val(block_size))
+        offsets = [int(self.to_int_val(o)) for o in offsets]
+        numels = [int(self.to_int_val(n)) for n in numels]
+
+        dtype_tt = src_ptr.get_element_ty()
+        dtype_np = _get_np_dtype(dtype_tt)
+        element_size = np.dtype(dtype_np).itemsize
+        base_addr = int(src_ptr.data.item())
+
+        idx = np.asarray(index_tensor.data)
+        idx_rank = idx.ndim
+        result = np.zeros(idx.shape + (block_size,), dtype=dtype_np)
+        for coords, row_idx in np.ndenumerate(idx):
+            in_window = all(0 <= coords[d] + offsets[d] < numels[d] for d in range(idx_rank))
+            if not in_window or not (0 <= row_idx < bound):
+                continue
+            row_addr = base_addr + (int(row_idx) * numels[idx_rank] + offsets[idx_rank]) * element_size
+            addr_array = np.arange(row_addr, row_addr + block_size * element_size, element_size,
+                                  dtype=np.uint64)
+            mask_array = np.ones(block_size, dtype=bool)
+            other_array = np.zeros(block_size, dtype=dtype_np)
+            result[coords] = _interpreter.load(addr_array, mask_array, other_array, dtype_np)
+        return TensorHandle(result, dtype_tt)
+
     def create_scatter_ub_to_out(self, dst_ptr, value_tensor, index_tensor, index_boundary, dim, dst_stride, end_offset,
                                  start_offset):
         # Convert dst_stride, start_offset, end_offset to integers

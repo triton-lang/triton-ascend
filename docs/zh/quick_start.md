@@ -8,7 +8,7 @@
 
 ## 环境准备
 
-**硬件要求**
+### 硬件要求
 
 支持的操作系统：Linux（aarch64/x86_64）
 
@@ -16,7 +16,7 @@
 
 最小硬件配置：单卡32GB内存（推荐）
 
-**软件依赖**
+### 软件依赖
 
 确定CANN、Python和torch_npu软件版本并安装。其中，可以参考华为昇腾社区官网《[CANN快速安装](https://www.hiascend.com/cann/download)》完成驱动与固件安装。
 
@@ -34,11 +34,11 @@ pip install triton-ascend --extra-index-url=https://mirrors.huaweicloud.com/asce
 
 ## 快速开始
 
-**运行tutorials中的向量加法示例验证结果**
+### 运行向量加法示例
 
 向量加法示例：[01-vector-add.py](https://github.com/triton-lang/triton-ascend/blob/main/third_party/ascend/tutorials/01-vector-add.py)。
 通过对比Triton算子与PyTorch原生计算的输出结果，证明华为昇腾NPU设备可正确调用Triton算子并保证计算精度。
-> ⚠️ 下述命令需在bash环境下执行。若使用POSIX sh，请将 `source` 替换为 `.`。
+> ⚠️ 下述命令需在bash环境下执行。若使用POSIX sh，请将`source`替换为`.`。
 
 ```bash
 # Set up the CANN environment for the default root installation in /usr/local/Ascend.
@@ -63,9 +63,9 @@ The maximum difference between torch and triton is 0.0
 
 本页帮助您完成安装与首个样例验证。若希望继续上手算子开发全流程，可按下面路径推进：
 
-1. **算子开发**：按算子类型阅读Vector / Cube / 融合开发教程，再对照典型样例修改Kernel，完成开发、编译、验证闭环。
-2. **自动调优**：使用 Autotune 比较不同数据分块（Tiling）配置的性能。
-3. **调试与调优**：掌握打印调试与性能采集方法。
+1. **算子开发**：按算子类型阅读Vector / Cube / 融合开发教程，再对照典型样例修改Kernel，完成开发、编译、验证闭环；
+2. **自动调优**：使用Autotune比较不同数据分块（Tiling）配置的性能；
+3. **调试与调优**：掌握打印调试与性能采集方法；
 4. **迁移与进阶**：从GPU Triton迁移到华为昇腾，或查阅环境变量与编译选项。
 
 ### 开发指南
@@ -82,7 +82,7 @@ The maximum difference between torch and triton is 0.0
 | 文档 | 说明 |
 |------|------|
 | [Vector算子开发](./programming_guide/vector_operator.md) | 逐元素、归约、Gather/Scatter等Vector Core算子 |
-| [Cube算子开发](./programming_guide/cube_operator.md) | 以 `tl.dot`、矩阵乘为核心的Cube算子 |
+| [Cube算子开发](./programming_guide/cube_operator.md) | 以`tl.dot`、矩阵乘为核心的Cube算子 |
 | [融合算子开发](./programming_guide/cv_fusion_operator.md) | 同一Kernel中Cube + Vector协同的CV融合场景 |
 | [Triton Ascend Autotune](./autotune_guide.md) | Autotune推荐用法与自动Tiling适用边界 |
 | [典型算子样例](./examples/index.md) | Softmax、LayerNorm、Attention、Matmul等端到端样例 |

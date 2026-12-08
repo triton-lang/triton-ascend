@@ -173,7 +173,7 @@ In real NPU execution, a single Triton kernel launch might be fragmented into mu
 
 Triton Ascend’s Autotune extension supports switching the performance-collection method used during autotune benchmark. By setting the environment variable `TRITON_BENCH_METHOD="npu"`, the Autotune mechanism will internally call `do_bench_npu` to evaluate candidate configurations.
 
-```python
+```bash
 export TRITON_BENCH_METHOD="npu"
 ```
 

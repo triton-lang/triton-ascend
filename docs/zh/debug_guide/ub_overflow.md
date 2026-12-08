@@ -2,7 +2,7 @@
 
 ## 概述
 
-UB 溢出（UB Overflow）表示编译器为算子分配的片上统一缓冲区（Unified Buffer，UB）空间超过可用容量。可从算子中同时存活的张量、分块大小以及额外的临时缓冲区入手排查。
+UB溢出（UB Overflow）表示编译器为算子分配的片上统一缓冲区（Unified Buffer，UB）空间超过可用容量。可从算子中同时存活的张量、分块大小以及额外的临时缓冲区入手排查。
 
 ## 常见原因及解决方案
 
@@ -10,18 +10,18 @@ UB 溢出（UB Overflow）表示编译器为算子分配的片上统一缓冲区
 
 某些接口在特定参数配置下会自动添加额外的处理逻辑，导致UB空间使用增加：
 
-#### `tl.maximum`、`tl.minimum`、`tl.clamp` 接口的 `propagate_nan` 参数
+#### `tl.maximum`、`tl.minimum`、`tl.clamp`接口的`propagate_nan`参数
 
 **问题：**
-`propagate_nan` 是 `tl.PropagateNan` 枚举，默认值为 `NONE`，另一个取值为 `ALL`。对浮点 `tl.minimum` 和 `tl.maximum`，`NONE` 在只有一个输入是 NaN 时返回另一个输入，`ALL` 则传播 NaN。`tl.clamp` 的该选项只适用于输入 `x`，上下界包含 NaN 时结果未定义。
+`propagate_nan`是`tl.PropagateNan`枚举，默认值为`NONE`，另一个取值为`ALL`。对浮点`tl.minimum`和`tl.maximum`，`NONE`在只有一个输入是NaN时返回另一个输入，`ALL`则传播NaN。`tl.clamp`的该选项只适用于输入`x`，上下界包含NaN时结果未定义。
 
 **影响：**
 
-- 后端为实现选定的 NaN 语义可能增加检测、选择操作或临时缓冲区，具体 UB 占用取决于目标芯片和编译结果。
+- 后端为实现选定的NaN语义可能增加检测、选择操作或临时缓冲区，具体UB占用取决于目标芯片和编译结果。
 
 **解决方案：**
 
-- 先按算子需要的 NaN 语义选择参数。只有两种取值在输入范围内等价时，才适合比较它们的编译结果与 UB 占用。
+- 先按算子需要的NaN语义选择参数。只有两种取值在输入范围内等价时，才适合比较它们的编译结果与UB占用。
 
 ### 2. 中间变量过多
 

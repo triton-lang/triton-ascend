@@ -1,6 +1,6 @@
 # NPU高性能编程指南
 
-本文档介绍NPU高性能编程，涵盖合并Grid分核、指令并行优化、数据类型优化三类优化原则，并给出指令并行和数据类型优化的 Triton 代码示例，适用于将Triton算子从GPU迁移至NPU并进行性能调优的开发者。
+本文档介绍NPU高性能编程，涵盖合并Grid分核、指令并行优化、数据类型优化三类优化原则，并给出指令并行和数据类型优化的Triton代码示例，适用于将Triton算子从GPU迁移至NPU并进行性能调优的开发者。
 
 ## 合并Grid分核
 
@@ -15,7 +15,7 @@ Triton算子在NPU上执行时，为了提升性能，NPU底层提供多缓冲�
 2、算子内，无多个数据加载或者单次执行完成无Tiling切分，该场景下无法使能multi buffer；\
 3、multi buffer需要额外增加UB空间的使用量，计算过程中UB空间不足，无法使能multi buffer。
 
-### 二、代码示例
+### 二、指令并行代码示例
 
 - 示例1：在Triton算子内，使用for循环，增加Tiling，提升并行度
 
@@ -104,7 +104,7 @@ Atlas A2系列产品、Atlas A3系列产品向量运算单元的部分运算操�
 | Vector Add | int64 |
 | Vector Cmp | int64/int32 |
 
-### 二、代码示例
+### 二、数据类型代码示例
 
 - Vector Add Triton算子示例代码
 
@@ -130,7 +130,7 @@ Atlas A2系列产品、Atlas A3系列产品向量运算单元的部分运算操�
 
 - Vector Cmp Triton算子示例代码
 
-    如下Triton算子，做Mask运算时，使用到了Cmp操作，Cmp不支持int64/int32数据类型，会导致cols < N运算展开为标量运算，降低性能。在不影响精度的情况下，建议使用FP32 数据类型。
+    如下Triton算子，做Mask运算时，使用到了Cmp操作，Cmp不支持int64/int32数据类型，会导致cols < N运算展开为标量运算，降低性能。在不影响精度的情况下，建议使用FP32数据类型。
     在Triton算子编程中，Mask运算经常运用在load/store/where等语法中，在性能优化过程中，需要特别注意这类运算导致的性能下降。
 
     ```python

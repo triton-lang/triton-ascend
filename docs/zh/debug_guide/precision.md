@@ -6,7 +6,7 @@
 
 ### 基本步骤
 
-1. **获取参考结果**（Golden）：使用等价的 PyTorch 算子在CPU/GPU/NPU上计算结果或者相同Triton算子在CPU/GPU上的计算结果。
+1. **获取参考结果**（Golden）：使用等价的PyTorch算子在CPU/GPU/NPU上计算结果或者相同Triton算子在CPU/GPU上的计算结果。
 
 2. **获取Triton结果**：在昇腾NPU上运行Triton kernel得到计算结果。
 
@@ -57,7 +57,7 @@ def compare_precision(cal, ref, rtol=1e-3, atol=1e-3):
 
 ### 示例：向量加法（Vector Add）
 
-> 注：示例中调用了 `compare_precision`，需按“先定义、后调用”的顺序拼接代码：先定义 `compare_precision`，再定义并调用 `test_vector_add`。
+> 注：示例中调用了`compare_precision`，需按“先定义、后调用”的顺序拼接代码：先定义`compare_precision`，再定义并调用`test_vector_add`。
 
 ```python
 import torch
@@ -102,19 +102,19 @@ test_vector_add(16, torch.float16)
 
 ### 判定规则
 
-`torch.testing.assert_close` 通过时正常返回，差异超出容差时抛出 `AssertionError`。`torch.equal` 返回布尔值，须检查返回值。
+`torch.testing.assert_close`通过时正常返回，差异超出容差时抛出`AssertionError`。`torch.equal`返回布尔值，须检查返回值。
 
 * `torch.testing.assert_close`：如果张量在指定的容差范围内近似相等，则通过（不抛出异常）；否则不通过（抛出AssertionError）。
 
-* `torch.equal`：当两个张量形状相同且对应元素的值相等时返回 `True`。此函数不区分 dtype，需要验证 dtype 时应另行检查。
+* `torch.equal`：当两个张量形状相同且对应元素的值相等时返回`True`。此函数不区分dtype，需要验证dtype时应另行检查。
 
-`torch.testing.assert_close` 的内部逻辑：
+`torch.testing.assert_close`的内部逻辑：
 
 ```text
 |cal - ref| <= atol + rtol * |ref|
 ```
 
-即：绝对误差 `|cal - ref|` 需要满足由相对误差容限和绝对误差容限相加共同构成的动态误差边界。
+即：绝对误差`|cal - ref|`需要满足由相对误差容限和绝对误差容限相加共同构成的动态误差边界。
 
 ### 按数据类型推荐容限
 
@@ -130,7 +130,7 @@ test_vector_add(16, torch.float16)
 
 ### NaN / Inf处理
 
-`equal_nan=True` 将NaN视为相等。若需要严格检测NaN差异，设为 `False`。
+`equal_nan=True`将NaN视为相等。若需要严格检测NaN差异，设为`False`。
 
 ### 整数类型
 

@@ -349,6 +349,246 @@ def test_python_argument_and_hook_errors():
     assert torch.equal(y.cpu(), torch.full((16, ), -1.0))
 
 
+def test_warm_launch_uses_current_hooks_and_metadata(monkeypatch):
+    from triton import knobs
+
+    enter, leave = knobs.HookChain(), knobs.HookChain(reversed=True)
+    monkeypatch.setattr(knobs.runtime, "launch_enter_hook", enter)
+    monkeypatch.setattr(knobs.runtime, "launch_exit_hook", leave)
+    x = torch.arange(16, dtype=torch.float32, device="npu")
+    y = torch.empty_like(x)
+
+    def launch():
+        return _copy_add[(1, )](x, y, 16, 2, BLOCK=16, block_batching_factor=1)
+
+    kernel = launch()
+    for _ in range(3):
+        assert launch() is kernel
+    submit = kernel.run.launch
+    observed = []
+
+    def record(*args):
+        observed.append(args[6:9])
+        return submit(*args)
+
+    monkeypatch.setattr(kernel.run, "launch", record)
+    launch()
+    metadata, called_enter, called_leave = observed[-1]
+    assert metadata.get()["function"] == kernel.function
+    assert called_enter is enter and called_leave is leave
+
+    events = []
+
+    def on_exit(metadata):
+        events.append(("exit", metadata.get()["function"]))
+
+    leave.add(on_exit)
+    launch()
+    assert events == [("exit", kernel.function)]
+    leave.remove(on_exit)
+
+    def on_enter(metadata):
+        events.append(("enter", metadata.get()["function"]))
+        leave.add(on_exit)
+
+    enter.add(on_enter)
+    launch()
+    assert events[-2:] == [("enter", kernel.function), ("exit", kernel.function)]
+    enter.remove(on_enter)
+    leave.remove(on_exit)
+    monkeypatch.setattr(kernel, "launch_metadata", lambda *args: {"observed": True})
+    launch()
+    assert observed[-1] == ({"observed": True}, enter, leave)
+    assert torch.equal(y.cpu(), x.cpu() + 2)
+
+
+def test_warm_submit_checks_the_current_launcher(monkeypatch):
+    from triton import knobs
+    from triton.backends.ascend import utils
+
+    enter, leave = knobs.HookChain(), knobs.HookChain(reversed=True)
+    monkeypatch.setattr(knobs.runtime, "launch_enter_hook", enter)
+    monkeypatch.setattr(knobs.runtime, "launch_exit_hook", leave)
+    x = torch.arange(16, dtype=torch.float32, device="npu")
+    y = torch.empty_like(x)
+
+    def launch():
+        return _copy_add[(1, )](x, y, 16, 2, BLOCK=16, block_batching_factor=1)
+
+    kernel = launch()
+    for _ in range(3):
+        assert launch() is kernel
+    launcher = kernel.run
+    submit = launcher.launch
+    observed = []
+
+    def custom(*args):
+        observed.append(args[6:9])
+        submit(*args)
+        return 1
+
+    monkeypatch.setattr(launcher, "launch", custom)
+    monkeypatch.setattr(utils, "TRITON_PROFILER_REGISTERED", False, raising=False)
+    monkeypatch.setattr(utils, "_WARNED_DEPRECATED_ASCEND_ENV_VARS", set())
+    monkeypatch.setenv("TRITON_REGISTER_TENSOR_MSPROF", "0")
+    with pytest.warns(FutureWarning, match="TRITON_REGISTER_TENSOR_MSPROF"):
+        launch()
+    metadata, called_enter, called_leave = observed[-1]
+    assert metadata.get()["function"] == kernel.function
+    assert called_enter is enter and called_leave is leave
+    assert utils.TRITON_PROFILER_REGISTERED is True
+
+    # A replacement launcher receives the same live metadata and hooks.
+    monkeypatch.setattr(kernel, "_run", custom)
+    launch()
+    metadata, called_enter, called_leave = observed[-1]
+    assert metadata.get()["function"] == kernel.function
+    assert called_enter is enter and called_leave is leave
+    assert torch.equal(y.cpu(), x.cpu() + 2)
+
+
+def test_warm_binding_reuses_current_tensors_grid_and_cache(monkeypatch):
+    import importlib
+    import weakref
+
+    jit = importlib.import_module("triton.runtime.jit")
+    calls = []
+    extent = [1]
+
+    def grid(meta):
+        calls.append(meta["y"].data_ptr())
+        return (min(extent[0], meta["n"] // meta["BLOCK"]), )
+
+    def launch(x, y, n=32, value=2, block=16):
+        return _copy_add[grid](x, y=y, n=n, value=value, BLOCK=block, block_batching_factor=1)
+
+    x = torch.arange(32, dtype=torch.float32, device="npu")
+    y = torch.empty_like(x)
+    first = launch(x, y)
+    for _ in range(3):
+        launch(x, y)
+    lookups = []
+    original = jit.compute_cache_key
+
+    def tracked(*args):
+        lookups.append(True)
+        return original(*args)
+
+    monkeypatch.setattr(jit, "compute_cache_key", tracked)
+
+    new_x = x + 11
+    new_y = torch.full_like(x, -7)
+    assert launch(new_x, new_y) is first
+    assert not lookups
+    assert calls[-1] == new_y.data_ptr()
+    assert torch.equal(new_y[:16].cpu(), (new_x[:16] + 2).cpu())
+    assert torch.all(new_y[16:].cpu() == -7)
+    extent[0] = 2
+    assert launch(new_x, new_y) is first
+    assert not lookups and torch.equal(new_y.cpu(), (new_x + 2).cpu())
+    previous = weakref.ref(new_x)
+    del new_x
+    gc.collect()
+    assert previous() is None
+
+    launch(x, new_y, n=32, value=3)
+    assert torch.equal(new_y.cpu(), (x + 3).cpu())
+    lookups.clear()
+    extent[0] = 4
+    assert launch(x, new_y, n=32, value=3, block=8) is not first
+    assert lookups
+
+    # Eviction must cause another ordinary lookup, even for identical inputs.
+    kernels = _copy_add.device_caches[torch.npu.current_device()][0]
+    original_kernels = dict(kernels)
+    try:
+        kernels.clear()
+        lookups.clear()
+        launch(x, new_y, n=32, value=3, block=8)
+        assert lookups and torch.equal(new_y.cpu(), (x + 3).cpu())
+    finally:
+        kernels.update(original_kernels)
+
+
+def test_warm_launch_uses_the_live_alignment_policy(monkeypatch):
+    x = torch.arange(33, dtype=torch.float32, device="npu")
+    out = torch.empty_like(x)
+    device = torch.npu.current_device()
+    _copy_add[(1, )](x, out, 32, 2, BLOCK=32, block_batching_factor=1)
+    backend = _copy_add.device_caches[device][3]
+    original = backend.use_alignment_specialization
+    calls = []
+
+    def live_policy(options):
+        # The ordinary binder both normalizes legacy options and queries alignment.
+        original(options)
+        calls.append(True)
+        return len(calls) % 2 == 1
+
+    monkeypatch.setattr(backend, "use_alignment_specialization", live_policy)
+    for i in range(4):
+        view = x[i % 2:][:32]
+        _copy_add[(1, )](view, out, 32, 2, BLOCK=32, block_batching_factor=1)
+        assert len(calls) == i + 1
+        torch.testing.assert_close(out[:32].cpu(), view.cpu() + 2, rtol=0, atol=0)
+
+
+def test_hooks_and_backend_policy_installed_before_first_launch(monkeypatch):
+    from triton.backends.ascend.compiler import AscendBackend
+    from triton.compiler import CompiledKernel
+
+    @triton.jit
+    def copy(X, Y, BLOCK: tl.constexpr):
+        i = tl.arange(0, BLOCK)
+        tl.store(Y + i, tl.load(X + i))
+
+    original_policy = AscendBackend.use_alignment_specialization
+    original_metadata = CompiledKernel.launch_metadata
+    policy_calls, metadata_calls = [], []
+
+    def policy(options):
+        original_policy(options)
+        policy_calls.append(True)
+        return len(policy_calls) % 2 == 1
+
+    def metadata(kernel, grid, stream, *args):
+        metadata_calls.append(tuple(grid))
+        return original_metadata(kernel, grid, stream, *args)
+
+    monkeypatch.setattr(AscendBackend, "use_alignment_specialization", staticmethod(policy))
+    monkeypatch.setattr(CompiledKernel, "launch_metadata", metadata)
+    x = torch.arange(33, dtype=torch.float32, device="npu")
+    out = torch.empty_like(x)
+    for i in range(8):
+        view = x[:32] if i < 5 else x[1:]
+        copy[(1, )](view, out, 32, block_batching_factor=1)
+        assert len(policy_calls) == len(metadata_calls) == i + 1
+        torch.testing.assert_close(out[:32].cpu(), view.cpu(), rtol=0, atol=0)
+
+
+def test_warm_launch_honors_a_custom_binder_from_the_first_call(monkeypatch):
+    @triton.jit
+    def copy(X, Y, BLOCK: tl.constexpr):
+        i = tl.arange(0, BLOCK)
+        tl.store(Y + i, tl.load(X + i))
+
+    device = torch.npu.current_device()
+    kernels, keys, target, backend, binder = copy.device_caches[device]
+    calls = []
+
+    def track(*args, **kwargs):
+        calls.append(True)
+        return binder(*args, **kwargs)
+
+    monkeypatch.setitem(copy.device_caches, device, (kernels, keys, target, backend, track))
+    x = torch.arange(16, device="npu", dtype=torch.float32)
+    y = torch.empty_like(x)
+    for i in range(6):
+        copy[(1, )](x, y, 16, block_batching_factor=1)
+        assert len(calls) == i + 1
+    torch.testing.assert_close(y.cpu(), x.cpu(), rtol=0, atol=0)
+
+
 def test_multiple_signatures_share_runtime():
     x = torch.arange(16, dtype=torch.float32, device="npu")
     y = torch.empty_like(x)

@@ -362,6 +362,8 @@ def test_warm_launch_uses_current_hooks_and_metadata(monkeypatch):
         return _copy_add[(1, )](x, y, 16, 2, BLOCK=16, block_batching_factor=1)
 
     kernel = launch()
+    for _ in range(3):
+        assert launch() is kernel
     submit = kernel.run.launch
     observed = []
 
@@ -371,7 +373,9 @@ def test_warm_launch_uses_current_hooks_and_metadata(monkeypatch):
 
     monkeypatch.setattr(kernel.run, "launch", record)
     launch()
-    assert observed[-1] == (None, None, None)
+    metadata, called_enter, called_leave = observed[-1]
+    assert metadata.get()["function"] == kernel.function
+    assert called_enter is enter and called_leave is leave
 
     events = []
 
@@ -412,6 +416,8 @@ def test_warm_submit_checks_the_current_launcher(monkeypatch):
         return _copy_add[(1, )](x, y, 16, 2, BLOCK=16, block_batching_factor=1)
 
     kernel = launch()
+    for _ in range(3):
+        assert launch() is kernel
     launcher = kernel.run
     submit = launcher.launch
     observed = []
@@ -427,10 +433,12 @@ def test_warm_submit_checks_the_current_launcher(monkeypatch):
     monkeypatch.setenv("TRITON_REGISTER_TENSOR_MSPROF", "0")
     with pytest.warns(FutureWarning, match="TRITON_REGISTER_TENSOR_MSPROF"):
         launch()
-    assert observed[-1] == (None, None, None)
+    metadata, called_enter, called_leave = observed[-1]
+    assert metadata.get()["function"] == kernel.function
+    assert called_enter is enter and called_leave is leave
     assert utils.TRITON_PROFILER_REGISTERED is True
 
-    # Replacing the launcher must restore the original metadata protocol.
+    # A replacement launcher receives the same live metadata and hooks.
     monkeypatch.setattr(kernel, "_run", custom)
     launch()
     metadata, called_enter, called_leave = observed[-1]
@@ -502,16 +510,36 @@ def test_warm_binding_reuses_current_tensors_grid_and_cache(monkeypatch):
         kernels.update(original_kernels)
 
 
+def test_warm_binding_preserves_backend_continuations():
+    from types import SimpleNamespace
+    from triton.backends.ascend.jit_binding import WarmBindingCache
+
+    # These calls belong to an existing backend decision or to kernel warmup.
+    # The ordinary binding cache must forward even explicit None values intact.
+    def tail(*args, **kwargs):
+        return args, kwargs
+
+    owner, bound, prepared = object(), {"x": 3}, object()
+    cache = WarmBindingCache((), SimpleNamespace(use_alignment_specialization=None))
+    run = cache.bind(object(), tail)
+    args = ((3, ), {}, (1, ), False, 0, 11)
+    continuation = dict(owner=owner, bound=bound, prepared=prepared, initialize=None)
+    assert run(*args, **continuation) == (args, continuation)
+    warmup = (*args[:3], True, *args[4:])
+    assert run(*warmup) == (warmup, {})
+
+
 def test_warm_binding_rechecks_alignment_and_option_values(monkeypatch):
     import inspect
     from triton.backends.ascend.compiler import AscendBackend
+    from triton.backends.ascend.jit_binding import WarmBindingCache
     from triton.runtime.jit import KernelParam, create_function_from_signature
 
     backend = AscendBackend(driver.NPUDriver().get_current_target())
     sig = inspect.signature(lambda x, value=2: None)
     params = [KernelParam(i, param, False, False) for i, param in enumerate(sig.parameters.values())]
     bind = create_function_from_signature(sig, params, backend)
-    cache = backend.get_warm_binding_cache(params)
+    cache = WarmBindingCache(params, backend)
     aligned = torch.empty(32, dtype=torch.float32, device="npu")
     opts = {"compile_mode": "simt_only"}
     bound, spec, normalized = bind(aligned, **opts)
@@ -531,11 +559,12 @@ def test_warm_binding_rechecks_alignment_and_option_values(monkeypatch):
 def test_warm_binding_does_not_rescan_unsupported_arguments():
     import inspect
     from triton.backends.ascend.compiler import AscendBackend
+    from triton.backends.ascend.jit_binding import WarmBindingCache
     from triton.runtime.jit import KernelParam, create_function_from_signature
 
     backend = AscendBackend(driver.NPUDriver().get_current_target())
     param = KernelParam(0, inspect.signature(lambda x: None).parameters["x"], False, False)
-    cache = backend.get_warm_binding_cache([param])
+    cache = WarmBindingCache([param], backend)
     value = object()
 
     class CountReads(dict):

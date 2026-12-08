@@ -1940,11 +1940,9 @@ class AscendBackend(BaseBackend):
 
     @staticmethod
     def get_jit_reuse_handler():
-        # Reuse the existing backend continuation; batching owns its launch
-        # hints and leaves the common JIT and reuse implementation unchanged.
-        from .block_batching import get_launch_handler
+        from .jit_binding import launch_handler
 
-        return get_launch_handler()
+        return launch_handler
 
     @staticmethod
     def get_exact_request_scope():
@@ -1964,13 +1962,6 @@ class AscendBackend(BaseBackend):
         return normalized.get("compile_mode", NPUOptions.compile_mode) == "simt_only"
 
     _warm_binding_policy = use_alignment_specialization
-
-    def get_warm_binding_cache(self, params):
-        from . import utils
-        if (type(self) is AscendBackend and self.use_alignment_specialization is self._warm_binding_policy
-                and not knobs.ascend.compile_only and utils.backend_policy in (None, "torch_npu")):
-            from .jit_binding import WarmBindingCache
-            return WarmBindingCache(params, self)
 
     def __init__(self, target: GPUTarget) -> None:
         super().__init__(target)

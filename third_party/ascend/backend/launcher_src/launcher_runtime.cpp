@@ -25,7 +25,6 @@
 #include "launcher_profiler.h"
 #include <Python.h>
 #include <cstdio>
-#include <cstdlib>
 #include <map>
 #include <mutex>
 #include <tuple>
@@ -662,57 +661,6 @@ PyMethodDef launchMethod = {
     "launch", reinterpret_cast<PyCFunction>(launch), METH_FASTCALL,
     "Launch a kernel with an immutable Ascend launch plan."};
 
-PyObject *launchWithoutHooks(PyObject *state, PyObject *const *args,
-                             Py_ssize_t count) {
-  PyObject *launcher = PyTuple_GET_ITEM(state, 0);
-  PyObject *utils = PyTuple_GET_ITEM(state, 1);
-  if (std::getenv("TRITON_REGISTER_TENSOR_MSPROF")) {
-    auto *warn = PyObject_CallMethod(utils, "_warn_deprecated_ascend_env_var",
-                                     "s", "TRITON_REGISTER_TENSOR_MSPROF");
-    if (!warn)
-      return nullptr;
-    Py_DECREF(warn);
-  }
-  static auto *key = PyUnicode_InternFromString("launch");
-  if (!key)
-    return nullptr;
-  auto *submit = PyObject_GetAttr(launcher, key);
-  if (!submit)
-    return nullptr;
-  auto *result = PyObject_Vectorcall(submit, args, count, nullptr);
-  Py_DECREF(submit);
-  if (!result)
-    return nullptr;
-  PyObject *registered = Py_False;
-  if (result != Py_None) {
-    static auto *one = PyLong_FromLong(1);
-    registered = one ? PyObject_RichCompare(result, one, Py_EQ) : nullptr;
-  } else {
-    Py_INCREF(registered);
-  }
-  Py_DECREF(result);
-  if (!registered)
-    return nullptr;
-  int status =
-      PyObject_SetAttrString(utils, "TRITON_PROFILER_REGISTERED", registered);
-  Py_DECREF(registered);
-  if (status < 0)
-    return nullptr;
-  Py_RETURN_NONE;
-}
-
-PyObject *bindPlainLauncher(PyObject *, PyObject *args) {
-  if (PyTuple_GET_SIZE(args) != 2) {
-    PyErr_SetString(PyExc_TypeError,
-                    "expected a launcher and an Ascend utilities module");
-    return nullptr;
-  }
-  static PyMethodDef method = {
-      "launch_without_hooks", reinterpret_cast<PyCFunction>(launchWithoutHooks),
-      METH_FASTCALL, nullptr};
-  return PyCFunction_New(&method, args);
-}
-
 PyObject *wrapPlan(TritonNpuLaunchPlan *plan) {
   PyObject *capsule = PyCapsule_New(plan, capsuleName, destroyCapsule);
   if (!capsule) {
@@ -833,9 +781,6 @@ PyObject *capabilities(PyObject *, PyObject *) {
 }
 PyMethodDef methods[] = {{"create_launcher_v2", createLauncherV2, METH_VARARGS,
                           "Create a v3 grid/V2 launch plan."},
-                         {"bind_plain_launcher", bindPlainLauncher,
-                          METH_VARARGS,
-                          "Bind the ordinary Ascend host submission."},
                          {"capabilities", capabilities, METH_NOARGS,
                           "Return supported launch contracts."},
                          {"create_launcher", createLauncher, METH_VARARGS,

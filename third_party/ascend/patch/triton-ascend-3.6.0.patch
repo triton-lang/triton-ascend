@@ -692,7 +692,7 @@ index c572f81e3..4b4332368 100644
  
  
 diff --git a/python/triton/compiler/compiler.py b/python/triton/compiler/compiler.py
-index d4872a4..0f9967d 100644
+index d4872a4..c75fff2 100644
 --- a/python/triton/compiler/compiler.py
 +++ b/python/triton/compiler/compiler.py
 @@ -1,4 +1,5 @@
@@ -1041,7 +1041,7 @@ index d4872a4..0f9967d 100644
          if self.module is not None:
              return
  
-@@ -459,20 +562,21 @@ class CompiledKernel:
+@@ -459,20 +562,19 @@ class CompiledKernel:
              max_tmem_size = 512  # tmem size in number of columns
              if self.metadata.tmem_size > max_tmem_size:
                  raise_(OutOfResources(self.metadata.tmem_size, max_tmem_size, "tensor memory"))
@@ -1058,8 +1058,6 @@ index d4872a4..0f9967d 100644
 -        if knobs.runtime.kernel_load_end_hook is not None:
 -            knobs.runtime.kernel_load_end_hook(self.module, self.function, self.name, self.metadata_group, self.hash)
 +        self._call_load_hook(knobs.runtime.kernel_load_end_hook)
-+        if getattr(self._run, "supports_empty_launch_hooks", False) is True:
-+            self._optional_launch_metadata = CompiledKernel._default_launch_metadata
 +        self._initialization_complete = True
  
      @property
@@ -1069,16 +1067,6 @@ index d4872a4..0f9967d 100644
              self._init_handles()
          return self._run
  
-@@ -487,6 +591,9 @@ class CompiledKernel:
-         ret.add(self.src.fn.launch_metadata, (grid, self.metadata, arg_dict))
-         return ret
-
-+    # An overridden metadata provider can observe a launch even with no hooks.
-+    _default_launch_metadata = launch_metadata
-+
-     def __getitem__(self, grid):
-         self._init_handles()
-
 diff --git a/python/triton/compiler/errors.py b/python/triton/compiler/errors.py
 index 39e6c4dfb..c72ca65c2 100644
 --- a/python/triton/compiler/errors.py
@@ -1844,7 +1832,7 @@ index cd871cb2e..82eb6960d 100644
                  if triton.knobs.compilation.front_end_debugging:
                      raise
 diff --git a/python/triton/runtime/jit.py b/python/triton/runtime/jit.py
-index 0f50681..458d9d0 100644
+index 0f50681..133ec12 100644
 --- a/python/triton/runtime/jit.py
 +++ b/python/triton/runtime/jit.py
 @@ -9,7 +9,7 @@ import re
@@ -1912,14 +1900,11 @@ index 0f50681..458d9d0 100644
      specialization = [{','.join(specialization)}]
      return params, specialization, options
  """
-@@ -666,7 +682,20 @@ class JITFunction(JITCallable, KernelInterface[T]):
+@@ -666,7 +682,17 @@ class JITFunction(JITCallable, KernelInterface[T]):
          self.compile = compile
          self.ASTSource = ASTSource
          binder = create_function_from_signature(self.signature, self.params, backend)
 -        return {}, {}, target, backend, binder
-+        make_binding_cache = getattr(backend, "get_warm_binding_cache", None)
-+        if make_binding_cache is not None:
-+            binder.warm_binding = make_binding_cache(self.params)
 +        kernel_cache, key_cache = {}, {}
 +        get_handler = getattr(backend, "get_jit_reuse_handler", None)
 +        handler = get_handler() if get_handler is not None else None
@@ -1934,17 +1919,7 @@ index 0f50681..458d9d0 100644
  
      def _pack_args(self, backend, kwargs, bound_args, specialization, options):
          # options
-@@ -697,27 +726,52 @@ class JITFunction(JITCallable, KernelInterface[T]):
-         kwargs["instrumentation_mode"] = knobs.compilation.instrumentation_mode
-
-         # parse options
--        device = driver.active.get_current_device()
--        stream = driver.active.get_current_stream(device)
-+        active_driver = driver.active
-+        device = active_driver.get_current_device()
-+        stream = active_driver.get_current_stream(device)
-
-         # Execute pre run hooks with args and kwargs
+@@ -704,20 +730,35 @@ class JITFunction(JITCallable, KernelInterface[T]):
          for hook in self.pre_run_hooks:
              hook(*args, **kwargs)
  
@@ -1961,28 +1936,19 @@ index 0f50681..458d9d0 100644
          # specialization is list[tuple[str, Any]], where first element of tuple is
          # the type and the second parameter is the 'specialization' value.
 -        bound_args, specialization, options = binder(*args, **kwargs)
-+        key, kernel = memory_key, prepared
-+        binding_cache = None
 +        if bound is None:
-+            if key is None and kernel is None and not warmup:
-+                binding_cache = getattr(binder, "warm_binding", None)
-+            lookup = binding_cache.lookup if binding_cache is not None else None
-+            cached = lookup(args, kwargs, kernel_cache) if lookup is not None else None
-+            if cached is None:
-+                bound_args, specialization, options = binder(*args, **kwargs)
-+            else:
-+                bound_args, kernel = cached
++            bound_args, specialization, options = binder(*args, **kwargs)
 +        else:
 +            bound_args, options = bound, raw_options
  
 -        key = compute_cache_key(kernel_key_cache, specialization, options)
 -        kernel = kernel_cache.get(key, None)
++        key = memory_key
++        kernel = prepared
 +        if kernel is None:
 +            if key is None:
 +                key = compute_cache_key(kernel_key_cache, specialization, options)
 +            kernel = kernel_cache.get(key, None)
-+            if kernel is not None and binding_cache is not None:
-+                binding_cache.remember(args, kwargs, bound_args, specialization, options, key)
  
          # Kernel is not cached; we have to compile.
          if kernel is None:
@@ -1995,7 +1961,7 @@ index 0f50681..458d9d0 100644
              if kernel is None:
                  return None
  
-@@ -731,7 +785,9 @@ class JITFunction(JITCallable, KernelInterface[T]):
+@@ -731,7 +772,9 @@ class JITFunction(JITCallable, KernelInterface[T]):
          if not warmup:
              # canonicalize grid
              assert grid is not None
@@ -2006,7 +1972,7 @@ index 0f50681..458d9d0 100644
                  grid = grid(bound_args)
              grid_size = len(grid)
              grid_0 = grid[0]
-@@ -739,10 +795,31 @@ class JITFunction(JITCallable, KernelInterface[T]):
+@@ -739,6 +782,14 @@ class JITFunction(JITCallable, KernelInterface[T]):
              grid_2 = grid[2] if grid_size > 2 else 1
              if hasattr(kernel, "result"):
                  kernel = kernel.result()
@@ -2019,28 +1985,8 @@ index 0f50681..458d9d0 100644
 +            if frame is not None:
 +                frame.before_launch()
              # launch kernel
--            launch_metadata = kernel.launch_metadata(grid, stream, *bound_args.values())
--            kernel.run(grid_0, grid_1, grid_2, stream, kernel.function, kernel.packed_metadata, launch_metadata,
--                       knobs.runtime.launch_enter_hook, knobs.runtime.launch_exit_hook, *bound_args.values())
-+            arguments = bound_args.values()
-+            metadata = kernel.launch_metadata
-+            enter, exit = knobs.runtime.launch_enter_hook, knobs.runtime.launch_exit_hook
-+            submit = None
-+            if (getattr(metadata, "__func__", None) is getattr(kernel, "_optional_launch_metadata", False)
-+                    and type(enter) is knobs.HookChain and type(exit) is knobs.HookChain and not enter.calls
-+                    and not exit.calls):
-+                submit = getattr(kernel.run, "submit_without_hooks", None)
-+            if submit is not None:
-+                launch_metadata = enter = exit = None
-+            else:
-+                launch_metadata = metadata(grid, stream, *arguments)
-+                enter, exit = knobs.runtime.launch_enter_hook, knobs.runtime.launch_exit_hook
-+                submit = kernel.run
-+            submit(grid_0, grid_1, grid_2, stream, kernel.function, kernel.packed_metadata, launch_metadata,
-+                       enter, exit, *arguments)
-         return kernel
-
-     def repr(self, _):
+             launch_metadata = kernel.launch_metadata(grid, stream, *bound_args.values())
+             kernel.run(grid_0, grid_1, grid_2, stream, kernel.function, kernel.packed_metadata, launch_metadata,
 diff --git a/python/triton/tools/compile.py b/python/triton/tools/compile.py
 index 73085d3d3160..ee5eb6410dcd 100644
 --- a/python/triton/tools/compile.py

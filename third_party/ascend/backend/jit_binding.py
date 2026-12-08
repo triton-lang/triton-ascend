@@ -21,10 +21,12 @@
 
 from functools import lru_cache
 
+from triton import knobs
 from triton._C.libtriton import native_specialize_impl
 
 from . import utils
-from .compiler import NPUOptions
+from .block_batching import _BatchLaunchHandler
+from .compiler import AscendBackend, NPUOptions
 from .driver import NPUUtils
 
 _LITERALS = (bool, int, float, str, type(None))
@@ -47,6 +49,28 @@ class WarmBindingCache:
         self.lookup = None
         self.last_form = None
         self.unsupported = None
+
+    def bind(self, fn, jit_tail):
+        from triton.runtime import jit
+
+        # Block Cat and dynamic reuse supply their own bound arguments or prepared kernel.
+        def run(args, kwargs, grid, warmup, device, stream, **continuation):
+            if warmup or continuation:
+                return jit_tail(args, kwargs, grid, warmup, device, stream, **continuation)
+            kernels, keys, _, _, binder = fn.device_caches[device]
+            cached = self.lookup(args, kwargs, kernels) if self.lookup is not None else None
+            if cached is not None:
+                bound, kernel = cached
+                return jit_tail(args, kwargs, grid, False, device, stream, bound=bound, prepared=kernel)
+            bound, specialization, options = binder(*args, **kwargs)
+            key = jit.compute_cache_key(keys, specialization, options)
+            kernel = kernels.get(key)
+            if kernel is not None:
+                self.remember(args, kwargs, bound, specialization, options, key)
+            return jit_tail(args, kwargs, grid, False, device, stream, bound=bound, specialization=specialization,
+                            raw_options=options, memory_key=key, prepared=kernel)
+
+        return run
 
     def remember(self, args, kwargs, bound, specialization, options, key):
         # A replacement alignment policy may depend on arbitrary external state.
@@ -101,3 +125,15 @@ class WarmBindingCache:
         self.lookup = _binding_factory()(positional, names, keywords, template, self.names, key, native_specialize_impl,
                                          self.backend, self.policy, NPUOptions, NPUOptions.compile_mode, warned, utils)
         self.unsupported = None
+
+
+class _AscendLaunchHandler(_BatchLaunchHandler):
+
+    def bind(self, fn, backend, jit_tail, cache):
+        if (type(backend) is AscendBackend and backend.use_alignment_specialization is backend._warm_binding_policy
+                and not knobs.ascend.compile_only and utils.backend_policy in (None, "torch_npu")):
+            jit_tail = WarmBindingCache(fn.params, backend).bind(fn, jit_tail)
+        return super().bind(fn, backend, jit_tail, cache)
+
+
+launch_handler = _AscendLaunchHandler()

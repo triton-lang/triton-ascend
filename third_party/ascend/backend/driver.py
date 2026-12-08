@@ -243,19 +243,8 @@ class NPULauncher(object):
             native = runtime.create_launcher(self.launch_spec.as_dict(), self._argument_types)
         self.profile_scratch_size = int(getattr(metadata, "profile_scratch_size", 0) or 0)
         self.profile_scratch_align = int(getattr(metadata, "profile_scratch_align", 128) or 128)
-        self.supports_empty_launch_hooks = (type(self) is NPULauncher and not self.compile_only
-                                            and not self.profile_scratch_size and self._proton_collection is None)
         self.launch = wrap_handle_tensordesc(native, self.signature, bool(self.profile_scratch_size))
-        bind = getattr(runtime, "bind_plain_launcher", None)
-        self._plain_launch = bind(self, _ascend_utils) if self.supports_empty_launch_hooks and bind else None
         self._so_launcher_path = None
-
-    @property
-    def submit_without_hooks(self):
-        if (self._plain_launch is not None and type(self).__call__ is NPULauncher._default_call
-                and not self.compile_only and not self.profile_scratch_size and self._proton_collection is None):
-            return self._plain_launch
-        return None
 
     def _make_launcher_stub_path(self):
         return export_launcher(self.launch_spec, self._argument_types, self._runtime_path, self.metadata.debug)
@@ -300,8 +289,6 @@ class NPULauncher(object):
         else:
             profiler_registered = self.launch(*args, **kwargs)
         _ascend_utils.TRITON_PROFILER_REGISTERED = (profiler_registered == 1)
-
-    _default_call = __call__
 
 
 class NPUDriver(DriverBase):

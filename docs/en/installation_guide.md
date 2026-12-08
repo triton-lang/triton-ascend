@@ -16,7 +16,7 @@ This guide provides the following three installation methods. Complete [Environm
 
 ## Environment Preparation
 
-**Hardware Requirements**
+### Hardware Requirements
 
 - Huawei Ascend products: Atlas A2 products/Atlas A3 products/Ascend 950PR&950DT products.
 
@@ -24,12 +24,12 @@ This guide provides the following three installation methods. Complete [Environm
 
 - Operating system: A Linux system is required. For details, refer to the <a href="https://www.hiascend.com/hardware/compatibility" style="text-decoration: none; color: #0066cc;">Compatibility Query Assistant</a>.
 
-**Software Dependencies**
+### Software Dependencies
 
 Determine the CANN, Python, and TorchNPU software versions and install them. For the driver and firmware installation, refer to [CANN Quick Installation](https://www.hiascend.com/cann/download) on the official Huawei Ascend community website.
 
 - CANN version: 9.2.0
-- Python version: 3.11
+- Python version: 3.11 (recommended; supported range: 3.10-3.13)
 - TorchNPU version: 2.10.0.post7
 
 Note: For more compatibility relationships, refer to the [Release Notes](./release_note.md#version-compatibility-matrix).
@@ -166,7 +166,7 @@ Refer to the **'Installation' -> 'Method 3: Source Code Compilation'** section i
 
 For more images, please refer to [OVERVIEW.md](https://github.com/triton-lang/triton-ascend/blob/main/docker/OVERVIEW.md).
 
-**Using the Image**
+### Using the Image
 
 ```bash
 # Using 3.6.0-cann9.2.0-torch_npu2.10.0.post7-910b-ubuntu24.04-py3.11 as an example
@@ -263,9 +263,9 @@ python -m pytest -sv -n 8 third_party/ascend/unittest/pytest_ut
 
 ## Installation FAQ
 
-**Question 1: An error "ERROR: No matching distribution found for torch==2.7.1+cpu" is reported when installing TorchNPU**
+### Question 1: An error "ERROR: No matching distribution found for torch==2.7.1+cpu" is reported when installing TorchNPU
 
-**Solution**
+**Solution:**
 
 You can try installing Torch manually first and then installing TorchNPU:
 
@@ -273,9 +273,9 @@ You can try installing Torch manually first and then installing TorchNPU:
 pip install torch==2.7.1+cpu --index-url https://download.pytorch.org/whl/cpu
 ```
 
-**Question 2: When compiling and installing Triton Ascend, if GCC < 9.4.0, the error "ld.lld: error: unable to find library -lstdc++fs" may be reported**
+### Question 2: When compiling and installing Triton Ascend, if GCC < 9.4.0, the error "ld.lld: error: unable to find library -lstdc++fs" may be reported
 
-**Solution**
+**Solution:**
 
 This error is usually caused by the linker being unable to find the stdc++fs library. This library is used to support the file system features of versions before GCC 9. In this case, you need to manually uncomment the following code snippet in the CMake file.
 File path: triton-ascend/CMakeLists.txt
@@ -286,13 +286,13 @@ link_libraries(stdc++fs)
 endif()
 ```
 
-**Question 3: An error ModuleNotFoundError: No module named 'triton._C.libtriton.ascend'; 'triton._C.libtriton' is not a package is reported when running operators**
+### Question 3: An error ModuleNotFoundError: No module named 'triton._C.libtriton.ascend'; 'triton._C.libtriton' is not a package is reported when running operators
 
-**Root Cause Analysis**
+**Root Cause Analysis:**
 
 The Triton Ascend directory is overwritten by Triton, which damages the functionality of Triton Ascend.
 
-**Solution**
+**Solution:**
 
 Uninstall the corrupted Triton Ascend and reinstall it. Taking version 3.2.1 as an example, you can run the following commands to fix the issue:
 
@@ -301,7 +301,7 @@ pip uninstall triton-ascend triton
 pip install triton-ascend==3.2.1 --extra-index-url=https://mirrors.huaweicloud.com/ascend/repos/pypi
 ```
 
-**Question 4: Why does Triton Ascend 3.2.1 add a dependency on Triton?**
+### Question 4: Why does Triton Ascend 3.2.1 add a dependency on Triton?
 
 Answer: Triton Ascend is a secondary development based on Triton and shares the same name as the Triton installation directory. If users install Triton or third-party packages that depend on Triton after installing Triton Ascend, the Triton directory will be overwritten, which damages the functionality of Triton Ascend.
 Therefore, by adding a dependency on Triton, the following reminder will be shown when Triton is overwritten:
@@ -319,11 +319,11 @@ pip install triton-ascend==3.2.1 --extra-index-url=https://mirrors.huaweicloud.c
 
 ```
 
-**Question 5: Why are the Triton versions depended on by Triton Ascend 3.2.1 inconsistent?**
+### Question 5: Why are the Triton versions depended on by Triton Ascend 3.2.1 inconsistent?
 
 Answer: x86 and Arm use different versions of community Triton installation packages because the community has provided x86 installation packages since Triton 3.2, while Arm installation packages have been provided only since Triton 3.5.
 
-**Question 6: How to confirm the chip type**
+### Question 6: How to confirm the chip type
 
 You can use the npu-smi command to view the NPU model on the system. For example, in the output of the npu-smi info command, "910B4" corresponds to chip type Atlas A2 products:
 

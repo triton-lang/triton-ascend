@@ -62,8 +62,7 @@ def triton_kernel_1d(
 
 def triton_func_1d(x, dim, reverse, num_warps=4):
     res = torch.empty_like(x)
-    triton_kernel_1d[1, 1, 1](res, x, dim, reverse, x.shape[0], x.shape[0],
-                              num_warps=num_warps)
+    triton_kernel_1d[1, 1, 1](res, x, dim, reverse, x.shape[0], x.shape[0], num_warps=num_warps)
     return res
 
 
@@ -91,8 +90,7 @@ def triton_kernel_2d(
 
 def triton_func_2d(x, dim, reverse, num_warps=4):
     res = torch.empty_like(x)
-    triton_kernel_2d[1, 1, 1](res, x, dim, reverse, x.shape[0], x.shape[1], x.shape[0], x.shape[1],
-                              num_warps=num_warps)
+    triton_kernel_2d[1, 1, 1](res, x, dim, reverse, x.shape[0], x.shape[1], x.shape[0], x.shape[1], num_warps=num_warps)
     return res
 
 
@@ -110,8 +108,7 @@ def triton_kernel_3d(
     i0 = tl.arange(0, S0)
     i1 = tl.arange(0, S1)
     i2 = tl.arange(0, S2)
-    idx = (i0[:, None, None] * (S1 * S2) + i1[None, :, None] * S2 +
-           i2[None, None, :])
+    idx = (i0[:, None, None] * (S1 * S2) + i1[None, :, None] * S2 + i2[None, None, :])
     x = tl.load(in_ptr0 + idx)
     ret = tl.cumprod(x, axis=dim, reverse=reverse)
     tl.store(out_ptr0 + idx, ret)
@@ -121,8 +118,7 @@ def triton_func_3d(x, dim, reverse, num_warps=4):
     assert x.ndim == 3, "triton_func_3d expects a 3-D tensor"
     res = torch.empty_like(x)
     S0, S1, S2 = x.shape
-    triton_kernel_3d[1, 1, 1](res, x, dim, reverse, S0, S1, S2,
-                              num_warps=num_warps)
+    triton_kernel_3d[1, 1, 1](res, x, dim, reverse, S0, S1, S2, num_warps=num_warps)
     return res
 
 

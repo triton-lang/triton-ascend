@@ -547,10 +547,10 @@ static bool isSimtScan(triton::ScanOp op) {
   auto srcTy = dyn_cast<RankedTensorType>(op.getOperand(0).getType());
   if (!srcTy || !srcTy.hasRank())
     return false;
-  // 8-bit cumprod stays SIMD: the SIMT cumprod templates only register
-  // >= 2-byte dtypes; int8/uint8 keep the scalar path in Cumprod.cpp.
-  // (Integer multiply has no rounding, so non-overflowing scans are
-  // bit-identical in any association order.)
+  // < 16 bits means 8-bit. GPU lowers 8-bit integer cumprod with truncation
+  // back to 8 bits after every multiply, i.e. arithmetic is mod 256, so the
+  // association order cannot change the result; 8-bit cumprod therefore
+  // stays on the original SIMD path.
   if (isCumprod && srcTy.getElementTypeBitWidth() < 16)
     return false;
   int64_t axis = op.getAxis();

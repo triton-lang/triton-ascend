@@ -7,7 +7,7 @@
 本指南将通用开发原则和按硬件执行单元划分的算子开发路径分开组织：
 
 - 本页介绍所有Triton Ascend算子都需要关注的通用问题，包括分核、片上内存、访存、Tiling和Autotune；
-- [Vector算子开发](./vector_operator.md)介绍主要由Vector Core执行的逐元素、归约、Gather/Scatter等算子；
+- [Vector算子开发](./vector_operator.md)介绍主要由Vector核执行的逐元素、归约、Gather/Scatter等算子；
 - [Cube算子开发](./cube_operator.md)介绍以`tl.dot`、矩阵乘、批量矩阵乘为核心的算子；
 - [CV融合算子开发](./cv_fusion_operator.md)介绍同一个算子中同时存在Cube计算和Vector后处理、归约、Softmax或跨核协同的场景。
 
@@ -130,7 +130,7 @@ def add_kernel(x_ptr,
 【描述】对模型中shape为(2048,3)和(2048,1)Tensor的种种操作，都会因为自动补齐导致性能明显恶化，此时可考虑通过转置操作将对齐轴转到低维，直到store时再转置为原始状态，从而规避自动补齐，优化计算速度。
 同时由于转置操作本身也受自动补齐规则的影响，因此同样需要特殊技巧来规避补齐。这里列出一个“借轴转置”的tip，适用于**tensor.numel() % 256Byte == 0**的场景，具体操作如下：
 
-- 注：VV类算子表示该类算子在运算过程中只使用了Vector Core；CV类算子表示该类算子运算过程中既使用了Cube Core又使用了Vector Core；
+- 注：VV类算子只使用Vector核，CV类算子同时使用Cube核和Vector核；
 - 示例
 
 ```python

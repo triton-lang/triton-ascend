@@ -54,19 +54,12 @@ def add_kernel(x_ptr, y_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
 4. **用扩展语义管理UB内局部数据**：先通过`import triton.language.extra.cann.extension as extension`引入扩展模块，再使用`extension.insert_slice`合并多行数据，使用`extension.extract_slice`取出子块后再分散写回；
 5. **为尾块保留统一Mask**：复杂gather/scatter中同时存在index Mask、column Mask和expert/bin边界，建议分别命名并只在load/store处组合。
 
-下面以gather为例估算UB用量。调用方提供索引数`indices_length`、每行列数`num_columns`、分块宽度上限`max_block_x`和每个流水阶段可用的字节数`ub_budget`。
+下面以gather为例估算UB用量。调用方提供每行列数`num_columns`、分块宽度上限`max_block_x`和每个流水阶段可用的字节数`ub_budget`。
 数据元素大小`element_bytes`与索引大小`index_bytes`均以字节为单位，例如BF16数据和INT32索引分别占2和4字节。
 
 ```python
-# Query the NPU hardware properties as described in the multi-core task parallelism section.
-import torch_npu
 import triton
-import triton.runtime.driver as driver
-device = torch_npu.npu.current_device()
-properties = driver.active.utils.get_device_properties(device)
-num_core = properties["num_vectorcore"]
 
-block_size = triton.cdiv(indices_length, num_core)
 align_elems = 32 // element_bytes
 # Reserve space for one data row, one output row, and one index.
 max_tile_width = min(max_block_x, (ub_budget - index_bytes) // (2 * element_bytes))

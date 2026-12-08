@@ -350,6 +350,86 @@ def test_run():
             print("RUN PASS: histv2 chunks", op_name, "bin", bin_value, CHUNKS, "chunks")
 
 
+# --- boundary values and grid > 1 -------------------------------------------
+
+ROW_SIGNATURE = {"SRC": "*u8", "ACC": "*u16", "O": "*u16"}
+
+
+def _boundary_sources():
+    n = SRC_LANES
+    half = n // 2
+    return (
+        ("all_zero", torch.zeros(n, dtype=torch.uint8)),
+        ("all_127", torch.full((n, ), 127, dtype=torch.uint8)),
+        ("all_128", torch.full((n, ), 128, dtype=torch.uint8)),
+        ("all_255", torch.full((n, ), 255, dtype=torch.uint8)),
+        ("ramp", torch.arange(n, dtype=torch.int64).remainder(256).to(torch.uint8)),
+        ("half_split", torch.cat((torch.zeros(half, dtype=torch.uint8),
+                                  torch.full((half, ), 255, dtype=torch.uint8)))),
+    )
+
+
+@tla.jit
+def histv2_rows_kernel(SRC, ACC, O, N: tl.constexpr, BIN: tl.constexpr, KIND: tl.constexpr,
+                       DIST: tl.constexpr):
+    """One source row per block: covers window boundaries and grid > 1."""
+    row = tl.program_id(0)
+    src = tla.alloc((N, ), tl.uint8, space="ub")
+    acc = tla.alloc((128, ), tl.uint16, space="ub")
+    o = tla.alloc((128, ), tl.uint16, space="ub")
+    tla.load_gm_to_ub(tla.view(SRC, (N, ), offsets=(row * N, )), src)
+    tla.load_gm_to_ub(tla.view(ACC, (128, ), offsets=(row * 128, )), acc)
+    with tla.scope.simd():
+        s = tla.simd.vlds(src[0])
+        a = tla.simd.vlds(acc[0])
+        res = (tla.simd.dhistv2(a, s, bin=BIN) if KIND == "d" else tla.simd.chistv2(a, s, bin=BIN))
+        tla.simd.vsts(o[0], res, dist=DIST)
+    tla.store_ub_to_gm(o, tla.view(O, (128, ), offsets=(row * 128, )))
+
+
+def _launch_rows(kind, bin_value, sources, acc):
+    rows = len(sources)
+    src = torch.stack(sources).npu()
+    acc_dev = acc.unsqueeze(0).repeat(rows, 1).contiguous().npu()
+    out = torch.empty((rows, BINS), dtype=torch.uint16, device="npu")
+    histv2_rows_kernel[(rows, )](src, acc_dev, out, N=SRC_LANES, BIN=bin_value, KIND=kind, DIST=DIST)
+    torch.npu.synchronize()
+    return out, acc_dev
+
+
+def test_run_boundary():
+    """Histogram windows on 0/127/128/255 and mixed boundaries, one block per row."""
+    acc = _initial_acc()
+    cases = _boundary_sources()
+    sources = [src for _, src in cases]
+    masks = torch.ones(SRC_LANES, dtype=torch.bool)
+    for kind, op_name, _ in KINDS:
+        for bin_value in BIN_VALUES:
+            out, _ = _launch_rows(kind, bin_value, sources, acc)
+            expected = torch.stack([_reference(kind, bin_value, src, acc, masks) for src in sources])
+            torch.testing.assert_close(out.cpu().to(torch.int64), expected, rtol=0, atol=0)
+            print("RUN PASS: histv2 boundary", op_name, "bin", bin_value,
+                  ",".join(name for name, _ in cases))
+
+
+def test_run_multicore():
+    """grid > 1: each block histograms its own row and rows stay independent."""
+    rows = 8
+    acc = _initial_acc()
+    masks = torch.ones(SRC_LANES, dtype=torch.bool)
+    sources = [_source(seed=200 + i) for i in range(rows)]
+    for kind, op_name, _ in KINDS:
+        for bin_value in BIN_VALUES:
+            out, acc_dev = _launch_rows(kind, bin_value, sources, acc)
+            expected = torch.stack([_reference(kind, bin_value, src, acc, masks) for src in sources])
+            torch.testing.assert_close(out.cpu().to(torch.int64), expected, rtol=0, atol=0)
+            cpu_out = out.cpu()
+            assert not torch.equal(cpu_out[0], cpu_out[1]), "blocks share results"
+            torch.testing.assert_close(acc_dev.cpu().to(torch.int64),
+                                       acc.unsqueeze(0).repeat(rows, 1).to(torch.int64), rtol=0, atol=0)
+            print("RUN PASS: histv2 multicore", op_name, "bin", bin_value, rows, "blocks")
+
+
 def _expect_error(fn, needle):
     try:
         fn()
@@ -393,6 +473,8 @@ def main():
         test_compile()
     if do_run:
         test_run()
+        test_run_boundary()
+        test_run_multicore()
     print("ALL PASS: histv2", "ir" if do_ir else "", "compile/run" if do_run else "compile" if do_compile else "")
 
 

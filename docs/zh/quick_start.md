@@ -21,7 +21,7 @@
 确定CANN、Python和torch_npu软件版本并安装。其中，可以参考华为昇腾社区官网《[CANN快速安装](https://www.hiascend.com/cann/download)》完成驱动与固件安装。
 
 - CANN版本：9.2.0
-- Python版本：3.11
+- Python版本：3.11（推荐配套版本；支持范围 3.10-3.14，其中 3.14 需使用 nightly 包或源码安装）
 - torch_npu版本：2.10.0.post7
 
 注：更多配套关系请参考[版本说明表](./release_note.md#version-compatibility-matrix)。

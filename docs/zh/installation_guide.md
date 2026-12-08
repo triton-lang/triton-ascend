@@ -29,7 +29,7 @@
 确定CANN、Python和torch_npu软件版本并安装。如需具体安装步骤，请参考华为昇腾社区官网[《CANN快速安装》](https://www.hiascend.com/cann/download)完成驱动与固件安装。
 
 - CANN版本：9.2.0
-- Python版本：3.11
+- Python版本：3.11（推荐配套版本；支持范围3.10-3.13）
 - torch_npu版本：2.10.0.post7
 
 注：更多配套关系请参考[版本说明表](./release_note.md#version-compatibility-matrix)。
@@ -302,7 +302,7 @@ pip uninstall triton-ascend triton
 pip install triton-ascend==3.2.1 --extra-index-url=https://mirrors.huaweicloud.com/ascend/repos/pypi
 ```
 
-**问题四：Triton Ascend 3.2.1版本为何新增依赖Triton？**
+### 问题四：Triton Ascend 3.2.1版本为何新增依赖Triton？
 
 答复：Triton Ascend是基于Triton进行的二次开发，与Triton安装目录同名。若用户安装Triton Ascend之后，再次安装Triton或依赖Triton的三方件，会覆盖Triton目录，导致Triton Ascend功能受损。
 因此通过增加Triton依赖，当Triton被覆盖安装时会有如下提醒：
@@ -314,11 +314,11 @@ triton-ascend 3.2.1 requires triton==3.5.0, but you have triton 3.5.1 which is i
 
 若用户遇到该问题且想恢复Triton Ascend功能，可根据问题三的解决措施进行命令修复。
 
-**问题五：Triton Ascend 3.2.1版本依赖的Triton版本为何不一致？**
+### 问题五：Triton Ascend 3.2.1版本依赖的Triton版本为何不一致？
 
 答复：x86与ARM使用不同版本的社区Triton安装包，是因为社区从Triton 3.2版本开始提供x86安装包，而ARM安装包是从Triton 3.5版本开始提供的。
 
-**问题六：如何确认芯片类型？**
+### 问题六：如何确认芯片类型？
 
 可以使用npu-smi命令查看系统上的NPU型号。例如，在npu-smi info命令的输出中，“910B4”对应芯片类型Atlas A2系列产品：
 

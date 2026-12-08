@@ -22,7 +22,7 @@ Determine and install the CANN, Python, and TorchNPU software versions. For the 
 - Python version: 3.11 (recommended; supported range: 3.10-3.13)
 - TorchNPU version: 2.10.0.post7
 
-Note: For more compatibility relationships, please refer to the [Version Description Table](./release_note.md#version-compatibility-matrix).
+Note: For more compatibility relationships, please refer to the [Version Description Table](./release_note.md#version-compatibility-matrix). For the complete torch_npu installation guide, refer to the Huawei Ascend community [PyTorch Installation Guide](https://github.com/Ascend/pytorch/blob/master/docs/zh/installation_guide/quick_install.md).
 
 ## Quick Installation
 

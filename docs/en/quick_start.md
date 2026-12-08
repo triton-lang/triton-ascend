@@ -22,7 +22,16 @@ Determine and install the CANN, Python, and TorchNPU software versions. For the 
 - Python version: 3.11
 - TorchNPU version: 2.10.0.post7
 
-Note: For more compatibility relationships, please refer to the [Version Description Table](./release_note.md#version-compatibility-matrix).
+torch_npu must match the PyTorch and CANN versions. Complete the CANN installation and configuration first, then install the matching PyTorch and torch_npu:
+
+```bash
+# 1. Install the matching PyTorch CPU build.
+pip3 install torch==2.10.0+cpu --index-url https://download.pytorch.org/whl/cpu
+# 2. Install torch_npu (the version must match PyTorch and CANN).
+pip3 install torch-npu==2.10.0.post7 --extra-index-url https://ascend.devcloud.huaweicloud.com/pypi/simple/
+```
+
+Note: For more compatibility relationships, please refer to the [Version Description Table](./release_note.md#version-compatibility-matrix). For the complete torch_npu installation guide, refer to the Huawei Ascend community [PyTorch Installation Guide](https://github.com/Ascend/pytorch/blob/master/docs/zh/installation_guide/quick_install.md).
 
 ## Quick Installation
 
@@ -30,9 +39,9 @@ Note: For more compatibility relationships, please refer to the [Version Descrip
 pip install triton-ascend --extra-index-url=https://mirrors.huaweicloud.com/ascend/repos/pypi
 ```
 
-## Quick Start
+Note: This command only installs triton-ascend; it does not install torch_npu automatically. Before running the following examples, install PyTorch and torch_npu as described in the "Software Dependencies" section.
 
-**Run the vector addition example in tutorials to verify the results**
+## Run the vector addition example in tutorials to verify the results
 
 Vector addition example: [01-vector-add.py](../../third_party/ascend/tutorials/01-vector-add.py)
 By comparing the output of the Triton kernel with that of native PyTorch computation, it proves that the Huawei Ascend NPU device can correctly call the Triton kernel and ensure computational accuracy.

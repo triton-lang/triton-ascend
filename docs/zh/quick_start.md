@@ -8,7 +8,7 @@
 
 ## 环境准备
 
-**硬件要求**
+### 硬件要求
 
 支持的操作系统：Linux（aarch64/x86_64）
 
@@ -16,7 +16,7 @@
 
 最小硬件配置：单卡32GB内存（推荐）
 
-**软件依赖**
+### 软件依赖
 
 确定CANN、Python和torch_npu软件版本并安装。其中，可以参考华为昇腾社区官网《[CANN快速安装](https://www.hiascend.com/cann/download)》完成驱动与固件安装。
 
@@ -24,7 +24,16 @@
 - Python版本：3.11
 - torch_npu版本：2.10.0.post7
 
-注：更多配套关系请参考[版本说明表](./release_note.md#version-compatibility-matrix)。
+torch_npu 需与 PyTorch、CANN 版本配套。请先完成 CANN 安装与配置，再执行以下命令安装配套的 PyTorch 与 torch_npu：
+
+```bash
+# 1. 安装配套的 PyTorch CPU 版本
+pip3 install torch==2.10.0+cpu --index-url https://download.pytorch.org/whl/cpu
+# 2. 安装配套的 torch_npu（版本号需与 PyTorch、CANN 配套）
+pip3 install torch-npu==2.10.0.post7 --extra-index-url https://ascend.devcloud.huaweicloud.com/pypi/simple/
+```
+
+注：更多配套关系请参考[版本说明表](./release_note.md#version-compatibility-matrix)，torch_npu 的完整安装方法请参考华为昇腾社区官网[《PyTorch 安装指南》](https://github.com/Ascend/pytorch/blob/master/docs/zh/installation_guide/quick_install.md)。
 
 ## 快速安装
 
@@ -32,9 +41,11 @@
 pip install triton-ascend --extra-index-url=https://mirrors.huaweicloud.com/ascend/repos/pypi
 ```
 
+注意：该命令只安装 triton-ascend，不会自动安装 torch_npu。运行后续示例前，请先按“软件依赖”一节完成 PyTorch 与 torch_npu 的安装。
+
 ## 快速开始
 
-**运行tutorials中的向量加法示例验证结果**
+### 运行tutorials中的向量加法示例验证结果
 
 向量加法示例：[01-vector-add.py](https://github.com/triton-lang/triton-ascend/blob/main/third_party/ascend/tutorials/01-vector-add.py)。
 通过对比Triton算子与PyTorch原生计算的输出结果，证明华为昇腾NPU设备可正确调用Triton算子并保证计算精度。

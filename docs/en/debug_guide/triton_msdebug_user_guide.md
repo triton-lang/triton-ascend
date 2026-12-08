@@ -110,7 +110,7 @@ Common `memory read` options:
 | Option | Meaning |
 |---|---|
 | `-m` | Memory type, such as `GM`, `UB`, `L0A`, `L0B`, `L0C`, or `L1` |
-| `-f` | Display data type, such as `float16[]`, `float32[]`, or `int32_t[]` |
+| `-f` | Memory display format, such as `float16[]`, `float32[]` (also accepted as `float32`), or `int32_t[]` |
 | `-s` | Bytes printed per row |
 | `-c` | Number of rows to print |
 | `-E` / `--offset` | Number of elements to skip before printing |
@@ -146,7 +146,7 @@ def add_kernel(
     block_start = pid * BLOCK_SIZE
     offsets = block_start + tl.arange(0, BLOCK_SIZE)
 
-    x = tl.load(x_ptr + offsets, mask=offsets < n_elements, other=0.0)
+    x = tl.load(x_ptr + offsets, mask=offsets < n_elements, other=0.0)  # BREAK_X: Set a device breakpoint here.
     y = tl.load(y_ptr + offsets, mask=offsets < n_elements, other=0.0)
 
     output = x + y
@@ -253,10 +253,10 @@ msDebug can set breakpoints on specific lines of Triton Python kernel source cod
 
 #### Setting a Line Breakpoint
 
-Assume the line marked `BREAK_X` is line 13:
+Replace `<BREAK_X-line-number>` with the line number of the `BREAK_X` comment in your saved script.
 
 ```text
-(msdebug) b triton_msdebug_demo.py:13
+(msdebug) b triton_msdebug_demo.py:<BREAK_X-line-number>
 Breakpoint 1: no locations (pending on future shared library load).
 WARNING:  Unable to resolve breakpoint to any actual locations.
 (msdebug) r

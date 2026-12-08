@@ -34,7 +34,16 @@ def add_kernel(out_ptr, in_ptr0, in_ptr1, XS: tl.constexpr):
 
 
 def accuracy_comparison(y_cal, y_ref):
-    """Compare tensors of the same shape and dtype; fail if an element exceeds the tolerance for that dtype."""
+    """Compare the computed result with the reference.
+
+    Args:
+        y_cal (torch.Tensor): Required output tensor from the Triton kernel.
+        y_ref (torch.Tensor): Required reference tensor with the same shape and dtype as y_cal.
+
+    Floating-point values use dtype-specific tolerances. For bfloat16, both
+    tensors are converted to float32 for comparison. Integers and booleans
+    must match exactly.
+    """
     assert y_cal.shape == y_ref.shape
     assert y_cal.dtype == y_ref.dtype, f"dtype mismatch: {y_cal.dtype} vs {y_ref.dtype}"
     dtype = y_cal.dtype

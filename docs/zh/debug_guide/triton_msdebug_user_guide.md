@@ -80,7 +80,7 @@ SIMD、SIMT、AIC、AIV、Core Dump和局部变量打印的支持范围可能不
 | `continue` | `c` | 从断点继续运行 | `c` |
 | `print <variable>` | `p` | 打印当前PC可用的变量 | `p x` |
 | `frame variable` | `var` | 打印当前作用域局部变量 | `var` |
-| `memory read` | `x` | 读取GM、UB等内存 | `x -m UB -f float32[] 0x600 -s 128 -c 1` |
+| `memory read` | `x` | 读取GM、UB等内存 | `x -m UB -f float32 0x600 -s 128 -c 1` |
 | `thread step-over` | `n` | 单步到下一可执行源码行 | `n` |
 | `thread step-in` | `s` | 尝试进入函数 | `s` |
 | `thread step-out` | `finish` | 执行到当前函数返回 | `finish` |
@@ -112,7 +112,7 @@ SIMD、SIMT、AIC、AIV、Core Dump和局部变量打印的支持范围可能不
 | 选项 | 含义 |
 |---|---|
 | `-m` | 内存类型，如`GM`、`UB`、`L0A`、`L0B`、`L0C`、`L1`等 |
-| `-f` | 显示数据类型，如`float16[]`、`float32[]`、`int32_t[]` |
+| `-f` | 显示数据类型，如`float16[]`、`float32`、`int32_t[]` |
 | `-s` | 每行打印的字节数 |
 | `-c` | 打印行数 |
 | `-E` / `--offset` | 打印前跳过的元素数 |
@@ -340,7 +340,7 @@ Triton编译后的变量名可能与Python源码名不同，也可能只保留�
 #### 按已知UB地址读取
 
 ```text
-(msdebug) x -m UB -f float32[] 0x600 -s 128 -c 1
+(msdebug) x -m UB -f float32 0x600 -s 128 -c 1
 ```
 
 该命令从当前焦点核的UB偏移`0x600`开始，按`float32`解释数据，每行打印128字节，共打印1行，即最多显示32个`float32`元素。
@@ -348,7 +348,7 @@ Triton编译后的变量名可能与Python源码名不同，也可能只保留�
 #### 按已知GM地址读取
 
 ```text
-(msdebug) x -m GM -f float32[] 0x00001240c0037000 -s 128 -c 2
+(msdebug) x -m GM -f float32 0x00001240c0037000 -s 128 -c 2
 ```
 
 该命令从指定GM地址开始，按`float32`格式打印两行，每行128字节。
@@ -356,7 +356,7 @@ Triton编译后的变量名可能与Python源码名不同，也可能只保留�
 若需要从起始地址跳过若干元素：
 
 ```text
-(msdebug) x -m GM -f float32[] 0x00001240c0037000 -s 128 -c 1 -E 16
+(msdebug) x -m GM -f float32 0x00001240c0037000 -s 128 -c 1 -E 16
 ```
 
 #### 处理默认读取上限

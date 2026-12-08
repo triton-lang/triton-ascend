@@ -64,7 +64,7 @@ Triton Ascend
 
 确定Python、CANN和TorchNPU软件版本并安装，软件包安装和源码编译安装均需要先完成这一步。
 
-- Python版本选择：py3.10-py3.13均可。
+- Python版本选择：支持3.10-3.13，推荐3.11（详见[版本说明表](./docs/zh/release_note.md#version-compatibility-matrix)）。
 
 - CANN版本选择：可以访问华为昇腾社区官网，根据其提供的<a href="https://www.hiascend.com/cann/download" style="text-decoration: none; color: #0066cc;">社区软件安装指引</a>完成CANN的安装与配置。建议下载安装9.2.0版本。
 

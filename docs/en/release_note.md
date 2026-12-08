@@ -62,7 +62,7 @@ Maintenance branch statuses include:
 
 | Triton Ascend | PyTorch  | torch_npu Package | CANN    | SHMEM  | LLVM commit hash | Python              | LLVM Patch |
 |---------------|----------|------------------|---------|--------|------------------|---------------------|------------|
-| `main`        | `2.10.0` | `2.10.0.post7`   | `9.2.0` | `v1.7.0` | `f6ded0b`        | `3.9-3.13`          | [llvm_patch_f6ded0b.patch](https://github.com/triton-lang/triton-ascend/blob/main/third_party/ascend/patch/llvm_patch_f6ded0b.patch) |
+| `main`        | `2.10.0` | `2.10.0.post7`   | `9.2.0` | `v1.7.0` | `f6ded0b`        | `3.10-3.13`          | [llvm_patch_f6ded0b.patch](https://github.com/triton-lang/triton-ascend/blob/main/third_party/ascend/patch/llvm_patch_f6ded0b.patch) |
 | `3.6.0`       | `2.10.0` | `2.10.0.post7`   | `9.2.0` | `v1.7.0` | `f6ded0b`        | `3.10-3.13`         | - |
 | `3.2.2`       | `2.7.1`  | `2.7.1.post8`    | `9.1.0` | -      | `b5cc222`        | `3.9` (x86), `3.10-3.13` | -          |
 | `3.2.1`       | `2.7.1`  | `2.7.1.post8`    | `9.0.0` | -      | `b5cc222`        | `3.9` (x86), `3.10-3.13` | -          |

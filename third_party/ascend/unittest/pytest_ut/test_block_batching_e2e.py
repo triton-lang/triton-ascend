@@ -351,10 +351,26 @@ class TestVV:
         assert kernel is warmed
         torch.npu.synchronize()
         torch.testing.assert_close(out, x * 2 + 1, rtol=0, atol=0)
-        assert kernel.block_auto_selection['model'] == 'ttir-relative-v3'
-        assert kernel.block_auto_selection['reason'] == 'LOWEST_TTIR_SCORE'
-        assert kernel.block_auto_selection['selected_factor'] in (2, 4)
-        assert_applied(kernel, kernel.block_auto_selection['selected_factor'])
+        selection = kernel.block_auto_selection
+        assert selection['model'] == 'ttir-relative-v3'
+        assert selection['reason'] == 'LOWEST_TTIR_SCORE'
+        candidates = selection['candidates']
+        max_merge_score = candidates['unmerged']['score'] * 0.95
+        scores = [
+            row['score'] for row in candidates.values() if row['factor'] > 1 and row['status'] == 'TTIR_COST_ESTIMATED'
+        ]
+        assert scores, selection
+        factor = selection['selected_factor']
+        if factor == 1:
+            # This VV fixture disables the core floor; only the gain threshold excludes scored merges.
+            assert min(scores) > max_merge_score, selection
+            assert kernel.candidate is None
+            assert kernel.last_launch['runtime_status'] == 'BASELINE_SELECTED'
+            assert kernel.last_launch['applied_factor'] == 1
+        else:
+            assert factor in (2, 4)
+            assert candidates[selection['selected_key']]['score'] <= max_merge_score, selection
+            assert_applied(kernel, factor)
 
     def test_small_grid_boundary_and_large_grid_cache_switch(self, monkeypatch):
         from triton.backends.ascend import block_batching

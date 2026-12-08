@@ -466,6 +466,13 @@ bool DataDependencyAnalysisPass::collectDepInfo(
   if (isAllTranspoesd) {
     depInfo.isAllTranspoesd = true;
   }
+  // Consumer chain totensor -> addf -> (mulf -> extract_slice ->
+  // store-like)* confined to the consumer block switches the loop for-write
+  // sync pair to MTE3 -> FIX and must stay out of the flag-reuse scope.
+  if (dependencyType == DependencyType::CubeToVector &&
+      isMte3ToFixForwardChain(depInfo.value, depInfo.consumerBlockId)) {
+    depInfo.isVFReuseAndStore = true;
+  }
   dependencies.push_back(depInfo);
   return true;
 }
@@ -1343,7 +1350,7 @@ void DataDependencyAnalysisPass::runOnOperation() {
   sortDependencies(info.getIntraC2CDependencies(), module);
 
   analyzeRedundantEdges(info, module);
-  analyzeSyncReuse(info, module);
+  analyzeSyncReuse(info);
 
   info.setValid(true);
 

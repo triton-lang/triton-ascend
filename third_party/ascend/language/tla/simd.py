@@ -1068,6 +1068,19 @@ def vld(ptr, index, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
     return vgather(ptr, index, mask=mask, mode=mode, _semantic=_semantic)
 
 
+def _vld2_offset_add(lhs, rhs, _semantic):
+    lhs, rhs = _unwrap_if_constexpr(lhs), _unwrap_if_constexpr(rhs)
+    for value in (lhs, rhs):
+        if isinstance(value, tensor):
+            if value.type.is_block() or not value.dtype.is_int():
+                raise TypeError("vld2 offsets must be scalar integers")
+        elif type(value) is not int:
+            raise TypeError("vld2 offsets must be scalar integers")
+    if type(lhs) is int and type(rhs) is int:
+        return lhs + rhs
+    return _semantic.add(_semantic.to_tensor(lhs), _semantic.to_tensor(rhs), False)
+
+
 @builtin
 def vld2(src, dist=LOAD_DIST.DINTLV_B16, off=None, _semantic=None) -> tuple[vector, vector]:
     """Load two contiguous registers and return their even/odd lanes.
@@ -1092,13 +1105,13 @@ def vld2(src, dist=LOAD_DIST.DINTLV_B16, off=None, _semantic=None) -> tuple[vect
     if bits not in (16, 32) or dist != f"DINTLV_B{bits}":
         raise ValueError("vld2 distribution must match 16/32-bit data")
     if off is not None:
-        base = base + off
+        base = _vld2_offset_add(base, off, _semantic)
     lanes = 2048 // bits
     offset = _unwrap_if_constexpr(base)
     if type(offset) is int and not 0 <= offset <= src.shape[0] - 2 * lanes:
         raise ValueError("vld2 range is outside the buffer")
     a = vlds(src, [base], _semantic=_semantic)
-    b = vlds(src, [base + lanes], _semantic=_semantic)
+    b = vlds(src, [_vld2_offset_add(base, lanes, _semantic)], _semantic=_semantic)
     return vdintlv(a, b, _semantic=_semantic)
 
 

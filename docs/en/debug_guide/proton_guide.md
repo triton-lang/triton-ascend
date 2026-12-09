@@ -153,6 +153,8 @@ If the kernel supplies no custom metrics, both configurations report the same ba
 | Custom kernel name | No | Yes |
 | `flops8/16/32/64`, `bytes` | No | Yes |
 
+<a id="proton-metadata-fn"></a>
+
 ### 4.4 Supply a kernel name and work estimates with `metadata_fn`
 
 This FP32 vector addition kernel sets its display name and declares how many floating-point operations it performs and how many bytes it reads and writes per call.
@@ -436,7 +438,7 @@ List the available raw and derived metrics:
 proton-viewer --list vector_add_metadata.hatchet
 ```
 
-To see the cumulative device execution time and call count for the vector addition in section 4.4, open its Hatchet file:
+To see the cumulative device execution time and call count for the vector addition in [section 4.4](#proton-metadata-fn), open its Hatchet file:
 
 ```bash
 proton-viewer -m time/us,count vector_add_metadata.hatchet
@@ -447,7 +449,7 @@ proton-viewer -m time/us,count vector_add_metadata.hatchet
 └─ 12.000 1.000 vector_add_fp32
 ```
 
-The two columns show cumulative device execution time in microseconds and call count, in that order. With the example values from section 4.4, `vector_add_fp32` ran once for 12 µs (12000 ns). `ROOT` includes its child's metrics; it does not represent an additional call.
+The two columns show cumulative device execution time in microseconds and call count, in that order. With the example values from [section 4.4](#proton-metadata-fn), `vector_add_fp32` ran once for 12 µs (12000 ns). `ROOT` includes its child's metrics; it does not represent an additional call.
 
 Display the mean device execution time per call in the same file:
 

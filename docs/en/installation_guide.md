@@ -12,6 +12,28 @@ This guide provides the following three installation methods. Complete [Environm
 - [Source Installation](#install-from-source): Build from source, suitable for developers who need to modify the source code or customize the LLVM build.
 - [Container Image Installation](#container-image-installation): Use a prebuilt container image, suitable for a complete runtime environment or containerized deployment.
 
+<a id="choose-installation-method"></a>
+
+### How to Choose an Installation Method
+
+Determine the method in the following order:
+
+1. **Do you need to modify the Triton Ascend source or customize LLVM?**
+   Yes → [Source Installation](#install-from-source). Additional build dependencies such as clang/lld are required.
+2. **Are CANN and torch_npu installed on the host, and do their versions meet the compatibility requirements for the Triton Ascend version you plan to install?** (Check with the [recommended version compatibility table](./release_note.md#version-compatibility-matrix).)
+   Yes → [Quick Installation](#quick-installation). Use pip to directly manage installation, upgrades, and uninstalls.
+3. **Do you want a complete, isolated runtime environment in a container (no CANN on the host, or inconvenient to install CANN on the host)?**
+   Yes → [Container Image Installation](#container-image-installation). The image already contains CANN, torch_npu, and Triton Ascend; there is no need to run pip installation again.
+   No → First install CANN and torch_npu as described in [Environment Preparation](#environment-preparation), then perform [Quick Installation](#quick-installation).
+
+| Your Scenario | Recommended Method | Prerequisites |
+| --- | --- | --- |
+| First trial, quick verification, operator development | Quick Installation | CANN and torch_npu matching the chip are installed, and their versions meet the compatibility requirements |
+| Modifying backend/compiler source, debugging the build | Source Installation | The same as above, plus build dependencies such as clang/lld, cmake, and ninja |
+| Container-based development, no CANN on the host, or environment isolation | Container Image Installation | NPU driver and Docker are installed, and the chip matches the image tag |
+
+> Choose only one of the three methods. The image already contains Triton Ascend, so there is no need to run `pip install triton-ascend` again inside the container. To test a source installation in the image, first run `pip uninstall triton-ascend triton`.
+
 <a id="environment-preparation"></a>
 
 ## Environment Preparation
@@ -22,7 +44,7 @@ This guide provides the following three installation methods. Complete [Environm
 
 - NPU configuration: at least 32 GB of memory per card is recommended.
 
-- Operating system: A Linux system is required. For details, refer to the <a href="https://www.hiascend.com/hardware/compatibility" style="text-decoration: none; color: #0066cc;">Compatibility Query Assistant</a>.
+- Operating system: A Linux system is required. For details, refer to the [Compatibility Query Assistant](https://www.hiascend.com/hardware/compatibility).
 
 ### Software Dependencies
 
@@ -40,6 +62,12 @@ Note: For more compatibility relationships, refer to the [Release Notes](./relea
 
 ```bash
 pip install triton-ascend --extra-index-url=https://mirrors.huaweicloud.com/ascend/repos/pypi
+```
+
+> **Note**: The command above does not specify a version, so the latest version available in the software source is installed by default. To install a specific version, specify the version explicitly and make sure it is compatible with your installed CANN and torch_npu (see the [recommended version compatibility table](./release_note.md#version-compatibility-matrix)).
+
+```bash
+pip install "triton-ascend==<version>" --extra-index-url=https://mirrors.huaweicloud.com/ascend/repos/pypi
 ```
 
 <a id="install-from-source"></a>
@@ -122,7 +150,7 @@ If you need to customize the LLVM build process, follow the steps below to compi
     | `LLVM_SYSPATH`                | None                    | Path to a locally pre-built LLVM installation. When set, the prebuilt LLVM package is not downloaded; required for offline builds, pointing to the `${LLVM_INSTALL_PREFIX}` from the LLVM build step above.                                                                          |
     | `TRITON_BUILD_WITH_CLANG_LLD` | true                    | Use clang/clang++ as the compiler and lld as the linker; clang>=15 and lld>=15 must be installed in advance.                                                                                                                                                                         |
     | `TRITON_BUILD_WITH_CCACHE`    | true                    | Enable ccache to cache build results and speed up repeated builds; ccache must be installed in advance.                                                                                                                                                                              |
-    | `TRITON_BUILD_PROTON`         | OFF                     | Builds the [Proton profiler](./debug_guide/proton_guide.md) for collecting execution metrics. Set to `ON` when needed.                                                                                                                                                                                                                       |
+    | `TRITON_BUILD_PROTON`         | OFF                     | Builds the Proton profiler for collecting execution metrics. Set to `ON` when needed.                                                                                                                                                                                                                       |
     | `TRITON_BUILD_TD`             | OFF                     | Whether to build the TD (Triton-distributed-ascend) components; disabled by default.                                                                                                                                                                                                 |
     | `TRITON_BUILD_NPUIR`          | OFF                     | Whether to build AscendNPU-IR during installation. Setting it to `ON` triggers the `build_npuir.py` flow. AscendNPU-IR compilation depends on CANN. Source `/usr/local/Ascend/ascend-toolkit/set_env.sh` (example for default root install path) and ensure >30GB free disk space. |
     | `TRITON_WHEEL_NAME`           | triton_ascend           | Name of the generated wheel package; usually no need to modify.                                                                                                                                                                                                                      |
@@ -144,25 +172,115 @@ If you need to customize the LLVM build process, follow the steps below to compi
 
 4.2 Compile from source:
 
-Refer to the **'Installation' -> 'Method 3: Source Code Compilation'** section in the README.md of the [shmem project](https://gitcode.com/cann/shmem).
+Refer to the ['Installation' -> 'Method 3: Build from source' section](https://gitcode.com/cann/shmem/blob/v1.7.0/README_en.md#installation:~:text=Method%203%3A%20Build%20from%20source) of the [shmem project](https://gitcode.com/cann/shmem) README.md.
 
 <a id="container-image-installation"></a>
 
 ## Container Image Installation
 
-**Table 2** Selected Triton Ascend Container Images
+<a id="identify-chip-model"></a>
 
-| Chip | Image Tag | Pull Command |
-|----------|----------|-------------|
-| A2 | 3.6.0-cann9.2.0-torch_npu2.10.0.post7-910b-debian12-py3.11 | `docker pull quay.io/ascend/triton:3.6.0-cann9.2.0-torch_npu2.10.0.post7-910b-debian12-py3.11` |
-| A2 | 3.6.0-cann9.2.0-torch_npu2.10.0.post7-910b-ubuntu24.04-py3.11 | `docker pull quay.io/ascend/triton:3.6.0-cann9.2.0-torch_npu2.10.0.post7-910b-ubuntu24.04-py3.11` |
-| A2 | 3.6.0-cann9.2.0-torch_npu2.10.0.post7-910b-openeuler24.03-py3.11 | `docker pull quay.io/ascend/triton:3.6.0-cann9.2.0-torch_npu2.10.0.post7-910b-openeuler24.03-py3.11` |
-| A3 | 3.6.0-cann9.2.0-torch_npu2.10.0.post7-a3-debian12-py3.11 | `docker pull quay.io/ascend/triton:3.6.0-cann9.2.0-torch_npu2.10.0.post7-a3-debian12-py3.11` |
-| A3 | 3.6.0-cann9.2.0-torch_npu2.10.0.post7-a3-ubuntu24.04-py3.11 | `docker pull quay.io/ascend/triton:3.6.0-cann9.2.0-torch_npu2.10.0.post7-a3-ubuntu24.04-py3.11` |
-| A3 | 3.6.0-cann9.2.0-torch_npu2.10.0.post7-a3-openeuler24.03-py3.11 | `docker pull quay.io/ascend/triton:3.6.0-cann9.2.0-torch_npu2.10.0.post7-a3-openeuler24.03-py3.11` |
-| 950 | 3.6.0-cann9.2.0-torch_npu2.10.0.post7-950-debian12-py3.11 | `docker pull quay.io/ascend/triton:3.6.0-cann9.2.0-torch_npu2.10.0.post7-950-debian12-py3.11` |
-| 950 | 3.6.0-cann9.2.0-torch_npu2.10.0.post7-950-ubuntu24.04-py3.11 | `docker pull quay.io/ascend/triton:3.6.0-cann9.2.0-torch_npu2.10.0.post7-950-ubuntu24.04-py3.11` |
-| 950 | 3.6.0-cann9.2.0-torch_npu2.10.0.post7-950-openeuler24.03-py3.11 | `docker pull quay.io/ascend/triton:3.6.0-cann9.2.0-torch_npu2.10.0.post7-950-openeuler24.03-py3.11` |
+### Confirm the Chip Model and Image Tag
+
+The chip segment in an image tag (`910b`/`a3`/`950`) must match the actual chip. Selecting the wrong one causes errors such as `aclnnAdd_5_AddAiCore cannot be found` when running operators. For the full procedure, field rules, and chip-family mapping, see [FAQ: How can I confirm the chip model?](./FAQ.md#faq-identify-chip).
+
+Selected Triton Ascend Container Images
+
+::::::{tabs}
+:::::{tab} Atlas A2 products
+
+::::{tabs}
+:::{tab} Debian 12
+
+```bash
+docker pull quay.io/ascend/triton:3.6.0-cann9.2.0-torch_npu2.10.0.post7-910b-debian12-py3.11
+```
+
+:::
+
+:::{tab} Ubuntu 24.04
+
+```bash
+docker pull quay.io/ascend/triton:3.6.0-cann9.2.0-torch_npu2.10.0.post7-910b-ubuntu24.04-py3.11
+```
+
+:::
+
+:::{tab} openEuler 24.03
+
+```bash
+docker pull quay.io/ascend/triton:3.6.0-cann9.2.0-torch_npu2.10.0.post7-910b-openeuler24.03-py3.11
+```
+
+:::
+
+::::
+
+:::::
+
+:::::{tab} Atlas A3 products
+
+::::{tabs}
+:::{tab} Debian 12
+
+```bash
+docker pull quay.io/ascend/triton:3.6.0-cann9.2.0-torch_npu2.10.0.post7-a3-debian12-py3.11
+```
+
+:::
+
+:::{tab} Ubuntu 24.04
+
+```bash
+docker pull quay.io/ascend/triton:3.6.0-cann9.2.0-torch_npu2.10.0.post7-a3-ubuntu24.04-py3.11
+```
+
+:::
+
+:::{tab} openEuler 24.03
+
+```bash
+docker pull quay.io/ascend/triton:3.6.0-cann9.2.0-torch_npu2.10.0.post7-a3-openeuler24.03-py3.11
+```
+
+:::
+
+::::
+
+:::::
+
+:::::{tab} Ascend 950PR&950DT products
+
+::::{tabs}
+:::{tab} Debian 12
+
+```bash
+docker pull quay.io/ascend/triton:3.6.0-cann9.2.0-torch_npu2.10.0.post7-950-debian12-py3.11
+```
+
+:::
+
+:::{tab} Ubuntu 24.04
+
+```bash
+docker pull quay.io/ascend/triton:3.6.0-cann9.2.0-torch_npu2.10.0.post7-950-ubuntu24.04-py3.11
+```
+
+:::
+
+:::{tab} openEuler 24.03
+
+```bash
+docker pull quay.io/ascend/triton:3.6.0-cann9.2.0-torch_npu2.10.0.post7-950-openeuler24.03-py3.11
+```
+
+:::
+
+::::
+
+:::::
+
+::::::
 
 For more images, please refer to [OVERVIEW.md](https://github.com/triton-lang/triton-ascend/blob/main/docker/OVERVIEW.md).
 
@@ -190,6 +308,10 @@ quay.io/ascend/triton:3.6.0-cann9.2.0-torch_npu2.10.0.post7-910b-ubuntu24.04-py3
 docker exec -u root -it triton-ascend_container /bin/bash
 ```
 
+> Note: The image already configures the CANN environment through ENV/ENTRYPOINT, so manual execution of `source set_env.sh` is usually unnecessary inside the container. If you override ENTRYPOINT or use a custom image, source the `set_env.sh` for the actual CANN installation path.
+>
+> If the card specified by `--device` is already in use, container initialization may fail with a resource-busy error. On the host, first run `npu-smi info` to check device usage, then check the container information to verify the target device mapping and determine whether the occupying process belongs to another container or the host. If it belongs to another container, stop that container, or recreate the current container with a free device. If it is a host process, handle it as a host process. A running container cannot change its device mapping; wait for the device to be released and recreate the container. Do not bind the same card to multiple containers.
+
 Note: If you want to compile Triton Ascend from source inside this container, first uninstall pre‑installed packages: `pip uninstall triton-ascend triton`.
 
 ## Installation Verification & Testing
@@ -208,15 +330,16 @@ If the output is:
 triton-ascend version: <version>
 ```
 
-The Triton Ascend package is installed successfully. Continue by running the vector-add example in the tutorials to verify that the backend compiled successfully. Vector-add example: [01-vector-add.py](https://github.com/triton-lang/triton-ascend/blob/main/third_party/ascend/tutorials/01-vector-add.py).
+The Triton Ascend package is installed successfully. Continue by running the vector-add example in the tutorials to verify that the backend compiled successfully.
 
 ```bash
 # Set CANN environment variables (using root user default install path `/usr/local/Ascend` as example)
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
-# Clone the triton-ascend repository and examples (skip if installed from source)
+# Clone the triton-ascend repository and examples. Skip this step if you already have the source checkout.
 git clone https://github.com/triton-lang/triton-ascend.git
-# Run tutorials example
-python3 ./triton-ascend/third_party/ascend/tutorials/01-vector-add.py
+cd triton-ascend
+# Run the tutorial example from the repository root.
+python3 third_party/ascend/tutorials/01-vector-add.py
 ```
 
 If you see similar output, the environment is configured correctly:
@@ -227,6 +350,8 @@ output_triton: tensor([0.8329, 1.0024, 1.3639,  ..., 1.0796, 1.0406, 1.5811], de
 The maximum difference between torch and triton is 0.0
 ======Vector Add Test Passed!======
 ```
+
+The example imports torch_npu and runs one operator. If it fails with `libruntime_common.so: undefined symbol`, check the order of `devlib` and `lib64` in `LD_LIBRARY_PATH` (see [FAQ](./FAQ.md#faq-devlib-order)).
 
 ### Run Unit Tests (Optional)
 
@@ -243,7 +368,7 @@ python -m pytest third_party/ascend/unittest/pytest_ut/test_add.py
 
 The output after execution is similar to the following:
 
-```text
+```output
 collected 6 items
 third_party/ascend/unittest/pytest_ut/test_add.py ......
 ```
@@ -260,6 +385,19 @@ python -m pytest -n 8 third_party/ascend/unittest/pytest_ut
 # Run parallel tests with verbose output
 python -m pytest -sv -n 8 third_party/ascend/unittest/pytest_ut
 ```
+
+**Note**: The gated test cases in `pytest_ut` keep evolving as features are developed, and some cases cover features not yet supported by the release version, so they are expected to fail on release versions. To run the full unit test suite, install the latest Nightly (daily build) test package first:
+
+```bash
+# If a release version is already installed, uninstall it first (otherwise pip may keep the old version)
+pip uninstall -y triton-ascend triton
+# Install the latest Nightly package
+pip install triton-ascend --extra-index-url=https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly
+```
+
+In addition, some test cases depend on third-party Python packages (such as `einops` and `scipy`); without them the corresponding cases cannot run, so install them as needed, for example: `pip install einops scipy`.
+
+<a id="installation-faq"></a>
 
 ## Installation FAQ
 
@@ -311,35 +449,8 @@ ERROR: pip's dependency resolver does not currently take into account all the pa
 triton-ascend 3.2.1 requires triton==3.5.0, but you have triton 3.5.1 which is incompatible.
 ```
 
-If you encounter this issue and want to restore the functionality of Triton Ascend, you can do the following:
-
-```bash
-pip uninstall triton-ascend triton
-pip install triton-ascend==3.2.1 --extra-index-url=https://mirrors.huaweicloud.com/ascend/repos/pypi
-
-```
+If you encounter this issue and want to restore the functionality of Triton Ascend, perform the command repair described in Question 3.
 
 ### Question 5: Why are the Triton versions depended on by Triton Ascend 3.2.1 inconsistent?
 
 Answer: x86 and Arm use different versions of community Triton installation packages because the community has provided x86 installation packages since Triton 3.2, while Arm installation packages have been provided only since Triton 3.5.
-
-### Question 6: How to confirm the chip type
-
-You can use the npu-smi command to view the NPU model on the system. For example, in the output of the npu-smi info command, "910B4" corresponds to chip type Atlas A2 products:
-
-```text
-root@localhost:/# npu-smi  info
-+------------------------------------------------------------------------------------------------------------------+
-| npu-smi 26.0.rc1                            Version: 26.0.rc1                                                    |
-+---------------------------+---------------+----------------------------------------------------------------------+
-| NPU   Name                | Health        | Power(W)             Temp(C)                 Hugepages-Usage(page)   |
-| Chip                      | Bus-Id        | AICore(%)            Memory-Usage(MB)        HBM-Usage(MB)           |
-+===========================+===============+======================================================================+
-| 0     910B4               | OK            | 82.6                 32                      0    / 0                |
-| 0                         | 0000:C1:00.0  | 0                    0    / 0                2871 / 32768            |
-+===========================+===============+======================================================================+
-+---------------------------+---------------+----------------------------------------------------------------------+
-| NPU     Chip              | Process id    | Process name       | Process memory(MB)    | Process id in container |
-+===========================+===============+======================================================================+
-| No running processes found in NPU 0                                                                              |
-```

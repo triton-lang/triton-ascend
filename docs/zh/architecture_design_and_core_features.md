@@ -39,12 +39,12 @@
 
 本项目在标准Triton基础上，扩展支持华为Ascend NPU（通过CANN软件栈）。整体设计遵循以下**代码原则**：
 
-（1）归属判断：按是否与硬件相关决定落点。
+#### （1）归属判断：按是否与硬件相关决定落点
 
 > - **若修改与目标硬件无关**（target independent），应保留在 **Triton core** 部分（如language、runtime的通用修改）；
 > - **若修改与Ascend硬件强相关**（target affinitive），应放在 **Triton Ascend** 中。
 
-（2）落地方式：非侵入社区代码，统一以patch承载。
+#### （2）落地方式：非侵入社区代码，统一以patch承载
 
 为保持与上游Triton / LLVM的同步能力、降低版本升级时的合并冲突，默认**不直接修改社区源码**：
 
@@ -82,7 +82,7 @@
 | `extension.extract_slice(full, offsets, sizes, strides)` | 按偏移、尺寸、步幅从张量中提取切片，返回切片张量。 |
 | `extension.get_element(source, offset)` | 按偏移量从张量中读取单个元素。 |
 
-完整函数签名、各参数含义与示例以Python API参考为准（避免与架构文档两处维护）：见[triton.language.extra.cann.extension](https://triton-ascend.readthedocs.io/zh-cn/latest/python-api/triton.language.extra.cann.extension.html)的 *Vector/Memory Extension Ops*。
+完整函数签名、各参数含义与示例以Python API参考为准（避免与架构文档两处维护）：见[triton.language.extra.cann.extension](https://triton-ascend.readthedocs.io/zh-cn/latest/python-api/triton.language.extra.cann.extension.html)的[*Vector/Memory Extension Ops*](https://triton-ascend.readthedocs.io/zh-cn/latest/python-api/triton.language.extra.cann.extension.html#vector-memory-extension-ops)。
 
 ### 3.2 Triton Ascend
 
@@ -332,4 +332,4 @@ flowchart TD
 | 编译提示 | `extension.compile_hint` | 向编译器传递硬件特定提示，指导后端优化策略、资源分配与内核配置。 |
 | 跨核块同步 | `extension.sync_block_wait` / `extension.sync_block_set` / `extension.sync_block_all` | 显式协调Cube-Vector架构下的核间执行顺序与数据依赖：点对点等待 / 通知，以及按模式广播的全局块同步。 |
 
-各扩展的函数签名、参数取值、使用限制与示例以Python API参考为准（避免与架构文档两处维护）：见[triton.language.extra.cann.extension](https://triton-ascend.readthedocs.io/zh-cn/latest/python-api/triton.language.extra.cann.extension.html)——索引/gather/scatter等搬运类见 *Vector/Memory Extension Ops*、自定义算子机制见 *Custom Ops*、跨核同步见 *Synchronization*、编译提示与多缓冲见 *Core Types*。
+各扩展的函数签名、参数取值、使用限制与示例以Python API参考为准（避免与架构文档两处维护）：见[triton.language.extra.cann.extension](https://triton-ascend.readthedocs.io/zh-cn/latest/python-api/triton.language.extra.cann.extension.html)——索引/gather/scatter等搬运类见[*Vector/Memory Extension Ops*](https://triton-ascend.readthedocs.io/zh-cn/latest/python-api/triton.language.extra.cann.extension.html#vector-memory-extension-ops)、自定义算子机制见[*Custom Ops*](https://triton-ascend.readthedocs.io/zh-cn/latest/python-api/triton.language.extra.cann.extension.html#custom-ops)、跨核同步见[*Synchronization*](https://triton-ascend.readthedocs.io/zh-cn/latest/python-api/triton.language.extra.cann.extension.html#synchronization)、编译提示与多缓冲见[*Core Types*](https://triton-ascend.readthedocs.io/zh-cn/latest/python-api/triton.language.extra.cann.extension.html#core-types)。

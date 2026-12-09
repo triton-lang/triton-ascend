@@ -37,6 +37,7 @@ extensions = [
     'myst_parser',
     'sphinx_copybutton',
     'sphinxcontrib.mermaid',
+    'sphinx_tabs.tabs',
 ]
 
 # Map ```mermaid code fences to the mermaid directive instead of rendering as code blocks.
@@ -44,7 +45,7 @@ myst_fence_as_directive = ['mermaid']
 
 # -- MyST configuration -------------------------------------------------------
 # Enable dollar-math extension so that $$...$$ and $...$ syntax is parsed.
-myst_enable_extensions = ['dollarmath']
+myst_enable_extensions = ['dollarmath', 'colon_fence']
 myst_dollar_math = True
 
 # Suppress duplicate autosectionlabel warnings caused by subdirectory
@@ -57,7 +58,7 @@ suppress_warnings = ["autosectionlabel"]
 
 # -- MyST configuration -------------------------------------------------------
 # Enable dollar-math extension so that $$...$$ and $...$ syntax is parsed.
-myst_enable_extensions = ['dollarmath']
+myst_enable_extensions = ['dollarmath', 'colon_fence']
 myst_dollar_math = True
 
 autosummary_generate = True

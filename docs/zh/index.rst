@@ -44,6 +44,7 @@ Triton Ascend
    :caption: 开发指南
 
    Triton Ascend算子开发 <programming_guide/index>
+   TLA亲和编程指南 <programming_guide/tla>
    Triton Ascend算子迁移 <migration_guide/index>
    Triton Ascend算子调试与调优 <debug_guide/index>
    环境变量与编译选项 <environment_variable_and_compiler_options_reference>
@@ -55,6 +56,7 @@ Triton Ascend
 
    triton <python-api/triton>
    triton.language <python-api/triton.language>
+   tla <python-api/tla>
    triton.testing <python-api/triton.testing>
    triton.language.extra.cann.extension <python-api/triton.language.extra.cann.extension>
    triton.language.extra.cann.libdevice <python-api/triton.language.extra.cann.libdevice>

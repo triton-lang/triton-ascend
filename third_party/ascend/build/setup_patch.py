@@ -361,7 +361,7 @@ def _ensure_distributed_submodule():
     if os.getenv("TRITON_BUILD_TD", "OFF").upper() not in ["ON", "1", "YES", "TRUE", "Y"]:
         return
     distributed_dir = _REPO_ROOT / "third_party" / "ascend" / "Triton-distributed-ascend"
-    commit_id = "f7ab698c7ea41b2896bc2c25387a52512dfe1ad1"
+    commit_id = "b8f77ceadbd20b769289ce7d3d53e5cb5c3eb68e"
     if not distributed_dir.is_dir():
         try:
             _git_check_call_with_retry([

@@ -318,17 +318,6 @@ def _add_optional_attr(op, name, builder, attrs):
         attrs[name] = builder.get_string_attr(getattr(op, name))
 
 
-def _add_bitcode_attr(op, builder, attrs):
-    name = 'bitcode'
-    if not hasattr(op, name):
-        return
-
-    from pathlib import Path
-    bitcode = Path(getattr(op, name))
-    assert bitcode.exists(), f"Provided bitcode ({name}) not exist"
-    attrs[name] = builder.get_string_attr(str(bitcode.absolute()))
-
-
 def _add_optional_extra_buffer_attr(op, builder, attrs):
     name = 'extra_buffers'
     if not hasattr(op, name):
@@ -388,10 +377,8 @@ def _make_attrs(op, builder, is_macro):
 
     if not op.name.startswith('__builtin_'):
         assert hasattr(op, 'symbol'), f"Non builtin custom op, symbol is required."
-        assert hasattr(op, 'bitcode'), f"Non builtin custom op, bitcode path is required."
-
-    # Add bit code path attribute, formalize to abosulte path.
-    _add_bitcode_attr(op, builder, attrs)
+        if hasattr(op, 'object_file') == hasattr(op, 'bitcode'):
+            raise ValueError("A non-builtin custom op requires exactly one of bitcode or object_file")
 
     _add_optional_indexing_map_attr(op, builder, attrs)
     _add_optional_iterator_types_attr(op, builder, attrs)
@@ -403,6 +390,8 @@ def _make_attrs(op, builder, is_macro):
     _add_optional_attr(op, 'compile', builder, attrs)
     # Extra attributes can be added here, such as op.extra_attr="attr_a=xx"
     _add_optional_attr(op, 'extra_attr', builder, attrs)
+    if not getattr(op, 'auto_bind_sub_block', True):
+        attrs['already_sub_block_bound'] = builder.get_unit_attr()
 
     return attrs
 
@@ -463,6 +452,16 @@ def custom_semantic(name: str, *args, _semantic=None, **kwargs):
     builder = getattr(_semantic.builder, '_ascend_builder')
     # Setup attributes.
     attrs = _make_attrs(op, builder, is_macro)
+    if hasattr(op, 'bitcode') or hasattr(op, 'object_file'):
+        from triton.backends.ascend.device_object import cache_import
+        options = _semantic.builder.options
+        native = hasattr(op, 'object_file')
+        if native:
+            from triton.backends.ascend.compiler import _is_a5_target_arch
+            if not _is_a5_target_arch(options.target_arch) or options.is_pure_simt:
+                raise ValueError("Native device objects require the A5 Linalg pipeline")
+        digest, path = cache_import(op, _semantic.builder.codegen_fns.get("record_device_library"))
+        attrs['device_object' if native else 'bitcode'] = builder.get_string_attr(digest if native else path)
     arg_attrs = _make_arg_attrs(op, builder)
     # Build IR for the custom op.
     # Create the op through the unified (main) builder so its insertion point
@@ -510,6 +509,8 @@ def register_custom_op(op):
     signature = inspect.signature(op)
     setattr(op, 'signature', signature)
     # Register the custom op configuration.
+    if hasattr(op, "object_file") and (hasattr(op, "bitcode") or not getattr(op, "symbol", None)):
+        raise ValueError("object_file requires a symbol and is exclusive with bitcode")
     _custom_op_registry[op.name] = op
     return op
 

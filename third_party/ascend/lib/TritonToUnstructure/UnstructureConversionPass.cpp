@@ -56,6 +56,8 @@ using namespace triton;
 static triton::ascend::CompileMode unstructureCompileMode =
     triton::ascend::CompileMode::Simd;
 
+static bool keepPureDiscreteGatherOnSimtFlag = false;
+
 namespace {
 
 static bool isTensorOfPointers(Type type) {
@@ -886,6 +888,22 @@ LogicalResult UnstructuredMemAccessConverter<MemAccOpTy>::matchAndRewrite(
   if (checkUnstructureAnnotated(op, rewriter))
     llvm::fill(structuredAxes, false);
 
+  // An AxisDiscreteMask load on an unstructured (gather) pointer whose mask has
+  // no continuous leaf gains nothing from the SIMD rewrite: it degenerates into
+  // an unguarded full load + select inside the scalar-loop fallback. Keep it on
+  // the SIMT template path, as MixCompileDiscreteMask did. Only worthwhile when
+  // bishengir metaop optimization is off; otherwise the SIMD rewrite is faster.
+  if (keepPureDiscreteGatherOnSimtFlag && axisDiscreteMask && !isStructured()) {
+    if constexpr (std::is_same_v<MemAccOpTy, triton::LoadOp>) {
+      MaskDecomposition decomp =
+          decomposeAndMask(op, op.getMask(), loc, rewriter);
+      if (!decomp.contMask) {
+        axisDiscreteMask = false;
+        mixCompileDiscreteMask = true;
+      }
+    }
+  }
+
   bool maskRewritten = false;
   if constexpr (std::is_same_v<MemAccOpTy, triton::LoadOp>) {
     if (simdDiscreteMask || (axisDiscreteMask && isStructured())) {
@@ -941,10 +959,12 @@ LogicalResult UnstructuredMemAccessConverter<MemAccOpTy>::matchAndRewrite(
   int64_t sizeInByte = getTypeSizeInByte(resultElementType);
 
   int64_t continuousSize = sizeInByte;
+  int64_t continuousElements = 1;
   for (int i = rank - 1; i >= 0; i--) {
     if (!structuredAxes[i])
       break;
     continuousSize *= resultShape[i];
+    continuousElements *= resultShape[i];
   }
 
   int64_t discreteSize = sizeInByte;
@@ -962,6 +982,8 @@ LogicalResult UnstructuredMemAccessConverter<MemAccOpTy>::matchAndRewrite(
     auto &os = llvm::dbgs();
     os << "UnStructured Flag check:\n";
     os << "discrete axis size before scalarization: " << discreteSize << "\n";
+    os << "continuous axis size: " << continuousSize << " B, "
+       << continuousElements << " elements\n";
     os << "structured access: " << isStructured() << "\n";
     os << "compileOn91095Flag: " << compileOn91095Flag << "\n";
     os << "compileMode: " << static_cast<int>(unstructureCompileMode) << "\n";
@@ -970,8 +992,8 @@ LogicalResult UnstructuredMemAccessConverter<MemAccOpTy>::matchAndRewrite(
   bool templateIndirectFastPathEnabled =
       compileOn91095Flag &&
       triton::ascend::isSimtTemplateMode(unstructureCompileMode) &&
-      ((!axisDiscreteMask && !isStructured() &&
-        continuousSize < 64) || // cont mask
+      ((!axisDiscreteMask && !isStructured() && continuousElements <= 64 &&
+        sizeInByte < 8) || // cont mask; 8-byte elements stay on SIMD
        (axisDiscreteMask && discreteSize > continuousSize) ||
        mixCompileDiscreteMask);
   bool rankWithinIndirectLoadStoreFastPathLimit = resultShape.size() <= 5;
@@ -994,11 +1016,11 @@ LogicalResult UnstructuredMemAccessConverter<MemAccOpTy>::matchAndRewrite(
 
   LLVM_DEBUG({
     if (triton::ascend::isSimtTemplateMode(unstructureCompileMode) &&
-        continuousSize >= 64) {
+        continuousElements > 64) {
       auto &os = llvm::dbgs();
-      os << "Skip template-SIMT indirect fast path because continuous shape "
-            "product is "
-         << continuousSize << " (>=64)\n";
+      os << "Skip template-SIMT indirect fast path because continuous axis "
+            "element count is "
+         << continuousElements << " (>64, " << continuousSize << " B)\n";
     }
     if constexpr (std::is_same_v<MemAccOpTy, triton::LoadOp> ||
                   std::is_same_v<MemAccOpTy, triton::StoreOp>) {
@@ -1406,6 +1428,7 @@ TritonToUnstructurePass::TritonToUnstructurePass(
 
 void TritonToUnstructurePass::runOnOperation() {
   compileOn91095Flag = this->compileOn91095;
+  keepPureDiscreteGatherOnSimtFlag = this->keepPureDiscreteGatherOnSimt;
   auto compileMode = triton::ascend::parseCompileMode(this->compileMode);
   if (!compileMode) {
     getOperation().emitError()
@@ -1421,6 +1444,8 @@ void TritonToUnstructurePass::runOnOperation() {
     os << "TritonToUnstructurePass started with options:\n";
     os << "  compileOn91095: " << compileOn91095Flag << "\n";
     os << "  compileMode: " << this->compileMode << "\n";
+    os << "  keepPureDiscreteGatherOnSimt: " << keepPureDiscreteGatherOnSimtFlag
+       << "\n";
   });
 
   ModuleOp moduleOp = getOperation();

@@ -594,12 +594,17 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=True):
         ascend.passes.ttir.add_triton_to_structure(pm, False, False, compile_on_910_95, force_explicit_load_transpose)
         ascend.passes.ttir.add_discrete_mask_access_conversion(pm, compile_on_910_95, compile_mode)
         ascend.passes.ttir.add_triton_to_annotation(pm)
-        ascend.passes.ttir.add_triton_to_unstructure(pm, compile_on_910_95, compile_mode)
+        # Purely discrete gather masks are faster on the SIMT template path
+        # unless bishengir metaop optimization is on (--enable-optimized-metaop).
+        keep_pure_discrete_gather_on_simt = not is_cann_version_at_least(9, 2, 0)
+        ascend.passes.ttir.add_triton_to_unstructure(pm, compile_on_910_95, compile_mode,
+                                                     keep_pure_discrete_gather_on_simt)
         ascend.passes.ttir.add_triton_to_hivm(pm)
         ascend.passes.ttir.add_triton_to_hfusion(pm, compile_on_910_95)
         ascend.passes.ttir.add_triton_to_llvm(pm)
         ascend.passes.ttir.add_bubble_up_operation(pm, compile_on_910_95)
         ascend.passes.ttir.add_triton_to_structure(pm, False, False, compile_on_910_95, force_explicit_load_transpose)
+        ascend.passes.ttir.add_mark_redundant_reduce_index(pm)
         ascend.passes.ttir.add_triton_to_linalg(pm, False, named_ops, False, enable_select_analysis, compile_on_910_95,
                                                 compile_mode)
         # MergeConcatLoadBuffer is A5-only; A6 must not be enabled by its register-based flag.
@@ -1168,6 +1173,9 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
                 "--enable-hfusion-compile=true",
                 "--enable-triton-kernel-compile=true",
             ]
+            if metadata.get("parallel_mode") == "mix_simd_simt":
+                num_warps = metadata.get("num_warps") or opt.num_warps
+                _compile_option_list += [f"--num-warps={num_warps}"]
             if getattr(opt, "enable_tla_mode", False):
                 _compile_option_list += ["--enable-tla-mode=true"]
             _compile_option_list += _full_row_copy_compile_options(metadata, npu_compiler_path)
@@ -1956,7 +1964,7 @@ class AscendBackend(BaseBackend):
         # The binder runs before parse_options. Normalize its option copy so
         # legacy selectors affect alignment specialization and the cache key.
         normalized = _remove_deprecated_npu_options(options, in_place=True)
-        return normalized.get("compile_mode") == "simt_only"
+        return normalized.get("compile_mode", NPUOptions.compile_mode) == "simt_only"
 
     def __init__(self, target: GPUTarget) -> None:
         super().__init__(target)

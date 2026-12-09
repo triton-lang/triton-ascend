@@ -28,6 +28,17 @@ def TritonToLinalg : Pass<"triton-to-linalg", "mlir::ModuleOp"> {
     ];
 }
 
+def MarkRedundantReduceIndex : Pass<"mark-redundant-reduce-index", "mlir::ModuleOp"> {
+    let summary = "Mark zero-based one-dimensional reduction index inputs as redundant";
+    let description = [{
+        Annotates indexed min/max reductions whose index input is directly
+        produced by a one-dimensional tt.make_range starting at zero with
+        hivm.redundant_reduce_index. Run before TritonToLinalg so the range
+        producer is still available. The input and result values are preserved.
+    }];
+    let constructor = "triton::createMarkRedundantReduceIndexPass()";
+}
+
 def MarkTensorKind : Pass<"mark-tensor-kind", "mlir::ModuleOp"> {
     let summary = "Mark tensor kind (INPUT/OUTPUT/INPUT_OUTPUT) on Triton function arguments";
     let constructor = "triton::createMarkTensorKindPass()";

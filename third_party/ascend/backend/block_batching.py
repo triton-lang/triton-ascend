@@ -124,11 +124,10 @@ def _available_vector_cores(fn, device):
     saved = cache.get("block_auto_vector_cores")
     if saved is None:
         from triton.runtime import driver
-        limit = os.getenv("NPU_DEVICE_LIMIT")
         properties = driver.active.utils.get_device_properties(device)
-        saved = (limit, properties["num_vectorcore"])
+        saved = properties["num_vectorcore"]
         cache["block_auto_vector_cores"] = saved
-    return saved[1]
+    return saved
 
 
 def _prepare_launch(fn, args, kwargs, grid, warmup, device, backend, binding=None):
@@ -180,6 +179,22 @@ def _prepare_launch(fn, args, kwargs, grid, warmup, device, backend, binding=Non
     # Decide before inspecting layouts or compiling anything to discover mode.
     if math.prod(extents) <= _available_vector_cores(fn, device):
         return baseline()
+    from triton.runtime.jit import compute_cache_key
+    kernels, key_cache = fn.device_caches[device][:2]
+    baseline_key = compute_cache_key(key_cache, specialization, _baseline_options(raw_options))
+    kernel = kernels.get(baseline_key + ":block_auto")
+    # A plain eager specialization also serves later grids. Do not trigger
+    # optional auto compilation merely because a warmed grid grows; existing
+    # automatic bundles retain their selection and grid-dependent CV policy.
+    if kernels.get(baseline_key) is not None and kernel is None:
+        return baseline()
+    if binding is not None:
+        binding["baseline_key"] = baseline_key
+        if not warmup and getattr(kernel, "_block_auto_static_decline", False):
+            # A TTIR refusal needs no new tensor-layout or JSON contract.
+            # Keep the bundle itself for launch hooks and public diagnostics.
+            binding["prepared"] = kernel
+            return baseline()
     arguments = {
         name: _argument(value)
         for (name, value), spec in zip(bound.items(), specialization)
@@ -340,7 +355,7 @@ class _BatchLaunchHandler:
             blocks = math.prod(grid)
             saved = fn.device_caches[device][1].get("block_auto_vector_cores")
             # Lists and callers without a bound runner retain the snapshot path.
-            if blocks == 1 or (saved is not None and blocks <= saved[1]):
+            if blocks == 1 or (saved is not None and blocks <= saved):
                 from .reuse.config import enabled
 
                 if not enabled():
@@ -350,7 +365,8 @@ class _BatchLaunchHandler:
         kwargs, grid, family = _prepare_launch(fn, args, kwargs, grid, warmup, device, backend, binding=binding)
         if binding and kwargs.get("block_batching_factor", 1) == 1:
             return jit_tail(args, kwargs, grid, warmup, device, stream, bound=binding["bound"],
-                            specialization=binding["specialization"], raw_options=_baseline_options(binding["options"]))
+                            specialization=binding["specialization"], raw_options=_baseline_options(binding["options"]),
+                            prepared=binding.get("prepared"))
         # Preserve pre-run hooks, cache identity and single callback evaluation
         # without adding a hook to the common JIT frontend.
         bind = None if warmup else lambda: fn.device_caches[device][4](*args, **kwargs)[0]
@@ -374,10 +390,7 @@ class _BatchLaunchHandler:
             baseline_key = None
             grid_key = None
             if binding:
-                from triton.runtime.jit import compute_cache_key
-
-                baseline_key = compute_cache_key(fn.device_caches[device][1], binding["specialization"],
-                                                 _baseline_options(binding["options"]))
+                baseline_key = binding["baseline_key"]
                 # Ordinary kernels and automatic bundles must never shadow each
                 # other when the same specialization crosses the core boundary.
                 memory_key = baseline_key + ":block_auto"
@@ -411,6 +424,27 @@ def get_launch_handler():
     return _launch_handler
 
 
+def _static_auto_decline(kernel):
+    """Only complete, deterministic VV refusals can skip launch preparation."""
+    from .block_batching_worker import _cacheable_decline
+
+    selection = kernel.block_auto_selection
+    plan = selection.get("candidate_plan", {})
+    candidates, declines = plan.get("candidates", ()), plan.get("declines", ())
+    if (not candidates or selection.get("selected_factor") != 1 or kernel.candidate is not None
+            or selection.get("failure_kind") or selection.get("compile_rejections")
+            or hasattr(kernel, "block_auto_cache_grid")
+            or any(row.get("cv") for row in selection.get("candidates", {}).values())):
+        return False
+    planned = {(p["axis"], p["factor"]) for p in candidates}
+    rejected = {(p["axis"], p["factor"]) for p in declines}
+    return planned == rejected and all(
+        _cacheable_decline({k: v
+                            for k, v in p.items()
+                            if k not in ("axis", "factor")})
+        for p in declines)
+
+
 def initialize_auto_kernel(cache, kernel):
     """Share identical automatic decisions within the native per-device cache.
 
@@ -427,6 +461,7 @@ def initialize_auto_kernel(cache, kernel):
         key = ("block_auto_kernel", kernel.hash, repr(kernel.block_batching), repr(kernel.block_auto_selection))
         kernel = cache.setdefault(key, kernel)
         kernel._init_handles()
+        kernel._block_auto_static_decline = _static_auto_decline(kernel)
         # Initialization may fail or replace a candidate with its baseline.
         # Remember the resolved object only after initialization succeeds.
         cache[initialized_key] = kernel

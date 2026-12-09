@@ -1,15 +1,15 @@
 name: DCO Check
 
 on:
-  pull_request_target:
+  pull_request:
 
 concurrency:
-  group: dco-check-${{ github.event.pull_request.number || github.sha }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: dco-check-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
-  pull-requests: write
+  pull-requests: read
 
 jobs:
   dco:
@@ -21,4 +21,4 @@ jobs:
         continue-on-error: true
         with:
           config: |
-            comment = true
+            comment = false

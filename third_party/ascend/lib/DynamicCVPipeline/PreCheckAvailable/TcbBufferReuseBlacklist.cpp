@@ -50,7 +50,7 @@ namespace {
 /// unsafe.
 using ModulePatternMatcher = bool (*)(ModuleOp module);
 
-static constexpr int64_t kPreProcessBwdBS128 = 128;
+static constexpr int64_t kPreProcessBwdTotalMatmulOutThreshold = 2 * 128 * 128;
 static constexpr const char *kPreProcessBwdKernelMerged =
     "pre_process_bwd_kernel_merged";
 
@@ -71,33 +71,24 @@ static bool matchesPreProcessBwdKernelMerged(ModuleOp module) {
     return false;
   }
 
-  bool hasMatmul = false;
-  bool allN128 = true;
-  bool has128x128 = false;
+  int64_t totalMatmulOutSize = 0;
   module.walk([&](linalg::MatmulOp matmulOp) -> WalkResult {
-    hasMatmul = true;
     ValueRange outs = matmulOp.getDpsInits();
     if (outs.empty()) {
-      allN128 = false;
       return WalkResult::advance();
     }
     auto outType = dyn_cast<RankedTensorType>(outs.front().getType());
-    if (!outType || outType.getRank() < 2) {
-      allN128 = false;
+    if (!outType) {
       return WalkResult::advance();
     }
-    if (outType.getShape()[1] != kPreProcessBwdBS128) {
-      allN128 = false;
-      return WalkResult::advance();
-    }
-    if (outType.getRank() == 2 &&
-        outType.getShape()[0] == kPreProcessBwdBS128) {
-      has128x128 = true;
+    int64_t numElements = outType.getNumElements();
+    if (numElements > 0) {
+      totalMatmulOutSize += numElements;
     }
     return WalkResult::advance();
   });
 
-  return (hasMatmul && allN128) || has128x128;
+  return totalMatmulOutSize > kPreProcessBwdTotalMatmulOutThreshold;
 }
 
 // Padded KDA (H == HV, K, dtype): shape2 (4, 64, f16),

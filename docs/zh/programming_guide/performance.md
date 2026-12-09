@@ -6,20 +6,20 @@
 
 ### 第1章GPU与NPU微架构差异：Triton算子开发迁移视角
 
-- 1.1执行模型与Grid映射：Warp调度 → 物理核绑定
+- 1.1执行模型与Grid映射
   - GPU：SIMT执行模型，32线程/Warp锁步执行
     - Grid与物理SM **解耦**：可启动远超SM数量的Block，硬件自动排队调度
     - `num_warps`控制每个Block的并行度，`num_stages`控制软件流水线深度
     - 开发者只需按逻辑任务量设置Grid（如`cdiv(N, BLOCK_SIZE)`），硬件负责调度
-  - NPU：SIMD执行模型（默认），一个Program绑定一个AI Core，无线程概念
-    - Grid与物理核**强绑定**：Grid规模超出物理核数时，Block需分批（轮转）调度，每次切换都会产生额外的设备侧开销（Block调度与参数装载、核内上下文初始化等）；且跨Block的存算流水线无法并行，前一个Block需排空流水线后，下一个Block才重新预热启动；
-    - `num_warps`在默认SIMD模式下**不参与分核**（NPU无Warp）；只有SIMT编译路径才映射为线程组大小（`num_warps × 32`线程）
-    - `num_stages`在Ascend上只映射为自动多缓冲开关：`1`关闭、非`1`值开启
-    - 开发者需主动查询核心数并将Grid对齐：`grid = (num_cores,)` + 核内for循环
+  - NPU：默认使用SIMD执行模型，Grid指定逻辑Program的数量
+    - 逻辑Program数可以超过物理核数。未启用AutoBlockify时，额外的Program需分轮调度，可能增加调度和核内初始化开销；
+    - `num_warps`在默认SIMD模式下**不参与分核**（NPU无Warp）；纯SIMT编译路径使用它设置线程组大小（`num_warps × 32`线程）
+    - 常规编译路径中，`num_stages=1`关闭自动多缓冲；其他值使用自动模式，`multibuffer=False`也会将其关闭
+    - 对于适用的kernel，AutoBlockify可在核内循环执行多个逻辑Program。开发者也可采用持久化分块，显式设置`grid = (num_cores,)`并在核内循环处理任务
   - **对Triton代码的影响**：
-    - 迁移第一步：SIMD kernel删除`num_warps`；`num_stages`若要保留，只应使用`1`/`2`，或改用语义更直接的`multibuffer`参数
-    - Grid设计从"逻辑分块"变为"物理核持久化"（Persistent Kernel，即用有限的program循环处理多个任务块）
-    - 纯Vector算子用`num_vectorcore`（910\_95为AI Core数的2倍），CV融合算子用`num_aicore`
+    - 迁移SIMD kernel时可省略`num_warps`；需要比较自动多缓冲开关时，可调优`multibuffer`
+    - 可按逻辑任务量设置Grid，也可针对实际shape比较持久化分块的性能
+    - 纯Vector算子用`num_vectorcore`，CV融合算子用`num_aicore`，均查询当前设备
 - 1.2片上存储管理：Shared Memory手动管理 → UB编译器管理
   - GPU：Shared Memory（48-164 KB/SM）由程序员手动控制
     - 通过`num_stages`隐式控制Shared Memory多缓冲深度
@@ -75,11 +75,11 @@
 
 ### 第3章Grid映射与分核策略：让所有核心都饱和
 
-> **核心理念**：NPU的Grid与物理核强绑定，分核策略直接决定硬件利用率。优化的第一步不是改算法，而是确保每个核心都有足够的工作量。
+> **核心理念**：Grid决定逻辑任务的数量。调优时应结合可用核数、每个任务的计算量和多轮调度的开销选择分块方式。
 >
-> **（1）Grid与物理核的强绑定关系。** GPU的Grid与物理SM解耦——开发者只需按逻辑任务量设置Grid（如`cdiv(N, BLOCK_SIZE)`），硬件自动排队调度，可以启动远超SM数量的Block（如A100有108个SM，但Grid可以是数万个Block），硬件的Block Scheduler负责将Block分配到空闲SM。NPU则完全不同：一个Program绑定一个AI Core，Grid与物理核**强绑定**。当Grid超出物理核数时，硬件分批调度（如910\_95有 \~40个AI Core，Grid=120时分3批执行），每批切换有额外的设备侧初始化开销（寄存器清零、流水线冲刷），核启动开销急剧增加。因此NPU上的最佳实践是Grid = 物理核数，让每个核通过核内循环持久化处理多个任务块。
+> **（1）Grid与物理核的映射。** GPU和NPU都可按逻辑任务数设置Grid，如`cdiv(N, BLOCK_SIZE)`。在NPU上，如果逻辑任务多于可用核，且未启用AutoBlockify，分轮执行可能增加调度和核内初始化开销。对于大量独立的小分块，可比较默认映射与持久化分块的性能：后者通常按可用核数启动Program，并在每个Program内循环处理多个分块。
 >
-> **（2）核心数查询API与核型选择。** NPU的AI Core包含1个Cube（矩阵乘单元）+ 2个Vector（向量计算单元）。设备属性暴露两种核心数：`num_aicore`对应`cube_core_num`（Cube核/AI Core数量）和`num_vectorcore`对应`vector_core_num`（Vector核数，910\_95上为AI Core数的2倍）。查询当前设备的核数：
+> **（2）核心数查询API与核型选择。** 在Atlas A2、A3训练系列等采用Cube/Vector分离架构的设备上，Cube核和Vector核是独立的执行资源。耦合架构则将Cube和Vector单元集成在同一AI Core中。按当前设备属性分别读取`num_aicore`（`cube_core_num`）和`num_vectorcore`（`vector_core_num`）：
 >
 > ```python
 > import torch
@@ -91,7 +91,7 @@
 > vector_num = properties["num_vectorcore"]
 > ```
 >
-> 选择规则：**纯Vector算子**（无`tl.dot`，如RMSNorm、RoPE、Softcap）使用`num_vectorcore`分核，充分利用2倍的Vector核数；**CV融合算子**（含`tl.dot`，如Flash Attention、Fused MatMul）使用`num_aicore`分核，因为Cube单元是计算瓶颈。选错核型会导致Vector算子只用一半Vector核，或CV算子无法启用Cube。
+> 在采用持久化分块时，**纯Vector算子**（如RMSNorm、RoPE、Softcap）按`num_vectorcore`分配工作；**CV融合算子**（如Flash Attention、Fused MatMul）按`num_aicore`分配工作。
 >
 > **（3）coreDim硬件约束。** NPU的Grid各维度乘积受`coreDim ≤ 65535 (UINT16_MAX)`硬件约束——这是硬件调度器用16位整数索引program\_id的限制。多维Grid（如`(blocks_m, q_head, batch)` = `(128, 32, 8)` = 32768）在head数和batch数较大时容易触及上限，编译报错`coreDim exceeds UINT16_MAX`。展平为一维`(NUM_CORES,)`可彻底规避此约束。
 
@@ -462,7 +462,7 @@
 
 > **核心理念**：NPU的最优BLOCK尺寸取决于UB容量、数据类型、矩阵形状和硬件架构的复杂交互，人工试错效率低下。Autotune让调优器自动搜索最优配置，是NPU算子调优的标准武器。
 >
-> **（1）Config内容差异。** GPU的`triton.Config`包含Tiling参数 + `num_stages`（软件流水线深度，1\~4）+ `num_warps`（线程束数量，4/8/16/32）。NPU上这些字段的语义不同：`num_warps`在默认SIMD模式下不影响分核，只有SIMT编译路径才映射为线程组大小；`num_stages`仅映射为自动多缓冲开关（`1`关闭、非`1`值开启；`max_autotune`只接受`[1, 2]`），而`triton.Config`未显式设置时默认是`3`，直接用于`max_autotune`会报错。NPU的流水线并行通过`multibuffer`（UB双缓冲）和核内`for`循环实现。NPU的Config也可以将编译参数（如`multibuffer`、`vf_fusion_mode`）作为搜索维度，但`num_warps`/`num_stages`不应再按GPU语义使用。
+> **（1）Config内容差异。** GPU的`triton.Config`包含Tiling参数 + `num_stages`（软件流水线深度，1\~4）+ `num_warps`（线程束数量，4/8/16/32）。NPU上这些字段的语义不同：`num_warps`在默认SIMD模式下不影响分核，纯SIMT编译路径使用它设置线程组大小。常规编译路径中，`num_stages=1`关闭自动多缓冲，其他值使用自动模式。`max_autotune`调优`num_stages`时仅接受`1`和`2`，应在基础配置或搜索列表中显式选择。NPU的流水线并行通过`multibuffer`（UB双缓冲）和核内`for`循环实现。将编译参数（如`multibuffer`、`vf_fusion_mode`）放入`triton.Config`的首个字典参数，即可搜索这些选项。
 >
 > **（2）候选值约束。** NPU的BLOCK候选值受UB容量硬约束——大BLOCK提升Cube利用率和数据复用，但超出UB容量则编译失败（`ub overflow`）。经验公式：`最大Tiling元素数 ≈ UB_SIZE / (dtype_bytes × buffer数量)`，例如，按A3的192 KiB估算，三个各含一份的FP16缓冲区最多容纳`196608 / (2 × 3) = 32768`个元素/缓冲区，还需为其他存活数据和对齐留出余量。此外，NPU的BLOCK值应满足32B对齐（FP16须为16的倍数），使用2的幂次值（32/64/128/256/512/1024/2048）天然满足对齐要求。非2的幂的值（如100、86）也可使用，但需确保对齐。
 >
@@ -599,10 +599,10 @@
   @triton.autotune(
       configs=[
           # try multibuffer and the supported vf_fusion_mode values for the same BLOCK
-          triton.Config({"BLOCK_M": 8}, multibuffer=True, vf_fusion_mode="max-parallel"),
-          triton.Config({"BLOCK_M": 8}, multibuffer=True, vf_fusion_mode="ub-aware-op"),
-          triton.Config({"BLOCK_M": 8}, multibuffer=False, vf_fusion_mode="max-parallel"),
-          triton.Config({"BLOCK_M": 8}, multibuffer=False, vf_fusion_mode="ub-aware-op"),
+          triton.Config({"BLOCK_M": 8, "multibuffer": True, "vf_fusion_mode": "max-parallel"}),
+          triton.Config({"BLOCK_M": 8, "multibuffer": True, "vf_fusion_mode": "ub-aware-op"}),
+          triton.Config({"BLOCK_M": 8, "multibuffer": False, "vf_fusion_mode": "max-parallel"}),
+          triton.Config({"BLOCK_M": 8, "multibuffer": False, "vf_fusion_mode": "ub-aware-op"}),
       ],
       key=["M", "N"],
   )
@@ -618,9 +618,9 @@
   ```python
   @triton.autotune(
       configs=[
-          triton.Config({"BLOCK_SIZE": 1024}, multibuffer=True),
-          triton.Config({"BLOCK_SIZE": 2048}, multibuffer=True),
-          triton.Config({"BLOCK_SIZE": 1024}, multibuffer=False),
+          triton.Config({"BLOCK_SIZE": 1024, "multibuffer": True}),
+          triton.Config({"BLOCK_SIZE": 2048, "multibuffer": True}),
+          triton.Config({"BLOCK_SIZE": 1024, "multibuffer": False}),
       ],
       key=["n"],            # n unchanged → disk cache hit, skip benchmark
       cache_results=True,   # key: enable disk cache
@@ -638,9 +638,9 @@
   {
     "key": [8192],
     "configs_timings": [
-      [{"kwargs": {"BLOCK_SIZE": 1024}, "multibuffer": true}, [0.023, 0.021, 0.030]],
-      [{"kwargs": {"BLOCK_SIZE": 2048}, "multibuffer": true}, [0.031, 0.029, 0.035]],
-      [{"kwargs": {"BLOCK_SIZE": 1024}, "multibuffer": false}, [0.040, 0.038, 0.045]]
+      [{"kwargs": {"BLOCK_SIZE": 1024, "multibuffer": true}}, [0.023, 0.021, 0.030]],
+      [{"kwargs": {"BLOCK_SIZE": 2048, "multibuffer": true}}, [0.031, 0.029, 0.035]],
+      [{"kwargs": {"BLOCK_SIZE": 1024, "multibuffer": false}}, [0.040, 0.038, 0.045]]
     ]
   }
   ```
@@ -747,7 +747,7 @@
 
 > **核心理念**：NPU的Cube和Vector是物理分离的两个执行单元——不优化则串行执行，流水线气泡严重。CV流水线优化的核心是让Cube和Vector并行工作，消除气泡。
 >
-> **（1）Cube/Vector分离架构与数据通路。** 910\_95的每个AI Core由1 Cube（矩阵乘单元）+ 2 Vector（向量计算单元）+ Scalar组成。`tl.dot`映射到Cube的`mmad`指令，数据路径是`GM →(MTE2)→ L1 →(MTE1)→ L0A/L0B → Cube → L0C →(fixpipe)→ UB`。关键点：Cube输出先写入 **L0C**（256KB，NZ格式——一种分块压缩格式），需 **fixpipe** 硬件流水线搬运到UB并完成格式转换（NZ→ND，即分块压缩→常规行优先）后Vector才能处理。fixpipe还支持**随路操作**（在搬运同时完成）：bias累加、精度转换（fp32→fp16）、转置——可替代后续Vector操作，是融合后处理的关键硬件特性。A5（910\_95）的fixpipe L0C→UB **直通**（零GM中转，单步完成）；A2（910B）的L0C→**GM**→UB（额外两次GM访问，性能损失显著）。
+> **（1）Cube/Vector分离架构与数据通路。** 在910\_95的1:2混合执行配置中，1个Cube核和2个Vector核协作，分别执行矩阵和向量计算。`tl.dot`映射到Cube的`mmad`指令，数据路径是`GM →(MTE2)→ L1 →(MTE1)→ L0A/L0B → Cube → L0C →(fixpipe)→ UB`。关键点：Cube输出先写入 **L0C**（256KB，NZ格式——一种分块压缩格式），需 **fixpipe** 硬件流水线搬运到UB并完成格式转换（NZ→ND，即分块压缩→常规行优先）后Vector才能处理。fixpipe还支持**随路操作**（在搬运同时完成）：bias累加、精度转换（fp32→fp16）、转置——可替代后续Vector操作，是融合后处理的关键硬件特性。A5（910\_95）的fixpipe L0C→UB **直通**（零GM中转，单步完成）；A2（910B）的L0C→**GM**→UB（额外两次GM访问，性能损失显著）。
 >
 > **（2）PIPE模型与串行执行问题。** NPU的硬件流水线用PIPE枚举标识：`PIPE_M`（Cube计算流水线）、`PIPE_V`（Vector计算流水线）、`PIPE_FIX`（fixpipe流水线）、`PIPE_MTE2`（GM→UB搬入）、`PIPE_MTE3`（UB→GM搬出）。不优化时，Cube计算（PIPE\_M）和Vector计算（PIPE\_V）串行执行——Vector必须等Cube的fixpipe（PIPE\_FIX）完成后才能开始，形成流水线气泡。
 >

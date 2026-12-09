@@ -4,11 +4,11 @@
 // of the second vector block is the last of the chain: its producer credit is
 // 1, the vector scope runs one round ahead of the cube scope instead of two.
 //
-// The credit is a property of the shape of the pipeline, but the rule is
-// enabled for the nsa_dkv kernel only: the lowering does not suit every
-// pipeline. The join block is the block that more than one producer block
-// feeds, the join edge is the edge of the producer that consumes cross core
-// data itself.
+// The credit is a property of the shape of the pipeline: the join block is the
+// block that more than one producer block feeds, the join edge is the edge of
+// the producer that consumes cross core data itself. The join block must end
+// the chain: a join block in the middle of a chain does not take the lowering
+// well, the pipeline needs the skew of the chain.
 //
 // The dependency chain of the modules of this test is:
 //   vector block 1 -> cube block 0 -> vector block 3 -> cube block 2
@@ -32,12 +32,19 @@
 // BASE-NEXT: %[[COND3:.*]] = arith.cmpi slt, %[[D3]], %[[C3]] : i32
 //
 // The second module has the same shape but another name: the credit of its
-// join edge stays the depth of its buffer.
+// join edge is 1 as well, the rule follows the shape of the pipeline and not
+// the name of the kernel.
 // BASE-LABEL: func.func @other_kernel
+// BASE:      %[[D8:.*]] = arith.subi %{{.*}}, %{{.*}} : i32
+// BASE-NEXT: %[[C8:.*]] = arith.constant 2 : i32
+// BASE-NEXT: %[[COND8:.*]] = arith.cmpi slt, %{{.*}}, %[[C8]] : i32
+// BASE:      %[[D9:.*]] = arith.subi %{{.*}}, %{{.*}} : i32
+// BASE-NEXT: %[[C9:.*]] = arith.constant 2 : i32
+// BASE-NEXT: %[[COND9:.*]] = arith.cmpi slt, %{{.*}}, %[[C9]] : i32
 // BASE:      %[[S2:.*]] = arith.cmpi sgt, %{{.*}}, %{{.*}} : i32
-// BASE-NEXT: %[[D4:.*]] = arith.subi %{{.*}}, %{{.*}} : i32
-// BASE-NEXT: %[[C4:.*]] = arith.constant 2 : i32
-// BASE-NEXT: %[[COND4:.*]] = arith.cmpi slt, %[[D4]], %[[C4]] : i32
+// BASE-NEXT: %[[D10:.*]] = arith.subi %{{.*}}, %{{.*}} : i32
+// BASE-NEXT: %[[C10:.*]] = arith.constant 1 : i32
+// BASE-NEXT: %[[COND10:.*]] = arith.cmpi slt, %{{.*}}, %[[C10]] : i32
 //
 // The third module has the same blocks but the vector block 1 does not feed the
 // cube block 2: it has a single producer then, no edge of the module is a

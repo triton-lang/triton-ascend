@@ -15,6 +15,9 @@
 // The join block has no join edge when the depth ties: every edge of it keeps the
 // credit of the depth of its buffer.
 //
+// The rule follows the shape of the pipeline, the name of the kernel does not
+// matter: the module of this test is not a kernel of the upstream repository.
+//
 // The dependency chain of the module of this test is:
 //   vector block 1 -> cube block 0 -> vector block 3
 //   vector block 1 -> cube block 4 -> vector block 3

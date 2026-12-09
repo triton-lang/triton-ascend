@@ -359,24 +359,6 @@ int UpdateConditionInfoPass::applyProducerCreditOverrides(
 // block of the chain.
 constexpr int kJoinEdgeCredit = 1;
 
-// The kernels the join edge credit is lowered for. The paged decode split and
-// the sparse gqa chunk prefill kernels become slower with the lowering, they
-// are not in the list.
-constexpr llvm::StringLiteral joinEdgeCreditKernel[] = {
-    "parallel_nsa_compression_bwd_kernel_dkv"};
-
-// Whether the join edge credit is lowered for the kernel of the module.
-static bool hasJoinEdgeCredit(ModuleOp module) {
-  for (Operation &op : module.getOps()) {
-    auto funcOp = llvm::dyn_cast<func::FuncOp>(&op);
-    if (!funcOp)
-      continue;
-    if (llvm::is_contained(joinEdgeCreditKernel, funcOp.getSymName()))
-      return true;
-  }
-  return false;
-}
-
 // The length of the longest path of the cross-core edges that ends in a block.
 static int getChainDepth(scf::IfOp block, ArrayRef<CrossCoreBlockEdge> edges,
                          DenseMap<scf::IfOp, int> &depths,
@@ -405,16 +387,9 @@ static int getChainDepth(scf::IfOp block, ArrayRef<CrossCoreBlockEdge> edges,
 
 // Lower the producer credit of the join edge of every cross-core chain.
 static void
-lowerJoinEdgeProducerCredit(ModuleOp module,
-                            SmallVectorImpl<CrossCoreBlockEdge> &edges) {
+lowerJoinEdgeProducerCredit(SmallVectorImpl<CrossCoreBlockEdge> &edges) {
   if (edges.empty())
     return;
-
-  // The rule is enabled for the nsa compression backward kernel only.
-  if (!hasJoinEdgeCredit(module)) {
-    LDBG("The join edge credit is not lowered for this kernel.\n");
-    return;
-  }
 
   // The blocks that consume the data of the other core.
   DenseSet<scf::IfOp> consumers;
@@ -589,7 +564,7 @@ int UpdateConditionInfoPass::buildCrossCoreBlockEdges(ModuleOp module) {
     edge.producerCredit = edge.bufferNum;
 
   // The join edge of the cross-core chains has a credit of its own.
-  lowerJoinEdgeProducerCredit(module, edges);
+  lowerJoinEdgeProducerCredit(edges);
 
   // The user may override the credit of an edge.
   if (applyProducerCreditOverrides(module, edges) !=

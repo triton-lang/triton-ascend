@@ -613,6 +613,8 @@ struct StageResourceCycles {
   double recurrenceGroupCriticalPath = 0.0;
   /// One-time intercept of the matching physical-group recurrence sweep.
   double recurrenceGroupStartup = 0.0;
+  /// Shared per-group uniform scalar load latency (not multiplied by F).
+  double uniformLoadLatency = 0.0;
   /// Candidate-specific measured incremental memory cost for one physical
   /// group.
   double continuousLoadGroup = 0.0;
@@ -948,6 +950,12 @@ struct StageCostTable {
   std::string simdGridStrideIndirectDotCompositionEvidence;
   int64_t simdIrregularTileLargeWorkingSetFullPhysicalMinimumBytes = 0;
   std::string simdIrregularTileCompletionEvidence;
+  int64_t simdRecurrenceLlcCapacityBytes = 0;
+  double simdRecurrenceColdHbmMissLatencyCycles = 0.0;
+  double simdRecurrenceColdHbmLatencyAmortizationBytes = 0.0;
+  int64_t simtRecurrenceLlcCapacityBytes = 0;
+  double simtRecurrenceColdHbmReadBytesPerCycle = 0.0;
+  double simtRecurrenceColdHbmMissLatencyCycles = 0.0;
   std::map<int64_t, std::map<int64_t, std::map<int64_t, double>>>
       simtGridStrideIndirectDotCompositionBodyResidualByFactorAndGeometry;
   std::map<int64_t, std::map<int64_t, std::map<int64_t, double>>>

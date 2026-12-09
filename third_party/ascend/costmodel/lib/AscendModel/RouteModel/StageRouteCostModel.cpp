@@ -456,6 +456,120 @@ genericPredicatedDotTailCredit(const LogicalStageCost &stage,
   return inactiveFraction * fullGroupDot;
 }
 
+static double
+genericPredicatedRecurrenceTailCredit(const LogicalStageCost &stage,
+                                      const StageImplementationCost &selected,
+                                      int64_t tailPrograms) {
+  if (selected.implementation.mode != StageMode::SIMT ||
+      selected.implementation.localScope ||
+      selected.implementation.superblockFactor <= 1 || tailPrograms <= 0 ||
+      stage.model != "loop_carried_recurrence" ||
+      selected.resources.recurrenceGroupCriticalPath > 0.0)
+    return 0.0;
+  const int64_t factor = selected.implementation.superblockFactor;
+  const int64_t active = std::min<int64_t>(tailPrograms, factor);
+  if (active >= factor)
+    return 0.0;
+  const int64_t iters = std::max<int64_t>(1, stage.iterationCount);
+  const double fullGroupIter =
+      std::max(0.0, selected.totalCycles - selected.resources.setup -
+                        selected.resources.recurrenceGroupStartup) /
+      static_cast<double>(iters);
+  const double recurrenceMemoryService =
+      selected.resources.load + selected.resources.store +
+      selected.resources.spill + selected.resources.atomic +
+      selected.resources.continuousLoadGroup +
+      selected.resources.continuousStoreGroup +
+      selected.resources.indirectLoadGroup + selected.resources.sharedLayout;
+  double oneProgramDependency =
+      selected.resources.criticalPath > 0.0
+          ? std::max(selected.resources.criticalPath + recurrenceMemoryService,
+                     selected.resources.issue)
+          : selected.resources.issue;
+  for (const StageImplementationCost &impl : stage.implementations) {
+    if (impl.implementation.mode == StageMode::SIMT &&
+        !impl.implementation.localScope &&
+        impl.implementation.superblockFactor == 1) {
+      const double f1Iter =
+          std::max(0.0, impl.totalCycles - impl.resources.setup -
+                            impl.resources.recurrenceGroupStartup) /
+          static_cast<double>(iters);
+      oneProgramDependency = std::max(oneProgramDependency, f1Iter);
+      break;
+    }
+  }
+  const double activeFraction =
+      static_cast<double>(active) / static_cast<double>(factor);
+  const double sharedLatency =
+      std::min(fullGroupIter, selected.resources.uniformLoadLatency);
+  const double scaledTailIter =
+      sharedLatency +
+      activeFraction * std::max(0.0, fullGroupIter - sharedLatency);
+  const double tailGroupIter =
+      std::min(fullGroupIter, std::max(oneProgramDependency, scaledTailIter));
+  return static_cast<double>(iters) *
+         std::max(0.0, fullGroupIter - tailGroupIter);
+}
+
+static double
+genericRecurrenceLlcMissPenalty(const StageCostTable &costTable,
+                                const LogicalStageCost &stage,
+                                const StageImplementationCost &selected,
+                                int64_t schedulingSlots, int64_t repetitions) {
+  if (stage.model != "loop_carried_recurrence" || stage.features.hasDot ||
+      selected.resources.recurrenceGroupCriticalPath > 0.0 ||
+      stage.workload.loadBytes <= 0.0 || stage.workload.loadOperations <= 0.0 ||
+      repetitions <= 0)
+    return 0.0;
+  const bool isSimd = selected.implementation.mode == StageMode::SIMD;
+  const int64_t llcBytes = isSimd ? costTable.simdRecurrenceLlcCapacityBytes
+                                  : costTable.simtRecurrenceLlcCapacityBytes;
+  if (llcBytes <= 0)
+    return 0.0;
+  const int64_t concurrentPrograms =
+      std::min<int64_t>(std::max<int64_t>(1, costTable.logicalProgramCountHint),
+                        std::max<int64_t>(1, schedulingSlots));
+  const int64_t iters = std::max<int64_t>(1, stage.iterationCount);
+  const double activeWaveReadBytes = static_cast<double>(concurrentPrograms) *
+                                     static_cast<double>(iters) *
+                                     stage.workload.loadBytes;
+  if (activeWaveReadBytes <= static_cast<double>(llcBytes))
+    return 0.0;
+  const double ratio = static_cast<double>(llcBytes) / activeWaveReadBytes;
+  const double missFraction = std::max(0.0, 1.0 - ratio * ratio);
+  if (missFraction <= 0.0)
+    return 0.0;
+  double extraPerIter = 0.0;
+  if (isSimd) {
+    if (costTable.simdRecurrenceColdHbmMissLatencyCycles <= 0.0)
+      return 0.0;
+    const double bytesPerLoad =
+        stage.workload.loadBytes / stage.workload.loadOperations;
+    const double amortBytes =
+        costTable.simdRecurrenceColdHbmLatencyAmortizationBytes > 0.0
+            ? costTable.simdRecurrenceColdHbmLatencyAmortizationBytes
+            : 4096.0;
+    const double unhiddenFactor =
+        bytesPerLoad > 0.0 ? std::min(1.0, amortBytes / bytesPerLoad) : 1.0;
+    extraPerIter = missFraction * stage.workload.loadOperations *
+                   costTable.simdRecurrenceColdHbmMissLatencyCycles *
+                   unhiddenFactor;
+  } else {
+    if (costTable.simtRecurrenceColdHbmReadBytesPerCycle <= 0.0)
+      return 0.0;
+    const double coldLoadCycles =
+        stage.workload.loadOperations *
+            costTable.simtRecurrenceColdHbmMissLatencyCycles +
+        stage.workload.loadBytes /
+            costTable.simtRecurrenceColdHbmReadBytesPerCycle;
+    const double l2LoadCycles =
+        selected.resources.load + selected.resources.continuousLoadGroup;
+    extraPerIter = missFraction * std::max(0.0, coldLoadCycles - l2LoadCycles);
+  }
+  return static_cast<double>(repetitions) * static_cast<double>(iters) *
+         extraPerIter;
+}
+
 } // namespace
 
 llvm::StringRef mlir::ascend::stringifyStageMode(StageMode mode) {
@@ -3430,6 +3544,8 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
           scaledStageCycles =
               std::max(setup, scaledStageCycles -
                                   genericPredicatedDotTailCredit(
+                                      stage, *selected, schedule.tailPrograms) -
+                                  genericPredicatedRecurrenceTailCredit(
                                       stage, *selected, schedule.tailPrograms));
         scaledHandoffCycles *= repetitions;
       }
@@ -3457,6 +3573,8 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
           scaledStageCycles =
               std::max(setup, scaledStageCycles -
                                   genericPredicatedDotTailCredit(
+                                      stage, *selected, schedule.tailPrograms) -
+                                  genericPredicatedRecurrenceTailCredit(
                                       stage, *selected, schedule.tailPrograms));
         }
         scaledHandoffCycles *= schedule.wholeIterations;
@@ -3493,6 +3611,15 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
     if (priceParentClasses && (stage.features.insideAutoBlockifyV1Loop ||
                                stage.model == "auto_blockify_loop"))
       plan.cyclesPerLogicalProgram += fullBody + unscaledHandoffCycles[index];
+    if (stage.model == "loop_carried_recurrence" &&
+        (plan.candidate == StageKernelRouteKind::AllSIMD ||
+         plan.candidate == StageKernelRouteKind::AllSIMT)) {
+      const int64_t llcReps = plan.candidate == StageKernelRouteKind::AllSIMD
+                                  ? schedule.programsPerSlot
+                                  : schedule.wholeIterations;
+      scaledStageCycles += genericRecurrenceLlcMissPenalty(
+          costTable, stage, *selected, schedule.slots, llcReps);
+    }
     scaledStageCycles += scaledHandoffCycles;
     plan.logicalStageCycles[index] = scaledStageCycles;
     plan.scopeHandoffCycles[index] = scaledHandoffCycles;

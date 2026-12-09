@@ -12,7 +12,7 @@ These labels track where an issue stands in the workflow.
 |-----------------|----------------------------------------------------------------------------------------------------------------------------------|
 | `triage review` | Newly filed or unseen issue awaiting initial assessment by a maintainer                                                          |
 | `triaged`       | Assessment complete; type, priority, and module have been determined                                                             |
-| `wait-feedback` | Blocked on an external dependency or awaiting a response before work can proceed; a new comment automatically removes this label |
+| `wait-feedback` | Blocked on an external dependency or awaiting a response. |
 | `tracking`      | Long-lived issue for ongoing or routine work (e.g., phased deprecation, upstream alignment)                                      |
 | `resolved`      | Resolution has been provided (merged PR or non-code answer) and the issue may remain open briefly for confirmation before close  |
 | `stale`         | Applied automatically to inactive `resolved` / `wait-feedback` issues as the final warning before auto-closure                   |
@@ -51,7 +51,7 @@ These labels describe the nature of the issue.
 
 ## 2. Workflow
 
-![Issue workflow from initial review through classification, tracking and closure](./images/issue_label_workflow.png)
+![Issue workflow from initial review through classification, tracking and closure](../figures/issue_label_workflow.png)
 
 ### Phase 1 — First Response
 
@@ -66,8 +66,8 @@ After a thorough review of the issue content:
 
 - Verify and apply the appropriate **issue type** label (`bug`, `feature request`, `RFC`, `question`, `documentation`, `installation`, `performance`, etc.).
 - Handle terminal states:
-    - For duplicates, apply the `duplicated` label, provide an explanation and a link to the existing issue or PR. If there are no further questions, close the issue.
-    - For invalid and wontfix reports, provide an explanation, apply the `invalid` or `wontfix` with `resolved` label, and close the issue. The issue creator can comment or request to reopen if they have further questions.
+  - For duplicates, apply the `duplicated` label, provide an explanation and a link to the existing issue or PR. If there are no further questions, close the issue.
+  - For invalid and wontfix reports, provide an explanation, apply the `invalid` or `wontfix` with `resolved` label, and close the issue. The issue creator can comment or request to reopen if they have further questions.
 - Once an issue marked `triage review` has been assessed and classified, replace that label with `triaged`.
 - Optionally apply a **priority** label (`high`, `medium`, or `low`).
 - If community contributions are welcome, apply `help wanted`. For well-scoped beginner-friendly tasks, also apply `good first issue`.
@@ -77,8 +77,7 @@ After a thorough review of the issue content:
 After triage, the issue moves into tracking and implementation:
 
 - Keep the issue in progress until it is resolved through a merged PR or another confirmed resolution path.
-- For work that spans multiple releases or is handled incrementally (e.g., API deprecation, upstream alignment), apply `tracking` so maintainers can mark progress without closing the issue prematurely. Issues that only carry `tracking` (without `resolved` or `wait-feedback`) are not auto-staled.
+- For work that spans multiple releases or is handled incrementally (e.g., API deprecation, upstream alignment), apply `tracking` so maintainers can mark progress without closing the issue prematurely.
 - Once a resolution is ready, apply `resolved` (optionally keep the issue open briefly for confirmation), ideally with a reference to the merged PR or a short explanation. Close manually after confirmation, or let automation close it.
-- Apply `wait-feedback` when blocked on the reporter or an external party. A new comment on the issue removes `wait-feedback` automatically.
-- **Automatic `stale` (issues):** only open issues labeled `resolved` or `wait-feedback` with **7 days** of inactivity are marked `stale`. After another **14 days** without activity they are closed. Other open issues are not auto-staled by this policy. Commenting removes `stale` and the corresponding `resolved` / `wait-feedback` label.
-- **Automatic `stale` (PRs):** unchanged — PRs are marked `stale` after **45 days** of inactivity and closed after another **14 days** (`P0` and `WIP` are exempt).
+- When the issue is blocked on the reporter or an external party, add `wait-feedback`.
+- **Automatic `stale` (issues):** only open issues labeled `resolved` or `wait-feedback` with **7 days** of inactivity are marked `stale`. After another **14 days** without activity they are closed. Other open issues are not auto-staled by this policy. A comment that does not start with `/wait-feedback` removes `wait-feedback` immediately. On the next stale run, an update also removes `stale` and the matching `resolved` or `wait-feedback` label.

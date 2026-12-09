@@ -2,6 +2,7 @@
 
 #include "AscendModel/RouteModel/StageRouteCostModel.h"
 #include "AscendModel/RouteModel/Models/ContiguousMemoryCostModel.h"
+#include "AscendModel/RouteModel/Models/LoopCarriedRecurrenceCostModel.h"
 #include "llvm/Support/MathExtras.h"
 
 #include "llvm/ADT/STLExtras.h"
@@ -812,6 +813,8 @@ llvm::json::Object StageMemoryAccess::toJSON() const {
       {"store", store},
       {"masked", masked},
       {"address_depends_on_loaded_index", addressDependsOnLoadedIndex},
+      {"address_varies_across_loop", addressVariesAcrossLoop},
+      {"address_depends_on_loop_carried_data", addressDependsOnLoopCarriedData},
       {"address_has_non_affine_tensor_computation",
        addressHasNonAffineTensorComputation},
       {"address_has_tensor_control_flow_selection",
@@ -3430,6 +3433,8 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
           scaledStageCycles =
               std::max(setup, scaledStageCycles -
                                   genericPredicatedDotTailCredit(
+                                      stage, *selected, schedule.tailPrograms) -
+                                  computePredicatedRecurrenceTailCredit(
                                       stage, *selected, schedule.tailPrograms));
         scaledHandoffCycles *= repetitions;
       }
@@ -3457,6 +3462,8 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
           scaledStageCycles =
               std::max(setup, scaledStageCycles -
                                   genericPredicatedDotTailCredit(
+                                      stage, *selected, schedule.tailPrograms) -
+                                  computePredicatedRecurrenceTailCredit(
                                       stage, *selected, schedule.tailPrograms));
         }
         scaledHandoffCycles *= schedule.wholeIterations;
@@ -3493,6 +3500,15 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
     if (priceParentClasses && (stage.features.insideAutoBlockifyV1Loop ||
                                stage.model == "auto_blockify_loop"))
       plan.cyclesPerLogicalProgram += fullBody + unscaledHandoffCycles[index];
+    if (stage.model == "loop_carried_recurrence" &&
+        (plan.candidate == StageKernelRouteKind::AllSIMD ||
+         plan.candidate == StageKernelRouteKind::AllSIMT)) {
+      const int64_t llcReps = plan.candidate == StageKernelRouteKind::AllSIMD
+                                  ? schedule.programsPerSlot
+                                  : schedule.wholeIterations;
+      scaledStageCycles += computeRecurrenceLlcMissPenalty(
+          costTable, stage, *selected, schedule.slots, llcReps);
+    }
     scaledStageCycles += scaledHandoffCycles;
     plan.logicalStageCycles[index] = scaledStageCycles;
     plan.scopeHandoffCycles[index] = scaledHandoffCycles;

@@ -2091,6 +2091,42 @@ static void readStageResources(ProfileJSONReader &reader,
           &profile.recurrenceReductionGroupCyclesByFactorAndLaneSteps},
          {"reduction_group_startup_system_cycle_measurements",
           &profile.recurrenceReductionGroupStartupCyclesByFactorAndLaneSteps}});
+    if (const auto *barriers = recurrence->getObject(
+            "cross_warp_reduction_barrier_system_cycles_by_warps")) {
+      for (const auto &entry : *barriers) {
+        int64_t warps = 0;
+        if (!entry.first.str().empty() &&
+            !llvm::StringRef(entry.first).getAsInteger(10, warps) &&
+            warps > 0) {
+          if (auto val = entry.second.getAsNumber())
+            profile.crossWarpReductionBarrierCyclesByWarps[warps] = *val;
+        }
+      }
+    }
+    if (const auto *spillRates = recurrence->getObject(
+            "spill_transactions_per_system_cycle_by_warps")) {
+      for (const auto &entry : *spillRates) {
+        int64_t warps = 0;
+        if (!entry.first.str().empty() &&
+            !llvm::StringRef(entry.first).getAsInteger(10, warps) &&
+            warps > 0) {
+          if (auto val = entry.second.getAsNumber())
+            profile.spillTransactionsPerCycleByWarps[warps] = *val;
+        }
+      }
+    }
+    if (auto llcBytes = recurrence->getInteger("llc_capacity_bytes"))
+      if (*llcBytes > 0)
+        profile.recurrenceLlcCapacityBytes = *llcBytes;
+    profile.recurrenceColdHbmReadBytesPerCycle = reader.optionalNumber(
+        *recurrence, "cold_hbm_read_bytes_per_system_cycle",
+        profile.recurrenceColdHbmReadBytesPerCycle);
+    profile.recurrenceColdHbmMissLatencyCycles = reader.optionalNumber(
+        *recurrence, "cold_hbm_miss_latency_system_cycles",
+        profile.recurrenceColdHbmMissLatencyCycles);
+    profile.recurrenceColdHbmLatencyAmortizationBytes = reader.optionalNumber(
+        *recurrence, "cold_hbm_latency_amortization_bytes",
+        profile.recurrenceColdHbmLatencyAmortizationBytes);
     if (const auto *completion =
             recurrence->getObject("single_result_row_reduction_completion")) {
       const std::string path =

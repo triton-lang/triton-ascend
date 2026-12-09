@@ -244,16 +244,15 @@ def mmad(a, b, acc, transpose_a=False, transpose_b=False, clear_accum=False, uni
     if bias is not None:
         if not isinstance(bias, buffer) or bias.space != "l1":
             raise ValueError("tla.mmad bias must be an L1 buffer")
-        if a.dtype != float32 or bias.dtype != float32 or bias.shape != (n,):
+        if a.dtype != float32 or bias.dtype != float32 or bias.shape != (n, ):
             raise ValueError("tla.mmad FP32 bias must have shape (real_n,) and match FP32 operands")
-        if bias.strides != (1,):
+        if bias.strides != (1, ):
             raise ValueError("tla.mmad bias must have compact physical strides")
         if not clear_accum:
             raise ValueError("tla.mmad bias requires clear_accum=True")
         bias_args["per_channel_bias"] = bias.handle
     unit_flag_ctrl, unit_flag_group_id = _unit_flag_args(unit_flag_ctrl, unit_flag_group_id)
-    _semantic.builder.create_hivm_mmadl1(a.handle, b.handle, acc.handle,
-                                         init_condition=clear_accum, real_m=m, real_k=k,
+    _semantic.builder.create_hivm_mmadl1(a.handle, b.handle, acc.handle, init_condition=clear_accum, real_m=m, real_k=k,
                                          real_n=n, transpose_b=transpose_b, unit_flag_ctrl=unit_flag_ctrl,
                                          unit_flag_group_id=unit_flag_group_id, transpose_a=transpose_a, **bias_args)
 
@@ -353,8 +352,7 @@ def mmad_l0(a, b, acc, *, m, n, k, bias=None, clear_accum=False, disable_gemv=Tr
     _check_mmad_l0_buffer(b, "b", "l0b", dtype, (k // c0, n // 16, 16, c0), 64 * 1024, 512)
     if a.dtype != b.dtype:
         raise ValueError("tla.cube.mmad_l0 a and b must have same dtype")
-    _check_mmad_l0_buffer(acc, "acc", "l0c", int32 if i8 else float32,
-                          (n // 16, m // 16, 16, 16), 256 * 1024, 1024)
+    _check_mmad_l0_buffer(acc, "acc", "l0c", int32 if i8 else float32, (n // 16, m // 16, 16, 16), 256 * 1024, 1024)
     bias = _unwrap_if_constexpr(bias)
     if i8 and bias is not None:
         raise ValueError("tla.cube.mmad_l0 int8 does not support bias")

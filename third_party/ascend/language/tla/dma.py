@@ -554,12 +554,10 @@ def load_gm_to_ub(src, dst, params=None, _semantic=None):
             for value in (p.pad_mode, p.pad_value, p.left_padding_num, p.right_padding_num)):
         raise ValueError("valid_extent requires an unpadded GM-to-UB copy")
     src_handle, dst_handle = _dma_prefix_handles(src, dst, p.valid_extent, _semantic)
-    _semantic.builder.create_tla_load(
-        src_handle, dst_handle, eviction, raw_mode,
-        _enum_attr(p.pad_mode, PadMode, "padmode", _semantic),
-        _scalar(p.pad_value, _semantic, src.dtype),
-        _scalar(p.left_padding_num, _semantic),
-        _scalar(p.right_padding_num, _semantic))
+    _semantic.builder.create_tla_load(src_handle, dst_handle, eviction, raw_mode,
+                                      _enum_attr(p.pad_mode, PadMode, "padmode", _semantic),
+                                      _scalar(p.pad_value, _semantic, src.dtype),
+                                      _scalar(p.left_padding_num, _semantic), _scalar(p.right_padding_num, _semantic))
 
 
 @builtin

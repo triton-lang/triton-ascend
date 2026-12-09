@@ -20,8 +20,7 @@ def load_cache(X, Y, CACHE: tl.constexpr, POLICY: tl.constexpr):
 
 @pytest.mark.parametrize("cache", (None, 0, 4, 15))
 def test_ir(cache):
-    module, ctx = compile_offline(load_cache, dict(X="*fp16", Y="*fp16"),
-                                  dict(CACHE=cache, POLICY=None))
+    module, ctx = compile_offline(load_cache, dict(X="*fp16", Y="*fp16"), dict(CACHE=cache, POLICY=None))
     text = str(lower_offline(module, ctx))
     if cache is None:
         assert "hivm.l2_cache_mode" not in text
@@ -32,11 +31,9 @@ def test_ir(cache):
 @pytest.mark.parametrize("cache", (-1, 7, 16))
 def test_reject_invalid_control(cache):
     with pytest.raises(Exception, match="l2_cache_ctrl must be in 0-6 or 8-15"):
-        compile_offline(load_cache, dict(X="*fp16", Y="*fp16"),
-                        dict(CACHE=cache, POLICY=None))
+        compile_offline(load_cache, dict(X="*fp16", Y="*fp16"), dict(CACHE=cache, POLICY=None))
 
 
 def test_reject_conflicting_policy():
     with pytest.raises(Exception, match="l2_cache_ctrl and eviction_policy are mutually exclusive"):
-        compile_offline(load_cache, dict(X="*fp16", Y="*fp16"),
-                        dict(CACHE=4, POLICY=tla.EvictionPolicy.EvictLast))
+        compile_offline(load_cache, dict(X="*fp16", Y="*fp16"), dict(CACHE=4, POLICY=tla.EvictionPolicy.EvictLast))

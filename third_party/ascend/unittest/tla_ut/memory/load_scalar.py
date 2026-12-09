@@ -34,20 +34,19 @@ from utils.tla_test_utils import compile_offline, lower_offline
 @tla.jit
 def scalar_lookup(X, I, Y, STATIC: tl.constexpr):
     with tla.scope.vector():
-        entries = tla.alloc((8,), tl.int32)
-        tla.load_gm_to_ub(tla.view(X, (8,)), entries)
+        entries = tla.alloc((8, ), tl.int32)
+        tla.load_gm_to_ub(tla.view(X, (8, )), entries)
         tla.sync.set_flag(tla.sync.PIPE.MTE2, tla.sync.PIPE.S, 0)
         tla.sync.wait_flag(tla.sync.PIPE.MTE2, tla.sync.PIPE.S, 0)
         i = tl.load(I) if STATIC < 0 else STATIC
-        tla.store_scalar(tla.view(Y, (1,)), tla.load_scalar(entries, (i,)))
+        tla.store_scalar(tla.view(Y, (1, )), tla.load_scalar(entries, (i, )))
 
 
 def test_scalar_lookup():
     signature = {"X": "*i32", "I": "*i32", "Y": "*i32"}
     module, ctx = compile_offline(scalar_lookup, signature, {"STATIC": -1})
     lowered = str(lower_offline(module, ctx))
-    assert any("memref.load" in line and "#hivm.address_space<ub>" in line
-               for line in lowered.splitlines())
+    assert any("memref.load" in line and "#hivm.address_space<ub>" in line for line in lowered.splitlines())
 
 
 def test_scalar_lookup_checks_static_bounds():

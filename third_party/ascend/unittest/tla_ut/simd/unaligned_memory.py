@@ -12,20 +12,20 @@ from utils.tla_test_utils import compile_offline
 @tla.jit
 def unaligned_prefix(X, Y, COUNT: tl.constexpr, MODE: tl.constexpr):
     with tla.scope.vector():
-        src = tla.alloc((160,), tl.bfloat16)
-        dst = tla.alloc((160,), tl.bfloat16)
-        tla.load_gm_to_ub(tla.view(X, (160,)), src)
+        src = tla.alloc((160, ), tl.bfloat16)
+        dst = tla.alloc((160, ), tl.bfloat16)
+        tla.load_gm_to_ub(tla.view(X, (160, )), src)
         with tla.scope.simd():
             if MODE == "distribution":
-                value = tla.simd.vlds(src, (1,), dist="UNPK_B16", unaligned=True)
+                value = tla.simd.vlds(src, (1, ), dist="UNPK_B16", unaligned=True)
             else:
-                value = tla.simd.vlds(src, (1,), unaligned=True)
+                value = tla.simd.vlds(src, (1, ), unaligned=True)
             if MODE == "mask":
                 mask = tla.simd.pge(1, 128)
-                tla.simd.vsts(dst, (3,), value, dist="NORM_B16", mask=mask, unaligned_count=COUNT)
+                tla.simd.vsts(dst, (3, ), value, dist="NORM_B16", mask=mask, unaligned_count=COUNT)
             else:
-                tla.simd.vsts(dst, (3,), value, dist="NORM_B16", unaligned_count=COUNT)
-        tla.store_ub_to_gm(dst, tla.view(Y, (160,)))
+                tla.simd.vsts(dst, (3, ), value, dist="NORM_B16", unaligned_count=COUNT)
+        tla.store_ub_to_gm(dst, tla.view(Y, (160, )))
 
 
 @pytest.mark.parametrize("count", (1, 37, 128))

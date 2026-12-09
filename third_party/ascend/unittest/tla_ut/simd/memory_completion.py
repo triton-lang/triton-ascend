@@ -87,9 +87,10 @@ def constants(case, base):
 @pytest.mark.parametrize("case", CASES)
 def test_ir(case):
     op, _, sig, width = case
-    module, _ = compile_offline(memory_completion, dict(X=f"*{sig}", I="*u16" if op == "vscatter16" else "*u32",
-                                                        M=f"*i{width}", D=f"*{sig}",
-                                                        O=f"*{sig}"), constants(case, 32))
+    module, _ = compile_offline(
+        memory_completion,
+        dict(X=f"*{sig}", I="*u16" if op == "vscatter16" else "*u32", M=f"*i{width}", D=f"*{sig}", O=f"*{sig}"),
+        constants(case, 32))
     text = str(module)
     expected = {
         "vcadd": "ave.hir.reduction", "vld2": "ave.hir.vdintlv", "vgatherb": "ave.hir.vgatherb", "vscatter":

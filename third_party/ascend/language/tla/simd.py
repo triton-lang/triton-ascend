@@ -1250,8 +1250,8 @@ def vlds(ptr, offsets=None, *, dist=LOAD_DIST.NORM, elem=None, unaligned=False, 
     unaligned = _unwrap_if_constexpr(unaligned)
     if type(unaligned) is not bool:
         raise TypeError("vlds unaligned must be a compile-time bool")
-    if unaligned and (ptr.space != "ub" or elem_ty != ptr.dtype
-                      or elem_tag not in ("f16", "bf16", "f32") or dist != "NORM"):
+    if unaligned and (ptr.space != "ub" or elem_ty != ptr.dtype or elem_tag not in ("f16", "bf16", "f32")
+                      or dist != "NORM"):
         raise ValueError("unaligned vlds requires NORM and matching FP16, BF16 or FP32 UB types")
     builder = _semantic.builder
     handle = builder.create_simd_vlds(base, indices, elem_tag, lanes, dist)

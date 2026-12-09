@@ -19,13 +19,13 @@ def sort_f32_with_index(src, values, indices, scratch, _semantic=None):
     for operand, dtype in operands:
         if not isinstance(operand, buffer):
             raise TypeError("sort_f32_with_index expects four TLA buffers")
-        if (operand.space != "ub" or operand.dtype != dtype or operand.offset != 0
-                or len(operand.shape) != 1 or operand.strides != (1,)):
+        if (operand.space != "ub" or operand.dtype != dtype or operand.offset != 0 or len(operand.shape) != 1
+                or operand.strides != (1, )):
             raise ValueError("sort_f32_with_index expects contiguous, zero-offset 1D UB buffers")
 
     width, = src.shape
     if width <= 0 or width % 32 or values.shape != src.shape or indices.shape != src.shape:
         raise ValueError("sort_f32_with_index requires matching lengths that are multiples of 32")
-    if scratch.shape != (4 * width,):
+    if scratch.shape != (4 * width, ):
         raise ValueError("sort_f32_with_index requires four FP32 scratch words per input")
     _semantic.builder.create_tla_sort_f32_with_index(src.handle, values.handle, indices.handle, scratch.handle)

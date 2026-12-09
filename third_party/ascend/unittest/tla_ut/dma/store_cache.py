@@ -20,8 +20,7 @@ def store_cache(X, Y, CACHE: tl.constexpr, ATOMIC: tl.constexpr):
 
 @pytest.mark.parametrize("cache", (None, 0, 8))
 def test_ir(cache):
-    module, ctx = compile_offline(store_cache, dict(X="*fp16", Y="*fp16"),
-                                  dict(CACHE=cache, ATOMIC=None))
+    module, ctx = compile_offline(store_cache, dict(X="*fp16", Y="*fp16"), dict(CACHE=cache, ATOMIC=None))
     text = str(lower_offline(module, ctx))
     if cache is None:
         assert "hivm.l2_cache_mode" not in text
@@ -29,9 +28,8 @@ def test_ir(cache):
         assert f"hivm.l2_cache_mode = {cache} : i32" in text
 
 
-@pytest.mark.parametrize("cache,atomic,message", ((7, None, "must be 0, 1, 2, 4 or 8"),
-                                                    (8, tla.AtomicKind.ADD, "requires a non-atomic store")))
+@pytest.mark.parametrize("cache,atomic,message",
+                         ((7, None, "must be 0, 1, 2, 4 or 8"), (8, tla.AtomicKind.ADD, "requires a non-atomic store")))
 def test_invalid(cache, atomic, message):
     with pytest.raises(Exception, match=message):
-        compile_offline(store_cache, dict(X="*fp16", Y="*fp16"),
-                        dict(CACHE=cache, ATOMIC=atomic))
+        compile_offline(store_cache, dict(X="*fp16", Y="*fp16"), dict(CACHE=cache, ATOMIC=atomic))

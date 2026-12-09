@@ -130,12 +130,21 @@ def _available_vector_cores(fn, device):
     return saved
 
 
+def _auto_cache_key(cache, family, extents):
+    # CV selection depends on grid occupancy. VV reuses one specialization.
+    selected = cache.get(("block_auto_cache_grid", family))
+    if selected is None or selected == extents:
+        return family
+    return f"{family}:block_auto_cache_grid={extents}"
+
+
 def _prepare_launch(fn, args, kwargs, grid, warmup, device, backend, binding=None):
     """Resolve the automatic launch contract before the ordinary JIT lookup.
 
     ``binding`` optionally collects the argument binding performed here. It is
     taken before any option is injected, so it carries the ordinary cache
     identity, and it stays empty on paths that must not bind, such as capture.
+    ``prebound`` reuses a binding already taken for the same arguments.
     """
     if "block_batching_factor" in fn.arg_names or kwargs.get("block_batching_factor", "auto") != "auto":
         return kwargs, grid, None
@@ -182,14 +191,28 @@ def _prepare_launch(fn, args, kwargs, grid, warmup, device, backend, binding=Non
     from triton.runtime.jit import compute_cache_key
     kernels, key_cache = fn.device_caches[device][:2]
     baseline_key = compute_cache_key(key_cache, specialization, _baseline_options(raw_options))
-    kernel = kernels.get(baseline_key + ":block_auto")
+    family_key = baseline_key + ":block_auto"
+    kernel = kernels.get(family_key)
     # A plain eager specialization also serves later grids. Do not trigger
     # optional auto compilation merely because a warmed grid grows; existing
     # automatic bundles retain their selection and grid-dependent CV policy.
-    if kernels.get(baseline_key) is not None and kernel is None:
+    if kernel is None and (plain := kernels.get(baseline_key)) is not None:
+        if binding is not None and not warmup:
+            binding["prepared"] = plain
         return baseline()
     if binding is not None:
         binding["baseline_key"] = baseline_key
+        if not warmup and kernel is not None:
+            kernel = kernels.get(_auto_cache_key(key_cache, family_key, extents))
+            initialized = (key_cache.get(
+                ("block_auto_initialized", kernel)) if isinstance(kernel, BatchKernel) else None)
+            if (initialized is not None and initialized.candidate is not None
+                    and not initialized.block_auto_selection.get("failure_kind")
+                    and not initialized.block_auto_selection.get("compile_rejections")):
+                binding["prepared"] = initialized
+                # A cache hit still represents the caller's automatic request.
+                options = kwargs if "block_batching_factor" in kwargs else dict(kwargs, block_batching_factor="auto")
+                return options, grid, None
         if not warmup and getattr(kernel, "_block_auto_static_decline", False):
             # A TTIR refusal needs no new tensor-layout or JSON contract.
             # Keep the bundle itself for launch hooks and public diagnostics.
@@ -267,6 +290,131 @@ class _BaselineFuture:
         return baseline
 
 
+def _make_warm_binding(fn, backend, binder, args, kwargs, bound, specialization, options, memory_key):
+    """Keep scalar defaults and native type decisions, never live tensors."""
+    from operator import itemgetter
+    from struct import pack
+
+    from torch import Tensor
+    from triton._C.libtriton import native_specialize_impl
+    from . import utils
+    from .compiler import NPUOptions
+
+    binder_globals = getattr(binder, "__globals__", {})
+    if (binder_globals.get("backend") is not backend
+            or binder_globals.get("specialize_impl") is not native_specialize_impl):
+        return None
+
+    fields = tuple(kwargs)
+    nargs = len(args)
+    supplied = (*fn.arg_names[:nargs], *fields)
+    params = {p.name: p for p in fn.params}
+    literals = (type(None), bool, int, float, str)
+    defaults = {name: value for name, value in bound.items() if name not in supplied}
+    if any(type(name) is not str for name in fields) or any(type(v) not in literals for v in defaults.values()):
+        return None
+    # Share the compiler's policy, including its legacy option normalization.
+    raw_options = {name: kwargs[name] for name in fields if name not in params}
+    alignment = backend.use_alignment_specialization(raw_options)
+    rules = []
+    for name, value in zip(supplied, (*args, *kwargs.values())):
+        p = params.get(name)
+        kind = type(value)
+        if p is not None and not p.is_constexpr and not p.annotation_type and kind in (Tensor, bool, int, float):
+            specialize = not p.do_not_specialize
+            flags = (p.is_const, specialize, alignment and specialize and not p.do_not_specialize_on_alignment)
+            rules.append((kind, None if kind is Tensor else value, flags, specialization[p.num]))
+        elif kind in literals:
+            rules.append((kind, value, None, None))
+        else:
+            return None
+
+    names = (*supplied, *defaults)
+    positions = tuple(names.index(name) for name in bound)
+    select = itemgetter(*positions) if len(positions) > 1 else None
+    default_values = tuple(defaults.values())
+    ordered = positions == tuple(range(len(bound)))
+    default_mode = NPUOptions.compile_mode
+    warned = utils._DEPRECATED_NPU_OPTIONS.intersection(n for n in fields if n not in params and n not in options)
+
+    def lookup(args, kwargs, kernels):
+        if (len(args) != nargs or tuple(kwargs) != fields or NPUOptions.compile_mode is not default_mode
+                or warned and not warned.issubset(utils._WARNED_DEPRECATED_NPU_OPTIONS)):
+            return None
+        values = args + tuple(kwargs.values())
+        for value, (kind, previous, flags, expected) in zip(values, rules):
+            if type(value) is not kind:
+                return None
+            if value is previous:
+                continue
+            if flags is not None:
+                if native_specialize_impl(backend, value, *flags) != expected:
+                    return None
+            elif kind is float:
+                if pack("d", value) != pack("d", previous):
+                    return None
+            elif value != previous:
+                return None
+        kernel = kernels.get(memory_key)
+        if kernel is None:
+            return None
+        values += default_values
+        if ordered:
+            return kernel, values[:len(positions)]
+        return kernel, select(values) if select is not None else (values[positions[0]], )
+
+    return lookup
+
+
+def _bind_ordinary_launch(fn, backend, jit_tail):
+    """Reuse the ordinary executable with the current arguments, kernel cache and launch hooks."""
+    from triton.runtime import jit
+    from triton import knobs
+    from triton.compiler import CompiledKernel
+
+    names = tuple(fn.arg_names)
+    original_policy = backend.use_alignment_specialization
+    original_binder = None
+    lookup = None
+    plans = {}
+
+    def launch(args, kwargs, grid, warmup, device, stream, **continuation):
+        nonlocal lookup, original_binder
+        if warmup or continuation or backend.use_alignment_specialization is not original_policy:
+            return jit_tail(args, kwargs, grid, warmup, device, stream, **continuation)
+        kernels, keys, _, _, binder = fn.device_caches[device]
+        if original_binder is None:
+            original_binder = binder
+        elif binder is not original_binder:
+            return jit_tail(args, kwargs, grid, False, device, stream)
+        hit = lookup(args, kwargs, kernels) if lookup is not None else None
+        if hit is not None:
+            kernel, values = hit
+            if (type(kernel) is CompiledKernel and kernel._initialization_complete and not fn.used_global_vals
+                    and type(grid) is tuple and 1 <= len(grid) <= 3):
+                x, y, z = grid + (1, ) * (3 - len(grid))
+                metadata = kernel.launch_metadata(grid, stream, *values)
+                kernel.run(x, y, z, stream, kernel.function, kernel.packed_metadata, metadata,
+                           knobs.runtime.launch_enter_hook, knobs.runtime.launch_exit_hook, *values)
+                return kernel
+            return jit_tail(args, kwargs, grid, False, device, stream, bound=dict(zip(names, values)), prepared=kernel)
+
+        bound, specialization, options = binder(*args, **kwargs)
+        key = jit.compute_cache_key(keys, specialization, options)
+        kernel = kernels.get(key)
+        if kernel is not None:
+            form = (key, len(args), tuple(kwargs))
+            if form not in plans:
+                if len(plans) == 8:
+                    plans.clear()
+                plans[form] = _make_warm_binding(fn, backend, binder, args, kwargs, bound, specialization, options, key)
+            lookup = plans[form]
+        return jit_tail(args, kwargs, grid, False, device, stream, bound=bound, specialization=specialization,
+                        raw_options=options, memory_key=key, prepared=kernel)
+
+    return launch
+
+
 class _BatchLaunchCache(dict):
     """Reset the bound launch policy when its device's key cache is cleared."""
 
@@ -285,25 +433,20 @@ def _bind_small_grid_launch(jit_tail, fallback, vector_cores):
         factor = kwargs.get("block_batching_factor", "auto")
         if factor == 1:
             return jit_tail(args, kwargs, grid, warmup, device, stream)
-        if factor == "auto" and type(grid) is tuple:
-            dims = len(grid)
-            if dims == 1:
-                blocks = grid[0]
-                small = type(blocks) is int and 0 < blocks <= vector_cores
-            elif dims == 2:
-                x, y = grid
-                small = (type(x) is int and type(y) is int and 0 < x <= vector_cores and 0 < y <= vector_cores
-                         and x * y <= vector_cores)
-            elif dims == 3:
-                x, y, z = grid
-                small = (type(x) is int and type(y) is int and type(z) is int and 0 < x <= vector_cores
-                         and 0 < y <= vector_cores and 0 < z <= vector_cores and x * y * z <= vector_cores)
-            else:
-                small = False
-            if small:
-                if "block_batching_factor" in kwargs or "block_auto_contract" in kwargs:
-                    kwargs = _baseline_options(kwargs)
-                return jit_tail(args, kwargs, grid, warmup, device, stream)
+        if factor == "auto" and type(grid) is tuple and 1 <= len(grid) <= 3:
+            # Invalid grids keep the fallback so the original path reports them.
+            if not all(type(extent) is int and extent >= 0 for extent in grid):
+                return fallback(args, kwargs, grid, warmup, device, stream)
+            # A zero extent launches no program, so it needs no policy work.
+            if 0 not in grid:
+                blocks = 1
+                for extent in grid:
+                    blocks *= extent
+                    if blocks > vector_cores:
+                        return fallback(args, kwargs, grid, warmup, device, stream)
+            if "block_batching_factor" in kwargs or "block_auto_contract" in kwargs:
+                kwargs = _baseline_options(kwargs)
+            return jit_tail(args, kwargs, grid, warmup, device, stream)
         return fallback(args, kwargs, grid, warmup, device, stream)
 
     return launch
@@ -328,6 +471,12 @@ class _BatchLaunchHandler:
                 or not supports_target(backend.target.arch)):
             return fallback
 
+        if getattr(backend, "supports_native_tensor_specialization", False):
+            from .compiler import AscendBackend
+            if type(backend) is AscendBackend and backend.use_alignment_specialization is backend._warm_binding_policy:
+                jit_tail = _bind_ordinary_launch(fn, backend, jit_tail)
+                fallback = partial(self.run, fn, backend=backend, jit_tail=jit_tail)
+
         def initialize(args, kwargs, grid, warmup, device, stream):
             factor = kwargs.get("block_batching_factor", "auto")
             if factor == 1:
@@ -335,7 +484,8 @@ class _BatchLaunchHandler:
             if (factor == "auto" and type(grid) is tuple and 1 <= len(grid) <= 3
                     and all(type(n) is int and 0 < n <= 2147483647 for n in grid)):
                 if max(grid) == 1:
-                    return jit_tail(args, _baseline_options(kwargs), grid, warmup, device, stream)
+                    backend.jit_run = _bind_small_grid_launch(jit_tail, fallback, 1)
+                    return backend.jit_run(args, kwargs, grid, warmup, device, stream)
                 if (("block_batching_factor" in kwargs or _autotuning_kernel.get() is not fn.fn)
                         and _capture_state() is False):
                     # Device properties are resolved once, before preparing the
@@ -345,8 +495,10 @@ class _BatchLaunchHandler:
                     return backend.jit_run(args, kwargs, grid, warmup, device, stream)
             return fallback(args, kwargs, grid, warmup, device, stream)
 
-        cache.reset_launch = lambda: setattr(backend, "jit_run", initialize)
-        return initialize
+        # A single program always uses the ordinary kernel.
+        initial = _bind_small_grid_launch(jit_tail, initialize, 1)
+        cache.reset_launch = lambda: setattr(backend, "jit_run", initial)
+        return initial
 
     def run(self, fn, args, kwargs, grid, warmup, device, stream, backend, jit_tail):
         if (kwargs.get("block_batching_factor", "auto") == "auto" and "block_batching_factor" not in fn.arg_names
@@ -363,7 +515,7 @@ class _BatchLaunchHandler:
                     return jit_tail(args, _baseline_options(kwargs), grid, warmup, device, stream)
         binding = {}
         kwargs, grid, family = _prepare_launch(fn, args, kwargs, grid, warmup, device, backend, binding=binding)
-        if binding and kwargs.get("block_batching_factor", 1) == 1:
+        if binding and ("prepared" in binding or kwargs.get("block_batching_factor", 1) == 1):
             return jit_tail(args, kwargs, grid, warmup, device, stream, bound=binding["bound"],
                             specialization=binding["specialization"], raw_options=_baseline_options(binding["options"]),
                             prepared=binding.get("prepared"))
@@ -395,11 +547,7 @@ class _BatchLaunchHandler:
                 # other when the same specialization crosses the core boundary.
                 memory_key = baseline_key + ":block_auto"
                 grid_key = ("block_auto_cache_grid", memory_key)
-                selected_grid = cache.get(grid_key)
-                if selected_grid is not None and selected_grid != kwargs["block_batching_grid"]:
-                    # CV factor selection depends on occupancy. Keep a decision
-                    # per grid, while VV retains ordinary specialization reuse.
-                    memory_key = f"{memory_key}:block_auto_cache_grid={kwargs['block_batching_grid']}"
+                memory_key = _auto_cache_key(cache, memory_key, kwargs["block_batching_grid"])
             kernel = jit_tail(args, kwargs, grid, warmup, device, stream, memory_key=memory_key,
                               initialize=lambda kernel: initialize_auto_kernel(cache, kernel))
             if baseline_key is not None and kernel is not None:

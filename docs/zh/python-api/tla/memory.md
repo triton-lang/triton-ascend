@@ -113,7 +113,7 @@ def store_flattened_tile_kernel(input_ub, output_ptr):
 
 ## tla.load_scalar
 
-签名：`tla.load_scalar(buf)`
+签名：`tla.load_scalar(buf, *, bypass_dcache=True)`
 
 返回：从`buf`读取的单个标量，dtype与`buf.dtype`一致。
 
@@ -122,8 +122,9 @@ def store_flattened_tile_kernel(input_ub, output_ptr):
 | 参数名 | 参数含义 | 参数类型 | 合法参数范围 | 其他约束 | 默认值 |
 | --- | --- | --- | --- | --- | --- |
 | `buf` | 源缓冲区 | tla.buffer | 地址空间：GM / UB<br />数据类型：<br />B8：int8 / uint8<br />B16：int16 / uint16 / float16 / bfloat16<br />B32：int32 / uint32 / float32<br />B64：int64 / uint64 / float64 | 单元素Buffer，各维尺寸须在编译期为1。 | 必填 |
+| `bypass_dcache` | 是否主动请求绕过Scalar DCache | 编译期bool | `True` / `False` | 仅限关键字参数。A5上的GM标量读取在`True`时请求绕过缓存，在`False`时使用缓存。UB沿用普通标量访存，忽略此参数。 | `True` |
 
-在SIMD VF外调用。用 {ref}`tla.view <tla-view>`从GM指针构造视图，或用 {ref}`tla.subview <tla-subview>`从已有Buffer选取一个元素。偏移可为运行时整数，调用者须保证访问在范围内。
+在SIMD VF外调用。用 {ref}`tla.view <tla-view>`从GM指针构造视图，或用 {ref}`tla.subview <tla-subview>`从已有Buffer选取一个元素。偏移可为运行时整数，调用者须保证访问在范围内。跨核或跨流水交接时，调用者须保证写入已完成且数据可见。
 
 ### `tla.load_scalar`调用示例
 

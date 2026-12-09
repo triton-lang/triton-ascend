@@ -63,15 +63,16 @@ For example, `flat_ub = tla.reshape(tile_ub, (256,))` flattens a contiguous `(16
 
 ## tla.load_scalar
 
-`tla.load_scalar(buf)`
+`tla.load_scalar(buf, *, bypass_dcache=True)`
 
-Returns the only element of a GM or UB `tla.buffer` as a Triton scalar of the same dtype. Each buffer extent must be 1 at compile time. Supports int8/16/32/64, uint8/16/32/64, float16, bfloat16, float32, and float64. Call outside the SIMD VF and ensure dynamic offsets stay in bounds.
+Returns the only element of a GM or UB `tla.buffer` as a Triton scalar of the same dtype. Each buffer extent must be 1 at compile time. Supports int8/16/32/64, uint8/16/32/64, float16, bfloat16, float32, and float64. Call outside the SIMD VF and ensure dynamic offsets stay in bounds. For cross-core or cross-pipeline handoffs, ensure the write has completed and the data is visible.
 
 **IR**. `memref.load`.
 
 | Parameter | Type | Meaning and constraints | Default |
 | --- | --- | --- | --- |
-| `buf` | `tla.buffer` | One element in GM or UB. Every extent is 1 at compile time. See supported dtypes below. | Required |
+| `buf` | `tla.buffer` | One element in GM or UB. Every extent is 1 at compile time. | Required |
+| `bypass_dcache` | Compile-time bool, keyword-only | On A5, `True` requests bypassing the Scalar DCache for GM scalar reads. `False` uses the cache. UB reads use ordinary scalar memory access and ignore this parameter. | `True` |
 
 For example, `element_value = tla.load_scalar(tla.view(input_ptr, (1,), offsets=(element_index,)))`.
 

@@ -305,7 +305,7 @@ docker run -u 0 -dit --shm-size=512g --name=triton-ascend_container \
 quay.io/ascend/triton:3.6.0-cann9.2.0-torch_npu2.10.0.post7-910b-ubuntu24.04-py3.11 \
 /bin/bash
 
-# The image includes CANN, torch_npu, and Triton Ascend, so the examples are ready to run.
+# The image includes CANN, TorchNPU, and Triton Ascend, so the examples are ready to run.
 docker exec -u root -it triton-ascend_container /bin/bash
 ```
 
@@ -402,11 +402,11 @@ pip install triton-ascend --extra-index-url=https://mirrors.huaweicloud.com/asce
 
 ## 安装常见问题
 
-### 问题一：安装torch_npu时出现报错“ERROR: No matching distribution found for torch==2.7.1+cpu”
+### 问题一：安装TorchNPU时出现报错“ERROR: No matching distribution found for torch==2.7.1+cpu”
 
 **解决措施**：
 
-可以尝试手动安装Torch后再安装torch_npu：
+可以尝试手动安装Torch后再安装TorchNPU：
 
 ```bash
 pip install torch==2.7.1+cpu --index-url https://download.pytorch.org/whl/cpu

@@ -436,7 +436,7 @@ python3 -m pip install llnl-hatchet
 proton-viewer --list vector_add_metadata.hatchet
 ```
 
-查看[第4.4节](#proton-metadata-fn)示例生成的Hatchet文件中向量加法的累计设备执行时间和调用次数：
+查看[第4.4节](#44-metadata_fn增加名称和工作量指标)示例生成的Hatchet文件中向量加法的累计设备执行时间和调用次数：
 
 ```bash
 proton-viewer -m time/us,count vector_add_metadata.hatchet
@@ -447,7 +447,7 @@ proton-viewer -m time/us,count vector_add_metadata.hatchet
 └─ 12.000 1.000 vector_add_fp32
 ```
 
-两列依次为累计设备执行时间（µs）和调用次数。按[第4.4节](#proton-metadata-fn)的示例数据，`vector_add_fp32`调用了1次，耗时12 µs（12000 ns）。`ROOT`显示子树的合计值，不代表额外执行了一次。
+两列依次为累计设备执行时间（µs）和调用次数。按[第4.4节](#44-metadata_fn增加名称和工作量指标)的示例数据，`vector_add_fp32`调用了1次，耗时12 µs（12000 ns）。`ROOT`显示子树的合计值，不代表额外执行了一次。
 
 查看同一文件的单次平均设备执行时间：
 

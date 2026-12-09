@@ -438,21 +438,15 @@ def _bind_small_grid_launch(jit_tail, fallback, vector_cores):
             if not all(type(extent) is int and extent >= 0 for extent in grid):
                 return fallback(args, kwargs, grid, warmup, device, stream)
             # A zero extent launches no program, so it needs no policy work.
-            if 0 in grid:
-                within_limit = True
-            else:
+            if 0 not in grid:
                 blocks = 1
                 for extent in grid:
-                    if extent > vector_cores:
-                        within_limit = False
-                        break
                     blocks *= extent
-                else:
-                    within_limit = blocks <= vector_cores
-            if within_limit:
-                if "block_batching_factor" in kwargs or "block_auto_contract" in kwargs:
-                    kwargs = _baseline_options(kwargs)
-                return jit_tail(args, kwargs, grid, warmup, device, stream)
+                    if blocks > vector_cores:
+                        return fallback(args, kwargs, grid, warmup, device, stream)
+            if "block_batching_factor" in kwargs or "block_auto_contract" in kwargs:
+                kwargs = _baseline_options(kwargs)
+            return jit_tail(args, kwargs, grid, warmup, device, stream)
         return fallback(args, kwargs, grid, warmup, device, stream)
 
     return launch

@@ -1812,22 +1812,53 @@ static std::optional<StageResourceCycles> mapWorkload(
               ? &profile
                      .segmentedIndirectLoadFp32GroupCyclesByFactorSegmentsAndContiguousElements
               : nullptr;
-      if (!segmentedSurfaces)
-        continue;
-      const auto segmentedFactor = segmentedSurfaces->find(superblockFactor);
-      if (segmentedFactor == segmentedSurfaces->end())
-        continue;
+      const auto *transposedSurfaces =
+          bytes == elements * 2
+              ? &profile
+                     .segmentedIndirectLoadTransposedGroupCyclesByFactorSegmentsAndContiguousElements
+          : bytes == elements * 4
+              ? &profile
+                     .segmentedIndirectLoadTransposedFp32GroupCyclesByFactorSegmentsAndContiguousElements
+              : nullptr;
       const int64_t segments = llvm::divideCeil(elements, contiguousElements);
-      auto body = interpolateBoundedRowExtentSurface(
-          segmentedFactor->second, segments, contiguousElements);
-      if (!body)
+      const auto transposedIt =
+          work.transposedSegmentedIndirectLoadCounts.find(shape);
+      const double transposedCount =
+          transposedIt == work.transposedSegmentedIndirectLoadCounts.end()
+              ? 0.0
+              : transposedIt->second;
+      const double rowCount = std::max(0.0, count - transposedCount);
+      double pricedCount = 0.0;
+      if (segmentedSurfaces && rowCount > 0.0) {
+        const auto segmentedFactor = segmentedSurfaces->find(superblockFactor);
+        if (segmentedFactor != segmentedSurfaces->end()) {
+          auto body = interpolateBoundedRowExtentSurface(
+              segmentedFactor->second, segments, contiguousElements);
+          if (body) {
+            resources.indirectLoadGroup += rowCount * *body;
+            pricedCount += rowCount;
+          }
+        }
+      }
+      if (transposedSurfaces && transposedCount > 0.0) {
+        const auto transposedFactor =
+            transposedSurfaces->find(superblockFactor);
+        if (transposedFactor != transposedSurfaces->end()) {
+          auto body = interpolateBoundedRowExtentSurface(
+              transposedFactor->second, segments, contiguousElements);
+          if (body) {
+            resources.indirectLoadGroup += transposedCount * *body;
+            pricedCount += transposedCount;
+          }
+        }
+      }
+      if (pricedCount <= 0.0)
         continue;
-      resources.indirectLoadGroup += count * *body;
-      curvedLoadBytes += count * bytes;
-      curvedLoadOperations += count;
+      curvedLoadBytes += pricedCount * bytes;
+      curvedLoadOperations += pricedCount;
       curvedLoadWarpInstructions +=
-          count * llvm::divideCeil(elements, int64_t(32));
-      coveredSegmentedLoadCounts[shape] += count;
+          pricedCount * llvm::divideCeil(elements, int64_t(32));
+      coveredSegmentedLoadCounts[shape] += pricedCount;
     }
     for (const auto &[shape, count] : work.indirectLoadCounts) {
       if (fitted.load)
@@ -4465,6 +4496,10 @@ bool StageModeProfile::isValid(StageMode mode) const {
              segmentedIndirectLoadGroupCyclesByFactorSegmentsAndContiguousElements) &&
          validFactorSurfaces(
              segmentedIndirectLoadFp32GroupCyclesByFactorSegmentsAndContiguousElements) &&
+         validFactorSurfaces(
+             segmentedIndirectLoadTransposedGroupCyclesByFactorSegmentsAndContiguousElements) &&
+         validFactorSurfaces(
+             segmentedIndirectLoadTransposedFp32GroupCyclesByFactorSegmentsAndContiguousElements) &&
          validFactorCurves(gridStrideDotCyclesByFactorAndFlops) &&
          validFactorCurves(gridStrideDotStartupCyclesByFactorAndFlops) &&
          validPositiveKeyTree(rowwiseReductionGroupCyclesByFactorRowsAndExtent,

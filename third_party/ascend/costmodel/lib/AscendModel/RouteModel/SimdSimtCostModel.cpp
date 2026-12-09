@@ -2314,7 +2314,13 @@ static void readStageResources(ProfileJSONReader &reader,
                .segmentedIndirectLoadGroupCyclesByFactorSegmentsAndContiguousElements},
          {"segmented_load_fp32_group_system_cycle_measurements",
           &profile
-               .segmentedIndirectLoadFp32GroupCyclesByFactorSegmentsAndContiguousElements}});
+               .segmentedIndirectLoadFp32GroupCyclesByFactorSegmentsAndContiguousElements},
+         {"segmented_load_transposed_group_system_cycle_measurements",
+          &profile
+               .segmentedIndirectLoadTransposedGroupCyclesByFactorSegmentsAndContiguousElements},
+         {"segmented_load_transposed_fp32_group_system_cycle_measurements",
+          &profile
+               .segmentedIndirectLoadTransposedFp32GroupCyclesByFactorSegmentsAndContiguousElements}});
     readPositiveIntegerMeasurementCurves(
         *indirect, "system_cycle", microbench, reader, path,
         {{"grid_stride_load_system_cycle_measurements",

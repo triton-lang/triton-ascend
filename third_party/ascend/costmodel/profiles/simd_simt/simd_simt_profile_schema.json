@@ -3406,6 +3406,42 @@
               },
               "additionalProperties": false
             },
+            "segmented_load_transposed_group_system_cycle_measurements": {
+              "description": "Completion-exclusive transposed FP16 loaded-index service keyed by SuperBlock factor, distinct segments, and contiguous elements per segment.",
+              "type": "object",
+              "minProperties": 1,
+              "patternProperties": {
+                "^[1-9][0-9]*$": {
+                  "type": "object",
+                  "minProperties": 1,
+                  "patternProperties": {
+                    "^[1-9][0-9]*$": {
+                      "$ref": "#/definitions/positive_integer_measurement_map"
+                    }
+                  },
+                  "additionalProperties": false
+                }
+              },
+              "additionalProperties": false
+            },
+            "segmented_load_transposed_fp32_group_system_cycle_measurements": {
+              "description": "Completion-exclusive transposed FP32 loaded-index service keyed by SuperBlock factor, distinct segments, and contiguous elements per segment.",
+              "type": "object",
+              "minProperties": 1,
+              "patternProperties": {
+                "^[1-9][0-9]*$": {
+                  "type": "object",
+                  "minProperties": 1,
+                  "patternProperties": {
+                    "^[1-9][0-9]*$": {
+                      "$ref": "#/definitions/positive_integer_measurement_map"
+                    }
+                  },
+                  "additionalProperties": false
+                }
+              },
+              "additionalProperties": false
+            },
             "grid_stride_load_system_cycle_measurements": {
               "$ref": "#/definitions/positive_integer_measurement_map"
             },

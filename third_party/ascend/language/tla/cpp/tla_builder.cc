@@ -1786,7 +1786,13 @@ void init_tla_builder(py::module &&m) {
           },
           py::arg("src"), py::arg("dst"),
           py::arg("l2_cache_mode") = std::nullopt, py::arg("attrs") = py::dict())
-
+      .def(
+          "create_tla_nchw_to_l1",
+          [](TLABuilder &self, Value src, Value dst) {
+            checkDmaBuffers(src, dst);
+            self.create<hivm::NCHW2NC1HWC0Op>(src, dst, uint64_t{1});
+          },
+          py::arg("src"), py::arg("dst"))
       .def(
           "create_tla_nd2nz",
           [](TLABuilder &self, Value src, Value dst, const py::dict &attrs) {

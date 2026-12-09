@@ -114,7 +114,7 @@ if __name__ == '__main__':
 
 ## Output
 
-```text
+```output
 y_tri: tensor([[ 0.2512,  0.0647,  0.8389,  ...,  2.3652,  1.5039,  1.1904],
         [ 1.0908,  1.5391,  0.2269,  ...,  1.6846,  1.0996,  0.9614],
         [-0.2974,  0.5918,  0.3225,  ...,  2.2891, -0.8418,  0.6885],
@@ -168,4 +168,6 @@ y_ref: tensor([[-0.2980,  0.2922,  0.6481,  ...,  0.9786,  0.7304,  0.8982],
 Layer Normalization 128,128 torch.float32 PASSED!
 ```
 
-Each `PASSED!` line indicates that the Triton output for that dtype agrees with the PyTorch reference within the test tolerance.
+"Layer Normalization 128,128 torch.float16 PASSED!", \
+"Layer Normalization 128,128 torch.bfloat16 PASSED!", and \
+"Layer Normalization 128,128 torch.float32 PASSED!" indicate that the Triton and PyTorch outputs for float16, bfloat16, and float32 agree within the allowed error (atol=1e-2).

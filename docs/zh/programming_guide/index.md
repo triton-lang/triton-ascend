@@ -1,6 +1,6 @@
 # Triton算子开发指南
 
-概述：本文着重介绍了在NPU上进行Triton算子开发中值得注意的问题，分为四个方面：多核任务并行、单核数据搬运、单核数据运算、多维张量切分。首先在多核任务并行中介绍了设置最大硬件核数的依据以及具体的实现。然后在单核数据搬运中具体描述了如何设置合适的循环内数据分块大小，并且介绍了过程中常用的优化手段，还补充了可能面临的UB OVERFLOW问题的处理方式。最后回归单个算子，在单核数据运算层面着重介绍了如何开发Triton算子，并强调了相关的关键点。
+概述：本文着重介绍了在NPU上进行Triton算子开发中值得注意的问题，分为四个方面：多核任务并行、单核数据搬运、单核数据运算、多维张量切分。首先在[多核任务并行](#common-multi-core-task-parallelism)中介绍了设置最大硬件核数的依据以及具体的实现。然后在[单核数据搬运](#common-single-core-data-transfer)中具体描述了如何设置合适的循环内数据分块大小，并且介绍了过程中常用的优化手段，还补充了可能面临的UB OVERFLOW问题的处理方式。最后回归单个算子，在[单核数据运算](#common-single-core-data-computation)层面着重介绍了如何开发Triton算子，并强调了相关的关键点。
 
 ## 文档组织
 
@@ -12,6 +12,8 @@
 - [CV融合算子开发](./cv_fusion_operator.md)介绍同一个算子中同时存在Cube计算和Vector后处理、归约、Softmax或跨核协同的场景。
 
 简单算子优先参考本仓[docs/zh/examples/](https://github.com/triton-lang/triton-ascend/tree/main/docs/zh/examples)和[third_party/ascend/tutorials/](https://github.com/triton-lang/triton-ascend/tree/main/third_party/ascend/tutorials)；复杂算子优先参考GitHub上的[Ascend/triton-ascend-ops](https://github.com/Ascend/triton-ascend-ops)中`tutorial/best_practice/`的完整优化案例。
+
+<a id="common-multi-core-task-parallelism"></a>
 
 ## 通用多核任务并行
 
@@ -83,6 +85,8 @@ def _attn_fwd(Q, K, V, M, Out, acc, scale,
         # 3. Use the Z and H indices to locate the start of the task's Q, K, and V data.
         qvk_offset = off_z.to(tl.int64) * stride_qz + off_h.to(tl.int64) * stride_qh
 ```
+
+<a id="common-single-core-data-transfer"></a>
 
 ## 通用单核数据搬运
 
@@ -190,6 +194,8 @@ def pick_kernel(
 通过分析表格中的数据可以发现，优化前后的aiv_mte2_time(μs)和aiv_mte2_ratio差距较大，优化方案通过先将大部分数据搬运到UB上，减少小批量数据通过L2搬运到UB的次数，减少了L2搬运到UB上的总时间。
 
 > 注意：优化后的aiv_mte2_time反而更高，这是因为优化方案一次性将大量数据搬运到UB（增加MTE2耗时），但消除了原先通过L2逐条搬运到UB的低效路径，整体性能更优。
+
+<a id="parallel-storage-and-computation"></a>
 
 ### 存算并行
 
@@ -427,7 +433,7 @@ large or block number is more than what user expect due to multi-buffer feature 
     add_kernel[grid](x, y, out, n_elements, BLOCK_SIZE=1024, multibuffer=False)
     ```
 
-    关闭multi-buffer会降低搬运与计算的流水重叠度、可能影响性能，建议仅在UB紧张时使用，并优先通过autotune在多组配置间对比取舍（参见本文档[存算并行](#存算并行)章节）。
+    关闭multi-buffer会降低搬运与计算的流水重叠度、可能影响性能，建议仅在UB紧张时使用，并优先通过autotune在多组配置间对比取舍（参见本文档[[存算并行](#存算并行)](#parallel-storage-and-computation)章节）。
 
 4. **重新编译验证。** 重新运行核函数编译或测试用例，确认日志中不再出现`ub overflow`、`MLIRCompilationError`报错，核函数编译通过且输出结果与预期一致，即为解决。若以上步骤全部执行后仍溢出，请对照日志中`requires`与`available`两个数值继续减小分块参数，并核对目标产品的UB规格（见本节末规格表）。
 
@@ -436,8 +442,8 @@ large or block number is more than what user expect due to multi-buffer feature 
 | 预防措施 | 说明 |
 | --- | --- |
 | 编码前估算UB占用 | 单个tile的UB占用（bit）≈ tile元素数 × 每元素字节数 × buffer份数 × 8；实际还需叠加多个中间张量与对齐开销，应预留充足余量。建议BLOCK_SIZE_SUB从1024~4096起步并以autotune实测为准 |
-| 优先使用autotune | 用`triton.autotune`枚举多组BLOCK_SIZE（可含`multibuffer`开关）配置，由运行时自动选择不溢出且性能最优的组合，避免手工反复试错（参见本文档[Triton Autotune自动调优](#triton-autotune自动调优)章节） |
-| 关注multi-buffer影响 | 编译器默认开启存算并行（`multiBuffer=True`），多缓冲使UB占用按buffer份数成倍增加；UB紧张时在Config的kwargs字典中设置`multibuffer=False`（参见本文档[存算并行](#存算并行)章节） |
+| 优先使用autotune | 用`triton.autotune`枚举多组BLOCK_SIZE（可含`multibuffer`开关）配置，由运行时自动选择不溢出且性能最优的组合，避免手工反复试错（参见本文档[[Triton Autotune自动调优](#triton-autotune自动调优)](#triton-autotune)章节） |
+| 关注multi-buffer影响 | 编译器默认开启存算并行（`multiBuffer=True`），多缓冲使UB占用按buffer份数成倍增加；UB紧张时在Config的kwargs字典中设置`multibuffer=False`（参见本文档[[存算并行](#存算并行)](#parallel-storage-and-computation)章节） |
 | 长序列分批处理 | 当序列长度导致单tile估算占用接近或超过UB上限时，在核函数内用for循环按序列维度分块load/计算/store，避免单次整段搬运 |
 
 UB占用估算示例：65536个float32元素（4Byte）、双缓冲（2份）时，仅该张量即需65536×4×2×8 = 4194304 bit，已超过Atlas A2系列产品可用的1572864 bit；按Atlas A2系列产品1572864 bit上限反推，单个float16张量、双缓冲下的理论上限约49152个元素（1572864÷8÷2÷2 = 49152）。
@@ -449,6 +455,8 @@ UB占用估算示例：65536个float32元素（4Byte）、双缓冲（2份）时
 | Atlas A2系列产品 | 192KB | 512KB |
 | Atlas A3系列产品 | 192KB | 512KB |
 | Ascend 950PR&950DT系列产品 | 248KB | 512KB |
+
+<a id="common-single-core-data-computation"></a>
 
 ## 通用单核数据运算
 

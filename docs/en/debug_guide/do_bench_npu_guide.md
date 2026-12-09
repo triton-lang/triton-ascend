@@ -1,5 +1,7 @@
 # Triton Ascend `do_bench_npu` Guide
 
+## Document Scope
+
 This guide is intended for users who already know how to write Triton kernels and already understand the basic concepts of community `triton.testing.do_bench`. It focuses on the recommended Triton Ascend usage for performance benchmarking on NPU:
 
 - the recommended `do_bench_npu` usage on Triton Ascend;
@@ -39,9 +41,13 @@ if __name__ == "__main__":
     torch.testing.assert_close(out, x)
     ms = do_bench_npu(fn)
     print(f"Mean copy kernel time: {ms:.4f} ms")
+    fn()
+    torch.testing.assert_close(out, x)
+    ms = do_bench_npu(fn)
+    print(f"Mean copy kernel time: {ms:.4f} ms")
 ```
 
-This example copies the entire input to the output with a one-dimensional grid, validates the result, and prints the average device time per copy in milliseconds.
+The example uses a 1D grid to copy the whole input to the output, validates the result, and prints the mean device time per copy in milliseconds.
 
 This means:
 

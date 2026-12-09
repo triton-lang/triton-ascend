@@ -20,8 +20,10 @@ GPU上常见的写法会把grid设计为大量逻辑program，由硬件和运行
 
 - grid优先使用1D；2D NPU适配写法也会合并为1D，例如`(20,)`与`(4, 5)`的效果相同；
 - Vector-only算子的并发任务数通常按Vector Core数量组织；包含`tl.dot`的算子通常按AI Core数量组织；
-- 当逻辑grid远大于物理核数时，后端会自动把符合条件且逻辑核相互独立的任务折叠到可用物理核。对于存在顺序依赖或未通过IR安全分析的kernel，应改成每个program内部循环处理多个tile；
+- 当逻辑grid远大于物理核数时，后端会自动把符合条件且逻辑Program相互独立的任务折叠到可用物理核。对于存在顺序依赖或未通过IR安全分析的kernel，应改成每个program内部循环处理多个tile；
 - coreDim不能超过`UINT16_MAX`（65535），大shape算子需要结合BLOCK_SIZE或分块方式控制grid大小。
+
+因此逻辑grid、物理核数与msprof op中的`Block Dim`可能互不相同。`Block Dim`反映的是折叠后实际下发和占用的核数，而不是Triton Grid，两者的对应关系见[Triton Grid与msprof op中的Block Dim](../debug_guide/profiling.md#grid-vs-block-dim)。
 
 | 维度 | 核心结构 | 算子类型 |
 |------|----------|----------|
@@ -100,6 +102,14 @@ print(
 )
 ```
 
+将上述代码保存为`test_vector_add.py`后执行`python3 test_vector_add.py`，预期输出如下：
+
+```text
+tensor([0.8329, 1.0024, 1.3639,  ..., 1.0796, 1.0406, 1.5811], device='npu:0')
+tensor([0.8329, 1.0024, 1.3639,  ..., 1.0796, 1.0406, 1.5811], device='npu:0')
+The maximum difference between torch and triton is 0.0
+```
+
 ### 示例2：设备替换与单核数据搬运
 
 以下示例展示将设备从CUDA替换为NPU后，对单核数据搬运场景进行正确性验证：
@@ -135,6 +145,15 @@ def test_npu_1d(shape, dtype):
     output = torch.randint(-1000, 1000, (YS, XS), dtype=dtype, device='npu')
     fn_broadcast_1d[(1,)](output, x, XS, YS)
     assert torch.allclose(std, output)
+```
+
+将上述代码保存为`test_migrate_from_gpu.py`后，执行`pytest -sv test_migrate_from_gpu.py`运行用例，预期输出如下：
+
+```text
+test_migrate_from_gpu.py::test_npu_1d[dtype0-shape0] PASSED
+test_migrate_from_gpu.py::test_npu_1d[dtype0-shape1] PASSED
+test_migrate_from_gpu.py::test_npu_1d[dtype0-shape2] PASSED
+======================== 3 passed, 3 warnings in 18.44s ========================
 ```
 
 ## 常见问题概览

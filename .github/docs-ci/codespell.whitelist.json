@@ -67,6 +67,7 @@
   "aicore",
   "numel",
   "msprof",
+  "aclnn",
   "conv",
   "UBSIZE",
   "ttadapter",

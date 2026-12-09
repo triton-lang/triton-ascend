@@ -12,48 +12,7 @@ This document describes how to perform precision comparison and error analysis f
 
 3. **Compare and Evaluate**: Use `torch.testing.assert_close` to determine whether the precision requirements are met.
 
-### Example: Vector Add
-
-```python
-import torch
-import torch_npu
-import triton
-import triton.language as tl
-
-
-def test_vector_add(n, dtype):
-    # 1. Input data
-    x = torch.randn(n, dtype=dtype, device="cpu")
-    y = torch.randn(n, dtype=dtype, device="cpu")
-
-    # 2. Reference result (PyTorch CPU)
-    torch_ref = x + y
-
-    # 3. Triton kernel
-    @triton.jit
-    def add_kernel(in0_ptr, in1_ptr, out_ptr, n: tl.constexpr):
-        idx = tl.arange(0, n)
-        a = tl.load(in0_ptr + idx)
-        b = tl.load(in1_ptr + idx)
-        tl.store(out_ptr + idx, a + b)
-
-    def triton_func(x, y):
-        x_dev = x.npu()
-        y_dev = y.npu()
-        out = torch.empty_like(x_dev)
-        add_kernel[(1,)](x_dev, y_dev, out, n=x.numel())
-        return out
-
-    triton_cal = triton_func(x, y)
-
-    # 4. Accuracy Comparison (compare_precision is defined in section 2 and must be defined first)
-    compare_precision(triton_cal.cpu(), torch_ref)
-
-# 5. Run the testcase
-test_vector_add(16, torch.float16)
-```
-
-## 2. Precision Comparison Function
+### Precision Comparison Function
 
 ```python
 import torch
@@ -97,7 +56,48 @@ def compare_precision(cal, ref, rtol=1e-3, atol=1e-3):
     print(f"dtype: {tensor_dtype} — Precision check passed.")
 ```
 
-## 3. Precision Evaluation Criteria
+### Example: Vector Add
+
+```python
+import torch
+import torch_npu
+import triton
+import triton.language as tl
+
+
+def test_vector_add(n, dtype):
+    # 1. Input data
+    x = torch.randn(n, dtype=dtype, device="cpu")
+    y = torch.randn(n, dtype=dtype, device="cpu")
+
+    # 2. Reference result (PyTorch CPU)
+    torch_ref = x + y
+
+    # 3. Triton kernel
+    @triton.jit
+    def add_kernel(in0_ptr, in1_ptr, out_ptr, n: tl.constexpr):
+        idx = tl.arange(0, n)
+        a = tl.load(in0_ptr + idx)
+        b = tl.load(in1_ptr + idx)
+        tl.store(out_ptr + idx, a + b)
+
+    def triton_func(x, y):
+        x_dev = x.npu()
+        y_dev = y.npu()
+        out = torch.empty_like(x_dev)
+        add_kernel[(1,)](x_dev, y_dev, out, n=x.numel())
+        return out
+
+    triton_cal = triton_func(x, y)
+
+    # 4. Accuracy Comparison (compare_precision is defined above)
+    compare_precision(triton_cal.cpu(), torch_ref)
+
+# 5. Run the testcase
+test_vector_add(16, torch.float16)
+```
+
+## 2. Precision Evaluation Criteria
 
 ### Evaluation Rules
 
@@ -125,7 +125,7 @@ That is, the absolute error `|cal - ref|` must satisfy a dynamic error boundary 
 | `int8/16/32/64` | — | — | Must be exactly equal (`torch.equal`) |
 | `bool` | — | — | Must be exactly equal (`torch.equal`) |
 
-## 4. Precautions
+## 3. Precautions
 
 ### NaN / Inf Handling
 

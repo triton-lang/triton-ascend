@@ -52,7 +52,7 @@ When tuning a simple Cube operator, prioritize the following:
 
 - Check whether `BLOCK_M/N/K` meets hardware support and UB/L1 capacity limits.
 - Check whether `multibuffer` can be enabled for the K-dimension loop to form a data movement and computation pipeline.
-- Check whether the output tile includes extra bias, scale, or activation. If the post-processing is light, the operator can still be classified as a Cube operator; if the post-processing involves obvious Vector reduction or cross-core synchronization, treat it as a [Cube/Vector fusion operator](./cv_fusion_operator.md), which combines Cube matrix operations with Vector processing.
+- Check whether the output tile includes extra bias, scale, or activation. If the post-processing is light, the operator can still be classified as a Cube operator; if the post-processing involves obvious Vector reduction or cross-core synchronization, treat it as a CV fusion operator.
 
 ## Complex Cube Operator Development
 

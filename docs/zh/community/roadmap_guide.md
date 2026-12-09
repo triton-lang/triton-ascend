@@ -136,7 +136,7 @@ PR: [Related PR link]         [optional]
 
 - **含义**：工作目标或简要描述
 - **用法**：说明该工作项的目标
-- **示例**：`Goal: 在昇腾后端的 tl.dot 中支持 FP8（E4M3/E5M2）数据类型`
+- **示例**：`Goal: 在昇腾后端的tl.dot中支持FP8（E4M3/E5M2）数据类型`
 
 ### 4.2负责人（Owner）
 

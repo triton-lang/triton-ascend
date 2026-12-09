@@ -137,14 +137,15 @@ python your_triton_program.py
 
 ### 3.4 IR文件解析
 
-以示范测试用例[01-vector-add.py](../../../third_party/ascend/tutorials/01-vector-add.py#)举例说明编译流程：
+以示范测试用例[01-vector-add.py](../../../third_party/ascend/tutorials/01-vector-add.py)举例说明编译流程：
 这是一个简单的两个tensor的加法计算，计算逻辑请参考示范用例中的注解。
 通过TRITON_DEBUG=1开启dump文件输出，TRITON_ALWAYS_COMPILE=1禁用缓存确保重新编译，可以获取到kernel.ttir.mlir和kernel.ttadapter.mlir。
 
 - 运行用例
 
 ```bash
-TRITON_DEBUG=1 TRITON_ALWAYS_COMPILE=1 python 01-vector-add.py
+# Run from the repository root.
+TRITON_DEBUG=1 TRITON_ALWAYS_COMPILE=1 python third_party/ascend/tutorials/01-vector-add.py
 ```
 
 运行用例后会打印dump文件路径，默认是 ~/.triton/dump，显示如下：

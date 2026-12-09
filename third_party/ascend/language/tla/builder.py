@@ -128,6 +128,7 @@ def setup_unified_builder(main_builder, ascend_builder):
         'create_simd_pred_pack',
         'create_simd_pred_interleave',
         'create_simd_vselr',
+        'create_simd_histogram_u8',
         'create_simd_group_reduce',
         'create_simd_pge',
         'create_simd_vsel',

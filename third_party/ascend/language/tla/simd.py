@@ -116,6 +116,7 @@ __all__ = [
     "vgatherb",
     "vld",
     "vld2",
+    "vhistogram_u8",
     "vunpack",
     "vsts",
     "vscatter",
@@ -1132,6 +1133,25 @@ def _indexed_memory_base(ptr, op):
     if type(offset) is int and not 0 <= offset < ptr.shape[0]:
         raise ValueError(f"{op} base offset is outside the buffer")
     return ptr, offsets
+
+
+@builtin
+def vhistogram_u8(labels, mask, *, cumulative=False, _semantic=None) -> vector:
+    """Count active byte labels in one 128-bin Ascend950 register histogram.
+
+    Pass one label in the low byte of each uint32 lane, with values from 0 to
+    127. The mask selects 32-bit lanes. With cumulative=True the result holds
+    inclusive prefix counts.
+    """
+    _require_vector(labels, "labels")
+    if labels.type != vector_type(64, tl.uint32):
+        raise ValueError("vhistogram_u8 requires 64 uint32 label lanes")
+    _check_mask(mask, 64)
+    cumulative = _unwrap_if_constexpr(cumulative)
+    if not isinstance(cumulative, bool):
+        raise TypeError("vhistogram_u8 cumulative must be a boolean")
+    handle = _semantic.builder.create_simd_histogram_u8(labels.handle, mask.handle, cumulative)
+    return vector(handle, vector_type(128, tl.uint16))
 
 
 @builtin

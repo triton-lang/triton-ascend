@@ -703,6 +703,13 @@ void init_tla_builder(py::module &&m) {
                 .getRes();
           },
           py::arg("src"), py::arg("index"), py::arg("mask"))
+      .def("create_simd_histogram_u8",
+           [](TLABuilder &self, Value labels, Value mask, bool cumulative) -> Value {
+             auto &builder = self.getBuilder();
+             return self.create<hivmave::VFHistogramOp>(
+                 VectorType::get({128}, builder.getI16Type()), labels, mask,
+                 builder.getBoolAttr(cumulative)).getRes();
+           })
       .def(
           "create_simd_group_reduce",
           [](TLABuilder &self, const std::string &kind, Value src, Value mask,

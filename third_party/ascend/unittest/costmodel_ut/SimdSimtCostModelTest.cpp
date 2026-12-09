@@ -2,6 +2,7 @@
 #include "AscendModel/Analysis/LoopWorkloadAnalysis.h"
 #include "AscendModel/Analysis/StageMemoryPatternAnalysis.h"
 #include "AscendModel/Analysis/StagePartitioner.h"
+#include "AscendModel/RouteModel/SimtSegmentsCandidate.h"
 #include "AscendModel/RouteModel/StageCostModels.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include <array>
@@ -3612,4 +3613,165 @@ TEST(SimdSimtCostModelTest, InactiveRowsOnlyReduceGenericWholeSimtLoadService) {
       }
     }
   }
+}
+
+TEST(SimdSimtCostModelTest,
+     SimtSegmentsW32F1AndSimdRank2LoadQuotesMatchFrozenV5) {
+  using mlir::ascend::simt_segments::F1F2LoadShape;
+  using mlir::ascend::simt_segments::fittedF1LoadSystemCycles;
+  using mlir::ascend::simt_segments::fittedSimdRank2SegmentsLoadSystemCycles;
+
+  // Compact f32 TA-64B single-stage crossover points at W=32, F=1 (1650 MHz).
+  const F1F2LoadShape r4b64{4, 16, 4, 16, 16, 4};
+  EXPECT_NEAR(fittedSimdRank2SegmentsLoadSystemCycles(r4b64), 207.14, 0.02);
+  EXPECT_NEAR(fittedF1LoadSystemCycles(r4b64, 32), 138.86, 0.02);
+  EXPECT_LT(fittedF1LoadSystemCycles(r4b64, 32),
+            fittedSimdRank2SegmentsLoadSystemCycles(r4b64));
+
+  const F1F2LoadShape r4b256{4, 64, 4, 64, 64, 4};
+  EXPECT_NEAR(fittedSimdRank2SegmentsLoadSystemCycles(r4b256), 208.15, 0.02);
+  EXPECT_NEAR(fittedF1LoadSystemCycles(r4b256, 32), 354.07, 0.02);
+  EXPECT_LT(fittedSimdRank2SegmentsLoadSystemCycles(r4b256),
+            fittedF1LoadSystemCycles(r4b256, 32));
+
+  const F1F2LoadShape r8b128Compact{8, 32, 8, 32, 32, 4};
+  EXPECT_NEAR(fittedSimdRank2SegmentsLoadSystemCycles(r8b128Compact), 322.93,
+              0.02);
+  EXPECT_NEAR(fittedF1LoadSystemCycles(r8b128Compact, 32), 354.07, 0.02);
+  EXPECT_LT(fittedSimdRank2SegmentsLoadSystemCycles(r8b128Compact),
+            fittedF1LoadSystemCycles(r8b128Compact, 32));
+
+  // Strided pitch >= 768B relieves bank serialization on 8x32 f32 at W=32.
+  const F1F2LoadShape r8b128Strided{8, 32, 8, 32, 1152, 4};
+  EXPECT_NEAR(fittedF1LoadSystemCycles(r8b128Strided, 32), 143.72, 0.02);
+  EXPECT_LT(fittedF1LoadSystemCycles(r8b128Strided, 32),
+            fittedSimdRank2SegmentsLoadSystemCycles(r8b128Strided));
+
+  const F1F2LoadShape r16b256{16, 64, 16, 64, 64, 4};
+  EXPECT_NEAR(fittedSimdRank2SegmentsLoadSystemCycles(r16b256), 556.51, 0.02);
+  EXPECT_NEAR(fittedF1LoadSystemCycles(r16b256, 32), 250.81, 0.02);
+
+  const F1F2LoadShape r16b1024{16, 256, 16, 256, 256, 4};
+  EXPECT_NEAR(fittedSimdRank2SegmentsLoadSystemCycles(r16b1024), 572.69, 0.02);
+  EXPECT_NEAR(fittedF1LoadSystemCycles(r16b1024, 32), 1059.61, 0.02);
+
+  // <32B scalar row SIMD regime (f16 8x8 -> 16B/row) and i64 multi-wave.
+  const F1F2LoadShape f16ScalarRow{8, 8, 8, 8, 576, 2};
+  EXPECT_NEAR(fittedSimdRank2SegmentsLoadSystemCycles(f16ScalarRow),
+              41.512331829580944 + 13.534890788111568 * 64.0, 1e-6);
+  const F1F2LoadShape i64TwoWave{8, 256, 8, 256, 1152, 8};
+  EXPECT_NEAR(fittedSimdRank2SegmentsLoadSystemCycles(i64TwoWave), 343.15,
+              0.02);
+  EXPECT_NEAR(fittedF1LoadSystemCycles(i64TwoWave, 32), 1465.35, 0.02);
+
+  // W!=32 keeps the existing v4 multi-W model unchanged; masked/u8 shapes do
+  // not enter the unmasked SIMD v5 formula.
+  EXPECT_NEAR(fittedF1LoadSystemCycles(r4b64, 4), 135.1927, 0.01);
+  EXPECT_TRUE(std::isnan(fittedSimdRank2SegmentsLoadSystemCycles(
+      F1F2LoadShape{4, 16, 3, 16, 16, 4})));
+  EXPECT_TRUE(std::isnan(fittedSimdRank2SegmentsLoadSystemCycles(
+      F1F2LoadShape{4, 32, 4, 32, 32, 1})));
+}
+
+TEST(SimdSimtCostModelTest,
+     SimtSegmentsCandidateRepricesBothSimdAndSimtW32Rank2Load) {
+  mlir::MLIRContext context;
+  context.getOrLoadDialect<mlir::arith::ArithDialect>();
+  context.getOrLoadDialect<mlir::triton::TritonDialect>();
+  auto module = mlir::parseSourceString<mlir::ModuleOp>(R"mlir(
+    module {
+      tt.func public @gather_8x32(%source: !tt.ptr<f32>, %index: !tt.ptr<i32>,
+                                  %target: !tt.ptr<f32>) {
+        %r = tt.make_range {end = 8 : i32, start = 0 : i32} : tensor<8xi32>
+        %c = tt.make_range {end = 32 : i32, start = 0 : i32} : tensor<32xi32>
+        %ip0 = tt.splat %index : !tt.ptr<i32> -> tensor<8x!tt.ptr<i32>>
+        %ip1 = tt.addptr %ip0, %r : tensor<8x!tt.ptr<i32>>, tensor<8xi32>
+        %idx = tt.load %ip1 : tensor<8x!tt.ptr<i32>>
+        %ce = tt.expand_dims %c {axis = 0 : i32} : tensor<32xi32> -> tensor<1x32xi32>
+        %cb = tt.broadcast %ce : tensor<1x32xi32> -> tensor<8x32xi32>
+        %re = tt.expand_dims %r {axis = 1 : i32} : tensor<8xi32> -> tensor<8x1xi32>
+        %p32 = arith.constant dense<32> : tensor<8x1xi32>
+        %ro = arith.muli %re, %p32 : tensor<8x1xi32>
+        %rob = tt.broadcast %ro : tensor<8x1xi32> -> tensor<8x32xi32>
+        %ie = tt.expand_dims %idx {axis = 1 : i32} : tensor<8xi32> -> tensor<8x1xi32>
+        %io = arith.muli %ie, %p32 : tensor<8x1xi32>
+        %iob = tt.broadcast %io : tensor<8x1xi32> -> tensor<8x32xi32>
+        %dst_off = arith.addi %rob, %cb : tensor<8x32xi32>
+        %src_off = arith.addi %iob, %cb : tensor<8x32xi32>
+        %sp0 = tt.splat %source : !tt.ptr<f32> -> tensor<8x32x!tt.ptr<f32>>
+        %sp1 = tt.addptr %sp0, %src_off : tensor<8x32x!tt.ptr<f32>>, tensor<8x32xi32>
+        %dp0 = tt.splat %target : !tt.ptr<f32> -> tensor<8x32x!tt.ptr<f32>>
+        %dp1 = tt.addptr %dp0, %dst_off : tensor<8x32x!tt.ptr<f32>>, tensor<8x32xi32>
+        %val = tt.load %sp1 : tensor<8x32x!tt.ptr<f32>>
+        tt.store %dp1, %val : tensor<8x32x!tt.ptr<f32>>
+        tt.return
+      }
+    }
+  )mlir",
+                                                        &context);
+  ASSERT_TRUE(module);
+
+  auto fn = *module->getOps<mlir::triton::FuncOp>().begin();
+  llvm::SmallVector<mlir::triton::LoadOp> loads;
+  fn.walk([&](mlir::triton::LoadOp op) { loads.push_back(op); });
+  ASSERT_EQ(loads.size(), 2u);
+
+  StagePartition partition;
+  partition.operationOwnershipComplete = true;
+  LogicalStage s0 = logicalStage("idx_load", StageCostModelKind::ScalarLoad);
+  s0.operations = {loads[0].getOperation()};
+  LogicalStage s1 =
+      logicalStage("seg_load", StageCostModelKind::PartialContinuousTileMemory);
+  s1.workload.paysKernelSetup = false;
+  s1.features.hasIndirectMemory = true;
+  s1.operations = {loads[1].getOperation()};
+  partition.stages = {s0, s1};
+
+  auto hw = hardwareProfile();
+  hw.target = "Ascend950PR/dav-c310";
+  auto table = StageCostEvaluator().evaluate(partition, hw);
+  if (!table)
+    FAIL() << llvm::toString(table.takeError());
+  table->logicalProgramCountHint = 1;
+  table->sourceLogicalProgramCountHint = 1;
+  table->physicalCoreCountHint = 56;
+  // Simulate a pre-calibrated operator surface on W!=32 vs W=32 override.
+  for (auto &impl : table->stages[1].implementations)
+    if (impl.implementation.mode == StageMode::SIMD)
+      impl.resources.indirectMemoryAnalyticalFallback = false;
+
+  mlir::ascend::SimdSimtCostModelOptions opts;
+  opts.actualTarget = "Ascend950PR_9579";
+  opts.compileOn91095 = true;
+  opts.logicalProgramCountHint = 1;
+  opts.sourceLogicalProgramCountHint = 1;
+  opts.physicalVectorCoreCountHint = 56;
+
+  auto routesW4 = solveStageRoutes(*table, hw.scopeHandoff);
+  if (!routesW4)
+    FAIL() << llvm::toString(routesW4.takeError());
+  const double origSimdW4 = routesW4->allSimd.logicalStageCycles[1];
+  EXPECT_TRUE(mlir::ascend::simt_segments::apply(partition, *table, hw, opts,
+                                                 1000.0, 4, *routesW4));
+  EXPECT_DOUBLE_EQ(routesW4->allSimd.logicalStageCycles[1], origSimdW4);
+  EXPECT_FALSE(routesW4->allSimd.diagnostic<bool>(
+      "calibrated_simd_segments_load_applied"));
+
+  auto routesW32 = solveStageRoutes(*table, hw.scopeHandoff);
+  if (!routesW32)
+    FAIL() << llvm::toString(routesW32.takeError());
+  EXPECT_TRUE(mlir::ascend::simt_segments::apply(partition, *table, hw, opts,
+                                                 1000.0, 32, *routesW32));
+  EXPECT_TRUE(routesW32->allSimd.diagnostic<bool>(
+      "calibrated_simd_segments_load_applied"));
+  EXPECT_TRUE(routesW32->allSimtFactorPlans.at(1).diagnostic<bool>(
+      "calibrated_simt_segments_applied"));
+  const mlir::ascend::simt_segments::F1F2LoadShape shape{8, 32, 8, 32, 32, 4};
+  EXPECT_DOUBLE_EQ(
+      routesW32->allSimd.logicalStageCycles[1],
+      mlir::ascend::simt_segments::fittedSimdRank2SegmentsLoadSystemCycles(
+          shape));
+  EXPECT_DOUBLE_EQ(
+      routesW32->allSimtFactorPlans.at(1).logicalStageCycles[1],
+      mlir::ascend::simt_segments::fittedF1LoadSystemCycles(shape, 32));
 }

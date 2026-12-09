@@ -102,14 +102,110 @@ inline LoadFeatures extractFeatures(const F1F2LoadShape &s, unsigned warps,
 
 } // namespace f1f2_load_detail
 
-// Frozen F1 full-group Rank-2 Segments Load formula (v4; trained on 220 rows:
-// 140 C>=32 + 56 C<32 + 24 C=16 multi-wave; independent blind DEV MAPE = 9.65%
-// across 188/188 inputs: 140/140 C>=32 [9.76%] + 48/48 C<32 [9.32%] on b in
-// {2, 4, 8}, i32/i64 index, unseen pitches {24..6144} @ 1650 MHz). Returns
+// Frozen pure-SIMD Rank-2 Segments Load formula (v5; trained on 150 rows @
+// 1650.0 MHz; independent blind DEV_v5 MAPE = 3.23% across 24/24 inputs on
+// b in {2, 4, 8} [f16: 3.49%, f32: 1.94%, i64: 4.27%], unseen pitches
+// {576, 1152, 2048, 2304}). Returns SYS1000 profile cycles.
+inline double fittedSimdRank2SegmentsLoadSystemCycles(const F1F2LoadShape &s) {
+  if ((s.elementBytes != 2 && s.elementBytes != 4 && s.elementBytes != 8) ||
+      s.rows <= 0 || s.columns <= 0 || s.activeRows != s.rows ||
+      s.activeColumns != s.columns || s.rowPitch < s.columns)
+    return std::numeric_limits<double>::quiet_NaN();
+  const int64_t elems = s.rows * s.columns;
+  const int64_t totalBytes = elems * s.elementBytes;
+  if (elems < 32 || totalBytes > 16384)
+    return std::numeric_limits<double>::quiet_NaN();
+  const int64_t rowBytes = s.columns * s.elementBytes;
+  if (rowBytes >= 32) {
+    const double totalBytesKb = static_cast<double>(totalBytes) / 1024.0;
+    return std::max(1.0, 92.03392407176752 +
+                             28.693043102157375 * static_cast<double>(s.rows) +
+                             1.3480908987934719 * totalBytesKb);
+  }
+  return std::max(1.0, 41.512331829580944 +
+                           13.534890788111568 * static_cast<double>(elems));
+}
+
+// Frozen W=32, F=1 full-tile Rank-2 Segments Load formula (v5; trained on 150
+// rows @ 1650.0 MHz; independent blind DEV_v5 MAPE = 11.23% < 13% across 24/24
+// inputs on b in {2, 4, 8}, unseen pitches {576, 1152, 2048, 2304}). Returns
 // SYS1000 profile cycles.
+inline double fittedF1W32LoadSystemCycles(const F1F2LoadShape &s) {
+  if (!f1f2_load_detail::isLegalLoadShape(s, 32, 1) || s.activeRows != s.rows ||
+      s.activeColumns != s.columns)
+    return std::numeric_limits<double>::quiet_NaN();
+  const int64_t eb = s.elementBytes;
+  const int64_t R = s.rows;
+  const int64_t C = s.columns;
+  const int64_t P = s.rowPitch;
+  const int64_t el = R * C;
+  const int64_t rowB = C * eb;
+  const int64_t pitchB = P * eb;
+  const double totKB = static_cast<double>(el * eb) / 1024.0;
+  const int64_t cl128 = R * f1f2_load_detail::ceilDiv(rowB, 128);
+  const bool compact = (P == C);
+
+  const double wSub128 = (el <= 128) ? (static_cast<double>(el) / 32.0) : 0.0;
+  const double smallStall =
+      (el <= 128 && compact &&
+       ((eb == 8 && C < 32 && R >= 8) || (eb == 4 && el == 128 && rowB == 256)))
+          ? (static_cast<double>(el) / 128.0)
+          : 0.0;
+
+  const bool isMidBool = (256 <= el && el < 1024);
+  const double isMid = isMidBool ? 1.0 : 0.0;
+  const bool midFast =
+      isMidBool &&
+      ((cl128 <= 4 && pitchB >= 256) ||
+       (!compact && pitchB >= 768 && rowB <= 128 &&
+        ((el == 256 && !(eb == 8 && cl128 >= 32)) ||
+         (el == 512 && (cl128 <= 8 || (eb == 2 && cl128 <= 16))))) ||
+       (!compact && rowB == 256 &&
+        ((cl128 <= 8 && pitchB >= 1792) || (el == 256 && pitchB >= 4096))));
+  const double midStall = (isMidBool && !midFast) ? 1.0 : 0.0;
+  const double midPartialRelief =
+      (midStall == 1.0 &&
+       ((compact && rowB >= 512) ||
+        (el == 256 && (rowB >= 1024 || (eb == 4 && rowB == 512))) ||
+        (!compact && eb == 8 && rowB == 1024 && R <= 4) || (totKB <= 0.5) ||
+        (compact && eb == 8 && el == 256 && rowB >= 256) ||
+        (compact && R >= 32 && pitchB <= 64 && eb == 4)))
+          ? 1.0
+          : 0.0;
+  const double midCl = isMid * static_cast<double>(cl128);
+
+  const double full = (el >= 1024) ? 1.0 : 0.0;
+  const double waves = static_cast<double>(el) / 1024.0;
+  const double f32Base = full * ((eb == 4) ? 1.0 : 0.0);
+  const double f32OneWaveStridedOrR32 =
+      full * ((eb == 4 && el == 1024 && (!compact || R >= 32)) ? 1.0 : 0.0);
+  const double f32W1 = full * ((eb == 4) ? 1.0 : 0.0) * (waves - 1.0);
+  const double i64W = full * ((eb == 8) ? 1.0 : 0.0) * waves;
+  const double i64R32OneWave =
+      full * ((eb == 8 && el == 1024 && R >= 32) ? 1.0 : 0.0);
+  const double f16Base = full * ((eb == 2) ? 1.0 : 0.0);
+  const double f16W2 =
+      full * ((eb == 2) ? 1.0 : 0.0) * std::max(0.0, waves * waves - 4.0);
+
+  const double pred =
+      129.81664143144852 + 4.524126976670806 * wSub128 +
+      146.82892906991384 * smallStall + 210.3452477742819 * midStall +
+      (-90.96266899495289) * midPartialRelief + 1.7384903539411114 * midCl +
+      120.9921187428737 * f32Base +
+      208.62447451778525 * f32OneWaveStridedOrR32 + 269.60204264713 * f32W1 +
+      667.7659580695981 * i64W + 424.95384839803097 * i64R32OneWave +
+      318.323757520686 * f16Base + 22.2961638520739 * f16W2;
+  return std::max(1.0, pred);
+}
+
+// Frozen F1 full-group Rank-2 Segments Load formula (v4 for multi-W / masked
+// tiles + v5 specialized W=32 full-tile model @ 1650 MHz). Returns SYS1000
+// profile cycles.
 inline double fittedF1LoadSystemCycles(const F1F2LoadShape &s, unsigned warps) {
   if (!f1f2_load_detail::isLegalLoadShape(s, warps, 1))
     return std::numeric_limits<double>::quiet_NaN();
+  if (warps == 32 && s.activeRows == s.rows && s.activeColumns == s.columns)
+    return fittedF1W32LoadSystemCycles(s);
   const auto f = f1f2_load_detail::extractFeatures(s, warps, 1);
   double cMiss = 0.0;
   switch (warps) {

@@ -215,7 +215,8 @@ inline double fittedStageCycles(const Geometry &g, int64_t factor) {
 }
 
 inline bool usesCalibratedSegments(const StageRoutePlan &plan) {
-  return plan.diagnostic<bool>("calibrated_simt_segments_applied");
+  return plan.diagnostic<bool>("calibrated_simt_segments_applied") ||
+         plan.diagnostic<bool>("calibrated_simd_segments_load_applied");
 }
 
 inline bool priceCompatibleSchedule(const StageRoutePlan &plan, int64_t factor,
@@ -292,6 +293,16 @@ inline bool apply(const StagePartition &partition, const StageCostTable &table,
     return stage.model == "auto_blockify_dispatch" ||
            stage.model == "auto_blockify_loop";
   });
+  const bool hasDotStage =
+      llvm::any_of(partition.stages,
+                   [](const auto &stage) { return stage.features.hasDot; });
+  const bool canQuoteSimdLoad =
+      !hasV1Schedule && !hasDotStage && routes.allSimd.legal &&
+      routes.allSimd.routeSuperblockFactor == 1 &&
+      !routes.allSimd.diagnostic<bool>(
+          "qualified_normal_segments_load_bundle_applied") &&
+      !routes.allSimd.diagnostic<bool>(
+          "qualified_normal_segments_bundle_applied");
   const auto fullF2 = routes.allSimtFactorPlans.find(2);
   const bool canQuoteFullStore = supportsF2StoreWarps(warps) &&
                                  !hasV1Schedule &&
@@ -378,7 +389,9 @@ inline bool apply(const StagePartition &partition, const StageCostTable &table,
       continue;
     StageCostTable priced = table;
     std::map<size_t, double> quotes;
+    std::map<size_t, double> simdQuotes;
     bool syncedMixedLocal = false;
+    bool syncedMixedSimd = false;
     for (const auto &[index, geometry] : selectedTargets) {
       // F2 Store calibration is defined only for a full two-program group.
       if (factor == 2 && !fullGroupStore && !geometry.isLoad)
@@ -481,13 +494,52 @@ inline bool apply(const StagePartition &partition, const StageCostTable &table,
                        : (fullGroupF4 ? "calibrated_simt_segments_f4_full_store"
                                       : "calibrated_simt_segments"));
       }
+      // Reprice pure-SIMD Rank-2 Segments Load alongside F1 SIMT when no
+      // normal-segments bundle or measured operator incremental curve owns it
+      // (and unconditionally at W=32 where paired 1650 MHz single-stage SIMD
+      // vs SIMT models are jointly calibrated).
+      bool repricedSimdStage = false;
+      if (factor == 1 && geometry.isLoad && canQuoteSimdLoad &&
+          shape.activeRows == shape.rows &&
+          shape.activeColumns == shape.columns &&
+          index < routes.allSimd.implementations.size()) {
+        const auto &sImpl = routes.allSimd.implementations[index];
+        if (sImpl.mode == StageMode::SIMD && !sImpl.localScope &&
+            sImpl.superblockFactor == 1 && sImpl.aivSubblocks == 1) {
+          auto simdIt = llvm::find_if(costs, [&](const auto &cost) {
+            const auto &p = cost.implementation;
+            return p.mode == StageMode::SIMD && !p.localScope &&
+                   p.superblockFactor == 1 && p.aivSubblocks == 1;
+          });
+          if (simdIt != costs.end() &&
+              (warps == 32 ||
+               simdIt->resources.indirectMemoryAnalyticalFallback)) {
+            const double simdPrice =
+                fittedSimdRank2SegmentsLoadSystemCycles(f1f2LoadShape);
+            if (std::isfinite(simdPrice) && simdPrice > 0) {
+              simdIt->totalCycles = simdPrice;
+              simdIt->resources = StageResourceCycles{};
+              simdIt->resources.load = simdPrice;
+              simdIt->indirectLoadPricing =
+                  "calibrated_simd_rank2_segments_load";
+              simdQuotes.emplace(index, simdPrice);
+              repricedSimdStage = true;
+              if (routes.mixed.legal &&
+                  index < routes.mixed.implementations.size() &&
+                  routes.mixed.implementations[index].mode == StageMode::SIMD)
+                syncedMixedSimd = true;
+            }
+          }
+        }
+      }
       // Keep mixed local-scope SIMT pricing symmetric with whole-kernel SIMT
       // so route comparison does not flip due to one-sided stage repricing.
       if (factor == 1 && routes.mixed.legal &&
           index < routes.mixed.implementations.size()) {
         const auto &mImpl = routes.mixed.implementations[index];
-        if (mImpl.mode == StageMode::SIMT && mImpl.localScope &&
-            mImpl.superblockFactor == 1 && mImpl.aivSubblocks == 1) {
+        if (repricedSimdStage ||
+            (mImpl.mode == StageMode::SIMT && mImpl.localScope &&
+             mImpl.superblockFactor == 1 && mImpl.aivSubblocks == 1)) {
           auto localIt = llvm::find_if(costs, [&](const auto &cost) {
             const auto &p = cost.implementation;
             return p.mode == StageMode::SIMT && p.localScope &&
@@ -501,51 +553,82 @@ inline bool apply(const StagePartition &partition, const StageCostTable &table,
       }
       quotes.emplace(index, price);
     }
-    if (quotes.empty())
+    if (quotes.empty() && simdQuotes.empty())
       continue;
     auto updated = solveStageRoutes(priced, hardware.scopeHandoff);
     if (!updated) {
       llvm::consumeError(updated.takeError());
       continue;
     }
+    bool factorApplied = false;
     auto result = updated->allSimtFactorPlans.find(factor);
-    if (result == updated->allSimtFactorPlans.end())
-      continue;
-    auto &plan = result->second;
-    const bool schedulePreserved =
-        fullGroupStore
-            ? fullF2StoreSchedule(plan, options)
-            : (fullGroupF4
-                   ? fullF4Schedule(plan, options)
-                   : (factor == 1
-                          ? generalizedF1LoadSchedule(plan)
-                          : priceCompatibleSchedule(plan, factor, options)));
-    if (!schedulePreserved ||
-        plan.logicalStageCycles.size() != baseline.logicalStageCycles.size() ||
-        plan.scopeHandoffCycles != baseline.scopeHandoffCycles)
-      continue;
-    bool preserved = true;
-    for (size_t i = 0; i < plan.logicalStageCycles.size(); ++i) {
-      auto quote = quotes.find(i);
-      const double expected = quote == quotes.end()
-                                  ? baseline.logicalStageCycles[i]
-                                  : quote->second;
-      preserved &= std::abs(plan.logicalStageCycles[i] - expected) < 1.e-8;
+    if (!quotes.empty() && result != updated->allSimtFactorPlans.end()) {
+      auto &plan = result->second;
+      const bool schedulePreserved =
+          fullGroupStore
+              ? fullF2StoreSchedule(plan, options)
+              : (fullGroupF4
+                     ? fullF4Schedule(plan, options)
+                     : (factor == 1
+                            ? generalizedF1LoadSchedule(plan)
+                            : priceCompatibleSchedule(plan, factor, options)));
+      if (schedulePreserved &&
+          plan.logicalStageCycles.size() ==
+              baseline.logicalStageCycles.size() &&
+          plan.scopeHandoffCycles == baseline.scopeHandoffCycles) {
+        bool preserved = true;
+        for (size_t i = 0; i < plan.logicalStageCycles.size(); ++i) {
+          auto quote = quotes.find(i);
+          const double expected = quote == quotes.end()
+                                      ? baseline.logicalStageCycles[i]
+                                      : quote->second;
+          preserved &= std::abs(plan.logicalStageCycles[i] - expected) < 1.e-8;
+        }
+        if (preserved) {
+          plan.diagnostic<bool>("calibrated_simt_segments_applied") = true;
+          if (fullGroupStore)
+            plan.diagnostic<bool>(
+                "calibrated_simt_segments_f2_full_store_applied") = true;
+          if (fullGroupF4)
+            plan.diagnostic<bool>("calibrated_simt_segments_f4_full_applied") =
+                true;
+          plan.diagnostic<int64_t>("calibrated_simt_segments_owner_count") =
+              static_cast<int64_t>(quotes.size());
+          baseline = std::move(plan);
+          factorApplied = true;
+          changed = true;
+        }
+      }
     }
-    if (!preserved)
-      continue;
-    plan.diagnostic<bool>("calibrated_simt_segments_applied") = true;
-    if (fullGroupStore)
-      plan.diagnostic<bool>("calibrated_simt_segments_f2_full_store_applied") =
-          true;
-    if (fullGroupF4)
-      plan.diagnostic<bool>("calibrated_simt_segments_f4_full_applied") = true;
-    plan.diagnostic<int64_t>("calibrated_simt_segments_owner_count") =
-        static_cast<int64_t>(quotes.size());
-    baseline = std::move(plan);
-    if (syncedMixedLocal && updated->mixed.legal)
+    bool simdApplied = false;
+    if (!simdQuotes.empty() && updated->allSimd.legal &&
+        updated->allSimd.logicalStageCycles.size() ==
+            routes.allSimd.logicalStageCycles.size() &&
+        updated->allSimd.scopeHandoffCycles ==
+            routes.allSimd.scopeHandoffCycles) {
+      bool simdPreserved = true;
+      for (size_t i = 0; i < updated->allSimd.logicalStageCycles.size(); ++i) {
+        auto sq = simdQuotes.find(i);
+        const double expected = sq == simdQuotes.end()
+                                    ? routes.allSimd.logicalStageCycles[i]
+                                    : sq->second;
+        simdPreserved &=
+            std::abs(updated->allSimd.logicalStageCycles[i] - expected) < 1.e-8;
+      }
+      if (simdPreserved) {
+        updated->allSimd.diagnostic<bool>(
+            "calibrated_simd_segments_load_applied") = true;
+        updated->allSimd.diagnostic<int64_t>(
+            "calibrated_simd_segments_load_owner_count") =
+            static_cast<int64_t>(simdQuotes.size());
+        routes.allSimd = std::move(updated->allSimd);
+        simdApplied = true;
+        changed = true;
+      }
+    }
+    if ((factorApplied || simdApplied) &&
+        (syncedMixedLocal || syncedMixedSimd) && updated->mixed.legal)
       routes.mixed = std::move(updated->mixed);
-    changed = true;
   }
   return changed;
 }

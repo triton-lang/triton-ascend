@@ -6,32 +6,32 @@
 
 ## 多核任务并行策略
 
-NPU在Triton多核并行中默认采用物理核强绑定模式（启用auto-blockify时，逻辑grid会在物理核内折叠执行），与GPU逻辑维度并行+硬件自动物理映射的模式形成核心差异，核心对比如下表所示：
+在两个平台上，grid都表示Triton逻辑program的数量。后端和硬件决定这些program如何使用物理核。
 
 |维度       |GPU（NVIDIA） |昇腾（Ascend）|
 |-----------|--------------|-----------|
-|grid本质| 逻辑任务维度（和物理核解耦）| 物理核组映射（绑定AI Core拓扑）|
-|核数 / 维度限制| grid维度 / 大小无硬限制| 未启用auto-blockify时，单轮调度不超过AI Core总数，超出部分分批执行，grid大小≤65,535；启用后逻辑grid可超过物理核数|
+|grid含义| 最多三维的逻辑program | 最多三维的逻辑program |
+|调度方式| 线程块由流式多处理器（SM）调度执行 | 未启用auto-blockify时，program可以在可用核上分轮执行；启用后，各核可在循环中执行多个逻辑program。 |
 
-GPU可绑定多个维度轴（三维grid=[n,m,l]等同于乘积n×m×l个并行线程），每个线程仅对应一次kernel执行。\
-NPU的Vector核、Cube核是物理核，不同代际硬件核数不同。未启用auto-blockify时，一个program绑定一个物理核调度单元，每轮每个核执行一个Block；启用auto-blockify时，后端会把多个逻辑Block折叠到物理核上，由核内循环依次执行多个Block。
+三维grid`(n, m, l)`启动`n × m × l`个逻辑program。在GPU上，一个program由一组线程执行。\
+昇腾设备的Vector核和Cube核是物理执行资源，其数量取决于型号。对于符合条件的kernel，auto-blockify会让每个参与计算的核通过循环执行多个独立的逻辑program。
 
 ### 充分利用核数
 
 昇腾NPU具备多个计算核心，合理分配并充分利用所有可用核心，是提升算子性能的关键因素之一。
-在调用Triton内核函数时，通过设置launch参数控制使用的核数量。以GELU算子为例：
+调用Triton kernel时，启动grid指定逻辑program的数量。以GELU算子为例：
 
 ```Python
-triton_gelu[n, 1, 1](...)  # The first grid dimension specifies the core count. Here it is n.
+triton_gelu[n, 1, 1](...)  # Launch n logical programs.
 ```
 
-通过对核数的调优，可实现对所有计算资源的充分调度和利用，从而最大化并行度与吞吐量。未启用`auto-blockify`（见下节）时，启动grid的核数需小于等于AI Core总数（同时grid各维度大小受65,535上限约束）。
+未启用`auto-blockify`时，grid各维度的乘积是传给运行时的block数，可以超过物理核数，单次启动上限为65,535个block。
 
 <a id="auto-blockify"></a>
 
 ### auto-blockify：突破65,535逻辑块上限
 
-社区Triton在NVIDIA GPU上把grid视为纯逻辑维度 —— `n`个逻辑块按1:1映射到`n`个硬件块，运行时由硬件分发到各SM，每个块不需要内部循环。昇腾上由于[多核任务并行策略](#multi-core-task-parallelism-strategy)中描述的物理核强绑定，可启动的grid上限被限制在65,535，对含百万级逻辑工作项的kernel（autotune后的reduce/scan、megablocks风格的稀疏kernel等）过于严苛。
+在昇腾上启动超过65,535个[逻辑program](#multi-core-task-parallelism-strategy)时，需要通过映射使实际下发的block数保持在启动上限内。
 
 `auto-blockify`（`SIMTAutoBlockify`编译期pass + 配套的运行期cap）通过“编译期视为逻辑、启动期折叠到物理核”消除该限制：
 
@@ -42,7 +42,7 @@ triton_gelu[n, 1, 1](...)  # The first grid dimension specifies the core count. 
 
 从GPU Triton kernel移植时的注意事项：
 
-- grid大于65,535可直接运行，无需手动把外层维度折叠进kernel函数体；
+- 对于符合auto-blockify条件的kernel，逻辑grid可超过65,535个program，无需手动编写核内循环；
 - 逻辑块之间必须保持顺序无关（循环按chunk顺序访问）。依赖严格逻辑块id顺序的kernel（如基于特定顺序的跨块同步）需要改写；
 - per-block workspace分配从`O(logical_block_count)`降到`O(physical_core_count)`，因为workspace在内层`scf.for`各次迭代间复用。
 
@@ -107,7 +107,7 @@ out1 = torch.empty_like(x0)
 triton_easy_kernel[1, 1, 1](x0, out1, x0.numel())
 ```
 
-**注意事项**：
+上例的启动网格为`(1, 1, 1)`，由一个program处理完整输入。
 
 1. 内存限制：上述写法中，所有输入数据一次性被加载到内存中进行计算。如果输入张量过大，可能会超出单个内核的片上内存容量，导致内存溢出错误。
 因此，这种简单的写法更适合于小规模张量的计算或用于理解Triton内核的基本写法和调用方式。

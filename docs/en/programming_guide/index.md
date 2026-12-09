@@ -1,6 +1,6 @@
 # Triton Operator Development Guide
 
-This document focuses on the issues that need to be paid attention to during Triton operator development on NPUs, which are divided into three aspects: multi-core task parallelism, single-core data transfer, and single-core data computation. First, section ["Multi-Core Task Parallelism"](#common-multi-core-task-parallelism) describes the basis for setting the maximum number of hardware cores and the specific implementation. Then, section ["Single-Core Data Transfer"](#common-single-core-data-transfer) describes how to set the proper data block size in a loop, introduces the common optimization methods, and describes how to handle the UB overflow problem that may occur. Finally, section ["Single-Core Data Computation"](#common-single-core-data-computation) focuses on how to develop Triton operators and highlights the key points.
+This document focuses on the issues that need to be paid attention to during Triton operator development on NPUs, which are divided into four aspects: multi-core task parallelism, single-core data transfer, single-core data computation, and multi-dimensional tensor tiling. First, section ["Multi-Core Task Parallelism"](#common-multi-core-task-parallelism) describes how to set the launch grid. Then, section ["Single-Core Data Transfer"](#common-single-core-data-transfer) describes how to set the proper data block size in a loop, introduces the common optimization methods, and describes how to handle the UB overflow problem that may occur. Then, section ["Single-Core Data Computation"](#common-single-core-data-computation) focuses on how to develop Triton operators and highlights the key points. Finally, section ["Multi-Dimensional Tensor Tiling"](#general-multi-dimensional-tensor-tiling) describes how to tile 2D and 3D tensors with matrix multiplication examples.
 
 ## Documentation Structure
 
@@ -17,7 +17,7 @@ For simple operators, refer to this repository's [docs/en/examples/](https://git
 
 ## Common Multi-Core Task Parallelism
 
-### Setting the Maximum Number of Hardware Cores
+### Setting the Launch Grid
 
 In a Triton operator, the grid is usually used for core allocation. For GPUs, it contains dozens or hundreds of core SMs. However, for the Ascend NPU platform, it contains dozens of AI Cores for computation.\
 Although the runtime interface allows a maximum of 65,535 concurrent tasks to be delivered, the tasks that exceed the number of physical cores are delivered in a new round. If the Triton operator on the GPU is directly executed on the Ascend platform, a large number of tasks will introduce considerable overhead during core startup and initialization, affecting the operator performance.\

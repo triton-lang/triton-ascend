@@ -1,6 +1,6 @@
 # Triton算子开发指南
 
-概述：本文着重介绍了在NPU上进行Triton算子开发中值得注意的问题，分为四个方面：多核任务并行、单核数据搬运、单核数据运算、多维张量切分。首先在[多核任务并行](#common-multi-core-task-parallelism)中介绍了设置最大硬件核数的依据以及具体的实现。然后在[单核数据搬运](#common-single-core-data-transfer)中具体描述了如何设置合适的循环内数据分块大小，并且介绍了过程中常用的优化手段，还补充了可能面临的UB OVERFLOW问题的处理方式。最后回归单个算子，在[单核数据运算](#common-single-core-data-computation)层面着重介绍了如何开发Triton算子，并强调了相关的关键点。
+概述：本文着重介绍了在NPU上进行Triton算子开发中值得注意的问题，分为四个方面：多核任务并行、单核数据搬运、单核数据运算、多维张量切分。首先在[多核任务并行](#common-multi-core-task-parallelism)中介绍了如何设置启动网格（grid）。然后在[单核数据搬运](#common-single-core-data-transfer)中具体描述了如何设置合适的循环内数据分块大小，并且介绍了过程中常用的优化手段，还补充了可能面临的UB OVERFLOW问题的处理方式。接着在[单核数据运算](#common-single-core-data-computation)层面着重介绍了如何开发Triton算子，并强调了相关的关键点。最后在[多维张量切分](#general-multi-dimensional-tensor-tiling)中以矩阵乘法为例，介绍了如何对二维和三维张量进行分块切分。
 
 ## 文档组织
 
@@ -17,7 +17,7 @@
 
 ## 通用多核任务并行
 
-### 设置最大硬件核数
+### 设置启动网格（grid）
 
 在一个Triton算子中，启动网格（grid）定义并行program的数量，各program通过自己的编号领取一份计算任务。对于GPU而言，其计算核心SM通常是几十到几百量级。但是对于昇腾NPU平台而言，其计算核心AI Core的数量在几十个的量级。\
 虽然运行时接口允许下发并发任务数最大为65535，但超过物理核数的部分是通过新一轮的下发来完成的。如果直接将GPU上的Triton算子拿到昇腾平台上运行，这些大量的任务会引入可观的核启动和核初始化时的额外开销，影响到算子性能表现。\
@@ -628,6 +628,8 @@ UB占用估算示例：65536个float32元素（4Byte）、双缓冲（2份）时
         c = C + (offs_m[:, None] * stride_cm + offs_n[None, :] * stride_cn)
         tl.store(c, acc, mask=(offs_m[:, None] < M) & (offs_n[None, :] < N))
     ```
+
+<a id="general-multi-dimensional-tensor-tiling"></a>
 
 ## 通用多维张量切分
 

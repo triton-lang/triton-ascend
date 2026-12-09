@@ -12,6 +12,28 @@
 - [源码安装](#install-from-source)
 - [镜像安装](#container-image-installation)
 
+<a id="choose-installation-method"></a>
+
+### 如何选择安装方式
+
+按以下顺序判断：
+
+1. **需要修改Triton Ascend源码或自定义LLVM？**
+   是 → [源码安装](#install-from-source)。需要额外安装clang/lld等构建依赖。
+2. **宿主机是否已安装CANN和torch_npu，且版本符合待安装的Triton Ascend版本的配套要求？**（可按[版本推荐配套表](./release_note.md#version-compatibility-matrix)自检）
+   是 → [快速安装](#quick-installation)。用pip直接管理安装，升级或卸载。
+3. **是否希望在容器内获得完整、隔离的运行环境（宿主机无CANN，或不便在宿主机安装CANN）？**
+   是 → [镜像安装](#container-image-installation)。镜像已内置CANN、torch_npu和Triton Ascend，无需再执行pip安装。
+   否 → 先按[环境准备](#environment-preparation)安装CANN与torch_npu，再执行[快速安装](#quick-installation)。
+
+| 你的场景 | 推荐方式 | 前置条件 |
+| --- | --- | --- |
+| 首次体验、快速验证、算子开发 | 快速安装 | 已安装匹配芯片的CANN与torch_npu，且版本符合配套要求 |
+| 修改后端/编译器源码、调试编译流程 | 源码安装 | 同上，另需clang/lld、cmake、ninja等构建依赖 |
+| 使用容器开发、宿主机无CANN环境、需要环境隔离 | 镜像安装 | 已安装NPU驱动与Docker，芯片型号与镜像标签匹配 |
+
+> 三种安装方式只需选择其中一种。镜像中已包含Triton Ascend，进入容器后无需再执行`pip install triton-ascend`；若要测试源码安装，请先执行`pip uninstall triton-ascend triton`。
+
 <a id="environment-preparation"></a>
 
 ## 环境准备
@@ -40,6 +62,12 @@
 
 ```bash
 pip install triton-ascend --extra-index-url=https://mirrors.huaweicloud.com/ascend/repos/pypi
+```
+
+> **说明**：上述命令未指定版本号，默认安装当前软件源中的最新版本。如需安装指定版本，请显式指定版本号，并确认该版本与已安装的CANN、torch_npu配套（参见[版本推荐配套表](./release_note.md#version-compatibility-matrix)）。
+
+```bash
+pip install "triton-ascend==<版本号>" --extra-index-url=https://mirrors.huaweicloud.com/ascend/repos/pypi
 ```
 
 <a id="install-from-source"></a>
@@ -146,25 +174,115 @@ pip install -e . --extra-index-url=https://repo.huaweicloud.com/repository/pypi/
 
 4.2 源码编译：
 
-请参考[shmem项目](https://gitcode.com/cann/shmem) README.md中“安装”->“方式三：源码编译”章节。
+请参考[shmem项目](https://gitcode.com/cann/shmem) README.md中的[“安装”->“方式三：源码编译”](https://gitcode.com/cann/shmem/blob/v1.7.0/README.md#%E5%AE%89%E8%A3%85:~:text=%E6%96%B9%E5%BC%8F%E4%B8%89%EF%BC%9A%E6%BA%90%E7%A0%81%E7%BC%96%E8%AF%91)章节。
 
 <a id="container-image-installation"></a>
 
 ## 镜像安装
 
-**表2**Triton Ascend部分镜像表
+<a id="identify-chip-model"></a>
 
-| 芯片类型 | 镜像标签 |  镜像下载命令 |
-|----------|----------|-------------|
-| A2 | 3.6.0-cann9.2.0-torch_npu2.10.0.post7-910b-debian12-py3.11 | `docker pull quay.io/ascend/triton:3.6.0-cann9.2.0-torch_npu2.10.0.post7-910b-debian12-py3.11` |
-| A2 | 3.6.0-cann9.2.0-torch_npu2.10.0.post7-910b-ubuntu24.04-py3.11 | `docker pull quay.io/ascend/triton:3.6.0-cann9.2.0-torch_npu2.10.0.post7-910b-ubuntu24.04-py3.11` |
-| A2 | 3.6.0-cann9.2.0-torch_npu2.10.0.post7-910b-openeuler24.03-py3.11 | `docker pull quay.io/ascend/triton:3.6.0-cann9.2.0-torch_npu2.10.0.post7-910b-openeuler24.03-py3.11` |
-| A3 | 3.6.0-cann9.2.0-torch_npu2.10.0.post7-a3-debian12-py3.11 |  `docker pull quay.io/ascend/triton:3.6.0-cann9.2.0-torch_npu2.10.0.post7-a3-debian12-py3.11` |
-| A3 | 3.6.0-cann9.2.0-torch_npu2.10.0.post7-a3-ubuntu24.04-py3.11 | `docker pull quay.io/ascend/triton:3.6.0-cann9.2.0-torch_npu2.10.0.post7-a3-ubuntu24.04-py3.11` |
-| A3 | 3.6.0-cann9.2.0-torch_npu2.10.0.post7-a3-openeuler24.03-py3.11| `docker pull quay.io/ascend/triton:3.6.0-cann9.2.0-torch_npu2.10.0.post7-a3-openeuler24.03-py3.11` |
-| 950 | 3.6.0-cann9.2.0-torch_npu2.10.0.post7-950-debian12-py3.11  | `docker pull quay.io/ascend/triton:3.6.0-cann9.2.0-torch_npu2.10.0.post7-950-debian12-py3.11` |
-| 950 | 3.6.0-cann9.2.0-torch_npu2.10.0.post7-950-ubuntu24.04-py3.11  | `docker pull quay.io/ascend/triton:3.6.0-cann9.2.0-torch_npu2.10.0.post7-950-ubuntu24.04-py3.11` |
-| 950 | 3.6.0-cann9.2.0-torch_npu2.10.0.post7-950-openeuler24.03-py3.11 | `docker pull quay.io/ascend/triton:3.6.0-cann9.2.0-torch_npu2.10.0.post7-950-openeuler24.03-py3.11` |
+### 确认芯片型号与镜像标签
+
+镜像标签中的芯片型号（`910b`/`a3`/`950`）需要和真实芯片一致，镜像选择错误会导致镜像无法正常使用。确认命令、字段判断规则和芯片系列对照表见[FAQ：如何确认芯片型号](./FAQ.md#faq-identify-chip)。
+
+Triton Ascend部分镜像
+
+::::::{tabs}
+:::::{tab} Atlas A2 products
+
+::::{tabs}
+:::{tab} Debian 12
+
+```bash
+docker pull quay.io/ascend/triton:3.6.0-cann9.2.0-torch_npu2.10.0.post7-910b-debian12-py3.11
+```
+
+:::
+
+:::{tab} Ubuntu 24.04
+
+```bash
+docker pull quay.io/ascend/triton:3.6.0-cann9.2.0-torch_npu2.10.0.post7-910b-ubuntu24.04-py3.11
+```
+
+:::
+
+:::{tab} openEuler 24.03
+
+```bash
+docker pull quay.io/ascend/triton:3.6.0-cann9.2.0-torch_npu2.10.0.post7-910b-openeuler24.03-py3.11
+```
+
+:::
+
+::::
+
+:::::
+
+:::::{tab} Atlas A3 products
+
+::::{tabs}
+:::{tab} Debian 12
+
+```bash
+docker pull quay.io/ascend/triton:3.6.0-cann9.2.0-torch_npu2.10.0.post7-a3-debian12-py3.11
+```
+
+:::
+
+:::{tab} Ubuntu 24.04
+
+```bash
+docker pull quay.io/ascend/triton:3.6.0-cann9.2.0-torch_npu2.10.0.post7-a3-ubuntu24.04-py3.11
+```
+
+:::
+
+:::{tab} openEuler 24.03
+
+```bash
+docker pull quay.io/ascend/triton:3.6.0-cann9.2.0-torch_npu2.10.0.post7-a3-openeuler24.03-py3.11
+```
+
+:::
+
+::::
+
+:::::
+
+:::::{tab} Ascend 950PR&950DT products
+
+::::{tabs}
+:::{tab} Debian 12
+
+```bash
+docker pull quay.io/ascend/triton:3.6.0-cann9.2.0-torch_npu2.10.0.post7-950-debian12-py3.11
+```
+
+:::
+
+:::{tab} Ubuntu 24.04
+
+```bash
+docker pull quay.io/ascend/triton:3.6.0-cann9.2.0-torch_npu2.10.0.post7-950-ubuntu24.04-py3.11
+```
+
+:::
+
+:::{tab} openEuler 24.03
+
+```bash
+docker pull quay.io/ascend/triton:3.6.0-cann9.2.0-torch_npu2.10.0.post7-950-openeuler24.03-py3.11
+```
+
+:::
+
+::::
+
+:::::
+
+::::::
 
 > 更多镜像请参考[OVERVIEW.md](https://github.com/triton-lang/triton-ascend/blob/main/docker/OVERVIEW.zh.md)。
 
@@ -191,6 +309,10 @@ quay.io/ascend/triton:3.6.0-cann9.2.0-torch_npu2.10.0.post7-910b-ubuntu24.04-py3
 docker exec -u root -it triton-ascend_container /bin/bash
 ```
 
+> 说明：镜像已通过ENV/ENTRYPOINT配置CANN环境，进入容器后通常无需再执行`source set_env.sh`；如果覆盖了ENTRYPOINT或使用自定义镜像，请按实际CANN路径执行source。
+>
+> 如果`--device`指定的卡已被占用，容器内初始化可能报资源忙。排查时先在宿主机执行`npu-smi info`确认设备占用情况，再查看容器信息确认目标设备映射，并区分占用者来自其他容器还是宿主机进程：若来自容器，停止该容器，或改用空闲设备重新创建当前容器；若来自宿主机进程，按宿主机进程处理。运行中的容器不能直接更换设备映射，需等设备释放后重新创建。
+
 **注**：如需使用该类镜像测试源码编译安装，则先运行`pip uninstall triton-ascend triton`命令卸载已安装的**Triton Ascend**组件。
 
 ## 验证与测试
@@ -209,15 +331,16 @@ python3 -c "import triton.backends.ascend as ascend;print('triton-ascend version
 triton-ascend version: 版本号
 ```
 
-说明Triton Ascend包安装成功了。继续运行tutorials中向量加法示例验证后端是否编译成功。向量加法示例：[01-vector-add.py](https://github.com/triton-lang/triton-ascend/blob/main/third_party/ascend/tutorials/01-vector-add.py)。
+说明Triton Ascend包安装成功了。继续运行tutorials中向量加法示例验证后端是否编译成功。
 
 ```bash
 # Set up the CANN environment for the default root installation in /usr/local/Ascend.
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 # Clone the triton-ascend repository and examples. Skip this step if you already have the source checkout.
 git clone https://github.com/triton-lang/triton-ascend.git
-# Run the tutorial example.
-python3 ./triton-ascend/third_party/ascend/tutorials/01-vector-add.py
+cd triton-ascend
+# Run the tutorial example from the repository root.
+python3 third_party/ascend/tutorials/01-vector-add.py
 ```
 
 观察到类似的输出即说明环境配置正确：
@@ -228,6 +351,8 @@ output_triton: tensor([0.8329, 1.0024, 1.3639,  ..., 1.0796, 1.0406, 1.5811], de
 The maximum difference between torch and triton is 0.0
 ======Vector Add Test Passed!======
 ```
+
+示例会导入torch_npu并执行一次算子；若运行时出现`libruntime_common.so: undefined symbol`，检查`LD_LIBRARY_PATH`中`devlib`与`lib64`的顺序，见[FAQ](./FAQ.md#faq-devlib-order)。
 
 ### 运行单元测试（可选）
 
@@ -261,6 +386,19 @@ python -m pytest -n 8 third_party/ascend/unittest/pytest_ut
 # Show detailed test output.
 python -m pytest -sv -n 8 third_party/ascend/unittest/pytest_ut
 ```
+
+**注**：`pytest_ut`中的门禁用例会随功能开发持续演进并新增，其中部分用例覆盖release版本尚未支持的特性，在release版本上无法通过，属于预期现象。若需跑通全量单元测试，请先安装最新的Nightly（日构建）测试包：
+
+```bash
+# 若已安装release版本，请先卸载（否则pip可能保持旧版本）
+pip uninstall -y triton-ascend triton
+# 安装最新Nightly包
+pip install triton-ascend --extra-index-url=https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly
+```
+
+另外，部分用例依赖三方Python包（例如`einops`、`scipy`），若未安装，相关用例将无法运行，请按需安装，例如：`pip install einops scipy`。
+
+<a id="installation-faq"></a>
 
 ## 安装常见问题
 
@@ -317,27 +455,3 @@ triton-ascend 3.2.1 requires triton==3.5.0, but you have triton 3.5.1 which is i
 ### 问题五：Triton Ascend 3.2.1版本依赖的Triton版本为何不一致？
 
 答复：x86与ARM使用不同版本的社区Triton安装包，是因为社区从Triton 3.2版本开始提供x86安装包，而ARM安装包是从Triton 3.5版本开始提供的。
-
-### 问题六：如何确认芯片类型？
-
-可以使用npu-smi命令查看系统上的NPU型号。例如，在npu-smi info命令的输出中，“910B4”对应芯片类型Atlas A2系列产品：
-
-```bash
-npu-smi info
-```
-
-```text
-+------------------------------------------------------------------------------------------------------------------+
-| npu-smi 26.0.rc1                            Version: 26.0.rc1                                                    |
-+---------------------------+---------------+----------------------------------------------------------------------+
-| NPU   Name                | Health        | Power(W)             Temp(C)                 Hugepages-Usage(page)   |
-| Chip                      | Bus-Id        | AICore(%)            Memory-Usage(MB)        HBM-Usage(MB)           |
-+===========================+===============+======================================================================+
-| 0     910B4               | OK            | 82.6                 32                      0    / 0                |
-| 0                         | 0000:C1:00.0  | 0                    0    / 0                2871 / 32768            |
-+===========================+===============+======================================================================+
-+---------------------------+---------------+----------------------------------------------------------------------+
-| NPU     Chip              | Process id    | Process name       | Process memory(MB)    | Process id in container |
-+===========================+===============+======================================================================+
-| No running processes found in NPU 0                                                                              |
-```

@@ -153,6 +153,8 @@ proton.start("basic", backend="mspti", hook="triton")
 | 自定义kernel名称 | 不支持 | 支持 |
 | `flops8/16/32/64`、`bytes` | 不支持 | 支持 |
 
+<a id="proton-metadata-fn"></a>
+
 ### 4.4 `metadata_fn`：增加名称和工作量指标
 
 下面以FP32向量加法为例，指定kernel的显示名称，并声明每次调用的浮点运算次数和访存字节数。
@@ -436,7 +438,7 @@ python3 -m pip install llnl-hatchet
 proton-viewer --list vector_add_metadata.hatchet
 ```
 
-查看第4.4节示例生成的Hatchet文件中向量加法的累计设备执行时间和调用次数：
+查看[第4.4节](#proton-metadata-fn)示例生成的Hatchet文件中向量加法的累计设备执行时间和调用次数：
 
 ```bash
 proton-viewer -m time/us,count vector_add_metadata.hatchet
@@ -447,7 +449,7 @@ proton-viewer -m time/us,count vector_add_metadata.hatchet
 └─ 12.000 1.000 vector_add_fp32
 ```
 
-两列依次为累计设备执行时间（µs）和调用次数。按第4.4节的示例数据，`vector_add_fp32`调用了1次，耗时12 µs（12000 ns）。`ROOT`显示子树的合计值，不代表额外执行了一次。
+两列依次为累计设备执行时间（µs）和调用次数。按[第4.4节](#proton-metadata-fn)的示例数据，`vector_add_fp32`调用了1次，耗时12 µs（12000 ns）。`ROOT`显示子树的合计值，不代表额外执行了一次。
 
 查看同一文件的单次平均设备执行时间：
 

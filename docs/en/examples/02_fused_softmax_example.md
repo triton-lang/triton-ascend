@@ -1,10 +1,6 @@
 # Fused Softmax
 
-In this section, you will use Triton to write a program of the fused softmax operation.
-In this process, you will learn:
-
-- How combining softmax operations in one kernel avoids intermediate memory transfers.
-- Reduction operations in Triton.
+This example combines the per-row softmax max reduction and sum reduction (merged along columns into one value per row), exponentiation, and normalization into a single kernel launch, reducing round trips of intermediate results through global memory. It first writes a PyTorch reference implementation, then compares the output of the fused kernel.
 
 ## Using Native PyTorch to Perform Softmax Operation on X Row by Row
 
@@ -125,7 +121,7 @@ print(f'The maximum difference between torch and triton is '
 
 ## Output
 
-```text
+```output
 tensor([[0.0002, 0.0017, 0.0009,  ..., 0.0009, 0.0013, 0.0073],
         [0.0001, 0.0004, 0.0006,  ..., 0.0006, 0.0004, 0.0003],
         [0.0007, 0.0002, 0.0006,  ..., 0.0011, 0.0004, 0.0039],

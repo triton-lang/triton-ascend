@@ -64,6 +64,8 @@ def add(x: torch.Tensor, y: torch.Tensor):
     return z
 ```
 
+## Run and Verify
+
 Use the above function to compute the element-wise sum of two `torch.Tensor` objects and test its correctness:
 
 ```python
@@ -81,7 +83,7 @@ print(f'The maximum difference between torch and triton is '
 
 ## Output
 
-```text
+```output
 tensor([0.8329, 1.0024, 1.3639,  ..., 1.0796, 1.0406, 1.5811], device='npu:0')
 tensor([0.8329, 1.0024, 1.3639,  ..., 1.0796, 1.0406, 1.5811], device='npu:0')
 The maximum difference between torch and triton is 0.0

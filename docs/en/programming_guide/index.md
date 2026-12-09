@@ -1,6 +1,6 @@
 # Triton Operator Development Guide
 
-This document focuses on the issues that need to be paid attention to during Triton operator development on NPUs, which are divided into three aspects: multi-core task parallelism, single-core data transfer, and single-core data computation. First, section "Multi-Core Task Parallelism" describes the basis for setting the maximum number of hardware cores and the specific implementation. Then, section "Single-Core Data Transfer" describes how to set the proper data block size in a loop, introduces the common optimization methods, and describes how to handle the UB overflow problem that may occur. Finally, section "Single-Core Data Computation" focuses on how to develop Triton operators and highlights the key points.
+This document focuses on the issues that need to be paid attention to during Triton operator development on NPUs, which are divided into three aspects: multi-core task parallelism, single-core data transfer, and single-core data computation. First, section ["Multi-Core Task Parallelism"](#common-multi-core-task-parallelism) describes the basis for setting the maximum number of hardware cores and the specific implementation. Then, section ["Single-Core Data Transfer"](#common-single-core-data-transfer) describes how to set the proper data block size in a loop, introduces the common optimization methods, and describes how to handle the UB overflow problem that may occur. Finally, section ["Single-Core Data Computation"](#common-single-core-data-computation) focuses on how to develop Triton operators and highlights the key points.
 
 ## Documentation Structure
 
@@ -13,6 +13,8 @@ This guide separates common development rules and operator-specific development 
 
 For simple operators, refer to this repository's [docs/en/examples/](https://github.com/triton-lang/triton-ascend/tree/main/docs/en/examples) and [third_party/ascend/tutorials/](https://github.com/triton-lang/triton-ascend/tree/main/third_party/ascend/tutorials). For complex operators, refer to complete optimization cases in `tutorial/best_practice/` of [Ascend/triton-ascend-ops](https://github.com/Ascend/triton-ascend-ops).
 
+<a id="common-multi-core-task-parallelism"></a>
+
 ## Common Multi-Core Task Parallelism
 
 ### Setting the Maximum Number of Hardware Cores
@@ -21,8 +23,8 @@ In a Triton operator, the grid is usually used for core allocation. For GPUs, it
 Although the runtime interface allows a maximum of 65,535 concurrent tasks to be delivered, the tasks that exceed the number of physical cores are delivered in a new round. If the Triton operator on the GPU is directly executed on the Ascend platform, a large number of tasks will introduce considerable overhead during core startup and initialization, affecting the operator performance.\
 Therefore, the core allocation logic needs to be modified based on the Ascend platform features. The most recommended method is to **fix the number of cores to the number of physical cores of the hardware** and perform more detailed data block division within the cores. For kernels whose logical programs are independent and pass the IR safety analysis, the backend enables AutoBlockify by default and can fold a GPU-style logical grid onto physical cores with an inner loop (subject to the op blacklist, row coalescing, and similar conditions); fixing the physical core count remains the more controllable persistent-kernel form, and kernels that fail the safety analysis do not get this folding.
 
-* For pure vector operators, the number of cores is equal to the **number of Vector Cores**.
-* For CV fusion operators, the number of cores is equal to the **number of Cube Cores** (usually half of the number of vector cores). During operator execution, vector cores are called at a ratio of 1:2.
+- For pure vector operators, the number of cores is equal to the **number of Vector Cores**.
+- For CV fusion operators, the number of cores is equal to the **number of Cube Cores** (usually half of the number of vector cores). During operator execution, vector cores are called at a ratio of 1:2.
 
 Generally, on an NPU card, a computing core (AI Core) consists of one cube core, with each cube core paired with two vector cores. So you can obtain the **number of vector cores(vectorcore_num)** and **number of cube cores(aicore_num)** through the following interfaces:
 
@@ -83,6 +85,8 @@ def _attn_fwd(Q, K, V, M, Out, acc, scale,
         # 3. Calculate the data offset: Locate the start position of the corresponding data in the Q/K/V tensor based on the restored Z/H index.
         qvk_offset = off_z.to(tl.int64) * stride_qz + off_h.to(tl.int64) * stride_qh
 ```
+
+<a id="common-single-core-data-transfer"></a>
 
 ## Common Single-Core Data Transfer
 
@@ -191,6 +195,8 @@ According to the data in the table, the values of aiv_mte2_time(μs) and aiv_mte
 
 > Note: The aiv_mte2_time after optimization is actually higher. This is because the optimized approach bulk-loads a large amount of data to the UB at once (increasing MTE2 time), but eliminates the inefficient path of scattered L2-to-UB transfers, resulting in better overall performance.
 
+<a id="parallel-storage-and-computation"></a>
+
 ### Parallel Storage and Computation
 
 Triton Ascend supports two data processing modes: serial storage and computation and parallel storage and computation.
@@ -247,47 +253,48 @@ In tiling block optimization, the values of block parameters such as **BLOCK_SIZ
 
 For the recommended Triton Ascend usage of `configs=[]`, the scope of automatic tiling, see the [Triton Ascend Autotune Guide](./../autotune_guide.md).
 
-- Core functions
-Automatic exploration of the parameter space: Test different values of constexpr block parameters such as **BLOCK_SIZE** and **BLOCK_SIZE_SUB** in batches.
-Benchmark-based comparison: Select the optimal parameters for the current hardware based on execution time.
-Caching of tuning results: Cache the best configuration after tuning so that later calls can reuse it without tuning again.
+#### Core Functions
 
-- Simple example
+- Automatic exploration of the parameter space: Test different values of constexpr block parameters such as **BLOCK_SIZE** and **BLOCK_SIZE_SUB** in batches.
+- Benchmark-based comparison: Select the optimal parameters for the current hardware based on execution time.
+- Caching of tuning results: Cache the best configuration after tuning so that later calls can reuse it without tuning again.
 
-    ```python
-    import triton
-    import triton.language as tl
+#### Simple Example
 
-    @triton.autotune(
-    configs=[ # List of parameter configurations to be tested. The candidate parameter values must be powers of 2.
-            triton.Config({'BLOCK_SIZE': 128}),
-            triton.Config({'BLOCK_SIZE': 256}),
-            triton.Config({'BLOCK_SIZE': 512}),
-        ],
-        key=['n_elements'], # Tune dimension: input dimension on which the parameter value depends.
-    )
-    @triton.jit
-    def add_kernel(x_ptr, y_ptr, output_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
-        pid = tl.program_id(axis=0)
-        block_start = pid * BLOCK_SIZE
-        offsets = block_start + tl.arange(0, BLOCK_SIZE)
-        mask = offsets < n_elements
+```python
+import triton
+import triton.language as tl
 
-        x = tl.load(x_ptr + offsets, mask=mask)
-        y = tl.load(y_ptr + offsets, mask=mask)
-        output = x + y
-        tl.store(output_ptr + offsets, output, mask=mask)
-    ```
+@triton.autotune(
+configs=[ # List of parameter configurations to be tested. The candidate parameter values must be powers of 2.
+        triton.Config({'BLOCK_SIZE': 128}),
+        triton.Config({'BLOCK_SIZE': 256}),
+        triton.Config({'BLOCK_SIZE': 512}),
+    ],
+    key=['n_elements'], # Tune dimension: input dimension on which the parameter value depends.
+)
+@triton.jit
+def add_kernel(x_ptr, y_ptr, output_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
+    pid = tl.program_id(axis=0)
+    block_start = pid * BLOCK_SIZE
+    offsets = block_start + tl.arange(0, BLOCK_SIZE)
+    mask = offsets < n_elements
 
-- Note: You can set the following environment variables to print the optimal parameter information.
+    x = tl.load(x_ptr + offsets, mask=mask)
+    y = tl.load(y_ptr + offsets, mask=mask)
+    output = x + y
+    tl.store(output_ptr + offsets, output, mask=mask)
+```
 
-    ```bash
-    export TRITON_PRINT_AUTOTUNING=1
-    ```
+Note: You can set the following environment variables to print the optimal parameter information.
+
+```bash
+export TRITON_PRINT_AUTOTUNING=1
+```
 
 ### Advanced: Using max_autotune for Autotuning
 
-For Ascend NPU operators, achieving optimal performance requires tuning not only BLOCK_SIZE but also multiple hardware-related parameters such as num_stages, enable_hivm_auto_cv_balance, and tile_mix_vector_loop. Using @triton.autotune to manually enumerate all combinations would lead to an explosive growth in the configuration list, making the code difficult to maintain.
+For Ascend NPU operators, achieving optimal performance requires tuning not only BLOCK_SIZE but also multiple hardware-related parameters such as num_stages, enable_hivm_auto_cv_balance, and tile_mix_vector_loop; for the purpose, values, and architecture limits of each parameter, see [Environment Variables and Compiler Options Reference](../environment_variable_and_compiler_options_reference.md). Using @triton.autotune to manually enumerate all combinations would lead to an explosive growth in the configuration list, making the code difficult to maintain.
 
 max_autotune is an extension decorator designed specifically for Ascend NPU (located in triton.backends.ascend.runtime), allowing users to provide only base configurations while passing other tuning parameters as lists. The decorator automatically generates a complete Config list of all combinations.
 
@@ -330,7 +337,7 @@ Developers only need to provide a few base configurations (such as BLOCK_SIZE), 
 
 The following is the Triton compilation failure log echoed by pytest: the `E` at the beginning of each line is a pytest error output prefix (indicating that the line comes from pytest-captured error output) and is not part of the log content itself.
 
-```text
+```output
 E triton.compiler.errors.MLIRCompilationError:
 E ///--------------------- [ERROR][Triton][BEG]-------------------------
 E [ConvertLinalgIRToBinary] encounters error:
@@ -427,7 +434,7 @@ Process in the following order; recompile and verify after each step; stop once 
     add_kernel[grid](x, y, out, n_elements, BLOCK_SIZE=1024, multibuffer=False)
     ```
 
-    Disabling multi-buffer reduces the pipeline overlap between data transfer and computation and may affect performance. It is recommended only when UB is tight, and you should prioritize using autotune to compare and trade off between multiple configurations (see the "Parallel Storage and Computation" section of this document).
+    Disabling multi-buffer reduces the pipeline overlap between data transfer and computation and may affect performance. It is recommended only when UB is tight, and you should prioritize using autotune to compare and trade off between multiple configurations (see the ["Parallel Storage and Computation"](#parallel-storage-and-computation) section of this document).
 
 4. **Recompile and verify.** Rerun the kernel compilation or test cases and confirm that `ub overflow` and `MLIRCompilationError` errors no longer appear in the log. The kernel compiles successfully and the output results are consistent with expectations, which means the issue is resolved. If overflow still occurs after all the above steps, continue reducing the block parameters by comparing the `requires` and `available` values in the log, and verify the UB specifications of the target product (see the specification table at the end of this section).
 
@@ -436,8 +443,8 @@ Process in the following order; recompile and verify after each step; stop once 
 | Preventive Measure | Description |
 | --- | --- |
 | Estimate UB usage before coding | The UB usage (bit) of a single tile ≈ number of tile elements × bytes per element × number of buffer copies × 8; in practice, additional intermediate tensors and alignment overhead must be added, so leave sufficient margin. It is recommended to start with BLOCK_SIZE_SUB from 1024 to 4096 and verify with autotune |
-| Prioritize autotune | Use `triton.autotune` to enumerate multiple BLOCK_SIZE configurations (including the `multibuffer` switch), and let the runtime automatically select the combination that does not overflow and has the best performance, avoiding manual trial and error (see [Triton Autotune](#triton-autotune)) |
-| Pay attention to multi-buffer impact | The compiler enables parallel storage and computation by default (`multiBuffer=True`), and multi-buffering increases UB usage proportionally with the number of buffer copies; when UB is tight, set `multibuffer=False` in the Config kwargs dictionary (see the "Parallel Storage and Computation" section of this document) |
+| Prioritize autotune | Use `triton.autotune` to enumerate multiple BLOCK_SIZE configurations (including the `multibuffer` switch), and let the runtime automatically select the combination that does not overflow and has the best performance, avoiding manual trial and error (see the ["triton.autotune Automatic Tuning"](#triton-autotune) section of this document) |
+| Pay attention to multi-buffer impact | The compiler enables parallel storage and computation by default (`multiBuffer=True`), and multi-buffering increases UB usage proportionally with the number of buffer copies; when UB is tight, set `multibuffer=False` in the Config kwargs dictionary (see the ["Parallel Storage and Computation"](#parallel-storage-and-computation) section of this document) |
 | Batch processing for long sequences | When the sequence length causes the estimated usage of a single tile to approach or exceed the UB limit, use a for loop within the kernel to load/compute/store in blocks along the sequence dimension, avoiding transferring the entire segment at once |
 
 UB usage estimation example: With 65,536 float32 elements (4 bytes) and double buffering (2 copies), a single tensor requires 65,536 × 4 × 2 × 8 = 4,194,304 bits, which already exceeds the Atlas A2 products available 1,572,864 bits; based on the Atlas A2 products 1,572,864 bits limit, the theoretical upper limit for a single float16 tensor with double buffering is approximately 49,152 elements (1,572,864 ÷ 8 ÷ 2 ÷ 2 = 49,152).
@@ -449,6 +456,8 @@ UB usage estimation example: With 65,536 float32 elements (4 bytes) and double b
 | Atlas A2 products | 192KB | 512KB |
 | Atlas A3 products | 192KB | 512KB |
 | Ascend 950PR&950DT products | 248KB | 512KB |
+
+<a id="common-single-core-data-computation"></a>
 
 ## Common Single-Core Data Computation
 

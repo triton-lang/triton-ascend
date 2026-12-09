@@ -1,5 +1,9 @@
 # Triton Ascend AOT Compile User Guide
 
+This document describes Triton Ascend AOT compilation, which moves Triton kernel compilation from first invocation to build time and generates a self-contained C launcher device binary and a single-entry dispatcher. It is intended for users whose runtime environment has no Python or compiler toolchain and who need to deploy pure C/C++ programs.
+
+## Introduction
+
 **AOT (Ahead-of-Time)** moves Triton kernel compilation from "first invocation" to build time. In the build environment, `compile.py` compiles a `@triton.jit` kernel into a self-contained C launcher plus the device binary (npubin) for fixed specialization parameters (constexpr values, dtype and alignment hints); `link.py` links the specializations of one kernel into a single-entry dispatcher. The generated C code is built together with your program by gcc, and the runtime environment can load and launch the kernel from a pure C/C++ process. AOT reuses the JIT compilation pipeline at compile time: the computational semantics are identical to JIT (Just-In-Time) compilation, and the results agree with JIT within tolerance.
 
 AOT suits the following scenarios:
@@ -37,7 +41,10 @@ The generated C stub selects the binary registration and kernel launch interface
 
 ## Usage
 
-The following fixed-shape fp16 matmul example goes from writing the kernel to a precision comparison against `torch.matmul`: the build environment performs four steps (write the kernel, compile the specializations, link the dispatcher, build the caller); the runtime environment runs the kernel and exports its results, and a Python script then compares them in an environment with Torch (usually the build environment). The example is written in C; see the end of 4.2 for C++.
+The following fixed-shape fp16 matmul example goes from writing the kernel to a precision comparison against `torch.matmul`:
+
+1. The build environment performs four steps: write the kernel, compile the specializations, link the dispatcher, and build the caller.
+2. The runtime environment runs the kernel and exports its results, and a Python script then compares them in an environment with Torch (usually the build environment). The example is written in C; see the end of 4.2 for C++.
 
 ### 1. Write the kernel
 

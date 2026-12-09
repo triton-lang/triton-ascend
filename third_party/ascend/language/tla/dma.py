@@ -7,6 +7,7 @@ Shape, dtype and hardware restrictions are checked by the backend verifier.
 """
 from dataclasses import dataclass
 from enum import Enum, IntEnum
+from typing import Union
 
 from triton.language.core import (builtin, dtype as triton_dtype, float32, float16, bfloat16, int8, int16, int32,
                                   float8e4nv, float8e5, _unwrap_if_constexpr)
@@ -30,6 +31,38 @@ class L2CachePolicy(Enum):
 
     NORMAL_FV = "EvictFirst"
     NORMAL_LV = "EvictLast"
+
+
+class PadMode(Enum):
+    """Padding mode for GM->UB loads and UB->L1 copies.
+
+    - ``PadNull``: no padding.
+    - ``PadFirstElem``: pad using the first element.
+    - ``PadValue``: pad using the configured pad value.
+
+    Whether a mode is valid with the supplied pad value or padding counts is
+    checked by the backend.
+    """
+
+    PadNull = "PadNull"
+    PadFirstElem = "PadFirstElem"
+    PadValue = "PadValue"
+
+
+class EvictionPolicy(Enum):
+    """L2 eviction hint for GM loads.
+
+    - ``EvictNormal``: default eviction behavior.
+    - ``EvictFirst``: mark the data as likely to be evicted first.
+    - ``EvictLast``: mark the data as likely to be evicted last.
+
+    The hint does not change correctness; the backend decides whether a target
+    honors it.
+    """
+
+    EvictNormal = "EvictNormal"
+    EvictFirst = "EvictFirst"
+    EvictLast = "EvictLast"
 
 
 class AtomicKind(Enum):
@@ -205,13 +238,42 @@ def _unit_flag_args(control, group_id):
 
 @dataclass(frozen=True)
 class LoadGM2UBParams:
-    """Cache configuration for :func:`load_gm_to_ub`.
+    """GM-to-UB settings for named policy, raw cache mode and partial copies.
 
-    :param l2_cache_ctrl: Compile-time L2 cache control: ``NORMAL_FV`` or
-        ``NORMAL_LV``. ``None`` selects ``NORMAL_FV``.
-    :type l2_cache_ctrl: tla.L2CachePolicy or None
+    A raw mode can be supplied in `raw_l2_cache_mode` or as a legacy integer
+    `l2_cache_ctrl`. Named policies and a raw mode are mutually exclusive.
+    `valid_extent` limits an unpadded copy to an `(axis, length)` prefix
+    without changing its pitch or offset.
     """
-    l2_cache_ctrl: L2CachePolicy = None
+
+    pad_mode: PadMode = None
+    pad_value: object = None
+    left_padding_num: object = None
+    right_padding_num: object = None
+    eviction_policy: EvictionPolicy = None
+    l2_cache_ctrl: Union[L2CachePolicy, int] = None
+    valid_extent: tuple = None
+    raw_l2_cache_mode: int = None
+
+
+@dataclass(frozen=True)
+class StoreUB2GMParams:
+    """Configuration for :func:`store_ub_to_gm`.
+
+    :param atomic_kind: Compile-time atomic operation. Defaults to ``None``,
+        which omits the attribute. ``ADD``, ``MAX`` and ``MIN`` are the native
+        StoreOp atomic operations documented by the backend. Other enum
+        members do not imply support for this route, dtype or target.
+    :type atomic_kind: tla.AtomicKind or None
+    :param valid_extent: Optional ``(axis, length)`` prefix, as for
+        :class:`LoadGM2UBParams`. Applies to non-atomic DMA.
+    :param l2_cache_ctrl: Raw compile-time MTE3 cache field (0, 1, 2, 4 or 8)
+        for non-atomic stores on Ascend950. ``None`` uses the default store
+        path. The cache field applies to DMA, including split bursts.
+    """
+    atomic_kind: AtomicKind = None
+    valid_extent: tuple = None
+    l2_cache_ctrl: int = None
 
 
 class LoadGM2L1Mode(Enum):
@@ -411,6 +473,26 @@ def _route(src, dst, spaces):
         raise ValueError(f"DMA interface expects {spaces}, got {(src.space, dst.space)}")
 
 
+def _dma_prefix_handles(src, dst, extent, semantic):
+    extent = _unwrap_if_constexpr(extent)
+    if extent is None:
+        return src.handle, dst.handle
+    axis, length = extent
+    axis = _integer(axis, "valid_extent axis")
+    if len(src.shape) != len(dst.shape) or not 0 <= axis < len(src.shape):
+        raise ValueError("valid_extent requires matching view ranks and a valid axis")
+    if src.shape[:axis] != dst.shape[:axis] or src.shape[axis + 1:] != dst.shape[axis + 1:]:
+        raise ValueError("DMA view shapes must match outside the valid_extent axis")
+    length = _unwrap_if_constexpr(length)
+    if type(length) is int and not 0 <= length <= min(src.shape[axis], dst.shape[axis]):
+        raise ValueError("valid_extent length is outside the view capacities")
+    length = _scalar(length, semantic)
+    if length is None:
+        raise TypeError("valid_extent length must be an integer scalar")
+    prefix = semantic.builder.create_tla_dma_prefix
+    return prefix(src.handle, axis, length), prefix(dst.handle, axis, length)
+
+
 @builtin
 def load_gm_to_ub(src, dst, params=None, _semantic=None):
     """Loads global memory into UB using ``hivm.hir.load``.
@@ -437,16 +519,43 @@ def load_gm_to_ub(src, dst, params=None, _semantic=None):
     """
     _route(src, dst, (("gm", "ub"), ))
     p = _params(params, LoadGM2UBParams)
-    l2_cache_ctrl = _unwrap_if_constexpr(p.l2_cache_ctrl)
-    if l2_cache_ctrl is None:
-        l2_cache_ctrl = L2CachePolicy.NORMAL_FV
-    # Keep the public cache control independent of HIVM attribute names.
-    eviction = _enum_attr(l2_cache_ctrl, L2CachePolicy, "eviction_policy", _semantic)
-    _semantic.builder.create_tla_load(src.handle, dst.handle, eviction)
+    policy = _unwrap_if_constexpr(p.eviction_policy)
+    control = _unwrap_if_constexpr(p.l2_cache_ctrl)
+    raw_mode = _unwrap_if_constexpr(p.raw_l2_cache_mode)
+    if type(control) is int:
+        if raw_mode is not None:
+            raise ValueError("specify just one raw GM-to-UB cache mode")
+        if policy is not None:
+            raise ValueError("l2_cache_ctrl and eviction_policy are mutually exclusive")
+        raw_mode, control = control, None
+    if policy is not None and control is not None:
+        raise ValueError("l2_cache_ctrl and eviction_policy are mutually exclusive")
+    eviction = _enum_attr(policy, EvictionPolicy, "eviction_policy", _semantic)
+    if raw_mode is not None:
+        raw_mode = _integer(raw_mode, "l2_cache_ctrl", bits=32)
+        if not 0 <= raw_mode <= 15 or raw_mode == 7:
+            raise ValueError("l2_cache_ctrl must be in 0-6 or 8-15")
+        if control is not None or policy is not None:
+            raise ValueError("raw_l2_cache_mode and named eviction policies are mutually exclusive")
+    elif eviction is None:
+        if control is None:
+            control = L2CachePolicy.NORMAL_FV
+        eviction = _enum_attr(control, L2CachePolicy, "eviction_policy", _semantic)
+    if _unwrap_if_constexpr(p.valid_extent) is not None and any(
+            _unwrap_if_constexpr(value) is not None
+            for value in (p.pad_mode, p.pad_value, p.left_padding_num, p.right_padding_num)):
+        raise ValueError("valid_extent requires an unpadded GM-to-UB copy")
+    src_handle, dst_handle = _dma_prefix_handles(src, dst, p.valid_extent, _semantic)
+    _semantic.builder.create_tla_load(
+        src_handle, dst_handle, eviction, raw_mode,
+        _enum_attr(p.pad_mode, PadMode, "padmode", _semantic),
+        _scalar(p.pad_value, _semantic, src.dtype),
+        _scalar(p.left_padding_num, _semantic),
+        _scalar(p.right_padding_num, _semantic))
 
 
 @builtin
-def store_ub_to_gm(src, dst, _semantic=None):
+def store_ub_to_gm(src, dst, params=None, *, l2_cache_ctrl=None, _semantic=None):
     """Stores UB data to global memory using ``hivm.hir.store``.
 
     :param src: UB source with ``space="ub"``.
@@ -454,6 +563,12 @@ def store_ub_to_gm(src, dst, _semantic=None):
     :param dst: GM destination with ``space="gm"``, typically created with
         ``tla.view``. Its element type must match ``src``.
     :type dst: tla.buffer
+    :param l2_cache_ctrl: Optional compile-time Ascend950 MTE3 cache field
+        (0, 1, 2, 4 or 8). ``None`` preserves the default store behavior.
+        Explicit modes require non-atomic stores and apply only to DMA
+        instructions. Functions that enable :func:`set_atomic` cannot use
+        explicit modes.
+    :type l2_cache_ctrl: int or None
     :return: None. The destination buffer is updated in place.
     :rtype: None
 
@@ -464,7 +579,26 @@ def store_ub_to_gm(src, dst, _semantic=None):
         ``AtomicKind.NONE``.
     """
     _route(src, dst, (("ub", "gm"), ))
-    _semantic.builder.create_tla_store(src.handle, dst.handle)
+    p = _params(params, StoreUB2GMParams)
+    mode = _unwrap_if_constexpr(l2_cache_ctrl)
+    legacy_mode = _unwrap_if_constexpr(p.l2_cache_ctrl)
+    if mode is not None and legacy_mode is not None:
+        raise ValueError("specify just one UB-to-GM cache mode")
+    mode = legacy_mode if mode is None else mode
+    atomic = _unwrap_if_constexpr(p.atomic_kind)
+    if atomic is AtomicKind.NONE:
+        atomic = None
+    if _unwrap_if_constexpr(p.valid_extent) is not None and atomic is not None:
+        raise ValueError("valid_extent requires a non-atomic UB-to-GM copy")
+    if mode is not None:
+        mode = _integer(mode, "l2_cache_ctrl", bits=32)
+        if mode not in (0, 1, 2, 4, 8):
+            raise ValueError("UB-to-GM l2_cache_ctrl must be 0, 1, 2, 4 or 8")
+        if atomic is not None:
+            raise ValueError("UB-to-GM l2_cache_ctrl requires a non-atomic store")
+    attrs = {"atomic_kind": _enum_attr(atomic, AtomicKind, "atomic_kind", _semantic)}
+    src_handle, dst_handle = _dma_prefix_handles(src, dst, p.valid_extent, _semantic)
+    _semantic.builder.create_tla_store(src_handle, dst_handle, mode, attrs)
 
 
 @experimental(when=lambda src, dst, *args, **kwargs: _is_fp8_buffer(src) or _is_fp8_buffer(dst), feature="FP8")

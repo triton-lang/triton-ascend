@@ -77,6 +77,9 @@ from .alloc import alloc
 from .fill import fill
 from .dma import (
     L2CachePolicy,
+    PadMode,
+    EvictionPolicy,
+    StoreUB2GMParams,
     AtomicKind,
     UnitFlagMode,
     FixpipeDMAMode,
@@ -168,6 +171,9 @@ __all__ = [
     "static_range",
     "AddressSpace",
     "L2CachePolicy",
+    "PadMode",
+    "EvictionPolicy",
+    "StoreUB2GMParams",
     "AtomicKind",
     "UnitFlagMode",
     "FixpipeDMAMode",

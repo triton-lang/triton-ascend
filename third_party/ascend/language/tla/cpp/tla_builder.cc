@@ -38,6 +38,7 @@
 #include "mlir/IR/Block.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypes.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/IR/Region.h"
 #include "mlir/IR/Types.h"
 #include "mlir/Support/LLVM.h"
@@ -1715,6 +1716,27 @@ void init_tla_builder(py::module &&m) {
                                             mixedStrides)
                  .getResult();
            })
+      .def("create_tla_dma_prefix",
+           [](TLABuilder &self, Value source, int64_t axis,
+              Value length) -> Value {
+             auto type = dyn_cast<MemRefType>(source.getType());
+             if (!type || !type.hasStaticShape() || axis < 0 ||
+                 axis >= type.getRank() || !length.getType().isIntOrIndex())
+               throw std::invalid_argument("invalid TLA DMA prefix operands");
+             auto &builder = self.getBuilder();
+             length = dmaIndexOperand(self, length);
+             SmallVector<OpFoldResult> offsets(type.getRank(),
+                                               builder.getIndexAttr(0));
+             SmallVector<OpFoldResult> strides(type.getRank(),
+                                               builder.getIndexAttr(1));
+             SmallVector<OpFoldResult> sizes;
+             for (auto size : type.getShape())
+               sizes.push_back(builder.getIndexAttr(size));
+             sizes[axis] = length;
+             return self.create<memref::SubViewOp>(source, offsets, sizes,
+                                                  strides)
+                 .getResult();
+           })
       // memref.collapse_shape / expand_shape materialization (see
       // createReshapeOp above for the reassociation plumbing).
       .def("create_tla_collapse_shape",
@@ -1726,23 +1748,45 @@ void init_tla_builder(py::module &&m) {
       .def(
           "create_tla_load",
           [](TLABuilder &self, Value src, Value dst,
-             std::optional<Attribute> l2CacheCtrl) {
+             std::optional<Attribute> l2CacheCtrl,
+             std::optional<int32_t> rawL2CacheMode,
+             std::optional<Attribute> padMode, std::optional<Value> padValue,
+             std::optional<Value> leftPadding,
+             std::optional<Value> rightPadding) {
             checkDmaBuffers(src, dst);
             auto op = self.create<hivm::LoadOp>(
-                TypeRange{}, src, dst, hivm::PadModeAttr{}, Value{}, Value{},
-                Value{});
+                TypeRange{}, src, dst,
+                padMode ? cast<hivm::PadModeAttr>(*padMode) : hivm::PadModeAttr{},
+                padValue.value_or(Value{}),
+                dmaIndexOperand(self, leftPadding.value_or(Value{})),
+                dmaIndexOperand(self, rightPadding.value_or(Value{})));
             if (l2CacheCtrl)
               op->setAttr("eviction_policy", *l2CacheCtrl);
+            if (rawL2CacheMode)
+              op->setAttr("hivm.l2_cache_mode",
+                          self.getBuilder().getI32IntegerAttr(*rawL2CacheMode));
           },
           py::arg("src"), py::arg("dst"),
-          py::arg("l2_cache_ctrl") = std::nullopt)
+          py::arg("l2_cache_ctrl") = std::nullopt,
+          py::arg("raw_l2_cache_mode") = std::nullopt,
+          py::arg("pad_mode") = std::nullopt,
+          py::arg("pad_value") = std::nullopt,
+          py::arg("left_padding_num") = std::nullopt,
+          py::arg("right_padding_num") = std::nullopt)
       .def(
           "create_tla_store",
-          [](TLABuilder &self, Value src, Value dst) {
+          [](TLABuilder &self, Value src, Value dst,
+             std::optional<int32_t> l2CacheMode, const py::dict &attrs) {
             checkDmaBuffers(src, dst);
-            self.create<hivm::StoreOp>(TypeRange{}, src, dst);
+            auto op = self.create<hivm::StoreOp>(TypeRange{}, src, dst);
+            setDmaAttrs(op, attrs);
+            if (l2CacheMode)
+              op->setAttr("hivm.l2_cache_mode",
+                          self.getBuilder().getI32IntegerAttr(*l2CacheMode));
           },
-          py::arg("src"), py::arg("dst"))
+          py::arg("src"), py::arg("dst"),
+          py::arg("l2_cache_mode") = std::nullopt, py::arg("attrs") = py::dict())
+
       .def(
           "create_tla_nd2nz",
           [](TLABuilder &self, Value src, Value dst, const py::dict &attrs) {

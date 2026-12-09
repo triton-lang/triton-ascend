@@ -253,6 +253,8 @@ O planCV(const O &request) {
 O rankTtir(const O &request) {
   const O &contract = sub(request, "contract");
   const A &candidates = array(request, "candidates");
+  bool conservativeA3 =
+      request.getString("arch").value_or("").starts_with("Ascend910_93");
   O records;
   std::vector<const O *> ready;
   bool baselineReady = false;
@@ -267,7 +269,8 @@ O rankTtir(const O &request) {
     int64_t factor = integer(candidate, "factor");
     baselineReady |= factor == 1;
     if (factor == 1)
-      maxMergeScore = number(candidate, "score") * 0.95;
+      maxMergeScore =
+          number(candidate, "score") * (conservativeA3 ? 0.5 : 0.95);
     // Temporarily keep large independent matmuls out of automatic BH merging.
     // Apply this before ranking, short-batch overrides and recovery ordering.
     if (flag(candidate, "cv") && factor > 1 &&
@@ -291,11 +294,13 @@ O rankTtir(const O &request) {
     }
     ready.push_back(&candidate);
   }
-  // Require at least 5% lower cost before ranking or short-batch overrides.
+  // A3 requires over 50% lower cost; other targets retain the 5% threshold.
+  // Filter before ranking and short-batch overrides.
   if (baselineReady)
     llvm::erase_if(ready, [&](const O *candidate) {
       return integer(*candidate, "factor") > 1 &&
-             number(*candidate, "score") > maxMergeScore;
+             (conservativeA3 ? number(*candidate, "score") >= maxMergeScore
+                             : number(*candidate, "score") > maxMergeScore);
     });
   std::sort(ready.begin(), ready.end(), [](const O *a, const O *b) {
     return std::make_tuple(number(*a, "score"), integer(*a, "factor"),

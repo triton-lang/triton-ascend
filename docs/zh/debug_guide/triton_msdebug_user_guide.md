@@ -103,7 +103,7 @@ SIMD、SIMT、AIC、AIV、Core Dump和局部变量打印的支持范围可能不
 
 读取指定寄存器时，寄存器名前需添加`$`，例如：
 
-```output
+```text
 (msdebug) register read $PC $GPR0
 ```
 
@@ -119,7 +119,7 @@ SIMD、SIMT、AIC、AIV、Core Dump和局部变量打印的支持范围可能不
 
 不同版本的格式名称可能略有不同，使用前执行：
 
-```output
+```text
 (msdebug) help memory read
 (msdebug) help x
 ```
@@ -128,7 +128,7 @@ SIMD、SIMT、AIC、AIV、Core Dump和局部变量打印的支持范围可能不
 
 ### 准备Triton调试用例
 
-将以下示例保存为`triton_msdebug_demo.py`。每个program处理最多`BLOCK_SIZE`个元素，从`x_ptr`和`y_ptr`加载，逐元素相加后写入`output_ptr`。示例输入的预期结果为`[3, 6, 9, 12]`。
+将以下示例保存为 `triton_msdebug_demo.py`。每个program处理最多 `BLOCK_SIZE` 个元素，从 `x_ptr` 和 `y_ptr` 加载，逐元素相加后写入 `output_ptr`。示例输入的预期结果为 `[3, 6, 9, 12]`。
 
 ```python
 import torch
@@ -302,9 +302,9 @@ Triton源码中的变量可能位于寄存器、UB或GM，也可能只是编译�
 - GM使用设备全局地址，读取前必须确认地址和长度合法；
 - 编译器可能把Triton变量保存在寄存器中，变量不一定拥有UB地址；
 - 寄存器和UB会在变量最后一次使用后复用；
-- `tl.load`的mask为false时，部分lane的数据可能无效；
+- `tl.load` 的Mask为false时，部分Lane的数据可能无效；
 - `-f`内存显示格式必须与真实元素类型一致，不指定时默认十六进制表示；
-- 默认打印4行，每行128字节。使用`-c`指定行数，使用`-s`指定每行字节数。
+- 默认打印4行，每行128字节。使用 `-c` 指定行数，使用 `-s` 指定每行字节数。
 
 ### 内存与变量打印使用示例
 
@@ -335,7 +335,7 @@ Triton编译后的变量名可能与Python源码名不同，也可能只保留�
 (msdebug) x -m UB -f float32 output -s 32
 ```
 
-第二条命令每行读取32字节，即8个`float32`元素。省略`-c`时默认读取4行，共128字节。
+第二条命令每行读取32字节，即8个 `float32` 元素。省略 `-c` 时默认读取4行，共128字节。
 
 #### 按已知UB地址读取
 
@@ -375,7 +375,7 @@ Normally, 'memory read' will not read over 1024 bytes of data.
 
 修改上限前应先验证地址、元素类型和读取范围。
 
-#### `x`、`y`、`output`地址与PC生命周期
+#### x、y、output地址与PC生命周期
 
 以下是一个典型而非绝对的生命周期：
 
@@ -562,7 +562,7 @@ Triton的`program_id`/Block会被调度到设备核执行。查询映射：
 (msdebug) ascend info blocks -d
 ```
 
-先切换到目标AIV，打印变量`x`。如果`x`在该核的当前断点处能解析为有效的UB偏移，可以执行最后一条命令：
+先切换到目标AIV，打印变量 `x`。如果 `x` 在该核的当前断点处能解析为有效的UB偏移，可以执行最后一条命令：
 
 ```text
 (msdebug) ascend aiv <core-id>
@@ -730,7 +730,7 @@ python triton_msdebug_demo.py
 
 只有触发相应设备异常时才会生成`.core`文件。
 
-#### 加载Core文件和`kernel.o`
+#### 加载Core文件和kernel.o
 
 ```bash
 msdebug --core /data/ascend_core_dump/<error>.core \
@@ -792,7 +792,7 @@ msdebug --core /data/ascend_core_dump/<error>.core
 
 ## 常见问题
 
-### msDebug初始化失败并提示`0x20102`
+### msDebug初始化失败并提示0x20102
 
 典型信息：
 
@@ -810,7 +810,7 @@ ls -l /dev/drv_debug
 
 容器中无法修改时应回到宿主机处理。
 
-### 断点命中，但`var`没有变量
+### 断点命中，但var没有变量
 
 断点使用`.debug_line`，变量使用`.debug_info`和`.debug_loc*`。按以下顺序检查：
 
@@ -824,7 +824,7 @@ llvm-dwarfdump --debug-loc "$KERNEL_O" | less
 
 如果变量存在但没有Location，或当前PC不在Location List范围内，msDebug无法打印该变量。
 
-### 可以用msDebug给`NormalizeDebugLineLocations.cpp`下断点吗
+### 可以用msDebug给NormalizeDebugLineLocations.cpp下断点吗
 
 不可以。它是主机侧MLIR Pass，应使用编译日志、Pass前后IR、GDB/LLDB调试`triton-opt`。msDebug调试的是已经装载到NPU的`kernel.o`。
 
@@ -841,11 +841,11 @@ llvm-dwarfdump --debug-loc "$KERNEL_O" | less
 7. 是否正在调试另一份Autotune Kernel；
 8. 地址是UB偏移还是GM绝对地址。
 
-### `LD_PRELOAD detected`是否需要处理
+### LD_PRELOAD detected是否需要处理
 
 该警告单独出现时通常不是失败原因。如果msDebug后续可以初始化、命中断点并读取设备信息，可以先保留当前环境。只有发生库冲突、符号加载失败或进程初始化失败时，再核对`LD_PRELOAD`指向的库。
 
-## 附录：`kernel.o`调试信息检查
+## 附录：kernel.o调试信息检查
 
 ### 检查Section
 

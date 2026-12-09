@@ -32,6 +32,8 @@ std::string Workload::encode() const {
     for (auto axis : order)
       append(axis);
     append(static_cast<int64_t>(vfMode));
+    if (isPackedF16)
+      append(1);
     return key;
   }
 
@@ -41,6 +43,14 @@ std::string Workload::encode() const {
     if (!legacy && !v5 && key.substr(0, workloadPrefix.size()) != workloadPrefix)
       return std::nullopt;
     key.remove_prefix(legacy ? legacyWorkloadPrefix.size() : workloadPrefix.size());
+    constexpr std::string_view alternatingHalf = "ctx.half.alt2/";
+    if (!legacy && !v5 && key.size() >= alternatingHalf.size() &&
+        key.substr(key.size() - alternatingHalf.size()) == alternatingHalf)
+      key.remove_suffix(alternatingHalf.size());
+    constexpr std::string_view alternatingF32 = "ctx.f32.alt2/";
+    if (!legacy && !v5 && key.size() >= alternatingF32.size() &&
+        key.substr(key.size() - alternatingF32.size()) == alternatingF32)
+      key.remove_suffix(alternatingF32.size());
     auto take = [&](int64_t &value) {
       const size_t slash = key.find('/');
       if (slash == std::string_view::npos)
@@ -109,6 +119,12 @@ std::string Workload::encode() const {
         if (!take(vf) || vf > static_cast<int64_t>(VfMode::F16GatherStandalone))
           return std::nullopt;
         result.vfMode = static_cast<VfMode>(vf);
+        if (!key.empty()) {
+          int64_t type;
+          if (!take(type) || type != 1 || result.elementBits != 16)
+            return std::nullopt;
+          result.isPackedF16 = true;
+        }
       }
     }
     return key.empty() ? std::optional<Workload>(result) : std::nullopt;

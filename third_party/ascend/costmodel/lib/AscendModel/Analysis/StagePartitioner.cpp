@@ -1654,6 +1654,114 @@ static transpose::VfMode inferVfMode(Operation *op, const transpose::Workload &w
   return Mode::Unknown;
 }
 
+// Match the scalar parity select feeding the sole carried 16-bit float exchange.
+static bool hasHalfAlternatingAddContext(Operation *op) {
+  auto loop = dyn_cast_or_null<scf::ForOp>(op->getParentOp());
+  if (!loop || loop.getNumRegionIterArgs() != 1 ||
+      getConstantInteger(loop.getLowerBound()) != 0 ||
+      getConstantInteger(loop.getStep()) != 1 ||
+      !op->getResult(0).hasOneUse())
+    return false;
+
+  Value carried = loop.getRegionIterArgs().front();
+  auto tensor = dyn_cast<RankedTensorType>(carried.getType());
+  if (!tensor || !carried.hasOneUse())
+    return false;
+  Type element = tensor.getElementType();
+  if (!element.isF16() && !element.isBF16())
+    return false;
+  auto before = op->getOperand(0).getDefiningOp<triton::ReshapeOp>();
+  auto after = dyn_cast<triton::ReshapeOp>(*op->getResult(0).user_begin());
+  auto yield = dyn_cast<scf::YieldOp>(loop.getBody()->getTerminator());
+  if (!before || !after || !yield ||
+      !orderedTransposeView(before.getOperation()) ||
+      !orderedTransposeView(after.getOperation()) ||
+      !before->getResult(0).hasOneUse() ||
+      !after->getResult(0).hasOneUse() ||
+      yield->getNumOperands() != 1 || yield->getOperand(0) != after->getResult(0))
+    return false;
+
+  auto add = before->getOperand(0).getDefiningOp<arith::AddFOp>();
+  if (!add || !add.getResult().hasOneUse())
+    return false;
+  Value bias;
+  if (add.getLhs() == carried)
+    bias = add.getRhs();
+  else if (add.getRhs() == carried)
+    bias = add.getLhs();
+  else
+    return false;
+  auto splat = bias.getDefiningOp<triton::SplatOp>();
+  auto select = splat ? splat.getSrc().getDefiningOp<arith::SelectOp>()
+                      : arith::SelectOp();
+  if (!select || select.getType() != element)
+    return false;
+  auto cmp = select.getCondition().getDefiningOp<arith::CmpIOp>();
+  if (!cmp || cmp.getPredicate() != arith::CmpIPredicate::eq ||
+      getConstantInteger(cmp.getRhs()) != 0)
+    return false;
+  auto rem = cmp.getLhs().getDefiningOp<arith::RemSIOp>();
+  if (!rem || rem.getLhs() != loop.getInductionVar() ||
+      getConstantInteger(rem.getRhs()) != 2)
+    return false;
+  Value step = select.getTrueValue();
+  auto neg = select.getFalseValue().getDefiningOp<arith::SubFOp>();
+  return step.getParentBlock() != loop.getBody() && neg &&
+         neg.getRhs() == step && isZeroConstant(neg.getLhs());
+}
+
+static bool hasF32AlternatingAddContext(Operation *op) {
+  auto loop = dyn_cast_or_null<scf::ForOp>(op->getParentOp());
+  if (!loop || loop.getNumRegionIterArgs() != 1 ||
+      getConstantInteger(loop.getLowerBound()) != 0 ||
+      getConstantInteger(loop.getStep()) != 1 ||
+      !op->getResult(0).hasOneUse())
+    return false;
+
+  Value carried = loop.getRegionIterArgs().front();
+  auto tensor = dyn_cast<RankedTensorType>(carried.getType());
+  if (!tensor || !tensor.getElementType().isF32() || !carried.hasOneUse())
+    return false;
+  auto before = op->getOperand(0).getDefiningOp<triton::ReshapeOp>();
+  auto after = dyn_cast<triton::ReshapeOp>(*op->getResult(0).user_begin());
+  auto yield = dyn_cast<scf::YieldOp>(loop.getBody()->getTerminator());
+  if (!before || !after || !yield ||
+      !orderedTransposeView(before.getOperation()) ||
+      !orderedTransposeView(after.getOperation()) ||
+      !before->getResult(0).hasOneUse() ||
+      !after->getResult(0).hasOneUse() ||
+      yield->getNumOperands() != 1 || yield->getOperand(0) != after->getResult(0))
+    return false;
+
+  auto add = before->getOperand(0).getDefiningOp<arith::AddFOp>();
+  if (!add || !add.getResult().hasOneUse())
+    return false;
+  Value bias;
+  if (add.getLhs() == carried)
+    bias = add.getRhs();
+  else if (add.getRhs() == carried)
+    bias = add.getLhs();
+  else
+    return false;
+  auto splat = bias.getDefiningOp<triton::SplatOp>();
+  auto select = splat ? splat.getSrc().getDefiningOp<arith::SelectOp>()
+                      : arith::SelectOp();
+  if (!select || !select.getType().isF32())
+    return false;
+  auto cmp = select.getCondition().getDefiningOp<arith::CmpIOp>();
+  if (!cmp || cmp.getPredicate() != arith::CmpIPredicate::eq ||
+      getConstantInteger(cmp.getRhs()) != 0)
+    return false;
+  auto rem = cmp.getLhs().getDefiningOp<arith::RemSIOp>();
+  if (!rem || rem.getLhs() != loop.getInductionVar() ||
+      getConstantInteger(rem.getRhs()) != 2)
+    return false;
+  Value step = select.getTrueValue();
+  auto neg = select.getFalseValue().getDefiningOp<arith::SubFOp>();
+  return step.getParentBlock() != loop.getBody() && neg &&
+         neg.getRhs() == step && isZeroConstant(neg.getLhs());
+}
+
 class TransposeAnalysis {
 public:
   std::string key(Operation *op, RankedTensorType input,
@@ -1709,7 +1817,18 @@ public:
         }
       }
     }
-    return keys.try_emplace(op, work.encode()).first->second;
+    // Retain the native IEEE-f16 type only for the calibrated W4 packed family.
+    const auto &w4 = work.shared[2]; // baseWarpCounts = {1, 2, 4, 8}
+    const auto words = w4.requests[0][2] + w4.requests[1][2];
+    work.isPackedF16 = element.isF16() && w4.maxWidth == 32 && words == 8 &&
+        w4.requests[0][2] > 0 && w4.requests[1][2] > 0 &&
+        (w4.bankWords[transpose::Shared32] == 8 || w4.bankWords[transpose::Shared32] == 32);
+    std::string encoded = work.encode();
+    if (hasHalfAlternatingAddContext(op))
+      encoded += "ctx.half.alt2/";
+    if (hasF32AlternatingAddContext(op))
+      encoded += "ctx.f32.alt2/";
+    return keys.try_emplace(op, std::move(encoded)).first->second;
   }
 
 private:

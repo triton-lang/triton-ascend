@@ -48,6 +48,7 @@ struct Workload {
   std::array<SharedFeatures, baseWarpCounts.size()> shared{};
 
   VfMode vfMode = VfMode::Unknown;
+  bool isPackedF16 = false;
   int64_t elementBits = 0;
   std::vector<int64_t> shape;
   std::vector<unsigned> order;

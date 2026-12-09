@@ -232,6 +232,136 @@
       "throughput_scalar_ops_per_system_cycle": 1.0,
       "factor": 2.663883055484089,
       "description": "Phase 2 compact training-only fit; calibration and scope recorded in the v2 parameter lock."
+    },
+    "transpose.simt.pure_b32_w2.sync": {
+      "factor": 37.162246930840936,
+      "throughput_scalar_ops_per_system_cycle": 1.0,
+      "description": "PureB32 W=2 sync, independent training"
+    },
+    "transpose.simt.pure_b32_w2.chain32": {
+      "factor": 1.1868097179864376,
+      "throughput_scalar_ops_per_system_cycle": 1.0,
+      "description": "PureB32 W=2 chain32, independent training"
+    },
+    "transpose.simt.pure_b32_w2.chain16": {
+      "factor": 1.1868097179864376,
+      "throughput_scalar_ops_per_system_cycle": 1.0,
+      "description": "PureB32 W=2 chain16, independent training"
+    },
+    "transpose.simt.pure_b32_w2.request": {
+      "factor": 0.7293070270851515,
+      "throughput_scalar_ops_per_system_cycle": 1.0,
+      "description": "PureB32 W=2 request, independent training"
+    },
+    "transpose.simt.pure_b32_w2.conflict": {
+      "factor": 0.5187202053103386,
+      "throughput_scalar_ops_per_system_cycle": 1.0,
+      "description": "PureB32 W=2 conflict, independent training"
+    },
+    "transpose.simt.pure_b32_w4.sync": {
+      "factor": 14.749404121265353,
+      "throughput_scalar_ops_per_system_cycle": 1.0,
+      "description": "PureB32 W=4 sync, independent training"
+    },
+    "transpose.simt.pure_b32_w4.chain32": {
+      "factor": 8.30043466557064,
+      "throughput_scalar_ops_per_system_cycle": 1.0,
+      "description": "PureB32 W=4 chain32, independent training"
+    },
+    "transpose.simt.pure_b32_w4.chain16": {
+      "factor": 5.372316009867624,
+      "throughput_scalar_ops_per_system_cycle": 1.0,
+      "description": "PureB32 W=4 chain16, independent training"
+    },
+    "transpose.simt.pure_b32_w4.request": {
+      "factor": 0.6784874983145692,
+      "throughput_scalar_ops_per_system_cycle": 1.0,
+      "description": "PureB32 W=4 request, independent training"
+    },
+    "transpose.simt.pure_b32_w4.conflict": {
+      "factor": 0.6334391604316678,
+      "throughput_scalar_ops_per_system_cycle": 1.0,
+      "description": "PureB32 W=4 conflict, independent training"
+    },
+    "transpose.simt.pure_b32_w2_free_f32.fixed": {
+      "factor": 35.161441695896656,
+      "throughput_scalar_ops_per_system_cycle": 1.0,
+      "description": "PureB32 conflict-free f32 fixed"
+    },
+    "transpose.simt.pure_b32_w2_free_f32.chain": {
+      "factor": 4.89954570120351,
+      "throughput_scalar_ops_per_system_cycle": 1.0,
+      "description": "PureB32 conflict-free f32 chain"
+    },
+    "transpose.simt.pure_b32_w2_free_f32.request": {
+      "factor": 0.6670217936122489,
+      "throughput_scalar_ops_per_system_cycle": 1.0,
+      "description": "PureB32 conflict-free f32 request"
+    },
+    "transpose.simt.mixed_forward_active_store16": {
+      "factor": 1.5631614825527045,
+      "throughput_scalar_ops_per_system_cycle": 1.0,
+      "description": "Forward W4 mixed-width grouped halfword store residual. Independent training, round4."
+    },
+    "transpose.simt.mixed_f4_short_requests": {
+      "factor": 4,
+      "throughput_scalar_ops_per_system_cycle": 1.0,
+      "description": "Independent short training anchor (requests per tile)."
+    },
+    "transpose.simt.mixed_f4_full_requests": {
+      "factor": 8,
+      "throughput_scalar_ops_per_system_cycle": 1.0,
+      "description": "Existing independent long training anchor (requests per tile)."
+    },
+    "transpose.simt.mixed_f4_short_rate_reduction": {
+      "factor": 1.5100143836696134,
+      "throughput_scalar_ops_per_system_cycle": 1.0,
+      "description": "F4 rate reduction from independent short-chain training (cycles/request/program)."
+    },
+    "transpose.simt.mixed_reverse_f1.low_requests": {
+      "factor": 4,
+      "throughput_scalar_ops_per_system_cycle": 1.0,
+      "description": "Reverse full-group training, per-tile store32 requests."
+    },
+    "transpose.simt.mixed_reverse_f1.high_requests": {
+      "factor": 8,
+      "throughput_scalar_ops_per_system_cycle": 1.0,
+      "description": "Reverse full-group training, per-tile store32 requests."
+    },
+    "transpose.simt.mixed_reverse_f1.high_remove": {
+      "factor": 4.625845383117907,
+      "throughput_scalar_ops_per_system_cycle": 1.0,
+      "description": "Reverse full-group training, per-tile store32 requests."
+    },
+    "transpose.simt.half_alternating_overlap": {
+      "factor": 23.702471052963418,
+      "throughput_scalar_ops_per_system_cycle": 1.0,
+      "description": "Independently validated 16-bit float carried alternating-bias differential, full W4/F4 only, in system cycles at 1 GHz."
+    },
+    "transpose.simt.w1_alt_b128_intercept": {
+      "factor": 16.386824324324266,
+      "throughput_scalar_ops_per_system_cycle": 1.0,
+      "description": "W1 parity carried b128 training coefficient; 1 GHz model timebase."
+    },
+    "transpose.simt.w1_alt_b128_per_request": {
+      "factor": 45.778082770270274,
+      "throughput_scalar_ops_per_system_cycle": 1.0,
+      "description": "W1 parity carried b128 training coefficient; 1 GHz model timebase."
+    },
+    "transpose.simt.pure_b32_w4_f16_r8.extra": {
+      "factor": 0.4604911916443358,
+      "throughput_scalar_ops_per_system_cycle": 1.0,
+      "description": "Independent W4/R8 IEEE f16 packed shared exchange extra"
+    },
+    "transpose.simt.pure_b32_w4_f16_r8.free_f2": {
+      "factor": 111.94928278688522,
+      "throughput_scalar_ops_per_system_cycle": 1.0,
+      "description": "Independent W4/R8 IEEE f16 packed shared exchange free_f2"
+    },
+    "transpose.simt.pure_b32_w4_f16_r8.free_f4": {
+      "factor": 155.5839375788146,
+      "throughput_scalar_ops_per_system_cycle": 1.0,
+      "description": "Independent W4/R8 IEEE f16 packed shared exchange free_f4"
     }
   }
 }

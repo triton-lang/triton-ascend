@@ -53,6 +53,17 @@ def _npu_utils_key(source, fingerprint):
 _NPU_DEVICE_LIMIT_REGEX = re.compile(r'^\d+ *, *\d+$')
 
 
+class _NoDeviceContextError(RuntimeError):
+    """Raised when device properties are queried in a process without torch_npu.
+
+    torch._inductor spawns the codecache compile worker with
+    TORCH_DEVICE_BACKEND_AUTOLOAD=0, so the worker never loads the device
+    backend and ``torch.npu`` does not exist. Device information is only
+    required for runtime queries and for validating NPU_DEVICE_LIMIT, so
+    compile-only callers must degrade gracefully instead of crashing.
+    """
+
+
 class NPUUtils(object):
 
     def __new__(cls):
@@ -125,6 +136,8 @@ class NPUUtils(object):
 
         Returns:
             tuple[int, int]: (num_aic, num_aiv) the capped AICore and AIVector counts.
+            In a compile-only process without a device context the requested
+            values are returned without hardware validation.
 
         Raises:
             ValueError: when the env var is malformed, contains non-positive values,
@@ -132,7 +145,12 @@ class NPUUtils(object):
                 input and the hardware actual caps.
         """
         npu_device_limit_str = os.getenv("NPU_DEVICE_LIMIT")
-        num_aic, num_aiv = self.get_device_core()
+        try:
+            num_aic, num_aiv = self.get_device_core()
+        except _NoDeviceContextError:
+            if npu_device_limit_str is None:
+                raise
+            num_aic = num_aiv = None
         if npu_device_limit_str is None:
             return num_aic, num_aiv
 
@@ -145,6 +163,10 @@ class NPUUtils(object):
             if num_aic_env <= 0 or num_aiv_env <= 0:
                 raise ValueError(f"[ERROR]NPU_DEVICE_LIMIT={npu_device_limit_str}, which has non-positive value,"
                                  f"both cube_core_num and vector_core_num must be positive.")
+            elif num_aic is None:
+                # No device context to validate against (compile-only process);
+                # honor the requested limit as-is.
+                return num_aic_env, num_aiv_env
             elif num_aic_env > num_aic or num_aiv_env > num_aiv:
                 raise ValueError(
                     f"[ERROR]NPU_DEVICE_LIMIT={npu_device_limit_str}, both cube_core_num and vector_core_num "
@@ -173,6 +195,9 @@ class NPUUtils(object):
 
     def get_device_core(self):
         import torch
+        if not hasattr(torch, "npu"):
+            raise _NoDeviceContextError("torch.npu is not available in this process; the device backend "
+                                        "is not loaded, so device core counts cannot be queried")
         return self._get_device_core(torch.npu.current_device())
 
     @functools.lru_cache()
@@ -183,7 +208,17 @@ class NPUUtils(object):
         return cube_core_num, vector_core_num
 
     def get_device_limit(self):
-        num_aic, num_aiv = self.get_device_core()
+        try:
+            num_aic, num_aiv = self.get_device_core()
+        except _NoDeviceContextError:
+            # Compile-only processes (e.g. the torch._inductor codecache worker)
+            # have no device to compare against; only an explicit
+            # NPU_DEVICE_LIMIT request is relevant there.
+            try:
+                limited_aic, limited_aiv = self._get_npu_device_limit_form_env()
+            except _NoDeviceContextError:
+                return False, 0, 0
+            return True, limited_aic, limited_aiv
         try:
             limited_aic, limited_aiv = self._get_npu_device_limit_form_env()
         except ValueError:

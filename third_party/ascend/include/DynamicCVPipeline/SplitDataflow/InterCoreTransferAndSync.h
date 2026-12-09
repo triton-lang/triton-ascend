@@ -200,9 +200,10 @@ private:
                              mlir::Location loc, int transferIndex,
                              DependencyInfo &dep,
                              mlir::Operation **consumedDataOp = nullptr);
-  TransferPipeConfig getTransferPipeConfig(Operation *transferOp,
-                                           bool isStoreDirectly = false,
-                                           bool useScalarPipe = false);
+  TransferPipeConfig
+  getTransferPipeConfig(Operation *transferOp, bool isStoreDirectly = false,
+                        bool useScalarPipe = false,
+                        bool useMte3ToPipeFixForWrite = false);
   void insertInterCoreSync(mlir::OpBuilder &builder,
                            mlir::Operation *transferOp, DependencyInfo &dep,
                            TransferSyncInsertPoint &insertPoint, int flag,

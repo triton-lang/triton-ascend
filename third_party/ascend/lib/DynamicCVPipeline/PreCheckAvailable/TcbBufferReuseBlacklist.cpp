@@ -50,42 +50,45 @@ namespace {
 /// unsafe.
 using ModulePatternMatcher = bool (*)(ModuleOp module);
 
-static constexpr int64_t kPreProcessBwdBS128 = 128;
+static constexpr int64_t kPreProcessBwdTotalMatmulOutThreshold = 2 * 128 * 128;
 static constexpr const char *kPreProcessBwdKernelMerged =
     "pre_process_bwd_kernel_merged";
 
-// Matches the `pre_process_bwd_kernel_merged` kernel when every `linalg.matmul`
-// in the module produces an output whose second dimension (N) is 128. This is
-// the head/BS dimension that distinguishes the BS=128 configuration from BS=64.
-static bool matchesPreProcessBwdKernelMerged(ModuleOp module) {
-  bool foundTargetFunc = false;
+static bool hasPreProcessBwdKernelMergedFunc(ModuleOp module) {
+  bool found = false;
   module.walk([&](func::FuncOp funcOp) -> WalkResult {
     if (funcOp.getSymName() == kPreProcessBwdKernelMerged) {
-      foundTargetFunc = true;
+      found = true;
       return WalkResult::interrupt();
     }
     return WalkResult::advance();
   });
-  if (!foundTargetFunc) {
+  return found;
+}
+
+static bool matchesPreProcessBwdKernelMerged(ModuleOp module) {
+  if (!hasPreProcessBwdKernelMergedFunc(module)) {
     return false;
   }
 
-  bool hasMatmul = false;
-  WalkResult result = module.walk([&](linalg::MatmulOp matmulOp) -> WalkResult {
-    hasMatmul = true;
+  int64_t totalMatmulOutSize = 0;
+  module.walk([&](linalg::MatmulOp matmulOp) -> WalkResult {
     ValueRange outs = matmulOp.getDpsInits();
     if (outs.empty()) {
-      return WalkResult::interrupt();
+      return WalkResult::advance();
     }
     auto outType = dyn_cast<RankedTensorType>(outs.front().getType());
-    if (!outType || outType.getRank() < 2 ||
-        outType.getShape()[1] != kPreProcessBwdBS128) {
-      return WalkResult::interrupt();
+    if (!outType) {
+      return WalkResult::advance();
+    }
+    int64_t numElements = outType.getNumElements();
+    if (numElements > 0) {
+      totalMatmulOutSize += numElements;
     }
     return WalkResult::advance();
   });
 
-  return hasMatmul && !result.wasInterrupted();
+  return totalMatmulOutSize > kPreProcessBwdTotalMatmulOutThreshold;
 }
 
 // Padded KDA (H == HV, K, dtype): shape2 (4, 64, f16),

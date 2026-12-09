@@ -141,6 +141,11 @@ class FixpipeSubBlock(Enum):
     SUB_BLOCK_1 = "sub_block_1"
 
 
+# Capability of this paired experimental C310 compiler/template payload.
+# Do not advertise it in a runtime linked to the old compiler.
+HAS_NATIVE_SCALED_INT32_FIXPIPE = True
+
+
 class FixpipePreQuantMode(Enum):
     """Pre-quantization conversion applied by an L0C Fixpipe transfer.
 
@@ -347,6 +352,9 @@ class FixpipeL0C2GMParams:
     :param quant_scale: Optional scalar scale, converted to ``tl.float32``.
         Required combinations with ``pre_quant`` are backend-dependent.
         ``None`` (default) omits the operand.
+        With the paired C310 payload, an explicit scale and INT32 L0C /
+        FP16 GM, NZ2ND 4D->2D selects DEQF16 (inferred NO_QUANT mode).
+        The hardware scale keeps the upper 19 FP32 bits.
     :type quant_scale: int, float, scalar tl.tensor or None
     :param unit_flag_ctrl: Compile-time UnitFlag mode. ``None`` (default)
         leaves it unset. ``DISABLED`` (0), ``ENABLED_WITHOUT_UPDATE`` (2) and

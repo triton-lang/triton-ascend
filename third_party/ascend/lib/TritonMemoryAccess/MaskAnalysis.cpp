@@ -111,9 +111,8 @@ OpFoldResult quotientBoundToNumeratorBound(const OpFoldResult &quotientBound,
     return OpFoldResult();
 
   if (boundary == QuotientBoundary::Lower) {
-    auto shifted =
-        subOpFoldResult(scaled, builder.getIndexAttr(divisor - 1), loc,
-                        builder);
+    auto shifted = subOpFoldResult(scaled, builder.getIndexAttr(divisor - 1),
+                                   loc, builder);
     if (!shifted)
       return OpFoldResult();
 
@@ -133,13 +132,12 @@ OpFoldResult quotientBoundToNumeratorBound(const OpFoldResult &quotientBound,
     Value useScaled = builder.create<arith::CmpIOp>(
         loc, arith::CmpIPredicate::sge, quotientBoundValue,
         builder.create<arith::ConstantIndexOp>(loc, 1));
-    return builder.create<arith::SelectOp>(loc, useScaled, scaledValue,
-                                           shiftedValue)
+    return builder
+        .create<arith::SelectOp>(loc, useScaled, scaledValue, shiftedValue)
         .getResult();
   } else { // boundary == QuotientBoundary::Upper
-    auto shifted =
-        addOpFoldResult(scaled, builder.getIndexAttr(divisor - 1), loc, builder,
-                        builder.getIndexType());
+    auto shifted = addOpFoldResult(scaled, builder.getIndexAttr(divisor - 1),
+                                   loc, builder, builder.getIndexType());
     if (!shifted)
       return OpFoldResult();
 
@@ -159,8 +157,8 @@ OpFoldResult quotientBoundToNumeratorBound(const OpFoldResult &quotientBound,
     Value useShifted = builder.create<arith::CmpIOp>(
         loc, arith::CmpIPredicate::sge, quotientBoundValue,
         builder.create<arith::ConstantIndexOp>(loc, 0));
-    return builder.create<arith::SelectOp>(loc, useShifted, shiftedValue,
-                                           scaledValue)
+    return builder
+        .create<arith::SelectOp>(loc, useShifted, shiftedValue, scaledValue)
         .getResult();
   }
 }
@@ -1004,7 +1002,8 @@ LogicalResult MaskState::parseCmp(arith::CmpIOp cmpOp, const Location &loc,
       auto quotientBound = toQuotientBound(rhsState.scalar);
       if (!quotientBound)
         return failure();
-      // for q = trunc(v / d), q < K <=> v < Lower(K) and q >= K <=> v >= Lower(K).
+      // for q = trunc(v / d), q < K <=> v < Lower(K) and q >= K <=> v >=
+      // Lower(K).
       bound = quotientBoundToNumeratorBound(
           quotientBound, divisor, QuotientBoundary::Lower, loc, builder);
     }

@@ -1142,7 +1142,7 @@ std::optional<PrefixScanEstimate> mlir::ascend::estimatePrefixScanFormula(
 
 static PrefixScanEstimate
 simtPrefixScan1dSegmentCost(const CalibratedPrefixScanProfile &simt,
-                            int64_t numWarps, double n) {
+                            int64_t numWarps, double n, bool reverseI32) {
   const auto &segments = simt.prefixScan1dWarpSegments;
   auto it = segments.lower_bound(
       static_cast<unsigned>(std::max<int64_t>(1, numWarps)));
@@ -1166,7 +1166,13 @@ simtPrefixScan1dSegmentCost(const CalibratedPrefixScanProfile &simt,
   // count instead of a linear proxy.
   if (n <= threads && chainWarps <= 32.0) {
     const double rounds = std::ceil(std::log2(std::max(1.0, chainWarps)));
-    return {id + "_cross_warp", segment.cFixed + segment.cRound * rounds};
+    // Reverse i32 scans of lengths 64 and 128 share a fitted W4 intercept
+    // (SYS_CNT cycles). Warp lookup can fall back to a nearby bucket, so
+    // require an exact W4 match.
+    const double intercept = reverseI32 && numWarps == 4 && it->first == 4
+                                 ? 233.445
+                                 : segment.cFixed;
+    return {id + "_cross_warp", intercept + segment.cRound * rounds};
   }
   // General path.  The per-element serial slope is charged from N = 0; the
   // 32*w anchor of the (N - 32*w) form is folded into cGen, so cGen is not
@@ -1277,7 +1283,10 @@ mlir::ascend::estimateFittedScan(const StageWorkload::PrefixScanKey &shape,
     }
   } else if (independentSequences == 1 &&
              !calibration.prefixScan1dWarpSegments.empty()) {
-    auto result = simtPrefixScan1dSegmentCost(calibration, scanWarps, n);
+    const bool reverseI32 = std::get<4>(shape) && std::get<7>(shape) == 1 &&
+                            std::get<6>(shape) == "i32";
+    auto result =
+        simtPrefixScan1dSegmentCost(calibration, scanWarps, n, reverseI32);
     formulaId = std::move(result.formulaId);
     completion = result.cycles;
   } else if (independentSequences > 1 &&

@@ -8,16 +8,17 @@ ROOT = Path(__file__).resolve().parents[4]
 PROFILE = ROOT / 'third_party/ascend/costmodel/profiles/simd_simt/ascend_950pr_simd_simt_v1.json'
 
 
-def scan_module(shape, axis, copies=1):
-    ty = 'tensor<' + 'x'.join(map(str, shape)) + 'xf32>'
+def scan_module(shape, axis, copies=1, dtype='f32', reverse=False):
+    combine = 'arith.addf' if dtype == 'f32' else 'arith.addi'
+    ty = 'tensor<' + 'x'.join(map(str, shape)) + f'x{dtype}>'
     body = []
     for i in range(copies):
         operand = '%input' if i == 0 else f'%s{i-1}'
         body.append(f'''%s{i} = "tt.scan"({operand}) ({{
-        ^bb0(%a: f32, %b: f32):
-          %sum = arith.addf %a, %b : f32
-          "tt.scan.return"(%sum) : (f32) -> ()
-        }}) {{axis = {axis} : i32, reverse = false}} : ({ty}) -> {ty}''')
+        ^bb0(%a: {dtype}, %b: {dtype}):
+          %sum = {combine} %a, %b : {dtype}
+          "tt.scan.return"(%sum) : ({dtype}) -> ()
+        }}) {{axis = {axis} : i32, reverse = {str(reverse).lower()}}} : ({ty}) -> {ty}''')
     return f'module {{ tt.func public @main(%input: {ty}) -> {ty} {{' + '\n'.join(
         body) + f'\ntt.return %s{copies-1} : {ty}\n}} }}'
 
@@ -67,6 +68,28 @@ def test_simd_segments(tmp_path, n, expected):
                                         (256, 181.427 + 0.1425 * 256)])
 def test_simt_segments(tmp_path, n, expected):
     assert scan_costs(evaluate(tmp_path, (n, )), 'simt') == pytest.approx(expected, abs=0.02)
+
+
+@pytest.mark.parametrize('shape,axis,dtype,warps,extra_cycles', [
+    ((64, ), 0, 'i32', 4, 88.645),
+    ((128, ), 0, 'i32', 4, 88.645),
+    ((32, ), 0, 'i32', 4, 0),
+    ((256, ), 0, 'i32', 4, 0),
+    ((128, ), 0, 'f32', 4, 0),
+    ((128, ), 0, 'i64', 4, 0),
+    ((64, ), 0, 'i32', 2, 0),  # W2 borrows the W4 bucket but uses its default intercept.
+    ((128, ), 0, 'i32', 8, 0),
+    ((1, 128), 1, 'i32', 4, 0),
+])
+def test_reverse_cumsum_cross_warp_cost(tmp_path, shape, axis, dtype, warps, extra_cycles):
+
+    def estimate(reverse):
+        module = scan_module(shape, axis, dtype=dtype, reverse=reverse)
+        return evaluate(tmp_path, shape, axis, warps=warps, module_text=module)
+
+    forward, reverse = estimate(False), estimate(True)
+    assert scan_costs(reverse, 'simt') - scan_costs(forward, 'simt') == pytest.approx(extra_cycles)
+    assert scan_costs(reverse, 'simd') == pytest.approx(scan_costs(forward, 'simd'))
 
 
 def test_multiple_scans_keep_local_segment(tmp_path):

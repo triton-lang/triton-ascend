@@ -181,18 +181,20 @@ def load_padded_tile_kernel(input_ptr):
 
 签名：`tla.store_ub_to_gm(src, dst)`
 
-返回：None。
+返回：None。将`src`中的数据写入`dst`，原地更新目标缓冲区。
 
 编译表示：`hivm.hir.store`。
 
 | 参数名 | 参数含义 | 参数类型 | 合法参数范围 | 其他约束 | 默认值 |
 | --- | --- | --- | --- | --- | --- |
-| `src` | 待搬运的源缓冲区 | tla.buffer | 地址空间：UB<br />数据类型：与dst相同（不含`float64`） | 源地址需要32字节对齐。 | 必填 |
-| `dst` | 接收数据的目的缓冲区 | tla.buffer | 地址空间：GM<br />数据类型：与src相同 | 目的地址需要按照对应数据类型所占字节数对齐，与src的rank、逻辑shape相同。 | 必填 |
+| `src` | 待搬运的源缓冲区 | tla.buffer | 地址空间：UB<br />数据类型：与dst相同（不含`float64`） | 有效起始地址须按32字节对齐。 | 必填 |
+| `dst` | 接收数据的目的缓冲区 | tla.buffer | 地址空间：GM<br />数据类型：与src相同 | 有效起始地址须按元素字节数对齐，秩和逻辑形状须与src相同。 | 必填 |
 
-本接口在`tla.scope.vector()`内、向量函数区域外调用。
+本接口在`tla.scope.vector()`内、SIMD/SIMT VF外调用。
 
 以`src`的起始地址和布局为准，按 {ref}`UB容量和行距规则 <tla-load-gm-to-ub>`预留空间。
+
+原子写回模式单独设置。使用原子写回时，须等待受控写回完成，再显式将模式复位为`NONE`。
 
 ### `tla.store_ub_to_gm`调用示例
 

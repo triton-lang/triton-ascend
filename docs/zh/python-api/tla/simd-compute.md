@@ -2,7 +2,7 @@
 
 在`tla.scope.simd()`内调用这些接口。类型、lane数和谓词行为以各接口的参数表为准。
 
-## `tla.simd.vadd`
+## tla.simd.vadd
 
 签名：`tla.simd.vadd(src0, src1, mask=None, mode=tla.simd.MODE.ZEROING)`
 
@@ -36,7 +36,7 @@ def vadd_kernel(left_ub, right_ub):
 
 表内的64位类型是规格范围，具体dtype与掩码、模式的组合仍需在目标设备验证。
 
-## `tla.simd.vsub`
+## tla.simd.vsub
 
 签名：`tla.simd.vsub(lhs, rhs, mask=None, mode=tla.simd.MODE.ZEROING)`
 
@@ -70,7 +70,7 @@ def vsub_kernel(left_ub, right_ub):
 
 表内的64位类型是规格范围，具体dtype与掩码、模式的组合仍需在目标设备验证。
 
-## `tla.simd.vmul`
+## tla.simd.vmul
 
 签名：`tla.simd.vmul(lhs, rhs, mask=None, mode=tla.simd.MODE.ZEROING)`
 
@@ -104,7 +104,7 @@ def vmul_kernel(left_ub, right_ub):
 
 表内的64位类型是规格范围，具体dtype与掩码、模式的组合仍需在目标设备验证。
 
-## `tla.simd.vmula`
+## tla.simd.vmula
 
 签名：`tla.simd.vmula(acc, src0, src1, mask=None, mode=tla.simd.MODE.ZEROING)`
 
@@ -136,7 +136,7 @@ def vmula_kernel(accumulator_ub, left_ub, right_ub):
 
 本版本由`acc`提供非活跃位置的旧值。
 
-## `tla.simd.vdiv`
+## tla.simd.vdiv
 
 签名：`tla.simd.vdiv(src0, src1, mask=None, mode=tla.simd.MODE.ZEROING, precision=None)`
 
@@ -169,7 +169,7 @@ def vdiv_kernel(numerator_ub, denominator_ub):
 
 本版本的`MERGING`使用零值合并，非活跃lane不保留旧目标值。
 
-## `tla.simd.vmax`
+## tla.simd.vmax
 
 签名：`tla.simd.vmax(src0, src1, mask=None, mode=tla.simd.MODE.ZEROING)`
 
@@ -201,7 +201,7 @@ def vmax_kernel(left_ub, right_ub):
 
 本版本的`MERGING`使用零值合并，非活跃lane不保留旧目标值。
 
-## `tla.simd.vexp`
+## tla.simd.vexp
 
 签名：`tla.simd.vexp(src, mask=None, mode=tla.simd.MODE.ZEROING, precision=None)`
 
@@ -232,7 +232,7 @@ def vexp_kernel(input_ub):
 
 本版本的`MERGING`使用零值合并，非活跃lane不保留旧目标值。
 
-## `tla.simd.vdup`
+## tla.simd.vdup
 
 签名：`tla.simd.vdup(scalar, dtype, mask=None, mode=tla.simd.MODE.ZEROING)`
 
@@ -262,7 +262,7 @@ def vdup_kernel():
 
 本版本的`MERGING`使用零值合并，非活跃lane不保留旧目标值。
 
-## `tla.simd.vdupv`
+## tla.simd.vdupv
 
 签名：`tla.simd.vdupv(src, mask=None, pos=tla.simd.POS.LOWEST, mode=tla.simd.MODE.ZEROING)`
 
@@ -293,7 +293,7 @@ def vdupv_kernel(input_ub):
 
 本版本的`MERGING`使用零值合并，非活跃lane不保留旧目标值。
 
-## `tla.simd.vcadd`
+## tla.simd.vcadd
 
 签名：`tla.simd.vcadd(src, mask=None, mode=tla.simd.MODE.ZEROING)`
 
@@ -323,7 +323,7 @@ def vcadd_kernel(input_ub):
         lane_sum = tla.simd.vcadd(input_values)
 ```
 
-## `tla.simd.vcmax`
+## tla.simd.vcmax
 
 签名：`tla.simd.vcmax(src, mask=None, mode=tla.simd.MODE.ZEROING)`
 
@@ -353,7 +353,7 @@ def vcmax_kernel(input_ub):
 
 本版本的`mode`只接受`MODE.ZEROING`。
 
-## `tla.simd.vcmp`
+## tla.simd.vcmp
 
 签名：`tla.simd.vcmp(src0, src1, mask=None, op=tla.simd.CMP.EQ)`
 
@@ -383,7 +383,7 @@ def vcmp_kernel(left_ub, right_ub):
         equal_mask = tla.simd.vcmp(left_values, right_values)
 ```
 
-## `tla.simd.vsel`
+## tla.simd.vsel
 
 签名：`tla.simd.vsel(mask, true_val, false_val)`
 
@@ -410,7 +410,7 @@ def vsel_kernel(true_ub, false_ub):
         selected_values = tla.simd.vsel(tla.simd.pset(32, dist=tla.simd.PAT.VL32), true_values, false_values)
 ```
 
-## `tla.simd.vdintlv`
+## tla.simd.vdintlv
 
 签名：`tla.simd.vdintlv(src1, src2)`
 
@@ -440,7 +440,7 @@ def vdintlv_kernel(first_ub, second_ub):
         even_values, odd_values = tla.simd.vdintlv(first_values, second_values)
 ```
 
-## `tla.simd.vcvt`
+## tla.simd.vcvt
 
 签名：`tla.simd.vcvt(src, target_dtype, mask=None, round=tla.simd.ROUND.R, sat=True, part=tla.simd.PART.EVEN, mode=tla.simd.MODE.ZEROING)`
 

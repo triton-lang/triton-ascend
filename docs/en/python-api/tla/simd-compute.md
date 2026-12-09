@@ -2,7 +2,7 @@
 
 Call these APIs inside `tla.scope.simd()`. The types and predication requirements below follow the Ascend 950 (RegBase) spec. Vector lane counts are at most 256, 128, 64, and 64 for 8-, 16-, 32-, and supported 64-bit elements, respectively. The examples use vector registers loaded with `vlds`.
 
-## `tla.simd.vadd`
+## tla.simd.vadd
 
 `tla.simd.vadd(src0, src1, mask=None, mode=tla.simd.MODE.ZEROING)`
 
@@ -21,7 +21,7 @@ Computes `src0 + src1` per lane and returns a same-type vector. For example, `su
 
 This release merges inactive lanes with zero. The 64-bit entries are spec limits. Device coverage of dtype, mask, and mode combinations remains to be verified.
 
-## `tla.simd.vsub`
+## tla.simd.vsub
 
 `tla.simd.vsub(lhs, rhs, mask=None, mode=tla.simd.MODE.ZEROING)`
 
@@ -40,7 +40,7 @@ Subtracts `rhs` from `lhs` per lane and returns a same-type vector. Integer resu
 
 This release merges inactive lanes with zero. The 64-bit entries are spec limits. Device coverage of dtype, mask, and mode combinations remains to be verified.
 
-## `tla.simd.vmul`
+## tla.simd.vmul
 
 `tla.simd.vmul(lhs, rhs, mask=None, mode=tla.simd.MODE.ZEROING)`
 
@@ -59,7 +59,7 @@ Multiplies the operand values per lane and returns a same-type vector. Integer r
 
 This release merges inactive lanes with zero. The 64-bit entries are spec limits. Device coverage of dtype, mask, and mode combinations remains to be verified.
 
-## `tla.simd.vmula`
+## tla.simd.vmula
 
 `tla.simd.vmula(acc, src0, src1, mask=None, mode=tla.simd.MODE.ZEROING)`
 
@@ -75,7 +75,7 @@ Computes `acc + src0 * src1` per lane and returns a same-type vector. Ordinary t
 | `mask` | `tla.vector` or `None` | Int1 predicate with the same lane count as `acc`. `None` enables all lanes. | `None` |
 | `mode` | Compile-time `tla.simd.MODE` | `ZEROING` fills unwritten lanes with zero. `MERGING` takes those lanes from `acc`. | `MODE.ZEROING` |
 
-## `tla.simd.vdiv`
+## tla.simd.vdiv
 
 `tla.simd.vdiv(src0, src1, mask=None, mode=tla.simd.MODE.ZEROING, precision=None)`
 
@@ -102,7 +102,7 @@ For example, use `quotients = tla.simd.vdiv(numerators, denominators, precision=
 
 This release merges inactive lanes with zero.
 
-## `tla.simd.vmax`
+## tla.simd.vmax
 
 `tla.simd.vmax(src0, src1, mask=None, mode=tla.simd.MODE.ZEROING)`
 
@@ -121,7 +121,7 @@ Takes the larger value per lane and returns a same-type vector. Unsigned integer
 
 This release merges inactive lanes with zero.
 
-## `tla.simd.vexp`
+## tla.simd.vexp
 
 `tla.simd.vexp(src, mask=None, mode=tla.simd.MODE.ZEROING, precision=None)`
 
@@ -140,7 +140,7 @@ Computes the natural exponential `exp(src)` per active lane and returns a same-t
 
 This release merges inactive lanes with zero.
 
-## `tla.simd.vdup`
+## tla.simd.vdup
 
 `tla.simd.vdup(scalar, dtype, mask=None, mode=tla.simd.MODE.ZEROING)`
 
@@ -159,7 +159,7 @@ Broadcasts `scalar` to a full register of the specified `dtype`. `scalar` can be
 
 This release merges inactive lanes with zero.
 
-## `tla.simd.vdupv`
+## tla.simd.vdupv
 
 `tla.simd.vdupv(src, mask=None, pos=tla.simd.POS.LOWEST, mode=tla.simd.MODE.ZEROING)`
 
@@ -178,7 +178,7 @@ Broadcasts one lane of `src` and returns a same-type vector. `pos` selects `POS.
 
 This release merges inactive lanes with zero.
 
-## `tla.simd.vcadd`
+## tla.simd.vcadd
 
 `tla.simd.vcadd(src, mask=None, mode=tla.simd.MODE.ZEROING)`
 
@@ -192,7 +192,7 @@ Sums all active lanes into lane 0 of a same-type vector and zeroes the remaining
 | `mask` | `tla.vector` or `None` | Int1 predicate with the same lane count as `src`. `None` enables all lanes. | `None` |
 | `mode` | Compile-time `tla.simd.MODE` | Only `ZEROING`. The lanes other than lane 0 are zero. | `MODE.ZEROING` |
 
-## `tla.simd.vcmax`
+## tla.simd.vcmax
 
 `tla.simd.vcmax(src, mask=None, mode=tla.simd.MODE.ZEROING)`
 
@@ -210,7 +210,7 @@ Places the maximum active value in lane 0 of a same-type result. Read only lane 
 
 This release accepts only `MODE.ZEROING`.
 
-## `tla.simd.vcmp`
+## tla.simd.vcmp
 
 `tla.simd.vcmp(src0, src1, mask=None, op=tla.simd.CMP.EQ)`
 
@@ -227,7 +227,7 @@ Compares two vectors per lane and returns an int1 predicate with the same lane c
 
 For example, `greater_mask = tla.simd.vcmp(left_values, right_values, mask=active_mask, op=tla.simd.CMP.GT)`. If the first four lanes of `left_values` are `[4, 1, 4, 1]`, those of `right_values` are `[2, 2, 2, 2]`, and `active_mask` is `[true, true, false, false]`, these four result lanes are `[true, false, false, false]`.
 
-## `tla.simd.vsel`
+## tla.simd.vsel
 
 `tla.simd.vsel(mask, true_val, false_val)`
 
@@ -241,7 +241,7 @@ Selects `true_val` on true lanes and `false_val` on false lanes. The required in
 | `true_val` | `tla.vector` | Values for true lanes. int1 or int8/16/32/64, uint8/16/32/64, float8e4nv (E4M3FN), float8e5 (E5M2), float16, bfloat16, or float32. Match the other data operand's dtype, including signedness, and lane count. No implicit conversion or broadcasting. | Required |
 | `false_val` | `tla.vector` | Values for false lanes. int1 or int8/16/32/64, uint8/16/32/64, float8e4nv (E4M3FN), float8e5 (E5M2), float16, bfloat16, or float32. Match the other data operand's dtype, including signedness, and lane count. No implicit conversion or broadcasting. | Required |
 
-## `tla.simd.vdintlv`
+## tla.simd.vdintlv
 
 `tla.simd.vdintlv(src1, src2)`
 
@@ -254,7 +254,7 @@ Logically concatenates two same-type registers and returns vectors of their even
 | `src1` | `tla.vector` | First operand. int8/16/32, uint8/16/32, float8e4nv (E4M3FN), float8e5 (E5M2), float16, bfloat16, or float32. Both inputs must match in dtype (including signedness) and lane count. A mismatch raises `ValueError`. | Required |
 | `src2` | `tla.vector` | Second operand. int8/16/32, uint8/16/32, float8e4nv (E4M3FN), float8e5 (E5M2), float16, bfloat16, or float32. Both inputs must match in dtype (including signedness) and lane count. A mismatch raises `ValueError`. | Required |
 
-## `tla.simd.vcvt`
+## tla.simd.vcvt
 
 `tla.simd.vcvt(src, target_dtype, mask=None, round=tla.simd.ROUND.R, sat=True, part=tla.simd.PART.EVEN, mode=tla.simd.MODE.ZEROING)`
 

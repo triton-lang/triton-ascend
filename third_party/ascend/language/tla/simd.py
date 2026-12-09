@@ -1082,7 +1082,7 @@ def _vld2_offset_add(lhs, rhs, _semantic):
 
 
 @builtin
-def vld2(src, dist=LOAD_DIST.DINTLV_B16, off=None, _semantic=None) -> tuple[vector, vector]:
+def vld2(src, dist=LOAD_DIST.DINTLV_B16, off=None, _semantic=None, *, native=False) -> tuple[vector, vector]:
     """Load two contiguous registers and return their even/odd lanes.
 
     ``dist`` is a :class:`LOAD_DIST` member (default ``LOAD_DIST.DINTLV_B16``);
@@ -1091,6 +1091,9 @@ def vld2(src, dist=LOAD_DIST.DINTLV_B16, off=None, _semantic=None) -> tuple[vect
     contiguous one-dimensional UB buffer.
     ``off`` is an additional element offset. The complete two-register
     range must be readable; this load has no mask or address update.
+    Pass ``native=True`` to select Ascend950's dual-result instruction for
+    FP16, BF16, FP32 or 16-/32-bit integers. The default uses two loads and
+    a register deinterleave.
     """
     base = 0
     if isinstance(src, buffer_access):
@@ -1110,6 +1113,14 @@ def vld2(src, dist=LOAD_DIST.DINTLV_B16, off=None, _semantic=None) -> tuple[vect
     offset = _unwrap_if_constexpr(base)
     if type(offset) is int and not 0 <= offset <= src.shape[0] - 2 * lanes:
         raise ValueError("vld2 range is outside the buffer")
+    native = _unwrap_if_constexpr(native)
+    if type(native) is not bool:
+        raise ValueError("vld2 native must be a compile-time bool")
+    if native:
+        ptr, indices = _resolve_base_and_indices(src, [base], _semantic)
+        even, odd = _semantic.builder.create_simd_vld2(ptr, indices, _elem_tag(src.dtype), lanes, dist)
+        result_type = vector_type(lanes, src.dtype)
+        return vector(even, result_type), vector(odd, result_type)
     a = vlds(src, [base], _semantic=_semantic)
     b = vlds(src, [_vld2_offset_add(base, lanes, _semantic)], _semantic=_semantic)
     return vdintlv(a, b, _semantic=_semantic)

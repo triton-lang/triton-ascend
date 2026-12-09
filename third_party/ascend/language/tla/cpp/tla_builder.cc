@@ -816,6 +816,32 @@ void init_tla_builder(py::module &&m) {
           py::arg("ptr"), py::arg("indices"), py::arg("elem_tag"),
           py::arg("lanes"), py::arg("dist"))
       .def(
+          "create_simd_vld2",
+          [](TLABuilder &self, Value &ptr, std::vector<Value> &indices,
+             py::object elem_tag, int32_t lanes, std::string &dist) -> py::tuple {
+            auto &builder = self.getBuilder();
+            auto *ctx = builder.getContext();
+            auto distEnum = hivmave::symbolizeLoadDist(dist);
+            auto elemTy = resolveSimdElementType(ctx, elem_tag);
+            bool b16 = dist == "DINTLV_B16" && lanes == 128 &&
+                       (elemTy.isF16() || elemTy.isBF16() || elemTy.isInteger(16));
+            bool b32 = dist == "DINTLV_B32" && lanes == 64 &&
+                       (elemTy.isF32() || elemTy.isInteger(32));
+            if (!distEnum || indices.size() != 1 || !(b16 || b32))
+              throw std::invalid_argument(
+                  "native vld2 requires a full-width 16/32-bit vector, matching "
+                  "DINTLV distribution, and one index");
+            auto vecTy = VectorType::get({lanes}, elemTy);
+            auto indicesIdx = toIndexValues(self, indices);
+            auto op = builder.create<hivmave::VFLoadOp>(
+                self.getLastLoc(), vecTy, vecTy,
+                hivmave::LoadDistAttr::get(ctx, *distEnum), ptr,
+                ValueRange(indicesIdx));
+            return py::make_tuple(op.getResult(0), op.getResult(1));
+          },
+          py::arg("ptr"), py::arg("indices"), py::arg("elem_tag"),
+          py::arg("lanes"), py::arg("dist"))
+      .def(
           "create_simd_vsts",
           [](TLABuilder &self, Value &ptr, std::vector<Value> &indices,
              Value &val, Value &mask, std::string &dist) -> void {

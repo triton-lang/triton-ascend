@@ -76,8 +76,6 @@ struct DependencyInfo {
   // A negative ID means this dependency does not require synchronization.
   int flagId = 0;
   bool reuseStartEnd = false;
-
-  bool isVFReuseAndStore = false;
 };
 
 class DataDependencyInfo {

@@ -3501,6 +3501,8 @@ class AscendBackend(BaseBackend):
         # SIMT kernels and regress their memory access.
         return normalized.get("compile_mode") in ("simt_only", "simd_simt")
 
+    _warm_binding_policy = use_alignment_specialization
+
     def __init__(self, target: GPUTarget) -> None:
         super().__init__(target)
         if target.backend == "npu":

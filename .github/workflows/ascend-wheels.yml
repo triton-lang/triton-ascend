@@ -33,7 +33,7 @@ jobs:
     name: Build wheels for ${{ matrix.config.arch }}-${{ matrix.python }}-${{ matrix.branch.tag }}
     runs-on: ${{ matrix.config.runs_on }}
     container:
-      image: swr.cn-north-12.myhuaweicloud.com/base_image/ascend-ci/cann:9.0.0-a3-ubuntu22.04-py3.12
+      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/cann:9.2.1-a3-ubuntu22.04-py3.12
       # PYTHON must live under container.env (not job env) so ARC maps it into
       # the job container's pod-spec env, where the runner pod's postStart hook
       # (buildkitd node pinning) can read it. Same pattern as vllm-ascend's SOC.
@@ -48,8 +48,8 @@ jobs:
       max-parallel: 8
       matrix:
         config:
-        - {runs_on: 'linux-amd64-cpu-4', arch: 'x86_64', image_tag: 'x86-v1'}
-        - {runs_on: 'linux-aarch64-cpu-4', arch: 'aarch64', image_tag: 'arm64-v1'}
+        - {runs_on: 'linux-amd64-cpu-4', arch: 'x86_64', platform: 'linux/amd64'}
+        - {runs_on: 'linux-aarch64-cpu-4', arch: 'aarch64', platform: 'linux/arm64'}
         python: ["cp310", "cp311", "cp312", "cp313"]
         branch:
         - {ref: 'main', tag: 'main', local: 'dev'}
@@ -65,12 +65,14 @@ jobs:
       - name: Check for new commits
         if: github.event_name == 'push'
         id: new-commits
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          LAST_SHA=$(gh api \
-            "/repos/${{ github.repository }}/actions/workflows/ascend-wheels.yml/runs?branch=${{ github.ref_name }}&status=success&per_page=1" \
-            --jq '.workflow_runs[0].head_sha // empty')
+          LAST_SHA=$(curl -fsSG -H "Authorization: Bearer $GH_TOKEN" \
+            --data-urlencode "branch=$GITHUB_REF_NAME" --data 'status=success&per_page=1' \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/workflows/ascend-wheels.yml/runs" | \
+            jq -r '.workflow_runs[0].head_sha // empty')
           if [ "$LAST_SHA" = "${{ github.sha }}" ]; then
             echo "Current commit already has a successful wheel build. Skipping."
             echo "has_new_commits=false" >> $GITHUB_OUTPUT
@@ -148,8 +150,8 @@ jobs:
         with:
           context: .
           file: .github/workflows/build/wheels.Dockerfile
+          platforms: ${{ matrix.config.platform }}
           build-args: |
-            MANYLINUX_IMAGE=swr.cn-north-4.myhuaweicloud.com/triton-build/triton:${{ matrix.config.image_tag }}
             PYTHON_VERSION=${{ matrix.python }}
             NPUIR_REF=${{ steps.npuir.outputs.revision }}
             TRITON_WHEEL_VERSION_SUFFIX=+${{ matrix.branch.local }}
@@ -177,17 +179,14 @@ jobs:
   # Installs the built wheels on real NPU pods and runs a representative
   # subset of the Ascend unit tests (vector add / softmax / matmul / layer
   # norm / attention / grouped gemm / argmax / cumsum / add / dot). This
-  # exercises the wheel's bundled BishengIR compiler end to end: nothing on
-  # PATH provides bisheng binaries, so the backend must use the wheel copy.
+  # exercises the wheel's bundled BishengIR compiler end to end.
   # The job reports status only; Build-Wheels uploads to OBS independently.
   Test-Wheels:
     name: Test wheels on NPU (${{ matrix.config.chip_type }})
     needs: Build-Wheels
     runs-on: ${{ matrix.config.runs_on }}
     container:
-      # Same image as integration-tests-ascend.yml (proven to pull on these
-      # pods): region cn-southwest-2, tag = cann_version-chip_type-os-pyX.
-      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/triton:${{ matrix.config.cann_version }}-${{ matrix.config.chip_type }}-${{ matrix.config.os }}-py${{ matrix.config.python_version }}-latest
+      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/cann:9.2.1-${{ matrix.config.chip_type }}-ubuntu22.04-py${{ matrix.config.python_version }}
     timeout-minutes: 120
     env:
       PYTHON: python3
@@ -196,9 +195,8 @@ jobs:
       fail-fast: false
       matrix:
         config:
-          # a3 pods carry py3.10/3.11 images -> cp311 wheel; a5 (950) -> cp312.
-          - {runs_on: ['linux-aarch64-a3-800i-4', 'cn12-001'], chip_type: 'a3', arch: 'aarch64', cann_version: '8.5.0', os: 'ubuntu22.04', python_version: '3.11', python: 'cp311'}
-          - {runs_on: ['linux-amd64-a5-2'], chip_type: '950', arch: 'x86_64', cann_version: '9.1.0', os: 'ubuntu22.04', python_version: '3.12', python: 'cp312'}
+          - {runs_on: ['linux-aarch64-a3-800i-4', 'cn12-001'], chip_type: 'a3', arch: 'aarch64', python_version: '3.11', python: 'cp311'}
+          - {runs_on: ['linux-amd64-a5-2'], chip_type: '950', arch: 'x86_64', python_version: '3.12', python: 'cp312'}
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -228,8 +226,9 @@ jobs:
           fi
           echo "Testing ${WHL}"
           source /usr/local/Ascend/cann/set_env.sh || true
-          # Install the wheel itself; do NOT put any external bisheng
-          # install on PATH, so the backend must use the bundled copy.
+          python3 -m pip install --find-links https://download.pytorch.org/whl/cpu/torch/ \
+            'torch==2.13.0+cpu' 'torch-npu==2.13.0' \
+            -r requirements.txt pandas pytest pytest-xdist
           python3 -m pip install --force-reinstall --no-deps "${WHL}"
           npu-smi info || true
           # Verify the wheel actually carries the bundled BishengIR payload
@@ -238,6 +237,7 @@ jobs:
           python3 - <<'PYEOF'
           import os
           import triton
+          from triton.backends.ascend.utils import _get_npucompiler_path
 
           backend_dir = os.path.join(os.path.dirname(triton.__file__), "backends", "ascend", "bishengir")
           print("bundled bishengir dir:", backend_dir)
@@ -245,6 +245,8 @@ jobs:
               path = os.path.join(backend_dir, "bin", tool)
               assert os.path.isfile(path) and os.access(path, os.X_OK), f"missing executable {path}"
           assert os.path.isdir(os.path.join(backend_dir, "lib")), f"missing libraries in {backend_dir}"
+          compiler, _ = _get_npucompiler_path()
+          assert os.path.samefile(compiler, os.path.join(backend_dir, "bin", "bishengir-compile")), compiler
 
           # Verify the TD build (wheels.Dockerfile TRITON_BUILD_TD=ON) bundled
           # triton_dist next to triton. File-existence check only: importing
@@ -255,7 +257,6 @@ jobs:
           print("triton_dist libshmem_device:", libshmem)
           assert os.path.isfile(libshmem), f"missing {libshmem}"
           PYEOF
-          python3 -m pip install pytest pytest-xdist 2>/dev/null || true
           python3 -m pytest -s -v -n 4 --dist=loadfile \
             third_party/ascend/unittest/pytest_ut/test_01_vector_add.py \
             third_party/ascend/unittest/pytest_ut/test_02_fused_softmax.py \
@@ -278,7 +279,7 @@ jobs:
     if: github.event_name != 'pull_request'
     runs-on: ${{ matrix.config.runs_on }}
     container:
-      image: swr.cn-north-12.myhuaweicloud.com/base_image/ascend-ci/cann:9.0.0-a3-ubuntu22.04-py3.12
+      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/cann:9.2.1-a3-ubuntu22.04-py3.12
       env:
         PYTHON: ${{matrix.python}}
     timeout-minutes: 60

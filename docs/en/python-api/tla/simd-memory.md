@@ -2,7 +2,7 @@
 
 Call these APIs inside `tla.scope.simd()`. Full registers have 256, 128, or 64 lanes for 8-, 16-, or 32-bit elements. The spec uses 64 lanes for 64-bit integer data. Full-register loads and stores for 64-bit elements still require target verification.
 
-## tla.simd.vlds
+## `tla.simd.vlds`
 
 `tla.simd.vlds(ptr, offsets=None, *, dist=tla.simd.LOAD_DIST.NORM, elem=None)`
 
@@ -24,7 +24,7 @@ Returns one `tla.vector` register without updating the address.
 
 `vlds` has no mask. Reserve enough space for a full read when using `NORM` on tail data. For example, `values = tla.simd.vlds(input_ub[0])` reads one register from a contiguous 64-element float32 UB buffer.
 
-## tla.simd.vsts
+## `tla.simd.vsts`
 
 `tla.simd.vsts(ptr, offsets_or_val, val=None, *, dist=None, mask=None)`
 
@@ -51,7 +51,7 @@ For example, `tla.simd.vsts(out_ub[0], values, dist="NORM_B16")` writes an FP16 
 
 Supply `dist` as a compile-time string, such as `"NORM_B32"`.
 
-## tla.simd.vsstb
+## `tla.simd.vsstb`
 
 `tla.simd.vsstb(src, dst, stride, mask=None, update=False)`
 
@@ -69,7 +69,7 @@ Writes `src` in 32-byte blocks to a same-dtype, two-dimensional UB `dst` and ret
 
 For example, `tla.simd.vsstb(values, out_ub[0, 0], 16)` writes an FP16 vector in consecutive 32-byte blocks.
 
-## tla.simd.pset
+## `tla.simd.pset`
 
 `tla.simd.pset(elem_width, dist=tla.simd.PAT.ALL)`
 

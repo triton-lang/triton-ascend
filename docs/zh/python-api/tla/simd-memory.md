@@ -2,7 +2,7 @@
 
 在`tla.scope.simd()`内调用这些接口。常规满寄存器为2048位，64位数据向量按对应接口的lane数描述。
 
-## tla.simd.vlds
+## `tla.simd.vlds`
 
 签名：`tla.simd.vlds(ptr, offsets=None, *, dist=tla.simd.LOAD_DIST.NORM, elem=None)`
 
@@ -32,7 +32,7 @@ def load_register_kernel(input_ub):
 
 显式传入`elem`时须与缓冲区dtype一致。64位满寄存器的读取范围仍需按目标设备验证。
 
-## tla.simd.vsts
+## `tla.simd.vsts`
 
 签名：`tla.simd.vsts(ptr, offsets_or_val, val=None, *, dist=None, mask=None)`
 
@@ -71,7 +71,7 @@ def store_register_kernel(input_ub, output_ub):
 
 本版本以表中的同名编译期字符串传递`dist`，例如`"NORM_B32"`。64位满寄存器的写入范围仍需按目标设备验证。
 
-## tla.simd.vsstb
+## `tla.simd.vsstb`
 
 签名：`tla.simd.vsstb(src, dst, stride, mask=None, update=False)`
 
@@ -99,7 +99,7 @@ def store_strided_blocks_kernel(input_ub, output_ub):
         tla.simd.vsstb(values, output_ub[0, 0], 16)
 ```
 
-## tla.simd.pset
+## `tla.simd.pset`
 
 签名：`tla.simd.pset(elem_width, dist=tla.simd.PAT.ALL)`
 

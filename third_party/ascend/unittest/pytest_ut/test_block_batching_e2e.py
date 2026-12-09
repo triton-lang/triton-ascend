@@ -355,7 +355,8 @@ class TestVV:
         assert selection['model'] == 'ttir-relative-v3'
         assert selection['reason'] == 'LOWEST_TTIR_SCORE'
         candidates = selection['candidates']
-        max_merge_score = candidates['unmerged']['score'] * 0.95
+        is_a3 = triton.runtime.driver.active.get_current_target().arch.startswith('Ascend910_93')
+        max_merge_score = candidates['unmerged']['score'] * (0.5 if is_a3 else 0.95)
         scores = [
             row['score'] for row in candidates.values() if row['factor'] > 1 and row['status'] == 'TTIR_COST_ESTIMATED'
         ]
@@ -363,13 +364,14 @@ class TestVV:
         factor = selection['selected_factor']
         if factor == 1:
             # This VV fixture disables the core floor; only the gain threshold excludes scored merges.
-            assert min(scores) > max_merge_score, selection
+            assert (min(scores) >= max_merge_score if is_a3 else min(scores) > max_merge_score), selection
             assert kernel.candidate is None
             assert kernel.last_launch['runtime_status'] == 'BASELINE_SELECTED'
             assert kernel.last_launch['applied_factor'] == 1
         else:
             assert factor in (2, 4)
-            assert candidates[selection['selected_key']]['score'] <= max_merge_score, selection
+            score = candidates[selection['selected_key']]['score']
+            assert (score < max_merge_score if is_a3 else score <= max_merge_score), selection
             assert_applied(kernel, factor)
 
     def test_small_grid_boundary_and_large_grid_cache_switch(self, monkeypatch):

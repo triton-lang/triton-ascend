@@ -305,5 +305,9 @@ def triton_key():
 
 
 def get_cache_key(src, backend, backend_options, env_vars):
+    if (getattr(backend_options, "auto_simt_readonly_integer_workload", ())
+            and backend_options.auto_simt_scope_mode == "auto"
+            and not backend_options.auto_simt_workload_plan_identity):
+        backend_options = backend.workload_cache_options(src, backend_options)
     key = f"{triton_key()}-{src.hash()}-{backend.hash()}-{backend_options.hash()}-{str(sorted(env_vars.items()))}"
     return key

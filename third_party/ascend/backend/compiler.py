@@ -1189,6 +1189,12 @@ def _publish_route_transform_capability(metadata, opt) -> str:
                                   and getattr(opt, "enable_auto_bind_sub_block", None) is not False
                                   and getattr(opt, "auto_tile_and_bind_subblock", True) else 1),
     }
+    if facts := getattr(opt, "auto_simt_readonly_integer_workload", ()):
+        grid, arguments = facts
+        capability["readonly_integer_workload"] = {
+            "grid": grid,
+            "arguments": [{"argument_index": index, "values": values} for index, values in arguments],
+        }
     capability["dynamic_cv_pipeline_requested"] = bool(getattr(opt, "enable_dynamic_cv_pipeline", False))
     forced_candidate = metadata.get("backend_forced_route_candidate")
     if forced_candidate in ("all_simd", "all_simt_only", "mixed_simd_simt"):
@@ -2567,6 +2573,9 @@ class NPUOptions:
     # pairs before cache lookup, so a different loop bound cannot reuse a
     # cost-model decision compiled for another bound.
     auto_simt_runtime_scalar_values: Tuple[Tuple[int, int], ...] = ()
+    # Host workload observations used for route selection and exact offline reports.
+    auto_simt_readonly_integer_workload: tuple = ()
+    auto_simt_workload_plan_identity: str = ""
     # Native AscendModel selection: Python only schedules the C++ passes.
     # Empty/"off" disables the route model; "auto" selects, "report" dumps.
     auto_simt_scope_mode: str = ""
@@ -2695,8 +2704,27 @@ class NPUOptions:
         object.__setattr__(self, "auto_simt_model_profile", profile)
         object.__setattr__(self, "auto_simt_model_assets_hash", asset_hash)
 
+        facts = self.auto_simt_readonly_integer_workload
+        if facts:
+            if compile_mode != "simd_simt" or self.auto_simt_scope_mode == "off":
+                raise ValueError("readonly integer workload requires native SIMD/SIMT selection")
+            grid, arguments = facts
+            grid = tuple(grid)
+            pairs = tuple((index, tuple(values)) for index, values in arguments)
+            if (len(grid) != 3 or any(type(n) is not int or n <= 0 for n in grid)
+                    or math.prod(grid) > 4096 or math.prod(grid) != self.logical_program_count_hint):
+                raise ValueError("readonly integer workload grid must match logical program count (up to 4096)")
+            if (not pairs or any(type(index) is not int or not 0 <= index <= 65535 for index, _ in pairs)
+                    or len({index for index, _ in pairs}) != len(pairs)
+                    or sum(len(values) for _, values in pairs) > 4096
+                    or any(not values or any(type(v) is not int or not -(1 << 63) <= v < (1 << 63) for v in values)
+                           for _, values in pairs)):
+                raise ValueError("invalid readonly integer workload arguments")
+            object.__setattr__(self, "auto_simt_readonly_integer_workload", (grid, tuple(sorted(pairs))))
     def hash(self):
-        key = "_".join([f"{name}-{val}" for name, val in self.__dict__.items()])
+        key = "_".join([f"{name}-{val}" for name, val in self.__dict__.items()
+                        if not ((name == "auto_simt_readonly_integer_workload" and self.auto_simt_scope_mode == "auto")
+                                or (name == "auto_simt_runtime_scalar_values" and self.auto_simt_workload_plan_identity))])
         key = "_".join([key, get_cann_version_file_hash()])
         return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
@@ -3059,6 +3087,17 @@ class AscendBackend(BaseBackend):
             _apply_ascend_patch()
             self.binary_ext = "npubin"
 
+    def workload_cache_options(self, source, options):
+        # Direct compile / async key lookups can arrive before the JIT chooser.
+        # Resolve the lowering identity before building an ELF cache key.
+        from . import dynamic_workload as workload
+        from dataclasses import replace
+        if source.ext != "ttir":
+            return replace(options, auto_simt_readonly_integer_workload=())
+        text = source.src if hasattr(source, "src") else workload.neutral(source, self, options)
+        report = workload.analyze(text, self.target, options)
+        return replace(options, auto_simt_workload_plan_identity=workload.plan_token(report))
+
     def get_runtime_compile_options(self, bound_args, specialization, options):
         """Expose concrete integer scalar values to the native route model.
 
@@ -3104,6 +3143,8 @@ class AscendBackend(BaseBackend):
             # those provenance markers instead of depending on every public
             # field being present, which changes whenever the dataclass evolves.
             internal_options = _is_internal_npu_options(opts, self.target.arch)
+            if opts.get("auto_simt_workload_plan_identity") and not internal_options:
+                raise ValueError("workload plan identity is assigned by the native route selection path")
             # Normalize a copy, except for the legacy launch keyword below.
             # NPUOptions retains compatibility defaults for legacy names so
             # JIT and Inductor can still recognize them as compile options.

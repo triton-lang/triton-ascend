@@ -1323,10 +1323,19 @@ index cd871cb2e..82eb6960d 100644
                  if triton.knobs.compilation.front_end_debugging:
                      raise
 diff --git a/python/triton/runtime/jit.py b/python/triton/runtime/jit.py
-index 0f506818f..9961a4eb2 100644
+index 0f50681..12b028d 100644
 --- a/python/triton/runtime/jit.py
 +++ b/python/triton/runtime/jit.py
-@@ -398,33 +398,49 @@ def create_function_from_signature(sig, kparams, backend):
+@@ -2,6 +2,8 @@ from __future__ import annotations, division
+ import ast
+ import copy
+ import hashlib
++import math
++import os
+ import inspect
+ import itertools
+ import threading
+@@ -398,33 +400,49 @@ def create_function_from_signature(sig, kparams, backend):
      assert len(sig.parameters) == len(kparams)
      # Create the function argument list and the dict entries for the return statement
      specialization = []
@@ -1382,7 +1391,7 @@ index 0f506818f..9961a4eb2 100644
      specialization = [{','.join(specialization)}]
      return params, specialization, options
  """
-@@ -704,20 +720,39 @@ class JITFunction(JITCallable, KernelInterface[T]):
+@@ -704,20 +722,90 @@ class JITFunction(JITCallable, KernelInterface[T]):
          for hook in self.pre_run_hooks:
              hook(*args, **kwargs)
  
@@ -1403,13 +1412,65 @@ index 0f506818f..9961a4eb2 100644
          # specialization is list[tuple[str, Any]], where first element of tuple is
          # the type and the second parameter is the 'specialization' value.
 -        bound_args, specialization, options = binder(*args, **kwargs)
+-
+-        key = compute_cache_key(kernel_key_cache, specialization, options)
+-        kernel = kernel_cache.get(key, None)
 +        if bound is None:
 +            bound_args, specialization, options = binder(*args, **kwargs)
 +        else:
 +            bound_args, options = bound, raw_options
- 
--        key = compute_cache_key(kernel_key_cache, specialization, options)
--        kernel = kernel_cache.get(key, None)
++
++        # A device-only hit uses the route observed on its cache miss. A host
++        # snapshot is a fresh change signal, so it can select a different bucket.
++        if (prepared is None and memory_key is None and target.backend == "npu"
++                and (os.getenv("TRITON_ASCEND_COMPILE_MODE") or options.get("compile_mode")) == "simd_simt"
++                and (os.getenv("TRITON_ASCEND_AUTO_SIMT_SCOPE") or options.get("auto_simt_scope_mode", "auto")) not in ("off", "report")):
++            from triton.backends.ascend import dynamic_workload as dw
++            explicit = options.get(dw.FACTS)
++            base_options = {k: v for k, v in options.items() if k != dw.FACTS}
++            code_options = {k:v for k,v in base_options.items() if k!="auto_simt_runtime_scalar_values"}
++            code_base = compute_cache_key(kernel_key_cache, specialization, code_options)
++            scalar_hints = base_options.get("auto_simt_runtime_scalar_values", ())
++            base = code_base + repr(scalar_hints) if scalar_hints else code_base
++            grid = grid(bound_args) if callable(grid) else grid
++            shape = tuple(grid or ())
++            shape += (1,) * (3-len(shape))
++            active = (not warmup and _async_compile.active_mode.get() is None
++                      and os.getenv("TRITON_ASCEND_WORKLOAD_SAMPLING", "1") != "0")
++            if explicit and (tuple(explicit[0]) != shape or math.prod(shape) > 4096):
++                raise ValueError("readonly workload grid differs from supported launch grid")
++            alias = code_base + repr(("last_observed_workload", shape))
++            cached = kernel_cache.get(alias) if active and not explicit else None
++            if cached is not None and cached[0] == scalar_hints:
++                prepared = cached[1]
++            elif (explicit or active) and len(shape)==3 and all(type(n) is int and n>0 for n in shape) and math.prod(shape)<=4096:
++                if not kwargs.get("logical_program_count_hint"):
++                    kwargs = dict(kwargs, logical_program_count_hint=math.prod(shape))
++                parsed, sig, constants, attrs = owner._pack_args(backend, kwargs, bound_args, specialization, options)
++                source = owner.ASTSource(owner, sig, constants, attrs)
++                dynamic_args = [v for v,spec in zip(bound_args.values(), specialization) if spec[0]!="constexpr"]
++                token, parsed, feedback_input = dw.select(owner, backend, (device,code_base,shape,tuple(i for i,_ in scalar_hints)),
++                                                              source, parsed, dynamic_args, shape, active)
++                memory_key = (code_base if token else base) + repr(("workload_plan", token))
++                prepared = kernel_cache.get(memory_key)
++                if prepared is None:
++                    prepared = owner._do_compile(memory_key, sig, device, constants, parsed, attrs, warmup)
++                    if prepared is None:
++                        return None
++                if feedback_input and not hasattr(prepared, "result"):
++                    refined = dw.refine_for_allocator(prepared, feedback_input, parsed)
++                    if refined is not None:
++                        memory_key = code_base + repr(("workload_plan", refined.auto_simt_workload_plan_identity))
++                        prepared = kernel_cache.get(memory_key)
++                        if prepared is None:
++                            prepared = owner._do_compile(memory_key, sig, device, constants, refined, attrs, warmup)
++                            if prepared is None:
++                                return None
++                if active and not explicit:
++                    kernel_cache[alias] = (scalar_hints, prepared)
++            elif not explicit:
++                memory_key = base + repr(("static_workload", shape))
++
 +        key = memory_key
 +        kernel = prepared
 +        if kernel is None:
@@ -1428,7 +1489,7 @@ index 0f506818f..9961a4eb2 100644
              if kernel is None:
                  return None
  
-@@ -731,7 +766,9 @@ class JITFunction(JITCallable, KernelInterface[T]):
+@@ -731,7 +819,9 @@ class JITFunction(JITCallable, KernelInterface[T]):
          if not warmup:
              # canonicalize grid
              assert grid is not None
@@ -1439,7 +1500,7 @@ index 0f506818f..9961a4eb2 100644
                  grid = grid(bound_args)
              grid_size = len(grid)
              grid_0 = grid[0]
-@@ -739,6 +776,14 @@ class JITFunction(JITCallable, KernelInterface[T]):
+@@ -739,6 +829,14 @@ class JITFunction(JITCallable, KernelInterface[T]):
              grid_2 = grid[2] if grid_size > 2 else 1
              if hasattr(kernel, "result"):
                  kernel = kernel.result()

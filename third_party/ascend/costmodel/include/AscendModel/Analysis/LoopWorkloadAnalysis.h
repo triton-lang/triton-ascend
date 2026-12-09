@@ -42,5 +42,18 @@ LoopTripCountInfo analyzeLoopTripCount(Operation *loop,
 std::vector<LoopTripCountInfo>
 analyzeLoopTripCountInfos(ModuleOp module, int64_t logicalProgramCountHint = 0);
 
+/// Model-only attribute on the private analysis view. A positive value
+/// describes a uniform observed-by-the-caller workload, not an IR constant
+/// and not a reason to admit a static lowering or profile.
+inline constexpr llvm::StringLiteral kReadonlyHostTripCount =
+    "ascend.costmodel.host_uniform_trip_count";
+
+/// Bind launch-provided integer work on correlated algorithm loops.
+/// Report the reason when the expression or the workload is outside domain.
+void bindReadonlyHostLoopWorkload(std::vector<LoopTripCountInfo> &source,
+                                 const std::vector<LoopTripCountInfo> &prepared,
+                                 const llvm::json::Object &workload,
+                                 int64_t logicalPrograms);
+
 } // namespace mlir::ascend
 #endif

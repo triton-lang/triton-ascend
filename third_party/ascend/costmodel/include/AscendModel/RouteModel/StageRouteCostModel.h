@@ -731,6 +731,7 @@ struct SimtRegisterPressure {
 };
 
 struct LogicalStageCost {
+  std::vector<int64_t> programTrips;
   std::string id;
   std::string model;
   /// Ordered outer-to-inner split-loop shells containing this Stage.
@@ -960,6 +961,7 @@ struct StageRouteDiagnostics {
 };
 
 struct StageRuntimeSchedule {
+  int64_t maxSlotTrips = 0, tripWaves = 0;
   std::string exchangeGmConsumer;
   int64_t exchangeIndependentPrograms = 0;
   int64_t exchangeWarpsPerProgram = 0;

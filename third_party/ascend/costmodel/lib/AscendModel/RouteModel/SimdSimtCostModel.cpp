@@ -4949,6 +4949,47 @@ estimateSimdSimtCandidatesImpl(const SimdSimtFeatureSummary &features,
 
   const int64_t numWarps =
       std::max<int64_t>(1, static_cast<int64_t>(options.numWarps));
+  ModuleOp expressionModule =
+      options.loopWorkloadModule ? options.loopWorkloadModule : module;
+  const bool separateSource = expressionModule != module;
+  const int64_t sourceProgramCount = separateSource
+                                         ? options.sourceLogicalProgramCountHint
+                                         : options.logicalProgramCountHint;
+  auto expressions =
+      analyzeLoopTripCountInfos(expressionModule, sourceProgramCount);
+  auto preparedExpressions =
+      separateSource
+          ? analyzeLoopTripCountInfos(module, options.logicalProgramCountHint)
+          : expressions;
+  report.loopWorkloadCorrelation["source"] =
+      separateSource ? "route_neutral_module" : "analysis_module";
+  report.loopWorkloadCorrelation["status"] = "identity";
+  std::string correlationFailure;
+  if (separateSource) {
+    correlationFailure =
+        correlateLoopTripCountInfos(expressions, preparedExpressions);
+    report.loopWorkloadCorrelation["status"] =
+        correlationFailure.empty() ? "matched" : "mismatch";
+    report.loopWorkloadCorrelation["checked_identity"] =
+        "loop_id_kind_location_and_algorithm_nesting";
+    if (!correlationFailure.empty()) {
+      report.loopWorkloadCorrelation["reason"] = correlationFailure;
+      report.unsupported.push_back("loop workload correlation: " +
+                                   correlationFailure);
+    }
+  }
+  if (separateSource && correlationFailure.empty()) {
+    if (auto facts = expressionModule->getAttrOfType<StringAttr>(
+            "ascend.costmodel.readonly_integer_workload")) {
+      if (auto parsed = llvm::json::parse(facts.getValue())) {
+        if (auto *workload = parsed->getAsObject())
+          bindReadonlyHostLoopWorkload(expressions, preparedExpressions,
+                                       *workload, sourceProgramCount);
+      } else {
+        llvm::consumeError(parsed.takeError());
+      }
+    }
+  }
   auto stageModel = evaluateStageModel(
       features, profile, static_cast<unsigned>(numWarps),
       options.wholeKernelSuperblockMaterializable,
@@ -4993,40 +5034,43 @@ estimateSimdSimtCandidatesImpl(const SimdSimtFeatureSummary &features,
   }
   populateSelectedRouteElapsedPrediction(report, profile,
                                          report.kernelArgumentCount);
-  ModuleOp expressionModule =
-      options.loopWorkloadModule ? options.loopWorkloadModule : module;
-  const bool separateSource = expressionModule != module;
-  const int64_t sourceProgramCount = separateSource
-                                         ? options.sourceLogicalProgramCountHint
-                                         : options.logicalProgramCountHint;
-  auto expressions =
-      analyzeLoopTripCountInfos(expressionModule, sourceProgramCount);
-  auto preparedExpressions =
-      separateSource
-          ? analyzeLoopTripCountInfos(module, options.logicalProgramCountHint)
-          : expressions;
-  report.loopWorkloadCorrelation["source"] =
-      separateSource ? "route_neutral_module" : "analysis_module";
-  report.loopWorkloadCorrelation["status"] = "identity";
-  std::string correlationFailure;
-  if (separateSource) {
-    correlationFailure =
-        correlateLoopTripCountInfos(expressions, preparedExpressions);
-    report.loopWorkloadCorrelation["status"] =
-        correlationFailure.empty() ? "matched" : "mismatch";
-    report.loopWorkloadCorrelation["checked_identity"] =
-        "loop_id_kind_location_and_algorithm_nesting";
-    if (!correlationFailure.empty()) {
-      report.loopWorkloadCorrelation["reason"] = correlationFailure;
-      report.unsupported.push_back("loop workload correlation: " +
-                                   correlationFailure);
-    }
-  }
   for (const auto &expression : expressions)
     report.loopWorkloadExpressions.push_back(
         llvm::json::Object(expression.description));
   populateStageDependencyCompletion(report, profile, options, expressions,
                                     correlationFailure);
+  // Evaluate a second workload on an analysis clone. Its decision is diagnostic.
+  if (module && !module->hasAttr("ascend.costmodel.sensitivity_probe") &&
+      correlationFailure.empty() && !options.backendForcedDecision) {
+    SmallVector<unsigned> unknown;
+    for (unsigned i = 0; i < expressions.size(); ++i)
+      if (expressions[i].description.getString("workload_count_kind") == "fallback")
+        unknown.push_back(i);
+    if (!unknown.empty()) {
+      OwningOpRef<ModuleOp> clone = cast<ModuleOp>(module->clone());
+      (*clone)->setAttr("ascend.costmodel.sensitivity_probe", UnitAttr::get(module.getContext()));
+      auto loops = analyzeLoopTripCountInfos(*clone, options.logicalProgramCountHint);
+      llvm::json::Object sensitivity{{"assumed_iterations", 64}, {"diagnostic_only", true}};
+      if (loops.size() == preparedExpressions.size()) {
+        for (unsigned i : unknown)
+          loops[i].operation->setAttr(kReadonlyHostTripCount, IntegerAttr::get(
+              IntegerType::get(module.getContext(), 64), 64));
+        auto alt = analyzeSimdSimtCandidates(*clone, options);
+        if (alt) {
+          sensitivity["fallback_route"] = stringifySimdSimtCandidate(report.decision).str();
+          sensitivity["assumed_route"] = stringifySimdSimtCandidate(alt->decision).str();
+          sensitivity["fallback_predicted_us"] = report.selectedRouteElapsed.predictedMicroseconds;
+          sensitivity["assumed_predicted_us"] = alt->selectedRouteElapsed.predictedMicroseconds;
+          sensitivity["fallback_factor"] = report.selectedRouteElapsed.superblockFactor;
+          sensitivity["assumed_factor"] = alt->selectedRouteElapsed.superblockFactor;
+          sensitivity["route_changed"] = alt->decision != report.decision;
+        } else {
+          sensitivity["unavailable_reason"] = llvm::toString(alt.takeError());
+        }
+      }
+      report.loopWorkloadCorrelation["fallback_sensitivity"] = std::move(sensitivity);
+    }
+  }
   return report;
 }
 

@@ -1943,6 +1943,11 @@ llvm::json::Object StageRoutePlan::toJSON() const {
     stage["implementation"] = implementations[i].toJSON();
     if (i < runtimeStages.size()) {
       const StageRuntimeSchedule &runtime = runtimeStages[i];
+      if (runtime.tripWaves) {
+        stage["max_slot_trips"] = runtime.maxSlotTrips;
+        stage["trip_waves"] = runtime.tripWaves;
+        stage["effective_trip_count"] = double(runtime.maxSlotTrips)/runtime.tripWaves;
+      }
       stage["runtime_scheduling_slot_count"] = runtime.schedulingSlotCount;
       stage["runtime_logical_programs_per_scheduling_slot"] =
           runtime.logicalProgramsPerSchedulingSlot;
@@ -3059,6 +3064,21 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
           "grid_stride_simd_scan_memory_ownership_system_cycles") +=
           std::max(0.0, scaledStageCycles - setup);
       scaledStageCycles = setup;
+    }
+    if (!stage.programTrips.empty() && int64_t(stage.programTrips.size()) == logicalPrograms) {
+      const int64_t slots = plan.runtimeSchedulingSlotCount;
+      const int64_t waves = ceilDivNonNegative(logicalPrograms, slots);
+      std::vector<int64_t> loads(slots, 0);
+      for (int64_t pid = 0; pid < logicalPrograms; ++pid)
+        loads[pid % slots] += stage.programTrips[pid];
+      runtime.maxSlotTrips = *std::max_element(loads.begin(), loads.end());
+      runtime.tripWaves = waves;
+      // Per-stage price already includes the route's waves and tail grouping.
+      // Replace the uniform maximum work by the busiest cyclic slot's share.
+      const int64_t maxTrips = *std::max_element(stage.programTrips.begin(), stage.programTrips.end());
+      const double fraction = double(runtime.maxSlotTrips) / (waves * maxTrips);
+      scaledStageCycles = setup + (scaledStageCycles - setup) * fraction;
+      scaledHandoffCycles *= fraction;
     }
     scaledStageCycles += scaledHandoffCycles;
     plan.logicalStageCycles[index] = scaledStageCycles;

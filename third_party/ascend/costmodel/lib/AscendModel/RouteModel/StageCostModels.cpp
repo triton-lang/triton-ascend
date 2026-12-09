@@ -4461,6 +4461,14 @@ StageCostEvaluator::evaluate(const StagePartition &partition,
           "SIMT Stage '%s' has no legal SuperBlock factor", stage.id.c_str());
 
     LogicalStageCost logicalCost;
+    if (!stage.operations.empty()) {
+      for (Operation *op = stage.operations.front(); op; op = op->getParentOp()) {
+        if (auto trips = op->getAttrOfType<DenseI64ArrayAttr>("ascend.costmodel.program_trips")) {
+          logicalCost.programTrips.assign(trips.asArrayRef().begin(), trips.asArrayRef().end());
+          break;
+        }
+      }
+    }
     logicalCost.id = stage.id;
     logicalCost.model = stringifyStageCostModel(stage.costModelKind).str();
     logicalCost.enclosingLoopStages = stage.enclosingLoopStages;

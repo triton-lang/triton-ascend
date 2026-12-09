@@ -3,16 +3,23 @@
 #include "AscendModel/Analysis/LoopWorkloadAnalysis.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/Interfaces/FunctionInterfaces.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
+#include "llvm/ADT/APInt.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/StringSet.h"
+#include "llvm/ADT/StringSwitch.h"
+#include "llvm/Support/MathExtras.h"
 #include "llvm/Support/raw_ostream.h"
 
+#include <array>
 #include <limits>
+#include <map>
 
 using namespace mlir;
 using namespace mlir::ascend;
@@ -34,6 +41,23 @@ static unsigned bits(Type type) {
   if (isa<IndexType, triton::PointerType>(type))
     return 64;
   return 0;
+}
+
+static std::optional<int64_t> foldScalar(const Json &expr);
+
+static bool readOnlyPointer(Value value, llvm::DenseSet<Value> &seen) {
+  if (!seen.insert(value).second) return true;
+  if (seen.size() > 4096) return false;
+  for (OpOperand &use : value.getUses()) {
+    auto *user = use.getOwner();
+    auto name = user->getName().getStringRef();
+    if (name == "tt.load" && use.getOperandNumber() == 0) continue;
+    if (use.getOperandNumber() != 0 || user->getNumResults() != 1 ||
+        (name != "tt.addptr" && name != "tt.splat" && name != "tt.broadcast" &&
+         name != "tt.expand_dims" && name != "tt.reshape")) return false;
+    if (!readOnlyPointer(user->getResult(0), seen)) return false;
+  }
+  return true;
 }
 
 static Json constant(int64_t value, unsigned width = 1) {
@@ -86,10 +110,40 @@ static std::optional<int64_t> signedUpperBound(Value value,
   if (auto constant = integerConstant(value))
     return constant;
   Operation *definition = value.getDefiningOp();
-  if (!definition || depth >= 8 ||
-      definition->getName().getStringRef() != "arith.minsi" ||
-      definition->getNumOperands() != 2)
+  if (!definition || depth >= 16)
     return std::nullopt;
+  auto op = definition->getName().getStringRef();
+  if (op == "tt.splat") return signedUpperBound(definition->getOperand(0), depth + 1);
+  if (op == "arith.constant") {
+    auto dense = definition->getAttrOfType<DenseIntElementsAttr>("value");
+    if (dense && dense.isSplat() && dense.getElementType().getIntOrFloatBitWidth() <= 64)
+      return dense.getSplatValue<APInt>().getSExtValue();
+  }
+  if (op == "tt.reduce" && definition->getNumOperands() == 1 &&
+      definition->getNumRegions() == 1 && definition->getRegion(0).hasOneBlock()) {
+    auto &block = definition->getRegion(0).front();
+    if (std::distance(block.begin(), block.end()) == 2 && block.getNumArguments() == 2 &&
+        block.front().getName().getStringRef() == "arith.maxsi" &&
+        block.front().getOperand(0) == block.getArgument(0) &&
+        block.front().getOperand(1) == block.getArgument(1) &&
+        block.getTerminator()->getOperand(0) == block.front().getResult(0))
+      return signedUpperBound(definition->getOperand(0), depth + 1);
+  }
+  if (definition->getNumOperands() != 2) return std::nullopt;
+  if (op == "arith.addi" || op == "arith.divsi" || op == "arith.ceildivsi") {
+    auto c = integerConstant(definition->getOperand(1));
+    auto bound = signedUpperBound(definition->getOperand(0), depth + 1);
+    if (!c || !bound || *c <= 0) return std::nullopt;
+    if (op == "arith.addi") {
+      unsigned width = bits(value.getType());
+      if (!width || width > 64) return std::nullopt;
+      int64_t limit = llvm::APInt::getSignedMaxValue(width).getSExtValue();
+      if (*bound > limit - *c) return std::nullopt;
+      return *bound + *c;
+    }
+    return *bound / *c + (op == "arith.ceildivsi" && *bound % *c > 0);
+  }
+  if (op != "arith.minsi") return std::nullopt;
   auto left = signedUpperBound(definition->getOperand(0), depth + 1);
   auto right = signedUpperBound(definition->getOperand(1), depth + 1);
   if (left && right)
@@ -192,7 +246,11 @@ public:
   }
 
   Json expression(Value value) {
-    unsigned width = bits(value.getType());
+    Type element = value.getType();
+    if (lane)
+      if (auto tensor = dyn_cast<RankedTensorType>(element))
+        element = tensor.getElementType();
+    unsigned width = bits(element);
     if (remainingValueVisits == 0 || valueDepth >= 64)
       return unknown("expression expansion exceeds visit/depth limit", width);
     --remainingValueVisits;
@@ -273,12 +331,46 @@ private:
   llvm::StringSet<> seenLimitations;
   llvm::DenseSet<Value> activeValues;
   llvm::DenseSet<Operation *> recordedLoads;
-  unsigned remainingValueVisits = 512;
+  std::optional<int64_t> lane;
+  unsigned remainingValueVisits = 4096;
   unsigned valueDepth = 0;
 
   Json operationExpression(Operation *op, unsigned width) {
     auto name = op->getName().getStringRef();
+    if (name == "tt.reduce" && !lane && op->getNumOperands() == 1 &&
+        op->getNumRegions() == 1 && op->getRegion(0).hasOneBlock()) {
+      auto tensor = dyn_cast<RankedTensorType>(op->getOperand(0).getType());
+      auto &block = op->getRegion(0).front();
+      if (!tensor || tensor.getRank() != 1 || tensor.getDimSize(0) < 1 ||
+          tensor.getDimSize(0) > 32 || block.getNumArguments() != 2 ||
+          std::distance(block.begin(), block.end()) != 2)
+        return unknown("unsupported reduction shape", width);
+      auto &combine = block.front();
+      auto *term = block.getTerminator();
+      if (combine.getName().getStringRef() != "arith.maxsi" ||
+          combine.getOperand(0) != block.getArgument(0) ||
+          combine.getOperand(1) != block.getArgument(1) ||
+          term->getNumOperands() != 1 || term->getOperand(0) != combine.getResult(0))
+        return unknown("unsupported reduction combiner", width);
+      auto resetLane = llvm::make_scope_exit([&]{ lane.reset(); });
+      lane = 0;
+      Json result = expression(op->getOperand(0));
+      for (int64_t i = 1; i < tensor.getDimSize(0); ++i) {
+        lane = i;
+        result = node("arith.maxsi", width, Array{std::move(result), expression(op->getOperand(0))});
+      }
+      return result;
+    }
+    if (lane && name == "tt.splat") return expression(op->getOperand(0));
+    if (lane && name == "tt.make_range") {
+      if (auto start = op->getAttrOfType<IntegerAttr>("start"))
+        return constant(start.getInt() + *lane, width);
+    }
     if (name == "arith.constant") {
+      if (lane)
+        if (auto dense = op->getAttrOfType<DenseIntElementsAttr>("value"))
+          if (dense.isSplat())
+            return constant(dense.getSplatValue<APInt>().getSExtValue(), width);
       auto attr = op->getAttrOfType<IntegerAttr>("value");
       if (attr && attr.getValue().getBitWidth() <= 64)
         return constant(attr.getValue().getSExtValue(), width);
@@ -299,9 +391,13 @@ private:
     }
     if (name == "tt.load") {
       auto isVolatile = op->getAttrOfType<BoolAttr>("isVolatile");
+      Type resultType = op->getResult(0).getType();
+      bool maskedLane = lane && isa<RankedTensorType>(resultType) && op->getNumOperands() == 3;
+      if (lane && isa<RankedTensorType>(resultType))
+        resultType = cast<RankedTensorType>(resultType).getElementType();
       if ((isVolatile && isVolatile.getValue()) || op->hasAttr("volatile") ||
-          op->getNumOperands() != 1 ||
-          !isa<IntegerType, IndexType>(op->getResult(0).getType()))
+          (op->getNumOperands() != 1 && !maskedLane) ||
+          !isa<IntegerType, IndexType>(resultType))
         return unknown("masked, volatile or non-integer load", width);
       readsDevice = true;
       Json address = expression(op->getOperand(0));
@@ -310,13 +406,19 @@ private:
                                      {"address", address},
                                      {"element_bits", width},
                                      {"requires_readonly_snapshot", true}});
-      return node("load", width, Array{std::move(address)});
+      Json read = node("load", width, Array{std::move(address)});
+      if (maskedLane)
+        return node("select", width, Array{expression(op->getOperand(1)), std::move(read),
+                                           expression(op->getOperand(2))});
+      return read;
     }
     if (name == "tt.addptr") {
       Array args;
       for (Value operand : op->getOperands())
         args.push_back(expression(operand));
-      auto ptr = dyn_cast<triton::PointerType>(op->getResult(0).getType());
+      Type type = op->getResult(0).getType();
+      if (lane && isa<RankedTensorType>(type)) type = cast<RankedTensorType>(type).getElementType();
+      auto ptr = dyn_cast<triton::PointerType>(type);
       if (!ptr || args.size() != 2)
         return unknown("unsupported pointer arithmetic", width);
       return Object{{"op", "addptr"},
@@ -415,7 +517,17 @@ LoopTripCountInfo mlir::ascend::analyzeLoopTripCount(
     lower = extractor.expression(loop->getOperand(0));
     upper = extractor.expression(loop->getOperand(1));
     step = extractor.expression(loop->getOperand(2));
-    if (lowerConstant && upperConstant && stepConstant)
+    // Only launch-derived scalar expressions are new exact workload facts.
+    // A dynamic guard is still conditional and cannot establish a zero trip.
+    if (extractor.usesLaunchBounds) {
+      auto lo = foldScalar(lower), hi = foldScalar(upper);
+      auto stride = foldScalar(step), enabled = foldScalar(guard);
+      if (enabled && !*enabled)
+        info.constantTripCount = 0;
+      else if (enabled && lo && hi && stride)
+        info.constantTripCount = tripCountFromBounds(*lo, *hi, *stride);
+    }
+    if (!info.constantTripCount && lowerConstant && upperConstant && stepConstant)
       info.constantTripCount =
           tripCountFromBounds(*lowerConstant, *upperConstant, *stepConstant);
     if (!info.constantTripCount) {
@@ -479,6 +591,15 @@ LoopTripCountInfo mlir::ascend::analyzeLoopTripCount(
       enclosing.push_back(Object{{"operation", parentName.str()},
                                  {"source_location", location(parent)}});
   }
+  Array readonlyArgs;
+  if (auto fn = loop->getParentOfType<FunctionOpInterface>()) {
+    for (unsigned index : extractor.arguments) {
+      auto v = fn.getFunctionBody().front().getArgument(index);
+      llvm::DenseSet<Value> seen;
+      if (isa<triton::PointerType>(v.getType()) && readOnlyPointer(v, seen))
+        readonlyArgs.push_back(index);
+    }
+  }
   Array arguments;
   SmallVector<unsigned> ordered(extractor.arguments.begin(),
                                 extractor.arguments.end());
@@ -501,6 +622,7 @@ LoopTripCountInfo mlir::ascend::analyzeLoopTripCount(
       {"requires_device_values", extractor.readsDevice},
       {"requires_readonly_snapshot", extractor.readsDevice},
       {"argument_dependencies", std::move(arguments)},
+      {"readonly_arguments", std::move(readonlyArgs)},
       {"memory_reads", std::move(extractor.memoryReads)},
       {"enclosing_loops", std::move(enclosing)},
       {"count_scope", "per_loop_invocation_per_program"},
@@ -546,4 +668,346 @@ mlir::ascend::analyzeLoopTripCountInfos(ModuleOp module,
     });
   });
   return result;
+}
+
+namespace {
+using llvm::APInt;
+using Snapshot = llvm::DenseMap<unsigned, SmallVector<int64_t>>;
+using Program = std::array<int64_t, 3>;
+
+class ReadonlyWorkloadEvaluator {
+public:
+  ReadonlyWorkloadEvaluator(const Snapshot &snapshot, const Program &pid,
+                            unsigned &remaining)
+      : snapshot(snapshot), pid(pid), remaining(remaining) {}
+
+  std::optional<APInt> integer(const Json &node, unsigned depth = 0) {
+    if (remaining == 0 || depth >= 64)
+      return std::nullopt;
+    --remaining;
+    const auto *expression = node.getAsObject();
+    if (!expression)
+      return std::nullopt;
+    auto op = expression->getString("op");
+    auto width = expression->getInteger("bits");
+    if (!op || !width || *width < 1 || *width > 64)
+      return std::nullopt;
+    unsigned bits = *width;
+    if (*op == "const")
+      if (auto value = expression->getInteger("value"))
+        return APInt(64, *value, true).sextOrTrunc(bits);
+    if (*op == "pid") {
+      auto axis = expression->getInteger("axis");
+      if (axis && *axis >= 0 && *axis < 3)
+        return APInt(bits, pid[*axis]);
+      return std::nullopt;
+    }
+    const auto *operands = expression->getArray("args");
+    if (!operands || operands->empty())
+      return std::nullopt;
+    if (*op == "load" && operands->size() == 1) {
+      auto address = pointer((*operands)[0], depth + 1);
+      if (!address || address->width != bits || address->offset < 0)
+        return std::nullopt;
+      auto values = snapshot.find(address->argument);
+      if (values == snapshot.end() ||
+          static_cast<uint64_t>(address->offset) >= values->second.size())
+        return std::nullopt;
+      const auto value = values->second[address->offset];
+      APInt full(64, value, true);
+      if (!full.isSignedIntN(bits))
+        return std::nullopt;
+      return full.sextOrTrunc(bits);
+    }
+    auto a = integer((*operands)[0], depth + 1);
+    if (!a)
+      return std::nullopt;
+    if (*op == "select" && operands->size() == 3) {
+      auto selected = integer((*operands)[a->isZero() ? 2 : 1], depth + 1);
+      return selected && selected->getBitWidth() == bits ? selected
+                                                        : std::nullopt;
+    }
+    if (operands->size() == 1) {
+      if (*op == "arith.extsi" || *op == "arith.index_cast" ||
+          *op == "arith.trunci")
+        return a->sextOrTrunc(bits);
+      if (*op == "arith.extui" || *op == "arith.index_castui")
+        return a->zextOrTrunc(bits);
+      return std::nullopt;
+    }
+    if (operands->size() != 2)
+      return std::nullopt;
+    auto b = integer((*operands)[1], depth + 1);
+    if (!b || a->getBitWidth() != b->getBitWidth())
+      return std::nullopt;
+    if (*op == "cmpi") {
+      auto predicate = expression->getString("predicate");
+      if (!predicate || bits != 1)
+        return std::nullopt;
+      auto result = llvm::StringSwitch<std::optional<bool>>(*predicate)
+          .Case("eq", *a == *b).Case("ne", *a != *b)
+          .Case("slt", a->slt(*b)).Case("sle", a->sle(*b))
+          .Case("sgt", a->sgt(*b)).Case("sge", a->sge(*b))
+          .Case("ult", a->ult(*b)).Case("ule", a->ule(*b))
+          .Case("ugt", a->ugt(*b)).Case("uge", a->uge(*b))
+          .Default(std::nullopt);
+      return result ? std::optional(APInt(1, *result)) : std::nullopt;
+    }
+    if (a->getBitWidth() != bits)
+      return std::nullopt;
+    if (*op == "arith.divsi" || *op == "arith.remsi" ||
+        *op == "arith.ceildivsi") {
+      if (b->isZero() || (a->isMinSignedValue() && b->isAllOnes()))
+        return std::nullopt;
+      if (*op == "arith.remsi")
+        return a->srem(*b);
+      APInt quotient = a->sdiv(*b);
+      if (*op == "arith.ceildivsi" && a->isNegative() == b->isNegative() &&
+          !a->srem(*b).isZero())
+        ++quotient;
+      return quotient;
+    }
+    if (*op == "arith.divui" || *op == "arith.remui" ||
+        *op == "arith.ceildivui") {
+      if (b->isZero())
+        return std::nullopt;
+      if (*op == "arith.remui")
+        return a->urem(*b);
+      APInt quotient = a->udiv(*b);
+      if (*op == "arith.ceildivui" && !a->urem(*b).isZero())
+        ++quotient;
+      return quotient;
+    }
+    return llvm::StringSwitch<std::optional<APInt>>(*op)
+        .Case("arith.addi", *a + *b).Case("arith.subi", *a - *b)
+        .Case("arith.muli", *a * *b).Case("arith.andi", *a & *b)
+        .Case("arith.ori", *a | *b).Case("arith.xori", *a ^ *b)
+        .Case("arith.minsi", a->slt(*b) ? *a : *b)
+        .Case("arith.maxsi", a->sgt(*b) ? *a : *b)
+        .Case("arith.minui", a->ult(*b) ? *a : *b)
+        .Case("arith.maxui", a->ugt(*b) ? *a : *b)
+        .Default(std::nullopt);
+  }
+
+private:
+  struct Address {
+    unsigned argument;
+    int64_t offset;
+    unsigned width;
+  };
+  const Snapshot &snapshot;
+  const Program &pid;
+  unsigned &remaining;
+
+  std::optional<Address> pointer(const Json &node, unsigned depth) {
+    if (remaining == 0 || depth >= 64)
+      return std::nullopt;
+    --remaining;
+    const auto *expression = node.getAsObject();
+    if (!expression)
+      return std::nullopt;
+    auto op = expression->getString("op");
+    auto width = expression->getInteger("element_bits");
+    if (!op || !width || *width < 1 || *width > 64)
+      return std::nullopt;
+    if (*op == "arg" && expression->getString("arg_type") == "pointer") {
+      auto index = expression->getInteger("index");
+      if (index && *index >= 0 && *index <= 65535)
+        return Address{static_cast<unsigned>(*index), 0,
+                       static_cast<unsigned>(*width)};
+    }
+    const auto *operands = expression->getArray("args");
+    if (*op != "addptr" || !operands || operands->size() != 2)
+      return std::nullopt;
+    auto base = pointer((*operands)[0], depth + 1);
+    auto offset = integer((*operands)[1], depth + 1);
+    if (!base || !offset || base->width != *width ||
+        llvm::AddOverflow(base->offset, offset->getSExtValue(), base->offset))
+      return std::nullopt;
+    return base;
+  }
+};
+
+static bool hasRuntimeOperand(const Json &expr) {
+  auto *node = expr.getAsObject();
+  if (!node) return true;
+  auto op = node->getString("op");
+  if (!op || *op == "load" || *op == "pid" || *op == "arg" || *op == "unknown")
+    return true;
+  if (const auto *args = node->getArray("args"))
+    return llvm::any_of(*args, hasRuntimeOperand);
+  return false;
+}
+static std::optional<int64_t> foldScalar(const Json &expr) {
+  if (hasRuntimeOperand(expr)) return std::nullopt;
+  unsigned budget = 4096;
+  const Snapshot snapshot;
+  const Program pid{};
+  ReadonlyWorkloadEvaluator evaluator(snapshot, pid, budget);
+  auto value = evaluator.integer(expr);
+  return value ? std::optional<int64_t>(value->getSExtValue()) : std::nullopt;
+}
+
+static bool parseReadonlyWorkload(const Object &workload, int64_t programs,
+                                  Program &grid, Snapshot &snapshot) {
+  const Array *dimensions = workload.getArray("grid");
+  const Array *arguments = workload.getArray("arguments");
+  if (!dimensions || dimensions->size() != 3 || !arguments ||
+      arguments->empty() || programs < 1 || programs > 4096)
+    return false;
+  int64_t gridProduct = 1;
+  for (size_t i = 0; i < grid.size(); ++i) {
+    auto dim = (*dimensions)[i].getAsInteger();
+    if (!dim || *dim < 1 || *dim > 4096)
+      return false;
+    grid[i] = *dim;
+    gridProduct *= *dim;
+  }
+  if (gridProduct != programs)
+    return false;
+  size_t elements = 0;
+  for (const Json &argument : *arguments) {
+    auto *object = argument.getAsObject();
+    if (!object)
+      return false;
+    auto index = object->getInteger("argument_index");
+    auto *values = object->getArray("values");
+    if (!index || *index < 0 || *index > 65535 || !values || values->empty() ||
+        elements + values->size() > 4096 || snapshot.count(*index))
+      return false;
+    auto &data = snapshot[static_cast<unsigned>(*index)];
+    for (const Json &value : *values) {
+      auto integer = value.getAsInteger();
+      if (!integer)
+        return false;
+      data.push_back(*integer);
+    }
+    elements += data.size();
+  }
+  return true;
+}
+
+static std::optional<APInt>
+evaluateField(ReadonlyWorkloadEvaluator &evaluator, const Object &description,
+              llvm::StringRef field) {
+  auto *value = description.get(field);
+  return value ? evaluator.integer(*value) : std::nullopt;
+}
+
+static Array histogramJSON(const std::map<int64_t, int64_t> &histogram) {
+  Array values;
+  for (const auto &[value, count] : histogram)
+    values.push_back(Object{{"value", value}, {"count", count}});
+  return values;
+}
+
+static Object evaluateReadonlyLoop(const LoopTripCountInfo &loop,
+                                  const Program &grid,
+                                  const Snapshot &snapshot,
+                                  unsigned &remaining) {
+  const Object &description = loop.description;
+  if (!description.getBoolean("requires_readonly_snapshot").value_or(false))
+    return Object{{"status", "no_readonly_load"}};
+  const Array *parents = description.getArray("enclosing_loops");
+  if (!loop.supported || !parents || !parents->empty())
+    return Object{{"status", "unsupported_algorithm_expression_or_nesting"}};
+  std::map<int64_t, int64_t> trips, spans;
+  Array perProgram;
+  for (int64_t z = 0; z < grid[2]; ++z)
+    for (int64_t y = 0; y < grid[1]; ++y)
+      for (int64_t x = 0; x < grid[0]; ++x) {
+        Program pid{x, y, z};
+        ReadonlyWorkloadEvaluator evaluator(snapshot, pid, remaining);
+        auto guard = evaluateField(evaluator, description, "entry_guard");
+        if (!guard)
+          return Object{{"status", "unresolved_entry_guard"}};
+        if (guard->isZero()) {
+          perProgram.push_back(0);
+          ++trips[0];
+          continue;
+        }
+        auto lower = evaluateField(evaluator, description, "lower");
+        auto upper = evaluateField(evaluator, description, "upper");
+        auto step = evaluateField(evaluator, description, "step");
+        if (!lower || !upper || !step)
+          return Object{{"status", "unresolved_loop_bounds"}};
+        const int64_t lo = lower->getSExtValue(), hi = upper->getSExtValue();
+        const int64_t stride = step->getSExtValue();
+        auto count = tripCountFromBounds(lo, hi, stride);
+        if (!count || *count > (1 << 20))
+          return Object{{"status", "unsupported_trip_count"}};
+        perProgram.push_back(*count);
+        ++trips[*count];
+        if (*count > 0) {
+          const __int128 span = static_cast<__int128>(hi) - lo;
+          const int64_t tail = span - static_cast<__int128>(*count - 1) * stride;
+          if (*count > 1)
+            spans[stride] += *count - 1;
+          ++spans[tail];
+        }
+      }
+  int64_t sum = 0, total = 0, p90 = 0;
+  for (auto [v, n] : trips) { sum += v*n; total += n; }
+  int64_t cumulative = 0;
+  for (auto [v, n] : trips) {
+    cumulative += n;
+    if (cumulative * 10 >= total * 9) { p90 = v; break; }
+  }
+  Object facts{{"min", trips.begin()->first}, {"max", trips.rbegin()->first},
+               {"mean", double(sum)/total}, {"sum", sum}, {"p90", p90},
+               {"active_programs", total - (trips.count(0) ? trips.at(0) : 0)},
+               {"status", "nonuniform_trip_count"},
+               {"program_order", "x_fastest_then_y_then_z"},
+               {"trip_counts", std::move(perProgram)},
+               {"trip_histogram", histogramJSON(trips)},
+               {"iteration_span_histogram", histogramJSON(spans)}};
+  if (trips.size() == 1) {
+    facts["status"] = "uniform_trip_count";
+    facts["applied_uniform_trip_count"] = trips.begin()->first;
+  }
+  return facts;
+}
+} // namespace
+
+void mlir::ascend::bindReadonlyHostLoopWorkload(
+    std::vector<LoopTripCountInfo> &source,
+    const std::vector<LoopTripCountInfo> &prepared,
+    const Object &workload, int64_t logicalPrograms) {
+  assert(source.size() == prepared.size() && "requires proven loop identity");
+  Program grid{};
+  Snapshot snapshot;
+  const bool valid = parseReadonlyWorkload(workload, logicalPrograms, grid, snapshot);
+  unsigned remaining = 8 * 1024 * 1024;
+  for (auto [before, after] : llvm::zip_equal(source, prepared)) {
+    Snapshot proven;
+    if (auto indices = before.description.getArray("readonly_arguments"))
+      for (const auto &index : *indices) {
+        auto it = snapshot.find(*index.getAsInteger());
+        if (it != snapshot.end()) proven.insert(*it);
+      }
+    Object facts = valid
+                       ? evaluateReadonlyLoop(before, grid, proven, remaining)
+                       : Object{{"status", "invalid_readonly_workload"}};
+    if (auto count = facts.getInteger("applied_uniform_trip_count"))
+      after.operation->setAttr(
+          kReadonlyHostTripCount,
+          IntegerAttr::get(IntegerType::get(after.operation->getContext(), 64),
+                           *count));
+    if (auto counts = facts.getArray("trip_counts")) {
+      if (facts.getString("status") == "nonuniform_trip_count") {
+        SmallVector<int64_t> trips;
+        for (const auto &v : *counts) trips.push_back(*v.getAsInteger());
+        after.operation->setAttr("ascend.costmodel.program_trips",
+            DenseI64ArrayAttr::get(after.operation->getContext(), trips));
+        after.operation->setAttr(kReadonlyHostTripCount, IntegerAttr::get(
+            IntegerType::get(after.operation->getContext(), 64), *facts.getInteger("max")));
+        before.description["workload_trip_count"] = nullptr;
+        before.description["workload_count_kind"] = "host_nonuniform_makespan";
+      } else {
+        before.description["workload_trip_count"] = *facts.getInteger("applied_uniform_trip_count");
+        before.description["workload_count_kind"] = "host_uniform";
+      }
+    }
+    before.description["readonly_host_workload"] = std::move(facts);
+  }
 }

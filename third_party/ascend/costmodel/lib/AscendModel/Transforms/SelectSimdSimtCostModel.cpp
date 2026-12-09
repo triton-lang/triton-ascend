@@ -198,6 +198,18 @@ struct SelectSimdSimtCostModelPass
       analysisModule = *parsedAnalysisModule;
     }
 
+    auto capability = llvm::json::parse(routeTransformCapabilityJSON.getValue());
+    if (!capability) {
+      // Preserve the existing fallback when no valid capability was supplied.
+      llvm::consumeError(capability.takeError());
+    }
+    const auto *capabilityObject = capability ? capability->getAsObject() : nullptr;
+    if (capabilityObject && capabilityObject->get("readonly_integer_workload") &&
+        !parsedAnalysisModule) {
+      parsedAnalysisModule = cast<ModuleOp>(module->clone());
+      analysisModule = *parsedAnalysisModule;
+    }
+
     // Resolve launch facts in a private route-neutral view as well as in the
     // transformed analysis view. Do not specialize the production TTIR.
     OwningOpRef<ModuleOp> loopWorkloadModule;
@@ -229,9 +241,16 @@ struct SelectSimdSimtCostModelPass
         std::max<int64_t>(1, maximumScopeSuperblockFactor.getValue());
     options.logicalProgramCountHint =
         std::max<int64_t>(0, logicalProgramCountHint.getValue());
-    if (auto capability =
-            llvm::json::parse(routeTransformCapabilityJSON.getValue()))
-      if (auto *object = capability->getAsObject()) {
+    if (const auto *object = capabilityObject) {
+        if (const auto *facts = object->getObject("readonly_integer_workload"))
+          options.loopWorkloadModule->setAttr(
+              "ascend.costmodel.readonly_integer_workload",
+              StringAttr::get(module.getContext(), llvm::formatv("{0}", llvm::json::Value(llvm::json::Object(*facts))).str()));
+        else if (object->get("readonly_integer_workload")) {
+          module.emitError("readonly_integer_workload must be an object");
+          signalPassFailure();
+          return;
+        }
         if (auto requested =
                 object->getBoolean("dynamic_cv_pipeline_requested"))
           options.dynamicCVPipelineRequested = *requested;

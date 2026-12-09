@@ -2551,6 +2551,9 @@ static int64_t getLoopTripCount(Operation *operation,
   const llvm::StringRef name = operation->getName().getStringRef();
   if (name != "scf.for" && name != "scf.while")
     return 1;
+  if (auto count = operation->getAttrOfType<IntegerAttr>(kReadonlyHostTripCount))
+    if (count.getInt() >= 0)
+      return count.getInt();
   const LoopTripCountInfo solution =
       analyzeLoopTripCount(operation, logicalProgramCountHint);
   if (estimates && solution.workloadUsesUpperBound)

@@ -109,7 +109,7 @@ with tla.scope.vector():
 
 `tla.store_ub_to_gm(src, dst)`
 
-Writes `src` (UB) to `dst` (GM), updates the destination in place, and returns `None`. Call within `tla.scope.vector()`, outside a SIMD or SIMT VF.
+Writes `src` (UB) to `dst` (GM), updates the destination in place, and returns `None`. Call within `tla.scope.vector()`, outside a vector function.
 
 **IR**. `hivm.hir.store`.
 
@@ -120,7 +120,7 @@ Writes `src` (UB) to `dst` (GM), updates the destination in place, and returns `
 
 Use the start address and layout of `src` when applying the {ref}`UB capacity and row pitch rules <tla-load-gm-to-ub>`.
 
-The atomic write mode is set separately. When using atomic writes, wait for the affected writes to complete, then explicitly reset the mode to `NONE`.
+Use the separate `tla.set_atomic` API for atomic writes. Once the affected writes have completed, explicitly reset the mode to `NONE`.
 
 For example, `tla.store_ub_to_gm(valid_ub, tla.view(output_ptr, (2, 30)))` writes the valid elements from the previous example to a contiguous GM output.
 

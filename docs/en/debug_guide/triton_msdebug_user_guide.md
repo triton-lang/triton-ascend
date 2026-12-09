@@ -1,5 +1,7 @@
 # Triton msDebug User Guide
 
+## Introduction
+
 msDebug debugs device programs running on Ascend NPUs. It supports source breakpoints, stepping, variable and memory inspection, register reads, core switching, execution-state queries, and analysis of core dumps from failed operators.
 
 Use msDebug to investigate:
@@ -101,7 +103,7 @@ Support may differ for SIMD, SIMT, AIC, AIV, core dumps, and local-variable insp
 
 Prefix register names with `$` when reading specific registers:
 
-```text
+```output
 (msdebug) register read $PC $GPR0
 ```
 
@@ -117,7 +119,7 @@ Common `memory read` options:
 
 Format names may differ between versions. Check the installed version before use:
 
-```text
+```output
 (msdebug) help memory read
 (msdebug) help x
 ```
@@ -195,7 +197,7 @@ msdebug python triton_msdebug_demo.py
 
 Typical output:
 
-```text
+```output
 =================================================================
                    >>>>>   MindStudio   <<<<<
     THE END-TO-END TOOLCHAIN TO UNLEASH HUAWEI ASCEND COMPUTE
@@ -236,11 +238,11 @@ Quitting LLDB will kill one or more processes. Do you really want to proceed: [Y
 
 ## Setting Breakpoints
 
-### Overview
+### Setting Breakpoints Overview
 
 msDebug can set breakpoints on specific lines of Triton Python kernel source code. The mapping between device PCs and Python line numbers comes from the DWARF line table in `kernel.o`.
 
-### Notes
+### Setting Breakpoints Notes
 
 - Use absolute paths for `.py` files to avoid mismatches caused by duplicate filenames or path rewriting.
 - Set breakpoints on statements that generate device instructions, such as `tl.load`, computations, and `tl.store`.
@@ -249,7 +251,7 @@ msDebug can set breakpoints on specific lines of Triton Python kernel source cod
 - A single Triton statement can expand into multiple address calculations, casts, memref operations, and load/store instructions. A breakpoint may resolve to multiple locations.
 - `debug_line_rewriter.py`, location normalization passes, and debug NOPs affect where execution can stop. msDebug does not regenerate missing line tables.
 
-### Examples
+### Setting Breakpoints Examples
 
 #### Setting a Line Breakpoint
 
@@ -264,7 +266,7 @@ WARNING:  Unable to resolve breakpoint to any actual locations.
 
 After the JIT kernel is loaded, expect output similar to:
 
-```text
+```output
 [Launch of Kernel add_kernel ...]
 1 location added to breakpoint 1
 Process ... stopped
@@ -287,11 +289,11 @@ A pending breakpoint means that the device module containing the source line has
 
 ## Inspecting Memory and Variables
 
-### Where Triton Variables Are Stored
+### Inspecting Memory and Variables Overview
 
 A Triton source variable may reside in registers, UB, or GM, or exist only as a compiler SSA value with no fixed memory address. At a breakpoint, msDebug can print variables available at the current PC and read memory for the core in focus.
 
-### Variable Availability and Memory Read Limits
+### Inspecting Memory and Variables Notes
 
 - For `p x` to succeed, `kernel.o` must contain both the variable DIE and a location valid at the current PC.
 - Hitting a source breakpoint confirms that `.debug_line` works, but does not guarantee that variable locations exist.
@@ -303,7 +305,7 @@ A Triton source variable may reside in registers, UB, or GM, or exist only as a 
 - The `-f` format must match the actual element type. The default display is hexadecimal.
 - Without `-c`, the default is `4` rows. Without `-s`, the default is `128` bytes per row.
 
-### Printing Variables and Reading Memory
+### Inspecting Memory and Variables Examples
 
 #### Printing Specific Variables
 
@@ -360,7 +362,7 @@ To skip elements from the starting address, use:
 
 When a read exceeds the default limit, msDebug may report:
 
-```text
+```output
 Normally, 'memory read' will not read over 1024 bytes of data.
 ```
 
@@ -416,11 +418,11 @@ For official memory commands and options, see [Memory and Variable Inspection](h
 
 ## Single-Stepping
 
-### Stepping Commands
+### Single-Stepping Overview
 
 After hitting a source breakpoint, use `n`, `s`, and `finish` to control execution on the core in focus.
 
-### Source Lines and Core Synchronization
+### Single-Stepping Notes
 
 - Triton Python functions undergo inlining and multiple lowering stages. `s` may not enter a Python-level function.
 - One Python statement may map to several device instructions, so execution may stop on the same source line more than once.
@@ -430,7 +432,7 @@ After hitting a source breakpoint, use `n`, `s`, and `finish` to control executi
 - Stepping applies to the core marked with `*`; other cores may remain at the original breakpoint.
 - If the kernel uses synchronization instructions, advancing only one core can cause it to wait. Inspect the PCs of all cores.
 
-### Stepping Through a Triton Kernel
+### Single-Stepping Examples
 
 #### Step Over
 
@@ -483,18 +485,18 @@ A changing PC usually means that the debugger is executing different device inst
 
 ## Interrupting Execution
 
-### When to Interrupt a Kernel
+### Interrupting Execution Overview
 
 If a Triton kernel does not return for a long time, press `Ctrl+C` to interrupt the program launched in msDebug and inspect where it stopped.
 
-### Debugging Limits After an Interrupt
+### Interrupting Execution Notes
 
 - You can only interrupt a program launched by the current msDebug session.
 - A hang may be caused by an infinite loop, inter-core synchronization, an event wait, or incorrect control flow.
 - Under the documented constraints, after `Ctrl+C`, support is mainly limited to displaying debug information and switching cores. Stepping, register reads, variable/memory inspection, and `continue` may be unavailable.
 - Use `Ctrl+C` primarily to locate where cores are stuck, rather than as a substitute for normal breakpoint debugging.
 
-### Example
+### Interrupting Execution Example
 
 ```text
 (msdebug) r
@@ -518,11 +520,11 @@ Exit after collecting the information:
 
 ## Switching Cores
 
-### How Core Selection Affects Debugging
+### Switching Cores Overview
 
 Switch the debugging focus to a specific AIV or AIC core. Source positions, registers, and local-memory operations such as UB reads then refer to the newly selected core.
 
-### Listing and Selecting AIV and AIC Cores
+### Switching Cores Examples
 
 List the current cores:
 
@@ -573,11 +575,11 @@ For official guidance, see [Core Switching](https://www.hiascend.com/document/de
 
 ## Inspecting Program State
 
-### Registers on the Selected Core
+### Inspecting Program State Overview
 
 At a normal breakpoint or a stepping stop, read the registers of the core in focus to inspect the PC, general-purpose registers, and status registers.
 
-### Reading the Program Counter and Other Registers
+### Inspecting Program State Examples
 
 Read all available registers:
 
@@ -608,11 +610,11 @@ An invalid register name produces an error. Use `register read -a` to check whic
 
 ## Displaying Debug Information
 
-### Kernel Execution Context
+### Displaying Debug Information Overview
 
 Query the current kernel's device, stream, task, block, core, and stop reason.
 
-### Querying Devices, Cores, Tasks, Streams, and Blocks
+### Displaying Debug Information Examples
 
 #### Device Information
 
@@ -669,11 +671,11 @@ Use this to identify the target kernel's stream and core type.
 
 ## Switching SIMT Threads
 
-### Requirements for SIMT Thread Debugging
+### Switching SIMT Threads Overview
 
 If the target Triton kernel executes in a SIMT mode supported by msDebug on the current chip and backend, you can query and switch SIMT threads. This section does not apply to SIMD kernels or versions without SIMT debugging support.
 
-### Listing and Selecting SIMT Threads
+### Switching SIMT Threads Examples
 
 List threads:
 
@@ -699,11 +701,11 @@ If the command is unsupported or no thread information is available, first check
 
 ## Analyzing Exception Core Dumps
 
-### When to Use an Operator Core Dump
+### Analyzing Exception Core Dumps Overview
 
 An NPU hardware exception can generate an operator core dump for offline inspection of the affected core, PC, registers, and part of memory. This is useful when online breakpoints cannot reliably reproduce the issue or the program has already terminated with an error.
 
-### Core Dump Requirements and Limitations
+### Analyzing Exception Core Dumps Notes
 
 - Do not run online msDebug while exception dumping is enabled.
 - Use the `kernel.o` that exactly matches the failed execution whenever possible.
@@ -712,7 +714,7 @@ An NPU hardware exception can generate an operator core dump for offline inspect
 - The exception PC is generally more reliable than ordinary data. Start with the PC, stop reason, and disassembly.
 - The official documentation describes `bt` primarily for core dumps, with accuracy guaranteed only for certain hardware-exception stop reasons.
 
-### Collecting and Inspecting a Core Dump
+### Analyzing Exception Core Dumps Examples
 
 #### Generating an Operator Core File
 

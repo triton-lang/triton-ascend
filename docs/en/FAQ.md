@@ -28,9 +28,74 @@ pip uninstall triton-ascend
 pip install triton-ascend --extra-index-url=https://mirrors.huaweicloud.com/ascend/repos/pypi
 ```
 
+<a id="faq-identify-chip"></a>
+<a id="identify-chip-model"></a>
+
+**Q: How can I confirm the chip model to avoid selecting the wrong image?**
+
+A: The chip segment in an image tag (`910b`/`a3`/`950`) must match the actual chip; selecting the wrong image prevents the image from working properly on the machine.
+
+`npu-smi info` output can be imprecise (on A3 environments it may show only `Ascend910`). First run `npu-smi info -m` to get the NPU ID and Chip ID. Atlas A2/A3 use the `-c` parameter to specify the Chip ID; Ascend 950PR&950DT has no `-c` parameter:
+
+```bash
+npu-smi info -m
+# Atlas A2/A3: use the NPU ID and Chip ID; -i 0 -c 0 is used as an example
+npu-smi info -t board -i 0 -c 0
+# Ascend 950PR&950DT: no -c parameter; specify the NPU ID only
+npu-smi info -t board -i 0
+cat /etc/os-release
+```
+
+- Output contains a `Chip Type` field and no `NPU Name` field → Atlas A2 (Ascend910B). The SoC name is `Chip Type` + `Chip Name` (for example, `Ascend` + `910B4` = `Ascend910B4`); use the `910b` image tag.
+- Output contains an `NPU Name` field and no `Chip Type` field → Atlas A3 (Ascend910_93). The SoC name is `Chip Name` + `_` + `NPU Name` (for example, `Ascend910` + `_` + `9382` = `Ascend910_9382`); use the `a3` image tag.
+- Output or device name contains `950` / `910_95` → Ascend 950PR&950DT; use the `950` image tag.
+
+For example, an Atlas A2 board reports a `Chip Type` field with `Chip Name` set to `910B4`, which corresponds to the SoC name `Ascend910B4`:
+
+```text
+    NPU ID                         : 0
+    Chip ID                        : 0
+    Chip Type                      : Ascend
+    Chip Name                      : 910B4
+    Chip Version                   : V1
+```
+
+If torch_npu is installed, cross-check with the device name (the full SoC name is printed):
+
+```bash
+python3 -c "import torch, torch_npu; print(torch.npu.get_device_name(0))"
+```
+
+| Chip Family | Typical Identifier | Image Tag |
+| --- | --- | --- |
+| Atlas A2 | `Ascend910B1`/`910B2`/`910B3`/`910B4`, etc. | `910b` |
+| Atlas A3 | `Ascend910_9362`/`9363`/`9372`/`9381`/`9382`/`9391`/`9392`, etc. | `a3` |
+| Ascend 950PR&950DT | `Ascend950PR_*` / `Ascend910_95*` | `950` |
+
+> In the image tags, `910b`, `a3`, and `950` denote the chip, while `debian12`, `ubuntu24.04`, and `openeuler24.03` denote the OS; do not mix them. If the chip cannot be confirmed, determine it with the method above before pulling an image.
+
 **Q: Can Triton Ascend be used on non-Ascend hardware (such as CUDA AMD)?**
 
 A: No. Triton Ascend can be used only in the Ascend NPU hardware environment.
+
+<a id="faq-devlib-order"></a>
+
+**Q: `import torch_npu` fails with `libruntime_common.so: undefined symbol ... ATCReportErrMessage`. How can I fix it?**
+
+A: This usually means `devlib` precedes the full `lib64` directory in `LD_LIBRARY_PATH`, so fallback libraries such as a `liberror_manager.so` without the required symbols are loaded. `devlib` is only used when no driver is detected and should come after `lib64`; check the order after sourcing `set_env.sh`.
+
+```bash
+# Check the library directory order
+echo "$LD_LIBRARY_PATH" | tr ':' '\n' | nl | grep -E 'devlib|lib64'
+# Prepend the full library directory (replace the path with your actual installation location)
+export LD_LIBRARY_PATH="$ASCEND_HOME_PATH/lib64:$LD_LIBRARY_PATH"
+```
+
+Verify:
+
+```bash
+python3 -c "import torch_npu; print('ok')"
+```
 
 ## 2. Accuracy and Numerical Consistency Issues
 
@@ -44,6 +109,12 @@ For details about the debugging method, see [Debugging in Interpreter Mode](./de
 **Q: Why is the error message "MLIRCompilationError" displayed during kernel compilation? How can I locate the failed pass?**
 
 A: For details, see [Compilation Error Debugging](./debug_guide/debugging.md#debug-compilation-error).
+
+<a id="faq-aclnn-kernel-not-found"></a>
+
+**Q: How to troubleshoot the error "aclnnAdd_5_AddAiCore cannot be found" (or a similar aclnnXxx_*_*AiCore cannot be found) when running operators?**
+
+A: This error indicates that CANN cannot find the operator kernel configuration for the current chip. The most common cause is that the image or CANN does not match the actual chip (for example, using a `910b` image on an A3 machine). First confirm the chip according to [Confirm the Chip Model and Image Tag](#faq-identify-chip) and switch to the matching image tag. For host installations, reinstall the CANN kernel package matching the chip and verify that `opp/built-in/data/op/<SoC>/` contains the corresponding kernel configuration. If the chip is correct, check for leftover custom operator paths such as `ASCEND_CUSTOM_OPP_PATH` and retry in a clean shell.
 
 ## 4. Debugging and Logging
 

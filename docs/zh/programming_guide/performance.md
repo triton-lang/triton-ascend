@@ -741,6 +741,8 @@
 
   **调优缓存与编译缓存需要分别处理**：缩小autotune key只减少benchmark次数。如果将每步变化的真实长度标为`tl.constexpr`，即使命中调优缓存，JIT仍可能为每个长度编译新版本。上述示例将真实长度保留为运行时参数，并用`do_not_specialize`避免按该标量的值或对齐特征进一步特化；它不禁止`seq_bucket`作为autotune key。有限的`BLOCK_SIZE: tl.constexpr`仍会对应不同编译版本，可在上线前预热各桶或分派分支。`prune_configs_by`只能减少每次搜索的候选数，无法消除大量精确长度带来的新key。
 
+<a id="chapter-6"></a>
+
 ### 第6章CV流水线优化：让Cube和Vector并行工作
 
 > **核心理念**：NPU的Cube和Vector是物理分离的两个执行单元——不优化则串行执行，流水线气泡严重。CV流水线优化的核心是让Cube和Vector并行工作，消除气泡。
@@ -864,6 +866,8 @@
   - **案例**：SDPA fwd — accumulator-in-dot融合
   - **案例**：SDPA bwd — scale融合到matmul输入
   - **案例**：LightningIndexer — k\_scale post-dot融合
+
+<a id="chapter-7"></a>
 
 ### 第7章 存算并行与软件流水线：让数据搬运与计算重叠
 
@@ -1423,6 +1427,8 @@
   - **案例**：GELU — `COL_ALIGNED` constexpr消除mask
   - **案例**：VisionRoPE — `TOKEN_ALIGNED` constexpr消除mask
 
+<a id="chapter-10"></a>
+
 ### 第10章 内存访问与数据通路：优化数据搬运
 
 > **核心理念**：NPU的数据搬运由专用DMA引擎执行，与计算单元物理分离。内存访问优化的核心是：减少搬运次数、提升搬运效率、利用硬件数据通路特性。
@@ -1717,13 +1723,13 @@
 - 11.2自动融合类pattern：逐元素链合并、dot后处理与fixpipe随路、VF打包
   - **逐元素链合并**：`x * sigmoid(x)`等连续逐元素链被合并为单指令（silu），`mul + add`折叠为fma，连续cast折叠
   - **dot后处理随路**：`a*b + c`或带bias/精度转换的结果不再单独做一次Vector运算——编译器把bias累加、fp32→fp16、转置融进 **fixpipe** 从L0C搬出时的随路操作（按下游消费方式选择NZ2ND / NZ2DN / NZ2NZ模式），这是Cube结果喂给Vector前最常见的自动融合
-  - **VF打包**：连续向量运算链被outline成独立向量函数（`--vf-fusion-mode`，默认max-parallel），减少指令间同步；代价是链过长时UB溢出或吞掉dot的独立调度（回指第6章）
+  - **VF打包**：连续向量运算链被outline成独立向量函数（`--vf-fusion-mode`，默认max-parallel），减少指令间同步；代价是链过长时UB溢出或吞掉dot的独立调度（回指[第6章](#chapter-6)）
 - 11.3循环结构pattern：多缓冲标记
-  - **多缓冲标记**：循环内`load/store`对命中多缓冲模式，在分配点打`annotation.mark {hivm.multi_buffer = N}`标记，后续经内存规划分配N份地址、按迭代计数取模选择槽位（回指第7章）。本地Buffer的N固定为2，GM Workspace的N由`--set-workspace-multibuffer`指定
+  - **多缓冲标记**：循环内`load/store`对命中多缓冲模式，在分配点打`annotation.mark {hivm.multi_buffer = N}`标记，后续经内存规划分配N份地址、按迭代计数取模选择槽位（回指[第7章](#chapter-7)）。本地Buffer的N固定为2，GM Workspace的N由`--set-workspace-multibuffer`指定
   - **硬约束**：候选Buffer从分配点到最外层祖先循环必须都是`scf.for`/`scf.while`，位于`scf.parallel`/`scf.forall`内的Buffer不会被标记
 - 11.4布局pattern：NZ↔ND转换与消除
   - **分形布局推断**：`ascend.dot`的`fractal_a/b/c`属性触发布局推断（如DOTA\_ND\_TO\_zN），编译器在GM的ND与Cube的NZ（`[N1, M1, 16, 16]`分形块）之间自动插入`convert_layout`
-  - **fixpipe收尾转换**：Cube结果在L0C为NZ，需fixpipe搬运到UB并转回ND，Vector才能逐元素处理（回指第10章）
+  - **fixpipe收尾转换**：Cube结果在L0C为NZ，需fixpipe搬运到UB并转回ND，Vector才能逐元素处理（回指[第10章](#chapter-10)）
   - **转换消除**：连续的`convert_layout`被合并/消除；布局一致的数据流可省掉整段转换
 - 11.5访存地址与布局优化pattern：把离散、低效的内存访问改写为整块连续访问
   - **共同目标**：针对**地址表达式本身**（取模、跨步、维度顺序）做改写，不动数据布局（与11.4的convert\_layout类pattern互补），让后端把离散访问识别为整块连续内存、一次DMA搬完，同时消除标量地址计算。下文每个pattern均给出触发模式、改写、收益与约束
@@ -2220,7 +2226,7 @@
     | `--set-workspace-multibuffer` | GM Workspace多缓冲数量（950默认2，A3/A2默认4）      | 随硬件          |
 
 - 11.8干预手段
-  - **hint断点**：`compile_hint("break_vf")`在VF融合链上放置不可跨越的断点，拆开过长的融合域（回指第6章）
+  - **hint断点**：`compile_hint("break_vf")`在VF融合链上放置不可跨越的断点，拆开过长的融合域（回指[第6章](#chapter-6)）
   - **关闭开关**：`--enable-auto-multi-buffer=false`、`--limit-auto-multi-buffer-*`系列，用于性能对比或问题定位
   - **溢出回退**：多缓冲溢出时编译器先退让溢出层次再关总开关，回退成功但对应收益丢失，此时更合适的是减小tiling分块
   - **调优建议**：先保持默认验证命中，再逐项关闭对比，避免一步到位导致误判

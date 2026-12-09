@@ -1,5 +1,9 @@
 # Warmup User Guide
 
+Call `warmup()` at service startup or in CI to compile a kernel ahead of time. This page shows how to call `warmup()` for plain JIT kernels and autotune kernels, and when real tensors are required.
+
+## Overview
+
 `kernel.warmup(*args, grid=...)` compiles a kernel without executing it. The compiled artifact is written to the Triton cache, so a later real launch can load it directly. This makes warmup a good fit for paying the compilation cost at service startup or in CI.
 
 Recommended for the following scenarios:

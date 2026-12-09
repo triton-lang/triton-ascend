@@ -21,7 +21,7 @@ def unaligned_prefix(X, Y, COUNT: tl.constexpr, MODE: tl.constexpr):
             else:
                 value = tla.simd.vlds(src, (1, ), unaligned=True)
             if MODE == "mask":
-                mask = tla.simd.pge(1, 128)
+                mask = tla.simd.pset(16, tla.simd.PAT.VL1)
                 tla.simd.vsts(dst, (3, ), value, dist="NORM_B16", mask=mask, unaligned_count=COUNT)
             else:
                 tla.simd.vsts(dst, (3, ), value, dist="NORM_B16", unaligned_count=COUNT)

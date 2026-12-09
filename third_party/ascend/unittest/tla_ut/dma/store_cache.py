@@ -13,7 +13,7 @@ from utils.tla_test_utils import compile_offline, lower_offline
 def store_cache(X, Y, CACHE: tl.constexpr, ATOMIC: tl.constexpr):
     with tla.scope.vector():
         tile = tla.alloc((4, 128), tl.float16)
-        tla.copy(tla.view(X, (4, 128)), tile)
+        tla.load_gm_to_ub(tla.view(X, (4, 128)), tile)
         params: tl.constexpr = tla.StoreUB2GMParams(atomic_kind=ATOMIC, l2_cache_ctrl=CACHE)
         tla.store_ub_to_gm(tile, tla.view(Y, (4, 128)), params)
 

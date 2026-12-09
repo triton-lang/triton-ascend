@@ -123,7 +123,7 @@ bool triton::isMte3ToFixForwardChain(mlir::Value transferredValue,
   // addf: one or two mulf users, all in the consumer block.
   auto mulfUsers =
       chainUsers<arith::MulFOp>(addfOp->getResult(0), consumerBlockId);
-  if (mulfUsers.empty() || mulfUsers.size() > 2) {
+  if (mulfUsers.empty()) {
     return false;
   }
   for (mlir::Operation *mulfOp : mulfUsers) {

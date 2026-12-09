@@ -12,7 +12,7 @@
 |-------------------|----------------------------------------------------------------------------------------------|
 | `triage review`   | 新提交或尚未评估的 Issue，等待维护者做初步评估                                               |
 | `triaged`         | 已完成评估；类型、优先级与模块已确定                                                         |
-| `wait-feedback`   | 依赖外部条件或等待对方回复；Issue 上出现新评论会自动去掉该标签                               |
+| `wait-feedback`   | 依赖外部条件或等待对方回复。任意登录用户在 Issue 评论开头写 `/wait-feedback` 即可打上；之后不以该命令开头的新评论会自动去掉 |
 | `tracking`        | 跨多版本或需持续推进的长期 Issue（例如分阶段废弃、与上游对齐）                               |
 | `resolved`        | 已给出结论（合入 PR 或非代码方式解答），可短暂保持 open 以便确认后再关闭                     |
 | `stale`           | 对长时间无活动的 `resolved` / `wait-feedback` Issue 自动打上，作为自动关闭前的最终提醒       |
@@ -51,7 +51,7 @@
 
 ## 2. 工作流
 
-![issue_label_workflow](./images/issue_label_workflow.png)
+![issue_label_workflow](../figures/issue_label_workflow.png)
 
 ### 阶段 1 — 首次响应
 
@@ -78,6 +78,6 @@
 - 保持 Issue 进行中，直到通过合入 PR 或其他已确认路径解决。
 - 对跨多版本或需分步推进的工作（如 API 废弃、与上游对齐），打上 `tracking`，便于标记进度而不过早关闭。仅带 `tracking`、未带 `resolved` / `wait-feedback` 的 Issue **不会**被自动标 stale。
 - 结论就绪后打上 `resolved`（可短暂保持 open 等待确认），最好附上合入 PR 引用或简短说明；确认后手动关闭，或交由自动化关闭。
-- 卡在报告者或外部依赖时打上 `wait-feedback`。Issue 上出现新评论会自动去掉 `wait-feedback`。
-- **Issue 自动 `stale`：** 仅对带有 `resolved` 或 `wait-feedback`、且 **7 天**无活动的 open Issue 打上 `stale`；再过 **14 天**仍无活动则关闭。其他 open Issue 不按本策略自动 stale。评论会去掉 `stale` 以及对应的 `resolved` / `wait-feedback`。
+- 卡在报告者或外部依赖时打上 `wait-feedback`。任意登录用户在 Issue 评论开头写 `/wait-feedback` 即可打上，维护者也可以手工打标。这条命令评论会保留标签；之后不以 `/wait-feedback` 开头的新评论会自动去掉 `wait-feedback`。
+- **Issue 自动 `stale`：** 仅对带有 `resolved` 或 `wait-feedback`、且 **7 天**无活动的 open Issue 打上 `stale`；再过 **14 天**仍无活动则关闭。其他 open Issue 不按本策略自动 stale。不以 `/wait-feedback` 开头的评论会立刻去掉 `wait-feedback`。下次 stale 运行时，更新还会去掉 `stale` 以及对应的 `resolved` 或 `wait-feedback`。
 - **PR 自动 `stale`：** 保持不变——PR 在 **45 天**无活动后标 `stale`，再过 **14 天**关闭（`P0`、`WIP` 豁免）。

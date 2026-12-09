@@ -2,7 +2,7 @@ name: "Stale issue & PR cleanup"
 
 on:
   schedule:
-    - cron: "37 3 * * *" # Runs daily at UTC 3:37
+    - cron: "0 6,14,22 * * *" # Three times a day at 06:00, 14:00, and 22:00 UTC
   workflow_dispatch:       # Manual trigger supported
   issue_comment:
     types: [created]
@@ -13,7 +13,9 @@ permissions:
 
 jobs:
   remove-wait-feedback-on-comment:
-    if: ${{ github.event_name == 'issue_comment' && contains(github.event.issue.labels.*.name, 'wait-feedback') }}
+    # A comment that starts with /wait-feedback is the command that applies the label.
+    # Leave the label in place for that comment; any other comment clears it.
+    if: ${{ github.event_name == 'issue_comment' && contains(github.event.issue.labels.*.name, 'wait-feedback') && !startsWith(github.event.comment.body, '/wait-feedback') }}
     runs-on: ubuntu-latest
     permissions:
       issues: write

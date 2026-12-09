@@ -52,6 +52,7 @@
 #include "mlir/Support/LLVM.h"
 #include "llvm/IR/Instructions.h"
 #include <Python.h>
+#include <iterator>
 #include <utility>
 #include <vector>
 
@@ -199,6 +200,27 @@ void init_ascend_ir(py::module &&m) {
     if (auto namedLoc = dyn_cast<NameLoc>(loc))
       return namedLoc.getChildLoc();
     return loc;
+  });
+
+  m.def("get_assignment_result_filter", [](OpBuilder &builder) {
+    Block *block = builder.getInsertionBlock();
+    // JIT argument defaults are visited before the entry block exists.
+    if (!block)
+      return py::cpp_function([](Value) { return false; });
+
+    auto point = builder.getInsertionPoint();
+    Operation *before = point == block->begin() ? nullptr : &*std::prev(point);
+    Operation *after = point == block->end() ? nullptr : &*point;
+    return py::cpp_function([block, before, after](Value value) {
+      auto first = before ? std::next(before->getIterator()) : block->begin();
+      auto last = after ? after->getIterator() : block->end();
+      // A location belongs to an entire operation. Only name a result
+      // created in this expression whose location is not shared by siblings.
+      return llvm::any_of(
+          llvm::make_range(first, last), [value](Operation &op) {
+            return op.getNumResults() == 1 && op.getResult(0) == value;
+          });
+    });
   });
 
   auto affineExprClass =

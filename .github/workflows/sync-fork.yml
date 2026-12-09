@@ -1,7 +1,7 @@
 name: Sync Fork
 on:
   schedule:
-    - cron: '0 * * * *'   # UTC 每小时的第 0 分钟执行
+    - cron: '47 * * * *'   # UTC 每小时的第 0 分钟执行
   workflow_dispatch:
 
 permissions:

@@ -89,11 +89,16 @@ Value materializeIndexValue(const OpFoldResult &value, const Location &loc,
 enum class QuotientBoundary { Lower, Upper };
 
 // Convert a bound on the truncating quotient back to a numerator bound.
-// quotientBound is K on the quotient q; divisor is the positive constant d.
-// Lower returns the first numerator with q == K, so q < K <=> v < result.
-// Upper returns the last numerator with q == K, so q <= K <=> v <= result.
-// The two candidates for Lower are d*K and d*K-(d-1), selected by K >= 1;
-// the two candidates for Upper are d*K+(d-1) and d*K, selected by K >= 0.
+// quotientBound is K on q = trunc(v / d), where d is the positive constant
+// divisor. The numerator values that produce quotient K form these intervals:
+//   K > 0: [d*K, d*K + d - 1]
+//   K = 0: [-(d - 1), d - 1]
+//   K < 0: [d*K - (d - 1), d*K]
+// Lower returns the first numerator in the interval, so q < K is equivalent
+// to v < Lower(K), and q >= K is equivalent to v >= Lower(K).
+// Upper returns the last numerator in the interval, so q <= K is equivalent
+// to v <= Upper(K). For Lower, select d*K when K >= 1 and d*K-(d-1)
+// otherwise. For Upper, select d*K+(d-1) when K >= 0 and d*K otherwise.
 // An empty OpFoldResult means the conversion failed.
 OpFoldResult quotientBoundToNumeratorBound(const OpFoldResult &quotientBound,
                                            int64_t divisor,
@@ -105,35 +110,59 @@ OpFoldResult quotientBoundToNumeratorBound(const OpFoldResult &quotientBound,
   if (!scaled)
     return OpFoldResult();
 
-  const bool lower = boundary == QuotientBoundary::Lower;
-  auto shifted =
-      lower ? subOpFoldResult(scaled, builder.getIndexAttr(divisor - 1), loc,
-                              builder)
-            : addOpFoldResult(scaled, builder.getIndexAttr(divisor - 1), loc,
-                              builder, builder.getIndexType());
-  if (!shifted)
-    return OpFoldResult();
+  if (boundary == QuotientBoundary::Lower) {
+    auto shifted =
+        subOpFoldResult(scaled, builder.getIndexAttr(divisor - 1), loc,
+                        builder);
+    if (!shifted)
+      return OpFoldResult();
 
-  OpFoldResult atOrAbove = lower ? scaled : shifted;
-  OpFoldResult below = lower ? shifted : scaled;
-  const int64_t quotientThreshold = lower ? 1 : 0;
-  if (auto constant = getConstantIntValue(quotientBound))
-    return *constant >= quotientThreshold ? atOrAbove : below;
+    if (auto constant = getConstantIntValue(quotientBound)) {
+      if (*constant >= 1)
+        return scaled;
+      return shifted;
+    }
 
-  // The comparison bound may only be known at runtime. Both candidates are
-  // exact for disjoint value ranges of `quotientBound`, so pick one on the
-  // device.
-  Value quotientBoundValue = materializeIndexValue(quotientBound, loc, builder);
-  Value atOrAboveValue = materializeIndexValue(atOrAbove, loc, builder);
-  Value belowValue = materializeIndexValue(below, loc, builder);
-  if (!quotientBoundValue || !atOrAboveValue || !belowValue)
-    return OpFoldResult();
-  Value useAtOrAbove = builder.create<arith::CmpIOp>(
-      loc, arith::CmpIPredicate::sge, quotientBoundValue,
-      builder.create<arith::ConstantIndexOp>(loc, quotientThreshold));
-  return builder
-      .create<arith::SelectOp>(loc, useAtOrAbove, atOrAboveValue, belowValue)
-      .getResult();
+    Value quotientBoundValue =
+        materializeIndexValue(quotientBound, loc, builder);
+    Value scaledValue = materializeIndexValue(scaled, loc, builder);
+    Value shiftedValue = materializeIndexValue(shifted, loc, builder);
+    if (!quotientBoundValue || !scaledValue || !shiftedValue)
+      return OpFoldResult();
+
+    Value useScaled = builder.create<arith::CmpIOp>(
+        loc, arith::CmpIPredicate::sge, quotientBoundValue,
+        builder.create<arith::ConstantIndexOp>(loc, 1));
+    return builder.create<arith::SelectOp>(loc, useScaled, scaledValue,
+                                           shiftedValue)
+        .getResult();
+  } else { // boundary == QuotientBoundary::Upper
+    auto shifted =
+        addOpFoldResult(scaled, builder.getIndexAttr(divisor - 1), loc, builder,
+                        builder.getIndexType());
+    if (!shifted)
+      return OpFoldResult();
+
+    if (auto constant = getConstantIntValue(quotientBound)) {
+      if (*constant >= 0)
+        return shifted;
+      return scaled;
+    }
+
+    Value quotientBoundValue =
+        materializeIndexValue(quotientBound, loc, builder);
+    Value shiftedValue = materializeIndexValue(shifted, loc, builder);
+    Value scaledValue = materializeIndexValue(scaled, loc, builder);
+    if (!quotientBoundValue || !shiftedValue || !scaledValue)
+      return OpFoldResult();
+
+    Value useShifted = builder.create<arith::CmpIOp>(
+        loc, arith::CmpIPredicate::sge, quotientBoundValue,
+        builder.create<arith::ConstantIndexOp>(loc, 0));
+    return builder.create<arith::SelectOp>(loc, useShifted, shiftedValue,
+                                           scaledValue)
+        .getResult();
+  }
 }
 
 static Value unwrapRuntimeExtentUnsignedOperand(Value operand,
@@ -644,10 +673,6 @@ LogicalResult MaskState::divStateScalar(const MaskState &state,
   if (!state.start || !state.end)
     return failure();
 
-  // `arith.divsi` truncates towards zero; parseCmp converts a comparison
-  // bound back to numerator bounds with the trunc-aware quotient blocks, so
-  // the numerator may be negative or of unknown sign.
-  //
   // Re-dividing a quotient that was shifted by a scalar would need
   // `trunc((q + C) / d) == trunc(q / d) + something`, which does not hold
   // when `q + C` crosses zero. Only a provably zero shift is accepted.
@@ -656,10 +681,6 @@ LogicalResult MaskState::divStateScalar(const MaskState &state,
     if (!shift || *shift != 0)
       return failure();
   }
-
-  constexpr int64_t kMaxDivisor = int64_t{1} << 32;
-  if (*quotient > kMaxDivisor / state.division.divisor)
-    return failure();
 
   // start/end keep the bounds of the value being divided; parseCmp converts
   // a bound on the division result back to numerator bounds.
@@ -952,8 +973,7 @@ LogicalResult MaskState::parseCmp(arith::CmpIOp cmpOp, const Location &loc,
   // result. Convert it back to numerator bounds: the truncating quotient is
   // not shift-invariant (`trunc(q + C) != trunc(q) + C` when q crosses zero),
   // so the scalar added after the division is subtracted from the bound first,
-  // and the quotient-block edge is rebuilt by
-  // quotientBoundToNumeratorBound.
+  // and the quotient-block edge is rebuilt by quotientBoundToNumeratorBound.
   this->offsets = lhsState.offsets;
   this->dims = lhsState.dims;
   const int64_t divisor = lhsState.division.divisor;
@@ -984,6 +1004,7 @@ LogicalResult MaskState::parseCmp(arith::CmpIOp cmpOp, const Location &loc,
       auto quotientBound = toQuotientBound(rhsState.scalar);
       if (!quotientBound)
         return failure();
+      // for q = trunc(v / d), q < K <=> v < Lower(K) and q >= K <=> v >= Lower(K).
       bound = quotientBoundToNumeratorBound(
           quotientBound, divisor, QuotientBoundary::Lower, loc, builder);
     }
@@ -991,17 +1012,16 @@ LogicalResult MaskState::parseCmp(arith::CmpIOp cmpOp, const Location &loc,
       return failure();
 
     auto realBound = maxOpFoldResult(lhsState.start, bound, loc, builder);
+    realBound = minOpFoldResult(lhsState.end, realBound, loc, builder);
     if (!realBound)
       return failure();
     if (predicate == arith::CmpIPredicate::slt) {
-      auto newEnd = minOpFoldResult(lhsState.end, realBound, loc, builder);
-      auto newDim = subOpFoldResult(newEnd, lhsState.start, loc, builder);
+      auto newDim = subOpFoldResult(realBound, lhsState.start, loc, builder);
       auto clampedNewDim = clampToNonNegativeIndex(newDim, loc, builder);
       this->dims[cmpDim] = clampedNewDim;
-    } else {
-      auto newStart = minOpFoldResult(lhsState.end, realBound, loc, builder);
-      auto newOffset = subOpFoldResult(newStart, lhsState.start, loc, builder);
-      auto newDim = subOpFoldResult(lhsState.end, newStart, loc, builder);
+    } else { // predicate == arith::CmpIPredicate::sge
+      auto newOffset = subOpFoldResult(realBound, lhsState.start, loc, builder);
+      auto newDim = subOpFoldResult(lhsState.end, realBound, loc, builder);
       auto clampedNewDim = clampToNonNegativeIndex(newDim, loc, builder);
       this->offsets[cmpDim] = newOffset;
       this->dims[cmpDim] = clampedNewDim;
@@ -1022,6 +1042,7 @@ LogicalResult MaskState::parseCmp(arith::CmpIOp cmpOp, const Location &loc,
     auto quotientBound = toQuotientBound(rhsState.scalar);
     if (!quotientBound)
       return failure();
+    // for q = trunc(v / d), q == K <=> Lower(K) <= v <= Upper(K)
     auto lowerBound = quotientBoundToNumeratorBound(
         quotientBound, divisor, QuotientBoundary::Lower, loc, builder);
     auto upperInclusive = quotientBoundToNumeratorBound(

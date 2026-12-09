@@ -120,6 +120,7 @@ __all__ = [
     "vunpack",
     "vsts",
     "vscatter",
+    "vscatter16",
     "vsstb",
     "vsub",
     "vor",
@@ -1174,7 +1175,26 @@ def vscatter(src, dst, index, mask=None, _semantic=None):
 
 
 @builtin
-def vlds(ptr, offsets=None, *, dist=LOAD_DIST.NORM, elem=None, _semantic=None) -> vector:
+def vscatter16(src, dst, index, mask=None, _semantic=None):
+    """Scatter 128 integer halfwords to UB using unsigned element indices.
+
+    This instruction requires Ascend950. Active indices must be in bounds
+    and distinct. Use membar("VST_VLD") before a dependent vector load.
+    """
+    ptr, offsets = _indexed_memory_base(dst, "vscatter16")
+    _require_vector(src, "src")
+    _require_vector(index, "index")
+    if _elem_tag(ptr.dtype) != "i16" or src.type != vector_type(128, ptr.dtype):
+        raise ValueError("vscatter16 requires an int16 or uint16 register matching the buffer dtype")
+    if index.type != vector_type(128, tl.uint16):
+        raise ValueError("vscatter16 requires 128 uint16 element indices")
+    mask = _mask_for(mask, 128, _semantic)
+    base, indices = _resolve_base_and_indices(ptr, offsets, _semantic)
+    _semantic.builder.create_simd_vscatter(base, indices, index.handle, mask.handle, src.handle)
+
+
+@builtin
+def vlds(ptr, offsets=None, *, dist=LOAD_DIST.NORM, elem=None, unaligned=False, _semantic=None) -> vector:
     """
     Vector-register load from UB (``ave.hir.vload``).
 

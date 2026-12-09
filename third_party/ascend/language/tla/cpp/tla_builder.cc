@@ -1607,6 +1607,28 @@ void init_tla_builder(py::module &&m) {
                              self.getBuilder().getI32IntegerAttr(0));
              return load.getResult();
            })
+      .def("create_tla_load_indexed_scalar",
+           [](TLABuilder &self, Value src, const std::vector<Value> &indices) {
+             auto type = dyn_cast<MemRefType>(src.getType());
+             if (!type || hivm::getOptionalHIVMAddressSpace(type) !=
+                              hivm::AddressSpace::UB ||
+                 !type.getElementType().isInteger(32) ||
+                 indices.size() != static_cast<size_t>(type.getRank()))
+               throw std::invalid_argument(
+                   "TLA scalar load requires an i32 UB buffer and rank-matched indices");
+             SmallVector<Value> offsets;
+             for (auto [axis, index] : llvm::enumerate(indices)) {
+               llvm::APInt constant;
+               if (!type.isDynamicDim(axis) &&
+                   matchPattern(index, m_ConstantInt(&constant)) &&
+                   (constant.isNegative() ||
+                    constant.uge(type.getDimSize(axis))))
+                 throw std::invalid_argument(
+                     "tla.load_scalar index is outside the source buffer");
+               offsets.push_back(dmaIndexOperand(self, index));
+             }
+             return self.create<memref::LoadOp>(src, offsets).getResult();
+           })
       .def("create_tla_store_scalar",
            [](TLABuilder &self, Value dest, Value value, bool bypassDCache) {
              Value zero = self.create<arith::ConstantIndexOp>(0);

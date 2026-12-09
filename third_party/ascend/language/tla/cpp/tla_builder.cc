@@ -1627,6 +1627,13 @@ void init_tla_builder(py::module &&m) {
                    "TLA alloc requires a static memref");
              return self.create<memref::AllocOp>(memrefType).getResult();
            })
+      .def("create_tla_sort_f32_with_index",
+           [](TLABuilder &self, Value src, Value values, Value indices,
+              Value scratch) {
+             auto op = self.create<hivm::VSortOp>(
+                 TypeRange{}, src, ValueRange{values, indices}, true, 0);
+             op.getTempBufferMutable().assign(scratch);
+           })
       .def("create_tla_load_scalar",
            [](TLABuilder &self, Value source, bool bypassDCache) {
              Value zero = self.create<arith::ConstantIndexOp>(0);

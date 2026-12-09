@@ -56,6 +56,7 @@ def setup_unified_builder(main_builder, ascend_builder):
         'create_tla_buffer_type',
         'create_tla_vector_type',
         'create_tla_alloc',
+        'create_tla_sort_f32_with_index',
         'create_tla_load_scalar',
         'create_tla_load_indexed_scalar',
         'create_tla_store_scalar',

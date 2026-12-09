@@ -233,6 +233,14 @@ def test_existing_cv_bundle_keeps_grid_dependent_selection(host):
     assert host.run((512, )) is changed
     assert host.run((256, )) is automatic
 
+    grid = Mock(side_effect=lambda meta: (meta["n"], ))
+    backend = host.fn.device_caches[0][3]
+    for n, expected in ((512, changed), (16, automatic.baseline), (256, automatic)):
+        assert backend.jit_run((host.tensor, n), {}, grid, False, 0, 42) is expected
+        grid.assert_called_once_with(dict(x=host.tensor, n=n))
+        grid.reset_mock()
+        assert host.events[-1] == ("launch", expected.function, (n, 1, 1))
+
 
 @pytest.mark.parametrize("grid", [(28, ), (56, ), (2, 7, 4), [28], [2, 7, 4]])
 @pytest.mark.parametrize("explicit_auto", [False, True])
@@ -250,14 +258,28 @@ def test_warm_static_small_grid_skips_auto_preparation(host, monkeypatch, grid, 
     assert forbidden.call_count == 0
 
 
-def test_single_block_needs_no_device_snapshot(host, monkeypatch):
-    forbidden = Mock(side_effect=AssertionError("single block entered automatic preparation"))
+@pytest.mark.parametrize("grid", [(0, ), (1, 0), (0, 1, 1), (1, 1, 0), (2**31 - 1, 0, 2), [0, 8192], (1, ), (1, 1, 1)])
+@pytest.mark.parametrize("primed", [False, True])
+def test_empty_or_single_program_needs_no_policy_query(host, monkeypatch, grid, primed):
+    if primed:
+        host.run((28, ))
+    forbidden = Mock(side_effect=AssertionError("empty or single-program grid entered automatic preparation"))
     monkeypatch.setattr(host.batching, "_prepare_launch", forbidden)
+    monkeypatch.setattr(host.batching, "_capture_state", forbidden)
     host.properties.side_effect = forbidden
-    first = host.run((1, ), block_batching_factor="auto")
-    assert host.run((1, 1, 1)) is first
+    first = host.run(grid, block_batching_factor="auto")
+    assert host.run(grid) is first
     assert first.function is False
+    assert host.events[-1] == ("launch", False, (*grid, *((1, ) * (3 - len(grid)))))
     assert forbidden.call_count == 0
+
+
+@pytest.mark.parametrize("grid", [(0, -1), (0, 2**31), (0, True)])
+def test_zero_does_not_mask_an_invalid_grid_extent(host, monkeypatch, grid):
+    prepare = Mock(wraps=host.batching._prepare_launch)
+    monkeypatch.setattr(host.batching, "_prepare_launch", prepare)
+    host.run(grid)
+    prepare.assert_called_once()
 
 
 def test_warm_small_grid_keeps_dynamic_reuse_owner(host, monkeypatch):
@@ -314,6 +336,18 @@ def test_callable_grid_and_compile_hook_warmup_are_preserved(host, warmup):
     launches = [e for e in host.events if isinstance(e, tuple) and e[0] == "launch"]
     assert len(launches) == (0 if warmup else 1)
     assert host.run((56, )) is kernel
+
+
+@pytest.mark.parametrize("resolved", [[56], [0, 8192]])
+def test_resolved_small_grid_submits_the_original_binding(host, monkeypatch, resolved):
+    kernel = host.run((56, ))
+    grid = Mock(return_value=resolved)
+    forbidden = Mock(side_effect=AssertionError("resolved small grid entered contract preparation"))
+    monkeypatch.setattr(host.batching, "_argument", forbidden)
+    host.events.clear()
+    assert host.run(grid, block_batching_factor="auto") is kernel
+    grid.assert_called_once_with(dict(x=host.tensor, n=4096))
+    assert host.events == ["bind", ("launch", False, (*resolved, *((1, ) * (3 - len(resolved)))))]
 
 
 def test_consumed_compile_request_does_not_retry_or_launch(host):
@@ -413,8 +447,7 @@ def test_packaged_jit_prepares_backend_runner_once(host, monkeypatch, bind_handl
     if bind_handler:
         create_cache.assert_called_once_with()
         bind_runner.assert_called_once_with(fn, backend, fn._run_jit_tail, fn.device_caches[0][1])
-        assert isinstance(fn.device_caches[0][1], host.batching._BatchLaunchCache)
-        assert callable(fn.device_caches[0][1].reset_launch)
+        assert fn.device_caches[0][1]["block_auto_vector_cores"] == 56
     assert host.events.count("bind") == 3
     assert len([event for event in host.events if isinstance(event, tuple) and event[0] == "launch"]) == 3
 

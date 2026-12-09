@@ -12,7 +12,10 @@ import hashlib
 import json
 import math
 import os
+import sys
 import threading
+
+from .block_batching_guard import I32_MAX, integer
 
 IMPLEMENTATION_VERSION = 56
 
@@ -79,7 +82,6 @@ class ExecutionContract:
 
 # Prepare launch options before the ordinary JIT cache lookup.
 def _capture_state():
-    import sys
     torch = sys.modules.get("torch")
     query = getattr(getattr(torch, "npu", None), "is_current_stream_capturing", None)
     return query() if query is not None else None
@@ -190,11 +192,11 @@ def _prepare_launch(fn, args, kwargs, grid, warmup, device, backend, binding=Non
         return baseline()
     if binding is not None:
         binding["baseline_key"] = baseline_key
-        if not warmup and getattr(kernel, "_block_auto_static_decline", False):
-            # A TTIR refusal needs no new tensor-layout or JSON contract.
-            # Keep the bundle itself for launch hooks and public diagnostics.
+        if not warmup and getattr(kernel, "_block_auto_prepared", False):
+            # The native cache already selected this handle. VV still guards the
+            # bound arguments on each launch; CV selection remains grid-dependent.
             binding["prepared"] = kernel
-            return baseline()
+            return baseline() if kernel._block_auto_static_decline else (kwargs, grid, None)
     arguments = {
         name: _argument(value)
         for (name, value), spec in zip(bound.items(), specialization)
@@ -267,57 +269,13 @@ class _BaselineFuture:
         return baseline
 
 
-class _BatchLaunchCache(dict):
-    """Reset the bound launch policy when its device's key cache is cleared."""
-
-    reset_launch = None
-
-    def clear(self):
-        super().clear()
-        if self.reset_launch is not None:
-            self.reset_launch()
-
-
-def _bind_small_grid_launch(jit_tail, fallback, vector_cores):
-    """Use the prepared Vector limit directly, without a per-grid decision cache."""
-
-    def launch(args, kwargs, grid, warmup, device, stream):
-        factor = kwargs.get("block_batching_factor", "auto")
-        if factor == 1:
-            return jit_tail(args, kwargs, grid, warmup, device, stream)
-        if factor == "auto" and type(grid) is tuple:
-            dims = len(grid)
-            if dims == 1:
-                blocks = grid[0]
-                small = type(blocks) is int and 0 < blocks <= vector_cores
-            elif dims == 2:
-                x, y = grid
-                small = (type(x) is int and type(y) is int and 0 < x <= vector_cores and 0 < y <= vector_cores
-                         and x * y <= vector_cores)
-            elif dims == 3:
-                x, y, z = grid
-                small = (type(x) is int and type(y) is int and type(z) is int and 0 < x <= vector_cores
-                         and 0 < y <= vector_cores and 0 < z <= vector_cores and x * y * z <= vector_cores)
-            else:
-                small = False
-            if small:
-                if "block_batching_factor" in kwargs or "block_auto_contract" in kwargs:
-                    kwargs = _baseline_options(kwargs)
-                return jit_tail(args, kwargs, grid, warmup, device, stream)
-        return fallback(args, kwargs, grid, warmup, device, stream)
-
-    return launch
-
-
 class _BatchLaunchHandler:
     """Block-batching policy behind the existing backend JIT continuation."""
 
-    @staticmethod
-    def create_key_cache():
-        return _BatchLaunchCache()
+    create_key_cache = dict
 
     def bind(self, fn, backend, jit_tail, cache):
-        """Bind the Vector threshold once when an automatic launch needs it."""
+        """Use the native per-device cache for the one-wave launch limit."""
         from triton import knobs
         from triton.runtime.autotuner import _autotuning_kernel
         from .reuse.config import enabled
@@ -328,34 +286,49 @@ class _BatchLaunchHandler:
                 or not supports_target(backend.target.arch)):
             return fallback
 
-        def initialize(args, kwargs, grid, warmup, device, stream):
+        def launch(args, kwargs, grid, warmup, device, stream):
             factor = kwargs.get("block_batching_factor", "auto")
             if factor == 1:
                 return jit_tail(args, kwargs, grid, warmup, device, stream)
-            if (factor == "auto" and type(grid) is tuple and 1 <= len(grid) <= 3
-                    and all(type(n) is int and 0 < n <= 2147483647 for n in grid)):
-                if max(grid) == 1:
-                    return jit_tail(args, _baseline_options(kwargs), grid, warmup, device, stream)
-                if (("block_batching_factor" in kwargs or _autotuning_kernel.get() is not fn.fn)
-                        and _capture_state() is False):
-                    # Device properties are resolved once, before preparing the
-                    # hot continuation. New tuple grids then need no cache entry.
-                    vector_cores = _available_vector_cores(fn, device)
-                    backend.jit_run = _bind_small_grid_launch(jit_tail, fallback, vector_cores)
-                    return backend.jit_run(args, kwargs, grid, warmup, device, stream)
+            if factor == "auto" and type(grid) is tuple:
+                dims = len(grid)
+                blocks = None
+                if dims == 1:
+                    x, = grid
+                    if type(x) is int and 0 <= x <= I32_MAX:
+                        blocks = x
+                elif dims == 2:
+                    x, y = grid
+                    if type(x) is int and type(y) is int and 0 <= x <= I32_MAX and 0 <= y <= I32_MAX:
+                        blocks = x * y
+                elif dims == 3:
+                    x, y, z = grid
+                    if (type(x) is int and type(y) is int and type(z) is int and 0 <= x <= I32_MAX and 0 <= y <= I32_MAX
+                            and 0 <= z <= I32_MAX):
+                        blocks = x * y * z
+                if blocks is not None:
+                    # Empty and single-program grids cannot form a group, even
+                    # before this device's vector-core count has been queried.
+                    limit = 1 if blocks <= 1 else cache.get("block_auto_vector_cores")
+                    if (limit is None and ("block_batching_factor" in kwargs or _autotuning_kernel.get() is not fn.fn)
+                            and _capture_state() is False):
+                        limit = _available_vector_cores(fn, device)
+                    if limit is not None and blocks <= limit:
+                        if "block_batching_factor" in kwargs or "block_auto_contract" in kwargs:
+                            kwargs = _baseline_options(kwargs)
+                        return jit_tail(args, kwargs, grid, warmup, device, stream)
             return fallback(args, kwargs, grid, warmup, device, stream)
 
-        cache.reset_launch = lambda: setattr(backend, "jit_run", initialize)
-        return initialize
+        return launch
 
     def run(self, fn, args, kwargs, grid, warmup, device, stream, backend, jit_tail):
         if (kwargs.get("block_batching_factor", "auto") == "auto" and "block_batching_factor" not in fn.arg_names
                 and type(grid) in (tuple, list) and 1 <= len(grid) <= 3
-                and all(type(n) is int and 0 < n <= 2147483647 for n in grid)):
+                and all(type(n) is int and 0 <= n <= I32_MAX for n in grid)):
             blocks = math.prod(grid)
             saved = fn.device_caches[device][1].get("block_auto_vector_cores")
             # Lists and callers without a bound runner retain the snapshot path.
-            if blocks == 1 or (saved is not None and blocks <= saved):
+            if blocks <= 1 or (saved is not None and blocks <= saved):
                 from .reuse.config import enabled
 
                 if not enabled():
@@ -363,10 +336,17 @@ class _BatchLaunchHandler:
                     return jit_tail(args, _baseline_options(kwargs), grid, warmup, device, stream)
         binding = {}
         kwargs, grid, family = _prepare_launch(fn, args, kwargs, grid, warmup, device, backend, binding=binding)
-        if binding and kwargs.get("block_batching_factor", 1) == 1:
+        kernel = binding.get("prepared")
+        if kernel is not None or (binding and kwargs.get("block_batching_factor", 1) == 1):
+            if type(kernel) is BatchKernel and kernel.candidate is None:
+                extents = tuple(grid) + (1, ) * (3 - len(grid))
+                reason = kernel.block_batching.get("reason", "CANDIDATE_UNAVAILABLE")
+                jit_tail(args, kwargs, extents, False, device, stream, bound=binding["bound"], prepared=kernel.baseline)
+                kernel._record_launch(extents, kernel._contract, False, reason)
+                return kernel
             return jit_tail(args, kwargs, grid, warmup, device, stream, bound=binding["bound"],
                             specialization=binding["specialization"], raw_options=_baseline_options(binding["options"]),
-                            prepared=binding.get("prepared"))
+                            prepared=kernel)
         # Preserve pre-run hooks, cache identity and single callback evaluation
         # without adding a hook to the common JIT frontend.
         bind = None if warmup else lambda: fn.device_caches[device][4](*args, **kwargs)[0]
@@ -424,9 +404,22 @@ def get_launch_handler():
     return _launch_handler
 
 
+def _can_reuse_auto_handle(kernel):
+    from .block_auto import _cacheable_selection
+
+    selection = kernel.block_auto_selection
+    if hasattr(kernel, "block_auto_cache_grid") or selection.get("failure_kind") or selection.get("compile_rejections"):
+        return False
+    if getattr(kernel, "candidate", None) is not None:
+        return kernel._vv_mode
+    plan = selection.get("candidate_plan", {})
+    return (selection.get("selected_factor") == 1 and selection.get("model_complete", False)
+            and bool(plan.get("candidates")) and _cacheable_selection({"selection": selection, "plan": plan}))
+
+
 def _static_auto_decline(kernel):
     """Only complete, deterministic VV refusals can skip launch preparation."""
-    from .block_batching_worker import _cacheable_decline
+    from .block_batching_worker import _CAPABILITIES, _cacheable_decline
 
     selection = kernel.block_auto_selection
     plan = selection.get("candidate_plan", {})
@@ -438,11 +431,19 @@ def _static_auto_decline(kernel):
         return False
     planned = {(p["axis"], p["factor"]) for p in candidates}
     rejected = {(p["axis"], p["factor"]) for p in declines}
-    return planned == rejected and all(
-        _cacheable_decline({k: v
-                            for k, v in p.items()
-                            if k not in ("axis", "factor")})
-        for p in declines)
+    if planned != rejected:
+        return False
+    for decline in declines:
+        payload = {k: v for k, v in decline.items() if k not in ("axis", "factor")}
+        if _cacheable_decline(payload):
+            continue
+        # A rejected operation in the source IR belongs to this resident
+        # specialization. This proof is only used while its native slot exists.
+        analysis = payload.get("analysis")
+        if not (payload.get("stage") == "ttir" and payload.get("reason") in _CAPABILITIES
+                and isinstance(analysis, dict) and analysis.get("stage") == "source" and analysis.get("operation")):
+            return False
+    return True
 
 
 def initialize_auto_kernel(cache, kernel):
@@ -462,6 +463,7 @@ def initialize_auto_kernel(cache, kernel):
         kernel = cache.setdefault(key, kernel)
         kernel._init_handles()
         kernel._block_auto_static_decline = _static_auto_decline(kernel)
+        kernel._block_auto_prepared = kernel._block_auto_static_decline or _can_reuse_auto_handle(kernel)
         # Initialization may fail or replace a candidate with its baseline.
         # Remember the resolved object only after initialization succeeds.
         cache[initialized_key] = kernel
@@ -491,11 +493,6 @@ def _batched_blocks(grid, axis, factor):
     return batched[0] * batched[1] * batched[2]
 
 
-def _reduces_blocks(grid, axis, factor):
-    """Whether batching this axis reduces the flattened block count."""
-    return _batched_blocks(grid, axis, factor) < _batched_blocks(grid, axis, 1)
-
-
 def candidate_launch_refusal(request, report, grid, preserve_grid, capture, *, cv):
     """Return a refusal or None, preserving lazy queries and refusal precedence.
 
@@ -507,11 +504,12 @@ def candidate_launch_refusal(request, report, grid, preserve_grid, capture, *, c
     if cv and grid[report["selected_axis"]] % request.factor:
         # VV uses lane masks for tails; CV still requires complete groups.
         return "CV_GRID_NOT_DIVISIBLE"
-    if not preserve_grid and not _reduces_blocks(grid, report["selected_axis"], request.factor):
+    original = math.prod(grid)
+    blocks = original if preserve_grid else _batched_blocks(grid, report["selected_axis"], request.factor)
+    if not preserve_grid and blocks >= original:
         return "GRID_NOT_REDUCED"
     # Manual and automatic CV use the same gates; only VV keeps the core floor.
-    if (not cv
-            and _batched_blocks(grid, report["selected_axis"], 1 if preserve_grid else request.factor) < _core_floor()):
+    if not cv and blocks < _core_floor():
         return "GRID_BELOW_CORE_FLOOR"
     if capture is not False:
         return "CAPTURE_BASELINE" if capture else "CAPTURE_QUERY_UNAVAILABLE"
@@ -603,26 +601,26 @@ class BatchKernel:
 
     @property
     def run(self):
-        self._init_handles()
+        if not self._ready:
+            self._init_handles()
         return self._dispatch
 
     def launch_metadata(self, grid, stream, *arguments):
         # Hooks are constructed in _dispatch, after actual variant selection.
         return None
 
-    def _dispatch(self, *launch):
-        from triton import knobs
-        from .block_batching_guard import integer, I32_MAX
-        grid = tuple(integer(x) for x in launch[:3])
-        if any(x < 0 or x > I32_MAX for x in grid):
+    def _dispatch(self, x, y, z, stream, _function, _packed, _metadata, enter_hook, exit_hook, *arguments):
+        grid = (x, y, z)
+        if type(x) is not int or type(y) is not int or type(z) is not int:
+            grid = tuple(map(integer, grid))
+        if min(grid) < 0 or max(grid) > I32_MAX:
             raise ValueError("original grid must contain nonnegative i32 extents")
-        if any(x == 0 for x in grid):
+        if 0 in grid:
             self._local.launch = {"runtime_status": "EMPTY_GRID", "applied_factor": 1, "original_grid": grid}
             return
         selected = self.baseline
         reason = self.block_batching.get("reason", "CANDIDATE_UNAVAILABLE")
         accepted = False
-        arguments = launch[9:]
         contract = self._contract
         if self.candidate is not None:
             capture = _capture_state()
@@ -636,27 +634,31 @@ class BatchKernel:
                 if accepted:
                     selected = contract.candidate
         # Never mix baseline function/metadata/workspace/layout with candidate.
-        forwarded = list(launch)
-        forwarded[4], forwarded[5] = selected.function, selected.packed_metadata
-        forwarded[6] = selected.launch_metadata(grid, launch[3], *arguments)
-        result = selected.run(*forwarded)
+        metadata = selected.launch_metadata(grid, stream, *arguments)
+        result = selected.run(x, y, z, stream, selected.function, selected.packed_metadata, metadata, enter_hook,
+                              exit_hook, *arguments)
+        self._record_launch(grid, contract, accepted, reason)
+        return result
+
+    def _record_launch(self, grid, contract, accepted, reason):
+        from triton import knobs
         requested_factor = contract.factor if contract is not None else self.request.factor
         preserve_grid = contract.preserve_grid if contract is not None else self._preserve_grid
         axis = contract.axis if contract is not None else self.block_batching.get("selected_axis")
         factor = requested_factor if accepted else 1
-        batch_grid = list(grid)
+        batch_grid = grid
         if accepted and not preserve_grid:
+            batch_grid = list(grid)
             batch_grid[axis] = (grid[axis] + factor - 1) // factor
+            batch_grid = tuple(batch_grid)
         self._local.launch = {
             "runtime_status": "APPLIED" if accepted else "BASELINE_SELECTED", "owner":
             "block_batching" if accepted else "baseline", "requested_factor": requested_factor, "applied_factor":
-            factor, "selected_axis": axis, "original_grid": grid, "batch_grid": tuple(batch_grid), "reason": reason,
-            "plan_id": self.hash
+            factor, "selected_axis": axis, "original_grid": grid, "batch_grid": batch_grid, "reason": reason, "plan_id":
+            self.hash, "grouping": "loop_iterations" if accepted and preserve_grid else "programs"
         }
-        self._local.launch['grouping'] = 'loop_iterations' if accepted and preserve_grid else 'programs'
         if knobs.ascend.compile_only:
             self._local.launch.update(runtime_status="NOT_LAUNCHED", reason="COMPILE_ONLY")
-        return result
 
     def __getitem__(self, grid):
 

@@ -24,8 +24,11 @@
 #include "ascend/include/DynamicCVPipeline/SplitDataflow/Utils.h"
 #include "ascend/include/DynamicCVPipeline/Common/Utils.h"
 
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Bufferization/IR/Bufferization.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/Operation.h"
 #include "llvm/ADT/StringRef.h"
@@ -82,22 +85,62 @@ bool triton::is1DTensorDependency(mlir::Value depValue) {
   return false;
 }
 
-bool triton::isOutlineReuseBlacklistKernel(ModuleOp module) {
-  return false;
-  std::vector<std::string> blacklist{
-      // "kernel_da_fwd_u",
-      // "chunk_kda_bwd_kernel_intra",
-      // "flex_attention_kernel",
-  };
+namespace {
 
-  bool isBlacklistKernel = false;
-  for (auto func : module.getOps<func::FuncOp>()) {
-    if (llvm::is_contained(blacklist, func.getName().str())) {
-      isBlacklistKernel = true;
-      break;
+// Return the non-yield users of `value` when every one of them is of kind
+// `OpTy` and lives in `blockId`; return an empty vector as soon as a user of
+// another kind or in another block is found. scf.yield users are loop-carried
+// uses and are ignored.
+template <typename OpTy>
+llvm::SmallVector<mlir::Operation *> chainUsers(mlir::Value value,
+                                                int blockId) {
+  llvm::SmallVector<mlir::Operation *> users;
+  for (mlir::Operation *user : value.getUsers()) {
+    if (isa<scf::YieldOp>(user)) {
+      continue;
+    }
+    if (!isa<OpTy>(user) ||
+        CVPipeline::getOpBlockId(user).value_or(-1) != blockId) {
+      return {};
+    }
+    users.push_back(user);
+  }
+  return users;
+}
+
+} // namespace
+
+bool triton::isMte3ToFixForwardChain(mlir::Value transferredValue,
+                                     int consumerBlockId) {
+  // transferredValue: apart from loop-carried yields, the only user must be a
+  // single addf in the consumer block.
+  auto addfUsers = chainUsers<arith::AddFOp>(transferredValue, consumerBlockId);
+  if (addfUsers.size() != 1) {
+    return false;
+  }
+  mlir::Operation *addfOp = addfUsers.front();
+
+  // addf: one or two mulf users, all in the consumer block.
+  auto mulfUsers =
+      chainUsers<arith::MulFOp>(addfOp->getResult(0), consumerBlockId);
+  if (mulfUsers.empty()) {
+    return false;
+  }
+  for (mlir::Operation *mulfOp : mulfUsers) {
+    // Each mulf: exactly one extract_slice user.
+    auto sliceUsers = chainUsers<tensor::ExtractSliceOp>(mulfOp->getResult(0),
+                                                         consumerBlockId);
+    if (sliceUsers.size() != 1) {
+      return false;
+    }
+    // Each extract_slice: exactly one materialize_in_destination user.
+    auto storeUsers = chainUsers<bufferization::MaterializeInDestinationOp>(
+        sliceUsers.front()->getResult(0), consumerBlockId);
+    if (storeUsers.size() != 1) {
+      return false;
     }
   }
-  return isBlacklistKernel;
+  return true;
 }
 
 // Helper: ssbuffer.core_type

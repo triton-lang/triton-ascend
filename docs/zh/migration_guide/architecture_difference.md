@@ -2,6 +2,8 @@
 
 本文系统性梳理两大平台的核心架构、编程规则与优化手段差异，拆解昇腾NPU Triton专属开发特性与适配要点，帮助开发者快速建立昇腾NPU Triton开发思维，精准完成算子迁移、代码适配与性能调优工作，规避迁移常见问题。
 
+<a id="multi-core-task-parallelism-strategy"></a>
+
 ## 多核任务并行策略
 
 在两个平台上，grid都表示Triton逻辑program的数量。后端和硬件决定这些program如何使用物理核。
@@ -19,15 +21,17 @@
 昇腾NPU具备多个计算核心，合理分配并充分利用所有可用核心，是提升算子性能的关键因素之一。
 调用Triton kernel时，启动grid指定逻辑program的数量。以GELU算子为例：
 
-```python
+```Python
 triton_gelu[n, 1, 1](...)  # Launch n logical programs.
 ```
 
 未启用`auto-blockify`时，grid各维度的乘积是传给运行时的block数，可以超过物理核数，单次启动上限为65,535个block。
 
+<a id="auto-blockify"></a>
+
 ### auto-blockify：突破65,535逻辑块上限
 
-在昇腾上启动超过65,535个逻辑program时，需要通过映射使实际下发的block数保持在启动上限内。
+在昇腾上启动超过65,535个[逻辑program](#multi-core-task-parallelism-strategy)时，需要通过映射使实际下发的block数保持在启动上限内。
 
 `auto-blockify`（`SIMTAutoBlockify`编译期pass + 配套的运行期cap）通过“编译期视为逻辑、启动期折叠到物理核”消除该限制：
 

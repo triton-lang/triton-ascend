@@ -1,6 +1,6 @@
 # Triton Operator Development Guide
 
-This document focuses on the issues that need to be paid attention to during Triton operator development on NPUs, which are divided into four topics: multi-core task parallelism, single-core data transfer, single-core data computation, and multidimensional tensor tiling. First, section ["Multi-Core Task Parallelism"](#common-multi-core-task-parallelism) describes the basis for setting the maximum number of hardware cores and the specific implementation. Then, section ["Single-Core Data Transfer"](#common-single-core-data-transfer) describes how to set the proper data block size in a loop, introduces the common optimization methods, and describes how to handle the UB overflow problem that may occur. Finally, section ["Single-Core Data Computation"](#common-single-core-data-computation) focuses on how to develop Triton operators and highlights the key points.
+This document focuses on the issues that need to be paid attention to during Triton operator development on NPUs, which are divided into four topics: multi-core task parallelism, single-core data transfer, single-core data computation, and multidimensional tensor tiling. First, section ["Multi-Core Task Parallelism"](#common-multi-core-task-parallelism) describes how to set the launch grid. Then, section ["Single-Core Data Transfer"](#common-single-core-data-transfer) describes how to set the proper data block size in a loop, introduces the common optimization methods, and describes how to handle the UB overflow problem that may occur. Section ["Single-Core Data Computation"](#common-single-core-data-computation) focuses on how to develop Triton operators and highlights the key points. Finally, section ["Multi-Dimensional Tensor Tiling"](#general-multi-dimensional-tensor-tiling) describes how to tile 2D and 3D tensors with matrix multiplication examples.
 
 ## Documentation Structure
 
@@ -17,7 +17,7 @@ For simple operators, refer to this repository's [docs/en/examples/](https://git
 
 ## Common Multi-Core Task Parallelism
 
-### Setting the Maximum Number of Hardware Cores
+### Setting the Launch Grid
 
 The launch grid specifies the number of logical programs. On Ascend, programs can run in several rounds when their number exceeds the available cores. When the logical programs are independent and the kernel passes the backend’s safety checks, AutoBlockify can fold multiple programs into a loop on each participating core.
 

@@ -41,10 +41,6 @@ if __name__ == "__main__":
     torch.testing.assert_close(out, x)
     ms = do_bench_npu(fn)
     print(f"Mean copy kernel time: {ms:.4f} ms")
-    fn()
-    torch.testing.assert_close(out, x)
-    ms = do_bench_npu(fn)
-    print(f"Mean copy kernel time: {ms:.4f} ms")
 ```
 
 The example uses a 1D grid to copy the whole input to the output, validates the result, and prints the mean device time per copy in milliseconds.

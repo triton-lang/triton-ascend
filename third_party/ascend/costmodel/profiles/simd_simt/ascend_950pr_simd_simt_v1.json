@@ -8,6 +8,7 @@
   "simt_indirect_load_model": "prefix_mask_rank_factor_20261017",
   "simd_indirect_load_model": "simd_mask_envelope_20261019",
   "indirect_memory_profile": "../indirect_memory/ascend_950pr_v1.json",
+  "contiguous_memory_profile": "../contiguous_memory/ascend_950pr_v1.json",
   "target": "Ascend950PR/dav-c310",
   "description": "Generic Stage Route Model hardware profile. Every kernel is derived from transformed TTIR resource workloads; absolute time adds measured kernel-boundary and global-load completion envelopes selected only by structural route facts. No operator identity, exact function DAG signature, shape whitelist, or kernel-specific elapsed intercept participates in scoring or prediction. SIMD f16 MMAD resource work uses the qualified Cube/TinyCube MAC/MTE1 formula within its calibrated domain.",
   "prefixscan_profile": "../prefixscan/ascend_950pr_prefixscan.json",
@@ -362,6 +363,17 @@
           ],
           "structural_constants": [],
           "evidence": "data_provider/strided_ldst/pre-explore/results/final/errors_masked_store.csv, stride==2 branch; 100 points, MAPE 7.08%. Same shape as simd_store_masked_stride_gt2 with its own numbers: stride 2 lowers through DeinterleaveStatusOptimization (block move plus extract_slice), so the fixed and read-modify-write terms are visibly cheaper. Masked-only."
+        },
+        "simd_store_interleaved_pair": {
+          "intercept_system_cycles": 82.0,
+          "coefficient_system_cycles": [
+            0.00725,
+            0.00425
+          ],
+          "structural_constants": [
+            8192.0
+          ],
+          "evidence": "Ascend950PR_9579 56-core rotate-loop Event slope sweep (K=200/1000, 15 shapes across bf16/fp16/fp32, pairBytes=128..16384 B, unmasked and outer-dim masked); MAPE 3.4%. Models exact complementary even/odd stride-2 store pairs rewritten by TritonToLinalgPass::InterleaveStatusOptimization (or InterleaveStatusWithMaskOptimization) into in-UB VINTERLEAVE plus a single contiguous stride-1 store of pairBytes=2*n*eb bytes; each half owns 0.5 of the pair cost."
         }
       },
       "strided_wide_completion": {
@@ -2233,8 +2245,9 @@
         "uniform_load_prep_system_cycles": 3.2963333333333336,
         "uniform_load_fill_system_cycles": 263.7066666666667,
         "uniform_load_diff_line_issue_system_cycles": 0.5493888888888889,
+        "uniform_load_group_max_reads": 2,
         "uniform_store_base_system_cycles": 247.22500000000002,
-        "evidence": "Upstream 7e1107f89 target white-box coefficients from CAModel; resource-level target constants, independent of kernel identity."
+        "evidence": "Upstream 7e1107f89 white-box coefficients from CAModel. The shared group wait is supported by 950PR paired device timings of two independent i32 scalar reads."
       }
     }
   },

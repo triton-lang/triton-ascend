@@ -471,7 +471,8 @@ def _auto_simt_asset_hash(path: str, default_name: str) -> str:
     except (TypeError, ValueError, UnicodeError):
         profile = {}
     for key, label in [("microbenchmark_profile", b"shared-microbenchmark"),
-                       ("indirect_memory_profile", b"indirect-memory"), ("reduction_profile", b"reduction-profile"),
+                       ("indirect_memory_profile", b"indirect-memory"),
+                       ("contiguous_memory_profile", b"contiguous-memory"), ("reduction_profile", b"reduction-profile"),
                        ("prefixscan_profile", b"prefixscan-profile"),
                        ("bitwise_scan_profile", b"bitwise-scan-profile")]:
         reference = profile.get(key) if isinstance(profile, dict) else None
@@ -671,7 +672,7 @@ def _private_stack_dependent_load_group_cycles(arch):
     profile_path = _costmodel_profiles_dir() / "microbench" / "ascend_950pr_v1.json"
     try:
         profile = json.loads(profile_path.read_text(encoding="utf-8"))
-        metric = profile["metrics"]["simt.private_stack.dependent_access.system_cycles"]
+        metric = profile["measurements"]["simt.private_stack.dependent_access.system_cycles"]
         return max(0.0, float(metric["value"]))
     except (KeyError, OSError, TypeError, ValueError, json.JSONDecodeError):
         return 0.0

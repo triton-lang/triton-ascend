@@ -10,6 +10,7 @@
 #include "AscendModel/Analysis/SimtRegisterPressureAnalysis.h"
 #include "AscendModel/Analysis/StagePartitioner.h"
 #include "AscendModel/Profile/MicrobenchmarkProfile.h"
+#include "AscendModel/RouteModel/Models/ContiguousMemoryCostModel.h"
 #include "AscendModel/RouteModel/Models/IndirectGatherMemoryCostModel.h"
 #include "AscendModel/RouteModel/StageCostModels.h"
 #include "ascend/include/Utils/SuperBlockFactor.h"
@@ -1455,6 +1456,8 @@ static void readStageResources(ProfileJSONReader &reader,
           &profile.simtUniformLoadFillCycles},
          {"uniform_load_diff_line_issue_system_cycles",
           &profile.simtUniformLoadDiffLineIssueCycles},
+         {"uniform_load_group_max_reads",
+          &profile.simtUniformLoadGroupMaxReads},
          {"mte3_store_prep_system_cycles", &profile.mte3StorePrepCycles},
          {"mte3_store_fill_system_cycles", &profile.mte3StoreFillCycles},
          {"uniform_store_base_system_cycles",
@@ -2478,6 +2481,15 @@ loadCandidateProfileUncached(llvm::StringRef pathRef,
              root->get("simt_indirect_store_model") ||
              root->get("simd_indirect_store_model")) {
     reader.setError("fitted indirect models require indirect_memory_profile");
+  }
+  if (auto reference = root->getString("contiguous_memory_profile")) {
+    std::string resolved = resolveProfileReference(path, *reference);
+    auto parameters = ContiguousMemoryParameters::load(resolved);
+    if (!parameters)
+      return parameters.takeError();
+    hardware.contiguousMemoryParameters = std::move(*parameters);
+    if (dependencies)
+      dependencies->push_back(resolved);
   }
   if (root->get("simt_indirect_load_model")) {
     hardware.simtIndirectLoadModel =
@@ -3914,6 +3926,8 @@ static llvm::Expected<StageCostModelSummary> evaluateStageModel(
   if (hardwareProfile.simd.dotPhysicalResourceTarget != options.actualTarget)
     hardwareProfile.simd.dotPhysicalResourceFormula.reset();
   hardwareProfile.baseSimtWarpCount = std::max<int64_t>(1, numWarps);
+  hardwareProfile.logicalProgramCountHint = logicalProgramCountHint;
+  hardwareProfile.physicalCoreCountHint = physicalCoreCountHint;
   hardwareProfile.maximumSimtEstimationFactor =
       partitionerOptions.maximumSuperblockFactor;
   hardwareProfile.cvAivSubblocks =
@@ -4038,7 +4052,8 @@ static llvm::Expected<StageCostModelSummary> evaluateStageModel(
       applyTarget(plan);
     refreshBestAllSimt();
   }
-  if (simtStaticLoopDirectMemoryOwner &&
+  if (!hardwareProfile.contiguousMemoryParameters &&
+      simtStaticLoopDirectMemoryOwner &&
       simtStaticLoopDirectMemoryIterations > 0 &&
       simtStaticLoopDirectMemoryLoadCount > 0) {
     const double elapsedTarget =
@@ -4391,8 +4406,20 @@ static double routeFixedSystemCycles(const CandidateProfile &profile,
                                      bool routeHasGlobalLoad) {
   double cycles = profile.kernelTiming.boundarySystemCycles(
       route, plan.routeSuperblockFactor, plan.runtimePhysicalProgramCount);
-  if (routeHasGlobalLoad)
+  if (plan.diagnostic<bool>("contiguous_memory_v2_owns_boundary")) {
+    // ContiguousMemoryCostModel already includes full GM load fill latency, so
+    // do not double-charge global_load_boundary_residual; floor at the measured
+    // P=1 empty launch overhead (cold: 820 ns SIMD / 1050 ns SIMT; hot L2
+    // resident: 780 ns SIMD / 850 ns SIMT).
+    const bool hotLaunch =
+        !plan.diagnostic<bool>("contiguous_memory_v2_is_cold");
+    const double minLaunch = (route == kAllSimtOnly)
+                                 ? (hotLaunch ? 850.0 : 1050.0)
+                                 : (hotLaunch ? 780.0 : 820.0);
+    cycles = std::max(cycles, minLaunch);
+  } else if (routeHasGlobalLoad) {
     cycles += profile.kernelTiming.globalLoadBoundarySystemCycles(route);
+  }
   cycles += profile.kernelTiming.runtimeArgumentSetupSystemCycles(
       route, kernelArgumentCount);
   return cycles;
@@ -4410,10 +4437,13 @@ completeCandidateCosts(const SimdSimtCostReport &report,
   scores.allSimtOnly +=
       routeFixedSystemCycles(profile, kAllSimtOnly, report.stageModel.allSimt,
                              kernelArgumentCount, routeHasGlobalLoad);
-  if (auto adjustment = tinyStraightLineSimtMemoryAdjustment(
-          report.stageModel, report.stageModel.allSimt,
-          profile.kernelTiming.tinyStraightLineSimtMemoryCompletion))
-    scores.allSimtOnly = std::max(0.0, scores.allSimtOnly + *adjustment);
+  if (!report.stageModel.allSimt.diagnostic<bool>(
+          "contiguous_memory_v2_applied")) {
+    if (auto adjustment = tinyStraightLineSimtMemoryAdjustment(
+            report.stageModel, report.stageModel.allSimt,
+            profile.kernelTiming.tinyStraightLineSimtMemoryCompletion))
+      scores.allSimtOnly = std::max(0.0, scores.allSimtOnly + *adjustment);
+  }
   if (auto adjustment = simtNonAffineRank1MemoryAdjustment(
           report.stageModel, report.stageModel.allSimt,
           report.sourceLogicalProgramCountHint > 0
@@ -4487,19 +4517,21 @@ populateSelectedRouteElapsedPrediction(SimdSimtCostReport &report,
       routeFixedSystemCycles(profile, prediction.candidate, *plan,
                              kernelArgumentCount, routeHasGlobalLoad);
   if (report.decision == SimdSimtCandidateKind::AllSIMTOnly) {
-    if (auto adjustment = tinyStraightLineSimtMemoryAdjustment(
-            report.stageModel, *plan,
-            profile.kernelTiming.tinyStraightLineSimtMemoryCompletion)) {
-      prediction.reason = "tiny_straight_line_simt_memory_completion";
-      prediction.calibrationName =
-          "tiny_straight_line_simt_memory_completion_v1";
-      prediction.formula =
-          "(generic_route_elapsed_system_cycles + "
-          "tiny_straight_line_simt_memory_signed_residual_system_cycles) / "
-          "system_counter_frequency_mhz";
-      prediction.evidence =
-          profile.kernelTiming.tinyStraightLineSimtMemoryCompletion.evidence;
-      prediction.fixedSystemCycles += *adjustment;
+    if (!plan->diagnostic<bool>("contiguous_memory_v2_applied")) {
+      if (auto adjustment = tinyStraightLineSimtMemoryAdjustment(
+              report.stageModel, *plan,
+              profile.kernelTiming.tinyStraightLineSimtMemoryCompletion)) {
+        prediction.reason = "tiny_straight_line_simt_memory_completion";
+        prediction.calibrationName =
+            "tiny_straight_line_simt_memory_completion_v1";
+        prediction.formula =
+            "(generic_route_elapsed_system_cycles + "
+            "tiny_straight_line_simt_memory_signed_residual_system_cycles) / "
+            "system_counter_frequency_mhz";
+        prediction.evidence =
+            profile.kernelTiming.tinyStraightLineSimtMemoryCompletion.evidence;
+        prediction.fixedSystemCycles += *adjustment;
+      }
     }
     if (auto adjustment = simtNonAffineRank1MemoryAdjustment(
             report.stageModel, *plan,

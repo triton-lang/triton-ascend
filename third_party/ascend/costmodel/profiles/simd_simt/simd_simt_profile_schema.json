@@ -3692,6 +3692,10 @@
               "type": "number",
               "minimum": 0
             },
+            "uniform_load_group_max_reads": {
+              "type": "integer",
+              "minimum": 2
+            },
             "mte3_store_prep_system_cycles": {
               "type": "number",
               "minimum": 0
@@ -4446,6 +4450,11 @@
       "type": "string",
       "minLength": 1,
       "description": "Relative path to validated indirect-memory model parameters."
+    },
+    "contiguous_memory_profile": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Relative path to validated contiguous-memory model parameters."
     },
     "microbenchmark_profile": {
       "type": "string",

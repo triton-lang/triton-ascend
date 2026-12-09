@@ -1340,24 +1340,31 @@ TEST(SimdSimtCostModelTest,
         return cost;
       };
 
+      LogicalStageCost dispatch;
+      dispatch.id = "autoblock_dispatch";
+      dispatch.model = "auto_blockify_dispatch";
+      dispatch.implementations = {makeCost(0.0)};
+
       LogicalStageCost shell;
       shell.id = "grid_stride_shell";
-      shell.model = "auto_blockify_loop";
+      shell.features.insideAutoBlockifyV1Loop = true;
       shell.features.isGridStrideLoopShell = true;
       shell.implementations = {makeCost(0.0)};
 
       LogicalStageCost gather;
       gather.id = "grid_stride_gather";
       gather.features.insideGridStrideLoopBody = true;
+      gather.features.insideAutoBlockifyV1Loop = true;
       gather.implementations = {makeCost(100.0)};
       gather.implementations.front().resources.indirectLoadGroup = 100.0;
       gather.implementations.front().resources.gridStrideStartup = 120.0;
 
-      table.stages = {shell, gather};
+      table.stages = {dispatch, shell, gather};
       if (hasDot) {
         LogicalStageCost dot;
         dot.id = "grid_stride_dot";
         dot.features.insideGridStrideLoopBody = true;
+        dot.features.insideAutoBlockifyV1Loop = true;
         dot.features.hasDot = true;
         dot.implementations = {makeCost(10.0)};
         table.stages.push_back(std::move(dot));
@@ -2914,4 +2921,276 @@ TEST(SimdSimtCostModelTest, ReductionRemappingPreservesStridedShortCompletion) {
   EXPECT_TRUE(cost.calibratedTailReduction);
   EXPECT_GT(cost.resources.load, 0);
   EXPECT_DOUBLE_EQ(cost.resources.load, old.resources.load);
+}
+
+TEST(SimdSimtCostModelTest, GridStrideUsesAutoBlockifyGroupSchedule) {
+  StageCostTable table;
+  table.profileVersion = "unit-test-profile-v1";
+  table.logicalProgramCountHint = 168;
+  table.physicalCoreCountHint = 56;
+  auto cost = [](int64_t factor, double total, double setup) {
+    StageImplementationCost value;
+    value.implementation = {StageMode::SIMT, factor, false};
+    value.totalCycles = total;
+    value.resources.setup = setup;
+    return value;
+  };
+  LogicalStageCost dispatch;
+  dispatch.id = "autoblock_dispatch";
+  dispatch.model = "auto_blockify_dispatch";
+  dispatch.implementations = {cost(1, 0, 0), cost(2, 0, 0)};
+  LogicalStageCost shell;
+  shell.id = "source_loop";
+  shell.features.insideAutoBlockifyV1Loop = true;
+  shell.features.isGridStrideLoopShell = true;
+  shell.implementations = {cost(1, 0, 0), cost(2, 0, 0)};
+  LogicalStageCost body;
+  body.id = "source_body";
+  body.features.insideGridStrideLoopBody = true;
+  body.features.insideAutoBlockifyV1Loop = true;
+  body.implementations = {cost(1, 110, 10), cost(2, 150, 10)};
+  table.stages = {dispatch, shell, body};
+  auto routes = solveStageRoutes(table, ScopeHandoffCost{});
+  if (!routes)
+    FAIL() << llvm::toString(routes.takeError());
+  ASSERT_TRUE(routes->allSimt.legal);
+  EXPECT_EQ(routes->allSimt.routeSuperblockFactor, 2);
+  // Each slot runs one full group and one predicated tail group.
+  EXPECT_DOUBLE_EQ(routes->allSimt.totalCycles, 290);
+  EXPECT_EQ(routes->allSimt.runtimeStages.back().tailMode,
+            "factorF_predicated_tail");
+}
+
+TEST(SimdSimtCostModelTest, RowwiseGroupSeparatesShuffleServiceFromDependency) {
+  for (const int64_t rows : {1, 8}) {
+    auto stage = logicalStage("rowwise", StageCostModelKind::RowwiseReduction);
+    stage.simdLegal = false;
+    stage.legalSimtFactors = {1, 4};
+    stage.features.hasReduction = true;
+    stage.workload.reductionOperations = 1;
+    stage.workload.reductionGeometryCounts[{rows, 32, 32}] = 1;
+    auto table = evaluateOneStage(stage);
+    if (!table)
+      FAIL() << llvm::toString(table.takeError());
+    const auto &implementations = table->stages.front().implementations;
+    ASSERT_EQ(implementations.size(), 2u);
+    const auto &group = implementations.back();
+    ASSERT_EQ(group.implementation.superblockFactor, 4);
+    // At 32 lanes/cycle, one row needs 31/32 cycles of shuffle service.
+    // The five dependent shuffle steps take 10 cycles for either row count.
+    EXPECT_DOUBLE_EQ(group.resources.rowwiseShuffleService, rows * 31.0 / 32);
+    EXPECT_DOUBLE_EQ(group.resources.rowwiseShuffleDependency, 10.0);
+    const double shuffle = rows == 1 ? 10.0 : 31.0;
+    // One program has 64 pointwise adds and 31 adds for each reduction row.
+    EXPECT_DOUBLE_EQ(group.totalCycles, 10.0 + 4 * (64 + 31 * rows) + shuffle);
+  }
+}
+
+TEST(SimdSimtCostModelTest, RowwisePredicatedTailUsesActivePrograms) {
+  auto dispatch =
+      logicalStage("dispatch", StageCostModelKind::AutoBlockifyDispatch);
+  dispatch.legalSimtFactors = {1, 4};
+  auto body = logicalStage("rowwise", StageCostModelKind::RowwiseReduction,
+                           StageScheduleKind::StraightLine, 2);
+  body.legalSimtFactors = {1, 4};
+  body.features.hasReduction = true;
+  body.features.insideAutoBlockifyV1Loop = true;
+  body.workload.reductionOperations = 1;
+  body.workload.reductionGeometryCounts[{4, 32, 32}] = 1;
+  StagePartition partition;
+  partition.stages = {dispatch, body};
+  auto table = StageCostEvaluator().evaluate(partition, hardwareProfile());
+  if (!table)
+    FAIL() << llvm::toString(table.takeError());
+  ASSERT_EQ(table->stages.back().implementations.size(), 3u);
+  const auto &group = table->stages.back().implementations.back();
+  ASSERT_EQ(group.implementation.superblockFactor, 4);
+  ASSERT_EQ(group.predicatedTailBodyCycles.size(), 3u);
+
+  // Four rows have 4 * 31 adds and the pointwise op has 64.
+  // Shuffle service dominates in the full group. Dependency dominates the tail.
+  const double fullBody = 2 * (4 * (64 + 4 * 31) + 15.5);
+  const double tailBody = 2 * (2 * (64 + 4 * 31) + 10.0);
+  EXPECT_DOUBLE_EQ(group.totalCycles, group.resources.setup + fullBody);
+  EXPECT_DOUBLE_EQ(group.predicatedTailBodyCycles[1], tailBody);
+
+  table->physicalCoreCountHint = 56;
+  for (int64_t programsPerSlot : {2, 4, 6}) {
+    table->logicalProgramCountHint = programsPerSlot * 56;
+    auto routes = solveStageRoutes(*table, ScopeHandoffCost{});
+    if (!routes)
+      FAIL() << llvm::toString(routes.takeError());
+    ASSERT_EQ(routes->allSimtFactorPlans.count(4), 1u);
+    const auto &plan = routes->allSimtFactorPlans.at(4);
+    EXPECT_DOUBLE_EQ(plan.logicalStageCycles.back(),
+                     group.resources.setup + (programsPerSlot / 4) * fullBody +
+                         (programsPerSlot % 4 ? tailBody : 0.0));
+  }
+}
+
+TEST(SimdSimtCostModelTest, RowwisePredicatedTailInterpolatesGmLoadRate) {
+  constexpr int64_t factor = 64;
+  auto profile = hardwareProfile();
+  profile.maximumSimtEstimationFactor = factor;
+  profile.simt.loadWarpInstructionsPerCycleByWarpCount = {
+      {2, 4.0}, {8, 16.0}, {32, 64.0}};
+  profile.simt.simtUniformLoadFillCycles = 7.0;
+  profile.simt.privateStackLoadInstructionsPerCycle = 1.0;
+  for (bool indirectMemory : {false, true}) {
+    auto stage = logicalStage("rowwise", StageCostModelKind::RowwiseReduction);
+    stage.simdLegal = false;
+    stage.legalSimtFactors = {1, factor};
+    stage.features.hasReduction = true;
+    stage.features.hasIndirectMemory = indirectMemory;
+    stage.features.insideAutoBlockifyV1Loop = true;
+    stage.workload.reductionOperations = 1;
+    stage.workload.reductionGeometryCounts[{4, 32, 32}] = 1;
+    stage.workload.loadBytes = 2048;
+    stage.workload.loadOperations = 1;
+    stage.workload.loadWarpInstructions = 16;
+    stage.workload.scalarLoadCount = 1;
+    stage.workload.privateStackLoadInstructions = 1;
+    auto table = evaluateOneStage(stage, profile);
+    if (!table)
+      FAIL() << llvm::toString(table.takeError());
+    const auto &group = table->stages.front().implementations.back();
+    ASSERT_EQ(group.implementation.superblockFactor, factor);
+    ASSERT_EQ(group.predicatedTailBodyCycles.size(), factor - 1);
+    EXPECT_DOUBLE_EQ(group.resources.genericGmLoadWarpInstructions, 16.0);
+    EXPECT_DOUBLE_EQ(group.resources.load, 7.0 + 1.0 + 16.0 / 64.0);
+
+    for (int64_t active = 1; active < factor; ++active) {
+      const double rate = 2.0 * std::clamp<int64_t>(active, 2, 32);
+      const double shuffle = std::max(active * (4 * 31.0 / 32), 10.0);
+      // Scalar latency and private-load rates keep their original prices.
+      const double expected =
+          7.0 + shuffle + active * (64 + 4 * 31 + 1.0 + 16.0 / rate);
+      EXPECT_NEAR(group.predicatedTailBodyCycles[active - 1], expected, 1e-9)
+          << "active warps: " << active << ", indirect: " << indirectMemory;
+    }
+  }
+}
+
+TEST(SimdSimtCostModelTest, DisjointLoadCreditKeepsIssuedWorkAndStartups) {
+  LogicalStage stage =
+      logicalStage("masked", StageCostModelKind::PartialContinuousTileMemory);
+  stage.features.hasIndirectMemory = true;
+  stage.workload.loadBytes = 1024;
+  stage.workload.loadOperations = 2;
+  stage.workload.loadWarpInstructions = 32;
+  stage.workload.recomputeIssueElements();
+  auto full = evaluateOneStage(stage);
+  if (!full)
+    FAIL() << llvm::toString(full.takeError());
+  stage.workload.complementaryLoadBytesCredit = 512;
+  stage.workload.complementaryLoadWarpServiceCredit = 16;
+  auto disjoint = evaluateOneStage(stage);
+  if (!disjoint)
+    FAIL() << llvm::toString(disjoint.takeError());
+  const auto &before = full->stages.front().implementations;
+  const auto &after = disjoint->stages.front().implementations;
+  ASSERT_EQ(before.size(), after.size());
+  for (size_t i = 0; i < before.size(); ++i) {
+    EXPECT_DOUBLE_EQ(after[i].resources.issue, before[i].resources.issue);
+    EXPECT_LT(after[i].resources.load, before[i].resources.load);
+    EXPECT_DOUBLE_EQ(after[i].resources.setup, before[i].resources.setup);
+  }
+}
+
+TEST(SimdSimtCostModelTest, IndependentScalarReadsShareGroupWait) {
+  mlir::MLIRContext context;
+  context.getOrLoadDialect<mlir::func::FuncDialect>();
+  context.getOrLoadDialect<mlir::triton::TritonDialect>();
+  auto module = mlir::parseSourceString<mlir::ModuleOp>(R"mlir(
+    module {
+      func.func @kernel(%base: !tt.ptr<i32>, %other: !tt.ptr<i32>,
+                        %offset: i32) {
+        %next = tt.addptr %base, %offset : !tt.ptr<i32>, i32
+        %a = tt.load %base : !tt.ptr<i32>
+        %b = tt.load %next : !tt.ptr<i32>
+        %c = tt.load %other : !tt.ptr<i32>
+        return
+      }
+    }
+  )mlir",
+                                                        &context);
+  ASSERT_TRUE(module);
+
+  auto stage = logicalStage("reads", StageCostModelKind::ScalarLoad);
+  stage.features.insideAutoBlockifyV1Loop = true;
+  stage.legalSimtFactors = {1, 4};
+  stage.workload = {};
+  stage.workload.scalarLoadCount = 2;
+  stage.workload.addressPatterns.resize(2);
+  for (auto &address : stage.workload.addressPatterns)
+    address.memoryOp = "tt.load";
+  auto function = module->lookupSymbol<mlir::func::FuncOp>("kernel");
+  llvm::SmallVector<mlir::Operation *> loads;
+  function.walk([&](mlir::triton::LoadOp op) { loads.push_back(op); });
+  ASSERT_EQ(loads.size(), 3u);
+  stage.operations = {loads[0], loads[1]};
+
+  auto profile = hardwareProfile();
+  profile.simd.mainScalarLoadFillCycles = 200;
+  profile.simd.mainScalarLoadOutstandingLines = 2;
+  profile.simt.simtUniformLoadFillCycles = 250;
+  profile.simt.simtUniformLoadGroupMaxReads = 2;
+  auto result = evaluateOneStage(stage, profile);
+  if (!result)
+    FAIL() << llvm::toString(result.takeError());
+  const auto &costs = result->stages.front().implementations;
+  ASSERT_EQ(costs.size(), 3u);
+  EXPECT_DOUBLE_EQ(costs[0].totalCycles, 200);
+  EXPECT_DOUBLE_EQ(costs[1].totalCycles, 250);
+  EXPECT_DOUBLE_EQ(costs[2].totalCycles, 250);
+  EXPECT_EQ(costs[2].predicatedTailBodyCycles,
+            (std::vector<double>{250, 250, 250}));
+
+  stage.operations = {loads[0], loads[2]};
+  auto differentBuffers = evaluateOneStage(stage, profile);
+  if (!differentBuffers)
+    FAIL() << llvm::toString(differentBuffers.takeError());
+  const auto &fallback = differentBuffers->stages.front().implementations;
+  EXPECT_DOUBLE_EQ(fallback[2].totalCycles, 1000);
+  EXPECT_TRUE(fallback[2].predicatedTailBodyCycles.empty());
+}
+
+TEST(SimdSimtCostModelTest, InactiveRowsOnlyReduceGenericWholeSimtLoadService) {
+  for (bool complementary : {false, true}) {
+    auto stage = logicalStage("masked", StageCostModelKind::RowwiseReduction);
+    stage.legalSimtFactors = {1, 8};
+    stage.features.hasReduction = true;
+    stage.features.hasIndirectMemory = complementary;
+    stage.features.insideAutoBlockifyV1Loop = true;
+    stage.workload.reductionOperations = 1;
+    stage.workload.reductionGeometryCounts[{4, 32, 32}] = 1;
+    stage.workload.loadBytes = complementary ? 8192 : 4096;
+    stage.workload.loadOperations = complementary ? 2 : 1;
+    stage.workload.loadWarpInstructions = complementary ? 128 : 64;
+    if (complementary) {
+      stage.workload.complementaryLoadBytesCredit = 4096;
+      stage.workload.complementaryLoadWarpServiceCredit = 64;
+    }
+    auto baseline = evaluateOneStage(stage);
+    if (!baseline)
+      FAIL() << llvm::toString(baseline.takeError());
+
+    stage.workload.inactiveRowLoadWarpServiceCredit = 16;
+    auto masked = evaluateOneStage(stage);
+    if (!masked)
+      FAIL() << llvm::toString(masked.takeError());
+    const auto &before = baseline->stages.front().implementations;
+    const auto &after = masked->stages.front().implementations;
+    ASSERT_EQ(before.size(), 3u);
+    ASSERT_EQ(after.size(), before.size());
+    for (size_t i = 0; i < before.size(); ++i) {
+      EXPECT_DOUBLE_EQ(after[i].resources.issue, before[i].resources.issue);
+      if (after[i].implementation.mode == StageMode::SIMD) {
+        EXPECT_DOUBLE_EQ(after[i].totalCycles, before[i].totalCycles);
+      } else {
+        EXPECT_DOUBLE_EQ(before[i].resources.genericGmLoadWarpInstructions, 64);
+        EXPECT_DOUBLE_EQ(after[i].resources.genericGmLoadWarpInstructions, 48);
+      }
+    }
+  }
 }

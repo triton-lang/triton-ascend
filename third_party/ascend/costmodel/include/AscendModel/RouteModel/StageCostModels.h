@@ -319,6 +319,8 @@ struct StageModeProfile {
   double simtUniformLoadPrepCycles = 0.0;
   double simtUniformLoadFillCycles = 0.0;
   double simtUniformLoadDiffLineIssueCycles = 0.0;
+  /// Maximum scalar reads per program eligible for shared SIMT group latency.
+  double simtUniformLoadGroupMaxReads = 0.0;
   double mte3StorePrepCycles = 0.0;
   double mte3StoreFillCycles = 0.0;
   double simtUniformStoreBaseCycles = 0.0;
@@ -609,10 +611,14 @@ struct StageModeProfile {
 };
 
 class IndirectMemoryParameters;
+class ContiguousMemoryParameters;
 
 struct HardwareProfile {
   std::shared_ptr<const IndirectMemoryParameters> indirectMemoryParameters;
+  std::shared_ptr<const ContiguousMemoryParameters> contiguousMemoryParameters;
   std::optional<ReductionProfile> reductionProfile;
+  int64_t logicalProgramCountHint = 0;
+  int64_t physicalCoreCountHint = 0;
   std::string profileVersion;
   std::string target;
   /// Explicit opt-in to a target-specific random-address, matched-ALU fit.

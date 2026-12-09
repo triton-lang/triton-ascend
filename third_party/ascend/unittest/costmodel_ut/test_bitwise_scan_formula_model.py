@@ -53,8 +53,8 @@ def test_both_routes_use_fitted_completion(tmp_path, operation, reverse):
 
 def local_profile(tmp_path):
     profile = json.loads(PROFILE.read_text())
-    for key in ('microbenchmark_profile', 'indirect_memory_profile', 'reduction_profile', 'prefixscan_profile',
-                'bitwise_scan_profile'):
+    for key in ('microbenchmark_profile', 'indirect_memory_profile', 'contiguous_memory_profile', 'reduction_profile',
+                'prefixscan_profile', 'bitwise_scan_profile'):
         if key in profile:
             profile[key] = str((PROFILE.parent / profile[key]).resolve())
     asset = tmp_path / 'bitwise.json'

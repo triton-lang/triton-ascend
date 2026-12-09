@@ -1,6 +1,8 @@
 Atomic Ops
 ==========
 
+Update shared memory locations atomically when multiple programs may access the same address.
+
 .. currentmodule:: triton.language
 
 .. autosummary::

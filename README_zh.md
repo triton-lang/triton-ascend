@@ -1,12 +1,12 @@
 <!-- markdownlint-disable-file MD041 -->
 
 <h3 align="center"><font size="6">
-Triton-Ascend
+Triton Ascend
 </font></h3>
 
 <p align="center">
   <a href="https://deepwiki.com/triton-lang/triton-ascend">
-    <img src="https://deepwiki.com/badge.svg" alt="Ask AI on DeepWiki">
+    <img src="https://img.shields.io/badge/DeepWiki-Ask_AI-_.svg?style=flat&color=0052D9&labelColor=000000&logo=data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACwAAAAyCAYAAAAnWDnqAAAAAXNSR0IArs4c6QAAA05JREFUaEPtmUtyEzEQhtWTQyQLHNak2AB7ZnyXZMEjXMGeK/AIi+QuHrMnbChYY7MIh8g01fJoopFb0uhhEqqcbWTp06/uv1saEDv4O3n3dV60RfP947Mm9/SQc0ICFQgzfc4CYZoTPAswgSJCCUJUnAAoRHOAUOcATwbmVLWdGoH//PB8mnKqScAhsD0kYP3j/Yt5LPQe2KvcXmGvRHcDnpxfL2zOYJ1mFwrryWTz0advv1Ut4CJgf5uhDuDj5eUcAUoahrdY/56ebRWeraTjMt/00Sh3UDtjgHtQNHwcRGOC98BJEAEymycmYcWwOprTgcB6VZ5JK5TAJ+fXGLBm3FDAmn6oPPjR4rKCAoJCal2eAiQp2x0vxTPB3ALO2CRkwmDy5WohzBDwSEFKRwPbknEggCPB/imwrycgxX2NzoMCHhPkDwqYMr9tRcP5qNrMZHkVnOjRMWwLCcr8ohBVb1OMjxLwGCvjTikrsBOiA6fNyCrm8V1rP93iVPpwaE+gO0SsWmPiXB+jikdf6SizrT5qKasx5j8ABbHpFTx+vFXp9EnYQmLx02h1QTTrl6eDqxLnGjporxl3NL3agEvXdT0WmEost648sQOYAeJS9Q7bfUVoMGnjo4AZdUMQku50McDcMWcBPvr0SzbTAFDfvJqwLzgxwATnCgnp4wDl6Aa+Ax283gghmj+vj7feE2KBBRMW3FzOpLOADl0Isb5587h/U4gGvkt5v60Z1VLG8BhYjbzRwyQZemwAd6cCR5/XFWLYZRIMpX39AR0tjaGGiGzLVyhse5C9RKC6ai42ppWPKiBagOvaYk8lO7DajerabOZP46Lby5wKjw1HCRx7p9sVMOWGzb/vA1hwiWc6jm3MvQDTogQkiqIhJV0nBQBTU+3okKCFDy9WwferkHjtxib7t3xIUQtHxnIwtx4mpg26/HfwVNVDb4oI9RHmx5WGelRVlrtiw43zboCLaxv46AZeB3IlTkwouebTr1y2NjSpHz68WNFjHvupy3q8TFn3Hos2IAk4Ju5dCo8B3wP7VPr/FGaKiG+T+v+TQqIrOqMTL1VdWV1DdmcbO8KXBz6esmYWYKPwDL5b5FA1a0hwapHiom0r/cKaoqr+27/XcrS5UwSMbQAAAABJRU5ErkJggg==" alt="Ask AI on DeepWiki">
   </a>
 </p>
 
@@ -22,22 +22,22 @@ Triton-Ascend
 
 ## 🔥 最新消息
 
-- [2026.10.29]Triton-Ascend 3.6.0.post2正式版本上线
-- [2026.10.15]Triton-Ascend 3.2.2.post2及3.6.0正式版本上线
-- [2026.07.31]Triton-Ascend 3.2.2正式版本上线
-- [2026.04.30]Triton-Ascend 3.2.1正式版本上线
-- [2026.01.20]Triton-Ascend 3.2.0正式版本上线
+- [2026.10.29]Triton Ascend 3.6.0.post2正式版本上线
+- [2026.10.15]Triton Ascend 3.2.2.post2及3.6.0正式版本上线
+- [2026.07.31]Triton Ascend 3.2.2正式版本上线
+- [2026.04.30]Triton Ascend 3.2.1正式版本上线
+- [2026.01.20]Triton Ascend 3.2.0正式版本上线
 
 <div style="margin-left:1em">
 <details>
 <summary>更多最新消息</summary>
 
-- [2025.11.14]Triton-Ascend 3.2.0rc4预发布版本上线：<br>- [扩展tt.fp_to_fp接口，新增对FP8的类型转换支持](https://gitcode.com/Ascend/triton-ascend/pull/891) <br>- [新增scatter_ub_to_out接口，支持从UB到GM的高效数据分散操作](https://gitcode.com/Ascend/triton-ascend/pull/864)
+- [2025.11.14]Triton Ascend 3.2.0rc4预发布版本上线：<br>- [扩展tt.fp_to_fp接口，新增对FP8的类型转换支持](https://gitcode.com/Ascend/triton-ascend/pull/891) <br>- [新增scatter_ub_to_out接口，支持从UB到GM的高效数据分散操作](https://gitcode.com/Ascend/triton-ascend/pull/864)
 - [2025.09.30]完善Scan/Sort类Triton Python API，支持非连续访存，完成vLLM、SGLang开源仓中重点Triton算子适配
-- [2025.09.19]支持Triton-Ascend [nightly包](https://test.pypi.org/project/triton-ascend/#history)提取
-- [2025.08.15]完善Atomic类Triton Python API支持，完成Flaggems开源仓重点Triton算子适配，提供Matmul等简单算子高性能实现参考用例
+- [2025.09.19]支持Triton Ascend [nightly包](https://test.pypi.org/project/triton-ascend/#history)提取
+- [2025.08.15]完善Atomic类Triton Python API支持，完成FlagGems开源仓重点Triton算子适配，提供Matmul等简单算子高性能实现参考用例
 - [2025.06.30]支持85% Triton Python API，支持连续访存，覆盖基本使用场景需求
-- [2025.05.20]Triton-Ascend开源，Gitcode代码仓Alive！
+- [2025.05.20]Triton Ascend开源，GitCode代码仓Alive！
 
 </details>
 </div>
@@ -46,7 +46,7 @@ Triton-Ascend
 
 ## 介绍
 
-**Triton-Ascend**是适配华为昇腾处理器的Triton优化版本，用于高效进行核函数自动调优、算子编译及部署，通过兼容Triton核心语法并针对华为昇腾NPU特性进行深度优化，能够帮助用户在华为昇腾平台上快速开发和部署高性能计算任务。
+**Triton Ascend**是适配华为昇腾处理器的Triton优化版本，用于高效进行核函数自动调优、算子编译及部署，通过兼容Triton核心语法并针对华为昇腾NPU特性进行深度优化，能够帮助用户在华为昇腾平台上快速开发和部署高性能计算任务。
 
 ## 📖 快速安装
 
@@ -64,13 +64,13 @@ Triton-Ascend
 
 确定Python、CANN和TorchNPU软件版本并安装，软件包安装和源码编译安装均需要先完成这一步。
 
-- Python版本选择：py3.10-py3.13 均可。
+- Python版本选择：支持3.10-3.13，推荐3.11（详见[版本说明表](./docs/zh/release_note.md#version-compatibility-matrix)）。
 
-- CANN版本选择：可以访问华为昇腾社区官网，根据其提供的<a href="https://www.hiascend.com/cann/download" style="text-decoration: none; color: #0066cc;">社区软件安装指引</a>完成CANN的安装与配置。建议下载安装 9.2.0 版本。
+- CANN版本选择：可以访问华为昇腾社区官网，根据其提供的<a href="https://www.hiascend.com/cann/download" style="text-decoration: none; color: #0066cc;">社区软件安装指引</a>完成CANN的安装与配置。建议下载安装9.2.0版本。
 
 - TorchNPU版本选择：当前配套的TorchNPU版本为2.10.0.post7。
 
-### 访问华为昇腾NPU
+### 华为昇腾NPU资源访问
 
 若需要访问华为昇腾NPU算力资源进行开发或测试，请进入HiDevLab平台的[HiDevLab-在线开发](https://hidevlab.huawei.com/online-develop-intro)页面申请并使用算力。
 
@@ -88,6 +88,8 @@ pip install triton-ascend --extra-index-url=https://mirrors.huaweicloud.com/asce
 ```bash
 pip install triton-ascend --extra-index-url=https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly
 ```
+
+> 注意：若已安装正式版`triton-ascend`，pip可能提示`Requirement already satisfied`并保留旧版本。请先执行`pip uninstall -y triton-ascend triton`，或在命令中显式指定nightly版本。
 
 所有Nightly包可在[历史列表](https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly/triton-ascend/)中查看。
 
@@ -119,7 +121,7 @@ git checkout main
 pip install -e . --extra-index-url=https://repo.huaweicloud.com/repository/pypi/simple
 ```
 
-> 提示：`pip install` 传入 `--no-build-isolation` 参数，可加快无变更构建速度。
+> 提示：`pip install`传入`--no-build-isolation`参数，可加快无变更构建速度。
 
 #### 自定义LLVM构建（可选）
 
@@ -204,16 +206,9 @@ docker build \
 - 根据该镜像启动容器，可以参考下面的命令：
 
 ```bash
-docker run -u 0 -dit --shm-size=512g --name=triton-ascend_container --net=host --privileged \
+docker run -u 0 -dit --shm-size=512g --name=triton-ascend_container \
 --security-opt seccomp=unconfined \
 --device=/dev/davinci0 \
---device=/dev/davinci1 \
---device=/dev/davinci2 \
---device=/dev/davinci3 \
---device=/dev/davinci4 \
---device=/dev/davinci5 \
---device=/dev/davinci6 \
---device=/dev/davinci7 \
 --device=/dev/davinci_manager \
 --device=/dev/devmm_svm \
 --device=/dev/hisi_hdc \
@@ -261,6 +256,6 @@ docker exec -u root -it triton-ascend_container /bin/bash
 
 ## 🤝 社区与贡献
 
-- 欢迎参与Triton-Ascend的开发及代码贡献，详情请参阅 [贡献指南](./docs/zh/community/CONTRIBUTING_zh.md)。
+- 欢迎参与Triton-Ascend的开发及代码贡献，详情请参阅[贡献指南](./docs/zh/community/CONTRIBUTING.md)。
 
 - 请通过[Issue](https://github.com/triton-lang/triton-ascend/issues)来反馈遇到的任何Bug。

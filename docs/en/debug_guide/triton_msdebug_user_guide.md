@@ -1,7 +1,5 @@
 # Triton msDebug User Guide
 
-## Introduction
-
 msDebug debugs device programs running on Ascend NPUs. It supports source breakpoints, stepping, variable and memory inspection, register reads, core switching, execution-state queries, and analysis of core dumps from failed operators.
 
 Use msDebug to investigate:
@@ -37,7 +35,7 @@ msDebug does not debug Triton compiler passes themselves. If compilation fails b
 
 ### Generating Debug Information for a Triton Kernel
 
-To enable msDebug support in Triton-Ascend, set the following environment variables:
+To enable msDebug support in Triton Ascend, set the following environment variables:
 
 ```bash
 export LLVM_EXTRACT_DI_LOCAL_VARIABLES=1
@@ -59,7 +57,7 @@ The current implementation passes `--enable-debug-info=true` and `--enable-debug
 - For initial troubleshooting, disable autotuning and use fixed compilation parameters such as `BLOCK_SIZE` and `num_warps`.
 - Online msDebug sessions and exception dumps may conflict when using the same debug channel. Do not enable both at once.
 - Optimizations can change variable lifetimes. Enabling variable debug information does not guarantee that every source variable is available at every stop.
-- Use compatible versions of msDebug, CANN, the driver, firmware, hardware, and Triton-Ascend.
+- Use compatible versions of msDebug, CANN, the driver, firmware, hardware, and Triton Ascend.
 
 For an official introduction, see the [msDebug Quick Start](https://www.hiascend.com/document/detail/zh/mindstudio/latest/msOT/Operatordevelopmenttools/docs/zh/quick_start/msdebug_quick_start.md).
 
@@ -67,7 +65,7 @@ For an official introduction, see the [msDebug Quick Start](https://www.hiascend
 
 The official msDebug documentation lists Ascend A2, A3, 310P, and 950 series products. The available features depend on the msDebug, driver, and CANN versions.
 
-For Triton workloads, also confirm that the Triton-Ascend backend supports the target chip. Check the architecture in compiler logs, kernel dump metadata, or the Triton backend target information.
+For Triton workloads, also confirm that the Triton Ascend backend supports the target chip. Check the architecture in compiler logs, kernel dump metadata, or the Triton backend target information.
 
 Support may differ for SIMD, SIMT, AIC, AIV, core dumps, and local-variable inspection. Refer to the installed msDebug version's `help` output and release notes for the features described in this guide.
 
@@ -80,7 +78,7 @@ Support may differ for SIMD, SIMT, AIC, AIV, core dumps, and local-variable insp
 | `continue` | `c` | Resume execution from a breakpoint | `c` |
 | `print <variable>` | `p` | Print a variable available at the current PC | `p x` |
 | `frame variable` | `var` | Print local variables in the current scope | `var` |
-| `memory read` | `x` | Read memory such as GM or UB | `x -m UB -f float32[] 0x600 -s 128 -c 1` |
+| `memory read` | `x` | Read memory such as GM or UB | `x -m UB -f float32 0x600 -s 128 -c 1` |
 | `thread step-over` | `n` | Step to the next executable source line | `n` |
 | `thread step-in` | `s` | Attempt to step into a function | `s` |
 | `thread step-out` | `finish` | Run until the current function returns | `finish` |
@@ -112,7 +110,7 @@ Common `memory read` options:
 | Option | Meaning |
 |---|---|
 | `-m` | Memory type, such as `GM`, `UB`, `L0A`, `L0B`, `L0C`, or `L1` |
-| `-f` | Display data type, such as `float16[]`, `float32[]`, or `int32_t[]` |
+| `-f` | Display data type, such as `float16[]`, `float32`, or `int32_t[]` |
 | `-s` | Bytes printed per row |
 | `-c` | Number of rows to print |
 | `-E` / `--offset` | Number of elements to skip before printing |
@@ -128,7 +126,7 @@ Format names may differ between versions. Check the installed version before use
 
 ### Preparing a Triton Debugging Example
 
-The following vector addition illustrates the workflow. Save it as `triton_msdebug_demo.py`:
+Each program adds up to `BLOCK_SIZE` elements of two vectors. The mask protects the four-element input in the example. Save the example as `triton_msdebug_demo.py`:
 
 ```python
 import torch
@@ -148,12 +146,12 @@ def add_kernel(
     block_start = pid * BLOCK_SIZE
     offsets = block_start + tl.arange(0, BLOCK_SIZE)
 
-    x = tl.load(x_ptr + offsets)
-    y = tl.load(y_ptr + offsets)
+    x = tl.load(x_ptr + offsets, mask=offsets < n_elements, other=0.0)  # BREAK_X: Set a device breakpoint here.
+    y = tl.load(y_ptr + offsets, mask=offsets < n_elements, other=0.0)
 
     output = x + y
 
-    tl.store(output_ptr + offsets, output)
+    tl.store(output_ptr + offsets, output, mask=offsets < n_elements)
 
 
 def vector_add(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
@@ -206,7 +204,7 @@ Typical output:
 msdebug 26.0.0
 (msdebug) target create "python"
 Current executable set to '/usr/local/python3.11.13/bin/python' (x86_64).
-(msdebug) settings set -- target.run-args  "multibuffer.py"
+(msdebug) settings set -- target.run-args "triton_msdebug_demo.py"
 Cannot read termcap database;
 using dumb terminal settings.
 (msdebug)
@@ -255,10 +253,10 @@ msDebug can set breakpoints on specific lines of Triton Python kernel source cod
 
 #### Setting a Line Breakpoint
 
-Assume the line marked `BREAK_X` is line 13:
+Replace `<BREAK_X-line-number>` with the line number of the `BREAK_X` comment in your saved script.
 
 ```text
-(msdebug) b triton_msdebug_demo.py:13
+(msdebug) b triton_msdebug_demo.py:<BREAK_X-line-number>
 Breakpoint 1: no locations (pending on future shared library load).
 WARNING:  Unable to resolve breakpoint to any actual locations.
 (msdebug) r
@@ -289,11 +287,11 @@ A pending breakpoint means that the device module containing the source line has
 
 ## Inspecting Memory and Variables
 
-### Overview
+### Where Triton Variables Are Stored
 
 A Triton source variable may reside in registers, UB, or GM, or exist only as a compiler SSA value with no fixed memory address. At a breakpoint, msDebug can print variables available at the current PC and read memory for the core in focus.
 
-### Notes
+### Variable Availability and Memory Read Limits
 
 - For `p x` to succeed, `kernel.o` must contain both the variable DIE and a location valid at the current PC.
 - Hitting a source breakpoint confirms that `.debug_line` works, but does not guarantee that variable locations exist.
@@ -305,14 +303,14 @@ A Triton source variable may reside in registers, UB, or GM, or exist only as a 
 - The `-f` format must match the actual element type. The default display is hexadecimal.
 - Without `-c`, the default is `4` rows. Without `-s`, the default is `128` bytes per row.
 
-### Examples
+### Printing Variables and Reading Memory
 
 #### Printing Specific Variables
 
 ```text
 (msdebug) p x
 (msdebug) p y
-(msdebug) p z
+(msdebug) p output
 ```
 
 When variable information is available, msDebug displays the value, address, or storage location. If it shows `<unavailable>`, check whether the current PC is within the variable's valid range.
@@ -327,19 +325,19 @@ Compiled Triton variable names may differ from Python source names, and some var
 
 #### Reading UB Using a Triton Variable
 
-On versions that support variable-name resolution, use:
+If a variable name resolves to a valid UB offset at the current breakpoint, you can use it to read memory:
 
 ```text
 (msdebug) x -m UB -f float32 x
-(msdebug) x -m UB -f float32 z -s 32
+(msdebug) x -m UB -f float32 output -s 32
 ```
 
-If `x` represents 128 `float32` elements, `-s 32` prints 32 bytes per row, or eight `float32` values. You may see four or more rows; the total amount depends on the variable debug information and command arguments.
+The second command reads 32 bytes per row, or eight `float32` values. With `-c` omitted, it reads four rows by default, for a total of 128 bytes.
 
 #### Reading a Known UB Address
 
 ```text
-(msdebug) x -m UB -f float32[] 0x600 -s 128 -c 1
+(msdebug) x -m UB -f float32 0x600 -s 128 -c 1
 ```
 
 This reads from UB offset `0x600` on the core in focus, interpreting the data as `float32`. It prints one row of 128 bytes, or at most 32 `float32` elements.
@@ -347,7 +345,7 @@ This reads from UB offset `0x600` on the core in focus, interpreting the data as
 #### Reading a Known GM Address
 
 ```text
-(msdebug) x -m GM -f float32[] 0x00001240c0037000 -s 128 -c 2
+(msdebug) x -m GM -f float32 0x00001240c0037000 -s 128 -c 2
 ```
 
 This prints two rows of 128 bytes from the specified GM address in `float32` format.
@@ -355,7 +353,7 @@ This prints two rows of 128 bytes from the specified GM address in `float32` for
 To skip elements from the starting address, use:
 
 ```text
-(msdebug) x -m GM -f float32[] 0x00001240c0037000 -s 128 -c 1 -E 16
+(msdebug) x -m GM -f float32 0x00001240c0037000 -s 128 -c 1 -E 16
 ```
 
 #### Handling the Default Read Limit
@@ -374,17 +372,17 @@ For a single forced read, use `--force` as described by the installed version's 
 
 Verify the address, element type, and read range before increasing the limit.
 
-#### Addresses and PC Lifetimes of `x`, `y`, and `z`
+#### Addresses and PC Lifetimes of `x`, `y`, and `output`
 
 The following is a typical, but not guaranteed, lifetime:
 
-| Stop Position | `x` | `y` | `z` |
+| Stop Position | `x` | `y` | `output` |
 |---|---|---|---|
 | Before `tl.load(x)` | Not yet produced | Not yet produced | Not yet produced |
 | After `tl.load(x)` | May be in registers or UB | Not yet produced | Not yet produced |
 | After `tl.load(y)` | May be available | May be available | Not yet produced |
-| After `z = x + y` | May still be available, or storage may be reused | May still be available, or storage may be reused | May be in registers or UB |
-| After `tl.store(z)` | May be unavailable | May be unavailable | May be unavailable, or only the GM output may remain |
+| After `output = x + y` | May still be available, or storage may be reused | May still be available, or storage may be reused | May be in registers or UB |
+| After `tl.store` | May be unavailable | May be unavailable | May be unavailable, or only the GM output may remain |
 
 At successive stops, try:
 
@@ -392,7 +390,7 @@ At successive stops, try:
 (msdebug) n
 (msdebug) p x
 (msdebug) p y
-(msdebug) p z
+(msdebug) p output
 (msdebug) register read -a
 ```
 
@@ -418,11 +416,11 @@ For official memory commands and options, see [Memory and Variable Inspection](h
 
 ## Single-Stepping
 
-### Overview
+### Stepping Commands
 
 After hitting a source breakpoint, use `n`, `s`, and `finish` to control execution on the core in focus.
 
-### Notes
+### Source Lines and Core Synchronization
 
 - Triton Python functions undergo inlining and multiple lowering stages. `s` may not enter a Python-level function.
 - One Python statement may map to several device instructions, so execution may stop on the same source line more than once.
@@ -432,7 +430,7 @@ After hitting a source breakpoint, use `n`, `s`, and `finish` to control executi
 - Stepping applies to the core marked with `*`; other cores may remain at the original breakpoint.
 - If the kernel uses synchronization instructions, advancing only one core can cause it to wait. Inspect the PCs of all cores.
 
-### Examples
+### Stepping Through a Triton Kernel
 
 #### Step Over
 
@@ -485,11 +483,11 @@ A changing PC usually means that the debugger is executing different device inst
 
 ## Interrupting Execution
 
-### Overview
+### When to Interrupt a Kernel
 
 If a Triton kernel does not return for a long time, press `Ctrl+C` to interrupt the program launched in msDebug and inspect where it stopped.
 
-### Notes
+### Debugging Limits After an Interrupt
 
 - You can only interrupt a program launched by the current msDebug session.
 - A hang may be caused by an infinite loop, inter-core synchronization, an event wait, or incorrect control flow.
@@ -520,11 +518,11 @@ Exit after collecting the information:
 
 ## Switching Cores
 
-### Overview
+### How Core Selection Affects Debugging
 
 Switch the debugging focus to a specific AIV or AIC core. Source positions, registers, and local-memory operations such as UB reads then refer to the newly selected core.
 
-### Examples
+### Listing and Selecting AIV and AIC Cores
 
 List the current cores:
 
@@ -561,7 +559,7 @@ Triton `program_id` values/blocks are scheduled onto device cores. Query the map
 (msdebug) ascend info blocks -d
 ```
 
-Before reading per-core data, run:
+Switch to the target AIV and print `x`. Run the last command if `x` resolves to a valid UB offset on that core at the current breakpoint:
 
 ```text
 (msdebug) ascend aiv <core-id>
@@ -575,11 +573,11 @@ For official guidance, see [Core Switching](https://www.hiascend.com/document/de
 
 ## Inspecting Program State
 
-### Overview
+### Registers on the Selected Core
 
 At a normal breakpoint or a stepping stop, read the registers of the core in focus to inspect the PC, general-purpose registers, and status registers.
 
-### Examples
+### Reading the Program Counter and Other Registers
 
 Read all available registers:
 
@@ -610,11 +608,11 @@ An invalid register name produces an error. Use `register read -a` to check whic
 
 ## Displaying Debug Information
 
-### Overview
+### Kernel Execution Context
 
 Query the current kernel's device, stream, task, block, core, and stop reason.
 
-### Examples
+### Querying Devices, Cores, Tasks, Streams, and Blocks
 
 #### Device Information
 
@@ -671,11 +669,11 @@ Use this to identify the target kernel's stream and core type.
 
 ## Switching SIMT Threads
 
-### Overview
+### Requirements for SIMT Thread Debugging
 
 If the target Triton kernel executes in a SIMT mode supported by msDebug on the current chip and backend, you can query and switch SIMT threads. This section does not apply to SIMD kernels or versions without SIMT debugging support.
 
-### Examples
+### Listing and Selecting SIMT Threads
 
 List threads:
 
@@ -701,11 +699,11 @@ If the command is unsupported or no thread information is available, first check
 
 ## Analyzing Exception Core Dumps
 
-### Overview
+### When to Use an Operator Core Dump
 
 An NPU hardware exception can generate an operator core dump for offline inspection of the affected core, PC, registers, and part of memory. This is useful when online breakpoints cannot reliably reproduce the issue or the program has already terminated with an error.
 
-### Notes
+### Core Dump Requirements and Limitations
 
 - Do not run online msDebug while exception dumping is enabled.
 - Use the `kernel.o` that exactly matches the failed execution whenever possible.
@@ -714,7 +712,7 @@ An NPU hardware exception can generate an operator core dump for offline inspect
 - The exception PC is generally more reliable than ordinary data. Start with the PC, stop reason, and disassembly.
 - The official documentation describes `bt` primarily for core dumps, with accuracy guaranteed only for certain hardware-exception stop reasons.
 
-### Examples
+### Collecting and Inspecting a Core Dump
 
 #### Generating an Operator Core File
 
@@ -886,7 +884,7 @@ llvm-dwarfdump --debug-line "$KERNEL_O" > dwarf-line.txt
 llvm-dwarfdump --debug-loc "$KERNEL_O" > dwarf-locations.txt
 ```
 
-When reporting a Triton-Ascend debugging issue, include a minimal Python example, version information, environment variables, the exact matching `kernel.o`, the DWARF output above, msDebug session logs, the target device/core/block, and the actual stop PC.
+When reporting a Triton Ascend debugging issue, include a minimal Python example, version information, environment variables, the exact matching `kernel.o`, the DWARF output above, msDebug session logs, the target device/core/block, and the actual stop PC.
 
 ## References
 

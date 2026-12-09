@@ -43,16 +43,19 @@ def _is_a6_target(_semantic) -> bool:
 
 
 # A2/A3 CCE workspace ABI tuples contain:
-# (row count, storage dtype, operation-sized rows).
+# (row count, storage dtype, operation-sized rows[, minimum row size]).
 # Sizes are element counts. Fixed rows contain 64 lanes; operation-sized
 # rows are rounded to 8 elements to keep 32-bit row starts 32-byte aligned.
-def _libdevice_elementwise(lib_name, lib_path, args, arg_type_symbol_dict, is_pure, workspace, _semantic=None):
+def _libdevice_elementwise(lib_name, lib_path, args, arg_type_symbol_dict, is_pure, workspace, _semantic=None, *,
+                           max_workspace_row_size=None):
     if _is_a3_target(_semantic):
-        return _extern_elementwise(lib_name, lib_path, args, arg_type_symbol_dict, is_pure, workspace, _semantic)
+        return _extern_elementwise(lib_name, lib_path, args, arg_type_symbol_dict, is_pure, workspace, _semantic,
+                                   max_workspace_row_size=max_workspace_row_size)
     return core.extern_elementwise(lib_name, lib_path, args, arg_type_symbol_dict, is_pure=is_pure, _semantic=_semantic)
 
 
-def _extern_elementwise(lib_name, lib_path, args, arg_type_symbol_dict, is_pure, workspace, _semantic=None):
+def _extern_elementwise(lib_name, lib_path, args, arg_type_symbol_dict, is_pure, workspace, _semantic=None, *,
+                        max_workspace_row_size=None):
     args = [_semantic.to_tensor(arg) for arg in args]
     result = core.extern_elementwise(lib_name, lib_path, args, arg_type_symbol_dict, is_pure=is_pure,
                                      _semantic=_semantic)
@@ -63,12 +66,16 @@ def _extern_elementwise(lib_name, lib_path, args, arg_type_symbol_dict, is_pure,
         if workspace is None:
             return result
 
-    rows, dtype, operation_sized = workspace
+    rows, dtype, operation_sized, *minimum_size = workspace
     extent = 64
     if operation_sized:
         # Frontend block shapes are static, and include the broadcasted result.
         elements = result.type.numel if result.type.is_block() else 1
         extent = ((elements + 7) // 8) * 8
+        if minimum_size and extent < minimum_size[0]:
+            extent = minimum_size[0]
+        if max_workspace_row_size is not None and extent > max_workspace_row_size:
+            extent = max_workspace_row_size
     builder = _semantic.builder
     result.handle.set_attr("extra_buffers_types", builder.get_type_array_attr([dtype.to_ir(builder)]))
     result.handle.set_attr("extra_buffers_sizes", builder.get_i64_array_attr([rows * extent]))
@@ -296,10 +303,11 @@ def tan(arg0, _semantic=None):
     :rtype: ``float32``
     """
     arg0 = _semantic.to_tensor(arg0)
-    if (_is_a5_target(_semantic) or _is_a6_target(_semantic)) and arg0.dtype == core.dtype("fp32"):
-        return core.extern_elementwise("", "", [arg0], {
+    if ((_is_a5_target(_semantic) or _is_a3_target(_semantic) or _is_a6_target(_semantic))
+            and arg0.dtype == core.dtype("fp32")):
+        return _libdevice_elementwise("", "", [arg0], {
             (core.dtype("fp32"), ): ("__hmf_tan_fp32", core.dtype("fp32")),
-        }, is_pure=True, _semantic=_semantic)
+        }, is_pure=True, workspace=(8, core.float32, True), _semantic=_semantic)
     return core.extern_elementwise(
         "", "", [arg0], {
             (core.dtype("fp32"), ): ("__hmf_tanf", core.dtype("fp32")),
@@ -331,12 +339,14 @@ def atan(arg0, _semantic=None):
 
 
 @core.extern
-def tanh(arg0, _semantic=None):
+def tanh(arg0, high_precision=False, _semantic=None):
     """
     Computes the hyperbolic tangent of input parameter x.
 
     :param arg0: ``x``. Supported dtype(s): ``float32``.
     :type arg0: scalar or tl.tensor
+    :param high_precision: Compile-time boolean for float32 inputs on A5. Defaults to ``False``
+        (``fast_tanh_fp32``). Set to ``True`` to use ``tanh_fp32``.
     :return: The hyperbolic tangent of input x.
     :rtype: ``float32``
     """
@@ -345,12 +355,21 @@ def tanh(arg0, _semantic=None):
     if original_dtype == core.dtype("bf16"):
         arg0 = _semantic.cast(arg0, core.float32)
 
+    high_precision = core._unwrap_if_constexpr(high_precision)
+    if not isinstance(high_precision, bool):
+        raise TypeError("libdevice.tanh high_precision must be a bool argument")
+
     if _is_a3_target(_semantic) and original_dtype == core.dtype("fp32"):
         res = _libdevice_elementwise("", "", [arg0], {
             (core.dtype("fp32"), ): ("__hmf_tanh_fp32", core.dtype("fp32")),
         }, is_pure=True, workspace=(1, core.float32, True), _semantic=_semantic)
     else:
-        if (_is_a5_target(_semantic) or _is_a6_target(_semantic)) and original_dtype == core.dtype("fp32"):
+        if _is_a5_target(_semantic) and original_dtype == core.dtype("fp32"):
+            symbol = "__hmf_tanh_fp32" if high_precision else "__hmf_fast_tanh_fp32"
+            dispatch = {
+                (core.dtype("fp32"), ): (symbol, core.dtype("fp32")),
+            }
+        elif _is_a6_target(_semantic) and original_dtype == core.dtype("fp32"):
             dispatch = {
                 (core.dtype("fp32"), ): ("__hmf_tanh_fp32", core.dtype("fp32")),
             }
@@ -376,10 +395,11 @@ def ilogb(arg0, _semantic=None):
     :rtype: ``float32``
     """
     arg0 = _semantic.to_tensor(arg0)
-    if (_is_a5_target(_semantic) or _is_a6_target(_semantic)) and arg0.dtype == core.dtype("fp32"):
-        return core.extern_elementwise("", "", [arg0], {
+    if ((_is_a5_target(_semantic) or _is_a3_target(_semantic) or _is_a6_target(_semantic))
+            and arg0.dtype == core.dtype("fp32")):
+        return _libdevice_elementwise("", "", [arg0], {
             (core.dtype("fp32"), ): ("__hmf_ilogb_fp32", core.dtype("fp32")),
-        }, is_pure=True, _semantic=_semantic)
+        }, is_pure=True, workspace=(6, core.int32, True), _semantic=_semantic)
     return core.extern_elementwise(
         "", "", [arg0], {
             (core.dtype("fp32"), ): ("__hmf_ilogbf", core.dtype("fp32")),
@@ -471,7 +491,7 @@ def pow(arg0, arg1, _semantic=None):
                                              or _is_a6_target(_semantic)):
         return _libdevice_elementwise("", "", [arg0, arg1], {
             (core.dtype("fp32"), core.dtype("fp32")): ("__hmf_pow_fp32", core.dtype("fp32")),
-        }, is_pure=True, workspace={"__hmf_pow_fp32": (8, core.float32, False)}, _semantic=_semantic)
+        }, is_pure=True, workspace=(5, core.float32, True), _semantic=_semantic, max_workspace_row_size=4096)
     return core.extern_elementwise(
         "", "", [arg0, arg1], {
             (core.dtype("fp32"), core.dtype("fp32")): ("__hmf_powf", core.dtype("fp32")),
@@ -564,7 +584,7 @@ def clz(arg0, _semantic=None):
         core.static_assert(False)
     return _libdevice_elementwise("", "", [arg0], {
         (core.dtype("int32"), ): ("__hmf_clz_i32", core.dtype("int32")),
-    }, is_pure=True, workspace=(9, core.int32, True), _semantic=_semantic)
+    }, is_pure=True, workspace=(1, core.int32, True), _semantic=_semantic)
 
 
 @core.extern
@@ -1599,7 +1619,7 @@ def fast_powf(arg0, arg1, _semantic=None):
         core.static_assert(False)
     return _libdevice_elementwise("", "", [arg0, arg1], {
         (core.dtype("fp32"), core.dtype("fp32")): ("__hmf_fast_pow_fp32", core.dtype("fp32")),
-    }, is_pure=True, workspace=(8, core.float32, False), _semantic=_semantic)
+    }, is_pure=True, workspace=(5, core.float32, True), _semantic=_semantic, max_workspace_row_size=4096)
 
 
 @core.extern
@@ -1614,14 +1634,14 @@ def fmod(arg0, arg1, _semantic=None):
     :return: The floating-point modulo result.
     :rtype: ``float32``
     """
-    if not (_is_a5_target(_semantic) or _is_a6_target(_semantic)):
-        arg0 = _semantic.to_tensor(arg0)
-        arg1 = _semantic.to_tensor(arg1)
-        ret = _semantic.mod(arg0, arg1)
-        return ret
-    return core.extern_elementwise("", "", [arg0, arg1], {
-        (core.dtype("fp32"), core.dtype("fp32")): ("__hmf_fmod_fp32", core.dtype("fp32")),
-    }, is_pure=True, _semantic=_semantic)
+    if (_is_a5_target(_semantic) or _is_a3_target(_semantic) or _is_a6_target(_semantic)):
+        return _libdevice_elementwise("", "", [arg0, arg1], {
+            (core.dtype("fp32"), core.dtype("fp32")): ("__hmf_fmod_fp32", core.dtype("fp32")),
+        }, is_pure=True, workspace=(2, core.float32, True), _semantic=_semantic)
+    arg0 = _semantic.to_tensor(arg0)
+    arg1 = _semantic.to_tensor(arg1)
+    ret = _semantic.mod(arg0, arg1)
+    return ret
 
 
 @core.extern
@@ -2165,7 +2185,7 @@ def float2ull_rn(arg0, _semantic=None):
         core.static_assert(False)
     return _libdevice_elementwise("", "", [arg0], {
         (core.dtype("fp32"), ): ("__hmf_float2ull_rn_fp32", core.dtype("uint64")),
-    }, is_pure=True, workspace=(5, core.int32, False), _semantic=_semantic)
+    }, is_pure=True, workspace=(3, core.int32, True), _semantic=_semantic)
 
 
 @core.extern
@@ -2183,7 +2203,7 @@ def float2ull_rz(arg0, _semantic=None):
         core.static_assert(False)
     return _libdevice_elementwise("", "", [arg0], {
         (core.dtype("fp32"), ): ("__hmf_float2ull_rz_fp32", core.dtype("uint64")),
-    }, is_pure=True, workspace=(5, core.int32, False), _semantic=_semantic)
+    }, is_pure=True, workspace=(3, core.int32, True), _semantic=_semantic)
 
 
 @core.extern
@@ -2201,7 +2221,7 @@ def float2ull_rd(arg0, _semantic=None):
         core.static_assert(False)
     return _libdevice_elementwise("", "", [arg0], {
         (core.dtype("fp32"), ): ("__hmf_float2ull_rd_fp32", core.dtype("uint64")),
-    }, is_pure=True, workspace=(5, core.int32, False), _semantic=_semantic)
+    }, is_pure=True, workspace=(3, core.int32, True), _semantic=_semantic)
 
 
 @core.extern
@@ -2219,7 +2239,7 @@ def float2ull_ru(arg0, _semantic=None):
         core.static_assert(False)
     return _libdevice_elementwise("", "", [arg0], {
         (core.dtype("fp32"), ): ("__hmf_float2ull_ru_fp32", core.dtype("uint64")),
-    }, is_pure=True, workspace=(5, core.int32, False), _semantic=_semantic)
+    }, is_pure=True, workspace=(3, core.int32, True), _semantic=_semantic)
 
 
 @core.extern
@@ -2308,11 +2328,11 @@ def atan2(arg0, arg1, _semantic=None):
     """
     arg0 = _semantic.to_tensor(arg0)
     arg1 = _semantic.to_tensor(arg1)
-    if (_is_a5_target(_semantic)
-            or _is_a6_target(_semantic)) and arg0.dtype == core.dtype("fp32") and arg1.dtype == core.dtype("fp32"):
-        return core.extern_elementwise("", "", [arg0, arg1], {
+    if ((_is_a5_target(_semantic) or _is_a3_target(_semantic) or _is_a6_target(_semantic))
+            and arg0.dtype == core.dtype("fp32") and arg1.dtype == core.dtype("fp32")):
+        return _libdevice_elementwise("", "", [arg0, arg1], {
             (core.dtype("fp32"), core.dtype("fp32")): ("__hmf_atan2_fp32", core.dtype("fp32")),
-        }, is_pure=True, _semantic=_semantic)
+        }, is_pure=True, workspace=(4, core.float32, True), _semantic=_semantic)
 
     arg0 = _semantic.to_tensor(arg0)
     arg1 = _semantic.to_tensor(arg1)
@@ -2639,7 +2659,7 @@ def nextafter(arg0: core.tensor, arg1: core.tensor, _semantic=None):
                                              or _is_a6_target(_semantic)):
         return _libdevice_elementwise("", "", [arg0, arg1], {
             (core.dtype("fp32"), core.dtype("fp32")): ("__hmf_nextafter_fp32", core.dtype("fp32")),
-        }, is_pure=True, workspace=(8, core.int32, False), _semantic=_semantic)
+        }, is_pure=True, workspace=(6, core.int32, True), _semantic=_semantic, max_workspace_row_size=4096)
     else:
         x = _semantic.to_tensor(arg0)
         y = _semantic.to_tensor(arg1)
@@ -2693,7 +2713,7 @@ def hypot(arg0: core.tensor, arg1: core.tensor, _semantic=None):
             and arg0.dtype == core.dtype("fp32") and arg1.dtype == core.dtype("fp32")):
         return _libdevice_elementwise("", "", [arg0, arg1], {
             (core.dtype("fp32"), core.dtype("fp32")): ("__hmf_hypot_fp32", core.dtype("fp32")),
-        }, is_pure=True, workspace=(1, core.float32, True), _semantic=_semantic)
+        }, is_pure=True, workspace=(1, core.float32, True, 128), _semantic=_semantic)
     else:
         arg0 = _semantic.to_tensor(arg0)
         arg1 = _semantic.to_tensor(arg1)
@@ -2983,10 +3003,11 @@ def cyl_bessel_i0(arg0: core.tensor, _semantic=None):
     :rtype: ``float32``
     """
     arg0 = _semantic.to_tensor(arg0)
-    if (_is_a5_target(_semantic) or _is_a6_target(_semantic)) and arg0.dtype == core.dtype("fp32"):
-        return core.extern_elementwise("", "", [arg0], {
+    if ((_is_a5_target(_semantic) or _is_a3_target(_semantic) or _is_a6_target(_semantic))
+            and arg0.dtype == core.dtype("fp32")):
+        return _libdevice_elementwise("", "", [arg0], {
             (core.dtype("fp32"), ): ("__hmf_cyl_bessel_i0_fp32", core.dtype("fp32")),
-        }, is_pure=True, _semantic=_semantic)
+        }, is_pure=True, workspace=(6, core.float32, True), _semantic=_semantic)
     else:
         param1 = [
             -4.41534164647933937950e-18,
@@ -3227,10 +3248,11 @@ def erfinv(arg0, _semantic=None):
     :rtype: ``float32``
     """
     arg0 = _semantic.to_tensor(arg0)
-    if (_is_a5_target(_semantic) or _is_a6_target(_semantic)) and arg0.dtype == core.dtype("fp32"):
-        return core.extern_elementwise("", "", [arg0], {
+    if ((_is_a5_target(_semantic) or _is_a3_target(_semantic) or _is_a6_target(_semantic))
+            and arg0.dtype == core.dtype("fp32")):
+        return _libdevice_elementwise("", "", [arg0], {
             (core.dtype("fp32"), ): ("__hmf_erfinv_fp32", core.dtype("fp32")),
-        }, is_pure=True, _semantic=_semantic)
+        }, is_pure=True, workspace=(4, core.float32, True), _semantic=_semantic)
     else:
         arg0_scalar_ty = arg0.type.scalar
         arg0 = _semantic.to_tensor(arg0)
@@ -3389,7 +3411,7 @@ def gamma(arg0, _semantic=None):
             and arg0.dtype == core.dtype("fp32")):
         return _libdevice_elementwise("", "", [arg0], {
             (core.dtype("fp32"), ): ("__hmf_tgamma_fp32", core.dtype("fp32")),
-        }, is_pure=True, workspace=(9, core.float32, False), _semantic=_semantic)
+        }, is_pure=True, workspace=(9, core.float32, True), _semantic=_semantic)
     else:
         arg0_scalar_ty = arg0.type.scalar
         arg0 = _semantic.to_tensor(arg0)
@@ -3451,7 +3473,7 @@ def tgamma(arg0, _semantic=None):
         core.static_assert(False)
     return _libdevice_elementwise("", "", [arg0], {
         (core.dtype("fp32"), ): ("__hmf_tgamma_fp32", core.dtype("fp32")),
-    }, is_pure=True, workspace=(9, core.float32, False), _semantic=_semantic)
+    }, is_pure=True, workspace=(9, core.float32, True), _semantic=_semantic)
 
 
 # Note:

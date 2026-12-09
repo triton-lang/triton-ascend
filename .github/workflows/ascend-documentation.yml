@@ -7,6 +7,7 @@ on:
       - 'docs/**/*.md'
       - 'docs/**/*.mdx'
       - 'docs/**/_toc.yaml'
+      - 'docs/**/_examples/**/*.py'
       - '.github/workflows/ascend-documentation.yml'
       - '.github/docs-ci/**'
   # Manual full scans (checkAll) to surface errors in existing docs
@@ -121,6 +122,21 @@ jobs:
             exit 1
           fi
           echo "Docs PR gate passed."
+
+      - name: Run document style checks
+        if: always()
+        shell: bash
+        env:
+          DOCS_BASE_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.event.pull_request.base.ref) || github.ref_name }}
+          DOCS_CHECK_ALL: ${{ github.event_name != 'pull_request' }}
+        run: |
+          REPO_ROOT="$GITHUB_WORKSPACE"
+          BASE_REF="${DOCS_BASE_REF:-origin/main}"
+          ARGS=(--repo "$REPO_ROOT" --base-ref "$BASE_REF")
+          if [ "${DOCS_CHECK_ALL:-}" = "true" ]; then
+            ARGS+=(--check-all)
+          fi
+          node "$REPO_ROOT/.github/docs-ci/check_doc_rules.js" "${ARGS[@]}"
 
       - name: Publish report
         if: always()

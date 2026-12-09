@@ -70,6 +70,14 @@ struct CubeToVectorDirectStoreInfo {
   Operation *consumerOp = nullptr;
 };
 
+// Classification of the consumer-side user chain of a CUBE -> VECTOR
+// transferred value.
+enum class ScalerUserChainKind {
+  VectorOnly, // No tensor.extract consumer: all work is vector computation.
+  ScalarOnly, // Every consumer path ends at tensor.extract (scalar work only).
+  Mixed,      // Some paths end at tensor.extract, others reach vector ops.
+};
+
 // Define pass
 class InterCoreTransferAndSyncPass
     : public PassWrapper<InterCoreTransferAndSyncPass,
@@ -193,14 +201,16 @@ private:
                              DependencyInfo &dep,
                              mlir::Operation **consumedDataOp = nullptr);
   TransferPipeConfig getTransferPipeConfig(Operation *transferOp,
-                                           bool isStoreDirectly = false);
+                                           bool isStoreDirectly = false,
+                                           bool useScalarPipe = false);
   void insertInterCoreSync(mlir::OpBuilder &builder,
                            mlir::Operation *transferOp, DependencyInfo &dep,
                            TransferSyncInsertPoint &insertPoint, int flag,
                            mlir::Location loc, int transferIndex,
                            FlagIdReuseManager &flagIdReuseManager,
                            mlir::Operation *consumedDataOp = nullptr,
-                           bool isStoreDirectly = false);
+                           bool isStoreDirectly = false,
+                           bool useScalarPipe = false);
   void insertMemDepSync(mlir::OpBuilder &builder, DependencyInfo &dep,
                         TransferSyncInsertPoint &insertPoint, int flag,
                         mlir::Location loc, bool isCubeToVector,
@@ -227,6 +237,8 @@ private:
                              FlagIdReuseManager &flagIdReuseManager);
   void remapInterCoreTransferFlagIds(llvm::DenseMap<int, int> &remapResult);
   bool isStoreDirectlyInUserChain(mlir::Value toTensorValue);
+  // Classify the consumer-side user chain of a CUBE -> VECTOR transfer.
+  ScalerUserChainKind analyzeScalerUserChain(mlir::Value toTensorValue);
   std::pair<bool, bool> analyzeMatmulOperand(DependencyInfo &dep);
   int getNzDimWidth(DependencyInfo &dep, int64_t blk);
 };

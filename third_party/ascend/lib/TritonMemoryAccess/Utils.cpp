@@ -576,6 +576,35 @@ OpFoldResult inferAxisStride(ArrayRef<SubAxisInfo> subAxes,
 }
 
 // Divisibility proofs and exact unit conversion.
+std::optional<int64_t> findNondivisibleOffset(const OffsetInfo &info,
+                                              int64_t divisor) {
+  if (!info.hasStructuredDecomposition() ||
+      llvm::is_contained(info.getShape(), 0))
+    return std::nullopt;
+  auto origin = getIntegerConstant(info.scalarOffset, 64);
+  if (failed(origin))
+    return std::nullopt;
+  if (origin->getSExtValue() % divisor)
+    return origin->getSExtValue();
+
+  // With all coordinates zero except one digit set to one, the displacement
+  // is origin + stride. Such a lane exists only when the digit has size > 1.
+  for (auto [axis, extent] : llvm::zip_equal(info.axes, info.getShape())) {
+    SubAxisInfo linear{extent, axis.stride};
+    ArrayRef<SubAxisInfo> digits = axis.subAxes.empty()
+                                       ? ArrayRef<SubAxisInfo>(linear)
+                                       : ArrayRef<SubAxisInfo>(axis.subAxes);
+    for (const auto &digit : digits) {
+      if (digit.shape <= 1)
+        continue;
+      auto stride = getIntegerConstant(digit.stride, 64);
+      if (succeeded(stride) && stride->getSExtValue() % divisor)
+        return (*origin + *stride).getSExtValue();
+    }
+  }
+  return std::nullopt;
+}
+
 bool canDivideDecomposition(const OffsetInfo &info, uint64_t divisor) {
   return info.hasStructuredDecomposition() &&
          isKnownMultiple(info.scalarOffset, divisor) &&
@@ -596,12 +625,15 @@ OpFoldResult divideIndex(OpFoldResult value, uint64_t divisor,
   return builder.create<arith::DivSIOp>(loc, cast<Value>(value), d).getResult();
 }
 
-// The caller has proved that the complete value can be divided exactly.
+// The complete value is divisible under the caller's contract.
 // Retain only descriptor fields whose units can also be converted exactly.
 void divideDecomposition(OffsetInfo &info, uint64_t divisor, OpBuilder &builder,
                          Location loc) {
   if (info.scalarOffset) {
-    if (isKnownMultiple(info.scalarOffset, divisor))
+    // A complete decomposition's origin is the displacement at lane zero.
+    // A partial origin may be only one term of that displacement.
+    if (info.hasStructuredDecomposition() ||
+        isKnownMultiple(info.scalarOffset, divisor))
       info.scalarOffset = divideIndex(info.scalarOffset, divisor, builder, loc);
     else
       info.scalarOffset = {};

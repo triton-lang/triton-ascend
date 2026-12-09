@@ -27,6 +27,7 @@
 #include "ascend/include/DynamicCVPipeline/AddControlFlowCondition/InitDependentMap.h"
 #include "ascend/include/DynamicCVPipeline/AddControlFlowCondition/OuterEventSchedule.h"
 #include "ascend/include/DynamicCVPipeline/AddControlFlowCondition/ProcessArgs.h"
+#include "ascend/include/DynamicCVPipeline/AddControlFlowCondition/ProcessLoopInvariantRead.h"
 #include "ascend/include/DynamicCVPipeline/AddControlFlowCondition/SplittedIfWrapSsbufIf.h"
 #include "ascend/include/DynamicCVPipeline/AddControlFlowCondition/UpdateConditionInfo.h"
 #include "ascend/include/DynamicCVPipeline/AddControlFlowCondition/UpdateConditionInfoLegacy.h"
@@ -391,19 +392,29 @@ void AddControlFlowConditionPass::runOnOperation() {
   // upstream implementation: they are not rewritten by the normal preload
   // scheme.
   constexpr llvm::StringLiteral legacyKernel[] = {
-      "_sdpa_infer_kernel", "fwd_kernel",
-      "parallel_nsa_compression_bwd_kernel_dkv"};
-  // The normal preload scheme is only enabled for the kernels whose pipeline
-  // dependency matches one of the validated shapes of the cross core pattern:
-  // a linear chain of four or five blocks, two independent chains of four
-  // blocks, a chain of three blocks, a tree of six or seven blocks, or a
-  // forest of four chains of three blocks. Every shape carries its own
-  // constraints on the buffers of the transfers and on the number of the
-  // blocks that carry a condition, so that no other kernel matches it by
-  // accident. The shapes and their constraints are described in
-  // CrossCorePattern.h.
-  // The scheme merges the main loop of every core into one scf.while, so the
-  // kernel has to have one main loop per core for every pipeline it runs.
+      "_sdpa_infer_kernel",
+      "fwd_kernel",
+      "parallel_nsa_compression_bwd_kernel_dkv",
+      "kernel_sda_bwd_q_up",
+      "itc07_tp7_iterarg_c_user_v",
+      "chunkwise_bwd_kernel_dhg",
+      "chunk_kda_bwd_kernel_intra",
+      "paged_decode_fd_kernel",
+      "chunk_gated_delta_rule_fwd_kernel_h_blockdim64",
+      "merge_fwd_bwd_kernel",
+      "_swa_bwd_dq_kernel",
+      "chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64",
+      "chunk_gated_delta_rule_fwd_h_blockdim128_fused",
+      "_swa_bwd_dkdv_kernel",
+      "_kernel_matmul_fp8_row_no_fast_acc",
+      "_hstu_attn_fwd",
+      "kernel_sdpa_bwd_q",
+      "_kernel_matmul_fp8_row"};
+  // The normal preload scheme is enabled for every kernel that is not
+  // blacklisted. The cross core pattern is still analyzed and reported, but
+  // it no longer gates the choice of the control flow scheme: it only
+  // describes the shape of the pipeline of the kernel. The shapes and their
+  // constraints are described in CrossCorePattern.h.
   bool blacklisted = false;
   for (auto &op : module.getOps()) {
     auto funcOp = llvm::dyn_cast<func::FuncOp>(&op);
@@ -416,6 +427,8 @@ void AddControlFlowConditionPass::runOnOperation() {
   const bool corePairMainLoop = hasCorePairMainLoop(module, mainLoopCount);
   const unsigned mainLoopPairs = countCorePairMainLoops(module);
   const CrossCorePattern pattern = analyzeCrossCorePattern(module);
+  // The pattern is only reported below, it does not gate the choice of the
+  // control flow scheme any more.
   const bool patternMatched = pattern.shape != CrossCoreShape::None;
   // The main loops have to run the pipelines of the pattern in lockstep: one
   // pair of main loops, one loop on each core, for every pipeline.
@@ -427,8 +440,7 @@ void AddControlFlowConditionPass::runOnOperation() {
           : ((pattern.shape == CrossCoreShape::TwoChains ||
               pattern.shape == CrossCoreShape::ShortChainForest) &&
              mainLoopPairs == 2);
-  const bool enableNormalPreload =
-      !blacklisted && patternMatched && mainLoopsMatched;
+  const bool enableNormalPreload = !blacklisted;
   LLVM_DEBUG({
     DBGS() << "blacklisted: " << blacklisted
            << ", main loops: " << mainLoopCount
@@ -492,6 +504,10 @@ void AddControlFlowConditionPass::runOnOperation() {
       new SplittedIfWrapSsbufIfPass());
   splittedIfWrapSsbufIfPass->setConditionInfo(&info);
   pm.addPass(std::move(splittedIfWrapSsbufIfPass));
+
+  // Step8: Sink loop-invariant Vector->Cube read waits to their first in-loop
+  // consumer.
+  pm.addPass(createProcessLoopInvariantReadPass());
 
   if (failed(runPipeline(pm, module))) {
     LDBG("Pass failed!");

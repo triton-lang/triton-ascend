@@ -9,24 +9,13 @@ from dataclasses import dataclass
 from enum import Enum, IntEnum
 
 from triton.language.core import (builtin, dtype as triton_dtype, float32, float16, bfloat16, int8, int16, int32,
-                                  _unwrap_if_constexpr)
-from .core import buffer
+                                  float8e4nv, float8e5, _unwrap_if_constexpr)
+from ._decorator import experimental
+from .core import buffer, _row_major_strides
 
 
-class PadMode(Enum):
-    """Padding mode for UB->L1 copies.
-
-    - ``PadNull``: no padding.
-    - ``PadFirstElem``: pad using the first element.
-    - ``PadValue``: pad using the configured pad value.
-
-    Whether a mode is valid with the supplied pad value or padding counts is
-    checked by the backend.
-    """
-
-    PadNull = "PadNull"
-    PadFirstElem = "PadFirstElem"
-    PadValue = "PadValue"
+def _is_fp8_buffer(value):
+    return isinstance(value, buffer) and value.dtype in (float8e4nv, float8e5)
 
 
 class L2CachePolicy(Enum):
@@ -127,6 +116,8 @@ class FixpipePreQuantMode(Enum):
     - ``S322I8``: ``int32`` to ``int8``.
     - ``QF322F32_PRE``: quantized ``float32`` to ``float32``.
     - ``F322BF16``: ``float32`` to ``bfloat16``.
+    - ``QF322BF16_PRE``: scale ``float32`` by ``quant_scale`` before rounding
+      to ``bfloat16`` on Ascend 950.
 
     The source and destination dtypes must match the selected conversion; the
     backend validates the combination.
@@ -137,6 +128,7 @@ class FixpipePreQuantMode(Enum):
     S322I8 = "S322I8"
     QF322F32_PRE = "QF322F32_PRE"
     F322BF16 = "F322BF16"
+    QF322BF16_PRE = "QF322BF16_PRE"
 
 
 class FixpipePreReluMode(Enum):
@@ -222,56 +214,23 @@ class LoadGM2UBParams:
     l2_cache_ctrl: L2CachePolicy = None
 
 
+class LoadGM2L1Mode(Enum):
+    """Supported GM-to-L1 transfer modes."""
+
+    ENABLE_ND2NZ = "enable_nd2nz"
+
+
 @dataclass(frozen=True)
 class LoadGM2L1Params:
     """Configuration for :func:`load_gm_to_l1`.
 
-    :param l2_cache_ctrl: Raw compile-time MTE2 cache-control field, encoded as
-        a signed 32-bit ``l2_cache_mode`` attribute. ``None`` (default) omits
-        it, selecting the backend default. This is not an eviction-policy enum.
+    :param l2_cache_ctrl: Compile-time MTE2 cache mode from 0 to 4. ``None`` omits the attribute, selecting mode 0.
     :type l2_cache_ctrl: int or None
-    :param enable_nz2nd: Reserved reverse-layout flag. Must be ``False``
-        (default); ``True`` raises ``NotImplementedError``.
-    :type enable_nz2nd: bool
-    :param enable_nz2dn: Reserved reverse-layout flag. Must be ``False``
-        (default); ``True`` raises ``NotImplementedError``.
-    :type enable_nz2dn: bool
+    :param mode: Compile-time GM-to-L1 transfer mode. Only ND-to-NZ is supported.
+    :type mode: LoadGM2L1Mode
     """
     l2_cache_ctrl: int = None
-    enable_nz2nd: bool = False
-    enable_nz2dn: bool = False
-
-
-@dataclass(frozen=True)
-class CopyUB2L1Params:
-    """Configuration for :func:`copy_ub_to_l1`.
-
-    :param pad_mode: Compile-time ``tla.PadMode`` member. ``None`` omits the
-        padding-mode attribute.
-    :type pad_mode: tla.PadMode or None
-    :param pad_value: Scalar padding value converted to the source element
-        type. ``None`` omits the operand.
-    :type pad_value: int, float, scalar tl.tensor or None
-    :param collapse_reassociation: Compile-time groups of source dimension
-        indices to collapse, for example ``((0, 1), (2, 3))`` for a rank-four
-        source. Each group contains integer axis indices; the backend checks
-        validity. ``None`` omits the attribute.
-    :type collapse_reassociation: tuple[tuple[int, ...], ...] or None
-
-    All fields default to ``None``.
-    """
-    pad_mode: PadMode = None
-    pad_value: object = None
-    collapse_reassociation: tuple = None
-
-
-@dataclass(frozen=True)
-class CopyL12UBParams:
-    """Configuration for :func:`copy_l1_to_ub`.
-
-    This immutable configuration has no fields. Pass ``tla.CopyL12UBParams()``
-    or omit the operation's ``params`` argument.
-    """
+    mode: LoadGM2L1Mode = LoadGM2L1Mode.ENABLE_ND2NZ
 
 
 @dataclass(frozen=True)
@@ -297,15 +256,16 @@ class CopyL12FBParams:
 
 @dataclass(frozen=True)
 class CopyL1ToL0Params:
-    """Explicit native K-partition fields; actual_batch has no proven mapping."""
+    """Configuration for :func:`copy_l1_to_l0`.
+
+    :param is_transpose: Compile-time bool selecting the native source layout
+        and transpose form. Defaults to ``False``; existing layout hints apply.
+    :type is_transpose: bool
+
+    Views specify the complete matrix region. Select K partitions
+    with ``tla.subview``; there are no public K-partition attributes.
+    """
     is_transpose: bool = False
-    actual_batch: int = None
-    k_part_idx: int = None
-    k_part: int = None
-    k_part_ceil: int = None
-    k_part_loop: int = None
-    k_part_actual: int = None
-    m: int = None
 
 
 @dataclass(frozen=True)
@@ -316,8 +276,7 @@ class FixpipeL0C2GMParams:
         preserves NZ, ``NZ2ND`` produces ND, and ``NZ2DN`` produces transposed ND.
     :type dma_mode: tla.FixpipeDMAMode
     :param pre_quant: Compile-time conversion mode. Defaults to ``NO_QUANT``.
-        Members include ``F322F16``, ``F322BF16``, ``S322I8`` and
-        ``QF322F32_PRE``. The backend validates the dtype/mode combination.
+        See :class:`FixpipePreQuantMode` for the supported conversions.
     :type pre_quant: tla.FixpipePreQuantMode
     :param pre_relu: Compile-time activation mode. Defaults to ``NO_RELU``.
         Other enum members are ``NORMAL_RELU``, ``LEAKY_RELU`` and ``P_RELU``;
@@ -508,18 +467,24 @@ def store_ub_to_gm(src, dst, _semantic=None):
     _semantic.builder.create_tla_store(src.handle, dst.handle)
 
 
+@experimental(when=lambda src, dst, *args, **kwargs: _is_fp8_buffer(src) or _is_fp8_buffer(dst), feature="FP8")
 @builtin
 def load_gm_to_l1(src, dst, params=None, _semantic=None):
     """Loads GM data into L1 with ND-to-NZ conversion using ``hivm.hir.nd2nz``.
 
-    :param src: GM source with ``space="gm"`` in ND layout.
+    :param src: GM source in ND layout with a contiguous last dimension.
+        On Ascend950, source and destination use matching float16,
+        bfloat16, float32, or experimental FP8 (E4M3FN or E5M2). For float32,
+        effective addresses, source row stride and transfer width must be
+        32-byte aligned.
     :type src: tla.buffer
-    :param dst: L1 destination with ``space="l1"`` in the corresponding NZ
-        layout. For an aligned fp16 ``(M, N)`` tile, a physical NZ shape is
-        ``(N // 16, M // 16, 16, 16)``.
+    :param dst: L1 destination with ``space="l1"`` in NZ layout. For
+        a logical source shape ``(M, N)``, the physical shape is
+        ``(N // C, M // 16, 16, C)`` with C=8 for float32 and C=16 for
+        float16 and bfloat16, or C=32 for FP8.
     :type dst: tla.buffer
     :param params: Configuration object. ``None`` (default) constructs
-        ``tla.LoadGM2L1Params()``. See :class:`LoadGM2L1Params` for cache control.
+        ``tla.LoadGM2L1Params()``.
     :type params: tla.LoadGM2L1Params or None
     :return: None. The destination buffer is updated in place.
     :rtype: None
@@ -527,18 +492,25 @@ def load_gm_to_l1(src, dst, params=None, _semantic=None):
     .. note::
         Emit this Cube transfer in ``tla.scope.cube()``. The two views must
         describe the same logical tile in their respective layouts. The
-        backend checks dtype and layout alignment. Reverse-layout flags
-        ``enable_nz2nd`` and ``enable_nz2dn`` must remain ``False``.
+        backend checks dtype and layout alignment.
     """
     _route(src, dst, (("gm", "l1"), ))
+    if (_is_fp8_buffer(src) or _is_fp8_buffer(dst)) and (len(dst.shape) != 4 or dst.shape[-1] != 32):
+        raise ValueError("tla.load_gm_to_l1 FP8 requires a 4-D NZ destination with last dimension 32")
     p = _params(params, LoadGM2L1Params)
-    if _boolean(p.enable_nz2nd, "enable_nz2nd") or _boolean(p.enable_nz2dn, "enable_nz2dn"):
-        raise NotImplementedError("GM->L1 ND2NZOp has no enable_nz2nd/enable_nz2dn fields; "
-                                  "reverse-layout flags require specification review")
+    mode = _unwrap_if_constexpr(p.mode)
+    if not isinstance(mode, LoadGM2L1Mode):
+        raise TypeError("mode must be a compile-time LoadGM2L1Mode")
+    if mode is not LoadGM2L1Mode.ENABLE_ND2NZ:
+        raise ValueError("unsupported GM-to-L1 transfer mode")
     cache = _unwrap_if_constexpr(p.l2_cache_ctrl)
     attrs = {}
     if cache is not None:
-        attrs["l2_cache_mode"] = _semantic.builder.get_int32_attr(_integer(cache, "l2_cache_ctrl", bits=32))
+        if type(cache) is not int:
+            raise TypeError("l2_cache_ctrl must be a compile-time integer or None")
+        if not 0 <= cache <= 4:
+            raise ValueError("l2_cache_ctrl must be between 0 and 4")
+        attrs["l2_cache_mode"] = _semantic.builder.get_int32_attr(cache)
     _semantic.builder.create_tla_nd2nz(src.handle, dst.handle, attrs)
 
 
@@ -575,7 +547,7 @@ def load_gm_to_l1_mx_scale(src, dst, params=None, _semantic=None):
 
 
 @builtin
-def copy_ub_to_l1(src, dst, params=None, _semantic=None):
+def copy_ub_to_l1(src, dst, *, _semantic=None):
     """Copies UB data into L1 using ``hivm.hir.copy``.
 
     :param src: UB source with ``space="ub"``.
@@ -583,52 +555,45 @@ def copy_ub_to_l1(src, dst, params=None, _semantic=None):
     :param dst: L1 destination with ``space="l1"`` and a backend-compatible
         shape and element type.
     :type dst: tla.buffer
-    :param params: Configuration object. ``None`` (default) constructs
-        ``tla.CopyUB2L1Params()``. See :class:`CopyUB2L1Params` for padding
-        and dimension-reassociation formats.
-    :type params: tla.CopyUB2L1Params or None
     :return: None. The destination buffer is updated in place.
     :rtype: None
 
     .. note::
         This route does not implicitly perform the GM-to-L1 ND2NZ conversion.
-        Prepare compatible physical layouts. When a Cube scope consumes data
-        produced by a Vector scope, explicitly synchronize the handoff.
+        On Ascend950, use matching float16, bfloat16 or float32 buffers
+        with compatible physical layouts and a contiguous last dimension.
+        Effective addresses, row widths and row strides must be 32-byte
+        aligned, and the transfer must stay within each allocation.
+        Synchronize the handoff from the Vector scope to the Cube scope.
     """
     _route(src, dst, (("ub", "l1"), ))
-    p = _params(params, CopyUB2L1Params)
-    attrs = {"pad_mode": _enum_attr(p.pad_mode, PadMode, "padmode", _semantic)}
-    groups = _unwrap_if_constexpr(p.collapse_reassociation)
-    if groups is not None:
-        indices = [[_integer(axis, "collapse_reassociation")
-                    for axis in _unwrap_if_constexpr(group)]
-                   for group in groups]
-        attrs["collapse_reassociation"] = _semantic.builder.parse_attr(str(indices))
-    _semantic.builder.create_tla_copy(src.handle, dst.handle, attrs,
-                                      pad_value=_scalar(p.pad_value, _semantic, src.dtype))
+    _semantic.builder.create_tla_copy(src.handle, dst.handle, {})
 
 
 @builtin
-def copy_l1_to_ub(src, dst, params=None, _semantic=None):
+def copy_l1_to_ub(src, dst, *, _semantic=None):
     """Copies L1 NZ data into UB ND layout using ``hivm.hir.l12ub``.
 
     :param src: L1 source with ``space="l1"`` in NZ layout.
     :type src: tla.buffer
     :param dst: UB destination with ``space="ub"`` in the corresponding ND layout.
     :type dst: tla.buffer
-    :param params: Empty configuration object. ``None`` (default) is equivalent
-        to ``tla.CopyL12UBParams()``; this native operation has no options.
-    :type params: tla.CopyL12UBParams or None
     :return: None. The destination buffer is updated in place.
     :rtype: None
 
     .. note::
         Emit this Cube transfer in ``tla.scope.cube()``. Before a Vector scope
         consumes the destination, synchronize the handoff and select the AIV
-        sub-block that owns the written UB. The backend checks layout and dtype.
+        sub-block that owns the written UB.
+        On Ascend950, use matching float16, bfloat16 or float32.
+        The NZ source uses contiguous (16, C) blocks, where
+        C = 32 / sizeof(dtype). Outer strides must be 32-byte aligned
+        and the source blocks must not overlap. The ND destination has
+        a contiguous last dimension. Effective addresses and the
+        destination row stride must be 32-byte aligned. Accesses must
+        stay within each allocation.
     """
     _route(src, dst, (("l1", "ub"), ))
-    _params(params, CopyL12UBParams)
     _semantic.builder.create_tla_l12ub(src.handle, dst.handle)
 
 
@@ -686,42 +651,52 @@ def copy_l1_to_fb(src, dst, params=None, _semantic=None):
 def copy_l1_to_l0(src, dst, params=None, _semantic=None):
     """Copies L1 data into L0A/L0B using ``hivm.hir.l12l0``.
 
-    :param src: L1 source with ``space="l1"``.
+    :param src: L1 source view of the complete matrix region.
     :type src: tla.buffer
-    :param dst: L0A or L0B destination with ``space="l0a"`` or ``"l0b"``.
+    :param dst: Matching L0A or L0B matrix view.
     :type dst: tla.buffer
     :param params: Configuration object. ``None`` (default) constructs
-        ``tla.CopyL1ToL0Params()``, which is incomplete for this route. See
-        :class:`CopyL1ToL0Params` for the native K-partition fields.
+        ``tla.CopyL1ToL0Params()`` (no transpose).
     :type params: tla.CopyL1ToL0Params or None
     :return: None. The destination buffer is updated in place.
     :rtype: None
-    :raises ValueError: If a required K-partition field or ``m`` is ``None``.
-    :raises NotImplementedError: If ``actual_batch`` is set, because the native
-        ``L12L0Op`` has no corresponding field.
-
-    ``k_part_idx``, ``k_part``, ``k_part_ceil``, ``k_part_loop``,
-    ``k_part_actual`` and ``m`` must all be compile-time integers. Set
-    ``is_transpose`` to request the native transposed form.
+    Static logical rank-2 and physical rank-4 views are passed through to NPUIR.
+    Logical L0A is ``[M,K]`` and L0B is ``[K,N]``. Physical L0A/L0B is
+    ``[K/C0,MN/16,16,C0]``. Both physical endpoints must have inner dimensions
+    ``(16, C0)``, where ``C0=32/sizeof(dtype)``: 16 for float16/bfloat16 and
+    8 for float32. Partial or oversized inner fractals are rejected,
+    including when ``is_transpose=True``.
+    Both endpoints must have the same float16, bfloat16 or float32 dtype.
+    K and effective M/N must be multiples of 16. No rounding or zero fill
+    is performed. NPUIR interprets source transpose and layout hints, checks
+    matrix compatibility and performs any required layout conversion.
 
     .. note::
-        Emit this Cube transfer in ``tla.scope.cube()``. This interface emits
-        the native operation directly; backend layout, dtype and alignment
-        restrictions still apply.
+        Emit in ``tla.scope.cube()``. Use ``tla.subview`` for matrix origins
+        and sizes. Input view/subview layouts, offsets and strides are retained
+        without copy-specific descriptor rewriting or stride restrictions.
+        NPUIR checks target layout support, alignment, physical address ranges
+        and L0 capacity. This operation does not multiply matrices, allocate
+        L0 slots or synchronize their reuse.
+
+    Examples inside a ``@tla.jit`` cube scope, with compatible views::
+
+        tla.copy_l1_to_l0(src_matrix, dst_matrix)
+        src_tile = tla.subview(src, (0, ki * L0_K), (M, L0_K))
+        tla.copy_l1_to_l0(src_tile, dst_tile)
     """
     _route(src, dst, (("l1", "l0a"), ("l1", "l0b")))
     p = _params(params, CopyL1ToL0Params)
-    if _unwrap_if_constexpr(p.actual_batch) is not None:
-        raise NotImplementedError("actual_batch has no field in L12L0Op; use the native k_part_* and m fields "
-                                  "pending specification review")
-    parts = {}
-    for name in ("k_part_idx", "k_part", "k_part_ceil", "k_part_loop", "k_part_actual", "m"):
-        value = _unwrap_if_constexpr(getattr(p, name))
-        if value is None:
-            raise ValueError(f"CopyL1ToL0Params requires native backend field {name}")
-        parts[name] = _integer(value, name)
-    _semantic.builder.create_tla_l12l0(src.handle, dst.handle, is_transposed=_boolean(p.is_transpose, "is_transpose"),
-                                       **parts)
+    transpose = _boolean(p.is_transpose, "is_transpose")
+    if src.dtype != dst.dtype or src.dtype not in (float16, bfloat16, float32):
+        raise TypeError("copy_l1_to_l0 requires matching float16, bfloat16 or float32 types")
+    c0 = 256 // src.dtype.primitive_bitwidth
+    for view in (src, dst):
+        if len(view.shape) not in (2, 4):
+            raise ValueError("copy_l1_to_l0 requires static logical rank-2 or physical rank-4 views")
+        if len(view.shape) == 4 and view.shape[-2:] != (16, c0):
+            raise ValueError(f"copy_l1_to_l0 physical views require inner dimensions (16, {c0})")
+    _semantic.builder.create_tla_l12l0(src.handle, dst.handle, is_transposed=transpose)
 
 
 def _fixpipe(src, dst, p, semantic):
@@ -783,8 +758,9 @@ def copy_l0c_to_ub(src, dst, params=None, _semantic=None):
         type must match the selected layout and quantization mode.
     :type dst: tla.buffer
     :param params: Configuration object. ``None`` (default) constructs
-        ``tla.FixpipeL0C2UBParams()``. See :class:`FixpipeL0C2UBParams` for
-        conversion and AIV destination-selection fields.
+        ``tla.FixpipeL0C2UBParams()``. The default ``NZ2NZ`` requires a
+        four-dimensional blocked destination. Select ``NZ2ND`` explicitly
+        for a two-dimensional row-major destination.
     :type params: tla.FixpipeL0C2UBParams or None
     :return: None. The destination buffer is updated in place.
     :rtype: None
@@ -795,9 +771,26 @@ def copy_l0c_to_ub(src, dst, params=None, _semantic=None):
         with a split mode, each AIV must use its own output portion. Writing
         back unconditionally from both sub-blocks can overwrite valid data.
         Mode, dtype and alignment restrictions are checked by the backend.
+        For four-dimensional NZ2NZ, a statically known destination block
+        stride must fit in 16 bits (up to 4080 rows for 16-element blocks).
     """
     _route(src, dst, (("l0c", "ub"), ))
-    _fixpipe(src, dst, _params(params, FixpipeL0C2UBParams), _semantic)
+    p = _params(params, FixpipeL0C2UBParams)
+    mode = _unwrap_if_constexpr(p.dma_mode)
+    if not isinstance(mode, FixpipeDMAMode):
+        raise TypeError("tla.copy_l0c_to_ub requires dma_mode to be a FixpipeDMAMode")
+    if mode == FixpipeDMAMode.NZ2NZ:
+        if len(dst.shape) != 4:
+            raise ValueError("tla.copy_l0c_to_ub with NZ2NZ requires a 4D blocked destination; "
+                             "select NZ2ND for a 2D row-major destination")
+        _, m1, m0, _ = dst.shape
+        if len(src.shape) == 4 and m1 is not None and m0 is not None:
+            # RegBase encodes the destination stride as M * 16 elements.
+            dst_stride = m1 * m0 * 16
+            if dst_stride > 65535:
+                raise ValueError(
+                    f"tla.copy_l0c_to_ub NZ2NZ destination block stride {dst_stride} exceeds 65535 elements")
+    _fixpipe(src, dst, p, _semantic)
 
 
 @builtin

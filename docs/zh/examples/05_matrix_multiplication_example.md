@@ -11,12 +11,12 @@ $$ \mathrm{output}[i, j] = \sum_{k} x[i, k] \cdot y[k, j] + z[i, j] $$
 
 其中：
 
-- `x` 的形状为 `(A, B)`
-- `y` 的形状为 `(B, C)`
-- `z`（偏置）的形状为 `(A, C)`
-- 输出 `output` 的形状为 `(A, C)`
+- `x`的形状为`(A, B)`
+- `y`的形状为`(B, C)`
+- `z`（偏置）的形状为`(A, C)`
+- 输出`output`的形状为`(A, C)`
 
-该内核假设单个block负责整个输出矩阵的计算，适用于小规模矩阵（A、B、C较小且能被当前block完全覆盖）。
+该内核假设一个内核程序实例负责整个输出矩阵的计算，适用于小规模矩阵（A、B、C较小且能被当前block完全覆盖）。
 
 ```python
 import pytest
@@ -28,38 +28,38 @@ import triton.language as tl
 
 @triton.jit
 def triton_dot_2_Bias(
-    output_ptr,   # 输出张量指针，形状 (A, C)
-    x_ptr,        # 输入张量x指针，形状 (A, B)
-    y_ptr,        # 输入张量y指针，形状 (B, C)
-    z_ptr,        # 偏置张量z指针，形状 (A, C)
-    A: tl.constexpr,  # 第一维度大小（batch / 行数）
-    B: tl.constexpr,  # 共享维度（x的列数，y的行数）
-    C: tl.constexpr   # 第二维度大小（列数）
+    output_ptr,   # Pointer to the output tensor of shape (A, C).
+    x_ptr,        # Pointer to x of shape (A, B).
+    y_ptr,        # Pointer to y of shape (B, C).
+    z_ptr,        # Pointer to the bias tensor z of shape (A, C).
+    A: tl.constexpr,  # Number of rows in x and the output.
+    B: tl.constexpr,  # Shared dimension: columns of x and rows of y.
+    C: tl.constexpr   # Number of columns in y and the output.
 ):
-    # 创建索引向量
-    bidx = tl.arange(0, A)  # [0, 1, ..., A-1]，用于行维度
-    cidx = tl.arange(0, B)  # [0, 1, ..., B-1]，用于x的列 / y的行
-    didx = tl.arange(0, C)  # [0, 1, ..., C-1]，用于列维度
+    # Create index vectors for the three matrix dimensions.
+    bidx = tl.arange(0, A)  # Row indices from 0 to A - 1.
+    cidx = tl.arange(0, B)  # Shared indices from 0 to B - 1.
+    didx = tl.arange(0, C)  # Column indices from 0 to C - 1.
 
-    # 构造x的线性索引：(A, B) -> 展平为A*B
-    Xidx = bidx[:, None] * B + cidx[None, :]  # 广播形成 (A, B) 索引网格
+    # Compute flat offsets into x.
+    Xidx = bidx[:, None] * B + cidx[None, :]  # Broadcast indices to an (A, B) grid.
 
-    # 构造y的线性索引：(B, C) -> 展平为B*C
-    Yidx = cidx[:, None] * C + didx[None, :]  # (B, C) 索引网格
+    # Compute flat offsets into y.
+    Yidx = cidx[:, None] * C + didx[None, :]  # Index grid of shape (B, C).
 
-    # 构造z和output的线性索引：(A, C)
-    Zidx = bidx[:, None] * C + didx[None, :]  # (A, C) 索引网格
+    # Compute flat offsets into the bias and output.
+    Zidx = bidx[:, None] * C + didx[None, :]  # Index grid of shape (A, C).
 
-    # 从全局内存加载数据
-    X = tl.load(x_ptr + Xidx)  # 加载 (A, B) 子块
-    Y = tl.load(y_ptr + Yidx)  # 加载 (B, C) 子块
-    Z = tl.load(z_ptr + Zidx)  # 加载偏置 (A, C)
+    # Load the inputs from global memory.
+    X = tl.load(x_ptr + Xidx)  # Load the (A, B) tile.
+    Y = tl.load(y_ptr + Yidx)  # Load the (B, C) tile.
+    Z = tl.load(z_ptr + Zidx)  # Load the (A, C) bias.
 
-    # 执行矩阵乘法并加上偏置
-    ret = tl.dot(X, Y) + Z  # tl.dot执行 (A, B) × (B, C) → (A, C)
+    # Multiply the matrices and add the bias.
+    ret = tl.dot(X, Y) + Z  # Contract the shared dimension B to produce an (A, C) result.
 
-    # 写回结果到全局内存
-    oidx = bidx[:, None] * C + didx[None, :]  # 与Zidx相同，可复用
+    # Store the result in global memory.
+    oidx = bidx[:, None] * C + didx[None, :]  # The output uses the same offsets as Zidx.
     tl.store(output_ptr + oidx, ret)
 ```
 
@@ -69,12 +69,12 @@ def triton_dot_2_Bias(
 
 ```python
 def torch_dot_Bias(x0, x1, bias):
-    """PyTorch参考实现：执行矩阵乘法并加上偏置项。"""
+    """Compute the PyTorch reference for matrix multiplication with bias."""
     res = torch.matmul(x0, x1) + bias
     return res
 
 def get_torch_typename(dtype):
-    """将字符串形式的数据类型映射为对应的torch.dtype。"""
+    """Map a dtype name to its torch.dtype."""
     if dtype == 'float32':
         tyname = torch.float32
     elif dtype == 'int32':
@@ -96,7 +96,7 @@ def get_torch_typename(dtype):
     return tyname
 
 def generate_tensor(shape, dtype):
-    """根据指定形状和数据类型生成随机张量，适配不同数值类型的取值范围。"""
+    """Generate random values for the requested shape and dtype."""
     if dtype == 'float32' or dtype == 'float16' or dtype == 'bfloat16':
         return torch.randn(size=shape, dtype=eval('torch.' + dtype))
     elif dtype == 'int32' or dtype == 'int64' or dtype == 'int16':
@@ -109,7 +109,7 @@ def generate_tensor(shape, dtype):
         raise ValueError('Invalid parameter \"dtype\" is found : {}'.format(dtype))
 
 def validate_cmp(dtype, y_cal, y_ref):
-    """在NPU上比较Triton计算结果与PyTorch参考结果，按数据类型设置容差或严格相等。"""
+    """Compare the NPU result with the PyTorch reference using dtype-specific tolerances or exact equality."""
     y_cal=y_cal.npu()
     y_ref=y_ref.npu()
     if dtype == 'float16':
@@ -128,49 +128,49 @@ def validate_cmp(dtype, y_cal, y_ref):
 
 ## 参数化测试
 
-使用 `pytest` 对 `triton_dot_2_Bias` 内核进行参数化功能验证，覆盖不同矩阵维度和数据类型组合。
+使用`pytest`对`triton_dot_2_Bias`内核进行参数化功能验证。
 
 ```python
-# 测试用例配置：(A, B, C) 表示矩阵x: (A,B), y: (B,C), bias/output: (A,C)
+# Tensor shapes for each (A, B, C) case: x (A, B), y (B, C), bias and output (A, C).
 testlist = [
     (16, 16, 16),
 ]
 
-# 支持的数据类型列表（当前仅float16）
+# This example tests float16.
 typelist = ['float16',]
 
 @pytest.mark.parametrize('A, B, C', testlist)
 @pytest.mark.parametrize('sigtype', typelist)
 def test_dot_2_Bias(sigtype, A, B, C):
-    """对triton_dot_2_Bias内核进行端到端功能测试。"""
+    """Test the triton_dot_2_Bias kernel end to end."""
     dtype = get_torch_typename(sigtype)
 
-    # 生成输入张量并移至NPU
+    # Create the inputs and move them to the NPU.
     x0 = generate_tensor(shape=(A, B), dtype=sigtype).npu()
     x1 = generate_tensor(shape=(B, C), dtype=sigtype).npu()
 
-    # 偏置项统一用float32生成（避免整数偏置导致精度问题）
+    # Use a float32 bias for floating-point inputs and an int32 bias for integer inputs.
     if 'int' in sigtype:
         bias = generate_tensor(shape=(A, C), dtype='int32').npu()
-        # 整数输入需转为float32计算后再转回目标类型
+        # Compute the integer reference in float32, then cast back to the target dtype.
         ans = torch_dot_Bias(x0.to(torch.float32), x1.to(torch.float32), bias.to(torch.float32)).to(dtype)
     else:
         bias = generate_tensor(shape=(A, C), dtype='float32').npu()
         ans = torch_dot_Bias(x0, x1, bias).to(dtype)
 
-    # 初始化输出张量
+    # Initialize the output tensor.
     output = torch.zeros((A, C), dtype=dtype).npu()
 
-    # 启动Triton内核（grid=(1,1,1)，单block执行）
+    # Launch one Triton program with a (1, 1, 1) grid.
     triton_dot_2_Bias[1, 1, 1](output, x0, x1, bias, A, B, C, debug=True)
 
-    # 验证结果正确性
+    # Compare the output with the reference.
     validate_cmp(sigtype, output, ans)
     print(f"Test matmul with dtype={sigtype}, shape=({A},{B},{C}) PASSED!")
 
 
 if __name__ == "__main__":
-    # 支持直接运行单个测试用例（便于调试）
+    # Run a single test case for debugging.
     test_dot_2_Bias("float16", 16, 16, 16)
 ```
 
@@ -180,4 +180,4 @@ if __name__ == "__main__":
 Test matmul with dtype=float16, shape=(16,16,16) PASSED!
 ```
 
-上面的输出日志表明Triton和PyTorch上的输出结果完全一致。
+上面的输出日志表明Triton和PyTorch上的输出结果在float16容差（rtol=1e-3、atol=1e-3）范围内一致。

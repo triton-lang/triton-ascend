@@ -2,7 +2,7 @@
 
 ## Overview
 
-UB space insufficiency is a common issue in Triton-Ascend development. This document provides detailed information about common causes, solutions, and debugging methods for UB Overflow.
+UB space insufficiency is a common issue in Triton Ascend development. This document provides detailed information about common causes, solutions, and debugging methods for UB Overflow.
 
 ## Common Causes and Solutions
 
@@ -12,7 +12,7 @@ Certain interfaces automatically add additional processing logic under specific 
 
 #### `propagate_nan` Parameter for `tl.maximum`, `tl.minimum`, and `tl.clamp` Interfaces
 
-**Issue Description:**
+**Problem:**
 When setting `propagate_nan=tl.PropagateNan.NONE`, the system automatically adds NaN value detection and processing logic.
 
 **Impact:**
@@ -45,7 +45,7 @@ Using larger data types such as fp64, bf16, or processing high-dimensional/large
 
 - Consider splitting large tensors into blocks for processing
 - Modify blocking strategies to reduce the size of each block
-- Use smaller data types (e.g., fp16 instead of fp32) while meeting precision requirements
+- Use smaller data types (e.g., FP16 instead of FP32) while meeting precision requirements
 
 ### 4. Complex Control Flow or Loops
 

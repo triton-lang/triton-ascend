@@ -124,7 +124,6 @@ python3 example_dsl.py --increase-accuracy
 ### Operation Measurements
 
 - **Format**: Hatchet format (`.hatchet` files)
-- **Viewer**: `proton-viewer -m normalized_cycles <filename>.hatchet`
-(with `-m cycles` showing sum of all cycles across the GPU, `normalized_cycles` for per-warp averaged cycles)
+- **Viewer**: `proton-viewer -m normalized_cycles <filename>.hatchet` (with `-m cycles` showing sum of all cycles across the GPU, `normalized_cycles` for per-warp averaged cycles)
 - **Content**: Scope-level performance metrics and statistics
 - **Note**: Cycle counts are averaged across warps/CTAs

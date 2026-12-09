@@ -10,6 +10,7 @@ import triton
 import triton.language as tl
 import triton.language.extra.cann.libdevice as libdevice
 import torch
+import torch_npu
 
 @triton.jit
 def triton_kernel(input, output, XBLOCK: tl.constexpr, XBLOCK_SUB: tl.constexpr):
@@ -22,11 +23,13 @@ def triton_kernel(input, output, XBLOCK: tl.constexpr, XBLOCK_SUB: tl.constexpr)
         y = libdevice.abs(x)
         tl.store(output + (x0), y, None)
 
-dtype, shape, ncore, xblock, xblock_sub = ['int32', (128, 4096), 512, 1024, 1024]
-input = torch.randn(shape, dtype=eval('torch.' + dtype)).npu()
+# Each program handles xblock elements in tiles of xblock_sub elements.
+shape, ncore, xblock, xblock_sub = (128, 4096), 512, 1024, 1024
+input = torch.randint(-2000, 2000, shape, dtype=torch.int32, device='npu')
 output = torch.zeros_like(input)
 # Enable SIMT-only compilation with compile_mode='simt_only'
 triton_kernel[ncore, 1, 1](input, output, xblock, xblock_sub, compile_mode='simt_only')
+torch.testing.assert_close(output, input.abs())
 ```
 
 ## 1. triton.language.extra.cann.libdevice.abs
@@ -333,7 +336,7 @@ input[4] = y<7:0>     input[5] = y<15:8>
 input[6] = y<23:16>   input[7] = y<31:24>
 ```
 
-The byte selection parameter s is a 32-bit integer, with each bit group corresponding to byte selection as follows:
+The 32-bit result has four bytes. Each of its four selectors uses the low three bits of one nibble in the low 16 bits of `s` to choose one of the eight input bytes:
 
 ```cpp
 selector[0] = s<2:0>    selector[1] = s<6:4>

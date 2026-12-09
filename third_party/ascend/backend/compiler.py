@@ -296,7 +296,7 @@ def _get_save_temps_dir(hash_key: str) -> str:
     return tempfile.mkdtemp(prefix="bishengir-", dir=get_dump_manager(hash_key).cache_dir)
 
 
-def _with_debug_line(npubin_stage, options):
+def _with_debug_line(npubin_stage, options, jit_fn=None):
     """Wrap an npubin-producing stage so the emitted kernel binary gets
     .debug_line cleanup for msdebug stepping. No-op unless
     LLVM_EXTRACT_DI_LOCAL_VARIABLES is set; never raises (failure returns the
@@ -306,7 +306,7 @@ def _with_debug_line(npubin_stage, options):
         artifact = npubin_stage(src, metadata)
         if isinstance(artifact, BatchDecline):
             return artifact
-        return rewrite_debug_line(artifact, metadata=metadata, options=options)
+        return rewrite_debug_line(artifact, metadata=metadata, options=options, jit_fn=jit_fn)
 
     return stage
 
@@ -438,9 +438,11 @@ def make_ttir(mod, metadata, opt):
         from .block_batching_report import _has_dot
         cv = _has_dot(mod)
         layout_policy = "semantic_only" if cv else opt.block_batching_layout
+        batch_matmul = opt.enable_hivm_batch_matmul
+        if batch_matmul is None and not opt.target_arch.startswith("Ascend950"):
+            batch_matmul = False
         report = dict(
-            rewrite(mod, opt.block_batching_factor, opt.block_batching_axis, layout_policy, cv, cv
-                    and opt.enable_hivm_batch_matmul))
+            rewrite(mod, opt.block_batching_factor, opt.block_batching_axis, layout_policy, cv, cv and batch_matmul))
         # Selection is done; hivmc rejects hacc.* module attrs it does not know.
         _remove_attr = getattr(ascend.ir, "remove_attr", None)
         if _remove_attr is not None:
@@ -517,6 +519,17 @@ def _export_profile_metadata(mod, metadata):
         metadata.update(ascend.ir.get_kernel_profile_metadata(mod))
 
 
+def _has_proton_records(mod):
+    found = False
+
+    def visit(op):
+        nonlocal found
+        found = found or op.get_name() == "proton.record"
+
+    mod.walk(visit)
+    return found
+
+
 def tla_to_ttadapter(mod, metadata, opt):
     from triton.language.extra.tla.compiler import lower_ttir
 
@@ -554,6 +567,7 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=True):
         # Select analysis is a fixed lowering policy, not a user compile option.
         enable_select_analysis = True
         compile_on_910_95 = metadata["compile_on_910_95"]
+        force_explicit_load_transpose = getattr(opt, "force_explicit_load_transpose", False)
         compile_mode = opt.compile_mode
         metadata["compile_mode"] = compile_mode
         enable_mixed_cv = metadata.get("enable_mixed_cv")
@@ -577,15 +591,20 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=True):
             distributed.ascend_passes.ttgpuir.add_convert_triton_distributed_to_hivm(pm)
 
         ascend.passes.ttir.add_triton_control_flow_opt(pm)
-        ascend.passes.ttir.add_triton_to_structure(pm, False, False, compile_on_910_95)
+        ascend.passes.ttir.add_triton_to_structure(pm, False, False, compile_on_910_95, force_explicit_load_transpose)
         ascend.passes.ttir.add_discrete_mask_access_conversion(pm, compile_on_910_95, compile_mode)
         ascend.passes.ttir.add_triton_to_annotation(pm)
-        ascend.passes.ttir.add_triton_to_unstructure(pm, compile_on_910_95, compile_mode)
+        # Purely discrete gather masks are faster on the SIMT template path
+        # unless bishengir metaop optimization is on (--enable-optimized-metaop).
+        keep_pure_discrete_gather_on_simt = not is_cann_version_at_least(9, 2, 0)
+        ascend.passes.ttir.add_triton_to_unstructure(pm, compile_on_910_95, compile_mode,
+                                                     keep_pure_discrete_gather_on_simt)
         ascend.passes.ttir.add_triton_to_hivm(pm)
         ascend.passes.ttir.add_triton_to_hfusion(pm, compile_on_910_95)
         ascend.passes.ttir.add_triton_to_llvm(pm)
         ascend.passes.ttir.add_bubble_up_operation(pm, compile_on_910_95)
-        ascend.passes.ttir.add_triton_to_structure(pm, False, False, compile_on_910_95)
+        ascend.passes.ttir.add_triton_to_structure(pm, False, False, compile_on_910_95, force_explicit_load_transpose)
+        ascend.passes.ttir.add_mark_redundant_reduce_index(pm)
         ascend.passes.ttir.add_triton_to_linalg(pm, False, named_ops, False, enable_select_analysis, compile_on_910_95,
                                                 compile_mode)
         # MergeConcatLoadBuffer is A5-only; A6 must not be enabled by its register-based flag.
@@ -606,7 +625,7 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=True):
 
         if AscendBackend.instrumentation:
             if _is_a5_target_arch(getattr(metadata.get("target"), "arch", None)):
-                metadata["proton_collection"] = "perf_monitor"
+                metadata["proton_collection"] = "perf_monitor" if _has_proton_records(mod) else "none"
             else:
                 AscendBackend.instrumentation.patch("ttir_to_linalg", pm, mod.context)
 
@@ -880,6 +899,10 @@ def _masked_batch_compile_options(metadata):
             or report.get("guard", {}).get("require_same_fractal_bounds") is not True):
         return BatchDecline("CV_MASKED_BATCH_MEMORY_LOWERING_UNSUPPORTED", "npubin")
     report["cv_memory_lowering"] = "full_reduction_guard_v3"
+    # Prepared TTIR restores the proof but not stage-local option mutations.
+    # Resolve the default here for both fresh and restored frontend artifacts.
+    if metadata.get("enable_hivm_batch_matmul") is None:
+        metadata["enable_hivm_batch_matmul"] = True
     return []
 
 
@@ -1158,9 +1181,6 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
                                                               _supports_full_row_copy_inlining):
                     if option not in _compile_option_list:
                         _compile_option_list.append(option)
-            # Temporary until the NPU compiler enables batch matmul by default in Q4.
-            if metadata.get("enable_hivm_batch_matmul"):
-                _compile_option_list += ["--enable-hivm-batch-matmul"]
             if metadata.get("enable_vf_stack_limit"):
                 _compile_option_list += ["--enable-vf-stack-limit"]
         bisheng_options = metadata["bisheng_options"]
@@ -1192,6 +1212,8 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
         if isinstance(masked_options, BatchDecline):
             return masked_options
         _compile_option_list += masked_options
+        if npu_compiler_path.endswith("bishengir-compile") and metadata.get("enable_hivm_batch_matmul"):
+            _compile_option_list += ["--enable-hivm-batch-matmul"]
         cmd_list = ([npu_compiler_path, ttadapter_path] + _compile_option_list + ["-o", bin_file])
 
         if opt.debug or knobs.autotuning.print:
@@ -1568,8 +1590,9 @@ class NPUOptions:
     enable_auto_bind_sub_block: bool = None
     disable_tightly_coupled_buffer_reuse: bool = False
     enable_hivm_auto_cv_balance: bool = None
-    # Temporary 910_95 switch; the NPU compiler plans to make this default in Q4.
-    enable_hivm_batch_matmul: bool = False
+    # None selects batch MMA only for proved full A5 block-batching tiles.
+    # True retains the explicit masked path; False retains the legacy lowering.
+    enable_hivm_batch_matmul: Optional[bool] = None
     # Only takes effect on the Ascend 950 non-pure-SIMT BiShengIR compilation path.
     enable_vf_stack_limit: bool = False
     sync_solver: bool = None
@@ -1626,6 +1649,9 @@ class NPUOptions:
     # Auto-injected from static grid tuples; enables safe coalescing for
     # unmasked kernels whose grid dims are compile-time known.
     grid_num_tiles: int = None
+
+    # Force an explicit restoring transpose for ordinary loads on compile_on_910_95 targets.
+    force_explicit_load_transpose: bool = False
 
     # Deprecated names remain visible to callers that use parse_options({})
     # to distinguish compile options from kernel arguments. Their public
@@ -1718,6 +1744,8 @@ class NPUOptions:
             "compile_on_910_95",
             _is_register_based_target_arch(arch),
         )
+        if not self.compile_on_910_95:
+            object.__setattr__(self, "force_explicit_load_transpose", False)
         try:
             normalized_rule_mask = normalize_graph_optimization_rule_mask(rule_mask)
         except ProgramGridContractError as error:
@@ -1933,7 +1961,7 @@ class AscendBackend(BaseBackend):
         # The binder runs before parse_options. Normalize its option copy so
         # legacy selectors affect alignment specialization and the cache key.
         normalized = _remove_deprecated_npu_options(options, in_place=True)
-        return normalized.get("compile_mode") == "simt_only"
+        return normalized.get("compile_mode", NPUOptions.compile_mode) == "simt_only"
 
     def __init__(self, target: GPUTarget) -> None:
         super().__init__(target)
@@ -2008,7 +2036,10 @@ class AscendBackend(BaseBackend):
     def get_codegen_implementation(self, options):
         # Note: a dict of functions is required to generate vendor-specific code piecies
         #       e.g. convert custom types like fp8e4b15
-        codegen_fns = {"min_dot_size": min_dot_size(self.target)}
+        codegen_fns = {
+            "min_dot_size": min_dot_size(self.target),
+            "get_overflow_check_loc": ascend_ir.get_overflow_check_loc,
+        }
         return codegen_fns
 
     def load_dialects(self, ctx):
@@ -2030,6 +2061,9 @@ class AscendBackend(BaseBackend):
         return nullcontext(get_cache_manager(key))
 
     def make_compilation_writer(self, src, options, cache, override_enabled):
+        # The backend instance belongs to this compilation. Keep the source
+        # available to the debug stage without serializing its path in metadata.
+        self._debug_jit_fn = getattr(src, "fn", None)
         if not hasattr(src, "block_batching_source_hash"):
             return nullcontext(cache)
         if options.block_batching_factor > 1 and (override_enabled or options.ir_override):
@@ -2117,7 +2151,7 @@ class AscendBackend(BaseBackend):
                 else:
                     stages["npubin"] = (
                         lambda src, metadata: linalg_to_bin_enable_npu_compile_A2_A3(src, metadata, options))
-                stages["npubin"] = _with_debug_line(stages["npubin"], options)
+                stages["npubin"] = _with_debug_line(stages["npubin"], options, getattr(self, "_debug_jit_fn", None))
         else:
             raise NotImplementedError(f"Backend '{self.target.backend}' is not supported. "
                                       "Please ensure the target backend is set to 'npu'.")

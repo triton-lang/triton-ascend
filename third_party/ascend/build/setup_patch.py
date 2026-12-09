@@ -165,14 +165,18 @@ def get_triton_ascend_patch_file():
     patch_files = [
         "CMakeLists.txt",
         "include/triton/Dialect/Triton/IR/TritonAttrDefs.td",
+        "include/triton/Dialect/Triton/IR/TritonTypes.td",
+        "lib/Dialect/Triton/IR/Ops.cpp",
         "lib/Dialect/Triton/IR/Traits.cpp",
         "lib/Dialect/Triton/Transforms/Combine.cpp",
+        "lib/Dialect/Triton/Transforms/ReorderBroadcast.cpp",
         "python/src/ir.cc",
         "python/triton/_utils.py",
         "python/triton/compiler/code_generator.py",
         "python/triton/compiler/compiler.py",
         "python/triton/compiler/errors.py",
         "python/triton/extension/buffer/src/buffer_ir.cc",
+        "python/triton/language/__init__.py",
         "python/triton/language/core.py",
         "python/triton/language/math.py",
         "python/triton/language/semantic.py",
@@ -357,7 +361,7 @@ def _ensure_distributed_submodule():
     if os.getenv("TRITON_BUILD_TD", "OFF").upper() not in ["ON", "1", "YES", "TRUE", "Y"]:
         return
     distributed_dir = _REPO_ROOT / "third_party" / "ascend" / "Triton-distributed-ascend"
-    commit_id = "64e4e09ebf7899514aa7d4e8968db4198c7f0608"
+    commit_id = "f7ab698c7ea41b2896bc2c25387a52512dfe1ad1"
     if not distributed_dir.is_dir():
         try:
             _git_check_call_with_retry([
@@ -416,9 +420,8 @@ def _copy_ascend_tools(extdir, cmake_dir):
 
 
 def _get_bishengir_payload_source():
-    # Priority: an explicit external payload dir (TRITON_ASCEND_BISHENGIR_PATH,
-    # the prebuilt npuir-build artifact flow), else the in-repo output of
-    # build_npuir.py when TRITON_BUILD_NPUIR=ON.
+    # The wheel CI supplies the unpacked OBS package via TRITON_ASCEND_BISHENGIR_PATH.
+    # Source builds can use the output of build_npuir.py when TRITON_BUILD_NPUIR=ON.
     raw_path = os.getenv(_BISHENGIR_PAYLOAD_ENV)
     if raw_path:
         source = Path(raw_path).expanduser().resolve()
@@ -711,10 +714,11 @@ def _robust_open_url(url, retries=5):
     tmp.close()
     last_error = None
     for attempt in range(1, retries + 1):
+        # The outer loop also retries partial transfers on older manylinux curl versions.
         proc = subprocess.run(
             [
-                "curl", "-fsSL", "-C", "-", "--retry", "2", "--retry-all-errors", "--connect-timeout", "30",
-                "--max-time", "1000", "-o", tmp.name, url
+                "curl", "-fsSL", "-C", "-", "--retry", "2", "--connect-timeout", "30", "--max-time", "1000", "-o",
+                tmp.name, url
             ],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -738,6 +742,7 @@ def _build_setup_kwargs(mod, kwargs):
     readme = _REPO_ROOT / "README.md"
     if readme.exists():
         kwargs["long_description"] = readme.read_text(encoding="utf-8")
+        kwargs["long_description_content_type"] = "text/markdown"
 
     # install_requires
     kwargs["install_requires"] = _get_install_requirements()

@@ -26,6 +26,7 @@
 
 #include "bishengir/Dialect/Annotation/IR/Annotation.h"
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
+#include "bishengir/Dialect/HIVM/Utils/Utils.h"
 #include "bishengir/Dialect/HIVMAVE/IR/HIVMAVE.h"
 #include "bishengir/Dialect/Scope/IR/Scope.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -650,6 +651,73 @@ void init_tla_builder(py::module &&m) {
           py::arg("buf_id"), py::arg("pipe"), py::arg("nonblocking") = false)
       // SIMD vector-register ops (AVE dialect, ave.hir.*).
       .def(
+          "create_simd_vgatherb",
+          [](TLABuilder &self, Value ptr, std::vector<Value> indices,
+             Value index, Value mask, py::object elem) -> Value {
+            auto type = VectorType::get(
+                {64},
+                resolveSimdElementType(self.getBuilder().getContext(), elem));
+            auto offsets = toIndexValues(self, indices);
+            return self
+                .create<hivmave::VFBlockGatherOp>(
+                    type, ptr, ValueRange(offsets), index, mask)
+                .getRes();
+          },
+          py::arg("ptr"), py::arg("indices"), py::arg("index"), py::arg("mask"),
+          py::arg("elem"))
+      .def(
+          "create_simd_vscatter",
+          [](TLABuilder &self, Value ptr, std::vector<Value> indices,
+             Value index, Value mask, Value value) {
+            auto offsets = toIndexValues(self, indices);
+            self.create<hivmave::VFScatterOp>(ptr, ValueRange(offsets), index,
+                                              mask, value);
+          },
+          py::arg("ptr"), py::arg("indices"), py::arg("index"), py::arg("mask"),
+          py::arg("value"))
+      .def(
+          "create_simd_pred_pack",
+          [](TLABuilder &self, Value src, bool unpack, int32_t part) -> Value {
+            if (unpack)
+              return self.create<hivmave::PregUnpackOp>(src, part).getRes();
+            return self.create<hivmave::PregPackOp>(src, part).getRes();
+          },
+          py::arg("src"), py::arg("unpack"), py::arg("part"))
+      .def(
+          "create_simd_pred_interleave",
+          [](TLABuilder &self, Value a, Value b,
+             bool inverse) -> std::pair<Value, Value> {
+            if (inverse) {
+              auto op = self.create<hivmave::PregDeinterleaveOp>(a, b);
+              return {op.getRes0(), op.getRes1()};
+            }
+            auto op = self.create<hivmave::PregInterleaveOp>(a, b);
+            return {op.getRes0(), op.getRes1()};
+          },
+          py::arg("a"), py::arg("b"), py::arg("inverse"))
+      .def(
+          "create_simd_vselr",
+          [](TLABuilder &self, Value src, Value index, Value mask) -> Value {
+            return self.create<hivmave::VFRegisterGatherOp>(src, index, mask)
+                .getRes();
+          },
+          py::arg("src"), py::arg("index"), py::arg("mask"))
+      .def(
+          "create_simd_group_reduce",
+          [](TLABuilder &self, const std::string &kind, Value src, Value mask,
+             bool isUnsigned) -> Value {
+            auto combiningKind = hivmave::symbolizeCombiningKind(kind);
+            if (!combiningKind)
+              throw std::invalid_argument("unknown group reduction kind");
+            return self
+                .create<hivmave::GroupReductionOp>(
+                    *combiningKind, src, mask,
+                    isUnsigned ? hivm::TypeFn::cast_unsigned
+                               : hivm::TypeFn::cast_signed)
+                .getRes();
+          },
+          py::arg("kind"), py::arg("src"), py::arg("mask"), py::arg("unsigned"))
+      .def(
           "create_simd_vgather",
           [](TLABuilder &self, Value ptr, std::vector<Value> indices,
              Value index, Value mask, py::object elem, int32_t lanes) -> Value {
@@ -861,9 +929,7 @@ void init_tla_builder(py::module &&m) {
           },
           py::arg("kind"), py::arg("lhs"), py::arg("rhs"), py::arg("mask"),
           py::arg("sign"), py::arg("mode") = "zeroing")
-      // Elementwise vector-scalar left shift (``ave.hir.vshls``).  The scalar
-      // must already have the vector element type; ``mode`` is consumed by
-      // applySimdMode.
+      // Vector-scalar shifts. The scalar must have the vector element type.
       .def(
           "create_simd_shift_scalar",
           [](TLABuilder &self, std::string &kind, Value &vec, Value &scalar,
@@ -873,13 +939,18 @@ void init_tla_builder(py::module &&m) {
             auto signVal = builder.create<arith::ConstantOp>(
                 loc, builder.getBoolAttr(sign));
             auto resTy = vec.getType();
-            if (kind != "shls") {
+            Value result;
+            if (kind == "shls") {
+              result = self.create<hivmave::VFShlsOp>(resTy, vec, scalar, mask,
+                                                    signVal)
+                           .getResult();
+            } else if (kind == "shrs") {
+              result = self.create<hivmave::VFShrsOp>(resTy, vec, scalar, mask,
+                                                    signVal)
+                           .getResult();
+            } else {
               throw std::invalid_argument("unknown scalar shift kind: " + kind);
             }
-            auto result = self
-                              .create<hivmave::VFShlsOp>(resTy, vec, scalar,
-                                                         mask, signVal)
-                              .getResult();
             return applySimdMode(self, result, mask, mode);
           },
           py::arg("kind"), py::arg("vec"), py::arg("scalar"),
@@ -1059,6 +1130,81 @@ void init_tla_builder(py::module &&m) {
             return op.getResult();
           },
           py::arg("vector"), py::arg("mask"), py::arg("kind"))
+      .def(
+          "create_simd_ave_vcpadd",
+          [](TLABuilder &self, Value src, Value mask) -> Value {
+            auto resTy = src.getType();
+            return self.create<hivmave::VcpaddOp>(resTy, src, mask).getResult();
+          },
+          py::arg("src"), py::arg("mask"))
+      .def(
+          "create_simd_ave_vsqz",
+          [](TLABuilder &self, Value src, Value mask, bool stored) -> Value {
+            auto *ctx = self.getBuilder().getContext();
+            auto resTy = src.getType();
+            auto mode = stored ? hivmave::SqueezeStoreMode::STORED
+                               : hivmave::SqueezeStoreMode::NO_STORED;
+            return self
+                .create<hivmave::VsqzOp>(
+                    resTy, src, mask,
+                    hivmave::SqueezeStoreModeAttr::get(ctx, mode))
+                .getResult();
+          },
+          py::arg("src"), py::arg("mask"), py::arg("stored"))
+      .def(
+          "create_simd_ave_carry",
+          [](TLABuilder &self, const std::string &kind, Value src0, Value src1,
+             py::object carry_in, Value mask,
+             bool is_unsigned) -> std::pair<Value, Value> {
+            auto srcTy = dyn_cast<VectorType>(src0.getType());
+            auto maskTy = dyn_cast<VectorType>(mask.getType());
+            if (!srcTy || srcTy.getRank() != 1 ||
+                !srcTy.getElementType().isInteger(32) ||
+                srcTy.getNumElements() != 64 ||
+                src0.getType() != src1.getType())
+              throw std::invalid_argument(
+                  "AVE carry requires matching 64-lane i32/u32 registers");
+            if (!maskTy || maskTy.getRank() != 1 ||
+                !maskTy.getElementType().isInteger(1) ||
+                maskTy.getNumElements() != 64)
+              throw std::invalid_argument(
+                  "AVE carry mask must be vector<64xi1>");
+            if (kind != "vaddcs" && kind != "vsubcs")
+              throw std::invalid_argument("unknown AVE carry kind: " + kind);
+            if (carry_in.is_none())
+              throw std::invalid_argument(
+                  "carry operand is required for vaddcs/vsubcs");
+            auto *ctx = self.getBuilder().getContext();
+            auto castAttr = hivm::TypeFnAttr::get(
+                ctx, is_unsigned ? hivm::TypeFn::cast_unsigned
+                                 : hivm::TypeFn::cast_signed);
+            auto carryValue = py::cast<Value>(carry_in);
+            if (carryValue.getType() != maskTy)
+              throw std::invalid_argument(
+                  "AVE carry-in must match the carry mask type");
+            if (kind == "vaddcs") {
+              auto op = self.create<hivmave::VaddcsOp>(
+                  TypeRange{srcTy, maskTy}, src0, src1, carryValue, mask,
+                  castAttr);
+              return {op.getRes(), op.getCarry()};
+            }
+            auto op = self.create<hivmave::VsubcsOp>(
+                TypeRange{srcTy, maskTy}, src0, src1, carryValue, mask,
+                castAttr);
+            return {op.getRes(), op.getCarry()};
+          },
+          py::arg("kind"), py::arg("src0"), py::arg("src1"),
+          py::arg("carry"), py::arg("mask"), py::arg("unsigned"))
+      .def(
+          "create_simd_ave_vusqz",
+          [](TLABuilder &self, Value mask, py::object elem_tag,
+             int32_t lanes) -> Value {
+            auto *ctx = self.getBuilder().getContext();
+            auto resTy =
+                VectorType::get({lanes}, resolveSimdElementType(ctx, elem_tag));
+            return self.create<hivmave::VusqzOp>(resTy, mask).getResult();
+          },
+          py::arg("mask"), py::arg("elem_tag"), py::arg("lanes"))
       .def(
           "create_simd_vci",
           [](TLABuilder &self, Value &index, py::object elem_tag, int32_t lanes,
@@ -1450,19 +1596,26 @@ void init_tla_builder(py::module &&m) {
              return self.create<memref::AllocOp>(memrefType).getResult();
            })
       .def("create_tla_load_scalar",
-           [](TLABuilder &self, Value source) {
+           [](TLABuilder &self, Value source, bool bypassDCache) {
              Value zero = self.create<arith::ConstantIndexOp>(0);
              SmallVector<Value> indices(
                  cast<MemRefType>(source.getType()).getRank(), zero);
-             return self.create<memref::LoadOp>(source, ValueRange(indices))
-                 .getResult();
+             auto load = self.create<memref::LoadOp>(source, ValueRange(indices));
+             if (bypassDCache)
+               load->setAttr(hivm::kDisableDCacheAttr,
+                             self.getBuilder().getI32IntegerAttr(0));
+             return load.getResult();
            })
       .def("create_tla_store_scalar",
-           [](TLABuilder &self, Value dest, Value value) {
+           [](TLABuilder &self, Value dest, Value value, bool bypassDCache) {
              Value zero = self.create<arith::ConstantIndexOp>(0);
              SmallVector<Value> indices(
                  cast<MemRefType>(dest.getType()).getRank(), zero);
-             self.create<memref::StoreOp>(value, dest, ValueRange(indices));
+             auto store =
+                 self.create<memref::StoreOp>(value, dest, ValueRange(indices));
+             if (bypassDCache)
+               store->setAttr(hivm::kDisableDCacheAttr,
+                              self.getBuilder().getI32IntegerAttr(0));
            })
       // Scalar broadcast into one buffer: hivm.hir.vbrc with an empty
       // broadcast_dims array, which the verifier requires for scalar sources.
@@ -1624,23 +1777,48 @@ void init_tla_builder(py::module &&m) {
            })
       .def(
           "create_tla_l12l0",
-          [](TLABuilder &self, Value src, Value dst, int64_t kPartIdx,
-             int64_t kPart, int64_t kPartCeil, int64_t kPartLoop,
-             int64_t kPartActual, int64_t m, bool isTransposed) {
+          [](TLABuilder &self, Value src, Value dst, bool isTransposed) {
             checkDmaBuffers(src, dst);
-            auto &builder = self.getBuilder();
-            self.create<hivm::L12L0Op>(TypeRange{}, src, dst,
-                                       builder.getI64IntegerAttr(kPartIdx),
-                                       builder.getI64IntegerAttr(kPart),
-                                       builder.getI64IntegerAttr(kPartCeil),
-                                       builder.getI64IntegerAttr(kPartLoop),
-                                       builder.getI64IntegerAttr(kPartActual),
-                                       builder.getI64IntegerAttr(m),
-                                       builder.getBoolAttr(isTransposed));
+            auto srcType = cast<MemRefType>(src.getType());
+            auto dstType = cast<MemRefType>(dst.getType());
+            auto space = [](MemRefType type) {
+              return dyn_cast_or_null<hivm::AddressSpaceAttr>(
+                  type.getMemorySpace());
+            };
+            if (!space(srcType) || !space(dstType) ||
+                space(srcType).getAddressSpace() != hivm::AddressSpace::L1 ||
+                (space(dstType).getAddressSpace() != hivm::AddressSpace::L0A &&
+                 space(dstType).getAddressSpace() != hivm::AddressSpace::L0B))
+              throw py::value_error("copy_l1_to_l0 requires L1 to L0A/L0B");
+            Type elem = srcType.getElementType();
+            if (elem != dstType.getElementType() ||
+                !(elem.isF16() || elem.isBF16() || elem.isF32()))
+              throw py::type_error(
+                  "copy_l1_to_l0 requires matching f16/bf16/f32");
+            int64_t c0 = 256 / srcType.getElementTypeBitWidth();
+            for (auto type : {srcType, dstType}) {
+              if (!type.hasStaticShape() ||
+                  (type.getRank() != 2 && type.getRank() != 4))
+                throw py::value_error(
+                    "copy_l1_to_l0 requires static rank 2 or 4");
+              if (type.getRank() == 4 &&
+                  (type.getDimSize(2) != 16 || type.getDimSize(3) != c0))
+                throw py::value_error(
+                    "copy_l1_to_l0 physical views require inner dimensions "
+                    "(16, C0), where C0 = 32 / sizeof(dtype)");
+            }
+            auto op = self.create<hivm::L12L0Op>(src, dst, isTransposed);
+            // The native builder derives the copy extent from dst. Keep the
+            // operands' layouts, offsets and strides for the NPUIR pipeline.
+            int64_t k = op.getKPartAttr().getInt();
+            int64_t mn = op.getMAttr().getInt();
+            if (k <= 0 || mn <= 0 || k % 16 || mn % 16) {
+              op.erase();
+              throw py::value_error(
+                  "copy_l1_to_l0 K and M/N must be multiples of 16");
+            }
           },
-          py::arg("src"), py::arg("dst"), py::arg("k_part_idx"),
-          py::arg("k_part"), py::arg("k_part_ceil"), py::arg("k_part_loop"),
-          py::arg("k_part_actual"), py::arg("m"), py::arg("is_transposed"))
+          py::arg("src"), py::arg("dst"), py::arg("is_transposed") = false)
       .def(
           "create_tla_fixpipe",
           [](TLABuilder &self, Value src, Value dst, const py::dict &attrs,

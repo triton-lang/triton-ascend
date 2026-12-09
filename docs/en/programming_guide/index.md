@@ -1,6 +1,6 @@
 # Triton Operator Development Guide
 
-This document focuses on the issues that need to be paid attention to during Triton operator development on NPUs, which are divided into three aspects: multi-core task parallelism, single-core data transfer, and single-core data computation. First, section ["Multi-Core Task Parallelism"](#common-multi-core-task-parallelism) describes the basis for setting the maximum number of hardware cores and the specific implementation. Then, section ["Single-Core Data Transfer"](#common-single-core-data-transfer) describes how to set the proper data block size in a loop, introduces the common optimization methods, and describes how to handle the UB overflow problem that may occur. Finally, section ["Single-Core Data Computation"](#common-single-core-data-computation) focuses on how to develop Triton operators and highlights the key points.
+This document focuses on the issues that need to be paid attention to during Triton operator development on NPUs, which are divided into four topics: multi-core task parallelism, single-core data transfer, single-core data computation, and multidimensional tensor tiling. First, section ["Multi-Core Task Parallelism"](#common-multi-core-task-parallelism) describes the basis for setting the maximum number of hardware cores and the specific implementation. Then, section ["Single-Core Data Transfer"](#common-single-core-data-transfer) describes how to set the proper data block size in a loop, introduces the common optimization methods, and describes how to handle the UB overflow problem that may occur. Finally, section ["Single-Core Data Computation"](#common-single-core-data-computation) focuses on how to develop Triton operators and highlights the key points.
 
 ## Documentation Structure
 
@@ -21,12 +21,12 @@ For simple operators, refer to this repository's [docs/en/examples/](https://git
 
 The launch grid specifies the number of logical programs. On Ascend, programs can run in several rounds when their number exceeds the available cores. When the logical programs are independent and the kernel passes the backend’s safety checks, AutoBlockify can fold multiple programs into a loop on each participating core.
 
-A persistent kernel can also assign work explicitly by choosing its grid from the core counts reported by the current device.
+For a persistent kernel, choose the number of programs in the grid using the core counts reported by the current device.
 
-- For a pure vector operator, use the available Vector Core count.
-- For a fused Cube and Vector operator, use the available Cube Core count.
+- For a pure vector operator, use `num_vectorcore`, the number of available Vector Cores.
+- For a fused Cube and Vector operator, use `num_aicore`, the number of available Cube Cores.
 
-The device properties provide both counts.
+The following code reads both properties.
 
 ```python
 import torch
@@ -40,50 +40,29 @@ aicore_num = properties["num_aicore"]
 
 ```
 
-According to the sample code, fix the number of cores, and then process task blocks in batches through an internal loop.
+The [fused attention example](../examples/04_fused_attention_example.md) sets its persistent grid size to the number of available Cube Cores.
 
 ```python
-NUM_CORE = vectorcore_num
-grid = (NUM_CORE ,)
-_attn_fwd[grid](Q, K, V, M, Out, acc, scale, ...)
+grid = (aicore_num,)
+_attn_fwd[grid](Q, K, V, M, Out, acc, sm_scale, ...)
+```
 
-@triton.jit
-def _attn_fwd(Q, K, V, M, Out, acc, scale,
-              ...,
-              stride_qz, stride_qh,
-              Z: tl.constexpr, H: tl.constexpr,
-              N_CTX: tl.constexpr,
-              HEAD_DIM: tl.constexpr,
-              BLOCK_M: tl.constexpr,
-              BLOCK_N: tl.constexpr,
-              STAGE: tl.constexpr
-              ):
-    # Calculate the total number of tasks and flatten the three-dimensional tasks (Z, H, M) into a one-dimensional total number of tasks.
-    NUM_BLOCKS_M = N_CTX // BLOCK_M
-    NUM_BLOCKS = NUM_BLOCKS_M * Z * H
+Inside the kernel, each program starts at its logical ID and advances by the number of programs in the grid. This excerpt assumes that `N_CTX` is divisible by `BLOCK_M`.
 
-    # Each core selects the task to be processed based on its own identifier.
-    pid = tl.program_id(0)  # Unique ID of the current core.
-    NUM_CORE = tl.num_programs(0)  # Obtain the total number of cores that are started.
-    # Loop rule: range(pid, NUM_BLOCKS, NUM_CORE) implements step-based task allocation.
-    # - Start value (pid): Each core obtains tasks from its own ID to avoid task overlapping.
-    # - Step length (NUM_CORE): The step is based on the total number of cores to ensure that tasks are evenly allocated to each core.
-    for block_idx in range(pid, NUM_BLOCKS, NUM_CORE):
-        # Calculate the data offset of each task.
-        # [Core: Reverse restoration of one-dimensional task index to original multi-dimensional index.]
-        # block_idx is the one-dimensional task index after flattening. The original dimensions are restored through integer division and remainder.
-        # 1. Split the Z+H combined axis and M block axis.
-        #   - Exact division by NUM_BLOCKS_M: Extract the index (task_hz_idx) of the Z+H combined axis.
-        #   - Remainder of NUM_BLOCKS_M: Extract the block index (task_m_idx) of the M dimension.
-        task_hz_idx = block_idx // NUM_BLOCKS_M
-        task_m_idx = block_idx % NUM_BLOCKS_M
-        # 2. Split the Z+H combined axis into the original Z axis and H axis.
-        #   - Exact division by H: Restore the Z axis index (off_z).
-        #   - Remainder of H: Restore the H axis index (off_h).
-        off_z = task_hz_idx // H
-        off_h = task_hz_idx % H
-        # 3. Calculate the data offset: Locate the start position of the corresponding data in the Q/K/V tensor based on the restored Z/H index.
-        qvk_offset = off_z.to(tl.int64) * stride_qz + off_h.to(tl.int64) * stride_qh
+```python
+# Flatten the (Z, H, M) task grid.
+num_blocks_m = N_CTX // BLOCK_M
+num_blocks = Z * H * num_blocks_m
+pid = tl.program_id(0)
+num_programs = tl.num_programs(0)
+
+for block_idx in range(pid, num_blocks, num_programs):
+    # Recover the batch, head, and M tile for this task.
+    task_hz_idx = block_idx // num_blocks_m
+    task_m_idx = block_idx % num_blocks_m
+    off_z = task_hz_idx // H
+    off_h = task_hz_idx % H
+    qvk_offset = off_z.to(tl.int64) * stride_qz + off_h.to(tl.int64) * stride_qh
 ```
 
 <a id="common-single-core-data-transfer"></a>
@@ -634,20 +613,26 @@ When processing multi-dimensional tensors in Triton operators, the core idea is 
 
 ### Two-Dimensional Tensor Tiling: A Matrix Multiplication (GEMM) Example
 
-For two-dimensional matrix multiplication, two-dimensional tiling is typically performed along the height (M) and width (N) dimensions, with iterative looping along the depth (K) dimension.
+For two-dimensional matrix multiplication, tile the output along M and N and accumulate over K. The example uses a shape with a partial tile on all three axes and checks the result against PyTorch.
 
 ```python
+import torch
+import torch_npu
+import triton
+import triton.language as tl
+
+
 @triton.jit
 def matmul_kernel(a_ptr, b_ptr, c_ptr, M, N, K,
                   stride_am, stride_ak,
                   stride_bk, stride_bn,
                   stride_cm, stride_cn,
                   BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr):
-    # 1. Task division: compute the coordinates of the current Block in the M and N dimensions.
+    # Find this tile's coordinates along M and N.
     pid_m = tl.program_id(0)
     pid_n = tl.program_id(1)
 
-    # 2. Define Block Pointers to handle multi-dimensional strides.
+    # Compute the offsets for A and B using their strides.
     offs_am = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     offs_bn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     offs_k = tl.arange(0, BLOCK_K)
@@ -655,7 +640,7 @@ def matmul_kernel(a_ptr, b_ptr, c_ptr, M, N, K,
     a_ptrs = a_ptr + offs_am[:, None] * stride_am + offs_k[None, :] * stride_ak
     b_ptrs = b_ptr + offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn
 
-    # 3. Loop over the K dimension to perform accumulation.
+    # Accumulate over tiles of the K dimension.
     accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
     for k in range(0, K, BLOCK_K):
         a = tl.load(a_ptrs, mask=(offs_am[:, None] < M) & (offs_k[None, :] + k < K), other=0.0)
@@ -667,6 +652,18 @@ def matmul_kernel(a_ptr, b_ptr, c_ptr, M, N, K,
 
     tl.store(c_ptr + offs_am[:, None] * stride_cm + offs_bn[None, :] * stride_cn, accumulator,
              mask=(offs_am[:, None] < M) & (offs_bn[None, :] < N))
+
+
+if __name__ == "__main__":
+    M, N, K = 83, 81, 47
+    a_cpu = torch.randint(-3, 4, (M, K)).to(torch.float16)
+    b_cpu = torch.randint(-3, 4, (K, N)).to(torch.float16)
+    a, b = a_cpu.to("npu"), b_cpu.to("npu")
+    c = torch.empty((M, N), device="npu", dtype=torch.float32)
+    grid = (triton.cdiv(M, 64), triton.cdiv(N, 64))
+    matmul_kernel[grid](a, b, c, M, N, K, *a.stride(), *b.stride(), *c.stride(),
+                        BLOCK_M=64, BLOCK_N=64, BLOCK_K=32)
+    torch.testing.assert_close(c.cpu(), a_cpu.float() @ b_cpu.float(), rtol=0, atol=0)
 ```
 
 **Key Points**:

@@ -21,12 +21,12 @@
 
 启动网格（grid）指定逻辑program的数量。在昇腾设备上，program数超过可用物理核数时可以分轮执行。当各逻辑program相互独立且kernel通过后端安全检查时，AutoBlockify可在每个参与计算的核内循环执行多个program。
 
-编写持久化kernel时，也可以根据当前设备的核数显式设置grid并分配工作。
+对于持久化kernel，可根据当前设备报告的核数设置grid中的program数量。
 
-- 对于纯Vector算子，按可用的Vector核数分配；
-- 对于Cube和Vector融合算子，按可用的Cube核数分配。
+- 对于纯Vector算子，使用可用Vector核数`num_vectorcore`；
+- 对于Cube和Vector融合算子，使用可用Cube核数`num_aicore`。
 
-以下代码读取当前设备的两项属性。
+以下代码读取这两项设备属性。
 
 ```python
 import torch
@@ -40,50 +40,29 @@ aicore_num = properties["num_aicore"]
 
 ```
 
-参考示例代码，先固定核数，再通过内部循环分批处理任务分块：
+[融合注意力示例](../examples/04_fused_attention_example.md)将持久化kernel的grid大小设为可用Cube核数。
 
 ```python
-NUM_CORE = vectorcore_num  # Use vectorcore_num for a vector-only operator and aicore_num for a fused Cube/Vector operator.
-grid = (NUM_CORE ,)
-_attn_fwd[grid](Q, K, V, M, Out, acc, scale, ...)
+grid = (aicore_num,)
+_attn_fwd[grid](Q, K, V, M, Out, acc, sm_scale, ...)
+```
 
-@triton.jit
-def _attn_fwd(Q, K, V, M, Out, acc, scale,
-              ...,
-              stride_qz, stride_qh,
-              Z: tl.constexpr, H: tl.constexpr,
-              N_CTX: tl.constexpr,
-              HEAD_DIM: tl.constexpr,
-              BLOCK_M: tl.constexpr,
-              BLOCK_N: tl.constexpr,
-              STAGE: tl.constexpr
-              ):
-    # Flatten the (Z, H, M) task grid to obtain the total number of tasks.
-    NUM_BLOCKS_M = N_CTX // BLOCK_M
-    NUM_BLOCKS = NUM_BLOCKS_M * Z * H
+在kernel内部，每个program从自己的逻辑编号开始，按grid中的program总数递增任务索引。以下片段假设`N_CTX`可被`BLOCK_M`整除。
 
-    # Assign tasks to each core by its ID.
-    pid = tl.program_id(0)  # ID of the current core.
-    NUM_CORE = tl.num_programs(0)  # Total number of cores launched.
-    # range(pid, NUM_BLOCKS, NUM_CORE) distributes tasks in round-robin order.
-    # - Start at pid so each core gets a distinct first task.
-    # - Advance by NUM_CORE to distribute tasks evenly across cores.
-    for block_idx in range(pid, NUM_BLOCKS, NUM_CORE):
-        # Compute the data offsets for this task.
-        # Recover the original multidimensional indices from the flat task index.
-        # Use integer division and remainder to unpack block_idx.
-        # 1. Separate the combined Z and H dimensions from the M tile index.
-        #   - Divide by NUM_BLOCKS_M to obtain the combined Z and H index, task_hz_idx.
-        #   - Take the remainder modulo NUM_BLOCKS_M to obtain the M tile index, task_m_idx.
-        task_hz_idx = block_idx // NUM_BLOCKS_M
-        task_m_idx = block_idx % NUM_BLOCKS_M
-        # 2. Split the combined index into Z and H.
-        #   - Divide by H to recover the Z index, off_z.
-        #   - Take the remainder modulo H to recover the H index, off_h.
-        off_z = task_hz_idx // H
-        off_h = task_hz_idx % H
-        # 3. Use the Z and H indices to locate the start of the task's Q, K, and V data.
-        qvk_offset = off_z.to(tl.int64) * stride_qz + off_h.to(tl.int64) * stride_qh
+```python
+# Flatten the (Z, H, M) task grid.
+num_blocks_m = N_CTX // BLOCK_M
+num_blocks = Z * H * num_blocks_m
+pid = tl.program_id(0)
+num_programs = tl.num_programs(0)
+
+for block_idx in range(pid, num_blocks, num_programs):
+    # Recover the batch, head, and M tile for this task.
+    task_hz_idx = block_idx // num_blocks_m
+    task_m_idx = block_idx % num_blocks_m
+    off_z = task_hz_idx // H
+    off_h = task_hz_idx % H
+    qvk_offset = off_z.to(tl.int64) * stride_qz + off_h.to(tl.int64) * stride_qh
 ```
 
 <a id="common-single-core-data-transfer"></a>
@@ -636,20 +615,26 @@ Triton算子处理多维张量时，核心思想是按维度切分为若干数�
 
 ### 二维张量切分：以矩阵乘法（GEMM）为例
 
-对于二维矩阵乘法，通常需要在高度（M）和宽度（N）上进行二维切分，并在深度（K）上进行循环迭代。
+对于二维矩阵乘法，沿M和N切分输出，沿K分块累加。示例选取三个维度均有尾块的形状，并用PyTorch校验结果。
 
 ```python
+import torch
+import torch_npu
+import triton
+import triton.language as tl
+
+
 @triton.jit
 def matmul_kernel(a_ptr, b_ptr, c_ptr, M, N, K,
                   stride_am, stride_ak,
                   stride_bk, stride_bn,
                   stride_cm, stride_cn,
                   BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr):
-    # 1. Find this block's coordinates along M and N.
+    # Find this tile's coordinates along M and N.
     pid_m = tl.program_id(0)
     pid_n = tl.program_id(1)
 
-    # 2. Define block pointers with strides for each dimension.
+    # Compute the offsets for A and B using their strides.
     offs_am = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     offs_bn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     offs_k = tl.arange(0, BLOCK_K)
@@ -657,7 +642,7 @@ def matmul_kernel(a_ptr, b_ptr, c_ptr, M, N, K,
     a_ptrs = a_ptr + offs_am[:, None] * stride_am + offs_k[None, :] * stride_ak
     b_ptrs = b_ptr + offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn
 
-    # 3. Accumulate over tiles of the K dimension.
+    # Accumulate over tiles of the K dimension.
     accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
     for k in range(0, K, BLOCK_K):
         a = tl.load(a_ptrs, mask=(offs_am[:, None] < M) & (offs_k[None, :] + k < K), other=0.0)
@@ -667,7 +652,20 @@ def matmul_kernel(a_ptr, b_ptr, c_ptr, M, N, K,
         a_ptrs += BLOCK_K * stride_ak
         b_ptrs += BLOCK_K * stride_bk
 
-    tl.store(c_ptr + offs_am[:, None] * stride_cm + offs_bn[None, :] * stride_cn, accumulator, mask=(offs_am[:, None] < M) & (offs_bn[None, :] < N))
+    tl.store(c_ptr + offs_am[:, None] * stride_cm + offs_bn[None, :] * stride_cn, accumulator,
+             mask=(offs_am[:, None] < M) & (offs_bn[None, :] < N))
+
+
+if __name__ == "__main__":
+    M, N, K = 83, 81, 47
+    a_cpu = torch.randint(-3, 4, (M, K)).to(torch.float16)
+    b_cpu = torch.randint(-3, 4, (K, N)).to(torch.float16)
+    a, b = a_cpu.to("npu"), b_cpu.to("npu")
+    c = torch.empty((M, N), device="npu", dtype=torch.float32)
+    grid = (triton.cdiv(M, 64), triton.cdiv(N, 64))
+    matmul_kernel[grid](a, b, c, M, N, K, *a.stride(), *b.stride(), *c.stride(),
+                        BLOCK_M=64, BLOCK_N=64, BLOCK_K=32)
+    torch.testing.assert_close(c.cpu(), a_cpu.float() @ b_cpu.float(), rtol=0, atol=0)
 ```
 
 **要点**：

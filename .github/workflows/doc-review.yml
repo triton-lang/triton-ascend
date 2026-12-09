@@ -10,7 +10,7 @@
 #
 # 触发方式（仅目标分支为 main 的 PR）：
 #   - PR 自动触发：opened / reopened（push 新 commit 不自动检测，如需检测请评论手动触发）
-#   - 评论手动触发：/doc-review 或 @doc-review（目标分支非 main 时取消本次运行，状态为 Cancelled）
+#   - 评论手动触发：/doc-review 或 @doc-review（目标分支非 main 时跳过评审）
 #
 # LLM credentials (shared with schedule_doc_translate.yaml):
 #   secret    TRANSLATION_ASCEND       default LLM API key (Volcengine deepseek-v4-flash)
@@ -65,9 +65,8 @@ on:
     types: [created]
 
 permissions:
-  contents: write
+  contents: write  # Required by OpenCodeReview to resolve outdated threads.
   pull-requests: write
-  actions: write
 
 jobs:
   doc-review:
@@ -106,25 +105,15 @@ jobs:
             core.setOutput('base_ref', pullRequest.base.ref);
             core.setOutput('head_sha', pullRequest.head.sha);
             core.setOutput('base_ok', pullRequest.base.ref === 'main' ? 'true' : 'false');
-
-      - name: Skip non-main PR
-        if: github.event_name == 'issue_comment' && steps.pr-context.outputs.base_ok != 'true'
-        uses: actions/github-script@v7
-        with:
-          script: |
-            core.notice('Cancelled: doc review only runs on PRs targeting main.');
-            await github.rest.actions.cancelWorkflowRun({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              run_id: context.runId
-            });
-            await new Promise(resolve => setTimeout(resolve, 60000));
+            if (pullRequest.base.ref !== 'main') {
+              core.notice('Skipping doc review because the PR targets a branch other than main.');
+            }
 
       - name: Checkout repo
         if: github.event_name == 'pull_request_target' || steps.pr-context.outputs.base_ok == 'true'
         uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          persist-credentials: false
 
       - name: Clone doc-quality and generate rule JSON
         id: rule
@@ -179,11 +168,12 @@ jobs:
           echo "model=${MODEL}" >> "$GITHUB_OUTPUT"
 
       - name: Run Doc Quality Review
-        uses: alibaba/open-code-review@main
+        uses: alibaba/open-code-review@90457245bcd4a0af3ad32856c8a4f03051c43e5f # v1.14.9
         if: github.event_name == 'pull_request_target' || steps.pr-context.outputs.base_ok == 'true'
         timeout-minutes: 60
         continue-on-error: true
         with:
+          ocr_version: '1.14.9'
           llm_url: ${{ steps.llm.outputs.url }}
           llm_auth_token: ${{ steps.llm.outputs.token }}
           llm_model: ${{ steps.llm.outputs.model }}

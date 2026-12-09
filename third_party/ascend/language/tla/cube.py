@@ -50,6 +50,8 @@ from .dma import _boolean, _is_fp8_buffer, _unit_flag_args
 __all__ = ["MxFormat", "mmad", "mmad_l0", "mmad_mx"]
 # This experimental runtime is paired with the native INT8 NPUIR/template payload.
 HAS_NATIVE_INT8_L0 = True
+# Requires the matching experimental compiler and AIC meta-op payload.
+HAS_NATIVE_INT8_L0_UNIT_FLAG = True
 
 
 class MxFormat(Enum):
@@ -315,7 +317,8 @@ def mmad_l0(a, b, acc, *, m, n, k, bias=None, clear_accum=False, disable_gemv=Tr
     :type clear_accum: bool or scalar tl.tensor of dtype tl.int1
     :param disable_gemv: Compile-time bool. The A5 implementation requires True.
     :type disable_gemv: bool
-    :param unit_flag_ctrl: Compile-time UnitFlag mode. Use None or DISABLED on A5.
+    :param unit_flag_ctrl: Compile-time UnitFlag mode. None/0 for all types; INT8 also
+        supports modes 2/3 on the paired experimental C310 payload.
     :type unit_flag_ctrl: tla.UnitFlagMode, int or None
     :return: None. The result is stored in ``acc``.
     :rtype: None
@@ -370,8 +373,8 @@ def mmad_l0(a, b, acc, *, m, n, k, bias=None, clear_accum=False, disable_gemv=Tr
     if not disable_gemv:
         raise ValueError("tla.cube.mmad_l0 on A5 requires disable_gemv=True")
     unit_flag_ctrl, _ = _unit_flag_args(unit_flag_ctrl, None)
-    if unit_flag_ctrl not in (None, 0):
-        raise ValueError("tla.cube.mmad_l0 on A5 supports only disabled unit flag")
+    if unit_flag_ctrl not in ((None, 0, 2, 3) if i8 else (None, 0)):
+        raise ValueError("tla.cube.mmad_l0 on A5 supports static unit flag 2/3 only for INT8")
     _semantic.builder.create_hivm_mmadl0(a.handle, b.handle, acc.handle, init_condition=init_condition, real_m=m,
                                          real_k=k, real_n=n, bias=None if bias is None else bias.handle,
                                          disable_gemv=disable_gemv, unit_flag_ctrl=unit_flag_ctrl)

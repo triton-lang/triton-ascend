@@ -420,10 +420,10 @@ git apply llvm_patch_f6ded0b.patch
 1.  构建镜像
 
     ```bash
-    # 这里以 9.2.1-a3-ubuntu22.04-py3.11 为例
+    # 这里以 9.0.0-a3-ubuntu22.04-py3.11 为例
     git clone https://github.com/triton-lang/triton-ascend.git && cd triton-ascend
     docker build \
-    --build-arg CANN_BASE_IMAGE=quay.io/ascend/cann:9.2.1-a3-ubuntu22.04-py3.11 \
+    --build-arg CANN_BASE_IMAGE=quay.io/ascend/cann:9.0.0-a3-ubuntu22.04-py3.11 \
     -t triton-ascend-image:latest -f ./docker/Dockerfile .
     ```
 

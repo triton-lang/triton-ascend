@@ -15,7 +15,7 @@ Multiplies matrices in a Cube scope, updates `acc` in place, and returns `None`.
 | Parameter | Type | Meaning and constraints | Default |
 | --- | --- | --- | --- |
 | `a` | `tla.buffer` | L1. Logical 2-D or physical 4-D NZ. Same dtype as `b` (float16, bfloat16, float32, or int8), with logical shape `(M, K)` after transposition. | Required |
-| `b` | `tla.buffer` | L1, in the same dtype range as `a`. Logical 2-D or physical 4-D NZ, with logical shape `(K, N)` after transposition. | Required |
+| `b` | `tla.buffer` | L1, in the same dtype range as `a`. Logical 2-D or physical 4-D NZ, with logical shape `(K, N)` after transposition. An L1 `tla.subview` of the B matrix is not supported as `b`. | Required |
 | `acc` | `tla.buffer` | L0C. Shape `(real_m, real_n)`. Use float32 for floating-point inputs and int32 for int8 inputs. | Required |
 | `transpose_a` | Compile-time bool | When true, transpose `a` in the logical matrix indices. | `False` |
 | `transpose_b` | Compile-time bool | When true, transpose `b` in the logical matrix indices. | `False` |

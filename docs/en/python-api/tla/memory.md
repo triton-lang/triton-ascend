@@ -63,17 +63,20 @@ For example, `flat_ub = tla.reshape(tile_ub, (256,))` flattens a contiguous `(16
 
 ## tla.load_scalar
 
-`tla.load_scalar(buf)`
+`tla.load_scalar(buf, *, bypass_dcache=True)`
 
-Returns the only element of a GM or UB `tla.buffer` as a Triton scalar of the same dtype. Each buffer extent must be 1 at compile time. Supports int8/16/32/64, uint8/16/32/64, float16, bfloat16, float32, and float64. Call outside the SIMD VF and ensure dynamic offsets stay in bounds.
+Returns the only element of a GM or UB `tla.buffer` as a Triton scalar of the same dtype. Each buffer extent must be 1 at compile time. Supports int8/16/32/64, uint8/16/32/64, float16, bfloat16, float32, and float64. Call outside the SIMD VF and ensure dynamic offsets stay in bounds. For cross-core or cross-pipeline handoffs, ensure the write has completed and the data is visible.
 
 **IR**. `memref.load`.
 
 | Parameter | Type | Meaning and constraints | Default |
 | --- | --- | --- | --- |
-| `buf` | `tla.buffer` | One element in GM or UB. Every extent is 1 at compile time. See supported dtypes below. | Required |
+| `buf` | `tla.buffer` | One element in GM or UB. Every extent is 1 at compile time. | Required |
+| `bypass_dcache` | Compile-time bool, keyword-only | On A5, `True` requests bypassing the Scalar DCache for GM scalar reads. `False` uses the cache. UB reads use ordinary scalar memory access and ignore this parameter. | `True` |
 
 For example, `element_value = tla.load_scalar(tla.view(input_ptr, (1,), offsets=(element_index,)))`.
+
+(tla-load-gm-to-ub)=
 
 ## tla.load_gm_to_ub
 
@@ -106,14 +109,18 @@ with tla.scope.vector():
 
 `tla.store_ub_to_gm(src, dst)`
 
-Writes `src` (UB) to `dst` (GM) in a Vector scope outside a vector function and returns `None`. Both buffers must have the same rank, logical shape, and dtype. This transfer excludes float64. Align the UB start to 32 bytes and the GM start to the element size. The UB capacity and pitch rules are the same as for `load_gm_to_ub`.
+Writes `src` (UB) to `dst` (GM), updates the destination in place, and returns `None`. Call within `tla.scope.vector()`, outside a vector function.
 
 **IR**. `hivm.hir.store`.
 
 | Parameter | Type | Meaning and constraints | Default |
 | --- | --- | --- | --- |
-| `src` | `tla.buffer` | UB. Align the effective address to 32 bytes. Reserve capacity and row pitch as for `load_gm_to_ub`. | Required |
-| `dst` | `tla.buffer` | GM. Align the effective address to the element size. Match the source rank, shape, and dtype, excluding float64. | Required |
+| `src` | `tla.buffer` | UB. Align the effective start address to 32 bytes. Match the destination dtype, excluding float64. | Required |
+| `dst` | `tla.buffer` | GM. Align the effective start address to the element size. Match the source rank, logical shape, and dtype. | Required |
+
+Use the start address and layout of `src` when applying the {ref}`UB capacity and row pitch rules <tla-load-gm-to-ub>`.
+
+Use the separate `tla.set_atomic` API for atomic writes. Once the affected writes have completed, explicitly reset the mode to `NONE`.
 
 For example, `tla.store_ub_to_gm(valid_ub, tla.view(output_ptr, (2, 30)))` writes the valid elements from the previous example to a contiguous GM output.
 

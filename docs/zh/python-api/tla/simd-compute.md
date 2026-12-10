@@ -479,7 +479,7 @@ def vdintlv_kernel(first_ub, second_ub):
 (tla-conversion-round)=
 **round支持表**
 
-下表依据Ascend 950 ISA第13.1、13.2、13.4节，覆盖上表的16个具体类型对。R / A / F / C / Z / O分别表示对应的`ROUND`成员，含义见 {ref}`round语义表 <tla-conversion-round-modes>`。✓ 表示该转换支持此舍入模式，✗ 表示不支持；— 表示指令不使用`#rnd`，调用时保持默认`ROUND.R`，不执行额外舍入。目标与版本差异见[SIMD-023](https://github.com/patchliu/tla-spec/blob/842a14b79462253dc5eea0af8b55176c60787960/tracking/simd.md#simd-023)。
+下表依据Ascend 950 ISA第13.1、13.2、13.4节，覆盖上表的16个具体类型对。R / A / F / C / Z / O分别表示对应的`ROUND`成员，含义见 {ref}`round语义表 <tla-conversion-round-modes>`。✓ 表示该转换支持此舍入模式，✗ 表示不支持；— 表示指令不使用`#rnd`，调用时保持默认`ROUND.R`，不执行额外舍入。
 
 | 源类型 | 目标类型 | R | A | F | C | Z | O |
 | --- | --- | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -500,7 +500,7 @@ def vdintlv_kernel(first_ub, second_ub):
 | float32 | int16 | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ |
 | float32 | int32 | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ |
 
-例如`float32 → int32`、`float16 → int16`只支持R / A / F / C / Z，传入`ROUND.O`属于不支持的组合；`float32 → float16`支持O。非法组合的前置诊断进度见[SIMD-023](https://github.com/patchliu/tla-spec/blob/842a14b79462253dc5eea0af8b55176c60787960/tracking/simd.md#simd-023)。
+例如`float32 → int32`、`float16 → int16`只支持R / A / F / C / Z，传入`ROUND.O`属于不支持的组合；`float32 → float16`支持O。
 
 (tla-conversion-round-modes)=
 **round语义表**
@@ -516,7 +516,7 @@ def vdintlv_kernel(first_ub, second_ub):
 
 O的“奇”指保留尾数的最低有效位为1，不是“取最近值，中点取奇”。例如`float32 → float16`时，`1 + 2^-12`在O模式下得到`1 + 2^-10`，在R模式下得到`1`；精确可表示的`1`在两种模式下都保持`1`。舍入模式`#rnd=#o`与槽位选择`#part=#o`（`PART.ODD`）是两个不同参数。
 
-uint8 ↔ float16的元素位置仍待确认；FP8、64位转换暂不列入支持范围，见[SIMD-023](https://github.com/patchliu/tla-spec/blob/842a14b79462253dc5eea0af8b55176c60787960/tracking/simd.md#simd-023)。
+uint8 ↔ float16的元素位置仍待确认；FP8、64位转换暂不列入支持范围。
 
 float16 → float32时，EVEN / ODD分别读取源的偶数 / 奇数位置；float32 → float16时，分别写入结果的偶数 / 奇数位置。mask对应源元素，未写入的结果位置按mode处理。
 
@@ -536,4 +536,4 @@ def vcvt_kernel(input_ub):
 
 ### `tla.simd.vcvt`当前实现
 
-本版本的`mode`只接受`MODE.ZEROING`。类型对和舍入组合按规格表选用，前端诊断和设备验证进度见[SIMD-023](https://github.com/patchliu/tla-spec/blob/842a14b79462253dc5eea0af8b55176c60787960/tracking/simd.md#simd-023)。
+本版本的`mode`只接受`MODE.ZEROING`。支持的类型对和舍入组合见上表。

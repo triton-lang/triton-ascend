@@ -4,14 +4,14 @@
 
 ## 比对语义
 
-示例使用同一个向量加法kernel，按输出dtype选择比对策略：
+示例使用同一个向量加法Kernel，按输出dtype选择比对策略：
 
 - `float16` / `bfloat16`：使用`torch.testing.assert_close`，`rtol=1e-3`、`atol=1e-3`；`bfloat16`先转`float32`再比较；
 - `float32`：`rtol=1e-4`、`atol=1e-4`；
 - `int8/16/32/64`：要求完全相等（`torch.equal`）；
 - `bool`：在CPU上用`torch.equal`比较，避免设备间布尔表示差异。
 
-kernel使用单block，`XS`是`tl.constexpr`，运行时按输入元素个数特化；`grid=[1, 1, 1]`仅用于演示kernel本身，实际大shape应按`BLOCK_SIZE`分核。
+Kernel使用单Block，`XS`是`tl.constexpr`，运行时按输入元素个数特化；`grid=[1, 1, 1]`仅用于演示Kernel本身，实际大shape应按`BLOCK_SIZE`分核。
 
 ## 完整示例
 

@@ -31,7 +31,7 @@
   - **BiSheng Compiler阶段（Linalg IR → AscendNPU IR → `kernel*.o`）**：BiSheng Compiler接管后续编译，将Linalg IR降级为面向Ascend NPU的AscendNPU IR，执行硬件相关的指令选择、内存分配与调度优化，最终生成设备侧可执行二进制文件`kernel*.o`。
 
 - **`driver`**
-  提供Triton运行时与Ascend软件栈（CANN）之间的对接能力，加载由BiSheng Compiler生成的设备侧可执行内核`kernel*.o`。
+  提供Triton运行时与Ascend软件栈（CANN）之间的对接能力，加载由BiSheng Compiler生成的设备侧可执行二进制文件`kernel*.o`。
 
 ## 2 代码结构
 
@@ -63,7 +63,7 @@
 | `third_party/ascend/language/` | Ascend language extension | Ascend语言扩展目录，安装后会链接到`triton.language.extra`下，供Triton kernel通过`triton.language.extra.cann`使用。 |
 | `third_party/ascend/language/cann/libdevice.py` | Ascend language extension | 适配Ascend NPU的`libdevice` Python接口，提供数学函数和底层算子封装，供Triton算子调用。 |
 | `third_party/ascend/backend/compiler.py` | compiler | Ascend编译器后端主入口，负责注册编译选项、组织TTIR到Ascend适配IR、Linalg/LLVM等阶段的转换，并调用后续工具链生成可执行二进制文件。 |
-| `third_party/ascend/backend/driver.py` | driver | Ascend运行时驱动模块，负责与CANN/torch_npu等运行时环境对接，加载并启动已编译的设备侧可执行文件。 |
+| `third_party/ascend/backend/driver.py` | driver | Ascend运行时驱动模块，负责与CANN/TorchNPU等运行时环境对接，加载并启动已编译的设备侧可执行文件。 |
 | `third_party/ascend/include/`和`third_party/ascend/lib/` | compiler | Ascend专属MLIR Dialect、Pass和转换实现，例如`TritonToLinalg`、`TritonToStructured`、`DynamicCVPipeline`、`AutoBlockify`等。 |
 | `third_party/ascend/AscendNPU-IR/` | compiler | Ascend NPU相关IR与BiSheng编译链适配内容，是从Triton Ascend编译流程继续下沉到硬件侧代码生成的重要组成部分。 |
 | `third_party/ascend/tutorials/`和`third_party/ascend/unittest/` | 示例与测试 | 提供Ascend平台上的Triton示例、迁移样例、Python单元测试和MLIR转换测试，用于验证Ascend后端能力。 |
@@ -95,10 +95,10 @@ NPUOptions是控制**单个kernel编译策略**的参数，可通过`triton.Conf
 | 编译模式与通用流水 | 选择SIMD/SIMT编译路径，控制双缓冲流水，让相邻数据块的搬运与计算交替进行 | `compile_mode`、`multibuffer` |
 | 图优化 | TTIR层Graph Optimization开关 | `enable_graph_optimize` |
 | CV融合与tiling | 自动绑定sub-block、Cube/Vector平衡与切分 | `enable_auto_bind_sub_block`、`enable_hivm_auto_cv_balance`、`tile_mix_vector_loop`、`tile_mix_cube_loop` |
-| VF / HFusion | Ascend 950PR/950DT的VF融合策略与多consumer融合 | `vf_fusion_mode`、`hfusion_enable_multiple_consumer_fusion` |
+| VF / HFusion | Ascend 950PR&950DT系列产品的VF融合策略与多consumer融合 | `vf_fusion_mode`、`hfusion_enable_multiple_consumer_fusion` |
 | 同步 | unit flag及barrier/block注入 | `unit_flag`、`inject_barrier_all`、`inject_block_all` |
-| 多缓冲（交替使用多份缓冲区）与Workspace | 各内存层级的缓冲槽数与workspace多缓冲级别 | `multibuffer_mode`、`set_workspace_multibuffer` |
-| DynamicCV缓冲 | veccore / 跨核 / GM的buffer slot数量 | `buf_slot_num_of_veccore`、`buf_slot_num_of_crosscore`、`buf_slot_num_of_gm` |
+| 多缓冲（交替使用多份缓冲区）与Workspace | 各内存层级的缓冲槽数与Workspace多缓冲级别 | `multibuffer_mode`、`set_workspace_multibuffer` |
+| DynamicCV缓冲 | Vector Core / 跨核 / GM的buffer slot数量 | `buf_slot_num_of_veccore`、`buf_slot_num_of_crosscore`、`buf_slot_num_of_gm` |
 
 完整选项清单、默认值 / 可选值与配置方式以参考文档为准（避免两处维护导致不一致）：见[环境变量与编译选项 · 编译选项参考表](https://triton-ascend.readthedocs.io/zh-cn/latest/environment_variable_and_compiler_options_reference.html#compiler-options-reference)；已废弃选项的兼容行为与更名映射见同文档[编译选项清理与兼容性](https://triton-ascend.readthedocs.io/zh-cn/latest/environment_variable_and_compiler_options_reference.html#compiler-option-cleanup-and-compatibility)。
 
@@ -231,7 +231,7 @@ DynamicCV用于优化同时包含Cube矩阵计算和Vector计算的kernel。编�
 Ascend 950PR&950DT系列产品在SIMD路径之外增加SIMT能力，用于加速**非结构化 / 离散**访存（如间接索引的load/store）。
 开发者通过`compile_mode`选择编译路径。
 
-##### 3.2.3.1 `compile_mode`说明
+##### 3.2.3.1 compile_mode说明
 
 | `compile_mode` | 含义 | 编译路径 |
 |---|---|---|
@@ -318,7 +318,7 @@ flowchart TD
 3. **TritonToLinalg**
    - 常规Linalg IR降级。
 
-##### 3.2.3.4 纯SIMT（`simt_only`）
+##### 3.2.3.4 纯SIMT（simt_only）
 
 `simt_only`直接下发Triton IR交给AscendNPU IR做纯SIMT编译。
 

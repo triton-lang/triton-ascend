@@ -26,8 +26,8 @@
     - Tensor Core输出直接写入寄存器，后续运算立即可用
     - 开发者通过`__shared__`或Triton编译器间接管理Shared Memory布局
   - NPU：编译器负责给向量运算的片上缓冲区分配UB（Unified Buffer）。每核UB容量取决于芯片型号
-    - A3（Ascend910\_93）的每核UB为192 KiB（196608 B）。A5（Ascend950）的每核UB物理容量为256 KiB，非SIMD/SIMT混合执行时可用248 KiB（253952 B）。混合执行时，上限为216 KiB。详见CANN的[GetRuntimeUBSize说明](https://www.hiascend.com/document/detail/en/CANNCommunityEdition/910/API/ascendcopapi/docs/en/api/SIMD-API/basic_api/tool_interface/system_resources_and_variables/GetRuntimeUBSize.md)；
-    - Cube的累加结果存放在L0C，后续向量计算还涉及数据搬运。A3和A5的每核L0C容量分别为128 KiB和256 KiB
+    - Atlas A3系列产品的每核UB为192 KiB（196608 B）。Ascend 950PR&950DT系列产品的每核UB物理容量为256 KiB，非SIMD/SIMT混合执行时可用248 KiB（253952 B）。混合执行时，上限为216 KiB。详见CANN的[GetRuntimeUBSize说明](https://www.hiascend.com/document/detail/en/CANNCommunityEdition/910/API/ascendcopapi/docs/en/api/SIMD-API/basic_api/tool_interface/system_resources_and_variables/GetRuntimeUBSize.md)；
+    - Cube的累加结果存放在L0C，后续向量计算还涉及数据搬运。Atlas A3系列产品和Ascend 950PR&950DT系列产品的每核L0C容量分别为128 KiB和256 KiB
     - 开发者通过`BLOCK_SIZE` **间接控制** UB占用（而非直接分配Shared Memory）
     - 启用`multibuffer`后，被编译器选中进行双缓冲的数据块需要两份UB空间，其他缓冲区按实际副本数计算
   - **对Triton代码的影响**：
@@ -99,7 +99,7 @@
   - **问题**：多维逻辑Grid（如Flash Attention的`(blocks_m, q_head, batch)`）使每个program只处理一个逻辑块，Grid规模`blocks_m × q_head × batch` （如128×32×8=32768）远超物理核数，造成频繁的核间调度与切换开销。且多维Grid可能触及`coreDim ≤ 65535` 的硬件上限
   - **方案**：将Grid展平为一维`(NUM_CORES,)`，核内通过`for`循环以步长`NUM_CORES`遍历全部任务块（interleaved分配），并从`block_idx`反推原始的多维索引；
   - **协同优化**：
-    - 核心数动态获取（`device_properties.get("num_vectorcore")`），不硬编码——910B与950核心数不同
+    - 核心数动态获取（`device_properties.get("num_vectorcore")`），不硬编码——Atlas A2系列产品与Ascend 950PR&950DT系列产品核心数不同
     - 纯Vector算子使用`num_vectorcore`，CV融合算子用`num_aicore`
     - 持久化循环天然形成软件流水线——上一轮Vector计算与下一轮MTE2加载重叠
 
@@ -271,7 +271,7 @@
 
 > **核心理念**：BLOCK\_SIZE不仅是Tiling参数，还直接决定UB占用——选错即`ub overflow`。Tiling的本质是在UB容量、对齐约束和计算效率之间找到最优平衡点。
 >
-> **（1）UB容量与预算。** 编译器按目标芯片分配UB。以CANN平台配置中的`ub_size`为例，A3（Ascend910\_93）为196608 B（192 KiB），A5（Ascend950）为253952 B（248 KiB）。估算某一时刻的占用时，将每个存活缓冲区的元素数、每元素字节数与副本数相乘后求和。例如，三个同时存活的FP16块各含`BLOCK_SIZE`个元素，单缓冲共需`6 × BLOCK_SIZE`字节；若仅输入块使用双缓冲，则多出`2 × BLOCK_SIZE`字节。还要计入类型转换、归约等临时缓冲区和对齐开销。遇到`ub overflow`时可缩小核内分块，或减少同时存活的缓冲区。
+> **（1）UB容量与预算。** 编译器按目标芯片分配UB。以CANN平台配置中的`ub_size`为例，Atlas A3系列产品为196608 B（192 KiB），Ascend 950PR&950DT系列产品为253952 B（248 KiB）。估算某一时刻的占用时，将每个存活缓冲区的元素数、每元素字节数与副本数相乘后求和。例如，三个同时存活的FP16块各含`BLOCK_SIZE`个元素，单缓冲共需`6 × BLOCK_SIZE`字节；若仅输入块使用双缓冲，则多出`2 × BLOCK_SIZE`字节。还要计入类型转换、归约等临时缓冲区和对齐开销。遇到`ub overflow`时可缩小核内分块，或减少同时存活的缓冲区。
 >
 > **（2）对齐约束。** 规划连续搬运时，32 B对应16个FP16元素或8个FP32元素。对于紧密排列的二维张量，还需检查每行起始地址和行步长。逻辑尾轴可以不是这些元素数的倍数，可用掩码保护尾部读写；见4.3的300列示例。含`tl.dot`的分块还需满足目标芯片上矩阵指令的数据类型、布局与形状约束。
 >
@@ -464,7 +464,7 @@
 >
 > **（1）Config内容差异。** GPU的`triton.Config`包含Tiling参数 + `num_stages`（软件流水线深度，1\~4）+ `num_warps`（线程束数量，4/8/16/32）。NPU上这些字段的语义不同：`num_warps`在默认SIMD模式下不影响分核，纯SIMT编译路径使用它设置线程组大小。常规编译路径中，`num_stages=1`关闭自动多缓冲，其他值使用自动模式。`max_autotune`调优`num_stages`时仅接受`1`和`2`，应在基础配置或搜索列表中显式选择。NPU的流水线并行通过`multibuffer`（UB双缓冲）和核内`for`循环实现。将编译参数（如`multibuffer`、`vf_fusion_mode`）放入`triton.Config`的首个字典参数，即可搜索这些选项。
 >
-> **（2）候选值约束。** NPU的BLOCK候选值受UB容量硬约束——大BLOCK提升Cube利用率和数据复用，但超出UB容量则编译失败（`ub overflow`）。经验公式：`最大Tiling元素数 ≈ UB_SIZE / (dtype_bytes × buffer数量)`，例如，按A3的192 KiB估算，三个各含一份的FP16缓冲区最多容纳`196608 / (2 × 3) = 32768`个元素/缓冲区，还需为其他存活数据和对齐留出余量。此外，NPU的BLOCK值应满足32B对齐（FP16须为16的倍数），使用2的幂次值（32/64/128/256/512/1024/2048）天然满足对齐要求。非2的幂的值（如100、86）也可使用，但需确保对齐。
+> **（2）候选值约束。** NPU的BLOCK候选值受UB容量硬约束——大BLOCK提升Cube利用率和数据复用，但超出UB容量则编译失败（`ub overflow`）。经验公式：`最大Tiling元素数 ≈ UB_SIZE / (dtype_bytes × buffer数量)`，例如，按Atlas A3系列产品的192 KiB估算，三个各含一份的FP16缓冲区最多容纳`196608 / (2 × 3) = 32768`个元素/缓冲区，还需为其他存活数据和对齐留出余量。此外，NPU的BLOCK值应满足32B对齐（FP16须为16的倍数），使用2的幂次值（32/64/128/256/512/1024/2048）天然满足对齐要求。非2的幂的值（如100、86）也可使用，但需确保对齐。
 >
 > **（3）Key参数化与缓存。** `key`参数指定调优触发维度——当key值变化时重新调优，相同值复用缓存。NPU上需要特别注意：不同dtype（fp16 vs bf16）的UB占用不同（bf16和fp16都是2B，但中间计算可能不同），应将dtype加入key；不同算子属性（如FA的QK\_DIM/V\_DIM/MASK\_FN/SPARSE\_OPT）影响最优Tiling，也应加入key。Autotune的首次运行会尝试所有候选Config，配置数过多会显著增加首次运行时间——建议总配置数控制在20个以内，使用`prune_configs_by`提前剪枝不可行配置。
 
@@ -556,7 +556,7 @@
   - **案例**：FA v5 — 按QK\_DIM/V\_DIM/MASK\_FN/SPARSE\_OPT缓存
   - **案例**：RMSNorm — 将dtype加入key（fp16 vs bf16 UB占用不同）
 - 5.4搜索空间剪枝：提前过滤无效config
-  - **问题**：大搜索空间中包含两类无效Config：(1)会溢出UB的Config（BLOCK\_M×BLOCK\_N过大），首次运行时编译失败浪费时间；(2)特定架构上永远不会胜出的Config（如910B上大BLOCK因UB只有192KB而总是不如小BLOCK）。这些无效Config浪费首次运行编译时间
+  - **问题**：大搜索空间中包含两类无效Config：(1)会溢出UB的Config（BLOCK\_M×BLOCK\_N过大），首次运行时编译失败浪费时间；(2)特定架构上永远不会胜出的Config（如Atlas A2系列产品上大BLOCK因UB只有192KB而总是不如小BLOCK）。这些无效Config浪费首次运行编译时间
   - **方案一（UB剪枝）**：通过`prune_configs_by`的`early_config_prune`回调函数，在编译前过滤会溢出UB的Config
   - **方案二（架构剪枝）**：按架构裁剪搜索空间，只保留该架构上可能胜出的Config
 
@@ -580,16 +580,16 @@
           for BM in [32, 64, 128, 256]
           for BN in [32, 64, 128, 256]
       ]
-      if is_910():  # 910B has only 192KB UB, large BLOCKs easily overflow
-          # keep only Configs with BLOCK_M ≤ 128 (winning configs on 910B)
+      if is_910():  # Atlas A2 products has only 192KB UB, large BLOCKs easily overflow
+          # keep only Configs with BLOCK_M ≤ 128 (winning configs on Atlas A2 products)
           return [c for c in all_configs if c.kwargs['BLOCK_M'] <= 128]
-      return all_configs  # 910_95 has 248KB UB, search the full space
+      return all_configs  # Ascend 950PR&950DT products has 248KB UB, search the full space
 
   @triton.autotune(configs=get_configs(), key=["M", "N"])
   ```
 
   - **案例**：RMSNorm / Int8GEMM — UB溢出config提前过滤
-  - **案例**：SWA a2 — 8 configs → 1 config（910B架构剪枝）
+  - **案例**：SWA a2 — 8 configs → 1 config（Atlas A2系列产品架构剪枝）
 - 5.5编译参数加入搜索
   - **问题**：编译参数（如`vf_fusion_mode`、`multibuffer`）的最优值取决于具体shape，人工选择容易遗漏。特别是`multibuffer`：开启后UB减半但实现存算并行，某些shape下开启更优（计算密集），某些shape下关闭更优（UB受限需要大BLOCK）
   - **方案**：将编译参数作为Autotune搜索维度，让调优器自动选择
@@ -662,7 +662,7 @@
 - 5.7动态序列长度：避免每个新长度都触发Autotune
   - **问题**：在自回归解码、变长输入等整网场景中，切分轴`seq_len`可能连续取`1001、1002、1003……`。如果使用`key=["seq_len"]`，每个未见过的长度都会产生新的调优缓存项。相同的完整key可以复用已有结果，但开启5.6节的磁盘缓存只能解决相同key的跨进程复用，不能自动让新长度沿用附近长度的配置；
   - **选择原则**：将大量精确长度归并为有限的性能区间，并让kernel在运行时处理真实长度。
-    **方案1：长度分桶：用桶值做调优key，用真实长度执行。**
+    **方案一：长度分桶：用桶值做调优key，用真实长度执行。**
   将长度向上归并到2的幂，例如`1001、1002、1024`的桶值均为`1024`，`1025`的桶值为`2048`。也可以根据性能拐点设置不等宽区间。桶值只控制配置复用，不要求将输入padding到桶上界；grid、循环边界和mask仍使用真实长度。
 
   ```python
@@ -704,7 +704,7 @@
 
   同桶的第一次调用会在当时的真实长度上benchmark，后续直接复用，**不会对桶内每个长度继续搜索**。应选择有代表性的长度预热，并验证桶下界、上界及常见长度的正确性和性能；若桶内性能差异明显，拆分桶，或离线在多个代表点上综合选择配置。所有候选配置都必须对桶内全部长度正确，不能依赖首次调优长度的整除性，也不能省略必要的尾部mask。
 
-  **方案2：启发式分派：离线调优形成规则，线上直接选择配置。**
+  **方案二：启发式分派：离线调优形成规则，线上直接选择配置。**
 
   在目标硬件、dtype、布局和典型长度上离线测量，找到不同配置的性能交叉点，再将结果写成区间表或条件分支。线上只选择配置并调用普通`@triton.jit` kernel，不执行`@triton.autotune`的搜索；也可以用`@triton.heuristics`把选配置的规则直接挂到kernel上，在launch时动态算出`BLOCK_SIZE`，效果与手动分派等价：
 
@@ -747,7 +747,7 @@
 
 > **核心理念**：NPU的Cube和Vector是物理分离的两个执行单元——不优化则串行执行，流水线气泡严重。CV流水线优化的核心是让Cube和Vector并行工作，消除气泡。
 >
-> **（1）Cube/Vector分离架构与数据通路。** 在910\_95的1:2混合执行配置中，1个Cube核和2个Vector核协作，分别执行矩阵和向量计算。`tl.dot`映射到Cube的`mmad`指令，数据路径是`GM →(MTE2)→ L1 →(MTE1)→ L0A/L0B → Cube → L0C →(fixpipe)→ UB`。关键点：Cube输出先写入 **L0C**（256KB，NZ格式——一种分块压缩格式），需 **fixpipe** 硬件流水线搬运到UB并完成格式转换（NZ→ND，即分块压缩→常规行优先）后Vector才能处理。fixpipe还支持**随路操作**（在搬运同时完成）：bias累加、精度转换（fp32→fp16）、转置——可替代后续Vector操作，是融合后处理的关键硬件特性。A5（910\_95）的fixpipe L0C→UB **直通**（零GM中转，单步完成）；A2（910B）的L0C→**GM**→UB（额外两次GM访问，性能损失显著）。
+> **（1）Cube/Vector分离架构与数据通路。** 在Ascend 950PR&950DT系列产品的1:2混合执行配置中，1个Cube核和2个Vector核协作，分别执行矩阵和向量计算。`tl.dot`映射到Cube的`mmad`指令，数据路径是`GM →(MTE2)→ L1 →(MTE1)→ L0A/L0B → Cube → L0C →(fixpipe)→ UB`。关键点：Cube输出先写入 **L0C**（256KB，NZ格式——一种分块压缩格式），需 **fixpipe** 硬件流水线搬运到UB并完成格式转换（NZ→ND，即分块压缩→常规行优先）后Vector才能处理。fixpipe还支持**随路操作**（在搬运同时完成）：bias累加、精度转换（fp32→fp16）、转置——可替代后续Vector操作，是融合后处理的关键硬件特性。Ascend 950PR&950DT系列产品的fixpipe L0C→UB **直通**（零GM中转，单步完成）；Atlas A2系列产品的L0C→**GM**→UB（额外两次GM访问，性能损失显著）。
 >
 > **（2）PIPE模型与串行执行问题。** NPU的硬件流水线用PIPE枚举标识：`PIPE_M`（Cube计算流水线）、`PIPE_V`（Vector计算流水线）、`PIPE_FIX`（fixpipe流水线）、`PIPE_MTE2`（GM→UB搬入）、`PIPE_MTE3`（UB→GM搬出）。不优化时，Cube计算（PIPE\_M）和Vector计算（PIPE\_V）串行执行——Vector必须等Cube的fixpipe（PIPE\_FIX）完成后才能开始，形成流水线气泡。
 >
@@ -834,7 +834,7 @@
 
   - **案例**：FA v8全系列 — 完整七参数配置
   - **案例**：FA bwd\_q — 从`enable_auto_bind_sub_block=False`改为启用
-- 6.3 Scale融合：减少FixPipe后处理
+- 6.3 Scale融合：减少fixpipe后处理
   - **问题**：`tl.dot`之后的scale乘法、累加等操作在fixpipe阶段或Vector单元执行，增加Vector单元压力。特别是online softmax中的`alpha`缩放 + PV matmul + 累加三步操作，每步都占用Vector周期
   - **方案一（Scale融合到输入）**：将dot之后的scale乘法移到dot输入中，减少一次Vector乘法
   - **方案二（Accumulator-in-dot）**：将alpha缩放 + PV matmul + 累加融合为单条`tl.dot`三参数调用`tl.dot(p, v, acc)`，利用Cube的硬件累加器
@@ -875,7 +875,7 @@
 >
 > **（1）专用DMA引擎与物理分离。** GPU上`tl.load` / `tl.store`通过SM内部的LD/ST队列执行，与计算共享Warp调度资源——需要`cp.async` + `num_stages`显式管理异步拷贝才能实现存算重叠，否则load和compute串行执行。NPU则有**物理独立的专用DMA引擎**：MTE2（GM↔L1/UB，数据搬入引擎）和MTE3（UB→GM/L1，数据搬出引擎），与Vector/Cube计算单元是不同的硬件Pipeline（PIPE\_MTE2/PIPE\_MTE3 vs PIPE\_V/PIPE\_M）。这意味着DMA搬运和计算**天然并行**——当MTE2搬入下一块数据时，Vector可以同时处理当前块数据，无需开发者显式管理异步操作。
 >
-> **（2）multibuffer双缓冲机制。** `multibuffer=True`允许编译器为适合流水执行的数据块分配两份UB缓冲，一份用于当前块计算，另一份用于搬入下一块。估算峰值时，对双缓冲的块计入两份空间，其余缓冲按实际占用计算（见1.2节）。需要区分两层默认值：直接launch时编译器选项`multibuffer`默认是`True`（910B与910\_95相同），只有显式`multibuffer=False`或`num_stages=1`才会关闭；autotune层另有自己的默认——910\_95（register-based）autotune默认关闭multibuffer，910B默认开启，配置展开时会按相反默认值生成一组对比配置。
+> **（2）multibuffer双缓冲机制。** `multibuffer=True`允许编译器为适合流水执行的数据块分配两份UB缓冲，一份用于当前块计算，另一份用于搬入下一块。估算峰值时，对双缓冲的块计入两份空间，其余缓冲按实际占用计算（见1.2节）。需要区分两层默认值：直接launch时编译器选项`multibuffer`默认是`True`（Atlas A2系列产品与Ascend 950PR&950DT系列产品相同），只有显式`multibuffer=False`或`num_stages=1`才会关闭；autotune层另有自己的默认——Ascend 950PR&950DT系列产品（register-based）autotune默认关闭multibuffer，Atlas A2系列产品默认开启，配置展开时会按相反默认值生成一组对比配置。
 >
 > **（3）核内for循环——存算并行的标准模式。** 持久化kernel（Grid = 物理核数）的核内`for`循环天然形成软件流水线——上一轮compute与下一轮load自动重叠。这是因为循环内`tl.load`（MTE2）和`tl.dot`/计算（Cube/Vector）分属不同PIPE，编译器自动调度它们并行执行。循环不变量外提（hoisting）和指针基址+offset重算（避免`+=`）直接影响DMA并行效率——循环内重复加载不变量或使用`+=`引入RAW依赖都会阻止MTE2并行发射。
 
@@ -972,7 +972,7 @@
   - **案例**：RMSNorm — 每轮处理2行（`pid*2`步长），双路load/compute/store
 - 7.3 multibuffer启用：Ping-Pong双缓冲
   - **问题**：当不启用Ping-Pong双缓冲时，load和compute串行执行——MTE2搬入完成后Vector才能开始计算，MTE2在Vector计算期间空闲
-  - **方案**：直接launch时编译器选项`multibuffer`默认是`True`，也可以用`multibuffer=True`显式启用；UB双缓冲使下一tile的内存加载与当前tile的计算重叠。Ping-Pong模式：buffer A供当前tile计算，buffer B供下一tile搬入，交替使用。autotune场景下910\_95的默认值不同（默认关闭），如需开启请在`triton.Config`中显式设置`multibuffer=True`
+  - **方案**：直接launch时编译器选项`multibuffer`默认是`True`，也可以用`multibuffer=True`显式启用；UB双缓冲使下一tile的内存加载与当前tile的计算重叠。Ping-Pong模式：buffer A供当前tile计算，buffer B供下一tile搬入，交替使用。autotune场景下Ascend 950PR&950DT系列产品的默认值不同（默认关闭），如需开启请在`triton.Config`中显式设置`multibuffer=True`
   - **权衡**：双缓冲增加参与流水的数据块副本。若预计峰值超过目标芯片的UB预算，可减小`BLOCK_SIZE`或减少同时存活的张量
 
   ```python
@@ -1132,7 +1132,7 @@
 - 8.3维度融合：多Head加载与Grid并行
   - 对连续布局`(tokens, heads, dim)`，3D block pointer的步长是`(heads * dim, dim, 1)`，起点`offsets`和块大小`block_shape`均按相同的维度顺序填写；
   - 下面用RoPE的分半旋转`(left, right) → (−right, left)`比较两种划分。`TILE_HEADS=heads`时一个program处理同一token块的所有head。`TILE_HEADS=1`时把head展平到一维Grid，使不同head可由不同program处理；
-  - 示例使用偶数`dim`、整除`heads`的`TILE_HEADS`，并在token轴显式检查最后一个不满块的边界。两种划分均可在Ascend910B4上运行。
+  - 示例使用偶数`dim`、整除`heads`的`TILE_HEADS`，并在token轴显式检查最后一个不满块的边界。两种划分均可在Atlas A2系列产品上运行。
 
   ```python
   import torch
@@ -1175,7 +1175,7 @@
   - **案例**：FA v8 bwd\_preprocess — 3D block\_ptr融合所有head的归约
   - **案例**：KV Cache — 头维度展平到Grid
 - 8.4计算单元升级融合：Vector → Cube
-  - **问题**：GQA decode场景下（GROUP\_SIZE个Q head共享一组KV），逐Q head的Vector逐元素乘 + 归约效率低——每个Q head独立做`qk = tl.sum(q[None, :] * k, axis=...)`，Vector单元逐元素乘 + 归约，Cube单元空闲
+  - **问题**：GQA decode场景下（GROUP\_SIZE个Q head共享一组KV），逐Q head的Vector逐元素乘+归约效率低——每个Q head独立做`qk = tl.sum(q[None, :] * k, axis=...)`，Vector单元逐元素乘+归约，Cube单元空闲
   - **方案**：将逐Q head的Vector乘法改为按KV head分组的Cube矩阵乘，GROUP\_SIZE个Q head融合为一个矩阵乘的M维度——Cube单元的`mmad`指令一次完成GROUP\_SIZE个Q head与KV的点积
 
   ```python
@@ -1437,7 +1437,7 @@
 >
 > **（2）Block Pointer的硬件优势。** `tl.make_block_ptr`利用硬件DMA描述符自动处理边界——DMA引擎根据block\_ptr的shape/strides/block\_shape自动计算搬运计划，越界位置自动填充0（无需手动mask）。这比手动指针算术 + mask更高效：手动方式需要Vector单元计算offset和mask（占用Vector周期），block\_ptr方式由DMA描述符硬件完成（零Vector开销）。但注意：NPU上block\_ptr的 **stride必须反映真实内存布局**，不能通过交换stride实现转置（GPU上可以），转置语义只能通过 **order参数**表达。
 >
-> **（3）`%`** **取模的标量退化。** NPU上`%`取模运算通过标量ALU执行，导致向量运算退化为逐元素标量计算——地址不连续，DMA引擎无法发起连续搬运，性能可能下降 **5-10倍**。应尽量用mask替代取模：mask是向量化的比较操作（保持连续地址），取模是标量运算（破坏连续地址）。
+> **（3）`%`取模的标量退化。** NPU上`%`取模运算通过标量ALU执行，导致向量运算退化为逐元素标量计算——地址不连续，DMA引擎无法发起连续搬运，性能可能下降 **5-10倍**。应尽量用mask替代取模：mask是向量化的比较操作（保持连续地址），取模是标量运算（破坏连续地址）。
 >
 > **（4）CANN扩展切片。** `extension.insert_slice`和`extension.extract_slice`可按各维的偏移、大小和步长拼接或提取tile。第10.2节用它们聚合K页并拆分输出。
 
@@ -1494,7 +1494,7 @@
 - 10.2数据聚合与CANN切片：合并多个小页的矩阵乘
   - PagedAttention按页表寻找物理K页。把多个小页按逻辑顺序插入同一个二维tile，可以将多次小矩阵乘合为一次`tl.dot`；
   - CANN扩展`insert_slice(ful, sub, offsets, sizes, strides)`返回更新后的张量，`extract_slice(ful, offsets, sizes, strides)`返回切片。下面以`(行, 列)`指定每个切片的起点、形状和步长，切片范围须落在张量内；
-  - 下面计算注意力分数`Q @ K.T`。`GROUP=1`每次处理一页，`GROUP=2`每次处理两页。示例在Ascend910B4上使用FP16输入和FP32输出，要求页数能被`GROUP`整除。页表特意打乱了物理页顺序，可以用PyTorch对照检查聚合后的列顺序。
+  - 下面计算注意力分数`Q @ K.T`。`GROUP=1`每次处理一页，`GROUP=2`每次处理两页。示例在Atlas A2系列产品上使用FP16输入和FP32输出，要求页数能被`GROUP`整除。页表特意打乱了物理页顺序，可以用PyTorch对照检查聚合后的列顺序。
 
   ```python
   import torch
@@ -1884,8 +1884,8 @@
   %t = bufferization.to_tensor %a
   ```
 
-  - **收益**：在上图的IR中，合并后少用一个tile缓冲。只有拷贝覆盖所有后续读取的位置时，才可以省去两次填充；示例中可观察的尾部填充值必须保留。可用仓库的[MLIR回归用例](https://github.com/triton-lang/triton-ascend/blob/main/third_party/ascend/unittest/Conversion/General/TritonToGraph/merge_concat_load_buffer.mlir)对照哪些拷贝和填充被保留；
-  - **约束**：仅在Ascend950（910\_95） 上启用。910\_9362的代码生成只保证紧邻to\_tensor的那次拷贝可见，合并后另一半tile会读到填充值，故该芯片上禁用；extract与insert的偏移、大小必须完全一致；填充必须发生在拷贝之前，否则放弃；只保留一个填充时，要求两个填充都是单纯fill且填充值相同
+  - **收益**：在上图的IR中，合并后少用一个tile缓冲。只有拷贝覆盖所有后续读取的位置时，才可以省去两次填充；示例中可观察的尾部填充值必须保留。可用仓库的[MLIR回归用例](https://github.com/triton-lang/triton-ascend/blob/main/third_party/ascend/unittest/Conversion/General/TritonToGraph/merge_concat_load_buffer.mlir)对照哪些拷贝和填充被保留
+  - **约束**：仅在Ascend 950PR&950DT系列产品上启用。Atlas A3系列产品的代码生成只保证紧邻to\_tensor的那次拷贝可见，合并后另一半tile会读到填充值，故该芯片上禁用；extract与insert的偏移、大小必须完全一致；填充必须发生在拷贝之前，否则放弃；只保留一个填充时，要求两个填充都是单纯fill且填充值相同
 - 11.5.5 StridedAxisCoalescing：跨步轴折回
   - **触发模式**：kernel实现中把本来连续的H轴（如head数）摊到grid上，用`pid % S`取出自己负责的head，导致每个program读的数据在内存中每隔S个元素取一个
   - **DSL写法（触发示例）**：H轴摊到grid、`pid % S`取head，用步长S的一维block pointer读
@@ -1914,7 +1914,7 @@
   ```
 
   - **收益**：改写前16个元素分散在16×4范围内、需16次离散访问；改写后是一整块连续内存一次DMA搬完；program数同时降为1/4
-  - **约束**：仅在Ascend950（910\_95） + simd\_simt\_template下运行，不受rule-mask控制；种子load必须是一维block pointer，步长为大于1的常量，且所有种子步长相同；kernel不能读对应轴的num\_programs（grid被除以S后该值会变，读了就会算错）；子图只允许逐元素算子、类型转换、splat、沿T轴的scan/reduce；不支持转置、矩阵乘、reshape，也不支持沿lane方向的归约；输出store也必须是同样步长的block pointer；i\_h不能参与间接寻址；按整个module改写，任一条件不满足即整体放弃
+  - **约束**：仅在Ascend 950PR&950DT系列产品 + simd\_simt\_template下运行，不受rule-mask控制；种子load必须是一维block pointer，步长为大于1的常量，且所有种子步长相同；kernel不能读对应轴的num\_programs（grid被除以S后该值会变，读了就会算错）；子图只允许逐元素算子、类型转换、splat、沿T轴的scan/reduce；不支持转置、矩阵乘、reshape，也不支持沿lane方向的归约；输出store也必须是同样步长的block pointer；i\_h不能参与间接寻址；按整个module改写，任一条件不满足即整体放弃
 - 11.5.6 ChunkCoalescing：小块合并
   - **触发模式**：对`offs = pid * T + arange(T)`这种标准分块写法，若每个tile太小导致连续字节数不足、DMA效率低，就把H个相邻tile合并到一个program，使单次连续访问至少达到512字节
   - **DSL写法（触发示例）**：`offs = pid * T + arange(T)`的小tile分块 + 尾部掩码
@@ -1945,7 +1945,7 @@
   ```
 
   - **收益**：单次连续搬运从64字节增至1024字节（64字节远低于DMA高效传输长度，大部分时间消耗在启动开销上），program数降为1/16
-  - **约束**：仅在Ascend950（910\_95） + simd\_simt\_template下运行；对应grid轴只有一个program\_id且不读num\_programs；pid派生链上不能出现min/max/取余/除法；派生出的比较结果除作为那一个掩码外，只能流向device\_assert（溢出检查默认开启，会给几乎每个pid派生下标插桩，必须明确放行）；不支持boundary\_check；H取值范围为 \[max(2, ⌈512B ÷ tile字节⌉), min(16, 128KB ÷ 单tile占用)]且必须整除总tile数，算不出合法H就不改；若StridedAxisCoalescing已设过coalesce\_factor则直接跳过
+  - **约束**：仅在Ascend 950PR&950DT系列产品 + simd\_simt\_template下运行；对应grid轴只有一个program\_id且不读num\_programs；pid派生链上不能出现min/max/取余/除法；派生出的比较结果除作为那一个掩码外，只能流向device\_assert（溢出检查默认开启，会给几乎每个pid派生下标插桩，必须明确放行）；不支持boundary\_check；H取值范围为 \[max(2, ⌈512B ÷ tile字节⌉), min(16, 128KB ÷ 单tile占用)]且必须整除总tile数，算不出合法H就不改；若StridedAxisCoalescing已设过coalesce\_factor则直接跳过
 - 11.5.7 StridedLoadStoreRewrite：非2幂跨步改写
   - **触发模式**：硬件跨步DMA引擎只支持2的幂步长，遇到步长3、5、7这类会退化为极慢的逐元素标量访问
   - **DSL写法（触发示例）**：地址步长为非2的幂常量（3、5、7…）
@@ -1971,7 +1971,7 @@
   ```
 
   - **收益**：原本256个元素需靠标量循环逐个取，改写后交由SIMT并行访问单元处理，整个指针算术链一并消失
-  - **约束**：仅在Ascend950（910\_95） + simd\_simt\_template下运行；以下情况有意不改写：步长1（本就连续）、步长2（走deinterleave路径）、步长为 ≥4的2的幂（走跨步DMA更快）、步长为运行时变量（可能运行时就是1或2的幂，保留SIMD路径更稳妥）、做过维度置换的布局（交由ImplicitPermute）；stride\_load只支持1\~3维静态shape，快速路径最多5维；非浮点类型要求NaN填充时放弃；addptr路径会调用指针分析，可能留下无用辅助IR，需后续CSE/canonicalize清理（T2L pipeline已安排）
+  - **约束**：仅在Ascend 950PR&950DT系列产品 + simd\_simt\_template下运行；以下情况有意不改写：步长1（本就连续）、步长2（走deinterleave路径）、步长为 ≥4的2的幂（走跨步DMA更快）、步长为运行时变量（可能运行时就是1或2的幂，保留SIMD路径更稳妥）、做过维度置换的布局（交由ImplicitPermute）；stride\_load只支持1\~3维静态shape，快速路径最多5维；非浮点类型要求NaN填充时放弃；addptr路径会调用指针分析，可能留下无用辅助IR，需后续CSE/canonicalize清理（T2L pipeline已安排）
 - 11.6程序映射与Grid变换pattern（AutoBlockifyV2）：合并program、提升单program吞吐
   - **共同目标**：把多个独立program合并成一个，用单program内的向量化/张量化计算换掉重复的标量地址计算——program数减少、Vector单次处理数据量增大、UB利用率提升，本质是"以program数换单program吞吐"。11.6.1–11.6.3均不受rule-mask控制；11.6.4默认关闭（opt-in）
 - 11.6.1 IndependentAxisTensorize：独立轴张量化（IAT）
@@ -2118,7 +2118,7 @@
   ```
 
   - **CV收益**：矩阵乘M维从16撑到128，填满Cube单元（M维过小会严重浪费算力）；K/V从GM读取8次降为1次
-  - **CV约束**：只支持Ascend950；只能有一个基本块和一个public入口；必须恰好有1个axis0 program\_id、1个下界为0的顶层scf.for、1个顶层store，且至少1个矩阵乘；矩阵乘必须是二维f16/bf16，且A随行变化、B不随行变化；不支持tt.reduce、循环内依赖行的load、volatile load、用于变长/间接索引的标量load；循环上界依赖pid时必须能证明单调递增；循环体内含不可推测执行的算子（如可能除零的整数除法）时拒绝；R的选取是保守经验策略，非实测最优值
+  - **CV约束**：只支持Ascend 950PR&950DT系列产品；只能有一个基本块和一个public入口；必须恰好有1个axis0 program\_id、1个下界为0的顶层scf.for、1个顶层store，且至少1个矩阵乘；矩阵乘必须是二维f16/bf16，且A随行变化、B不随行变化；不支持tt.reduce、循环内依赖行的load、volatile load、用于变长/间接索引的标量load；循环上界依赖pid时必须能证明单调递增；循环体内含不可推测执行的算子（如可能除零的整数除法）时拒绝；R的选取是保守经验策略，非实测最优值
 - 11.6.4 QueryRowBatching：块稀疏attention的行合并
   - **触发模式**：在NSA一类块稀疏attention中，每个program负责一个query位置，按该行的块表访问K/V。每轮先读一个标量块号，满足块级条件才载入K/V、做QK dot并更新online softmax。K/V的地址依赖块表数据，编译器难以证明各行可以共享这些访问。`SelectedBlockScan`先把循环改为按token顺序扫描，`QueryRowBatching`再尝试把R个query位置并入一个program。只有行合并也成功时才提交扫描改写；
   - **DSL示例**：每个program处理一个位置的16个query head，共享一组K/V。块表中的`-1`为空槽；每行都选中块0，以保证因果掩码内至少有一个有效token。输入Q已按`1/sqrt(d)`预缩放，因此kernel和PyTorch参考实现都直接用Q与K的内积计算分数。参考实现对选中的token计算softmax，再核对前向结果。
@@ -2213,7 +2213,7 @@
           %__hacc_original_grid_x: i32, %__hacc_original_grid_y: i32)
   ```
 
-  - **收益与验证**：成功合并时，沿该轴启动的program数从`grid`变为`ceil_div(grid, R)`，同一个K/V tile可供多行使用，dot的M维也随之增大。扫描可能读入块表未选中的tile，实际耗时取决于稀疏度、行间复用和硬件。上面的数值校验验证前向公式；要验证联合改写，可查看[MLIR回归用例](https://github.com/triton-lang/triton-ascend/blob/main/third_party/ascend/unittest/Conversion/General/TritonToGraph/nsa_selected_block_scan.mlir)的`RUN`行。在Ascend950目标上同时启用两条规则（`rule-mask=196608`）后，正例的IR带有`hacc.program_grid_transforms`，两次dot的M维增大；只开启其中一条时保持原IR。两条规则默认关闭；
+  - **收益与验证**：成功合并时，沿该轴启动的program数从`grid`变为`ceil_div(grid, R)`，同一个K/V tile可供多行使用，dot的M维也随之增大。扫描可能读入块表未选中的tile，实际耗时取决于稀疏度、行间复用和硬件。上面的数值校验验证前向公式；要验证联合改写，可查看[MLIR回归用例](https://github.com/triton-lang/triton-ascend/blob/main/third_party/ascend/unittest/Conversion/General/TritonToGraph/nsa_selected_block_scan.mlir)的`RUN`行。在Ascend 950PR&950DT系列产品目标上同时启用两条规则（`rule-mask=196608`）后，正例的IR带有`hacc.program_grid_transforms`，两次dot的M维增大；只开启其中一条时保持原IR。两条规则默认关闭；
   - **约束**：单`scf.for`、单axis-0 `program_id`；K/V load直供`tt.make_tensor_ptr`（fwd）或`tt.addptr` + 显式掩码（bwd，仅加法形态）；carried state只认两种——online softmax（`o/m/l`，`-inf`中性元）与纯加法（1个累加器，0中性元，`BN = BS`）；`BS`须为2的幂、表长`S <= 4096`，表宽取`TW = next_pow2(S)`并把补齐槽位钳到`S-1`；行相关`scf.if`、循环内带掩码store、循环内多一个张量load、`grid`不可证单调的循环上界一律拒绝；varlen能匹配但联合门不提交（无法证明一个tile内的R行同属一条序列）；R由L0A/L0C/单值/网格规模与UB峰值预算选出，`R < 2`不提升，预算不过只发`warning: selected-block-scan: ... declining`并放弃改写
 - 11.7确认图优化pass是否命中
   - **IR检索**：在生成的IR中搜索特征标记——`hivm.multi_buffer` + `arith.select`槽位结构（多缓冲）、`convert_layout`（布局转换）、`annotation.mark {break_vf}`（VF断点）、fixpipe（NZ2ND）——缺失说明对应模式未命中
@@ -2223,12 +2223,12 @@
     | ----------------------------- | -------------------------------------------- | ------------ |
     | `--enable-auto-multi-buffer`  | 自动多缓冲总开关                                     | true         |
     | `--vf-fusion-mode`            | VF融合模式（max-parallel / ub-aware-op）；`all-op`当前被pass直接跳过，等价于关闭VF fusion | max-parallel |
-    | `--set-workspace-multibuffer` | GM Workspace多缓冲数量（950默认2，A3/A2默认4）      | 随硬件          |
+    | `--set-workspace-multibuffer` | GM Workspace多缓冲数量（Ascend 950PR&950DT系列产品默认2，Atlas A2系列产品、Atlas A3系列产品默认4）      | 随硬件          |
 
 - 11.8干预手段
   - **hint断点**：`compile_hint("break_vf")`在VF融合链上放置不可跨越的断点，拆开过长的融合域（回指[第6章](#chapter-6)）
   - **关闭开关**：`--enable-auto-multi-buffer=false`、`--limit-auto-multi-buffer-*`系列，用于性能对比或问题定位
-  - **溢出回退**：多缓冲溢出时编译器先退让溢出层次再关总开关，回退成功但对应收益丢失，此时更合适的是减小tiling分块
+  - **溢出回退**：多缓冲溢出时编译器先退让溢出层次再关总开关，回退成功但对应收益丢失，此时更合适的是减小Tiling分块
   - **调优建议**：先保持默认验证命中，再逐项关闭对比，避免一步到位导致误判
 
 ***

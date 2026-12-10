@@ -97,6 +97,7 @@ from .dma import (
     store_ub_to_gm,
     load_gm_to_l1,
     load_gm_to_l1_mx_scale,
+    copy_ub_to_ub,
     copy_ub_to_l1,
     copy_l1_to_ub,
     copy_l1_to_bt,
@@ -110,6 +111,7 @@ from .dma import (
 )
 
 from .view import view, subview, reshape
+from .shape import collapse_shape, expand_shape
 from .scalar import load_scalar, store_scalar, select, abs, maximum, minimum, cast, max_value, cdiv, infinity, clamp
 from .aux_ops import annotate_multi_buffer, assume
 
@@ -188,6 +190,7 @@ __all__ = [
     "store_ub_to_gm",
     "load_gm_to_l1",
     "load_gm_to_l1_mx_scale",
+    "copy_ub_to_ub",
     "copy_ub_to_l1",
     "copy_l1_to_ub",
     "copy_l1_to_bt",
@@ -209,6 +212,8 @@ __all__ = [
     "view",
     "subview",
     "reshape",
+    "collapse_shape",
+    "expand_shape",
 
     # scalar expressions
     "load_scalar",

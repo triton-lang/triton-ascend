@@ -411,6 +411,45 @@ def _route(src, dst, spaces):
         raise ValueError(f"DMA interface expects {spaces}, got {(src.space, dst.space)}")
 
 
+def _ub_pair(src, dst, name):
+    _route(src, dst, (("ub", "ub"), ))
+    if src.dtype != dst.dtype:
+        raise TypeError(f"{name} requires matching element types")
+    if src.dtype.name not in {
+            "int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "uint64", "fp16", "bf16", "fp32", "fp8e4nv",
+            "fp8e5"
+    }:
+        raise TypeError(f"{name} requires a supported byte-addressable integer or floating-point type")
+    if len(src.shape) != len(dst.shape):
+        raise ValueError(f"{name} requires matching ranks")
+
+
+def _compatible_shape(shape, expected, name):
+    if any(actual is not None and wanted is not None and actual != wanted for actual, wanted in zip(shape, expected)):
+        raise ValueError(f"{name} destination shape must match {expected}")
+
+
+@experimental
+@builtin
+def copy_ub_to_ub(src, dst, *, _semantic=None):
+    """Copy a UB buffer into another UB buffer without changing element order.
+
+    Emits one ``hivm.hir.copy``; returns None and updates ``dst`` in place.
+    Both operands must have matching rank, logical shape and element type.
+    Strided subviews and nonzero/runtime offsets are passed through unchanged.
+    Dynamic extents must agree at runtime; no runtime checks are inserted.
+    Call in a Vector scope outside a SIMD VF. Accesses must remain in bounds
+    and satisfy backend alignment constraints. Overlapping copies do not have
+    memmove semantics; use disjoint source/destination regions.
+    """
+    from .scope import _check_not_in_simd
+
+    _check_not_in_simd("tla.copy_ub_to_ub", _semantic)
+    _ub_pair(src, dst, "tla.copy_ub_to_ub")
+    _compatible_shape(dst.shape, src.shape, "tla.copy_ub_to_ub")
+    _semantic.builder.create_tla_copy(src.handle, dst.handle, {})
+
+
 @builtin
 def load_gm_to_ub(src, dst, params=None, _semantic=None):
     """Loads global memory into UB using ``hivm.hir.load``.

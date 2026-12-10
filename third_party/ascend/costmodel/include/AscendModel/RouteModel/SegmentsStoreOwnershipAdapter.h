@@ -173,16 +173,16 @@ inline std::optional<int64_t> tensorBytes(Value value) {
   return int64_t((n * bits + 7) / 8);
 }
 
-inline llvm::Error analyzeFilteredPartition(
-    StagePartition &part, const StagePartitionerOptions &options,
-    const StageMemoryPatternAnalysis *memoryPatterns) {
+inline llvm::Error
+analyzeFilteredPartition(StagePartition &part,
+                         const StagePartitionerOptions &options,
+                         const StageMemoryPatternAnalysis *memoryPatterns) {
   if (auto error = StageWorkloadAnalysis().analyze(
           part, options.logicalProgramCountHint, memoryPatterns))
     return error;
   if (auto error = StageFeatureAnalysis().analyze(part, memoryPatterns))
     return error;
-  if (auto error =
-          StageKindClassifier().analyze(part, options.tinyDotFlopsMax))
+  if (auto error = StageKindClassifier().analyze(part, options.tinyDotFlopsMax))
     return error;
   for (auto &stage : part.stages)
     for (auto &pattern : stage.workload.addressPatterns)
@@ -268,9 +268,8 @@ inline llvm::Expected<llvm::DenseSet<Operation *>> collectExclusiveCoveredOps(
     if (op->getBlock() != block)
       return reject("cross_region_definition");
     if (named(op, "tt.load"))
-      return isAllowedLoadAncestor(op)
-                 ? llvm::Error::success()
-                 : reject("unexpected_memory_ancestor");
+      return isAllowedLoadAncestor(op) ? llvm::Error::success()
+                                       : reject("unexpected_memory_ancestor");
     if (!pure(op))
       return reject("unsupported_inverse_closure_operation");
     if (!ancestors.insert(op).second)

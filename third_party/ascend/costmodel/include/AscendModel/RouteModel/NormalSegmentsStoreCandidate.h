@@ -66,8 +66,9 @@ inline std::optional<double> evaluateNormalStoreCycles(
     return std::nullopt;
   if (b.payloadIsU8)
     return 2541.5 + 2121.125 * b.knownRows;
-  const double elemBytes =
-      b.payloadIsI64 ? 8.0 : (b.payloadIsF16 || b.payloadIsBF16) ? 2.0 : 4.0;
+  const double elemBytes = b.payloadIsI64                        ? 8.0
+                           : (b.payloadIsF16 || b.payloadIsBF16) ? 2.0
+                                                                 : 4.0;
   return 2709.0 + 2696.6875 * b.knownRows +
          0.11572265625 * (elemBytes * b.knownRows * b.knownColumns);
 }

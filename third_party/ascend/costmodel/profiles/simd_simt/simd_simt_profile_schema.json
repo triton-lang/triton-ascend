@@ -23,6 +23,11 @@
           "exclusiveMinimum": 0,
           "description": "Optional effective atomic rate for an all-SIMD launch containing exactly one physical program."
         },
+        "single_physical_program_operation_startup_system_cycles": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Optional atomic startup override for a launch containing exactly one physical program (avoids multi-core spinlock contention startup)."
+        },
         "per_physical_program_element_system_cycles": {
           "type": "number",
           "minimum": 0,

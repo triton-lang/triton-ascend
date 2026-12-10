@@ -874,6 +874,24 @@ static std::string getAtomicEnumName(Operation *operation,
   return names[value.getInt()].str();
 }
 
+static bool valueDependsOnMemoryLoad(Value value,
+                                     llvm::DenseSet<Value> &visited,
+                                     unsigned depth = 0) {
+  if (!value || depth > 8 || !visited.insert(value).second)
+    return false;
+  Operation *def = value.getDefiningOp();
+  if (!def)
+    return false;
+  const llvm::StringRef name = def->getName().getStringRef();
+  if (name == "tt.load" || name == "tt.gather")
+    return true;
+  for (Value operand : def->getOperands()) {
+    if (valueDependsOnMemoryLoad(operand, visited, depth + 1))
+      return true;
+  }
+  return false;
+}
+
 static AtomicWorkload
 getAtomicWorkload(Operation *operation,
                   const StageMemoryPatternAnalysis *memoryPatterns) {
@@ -908,6 +926,11 @@ getAtomicWorkload(Operation *operation,
     atomic.provenContiguousRunWidth =
         static_cast<double>(access.provenContiguousElements());
     atomic.activeElementRatio = access.activeElementRatio;
+  }
+  if (name == "tt.atomic_rmw" && operation->getNumOperands() > 2) {
+    llvm::DenseSet<Value> visited;
+    atomic.hasDiscreteMask =
+        valueDependsOnMemoryLoad(operation->getOperand(2), visited);
   }
   atomic.contentionUnknown = true;
   return atomic;
@@ -4043,7 +4066,8 @@ llvm::Error StageWorkloadAnalysis::analyze(
   };
   std::vector<bool> foldedStage(partition.stages.size(), false);
   for (size_t i = 0; i < partition.stages.size(); ++i) {
-    if (foldedStage[i] || partition.stages[i].workload.atomicWorkloads.size() != 1)
+    if (foldedStage[i] ||
+        partition.stages[i].workload.atomicWorkloads.size() != 1)
       continue;
     for (size_t j = i + 1; j < partition.stages.size(); ++j) {
       if (foldedStage[j] ||

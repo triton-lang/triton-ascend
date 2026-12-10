@@ -61,13 +61,25 @@ bool accumulateAtomicWorkload(
   // hardware instruction: the HIVM normalization expands and/or/xor into a
   // locked read-modify-write, so the measured rate already carries that cost
   // and the generic lookup below applies without a special case.
+  const bool isSegmentedIndirect = atomic.addressDependsOnLoadedIndex &&
+                                   atomic.provenContiguousRunWidth > 1.0;
   const llvm::StringRef addressClass =
       atomic.addressDependsOnLoadedIndex
           ? "loaded_index"
           : (atomic.provenContiguousRunWidth > 1.0 ? "contiguous"
                                                    : "unknown_address");
-  auto rate =
-      profile.atomicRates.find(atomic.profileKey() + "." + addressClass.str());
+  bool usedSegmentedSlot = false;
+  auto rate = profile.atomicRates.end();
+  if (isSegmentedIndirect) {
+    rate = profile.atomicRates.find(atomic.profileKey() +
+                                    ".segmented_loaded_index");
+    if (rate == profile.atomicRates.end())
+      rate = profile.atomicRates.find("segmented_loaded_index");
+    usedSegmentedSlot = (rate != profile.atomicRates.end());
+  }
+  if (rate == profile.atomicRates.end())
+    rate = profile.atomicRates.find(atomic.profileKey() + "." +
+                                    addressClass.str());
   if (rate == profile.atomicRates.end())
     rate = profile.atomicRates.find(addressClass);
   if (rate == profile.atomicRates.end())
@@ -80,33 +92,43 @@ bool accumulateAtomicWorkload(
   const StageAtomicRate &atomicRate = rate->second;
   // Only the lanes that actually execute issue the atomic; static mask density
   // (unmasked = 1.0) scales the element count used for pricing.
-  const double elements =
-      atomic.logicalElements * atomic.activeElementRatio;
+  const double elements = atomic.logicalElements * atomic.activeElementRatio;
+  // On SIMD, D/S semi-structured atomics issue one MTE3 burst per contiguous
+  // row, so cost scales with row count (BM = E / BN) rather than scalar
+  // elements.
+  const double pricingUnits = (usedSegmentedSlot && mode == StageMode::SIMD)
+                                  ? elements / atomic.provenContiguousRunWidth
+                                  : elements;
   const double linearBase =
       atomic.logicalOperationInstances * atomicRate.operationStartupCycles +
-      elements / atomicRate.logicalElementsPerCycle;
-  const double base =
-      interpolateAtomicBody(atomicRate.bodySystemCyclesByLogicalElements,
-                            elements, linearBase);
+      pricingUnits / atomicRate.logicalElementsPerCycle;
+  const double base = interpolateAtomicBody(
+      atomicRate.bodySystemCyclesByLogicalElements, pricingUnits, linearBase);
   const double singleProgramRate =
       atomicRate.singlePhysicalProgramLogicalElementsPerCycle > 0.0
           ? atomicRate.singlePhysicalProgramLogicalElementsPerCycle
           : atomicRate.logicalElementsPerCycle;
+  const double singleProgramStartup =
+      atomicRate.singlePhysicalProgramOperationStartupCycles >= 0.0
+          ? atomicRate.singlePhysicalProgramOperationStartupCycles
+          : atomicRate.operationStartupCycles;
   const double singleProgramBase =
-      atomic.logicalOperationInstances * atomicRate.operationStartupCycles +
-      elements / singleProgramRate;
+      atomic.logicalOperationInstances * singleProgramStartup +
+      pricingUnits / singleProgramRate;
   const double contention =
       atomic.contentionUnknown ? atomicRate.unknownContentionMultiplier : 1.0;
   // Cross-program atomic serialization: extra traffic per additional physical
   // program, proportional to this program's atomic element count.
   const double serialization =
-      static_cast<double>(std::max<int64_t>(0, atomic.physicalProgramCount - 1)) *
+      static_cast<double>(
+          std::max<int64_t>(0, atomic.physicalProgramCount - 1)) *
       elements * atomicRate.perPhysicalProgramElementCycles;
   resources.atomic += (base + serialization) * contention;
   resources.singlePhysicalProgramAtomic +=
       (singleProgramBase + serialization) * contention;
   resources.hasSinglePhysicalProgramAtomicRate |=
-      atomicRate.singlePhysicalProgramLogicalElementsPerCycle > 0.0;
+      atomicRate.singlePhysicalProgramLogicalElementsPerCycle > 0.0 ||
+      atomicRate.singlePhysicalProgramOperationStartupCycles >= 0.0;
   if (atomic.resultUsed) {
     // A measured used-result delta (read-back and critical section) overrides
     // the small dependency latency. It is additive on top of the unused cost,
@@ -120,8 +142,22 @@ bool accumulateAtomicWorkload(
       const double delta =
           atomic.logicalOperationInstances * used.operationStartupCycles +
           elements / used.logicalElementsPerCycle;
+      const double usedSingleStartup =
+          used.singlePhysicalProgramOperationStartupCycles >= 0.0
+              ? used.singlePhysicalProgramOperationStartupCycles
+              : used.operationStartupCycles;
+      const double usedSingleRate =
+          used.singlePhysicalProgramLogicalElementsPerCycle > 0.0
+              ? used.singlePhysicalProgramLogicalElementsPerCycle
+              : used.logicalElementsPerCycle;
+      const double singleDelta =
+          atomic.logicalOperationInstances * usedSingleStartup +
+          elements / usedSingleRate;
       resources.atomic += delta * contention;
-      resources.singlePhysicalProgramAtomic += delta * contention;
+      resources.singlePhysicalProgramAtomic += singleDelta * contention;
+      resources.hasSinglePhysicalProgramAtomicRate |=
+          used.singlePhysicalProgramLogicalElementsPerCycle > 0.0 ||
+          used.singlePhysicalProgramOperationStartupCycles >= 0.0;
     } else {
       resources.atomic +=
           atomic.logicalOperationInstances * atomicRate.resultDependencyCycles;

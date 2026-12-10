@@ -575,7 +575,9 @@
             "result_dependency_system_cycles": 0,
             "unknown_contention_multiplier": 1,
             "source": "Used-result delta: measured used minus unused atomic kernel on Ascend950PR; the read-back/critical-section cost of storing the returned old value.",
-            "confidence": "medium"
+            "confidence": "medium",
+            "single_physical_program_operation_startup_system_cycles": 600.0,
+            "single_physical_program_logical_elements_per_system_cycle": 100.0
           },
           "fadd.f32.contiguous.result_used": {
             "logical_elements_per_system_cycle": 0.63716,
@@ -583,7 +585,9 @@
             "result_dependency_system_cycles": 0,
             "unknown_contention_multiplier": 1,
             "source": "Used-result delta: measured used minus unused atomic kernel on Ascend950PR; the read-back/critical-section cost of storing the returned old value.",
-            "confidence": "medium"
+            "confidence": "medium",
+            "single_physical_program_operation_startup_system_cycles": 600.0,
+            "single_physical_program_logical_elements_per_system_cycle": 100.0
           },
           "fadd.f16.contiguous.result_used": {
             "logical_elements_per_system_cycle": 0.63716,
@@ -591,7 +595,9 @@
             "result_dependency_system_cycles": 0,
             "unknown_contention_multiplier": 1,
             "source": "Used-result delta: controlled SIMD contiguous f16 atomic_add used minus unused on Ascend950PR (P=56, B=512..4096, delta 71.3..76.5us, matches f32 software spinlock delta within 2%).",
-            "confidence": "medium"
+            "confidence": "medium",
+            "single_physical_program_operation_startup_system_cycles": 600.0,
+            "single_physical_program_logical_elements_per_system_cycle": 100.0
           },
           "fadd.bf16.contiguous.result_used": {
             "logical_elements_per_system_cycle": 0.63716,
@@ -599,7 +605,9 @@
             "result_dependency_system_cycles": 0,
             "unknown_contention_multiplier": 1,
             "source": "Used-result delta: controlled SIMD contiguous bf16 atomic_add used minus unused on Ascend950PR (P=56, B=512..4096, delta 62.1..74.8us, matches f32 software spinlock delta).",
-            "confidence": "medium"
+            "confidence": "medium",
+            "single_physical_program_operation_startup_system_cycles": 600.0,
+            "single_physical_program_logical_elements_per_system_cycle": 100.0
           },
           "max.i32.contiguous.result_used": {
             "logical_elements_per_system_cycle": 0.63716,
@@ -607,7 +615,9 @@
             "result_dependency_system_cycles": 0,
             "unknown_contention_multiplier": 1,
             "source": "Used-result delta: measured used minus unused atomic kernel on Ascend950PR; the read-back/critical-section cost of storing the returned old value.",
-            "confidence": "medium"
+            "confidence": "medium",
+            "single_physical_program_operation_startup_system_cycles": 600.0,
+            "single_physical_program_logical_elements_per_system_cycle": 100.0
           },
           "min.i32.contiguous.result_used": {
             "logical_elements_per_system_cycle": 0.63716,
@@ -615,7 +625,9 @@
             "result_dependency_system_cycles": 0,
             "unknown_contention_multiplier": 1,
             "source": "Used-result delta: measured used minus unused atomic kernel on Ascend950PR; the read-back/critical-section cost of storing the returned old value.",
-            "confidence": "medium"
+            "confidence": "medium",
+            "single_physical_program_operation_startup_system_cycles": 600.0,
+            "single_physical_program_logical_elements_per_system_cycle": 100.0
           },
           "and.i32.loaded_index": {
             "logical_elements_per_system_cycle": 8.606e-05,
@@ -707,7 +719,9 @@
             "result_dependency_system_cycles": 470,
             "unknown_contention_multiplier": 1,
             "source": "Bitwise contiguous atomic sweep on Ascend950PR, 56 programs. and/or/xor lower to the locked read-modify-write decomposition; fitted over the linear block range.",
-            "confidence": "medium"
+            "confidence": "medium",
+            "single_physical_program_operation_startup_system_cycles": 380.0,
+            "single_physical_program_logical_elements_per_system_cycle": 30.0
           },
           "and.i64.contiguous": {
             "logical_elements_per_system_cycle": 0.16154655,
@@ -715,7 +729,9 @@
             "result_dependency_system_cycles": 470,
             "unknown_contention_multiplier": 1,
             "source": "Bitwise contiguous atomic sweep on Ascend950PR, 56 programs. and/or/xor lower to the locked read-modify-write decomposition; fitted over the linear block range.",
-            "confidence": "medium"
+            "confidence": "medium",
+            "single_physical_program_operation_startup_system_cycles": 380.0,
+            "single_physical_program_logical_elements_per_system_cycle": 30.0
           },
           "or.i32.contiguous": {
             "logical_elements_per_system_cycle": 0.32290344,
@@ -723,7 +739,9 @@
             "result_dependency_system_cycles": 470,
             "unknown_contention_multiplier": 1,
             "source": "Bitwise contiguous atomic sweep on Ascend950PR, 56 programs. and/or/xor lower to the locked read-modify-write decomposition; fitted over the linear block range.",
-            "confidence": "medium"
+            "confidence": "medium",
+            "single_physical_program_operation_startup_system_cycles": 380.0,
+            "single_physical_program_logical_elements_per_system_cycle": 30.0
           },
           "or.i64.contiguous": {
             "logical_elements_per_system_cycle": 0.16621656,
@@ -731,7 +749,9 @@
             "result_dependency_system_cycles": 470,
             "unknown_contention_multiplier": 1,
             "source": "Bitwise contiguous atomic sweep on Ascend950PR, 56 programs. and/or/xor lower to the locked read-modify-write decomposition; fitted over the linear block range.",
-            "confidence": "medium"
+            "confidence": "medium",
+            "single_physical_program_operation_startup_system_cycles": 380.0,
+            "single_physical_program_logical_elements_per_system_cycle": 30.0
           },
           "xor.i32.contiguous": {
             "logical_elements_per_system_cycle": 0.3982535,
@@ -739,7 +759,9 @@
             "result_dependency_system_cycles": 470,
             "unknown_contention_multiplier": 1,
             "source": "Bitwise contiguous atomic sweep on Ascend950PR, 56 programs. and/or/xor lower to the locked read-modify-write decomposition; fitted over the linear block range.",
-            "confidence": "medium"
+            "confidence": "medium",
+            "single_physical_program_operation_startup_system_cycles": 380.0,
+            "single_physical_program_logical_elements_per_system_cycle": 30.0
           },
           "xor.i64.contiguous": {
             "logical_elements_per_system_cycle": 0.18127428,
@@ -747,7 +769,9 @@
             "result_dependency_system_cycles": 470,
             "unknown_contention_multiplier": 1,
             "source": "Bitwise contiguous atomic sweep on Ascend950PR, 56 programs. and/or/xor lower to the locked read-modify-write decomposition; fitted over the linear block range.",
-            "confidence": "medium"
+            "confidence": "medium",
+            "single_physical_program_operation_startup_system_cycles": 380.0,
+            "single_physical_program_logical_elements_per_system_cycle": 30.0
           },
           "loaded_index": {
             "logical_elements_per_system_cycle": 0.0076,
@@ -814,7 +838,9 @@
             "result_dependency_system_cycles": 0,
             "unknown_contention_multiplier": 1,
             "source": "Contiguous-address u32 atomic_max sweep on Ascend950PR (P=56, B=512..4096, 51.2..65.1us); SIMD lowers umax to software spinlock regardless of result_used.",
-            "confidence": "medium"
+            "confidence": "medium",
+            "single_physical_program_operation_startup_system_cycles": 380.0,
+            "single_physical_program_logical_elements_per_system_cycle": 30.0
           },
           "umin.i32.contiguous": {
             "logical_elements_per_system_cycle": 0.3097,
@@ -822,7 +848,9 @@
             "result_dependency_system_cycles": 0,
             "unknown_contention_multiplier": 1,
             "source": "Contiguous-address u32 atomic_min sweep on Ascend950PR (P=56, B=1024..2048, 58.6..60.8us); SIMD lowers umin to software spinlock regardless of result_used.",
-            "confidence": "medium"
+            "confidence": "medium",
+            "single_physical_program_operation_startup_system_cycles": 380.0,
+            "single_physical_program_logical_elements_per_system_cycle": 30.0
           },
           "fadd.bf16.loaded_index": {
             "logical_elements_per_system_cycle": 0.007042,
@@ -881,7 +909,9 @@
             "result_dependency_system_cycles": 470,
             "unknown_contention_multiplier": 1,
             "source": "Contiguous-address atomic sweep on Ascend950PR, 56 programs, 512 to 4096 elements per program. The atomic target is a direct pointer expression, so the workload takes the contiguous address class.",
-            "confidence": "high"
+            "confidence": "high",
+            "single_physical_program_operation_startup_system_cycles": 380.0,
+            "single_physical_program_logical_elements_per_system_cycle": 30.0
           },
           "max.f32.loaded_index": {
             "logical_elements_per_system_cycle": 0.007042,
@@ -925,7 +955,9 @@
             "result_dependency_system_cycles": 0,
             "unknown_contention_multiplier": 1,
             "source": "Used-result delta: controlled SIMD contiguous f32 atomic_max used minus unused on Ascend950PR (matches fadd.f32.contiguous.result_used within 2%).",
-            "confidence": "medium"
+            "confidence": "medium",
+            "single_physical_program_operation_startup_system_cycles": 600.0,
+            "single_physical_program_logical_elements_per_system_cycle": 100.0
           },
           "max.i32.contiguous": {
             "logical_elements_per_system_cycle": 61.9495,
@@ -956,7 +988,9 @@
             "result_dependency_system_cycles": 470,
             "unknown_contention_multiplier": 1,
             "source": "Contiguous-address atomic sweep on Ascend950PR, 56 programs, 512 to 4096 elements per program. The atomic target is a direct pointer expression, so the workload takes the contiguous address class.",
-            "confidence": "high"
+            "confidence": "high",
+            "single_physical_program_operation_startup_system_cycles": 380.0,
+            "single_physical_program_logical_elements_per_system_cycle": 30.0
           },
           "min.f32.loaded_index": {
             "logical_elements_per_system_cycle": 0.007041,
@@ -1000,7 +1034,9 @@
             "result_dependency_system_cycles": 0,
             "unknown_contention_multiplier": 1,
             "source": "Used-result delta: controlled SIMD contiguous f32 atomic_min used minus unused on Ascend950PR (matches fadd.f32.contiguous.result_used within 2%).",
-            "confidence": "medium"
+            "confidence": "medium",
+            "single_physical_program_operation_startup_system_cycles": 600.0,
+            "single_physical_program_logical_elements_per_system_cycle": 100.0
           },
           "min.i32.contiguous": {
             "logical_elements_per_system_cycle": 400.0,
@@ -1031,7 +1067,9 @@
             "result_dependency_system_cycles": 470,
             "unknown_contention_multiplier": 1,
             "source": "Contiguous-address atomic sweep on Ascend950PR, 56 programs, 512 to 4096 elements per program. The atomic target is a direct pointer expression, so the workload takes the contiguous address class.",
-            "confidence": "high"
+            "confidence": "high",
+            "single_physical_program_operation_startup_system_cycles": 380.0,
+            "single_physical_program_logical_elements_per_system_cycle": 30.0
           },
           "exch.f32.loaded_index": {
             "logical_elements_per_system_cycle": 7.6e-05,
@@ -1054,7 +1092,9 @@
             "result_dependency_system_cycles": 470,
             "unknown_contention_multiplier": 1,
             "source": "Contiguous-address atomic sweep on Ascend950PR, 56 programs, 512 to 4096 elements per program. The atomic target is a direct pointer expression, so the workload takes the contiguous address class.",
-            "confidence": "high"
+            "confidence": "high",
+            "single_physical_program_operation_startup_system_cycles": 380.0,
+            "single_physical_program_logical_elements_per_system_cycle": 30.0
           },
           "exch.i32.loaded_index": {
             "logical_elements_per_system_cycle": 7.6e-05,
@@ -1077,7 +1117,9 @@
             "result_dependency_system_cycles": 470,
             "unknown_contention_multiplier": 1,
             "source": "Contiguous-address atomic sweep on Ascend950PR, 56 programs, 512 to 4096 elements per program. The atomic target is a direct pointer expression, so the workload takes the contiguous address class.",
-            "confidence": "high"
+            "confidence": "high",
+            "single_physical_program_operation_startup_system_cycles": 380.0,
+            "single_physical_program_logical_elements_per_system_cycle": 30.0
           },
           "exch.i64.loaded_index": {
             "logical_elements_per_system_cycle": 7.6e-05,
@@ -1100,7 +1142,9 @@
             "result_dependency_system_cycles": 470,
             "unknown_contention_multiplier": 1,
             "source": "Contiguous-address atomic sweep on Ascend950PR, 56 programs, 512 to 4096 elements per program. The atomic target is a direct pointer expression, so the workload takes the contiguous address class.",
-            "confidence": "high"
+            "confidence": "high",
+            "single_physical_program_operation_startup_system_cycles": 380.0,
+            "single_physical_program_logical_elements_per_system_cycle": 30.0
           },
           "cas.f32.loaded_index": {
             "logical_elements_per_system_cycle": 8.4e-05,
@@ -1123,7 +1167,9 @@
             "result_dependency_system_cycles": 470,
             "unknown_contention_multiplier": 1,
             "source": "Contiguous-address atomic sweep on Ascend950PR, 56 programs, 512 to 4096 elements per program. The atomic target is a direct pointer expression, so the workload takes the contiguous address class.",
-            "confidence": "high"
+            "confidence": "high",
+            "single_physical_program_operation_startup_system_cycles": 380.0,
+            "single_physical_program_logical_elements_per_system_cycle": 30.0
           },
           "cas.i32.loaded_index": {
             "logical_elements_per_system_cycle": 8.5e-05,
@@ -1146,7 +1192,9 @@
             "result_dependency_system_cycles": 470,
             "unknown_contention_multiplier": 1,
             "source": "Contiguous-address atomic sweep on Ascend950PR, 56 programs, 512 to 4096 elements per program. The atomic target is a direct pointer expression, so the workload takes the contiguous address class.",
-            "confidence": "high"
+            "confidence": "high",
+            "single_physical_program_operation_startup_system_cycles": 380.0,
+            "single_physical_program_logical_elements_per_system_cycle": 30.0
           },
           "cas.i64.loaded_index": {
             "logical_elements_per_system_cycle": 7e-05,
@@ -1169,6 +1217,274 @@
             "result_dependency_system_cycles": 470,
             "unknown_contention_multiplier": 1,
             "source": "Contiguous-address atomic sweep on Ascend950PR, 56 programs, 512 to 4096 elements per program. The atomic target is a direct pointer expression, so the workload takes the contiguous address class.",
+            "confidence": "high",
+            "single_physical_program_operation_startup_system_cycles": 380.0,
+            "single_physical_program_logical_elements_per_system_cycle": 30.0
+          },
+          "segmented_loaded_index": {
+            "logical_elements_per_system_cycle": 0.006135,
+            "operation_startup_system_cycles": 460.0,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "D/S 2D semi-structured (row-indirect x col-contiguous) atomic sweep on Ascend950PR (P=56, BM=16..64, BN=16..128, 4.35..12.16us); SIMD issues one MTE3 burst per row (163 cyc/row), priced by row count BM=E/BN.",
+            "confidence": "medium"
+          },
+          "unknown_address": {
+            "logical_elements_per_system_cycle": 0.28,
+            "operation_startup_system_cycles": 450.0,
+            "result_dependency_system_cycles": 300,
+            "unknown_contention_multiplier": 1,
+            "source": "1D static strided (S=2..16, B=512..2048, 3.07..10.45us) and 0D scalar (1.71us) atomic sweep on Ascend950PR (P=56).",
+            "confidence": "medium"
+          },
+          "cas.i32.segmented_loaded_index": {
+            "logical_elements_per_system_cycle": 1.333e-06,
+            "single_physical_program_logical_elements_per_system_cycle": 0.006135,
+            "operation_startup_system_cycles": 0.0,
+            "single_physical_program_operation_startup_system_cycles": 460.0,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "NPU 1 Ascend950PR semi-structured (BM=16, BN=8..128, P=56) sweep: software-lock ops acquire SyncBlockLock per row (~750us/row = 12.0ms for BM=16).",
+            "confidence": "high"
+          },
+          "cas.i64.segmented_loaded_index": {
+            "logical_elements_per_system_cycle": 1.333e-06,
+            "single_physical_program_logical_elements_per_system_cycle": 0.006135,
+            "operation_startup_system_cycles": 0.0,
+            "single_physical_program_operation_startup_system_cycles": 460.0,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "NPU 1 Ascend950PR semi-structured (BM=16, BN=8..128, P=56) sweep: software-lock ops acquire SyncBlockLock per row (~750us/row = 12.0ms for BM=16).",
+            "confidence": "high"
+          },
+          "cas.f32.segmented_loaded_index": {
+            "logical_elements_per_system_cycle": 1.333e-06,
+            "single_physical_program_logical_elements_per_system_cycle": 0.006135,
+            "operation_startup_system_cycles": 0.0,
+            "single_physical_program_operation_startup_system_cycles": 460.0,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "NPU 1 Ascend950PR semi-structured (BM=16, BN=8..128, P=56) sweep: software-lock ops acquire SyncBlockLock per row (~750us/row = 12.0ms for BM=16).",
+            "confidence": "high"
+          },
+          "exch.i32.segmented_loaded_index": {
+            "logical_elements_per_system_cycle": 1.333e-06,
+            "single_physical_program_logical_elements_per_system_cycle": 0.006135,
+            "operation_startup_system_cycles": 0.0,
+            "single_physical_program_operation_startup_system_cycles": 460.0,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "NPU 1 Ascend950PR semi-structured (BM=16, BN=8..128, P=56) sweep: software-lock ops acquire SyncBlockLock per row (~750us/row = 12.0ms for BM=16).",
+            "confidence": "high"
+          },
+          "exch.i64.segmented_loaded_index": {
+            "logical_elements_per_system_cycle": 1.333e-06,
+            "single_physical_program_logical_elements_per_system_cycle": 0.006135,
+            "operation_startup_system_cycles": 0.0,
+            "single_physical_program_operation_startup_system_cycles": 460.0,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "NPU 1 Ascend950PR semi-structured (BM=16, BN=8..128, P=56) sweep: software-lock ops acquire SyncBlockLock per row (~750us/row = 12.0ms for BM=16).",
+            "confidence": "high"
+          },
+          "exch.f32.segmented_loaded_index": {
+            "logical_elements_per_system_cycle": 1.333e-06,
+            "single_physical_program_logical_elements_per_system_cycle": 0.006135,
+            "operation_startup_system_cycles": 0.0,
+            "single_physical_program_operation_startup_system_cycles": 460.0,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "NPU 1 Ascend950PR semi-structured (BM=16, BN=8..128, P=56) sweep: software-lock ops acquire SyncBlockLock per row (~750us/row = 12.0ms for BM=16).",
+            "confidence": "high"
+          },
+          "and.i32.segmented_loaded_index": {
+            "logical_elements_per_system_cycle": 1.333e-06,
+            "single_physical_program_logical_elements_per_system_cycle": 0.006135,
+            "operation_startup_system_cycles": 0.0,
+            "single_physical_program_operation_startup_system_cycles": 460.0,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "NPU 1 Ascend950PR semi-structured (BM=16, BN=8..128, P=56) sweep: software-lock ops acquire SyncBlockLock per row (~750us/row = 12.0ms for BM=16).",
+            "confidence": "high"
+          },
+          "and.i64.segmented_loaded_index": {
+            "logical_elements_per_system_cycle": 1.333e-06,
+            "single_physical_program_logical_elements_per_system_cycle": 0.006135,
+            "operation_startup_system_cycles": 0.0,
+            "single_physical_program_operation_startup_system_cycles": 460.0,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "NPU 1 Ascend950PR semi-structured (BM=16, BN=8..128, P=56) sweep: software-lock ops acquire SyncBlockLock per row (~750us/row = 12.0ms for BM=16).",
+            "confidence": "high"
+          },
+          "or.i32.segmented_loaded_index": {
+            "logical_elements_per_system_cycle": 1.333e-06,
+            "single_physical_program_logical_elements_per_system_cycle": 0.006135,
+            "operation_startup_system_cycles": 0.0,
+            "single_physical_program_operation_startup_system_cycles": 460.0,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "NPU 1 Ascend950PR semi-structured (BM=16, BN=8..128, P=56) sweep: software-lock ops acquire SyncBlockLock per row (~750us/row = 12.0ms for BM=16).",
+            "confidence": "high"
+          },
+          "or.i64.segmented_loaded_index": {
+            "logical_elements_per_system_cycle": 1.333e-06,
+            "single_physical_program_logical_elements_per_system_cycle": 0.006135,
+            "operation_startup_system_cycles": 0.0,
+            "single_physical_program_operation_startup_system_cycles": 460.0,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "NPU 1 Ascend950PR semi-structured (BM=16, BN=8..128, P=56) sweep: software-lock ops acquire SyncBlockLock per row (~750us/row = 12.0ms for BM=16).",
+            "confidence": "high"
+          },
+          "xor.i32.segmented_loaded_index": {
+            "logical_elements_per_system_cycle": 1.333e-06,
+            "single_physical_program_logical_elements_per_system_cycle": 0.006135,
+            "operation_startup_system_cycles": 0.0,
+            "single_physical_program_operation_startup_system_cycles": 460.0,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "NPU 1 Ascend950PR semi-structured (BM=16, BN=8..128, P=56) sweep: software-lock ops acquire SyncBlockLock per row (~750us/row = 12.0ms for BM=16).",
+            "confidence": "high"
+          },
+          "xor.i64.segmented_loaded_index": {
+            "logical_elements_per_system_cycle": 1.333e-06,
+            "single_physical_program_logical_elements_per_system_cycle": 0.006135,
+            "operation_startup_system_cycles": 0.0,
+            "single_physical_program_operation_startup_system_cycles": 460.0,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "NPU 1 Ascend950PR semi-structured (BM=16, BN=8..128, P=56) sweep: software-lock ops acquire SyncBlockLock per row (~750us/row = 12.0ms for BM=16).",
+            "confidence": "high"
+          },
+          "add.i64.segmented_loaded_index": {
+            "logical_elements_per_system_cycle": 1.333e-06,
+            "single_physical_program_logical_elements_per_system_cycle": 0.006135,
+            "operation_startup_system_cycles": 0.0,
+            "single_physical_program_operation_startup_system_cycles": 460.0,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "NPU 1 Ascend950PR semi-structured (BM=16, BN=8..128, P=56) sweep: software-lock ops acquire SyncBlockLock per row (~750us/row = 12.0ms for BM=16).",
+            "confidence": "high"
+          },
+          "max.i64.segmented_loaded_index": {
+            "logical_elements_per_system_cycle": 1.333e-06,
+            "single_physical_program_logical_elements_per_system_cycle": 0.006135,
+            "operation_startup_system_cycles": 0.0,
+            "single_physical_program_operation_startup_system_cycles": 460.0,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "NPU 1 Ascend950PR semi-structured (BM=16, BN=8..128, P=56) sweep: software-lock ops acquire SyncBlockLock per row (~750us/row = 12.0ms for BM=16).",
+            "confidence": "high"
+          },
+          "min.i64.segmented_loaded_index": {
+            "logical_elements_per_system_cycle": 1.333e-06,
+            "single_physical_program_logical_elements_per_system_cycle": 0.006135,
+            "operation_startup_system_cycles": 0.0,
+            "single_physical_program_operation_startup_system_cycles": 460.0,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "NPU 1 Ascend950PR semi-structured (BM=16, BN=8..128, P=56) sweep: software-lock ops acquire SyncBlockLock per row (~750us/row = 12.0ms for BM=16).",
+            "confidence": "high"
+          },
+          "umax.i32.segmented_loaded_index": {
+            "logical_elements_per_system_cycle": 1.333e-06,
+            "single_physical_program_logical_elements_per_system_cycle": 0.006135,
+            "operation_startup_system_cycles": 0.0,
+            "single_physical_program_operation_startup_system_cycles": 460.0,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "NPU 1 Ascend950PR semi-structured (BM=16, BN=8..128, P=56) sweep: software-lock ops acquire SyncBlockLock per row (~750us/row = 12.0ms for BM=16).",
+            "confidence": "high"
+          },
+          "umin.i32.segmented_loaded_index": {
+            "logical_elements_per_system_cycle": 1.333e-06,
+            "single_physical_program_logical_elements_per_system_cycle": 0.006135,
+            "operation_startup_system_cycles": 0.0,
+            "single_physical_program_operation_startup_system_cycles": 460.0,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "NPU 1 Ascend950PR semi-structured (BM=16, BN=8..128, P=56) sweep: software-lock ops acquire SyncBlockLock per row (~750us/row = 12.0ms for BM=16).",
+            "confidence": "high"
+          },
+          "add.i32.loaded_index.result_used": {
+            "logical_elements_per_system_cycle": 1.326e-06,
+            "single_physical_program_logical_elements_per_system_cycle": 0.007041,
+            "operation_startup_system_cycles": 0.0,
+            "single_physical_program_operation_startup_system_cycles": 600.0,
+            "result_dependency_system_cycles": 0,
+            "unknown_contention_multiplier": 1,
+            "source": "NPU 1 Ascend950PR unstructured result_used (B=512..2048, P=56) sweep: per-element SyncBlockLock delta (~754us/elem: 386/771/1560ms).",
+            "confidence": "high"
+          },
+          "fadd.f32.loaded_index.result_used": {
+            "logical_elements_per_system_cycle": 1.326e-06,
+            "single_physical_program_logical_elements_per_system_cycle": 0.007041,
+            "operation_startup_system_cycles": 0.0,
+            "single_physical_program_operation_startup_system_cycles": 600.0,
+            "result_dependency_system_cycles": 0,
+            "unknown_contention_multiplier": 1,
+            "source": "NPU 1 Ascend950PR unstructured result_used (B=512..2048, P=56) sweep: per-element SyncBlockLock delta (~754us/elem: 386/771/1560ms).",
+            "confidence": "high"
+          },
+          "fadd.f16.loaded_index.result_used": {
+            "logical_elements_per_system_cycle": 1.326e-06,
+            "single_physical_program_logical_elements_per_system_cycle": 0.007041,
+            "operation_startup_system_cycles": 0.0,
+            "single_physical_program_operation_startup_system_cycles": 600.0,
+            "result_dependency_system_cycles": 0,
+            "unknown_contention_multiplier": 1,
+            "source": "NPU 1 Ascend950PR unstructured result_used (B=512..2048, P=56) sweep: per-element SyncBlockLock delta (~754us/elem: 386/771/1560ms).",
+            "confidence": "high"
+          },
+          "fadd.bf16.loaded_index.result_used": {
+            "logical_elements_per_system_cycle": 1.326e-06,
+            "single_physical_program_logical_elements_per_system_cycle": 0.007041,
+            "operation_startup_system_cycles": 0.0,
+            "single_physical_program_operation_startup_system_cycles": 600.0,
+            "result_dependency_system_cycles": 0,
+            "unknown_contention_multiplier": 1,
+            "source": "NPU 1 Ascend950PR unstructured result_used (B=512..2048, P=56) sweep: per-element SyncBlockLock delta (~754us/elem: 386/771/1560ms).",
+            "confidence": "high"
+          },
+          "max.i32.loaded_index.result_used": {
+            "logical_elements_per_system_cycle": 1.326e-06,
+            "single_physical_program_logical_elements_per_system_cycle": 0.007041,
+            "operation_startup_system_cycles": 0.0,
+            "single_physical_program_operation_startup_system_cycles": 600.0,
+            "result_dependency_system_cycles": 0,
+            "unknown_contention_multiplier": 1,
+            "source": "NPU 1 Ascend950PR unstructured result_used (B=512..2048, P=56) sweep: per-element SyncBlockLock delta (~754us/elem: 386/771/1560ms).",
+            "confidence": "high"
+          },
+          "max.f32.loaded_index.result_used": {
+            "logical_elements_per_system_cycle": 1.326e-06,
+            "single_physical_program_logical_elements_per_system_cycle": 0.007041,
+            "operation_startup_system_cycles": 0.0,
+            "single_physical_program_operation_startup_system_cycles": 600.0,
+            "result_dependency_system_cycles": 0,
+            "unknown_contention_multiplier": 1,
+            "source": "NPU 1 Ascend950PR unstructured result_used (B=512..2048, P=56) sweep: per-element SyncBlockLock delta (~754us/elem: 386/771/1560ms).",
+            "confidence": "high"
+          },
+          "min.i32.loaded_index.result_used": {
+            "logical_elements_per_system_cycle": 1.326e-06,
+            "single_physical_program_logical_elements_per_system_cycle": 0.007041,
+            "operation_startup_system_cycles": 0.0,
+            "single_physical_program_operation_startup_system_cycles": 600.0,
+            "result_dependency_system_cycles": 0,
+            "unknown_contention_multiplier": 1,
+            "source": "NPU 1 Ascend950PR unstructured result_used (B=512..2048, P=56) sweep: per-element SyncBlockLock delta (~754us/elem: 386/771/1560ms).",
+            "confidence": "high"
+          },
+          "min.f32.loaded_index.result_used": {
+            "logical_elements_per_system_cycle": 1.326e-06,
+            "single_physical_program_logical_elements_per_system_cycle": 0.007041,
+            "operation_startup_system_cycles": 0.0,
+            "single_physical_program_operation_startup_system_cycles": 600.0,
+            "result_dependency_system_cycles": 0,
+            "unknown_contention_multiplier": 1,
+            "source": "NPU 1 Ascend950PR unstructured result_used (B=512..2048, P=56) sweep: per-element SyncBlockLock delta (~754us/elem: 386/771/1560ms).",
             "confidence": "high"
           }
         }
@@ -3019,6 +3335,142 @@
             "result_dependency_system_cycles": 0,
             "unknown_contention_multiplier": 1,
             "source": "Contiguous-address atomic sweep on Ascend950PR, 56 programs, 512 to 4096 elements per program. Already lowers to 32-bit packed ATOM.G.CAS so result_used adds zero extra delta.",
+            "confidence": "high"
+          },
+          "segmented_loaded_index": {
+            "logical_elements_per_system_cycle": 1.08,
+            "operation_startup_system_cycles": 1200.0,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "D/S 2D semi-structured (>=64B row width) atomic sweep on Ascend950PR (P=56, BM=16..64, BN=16..128, E=256..4096, 2.55..6.28us).",
+            "confidence": "medium"
+          },
+          "unknown_address": {
+            "logical_elements_per_system_cycle": 0.5,
+            "operation_startup_system_cycles": 1000.0,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "1D static strided (S=2..16, B=512..2048, 2.85..7.16us) and 0D scalar (1.83us) atomic sweep on Ascend950PR (P=56).",
+            "confidence": "medium"
+          },
+          "cas.i32.segmented_loaded_index": {
+            "logical_elements_per_system_cycle": 0.02145,
+            "operation_startup_system_cycles": 0.0,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "NPU 1 semi-structured >=64B SIMT cas/xchg sweep (47.8us@1024, 95.8us@2048).",
+            "confidence": "high"
+          },
+          "cas.i64.segmented_loaded_index": {
+            "logical_elements_per_system_cycle": 0.02145,
+            "operation_startup_system_cycles": 0.0,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "NPU 1 semi-structured >=64B SIMT cas/xchg sweep.",
+            "confidence": "high"
+          },
+          "cas.f32.segmented_loaded_index": {
+            "logical_elements_per_system_cycle": 0.02145,
+            "operation_startup_system_cycles": 0.0,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "NPU 1 semi-structured >=64B SIMT cas/xchg sweep.",
+            "confidence": "high"
+          },
+          "exch.i32.segmented_loaded_index": {
+            "logical_elements_per_system_cycle": 0.02145,
+            "operation_startup_system_cycles": 0.0,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "NPU 1 semi-structured >=64B SIMT cas/xchg sweep (47.8us@1024, 95.8us@2048).",
+            "confidence": "high"
+          },
+          "exch.i64.segmented_loaded_index": {
+            "logical_elements_per_system_cycle": 0.02145,
+            "operation_startup_system_cycles": 0.0,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "NPU 1 semi-structured >=64B SIMT cas/xchg sweep.",
+            "confidence": "high"
+          },
+          "exch.f32.segmented_loaded_index": {
+            "logical_elements_per_system_cycle": 0.02145,
+            "operation_startup_system_cycles": 0.0,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "NPU 1 semi-structured >=64B SIMT cas/xchg sweep.",
+            "confidence": "high"
+          },
+          "add.i64.segmented_loaded_index": {
+            "logical_elements_per_system_cycle": 0.0228,
+            "operation_startup_system_cycles": 0.0,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "NPU 1 semi-structured >=64B SIMT i64 sweep (44.1us@1024, 90.5us@2048).",
+            "confidence": "high"
+          },
+          "max.i64.segmented_loaded_index": {
+            "logical_elements_per_system_cycle": 0.0228,
+            "operation_startup_system_cycles": 0.0,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "NPU 1 semi-structured >=64B SIMT i64 sweep.",
+            "confidence": "high"
+          },
+          "min.i64.segmented_loaded_index": {
+            "logical_elements_per_system_cycle": 0.0228,
+            "operation_startup_system_cycles": 0.0,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "NPU 1 semi-structured >=64B SIMT i64 sweep.",
+            "confidence": "high"
+          },
+          "and.i32.segmented_loaded_index": {
+            "logical_elements_per_system_cycle": 0.013,
+            "operation_startup_system_cycles": 0.0,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "NPU 1 semi-structured >=64B SIMT bitwise sweep (75.6us@1024, 161.4us@2048).",
+            "confidence": "high"
+          },
+          "and.i64.segmented_loaded_index": {
+            "logical_elements_per_system_cycle": 0.013,
+            "operation_startup_system_cycles": 0.0,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "NPU 1 semi-structured >=64B SIMT bitwise sweep.",
+            "confidence": "high"
+          },
+          "or.i32.segmented_loaded_index": {
+            "logical_elements_per_system_cycle": 0.013,
+            "operation_startup_system_cycles": 0.0,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "NPU 1 semi-structured >=64B SIMT bitwise sweep.",
+            "confidence": "high"
+          },
+          "or.i64.segmented_loaded_index": {
+            "logical_elements_per_system_cycle": 0.013,
+            "operation_startup_system_cycles": 0.0,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "NPU 1 semi-structured >=64B SIMT bitwise sweep.",
+            "confidence": "high"
+          },
+          "xor.i32.segmented_loaded_index": {
+            "logical_elements_per_system_cycle": 0.013,
+            "operation_startup_system_cycles": 0.0,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "NPU 1 semi-structured >=64B SIMT bitwise sweep.",
+            "confidence": "high"
+          },
+          "xor.i64.segmented_loaded_index": {
+            "logical_elements_per_system_cycle": 0.013,
+            "operation_startup_system_cycles": 0.0,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "NPU 1 semi-structured >=64B SIMT bitwise sweep.",
             "confidence": "high"
           }
         }

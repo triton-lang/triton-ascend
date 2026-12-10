@@ -1,4 +1,4 @@
-# Triton Ascend do_bench_npu 指导文档
+# Triton Ascend do_bench_npu指导文档
 
 ## 文档定位
 
@@ -81,7 +81,7 @@ if __name__ == "__main__":
 
 为了实现与社区`do_bench`相当的运行速度，`do_bench_npu`默认尝试使用轻量级的`mspti`库。要启用此功能：
 
-- 必须可以导入`mspti`包。
+- 必须可以导入`mspti`包；
 - 如果CANN版本低于9.1.0，需要在LD_PRELOAD环境变量中设置`libmspti.so`。否则，系统将打印警告提示用户进行设置。
   - `libmspti.so`设置方式：
 
@@ -185,5 +185,5 @@ export TRITON_BENCH_METHOD="npu"
 
 - 调用`do_bench_npu(fn)`获取纯Device侧执行时间；
 - 如果需要在复杂函数中隔离特定kernel，请使用`target_kernel_name`；
-- 测量L2冷缓存场景时，可设置 `clear_l2_cache=True`；
+- 测量L2冷缓存场景时，可设置`clear_l2_cache=True`；
 - 确保安装了`mspti`，以保持与社区`do_bench`的运行时性能持平。

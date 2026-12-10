@@ -128,7 +128,7 @@ SIMD、SIMT、AIC、AIV、Core Dump和局部变量打印的支持范围可能不
 
 ### 准备Triton调试用例
 
-将以下示例保存为 `triton_msdebug_demo.py`。每个program处理最多 `BLOCK_SIZE` 个元素，从 `x_ptr` 和 `y_ptr` 加载，逐元素相加后写入 `output_ptr`。示例输入的预期结果为 `[3, 6, 9, 12]`。
+将以下示例保存为`triton_msdebug_demo.py`。每个program处理最多`BLOCK_SIZE`个元素，从`x_ptr`和`y_ptr`加载，逐元素相加后写入`output_ptr`。示例输入的预期结果为`[3, 6, 9, 12]`。
 
 ```python
 import torch

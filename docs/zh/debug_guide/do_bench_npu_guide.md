@@ -1,4 +1,4 @@
-# Triton Ascend `do_bench_npu`指导文档
+# Triton Ascend do_bench_npu指导文档
 
 ## 文档定位
 
@@ -10,7 +10,7 @@
 
 ## 快速上手
 
-在Triton Ascend中，当您需要构建算子性能基线或测量kernel的纯硬件执行时间时，推荐导入并使用`do_bench_npu`：
+在Triton Ascend中，当用户需要构建算子性能基线或测量kernel的纯硬件执行时间时，推荐导入并使用`do_bench_npu`：
 
 ```python
 import torch
@@ -77,12 +77,12 @@ if __name__ == "__main__":
 
 **为什么这很重要**：对于执行时间很短的kernel，Host侧的启动开销可能远大于kernel本身的执行时间，此时Host侧计时会被开销主导，难以准确比较不同kernel的真实性能差异。使用Device侧计时可以消除这一干扰，获得反映kernel真实计算效率的测量结果。
 
-### 2. 快速路径（`mspti`）的环境要求
+### 2. 快速路径（mspti）的环境要求
 
 为了实现与社区`do_bench`相当的运行速度，`do_bench_npu`默认尝试使用轻量级的`mspti`库。要启用此功能：
 
 - 必须可以导入`mspti`包；
-- 如果CANN版本低于9.1.0，需要在LD_PRELOAD环境变量中设置`libmspti.so`。否则，系统将打印警告提示您进行设置。
+- 如果CANN版本低于9.1.0，需要在LD_PRELOAD环境变量中设置`libmspti.so`。否则，系统将打印警告提示用户进行设置。
   - `libmspti.so`设置方式：
 
     ```bash
@@ -97,7 +97,7 @@ if __name__ == "__main__":
 
 ### 1. 传入单个函数与多个函数的区别
 
-您可以传入单个可调用对象，也可以传入可调用对象的列表：
+用户可以传入单个可调用对象，也可以传入可调用对象的列表：
 
 ```python
 # For one callable, do_bench_npu returns a float.
@@ -135,7 +135,7 @@ ms = do_bench_npu(fn, target_kernel_name="triton_matmul_kernel")
 
 ### 4. 保留原始profiler结果
 
-如果您正在调试性能异常，需要检查原始profiler输出文件（如`task_time*.csv`或`kernel_details.csv`），请使用：
+如果用户正在调试性能异常，需要检查原始profiler输出文件（如`task_time*.csv`或`kernel_details.csv`），请使用：
 
 ```python
 ms = do_bench_npu(fn, prof_dir="./my_prof_results", keep_res=True)

@@ -113,7 +113,7 @@ update-alternatives --install /usr/bin/clang++ clang++ /usr/bin/clang++-15 100
 pip install ninja cmake wheel pybind11 # build-time dependencies
 ```
 
-#### 编译Triton-Ascend
+#### 编译Triton Ascend
 
 ```bash
 git clone https://github.com/triton-lang/triton-ascend.git && cd triton-ascend
@@ -179,7 +179,7 @@ python3 -c "import triton.backends.ascend as ascend;print('triton-ascend version
 triton-ascend version: 版本号
 ```
 
-说明Triton-Ascend安装成功了。
+说明Triton Ascend安装成功了。
 
 </details>
 </div>
@@ -190,7 +190,7 @@ triton-ascend version: 版本号
 <details>
 <summary>更多镜像使用</summary>
 
-- Triton-Ascend提供了Dockerfile帮助开发者安装Docker环境镜像。构建过程使用`quay.io/ascend/cann`预构建镜像作为基础镜像，跳过CANN安装步骤，显著加快构建速度。
+- Triton Ascend提供了Dockerfile帮助开发者安装Docker环境镜像。构建过程使用`quay.io/ascend/cann`预构建镜像作为基础镜像，跳过CANN安装步骤，显著加快构建速度。
 
 - 通过`--build-arg`指定`CANN_BASE_IMAGE`参数来选择适配的CANN基础镜像。适配的CANN基础镜像标签可在[quay.io/ascend/cann](https://quay.io/repository/ascend/cann?tab=tags)查看。
 
@@ -252,10 +252,10 @@ docker exec -u root -it triton-ascend_container /bin/bash
 
 ## 🏘️ 社区活动信息
 
-1. [会议时间、链接及纪要](https://docs.google.com/document/d/1qfat2wZtO2nfZb5FC2dWAcR6sTqgTNSvvh7MzTDoI4s/edit?pli=1&tab=t.0)
+1. [社区例会](https://docs.google.com/document/d/1qfat2wZtO2nfZb5FC2dWAcR6sTqgTNSvvh7MzTDoI4s/edit?pli=1&tab=t.0)
 
 ## 🤝 社区与贡献
 
-- 欢迎参与Triton-Ascend的开发及代码贡献，详情请参阅[贡献指南](./docs/zh/community/CONTRIBUTING.md)。
+- 欢迎参与Triton Ascend的开发及代码贡献，详情请参阅[贡献指南](./docs/zh/community/CONTRIBUTING.md)。
 
 - 请通过[Issue](https://github.com/triton-lang/triton-ascend/issues)来反馈遇到的任何Bug。

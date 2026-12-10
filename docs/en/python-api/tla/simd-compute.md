@@ -305,4 +305,4 @@ Keep the default for arguments that have no effect for a type pair. The exact la
 
 ### Current implementation of `tla.simd.vcvt`
 
-This release accepts only `MODE.ZEROING`. The type-pair and rounding tables define the supported spec combinations. See [SIMD-023](https://github.com/patchliu/tla-spec/blob/842a14b79462253dc5eea0af8b55176c60787960/tracking/simd.md#simd-023) for target validation and diagnostics.
+This release accepts only `MODE.ZEROING`. The type-pair and rounding tables list the supported combinations.

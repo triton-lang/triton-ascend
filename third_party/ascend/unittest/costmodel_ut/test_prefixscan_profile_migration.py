@@ -1,5 +1,6 @@
 """Exercise the compiled C++ scan model through its MLIR pass, without GoogleTest."""
 import json
+import math
 from pathlib import Path
 
 import pytest
@@ -8,16 +9,17 @@ ROOT = Path(__file__).resolve().parents[4]
 PROFILE = ROOT / 'third_party/ascend/costmodel/profiles/simd_simt/ascend_950pr_simd_simt_v1.json'
 
 
-def scan_module(shape, axis, copies=1):
-    ty = 'tensor<' + 'x'.join(map(str, shape)) + 'xf32>'
+def scan_module(shape, axis, copies=1, dtype='f32', reverse=False):
+    combine = 'arith.addf' if dtype == 'f32' else 'arith.addi'
+    ty = 'tensor<' + 'x'.join(map(str, shape)) + f'x{dtype}>'
     body = []
     for i in range(copies):
         operand = '%input' if i == 0 else f'%s{i-1}'
         body.append(f'''%s{i} = "tt.scan"({operand}) ({{
-        ^bb0(%a: f32, %b: f32):
-          %sum = arith.addf %a, %b : f32
-          "tt.scan.return"(%sum) : (f32) -> ()
-        }}) {{axis = {axis} : i32, reverse = false}} : ({ty}) -> {ty}''')
+        ^bb0(%a: {dtype}, %b: {dtype}):
+          %sum = {combine} %a, %b : {dtype}
+          "tt.scan.return"(%sum) : ({dtype}) -> ()
+        }}) {{axis = {axis} : i32, reverse = {str(reverse).lower()}}} : ({ty}) -> {ty}''')
     return f'module {{ tt.func public @main(%input: {ty}) -> {ty} {{' + '\n'.join(
         body) + f'\ntt.return %s{copies-1} : {ty}\n}} }}'
 
@@ -63,10 +65,48 @@ def test_simd_segments(tmp_path, n, expected):
     assert scan_costs(evaluate(tmp_path, (n, )), 'simd') == pytest.approx(expected)
 
 
+@pytest.mark.parametrize('shape,axis,reverse,expected', [
+    ((64, ), 0, False, 26.4 + 227.3),
+    ((96, ), 0, False, 523.52711 + 4.74210 * 96 * math.log2(96) / 64),
+    ((128, ), 0, False, 523.52711 + 4.74210 * 128 * 7 / 64),
+    ((512, ), 0, False, 523.52711 + 4.74210 * 512 * 9 / 64),
+    ((1024, ), 0, False, 523.52711 + 4.74210 * 1024 * 10 / 64),
+    ((2048, ), 0, False, 252.4 + 5.5717 * 2048 * 11 / 64),
+    ((128, ), 0, True, 252.4 + 4.6015 * 128 * 7 / 64),
+    ((1, 128), 1, False, 252.4 + 4.6015 * 128 * 7 / 64),
+])
+def test_simd_i64_cumsum_mid_coefficients(tmp_path, shape, axis, reverse, expected):
+    module = scan_module(shape, axis, dtype='i64', reverse=reverse)
+    assert scan_costs(evaluate(tmp_path, shape, axis, module_text=module), 'simd') == pytest.approx(expected)
+
+
 @pytest.mark.parametrize('n,expected', [(32, 96.8), (64, 144.8 + 25.5), (128, 144.8 + 25.5 * 2),
                                         (256, 181.427 + 0.1425 * 256)])
 def test_simt_segments(tmp_path, n, expected):
     assert scan_costs(evaluate(tmp_path, (n, )), 'simt') == pytest.approx(expected, abs=0.02)
+
+
+@pytest.mark.parametrize('shape,axis,dtype,warps,extra_cycles', [
+    ((64, ), 0, 'i32', 4, 88.645),
+    ((128, ), 0, 'i32', 4, 88.645),
+    ((32, ), 0, 'i32', 4, 0),
+    ((256, ), 0, 'i32', 4, 0),
+    ((128, ), 0, 'f32', 4, 0),
+    ((128, ), 0, 'i64', 4, 0),
+    ((64, ), 0, 'i32', 2, 0),  # W2 borrows the W4 bucket but uses its default intercept.
+    ((128, ), 0, 'i32', 8, 0),
+    ((1, 128), 1, 'i32', 4, 0),
+])
+def test_reverse_cumsum_cross_warp_cost(tmp_path, shape, axis, dtype, warps, extra_cycles):
+
+    def estimate(reverse):
+        module = scan_module(shape, axis, dtype=dtype, reverse=reverse)
+        return evaluate(tmp_path, shape, axis, warps=warps, module_text=module)
+
+    forward, reverse = estimate(False), estimate(True)
+    assert scan_costs(reverse, 'simt') - scan_costs(forward, 'simt') == pytest.approx(extra_cycles)
+    if dtype != 'i64':
+        assert scan_costs(reverse, 'simd') == pytest.approx(scan_costs(forward, 'simd'))
 
 
 def test_multiple_scans_keep_local_segment(tmp_path):
@@ -117,7 +157,8 @@ def test_simd_multidimensional_hinge(tmp_path):
 def local_profile(tmp_path):
     profile = json.loads(PROFILE.read_text())
     # Keep unrelated assets valid when relocating the selection profile.
-    for key in ('microbenchmark_profile', 'indirect_memory_profile', 'contiguous_memory_profile', 'reduction_profile'):
+    for key in ('microbenchmark_profile', 'indirect_memory_profile', 'contiguous_memory_profile', 'reduction_profile',
+                'bitwise_scan_profile'):
         if key in profile:
             profile[key] = str((PROFILE.parent / profile[key]).resolve())
     calibration = json.loads((PROFILE.parent / profile['prefixscan_profile']).read_text())
@@ -156,7 +197,8 @@ def test_missing_external_asset_is_rejected(tmp_path):
         evaluate(tmp_path, (32, ), profile=profile)
 
 
-def test_loop_scan_uses_same_calibration(tmp_path):
+@pytest.mark.parametrize('combine', ['arith.addf', 'arith.maxnumf'])
+def test_loop_scan_uses_same_calibration(tmp_path, combine):
     module = """module {
       tt.func public @main(%input: tensor<128xf32>) -> tensor<128xf32> {
         %c0 = arith.constant 0 : index
@@ -173,9 +215,38 @@ def test_loop_scan_uses_same_calibration(tmp_path):
         tt.return %out : tensor<128xf32>
       }
     }"""
-    report = evaluate(tmp_path, (128, ), module_text=module)
-    assert scan_costs(report, 'simd') == pytest.approx(316.821)
-    assert scan_costs(report, 'simt') == pytest.approx(195.8)
+    profile, asset, calibration = local_profile(tmp_path)
+    expected = {'simd': 316.821, 'simt': 195.8}
+    if combine == 'arith.maxnumf':
+        # Make the fitted dependency dominate issue and execution for every F.
+        expected = {'simd': 10000.0, 'simt': 12000.0}
+        for mode, branch in [('simd', 'short'), ('simt', 'cross_warp')]:
+            calibration[mode]['formulas'] = [{
+                'id':
+                'test_max_' + mode,
+                'domains': [
+                    dict(operation='cummax', data_type='f32', rank=1, axis=0, branch=branch,
+                         warps=4 if mode == 'simt' else 0)
+                ],
+                'terms': {'one': expected[mode]},
+            }]
+        asset.write_text(json.dumps(calibration))
+    report = evaluate(tmp_path, (128, ), profile=profile, module_text=module.replace('arith.addf', combine),
+                      factors=(1, 2, 4))
+    stage, = [
+        s for s in report['stage_model']['logical_stages'] if s['workload']['prefix_scan_instances_per_iteration']
+    ]
+    assert stage['model'] == 'loop_carried_recurrence'
+    impls = stage['implementations']
+    assert {i['implementation']['superblock_factor'] for i in impls} == {1, 2, 4}
+    for impl in impls:
+        mode = impl['implementation']['mode']
+        r = impl['resource_system_cycles']
+        assert r['prefix_scan_critical_path_per_iteration'] == pytest.approx(expected[mode])
+        assert r['scan_completion_per_iteration'] == 0
+        if combine == 'arith.maxnumf':
+            assert r['scan_formula_instances_per_iteration'] == {'test_max_' + mode: 1}
+            assert impl['total_system_cycles'] == pytest.approx(2 * expected[mode])
 
 
 @pytest.mark.parametrize('replacement', [('reverse = false', 'reverse = true'), ('f32', 'f16')])

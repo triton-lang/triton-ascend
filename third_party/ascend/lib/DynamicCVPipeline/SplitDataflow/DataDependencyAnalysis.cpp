@@ -466,6 +466,13 @@ bool DataDependencyAnalysisPass::collectDepInfo(
   if (isAllTranspoesd) {
     depInfo.isAllTranspoesd = true;
   }
+  // Consumer chain totensor -> addf -> (mulf -> extract_slice ->
+  // store-like)* confined to the consumer block switches the loop for-write
+  // sync pair to MTE3 -> FIX and must stay out of the flag-reuse scope.
+  if (dependencyType == DependencyType::CubeToVector &&
+      isMte3ToFixForwardChain(depInfo.value, depInfo.consumerBlockId)) {
+    depInfo.isVFReuseAndStore = true;
+  }
   dependencies.push_back(depInfo);
   return true;
 }
@@ -1054,11 +1061,16 @@ void DataDependencyAnalysisPass::analyzeMemoryEffect(DataDependencyInfo &info) {
   auto &aliasAnalysis = getAnalysis<mlir::AliasAnalysis>();
   MemoryDependenceGraph memDepGraph(module, aliasAnalysis);
 
+  auto isIgnoredOp = [](mlir::Operation *op) {
+    return isa<annotation::MarkOp, gpu::BarrierOp, LLVM::AssumeOp,
+               func::CallOp>(op);
+  };
+
   auto walkResult = module.walk([&](mlir::Operation *op) -> WalkResult {
     if (op->getNumRegions() > 0) {
       return WalkResult::advance();
     }
-    if (isa<annotation::MarkOp, gpu::BarrierOp, LLVM::AssumeOp>(op)) {
+    if (isIgnoredOp(op)) {
       return WalkResult::advance();
     }
     auto currBlockIdOpt = CVPipeline::getOpBlockId(op);
@@ -1069,7 +1081,7 @@ void DataDependencyAnalysisPass::analyzeMemoryEffect(DataDependencyInfo &info) {
     int currBlockId = *currBlockIdOpt;
 
     for (mlir::Operation *predOp : memDepGraph.getExecBefore(op)) {
-      if (isa<annotation::MarkOp, gpu::BarrierOp, LLVM::AssumeOp>(predOp)) {
+      if (isIgnoredOp(predOp)) {
         continue;
       }
       if (predOp->getNumRegions() > 0) {
@@ -1078,8 +1090,7 @@ void DataDependencyAnalysisPass::analyzeMemoryEffect(DataDependencyInfo &info) {
           return WalkResult::advance();
         }
         for (mlir::Operation *realPredOp : realdeps) {
-          if (isa<annotation::MarkOp, gpu::BarrierOp, LLVM::AssumeOp>(
-                  realPredOp)) {
+          if (isIgnoredOp(realPredOp)) {
             continue;
           }
           auto realPredBlockIdOpt = CVPipeline::getOpBlockId(realPredOp);
@@ -1343,7 +1354,7 @@ void DataDependencyAnalysisPass::runOnOperation() {
   sortDependencies(info.getIntraC2CDependencies(), module);
 
   analyzeRedundantEdges(info, module);
-  analyzeSyncReuse(info, module);
+  analyzeSyncReuse(info);
 
   info.setValid(true);
 

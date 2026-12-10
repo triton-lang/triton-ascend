@@ -6,7 +6,7 @@
 # that does not depend on the source tree (dnf, pip) must come BEFORE the
 # COPY of the workspace, so those layers hit the cache across runs.
 
-ARG MANYLINUX_IMAGE=swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/manylinux:9.2.0-beta.2-a3-manylinux_2_34-py3.12
+ARG MANYLINUX_IMAGE=swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/manylinux:9.2.1-a3-manylinux_2_34-py3.12
 FROM ${MANYLINUX_IMAGE} AS builder
 
 # ---------------------------------------------------------------------------
@@ -102,6 +102,7 @@ RUN --mount=type=cache,target=/root/.cache/ccache \
     && export CCACHE_MAXSIZE=20G \
     && echo "cgroup: $(cg_cpus) CPUs, mem $(( $(cg_mem_bytes) / (1024*1024*1024) )) GiB -> MAX_JOBS=$MAX_JOBS, ccache at ${CCACHE_DIR} (max ${CCACHE_MAXSIZE})" \
     && if [ -z "${ASCEND_HOME_PATH:-}" ]; then source /usr/local/Ascend/cann/set_env.sh; fi \
+    && export ASCEND_TOOLKIT_HOME="${ASCEND_HOME_PATH}" \
     && export PATH="/opt/python/${PYTHON_VERSION}-${PYTHON_VERSION}/bin:${PATH}" \
     && if [ -f setup_ascend.py ]; then \
          SETUP_DIR="./"; SETUP_PY="setup_ascend.py"; \

@@ -86,6 +86,9 @@ struct CrossCoreBlockEdge {
   scf::IfOp producer;
   scf::IfOp consumer;
   int bufferNum = 1; // buffer depth of this edge
+  // The number of rounds the producer may run ahead of its consumer, it
+  // defaults to the buffer depth of the edge.
+  int producerCredit = 1;
 };
 
 // Per scf.while block-arg map: whileOp -> block_id -> (new_arg_idx ->

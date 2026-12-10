@@ -6,7 +6,7 @@
 
 ### 第1章GPU与NPU微架构差异：Triton算子开发迁移视角
 
-- 1.1 执行模型与Grid映射
+- 1.1执行模型与Grid映射
   - GPU：SIMT执行模型，32线程/Warp锁步执行
     - Grid与物理SM **解耦**：可启动远超SM数量的Block，硬件自动排队调度
     - `num_warps`控制每个Block的并行度，`num_stages`控制软件流水线深度
@@ -20,7 +20,7 @@
     - 迁移SIMD kernel时可省略`num_warps`；需要比较自动多缓冲开关时，可调优`multibuffer`
     - 可按逻辑任务量设置Grid，也可针对实际shape比较持久化分块的性能
     - 纯Vector算子用`num_vectorcore`，CV融合算子用`num_aicore`，均查询当前设备
-- 1.2 片上存储管理：Shared Memory手动管理 → UB编译器管理
+- 1.2片上存储管理：Shared Memory手动管理 → UB编译器管理
   - GPU：Shared Memory（48-164 KB/SM）由程序员手动控制
     - 通过`num_stages`隐式控制Shared Memory多缓冲深度
     - Tensor Core输出直接写入寄存器，后续运算立即可用
@@ -41,7 +41,7 @@
 
 ### 第2章 性能分析方法论（调优的前提）
 
-- 2.1 性能数据采集（数据从哪来）
+- 2.1性能数据采集（数据从哪来）
   - torch\_npu.profiler（Python API）
     - `_ExperimentalConfig`配置（AiCMetrics.PipeUtilization）
     - 采集schedule设计（wait / warmup / active / repeat）
@@ -53,17 +53,17 @@
     - `torch_npu.profiler`计时路径的实现与"设置预热和运行次数"（warmup/repeat，do\_bench\_npu内部机制）：[do\_bench\_npu\_guide.md](../debug_guide/do_bench_npu_guide.md)
     - `TRITON_BENCH_METHOD="npu"`下用`torch_npu.profiler.profile`采集每个config的片上时间：[06\_autotune\_example.md](../examples/06_autotune_example.md)
   - **覆盖缺口**：`_ExperimentalConfig`配置、schedule的wait/active/repeat在当前仓库文档中尚无直接说明，建议结合CANN《性能调优工具用户指南》与PyTorch profiler官方文档补充
-- 2.2 关键性能指标解读（数据怎么看）
+- 2.2关键性能指标解读（数据怎么看）
   - 指标来源：采集阶段的op\_summary / PipeUtilization.csv（见2.1）
   - `aiv_vec_ratio`（Vector利用率，理想 > 80%）
   - `aiv_mte2_ratio`（搬入占比，理想 < 50%）
   - `aiv_scalar_ratio`（标量利用率；占比偏高时检查原本可并行的运算是否被逐元素串行执行）
   - `aic_cube_ratio`（Cube利用率，理想 > 80%）
-- 2.3 结果可视化与流水图解读（怎么直观呈现）
+- 2.3结果可视化与流水图解读（怎么直观呈现）
   - TensorBoard可视化与结果解读（当前仓库无直接覆盖，参考PyTorch profiler官方文档）
   - Chrome Tracing / MindStudio Insight流水图分析
   - 指令时间线诊断规则（断流检测、空白段识别）
-- 2.4 瓶颈分类与优化方向决策树（看完怎么办）
+- 2.4瓶颈分类与优化方向决策树（看完怎么办）
   - 计算密集型 → 增大分块 / CV融合
   - 访存密集型 → 存算并行 / Load重排序 / 对齐优化
   - 标量退化 → 数据类型优化（避免int64）
@@ -149,7 +149,7 @@
 
   - **案例**：FA v8 fwd/bwd — 3D Grid `(blocks_m, q_head, batch)` → 1D Grid `(AICORE_NUM,)` + interleaved循环
   - **案例**：RoPE — 3D Grid `(seq_blocks, bs, head)` → 1D Grid `(bs,)` + 核内遍历seq\_len和head
-- 3.2 自适应分核：按任务量缩减核数
+- 3.2自适应分核：按任务量缩减核数
   - **问题**：当任务总量小于总核数时（如batch\_size=4而num\_vectorcore=80），部分核心分不到任务，产生空转——`range(pid, total_tasks, num_cores)`中`pid >= total_tasks`的核心循环体为空，属于无效启动、造成资源空转；
   - **方案**：根据实际任务量动态缩减Grid核心数，确保每个核心至少分到一个完整任务块，避免无效核心参与调度
 
@@ -277,7 +277,7 @@
 >
 > **（3）计算效率与分块大小的关系。** 大BLOCK提升Cube利用率和数据复用（矩阵乘的BLOCK\_M×BLOCK\_N越大，每个元素被复用的次数越多），但受UB容量限制；小BLOCK增加Grid分核数（更多并行度），但Cube利用率低。NPU上Cube单元的最优分块通常是128（`BLOCK_M=BLOCK_N=BLOCK_K=128`是Fused MatMul的收敛值），因为Cube的`mmad`指令以128×128矩阵为基本计算单元。对于纯Vector算子（无`tl.dot`），BLOCK\_SIZE可以更大（如Softcap的BLOCK\_SIZE=2048），因为Vector的UB压力小于CV融合算子。
 
-- 4.1 核内多块循环：提升MTE2/MTE3/计算流水并行度
+- 4.1核内多块循环：提升MTE2/MTE3/计算流水并行度
   - **问题**：标准Grid模式下每个program只处理一个数据块，Grid规模大（如`cdiv(numel, BLOCK_SIZE)=1000`）但核内无流水线深度——每个program只做一次load→compute→store，无法利用存算并行
   - **方案**：新增`BLOCK_NUM`参数，单program内循环处理多个数据块，Grid相应缩小`BLOCK_NUM`倍。核内多块循环减少Grid规模（降低核切换开销），同时实现存算并行（上一块compute与下一块load重叠）
 
@@ -499,7 +499,7 @@
   - **案例**：FA bwd\_q blkM 32→64→128，bwd\_kv blkN 32→64→128，bwd\_preprocess 32→128/256
   - **案例**：Fused MatMul fwd从搜索空间收敛到BM=BN=BK=128（Cube单元最优分块）
   - **案例**：RoPE TOKEN\_BLOCK\_SIZE=3（非2的幂精确匹配）
-- 5.2 多维组合搜索：从单config到全空间
+- 5.2多维组合搜索：从单config到全空间
   - **问题**：单维度搜索无法捕捉BLOCK\_M × BLOCK\_N × BLOCK\_K的交互效应——如BLOCK\_M=128在BLOCK\_N=32时最优，但在BLOCK\_N=128时可能BLOCK\_M=64更优（UB约束）
   - **方案**：从单config扩展到多维组合搜索，使用列表推导生成笛卡尔积
 
@@ -555,7 +555,7 @@
 
   - **案例**：FA v5 — 按QK\_DIM/V\_DIM/MASK\_FN/SPARSE\_OPT缓存
   - **案例**：RMSNorm — 将dtype加入key（fp16 vs bf16 UB占用不同）
-- 5.4 搜索空间剪枝：提前过滤无效config
+- 5.4搜索空间剪枝：提前过滤无效config
   - **问题**：大搜索空间中包含两类无效Config：(1)会溢出UB的Config（BLOCK\_M×BLOCK\_N过大），首次运行时编译失败浪费时间；(2)特定架构上永远不会胜出的Config（如Atlas A2系列产品上大BLOCK因UB只有192KB而总是不如小BLOCK）。这些无效Config浪费首次运行编译时间
   - **方案一（UB剪枝）**：通过`prune_configs_by`的`early_config_prune`回调函数，在编译前过滤会溢出UB的Config
   - **方案二（架构剪枝）**：按架构裁剪搜索空间，只保留该架构上可能胜出的Config
@@ -590,7 +590,7 @@
 
   - **案例**：RMSNorm / Int8GEMM — UB溢出config提前过滤
   - **案例**：SWA a2 — 8 configs → 1 config（Atlas A2系列产品架构剪枝）
-- 5.5 编译参数加入搜索
+- 5.5编译参数加入搜索
   - **问题**：编译参数（如`vf_fusion_mode`、`multibuffer`）的最优值取决于具体shape，人工选择容易遗漏。特别是`multibuffer`：开启后UB减半但实现存算并行，某些shape下开启更优（计算密集），某些shape下关闭更优（UB受限需要大BLOCK）
   - **方案**：将编译参数作为Autotune搜索维度，让调优器自动选择
 
@@ -659,7 +659,7 @@
   ```
 
   - **案例**：RoPE / 推理场景 — seq\_len固定使`key`不变，后续推理直接命中缓存
-- 5.7 动态序列长度：避免每个新长度都触发Autotune
+- 5.7动态序列长度：避免每个新长度都触发Autotune
   - **问题**：在自回归解码、变长输入等整网场景中，切分轴`seq_len`可能连续取`1001、1002、1003……`。如果使用`key=["seq_len"]`，每个未见过的长度都会产生新的调优缓存项。相同的完整key可以复用已有结果，但开启5.6节的磁盘缓存只能解决相同key的跨进程复用，不能自动让新长度沿用附近长度的配置；
   - **选择原则**：将大量精确长度归并为有限的性能区间，并让kernel在运行时处理真实长度。
     **方案一：长度分桶：用桶值做调优key，用真实长度执行。**
@@ -753,7 +753,7 @@
 >
 > **（3）CV流水线优化的核心思想。** 通过**指令重排序**，将没有数据依赖的Cube操作（`tl.dot`）提前到Vector操作之前，使Cube和Vector并行执行：当Cube执行矩阵计算时，Vector同时执行向量计算。优化后的执行时序：Cube先启动`tl.dot`，Vector随后并行执行独立计算，最后Vector处理依赖Cube结果的操作。
 
-- 6.1 指令重排序 + VF融合控制：让Cube提前启动
+- 6.1指令重排序 + VF融合控制：让Cube提前启动
   - **问题一**：无数据依赖的`tl.dot`排在Vector计算之后（原始代码顺序），Cube等待Vector完成后才启动，整个Vector执行期间Cube空闲
   - **方案一**：将无数据依赖的`tl.dot`提前到Vector计算之前，使Cube与Vector并行。注意：依赖Cube结果的操作（如`acc += pv`）必须延后
   - **问题二**：前驱Vector计算与`tl.dot`的VF（Vector Function）融合链过长，导致UB溢出或阻止dot调度到Cube（编译器将`ds`的计算融合到dot的VF链中，使整个链在Vector执行，Cube无法独立调度）
@@ -879,7 +879,7 @@
 >
 > **（3）核内for循环——存算并行的标准模式。** 持久化kernel（Grid = 物理核数）的核内`for`循环天然形成软件流水线——上一轮compute与下一轮load自动重叠。这是因为循环内`tl.load`（MTE2）和`tl.dot`/计算（Cube/Vector）分属不同PIPE，编译器自动调度它们并行执行。循环不变量外提（hoisting）和指针基址+offset重算（避免`+=`）直接影响DMA并行效率——循环内重复加载不变量或使用`+=`引入RAW依赖都会阻止MTE2并行发射。
 
-- 7.1 核内循环 + 循环不变量外提：存算并行的基础模式
+- 7.1核内循环 + 循环不变量外提：存算并行的基础模式
   - **问题**：标准Grid模式下每program一个块，无核内流水线深度（只做一次load→compute→store，无法重叠）；循环内重复加载不变量（如weight、col\_offsets）是纯浪费——每轮重新发起MTE2搬运相同数据
   - **方案一**：用核内for循环替代大Grid，使上一轮compute与下一轮load重叠（持久化kernel模式）
   - **方案二**：将循环内不变的计算/加载提到循环外（hoisting），只加载一次，循环内直接复用
@@ -932,7 +932,7 @@
   ```
 
   - **案例**：RMSNorm — 持久化kernel + weight/col\_offsets循环外加载
-- 7.2 循环手动展开：双路并行增加流水线深度
+- 7.2循环手动展开：双路并行增加流水线深度
   - **问题**：单路循环的流水线深度有限——每轮只有一个load和一个compute，load/compute重叠不充分（MTE2搬入一块后Vector计算一块，MTE2空闲等待Vector完成）
   - **方案**：每轮处理2个（或更多）数据块，双路load/compute/store——路0的compute与路1的load重叠，MTE2和Vector都满载
 
@@ -992,7 +992,7 @@
   ```
 
   - **案例**：RoPE / Softcap / FA / RMSNorm — 显式开启multibuffer
-- 7.4 指针依赖消除：避免循环内`+=`引入RAW依赖
+- 7.4指针依赖消除：避免循环内`+=`引入RAW依赖
   - **问题**：循环内`ptrs += BLOCK_SIZE`引入Read-After-Write（RAW）依赖——当前迭代的指针值依赖前一次迭代的写入结果，导致编译器无法重排指令，MTE2 load指令必须等上一轮`+=`完成后才能发射，阻塞流水线
   - **方案**：改为每轮独立计算offset（`base + k * BLOCK_SIZE`），消除迭代间RAW依赖——每轮的指针地址只依赖循环变量`k`和循环外常量`base`，编译器可自由重排load指令
 
@@ -1027,7 +1027,7 @@
 
   - **案例**：Fused MatMul fwd — `a_ptrs_base + k * BLOCK_SIZE_K`替代循环内`+=`
   - **案例**：RMSNorm — 行方向offset每轮独立计算
-- 7.5 高级流水线：parallel循环 + Preload/Cool-down
+- 7.5高级流水线：parallel循环 + Preload/Cool-down
   - **问题一**：无携带依赖的循环（循环内各轮独立）未被编译器识别为可并行，多个GM load串行发射——编译器保守地按顺序发射各轮load，即使它们之间无数据依赖
   - **方案一**：用CANN extension的`parallel`标记无携带依赖的循环，提示编译器并行发射各轮load
   - **问题二**：逐块串行发射Cube任务，流水线深度不足——每轮只发射一个`tl.dot`，Cube单元在fixpipe期间空闲
@@ -1073,7 +1073,7 @@
 >
 > **（3）NPU特有的融合手段。** 除了通用融合手段，NPU还有两种独特融合方式：**3D Block Pointer融合**——用3D block\_ptr `(BLOCK, Q_HEAD_NUM, V_DIM)`一次加载所有head的数据，利用硬件DMA描述符的多维搬运能力，消除逐head串行加载；**布局一致性融合**——统一数据布局（如全程D-T布局），消除kernel内的`tl.trans`转置操作（每次转置需要一次UB内数据搬运 + 格式转换，开销显著）。
 
-- 8.1 多Kernel融合：消除启动开销与中间GM访问
+- 8.1多Kernel融合：消除启动开销与中间GM访问
   - **问题**：多个独立kernel串行执行，每个kernel的输出写回GM，下一个kernel再读回；更严重的是，前端计算（如反向传播中的Q\@K^T和softmax概率矩阵P）在多个kernel中重复执行——bwd\_q kernel计算P，bwd\_kv kernel又计算一遍P
   - **方案**：将多个独立kernel融合为单kernel，前端计算只执行一遍，中间数据全程在寄存器/UB
   - **三种典型场景**：
@@ -1129,7 +1129,7 @@
 
   - **案例**：Gate RMSNorm — 两趟融合为单趟，gated值全程保留在寄存器
   - **案例**：RMSNorm单pass — 配合`BLOCK_DIN=Din`（移除next\_power\_of\_2）使归约循环只执行一次
-- 8.3 维度融合：多Head加载与Grid并行
+- 8.3维度融合：多Head加载与Grid并行
   - 对连续布局`(tokens, heads, dim)`，3D block pointer的步长是`(heads * dim, dim, 1)`，起点`offsets`和块大小`block_shape`均按相同的维度顺序填写；
   - 下面用RoPE的分半旋转`(left, right) → (−right, left)`比较两种划分。`TILE_HEADS=heads`时一个program处理同一token块的所有head。`TILE_HEADS=1`时把head展平到一维Grid，使不同head可由不同program处理；
   - 示例使用偶数`dim`、整除`heads`的`TILE_HEADS`，并在token轴显式检查最后一个不满块的边界。两种划分均可在Atlas A2系列产品上运行。
@@ -1174,9 +1174,9 @@
 
   - **案例**：FA v8 bwd\_preprocess — 3D block\_ptr融合所有head的归约
   - **案例**：KV Cache — 头维度展平到Grid
-- 8.4 计算单元升级融合：Vector → Cube
-  - **问题**：GQA decode场景下（GROUP\_SIZE个Q head共享一组KV），逐Q head的Vector逐元素乘 + 归约效率低——每个Q head独立做`qk = tl.sum(q[None, :] * k, axis=...)`，Vector单元逐元素乘 + 归约，Cube单元空闲
-  - **方案**：将逐Q head的Vector乘法改为按KV head分组的Cube矩阵乘，GROUP\_SIZE个Q head融合为一个矩阵乘的M维度——Cube单元的`mmad`指令一次完成GROUP\_SIZE个Q head与KV的点积
+- 8.4计算单元升级融合：Vector → Cube
+  - **问题**：GQA decode场景下（GROUP\_SIZE 个Q head共享一组KV），逐Q head的Vector逐元素乘 + 归约效率低——每个Q head独立做 `qk = tl.sum(q[None, :] * k, axis=...)`，Vector单元逐元素乘 + 归约，Cube单元空闲
+  - **方案**：将逐Q head的Vector乘法改为按KV head分组的Cube矩阵乘，GROUP\_SIZE 个Q head融合为一个矩阵乘的M维度——Cube单元的 `mmad` 指令一次完成 GROUP\_SIZE 个Q head与KV的点积
 
   ```python
   # ── Before: Vector elementwise multiply + reduction (GQA decode) ──
@@ -1285,7 +1285,7 @@
       block_s = tl.where(mask, qk, -1e6)  # set out-of-bounds positions directly to -inf
   ```
 
-- 9.2 预计算Mask + 全局缓存：从运行时计算到直接加载
+- 9.2预计算Mask + 全局缓存：从运行时计算到直接加载
   - **问题**：多个mask load + 布尔运算在kernel内逐元素计算，开销大。以SWA为例：causal mask + local window mask + attention arg mask + query mask，4次mask load + 3次布尔运算（`&`和`|`组合），每次都占用Vector周期。更严重的是，这些mask在每次forward时都重新计算，即使mask参数（window\_size等）没有变化
   - **方案一**：预计算单mask替代多mask组合——主机端将所有mask组合为一个预计算mask\_tensor，kernel内只需1次MTE2 load
   - **方案二**：mask参数不变时缓存预计算mask张量——按mask参数（如window\_size）作为缓存键，参数不变时直接返回缓存的mask\_tensor，避免重复预计算
@@ -1331,7 +1331,7 @@
   ```
 
   - **案例**：SWA prefill — `gen_mask_causal_with_window` JIT + `_GLOBAL_WINDOW_SIZE`缓存
-- 9.3 冗余Mask消除：利用对齐信息删除死代码
+- 9.3冗余Mask消除：利用对齐信息删除死代码
   - **问题**：当BLOCK\_SIZE = HEAD\_DIM、BLOCK整除维度、或mask已覆盖边界时，额外mask检查是死代码——条件恒为True，但运行时仍会生成mask指令并执行
   - **四种消除场景**：
     - 尾维mask：当`BLOCK_SIZE = HEAD_DIM`时，`offs_k < HEAD_DIM`恒为True（因为`offs_k = arange(0, HEAD_DIM)`），移除`& (offs_k < HEAD_DIM)`
@@ -1367,7 +1367,7 @@
 
   - **案例**：FlexAttention — 移除尾维mask、masked\_out\_rows、KV\_LEN边界保护（6处）
   - **案例**：SwiGLU fwd — offset移除取模
-- 9.4 编译期Mask消除：constexpr控制代码生成
+- 9.4编译期Mask消除：constexpr控制代码生成
   - **问题**：当列数/token数对齐时（如`n_cols % BLOCK_SIZE == 0`），mask代码是死代码（条件恒为True），但运行时条件判断仍会生成mask指令——编译器无法在运行时判断条件是否恒为True，保守地生成mask代码
   - **方案**：用编译期常量（`tl.constexpr`）控制是否生成mask代码——将"是否对齐"的判断从运行时提升到编译时，编译器在编译期直接消除整段死代码
 
@@ -1441,7 +1441,7 @@
 >
 > **（4）CANN扩展切片。** `extension.insert_slice`和`extension.extract_slice`可按各维的偏移、大小和步长拼接或提取tile。第10.2节用它们聚合K页并拆分输出。
 
-- 10.1 预计算缓存：从运行时计算到直接加载
+- 10.1预计算缓存：从运行时计算到直接加载
   - **问题**：kernel内的sin/cos等超越函数计算、每次forward的权重转置都是昂贵的重复计算。以RoPE为例：每个program在kernel内计算`freqs = pos * inv_freq; sin = tl.sin(freqs); cos = tl.cos(freqs)`，`tl.sin`/`tl.cos`是昂贵的超越函数（多条Vector指令），且每次forward都重复计算相同的sin/cos值
   - **方案一（Sin/Cos预计算）**：CPU预计算sin/cos表后传入kernel直接load，将超越函数计算转为MTE2搬入
   - **方案二（权重转置缓存）**：按`data_ptr()`键缓存转置结果，消除重复O(N·K)转置——每次forward都做`weight.t().contiguous()`是O(N·K)的数据搬运，但权重内容不变时转置结果可缓存复用
@@ -1491,7 +1491,7 @@
 
   - **案例**：RoPE — sin/cos预计算缓存
   - **案例**：GEMM — `_bt_cache`消除重复转置
-- 10.2 数据聚合与CANN切片：合并多个小页的矩阵乘
+- 10.2数据聚合与CANN切片：合并多个小页的矩阵乘
   - PagedAttention按页表寻找物理K页。把多个小页按逻辑顺序插入同一个二维tile，可以将多次小矩阵乘合为一次`tl.dot`；
   - CANN扩展`insert_slice(ful, sub, offsets, sizes, strides)`返回更新后的张量，`extract_slice(ful, offsets, sizes, strides)`返回切片。下面以`(行, 列)`指定每个切片的起点、形状和步长，切片范围须落在张量内；
   - 下面计算注意力分数`Q @ K.T`。`GROUP=1`每次处理一页，`GROUP=2`每次处理两页。示例在Atlas A2系列产品上使用FP16输入和FP32输出，要求页数能被`GROUP`整除。页表特意打乱了物理页顺序，可以用PyTorch对照检查聚合后的列顺序。
@@ -1539,7 +1539,7 @@
 
   - **案例**：FA/SWA prefill — 小page聚合提升Cube利用率
   - **案例**：RoPE / Conv1D / GroupGEMM / VisionRoPE — CANN extension slice
-- 10.3 访存并行优化：Load重排序
+- 10.3访存并行优化：Load重排序
   - **问题一**：无依赖load排在依赖load之后，串行执行——编译器不重排load顺序，如果排在前的load因等待上一轮store而阻塞，排在后的无依赖load也无法提前发射
   - **方案一**：将无依赖load提前到有依赖load之前，使无依赖load与上一轮store并行执行
 
@@ -1622,7 +1622,7 @@
 
   - **案例**：VisionRoPE — 3D block\_ptr for cos/sin/q/k
   - **案例**：RoPE — `empty_like`节省一个q张量大小的显存峰值
-- 10.5 循环不变量外提：Bias提前加载 + Cast位置提前
+- 10.5循环不变量外提：Bias提前加载 + Cast位置提前
   - **问题一**：bias在K循环内每轮重复加载——bias是循环不变量（不随K变化），但在循环内每轮`tl.load(bias_ptr + offsets)`，重复发起MTE2搬运相同数据
   - **方案一**：bias在循环外提前加载一次 + `broadcast_to`显式广播，循环内直接复用
   - **问题二**：`.to(dtype)`在`tl.trans`之后，cast结果无法被多处复用——`p.to(dtype)`在`tl.trans(p)`之后，每次需要转置后的p时都要重新cast
@@ -1665,7 +1665,7 @@
 
   - **案例**：Fused MatMul fwd — bias循环外提前加载
   - **案例**：FA v5 bwd\_kv / FA v8 bwd\_q — p的cast提前复用
-- 10.6 指令简化：Mask类型转换 + tl.full初始化
+- 10.6指令简化：Mask类型转换 + tl.full初始化
   - **问题一**：布尔mask的隐式类型推断导致不确定行为——`mask = (q_offset <= k_offset)`产生bool类型，参与浮点运算时（如`block_s = tl.where(mask, block_s, -inf)`）可能触发隐式转换的不确定行为
   - **方案一**：对布尔mask进行显式类型转换`.to(tl.int32)`，确保类型安全
   - **问题二**：`tl.zeros([M]) - float("inf")`需要先创建零张量再减（2条指令：`tl.zeros`创建零张量 + 减法），用于初始化online softmax的最大值数组`m_i`
@@ -1716,22 +1716,22 @@
 >
 > **背景知识**：图优化pass针对IR图中的固定子图形态做自动重写，主要覆盖五类模式——**融合类**（逐元素链、dot后处理、向量函数打包）、**循环结构类**（多缓冲标记）、**布局类**（NZ↔ND转换）、**访存地址与布局类**（取模线性化、读写置换、store合并、跨步改写）、**程序映射与Grid变换类**（独立轴张量化、持久化任务挖掘、行合并）。每个pass只认自己关心的子图结构，未命中则原样保留。
 
-- 11.1 匹配机制概述：IR图 → pass扫描固定子图 → 重写
+- 11.1匹配机制概述：IR图 → pass扫描固定子图 → 重写
   - **匹配对象**：pass扫描特定子图结构，常见有三类触发条件——**结构模式**（op类型与连接关系，如`mulf + addf`、循环内`load/store`对）、**布局/属性约束**（如`ascend.dot`的`fractal_a/b/c`、block尺寸16×16）、**循环结构约束**（候选必须位于`scf.for`/`scf.while`内且支持每迭代轮转槽位）
   - **重写结果**：命中后替换为更优等价形式（融合、布局转换、多缓冲标记等），未命中则原样保留
   - **与手写代码的关系**：绝大多数自动生效；少数场景需要提供hint或开关配合（见11.8）
-- 11.2 自动融合类pattern：逐元素链合并、dot后处理与fixpipe随路、VF打包
+- 11.2自动融合类pattern：逐元素链合并、dot后处理与fixpipe随路、VF打包
   - **逐元素链合并**：`x * sigmoid(x)`等连续逐元素链被合并为单指令（silu），`mul + add`折叠为fma，连续cast折叠
   - **dot后处理随路**：`a*b + c`或带bias/精度转换的结果不再单独做一次Vector运算——编译器把bias累加、fp32→fp16、转置融进 **fixpipe** 从L0C搬出时的随路操作（按下游消费方式选择NZ2ND / NZ2DN / NZ2NZ模式），这是Cube结果喂给Vector前最常见的自动融合
   - **VF打包**：连续向量运算链被outline成独立向量函数（`--vf-fusion-mode`，默认max-parallel），减少指令间同步；代价是链过长时UB溢出或吞掉dot的独立调度（回指[第6章](#chapter-6)）
-- 11.3 循环结构pattern：多缓冲标记
+- 11.3循环结构pattern：多缓冲标记
   - **多缓冲标记**：循环内`load/store`对命中多缓冲模式，在分配点打`annotation.mark {hivm.multi_buffer = N}`标记，后续经内存规划分配N份地址、按迭代计数取模选择槽位（回指[第7章](#chapter-7)）。本地Buffer的N固定为2，GM Workspace的N由`--set-workspace-multibuffer`指定
   - **硬约束**：候选Buffer从分配点到最外层祖先循环必须都是`scf.for`/`scf.while`，位于`scf.parallel`/`scf.forall`内的Buffer不会被标记
-- 11.4 布局pattern：NZ↔ND转换与消除
+- 11.4布局pattern：NZ↔ND转换与消除
   - **分形布局推断**：`ascend.dot`的`fractal_a/b/c`属性触发布局推断（如DOTA\_ND\_TO\_zN），编译器在GM的ND与Cube的NZ（`[N1, M1, 16, 16]`分形块）之间自动插入`convert_layout`
   - **fixpipe收尾转换**：Cube结果在L0C为NZ，需fixpipe搬运到UB并转回ND，Vector才能逐元素处理（回指[第10章](#chapter-10)）
   - **转换消除**：连续的`convert_layout`被合并/消除；布局一致的数据流可省掉整段转换
-- 11.5 访存地址与布局优化pattern：把离散、低效的内存访问改写为整块连续访问
+- 11.5访存地址与布局优化pattern：把离散、低效的内存访问改写为整块连续访问
   - **共同目标**：针对**地址表达式本身**（取模、跨步、维度顺序）做改写，不动数据布局（与11.4的convert\_layout类pattern互补），让后端把离散访问识别为整块连续内存、一次DMA搬完，同时消除标量地址计算。下文每个pattern均给出触发模式、改写、收益与约束
 - 11.5.1 ConvertModuloToMask：取模线性化
   - **触发模式**：kernel写`offs % n`让越界下标绕回数组开头以避免非法访问，但写回处已有`offs < n`掩码丢弃越界数据——读进来的绕回数据本就无用
@@ -1972,7 +1972,7 @@
 
   - **收益**：原本256个元素需靠标量循环逐个取，改写后交由SIMT并行访问单元处理，整个指针算术链一并消失
   - **约束**：仅在Ascend 950PR&950DT系列产品 + simd\_simt\_template下运行；以下情况有意不改写：步长1（本就连续）、步长2（走deinterleave路径）、步长为 ≥4的2的幂（走跨步DMA更快）、步长为运行时变量（可能运行时就是1或2的幂，保留SIMD路径更稳妥）、做过维度置换的布局（交由ImplicitPermute）；stride\_load只支持1\~3维静态shape，快速路径最多5维；非浮点类型要求NaN填充时放弃；addptr路径会调用指针分析，可能留下无用辅助IR，需后续CSE/canonicalize清理（T2L pipeline已安排）
-- 11.6 程序映射与Grid变换pattern（AutoBlockifyV2）：合并program、提升单program吞吐
+- 11.6程序映射与Grid变换pattern（AutoBlockifyV2）：合并program、提升单program吞吐
   - **共同目标**：把多个独立program合并成一个，用单program内的向量化/张量化计算换掉重复的标量地址计算——program数减少、Vector单次处理数据量增大、UB利用率提升，本质是"以program数换单program吞吐"。11.6.1–11.6.3均不受rule-mask控制；11.6.4默认关闭（opt-in）
 - 11.6.1 IndependentAxisTensorize：独立轴张量化（IAT）
   - **触发模式**：grid为二维（token轴、head轴）且不同head间计算完全独立时，把head轴的16个program合并成一个，让一个program一次处理16个head
@@ -2215,7 +2215,7 @@
 
   - **收益与验证**：成功合并时，沿该轴启动的program数从`grid`变为`ceil_div(grid, R)`，同一个K/V tile可供多行使用，dot的M维也随之增大。扫描可能读入块表未选中的tile，实际耗时取决于稀疏度、行间复用和硬件。上面的数值校验验证前向公式；要验证联合改写，可查看[MLIR回归用例](https://github.com/triton-lang/triton-ascend/blob/main/third_party/ascend/unittest/Conversion/General/TritonToGraph/nsa_selected_block_scan.mlir)的`RUN`行。在Ascend 950PR&950DT系列产品目标上同时启用两条规则（`rule-mask=196608`）后，正例的IR带有`hacc.program_grid_transforms`，两次dot的M维增大；只开启其中一条时保持原IR。两条规则默认关闭；
   - **约束**：单`scf.for`、单axis-0 `program_id`；K/V load直供`tt.make_tensor_ptr`（fwd）或`tt.addptr` + 显式掩码（bwd，仅加法形态）；carried state只认两种——online softmax（`o/m/l`，`-inf`中性元）与纯加法（1个累加器，0中性元，`BN = BS`）；`BS`须为2的幂、表长`S <= 4096`，表宽取`TW = next_pow2(S)`并把补齐槽位钳到`S-1`；行相关`scf.if`、循环内带掩码store、循环内多一个张量load、`grid`不可证单调的循环上界一律拒绝；varlen能匹配但联合门不提交（无法证明一个tile内的R行同属一条序列）；R由L0A/L0C/单值/网格规模与UB峰值预算选出，`R < 2`不提升，预算不过只发`warning: selected-block-scan: ... declining`并放弃改写
-- 11.7 确认图优化pass是否命中
+- 11.7确认图优化pass是否命中
   - **IR检索**：在生成的IR中搜索特征标记——`hivm.multi_buffer` + `arith.select`槽位结构（多缓冲）、`convert_layout`（布局转换）、`annotation.mark {break_vf}`（VF断点）、fixpipe（NZ2ND）——缺失说明对应模式未命中
   - **常用图优化开关**：
 
@@ -2225,7 +2225,7 @@
     | `--vf-fusion-mode`            | VF融合模式（max-parallel / ub-aware-op）；`all-op` 当前被pass直接跳过，等价于关闭VF fusion | max-parallel |
     | `--set-workspace-multibuffer` | GM Workspace多缓冲数量（Ascend 950PR&950DT系列产品默认2，Atlas A2系列产品、Atlas A3系列产品默认4）      | 随硬件          |
 
-- 11.8 干预手段
+- 11.8干预手段
   - **hint断点**：`compile_hint("break_vf")`在VF融合链上放置不可跨越的断点，拆开过长的融合域（回指[第6章](#chapter-6)）
   - **关闭开关**：`--enable-auto-multi-buffer=false`、`--limit-auto-multi-buffer-*`系列，用于性能对比或问题定位
   - **溢出回退**：多缓冲溢出时编译器先退让溢出层次再关总开关，回退成功但对应收益丢失，此时更合适的是减小Tiling分块

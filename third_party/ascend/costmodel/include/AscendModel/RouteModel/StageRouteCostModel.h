@@ -337,6 +337,7 @@ struct AtomicWorkload {
   double activeElementRatio = 1.0;
   bool resultUsed = false;
   bool addressDependsOnLoadedIndex = false;
+  bool hasDiscreteMask = false;
   bool contentionUnknown = true;
 
   std::string profileKey() const;

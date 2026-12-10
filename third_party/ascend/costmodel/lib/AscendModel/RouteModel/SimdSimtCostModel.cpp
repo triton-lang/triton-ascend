@@ -2340,6 +2340,9 @@ static void readStageResources(ProfileJSONReader &reader,
       rate.singlePhysicalProgramLogicalElementsPerCycle = reader.optionalNumber(
           object, "single_physical_program_logical_elements_per_system_cycle",
           0.0);
+      rate.singlePhysicalProgramOperationStartupCycles = reader.optionalNumber(
+          object, "single_physical_program_operation_startup_system_cycles",
+          -1.0);
       rate.perPhysicalProgramElementCycles = reader.optionalNumber(
           object, "per_physical_program_element_system_cycles", 0.0);
       rate.operationStartupCycles =

@@ -131,7 +131,7 @@ Scope节点的原始`metrics`可以为空，因为设备指标记录在子kernel
 
 Tree模式会聚合同一路径下的同名节点，其子节点排布不承诺等同于实际启动顺序。需要检查逐次调用顺序时应使用`data="trace"`。
 
-### 4.3 hook=None 与 hook="triton"
+### 4.3 hook=None与hook="triton"
 
 对于普通Triton kernel，以下两种方式都能采集基础MSPTI数据：
 
@@ -212,7 +212,7 @@ proton.finalize(session)
 }
 ```
 
-其中 `flops32` 和 `bytes` 是用户描述的工作量，`time (ns)` 是MSPTI测到的设备执行时间。多次同路径调用后，这些指标与 `count/time` 一样聚合求和。
+其中`flops32`和`bytes`是用户描述的工作量，`time (ns)`是MSPTI测到的设备执行时间。多次同路径调用后，这些指标与`count/time`一样聚合求和。
 
 ### 4.5 State：区分同一Scope的运行阶段
 

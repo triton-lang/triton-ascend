@@ -106,7 +106,7 @@ test_vector_add(16, torch.float16)
 
 * `torch.testing.assert_close`：如果张量在指定的容差范围内近似相等，则通过（不抛出异常）；否则不通过（抛出AssertionError）。
 
-* `torch.equal`：当两个张量形状相同且对应元素的值相等时返回 `True`。此函数不区分dtype，需要验证dtype时应另行检查。
+* `torch.equal`：当两个张量形状相同且对应元素的值相等时返回`True`。此函数不区分dtype，需要验证dtype时应另行检查。
 
 `torch.testing.assert_close`的内部逻辑：
 

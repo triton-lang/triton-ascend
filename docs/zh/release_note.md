@@ -15,7 +15,7 @@ Triton Ascend版本提供了一个稳定的代码基础快照，封装成可以�
 | 3.2.1       | 2026年4月15日  | 2026年5月6日   | 正式版本 |
 | 3.2.0       | 2025年12月8日 | 2026年1月22日 | 正式版本 |
 
-注：3.2.0版本在[GitCode（AtomGit）](https://gitcode.com/Ascend/triton-ascend/releases) 上归档，3.2.1版本及以上均已迁移至[GitHub](https://github.com/triton-lang/triton-ascend/releases)。
+注：3.2.0版本在[GitCode（AtomGit）](https://gitcode.com/Ascend/triton-ascend/releases)上归档，3.2.1版本及以上均已迁移至[GitHub](https://github.com/triton-lang/triton-ascend/releases)。
 
 ## 版本发布策略
 

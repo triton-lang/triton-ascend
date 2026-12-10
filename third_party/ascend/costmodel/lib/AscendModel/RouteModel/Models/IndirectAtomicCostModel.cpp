@@ -194,8 +194,6 @@ bool isSimtIndirectAtomicEligible(const AtomicWorkload &atomic,
     if (dtype != "i32" && dtype != "i64" && dtype != "f16" && dtype != "bf16" &&
         dtype != "f32")
       return false;
-    if (atomic.resultUsed && (dtype == "f16" || dtype == "bf16"))
-      return false;
     break;
   }
 

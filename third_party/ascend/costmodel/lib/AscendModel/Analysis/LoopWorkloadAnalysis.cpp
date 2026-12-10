@@ -86,15 +86,77 @@ static std::optional<int64_t> signedUpperBound(Value value,
   if (auto constant = integerConstant(value))
     return constant;
   Operation *definition = value.getDefiningOp();
-  if (!definition || depth >= 8 ||
-      definition->getName().getStringRef() != "arith.minsi" ||
-      definition->getNumOperands() != 2)
+  if (!definition || depth >= 8)
     return std::nullopt;
-  auto left = signedUpperBound(definition->getOperand(0), depth + 1);
-  auto right = signedUpperBound(definition->getOperand(1), depth + 1);
-  if (left && right)
-    return std::min(*left, *right);
-  return left ? left : right;
+  const llvm::StringRef name = definition->getName().getStringRef();
+  const unsigned operands = definition->getNumOperands();
+  auto upperOf = [&](unsigned index) {
+    return signedUpperBound(definition->getOperand(index), depth + 1);
+  };
+
+  if (name == "arith.minsi" && operands == 2) {
+    auto left = upperOf(0);
+    auto right = upperOf(1);
+    if (left && right)
+      return std::min(*left, *right);
+    return left ? left : right;
+  }
+  // max(x, y) <= max(Ux, Uy); both operands must be bounded.
+  if (name == "arith.maxsi" && operands == 2) {
+    auto left = upperOf(0);
+    auto right = upperOf(1);
+    if (left && right)
+      return std::max(*left, *right);
+    return std::nullopt;
+  }
+  // x + y <= Ux + Uy.
+  if (name == "arith.addi" && operands == 2) {
+    auto left = upperOf(0);
+    auto right = upperOf(1);
+    if (left && right)
+      return *left + *right;
+    return std::nullopt;
+  }
+  // x - c <= Ux - c when the subtrahend is an exact constant.
+  if (name == "arith.subi" && operands == 2) {
+    auto left = upperOf(0);
+    auto sub = integerConstant(definition->getOperand(1));
+    if (left && sub)
+      return *left - *sub;
+    return std::nullopt;
+  }
+  // x * y <= Ux * Uy for non-negative bounds.
+  if (name == "arith.muli" && operands == 2) {
+    auto left = upperOf(0);
+    auto right = upperOf(1);
+    if (left && right && *left >= 0 && *right >= 0)
+      return *left * *right;
+    return std::nullopt;
+  }
+  // x / c <= Ux / c for a positive constant divisor (truncation toward zero
+  // is monotone non-decreasing).
+  if (name == "arith.divsi" && operands == 2) {
+    auto numerator = upperOf(0);
+    auto divisor = integerConstant(definition->getOperand(1));
+    if (numerator && divisor && *divisor > 0)
+      return *numerator / *divisor;
+    return std::nullopt;
+  }
+  if (name == "arith.ceildivsi" && operands == 2) {
+    auto numerator = upperOf(0);
+    auto divisor = integerConstant(definition->getOperand(1));
+    if (numerator && divisor && *divisor > 0) {
+      const int64_t quotient = *numerator / *divisor;
+      return quotient + (*numerator % *divisor != 0);
+    }
+    return std::nullopt;
+  }
+  if ((name == "arith.extsi" || name == "arith.extui" ||
+       name == "arith.trunci" || name == "arith.index_cast" ||
+       name == "arith.index_castui") &&
+      operands == 1)
+    return upperOf(0);
+  return std::nullopt;
 }
 
 static Operation *stripIntegerCastDefinition(Value value) {
@@ -139,12 +201,73 @@ static bool dependsOnProgramQuery(Value value, llvm::StringRef query,
   });
 }
 
+// Fold an already-resolved loop-bound expression to an integer.  The
+// extractor substitutes launch scalar bindings with constants, so a bound such
+// as `rows * cdiv(max_pool_seq_len, OUTER_POOL)` becomes foldable even though
+// it is not a literal constant in the IR.
+static std::optional<int64_t> constantExpressionValue(const Json &expr) {
+  auto *object = expr.getAsObject();
+  if (!object)
+    return std::nullopt;
+  const auto op = object->getString("op");
+  if (op == "const")
+    return object->getInteger("value");
+  auto *args = object->getArray("args");
+  if (!args)
+    return std::nullopt;
+  llvm::SmallVector<int64_t, 3> values;
+  values.reserve(args->size());
+  for (const Json &arg : *args) {
+    auto value = constantExpressionValue(arg);
+    if (!value)
+      return std::nullopt;
+    values.push_back(*value);
+  }
+  if (op == "arith.addi" && values.size() == 2)
+    return values[0] + values[1];
+  if (op == "arith.subi" && values.size() == 2)
+    return values[0] - values[1];
+  if (op == "arith.muli" && values.size() == 2)
+    return values[0] * values[1];
+  if ((op == "arith.divsi" || op == "arith.divui") && values.size() == 2 &&
+      values[1] != 0)
+    return values[0] / values[1];
+  if ((op == "arith.ceildivsi" || op == "arith.ceildivui") &&
+      values.size() == 2 && values[1] != 0) {
+    const int64_t quotient = values[0] / values[1];
+    return quotient + (values[0] % values[1] != 0);
+  }
+  if ((op == "arith.remsi" || op == "arith.remui") && values.size() == 2 &&
+      values[1] != 0)
+    return values[0] % values[1];
+  if ((op == "arith.minsi" || op == "arith.minui") && values.size() == 2)
+    return values[0] < values[1] ? values[0] : values[1];
+  if ((op == "arith.maxsi" || op == "arith.maxui") && values.size() == 2)
+    return values[0] < values[1] ? values[1] : values[0];
+  if (op == "arith.andi" && values.size() == 2)
+    return values[0] & values[1];
+  if (op == "arith.ori" && values.size() == 2)
+    return values[0] | values[1];
+  if (op == "arith.xori" && values.size() == 2)
+    return values[0] ^ values[1];
+  if ((op == "arith.extsi" || op == "arith.extui" || op == "arith.trunci" ||
+       op == "arith.index_cast" || op == "arith.index_castui") &&
+      values.size() == 1)
+    return values[0];
+  if (op == "select" && values.size() == 3)
+    return values[0] != 0 ? values[1] : values[2];
+  return std::nullopt;
+}
+
 static std::optional<int64_t>
-gridStrideTripCount(Operation *loop, int64_t logicalProgramCountHint) {
+gridStrideTripCount(Operation *loop, int64_t logicalProgramCountHint,
+                    const Json &upperExpression) {
   if (!loop || loop->getName().getStringRef() != "scf.for" ||
       loop->getNumOperands() < 3 || logicalProgramCountHint <= 0)
     return std::nullopt;
-  const auto upper = integerConstant(loop->getOperand(1));
+  auto upper = integerConstant(loop->getOperand(1));
+  if (!upper)
+    upper = constantExpressionValue(upperExpression);
   if (!upper)
     return std::nullopt;
   if (*upper <= 0)
@@ -290,6 +413,13 @@ private:
         return Object{{"op", "pid"}, {"bits", width}, {"axis", axis.getInt()}};
       return unknown("unsupported program-id axis", width);
     }
+    if (name == "tt.get_num_programs") {
+      auto axis = op->getAttrOfType<IntegerAttr>("axis");
+      if (axis && axis.getInt() >= 0 && axis.getInt() <= 2)
+        return Object{
+            {"op", "num_programs"}, {"bits", width}, {"axis", axis.getInt()}};
+      return unknown("unsupported num-programs axis", width);
+    }
     if (auto flags = op->getAttr("overflowFlags")) {
       std::string text;
       llvm::raw_string_ostream os(text);
@@ -425,7 +555,7 @@ LoopTripCountInfo mlir::ascend::analyzeLoopTripCount(
             tripCountFromBounds(*lowerConstant, *upperBound, *stepConstant);
     }
     info.gridStrideTripCount =
-        gridStrideTripCount(loop, logicalProgramCountHint);
+        gridStrideTripCount(loop, logicalProgramCountHint, upper);
     trip = node("trip_count", 64, Array{lower, upper, step});
     if (stepConstant && *stepConstant <= 0)
       trip = extractor.unknown("non-positive loop step", 64);

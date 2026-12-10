@@ -3368,9 +3368,11 @@ buildAnchorGroups(const ProgramStructure &structure,
   return groups;
 }
 
-llvm::Expected<StagePartition> StageBoundaryAnalysis::analyze(
-    const ProgramStructure &structure, const SimtAnchorPlan &anchorPlan,
-    const StageMemoryPatternAnalysis *memoryPatterns) const {
+llvm::Expected<StagePartition>
+StageBoundaryAnalysis::analyze(const ProgramStructure &structure,
+                               const SimtAnchorPlan &anchorPlan,
+                               const StageMemoryPatternAnalysis *memoryPatterns,
+                               int64_t logicalProgramCountHint) const {
   if (structure.rootOperations.empty())
     return llvm::createStringError(
         std::errc::invalid_argument,
@@ -3401,7 +3403,8 @@ llvm::Expected<StagePartition> StageBoundaryAnalysis::analyze(
     StageScheduleKind schedule = scheduleForSemanticRoot(root, kind);
     LogicalStage stage;
     stage.operations.push_back(root);
-    stage.iterationCount = semanticRootIterationCount(root);
+    stage.iterationCount =
+        semanticRootIterationCount(root, logicalProgramCountHint);
     stage.localSimtMaterializable = anchorGroup >= 0;
     if (stage.localSimtMaterializable)
       stage.localSimtFactors = {1};
@@ -3441,8 +3444,9 @@ llvm::Expected<StagePartition> StageBoundaryAnalysis::analyze(
             std::errc::invalid_argument,
             "StageBoundaryAnalysis overlaps semantic root ownership");
       stage.operations.push_back(candidate);
-      stage.iterationCount =
-          std::max(stage.iterationCount, semanticRootIterationCount(candidate));
+      stage.iterationCount = std::max(
+          stage.iterationCount,
+          semanticRootIterationCount(candidate, logicalProgramCountHint));
       if (semanticKindPriority(candidateKind) > semanticKindPriority(kind)) {
         kind = candidateKind;
         schedule = candidateSchedule;
@@ -4038,8 +4042,8 @@ StagePartitioner::partition(ModuleOp module, const SimtAnchorPlan &anchorPlan,
   if (!structure)
     return structure.takeError();
   StageMemoryPatternAnalysis memoryPatterns(module);
-  auto result =
-      StageBoundaryAnalysis().analyze(*structure, anchorPlan, &memoryPatterns);
+  auto result = StageBoundaryAnalysis().analyze(
+      *structure, anchorPlan, &memoryPatterns, options.logicalProgramCountHint);
   if (!result)
     return result.takeError();
   StageWorkloadAnalysis workloadAnalysis;

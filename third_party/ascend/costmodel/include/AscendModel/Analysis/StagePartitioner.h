@@ -40,7 +40,8 @@ class StageBoundaryAnalysis {
 public:
   llvm::Expected<StagePartition>
   analyze(const ProgramStructure &structure, const SimtAnchorPlan &anchorPlan,
-          const StageMemoryPatternAnalysis *memoryPatterns = nullptr) const;
+          const StageMemoryPatternAnalysis *memoryPatterns = nullptr,
+          int64_t logicalProgramCountHint = 0) const;
 };
 
 /// Derives structural facts for every already-owned Stage.  It never chooses

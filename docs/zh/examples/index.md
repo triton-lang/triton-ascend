@@ -14,7 +14,7 @@
 | [06_autotune_example](./06_autotune_example.md)| 使用Autotune进行内核自动调优示例 |
 | [07_accuracy_comparison_example](./07_accuracy_comparison_example.md)| 精度比对示例 |
 | [08_max_autotune_example](./08_max_autotune_example.md)| 使用max_autotune进行内核自动调优示例 |
-| [09_costmodel_example](./09_costmodel_example.md)| 用性能模型预测不同内核配置的执行时间 |
+| [09_costmodel_example](./09_costmodel_example.md)| 用性能模型预测不同内核配置的执行时间示例 |
 
 ```{toctree}
 :maxdepth: 3

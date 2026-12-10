@@ -6,6 +6,8 @@
 
 - Triton Ascend上的推荐autotune写法；
 - `configs=[]`在Ascend backend中的含义；
+- 自动分块（自动Tiling，即由后端生成候选分块参数）的适用边界，以及何时回到手写`triton.Config`；
+- `configs=[]`在Ascend backend中的含义；
 - 自动分块（自动Tiling，即由后端生成候选分块参数）的适用边界，以及何时回到手写`triton.Config`。
 
 ## 快速上手
@@ -100,7 +102,7 @@ import triton.backends.ascend.runtime
 
 如果没有这一步，使用的仍然是社区版`triton.autotune`，`configs=[]`也不会触发Ascend的自动Tiling生成。
 
-### 2. `@triton.autotune`必须直接包在`@triton.jit`外层
+### 2. @triton.autotune必须直接包在@triton.jit外层
 
 必须写成下面这种顺序：
 
@@ -111,9 +113,9 @@ def kernel(...):
     ...
 ```
 
-`@triton.autotune`必须直接包在`@triton.jit`外层，不能在两者之间插入其他decorator。否则会导致无法对kernel DSL进行解析，从而无法进入Triton Ascend的自动Tiling生成与寻优链路。
+`@triton.autotune`必须直接包在`@triton.jit`外层，不能在两者之间插入其他decorator，否则会导致无法对kernel DSL进行解析，从而无法进入Triton Ascend的自动Tiling生成与寻优链路。
 
-### 3. `key`的含义与社区一致
+### 3. key的含义与社区一致
 
 `key`的本质是autotune的cache key。凡是填入`key`的参数，只要取值发生变化，就会触发重新autotune。
 
@@ -187,7 +189,7 @@ autotune的benchmark语义与社区一致，会多次执行kernel。如果kernel
 
 Triton Ascend在保持这套接口习惯不变的前提下，主要扩展了下面几件事：
 
-### 1. 支持`configs=[]`自动生成候选配置
+### 1. 支持configs=[]自动生成候选配置
 
 这是最核心的扩展。用户不必先手写一组`triton.Config`，而是可以把`configs`留空，让Ascend backend根据kernel DSL语义和运行时shape自动生成候选配置。
 
@@ -221,11 +223,11 @@ Ascend backend在生成候选时，会结合NPU的片上内存容量、对齐约
 
 这项能力的目标，是在尽量降低用户使用门槛和寻优成本的前提下，方便地给用户提供一个性能还不错的Tiling配置。
 
-### 4. 自动Tiling生成失败时需要用户手写`triton.Config`
+### 4. 自动Tiling生成失败时需要用户手写triton.Config
 
 如果自动Tiling模式无法生成任何可用候选配置，这时需要用户改为手写`triton.Config`。同时也建议对这类场景提issue，帮助Triton Ascend后续补齐解析和自动生成能力。
 
-## 手写`triton.Config`模式
+## 手写triton.Config模式
 
 如果自动Tiling模式生成失败，或生成的Tiling性能未达到预期，直接回到社区标准写法即可。Triton Ascend对这部分语义保持兼容：
 

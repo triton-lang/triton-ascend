@@ -6,7 +6,7 @@ Triton Ascend支持两种配置来源：手工列出的`triton.Config`，以及A
 
 ## 社区autotune使用示例
 
-这个kernel计算`exp(x) + y`。四组手工配置改变块大小`XS`和编译选项`multibuffer`，装饰器为同一个输入长度比较这些配置。`grid`按每组配置的`XS`计算需要启动的program数量。手工配置的接口见[triton.autotune](https://triton-lang.org/main/python-api/generated/triton.autotune.html)。
+这个Kernel计算`exp(x) + y`。四组手工配置改变块大小`XS`和编译选项`multibuffer`，装饰器为同一个输入长度比较这些配置。`grid`按每组配置的`XS`计算需要启动的program数量。手工配置的接口见[triton.autotune](https://triton-lang.org/main/python-api/generated/triton.autotune.html)。
 
 ```python
 import torch
@@ -69,7 +69,7 @@ mean kernel latency=0.0025 ms
 
 ### 显式指定切分轴
 
-向量加法只有一个轴。`hints["axes"]`将轴`x`对应到向量长度`n_elements`，`split_params`指定每个program处理的元素数由`BLOCK_SIZE`控制。显式描述轴时，一起提供`split_params`、`tiling_params`、`low_dim_axes`和`reduction_axes`。这个kernel没有内层分块或规约，相应字段分别填`{}`和`[]`。
+向量加法只有一个轴。`hints["axes"]`将轴`x`对应到向量长度`n_elements`，`split_params`指定每个program处理的元素数由`BLOCK_SIZE`控制。显式描述轴时，一起提供`split_params`、`tiling_params`、`low_dim_axes`和`reduction_axes`。这个Kernel没有内层分块或规约，相应字段分别填`{}`和`[]`。
 
 ```python
 import torch
@@ -165,7 +165,7 @@ if __name__ == "__main__":
     print(f"mean kernel latency={latency_ms:.4f} ms")
 ```
 
-省略参数依赖于启用上述装饰器，以及后端能识别参数用途并生成配置。只用`@triton.jit`启动这个kernel时，调用方必须提供两个必需的`tl.constexpr`参数。普通Python包装函数直接引用未定义的`XBLOCK`或`XBLOCK_SUB`会触发`NameError`。示例中的`grid`从`meta["XBLOCK"]`读取当前候选值。
+省略参数依赖于启用上述装饰器，以及后端能识别参数用途并生成配置。只用`@triton.jit`启动这个Kernel时，调用方必须提供两个必需的`tl.constexpr`参数。普通Python包装函数直接引用未定义的`XBLOCK`或`XBLOCK_SUB`会触发`NameError`。示例中的`grid`从`meta["XBLOCK"]`读取当前候选值。
 
 #### 切分轴参数解析
 
@@ -191,4 +191,4 @@ if __name__ == "__main__":
 
 要保存最优配置的性能数据，可在第一个示例已有的`@triton.autotune`参数列表中加入`auto_prof_dir="./profile_result"`。重新运行脚本，调优器实际比较候选配置后，会把所选配置的profiling结果写入该目录。
 
-如需在**候选配置的比较阶段**也采集设备侧耗时，可在运行脚本前设置`TRITON_BENCH_METHOD=npu`。这对短kernel尤其有用，但会增加调优时间。详见[do_bench_npu使用指南](../debug_guide/do_bench_npu_guide.md)。
+如需在**候选配置的比较阶段**也采集设备侧耗时，可在运行脚本前设置`TRITON_BENCH_METHOD=npu`。这对短Kernel尤其有用，但会增加调优时间。详见[do_bench_npu使用指南](../debug_guide/do_bench_npu_guide.md)。

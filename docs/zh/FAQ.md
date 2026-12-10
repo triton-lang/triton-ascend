@@ -119,9 +119,9 @@ A: 该错误表示CANN找不到当前芯片对应的算子内核配置，最常�
 
 A: 可以使用TRITON_DEBUG=1获取详细的调试转储文件，请参考[调试转储文件（Dump Files）](./debug_guide/debugging.md#debug-dump-files)。
 
-**Q: 能否在kernel中打印中间张量值？tl.device_print是否可用？**
+**Q: 能否在Kernel中打印中间张量值？tl.device_print是否可用？**
 
-A: 可以使用tl.device_print打印kernel中的张量，请参考[打印调试方法](./debug_guide/debugging.md#debug-printing)。
+A: 可以使用tl.device_print打印Kernel中的张量，请参考[打印调试方法](./debug_guide/debugging.md#debug-printing)。
 
 ## 5. 开发与贡献
 

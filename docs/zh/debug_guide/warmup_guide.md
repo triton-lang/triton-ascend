@@ -4,7 +4,7 @@
 
 ## 概述
 
-`kernel.warmup(*args, grid=...)`只编译kernel，不执行。编译产物写入Triton缓存，后续真实launch可以直接命中，因此适合在服务启动或CI阶段提前承担编译开销。
+`kernel.warmup(*args, grid=...)`只编译kernel，不执行。编译产物写入Triton缓存，后续真实launch可以直接命中，因此适合在服务启动或CI阶段提前完成编译，避免把编译耗时留到运行时。
 
 以下场景推荐使用：
 

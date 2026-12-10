@@ -726,6 +726,12 @@ LogicalResult MaskState::minStates(const MaskState &lhsState,
     auto newOffset = maxOpFoldResult(lhsOffset, rhsOffset, loc, builder);
     auto lhsDim = lhsState.dims[i];
     auto rhsDim = rhsState.dims[i];
+    if (getConstantIntValue(lhsDim) == std::optional<int64_t>(0) ||
+        getConstantIntValue(rhsDim) == std::optional<int64_t>(0)) {
+      offsets.push_back(newOffset);
+      dims.push_back(builder.getIndexAttr(0));
+      continue;
+    }
     auto lhsEnd = addOpFoldResult(lhsOffset, lhsDim, loc, builder,
                                   builder.getIndexType());
     auto rhsEnd = addOpFoldResult(rhsOffset, rhsDim, loc, builder,

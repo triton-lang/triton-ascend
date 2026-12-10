@@ -83,6 +83,14 @@ public:
       return MaskPosition::Unknown;
     }
 
+    // An empty interval can have an offset equal to the tensor extent, which
+    // is not a valid tensor.extract_slice offset even when its size is zero.
+    // Leave such selects to the elementwise lowering.
+    for (auto dim : dims) {
+      if (mlir::isConstantIntValue(dim, 0))
+        return MaskPosition::Unknown;
+    }
+
     bool isHead = true;
     int dynIndex = -1;
 

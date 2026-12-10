@@ -43,6 +43,7 @@ add_triton_ut(
   SRCS
     SimdSimtCostModelTest.cpp
     TransposeCostModelTest.cpp
+    IndirectAtomicCostModelTest.cpp
     IndirectGatherMemoryCostModelTest.cpp
     IndirectMemoryParametersTest.cpp
   DEFS

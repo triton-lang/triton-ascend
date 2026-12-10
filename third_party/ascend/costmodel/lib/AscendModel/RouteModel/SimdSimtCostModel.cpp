@@ -12,6 +12,9 @@
 #include "AscendModel/Profile/MicrobenchmarkProfile.h"
 #include "AscendModel/RouteModel/Models/ContiguousMemoryCostModel.h"
 #include "AscendModel/RouteModel/Models/IndirectGatherMemoryCostModel.h"
+#include "AscendModel/RouteModel/NormalSegmentsLoadCandidate.h"
+#include "AscendModel/RouteModel/NormalSegmentsStoreCandidate.h"
+#include "AscendModel/RouteModel/SimtSegmentsCandidate.h"
 #include "AscendModel/RouteModel/StageCostModels.h"
 #include "ascend/include/Utils/SuperBlockFactor.h"
 
@@ -46,6 +49,13 @@
 
 using namespace mlir;
 using namespace mlir::ascend;
+
+static bool hasCalibratedMemoryStage(const StageRoutePlan &plan) {
+  return plan.diagnostic<bool>(
+             "qualified_normal_segments_load_bundle_applied") ||
+         plan.diagnostic<bool>("qualified_normal_segments_bundle_applied") ||
+         simt_segments::usesCalibratedSegments(plan);
+}
 
 static bool finiteValues(std::initializer_list<double> values) {
   return llvm::all_of(values,
@@ -4539,9 +4549,19 @@ static llvm::Expected<StageCostModelSummary> evaluateStageModel(
                  cost.indirectLoadPricing != "generic_resource_model";
         });
   };
+  qualified_normal_segments::tryApplyStoreCandidate(
+      module, *partition, hardwareProfile, *costTable, partitionerOptions,
+      options, profile.kernelTiming.systemCounterFrequencyMHz, numWarps,
+      *routes);
+  qualified_normal_segments::tryApplyLoadCandidate(
+      module, *partition, hardwareProfile, *costTable, partitionerOptions,
+      options, profile.kernelTiming.systemCounterFrequencyMHz, numWarps,
+      *routes);
+
   // Rank-2 residuals calibrate the generic model, not the fitted fragment.
   // Test the selected implementation independently for each route/factor.
   if (scalarizedRank2IndirectOwner && routes->allSimd.legal &&
+      !hasCalibratedMemoryStage(routes->allSimd) &&
       !usesFittedIndirectLoad(routes->allSimd, *scalarizedRank2IndirectOwner)) {
     const double residual =
         profile.kernelTiming.scalarizedRank2IndirectLoadResidualSystemCycles(
@@ -4551,7 +4571,7 @@ static llvm::Expected<StageCostModelSummary> evaluateStageModel(
                        residual);
   }
   if (simdRank2StridedDirectOwner && simdRank2StridedDirectElements > 0 &&
-      routes->allSimd.legal &&
+      routes->allSimd.legal && !hasCalibratedMemoryStage(routes->allSimd) &&
       routes->allSimd.runtimePhysicalProgramCount == 1) {
     const double residual =
         simdRank2Direct.cycles(simdRank2StridedDirectElements);
@@ -4692,7 +4712,8 @@ static llvm::Expected<StageCostModelSummary> evaluateStageModel(
       applyTarget(plan);
     refreshBestAllSimt();
   }
-  if (subwarpIndirectCompositeOwner && routes->allSimd.legal) {
+  if (subwarpIndirectCompositeOwner && routes->allSimd.legal &&
+      !hasCalibratedMemoryStage(routes->allSimd)) {
     const double residual =
         profile.kernelTiming.subwarpIndirectCompositeResidualSystemCycles(
             subwarpIndirectCompositeElements);
@@ -4754,7 +4775,10 @@ static llvm::Expected<StageCostModelSummary> evaluateStageModel(
       nativeChain = true;
     }
   }
-  if (nativeChain) {
+  const bool calibratedSimtSegments = simt_segments::apply(
+      *partition, *costTable, hardwareProfile, options,
+      profile.kernelTiming.systemCounterFrequencyMHz, numWarps, *routes);
+  if (nativeChain || calibratedSimtSegments) {
     // Compare complete elapsed costs for factors; the native envelope already
     // includes fixed/setup/helper costs and supersedes old route residuals.
     const StageRoutePlan *best = nullptr;
@@ -5184,10 +5208,9 @@ completeCandidateCosts(const SimdSimtCostReport &report,
   return scores;
 }
 
-static void
-populateSelectedRouteElapsedPrediction(SimdSimtCostReport &report,
-                                       const CandidateProfile &profile,
-                                       int64_t kernelArgumentCount) {
+static void populateSelectedRouteElapsedPrediction(
+    SimdSimtCostReport &report, const CandidateProfile &profile,
+    int64_t kernelArgumentCount, int64_t numWarps) {
   auto &prediction = report.selectedRouteElapsed;
   const StageRoutePlan *plan = nullptr;
   double baseScore = 0.0;
@@ -5222,7 +5245,7 @@ populateSelectedRouteElapsedPrediction(SimdSimtCostReport &report,
   prediction.superblockFactor = plan->routeSuperblockFactor;
   prediction.launchExecutionDomain =
       launchExecutionDomain(report.stageModel, *plan).str();
-  prediction.baseWarpCount = profile.hardware.baseSimtWarpCount;
+  prediction.baseWarpCount = numWarps;
   prediction.runtimeSchedulingSlotCount = plan->runtimeSchedulingSlotCount;
   prediction.runtimePhysicalProgramCount = plan->runtimePhysicalProgramCount;
   prediction.runtimeKernelArgumentCount = kernelArgumentCount;
@@ -5277,6 +5300,16 @@ populateSelectedRouteElapsedPrediction(SimdSimtCostReport &report,
       prediction.fixedSystemCycles + prediction.baseSelectionScore;
   prediction.predictedMicroseconds = prediction.predictedSystemCounterCycles /
                                      prediction.systemCounterFrequencyMHz;
+  if (hasCalibratedMemoryStage(*plan)) {
+    prediction.reason = "calibrated_memory_stage_formula";
+    prediction.calibrationName = "calibrated_memory_stage_v1";
+    prediction.formula = "(route_fixed_system_cycles + "
+                         "retained_auxiliary_and_target_stage_cycles) / "
+                         "system_counter_frequency_mhz";
+    prediction.evidence =
+        "Static IR qualifies the target Stage. The route "
+        "retains auxiliary work and charges its boundary once.";
+  }
   if (plan->diagnostic<bool>("native_indirect_chain_applied")) {
     prediction.reason = prediction.calibrationName =
         "native_indirect_chain_20261021";
@@ -5790,7 +5823,7 @@ estimateSimdSimtCandidatesImpl(const SimdSimtFeatureSummary &features,
     report.decision = forced;
   }
   populateSelectedRouteElapsedPrediction(report, profile,
-                                         report.kernelArgumentCount);
+                                         report.kernelArgumentCount, numWarps);
   ModuleOp expressionModule =
       options.loopWorkloadModule ? options.loopWorkloadModule : module;
   const bool separateSource = expressionModule != module;

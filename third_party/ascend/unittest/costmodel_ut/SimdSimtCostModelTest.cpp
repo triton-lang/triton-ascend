@@ -2,6 +2,7 @@
 #include "AscendModel/Analysis/LoopWorkloadAnalysis.h"
 #include "AscendModel/Analysis/StageMemoryPatternAnalysis.h"
 #include "AscendModel/Analysis/StagePartitioner.h"
+#include "AscendModel/RouteModel/SimtSegmentsCandidate.h"
 #include "AscendModel/RouteModel/StageCostModels.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include <array>
@@ -3041,6 +3042,307 @@ TEST(SimdSimtCostModelTest, ReductionRemappingPreservesStridedShortCompletion) {
   EXPECT_DOUBLE_EQ(cost.resources.load, old.resources.load);
 }
 
+TEST(SimdSimtCostModelTest,
+     InferStridesPreservesInnerContiguityAcrossClampedLoadedOuterIndex) {
+  mlir::MLIRContext context;
+  context.getOrLoadDialect<mlir::arith::ArithDialect>();
+  context.getOrLoadDialect<mlir::triton::TritonDialect>();
+  auto module = mlir::parseSourceString<mlir::ModuleOp>(R"mlir(
+    module {
+      tt.func @clamped_paged_kv(%slot_ptr: !tt.ptr<i32>,
+                                %kv_ptr: !tt.ptr<bf16>,
+                                %out_ptr: !tt.ptr<bf16>) {
+        %c0 = arith.constant dense<0> : tensor<16xi32>
+        %c512 = arith.constant dense<512> : tensor<16x1xi32>
+        %c0_bf16 = arith.constant dense<0.0> : tensor<16x512xbf16>
+        %r_row = tt.make_range {start = 0 : i32, end = 16 : i32} : tensor<16xi32>
+        %r_col = tt.make_range {start = 0 : i32, end = 512 : i32} : tensor<512xi32>
+        %slot_base = tt.splat %slot_ptr : !tt.ptr<i32> -> tensor<16x!tt.ptr<i32>>
+        %slot_addrs = tt.addptr %slot_base, %r_row : tensor<16x!tt.ptr<i32>>, tensor<16xi32>
+        %slot = tt.load %slot_addrs : tensor<16x!tt.ptr<i32>>
+        %slot_clamped = arith.maxsi %slot, %c0 : tensor<16xi32>
+        %slot_valid = arith.cmpi sge, %slot, %c0 : tensor<16xi32>
+        %slot_2d = tt.expand_dims %slot_clamped {axis = 1 : i32} : tensor<16xi32> -> tensor<16x1xi32>
+        %row_off = arith.muli %slot_2d, %c512 : tensor<16x1xi32>
+        %kv_base_1d = tt.splat %kv_ptr : !tt.ptr<bf16> -> tensor<16x1x!tt.ptr<bf16>>
+        %kv_row_ptr = tt.addptr %kv_base_1d, %row_off : tensor<16x1x!tt.ptr<bf16>>, tensor<16x1xi32>
+        %kv_row_bcast = tt.broadcast %kv_row_ptr : tensor<16x1x!tt.ptr<bf16>> -> tensor<16x512x!tt.ptr<bf16>>
+        %col_2d = tt.expand_dims %r_col {axis = 0 : i32} : tensor<512xi32> -> tensor<1x512xi32>
+        %col_bcast = tt.broadcast %col_2d : tensor<1x512xi32> -> tensor<16x512xi32>
+        %kv_addrs = tt.addptr %kv_row_bcast, %col_bcast : tensor<16x512x!tt.ptr<bf16>>, tensor<16x512xi32>
+        %mask_2d = tt.expand_dims %slot_valid {axis = 1 : i32} : tensor<16xi1> -> tensor<16x1xi1>
+        %mask_bcast = tt.broadcast %mask_2d : tensor<16x1xi1> -> tensor<16x512xi1>
+        %kv = tt.load %kv_addrs, %mask_bcast, %c0_bf16 : tensor<16x512x!tt.ptr<bf16>>
+        %out_base = tt.splat %out_ptr : !tt.ptr<bf16> -> tensor<16x512x!tt.ptr<bf16>>
+        %out_row = tt.broadcast %row_off : tensor<16x1xi32> -> tensor<16x512xi32>
+        %out_off = arith.addi %out_row, %col_bcast : tensor<16x512xi32>
+        %out_addrs = tt.addptr %out_base, %out_off : tensor<16x512x!tt.ptr<bf16>>, tensor<16x512xi32>
+        tt.store %out_addrs, %kv : tensor<16x512x!tt.ptr<bf16>>
+        tt.return
+      }
+    }
+  )mlir",
+                                                        &context);
+  ASSERT_TRUE(module);
+
+  StagePartition partition;
+  partition.operationOwnershipComplete = true;
+  auto stage = logicalStage("clamped_kv_load",
+                            StageCostModelKind::PartialContinuousTileMemory);
+  module->walk([&](mlir::triton::FuncOp function) {
+    for (mlir::Operation &operation : function.getBody().front())
+      if (!operation.hasTrait<mlir::OpTrait::IsTerminator>())
+        stage.operations.push_back(&operation);
+  });
+  partition.stages.push_back(std::move(stage));
+
+  mlir::ascend::StageMemoryPatternAnalysis patterns(*module);
+  if (auto error = StageWorkloadAnalysis().analyze(partition, 8, &patterns))
+    FAIL() << llvm::toString(std::move(error));
+
+  const auto &work = partition.stages.front().workload;
+  const mlir::ascend::StageMemoryAccess *kvLoad = nullptr;
+  for (const auto &access : work.memoryAccesses) {
+    if (!access.store && access.shape == std::vector<int64_t>({16, 512}))
+      kvLoad = &access;
+  }
+  ASSERT_NE(kvLoad, nullptr);
+  EXPECT_TRUE(kvLoad->addressDependsOnLoadedIndex);
+  EXPECT_TRUE(kvLoad->masked);
+  ASSERT_EQ(kvLoad->strides.size(), 2u);
+  EXPECT_FALSE(kvLoad->strides[0].has_value());
+  ASSERT_TRUE(kvLoad->strides[1].has_value());
+  EXPECT_EQ(*kvLoad->strides[1], 1);
+  EXPECT_EQ(kvLoad->provenContiguousElements(), 512);
+  EXPECT_FALSE(kvLoad->hasStaticLayout());
+
+  const auto segKey =
+      std::make_tuple(int64_t(16384), int64_t(8192), int64_t(512));
+  ASSERT_TRUE(work.segmentedIndirectLoadCounts.count(segKey));
+  EXPECT_DOUBLE_EQ(work.segmentedIndirectLoadCounts.at(segKey), 1.0);
+  EXPECT_TRUE(work.indirectLoadCounts.empty());
+}
+
+TEST(SimdSimtCostModelTest,
+     InferStridesPreservesInnerContiguityAcrossPostBroadcastSelectAndBlockArg) {
+  mlir::MLIRContext context;
+  context.getOrLoadDialect<mlir::arith::ArithDialect>();
+  context.getOrLoadDialect<mlir::triton::TritonDialect>();
+  auto module = mlir::parseSourceString<mlir::ModuleOp>(R"mlir(
+    module {
+      tt.func @select_and_blockarg(%row_idx: tensor<16xi32>,
+                                   %row_scale: tensor<16xi32>,
+                                   %cond: i1,
+                                   %kv_ptr: !tt.ptr<bf16>) {
+        %c0 = arith.constant dense<0> : tensor<16x512xi32>
+        %r_col = tt.make_range {start = 0 : i32, end = 512 : i32} : tensor<512xi32>
+        %idx_2d = tt.expand_dims %row_idx {axis = 1 : i32} : tensor<16xi32> -> tensor<16x1xi32>
+        %idx_bcast = tt.broadcast %idx_2d : tensor<16x1xi32> -> tensor<16x512xi32>
+        %scale_2d = tt.expand_dims %row_scale {axis = 1 : i32} : tensor<16xi32> -> tensor<16x1xi32>
+        %scale_bcast = tt.broadcast %scale_2d : tensor<16x1xi32> -> tensor<16x512xi32>
+        %sel = arith.select %cond, %idx_bcast, %c0 : tensor<16x512xi32>
+        %row_off = arith.muli %sel, %scale_bcast : tensor<16x512xi32>
+        %col_2d = tt.expand_dims %r_col {axis = 0 : i32} : tensor<512xi32> -> tensor<1x512xi32>
+        %col_bcast = tt.broadcast %col_2d : tensor<1x512xi32> -> tensor<16x512xi32>
+        %off = arith.addi %row_off, %col_bcast : tensor<16x512xi32>
+        %kv_base = tt.splat %kv_ptr : !tt.ptr<bf16> -> tensor<16x512x!tt.ptr<bf16>>
+        %kv_addrs = tt.addptr %kv_base, %off : tensor<16x512x!tt.ptr<bf16>>, tensor<16x512xi32>
+        %v = tt.load %kv_addrs : tensor<16x512x!tt.ptr<bf16>>
+        tt.return
+      }
+    }
+  )mlir",
+                                                        &context);
+  ASSERT_TRUE(module);
+
+  StagePartition partition;
+  partition.operationOwnershipComplete = true;
+  auto stage = logicalStage("select_and_blockarg",
+                            StageCostModelKind::PartialContinuousTileMemory);
+  module->walk([&](mlir::triton::FuncOp function) {
+    for (mlir::Operation &operation : function.getBody().front())
+      if (!operation.hasTrait<mlir::OpTrait::IsTerminator>())
+        stage.operations.push_back(&operation);
+  });
+  partition.stages.push_back(std::move(stage));
+
+  if (auto error = StageWorkloadAnalysis().analyze(partition))
+    FAIL() << llvm::toString(std::move(error));
+
+  const auto &accesses = partition.stages.front().workload.memoryAccesses;
+  ASSERT_EQ(accesses.size(), 1u);
+  ASSERT_EQ(accesses.front().strides.size(), 2u);
+  EXPECT_FALSE(accesses.front().strides[0].has_value());
+  ASSERT_TRUE(accesses.front().strides[1].has_value());
+  EXPECT_EQ(*accesses.front().strides[1], 1);
+  EXPECT_EQ(accesses.front().provenContiguousElements(), 512);
+}
+
+TEST(SimdSimtCostModelTest,
+     PartialContinuousTileMemoryDoesNotBlockSimdOrMixedRoutes) {
+  auto makeCost = [](StageMode mode, double cycles, bool localScope = false) {
+    mlir::ascend::StageImplementationCost cost;
+    cost.implementation = {mode, 1, localScope};
+    cost.totalCycles = cycles;
+    return cost;
+  };
+  auto buildTable = [&](llvm::StringRef stageModel,
+                        std::vector<std::optional<int64_t>> strides) {
+    StageCostTable table;
+    table.profileVersion = "unit-test-profile-v1";
+
+    mlir::ascend::LogicalStageCost memStage;
+    memStage.id = "mem";
+    memStage.model = stageModel.str();
+    memStage.localSimtMaterializable = true;
+    memStage.implementations = {makeCost(StageMode::SIMD, 120.0),
+                                makeCost(StageMode::SIMT, 40.0),
+                                makeCost(StageMode::SIMT, 40.0, true)};
+    mlir::ascend::StageMemoryAccess access;
+    access.addressDependsOnLoadedIndex = true;
+    access.masked = true;
+    access.elementBits = 16;
+    access.shape = {16, 512};
+    access.strides = std::move(strides);
+    memStage.workload.memoryAccesses.push_back(std::move(access));
+
+    mlir::ascend::LogicalStageCost computeStage;
+    computeStage.id = "compute";
+    computeStage.model = "vector_issue";
+    computeStage.implementations = {makeCost(StageMode::SIMD, 100.0),
+                                    makeCost(StageMode::SIMT, 200.0)};
+
+    table.stages = {std::move(memStage), std::move(computeStage)};
+    return table;
+  };
+
+  // Partial-continuous tile stages lower via contiguous row DMA loops even
+  // when static stride inference leaves provenContiguousElements() == 1.
+  auto partialRoutes =
+      solveStageRoutes(buildTable("partial_continuous_tile_memory",
+                                  {std::nullopt, std::nullopt}),
+                       ScopeHandoffCost{});
+  ASSERT_TRUE(bool(partialRoutes)) << llvm::toString(partialRoutes.takeError());
+  EXPECT_TRUE(partialRoutes->allSimd.legal);
+  EXPECT_TRUE(partialRoutes->allSimd.ineligibilityReason.empty());
+  EXPECT_TRUE(partialRoutes->mixed.legal);
+
+  // Other stage kinds still retain the historical row-coalescing guard when
+  // no contiguous inner run is proven.
+  auto guardedRoutes = solveStageRoutes(
+      buildTable("independent_pipelined_loop", {std::nullopt, std::nullopt}),
+      ScopeHandoffCost{});
+  ASSERT_TRUE(bool(guardedRoutes)) << llvm::toString(guardedRoutes.takeError());
+  EXPECT_FALSE(guardedRoutes->allSimd.legal);
+  EXPECT_EQ(
+      guardedRoutes->allSimd.ineligibilityReason,
+      "masked_loaded_index_vector_gather_not_materializable_in_simd_backend");
+  EXPECT_FALSE(guardedRoutes->mixed.legal);
+
+  // Proving inner-axis contiguity also clears the guard on other stage kinds.
+  auto contiguousLoopRoutes = solveStageRoutes(
+      buildTable("independent_pipelined_loop", {std::nullopt, int64_t(1)}),
+      ScopeHandoffCost{});
+  ASSERT_TRUE(bool(contiguousLoopRoutes))
+      << llvm::toString(contiguousLoopRoutes.takeError());
+  EXPECT_TRUE(contiguousLoopRoutes->allSimd.legal);
+  EXPECT_TRUE(contiguousLoopRoutes->mixed.legal);
+}
+
+TEST(SimdSimtCostModelTest,
+     InferStridesPreservesInnerContiguityAcrossSelectedLoadedOuterIndex) {
+  mlir::MLIRContext context;
+  context.getOrLoadDialect<mlir::arith::ArithDialect>();
+  context.getOrLoadDialect<mlir::triton::TritonDialect>();
+  auto module = mlir::parseSourceString<mlir::ModuleOp>(R"mlir(
+    module {
+      tt.func @selected_paged_mla_kv(%slot_ptr: !tt.ptr<i32>,
+                                     %kv_ptr: !tt.ptr<bf16>) {
+        %c0 = arith.constant dense<0> : tensor<16xi32>
+        %c576 = arith.constant dense<576> : tensor<16x1xi32>
+        %c0_bf16_128 = arith.constant dense<0.0> : tensor<16x128xbf16>
+        %c0_bf16_64 = arith.constant dense<0.0> : tensor<16x64xbf16>
+        %r_row = tt.make_range {start = 0 : i32, end = 16 : i32} : tensor<16xi32>
+        %r_col128 = tt.make_range {start = 0 : i32, end = 128 : i32} : tensor<128xi32>
+        %r_col64 = tt.make_range {start = 0 : i32, end = 64 : i32} : tensor<64xi32>
+        %slot_base = tt.splat %slot_ptr : !tt.ptr<i32> -> tensor<16x!tt.ptr<i32>>
+        %slot_addrs = tt.addptr %slot_base, %r_row : tensor<16x!tt.ptr<i32>>, tensor<16xi32>
+        %slot = tt.load %slot_addrs : tensor<16x!tt.ptr<i32>>
+        %valid = arith.cmpi sge, %slot, %c0 : tensor<16xi32>
+        %page = arith.select %valid, %slot, %c0 : tensor<16xi1>, tensor<16xi32>
+        %page_2d = tt.expand_dims %page {axis = 1 : i32} : tensor<16xi32> -> tensor<16x1xi32>
+        %row_off = arith.muli %page_2d, %c576 : tensor<16x1xi32>
+        %kv_base_1d = tt.splat %kv_ptr : !tt.ptr<bf16> -> tensor<16x1x!tt.ptr<bf16>>
+        %kv_row_ptr = tt.addptr %kv_base_1d, %row_off : tensor<16x1x!tt.ptr<bf16>>, tensor<16x1xi32>
+        %valid_2d = tt.expand_dims %valid {axis = 1 : i32} : tensor<16xi1> -> tensor<16x1xi1>
+
+        %kv_bcast128 = tt.broadcast %kv_row_ptr : tensor<16x1x!tt.ptr<bf16>> -> tensor<16x128x!tt.ptr<bf16>>
+        %col128_2d = tt.expand_dims %r_col128 {axis = 0 : i32} : tensor<128xi32> -> tensor<1x128xi32>
+        %col128_bcast = tt.broadcast %col128_2d : tensor<1x128xi32> -> tensor<16x128xi32>
+        %addrs128 = tt.addptr %kv_bcast128, %col128_bcast : tensor<16x128x!tt.ptr<bf16>>, tensor<16x128xi32>
+        %mask128 = tt.broadcast %valid_2d : tensor<16x1xi1> -> tensor<16x128xi1>
+        %kv0 = tt.load %addrs128, %mask128, %c0_bf16_128 : tensor<16x128x!tt.ptr<bf16>>
+
+        %kv_bcast64 = tt.broadcast %kv_row_ptr : tensor<16x1x!tt.ptr<bf16>> -> tensor<16x64x!tt.ptr<bf16>>
+        %col64_2d = tt.expand_dims %r_col64 {axis = 0 : i32} : tensor<64xi32> -> tensor<1x64xi32>
+        %col64_bcast = tt.broadcast %col64_2d : tensor<1x64xi32> -> tensor<16x64xi32>
+        %addrs64 = tt.addptr %kv_bcast64, %col64_bcast : tensor<16x64x!tt.ptr<bf16>>, tensor<16x64xi32>
+        %mask64 = tt.broadcast %valid_2d : tensor<16x1xi1> -> tensor<16x64xi1>
+        %kv_tail = tt.load %addrs64, %mask64, %c0_bf16_64 : tensor<16x64x!tt.ptr<bf16>>
+        tt.return
+      }
+    }
+  )mlir",
+                                                        &context);
+  ASSERT_TRUE(module);
+
+  StagePartition partition;
+  partition.operationOwnershipComplete = true;
+  auto stage = logicalStage("selected_mla_kv_load",
+                            StageCostModelKind::PartialContinuousTileMemory);
+  module->walk([&](mlir::triton::FuncOp function) {
+    for (mlir::Operation &operation : function.getBody().front())
+      if (!operation.hasTrait<mlir::OpTrait::IsTerminator>())
+        stage.operations.push_back(&operation);
+  });
+  partition.stages.push_back(std::move(stage));
+
+  mlir::ascend::StageMemoryPatternAnalysis patterns(*module);
+  if (auto error = StageWorkloadAnalysis().analyze(partition, 8, &patterns))
+    FAIL() << llvm::toString(std::move(error));
+
+  const auto &work = partition.stages.front().workload;
+  const mlir::ascend::StageMemoryAccess *kv128 = nullptr;
+  const mlir::ascend::StageMemoryAccess *kv64 = nullptr;
+  for (const auto &access : work.memoryAccesses) {
+    if (!access.store && access.shape == std::vector<int64_t>({16, 128}))
+      kv128 = &access;
+    if (!access.store && access.shape == std::vector<int64_t>({16, 64}))
+      kv64 = &access;
+  }
+  ASSERT_NE(kv128, nullptr);
+  ASSERT_NE(kv64, nullptr);
+  for (const auto &[access, expectedContig] :
+       {std::pair{kv128, int64_t(128)}, std::pair{kv64, int64_t(64)}}) {
+    EXPECT_TRUE(access->addressDependsOnLoadedIndex);
+    EXPECT_TRUE(access->masked);
+    ASSERT_EQ(access->strides.size(), 2u);
+    EXPECT_FALSE(access->strides[0].has_value());
+    ASSERT_TRUE(access->strides[1].has_value());
+    EXPECT_EQ(*access->strides[1], 1);
+    EXPECT_EQ(access->provenContiguousElements(), expectedContig);
+    EXPECT_FALSE(access->hasStaticLayout());
+  }
+  const auto key128 =
+      std::make_tuple(int64_t(4096), int64_t(2048), int64_t(128));
+  const auto key64 = std::make_tuple(int64_t(2048), int64_t(1024), int64_t(64));
+  ASSERT_TRUE(work.segmentedIndirectLoadCounts.count(key128));
+  EXPECT_DOUBLE_EQ(work.segmentedIndirectLoadCounts.at(key128), 1.0);
+  ASSERT_TRUE(work.segmentedIndirectLoadCounts.count(key64));
+  EXPECT_DOUBLE_EQ(work.segmentedIndirectLoadCounts.at(key64), 1.0);
+  EXPECT_TRUE(work.indirectLoadCounts.empty());
+}
+
 TEST(SimdSimtCostModelTest, GridStrideUsesAutoBlockifyGroupSchedule) {
   StageCostTable table;
   table.profileVersion = "unit-test-profile-v1";
@@ -3311,4 +3613,273 @@ TEST(SimdSimtCostModelTest, InactiveRowsOnlyReduceGenericWholeSimtLoadService) {
       }
     }
   }
+}
+
+TEST(SimdSimtCostModelTest,
+     SimtSegmentsW32F1AndSimdRank2LoadQuotesMatchFrozenV5) {
+  using mlir::ascend::simt_segments::F1F2LoadShape;
+  using mlir::ascend::simt_segments::fittedF1LoadSystemCycles;
+  using mlir::ascend::simt_segments::fittedSimdRank2SegmentsLoadSystemCycles;
+
+  // Compact f32 TA-64B single-stage crossover points at W=32, F=1 (1650 MHz).
+  const F1F2LoadShape r4b64{4, 16, 4, 16, 16, 4};
+  EXPECT_NEAR(fittedSimdRank2SegmentsLoadSystemCycles(r4b64), 207.14, 0.02);
+  EXPECT_NEAR(fittedF1LoadSystemCycles(r4b64, 32), 138.86, 0.02);
+  EXPECT_LT(fittedF1LoadSystemCycles(r4b64, 32),
+            fittedSimdRank2SegmentsLoadSystemCycles(r4b64));
+
+  const F1F2LoadShape r4b256{4, 64, 4, 64, 64, 4};
+  EXPECT_NEAR(fittedSimdRank2SegmentsLoadSystemCycles(r4b256), 208.15, 0.02);
+  EXPECT_NEAR(fittedF1LoadSystemCycles(r4b256, 32), 354.07, 0.02);
+  EXPECT_LT(fittedSimdRank2SegmentsLoadSystemCycles(r4b256),
+            fittedF1LoadSystemCycles(r4b256, 32));
+
+  const F1F2LoadShape r8b128Compact{8, 32, 8, 32, 32, 4};
+  EXPECT_NEAR(fittedSimdRank2SegmentsLoadSystemCycles(r8b128Compact), 322.93,
+              0.02);
+  EXPECT_NEAR(fittedF1LoadSystemCycles(r8b128Compact, 32), 354.07, 0.02);
+  EXPECT_LT(fittedSimdRank2SegmentsLoadSystemCycles(r8b128Compact),
+            fittedF1LoadSystemCycles(r8b128Compact, 32));
+
+  // Strided pitch >= 768B relieves bank serialization on 8x32 f32 at W=32.
+  const F1F2LoadShape r8b128Strided{8, 32, 8, 32, 1152, 4};
+  EXPECT_NEAR(fittedF1LoadSystemCycles(r8b128Strided, 32), 143.72, 0.02);
+  EXPECT_LT(fittedF1LoadSystemCycles(r8b128Strided, 32),
+            fittedSimdRank2SegmentsLoadSystemCycles(r8b128Strided));
+
+  const F1F2LoadShape r16b256{16, 64, 16, 64, 64, 4};
+  EXPECT_NEAR(fittedSimdRank2SegmentsLoadSystemCycles(r16b256), 556.51, 0.02);
+  EXPECT_NEAR(fittedF1LoadSystemCycles(r16b256, 32), 250.81, 0.02);
+
+  const F1F2LoadShape r16b1024{16, 256, 16, 256, 256, 4};
+  EXPECT_NEAR(fittedSimdRank2SegmentsLoadSystemCycles(r16b1024), 572.69, 0.02);
+  EXPECT_NEAR(fittedF1LoadSystemCycles(r16b1024, 32), 1059.61, 0.02);
+
+  // <32B scalar row SIMD regime (f16 8x8 -> 16B/row) and i64 multi-wave.
+  const F1F2LoadShape f16ScalarRow{8, 8, 8, 8, 576, 2};
+  EXPECT_NEAR(fittedSimdRank2SegmentsLoadSystemCycles(f16ScalarRow),
+              41.512331829580944 + 13.534890788111568 * 64.0, 1e-6);
+  const F1F2LoadShape i64TwoWave{8, 256, 8, 256, 1152, 8};
+  EXPECT_NEAR(fittedSimdRank2SegmentsLoadSystemCycles(i64TwoWave), 343.15,
+              0.02);
+  EXPECT_NEAR(fittedF1LoadSystemCycles(i64TwoWave, 32), 1465.35, 0.02);
+
+  // W!=32 keeps the existing v4 multi-W model unchanged; masked/u8 shapes do
+  // not enter the unmasked SIMD v5 formula.
+  EXPECT_NEAR(fittedF1LoadSystemCycles(r4b64, 4), 135.1927, 0.01);
+  EXPECT_TRUE(std::isnan(fittedSimdRank2SegmentsLoadSystemCycles(
+      F1F2LoadShape{4, 16, 3, 16, 16, 4})));
+  EXPECT_TRUE(std::isnan(fittedSimdRank2SegmentsLoadSystemCycles(
+      F1F2LoadShape{4, 32, 4, 32, 32, 1})));
+}
+
+TEST(SimdSimtCostModelTest,
+     SimtSegmentsCandidateRepricesBothSimdAndSimtW32Rank2Load) {
+  mlir::MLIRContext context;
+  context.getOrLoadDialect<mlir::arith::ArithDialect>();
+  context.getOrLoadDialect<mlir::triton::TritonDialect>();
+  auto module = mlir::parseSourceString<mlir::ModuleOp>(R"mlir(
+    module {
+      tt.func public @gather_8x32(%source: !tt.ptr<f32>, %index: !tt.ptr<i32>,
+                                  %target: !tt.ptr<f32>) {
+        %r = tt.make_range {end = 8 : i32, start = 0 : i32} : tensor<8xi32>
+        %c = tt.make_range {end = 32 : i32, start = 0 : i32} : tensor<32xi32>
+        %ip0 = tt.splat %index : !tt.ptr<i32> -> tensor<8x!tt.ptr<i32>>
+        %ip1 = tt.addptr %ip0, %r : tensor<8x!tt.ptr<i32>>, tensor<8xi32>
+        %idx = tt.load %ip1 : tensor<8x!tt.ptr<i32>>
+        %ce = tt.expand_dims %c {axis = 0 : i32} : tensor<32xi32> -> tensor<1x32xi32>
+        %cb = tt.broadcast %ce : tensor<1x32xi32> -> tensor<8x32xi32>
+        %re = tt.expand_dims %r {axis = 1 : i32} : tensor<8xi32> -> tensor<8x1xi32>
+        %p32 = arith.constant dense<32> : tensor<8x1xi32>
+        %ro = arith.muli %re, %p32 : tensor<8x1xi32>
+        %rob = tt.broadcast %ro : tensor<8x1xi32> -> tensor<8x32xi32>
+        %ie = tt.expand_dims %idx {axis = 1 : i32} : tensor<8xi32> -> tensor<8x1xi32>
+        %io = arith.muli %ie, %p32 : tensor<8x1xi32>
+        %iob = tt.broadcast %io : tensor<8x1xi32> -> tensor<8x32xi32>
+        %dst_off = arith.addi %rob, %cb : tensor<8x32xi32>
+        %src_off = arith.addi %iob, %cb : tensor<8x32xi32>
+        %sp0 = tt.splat %source : !tt.ptr<f32> -> tensor<8x32x!tt.ptr<f32>>
+        %sp1 = tt.addptr %sp0, %src_off : tensor<8x32x!tt.ptr<f32>>, tensor<8x32xi32>
+        %dp0 = tt.splat %target : !tt.ptr<f32> -> tensor<8x32x!tt.ptr<f32>>
+        %dp1 = tt.addptr %dp0, %dst_off : tensor<8x32x!tt.ptr<f32>>, tensor<8x32xi32>
+        %val = tt.load %sp1 : tensor<8x32x!tt.ptr<f32>>
+        tt.store %dp1, %val : tensor<8x32x!tt.ptr<f32>>
+        tt.return
+      }
+    }
+  )mlir",
+                                                        &context);
+  ASSERT_TRUE(module);
+
+  auto fn = *module->getOps<mlir::triton::FuncOp>().begin();
+  llvm::SmallVector<mlir::triton::LoadOp> loads;
+  fn.walk([&](mlir::triton::LoadOp op) { loads.push_back(op); });
+  ASSERT_EQ(loads.size(), 2u);
+
+  StagePartition partition;
+  partition.operationOwnershipComplete = true;
+  LogicalStage s0 = logicalStage("idx_load", StageCostModelKind::ScalarLoad);
+  s0.operations = {loads[0].getOperation()};
+  LogicalStage s1 =
+      logicalStage("seg_load", StageCostModelKind::PartialContinuousTileMemory);
+  s1.workload.paysKernelSetup = false;
+  s1.features.hasIndirectMemory = true;
+  s1.operations = {loads[1].getOperation()};
+  partition.stages = {s0, s1};
+
+  auto hw = hardwareProfile();
+  hw.target = "Ascend950PR/dav-c310";
+  auto table = StageCostEvaluator().evaluate(partition, hw);
+  if (!table)
+    FAIL() << llvm::toString(table.takeError());
+  table->logicalProgramCountHint = 1;
+  table->sourceLogicalProgramCountHint = 1;
+  table->physicalCoreCountHint = 56;
+  // Simulate a pre-calibrated operator surface on W!=32 vs W=32 override.
+  for (auto &impl : table->stages[1].implementations)
+    if (impl.implementation.mode == StageMode::SIMD)
+      impl.resources.indirectMemoryAnalyticalFallback = false;
+
+  mlir::ascend::SimdSimtCostModelOptions opts;
+  opts.actualTarget = "Ascend950PR_9579";
+  opts.compileOn91095 = true;
+  opts.logicalProgramCountHint = 1;
+  opts.sourceLogicalProgramCountHint = 1;
+  opts.physicalVectorCoreCountHint = 56;
+
+  auto routesW4 = solveStageRoutes(*table, hw.scopeHandoff);
+  if (!routesW4)
+    FAIL() << llvm::toString(routesW4.takeError());
+  const double origSimdW4 = routesW4->allSimd.logicalStageCycles[1];
+  EXPECT_TRUE(mlir::ascend::simt_segments::apply(partition, *table, hw, opts,
+                                                 1000.0, 4, *routesW4));
+  EXPECT_DOUBLE_EQ(routesW4->allSimd.logicalStageCycles[1], origSimdW4);
+  EXPECT_FALSE(routesW4->allSimd.diagnostic<bool>(
+      "calibrated_simd_segments_load_applied"));
+
+  auto routesW32 = solveStageRoutes(*table, hw.scopeHandoff);
+  if (!routesW32)
+    FAIL() << llvm::toString(routesW32.takeError());
+  EXPECT_TRUE(mlir::ascend::simt_segments::apply(partition, *table, hw, opts,
+                                                 1000.0, 32, *routesW32));
+  EXPECT_TRUE(routesW32->allSimd.diagnostic<bool>(
+      "calibrated_simd_segments_load_applied"));
+  EXPECT_TRUE(routesW32->allSimtFactorPlans.at(1).diagnostic<bool>(
+      "calibrated_simt_segments_applied"));
+  const mlir::ascend::simt_segments::F1F2LoadShape shape{8, 32, 8, 32, 32, 4};
+  EXPECT_DOUBLE_EQ(
+      routesW32->allSimd.logicalStageCycles[1],
+      mlir::ascend::simt_segments::fittedSimdRank2SegmentsLoadSystemCycles(
+          shape));
+  EXPECT_DOUBLE_EQ(
+      routesW32->allSimtFactorPlans.at(1).logicalStageCycles[1],
+      mlir::ascend::simt_segments::fittedF1LoadSystemCycles(shape, 32));
+}
+
+TEST(SimdSimtCostModelTest, RowDiscreteMaskRepricesSimdAndSimtSegments) {
+  mlir::MLIRContext context;
+  context.getOrLoadDialect<mlir::arith::ArithDialect>();
+  context.getOrLoadDialect<mlir::triton::TritonDialect>();
+  auto module = mlir::parseSourceString<mlir::ModuleOp>(R"mlir(
+    module {
+      tt.func public @row_discrete_seg_load(
+          %source: !tt.ptr<f16>, %indices: !tt.ptr<i32>, %target: !tt.ptr<f16>) {
+        %r = tt.make_range {start = 0 : i32, end = 16 : i32} : tensor<16xi32>
+        %c = tt.make_range {start = 0 : i32, end = 64 : i32} : tensor<64xi32>
+        %c12 = arith.constant dense<12> : tensor<16xi32>
+        %im = arith.cmpi slt, %r, %c12 : tensor<16xi32>
+        %neg1 = arith.constant dense<-1> : tensor<16xi32>
+        %ib = tt.splat %indices : !tt.ptr<i32> -> tensor<16x!tt.ptr<i32>>
+        %ip = tt.addptr %ib, %r : tensor<16x!tt.ptr<i32>>, tensor<16xi32>
+        %token = tt.load %ip, %im, %neg1 : tensor<16x!tt.ptr<i32>>
+        %zr = arith.constant dense<0> : tensor<16xi32>
+        %valid = arith.cmpi sge, %token, %zr : tensor<16xi32>
+        %ve = tt.expand_dims %valid {axis = 1 : i32} : tensor<16xi1> -> tensor<16x1xi1>
+        %mask = tt.broadcast %ve : tensor<16x1xi1> -> tensor<16x64xi1>
+        %ie = tt.expand_dims %token {axis = 1 : i32} : tensor<16xi32> -> tensor<16x1xi32>
+        %re = tt.expand_dims %r {axis = 1 : i32} : tensor<16xi32> -> tensor<16x1xi32>
+        %ce = tt.expand_dims %c {axis = 0 : i32} : tensor<64xi32> -> tensor<1x64xi32>
+        %p32k = arith.constant dense<32768> : tensor<16x1xi32>
+        %p64 = arith.constant dense<64> : tensor<16x1xi32>
+        %io = arith.muli %ie, %p32k : tensor<16x1xi32>
+        %ro = arith.muli %re, %p64 : tensor<16x1xi32>
+        %iob = tt.broadcast %io : tensor<16x1xi32> -> tensor<16x64xi32>
+        %rob = tt.broadcast %ro : tensor<16x1xi32> -> tensor<16x64xi32>
+        %cb = tt.broadcast %ce : tensor<1x64xi32> -> tensor<16x64xi32>
+        %src_off = arith.addi %iob, %cb : tensor<16x64xi32>
+        %dst_off = arith.addi %rob, %cb : tensor<16x64xi32>
+        %sp0 = tt.splat %source : !tt.ptr<f16> -> tensor<16x64x!tt.ptr<f16>>
+        %sp1 = tt.addptr %sp0, %src_off : tensor<16x64x!tt.ptr<f16>>, tensor<16x64xi32>
+        %dp0 = tt.splat %target : !tt.ptr<f16> -> tensor<16x64x!tt.ptr<f16>>
+        %dp1 = tt.addptr %dp0, %dst_off : tensor<16x64x!tt.ptr<f16>>, tensor<16x64xi32>
+        %z = arith.constant dense<0.000000e+00> : tensor<16x64xf16>
+        %val = tt.load %sp1, %mask, %z : tensor<16x64x!tt.ptr<f16>>
+        tt.store %dp1, %val : tensor<16x64x!tt.ptr<f16>>
+        tt.return
+      }
+    }
+  )mlir",
+                                                        &context);
+  ASSERT_TRUE(module);
+
+  auto fn = *module->getOps<mlir::triton::FuncOp>().begin();
+  llvm::SmallVector<mlir::triton::LoadOp> loads;
+  fn.walk([&](mlir::triton::LoadOp op) { loads.push_back(op); });
+  ASSERT_EQ(loads.size(), 2u);
+
+  // Verify static upper bound H_max = 12 -> H_hat = round(12 * 0.75) = 9.
+  auto geom = mlir::ascend::simt_segments::match(loads[1].getOperation(), false,
+                                                 false, true);
+  ASSERT_TRUE(geom.has_value());
+  EXPECT_TRUE(geom->isRowDiscreteMask);
+  EXPECT_EQ(geom->fullGroupStoreShape.activeRows, 9);
+  EXPECT_EQ(geom->fullGroupStoreShape.activeColumns, 64);
+
+  StagePartition partition;
+  partition.operationOwnershipComplete = true;
+  LogicalStage s0 = logicalStage("idx_load", StageCostModelKind::ScalarLoad);
+  s0.operations = {loads[0].getOperation()};
+  LogicalStage s1 =
+      logicalStage("seg_load", StageCostModelKind::PartialContinuousTileMemory);
+  s1.workload.paysKernelSetup = false;
+  s1.features.hasIndirectMemory = true;
+  s1.operations = {loads[1].getOperation()};
+  partition.stages = {s0, s1};
+
+  auto hw = hardwareProfile();
+  hw.target = "Ascend950PR/dav-c310";
+  auto table = StageCostEvaluator().evaluate(partition, hw);
+  if (!table)
+    FAIL() << llvm::toString(table.takeError());
+  table->logicalProgramCountHint = 1;
+  table->sourceLogicalProgramCountHint = 1;
+  table->physicalCoreCountHint = 56;
+
+  mlir::ascend::SimdSimtCostModelOptions opts;
+  opts.actualTarget = "Ascend950PR_9579";
+  opts.compileOn91095 = true;
+  opts.logicalProgramCountHint = 1;
+  opts.sourceLogicalProgramCountHint = 1;
+  opts.physicalVectorCoreCountHint = 56;
+
+  auto routes = solveStageRoutes(*table, hw.scopeHandoff);
+  if (!routes)
+    FAIL() << llvm::toString(routes.takeError());
+  EXPECT_TRUE(mlir::ascend::simt_segments::apply(partition, *table, hw, opts,
+                                                 1000.0, 4, *routes));
+  EXPECT_TRUE(routes->allSimd.diagnostic<bool>(
+      "calibrated_simd_segments_load_applied"));
+  EXPECT_TRUE(routes->allSimtFactorPlans.at(1).diagnostic<bool>(
+      "calibrated_simt_segments_applied"));
+
+  // Static upper bound H_max = 12 -> H_hat = round(12 * 0.75) = 9.
+  const mlir::ascend::simt_segments::F1F2LoadShape shape{16, 64,    9,
+                                                         64, 32768, 2};
+  EXPECT_DOUBLE_EQ(
+      routes->allSimd.logicalStageCycles[1],
+      mlir::ascend::simt_segments::
+          fittedSimdRank2SegmentsRowDiscreteSystemCycles(shape, true));
+  EXPECT_DOUBLE_EQ(
+      routes->allSimtFactorPlans.at(1).logicalStageCycles[1],
+      mlir::ascend::simt_segments::fittedF1LoadSystemCycles(shape, 4));
 }

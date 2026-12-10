@@ -1287,33 +1287,39 @@ static std::optional<int64_t> getSplatConstantInteger(Value value) {
 
 using TensorAffineStrides = llvm::SmallVector<std::optional<int64_t>, 4>;
 
+static TensorAffineStrides
+makeUnknownTensorStrides(RankedTensorType outputType) {
+  TensorAffineStrides result;
+  result.reserve(outputType.getRank());
+  for (int64_t extent : outputType.getShape())
+    result.push_back(extent == 1 ? std::optional<int64_t>(int64_t(0))
+                                 : std::nullopt);
+  return result;
+}
+
 /// Infer the coefficient of each tensor index in a tensor-of-pointer offset.
 static std::optional<TensorAffineStrides>
 inferTensorAffineStrides(Value value, unsigned depth = 0) {
   auto outputType = dyn_cast<RankedTensorType>(value.getType());
-  if (!outputType || !outputType.hasStaticShape() || depth >= 32)
+  if (!outputType || !outputType.hasStaticShape())
     return std::nullopt;
+  if (depth >= 32)
+    return makeUnknownTensorStrides(outputType);
   const int64_t rank = outputType.getRank();
   Operation *definition = value.getDefiningOp();
   if (!definition)
-    return std::nullopt;
+    return makeUnknownTensorStrides(outputType);
   const llvm::StringRef name = definition->getName().getStringRef();
 
   if (name == "tt.make_range") {
     if (rank != 1)
-      return std::nullopt;
+      return makeUnknownTensorStrides(outputType);
     return TensorAffineStrides{int64_t(1)};
   }
   if (name == "tt.splat" || name == "arith.constant")
     return TensorAffineStrides(rank, int64_t(0));
-  if (name == "tt.load" || name == "tt.gather") {
-    TensorAffineStrides result;
-    result.reserve(rank);
-    for (int64_t extent : outputType.getShape())
-      result.push_back(extent == 1 ? std::optional<int64_t>(int64_t(0))
-                                   : std::nullopt);
-    return result;
-  }
+  if (name == "tt.load" || name == "tt.gather")
+    return makeUnknownTensorStrides(outputType);
 
   const bool shapePreservingCast =
       name == "arith.extsi" || name == "arith.extui" ||
@@ -1325,7 +1331,7 @@ inferTensorAffineStrides(Value value, unsigned depth = 0) {
     auto input =
         dyn_cast<RankedTensorType>(definition->getOperand(0).getType());
     if (!input || input.getShape() != outputType.getShape())
-      return std::nullopt;
+      return makeUnknownTensorStrides(outputType);
     return inferTensorAffineStrides(definition->getOperand(0), depth + 1);
   }
 
@@ -1334,7 +1340,7 @@ inferTensorAffineStrides(Value value, unsigned depth = 0) {
     auto input = inferTensorAffineStrides(definition->getOperand(0), depth + 1);
     if (!axis || !input || static_cast<int64_t>(input->size()) + 1 != rank ||
         axis.getInt() < 0 || axis.getInt() >= rank)
-      return std::nullopt;
+      return makeUnknownTensorStrides(outputType);
     input->insert(input->begin() + axis.getInt(), int64_t(0));
     return input;
   }
@@ -1345,14 +1351,14 @@ inferTensorAffineStrides(Value value, unsigned depth = 0) {
     auto input = inferTensorAffineStrides(definition->getOperand(0), depth + 1);
     if (!inputType || !inputType.hasStaticShape() || !input ||
         inputType.getRank() != rank)
-      return std::nullopt;
+      return makeUnknownTensorStrides(outputType);
     for (int64_t axis = 0; axis < rank; ++axis) {
       const int64_t from = inputType.getDimSize(axis);
       const int64_t to = outputType.getDimSize(axis);
       if (from == to)
         continue;
       if (from != 1 || to <= 0)
-        return std::nullopt;
+        return makeUnknownTensorStrides(outputType);
       (*input)[axis] = int64_t(0);
     }
     return input;
@@ -1360,12 +1366,12 @@ inferTensorAffineStrides(Value value, unsigned depth = 0) {
 
   auto combine = [&](bool subtract) -> std::optional<TensorAffineStrides> {
     if (definition->getNumOperands() != 2)
-      return std::nullopt;
+      return makeUnknownTensorStrides(outputType);
     auto lhs = inferTensorAffineStrides(definition->getOperand(0), depth + 1);
     auto rhs = inferTensorAffineStrides(definition->getOperand(1), depth + 1);
     if (!lhs || !rhs || lhs->size() != rhs->size() ||
         static_cast<int64_t>(lhs->size()) != rank)
-      return std::nullopt;
+      return makeUnknownTensorStrides(outputType);
     TensorAffineStrides result;
     result.reserve(rank);
     for (int64_t axis = 0; axis < rank; ++axis) {
@@ -1425,8 +1431,17 @@ inferTensorAffineStrides(Value value, unsigned depth = 0) {
       varyingCoefficients = &*rhs;
     else if (isUniform(rhs) && lhs && static_cast<int64_t>(lhs->size()) == rank)
       varyingCoefficients = &*lhs;
-    if (!varyingCoefficients)
-      return std::nullopt;
+    if (!varyingCoefficients) {
+      TensorAffineStrides result = makeUnknownTensorStrides(outputType);
+      if (lhs && rhs && static_cast<int64_t>(lhs->size()) == rank &&
+          static_cast<int64_t>(rhs->size()) == rank) {
+        for (int64_t axis = 0; axis < rank; ++axis)
+          if ((*lhs)[axis] && *(*lhs)[axis] == 0 && (*rhs)[axis] &&
+              *(*rhs)[axis] == 0)
+            result[axis] = int64_t(0);
+      }
+      return result;
+    }
     TensorAffineStrides result;
     result.reserve(rank);
     for (const auto &coefficient : *varyingCoefficients)
@@ -1435,7 +1450,34 @@ inferTensorAffineStrides(Value value, unsigned depth = 0) {
                            : std::nullopt);
     return result;
   }
-  return std::nullopt;
+
+  // Elementwise ops preserve axis invariance (stride 0) when every same-shape
+  // tensor operand is invariant along that axis; any other tensor op still
+  // retains rank and size-1 axes so unknown outer offsets do not erase proven
+  // inner-axis contiguity.
+  if (definition->getNumRegions() == 0 &&
+      (definition->hasTrait<OpTrait::Elementwise>() ||
+       name == "arith.select")) {
+    TensorAffineStrides result(rank, int64_t(0));
+    bool sawTensorOperand = false;
+    for (Value operand : definition->getOperands()) {
+      auto operandType = dyn_cast<RankedTensorType>(operand.getType());
+      if (!operandType)
+        continue;
+      sawTensorOperand = true;
+      auto operandStrides = inferTensorAffineStrides(operand, depth + 1);
+      if (!operandType.hasStaticShape() ||
+          operandType.getShape() != outputType.getShape() || !operandStrides ||
+          static_cast<int64_t>(operandStrides->size()) != rank)
+        return makeUnknownTensorStrides(outputType);
+      for (int64_t axis = 0; axis < rank; ++axis)
+        if (outputType.getDimSize(axis) != 1 &&
+            (!(*operandStrides)[axis] || *(*operandStrides)[axis] != 0))
+          result[axis] = std::nullopt;
+    }
+    return sawTensorOperand ? result : makeUnknownTensorStrides(outputType);
+  }
+  return makeUnknownTensorStrides(outputType);
 }
 
 /// Detect address expressions that the SIMD backend currently expands into a

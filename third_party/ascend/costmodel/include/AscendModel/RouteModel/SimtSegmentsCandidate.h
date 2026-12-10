@@ -86,17 +86,17 @@ inline int64_t deriveRowDiscreteUpperBound(Value valid1D, Value indexLeaf,
                range(cmpMask.getLhs(), r))
                   ? uniformInteger(peelViews(cmpMask.getRhs()))
                   : std::nullopt;
-  auto otherVal = topk ? uniformInteger(peelViews(idxLoad.getOther()))
-                       : std::nullopt;
+  auto otherVal =
+      topk ? uniformInteger(peelViews(idxLoad.getOther())) : std::nullopt;
   auto pred = otherVal ? dyn_cast_or_null<arith::CmpIOp>(def(valid1D))
                        : arith::CmpIOp{};
   if (!pred || *topk <= 0 || *topk > r)
     return r;
   const bool lhs = pred.getLhs() == indexLeaf, rhs = pred.getRhs() == indexLeaf;
-  auto thresh = (lhs || rhs)
-                    ? uniformInteger(peelViews(lhs ? pred.getRhs()
-                                                   : pred.getLhs()))
-                    : std::nullopt;
+  auto thresh =
+      (lhs || rhs)
+          ? uniformInteger(peelViews(lhs ? pred.getRhs() : pred.getLhs()))
+          : std::nullopt;
   if (!thresh)
     return r;
   const int64_t ov = *otherVal, tv = *thresh;
@@ -115,10 +115,9 @@ inline std::optional<std::pair<int64_t, int64_t>>
 matchRowDiscreteMask(Value mask, int64_t r, int64_t c, Value indexLeaf) {
   auto matchRowOnly2D = [&](Value m) -> Value {
     Operation *b = def(m);
-    Operation *ex =
-        (named(b, "tt.broadcast") && b->getNumOperands() == 1)
-            ? def(b->getOperand(0))
-            : nullptr;
+    Operation *ex = (named(b, "tt.broadcast") && b->getNumOperands() == 1)
+                        ? def(b->getOperand(0))
+                        : nullptr;
     if (!named(ex, "tt.expand_dims") || ex->getNumOperands() != 1 ||
         !axis(ex, 1) || !isRowIndexPredicate1D(ex->getOperand(0), indexLeaf, r))
       return Value{};
@@ -142,10 +141,10 @@ matchRowDiscreteMask(Value mask, int64_t r, int64_t c, Value indexLeaf) {
   if (!valid1D)
     return std::nullopt;
   const int64_t hMax = deriveRowDiscreteUpperBound(valid1D, indexLeaf, r);
-  const int64_t hHat = std::clamp<int64_t>(
-      std::llround(static_cast<double>(hMax) *
-                   kRowDiscreteMaskDefaultActiveRatio),
-      1, r);
+  const int64_t hHat =
+      std::clamp<int64_t>(std::llround(static_cast<double>(hMax) *
+                                       kRowDiscreteMaskDefaultActiveRatio),
+                          1, r);
   return std::pair<int64_t, int64_t>{hHat, activeCols};
 }
 
@@ -282,8 +281,11 @@ inline std::optional<Geometry> match(Operation *op, bool fullGroupStore = false,
   const auto makeGeometry = [&](int64_t h, int64_t k,
                                 bool rowDiscrete = false) {
     return Geometry{
-        h, k, bool(load),
-        F2StoreShape{r, c, h, k, bytes, element.isSignlessInteger(8)}, *pitch,
+        h,
+        k,
+        bool(load),
+        F2StoreShape{r, c, h, k, bytes, element.isSignlessInteger(8)},
+        *pitch,
         rowDiscrete};
   };
   if (!mask)

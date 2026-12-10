@@ -3872,8 +3872,8 @@ TEST_F(SimdSimtCostModelTest, RowDiscreteMaskRepricesSimdAndSimtSegments) {
       "calibrated_simt_segments_applied"));
 
   // Static upper bound H_max = 12 -> H_hat = round(12 * 0.75) = 9.
-  const mlir::ascend::simt_segments::F1F2LoadShape shape{16, 64, 9, 64,
-                                                         32768, 2};
+  const mlir::ascend::simt_segments::F1F2LoadShape shape{16, 64,    9,
+                                                         64, 32768, 2};
   EXPECT_DOUBLE_EQ(
       routes->allSimd.logicalStageCycles[1],
       mlir::ascend::simt_segments::

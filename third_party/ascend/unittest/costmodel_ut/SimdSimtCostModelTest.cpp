@@ -3776,9 +3776,10 @@ TEST(SimdSimtCostModelTest,
       mlir::ascend::simt_segments::fittedF1LoadSystemCycles(shape, 32));
 }
 
-TEST_F(SimdSimtCostModelTest, RowDiscreteMaskRepricesSimdAndSimtSegments) {
+TEST(SimdSimtCostModelTest, RowDiscreteMaskRepricesSimdAndSimtSegments) {
   mlir::MLIRContext context;
-  context.loadDialect<mlir::triton::TritonDialect, mlir::arith::ArithDialect>();
+  context.getOrLoadDialect<mlir::arith::ArithDialect>();
+  context.getOrLoadDialect<mlir::triton::TritonDialect>();
   auto module = mlir::parseSourceString<mlir::ModuleOp>(R"mlir(
     module {
       tt.func public @row_discrete_seg_load(

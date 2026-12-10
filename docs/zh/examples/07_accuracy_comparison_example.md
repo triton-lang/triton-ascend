@@ -6,12 +6,12 @@
 
 示例使用同一个向量加法Kernel，按输出dtype选择比对策略：
 
-- `float16` / `bfloat16`：使用 `torch.testing.assert_close`，`rtol=1e-3`、`atol=1e-3`；`bfloat16` 先转 `float32` 再比较；
+- `float16` / `bfloat16`：使用`torch.testing.assert_close`，`rtol=1e-3`、`atol=1e-3`；`bfloat16`先转`float32`再比较；
 - `float32`：`rtol=1e-4`、`atol=1e-4`；
 - `int8/16/32/64`：要求完全相等（`torch.equal`）；
-- `bool`：在CPU上用 `torch.equal` 比较，避免设备间布尔表示差异。
+- `bool`：在CPU上用`torch.equal`比较，避免设备间布尔表示差异。
 
-Kernel使用单Block，`XS` 是 `tl.constexpr`，运行时按输入元素个数特化；`grid=[1, 1, 1]` 仅用于演示Kernel本身，实际大shape应按 `BLOCK_SIZE` 分核。
+Kernel使用单Block，`XS`是`tl.constexpr`，运行时按输入元素个数特化；`grid=[1, 1, 1]`仅用于演示Kernel本身，实际大shape应按`BLOCK_SIZE`分核。
 
 ## 完整示例
 
@@ -34,7 +34,16 @@ def add_kernel(out_ptr, in_ptr0, in_ptr1, XS: tl.constexpr):
 
 
 def accuracy_comparison(y_cal, y_ref):
-    """Compare tensors of the same shape and dtype; fail if an element exceeds the tolerance for that dtype."""
+    """Compare the computed result with the reference.
+
+    Args:
+        y_cal (torch.Tensor): Required output tensor from the Triton kernel.
+        y_ref (torch.Tensor): Required reference tensor with the same shape and dtype as y_cal.
+
+    Floating-point values use dtype-specific tolerances. For bfloat16, both
+    tensors are converted to float32 for comparison. Integers and booleans
+    must match exactly.
+    """
     assert y_cal.shape == y_ref.shape
     assert y_cal.dtype == y_ref.dtype, f"dtype mismatch: {y_cal.dtype} vs {y_ref.dtype}"
     dtype = y_cal.dtype
@@ -78,4 +87,4 @@ if __name__ == "__main__":
         test_add(x0, x1)
 ```
 
-运行成功时，每种dtype都会打印一行成功信息；若精度超出容差，`torch.testing.assert_close` 会直接抛出异常并给出最大误差位置。
+运行成功时，每种dtype都会打印一行成功信息；若精度超出容差，`torch.testing.assert_close`会直接抛出异常并给出最大误差位置。

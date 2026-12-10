@@ -64,7 +64,7 @@ Minimum hardware configuration: single card with 32GB memory (recommended)
 
 Determine and install the Python, CANN, and TorchNPU software versions. This step must be completed before both package installation and source code compilation installation.
 
-- Python version selection: py3.10-py3.13 are all supported.
+- Python version selection: 3.11 recommended, 3.10-3.13 supported (see the [Release Notes](./docs/en/release_note.md#version-compatibility-matrix)).
 
 - CANN version selection: You can visit the Huawei Ascend community website and follow the <a href="https://www.hiascend.com/cann/download" style="text-decoration: none; color: #0066cc;">community software installation guide</a> to complete the CANN installation and configuration. It is recommended to download and install version 9.2.0.
 
@@ -199,7 +199,7 @@ Triton Ascend is installed successfully.
 ```bash
 git clone https://github.com/triton-lang/triton-ascend.git && cd triton-ascend
 docker build \
---build-arg CANN_BASE_IMAGE=quay.io/ascend/cann:9.1.0-a3-ubuntu22.04-py3.12 \
+--build-arg CANN_BASE_IMAGE=quay.io/ascend/cann:9.2.1-a3-ubuntu22.04-py3.12 \
 -t triton-ascend-image:latest -f ./docker/Dockerfile .
 ```
 

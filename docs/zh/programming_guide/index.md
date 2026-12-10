@@ -1,30 +1,32 @@
 # Triton算子开发指南
 
-概述：本文着重介绍了在NPU上进行Triton算子开发中值得注意的问题，分为四个方面：多核任务并行、单核数据搬运、单核数据运算、多维张量切分。首先在多核任务并行中介绍了设置最大硬件核数的依据以及具体的实现。然后在单核数据搬运中具体描述了如何设置合适的循环内数据分块大小，并且介绍了过程中常用的优化手段，还补充了可能面临的UB OVERFLOW问题的处理方式。最后回归单个算子，在单核数据运算层面着重介绍了如何开发Triton算子，并强调了相关的关键点。
+概述：本文着重介绍了在NPU上进行Triton算子开发中值得注意的问题，分为四个方面：多核任务并行、单核数据搬运、单核数据运算、多维张量切分。首先在[多核任务并行](#common-multi-core-task-parallelism)中介绍了如何设置启动网格（grid）。然后在[单核数据搬运](#common-single-core-data-transfer)中具体描述了如何设置合适的循环内数据分块大小，并且介绍了过程中常用的优化手段，还补充了可能面临的UB OVERFLOW问题的处理方式。接着在[单核数据运算](#common-single-core-data-computation)层面着重介绍了如何开发Triton算子，并强调了相关的关键点。最后在[多维张量切分](#general-multi-dimensional-tensor-tiling)中以矩阵乘法为例，介绍了如何对二维和三维张量进行分块切分。
 
 ## 文档组织
 
 本指南将通用开发原则和按硬件执行单元划分的算子开发路径分开组织：
 
-- 本页介绍所有Triton Ascend算子都需要关注的通用问题，包括分核、片上内存、访存、Tiling和Autotune。
-- [Vector算子开发](./vector_operator.md) 介绍主要由Vector Core执行的逐元素、归约、Gather/Scatter等算子。
-- [Cube算子开发](./cube_operator.md) 介绍以 `tl.dot`、矩阵乘、批量矩阵乘为核心的算子。
-- [CV融合算子开发](./cv_fusion_operator.md) 介绍同一个算子中同时存在Cube计算和Vector后处理、归约、Softmax或跨核协同的场景。
+- 本页介绍所有Triton Ascend算子都需要关注的通用问题，包括分核、片上内存、访存、Tiling和Autotune；
+- [Vector算子开发](./vector_operator.md)介绍主要由Vector核执行的逐元素、归约、Gather/Scatter等算子；
+- [Cube算子开发](./cube_operator.md)介绍以`tl.dot`、矩阵乘、批量矩阵乘为核心的算子；
+- [CV融合算子开发](./cv_fusion_operator.md)介绍同一个算子中同时存在Cube计算和Vector后处理、归约、Softmax或跨核协同的场景。
 
-简单算子优先参考本仓 [docs/zh/examples/](https://github.com/triton-lang/triton-ascend/tree/main/docs/zh/examples) 和 [third_party/ascend/tutorials/](https://github.com/triton-lang/triton-ascend/tree/main/third_party/ascend/tutorials)；复杂算子优先参考GitHub上的 [Ascend/triton-ascend-ops](https://github.com/Ascend/triton-ascend-ops) 中 `tutorial/best_practice/` 的完整优化案例。
+简单算子优先参考本仓[docs/zh/examples/](https://github.com/triton-lang/triton-ascend/tree/main/docs/zh/examples)和[third_party/ascend/tutorials/](https://github.com/triton-lang/triton-ascend/tree/main/third_party/ascend/tutorials)；复杂算子优先参考GitHub上的[Ascend/triton-ascend-ops](https://github.com/Ascend/triton-ascend-ops)中`tutorial/best_practice/`的完整优化案例。
+
+<a id="common-multi-core-task-parallelism"></a>
 
 ## 通用多核任务并行
 
-### 设置最大硬件核数
+### 设置启动网格（grid）
 
-在一个Triton算子中，启动网格（grid）定义并行program的数量，各program通过自己的编号领取一份计算任务。对于GPU而言，其计算核心SM通常是几十到几百量级。但是对于昇腾NPU平台而言，其计算核心AI Core的数量在几十个的量级。\
-虽然运行时接口允许下发并发任务数最大为65535，但超过物理核数的部分是通过新一轮的下发来完成的。如果直接将GPU上的Triton算子拿到昇腾平台上运行，这些大量的任务会引入可观的核启动和核初始化时的额外开销，影响到算子性能表现。\
-因此，需要针对昇腾平台特性修改分核逻辑。最推荐的做法是**将分核的数量直接固定为硬件的物理核数**，在核内做更为细致的数据分块。对于逻辑核相互独立且通过IR安全分析的kernel，后端默认开启的AutoBlockify也可以把GPU式逻辑grid折叠到物理核上循环执行（受op黑名单、row coalescing等条件限制）；固定物理核数仍是更可控的持久化写法，未通过安全分析的kernel不会启用该折叠。
+启动网格（grid）指定逻辑program的数量。在昇腾设备上，program数超过可用物理核数时可以分轮执行。当各逻辑program相互独立且kernel通过后端安全检查时，AutoBlockify可在每个参与计算的核内循环执行多个program。
 
-- 对于纯Vector算子，分核数等于**Vector核数量**。
-- 对于CV融合算子，分核数等于**Cube核数量**（通常为Vector核数量的一半），算子执行时会按1:2的比例调用Vector核。
+对于持久化Kernel，可根据当前设备报告的核数设置grid中的program数量。
 
-一般而言，在NPU卡上，一个计算核心AI Core含有一个Cube核，每个Cube核配有两个Vector核，因此可以通过以下接口获取**Vector核数（vectorcore_num）**与**Cube核数量（aicore_num）**：
+- 对于纯Vector算子，使用可用Vector核数`num_vectorcore`；
+- 对于Cube和Vector融合算子，使用可用Cube核数`num_aicore`。
+
+以下代码读取这两项设备属性。
 
 ```python
 import torch
@@ -38,51 +40,32 @@ aicore_num = properties["num_aicore"]
 
 ```
 
-参考示例代码，先固定核数，再通过内部循环分批处理任务分块：
+[融合注意力示例](../examples/04_fused_attention_example.md)将持久化kernel的grid大小设为可用Cube核数。
 
 ```python
-NUM_CORE = vectorcore_num  # Use vectorcore_num for a vector-only operator and aicore_num for a fused Cube/Vector operator.
-grid = (NUM_CORE ,)
-_attn_fwd[grid](Q, K, V, M, Out, acc, scale, ...)
-
-@triton.jit
-def _attn_fwd(Q, K, V, M, Out, acc, scale,
-              ...,
-              stride_qz, stride_qh,
-              Z: tl.constexpr, H: tl.constexpr,
-              N_CTX: tl.constexpr,
-              HEAD_DIM: tl.constexpr,
-              BLOCK_M: tl.constexpr,
-              BLOCK_N: tl.constexpr,
-              STAGE: tl.constexpr
-              ):
-    # Flatten the (Z, H, M) task grid to obtain the total number of tasks.
-    NUM_BLOCKS_M = N_CTX // BLOCK_M
-    NUM_BLOCKS = NUM_BLOCKS_M * Z * H
-
-    # Assign tasks to each core by its ID.
-    pid = tl.program_id(0)  # ID of the current core.
-    NUM_CORE = tl.num_programs(0)  # Total number of cores launched.
-    # range(pid, NUM_BLOCKS, NUM_CORE) distributes tasks in round-robin order.
-    # - Start at pid so each core gets a distinct first task.
-    # - Advance by NUM_CORE to distribute tasks evenly across cores.
-    for block_idx in range(pid, NUM_BLOCKS, NUM_CORE):
-        # Compute the data offsets for this task.
-        # Recover the original multidimensional indices from the flat task index.
-        # Use integer division and remainder to unpack block_idx.
-        # 1. Separate the combined Z and H dimensions from the M tile index.
-        #   - Divide by NUM_BLOCKS_M to obtain the combined Z and H index, task_hz_idx.
-        #   - Take the remainder modulo NUM_BLOCKS_M to obtain the M tile index, task_m_idx.
-        task_hz_idx = block_idx // NUM_BLOCKS_M
-        task_m_idx = block_idx % NUM_BLOCKS_M
-        # 2. Split the combined index into Z and H.
-        #   - Divide by H to recover the Z index, off_z.
-        #   - Take the remainder modulo H to recover the H index, off_h.
-        off_z = task_hz_idx // H
-        off_h = task_hz_idx % H
-        # 3. Use the Z and H indices to locate the start of the task's Q, K, and V data.
-        qvk_offset = off_z.to(tl.int64) * stride_qz + off_h.to(tl.int64) * stride_qh
+grid = (aicore_num,)
+_attn_fwd[grid](Q, K, V, M, Out, acc, sm_scale, ...)
 ```
+
+在kernel内部，每个program从自己的逻辑编号开始，按grid中的program总数递增任务索引。以下片段假设`N_CTX`可被`BLOCK_M`整除。
+
+```python
+# Flatten the (Z, H, M) task grid.
+num_blocks_m = N_CTX // BLOCK_M
+num_blocks = Z * H * num_blocks_m
+pid = tl.program_id(0)
+num_programs = tl.num_programs(0)
+
+for block_idx in range(pid, num_blocks, num_programs):
+    # Recover the batch, head, and M tile for this task.
+    task_hz_idx = block_idx // num_blocks_m
+    task_m_idx = block_idx % num_blocks_m
+    off_z = task_hz_idx // H
+    off_h = task_hz_idx % H
+    qvk_offset = off_z.to(tl.int64) * stride_qz + off_h.to(tl.int64) * stride_qh
+```
+
+<a id="common-single-core-data-transfer"></a>
 
 ## 通用单核数据搬运
 
@@ -128,14 +111,14 @@ def add_kernel(x_ptr,
 | CV类算子（Cube-Vector，Cube核与Vector核融合计算类算子） | 使用Cube核+Vector核 | 尾轴大小能被512Byte整除 |
 
 【描述】对模型中shape为(2048,3)和(2048,1)Tensor的种种操作，都会因为自动补齐导致性能明显恶化，此时可考虑通过转置操作将对齐轴转到低维，直到store时再转置为原始状态，从而规避自动补齐，优化计算速度。
-同时由于转置操作本身也受自动补齐规则的影响，因此同样需要特殊技巧来规避补齐。这里列出一个“借轴转置”的tip，适用于**tensor.numel() % 256Byte == 0**的场景，具体操作如下：
+下面的借轴转置示例中，张量总字节数是256的倍数。对于PyTorch张量，可用`(tensor.numel() * tensor.element_size()) % 256 == 0`检查。
 
-- 注：VV类算子表示该类算子在运算过程中只使用了Vector Core；CV类算子表示该类算子运算过程中既使用了Cube Core又使用了Vector Core。
+- 注：VV类算子只使用Vector核，CV类算子同时使用Cube核和Vector核；
 - 示例
 
 ```python
 # conv_state = tensor([2048, 3], bfloat16)
-conv_state = tl.load(conv_state_ptr + conv_batch_offs * conv_batch_stride + doffs * 3 + tl.arange(0, 2048 * 3)) # Load as a one-dimensional tensor. The element count is aligned, so no padding is inserted.
+conv_state = tl.load(conv_state_ptr + conv_batch_offs * conv_batch_stride + doffs * 3 + tl.arange(0, 2048 * 3)) # Load the contiguous BF16 elements as a 1D tile.
 conv_state_T = conv_state.reshape(128, 16 * 3).trans().reshape(16, 3 * 128).trans().reshape(3 * 2048,) # Split a factor of 16 from the long dimension (2048) and combine it with the short dimension (3) to align both.
 ```
 
@@ -184,12 +167,14 @@ def pick_kernel(
 
 各指标含义说明：
 
-- **aiv_mte2_time(μs)**：AI Vector（AIV）核上MTE2（Memory Transfer Engine 2）搬运阶段耗时，单位为微秒（μs），反映数据从全局内存搬运到片上内存（UB）的时间开销。
+- **aiv_mte2_time(μs)**：AI Vector（AIV）核上MTE2（Memory Transfer Engine 2）搬运阶段耗时，单位为微秒（μs），反映数据从全局内存搬运到片上内存（UB）的时间开销；
 - **aiv_mte2_ratio**：MTE2搬运时间占算子总执行时间的比例，数值越大说明搬运耗时占比越高，可用于评估搬运与计算的重叠程度。
 
 通过分析表格中的数据可以发现，优化前后的aiv_mte2_time(μs)和aiv_mte2_ratio差距较大，优化方案通过先将大部分数据搬运到UB上，减少小批量数据通过L2搬运到UB的次数，减少了L2搬运到UB上的总时间。
 
 > 注意：优化后的aiv_mte2_time反而更高，这是因为优化方案一次性将大量数据搬运到UB（增加MTE2耗时），但消除了原先通过L2逐条搬运到UB的低效路径，整体性能更优。
+
+<a id="parallel-storage-and-computation"></a>
 
 ### 存算并行
 
@@ -244,9 +229,9 @@ AI Core进行计算的时候要先将数据搬运至片上内存，而片上内�
 
 在Tiling分块优化中，BLOCK_SIZE、BLOCK_SIZE_SUB等分块参数的取值直接影响算子性能，但手动调试参数组合效率低且难以找到最优值。triton.autotune是Triton框架提供的自动调优工具，能遍历预设的参数配置，通过实际运行对比性能，自动选择最优参数组合，是Tiling优化的核心配套手段。
 
-如果你关注Triton Ascend上 `configs=[]` 的推荐用法、自动Tiling的适用边界，可进一步参考 [Triton Ascend autotune使用指南](../autotune_guide.md)。
+如果你关注Triton Ascend上`configs=[]`的推荐用法、自动Tiling的适用边界，可进一步参考[Triton Ascend autotune使用指南](../autotune_guide.md)。
 
-**核心作用**
+#### 核心作用
 
 - 自动遍历参数空间：针对BLOCK_SIZE、BLOCK_SIZE_SUB等constexpr类型的分块参数，批量测试不同取值的性能。
 
@@ -254,38 +239,38 @@ AI Core进行计算的时候要先将数据搬运至片上内存，而片上内�
 
 - 缓存调优结果：调优后的最优配置会被缓存，后续调用算子时直接复用，避免重复调优。
 
-**简单示例**
+#### 简单示例
 
-    ```python
-    import triton
-    import triton.language as tl
+```python
+import triton
+import triton.language as tl
 
-    @triton.autotune(
-    configs=[ # Configurations to benchmark. Use powers of two for the candidate block sizes.
-            triton.Config({'BLOCK_SIZE': 128}),
-            triton.Config({'BLOCK_SIZE': 256}),
-            triton.Config({'BLOCK_SIZE': 512}),
-        ],
-        key=['n_elements'], # Retune when the input dimensions listed in the key change.
-    )
-    @triton.jit
-    def add_kernel(x_ptr, y_ptr, output_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
-        pid = tl.program_id(axis=0)
-        block_start = pid * BLOCK_SIZE
-        offsets = block_start + tl.arange(0, BLOCK_SIZE)
-        mask = offsets < n_elements
+@triton.autotune(
+configs=[ # Configurations to benchmark. Use powers of two for the candidate block sizes.
+        triton.Config({'BLOCK_SIZE': 128}),
+        triton.Config({'BLOCK_SIZE': 256}),
+        triton.Config({'BLOCK_SIZE': 512}),
+    ],
+    key=['n_elements'], # Retune when the input dimensions listed in the key change.
+)
+@triton.jit
+def add_kernel(x_ptr, y_ptr, output_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
+    pid = tl.program_id(axis=0)
+    block_start = pid * BLOCK_SIZE
+    offsets = block_start + tl.arange(0, BLOCK_SIZE)
+    mask = offsets < n_elements
 
-        x = tl.load(x_ptr + offsets, mask=mask)
-        y = tl.load(y_ptr + offsets, mask=mask)
-        output = x + y
-        tl.store(output_ptr + offsets, output, mask=mask)
-    ```
+    x = tl.load(x_ptr + offsets, mask=mask)
+    y = tl.load(y_ptr + offsets, mask=mask)
+    output = x + y
+    tl.store(output_ptr + offsets, output, mask=mask)
+```
 
 注：设置以下环境变量，便可打印出最优参数信息。
 
-    ```bash
-    export TRITON_PRINT_AUTOTUNING=1
-    ```
+```bash
+export TRITON_PRINT_AUTOTUNING=1
+```
 
 ### 进阶：使用max_autotune自动调优
 
@@ -429,7 +414,7 @@ large or block number is more than what user expect due to multi-buffer feature 
     add_kernel[grid](x, y, out, n_elements, BLOCK_SIZE=1024, multibuffer=False)
     ```
 
-    关闭multi-buffer会降低搬运与计算的流水重叠度、可能影响性能，建议仅在UB紧张时使用，并优先通过autotune在多组配置间对比取舍（参见本文档 [存算并行](#存算并行) 章节）。
+    关闭multi-buffer会降低搬运与计算的流水重叠度、可能影响性能，建议仅在UB紧张时使用，并优先通过autotune在多组配置间对比取舍（参见本文档[[存算并行](#存算并行)](#parallel-storage-and-computation)章节）。
 
 4. **重新编译验证。** 重新运行核函数编译或测试用例，确认日志中不再出现`ub overflow`、`MLIRCompilationError`报错，核函数编译通过且输出结果与预期一致，即为解决。若以上步骤全部执行后仍溢出，请对照日志中`requires`与`available`两个数值继续减小分块参数，并核对目标产品的UB规格（见本节末规格表）。
 
@@ -438,8 +423,8 @@ large or block number is more than what user expect due to multi-buffer feature 
 | 预防措施 | 说明 |
 | --- | --- |
 | 编码前估算UB占用 | 单个tile的UB占用（bit）≈ tile元素数 × 每元素字节数 × buffer份数 × 8；实际还需叠加多个中间张量与对齐开销，应预留充足余量。建议BLOCK_SIZE_SUB从1024~4096起步并以autotune实测为准 |
-| 优先使用autotune | 用`triton.autotune`枚举多组BLOCK_SIZE（可含`multibuffer`开关）配置，由运行时自动选择不溢出且性能最优的组合，避免手工反复试错（参见本文档 [Triton Autotune自动调优](#triton-autotune自动调优) 章节） |
-| 关注multi-buffer影响 | 编译器默认开启存算并行（`multiBuffer=True`），多缓冲使UB占用按buffer份数成倍增加；UB紧张时在Config的kwargs字典中设置`multibuffer=False`（参见本文档 [存算并行](#存算并行) 章节） |
+| 优先使用autotune | 用`triton.autotune`枚举多组BLOCK_SIZE（可含`multibuffer`开关）配置，由运行时自动选择不溢出且性能最优的组合，避免手工反复试错（参见本文档[[Triton Autotune自动调优](#triton-autotune自动调优)](#triton-autotune)章节） |
+| 关注multi-buffer影响 | 编译器默认开启存算并行（`multiBuffer=True`），多缓冲使UB占用按buffer份数成倍增加；UB紧张时在Config的kwargs字典中设置`multibuffer=False`（参见本文档[[存算并行](#存算并行)](#parallel-storage-and-computation)章节） |
 | 长序列分批处理 | 当序列长度导致单tile估算占用接近或超过UB上限时，在核函数内用for循环按序列维度分块load/计算/store，避免单次整段搬运 |
 
 UB占用估算示例：65536个float32元素（4Byte）、双缓冲（2份）时，仅该张量即需65536×4×2×8 = 4194304 bit，已超过Atlas A2系列产品可用的1572864 bit；按Atlas A2系列产品1572864 bit上限反推，单个float16张量、双缓冲下的理论上限约49152个元素（1572864÷8÷2÷2 = 49152）。
@@ -452,6 +437,8 @@ UB占用估算示例：65536个float32元素（4Byte）、双缓冲（2份）时
 | Atlas A3系列产品 | 192KB | 512KB |
 | Ascend 950PR&950DT系列产品 | 248KB | 512KB |
 
+<a id="common-single-core-data-computation"></a>
+
 ## 通用单核数据运算
 
 ### 开发目标
@@ -461,7 +448,7 @@ UB占用估算示例：65536个float32元素（4Byte）、双缓冲（2份）时
 ### 开发步骤与要点
 
 1. 确定算子功能
-    - 明确输入/输出张量的形状、数据类型（float16/float32/int32等）。
+    - 明确输入/输出张量的形状、数据类型（float16/float32/int32等）；
     - 确认是否需要广播、边界处理。
 
 2. 编写核函数（kernel）
@@ -522,15 +509,15 @@ UB占用估算示例：65536个float32元素（4Byte）、双缓冲（2份）时
 
     - 块级数据处理：每个计算块负责一小段数据，保证并行性。
 
-    - 边界检查：使用 `mask` 保护 `tl.load`/`tl.store` 避免越界。
+    - 边界检查：使用`mask`保护`tl.load`/`tl.store`避免越界。
 
     - 块大小选择：合理设置block和grid。
 
 4. 性能要点：
 
     （1）访存优化
-    - 保证连续访问。
-    - 使用对齐的stride，避免跨行/跨列跳跃式访问。
+    - 保证连续访问；
+    - 使用对齐的stride，避免跨行/跨列跳跃式访问；
     - 尽量让数据块大小对齐到32Byte边界。
     输入输出buffer在分配时保证对齐，避免访存性能下降。
     例：
@@ -575,7 +562,7 @@ UB占用估算示例：65536个float32元素（4Byte）、双缓冲（2份）时
     ```
 
     （2）子块划分
-    - 将大矩阵分解为小block，每个block在UB内完成计算。
+    - 将大矩阵分解为小block，每个block在UB内完成计算；
     - 子块划分要兼顾访存连续性和计算单元利用率。
     例：
 
@@ -623,26 +610,34 @@ UB占用估算示例：65536个float32元素（4Byte）、双缓冲（2份）时
         tl.store(c, acc, mask=(offs_m[:, None] < M) & (offs_n[None, :] < N))
     ```
 
+<a id="general-multi-dimensional-tensor-tiling"></a>
+
 ## 通用多维张量切分
 
 Triton算子处理多维张量时，核心思想是按维度切分为若干数据块（Block），每个数据块由一个program处理，并行调度到硬件Core执行。本节提供二维与三维张量的典型处理示例。
 
 ### 二维张量切分：以矩阵乘法（GEMM）为例
 
-对于二维矩阵乘法，通常需要在高度（M）和宽度（N）上进行二维切分，并在深度（K）上进行循环迭代。
+对于二维矩阵乘法，沿M和N切分输出，沿K分块累加。示例选取三个维度均有尾块的形状，并用PyTorch校验结果。
 
 ```python
+import torch
+import torch_npu
+import triton
+import triton.language as tl
+
+
 @triton.jit
 def matmul_kernel(a_ptr, b_ptr, c_ptr, M, N, K,
                   stride_am, stride_ak,
                   stride_bk, stride_bn,
                   stride_cm, stride_cn,
                   BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr):
-    # 1. Find this block's coordinates along M and N.
+    # Find this tile's coordinates along M and N.
     pid_m = tl.program_id(0)
     pid_n = tl.program_id(1)
 
-    # 2. Define block pointers with strides for each dimension.
+    # Compute the offsets for A and B using their strides.
     offs_am = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     offs_bn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     offs_k = tl.arange(0, BLOCK_K)
@@ -650,7 +645,7 @@ def matmul_kernel(a_ptr, b_ptr, c_ptr, M, N, K,
     a_ptrs = a_ptr + offs_am[:, None] * stride_am + offs_k[None, :] * stride_ak
     b_ptrs = b_ptr + offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn
 
-    # 3. Accumulate over tiles of the K dimension.
+    # Accumulate over tiles of the K dimension.
     accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
     for k in range(0, K, BLOCK_K):
         a = tl.load(a_ptrs, mask=(offs_am[:, None] < M) & (offs_k[None, :] + k < K), other=0.0)
@@ -660,20 +655,33 @@ def matmul_kernel(a_ptr, b_ptr, c_ptr, M, N, K,
         a_ptrs += BLOCK_K * stride_ak
         b_ptrs += BLOCK_K * stride_bk
 
-    tl.store(c_ptr + offs_am[:, None] * stride_cm + offs_bn[None, :] * stride_cn, accumulator, mask=(offs_am[:, None] < M) & (offs_bn[None, :] < N))
+    tl.store(c_ptr + offs_am[:, None] * stride_cm + offs_bn[None, :] * stride_cn, accumulator,
+             mask=(offs_am[:, None] < M) & (offs_bn[None, :] < N))
+
+
+if __name__ == "__main__":
+    M, N, K = 83, 81, 47
+    a_cpu = torch.randint(-3, 4, (M, K)).to(torch.float16)
+    b_cpu = torch.randint(-3, 4, (K, N)).to(torch.float16)
+    a, b = a_cpu.to("npu"), b_cpu.to("npu")
+    c = torch.empty((M, N), device="npu", dtype=torch.float32)
+    grid = (triton.cdiv(M, 64), triton.cdiv(N, 64))
+    matmul_kernel[grid](a, b, c, M, N, K, *a.stride(), *b.stride(), *c.stride(),
+                        BLOCK_M=64, BLOCK_N=64, BLOCK_K=32)
+    torch.testing.assert_close(c.cpu(), a_cpu.float() @ b_cpu.float(), rtol=0, atol=0)
 ```
 
 **要点**：
 
-- `pid_m` / `pid_n` 分别对应M / N维度上的block编号
+- `pid_m` / `pid_n`分别对应M / N维度上的block编号
 
-- `stride_*` 显式处理多维步长，避免假设连续内存
+- `stride_*`显式处理多维步长，避免假设连续内存
 
 - K维度通过循环分块累加
 
 ### 三维及以上张量切分：以Batched GEMM为例
 
-处理三维张量（如 `[Batch, M, N]`）时，可以将 `Batch` 维度（B）直接映射到Triton的 `Grid` 维度上，或者将其与 `M/N` 维度展平后重新映射。
+处理三维张量（如`[Batch, M, N]`）时，可以将`Batch`维度（B）直接映射到Triton的`Grid`维度上，或者将其与`M/N`维度展平后重新映射。
 
 这种写法按逻辑任务量设置grid，与“固定物理核数”的持久化写法并不冲突：对于逻辑核相互独立且通过IR安全分析的kernel，后端默认开启的AutoBlockify会把多个逻辑Block折叠到物理核上循环执行；如果kernel依赖严格的Block执行顺序，或未通过安全分析，应改用固定`grid=物理核数`并在核内用`for`循环处理多个tile的写法。
 
@@ -702,8 +710,8 @@ def batched_matmul_kernel(a_ptr, b_ptr, c_ptr, M, N, K, B, ...):
 
 **要点**：
 
-- `tl.program_id(2)` 取得Batch维度的索引
+- `tl.program_id(2)`取得Batch维度的索引
 
-- 每个Batch独立计算自己的 `a_batch_ptr` / `b_batch_ptr` / `c_batch_ptr`
+- 每个Batch独立计算自己的`a_batch_ptr` / `b_batch_ptr` / `c_batch_ptr`
 
 - 后续M / N / K维度的切分逻辑与二维GEMM一致

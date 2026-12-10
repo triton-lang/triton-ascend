@@ -50,7 +50,7 @@ Triton Ascend支持源码编译安装，在编译时会下载依赖的第三方�
 
 ## 公网地址声明
 
-下表列出 Triton Ascend 配置文件和脚本中使用的[公网地址](#public-network-addresses)。对象存储和容器镜像仓库按包或镜像路径访问，根地址仅用于识别服务。
+下表列出Triton Ascend配置文件和脚本中使用的[公网地址](#public-network-addresses)。对象存储和容器镜像仓库按包或镜像路径访问，根地址仅用于识别服务。
 
 <a id="public-network-addresses"></a>
 

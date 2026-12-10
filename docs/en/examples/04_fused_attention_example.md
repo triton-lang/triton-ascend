@@ -328,8 +328,8 @@ def test_op(Z, H, N_CTX, HEAD_DIM, causal, dtype, BM, BN):
             scale=sm_scale,
             keep_prob=1.0,
             input_layout="BNSD",
-            pre_tokens=65535,
-            next_tokens=65535,
+            pre_tockens=65535,
+            next_tockens=65535,
             sparse_mode=0,
             )[0]
 
@@ -349,7 +349,7 @@ if __name__ == "__main__":
 
 ## Output
 
-```text
+```output
 [PASSED] Attention shape:(1, 1, 128, 128), BM: 32, BN: 128, dtype: torch.float16
 [PASSED] Attention shape:(1, 1, 128, 128), BM: 64, BN: 128, dtype: torch.bfloat16
 [PASSED] Attention shape:(1, 2, 256, 256), BM: 32, BN: 256, dtype: torch.bfloat16

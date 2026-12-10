@@ -64,7 +64,7 @@ Triton Ascend
 
 确定Python、CANN和TorchNPU软件版本并安装，软件包安装和源码编译安装均需要先完成这一步。
 
-- Python版本选择：py3.10-py3.13均可。
+- Python版本选择：支持3.10-3.13，推荐3.11（详见[版本说明表](./docs/zh/release_note.md#version-compatibility-matrix)）。
 
 - CANN版本选择：可以访问华为昇腾社区官网，根据其提供的<a href="https://www.hiascend.com/cann/download" style="text-decoration: none; color: #0066cc;">社区软件安装指引</a>完成CANN的安装与配置。建议下载安装9.2.0版本。
 
@@ -89,7 +89,7 @@ pip install triton-ascend --extra-index-url=https://mirrors.huaweicloud.com/asce
 pip install triton-ascend --extra-index-url=https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly
 ```
 
-> 注意：若已安装正式版 `triton-ascend`，pip 可能提示 `Requirement already satisfied` 并保留旧版本。请先执行 `pip uninstall -y triton-ascend triton`，或在命令中显式指定 nightly 版本。
+> 注意：若已安装正式版`triton-ascend`，pip可能提示`Requirement already satisfied`并保留旧版本。请先执行`pip uninstall -y triton-ascend triton`，或在命令中显式指定nightly版本。
 
 所有Nightly包可在[历史列表](https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly/triton-ascend/)中查看。
 
@@ -121,7 +121,7 @@ git checkout main
 pip install -e . --extra-index-url=https://repo.huaweicloud.com/repository/pypi/simple
 ```
 
-> 提示：`pip install` 传入 `--no-build-isolation` 参数，可加快无变更构建速度。
+> 提示：`pip install`传入`--no-build-isolation`参数，可加快无变更构建速度。
 
 #### 自定义LLVM构建（可选）
 
@@ -199,7 +199,7 @@ triton-ascend version: 版本号
 ```bash
 git clone https://github.com/triton-lang/triton-ascend.git && cd triton-ascend
 docker build \
---build-arg CANN_BASE_IMAGE=quay.io/ascend/cann:9.1.0-a3-ubuntu22.04-py3.12 \
+--build-arg CANN_BASE_IMAGE=quay.io/ascend/cann:9.2.1-a3-ubuntu22.04-py3.12 \
 -t triton-ascend-image:latest -f ./docker/Dockerfile .
 ```
 
@@ -256,6 +256,6 @@ docker exec -u root -it triton-ascend_container /bin/bash
 
 ## 🤝 社区与贡献
 
-- 欢迎参与Triton-Ascend的开发及代码贡献，详情请参阅 [贡献指南](./docs/zh/community/CONTRIBUTING.md)。
+- 欢迎参与Triton-Ascend的开发及代码贡献，详情请参阅[贡献指南](./docs/zh/community/CONTRIBUTING.md)。
 
 - 请通过[Issue](https://github.com/triton-lang/triton-ascend/issues)来反馈遇到的任何Bug。

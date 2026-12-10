@@ -1,5 +1,7 @@
 # Triton Ascend `do_bench_npu` Guide
 
+## Document Scope
+
 This guide is intended for users who already know how to write Triton kernels and already understand the basic concepts of community `triton.testing.do_bench`. It focuses on the recommended Triton Ascend usage for performance benchmarking on NPU:
 
 - the recommended `do_bench_npu` usage on Triton Ascend;
@@ -14,24 +16,34 @@ On Triton Ascend, the recommended usage is to import and use `do_bench_npu` when
 import torch
 import torch_npu
 import triton
+import triton.language as tl
 from triton.backends.ascend.testing import do_bench_npu
 
-@triton.jit
-def kernel(
-    x_ptr,
-    out_ptr
-):
-    pass
-size = 1024 * 128
-x = torch.randn(size, device='npu')
-out = torch.empty(size, device='npu')
-grid = (1, )
-def fn():
-    kernel[grid](x, out)
 
-ms = do_bench_npu(fn)
-print(f"Kernel execution time: {ms} ms")
+@triton.jit
+def copy_kernel(x_ptr, out_ptr, n, BLOCK_SIZE: tl.constexpr):
+    offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = offsets < n
+    x = tl.load(x_ptr + offsets, mask=mask, other=0.0)
+    tl.store(out_ptr + offsets, x, mask=mask)
+
+
+if __name__ == "__main__":
+    x = torch.randn(128 * 1024 + 1, device="npu")
+    out = torch.full_like(x, float("nan"))
+    block_size = 256
+    grid = (triton.cdiv(x.numel(), block_size),)
+
+    def fn():
+        copy_kernel[grid](x, out, x.numel(), BLOCK_SIZE=block_size)
+
+    fn()
+    torch.testing.assert_close(out, x)
+    ms = do_bench_npu(fn)
+    print(f"Mean copy kernel time: {ms:.4f} ms")
 ```
+
+The example uses a 1D grid to copy the whole input to the output, validates the result, and prints the mean device time per copy in milliseconds.
 
 This means:
 
@@ -163,7 +175,7 @@ In real NPU execution, a single Triton kernel launch might be fragmented into mu
 
 Triton Ascend’s Autotune extension supports switching the performance-collection method used during autotune benchmark. By setting the environment variable `TRITON_BENCH_METHOD="npu"`, the Autotune mechanism will internally call `do_bench_npu` to evaluate candidate configurations.
 
-```python
+```bash
 export TRITON_BENCH_METHOD="npu"
 ```
 

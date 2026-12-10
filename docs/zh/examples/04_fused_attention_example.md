@@ -11,7 +11,7 @@
 1. `_attn_fwd_inner`：执行单个query block与key/value blocks的attention计算（分阶段处理causal mask）
 2. `_attn_fwd`：调度所有query blocks，并管理block指针、accumulator和归一化
 
-并通过PyTorch `autograd.Function` 封装为可调用的 `attention` 函数，与 `torch_npu.npu_fusion_attention` 进行精度对齐验证。
+并通过PyTorch `autograd.Function`封装为可调用的`attention`函数，与`torch_npu.npu_fusion_attention`进行精度对齐验证。
 
 ```python
 import pytest

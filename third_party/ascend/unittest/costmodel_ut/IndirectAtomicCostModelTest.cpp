@@ -1,5 +1,5 @@
-#include "AscendModel/RouteModel/AtomicMemoryCostModel.h"
 #include "AscendModel/RouteModel/Models/IndirectAtomicCostModel.h"
+#include "AscendModel/RouteModel/AtomicMemoryCostModel.h"
 #include "AscendModel/RouteModel/SimdSimtCostModel.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/FileUtilities.h"
@@ -92,8 +92,8 @@ TEST(IndirectAtomicCostModelTest, EnforcesSimtTemplateApplicabilityGates) {
       IndirectAtomicParameters::load(getCanonicalAtomicIndirectProfilePath()));
 
   // 1. StageMode::SIMD lowers via scf.for scalar/slice loops -> must decline.
-  EXPECT_FALSE(IndirectAtomicCostModel::cost(
-      makeIndirectAtomic("add", "i32"), StageMode::SIMD, *params));
+  EXPECT_FALSE(IndirectAtomicCostModel::cost(makeIndirectAtomic("add", "i32"),
+                                             StageMode::SIMD, *params));
 
   // 2. Direct (non-unstructured) atomic -> must decline.
   EXPECT_FALSE(IndirectAtomicCostModel::cost(
@@ -101,16 +101,16 @@ TEST(IndirectAtomicCostModelTest, EnforcesSimtTemplateApplicabilityGates) {
       StageMode::SIMT, *params));
 
   // 3. i8 and i16 (including cas.i16) are unsupported by SIMT fast path.
-  EXPECT_FALSE(IndirectAtomicCostModel::cost(
-      makeIndirectAtomic("add", "i8"), StageMode::SIMT, *params));
-  EXPECT_FALSE(IndirectAtomicCostModel::cost(
-      makeIndirectAtomic("cas", "i16"), StageMode::SIMT, *params));
+  EXPECT_FALSE(IndirectAtomicCostModel::cost(makeIndirectAtomic("add", "i8"),
+                                             StageMode::SIMT, *params));
+  EXPECT_FALSE(IndirectAtomicCostModel::cost(makeIndirectAtomic("cas", "i16"),
+                                             StageMode::SIMT, *params));
 
   // 4. f16 / bf16 cas & exch are unsupported by SIMT fast path.
-  EXPECT_FALSE(IndirectAtomicCostModel::cost(
-      makeIndirectAtomic("cas", "f16"), StageMode::SIMT, *params));
-  EXPECT_FALSE(IndirectAtomicCostModel::cost(
-      makeIndirectAtomic("exch", "bf16"), StageMode::SIMT, *params));
+  EXPECT_FALSE(IndirectAtomicCostModel::cost(makeIndirectAtomic("cas", "f16"),
+                                             StageMode::SIMT, *params));
+  EXPECT_FALSE(IndirectAtomicCostModel::cost(makeIndirectAtomic("exch", "bf16"),
+                                             StageMode::SIMT, *params));
 
   // 5. f16 / bf16 fadd work for both resultUsed == false and true (already
   //    lowered to 32-bit packed ATOM.G.CAS, so resultUsed adds zero delta).
@@ -216,8 +216,10 @@ TEST(IndirectAtomicCostModelTest, AppliesMaskDensityAndBodyExtrapolation) {
   AtomicWorkload halfMasked = makeIndirectAtomic("add", "i32", 2048.0);
   halfMasked.activeElementRatio = 0.5;
   AtomicWorkload full1024 = makeIndirectAtomic("add", "i32", 1024.0);
-  auto estHalf = IndirectAtomicCostModel::cost(halfMasked, StageMode::SIMT, *params);
-  auto estFull = IndirectAtomicCostModel::cost(full1024, StageMode::SIMT, *params);
+  auto estHalf =
+      IndirectAtomicCostModel::cost(halfMasked, StageMode::SIMT, *params);
+  auto estFull =
+      IndirectAtomicCostModel::cost(full1024, StageMode::SIMT, *params);
   ASSERT_TRUE(estHalf.has_value());
   ASSERT_TRUE(estFull.has_value());
   EXPECT_DOUBLE_EQ(estHalf->atomicCycles, estFull->atomicCycles);
@@ -231,7 +233,8 @@ TEST(IndirectAtomicCostModelTest, AppliesMaskDensityAndBodyExtrapolation) {
   ASSERT_TRUE(est8192.has_value());
   EXPECT_GT(est8192->atomicCycles, est4096->atomicCycles);
 
-  // Below min calibrated key on f32 (1024) uses linear rate instead of flat clamp.
+  // Below min calibrated key on f32 (1024) uses linear rate instead of flat
+  // clamp.
   auto estF32_512 = IndirectAtomicCostModel::cost(
       makeIndirectAtomic("fadd", "f32", 512.0), StageMode::SIMT, *params);
   auto estF32_1024 = IndirectAtomicCostModel::cost(
@@ -241,17 +244,19 @@ TEST(IndirectAtomicCostModelTest, AppliesMaskDensityAndBodyExtrapolation) {
   EXPECT_LT(estF32_512->atomicCycles, estF32_1024->atomicCycles);
 }
 
-TEST(IndirectAtomicCostModelTest, FoldsFloatMinMaxSplitPairsAndLegacySerialization) {
+TEST(IndirectAtomicCostModelTest,
+     FoldsFloatMinMaxSplitPairsAndLegacySerialization) {
   auto params = llvm::cantFail(
       IndirectAtomicParameters::load(getCanonicalAtomicIndirectProfilePath()));
   StageModeProfile emptyModeProfile;
 
-  // Triton lowers float atomic_max -> (max, umin) and atomic_min -> (min, umax).
+  // Triton lowers float atomic_max -> (max, umin) and atomic_min -> (min,
+  // umax).
   AtomicWorkload maxSigned = makeIndirectAtomic("max", "i32", 1024.0);
   AtomicWorkload maxUnsigned = makeIndirectAtomic("umin", "i32", 1024.0);
   StageResourceCycles fusedMax;
-  accumulateAtomicWorkloads(fusedMax, {maxSigned, maxUnsigned}, emptyModeProfile,
-                            StageMode::SIMT, params.get());
+  accumulateAtomicWorkloads(fusedMax, {maxSigned, maxUnsigned},
+                            emptyModeProfile, StageMode::SIMT, params.get());
   auto singleF32Max = IndirectAtomicCostModel::cost(
       makeIndirectAtomic("max", "f32", 1024.0), StageMode::SIMT, *params);
   ASSERT_TRUE(singleF32Max.has_value());
@@ -260,8 +265,8 @@ TEST(IndirectAtomicCostModelTest, FoldsFloatMinMaxSplitPairsAndLegacySerializati
   AtomicWorkload minSigned = makeIndirectAtomic("min", "i32", 1024.0);
   AtomicWorkload minUnsigned = makeIndirectAtomic("umax", "i32", 1024.0);
   StageResourceCycles fusedMin;
-  accumulateAtomicWorkloads(fusedMin, {minSigned, minUnsigned}, emptyModeProfile,
-                            StageMode::SIMT, params.get());
+  accumulateAtomicWorkloads(fusedMin, {minSigned, minUnsigned},
+                            emptyModeProfile, StageMode::SIMT, params.get());
   auto singleF32Min = IndirectAtomicCostModel::cost(
       makeIndirectAtomic("min", "f32", 1024.0), StageMode::SIMT, *params);
   ASSERT_TRUE(singleF32Min.has_value());

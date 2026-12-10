@@ -3831,7 +3831,8 @@ llvm::Error StageWorkloadAnalysis::analyze(
   };
   std::vector<bool> foldedStage(partition.stages.size(), false);
   for (size_t i = 0; i < partition.stages.size(); ++i) {
-    if (foldedStage[i] || partition.stages[i].workload.atomicWorkloads.size() != 1)
+    if (foldedStage[i] ||
+        partition.stages[i].workload.atomicWorkloads.size() != 1)
       continue;
     for (size_t j = i + 1; j < partition.stages.size(); ++j) {
       if (foldedStage[j] ||

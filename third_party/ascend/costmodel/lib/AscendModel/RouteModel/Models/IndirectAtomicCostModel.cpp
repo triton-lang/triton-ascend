@@ -97,10 +97,9 @@ double evaluateSlotCycles(const IndirectAtomicSlot &slot, double instances,
                           double elements, double rateOverride = 0.0) {
   const double effectiveRate =
       rateOverride > 0.0 ? rateOverride : slot.logicalElementsPerCycle;
-  const double linear =
-      instances * slot.operationStartupCycles +
-      (instances > 0.0 ? slot.perProgramCycles : 0.0) +
-      (effectiveRate > 0.0 ? elements / effectiveRate : 0.0);
+  const double linear = instances * slot.operationStartupCycles +
+                        (instances > 0.0 ? slot.perProgramCycles : 0.0) +
+                        (effectiveRate > 0.0 ? elements / effectiveRate : 0.0);
   if (rateOverride > 0.0)
     return linear;
   if (slot.bodySystemCyclesByLogicalElements.empty())
@@ -110,9 +109,9 @@ double evaluateSlotCycles(const IndirectAtomicSlot &slot, double instances,
   const double perInstanceLinear =
       slot.operationStartupCycles +
       (effectiveRate > 0.0 ? perInstanceElements / effectiveRate : 0.0);
-  const double body = interpolateBody(slot.bodySystemCyclesByLogicalElements,
-                                      perInstanceElements, effectiveRate,
-                                      perInstanceLinear);
+  const double body =
+      interpolateBody(slot.bodySystemCyclesByLogicalElements,
+                      perInstanceElements, effectiveRate, perInstanceLinear);
   return (instances > 0.0 ? slot.perProgramCycles : 0.0) +
          std::max(1.0, instances) * body;
 }
@@ -139,8 +138,7 @@ int64_t contiguousTailBytes(const AtomicWorkload &atomic, int64_t elemBytes) {
 
 } // namespace
 
-llvm::StringRef
-stringifyIndirectAtomicOpFamily(IndirectAtomicOpFamily family) {
+llvm::StringRef stringifyIndirectAtomicOpFamily(IndirectAtomicOpFamily family) {
   switch (family) {
   case IndirectAtomicOpFamily::HardwareRmw:
     return "hw_rmw";
@@ -208,9 +206,9 @@ llvm::Expected<std::shared_ptr<const IndirectAtomicParameters>>
 IndirectAtomicParameters::load(llvm::StringRef path) {
   auto buffer = llvm::MemoryBuffer::getFile(path);
   if (!buffer)
-    return llvm::createStringError(buffer.getError(),
-                                   "cannot read indirect atomic parameters '%s'",
-                                   path.str().c_str());
+    return llvm::createStringError(
+        buffer.getError(), "cannot read indirect atomic parameters '%s'",
+        path.str().c_str());
   auto parsed = llvm::json::parse(buffer.get()->getBuffer());
   if (!parsed)
     return parsed.takeError();
@@ -298,9 +296,10 @@ IndirectAtomicParameters::findSlot(llvm::StringRef op,
   return nullptr;
 }
 
-const IndirectAtomicSlot *IndirectAtomicParameters::findResultUsedSlot(
-    llvm::StringRef op, IndirectAtomicOpFamily family,
-    llvm::StringRef dtype) const {
+const IndirectAtomicSlot *
+IndirectAtomicParameters::findResultUsedSlot(llvm::StringRef op,
+                                             IndirectAtomicOpFamily family,
+                                             llvm::StringRef dtype) const {
   if (family != IndirectAtomicOpFamily::HardwareRmw)
     return nullptr;
   const std::string keys[] = {
@@ -340,9 +339,9 @@ IndirectAtomicCostModel::cost(const AtomicWorkload &atomic, StageMode mode,
   if (!slot)
     return std::nullopt;
 
-  const double instances =
-      atomic.logicalOperationInstances > 0.0 ? atomic.logicalOperationInstances
-                                             : 1.0;
+  const double instances = atomic.logicalOperationInstances > 0.0
+                               ? atomic.logicalOperationInstances
+                               : 1.0;
   const double elements = atomic.logicalElements * atomic.activeElementRatio;
   const double contention =
       atomic.contentionUnknown ? slot->unknownContentionMultiplier : 1.0;
@@ -351,11 +350,10 @@ IndirectAtomicCostModel::cost(const AtomicWorkload &atomic, StageMode mode,
   const bool hasSingleRate =
       slot->singlePhysicalProgramLogicalElementsPerCycle > 0.0;
   double singleProgramCycles =
-      hasSingleRate
-          ? evaluateSlotCycles(
-                *slot, instances, elements,
-                slot->singlePhysicalProgramLogicalElementsPerCycle)
-          : baseCycles;
+      hasSingleRate ? evaluateSlotCycles(
+                          *slot, instances, elements,
+                          slot->singlePhysicalProgramLogicalElementsPerCycle)
+                    : baseCycles;
 
   double usedDelta = 0.0;
   if (atomic.resultUsed) {

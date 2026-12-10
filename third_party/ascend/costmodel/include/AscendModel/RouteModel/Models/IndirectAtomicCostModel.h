@@ -37,8 +37,7 @@ enum class IndirectAtomicOpFamily {
   SoftwareBitwise, // and, or, xor -> "sw_bitwise"
 };
 
-llvm::StringRef
-stringifyIndirectAtomicOpFamily(IndirectAtomicOpFamily family);
+llvm::StringRef stringifyIndirectAtomicOpFamily(IndirectAtomicOpFamily family);
 
 std::optional<IndirectAtomicOpFamily>
 classifyIndirectAtomicOpFamily(llvm::StringRef op);
@@ -68,8 +67,8 @@ struct IndirectAtomicEstimate {
 };
 
 /// Validated immutable parameter asset for IndirectAtomicCostModel, loaded from
-/// the central profile's `atomic_indirect_profile` reference (schema_version 1),
-/// analogous to IndirectMemoryParameters.
+/// the central profile's `atomic_indirect_profile` reference (schema_version
+/// 1), analogous to IndirectMemoryParameters.
 class IndirectAtomicParameters {
 public:
   std::string contentSha256;
@@ -92,9 +91,9 @@ public:
   /// Look up the additive used-result delta slot. Returns nullptr for
   /// SoftwareCasXchg and SoftwareBitwise (zero delta), and checks
   /// hardware-family keys for HardwareRmw.
-  const IndirectAtomicSlot *
-  findResultUsedSlot(llvm::StringRef op, IndirectAtomicOpFamily family,
-                     llvm::StringRef dtype) const;
+  const IndirectAtomicSlot *findResultUsedSlot(llvm::StringRef op,
+                                               IndirectAtomicOpFamily family,
+                                               llvm::StringRef dtype) const;
 };
 
 class IndirectAtomicCostModel {

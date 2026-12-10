@@ -80,14 +80,12 @@ bool accumulateAtomicWorkload(
   const StageAtomicRate &atomicRate = rate->second;
   // Only the lanes that actually execute issue the atomic; static mask density
   // (unmasked = 1.0) scales the element count used for pricing.
-  const double elements =
-      atomic.logicalElements * atomic.activeElementRatio;
+  const double elements = atomic.logicalElements * atomic.activeElementRatio;
   const double linearBase =
       atomic.logicalOperationInstances * atomicRate.operationStartupCycles +
       elements / atomicRate.logicalElementsPerCycle;
-  const double base =
-      interpolateAtomicBody(atomicRate.bodySystemCyclesByLogicalElements,
-                            elements, linearBase);
+  const double base = interpolateAtomicBody(
+      atomicRate.bodySystemCyclesByLogicalElements, elements, linearBase);
   const double singleProgramRate =
       atomicRate.singlePhysicalProgramLogicalElementsPerCycle > 0.0
           ? atomicRate.singlePhysicalProgramLogicalElementsPerCycle
@@ -100,7 +98,8 @@ bool accumulateAtomicWorkload(
   // Cross-program atomic serialization: extra traffic per additional physical
   // program, proportional to this program's atomic element count.
   const double serialization =
-      static_cast<double>(std::max<int64_t>(0, atomic.physicalProgramCount - 1)) *
+      static_cast<double>(
+          std::max<int64_t>(0, atomic.physicalProgramCount - 1)) *
       elements * atomicRate.perPhysicalProgramElementCycles;
   resources.atomic += (base + serialization) * contention;
   resources.singlePhysicalProgramAtomic +=

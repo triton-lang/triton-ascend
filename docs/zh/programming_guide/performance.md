@@ -1175,8 +1175,8 @@
   - **案例**：FA v8 bwd\_preprocess — 3D block\_ptr融合所有head的归约
   - **案例**：KV Cache — 头维度展平到Grid
 - 8.4计算单元升级融合：Vector → Cube
-  - **问题**：GQA decode场景下（GROUP\_SIZE 个Q head共享一组KV），逐Q head的Vector逐元素乘+归约效率低——每个Q head独立做`qk = tl.sum(q[None, :] * k, axis=...)`，Vector单元逐元素乘+归约，Cube单元空闲
-  - **方案**：将逐Q head的Vector乘法改为按KV head分组的Cube矩阵乘，GROUP\_SIZE个Q head融合为一个矩阵乘的M维度——Cube单元的`mmad`指令一次完成 GROUP\_SIZE 个Q head与KV的点积
+  - **问题**：GQA decode场景下（GROUP\_SIZE个Q head共享一组KV），逐Q head的Vector逐元素乘+归约效率低——每个Q head独立做`qk = tl.sum(q[None, :] * k, axis=...)`，Vector单元逐元素乘+归约，Cube单元空闲
+  - **方案**：将逐Q head的Vector乘法改为按KV head分组的Cube矩阵乘，GROUP\_SIZE个Q head融合为一个矩阵乘的M维度——Cube单元的`mmad`指令一次完成 GROUP\_SIZE个Q head与KV的点积
 
   ```python
   # ── Before: Vector elementwise multiply + reduction (GQA decode) ──

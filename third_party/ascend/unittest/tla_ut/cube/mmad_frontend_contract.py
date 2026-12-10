@@ -160,3 +160,34 @@ def test_transpose_b_split_reduction_accumulates_into_same_l0c(m, constexpr):
                                          dict(init_condition=clear, real_m=m, real_k=k, real_n=128, transpose_a=False,
                                               transpose_b=True, unit_flag_ctrl=None, unit_flag_group_id=None))
     assert len(sem.builder.calls) == 2
+
+
+def test_fp32_l1_bias_is_forwarded_on_initialization():
+    sem = Semantic()
+    bias = buf((128, ), dtype=tl.float32)
+    cube.mmad(buf((32, 64), dtype=tl.float32), buf((64, 128), dtype=tl.float32), buf((32, 128), "l0c"),
+              clear_accum=True, bias=bias, _semantic=sem)
+    assert sem.builder.calls[0][1]["per_channel_bias"] is bias.handle
+
+
+@pytest.mark.parametrize("shape,space,dtype,clear", [
+    ((127, ), "l1", tl.float32, True),
+    ((128, ), "ub", tl.float32, True),
+    ((128, ), "l1", tl.bfloat16, True),
+    ((128, ), "l1", tl.float32, False),
+])
+def test_fp32_l1_bias_rejects_invalid_contract(shape, space, dtype, clear):
+    sem = Semantic()
+    with pytest.raises(ValueError, match="bias"):
+        cube.mmad(buf((32, 64), dtype=tl.float32), buf((64, 128), dtype=tl.float32), buf((32, 128), "l0c"),
+                  clear_accum=clear, bias=buf(shape, space, dtype), _semantic=sem)
+    assert not sem.builder.calls
+
+
+def test_fp32_l1_bias_rejects_noncompact_stride():
+    sem = Semantic()
+    bias = core.buffer(object(), core.buffer_type((128, ), tl.float32, "l1", strides=(2, )))
+    with pytest.raises(ValueError, match="compact physical strides"):
+        cube.mmad(buf((32, 64), dtype=tl.float32), buf((64, 128), dtype=tl.float32), buf((32, 128), "l0c"),
+                  clear_accum=True, bias=bias, _semantic=sem)
+    assert not sem.builder.calls

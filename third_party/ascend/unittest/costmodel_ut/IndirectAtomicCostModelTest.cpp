@@ -112,19 +112,27 @@ TEST(IndirectAtomicCostModelTest, EnforcesSimtTemplateApplicabilityGates) {
   EXPECT_FALSE(IndirectAtomicCostModel::cost(
       makeIndirectAtomic("exch", "bf16"), StageMode::SIMT, *params));
 
-  // 5. f16 / bf16 with resultUsed == true declines; resultUsed == false works.
-  EXPECT_TRUE(IndirectAtomicCostModel::cost(
+  // 5. f16 / bf16 fadd work for both resultUsed == false and true (already
+  //    lowered to 32-bit packed ATOM.G.CAS, so resultUsed adds zero delta).
+  auto f16Unused = IndirectAtomicCostModel::cost(
       makeIndirectAtomic("fadd", "f16", 1024.0, /*resultUsed=*/false),
-      StageMode::SIMT, *params));
-  EXPECT_FALSE(IndirectAtomicCostModel::cost(
+      StageMode::SIMT, *params);
+  auto f16Used = IndirectAtomicCostModel::cost(
       makeIndirectAtomic("fadd", "f16", 1024.0, /*resultUsed=*/true),
-      StageMode::SIMT, *params));
-  EXPECT_TRUE(IndirectAtomicCostModel::cost(
+      StageMode::SIMT, *params);
+  EXPECT_TRUE(f16Unused.has_value());
+  EXPECT_TRUE(f16Used.has_value());
+  EXPECT_DOUBLE_EQ(f16Unused->atomicCycles, f16Used->atomicCycles);
+
+  auto bf16Unused = IndirectAtomicCostModel::cost(
       makeIndirectAtomic("fadd", "bf16", 1024.0, /*resultUsed=*/false),
-      StageMode::SIMT, *params));
-  EXPECT_FALSE(IndirectAtomicCostModel::cost(
+      StageMode::SIMT, *params);
+  auto bf16Used = IndirectAtomicCostModel::cost(
       makeIndirectAtomic("fadd", "bf16", 1024.0, /*resultUsed=*/true),
-      StageMode::SIMT, *params));
+      StageMode::SIMT, *params);
+  EXPECT_TRUE(bf16Unused.has_value());
+  EXPECT_TRUE(bf16Used.has_value());
+  EXPECT_DOUBLE_EQ(bf16Unused->atomicCycles, bf16Used->atomicCycles);
 
   // 6. Trailing contiguous run >= 64 bytes skips SIMT template; < 64B allowed.
   EXPECT_FALSE(IndirectAtomicCostModel::cost(
@@ -190,6 +198,8 @@ TEST(IndirectAtomicCostModelTest, AppliesResultUsedDeltaOnlyToHardwareFamily) {
   // Hardware RMW family pays controlled read-back delta when resultUsed = true.
   EXPECT_GT(price("add", "i32", true), price("add", "i32", false));
   EXPECT_GT(price("fadd", "f32", true), price("fadd", "f32", false));
+  EXPECT_GT(price("umax", "i32", true), price("umax", "i32", false));
+  EXPECT_GT(price("umin", "i32", true), price("umin", "i32", false));
 
   // Software CAS/EXCH and bitwise families pay zero extra resultUsed delta.
   EXPECT_DOUBLE_EQ(price("cas", "i32", true), price("cas", "i32", false));

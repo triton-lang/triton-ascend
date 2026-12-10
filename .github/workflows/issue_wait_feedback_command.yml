@@ -1,0 +1,26 @@
+name: "Add wait-feedback from comment"
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions:
+  issues: write
+
+jobs:
+  add-wait-feedback:
+    # Any signed-in user can apply the label by starting an Issue comment with /wait-feedback.
+    # Pull request comments are ignored. This job uses GITHUB_TOKEN directly, so no
+    # repository_dispatch token is required.
+    if: ${{ github.event.issue.pull_request == null && github.event.comment.user.type == 'User' && startsWith(github.event.comment.body, '/wait-feedback') }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Add wait-feedback label
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          REPO: ${{ github.repository }}
+          ACTOR: ${{ github.event.comment.user.login }}
+        run: |
+          echo "Adding label wait-feedback to issue #${ISSUE_NUMBER} in ${REPO} (comment by ${ACTOR})"
+          gh issue edit "${ISSUE_NUMBER}" --add-label "wait-feedback" --repo "${REPO}"

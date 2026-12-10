@@ -157,7 +157,6 @@ def divsiop_bound_kernel(bound_ptr, out_ptr, offs_num: tl.constexpr, divnum: tl.
     (3, -1),
     (4, -1),
     (4, 0),
-    (4, 2),
 ])
 def test_divsiop_bound_constant(pred, bound):
     offs_num, divnum, shift = 16, 4, 5

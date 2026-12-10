@@ -52,13 +52,13 @@ def kernel(
 - 用户提供的调优参数：`enable_hivm_auto_cv_balance`（2种）、`tile_mix_vector_loop`（2种）；
 - 使用默认值的参数：`set_workspace_multibuffer`（2种）、`tile_mix_cube_loop`（2种）、其他参数各1种。
 
-总配置数量：`2 × 2 × 2 × 2 × 2 = 32`个配置。
+总配置数量：2 × 2 × 2 × 2 × 2 = 32个配置。
 
 > 注：`kernel_type="mixcv"`支持的参数较多，未显式提供的参数会使用默认值参与展开。如果希望某个参数不参与展开，可在基础`Config`的`kwargs`中固定其值。
 >
 > 注意：在上例中，如果基础配置省略`num_stages`，`triton.Config`会使用默认值`3`，超出`max_autotune`允许的范围。可以像上例一样设置`num_stages=2`，也可以在装饰器中传入`num_stages=[1, 2]`覆盖基础配置。
 
-### 2. `max_autotune`与`@triton.autotune`的关系
+### 2. max_autotune与@triton.autotune的关系
 
 `max_autotune`本质上是先调用`get_max_configs`对基础配置进行展开，然后将展开后的配置列表传递给标准的`@triton.autotune`。因此：
 
@@ -202,7 +202,7 @@ enable_hivm_auto_cv_balance=True  # Validation fails.
 
 过多的配置会增加首次调优时间，建议根据实际需要合理控制参数空间。
 
-### 4. 与`configs=[]`的区别
+### 4. 与configs=[]的区别
 
 `max_autotune`与`@triton.autotune(configs=[], ...)`是两种不同的自动调优策略：
 
@@ -242,7 +242,7 @@ def mixed_kernel(...):
 - 用户提供的参数：`num_stages`（2）、`enable_hivm_auto_cv_balance`（2）、`tile_mix_vector_loop`（3）、`tile_mix_cube_loop`（2）
 - 使用默认值的参数：`set_workspace_multibuffer`（默认`[2, 4]` → 2）、其他参数各1
 
-总配置数量：`2 × 2 × 2 × 2 × 3 × 2 = 96`个配置。
+总配置数量：2 × 2 × 2 × 2 × 3 × 2 = 96个配置。
 
 ### 2. 针对cube类型算子的调优
 

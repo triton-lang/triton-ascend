@@ -10,7 +10,7 @@
 
 2. **获取Triton结果**：在昇腾NPU上运行Triton kernel得到计算结果。
 
-3. **对比判断**：使用`torch.testing.assert_close`判断是否满足精度要求
+3. **对比判断**：使用`torch.testing.assert_close`判断是否满足精度要求。
 
 ### 精度对比函数
 
@@ -52,7 +52,7 @@ def compare_precision(cal, ref, rtol=1e-3, atol=1e-3):
     else:
         raise ValueError(f"Unsupported tensor dtype: {tensor_dtype}")
 
-    print(f"dtype: {tensor_dtype} — Precision check passed.")
+    print(f"dtype: {tensor_dtype} - Precision check passed.")
 ```
 
 ### 示例：向量加法（Vector Add）
@@ -134,4 +134,4 @@ test_vector_add(16, torch.float16)
 
 ### 整数类型
 
-整数和布尔类型不允许任何误差，需严格一致。在跨设备比对时，务必确保数据已移至同一设备（如CPU），以避免底层表示差异带来的误判。
+整数和布尔类型不允许任何误差，需严格一致。在跨设备对比时，务必确保数据已移至同一设备（如CPU），以避免底层表示差异带来的误判。

@@ -39,11 +39,11 @@
 
 ### 软件依赖
 
-确定CANN、Python和torch_npu软件版本并安装。其中，可以参考华为昇腾社区官网《[CANN快速安装](https://www.hiascend.com/cann/download)》完成驱动与固件安装。torch_npu的完整安装方法请参考华为昇腾社区官网[《PyTorch安装指南》](https://github.com/Ascend/pytorch/blob/master/docs/zh/installation_guide/quick_install.md)。
+确定CANN、Python和TorchNPU软件版本并安装。其中，可以参考华为昇腾社区官网《[CANN快速安装](https://www.hiascend.com/cann/download)》完成驱动与固件安装。TorchNPU的完整安装方法请参考华为昇腾社区官网[《PyTorch安装指南》](https://github.com/Ascend/pytorch/blob/master/docs/zh/installation_guide/quick_install.md)。
 
 - CANN版本：9.2.0
 - Python版本：3.11（推荐配套版本；支持范围3.10-3.13）
-- torch_npu版本：2.10.0.post7
+- TorchNPU版本：2.10.0.post7
 
 在CANN安装完成后，执行以下命令安装torch_npu（该命令会自动安装对应版本的PyTorch）：
 
@@ -132,7 +132,7 @@ The maximum difference between torch and triton is 0.0
 
 ## 下一步：从样例到完整开发
 
-本页帮助您完成安装与首个样例验证。若希望继续上手算子开发全流程，可按下面路径推进：
+本页帮助用户完成安装与首个样例验证。若希望继续上手算子开发全流程，可按下面路径推进：
 
 1. **算子开发**：按算子类型阅读Vector / Cube / 融合开发教程，再对照典型样例修改Kernel，完成开发、编译、验证闭环；
 2. **自动调优**：使用Autotune比较不同数据分块（Tiling）配置的性能；

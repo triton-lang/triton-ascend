@@ -1,12 +1,12 @@
 # 安装指南
 
-**Triton Ascend**是适配华为昇腾处理器的Triton优化版本，支持为核函数（由主机启动、在设备上执行的函数）自动调优、算子编译及部署能力。支持Atlas A2系列产品、Atlas A3系列产品、Ascend 950PR&950DT系列产品，兼容Triton核心语法，并针对华为昇腾NPU特性进行了深度优化，包括自动解析核函数参数、优化内存访问逻辑、完善安全部署机制等。
+**Triton Ascend**是适配华为昇腾处理器的Triton优化版本，支持为核函数（由主机启动、在设备上执行的函数）提供自动调优、算子编译及部署能力。支持Atlas A2系列产品、Atlas A3系列产品、Ascend 950PR&950DT系列产品，兼容Triton核心语法，并针对华为昇腾NPU特性进行了深度优化，包括自动解析核函数参数、优化内存访问逻辑、完善安全部署机制等。
 
 本指南指导开发者在**Ubuntu**环境下安装**Triton Ascend**，涵盖快速安装、源码安装及镜像安装三种方式，并包含环境验证与常见问题排查。
 
 ## 安装方式概览
 
-本文档提供以下三种安装方式，安装前请先完成[环境准备](#environment-preparation)：
+本指南提供以下三种安装方式，安装前请先完成[环境准备](#environment-preparation)：
 
 - [快速安装](#quick-installation)
 - [源码安装](#install-from-source)
@@ -48,7 +48,7 @@
 
 ### 软件依赖
 
-确定CANN、Python和torch_npu软件版本并安装。如需具体安装步骤，请参考华为昇腾社区官网[《CANN快速安装》](https://www.hiascend.com/cann/download)完成驱动与固件安装。
+确定CANN、Python和torch_npu软件版本并安装。如需具体安装步骤，请参考华为昇腾社区官网《[CANN快速安装](https://www.hiascend.com/cann/download)》完成驱动与固件安装。
 
 - CANN版本：9.2.0
 - Python版本：3.11（推荐配套版本；支持范围3.10-3.13）
@@ -174,7 +174,7 @@ pip install -e . --extra-index-url=https://repo.huaweicloud.com/repository/pypi/
 
 4.2 源码编译：
 
-请参考[shmem项目](https://gitcode.com/cann/shmem) README.md中的[“安装”->“方式三：源码编译”](https://gitcode.com/cann/shmem/blob/v1.7.0/README.md#%E5%AE%89%E8%A3%85:~:text=%E6%96%B9%E5%BC%8F%E4%B8%89%EF%BC%9A%E6%BA%90%E7%A0%81%E7%BC%96%E8%AF%91)章节。
+请参考[shmem项目](https://gitcode.com/cann/shmem) README.md中的[“安装”→“方式三：源码编译”](https://gitcode.com/cann/shmem/blob/v1.7.0/README.md#%E5%AE%89%E8%A3%85:~:text=%E6%96%B9%E5%BC%8F%E4%B8%89%EF%BC%9A%E6%BA%90%E7%A0%81%E7%BC%96%E8%AF%91)章节。
 
 <a id="container-image-installation"></a>
 
@@ -305,7 +305,7 @@ docker run -u 0 -dit --shm-size=512g --name=triton-ascend_container \
 quay.io/ascend/triton:3.6.0-cann9.2.0-torch_npu2.10.0.post7-910b-ubuntu24.04-py3.11 \
 /bin/bash
 
-# The image includes CANN, torch_npu, and Triton Ascend, so the examples are ready to run.
+# The image includes CANN, TorchNPU, and Triton Ascend, so the examples are ready to run.
 docker exec -u root -it triton-ascend_container /bin/bash
 ```
 
@@ -327,7 +327,7 @@ python3 -c "import triton.backends.ascend as ascend;print('triton-ascend version
 
 如果输出：
 
-```output
+```text
 triton-ascend version: 版本号
 ```
 
@@ -345,7 +345,7 @@ python3 third_party/ascend/tutorials/01-vector-add.py
 
 观察到类似的输出即说明环境配置正确：
 
-```output
+```text
 output_torch: tensor([0.8329, 1.0024, 1.3639,  ..., 1.0796, 1.0406, 1.5811], device='npu:0')
 output_triton: tensor([0.8329, 1.0024, 1.3639,  ..., 1.0796, 1.0406, 1.5811], device='npu:0')
 The maximum difference between torch and triton is 0.0
@@ -402,11 +402,11 @@ pip install triton-ascend --extra-index-url=https://mirrors.huaweicloud.com/asce
 
 ## 安装常见问题
 
-### 问题一：安装torch_npu时出现报错“ERROR: No matching distribution found for torch==2.7.1+cpu”
+### 问题一：安装TorchNPU时出现报错“ERROR: No matching distribution found for torch==2.7.1+cpu”
 
 **解决措施**：
 
-可以尝试手动安装Torch后再安装torch_npu：
+可以尝试手动安装Torch后再安装TorchNPU：
 
 ```bash
 pip install torch==2.7.1+cpu --index-url https://download.pytorch.org/whl/cpu

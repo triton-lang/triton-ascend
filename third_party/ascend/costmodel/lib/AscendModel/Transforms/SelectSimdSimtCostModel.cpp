@@ -320,6 +320,7 @@ struct SelectSimdSimtCostModelPass
     SimdSimtCostReport report = std::move(*reportOr);
 
     std::string recommended = stringifySimdSimtCandidate(report.decision).str();
+    std::string selectedCandidate = recommended;
     std::string effective = kBackendDefault.str();
     std::string selectionSource = "backend_default";
     std::string applicationReason;
@@ -359,7 +360,56 @@ struct SelectSimdSimtCostModelPass
         actionSupported = false;
         applicationReason = "scope_superblock_not_materializable";
       }
-    } else if (recommended == kAllSimtOnly && hasExplicitScope) {
+
+      // A mixed route can win the cost model while the backend cannot
+      // materialize any of its SIMT anchors (for example after repricing a
+      // loaded-index gather made a non-anchorable mixed split cheapest).  Fall
+      // back to the cheapest materializable non-mixed candidate instead of the
+      // opaque backend default, which is what the pre-repricing model did.
+      if (!actionSupported &&
+          (applicationReason == "no_materializable_mixed_anchor" ||
+           applicationReason == "analysis_materialization_anchor_mismatch")) {
+        auto fallbackMaterializable = [&](SimdSimtCandidateKind kind,
+                                          int64_t &factor) {
+          if (kind == SimdSimtCandidateKind::AllSIMD) {
+            factor = report.stageModel.allSimd.routeSuperblockFactor;
+          } else if (kind == SimdSimtCandidateKind::AllSIMTOnly) {
+            factor = report.stageModel.allSimt.routeSuperblockFactor;
+            if (factor > 1 && !report.features.autoBlockifyV1Applied &&
+                !options.wholeKernelSuperblockMaterializable)
+              return false;
+          } else {
+            return false;
+          }
+          return factor <= 1 ||
+                 factor * static_cast<int64_t>(options.numWarps) <= 64;
+        };
+
+        bool simdLegal = report.allSimdCandidateLegal;
+        bool simtLegal = report.allSimtOnlyCandidateLegal;
+        int64_t simdFactor = 1;
+        int64_t simtFactor = 1;
+        if (simdLegal)
+          simdLegal = fallbackMaterializable(SimdSimtCandidateKind::AllSIMD,
+                                             simdFactor);
+        if (simtLegal)
+          simtLegal = fallbackMaterializable(SimdSimtCandidateKind::AllSIMTOnly,
+                                             simtFactor);
+
+        const bool useSimt =
+            simtLegal &&
+            (!simdLegal || report.candidateElapsedCosts.allSimtOnly <=
+                               report.candidateElapsedCosts.allSimd);
+        if (useSimt || simdLegal) {
+          selectedCandidate = useSimt ? kAllSimtOnly : kAllSimd;
+          selectedSuperblockFactor = useSimt ? simtFactor : simdFactor;
+          actionSupported = true;
+          applicationReason =
+              useSimt ? "mixed_anchor_unavailable_fallback_all_simt_only"
+                      : "mixed_anchor_unavailable_fallback_all_simd";
+        }
+      }
+    } else if (selectedCandidate == kAllSimtOnly && hasExplicitScope) {
       // Preserve explicit local SIMD/SIMT/cube scope semantics instead of
       // replacing the whole kernel with a pure-SIMT route.
       actionSupported = false;
@@ -373,7 +423,7 @@ struct SelectSimdSimtCostModelPass
       actionSupported = false;
       applicationReason = "superblock_warp_limit_exceeded";
     }
-    if (recommended == kAllSimtOnly && selectedSuperblockFactor > 1 &&
+    if (selectedCandidate == kAllSimtOnly && selectedSuperblockFactor > 1 &&
         !report.features.autoBlockifyV1Applied &&
         !options.wholeKernelSuperblockMaterializable) {
       actionSupported = false;
@@ -381,9 +431,10 @@ struct SelectSimdSimtCostModelPass
     }
 
     if (autoMode && actionSupported) {
-      effective = recommended;
+      effective = selectedCandidate;
       selectionSource = "cpp_cost_model";
-      applicationReason = "minimum_cost_candidate";
+      if (applicationReason.empty())
+        applicationReason = "minimum_cost_candidate";
     } else if (!autoMode) {
       applicationReason = "report_mode";
     } else if (applicationReason.empty()) {
@@ -440,9 +491,9 @@ struct SelectSimdSimtCostModelPass
     reportJSON["source_logical_program_count_hint"] =
         options.sourceLogicalProgramCountHint;
     const StageRoutePlan *selectedRuntimePlan =
-        recommended == kAllSimd       ? &report.stageModel.allSimd
-        : recommended == kAllSimtOnly ? &report.stageModel.allSimt
-                                      : &report.stageModel.mixed;
+        selectedCandidate == kAllSimd       ? &report.stageModel.allSimd
+        : selectedCandidate == kAllSimtOnly ? &report.stageModel.allSimt
+                                            : &report.stageModel.mixed;
     reportJSON["runtime_physical_program_count"] =
         selectedRuntimePlan->runtimePhysicalProgramCount;
     reportJSON["runtime_scheduling_slot_count"] =
@@ -454,8 +505,8 @@ struct SelectSimdSimtCostModelPass
     reportJSON["runtime_loop_iteration_count"] =
         selectedRuntimePlan->runtimeLoopIterationCount;
     const int64_t effectiveRuntimeFactor =
-        recommended == kAllSimd ? 1
-        : recommended == kMixedSimdSimt &&
+        selectedCandidate == kAllSimd ? 1
+        : selectedCandidate == kMixedSimdSimt &&
                 selectedRuntimePlan->runtimeFullGroupCount == 0
             ? 1
             : selectedSuperblockFactor;

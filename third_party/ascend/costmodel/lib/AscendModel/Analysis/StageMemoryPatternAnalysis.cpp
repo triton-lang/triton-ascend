@@ -598,7 +598,9 @@ StageMemoryPatternAnalysis::StageMemoryPatternAnalysis(ModuleOp module) {
       loads.push_back(operation);
     if (name == "tt.store")
       stores.push_back(operation);
-    if (name != "tt.load" && name != "tt.store")
+    const bool isAtomicOp =
+        name == "tt.atomic_rmw" || name == "tt.atomic_cas";
+    if (name != "tt.load" && name != "tt.store" && !isAtomicOp)
       return;
     auto pointer =
         dyn_cast<RankedTensorType>(operation->getOperand(0).getType());

@@ -17,8 +17,10 @@ add_mlir_library(AscendModelRouteModel
   Reduction/ReductionLayoutModel.cpp
   PrefixScan/PrefixScanFormulaModel.cpp
   StageCostModels.cpp
+  AtomicMemoryCostModel.cpp
   Models/ContiguousMemoryCostModel.cpp
   Models/IndirectGatherMemoryCostModel.cpp
+  Models/IndirectAtomicCostModel.cpp
   Models/IndirectMemoryChainCostModel.cpp
   Models/StridedShortCostModel.cpp
   Models/StridedWideCostModel.cpp

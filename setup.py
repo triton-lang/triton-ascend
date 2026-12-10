@@ -28,6 +28,8 @@ from dataclasses import dataclass
 
 import pybind11
 
+# enable-preload
+
 try:
     from setuptools.command.bdist_wheel import bdist_wheel
 except ImportError:

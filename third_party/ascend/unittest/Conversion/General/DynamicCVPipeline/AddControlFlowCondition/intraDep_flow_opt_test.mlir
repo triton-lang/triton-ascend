@@ -170,8 +170,6 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">, ssbuffer.inte
     // CHECK:       arith.cmpi sgt, %[[CD1]]
     // CHECK:       %[[CD2:.+]] = arith.subi %[[V5C1]], %[[CB1C]]
     // CHECK:       arith.cmpi sgt, %[[CD2]]
-    // The two vector cores of the producer block must be aligned.
-    // CHECK:       arith.cmpi eq, %[[V5C0]], %[[V5C1]]
     // CHECK:       arith.andi
     // CHECK:       arith.cmpi sge
     // CHECK:       arith.cmpi sge

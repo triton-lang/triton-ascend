@@ -6,7 +6,7 @@
 - 为多个候选config构造 `costmodel_bench` item；
 - 对每个item调用一次 `costmodel_bench`，并汇总每个config的预测耗时。
 
-比较各配置的预测耗时，适合在 autotune 前快速筛掉预计性能较差的config。示例只使用向量加法Kernel，便于聚焦costmodel的输入和返回值。
+比较各配置的预测耗时，适合在autotune前快速筛掉预计性能较差的config。示例只使用向量加法Kernel，便于聚焦costmodel的输入和返回值。
 
 ## 完整示例
 

@@ -18,7 +18,7 @@ A: `triton-ascend 3.2.0` 及以下不可以。需要先卸载社区Triton，再�
 Triton Ascend 3.2版本在x86与ARM使用不同版本的社区Triton安装包的原因是社区从3.5版本开始才提供ARM版本安装包：x86依赖 `triton==3.2.0`，ARM依赖 `triton==3.5.0`。
 3.6版本后依赖社区同版本Triton。
 
-- 注：若安装Triton Ascend后，再安装依赖Triton的第三方软件包或者上游社区 Triton 本身，将覆盖掉已安装的Triton Ascend目录。此时需要先卸载社区Triton和Triton Ascend，再安装Triton Ascend。
+- 注：若安装Triton Ascend后，再安装依赖Triton的第三方软件包或者上游社区Triton本身，将覆盖掉已安装的Triton Ascend目录。此时需要先卸载社区Triton和Triton Ascend，再安装Triton Ascend。
 
 ```bash
 pip uninstall triton
@@ -48,9 +48,9 @@ A: 请参考 [编译错误调试方法](./debug_guide/debugging.md#debug-compila
 
 A: 可以使用TRITON_DEBUG=1获取详细的调试转储文件，请参考 [调试转储文件（Dump Files）](./debug_guide/debugging.md#debug-dump-files)。
 
-**Q: 能否在kernel中打印中间张量值？tl.device_print是否可用？**
+**Q: 能否在Kernel中打印中间张量值？tl.device_print是否可用？**
 
-A: 可以使用tl.device_print打印kernel中的张量，请参考 [打印调试方法](./debug_guide/debugging.md#debug-printing)。
+A: 可以使用tl.device_print打印Kernel中的张量，请参考 [打印调试方法](./debug_guide/debugging.md#debug-printing)。
 
 ## 5. 开发与贡献
 
@@ -72,7 +72,7 @@ A: 有集成性能分析工具（profiler），请参考 [算子性能调优方�
 
 **Q: 编译时报“UB Overflow”错误，如何解决？**
 
-A: UB Overflow是Triton Ascend开发中常见的问题，请参考 [UB Overflow问题排查指南](./debug_guide/ub_overflow.md)排查问题。如果不知道如何减小每次计算的数据块，降低 UB 占用，可以使用Autotune来自动选择最优配置，Autotune的使用请参考[Triton Ascend autotune使用指南](./autotune_guide.md)。
+A: UB Overflow是Triton Ascend开发中常见的问题，请参考 [UB Overflow问题排查指南](./debug_guide/ub_overflow.md)排查问题。如果不知道如何减小每次计算的数据块，降低UB占用，可以使用Autotune来自动选择最优配置，Autotune的使用请参考[Triton Ascend autotune使用指南](./autotune_guide.md)。
 此外，Ascend 950PR&950DT系列产品上可运行的算子迁移到Atlas A2系列产品、Atlas A3系列产品时，由于UB大小的差异可能导致UB Overflow。如果手动排查不出问题，也可采用Autotune自动选择最优配置。
 
 ## 8. Triton使用限制

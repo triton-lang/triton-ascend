@@ -11,13 +11,13 @@
 - [Cube算子开发](./cube_operator.md) 介绍以 `tl.dot`、矩阵乘、批量矩阵乘为核心的算子。
 - [CV融合算子开发](./cv_fusion_operator.md) 介绍同一个算子中同时存在Cube计算和Vector后处理、归约、Softmax或跨核协同的场景。
 
-简单算子优先参考本仓 [docs/zh/examples/](https://github.com/triton-lang/triton-ascend/tree/main/docs/zh/examples) 和 [third_party/ascend/tutorials/](https://github.com/triton-lang/triton-ascend/tree/main/third_party/ascend/tutorials)；复杂算子优先参考 GitHub 上的 [Ascend/triton-ascend-ops](https://github.com/Ascend/triton-ascend-ops) 中 `tutorial/best_practice/` 的完整优化案例。
+简单算子优先参考本仓 [docs/zh/examples/](https://github.com/triton-lang/triton-ascend/tree/main/docs/zh/examples) 和 [third_party/ascend/tutorials/](https://github.com/triton-lang/triton-ascend/tree/main/third_party/ascend/tutorials)；复杂算子优先参考GitHub上的 [Ascend/triton-ascend-ops](https://github.com/Ascend/triton-ascend-ops) 中 `tutorial/best_practice/` 的完整优化案例。
 
 ## 通用多核任务并行
 
 ### 设置最大硬件核数
 
-在一个Triton算子中，启动网格（grid）定义并行 program 的数量，各 program 通过自己的编号领取一份计算任务。对于GPU而言，其计算核心SM通常是几十到几百量级。但是对于昇腾NPU平台而言，其计算核心AI Core的数量在几十个的量级。\
+在一个Triton算子中，启动网格（grid）定义并行program的数量，各program通过自己的编号领取一份计算任务。对于GPU而言，其计算核心SM通常是几十到几百量级。但是对于昇腾NPU平台而言，其计算核心AI Core的数量在几十个的量级。\
 虽然运行时接口允许下发并发任务数最大为65535，但超过物理核数的部分是通过新一轮的下发来完成的。如果直接将GPU上的Triton算子拿到昇腾平台上运行，这些大量的任务会引入可观的核启动和核初始化时的额外开销，影响到算子性能表现。\
 因此，需要针对昇腾平台特性修改分核逻辑。最推荐的做法是**将分核的数量直接固定为硬件的物理核数**，在核内做更为细致的数据分块。对于逻辑核相互独立且通过IR安全分析的kernel，后端默认开启的AutoBlockify也可以把GPU式逻辑grid折叠到物理核上循环执行（受op黑名单、row coalescing等条件限制）；固定物理核数仍是更可控的持久化写法，未通过安全分析的kernel不会启用该折叠。
 
@@ -203,7 +203,7 @@ Triton Ascend支持两种数据处理模式：存算串行和存算并行。串�
 
 ### Tiling优化
 
-AI Core进行计算的时候要先将数据搬运至片上内存，而片上内存的空间通常远小于AI Core要处理的总数据量，以Atlas 800T A2训练服务器、Atlas 800I A2推理服务器产品为例，片上内存容量为192KB，默认开启doublebuffer特性后容量还会减至原来的一半。因此算子计算时需要对数据进行分块操作，每次只加载处理其中的一小部分数据。
+AI Core进行计算的时候要先将数据搬运至片上内存，而片上内存的空间通常远小于AI Core要处理的总数据量，以Atlas 800T A2训练服务器、Atlas 800I A2推理服务器产品为例，片上内存容量为192KB，默认开启DoubleBuffer特性后容量还会减至原来的一半。因此算子计算时需要对数据进行分块操作，每次只加载处理其中的一小部分数据。
 
 - 示例
 
@@ -257,6 +257,7 @@ AI Core进行计算的时候要先将数据搬运至片上内存，而片上内�
 **简单示例**
 
     ```python
+    import triton
     import triton.language as tl
 
     @triton.autotune(
@@ -299,6 +300,7 @@ max_autotune是专为Ascend NPU设计的扩展装饰器（位于triton.backends.
 
     ```python
     import triton
+    import triton.language as tl
     from triton.backends.ascend.runtime import max_autotune
 
     @max_autotune(
@@ -344,7 +346,7 @@ large or block number is more than what user expect due to multi-buffer feature 
 
 1. **触发阶段：** 该错误发生在核函数编译期——昇腾后端在将MLIR转换为二进制阶段失败，而非程序运行期；编译失败意味着核函数未生成可执行二进制。
 
-2. **直接原因：** 编译器估算单个tile所需UB为3072256 bit，而硬件可用UB上限为1572864 bit（Atlas A2系列产品，即 192 KiB），需求量超出上限1499392 bit（3072256 − 1572864 = 1499392），约为可用容量的1.95倍，因此判定ub overflow。
+2. **直接原因：** 编译器估算单个tile所需UB为3072256 bit，而硬件可用UB上限为1572864 bit（Atlas A2系列产品，即192 KiB），需求量超出上限1499392 bit（3072256 − 1572864 = 1499392），约为可用容量的1.95倍，因此判定ub overflow。
 
 3. **根本原因：** ①块大小参数（如BLOCK_SIZE）过大，单个tile元素数过多；②编译器默认开启multi-buffer存算并行（编译器侧配置项为`multiBuffer=True`，用户在`triton.Config`或kernel launch中通过`multibuffer`参数控制，默认开启），为搬运与计算的流水重叠创建多份张量副本，部分算子需要额外local buffer，使UB占用成倍放大；③核函数内中间张量过多，累积占用超过上限。
 
@@ -356,7 +358,7 @@ large or block number is more than what user expect due to multi-buffer feature 
 | `[ConvertLinalgIRToBinary] encounters error`、`Failed to run BishengHIR pipeline` | 昇腾后端在MLIR到二进制的转换阶段失败 |
 | `ub overflow` | UB（统一缓冲区）溢出：编译期估算的片上缓冲区需求量超过硬件容量上限 |
 | `requires 3072256 bits` | 本次编译中单个tile所需的UB位数：3072256 bit（约375 KB） |
-| `1572864 bits available` | 当前硬件可用UB上限：1572864 bit，即 192 KiB（Atlas A2系列产品） |
+| `1572864 bits available` | 当前硬件可用UB上限：1572864 bit，即192 KiB（Atlas A2系列产品） |
 | `multi-buffer feature is enabled and some ops need extra local buffer` | 编译器提示：multi-buffer（存算并行多缓冲）已开启，部分算子需要额外local buffer副本，会放大UB占用 |
 
 #### 解决步骤
@@ -529,7 +531,7 @@ UB占用估算示例：65536个float32元素（4Byte）、双缓冲（2份）时
     （1）访存优化
     - 保证连续访问。
     - 使用对齐的stride，避免跨行/跨列跳跃式访问。
-    - 尽量让数据块大小对齐到32字节边界。
+    - 尽量让数据块大小对齐到32Byte边界。
     输入输出buffer在分配时保证对齐，避免访存性能下降。
     例：
 
@@ -673,9 +675,9 @@ def matmul_kernel(a_ptr, b_ptr, c_ptr, M, N, K,
 
 处理三维张量（如 `[Batch, M, N]`）时，可以将 `Batch` 维度（B）直接映射到Triton的 `Grid` 维度上，或者将其与 `M/N` 维度展平后重新映射。
 
-> 这种写法按逻辑任务量设置grid，与“固定物理核数”的持久化写法并不冲突：对于逻辑核相互独立且通过IR安全分析的kernel，后端默认开启的AutoBlockify会把多个逻辑Block折叠到物理核上循环执行；如果kernel依赖严格的Block执行顺序，或未通过安全分析，应改用固定`grid=物理核数`并在核内用`for`循环处理多个tile的写法。
+这种写法按逻辑任务量设置grid，与“固定物理核数”的持久化写法并不冲突：对于逻辑核相互独立且通过IR安全分析的kernel，后端默认开启的AutoBlockify会把多个逻辑Block折叠到物理核上循环执行；如果kernel依赖严格的Block执行顺序，或未通过安全分析，应改用固定`grid=物理核数`并在核内用`for`循环处理多个tile的写法。
 
-#### 启动 `Grid` 时增加 `Batch` 维度
+#### 启动Grid时增加Batch维度
 
 ```python
 grid = lambda meta: (triton.cdiv(M, meta['BLOCK_M']), triton.cdiv(N, meta['BLOCK_N']), B)

@@ -6,7 +6,7 @@
 
 ## 基本使用示例
 
-以下示例演示了使用 `max_autotune` 对逐元素计算 exp(x0) + x1 + i 的内核进行自动调优。与社区版 `autotune` 相比，`max_autotune` 还会自动将不同的编译器选项纳入搜索空间，无需用户手动指定。
+以下示例演示了使用 `max_autotune` 对逐元素计算exp(x0) + x1 + i的内核进行自动调优。与社区版 `autotune` 相比，`max_autotune` 还会自动将不同的编译器选项纳入搜索空间，无需用户手动指定。
 
 ```python
 import torch

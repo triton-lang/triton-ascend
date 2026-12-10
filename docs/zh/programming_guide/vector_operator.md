@@ -1,6 +1,6 @@
 # Vector算子开发
 
-Vector 算子由向量核（Vector Core）执行，典型形态包括逐元素计算、行级归约、类型转换、Gather/Scatter、Mask更新以及不含 `tl.dot` 的小型融合算子。开发重点不是把grid切得越细越好，而是在固定物理Vector Core数量的前提下，让每个program在核内循环处理多个数据分块（tile）。
+Vector算子由向量核（Vector Core）执行，典型形态包括逐元素计算、行级归约、类型转换、Gather/Scatter、Mask更新以及不含 `tl.dot` 的小型融合算子。开发重点不是把grid切得越细越好，而是在固定物理Vector Core数量的前提下，让每个program在核内循环处理多个数据分块（tile）。
 
 ## Vector简单算子开发
 
@@ -54,8 +54,8 @@ def add_kernel(x_ptr, y_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
 4. **用扩展语义管理UB内局部数据**：先通过 `import triton.language.extra.cann.extension as extension` 引入扩展模块，再使用 `extension.insert_slice` 合并多行数据，使用 `extension.extract_slice` 取出子块后再分散写回。
 5. **为尾块保留统一Mask**：复杂gather/scatter中同时存在index Mask、column Mask和expert/bin边界，建议分别命名并只在load/store处组合。
 
-下面以 gather 为例估算 UB 用量。调用方提供索引数 `indices_length`、每行列数 `num_columns`、分块宽度上限 `max_block_x` 和每个流水阶段可用的字节数 `ub_budget`。
-数据元素大小 `element_bytes` 与索引大小 `index_bytes` 均以字节为单位，例如 BF16 数据和 INT32 索引分别占 2 和 4 字节。
+下面以gather为例估算UB用量。调用方提供索引数 `indices_length`、每行列数 `num_columns`、分块宽度上限 `max_block_x` 和每个流水阶段可用的字节数 `ub_budget`。
+数据元素大小 `element_bytes` 与索引大小 `index_bytes` 均以字节为单位，例如BF16数据和INT32索引分别占2和4字节。
 
 ```python
 # Query the NPU hardware properties as described in the multi-core task parallelism section.

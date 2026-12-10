@@ -31,10 +31,10 @@ triton_gelu[n, 1, 1](...)  # The first grid dimension specifies the core count. 
 
 `auto-blockify`（`SIMTAutoBlockify` 编译期pass + 配套的运行期cap）通过“编译期视为逻辑、启动期折叠到物理核”消除该限制：
 
-- **编译期**：Triton pass把kernel函数体包进一层 `scf.for`，迭代变量由 `gpu.linear_block_id` 提供。chunk大小 = `ceildiv(logical_block_count, physical_core_count)`，每个物理块依次跑 `chunk` 个逻辑block id。
+- **编译期**：Triton pass把Kernel函数体包进一层 `scf.for`，迭代变量由 `gpu.linear_block_id` 提供。chunk大小 = `ceildiv(logical_block_count, physical_core_count)`，每个物理块依次跑 `chunk` 个逻辑块id。
 - **运行期**：传给launcher的block-count参数从逻辑grid clamp到 `physical_core_count`，与编译期的折叠保持一致。
 
-编译期和运行期共享同一份后端内部策略。自动block mapping由后端统一启用，编译器生成的IR安全标记会排除不适用的kernel。因此，编译期循环包与运行期cap始终同步，不存在kernel按一种模式编译却按另一种模式启动的情形。
+编译期和运行期共享同一份后端内部策略。自动block mapping由后端统一启用，编译器生成的IR安全标记会排除不适用的Kernel。因此，编译期循环包与运行期cap始终同步，不存在Kernel按一种模式编译却按另一种模式启动的情形。
 
 从GPU Triton kernel移植时的注意事项：
 
@@ -65,11 +65,11 @@ triton_gelu[n, 1, 1](...)  # The first grid dimension specifies the core count. 
 
 GELU算子开发示例，使用3种方式计算结果。
 
-`standard_unary`为标准 PyTorch计算；`triton_easy_kernel`为简单Triton实现；`triton_better_kernel`为更高效的Triton实现。
+`standard_unary`为标准PyTorch计算；`triton_easy_kernel`为简单Triton实现；`triton_better_kernel`为更高效的Triton实现。
 
-#### 标准 PyTorch写法
+#### 标准PyTorch写法
 
-输入张量 x0，经过Torch计算实现GELU算子，返回结果值。
+输入张量x0，经过PyTorch计算实现GELU算子，返回结果值。
 
 ```Python
 def standard_unary(x0):
@@ -146,7 +146,7 @@ triton_better_kernel[ncore, 1, 1](x0, out1, x0.numel(), xblock, xblock_sub)
 
 上述内核按两个层次切分输入：
 
-- `tl.program_id(0) * XBLOCK` 给出每个 program 负责的数据块起点。
+- `tl.program_id(0) * XBLOCK` 给出每个program负责的数据块起点。
 - 核内循环每次前进 `XBLOCK_SUB` 个元素，`tl.arange(0, XBLOCK_SUB)` 生成本次迭代的索引。
 - `x_index < xnumel` 同时保护 `tl.load` 和 `tl.store` 的尾部访问。
 
@@ -178,5 +178,5 @@ def get_autotune_config():
 | tile_mix_cube_loop                            | CV算子一个优化项，当前Cube可以切几份      | 默认None；可取单个值，如2、4或8。autotune中可配置候选值                      |
 
 - 注：优化编译选项位于 `third_party/ascend/backend/compiler.py`。
-- 注：CV 融合算子同时使用 Cube 矩阵计算单元和 Vector 向量计算单元。
+- 注：CV融合算子同时使用Cube矩阵计算单元和Vector向量计算单元。
 - 注：当前有效编译选项及废弃名称的迁移方式见 {ref}`编译选项清理与兼容性 <compiler-option-cleanup-and-compatibility>`。

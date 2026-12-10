@@ -652,8 +652,7 @@ class StageCostEvaluator {
 public:
   llvm::Expected<StageCostTable>
   evaluate(const StagePartition &partition, const HardwareProfile &profile,
-           bool collectCalibrationEstimates = true,
-           int64_t wholeKernelProgramsPerSlot = 0) const;
+           bool collectCalibrationEstimates = true) const;
 };
 
 } // namespace mlir::ascend

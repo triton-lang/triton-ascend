@@ -26,7 +26,6 @@
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/FormatVariadic.h"
-#include "llvm/Support/MathExtras.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/SHA256.h"
@@ -3885,13 +3884,8 @@ static llvm::Expected<StageCostModelSummary> evaluateStageModel(
           ? 2
           : 1;
   StageCostEvaluator evaluator;
-  const int64_t wholeKernelProgramsPerSlot =
-      logicalProgramCountHint > 0 && physicalCoreCountHint > 0
-          ? llvm::divideCeil(logicalProgramCountHint, physicalCoreCountHint)
-          : 0;
   auto costTable = evaluator.evaluate(*partition, hardwareProfile,
-                                      options.collectCalibrationEstimates,
-                                      wholeKernelProgramsPerSlot);
+                                      options.collectCalibrationEstimates);
   if (!costTable)
     return costTable.takeError();
   costTable->logicalProgramCountHint = logicalProgramCountHint;

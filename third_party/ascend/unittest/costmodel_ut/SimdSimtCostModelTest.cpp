@@ -2273,47 +2273,40 @@ LogicalStage ordinaryTailStage() {
 }
 } // namespace
 
-TEST(SimdSimtCostModelTest, ShortAlignedTailBitwiseUsesSeparateSimdSlope) {
+TEST(SimdSimtCostModelTest, ShortAlignedTailBitwiseUsesSimdLoweringCosts) {
   using namespace mlir::ascend;
   auto profile = tailMigrationProfile();
   ASSERT_TRUE(profile.reductionProfile);
   const auto &simd =
       profile.reductionProfile->getModeProfile(ReductionMode::SIMD);
   for (const auto *kind : {"and", "or"}) {
-    const auto estimate = [&](llvm::StringRef type, int64_t extent) {
+    const auto estimate = [&](llvm::StringRef type, int64_t rows,
+                              int64_t extent) {
       return estimateTailAxisReductionCycles(
-          {kind, type.str(), {8, extent}, 1, 1}, simd, ReductionMode::SIMD, 4);
+          {kind, type.str(), {rows, extent}, 1, 1}, simd, ReductionMode::SIMD,
+          4);
     };
-    auto shortAligned = estimate("i32", 16);
-    ASSERT_TRUE(shortAligned);
-    EXPECT_NEAR(*shortAligned, 251.8921411, 1e-6);
-    EXPECT_EQ(estimate("i32", 4), 288.0);
-    EXPECT_EQ(estimate("i32", 32), 2976.0);
-    EXPECT_EQ(estimate("i16", 16), 1440.0);
+    EXPECT_EQ(estimate("i32", 1, 8), 48.0);
+    auto unrolled = estimate("i32", 8, 8);
+    ASSERT_TRUE(unrolled);
+    EXPECT_NEAR(*unrolled, 273.868237, 1e-6);
+    auto loop = estimate("i32", 8, 16);
+    ASSERT_TRUE(loop);
+    EXPECT_NEAR(*loop, 514.095955, 1e-6);
+    EXPECT_EQ(estimate("i32", 8, 4), 288.0);
+    EXPECT_EQ(estimate("i32", 8, 32), 2976.0);
+    EXPECT_EQ(estimate("i16", 8, 16), 1440.0);
+    EXPECT_EQ(
+        estimateTailAxisReductionCycles({kind, "i32", {2, 2, 2, 16}, 3, 1},
+                                        simd, ReductionMode::SIMD, 4),
+        1440.0);
   }
 }
 
-TEST(SimdSimtCostModelTest, GroupedSingleCombineTailRetainsShufflePricing) {
+TEST(SimdSimtCostModelTest, GroupedSingleCombineTailUsesFittedCost) {
   using namespace mlir::ascend;
   auto profile = tailMigrationProfile();
   ASSERT_TRUE(profile.reductionProfile);
-  for (const auto *kind : {"sum", "min", "max"}) {
-    const ReductionWorkload oneCombine{kind, "f32", {8, 2}, 1, 1};
-    const ReductionWorkload twoShuffles{kind, "f32", {8, 4}, 1, 1};
-    EXPECT_TRUE(takeReductionResult(estimateReductionCycles(
-        oneCombine, *profile.reductionProfile, ReductionMode::SIMT, 4)));
-    EXPECT_FALSE(takeReductionResult(estimateReductionCycles(
-        oneCombine, *profile.reductionProfile, ReductionMode::SIMT, 4, 8)));
-    EXPECT_FALSE(takeReductionResult(estimateReductionCycles(
-        oneCombine, *profile.reductionProfile, ReductionMode::SIMT, 4, 16)));
-    EXPECT_TRUE(takeReductionResult(estimateReductionCycles(
-        twoShuffles, *profile.reductionProfile, ReductionMode::SIMT, 4, 8)));
-  }
-}
-
-TEST(SimdSimtCostModelTest, GroupedTailPricingRequiresAFullGroup) {
-  using namespace mlir::ascend;
-  auto profile = tailMigrationProfile();
   profile.baseSimtWarpCount = 4;
   profile.maximumSimtEstimationFactor = 2;
   auto stage = ordinaryTailStage();
@@ -2322,34 +2315,51 @@ TEST(SimdSimtCostModelTest, GroupedTailPricingRequiresAFullGroup) {
   stage.workload.reductionWorkloads = {{"sum", "f32", {8, 2}, 1, 1}};
   stage.workload.reductionGeometryCounts = {{{8, 2, 32}, 1}};
   stage.reductionExternalWorkload = stage.workload;
-  StagePartition partition;
-  partition.stages.push_back(std::move(stage));
-  for (int64_t programsPerSlot : {1, 2}) {
-    auto table = StageCostEvaluator().evaluate(partition, profile, true,
-                                               programsPerSlot);
-    ASSERT_TRUE(static_cast<bool>(table))
-        << (table ? "" : llvm::toString(table.takeError()));
-    const auto &implementations = table->stages.front().implementations;
-    auto grouped = llvm::find_if(implementations, [](const auto &cost) {
-      return cost.implementation.mode == StageMode::SIMT &&
-             !cost.implementation.localScope &&
-             cost.implementation.superblockFactor == 2;
-    });
-    ASSERT_NE(grouped, implementations.end());
-    EXPECT_EQ(grouped->calibratedTailReduction, programsPerSlot == 1);
+
+  auto table = takeReductionResult(evaluateOneStage(stage, profile));
+  const auto &implementations = table.stages.front().implementations;
+  auto grouped = llvm::find_if(implementations, [](const auto &cost) {
+    return cost.implementation.mode == StageMode::SIMT &&
+           !cost.implementation.localScope &&
+           cost.implementation.superblockFactor == 2;
+  });
+  ASSERT_NE(grouped, implementations.end());
+  EXPECT_TRUE(grouped->calibratedTailReduction);
+  EXPECT_NEAR(grouped->resources.fittedReductionLatency, 13.489549, 1e-6);
+  const auto &simt =
+      profile.reductionProfile->getModeProfile(ReductionMode::SIMT);
+  const std::tuple<const char *, int64_t, int64_t, double> cases[] = {
+      {"max", 8, 2, 12.869839},      {"min", 8, 2, 12.901988},
+      {"sum", 8, 4, 26.826285},      {"max", 16, 4, 25.715402},
+      {"sum", 8, 16, 95.6619378737},
+  };
+  for (const auto &[kind, rows, extent, expected] : cases) {
+    auto cost = estimateTailAxisReductionCycles(
+        {kind, "f32", {rows, extent}, 1, 1}, simt, ReductionMode::SIMT, 4);
+    ASSERT_TRUE(cost);
+    EXPECT_NEAR(*cost, expected, 1e-6);
   }
 }
 
-TEST(SimdSimtCostModelTest, MiddleSimdSumFitStartsAtAFullVector) {
+TEST(SimdSimtCostModelTest, MiddleSimdShortSumUsesGeometryFit) {
   using namespace mlir::ascend;
   auto profile = tailMigrationProfile();
   ASSERT_TRUE(profile.reductionProfile);
-  EXPECT_FALSE(takeReductionResult(estimateMiddleAxisReductionCycles(
-      {"sum", "f32", {2, 4, 4}, 1, 1}, *profile.reductionProfile,
-      ReductionMode::SIMD, 4)));
-  EXPECT_TRUE(takeReductionResult(estimateMiddleAxisReductionCycles(
-      {"sum", "f32", {2, 8, 4}, 1, 1}, *profile.reductionProfile,
-      ReductionMode::SIMD, 4)));
+  const auto estimate = [&](int64_t outer, int64_t extent, int64_t inner) {
+    return takeReductionResult(estimateMiddleAxisReductionCycles(
+        {"sum", "f32", {outer, extent, inner}, 1, 1}, *profile.reductionProfile,
+        ReductionMode::SIMD, 4));
+  };
+  const std::tuple<int64_t, int64_t, int64_t, double> cases[] = {
+      {8, 2, 1, 85.324302},  {8, 8, 1, 73.840294},      {1, 4, 4, 70.857141},
+      {2, 2, 8, 100.000001}, {2, 4, 4, 216.0},          {2, 4, 8, 225.0},
+      {2, 8, 4, 417.0},      {2, 16, 4, 491.028127221},
+  };
+  for (const auto &[outer, extent, inner, expected] : cases) {
+    auto cost = estimate(outer, extent, inner);
+    ASSERT_TRUE(cost);
+    EXPECT_NEAR(*cost, expected, 1e-6);
+  }
 }
 
 TEST(SimdSimtCostModelTest, OrdinaryTailUsesFrozenFormulaAndRecomputesPath) {

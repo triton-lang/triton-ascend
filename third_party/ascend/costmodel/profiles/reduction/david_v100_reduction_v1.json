@@ -265,8 +265,15 @@
         "rn_short_linear_and_i32": [
           8.0,
           16.0,
-          24.0,
-          2.0991011757467484
+          128.0,
+          22.0,
+          3.25,
+          66.854717,
+          5.246762,
+          2.578741,
+          72.586803,
+          11.507092,
+          2.730097
         ],
         "rn_linear_and_i64": [
           24.0,
@@ -287,8 +294,15 @@
         "rn_short_linear_or_i32": [
           8.0,
           16.0,
-          24.0,
-          2.0991011757467484
+          128.0,
+          22.0,
+          3.25,
+          66.854717,
+          5.246762,
+          2.578741,
+          72.586803,
+          11.507092,
+          2.730097
         ],
         "rn_linear_or_i64": [
           24.0,
@@ -803,11 +817,22 @@
           0.0,
           0.0
         ],
-        "rn_grouped_min_extent_max_f32": [
-          4.0
+        "rn_short_tree_max_f32": [
+          8.0,
+          8.0,
+          0.046188,
+          12.823651,
+          0.021912
         ],
         "rn_alias_max_f32": [
           1.0
+        ],
+        "rn_short_tree_min_f32": [
+          8.0,
+          8.0,
+          0.069047,
+          12.832941,
+          0.039606
         ],
         "rn_alias_min_f32": [
           0.9502550668116568
@@ -1101,8 +1126,12 @@
           0.0,
           0.0
         ],
-        "rn_grouped_min_extent_sum_f32": [
-          4.0
+        "rn_short_tree_sum_f32": [
+          8.0,
+          8.0,
+          0.152813,
+          13.336736,
+          0.000868
         ],
         "rn_alias_sum_f32": [
           1.0
@@ -6385,8 +6414,32 @@
               {
                 "id": "middle_simd_sum_f32_0",
                 "lane_width": 64,
-                "condition": "all_of((K <= 16), (N >= L))",
+                "condition": "all_of((K <= 16), (N > L))",
                 "expression": "add((70.14687531731963 * log2(((O * K) * H))))"
+              },
+              {
+                "id": "middle_simd_sum_f32_short_unit_inner",
+                "lane_width": 64,
+                "condition": "all_of((K <= 16), (N <= L), (H == 1))",
+                "expression": "add(55.47967, (3.730579 * O), (-1.435501 * (O * indicator((K >= 8)))))"
+              },
+              {
+                "id": "middle_simd_sum_f32_short_unit_outer",
+                "lane_width": 64,
+                "condition": "all_of((K <= 16), (N <= L), (H > 1), (O == 1))",
+                "expression": "add(65.142857, (1.428571 * K))"
+              },
+              {
+                "id": "middle_simd_sum_f32_short_pair",
+                "lane_width": 64,
+                "condition": "all_of((K == 2), (N <= L), (H > 1), (O > 1))",
+                "expression": "add(39.666667, (25.166667 * O), (10 * indicator((H > 4))))"
+              },
+              {
+                "id": "middle_simd_sum_f32_short_tree",
+                "lane_width": 64,
+                "condition": "all_of((K > 2), (K <= 16), (N <= L), (H > 1), (O > 1))",
+                "expression": "add(15, (25.125 * (O * K)), (9 * indicator((H > 4))))"
               },
               {
                 "id": "middle_simd_sum_f32_1",

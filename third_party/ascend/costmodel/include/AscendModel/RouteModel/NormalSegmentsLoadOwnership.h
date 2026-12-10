@@ -21,43 +21,22 @@ struct LoadBundle {
   int64_t activeRows = 4;
   int64_t activeColumns = 16;
 };
-inline bool f32Tile(Value v) {
-  auto t = dyn_cast<RankedTensorType>(v.getType());
-  return t && t.getRank() == 2 && t.getDimSize(0) == 4 &&
-         t.getDimSize(1) == 16 && t.getElementType().isF32() &&
-         !t.getEncoding();
-}
 inline bool calibratedTile(Value v) {
   auto t = dyn_cast<RankedTensorType>(v.getType());
-  return t && t.getRank() == 2 && t.getDimSize(0) == 4 &&
-         t.getDimSize(1) == 16 &&
-         (t.getElementType().isF32() || t.getElementType().isF16() ||
-          t.getElementType().isBF16() ||
-          t.getElementType().isSignlessInteger(32) ||
-          t.getElementType().isSignlessInteger(8) ||
-          t.getElementType().isSignlessInteger(64)) &&
-         !t.getEncoding();
+  return t && !t.getEncoding() && admittedCalibratedPayloadTile(v, 4, 16);
 }
-inline bool floatZero(Value v) {
+inline bool calibratedZero(Value v) {
   auto op = dyn_cast_or_null<arith::ConstantOp>(def(v));
   if (!op)
     return false;
-  auto a = dyn_cast<DenseFPElementsAttr>(op.getValue());
-  return a && a.isSplat() && a.getSplatValue<llvm::APFloat>().isZero();
-}
-inline bool calibratedZero(Value v) {
-  if (floatZero(v))
-    return true;
+  if (auto a = dyn_cast<DenseFPElementsAttr>(op.getValue()))
+    return a.isSplat() && a.getSplatValue<llvm::APFloat>().isZero();
   auto t = dyn_cast<RankedTensorType>(v.getType());
-  auto op = dyn_cast_or_null<arith::ConstantOp>(def(v));
-  if (!t ||
-      (!t.getElementType().isSignlessInteger(32) &&
-       !t.getElementType().isSignlessInteger(8) &&
-       !t.getElementType().isSignlessInteger(64)) ||
-      !op)
-    return false;
   auto a = dyn_cast<DenseIntElementsAttr>(op.getValue());
-  return a && a.isSplat() && a.getSplatValue<llvm::APInt>().isZero();
+  return t && a && a.isSplat() && a.getSplatValue<llvm::APInt>().isZero() &&
+         (t.getElementType().isSignlessInteger(32) ||
+          t.getElementType().isSignlessInteger(8) ||
+          t.getElementType().isSignlessInteger(64));
 }
 inline bool defaultLoad(Operation *op) {
   auto x = dyn_cast_or_null<triton::LoadOp>(op);
@@ -77,19 +56,12 @@ prepare(ModuleOp module, Operation *target, const StagePartition &original,
       !original.operationOwnershipComplete || original.stages.empty() ||
       implementations.size() != original.stages.size())
     return reject("Load_target_or_partition_outside_calibrated_normal_full");
-  Block *block = target->getBlock();
-  Operation *fn = block ? block->getParentOp() : nullptr;
-  if (!named(fn, "tt.func") || fn->getNumRegions() != 1 ||
-      !fn->getRegion(0).hasOneBlock() || block->getNumArguments() != 3)
-    return reject("Load_requires_single_three_pointer_entry");
-  auto callable = dyn_cast<FunctionOpInterface>(fn);
-  if (!callable)
-    return reject("Load_entry_argument_metadata_missing");
-  for (unsigned i = 0; i < 3; ++i) {
-    auto p = dyn_cast<triton::PointerType>(block->getArgument(i).getType());
-    if (!p || p.getAddressSpace() != 1 || !callable.getArgAttrs(i).empty())
-      return reject("Load_unqualified_argument_space_or_metadata");
-  }
+  llvm::DenseMap<Operation *, unsigned> oldOwner;
+  auto blockOrErr = validateThreePointerEntryAndOwners(
+      target, original, implementations, /*requireSimdF1=*/true, oldOwner);
+  if (!blockOrErr)
+    return blockOrErr.takeError();
+  Block *block = *blockOrErr;
   auto xType = dyn_cast<triton::PointerType>(block->getArgument(0).getType());
   auto iType = dyn_cast<triton::PointerType>(block->getArgument(1).getType());
   auto oType = dyn_cast<triton::PointerType>(block->getArgument(2).getType());
@@ -98,39 +70,7 @@ prepare(ModuleOp module, Operation *target, const StagePartition &original,
   if (xType.getPointeeType() != payloadType ||
       !iType.getPointeeType().isSignlessInteger(32) ||
       oType.getPointeeType() != payloadType)
-    return reject("Load_exact_admitted_F32_F16_I32_or_U8_payload_IndexI32_same_"
-                  "payload_entry_required");
-  llvm::DenseMap<Operation *, unsigned> oldOwner;
-  for (unsigned i = 0; i < original.stages.size(); ++i) {
-    auto &s = original.stages[i];
-    auto &impl = implementations[i];
-    if (!impl.isValid() || impl.localScope || impl.mode != StageMode::SIMD ||
-        impl.superblockFactor != 1 || impl.aivSubblocks != 1 ||
-        s.iterationCount != 1 || !s.enclosingLoopStages.empty() ||
-        s.features.hasLoop || s.features.hasLoopCarriedDataDependency)
-      return reject("Load_requires_uniform_loopfree_SIMD_F1");
-    bool partial =
-        s.scheduleKind == StageScheduleKind::PartiallyDependent &&
-        s.costModelKind == StageCostModelKind::PartialContinuousTileMemory &&
-        s.operations.size() == 1 && s.operations.front() == target;
-    if (s.scheduleKind != StageScheduleKind::StraightLine && !partial)
-      return reject("Load_unqualified_schedule");
-    for (Operation *op : s.operations) {
-      if (!op || op->getBlock() != block || op->getNumRegions() ||
-          op->getNumSuccessors() || oldOwner.count(op))
-        return reject("Load_duplicate_or_nonlocal_owner");
-      oldOwner[op] = i;
-      for (Type ty : op->getOperandTypes())
-        if (auto t = dyn_cast<RankedTensorType>(ty); t && t.getEncoding())
-          return reject("Load_unknown_tensor_encoding");
-      for (Type ty : op->getResultTypes())
-        if (auto t = dyn_cast<RankedTensorType>(ty); t && t.getEncoding())
-          return reject("Load_unknown_tensor_encoding");
-    }
-  }
-  if (int64_t(oldOwner.size()) != original.modeledOperationCount ||
-      !oldOwner.count(target))
-    return reject("Load_incomplete_owner_map");
+    return reject("Load_exact_admitted_payload_IndexI32_entry_required");
   Operation *sink = nullptr;
   SmallVector<Operation *> loads;
   for (Operation &op : *block) {
@@ -233,65 +173,14 @@ prepare(ModuleOp module, Operation *target, const StagePartition &original,
       outExpanded->getNumOperands() != 1 ||
       outExpanded->getOperand(0) != rowRange)
     return reject("Load_output_must_share_original_row_range");
-  llvm::DenseSet<Operation *> ancestors, covered;
-  std::function<llvm::Error(Value)> visit = [&](Value value) -> llvm::Error {
-    Operation *op = def(value);
-    if (!op)
-      return value.getParentBlock() == block
-                 ? llvm::Error::success()
-                 : reject("Load_cross_region_argument");
-    if (op->getBlock() != block)
-      return reject("Load_cross_region_definition");
-    if (named(op, "tt.load"))
-      return op == indexLoad ? llvm::Error::success()
-                             : reject("Load_unexpected_memory_ancestor");
-    if (!pure(op))
-      return reject("Load_unknown_inverse_operation");
-    if (!ancestors.insert(op).second)
-      return llvm::Error::success();
-    for (Value x : op->getOperands())
-      if (auto e = visit(x))
-        return e;
-    return llvm::Error::success();
-  };
-  for (Value v : target->getOperands())
-    if (auto e = visit(v))
-      return std::move(e);
-  llvm::DenseMap<Operation *, bool> memo;
-  llvm::DenseSet<Operation *> active;
-  bool badUser = false;
-  std::function<bool(Operation *)> exclusive = [&](Operation *op) {
-    if (op == target)
-      return true;
-    if (auto p = memo.find(op); p != memo.end())
-      return p->second;
-    if (!active.insert(op).second) {
-      badUser = true;
-      return false;
-    }
-    bool yes = !op->use_empty();
-    for (Operation *u : op->getUsers()) {
-      if (u->getBlock() != block || u->getNumRegions()) {
-        badUser = true;
-        yes = false;
-      } else if (u == indexLoad || u == sink)
-        yes = false;
-      else if (u != target && !pure(u)) {
-        badUser = true;
-        yes = false;
-      } else if (!exclusive(u))
-        yes = false;
-    }
-    active.erase(op);
-    memo[op] = yes;
-    return yes;
-  };
-  covered.insert(target);
-  for (Operation *op : ancestors)
-    if (exclusive(op))
-      covered.insert(op);
-  if (badUser)
-    return reject("Load_unsupported_shared_forward_user");
+  SmallVector<Value> roots(target->getOperands().begin(),
+                           target->getOperands().end());
+  auto coveredOrErr = collectExclusiveCoveredOps(
+      block, target, roots, [&](Operation *op) { return op == indexLoad; },
+      [&](Operation *u) { return u == indexLoad || u == sink; });
+  if (!coveredOrErr)
+    return coveredOrErr.takeError();
+  llvm::DenseSet<Operation *> covered = std::move(*coveredOrErr);
   for (Operation *op :
        {targetPtr, rowBroadcast, rowPtr, def(rowPtr->getOperand(0)), mul,
         def(mul->getOperand(1)), indexExpanded, def(target->getOperand(2))})
@@ -370,56 +259,9 @@ prepare(ModuleOp module, Operation *target, const StagePartition &original,
   if (p.modeledOperationCount != original.modeledOperationCount ||
       owner.size() != oldOwner.size())
     return reject("Load_compressed_union_not_exact");
-  for (LogicalStage &s : p.stages) {
-    llvm::DenseSet<Operation *> local;
-    llvm::DenseSet<Value> in, out;
-    for (Operation *op : s.operations)
-      local.insert(op);
-    s.liveIns.clear();
-    s.liveOuts.clear();
-    s.liveInBytes = s.liveOutBytes = 0;
-    for (Operation *op : s.operations) {
-      for (Value v : op->getOperands())
-        if (!local.contains(def(v)) && in.insert(v).second)
-          s.liveIns.push_back(v);
-      for (Value v : op->getResults())
-        for (Operation *u : v.getUsers())
-          if (!local.contains(u) && out.insert(v).second)
-            s.liveOuts.push_back(v);
-    }
-    for (Value v : s.liveIns) {
-      auto b = tensorBytes(v);
-      if (!b || s.liveInBytes > INT64_MAX - *b)
-        return reject("Load_unknown_livein");
-      s.liveInBytes += *b;
-    }
-    for (Value v : s.liveOuts) {
-      auto b = tensorBytes(v);
-      if (!b || s.liveOutBytes > INT64_MAX - *b)
-        return reject("Load_unknown_liveout");
-      s.liveOutBytes += *b;
-    }
-  }
-  std::map<std::pair<unsigned, unsigned>, llvm::DenseSet<Value>> edges;
-  for (unsigned j = 0; j < p.stages.size(); ++j)
-    for (Operation *op : p.stages[j].operations)
-      for (Value v : op->getOperands())
-        if (auto f = owner.find(def(v)); f != owner.end() && f->second != j)
-          edges[{f->second, j}].insert(v);
-  if (auto e = StageWorkloadAnalysis().analyze(
-          p, options.logicalProgramCountHint, patterns))
+  if (auto e = rebuildSsaBoundaries(p))
     return std::move(e);
-  if (auto e = StageFeatureAnalysis().analyze(p, patterns))
-    return std::move(e);
-  if (auto e = StageKindClassifier().analyze(p, options.tinyDotFlopsMax))
-    return std::move(e);
-  for (auto &stage : p.stages)
-    for (auto &pattern : stage.workload.addressPatterns)
-      pattern.stageId = stage.id;
-  if (auto e = StageModeLegalityAnalysis().analyze(
-          p, options.maximumSuperblockFactor,
-          options.scopeSuperblockMaterializable,
-          options.maximumScopeSuperblockFactor))
+  if (auto e = analyzeFilteredPartition(p, options, patterns))
     return std::move(e);
   if (auto e = SimtRegisterPressureAnalysis().analyze(module, p, actualWarps))
     return std::move(e);
@@ -428,23 +270,8 @@ prepare(ModuleOp module, Operation *target, const StagePartition &original,
   if (auto e = StageResourceLegalityAnalysis().applySimtUbCapacity(
           p, actualUsableSimtUB))
     return std::move(e);
-  // Generate edge names only after Classifier has assigned final stage IDs.
-  for (const auto &e : edges) {
-    StageDependency d;
-    d.sourceStage = p.stages[e.first.first].id;
-    d.targetStage = p.stages[e.first.second].id;
-    d.kind = StageDependencyKind::IntraIterationData;
-    d.iterationDistance = 0;
-    d.carriedValueIndex = 0;
-    d.carriedValueName = "inter_stage_ssa";
-    for (Value v : e.second) {
-      auto b = tensorBytes(v);
-      if (!b || d.carriedValueBytes > INT64_MAX - *b)
-        return reject("Load_unknown_edge_bytes");
-      d.carriedValueBytes += *b;
-    }
-    p.dependencies.push_back(std::move(d));
-  }
+  if (auto e = rebuildInterStageDependencies(p, owner))
+    return std::move(e);
   if (auto e = StagePartitionVerifier().verify(p))
     return std::move(e);
   if (p.stages[result.targetNode].workload.paysKernelSetup)

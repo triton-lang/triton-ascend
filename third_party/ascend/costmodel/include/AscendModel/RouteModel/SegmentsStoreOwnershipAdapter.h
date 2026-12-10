@@ -173,6 +173,206 @@ inline std::optional<int64_t> tensorBytes(Value value) {
   return int64_t((n * bits + 7) / 8);
 }
 
+inline llvm::Error analyzeFilteredPartition(
+    StagePartition &part, const StagePartitionerOptions &options,
+    const StageMemoryPatternAnalysis *memoryPatterns) {
+  if (auto error = StageWorkloadAnalysis().analyze(
+          part, options.logicalProgramCountHint, memoryPatterns))
+    return error;
+  if (auto error = StageFeatureAnalysis().analyze(part, memoryPatterns))
+    return error;
+  if (auto error =
+          StageKindClassifier().analyze(part, options.tinyDotFlopsMax))
+    return error;
+  for (auto &stage : part.stages)
+    for (auto &pattern : stage.workload.addressPatterns)
+      pattern.stageId = stage.id;
+  return StageModeLegalityAnalysis().analyze(
+      part, options.maximumSuperblockFactor,
+      options.scopeSuperblockMaterializable,
+      options.maximumScopeSuperblockFactor);
+}
+
+inline llvm::Error rebuildSsaBoundaries(StagePartition &part) {
+  for (LogicalStage &stage : part.stages) {
+    llvm::DenseSet<Operation *> local(stage.operations.begin(),
+                                      stage.operations.end());
+    llvm::DenseSet<Value> in, out;
+    stage.liveIns.clear();
+    stage.liveOuts.clear();
+    stage.liveInBytes = 0;
+    stage.liveOutBytes = 0;
+    for (Operation *op : stage.operations) {
+      for (Value value : op->getOperands())
+        if (!local.contains(def(value)) && in.insert(value).second)
+          stage.liveIns.push_back(value);
+      for (Value value : op->getResults())
+        for (Operation *user : value.getUsers())
+          if (!local.contains(user) && out.insert(value).second)
+            stage.liveOuts.push_back(value);
+    }
+    for (Value value : stage.liveIns) {
+      auto bytes = tensorBytes(value);
+      if (!bytes || stage.liveInBytes > INT64_MAX - *bytes)
+        return reject("unsupported_live_in_tensor_bytes");
+      stage.liveInBytes += *bytes;
+    }
+    for (Value value : stage.liveOuts) {
+      auto bytes = tensorBytes(value);
+      if (!bytes || stage.liveOutBytes > INT64_MAX - *bytes)
+        return reject("unsupported_live_out_tensor_bytes");
+      stage.liveOutBytes += *bytes;
+    }
+  }
+  return llvm::Error::success();
+}
+
+inline llvm::Error rebuildInterStageDependencies(
+    StagePartition &part, const llvm::DenseMap<Operation *, unsigned> &owner) {
+  std::map<std::pair<unsigned, unsigned>, llvm::DenseSet<Value>> pairValues;
+  for (unsigned j = 0; j < part.stages.size(); ++j)
+    for (Operation *op : part.stages[j].operations)
+      for (Value value : op->getOperands())
+        if (auto found = owner.find(def(value));
+            found != owner.end() && found->second != j)
+          pairValues[{found->second, j}].insert(value);
+  for (const auto &entry : pairValues) {
+    StageDependency edge;
+    edge.sourceStage = part.stages[entry.first.first].id;
+    edge.targetStage = part.stages[entry.first.second].id;
+    edge.kind = StageDependencyKind::IntraIterationData;
+    edge.iterationDistance = 0;
+    edge.carriedValueIndex = 0;
+    edge.carriedValueName = "inter_stage_ssa";
+    for (Value value : entry.second) {
+      auto bytes = tensorBytes(value);
+      if (!bytes || edge.carriedValueBytes > INT64_MAX - *bytes)
+        return reject("unsupported_dependency_tensor_bytes");
+      edge.carriedValueBytes += *bytes;
+    }
+    part.dependencies.push_back(std::move(edge));
+  }
+  return llvm::Error::success();
+}
+
+inline llvm::Expected<llvm::DenseSet<Operation *>> collectExclusiveCoveredOps(
+    Block *block, Operation *target, llvm::ArrayRef<Value> roots,
+    llvm::function_ref<bool(Operation *)> isAllowedLoadAncestor,
+    llvm::function_ref<bool(Operation *)> isAllowedSharedUser) {
+  llvm::DenseSet<Operation *> ancestors, covered, active;
+  std::function<llvm::Error(Value)> visit = [&](Value value) -> llvm::Error {
+    Operation *op = def(value);
+    if (!op)
+      return value.getParentBlock() == block ? llvm::Error::success()
+                                             : reject("cross_region_argument");
+    if (op->getBlock() != block)
+      return reject("cross_region_definition");
+    if (named(op, "tt.load"))
+      return isAllowedLoadAncestor(op)
+                 ? llvm::Error::success()
+                 : reject("unexpected_memory_ancestor");
+    if (!pure(op))
+      return reject("unsupported_inverse_closure_operation");
+    if (!ancestors.insert(op).second)
+      return llvm::Error::success();
+    for (Value operand : op->getOperands())
+      if (auto error = visit(operand))
+        return error;
+    return llvm::Error::success();
+  };
+  for (Value root : roots)
+    if (auto error = visit(root))
+      return std::move(error);
+  llvm::DenseMap<Operation *, bool> memo;
+  bool unsupportedUser = false;
+  std::function<bool(Operation *)> exclusive = [&](Operation *op) {
+    if (op == target)
+      return true;
+    if (auto it = memo.find(op); it != memo.end())
+      return it->second;
+    if (!active.insert(op).second) {
+      unsupportedUser = true;
+      return false;
+    }
+    bool yes = !op->use_empty();
+    for (Operation *user : op->getUsers()) {
+      if (user->getBlock() != block || user->getNumRegions()) {
+        unsupportedUser = true;
+        yes = false;
+      } else if (isAllowedSharedUser(user)) {
+        yes = false;
+      } else if (user != target && !pure(user)) {
+        unsupportedUser = true;
+        yes = false;
+      } else if (!exclusive(user)) {
+        yes = false;
+      }
+    }
+    active.erase(op);
+    memo[op] = yes;
+    return yes;
+  };
+  covered.insert(target);
+  for (Operation *op : ancestors)
+    if (exclusive(op))
+      covered.insert(op);
+  if (unsupportedUser)
+    return reject("unsupported_or_cross_region_forward_consumer");
+  return covered;
+}
+
+inline llvm::Expected<Block *> validateThreePointerEntryAndOwners(
+    Operation *target, const StagePartition &original,
+    llvm::ArrayRef<StageImplementation> impls, bool requireSimdF1,
+    llvm::DenseMap<Operation *, unsigned> &oldOwner) {
+  Block *block = target->getBlock();
+  Operation *fn = block ? block->getParentOp() : nullptr;
+  auto callable = dyn_cast_or_null<FunctionOpInterface>(fn);
+  if (!named(fn, "tt.func") || !callable || fn->getNumRegions() != 1 ||
+      !fn->getRegion(0).hasOneBlock() || block->getNumArguments() != 3)
+    return reject("requires_single_three_pointer_entry");
+  for (unsigned i = 0; i < 3; ++i) {
+    auto p = dyn_cast<triton::PointerType>(block->getArgument(i).getType());
+    if (!p || p.getAddressSpace() != 1 || !callable.getArgAttrs(i).empty())
+      return reject("unqualified_entry_argument_space_or_metadata");
+  }
+  const StageImplementation uniform = impls.front();
+  for (unsigned i = 0; i < original.stages.size(); ++i) {
+    const auto &s = original.stages[i];
+    const auto &impl = impls[i];
+    if (!impl.isValid() || impl.localScope || impl.aivSubblocks != 1 ||
+        impl.mode != uniform.mode ||
+        impl.superblockFactor != uniform.superblockFactor ||
+        (requireSimdF1 &&
+         (impl.mode != StageMode::SIMD || impl.superblockFactor != 1 ||
+          s.features.hasLoop || s.features.hasLoopCarriedDataDependency)))
+      return reject("whole_original_route_not_uniform_mode_and_factor");
+    const bool partial =
+        s.scheduleKind == StageScheduleKind::PartiallyDependent &&
+        s.costModelKind == StageCostModelKind::PartialContinuousTileMemory &&
+        s.operations.size() == 1 && s.operations.front() == target &&
+        !s.features.hasLoop && !s.features.hasLoopCarriedDataDependency;
+    if ((s.scheduleKind != StageScheduleKind::StraightLine && !partial) ||
+        s.iterationCount != 1 || !s.enclosingLoopStages.empty())
+      return reject("region_or_recurrence_schedule_unsupported");
+    for (Operation *op : s.operations) {
+      if (!op || op->getBlock() != block || op->getNumRegions() ||
+          op->getNumSuccessors() || !oldOwner.try_emplace(op, i).second)
+        return reject("duplicate_or_cross_region_ownership");
+      for (Type ty : op->getOperandTypes())
+        if (auto t = dyn_cast<RankedTensorType>(ty); t && t.getEncoding())
+          return reject("unqualified_ranked_tensor_layout_encoding");
+      for (Type ty : op->getResultTypes())
+        if (auto t = dyn_cast<RankedTensorType>(ty); t && t.getEncoding())
+          return reject("unqualified_ranked_tensor_layout_encoding");
+    }
+  }
+  if (!oldOwner.count(target) ||
+      int64_t(oldOwner.size()) != original.modeledOperationCount)
+    return reject("modeled_count_or_target_owner_mismatch");
+  return block;
+}
+
 /// Narrow first domain: a loop-free normal three-pointer indexed Store,
 /// exact f32/i32/f16/bf16/signless-i8/signless-i64 R16C256 payload, i32 row
 /// indices, natural row pitch 256 and literal full/tail mask. It deliberately
@@ -188,25 +388,13 @@ inline llvm::Expected<TargetBundle> prepareKnownNormalStoreBundle(
       original.stages.empty() ||
       implementationByOriginalStage.size() != original.stages.size())
     return reject("unsupported_target_or_incomplete_partition");
-  Block *block = target->getBlock();
-  Operation *function = block ? block->getParentOp() : nullptr;
-  if (!named(function, "tt.func") || function->getNumRegions() != 1 ||
-      !function->getRegion(0).hasOneBlock() || block->getNumArguments() != 3)
-    return reject("requires_one_entry_block_and_three_data_arguments");
-  auto callable = dyn_cast<FunctionOpInterface>(function);
-  if (!callable)
-    return reject("entry_function_argument_attributes_unavailable");
-  for (unsigned i = 0; i < 3; ++i) {
-    auto pointer =
-        dyn_cast<triton::PointerType>(block->getArgument(i).getType());
-    if (!pointer || pointer.getAddressSpace() != 1)
-      return reject("all_three_original_data_arguments_must_be_global");
-    // This calibrated normal lowering had no pointer divisibility/contiguity
-    // argument hints. Unknown or different hints require separate
-    // qualification.
-    if (!callable.getArgAttrs(i).empty())
-      return reject("unqualified_entry_argument_metadata");
-  }
+  llvm::DenseMap<Operation *, unsigned> oldOwner;
+  auto blockOrErr = validateThreePointerEntryAndOwners(
+      target, original, implementationByOriginalStage, /*requireSimdF1=*/false,
+      oldOwner);
+  if (!blockOrErr)
+    return blockOrErr.takeError();
+  Block *block = *blockOrErr;
   auto typedStore = dyn_cast<triton::StoreOp>(target);
   if (!typedStore || typedStore.getCache() != triton::CacheModifier::NONE ||
       typedStore.getEvict() != triton::EvictionPolicy::NORMAL ||
@@ -216,49 +404,9 @@ inline llvm::Expected<TargetBundle> prepareKnownNormalStoreBundle(
   if (auto tensor = dyn_cast<RankedTensorType>(leafType))
     leafType = tensor.getElementType();
   auto leafPointer = dyn_cast<triton::PointerType>(leafType);
-  auto basePointer =
-      dyn_cast<triton::PointerType>(block->getArgument(0).getType());
-  if (!leafPointer || leafPointer.getAddressSpace() != 1 || !basePointer ||
-      basePointer.getAddressSpace() != 1)
+  if (!leafPointer || leafPointer.getAddressSpace() != 1)
     return reject("Store_target_must_be_global_address_space1");
   StageImplementation uniform = implementationByOriginalStage.front();
-  for (const StageImplementation &impl : implementationByOriginalStage)
-    if (!impl.isValid() || impl.localScope || impl.aivSubblocks != 1 ||
-        impl.mode != uniform.mode ||
-        impl.superblockFactor != uniform.superblockFactor)
-      return reject("whole_original_route_not_uniform_mode_and_factor");
-
-  llvm::DenseSet<Operation *> owned;
-  for (const LogicalStage &stage : original.stages) {
-    // Partial memory may be address-dependent without containing a loop.
-    const bool targetPartialMemory =
-        stage.scheduleKind == StageScheduleKind::PartiallyDependent &&
-        stage.costModelKind ==
-            StageCostModelKind::PartialContinuousTileMemory &&
-        stage.operations.size() == 1 && stage.operations.front() == target &&
-        !stage.features.hasLoop && !stage.features.hasLoopCarriedDataDependency;
-    if ((stage.scheduleKind != StageScheduleKind::StraightLine &&
-         !targetPartialMemory) ||
-        stage.iterationCount != 1 || !stage.enclosingLoopStages.empty())
-      return reject("region_or_recurrence_schedule_unsupported");
-    for (Operation *op : stage.operations)
-      if (!op || op->getBlock() != block || op->getNumRegions() ||
-          op->getNumSuccessors() || !owned.insert(op).second)
-        return reject("duplicate_or_cross_region_ownership");
-  }
-  for (Operation *op : owned) {
-    for (Type type : op->getOperandTypes())
-      if (auto tensor = dyn_cast<RankedTensorType>(type))
-        if (tensor.getEncoding())
-          return reject("unqualified_ranked_tensor_layout_encoding");
-    for (Type type : op->getResultTypes())
-      if (auto tensor = dyn_cast<RankedTensorType>(type))
-        if (tensor.getEncoding())
-          return reject("unqualified_ranked_tensor_layout_encoding");
-  }
-  if (!owned.contains(target) ||
-      int64_t(owned.size()) != original.modeledOperationCount)
-    return reject("modeled_count_or_target_owner_mismatch");
   SmallVector<Operation *> loads;
   for (Operation &operation : *block) {
     Operation *op = &operation;
@@ -267,7 +415,7 @@ inline llvm::Expected<TargetBundle> prepareKnownNormalStoreBundle(
         return reject("return_values_unsupported");
       continue;
     }
-    if (!owned.contains(op))
+    if (!oldOwner.count(op))
       return reject("entry_operation_without_unique_owner");
     if (op == target)
       continue;
@@ -354,70 +502,13 @@ inline llvm::Expected<TargetBundle> prepareKnownNormalStoreBundle(
   if (!h || !k || !((*h == 16 && *k == 256) || (*h == 12 && *k == 192)))
     return reject("outside_first_two_literal_mask_corners");
 
-  // Inverse closure stops at all memory operations and block arguments.
-  llvm::DenseSet<Operation *> ancestors;
-  std::function<llvm::Error(Value)> visit = [&](Value value) -> llvm::Error {
-    Operation *op = def(value);
-    if (!op)
-      return value.getParentBlock() == block ? llvm::Error::success()
-                                             : reject("cross_region_argument");
-    if (op->getBlock() != block)
-      return reject("cross_region_definition");
-    if (named(op, "tt.load"))
-      return llvm::Error::success();
-    if (!pure(op))
-      return reject("unsupported_inverse_closure_operation");
-    if (!ancestors.insert(op).second)
-      return llvm::Error::success();
-    for (Value operand : op->getOperands())
-      if (auto error = visit(operand))
-        return error;
-    return llvm::Error::success();
-  };
-  if (auto error = visit(target->getOperand(0)))
-    return std::move(error);
-  if (auto error = visit(target->getOperand(2)))
-    return std::move(error);
-
-  // A pure op is covered only when every transitive user terminates at target.
-  // Shared make_range/view/constants remain auxiliary even if target uses them.
-  llvm::DenseMap<Operation *, bool> exclusiveMemo;
-  llvm::DenseSet<Operation *> active;
-  bool unsupportedUser = false;
-  std::function<bool(Operation *)> exclusive = [&](Operation *op) {
-    if (op == target)
-      return true;
-    if (auto it = exclusiveMemo.find(op); it != exclusiveMemo.end())
-      return it->second;
-    if (!active.insert(op).second) {
-      unsupportedUser = true;
-      return false;
-    }
-    bool yes = !op->use_empty();
-    for (Operation *user : op->getUsers()) {
-      if (user->getBlock() != block || user->getNumRegions()) {
-        unsupportedUser = true;
-        yes = false;
-      } else if (user != target && !pure(user)) {
-        // Other preloads are legitimate shared consumers, not bundled work.
-        if (!named(user, "tt.load"))
-          unsupportedUser = true;
-        yes = false;
-      } else if (!exclusive(user)) {
-        yes = false;
-      }
-    }
-    active.erase(op);
-    exclusiveMemo[op] = yes;
-    return yes;
-  };
-  llvm::DenseSet<Operation *> covered;
-  covered.insert(target);
-  for (Operation *op : ancestors)
-    if (exclusive(op))
-      covered.insert(op);
-  if (unsupportedUser)
-    return reject("unsupported_or_cross_region_forward_consumer");
+  auto coveredOrErr = collectExclusiveCoveredOps(
+      block, target, {target->getOperand(0), target->getOperand(2)},
+      [](Operation *) { return true; },
+      [&](Operation *u) { return u != target && named(u, "tt.load"); });
+  if (!coveredOrErr)
+    return coveredOrErr.takeError();
+  llvm::DenseSet<Operation *> covered = std::move(*coveredOrErr);
 
   // A measured bundle includes its dedicated row-address and literal-mask
   // work. If an extra consumer shares that work, retaining it as auxiliary
@@ -519,22 +610,8 @@ inline llvm::Expected<TargetBundle> prepareKnownNormalStoreBundle(
         if (covered.contains(def(value)))
           return reject("covered_value_escapes_to_auxiliary");
 
-  if (auto error = StageWorkloadAnalysis().analyze(
-          aux, originalAnalysisOptions.logicalProgramCountHint, memoryPatterns))
-    return std::move(error);
-  if (auto error = StageFeatureAnalysis().analyze(aux, memoryPatterns))
-    return std::move(error);
-  if (auto error = StageKindClassifier().analyze(
-          aux, originalAnalysisOptions.tinyDotFlopsMax))
-    return std::move(error);
-
-  // Filtered workload invalidates cached legality. Re-run structural legality
-  // with the original caller's exact analysis options; do not use device
-  // literals.
-  if (auto error = StageModeLegalityAnalysis().analyze(
-          aux, originalAnalysisOptions.maximumSuperblockFactor,
-          originalAnalysisOptions.scopeSuperblockMaterializable,
-          originalAnalysisOptions.maximumScopeSuperblockFactor))
+  if (auto error = analyzeFilteredPartition(aux, originalAnalysisOptions,
+                                            memoryPatterns))
     return std::move(error);
   int64_t originalUsableUb = 0;
   for (const LogicalStage &stage : original.stages) {
@@ -560,66 +637,14 @@ inline llvm::Expected<TargetBundle> prepareKnownNormalStoreBundle(
   }
 
   // Rebuild straight-line SSA boundaries after filtering and classification.
-  // Original side-effect ordering into the terminal Store is represented by
-  // bundleInputs, not by pretending the deleted Stage still owns the Store.
   llvm::DenseMap<Operation *, unsigned> owner;
   for (unsigned i = 0; i < aux.stages.size(); ++i)
     for (Operation *op : aux.stages[i].operations)
       owner[op] = i;
-  for (LogicalStage &stage : aux.stages) {
-    llvm::DenseSet<Operation *> local;
-    llvm::DenseSet<Value> in, out;
-    for (Operation *op : stage.operations)
-      local.insert(op);
-    stage.liveIns.clear();
-    stage.liveOuts.clear();
-    stage.liveInBytes = 0;
-    stage.liveOutBytes = 0;
-    for (Operation *op : stage.operations) {
-      for (Value value : op->getOperands())
-        if (!local.contains(def(value)) && in.insert(value).second)
-          stage.liveIns.push_back(value);
-      for (Value value : op->getResults())
-        for (Operation *user : value.getUsers())
-          if (!local.contains(user) && out.insert(value).second)
-            stage.liveOuts.push_back(value);
-    }
-    for (Value value : stage.liveIns) {
-      auto bytes = tensorBytes(value);
-      if (!bytes || stage.liveInBytes > INT64_MAX - *bytes)
-        return reject("unsupported_live_in_tensor_bytes");
-      stage.liveInBytes += *bytes;
-    }
-    for (Value value : stage.liveOuts) {
-      auto bytes = tensorBytes(value);
-      if (!bytes || stage.liveOutBytes > INT64_MAX - *bytes)
-        return reject("unsupported_live_out_tensor_bytes");
-      stage.liveOutBytes += *bytes;
-    }
-  }
-  std::map<std::pair<unsigned, unsigned>, llvm::DenseSet<Value>> pairValues;
-  for (unsigned j = 0; j < aux.stages.size(); ++j)
-    for (Operation *op : aux.stages[j].operations)
-      for (Value value : op->getOperands()) {
-        auto found = owner.find(def(value));
-        if (found != owner.end() && found->second != j)
-          pairValues[{found->second, j}].insert(value);
-      }
-  for (const auto &entry : pairValues) {
-    StageDependency edge;
-    edge.sourceStage = aux.stages[entry.first.first].id;
-    edge.targetStage = aux.stages[entry.first.second].id;
-    edge.kind = StageDependencyKind::IntraIterationData;
-    edge.iterationDistance = 0;
-    edge.carriedValueName = "inter_stage_ssa";
-    for (Value value : entry.second) {
-      auto bytes = tensorBytes(value);
-      if (!bytes || edge.carriedValueBytes > INT64_MAX - *bytes)
-        return reject("unsupported_dependency_tensor_bytes");
-      edge.carriedValueBytes += *bytes;
-    }
-    aux.dependencies.push_back(std::move(edge));
-  }
+  if (auto error = rebuildSsaBoundaries(aux))
+    return std::move(error);
+  if (auto error = rebuildInterStageDependencies(aux, owner))
+    return std::move(error);
   std::set<unsigned> inputOwners;
   for (Value value : result.bundleInputs) {
     auto found = owner.find(def(value));

@@ -388,6 +388,22 @@ inline bool fullF4Schedule(const StageRoutePlan &plan,
          !plan.diagnostic<bool>("native_indirect_chain_applied");
 }
 
+inline bool quotesPreserved(const StageRoutePlan &plan,
+                            const StageRoutePlan &baseline,
+                            const std::map<size_t, double> &quotes) {
+  if (plan.logicalStageCycles.size() != baseline.logicalStageCycles.size() ||
+      plan.scopeHandoffCycles != baseline.scopeHandoffCycles)
+    return false;
+  for (size_t i = 0; i < plan.logicalStageCycles.size(); ++i) {
+    auto q = quotes.find(i);
+    const double expected =
+        q == quotes.end() ? baseline.logicalStageCycles[i] : q->second;
+    if (std::abs(plan.logicalStageCycles[i] - expected) >= 1.e-8)
+      return false;
+  }
+  return true;
+}
+
 inline bool apply(const StagePartition &partition, const StageCostTable &table,
                   const HardwareProfile &hardware,
                   const SimdSimtCostModelOptions &options, double mhz,
@@ -702,59 +718,32 @@ inline bool apply(const StagePartition &partition, const StageCostTable &table,
                      : (factor == 1
                             ? generalizedF1LoadSchedule(plan)
                             : priceCompatibleSchedule(plan, factor, options)));
-      if (schedulePreserved &&
-          plan.logicalStageCycles.size() ==
-              baseline.logicalStageCycles.size() &&
-          plan.scopeHandoffCycles == baseline.scopeHandoffCycles) {
-        bool preserved = true;
-        for (size_t i = 0; i < plan.logicalStageCycles.size(); ++i) {
-          auto quote = quotes.find(i);
-          const double expected = quote == quotes.end()
-                                      ? baseline.logicalStageCycles[i]
-                                      : quote->second;
-          preserved &= std::abs(plan.logicalStageCycles[i] - expected) < 1.e-8;
-        }
-        if (preserved) {
-          plan.diagnostic<bool>("calibrated_simt_segments_applied") = true;
-          if (fullGroupStore)
-            plan.diagnostic<bool>(
-                "calibrated_simt_segments_f2_full_store_applied") = true;
-          if (fullGroupF4)
-            plan.diagnostic<bool>("calibrated_simt_segments_f4_full_applied") =
-                true;
-          plan.diagnostic<int64_t>("calibrated_simt_segments_owner_count") =
-              static_cast<int64_t>(quotes.size());
-          baseline = std::move(plan);
-          factorApplied = true;
-          changed = true;
-        }
+      if (schedulePreserved && quotesPreserved(plan, baseline, quotes)) {
+        plan.diagnostic<bool>("calibrated_simt_segments_applied") = true;
+        if (fullGroupStore)
+          plan.diagnostic<bool>(
+              "calibrated_simt_segments_f2_full_store_applied") = true;
+        if (fullGroupF4)
+          plan.diagnostic<bool>("calibrated_simt_segments_f4_full_applied") =
+              true;
+        plan.diagnostic<int64_t>("calibrated_simt_segments_owner_count") =
+            static_cast<int64_t>(quotes.size());
+        baseline = std::move(plan);
+        factorApplied = true;
+        changed = true;
       }
     }
     bool simdApplied = false;
     if (!simdQuotes.empty() && updated->allSimd.legal &&
-        updated->allSimd.logicalStageCycles.size() ==
-            routes.allSimd.logicalStageCycles.size() &&
-        updated->allSimd.scopeHandoffCycles ==
-            routes.allSimd.scopeHandoffCycles) {
-      bool simdPreserved = true;
-      for (size_t i = 0; i < updated->allSimd.logicalStageCycles.size(); ++i) {
-        auto sq = simdQuotes.find(i);
-        const double expected = sq == simdQuotes.end()
-                                    ? routes.allSimd.logicalStageCycles[i]
-                                    : sq->second;
-        simdPreserved &=
-            std::abs(updated->allSimd.logicalStageCycles[i] - expected) < 1.e-8;
-      }
-      if (simdPreserved) {
-        updated->allSimd.diagnostic<bool>(
-            "calibrated_simd_segments_load_applied") = true;
-        updated->allSimd.diagnostic<int64_t>(
-            "calibrated_simd_segments_load_owner_count") =
-            static_cast<int64_t>(simdQuotes.size());
-        routes.allSimd = std::move(updated->allSimd);
-        simdApplied = true;
-        changed = true;
-      }
+        quotesPreserved(updated->allSimd, routes.allSimd, simdQuotes)) {
+      updated->allSimd.diagnostic<bool>(
+          "calibrated_simd_segments_load_applied") = true;
+      updated->allSimd.diagnostic<int64_t>(
+          "calibrated_simd_segments_load_owner_count") =
+          static_cast<int64_t>(simdQuotes.size());
+      routes.allSimd = std::move(updated->allSimd);
+      simdApplied = true;
+      changed = true;
     }
     if ((factorApplied || simdApplied) &&
         (syncedMixedLocal || syncedMixedSimd) && updated->mixed.legal)

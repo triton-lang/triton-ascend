@@ -1,6 +1,6 @@
 # CV融合算子开发
 
-CV融合算子指同一个算子中同时使用Cube Core和Vector Core：Cube Core通常负责`tl.dot`、矩阵乘或卷积式主计算，Vector Core负责bias、activation、softmax、归约、mask、layout重排或跨块同步。CV融合的目标是减少kernel边界和GM往返，但需要同时控制Cube tile、Vector tile、UB/L1占用和同步关系。
+CV融合算子指同一个算子中同时使用Cube Core和Vector Core：Cube Core通常负责`tl.dot`、矩阵乘或卷积式主计算，Vector Core负责bias、activation、softmax、归约、mask、layout重排或跨块同步。CV融合的目标是减少Kernel边界和GM往返，但需要同时控制Cube tile、Vector tile、UB/L1占用和同步关系。
 
 ## CV融合简单算子开发
 
@@ -28,7 +28,7 @@ c_mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
 tl.store(c_ptrs, c, mask=c_mask)
 ```
 
-简单CV融合开发时要保持边界清晰：Cube负责产生较大的二维accumulator，Vector负责同一tile内的逐元素或小规模归约。若Vector部分需要跨多个Cube tile共享状态，就需要引入同步、workspace或拆分kernel。
+简单CV融合开发时要保持边界清晰：Cube负责产生较大的二维accumulator，Vector负责同一tile内的逐元素或小规模归约。若Vector部分需要跨多个Cube tile共享状态，就需要引入同步、Workspace或拆分Kernel。
 
 ## CV融合复杂算子开发
 
@@ -50,7 +50,7 @@ tl.store(c_ptrs, c, mask=c_mask)
 1. causal mask分阶段处理
 2. 长序列K/V block循环
 3. `m_i`/`l_i`的数值稳定softmax更新
-4. HEAD_DIM较大时的accumulator workspace和子块切分
+4. HEAD_DIM较大时的accumulator Workspace和子块切分
 5. KV cache离散索引下的load重排
 
 复杂CV融合调优时，优先观察profiling中Cube、Vector、MTE2的时间占比。如果Cube等待Vector，考虑减少Vector后处理粒度或打开CV balance相关选项；如果Vector等待搬运，优先检查离散访存、尾轴填充（padding）和multibuffer配置。

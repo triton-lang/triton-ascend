@@ -35,10 +35,10 @@ triton_gelu[n, 1, 1](...)  # Launch n logical programs.
 
 `auto-blockify`（`SIMTAutoBlockify`编译期pass + 配套的运行期cap）通过“编译期视为逻辑、启动期折叠到物理核”消除该限制：
 
-- **编译期**：Triton pass把kernel函数体包进一层`scf.for`，迭代变量由`gpu.linear_block_id`提供。chunk大小 = `ceildiv(logical_block_count, physical_core_count)`，每个物理块依次跑`chunk`个逻辑block id；
+- **编译期**：Triton pass把Kernel函数体包进一层`scf.for`，迭代变量由`gpu.linear_block_id`提供。chunk大小 = `ceildiv(logical_block_count, physical_core_count)`，每个物理块依次跑`chunk`个逻辑块id；
 - **运行期**：传给launcher的block-count参数从逻辑grid clamp到`physical_core_count`，与编译期的折叠保持一致。
 
-编译期和运行期共享同一份后端内部策略。自动block mapping由后端统一启用，编译器生成的IR安全标记会排除不适用的kernel。因此，编译期循环包与运行期cap始终同步，不存在kernel按一种模式编译却按另一种模式启动的情形。
+编译期和运行期共享同一份后端内部策略。自动block mapping由后端统一启用，编译器生成的IR安全标记会排除不适用的Kernel。因此，编译期循环包与运行期cap始终同步，不存在Kernel按一种模式编译却按另一种模式启动的情形。
 
 从GPU Triton kernel移植时的注意事项：
 

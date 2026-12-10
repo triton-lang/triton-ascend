@@ -167,7 +167,7 @@ test_migrate_from_gpu.py::test_npu_1d[dtype0-shape2] PASSED
 
 2. UB空间溢出
 
-   内存使用超出NPU缓存容量。
+   内存使用超出NPU的UB缓存容量。
    典型错误信息：`ub overflow, requires xxxx bits while 1572864 bits available!`。
 
 ### 解决coreDim超限问题
@@ -290,7 +290,7 @@ def zeros_like(x):
 ### 处理复合问题：coreDim与UB溢出
 
 问题分析：
-在某些情况下，解决了coreDim问题后可能引发新的UB溢出问题。这通常发生在增大BLOCK_SIZE后，单个线程块需要处理的数据量超出了NPU的UB缓存容量。
+在某些情况下，解决了coreDim问题后可能引发新的UB溢出问题。这通常发生在增大BLOCK_SIZE后，单个program需要处理的数据量超出了NPU的UB缓存容量。
 
 案例：
 数据规模：N = 1073741824，原始BLOCK_SIZE = 4096，计算得到的coreDim = 262144 > 65535（超限），调整为BLOCK_SIZE = 32768后，coreDim = 32768（合规），但出现UB溢出。
@@ -330,7 +330,7 @@ def masked_fill(inp, mask, value):
     return out
 ```
 
-优化后代码：
+优化后的代码：
 
 ```python
 import logging
@@ -395,7 +395,7 @@ bishengir-compile kernel.ttadapter.mlir --target=Ascend910B3 --enable-auto-multi
 ```
 
 会输出IR，对比Triton算子逻辑与IR内部的操作，观察是否有未映射成指令的操作。
-观察HIVM IR阶段是否存在纯标量搬运或者计算，没有映射为SIMD指令，这会成为性能瓶颈。
+此外，需观察HIVM IR阶段是否存在纯标量搬运或者计算，没有映射为SIMD指令，这会成为性能瓶颈。
 
 问题：离散访存 && 标量低效映射
 b[1024, 32] = a[1024, 32] Triton原先写法利用thread的方式将线程块绑定到[1024, 32]中的最低维度32，再对1024切16，分为[64, 16, 32]，再对64绑定线程块。
@@ -412,7 +412,7 @@ block_ptr = tl.make_block_ptr(
 )
 ```
 
-优化思路
+优化思路：
 
 调整block_ptr的shape/stride：
 把 (1024, 32) 看成二维矩阵，最低维度32是连续的，所以stride应该是 (32, 1)，而不是 (32,)，这样每个线程块能访问连续的32个元素。让线程块绑定到行维度（1024），每个线程处理一整行的32个元素。这样访存就是连续的，亲和性好。

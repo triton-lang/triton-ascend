@@ -83,6 +83,6 @@ Triton Ascend是Triton社区下的开源项目，角色任命最终由Triton社�
 
 ### 定期审查
 
-- **每月** 在技术会议上审查所有Maintainer的活跃情况。
-- 连续 **6个月** 未对项目做出贡献的Maintainer可在讨论后转为荣誉身份。
+- **每月** 在技术会议上审查所有Maintainer的活跃情况；
+- 连续 **6个月** 未对项目做出贡献的Maintainer可在讨论后转为荣誉身份；
 - 荣誉Maintainer可随时通过恢复活跃贡献申请恢复Maintainer身份。

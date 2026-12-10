@@ -22,7 +22,14 @@ struct Geometry {
   bool isLoad;
   F2StoreShape fullGroupStoreShape;
   int64_t rowPitch;
+  bool isRowDiscreteMask = false;
 };
+
+// Row-discrete mask calibration constants (56 TRAIN points @ 1650 MHz).
+inline constexpr double kRowDiscreteMaskDefaultActiveRatio = 0.75;
+inline constexpr double kRowDiscreteF4W16LoadDivergenceScale = 2.43;
+inline constexpr double kRowDiscreteF2StoreOverlapScale = 0.33;
+inline constexpr double kRowDiscreteF4StoreOverlapScale = 0.35;
 
 // Prefix masks occur in either expanded comparison form after canonicalization.
 inline std::optional<int64_t> prefixBound(Value mask, int64_t size,
@@ -44,6 +51,102 @@ inline std::optional<int64_t> prefixBound(Value mask, int64_t size,
   if (!active || *active <= 0 || *active > size)
     return std::nullopt;
   return active;
+}
+
+inline bool isRowIndexPredicate1D(Value v, Value indexLeaf, int64_t r,
+                                  unsigned depth = 0) {
+  auto ty = dyn_cast<RankedTensorType>(v.getType());
+  Operation *op = depth < 8 ? def(v) : nullptr;
+  if (!op || !ty || ty.getRank() != 1 || ty.getDimSize(0) != r ||
+      !ty.getElementType().isInteger(1))
+    return false;
+  if (auto cmp = dyn_cast<arith::CmpIOp>(op)) {
+    const bool lhs = cmp.getLhs() == indexLeaf, rhs = cmp.getRhs() == indexLeaf;
+    if (!lhs && !rhs)
+      return false;
+    Value other = peelViews(lhs ? cmp.getRhs() : cmp.getLhs());
+    return uniformInteger(other).has_value() ||
+           other.getType().isSignlessInteger();
+  }
+  return (named(op, "arith.andi") || named(op, "arith.ori")) &&
+         op->getNumOperands() == 2 &&
+         (isRowIndexPredicate1D(op->getOperand(0), indexLeaf, r, depth + 1) ||
+          isRowIndexPredicate1D(op->getOperand(1), indexLeaf, r, depth + 1));
+}
+
+// Derive static upper bound min(r, topk) when `indexLeaf` is loaded with
+// `mask=(r < topk), other=const` and `other` falsifies `valid1D`.
+inline int64_t deriveRowDiscreteUpperBound(Value valid1D, Value indexLeaf,
+                                           int64_t r) {
+  auto idxLoad = indexLeaf.getDefiningOp<triton::LoadOp>();
+  auto cmpMask = idxLoad && idxLoad.getMask() && idxLoad.getOther()
+                     ? dyn_cast_or_null<arith::CmpIOp>(def(idxLoad.getMask()))
+                     : arith::CmpIOp{};
+  auto topk = (cmpMask && cmpMask.getPredicate() == arith::CmpIPredicate::slt &&
+               range(cmpMask.getLhs(), r))
+                  ? uniformInteger(peelViews(cmpMask.getRhs()))
+                  : std::nullopt;
+  auto otherVal = topk ? uniformInteger(peelViews(idxLoad.getOther()))
+                       : std::nullopt;
+  auto pred = otherVal ? dyn_cast_or_null<arith::CmpIOp>(def(valid1D))
+                       : arith::CmpIOp{};
+  if (!pred || *topk <= 0 || *topk > r)
+    return r;
+  const bool lhs = pred.getLhs() == indexLeaf, rhs = pred.getRhs() == indexLeaf;
+  auto thresh = (lhs || rhs)
+                    ? uniformInteger(peelViews(lhs ? pred.getRhs()
+                                                   : pred.getLhs()))
+                    : std::nullopt;
+  if (!thresh)
+    return r;
+  const int64_t ov = *otherVal, tv = *thresh;
+  const bool falsifies =
+      (pred.getPredicate() == arith::CmpIPredicate::sge &&
+       (lhs ? ov < tv : tv < ov)) ||
+      (pred.getPredicate() == arith::CmpIPredicate::sgt &&
+       (lhs ? ov <= tv : tv <= ov)) ||
+      (pred.getPredicate() == arith::CmpIPredicate::ne && ov == tv);
+  return falsifies ? std::min(r, *topk) : r;
+}
+
+// Match a 2D mask broadcast from a 1D row-index predicate (`valid[:, None]`),
+// optionally intersected with a static column prefix `c < K`.
+inline std::optional<std::pair<int64_t, int64_t>>
+matchRowDiscreteMask(Value mask, int64_t r, int64_t c, Value indexLeaf) {
+  auto matchRowOnly2D = [&](Value m) -> Value {
+    Operation *b = def(m);
+    Operation *ex =
+        (named(b, "tt.broadcast") && b->getNumOperands() == 1)
+            ? def(b->getOperand(0))
+            : nullptr;
+    if (!named(ex, "tt.expand_dims") || ex->getNumOperands() != 1 ||
+        !axis(ex, 1) || !isRowIndexPredicate1D(ex->getOperand(0), indexLeaf, r))
+      return Value{};
+    return ex->getOperand(0);
+  };
+  Value valid1D = matchRowOnly2D(mask);
+  int64_t activeCols = c;
+  if (!valid1D) {
+    if (Operation *both = def(mask);
+        named(both, "arith.andi") && both->getNumOperands() == 2) {
+      for (int i = 0; i < 2 && !valid1D; ++i) {
+        if (Value v = matchRowOnly2D(both->getOperand(i))) {
+          if (auto k = prefixBound(both->getOperand(1 - i), c, 0)) {
+            valid1D = v;
+            activeCols = *k;
+          }
+        }
+      }
+    }
+  }
+  if (!valid1D)
+    return std::nullopt;
+  const int64_t hMax = deriveRowDiscreteUpperBound(valid1D, indexLeaf, r);
+  const int64_t hHat = std::clamp<int64_t>(
+      std::llround(static_cast<double>(hMax) *
+                   kRowDiscreteMaskDefaultActiveRatio),
+      1, r);
+  return std::pair<int64_t, int64_t>{hHat, activeCols};
 }
 
 inline std::optional<Geometry> match(Operation *op, bool fullGroupStore = false,
@@ -176,10 +279,12 @@ inline std::optional<Geometry> match(Operation *op, bool fullGroupStore = false,
        !indexType.getElementType().isSignlessInteger(64)))
     return std::nullopt;
 
-  const auto makeGeometry = [&](int64_t h, int64_t k) {
+  const auto makeGeometry = [&](int64_t h, int64_t k,
+                                bool rowDiscrete = false) {
     return Geometry{
         h, k, bool(load),
-        F2StoreShape{r, c, h, k, bytes, element.isSignlessInteger(8)}, *pitch};
+        F2StoreShape{r, c, h, k, bytes, element.isSignlessInteger(8)}, *pitch,
+        rowDiscrete};
   };
   if (!mask)
     return makeGeometry(r, c);
@@ -188,6 +293,8 @@ inline std::optional<Geometry> match(Operation *op, bool fullGroupStore = false,
       return makeGeometry(*h, c);
     if (auto k = prefixBound(mask, c, 0))
       return makeGeometry(r, *k);
+    if (auto rd = matchRowDiscreteMask(mask, r, c, indexLeaf))
+      return makeGeometry(rd->first, rd->second, /*rowDiscrete=*/true);
   }
   Operation *both = def(mask);
   if (!named(both, "arith.andi") || both->getNumOperands() != 2)
@@ -453,6 +560,8 @@ inline bool apply(const StagePartition &partition, const StageCostTable &table,
         } else if (geometry.rowPitch == 256 || geometry.rowPitch == 1024 ||
                    geometry.rowPitch == 32768) {
           price = fittedF2StoreSystemCycles(shape, warps);
+          if (geometry.isRowDiscreteMask && std::isfinite(price))
+            price = std::max(1.0, price * kRowDiscreteF2StoreOverlapScale);
         } else {
           price = std::numeric_limits<double>::quiet_NaN();
         }
@@ -465,6 +574,12 @@ inline bool apply(const StagePartition &partition, const StageCostTable &table,
                     : fittedF4StoreSystemCycles(
                           f4Shape, warps, baseline.runtimePhysicalProgramCount,
                           /*disableConf2kMultiBlock=*/true);
+        if (geometry.isRowDiscreteMask && std::isfinite(price)) {
+          if (geometry.isLoad && warps == 16)
+            price = std::max(1.0, price * kRowDiscreteF4W16LoadDivergenceScale);
+          else if (!geometry.isLoad)
+            price = std::max(1.0, price * kRowDiscreteF4StoreOverlapScale);
+        }
       } else {
         price = fittedStageCycles(geometry, factor);
       }
@@ -494,14 +609,16 @@ inline bool apply(const StagePartition &partition, const StageCostTable &table,
                        : (fullGroupF4 ? "calibrated_simt_segments_f4_full_store"
                                       : "calibrated_simt_segments"));
       }
-      // Reprice pure-SIMD Rank-2 Segments Load alongside F1 SIMT when no
-      // normal-segments bundle or measured operator incremental curve owns it
-      // (and unconditionally at W=32 where paired 1650 MHz single-stage SIMD
-      // vs SIMT models are jointly calibrated).
+      // Reprice pure-SIMD Rank-2 Segments Load (and row-discrete Store)
+      // alongside F1 SIMT when no normal-segments bundle or measured operator
+      // incremental curve owns it (and unconditionally at W=32 where paired
+      // 1650 MHz single-stage SIMD vs SIMT models are jointly calibrated).
       bool repricedSimdStage = false;
-      if (factor == 1 && geometry.isLoad && canQuoteSimdLoad &&
-          shape.activeRows == shape.rows &&
-          shape.activeColumns == shape.columns &&
+      if (factor == 1 && canQuoteSimdLoad &&
+          ((geometry.isLoad && shape.activeRows == shape.rows &&
+            shape.activeColumns == shape.columns) ||
+           (geometry.isRowDiscreteMask &&
+            shape.activeColumns == shape.columns)) &&
           index < routes.allSimd.implementations.size()) {
         const auto &sImpl = routes.allSimd.implementations[index];
         if (sImpl.mode == StageMode::SIMD && !sImpl.localScope &&
@@ -512,16 +629,27 @@ inline bool apply(const StagePartition &partition, const StageCostTable &table,
                    p.superblockFactor == 1 && p.aivSubblocks == 1;
           });
           if (simdIt != costs.end() &&
-              (warps == 32 ||
+              (warps == 32 || geometry.isRowDiscreteMask ||
                simdIt->resources.indirectMemoryAnalyticalFallback)) {
             const double simdPrice =
-                fittedSimdRank2SegmentsLoadSystemCycles(f1f2LoadShape);
+                geometry.isRowDiscreteMask
+                    ? fittedSimdRank2SegmentsRowDiscreteSystemCycles(
+                          f1f2LoadShape, geometry.isLoad)
+                    : fittedSimdRank2SegmentsLoadSystemCycles(f1f2LoadShape);
             if (std::isfinite(simdPrice) && simdPrice > 0) {
               simdIt->totalCycles = simdPrice;
               simdIt->resources = StageResourceCycles{};
-              simdIt->resources.load = simdPrice;
-              simdIt->indirectLoadPricing =
-                  "calibrated_simd_rank2_segments_load";
+              if (geometry.isLoad) {
+                simdIt->resources.load = simdPrice;
+                simdIt->indirectLoadPricing =
+                    geometry.isRowDiscreteMask
+                        ? "calibrated_simd_rank2_segments_load_row_discrete"
+                        : "calibrated_simd_rank2_segments_load";
+              } else {
+                simdIt->resources.store = simdPrice;
+                simdIt->indirectStorePricing =
+                    "calibrated_simd_rank2_segments_store_row_discrete";
+              }
               simdQuotes.emplace(index, simdPrice);
               repricedSimdStage = true;
               if (routes.mixed.legal &&

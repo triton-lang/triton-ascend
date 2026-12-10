@@ -126,6 +126,26 @@ inline double fittedSimdRank2SegmentsLoadSystemCycles(const F1F2LoadShape &s) {
                            13.534890788111568 * static_cast<double>(elems));
 }
 
+// Calibrated pure-SIMD Rank-2 Segments Load/Store for row-discrete masks
+// (`valid[:, None]`, K = C, 1 <= H_hat <= R), fitted @ 1650 MHz on 12 Load
+// (TRAIN MAPE 2.58%) and 12 Store (TRAIN MAPE 9.25% f16/f32, 6.11% i64) inputs.
+inline double
+fittedSimdRank2SegmentsRowDiscreteSystemCycles(const F1F2LoadShape &s,
+                                               bool isLoad) {
+  if ((s.elementBytes != 2 && s.elementBytes != 4 && s.elementBytes != 8) ||
+      s.rows <= 0 || s.columns <= 0 || s.activeRows <= 0 ||
+      s.activeRows > s.rows || s.activeColumns != s.columns ||
+      s.rowPitch < s.columns)
+    return std::numeric_limits<double>::quiet_NaN();
+  const int64_t elems = s.rows * s.columns;
+  if (elems < 32 || elems * s.elementBytes > 16384)
+    return std::numeric_limits<double>::quiet_NaN();
+  const double h = static_cast<double>(s.activeRows);
+  if (isLoad)
+    return std::max(1.0, 49.7962 + 93.1600 * h);
+  return std::max(1.0, (s.elementBytes == 8 ? 112.0646 : 138.1971) * h);
+}
+
 // Frozen W=32, F=1 full-tile Rank-2 Segments Load formula (v5; trained on 150
 // rows @ 1650.0 MHz; independent blind DEV_v5 MAPE = 11.23% < 13% across 24/24
 // inputs on b in {2, 4, 8}, unseen pitches {576, 1152, 2048, 2304}). Returns

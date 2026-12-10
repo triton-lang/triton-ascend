@@ -3775,3 +3775,110 @@ TEST(SimdSimtCostModelTest,
       routesW32->allSimtFactorPlans.at(1).logicalStageCycles[1],
       mlir::ascend::simt_segments::fittedF1LoadSystemCycles(shape, 32));
 }
+
+TEST_F(SimdSimtCostModelTest, RowDiscreteMaskRepricesSimdAndSimtSegments) {
+  mlir::MLIRContext context;
+  context.loadDialect<mlir::triton::TritonDialect, mlir::arith::ArithDialect>();
+  auto module = mlir::parseSourceString<mlir::ModuleOp>(R"mlir(
+    module {
+      tt.func public @row_discrete_seg_load(
+          %source: !tt.ptr<f16>, %indices: !tt.ptr<i32>, %target: !tt.ptr<f16>) {
+        %r = tt.make_range {start = 0 : i32, end = 16 : i32} : tensor<16xi32>
+        %c = tt.make_range {start = 0 : i32, end = 64 : i32} : tensor<64xi32>
+        %c12 = arith.constant dense<12> : tensor<16xi32>
+        %im = arith.cmpi slt, %r, %c12 : tensor<16xi32>
+        %neg1 = arith.constant dense<-1> : tensor<16xi32>
+        %ib = tt.splat %indices : !tt.ptr<i32> -> tensor<16x!tt.ptr<i32>>
+        %ip = tt.addptr %ib, %r : tensor<16x!tt.ptr<i32>>, tensor<16xi32>
+        %token = tt.load %ip, %im, %neg1 : tensor<16x!tt.ptr<i32>>
+        %zr = arith.constant dense<0> : tensor<16xi32>
+        %valid = arith.cmpi sge, %token, %zr : tensor<16xi32>
+        %ve = tt.expand_dims %valid {axis = 1 : i32} : tensor<16xi1> -> tensor<16x1xi1>
+        %mask = tt.broadcast %ve : tensor<16x1xi1> -> tensor<16x64xi1>
+        %ie = tt.expand_dims %token {axis = 1 : i32} : tensor<16xi32> -> tensor<16x1xi32>
+        %re = tt.expand_dims %r {axis = 1 : i32} : tensor<16xi32> -> tensor<16x1xi32>
+        %ce = tt.expand_dims %c {axis = 0 : i32} : tensor<64xi32> -> tensor<1x64xi32>
+        %p32k = arith.constant dense<32768> : tensor<16x1xi32>
+        %p64 = arith.constant dense<64> : tensor<16x1xi32>
+        %io = arith.muli %ie, %p32k : tensor<16x1xi32>
+        %ro = arith.muli %re, %p64 : tensor<16x1xi32>
+        %iob = tt.broadcast %io : tensor<16x1xi32> -> tensor<16x64xi32>
+        %rob = tt.broadcast %ro : tensor<16x1xi32> -> tensor<16x64xi32>
+        %cb = tt.broadcast %ce : tensor<1x64xi32> -> tensor<16x64xi32>
+        %src_off = arith.addi %iob, %cb : tensor<16x64xi32>
+        %dst_off = arith.addi %rob, %cb : tensor<16x64xi32>
+        %sp0 = tt.splat %source : !tt.ptr<f16> -> tensor<16x64x!tt.ptr<f16>>
+        %sp1 = tt.addptr %sp0, %src_off : tensor<16x64x!tt.ptr<f16>>, tensor<16x64xi32>
+        %dp0 = tt.splat %target : !tt.ptr<f16> -> tensor<16x64x!tt.ptr<f16>>
+        %dp1 = tt.addptr %dp0, %dst_off : tensor<16x64x!tt.ptr<f16>>, tensor<16x64xi32>
+        %z = arith.constant dense<0.000000e+00> : tensor<16x64xf16>
+        %val = tt.load %sp1, %mask, %z : tensor<16x64x!tt.ptr<f16>>
+        tt.store %dp1, %val : tensor<16x64x!tt.ptr<f16>>
+        tt.return
+      }
+    }
+  )mlir",
+                                                        &context);
+  ASSERT_TRUE(module);
+
+  auto fn = *module->getOps<mlir::triton::FuncOp>().begin();
+  llvm::SmallVector<mlir::triton::LoadOp> loads;
+  fn.walk([&](mlir::triton::LoadOp op) { loads.push_back(op); });
+  ASSERT_EQ(loads.size(), 2u);
+
+  // Verify static upper bound H_max = 12 -> H_hat = round(12 * 0.75) = 9.
+  auto geom = mlir::ascend::simt_segments::match(loads[1].getOperation(), false,
+                                                 false, true);
+  ASSERT_TRUE(geom.has_value());
+  EXPECT_TRUE(geom->isRowDiscreteMask);
+  EXPECT_EQ(geom->fullGroupStoreShape.activeRows, 9);
+  EXPECT_EQ(geom->fullGroupStoreShape.activeColumns, 64);
+
+  StagePartition partition;
+  partition.operationOwnershipComplete = true;
+  LogicalStage s0 = logicalStage("idx_load", StageCostModelKind::ScalarLoad);
+  s0.operations = {loads[0].getOperation()};
+  LogicalStage s1 =
+      logicalStage("seg_load", StageCostModelKind::PartialContinuousTileMemory);
+  s1.workload.paysKernelSetup = false;
+  s1.features.hasIndirectMemory = true;
+  s1.operations = {loads[1].getOperation()};
+  partition.stages = {s0, s1};
+
+  auto hw = hardwareProfile();
+  hw.target = "Ascend950PR/dav-c310";
+  auto table = StageCostEvaluator().evaluate(partition, hw);
+  if (!table)
+    FAIL() << llvm::toString(table.takeError());
+  table->logicalProgramCountHint = 1;
+  table->sourceLogicalProgramCountHint = 1;
+  table->physicalCoreCountHint = 56;
+
+  mlir::ascend::SimdSimtCostModelOptions opts;
+  opts.actualTarget = "Ascend950PR_9579";
+  opts.compileOn91095 = true;
+  opts.logicalProgramCountHint = 1;
+  opts.sourceLogicalProgramCountHint = 1;
+  opts.physicalVectorCoreCountHint = 56;
+
+  auto routes = solveStageRoutes(*table, hw.scopeHandoff);
+  if (!routes)
+    FAIL() << llvm::toString(routes.takeError());
+  EXPECT_TRUE(mlir::ascend::simt_segments::apply(partition, *table, hw, opts,
+                                                 1000.0, 4, *routes));
+  EXPECT_TRUE(routes->allSimd.diagnostic<bool>(
+      "calibrated_simd_segments_load_applied"));
+  EXPECT_TRUE(routes->allSimtFactorPlans.at(1).diagnostic<bool>(
+      "calibrated_simt_segments_applied"));
+
+  // Static upper bound H_max = 12 -> H_hat = round(12 * 0.75) = 9.
+  const mlir::ascend::simt_segments::F1F2LoadShape shape{16, 64, 9, 64,
+                                                         32768, 2};
+  EXPECT_DOUBLE_EQ(
+      routes->allSimd.logicalStageCycles[1],
+      mlir::ascend::simt_segments::
+          fittedSimdRank2SegmentsRowDiscreteSystemCycles(shape, true));
+  EXPECT_DOUBLE_EQ(
+      routes->allSimtFactorPlans.at(1).logicalStageCycles[1],
+      mlir::ascend::simt_segments::fittedF1LoadSystemCycles(shape, 4));
+}

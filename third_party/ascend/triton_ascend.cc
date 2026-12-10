@@ -97,6 +97,9 @@ void init_triton_ascend_passes_ttir(py::module &&m) {
   });
 
 #if TRITON_ASCEND_HAS_INPROC_COSTMODEL
+  m.def("resolve_costmodel_num_warps", mlir::ascend::resolveCostModelNumWarps,
+        py::arg("module"), py::arg("num_warps"), py::arg("num_warps_explicit"));
+
   m.def(
       "add_select_simd_simt_costmodel",
       [](mlir::PassManager &pm, const std::string &mode,

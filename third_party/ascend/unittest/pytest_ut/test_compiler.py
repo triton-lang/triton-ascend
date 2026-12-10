@@ -284,7 +284,99 @@ def test_compile_mode_env_enables_costmodel_without_launch_options(monkeypatch, 
     assert options.compile_mode == "simd_simt"
     assert options.auto_simt_scope_mode == "auto"
     assert options.auto_simt_scope_dump == "./test_costmodel.json"
+    assert not options.num_warps_explicit
     assert raw == original
+
+
+@pytest.mark.parametrize("launch_options, num_warps, explicit", [
+    ({}, 32, False),
+    ({"num_warps": 8}, 8, True),
+    ({"num_warps": 32}, 32, True),
+])
+def test_num_warps_provenance_round_trip(monkeypatch, launch_options, num_warps, explicit):
+    monkeypatch.delenv("TRITON_ASCEND_COMPILE_MODE", raising=False)
+    backend = compiler.AscendBackend(GPUTarget("npu", "Ascend950PR_9579", 32))
+
+    options = backend.parse_options(dict(launch_options, compile_mode="simd_simt", auto_simt_scope_mode="auto"))
+
+    assert (options.num_warps, options.num_warps_explicit) == (num_warps, explicit)
+    reparsed = backend.parse_options(vars(options))
+    assert (reparsed.num_warps, reparsed.num_warps_explicit) == (num_warps, explicit)
+
+
+@pytest.fixture
+def resolve_costmodel_warps():
+    resolve = getattr(compiler.ascend.passes.ttir, "resolve_costmodel_num_warps", None)
+    if resolve is None:
+        pytest.skip("native CostModel is disabled")
+
+    def resolve_ttir(ttir, num_warps=32, explicit=False):
+        return resolve(compiler._parse_ttir_text(ttir), num_warps, explicit)
+
+    return resolve_ttir
+
+
+@pytest.mark.parametrize("columns, num_warps, explicit, expected", [
+    (63, 32, False, 4),
+    (64, 32, False, 32),
+    (63, 8, True, 8),
+    (63, 32, True, 32),
+])
+def test_costmodel_warps_underfill(resolve_costmodel_warps, columns, num_warps, explicit, expected):
+    ttir = f"""
+    tt.func public @pointwise(%input: tensor<2x{columns}xf32>) {{
+      %value = arith.addf %input, %input : tensor<2x{columns}xf32>
+      tt.return
+    }}
+    """
+    assert resolve_costmodel_warps(ttir, num_warps, explicit) == expected
+
+
+@pytest.mark.parametrize("op, columns, combine, expected", [
+    ("reduce", 32, "addi", 4),
+    ("reduce", 64, "addi", 32),
+    ("reduce", 64, "andi", 4),
+    ("reduce", 64, "ori", 4),
+    ("scan", 64, "muli", 4),
+    ("scan", 64, "addi", 32),
+])
+def test_costmodel_warps_reduce_or_scan(resolve_costmodel_warps, op, columns, combine, expected):
+    operand = f"tensor<2x{columns}xi32>"
+    result = f"tensor<{columns}xi32>" if op == "reduce" else operand
+    reverse = ", reverse = false" if op == "scan" else ""
+    ttir = f"""
+    tt.func public @fold(%input: {operand}) {{
+      %value = "tt.{op}"(%input) ({{
+      ^bb0(%lhs: i32, %rhs: i32):
+        %combined = arith.{combine} %lhs, %rhs : i32
+        tt.{op}.return %combined : i32
+      }}) {{axis = 0 : i32{reverse}}} : ({operand}) -> {result}
+      tt.return
+    }}
+    """
+    assert resolve_costmodel_warps(ttir) == expected
+
+
+@pytest.mark.parametrize("stride, indirect, expected", [(1, False, 32), (2, False, 4), (1, True, 4)])
+def test_costmodel_warps_discrete_or_indirect_access(resolve_costmodel_warps, stride, indirect, expected):
+    index_load = """
+      %index_ptr = tt.addptr %ptr, %range : tensor<64x!tt.ptr<i32>>, tensor<64xi32>
+      %index = tt.load %index_ptr : tensor<64x!tt.ptr<i32>>
+    """ if indirect else ""
+    offset = "%index" if indirect else "%offset"
+    ttir = f"""
+    tt.func public @load(%base: !tt.ptr<i32>) {{
+      %range = tt.make_range {{start = 0 : i32, end = 64 : i32}} : tensor<64xi32>
+      %stride = arith.constant dense<{stride}> : tensor<64xi32>
+      %offset = arith.muli %range, %stride : tensor<64xi32>
+      %ptr = tt.splat %base : !tt.ptr<i32> -> tensor<64x!tt.ptr<i32>>
+      {index_load}
+      %address = tt.addptr %ptr, {offset} : tensor<64x!tt.ptr<i32>>, tensor<64xi32>
+      %data = tt.load %address : tensor<64x!tt.ptr<i32>>
+      tt.return
+    }}
+    """
+    assert resolve_costmodel_warps(ttir) == expected
 
 
 @pytest.mark.parametrize("env_mode", [None, ""])

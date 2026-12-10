@@ -1066,9 +1066,8 @@ def _can_materialize_scope_superblock(metadata, opt, whole_kernel_materializable
     NPUIR batches F logical programs around that scope after bufferization,
     while the process-wide V1 factor remains one.
     """
-    del metadata
     return bool(whole_kernel_materializable and getattr(opt, "compile_on_910_95", False)
-                and int(getattr(opt, "num_warps", 0) or 0) > 0)
+                and int(metadata.get("num_warps", getattr(opt, "num_warps", 0)) or 0) > 0)
 
 
 def _publish_route_transform_capability(metadata, opt) -> str:
@@ -1080,7 +1079,7 @@ def _publish_route_transform_capability(metadata, opt) -> str:
     same transformed TTIR.
     """
     target_supported = bool(getattr(opt, "compile_on_910_95", False))
-    num_warps = max(1, int(getattr(opt, "num_warps", 1) or 1))
+    num_warps = max(1, int(metadata.get("num_warps", getattr(opt, "num_warps", 1)) or 1))
     v1_enabled = bool(metadata.get("auto_blockify_v1_enabled", False))
     v1_materializable = target_supported and v1_enabled
 
@@ -1211,6 +1210,7 @@ def _run_cpp_simd_simt_costmodel(mod, metadata, opt, analysis_ttir_code: str = "
     if mode == "off" or metadata.get("compile_mode") != "simd_simt":
         return "backend_default"
 
+    num_warps = int(metadata.get("num_warps", opt.num_warps))
     profile = opt.auto_simt_model_profile or str(_costmodel_profiles_dir() / _default_auto_simt_profile_name(opt.arch))
     pm = ir.pass_manager(mod.context)
     pm.enable_debug()
@@ -1237,7 +1237,7 @@ def _run_cpp_simd_simt_costmodel(mod, metadata, opt, analysis_ttir_code: str = "
             mode,
             profile,
             str(opt.arch),
-            int(opt.num_warps),
+            num_warps,
             bool(opt.compile_on_910_95),
             whole_kernel_superblock_materializable,
             scope_superblock_materializable,
@@ -1259,7 +1259,7 @@ def _run_cpp_simd_simt_costmodel(mod, metadata, opt, analysis_ttir_code: str = "
         superblock_factor = 1
     if not report or effective not in {"all_simd", "all_simt_only", "mixed_simd_simt", "backend_default"}:
         raise RuntimeError("invalid native SIMD/SIMT costmodel result")
-    _apply_cpp_simd_simt_decision(metadata, effective, superblock_factor, report, int(opt.num_warps))
+    _apply_cpp_simd_simt_decision(metadata, effective, superblock_factor, report, num_warps)
     return effective
 
 
@@ -1429,6 +1429,9 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=True):
             metadata["ttir_layout_coalesce_factor"] = 1
             metadata["ttir_layout_coalesce_axis"] = -1
             metadata["ttir_layout_coalesce_grid_ceil_div"] = False
+        # F legality and backend lowering share the warp count selected here.
+        metadata["num_warps"] = ascend.passes.ttir.resolve_costmodel_num_warps(
+            mod, opt.num_warps, num_warps_explicit=opt.num_warps_explicit)
         _resolve_auto_blockify_v1_policy(str(mod), metadata, opt)
         _publish_route_transform_capability(metadata, opt)
         analysis_ttir_code = _build_costmodel_analysis_ttir(mod, metadata, opt)
@@ -2454,6 +2457,8 @@ class NPUOptions:
 
     cluster_dims: tuple = (1, 1, 1)
     num_warps: int = 32
+    # Preserve launch-option provenance across option serialization and cache keys.
+    num_warps_explicit: bool = field(default=True, repr=False, kw_only=True)
     num_ctas: int = 1
     # Keep an omitted stage count distinct from an explicit mode.
     num_stages: Optional[int] = None
@@ -2772,6 +2777,7 @@ def _custom_core_count_options(metadata):
 
 def ttir_to_npubin(mod, metadata, opt):
     force_simt_only = bool(getattr(opt, "force_simt_only", False) or metadata.get("force_simt_only", False))
+    num_warps = metadata.get("num_warps", opt.num_warps)
     if force_simt_only:
         metadata["force_simt_only"] = True
         # The runtime launcher keys its launch ABI off is_pure_simt, so publish
@@ -2832,7 +2838,7 @@ def ttir_to_npubin(mod, metadata, opt):
             _compile_option_list += ["--enable-hivm-compile=false"]
             _compile_option_list += ["--enable-triton-ir-compile"]
             _compile_option_list += ["--pure-simt"]
-            _compile_option_list += [f"--num-warps={opt.num_warps}"]
+            _compile_option_list += [f"--num-warps={num_warps}"]
             _compile_option_list += [f"--threads-per-warp={opt.warp_size}"]
             if opt.simt_optimization_mode != 0000000:
                 _compile_option_list += [f"--simt-optimization-mode={opt.simt_optimization_mode}"]
@@ -2925,7 +2931,7 @@ def ttir_to_npubin(mod, metadata, opt):
                 compiled[factor] = (Path(factor_bin_path).read_bytes(), factor_ret)
 
             chosen_factor, feedback, updated_report = _select_backend_resource_aware_factor(
-                metadata.get("auto_simt_scope_report", ""), factor_resources, selected_factor, num_warps=opt.num_warps,
+                metadata.get("auto_simt_scope_report", ""), factor_resources, selected_factor, num_warps=num_warps,
                 private_load_group_cycles=_private_stack_dependent_load_group_cycles(opt.arch))
             if chosen_factor not in compiled:
                 chosen_factor = selected_factor
@@ -3110,6 +3116,8 @@ class AscendBackend(BaseBackend):
             # JIT and Inductor can still recognize them as compile options.
             normalized_opts = opts if internal_options else _remove_deprecated_npu_options(opts)
             args = {k: normalized_opts[k] for k in option_names if k in normalized_opts}
+            if not internal_options:
+                args["num_warps_explicit"] = "num_warps" in args
             options = NPUOptions(arch=self.target.arch, **args)
             # Lazy init enable_dynamic_cv_pipeline if not provided.
             # compile_on_910_95 is already resolved from the requested target.

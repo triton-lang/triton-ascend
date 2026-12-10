@@ -30,6 +30,7 @@ namespace mlir {
 namespace triton {
 
 std::unique_ptr<OperationPass<ModuleOp>> createUBUsageOptPass();
+std::unique_ptr<OperationPass<ModuleOp>> createUBUsageOptUpStreamPass();
 std::unique_ptr<OperationPass<ModuleOp>> createMergeSameSourceAxisPass();
 std::unique_ptr<OperationPass<ModuleOp>> createUnifyAllocBlockPass();
 std::unique_ptr<OperationPass<ModuleOp>> createMoveLoadIntoUserPass();

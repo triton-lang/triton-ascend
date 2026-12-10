@@ -3368,10 +3368,11 @@ buildAnchorGroups(const ProgramStructure &structure,
   return groups;
 }
 
-llvm::Expected<StagePartition> StageBoundaryAnalysis::analyze(
-    const ProgramStructure &structure, const SimtAnchorPlan &anchorPlan,
-    const StageMemoryPatternAnalysis *memoryPatterns,
-    int64_t logicalProgramCountHint) const {
+llvm::Expected<StagePartition>
+StageBoundaryAnalysis::analyze(const ProgramStructure &structure,
+                               const SimtAnchorPlan &anchorPlan,
+                               const StageMemoryPatternAnalysis *memoryPatterns,
+                               int64_t logicalProgramCountHint) const {
   if (structure.rootOperations.empty())
     return llvm::createStringError(
         std::errc::invalid_argument,

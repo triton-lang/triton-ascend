@@ -10,7 +10,7 @@ UB溢出（UB Overflow）表示编译器为算子分配的片上统一缓冲区�
 
 某些接口在特定参数配置下会自动添加额外的处理逻辑，导致UB空间使用增加：
 
-#### `tl.maximum`、`tl.minimum`、`tl.clamp`接口的`propagate_nan`参数
+#### tl.maximum、tl.minimum、tl.clamp接口的propagate_nan参数
 
 **问题：**
 `propagate_nan`是`tl.PropagateNan`枚举，默认值为`NONE`，另一个取值为`ALL`。对浮点`tl.minimum`和`tl.maximum`，`NONE`在只有一个输入是NaN时返回另一个输入，`ALL`则传播NaN。`tl.clamp`的该选项只适用于输入`x`，上下界包含NaN时结果未定义。

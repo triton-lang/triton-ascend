@@ -1,6 +1,6 @@
 # Warmup使用指南
 
-在服务启动或CI中调用`warmup()`可以提前编译kernel。本页给出普通JIT kernel和Autotune kernel的调用方式，并说明何时需要传入真实张量。
+在服务启动或CI中调用`warmup()`可以提前编译Kernel。本页给出普通JIT kernel和Autotune kernel的调用方式，并说明何时需要传入真实张量。
 
 ## 概述
 

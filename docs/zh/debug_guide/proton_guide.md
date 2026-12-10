@@ -41,7 +41,7 @@ export LD_PRELOAD="${ASCEND_HOME_PATH}/lib64/libmspti.so"
 | `proton.exit_state()` | 无 | 退出当前State | 无 |
 | `proton.context.depth(session=0)` | Session ID | 查询当前上下文深度 | 整数或`None` |
 
-### 3.1 `proton.start()`参数
+### 3.1 proton.start() 参数
 
 ```text
 proton.start(
@@ -131,7 +131,7 @@ Scope节点的原始`metrics`可以为空，因为设备指标记录在子kernel
 
 Tree模式会聚合同一路径下的同名节点，其子节点排布不承诺等同于实际启动顺序。需要检查逐次调用顺序时应使用`data="trace"`。
 
-### 4.3 `hook=None`与`hook="triton"`
+### 4.3 hook=None与hook="triton"
 
 对于普通Triton kernel，以下两种方式都能采集基础MSPTI数据：
 
@@ -153,9 +153,7 @@ proton.start("basic", backend="mspti", hook="triton")
 | 自定义kernel名称 | 不支持 | 支持 |
 | `flops8/16/32/64`、`bytes` | 不支持 | 支持 |
 
-<a id="proton-metadata-fn"></a>
-
-### 4.4 `metadata_fn`：增加名称和工作量指标
+### 4.4 metadata_fn：增加名称和工作量指标
 
 下面以FP32向量加法为例，指定kernel的显示名称，并声明每次调用的浮点运算次数和访存字节数。
 
@@ -214,7 +212,7 @@ proton.finalize(session)
 }
 ```
 
-其中`flops32`和`bytes`是用户描述的工作量，`time (ns)`是MSPTI测到的 设备执行时间。多次同路径调用后，这些指标与`count/time`一样聚合求和。
+其中`flops32`和`bytes`是用户描述的工作量，`time (ns)`是MSPTI测到的设备执行时间。多次同路径调用后，这些指标与`count/time`一样聚合求和。
 
 ### 4.5 State：区分同一Scope的运行阶段
 
@@ -242,7 +240,7 @@ ROOT
         └── vector_add_kernel
 ```
 
-### 4.6 `proton.context.depth()`：查询当前Scope深度
+### 4.6 proton.context.depth()：查询当前Scope深度
 
 `context.depth()`是Host Python侧的只读查询接口，用于返回指定Session当前所在的Scope深度。根节点深度为0，每进入一层`scope`增加1，退出后减少1。
 
@@ -289,7 +287,7 @@ proton.finalize(session)
 - `finalize()`：写出结果并结束Session；
 - 参数为`None`时操作当前全部Session。
 
-### 4.8 `cpu_timed_scope`
+### 4.8 cpu_timed_scope
 
 ```python
 session = proton.start("host_time", backend="mspti")
@@ -300,7 +298,7 @@ proton.finalize(session)
 
 `host_region`会多一个`cpu_time (ns)(exc)`指标。这是Python从进入到退出区间经过的时间。示例中的`launch()`包含同步，因此这段时间也包含Host等待NPU的时间；子节点的`time (ns)`才是kernel的设备执行时间。
 
-### 4.9 `proton.profile`装饰器
+### 4.9 proton.profile装饰器
 
 ```python
 @proton.profile(name="decorated_run", backend="mspti")
@@ -438,7 +436,7 @@ python3 -m pip install llnl-hatchet
 proton-viewer --list vector_add_metadata.hatchet
 ```
 
-查看[第4.4节](#proton-metadata-fn)示例生成的Hatchet文件中向量加法的累计设备执行时间和调用次数：
+查看[第4.4节](#44-metadata_fn增加名称和工作量指标)示例生成的Hatchet文件中向量加法的累计设备执行时间和调用次数：
 
 ```bash
 proton-viewer -m time/us,count vector_add_metadata.hatchet
@@ -449,7 +447,7 @@ proton-viewer -m time/us,count vector_add_metadata.hatchet
 └─ 12.000 1.000 vector_add_fp32
 ```
 
-两列依次为累计设备执行时间（µs）和调用次数。按[第4.4节](#proton-metadata-fn)的示例数据，`vector_add_fp32`调用了1次，耗时12 µs（12000 ns）。`ROOT`显示子树的合计值，不代表额外执行了一次。
+两列依次为累计设备执行时间（µs）和调用次数。按[第4.4节](#44-metadata_fn增加名称和工作量指标)的示例数据，`vector_add_fp32`调用了1次，耗时12 µs（12000 ns）。`ROOT`显示子树的合计值，不代表额外执行了一次。
 
 查看同一文件的单次平均设备执行时间：
 

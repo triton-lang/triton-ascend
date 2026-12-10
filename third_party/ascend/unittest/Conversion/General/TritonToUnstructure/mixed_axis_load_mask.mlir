@@ -1,8 +1,8 @@
 // RUN: triton-opt %s --triton-to-unstructure --verify-each | FileCheck %s --check-prefix=T2U
 // RUN: triton-opt %s --triton-to-unstructure --bubble-up-operation --triton-to-linalg --verify-each | FileCheck %s --check-prefix=LOWER
-// RUN: triton-opt %s --triton-to-unstructure='compile-on-910-95=true compile-mode=simd_simt_template' --bubble-up-operation --triton-to-linalg='compile-on-910-95=true compile-mode=simd_simt_template' --verify-each | FileCheck %s --check-prefix=LOWER
+// RUN: triton-opt %s --triton-to-unstructure='compile-on-910-95=true compile-mode=simd_simt_template' --bubble-up-operation --triton-to-linalg='compile-on-910-95=true compile-mode=simd_simt_template' --verify-each | FileCheck %s --check-prefix=SIMT
 // RUN: sed 's/dense<16>/dense<1>/' %s | triton-opt --triton-to-unstructure --bubble-up-operation --triton-to-linalg --verify-each | FileCheck %s --check-prefix=LOWER
-// RUN: sed 's/dense<16>/dense<1>/' %s | triton-opt --triton-to-unstructure='compile-on-910-95=true compile-mode=simd_simt_template' --bubble-up-operation --triton-to-linalg='compile-on-910-95=true compile-mode=simd_simt_template' --verify-each | FileCheck %s --check-prefix=LOWER
+// RUN: sed 's/dense<16>/dense<1>/' %s | triton-opt --triton-to-unstructure='compile-on-910-95=true compile-mode=simd_simt_template' --bubble-up-operation --triton-to-linalg='compile-on-910-95=true compile-mode=simd_simt_template' --verify-each | FileCheck %s --check-prefix=SIMT
 // RUN: sed 's/%mask, %other/%mask/' %s | triton-opt --triton-to-unstructure --bubble-up-operation --triton-to-linalg --verify-each | FileCheck %s --check-prefix=LOWER
 // RUN: sed 's/cmpi slt, %x/cmpi eq, %x/' %s | triton-opt --triton-to-unstructure --verify-each | FileCheck %s --check-prefix=KEEP
 // RUN: sed 's/cmpi slt, %x/cmpi sge, %x/' %s | triton-opt --triton-to-unstructure --verify-each | FileCheck %s --check-prefix=KEEP
@@ -43,6 +43,15 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
   // LOWER-NOT: linalg.fill
   // LOWER: } {ExtractedLoadOrStore
   // LOWER: return
+  // The 32-lane structured column axis is 128 B with f32, inside the <=128 B
+  // template-SIMT cutoff, so the same accesses take the flat indirect path.
+  // SIMT-LABEL: func.func @mixed_axis_load_mask(
+  // SIMT: call @triton_indirect_load
+  // SIMT: bufferization.materialize_in_destination
+  // SIMT: return
+  // SIMT-LABEL: func.func @bounded_row_load_mask(
+  // SIMT: call @triton_indirect_load
+  // SIMT: return
   // ROWONLY-LABEL: tt.func public @mixed_axis_load_mask(
   // ROWONLY-DAG: %[[ROWMASK:.*]] = tt.broadcast %{{.*}} : tensor<3x1xi1> -> tensor<3x32xi1>
   // ROWONLY-DAG: %[[OTHER:.*]] = arith.constant dense<-7.000000e+00> : tensor<3x32xf32>

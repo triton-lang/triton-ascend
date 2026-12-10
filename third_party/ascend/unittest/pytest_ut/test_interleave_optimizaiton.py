@@ -185,10 +185,13 @@ def triton_discrete_deinterleave_pair(src_ptr, idx_ptr, out_ptr, row: tl.constex
 # Discrete gather (row addresses come from an index tensor) combined with a stride-2
 # interleaved last dim. Without the deinterleave writeback, the gathered rows are read
 # back from an unwritten buffer; in the correct form both parity loads share a single
-# ExtractedLoadOrStore loop.
+# ExtractedLoadOrStore loop. A 64 B continuous axis (half=16 f32) is now inside the
+# <=128 B template-SIMT cutoff and uses the flat indirect path instead; half=64
+# (256 B) keeps exercising the unstructure loop.
 @pytest.mark.parametrize('data_type,block_n,half,bias', [
     [torch.float32, 32, 16, 0],
     [torch.float32, 32, 16, 64],
+    [torch.float32, 32, 64, 0],
 ])
 def test_discrete_deinterleave_load(data_type, block_n, half, bias):
     row = bias + half * 2 + 8
@@ -203,7 +206,13 @@ def test_discrete_deinterleave_load(data_type, block_n, half, bias):
     kernel = triton_discrete_deinterleave_pair[(1, )](src, idx, out, row, half, bias, block_n)
 
     assert torch.allclose(out.cpu(), expected)
-    assert kernel.asm["ttadapter"].count("ExtractedLoadOrStore") == 1
+    ttadapter = kernel.asm["ttadapter"]
+    if ttadapter.count("call @triton_indirect_load") == 2:
+        # Flat indirect path: both parity loads write the deinterleaved halves
+        # directly, so no gathered-row loop is needed.
+        assert "ExtractedLoadOrStore" not in ttadapter
+    else:
+        assert ttadapter.count("ExtractedLoadOrStore") == 1
 
 
 @pytest.mark.parametrize('para_type,data_type,head_dim_half,bias,numel', [

@@ -10,6 +10,11 @@ import torch_npu
 from block_batching_test_utils import assert_applied, require_batching_target
 
 
+def _assert_plain_baseline(kernel):
+    assert kernel.metadata.block_batching_factor == 1
+    assert not hasattr(kernel, 'block_auto_selection') and not hasattr(kernel, 'candidate')
+
+
 @triton.jit
 def pointwise(X, Y, N: tl.constexpr, B: tl.constexpr):
     i = tl.program_id(0) * B + tl.arange(0, B)
@@ -254,6 +259,7 @@ class TestVV:
     @pytest.fixture(autouse=True)
     def batching_target(self, monkeypatch):
         require_batching_target(monkeypatch, include_legacy=True)
+        self.auto_disabled = triton.runtime.driver.active.get_current_target().arch.startswith('Ascend910_93')
 
     @pytest.mark.parametrize('explicit_auto', [False, True])
     def test_primed_baseline_reuses_dynamic_shapes_without_compilation(self, monkeypatch, explicit_auto):
@@ -346,17 +352,24 @@ class TestVV:
         warmed = pointwise.warmup(x, out, x.numel(), 512, grid=(256, ))
         torch.npu.synchronize()
         assert (out == -123).all()  # warmup may compile candidates, never execute them.
-        assert warmed.block_auto_selection['candidate_plan']['candidates']
         kernel = pointwise[(256, )](x, out, x.numel(), 512)
         assert kernel is warmed
         torch.npu.synchronize()
         torch.testing.assert_close(out, x * 2 + 1, rtol=0, atol=0)
+        if self.auto_disabled:
+            _assert_plain_baseline(kernel)
+            out.fill_(-123.)
+            explicit_auto = pointwise[(256, )](x, out, x.numel(), 512, block_batching_factor='auto')
+            assert explicit_auto is kernel
+            torch.npu.synchronize()
+            torch.testing.assert_close(out, x * 2 + 1, rtol=0, atol=0)
+            return
+        assert warmed.block_auto_selection['candidate_plan']['candidates']
         selection = kernel.block_auto_selection
         assert selection['model'] == 'ttir-relative-v3'
         assert selection['reason'] == 'LOWEST_TTIR_SCORE'
         candidates = selection['candidates']
-        is_a3 = triton.runtime.driver.active.get_current_target().arch.startswith('Ascend910_93')
-        max_merge_score = candidates['unmerged']['score'] * (0.5 if is_a3 else 0.95)
+        max_merge_score = candidates['unmerged']['score'] * 0.95
         scores = [
             row['score'] for row in candidates.values() if row['factor'] > 1 and row['status'] == 'TTIR_COST_ESTIMATED'
         ]
@@ -364,14 +377,14 @@ class TestVV:
         factor = selection['selected_factor']
         if factor == 1:
             # This VV fixture disables the core floor; only the gain threshold excludes scored merges.
-            assert (min(scores) >= max_merge_score if is_a3 else min(scores) > max_merge_score), selection
+            assert min(scores) > max_merge_score, selection
             assert kernel.candidate is None
             assert kernel.last_launch['runtime_status'] == 'BASELINE_SELECTED'
             assert kernel.last_launch['applied_factor'] == 1
         else:
             assert factor in (2, 4)
             score = candidates[selection['selected_key']]['score']
-            assert (score < max_merge_score if is_a3 else score <= max_merge_score), selection
+            assert score <= max_merge_score, selection
             assert_applied(kernel, factor)
 
     def test_small_grid_boundary_and_large_grid_cache_switch(self, monkeypatch):
@@ -383,13 +396,14 @@ class TestVV:
         out = torch.empty(1024, device='npu', dtype=torch.float32)
         handles = {}
         for blocks in (1024, cores, cores - 1, 1, 1024, cores):
+            plain = self.auto_disabled or blocks <= cores
             out.fill_(-123.)
             grid = Mock(return_value=(blocks, ))
             with monkeypatch.context() as scoped:
-                if blocks <= cores:
+                if plain:
 
                     def forbidden(*args, **kwargs):
-                        raise AssertionError('small grid entered automatic argument inspection')
+                        raise AssertionError('baseline launch entered automatic argument inspection')
 
                     scoped.setattr(block_batching, '_argument', forbidden)
                 kernel = grid_values[grid](out)
@@ -397,14 +411,15 @@ class TestVV:
             torch.npu.synchronize()
             assert (out[:blocks] == blocks + 10100).all()
             assert (out[blocks:] == -123).all()
-            small = blocks <= cores
-            if small:
-                assert kernel.metadata.block_batching_factor == 1
-                assert not hasattr(kernel, 'block_auto_selection') and not hasattr(kernel, 'candidate')
+            if plain:
+                _assert_plain_baseline(kernel)
             else:
                 assert hasattr(kernel, 'block_auto_selection')
-            assert kernel is handles.setdefault(small, kernel)
-        assert handles[True] is not handles[False]
+            assert kernel is handles.setdefault(plain, kernel)
+        if self.auto_disabled:
+            assert len(handles) == 1
+        else:
+            assert handles[True] is not handles[False]
 
     @pytest.mark.parametrize('explicit', [None, 'auto', 2])
     @pytest.mark.parametrize('generic', [False, True])
@@ -453,13 +468,12 @@ class TestVV:
             handles.append(tuned[grid](x, out, x.numel(), **options))  # Sequential candidate path.
         torch.npu.synchronize()
         torch.testing.assert_close(out, x * 2 + 1, rtol=0, atol=0)
-        if explicit is None:
-            # Explicit F1 can reach ordinary JIT without automatic preparation.
+        if explicit is None or (explicit == 'auto' and self.auto_disabled):
+            # F1 and A3 auto use ordinary JIT without automatic preparation.
             assert set(seen) <= {1}
             assert handles
             for handle in handles:
-                assert handle.metadata.block_batching_factor == 1
-                assert not hasattr(handle, 'block_auto_selection') and not hasattr(handle, 'candidate')
+                _assert_plain_baseline(handle)
         elif explicit == 'auto':
             assert seen and set(seen) == {'auto'}
             assert hasattr(kernel, 'block_auto_selection')
@@ -483,7 +497,10 @@ class TestVV:
         torch.testing.assert_close(out, x, rtol=0, atol=0)
         assert (storage[size:] == -123).all()
         if factor == 'auto':
-            assert kernel.block_auto_selection['selected_factor'] == 1
+            if self.auto_disabled:
+                _assert_plain_baseline(kernel)
+            else:
+                assert kernel.block_auto_selection['selected_factor'] == 1
         else:
             assert kernel.candidate is None
             assert kernel.block_batching['reason'] == 'VV_SYMBOLIC_LAYOUT_NOT_PROVEN'
@@ -505,9 +522,8 @@ class TestVV:
         automatic = grouped_dot[(blocks, )](a, b, out, m, n, k, mode, False, False)
         torch.npu.synchronize()
         torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
-        if blocks <= triton.runtime.driver.active.utils.get_aivector_core_num():
-            assert not hasattr(automatic, 'block_auto_selection') and not hasattr(automatic, 'candidate')
-            assert automatic.metadata.block_batching_factor == 1
+        if self.auto_disabled or blocks <= triton.runtime.driver.active.utils.get_aivector_core_num():
+            _assert_plain_baseline(automatic)
         else:
             selection = automatic.block_auto_selection
             assert selection['selected_factor'] in (1, 2, 4)
@@ -577,7 +593,9 @@ class TestVV:
             torch.testing.assert_close(out.cpu(), expected, rtol=1e-3, atol=1e-3)
             assert (storage[:32] == -12345).all() and (storage[-32:] == -12345).all()
             unsupported = initializer == 'matrix' or (direction == 'n' and initializer == 'column')
-            if unsupported or (factor != 'auto' and triton.cdiv(extent, 32) % factor):
+            if factor == 'auto' and self.auto_disabled:
+                _assert_plain_baseline(kernel)
+            elif unsupported or (factor != 'auto' and triton.cdiv(extent, 32) % factor):
                 assert kernel.last_launch['applied_factor'] == 1
             elif factor != 'auto':
                 assert_applied(kernel, factor)

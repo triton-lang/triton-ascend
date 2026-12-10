@@ -168,7 +168,8 @@ def _prepare_launch(fn, args, kwargs, grid, warmup, device, backend, binding=Non
     from triton import knobs
 
     if (reuse_enabled() or getattr(getattr(fn, "ASTSource", None), "frontend_kind", "triton") != "triton"
-            or not supports_target(backend.target.arch) or _capture_state() is not False or knobs.ascend.compile_only):
+            or not supports_target(backend.target.arch) or backend.target.arch.startswith("Ascend910_93")
+            or _capture_state() is not False or knobs.ascend.compile_only):
         return baseline()
     bound, specialization, raw_options = fn.device_caches[device][4](*args, **kwargs)
     if binding is not None:
@@ -476,6 +477,18 @@ class _BatchLaunchHandler:
             if type(backend) is AscendBackend and backend.use_alignment_specialization is backend._warm_binding_policy:
                 jit_tail = _bind_ordinary_launch(fn, backend, jit_tail)
                 fallback = partial(self.run, fn, backend=backend, jit_tail=jit_tail)
+
+        if backend.target.arch.startswith("Ascend910_93"):
+            # A3 disables automatic selection; explicit factors retain their dispatch.
+            def launch(args, kwargs, grid, warmup, device, stream):
+                factor = kwargs.get("block_batching_factor", "auto")
+                if factor == "auto":
+                    kwargs = _baseline_options(kwargs)
+                elif factor != 1:
+                    return fallback(args, kwargs, grid, warmup, device, stream)
+                return jit_tail(args, kwargs, grid, warmup, device, stream)
+
+            return launch
 
         def initialize(args, kwargs, grid, warmup, device, stream):
             factor = kwargs.get("block_batching_factor", "auto")

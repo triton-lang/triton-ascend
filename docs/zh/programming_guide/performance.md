@@ -366,7 +366,7 @@
   ```
 
   - **案例**：GELU / SiLU的逐元素计算可以使用这一方式。可针对目标芯片和实际形状分别测量两种实现，再决定切换阈值。
-- 4.3 按实际尾轴选择分块，减少padding
+- 4.3按实际尾轴选择分块，减少padding
   - 对于FP16，240个元素占480 B，正好是15个32 B。Triton Ascend支持在`tl.arange`中使用这样的非二次幂宽度，可以直接选240，省去`next_power_of_2(240) = 256`时的16个填充元素；
   - 300个FP16元素占600 B，除以32 B余24 B。下面保留逻辑宽度300，使用512个索引和尾部掩码，避免越界。归约的填充元素取零，均方值的分母始终为实际列数。分块宽度本身不能决定最终的归约指令数或流水线效率。
 
@@ -1175,8 +1175,8 @@
   - **案例**：FA v8 bwd\_preprocess — 3D block\_ptr融合所有head的归约
   - **案例**：KV Cache — 头维度展平到Grid
 - 8.4计算单元升级融合：Vector → Cube
-  - **问题**：GQA decode场景下（GROUP\_SIZE 个Q head共享一组KV），逐Q head的Vector逐元素乘 + 归约效率低——每个Q head独立做 `qk = tl.sum(q[None, :] * k, axis=...)`，Vector单元逐元素乘 + 归约，Cube单元空闲
-  - **方案**：将逐Q head的Vector乘法改为按KV head分组的Cube矩阵乘，GROUP\_SIZE 个Q head融合为一个矩阵乘的M维度——Cube单元的 `mmad` 指令一次完成 GROUP\_SIZE 个Q head与KV的点积
+  - **问题**：GQA decode场景下（GROUP\_SIZE 个Q head共享一组KV），逐Q head的Vector逐元素乘 + 归约效率低——每个Q head独立做`qk = tl.sum(q[None, :] * k, axis=...)`，Vector单元逐元素乘 + 归约，Cube单元空闲
+  - **方案**：将逐Q head的Vector乘法改为按KV head分组的Cube矩阵乘，GROUP\_SIZE 个Q head融合为一个矩阵乘的M维度——Cube单元的`mmad`指令一次完成 GROUP\_SIZE 个Q head与KV的点积
 
   ```python
   # ── Before: Vector elementwise multiply + reduction (GQA decode) ──
@@ -1437,7 +1437,7 @@
 >
 > **（2）Block Pointer的硬件优势。** `tl.make_block_ptr`利用硬件DMA描述符自动处理边界——DMA引擎根据block\_ptr的shape/strides/block\_shape自动计算搬运计划，越界位置自动填充0（无需手动mask）。这比手动指针算术 + mask更高效：手动方式需要Vector单元计算offset和mask（占用Vector周期），block\_ptr方式由DMA描述符硬件完成（零Vector开销）。但注意：NPU上block\_ptr的 **stride必须反映真实内存布局**，不能通过交换stride实现转置（GPU上可以），转置语义只能通过 **order参数**表达。
 >
-> **（3）`%` 取模的标量退化。** NPU上`%`取模运算通过标量ALU执行，导致向量运算退化为逐元素标量计算——地址不连续，DMA引擎无法发起连续搬运，性能可能下降 **5-10倍**。应尽量用mask替代取模：mask是向量化的比较操作（保持连续地址），取模是标量运算（破坏连续地址）。
+> **（3）`%`取模的标量退化。** NPU上`%`取模运算通过标量ALU执行，导致向量运算退化为逐元素标量计算——地址不连续，DMA引擎无法发起连续搬运，性能可能下降 **5-10倍**。应尽量用mask替代取模：mask是向量化的比较操作（保持连续地址），取模是标量运算（破坏连续地址）。
 >
 > **（4）CANN扩展切片。** `extension.insert_slice`和`extension.extract_slice`可按各维的偏移、大小和步长拼接或提取tile。第10.2节用它们聚合K页并拆分输出。
 
@@ -1884,7 +1884,7 @@
   %t = bufferization.to_tensor %a
   ```
 
-  - **收益**：在上图的IR中，合并后少用一个tile缓冲。只有拷贝覆盖所有后续读取的位置时，才可以省去两次填充；示例中可观察的尾部填充值必须保留。可用仓库的 [MLIR回归用例](https://github.com/triton-lang/triton-ascend/blob/main/third_party/ascend/unittest/Conversion/General/TritonToGraph/merge_concat_load_buffer.mlir) 对照哪些拷贝和填充被保留
+  - **收益**：在上图的IR中，合并后少用一个tile缓冲。只有拷贝覆盖所有后续读取的位置时，才可以省去两次填充；示例中可观察的尾部填充值必须保留。可用仓库的[MLIR回归用例](https://github.com/triton-lang/triton-ascend/blob/main/third_party/ascend/unittest/Conversion/General/TritonToGraph/merge_concat_load_buffer.mlir) 对照哪些拷贝和填充被保留
   - **约束**：仅在Ascend 950PR&950DT系列产品上启用。Atlas A3系列产品的代码生成只保证紧邻to\_tensor的那次拷贝可见，合并后另一半tile会读到填充值，故该芯片上禁用；extract与insert的偏移、大小必须完全一致；填充必须发生在拷贝之前，否则放弃；只保留一个填充时，要求两个填充都是单纯fill且填充值相同
 - 11.5.5 StridedAxisCoalescing：跨步轴折回
   - **触发模式**：kernel实现中把本来连续的H轴（如head数）摊到grid上，用`pid % S`取出自己负责的head，导致每个program读的数据在内存中每隔S个元素取一个
@@ -2222,7 +2222,7 @@
     | 开关                            | 作用                                           | 默认           |
     | ----------------------------- | -------------------------------------------- | ------------ |
     | `--enable-auto-multi-buffer`  | 自动多缓冲总开关                                     | true         |
-    | `--vf-fusion-mode`            | VF融合模式（max-parallel / ub-aware-op）；`all-op` 当前被pass直接跳过，等价于关闭VF fusion | max-parallel |
+    | `--vf-fusion-mode`            | VF融合模式（max-parallel / ub-aware-op）；`all-op`当前被pass直接跳过，等价于关闭VF fusion | max-parallel |
     | `--set-workspace-multibuffer` | GM Workspace多缓冲数量（Ascend 950PR&950DT系列产品默认2，Atlas A2系列产品、Atlas A3系列产品默认4）      | 随硬件          |
 
 - 11.8干预手段

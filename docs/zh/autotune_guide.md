@@ -5,8 +5,8 @@
 本文面向已经会写Triton kernel，也了解社区版`triton.autotune`基本概念的用户，重点说明Triton Ascend的推荐用法：
 
 - Triton Ascend上的推荐autotune写法；
-- `configs=[]` 在Ascend backend中的含义；
-- 自动分块（自动Tiling，即由后端生成候选分块参数）的适用边界，以及何时回到手写 `triton.Config`。
+- `configs=[]`在Ascend backend中的含义；
+- 自动分块（自动Tiling，即由后端生成候选分块参数）的适用边界，以及何时回到手写`triton.Config`；
 - `configs=[]`在Ascend backend中的含义；
 - 自动分块（自动Tiling，即由后端生成候选分块参数）的适用边界，以及何时回到手写`triton.Config`。
 

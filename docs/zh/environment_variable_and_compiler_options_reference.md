@@ -286,7 +286,7 @@ configs = [
 | 调度与流水 | `tile_mix_vector_loop` | 设置Vector循环的切分份数。 | `None`；整数 | 支持 | — |
 | 调度与流水 | `tile_mix_cube_loop` | 设置Cube循环的切分份数。 | `None`；整数 | 支持 | — |
 | 调度与流水 | `enable_mixed_cv` | 控制NPU编译器的mixed CV路径。 | `None`；布尔值 | — | 常规路径 |
-| 调度与流水 | `enable_dynamic_cv_pipeline` | 启用Ascend 950PR&950DT系列产品的[DynamicCV流水优化](./architecture_design_and_core_features.md#dynamic-cv-pipeline)。优化生效时设置`set_workspace_multibuffer=0`、`enable_mixed_cv=True`、`disable_auto_inject_block_sync=True`；若无法应用该优化，则恢复这些选项的原值并继续编译。 | `None`，按目标解析：Atlas A2系列产品/Atlas A3系列产品 `False`、Ascend 950PR&950DT系列产品 `True`；布尔值 | — | 常规路径 |
+| 调度与流水 | `enable_dynamic_cv_pipeline` | 启用Ascend 950PR&950DT系列产品的[DynamicCV流水优化](./architecture_design_and_core_features.md#dynamic-cv-pipeline)。优化生效时设置`set_workspace_multibuffer=0`、`enable_mixed_cv=True`、`disable_auto_inject_block_sync=True`；若无法应用该优化，则恢复这些选项的原值并继续编译。 | `None`，按目标解析：Atlas A2系列产品/Atlas A3系列产品`False`、Ascend 950PR&950DT系列产品`True`；布尔值 | — | 常规路径 |
 | 调度与流水 | `buf_slot_num_of_veccore` | 设置Vector Core本地缓冲槽数量。 | `None`；整数 | — | 需DynamicCV生效 |
 | 调度与流水 | `buf_slot_num_of_crosscore` | 设置跨核缓冲槽数量。 | `None`；整数 | — | 需DynamicCV生效 |
 | 调度与流水 | `buf_slot_num_of_gm` | 设置GM加载缓冲槽数量。 | `None`；整数 | — | 需DynamicCV生效 |
@@ -297,7 +297,7 @@ configs = [
 | 算子优化 | `enable_preload` | 控制NPU编译器的preload优化。 | `None`；布尔值 | 支持 | 常规路径 |
 | 算子优化 | `enable_flatten` | 控制NPU编译器的flatten pass。 | `None`；布尔值 | 支持 | 常规路径 |
 | 算子优化 | `enable_auto_vectorize_v2` | 控制NPU编译器的AutoVectorizeV2。 | `None`；布尔值 | 支持 | 常规路径 |
-| 算子优化 | `vf_fusion_mode` | 选择VF fusion策略。当前 `"all-op"` 会被pass直接跳过（等价于关闭VF fusion），有效策略为 `"max-parallel"` 和 `"ub-aware-op"`。 | `None`，不传开关；`"max-parallel"`、`"ub-aware-op"` | — | 常规路径 |
+| 算子优化 | `vf_fusion_mode` | 选择VF fusion策略。当前 `"all-op"`会被pass直接跳过（等价于关闭VF fusion），有效策略为`"max-parallel"`和`"ub-aware-op"`。 | `None`，不传开关；`"max-parallel"`、`"ub-aware-op"` | — | 常规路径 |
 | 算子优化 | `enable_vf_stack_limit` | 在BiShengIR编译中根据向量函数（VF）的栈占用估算限制融合，降低栈溢出风险。 | `False`；布尔值 | — | 常规路径 |
 | 算子优化 | `hfusion_enable_multiple_consumer_fusion` | 控制多个消费者的HFusion。 | `None`；布尔值 | — | 常规路径 |
 | 算子优化 | `enable_hivm_batch_matmul` | 为BiShengIR编译启用batch matmul。 | `False`；布尔值 | — | 常规路径 |

@@ -117,9 +117,9 @@ def test_simd_multidimensional_hinge(tmp_path):
 def local_profile(tmp_path):
     profile = json.loads(PROFILE.read_text())
     # Keep unrelated assets valid when relocating the selection profile.
-    for key in ('microbenchmark_profile', 'indirect_memory_profile', 'contiguous_memory_profile', 'reduction_profile'):
-        if key in profile:
-            profile[key] = str((PROFILE.parent / profile[key]).resolve())
+    for key, value in list(profile.items()):
+        if key.endswith('_profile') and key != 'prefixscan_profile':
+            profile[key] = str((PROFILE.parent / value).resolve())
     calibration = json.loads((PROFILE.parent / profile['prefixscan_profile']).read_text())
     # These tests exercise the cumsum coefficients independently of the formula table.
     for mode in ('simd', 'simt'):

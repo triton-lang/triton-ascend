@@ -1,0 +1,157 @@
+{
+  "schema_version": 1,
+  "unit": "system_cycle",
+  "target": "Ascend950PR",
+  "description": "Indirect (loaded_index) atomic pricing parameters referenced from the central simd_simt profile via atomic_indirect_profile. Ops are grouped into three SIMT template equivalence families (hw_rmw, sw_cas_xchg, sw_bitwise), seeded from differential-fitted non-aliased scatter measurements (1 element per 128 B line, boundary and input loads subtracted).",
+  "parameters": {
+    "per_elem_ind": {
+      "hw_rmw": {
+        "i32": {
+          "operation_startup_system_cycles": 0,
+          "logical_elements_per_system_cycle": 0.1729,
+          "unknown_contention_multiplier": 1,
+          "body_system_cycles_by_logical_elements": {
+            "128": 1.0,
+            "256": 1.0,
+            "512": 1138.0,
+            "1024": 4710.0,
+            "2048": 12450.0,
+            "4096": 25883.0
+          },
+          "source": "PR#3005 differential scatter sweep on Ascend950PR (56 AIV, 1 elem per 128 B line), unified across {add, max, min}.i32.",
+          "confidence": "medium"
+        },
+        "f32": {
+          "operation_startup_system_cycles": 0,
+          "logical_elements_per_system_cycle": 0.171,
+          "unknown_contention_multiplier": 1,
+          "body_system_cycles_by_logical_elements": {
+            "1024": 4780.0,
+            "2048": 13550.0,
+            "4096": 25651.0
+          },
+          "source": "PR#3005 differential scatter sweep on Ascend950PR (56 AIV, 1 elem per 128 B line), unified across {add, fadd, max, min}.f32.",
+          "confidence": "medium"
+        },
+        "f16": {
+          "operation_startup_system_cycles": 4241.0,
+          "logical_elements_per_system_cycle": 0.068571,
+          "unknown_contention_multiplier": 1,
+          "body_system_cycles_by_logical_elements": {
+            "512": 5275.9739,
+            "1024": 12742.6872,
+            "2048": 27676.1139,
+            "4096": 57542.9672
+          },
+          "source": "PR#3005 differential scatter sweep on Ascend950PR (56 AIV, 1 elem per 128 B line) for hw_rmw.f16.",
+          "confidence": "medium"
+        },
+        "bf16": {
+          "operation_startup_system_cycles": 3925.0,
+          "logical_elements_per_system_cycle": 0.066541,
+          "unknown_contention_multiplier": 1,
+          "body_system_cycles_by_logical_elements": {
+            "512": 5503.7647,
+            "1024": 13198.2688,
+            "2048": 28587.2771,
+            "4096": 59365.2937
+          },
+          "source": "PR#3005 differential scatter sweep on Ascend950PR (56 AIV, 1 elem per 128 B line) for hw_rmw.bf16.",
+          "confidence": "medium"
+        },
+        "i64": {
+          "operation_startup_system_cycles": 3519.0,
+          "logical_elements_per_system_cycle": 0.089549,
+          "unknown_contention_multiplier": 1,
+          "body_system_cycles_by_logical_elements": {
+            "512": 3526.8007,
+            "1024": 9244.3408,
+            "2048": 20679.421,
+            "4096": 43549.5815
+          },
+          "source": "PR#3005 differential scatter sweep on Ascend950PR (56 AIV, 1 elem per 128 B line), unified across {add, max, min}.i64.",
+          "confidence": "medium"
+        }
+      },
+      "sw_cas_xchg": {
+        "i32": {
+          "operation_startup_system_cycles": 1800.0,
+          "logical_elements_per_system_cycle": 0.0844,
+          "unknown_contention_multiplier": 1,
+          "body_system_cycles_by_logical_elements": {
+            "1024": 11289.04,
+            "2048": 24051.864,
+            "4096": 51531.9585
+          },
+          "source": "PR#3005 differential scatter sweep on Ascend950PR (56 AIV, 1 elem per 128 B line), unified across {cas, exch}.i32.",
+          "confidence": "medium"
+        },
+        "f32": {
+          "operation_startup_system_cycles": 1800.0,
+          "logical_elements_per_system_cycle": 0.0844,
+          "unknown_contention_multiplier": 1,
+          "body_system_cycles_by_logical_elements": {
+            "1024": 11289.04,
+            "2048": 24051.864,
+            "4096": 51531.9585
+          },
+          "source": "PR#3005 differential scatter sweep on Ascend950PR (56 AIV, 1 elem per 128 B line), unified across {cas, exch}.f32.",
+          "confidence": "medium"
+        },
+        "i64": {
+          "operation_startup_system_cycles": 3534.0,
+          "logical_elements_per_system_cycle": 0.088872,
+          "unknown_contention_multiplier": 1,
+          "body_system_cycles_by_logical_elements": {
+            "512": 3570.3552,
+            "1024": 9331.4498,
+            "2048": 20853.639,
+            "4096": 43898.0174
+          },
+          "source": "PR#3005 differential scatter sweep on Ascend950PR (56 AIV, 1 elem per 128 B line), unified across {cas, exch}.i64.",
+          "confidence": "medium"
+        }
+      },
+      "sw_bitwise": {
+        "i32": {
+          "operation_startup_system_cycles": 1753.0,
+          "logical_elements_per_system_cycle": 0.07234,
+          "unknown_contention_multiplier": 1,
+          "body_system_cycles_by_logical_elements": {
+            "512": 7145.0,
+            "1024": 14664.0,
+            "2048": 29064.0,
+            "4096": 58158.0
+          },
+          "source": "PR#3005 differential scatter sweep on Ascend950PR (56 AIV, 1 elem per 128 B line), unified across {and, or, xor}.i32.",
+          "confidence": "medium"
+        },
+        "i64": {
+          "operation_startup_system_cycles": 3036.0,
+          "logical_elements_per_system_cycle": 0.07036434,
+          "unknown_contention_multiplier": 1,
+          "body_system_cycles_by_logical_elements": {
+            "512": 5085.6736,
+            "1024": 12362.0866,
+            "2048": 26914.9127,
+            "4096": 56020.5648
+          },
+          "source": "PR#3005 differential scatter sweep on Ascend950PR (56 AIV, 1 elem per 128 B line), unified across {and, or, xor}.i64.",
+          "confidence": "medium"
+        }
+      }
+    },
+    "result_used": {
+      "hw_rmw.i32.loaded_index": {
+        "operation_startup_system_cycles": 3390.0,
+        "logical_elements_per_system_cycle": 0.18973,
+        "source": "PR#3005 controlled used-result delta (used minus matched-store unused) on Ascend950PR for hw_rmw.i32."
+      },
+      "hw_rmw.f32.loaded_index": {
+        "operation_startup_system_cycles": 3390.0,
+        "logical_elements_per_system_cycle": 0.18973,
+        "source": "PR#3005 controlled used-result delta (used minus matched-store unused) on Ascend950PR for hw_rmw.f32."
+      }
+    }
+  }
+}

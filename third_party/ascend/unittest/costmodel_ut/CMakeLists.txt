@@ -42,6 +42,7 @@ add_triton_ut(
   NAME SimdSimtCostModel
   SRCS
     SimdSimtCostModelTest.cpp
+    IndirectAtomicCostModelTest.cpp
     IndirectGatherMemoryCostModelTest.cpp
     IndirectMemoryParametersTest.cpp
   DEFS

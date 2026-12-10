@@ -1,5 +1,6 @@
 """Exercise the compiled C++ scan model through its MLIR pass, without GoogleTest."""
 import json
+import math
 from pathlib import Path
 
 import pytest
@@ -64,6 +65,21 @@ def test_simd_segments(tmp_path, n, expected):
     assert scan_costs(evaluate(tmp_path, (n, )), 'simd') == pytest.approx(expected)
 
 
+@pytest.mark.parametrize('shape,axis,reverse,expected', [
+    ((64, ), 0, False, 26.4 + 227.3),
+    ((96, ), 0, False, 523.52711 + 4.74210 * 96 * math.log2(96) / 64),
+    ((128, ), 0, False, 523.52711 + 4.74210 * 128 * 7 / 64),
+    ((512, ), 0, False, 523.52711 + 4.74210 * 512 * 9 / 64),
+    ((1024, ), 0, False, 523.52711 + 4.74210 * 1024 * 10 / 64),
+    ((2048, ), 0, False, 252.4 + 5.5717 * 2048 * 11 / 64),
+    ((128, ), 0, True, 252.4 + 4.6015 * 128 * 7 / 64),
+    ((1, 128), 1, False, 252.4 + 4.6015 * 128 * 7 / 64),
+])
+def test_simd_i64_cumsum_mid_coefficients(tmp_path, shape, axis, reverse, expected):
+    module = scan_module(shape, axis, dtype='i64', reverse=reverse)
+    assert scan_costs(evaluate(tmp_path, shape, axis, module_text=module), 'simd') == pytest.approx(expected)
+
+
 @pytest.mark.parametrize('n,expected', [(32, 96.8), (64, 144.8 + 25.5), (128, 144.8 + 25.5 * 2),
                                         (256, 181.427 + 0.1425 * 256)])
 def test_simt_segments(tmp_path, n, expected):
@@ -89,7 +105,8 @@ def test_reverse_cumsum_cross_warp_cost(tmp_path, shape, axis, dtype, warps, ext
 
     forward, reverse = estimate(False), estimate(True)
     assert scan_costs(reverse, 'simt') - scan_costs(forward, 'simt') == pytest.approx(extra_cycles)
-    assert scan_costs(reverse, 'simd') == pytest.approx(scan_costs(forward, 'simd'))
+    if dtype != 'i64':
+        assert scan_costs(reverse, 'simd') == pytest.approx(scan_costs(forward, 'simd'))
 
 
 def test_multiple_scans_keep_local_segment(tmp_path):

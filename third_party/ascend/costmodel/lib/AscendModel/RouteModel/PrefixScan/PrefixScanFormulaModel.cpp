@@ -1247,14 +1247,21 @@ mlir::ascend::estimateFittedScan(const StageWorkload::PrefixScanKey &shape,
       completion =
           calibration.prefixScanStartupCycles1dSmall +
           extent * calibration.prefixScanDependencyFactor1dSmall / 64.0;
-    else
-      completion =
-          calibration.prefixScanStartupCycles1d +
-          extent * std::log2(static_cast<double>(extent)) *
-              (extent <= 1024
-                   ? calibration.prefixScanDependencyFactor1dMidWork
-                   : calibration.prefixScanDependencyFactor1dTiledWork) /
-              64.0;
+    else {
+      const bool midSegment = extent <= 1024;
+      const bool forwardI64 = midSegment && !std::get<4>(shape) &&
+                              std::get<6>(shape) == "i64" &&
+                              std::get<7>(shape) == 1;
+      // The rank-1 forward i64 library path has a higher startup cost.
+      const double startup =
+          forwardI64 ? 523.52711 : calibration.prefixScanStartupCycles1d;
+      const double workFactor =
+          forwardI64   ? 4.74210
+          : midSegment ? calibration.prefixScanDependencyFactor1dMidWork
+                       : calibration.prefixScanDependencyFactor1dTiledWork;
+      completion = startup + extent * std::log2(static_cast<double>(extent)) *
+                                 workFactor / 64.0;
+    }
   } else if (simd) {
     const int64_t elementBits = std::get<9>(shape);
     const double elementBytes = elementBits >= 8 ? elementBits / 8 : 0;

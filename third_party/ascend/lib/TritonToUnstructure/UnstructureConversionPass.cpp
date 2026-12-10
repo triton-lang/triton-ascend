@@ -566,7 +566,7 @@ tryRewriteEmbeddingGather(triton::LoadOp op, PatternRewriter &rewriter) {
   Location loc = op.getLoc();
   // `other` is applied with a select after the gather; cache hints have no
   // counterpart.
-  if (op.getIsVolatile() || op.getCache() || op.getEvict())
+  if (op.getIsVolatile() || op.getCache() != triton::CacheModifier::NONE || op.getEvict() != triton::EvictionPolicy::NORMAL)
     return failure();
 
   auto resTy = dyn_cast<RankedTensorType>(op.getType());
@@ -604,7 +604,7 @@ tryRewriteEmbeddingGather(triton::LoadOp op, PatternRewriter &rewriter) {
                                           value, true)));
   };
   auto makeConst = [&](int64_t value) {
-    return rewriter.create<arith::ConstantIntOp>(loc, value, idxElemTy);
+    return rewriter.create<arith::ConstantIntOp>(loc, idxElemTy, value);
   };
   idx = makeSkippableRowIndex(rewriter, loc, idx, rowMask, makeSplat(maxBound));
 
@@ -676,12 +676,10 @@ tryRewriteRowScatter(triton::StoreOp op, PatternRewriter &rewriter) {
                             idxTy.getEncoding()),
       idxCol);
   auto makeI64 = [&](int64_t value) {
-    return rewriter.create<arith::ConstantIntOp>(loc, value,
-                                                  rewriter.getI64Type());
+    return rewriter.create<arith::ConstantIntOp>(loc, rewriter.getI64Type(), value);
   };
   auto makeI32 = [&](int64_t value) {
-    return rewriter.create<arith::ConstantIntOp>(loc, value,
-                                                  rewriter.getI32Type());
+    return rewriter.create<arith::ConstantIntOp>(loc, rewriter.getI32Type(), value);
   };
   SmallVector<Value> dstStride = {makeI64(rowStride), makeI64(1)};
   SmallVector<Value> endOffset = {makeI32(rows), makeI32(cols)};

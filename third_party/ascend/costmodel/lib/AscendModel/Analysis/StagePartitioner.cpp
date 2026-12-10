@@ -1829,6 +1829,11 @@ static StageMemoryAccess describeMemoryAccess(Operation *operation,
           getConstantInteger(definition->getOperand(1 + rank + axis));
     hasCompleteAffineStrideProof = llvm::all_of(
         access.strides, [](const auto &stride) { return stride.has_value(); });
+  } else if (auto tiled = matchTiledRange2DAccess(operation)) {
+    access.shape.assign({tiled->rows, tiled->cols});
+    access.strides.assign({tiled->rowStride, tiled->colStride});
+    hasCompleteAffineStrideProof =
+        tiled->rowStride.has_value() && tiled->colStride.has_value();
   } else if (auto inferred = inferTensorAffineStrides(pointer)) {
     if (static_cast<int64_t>(inferred->size()) == rank) {
       access.strides.assign(inferred->begin(), inferred->end());

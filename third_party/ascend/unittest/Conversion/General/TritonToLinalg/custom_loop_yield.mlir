@@ -1,4 +1,4 @@
-// RUN: triton-opt %s --triton-to-unstructure --triton-to-linalg="named-ops=True" | FileCheck %s
+// RUN: triton-opt %s --triton-memory-access --triton-to-linalg=named-ops=True | FileCheck %s
 // A multi-result, effectful call feeds both loop state and a data consumer.
 // scf.yield has no results but is not a metadata-only consumer.
 // CHECK-LABEL: func.func @custom_loop_yield

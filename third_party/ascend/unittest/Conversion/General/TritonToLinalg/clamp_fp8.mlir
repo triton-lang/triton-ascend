@@ -1,4 +1,4 @@
-// RUN: triton-opt '--discrete-mask-access-conversion=compile-on-910-95=True compile-mode=simd' --triton-to-annotation '--triton-to-unstructure=compile-on-910-95=True compile-mode=simd' --triton-to-hivm --triton-to-hfusion --triton-to-llvm --bubble-up-operation '--triton-to-linalg=global-kernel=false named-ops=True enable-nd2nz-on-vector=False compile-on-910-95=True compile-mode=simd' --split-input-file %s | FileCheck %s
+// RUN: triton-opt --triton-to-annotation '--triton-memory-access=compile-on-910-95=true compile-mode=simd' --triton-to-hivm --triton-to-hfusion --triton-to-llvm --bubble-up-operation '--triton-to-linalg=global-kernel=false named-ops=True enable-nd2nz-on-vector=False compile-on-910-95=true' --split-input-file %s | FileCheck %s
 
 module {
 		tt.func public @tt_clamp_3d(%arg0: !tt.ptr<f8E4M3FN> {tt.divisibility = 16 : i32}, %arg1: !tt.ptr<f8E4M3FN> {tt.divisibility = 16 : i32}, %arg2: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %arg3: !tt.ptr<f32> {tt.divisibility = 16 : i32}) attributes {noinline = false} {
@@ -57,28 +57,28 @@ module {
 	}
 }
 
-// CHECK: %[[CAST_F8:[A-Za-z0-9_]+]] = memref.reinterpret_cast %arg2 to offset: [%9], sizes: [2, 29, 4], strides: [116, 4, 1] : memref<?xf8E4M3FN> to memref<2x29x4xf8E4M3FN, strided<[116, 4, 1], offset: ?>>
-// CHECK: %[[ALLOC_F8:[A-Za-z0-9_]+]] = memref.alloc() : memref<2x29x4xf8E4M3FN>
-// CHECK: memref.copy %[[CAST_F8]], %[[ALLOC_F8]] : memref<2x29x4xf8E4M3FN, strided<[116, 4, 1], offset: ?>> to memref<2x29x4xf8E4M3FN>
-// CHECK: %[[TENSOR_F8:[A-Za-z0-9_]+]] = bufferization.to_tensor %[[ALLOC_F8]] restrict writable : memref<2x29x4xf8E4M3FN>
-
-// CHECK: %[[CAST_F32_MIN:[A-Za-z0-9_]+]] = memref.reinterpret_cast %arg4 to offset: [%9], sizes: [2, 29, 4], strides: [116, 4, 1] : memref<?xf32> to memref<2x29x4xf32, strided<[116, 4, 1], offset: ?>>
-// CHECK: %[[ALLOC_F32_MIN:[A-Za-z0-9_]+]] = memref.alloc() : memref<2x29x4xf32>
-// CHECK: memref.copy %[[CAST_F32_MIN]], %[[ALLOC_F32_MIN]] : memref<2x29x4xf32, strided<[116, 4, 1], offset: ?>> to memref<2x29x4xf32>
-// CHECK: %[[TENSOR_F32_MIN:[A-Za-z0-9_]+]] = bufferization.to_tensor %[[ALLOC_F32_MIN]] restrict writable : memref<2x29x4xf32>
-
-// CHECK: %[[CAST_F32_MAX:[A-Za-z0-9_]+]] = memref.reinterpret_cast %arg5 to offset: [%9], sizes: [2, 29, 4], strides: [116, 4, 1] : memref<?xf32> to memref<2x29x4xf32, strided<[116, 4, 1], offset: ?>>
-// CHECK: %[[ALLOC_F32_MAX:[A-Za-z0-9_]+]] = memref.alloc() : memref<2x29x4xf32>
-// CHECK: memref.copy %[[CAST_F32_MAX]], %[[ALLOC_F32_MAX]] : memref<2x29x4xf32, strided<[116, 4, 1], offset: ?>> to memref<2x29x4xf32>
-// CHECK: %[[TENSOR_F32_MAX:[A-Za-z0-9_]+]] = bufferization.to_tensor %[[ALLOC_F32_MAX]] restrict writable : memref<2x29x4xf32>
-
-// CHECK: %[[F8_TO_F32:[A-Za-z0-9_]+]] = arith.extf %[[TENSOR_F8]] {round_mode = #hfusion.round_mode<rint>} : tensor<2x29x4xf8E4M3FN> to tensor<2x29x4xf32>
-// CHECK: %[[CLAMP_MAX:[A-Za-z0-9_]+]] = arith.maxnumf %[[F8_TO_F32]], %[[TENSOR_F32_MIN]] : tensor<2x29x4xf32>
-// CHECK: %[[CLAMP_RESULT:[A-Za-z0-9_]+]] = arith.minnumf %[[CLAMP_MAX]], %[[TENSOR_F32_MAX]] : tensor<2x29x4xf32>
-
-// CHECK: %[[CAST_OUTPUT:[A-Za-z0-9_]+]] = memref.reinterpret_cast %arg3 to offset: [%9], sizes: [2, 29, 4], strides: [116, 4, 1] : memref<?xf8E4M3FN> to memref<2x29x4xf8E4M3FN, strided<[116, 4, 1], offset: ?>>
-// CHECK: %[[F32_TO_F8:[A-Za-z0-9_]+]] = arith.truncf %[[CLAMP_RESULT]] {enable_saturate = true, round_mode = #hfusion.round_mode<rint>} : tensor<2x29x4xf32> to tensor<2x29x4xf8E4M3FN>
-// CHECK: bufferization.materialize_in_destination %[[F32_TO_F8]] in writable %[[CAST_OUTPUT]] : (tensor<2x29x4xf8E4M3FN>, memref<2x29x4xf8E4M3FN, strided<[116, 4, 1], offset: ?>>) -> ()
-
+// CHECK-LABEL: func.func @tt_clamp_3d(
+// CHECK: %[[ALLOC_F8:.*]] = memref.alloc() : memref<2x29x4xf8E4M3FN>
+// CHECK: %[[F8_PTR:.*]] = memref.reinterpret_cast %arg2
+// CHECK: %[[F8:.*]] = memref.load %[[F8_PTR]]
+// CHECK: memref.store %[[F8]], %[[ALLOC_F8]]
+// CHECK: %[[TENSOR_F8:.*]] = bufferization.to_tensor %[[ALLOC_F8]]
+// CHECK: %[[ALLOC_MIN:.*]] = memref.alloc() : memref<2x29x4xf32>
+// CHECK: %[[MIN_PTR:.*]] = memref.reinterpret_cast %arg4
+// CHECK: %[[MIN:.*]] = memref.load %[[MIN_PTR]]
+// CHECK: memref.store %[[MIN]], %[[ALLOC_MIN]]
+// CHECK: %[[TENSOR_MIN:.*]] = bufferization.to_tensor %[[ALLOC_MIN]]
+// CHECK: %[[ALLOC_MAX:.*]] = memref.alloc() : memref<2x29x4xf32>
+// CHECK: %[[MAX_PTR:.*]] = memref.reinterpret_cast %arg5
+// CHECK: %[[MAX:.*]] = memref.load %[[MAX_PTR]]
+// CHECK: memref.store %[[MAX]], %[[ALLOC_MAX]]
+// CHECK: %[[TENSOR_MAX:.*]] = bufferization.to_tensor %[[ALLOC_MAX]]
+// CHECK: %[[WIDE:.*]] = arith.extf %[[TENSOR_F8]] {round_mode = #hfusion.round_mode<rint>} : tensor<2x29x4xf8E4M3FN> to tensor<2x29x4xf32>
+// CHECK: %[[LOWER:.*]] = arith.maxnumf %[[WIDE]], %[[TENSOR_MIN]] : tensor<2x29x4xf32>
+// CHECK: %[[UPPER:.*]] = arith.minnumf %[[LOWER]], %[[TENSOR_MAX]] : tensor<2x29x4xf32>
+// CHECK: %[[NARROW:.*]] = arith.truncf %[[UPPER]] {enable_saturate = true, round_mode = #hfusion.round_mode<rint>} : tensor<2x29x4xf32> to tensor<2x29x4xf8E4M3FN>
+// CHECK: %[[OUT:.*]] = tensor.extract %[[NARROW]]
+// CHECK: %[[DST:.*]] = memref.reinterpret_cast %arg3
+// CHECK: memref.store %[[OUT]], %[[DST]]
 
 // -----

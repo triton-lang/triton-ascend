@@ -19,9 +19,9 @@
 # THE SOFTWARE.
 
 # =============================================================================
-# MTE (Memory Tag Extension) OOB regression test for DiscreteMaskAccessConversionPass
+# MTE (Memory Tag Extension) OOB regression test for TritonMemoryAccess
 #
-# This file verifies that DiscreteMaskAccessConversionPass correctly bounds
+# This file verifies that TritonMemoryAccess correctly bounds
 # global-memory accesses when the load/store mask is a combined discrete mask
 #
 # Test strategy
@@ -74,7 +74,7 @@ def cont_disc_oob_inplace_2d_kernel(
     row_start = pid_m * BLOCK_M
     ptr_2d = ptr + (row_start + row_offs[:, None]) * BLOCK_N + col_offs[None, :]
 
-    # load triggers DiscreteMaskAccessConversionPass.
+    # load triggers TritonMemoryAccess.
     # Before fix: copy size = BLOCK_M × BLOCK_N × 2 bytes = 32768 bytes (OOB).
     # After fix:  copy size = M      × BLOCK_N × 2 bytes =  8192 bytes (safe).
     data = tl.load(ptr_2d, mask=combined, other=0.0)
@@ -157,7 +157,7 @@ def _fill_segment_to_boundary(dtype, device, in_bytes, target_free, chunk_max_by
 def test_mte_segment_boundary_oob(BLOCK_M, BLOCK_N, M):
     """Regression: combined discrete mask load causes OOB on tail blocks.
 
-    Verifies that DiscreteMaskAccessConversionPass correctly bounds
+    Verifies that TritonMemoryAccess correctly bounds
     the memory copy to M rows (the contiguous range), not BLOCK_M rows (the full tile).
 
     Test outcome:
@@ -226,7 +226,7 @@ def test_mte_segment_boundary_oob(BLOCK_M, BLOCK_N, M):
         print("[mte] PASSED: fix is effective, no OOB.")
 
     except RuntimeError as exc:
-        pytest.fail(f"MTE OOB triggered — DiscreteMaskAccessConversionPass fix "
+        pytest.fail(f"MTE OOB triggered — TritonMemoryAccess fix "
                     f"may not be applied or is incomplete.\nError: {exc}")
 
     finally:

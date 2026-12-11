@@ -1,10 +1,5 @@
-// RUN: triton-opt %s --triton-to-unstructure='compile-on-910-95=true compile-mode=simd_simt_template' \
-// RUN:                --triton-to-linalg='compile-on-910-95=true compile-mode=simd_simt_template' --split-input-file \
-// RUN: | FileCheck %s
-// RUN: triton-opt %s --mlir-print-ir-after-all \
-// RUN:                --triton-to-unstructure='compile-on-910-95=true compile-mode=simd_simt_template' \
-// RUN:                --triton-to-linalg='compile-on-910-95=true compile-mode=simd_simt_template' --split-input-file 2>&1 \
-// RUN: | FileCheck %s --check-prefix=SLS-INSPECT
+// RUN: triton-opt %s '--triton-memory-access=compile-on-910-95=true compile-mode=simd_simt_template' --triton-to-linalg=compile-on-910-95=true --split-input-file | FileCheck %s
+// RUN: triton-opt %s --mlir-print-ir-after-all '--triton-memory-access=compile-on-910-95=true compile-mode=simd_simt_template' --triton-to-linalg=compile-on-910-95=true --split-input-file 2>&1 | FileCheck %s --check-prefix=SLS-INSPECT
 
 // The static stride-4 AddPtr below is deliberately inspected but cannot be
 // converted to an indirect load.  The trace locks down the original greedy
@@ -90,12 +85,14 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
 }
 
 // -----
-// V1 guard (AddPtr, static power-of-two stride 4, masked single tile):
-// This otherwise indirect-eligible load was already handled by
-// ImplicitPermute.  SLS must leave it on the normal memref.copy lowering path.
+// ImplicitPermuteHandled prevents an indirect template from reclaiming this
+// access. The runtime i32 origin can wrap, so its exact lane arithmetic stays.
 // CHECK-LABEL: func.func @addptr_stride4_masked_implicit_permute_handled
 // CHECK-NOT: call @triton_indirect_load
-// CHECK: memref.copy
+// CHECK: arith.muli {{.*}} : tensor<1024xi32>
+// CHECK: arith.extsi {{.*}} : tensor<1024xi32> to tensor<1024xi64>
+// CHECK: scf.for
+// CHECK: memref.load
 module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
   tt.func public @addptr_stride4_masked_implicit_permute_handled(%arg0: !tt.ptr<f16> {tt.divisibility = 16 : i32},
                                                                  %arg1: !tt.ptr<f16> {tt.divisibility = 16 : i32}) {
@@ -730,6 +727,7 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
 }
 
 // -----
+// Residual ne masks select indirect accesses from facts for the volatility cases.
 // CHECK-LABEL: func.func @indirect_load_without_prior_same_ptr_store
 // CHECK: call @triton_indirect_load(%{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}) {isVolatile = false} : (memref<?xi32>, tensor<128xi64>, tensor<128xi1>, tensor<128xi32>) -> tensor<128xi32>
 module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
@@ -737,13 +735,13 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
                                                              %arg1: !tt.ptr<i32>) {
     %zero = arith.constant dense<0> : tensor<128xi32>
     %range = tt.make_range {end = 128 : i32, start = 0 : i32} : tensor<128xi32>
-    %mask = arith.cmpi sge, %range, %zero : tensor<128xi32>
+    %mask = arith.cmpi ne, %range, %zero : tensor<128xi32>
     %src_splat = tt.splat %arg0 : !tt.ptr<i32> -> tensor<128x!tt.ptr<i32>>
     %src_ptr = tt.addptr %src_splat, %range : tensor<128x!tt.ptr<i32>>, tensor<128xi32>
     %dst_splat = tt.splat %arg1 : !tt.ptr<i32> -> tensor<128x!tt.ptr<i32>>
     %dst_ptr = tt.addptr %dst_splat, %range : tensor<128x!tt.ptr<i32>>, tensor<128xi32>
-    %value = tt.load %src_ptr, %mask, %zero {MixCompileDiscreteMask} : tensor<128x!tt.ptr<i32>>
-    tt.store %dst_ptr, %value, %mask {MixCompileDiscreteMask} : tensor<128x!tt.ptr<i32>>
+    %value = tt.load %src_ptr, %mask, %zero : tensor<128x!tt.ptr<i32>>
+    tt.store %dst_ptr, %value, %mask : tensor<128x!tt.ptr<i32>>
     tt.return
   }
 }
@@ -757,14 +755,14 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
     %one = arith.constant dense<1> : tensor<128xi32>
     %zero = arith.constant dense<0> : tensor<128xi32>
     %range = tt.make_range {end = 128 : i32, start = 0 : i32} : tensor<128xi32>
-    %mask = arith.cmpi sge, %range, %zero : tensor<128xi32>
+    %mask = arith.cmpi ne, %range, %zero : tensor<128xi32>
     %src_splat = tt.splat %arg0 : !tt.ptr<i32> -> tensor<128x!tt.ptr<i32>>
     %src_ptr = tt.addptr %src_splat, %range : tensor<128x!tt.ptr<i32>>, tensor<128xi32>
     %dst_splat = tt.splat %arg1 : !tt.ptr<i32> -> tensor<128x!tt.ptr<i32>>
     %dst_ptr = tt.addptr %dst_splat, %range : tensor<128x!tt.ptr<i32>>, tensor<128xi32>
-    tt.store %src_ptr, %one, %mask {MixCompileDiscreteMask} : tensor<128x!tt.ptr<i32>>
-    %value = tt.load %src_ptr, %mask, %zero {MixCompileDiscreteMask} : tensor<128x!tt.ptr<i32>>
-    tt.store %dst_ptr, %value, %mask {MixCompileDiscreteMask} : tensor<128x!tt.ptr<i32>>
+    tt.store %src_ptr, %one, %mask : tensor<128x!tt.ptr<i32>>
+    %value = tt.load %src_ptr, %mask, %zero : tensor<128x!tt.ptr<i32>>
+    tt.store %dst_ptr, %value, %mask : tensor<128x!tt.ptr<i32>>
     tt.return
   }
 }
@@ -780,13 +778,13 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
     %base = tt.int_to_ptr %base_i64 : i64 -> !tt.ptr<i32>
     %zero = arith.constant dense<0> : tensor<128xi32>
     %range = tt.make_range {end = 128 : i32, start = 0 : i32} : tensor<128xi32>
-    %mask = arith.cmpi sge, %range, %zero : tensor<128xi32>
+    %mask = arith.cmpi ne, %range, %zero : tensor<128xi32>
     %src_splat = tt.splat %base : !tt.ptr<i32> -> tensor<128x!tt.ptr<i32>>
     %src_ptr = tt.addptr %src_splat, %range : tensor<128x!tt.ptr<i32>>, tensor<128xi32>
     %dst_splat = tt.splat %arg0 : !tt.ptr<i32> -> tensor<128x!tt.ptr<i32>>
     %dst_ptr = tt.addptr %dst_splat, %range : tensor<128x!tt.ptr<i32>>, tensor<128xi32>
-    %value = tt.load %src_ptr, %mask, %zero {MixCompileDiscreteMask} : tensor<128x!tt.ptr<i32>>
-    tt.store %dst_ptr, %value, %mask {MixCompileDiscreteMask} : tensor<128x!tt.ptr<i32>>
+    %value = tt.load %src_ptr, %mask, %zero : tensor<128x!tt.ptr<i32>>
+    tt.store %dst_ptr, %value, %mask : tensor<128x!tt.ptr<i32>>
     tt.return
   }
 }
@@ -805,20 +803,20 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
     %offsets = arith.muli %range, %c3 : tensor<16xi32>
     %src_base = tt.splat %arg0 : !tt.ptr<i32> -> tensor<16x!tt.ptr<i32>>
     %src_ptr = tt.addptr %src_base, %offsets : tensor<16x!tt.ptr<i32>>, tensor<16xi32>
-    %mask = arith.cmpi sge, %range, %zero : tensor<16xi32>
+    %mask = arith.cmpi ne, %range, %zero : tensor<16xi32>
     %dst_base = tt.splat %arg1 : !tt.ptr<i32> -> tensor<16x!tt.ptr<i32>>
     %dst_ptr = tt.addptr %dst_base, %range : tensor<16x!tt.ptr<i32>>, tensor<16xi32>
     scf.if %cond1 {
       %one = arith.constant dense<1> : tensor<16xi32>
-      tt.store %src_ptr, %one, %mask {MixCompileDiscreteMask} : tensor<16x!tt.ptr<i32>>
+      tt.store %src_ptr, %one, %mask : tensor<16x!tt.ptr<i32>>
     }
     %value = scf.if %cond2 -> tensor<16xi32> {
-      %loaded = tt.load %src_ptr, %mask, %zero {MixCompileDiscreteMask} : tensor<16x!tt.ptr<i32>>
+      %loaded = tt.load %src_ptr, %mask, %zero : tensor<16x!tt.ptr<i32>>
       scf.yield %loaded : tensor<16xi32>
     } else {
       scf.yield %zero : tensor<16xi32>
     }
-    tt.store %dst_ptr, %value, %mask {MixCompileDiscreteMask} : tensor<16x!tt.ptr<i32>>
+    tt.store %dst_ptr, %value, %mask : tensor<16x!tt.ptr<i32>>
     tt.return
   }
 }
@@ -837,22 +835,22 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
     %offsets = arith.muli %range, %c3 : tensor<16xi32>
     %src_base = tt.splat %arg0 : !tt.ptr<i32> -> tensor<16x!tt.ptr<i32>>
     %src_ptr = tt.addptr %src_base, %offsets : tensor<16x!tt.ptr<i32>>, tensor<16xi32>
-    %mask = arith.cmpi sge, %range, %zero : tensor<16xi32>
+    %mask = arith.cmpi ne, %range, %zero : tensor<16xi32>
     %other_base = tt.splat %arg1 : !tt.ptr<i32> -> tensor<16x!tt.ptr<i32>>
     %other_ptr = tt.addptr %other_base, %range : tensor<16x!tt.ptr<i32>>, tensor<16xi32>
     %dst_base = tt.splat %arg1 : !tt.ptr<i32> -> tensor<16x!tt.ptr<i32>>
     %dst_ptr = tt.addptr %dst_base, %range : tensor<16x!tt.ptr<i32>>, tensor<16xi32>
     scf.if %cond1 {
       %one = arith.constant dense<1> : tensor<16xi32>
-      tt.store %other_ptr, %one, %mask {MixCompileDiscreteMask} : tensor<16x!tt.ptr<i32>>
+      tt.store %other_ptr, %one, %mask : tensor<16x!tt.ptr<i32>>
     }
     %value = scf.if %cond2 -> tensor<16xi32> {
-      %loaded = tt.load %src_ptr, %mask, %zero {MixCompileDiscreteMask} : tensor<16x!tt.ptr<i32>>
+      %loaded = tt.load %src_ptr, %mask, %zero : tensor<16x!tt.ptr<i32>>
       scf.yield %loaded : tensor<16xi32>
     } else {
       scf.yield %zero : tensor<16xi32>
     }
-    tt.store %dst_ptr, %value, %mask {MixCompileDiscreteMask} : tensor<16x!tt.ptr<i32>>
+    tt.store %dst_ptr, %value, %mask : tensor<16x!tt.ptr<i32>>
     tt.return
   }
 }
@@ -873,13 +871,13 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
     %src_ptr = tt.addptr %src_base, %range : tensor<16x!tt.ptr<i32>>, tensor<16xi32>
     %dst_base = tt.splat %arg1 : !tt.ptr<i32> -> tensor<16x!tt.ptr<i32>>
     %dst_ptr = tt.addptr %dst_base, %range : tensor<16x!tt.ptr<i32>>, tensor<16xi32>
-    %mask = arith.cmpi sge, %range, %zero : tensor<16xi32>
+    %mask = arith.cmpi ne, %range, %zero : tensor<16xi32>
     scf.for %i = %c0_i32 to %trip step %c1_i32 : i32 {
-      tt.store %src_ptr, %one, %mask {MixCompileDiscreteMask} : tensor<16x!tt.ptr<i32>>
+      tt.store %src_ptr, %one, %mask : tensor<16x!tt.ptr<i32>>
     }
     scf.for %j = %c0_i32 to %trip step %c1_i32 : i32 {
-      %loaded = tt.load %src_ptr, %mask, %zero {MixCompileDiscreteMask} : tensor<16x!tt.ptr<i32>>
-      tt.store %dst_ptr, %loaded, %mask {MixCompileDiscreteMask} : tensor<16x!tt.ptr<i32>>
+      %loaded = tt.load %src_ptr, %mask, %zero : tensor<16x!tt.ptr<i32>>
+      tt.store %dst_ptr, %loaded, %mask : tensor<16x!tt.ptr<i32>>
     }
     tt.return
   }
@@ -902,12 +900,12 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
     %src_ptr = tt.addptr %src_base, %range : tensor<16x!tt.ptr<i32>>, tensor<16xi32>
     %dst_base = tt.splat %arg1 : !tt.ptr<i32> -> tensor<16x!tt.ptr<i32>>
     %dst_ptr = tt.addptr %dst_base, %range : tensor<16x!tt.ptr<i32>>, tensor<16xi32>
-    %mask = arith.cmpi sge, %range, %zero : tensor<16xi32>
+    %mask = arith.cmpi ne, %range, %zero : tensor<16xi32>
     scf.for %i = %c0_i32 to %outer step %c1_i32 : i32 {
       scf.for %j = %c0_i32 to %inner step %c1_i32 : i32 {
-        %loaded = tt.load %src_ptr, %mask, %zero {MixCompileDiscreteMask} : tensor<16x!tt.ptr<i32>>
-        tt.store %src_ptr, %one, %mask {MixCompileDiscreteMask} : tensor<16x!tt.ptr<i32>>
-        tt.store %dst_ptr, %loaded, %mask {MixCompileDiscreteMask} : tensor<16x!tt.ptr<i32>>
+        %loaded = tt.load %src_ptr, %mask, %zero : tensor<16x!tt.ptr<i32>>
+        tt.store %src_ptr, %one, %mask : tensor<16x!tt.ptr<i32>>
+        tt.store %dst_ptr, %loaded, %mask : tensor<16x!tt.ptr<i32>>
       }
     }
     tt.return
@@ -928,7 +926,7 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
     %zero_f = arith.constant dense<0.000000e+00> : tensor<16xf32>
     %c3 = arith.constant dense<3> : tensor<16xi32>
     %range = tt.make_range {end = 16 : i32, start = 0 : i32} : tensor<16xi32>
-    %mask = arith.cmpi sge, %range, %zero : tensor<16xi32>
+    %mask = arith.cmpi ne, %range, %zero : tensor<16xi32>
     %gm_base = tt.splat %arg0 : !tt.ptr<f32> -> tensor<16x!tt.ptr<f32>>
     %gm_ptr = tt.addptr %gm_base, %range : tensor<16x!tt.ptr<f32>>, tensor<16xi32>
     %src_base = tt.splat %arg1 : !tt.ptr<f32> -> tensor<16x!tt.ptr<f32>>
@@ -937,12 +935,12 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
     %dst_base = tt.splat %arg2 : !tt.ptr<f32> -> tensor<16x!tt.ptr<f32>>
     %dst_ptr = tt.addptr %dst_base, %range : tensor<16x!tt.ptr<f32>>, tensor<16xi32>
     scf.for %i = %c0_i32 to %trip step %c1_i32 : i32 {
-      %local = tt.load %gm_ptr, %mask, %zero_f {MixCompileDiscreteMask} : tensor<16x!tt.ptr<f32>>
+      %local = tt.load %gm_ptr, %mask, %zero_f : tensor<16x!tt.ptr<f32>>
       tt.assert %mask, "mask must be true" : tensor<16xi1>
-      %indirect = tt.load %src_ptr, %mask, %zero_f {MixCompileDiscreteMask} : tensor<16x!tt.ptr<f32>>
+      %indirect = tt.load %src_ptr, %mask, %zero_f : tensor<16x!tt.ptr<f32>>
       %sum = arith.addf %local, %indirect : tensor<16xf32>
-      tt.store %gm_ptr, %sum, %mask {MixCompileDiscreteMask} : tensor<16x!tt.ptr<f32>>
-      tt.store %dst_ptr, %indirect, %mask {MixCompileDiscreteMask} : tensor<16x!tt.ptr<f32>>
+      tt.store %gm_ptr, %sum, %mask : tensor<16x!tt.ptr<f32>>
+      tt.store %dst_ptr, %indirect, %mask : tensor<16x!tt.ptr<f32>>
     }
     tt.return
   }
@@ -950,7 +948,20 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
 
 // -----
 // CHECK-LABEL: func.func @indirect_load_broadcast_loop_carried_different_root
-// CHECK: call @triton_indirect_load{{.*}}(%{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}) {isVolatile = false} : (memref<?xf32>, tensor<4x8xi64>, tensor<4x8xi1>, tensor<4x8xf32>) -> tensor<4x8xf32>
+// CHECK: scf.for {{.*}} iter_args(%[[SRC:[^ ]+]] = {{.*}}, %[[DST:[^ ]+]] = {{.*}}) -> (index, index)
+// CHECK: arith.index_cast %[[SRC]] : index to i64
+// CHECK: arith.index_cast %[[DST]] : index to i64
+// CHECK: scf.for
+// CHECK: scf.for
+// CHECK: %[[READ:.*]] = memref.reinterpret_cast %arg2
+// CHECK: memref.load %[[READ]]
+// CHECK: scf.for
+// CHECK: scf.for
+// CHECK: %[[WRITE:.*]] = memref.reinterpret_cast %arg3
+// CHECK: memref.store {{.*}}, %[[WRITE]]
+// CHECK: %[[NEXT_SRC:.*]] = arith.addi %[[SRC]],
+// CHECK: %[[NEXT_DST:.*]] = arith.addi %[[DST]],
+// CHECK: scf.yield %[[NEXT_SRC]], %[[NEXT_DST]] : index, index
 module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
   tt.func public @indirect_load_broadcast_loop_carried_different_root(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32},
                                                                       %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32},
@@ -980,7 +991,7 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
     %result:2 = scf.for %i = %c0_i32 to %trip step %c1_i32
         iter_args(%src_iter = %src_ptr, %dst_iter = %dst_ptr)
         -> (tensor<4x8x!tt.ptr<f32>>, tensor<4x8x!tt.ptr<f32>>) : i32 {
-      %value = tt.load %src_iter, %mask, %zero {MixCompileDiscreteMask} : tensor<4x8x!tt.ptr<f32>>
+      %value = tt.load %src_iter, %mask, %zero : tensor<4x8x!tt.ptr<f32>>
       tt.store %dst_iter, %value, %mask : tensor<4x8x!tt.ptr<f32>>
       %src_next = tt.addptr %src_iter, %advance : tensor<4x8x!tt.ptr<f32>>, tensor<4x8xi32>
       %dst_next = tt.addptr %dst_iter, %advance : tensor<4x8x!tt.ptr<f32>>, tensor<4x8xi32>

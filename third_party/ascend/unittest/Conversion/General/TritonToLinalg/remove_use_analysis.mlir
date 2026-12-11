@@ -1,5 +1,5 @@
-// RUN: triton-opt --triton-to-linalg=named-ops=true --split-input-file %s | FileCheck %s --check-prefixes=CHECK,NAMED
-// RUN: triton-opt --triton-to-linalg=named-ops=false --split-input-file %s | FileCheck %s --check-prefixes=CHECK,GENERIC
+// RUN: triton-opt --triton-memory-access --triton-to-linalg=named-ops=true --split-input-file %s | FileCheck %s --check-prefixes=CHECK,NAMED
+// RUN: triton-opt --triton-memory-access --triton-to-linalg=named-ops=false --split-input-file %s | FileCheck %s --check-prefixes=CHECK,GENERIC
 
 // Address-only tensor computations lose their last uses when memory
 // operations are lowered. The intermediate cleanup must remove them before

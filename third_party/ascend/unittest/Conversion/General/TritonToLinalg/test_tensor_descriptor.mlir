@@ -1,5 +1,5 @@
 // RUN: triton-opt --triton-rewrite-tensor-descriptor-to-pointer --split-input-file %s | FileCheck %s --check-prefix=CHECK
-// RUN: triton-opt --triton-rewrite-tensor-descriptor-to-pointer --canonicalize "--triton-to-linalg=global-kernel=false named-ops=True" --split-input-file %s | FileCheck %s --check-prefix=CHECK-LINALG
+// RUN: triton-opt --triton-rewrite-tensor-descriptor-to-pointer --canonicalize --triton-memory-access '--triton-to-linalg=global-kernel=false named-ops=True' --split-input-file %s | FileCheck %s --check-prefix=CHECK-LINALG
 
 // -----
 
@@ -15,10 +15,19 @@
 // CHECK-LINALG-LABEL: func.func @desc_copy_device
 // CHECK-LINALG: %[[ZERO:.*]] = arith.constant 0.000000e+00 : f32
 // CHECK-LINALG: %[[ALLOC:.*]] = memref.alloc() : memref<16x32xf32>
-// CHECK-LINALG: scf.if
 // CHECK-LINALG: linalg.fill ins(%[[ZERO]] : f32) outs(%[[ALLOC]] : memref<16x32xf32>)
-// CHECK-LINALG: memref.copy
-// CHECK-LINALG: bufferization.to_tensor %[[ALLOC]]
+// CHECK-LINALG: scf.for %[[I:[^ ]+]] = {{.*}} to %[[ROWS:[^ ]+]] step
+// CHECK-LINALG: %[[NONEMPTY:.*]] = arith.cmpi sgt, %[[COLS:[^, ]+]], {{.*}} : index
+// CHECK-LINALG: scf.if %[[NONEMPTY]] {
+// CHECK-LINALG: %[[SRC:.*]] = memref.reinterpret_cast %arg2 {{.*}}sizes: [%[[COLS]]], strides: [1]
+// CHECK-LINALG: %[[LOCAL:.*]] = memref.subview %[[ALLOC]][%[[I]], 0] [1, %[[COLS]]] [1, 1]
+// CHECK-LINALG: memref.copy %[[SRC]], %[[LOCAL]]
+// CHECK-LINALG: scf.for %[[J:[^ ]+]] = {{.*}} to %[[ROWS]] step
+// CHECK-LINALG: scf.if
+// CHECK-LINALG: %[[DST:.*]] = memref.reinterpret_cast %arg3 {{.*}}sizes: [%[[COLS]]], strides: [1]
+// CHECK-LINALG: %[[LOCAL2:.*]] = memref.subview %[[ALLOC]][%[[J]], 0] [1, %[[COLS]]] [1, 1]
+// CHECK-LINALG: memref.copy %[[LOCAL2]], %[[DST]]
+// CHECK-LINALG: return
 
 module attributes {hacc.target = #hacc.target<"Ascend910B4">} {
   tt.func public @desc_copy_device(%in_ptr: !tt.ptr<f32>, %out_ptr: !tt.ptr<f32>, %M: i32, %N: i32) {
@@ -35,8 +44,8 @@ module attributes {hacc.target = #hacc.target<"Ascend910B4">} {
 
 // -----
 
-// Case 2: host TensorDescriptor ABI (padding as i1) -> linalg, getScalarValue peels
-//   other = select(padding, nan, zero) into a scalar fill.
+// Case 2: host TensorDescriptor ABI (padding as i1). Unknown dynamic strides
+// use guarded lanes; inactive lanes retain select(padding, nan, zero).
 // CHECK-LABEL: tt.func public @host_desc_load
 // CHECK: arith.select %{{.*}}, %{{.*}}, %{{.*}} : tensor<16x32xf32>
 // CHECK: tt.load {{.*}}, {{.*}}, {{.*}} : tensor<16x32x!tt.ptr<f32>>
@@ -45,11 +54,19 @@ module attributes {hacc.target = #hacc.target<"Ascend910B4">} {
 // CHECK-LINALG-LABEL: func.func @host_desc_load
 // CHECK-LINALG-DAG: %[[ZERO:.*]] = arith.constant 0.000000e+00 : f32
 // CHECK-LINALG-DAG: %[[NAN:.*]] = arith.constant 0x7FC00000 : f32
-// CHECK-LINALG-DAG: %[[ALLOC:.*]] = memref.alloc() : memref<16x32xf32>
-// CHECK-LINALG: %[[PAD:.*]] = arith.select %{{.*}}, %[[NAN]], %[[ZERO]] : f32
-// CHECK-LINALG: scf.if
-// CHECK-LINALG: linalg.fill ins(%[[PAD]] : f32) outs(%[[ALLOC]] : memref<16x32xf32>)
-// CHECK-LINALG: memref.copy
+// CHECK-LINALG: %[[NANS:.*]] = linalg.fill ins(%[[NAN]] : f32)
+// CHECK-LINALG: %[[ZEROS:.*]] = linalg.fill ins(%[[ZERO]] : f32)
+// CHECK-LINALG: %[[PAD:.*]] = arith.select %{{.*}}, %[[NANS]], %[[ZEROS]] : tensor<16x32xf32>
+// CHECK-LINALG: %[[ALLOC:.*]] = memref.alloc() : memref<16x32xf32>
+// CHECK-LINALG: scf.for %[[I:[^ ]+]] =
+// CHECK-LINALG: scf.for %[[J:[^ ]+]] =
+// CHECK-LINALG: %[[VALUE:.*]] = scf.if %{{.*}} -> (f32)
+// CHECK-LINALG: %[[LOAD:.*]] = memref.load
+// CHECK-LINALG: scf.yield %[[LOAD]] : f32
+// CHECK-LINALG: } else {
+// CHECK-LINALG: %[[OTHER:.*]] = tensor.extract %[[PAD]][%[[I]], %[[J]]]
+// CHECK-LINALG: scf.yield %[[OTHER]] : f32
+// CHECK-LINALG: memref.store %[[VALUE]], %[[ALLOC]][%[[I]], %[[J]]]
 // CHECK-LINALG: bufferization.to_tensor %[[ALLOC]]
 
 module attributes {hacc.target = #hacc.target<"Ascend910B4">} {

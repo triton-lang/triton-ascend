@@ -20,9 +20,9 @@
  * THE SOFTWARE.
  */
 
-#include "TritonMemoryAccess/PtrAnalysis.h"
+#include "TritonMemoryAccess/Analysis/PtrAnalysis.h"
 #include "PtrAnalysisTestUtils.h"
-#include "TritonMemoryAccess/Utils.h"
+#include "TritonMemoryAccess/Utils/PtrAnalysisUtils.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/Diagnostics.h"

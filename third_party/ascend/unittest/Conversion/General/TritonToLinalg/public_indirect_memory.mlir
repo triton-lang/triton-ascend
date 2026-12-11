@@ -1,13 +1,13 @@
-// RUN: triton-opt %s --triton-to-linalg --verify-each | FileCheck %s
+// RUN: triton-opt %s --triton-memory-access --triton-to-linalg --verify-each | FileCheck %s
 
 // One pointer producer has two independent effectful users. Expand each at
 // its own use site, and normalize the scalar store and atomic before taking
 // the conversion snapshot.
 // CHECK-LABEL: func.func @shared_indirect_pointer
 // CHECK: scf.for
-// CHECK: bufferization.materialize_in_destination
+// CHECK: memref.store
 // CHECK: scf.for
-// CHECK: hivm
+// CHECK: hivm.hir.store {{.*}} atomic = <add>
 // CHECK: return
 module {
   tt.func public @shared_indirect_pointer(%indices: !tt.ptr<i32>, %base: !tt.ptr<i32>) {

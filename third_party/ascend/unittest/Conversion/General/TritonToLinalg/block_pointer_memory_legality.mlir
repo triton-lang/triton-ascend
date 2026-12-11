@@ -1,4 +1,4 @@
-// RUN: triton-opt --triton-to-linalg --split-input-file %s | FileCheck %s \
+// RUN: triton-opt --triton-memory-access --triton-to-linalg --split-input-file %s | FileCheck %s \
 // RUN:   --implicit-check-not=tt.advance --implicit-check-not=tt.make_tensor_ptr \
 // RUN:   --implicit-check-not='!tt.ptr'
 

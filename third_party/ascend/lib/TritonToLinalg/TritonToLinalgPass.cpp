@@ -27,7 +27,6 @@
 #include "TritonControlFlowOpt/ControlFlowRewrite.h"
 #include "TritonMemoryAccess/OpFoldResultUtils.h"
 #include "TritonToGraph/LayoutMemoryOptimization.h"
-#include "TritonToLinalg/MemoryPointer.h"
 #include "ascend/include/Dialect/TritonAscend/IR/TritonAscendDialect.h"
 #include "ascend/include/TritonToLinalg/ArgMinMaxConverter.h"
 #include "ascend/include/TritonToLinalg/CanonicalizeDebugLocationsPass.h"
@@ -38,7 +37,6 @@
 #include "ascend/include/TritonToLinalg/HoistBroadcast.h"
 #include "ascend/include/TritonToLinalg/LoadStoreConverter.h"
 #include "ascend/include/TritonToLinalg/MarkTensorKindPass.h"
-#include "ascend/include/TritonToLinalg/TritonAscendOpConverter.h"
 #include "ascend/include/TritonToLinalg/TritonOpConverter.h"
 #include "ascend/include/TritonToLinalg/TritonToLinalgPass.h"
 #include "ascend/include/TritonToStructured/CannonicalizerConverter.h"
@@ -1345,6 +1343,8 @@ static DenseI64ArrayAttr getAllUnstructuredDims(RankedTensorType tensorType,
   for (int64_t dimension = 0; dimension < tensorType.getRank(); ++dimension)
     dimensions.push_back(dimension);
   return rewriter.getDenseI64ArrayAttr(dimensions);
+}
+
 /// Convert the signature of a `tt.func` like the generic function-interface
 /// pattern, but keep tensor results unconverted. A tensor crossing a call
 /// boundary (noinline callee or a not-yet-inlined `tt.call`) must stay a

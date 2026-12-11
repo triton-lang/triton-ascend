@@ -1,9 +1,22 @@
-// RUN: triton-opt --triton-to-linalg --split-input-file %s | FileCheck %s
+// RUN: triton-opt --triton-memory-access --triton-to-linalg --split-input-file %s | FileCheck %s
 
 // CHECK-LABEL: func.func @kernel
-// CHECK: %[[SUBVIEW:.*]] = memref.subview %[[RC:.*]][%[[VAL_36:.*]], %[[VAL_39:.*]]] [%[[VAL_38:.*]], %[[VAL_41:.*]]] [1, 1] : memref<2x16xi32, strided<[?, 1], offset: ?>> to memref<?x?xi32, strided<[?, 1], offset: ?>>
-// CHECK: %[[EXTRACT:.*]] = tensor.extract_slice %[[VAL_7:.*]][%[[VAL_36]], %[[VAL_39]]] [%[[VAL_38]], %[[VAL_41]]] [1, 1] : tensor<2x16xi32> to tensor<?x?xi32>
-// CHECK: hivm.hir.store ins(%[[EXTRACT]] : tensor<?x?xi32>) outs(%[[SUBVIEW]] : memref<?x?xi32, strided<[?, 1], offset: ?>>) atomic = <add>
+// CHECK: %[[VALUES:.*]] = bufferization.to_tensor {{.*}} : memref<2x16xi32>
+// CHECK: %[[OFFSETS:.*]] = arith.addi {{.*}} : tensor<2x16xi64>
+// CHECK: %[[MASK:.*]] = arith.andi {{.*}} : tensor<2x16xi1>
+// CHECK: %[[MASK8:.*]] = arith.extui %[[MASK]] : tensor<2x16xi1> to tensor<2x16xi8>
+// CHECK: scf.for %[[ROW:[^ ]+]] =
+// CHECK: scf.for %[[COL:[^ ]+]] =
+// CHECK: %[[BYTE:.*]] = tensor.extract %[[MASK8]][%[[ROW]], %[[COL]]]
+// CHECK: %[[ACTIVE:.*]] = arith.trunci %[[BYTE]] : i8 to i1
+// CHECK: %[[OFFSET:.*]] = tensor.extract %[[OFFSETS]][%[[ROW]], %[[COL]]]
+// CHECK: %[[INDEX:.*]] = arith.index_cast %[[OFFSET]] : i64 to index
+// CHECK: scf.if %[[ACTIVE]] {
+// CHECK: %[[VALUE:.*]] = tensor.extract %[[VALUES]][%[[ROW]], %[[COL]]]
+// CHECK: %[[DST:.*]] = memref.reinterpret_cast %arg3 to offset: [%[[INDEX]]], sizes: [1], strides: [1]
+// CHECK: %[[SINGLE:.*]] = tensor.from_elements %[[VALUE]] : tensor<1xi32>
+// CHECK: %[[INPUT:.*]] = bufferization.to_memref %[[SINGLE]] : memref<1xi32>
+// CHECK: hivm.hir.store ins(%[[INPUT]] : memref<1xi32>) outs(%[[DST]] : memref<1xi32, strided<[1], offset: ?>>) atomic = <add>
 
 module {
   tt.func public @kernel(%a_ptr: !tt.ptr<i32> {tt.divisibility = 16 : i32}, %out_ptr: !tt.ptr<i32> {tt.divisibility = 16 : i32}, %M: i32 , %N: i32 {tt.divisibility = 16 : i32} ) attributes {noinline = false} {

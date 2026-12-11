@@ -16,15 +16,9 @@ def TritonToLinalg : Pass<"triton-to-linalg", "mlir::ModuleOp"> {
         Option<"enableNd2nzOnVector", "enable-nd2nz-on-vector",
             "bool", /*default*/"false",
             "enable nd2nz on vector">,
-        Option<"enableSelectAnalysis", "enable-select-analysis",
-            "bool", /*default*/"true",
-            "enable select analysis">,
         Option<"compileOn91095", "compile-on-910-95",
             "bool", /*default*/"false",
-            "compile on 910_95">,
-        Option<"compileMode", "compile-mode",
-            "std::string", /*default*/"\"simd_simt_template\"",
-            "Compilation mode: simd, simd_simt_template (or unstructured_in_simt), simt_only">
+            "compile on 910_95">
     ];
 }
 
@@ -55,6 +49,18 @@ def DeduplicateDebugNops : Pass<"deduplicate-debug-nops", "mlir::ModuleOp"> {
         env var unset the pass is a no-op.
     }];
     let constructor = "triton::createDeduplicateDebugNopsPass()";
+}
+
+def BubbleUpOperation : Pass<"bubble-up-operation", "mlir::ModuleOp"> {
+    let summary = "Apply bubble up operation optimization";
+    let constructor = "mlir::triton::createBubbleUpOperationPass()";
+    let options = [
+        Option<"enableAggressiveMode", "enable-aggressive-mode", "bool", "true",
+           "Enable aggressive bubble up operation.">,
+        Option<"compileOn91095", "compile-on-910-95",
+            "bool", /*default*/"false",
+            "compile on 910_95">,
+    ];
 }
 
 #endif // TRITON_TO_LINALG_CONVERSION_PASSES

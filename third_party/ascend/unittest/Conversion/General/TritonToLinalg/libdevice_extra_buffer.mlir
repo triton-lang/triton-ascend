@@ -1,5 +1,5 @@
-// RUN: triton-opt "--triton-to-linalg=compile-on-910-95=false" %s | FileCheck %s --check-prefix=A2A3
-// RUN: triton-opt "--triton-to-linalg=compile-on-910-95=false" --mlir-print-op-generic %s | FileCheck %s --check-prefix=SEGMENTS
+// RUN: triton-opt --triton-memory-access=compile-on-910-95=false --triton-to-linalg=compile-on-910-95=false %s | FileCheck %s --check-prefix=A2A3
+// RUN: triton-opt --triton-memory-access=compile-on-910-95=false --triton-to-linalg=compile-on-910-95=false --mlir-print-op-generic %s | FileCheck %s --check-prefix=SEGMENTS
 
 // SEGMENTS-LABEL: "builtin.module"
 // SEGMENTS: operandSegmentSizes = array<i32: 2, 1, 0>

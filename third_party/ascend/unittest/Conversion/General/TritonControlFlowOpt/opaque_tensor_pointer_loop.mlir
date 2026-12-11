@@ -1,14 +1,21 @@
 // RUN: triton-opt %s --triton-control-flow-opt --verify-each | FileCheck %s --check-prefix=CFO
-// RUN: triton-opt %s --triton-control-flow-opt --triton-to-unstructure --bubble-up-operation --triton-to-linalg --canonicalize --cse --verify-each | FileCheck %s --check-prefix=LINALG --implicit-check-not='!tt.ptr' --implicit-check-not=unrealized_conversion_cast
+// RUN: triton-opt %s --triton-control-flow-opt --triton-memory-access --bubble-up-operation --triton-to-linalg --canonicalize --cse --verify-each | FileCheck %s --check-prefix=LINALG --implicit-check-not='!tt.ptr' --implicit-check-not=unrealized_conversion_cast
 
 // Each lane can choose a different allocation. CFO's offset proof is valid
 // even though the rebuilt pointer base is a tensor select, not a scalar splat.
 // CFO-LABEL: tt.func public @opaque_tensor_ptr_loop_kernel
 // CFO: %[[BASE:.*]] = arith.select {{.*}} : tensor<32xi1>, tensor<32x!tt.ptr<f32>>
 // CFO: tt.addptr %[[BASE]], {{.*}} {PointerDescriptorRebuild, PointerDescriptorStructuredAxes = array<i32: 0>}
-// LINALG-LABEL: func.func @opaque_tensor_ptr_loop_kernel
+// LINALG-LABEL: func.func @opaque_tensor_ptr_loop_kernel(
+// LINALG-DAG: %[[B0:.*]] = memref.extract_aligned_pointer_as_index %arg2
+// LINALG-DAG: %[[B1:.*]] = memref.extract_aligned_pointer_as_index %arg3
+// LINALG-DAG: %[[STEPS:.*]] = memref.load {{.*}} : memref<{{[^>]*}}i32
+// LINALG: scf.for {{.*}} to %[[STEPS]] {{.*}} iter_args(
+// LINALG: scf.yield {{.*}} : tensor<32xi32>
 // LINALG: scf.for
-// LINALG: memref.load
+// LINALG: %[[V:.*]] = memref.load {{.*}} : memref<{{[^>]*}}f32
+// LINALG: {{(scf.yield|memref.store)}} %[[V]]
+// LINALG: bufferization.materialize_in_destination {{.*}} in writable
 // LINALG: return
 
 module attributes {hacc.target = #hacc.target<"Ascend910_9362">} {

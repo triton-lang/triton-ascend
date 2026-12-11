@@ -1,6 +1,6 @@
-// RUN: triton-opt %s --triton-to-linalg='named-ops=true' -verify-each | FileCheck %s
-// RUN: triton-opt %s --triton-to-linalg -verify-each | FileCheck %s
-// RUN: sed 's/Ascend910B2/Ascend950PR_9579/' %s | triton-opt --triton-to-linalg='named-ops=true compile-on-910-95=true' -verify-each | FileCheck %s
+// RUN: triton-opt %s --triton-memory-access --triton-to-linalg=named-ops=true -verify-each | FileCheck %s
+// RUN: triton-opt %s --triton-memory-access --triton-to-linalg -verify-each | FileCheck %s
+// RUN: sed 's/Ascend910B2/Ascend950PR_9579/' %s | triton-opt --triton-memory-access=compile-on-910-95=true '--triton-to-linalg=named-ops=true compile-on-910-95=true' -verify-each | FileCheck %s
 
 // An i1 splat used as both a mask and numerical data keeps the same active
 // extent as a mask-only splat. Inactive loads must preserve `other`, and

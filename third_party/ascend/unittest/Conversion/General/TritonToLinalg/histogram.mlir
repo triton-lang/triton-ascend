@@ -1,4 +1,4 @@
-// RUN: triton-opt "--triton-to-linalg=compile-on-910-95=true" --split-input-file %s | FileCheck %s
+// RUN: triton-opt --triton-memory-access=compile-on-910-95=true --triton-to-linalg=compile-on-910-95=true --split-input-file %s | FileCheck %s
 
 // CHECK-LABEL: func.func @test_histogram_i32
 // CHECK: %[[INPUT:.*]] = bufferization.to_tensor {{.*}} : memref<1024xi32>

@@ -1,4 +1,4 @@
-// RUN: triton-opt --triton-to-linalg %s | FileCheck %s
+// RUN: triton-opt --triton-memory-access --triton-to-linalg %s | FileCheck %s
 
 // CHECK-LABEL: func.func @test_while_loop_index_tensor
 // CHECK-DAG: %[[C8:.*]] = arith.constant 8 : index

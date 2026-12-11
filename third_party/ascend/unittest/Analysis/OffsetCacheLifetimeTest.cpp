@@ -20,11 +20,12 @@
  * THE SOFTWARE.
  */
 
-#include "TritonToUnstructure/UnstructureConversionPass.h"
+#include "TritonMemoryAccess/Conversion/MemoryPointer.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/Verifier.h"
 #include "mlir/Parser/Parser.h"
+#include "triton/Dialect/Triton/IR/Dialect.h"
 #include "llvm/ADT/ScopeExit.h"
 #include "gtest/gtest.h"
 #include <cstddef>

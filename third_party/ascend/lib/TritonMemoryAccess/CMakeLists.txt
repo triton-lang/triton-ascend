@@ -1,5 +1,5 @@
 add_triton_library(TritonMemoryAccessCore
-  OpFoldResultUtils.cpp
+  Utils/OpFoldResultUtils.cpp
 
   LINK_LIBS PUBLIC
   MLIRArithDialect
@@ -9,7 +9,8 @@ add_triton_library(TritonMemoryAccessCore
 )
 
 add_triton_library(TritonMemoryAccessAnalysis
-  MaskAnalysis.cpp
+  Analysis/MaskAnalysis.cpp
+  Analysis/AccessLayout.cpp
 
   LINK_LIBS PUBLIC
   MLIRArithDialect
@@ -22,13 +23,15 @@ add_triton_library(TritonMemoryAccessAnalysis
   MLIRTransforms
   TritonIR
   TritonMemoryAccessCore
+  TritonPtrAnalysis
 )
 
 # Consumer-independent numerical analysis for all Triton pointer forms.
 add_triton_library(TritonPtrAnalysis
-  PtrAnalysis.cpp
-  PtrAnalysisInfo.cpp
-  Utils.cpp
+  Analysis/PtrAnalysis.cpp
+  Analysis/PtrAnalysisChanges.cpp
+  Analysis/PtrAnalysisInfo.cpp
+  Utils/PtrAnalysisUtils.cpp
 
   LINK_LIBS PUBLIC
   LLVMCore
@@ -40,4 +43,48 @@ add_triton_library(TritonPtrAnalysis
   MLIRSupport
   TritonIR
   TritonMemoryAccessCore
+)
+
+# Address and view materialization is shared by memory lowering and the
+# adapter's conversion patterns.
+add_triton_library(TritonMemoryAccessViews
+  Conversion/MemoryPointer.cpp
+
+  LINK_LIBS PUBLIC
+  TritonPtrAnalysis
+  MLIRTritonNPUUtils
+  BiShengIRHACCUtils
+  BiShengIRHIVMDialect
+)
+
+add_triton_library(TritonMemoryAccess
+  Conversion/AccessLowering.cpp
+  Conversion/AscendMemoryOpConverter.cpp
+  Conversion/MemoryLoadEmitter.cpp
+  Conversion/MemoryOpConverter.cpp
+  Conversion/OffsetLoopRewrite.cpp
+  Conversion/PointerConverter.cpp
+  Conversion/ReplaceArguments.cpp
+  Conversion/TritonMemoryAccessPass.cpp
+  Transforms/ExpandDescriptors.cpp
+  Transforms/FinalizeMemory.cpp
+  Transforms/ImplicitPermute.cpp
+  Transforms/MemoryCanonicalize.cpp
+  Transforms/MemoryOpCanonicalization.cpp
+  Transforms/MemoryShape.cpp
+  Transforms/SimplifyTensorIterArgs.cpp
+
+  DEPENDS
+  TritonMemoryAccessPassIncGen
+  TritonToLinalgConversionPassIncGen
+
+  LINK_LIBS PUBLIC
+  TritonAdapterConversionPatterns
+  MLIRLinalgDialect
+  TritonControlFlowOpt
+  TritonToGraph
+  TritonMemoryAccessViews
+  TritonPtrAnalysis
+  TritonMemoryAccessAnalysis
+  MLIRTritonNPUUtils
 )

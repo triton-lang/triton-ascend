@@ -1,4 +1,4 @@
-// RUN: triton-opt %s --triton-to-linalg --verify-each --split-input-file | FileCheck %s
+// RUN: triton-opt %s --triton-memory-access --triton-to-linalg --verify-each --split-input-file | FileCheck %s
 
 // CHECK-LABEL: func.func @bitcast_reverse
 // CHECK: %[[CAP_REVERSE:.*]] = arith.constant 4 : index
@@ -23,11 +23,23 @@ module {
 
 // -----
 
+// A zero-stride read loads the same address once and broadcasts the value.
 // CHECK-LABEL: func.func @bitcast_zero
-// CHECK: %[[ADDRESS:.*]] = arith.index_cast %{{.*}} : index to i64
-// CHECK: %[[CAP_ZERO:.*]] = arith.constant 1 : index
-// CHECK: hivm.hir.pointer_cast(%[[ADDRESS]]) [%[[CAP_ZERO]]] : memref<?xi32>
-// CHECK: memref.reinterpret_cast {{.*}}strides: [0]
+// CHECK-DAG: %[[ZERO:.*]] = arith.constant 0 : index
+// CHECK: %[[BASE:.*]] = memref.extract_aligned_pointer_as_index %arg2
+// CHECK: %[[ADDRESS:.*]] = arith.index_cast %[[BASE]] : index to i64
+// CHECK: %[[OUT:.*]] = memref.reinterpret_cast %arg3 to offset: [0], sizes: [4], strides: [1]
+// CHECK: %[[CAP:.*]] = arith.constant 1 : index
+// CHECK: %[[ORIGIN:.*]] = arith.constant 0 : index
+// CHECK: %[[OFF:.*]] = arith.index_cast %[[ORIGIN]] : index to i64
+// CHECK: %[[FOUR:.*]] = arith.constant 4 : i64
+// CHECK: %[[BYTES:.*]] = arith.muli %[[OFF]], %[[FOUR]] : i64
+// CHECK: %[[FIRST:.*]] = arith.addi %[[ADDRESS]], %[[BYTES]] : i64
+// CHECK: %[[PTR:.*]] = hivm.hir.pointer_cast(%[[FIRST]]) [%[[CAP]]] : memref<?xi32>
+// CHECK: %[[VIEW:.*]] = memref.reinterpret_cast %[[PTR]] to offset: [0], sizes: [1], strides: [1]
+// CHECK: %[[VALUE:.*]] = memref.load %[[VIEW]][%[[ZERO]]]
+// CHECK: %[[TILE:.*]] = linalg.fill ins(%[[VALUE]] : i32) outs({{.*}} : tensor<4xi32>)
+// CHECK: bufferization.materialize_in_destination %[[TILE]] in writable %[[OUT]]
 // CHECK: return
 module {
   tt.func public @bitcast_zero(%base: !tt.ptr<f32>, %out: !tt.ptr<i32>) {
@@ -46,9 +58,32 @@ module {
 
 // -----
 
+// Runtime i32 multiplication can wrap. Keep that width before forming each
+// byte address, rather than replacing it with an unbounded memref stride.
 // CHECK-LABEL: func.func @bitcast_dynamic
-// CHECK: arith.maxsi
-// CHECK: hivm.hir.pointer_cast
+// CHECK-DAG: %[[ZERO:.*]] = arith.constant 0 : index
+// CHECK-DAG: %[[ONE:.*]] = arith.constant 1 : index
+// CHECK-DAG: %[[FOUR:.*]] = arith.constant 4 : index
+// CHECK: %[[BASE:.*]] = memref.extract_aligned_pointer_as_index %arg2
+// CHECK: %[[ADDRESS:.*]] = arith.index_cast %[[BASE]] : index to i64
+// CHECK: %[[OFF32:.*]] = arith.muli {{.*}} : tensor<4xi32>
+// CHECK: %[[OFF64:.*]] = arith.extsi %[[OFF32]] : tensor<4xi32> to tensor<4xi64>
+// CHECK: %[[OUT:.*]] = memref.reinterpret_cast %arg3 to offset: [0], sizes: [4], strides: [1]
+// CHECK: %[[BUFFER:.*]] = memref.alloc() : memref<4xi32>
+// CHECK: scf.for %[[IV:[^ ]+]] = %[[ZERO]] to %[[FOUR]] step %[[ONE]]
+// CHECK: %[[OFF:.*]] = tensor.extract %[[OFF64]][%[[IV]]] : tensor<4xi64>
+// CHECK: %[[INDEX:.*]] = arith.index_cast %[[OFF]] : i64 to index
+// CHECK: %[[CAP:.*]] = arith.constant 1 : index
+// CHECK: %[[OFFSET:.*]] = arith.index_cast %[[INDEX]] : index to i64
+// CHECK: %[[WIDTH:.*]] = arith.constant 4 : i64
+// CHECK: %[[BYTES:.*]] = arith.muli %[[OFFSET]], %[[WIDTH]] : i64
+// CHECK: %[[FIRST:.*]] = arith.addi %[[ADDRESS]], %[[BYTES]] : i64
+// CHECK: %[[PTR:.*]] = hivm.hir.pointer_cast(%[[FIRST]]) [%[[CAP]]] : memref<?xi32>
+// CHECK: %[[VIEW:.*]] = memref.reinterpret_cast %[[PTR]] to offset: [0], sizes: [1], strides: [1]
+// CHECK: %[[VALUE:.*]] = memref.load %[[VIEW]][%[[ZERO]]]
+// CHECK: memref.store %[[VALUE]], %[[BUFFER]][%[[IV]]]
+// CHECK: %[[TILE:.*]] = bufferization.to_tensor %[[BUFFER]]
+// CHECK: bufferization.materialize_in_destination %[[TILE]] in writable %[[OUT]]
 // CHECK: return
 module {
   tt.func public @bitcast_dynamic(%base: !tt.ptr<f32>, %out: !tt.ptr<i32>, %stride: i32) {

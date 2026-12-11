@@ -96,6 +96,29 @@ def test_mixed_axis_reduction_tail(rnumel):
 
 
 @triton.jit
+def _small_indirect_store(indices_ptr, output_ptr, count, BLOCK: tl.constexpr):
+    lane = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    active = lane < count
+    index = tl.load(indices_ptr + lane, active, other=0)
+    tl.store(output_ptr + index, lane + 1, active)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32, torch.int32, torch.uint8])
+def test_small_indirect_store_shared_cache_line(dtype):
+    # Six programs update adjacent lanes in one cache line. Runtime indices
+    # force the exact lane path; the final program has two inactive lanes.
+    count = 16
+    indices = torch.arange(count, dtype=torch.int32, device="npu")
+    expected = torch.full((32,), 255, dtype=dtype)
+    expected[:count] = torch.arange(1, count + 1).to(dtype)
+    for _ in range(3):
+        output = torch.full((32,), 255, dtype=dtype, device="npu")
+        _small_indirect_store[(triton.cdiv(count, 3),)](indices, output, count, BLOCK=3)
+        torch.npu.synchronize()
+        torch.testing.assert_close(output.cpu(), expected, rtol=0, atol=0)
+
+
+@triton.jit
 def _two_structured_axes(input_ptr, output_ptr, slo, shi, rlo, rhi, rstride):
     x = tl.arange(0, 3)[:, None, None]
     s = tl.arange(0, 4)[None, :, None]

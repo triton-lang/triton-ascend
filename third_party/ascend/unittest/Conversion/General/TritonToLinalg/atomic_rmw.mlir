@@ -1,8 +1,13 @@
-// RUN: triton-opt --triton-to-linalg="named-ops=True" --split-input-file %s | FileCheck %s
+// RUN: triton-opt --triton-memory-access --triton-to-linalg=named-ops=True --split-input-file %s | FileCheck %s
 // CHECK-LABEL: func.func @matmul_atomic_add
 // CHECK-NOT: GenericAtomicRMW
-// CHECK: tensor.extract_slice
-// CHECK: hivm.hir.store ins(%{{.*}} : tensor<?x?xf32>) outs(%{{.*}} : memref<?x?xf32{{.*}}>) atomic = <add>
+// The dynamic i32 strides retain exact lane addresses. Unused atomic results
+// still use the hardware atomic store at each active address.
+// CHECK: arith.extsi {{.*}} : tensor<16x16xi32> to tensor<16x16xi64>
+// CHECK: scf.for
+// CHECK: scf.for
+// CHECK: %[[DST:.*]] = memref.reinterpret_cast %arg4 {{.*}} sizes: [1], strides: [1]
+// CHECK: hivm.hir.store ins(%{{.*}} : memref<1xf32>) outs(%[[DST]] : memref<1xf32{{.*}}>) atomic = <add>
 
  tt.func public @matmul_atomic_add(%arg0: !tt.ptr<f32>, %arg1: !tt.ptr<f32>, %arg2: !tt.ptr<f32>, %arg3: i32, %arg4: i32, %arg5: i32, %arg6: i32, %arg7: i32, %arg8: i32, %arg9: i32, %arg10: i32, %arg11: i32) attributes {noinline = false} {
     %0 = tt.get_program_id x : i32

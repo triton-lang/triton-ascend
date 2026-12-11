@@ -369,7 +369,7 @@ tt.func public @modulo_load_inside_nested_loop(%base: !tt.ptr<f16> {tt.divisibil
 }
 
 // -----
-// Negative: a compile-time constant divisor belongs to TritonToStructured,
+// Negative: a compile-time constant divisor belongs to TritonMemoryAccess,
 // whose visitOperandRem keeps the wrap and re-expresses it as a strided access.
 // That is exactly equivalent, so it is always preferable to discarding the wrap.
 // CHECK-LABEL: tt.func public @modulo_skip_constant_divisor

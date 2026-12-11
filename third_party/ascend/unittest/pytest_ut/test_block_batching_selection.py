@@ -257,17 +257,23 @@ for _ in range(20):
             self.assertGreater(merged["score"], original["score"])
 
     def test_minimum_predicted_gain_threshold(self):
-        for score, expected_factor in ((95, 4), (95.01, 1)):
-            with self.subTest(score=score):
-                request = dict(
-                    action="rank_ttir", contract=dict(grid=[256, 1, 1]), candidates=[
-                        dict(factor=1, axis=-1, status="TTIR_COST_ESTIMATED", score=100, cores=56, blocks=256),
-                        dict(factor=4, axis=0, status="TTIR_COST_ESTIMATED", score=score, cores=56, blocks=64)
-                    ])
-                result = json.loads(ascend.select_block_candidates(json.dumps(request)))
-                self.assertEqual(result["factor"], expected_factor)
-                if expected_factor == 1:
-                    self.assertEqual(result["ranked_candidates"], ["unmerged"])
+        for arch in ("Ascend910_9382", "Ascend910_9391", "Ascend910B2", "Ascend950PR_9579", "Ascend910_9589", ""):
+            for factor in (2, 4):
+                for kind in ("vv", "batch", "M", "N"):
+                    for score in (49.99, 50, 50.01, 94.99, 95, 95.01):
+                        with self.subTest(arch=arch, factor=factor, kind=kind, score=score):
+                            allowed = score < 50 if arch.startswith("Ascend910_93") else score <= 95
+                            rows = [
+                                dict(factor=f, axis=-1 if f == 1 else 0, status="TTIR_COST_ESTIMATED",
+                                     score=100 if f == 1 else score, cores=56, blocks=256 // f, cv=kind != "vv",
+                                     merge_kind="unmerged" if f == 1 else kind) for f in (1, factor)
+                            ]
+                            request = dict(action="rank_ttir", arch=arch, contract=dict(grid=[256, 1, 1]),
+                                           candidates=rows)
+                            result = json.loads(ascend.select_block_candidates(json.dumps(request)))
+                            self.assertEqual(result["factor"], factor if allowed else 1)
+                            if not allowed:
+                                self.assertEqual(result["ranked_candidates"], ["unmerged"])
 
     def test_minimum_predicted_gain_filters_before_short_batch_override(self):
         request = dict(
@@ -282,6 +288,40 @@ for _ in range(20):
         result = json.loads(ascend.select_block_candidates(json.dumps(request)))
         self.assertEqual(result["factor"], 4)
         self.assertEqual(result["ranked_candidates"], ["a0_f4", "unmerged"])
+        for arch in ("Ascend910_9382", "Ascend910_9391"):
+            request["arch"] = arch
+            request["candidates"][1]["score"] = 50
+            request["candidates"][2]["score"] = 49.99
+            result = json.loads(ascend.select_block_candidates(json.dumps(request)))
+            self.assertEqual(result["factor"], 4)
+            self.assertEqual(result["ranked_candidates"], ["a0_f4", "unmerged"])
+
+    def test_selection_worker_passes_target_to_ranking(self):
+        from triton.backends.ascend import block_auto, block_batching_report, block_batching_worker, compiler
+
+        def make_ttir(module, metadata, options):
+            metadata["block_batching"] = {"selected_axis": -1 if options.block_batching_factor == 1 else 0}
+
+        def score(module, request):
+            factor = json.loads(request)["factor"]
+            return json.dumps(
+                dict(factor=factor, axis=-1 if factor == 1 else 0, status="TTIR_COST_ESTIMATED",
+                     score={1: 100, 2: 75, 4: 60}[factor], cores=48, blocks=256 // factor))
+
+        for arch, expected in (("Ascend910_9382", 1), ("Ascend910_9391", 1), ("Ascend910B2", 4), ("Ascend950", 4)):
+            with self.subTest(arch=arch), ExitStack() as stack:
+                backend = Mock()
+                backend.parse_options.side_effect = lambda opts: SimpleNamespace(
+                    block_compile_context=(arch, None, (False, 24, 48), None), **opts)
+                stack.enter_context(patch.object(block_batching_report, "_has_dot", return_value=False))
+                stack.enter_context(patch.object(compiler, "make_ttir", side_effect=make_ttir))
+                stack.enter_context(patch.object(block_batching_worker, "_variant_key", return_value="variant"))
+                stack.enter_context(patch.object(block_batching_worker, "_candidate_cache"))
+                stack.enter_context(patch.object(block_batching_worker, "_cached_decline", return_value=None))
+                stack.enter_context(patch.object(block_batching_worker, "_pack_ttir", return_value={}))
+                stack.enter_context(patch.object(ascend, "score_block_ttir", side_effect=score))
+                result = block_auto._select_ttir(backend, Mock(), {}, {}, dict(grid=[256, 1, 1]), [], Path("unused"))
+                self.assertEqual(result["selection"]["factor"], expected)
 
     def test_missing_baseline_cost_forces_f1(self):
         request = dict(
@@ -355,7 +395,8 @@ for _ in range(20):
                 self.assertTrue(all(row["model"] == "ttir-relative-v3" for row in rows), arch)
                 result = json.loads(
                     ascend.select_block_candidates(
-                        json.dumps(dict(action="rank_ttir", contract=dict(grid=[256, 1, 1]), candidates=rows))))
+                        json.dumps(dict(action="rank_ttir", arch=arch, contract=dict(grid=[256, 1, 1]),
+                                        candidates=rows))))
                 self.assertEqual(result["factor"], 4, arch)
                 self.assertEqual(result["candidates"]["a0_f4"]["cores"], cores, arch)
 
@@ -462,9 +503,9 @@ class TestSelectionCache(unittest.TestCase):
             elif change == "model_limit":
                 candidate.update(status="TTIR_MODEL_UNSUPPORTED", error="analysis budget exhausted")
             elif change == "rejection":
-                candidate.update(status="COMPILE_REJECTED", error="UNSUPPORTED_BATCH_OP")
+                candidate.update(status="COMPILE_REJECTED", error="UNSUPPORTED_CALL")
             else:
-                report["plan"]["declines"] = [dict(axis=0, factor=2, stage="ttir", reason="UNSUPPORTED_BATCH_OP")]
+                report["plan"]["declines"] = [dict(axis=0, factor=2, stage="ttir", reason="UNSUPPORTED_CALL")]
             with self.subTest(change=change):
                 report["selection"]["model_complete"] = False
                 self.assertFalse(self.auto._cacheable_selection(report))
@@ -482,6 +523,16 @@ class TestSelectionCache(unittest.TestCase):
         report["plan"]["declines"] = [dict(axis=0, factor=2, stage="ttir", reason="UNSUPPORTED_BYTE_OPERATION")]
         self.assertIn("UNSUPPORTED_BYTE_OPERATION", _CACHEABLE_DECLINES)
         self.assertTrue(self.auto._cacheable_selection(report))
+
+    def test_unsupported_batch_op_selection_is_cached_for_the_same_request(self):
+        report = selection_report(1)
+        report["selection"]["candidates"]["a0_f2"] = dict(status="COMPILE_REJECTED", error="UNSUPPORTED_BATCH_OP")
+        report["plan"]["declines"] = [dict(axis=-1, factor=2, stage="ttir", reason="UNSUPPORTED_BATCH_OP")]
+        self.assertTrue(self.auto._cacheable_selection(report))
+        self.cache.store(report, self.root / "absent")
+        self.assertEqual(self.auto._SelectionCache(self.body).load(), report)
+        report["plan"]["declines"][0]["stage"] = "ttadapter"
+        self.assertFalse(self.auto._cacheable_selection(report))
 
 
 class TestCompileContextCache(unittest.TestCase):
@@ -1075,9 +1126,9 @@ class TestHostIntegration(unittest.TestCase):
             self.assertNotIn("block_batching_factor", values[1])
             self.assertIs(values[2], unavailable)
 
-    def test_unsupported_target_and_invalid_grid_keep_baseline(self):
+    def test_auto_disabled_target_and_invalid_grid_keep_baseline(self):
         self.kwargs.pop("block_batching_factor")
-        for target, grid in (("Ascend310B4", (256, )), ("Ascend950", (0, ))):
+        for target, grid in (("Ascend310B4", (256, )), ("Ascend910_9391", (256, )), ("Ascend950", (0, ))):
             self.backend.target.arch = target
             self.calls.clear()
             self.run_handler(grid)
@@ -1086,8 +1137,8 @@ class TestHostIntegration(unittest.TestCase):
     def test_supported_targets_enter_auto_with_the_same_contract(self):
         self.run_handler()
         expected = self.calls[-1][0][1]["block_auto_contract"]
-        for target in ("Ascend950PR_9579", "Ascend910_9589", "Ascend910_9391", "Ascend910B1", "Ascend910B2",
-                       "Ascend910B3", "Ascend910B4"):
+        for target in ("Ascend950PR_9579", "Ascend910_9589", "Ascend910B1", "Ascend910B2", "Ascend910B3",
+                       "Ascend910B4"):
             self.backend.target.arch = target
             self.calls.clear()
             self.run_handler()

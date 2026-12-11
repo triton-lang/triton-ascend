@@ -4,7 +4,7 @@
 
 ## 简介
 
-**AOT（Ahead-of-Time，提前编译）** 允许在构建期编译Triton kernel，并在运行期由C/C++ 程序启动。编译工具`python -m triton.tools.compile`根据确定的`constexpr`值、数据类型和对齐条件生成针对这组参数的设备二进制（npubin）及C启动器（launcher）。链接工具`python -m triton.tools.link`将同一kernel的多个版本组合成一个分发器，由它检查运行时参数并调用匹配的版本。AOT与JIT（即时编译）复用编译流水线。 生成的C代码与用户程序一起用gcc构建；两种编译方式的计算结果按相同容差比较。
+**AOT（Ahead-of-Time，提前编译）** 允许在构建期编译Triton kernel，并在运行期由C/C++ 程序启动。编译工具`python -m triton.tools.compile`根据确定的`constexpr`值、数据类型和对齐条件生成针对这组参数的设备二进制（npubin）及C启动器（launcher）。链接工具`python -m triton.tools.link`将同一Kernel的多个版本组合成一个分发器，由它检查运行时参数并调用匹配的版本。AOT与JIT（即时编译）复用编译流水线。 生成的C代码与用户程序一起用gcc构建；两种编译方式的计算结果按相同容差比较。
 
 AOT适合以下场景：
 
@@ -16,8 +16,8 @@ AOT不用于运行期调优：特化参数在构建期固化，运行期不会�
 
 ## 使用前准备
 
-- **构建环境**：与JIT相同的依赖（Python、CANN、torch_npu、Triton Ascend），另需gcc（以及可选的g++）用于编译生成的C代码或C++调用程序；工具以模块方式提供：`python -m triton.tools.compile`与`python -m triton.tools.link`；
-- **运行环境**：昇腾驱动与CANN运行库，以及launcher运行时依赖的共享库（torch_npu/torch的库目录与libpython共享库）；不需要Python解释器与编译器工具链。
+- **构建环境**：与JIT相同的依赖（Python、CANN、TorchNPU、Triton Ascend），另需gcc（以及可选的g++）用于编译生成的C代码或C++调用程序；工具以模块方式提供：`python -m triton.tools.compile`与`python -m triton.tools.link`；
+- **运行环境**：昇腾驱动与CANN运行库，以及launcher运行时依赖的共享库（TorchNPU/torch的库目录与libpython共享库）；不需要Python解释器与编译器工具链。
 
 一次编译的产物包括：
 
@@ -41,12 +41,12 @@ AOT生成的C stub在构建期根据CANN版本选择二进制注册与kernel启�
 
 ## 使用步骤
 
-本文以固定形状的fp16矩阵乘为例，从编写kernel开始，到用`torch.matmul`完成精度比对结束：
+本文以固定形状的fp16矩阵乘为例，从编写Kernel开始，到用`torch.matmul`完成精度比对结束：
 
-1. 构建环境完成“编写kernel、编译特化、链接分发器、构建调用程序”四步；
-2. 运行环境执行kernel并导出结果，再由Python脚本在具备Torch的环境（通常是构建环境）做精度比对。示例代码用C编写，C++的调用方式见4.2末尾。
+1. 构建环境完成“编写Kernel、编译特化、链接分发器、构建调用程序”四步；
+2. 运行环境执行Kernel并导出结果，再由Python脚本在具备Torch的环境（通常是构建环境）做精度比对。示例代码用C编写，C++的调用方式见4.2末尾。
 
-### 1. 编写kernel
+### 1. 编写Kernel
 
 与JIT完全一致，constexpr参数（BLOCK等）即特化维度：
 

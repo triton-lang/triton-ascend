@@ -206,7 +206,7 @@ def _select_ttir(backend, frozen, options, env_vars, contract, scalar_arguments,
         row.update(cv=cv, merge_kind=merge_kind, requested_axis=requested_axis)
         rows.append(row)
         prepared["unmerged" if factor == 1 else f"a{selected_axis}_f{factor}"] = module, metadata
-    selection = _native("rank_ttir", contract, candidates=rows)
+    selection = _native("rank_ttir", contract, candidates=rows, arch=arch)
     chosen = selection["selected_key"]
     snapshot = _pack_ttir(*prepared[chosen], output) if chosen != "unmerged" else None
     plan["declines"] = [dict(axis=a, factor=f, **decline) for (a, f), decline in declines.items()]

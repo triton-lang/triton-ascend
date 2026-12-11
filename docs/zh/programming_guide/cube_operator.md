@@ -56,13 +56,13 @@ def matmul_kernel(a_ptr, b_ptr, c_ptr,
 
 ## Cube复杂算子开发
 
-复杂Cube场景通常来自attention、batched matmul、grouped matmul或形状不规则的矩阵乘。当前[`Ascend/triton-ascend-ops`](https://github.com/Ascend/triton-ascend-ops)主分支的复杂案例集中在`tutorial/best_practice/`，其中[`002-decode_grouped_attention.py`](https://github.com/Ascend/triton-ascend-ops/blob/main/tutorial/best_practice/002-decode_grouped_attention.py)可以作为复杂Cube核心逻辑的参考：它包含QK、PV两段`tl.dot`，并展示了KV cache离散索引下如何重组K/V访存。
+复杂Cube场景通常来自attention、batched matmul、grouped matmul或形状不规则的矩阵乘。当前[`Ascend/triton-ascend-ops`](https://github.com/Ascend/triton-ascend-ops)主分支的复杂案例集中在`tutorial/best_practice/`，其中[`002-decode_grouped_attention.py`](https://github.com/Ascend/triton-ascend-ops/blob/main/tutorial/best_practice/002-decode_grouped_attention.py)可以作为复杂Cube核心逻辑的参考：它包含QK、PV两段`tl.dot`，并展示了K/V cache离散索引下如何重组K/V访存。
 
 复杂Cube算子建议按以下顺序拆解：
 
 1. **先抽出纯矩阵乘核心**：确认每次`tl.dot`的输入tile shape、dtype、累加dtype和输出tile shape；
 2. **再处理不规则访存**：如果K/V cache低维离散、高维连续，直接二维load可能退化为标量访存。可先按连续维搬入UB，再通过转置或Ascend扩展接口`extension.insert_slice`重组为`tl.dot`需要的布局；
-3. **把归约和归一化留到边界明确的位置**：例如attention中的`max/sum/exp`属于Vector逻辑，若和`tl.dot`放在同一kernel，需要参考[CV融合算子开发](./cv_fusion_operator.md)的思路；
+3. **把归约和归一化留到边界明确的位置**：例如attention中的`max/sum/exp`属于Vector逻辑，若和`tl.dot`放在同一Kernel，需要参考[CV融合算子开发](./cv_fusion_operator.md)的思路；
 4. **为长K或长序列设计内层循环**：K维循环要控制单次A/B tile的片上占用；序列维循环要避免一次load过大的K/V block；
 5. **用Autotune管理候选tile**：为常见shape准备多组`BLOCK_M/N/K`和`multibuffer`配置，让运行时选择最优组合。
 

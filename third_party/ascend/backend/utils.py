@@ -343,10 +343,12 @@ def _is_internal_npu_option_value(value) -> bool:
 
 
 def _get_deprecated_npu_options(options) -> set[str]:
+    # Iterate over the (typically few) caller keys instead of building an
+    # intersection set with the large reserved-name set on every launch.
     return {
         name
-        for name in options.keys() & _DEPRECATED_NPU_OPTIONS
-        if not _is_internal_npu_option_value(options[name])
+        for name in options
+        if name in _DEPRECATED_NPU_OPTIONS and not _is_internal_npu_option_value(options[name])
     }
 
 
@@ -379,6 +381,11 @@ def _warn_deprecated_npu_option(name: str) -> None:
 def _remove_deprecated_npu_options(options, *, in_place=False):
     """Normalize reserved legacy NPU options, copying by default."""
     normalized = options if in_place else dict(options)
+    # Fast path: no externally supplied reserved legacy key, which is the
+    # common case. Internal markers are retained and must not take this path.
+    if not any(name in _DEPRECATED_NPU_OPTIONS and not _is_internal_npu_option_value(value)
+               for name, value in normalized.items()):
+        return normalized
     deprecated = _get_deprecated_npu_options(normalized)
     active_routes = [
         _DEPRECATED_NPU_OPTION_ROUTES[name]

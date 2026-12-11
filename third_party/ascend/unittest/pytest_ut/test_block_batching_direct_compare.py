@@ -41,7 +41,7 @@ def test_boundary_grid_switch_and_changed_options(host):
     assert changed is not base
 
 
-@pytest.mark.parametrize("grid", [(), (0, ), (-1, ), (True, ), (1.0, ), (2147483648, ), (1, 1, 1, 1), ([1], )])
+@pytest.mark.parametrize("grid", [(), (-1, ), (True, ), (1.0, ), (2147483648, ), (1, 1, 1, 1), ([1], )])
 def test_invalid_or_unsupported_grid_retains_fallback(host, monkeypatch, grid):
     handler = host.batching.get_launch_handler()
     called = Mock(return_value="validated by original path")
@@ -49,6 +49,27 @@ def test_invalid_or_unsupported_grid_retains_fallback(host, monkeypatch, grid):
     run = direct(host)
     assert run((), {}, grid, False, 0, 42) == "validated by original path"
     called.assert_called_once()
+
+
+@pytest.mark.parametrize("grid", [(0, ), (0, 1), (4, 0, 2)])
+@pytest.mark.parametrize("explicit_auto", [False, True])
+def test_empty_grid_skips_policy_before_and_after_binding(host, monkeypatch, grid, explicit_auto):
+    options = dict(block_batching_factor="auto") if explicit_auto else {}
+    forbidden = Mock(side_effect=AssertionError("empty grid entered automatic preparation"))
+    monkeypatch.setattr(host.batching, "_prepare_launch", forbidden)
+    monkeypatch.setattr(host.batching.get_launch_handler(), "run", forbidden)
+    # The first launch of a kernel reaches the handler before it is bound.
+    first = host.run(grid, **options)
+    assert first.function is False
+    assert ("launch", False, (*grid, *((1, ) * (3 - len(grid))))) in host.events
+    # A device whose launcher is already bound to the small-grid policy.
+    primed = host.run((28, ), device=1, **options)
+    host.events.clear()
+    host.properties.side_effect = forbidden
+    assert host.run(grid, device=1, **options) is primed
+    assert ("launch", False, (*grid, *((1, ) * (3 - len(grid))))) in host.events
+    assert host.events.count("bind") == 1
+    forbidden.assert_not_called()
 
 
 @pytest.mark.parametrize("factor", [2, 4, 64])

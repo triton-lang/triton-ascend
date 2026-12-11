@@ -21,7 +21,7 @@
 
 启动网格（grid）指定逻辑program的数量。在昇腾设备上，program数超过可用物理核数时可以分轮执行。当各逻辑program相互独立且kernel通过后端安全检查时，AutoBlockify可在每个参与计算的核内循环执行多个program。
 
-对于持久化kernel，可根据当前设备报告的核数设置grid中的program数量。
+对于持久化Kernel，可根据当前设备报告的核数设置grid中的program数量。
 
 - 对于纯Vector算子，使用可用Vector核数`num_vectorcore`；
 - 对于Cube和Vector融合算子，使用可用Cube核数`num_aicore`。
@@ -188,7 +188,7 @@ Triton Ascend支持两种数据处理模式：存算串行和存算并行。串�
 
 ### Tiling优化
 
-AI Core进行计算的时候要先将数据搬运至片上内存，而片上内存的空间通常远小于AI Core要处理的总数据量，以Atlas 800T A2训练服务器、Atlas 800I A2推理服务器产品为例，片上内存容量为192KB，默认开启doublebuffer特性后容量还会减至原来的一半。因此算子计算时需要对数据进行分块操作，每次只加载处理其中的一小部分数据。
+AI Core进行计算的时候要先将数据搬运至片上内存，而片上内存的空间通常远小于AI Core要处理的总数据量，以Atlas 800T A2训练服务器、Atlas 800I A2推理服务器产品为例，片上内存容量为192KB，默认开启DoubleBuffer特性后容量还会减至原来的一半。因此算子计算时需要对数据进行分块操作，每次只加载处理其中的一小部分数据。
 
 - 示例
 
@@ -242,6 +242,7 @@ AI Core进行计算的时候要先将数据搬运至片上内存，而片上内�
 #### 简单示例
 
 ```python
+import triton
 import triton.language as tl
 
 @triton.autotune(
@@ -517,7 +518,7 @@ UB占用估算示例：65536个float32元素（4Byte）、双缓冲（2份）时
     （1）访存优化
     - 保证连续访问；
     - 使用对齐的stride，避免跨行/跨列跳跃式访问；
-    - 尽量让数据块大小对齐到32字节边界。
+    - 尽量让数据块大小对齐到32Byte边界。
     输入输出buffer在分配时保证对齐，避免访存性能下降。
     例：
 
@@ -682,9 +683,9 @@ if __name__ == "__main__":
 
 处理三维张量（如`[Batch, M, N]`）时，可以将`Batch`维度（B）直接映射到Triton的`Grid`维度上，或者将其与`M/N`维度展平后重新映射。
 
-> 这种写法按逻辑任务量设置grid，与“固定物理核数”的持久化写法并不冲突：对于逻辑核相互独立且通过IR安全分析的kernel，后端默认开启的AutoBlockify会把多个逻辑Block折叠到物理核上循环执行；如果kernel依赖严格的Block执行顺序，或未通过安全分析，应改用固定`grid=物理核数`并在核内用`for`循环处理多个tile的写法。
+这种写法按逻辑任务量设置grid，与“固定物理核数”的持久化写法并不冲突：对于逻辑核相互独立且通过IR安全分析的kernel，后端默认开启的AutoBlockify会把多个逻辑Block折叠到物理核上循环执行；如果kernel依赖严格的Block执行顺序，或未通过安全分析，应改用固定`grid=物理核数`并在核内用`for`循环处理多个tile的写法。
 
-#### 启动`Grid`时增加`Batch`维度
+#### 启动Grid时增加Batch维度
 
 ```python
 grid = lambda meta: (triton.cdiv(M, meta['BLOCK_M']), triton.cdiv(N, meta['BLOCK_N']), B)

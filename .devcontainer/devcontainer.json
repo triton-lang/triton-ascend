@@ -1,0 +1,56 @@
+{
+  "name": "Triton-Ascend",
+  "build": {
+    "dockerfile": "Dockerfile",
+    "args": {
+      "BASE_IMAGE": "quay.io/ascend/triton:3.6.0-cann9.2.0-torch_npu2.10.0.post7-910b-ubuntu24.04-py3.11"
+    }
+  },
+  "remoteUser": "root",
+  "workspaceMount": "source=${localWorkspaceFolder},target=/workspace/triton-ascend,type=bind",
+  "workspaceFolder": "/workspace/triton-ascend",
+  "runArgs": [
+    "--security-opt",
+    "seccomp=unconfined",
+    "--shm-size=512g",
+    "--device=/dev/davinci0",
+    "--device=/dev/davinci1",
+    "--device=/dev/davinci2",
+    "--device=/dev/davinci3",
+    "--device=/dev/davinci4",
+    "--device=/dev/davinci5",
+    "--device=/dev/davinci6",
+    "--device=/dev/davinci7",
+    "--device=/dev/davinci_manager",
+    "--device=/dev/devmm_svm",
+    "--device=/dev/hisi_hdc"
+  ],
+  "mounts": [
+    "source=/usr/local/dcmi,target=/usr/local/dcmi,type=bind,readonly",
+    "source=/usr/local/Ascend/driver,target=/usr/local/Ascend/driver,type=bind,readonly",
+    "source=/etc/ascend_install.info,target=/etc/ascend_install.info,type=bind,readonly"
+  ],
+  "postCreateCommand": "bash -lc 'source /usr/local/Ascend/ascend-toolkit/set_env.sh && (git submodule update --init --recursive || echo \"warning: optional submodule initialization failed\") && python3 -m pip install -e . --no-build-isolation'",
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "ms-python.python",
+        "ms-python.vscode-pylance",
+        "charliermarsh.ruff",
+        "ms-vscode.cpptools",
+        "ms-vscode.cmake-tools",
+        "llvm-vs-code-extensions.vscode-clangd",
+        "tamasfe.even-better-toml",
+        "redhat.vscode-yaml"
+      ],
+      "settings": {
+        "python.testing.pytestEnabled": true,
+        "python.testing.pytestArgs": [
+          "third_party/ascend/unittest/pytest_ut"
+        ],
+        "cmake.configureOnOpen": false,
+        "terminal.integrated.defaultProfile.linux": "bash"
+      }
+    }
+  }
+}

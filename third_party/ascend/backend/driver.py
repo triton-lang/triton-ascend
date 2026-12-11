@@ -219,6 +219,18 @@ class NPULauncher(object):
         cst_key = lambda i: self.src.fn.arg_names.index(i) if isinstance(i, str) else i
         signature = {cst_key(key): value for key, value in self.src.signature.items()}
         self.launch = wrap_handle_tensordesc(getattr(mod, "launch"), signature)
+        # The generated launcher takes the raw stream without waiting for
+        # torch_npu's task queue, so a launch can overtake host ops that are
+        # queued but not submitted (for example the FP32 gate scan feeding a
+        # workspace-backed kernel).  Flush the queue for those kernels only;
+        # kernels without a workspace keep the previous no-wait path.
+        self._flush_queue = None
+        if int(getattr(metadata, "workspace_size", 0) or 0) > 0:
+            try:
+                from torch_npu._C import _npu_getCurrentRawStream as _flush_queue
+            except ImportError:
+                _flush_queue = None
+            self._flush_queue = _flush_queue
 
     def _make_launcher_stub_path(self):
         header_src = generate_npu_header_src()
@@ -239,6 +251,8 @@ class NPULauncher(object):
             print("[INFO]: skip running kernel")
             print(f"[INFO]: The compiled kernel cache is in {cache_manager.cache_dir}")
             return
+        if self._flush_queue is not None:
+            self._flush_queue(-1)
         profiler_registered = self.launch(*args, **kwargs)
         _ascend_utils.TRITON_PROFILER_REGISTERED = (profiler_registered == 1)
 
@@ -1000,6 +1014,23 @@ def make_launcher(constants, signature, metadata):
     target_support_ffts = is_ffts_supported(arch) and (not force_disable_ffts(arch))
     enable_device_print = os.getenv("TRITON_DEVICE_PRINT", 'false').lower() in ('true', '1')
     enable_taskqueue = os.getenv("TRITON_ENABLE_TASKQUEUE", 'true').lower() in ('true', '1')
+    # An implicit workspace is allocated with at::empty inside the generated
+    # launcher and released when the C++ launcher returns (the
+    # workspace_handle_guard destructor).  On the task-queue path the launcher
+    # returns immediately after enqueueing, so the workspace is freed while
+    # the device may still be reading it.
+    #
+    # Kernels that declare an implicit workspace therefore fall back to the
+    # already-existing direct launch path.  That path launches on the real
+    # `stream` and executes `cann_synchronize_stream(stream)` at the end of
+    # the launch lambda, i.e. before the workspace guard is destroyed.
+    # Kernels without an implicit workspace keep the task-queue behaviour.
+    #
+    # Escape hatch for A/B experiments: TRITON_WORKSPACE_DIRECT_LAUNCH=0.
+    workspace_needs_owned_lifetime = workspace_size > 0
+    if workspace_needs_owned_lifetime and \
+            os.getenv("TRITON_WORKSPACE_DIRECT_LAUNCH", '1').lower() in ('true', '1'):
+        enable_taskqueue = False
     enable_grid_warn_print = os.getenv("TRITON_GRID_WARN_PRINT", 'false').lower() in ('true', '1')
     npu_utils = NPUUtils()
     num_physical_blocks = npu_utils.get_aivector_core_num() if mix_mode == "aiv" else npu_utils.get_aicore_num()

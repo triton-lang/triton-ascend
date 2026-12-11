@@ -35,6 +35,7 @@
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 
+#include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVectorExtras.h"
@@ -54,6 +55,7 @@
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/MemRef/Transforms/Passes.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Utils/ReshapeOpsUtils.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Matchers.h"
@@ -180,27 +182,28 @@ BitcastConverter::matchAndRewrite(triton::BitcastOp op, OpAdaptor adaptor,
   auto loc = op.getLoc();
 
   if (auto dstPtrTy = dyn_cast<triton::PointerType>(op.getType())) {
-    auto source = materializeMemoryPointer(op.getSrc(), adaptor.getSrc(),
-                                           pointerInfos, rewriter);
-    if (failed(source))
-      return failure();
-    Type element = dstPtrTy.getPointeeType();
-    if (element.isInteger(1))
-      element = rewriter.getI8Type();
-    auto resultType = MemRefType::get({ShapedType::kDynamic}, element);
-    // Bool and byte pointers lower to the same memref. Preserve its base so
-    // downstream bufferization can trace views back to the kernel argument.
-    // An offset-bearing source still needs its displacement in the address.
-    if (source->getType() == resultType) {
-      rewriter.replaceOp(op, *source);
+    auto srcPtrTy = cast<triton::PointerType>(op.getSrc().getType());
+    auto resType =
+        MemRefType::get({ShapedType::kDynamic}, dstPtrTy.getPointeeType());
+
+    auto i1Ty = rewriter.getIntegerType(1);
+    auto i8Ty = rewriter.getIntegerType(8);
+    bool isI1toI8 = (srcPtrTy.getPointeeType() == i1Ty) &&
+                    (dstPtrTy.getPointeeType() == i8Ty);
+    // handling special case: ptr<i1> -> ptr<i8>, directly forward without
+    // arith.bitcast
+    if (isI1toI8) {
+      // TypeConverter has already converted i1 to i8 memref,
+      LLVM_DEBUG({
+        llvm::dbgs()
+            << "[BitcastConverter] Special i1->i8 pointer bitcast. Forward "
+               "without arith.bitcast. srcConvertedTy="
+            << adaptor.getSrc().getType() << "\n";
+      });
+      rewriter.replaceOp(op, adaptor.getSrc());
       return success();
     }
-
-    auto address = materializePointerAddress(*source, loc, rewriter);
-    if (failed(address))
-      return failure();
-    result = createScalarPointerCast(rewriter, loc, resultType, *address);
-
+    result = rewriter.create<arith::BitcastOp>(loc, resType, adaptor.getSrc());
   } else {
     // handling normal case: bitcast between tensors/memrefs
     result =
@@ -300,11 +303,87 @@ castToMemRefCarrier(Value value, MemRefType carrierType, Location loc,
 // Only unwrap a one-to-one memref materialization that preserves rank, element
 // type, and memory space. Other unrealized casts may represent a real element
 // or address-space conversion and must remain visible to their converters.
+static Value unwrapPointerDescriptorMaterialization(Value value) {
+  auto materialization = value.getDefiningOp<UnrealizedConversionCastOp>();
+  if (!materialization || materialization.getInputs().size() != 1 ||
+      materialization.getOutputs().size() != 1)
+    return value;
+
+  Value source = materialization.getInputs().front();
+  auto sourceType = dyn_cast<MemRefType>(source.getType());
+  auto targetType = dyn_cast<MemRefType>(value.getType());
+  if (!sourceType || !targetType ||
+      sourceType.getRank() != targetType.getRank() ||
+      sourceType.getElementType() != targetType.getElementType() ||
+      sourceType.getMemorySpace() != targetType.getMemorySpace())
+    return value;
+
+  return source;
+}
 
 // Converts a memref descriptor into the complete byte address represented by
 // that descriptor. extract_aligned_pointer_as_index yields the aligned buffer
 // pointer; the descriptor's element offset must therefore be converted to
 // bytes and added explicitly before the address crosses control flow.
+static FailureOr<Value>
+materializePointerAddress(Value value, Location loc,
+                          ConversionPatternRewriter &rewriter) {
+  value = unwrapPointerDescriptorMaterialization(value);
+  auto memrefType = dyn_cast<MemRefType>(value.getType());
+  if (!memrefType)
+    return failure();
+  Type elementType = memrefType.getElementType();
+  if (!elementType.isIntOrFloat())
+    return failure();
+
+  // A canonical scalar PointerCast already stores the complete byte address
+  // that IntToPtr received. Extracting its aligned pointer immediately and
+  // casting it back to i64 is an identity round trip. In current failing
+  // kernels this chain also survives into InjectSync, so folding it keeps a
+  // redundant region-local form out of the backend. Only fold the canonical
+  // one-dimensional carrier; descriptors with a non-zero offset or a non-unit
+  // stride still require the general address materialization below.
+  if (auto pointerCast = value.getDefiningOp<hivm::PointerCastOp>();
+      pointerCast && pointerCast->hasAttr(kScalarPointerCarrierAttr)) {
+    auto [strides, offset] = memrefType.getStridesAndOffset();
+    if (pointerCast.getAddrs().size() == 1 && memrefType.getRank() == 1 &&
+        offset == 0 && strides.size() == 1 && strides.front() == 1) {
+      Value address = pointerCast.getAddrs().front();
+      if (address.getType().isInteger(64))
+        return address;
+      if (address.getType().isIndex())
+        return rewriter
+            .create<arith::IndexCastOp>(loc, rewriter.getI64Type(), address)
+            .getResult();
+    }
+  }
+
+  Value address =
+      rewriter.create<memref::ExtractAlignedPointerAsIndexOp>(loc, value);
+  int64_t staticOffset = memrefType.getStridesAndOffset().second;
+  if (staticOffset != 0) {
+    Value elementOffset;
+    if (ShapedType::isDynamic(staticOffset)) {
+      elementOffset =
+          rewriter.create<memref::ExtractStridedMetadataOp>(loc, value)
+              .getOffset();
+    } else {
+      elementOffset =
+          rewriter.create<arith::ConstantIndexOp>(loc, staticOffset);
+    }
+
+    int64_t elementBytes = (elementType.getIntOrFloatBitWidth() + 7) / 8;
+    if (elementBytes != 1) {
+      Value scale = rewriter.create<arith::ConstantIndexOp>(loc, elementBytes);
+      elementOffset = rewriter.create<arith::MulIOp>(loc, elementOffset, scale);
+    }
+    address = rewriter.create<arith::AddIOp>(loc, address, elementOffset);
+  }
+  return rewriter
+      .create<arith::IndexCastOp>(loc, rewriter.getI64Type(), address)
+      .getResult();
+}
+
 LogicalResult
 IfConverter::matchAndRewrite(scf::IfOp op, OpAdaptor adaptor,
                              ConversionPatternRewriter &rewriter) const {
@@ -378,16 +457,10 @@ LogicalResult PointerSelectConverter::matchAndRewrite(
     return rewriter.notifyMatchFailure(
         op, "could not build a scalar pointer memref carrier");
 
-  auto truePointer = materializeMemoryPointer(
-      op.getTrueValue(), adaptor.getTrueValue(), pointerInfos, rewriter);
-  auto falsePointer = materializeMemoryPointer(
-      op.getFalseValue(), adaptor.getFalseValue(), pointerInfos, rewriter);
-  if (failed(truePointer) || failed(falsePointer))
-    return failure();
   FailureOr<Value> trueAddress =
-      materializePointerAddress(*truePointer, op.getLoc(), rewriter);
+      materializePointerAddress(adaptor.getTrueValue(), op.getLoc(), rewriter);
   FailureOr<Value> falseAddress =
-      materializePointerAddress(*falsePointer, op.getLoc(), rewriter);
+      materializePointerAddress(adaptor.getFalseValue(), op.getLoc(), rewriter);
   if (failed(trueAddress) || failed(falseAddress))
     return rewriter.notifyMatchFailure(
         op, "selected pointer values have no complete integer address");
@@ -419,15 +492,9 @@ YieldConverter::matchAndRewrite(scf::YieldOp op, OpAdaptor adaptor,
     if (operand.getType() == targetType)
       continue;
 
-    if (targetType.isInteger(64) &&
-        (isa<MemRefType>(operand.getType()) ||
-         isa<triton::PointerType>(op.getOperand(index).getType()))) {
-      auto pointer = materializeMemoryPointer(op.getOperand(index), operand,
-                                              pointerInfos, rewriter);
-      if (failed(pointer))
-        return failure();
+    if (targetType.isInteger(64) && isa<MemRefType>(operand.getType())) {
       FailureOr<Value> address =
-          materializePointerAddress(*pointer, op.getLoc(), rewriter);
+          materializePointerAddress(operand, op.getLoc(), rewriter);
       if (failed(address))
         return rewriter.notifyMatchFailure(
             op, "could not materialize a yielded pointer address");
@@ -449,6 +516,26 @@ YieldConverter::matchAndRewrite(scf::YieldOp op, OpAdaptor adaptor,
 
   rewriter.replaceOpWithNewOp<scf::YieldOp>(op, convertedOperands);
   return success();
+}
+
+LogicalResult
+AdvanceConverter::matchAndRewrite(triton::AdvanceOp op, OpAdaptor adaptor,
+                                  ConversionPatternRewriter &rewriter) const {
+  llvm::SmallDenseMap<Value, BlockData> known;
+  return BlockDataParser::rewriteAdvanceOp(op, rewriter, known);
+}
+
+// ToDo:
+// 1. Refactor MakeTensorPtrConverter and AdvanceConverter with
+// memref::ReinterpretCastOp and memref::SubViewOp.
+// Use recast to describe full shape of tensor, and use subview to represent
+// current block tensor.
+LogicalResult MakeTensorPtrConverter::matchAndRewrite(
+    triton::MakeTensorPtrOp op, OpAdaptor adaptor,
+    ConversionPatternRewriter &rewriter) const {
+  llvm::SmallDenseMap<Value, BlockData> known;
+  return BlockDataParser::rewriteMakeTensorPtrOp(op, adaptor.getBase(),
+                                                 rewriter, known);
 }
 
 LogicalResult PreciseDivConverter::matchAndRewrite(
@@ -489,30 +576,6 @@ static bool isInsideSimtScope(Operation *op) {
       return true;
   }
   return false;
-static bool canOverwriteRowSuffix(arith::SelectOp op, const MaskState &mask,
-                                  ArrayRef<int64_t> shape) {
-  // A private fill can receive the active rows, releasing the computed
-  // tile after the copy. Prefer overwriting the computed tile only when
-  // other uses need the original fill.
-  if (op.getFalseValue().hasOneUse())
-    return false;
-
-  Operation *producer = op.getTrueValue().getDefiningOp();
-  auto constant = op.getFalseValue().getDefiningOp<arith::ConstantOp>();
-  if (!producer || !producer->hasTrait<OpTrait::Elementwise>() ||
-      !op.getTrueValue().hasOneUse() || !constant ||
-      !isa<SplatElementsAttr>(constant.getValue()))
-    return false;
-
-  // The complement of a head mask is a single row suffix only if every
-  // trailing dimension is covered in full.
-  if (shape.size() < 2 || llvm::is_contained(shape, ShapedType::kDynamic) ||
-      getConstantIntValue(mask.dims.front()))
-    return false;
-  for (size_t i = 1; i < shape.size(); ++i)
-    if (!isConstantIntValue(mask.dims[i], shape[i]))
-      return false;
-  return true;
 }
 
 LogicalResult
@@ -525,12 +588,6 @@ SelectCanonicalizer::matchAndRewrite(arith::SelectOp op,
     return rewriter.notifyMatchFailure(
         op, "Select inside an explicit SIMT scope is not canonicalized");
   }
-  // A batch safety select sanitizes inputs before a potentially undefined
-  // operation. Keep that ordering while allowing elementwise fusion; the
-  // slice/insert form materializes a filled tensor and a UB-to-UB copy even
-  // for a fully active group. Ordinary structured selects are unchanged.
-  if (op->hasAttr(mlir::triton::cfg::kBatchSafeInputAttr))
-    return failure();
 
   auto loc = op.getLoc();
 
@@ -584,21 +641,12 @@ SelectCanonicalizer::matchAndRewrite(arith::SelectOp op,
 
   // 3. Slice and insert out the masked part
   if (maskPos == MaskPosition::Head) {
-    Value source = trueTensor;
-    Value dest = falseTensor;
-    if (useDirectSelectSlices &&
-        canOverwriteRowSuffix(op, mstate, tensorShape)) {
-      // Keep the computed rows in place. A full tile has no false rows to copy.
-      source = falseTensor;
-      dest = trueTensor;
-      mstate.offsets.front() = mstate.dims.front();
-      mstate.dims.front() =
-          subOpFoldResult(rewriter.getIndexAttr(tensorShape.front()),
-                          mstate.offsets.front(), loc, rewriter);
-    }
-    auto extractSliceOp = mstate.getExtractSlice(source, loc, rewriter);
+    // Slice out the masked part of true tensor
+    auto extractSliceOp = mstate.getExtractSlice(trueTensor, loc, rewriter);
+
+    // Insert out the sliced true tensor into false tensor
     auto insertSliceOp =
-        mstate.getInsertSlice(extractSliceOp, dest, loc, rewriter);
+        mstate.getInsertSlice(extractSliceOp, falseTensor, loc, rewriter);
 
     LLVM_DEBUG({
       llvm::dbgs() << "  -> Created ExtractSlice: "
@@ -763,6 +811,7 @@ BitcastCanonicalizer::matchAndRewrite(triton::BitcastOp bitcastOp,
   if (castBitwidth == 1)
     castBitwidth = 8;
   if (origBitwidth != castBitwidth) {
+    bitcastOp.emitError() << "Casting pointers with unmatched bitwidth!\n";
     return failure();
   }
 
@@ -818,30 +867,37 @@ BitcastCanonicalizer::matchAndRewrite(triton::BitcastOp bitcastOp,
   return failure();
 }
 
-// arith.truncf's generic constant folder does not interpret enable_saturate.
-static TypedAttr foldNativeFp8Constant(Value input, FloatType dstType) {
-  auto constant = input.getDefiningOp<arith::ConstantOp>();
-  if (!constant)
-    return {};
+static Value clampToFiniteFp8Range(Value input, Type dstElemType, Location loc,
+                                   PatternRewriter &rewriter) {
+  if (!isa<Float8E4M3FNType, Float8E5M2Type>(dstElemType))
+    return input;
 
-  const auto &semantics = dstType.getFloatSemantics();
-  auto convert = [&](APFloat value) {
-    if (value.isNaN())
-      return APFloat::getZero(semantics);
-    bool negative = value.isNegative();
-    bool losesInfo;
-    value.convert(semantics, APFloat::rmNearestTiesToEven, &losesInfo);
-    if (!value.isFinite())
-      return APFloat::getLargest(semantics, negative);
-    return value;
+  auto srcElemType = cast<FloatType>(getElementTypeOrSelf(input.getType()));
+  auto dstFloatType = cast<FloatType>(dstElemType);
+  auto limit = llvm::APFloat::getLargest(dstFloatType.getFloatSemantics());
+  bool losesInfo;
+  limit.convert(srcElemType.getFloatSemantics(),
+                llvm::APFloat::rmNearestTiesToEven, &losesInfo);
+
+  auto createBound = [&](const llvm::APFloat &value) -> Value {
+    auto boundAttr = rewriter.getFloatAttr(srcElemType, value);
+    TypedAttr attr = boundAttr;
+    if (auto tensorType = dyn_cast<RankedTensorType>(input.getType()))
+      attr = DenseElementsAttr::get(tensorType, ArrayRef<Attribute>{boundAttr});
+    return rewriter.create<arith::ConstantOp>(loc, attr);
   };
-  if (auto scalar = dyn_cast<FloatAttr>(constant.getValue()))
-    return FloatAttr::get(dstType, convert(scalar.getValue()));
-  if (auto dense = dyn_cast<DenseFPElementsAttr>(constant.getValue()))
-    return dense.mapValues(dstType, [&](const APFloat &value) {
-      return convert(value).bitcastToAPInt();
-    });
-  return {};
+  Value upper = createBound(limit);
+  limit.changeSign();
+  Value lower = createBound(limit);
+
+  // Triton FP8 downcasts saturate finite overflows and infinities. Ordered
+  // comparisons keep NaNs and signed zeros unchanged before rounding.
+  Value above = rewriter.create<arith::CmpFOp>(loc, arith::CmpFPredicate::OGT,
+                                               input, upper);
+  Value clamped = rewriter.create<arith::SelectOp>(loc, above, upper, input);
+  Value below = rewriter.create<arith::CmpFOp>(loc, arith::CmpFPredicate::OLT,
+                                               clamped, lower);
+  return rewriter.create<arith::SelectOp>(loc, below, lower, clamped);
 }
 
 LogicalResult
@@ -851,9 +907,6 @@ FpToFpCanonicalizer::matchAndRewrite(triton::FpToFpOp op,
   Value input = op.getSrc();
   auto resultType = op.getResult().getType();
 
-  if (isa<HiFloat8Type>(getElementTypeOrSelf(input.getType())) ||
-      isa<HiFloat8Type>(getElementTypeOrSelf(resultType)))
-    return failure();
   // Check if rounding mode is specified
   auto roundingMode = op.getRounding();
   if (roundingMode.has_value() &&
@@ -909,25 +962,17 @@ FpToFpCanonicalizer::matchAndRewrite(triton::FpToFpOp op,
 
     auto extOp = rewriter.create<arith::ExtFOp>(loc, f32Type, input);
     extOp->setAttr("round_mode", roundModeAttr);
+    Value truncInput =
+        clampToFiniteFp8Range(extOp.getResult(), dstElemType, loc, rewriter);
     auto truncOp =
-        rewriter.create<arith::TruncFOp>(loc, resultType, extOp.getResult());
+        rewriter.create<arith::TruncFOp>(loc, resultType, truncInput);
     truncOp->setAttr("round_mode", roundModeAttr);
     rewriter.replaceOp(op, truncOp.getResult());
   } else if (srcBitwidth > dstBitwidth) {
     // Downcast: use arith.truncf with round_mode=rint
-    bool saturate = isa<Float16Type, BFloat16Type, Float32Type>(srcElemType) &&
-                    isa<Float8E4M3FNType, Float8E5M2Type>(dstElemType);
-    if (saturate) {
-      if (auto value =
-              foldNativeFp8Constant(input, cast<FloatType>(dstElemType))) {
-        rewriter.replaceOpWithNewOp<arith::ConstantOp>(op, value);
-        return success();
-      }
-    }
+    input = clampToFiniteFp8Range(input, dstElemType, loc, rewriter);
     auto truncOp = rewriter.create<arith::TruncFOp>(loc, resultType, input);
     truncOp->setAttr("round_mode", roundModeAttr);
-    if (saturate)
-      truncOp->setAttr("enable_saturate", rewriter.getBoolAttr(true));
     rewriter.replaceOp(op, truncOp.getResult());
   } else {
     // Upcast: use arith.extf with round_mode=rint
@@ -1814,8 +1859,7 @@ ScanConverter::convertToTargetOp(triton::ScanOp op,
     // module that already holds a symbol of this name -- a kernel named
     // "triton_cumsum", say -- trips SymbolTable's "uniquely named symbol
     // operations" assertion before any renaming can happen.
-    auto uniqueName =
-        ConverterUtils::generateUniqueFuncName(moduleOp, funcName);
+    auto uniqueName = generateUniqueFuncName(moduleOp, funcName);
     auto funcOp =
         rewriter.create<func::FuncOp>(loc, uniqueName.str(), libFnType);
     SymbolTable::setSymbolVisibility(funcOp, SymbolTable::Visibility::Private);
@@ -2750,12 +2794,14 @@ LogicalResult DevicePrintConverter::matchAndRewrite(
   auto moduleOp = op->getParentOfType<ModuleOp>();
   rewriter.setInsertionPoint(moduleOp.getBody(),
                              std::prev(moduleOp.getBody()->end()));
-  ValueRange args = adaptor.getArgs();
-  auto libFnType = rewriter.getFunctionType(args.getTypes(), {});
+  SmallVector<Type, 4> inputTypes;
+  for (auto arg : op.getArgs()) {
+    inputTypes.push_back(arg.getType());
+  }
+  auto libFnType = rewriter.getFunctionType(inputTypes, {});
   // See ScanConverter: the name is uniqued before the op is created so that a
   // kernel named "triton_print" cannot make SymbolTable assert.
-  auto funcName =
-      ConverterUtils::generateUniqueFuncName(moduleOp, printFuncNameBase);
+  auto funcName = generateUniqueFuncName(moduleOp, printFuncNameBase);
   auto funcOp =
       rewriter.create<func::FuncOp>(op.getLoc(), funcName.str(), libFnType);
   SymbolTable::setSymbolVisibility(funcOp, SymbolTable::Visibility::Private);
@@ -2763,10 +2809,9 @@ LogicalResult DevicePrintConverter::matchAndRewrite(
   funcOp->setAttr(prefixAttrName, prefixAttr);
   auto hexAttr = op.getHexAttr();
   funcOp->setAttr(hexAttrName, hexAttr);
-  funcOp->setAttr("isSigned", op.getIsSignedAttr());
 
   rewriter.setInsertionPoint(op);
-  rewriter.create<func::CallOp>(op.getLoc(), funcOp, args);
+  rewriter.create<func::CallOp>(op.getLoc(), funcOp, op.getArgs());
 
   rewriter.eraseOp(op);
   return success();
@@ -2792,8 +2837,7 @@ LogicalResult DeviceAssertConverter::matchAndRewrite(
   auto libFnType = rewriter.getFunctionType({conditionType}, {});
   // See ScanConverter: the name is uniqued before the op is created so that a
   // kernel named "triton_assert" cannot make SymbolTable assert.
-  auto funcName =
-      ConverterUtils::generateUniqueFuncName(moduleOp, printFuncNameBase);
+  auto funcName = generateUniqueFuncName(moduleOp, printFuncNameBase);
   auto funcOp =
       rewriter.create<func::FuncOp>(op.getLoc(), funcName.str(), libFnType);
   SymbolTable::setSymbolVisibility(funcOp, SymbolTable::Visibility::Private);
@@ -2830,41 +2874,8 @@ MatmulConverter::matchAndRewrite(triton::DotOp op, OpAdaptor adaptor,
       inputPrec = InputPrecision::IEEE;
     }
   }
-  // The batching rewrite has already preserved each lane's complete dot
-  // tensor, including its masked-load padding. Pass those logical M/K/N
-  // extents explicitly: the packaged consumer cannot infer them through a
-  // buffer initialized once and populated by masked per-lane subview copies.
-  // Its failed inference otherwise leaves the placeholder M/K/N at zero.
-  // This is not a proof that memory masks are true; all masked loads/stores
-  // and the launch guard's reduction/footprint checks remain unchanged.
-  bool explicitBatchMKN = op->hasAttr("tt.cv_batch_full_mkn");
-  if (explicitBatchMKN && (dstType.getRank() != 3 || !dstType.hasStaticShape()))
-    return op.emitError(
-        "explicit CV batch dimensions require a static rank-3 dot");
   auto createOp = [&](auto &&rewriter, ValueRange operands,
                       ValueRange results) -> Operation * {
-    if (explicitBatchMKN) {
-      auto aType = cast<RankedTensorType>(operands[0].getType());
-      auto bType = cast<RankedTensorType>(operands[1].getType());
-      auto loc = op.getLoc();
-      Value m = rewriter.template create<arith::ConstantIndexOp>(
-          loc, aType.getDimSize(1));
-      Value k = rewriter.template create<arith::ConstantIndexOp>(
-          loc, aType.getDimSize(2));
-      Value n = rewriter.template create<arith::ConstantIndexOp>(
-          loc, bType.getDimSize(2));
-      Value init = rewriter.template create<arith::ConstantIntOp>(loc, 0, 1);
-      auto batch = rewriter.template create<hivm::BatchMmadL1Op>(
-          loc, TypeRange{results[0].getType()}, operands[0], operands[1], init,
-          m, k, n, results[0]);
-      // The extents describe the padded mathematical tensors, not the valid
-      // DMA subviews. Layout/transpose folding must not re-infer them from
-      // those subviews or shrink the zero-padded dot.
-      batch->setAttr("already_set_real_mkn", rewriter.getUnitAttr());
-      if (inputPrec == InputPrecision::HF32)
-        batch->setAttr("enable_HF32", rewriter.getUnitAttr());
-      return batch;
-    }
     if (dstType.getRank() == 2)
       return rewriter.template create<linalg::MatmulOp>(op.getLoc(), operands,
                                                         results);
@@ -2876,11 +2887,6 @@ MatmulConverter::matchAndRewrite(triton::DotOp op, OpAdaptor adaptor,
 
   auto replaceOp = [&](auto &&rewriter, ValueRange operands,
                        ValueRange results) -> Operation * {
-    if (explicitBatchMKN) {
-      Operation *batch = createOp(rewriter, operands, results);
-      rewriter.replaceOp(op, batch->getResults());
-      return batch;
-    }
     if (dstType.getRank() == 2)
       return rewriter.template replaceOpWithNewOp<linalg::MatmulOp>(
           op, operands, results);
@@ -2910,6 +2916,343 @@ MatmulConverter::matchAndRewrite(triton::DotOp op, OpAdaptor adaptor,
   return success();
 }
 
+// Fractal (zN) block geometry for ascend.dot lowering comes from Utils.h,
+// shared with DotOp::inferReturnTypes.
+
+// zN block column count b = 32 bytes / element bytes.
+static int64_t nzBlockCol(Type elemTy) {
+  return triton::ascend::kBytesPerFractalCol /
+         (elemTy.getIntOrFloatBitWidth() / triton::ascend::kBitsPerByte);
+}
+
+static hivm::DataLayoutAttr dotNdLayout(MLIRContext *ctx) {
+  return hivm::DataLayoutAttr::get(ctx, hivm::DataLayout::ND);
+}
+
+static hivm::DataLayoutAttr dotFractalLayout(MLIRContext *ctx, int64_t blockRow,
+                                             int64_t blockCol) {
+  return hivm::DataLayoutAttr::get(
+      ctx, hivm::DataLayout::Fractal, /*transpose=*/nullptr,
+      DenseI64ArrayAttr::get(ctx, {blockRow, blockCol}));
+}
+
+// A 4D fractal dot operand -> 2D ND (no-op if already ND). Both operands are zN
+// (non-transpose): lhs [K1,M1,16,b] -> [M,K] and rhs [N1,K1,16,b] -> [K,N],
+// each = [d1*d2, d0*d3].
+static Value dotFractalToND(ConversionPatternRewriter &rewriter, Location loc,
+                            Value operand, bool isLhs) {
+  auto operandTy = cast<RankedTensorType>(operand.getType());
+  if (operandTy.getRank() != 4)
+    return operand;
+  auto blockedShape = operandTy.getShape();
+  SmallVector<int64_t> ndShape{blockedShape[1] * blockedShape[2],
+                               blockedShape[0] * blockedShape[3]};
+  MLIRContext *ctx = rewriter.getContext();
+  return rewriter.create<hivm::ConvertLayoutOp>(
+      loc, RankedTensorType::get(ndShape, operandTy.getElementType()), operand,
+      /*srcLayout=*/dotFractalLayout(ctx, blockedShape[2], blockedShape[3]),
+      /*dstLayout=*/dotNdLayout(ctx), DenseI64ArrayAttr::get(ctx, ndShape),
+      /*output_shape=*/ValueRange{});
+}
+
+// If `v` is a freshly-loaded buffer used only here -- to_tensor of an alloc
+// with a single writer copy (the load) -- return that load copy so its DMA can
+// be retargeted into the padded buffer (one copy, not load-then-copy); else
+// null.
+static memref::CopyOp findRedirectableLoad(Value v) {
+  auto toTensor = v.getDefiningOp<bufferization::ToTensorOp>();
+  if (!toTensor || v.hasNUsesOrMore(2))
+    return nullptr;
+  Value srcBuf = toTensor.getBuffer();
+  if (!srcBuf.getDefiningOp<memref::AllocOp>())
+    return nullptr;
+  memref::CopyOp loadCopy = nullptr;
+  for (Operation *user : srcBuf.getUsers()) {
+    if (user == toTensor.getOperation())
+      continue;
+    // Bail on a non-copy user, a source-use of srcBuf, or a second writer.
+    auto copyOp = dyn_cast<memref::CopyOp>(user);
+    if (!copyOp || copyOp.getTarget() != srcBuf || loadCopy)
+      return nullptr;
+    loadCopy = copyOp;
+  }
+  return loadCopy;
+}
+
+// Zero-pad `v`'s dimension `dim` up to `target` (no-op if already that size).
+// Uses memref.alloc + fill(0) + subview + copy, NOT tensor.insert_slice: the
+// latter lowers (in AscendNPU-IR AutoVectorizeV2) to a scalar copy loop that
+// blows up cbuf.
+static Value zeroPadDimTo(Value v, int64_t dim, int64_t target,
+                          ConversionPatternRewriter &rewriter, Location loc) {
+  auto t = cast<RankedTensorType>(v.getType());
+  if (t.getShape()[dim] == target)
+    return v;
+  Type elemTy = t.getElementType();
+
+  // Push the pad through a transpose (pad the mapped input dim, re-transpose).
+  if (auto trans = v.getDefiningOp<linalg::TransposeOp>()) {
+    ArrayRef<int64_t> perm = trans.getPermutation();
+    Value paddedInput =
+        zeroPadDimTo(trans.getInput(), perm[dim], target, rewriter, loc);
+    SmallVector<int64_t> outShape(t.getShape().begin(), t.getShape().end());
+    outShape[dim] = target;
+    Value init = rewriter.create<tensor::EmptyOp>(loc, outShape, elemTy);
+    return rewriter.create<linalg::TransposeOp>(loc, paddedInput, init, perm)
+        .getResults()[0];
+  }
+
+  SmallVector<int64_t> paddedShape(t.getShape().begin(), t.getShape().end());
+  paddedShape[dim] = target;
+
+  // Allocate the padded buffer and zero-fill it.
+  auto paddedMemTy = MemRefType::get(paddedShape, elemTy);
+  Value padded = rewriter.create<memref::AllocOp>(loc, paddedMemTy);
+  Value zero =
+      rewriter.create<arith::ConstantOp>(loc, rewriter.getZeroAttr(elemTy));
+  rewriter.create<linalg::FillOp>(loc, ValueRange{zero}, ValueRange{padded});
+
+  // Subview covering the real (unpadded) region, then fill it with one copy.
+  int64_t rank = t.getRank();
+  SmallVector<OpFoldResult> offsets(rank, rewriter.getIndexAttr(0));
+  SmallVector<OpFoldResult> strides(rank, rewriter.getIndexAttr(1));
+  SmallVector<OpFoldResult> sizes;
+  for (int64_t d : t.getShape())
+    sizes.push_back(rewriter.getIndexAttr(d));
+  auto subviewTy =
+      memref::SubViewOp::inferResultType(paddedMemTy, offsets, sizes, strides);
+  Value subview = rewriter.create<memref::SubViewOp>(
+      loc, cast<MemRefType>(subviewTy), padded, offsets, sizes, strides);
+
+  if (memref::CopyOp loadCopy = findRedirectableLoad(v)) {
+    rewriter.create<memref::CopyOp>(loc, loadCopy.getSource(), subview);
+    rewriter.eraseOp(loadCopy);
+  } else {
+    auto srcBufferTy = MemRefType::get(t.getShape(), elemTy);
+    Value srcBuffer =
+        rewriter.create<bufferization::ToMemrefOp>(loc, srcBufferTy, v);
+    rewriter.create<memref::CopyOp>(loc, srcBuffer, subview);
+  }
+
+  return rewriter.create<bufferization::ToTensorOp>(
+      loc, RankedTensorType::get(paddedShape, elemTy), padded,
+      /*restrict=*/true, /*writable=*/true);
+}
+
+// Reconcile the ND operands' contraction (K) dim (a/b mutated in place). When
+// exactly one operand is fractal, its K is block-rounded while the ND side may
+// be shorter; zero-padding the ND side to the block-aligned K is safe (the
+// extra K products are * 0). Only an in-one-block gap is padding; else error.
+static LogicalResult
+reconcileDotContractionK(triton::ascend::DotOp op, Value &a, Value &b,
+                         Type elemTy, ConversionPatternRewriter &rewriter,
+                         Location loc) {
+  if (op.getFractalA() == op.getFractalB())
+    return success();
+  int64_t kA = cast<RankedTensorType>(a.getType()).getShape()[1]; // A_nd [M,kA]
+  int64_t kB = cast<RankedTensorType>(b.getType()).getShape()[0]; // B_nd [kB,N]
+  if (kA == kB)
+    return success();
+  int64_t paddedK = std::max(kA, kB), shortK = std::min(kA, kB);
+  int64_t blockK = nzBlockCol(elemTy);
+  if (paddedK % blockK != 0 || paddedK - shortK >= blockK)
+    return op.emitError()
+           << "dot: contraction dim mismatch (A K=" << kA << ", B K=" << kB
+           << ") is larger than fractal padding; pad the operand "
+              "explicitly";
+  op.emitWarning() << "dot: auto zero-padding the non-fractal operand's K from "
+                   << shortK << " to " << paddedK
+                   << " to match the fractal operand's block-aligned K";
+  a = zeroPadDimTo(a, /*dim=*/1, paddedK, rewriter, loc); // A_nd [M,K]
+  b = zeroPadDimTo(b, /*dim=*/0, paddedK, rewriter, loc); // B_nd [K,N]
+  return success();
+}
+
+// Decompose `ascend.dot` (D = A * B): fractal inputs -> ND, a plain
+// linalg.matmul, then (if fractal_c) the ND result back to fractal.
+LogicalResult
+DotConverter::matchAndRewrite(triton::ascend::DotOp op, OpAdaptor adaptor,
+                              ConversionPatternRewriter &rewriter) const {
+  Location loc = op.getLoc();
+  MLIRContext *ctx = rewriter.getContext();
+  auto resTy = cast<RankedTensorType>(op.getType());
+  // The result carries the cube accumulator dtype (f32/i32); the matmul inputs
+  // and K-padding use the operands' own (input) dtype.
+  Type accTy = resTy.getElementType();
+
+  Value a = op.getFractalA()
+                ? dotFractalToND(rewriter, loc, adaptor.getA(), /*isLhs=*/true)
+                : adaptor.getA();
+  Value b = op.getFractalB()
+                ? dotFractalToND(rewriter, loc, adaptor.getB(), /*isLhs=*/false)
+                : adaptor.getB();
+  Type inElemTy = cast<RankedTensorType>(a.getType()).getElementType();
+  if (failed(reconcileDotContractionK(op, a, b, inElemTy, rewriter, loc)))
+    return failure();
+
+  // Uninitialized accumulator (accTy): mmadL1 (accumulate=false) overwrites it.
+  int64_t numRows = cast<RankedTensorType>(a.getType()).getShape()[0];
+  int64_t numCols = cast<RankedTensorType>(b.getType()).getShape()[1];
+  auto ndResultTy = RankedTensorType::get({numRows, numCols}, accTy);
+  Value acc = rewriter.create<tensor::EmptyOp>(
+      loc, ArrayRef<int64_t>{numRows, numCols}, accTy);
+  auto matmul = rewriter.create<linalg::MatmulOp>(
+      loc, TypeRange{ndResultTy}, ValueRange{a, b}, ValueRange{acc});
+  matmul->setAttr("input_precision", rewriter.getStringAttr("ieee"));
+  Value ndResult = matmul->getResult(0);
+
+  if (!op.getFractalC()) {
+    rewriter.replaceOp(op, ndResult);
+    return success();
+  }
+  // fractal_c: ND result -> the L0C accumulator fractal (block [16, 16]).
+  Value fractalResult = rewriter.create<hivm::ConvertLayoutOp>(
+      loc, resTy, ndResult, /*srcLayout=*/dotNdLayout(ctx),
+      /*dstLayout=*/
+      dotFractalLayout(ctx, triton::ascend::kFractalBlock,
+                       triton::ascend::kFractalBlock),
+      DenseI64ArrayAttr::get(ctx, resTy.getShape()), /*output_shape=*/
+      ValueRange{});
+  rewriter.replaceOp(op, fractalResult);
+  return success();
+}
+
+LogicalResult
+FlipOpConverter::matchAndRewrite(triton::ascend::FlipOp op, OpAdaptor adaptor,
+                                 ConversionPatternRewriter &rewriter) const {
+  Value src = adaptor.getSrc();
+  auto rankedSrcTy = cast<RankedTensorType>(src.getType());
+
+  MLIRContext *ctx = rewriter.getContext();
+
+  Type valuesTy = src.getType();
+  Location loc = op.getLoc();
+
+  auto dimAttr = op->getAttrOfType<IntegerAttr>("dim");
+  if (!dimAttr) {
+    op->emitError("missing 'dim' attribute");
+    return failure();
+  }
+
+  auto moduleOp = op->getParentOfType<ModuleOp>();
+  if (!moduleOp) {
+    op->emitError("must be inside a module");
+    return failure();
+  }
+
+  // Unique callee name: triton_flip, triton_flip_1, …
+  std::string funcName = baseFuncName.str();
+  int uniqueId = 0;
+  while (SymbolTable::lookupSymbolIn(moduleOp, funcName))
+    funcName = (baseFuncName + Twine("_") + Twine(uniqueId++)).str();
+
+  auto i64Ty = IntegerType::get(ctx, 64);
+  auto libFnType =
+      rewriter.getFunctionType({rankedSrcTy, i64Ty}, {rankedSrcTy});
+
+  // Declare the callee
+  auto moduleIP = rewriter.saveInsertionPoint();
+  rewriter.setInsertionPointToEnd(moduleOp.getBody());
+  auto funcOp = rewriter.create<func::FuncOp>(loc, funcName, libFnType);
+  SymbolTable::setSymbolVisibility(funcOp, SymbolTable::Visibility::Private);
+  rewriter.restoreInsertionPoint(moduleIP);
+
+  // dim constant
+  Value dimVal =
+      rewriter.create<arith::ConstantIntOp>(loc, dimAttr.getInt(), 64);
+
+  // Call the backend function
+  auto callee = SymbolRefAttr::get(ctx, funcOp.getSymName());
+  auto callOp = rewriter.create<func::CallOp>(
+      loc, TypeRange({rankedSrcTy}), callee, ValueRange({src, dimVal}));
+
+  Value finalValues = callOp.getResult(0);
+
+  rewriter.replaceOp(op, {finalValues});
+  return success();
+}
+
+LogicalResult
+SortOpConverter::matchAndRewrite(triton::ascend::SortOp op, OpAdaptor adaptor,
+                                 ConversionPatternRewriter &rewriter) const {
+  Value src = adaptor.getSrc();
+  auto rankedSrcTy = cast<RankedTensorType>(src.getType());
+  auto srcElemTy = rankedSrcTy.getElementType();
+  auto srcShape = rankedSrcTy.getShape();
+  auto srcEnc = rankedSrcTy.getEncoding();
+
+  MLIRContext *ctx = rewriter.getContext();
+
+  Type backendElemTy = srcElemTy;
+  if (srcElemTy.isInteger(8)) {
+    backendElemTy = Float16Type::get(ctx); // i8 -> f16
+  } else if (srcElemTy.isInteger(16)) {
+    backendElemTy = Float32Type::get(ctx); // i16 -> f32
+  }
+  Type backendTensorTy = RankedTensorType::get(srcShape, backendElemTy, srcEnc);
+
+  Type valuesTy = src.getType();
+
+  Location loc = op.getLoc();
+  auto dimAttr = op->getAttrOfType<IntegerAttr>("dim");
+  auto descAttr = op->getAttrOfType<BoolAttr>("descending");
+  if (!dimAttr || !descAttr) {
+    op->emitError("missing 'dim' or 'descending' attribute");
+    return failure();
+  }
+
+  auto moduleOp = op->getParentOfType<ModuleOp>();
+  if (!moduleOp) {
+    op->emitError("must be inside a module");
+    return failure();
+  }
+
+  llvm::SmallString<64> baseName("triton_sort");
+  llvm::SmallString<64> funcName = baseName;
+  int uniqueId = 0;
+  while (SymbolTable::lookupSymbolIn(moduleOp, funcName)) {
+    funcName = baseName;
+    funcName += ("_" + std::to_string(uniqueId++));
+  }
+
+  auto i64Ty = IntegerType::get(ctx, 64);
+  auto i1Ty = IntegerType::get(ctx, 1);
+  auto libFnType = rewriter.getFunctionType({backendTensorTy, i64Ty, i1Ty},
+                                            {backendTensorTy});
+
+  auto moduleIP = rewriter.saveInsertionPoint();
+  rewriter.setInsertionPointToEnd(moduleOp.getBody());
+  auto funcOp = rewriter.create<func::FuncOp>(loc, funcName.str(), libFnType);
+  SymbolTable::setSymbolVisibility(funcOp, SymbolTable::Visibility::Private);
+  rewriter.restoreInsertionPoint(moduleIP);
+
+  Value srcForCall = src;
+  if (backendElemTy != srcElemTy) {
+    srcForCall = rewriter.create<arith::SIToFPOp>(loc, backendTensorTy, src);
+  }
+
+  Value dimVal =
+      rewriter.create<arith::ConstantIntOp>(loc, dimAttr.getInt(), 64);
+  Value descVal = rewriter.create<arith::ConstantIntOp>(
+      loc, descAttr.getValue() ? 1 : 0, 1);
+
+  auto callee = SymbolRefAttr::get(ctx, funcOp.getSymName());
+  auto callOp =
+      rewriter.create<func::CallOp>(loc, TypeRange({backendTensorTy}), callee,
+                                    ValueRange({srcForCall, dimVal, descVal}));
+
+  Value valuesFloat = callOp.getResult(0); // tensor<f16/f32>
+
+  Value finalValues = valuesFloat;
+  if (backendElemTy != srcElemTy) {
+    finalValues = rewriter.create<arith::FPToSIOp>(loc, valuesTy, valuesFloat);
+  }
+
+  rewriter.replaceOp(op, {finalValues});
+
+  return success();
+}
+
 LogicalResult
 DotScaledConverter::matchAndRewrite(triton::DotScaledOp op, OpAdaptor adaptor,
                                     ConversionPatternRewriter &rewriter) const {
@@ -2935,14 +3278,9 @@ DotScaledConverter::matchAndRewrite(triton::DotScaledOp op, OpAdaptor adaptor,
                      rhsElemType == triton::ScaleDotElemType::E5M2);
   bool isFP4Input = (lhsElemType == triton::ScaleDotElemType::E2M1) &&
                     (rhsElemType == triton::ScaleDotElemType::E2M1);
-  // Each E8M0 scale covers 32 consecutive elements along K. MatMulMx
-  // hardware requires K to span an integer number of 2-scale-block
-  // groups (64 elements for FP8, 64 packed bytes for FP4). K < this
-  // value or K not divisible by it should fall back to the software
-  // decomposed path rather than forming a native MatMulMxOp.
-  constexpr int64_t NATIVE_MX_K_ALIGNMENT = 64;
-  constexpr int64_t NATIVE_MX_SINGLE_SCALE_BLOCK_K = 32;
-  constexpr int64_t minimumNativeFp4StorageK = NATIVE_MX_K_ALIGNMENT;
+  // MatMulMx consumes K-packed bytes and E8M0 scales. Its small-K
+  // decomposition requires at least 64 packed bytes (128 FP4 elements).
+  constexpr int64_t minimumNativeFp4StorageK = 64;
   auto hasE8M0Scale = [](Value scale) {
     return !scale || cast<RankedTensorType>(scale.getType())
                          .getElementType()
@@ -2974,23 +3312,6 @@ DotScaledConverter::matchAndRewrite(triton::DotScaledOp op, OpAdaptor adaptor,
                    .getResult(0);
   }
   if (useNativeMx) {
-    auto lhsTy = cast<RankedTensorType>(lhs.getType());
-    auto rhsTy = cast<RankedTensorType>(rhs.getType());
-    int64_t lhsK = lhsTy.getShape()[1];
-    int64_t rhsK = rhsTy.getShape()[0];
-
-    if (!ShapedType::isDynamic(lhsK) && !ShapedType::isDynamic(rhsK)) {
-      if (lhsK != rhsK) {
-        return op.emitError()
-               << "MatMulMx: lhs K (" << lhsK << ") != rhs K (" << rhsK << ")";
-      }
-      if (lhsK != NATIVE_MX_SINGLE_SCALE_BLOCK_K &&
-          lhsK % NATIVE_MX_K_ALIGNMENT != 0) {
-        return op.emitError() << "MatMulMx: static K = " << lhsK << ", must be "
-                              << NATIVE_MX_SINGLE_SCALE_BLOCK_K
-                              << " or divisible by " << NATIVE_MX_K_ALIGNMENT;
-      }
-    }
     if (!rhsScale) {
       auto rhsTy = cast<RankedTensorType>(rhs.getType());
       int64_t k = rhsTy.getDimSize(rhsTy.getRank() - 2);
@@ -3497,16 +3818,8 @@ IntToPtrConverter::matchAndRewrite(triton::IntToPtrOp op, OpAdaptor adaptor,
 LogicalResult
 PtrToIntConverter::matchAndRewrite(triton::PtrToIntOp op, OpAdaptor adaptor,
                                    ConversionPatternRewriter &rewriter) const {
-  Value pointer = adaptor.getSrc();
-  if (pointerInfos) {
-    auto materialized =
-        materializeMemoryPointer(op.getSrc(), pointer, *pointerInfos, rewriter);
-    if (failed(materialized))
-      return failure();
-    pointer = *materialized;
-  }
   FailureOr<Value> address =
-      materializePointerAddress(pointer, op.getLoc(), rewriter);
+      materializePointerAddress(adaptor.getSrc(), op.getLoc(), rewriter);
   if (failed(address)) {
     return rewriter.notifyMatchFailure(op, "input is not a memref type");
   }

@@ -70,8 +70,6 @@ class TritonToLinalgPass : public TritonToLinalgBase<TritonToLinalgPass> {
       LAUNCH_GRID_RANK * 2;
 
 private:
-  triton::MemoryPointerInfos pointerInfos;
-
   // Stage helpers follow the execution order in runOnOperation.
   LogicalResult initializeTargetOptions();
   void normalizeMemoryAccessForms(ModuleOp moduleOp);
@@ -111,6 +109,7 @@ private:
 
   LogicalResult processDescriptorOperations(ModuleOp moduleOp);
   LogicalResult processPtrBroadcastOperations(ModuleOp moduleOp);
+  LogicalResult processImplicitPermuteOperations(ModuleOp moduleOp);
   LogicalResult processStridedLoadStoreRewriteOperations(ModuleOp moduleOp);
   LogicalResult processLegalStrideOperations(ModuleOp moduleOp);
 

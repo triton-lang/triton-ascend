@@ -1,12 +1,11 @@
 add_triton_library(TritonToLinalg
         TritonToLinalgPass.cpp
         TLAToLinalgPass.cpp
-                    LoadStoreConverter.cpp
-        LegacyPointerConverters.cpp
+        LoadStoreConverter.cpp
         FunctionConverter.cpp
         ArgMinMaxConverter.cpp
         TritonOpConverter.cpp
-              HoistBroadcast.cpp
+        HoistBroadcast.cpp
         BlockPtrAnalysis.cpp
         DescriptorConverter.cpp
         MarkTensorKindPass.cpp
@@ -32,7 +31,6 @@ add_triton_library(TritonToLinalg
   TritonIR
   TritonTransforms
   TritonAnalysis
-  TritonPtrAnalysis
   TritonMemoryAccessAnalysis
   TritonToGraph
   MLIRTritonNPUUtils

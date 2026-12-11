@@ -40,9 +40,8 @@ struct AscendNPUIROpBuilder : public TritonOpBuilder {
 
   bool isSimtMode() const { return compile_mode == "simt"; }
 
-  bool is_910_95() const {
-    // TODO: Use enum instead of strings after enabling HACC in satandalone
-    // build
+  static bool is_910_95(const std::string &target) {
+    // TODO: Use enum instead of strings after enabling HACC in standalone builds.
     constexpr size_t kLen910 = sizeof(kTarget910_95) - 1;
     bool match_910 = target.size() >= kLen910 &&
                      target.compare(0, kLen910, kTarget910_95) == 0;
@@ -53,6 +52,8 @@ struct AscendNPUIROpBuilder : public TritonOpBuilder {
 
     return match_910 || match_950;
   }
+
+  bool is_910_95() const { return is_910_95(target); }
 };
 
 #endif // TRITON_ASCEND_ASCEND_NPUIR_OP_BUILDER_H

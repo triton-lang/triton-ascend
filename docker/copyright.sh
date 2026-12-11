@@ -1,17 +1,17 @@
 #!/bin/bash
 
-triton_ascend_version="3.2.2"
-cann_version="9.1.0"
-torch_npu_version="2.7.1.post8"
+triton_ascend_version="3.6.0"
+cann_version="9.2.0"
+torch_npu_version="2.10.0.post7"
 python_version="3.11"
 
 GREEN='\033[1;32m'
 NC='\033[0m'
 echo "=========================================="
-echo -e "${GREEN} Triton-Ascend Dev Container${NC}"
+echo -e "${GREEN} Triton Ascend Dev Container${NC}"
 echo "=========================================="
 echo "The versions mapping is as follows:"
-echo "   Triton-Ascend : ${triton_ascend_version}"
+echo "   Triton Ascend : ${triton_ascend_version}"
 echo "   CANN          : ${cann_version} "
 echo "   Torch-npu     : ${torch_npu_version}"
 echo "   Python        : ${python_version}"

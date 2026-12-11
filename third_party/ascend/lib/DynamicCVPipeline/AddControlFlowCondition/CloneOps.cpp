@@ -50,23 +50,15 @@ using namespace hivm;
 using MemDepGraph = std::unique_ptr<CVPipeline::MemoryDependenceGraph>;
 using MemDepGraphT = CVPipeline::MemoryDependenceGraph;
 
-// Updates op operands via value mapping; skips main-loop body yield values
-// (yieldValues collected once per main-loop from the body's terminator).
+// Updates uses inside each block to that block's cloned values.
 static LogicalResult
-updateCloneMapping(Operation *op, llvm::DenseMap<Value, Value> &valueMap,
-                   const llvm::DenseSet<Value> &yieldValues) {
+updateCloneMapping(Operation *op, llvm::DenseMap<Value, Value> &valueMap) {
   if (!op) {
     return failure();
   }
 
   for (OpOperand &operand : op->getOpOperands()) {
-    // Only skip if this operand is a yield value from the main_loop body.
-    // Nested yield ops (in scf.if/scf.for) should have their operands updated.
     Value v = operand.get();
-    if (yieldValues.contains(v)) {
-      continue;
-    }
-
     auto it = valueMap.find(v);
     if (it != valueMap.end()) {
       if (it->second.getType() != v.getType()) {
@@ -81,7 +73,7 @@ updateCloneMapping(Operation *op, llvm::DenseMap<Value, Value> &valueMap,
   for (Region &region : op->getRegions()) {
     for (Block &block : region) {
       for (Operation &nestedOp : block) {
-        if (failed(updateCloneMapping(&nestedOp, valueMap, yieldValues))) {
+        if (failed(updateCloneMapping(&nestedOp, valueMap))) {
           return failure();
         }
       }
@@ -109,13 +101,11 @@ static Operation *cloneOpWithMapping(Operation *op, OpBuilder &builder,
   return cloned;
 }
 
-// Clones ops for a single block in vector/cube mode. `bodyBlock` (forOp body
-// or whileOp after-region) only supplies iter-arg yields not to be remapped.
-static LogicalResult
-cloneOpsForBlock(int curId, SmallVector<Operation *> &curOps,
-                 const SmallVector<int> &earlierIds,
-                 const llvm::DenseMap<int, SmallVector<Operation *>> &blockOps,
-                 Block *bodyBlock) {
+// Clones ops for a single block in vector/cube mode.
+static LogicalResult cloneOpsForBlock(
+    int curId, SmallVector<Operation *> &curOps,
+    const SmallVector<int> &earlierIds,
+    const llvm::DenseMap<int, SmallVector<Operation *>> &blockOps) {
   if (curOps.empty() || earlierIds.empty()) {
     return success();
   }
@@ -146,17 +136,9 @@ cloneOpsForBlock(int curId, SmallVector<Operation *> &curOps,
 
   curOps.insert(curOps.begin(), clonedOps.begin(), clonedOps.end());
 
-  llvm::DenseSet<Value> yieldValues;
-  if (bodyBlock) {
-    if (auto yieldOp = dyn_cast<scf::YieldOp>(bodyBlock->getTerminator())) {
-      for (Value operand : yieldOp.getOperands()) {
-        yieldValues.insert(operand);
-      }
-    }
-  }
-
+  // curOps excludes the main-loop terminator, so its yield remains unchanged.
   for (Operation *op : curOps) {
-    if (failed(updateCloneMapping(op, valueMap, yieldValues))) {
+    if (failed(updateCloneMapping(op, valueMap))) {
       return failure();
     }
   }
@@ -187,13 +169,19 @@ LogicalResult CloneOpsPass::cloneOpsInMainLoop(Operation *op) {
     int curId = idsInOrder[i];
     SmallVector<int> earlierIds(idsInOrder.begin(), idsInOrder.begin() + i);
 
-    if (failed(cloneOpsForBlock(curId, blockOps[curId], earlierIds, blockOps,
-                                bodyBlock))) {
+    if (failed(
+            cloneOpsForBlock(curId, blockOps[curId], earlierIds, blockOps))) {
       return failure();
     }
   }
 
   return success();
+}
+
+static bool shouldEraseClonedHandshake(Operation *op) {
+  return isa<SyncBlockWaitOp>(op) || isa<SyncBlockSetOp>(op) ||
+         isa<hivm::FixpipeOp>(op) ||
+         (op->getNumResults() == 0 && isIfOpWithOnlySyncOps(op));
 }
 
 // Should an op be erased during cube cleanup? sameBlockIdExecAfter: per-block
@@ -203,17 +191,6 @@ static bool shouldEraseOpForCube(
     const llvm::DenseMap<Operation *, llvm::SmallPtrSet<Operation *, 4>>
         &sameBlockIdExecAfter,
     const llvm::DenseSet<Operation *> &erasedOps) {
-  // Rule 1: SyncBlockWaitOp, SyncBlockSetOp, FixpipeOp -> directly erase,
-  // including when inter-core multi-buffering has already wrapped them in an
-  // scf.if picking the flag for this iteration's buffer half. Only scf.ifs
-  // that yield nothing qualify: the wrapper around a transfer op yields its
-  // result and is data, not a handshake.
-  if (isa<SyncBlockWaitOp>(op) || isa<SyncBlockSetOp>(op) ||
-      isa<hivm::FixpipeOp>(op) ||
-      (op->getNumResults() == 0 && isIfOpWithOnlySyncOps(op))) {
-    return true;
-  }
-
   auto opBlockId = getLoopDirectChildBlockId(op);
 
   // Rule 2: if op has results, check via SSA whether any result is used by a
@@ -308,13 +285,42 @@ static LogicalResult validateClonedSyncOpsErased(Block *bodyBlock) {
   return success();
 }
 
-// Cleans up cloned ops in a main-loop op. `bodyBlock` is only scanned after
-// cleanup; `mainLoopOp` goes to `memGraphFactory` to rebuild the mem graph.
+// Cleans up cloned ops in a main-loop op. `bodyBlock` is used for the Rule 1
+// pre-pass and the final validation; `mainLoopOp` goes to `memGraphFactory`
+// to rebuild the mem graph.
 static LogicalResult
 cleanupClonedOps(Operation *mainLoopOp, Block *bodyBlock,
                  llvm::DenseMap<int, SmallVector<Operation *>> &blockOps,
                  const SmallVector<int> &idsInOrder, bool isCube,
                  std::function<MemDepGraph(Operation *)> memGraphFactory) {
+  // Rule 1: SyncBlockWaitOp, SyncBlockSetOp, FixpipeOp -> directly erase.
+  // including when inter-core multi-buffering has already wrapped them in an
+  // scf.if picking the flag for this iteration's buffer half. Only scf.ifs
+  // that yield nothing qualify: the wrapper around a transfer op yields its
+  // result and is data, not a handshake.
+  // Must run before the MemoryDependenceGraph is built
+  if (isCube) {
+    SmallVector<Operation *> handshakesToErase;
+    for (Operation &op : bodyBlock->without_terminator()) {
+      if (op.hasAttr(CVPipeline::kClone) && shouldEraseClonedHandshake(&op)) {
+        handshakesToErase.push_back(&op);
+      }
+    }
+    for (Operation *op : handshakesToErase) {
+      op->erase();
+    }
+
+    // The captured blockOps vectors still point at the erased ops. Refresh
+    // them before the per-block cleanup; the block-id order itself is
+    // unchanged because every block keeps its original (non-clone) ops.
+    if (!handshakesToErase.empty()) {
+      blockOps.clear();
+      if (failed(collectOpsByBlockId(mainLoopOp, blockOps))) {
+        return failure();
+      }
+    }
+  }
+
   for (int i = idsInOrder.size() - 1; i >= 0; --i) {
     auto &curOps = blockOps[idsInOrder[i]];
     if (curOps.empty()) {

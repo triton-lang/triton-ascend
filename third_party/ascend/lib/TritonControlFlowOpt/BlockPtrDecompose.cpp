@@ -185,7 +185,16 @@ getAllComponentIndices(const AnalyzedValue &value) {
 }
 
 class BlockPtrPolicy final : public ControlFlowRewritePolicy {
+  StringRef targetOpName;
+
 public:
+  explicit BlockPtrPolicy(StringRef targetOpName = {})
+      : targetOpName(targetOpName) {}
+
+  bool isTargetOp(Operation *op) const {
+    return op && op->getName().getStringRef() == targetOpName;
+  }
+
   bool matches(Type type) const override {
     // A Triton block pointer is a scalar !tt.ptr whose pointee is a ranked
     // tensor. Tensor-of-pointers are handled by their own decomposition.
@@ -227,6 +236,15 @@ public:
       result.attributes.push_back(makePtr.getOrderAttr());
       if (!hasValidLayout(result))
         return failure();
+      return result;
+    }
+
+    if (Operation *op = value.getDefiningOp(); isTargetOp(op)) {
+      auto result = context.analyzeValue(op->getOperand(0));
+      if (failed(result))
+        return failure();
+      result->components[kBaseComponent].identity =
+          ComponentIdentity::fromValue(value, kBaseComponent);
       return result;
     }
 
@@ -324,7 +342,7 @@ public:
   bool shouldDecomposeOperation(Operation *op) const override {
     // Recording each cloned advance lets downstream advances reuse its
     // flattened descriptor rather than walking through the rebuilt pointer.
-    return isa<triton::AdvanceOp>(op);
+    return isa<triton::AdvanceOp>(op) || isTargetOp(op);
   }
 
   bool requiresPointerDescriptorBoundaryMarker() const override { return true; }
@@ -360,6 +378,28 @@ public:
       result.attributes.push_back(makePtr.getOrderAttr());
       if (!hasValidLayout(result))
         return failure();
+      return result;
+    }
+
+    if (Operation *op = value.getDefiningOp(); isTargetOp(op)) {
+      auto result = decompose(op->getOperand(0), context, builder, loc);
+      if (failed(result))
+        return failure();
+      OpBuilder::InsertionGuard guard(builder);
+      builder.setInsertionPoint(op);
+      auto ptrType = *getBasePointerType(value.getType());
+      Value addr = result->components[kBaseComponent];
+      Value base = recoverNativeBase(addr, ptrType);
+      if (!base)
+        base = builder.create<triton::IntToPtrOp>(loc, ptrType, addr);
+      OperationState scalar(op->getLoc(), op->getName());
+      scalar.addOperands(base);
+      scalar.addOperands(op->getOperands().drop_front());
+      scalar.addTypes(ptrType);
+      scalar.addAttributes(op->getAttrs());
+      Value ready = builder.create(scalar)->getResult(0);
+      result->components[kBaseComponent] =
+          builder.create<triton::PtrToIntOp>(loc, builder.getI64Type(), ready);
       return result;
     }
 
@@ -434,6 +474,36 @@ LogicalResult runBlockPtrDecompose(ModuleOp module) {
   // pointer at each use site.
   BlockPtrPolicy policy;
   return rewriteControlFlow(module, policy);
+}
+
+LogicalResult rewriteBlockPtrBaseOps(ModuleOp module, StringRef opName) {
+  BlockPtrPolicy policy(opName);
+  if (failed(rewriteControlFlow(module, policy)))
+    return failure();
+
+  // Control-flow boundaries now expose their current descriptors. Rewrite
+  // remaining straight-line users in definition order, including advances.
+  SmallVector<Operation *> ops;
+  module.walk<WalkOrder::PreOrder>([&](Operation *op) {
+    if (policy.isTargetOp(op) && policy.matches(op->getResult(0).getType()))
+      ops.push_back(op);
+  });
+  IRMapping mapping;
+  llvm::DenseMap<Value, DecomposedValue> values;
+  ControlFlowRewriteContext context(mapping, values);
+  for (Operation *op : ops) {
+    OpBuilder builder(op);
+    auto descriptor =
+        policy.decompose(op->getResult(0), context, builder, op->getLoc());
+    if (failed(descriptor))
+      return op->emitOpError("cannot decompose block pointer");
+    Value ptr = policy.recompose(*descriptor, builder, op->getLoc());
+    if (!ptr)
+      return op->emitOpError("cannot rebuild block pointer");
+    op->getResult(0).replaceAllUsesWith(ptr);
+    op->erase();
+  }
+  return success();
 }
 
 } // namespace mlir::triton::controlflow

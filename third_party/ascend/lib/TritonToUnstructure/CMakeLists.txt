@@ -12,12 +12,14 @@ add_triton_library(TritonToUnstructure
   MLIRArithDialect
   MLIRDialectUtils
   MLIRIR
+  MLIRLinalgDialect
   MLIRPass
   MLIRTensorDialect
   MLIRTransforms
   MLIRSupport
   TritonIR
   TritonAnalysis
+  TritonPtrAnalysis
   TritonMemoryAccessAnalysis
   MLIRSCFTransforms
 )

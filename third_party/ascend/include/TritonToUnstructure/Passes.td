@@ -14,7 +14,10 @@ def TritonToUnstructure : Pass<"triton-to-unstructure", "mlir::ModuleOp"> {
             "compile on 910_95">,
         Option<"compileMode", "compile-mode",
             "std::string", /*default*/"\"simd_simt_template\"",
-            "Compilation mode: simd, simd_simt_template (or unstructured_in_simt), simt_only">
+            "Compilation mode: simd, simd_simt_template (or unstructured_in_simt), simt_only">,
+        Option<"keepPureDiscreteGatherOnSimt", "keep-pure-discrete-gather-on-simt",
+            "bool", /*default*/"false",
+            "Keep AxisDiscreteMask gather loads with a purely discrete mask on the SIMT template path instead of the SIMD rewrite.">
     ];
 }
 
@@ -24,6 +27,9 @@ def BubbleUpOperation : Pass<"bubble-up-operation", "mlir::ModuleOp"> {
     let options = [
         Option<"enableAggressiveMode", "enable-aggressive-mode", "bool", "true",
            "Enable aggressive bubble up operation.">,
+        Option<"compileOn91095", "compile-on-910-95",
+            "bool", /*default*/"false",
+            "compile on 910_95">,
     ];
 }
 

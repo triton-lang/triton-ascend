@@ -18,11 +18,14 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 # THE SOFTWARE.
 
+import math
+
 import pytest
 
 import triton
 import triton.language as tl
 import triton.language.extra.cann.libdevice as libdevice
+from triton.backends.ascend.utils import AscendArchGen, arch_generation
 import test_common
 
 import torch
@@ -57,3 +60,30 @@ def test_cosh_special(param_list):
     y_cal = torch.zeros_like(y_ref)
     triton_cosh[1, 1, 1](x0, y_cal, x0.shape[0], x0.shape[0])
     test_common.validate_cmp(dtype, y_cal, y_ref)
+
+
+@pytest.mark.skipif(
+    arch_generation(triton.runtime.driver.active.get_current_target().arch) != AscendArchGen.GEN5,
+    reason="A5 FP32 libdevice regression",
+)
+def test_cosh_issue_3293():
+    # The last two magnitudes straddle the FP32 overflow threshold.
+    inputs = (
+        -88.0,
+        88.0,
+        -89.0,
+        89.0,
+        -89.415985107421875,
+        89.415985107421875,
+        -89.41599273681640625,
+        89.41599273681640625,
+    )
+    x_cpu = torch.tensor(inputs, dtype=torch.float32)
+    expected = torch.tensor([math.cosh(v) for v in x_cpu.tolist()], dtype=torch.float64).float()
+    x = x_cpu.npu()
+    y = torch.empty_like(x)
+    triton_cosh[(1, )](x, y, x.numel(), x.numel())
+
+    actual = y.cpu()
+    torch.testing.assert_close(actual.double(), expected.double(), rtol=1e-5, atol=0)
+    assert torch.equal(torch.signbit(actual), torch.signbit(expected))

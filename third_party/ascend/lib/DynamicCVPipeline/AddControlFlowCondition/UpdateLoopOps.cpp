@@ -27,12 +27,12 @@
 #include "bishengir/Dialect/Scope/IR/Scope.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/BuiltinTypes.h"
+#include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/Debug.h"
 
 static constexpr const char *DEBUG_TYPE = "UpdateLoopOps";
-static constexpr int kPipeSFlagId = 15;
 #define DBGS() (llvm::dbgs() << '[' << DEBUG_TYPE << "] ")
 #define LDBG(...)                                                              \
   LLVM_DEBUG({                                                                 \
@@ -199,6 +199,67 @@ createMainLoopOpAndMigrateBody(Operation *oldLoopOp,
   if (auto whileOp = dyn_cast<scf::WhileOp>(oldLoopOp))
     return createWhileOpAndMigrateBody(whileOp, extraInitArgs);
   return nullptr;
+}
+
+// The order of the ssbuffer.if ops of the main loop, the order the condition
+// pass walks them in. The index of an op is its position in that order.
+static void collectIfOpOrder(Operation *loopOp,
+                             llvm::DenseMap<Operation *, unsigned> &ifOpIndex) {
+  Block *body = MainLoop(loopOp).getBody();
+  if (!body) {
+    return;
+  }
+  body->walk([&](Operation *op) {
+    if (op->hasAttr(CVPipeline::kIf)) {
+      unsigned index = ifOpIndex.size();
+      ifOpIndex[op] = index;
+    }
+    return WalkResult::advance();
+  });
+}
+
+// Checks that the producer of every tensor iter arg relation runs after all of
+// its consumers in the main loop body.
+//
+// The handshake of a tensor iter arg has one slot: the producer fills the slot,
+// the counter goes up by one, the consumer empties it, the counter goes down by
+// one. The producer has to run after the consumer, a producer that runs first
+// has no slot to fill and the consumer waits for a flag that is never set.
+//
+// The legacy scheme refuses the module in that case, the normal scheme refuses
+// it too.
+static bool checkTensorIterArgProducerOrder(
+    Operation *loopOp, llvm::ArrayRef<TensorIterArgIfOpRelation> relations) {
+  llvm::DenseMap<Operation *, unsigned> ifOpIndex;
+  collectIfOpOrder(loopOp, ifOpIndex);
+
+  for (const TensorIterArgIfOpRelation &relation : relations) {
+    scf::IfOp producer = relation.producer;
+    auto producerIt = ifOpIndex.find(producer.getOperation());
+    if (producerIt == ifOpIndex.end()) {
+      LDBG("Producer ssbuffer.if not found in the main loop body.");
+      return false;
+    }
+
+    for (scf::IfOp consumer : relation.consumers) {
+      auto consumerIt = ifOpIndex.find(consumer.getOperation());
+      if (consumerIt == ifOpIndex.end()) {
+        LDBG("Consumer ssbuffer.if not found in the main loop body.");
+        return false;
+      }
+
+      if (producerIt->second <= consumerIt->second) {
+        LDBG("Producer ssbuffer.if runs before the consumer ssbuffer.if, the "
+             "one slot handshake has no slot to fill.");
+        LDBG("arg value: " << relation.iterArg);
+        LDBG("Producer ssbuffer.if index: " << producerIt->second);
+        LDBG("Consumer ssbuffer.if index: " << consumerIt->second);
+        return false;
+      }
+    }
+  }
+
+  return true;
 }
 
 // Computes extra-arg counts (block counters / inner dep conds / tensor
@@ -402,166 +463,6 @@ LogicalResult UpdateLoopOpsPass::addBlockCountersAndInnerDepConds(
   return success();
 }
 
-// Insert sync ops inside a main-loop body (scf.for or scf.while after-region):
-// wait at start, set before yield. Body block is resolved via getMainLoopBody.
-static LogicalResult
-insertSyncOpsInsideMainLoop(Block *loopBody, Location loc,
-                            hivm::TCoreTypeAttr coreType, PipeAttr setPipe,
-                            PipeAttr waitPipe, int waitFlagId, int setFlagId) {
-  Operation *forTerminator = loopBody->getTerminator();
-  if (!forTerminator) {
-    return failure();
-  }
-
-  // Insert wait at loop body start
-  OpBuilder insertionBuilder(&loopBody->front());
-  auto waitFlagAttr = insertionBuilder.getIntegerAttr(
-      insertionBuilder.getI64Type(), waitFlagId);
-  insertionBuilder.create<SyncBlockWaitOp>(loc, coreType, setPipe, waitPipe,
-                                           waitFlagAttr);
-
-  // Insert set before yield
-  OpBuilder setBuilder(forTerminator);
-  auto setFlagAttr =
-      setBuilder.getIntegerAttr(setBuilder.getI64Type(), setFlagId);
-  setBuilder.setInsertionPoint(forTerminator);
-  setBuilder.create<SyncBlockSetOp>(loc, coreType, setPipe, waitPipe,
-                                    setFlagAttr);
-
-  return success();
-}
-
-// Insert a sync op (SET before, or WAIT after) outside a main-loop op.
-// op-agnostic. `isBefore`: true -> SET, false -> WAIT.
-static LogicalResult
-insertSyncOpsOutsideMainLoop(Operation *loopOp, Location loc,
-                             hivm::TCoreTypeAttr coreType, PipeAttr setPipe,
-                             PipeAttr waitPipe, int flagId, bool isBefore) {
-  OpBuilder builder(loopOp);
-  auto flagAttr = builder.getIntegerAttr(builder.getI64Type(), flagId);
-  if (isBefore) {
-    builder.create<SyncBlockSetOp>(loc, coreType, setPipe, waitPipe, flagAttr);
-  } else {
-    builder.setInsertionPointAfter(loopOp);
-    builder.create<SyncBlockWaitOp>(loc, coreType, setPipe, waitPipe, flagAttr);
-  }
-  return success();
-}
-
-// Returns the loop body block for a main-loop op. scf.for has the single
-// region; scf.while uses the after region (where the actual loop body lives).
-static Block *getMainLoopBody(Operation *loopOp) {
-  if (auto whileOp = dyn_cast<scf::WhileOp>(loopOp)) {
-    return &whileOp.getAfter().front();
-  }
-  return &loopOp->getRegion(0).front();
-}
-
-// Insert PIPE_S for a main_loop op (scf.for or scf.while) by loop/scope type.
-// Body resolved via getMainLoopBody — scf.while uses the after region block.
-static LogicalResult
-insertPipeSForMainLoopOp(Operation *loopOp, scope::ScopeOp scopeOp,
-                         bool isScopeCube, bool isScopeVector, PipeAttr setPipe,
-                         PipeAttr waitPipe, int flagId) {
-  Block *loopBody = getMainLoopBody(loopOp);
-  Location loc = loopOp->getLoc();
-  bool isVectorFirst = loopOp->hasAttr(CVPipeline::kVectorFirst);
-  auto cubeType =
-      hivm::TCoreTypeAttr::get(loopOp->getContext(), hivm::TCoreType::CUBE);
-  auto vectorType =
-      hivm::TCoreTypeAttr::get(loopOp->getContext(), hivm::TCoreType::VECTOR);
-
-  if (isVectorFirst) {
-    if (isScopeCube) {
-      // vector_first + CUBE: before loop op (SET), inside (WAIT/SET)
-      if (failed(insertSyncOpsOutsideMainLoop(loopOp, loc, cubeType, setPipe,
-                                              waitPipe, flagId, true))) {
-        return failure();
-      }
-      if (failed(insertSyncOpsInsideMainLoop(loopBody, loc, cubeType, setPipe,
-                                             waitPipe, flagId, flagId))) {
-        return failure();
-      }
-    } else if (isScopeVector) {
-      // vector_first + VECTOR: inside (WAIT/SET), after loop op (WAIT)
-      if (failed(insertSyncOpsInsideMainLoop(loopBody, loc, vectorType, setPipe,
-                                             waitPipe, flagId, flagId))) {
-        return failure();
-      }
-      if (failed(insertSyncOpsOutsideMainLoop(loopOp, loc, vectorType, setPipe,
-                                              waitPipe, flagId, false))) {
-        return failure();
-      }
-    }
-  } else {
-    // cube_first (including default when neither attribute is present)
-    if (isScopeCube) {
-      // cube_first + CUBE: inside (WAIT/SET), after loop op (WAIT)
-      if (failed(insertSyncOpsInsideMainLoop(loopBody, loc, cubeType, setPipe,
-                                             waitPipe, flagId, flagId))) {
-        return failure();
-      }
-      if (failed(insertSyncOpsOutsideMainLoop(loopOp, loc, cubeType, setPipe,
-                                              waitPipe, flagId, false))) {
-        return failure();
-      }
-    } else if (isScopeVector) {
-      // cube_first + VECTOR: before loop op (SET), inside (WAIT/SET)
-      if (failed(insertSyncOpsOutsideMainLoop(loopOp, loc, vectorType, setPipe,
-                                              waitPipe, flagId, true))) {
-        return failure();
-      }
-      if (failed(insertSyncOpsInsideMainLoop(loopBody, loc, vectorType, setPipe,
-                                             waitPipe, flagId, flagId))) {
-        return failure();
-      }
-    }
-  }
-  return success();
-}
-
-LogicalResult UpdateLoopOpsPass::insertInterCorePipeS(ModuleOp module) {
-  auto cubeCoreType =
-      hivm::TCoreTypeAttr::get(module.getContext(), hivm::TCoreType::CUBE);
-  auto vectorCoreType =
-      hivm::TCoreTypeAttr::get(module.getContext(), hivm::TCoreType::VECTOR);
-  auto setPipeType = PipeAttr::get(module.getContext(), hivm::PIPE::PIPE_S);
-  auto waitPipeType = PipeAttr::get(module.getContext(), hivm::PIPE::PIPE_S);
-
-  WalkResult result = module.walk([&](scope::ScopeOp scopeOp) -> WalkResult {
-    auto scopeTypeAttr =
-        scopeOp->getAttrOfType<hivm::TCoreTypeAttr>("hivm.tcore_type");
-    if (!scopeTypeAttr) {
-      return WalkResult::advance();
-    }
-
-    bool isScopeCube = (scopeTypeAttr == cubeCoreType);
-    bool isScopeVector = (scopeTypeAttr == vectorCoreType);
-
-    // Walk both scf.for and scf.while with ssbuffer.main_loop; both need
-    // same PIPE_S sync. insertPipeSForMainLoopOp dispatches via
-    // getMainLoopBody.
-    WalkResult innerResult = scopeOp.walk([&](Operation *op) -> WalkResult {
-      if (!isMainLoopOp(op)) {
-        return WalkResult::advance();
-      }
-      if (failed(insertPipeSForMainLoopOp(op, scopeOp, isScopeCube,
-                                          isScopeVector, setPipeType,
-                                          waitPipeType, kPipeSFlagId))) {
-        return WalkResult::interrupt();
-      }
-      return WalkResult::advance();
-    });
-
-    if (innerResult.wasInterrupted()) {
-      return WalkResult::interrupt();
-    }
-    return WalkResult::advance();
-  });
-
-  return result.wasInterrupted() ? failure() : success();
-}
-
 // Analyzes producer/consumer relationship between tensor iter_args in
 // main_loop and ssbuffer.if. Downstream only acts on forOp (whileOp future
 // use).
@@ -578,6 +479,9 @@ LogicalResult UpdateLoopOpsPass::analyzeTensorIterArgDependencies(
     // Get iter_args to analyze. forOp: getRegionIterArgs() (body args - IV).
     // whileOp: getAfterArguments() (before-block args aren't visible in body).
     llvm::SmallVector<Value> iterArgsVec = MainLoop(op).getIterArgs();
+
+    // The tensor iter_arg relations of this main loop.
+    llvm::SmallVector<TensorIterArgIfOpRelation> relations;
 
     for (auto iterArg : iterArgsVec) {
       if (!mlir::isa<TensorType>(iterArg.getType())) {
@@ -661,12 +565,23 @@ LogicalResult UpdateLoopOpsPass::analyzeTensorIterArgDependencies(
       relation.producer = producerIfOp;
       relation.consumers = consumerIfOps;
 
-      // Record into the map (keyed on Operation*; both scf.for and scf.while
-      // participate).
-      info->tensorIterArgDepsMap[op].push_back(relation);
+      relations.push_back(relation);
       LDBG("Recorded tensor iter_arg dependency: "
            << iterArg << " has 1 producer, " << relation.consumers.size()
            << " consumers");
+    }
+
+    // The producer of a relation has to run after all of its consumers,
+    // otherwise the one slot handshake has no slot to fill.
+    if (!checkTensorIterArgProducerOrder(op, relations)) {
+      failed = true;
+      return WalkResult::interrupt();
+    }
+
+    // Record into the map (keyed on Operation*; both scf.for and scf.while
+    // participate).
+    for (const TensorIterArgIfOpRelation &relation : relations) {
+      info->tensorIterArgDepsMap[op].push_back(relation);
     }
 
     return WalkResult::advance();
@@ -707,12 +622,6 @@ void UpdateLoopOpsPass::runOnOperation() {
   // forOp from info-driven sets (no-ops when empty); whileOp unconditionally.
   if (infoToUse &&
       (failed(addBlockCountersAndInnerDepConds(module, infoToUse)))) {
-    CVPipeline::setFallbackAttr(module, CVPipeline::ERRCODE_FAILED);
-    return;
-  }
-
-  // Insert PIPE_S inter-core synchronization
-  if (failed(insertInterCorePipeS(module))) {
     CVPipeline::setFallbackAttr(module, CVPipeline::ERRCODE_FAILED);
     return;
   }

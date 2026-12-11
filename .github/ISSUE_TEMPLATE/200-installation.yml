@@ -15,7 +15,7 @@ body:
       Please show your current environment details here.
     value: |
       ```text
-      Triton-Ascend==3.2.1
+      Triton Ascend==3.2.1
       CANN==8.5.0
       torch_npu==2.7.1
       ```

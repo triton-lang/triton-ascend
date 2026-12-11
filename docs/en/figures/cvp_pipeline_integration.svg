@@ -1,0 +1,174 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1270" height="696" viewBox="0 0 1270 696" role="img" aria-labelledby="title desc">
+  <title id="title">AscendNPU-IR A5 RegBase HIVM v1 before and after the CVPipeline changes</title>
+  <desc id="desc">Skew scheduling. Base pipeline. Schedule with Skew, Reposition preload work. With our changes. Prepare stage plan (added), Schedule with Skew (modified), Reposition preload work (modified), Verify stage plan (added). Mixed kernel. Base pipeline. Partition and plan workspace, Split Cube and Vector. With our changes. Rewrite QK and P layout (added), Coalesce query and tile loops (added), Partition and plan workspace (unchanged), Split Cube and Vector (unchanged). Vector functions. Base pipeline. Build Vector functions with HFusion. With our changes. Build Vector functions with HFusion (unchanged), Rewrite scores and softmax (added), Define state and output buffers (added). Bufferization and copies. Base pipeline. Bufferize tensors, Mark multibuffers. With our changes. Bufferize tensors (unchanged), Recognize explicit banks (modified), Prepare Cube cache (added), Forward eligible copies (added). Memory and sync. Base pipeline. Plan local memory, Cross-core sync, Shift preload stages, Intra-core sync. With our changes. Plan local memory (modified), Cross-core sync (unchanged), Shift preload stages (modified), Intra-core sync (unchanged). Final lowering. Base pipeline. Select device matmul helper, Lower to LLVM and device code. With our changes. Verify cache and overlap Cube/FIX (added), Select cache-aware device helper (modified), Lower to LLVM and device code (unchanged).</desc>
+  <rect x="0" y="0" width="1270" height="696" fill="#ffffff" stroke="none" rx="8" />
+  <rect x="844" y="14" width="132" height="30" fill="#eef1f3" stroke="#a0adb5" rx="8" />
+  <text x="910" y="34" font-size="15" fill="#445665" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">Unchanged</text>
+  <rect x="984" y="14" width="132" height="30" fill="#e3effa" stroke="#5386b1" rx="8" />
+  <text x="1050" y="34" font-size="15" fill="#20568a" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">Modified</text>
+  <rect x="1124" y="14" width="132" height="30" fill="#e4f3ec" stroke="#4f967f" rx="8" />
+  <text x="1190" y="34" font-size="15" fill="#166656" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">Added</text>
+  <rect x="137" y="58" width="532" height="624" fill="#f5f7f9" stroke="#a6b3bd" rx="12" />
+  <rect x="143" y="64" width="520" height="40" fill="#e7ecf0" stroke="none" rx="7" />
+  <text x="403.0" y="91" font-size="22" fill="#334958" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">Before · Base pipeline</text>
+  <rect x="729" y="58" width="527" height="624" fill="#f3f8fc" stroke="#7ca5c1" rx="12" />
+  <rect x="735" y="64" width="515" height="40" fill="#dcebf6" stroke="none" rx="7" />
+  <text x="992.5" y="91" font-size="22" fill="#20568a" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">After · With our changes</text>
+  <text x="12" y="150.5" font-size="16" fill="#172f43" text-anchor="start" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">Skew</text>
+  <text x="12" y="169.5" font-size="16" fill="#172f43" text-anchor="start" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">scheduling</text>
+  <rect x="151.0" y="119" width="242.5" height="70" fill="#eef1f3" stroke="#a0adb5" rx="8" />
+  <text x="272.25" y="160.0" font-size="16" fill="#445665" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">Schedule with Skew</text>
+  <path d="M396.5 154.0h11m-4 -4 4 4-4 4" fill="none" stroke="#6e8290" stroke-width="1.5" />
+  <rect x="412.5" y="119" width="242.5" height="70" fill="#eef1f3" stroke="#a0adb5" rx="8" />
+  <text x="533.75" y="160.0" font-size="16" fill="#445665" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">Reposition preload work</text>
+  <rect x="743.0" y="119" width="110.5" height="70" fill="#e4f3ec" stroke="#4f967f" rx="8" />
+  <text x="798.25" y="150.5" font-size="16" fill="#166656" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">Prepare</text>
+  <text x="798.25" y="169.5" font-size="16" fill="#166656" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">stage plan</text>
+  <path d="M856.5 154.0h11m-4 -4 4 4-4 4" fill="none" stroke="#6e8290" stroke-width="1.5" />
+  <rect x="872.5" y="119" width="110.5" height="70" fill="#e3effa" stroke="#5386b1" rx="8" />
+  <text x="927.75" y="150.5" font-size="16" fill="#20568a" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">Schedule</text>
+  <text x="927.75" y="169.5" font-size="16" fill="#20568a" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">with Skew</text>
+  <path d="M986.0 154.0h11m-4 -4 4 4-4 4" fill="none" stroke="#6e8290" stroke-width="1.5" />
+  <rect x="1002.0" y="119" width="110.5" height="70" fill="#e3effa" stroke="#5386b1" rx="8" />
+  <text x="1057.25" y="141.0" font-size="16" fill="#20568a" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">Reposition</text>
+  <text x="1057.25" y="160.0" font-size="16" fill="#20568a" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">preload</text>
+  <text x="1057.25" y="179.0" font-size="16" fill="#20568a" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">work</text>
+  <path d="M1115.5 154.0h11m-4 -4 4 4-4 4" fill="none" stroke="#6e8290" stroke-width="1.5" />
+  <rect x="1131.5" y="119" width="110.5" height="70" fill="#e4f3ec" stroke="#4f967f" rx="8" />
+  <text x="1186.75" y="150.5" font-size="16" fill="#166656" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">Verify</text>
+  <text x="1186.75" y="169.5" font-size="16" fill="#166656" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">stage plan</text>
+  <path d="M151 207h504" stroke="#d6e0e6" />
+  <path d="M743 207h499" stroke="#d6e0e6" />
+  <text x="12" y="256.0" font-size="16" fill="#172f43" text-anchor="start" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">Mixed kernel</text>
+  <rect x="151.0" y="215" width="242.5" height="70" fill="#eef1f3" stroke="#a0adb5" rx="8" />
+  <text x="272.25" y="246.5" font-size="16" fill="#445665" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">Partition and plan</text>
+  <text x="272.25" y="265.5" font-size="16" fill="#445665" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">workspace</text>
+  <path d="M396.5 250.0h11m-4 -4 4 4-4 4" fill="none" stroke="#6e8290" stroke-width="1.5" />
+  <rect x="412.5" y="215" width="242.5" height="70" fill="#eef1f3" stroke="#a0adb5" rx="8" />
+  <text x="533.75" y="256.0" font-size="16" fill="#445665" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">Split Cube and Vector</text>
+  <rect x="743.0" y="215" width="110.5" height="70" fill="#e4f3ec" stroke="#4f967f" rx="8" />
+  <text x="798.25" y="237.0" font-size="16" fill="#166656" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">Rewrite</text>
+  <text x="798.25" y="256.0" font-size="16" fill="#166656" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">QK and P</text>
+  <text x="798.25" y="275.0" font-size="16" fill="#166656" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">layout</text>
+  <path d="M856.5 250.0h11m-4 -4 4 4-4 4" fill="none" stroke="#6e8290" stroke-width="1.5" />
+  <rect x="872.5" y="215" width="110.5" height="70" fill="#e4f3ec" stroke="#4f967f" rx="8" />
+  <text x="927.75" y="237.0" font-size="16" fill="#166656" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">Coalesce</text>
+  <text x="927.75" y="256.0" font-size="16" fill="#166656" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">query and</text>
+  <text x="927.75" y="275.0" font-size="16" fill="#166656" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">tile loops</text>
+  <path d="M986.0 250.0h11m-4 -4 4 4-4 4" fill="none" stroke="#6e8290" stroke-width="1.5" />
+  <rect x="1002.0" y="215" width="110.5" height="70" fill="#eef1f3" stroke="#a0adb5" rx="8" />
+  <text x="1057.25" y="237.0" font-size="16" fill="#445665" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">Partition</text>
+  <text x="1057.25" y="256.0" font-size="16" fill="#445665" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">and plan</text>
+  <text x="1057.25" y="275.0" font-size="16" fill="#445665" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">workspace</text>
+  <path d="M1115.5 250.0h11m-4 -4 4 4-4 4" fill="none" stroke="#6e8290" stroke-width="1.5" />
+  <rect x="1131.5" y="215" width="110.5" height="70" fill="#eef1f3" stroke="#a0adb5" rx="8" />
+  <text x="1186.75" y="246.5" font-size="16" fill="#445665" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">Split Cube</text>
+  <text x="1186.75" y="265.5" font-size="16" fill="#445665" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">and Vector</text>
+  <path d="M151 303h504" stroke="#d6e0e6" />
+  <path d="M743 303h499" stroke="#d6e0e6" />
+  <text x="12" y="342.5" font-size="16" fill="#172f43" text-anchor="start" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">Vector</text>
+  <text x="12" y="361.5" font-size="16" fill="#172f43" text-anchor="start" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">functions</text>
+  <rect x="151.0" y="311" width="504.0" height="70" fill="#eef1f3" stroke="#a0adb5" rx="8" />
+  <text x="403.0" y="352.0" font-size="16" fill="#445665" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">Build Vector functions with HFusion</text>
+  <rect x="743.0" y="311" width="153.66666666666666" height="70" fill="#eef1f3" stroke="#a0adb5" rx="8" />
+  <text x="819.8333333333334" y="333.0" font-size="16" fill="#445665" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">Build Vector</text>
+  <text x="819.8333333333334" y="352.0" font-size="16" fill="#445665" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">functions with</text>
+  <text x="819.8333333333334" y="371.0" font-size="16" fill="#445665" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">HFusion</text>
+  <path d="M899.6666666666666 346.0h11m-4 -4 4 4-4 4" fill="none" stroke="#6e8290" stroke-width="1.5" />
+  <rect x="915.6666666666666" y="311" width="153.66666666666666" height="70" fill="#e4f3ec" stroke="#4f967f" rx="8" />
+  <text x="992.5" y="342.5" font-size="16" fill="#166656" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">Rewrite scores</text>
+  <text x="992.5" y="361.5" font-size="16" fill="#166656" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">and softmax</text>
+  <path d="M1072.3333333333333 346.0h11m-4 -4 4 4-4 4" fill="none" stroke="#6e8290" stroke-width="1.5" />
+  <rect x="1088.3333333333333" y="311" width="153.66666666666666" height="70" fill="#e4f3ec" stroke="#4f967f" rx="8" />
+  <text x="1165.1666666666665" y="333.0" font-size="16" fill="#166656" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">Define state</text>
+  <text x="1165.1666666666665" y="352.0" font-size="16" fill="#166656" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">and output</text>
+  <text x="1165.1666666666665" y="371.0" font-size="16" fill="#166656" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">buffers</text>
+  <path d="M151 399h504" stroke="#d6e0e6" />
+  <path d="M743 399h499" stroke="#d6e0e6" />
+  <text x="12" y="438.5" font-size="16" fill="#172f43" text-anchor="start" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">Bufferization</text>
+  <text x="12" y="457.5" font-size="16" fill="#172f43" text-anchor="start" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">and copies</text>
+  <rect x="151.0" y="407" width="242.5" height="70" fill="#eef1f3" stroke="#a0adb5" rx="8" />
+  <text x="272.25" y="448.0" font-size="16" fill="#445665" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">Bufferize tensors</text>
+  <path d="M396.5 442.0h11m-4 -4 4 4-4 4" fill="none" stroke="#6e8290" stroke-width="1.5" />
+  <rect x="412.5" y="407" width="242.5" height="70" fill="#eef1f3" stroke="#a0adb5" rx="8" />
+  <text x="533.75" y="448.0" font-size="16" fill="#445665" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">Mark multibuffers</text>
+  <rect x="743.0" y="407" width="110.5" height="70" fill="#eef1f3" stroke="#a0adb5" rx="8" />
+  <text x="798.25" y="438.5" font-size="16" fill="#445665" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">Bufferize</text>
+  <text x="798.25" y="457.5" font-size="16" fill="#445665" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">tensors</text>
+  <path d="M856.5 442.0h11m-4 -4 4 4-4 4" fill="none" stroke="#6e8290" stroke-width="1.5" />
+  <rect x="872.5" y="407" width="110.5" height="70" fill="#e3effa" stroke="#5386b1" rx="8" />
+  <text x="927.75" y="429.0" font-size="16" fill="#20568a" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">Recognize</text>
+  <text x="927.75" y="448.0" font-size="16" fill="#20568a" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">explicit</text>
+  <text x="927.75" y="467.0" font-size="16" fill="#20568a" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">banks</text>
+  <path d="M986.0 442.0h11m-4 -4 4 4-4 4" fill="none" stroke="#6e8290" stroke-width="1.5" />
+  <rect x="1002.0" y="407" width="110.5" height="70" fill="#e4f3ec" stroke="#4f967f" rx="8" />
+  <text x="1057.25" y="429.0" font-size="16" fill="#166656" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">Prepare</text>
+  <text x="1057.25" y="448.0" font-size="16" fill="#166656" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">Cube</text>
+  <text x="1057.25" y="467.0" font-size="16" fill="#166656" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">cache</text>
+  <path d="M1115.5 442.0h11m-4 -4 4 4-4 4" fill="none" stroke="#6e8290" stroke-width="1.5" />
+  <rect x="1131.5" y="407" width="110.5" height="70" fill="#e4f3ec" stroke="#4f967f" rx="8" />
+  <text x="1186.75" y="429.0" font-size="16" fill="#166656" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">Forward</text>
+  <text x="1186.75" y="448.0" font-size="16" fill="#166656" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">eligible</text>
+  <text x="1186.75" y="467.0" font-size="16" fill="#166656" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">copies</text>
+  <path d="M151 495h504" stroke="#d6e0e6" />
+  <path d="M743 495h499" stroke="#d6e0e6" />
+  <text x="12" y="534.5" font-size="16" fill="#172f43" text-anchor="start" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">Memory and</text>
+  <text x="12" y="553.5" font-size="16" fill="#172f43" text-anchor="start" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">sync</text>
+  <rect x="151.0" y="503" width="111.75" height="70" fill="#eef1f3" stroke="#a0adb5" rx="8" />
+  <text x="206.875" y="534.5" font-size="16" fill="#445665" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">Plan local</text>
+  <text x="206.875" y="553.5" font-size="16" fill="#445665" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">memory</text>
+  <path d="M265.75 538.0h11m-4 -4 4 4-4 4" fill="none" stroke="#6e8290" stroke-width="1.5" />
+  <rect x="281.75" y="503" width="111.75" height="70" fill="#eef1f3" stroke="#a0adb5" rx="8" />
+  <text x="337.625" y="534.5" font-size="16" fill="#445665" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">Cross-core</text>
+  <text x="337.625" y="553.5" font-size="16" fill="#445665" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">sync</text>
+  <path d="M396.5 538.0h11m-4 -4 4 4-4 4" fill="none" stroke="#6e8290" stroke-width="1.5" />
+  <rect x="412.5" y="503" width="111.75" height="70" fill="#eef1f3" stroke="#a0adb5" rx="8" />
+  <text x="468.375" y="525.0" font-size="16" fill="#445665" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">Shift</text>
+  <text x="468.375" y="544.0" font-size="16" fill="#445665" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">preload</text>
+  <text x="468.375" y="563.0" font-size="16" fill="#445665" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">stages</text>
+  <path d="M527.25 538.0h11m-4 -4 4 4-4 4" fill="none" stroke="#6e8290" stroke-width="1.5" />
+  <rect x="543.25" y="503" width="111.75" height="70" fill="#eef1f3" stroke="#a0adb5" rx="8" />
+  <text x="599.125" y="534.5" font-size="16" fill="#445665" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">Intra-core</text>
+  <text x="599.125" y="553.5" font-size="16" fill="#445665" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">sync</text>
+  <rect x="743.0" y="503" width="110.5" height="70" fill="#e3effa" stroke="#5386b1" rx="8" />
+  <text x="798.25" y="534.5" font-size="16" fill="#20568a" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">Plan local</text>
+  <text x="798.25" y="553.5" font-size="16" fill="#20568a" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">memory</text>
+  <path d="M856.5 538.0h11m-4 -4 4 4-4 4" fill="none" stroke="#6e8290" stroke-width="1.5" />
+  <rect x="872.5" y="503" width="110.5" height="70" fill="#eef1f3" stroke="#a0adb5" rx="8" />
+  <text x="927.75" y="534.5" font-size="16" fill="#445665" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">Cross-core</text>
+  <text x="927.75" y="553.5" font-size="16" fill="#445665" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">sync</text>
+  <path d="M986.0 538.0h11m-4 -4 4 4-4 4" fill="none" stroke="#6e8290" stroke-width="1.5" />
+  <rect x="1002.0" y="503" width="110.5" height="70" fill="#e3effa" stroke="#5386b1" rx="8" />
+  <text x="1057.25" y="525.0" font-size="16" fill="#20568a" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">Shift</text>
+  <text x="1057.25" y="544.0" font-size="16" fill="#20568a" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">preload</text>
+  <text x="1057.25" y="563.0" font-size="16" fill="#20568a" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">stages</text>
+  <path d="M1115.5 538.0h11m-4 -4 4 4-4 4" fill="none" stroke="#6e8290" stroke-width="1.5" />
+  <rect x="1131.5" y="503" width="110.5" height="70" fill="#eef1f3" stroke="#a0adb5" rx="8" />
+  <text x="1186.75" y="534.5" font-size="16" fill="#445665" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">Intra-core</text>
+  <text x="1186.75" y="553.5" font-size="16" fill="#445665" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">sync</text>
+  <path d="M151 591h504" stroke="#d6e0e6" />
+  <path d="M743 591h499" stroke="#d6e0e6" />
+  <text x="12" y="630.5" font-size="16" fill="#172f43" text-anchor="start" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">Final</text>
+  <text x="12" y="649.5" font-size="16" fill="#172f43" text-anchor="start" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">lowering</text>
+  <rect x="151.0" y="599" width="242.5" height="70" fill="#eef1f3" stroke="#a0adb5" rx="8" />
+  <text x="272.25" y="630.5" font-size="16" fill="#445665" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">Select device matmul</text>
+  <text x="272.25" y="649.5" font-size="16" fill="#445665" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">helper</text>
+  <path d="M396.5 634.0h11m-4 -4 4 4-4 4" fill="none" stroke="#6e8290" stroke-width="1.5" />
+  <rect x="412.5" y="599" width="242.5" height="70" fill="#eef1f3" stroke="#a0adb5" rx="8" />
+  <text x="533.75" y="630.5" font-size="16" fill="#445665" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">Lower to LLVM and</text>
+  <text x="533.75" y="649.5" font-size="16" fill="#445665" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">device code</text>
+  <rect x="743.0" y="599" width="153.66666666666666" height="70" fill="#e4f3ec" stroke="#4f967f" rx="8" />
+  <text x="819.8333333333334" y="621.0" font-size="16" fill="#166656" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">Verify cache</text>
+  <text x="819.8333333333334" y="640.0" font-size="16" fill="#166656" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">and overlap</text>
+  <text x="819.8333333333334" y="659.0" font-size="16" fill="#166656" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">Cube/FIX</text>
+  <path d="M899.6666666666666 634.0h11m-4 -4 4 4-4 4" fill="none" stroke="#6e8290" stroke-width="1.5" />
+  <rect x="915.6666666666666" y="599" width="153.66666666666666" height="70" fill="#e3effa" stroke="#5386b1" rx="8" />
+  <text x="992.5" y="621.0" font-size="16" fill="#20568a" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">Select</text>
+  <text x="992.5" y="640.0" font-size="16" fill="#20568a" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">cache-aware</text>
+  <text x="992.5" y="659.0" font-size="16" fill="#20568a" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">device helper</text>
+  <path d="M1072.3333333333333 634.0h11m-4 -4 4 4-4 4" fill="none" stroke="#6e8290" stroke-width="1.5" />
+  <rect x="1088.3333333333333" y="599" width="153.66666666666666" height="70" fill="#eef1f3" stroke="#a0adb5" rx="8" />
+  <text x="1165.1666666666665" y="621.0" font-size="16" fill="#445665" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">Lower to LLVM</text>
+  <text x="1165.1666666666665" y="640.0" font-size="16" fill="#445665" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">and device</text>
+  <text x="1165.1666666666665" y="659.0" font-size="16" fill="#445665" text-anchor="middle" font-weight="700" font-family="DejaVu Sans, Arial, sans-serif">code</text>
+</svg>

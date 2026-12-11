@@ -15,6 +15,20 @@ struct PartialContinuousTile {
   double elementsPerRow = 0.0;
 };
 
+struct TiledRange2DAccess {
+  int64_t rows = 0;
+  int64_t cols = 0;
+  std::optional<int64_t> rowStride;
+  std::optional<int64_t> colStride;
+};
+
+// Recognize 1D range-tiled 2D structured addresses of the form:
+//   base + (j / C) * rowStride + (j % C) * colStride + uniform_terms
+// where j = tt.make_range(0, N), C > 1 divides N, rows = N / C > 1,
+// and (j % C) is either arith.remsi(j, C) or expanded modulo
+// arith.subi(j, arith.muli(arith.divsi(j, C), C)).
+std::optional<TiledRange2DAccess> matchTiledRange2DAccess(Operation *operation);
+
 // Run OffsetAnalysis on a detached clone without modifying the input module.
 // Cache only original-operation facts, never cloned Values. Classification
 // and calibrated pricing share this snapshot; rebuild it after IR mutation.

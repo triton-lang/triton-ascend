@@ -64,6 +64,7 @@ def lower_ttir(module, context, output_dir=None):
     from triton._C.libtriton import ir
     from triton._C.libtriton import passes
     from triton._C.libtriton import ascend as ascend_binding
+    from triton._C import libtriton
 
     if output_dir is not None:
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -83,6 +84,9 @@ def lower_ttir(module, context, output_dir=None):
                          "cross the ttadapter boundary")
     pm = ir.pass_manager(context)
     pm.enable_debug()
+    distributed = getattr(libtriton, "distributed", None)
+    if distributed is not None:
+        distributed.ascend_passes.ttgpuir.add_convert_triton_distributed_to_hivm(pm)
     ascend_binding.passes.ttir.add_tla_to_linalg(pm)
     passes.common.add_canonicalizer(pm)
     pm.run(module, "module")
@@ -113,7 +117,7 @@ def _kernel_entries(module):
 
 
 def infer_func_core_type(module):
-    """Infer AIC/AIV/MIX from scopes in a single-kernel module.
+    """Infer AIC/AIV/MIX from core annotations in a single-kernel module.
 
     The scope classes stamp ``#hivm.tcore_type<...>`` on the emitted
     ``scope.scope`` ops (see :meth:`tla.scope.mlir_attrs`); the binding
@@ -121,6 +125,8 @@ def infer_func_core_type(module):
     VECTOR -> AIV, CUBE -> AIC.
     """
     text = str(module)
+    if "#hivm.tcore_type<CUBE_AND_VECTOR>" in text:
+        return "MIX"
     core_types = set()
     if "#hivm.tcore_type<CUBE>" in text:
         core_types.add("AIC")

@@ -1,10 +1,12 @@
-// RUN: triton-opt --discrete-mask-access-conversion --triton-to-unstructure --triton-to-linalg --split-input-file %s | FileCheck %s
+// RUN: triton-opt --triton-memory-access --triton-to-linalg --split-input-file %s | FileCheck %s
 
 // CHECK-LABEL: func.func @isin_by_search_kernel
 // The one-element loop mask controls the load itself, including in SIMD mode.
 // CHECK: %[[FOR_VAR:.*]]:4 = scf.for
-// CHECK-SAME: iter_args({{.*}}, %[[MASK:.*]] = %{{.*}}) -> (tensor<1xi1>, tensor<1xi32>, tensor<1xi32>, tensor<1xi1>) : i32
-// CHECK: %[[PREDICATE:.*]] = tensor.extract %[[MASK]][{{.*}}] {{.*}} : tensor<1xi1>
+// CHECK-SAME: iter_args(%{{[^ ]+}} = %{{[^,]+}}, %[[MASK:[^ ]+]] = %{{[^,]+}}, {{.*}}) -> (tensor<1xi1>, tensor<1xi1>, index, index) : i32
+// CHECK: %[[MASK8:.*]] = arith.extui %[[MASK]] : tensor<1xi1> to tensor<1xi8>
+// CHECK: %[[BYTE:.*]] = tensor.extract %[[MASK8]][{{.*}}] : tensor<1xi8>
+// CHECK: %[[PREDICATE:.*]] = arith.trunci %[[BYTE]] : i8 to i1
 // CHECK: %[[VALUE:.*]] = scf.if %[[PREDICATE]] -> (i16) {
 // CHECK-NEXT: %[[VIEW:.*]] = memref.reinterpret_cast
 // CHECK-NEXT: %[[LOAD:.*]] = memref.load %[[VIEW]]

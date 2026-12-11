@@ -89,6 +89,5 @@ add_triton_library(TritonToGraph
   TritonAscendIR
   TritonIR
   TritonMemoryAccessAnalysis
-  TritonToStructured
   TritonTransforms
 )

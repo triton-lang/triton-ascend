@@ -1,6 +1,6 @@
 // RUN: triton-opt --triton-control-flow-opt %s -verify-each | FileCheck %s --check-prefix=CFO
-// RUN: triton-opt --triton-control-flow-opt --triton-to-unstructure %s -verify-each | FileCheck %s --check-prefix=T2U
-// RUN: triton-opt --triton-control-flow-opt --triton-to-unstructure --bubble-up-operation --triton-to-linalg %s -verify-each | FileCheck %s --check-prefix=LINALG
+// RUN: triton-opt --triton-control-flow-opt --triton-memory-access %s -verify-each | FileCheck %s --check-prefix=MEMORY --implicit-check-not=tt.load --implicit-check-not=PointerDescriptorRebuild --implicit-check-not=PointerDescriptorBoundary
+// RUN: triton-opt --triton-control-flow-opt --triton-memory-access --bubble-up-operation --triton-to-linalg %s -verify-each | FileCheck %s --check-prefix=LINALG
 
 module attributes {hacc.target = #hacc.target<"Ascend910B2">} {
   tt.func public @tensor_pointer_descriptor_loop(
@@ -100,6 +100,14 @@ module attributes {hacc.target = #hacc.target<"Ascend910B2">} {
 // CFO:       tt.addptr {{.*}}PointerDescriptorOffsetForm = "strided_1d"
 // CFO-SAME:  PointerDescriptorStructuredAxes = array<i32: 1>
 
+// MEMORY-LABEL: tt.func public @tensor_pointer_descriptor_loop(
+// MEMORY: %[[LOOP:.*]] = scf.for {{.*}} iter_args(%[[OFF:[^ ]+]] = {{[^)]+}}) -> (i32)
+// MEMORY: %[[NEXT:.*]] = arith.addi %[[OFF]], %{{[^ ]+}} : i32
+// MEMORY: scf.yield %[[NEXT]] : i32
+// MEMORY: {{(arith.index_cast|tt.splat)}} %[[LOOP]]
+// MEMORY: bufferization.materialize_in_destination
+// MEMORY: tt.return
+
 // LINALG-LABEL: func.func @tensor_pointer_descriptor_loop
 // LINALG:       scf.for
 // LINALG-SAME:  i32
@@ -110,13 +118,26 @@ module attributes {hacc.target = #hacc.target<"Ascend910B2">} {
 // CFO:       scf.for
 // CFO:       PointerDescriptorBoundary
 
-// T2U-LABEL: tt.func public @marked_affine_index_carrier
-// T2U:       scf.for %[[IV:[a-zA-Z0-9_]+]] =
-// T2U-SAME:  -> (tensor<4x4xi32>, i32)
-// T2U:       tt.addptr {{.*}}PointerDescriptorRebuild
-// T2U-SAME:  PointerDescriptorStructuredAxes = array<i32: 1, 1>
-// T2U:       tt.load
-// T2U:       scf.yield {{.*}} : tensor<4x4xi32>, i32
+// MEMORY-LABEL: tt.func public @marked_affine_index_carrier(
+// MEMORY-DAG: %[[START:.*]] = arith.constant 2 : index
+// MEMORY-DAG: %[[STEP:.*]] = arith.constant 3 : index
+// MEMORY-DAG: %[[ADV:.*]] = arith.constant 16 : i32
+// MEMORY-DAG: %[[ADVI:.*]] = arith.constant 16 : index
+// MEMORY: scf.for {{.*}} = %[[START]] to %arg3 step %[[STEP]] iter_args(%[[OUTPUT:[^ ]+]] = {{[^,]+}}, %[[INPUT:[^ ]+]] = {{[^)]+}}) -> (i32, index)
+// MEMORY: %[[NARROW:.*]] = arith.index_cast %[[INPUT]] : index to i32
+// MEMORY: %[[S:.*]] = tt.splat %[[NARROW]] : i32 -> tensor<4x4xi32>
+// MEMORY: %[[ROWS:.*]] = arith.addi %[[S]], {{.*}} : tensor<4x4xi32>
+// MEMORY: %[[INDEX:.*]] = arith.addi %[[ROWS]], {{.*}} : tensor<4x4xi32>
+// MEMORY: %[[W:.*]] = arith.extsi %[[INDEX]] : tensor<4x4xi32> to tensor<4x4xi64>
+// MEMORY: tensor.extract %[[W]]
+// MEMORY: %[[SRC:.*]] = memref.reinterpret_cast %arg0
+// MEMORY: %[[V:.*]] = memref.load %[[SRC]]
+// MEMORY: memref.store %[[V]]
+// MEMORY: memref.reinterpret_cast %arg1
+// MEMORY-DAG: %[[NEXT_OUT:.*]] = arith.addi %[[OUTPUT]], %[[ADV]] : i32
+// MEMORY-DAG: %[[NEXT_IN:.*]] = arith.addi %[[INPUT]], %[[ADVI]] : index
+// MEMORY: scf.yield %[[NEXT_OUT]], %[[NEXT_IN]] : i32, index
+// MEMORY: tt.return
 
 // LINALG-LABEL: func.func @marked_affine_index_carrier
 // LINALG:       scf.for
@@ -130,9 +151,25 @@ module attributes {hacc.target = #hacc.target<"Ascend910B2">} {
 // CFO:       scf.yield {{.*}} : i64
 // CFO:       PointerDescriptorStructuredAxes = array<i32: 0, 1>
 
-// T2U-LABEL: tt.func public @mixed_pointer_broadcast_load
-// T2U:       scf.for {{.*}} iter_args(%{{.*}} = %{{.*}}) -> (i64)
-// T2U:       tt.load {{.*}} : tensor<1x32x!tt.ptr<f32>>
+// MEMORY-LABEL: tt.func public @mixed_pointer_broadcast_load(
+// MEMORY-DAG: %[[STEP:.*]] = arith.constant 32 : i64
+// MEMORY: %[[RBUF:.*]] = memref.reinterpret_cast %arg2 to offset: [0], sizes: [2], strides: [1]
+// MEMORY: memref.copy %[[RBUF]], %[[TMP:[^ ]+]]
+// MEMORY: %[[ROWS:.*]] = bufferization.to_tensor %[[TMP]]
+// MEMORY: %[[EXP:.*]] = tt.expand_dims %[[ROWS]]
+// MEMORY: %[[BASES:.*]] = tt.broadcast %[[EXP]]
+// MEMORY: %[[LOOP:.*]] = scf.for {{.*}} iter_args(%[[OFF:[^ ]+]] = {{[^)]+}}) -> (i64)
+// MEMORY: %[[NEXT:.*]] = arith.addi %[[OFF]], %[[STEP]] : i64
+// MEMORY: scf.yield %[[NEXT]] : i64
+// MEMORY: %[[UNIFORM:.*]] = tt.splat %[[LOOP]]
+// MEMORY: %[[COLS:.*]] = arith.addi {{.*}}, %[[UNIFORM]] : tensor<2x32xi64>
+// MEMORY: %[[ALL:.*]] = arith.addi %[[COLS]], %[[BASES]] : tensor<2x32xi64>
+// MEMORY: scf.for %[[ROW:[^ ]+]] =
+// MEMORY: tensor.extract %[[ALL]][%[[ROW]], %{{[^]]+}}]
+// MEMORY: %[[SRC:.*]] = memref.reinterpret_cast %arg0 to offset: [{{.*}}], sizes: [32], strides: [1]
+// MEMORY: memref.copy %[[SRC]],
+// MEMORY: bufferization.materialize_in_destination
+// MEMORY: tt.return
 
 // LINALG-LABEL: func.func @mixed_pointer_broadcast_load
 // LINALG:       scf.for {{.*}} iter_args(%{{.*}} = %{{.*}}) -> (i64)

@@ -21,6 +21,7 @@
  */
 
 #include "ascend/include/TritonToLinalg/DevicePrintRewrite.h"
+#include "TritonMemoryAccess/Conversion/MemoryPointer.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -50,116 +51,7 @@ namespace mlir {
 namespace triton {
 namespace {
 
-class PrintAddressBuilder {
-public:
-  explicit PrintAddressBuilder(OpBuilder &builder) : builder(builder) {}
 
-  FailureOr<Value> get(Value pointer) {
-    if (Value known = addresses.lookup(pointer))
-      return known;
-    auto type = dyn_cast<PointerType>(getElementTypeOrSelf(pointer.getType()));
-    if (!type || isa<ShapedType>(type.getPointeeType()))
-      return failure();
-
-    auto address = build(pointer, type.getPointeeType());
-    if (succeeded(address))
-      addresses[pointer] = *address;
-    return address;
-  }
-
-private:
-  Type addressType(Value value) const {
-    if (auto tensor = dyn_cast<RankedTensorType>(value.getType()))
-      return tensor.clone(builder.getI64Type());
-    return builder.getI64Type();
-  }
-
-  Value splatLike(Value value, Type type, Location loc) {
-    if (value.getType() == type)
-      return value;
-    return builder.create<SplatOp>(loc, type, value);
-  }
-
-  // addptr takes a signed increment in units of its *own* pointee. Scale each
-  // increment before looking through any pointer bitcast in the chain.
-  FailureOr<Value> addOffset(Value base, Value offset, Type pointee,
-                             Type resultType, Location loc) {
-    int64_t bytes;
-    if (pointee.isIntOrFloat())
-      bytes = (pointee.getIntOrFloatBitWidth() + 7) / 8;
-    else if (isa<PointerType>(pointee))
-      bytes = 8;
-    else
-      return failure();
-
-    if (offset.getType() != resultType)
-      offset = builder.create<arith::ExtSIOp>(loc, resultType, offset);
-    if (bytes != 1) {
-      Value scale = builder.create<arith::ConstantIntOp>(loc, bytes, 64);
-      offset = builder.create<arith::MulIOp>(loc, offset,
-                                             splatLike(scale, resultType, loc));
-    }
-    return builder
-        .create<arith::AddIOp>(loc, splatLike(base, resultType, loc), offset)
-        .getResult();
-  }
-
-  // These operations only rearrange or select lanes. Reapply exactly their
-  // indices, attributes and result encodings to the corresponding i64 values.
-  FailureOr<Value> mapLanes(OpResult result) {
-    Operation *op = result.getOwner();
-    IRMapping mapping;
-    for (Value operand : op->getOperands()) {
-      if (!isa<PointerType>(getElementTypeOrSelf(operand.getType())))
-        continue;
-      auto address = get(operand);
-      if (failed(address))
-        return failure();
-      mapping.map(operand, *address);
-    }
-    Operation *copy = builder.clone(*op, mapping);
-    for (auto [original, address] :
-         llvm::zip(op->getResults(), copy->getResults())) {
-      address.setType(addressType(original));
-      addresses[original] = address;
-    }
-    return copy->getResult(result.getResultNumber());
-  }
-
-  FailureOr<Value> build(Value pointer, Type pointee) {
-    Location loc = pointer.getLoc();
-    Type type = addressType(pointer);
-    if (auto cast = pointer.getDefiningOp<IntToPtrOp>())
-      return cast.getSrc();
-    if (auto cast = pointer.getDefiningOp<BitcastOp>())
-      return get(cast.getSrc());
-    if (auto add = pointer.getDefiningOp<AddPtrOp>()) {
-      auto address = get(add.getPtr());
-      if (failed(address))
-        return failure();
-      return addOffset(*address, add.getOffset(), pointee, type, loc);
-    }
-
-    Operation *op = pointer.getDefiningOp();
-    if (op &&
-        isa<SplatOp, UnsplatOp, BroadcastOp, ExpandDimsOp, ReshapeOp, TransOp,
-            CatOp, JoinOp, SplitOp, GatherOp, arith::SelectOp,
-            tensor::ExtractOp, tensor::InsertOp, tensor::ExtractSliceOp,
-            tensor::InsertSliceOp, tensor::CastOp, tensor::CollapseShapeOp,
-            tensor::ExpandShapeOp, tensor::FromElementsOp>(op))
-      return mapLanes(cast<OpResult>(pointer));
-
-    if (!isa<RankedTensorType>(pointer.getType()))
-      return builder.create<PtrToIntOp>(loc, type, pointer).getResult();
-
-    // An opaque tensor of per-lane pointers cannot use the scalar ptr_to_int
-    // lowering. Report the operand at the print that requested its addresses.
-    return failure();
-  }
-
-  OpBuilder &builder;
-  llvm::DenseMap<Value, Value> addresses;
-};
 
 // Expand each printed pointer while addptr still carries its pointee type.
 // Keep consecutive numeric operands together with their signedness entries.
@@ -175,7 +67,7 @@ static WalkResult preparePointerOperands(PrintOp op) {
   }
 
   OpBuilder builder(op);
-  PrintAddressBuilder addresses(builder);
+  PointerAddressBuilder addresses(builder);
   Location loc = op.getLoc();
   auto print = [&](OpBuilder &b, ValueRange args, unsigned first) {
     b.create<PrintOp>(

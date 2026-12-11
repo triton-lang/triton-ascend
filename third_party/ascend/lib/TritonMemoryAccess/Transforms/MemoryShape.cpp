@@ -1,0 +1,385 @@
+/*
+ * Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+ * THE SOFTWARE.
+ */
+
+#include "MemoryPreparation.h"
+
+#include <cassert>
+#include <numeric>
+#include <type_traits>
+
+#include "mlir/Dialect/Affine/IR/AffineOps.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Arith/Utils/Utils.h"
+#include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/Dialect/Linalg/IR/Linalg.h"
+#include "mlir/Dialect/Linalg/Passes.h"
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
+#include "mlir/Dialect/Utils/ReshapeOpsUtils.h"
+#include "mlir/Dialect/Utils/StaticValueUtils.h"
+#include "mlir/IR/Attributes.h"
+#include "mlir/IR/BuiltinAttributes.h"
+#include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/BuiltinTypeInterfaces.h"
+#include "mlir/IR/BuiltinTypes.h"
+#include "mlir/IR/Location.h"
+#include "mlir/IR/Matchers.h"
+#include "mlir/IR/OpDefinition.h"
+#include "mlir/IR/Value.h"
+#include "triton/Dialect/Triton/IR/Dialect.h"
+#include "triton/Dialect/Triton/IR/Types.h"
+
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/SmallVectorExtras.h"
+#include "llvm/ADT/TypeSwitch.h"
+#include "llvm/Support/Casting.h"
+#include "llvm/Support/Debug.h"
+#include "llvm/Support/ErrorHandling.h"
+#include "llvm/Support/FormatVariadic.h"
+#include "llvm/Support/MathExtras.h"
+
+#include "Utils/InterleaveOptimization.h"
+#include "Utils/Utils.h"
+#include "bishengir/Dialect/Annotation/IR/Annotation.h"
+#include "bishengir/Dialect/HIVM/Utils/Utils.h"
+
+#define DEBUG_TYPE "triton-mem-op-converter"
+
+namespace mlir::triton::memory_access {
+using namespace mlir;
+using namespace triton;
+
+namespace {
+
+struct CatPointerShape {
+  int64_t lhsSize;
+  int64_t rhsSize;
+
+  int64_t totalSize() const { return lhsSize + rhsSize; }
+};
+
+struct SplitValues {
+  Value lhs;
+  Value rhs;
+};
+
+FailureOr<CatPointerShape> getCatPointerShape(triton::CatOp catOp) {
+  auto lhsType = dyn_cast<RankedTensorType>(catOp.getLhs().getType());
+  auto rhsType = dyn_cast<RankedTensorType>(catOp.getRhs().getType());
+  auto resultType = dyn_cast<RankedTensorType>(catOp.getType());
+  if (!lhsType || !rhsType || !resultType || lhsType.getRank() != 1 ||
+      rhsType.getRank() != 1 || resultType.getRank() != 1 ||
+      !lhsType.hasStaticShape() || !rhsType.hasStaticShape() ||
+      !resultType.hasStaticShape() ||
+      !isa<triton::PointerType>(lhsType.getElementType()) ||
+      lhsType.getElementType() != rhsType.getElementType() ||
+      lhsType.getElementType() != resultType.getElementType()) {
+    return failure();
+  }
+
+  CatPointerShape shape{lhsType.getDimSize(0), rhsType.getDimSize(0)};
+  if (shape.lhsSize != shape.rhsSize ||
+      resultType.getDimSize(0) != shape.totalSize())
+    return failure();
+  return shape;
+}
+
+bool isCatAlignedValue(Value value, int64_t totalSize) {
+  if (!value)
+    return true;
+  auto type = dyn_cast<RankedTensorType>(value.getType());
+  return type && type.getRank() == 1 && type.hasStaticShape() &&
+         type.getDimSize(0) == totalSize;
+}
+
+SplitValues splitCatAlignedValue(Value value, const CatPointerShape &shape,
+                                 Location loc, PatternRewriter &rewriter) {
+  if (!value)
+    return {};
+
+  auto valueType = cast<RankedTensorType>(value.getType());
+  Type elementType = valueType.getElementType();
+  // Ascend's downstream tensor layout requires byte-aligned mask slices.
+  // Convert back to i1 only after selecting the contiguous halves.
+  if (elementType.isInteger(1)) {
+    auto byteType = valueType.clone(rewriter.getI8Type());
+    Value byteValue = rewriter.create<arith::ExtUIOp>(loc, byteType, value);
+    auto byteHalfType =
+        RankedTensorType::get({shape.lhsSize}, rewriter.getI8Type());
+    SmallVector<OpFoldResult> offsets{rewriter.getIndexAttr(0)};
+    SmallVector<OpFoldResult> sizes{rewriter.getIndexAttr(shape.lhsSize)};
+    SmallVector<OpFoldResult> strides{rewriter.getIndexAttr(1)};
+    Value lhsByte = rewriter.create<tensor::ExtractSliceOp>(
+        loc, byteHalfType, byteValue, offsets, sizes, strides);
+    offsets[0] = rewriter.getIndexAttr(shape.lhsSize);
+    Value rhsByte = rewriter.create<tensor::ExtractSliceOp>(
+        loc, byteHalfType, byteValue, offsets, sizes, strides);
+    auto maskHalfType =
+        RankedTensorType::get({shape.lhsSize}, rewriter.getI1Type());
+    Value lhs = rewriter.create<arith::TruncIOp>(loc, maskHalfType, lhsByte);
+    Value rhs = rewriter.create<arith::TruncIOp>(loc, maskHalfType, rhsByte);
+    return {lhs, rhs};
+  }
+  auto reshapedType = RankedTensorType::get({2, shape.lhsSize}, elementType);
+  auto transposedType = RankedTensorType::get({shape.lhsSize, 2}, elementType);
+  auto halfType = RankedTensorType::get({shape.lhsSize}, elementType);
+
+  Value reshaped = rewriter.create<triton::ReshapeOp>(loc, reshapedType, value);
+  SmallVector<int32_t> order{1, 0};
+  Value transposed =
+      rewriter.create<triton::TransOp>(loc, transposedType, reshaped, order);
+  auto split =
+      rewriter.create<triton::SplitOp>(loc, halfType, halfType, transposed);
+  return {split.getOutLHS(), split.getOutRHS()};
+}
+
+void copyMissingAttrs(Operation *source, Operation *target) {
+  for (NamedAttribute attr : source->getAttrs()) {
+    if (!target->hasAttr(attr.getName()))
+      target->setAttr(attr.getName(), attr.getValue());
+  }
+}
+
+LogicalResult rewriteCatPointerLoad(triton::LoadOp op, triton::CatOp catOp,
+                                    PatternRewriter &rewriter) {
+  FailureOr<CatPointerShape> shape = getCatPointerShape(catOp);
+  if (failed(shape) || !isCatAlignedValue(op.getMask(), shape->totalSize()) ||
+      !isCatAlignedValue(op.getOther(), shape->totalSize())) {
+    return failure();
+  }
+
+  Location loc = op.getLoc();
+  SplitValues masks = splitCatAlignedValue(op.getMask(), *shape, loc, rewriter);
+  SplitValues others =
+      splitCatAlignedValue(op.getOther(), *shape, loc, rewriter);
+  auto lhsLoad = rewriter.create<triton::LoadOp>(
+      loc, catOp.getLhs(), masks.lhs, others.lhs, op.getBoundaryCheck(),
+      op.getPadding(), op.getCache(), op.getEvict(), op.getIsVolatile());
+  auto rhsLoad = rewriter.create<triton::LoadOp>(
+      loc, catOp.getRhs(), masks.rhs, others.rhs, op.getBoundaryCheck(),
+      op.getPadding(), op.getCache(), op.getEvict(), op.getIsVolatile());
+  copyMissingAttrs(op.getOperation(), lhsLoad.getOperation());
+  copyMissingAttrs(op.getOperation(), rhsLoad.getOperation());
+
+  auto result = rewriter.create<triton::CatOp>(
+      loc, op.getType(), ValueRange{lhsLoad.getResult(), rhsLoad.getResult()});
+  copyMissingAttrs(catOp.getOperation(), result.getOperation());
+  rewriter.replaceOp(op, result.getResult());
+  if (catOp.getResult().use_empty())
+    rewriter.eraseOp(catOp);
+  return success();
+}
+
+LogicalResult rewriteCatPointerStore(triton::StoreOp op, triton::CatOp catOp,
+                                     PatternRewriter &rewriter) {
+  FailureOr<CatPointerShape> shape = getCatPointerShape(catOp);
+  if (failed(shape) || !isCatAlignedValue(op.getValue(), shape->totalSize()) ||
+      !isCatAlignedValue(op.getMask(), shape->totalSize())) {
+    return failure();
+  }
+
+  Location loc = op.getLoc();
+  SplitValues values =
+      splitCatAlignedValue(op.getValue(), *shape, loc, rewriter);
+  SplitValues masks = splitCatAlignedValue(op.getMask(), *shape, loc, rewriter);
+  auto lhsStore = rewriter.create<triton::StoreOp>(
+      loc, catOp.getLhs(), values.lhs, masks.lhs, op.getBoundaryCheck(),
+      op.getCache(), op.getEvict());
+  auto rhsStore = rewriter.create<triton::StoreOp>(
+      loc, catOp.getRhs(), values.rhs, masks.rhs, op.getBoundaryCheck(),
+      op.getCache(), op.getEvict());
+  copyMissingAttrs(op.getOperation(), lhsStore.getOperation());
+  copyMissingAttrs(op.getOperation(), rhsStore.getOperation());
+
+  rewriter.eraseOp(op);
+  if (catOp.getResult().use_empty())
+    rewriter.eraseOp(catOp);
+  return success();
+}
+
+template <typename Op> struct SplitCatAccess : OpRewritePattern<Op> {
+  using OpRewritePattern<Op>::OpRewritePattern;
+  LogicalResult matchAndRewrite(Op op,
+                                PatternRewriter &rewriter) const override {
+    auto cat = op.getPtr().template getDefiningOp<triton::CatOp>();
+    if (!cat)
+      return failure();
+    if constexpr (std::is_same_v<Op, triton::LoadOp>)
+      return rewriteCatPointerLoad(op, cat, rewriter);
+    else
+      return rewriteCatPointerStore(op, cat, rewriter);
+  }
+};
+
+// Project a value onto the smaller pointer tile only when its repeated lanes
+// are provably identical. This is required for stores to aliased addresses.
+static bool canProjectBroadcast(Value value, ArrayRef<int64_t> shape) {
+  if (!value || cast<RankedTensorType>(value.getType()).getShape() == shape ||
+      value.getDefiningOp<triton::SplatOp>())
+    return true;
+  if (auto bc = value.getDefiningOp<triton::BroadcastOp>())
+    return bc.getSrc().getType().getShape() == shape;
+  DenseElementsAttr constant;
+  return matchPattern(value, m_Constant(&constant)) && constant.isSplat();
+}
+
+static Value projectBroadcast(Value value, ArrayRef<int64_t> shape,
+                              Location loc, PatternRewriter &rw) {
+  if (!value)
+    return {};
+  auto type = cast<RankedTensorType>(value.getType()).clone(shape);
+  if (value.getType() == type)
+    return value;
+  if (auto bc = value.getDefiningOp<triton::BroadcastOp>()) {
+    if (bc.getSrc().getType() == type)
+      return bc.getSrc();
+  }
+  if (auto splat = value.getDefiningOp<triton::SplatOp>())
+    return rw.create<triton::SplatOp>(loc, type, splat.getSrc());
+  DenseElementsAttr constant;
+  if (matchPattern(value, m_Constant(&constant)) && constant.isSplat())
+    return rw.create<arith::ConstantOp>(loc, constant.resizeSplat(type));
+  return {};
+}
+
+// For a mask broadcast across every non-repeated pointer axis, all addresses
+// share one predicate: at least one of the source mask lanes is active.
+static Value anyMaskLane(Value mask, Location loc, PatternRewriter &rw) {
+  auto type = cast<RankedTensorType>(mask.getType());
+  auto flat = rw.create<triton::ReshapeOp>(
+      loc, ArrayRef<int64_t>{type.getNumElements()}, mask, false);
+  auto reduce = rw.create<triton::ReduceOp>(loc, ValueRange{flat}, 0);
+  {
+    OpBuilder::InsertionGuard guard(rw);
+    Block &block = reduce.getCombineOp().emplaceBlock();
+    block.addArguments({rw.getI1Type(), rw.getI1Type()}, {loc, loc});
+    rw.setInsertionPointToStart(&block);
+    Value active = rw.create<arith::OrIOp>(loc, block.getArgument(0),
+                                           block.getArgument(1));
+    rw.create<triton::ReduceReturnOp>(loc, ValueRange{active});
+  }
+  return reduce->getResult(0);
+}
+
+template <typename Op> struct FoldBroadcastAccess final : OpRewritePattern<Op> {
+  using OpRewritePattern<Op>::OpRewritePattern;
+  LogicalResult matchAndRewrite(Op op, PatternRewriter &rw) const override {
+    auto ptr = op.getPtr();
+    auto castPtr = ptr.template getDefiningOp<triton::BitcastOp>();
+    auto bc = (castPtr ? castPtr.getSrc() : ptr)
+                  .template getDefiningOp<triton::BroadcastOp>();
+    if (!bc || !op.getBoundaryCheck().empty())
+      return failure();
+    Value small = bc.getSrc();
+    auto type = cast<RankedTensorType>(small.getType());
+    if (!type.hasStaticShape() || type.getEncoding() ||
+        type.getShape() == bc.getType().getShape())
+      return failure();
+    if constexpr (std::is_same_v<Op, triton::LoadOp>)
+      if (op.getIsVolatile())
+        return failure();
+    auto shape = type.getShape();
+    Location loc = op.getLoc();
+    Value mask = op.getMask();
+    bool projectMask = canProjectBroadcast(mask, shape);
+    Value sharedMask;
+    if constexpr (std::is_same_v<Op, triton::StoreOp>) {
+      if (!projectMask || !canProjectBroadcast(op.getValue(), shape))
+        return failure();
+    } else if (!projectMask) {
+      auto maskBC = mask.template getDefiningOp<triton::BroadcastOp>();
+      if (!maskBC)
+        return failure();
+      auto maskShape = maskBC.getSrc().getType().getShape();
+      for (auto [ptrSize, maskSize] : llvm::zip_equal(shape, maskShape))
+        if (ptrSize != 1 && maskSize != 1)
+          return failure();
+      sharedMask = maskBC.getSrc();
+    }
+    Value projectedMask =
+        projectMask ? projectBroadcast(mask, shape, loc, rw) : Value();
+    if (castPtr) {
+      auto castType =
+          type.clone(cast<RankedTensorType>(ptr.getType()).getElementType());
+      small = rw.create<triton::BitcastOp>(loc, castType, small);
+    }
+
+    if constexpr (std::is_same_v<Op, triton::StoreOp>) {
+      Value val = projectBroadcast(op.getValue(), shape, loc, rw);
+      auto store = rw.create<triton::StoreOp>(loc, small, val, projectedMask,
+                                              op.getBoundaryCheck(),
+                                              op.getCache(), op.getEvict());
+      copyMissingAttrs(op, store);
+      rw.eraseOp(op);
+    } else {
+      auto smallLoad = [&](OpBuilder &b, Value smallMask,
+                           Value other) -> Value {
+        auto load = b.create<triton::LoadOp>(
+            loc, small, smallMask, other, op.getBoundaryCheck(),
+            op.getPadding(), op.getCache(), op.getEvict(), false);
+        copyMissingAttrs(op, load);
+        return load;
+      };
+      Value other = op.getOther();
+      Value smallOther = projectBroadcast(other, shape, loc, rw);
+      Value loaded;
+      if (!mask || projectedMask) {
+        loaded = smallLoad(rw, projectedMask, smallOther);
+      } else {
+        Value active = anyMaskLane(sharedMask, loc, rw);
+        auto resultType = cast<RankedTensorType>(op.getType()).clone(shape);
+        auto guarded = rw.create<scf::IfOp>(
+            loc, active,
+            [&](OpBuilder &b, Location l) {
+              b.create<scf::YieldOp>(l, smallLoad(b, {}, {}));
+            },
+            [&](OpBuilder &b, Location l) {
+              Value empty = b.create<tensor::EmptyOp>(
+                  l, shape, resultType.getElementType());
+              b.create<scf::YieldOp>(l, empty);
+            });
+        loaded = guarded.getResult(0);
+      }
+      Value result = rw.create<triton::BroadcastOp>(loc, op.getType(), loaded);
+      if (mask && (!projectedMask || (other && !smallOther))) {
+        if (!other)
+          other =
+              rw.create<arith::ConstantOp>(loc, rw.getZeroAttr(op.getType()));
+        result = rw.create<arith::SelectOp>(loc, mask, result, other);
+      }
+      rw.replaceOp(op, result);
+    }
+    return success();
+  }
+};
+} // namespace
+
+void populateMemoryShapePatterns(RewritePatternSet &patterns) {
+  patterns.add<FoldBroadcastAccess<triton::LoadOp>,
+               FoldBroadcastAccess<triton::StoreOp>,
+               SplitCatAccess<triton::LoadOp>, SplitCatAccess<triton::StoreOp>>(
+      patterns.getContext());
+}
+
+} // namespace mlir::triton::memory_access

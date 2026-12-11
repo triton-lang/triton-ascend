@@ -1,5 +1,5 @@
-// RUN: triton-opt --triton-to-linalg --verify-each --split-input-file %s | FileCheck %s
-// RUN: sed 's/Ascend950PR_9579/Ascend910B2/g' %s | triton-opt --triton-to-linalg --verify-each --split-input-file | FileCheck %s
+// RUN: triton-opt --triton-memory-access --triton-to-linalg --verify-each --split-input-file %s | FileCheck %s
+// RUN: sed 's/Ascend950PR_9579/Ascend910B2/g' %s | triton-opt --triton-memory-access --triton-to-linalg --verify-each --split-input-file | FileCheck %s
 
 // The two tensor pointers are ready before the unrelated scalar read. Their
 // descriptors follow that source order, while the reads still execute in the

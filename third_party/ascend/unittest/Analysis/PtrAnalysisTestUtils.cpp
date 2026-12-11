@@ -21,7 +21,7 @@
  */
 
 #include "PtrAnalysisTestUtils.h"
-#include "TritonMemoryAccess/OpFoldResultUtils.h"
+#include "TritonMemoryAccess/Utils/OpFoldResultUtils.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "triton/Dialect/Triton/IR/Traits.h"
 #include "llvm/Support/MathExtras.h"

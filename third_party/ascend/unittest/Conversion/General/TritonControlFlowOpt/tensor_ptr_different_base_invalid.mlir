@@ -1,7 +1,7 @@
 // RUN: triton-opt --triton-control-flow-opt %s -verify-each | FileCheck %s --check-prefix=CFO
-// RUN: triton-opt --triton-control-flow-opt --triton-to-unstructure %s -verify-each | FileCheck %s --check-prefix=T2U --implicit-check-not='tensor.extract {{.*}} : tensor<4x!tt.ptr<f32>>'
-// RUN: triton-opt --triton-control-flow-opt '--triton-to-unstructure=compile-on-910-95=True compile-mode=simd_simt_template' %s -verify-each | FileCheck %s --check-prefix=T2U --implicit-check-not='tensor.extract {{.*}} : tensor<4x!tt.ptr<f32>>'
-// RUN: triton-opt --triton-control-flow-opt --triton-to-unstructure --triton-to-linalg %s -verify-each | FileCheck %s --check-prefix=LINALG --implicit-check-not='!tt.ptr' --implicit-check-not=unrealized_conversion_cast --implicit-check-not=PointerDescriptorBoundary --implicit-check-not=PointerDescriptorRebuild --implicit-check-not=PointerDescriptorOffsetForm
+// RUN: triton-opt --triton-control-flow-opt --triton-memory-access %s -verify-each | FileCheck %s --check-prefix=MEMORY --implicit-check-not='!tt.ptr' --implicit-check-not=tt.load
+// RUN: triton-opt --triton-control-flow-opt '--triton-memory-access=compile-on-910-95=true compile-mode=simd_simt_template' %s -verify-each | FileCheck %s --check-prefix=MEMORY --implicit-check-not='!tt.ptr' --implicit-check-not=tt.load
+// RUN: triton-opt --triton-control-flow-opt --triton-memory-access --triton-to-linalg %s -verify-each | FileCheck %s --check-prefix=LINALG --implicit-check-not='!tt.ptr' --implicit-check-not=unrealized_conversion_cast --implicit-check-not=PointerDescriptorBoundary --implicit-check-not=PointerDescriptorRebuild --implicit-check-not=PointerDescriptorOffsetForm
 
 module attributes {hacc.target = #hacc.target<"Ascend910B2">} {
   tt.func public @if_tensor_ptr_different_base(
@@ -45,20 +45,26 @@ module attributes {hacc.target = #hacc.target<"Ascend910B2">} {
 // CFO:       tt.load
 // CFO:       tt.store
 
-// T2U-LABEL: tt.func public @if_tensor_ptr_different_base
-// T2U-DAG:   %[[BASE0:.*]] = tt.ptr_to_int %{{.*}} : !tt.ptr<f32> -> i64
-// T2U-DAG:   %[[BASE1:.*]] = tt.ptr_to_int %{{.*}} : !tt.ptr<f32> -> i64
-// T2U:       %[[SELECTED_BASE:.*]] = arith.select %{{.*}}, %[[BASE0]], %[[BASE1]] : i64
-// T2U:       %[[SELECTED_OFFSET:.*]] = arith.select %{{.*}}, %{{.*}}, %{{.*}} : i32
-// T2U:       %[[BASE_PTR:.*]] = tt.int_to_ptr %[[SELECTED_BASE]] : i64 -> !tt.ptr<f32>
-// T2U:       tt.addptr
-// T2U:       tt.load
+// MEMORY-LABEL: tt.func public @if_tensor_ptr_different_base(
+// MEMORY-DAG: %[[ONE:.*]] = arith.constant 1 : i32
+// MEMORY-DAG: %[[TWO:.*]] = arith.constant 2 : i32
+// MEMORY-DAG: %[[RAW0:.*]] = memref.extract_aligned_pointer_as_index %arg0
+// MEMORY-DAG: %[[B0:.*]] = arith.index_cast %[[RAW0]] : index to i64
+// MEMORY-DAG: %[[RAW1:.*]] = memref.extract_aligned_pointer_as_index %arg1
+// MEMORY-DAG: %[[B1:.*]] = arith.index_cast %[[RAW1]] : index to i64
+// MEMORY: %[[BASE:.*]] = arith.select %arg3, %[[B0]], %[[B1]] : i64
+// MEMORY: %[[OFF:.*]] = arith.select %arg3, %[[ONE]], %[[TWO]] : i32
+// MEMORY: %[[PTR:.*]] = hivm.hir.pointer_cast(%[[BASE]])
+// MEMORY: %[[V:.*]] = memref.load
+// MEMORY: %[[T:.*]] = tt.splat %[[V]] : f32 -> tensor<4xf32>
+// MEMORY: bufferization.materialize_in_destination %[[T]]
+// MEMORY: tt.return
 
-// LINALG-LABEL: func.func @if_tensor_ptr_different_base
-// LINALG:       arith.select
-// LINALG:       hivm.hir.pointer_cast
-// LINALG:       %[[VIEW:.*]] = memref.reinterpret_cast {{.*}} to offset: [0], sizes: [1], strides: [1]
-// LINALG:       %[[VALUE:.*]] = memref.load %[[VIEW]]
-// LINALG:       %[[SPLAT:.*]] = linalg.fill ins(%[[VALUE]] : f32) outs({{.*}} : tensor<4xf32>) -> tensor<4xf32>
-// LINALG:       bufferization.materialize_in_destination %[[SPLAT]]
-// LINALG:       return
+// LINALG-LABEL: func.func @if_tensor_ptr_different_base(
+// LINALG: arith.select {{.*}} : i64
+// LINALG: arith.select {{.*}} : i32
+// LINALG: hivm.hir.pointer_cast
+// LINALG: %[[V:.*]] = memref.load
+// LINALG: %[[T:.*]] = linalg.fill ins(%[[V]] : f32) outs({{.*}} : tensor<4xf32>) -> tensor<4xf32>
+// LINALG: bufferization.materialize_in_destination %[[T]]
+// LINALG: return

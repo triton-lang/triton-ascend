@@ -54,8 +54,10 @@ def test_atomic_xchg(param_list):
     # Each program writes a distinct offset; no cross-program racing on the same address.
     pointer = torch.randint(low=0, high=10, size=shape, dtype=eval(f'torch.{dtype}')).npu()
     pointer_ref = val.clone()
+    old_ref = pointer.clone()
     pointer_old = torch.full_like(val, -10).npu()
 
     n_elements = shape[0] * shape[1]
     atomic_xchg[ncore, 1, 1](val, pointer, pointer_old, n_elements, BLOCK_SIZE=split_size * shape[1])
     test_common.validate_cmp(dtype, pointer, pointer_ref)
+    test_common.validate_cmp(dtype, pointer_old, old_ref)

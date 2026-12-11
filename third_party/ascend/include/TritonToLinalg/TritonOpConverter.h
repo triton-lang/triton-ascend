@@ -24,7 +24,6 @@
 #ifndef TRITON_ADAPTER_TRITONOPCONVERTER_H
 #define TRITON_ADAPTER_TRITONOPCONVERTER_H
 
-#include "TritonToLinalg/MemoryPointer.h"
 #include "TritonToLinalg/TritonToLinalgPass.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 
@@ -109,13 +108,6 @@ private:
  * Move tt.bitcast to a previous location if tt.bitcast is not directly applied
  * on function arguments
  */
-class BitcastCanonicalizer : public OpRewritePattern<triton::BitcastOp> {
-public:
-  using OpRewritePattern<triton::BitcastOp>::OpRewritePattern;
-  LogicalResult matchAndRewrite(triton::BitcastOp bitcastOp,
-                                PatternRewriter &rewriter) const override;
-};
-
 template <typename MathOp>
 class ScalarMathCanonicalizer : public OpRewritePattern<MathOp> {
 public:
@@ -166,14 +158,6 @@ public:
  * Rewrite tt.make_tensor_ptr with non-contiguous order to
  * tt.make_tensor_ptr + tt.load + tt.trans.
  */
-class MakeTensorPtrCanonicalizer
-    : public OpRewritePattern<triton::MakeTensorPtrOp> {
-public:
-  using OpRewritePattern<triton::MakeTensorPtrOp>::OpRewritePattern;
-  LogicalResult matchAndRewrite(triton::MakeTensorPtrOp op,
-                                PatternRewriter &rewriter) const override;
-};
-
 class ReduceSingleCanonicalizer : public OpRewritePattern<triton::ReduceOp> {
 public:
   using OpRewritePattern<triton::ReduceOp>::OpRewritePattern;
@@ -582,98 +566,11 @@ public:
                   ConversionPatternRewriter &rewriter) const override;
 };
 
-// These predicates select only scalar !tt.ptr<T> transports. A
-// tensor<...x!tt.ptr<T>> follows the separate tensor-pointer lowering.
-bool hasScalarPointerResult(scf::IfOp op);
-bool isScalarPointerSelect(arith::SelectOp op);
-
-// Marks an scf.if temporarily rebuilt by IfConverter. Its scalar-pointer
-// results are represented as complete i64 addresses, so only its own yields
-// require the matching pointer-to-address conversion.
-inline constexpr llvm::StringLiteral kScalarPointerCarrierBoundaryAttr =
-    "ScalarPointerCarrierBoundary";
-
-// Rebuild an scf.if with scalar-pointer results so the boundary carries
-// complete i64 addresses and reconstructs memrefs only after the join.
-// The original branch regions are moved into the new operation, preserving
-// side effects and allowing the conversion driver to rewrite each scf.yield
-// operand in place.
-//
-// Example:
-//   %base = scf.if %cond -> !tt.ptr<f32> {
-//     scf.yield %lhs : !tt.ptr<f32>
-//   } else {
-//     scf.yield %rhs : !tt.ptr<f32>
-//   }
-//   %ptr = tt.make_tensor_ptr %base, ...
-// becomes an scf.if returning i64 plus one hivm.pointer_cast after the if.
-class IfConverter : public OpConversionPattern<scf::IfOp> {
+class BitcastConverter : public OpConversionPattern<triton::BitcastOp> {
 public:
-  using OpConversionPattern<scf::IfOp>::OpConversionPattern;
-
-  LogicalResult
-  matchAndRewrite(scf::IfOp op, OpAdaptor adaptor,
-                  ConversionPatternRewriter &rewriter) const override;
-};
-
-// Convert a scalar-pointer select into a select over complete integer addresses
-// and reconstruct one memref after the selection. This handles both BlockPtr
-// bases and ordinary scalar pointers without asking the backend to merge two
-// memory objects.
-//
-// Example:
-//   %base = arith.select %cond, %lhs, %rhs : !tt.ptr<f32>
-//   %ptr = tt.make_tensor_ptr %base, ...
-// becomes:
-//   %lhs_addr = memref.extract_aligned_pointer_as_index %lhs
-//   %rhs_addr = memref.extract_aligned_pointer_as_index %rhs
-//   %selected_addr = arith.select %cond, %lhs_addr, %rhs_addr : i64
-//   %base = hivm.pointer_cast %selected_addr : i64 to memref<?xf32>
-class PointerSelectConverter : public OpConversionPattern<arith::SelectOp> {
-public:
-  PointerSelectConverter(const TypeConverter &converter, MLIRContext *context,
-                         const MemoryPointerInfos &infos,
-                         PatternBenefit benefit = PatternBenefit(1))
-      : OpConversionPattern<arith::SelectOp>(converter, context, benefit),
-        pointerInfos(infos) {}
-
-  LogicalResult
-  matchAndRewrite(arith::SelectOp op, OpAdaptor adaptor,
-                  ConversionPatternRewriter &rewriter) const override;
-
-private:
-  const MemoryPointerInfos &pointerInfos;
-};
-
-// Convert the yields of an IfConverter-created scf.if to its carrier result
-// types. In particular, a yielded scalar pointer becomes its complete i64
-// address. Yields belonging to ordinary ifs or loops are intentionally left to
-// their owning conversions.
-class YieldConverter : public OpConversionPattern<scf::YieldOp> {
-public:
-  YieldConverter(MLIRContext *context, const MemoryPointerInfos &infos,
-                 PatternBenefit benefit = PatternBenefit(1))
-      : OpConversionPattern<scf::YieldOp>(context, benefit),
-        pointerInfos(infos) {}
-
-  LogicalResult
-  matchAndRewrite(scf::YieldOp op, OpAdaptor adaptor,
-                  ConversionPatternRewriter &rewriter) const override;
-
-private:
-  const MemoryPointerInfos &pointerInfos;
-};
-
-// Compatibility entry for consumers that still lower pointer producers first.
-// The main TritonToLinalg pass materializes views at memory operations instead.
-class MakeTensorPtrConverter
-    : public OpConversionPattern<triton::MakeTensorPtrOp> {
-public:
-  using OpConversionPattern<triton::MakeTensorPtrOp>::OpConversionPattern;
-
-  LogicalResult
-  matchAndRewrite(triton::MakeTensorPtrOp op, OpAdaptor adaptor,
-                  ConversionPatternRewriter &rewriter) const override;
+  using OpConversionPattern<triton::BitcastOp>::OpConversionPattern;
+  LogicalResult matchAndRewrite(triton::BitcastOp op, OpAdaptor adaptor,
+                                ConversionPatternRewriter &rewriter) const override;
 };
 
 class TransposeConverter : public OpConversionPattern<triton::TransOp> {
@@ -683,21 +580,6 @@ public:
   LogicalResult
   matchAndRewrite(triton::TransOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override;
-};
-
-class BitcastConverter : public OpConversionPattern<triton::BitcastOp> {
-public:
-  BitcastConverter(MLIRContext *context, const MemoryPointerInfos &infos,
-                   PatternBenefit benefit = PatternBenefit(1))
-      : OpConversionPattern<triton::BitcastOp>(context, benefit),
-        pointerInfos(infos) {}
-
-  LogicalResult
-  matchAndRewrite(triton::BitcastOp op, OpAdaptor adaptor,
-                  ConversionPatternRewriter &rewriter) const override;
-
-private:
-  const MemoryPointerInfos &pointerInfos;
 };
 
 class TritonMulhiuiConverter : public OpConversionPattern<triton::MulhiUIOp> {
@@ -757,34 +639,6 @@ struct DotScaledConverter : public OpConversionPattern<triton::DotScaledOp> {
 
   LogicalResult
   matchAndRewrite(triton::DotScaledOp op, OpAdaptor adaptor,
-                  ConversionPatternRewriter &rewriter) const override;
-};
-
-class PtrToIntConverter : public OpConversionPattern<triton::PtrToIntOp> {
-public:
-  // The context-only entry consumes a previously converted descriptor.
-  explicit PtrToIntConverter(MLIRContext *context,
-                             PatternBenefit benefit = PatternBenefit(1))
-      : OpConversionPattern<triton::PtrToIntOp>(context, benefit) {}
-
-  PtrToIntConverter(MLIRContext *context, const MemoryPointerInfos &infos,
-                    PatternBenefit benefit = PatternBenefit(1))
-      : OpConversionPattern<triton::PtrToIntOp>(context, benefit),
-        pointerInfos(&infos) {}
-
-  LogicalResult
-  matchAndRewrite(triton::PtrToIntOp op, OpAdaptor adaptor,
-                  ConversionPatternRewriter &rewriter) const override;
-
-private:
-  const MemoryPointerInfos *pointerInfos = nullptr;
-};
-
-class IntToPtrConverter : public OpConversionPattern<triton::IntToPtrOp> {
-public:
-  using OpConversionPattern<triton::IntToPtrOp>::OpConversionPattern;
-  LogicalResult
-  matchAndRewrite(triton::IntToPtrOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override;
 };
 

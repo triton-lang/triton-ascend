@@ -1,0 +1,73 @@
+// RUN: triton-opt '--triton-memory-access=compile-on-910-95=true compile-mode=simd_simt_template' %s --split-input-file | FileCheck %s
+// RUN: triton-opt '--triton-memory-access=compile-on-910-95=true compile-mode=simd_simt_template' --triton-to-linalg=compile-on-910-95=true --split-input-file %s | FileCheck %s --check-prefix=LINALG
+
+// CHECK-LABEL: tt.func public @triton_indirect_store_kernel(
+// CHECK: memref.copy {{.*}} to memref<32xi64>
+// CHECK: %[[ROW:.*]] = arith.muli {{.*}} : tensor<8x1xi32>
+// CHECK: %[[EXT:.*]] = arith.extsi %[[ROW]] : tensor<8x1xi32> to tensor<8x1xi64>
+// CHECK: %[[ROWS:.*]] = tt.broadcast %[[EXT]] {{.*}}tensor<8x32xi64>
+// CHECK: %[[COLS:.*]] = tt.broadcast {{.*}}tensor<8x32xi64>
+// CHECK: %[[ADDR:.*]] = arith.addi %[[ROWS]], %[[COLS]] : tensor<8x32xi64>
+// CHECK: %[[VALUES:.*]] = func.call @triton_indirect_load(%arg2, %[[ADDR]])
+// CHECK: %[[EXP:.*]] = math.exp %[[VALUES]] : tensor<8x32xf32>
+// CHECK: %[[OUT:.*]] = arith.addi {{.*}} : tensor<8x32xi64>
+// CHECK: func.call @triton_indirect_store(%arg0, %[[OUT]], %[[EXP]])
+// CHECK: tt.return
+tt.func public @triton_indirect_store_kernel(%arg0: !tt.ptr<f32>, %arg1: !tt.ptr<i64>, %arg2: !tt.ptr<f32>, %arg3: i32) attributes {noinline = false} {
+  %cst = arith.constant dense<32> : tensor<8x1xi32>
+  %c8_i32 = arith.constant 8 : i32
+  %0 = tt.get_program_id x : i32
+  %1 = arith.muli %0, %c8_i32 : i32
+  %2 = tt.make_range {end = 8 : i32, start = 0 : i32} : tensor<8xi32>
+  %3 = tt.splat %1 : i32 -> tensor<8xi32>
+  %4 = arith.addi %3, %2 : tensor<8xi32>
+  %5 = tt.make_range {end = 32 : i32, start = 0 : i32} : tensor<32xi32>
+  %6 = tt.splat %arg1 : !tt.ptr<i64> -> tensor<32x!tt.ptr<i64>>
+  %7 = tt.addptr %6, %5 : tensor<32x!tt.ptr<i64>>, tensor<32xi32>
+  %8 = tt.load %7 : tensor<32x!tt.ptr<i64>>
+  %9 = tt.expand_dims %2 {axis = 1 : i32} : tensor<8xi32> -> tensor<8x1xi32>
+  %10 = tt.splat %arg3 : i32 -> tensor<8x1xi32>
+  %11 = arith.muli %9, %10 : tensor<8x1xi32>
+  %12 = tt.expand_dims %8 {axis = 0 : i32} : tensor<32xi64> -> tensor<1x32xi64>
+  %13 = arith.extsi %11 : tensor<8x1xi32> to tensor<8x1xi64>
+  %14 = tt.broadcast %13 : tensor<8x1xi64> -> tensor<8x32xi64>
+  %15 = tt.broadcast %12 : tensor<1x32xi64> -> tensor<8x32xi64>
+  %16 = arith.addi %14, %15 : tensor<8x32xi64>
+  %17 = tt.splat %arg2 : !tt.ptr<f32> -> tensor<8x32x!tt.ptr<f32>>
+  %18 = tt.addptr %17, %16 : tensor<8x32x!tt.ptr<f32>>, tensor<8x32xi64>
+  %19 = tt.load %18 : tensor<8x32x!tt.ptr<f32>>
+  %20 = math.exp %19 : tensor<8x32xf32>
+  %21 = tt.expand_dims %4 {axis = 1 : i32} : tensor<8xi32> -> tensor<8x1xi32>
+  %22 = arith.muli %21, %cst : tensor<8x1xi32>
+  %23 = arith.extsi %22 : tensor<8x1xi32> to tensor<8x1xi64>
+  %24 = tt.broadcast %23 : tensor<8x1xi64> -> tensor<8x32xi64>
+  %25 = arith.addi %24, %15 : tensor<8x32xi64>
+  %26 = tt.splat %arg0 : !tt.ptr<f32> -> tensor<8x32x!tt.ptr<f32>>
+  %27 = tt.addptr %26, %25 : tensor<8x32x!tt.ptr<f32>>, tensor<8x32xi64>
+  tt.store %27, %20 : tensor<8x32x!tt.ptr<f32>>
+  tt.return
+}
+
+// CHECK-LABEL: tt.func public @triton_indirect_store_int_to_ptr_kernel(
+// CHECK: %[[ADDR:.*]] = arith.constant 1024 : i64
+// CHECK: %[[P:.*]] = hivm.hir.pointer_cast(%[[ADDR]])
+// CHECK: %[[OUT:.*]] = memref.reinterpret_cast %[[P]] to offset: [32], sizes: [8], strides: [1]
+// CHECK: bufferization.materialize_in_destination {{.*}} in writable %[[OUT]]
+// LINALG-LABEL: func.func @triton_indirect_store_int_to_ptr_kernel(
+// LINALG: %[[ADDR:.*]] = arith.constant 1024 : i64
+// LINALG: %[[P:.*]] = hivm.hir.pointer_cast(%[[ADDR]])
+// LINALG: %[[OUT:.*]] = memref.reinterpret_cast %[[P]] to offset: [32], sizes: [8], strides: [1]
+// LINALG: bufferization.materialize_in_destination {{.*}} in writable %[[OUT]]
+tt.func public @triton_indirect_store_int_to_ptr_kernel(%arg0: !tt.ptr<i64>, %arg1: !tt.ptr<f32>) {
+  %base_i64 = arith.constant 1024 : i64
+  %base = tt.int_to_ptr %base_i64 : i64 -> !tt.ptr<f32>
+  %cst = arith.constant dense<32> : tensor<8xi32>
+  %range = tt.make_range {end = 8 : i32, start = 0 : i32} : tensor<8xi32>
+  %idx = arith.addi %range, %cst : tensor<8xi32>
+  %base_splat = tt.splat %base : !tt.ptr<f32> -> tensor<8x!tt.ptr<f32>>
+  %ptr = tt.addptr %base_splat, %idx : tensor<8x!tt.ptr<f32>>, tensor<8xi32>
+  %val = tt.load %arg1 : !tt.ptr<f32>
+  %val_splat = tt.splat %val : f32 -> tensor<8xf32>
+  tt.store %ptr, %val_splat : tensor<8x!tt.ptr<f32>>
+  tt.return
+}

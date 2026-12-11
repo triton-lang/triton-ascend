@@ -1,4 +1,4 @@
-// RUN: triton-opt --triton-to-linalg='global-kernel=false enable-select-analysis=true' %s -verify-each | FileCheck %s
+// RUN: triton-opt --triton-memory-access --triton-to-linalg=global-kernel=false %s -verify-each | FileCheck %s
 // A safety select must remain before the protected operation, without a
 // slice/insert copy. Ordinary structured selects retain existing lowering.
 // CHECK-LABEL: func.func @safe_input

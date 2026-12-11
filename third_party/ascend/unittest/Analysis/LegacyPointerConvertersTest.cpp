@@ -49,7 +49,7 @@ protected:
 
   LogicalResult lower(ModuleOp module) {
     PassManager manager(&context);
-    // Exercise the unchanged caller of the context-only legacy constructors.
+    // Exercise the isolated legacy TLA memory patterns through their caller.
     manager.addPass(triton::createTLAToLinalgPass());
     manager.addPass(createCanonicalizerPass());
     return manager.run(module);

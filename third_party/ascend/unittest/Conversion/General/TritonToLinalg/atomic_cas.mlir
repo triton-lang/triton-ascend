@@ -1,4 +1,4 @@
-// RUN: triton-opt --triton-to-linalg --split-input-file %s | FileCheck %s
+// RUN: triton-opt --triton-memory-access --triton-to-linalg --split-input-file %s | FileCheck %s
 
 // tt.atomic_cas must lower to a single hfusion.atomic_cas.
 // When the CAS result is used, keep it as the op result (old value) — do not

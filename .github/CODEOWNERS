@@ -58,9 +58,6 @@ third_party/ascend/patch/ @LH-123L @hongziqi @insanecoder-zzj @zhanwei33
 # ascend dialect
 third_party/ascend/include/Dialect @KanuaK @hongziqi @WuTYSFG @insanecoder-zzj @zhanwei33
 third_party/ascend/lib/Dialect @KanuaK @hongziqi @WuTYSFG @insanecoder-zzj @zhanwei33
-# discrete mask access conversion
-third_party/ascend/include/DiscreteMaskAccessConversion @hongziqi @WuTYSFG @insanecoder-zzj @zhanwei33
-third_party/ascend/lib/DiscreteMaskAccessConversion @hongziqi @WuTYSFG @insanecoder-zzj @zhanwei33
 # ssbuffer
 third_party/ascend/include/DynamicCVPipeline @Skyminers @olivervnc @insanecoder-zzj @zhanwei33
 third_party/ascend/lib/DynamicCVPipeline @Skyminers @olivervnc @insanecoder-zzj @zhanwei33
@@ -73,12 +70,9 @@ third_party/ascend/lib/TritonToGraph @zhanwei33 @KanuaK @insanecoder-zzj
 # linalg
 third_party/ascend/include/TritonToLinalg @KanuaK @WuTYSFG @hongziqi @elstainniles @insanecoder-zzj @zhanwei33
 third_party/ascend/lib/TritonToLinalg @KanuaK @WuTYSFG @hongziqi @elstainniles @insanecoder-zzj @zhanwei33
-# structured
-third_party/ascend/include/TritonToStructured @elstainniles @KanuaK @insanecoder-zzj @zhanwei33
-third_party/ascend/lib/TritonToStructured @elstainniles @KanuaK @insanecoder-zzj @zhanwei33
-# unstructured
-third_party/ascend/include/TritonToUnstructure @KanuaK @hongziqi @elstainniles @insanecoder-zzj @zhanwei33
-third_party/ascend/lib/TritonToUnstructure @KanuaK @hongziqi @elstainniles @insanecoder-zzj @zhanwei33
+# memory lowering
+third_party/ascend/include/TritonMemoryAccess @KanuaK @hongziqi @elstainniles @insanecoder-zzj @zhanwei33
+third_party/ascend/lib/TritonMemoryAccess @KanuaK @hongziqi @elstainniles @insanecoder-zzj @zhanwei33
 # annotation hfusion hivm llvm
 third_party/ascend/include/TritonToAnnotation @WuTYSFG @KanuaK @insanecoder-zzj @zhanwei33
 third_party/ascend/lib/TritonToAnnotation @WuTYSFG @KanuaK @insanecoder-zzj @zhanwei33
@@ -93,6 +87,7 @@ third_party/ascend/language/tla @patchliu @insanecoder-zzj @zhanwei33
 third_party/ascend/unittest/tla_ut @patchliu @insanecoder-zzj @zhanwei33
 third_party/ascend/include/TritonToLinalg/TLAToLinalgPass.h @patchliu @insanecoder-zzj @zhanwei33
 third_party/ascend/lib/TritonToLinalg/TLAToLinalgPass.cpp @patchliu @insanecoder-zzj @zhanwei33
+third_party/ascend/lib/TritonToLinalg/LegacyTLA @patchliu @insanecoder-zzj @zhanwei33
 
 # -----------
 # gluon

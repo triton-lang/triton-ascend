@@ -1,16 +1,19 @@
-// RUN: triton-opt %s --triton-to-unstructure='compile-on-910-95=true compile-mode=simd_simt_template' \
-// RUN:                --triton-to-linalg='compile-on-910-95=true compile-mode=simd_simt_template' --split-input-file \
-// RUN: | FileCheck %s
+// RUN: triton-opt %s '--triton-memory-access=compile-on-910-95=true compile-mode=simd_simt_template' --triton-to-linalg=compile-on-910-95=true --split-input-file | FileCheck %s
 
 // -----
-// Adjacent 16-f32 tiles form a small contiguous DMA. The pass should merge
-// 16 tiles per program, drop the all-true tile mask, and record the launch-grid
-// shrink metadata on the tile program-id axis.
+// A grid of 32 original programs contains two groups of 16 tiles. With
+// bound 256, the second group's 16x16 source and destination must be empty.
 // CHECK-LABEL: module attributes {hacc.coalesce_axis = 0 : i32, hacc.coalesce_factor = 16 : i32
 // CHECK-LABEL: func.func @chunk_coalesce_simple
-// CHECK: memref.reinterpret_cast
-// CHECK-SAME: sizes: [16, 16]
-// CHECK: memref.copy
+// CHECK: %[[ORIGIN:.*]] = arith.muli %arg7, %c256_i32 : i32
+// CHECK: %[[ACTIVE:.*]] = arith.cmpi slt, %[[ORIGIN]], %c256_i32 : i32
+// CHECK-DAG: {{arith.(index_castui|select)}} %[[ACTIVE]]
+// CHECK-DAG: %[[SRC:.*]] = memref.reinterpret_cast %arg2 {{.*}} sizes: [16, 16], strides: [16, 1]
+// CHECK: %[[SRC_PART:.*]] = memref.subview %[[SRC]][0, 0] [%[[EXT:[a-zA-Z0-9_]+]], %[[EXT]]] [1, 1]
+// CHECK: memref.copy %[[SRC_PART]],
+// CHECK: %[[DST:.*]] = memref.reinterpret_cast %arg3 {{.*}} sizes: [16, 16], strides: [16, 1]
+// CHECK: %[[DST_PART:.*]] = memref.subview %[[DST]][0, 0] [%[[EXT]], %[[EXT]]] [1, 1]
+// CHECK: bufferization.materialize_in_destination {{.*}} in writable %[[DST_PART]]
 module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
   tt.func public @chunk_coalesce_simple(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32},
                                              %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
@@ -126,7 +129,13 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
 // CHECK-NOT: hacc.coalesce_factor
 // CHECK-LABEL: func.func @tile_chunk_reads_num_programs
 // CHECK-NOT: sizes: [16, 16]
-// CHECK: sizes: [16]
+// CHECK: %[[OFF:.*]] = arith.addi {{.*}} : tensor<16xi32>
+// CHECK: %[[GRID:.*]] = linalg.fill ins(%arg4 : i32) {{.*}}tensor<16xi32>
+// CHECK: %[[GUARD_OFF:.*]] = arith.addi %[[OFF]], %[[GRID]] : tensor<16xi32>
+// CHECK: %[[MASK:.*]] = arith.cmpi slt, %[[GUARD_OFF]], {{.*}} : tensor<16xi32>
+// CHECK: %[[ADDR:.*]] = arith.extsi %[[OFF]] : tensor<16xi32> to tensor<16xi64>
+// CHECK: %[[VAL:.*]] = call @triton_indirect_load(%arg2, %[[ADDR]], %[[MASK]], {{.*}}) {{.*}} -> tensor<16xf32>
+// CHECK: call @triton_indirect_store(%arg3, %[[ADDR]], %[[VAL]], %[[MASK]])
 module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
   tt.func public @tile_chunk_reads_num_programs(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32},
                                                 %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
@@ -191,7 +200,12 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
 // CHECK-NOT: hacc.coalesce_factor
 // CHECK-LABEL: func.func @tile_chunk_skip_2d_dynamic_boundary
 // CHECK-NOT: tensor<2x256x256
-// CHECK: memref.copy
+// CHECK: arith.cmpi slt, {{.*}} : tensor<256x1xi32>
+// CHECK: arith.cmpi slt, {{.*}} : tensor<1x256xi32>
+// CHECK: %[[MASK:.*]] = arith.andi {{.*}} : tensor<256x256xi1>
+// CHECK: %[[ADDR:.*]] = arith.extsi {{.*}} : tensor<256x256xi32> to tensor<256x256xi64>
+// CHECK: %[[VAL:.*]] = call @triton_indirect_load(%arg2, %[[ADDR]], %[[MASK]], {{.*}}) {{.*}} -> tensor<256x256xf32>
+// CHECK: call @triton_indirect_store(%arg3, %[[ADDR]], %[[VAL]], %[[MASK]])
 module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
   tt.func public @tile_chunk_skip_2d_dynamic_boundary(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32},
                                                       %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32},
@@ -358,9 +372,8 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
 }
 
 // -----
-// The two same-axis program-id values are canonicalized to one launch argument
-// by the preceding Unstructure stage.  Keep the original Chunk behavior:
-// operate on that canonical single seed.
+// Separate reads of the x program ID denote the same launch coordinate.
+// Both source and destination must use the remapped group of sixteen tiles.
 // CHECK-LABEL: module attributes {hacc.coalesce_axis = 0 : i32, hacc.coalesce_factor = 16 : i32
 // CHECK-LABEL: func.func @tile_chunk_duplicate_pid
 // CHECK: memref.reinterpret_cast

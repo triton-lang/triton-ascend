@@ -2595,11 +2595,28 @@ def acosh(arg0, _semantic=None):
             (core.dtype("fp32"), ): ("__hmf_acosh_fp32", core.dtype("fp32")),
         }, is_pure=True, workspace=(1, core.float32, True), _semantic=_semantic)
     else:
-        arg0 = _semantic.to_tensor(arg0)
-        tmp = _semantic.sub(_semantic.mul(arg0, arg0, True), 1.0, True)
-        sqrt_res = core.tensor(_semantic.builder.create_sqrt(tmp.handle), tmp.type)
-        sum_res = _semantic.add(arg0, sqrt_res, True)
-        return core.tensor(_semantic.builder.create_log(sum_res.handle), sum_res.type)
+        original_dtype = arg0.dtype
+        x = _semantic.cast(arg0, core.float32) if original_dtype != core.float32 else arg0
+        one = _semantic.full(x.shape, 1.0, core.float32)
+        large_thresh = _semantic.full(x.shape, 16384.0, core.float32)
+        ln2 = _semantic.full(x.shape, 0.6931471805599453, core.float32)
+        is_large = _semantic.greater_than(x, large_thresh)
+        # For x > 2^14, acosh(x) = ln(x) + ln(2) to full fp32 precision without x*x overflow.
+        safe_x = _semantic.where(is_large, one, x)
+        diff = _semantic.sub(safe_x, one, True)
+        summ = _semantic.add(safe_x, one, True)
+        prod = _semantic.mul(diff, summ, True)
+        sqrt_res = core.tensor(_semantic.builder.create_sqrt(prod.handle), prod.type)
+        normal_sum = _semantic.add(safe_x, sqrt_res, True)
+        normal_res = core.tensor(_semantic.builder.create_log(normal_sum.handle), normal_sum.type)
+        large_res = _semantic.add(core.tensor(_semantic.builder.create_log(x.handle), x.type), ln2, True)
+        res = _semantic.where(is_large, large_res, normal_res)
+        is_invalid = _semantic.less_than(x, one)
+        nan_val = _semantic.full(x.shape, float("nan"), core.float32)
+        res = _semantic.where(is_invalid, nan_val, res)
+        if original_dtype != core.float32:
+            res = _semantic.cast(res, original_dtype)
+        return res
 
 
 @core.builtin
@@ -2620,11 +2637,32 @@ def asinh(arg0, _semantic=None):
             (core.dtype("fp32"), ): ("__hmf_asinh_fp32", core.dtype("fp32")),
         }, is_pure=True, workspace=(1, core.float32, True), _semantic=_semantic)
     else:
-        arg0 = _semantic.to_tensor(arg0)
-        tmp = _semantic.add(_semantic.mul(arg0, arg0, True), 1.0, True)
+        original_dtype = arg0.dtype
+        x = _semantic.cast(arg0, core.float32) if original_dtype != core.float32 else arg0
+        abs_x = math.abs(x, _semantic=_semantic)
+        zero = _semantic.full(x.shape, 0.0, core.float32)
+        one = _semantic.full(x.shape, 1.0, core.float32)
+        small_thresh = _semantic.full(x.shape, 2e-4, core.float32)
+        large_thresh = _semantic.full(x.shape, 16384.0, core.float32)
+        ln2 = _semantic.full(x.shape, 0.6931471805599453, core.float32)
+        is_large = _semantic.greater_than(abs_x, large_thresh)
+        is_small = _semantic.less_than(abs_x, small_thresh)
+        # Use odd symmetry on |x| to prevent catastrophic cancellation for negative inputs
+        # and ln(|x|) + ln(2) for |x| > 2^14 to avoid x*x overflow.
+        safe_abs = _semantic.where(is_large, one, abs_x)
+        tmp = _semantic.add(_semantic.mul(safe_abs, safe_abs, True), one, True)
         sqrt_res = core.tensor(_semantic.builder.create_sqrt(tmp.handle), tmp.type)
-        sum_res = _semantic.add(arg0, sqrt_res, True)
-        return core.tensor(_semantic.builder.create_log(sum_res.handle), sum_res.type)
+        normal_sum = _semantic.add(safe_abs, sqrt_res, True)
+        normal_mag = core.tensor(_semantic.builder.create_log(normal_sum.handle), normal_sum.type)
+        large_mag = _semantic.add(core.tensor(_semantic.builder.create_log(abs_x.handle), abs_x.type), ln2, True)
+        mag = _semantic.where(is_large, large_mag, normal_mag)
+        mag = _semantic.where(is_small, abs_x, mag)
+        neg_mag = _semantic.sub(zero, mag, True)
+        res = _semantic.where(_semantic.less_than(x, zero), neg_mag, mag)
+        res = _semantic.where(_semantic.equal(x, zero), x, res)
+        if original_dtype != core.float32:
+            res = _semantic.cast(res, original_dtype)
+        return res
 
 
 @core.builtin

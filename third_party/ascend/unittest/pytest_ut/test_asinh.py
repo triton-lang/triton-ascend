@@ -56,3 +56,27 @@ def test_asinh_special(param_list):
     y_cal = torch.zeros_like(y_ref)
     triton_asinh[1, 1, 1](x0, y_cal, x0.shape[0], x0.shape[0])
     test_common.validate_cmp(dtype, y_cal, y_ref)
+
+
+@pytest.mark.parametrize('dtype', ['float32', 'float16', 'bfloat16'])
+def test_asinh_negative_and_large_boundaries(dtype):
+    torch_dtype = getattr(torch, dtype)
+    if dtype == 'float16':
+        vals = [
+            -1000.0, -300.0, -64.0, -16.0, -1e-4, -0.0, 0.0, 1e-4, 16.0, 64.0, 300.0, 1000.0,
+            float('-inf'),
+            float('inf'),
+            float('nan'), 1.0
+        ]
+    else:
+        vals = [
+            -1e20, -1000.0, -64.0, -16.0, -1e-4, -0.0, 0.0, 1e-4, 16.0, 64.0, 1000.0, 1e20,
+            float('-inf'),
+            float('inf'),
+            float('nan'), 1.0
+        ]
+    x0 = torch.tensor(vals, dtype=torch_dtype).npu()
+    y_ref = torch.asinh(x0.cpu()).npu()
+    y_cal = torch.empty_like(y_ref)
+    triton_asinh[1, 1, 1](x0, y_cal, x0.shape[0], x0.shape[0])
+    test_common.validate_cmp(dtype, y_cal, y_ref)

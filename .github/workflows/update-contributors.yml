@@ -1,0 +1,49 @@
+name: Update contributors
+
+on:
+  schedule:
+    - cron: '17 1 * * 1'
+  workflow_dispatch:
+
+concurrency:
+  group: update-contributors
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Update contributor tables from merged pull requests
+        uses: actions/github-script@v7
+        with:
+          retries: 3
+          script: |
+            const update = require('./.github/workflows/scripts/update-contributors.js');
+            await update(github, context.repo);
+
+      - name: Create or update the documentation pull request
+        uses: peter-evans/create-pull-request@98357b18bf14b5342f975ff684046ec3b2a07725 # v8.0.0
+        with:
+          branch: automation/update-contributors
+          base: ${{ github.event.repository.default_branch }}
+          title: '[Docs](chore) Update contributors'
+          commit-message: '[Docs](chore) Update contributors'
+          author: 'github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>'
+          signoff: true
+          body: |
+            Update the contributor tables in the repository root and the English and Chinese docs.
+            Each GitHub entry links to the author's earliest merged pull request across all branches
+            and uses its UTC merge date. Each page retains its historical Gitee and GitCode entries.
+          add-paths: |
+            CONTRIBUTOR.md
+            docs/en/community/CONTRIBUTOR.md
+            docs/zh/community/CONTRIBUTOR.md

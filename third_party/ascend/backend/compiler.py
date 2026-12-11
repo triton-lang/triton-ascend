@@ -1589,7 +1589,7 @@ class NPUOptions:
     vf_fusion_mode: str = None
     enable_ubuf_saving: bool = None
     disable_size_align_for_cast: bool = None
-    enable_preload: bool = None
+    enable_preload: bool = True
     enable_auto_bind_sub_block: bool = None
     disable_tightly_coupled_buffer_reuse: bool = False
     enable_hivm_auto_cv_balance: bool = None
@@ -1614,7 +1614,7 @@ class NPUOptions:
     tile_mix_cube_loop: int = None
     disable_auto_inject_block_sync: bool = None
     enable_mixed_cv: bool = None
-    enable_dynamic_cv_pipeline: bool = None
+    enable_dynamic_cv_pipeline: bool = False
     enable_outer_main_loop: bool = False
     enable_tla_mode: bool = field(default=False, init=False)
     enable_cube_block_merge: bool = False

@@ -27,6 +27,17 @@ import test_common
 
 
 @triton.jit
+def kernel_select_empty_suffix(QK_ptr, Other_ptr, Output_ptr, BLOCK: tl.constexpr):
+    rows = tl.arange(0, 4)
+    cols = tl.arange(0, BLOCK)
+    offs = rows[:, None] * BLOCK + cols[None, :]
+    qk = tl.load(QK_ptr + offs)
+    other = tl.load(Other_ptr + offs)
+    selected = tl.where(cols[None, :] > BLOCK - 1, qk, other)
+    tl.store(Output_ptr + offs, selected)
+
+
+@triton.jit
 def kernel_cal_select_mask_bool(
     Output_ptr,
     Indices_ptr,
@@ -436,3 +447,14 @@ def test_select_analysis(param_list):
     qk_ref = torch_cal_select_mask(qk, other, indices_tensor)
     kernel_cal_select_mask[(1, )](qk, other, qk_cal, indices_tensor, qk.stride(0), SEQ_LEN * SEQ_LEN, SEQ_LEN)
     test_common.validate_cmp(dtype, qk_cal, qk_ref)
+
+
+def test_select_analysis_empty_suffix():
+    block = 64
+    qk = torch.randn((4, block), dtype=torch.float32, device="npu")
+    other = torch.randn_like(qk)
+    output = torch.empty_like(qk)
+
+    kernel_select_empty_suffix[(1, )](qk, other, output, BLOCK=block)
+
+    test_common.validate_cmp("float32", output, other)

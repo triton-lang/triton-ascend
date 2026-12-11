@@ -6,10 +6,10 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/BuiltinAttributes.h"
-#include "mlir/Interfaces/FunctionInterfaces.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/OwningOpRef.h"
 #include "mlir/IR/PatternMatch.h"
+#include "mlir/Interfaces/FunctionInterfaces.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
@@ -649,8 +649,8 @@ matchTiledRange2DImpl(Operation *operation) {
     if (auto divMatch = matchZeroBasedRangeDiv(core)) {
       if (foundRow)
         return std::nullopt;
-      if (matchedRange &&
-          (matchedRange != divMatch->first || matchedDivisor != divMatch->second))
+      if (matchedRange && (matchedRange != divMatch->first ||
+                           matchedDivisor != divMatch->second))
         return std::nullopt;
       matchedRange = divMatch->first;
       matchedDivisor = divMatch->second;
@@ -661,8 +661,8 @@ matchTiledRange2DImpl(Operation *operation) {
     if (auto modMatch = matchZeroBasedRangeMod(core)) {
       if (foundCol)
         return std::nullopt;
-      if (matchedRange &&
-          (matchedRange != modMatch->first || matchedDivisor != modMatch->second))
+      if (matchedRange && (matchedRange != modMatch->first ||
+                           matchedDivisor != modMatch->second))
         return std::nullopt;
       matchedRange = modMatch->first;
       matchedDivisor = modMatch->second;

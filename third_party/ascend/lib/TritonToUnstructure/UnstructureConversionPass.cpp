@@ -414,9 +414,17 @@ static Value stripBroadcastOp(Value v) {
   return v;
 }
 
-// Value of a (broadcast) integer tensor constant whose lanes are all equal.
+// Value of a (broadcast / splat) integer tensor constant whose lanes are all
+// equal.
 static std::optional<int64_t> getUniformIntConstant(Value v) {
-  auto constOp = stripBroadcastOp(v).getDefiningOp<arith::ConstantOp>();
+  v = stripBroadcastOp(v);
+  if (auto splat = v.getDefiningOp<triton::SplatOp>()) {
+    auto cst = splat.getSrc().getDefiningOp<arith::ConstantIntOp>();
+    if (!cst)
+      return std::nullopt;
+    return cst.value().getSExtValue();
+  }
+  auto constOp = v.getDefiningOp<arith::ConstantOp>();
   if (!constOp)
     return std::nullopt;
   auto attr = dyn_cast<DenseIntElementsAttr>(constOp.getValue());
@@ -466,15 +474,32 @@ static Value getRowIndexTensor(Value rowTerm, int64_t &rowStride) {
 
 // Matches ptr = base + idx[:, None] * ROW + cols[None, :] of a tile with
 // `shape` = {rows, cols}: yields the scalar base pointer, the 1-D row-index
-// tensor and ROW.
+// tensor and ROW. The source expression parses left-associatively into
+// nested tt.addptrs and triton may or may not fold them into a single
+// tt.addptr over an arith.addi, so the whole tt.addptr chain is walked and
+// every additive offset term is collected.
 static bool matchRowWiseAccess(Value ptr, ArrayRef<int64_t> shape, Type elemTy,
                                Value &base, Value &idx, int64_t &rowStride) {
   int64_t rows = shape[0];
   int64_t cols = shape[1];
-  auto addPtr = ptr.getDefiningOp<triton::AddPtrOp>();
-  if (!addPtr)
-    return false;
-  base = addPtr.getPtr();
+
+  SmallVector<Value, 4> terms;
+  Value cur = ptr;
+  while (auto addPtr = cur.getDefiningOp<triton::AddPtrOp>()) {
+    SmallVector<Value, 4> stack{addPtr.getOffset()};
+    while (!stack.empty()) {
+      Value v = stack.pop_back_val();
+      if (auto add = v.getDefiningOp<arith::AddIOp>()) {
+        stack.push_back(add.getLhs());
+        stack.push_back(add.getRhs());
+      } else {
+        terms.push_back(v);
+      }
+    }
+    cur = addPtr.getPtr();
+  }
+
+  base = cur;
   if (isa<RankedTensorType>(base.getType())) {
     auto splat = stripBroadcastOp(base).getDefiningOp<triton::SplatOp>();
     if (!splat)
@@ -485,23 +510,30 @@ static bool matchRowWiseAccess(Value ptr, ArrayRef<int64_t> shape, Type elemTy,
   if (!ptrTy || ptrTy.getPointeeType() != elemTy)
     return false;
 
-  auto add = addPtr.getOffset().getDefiningOp<arith::AddIOp>();
-  if (!add)
-    return false;
-  Value rowTerm = nullptr;
+  Value rowIdx = nullptr;
   bool foundCols = false;
-  for (Value operand : {add.getLhs(), add.getRhs()}) {
-    if (isColumnRange(operand, cols)) {
+  for (Value term : terms) {
+    if (isColumnRange(term, cols)) {
+      if (foundCols)
+        return false;
       foundCols = true;
-    } else {
-      rowTerm = operand;
+      continue;
     }
+    int64_t stride = 0;
+    if (Value t = getRowIndexTensor(term, stride)) {
+      if (rowIdx)
+        return false;
+      rowIdx = t;
+      rowStride = stride;
+      continue;
+    }
+    return false;
   }
-  if (!foundCols || !rowTerm)
+  if (!foundCols || !rowIdx)
     return false;
 
-  idx = getRowIndexTensor(rowTerm, rowStride);
-  auto idxTy = idx ? dyn_cast<RankedTensorType>(idx.getType()) : RankedTensorType();
+  idx = rowIdx;
+  auto idxTy = dyn_cast<RankedTensorType>(idx.getType());
   if (!idxTy || idxTy.getRank() != 1 || idxTy.getShape()[0] != rows ||
       !(idxTy.getElementType().isInteger(32) ||
         idxTy.getElementType().isInteger(64)))
@@ -564,35 +596,40 @@ static Value makeSkippableRowIndex(PatternRewriter &rewriter, Location loc,
 static LogicalResult
 tryRewriteEmbeddingGather(triton::LoadOp op, PatternRewriter &rewriter) {
   Location loc = op.getLoc();
+  auto fail = [&](StringRef why) {
+    LLVM_DEBUG(llvm::dbgs()
+               << "embedding_gather rewrite skipped: " << why << "\n";);
+    return failure();
+  };
   // `other` is applied with a select after the gather; cache hints have no
   // counterpart.
   if (op.getIsVolatile() || op.getCache() != triton::CacheModifier::NONE || op.getEvict() != triton::EvictionPolicy::NORMAL)
-    return failure();
+    return fail("volatile / cache / eviction hint");
 
   auto resTy = dyn_cast<RankedTensorType>(op.getType());
   if (!resTy || resTy.getRank() != 2 || !resTy.hasStaticShape())
-    return failure();
+    return fail("result is not a static 2-D tile");
   Type elemTy = resTy.getElementType();
   if (!isGatherScatterElemTy(elemTy))
-    return failure();
+    return fail("element type outside the template set");
   int64_t rows = resTy.getShape()[0];
   int64_t cols = resTy.getShape()[1];
   if (cols * elemTy.getIntOrFloatBitWidth() / 8 < kEmbeddingGatherMinRowBytes)
-    return failure();
+    return fail("row narrower than 128B");
 
   Value base;
   Value idx;
   int64_t rowStride = 0;
   if (!matchRowWiseAccess(op.getPtr(), resTy.getShape(), elemTy, base, idx,
                           rowStride))
-    return failure();
+    return fail("address is not base + idx[:,None]*ROW + cols[None,:]");
 
   // Only a mask that is uniform along the row can skip whole rows.
   Value rowMask = nullptr;
   if (op.getMask()) {
     rowMask = getRowUniformMask(op.getMask(), rows);
     if (!rowMask)
-      return failure();
+      return fail("mask is not row-uniform");
   }
 
   auto idxElemTy = cast<RankedTensorType>(idx.getType()).getElementType();
@@ -629,30 +666,35 @@ tryRewriteEmbeddingGather(triton::LoadOp op, PatternRewriter &rewriter) {
 static LogicalResult
 tryRewriteRowScatter(triton::StoreOp op, PatternRewriter &rewriter) {
   Location loc = op.getLoc();
+  auto fail = [&](StringRef why) {
+    LLVM_DEBUG(llvm::dbgs()
+               << "row_scatter rewrite skipped: " << why << "\n";);
+    return failure();
+  };
   auto valueTy = dyn_cast<RankedTensorType>(op.getValue().getType());
   if (!valueTy || valueTy.getRank() != 2 || !valueTy.hasStaticShape())
-    return failure();
+    return fail("value is not a static 2-D tile");
   Type elemTy = valueTy.getElementType();
   if (!isGatherScatterElemTy(elemTy))
-    return failure();
+    return fail("element type outside the template set");
   int64_t rows = valueTy.getShape()[0];
   int64_t cols = valueTy.getShape()[1];
   if (cols * elemTy.getIntOrFloatBitWidth() / 8 < kEmbeddingGatherMinRowBytes)
-    return failure();
+    return fail("row narrower than 128B");
 
   Value base;
   Value idx;
   int64_t rowStride = 0;
   if (!matchRowWiseAccess(op.getPtr(), valueTy.getShape(), elemTy, base, idx,
                           rowStride))
-    return failure();
+    return fail("address is not base + idx[:,None]*ROW + cols[None,:]");
 
   // Only a mask that is uniform along the row can skip whole rows.
   Value rowMask = nullptr;
   if (op.getMask()) {
     rowMask = getRowUniformMask(op.getMask(), rows);
     if (!rowMask)
-      return failure();
+      return fail("mask is not row-uniform");
   }
 
   auto idxTy = cast<RankedTensorType>(idx.getType());

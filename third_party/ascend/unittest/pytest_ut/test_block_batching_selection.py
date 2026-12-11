@@ -1126,9 +1126,9 @@ class TestHostIntegration(unittest.TestCase):
             self.assertNotIn("block_batching_factor", values[1])
             self.assertIs(values[2], unavailable)
 
-    def test_unsupported_target_and_invalid_grid_keep_baseline(self):
+    def test_auto_disabled_target_and_invalid_grid_keep_baseline(self):
         self.kwargs.pop("block_batching_factor")
-        for target, grid in (("Ascend310B4", (256, )), ("Ascend950", (0, ))):
+        for target, grid in (("Ascend310B4", (256, )), ("Ascend910_9391", (256, )), ("Ascend950", (0, ))):
             self.backend.target.arch = target
             self.calls.clear()
             self.run_handler(grid)
@@ -1137,8 +1137,8 @@ class TestHostIntegration(unittest.TestCase):
     def test_supported_targets_enter_auto_with_the_same_contract(self):
         self.run_handler()
         expected = self.calls[-1][0][1]["block_auto_contract"]
-        for target in ("Ascend950PR_9579", "Ascend910_9589", "Ascend910_9391", "Ascend910B1", "Ascend910B2",
-                       "Ascend910B3", "Ascend910B4"):
+        for target in ("Ascend950PR_9579", "Ascend910_9589", "Ascend910B1", "Ascend910B2", "Ascend910B3",
+                       "Ascend910B4"):
             self.backend.target.arch = target
             self.calls.clear()
             self.run_handler()

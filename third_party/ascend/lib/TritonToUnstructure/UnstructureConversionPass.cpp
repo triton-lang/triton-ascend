@@ -1006,7 +1006,7 @@ LogicalResult UnstructuredMemAccessConverter<MemAccOpTy>::matchAndRewrite(
       compileOn91095Flag &&
       triton::ascend::isSimtTemplateMode(unstructureCompileMode) &&
       ((!axisDiscreteMask && !isStructured() &&
-        continuousSize < 64) || // cont mask
+        continuousSize <= 128) || // cont mask
        (axisDiscreteMask && discreteSize > continuousSize) ||
        mixCompileDiscreteMask);
   // Mixed SimdSimt routing keeps the legacy unstructured fast path for
@@ -1049,7 +1049,7 @@ LogicalResult UnstructuredMemAccessConverter<MemAccOpTy>::matchAndRewrite(
       auto &os = llvm::dbgs();
       os << "Skip template-SIMT indirect fast path because continuous shape "
             "product is "
-         << continuousSize << " (>=64)\n";
+         << continuousSize << " (>=128)\n";
     }
     if constexpr (std::is_same_v<MemAccOpTy, triton::LoadOp> ||
                   std::is_same_v<MemAccOpTy, triton::StoreOp>) {

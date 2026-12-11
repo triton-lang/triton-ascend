@@ -117,6 +117,72 @@ def host(monkeypatch, jit_source):
                            properties=properties, scope=scope, namespace=namespace, module=module, tensor=tensor)
 
 
+@pytest.mark.parametrize("explicit_auto", [False, True])
+@pytest.mark.parametrize("grid_kind", ["tuple", "list", "callable"])
+@pytest.mark.parametrize("warmup", [False, True])
+@pytest.mark.parametrize("mode", ["aiv", "aic", "mix"])
+def test_a3_auto_uses_plain_launch_without_batching_work(host, monkeypatch, explicit_auto, grid_kind, warmup, mode):
+    host.backend.target.arch = "Ascend910_9391"
+    host.state.mode = mode
+    forbidden = Mock(side_effect=AssertionError("A3 auto entered batching preparation"))
+    for name in ("_prepare_launch", "_capture_state", "_available_vector_cores", "_argument", "initialize_auto_kernel"):
+        monkeypatch.setattr(host.batching, name, forbidden)
+    monkeypatch.setattr(host.batching.json, "dumps", forbidden)
+    host.backend.prepare_block_compile_options = forbidden
+    host.properties.side_effect = forbidden
+    options = dict(block_batching_factor="auto") if explicit_auto else {}
+    kernels = []
+    for blocks in (8, 256, 4096):
+        grid = (blocks, ) if grid_kind == "tuple" else [blocks]
+        if grid_kind == "callable":
+            grid = Mock(return_value=(blocks, ))
+        kernels.append(host.run(grid, warmup=warmup, **options))
+        if grid_kind == "callable":
+            assert grid.call_count == (0 if warmup else 1)
+    assert all(kernel is kernels[0] and not kernel.function for kernel in kernels)
+    assert len([event for event in host.events if isinstance(event, tuple) and event[0] == "compile"]) == 1
+    assert "block_auto_vector_cores" not in host.fn.device_caches[0][1]
+    forbidden.assert_not_called()
+
+
+def test_a3_explicit_auto_reuses_default_cache_and_discards_old_contract(host):
+    host.backend.target.arch = "Ascend910_9391"
+    baseline = host.run((256, ))
+    assert host.run((4096, ), block_batching_factor="auto", block_auto_contract="old contract") is baseline
+    assert len([event for event in host.events if isinstance(event, tuple) and event[0] == "compile"]) == 1
+
+
+@pytest.mark.parametrize("factor", [1, 2, 4, 64])
+def test_a3_manual_factors_keep_existing_dispatch(host, factor):
+    host.backend.target.arch = "Ascend910_9391"
+    host.run((4096, ), block_batching_factor=factor)
+    if factor == 1:
+        host.backend.prepare_block_compile_options.assert_not_called()
+    else:
+        host.backend.prepare_block_compile_options.assert_called_once()
+        options = host.backend.prepare_block_compile_options.call_args.args[0]
+        assert options["block_batching_factor"] == factor
+        assert "block_auto_contract" not in options
+
+
+def test_a3_unbound_auto_keeps_grid_lazy_without_analysis(host, monkeypatch):
+    host.backend.target.arch = "Ascend910_9391"
+    forbidden = Mock(side_effect=AssertionError("A3 fallback inspected launch inputs"))
+    monkeypatch.setattr(host.batching, "_capture_state", forbidden)
+    host.fn.device_caches[0][4] = forbidden
+    options, grid = host.batching.prepare_launch(host.fn, (host.tensor, 4096),
+                                                 dict(block_batching_factor="auto", block_auto_contract="old contract"),
+                                                 forbidden, False, 0, host.backend)
+    assert options == {} and grid is forbidden
+    forbidden.assert_not_called()
+
+
+@pytest.mark.parametrize("arch", ["Ascend910B1", "Ascend910B4", "Ascend950PR_9579", "Ascend910_9589"])
+def test_other_supported_targets_still_select_auto(host, arch):
+    host.backend.target.arch = arch
+    assert host.run((256, )).function is True
+
+
 @pytest.mark.parametrize("mode", ["aiv", "aic", "mix"])
 @pytest.mark.parametrize("grid,automatic", [
     ((1, ), False),
@@ -260,7 +326,9 @@ def test_single_block_needs_no_device_snapshot(host, monkeypatch):
     assert forbidden.call_count == 0
 
 
-def test_warm_small_grid_keeps_dynamic_reuse_owner(host, monkeypatch):
+@pytest.mark.parametrize("arch", ["Ascend950", "Ascend910_9391"])
+def test_warm_small_grid_keeps_dynamic_reuse_owner(host, monkeypatch, arch):
+    host.backend.target.arch = arch
     package = host.batching.__package__
     monkeypatch.setattr(sys.modules[package + ".reuse.config"], "enabled", lambda: True)
     handler = SimpleNamespace(run=Mock(return_value="reused"))
@@ -272,7 +340,9 @@ def test_warm_small_grid_keeps_dynamic_reuse_owner(host, monkeypatch):
 
 
 @pytest.mark.parametrize("factor", [1, 2, 4, "auto"])
-def test_fast_path_preserves_explicit_factors_and_kernel_arguments(host, monkeypatch, factor):
+@pytest.mark.parametrize("arch", ["Ascend950", "Ascend910_9391"])
+def test_fast_path_preserves_explicit_factors_and_kernel_arguments(host, monkeypatch, factor, arch):
+    host.backend.target.arch = arch
     if factor == "auto":
         host.fn.arg_names.append("block_batching_factor")
     host.run((28, ))

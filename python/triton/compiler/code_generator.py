@@ -541,7 +541,6 @@ class CodeGenerator(ast.NodeVisitor):
             results.append(self.visit(node.elt))
         return tl_tuple(results)
 
-    # By design, only non-kernel functions can return
     def visit_Return(self, node):
         ret_value = self.visit(node.value)
         handles = []
@@ -561,6 +560,13 @@ class CodeGenerator(ast.NodeVisitor):
             assert isinstance(ret_value, language.core.base_value)
             ret_value._flatten_ir(handles)
             ret_ty = ret_value.type
+        # Kernel entry points use a void ABI.
+        if self.is_kernel and handles:
+            raise self._unsupported(
+                node,
+                "returning values from a kernel is not supported; "
+                "write the result with tl.store instead",
+            )
         self.builder.ret(handles)
         if self.ret_type is None:
             self.ret_type = ret_ty

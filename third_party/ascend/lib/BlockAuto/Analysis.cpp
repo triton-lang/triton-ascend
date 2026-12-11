@@ -103,6 +103,20 @@ struct Rate {
 struct Profile {
   std::map<std::string, Rate> costs;
   double localBandwidth = 32, globalBandwidth = 512;
+  // Launching blocks is not free, and none of it is visible in the per-block
+  // work: a launch that spreads over more than one core pays a fixed handshake,
+  // and every block then costs a dispatch until each core holds one, after
+  // which later dispatches pipeline behind blocks that already run. Both are in
+  // the same relative cycles as the instruction rates above.
+  //
+  // To retarget a chip, time a kernel whose per-block work is fixed while the
+  // block count varies, repeat it at several merge factors and tile sizes, and
+  // refit the two terms with the per-block cycles the model itself reports.
+  // These values come from such a fit on A5 over 69 points spanning 1 to 112
+  // blocks, merge factors 1 to 8, per-block work from 653 to 5547 cycles, and
+  // both fp32 and bf16. It lands at 5.4% relative error against measured
+  // kernel time, which is the run-to-run noise of those measurements.
+  double multiBlockLaunch = 900, blockDispatch = 575;
 
   explicit Profile(bool cv) {
     // Shared relative weights calibrated on A5: 56 Vector cores, 1650 MHz,
@@ -320,21 +334,6 @@ O rankTtir(const O &request) {
     std::string reason = batchTileLimited && integer(*selected, "factor") == 1
                              ? "CV_BATCH_TILE_LIMIT_EXCEEDED"
                              : "LOWEST_TTIR_SCORE";
-    bool spatial = llvm::any_of(ready, [](const O *row) {
-      return str(*row, "merge_kind") == "M" || str(*row, "merge_kind") == "N";
-    });
-    if (!spatial &&
-        contract.getBoolean("cv_empirical_short_batch").value_or(true))
-      for (const O *row : ready)
-        if (str(*row, "merge_kind") == "batch" &&
-            integer(*row, "factor") == 2 &&
-            product(array(contract, "grid")) <= integer(*row, "cores") &&
-            llvm::count_if(array(contract, "grid"),
-                           [](const V &v) { return integer(v) > 1; }) == 1) {
-          selected = row;
-          reason = "EMPIRICAL_SINGLE_TILE_SHORT_BATCH_X2";
-          break;
-        }
     update(result, O{{"factor", get(*selected, "factor")},
                      {"selected_axis", get(*selected, "axis")},
                      {"selected_key", key(*selected)},
@@ -895,9 +894,13 @@ std::string scoreBlockTtir(ModuleOp module, llvm::StringRef request) {
         std::max(work.vector, work.vectorPath) + work.cube + work.simt + 8;
     double perBlock = memory + compute + work.scalar;
     double waves = std::ceil(double(blocks) / cores);
+    double dispatch =
+        (blocks > 1 ? profile.multiBlockLaunch : 0) +
+        std::min(double(blocks), double(cores)) * profile.blockDispatch;
     double score =
-        std::max(waves * perBlock, blocks * (work.readBytes + work.writeBytes) /
-                                       profile.globalBandwidth);
+        std::max(waves * perBlock + dispatch,
+                 blocks * (work.readBytes + work.writeBytes) /
+                     profile.globalBandwidth);
     if (!cv) {
       // The VV per-core bandwidth is a share of the chip bandwidth, not a
       // private DMA limit. Charge traffic from actual blocks to this resource:
@@ -907,7 +910,8 @@ std::string scoreBlockTtir(ModuleOp module, llvm::StringRef request) {
           std::min(profile.globalBandwidth,
                    std::min(blocks, cores) * profile.localBandwidth);
       score = blocks * (work.readBytes + work.writeBytes) / bandwidth +
-              waves * (32 * (work.loads + work.stores) + compute + work.scalar);
+              waves * (32 * (work.loads + work.stores) + compute + work.scalar) +
+              dispatch;
     }
     score *= 1 + std::pow(std::max(0.0, pressure - 0.5), 2);
     update(output, O{{"status", "TTIR_COST_ESTIMATED"},
@@ -921,6 +925,7 @@ std::string scoreBlockTtir(ModuleOp module, llvm::StringRef request) {
                      {"vector_critical_path", work.vectorPath},
                      {"memory_cycles", memory},
                      {"compute_cycles", compute},
+                     {"dispatch_cycles", dispatch},
                      {"simt_work", work.simt},
                      {"loop_trip_upper_bound", work.boundedLoops},
                      {"scalar_work", work.scalar},

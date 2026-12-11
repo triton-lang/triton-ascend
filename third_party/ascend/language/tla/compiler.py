@@ -32,7 +32,15 @@ from collections import namedtuple
 from triton.language import constexpr, str_to_ty
 from triton.compiler.code_generator import ASTFunction, get_jit_fn_file_line
 
-from ._options import _PIPELINE_MODE, _PRELOAD_OPTION, infer_sync_options, preload_override
+from ._options import (
+    _ORDERED_PIPELINE,
+    _PIPELINE_MODE,
+    _PRELOAD_OPTION,
+    _SCHEDULE_OPTION,
+    infer_sync_options,
+    preload_override,
+    schedule_override,
+)
 from .code_generator import TLACodeGenerator
 
 
@@ -53,6 +61,12 @@ def lower_for_backend(module, options):
         raise ValueError("tla.pipeline requires a register-based Ascend target")
     extra = options.npuir_extra_options
     inferred = infer_sync_options(features, options.disable_auto_inject_block_sync, extra)
+    if module.get_int_attr(_ORDERED_PIPELINE):
+        schedule = schedule_override(extra)
+        if schedule is False:
+            raise ValueError("task issue_order requires an enabled Schedule backend")
+        if schedule is None:
+            inferred += (f"--{_SCHEDULE_OPTION}=true", )
     lower_ttir(module, module.context)
     if preload and preload_override(extra) is None:
         inferred += (f"--{_PRELOAD_OPTION}=true", )
@@ -90,6 +104,7 @@ def lower_ttir(module, context, output_dir=None):
         raise RuntimeError("tla_to_linalg produced invalid IR")
     _infer_tla_kernel_mode(module, context)
     ascend_binding.ir.remove_attr(module, _PIPELINE_MODE)
+    ascend_binding.ir.remove_attr(module, _ORDERED_PIPELINE)
     ascend_binding.ir.lower_tla_sync_all(module)
     if output_dir is not None:
         (output_dir / "01_linalg.mlir").write_text(str(module))

@@ -341,3 +341,24 @@ def test_pipeline_compiler_options(compiler_argv, single, extra, expected):
     argv, = compiler_argv
     assert tuple(flag for flag in argv if "enable-tla-cv-pipelining" in flag) == expected
     assert "--disable-auto-inject-block-sync=true" not in argv
+
+
+@pytest.mark.parametrize("extra", [(), ("--enable-tla-schedule=true", ), ("--enable-tla-schedule=false", ),
+                                   ("--enable-tla-cv-pipelining=false", )])
+def test_issue_order_compiler_options(compiler_argv, extra):
+    from scope.pipeline import ranked_loads
+
+    if driver.active.get_current_target().arch == "Ascend910B2":
+        pytest.skip("TLA pipelines require a register-based target")
+    kernel = tla.jit(ranked_loads.fn)
+    args = (MockTensor(tl.float32), 4, 1, 0, None)
+    kwargs = dict(grid=(1, ), npuir_extra_options=extra)
+    if extra and extra[0].endswith("false"):
+        with pytest.raises(triton.TritonError, match="issue_order requires"):
+            kernel.warmup(*args, **kwargs)
+        assert not compiler_argv
+        return
+    kernel.warmup(*args, **kwargs)
+    argv, = compiler_argv
+    assert argv.count("--enable-tla-schedule=true") == 1
+    assert argv.count("--enable-tla-cv-pipelining=true") == 1

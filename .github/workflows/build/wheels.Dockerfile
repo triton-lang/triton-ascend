@@ -85,20 +85,13 @@ RUN set -eu; \
 # ---------------------------------------------------------------------------
 # Parallelism is computed inside this RUN (the compile environment): the
 # runner job pod's cgroup is tiny and unrelated to the shared buildkitd
-# that actually runs the compile. Budget ~2.5 GiB per job and cap at 24:
-# the build container's own cgroup reads 32 CPUs / 122 GiB, so 24 jobs fit
-# the memory limit (~60 GiB at budget, ~96 GiB worst-case) and still leave
-# headroom if the 32-core quota is shared with other matrix jobs. If the
-# nightly numbers show the quota is shared (no speedup), drop back to 16.
+# that actually runs the compile. Use the same per-job budget as integration CI.
 # The BuildKit cache mount preserves ccache across nightly rebuilds.
 RUN --mount=type=cache,target=/root/.cache/ccache \
     . /project/.github/workflows/build/cgroup-resources.sh \
     || { echo "FAILED to source cgroup-resources.sh; build dir contents:"; ls -la /project/.github/workflows/build/ 2>/dev/null || true; exit 1; } \
-    && export MAX_JOBS=$(cg_cpus) \
-    && MEM_JOBS=$(( $(cg_mem_bytes) / (2500 * 1024 * 1024) )) \
-    && if [ "$MAX_JOBS" -gt "$MEM_JOBS" ]; then MAX_JOBS=$MEM_JOBS; fi \
-    && if [ "$MAX_JOBS" -gt 32 ]; then MAX_JOBS=32; fi \
-    && if [ "$MAX_JOBS" -lt 1 ]; then MAX_JOBS=1; fi \
+    && MAX_JOBS=$(cg_build_jobs "$(cg_cpus)" "$(cg_mem_bytes)") \
+    && export MAX_JOBS \
     && export CCACHE_DIR=/root/.cache/ccache \
     && export CCACHE_MAXSIZE=20G \
     && echo "cgroup: $(cg_cpus) CPUs, mem $(( $(cg_mem_bytes) / (1024*1024*1024) )) GiB -> MAX_JOBS=$MAX_JOBS, ccache at ${CCACHE_DIR} (max ${CCACHE_MAXSIZE})" \

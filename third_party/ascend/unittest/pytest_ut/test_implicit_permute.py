@@ -72,6 +72,32 @@ def addptr_implicit_perm_load_2d(
 
 
 @triton.jit
+def addptr_implicit_perm_load_2d_tensor_other(
+    ptr,
+    out,
+    ynumel,
+    xnumel,
+    stride_y,
+    stride_x,
+    out_stride_x,
+    out_stride_y,
+    YBLOCK: tl.constexpr,
+    XBLOCK: tl.constexpr,
+):
+    x = tl.program_id(0) * XBLOCK + tl.arange(0, XBLOCK)[:, None]
+    y = tl.program_id(1) * YBLOCK + tl.arange(0, YBLOCK)[None, :]
+    mask = (x < xnumel) & (y < ynumel)
+
+    offset = x * stride_x + y * stride_y
+    other = (x * ynumel + y + 1).to(tl.float32)
+    val = tl.load(ptr + offset, mask=mask, other=other)
+
+    # Store the entire padded tile so the test can check values from other.
+    out_offset = x * out_stride_x + y * out_stride_y
+    tl.store(out + out_offset, val)
+
+
+@triton.jit
 def addptr_implicit_perm_store_2d(
     ptr,
     out,
@@ -639,6 +665,46 @@ def test_addptr_implicit_perm_load_2d(X, Y, XBLOCK, YBLOCK, dtype, sigtype):
     )
 
     ref = A.T.contiguous()
+    torch.testing.assert_close(out, ref)
+
+
+@pytest.mark.parametrize("dtype, sigtype", types_all)
+def test_addptr_implicit_perm_load_2d_tensor_other(dtype, sigtype):
+    # Non-multiple dimensions create inactive lanes in both tile axes.
+    X, Y = 5, 7
+    XBLOCK, YBLOCK = 4, 4
+    A = test_common.generate_tensor(shape=(X, Y), dtype=sigtype).npu()
+    _assert_row_major_2d(A, X, Y)
+
+    xnumel = Y
+    ynumel = X
+    STRIDE_X = 1
+    STRIDE_Y = Y
+
+    padded_x = ceil_div(xnumel, XBLOCK) * XBLOCK
+    padded_y = ceil_div(ynumel, YBLOCK) * YBLOCK
+    out = torch.empty((padded_x, padded_y), device="npu", dtype=A.dtype)
+    OUT_STRIDE_X = padded_y
+    OUT_STRIDE_Y = 1
+    grid = (ceil_div(xnumel, XBLOCK), ceil_div(ynumel, YBLOCK), 1)
+
+    addptr_implicit_perm_load_2d_tensor_other[grid](
+        A,
+        out,
+        ynumel,
+        xnumel,
+        STRIDE_Y,
+        STRIDE_X,
+        OUT_STRIDE_X,
+        OUT_STRIDE_Y,
+        YBLOCK=YBLOCK,
+        XBLOCK=XBLOCK,
+    )
+
+    other_x = torch.arange(padded_x, device="npu", dtype=A.dtype)[:, None]
+    other_y = torch.arange(padded_y, device="npu", dtype=A.dtype)[None, :]
+    ref = other_x * ynumel + other_y + 1
+    ref[:xnumel, :ynumel] = A.T
     torch.testing.assert_close(out, ref)
 
 

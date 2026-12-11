@@ -520,6 +520,31 @@ def Conv1dOp : TT_Ascend_Op<"conv1d", [
     let summary = "1D convolution operation";
     let description = [{
         Performs a 1D convolution operation on the input tensor.
+
+        Dimension constraints:
+        - input: [C_in, L_in] (unbatched) or [N, C_in, L_in] (batched),
+          where N is the batch size, C_in the input channel count, and
+          L_in the signal length.
+        - weight: [C_out, C_in/groups, K], where C_out is the output
+          channel count and K the convolution kernel size.
+        - bias (optional): [C_out], one bias per output channel. Must have
+          the same element type as input and weight.
+        - result: [C_out, L_out] (unbatched) or [N, C_out, L_out] (batched).
+
+        Configurable attributes:
+        - stride: integer scalar, the step of the convolution kernel along
+          L. Must be > 0.
+        - padding: IntegerAttr (uniform scalar) or DenseI32ArrayAttr
+          [pad_left, pad_right], the number of zero-padding elements added
+          to each side of the input.
+        - dilation: integer scalar, the spacing between kernel elements.
+        - groups: number of blocked connections from input channels to
+          output channels. C_in and C_out must both be divisible by
+          groups.
+
+        Output shape derivation:
+        L_out = floor((L_in + pad_left + pad_right - dilation * (K - 1) - 1)
+                      / stride + 1)
     }];
 
     let arguments = (ins
@@ -527,7 +552,8 @@ def Conv1dOp : TT_Ascend_Op<"conv1d", [
         TT_Tensor:$weight,
         Optional<TT_Tensor>:$bias,
         I64Attr:$stride,
-        I64Attr:$padding_size,
+        // IntegerAttr (uniform scalar) or DenseI32ArrayAttr [pad_left, pad_right].
+        AnyAttr:$padding,
         I64Attr:$dilation,
         I64Attr:$groups
     );
@@ -549,14 +575,16 @@ def DotOp : TT_Ascend_Op<"dot", [
     Pure,
     DeclareOpInterfaceMethods<InferTypeOpInterface>
 ]> {
-    let summary = "Matmul D = A * B with per-operand fractal (zN) control";
+    let summary = "Matmul D = A * B (+ C) with per-operand fractal (zN) control";
     let description = [{
-        Computes `D = A * B`, declaring per operand whether it is stored in a
-        fractal (zN) layout: `fractal_a` / `fractal_b` mark input A / B as
+        Computes `D = A * B + C`, declaring per operand whether it is stored in
+        a fractal (zN) layout: `fractal_a` / `fractal_b` mark input A / B as
         fractal (converted to ND before the multiply); `fractal_c` produces D in
-        fractal layout. The result carries the cube accumulator dtype (f32 for
-        float inputs, i32 for int8), and its type is inferred from A, B and
-        these flags.
+        fractal layout. The optional accumulator `C` is fed to the matmul as its
+        init value (`outs`), so it accumulates in the cube accumulator rather
+        than through a separate elementwise add. The result carries the cube
+        accumulator dtype (f32 for float inputs, i32 for int8), and its type is
+        inferred from A, B and these flags.
 
         zN convention (non-transpose; inner block [16, b], b = 32 / elem_bytes,
         i.e. f16/bf16 -> b=16, f32 -> b=8, int8 -> b=32):
@@ -569,11 +597,19 @@ def DotOp : TT_Ascend_Op<"dot", [
         %d = ascend.dot %a, %b {fractal_a = true, fractal_c = true}
              : tensor<1x1x16x16xf16>, tensor<16x16xf16> -> tensor<1x1x16x16xf32>
         ```
+
+        Example with the accumulator (`%c` is the L0C accumulator init value):
+        ```mlir
+        %d = ascend.dot %a, %b, %c {fractal_a = true, fractal_c = true}
+             : tensor<1x1x16x16xf16>, tensor<16x16xf16>, tensor<1x1x16x16xf32>
+               -> tensor<1x1x16x16xf32>
+        ```
     }];
 
     let arguments = (ins
         TT_Tensor:$a,
         TT_Tensor:$b,
+        Optional<TT_Tensor>:$c,
         DefaultValuedAttr<BoolAttr, "false">:$fractal_a,
         DefaultValuedAttr<BoolAttr, "false">:$fractal_b,
         DefaultValuedAttr<BoolAttr, "false">:$fractal_c
@@ -582,7 +618,7 @@ def DotOp : TT_Ascend_Op<"dot", [
     let results = (outs TT_Tensor:$d);
 
     let assemblyFormat = [{
-        $a `,` $b attr-dict `:` type($a) `,` type($b) `->` type($d)
+        $a `,` $b (`,` $c^)? attr-dict `:` type($a) `,` type($b) (`,` type($c)^)? `->` type($d)
     }];
 
     let hasVerifier = 1;

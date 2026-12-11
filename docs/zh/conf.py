@@ -37,6 +37,7 @@ extensions = [
     'myst_parser',
     'sphinx_copybutton',
     'sphinxcontrib.mermaid',
+    'sphinx_tabs.tabs',
 ]
 
 # Map ```mermaid code fences to the mermaid directive instead of rendering as code blocks.
@@ -44,7 +45,7 @@ myst_fence_as_directive = ['mermaid']
 
 # -- MyST configuration -------------------------------------------------------
 # Enable dollar-math extension so that $$...$$ and $...$ syntax is parsed.
-myst_enable_extensions = ['dollarmath']
+myst_enable_extensions = ['dollarmath', 'colon_fence']
 myst_dollar_math = True
 
 # Suppress duplicate autosectionlabel warnings caused by subdirectory
@@ -57,7 +58,7 @@ suppress_warnings = ["autosectionlabel"]
 
 # -- MyST configuration -------------------------------------------------------
 # Enable dollar-math extension so that $$...$$ and $...$ syntax is parsed.
-myst_enable_extensions = ['dollarmath']
+myst_enable_extensions = ['dollarmath', 'colon_fence']
 myst_dollar_math = True
 
 autosummary_generate = True
@@ -77,9 +78,6 @@ if _is_zh:
     exclude_patterns.extend(['../en'])
 else:
     exclude_patterns.extend(['../zh'])
-
-# python-api RST files require triton import; mock it at build time.
-autodoc_mock_imports = ['triton']
 
 _HERE = os.path.dirname(__file__)
 _REPO = os.path.abspath(os.path.join(_HERE, "..", ".."))
@@ -110,6 +108,8 @@ if _force_mock:
         "docs.zh._mock._triton_mock",
         os.path.join(_HERE, "_mock", "_triton_mock.py"),
     ).install()
+
+autodoc_mock_imports = []
 
 import triton
 import triton.language.extra as _tl_extra

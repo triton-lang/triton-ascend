@@ -20,20 +20,20 @@ import triton.language as tl
 def add_kernel(x_ptr,  # Pointer to the first input vector.
                y_ptr,  # Pointer to the second input vector.
                output_ptr,  # Pointer to the output vector.
-               n_elements,  # Size of the vector.
-               BLOCK_SIZE: tl.constexpr,  # Number of elements that should be processed by each program.
-               # Note: `constexpr` will mark the variable as a constant.
+               n_elements,  # Number of elements in each vector.
+               BLOCK_SIZE: tl.constexpr,  # Number of elements per program; must be a power of two.
+               # constexpr makes BLOCK_SIZE a compile-time constant.
                ):
-    # Different data is processed by different "processes", so you need to allocate:
-    pid = tl.program_id(axis=0) # A 1D launch grid is used, so the axis is 0.
-    # This program will process inputs that are offset from the initial data.
-    # For example, if there is a vector of length 256 and block size 64, the program will access the elements  [0:64, 64:128, 128:192, 192:256] respectively.
-    # Note that offsets is a list of pointers:
+    # Each program computes a different block of the vector.
+    pid = tl.program_id(axis=0)  # The launch grid is one-dimensional, so use axis 0.
+    # Compute the input offsets for this program.
+    # For 256 elements and a block size of 64, the four programs cover [0:64], [64:128], [128:192], and [192:256].
+    # offsets contains element indices relative to the start of the vector.
     block_start = pid * BLOCK_SIZE
     offsets = block_start + tl.arange(0, BLOCK_SIZE)
-    # Create a mask to prevent memory operations from out-of-bounds accesses.
+    # Mask out elements past the end of the vector.
     mask = offsets < n_elements
-    # Load x and y from DRAM, and mask out any extra elements if the input is not an integer multiple of the block size.
+    # Load x and y from DRAM, masking any unused lanes in the final block.
     x = tl.load(x_ptr + offsets, mask=mask)
     y = tl.load(y_ptr + offsets, mask=mask)
     output = x + y
@@ -48,27 +48,29 @@ Create a helper function to:
 
 ```python
 def add(x: torch.Tensor, y: torch.Tensor):
-    # The output needs to be pre-allocated.
+    # Allocate the output tensor before launching the kernel.
     z = torch.empty_like(x)
     n_elements = z.numel()
-    # The launch grid indicates the number of kernel instances that run in parallel.
-    # It can be Tuple[int] or Callable(metaparameters) -> Tuple[int].
-    # In this case, a 1D grid is used, where the size is the number of blocks:
+    # The launch grid specifies the number of kernel instances.
+    # It can be a tuple of integers or a callable that maps the kernel metadata to a tuple.
+    # Use a one-dimensional grid with one program per block.
     grid = lambda meta: (triton.cdiv(n_elements, meta['BLOCK_SIZE']), )
     # NOTE:
-    #  - Each torch.tensor object is implicitly converted into a pointer to its first element.
-    #  - The `triton.jit` function can be indexed with a launch grid to obtain a callable GPU kernel.
-    #  - Meta-parameters must be passed as keyword arguments.
+    #  - Each torch.Tensor is implicitly converted to a pointer to its first element.
+    #  - Index the triton.jit function with the launch grid to obtain a callable NPU kernel.
+    #  - Pass the meta-parameters as keyword arguments.
     add_kernel[grid](x, y, z, n_elements, BLOCK_SIZE=1024)
-    # Returns the handle to z.
+    # Return the output tensor z.
     return z
 ```
 
-Use the above function to compute the element-wise sum of two `torch.tensor` objects and test its correctness:
+## Run and Verify
+
+Use the above function to compute the element-wise sum of two `torch.Tensor` objects and test its correctness:
 
 ```python
 torch.manual_seed(0)
-size = 98432
+size = 98432  # Choose a length that is not a multiple of the block size to exercise the tail mask.
 x = torch.rand(size, device='npu')
 y = torch.rand(size, device='npu')
 output_torch = x + y
@@ -81,7 +83,7 @@ print(f'The maximum difference between torch and triton is '
 
 ## Output
 
-```text
+```output
 tensor([0.8329, 1.0024, 1.3639,  ..., 1.0796, 1.0406, 1.5811], device='npu:0')
 tensor([0.8329, 1.0024, 1.3639,  ..., 1.0796, 1.0406, 1.5811], device='npu:0')
 The maximum difference between torch and triton is 0.0

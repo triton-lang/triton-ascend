@@ -2,7 +2,7 @@
 # the repo. Unless a later match takes precedence,
 # @global-owner1 and @global-owner2 will be requested for
 # review when someone opens a pull request.
-*       @KanuaK @WuTYSFG @hongziqi
+*       @KanuaK @WuTYSFG @hongziqi @insanecoder-zzj @zhanwei33
 
 # --------
 # Analyses
@@ -52,42 +52,47 @@ third_party/proton/ @LH-123L @hongziqi
 # third_party/ascend
 # -----------
 # backend, launch, runtime
-third_party/ascend/backend/ @LH-123L @zhanwei33 @KanuaK @Cadenza4287
+third_party/ascend/backend/ @LH-123L @zhanwei33 @KanuaK @HinPeng @insanecoder-zzj
 # ascend patch & llvm patch
-third_party/ascend/patch/ @LH-123L @hongziqi
+third_party/ascend/patch/ @LH-123L @hongziqi @insanecoder-zzj @zhanwei33
 # ascend dialect
-third_party/ascend/include/Dialect @KanuaK @hongziqi @WuTYSFG
-third_party/ascend/lib/Dialect @KanuaK @hongziqi @WuTYSFG
+third_party/ascend/include/Dialect @KanuaK @hongziqi @WuTYSFG @insanecoder-zzj @zhanwei33
+third_party/ascend/lib/Dialect @KanuaK @hongziqi @WuTYSFG @insanecoder-zzj @zhanwei33
 # discrete mask access conversion
-third_party/ascend/include/DiscreteMaskAccessConversion @hongziqi @WuTYSFG
-third_party/ascend/lib/DiscreteMaskAccessConversion @hongziqi @WuTYSFG
+third_party/ascend/include/DiscreteMaskAccessConversion @hongziqi @WuTYSFG @insanecoder-zzj @zhanwei33
+third_party/ascend/lib/DiscreteMaskAccessConversion @hongziqi @WuTYSFG @insanecoder-zzj @zhanwei33
 # ssbuffer
-third_party/ascend/include/DynamicCVPipeline @Skyminers @olivervnc
-third_party/ascend/lib/DynamicCVPipeline @Skyminers @olivervnc
+third_party/ascend/include/DynamicCVPipeline @Skyminers @olivervnc @insanecoder-zzj @zhanwei33
+third_party/ascend/lib/DynamicCVPipeline @Skyminers @olivervnc @insanecoder-zzj @zhanwei33
 # control flow
-third_party/ascend/include/TritonControlFlowOpt @elstainniles @KanuaK
-third_party/ascend/lib/TritonControlFlowOpt @elstainniles @KanuaK
+third_party/ascend/include/TritonControlFlowOpt @elstainniles @KanuaK @insanecoder-zzj @zhanwei33
+third_party/ascend/lib/TritonControlFlowOpt @elstainniles @KanuaK @insanecoder-zzj @zhanwei33
 # graph optimization
-third_party/ascend/include/TritonToGraph @zhanwei33 @KanuaK
-third_party/ascend/lib/TritonToGraph @zhanwei33 @KanuaK
+third_party/ascend/include/TritonToGraph @zhanwei33 @KanuaK @insanecoder-zzj
+third_party/ascend/lib/TritonToGraph @zhanwei33 @KanuaK @insanecoder-zzj
 # linalg
-third_party/ascend/include/TritonToLinalg @KanuaK @WuTYSFG @hongziqi @elstainniles
-third_party/ascend/lib/TritonToLinalg @KanuaK @WuTYSFG @hongziqi @elstainniles
+third_party/ascend/include/TritonToLinalg @KanuaK @WuTYSFG @hongziqi @elstainniles @insanecoder-zzj @zhanwei33
+third_party/ascend/lib/TritonToLinalg @KanuaK @WuTYSFG @hongziqi @elstainniles @insanecoder-zzj @zhanwei33
 # structured
-third_party/ascend/include/TritonToStructured @elstainniles @KanuaK
-third_party/ascend/lib/TritonToStructured @elstainniles @KanuaK
+third_party/ascend/include/TritonToStructured @elstainniles @KanuaK @insanecoder-zzj @zhanwei33
+third_party/ascend/lib/TritonToStructured @elstainniles @KanuaK @insanecoder-zzj @zhanwei33
 # unstructured
-third_party/ascend/include/TritonToUnstructure @KanuaK @hongziqi @elstainniles
-third_party/ascend/lib/TritonToUnstructure @KanuaK @hongziqi @elstainniles
+third_party/ascend/include/TritonToUnstructure @KanuaK @hongziqi @elstainniles @insanecoder-zzj @zhanwei33
+third_party/ascend/lib/TritonToUnstructure @KanuaK @hongziqi @elstainniles @insanecoder-zzj @zhanwei33
 # annotation hfusion hivm llvm
-third_party/ascend/include/TritonToAnnotation @WuTYSFG @KanuaK
-third_party/ascend/lib/TritonToAnnotation @WuTYSFG @KanuaK
-third_party/ascend/include/TritonToHFusion @WuTYSFG @KanuaK
-third_party/ascend/lib/TritonToHFusion @WuTYSFG @KanuaK
-third_party/ascend/include/TritonToHIVM @WuTYSFG @KanuaK
-third_party/ascend/lib/TritonToHIVM @WuTYSFG @KanuaK
-third_party/ascend/include/TritonToLLVM @WuTYSFG @KanuaK
-third_party/ascend/lib/TritonToLLVM @WuTYSFG @KanuaK
+third_party/ascend/include/TritonToAnnotation @WuTYSFG @KanuaK @insanecoder-zzj @zhanwei33
+third_party/ascend/lib/TritonToAnnotation @WuTYSFG @KanuaK @insanecoder-zzj @zhanwei33
+third_party/ascend/include/TritonToHFusion @WuTYSFG @KanuaK @insanecoder-zzj @zhanwei33
+third_party/ascend/lib/TritonToHFusion @WuTYSFG @KanuaK @insanecoder-zzj @zhanwei33
+third_party/ascend/include/TritonToHIVM @WuTYSFG @KanuaK @insanecoder-zzj @zhanwei33
+third_party/ascend/lib/TritonToHIVM @WuTYSFG @KanuaK @insanecoder-zzj @zhanwei33
+third_party/ascend/include/TritonToLLVM @WuTYSFG @KanuaK @insanecoder-zzj @zhanwei33
+third_party/ascend/lib/TritonToLLVM @WuTYSFG @KanuaK @insanecoder-zzj @zhanwei33
+# TLA
+third_party/ascend/language/tla @patchliu @insanecoder-zzj @zhanwei33
+third_party/ascend/unittest/tla_ut @patchliu @insanecoder-zzj @zhanwei33
+third_party/ascend/include/TritonToLinalg/TLAToLinalgPass.h @patchliu @insanecoder-zzj @zhanwei33
+third_party/ascend/lib/TritonToLinalg/TLAToLinalgPass.cpp @patchliu @insanecoder-zzj @zhanwei33
 
 # -----------
 # gluon

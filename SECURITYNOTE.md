@@ -1,10 +1,12 @@
-# Triton-Ascend Security Note
+# Triton Ascend Security Note
 
 ## System Security Hardening
 
 You are advised to enable the address space layout randomization (ASLR) (level 2) in the system. You can perform the following operation to enable it:
 
-    echo 2 > /proc/sys/kernel/randomize_va_space
+```bash
+echo 2 > /proc/sys/kernel/randomize_va_space
+```
 
 ## Suggestions on Running Users
 
@@ -12,9 +14,11 @@ To ensure security and minimize permissions, you are advised not to use administ
 
 ## File Permission Control
 
-1. You are advised to take security measures such as permission control on sensitive files, such as personal privacy data and business assets. For details about how to set the permissions, see the "File Permission Reference" section.
+1. You are advised to take security measures such as permission control on sensitive files, such as personal privacy data and business assets. For details about how to set the permissions, see [File Permission Reference](#file-permission-reference).
 
 2. During the installation and use, you are advised to control the permissions. For details about how to set the permissions, see [File Permission Reference](#file-permission-reference).
+
+<a id="file-permission-reference"></a>
 
 ### File permission reference
 
@@ -33,32 +37,45 @@ To ensure security and minimize permissions, you are advised not to use administ
 |  Temporary file directory                      |   750 (rwxr-x---)    |
 |  Maintenance and upgrade file directory                  |   770 (rwxrwx---)     |
 |  Service data files                      |   640 (rw-r-----)     |
-|  Service data file directory                  |   750 (rwxr-x---)     |
+|  Service data file directory                  |   750 (rwxr-x---)    |
 |  Key component, private key, certificate, and ciphertext file directory  |   700 (rwx------)      |
 |  Key components, private keys, certificates, and ciphertext files      |   600 (rw-------)    |
 |  APIs and script files for encryption and decryption             |   500 (r-x------)     |
 
 ## Build Security Statement
 
-Triton-Ascend can be installed through source code compilation. During the compilation process, dependent third-party libraries are downloaded and the shell build script is executed. This results in the generation of temporary program files and compilation directories. You can control permissions on files in the source code directory as required to prevent security risks.
+Triton Ascend can be installed through source code compilation. During the compilation process, dependent third-party libraries are downloaded and the shell build script is executed. This results in the generation of temporary program files and compilation directories. You can control permissions on files in the source code directory as required to prevent security risks.
 
 ## Public IP Address Statement
 
-Public IP addresses are used in the configuration files and scripts of Triton-Ascend. For details, see the "Public IP Addresses" section.
+Public IP addresses are used in the configuration files and scripts of Triton Ascend. For details, see [Public IP Addresses](#public-network-addresses).
+
+<a id="public-network-addresses"></a>
 
 ### Public IP addresses
 
 | Type    | Open-Source Code Address                                                                                    | File Name                                     | Public IP Address/Public URL/Domain Name/Email Address                                                                | Description                         |
 |----------|------------------------------------------------------------------------------------------------|-------------------------------------------|------------------------------------------------------------------------------------------------------|-----------------------------------|
-| Introduced by open source| <https://github.com/triton-lang/triton.git> | .gitmodules | <https://github.com/triton-lang/triton.git> | Address of the Triton source code repository|
-| Introduced by open source| <https://gitcode.com/Ascend/AscendNPU-IR.git> | .gitmodules | <https://gitcode.com/Ascend/AscendNPU-IR.git> | AscendNPU IR source code repository address|
-| Self-developed    | N/A                                                                                        | docker/devdocker/setup_triton-ascend_dev.sh | <https://github.com/triton-lang/triton-ascend.git>                                                          | Address of the Triton-Ascend source code repository                |
-| Self-developed    | N/A                                                                                        | ascend/examples/generalization_cases/run_daily.sh & scripts/prepare_build.sh | <https://gitee.com/shijingchang/triton.git>                                                           | Build dependency code repository                |
-| Self-developed    | N/A                                                                                        | setup.py                                   | <https://github.com/triton-lang/triton-ascend.git/>                                                             | Address of the Triton-Ascend source code repository|
-| Introduced by open source| <https://gitclone.com>                                                            | scripts/prepare_build.sh                   | <https://github.com/llvm/llvm-project.git>                                               | LLVM source code repository   |
-| Introduced by open source| <https://repo.huaweicloud.com>                                            | scripts/prepare_build.sh                           | <https://repo.huaweicloud.com/repository/pypi/simple>                                                | Used to configure the pybind11 download link.|
-| Introduced by open source| <https://pypi.tuna.tsinghua.edu.cn>                                                                                         | docker/devdocker/triton-ascend_dev.dockerfile | <https://pypi.tuna.tsinghua.edu.cn/simple>                                                             | Python pip source configuration        |
-| Introduced by open source| <https://triton-ascend-artifacts.obs.myhuaweicloud.com> | setup.py |`https://triton-ascend-artifacts.obs.myhuaweicloud.com/llvm-builds/{name}.tar.gz` | Used to download the prepared LLVM tool.|
-| Introduced by open source| <https://bootstrap.pypa.io/get-pip.py> | docker/develop_env.dockerfile |<https://bootstrap.pypa.io/get-pip.py> | Used to automatically install pip.|
-| Introduced by open source | <https://llvm.org/LICENSE.txt> | third_party/ascend/include/Dialect/TritonAscend/IR/&third_party/ascend/lib/Dialect/TritonAscend/IR/ | <https://llvm.org/LICENSE.txt> | Apache License |
+| Introduced by open source | <https://gitcode.com/Ascend/AscendNPU-IR.git> | .gitmodules | <https://gitcode.com/Ascend/AscendNPU-IR.git> | AscendNPU IR source code repository. |
+| Self-developed | N/A | docker/3.2.1-*/Dockerfile & docker/3.2.2-*/Dockerfile & docker/triton_ascend-cann-torch_npu.Dockerfile | <https://ascend-repo.obs.cn-east-2.myhuaweicloud.com/CANN/> | CANN toolkit and operator packages: Ascend-cann-{toolkit,910b-ops,950-ops,A3-ops}_{version}_linux-${ARCH}.run. |
+| Introduced by open source | <https://mirrors.ustc.edu.cn> | docker/3.2.1-*/Dockerfile & docker/3.2.2-*/Dockerfile & docker/triton_ascend-cann-torch_npu.Dockerfile | <https://mirrors.ustc.edu.cn/pypi/simple> | Default Python pip source (PIP_SOURCE). |
+| Introduced by open source | <https://www.python.org/> | docker/3.2.1-*/Dockerfile & docker/3.2.2-*/Dockerfile & docker/triton_ascend-cann-torch_npu.Dockerfile | <https://repo.huaweicloud.com/python/${PYTHON_VERSION}/Python-${PYTHON_VERSION}.tgz> | Python source package download (3.11.15 in the versioned images, ${PYTHON_VERSION} in the generic Dockerfile). |
+| Introduced by open source | N/A | docker/3.2.1-*/Dockerfile & docker/3.2.2-*/Dockerfile & docker/triton_ascend-cann-torch_npu.Dockerfile | <https://www.hiascend.com/> | Public Huawei website used as the Referer header when downloading CANN packages. |
+| Introduced by open source | <https://github.com/llvm/llvm-project> | docker/3.2.1-*/Dockerfile & docker/triton_ascend-cann-torch_npu.Dockerfile | <https://github.com/llvm/llvm-project.git> | LLVM source code repository. |
+| Introduced by open source | <https://gitee.com/mirrors/llvm-project> | docker/3.2.2-*/Dockerfile | <https://gitee.com/mirrors/llvm-project.git> | LLVM source code mirror used by the 3.2.2 images. |
+| Introduced by open source | <https://hub.docker.com> | docker/3.2.2-*/Dockerfile | <https://docker.m.daocloud.io> | DaoCloud Docker Hub mirror used to pull the Ubuntu/openEuler base images. |
+| Introduced by open source | <https://mirrors.cloud.tencent.com> | docker/3.2.2-*/Dockerfile & docker/triton_ascend-cann-torch_npu.Dockerfile | <https://mirrors.cloud.tencent.com/pytorch-wheels/whl/cpu/> | Tencent PyTorch wheel mirror used to install the torch CPU package. |
+| Introduced by open source | <https://ubuntu.com> | docker/Dockerfile | <http://archive.ubuntu.com> | Ubuntu apt source replaced by the Huawei mirror. |
+| Introduced by open source | <https://mirrors.huaweicloud.com> | docker/Dockerfile | <http://mirrors.huaweicloud.com> | Huawei mirror replacing the Ubuntu apt sources. |
+| Introduced by open source | <https://ubuntu.com> | docker/Dockerfile | <http://security.ubuntu.com> | Ubuntu security apt source replaced by the Huawei mirror. |
+| Introduced by open source | <https://repo.huaweicloud.com> | docker/Dockerfile | <https://repo.huaweicloud.com/repository/pypi/simple> | Python pip source configured in the image. |
+| Introduced by open source | <https://github.com/pytorch/pytorch> | docker/Dockerfile & docker/3.2.1-*/Dockerfile | <https://download.pytorch.org/whl/cpu> | PyTorch CPU wheel index. |
+| Self-developed | N/A | docker/Dockerfile | <swr.cn-southwest-2.myhuaweicloud.com> | Default CANN base image (CANN_BASE_IMAGE) pulled from Huawei Cloud SWR. |
+| Self-developed | N/A | third_party/ascend/build/setup_patch.py | <https://gitcode.com/Ascend/Triton-distributed-ascend.git> | Triton-distributed submodule repository. |
+| Self-developed | N/A | third_party/ascend/build/setup_patch.py | <https://github.com/triton-lang/triton-ascend/> | Triton Ascend project URL injected into package metadata. |
+| Self-developed | N/A | third_party/ascend/build/setup_patch.py & third_party/ascend/Triton-distributed-ascend/python/setup.py | `https://triton-ascend-artifacts.obs.myhuaweicloud.com/llvm-builds/{name}.tar.gz` | Download address of the prepared LLVM tool. |
+| Introduced by open source | <https://llvm.org/LICENSE.txt> | third_party/ascend/include/Dialect/TritonAscend/IR/ & third_party/ascend/lib/Dialect/TritonAscend/IR/ | <https://llvm.org/LICENSE.txt> | Apache License notice in source files. |
 | Introduced by open source | <https://netlib.org/cephes/> | third_party/ascend/language/cann/libdevice.py | <https://netlib.org/cephes/> | Function source statement. |
+| Introduced by open source | <https://github.com/d3/d3> | third_party/ascend/lib/TritonToGraph/ControlFlowGraph.cpp | <https://d3js.org/d3.v7.min.js> | D3.js library loaded by the exported CFG HTML page. |
+| Introduced by open source | <https://github.com/dagrejs/dagre-d3> | third_party/ascend/lib/TritonToGraph/ControlFlowGraph.cpp | <https://unpkg.com/dagre-d3@0.6.4/dist/dagre-d3.min.js> | dagre-d3 rendering library loaded by the exported CFG HTML page. |
+| Introduced by open source | <https://github.com/dagrejs/dagre> | third_party/ascend/lib/TritonToGraph/ControlFlowGraph.cpp | <https://unpkg.com/dagre@0.8.5/dist/dagre.min.js> | dagre layout library loaded by the exported CFG HTML page. |

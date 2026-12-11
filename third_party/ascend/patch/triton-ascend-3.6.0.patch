@@ -1,8 +1,8 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index cab58801f..406ed4634 100644
+index cab58801f..6a4ef1ce6 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -15,13 +15,22 @@ include(CTest)
+@@ -15,13 +15,26 @@ include(CTest)
  
  list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
  
@@ -17,6 +17,10 @@ index cab58801f..406ed4634 100644
  option(TRITON_BUILD_WITH_CCACHE "Build with ccache (if available)" ON)
  set(TRITON_CODEGEN_BACKENDS "" CACHE STRING "Enable different codegen backends")
  
++if("ascend" IN_LIST TRITON_CODEGEN_BACKENDS)
++  list(APPEND LLVM_TABLEGEN_FLAGS "-DBSPUB_DAVINCI_BISHENGIR")
++endif()
++
 +if(TRITON_BUILD_TD)
 +  set(TRITON_USE_ASCEND ON)
 +  add_compile_definitions(TRITON_USE_ASCEND=1)
@@ -25,7 +29,7 @@ index cab58801f..406ed4634 100644
  if(TRITON_BUILD_WITH_CCACHE)
    find_program(CCACHE_PROGRAM ccache)
    if(CCACHE_PROGRAM)
-@@ -129,6 +138,21 @@ function(add_triton_library name)
+@@ -129,6 +142,21 @@ function(add_triton_library name)
    set_property(GLOBAL APPEND PROPERTY TRITON_LIBS ${name})
    add_triton_object(${name} ${ARGN})
    llvm_update_compile_flags(${name})
@@ -47,7 +51,7 @@ index cab58801f..406ed4634 100644
  endfunction()
  
  set_property(GLOBAL PROPERTY TRITON_PLUGINS "")
-@@ -164,6 +188,21 @@ if (NOT WIN32 AND NOT APPLE AND NOT BSD)
+@@ -164,6 +192,21 @@ if (NOT WIN32 AND NOT APPLE AND NOT BSD)
    link_libraries(stdc++fs)
  endif()
  
@@ -69,7 +73,7 @@ index cab58801f..406ed4634 100644
  
  # -----
  
-@@ -176,11 +215,21 @@ if(TRITON_BUILD_PYTHON_MODULE)
+@@ -176,11 +219,21 @@ if(TRITON_BUILD_PYTHON_MODULE)
    # Python Interpreter is used to run lit tests
    find_package(Python3 REQUIRED COMPONENTS Development.Module Interpreter)
    find_package(pybind11 CONFIG REQUIRED HINTS "${Python3_SITELIB}")
@@ -91,19 +95,19 @@ index cab58801f..406ed4634 100644
    if (TRITON_BUILD_PROTON)
      add_subdirectory(third_party/proton)
    endif()
-@@ -306,11 +355,6 @@ if(TRITON_BUILD_PYTHON_MODULE)
+@@ -306,11 +359,6 @@ if(TRITON_BUILD_PYTHON_MODULE)
        message(FATAL_ERROR "TRITON_WHEEL_DIR must be set.")
    endif()
-
+ 
 -  configure_file(
 -    "${LLVM_SYSPATH}/bin/FileCheck"
 -    "${TRITON_WHEEL_DIR}/FileCheck"
 -    COPYONLY)
 -
  endif()
-
+ 
  if (UNIX AND NOT APPLE)
-@@ -338,6 +387,12 @@ endif()
+@@ -338,6 +386,12 @@ endif()
  find_package(Threads REQUIRED)
  
  add_subdirectory(third_party/f2reduce)
@@ -239,7 +243,7 @@ index cc0b4fa15..82f52f87e 100644
    TritonTestDialect
    TritonTestProton
 diff --git a/bin/RegisterTritonDialects.h b/bin/RegisterTritonDialects.h
-index 48049f026..e96284bc2 100644
+index 48049f026..78eabc5f9 100644
 --- a/bin/RegisterTritonDialects.h
 +++ b/bin/RegisterTritonDialects.h
 @@ -1,6 +1,36 @@
@@ -279,7 +283,7 @@ index 48049f026..e96284bc2 100644
  #include "nvidia/include/Dialect/NVGPU/IR/Dialect.h"
  #include "nvidia/include/Dialect/NVWS/IR/Dialect.h"
  #include "proton/Dialect/include/Conversion/ProtonGPUToLLVM/Passes.h"
-@@ -85,6 +114,19 @@ inline void registerTritonDialects(mlir::DialectRegistry &registry) {
+@@ -85,6 +115,19 @@ inline void registerTritonDialects(mlir::DialectRegistry &registry) {
    mlir::triton::registerConvertTritonGPUToLLVMPass();
    mlir::triton::registerConvertNVGPUToLLVMPass();
    mlir::triton::registerAllocateSharedMemoryNvPass();
@@ -299,7 +303,7 @@ index 48049f026..e96284bc2 100644
    mlir::registerLLVMDIScope();
    mlir::LLVM::registerInlinerInterface(registry);
    mlir::NVVM::registerInlinerInterface(registry);
-@@ -136,16 +178,39 @@ inline void registerTritonDialects(mlir::DialectRegistry &registry) {
+@@ -136,16 +179,39 @@ inline void registerTritonDialects(mlir::DialectRegistry &registry) {
    mlir::triton::proton::gpu::registerScheduleBufferStorePass();
    mlir::triton::proton::gpu::registerAddSchedBarriersPass();
  
@@ -348,13 +352,13 @@ index 2d2570771..91ed8b79a 100644
 @@ -1,4 +1,5 @@
  #include "./RegisterTritonDialects.h"
 +#include "ascend/include/DynamicCVPipeline/AllocMultiCache/AddMultiBufferInnerScope.h"
-
+ 
  #include "mlir/Tools/mlir-opt/MlirOptMain.h"
-
+ 
 @@ -6,6 +7,9 @@ int main(int argc, char **argv) {
    mlir::DialectRegistry registry;
    registerTritonDialects(registry);
-
+ 
 +  // Register AddMultiBufferInnerScope pass
 +  mlir::triton::registerAddMultiBufferInnerScopePasses();
 +
@@ -362,10 +366,19 @@ index 2d2570771..91ed8b79a 100644
        argc, argv, "Triton (GPU) optimizer driver\n", registry));
  }
 diff --git a/include/triton/Dialect/Triton/IR/TritonAttrDefs.td b/include/triton/Dialect/Triton/IR/TritonAttrDefs.td
-index 5a76a1d7b..4114df60c 100644
+index 5a76a1d7b..ec659dcaa 100644
 --- a/include/triton/Dialect/Triton/IR/TritonAttrDefs.td
 +++ b/include/triton/Dialect/Triton/IR/TritonAttrDefs.td
-@@ -130,8 +130,9 @@ def TT_InputPrecisionAttr : I32EnumAttr<
+@@ -109,6 +109,8 @@ def TT_RoundingModeAttr : I32EnumAttr<
+     [
+         I32EnumAttrCase<"RTZ", 0, "rtz">,
+         I32EnumAttrCase<"RTNE", 1, "rtne">,
++        I32EnumAttrCase<"RTA", 2, "rta">,
++        I32EnumAttrCase<"HYBRID", 3, "hybrid">,
+     ]> {
+     let cppNamespace = "::mlir::triton";
+ }
+@@ -130,8 +132,9 @@ def TT_InputPrecisionAttr : I32EnumAttr<
        I32EnumAttrCase<"TF32", 0, "tf32">,
        I32EnumAttrCase<"TF32x3", 1, "tf32x3">,
        I32EnumAttrCase<"IEEE", 2, "ieee">,
@@ -414,10 +427,21 @@ index 1b72c1376..ee5defb6e 100644
    }
    return success();
 diff --git a/python/src/ir.cc b/python/src/ir.cc
-index 5af645bc0..011f82d60 100644
+index 5af645bc0..e323b5a04 100644
 --- a/python/src/ir.cc
 +++ b/python/src/ir.cc
-@@ -332,6 +332,7 @@ void init_triton_ir(py::module &&m) {
+@@ -322,7 +322,9 @@ void init_triton_ir(py::module &&m) {
+ 
+   py::enum_<RoundingMode>(m, "ROUNDING_MODE", py::module_local())
+       .value("RTZ", RoundingMode::RTZ)
+-      .value("RTNE", RoundingMode::RTNE);
++      .value("RTNE", RoundingMode::RTNE)
++      .value("RTA", RoundingMode::RTA)
++      .value("HYBRID", RoundingMode::HYBRID);
+ 
+   py::enum_<PropagateNan>(m, "PROPAGATE_NAN", py::module_local())
+       .value("NONE", PropagateNan::NONE)
+@@ -332,6 +334,7 @@ void init_triton_ir(py::module &&m) {
        .value("TF32", InputPrecision::TF32)
        .value("TF32x3", InputPrecision::TF32x3)
        .value("IEEE", InputPrecision::IEEE)
@@ -425,7 +449,18 @@ index 5af645bc0..011f82d60 100644
        .value("BF16x3", InputPrecision::BF16x3)
        .value("BF16x6", InputPrecision::BF16x6)
        .export_values();
-@@ -1790,6 +1791,18 @@ void init_triton_ir(py::module &&m) {
+@@ -975,6 +978,10 @@ void init_triton_ir(py::module &&m) {
+            [](TritonOpBuilder &self) -> Type {
+              return self.getBuilder().getI64Type();
+            })
++      .def("get_hif8_ty",
++           [](TritonOpBuilder &self) -> Type {
++             return self.getBuilder().getType<HiFloat8Type>();
++           })
+       .def("get_fp8e4nv_ty",
+            [](TritonOpBuilder &self) -> Type {
+              return self.getBuilder().getType<Float8E4M3FNType>();
+@@ -1790,6 +1797,18 @@ void init_triton_ir(py::module &&m) {
                                                  llvm::StringRef(message));
               self.create<AssertOp>(condition, messageAttr);
             })
@@ -445,7 +480,7 @@ index 5af645bc0..011f82d60 100644
             [](TritonOpBuilder &self, Value &condition) {
               self.create<LLVM::AssumeOp>(condition);
 diff --git a/python/triton/_utils.py b/python/triton/_utils.py
-index a3cf0ff0c..28ba11c92 100644
+index a3cf0ff0c..df22d9fe9 100644
 --- a/python/triton/_utils.py
 +++ b/python/triton/_utils.py
 @@ -50,8 +50,9 @@ def validate_block_shape(shape: List[int]):
@@ -460,8 +495,25 @@ index a3cf0ff0c..28ba11c92 100644
          numel *= d
  
      if numel > TRITON_MAX_TENSOR_NUMEL:
+@@ -66,6 +67,8 @@ type_canonicalisation_dict = {
+     "uint1": "u1",
+     "i1": "u1",
+     # floating-point dtypes:
++    "hifloat8": "hif8",
++    "hif8": "hif8",
+     "float8e4nv": "fp8e4nv",
+     "float8e5": "fp8e5",
+     "float8e4b15": "fp8e4b15",
+@@ -118,6 +121,7 @@ BITWIDTH_DICT: Dict[str, int] = {
+        for n in (16, 32, 64)},
+     **{f"fp8{suffix}": 8
+        for suffix in ("e4nv", "e4b15", "e4b8", "e5", "e5b16")},
++    "hif8": 8,
+     "bf16": 16,
+     "void": 0,
+ }
 diff --git a/python/triton/compiler/code_generator.py b/python/triton/compiler/code_generator.py
-index c572f81e3..6e06b8477 100644
+index c572f81e3..4b4332368 100644
 --- a/python/triton/compiler/code_generator.py
 +++ b/python/triton/compiler/code_generator.py
 @@ -10,8 +10,16 @@ from dataclasses import dataclass
@@ -640,10 +692,16 @@ index c572f81e3..6e06b8477 100644
  
  
 diff --git a/python/triton/compiler/compiler.py b/python/triton/compiler/compiler.py
-index d4872a463..51347e144 100644
+index d4872a4..c75fff2 100644
 --- a/python/triton/compiler/compiler.py
 +++ b/python/triton/compiler/compiler.py
-@@ -10,6 +10,7 @@ from ..runtime.autotuner import OutOfResources
+@@ -1,4 +1,5 @@
+ from __future__ import annotations
++from contextlib import nullcontext
+ import hashlib
+ import json
+ from .._C.libtriton import get_cache_invalidating_env_vars, ir
+@@ -10,12 +11,16 @@ from ..runtime.autotuner import OutOfResources
  from ..runtime.cache import get_cache_manager, get_dump_manager, get_override_manager, get_cache_key
  from ..runtime.driver import driver
  from ..tools.disasm import get_sass
@@ -651,51 +709,350 @@ index d4872a463..51347e144 100644
  from pathlib import Path
  import re
  import functools
-@@ -321,7 +322,29 @@ def compile(src, target=None, options=None, _env_vars=None):
++import threading
+ import os
+ import time
+ import copy
++from contextlib import contextmanager
++from contextvars import ContextVar
+ 
+ # - ^\s*tt\.func\s+ : match the start of the string, any leading whitespace, the keyword func,
+ #    and any following whitespace
+@@ -223,7 +228,45 @@ class CompileTimer:
+         )
+ 
+ 
++_compilation_listener_observer = ContextVar("triton_compilation_listener_observer", default=None)
++
++
++@contextmanager
++def _compilation_listener_scope(before_listener):
++    """Track callback effects for one synchronous JIT continuation."""
++    token = _compilation_listener_observer.set(before_listener)
++    try:
++        yield
++    finally:
++        _compilation_listener_observer.reset(token)
++
++
++def _notify_compilation_listener(listener, **kwargs):
++    before_listener = _compilation_listener_observer.get()
++    if before_listener is not None:
++        before_listener()
++    listener(**kwargs)
++
++
+ def compile(src, target=None, options=None, _env_vars=None):
++    # Backends may return a guarded bundle with independently cached variants.
++    # The default path and public call signature remain unchanged.
++    if target is None:
++        target = driver.active.get_current_target()
++    assert isinstance(target, GPUTarget), "target must be of GPUTarget type"
++    backend = make_backend(target)
++    hook = getattr(backend, "compile_bundle", None)
++    if hook is not None and options and options.get("block_batching_factor", 1) != 1:
++        if options["block_batching_factor"] == "auto":
++            env = dict(get_cache_invalidating_env_vars() if _env_vars is None else _env_vars)
++            def compile_variant(variant, frozen_src=None):
++                return _compile(src if frozen_src is None else frozen_src, target, variant, env)
++            return hook(src, options, compile_variant, env_vars=env)
++        return hook(src, options, lambda variant, frozen_src=None: _compile(src if frozen_src is None else frozen_src, target, variant, _env_vars))
++    return _compile(src, target, options, _env_vars)
++
++
++def _compile(src, target=None, options=None, _env_vars=None):
+     compilation_listener = knobs.compilation.listener
      if compilation_listener:
-         timer.finished_ir_initialization()
-     for ext, compile_ir in list(stages.items())[first_stage:]:
--        next_module = compile_ir(module, metadata)
+         timer = CompileTimer()
+@@ -245,7 +288,6 @@ def compile(src, target=None, options=None, _env_vars=None):
+     env_vars = get_cache_invalidating_env_vars() if _env_vars is None else _env_vars
+     key = get_cache_key(src, backend, options, env_vars=env_vars)
+     hash = hashlib.sha256(key.encode("utf-8")).hexdigest()
+-    fn_cache_manager = get_cache_manager(hash)
+     # For dumping/overriding only hash the source as we want it to be independent of triton
+     # core changes to make it easier to track kernels by hash.
+     enable_override = knobs.compilation.override
+@@ -259,14 +301,19 @@ def compile(src, target=None, options=None, _env_vars=None):
+     # the file name to 150 characters to be safe.
+     file_name = src.name[:150]
+     metadata_filename = f"{file_name}.json"
+-    metadata_group = fn_cache_manager.get_group(metadata_filename) or {}
+-    metadata_path = metadata_group.get(metadata_filename)
+-    always_compile = knobs.compilation.always_compile
++    cache_scope = getattr(backend, "compilation_cache_scope", None)
++    with (cache_scope(src, hash) if cache_scope is not None else nullcontext(get_cache_manager(hash))) as fn_cache_manager:
++        metadata_group = fn_cache_manager.get_group(metadata_filename) or {}
++        metadata_path = metadata_group.get(metadata_filename)
++        always_compile = knobs.compilation.always_compile
++        if not always_compile and metadata_path is not None:
++            # cache hit!
++            res = CompiledKernel(src, metadata_group, hash)
++
+     if not always_compile and metadata_path is not None:
+-        # cache hit!
+-        res = CompiledKernel(src, metadata_group, hash)
+         if compilation_listener:
+-            compilation_listener(
++            _notify_compilation_listener(
++                compilation_listener,
+                 src=src,
+                 metadata=res.metadata._asdict(),
+                 metadata_group=metadata_group,
+@@ -275,89 +322,118 @@ def compile(src, target=None, options=None, _env_vars=None):
+             )
+         return res
+ 
+-    # initialize metadata
+-    metadata = {
+-        "hash": hash,
+-        "target": target,
+-        **options.__dict__,
+-        **env_vars,
+-    }
+-    metadata["triton_version"] = __version__
+-    # run compilation pipeline  and populate metadata
+-    stages = dict()
+-    backend.add_stages(stages, options, src.language)
+-    first_stage = list(stages.keys()).index(src.ext)
+-    # when the source is an IR file, don't apply the passes related to this stage. This makes it easier to write IR level tests.
+-    if ir_source:
+-        first_stage += 1
+-
+-    # For IRSource, we have already grabbed the context + called both
+-    # ir.load_dialects and backend.load_dialects.
+-    if not isinstance(src, IRSource):
+-        context = ir.context()
+-        ir.load_dialects(context)
+-        backend.load_dialects(context)
+-
+-    codegen_fns = backend.get_codegen_implementation(options)
+-    module_map = backend.get_module_map()
+-    try:
+-        module = src.make_ir(target, options, codegen_fns, module_map, context)
+-    except Exception as e:
+-        filter_traceback(e)
+-        raise
+-
+-    if ir_source:
+-        ir_filename = f"{file_name}.{src.ext}"
+-        metadata_group[ir_filename] = fn_cache_manager.put(module, ir_filename)
+-    else:
+-        ir_filename = f"{file_name}.source"
+-        metadata_group[ir_filename] = fn_cache_manager.put(module, ir_filename)
++    writer_factory = getattr(backend, "make_compilation_writer", None)
++    writer_context = (writer_factory(src, options, fn_cache_manager, enable_override)
++                      if writer_factory is not None else nullcontext(fn_cache_manager))
++
++    with writer_context as stage_cache_manager:
++        # initialize metadata
++        metadata = {
++            "hash": hash,
++            "target": target,
++            **options.__dict__,
++            **env_vars,
++        }
++        metadata["triton_version"] = __version__
++        # run compilation pipeline  and populate metadata
++        stages = dict()
++        backend.add_stages(stages, options, src.language)
++        first_stage = list(stages.keys()).index(src.ext)
++        # when the source is an IR file, don't apply the passes related to this stage. This makes it easier to write IR level tests.
++        if ir_source:
++            first_stage += 1
++
++        # For IRSource, we have already grabbed the context + called both
++        # ir.load_dialects and backend.load_dialects.
++        if not isinstance(src, IRSource):
++            context = ir.context()
++            ir.load_dialects(context)
++            backend.load_dialects(context)
++
++        codegen_fns = backend.get_codegen_implementation(options)
++        module_map = backend.get_module_map()
 +        try:
-+            next_module = compile_ir(module, metadata)
++            module = src.make_ir(target, options, codegen_fns, module_map, context)
 +        except Exception as e:
-+            if (ext == "ttadapter"):
-+                stage_name = "ConvertTritonIRToLinalgIR"
-+            elif (ext == "npubin"):
-+                stage_name = "ConvertLinalgIRToBinary"
-+            elif (ext == "bcmlir"):
-+                stage_name = "BytecodeToLinalgIRByBishengirOpt"
-+            elif (ext == "mlirbc"):
-+                stage_name = "LinalgIRToBytecodeByTritonMLIROpt"
-+            else:
-+                stage_name = "MLIRCompile"
-+            if hasattr(e, 'stderr') and e.stderr:
-+                error_detail = e.stderr.decode('utf-8') if isinstance(e.stderr, bytes) else e.stderr
-+            else:
-+                error_detail = str(e)
-+            from ..runtime.cache import FileCacheManager
-+            if isinstance(fn_cache_manager, FileCacheManager):
-+                error_detail += f"\n\n[INFO]: The compiled kernel cache is in {fn_cache_manager.cache_dir}\n\n"
-+            else:
-+                error_detail += f"\n\n[INFO]: The compiled kernel cache is {file_name}.{ext}\n\n"
-+            raise MLIRCompilationError(stage_name, error_detail) from e
-         ir_filename = f"{file_name}.{ext}"
-         if fn_override_manager is None:
-             # Users can override kernels at scale by setting `ir_override` in autotune config
-@@ -420,8 +443,10 @@ class CompiledKernel:
-         # stores the text of each level of IR that was generated during compilation
-         asm_files = [Path(p) for c, p in metadata_group.items() if not c.endswith(".json")]
-         binary_ext = backend.binary_ext
-+        binary_extensions = getattr(backend, 'binary_extensions', {binary_ext})
-         self.asm = AsmDict({
--            file.suffix[1:]: file.read_bytes() if file.suffix[1:] == binary_ext else file.read_text()
-+            file.suffix[1:]:
-+            file.read_bytes() if file.suffix[1:] in binary_extensions else file.read_text()
-             for file in asm_files
-         })
-         self.metadata_group = metadata_group
-@@ -463,7 +488,7 @@ class CompiledKernel:
-             knobs.runtime.kernel_load_start_hook(self.module, self.function, self.name, self.metadata_group, self.hash)
++            filter_traceback(e)
++            raise
++
++        if ir_source:
++            ir_filename = f"{file_name}.{src.ext}"
++            metadata_group[ir_filename] = stage_cache_manager.put(module, ir_filename)
++        else:
++            ir_filename = f"{file_name}.source"
++            metadata_group[ir_filename] = stage_cache_manager.put(module, ir_filename)
+ 
+-    use_ir_loc = knobs.compilation.use_ir_loc
+-    if ir_source and use_ir_loc:
+-        module.create_location_snapshot(src.path)
+-        print(f"Creating new locations for {src.path}")
++        use_ir_loc = knobs.compilation.use_ir_loc
++        if ir_source and use_ir_loc:
++            module.create_location_snapshot(src.path)
++            print(f"Creating new locations for {src.path}")
+ 
+-    if compilation_listener:
+-        timer.finished_ir_initialization()
+-    for ext, compile_ir in list(stages.items())[first_stage:]:
+-        next_module = compile_ir(module, metadata)
+-        ir_filename = f"{file_name}.{ext}"
+-        if fn_override_manager is None:
+-            # Users can override kernels at scale by setting `ir_override` in autotune config
+-            # without TRITON_KERNEL_OVERRIDE
+-            if (ir_override := metadata.get("ir_override", None)) and ir_override.endswith(f".{ext}"):
+-                next_module = parse(ir_override, ext, context)
+-        elif full_name := fn_override_manager.get_file(ir_filename):
+-            print(f"\nOverriding kernel with file {full_name}")
+-            next_module = parse(full_name, ext, context)
+-        # If TRITON_STORE_BINARY_ONLY is 1, only store cubin/hsaco/json
+-        if (not store_only_binary) or (ext in ("cubin", "hsaco", "json")):
+-            metadata_group[ir_filename] = fn_cache_manager.put(next_module, ir_filename)
+-        if fn_dump_manager is not None:
+-            fn_dump_manager.put(next_module, ir_filename)
+-            if ext == "cubin":
+-                sass = get_sass(next_module)
+-                fn_dump_manager.put(sass, file_name + ".sass")
+-        # use an env variable to parse ir from file
+-        if use_ir_loc == ext:
+-            ir_full_name = fn_cache_manager.get_file(ir_filename)
+-            next_module.create_location_snapshot(ir_full_name)
+-            print(f"Creating new locations for {ir_full_name}")
+-        module = next_module
+         if compilation_listener:
+-            timer.stage_finished(ext)
+-    # write-back metadata
+-    metadata_group[metadata_filename] = fn_cache_manager.put(json.dumps(metadata, default=vars), metadata_filename,
+-                                                             binary=False)
+-    fn_cache_manager.put_group(metadata_filename, metadata_group)
++            timer.finished_ir_initialization()
++        for ext, compile_ir in list(stages.items())[first_stage:]:
++            try:
++                next_module = compile_ir(module, metadata)
++            except Exception as e:
++                if (ext == "ttadapter"):
++                    stage_name = "ConvertTritonIRToLinalgIR"
++                elif (ext == "npubin"):
++                    stage_name = "ConvertLinalgIRToBinary"
++                else:
++                    stage_name = "MLIRCompile"
++                if hasattr(e, 'stderr') and e.stderr:
++                    error_detail = e.stderr.decode('utf-8') if isinstance(e.stderr, bytes) else e.stderr
++                else:
++                    error_detail = str(e)
++                from ..runtime.cache import FileCacheManager
++                if isinstance(fn_cache_manager, FileCacheManager):
++                    error_detail += f"\n\n[INFO]: The compiled kernel cache is in {fn_cache_manager.cache_dir}\n\n"
++                else:
++                    error_detail += f"\n\n[INFO]: The compiled kernel cache is {file_name}.{ext}\n\n"
++                raise MLIRCompilationError(stage_name, error_detail) from e
++            ir_filename = f"{file_name}.{ext}"
++            if fn_override_manager is None:
++                # Users can override kernels at scale by setting `ir_override` in autotune config
++                # without TRITON_KERNEL_OVERRIDE
++                if (ir_override := metadata.get("ir_override", None)) and ir_override.endswith(f".{ext}"):
++                    next_module = parse(ir_override, ext, context)
++            elif full_name := fn_override_manager.get_file(ir_filename):
++                print(f"\nOverriding kernel with file {full_name}")
++                next_module = parse(full_name, ext, context)
++            # If TRITON_STORE_BINARY_ONLY is 1, only store the final binary.
++            if (not store_only_binary) or (ext in (backend.binary_ext, "json")):
++                metadata_group[ir_filename] = stage_cache_manager.put(next_module, ir_filename)
++            if fn_dump_manager is not None:
++                fn_dump_manager.put(next_module, ir_filename)
++                if ext == "cubin":
++                    sass = get_sass(next_module)
++                    fn_dump_manager.put(sass, file_name + ".sass")
++            # use an env variable to parse ir from file
++            if use_ir_loc == ext:
++                ir_full_name = stage_cache_manager.get_file(ir_filename)
++                next_module.create_location_snapshot(ir_full_name)
++                print(f"Creating new locations for {ir_full_name}")
++            module = next_module
++            if compilation_listener:
++                timer.stage_finished(ext)
++        # write-back metadata
++        metadata_group[metadata_filename] = stage_cache_manager.put(json.dumps(metadata, default=vars), metadata_filename,
++                                                                 binary=False)
++        commit = getattr(stage_cache_manager, "commit", None)
++        if commit is None:
++            fn_cache_manager.put_group(metadata_filename, metadata_group)
++            result = None
++        else:
++            result = commit(src, metadata_group, hash)
++            metadata_group = result.metadata_group
+ 
+-    # notify any listener
+-    if compilation_listener:
+-        compilation_listener(src=src, metadata=metadata, metadata_group=metadata_group, times=timer.end(),
+-                             cache_hit=False)
+-    # return handle to compiled kernel
+-    return CompiledKernel(src, metadata_group, hash)
++        # notify any listener
++        if compilation_listener:
++            _notify_compilation_listener(compilation_listener, src=src, metadata=metadata, metadata_group=metadata_group,
++                                         times=timer.end(), cache_hit=False)
++        # return handle to compiled kernel
++        return result if result is not None else CompiledKernel(src, metadata_group, hash)
+ 
+ 
+ def make_backend(target: GPUTarget) -> BaseBackend:
+@@ -402,7 +478,9 @@ def _raise_error(err, *args, **kwargs):
+ 
+ 
+ class CompiledKernel:
+-
++    # Only the per-instance RLock below is lazily created on first use;
++    # device loading happens in _init_handles_impl(), which is serialized.
++    _initialization_lock_guard = threading.Lock()
+     def __init__(self, src, metadata_group, hash):
+         from collections import namedtuple
+         metadata_path = next((Path(p) for c, p in metadata_group.items() if c.endswith(".json")))
+@@ -432,8 +510,38 @@ class CompiledKernel:
+         self.module = None
+         self.function = None
+         self._run = None
++        self._initialization_complete = False
++        self._initialization_lock = None
++        self._initialization_started = False
++        self._load_hook_started = False
+ 
+     def _init_handles(self):
++        # Fast path: an already initialized kernel needs no lock. A failed
++        # initialization keeps _initialization_complete False and still takes
++        # the locked path below, where the error is raised on every call.
++        if self._initialization_complete:
++            return
++        if self._initialization_lock is None:
++            with self._initialization_lock_guard:
++                self._initialization_lock = threading.RLock()
++        with self._initialization_lock:
++            if self._initialization_complete:
++                return
++            if self._initialization_started:
++                # A failed or reentrant initialization cannot be treated as a
++                # usable module, nor can its callbacks safely be replayed.
++                raise RuntimeError("Kernel initialization did not complete; cannot retry or launch this kernel")
++            self._initialization_started = True
++            return self._init_handles_impl()
++
++    def _call_load_hook(self, hook):
++        if hook is not None:
++            # Only the exact empty built-in chain is known to have no effects;
++            # subclasses may override __call__ even when calls is empty.
++            self._load_hook_started |= type(hook) is not knobs.HookChain or bool(hook.calls)
++            hook(self.module, self.function, self.name, self.metadata_group, self.hash)
++
++    def _init_handles_impl(self):
+         if self.module is not None:
+             return
+ 
+@@ -459,20 +567,19 @@ class CompiledKernel:
+             max_tmem_size = 512  # tmem size in number of columns
+             if self.metadata.tmem_size > max_tmem_size:
+                 raise_(OutOfResources(self.metadata.tmem_size, max_tmem_size, "tensor memory"))
+-        if knobs.runtime.kernel_load_start_hook is not None:
+-            knobs.runtime.kernel_load_start_hook(self.module, self.function, self.name, self.metadata_group, self.hash)
++        self._call_load_hook(knobs.runtime.kernel_load_start_hook)
          # TODO: n_regs, n_spills should be metadata generated when calling `ptxas`
          self.module, self.function, self.n_regs, self.n_spills, self.n_max_threads = driver.active.utils.load_binary(
 -            self.name, self.kernel, self.metadata.shared, device)
@@ -703,6 +1060,18 @@ index d4872a463..51347e144 100644
          warp_size = driver.active.get_current_target().warp_size
          if self.metadata.num_warps * warp_size > self.n_max_threads:
              raise_(OutOfResources(self.metadata.num_warps * warp_size, self.n_max_threads, "threads"))
+-        if knobs.runtime.kernel_load_end_hook is not None:
+-            knobs.runtime.kernel_load_end_hook(self.module, self.function, self.name, self.metadata_group, self.hash)
++        self._call_load_hook(knobs.runtime.kernel_load_end_hook)
++        self._initialization_complete = True
+ 
+     @property
+     def run(self):
+-        if self._run is None:
++        if not self._initialization_complete:
+             self._init_handles()
+         return self._run
+ 
 diff --git a/python/triton/compiler/errors.py b/python/triton/compiler/errors.py
 index 39e6c4dfb..c72ca65c2 100644
 --- a/python/triton/compiler/errors.py
@@ -732,8 +1101,81 @@ index 39e6c4dfb..c72ca65c2 100644
 +
 +    def format_line_delim(self, keyword):
 +        return f"///------------------{keyword}------------------\n"
+diff --git a/python/triton/language/core.py b/python/triton/language/core.py
+index 29f6a367f..31afb3f22 100644
+--- a/python/triton/language/core.py
++++ b/python/triton/language/core.py
+@@ -377,7 +377,7 @@ def check_bit_width(value, shift_value):
+ class dtype(base_type):
+     SINT_TYPES = ['int8', 'int16', 'int32', 'int64']
+     UINT_TYPES = ['int1', 'uint8', 'uint16', 'uint32', 'uint64']
+-    FP_TYPES = ['fp8e4b15', 'fp8e4nv', 'fp8e4b8', 'fp8e5', 'fp8e5b16', 'fp16', 'bf16', 'fp32', 'fp64']
++    FP_TYPES = ['hif8', 'fp8e4b15', 'fp8e4nv', 'fp8e4b8', 'fp8e5', 'fp8e5b16', 'fp16', 'bf16', 'fp32', 'fp64']
+     STANDARD_FP_TYPES = ['fp16', 'bf16', 'fp32', 'fp64']
+     OTHER_TYPES = ['void']
+ 
+@@ -403,7 +403,12 @@ class dtype(base_type):
+             self.int_signedness = dtype.SIGNEDNESS.UNSIGNED
+             self.int_bitwidth = self.primitive_bitwidth
+         elif name in dtype.FP_TYPES:
+-            if name == 'fp8e4b15':
++            if name == 'hif8':
++                # HiF8 precision varies with the exponent. Do not describe it
++                # using the fixed-field parameters of an OCP FP8 format.
++                self.fp_mantissa_width = None
++                self.exponent_bias = None
++            elif name == 'fp8e4b15':
+                 self.fp_mantissa_width = 3
+                 self.exponent_bias = 15
+             elif name == 'fp8e4nv':
+@@ -433,6 +438,9 @@ class dtype(base_type):
+             else:
+                 raise RuntimeError(f'Unsupported floating-point type {name}')
+ 
++    def is_hif8(self):
++        return self.name == 'hif8'
++
+     def is_fp8(self):
+         return 'fp8' in self.name
+ 
+@@ -590,6 +598,8 @@ class dtype(base_type):
+             return builder.get_fp8e5_ty()
+         elif self.name == 'fp8e5b16':
+             return builder.get_fp8e5b16_ty()
++        elif self.name == 'hif8':
++            return builder.get_hif8_ty()
+         elif self.name == 'fp8e4nv':
+             return builder.get_fp8e4nv_ty()
+         elif self.name == 'fp8e4b8':
+@@ -797,6 +807,7 @@ uint8 = dtype('uint8')
+ uint16 = dtype('uint16')
+ uint32 = dtype('uint32')
+ uint64 = dtype('uint64')
++hifloat8 = dtype('hif8')
+ float8e5 = dtype('fp8e5')
+ float8e5b16 = dtype('fp8e5b16')
+ float8e4nv = dtype('fp8e4nv')
+@@ -1583,8 +1594,16 @@ def _aggregate(cls):
+ 
+     for (name, member) in inspect.getmembers(cls):
+         if inspect.isfunction(member) or inspect.ismethod(member) or isinstance(member, JITCallable):
+-            if name != "__init__":
+-                setattr(aggregate_value, name, member)
++            if name == "__init__":
++                continue
++            # __annotate__ is a Python 3.14+ internal; exclude from hash and
++            # don't copy it onto the aggregate value type.
++            if name == "__annotate__":
++                continue
++            setattr(aggregate_value, name, member)
++
++            # Exclude __annotate_func__ from hash — isn't user facing (Python 3.14+).
++            if name != "__annotate_func__":
+                 hash_attrs.append(member)
+ 
+     aggregate_value.hash_attrs = hash_attrs
 diff --git a/python/triton/language/math.py b/python/triton/language/math.py
-index 582cd876cb..13ff1cef09 100644
+index 582cd876c..034fe0f87 100644
 --- a/python/triton/language/math.py
 +++ b/python/triton/language/math.py
 @@ -21,8 +21,12 @@ def _check_dtype(dtypes: List[str]) -> T:
@@ -761,19 +1203,54 @@ index 582cd876cb..13ff1cef09 100644
  @core._tensor_member_fn
  def exp(x, _semantic=None):
 diff --git a/python/triton/language/semantic.py b/python/triton/language/semantic.py
-index 52192cf3e..241ba3378 100644
+index 42bf7024f..5bdd17f45 100644
 --- a/python/triton/language/semantic.py
 +++ b/python/triton/language/semantic.py
-@@ -219,7 +219,7 @@ class TritonSemantic(Generic[TensorTy]):
-         min_value = self.scalar_constant(min_value, tl.int64)
-         cond = self.and_(self.less_equal(ret, max_value), self.greater_equal(ret, min_value))
-         msg = f"int{lhs_sca_ty.int_bitwidth} overflow detected for operation {binary_op.__name__}"
+@@ -66,6 +66,8 @@ class TritonSemantic(Generic[TensorTy]):
+ 
+     def computation_type_impl(self, a_ty: tl.dtype, a_is_scalar: bool, b_ty: tl.dtype, b_is_scalar: bool,
+                               div_or_mod: bool) -> tl.dtype:
++        if a_ty.is_hif8() or b_ty.is_hif8():
++            return tl.float64 if a_ty.is_fp64() or b_ty.is_fp64() else tl.float32
+         # 0) For scalars we follow semantics similar to PyTorch, namely:
+         # - If the scalar is of a lower or equal kind (bool < uint < int < fp),
+         #   it doesn't participate in the promotion
+@@ -210,16 +212,24 @@ class TritonSemantic(Generic[TensorTy]):
+         rhs_sca_ty = rhs.type.scalar
+         assert lhs_sca_ty == rhs_sca_ty
+         assert lhs_sca_ty.is_int()
+-        lhs = self.cast(lhs, tl.int64)
+-        rhs = self.cast(rhs, tl.int64)
+-        ret = binary_op(lhs, rhs, False)
+-        max_value = lhs_sca_ty.get_int_max_value()
+-        max_value = self.scalar_constant(max_value, tl.int64)
+-        min_value = lhs_sca_ty.get_int_min_value()
+-        min_value = self.scalar_constant(min_value, tl.int64)
+-        cond = self.and_(self.less_equal(ret, max_value), self.greater_equal(ret, min_value))
+-        msg = f"int{lhs_sca_ty.int_bitwidth} overflow detected for operation {binary_op.__name__}"
 -        self.device_assert(cond, msg, None)
-+        self.device_assert(cond, msg, None, auto_overflow=True)
++        get_check_loc = getattr(self.builder, "codegen_fns", {}).get("get_overflow_check_loc")
++        loc = self.builder.get_loc() if get_check_loc is not None else None
++        if loc is not None:
++            self.builder.set_loc(get_check_loc(loc))
++        try:
++            lhs = self.cast(lhs, tl.int64)
++            rhs = self.cast(rhs, tl.int64)
++            ret = binary_op(lhs, rhs, False)
++            max_value = lhs_sca_ty.get_int_max_value()
++            max_value = self.scalar_constant(max_value, tl.int64)
++            min_value = lhs_sca_ty.get_int_min_value()
++            min_value = self.scalar_constant(min_value, tl.int64)
++            cond = self.and_(self.less_equal(ret, max_value), self.greater_equal(ret, min_value))
++            msg = f"int{lhs_sca_ty.int_bitwidth} overflow detected for operation {binary_op.__name__}"
++            self.device_assert(cond, msg, None, auto_overflow=True)
++        finally:
++            if loc is not None:
++                self.builder.set_loc(loc)
  
      def add(self, input: TensorTy | numbers.Number, other: TensorTy | numbers.Number,
              sanitize_overflow: bool) -> TensorTy:
-@@ -344,6 +344,9 @@ class TritonSemantic(Generic[TensorTy]):
+@@ -344,6 +354,9 @@ class TritonSemantic(Generic[TensorTy]):
                  raise TypeError("Cannot mod " + scalar_ty.__repr__() + " by " + other_scalar_ty.__repr__() + " "
                                  "because they have different signedness;"
                                  "this is unlikely to result in a useful answer. Cast them to the same signedness.")
@@ -783,7 +1260,27 @@ index 52192cf3e..241ba3378 100644
              if scalar_ty.is_int_signed():
                  return self.tensor(self.builder.create_srem(input.handle, other.handle), input.type)
              else:
-@@ -429,22 +432,61 @@ class TritonSemantic(Generic[TensorTy]):
+@@ -417,8 +430,18 @@ class TritonSemantic(Generic[TensorTy]):
+         return input, other
+ 
+     def and_(self, input: TensorTy, other: TensorTy) -> TensorTy:
++        # Track boolean provenance without changing byte-valued data operations.
++        bool_mask = all(isinstance(value, bool) or
++                        (isinstance(value, self.tensor) and
++                         (value.dtype.is_bool() or
++                          (value.dtype.is_int8() and (getattr(value, 'was_bool_to_int8', False) or
++                                                     getattr(value, '_bool_mask', False)))))
++                        for value in (input, other))
+         input, other = self.bitwise_op_type_checking_impl(input, other)
+-        return self.tensor(self.builder.create_and(input.handle, other.handle), input.type)
++        ret = self.tensor(self.builder.create_and(input.handle, other.handle), input.type)
++        if bool_mask and ret.dtype.is_int8():
++            ret._bool_mask = True
++        return ret
+ 
+     def or_(self, input: TensorTy, other: TensorTy) -> TensorTy:
+         input, other = self.bitwise_op_type_checking_impl(input, other)
+@@ -429,22 +452,61 @@ class TritonSemantic(Generic[TensorTy]):
          return self.tensor(self.builder.create_xor(input.handle, other.handle), input.type)
  
      def logical_and(self, input: TensorTy, other: TensorTy) -> TensorTy:
@@ -851,7 +1348,7 @@ index 52192cf3e..241ba3378 100644
          return self.invert(input)
  
      def lshr(self, input: TensorTy, other: TensorTy) -> TensorTy:
-@@ -468,14 +510,22 @@ class TritonSemantic(Generic[TensorTy]):
+@@ -468,14 +530,22 @@ class TritonSemantic(Generic[TensorTy]):
  
      def minus(self, input: TensorTy) -> TensorTy:
          input_sca_ty = input.type.scalar
@@ -875,21 +1372,55 @@ index 52192cf3e..241ba3378 100644
              raise ValueError("wrong type argument to unary invert (" + input_sca_ty.__repr__() + ")")
          _1 = self.tensor(self.builder.get_all_ones_value(input_sca_ty.to_ir(self.builder)), input_sca_ty)
          return self.xor_(input, _1)
-@@ -579,8 +629,11 @@ class TritonSemantic(Generic[TensorTy]):
+@@ -579,8 +649,6 @@ class TritonSemantic(Generic[TensorTy]):
          if end <= start:
              raise ValueError("arange's end argument must be greater than the start argument")
          range = end - start
 -        if (range & (range - 1)) != 0:
 -            raise ValueError("arange's range must be a power of 2")
-+        # Check if compile_mode is simt, then range must be a power of 2
-+        if self.builder.is_simt_mode():
-+            # Check if range is a power of 2
-+            if (range & (range - 1)) != 0:
-+                raise ValueError("arange's range must be a power of 2")
          shape = [range]
          if ret_ty is None:
              ret_ty = tl.block_type(tl.int32, shape)
-@@ -1009,6 +1062,8 @@ class TritonSemantic(Generic[TensorTy]):
+@@ -606,6 +674,11 @@ class TritonSemantic(Generic[TensorTy]):
+         return self.scalar_constant(value, dtype)
+ 
+     def full(self, shape: List[int], value, dtype: tl.dtype) -> TensorTy:
++        if (dtype is not None and dtype.is_hif8() and shape
++                and (not isinstance(value, tl.tensor) or not value.dtype.is_hif8())):
++            # HiFloat8 constants need target conversion, not an IEEE FloatAttr.
++            # Broadcast in FP32 first so conversion remains a tensor operation.
++            return self.cast(self.full(shape, value, tl.float32), dtype)
+         return self.splat(self.make_scalar(value, dtype), shape)
+ 
+ # ===----------------------------------------------------------------------===//
+@@ -795,6 +868,26 @@ class TritonSemantic(Generic[TensorTy]):
+         src_ty = input.type
+         src_sca_ty = src_ty.scalar
+         dst_sca_ty = dst_ty.scalar
++        if src_sca_ty.is_hif8() or dst_sca_ty.is_hif8():
++            if src_sca_ty == dst_sca_ty:
++                return input
++            if src_ty.is_block():
++                dst_ty = src_ty.with_element_ty(dst_sca_ty)
++            if dst_sca_ty.is_hif8():
++                if not src_sca_ty.is_fp32():
++                    return self.cast(self.cast(input, tl.float32), dst_ty, fp_downcast_rounding)
++                modes = {None: ir.ROUNDING_MODE.RTA, "rta": ir.ROUNDING_MODE.RTA,
++                         "hybrid": ir.ROUNDING_MODE.HYBRID}
++                if fp_downcast_rounding not in modes:
++                    raise ValueError("HiFloat8 conversion supports rta or hybrid rounding")
++                rounding = modes[fp_downcast_rounding]
++            else:
++                if fp_downcast_rounding is not None:
++                    raise ValueError("Rounding is only selectable when converting to HiFloat8")
++                if not dst_sca_ty.is_fp32():
++                    return self.cast(self.cast(input, tl.float32), dst_ty)
++                rounding = None
++            return self.tensor(self.builder.create_fp_to_fp(input.handle, dst_ty.to_ir(self.builder), rounding), dst_ty)
+         if src_sca_ty == dst_sca_ty:
+             return input
+         if src_ty.is_block():
+@@ -1009,6 +1102,8 @@ class TritonSemantic(Generic[TensorTy]):
          # Check `boundary_check` argument
          boundary_check = self._canonicalize_boundary_check(boundary_check, dst_ty.get_block_shapes())
  
@@ -898,7 +1429,7 @@ index 52192cf3e..241ba3378 100644
          # Build IR
          return self.tensor(
              self.builder.create_tensor_pointer_load(ptr.handle, boundary_check, padding, cache, eviction, is_volatile),
-@@ -1026,7 +1081,12 @@ class TritonSemantic(Generic[TensorTy]):
+@@ -1026,7 +1121,12 @@ class TritonSemantic(Generic[TensorTy]):
              raise ValueError("`padding_option` or `boundary_check` argument is not supported for loading a tensor of"
                               "pointers or loading a scalar. Because the compiler does not know the boundary; please "
                               "use block pointers (defined by `make_block_ptr`) instead")
@@ -912,7 +1443,17 @@ index 52192cf3e..241ba3378 100644
          # For a pointer of scalar, check the type of `mask` and `other`
          if not ptr.type.is_block():
              if mask and mask.type.is_block():
-@@ -1065,13 +1125,19 @@ class TritonSemantic(Generic[TensorTy]):
+@@ -1034,6 +1134,9 @@ class TritonSemantic(Generic[TensorTy]):
+             if other and other.type.is_block():
+                 raise ValueError("Other argument cannot be block type if pointer argument is not a block")
+ 
++        if mask is not None and mask.dtype.is_int8() and getattr(mask, '_bool_mask', False):
++            mask = self.cast(mask, tl.int1)
++
+         # Make `mask` and `other` into the same shape as `ptr`
+         if ptr.type.is_block():
+             if mask is not None:
+@@ -1065,13 +1168,19 @@ class TritonSemantic(Generic[TensorTy]):
  
          # Build IR
          if mask is None:
@@ -925,19 +1466,31 @@ index 52192cf3e..241ba3378 100644
 +            load_handle = self.builder.create_masked_load(ptr.handle, mask.handle, other.handle if other else None,
 +                                                          cache, eviction, is_volatile)
 +
-+        if is_bool:
+         if is_bool:
+-            ret = self.cast(ret, tl.int1)
 +            load_handle.set_attr("was_bool_to_int8", self.builder.get_bool_attr(True))
 +
 +        ret = self.tensor(load_handle, dst_ty)
 +        # Do not cast back to int1 when is_bool=true. We directly use the int8 tensor given by tl.load
-         if is_bool:
--            ret = self.cast(ret, tl.int1)
++        if is_bool:
 +            ret.was_bool_to_int8 = True
 +
          return ret
  
      def load(self, ptr: TensorTy, mask: Optional[TensorTy], other: Optional[TensorTy], boundary_check: Tuple,
-@@ -1799,12 +1865,17 @@ class TritonSemantic(Generic[TensorTy]):
+@@ -1481,7 +1590,10 @@ class TritonSemantic(Generic[TensorTy]):
+             max_num_imprecise_acc: int, out_dtype: tl.dtype) -> TensorTy:
+         assert lhs.type.is_block() and rhs.type.is_block()
+ 
+-        if lhs.dtype.is_fp8() and rhs.dtype.is_fp8():
++        if lhs.dtype.is_hif8() or rhs.dtype.is_hif8():
++            if not (lhs.dtype.is_hif8() and rhs.dtype.is_hif8() and out_dtype.is_fp32()):
++                raise ValueError("HiFloat8 dot requires two HiFloat8 inputs and float32 accumulation")
++        elif lhs.dtype.is_fp8() and rhs.dtype.is_fp8():
+             # All combinations of supported fp8 x fp8 are permitted
+             pass
+         else:
+@@ -1837,12 +1949,17 @@ class TritonSemantic(Generic[TensorTy]):
          is_signed = [arg.dtype.is_int_signed() for arg in args]
          return self.tensor(self.builder.create_print(prefix, hex, new_args, is_signed), tl.void)
  
@@ -992,6 +1545,160 @@ index b1dd327bb..c49330d40 100644
  
  
  @core._tensor_member_fn
+diff --git a/python/triton/runtime/autotuner.py b/python/triton/runtime/autotuner.py
+index 0c4d71049..f3e55b366 100644
+--- a/python/triton/runtime/autotuner.py
++++ b/python/triton/runtime/autotuner.py
+@@ -5,6 +5,8 @@ import time
+ import inspect
+ import hashlib
+ import json
++from contextlib import contextmanager, nullcontext
++from contextvars import ContextVar
+ from functools import cached_property
+ from typing import Dict, Tuple, List, Optional
+ 
+@@ -16,6 +18,28 @@ from .cache import get_cache_manager, triton_key
+ from triton._C.libtriton import get_cache_invalidating_env_vars
+ 
+ 
++_autotuning_kernel = ContextVar("triton_autotuning_kernel", default=None)
++
++
++@contextmanager
++def _autotune_scope(kernel):
++    # Scope the default policy to this kernel without changing explicit options.
++    token = _autotuning_kernel.set(kernel)
++    try:
++        yield
++    finally:
++        _autotuning_kernel.reset(token)
++
++
++def _exact_request_scope():
++    from ..compiler import make_backend
++    from .driver import driver
++
++    backend = make_backend(driver.active.get_current_target())
++    factory = getattr(backend, "get_exact_request_scope", None)
++    return nullcontext() if factory is None else factory()
++
++
+ class Autotuner(KernelInterface):
+ 
+     def __init__(self, fn, arg_names, configs, key, reset_to_zero, restore_value, pre_hook=None, post_hook=None,
+@@ -126,7 +150,7 @@ class Autotuner(KernelInterface):
+         return self._do_bench
+ 
+     def _bench(self, *args, config, **meta):
+-        from ..compiler.errors import CompileTimeAssertionFailure
++        from ..compiler.errors import CompileTimeAssertionFailure, MLIRCompilationError
+ 
+         verbose = knobs.autotuning.print
+         if verbose:
+@@ -147,10 +171,11 @@ class Autotuner(KernelInterface):
+                 config.pre_hook(full_nargs)
+             self.pre_hook(full_nargs)
+             try:
+-                self.fn.run(
+-                    *args,
+-                    **current,
+-                )
++                with _autotune_scope(self.base_fn), _exact_request_scope():
++                    self.fn.run(
++                        *args,
++                        **current,
++                    )
+             except Exception as e:
+                 try:
+                     self.post_hook(full_nargs, exception=e)
+@@ -162,7 +187,7 @@ class Autotuner(KernelInterface):
+ 
+         try:
+             return self.do_bench(kernel_call, quantiles=(0.5, 0.2, 0.8))
+-        except (OutOfResources, CompileTimeAssertionFailure, PTXASError) as e:
++        except (OutOfResources, CompileTimeAssertionFailure, PTXASError, MLIRCompilationError) as e:
+             if verbose:
+                 print(f"Autotuning failed with {e}")
+             return [float("inf"), float("inf"), float("inf")]
+@@ -249,10 +274,11 @@ class Autotuner(KernelInterface):
+         if config.pre_hook is not None:
+             full_nargs = {**self.nargs, **kwargs, **config.all_kwargs()}
+             config.pre_hook(full_nargs)
+-        ret = self.fn.run(
+-            *args,
+-            **kwargs,
+-            **config.all_kwargs(),
+-        )
++        with _autotune_scope(self.base_fn):
++            ret = self.fn.run(
++                *args,
++                **kwargs,
++                **config.all_kwargs(),
++            )
+         self.nargs = None
+         return ret
+@@ -288,11 +314,12 @@ class Autotuner(KernelInterface):
+         self.nargs = dict(zip(self.arg_names, args))
+         ret = []
+         for autotune_config in self.prune_configs(kwargs):
+-            ret.append(self.fn.warmup(
+-                *args,
+-                **kwargs,
+-                **autotune_config.all_kwargs(),
+-            ))
++            with _autotune_scope(self.base_fn), _exact_request_scope():
++                ret.append(self.fn.warmup(
++                    *args,
++                    **kwargs,
++                    **autotune_config.all_kwargs(),
++                ))
+         self.nargs = None
+         return ret
+ 
+diff --git a/python/triton/runtime/cache.py b/python/triton/runtime/cache.py
+index 0442f00e6..3553931de 100644
+--- a/python/triton/runtime/cache.py
++++ b/python/triton/runtime/cache.py
+@@ -271,6 +271,16 @@ def make_so_cache_key(version_hash, signature, constants, ids, **kwargs):
+ @functools.lru_cache()
+ def triton_key():
+     import pkgutil
++
++    def module_files(paths, prefix):
++        # walk_packages imports each package to find its children. Fingerprinting
++        # compiler files must not import frameworks or initialize device runtimes.
++        for module in pkgutil.iter_modules(paths, prefix):
++            spec = module.module_finder.find_spec(module.name)
++            yield spec.origin
++            if module.ispkg:
++                yield from module_files(spec.submodule_search_locations, module.name + ".")
++
+     TRITON_PATH = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+     contents = []
+     # frontend
+@@ -282,8 +292,8 @@ def triton_key():
+         (os.path.join(TRITON_PATH, "backends"), "triton.backends."),
+     ]
+     for path, prefix in path_prefixes:
+-        for lib in pkgutil.walk_packages([path], prefix=prefix):
+-            with open(lib.module_finder.find_spec(lib.name).origin, "rb") as f:
++        for filename in module_files([path], prefix):
++            with open(filename, "rb") as f:
+                 contents += [hashlib.sha256(f.read()).hexdigest()]
+ 
+     # backend
+@@ -298,8 +308,8 @@ def triton_key():
+     contents.append(libtriton_hash.hexdigest())
+     # language
+     language_path = os.path.join(TRITON_PATH, 'language')
+-    for lib in pkgutil.walk_packages([language_path], prefix="triton.language."):
+-        with open(lib.module_finder.find_spec(lib.name).origin, "rb") as f:
++    for filename in module_files([language_path], "triton.language."):
++        with open(filename, "rb") as f:
+             contents += [hashlib.sha256(f.read()).hexdigest()]
+     return f'{__version__}' + '-'.join(contents)
+ 
 diff --git a/python/triton/runtime/interpreter.py b/python/triton/runtime/interpreter.py
 index cd871cb2e..82eb6960d 100644
 --- a/python/triton/runtime/interpreter.py
@@ -1130,10 +1837,19 @@ index cd871cb2e..82eb6960d 100644
                  if triton.knobs.compilation.front_end_debugging:
                      raise
 diff --git a/python/triton/runtime/jit.py b/python/triton/runtime/jit.py
-index 0f506818f..43742c328 100644
+index 0f50681..133ec12 100644
 --- a/python/triton/runtime/jit.py
 +++ b/python/triton/runtime/jit.py
-@@ -398,14 +398,19 @@ def create_function_from_signature(sig, kparams, backend):
+@@ -9,7 +9,7 @@ import re
+ import textwrap
+ from collections import defaultdict
+ from dataclasses import dataclass
+-from functools import cached_property
++from functools import cached_property, partial
+ from typing import Callable, Generic, Iterable, Optional, TypeVar, overload, Dict, Any, Tuple
+ 
+ from triton.backends import BaseBackend
+@@ -398,33 +398,49 @@ def create_function_from_signature(sig, kparams, backend):
      assert len(sig.parameters) == len(kparams)
      # Create the function argument list and the dict entries for the return statement
      specialization = []
@@ -1157,7 +1873,7 @@ index 0f506818f..43742c328 100644
 +                   f"{effective_align})")
              if kp.annotation_type:
                  if isinstance(kp.annotation_type, str):
-@@ -413,7 +418,14 @@ def create_function_from_signature(sig, kparams, backend):
+                     if kp.annotation_type == "u1" or kp.annotation_type[:2] in ["fp", "bf"]:
                          # we do not specialize non-constexpr floats and bools:
                          specialize = False
                  if specialize:
@@ -1173,11 +1889,10 @@ index 0f506818f..43742c328 100644
                  else:
                      # skip runtime specialization:
                      specialization.append(f'("{kp.annotation_type}", None)')
-@@ -420,2 +432,3 @@ def create_function_from_signature(sig, kparams, backend):
              else:
 +                uses_alignment_specialization = uses_alignment_specialization or (align and specialize)
                  specialization.append(f"{ret}")
-@@ -423,8 +436,11 @@ def create_function_from_signature(sig, kparams, backend):
+ 
      # compute argument string for a given parameter
      arg = lambda x: x[0] if x[1].default is inspect.Parameter.empty else f"{x[0]}=default_{x[0]}"
 +    alignment_specialization_init = (f"    {alignment_specialization_name} = "
@@ -1190,25 +1905,288 @@ index 0f506818f..43742c328 100644
      specialization = [{','.join(specialization)}]
      return params, specialization, options
  """
-diff --git a/python/triton/runtime/autotuner.py b/python/triton/runtime/autotuner.py
-index 0c4d710496..d98afb86f9 100644
---- a/python/triton/runtime/autotuner.py
-+++ b/python/triton/runtime/autotuner.py
-@@ -126,7 +126,7 @@ class Autotuner(KernelInterface):
-         return self._do_bench
+@@ -666,7 +682,17 @@ class JITFunction(JITCallable, KernelInterface[T]):
+         self.compile = compile
+         self.ASTSource = ASTSource
+         binder = create_function_from_signature(self.signature, self.params, backend)
+-        return {}, {}, target, backend, binder
++        kernel_cache, key_cache = {}, {}
++        get_handler = getattr(backend, "get_jit_reuse_handler", None)
++        handler = get_handler() if get_handler is not None else None
++        backend.jit_run = self._run_jit_tail
++        if handler is not None:
++            create_cache = getattr(handler, "create_key_cache", dict)
++            key_cache = create_cache()
++            bind = getattr(handler, "bind", None)
++            backend.jit_run = (bind(self, backend, self._run_jit_tail, key_cache) if bind is not None else
++                               partial(handler.run, self, backend=backend, jit_tail=self._run_jit_tail))
++        return kernel_cache, key_cache, target, backend, binder
  
-     def _bench(self, *args, config, **meta):
--        from ..compiler.errors import CompileTimeAssertionFailure
-+        from ..compiler.errors import CompileTimeAssertionFailure, MLIRCompilationError
+     def _pack_args(self, backend, kwargs, bound_args, specialization, options):
+         # options
+@@ -704,20 +730,35 @@ class JITFunction(JITCallable, KernelInterface[T]):
+         for hook in self.pre_run_hooks:
+             hook(*args, **kwargs)
  
-         verbose = knobs.autotuning.print
-         if verbose:
-@@ -162,7 +162,7 @@ class Autotuner(KernelInterface):
+-        kernel_cache, kernel_key_cache, target, backend, binder = self.device_caches[device]
++        _, _, _, backend, _ = self.device_caches[device]
++        return getattr(backend, "jit_run", self._run_jit_tail)(args, kwargs, grid, warmup, device, stream)
++
++    def _run_jit_tail(self, args, kwargs, grid, warmup, device, stream, *, owner=None, prepared=None,
++                      bound=None, specialization=None, raw_options=None, memory_key=None,
++                      on_initialized=None, initialize=None, frame=None):
++        # Optional backend continuation; all compilation and launch remain on this path.
++        owner = self if owner is None else owner
++        kernel_cache, kernel_key_cache, target, backend, binder = owner.device_caches[device]
+         # specialization is list[tuple[str, Any]], where first element of tuple is
+         # the type and the second parameter is the 'specialization' value.
+-        bound_args, specialization, options = binder(*args, **kwargs)
++        if bound is None:
++            bound_args, specialization, options = binder(*args, **kwargs)
++        else:
++            bound_args, options = bound, raw_options
  
-         try:
-             return self.do_bench(kernel_call, quantiles=(0.5, 0.2, 0.8))
--        except (OutOfResources, CompileTimeAssertionFailure, PTXASError) as e:
-+        except (OutOfResources, CompileTimeAssertionFailure, PTXASError, MLIRCompilationError) as e:
-             if verbose:
-                 print(f"Autotuning failed with {e}")
-             return [float("inf"), float("inf"), float("inf")]
+-        key = compute_cache_key(kernel_key_cache, specialization, options)
+-        kernel = kernel_cache.get(key, None)
++        key = memory_key
++        kernel = prepared
++        if kernel is None:
++            if key is None:
++                key = compute_cache_key(kernel_key_cache, specialization, options)
++            kernel = kernel_cache.get(key, None)
+ 
+         # Kernel is not cached; we have to compile.
+         if kernel is None:
+-            options, signature, constexprs, attrs = self._pack_args(backend, kwargs, bound_args, specialization,
++            options, signature, constexprs, attrs = owner._pack_args(backend, kwargs, bound_args, specialization,
+                                                                     options)
+ 
+-            kernel = self._do_compile(key, signature, device, constexprs, options, attrs, warmup)
++            kernel = owner._do_compile(key, signature, device, constexprs, options, attrs, warmup)
+             if kernel is None:
+                 return None
+ 
+@@ -731,7 +772,9 @@ class JITFunction(JITCallable, KernelInterface[T]):
+         if not warmup:
+             # canonicalize grid
+             assert grid is not None
+-            if callable(grid):
++            if frame is not None:
++                grid = frame.resolve_grid(grid, bound_args)
++            elif callable(grid):
+                 grid = grid(bound_args)
+             grid_size = len(grid)
+             grid_0 = grid[0]
+@@ -739,6 +782,14 @@ class JITFunction(JITCallable, KernelInterface[T]):
+             grid_2 = grid[2] if grid_size > 2 else 1
+             if hasattr(kernel, "result"):
+                 kernel = kernel.result()
++            if initialize is not None:
++                kernel = initialize(kernel)
++            elif on_initialized is not None:
++                kernel._init_handles()
++            if on_initialized is not None:
++                on_initialized(kernel)
++            if frame is not None:
++                frame.before_launch()
+             # launch kernel
+             launch_metadata = kernel.launch_metadata(grid, stream, *bound_args.values())
+             kernel.run(grid_0, grid_1, grid_2, stream, kernel.function, kernel.packed_metadata, launch_metadata,
+diff --git a/python/triton/tools/compile.py b/python/triton/tools/compile.py
+index 73085d3d3160..ee5eb6410dcd 100644
+--- a/python/triton/tools/compile.py
++++ b/python/triton/tools/compile.py
+@@ -194,6 +194,11 @@ def compile_kernel(args: CompileArgs):
+         "_placeholder": "",
+         "warp_size": target.warp_size,
+     }
++    if target.backend == "npu":
++        # NPU AOT: launcher export and template params live in the NPU tools package.
++        from triton.tools.extra.npu.aot import prepare_params
++
++        prepare_params(ccinfo, kernel, signature, constants, out_path, params, arg_names_not_1)
+     output_files = []
+     backend_name = target.backend
+     template_dir = Path(__file__).parent / "extra" / backend_name
+diff --git a/python/triton/tools/link.py b/python/triton/tools/link.py
+index 75a1157a52f9..a86605bfaf6a 100644
+--- a/python/triton/tools/link.py
++++ b/python/triton/tools/link.py
+@@ -4,6 +4,8 @@ from typing import Sequence, Union
+ 
+ from dataclasses import dataclass
+ 
++from triton.tools.extra.npu import aot
++
+ 
+ def _exists(x):
+     return x is not None
+@@ -36,7 +38,7 @@ class HeaderParser:
+         # [name, hash, suffix]
+         self.kernel_name = re.compile("^([\\w]+)_([\\w]+)_([\\w]+)$")
+         # [(type, name)]
+-        self.c_sig = re.compile("[\\s]*(\\w+)\\s(\\w+)[,]?")
++        self.c_sig = re.compile(aot.c_sig_pattern())
+         # [d|c]
+         self.arg_suffix = re.compile("[c,d]")
+ 
+@@ -174,8 +176,8 @@ def make_kernel_hints_dispatcher(name: str, metas: Sequence[KernelLinkerMeta]) -
+             if hint == 1  #
+             else None)
+         conds = " && ".join([  #
+-            cond_fn(val, hint)  #
+-            for val, hint in zip(meta.arg_names, meta.sizes)  #
++            aot.hint_condition(val, hint, ty)  #
++            for val, hint, ty in zip(meta.arg_names, meta.sizes, meta.arg_ctypes)  #
+             if hint is not None
+         ])
+         src += (f"  if ({conds})\n" if any(meta.sizes) else "if (1)\n"
+@@ -268,6 +270,12 @@ if __name__ == "__main__":
+         default="",
+         help="String to prefix kernel dispatcher names",
+     )
++    parser.add_argument(
++        "--backend",
++        type=str,
++        default="cuda",
++        help="Backend of the headers being linked (cuda|hip|npu); selects the result/stream types of the generated code (cuda.h for cuda|hip, NPU stand-ins for npu)",
++    )
+     args = parser.parse_args()
+ 
+     # metadata
+@@ -285,13 +293,21 @@ if __name__ == "__main__":
+     meta = meta_lists[0][0]
+     get_num_algos_decl = make_get_num_algos_decl(meta)
+     global_decl = make_global_decl(meta)
++    # CUDA/HIP take their types from <cuda.h>; the NPU toolchain ships no
++    # CUDA headers, so it supplies stand-ins and rewrites the type spellings.
++    if args.backend == "npu":
++        c_types_include = aot.c_types_include()
++    else:
++        c_types_include = "#include <cuda.h>"
+     with args.out.with_suffix(".h").open("w") as fp:
+-        out = "#include <cuda.h>\n"
++        out = c_types_include + "\n"
+         out += "\n".join(algo_decls)
+         out += "\n"
+         out += get_num_algos_decl
+         out += "\n"
+         out += global_decl
++        if args.backend == "npu":
++            out = aot.rewrite_types(out)
+         fp.write(out)
+ 
+     # generate source
+@@ -304,7 +322,7 @@ if __name__ == "__main__":
+     default_algo_kernel = make_default_algo_kernel(meta)
+     with args.out.with_suffix(".c").open("w") as fp:
+         out = ""
+-        out += "#include <cuda.h>\n"
++        out += c_types_include + "\n"
+         out += "#include <stdint.h>\n"
+         out += "#include <assert.h>\n"
+         out += "\n"
+@@ -319,4 +337,6 @@ if __name__ == "__main__":
+         out += load_unload_def
+         out += "\n"
+         out += default_algo_kernel
++        if args.backend == "npu":
++            out = aot.rewrite_types(out)
+         fp.write(out)
+
+
+diff --git a/lib/Dialect/Triton/Transforms/Combine.cpp b/lib/Dialect/Triton/Transforms/Combine.cpp
+index 1e9830c06..ddf1531da 100644
+--- a/lib/Dialect/Triton/Transforms/Combine.cpp
++++ b/lib/Dialect/Triton/Transforms/Combine.cpp
+@@ -160,7 +160,7 @@ public:
+     auto broadcastLhsShape =
+         cast<ShapedType>(broadcastLhsOp.getType()).getShape();
+     auto broadcastRhsShape =
+-        cast<ShapedType>(broadcastLhsOp.getType()).getShape();
++        cast<ShapedType>(broadcastRhsOp.getType()).getShape();
+     if (broadcastLhsShape[2] < 16 || broadcastRhsShape[0] < 16)
+       return failure();
+     Type newAccType = RankedTensorType::get(
+@@ -173,7 +173,7 @@ public:
+                                                   rewriter.getF32FloatAttr(0)));
+     rewriter.replaceOpWithNewOp<DotOp>(op, expandLhsOp.getSrc(),
+                                        expandRhsOp.getSrc(), newAcc,
+-                                       InputPrecision::TF32, 0);
++                                       InputPrecision::IEEE, 0);
+     return success();
+   }
+ };
+diff --git a/include/triton/Dialect/Triton/IR/TritonTypes.td b/include/triton/Dialect/Triton/IR/TritonTypes.td
+index 96df0707b..d055657c9 100644
+--- a/include/triton/Dialect/Triton/IR/TritonTypes.td
++++ b/include/triton/Dialect/Triton/IR/TritonTypes.td
+@@ -15,7 +15,7 @@ class TritonTypeDef<string name, string _mnemonic, list<Trait> traits = []>
+ }
+ 
+ // Floating-point Type
+-def TT_Float : AnyTypeOf<[F8E4M3FN, F8E4M3FNUZ, F8E5M2, F8E5M2FNUZ, F16, BF16, F32, F64], "floating-point">;
++def TT_Float : AnyTypeOf<[HiF8, F8E4M3FN, F8E4M3FNUZ, F8E5M2, F8E5M2FNUZ, F16, BF16, F32, F64], "floating-point">;
+ def TT_FloatTensor : RankedTensorOf<[TT_Float]>;
+ def TT_FloatLike : AnyTypeOf<[TT_Float, TT_FloatTensor]>;
+ 
+diff --git a/lib/Dialect/Triton/IR/Ops.cpp b/lib/Dialect/Triton/IR/Ops.cpp
+index 7be62c734..b60f961c2 100644
+--- a/lib/Dialect/Triton/IR/Ops.cpp
++++ b/lib/Dialect/Triton/IR/Ops.cpp
+@@ -903,6 +903,9 @@ OpFoldResult FpToFpOp::fold(FoldAdaptor adaptor) {
+     return srcVal;
+   }
+ 
++  if (isa<HiFloat8Type>(getElementTypeOrSelf(getType())) ||
++      isa<HiFloat8Type>(getElementTypeOrSelf(getSrc().getType())))
++    return {};
+   auto resElemType = cast<FloatType>(getElementTypeOrSelf(getType()));
+   const llvm::fltSemantics &semantic = resElemType.getFloatSemantics();
+ 
+diff --git a/lib/Dialect/Triton/Transforms/ReorderBroadcast.cpp b/lib/Dialect/Triton/Transforms/ReorderBroadcast.cpp
+index bdb8e527f..3d12ac4b0 100644
+--- a/lib/Dialect/Triton/Transforms/ReorderBroadcast.cpp
++++ b/lib/Dialect/Triton/Transforms/ReorderBroadcast.cpp
+@@ -48,6 +48,13 @@ struct MoveSplatAfterElementwisePattern
+       return failure();
+     }
+ 
++    // HiFloat8 conversions lower through target vector instructions. Keep
++    // their tensor form instead of creating unsupported scalar conversions.
++    if (isa<FpToFpOp>(op) &&
++        (isa<HiFloat8Type>(getElementTypeOrSelf(op->getOperand(0).getType())) ||
++         isa<HiFloat8Type>(getElementTypeOrSelf(op->getResult(0).getType()))))
++      return failure();
++
+     for (auto operand : op->getOperands()) {
+       auto definingOp = operand.getDefiningOp();
+       if (!definingOp)
+diff --git a/python/triton/language/__init__.py b/python/triton/language/__init__.py
+index 04d548c9a..3e57e70b6 100644
+--- a/python/triton/language/__init__.py
++++ b/python/triton/language/__init__.py
+@@ -69,6 +69,7 @@ from .core import (
+     float32,
+     float64,
+     float8e4b15,
++    hifloat8,
+     float8e4nv,
+     float8e4b8,
+     float8e5,
+@@ -193,6 +194,7 @@ __all__ = [
+     "float32",
+     "float64",
+     "float8e4b15",
++    "hifloat8",
+     "float8e4nv",
+     "float8e4b8",
+     "float8e5",
+@@ -326,6 +328,7 @@ def str_to_ty(name, c):
+         return constexpr_type(c)
+ 
+     tys = {
++        "hif8": hifloat8,
+         "fp8e4nv": float8e4nv,
+         "fp8e4b8": float8e4b8,
+         "fp8e5": float8e5,

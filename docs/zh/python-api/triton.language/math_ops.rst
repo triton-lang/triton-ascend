@@ -1,6 +1,8 @@
 Math Ops
 ========
 
+Perform elementwise arithmetic, evaluate elementary functions, and compute softmax on tensors inside a kernel.
+
 .. currentmodule:: triton.language
 
 .. autosummary::

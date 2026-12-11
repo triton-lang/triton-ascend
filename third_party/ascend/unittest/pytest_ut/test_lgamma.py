@@ -18,6 +18,8 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 # THE SOFTWARE.
 
+import math
+
 import triton
 import triton.language as tl
 import torch
@@ -25,6 +27,7 @@ import torch_npu
 import pytest
 import test_common
 import triton.language.extra.cann.libdevice as libdevice
+from triton.backends.ascend.utils import AscendArchGen, arch_generation
 
 
 @triton.jit
@@ -38,7 +41,6 @@ def triton_lgamma(in_ptr0, out_ptr0, xnumel, XBLOCK: tl.constexpr, XBLOCK_SUB: t
         tl.store(out_ptr0 + xindex, y, xmask)
 
 
-@pytest.mark.skip(reason="Wait for AscendNPU-IR support")
 @pytest.mark.parametrize('param_list', [
     ['float32', (2, 4096, 8), 2, 32768, 1024],
 ])
@@ -63,7 +65,6 @@ def test_lgamma_case(param_list):
     test_common.validate_cmp(dtype, y_cal, y_ref)
 
 
-@pytest.mark.skip(reason="Wait for AscendNPU-IR support")
 @pytest.mark.parametrize('param_list', [
     ['float32', (2, 4096, 8), 2, 32768, 1024],
 ])
@@ -88,7 +89,6 @@ def test_all_blocks_parallel(param_list):
     test_common.validate_cmp(dtype, y_cal, y_ref)
 
 
-@pytest.mark.skip(reason="Wait for AscendNPU-IR support")
 @pytest.mark.parametrize('param_list', [
     ['float32', (2, 2048, 8), 2, 32768, 512],
 ])
@@ -111,3 +111,20 @@ def test_auto_blockify(param_list):
     y_cal = torch.zeros(shape, dtype=eval('torch.' + dtype)).npu()
     triton_lgamma[ncore, 1, 1](x, y_cal, x.numel(), xblock, xblock_sub, auto_blockify_size=ncore)
     test_common.validate_cmp(dtype, y_cal, y_ref)
+
+
+@pytest.mark.skipif(
+    arch_generation(triton.runtime.driver.active.get_current_target().arch) != AscendArchGen.GEN5,
+    reason="A5 FP32 libdevice regression",
+)
+def test_lgamma_issue_3319():
+    inputs = (30.0, 100.0)
+    x_cpu = torch.tensor(inputs, dtype=torch.float32)
+    expected = torch.tensor([math.lgamma(v) for v in x_cpu.tolist()], dtype=torch.float64).float()
+    x = x_cpu.npu()
+    y = torch.empty_like(x)
+    triton_lgamma[(1, )](x, y, x.numel(), x.numel(), x.numel())
+
+    actual = y.cpu()
+    torch.testing.assert_close(actual.double(), expected.double(), rtol=1e-5, atol=0)
+    assert torch.equal(torch.signbit(actual), torch.signbit(expected))

@@ -113,6 +113,7 @@ DTYPE_DISPLAY_NAMES = {
     "fp64": "float64",
     "fp8e4m3": "float8e4m3",
     "fp8e5m2": "float8e5m2",
+    "hif8": "hifloat8",
     "bool": "bool",
     "int1": "int1",
     "fp8e4nv": "float8e4m3fn",
@@ -134,6 +135,8 @@ def _canonical_token(name):
     """
     if name == "int1":
         return "bool"
+    if name == "hifloat8":
+        return "hif8"
     if name in FP8E4_DTYPES:
         return "fp8e4m3"
     if name in FP8E5_DTYPES:
@@ -157,7 +160,8 @@ def _extract_scalar_name(value, read_pointer=False):
     """
     # Unwrap constexpr without importing the (compile-time) class directly.
     value = getattr(value, "value", value) if value.__class__.__name__ == "constexpr" else value
-
+    if getattr(value, "was_bool_to_int8", False) or getattr(value, "_bool_mask", False):
+        return "bool"
     # A bare dtype object (e.g. the ``dtype`` argument of ``cast`` / ``full``).
     name = getattr(value, "name", None)
     if isinstance(name, str) and hasattr(value, "primitive_bitwidth") and not hasattr(value, "handle"):

@@ -43,10 +43,7 @@
 #       # the transcribed per-operator support table from
 #       # docs/zh/python-api/_ascend_constraints.py (complement of that
 #       # table's x marks over ALL_SCALAR_DTYPES, in universe order). It
-#       # drives the error message; interception itself always uses the
-#       # uniform "unsupported" blacklist. The "dot" rule is the only
-#       # exception that keeps its own non-uniform blacklist (parameter
-#       # level int8 constraint).
+#       # drives the error message.
 #       "unsupported": {"a2a3": [...], "a5": [...]},   # blacklist mode
 #       "supported":   {"a2a3": [...], "a5": [...]},   # whitelist mode
 #   }
@@ -62,9 +59,7 @@
 FP8E4_DTYPES = ["fp8e4nv", "fp8e4b8", "fp8e4b15"]
 FP8E5_DTYPES = ["fp8e5", "fp8e5b16"]
 
-# The 15 scalar-dtype columns of the documented ``dtype_support`` tables, in
-# table order. Each rule's "unsupported" list is a subset of this universe; the
-# accepted dtypes for a rule are the complement of that list.
+# Common scalar dtypes in table order, used to derive fallback support lists.
 ALL_SCALAR_DTYPES = [
     "uint8",
     "int8",
@@ -347,14 +342,14 @@ OP_DTYPE_RULES = {
         "names": ["triton.language.cast"],
         "tensor_args": [1],
         "unsupported": {
-            "a2a3": ["uint16", "uint32", "uint64", "fp64", "fp8e4m3", "fp8e5m2"],
+            "a2a3": ["uint16", "uint32", "uint64", "fp64", "fp8e4m3", "fp8e5m2", "hif8"],
             "a5": ["fp64"],
         },
         "supported": {
             "a2a3": ["uint8", "int8", "int16", "int32", "int64", "fp16", "fp32", "bf16", "bool"],
             "a5": [
                 "uint8", "int8", "uint16", "int16", "uint32", "int32", "uint64", "int64", "fp16", "fp32", "bf16",
-                "fp8e4m3", "fp8e5m2", "bool"
+                "fp8e4m3", "fp8e5m2", "hif8", "bool"
             ],
         },
     },
@@ -498,12 +493,12 @@ OP_DTYPE_RULES = {
         "names": ["triton.language.dot"],
         "tensor_args": [0, 1],
         "unsupported": {
-            "a2a3": ["fp64", "fp8e4m3", "fp8e5m2"],
+            "a2a3": ["fp64", "fp8e4m3", "fp8e5m2", "hif8"],
             "a5": ["fp64"],
         },
         "supported": {
             "a2a3": ["int4", "int8", "fp16", "fp32", "bf16"],
-            "a5": ["int8", "fp16", "fp32", "bf16", "fp8e4m3", "fp8e5m2"],
+            "a5": ["int8", "fp16", "fp32", "bf16", "fp8e4m3", "fp8e5m2", "hif8"],
         },
     },
     "dot_scaled": {
@@ -632,13 +627,15 @@ OP_DTYPE_RULES = {
         "names": ["triton.language.full"],
         "tensor_args": [1, 2],
         "unsupported": {
-            "a2a3": ["fp64", "fp8e4m3", "fp8e5m2"],
+            "a2a3": ["fp64", "fp8e4m3", "fp8e5m2", "hif8"],
             "a5": ["fp64"],
         },
         "supported": {
             "a2a3": ["uint8", "int8", "int16", "int32", "int64", "fp16", "fp32", "bf16", "bool"],
-            "a5":
-            ["uint8", "int8", "uint16", "int16", "uint32", "int32", "uint64", "int64", "fp16", "fp32", "bf16", "bool"],
+            "a5": [
+                "uint8", "int8", "uint16", "int16", "uint32", "int32", "uint64", "int64", "fp16", "fp32", "bf16",
+                "hif8", "bool"
+            ],
         },
     },
     "gather": {
@@ -767,7 +764,7 @@ OP_DTYPE_RULES = {
         "tensor_args": [0, 2],
         "pointer_args": [0],
         "unsupported": {
-            "a2a3": ["fp64", "fp8e4m3", "fp8e5m2"],
+            "a2a3": ["fp64", "fp8e4m3", "fp8e5m2", "hif8"],
             "a5": ["fp64"],
         },
         "supported": {
@@ -775,7 +772,7 @@ OP_DTYPE_RULES = {
             ["uint8", "int8", "uint16", "int16", "uint32", "int32", "uint64", "int64", "fp16", "fp32", "bf16", "bool"],
             "a5": [
                 "uint8", "int8", "uint16", "int16", "uint32", "int32", "uint64", "int64", "fp16", "fp32", "bf16",
-                "fp8e4m3", "fp8e5m2", "bool"
+                "fp8e4m3", "fp8e5m2", "hif8", "bool"
             ],
         },
     },
@@ -1311,7 +1308,7 @@ OP_DTYPE_RULES = {
         "tensor_args": [0, 1],
         "pointer_args": [0],
         "unsupported": {
-            "a2a3": ["fp64", "fp8e4m3", "fp8e5m2"],
+            "a2a3": ["fp64", "fp8e4m3", "fp8e5m2", "hif8"],
             "a5": ["fp64"],
         },
         "supported": {
@@ -1319,7 +1316,7 @@ OP_DTYPE_RULES = {
             ["uint8", "int8", "uint16", "int16", "uint32", "int32", "uint64", "int64", "fp16", "fp32", "bf16", "bool"],
             "a5": [
                 "uint8", "int8", "uint16", "int16", "uint32", "int32", "uint64", "int64", "fp16", "fp32", "bf16",
-                "fp8e4m3", "fp8e5m2", "bool"
+                "fp8e4m3", "fp8e5m2", "hif8", "bool"
             ],
         },
     },

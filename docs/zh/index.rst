@@ -21,6 +21,7 @@ Triton Ascend
    :titlesonly:
    :caption: 从这里开始
 
+   最新动态 <doc_updates>
    版本说明 <release_note>
    快速入门 <quick_start>
    安装指南 <installation_guide>
@@ -43,6 +44,7 @@ Triton Ascend
    :caption: 开发指南
 
    Triton Ascend算子开发 <programming_guide/index>
+   TLA亲和编程指南 <programming_guide/tla>
    Triton Ascend算子迁移 <migration_guide/index>
    Triton Ascend算子调试与调优 <debug_guide/index>
    环境变量与编译选项 <environment_variable_and_compiler_options_reference>
@@ -54,6 +56,7 @@ Triton Ascend
 
    triton <python-api/triton>
    triton.language <python-api/triton.language>
+   tla <python-api/tla>
    triton.testing <python-api/triton.testing>
    triton.language.extra.cann.extension <python-api/triton.language.extra.cann.extension>
    triton.language.extra.cann.libdevice <python-api/triton.language.extra.cann.libdevice>
@@ -79,10 +82,11 @@ Triton Ascend
    :titlesonly:
    :caption: 社区
 
-   贡献指南 <community/CONTRIBUTING_zh>
-   贡献者公约 <community/CODE_OF_CONDUCT_zh>
-   治理机制 <community/GOVERNANCE_zh>
+   贡献指南 <community/CONTRIBUTING>
+   贡献者公约 <community/CODE_OF_CONDUCT>
+   治理机制 <community/GOVERNANCE>
+   Roadmap指南 <community/roadmap_guide>
    技术例会 <community/community_technical_meeting>
    Maintainers <community/MAINTAINERS>
    Contributors <community/CONTRIBUTOR>
-   安全声明 <community/SECURITYNOTE_zh>
+   安全声明 <community/SECURITYNOTE>

@@ -9,6 +9,7 @@
   "inclusivity",
   "nsys",
   "Luka",
+  "mspti",
   "Puyan",
   "Lotfi",
   "Robeck",
@@ -65,6 +66,7 @@
   "aicore",
   "numel",
   "msprof",
+  "aclnn",
   "conv",
   "UBSIZE",
   "ttadapter",
@@ -256,6 +258,7 @@
   "manylinux",
   "NVTX",
   "CUPTI",
+  "MSPTI",
   "shmem",
   "SHMEM",
   "msdebug",
@@ -306,5 +309,8 @@
   "Tensorize",
   "PTSM",
   "Referer",
-  "dagre"
+  "dagre",
+  "mixcv",
+  "myhuaweicloud",
+  "NPUIR"
 ]

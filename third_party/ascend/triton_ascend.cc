@@ -245,6 +245,10 @@ void init_triton_ascend_passes_ttir(py::module &&m) {
     pm.addPass(mlir::triton::createTritonToAnnotationPass());
   });
 
+  m.def("add_mark_redundant_reduce_index", [](mlir::PassManager &pm) {
+    pm.addPass(mlir::triton::createMarkRedundantReduceIndexPass());
+  });
+
   m.def("add_triton_to_linalg",
         [](mlir::PassManager &pm, bool globalKernel, bool namedOps,
            bool enableNd2nzOnVector, bool enableSelectAnalysis,
@@ -264,10 +268,11 @@ void init_triton_ascend_passes_ttir(py::module &&m) {
 
   m.def("add_triton_to_unstructure",
         [](mlir::PassManager &pm, bool compileOn91095,
-           const std::string &compileMode) {
+           const std::string &compileMode, bool keepPureDiscreteGatherOnSimt) {
           TritonToUnstructureOptions opts;
           opts.compileOn91095 = compileOn91095;
           opts.compileMode = compileMode;
+          opts.keepPureDiscreteGatherOnSimt = keepPureDiscreteGatherOnSimt;
           pm.addPass(mlir::triton::createTritonToUnstructurePass(opts));
         });
 

@@ -2,13 +2,13 @@
 
 使用GitHub Issue来跟踪和管理各组织的计划及中长期目标。本文档为社区项目编写路线图类Issue提供参考和规范，以帮助创建和维护高质量的路线图。
 
-下面是一个完整的路线图Issue示例，展示了所有推荐元素的实际应用。建议先查看此示例获得整体印象，再阅读后续的详细规范说明。
+下面是一个完整的路线图Issue示例，展示了重点方向和工作项。PR链接等可选字段可按需要补充。建议先查看此示例获得整体印象，再阅读后续的详细规范说明。
 
 ```markdown
-创建Issue标题：[Roadmap] Triton-Ascend Roadmap 2026 Q2
+创建Issue标题：[Roadmap] Triton Ascend Roadmap 2026 Q2
 
 ---
-# Triton-Ascend Roadmap 2026 Q2
+# Triton Ascend Roadmap 2026 Q2
 
 This quarter focuses on upstream Triton compatibility alignment, Ascend NPU backend performance optimization, and operator coverage expansion, continuously improving compiler stability and ecosystem integration capability.
 
@@ -59,7 +59,7 @@ Issue: [Related Issue link]
 
 ## Sub-issues
 
-[Triton-Ascend Roadmap 2026 Q1 #xxx](link)
+[Triton Ascend Roadmap 2026 Q1 #xxx](link)
 [FP8 Support Phase 2 #xxx](link)
 ```
 
@@ -69,8 +69,8 @@ Issue: [Related Issue link]
 
 **示例：**
 
-- `[Roadmap] Triton-Ascend Roadmap 2026 Q2`
-- `[Roadmap] Triton-Ascend Roadmap 2026 H1`
+- `[Roadmap] Triton Ascend Roadmap 2026 Q2`
+- `[Roadmap] Triton Ascend Roadmap 2026 H1`
 
 ## 2顶层内容
 
@@ -110,7 +110,7 @@ Issue: [Related Issue link]
 
 ### 3.2各模块结构
 
-每个模块包含多个**具体工作项**，格式如下：
+每个模块可以包含多个工作项。每项写明目标，并可附上负责人、跟踪Issue和实现该项工作的PR。
 
 ```markdown
 ## [Module Name]
@@ -136,28 +136,28 @@ PR: [Related PR link]         [optional]
 
 - **含义**：工作目标或简要描述
 - **用法**：说明该工作项的目标
-- **示例**：`目标：在昇腾后端tl.dot中支持FP8（E4M3/E5M2）数据类型`
+- **示例**：`Goal: 在昇腾后端的tl.dot中支持FP8（E4M3/E5M2）数据类型`
 
 ### 4.2负责人（Owner）
 
 - **含义**：责任人
-- **格式**：`Owner:@GitHubID`
+- **格式**：`Owner: @GitHubID`
 - **用法**：明确谁负责或主导该工作项
-- **示例**：`Owner:@contributor-a`
+- **示例**：`Owner: @contributor-a`
 
 ### 4.3 Issue
 
 - **含义**：关联的GitHub Issue
-- **格式**：`Issue：<Issue链接>`
+- **格式**：`Issue: <Issue链接>`
 - **用法**：跟踪详细设计和讨论
-- **示例**：`[Triton-Ascend Issues](https://github.com/triton-lang/triton-ascend/issues)`
+- **示例**：`Issue: [Triton Ascend Issues](https://github.com/triton-lang/triton-ascend/issues)`
 
 ### 4.4 PR（Pull Request）
 
 - **含义**：相关实现PR
-- **格式**：`PR：<PR链接>`
+- **格式**：`PR: <PR链接>`
 - **用法**：关联实现工作
-- **示例**：`[Triton-Ascend Pull Requests](https://github.com/triton-lang/triton-ascend/pulls)`
+- **示例**：`PR: [Triton Ascend Pull Requests](https://github.com/triton-lang/triton-ascend/pulls)`
 
 ## 5可选补充内容
 
@@ -178,12 +178,12 @@ Issue: #123
 
 **与工作项中Issue字段的区别：**
 
-- **工作项中的Issue字段**：链接到该工作项的具体设计、讨论或跟踪Issue。
+- **工作项中的Issue字段**：链接到该工作项的具体设计、讨论或跟踪Issue；
 - **子Issue章节**：用于关联其他周期的路线图Issue（如上季度未完成的工作），或将大工作项分解为多个独立跟踪的子Issue。
 
 ```markdown
 ## Sub-issues
 
-[Triton-Ascend Roadmap 2026 Q1 #xxx](link)  <!-- Related previous quarter Roadmap -->
+[Triton Ascend Roadmap 2026 Q1 #xxx](link)  <!-- Related previous quarter Roadmap -->
 [FP8 Support Phase 2 #xxx](link)            <!-- Breakdown of a large work item -->
 ```

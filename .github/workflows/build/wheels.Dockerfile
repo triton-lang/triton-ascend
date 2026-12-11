@@ -6,7 +6,7 @@
 # that does not depend on the source tree (dnf, pip) must come BEFORE the
 # COPY of the workspace, so those layers hit the cache across runs.
 
-ARG MANYLINUX_IMAGE=swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/manylinux:9.2.0-beta.2-a3-manylinux_2_34-py3.12
+ARG MANYLINUX_IMAGE=swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/manylinux:9.2.1-a3-manylinux_2_34-py3.12
 FROM ${MANYLINUX_IMAGE} AS builder
 
 # ---------------------------------------------------------------------------
@@ -24,7 +24,7 @@ ARG BUILD_DATE=00000000
 # follows the old RECORD, leaving empty namespace dirs behind) and breaks
 # downstream imports like triton_dist.language.extra.libshmem_device.
 ARG TRITON_BUILD_TD=ON
-ARG ASCEND_HOME_PATH=/usr/local/Ascend/cann-9.2.0-beta.2
+ARG ASCEND_HOME_PATH=/usr/local/Ascend/cann
 # The wheel workflow passes the source commit from the OBS package manifest.
 ARG NPUIR_REF=stable
 
@@ -46,7 +46,7 @@ RUN export PIP_TIMEOUT=120 \
 # Environment matching the original CIBW_ENVIRONMENT
 # ---------------------------------------------------------------------------
 ENV TRITON_BUILD_WITH_CLANG_LLD=true \
-    TRITON_BUILD_PROTON=OFF \
+    TRITON_BUILD_PROTON=ON \
     TRITON_BUILD_TD=${TRITON_BUILD_TD} \
     TRITON_WHEEL_NAME=triton-ascend \
     TRITON_APPEND_CMAKE_ARGS="-DTRITON_BUILD_UT=OFF" \
@@ -54,6 +54,7 @@ ENV TRITON_BUILD_WITH_CLANG_LLD=true \
     TRITON_BUILD_NPUIR=OFF \
     TRITON_ASCEND_BISHENGIR_PATH=/project/.npuir-payload \
     ASCEND_HOME_PATH=${ASCEND_HOME_PATH} \
+    ASCEND_TOOLKIT_HOME=${ASCEND_HOME_PATH} \
     IS_MANYLINUX=TRUE
 
 # ---------------------------------------------------------------------------

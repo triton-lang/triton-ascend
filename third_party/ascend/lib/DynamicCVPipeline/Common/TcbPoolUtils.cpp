@@ -165,13 +165,14 @@ bool canEnableLoadBufferPool(ModuleOp module) {
         tasks[task->getBlock()].push_back(task);
     });
   });
-  return llvm::all_of(tasks, [](const auto &entry) {
-    const auto &pair = entry.second;
-    if (pair.size() != 2)
-      return pair.size() == 1;
-    auto first = pair[0], second = pair[1];
-    return testsTaskCounter(first.getCondition(), second) !=
-           testsTaskCounter(second.getCondition(), first);
+  if (tasks.empty())
+    return false;
+
+  return llvm::all_of(tasks, [](auto &entry) {
+    auto &pair = entry.second;
+    return pair.size() == 2 &&
+           (testsTaskCounter(pair[0].getCondition(), pair[1]) !=
+            testsTaskCounter(pair[1].getCondition(), pair[0]));
   });
 }
 

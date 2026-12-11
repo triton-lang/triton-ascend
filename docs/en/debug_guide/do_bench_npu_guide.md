@@ -1,6 +1,6 @@
 # Triton Ascend `do_bench_npu` Guide
 
-## Positioning
+## Document Scope
 
 This guide is intended for users who already know how to write Triton kernels and already understand the basic concepts of community `triton.testing.do_bench`. It focuses on the recommended Triton Ascend usage for performance benchmarking on NPU:
 
@@ -16,29 +16,39 @@ On Triton Ascend, the recommended usage is to import and use `do_bench_npu` when
 import torch
 import torch_npu
 import triton
+import triton.language as tl
 from triton.backends.ascend.testing import do_bench_npu
 
-@triton.jit
-def kernel(
-    x_ptr,
-    out_ptr
-):
-    pass
-size = 1024 * 128
-x = torch.randn(size, device='npu')
-out = torch.empty(size, device='npu')
-grid = (1, )
-def fn():
-    kernel[grid](x, out)
 
-ms = do_bench_npu(fn)
-print(f"Kernel execution time: {ms} ms")
+@triton.jit
+def copy_kernel(x_ptr, out_ptr, n, BLOCK_SIZE: tl.constexpr):
+    offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = offsets < n
+    x = tl.load(x_ptr + offsets, mask=mask, other=0.0)
+    tl.store(out_ptr + offsets, x, mask=mask)
+
+
+if __name__ == "__main__":
+    x = torch.randn(128 * 1024 + 1, device="npu")
+    out = torch.full_like(x, float("nan"))
+    block_size = 256
+    grid = (triton.cdiv(x.numel(), block_size),)
+
+    def fn():
+        copy_kernel[grid](x, out, x.numel(), BLOCK_SIZE=block_size)
+
+    fn()
+    torch.testing.assert_close(out, x)
+    ms = do_bench_npu(fn)
+    print(f"Mean copy kernel time: {ms:.4f} ms")
 ```
+
+The example uses a 1D grid to copy the whole input to the output, validates the result, and prints the mean device time per copy in milliseconds.
 
 This means:
 
 - `fn` has the same semantics as in community `do_bench` and represents the callable function to be benchmarked;
-- `do_bench_npu` on Triton Ascend means “let the NPU profiling tools capture pure Device-side kernel execution time”, effectively eliminating Host-side overhead from the measurement.
+- `do_bench_npu` on Triton Ascend uses NPU profiling tools to measure device execution time without including host launch overhead.
 
 ## Parameter Reference
 
@@ -46,7 +56,7 @@ The complete parameter list of `do_bench_npu` is as follows (based on source cod
 
 | Parameter | Type | Default | Description |
 |:---|:---|:---|:---|
-| `fn` | Callable or List[Callable] | (required) | The callable function or list of functions to benchmark. When a list is passed, a list of corresponding times is returned. |
+| `funcs` | Callable or List[Callable] | (required) | The callable function or list of functions to benchmark. When a list is passed, a list of corresponding times is returned. |
 | `warmup` | int | 5 | Warmup iterations. The number of times `fn` is run before actual timing, used to stabilize performance. |
 | `active` | int | 30 | Active iterations to record for timing. The final result is the average over these iterations. |
 | `clear_l2_cache` | bool | False | Whether to clear the L2 cache before each `fn` execution. Used to measure worst-case performance or simulate cold-start scenarios. |
@@ -65,7 +75,7 @@ In NPU performance benchmarking, understanding the difference between Host-side 
 
 The community `triton.testing.do_bench` uses `Event` to measure, and the recorded start and end times will include Host-side launch overhead.
 
-`do_bench_npu` leverages NPU profiling tools (`MSPTI` or `torch_npu.profiler`), guaranteeing that the returned time is strictly the Device-side kernel execution times.
+`do_bench_npu` leverages NPU profiling tools (the `mspti` package or `torch_npu.profiler`), guaranteeing that the returned time is strictly the Device-side kernel execution times.
 
 **Why this matters**: For kernels with very short execution times, Host-side launch overhead may far exceed the kernel's own execution time. In such cases, Host-side timing is dominated by overhead, making it difficult to accurately compare the real performance differences between kernels. Using Device-side timing eliminates this interference, yielding measurements that reflect the kernel's true computational efficiency.
 
@@ -100,6 +110,7 @@ times_ms = do_bench_npu([fn_A, fn_B, fn_C])
 ```
 
 Constraint:
+
 - When a single function is passed in, `do_bench_npu` measures the total time of all instructions in `fn`, including non kernel instructions. Therefore, do not include instructions that do not require measurement in the passed `fn`, or use the `target_kernel_name` parameter.
 - When a list of functions is passed in, `do_bench_npu` can accurately return the per-function Device-side time only if each function contains exactly one kernel. If a function contains multiple kernels (including non kernel instructions), `do_bench_npu` can not correctly attribute which kernel belongs to which function. Avoid testing lists of complex functions.
 
@@ -154,7 +165,7 @@ The collection mechanism focuses on on-chip execution time. This capability does
 
 ### 2. Automatic filtering of cache-clearing operations
 
-When `clear_l2_cache=True` is used, the profiler will automatically recognize and filter out the dummy kernels (e.g., operations containing “ReduceSum” or “zero”) used for cache clearing, ensuring they do not pollute the final timing calculation.
+When `clear_l2_cache=True` is used, the profiler will automatically recognize and filter out the dummy kernels (e.g., operations whose names contain `ReduceSum` or `zero`) used for cache clearing, ensuring they do not pollute the final timing calculation.
 
 ### 3. Time collection with multiple kernels in a single function
 
@@ -164,7 +175,7 @@ In real NPU execution, a single Triton kernel launch might be fragmented into mu
 
 Triton Ascend’s Autotune extension supports switching the performance-collection method used during autotune benchmark. By setting the environment variable `TRITON_BENCH_METHOD="npu"`, the Autotune mechanism will internally call `do_bench_npu` to evaluate candidate configurations.
 
-```python
+```bash
 export TRITON_BENCH_METHOD="npu"
 ```
 

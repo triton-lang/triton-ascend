@@ -10,7 +10,7 @@ The contents of this document are as follows:
 |------|--------|
 | **1. Overview**| Describes the core objectives of debugging (focusing on the `ttir.mlir` → `ttadapter.mlir` conversion) and provides guidance on common issues.|
 | **2. Compilation Process Overview**| Describes the key phases of the Triton Ascend end-to-end compilation chain, providing a context basis for subsequent debugging.|
-| **3. Temporary File Guide**| Describes the storage locations and functions of intermediate files (such as the `.mlir`, `.ll`, and`.o` files) generated during the compilation, facilitating manual check.|
+| **3. Temporary File Guide**| Describes the storage locations and functions of intermediate files (such as the `.mlir`, `.ll`, and `.o` files) generated during the compilation, facilitating manual check.|
 | **4. Interpreter Mode**| Describes how to set `TRITON_INTERPRET` to `1` to run the kernel on the CPU and use the result as the accuracy benchmark of the NPU computing result.|
 | **5. Debugging Methods**| Provides practical debugging methods, including static/runtime printing and compilation error debugging.|
 | **Appendix A**| Provides a quick reference table of common environment variables to improve debugging efficiency.|
@@ -23,8 +23,8 @@ During development, issues can be classified into different types. The following
 
 | Issue Type| Typical Symptom/Description| Preferred Debugging Method|
 | :--- | :--- | :--- |
-| **Accuracy issue**| The NPU running result is different from the benchmark reference result (such as the PyTorch or Triton CPU interpreter).| 4. Interpreter mode; 5.1 Debugging by printing|
-| **Compilation error (MLIRCompilationError)**| If the compilation fails in the conversion phase, `MLIRCompilationError` is thrown on the Python side.| 5.2 Compilation error debugging|
+| **Accuracy issue**| The NPU running result is different from the benchmark reference result (such as the PyTorch or Triton CPU interpreter).| [4. Interpreter mode](#debug-interpreter-mode); [5.1 Debugging by printing](#debug-printing)|
+| **Compilation error (MLIRCompilationError)**| If the compilation fails in the conversion phase, `MLIRCompilationError` is thrown on the Python side.| [5.2 Compilation error debugging](#debug-compilation-error)|
 
 ## 2 Triton Ascend Compilation Process Overview
 
@@ -36,7 +36,7 @@ Understanding the complete compilation chain is the basis for effective debuggin
 | **Triton IR adaptation and transformation**| `ttir.mlir` | `ttadapter.mlir` | Ascend-adapted Triton backend| **Key debugging phase**. Converts TTIR into the adapter IR for the Ascend NPU backend.|
 | **MLIR compilation and code generation**| `ttadapter.mlir` | `.o` (executable object file)| BiSheng compiler (`bishengir-compile`)| The adapter IR is further compiled and optimized to generate binary code that can be executed on the NPU.|
 
-```bash
+```output
 # Triton Ascend compilation process
 [Python Kernel]
      ↓ (triton.compile)
@@ -122,7 +122,7 @@ python your_triton_program.py
 
 Understanding when these temporary files are generated and how they are cleared helps you better manage the debugging environment.
 
-File generation time table
+File generation time table:
 
 | File Type| Generation Phase| Triggering Condition| Clearance Suggestion|
 |----------|----------|----------|----------|
@@ -137,19 +137,20 @@ By properly using these temporary files, developers can efficiently locate and s
 
 ### 3.4 IR File Parsing
 
-The following uses the [01-vector-add.py](../../../third_party/ascend/tutorials/01-vector-add.py#) test case as an example to describe the compilation process:
+The following uses the [01-vector-add.py](../../../third_party/ascend/tutorials/01-vector-add.py) test case as an example to describe the compilation process:
 This is a simple addition calculation of two tensors. For the calculation logic, see the comments in the sample case.
 You can enable the dump file output by setting **TRITON_DEBUG=1** to obtain **kernel.ttir.mlir** and **kernel.ttadapter.mlir**.
 
 - Run the test case.
 
 ```bash
-TRITON_DEBUG=1 TRITON_ALWAYS_COMPILE=1 python 01-vector-add.py
+# Run from the repository root.
+TRITON_DEBUG=1 TRITON_ALWAYS_COMPILE=1 python third_party/ascend/tutorials/01-vector-add.py
 ```
 
 After the test case is executed, the dump file path is displayed. The default path is **~/.triton/dump**. The following information is displayed:
 
-```text
+```output
 Dumping intermediate results to ~/.triton/dump/xxx
 # xxx is a unique hash identifier.
 ```
@@ -274,11 +275,11 @@ The core value of the interpreter is to **isolate hardware differences**. You ca
 
 3. The program execution is paused and you enter the Python debugger (`Pdb`). You can print and check the value of any intermediate variable.
 
-    ```python
+    ```text
     (Pdb) p tmp0  # Print the value of variable tmp0.
     ```
 
-- Note: The interpreter mode performs all computations on the CPU, which significantly reduces the running efficiency. Therefore, after debugging or verification, you must cancel the setting of the environment variable **TRITON_INTERPRET** or explicitly set it to **0** to ensure that the system performance is not affected.
+- Note: The interpreter mode performs all computations on the CPU, which significantly reduces the running efficiency. Therefore, after debugging or verification, you must cancel the setting of the environment variable `TRITON_INTERPRET` or explicitly set it to **0** to ensure that the system performance is not affected.
 
 ```bash
 # Cancel the environment variable.
@@ -294,11 +295,11 @@ export TRITON_INTERPRET=0
 
 ### 5.1 Debugging by Printing
 
-### 5.1.1 Static Printing Debugging
+#### 5.1.1 Static Printing Debugging
 
 This method uses `tl.static_print` to print the value of a constant expression during compilation. It is applicable to debugging configuration parameters and constants that are known during compilation.
 
-Setting the environment variable `TRITON_DEVICE_PRINT` to `1` can enable the `tl.static_print` function. This function allows constant values to be printed during kernel compilation. It is an effective method for verifying configuration parameters and constant expressions.
+`tl.static_print` is printed directly by the compiler frontend at compile time and does not require an environment variable. This function allows constant values to be printed during kernel compilation. It is an effective method for verifying configuration parameters and constant expressions.
 
 Features:
 
@@ -310,46 +311,44 @@ Features:
 
 Usage:
 
-1.In the Triton kernel, add the `tl.static_print` statement for the constant parameters to be debugged.
+1. In the Triton kernel, add the `tl.static_print` statement for the constant parameters to be debugged.
 
-```python
-import triton.language as tl
+    ```python
+    import triton
+    import triton.language as tl
 
-@triton.jit
-def triton_kernel(
-    out_ptr0,
-    in_ptr0,
-    in_ptr1,
-    XBLOCK: tl.constexpr,  # Constant parameter during compilation
-    USE_FP16: tl.constexpr  # Constant parameter during compilation
-):
-    # Print constant parameters during compilation.
-    tl.static_print("XBLOCK = ", XBLOCK)
-    tl.static_print("USE_FP16 = ", USE_FP16)
+    @triton.jit
+    def triton_kernel(
+        out_ptr0,
+        in_ptr0,
+        in_ptr1,
+        XBLOCK: tl.constexpr,  # Constant parameter during compilation
+        USE_FP16: tl.constexpr  # Constant parameter during compilation
+    ):
+        # Print constant parameters during compilation.
+        tl.static_print("XBLOCK = ", XBLOCK)
+        tl.static_print("USE_FP16 = ", USE_FP16)
 
-    idx = tl.arange(0, XBLOCK)
-    tmp0 = tl.load(in_ptr0 + idx)
-    tmp1 = tl.load(in_ptr1 + idx)
+        idx = tl.arange(0, XBLOCK)
+        tmp0 = tl.load(in_ptr0 + idx)
+        tmp1 = tl.load(in_ptr1 + idx)
 
-    # Print the constant calculation result.
-    elements_per_thread = XBLOCK // 32
-    tl.static_print("Elements per thread = ", elements_per_thread)
+        # Print the constant calculation result.
+        elements_per_thread = XBLOCK // 32
+        tl.static_print("Elements per thread = ", elements_per_thread)
 
-    tmp2 = tmp0 + tmp1
-    tl.store(out_ptr0 + idx, tmp2)
-```
+        tmp2 = tmp0 + tmp1
+        tl.store(out_ptr0 + idx, tmp2)
+    ```
 
-2.Set the environment variable and run the program for compilation.
+2. Run the program for compilation directly.
 
-```bash
-# Enable Triton debugging output (including static_print).
-export TRITON_DEVICE_PRINT=1
+    ```bash
+    # static_print is printed at compile time and needs no environment variable.
+    python your_program.py
+    ```
 
-# Run the Python program. The output is displayed in the compilation phase.
-python your_program.py
-```
-
-### 5.1.2 Runtime Debugging
+#### 5.1.2 Runtime Debugging
 
 You can use `tl.device_print` to flexibly print the values of the variables to be observed.
 Setting the environment variable `TRITON_DEVICE_PRINT` to `1` can enable the `tl.device_print` function. This function allows tensor values to be printed in the kernel. It is an efficient method for verifying the computation accuracy by phase.
@@ -358,32 +357,33 @@ Setting the environment variable `TRITON_DEVICE_PRINT` to `1` can enable the `tl
 
 1. In the Triton kernel, add the `tl.device_print` statement for the variables to be printed.
 
-```python
-import triton.language as tl
+    ```python
+    import triton
+    import triton.language as tl
 
-@triton.jit
-def triton_kernel(out_ptr0, in_ptr0, in_ptr1, XBLOCK: tl.constexpr):
-    idx = tl.arange(0, XBLOCK)
-    tmp0 = tl.load(in_ptr0 + idx)
-    tmp1 = tl.load(in_ptr1 + idx)
-    tmp2 = tmp0 + tmp1
-    tl.device_print("tmp2 after addition = ", tmp2)  # Print the intermediate result.
-    tl.store(out_ptr0 + idx, tmp2)
-```
+    @triton.jit
+    def triton_kernel(out_ptr0, in_ptr0, in_ptr1, XBLOCK: tl.constexpr):
+        idx = tl.arange(0, XBLOCK)
+        tmp0 = tl.load(in_ptr0 + idx)
+        tmp1 = tl.load(in_ptr1 + idx)
+        tmp2 = tmp0 + tmp1
+        tl.device_print("tmp2 after addition = ", tmp2)  # Print the intermediate result.
+        tl.store(out_ptr0 + idx, tmp2)
+    ```
 
-2.Set the environment variable `TRITON_DEVICE_PRINT` to `1` and run the program. The window displays the value of the variable.
+2. Set the environment variable `TRITON_DEVICE_PRINT` to `1` and run the program. The window displays the value of the variable.
 
-```bash
-# Enable Triton debugging output (including device_print).
-export TRITON_DEVICE_PRINT=1
+    ```bash
+    # Enable Triton debugging output (including device_print).
+    export TRITON_DEVICE_PRINT=1
 
-# Run the Python program. The output is displayed in the compilation phase.
-python your_program.py
-```
+    # Run the Python program. device_print emits values when the kernel executes.
+    python your_program.py
+    ```
 
 After running, the variable content printed by `tl.device_print` is displayed in the `HiIPU Print` block, as shown in the following example:
 
-```text
+```output
 -----------------------------------------------------------------------------
 ---------------------------------HiIPU Print---------------------------------
 -----------------------------------------------------------------------------
@@ -395,7 +395,7 @@ After running, the variable content printed by `tl.device_print` is displayed in
 - Note: The print length is limited.
 The length of the tensor printed by `tl.device_print` is limited. When the tensor length exceeds a certain threshold, the output is truncated.
 
-### 5.1.3 Comparing the Two Printing Methods
+#### 5.1.3 Comparing the Two Printing Methods
 
 | Feature| `tl.device_print` | `tl.static_print` |
 |------|-------------------|-------------------|
@@ -403,13 +403,13 @@ The length of the tensor printed by `tl.device_print` is limited. When the tenso
 | **Output location**| Runtime standard output| Compiler standard output|
 | **Print content**| Runtime tensor values and variables| Compilation constants and constant expressions|
 | **Impact on performance**| There is runtime overhead.| No runtime overhead.|
-| **Enabling environment variables**| `TRITON_DEVICE_PRINT=1` | `TRITON_DEVICE_PRINT=1` |
+| **Enabling environment variables**| `TRITON_DEVICE_PRINT=1` | Not required (printed at compile time) |
 
 Description of environment variables:
 
-**TRITON_DEVICE_PRINT=1**: enables runtime printing and compilation printing.
+**TRITON_DEVICE_PRINT=1**: enables runtime printing for `tl.device_print`; it does not affect `tl.static_print`.
 
-**TRITON_DEBUG=1**: enables all debugging outputs (including compilation and runtime printing).
+**TRITON_DEBUG=1**: enables compilation debugging (TTIR/backend IR and binary dumps, etc.); it does not enable `tl.device_print` or `tl.static_print`.
 
 <a id="debug-compilation-error"></a>
 
@@ -418,21 +418,21 @@ Description of environment variables:
 When the `ttir.mlir` → `ttadapter.mlir` conversion fails, the `ttadapter.mlir` cannot be generated and the `MLIRCompilationError` error is reported.
 You need to locate the fault at the Triton Ascend code layer. Triton Ascend contains the Python and C++ code layers. You need to locate the error code segment based on the call stack information in the error log and use the corresponding debugging method.
 
-### 5.2.1 Debugging Python Code
+#### 5.2.1 Debugging Python Code
 
 When the call stack information shows that the error is caused by the Python layer code of Triton Ascend, you can use the built-in debugger pdb of Python for interactive debugging. As an effective tool for locating Python code logic errors, pdb allows you to set breakpoints, perform step-by-step execution, and check variable status.
 
 Procedure:
 
-Locating faults
+Locating faults:
 In the error log, find the Python call stack information closest to the user code, which is usually near the top of the stack. For example:
 
-```text
+```output
 File "/path/to/triton/ascend/compiler.py", line 123, in compile_fn
     result = lower_function(...)
 ```
 
-Inserting a debugging breakpoint
+Inserting a debugging breakpoint:
 Insert a pdb breakpoint in the Python source file that is suspected to be faulty.
 
 ```python
@@ -443,8 +443,7 @@ def compile_fn(ttir):
 **Example:**
 Assume that a breakpoint is set in line 123 of `compiler.py`. After the program is suspended, the following information is displayed:
 
-```python
-python
+```text
 (Pdb) l  # View the current code context.
 118     def compile_fn(ttir):
 120         import pdb; pdb.set_trace()
@@ -457,11 +456,11 @@ python
 (Pdb) p result  # View the result.
 ```
 
-### 5.2.2 Debugging Environment Variables
+#### 5.2.2 Debugging Environment Variables
 
 When developing or debugging Triton operators, you can set the following environment variables to enable IR printing in different phases, which helps locate faults. The following describes the two key debugging switches.
 
-#### 5.2.2.1 `MLIR_ENABLE_DUMP=1`
+##### 5.2.2.1 `MLIR_ENABLE_DUMP=1`
 
 **Function:**
 Enables **automatic dump of the MLIR high-level IR** and outputs the IR of the current function in readable text to `stderr` before and after each MLIR pass is executed.
@@ -482,7 +481,7 @@ export TRITON_DEBUG=1
 python your_triton_script.py
 ```
 
-#### 5.2.2.2 `TRITON_ENABLE_LLVM_DEBUG=1`
+##### 5.2.2.2 `TRITON_ENABLE_LLVM_DEBUG=1`
 
 **Function:**
 Enables full debugging logs in the LLVM backend CodeGen phase, including instruction selection, register allocation, instruction scheduling, and machine code generation.
@@ -547,8 +546,8 @@ Do not directly enable `TRITON_ENABLE_LLVM_DEBUG=1`.
 | Variable                     | Description                            |
 |--------------------------|----------------------------------|
 | `TRITON_DEBUG=1`         | Enables intermediate IR dump.                |
-| `TRITON_ALWAYS_COMPILE=1` | Enable recompilation and disable cache reuse. |
+| `TRITON_ALWAYS_COMPILE=1` | Forces recompilation and disables cache reuse. |
 | `TRITON_INTERPRET=1`     | Uses the CPU interpreter to execute the kernel.      |
-| `TRITON_DEVICE_PRINT=1`  | Enables runtime print output and compilation print output.     |
+| `TRITON_DEVICE_PRINT=1`  | Enables runtime printing for `tl.device_print` (does not affect `tl.static_print`).     |
 | `MLIR_ENABLE_DUMP=1`  | Enables automatic dump of the MLIR high-level IR. Outputs the IR of the current function in readable text before and after each MLIR pass is executed.|
 | `TRITON_ENABLE_LLVM_DEBUG=1`  | Enables full debugging logs in the LLVM backend CodeGen phase, including instruction selection, register allocation, instruction scheduling, and machine code generation.|

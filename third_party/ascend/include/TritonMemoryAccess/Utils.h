@@ -129,6 +129,10 @@ SmallVector<OpFoldResult> axisStrides(const OffsetInfo &info);
 OpFoldResult inferAxisStride(ArrayRef<SubAxisInfo> subAxes, OpBuilder &builder);
 
 // Divisibility proofs and exact unit conversion.
+/// Return a concrete nondivisible displacement from a complete decomposition.
+/// Unknown coefficients and opaque full offsets provide no counterexample.
+std::optional<int64_t> findNondivisibleOffset(const OffsetInfo &info,
+                                              int64_t divisor);
 bool canDivideDecomposition(const OffsetInfo &info, uint64_t divisor);
 /// Fold or materialize exact division of an index descriptor field.
 /// The caller guarantees divisibility by the positive divisor.

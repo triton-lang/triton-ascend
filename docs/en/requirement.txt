@@ -3,3 +3,4 @@ myst_parser
 sphinx_book_theme
 sphinx_copybutton
 sphinxcontrib-mermaid
+sphinx-tabs

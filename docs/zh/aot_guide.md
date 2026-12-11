@@ -1,8 +1,10 @@
 # Triton Ascend AOT编译使用指南
 
+本文档介绍Triton Ascend AOT编译，把Triton kernel的编译从首次调用时提前到构建期，生成自包含C启动器的设备二进制与单入口分发器，适用于运行环境没有Python与编译器工具链、需部署纯C/C++程序的用户。
+
 ## 简介
 
-**AOT（Ahead-of-Time，提前编译）** 把Triton kernel的编译从“首次调用时”提前到“构建期”：在构建环境中，`compile.py`按固化的特化参数（constexpr参数、dtype与对齐hint）把`@triton.jit`装饰的kernel编译成自包含C启动器的设备二进制（npubin）；`link.py`把同一kernel的多个特化版本链接成单一入口的分发器；生成的C代码与用户程序一起用gcc构建后，即可在运行环境由纯C/C++进程加载启动，执行结果与JIT（Just-In-Time，即时编译）一致。
+**AOT（Ahead-of-Time，提前编译）** 允许在构建期编译Triton kernel，并在运行期由C/C++ 程序启动。编译工具`python -m triton.tools.compile`根据确定的`constexpr`值、数据类型和对齐条件生成针对这组参数的设备二进制（npubin）及C启动器（launcher）。链接工具`python -m triton.tools.link`将同一kernel的多个版本组合成一个分发器，由它检查运行时参数并调用匹配的版本。AOT与JIT（即时编译）复用编译流水线。 生成的C代码与用户程序一起用gcc构建；两种编译方式的计算结果按相同容差比较。
 
 AOT适合以下场景：
 
@@ -10,12 +12,12 @@ AOT适合以下场景：
 - **消除首次调用延迟**：JIT在首次调用时现场编译，AOT把编译前移到构建期，提前编译好后在线服务启动即可执行；
 - **形状与调优参数固定的推理kernel**：shape、dtype、tile配置在构建期确定，一次构建、多机分发。
 
-AOT不用于运行期调优：特化参数在构建期固化，运行期不会重新编译；输入shape或对齐不满足任何已编译特化时，分发器会返回错误。需要按输入动态调优、或输入形状频繁变化的场景，请使用JIT方式。
+AOT不用于运行期调优：特化参数在构建期固化，运行期不会重新编译；输入形状或对齐不满足任何已编译特化时，分发器会返回错误。需要按输入动态调优、或输入形状频繁变化的场景，请使用JIT方式。
 
 ## 使用前准备
 
 - **构建环境**：与JIT相同的依赖（Python、CANN、torch_npu、Triton Ascend），另需gcc（以及可选的g++）用于编译生成的C代码或C++调用程序；工具以模块方式提供：`python -m triton.tools.compile`与`python -m triton.tools.link`；
-- **运行环境**：昇腾驱动与CANN运行库，以及launcher运行时依赖的动态库（torch_npu/torch的库目录与libpython共享库）；不需要Python解释器与编译器工具链。
+- **运行环境**：昇腾驱动与CANN运行库，以及launcher运行时依赖的共享库（torch_npu/torch的库目录与libpython共享库）；不需要Python解释器与编译器工具链。
 
 一次编译的产物包括：
 
@@ -25,6 +27,17 @@ AOT不用于运行期调优：特化参数在构建期固化，运行期不会�
 | `launcher_export.so` | 通用launcher运行时（启动策略随各kernel的C stub分发），同目录多个kernel共用，纯C进程经dlopen调用 |
 | `launcher_cann.h` | NPU共享实现头（二进制注册与启动封装），编译C程序时需要 |
 | `kernel.h / kernel.c` | link.py生成的单入口分发器 |
+
+### CANN版本与AOT启动接口
+
+AOT生成的C stub在构建期根据CANN版本选择二进制注册与kernel启动接口，构建环境与运行环境应使用相同的CANN版本：
+
+| CANN版本 | 二进制注册接口 | kernel启动接口 |
+|---|---|---|
+| < 9.1.0 | `rtDevBinaryRegister` + `rtFunctionRegister` | `rtKernelLaunch` / `rtKernelLaunchWithFlagV2` |
+| >= 9.1.0 | `aclrtBinaryLoadFromData` + `aclrtBinaryGetFunction` | `aclrtLaunchKernelWithHostArgs` |
+
+接口选择由`triton.tools.compile`生成stub时确定：CANN >= 9.1.0时`use_acl_load`为1，使用`aclrt*`接口；否则（包括无法从CANN安装信息中解析出版本的情况）使用`rt*`接口。AOT对CANN版本要求和JIT一致；如果构建环境与运行环境的CANN版本不一致，请使用运行环境对应的CANN重新生成stub。
 
 ## 使用步骤
 
@@ -46,6 +59,8 @@ import triton.language as tl
 def kernel(C, A, B, M, N, K,
            stride_cm, stride_cn, stride_am, stride_ak, stride_bk, stride_bn,
            BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr):
+    # Multiply A[M,K] by B[K,N] and store the result in C[M,N]. All six strides are in elements.
+    # Each program computes one output tile. Zero-pad the final K tile and mask stores at the M and N boundaries.
     pid_m = tl.program_id(0)
     pid_n = tl.program_id(1)
     offs_am = (pid_m * BLOCK_M + tl.arange(0, BLOCK_M)) % M
@@ -70,7 +85,7 @@ def kernel(C, A, B, M, N, K,
 
 ### 2. 编译各特化版本
 
-每个固化参数组合执行一条compile.py命令，`--signature`描述参数类型与特化方式：
+每个固化参数组合调用一次编译模块。`-n`指定Python文件中的内核函数名，`-o`给出生成文件的路径前缀，`--out-name`指定生成的内核名，`-w`设置编译选项`num_warps`（此例取默认值1）。`--signature`描述参数类型与特化方式；后续链接命令中的`--backend npu`选择昇腾后端。
 
 ```bash
 python -m triton.tools.compile kernel.py -n kernel --signature "*fp32, *fp16, *fp16, i32, i32, i32, i32, i32, i32, i32, i32, i32, 16, 16, 16" -o matmul_fp16 --out-name matmul_fp16 -g "M/16, N/16, 1" -w 1
@@ -125,7 +140,7 @@ static uint16_t fp16_from_int(int v) {
     unsigned a = (unsigned)(v < 0 ? -v : v);
     if (a == 0) return sign;
     int e = 31 - __builtin_clz(a);
-    unsigned mant = ((a << 10) >> e) & 0x3FFu;
+    unsigned mant = ((a << 10) >> e) & 0x3FFu;/* 10-bit mantissa mask */
     return (uint16_t)(sign | ((uint16_t)(e + 15) << 10) | (uint16_t)mant);
 }
 
@@ -264,7 +279,7 @@ gcc main.c matmul_fp16.*.c kernel.c -I. $INC $LINK $PYLIB -Wl,-rpath,'$ORIGIN' -
 
 两种方式得到的调用签名、运行方式与运行结果都与上面的C程序一致。
 
-#### 4.3 精度对比脚本
+#### 4.3 编写精度比对脚本
 
 `main.c`导出三个按行主序连续存放的二进制文件：`A.bin`（M×K，fp16）、`B.bin`（K×N，fp16）、`C.bin`（M×N，fp32）。下面的脚本读取这三个文件，用`torch.matmul`以float32累加计算作为参考结果，与kernel输出的全部M×N个元素逐一比较（不是抽样）：
 
@@ -352,9 +367,9 @@ python -c "from triton.backends.ascend.driver import NPUUtils; print(NPUUtils().
 
 如果把多个kernel打包成共享库，部署时还需把`libkernel.so`与可执行文件放在同一目录。
 
-#### 4.6 多个kernel打包到同一个库
+#### 4.6 打包多个kernel到同一个库
 
-一个`kernel.py`里可以有多个`@triton.jit` kernel。把它们编进同一个库（或同一个可执行文件）时，对每个kernel各执行一次compile即可（例如用一个for循环依次编译），关键是`--out-name`（以及`-o`）要按kernel取不同的值。例如在matmul之外再增加一个relu kernel（示例取n=1024）：
+一个`kernel.py`里可以有多个`@triton.jit` kernel。把它们编进同一个库（或同一个可执行文件）时，对每个kernel各执行一次compile即可（例如用一个for循环依次编译），关键是`--out-name`（以及`-o`）要按kernel取不同的值。例如在matmul之外再增加一个relu kernel（示例取n = 1024）：
 
 ```python
 @triton.jit
@@ -384,7 +399,7 @@ python -m triton.tools.link matmul_fp16.*.h -o dispatch_matmul --backend npu
 python -m triton.tools.link relu_fp32.*.h   -o dispatch_relu   --backend npu
 ```
 
-然后把两个kernel的stub与各自的dispatcher一起编进同一个共享库（下面两条构建命令需要在已source过`aot_flags.sh`的同一个shell中执行，`$INC`/`$LINK`/`$PYLIB`不会导出到子进程）：
+然后把两个kernel的stub与各自的分发器一起编进同一个共享库（下面两条构建命令需要在已source过`aot_flags.sh`的同一个shell中执行，`$INC`/`$LINK`/`$PYLIB`不会导出到子进程）：
 
 ```bash
 gcc -fPIC -c matmul_fp16.*.c relu_fp32.*.c dispatch_matmul.c dispatch_relu.c -I. $INC
@@ -417,6 +432,14 @@ relu_fp32_default(stream, dX, dY, n);
 - 所有kernel共用同一份`launcher_export.so`，部署时与库/可执行文件放在同一目录即可。
 
 ## 约束
+
+### 不支持的场景
+
+- **需要global scratch的kernel**：`compile.py`检测到`global_scratch_size > 0`时会直接报错（`AOT compiling kernels with global scratch requirements is not yet implemented`）。这类kernel需要在运行期额外分配设备工作区，请改用JIT，或改写kernel以避免global scratch；
+- **需要profile scratch的kernel**：带Proton等性能采集插桩、`profile_scratch_size > 0`的kernel会被`compile.py`拒绝（`AOT compiling kernels with profile scratch requirements is not yet implemented`）；
+- **autotune动态选优**：`@triton.autotune`/`max_autotune`在运行期benchmark并选择配置，AOT要求构建期固定一组特化参数。请在构建期确定配置后直接编译`@triton.jit` kernel；运行期的多特化分发由`link.py`生成的分发器按signature hint匹配，不包含autotune的搜索与选优。
+
+### 其他约束
 
 - 多kernel需分别链接：link.py的模型是“单kernel多特化”，同一文件里的多个不同kernel应逐个单独link（`-o dispatch_<name>`），再把各自的`dispatch_*.c`一起编入同一个程序（可执行文件或共享库）；
 - 并行执行多个编译进程时，Torch的privateuse1后端自动加载可能静默失败，建议编译进程先显式`import torch_npu`；

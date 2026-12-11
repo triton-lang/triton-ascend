@@ -1,8 +1,10 @@
 # Architecture Design and Core Features
 
+This guide follows a Triton kernel from the Ascend language extension through compilation and device launch. It describes the backend’s execution modes and the hardware features they use.
+
 ## 1. Logical Architecture
 
-![Image](./figures/architectural_diagram.png)
+![Triton Ascend architecture showing the language extension, compiler and device driver](./figures/architectural_diagram.png)
 **Triton Ascend Architecture Description**
 
 **Core components:**
@@ -37,12 +39,12 @@
 
 This project extends the support for Huawei Ascend NPU (using the CANN software stack) based on the standard Triton. The overall design complies with the following **code principles**:
 
-**(1) Ownership decision: where the change lands depends on hardware affinity**
+#### (1) Ownership decision: where the change lands depends on hardware affinity
 
 > - **If the modification is target independent**, it should be retained in the **Triton core** part (such as general modifications to the language and runtime).
 > - **If the modification is strongly Ascend-target affinitive**, it should be placed in the **Triton Ascend** part.
 
-**(2) Landing approach: keep upstream code untouched, carry changes as patches**
+#### (2) Landing approach: keep upstream code untouched, carry changes as patches
 
 To stay synchronized with upstream Triton / LLVM and reduce merge conflicts during version upgrades, the community source tree is **not modified in place** by default:
 
@@ -61,9 +63,9 @@ To stay synchronized with upstream Triton / LLVM and reduce merge conflicts duri
 | `third_party/ascend/language/` | Ascend language extension | Contains Ascend language extensions. During installation, this directory is linked under `triton.language.extra`, so Triton kernels can use `triton.language.extra.cann`. |
 | `third_party/ascend/language/cann/libdevice.py` | Ascend language extension | Provides the Ascend NPU-adapted Python `libdevice` interface, including math functions and low-level operator wrappers used by Triton kernels. |
 | `third_party/ascend/backend/compiler.py` | compiler | Main entry of the Ascend compiler backend. It registers compiler options, organizes TTIR lowering to Ascend-adapted IR, Linalg, LLVM, and related stages, and invokes the downstream toolchain to generate executable binaries. |
-| `third_party/ascend/backend/driver.py` | driver | Ascend runtime driver module. It connects Triton runtime with CANN/TorchNPU runtime environments and launches compiled device-side executables. |
+| `third_party/ascend/backend/driver.py` | driver | Ascend runtime driver module. It connects Triton runtime with CANN and `torch_npu` runtime environments and launches compiled device-side executables. |
 | `third_party/ascend/include/` and `third_party/ascend/lib/` | compiler | Contains Ascend-specific MLIR dialects, passes, and conversions, such as `TritonToLinalg`, `TritonToStructured`, `DynamicCVPipeline`, and `AutoBlockify`. |
-| `third_party/ascend/AscendNPU-IR/` | compiler | Contains Ascend NPU IR and BiSheng compilation-chain integration used by the Triton Ascend pipeline when lowering further toward hardware code generation. |
+| `third_party/ascend/AscendNPU-IR/` | compiler | Contains AscendNPU-IR and BiSheng compilation-chain integration used by the Triton Ascend pipeline when lowering further toward hardware code generation. |
 | `third_party/ascend/tutorials/` and `third_party/ascend/unittest/` | Examples and tests | Provides Triton examples on Ascend, migration examples, Python unit tests, and MLIR conversion tests for validating Ascend backend capabilities. |
 
 ## 3. Modules
@@ -80,7 +82,7 @@ To support more flexible tensor sub-region operations and single-element access,
 | `extension.extract_slice(full, offsets, sizes, strides)` | Extracts a slice tensor from the tensor according to the specified offsets, sizes, and strides. Returns the slice tensor. |
 | `extension.get_element(source, offset)` | Reads a single element from the tensor at the specified offset. |
 
-The full function signatures, parameter meanings, and examples are maintained in the Python API reference (to avoid duplicating them in the architecture document): see the *Vector/Memory Extension Ops* section of [triton.language.extra.cann.extension](https://triton-ascend.readthedocs.io/en/latest/python-api/triton.language.extra.cann.extension.html).
+The full function signatures, parameter meanings, and examples are maintained in the Python API reference (to avoid duplicating them in the architecture document): see the [*Vector/Memory Extension Ops* section](https://triton-ascend.readthedocs.io/en/latest/python-api/triton.language.extra.cann.extension.html#vector-memory-extension-ops) of [triton.language.extra.cann.extension](https://triton-ascend.readthedocs.io/en/latest/python-api/triton.language.extra.cann.extension.html).
 
 ### 3.2 Triton Ascend
 
@@ -90,7 +92,7 @@ NPUOptions are parameters that control the **compilation strategy of a single ke
 
 | Category | Purpose | Typical options |
 | --- | --- | --- |
-| Compilation mode and general pipeline | Select the SIMD/SIMT compilation path and control the ping-pong pipeline | `compile_mode`, `multibuffer` |
+| Compilation mode and general pipeline | Select the SIMD/SIMT compilation path and overlap transfers and computation by alternating between two buffers | `compile_mode`, `multibuffer` |
 | Graph optimization | Toggle Graph Optimization at the TTIR level | `enable_graph_optimize` |
 | CV fusion and tiling | Automatic sub-block binding, Cube/Vector balancing and splitting | `enable_auto_bind_sub_block`, `enable_hivm_auto_cv_balance`, `tile_mix_vector_loop`, `tile_mix_cube_loop` |
 | VF / HFusion | VF fusion strategy and multiple-consumer fusion on the 950 series | `vf_fusion_mode`, `hfusion_enable_multiple_consumer_fusion` |
@@ -113,15 +115,19 @@ The full option list, default / allowed values, and configuration methods are ma
 
 The integer division and modulo operations in pointer expressions and mask expressions are converted to tensor operations to regenerate OPs such as load and store.
 
-| Converter                | Description | Limitation|
+| Converter                | Function | Limitation |
 | ------------------------ | -------------------------- | ------------------------- |
-| RewriteAddPtrOp          | Analyzes the pointer expression (`AddPtrOp`) in operations such as `tl.load` and `tl.store`. The original pointer offset is calculated and modeled into a `PtrState` object that contains the specific offset information of each dimension (axis). For example, for an expression like `ptr + x // 1024 * 4096 + x % 1024 * 4 + y`, the contributions and relationships of the `x` and `y` axes are analyzed.                  | 1. The original iteration axis (such as `x`) must be exactly divisible by the split axis (such as `1024`).<br>2. The size of the external `XBLOCK` must be an integer multiple or divisor of the split axis `divisor`.                              |
-| CreateAddPtr              | Reconstructs a new `AddPtrOp` pointer calculation operation based on the analyzed `PtrState` object to eliminate the integer division (`//`) and modulo (`%`) operations in the original expression.                                                                      | It depends on the valid `PtrState` object successfully generated by `RewriteAddPtrOp`.                                                                                                    |
-| MemOpConverter::LoadConverter            | Analyzes the `mask` expression in the `tl.load` operation and decomposes and models the complex mask conditions involving integer division and modulo into a `MaskState` object that contains the boundary information of each dimension. For example, for `mask = x // 1024 < 8 and x % 1024 < 1024 and y < 4`, an independent constraint condition of each dimension is obtained through analysis.                                                                    | 1. The original iteration axis (such as `x`) must be exactly divisible by the split axis (such as `1024`).<br>2. The size of the external `XBLOCK` must be an integer multiple or divisor of the split axis `divisor`.                              |
-| MaskState                | Reconstructs a new `mask` expression based on the analyzed `MaskState` object to eliminate the integer division (`//`) and modulo (`%`) operations in the original expression.                                                                                           | Only the `MaskState` object generated by `MemOpConverter::LoadConverter` or `MemOpConverter::StoreConverter` is processed. Any complex and non-standardized mask expressions cannot be processed.                                                  |
-| LoadConverter::matchAndRewrite               | Re-creates/Replaces the original `tl.load` operation using the new pointer expression generated by `CreateAddPtr` and the new mask expression generated by `MaskState` to complete instruction rewriting.                                                                                                                                                              | The prerequisite steps, such as `RewriteAddPtrOp`, `CreateAddPtr`, `MemOpConverter::LoadConverter`, `MaskState`, must have been successfully executed.                                                               |
-| MemOpConverter::StoreConverter           | Analyzes the `mask` expression in the `tl.store` operation. Its function is similar to that of `MemOpConverter::LoadConverter`. It decomposes and models the complex mask conditions involving integer division and modulo into a `MaskState` object.                                                                                                                                                      | Same as `MemOpConverter::LoadConverter`.                                                                                                                                   |
-| StoreConverter::matchAndRewrite              | Re-creates/Replaces the original `tl.store` operation using the new pointer expression generated by `CreateAddPtr` and the new mask expression generated by `MaskState` to complete instruction rewriting.                                                                                                                                                             | The prerequisite steps, such as `RewriteAddPtrOp`, `CreateAddPtr`, `MemOpConverter::StoreConverter`, `MaskState`, must have been successfully executed.                                                              |
+| RewriteAddPtrOp          | Analyzes the pointer expression (`AddPtrOp`) in operations such as `tl.load` and `tl.store`. It decomposes and models the original pointer offset calculation as a `PtrState` object that contains the concrete offset information of each dimension (axis). For example, for an expression such as `ptr + x // 1024 * 4096 + x % 1024 * 4 + y`, it analyzes the contributions and relationships of the `x` and `y` axes. | 1. The original iteration axis (such as `x`) must be divisible by the split axis (such as `1024`).<br>2. The external `XBLOCK` size must be an integer multiple or divisor of the split axis `divisor`. |
+| CreateAddPtr              | Reconstructs a new `AddPtrOp` pointer computation from the analyzed `PtrState` object, eliminating integer division (`//`) and modulo (`%`) operations from the original expression. | Depends on a valid `PtrState` successfully generated by `RewriteAddPtrOp`. |
+| RewriteLoadOp            | Analyzes the `mask` expression in a `tl.load` operation and decomposes and models complex mask conditions containing integer division and modulo as a `MaskState` object that contains the boundary information of each dimension. For example, for `mask = x // 1024 < 8 and x % 1024 < 1024 and y < 4`, it analyzes the independent constraints of each dimension. | 1. The original iteration axis (such as `x`) must be divisible by the split axis (such as `1024`).<br>2. The external `XBLOCK` size must be an integer multiple or divisor of the split axis `divisor`. |
+| BuildMask                | Reconstructs a new `mask` expression from the analyzed `MaskState` object, eliminating integer division (`//`) and modulo (`%`) operations from the original expression. | Only processes `MaskState` generated by `RewriteLoadOp` or `RewriteStoreOp`; it cannot handle arbitrary complex or non-normalized mask expressions. |
+| CreateLoad               | Re-creates (replaces) the original `tl.load` operation using the new pointer expression generated by `CreateAddPtr` and the new mask expression generated by `BuildMask`. | Depends on the successful execution of prerequisite steps such as `RewriteAddPtrOp`, `CreateAddPtr`, `RewriteLoadOp`, and `BuildMask`. |
+| RewriteStoreOp           | Analyzes the `mask` expression in a `tl.store` operation. It works like `RewriteLoadOp`, decomposing and modeling complex mask conditions containing integer division and modulo as a `MaskState` object. | Same as `RewriteLoadOp`. |
+| CreateStore              | Re-creates (replaces) the original `tl.store` operation using the new pointer expression generated by `CreateAddPtr` and the new mask expression generated by `BuildMask`. | Depends on the successful execution of prerequisite steps such as `RewriteAddPtrOp`, `CreateAddPtr`, `RewriteStoreOp`, and `BuildMask`. |
+| RewriteAtomicRWMOp       | Handles pointer issues in atomic read-modify-write operations (such as `atomic.add` and `atomic.max`). | Usually has the same limitations as `RewriteAddPtrOp`. Some special non-contiguous or conditional atomic operation patterns may not be supported. |
+| RewriteAtomicCASOp       | Handles pointer linearization in atomic compare-and-swap (`atomic.cas`) operations. It analyzes the pointer expression and eliminates integer division and modulo by adding dimensions to match the addressing requirements of hardware atomic instructions. |  |
+| RewriteWhile             | Handles pointer accumulation in `while` loop bodies. | Does not support complex pointer path transformations with conditional branches (`if`) in the loop body. |
+| RewriteFor               | Handles pointer accumulation in `for` loop bodies. |  |
 
 ##### 3.2.2.2 TritonToUnstructured
 
@@ -129,7 +135,6 @@ The integer division and modulo operations in pointer expressions and mask expre
 |------|-------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | 1    | discrete-mask-access-conversion           | Analyzes and converts the memory access pattern based on the discrete index mask in Triton (for example, `triton.language.load` with a non-contiguous mask) to prepare for the subsequent expansion of discrete axes into loops. This pass identifies irregular or sparse access patterns that cannot be efficiently processed by the backend hardware.|
 | 2    | triton-to-unstructured           | Converts the tensor operations identified by `discrete-mask-access-conversion` and containing discrete axes into scalar memory access based on explicit scalar loops.|
-| 3    | bubble-up-operation                       | Bubbles up `extract op/extract_slice` for optimization. This can optimize data locality. In some scenarios, unnecessary loops generated after the transformation can be eliminated, thereby improving the execution efficiency of the generated code.|
 
 ###### 3.2.2.2.1 discrete-mask-access-conversion
 
@@ -159,7 +164,7 @@ The integer division and modulo operations in pointer expressions and mask expre
 
 ###### 3.2.2.3.1 triton-to-linalg
 
-TritonToLinalg converts ttir to linalg ir.
+TritonToLinalg converts TTIR to Linalg IR.
 
 | Converter                                  | Description                                                 |
 | ------------------------------------------ | ------------------------------------------------------------ |
@@ -327,4 +332,4 @@ To express Ascend hardware semantics that standard Triton cannot cover (Cube-Vec
 | Compilation hints | `extension.compile_hint` | Passes hardware-specific hints to the compiler to guide backend optimization policy, resource allocation, and kernel configuration. |
 | Cross-core block synchronization | `extension.sync_block_wait` / `extension.sync_block_set` / `extension.sync_block_all` | Explicitly coordinates inter-core execution order and data dependencies under the Cube-Vector architecture: point-to-point wait / notify, and global block synchronization broadcast by mode. |
 
-The function signatures, parameter values, usage constraints, and examples of each extension are maintained in the Python API reference (to avoid duplicating them in the architecture document): see [triton.language.extra.cann.extension](https://triton-ascend.readthedocs.io/en/latest/python-api/triton.language.extra.cann.extension.html) — for the index/gather/scatter movement ops see *Vector/Memory Extension Ops*, for the custom-op mechanism see *Custom Ops*, for cross-core synchronization see *Synchronization*, and for compilation hints and multi-buffering see *Core Types*.
+The function signatures, parameter values, usage constraints, and examples of each extension are maintained in the Python API reference (to avoid duplicating them in the architecture document): see [triton.language.extra.cann.extension](https://triton-ascend.readthedocs.io/en/latest/python-api/triton.language.extra.cann.extension.html) — for the index/gather/scatter movement ops see [*Vector/Memory Extension Ops*](https://triton-ascend.readthedocs.io/en/latest/python-api/triton.language.extra.cann.extension.html#vector-memory-extension-ops), for the custom-op mechanism see [*Custom Ops*](https://triton-ascend.readthedocs.io/en/latest/python-api/triton.language.extra.cann.extension.html#custom-ops), for cross-core synchronization see [*Synchronization*](https://triton-ascend.readthedocs.io/en/latest/python-api/triton.language.extra.cann.extension.html#synchronization), and for compilation hints and multi-buffering see [*Core Types*](https://triton-ascend.readthedocs.io/en/latest/python-api/triton.language.extra.cann.extension.html#core-types).

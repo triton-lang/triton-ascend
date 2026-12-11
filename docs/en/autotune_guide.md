@@ -1,6 +1,6 @@
 # Triton Ascend Autotune Guide
 
-## Positioning
+## Document Positioning
 
 This guide is intended for users who already know how to write Triton kernels and already understand the basic concepts of community `triton.autotune`. It focuses on the recommended Triton Ascend usage:
 
@@ -90,8 +90,6 @@ This means:
 
 - `key` has the same semantics as in community Triton and determines which runtime-input changes trigger re-selection of a configuration;
 - `configs=[]` on Triton Ascend means "let the Ascend backend generate candidate configurations and tune them", not "there are no configurations".
-
-## Prerequisites
 
 ### 1. Enable the Ascend autotune extension first
 
@@ -255,7 +253,7 @@ In this mode:
 
 Set `TRITON_PRINT_AUTOTUNING=1` to view autotuning logs. When benchmarking completes, the output shows the tuning time, the best configuration, and the benchmark results for each successful configuration. The following output is illustrative (`...` indicates omitted configuration parameters):
 
-```text
+```output
 Triton autotuning for function kernel finished after 0.12s; best config selected: BLOCK_M: 128, BLOCK_N: 128, ...;
 Triton autotuning benchmark results for function kernel:
   config=BLOCK_M: 128, BLOCK_N: 128, ...; p50=0.0100 ms, p20=0.0090 ms, p80=0.0110 ms [selected]
@@ -266,7 +264,7 @@ Triton autotuning benchmark results for function kernel:
 
 If a user-provided configuration (`configs`, including configurations expanded through `hints`) fails, or an exception interrupts autotuning, the logs report the affected configuration's status and reason. The following examples illustrate a compilation failure and interrupted autotuning, respectively:
 
-```text
+```output
 Triton autotuning: config=BLOCK_M: 128, BLOCK_N: 128, ...; compile_failed; reason=CompileTimeAssertionFailure: <error message>
 Triton autotuning: config=BLOCK_M: 64, BLOCK_N: 256, ...; not_evaluated; reason=No benchmark result was produced. Autotuning interrupted: RuntimeError: <error message>
 ```
@@ -302,7 +300,7 @@ In the standard community style, users enumerate all candidate configurations ma
     key=["M", "N", "K"],
 )
 @triton.jit
-def matmul_kernel(a, b, M, N, K, BLOCK_M, BLOCK_N, BLOCK_K, GROUP_SIZE_M):
+def matmul_kernel(a, b, M, N, K, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr, GROUP_SIZE_M: tl.constexpr):
     ...
 ```
 
@@ -331,7 +329,7 @@ In Triton Ascend, if you still want to use manual enumeration, you can also put 
     key=["M", "N", "K"],
 )
 @triton.jit
-def matmul_kernel(a, b, M, N, K, BLOCK_M, BLOCK_N, BLOCK_K, GROUP_SIZE_M):
+def matmul_kernel(a, b, M, N, K, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr, GROUP_SIZE_M: tl.constexpr):
     ...
 ```
 
@@ -349,7 +347,7 @@ If you want tiling parameters to continue being generated automatically through 
     },
 )
 @triton.jit
-def matmul_kernel(a, b, M, N, K, BLOCK_M, BLOCK_N, BLOCK_K, GROUP_SIZE_M):
+def matmul_kernel(a, b, M, N, K, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr, GROUP_SIZE_M: tl.constexpr):
     ...
 
 
@@ -367,9 +365,9 @@ This means:
 
 | autotune                | tutorials |
 |-------------------------|----|
-| Vector Add autotune     |[01-vector-add.py](https://github.com/triton-lang/triton-ascend/tree/main/third_party/ascend/unittest/autotune_ut/01-vector-add.py)|
-| Fusion Softmax autotune |[02-fused-softmax.py](https://github.com/triton-lang/triton-ascend/tree/main/third_party/ascend/unittest/autotune_ut/02-fused-softmax.py)|
-| Layer Norm autotune     |[03-layer-norm.py](https://github.com/triton-lang/triton-ascend/tree/main/third_party/ascend/unittest/autotune_ut/03-layer-norm.py)|
+| Vector Add autotune     |[01-vector-add.py](https://github.com/triton-lang/triton-ascend/blob/main/third_party/ascend/unittest/autotune_ut/01-vector-add.py)|
+| Fusion Softmax autotune |[02-fused-softmax.py](https://github.com/triton-lang/triton-ascend/blob/main/third_party/ascend/unittest/autotune_ut/02-fused-softmax.py)|
+| Layer Norm autotune     |[03-layer-norm.py](https://github.com/triton-lang/triton-ascend/blob/main/third_party/ascend/unittest/autotune_ut/03-layer-norm.py)|
 
 ## Summary
 

@@ -7,29 +7,29 @@ msDebug用于调试运行在昇腾NPU上的设备程序，支持源码断点、�
 msDebug适合排查以下问题：
 
 - Triton Kernel运行结果错误；
-- `tl.load`、计算或 `tl.store` 阶段的数据不符合预期；
+- `tl.load`、计算或`tl.store`阶段的数据不符合预期；
 - 多Block、多核场景中，部分核的计算结果异常；
 - Kernel运行卡住，需要确认停止位置；
 - NPU发生MTE、VEC、CUBE等硬件异常；
-- 需要分析异常现场生成的 `.core` 文件；
+- 需要分析异常现场生成的`.core`文件；
 - 源码断点、行号映射或变量调试信息异常。
 
-msDebug不用于调试Triton编译器Pass本身。如果程序在生成 `kernel.o` 之前已经编译失败，应使用IR Dump、编译日志以及GDB/LLDB调试 `triton-opt` 或编译器进程。
+msDebug不用于调试Triton编译器Pass本身。如果程序在生成`kernel.o`之前已经编译失败，应使用IR Dump、编译日志以及GDB/LLDB调试`triton-opt`或编译器进程。
 
 ## 使用前准备
 
 ### 环境准备
 
-- 请参考 [msDebug安装指南](https://gitcode.com/Ascend/msdebug/blob/master/docs/zh/install_guide/msdebug_install_guide.md)安装msDebug工具。
+- 请参考[msDebug安装指南](https://gitcode.com/Ascend/msdebug/blob/master/docs/zh/install_guide/msdebug_install_guide.md)安装msDebug工具；
 - 若要使能msDebug工具，需通过以下两种方法安装NPU驱动固件（CANN 8.1.RC1之后的版本且驱动为25.0.RC1之后的版本，推荐使用方法一）。
 
-**方法一**：驱动安装时指定 `--full` 参数，然后再使用root用户执行 `echo 1 > /proc/debug_switch` 命令启用调试通道，msDebug工具便可正常使用。
+**方法一**：驱动安装时指定`--full`参数，然后再使用root用户执行`echo 1 > /proc/debug_switch`命令启用调试通道，msDebug工具便可正常使用。
 
 ```bash
 ./Ascend-hdk-<chip_type>-npu-driver_<version>_linux-<arch>.run --full
 ```
 
-**方法二**：驱动安装时指定 `--debug` 参数，具体安装操作请参见《CANN软件安装指南》中的“[安装NPU驱动固件](https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/latest/softwareinst/instg/instg_0107.html)”章节。
+**方法二**：驱动安装时指定`--debug`参数，具体安装操作请参见《CANN软件安装指南》中的“[安装NPU驱动固件](https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/latest/softwareinst/instg/instg_0107.html)”章节。
 
 ```bash
 ./Ascend-hdk-<chip_type>-npu-driver_<version>_linux-<arch>.run --debug
@@ -49,19 +49,19 @@ export TRITON_DISABLE_LINE_INFO=0
 | `LLVM_EXTRACT_DI_LOCAL_VARIABLES=1` | 开启Ascend后端局部变量调试流程，并启用相关Location、NOP和行表处理 |
 | `TRITON_DISABLE_LINE_INFO=0` | 开启源码行号调试信息；当前后端默认可能关闭该信息，因此需要显式设置 |
 
-当前实现中，Ascend后端会据此向后端编译器传递 `--enable-debug-info=true` 和 `--enable-debug-variables=true`。
+当前实现中，Ascend后端会据此向后端编译器传递`--enable-debug-info=true`和`--enable-debug-variables=true`。
 
 ### 约束
 
 - 调试通道权限较高，不建议在生产环境长期启用；
 - 同一Device建议只启动一个msDebug会话，并暂停其他算子任务；
 - 被调Python程序最好只调用一个目标Triton Kernel；
-- 首次排查时建议关闭Autotune，固定一组 `BLOCK_SIZE`、`num_warps` 等编译参数；
+- 首次排查时建议关闭Autotune，固定一组`BLOCK_SIZE`、`num_warps`等编译参数；
 - 在线msDebug和异常算子Dump使用同一调试通道时可能冲突，不应同时开启；
 - 部分优化会改变变量生命周期，即使开启变量调试信息，也不能保证每个源码变量始终可打印；
 - msDebug、CANN、驱动、固件、芯片和Triton Ascend需要使用相互兼容的版本。
 
-官方快速入门可参考 [msDebug快速入门](https://www.hiascend.com/document/detail/zh/mindstudio/latest/msOT/Operatordevelopmenttools/docs/zh/quick_start/msdebug_quick_start.md)。
+官方快速入门可参考[msDebug快速入门](https://www.hiascend.com/document/detail/zh/mindstudio/latest/msOT/Operatordevelopmenttools/docs/zh/quick_start/msdebug_quick_start.md)。
 
 ## 产品支持情况
 
@@ -69,7 +69,7 @@ export TRITON_DISABLE_LINE_INFO=0
 
 对于Triton场景，还必须确认当前Triton Ascend后端支持目标芯片。可以通过编译日志、Kernel Dump中的目标信息或Triton后端Target信息确认实际架构。
 
-SIMD、SIMT、AIC、AIV、Core Dump和局部变量打印的支持范围可能不同。本文中的功能均应以本机msDebug的 `help` 输出和对应版本发行说明为准。
+SIMD、SIMT、AIC、AIV、Core Dump和局部变量打印的支持范围可能不同。本文中的功能均应以本机msDebug的`help`输出和对应版本发行说明为准。
 
 ## 命令参考
 
@@ -80,7 +80,7 @@ SIMD、SIMT、AIC、AIV、Core Dump和局部变量打印的支持范围可能不
 | `continue` | `c` | 从断点继续运行 | `c` |
 | `print <variable>` | `p` | 打印当前PC可用的变量 | `p x` |
 | `frame variable` | `var` | 打印当前作用域局部变量 | `var` |
-| `memory read` | `x` | 读取GM、UB等内存 | `x -m UB -f float32[] 0x600 -s 128 -c 1` |
+| `memory read` | `x` | 读取GM、UB等内存 | `x -m UB -f float32 0x600 -s 128 -c 1` |
 | `thread step-over` | `n` | 单步到下一可执行源码行 | `n` |
 | `thread step-in` | `s` | 尝试进入函数 | `s` |
 | `thread step-out` | `finish` | 执行到当前函数返回 | `finish` |
@@ -101,25 +101,25 @@ SIMD、SIMT、AIC、AIV、Core Dump和局部变量打印的支持范围可能不
 | `ascend info summary` | - | 查看Core Dump摘要 | `ascend info summary` |
 | `help <command>` | - | 查看本机命令帮助 | `help memory read` |
 
-读取指定寄存器时，寄存器名前需添加 `$`，例如：
+读取指定寄存器时，寄存器名前需添加`$`，例如：
 
-```output
+```text
 (msdebug) register read $PC $GPR0
 ```
 
-`memory read` 常用选项：
+`memory read`常用选项：
 
 | 选项 | 含义 |
 |---|---|
-| `-m` | 内存类型，如 `GM`、`UB`、`L0A`、`L0B`、`L0C`、`L1` 等 |
-| `-f` | 显示数据类型，如 `float16[]`、`float32[]`、`int32_t[]` |
+| `-m` | 内存类型，如`GM`、`UB`、`L0A`、`L0B`、`L0C`、`L1`等 |
+| `-f` | 显示数据类型，如`float16[]`、`float32`、`int32_t[]` |
 | `-s` | 每行打印的字节数 |
 | `-c` | 打印行数 |
 | `-E` / `--offset` | 打印前跳过的元素数 |
 
 不同版本的格式名称可能略有不同，使用前执行：
 
-```output
+```text
 (msdebug) help memory read
 (msdebug) help x
 ```
@@ -128,7 +128,7 @@ SIMD、SIMT、AIC、AIV、Core Dump和局部变量打印的支持范围可能不
 
 ### 准备Triton调试用例
 
-下面使用一个简单的向量加法示例进行说明。保存为 `triton_msdebug_demo.py`：
+将以下示例保存为`triton_msdebug_demo.py`。每个program处理最多`BLOCK_SIZE`个元素，从`x_ptr`和`y_ptr`加载，逐元素相加后写入`output_ptr`。示例输入的预期结果为`[3, 6, 9, 12]`。
 
 ```python
 import torch
@@ -147,13 +147,14 @@ def add_kernel(
 
     block_start = pid * BLOCK_SIZE
     offsets = block_start + tl.arange(0, BLOCK_SIZE)
+    mask = offsets < n_elements
 
-    x = tl.load(x_ptr + offsets)
-    y = tl.load(y_ptr + offsets)
+    x = tl.load(x_ptr + offsets, mask=mask)  # BREAK_X: Set a device source breakpoint on this line.
+    y = tl.load(y_ptr + offsets, mask=mask)
 
     output = x + y
 
-    tl.store(output_ptr + offsets, output)
+    tl.store(output_ptr + offsets, output, mask=mask)
 
 
 def vector_add(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
@@ -206,7 +207,7 @@ msdebug python triton_msdebug_demo.py
 msdebug 26.0.0
 (msdebug) target create "python"
 Current executable set to '/usr/local/python3.11.13/bin/python' (x86_64).
-(msdebug) settings set -- target.run-args  "multibuffer.py"
+(msdebug) settings set -- target.run-args  "triton_msdebug_demo.py"
 Cannot read termcap database;
 using dumb terminal settings.
 (msdebug)
@@ -238,27 +239,27 @@ Quitting LLDB will kill one or more processes. Do you really want to proceed: [Y
 
 ## 断点设置功能介绍
 
-### 功能说明
+### 断点设置功能说明
 
-msDebug可以在Triton Python Kernel源码的指定行设置断点。设备PC与Python行号的对应关系来自 `kernel.o` 中的DWARF行表。
+msDebug可以在Triton Python Kernel源码的指定行设置断点。设备PC与Python行号的对应关系来自`kernel.o`中的DWARF行表。
 
-### 注意事项
+### 断点设置注意事项
 
-- 建议对 `.py` 文件使用绝对路径，避免同名文件或路径改写导致错误匹配；
-- 应在 `tl.load`、实际计算、`tl.store` 等会生成设备指令的语句上设置断点；
+- 建议对`.py`文件使用绝对路径，避免同名文件或路径改写导致错误匹配；
+- 应在`tl.load`、实际计算、`tl.store`等会生成设备指令的语句上设置断点；
 - 仅用于组织代码的Python语句、装饰器或被编译期消除的表达式不一定有设备地址；
-- Triton JIT模块在执行 `r` 后才装载，因此运行前断点显示pending通常是正常现象；
+- Triton JIT模块在执行`r`后才装载，因此运行前断点显示pending通常是正常现象；
 - 一条Triton语句可能扩展成多条地址计算、cast、memref和load/store指令，断点可能解析出多个Location；
 - `debug_line_rewriter.py`、Location归一化Pass和调试NOP会影响最终可停位置，但msDebug本身不会重新生成缺失的行表。
 
-### 使用示例
+### 断点设置使用示例
 
 #### 设置行断点
 
-假设 `BREAK_X` 位于第13行：
+用保存的脚本中`BREAK_X`注释所在的实际行号替换`<行号>`：
 
 ```text
-(msdebug) b triton_msdebug_demo.py:13
+(msdebug) b triton_msdebug_demo.py:<行号>
 Breakpoint 1: no locations (pending on future shared library load).
 WARNING:  Unable to resolve breakpoint to any actual locations.
 (msdebug) r
@@ -266,7 +267,7 @@ WARNING:  Unable to resolve breakpoint to any actual locations.
 
 Kernel完成JIT装载后，预期出现类似信息：
 
-```text
+```output
 [Launch of Kernel add_kernel ...]
 1 location added to breakpoint 1
 Process ... stopped
@@ -289,33 +290,33 @@ pending的含义是“当前尚未装载包含该源码行的设备模块”，�
 
 ## 内存与变量打印功能介绍
 
-### 功能说明
+### 内存与变量打印功能说明
 
 Triton源码中的变量可能位于寄存器、UB或GM，也可能只是编译器SSA值，没有固定内存地址。msDebug可以在断点停止后打印当前PC可用的变量，并读取当前焦点核的内存。
 
-### 注意事项
+### 内存与变量打印注意事项
 
-- `p x` 成功需要 `kernel.o` 同时包含变量DIE和当前PC有效的Location；
-- 源码断点能命中，只能说明 `.debug_line` 有效，不能说明变量Location一定存在；
+- `p x`成功需要`kernel.o`同时包含变量DIE和当前PC有效的Location；
+- 源码断点能命中，只能说明`.debug_line`有效，不能说明变量Location一定存在；
 - UB是核内局部存储，切换AIV/AIC后，相同UB偏移对应另一核的数据；
 - GM使用设备全局地址，读取前必须确认地址和长度合法；
 - 编译器可能把Triton变量保存在寄存器中，变量不一定拥有UB地址；
 - 寄存器和UB会在变量最后一次使用后复用；
-- `tl.load` 的mask为false时，部分lane的数据可能无效；
+- `tl.load`的Mask为false时，部分Lane的数据可能无效；
 - `-f`内存显示格式必须与真实元素类型一致，不指定时默认十六进制表示；
-- 不使用`-c`时指定打印行数默认为打印`4`行，不使用`-s`时指定每行打印字节数默认为`128`字节。
+- 默认打印4行，每行128字节。使用`-c`指定行数，使用`-s`指定每行字节数。
 
-### 使用示例
+### 内存与变量打印使用示例
 
 #### 打印指定变量
 
 ```text
 (msdebug) p x
 (msdebug) p y
-(msdebug) p z
+(msdebug) p output
 ```
 
-若变量信息可用，msDebug会显示变量值、地址或其所在位置；如果显示 `<unavailable>`，应判断当前PC是否处于变量有效范围。
+若变量信息可用，msDebug会显示变量值、地址或其所在位置；如果显示`<unavailable>`，应判断当前PC是否处于变量有效范围。
 
 #### 打印所有局部变量
 
@@ -327,19 +328,19 @@ Triton编译后的变量名可能与Python源码名不同，也可能只保留�
 
 #### 按Triton变量读取UB
 
-在支持变量名解析的版本中，可以使用：
+如果当前断点处的变量名能解析为有效的UB偏移，可以直接用它读取内存：
 
 ```text
 (msdebug) x -m UB -f float32 x
-(msdebug) x -m UB -f float32 z -s 32
+(msdebug) x -m UB -f float32 output -s 32
 ```
 
-如果 `x` 对应一组128个 `float32` 元素，`-s 32` 表示每行显示32字节，即每行8个 `float32`；因此可能看到4行或更多行，具体总长度由变量调试信息和命令参数共同决定。
+第二条命令每行读取32字节，即8个`float32`元素。省略`-c`时默认读取4行，共128字节。
 
 #### 按已知UB地址读取
 
 ```text
-(msdebug) x -m UB -f float32[] 0x600 -s 128 -c 1
+(msdebug) x -m UB -f float32 0x600 -s 128 -c 1
 ```
 
 该命令从当前焦点核的UB偏移`0x600`开始，按`float32`解释数据，每行打印128字节，共打印1行，即最多显示32个`float32`元素。
@@ -347,7 +348,7 @@ Triton编译后的变量名可能与Python源码名不同，也可能只保留�
 #### 按已知GM地址读取
 
 ```text
-(msdebug) x -m GM -f float32[] 0x00001240c0037000 -s 128 -c 2
+(msdebug) x -m GM -f float32 0x00001240c0037000 -s 128 -c 2
 ```
 
 该命令从指定GM地址开始，按`float32`格式打印两行，每行128字节。
@@ -355,14 +356,14 @@ Triton编译后的变量名可能与Python源码名不同，也可能只保留�
 若需要从起始地址跳过若干元素：
 
 ```text
-(msdebug) x -m GM -f float32[] 0x00001240c0037000 -s 128 -c 1 -E 16
+(msdebug) x -m GM -f float32 0x00001240c0037000 -s 128 -c 1 -E 16
 ```
 
 #### 处理默认读取上限
 
 当读取超过默认上限时，msDebug可能提示：
 
-```text
+```output
 Normally, 'memory read' will not read over 1024 bytes of data.
 ```
 
@@ -374,17 +375,17 @@ Normally, 'memory read' will not read over 1024 bytes of data.
 
 修改上限前应先验证地址、元素类型和读取范围。
 
-#### `x`、`y`、`z` 地址与PC生命周期
+#### x、y、output地址与PC生命周期
 
 以下是一个典型而非绝对的生命周期：
 
-| 当前停点 | `x` | `y` | `z` |
+| 当前停点 | `x` | `y` | `output` |
 |---|---|---|---|
-| `tl.load(x)` 执行前 | 尚未产生 | 尚未产生 | 尚未产生 |
-| `tl.load(x)` 执行后 | 可能位于寄存器或UB | 尚未产生 | 尚未产生 |
-| `tl.load(y)` 执行后 | 可能可用 | 可能可用 | 尚未产生 |
-| `z = x + y` 执行后 | 可能仍可用，也可能开始复用 | 可能仍可用，也可能开始复用 | 可能位于寄存器或UB |
-| `tl.store(z)` 执行后 | 可能失效 | 可能失效 | 可能失效或只剩GM输出 |
+| `tl.load(x)`执行前 | 尚未产生 | 尚未产生 | 尚未产生 |
+| `tl.load(x)`执行后 | 可能位于寄存器或UB | 尚未产生 | 尚未产生 |
+| `tl.load(y)`执行后 | 可能可用 | 可能可用 | 尚未产生 |
+| `output = x + y`执行后 | 可能仍可用，也可能开始复用 | 可能仍可用，也可能开始复用 | 可能位于寄存器或UB |
+| `tl.store`执行后 | 可能失效 | 可能失效 | 可能失效或只剩GM输出 |
 
 建议在多个连续停点分别执行：
 
@@ -392,7 +393,7 @@ Normally, 'memory read' will not read over 1024 bytes of data.
 (msdebug) n
 (msdebug) p x
 (msdebug) p y
-(msdebug) p z
+(msdebug) p output
 (msdebug) register read -a
 ```
 
@@ -414,15 +415,15 @@ llvm-dwarfdump --debug-loclists "$KERNEL_O" | less
 
 如果变量DIE存在但没有`DW_AT_location`，msDebug知道变量名称，却无法恢复它当前存放的位置，此时按变量名打印失败是预期结果。
 
-官方内存命令和各选项说明可参考 [内存与变量打印功能介绍](https://www.hiascend.com/document/detail/zh/mindstudio/latest/msOT/Operatordevelopmenttools/docs/zh/user_guide/msdebug_user_guide.md#%E5%86%85%E5%AD%98%E4%B8%8E%E5%8F%98%E9%87%8F%E6%89%93%E5%8D%B0%E5%8A%9F%E8%83%BD%E4%BB%8B%E7%BB%8D)。
+官方内存命令和各选项说明可参考[内存与变量打印功能介绍](https://www.hiascend.com/document/detail/zh/mindstudio/latest/msOT/Operatordevelopmenttools/docs/zh/user_guide/msdebug_user_guide.md#%E5%86%85%E5%AD%98%E4%B8%8E%E5%8F%98%E9%87%8F%E6%89%93%E5%8D%B0%E5%8A%9F%E8%83%BD%E4%BB%8B%E7%BB%8D)。
 
 ## 单步调试功能介绍
 
-### 功能说明
+### 单步调试功能说明
 
 命中源码断点后，可以使用`n`、`s`和`finish`控制当前焦点核继续执行。
 
-### 注意事项
+### 单步调试注意事项
 
 - Triton Python函数经过内联和多级Lowering，`s`不一定能进入Python层函数；
 - 一条Python语句可能对应多条设备指令，同一源码行可能停止多次；
@@ -432,7 +433,7 @@ llvm-dwarfdump --debug-loclists "$KERNEL_O" | less
 - 单步针对当前带`*`的焦点核，其他核可能仍停在原断点；
 - 如果Kernel使用同步指令，单独推进一个核可能表现为等待，应结合所有核的PC判断。
 
-### 使用示例
+### 单步调试使用示例
 
 #### Step Over
 
@@ -485,18 +486,18 @@ llvm-dwarfdump --debug-line "$KERNEL_O"
 
 ## 中断运行功能介绍
 
-### 功能说明
+### 中断运行功能说明
 
 当Triton Kernel长时间不返回时，可通过`Ctrl+C`中断在msDebug内启动的程序，查看当前停止位置。
 
-### 注意事项
+### 中断运行注意事项
 
 - 只能中断由当前msDebug会话启动的程序；
 - 卡住可能来自Kernel死循环、核间同步、等待事件或错误的控制流；
 - 根据官方当前约束，`Ctrl+C`中断后主要支持调试信息展示和核切换；单步、寄存器读取、变量/内存打印和`continue`可能不可用；
 - 因此，`Ctrl+C`主要用于确认各核卡在什么位置，而不是替代普通断点调试。
 
-### 使用示例
+### 中断运行使用示例
 
 ```text
 (msdebug) r
@@ -520,11 +521,11 @@ llvm-dwarfdump --debug-line "$KERNEL_O"
 
 ## 核切换功能介绍
 
-### 功能说明
+### 核切换功能说明
 
 将调试焦点切换到指定AIV或AIC。切换后，源码位置、寄存器以及UB等局部内存操作都针对新焦点核。
 
-### 使用示例
+### 核切换使用示例
 
 查看当前核：
 
@@ -561,7 +562,7 @@ Triton的`program_id`/Block会被调度到设备核执行。查询映射：
 (msdebug) ascend info blocks -d
 ```
 
-读取分核数据前，应先执行：
+先切换到目标AIV，打印变量`x`。如果`x`在该核的当前断点处能解析为有效的UB偏移，可以执行最后一条命令：
 
 ```text
 (msdebug) ascend aiv <core-id>
@@ -571,15 +572,15 @@ Triton的`program_id`/Block会被调度到设备核执行。查询映射：
 
 切换到另一个AIV后再次读取，即可比较不同Block/核的数据。两个核即使都显示`UB 0x600`，也代表各自核的局部UB数据，不是同一物理上下文。
 
-官方核切换说明可参考 [核切换功能介绍](https://www.hiascend.com/document/detail/zh/mindstudio/latest/msOT/Operatordevelopmenttools/docs/zh/user_guide/msdebug_user_guide.md#%E6%A0%B8%E5%88%87%E6%8D%A2%E5%8A%9F%E8%83%BD%E4%BB%8B%E7%BB%8D)。
+官方核切换说明可参考[核切换功能介绍](https://www.hiascend.com/document/detail/zh/mindstudio/latest/msOT/Operatordevelopmenttools/docs/zh/user_guide/msdebug_user_guide.md#%E6%A0%B8%E5%88%87%E6%8D%A2%E5%8A%9F%E8%83%BD%E4%BB%8B%E7%BB%8D)。
 
 ## 检查程序状态功能介绍
 
-### 功能说明
+### 检查程序状态功能说明
 
 在普通断点或单步停点，可以读取当前焦点核的寄存器，确认PC、通用寄存器及状态寄存器。
 
-### 使用示例
+### 检查程序状态使用示例
 
 读取全部可用寄存器：
 
@@ -610,11 +611,11 @@ Triton的`program_id`/Block会被调度到设备核执行。查询映射：
 
 ## 调试信息展示功能介绍
 
-### 功能说明
+### 调试信息展示功能说明
 
 查询当前Kernel所在的Device、Stream、Task、Block、核和停止原因。
 
-### 使用示例
+### 调试信息展示使用示例
 
 #### Device信息
 
@@ -671,11 +672,11 @@ Triton的`program_id`/Block会被调度到设备核执行。查询映射：
 
 ## SIMT线程切换功能介绍
 
-### 功能说明
+### SIMT线程切换功能说明
 
 如果目标Triton Kernel在当前芯片和后端上以受msDebug支持的SIMT方式执行，可以查询并切换SIMT线程。SIMD Kernel或不支持SIMT调试的版本不适用本节。
 
-### 使用示例
+### SIMT线程切换使用示例
 
 查询线程：
 
@@ -701,11 +702,11 @@ Triton的`program_id`/Block会被调度到设备核执行。查询映射：
 
 ## 解析异常算子Dump文件功能介绍
 
-### 功能说明
+### 解析异常算子Dump文件功能说明
 
 NPU发生硬件异常时，可以生成异常算子Core Dump，离线恢复异常核、PC、寄存器和部分内存现场。此功能适用于在线断点无法稳定复现或程序已经异常退出的场景。
 
-### 注意事项
+### 解析异常算子Dump文件注意事项
 
 - 开启异常算子Dump后，不应同时使用在线msDebug；
 - 必须尽量使用异常现场完全匹配的`kernel.o`；
@@ -714,7 +715,7 @@ NPU发生硬件异常时，可以生成异常算子Core Dump，离线恢复异�
 - 异常PC通常比普通数据更可靠，应先从PC、停止原因和反汇编开始；
 - 官方当前说明中，`bt`主要用于Core Dump，且只在部分硬件异常停止原因下保证准确性。
 
-### 使用示例
+### 解析异常算子Dump文件使用示例
 
 #### 生成异常算子Core文件
 
@@ -727,9 +728,9 @@ mkdir -p "$ASCEND_DUMP_PATH"
 python triton_msdebug_demo.py
 ```
 
-只有触发相应设备异常时才会生成`.core` 文件。
+只有触发相应设备异常时才会生成`.core`文件。
 
-#### 加载Core文件和`kernel.o`
+#### 加载Core文件和kernel.o
 
 ```bash
 msdebug --core /data/ascend_core_dump/<error>.core \
@@ -791,7 +792,7 @@ msdebug --core /data/ascend_core_dump/<error>.core
 
 ## 常见问题
 
-### msDebug初始化失败并提示`0x20102`
+### msDebug初始化失败并提示0x20102
 
 典型信息：
 
@@ -809,7 +810,7 @@ ls -l /dev/drv_debug
 
 容器中无法修改时应回到宿主机处理。
 
-### 断点命中，但`var`没有变量
+### 断点命中，但var没有变量
 
 断点使用`.debug_line`，变量使用`.debug_info`和`.debug_loc*`。按以下顺序检查：
 
@@ -823,7 +824,7 @@ llvm-dwarfdump --debug-loc "$KERNEL_O" | less
 
 如果变量存在但没有Location，或当前PC不在Location List范围内，msDebug无法打印该变量。
 
-### 可以用msDebug给`NormalizeDebugLineLocations.cpp`下断点吗
+### 可以用msDebug给NormalizeDebugLineLocations.cpp下断点吗
 
 不可以。它是主机侧MLIR Pass，应使用编译日志、Pass前后IR、GDB/LLDB调试`triton-opt`。msDebug调试的是已经装载到NPU的`kernel.o`。
 
@@ -840,11 +841,11 @@ llvm-dwarfdump --debug-loc "$KERNEL_O" | less
 7. 是否正在调试另一份Autotune Kernel；
 8. 地址是UB偏移还是GM绝对地址。
 
-### `LD_PRELOAD detected`是否需要处理
+### LD_PRELOAD detected是否需要处理
 
 该警告单独出现时通常不是失败原因。如果msDebug后续可以初始化、命中断点并读取设备信息，可以先保留当前环境。只有发生库冲突、符号加载失败或进程初始化失败时，再核对`LD_PRELOAD`指向的库。
 
-## 附录：`kernel.o`调试信息检查
+## 附录：kernel.o调试信息检查
 
 ### 检查Section
 

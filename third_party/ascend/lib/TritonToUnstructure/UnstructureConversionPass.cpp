@@ -56,6 +56,8 @@ using namespace triton;
 static triton::ascend::CompileMode unstructureCompileMode =
     triton::ascend::CompileMode::Simd;
 
+static bool keepPureDiscreteGatherOnSimtFlag = false;
+
 namespace {
 
 static bool isTensorOfPointers(Type type) {
@@ -886,6 +888,22 @@ LogicalResult UnstructuredMemAccessConverter<MemAccOpTy>::matchAndRewrite(
   if (checkUnstructureAnnotated(op, rewriter))
     llvm::fill(structuredAxes, false);
 
+  // An AxisDiscreteMask load on an unstructured (gather) pointer whose mask has
+  // no continuous leaf gains nothing from the SIMD rewrite: it degenerates into
+  // an unguarded full load + select inside the scalar-loop fallback. Keep it on
+  // the SIMT template path, as MixCompileDiscreteMask did. Only worthwhile when
+  // bishengir metaop optimization is off; otherwise the SIMD rewrite is faster.
+  if (keepPureDiscreteGatherOnSimtFlag && axisDiscreteMask && !isStructured()) {
+    if constexpr (std::is_same_v<MemAccOpTy, triton::LoadOp>) {
+      MaskDecomposition decomp =
+          decomposeAndMask(op, op.getMask(), loc, rewriter);
+      if (!decomp.contMask) {
+        axisDiscreteMask = false;
+        mixCompileDiscreteMask = true;
+      }
+    }
+  }
+
   bool maskRewritten = false;
   if constexpr (std::is_same_v<MemAccOpTy, triton::LoadOp>) {
     if (simdDiscreteMask || (axisDiscreteMask && isStructured())) {
@@ -1406,6 +1424,7 @@ TritonToUnstructurePass::TritonToUnstructurePass(
 
 void TritonToUnstructurePass::runOnOperation() {
   compileOn91095Flag = this->compileOn91095;
+  keepPureDiscreteGatherOnSimtFlag = this->keepPureDiscreteGatherOnSimt;
   auto compileMode = triton::ascend::parseCompileMode(this->compileMode);
   if (!compileMode) {
     getOperation().emitError()
@@ -1421,6 +1440,8 @@ void TritonToUnstructurePass::runOnOperation() {
     os << "TritonToUnstructurePass started with options:\n";
     os << "  compileOn91095: " << compileOn91095Flag << "\n";
     os << "  compileMode: " << this->compileMode << "\n";
+    os << "  keepPureDiscreteGatherOnSimt: " << keepPureDiscreteGatherOnSimtFlag
+       << "\n";
   });
 
   ModuleOp moduleOp = getOperation();

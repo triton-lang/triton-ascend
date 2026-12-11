@@ -1,5 +1,7 @@
 # Contributing Guidelines
 
+Follow these steps to prepare a change in a fork, run the relevant checks, and submit an issue or pull request for review.
+
 ## Getting Started
 
 - Fork the Triton Ascend repository on [GitHub](https://github.com/triton-lang/triton-ascend).
@@ -27,7 +29,7 @@ Please follow the coding guidelines below to keep Triton Ascend easy to develop,
 
 - Unit Testing Guidelines
 
-  Please use the unified unit testing style of the Triton Ascend community. The recommended Python unit testing style is [pytest](http://www.pytest.org/en/latest/), and the recommended C++ unit testing style is the [Googletest Primer](https://github.com/google/googletest/blob/main/docs/primer.md). The design intent of a test case should be reflected by its comment name. For test case design, refer to the [gather test case](https://github.com/triton-lang/triton-ascend/blob/main/third_party/ascend/unittest/pytest_ut/test_gather.py) and the [layer_norm test case](https://github.com/triton-lang/triton-ascend/blob/main/third_party/ascend/tutorials/05-layer-norm.py).
+  Please use the unified unit testing style of the Triton Ascend community. The recommended Python unit testing style is [pytest](https://www.pytest.org/en/latest/), and the recommended C++ unit testing style is the [Googletest Primer](https://github.com/google/googletest/blob/main/docs/primer.md). The design intent of a test case should be reflected by its comment name. For test case design, refer to the [gather test case](https://github.com/triton-lang/triton-ascend/blob/main/third_party/ascend/unittest/pytest_ut/test_gather.py) and the [layer_norm test case](https://github.com/triton-lang/triton-ascend/blob/main/third_party/ascend/tutorials/05-layer-norm.py). For compiler/MLIR conversion (C++ backend) test cases, refer to the examples under the [lit MLIR test directory](https://github.com/triton-lang/triton-ascend/tree/main/third_party/ascend/unittest/Conversion).
 
 - Refactoring Guidelines
 
@@ -43,7 +45,7 @@ Please follow the coding guidelines below to keep Triton Ascend easy to develop,
 
    Use git to clone your forked Triton Ascend project and add the upstream repository:
 
-   ```shell
+   ```bash
    git clone https://github.com/{your_forked_repo}/triton-ascend.git && cd triton-ascend && git submodule update --init --depth 1
    git remote add upstream https://github.com/triton-lang/triton-ascend.git
    ```
@@ -54,7 +56,7 @@ Please follow the coding guidelines below to keep Triton Ascend easy to develop,
 
    To avoid inconsistency between branches, create a new local development branch for new feature development:
 
-   ```shell
+   ```bash
    git checkout -b {new_branch_name} origin/main
    git fetch upstream       # Fetch the latest code from the upstream repository
    git rebase upstream/main # Rebase onto the latest upstream trunk
@@ -66,22 +68,24 @@ Please follow the coding guidelines below to keep Triton Ascend easy to develop,
 
    After completing your code changes, check whether your changes pass the tests:
 
-   Write test cases for your code under the ascend/examples/pytest_ut path of your local code branch, and verify your test scripts in the local environment to ensure your changes pass the tests.
+   Write test cases for your code under the third_party/ascend/unittest/pytest_ut path of your local code branch, and verify your test scripts in the local environment to ensure your changes pass the tests.
 
 5. Push code to the remote repository
 
    After the code is updated and tested, push your commit to your remote repository.
 
-   ```shell
-   git add .
-   git status #Check the updated files
+   ```bash
+   # pip install pre-commit
+   pre-commit run --files {file1} {file2}
+   git add xxx
+   git status  # Check the updated files
    git commit -s -m "your commit message"
    git push origin {your_new_branch_name}
    ```
 
 6. Create a Pull Request to the Triton Ascend main repository
 
-   After pushing the code to your remote repository, you need to create a Pull Request between your new branch and the Triton Ascend main branch. After the merge request is created, "Jenkins CI" will automatically set up a build pipeline test for you. Please merge your Pull Request into the upstream main branch as soon as possible to reduce merge risks.
+   After pushing the code to your remote repository, you need to create a Pull Request between your new branch and the Triton Ascend main branch. After the Pull Request is created, "GitHub Actions CI" will automatically run a build pipeline test for you. Please merge your Pull Request into the upstream main branch as soon as possible to reduce merge risks.
 
 ### CI Gate Exception Handling
 
@@ -125,7 +129,7 @@ Issue consultation:
 - Propose your idea as an issue on [GitHub](https://github.com/triton-lang/triton-ascend).
 - If the new feature to be developed requires extensive design details, you should also submit a design proposal.
 - After the issue discussion and design proposal review reach a consensus, proceed with fork development and submit a PR.
-- No PR is allowed until you receive 2+ LGTM (Looks Good To Me) from Approvers. Note that approvers are not allowed to add LGTM to their own PRs.
+- No PR is allowed until you receive 2+ LGTM (Looks Good To Me) from Approvers. Note that Approvers are not allowed to add LGTM to their own PRs.
 - After the PR is fully discussed, it will be merged, rejected, or abandoned based on the discussion result.
 
 ## Notes

@@ -23,9 +23,11 @@
 #include "ascend/include/TritonToLinalg/TLAToLinalgPass.h"
 
 #include "ascend/include/TritonMemoryAccess/OpFoldResultUtils.h"
+#include "ascend/include/TritonToLinalg/BlockPtrAnalysis.h"
 #include "ascend/include/TritonToLinalg/LoadStoreConverter.h"
 #include "ascend/include/TritonToLinalg/TritonOpConverter.h"
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
+#include "bishengir/Dialect/Scope/IR/Scope.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -296,6 +298,55 @@ public:
   }
 };
 
+class TLADistributedCallConversion final
+    : public OpConversionPattern<hivm::CustomOp> {
+public:
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(hivm::CustomOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    if (!op->hasAttr("hivm.is_distributed"))
+      return failure();
+    triton::BlockDataParser::rewriteStructuredCustomOp(op, adaptor, rewriter);
+    return success();
+  }
+};
+
+static void outlineDistributedLoopScopes(ModuleOp module) {
+  MLIRContext *context = module.getContext();
+  auto cube = hivm::TCoreTypeAttr::get(context, hivm::TCoreType::CUBE);
+  auto vector = hivm::TCoreTypeAttr::get(context, hivm::TCoreType::VECTOR);
+  auto coreType = hivm::TCoreTypeAttr::name;
+  WalkResult hasCube = module.walk([&](scope::ScopeOp scope) {
+    return scope->getAttr(coreType) == cube ? WalkResult::interrupt()
+                                            : WalkResult::advance();
+  });
+  if (!hasCube.wasInterrupted())
+    return;
+
+  // V2SplitKernel can retain a loop skeleton with live AIV-only state on AIC.
+  // Keep loops that carry a device communication result in an AIV function.
+  module.walk([&](scf::ForOp loop) {
+    auto vectorScope = loop->getParentOfType<scope::ScopeOp>();
+    if (!vectorScope || vectorScope->getAttr(coreType) != vector ||
+        vectorScope->hasAttr("outline"))
+      return;
+    if (llvm::none_of(loop.getBody()->getTerminator()->getOperands(),
+                      [&](Value state) {
+                        auto call = state.getDefiningOp<hivm::CustomOp>();
+                        return call && call->getBlock() == loop.getBody() &&
+                               call->hasAttr("hivm.is_distributed");
+                      }))
+      return;
+
+    vectorScope->setAttr("outline", UnitAttr::get(context));
+    vectorScope->setAttr(
+        hivm::TFuncCoreTypeAttr::name,
+        hivm::TFuncCoreTypeAttr::get(context, hivm::TFuncCoreType::AIV));
+  });
+}
+
 class TLAToLinalgPass final
     : public PassWrapper<TLAToLinalgPass, OperationPass<ModuleOp>> {
 public:
@@ -332,6 +383,8 @@ public:
     TLATypeConverter typeConverter;
     RewritePatternSet patterns(&getContext());
     patterns.add<TLAKernelEntryConversion>(typeConverter, &getContext());
+    // Accept the remapped descriptors directly to preserve tt.addptr offsets.
+    patterns.add<TLADistributedCallConversion>(&getContext());
     patterns.add<TLABufferBridgeConversion, TLABitcastConversion,
                  TLAProgramIdConversion, TLANumProgramsConversion,
                  TLAReturnConversion, TLAOverflowAssertConversion>(
@@ -366,6 +419,7 @@ public:
       signalPassFailure();
       return;
     }
+    outlineDistributedLoopScopes(module);
   }
 };
 

@@ -76,13 +76,17 @@ def lower_ttir(module, context, output_dir=None):
 
     # Calls that survive inlining (e.g. explicitly noinline helpers) cannot
     # cross the ttadapter boundary, so refuse them before conversion.
-    calls = []
-    module.walk(lambda op: calls.append(op.get_name()) if op.get_name() == "tt.call" else None)
-    if calls:
+    op_names = set()
+    module.walk(lambda op: op_names.add(op.get_name()))
+    if "tt.call" in op_names:
         raise ValueError("unresolved tt.call after inlining; noinline JIT helpers cannot "
                          "cross the ttadapter boundary")
     pm = ir.pass_manager(context)
     pm.enable_debug()
+    if any(name.startswith("distributed.") for name in op_names):
+        from triton._C.libtriton import distributed
+
+        distributed.ascend_passes.ttgpuir.add_convert_triton_distributed_to_hivm(pm)
     ascend_binding.passes.ttir.add_tla_to_linalg(pm)
     passes.common.add_canonicalizer(pm)
     pm.run(module, "module")
@@ -177,10 +181,11 @@ def check_ttadapter(module):
         "tt.func", "tt.call", "tt.return", "tt.addptr", "tt.ptr_to_int", "tt.get_program_id", "tt.get_num_programs",
         "tt.assert", "tt.load", "tt.store", "tt.clampf"
     }
-    forbidden = [op.get_name() for op in operations if op.get_name() in converted_ops]
+    op_names = [op.get_name() for op in operations]
+    forbidden = [name for name in op_names if name in converted_ops or name.startswith("distributed.")]
     if forbidden:
         raise ValueError(f"unconverted TLA adapter operations: {forbidden}")
-    if any(op.get_name() == "hivm.hir.sync_block" for op in operations):
+    if "hivm.hir.sync_block" in op_names:
         raise ValueError("TLA global barriers must be expanded before npuir")
     entries = _kernel_entries(module)
     if len(entries) != 1:

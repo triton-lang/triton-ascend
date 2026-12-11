@@ -194,8 +194,6 @@ def load_padded_tile_kernel(input_ptr):
 
 以`src`的起始地址和布局为准，按 {ref}`UB容量和行距规则 <tla-load-gm-to-ub>`预留空间。
 
-原子写回使用独立的`tla.set_atomic`接口，受控写回完成后用`NONE`显式复位。
-
 ### `tla.store_ub_to_gm`调用示例
 
 前提：`input_ptr`、`output_ptr`均指向连续的64个float32元素，使用`(2, 32)`布局。

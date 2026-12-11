@@ -238,8 +238,6 @@ def vexp_kernel(input_ub):
 
 返回：将`scalar`广播至满寄存器所得的`tla.vector`。
 
-规格中的`vdups`对应本次发布清单的`vdup`。
-
 编译表示：`ave.hir.broadcast`。
 
 | 参数名 | 参数含义 | 参数类型 | 合法参数范围 | 其他约束 | 默认值 |

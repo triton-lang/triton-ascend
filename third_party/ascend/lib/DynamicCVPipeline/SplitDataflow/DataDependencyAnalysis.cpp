@@ -1061,16 +1061,11 @@ void DataDependencyAnalysisPass::analyzeMemoryEffect(DataDependencyInfo &info) {
   auto &aliasAnalysis = getAnalysis<mlir::AliasAnalysis>();
   MemoryDependenceGraph memDepGraph(module, aliasAnalysis);
 
-  auto isIgnoredOp = [](mlir::Operation *op) {
-    return isa<annotation::MarkOp, gpu::BarrierOp, LLVM::AssumeOp,
-               func::CallOp>(op);
-  };
-
   auto walkResult = module.walk([&](mlir::Operation *op) -> WalkResult {
     if (op->getNumRegions() > 0) {
       return WalkResult::advance();
     }
-    if (isIgnoredOp(op)) {
+    if (isa<annotation::MarkOp, gpu::BarrierOp, LLVM::AssumeOp>(op)) {
       return WalkResult::advance();
     }
     auto currBlockIdOpt = CVPipeline::getOpBlockId(op);
@@ -1081,7 +1076,7 @@ void DataDependencyAnalysisPass::analyzeMemoryEffect(DataDependencyInfo &info) {
     int currBlockId = *currBlockIdOpt;
 
     for (mlir::Operation *predOp : memDepGraph.getExecBefore(op)) {
-      if (isIgnoredOp(predOp)) {
+      if (isa<annotation::MarkOp, gpu::BarrierOp, LLVM::AssumeOp>(predOp)) {
         continue;
       }
       if (predOp->getNumRegions() > 0) {
@@ -1090,7 +1085,8 @@ void DataDependencyAnalysisPass::analyzeMemoryEffect(DataDependencyInfo &info) {
           return WalkResult::advance();
         }
         for (mlir::Operation *realPredOp : realdeps) {
-          if (isIgnoredOp(realPredOp)) {
+          if (isa<annotation::MarkOp, gpu::BarrierOp, LLVM::AssumeOp>(
+                  realPredOp)) {
             continue;
           }
           auto realPredBlockIdOpt = CVPipeline::getOpBlockId(realPredOp);

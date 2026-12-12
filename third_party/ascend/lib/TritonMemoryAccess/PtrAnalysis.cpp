@@ -308,6 +308,8 @@ FailureOr<PtrInfo> PtrAnalysis::parseOperation(Value value) {
     return parseExpandDims(op);
   if (auto op = value.getDefiningOp<triton::ReshapeOp>())
     return parseReshape(op);
+  if (auto op = value.getDefiningOp<triton::TransOp>())
+    return parseTranspose(op);
   if (auto op = value.getDefiningOp<tensor::ExtractSliceOp>())
     return parseExtractSlice(op);
   if (auto op = value.getDefiningOp<tensor::InsertOp>())
@@ -519,6 +521,39 @@ FailureOr<PtrInfo> PtrAnalysis::parseReshape(triton::ReshapeOp op) {
   info.offsets = reshapeOffsetInfo(full, targetType, info.offsets, builder);
   setUniformOrigin(info.offsets, full, builder);
   return PtrInfo(std::move(info));
+}
+
+FailureOr<PtrInfo> PtrAnalysis::parseTranspose(triton::TransOp op) {
+  auto source = analyze(op.getSrc());
+  if (failed(source))
+    return failure();
+  PtrInfo info = *source;
+  if (info.offsets.axes.size() != op.getOrder().size())
+    return failure();
+  builder.setInsertionPoint(op);
+  auto full = materializeFullOffset(
+      info.offsets, addressStorageType(info.offsets.valueType, builder),
+      builder, op.getLoc());
+  if (failed(full))
+    return failure();
+  Value transposed =
+      builder.create<triton::TransOp>(op.getLoc(), *full, op.getOrder());
+  if (info.base && !info.hasScalarBase()) {
+    if (info.base == op.getSrc())
+      info.base = op.getResult();
+    else
+      info.base = builder.create<triton::TransOp>(op.getLoc(), info.base,
+                                                  op.getOrder());
+  }
+  SmallVector<AxisInfo> axes;
+  for (int32_t axis : op.getOrder())
+    axes.push_back(info.offsets.axes[axis]);
+  info.offsets.axes = std::move(axes);
+  info.offsets.fullOffsets = transposed;
+  info.offsets.valueType =
+      info.base ? addressValueType(op.getType(), builder) : Type(op.getType());
+  setUniformOrigin(info.offsets, transposed, builder);
+  return info;
 }
 
 FailureOr<PtrInfo> PtrAnalysis::parseExtractSlice(tensor::ExtractSliceOp op) {
@@ -987,6 +1022,13 @@ FailureOr<PtrInfo> PtrAnalysis::parseBitcast(triton::BitcastOp op) {
     sourcePtrType = sourceTensor.getElementType();
     targetPtrType = targetTensor.getElementType();
   }
+
+  // Packed casts separate physical byte offsets from subsequent bit offsets.
+  // Keep their complete address as the base; ordinary casts retain rescaling.
+  if (!targetTensor &&
+      cast<triton::PointerType>(targetPtrType).getPointeeType().isInteger(1) &&
+      hasPackedBoolUser(op.getResult()))
+    return buildPointerInfo(op.getResult(), builder);
 
   // Restrict element-unit conversion to the supported storage widths.
   auto storageWidth = [](Type ptrType) -> unsigned {

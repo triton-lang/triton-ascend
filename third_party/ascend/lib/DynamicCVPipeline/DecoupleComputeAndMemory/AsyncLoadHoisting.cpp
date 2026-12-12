@@ -30,6 +30,7 @@
 #include "mlir/IR/Operation.h"
 #include "mlir/IR/Value.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
+#include "mlir/Interfaces/ViewLikeInterface.h"
 #include "mlir/Pass/Pass.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 
@@ -207,12 +208,13 @@ static void collectAddressGenerationOps(Operation *op, int64_t expectedBlockId,
           collectAddressGenerationOps(copyOp, expectedBlockId, visited, chain);
           continue;
         }
-        if (mlir::isa<memref::SubViewOp>(user) && visited.insert(user).second) {
+        if (mlir::isa<ViewLikeOpInterface>(user) &&
+            visited.insert(user).second) {
           chain.push_back(user);
           for (auto result : user->getResults()) {
             for (auto *subviewUser : result.getUsers()) {
               if (auto copyOp = llvm::dyn_cast<memref::CopyOp>(subviewUser);
-                  visited.insert(copyOp).second) {
+                  copyOp && visited.insert(copyOp).second) {
                 chain.push_back(copyOp);
                 collectAddressGenerationOps(copyOp, expectedBlockId, visited,
                                             chain);

@@ -83,4 +83,5 @@ add_triton_library(DynamicCVPipeline
   MLIRTransformDialect
   MLIRTransformDialectTransforms
   MLIRTransforms
+  MLIRTritonNPUUtils
 )

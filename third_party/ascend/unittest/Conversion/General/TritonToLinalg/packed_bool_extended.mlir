@@ -1,0 +1,434 @@
+// RUN: triton-opt %s -triton-to-linalg="compile-on-910-95=true" -verify-each -split-input-file | FileCheck %s
+// RUN: triton-opt %s -triton-to-unstructure="compile-on-910-95=true compile-mode=simd" -triton-to-linalg="compile-on-910-95=true" -verify-each -split-input-file | FileCheck %s
+// RUN: triton-opt %s -triton-control-flow-opt -triton-to-unstructure="compile-on-910-95=true compile-mode=simd" -triton-to-linalg="compile-on-910-95=true" -verify-each -split-input-file | FileCheck %s
+
+// CHECK-LABEL: func.func @packed_load_omitted
+// CHECK: memref.alloc
+// CHECK: memref.copy
+// CHECK: bufferization.to_tensor
+module attributes {hacc.target = #hacc.target<"Ascend950PR_9589">} {
+  tt.func public @packed_load_omitted(%src: !tt.ptr<i8>, %k: i32) -> tensor<64xi1> {
+    %bits = tt.bitcast %src : !tt.ptr<i8> -> !tt.ptr<i1>
+    annotation.mark %bits {packed_bool} : !tt.ptr<i1>
+    %range = tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32>
+    %base = tt.splat %bits : !tt.ptr<i1> -> tensor<64x!tt.ptr<i1>>
+    %ptr = tt.addptr %base, %range : tensor<64x!tt.ptr<i1>>, tensor<64xi32>
+    %limit = tt.splat %k : i32 -> tensor<64xi32>
+    %valid = arith.cmpi slt, %range, %limit : tensor<64xi32>
+    %keep = tt.load %ptr, %valid {packed_bool} : tensor<64x!tt.ptr<i1>>
+    tt.return %keep : tensor<64xi1>
+  }
+}
+
+// -----
+
+// CHECK-LABEL: func.func @packed_load_true
+// CHECK: %[[TRUE_BYTE:.*]] = arith.constant -1 : i8
+// CHECK-NOT: linalg.fill
+// CHECK: memref.copy
+// CHECK: linalg.fill ins(%[[TRUE_BYTE]] : i8)
+// CHECK: hfusion.elemwise_binary
+module attributes {hacc.target = #hacc.target<"Ascend950PR_9589">} {
+  tt.func public @packed_load_true(%src: !tt.ptr<i8>, %k: i32) -> tensor<64xi1> {
+    %bits = tt.bitcast %src : !tt.ptr<i8> -> !tt.ptr<i1>
+    annotation.mark %bits {packed_bool} : !tt.ptr<i1>
+    %range = tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32>
+    %base = tt.splat %bits : !tt.ptr<i1> -> tensor<64x!tt.ptr<i1>>
+    %ptr = tt.addptr %base, %range : tensor<64x!tt.ptr<i1>>, tensor<64xi32>
+    %limit = tt.splat %k : i32 -> tensor<64xi32>
+    %valid = arith.cmpi slt, %range, %limit : tensor<64xi32>
+    %other = arith.constant dense<true> : tensor<64xi1>
+    %keep = tt.load %ptr, %valid, %other {packed_bool} : tensor<64x!tt.ptr<i1>>
+    tt.return %keep : tensor<64xi1>
+  }
+}
+
+// -----
+
+// CHECK-LABEL: func.func @packed_load_tensor
+// CHECK: scf.if
+// CHECK: memref.load {{.*}} {disableDCache = 0 : i32}
+// CHECK: arith.shrui
+// CHECK: memref.store
+// CHECK: bufferization.to_tensor
+// CHECK: arith.cmpi ne
+// CHECK: return
+module attributes {hacc.target = #hacc.target<"Ascend950PR_9589">} {
+  tt.func public @packed_load_tensor(%src: !tt.ptr<i8>, %k: i32, %other_input: tensor<64xi32>) -> tensor<64xi1> {
+    %bits = tt.bitcast %src : !tt.ptr<i8> -> !tt.ptr<i1>
+    annotation.mark %bits {packed_bool} : !tt.ptr<i1>
+    %range = tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32>
+    %base = tt.splat %bits : !tt.ptr<i1> -> tensor<64x!tt.ptr<i1>>
+    %ptr = tt.addptr %base, %range : tensor<64x!tt.ptr<i1>>, tensor<64xi32>
+    %limit = tt.splat %k : i32 -> tensor<64xi32>
+    %valid = arith.cmpi slt, %range, %limit : tensor<64xi32>
+    %other_zero = arith.constant dense<0> : tensor<64xi32>
+    %other = arith.cmpi ne, %other_input, %other_zero : tensor<64xi32>
+    %keep = tt.load %ptr, %valid, %other {packed_bool} : tensor<64x!tt.ptr<i1>>
+    tt.return %keep : tensor<64xi1>
+  }
+}
+
+// -----
+
+// CHECK-LABEL: func.func @packed_load_holes
+// CHECK: scf.if
+// CHECK: memref.load {{.*}} {disableDCache = 0 : i32}
+// CHECK: arith.shrui
+// CHECK: memref.store
+// CHECK: bufferization.to_tensor
+// CHECK: arith.cmpi ne
+// CHECK: return
+module attributes {hacc.target = #hacc.target<"Ascend950PR_9589">} {
+  tt.func public @packed_load_holes(%src: !tt.ptr<i8>, %k: i32) -> tensor<64xi1> {
+    %bits = tt.bitcast %src : !tt.ptr<i8> -> !tt.ptr<i1>
+    annotation.mark %bits {packed_bool} : !tt.ptr<i1>
+    %range = tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32>
+    %base = tt.splat %bits : !tt.ptr<i1> -> tensor<64x!tt.ptr<i1>>
+    %ptr = tt.addptr %base, %range : tensor<64x!tt.ptr<i1>>, tensor<64xi32>
+    %limit = tt.splat %k : i32 -> tensor<64xi32>
+    %valid = arith.cmpi slt, %range, %limit : tensor<64xi32>
+    %one = arith.constant dense<1> : tensor<64xi32>
+    %zero = arith.constant dense<0> : tensor<64xi32>
+    %parity = arith.andi %range, %one : tensor<64xi32>
+    %even = arith.cmpi eq, %parity, %zero : tensor<64xi32>
+    %holes = arith.andi %valid, %even : tensor<64xi1>
+    %keep = tt.load %ptr, %holes {packed_bool} : tensor<64x!tt.ptr<i1>>
+    tt.return %keep : tensor<64xi1>
+  }
+}
+
+// -----
+
+// CHECK-LABEL: func.func @packed_load_interval
+// CHECK: memref.alloc
+// CHECK: memref.copy
+// CHECK: hfusion.elemwise_binary
+// CHECK: bufferization.to_tensor
+module attributes {hacc.target = #hacc.target<"Ascend950PR_9589">} {
+  tt.func public @packed_load_interval(%src: !tt.ptr<i8>, %k: i32, %l: i32) -> tensor<64xi1> {
+    %bits = tt.bitcast %src : !tt.ptr<i8> -> !tt.ptr<i1>
+    annotation.mark %bits {packed_bool} : !tt.ptr<i1>
+    %range = tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32>
+    %base = tt.splat %bits : !tt.ptr<i1> -> tensor<64x!tt.ptr<i1>>
+    %ptr = tt.addptr %base, %range : tensor<64x!tt.ptr<i1>>, tensor<64xi32>
+    %limit = tt.splat %k : i32 -> tensor<64xi32>
+    %valid = arith.cmpi slt, %range, %limit : tensor<64xi32>
+    %lower = tt.splat %l : i32 -> tensor<64xi32>
+    %after = arith.cmpi sge, %range, %lower : tensor<64xi32>
+    %interval = arith.andi %valid, %after : tensor<64xi1>
+    %keep = tt.load %ptr, %interval {packed_bool} : tensor<64x!tt.ptr<i1>>
+    tt.return %keep : tensor<64xi1>
+  }
+}
+
+// -----
+
+// CHECK-LABEL: func.func @packed_load_volatile
+// CHECK: scf.if
+// CHECK: memref.load {{.*}} {disableDCache = 0 : i32}
+// CHECK: arith.shrui
+// CHECK: memref.store
+// CHECK: bufferization.to_tensor
+// CHECK: arith.cmpi ne
+// CHECK: return
+module attributes {hacc.target = #hacc.target<"Ascend950PR_9589">} {
+  tt.func public @packed_load_volatile(%src: !tt.ptr<i8>, %k: i32) -> tensor<64xi1> {
+    %bits = tt.bitcast %src : !tt.ptr<i8> -> !tt.ptr<i1>
+    annotation.mark %bits {packed_bool} : !tt.ptr<i1>
+    %range = tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32>
+    %base = tt.splat %bits : !tt.ptr<i1> -> tensor<64x!tt.ptr<i1>>
+    %ptr = tt.addptr %base, %range : tensor<64x!tt.ptr<i1>>, tensor<64xi32>
+    %limit = tt.splat %k : i32 -> tensor<64xi32>
+    %valid = arith.cmpi slt, %range, %limit : tensor<64xi32>
+    %keep = tt.load %ptr, %valid {isVolatile = true, packed_bool} : tensor<64x!tt.ptr<i1>>
+    tt.return %keep : tensor<64xi1>
+  }
+}
+
+// -----
+
+// The canonical form may replace the source if by two selects. They must
+// use the same condition and keep byte addresses separate from bit offsets.
+// CHECK-LABEL: func.func @packed_if_bit_offsets
+// CHECK-DAG: %[[IF_THREE:.*]] = arith.constant 3 : i64
+// CHECK-DAG: %[[IF_ELEVEN:.*]] = arith.constant 11 : i64
+// CHECK: %[[IF_RA:.*]] = memref.extract_aligned_pointer_as_index
+// CHECK: %[[IF_A:.*]] = arith.index_cast %[[IF_RA]] : index to i64
+// CHECK: %[[IF_RB:.*]] = memref.extract_aligned_pointer_as_index
+// CHECK: %[[IF_B:.*]] = arith.index_cast %[[IF_RB]] : index to i64
+// CHECK: %[[IF_BASE:.*]] = arith.select %[[IF_COND:[^,]+]], %[[IF_A]], %[[IF_B]] : i64
+// CHECK: %[[IF_BITS:.*]] = arith.select %[[IF_COND]], %[[IF_THREE]], %[[IF_ELEVEN]] : i64
+// CHECK: %[[IF_ORIGIN:.*]] = arith.index_cast %[[IF_BITS]] : i64 to index
+// CHECK: scf.for %[[IF_COL:[^ ]+]] =
+// CHECK: %[[IF_BIT:.*]] = arith.addi %[[IF_ORIGIN]], %[[IF_COL]] : index
+// CHECK: %[[IF_BYTE:.*]] = arith.floordivsi %[[IF_BIT]], {{.*}} : index
+// CHECK: %[[IF_BYTE64:.*]] = arith.index_cast %[[IF_BYTE]] : index to i64
+// CHECK: %[[IF_DELTA:.*]] = arith.muli %[[IF_BYTE64]], {{.*}} : i64
+// CHECK: %[[IF_ADDRESS:.*]] = arith.addi %[[IF_BASE]], %[[IF_DELTA]] : i64
+// CHECK: %[[IF_GM:.*]] = hivm.hir.pointer_cast(%[[IF_ADDRESS]])
+// CHECK: %[[IF_READ:.*]] = memref.reinterpret_cast %[[IF_GM]]
+// CHECK: memref.load %[[IF_READ]][
+// CHECK: arith.shrui
+module attributes {hacc.target = #hacc.target<"Ascend950PR_9589">} {
+  tt.func public @packed_if_bit_offsets(%src: !tt.ptr<i8>, %second: !tt.ptr<i8>, %choose: i1) -> tensor<64xi1> {
+    %a = tt.bitcast %src : !tt.ptr<i8> -> !tt.ptr<i1>
+    %b = tt.bitcast %second : !tt.ptr<i8> -> !tt.ptr<i1>
+    annotation.mark %a {packed_bool} : !tt.ptr<i1>
+    annotation.mark %b {packed_bool} : !tt.ptr<i1>
+    %three = arith.constant 3 : i32
+    %eleven = arith.constant 11 : i32
+    %selected = scf.if %choose -> !tt.ptr<i1> {
+      %left = tt.addptr %a, %three : !tt.ptr<i1>, i32
+      scf.yield %left : !tt.ptr<i1>
+    } else {
+      %right = tt.addptr %b, %eleven : !tt.ptr<i1>, i32
+      scf.yield %right : !tt.ptr<i1>
+    }
+    %range = tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32>
+    %base = tt.splat %selected : !tt.ptr<i1> -> tensor<64x!tt.ptr<i1>>
+    %ptr = tt.addptr %base, %range : tensor<64x!tt.ptr<i1>>, tensor<64xi32>
+    %keep = tt.load %ptr {packed_bool} : tensor<64x!tt.ptr<i1>>
+    tt.return %keep : tensor<64xi1>
+  }
+}
+
+// -----
+
+// The canonical form may replace the source if by two selects. They must
+// use the same condition and keep byte addresses separate from bit offsets.
+// CHECK-LABEL: func.func @packed_select_bit_offsets
+// CHECK-DAG: %[[SEL_THREE:.*]] = arith.constant 3 : i64
+// CHECK-DAG: %[[SEL_ELEVEN:.*]] = arith.constant 11 : i64
+// CHECK: %[[SEL_RA:.*]] = memref.extract_aligned_pointer_as_index
+// CHECK: %[[SEL_A:.*]] = arith.index_cast %[[SEL_RA]] : index to i64
+// CHECK: %[[SEL_RB:.*]] = memref.extract_aligned_pointer_as_index
+// CHECK: %[[SEL_B:.*]] = arith.index_cast %[[SEL_RB]] : index to i64
+// CHECK: %[[SEL_BASE:.*]] = arith.select %[[SEL_COND:[^,]+]], %[[SEL_A]], %[[SEL_B]] : i64
+// CHECK: %[[SEL_BITS:.*]] = arith.select %[[SEL_COND]], %[[SEL_THREE]], %[[SEL_ELEVEN]] : i64
+// CHECK: %[[SEL_ORIGIN:.*]] = arith.index_cast %[[SEL_BITS]] : i64 to index
+// CHECK: scf.for %[[SEL_COL:[^ ]+]] =
+// CHECK: %[[SEL_BIT:.*]] = arith.addi %[[SEL_ORIGIN]], %[[SEL_COL]] : index
+// CHECK: %[[SEL_BYTE:.*]] = arith.floordivsi %[[SEL_BIT]], {{.*}} : index
+// CHECK: %[[SEL_BYTE64:.*]] = arith.index_cast %[[SEL_BYTE]] : index to i64
+// CHECK: %[[SEL_DELTA:.*]] = arith.muli %[[SEL_BYTE64]], {{.*}} : i64
+// CHECK: %[[SEL_ADDRESS:.*]] = arith.addi %[[SEL_BASE]], %[[SEL_DELTA]] : i64
+// CHECK: %[[SEL_GM:.*]] = hivm.hir.pointer_cast(%[[SEL_ADDRESS]])
+// CHECK: %[[SEL_READ:.*]] = memref.reinterpret_cast %[[SEL_GM]]
+// CHECK: memref.load %[[SEL_READ]][
+// CHECK: arith.shrui
+module attributes {hacc.target = #hacc.target<"Ascend950PR_9589">} {
+  tt.func public @packed_select_bit_offsets(%src: !tt.ptr<i8>, %second: !tt.ptr<i8>, %choose: i1) -> tensor<64xi1> {
+    %a = tt.bitcast %src : !tt.ptr<i8> -> !tt.ptr<i1>
+    %b = tt.bitcast %second : !tt.ptr<i8> -> !tt.ptr<i1>
+    annotation.mark %a {packed_bool} : !tt.ptr<i1>
+    annotation.mark %b {packed_bool} : !tt.ptr<i1>
+    %three = arith.constant 3 : i32
+    %eleven = arith.constant 11 : i32
+    %left = tt.addptr %a, %three : !tt.ptr<i1>, i32
+    %right = tt.addptr %b, %eleven : !tt.ptr<i1>, i32
+    %selected = arith.select %choose, %left, %right : !tt.ptr<i1>
+    %range = tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32>
+    %base = tt.splat %selected : !tt.ptr<i1> -> tensor<64x!tt.ptr<i1>>
+    %ptr = tt.addptr %base, %range : tensor<64x!tt.ptr<i1>>, tensor<64xi32>
+    %keep = tt.load %ptr {packed_bool} : tensor<64x!tt.ptr<i1>>
+    tt.return %keep : tensor<64xi1>
+  }
+}
+
+// -----
+
+// CHECK-LABEL: func.func @packed_signed_block_load
+// CHECK: scf.if
+// CHECK: memref.load {{.*}} {disableDCache = 0 : i32}
+// CHECK: arith.shrui
+// CHECK: memref.store
+// CHECK: bufferization.to_tensor
+// CHECK: arith.cmpi ne
+// CHECK: return
+module attributes {hacc.target = #hacc.target<"Ascend950PR_9589">} {
+  tt.func public @packed_signed_block_load(%src: !tt.ptr<i8>, %row: i32, %col: i32) -> tensor<4x64xi1> {
+    %bits = tt.bitcast %src : !tt.ptr<i8> -> !tt.ptr<i1>
+    annotation.mark %bits {packed_bool} : !tt.ptr<i1>
+    %rows = arith.constant 4 : i64
+    %cols = arith.constant 75 : i64
+    %pitch = arith.constant 80 : i64
+    %one = arith.constant 1 : i64
+    %ptr = tt.make_tensor_ptr %bits, [%rows, %cols], [%pitch, %one], [%row, %col] {order = array<i32: 1, 0>} : <tensor<4x64xi1>>
+    %keep = tt.load %ptr {boundaryCheck = array<i32: 0, 1>, packed_bool} : !tt.ptr<tensor<4x64xi1>>
+    tt.return %keep : tensor<4x64xi1>
+  }
+}
+
+// -----
+
+// CHECK-LABEL: func.func @packed_signed_block_store
+// CHECK-SAME: parallel_mode = "simd"
+// CHECK: bufferization.materialize_in_destination
+// CHECK: hivm.hir.sync_block_lock
+// CHECK: arith.floordivsi
+// CHECK: %[[STOREBYTE:.*]] = memref.reinterpret_cast {{.*}} sizes: [1], strides: [1]
+// CHECK: memref.load %[[STOREBYTE]][%{{.*}}] {disableDCache = 0 : i32}
+// CHECK: memref.store {{.*}}, %[[STOREBYTE]][%{{.*}}] {disableDCache = 0 : i32}
+// CHECK: hivm.hir.sync_block_unlock
+module attributes {hacc.target = #hacc.target<"Ascend950PR_9589">} {
+  tt.func public @packed_signed_block_store(%src: !tt.ptr<i8>, %row: i32, %col: i32, %input: tensor<4x64xi32>) {
+    %bits = tt.bitcast %src : !tt.ptr<i8> -> !tt.ptr<i1>
+    annotation.mark %bits {packed_bool} : !tt.ptr<i1>
+    %rows = arith.constant 4 : i64
+    %cols = arith.constant 75 : i64
+    %pitch = arith.constant 80 : i64
+    %one = arith.constant 1 : i64
+    %ptr = tt.make_tensor_ptr %bits, [%rows, %cols], [%pitch, %one], [%row, %col] {order = array<i32: 1, 0>} : <tensor<4x64xi1>>
+    %zero = arith.constant dense<0> : tensor<4x64xi32>
+    %values = arith.cmpi ne, %input, %zero : tensor<4x64xi32>
+    tt.store %ptr, %values {boundaryCheck = array<i32: 0, 1>, packed_bool} : !tt.ptr<tensor<4x64xi1>>
+    tt.return
+  }
+}
+
+// -----
+
+// The annotation effects keep a genuine tensor-pointer scf.if until CFO.
+// Both branches retain packed provenance and an affine unit-stride lane map.
+// CHECK-LABEL: func.func @packed_tensor_if
+// CHECK: arith.select
+// CHECK: arith.select
+// CHECK: scf.for
+// CHECK: arith.floordivsi
+// CHECK: hivm.hir.pointer_cast
+// CHECK: memref.load {{.*}} {disableDCache = 0 : i32}
+// CHECK: arith.shrui
+module attributes {hacc.target = #hacc.target<"Ascend950PR_9589">} {
+  tt.func public @packed_tensor_if(%src: !tt.ptr<i8>, %second: !tt.ptr<i8>, %choose: i1) -> tensor<64xi1> {
+    %a = tt.bitcast %src : !tt.ptr<i8> -> !tt.ptr<i1>
+    %b = tt.bitcast %second : !tt.ptr<i8> -> !tt.ptr<i1>
+    annotation.mark %a {packed_bool} : !tt.ptr<i1>
+    annotation.mark %b {packed_bool} : !tt.ptr<i1>
+    %range = tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32>
+    %three = arith.constant dense<3> : tensor<64xi32>
+    %eleven = arith.constant dense<11> : tensor<64xi32>
+    %left_offsets = arith.addi %range, %three : tensor<64xi32>
+    %right_offsets = arith.addi %range, %eleven : tensor<64xi32>
+    %a_tile = tt.splat %a : !tt.ptr<i1> -> tensor<64x!tt.ptr<i1>>
+    %b_tile = tt.splat %b : !tt.ptr<i1> -> tensor<64x!tt.ptr<i1>>
+    %selected = scf.if %choose -> tensor<64x!tt.ptr<i1>> {
+      annotation.mark %a {packed_bool} : !tt.ptr<i1>
+      %left = tt.addptr %a_tile, %left_offsets : tensor<64x!tt.ptr<i1>>, tensor<64xi32>
+      scf.yield %left : tensor<64x!tt.ptr<i1>>
+    } else {
+      annotation.mark %b {packed_bool} : !tt.ptr<i1>
+      %right = tt.addptr %b_tile, %right_offsets : tensor<64x!tt.ptr<i1>>, tensor<64xi32>
+      scf.yield %right : tensor<64x!tt.ptr<i1>>
+    }
+    %keep = tt.load %selected {packed_bool} : tensor<64x!tt.ptr<i1>>
+    tt.return %keep : tensor<64xi1>
+  }
+}
+
+// -----
+
+// Splitting a proven contiguous pointer axis retains exact row/bit strides.
+// CHECK-LABEL: func.func @packed_dense_pointer_reshape
+// CHECK: memref.alloc
+// CHECK: memref.copy
+// CHECK: bufferization.to_tensor
+module attributes {hacc.target = #hacc.target<"Ascend950PR_9589">} {
+  tt.func public @packed_dense_pointer_reshape(%src: !tt.ptr<i8>) -> tensor<8x64xi1> {
+    %bits = tt.bitcast %src : !tt.ptr<i8> -> !tt.ptr<i1>
+    annotation.mark %bits {packed_bool} : !tt.ptr<i1>
+    %range = tt.make_range {end = 512 : i32, start = 0 : i32} : tensor<512xi32>
+    %base = tt.splat %bits : !tt.ptr<i1> -> tensor<512x!tt.ptr<i1>>
+    %flat = tt.addptr %base, %range : tensor<512x!tt.ptr<i1>>, tensor<512xi32>
+    %ptr = tt.reshape %flat : tensor<512x!tt.ptr<i1>> -> tensor<8x64x!tt.ptr<i1>>
+    %keep = tt.load %ptr {packed_bool} : tensor<8x64x!tt.ptr<i1>>
+    tt.return %keep : tensor<8x64xi1>
+  }
+}
+
+// -----
+
+// Branch-local loads keep the bit origins inside the if. Divisibility must
+// inspect both yields rather than relying on if-to-select canonicalization.
+// CHECK-LABEL: func.func @packed_if_aligned_offsets
+// CHECK-NOT: hivm.packed_bool_disable_subblock
+// CHECK-NOT: disableDCache
+// CHECK-NOT: scf.for
+// CHECK: memref.copy
+// CHECK-NOT: scf.for
+// CHECK: bufferization.materialize_in_destination
+// CHECK-NOT: scf.for
+// CHECK: return
+module attributes {hacc.target = #hacc.target<"Ascend950PR_9589">} {
+  tt.func public @packed_if_aligned_offsets(%src: !tt.ptr<i8>, %second: !tt.ptr<i8>, %side: !tt.ptr<i32>, %choose: i1) {
+    %a = tt.bitcast %src : !tt.ptr<i8> -> !tt.ptr<i1>
+    %b = tt.bitcast %second : !tt.ptr<i8> -> !tt.ptr<i1>
+    annotation.mark %a {packed_bool} : !tt.ptr<i1>
+    annotation.mark %b {packed_bool} : !tt.ptr<i1>
+    %left_offset = arith.constant 64 : i32
+    %right_offset = arith.constant 128 : i32
+    %eight = arith.constant 8 : i32
+    %selected = scf.if %choose -> !tt.ptr<i1> {
+      %left_input = tt.load %side : !tt.ptr<i32>
+      %left_aligned = arith.muli %left_input, %eight : i32
+      %left_start = arith.addi %left_aligned, %left_offset : i32
+      tt.store %side, %left_offset : !tt.ptr<i32>
+      %left = tt.addptr %a, %left_start : !tt.ptr<i1>, i32
+      scf.yield %left : !tt.ptr<i1>
+    } else {
+      %right_input = tt.load %side : !tt.ptr<i32>
+      %right_aligned = arith.muli %right_input, %eight : i32
+      %right_start = arith.addi %right_aligned, %right_offset : i32
+      tt.store %side, %right_offset : !tt.ptr<i32>
+      %right = tt.addptr %b, %right_start : !tt.ptr<i1>, i32
+      scf.yield %right : !tt.ptr<i1>
+    }
+    %range = tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32>
+    %base = tt.splat %selected : !tt.ptr<i1> -> tensor<64x!tt.ptr<i1>>
+    %ptr = tt.addptr %base, %range : tensor<64x!tt.ptr<i1>>, tensor<64xi32>
+    %keep = tt.load %ptr {packed_bool} : tensor<64x!tt.ptr<i1>>
+    tt.store %ptr, %keep {packed_bool} : tensor<64x!tt.ptr<i1>>
+    tt.return
+  }
+}
+
+// -----
+
+// Branch-local loads keep the bit origins inside the if. Divisibility must
+// inspect both yields rather than relying on if-to-select canonicalization.
+// CHECK-LABEL: func.func @packed_if_mixed_alignment
+// CHECK-SAME: hivm.packed_bool_disable_subblock
+// CHECK: scf.for
+// CHECK: return
+module attributes {hacc.target = #hacc.target<"Ascend950PR_9589">} {
+  tt.func public @packed_if_mixed_alignment(%src: !tt.ptr<i8>, %second: !tt.ptr<i8>, %side: !tt.ptr<i32>, %choose: i1) {
+    %a = tt.bitcast %src : !tt.ptr<i8> -> !tt.ptr<i1>
+    %b = tt.bitcast %second : !tt.ptr<i8> -> !tt.ptr<i1>
+    annotation.mark %a {packed_bool} : !tt.ptr<i1>
+    annotation.mark %b {packed_bool} : !tt.ptr<i1>
+    %left_offset = arith.constant 64 : i32
+    %right_offset = arith.constant 129 : i32
+    %eight = arith.constant 8 : i32
+    %selected = scf.if %choose -> !tt.ptr<i1> {
+      %left_input = tt.load %side : !tt.ptr<i32>
+      %left_aligned = arith.muli %left_input, %eight : i32
+      %left_start = arith.addi %left_aligned, %left_offset : i32
+      tt.store %side, %left_offset : !tt.ptr<i32>
+      %left = tt.addptr %a, %left_start : !tt.ptr<i1>, i32
+      scf.yield %left : !tt.ptr<i1>
+    } else {
+      %right_input = tt.load %side : !tt.ptr<i32>
+      %right_aligned = arith.muli %right_input, %eight : i32
+      %right_start = arith.addi %right_aligned, %right_offset : i32
+      tt.store %side, %right_offset : !tt.ptr<i32>
+      %right = tt.addptr %b, %right_start : !tt.ptr<i1>, i32
+      scf.yield %right : !tt.ptr<i1>
+    }
+    %range = tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32>
+    %base = tt.splat %selected : !tt.ptr<i1> -> tensor<64x!tt.ptr<i1>>
+    %ptr = tt.addptr %base, %range : tensor<64x!tt.ptr<i1>>, tensor<64xi32>
+    %keep = tt.load %ptr {packed_bool} : tensor<64x!tt.ptr<i1>>
+    tt.store %ptr, %keep {packed_bool} : tensor<64x!tt.ptr<i1>>
+    tt.return
+  }
+}

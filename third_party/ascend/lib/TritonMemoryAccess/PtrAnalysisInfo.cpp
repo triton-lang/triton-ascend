@@ -542,6 +542,38 @@ OffsetInfo reshapeOffsetInfo(OpFoldResult complete, RankedTensorType targetType,
     return info;
   }
 
+  // A dense, unit-stride address sequence has the same linear lane order
+  // under any ordered static reshape. This does not cross a padded source
+  // axis: every non-unit source stride must equal its full suffix extent.
+  if (fromType.hasStaticShape() && targetType.hasStaticShape()) {
+    bool dense = true;
+    int64_t suffix = 1;
+    for (int64_t axis = fromType.getRank() - 1; axis >= 0; --axis) {
+      int64_t extent = fromType.getDimSize(axis);
+      if (extent <= 0 ||
+          (extent != 1 &&
+           (sourceInfo.axes[axis].kind != AxisKind::Structured ||
+            !isConstantIntValue(sourceInfo.axes[axis].stride, suffix))) ||
+          __builtin_mul_overflow(suffix, extent, &suffix)) {
+        dense = false;
+        break;
+      }
+    }
+    if (dense) {
+      info.axes.resize(targetType.getRank());
+      int64_t stride = 1;
+      for (int64_t axis = targetType.getRank() - 1; axis >= 0; --axis) {
+        int64_t extent = targetType.getDimSize(axis);
+        info.axes[axis] = extent == 1
+                              ? makeInvariantAxisInfo(builder)
+                              : buildAxisInfo(builder.getIndexAttr(stride));
+        // The verified reshape preserves the positive source element count.
+        stride *= extent;
+      }
+      return info;
+    }
+  }
+
   // Other reshapes retain invariance only on target unit dimensions.
   for (int64_t size : targetType.getShape()) {
     if (size == 1) {

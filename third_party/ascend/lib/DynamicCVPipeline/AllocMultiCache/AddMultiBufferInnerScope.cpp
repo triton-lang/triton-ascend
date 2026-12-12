@@ -26,6 +26,8 @@
 #include "ascend/include/DynamicCVPipeline/Common/LoopScheduleAttrs.h"
 #include "ascend/include/DynamicCVPipeline/Common/Utils.h"
 
+#include "ascend/include/Utils/Utils.h"
+
 #include "bishengir/Dialect/Annotation/IR/Annotation.h"
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
 #include "bishengir/Dialect/Scope/IR/Scope.h"
@@ -152,9 +154,9 @@ collectBufferValues(DenseMap<Value, SmallVector<Value>> &depValueMap,
   return valueList;
 }
 
-static BufferMap insertBuffersBeforeLoop(const MainLoop &loop,
-                                         SmallVector<Value> &valueList,
-                                         OpBuilder &builder, int groupId) {
+static FailureOr<BufferMap>
+insertBuffersBeforeLoop(const MainLoop &loop, SmallVector<Value> &valueList,
+                        OpBuilder &builder, int groupId) {
   BufferMap bufferMap;
   Block *parentBlock = loop.getBlock();
   OpBuilder insertedBuffers(builder.getContext());
@@ -168,21 +170,29 @@ static BufferMap insertBuffersBeforeLoop(const MainLoop &loop,
     ShapedType shapedType = cast<ShapedType>(depVal.getType());
     Type elemType = shapedType.getElementType();
     AddressSpace addrSpace = AddressSpace::UB;
-
+    auto tensor = depVal.getDefiningOp<bufferization::ToTensorOp>();
+    bool packed = tensor && tensor->hasAttr("packed_bool_storage");
     SmallVector<BufferPair> buffers;
     for (int i = 0; i < bufNum; ++i) {
-      MemRefType memrefType = MemRefType::get(
-          shapedType.getShape(), elemType, MemRefLayoutAttrInterface{},
-          AddressSpaceAttr::get(insertedBuffers.getContext(), addrSpace));
-
-      auto allocOp =
-          insertedBuffers.create<memref::AllocOp>(loop.getLoc(), memrefType);
-
+      Value allocation;
+      if (packed) {
+        auto buffer =
+            createPackedBoolBuffer(insertedBuffers, loop.getLoc(), shapedType);
+        if (failed(buffer))
+          return failure();
+        allocation = buffer->logical;
+      } else {
+        auto type = MemRefType::get(
+            shapedType.getShape(), elemType, AffineMap{},
+            AddressSpaceAttr::get(insertedBuffers.getContext(), addrSpace));
+        allocation =
+            insertedBuffers.create<memref::AllocOp>(loop.getLoc(), type);
+      }
+      auto allocationType = cast<MemRefType>(allocation.getType());
       auto genericType = MemRefType::get(shapedType.getShape(), elemType,
-                                         MemRefLayoutAttrInterface{}, 0u);
-
+                                         allocationType.getLayout(), 0u);
       auto casted = insertedBuffers.create<memref::MemorySpaceCastOp>(
-          loop.getLoc(), genericType, allocOp.getResult());
+          loop.getLoc(), genericType, allocation);
 
       buffers.push_back({casted.getResult(), casted.getResult()});
     }
@@ -395,21 +405,44 @@ static void addBlockAttrForOps(SmallVector<Operation *> &newOps, int blockId,
 static mlir::bufferization::ToTensorOp
 createToTensorOp(OpBuilder &builder, Location loc, mlir::Type tensorType,
                  Value buffer, const MainLoop &loop, int blockId) {
+  Value root = CVPipeline::traceMemDef(buffer);
+  bool packed = root.getDefiningOp() &&
+                root.getDefiningOp()->hasAttr("packed_bool_storage");
   if (loop->hasAttr(kOuterEventControlCount)) {
     auto memrefType = cast<MemRefType>(buffer.getType());
-    auto snapshot = builder.create<memref::AllocOp>(loc, memrefType);
-    auto copy = builder.create<hivm::CopyOp>(loc, TypeRange{}, buffer,
-                                             snapshot.getResult());
+    Value snapshot;
+    Operation *allocation;
+    if (packed) {
+      auto created = createPackedBoolBuffer(builder, loc, memrefType);
+      if (failed(created))
+        return {};
+      allocation = created->storage;
+      auto type = cast<MemRefType>(created->logical.getType());
+      auto genericType =
+          MemRefType::get(type.getShape(), type.getElementType(),
+                          type.getLayout(), memrefType.getMemorySpace());
+      snapshot = builder.create<memref::MemorySpaceCastOp>(loc, genericType,
+                                                           created->logical);
+    } else {
+      auto created = builder.create<memref::AllocOp>(loc, memrefType);
+      allocation = created;
+      snapshot = created;
+    }
+    auto copy =
+        builder.create<hivm::CopyOp>(loc, TypeRange{}, buffer, snapshot);
     if (blockId >= 0) {
       auto attr = builder.getI32IntegerAttr(blockId);
-      snapshot->setAttr(kBlockId, attr);
+      allocation->setAttr(kBlockId, attr);
       copy->setAttr(kBlockId, attr);
     }
-    buffer = snapshot.getResult();
+    buffer = snapshot;
   }
-  return builder.create<mlir::bufferization::ToTensorOp>(
+  auto tensor = builder.create<mlir::bufferization::ToTensorOp>(
       loc, tensorType, buffer, mlir::UnitAttr::get(builder.getContext()),
       mlir::UnitAttr::get(builder.getContext()));
+  if (packed)
+    tensor->setAttr("packed_bool_storage", builder.getUnitAttr());
+  return tensor;
 }
 
 static Value getIterCount(OpBuilder &builder, const MainLoop &loop,
@@ -808,6 +841,8 @@ static int insertConsumerLogic(OpBuilder &builder, Value depVal,
                                             memrefType.getElementType());
     Operation *consumerOp = createToTensorOp(builder, loc, tensorType,
                                              buffers[0].second, loop, blockId);
+    if (!consumerOp)
+      return -1;
     outIfOps.push_back(consumerOp);
     if (groupId >= 0) {
       consumerOp->setAttr(kIntraDeps, builder.getI32ArrayAttr({groupId, 0}));
@@ -1316,11 +1351,13 @@ static int addInnerMultiBuffer(MainLoop mainLoop, OpBuilder &builder,
 
   auto bufferMap =
       insertBuffersBeforeLoop(mainLoop, valueList, builder, groupId);
+  if (failed(bufferMap))
+    return -1;
 
   LLVM_DEBUG(llvm::dbgs()
              << "[addInnerMultiBuffer] before processTensorDependencies\n");
   if (processTensorDependencies(mainLoop, blocks, depValueMap, depUserMap,
-                                bufferMap, globalBuilder, groupId,
+                                *bufferMap, globalBuilder, groupId,
                                 phase1ClonedDepVals) != 0) {
     return -1;
   }

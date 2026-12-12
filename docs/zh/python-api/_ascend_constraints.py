@@ -245,15 +245,6 @@ CONSTRAINTS = {
         ],
         "example": "triton.language.clamp",
     },
-    "triton.language.compile_hint": {
-        "constraints": [
-            "DataType: Ascend does not support fp64, uint16, uint32, uint64, uint8 (hardware limitation).",
-            "hint_name 参数必须为字符串类型",
-            "list 类型 hint_val 仅支持整数数组，不支持浮点数或混合类型",
-        ],
-        "example":
-        "triton.language.compile_hint",
-    },
     "triton.language.core.__rshift__": {
         "constraints": [
             "DataType: Ascend does not support uint16, uint32, uint64, uint8 (hardware limitation).",
@@ -371,6 +362,15 @@ CONSTRAINTS = {
             "Provides UB, L1, L0A, L0B, L0C address space constants for use with bl.alloc.",
         ],
         "example": "triton.language.extra.cann.extension.ascend_address_space",
+    },
+    "triton.language.extra.cann.extension.compile_hint": {
+        "constraints": [
+            "DataType: Ascend does not support fp64, uint16, uint32, uint64, uint8 (hardware limitation).",
+            "hint_name 参数必须为字符串类型",
+            "list 类型 hint_val 仅支持整数数组，不支持浮点数或混合类型",
+        ],
+        "example":
+        "triton.language.extra.cann.extension.compile_hint",
     },
     "triton.language.extra.cann.extension.copy": {
         "constraints": [

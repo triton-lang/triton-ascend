@@ -57,6 +57,7 @@
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/LogicalResult.h"
+#include "llvm/Support/MathExtras.h"
 
 #include <cassert>
 #include <cstddef>
@@ -1002,6 +1003,49 @@ bool isTensorPtrType(Type type) {
   if (!ptrType)
     return false;
   return isa<RankedTensorType>(ptrType.getPointeeType());
+}
+
+FailureOr<PackedBoolBuffer>
+createPackedBoolBuffer(OpBuilder &builder, Location loc, ShapedType type) {
+  if (!type.hasStaticShape() || type.getRank() < 1 ||
+      !type.getElementType().isInteger(1) ||
+      llvm::any_of(type.getShape(), [](int64_t size) { return size <= 0; })) {
+    emitError(loc, "packed bool buffer requires a static positive i1 shape");
+    return failure();
+  }
+  SmallVector<int64_t> physicalShape(type.getShape());
+  int64_t columns = physicalShape.back();
+  if (columns > INT64_MAX - 255) {
+    emitError(loc, "packed bool buffer size overflows");
+    return failure();
+  }
+  physicalShape.back() = llvm::alignTo(columns, int64_t(256));
+  int64_t bytes = physicalShape.back() / 8;
+  for (int64_t size : type.getShape().drop_back()) {
+    if (llvm::MulOverflow(bytes, size, bytes)) {
+      emitError(loc, "packed bool buffer size overflows");
+      return failure();
+    }
+  }
+  auto space =
+      hivm::AddressSpaceAttr::get(builder.getContext(), hivm::AddressSpace::UB);
+  auto storage = builder.create<memref::AllocOp>(
+      loc, MemRefType::get({bytes}, builder.getI8Type(), AffineMap{}, space));
+  storage.setAlignmentAttr(builder.getI64IntegerAttr(32));
+  storage->setAttr("packed_bool_storage", builder.getUnitAttr());
+  Value zero = builder.create<arith::ConstantIndexOp>(loc, 0);
+  Value physical = builder.create<memref::ViewOp>(
+      loc,
+      MemRefType::get(physicalShape, builder.getI1Type(), AffineMap{}, space),
+      storage, zero, ValueRange{});
+  SmallVector<OpFoldResult> offsets(type.getRank(), builder.getIndexAttr(0));
+  SmallVector<OpFoldResult> strides(type.getRank(), builder.getIndexAttr(1));
+  SmallVector<OpFoldResult> sizes;
+  for (int64_t size : type.getShape())
+    sizes.push_back(builder.getIndexAttr(size));
+  Value logical =
+      builder.create<memref::SubViewOp>(loc, physical, offsets, sizes, strides);
+  return PackedBoolBuffer{storage, physical, logical};
 }
 
 } // namespace triton

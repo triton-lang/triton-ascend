@@ -787,13 +787,19 @@ def _parse_linalg_metadata(linalg: str, metadata: dict):
     metadata["has_full_row_copy"] = bool(module_attrs and re.search(r'\btt\.full_row_copy\b', module_attrs.group(1)))
     # Force disable auto tile and bind subblock if attribute is present in module
     metadata["auto_tile_and_bind_subblock"] = not re.search(DISABLE_AUTO_TILE_AND_BIND_SUBBLOCK_REGEX, linalg)
+    # Accept both the legacy unit marker and the native lock ordering enum.
+    # Missing the native form would use ordered-lock launch policy for a
+    # bakery lock, including the wrong pure-AIV subblock configuration.
+    native_unordered = (r"hivm\.hir\.sync_block_lock\s*\{[^}]*"
+                        r"\bordering\s*=\s*#hivm\.ordering\s*<\s*unordered\s*>")
+    has_unordered_sync_block_lock = bool(
+        re.search(r"\bsync_block_lock_unordered\b", linalg) or re.search(native_unordered, linalg))
     # Turn off auto-blockify only for the ORDERED (token-ring) sync_block_lock:
-    if re.search(SYNC_BLOCK_LOCK_REGEX, linalg) and not re.search(r"sync_block_lock_unordered", linalg):
+    if re.search(SYNC_BLOCK_LOCK_REGEX, linalg) and not has_unordered_sync_block_lock:
         metadata["has_auto_blockify_blacklist_op"] = True
     # Mixed kernels use (block, subblock) as the unordered-lock participant
     # identity. Pure AIV kernels keep subblock tiling disabled: they neither
     # need it nor necessarily have the FFTS runtime resource it requires.
-    has_unordered_sync_block_lock = re.search(r"sync_block_lock_unordered", linalg) is not None
     metadata["has_unordered_sync_block_lock"] = has_unordered_sync_block_lock
     if has_unordered_sync_block_lock:
         mix_mode = re.search(MIX_MODE_REGEX, linalg).group(1)

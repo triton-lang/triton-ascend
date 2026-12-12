@@ -23,6 +23,7 @@
 #include "TritonControlFlowOpt/ControlFlowRewrite.h"
 #include "TritonMemoryAccess/PtrAnalysis.h"
 #include "TritonMemoryAccess/Utils.h"
+#include "TritonToLinalg/PackedBool.h"
 #include "TritonToUnstructure/UnstructureConversionPass.h"
 #include "mlir/Dialect/Arith/Utils/Utils.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -443,6 +444,11 @@ LogicalResult replacePtrArguments(triton::FuncOp funcOp) {
   // analysis cache or retired operations survive a replacement.
   funcOp.walk([&](Operation *op) {
     if (!isa<scf::ForOp, scf::WhileOp, scf::IfOp>(op))
+      return;
+    // Packed if results carry logical bit offsets; integerizing the entire
+    // pointer would apply ordinary byte-pointer arithmetic too early.
+    if (isa<scf::IfOp>(op) &&
+        llvm::any_of(op->getResults(), triton::isPackedBoolPointer))
       return;
     if (auto loop = dyn_cast<LoopLikeOpInterface>(op))
       carryScalarPointerOffsets(loop, rewriter);

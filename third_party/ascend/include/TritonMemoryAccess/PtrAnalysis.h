@@ -45,6 +45,7 @@ class SplatOp;
 class BroadcastOp;
 class ExpandDimsOp;
 class ReshapeOp;
+class TransOp;
 class MakeRangeOp;
 class LoadOp;
 class ReduceOp;
@@ -120,6 +121,7 @@ private:
   FailureOr<PtrInfo> parseBroadcast(triton::BroadcastOp op);
   FailureOr<PtrInfo> parseExpandDims(triton::ExpandDimsOp op);
   FailureOr<PtrInfo> parseReshape(triton::ReshapeOp op);
+  FailureOr<PtrInfo> parseTranspose(triton::TransOp op);
   FailureOr<PtrInfo> parseExtractSlice(tensor::ExtractSliceOp op);
   FailureOr<PtrInfo> parseInsert(tensor::InsertOp op);
   FailureOr<PtrInfo> parseInsertSlice(tensor::InsertSliceOp op);

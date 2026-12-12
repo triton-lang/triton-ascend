@@ -953,14 +953,17 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
 // CHECK: scf.for {{.*}} iter_args(%[[SRC:[^ ]+]] = {{.*}}, %[[DST:[^ ]+]] = {{.*}}) -> (index, index)
 // CHECK: arith.index_cast %[[SRC]] : index to i64
 // CHECK: arith.index_cast %[[DST]] : index to i64
-// CHECK: scf.for
-// CHECK: scf.for
-// CHECK: %[[READ:.*]] = memref.reinterpret_cast %arg2
-// CHECK: memref.load %[[READ]]
-// CHECK: scf.for
-// CHECK: scf.for
-// CHECK: %[[WRITE:.*]] = memref.reinterpret_cast %arg3
-// CHECK: memref.store {{.*}}, %[[WRITE]]
+// CHECK: %[[TILE:.*]] = memref.alloc() : memref<4x8xf32>
+// CHECK: scf.for %[[I:.*]] =
+// CHECK: %[[READ:.*]] = memref.reinterpret_cast %arg2 {{.*}} sizes: [8], strides: [1]
+// CHECK: %[[IN:.*]] = memref.subview %[[TILE]][%[[I]], 0] [1, 8]
+// CHECK: memref.copy %[[READ]], %[[IN]]
+// CHECK: } {ExtractedLoadOrStore}
+// CHECK: scf.for %[[J:.*]] =
+// CHECK: %[[WRITE:.*]] = memref.reinterpret_cast %arg3 {{.*}} sizes: [8], strides: [1]
+// CHECK: %[[OUT:.*]] = memref.subview %[[TILE]][%[[J]], 0] [1, 8]
+// CHECK: memref.copy %[[OUT]], %[[WRITE]]
+// CHECK: } {ExtractedLoadOrStore}
 // CHECK: %[[NEXT_SRC:.*]] = arith.addi %[[SRC]],
 // CHECK: %[[NEXT_DST:.*]] = arith.addi %[[DST]],
 // CHECK: scf.yield %[[NEXT_SRC]], %[[NEXT_DST]] : index, index

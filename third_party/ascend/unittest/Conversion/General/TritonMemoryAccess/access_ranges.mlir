@@ -121,3 +121,90 @@ tt.func public @bounded_loop(%p: !tt.ptr<f32>, %n: i32) -> tensor<16xf32> {
   }
   tt.return %result : tensor<16xf32>
 }
+
+// -----
+
+// Both the lower bound and the step are multiples of 16. The last lane
+// fits in i64 even when the exclusive end of the tile would not.
+// BATCH-LABEL: tt.func public @aligned_loop
+// BATCH: scf.for
+// BATCH: %[[BOUND:.*]] = arith.maxsi
+// BATCH: %[[DISTANCE:.*]] = arith.subi %[[BOUND]],
+// BATCH: arith.minui %[[DISTANCE]],
+// BATCH-NOT: triton_indirect_load
+// BATCH: memref.copy
+// BATCH: scf.yield
+tt.func public @aligned_loop(%p: !tt.ptr<f32>, %start: i64, %end: i64, %n: i64) -> tensor<16xf32> {
+  %step = arith.constant 16 : i64
+  %begin = arith.muli %start, %step : i64
+  %init = arith.constant dense<0.0> : tensor<16xf32>
+  %base = tt.splat %p : !tt.ptr<f32> -> tensor<16x!tt.ptr<f32>>
+  %limit = tt.splat %n : i64 -> tensor<16xi64>
+  %lane = tt.make_range {start = 0 : i32, end = 16 : i32} : tensor<16xi32>
+  %wide = arith.extsi %lane : tensor<16xi32> to tensor<16xi64>
+  %result = scf.for %i = %begin to %end step %step iter_args(%acc = %init) -> tensor<16xf32> : i64 {
+    %block = tt.splat %i : i64 -> tensor<16xi64>
+    %off = arith.addi %block, %wide : tensor<16xi64>
+    %ptr = tt.addptr %base, %off : tensor<16x!tt.ptr<f32>>, tensor<16xi64>
+    %mask = arith.cmpi slt, %off, %limit : tensor<16xi64>
+    %v = tt.load %ptr, %mask, %init : tensor<16x!tt.ptr<f32>>
+    %sum = arith.addf %acc, %v : tensor<16xf32>
+    scf.yield %sum : tensor<16xf32>
+  }
+  tt.return %result : tensor<16xf32>
+}
+
+// -----
+
+// The integer round trip of the column mask still selects a rectangle.
+// Two consecutive logical rows overlap, but the selected halves are disjoint.
+// BATCH-LABEL: tt.func public @masked_half_rows
+// BATCH-NOT: scf.for
+// BATCH: %[[SRC:.*]] = memref.reinterpret_cast %arg0 {{.*}} sizes: [8, 4], strides: [4, 1]
+// BATCH: %[[DST:.*]] = memref.subview {{.*}}[0, 4] [8, 4] [1, 1]
+// BATCH: memref.copy %[[SRC]], %[[DST]]
+// BATCH-NOT: scf.for
+// BATCH: %[[OUT:.*]] = memref.reinterpret_cast %arg1 {{.*}} sizes: [8, 4], strides: [4, 1]
+// BATCH: %[[HALF:.*]] = tensor.extract_slice {{.*}}[0, 4] [8, 4] [1, 1]
+// BATCH: bufferization.materialize_in_destination %[[HALF]] in writable %[[OUT]]
+// BATCH: tt.return
+tt.func public @masked_half_rows(%p: !tt.ptr<f32>, %out: !tt.ptr<f32>) -> tensor<8x8xf32> {
+  %i = tt.make_range {start = 0 : i32, end = 8 : i32} : tensor<8xi32>
+  %four = arith.constant dense<4> : tensor<8xi32>
+  %one = arith.constant dense<1> : tensor<8xi32>
+  %zero = arith.constant dense<0> : tensor<8xi32>
+  %rows = arith.muli %i, %four : tensor<8xi32>
+  %r = tt.expand_dims %rows {axis = 1 : i32} : tensor<8xi32> -> tensor<8x1xi32>
+  %rr = tt.broadcast %r : tensor<8x1xi32> -> tensor<8x8xi32>
+  %c = tt.expand_dims %i {axis = 0 : i32} : tensor<8xi32> -> tensor<1x8xi32>
+  %cc = tt.broadcast %c : tensor<1x8xi32> -> tensor<8x8xi32>
+  %offset = arith.addi %rr, %cc : tensor<8x8xi32>
+  %base = tt.splat %p : !tt.ptr<f32> -> tensor<8x8x!tt.ptr<f32>>
+  %ptr = tt.addptr %base, %offset : tensor<8x8x!tt.ptr<f32>>, tensor<8x8xi32>
+  %pred = arith.cmpi sge, %i, %four : tensor<8xi32>
+  %bits = arith.select %pred, %one, %zero : tensor<8xi1>, tensor<8xi32>
+  %valid = arith.cmpi ne, %bits, %zero : tensor<8xi32>
+  %expand = tt.expand_dims %valid {axis = 0 : i32} : tensor<8xi1> -> tensor<1x8xi1>
+  %mask = tt.broadcast %expand : tensor<1x8xi1> -> tensor<8x8xi1>
+  %v = tt.load %ptr, %mask : tensor<8x8x!tt.ptr<f32>>
+  %output = tt.splat %out : !tt.ptr<f32> -> tensor<8x8x!tt.ptr<f32>>
+  %dst = tt.addptr %output, %offset : tensor<8x8x!tt.ptr<f32>>, tensor<8x8xi32>
+  tt.store %dst, %v, %mask : tensor<8x8x!tt.ptr<f32>>
+  tt.return %v : tensor<8x8xf32>
+}
+
+// -----
+
+// Collapse a vector expanded for broadcasting in lockstep across all
+// operands of the indirect store. The mask and offsets keep their order.
+// BATCH-LABEL: tt.func public @store_column_vector
+// BATCH: %[[OFF:.*]] = tensor.collapse_shape {{.*}} into tensor<16xi64>
+// BATCH: %[[VAL:.*]] = tensor.collapse_shape %arg2 {{.*}} into tensor<16xf32>
+// BATCH: %[[MASK:.*]] = tensor.collapse_shape %arg3 {{.*}} into tensor<16xi1>
+// BATCH: call @triton_indirect_store{{.*}}(%arg0, %[[OFF]], %[[VAL]], %[[MASK]])
+tt.func public @store_column_vector(%p: !tt.ptr<f32>, %i: tensor<16x1xi32>, %v: tensor<16x1xf32>, %mask: tensor<16x1xi1>) {
+  %base = tt.splat %p : !tt.ptr<f32> -> tensor<16x1x!tt.ptr<f32>>
+  %ptr = tt.addptr %base, %i : tensor<16x1x!tt.ptr<f32>>, tensor<16x1xi32>
+  tt.store %ptr, %v, %mask : tensor<16x1x!tt.ptr<f32>>
+  tt.return
+}

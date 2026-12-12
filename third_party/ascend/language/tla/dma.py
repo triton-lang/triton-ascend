@@ -328,6 +328,8 @@ class FixpipeL0C2GMParams:
     :param quant_scale: Optional scalar scale, converted to ``tl.float32``.
         Required combinations with ``pre_quant`` are backend-dependent.
         ``None`` (default) omits the operand.
+        On Ascend950 an explicit scale enables INT32 L0C to FP16 GM
+        dequantization for NZ2ND transfers with inferred conversion.
     :type quant_scale: int, float, scalar tl.tensor or None
     :param unit_flag_ctrl: Compile-time UnitFlag mode. ``None`` (default)
         leaves it unset. ``DISABLED`` (0), ``ENABLED_WITHOUT_UPDATE`` (2) and

@@ -128,7 +128,7 @@ def _logical_shape(shape):
 @experimental(when=lambda a, b, *args, **kwargs: _is_fp8_buffer(a) or _is_fp8_buffer(b), feature="FP8")
 @builtin
 def mmad(a, b, acc, transpose_a=False, transpose_b=False, clear_accum=False, unit_flag_ctrl=None, *,
-         unit_flag_group_id=None, real_m=None, real_k=None, real_n=None, _semantic=None):
+         unit_flag_group_id=None, real_m=None, real_k=None, real_n=None, bias=None, _semantic=None):
     """Multiplies L1 matrices into L0C using ``hivm.hir.mmadL1``.
 
     Computes ``acc = a @ b`` when ``clear_accum=True`` and adds the product to
@@ -146,6 +146,9 @@ def mmad(a, b, acc, transpose_a=False, transpose_b=False, clear_accum=False, uni
         On Ascend950, matching experimental FP8 inputs (`tl.float8e4nv`
         or `tl.float8e5`) use a float32 accumulator.
     :type acc: tla.buffer
+    :param bias: Optional packed FP32 L1 vector of length ``real_n``.
+        Supported for FP32 operands when initializing the accumulator.
+    :type bias: tla.buffer or None
     :param transpose_a: Compile-time native A-transpose flag. Defaults to
         ``False``. The transpose is carried by MMAD rather than a separate
         data movement, and the frontend swaps the two logical dimensions of
@@ -230,11 +233,23 @@ def mmad(a, b, acc, transpose_a=False, transpose_b=False, clear_accum=False, uni
     m, k, n = actual
     if _logical_shape(acc.shape) != (m, n):
         raise ValueError("tla.mmad acc must have the actual (real_m, real_n) shape")
+    clear_accum = bool(_unwrap_if_constexpr(clear_accum))
+    bias = _unwrap_if_constexpr(bias)
+    bias_args = {}
+    if bias is not None:
+        if not isinstance(bias, buffer) or bias.space != "l1":
+            raise ValueError("tla.mmad bias must be an L1 buffer")
+        if a.dtype != float32 or bias.dtype != float32 or bias.shape != (n, ):
+            raise ValueError("tla.mmad FP32 bias must have shape (real_n,) and match FP32 operands")
+        if bias.strides != (1, ):
+            raise ValueError("tla.mmad bias must have compact physical strides")
+        if not clear_accum:
+            raise ValueError("tla.mmad bias requires clear_accum=True")
+        bias_args["per_channel_bias"] = bias.handle
     unit_flag_ctrl, unit_flag_group_id = _unit_flag_args(unit_flag_ctrl, unit_flag_group_id)
-    _semantic.builder.create_hivm_mmadl1(a.handle, b.handle, acc.handle,
-                                         init_condition=bool(_unwrap_if_constexpr(clear_accum)), real_m=m, real_k=k,
+    _semantic.builder.create_hivm_mmadl1(a.handle, b.handle, acc.handle, init_condition=clear_accum, real_m=m, real_k=k,
                                          real_n=n, transpose_b=transpose_b, unit_flag_ctrl=unit_flag_ctrl,
-                                         unit_flag_group_id=unit_flag_group_id, transpose_a=transpose_a)
+                                         unit_flag_group_id=unit_flag_group_id, transpose_a=transpose_a, **bias_args)
 
 
 def _check_mmad_l0_buffer(value, name, space, dtype, shape, capacity, alignment):

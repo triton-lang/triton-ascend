@@ -384,7 +384,7 @@ def tanh(arg0, high_precision=False, _semantic=None):
     return res
 
 
-@core.extern
+@core.builtin
 def ilogb(arg0, _semantic=None):
     """
     Extracts the unbiased exponent (base-2 integer logarithm) of a floating-point number.
@@ -397,9 +397,21 @@ def ilogb(arg0, _semantic=None):
     arg0 = _semantic.to_tensor(arg0)
     if ((_is_a5_target(_semantic) or _is_a3_target(_semantic) or _is_a6_target(_semantic))
             and arg0.dtype == core.dtype("fp32")):
-        return _libdevice_elementwise("", "", [arg0], {
-            (core.dtype("fp32"), ): ("__hmf_ilogb_fp32", core.dtype("fp32")),
-        }, is_pure=True, workspace=(6, core.int32, True), _semantic=_semantic)
+        bits = _semantic.and_(_semantic.bitcast(arg0, core.int32), 0x7FFFFFFF)
+        exponent = _semantic.lshr(bits, 23)
+        normal = _semantic.sub(exponent, 127, sanitize_overflow=False)
+        # For a subnormal, bits is its integer significand m and x = m * 2**-149.
+        # Converting m to FP32 is exact (m < 2**23) and produces a normal value,
+        # so its exponent gives floor(log2(m)) without flushing the original x.
+        significand = _semantic.cast(bits, core.float32)
+        significand_exponent = _semantic.lshr(_semantic.bitcast(significand, core.int32), 23)
+        subnormal = _semantic.sub(significand_exponent, 127 + 149, sanitize_overflow=False)
+        result = _semantic.where(_semantic.equal(exponent, 0), subnormal, normal)
+        # Preserve the legacy FP32 representation of the ilogb special sentinels.
+        result = _semantic.where(_semantic.equal(bits, 0x7F800000), 2**31 - 1, result)
+        zero_or_nan = _semantic.or_(_semantic.equal(bits, 0), _semantic.greater_than(bits, 0x7F800000))
+        result = _semantic.where(zero_or_nan, -(2**31), result)
+        return _semantic.cast(result, core.float32)
     return core.extern_elementwise(
         "", "", [arg0], {
             (core.dtype("fp32"), ): ("__hmf_ilogbf", core.dtype("fp32")),

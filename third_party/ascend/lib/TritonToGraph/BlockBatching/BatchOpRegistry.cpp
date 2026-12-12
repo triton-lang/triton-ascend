@@ -19,7 +19,7 @@ const BatchOpDescriptor descriptors[] = {
 #include "TritonToGraph/BlockBatching/BatchOps.def"
 #undef BATCH_OP
 };
-static_assert(sizeof(descriptors) / sizeof(descriptors[0]) == 185);
+static_assert(sizeof(descriptors) / sizeof(descriptors[0]) == 186);
 
 bool allowsAttribute(BatchAttributePolicy policy, llvm::StringRef name) {
   switch (policy) {

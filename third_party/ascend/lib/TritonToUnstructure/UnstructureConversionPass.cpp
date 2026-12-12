@@ -44,6 +44,7 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/TypeSwitch.h"
 
+#include <limits>
 #include <optional>
 
 #define DEBUG_TYPE "triton-unstructure-converter"
@@ -57,6 +58,9 @@ static triton::ascend::CompileMode unstructureCompileMode =
     triton::ascend::CompileMode::Simd;
 
 static bool keepPureDiscreteGatherOnSimtFlag = false;
+
+static bool enableEmbeddingGatherFlag = false;
+static bool enableRowScatterFlag = false;
 
 namespace {
 
@@ -386,6 +390,350 @@ static bool canUseIndirectFastPath(Value srcPtr, Value ptrOffset) {
   if (!ptrTy || isa<ShapedType>(ptrTy.getPointeeType()))
     return false;
   return isa<RankedTensorType>(ptrOffset.getType());
+}
+
+// ======================================================================================
+// MTE gather / scatter fast paths (opt-in, enable-embedding-gather and
+// enable-row-scatter).
+// A row-wise access
+//     tt.load(A + idx[:, None] * ROW + cols[None, :], mask=m[:, None])
+//     tt.store(A + idx[:, None] * ROW + cols[None, :], v, mask=m[:, None])
+// whose rows are contiguous and at least 128B becomes ascend.embedding_gather
+// / ascend.scatter_ub_to_out, which bishengir lowers to the embedding_gather /
+// scatter_ub_to_out templates (MTE on dav-920r1). A row mask has to be uniform
+// along the row. Recognition walks the tt.addptr offset expression directly,
+// so it does not depend on the pointer-analysis state.
+// ======================================================================================
+
+// Minimum bytes per row for the rewrites.
+static constexpr int64_t kEmbeddingGatherMinRowBytes = 128;
+
+static Value stripBroadcastOp(Value v) {
+  while (auto broadcast = v.getDefiningOp<triton::BroadcastOp>())
+    v = broadcast.getSrc();
+  return v;
+}
+
+// Value of a (broadcast / splat) integer tensor constant whose lanes are all
+// equal.
+static std::optional<int64_t> getUniformIntConstant(Value v) {
+  v = stripBroadcastOp(v);
+  if (auto splat = v.getDefiningOp<triton::SplatOp>()) {
+    auto cst = splat.getSrc().getDefiningOp<arith::ConstantIntOp>();
+    if (!cst)
+      return std::nullopt;
+    return cst.value();
+  }
+  auto constOp = v.getDefiningOp<arith::ConstantOp>();
+  if (!constOp)
+    return std::nullopt;
+  auto attr = dyn_cast<DenseIntElementsAttr>(constOp.getValue());
+  if (!attr || attr.empty())
+    return std::nullopt;
+  APInt first = *attr.getValues<APInt>().begin();
+  if (!llvm::all_of(attr.getValues<APInt>(),
+                    [&](const APInt &elem) { return elem == first; }))
+    return std::nullopt;
+  return first.getSExtValue();
+}
+
+// tensor<1xC>, arange(0, C) lifted to a row.
+static bool isColumnRange(Value v, int64_t cols) {
+  v = stripBroadcastOp(v);
+  if (auto expand = v.getDefiningOp<triton::ExpandDimsOp>()) {
+    if (expand.getAxis() != 0)
+      return false;
+    v = stripBroadcastOp(expand.getSrc());
+  }
+  auto range = v.getDefiningOp<triton::MakeRangeOp>();
+  return range && range.getStart() == 0 && range.getEnd() == cols;
+}
+
+// idx of `idx[:, None] * ROW` (either operand order), ROW written to rowStride.
+static Value getRowIndexTensor(Value rowTerm, int64_t &rowStride) {
+  auto mul = rowTerm.getDefiningOp<arith::MulIOp>();
+  if (!mul)
+    return nullptr;
+  Value idx = nullptr;
+  std::optional<int64_t> stride;
+  for (Value operand : {mul.getLhs(), mul.getRhs()}) {
+    if (auto constant = getUniformIntConstant(operand)) {
+      stride = constant;
+      continue;
+    }
+    auto expand =
+        stripBroadcastOp(operand).getDefiningOp<triton::ExpandDimsOp>();
+    if (expand && expand.getAxis() == 1)
+      idx = expand.getSrc();
+  }
+  if (!idx || !stride)
+    return nullptr;
+  rowStride = *stride;
+  return idx;
+}
+
+// Matches ptr = base + idx[:, None] * ROW + cols[None, :] of a tile with
+// `shape` = {rows, cols}: yields the scalar base pointer, the 1-D row-index
+// tensor and ROW. The source expression parses left-associatively into
+// nested tt.addptrs and triton may or may not fold them into a single
+// tt.addptr over an arith.addi, so the whole tt.addptr chain is walked and
+// every additive offset term is collected.
+static bool matchRowWiseAccess(Value ptr, ArrayRef<int64_t> shape, Type elemTy,
+                               Value &base, Value &idx, int64_t &rowStride) {
+  int64_t rows = shape[0];
+  int64_t cols = shape[1];
+
+  SmallVector<Value, 4> terms;
+  // Peel broadcasts between nested tt.addptr ops: triton often emits
+  // (splat(base) + idx*ROW) -> tt.broadcast -> + cols, so the row-index
+  // addptr sits under a broadcast instead of directly under the outer one.
+  Value cur = stripBroadcastOp(ptr);
+  while (auto addPtr = cur.getDefiningOp<triton::AddPtrOp>()) {
+    SmallVector<Value, 4> stack{addPtr.getOffset()};
+    while (!stack.empty()) {
+      Value v = stack.pop_back_val();
+      if (auto add = v.getDefiningOp<arith::AddIOp>()) {
+        stack.push_back(add.getLhs());
+        stack.push_back(add.getRhs());
+      } else {
+        terms.push_back(v);
+      }
+    }
+    cur = stripBroadcastOp(addPtr.getPtr());
+  }
+
+  base = cur;
+  if (isa<RankedTensorType>(base.getType())) {
+    auto splat = stripBroadcastOp(base).getDefiningOp<triton::SplatOp>();
+    if (!splat)
+      return false;
+    base = splat.getSrc();
+  }
+  auto ptrTy = dyn_cast<triton::PointerType>(base.getType());
+  if (!ptrTy || ptrTy.getPointeeType() != elemTy)
+    return false;
+
+  Value rowIdx = nullptr;
+  bool foundCols = false;
+  for (Value term : terms) {
+    if (isColumnRange(term, cols)) {
+      if (foundCols)
+        return false;
+      foundCols = true;
+      continue;
+    }
+    int64_t stride = 0;
+    if (Value t = getRowIndexTensor(term, stride)) {
+      if (rowIdx)
+        return false;
+      rowIdx = t;
+      rowStride = stride;
+      continue;
+    }
+    return false;
+  }
+  if (!foundCols || !rowIdx)
+    return false;
+
+  idx = rowIdx;
+  auto idxTy = dyn_cast<RankedTensorType>(idx.getType());
+  if (!idxTy || idxTy.getRank() != 1 || idxTy.getShape()[0] != rows ||
+      !(idxTy.getElementType().isInteger(32) ||
+        idxTy.getElementType().isInteger(64)))
+    return false;
+  // The tile must lie inside one row of ROW elements.
+  return rowStride > 0 && rowStride >= cols;
+}
+
+// Element types the simd_embedding_gather / simd_scatter_ub_to_out templates
+// are instantiated for.
+static bool isGatherScatterElemTy(Type elemTy) {
+  return elemTy.isF32() || elemTy.isF16() || elemTy.isBF16() ||
+         (elemTy.isInteger(32) || elemTy.isInteger(16) ||
+          elemTy.isInteger(8)) &&
+             !elemTy.isUnsignedInteger();
+}
+
+// Row-uniform mask of a 2-D tile: broadcast along axis 1 of a 1-D tensor of
+// `rows` predicates. Returns nullptr for any other mask.
+static Value getRowUniformMask(Value mask, int64_t rows) {
+  auto expand =
+      stripBroadcastOp(mask).getDefiningOp<triton::ExpandDimsOp>();
+  if (!expand || expand.getAxis() != 0)
+    return nullptr;
+  Value rowMask = stripBroadcastOp(expand.getSrc());
+  auto rowMaskTy = dyn_cast<RankedTensorType>(rowMask.getType());
+  if (!rowMaskTy || rowMaskTy.getRank() != 1 ||
+      rowMaskTy.getShape()[0] != rows ||
+      !rowMaskTy.getElementType().isInteger(1))
+    return nullptr;
+  return rowMask;
+}
+
+// The bound handed to the templates: the largest value of the index type.
+// Rows with this row number are out of range and skipped. -1 cannot express
+// that: the templates wrap negative numbers against the bound, so -1 denotes
+// row `bound - 1`.
+static int64_t getSkipRowBound(Type idxElemTy) {
+  return idxElemTy.isInteger(32) ? std::numeric_limits<int32_t>::max()
+                                 : std::numeric_limits<int64_t>::max();
+}
+
+// Row index handed to the templates: masked-off rows and negative row numbers
+// take the skip value `bound`; every other row keeps its row number. Negative
+// row numbers are skipped because, with the maximal bound, the template would
+// otherwise wrap them onto a far-away valid row.
+static Value makeSkippableRowIndex(PatternRewriter &rewriter, Location loc,
+                                   Value idx, Value rowMask, Value bound) {
+  auto idxTy = cast<RankedTensorType>(idx.getType());
+  Value nonNegative = rewriter.create<arith::CmpIOp>(
+      loc, arith::CmpIPredicate::sge, idx,
+      rewriter.create<arith::ConstantOp>(
+          loc, SplatElementsAttr::get(idxTy, APInt::getZero(
+                                                 idxTy.getElementTypeBitWidth()))));
+  if (rowMask)
+    nonNegative = rewriter.create<arith::AndIOp>(loc, nonNegative, rowMask);
+  return rewriter.create<arith::SelectOp>(loc, nonNegative, idx, bound);
+}
+
+static LogicalResult
+tryRewriteEmbeddingGather(triton::LoadOp op, PatternRewriter &rewriter) {
+  Location loc = op.getLoc();
+  auto fail = [&](StringRef why) {
+    LLVM_DEBUG(llvm::dbgs()
+               << "embedding_gather rewrite skipped: " << why << "\n";);
+    return failure();
+  };
+  // `other` is applied with a select after the gather; cache hints have no
+  // counterpart.
+  if (op.getIsVolatile() || op.getCache() != triton::CacheModifier::NONE || op.getEvict() != triton::EvictionPolicy::NORMAL)
+    return fail("volatile / cache / eviction hint");
+
+  auto resTy = dyn_cast<RankedTensorType>(op.getType());
+  if (!resTy || resTy.getRank() != 2 || !resTy.hasStaticShape())
+    return fail("result is not a static 2-D tile");
+  Type elemTy = resTy.getElementType();
+  if (!isGatherScatterElemTy(elemTy))
+    return fail("element type outside the template set");
+  int64_t rows = resTy.getShape()[0];
+  int64_t cols = resTy.getShape()[1];
+  if (cols * elemTy.getIntOrFloatBitWidth() / 8 < kEmbeddingGatherMinRowBytes)
+    return fail("row narrower than 128B");
+
+  Value base;
+  Value idx;
+  int64_t rowStride = 0;
+  if (!matchRowWiseAccess(op.getPtr(), resTy.getShape(), elemTy, base, idx,
+                          rowStride))
+    return fail("address is not base + idx[:,None]*ROW + cols[None,:]");
+
+  // Only a mask that is uniform along the row can skip whole rows.
+  Value rowMask = nullptr;
+  if (op.getMask()) {
+    rowMask = getRowUniformMask(op.getMask(), rows);
+    if (!rowMask)
+      return fail("mask is not row-uniform");
+  }
+
+  auto idxElemTy = cast<RankedTensorType>(idx.getType()).getElementType();
+  int64_t maxBound = getSkipRowBound(idxElemTy);
+  auto makeSplat = [&](int64_t value) {
+    return rewriter.create<arith::ConstantOp>(
+        loc, SplatElementsAttr::get(cast<RankedTensorType>(idx.getType()),
+                                    APInt(idxElemTy.getIntOrFloatBitWidth(),
+                                          value, true)));
+  };
+  auto makeConst = [&](int64_t value) {
+    return rewriter.create<arith::ConstantIntOp>(loc, idxElemTy, value);
+  };
+  idx = makeSkippableRowIndex(rewriter, loc, idx, rowMask, makeSplat(maxBound));
+
+  // coords[d] < rows keeps every row in window.
+  SmallVector<Value> offsets = {makeConst(0), makeConst(0)};
+  SmallVector<Value> numels = {makeConst(rows), makeConst(rowStride)};
+  auto gather = rewriter.create<triton::ascend::EmbeddingGatherOp>(
+      loc, resTy, base, idx, makeConst(maxBound), makeConst(cols), offsets,
+      numels);
+  // A row that is not gathered keeps the (uninitialized) destination value,
+  // as the masked load leaves its lanes undefined.
+  if (op.getOther())
+    rewriter.replaceOpWithNewOp<arith::SelectOp>(op, op.getMask(),
+                                                 gather.getResult(),
+                                                 op.getOther());
+  else
+    rewriter.replaceOp(op, gather.getResult());
+  LLVM_DEBUG(llvm::dbgs() << "Rewriting tt.load to ascend.embedding_gather\n";);
+  return success();
+}
+
+static LogicalResult
+tryRewriteRowScatter(triton::StoreOp op, PatternRewriter &rewriter) {
+  Location loc = op.getLoc();
+  auto fail = [&](StringRef why) {
+    LLVM_DEBUG(llvm::dbgs()
+               << "row_scatter rewrite skipped: " << why << "\n";);
+    return failure();
+  };
+  auto valueTy = dyn_cast<RankedTensorType>(op.getValue().getType());
+  if (!valueTy || valueTy.getRank() != 2 || !valueTy.hasStaticShape())
+    return fail("value is not a static 2-D tile");
+  Type elemTy = valueTy.getElementType();
+  if (!isGatherScatterElemTy(elemTy))
+    return fail("element type outside the template set");
+  int64_t rows = valueTy.getShape()[0];
+  int64_t cols = valueTy.getShape()[1];
+  if (cols * elemTy.getIntOrFloatBitWidth() / 8 < kEmbeddingGatherMinRowBytes)
+    return fail("row narrower than 128B");
+
+  Value base;
+  Value idx;
+  int64_t rowStride = 0;
+  if (!matchRowWiseAccess(op.getPtr(), valueTy.getShape(), elemTy, base, idx,
+                          rowStride))
+    return fail("address is not base + idx[:,None]*ROW + cols[None,:]");
+
+  // Only a mask that is uniform along the row can skip whole rows.
+  Value rowMask = nullptr;
+  if (op.getMask()) {
+    rowMask = getRowUniformMask(op.getMask(), rows);
+    if (!rowMask)
+      return fail("mask is not row-uniform");
+  }
+
+  auto idxTy = cast<RankedTensorType>(idx.getType());
+  Type idxElemTy = idxTy.getElementType();
+  int64_t idxBits = idxElemTy.getIntOrFloatBitWidth();
+  int64_t maxBound = getSkipRowBound(idxElemTy);
+  Value boundSplat = rewriter.create<arith::ConstantOp>(
+      loc, SplatElementsAttr::get(
+               idxTy, APInt(idxBits, maxBound, true)));
+  idx = makeSkippableRowIndex(rewriter, loc, idx, rowMask, boundSplat);
+
+  // The template takes one row number per value element: lane (i, j) writes
+  // dst[idx[i] * ROW + j] = value[i][j].
+  Value idxCol = rewriter.create<triton::ExpandDimsOp>(
+      loc,
+      RankedTensorType::get({rows, 1}, idxElemTy, idxTy.getEncoding()),
+      idx, 1);
+  Value indexTile = rewriter.create<triton::BroadcastOp>(
+      loc,
+      RankedTensorType::get(valueTy.getShape(), idxElemTy,
+                            idxTy.getEncoding()),
+      idxCol);
+  auto makeI64 = [&](int64_t value) {
+    return rewriter.create<arith::ConstantIntOp>(loc, rewriter.getI64Type(), value);
+  };
+  auto makeI32 = [&](int64_t value) {
+    return rewriter.create<arith::ConstantIntOp>(loc, rewriter.getI32Type(), value);
+  };
+  SmallVector<Value> dstStride = {makeI64(rowStride), makeI64(1)};
+  SmallVector<Value> endOffset = {makeI32(rows), makeI32(cols)};
+  SmallVector<Value> startOffset = {makeI32(0), makeI32(0)};
+  rewriter.replaceOpWithNewOp<triton::ascend::ScatterUbToOutOp>(
+      op, base, op.getValue(), indexTile, makeI64(maxBound), makeI32(0),
+      dstStride, endOffset, startOffset);
+  LLVM_DEBUG(llvm::dbgs() << "Rewriting tt.store to ascend.scatter_ub_to_out\n";);
+  return success();
 }
 
 template <typename MemAccOpTy>
@@ -780,6 +1128,15 @@ LogicalResult UnstructuredMemAccessConverter<MemAccOpTy>::matchAndRewrite(
   auto loc = op.getLoc();
 
   auto ptr = op.getPtr();
+  if constexpr (std::is_same_v<MemAccOpTy, triton::LoadOp>) {
+    if (enableEmbeddingGatherFlag &&
+        succeeded(tryRewriteEmbeddingGather(op, rewriter)))
+      return success();
+  } else if constexpr (std::is_same_v<MemAccOpTy, triton::StoreOp>) {
+    if (enableRowScatterFlag &&
+        succeeded(tryRewriteRowScatter(op, rewriter)))
+      return success();
+  }
   auto ptrType = resolvePtrTensorType(ptr);
   auto mixCompileDiscreteMask =
       op->hasAttr(ConverterUtils::mixCompileDiscreteMaskAttrName);
@@ -1425,6 +1782,8 @@ TritonToUnstructurePass::TritonToUnstructurePass(
 void TritonToUnstructurePass::runOnOperation() {
   compileOn91095Flag = this->compileOn91095;
   keepPureDiscreteGatherOnSimtFlag = this->keepPureDiscreteGatherOnSimt;
+  enableEmbeddingGatherFlag = this->enableEmbeddingGather;
+  enableRowScatterFlag = this->enableRowScatter;
   auto compileMode = triton::ascend::parseCompileMode(this->compileMode);
   if (!compileMode) {
     getOperation().emitError()
@@ -1442,6 +1801,8 @@ void TritonToUnstructurePass::runOnOperation() {
     os << "  compileMode: " << this->compileMode << "\n";
     os << "  keepPureDiscreteGatherOnSimt: " << keepPureDiscreteGatherOnSimtFlag
        << "\n";
+    os << "  enableEmbeddingGather: " << enableEmbeddingGatherFlag << "\n";
+    os << "  enableRowScatter: " << enableRowScatterFlag << "\n";
   });
 
   ModuleOp moduleOp = getOperation();

@@ -597,8 +597,22 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=True):
         # Purely discrete gather masks are faster on the SIMT template path
         # unless bishengir metaop optimization is on (--enable-optimized-metaop).
         keep_pure_discrete_gather_on_simt = not is_cann_version_at_least(9, 2, 0)
+        # Row-wise gathers / scatters go through the embedding_gather /
+        # scatter_ub_to_out templates, which bishengir lowers to MTE
+        # (simd_ prefixed templates) on A6 only.
+        # TRITON_ASCEND_ENABLE_EMBEDDING_GATHER=0 / TRITON_ASCEND_ENABLE_ROW_SCATTER=0
+        # restore the plain load / store path.
+        target_arch = metadata.get("target_arch", metadata.get("arch", ""))
+        enable_embedding_gather = (
+            _is_a6_target_arch(target_arch)
+            and os.environ.get("TRITON_ASCEND_ENABLE_EMBEDDING_GATHER", "1") != "0")
+        enable_row_scatter = (
+            _is_a6_target_arch(target_arch)
+            and os.environ.get("TRITON_ASCEND_ENABLE_ROW_SCATTER", "1") != "0")
         ascend.passes.ttir.add_triton_to_unstructure(pm, compile_on_910_95, compile_mode,
-                                                     keep_pure_discrete_gather_on_simt)
+                                                     keep_pure_discrete_gather_on_simt,
+                                                     enable_embedding_gather,
+                                                     enable_row_scatter)
         ascend.passes.ttir.add_triton_to_hivm(pm)
         ascend.passes.ttir.add_triton_to_hfusion(pm, compile_on_910_95)
         ascend.passes.ttir.add_triton_to_llvm(pm)
@@ -1489,6 +1503,10 @@ def _is_register_based_target_arch(arch: str) -> bool:
 
 def _is_a5_target_arch(arch: str) -> bool:
     return isinstance(arch, str) and arch.startswith(("Ascend910_95", "Ascend950"))
+
+
+def _is_a6_target_arch(arch: str) -> bool:
+    return isinstance(arch, str) and arch.startswith(("Ascend910_96", "Ascend960"))
 
 
 def _get_libdevice_compile_state() -> bool:

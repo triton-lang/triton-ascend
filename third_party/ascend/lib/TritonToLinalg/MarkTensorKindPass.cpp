@@ -151,6 +151,8 @@ void MarkTensorKindPass::runOnOperation() {
       MarkTensorKindPattern<TensorKind::INPUT,
                             triton::ascend::IndexSelectSimdOp>,
       MarkTensorKindPattern<TensorKind::INPUT, triton::ascend::GatherOutToUbOp>,
+      MarkTensorKindPattern<TensorKind::INPUT,
+                            triton::ascend::EmbeddingGatherOp>,
       MarkTensorKindPattern<TensorKind::INPUT, triton::ascend::IndirectLoadOp>,
       MarkTensorKindPattern<TensorKind::INPUT, triton::ascend::StrideLoadOp>>(
       &getContext());

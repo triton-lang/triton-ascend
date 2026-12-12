@@ -244,6 +244,64 @@ def ScatterUbToOutOp : TT_Ascend_Op<"scatter_ub_to_out", [
 
 
 //
+// EmbeddingGather Op
+//
+def EmbeddingGatherOp : TT_Ascend_Op<"embedding_gather", [
+  DeclareOpInterfaceMethods<MemoryEffectsOpInterface>,
+  SameVariadicOperandSize
+]> {
+    let summary = "Gather whole rows from a tensor pointer with the embedding semantics";
+
+    let description = [{
+        Gathers rows of `block_size` contiguous elements from a source tensor in
+        Global Memory (GM) into Unified Buffer (UB):
+
+            out[i0, ..., i(n-1), j] = src[index[i0, ..., i(n-1)] * numels[rank] + offsets[rank] + j]
+
+        where `rank` is the rank of `index`.
+
+        The operation takes:
+        - src: pointer type, the source tensor pointer (in GM)
+        - index: tensor, the row indices (in UB)
+        - index_boundary: int, the upper boundary for index values
+        - block_size: int, the number of contiguous elements gathered per row
+        - offsets: tuple of int, rank(index) + 1 element offsets of each dimension
+        - numels: tuple of int, rank(index) + 1 element counts of each dimension
+
+        A row is gathered only when `0 <= index < index_boundary` and, for every
+        dimension `d < rank`, `coords[d] + offsets[d] < numels[d]`; otherwise the
+        row keeps the (uninitialized) destination value.
+
+        Constraints:
+        - `index_boundary`, `block_size` and every element of `offsets` /
+          `numels` must be of the same integer type as the `index` element type.
+        - `src.dtype` supports `float32`, `float16`, `bfloat16`, `int32`,
+          `int16` and `int8` currently.
+        - `index` must be an int32 / int64 tensor with rank 1 or 2.
+        - `offsets` and `numels` must both have rank(index) + 1 elements.
+        - The result shape is `index.shape + [block_size]`.
+    }];
+
+    let arguments = (
+      ins TT_Ptr:$src,
+          TT_Tensor:$index,
+          TT_Int:$indexBoundary,
+          TT_Int:$blockSize,
+          Variadic<AnyTypeOf<[I32, I64]>>:$offsets,
+          Variadic<AnyTypeOf<[I32, I64]>>:$numels
+    );
+
+    let results = (outs TT_Tensor:$result);
+
+    let assemblyFormat = [{
+      $src `:` type($src) `,` $index `:` type($index) `,`
+      $indexBoundary `:` type($indexBoundary) `,` $blockSize `:` type($blockSize) `,`
+     `[` $offsets `:` type($offsets) `]` `,` `[` $numels `:` type($numels) `]`
+      attr-dict `->` type($result)
+    }];
+}
+
+//
 // IndexSelectSimd Op
 //
 def IndexSelectSimdOp : TT_Ascend_Op<"index_select_simd", [

@@ -260,6 +260,76 @@ def gather_out_to_ub(src: tensor, index: tensor, index_boundary: int, dim: int, 
                                  _semantic.builder)
 
 
+@_tensor_member_fn
+@builtin
+def embedding_gather(src: tensor, index: tensor, index_boundary: int, block_size: int, offsets: tuple, numels: tuple,
+                     _semantic=None):
+    """
+    Gather whole rows from a source tensor in Global Memory (GM) to Unified Buffer (UB).
+
+    With ``rank = len(index.shape)`` the result is:
+
+        out[i0, ..., i(rank-1), j] = src[index[i0, ..., i(rank-1)] * numels[rank] + offsets[rank] + j]
+
+    A row is gathered only when ``0 <= index < index_boundary`` and, for every
+    dimension ``d < rank``, ``coords[d] + offsets[d] < numels[d]``. Rows that
+    fail either check are left untouched (the result is uninitialized there),
+    so every index must be in ``[0, index_boundary)``.
+
+    :param src: The source tensor pointer (in GM).
+    :type src: pointer type
+    :param index: The row indices, an int32 / int64 tensor with rank 1 or 2.
+    :type index: tensor
+    :param index_boundary: The upper boundary for index values.
+    :type index_boundary: int
+    :param block_size: The number of contiguous elements gathered per row.
+    :type block_size: int
+    :param offsets: The element offset of each dimension, ``rank + 1`` values.
+    :type offsets: tuple of int
+    :param numels: The element count of each dimension, ``rank + 1`` values.
+                   ``numels[rank]`` is the row pitch of ``src`` in elements.
+    :type numels: tuple of int
+
+    :return: Tensor with shape ``index.shape + [block_size]`` (in UB).
+    :rtype: tensor
+    """
+
+    def embedding_gather_impl(src: tl.tensor, index: tl.tensor, index_boundary: int, block_size: int,
+                              offsets: Tuple, numels: Tuple, _builder: ir.builder = None):
+        assert index.dtype.is_int(), "index must be an integer tensor"
+        # element types the embedding_gather template is instantiated for
+        if src.dtype.element_ty not in (tl.float32, tl.float16, tl.bfloat16, tl.int32, tl.int16, tl.int8):
+            raise ValueError(f"Expected dtype fp16/bf16/fp32/int32/int16/int8, but got {src.dtype.element_ty}")
+        if index.dtype not in (tl.int32, tl.int64):
+            raise ValueError(f"index must be int32 or int64, but got {index.dtype}")
+
+        if not isinstance(index_boundary, int):
+            raise ValueError("index_boundary must be of type tl.constexpr")
+        if not isinstance(block_size, int):
+            raise ValueError("block_size must be of type tl.constexpr")
+
+        idx_rank = len(index.shape)
+        if idx_rank < 1 or idx_rank > 2:
+            raise ValueError(f"index rank must be in [1, 2], got rank={idx_rank}")
+        if len(offsets) != idx_rank + 1 or len(numels) != idx_rank + 1:
+            raise ValueError(f"len(offsets)==len(numels)==index.rank + 1 required, "
+                             f"got {len(offsets)}, {len(numels)}, {idx_rank + 1}")
+
+        # scalars follow the index dtype: i64 for int64 index, i32 otherwise
+        require_i64 = index.dtype == tl.int64
+        offsets = [_convert_elem_to_ir_value(_builder, elem, require_i64) for elem in offsets]
+        numels = [_convert_elem_to_ir_value(_builder, elem, require_i64) for elem in numels]
+
+        ret = _builder.create_embedding_gather(src.handle, index.handle, index_boundary, block_size, offsets, numels)
+        ret_shape = [_unwrap_if_constexpr(s) for s in index.shape]
+        ret_shape.append(block_size)
+        return _semantic.wrap_tensor(ret, src.dtype.element_ty, ret_shape)
+
+    index_boundary = _unwrap_if_constexpr(index_boundary)
+    block_size = _unwrap_if_constexpr(block_size)
+    return embedding_gather_impl(src, index, index_boundary, block_size, offsets, numels, _semantic.builder)
+
+
 @_deprecated()
 @_tensor_member_fn
 @builtin

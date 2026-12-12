@@ -85,8 +85,8 @@ def test_ir(case):
                                                         O=f"*{sig}"), constants(case, 32))
     text = str(module)
     expected = {
-        "vcadd": "ave.hir.reduction", "vld2": "ave.hir.vdintlv", "vgatherb": "ave.hir.vgatherb", "vscatter":
-        "ave.hir.vscatter"
+        "vcadd": "ave.hir.reduction", "vld2": f"ave.hir.vload <DINTLV_B{width}>", "vgatherb": "ave.hir.vgatherb",
+        "vscatter": "ave.hir.vscatter"
     }
     assert expected[op] in text
     assert "llvm." not in text

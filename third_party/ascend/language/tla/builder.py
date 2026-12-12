@@ -92,6 +92,7 @@ def setup_unified_builder(main_builder, ascend_builder):
         'get_scope_entry_block',
         'parse_attr',
         'create_simd_vlds',
+        'create_simd_vld2',
         'create_simd_pld',
         'create_simd_pst',
         'create_simd_vgather',

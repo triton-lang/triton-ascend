@@ -26,6 +26,56 @@ import triton.language as tl
 
 
 @triton.jit
+def _dot_dynamic_pitch(a, b, out, origin, pitch, TRANSFORM: tl.constexpr):
+    i = tl.arange(0, 32)
+    offsets = i[:, None] * pitch + i[None, :]
+    lhs = tl.load(a + origin + offsets)
+    rhs = tl.load(b + i[:, None] * 32 + i[None, :])
+    if TRANSFORM:
+        lhs = lhs + tl.full((32, 32), 1.0, tl.float16)
+    tl.store(out + i[:, None] * 32 + i[None, :], tl.dot(lhs, rhs))
+
+
+@pytest.mark.parametrize("pitch", [48, 32, 16, 0, -32])
+@pytest.mark.parametrize("transform", [False, True])
+def test_dot_dynamic_pitch(pitch, transform):
+    # Identity multiplication exposes each individual address read by the
+    # matrix load, including overlapping, broadcast and reversed rows.
+    origin = 32 + max(0, -31 * pitch)
+    source = torch.arange(32 * 50, dtype=torch.float16)
+    i = torch.arange(32)
+    expected = source[origin + i[:, None] * pitch + i[None, :]]
+    out = torch.empty((32, 32), dtype=torch.float32, device="npu")
+    if transform:
+        expected = expected + 1
+    _dot_dynamic_pitch[(1, )](source.npu(), torch.eye(32, dtype=torch.float16).npu(), out, origin, pitch, transform)
+    torch.testing.assert_close(out.cpu(), expected.float(), rtol=0, atol=0)
+
+
+@triton.jit
+def _dot_partial_axes(a, b, out, m, n, k, stride):
+    i = tl.arange(0, 16)
+    lhs = tl.load(a + (i[:, None] % m) * 64 + 16 + i[None, :] * stride, i[None, :] < k, other=0.0)
+    rhs = tl.load(b + i[:, None] * n + i[None, :] % n, i[:, None] < k, other=0.0)
+    tl.store(out + i[:, None] * 16 + i[None, :], tl.dot(lhs, rhs))
+
+
+@pytest.mark.parametrize("stride,k", [(1, 11), (2, 16), (-1, 7), (0, 5), (1, 0)])
+def test_dot_partial_axes(stride, k):
+    # M and N wrap within the tile. The K tail must contribute zero on
+    # both inputs regardless of the runtime K stride.
+    m, n = 5, 7
+    a = (torch.arange(m * 64) % 7 - 3).half().reshape(m, 64)
+    b = (torch.arange(16 * n) % 11 - 5).half().reshape(16, n)
+    i = torch.arange(16)
+    lhs = a[i[:, None] % m, 16 + torch.arange(k)[None, :] * stride]
+    rhs = b[:k, i % n]
+    out = torch.empty((16, 16), dtype=torch.float32, device="npu")
+    _dot_partial_axes[(1, )](a.npu(), b.npu(), out, m, n, k, stride)
+    torch.testing.assert_close(out.cpu(), lhs.float() @ rhs.float(), rtol=0, atol=0)
+
+
+@triton.jit
 def _mixed_axis_bounds(input_ptr, output_ptr, rows, lower, upper, TENSOR_OTHER: tl.constexpr):
     x = tl.arange(0, 3)[:, None]
     r = tl.arange(0, 32)[None, :]

@@ -378,6 +378,8 @@ def _workspace_case(seed=11):
     a, b, c = (value.npu() for value in (a, b, c))
     out = torch.empty_like(c)
     args = (a, b, c, out, m, n, k, *a.stride(), *b.stride(), *c.stride(), *out.stride())
+    # Warm up before changing taskqueue mode. The shared JIT kernel caches
+    # its launcher, while these tests create their own launchers below.
     compiled = matmul_mul_kernel.warmup(*args, BLOCK_M=64, BLOCK_N=64, BLOCK_K=32, grid=(4, 3))
     compiled._init_handles()
     workspace = getattr(compiled.metadata, "workspace_size", 0)
@@ -388,9 +390,10 @@ def _workspace_case(seed=11):
 
 @pytest.mark.parametrize("taskqueue", [False, True])
 def test_cube_vector_workspace(monkeypatch, record_property, taskqueue):
-    monkeypatch.setenv("TRITON_ENABLE_TASKQUEUE", str(taskqueue))
     compiled, args, expected = _workspace_case()
+    monkeypatch.setenv("TRITON_ENABLE_TASKQUEUE", str(taskqueue))
     instance = _native(compiled)
+    assert bool(instance.launch_spec.flags & launcher.TASKQUEUE) == taskqueue
     workspace = getattr(compiled.metadata, "workspace_size", 0)
     assert instance.launch_spec.workspace_size == max(workspace, 0)
     record_property("workspace_bytes_per_block", workspace)
@@ -453,9 +456,10 @@ def _workspace_instance(compiled):
 @pytest.mark.parametrize("taskqueue", [False, True])
 @pytest.mark.parametrize("sync_each", [False, True])
 def test_workspace_is_released_after_execution(monkeypatch, record_property, taskqueue, sync_each):
-    monkeypatch.setenv("TRITON_ENABLE_TASKQUEUE", str(taskqueue))
     compiled, args, expected = _workspace_case()
+    monkeypatch.setenv("TRITON_ENABLE_TASKQUEUE", str(taskqueue))
     instance = _workspace_instance(compiled)
+    assert bool(instance.launch_spec.flags & launcher.TASKQUEUE) == taskqueue
     record_property("device_workspace_bytes_per_block", getattr(compiled.metadata, "workspace_size", 0))
     record_property("launch_workspace_bytes_per_block", instance.launch_spec.workspace_size)
     _run(instance, compiled, args, grid=(4, 3, 1))
@@ -475,15 +479,16 @@ def test_workspace_is_released_after_execution(monkeypatch, record_property, tas
 
 
 def test_workspace_streams_and_queued_plan_ownership(monkeypatch, record_property):
-    monkeypatch.setenv("TRITON_ENABLE_TASKQUEUE", "true")
     streams = [torch.npu.Stream(), torch.npu.Stream()]
-    cases, instances = [], []
+    cases = []
     for index, stream in enumerate(streams):
         compiled, args, expected = _workspace_case(seed=11 + index)
         with torch.npu.stream(stream):
             stream_id = driver.NPUDriver().get_current_stream()
         cases.append((compiled, args, expected, stream_id))
-        instances.append(_workspace_instance(compiled))
+    monkeypatch.setenv("TRITON_ENABLE_TASKQUEUE", "true")
+    instances = [_workspace_instance(compiled) for compiled, *_ in cases]
+    assert all(instance.launch_spec.flags & launcher.TASKQUEUE for instance in instances)
     torch.npu.synchronize()
     for instance, (compiled, args, _, stream_id) in zip(instances, cases):
         _run(instance, compiled, args, grid=(4, 3, 1), stream=stream_id)

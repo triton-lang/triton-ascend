@@ -1131,6 +1131,29 @@ void init_tla_builder(py::module &&m) {
           },
           py::arg("vector"), py::arg("mask"), py::arg("kind"))
       .def(
+          "create_simd_ave_histv2",
+          [](TLABuilder &self, const std::string &kind, Value acc, Value src,
+             Value mask, int64_t bin) -> Value {
+            // Operand shapes and types, including the 0/1 bin selector, are
+            // validated by the Python frontend. The instruction writes back to
+            // the accumulator register, modelled like the other accumulate
+            // ops: `acc` is only read and the updated counters are the result,
+            // so the result type matches `acc`.
+            if (kind == "dhistv2")
+              return self
+                  .create<hivmave::VFDHistV2Op>(acc.getType(), acc, src, mask,
+                                                static_cast<uint32_t>(bin))
+                  .getRes();
+            if (kind == "chistv2")
+              return self
+                  .create<hivmave::VFCHistV2Op>(acc.getType(), acc, src, mask,
+                                                static_cast<uint32_t>(bin))
+                  .getRes();
+            throw std::invalid_argument("unknown AVE histogram kind: " + kind);
+          },
+          py::arg("kind"), py::arg("acc"), py::arg("src"), py::arg("mask"),
+          py::arg("bin"))
+      .def(
           "create_simd_ave_vcpadd",
           [](TLABuilder &self, Value src, Value mask) -> Value {
             auto resTy = src.getType();
@@ -1641,6 +1664,37 @@ void init_tla_builder(py::module &&m) {
             self.create<hivm::VBrcOp>(TypeRange{}, value, dst);
           },
           py::arg("dst"), py::arg("value"))
+      .def("create_tla_sort_pairs",
+           [](TLABuilder &self, Value scores, Value indices, Value dst,
+              Value scratch) {
+             auto &builder = self.getBuilder();
+             if (enclosingCoreType(builder) != hivm::TCoreType::VECTOR)
+               throw std::invalid_argument("sort_pairs requires vector core");
+             Block *block = builder.getInsertionBlock();
+             for (Operation *op = block ? block->getParentOp() : nullptr; op;
+                  op = op->getParentOp()) {
+               if (op->hasAttr("hivm.vector_function") ||
+                   op->hasAttr("hivm.vf_mode") || op->hasAttr("vector_mode"))
+                 throw std::invalid_argument(
+                     "sort_pairs must be outside SIMD/SIMT scopes");
+             }
+             self.create<hivm::VSortPairsOp>(scores, indices, dst, scratch);
+           },
+           py::arg("scores"), py::arg("indices"), py::arg("dst"),
+           py::arg("scratch"))
+      .def(
+          "create_simd_vbs",
+          [](TLABuilder &self, Value scores, Value indices, Value dst) {
+            self.create<hivmave::VFSort32Op>(scores, indices, dst);
+          },
+          py::arg("scores"), py::arg("indices"), py::arg("dst"))
+      .def(
+          "create_simd_vmrgsort4",
+          [](TLABuilder &self, Value src, Value dst, int64_t runSize) {
+            self.create<hivmave::VFMergeSort4Op>(
+                src, dst, self.getBuilder().getI64IntegerAttr(runSize));
+          },
+          py::arg("src"), py::arg("dst"), py::arg("run_size"))
       .def("create_tla_pointer_view",
            [](TLABuilder &self, Value source, Value linear, Type resultType,
               const std::vector<py::object> &sizes,

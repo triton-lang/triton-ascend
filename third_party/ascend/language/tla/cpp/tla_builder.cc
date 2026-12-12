@@ -1791,10 +1791,11 @@ void init_tla_builder(py::module &&m) {
                  space(dstType).getAddressSpace() != hivm::AddressSpace::L0B))
               throw py::value_error("copy_l1_to_l0 requires L1 to L0A/L0B");
             Type elem = srcType.getElementType();
+            const bool int8 = elem.isInteger(8);
             if (elem != dstType.getElementType() ||
-                !(elem.isF16() || elem.isBF16() || elem.isF32()))
+                !(elem.isF16() || elem.isBF16() || elem.isF32() || int8))
               throw py::type_error(
-                  "copy_l1_to_l0 requires matching f16/bf16/f32");
+                  "copy_l1_to_l0 requires matching f16/bf16/f32/i8");
             int64_t c0 = 256 / srcType.getElementTypeBitWidth();
             for (auto type : {srcType, dstType}) {
               if (!type.hasStaticShape() ||
@@ -1816,6 +1817,13 @@ void init_tla_builder(py::module &&m) {
               op.erase();
               throw py::value_error(
                   "copy_l1_to_l0 K and M/N must be multiples of 16");
+            }
+            if (int8 &&
+                (k % 32 || (op.isToL0B() && !isTransposed && mn % 32))) {
+              op.erase();
+              throw py::value_error(
+                  "int8 copy_l1_to_l0 requires K aligned to 32, and N aligned "
+                  "to 32 for non-transposed L0B");
             }
           },
           py::arg("src"), py::arg("dst"), py::arg("is_transposed") = false)
@@ -1941,7 +1949,8 @@ void init_tla_builder(py::module &&m) {
           [](TLABuilder &self, Value a, Value b, Value c, bool init_condition,
              int64_t real_m, int64_t real_k, int64_t real_n, bool transposeA,
              bool transposeB, std::optional<int32_t> unitFlagCtrl,
-             std::optional<int64_t> unitFlagGroupId) {
+             std::optional<int64_t> unitFlagGroupId,
+             std::optional<Value> perChannelBias) {
             auto &builder = self.getBuilder();
             auto loc = self.getLastLoc();
             auto init = builder.create<arith::ConstantOp>(
@@ -1953,7 +1962,7 @@ void init_tla_builder(py::module &&m) {
             auto bTrans = transposeB ? builder.getUnitAttr() : UnitAttr{};
             auto op = self.create<hivm::MmadL1Op>(
                 TypeRange{}, a, b, init, m, k, n, c,
-                /*per_channel_bias=*/Value{}, /*a_transpose=*/aTrans,
+                perChannelBias.value_or(Value{}), /*a_transpose=*/aTrans,
                 /*b_transpose=*/bTrans, /*enable_HF32=*/UnitAttr{},
                 /*enable_I4=*/UnitAttr{});
             setUnitFlagAttrs(builder, op, unitFlagCtrl, unitFlagGroupId);
@@ -1962,7 +1971,8 @@ void init_tla_builder(py::module &&m) {
           py::arg("real_m"), py::arg("real_k"), py::arg("real_n"),
           py::arg("transpose_a") = false, py::arg("transpose_b") = false,
           py::arg("unit_flag_ctrl") = std::nullopt,
-          py::arg("unit_flag_group_id") = std::nullopt)
+          py::arg("unit_flag_group_id") = std::nullopt,
+          py::arg("per_channel_bias") = std::nullopt)
       .def(
           "create_hivm_mmadl0",
           [](TLABuilder &self, Value a, Value b, Value c,

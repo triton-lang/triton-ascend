@@ -73,7 +73,7 @@ from triton.language.core import constexpr, program_id, range, static_assert, st
 from ._decorator import experimental
 from .core import AddressSpace, buffer, buffer_type, vector, vector_type
 from .scope import pipeline, scope
-from .alloc import alloc
+from .alloc import alloc, reinterpret
 from .fill import fill
 from .dma import (
     L2CachePolicy,
@@ -106,6 +106,7 @@ from .dma import (
     copy_l0c_to_ub,
     copy_l0c_to_l1,
     set_ctrl,
+    dcci,
     set_atomic,
 )
 
@@ -197,6 +198,7 @@ __all__ = [
     "copy_l0c_to_ub",
     "copy_l0c_to_l1",
     "set_ctrl",
+    "dcci",
     "set_atomic",
     "buffer",
     "buffer_type",
@@ -205,6 +207,7 @@ __all__ = [
 
     # buffer alloc / view
     "alloc",
+    "reinterpret",
     "fill",
     "view",
     "subview",

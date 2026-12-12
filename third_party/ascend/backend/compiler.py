@@ -490,7 +490,7 @@ def make_ttir(mod, metadata, opt):
         pm.run(mod, 'block_batching_normalize')
         if opt.debug:
             get_dump_manager(metadata['hash']).put(str(mod), 'block_batching.normalized.ttir', binary=False)
-        if opt.block_batching_factor > 64:
+        if getattr(opt, "block_batching_factor", None) > 64:
             return BatchDecline("FACTOR_EXCEEDS_LANE_CAPACITY", "ttir")
         rewrite = getattr(ascend.passes.ttir, "rewrite_block_batching", None)
         if rewrite is None:
@@ -510,14 +510,14 @@ def make_ttir(mod, metadata, opt):
         if batch_matmul is None and not opt.target_arch.startswith("Ascend950"):
             batch_matmul = False
         report = dict(
-            rewrite(mod, opt.block_batching_factor, opt.block_batching_axis, layout_policy, cv, cv and batch_matmul))
+            rewrite(mod, getattr(opt, "block_batching_factor", None), opt.block_batching_axis, layout_policy, cv, cv and batch_matmul))
         # Selection is done; hivmc rejects hacc.* module attrs it does not know.
         _remove_attr = getattr(ascend.ir, "remove_attr", None)
         if _remove_attr is not None:
             _remove_attr(mod, "hacc.block_batching_grid")
         if report.get("implementation_version") != opt.block_batching_implementation:
             raise BatchCompileError("REWRITER_IMPLEMENTATION_MISMATCH", stage="ttir")
-        if report.get("lane_width") != opt.block_batching_factor and report["compile_status"] == "REWRITTEN":
+        if report.get("lane_width") != getattr(opt, "block_batching_factor", None) and report["compile_status"] == "REWRITTEN":
             raise BatchCompileError("CANDIDATE_LAYOUT_MISMATCH", stage="ttir")
         # Retain native evidence even when admission fails before layout.
         report["computation"] = json.loads(report.pop("computation_json", "") or "{}")
@@ -557,13 +557,13 @@ def make_ttir(mod, metadata, opt):
                           for key in ("selected_axis", "operations", "layout", "computation")})
         report["admission"]["layout"] = "proven"
         report["plan_id"] = metadata["hash"]
-        report["candidate_factor"] = opt.block_batching_factor
+        report["candidate_factor"] = getattr(opt, "block_batching_factor", None)
         metadata["block_batching"] = report
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
     if opt.enable_graph_optimize:
         graph_kwargs = _graph_optimize_kwargs(opt)
-        if opt.block_batching_factor > 1:
+        if getattr(opt, "block_batching_factor", None) > 1:
             # Mapping ownership is reserved before any legacy graph rule runs.
             # RowCoalescing also owns DotRow's special tail scheduling.
             graph_kwargs["rule_mask"] = graph_kwargs.get("rule_mask", DEFAULT_GRAPH_OPTIMIZATION_RULE_MASK) & ~(
@@ -1243,9 +1243,9 @@ def _selected_npuir_superblock_factor(metadata, opt) -> int:
         # scope itself and restored only in its outlined SIMT module.
         selected = 1
     elif effective == "all_simt_only":
-        selected = metadata.get("auto_simt_superblock_factor", opt.superblock_factor)
+        selected = metadata.get("auto_simt_superblock_factor", getattr(opt, "superblock_factor", None))
     else:
-        selected = opt.superblock_factor
+        selected = getattr(opt, "superblock_factor", None)
     return max(1, int(selected or 1))
 
 
@@ -1412,11 +1412,11 @@ def _publish_route_transform_capability(metadata, opt) -> str:
 
 def _run_cpp_simd_simt_costmodel(mod, metadata, opt, analysis_ttir_code: str = "") -> str:
     """Run native selection/materialization; Python only schedules the passes."""
-    mode = opt.auto_simt_scope_mode
+    mode = getattr(opt, "auto_simt_scope_mode", "off")
     if mode == "off" or metadata.get("compile_mode") != "simd_simt":
         return "backend_default"
 
-    profile = opt.auto_simt_model_profile or str(_costmodel_profiles_dir() / _default_auto_simt_profile_name(opt.arch))
+    profile = getattr(opt, "auto_simt_model_profile", "") or str(_costmodel_profiles_dir() / _default_auto_simt_profile_name(opt.arch))
     pm = ir.pass_manager(mod.context)
     pm.enable_debug()
     capability_json = metadata.get("route_transform_capability")
@@ -1451,7 +1451,7 @@ def _run_cpp_simd_simt_costmodel(mod, metadata, opt, analysis_ttir_code: str = "
             int(capability.get("logical_program_count_hint", 0)),
             analysis_path,
             capability_json,
-            str(opt.auto_simt_scope_dump),
+            str(getattr(opt, "auto_simt_scope_dump", "")),
         )
         ascend.passes.ttir.add_materialize_simt_scopes(pm)
         pm.run(mod, "select_simd_simt_costmodel")
@@ -1498,7 +1498,7 @@ def _resolve_auto_blockify_v1_policy(ttir_code: str, metadata, opt) -> bool:
     ``enable_ta_auto_blockify_v1`` only selects where the legal transform runs.
     """
     env_enabled = _is_auto_map_parallel_blocks_enabled()
-    requested = opt.enable_auto_blockify
+    requested = getattr(opt, "enable_auto_blockify", False)
     requested_enabled = env_enabled if requested is None else bool(requested)
     metadata["auto_blockify_v1_requested"] = requested_enabled
 
@@ -1540,7 +1540,7 @@ def _run_ta_auto_blockify_v1(mod, metadata, opt, *, super_block_factor=None) -> 
     """
     physical_vector_cores = int(NPUUtils().get_aivector_core_num())
     if super_block_factor is None:
-        super_block_factor = opt.superblock_factor
+        super_block_factor = getattr(opt, "superblock_factor", None)
     super_block_factor = max(1, int(super_block_factor))
     pm = ir.pass_manager(mod.context)
     pm.enable_debug()
@@ -1657,8 +1657,8 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=True):
     # every other mode (auto_simt_scope_mode defaults to "off").
     route_neutral_ttir = str(mod)
     analysis_ttir_code = ""
-    if metadata["compile_mode"] == "simd_simt" and opt.auto_simt_scope_mode != "off":
-        if opt.enable_ttir_layout_merge:
+    if metadata["compile_mode"] == "simd_simt" and getattr(opt, "auto_simt_scope_mode", "off") != "off":
+        if getattr(opt, "enable_ttir_layout_merge", False):
             _run_ttir_layout_merge(mod, metadata)
         else:
             metadata["ttir_layout_merge_applied"] = False
@@ -1694,7 +1694,7 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=True):
         auto_blockify_v1_enabled = metadata.get("auto_blockify_v1_enabled")
         if auto_blockify_v1_enabled is None:
             auto_blockify_v1_enabled = _resolve_auto_blockify_v1_policy(str(mod), metadata, opt)
-        selected_superblock_factor = metadata.get("auto_simt_superblock_factor", opt.superblock_factor)
+        selected_superblock_factor = metadata.get("auto_simt_superblock_factor", getattr(opt, "superblock_factor", None))
         if (opt.enable_ta_auto_blockify_v1 and auto_blockify_v1_enabled
                 and metadata.get("ta_auto_blockify_v1_materialized", False)):
             _refine_ta_auto_blockify_v1_superblock(mod, metadata, selected_superblock_factor)
@@ -1720,7 +1720,7 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=True):
     # Model pass runs to attach the requested factor. Publish the same local
     # scope ABI here; automatic routes attach it during C++ materialization.
     if cpp_decision == "backend_default" and metadata["compile_mode"] == "simd_simt":
-        manual_scope_factor = max(1, int(opt.superblock_factor or 1))
+        manual_scope_factor = max(1, int(getattr(opt, "superblock_factor", None) or 1))
         manual_scope_count = ascend.ir.set_simt_scope_superblock_factor(mod, manual_scope_factor)
         if manual_scope_count:
             metadata["auto_simt_scope_superblock_factor"] = manual_scope_factor
@@ -1861,7 +1861,7 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=True):
         pm.run(mod, 'ttir_to_linalg')
         if "block_batching" in metadata and metadata["block_batching"].get("cv_mode") == "disabled":
             metadata["block_batching"]["lane_scans_lowered"] = ascend.passes.ttir.lower_block_batching_scans(
-                mod, opt.block_batching_factor)
+                mod, getattr(opt, "block_batching_factor", None))
         _adjust_metadata_by_module_result(mod, metadata, opt, enable_mixed_cv=enable_mixed_cv,
                                           disable_auto_inject_block_sync=disable_auto_inject_block_sync,
                                           set_workspace_multibuffer=set_workspace_multibuffer)
@@ -2290,7 +2290,15 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
 
         if _check_bishengir_supports_optimized_metaop():
             _compile_option_list += [f"--enable-optimized-metaop={is_cann_version_at_least(9, 2, 0)}"]
-        _compile_option_list += _custom_core_count_options(metadata)
+
+        has_limit, aic, aiv = _compile_device_limit(opt)
+        if _is_a5_target_arch(metadata["target"].arch) or has_limit:
+            _compile_option_list += [
+                f"--custom-aic-number={aic}",
+            ]
+            _compile_option_list += [
+                f"--custom-aiv-number={aiv}",
+            ]
 
         if force_disable_ffts(opt.target_arch):
             _compile_option_list += ["--disable-ffts"]
@@ -3202,7 +3210,7 @@ def ttir_to_npubin(mod, metadata, opt):
             ascend.ir.inline_void_simt_scopes_for_pure_simt(mod)
             # Pure-SIMT must observe the same post-layout TTIR as the Route
             # Model so the independent-row merge precedes AutoBlockify V1.
-            if opt.enable_ttir_layout_merge:
+            if getattr(opt, "enable_ttir_layout_merge", False):
                 _run_ttir_layout_merge(mod, metadata)
             else:
                 metadata["ttir_layout_merge_applied"] = False
@@ -3277,8 +3285,8 @@ def ttir_to_npubin(mod, metadata, opt):
                 _append_pure_simt_auto_blockify_options(_compile_option_list, metadata, opt)
             elif _is_auto_map_parallel_blocks_enabled() and not metadata.get("row_coalescing_applied", False):
                 _compile_option_list += ["--enable-auto-blockify-loop"]
-                if opt.superblock_factor > 1:
-                    _compile_option_list += [f"--super-block-factor={opt.superblock_factor}"]
+                if getattr(opt, "superblock_factor", None) > 1:
+                    _compile_option_list += [f"--super-block-factor={getattr(opt, 'superblock_factor', None)}"]
 
         npu_compiler_path, env = _get_npucompiler_path()
         selected_factor = _selected_npuir_superblock_factor(metadata, opt)
@@ -3364,8 +3372,8 @@ def ttir_to_npubin(mod, metadata, opt):
                 metadata["backend_resource_feedback"] = feedback
                 metadata["auto_simt_superblock_factor"] = chosen_factor
                 metadata["auto_simt_scope_report"] = updated_report
-                if opt.auto_simt_scope_dump:
-                    Path(opt.auto_simt_scope_dump).write_text(updated_report, encoding="utf-8", newline="\n")
+                if getattr(opt, "auto_simt_scope_dump", ""):
+                    Path(getattr(opt, "auto_simt_scope_dump", "")).write_text(updated_report, encoding="utf-8", newline="\n")
             post_backend_candidate = feedback.get("post_backend_selected_candidate", "all_simt_only")
             if post_backend_candidate != "all_simt_only":
                 route_neutral_ttir = metadata.get("auto_simt_route_neutral_ttir", "")
@@ -3398,8 +3406,8 @@ def ttir_to_npubin(mod, metadata, opt):
                 reroute_metadata.pop("auto_simt_route_neutral_ttir", None)
                 metadata.clear()
                 metadata.update(reroute_metadata)
-                if opt.auto_simt_scope_dump:
-                    Path(opt.auto_simt_scope_dump).write_text(metadata["auto_simt_scope_report"], encoding="utf-8",
+                if getattr(opt, "auto_simt_scope_dump", ""):
+                    Path(getattr(opt, "auto_simt_scope_dump", "")).write_text(metadata["auto_simt_scope_report"], encoding="utf-8",
                                                               newline="\n")
                 return rerouted_binary
             metadata.pop("auto_simt_route_neutral_ttir", None)

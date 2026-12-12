@@ -1,15 +1,28 @@
 // RUN: triton-opt %s --triton-memory-access --verify-each --split-input-file | FileCheck %s
 // RUN: triton-opt %s --triton-memory-access=compile-on-910-95=true --verify-each --split-input-file | FileCheck %s --check-prefix=BATCH
 
-// Keep both matrix dimensions for ND2NZ, even when the row origins are
-// computed in i32 and only the contiguous columns can be copied together.
-// A Cube load must not be tagged as a vector-only loop.
+// The width is the minimum legal pitch for one matrix view. Smaller,
+// zero and negative pitches keep the exact row origins.
 // CHECK-LABEL: tt.func public @matrix_rows
-// CHECK: arith.muli {{.*}} : tensor<16xi32>
-// CHECK: scf.for
+// CHECK: %[[PITCH:.*]] = arith.index_cast %arg1 : i32 to index
+// CHECK: %[[OK:.*]] = arith.cmpi sge, %[[PITCH]], %c16
+// CHECK: scf.if %[[OK]]
+// CHECK: %[[TILE:.*]] = memref.reinterpret_cast %arg0 {{.*}} sizes: [16, 16], strides: [%[[PITCH]], 1]
+// CHECK: memref.copy %[[TILE]], {{.*}} : memref<16x16xf16
+// CHECK: } else {
+// CHECK: scf.for %[[ROW:[^ ]+]] =
+// CHECK: memref.subview {{.*}}[%[[ROW]], 0] [1, 16]
 // CHECK: memref.copy {{.*}} : memref<1x16xf16{{.*}}> to memref<1x16xf16
 // CHECK-NOT: ExtractedLoadOrStore
+// CHECK-NOT: hivm.parallel_loop
 // CHECK: tt.dot
+// BATCH-LABEL: tt.func public @matrix_rows
+// BATCH: scf.if
+// BATCH: memref.copy {{.*}} : memref<16x16xf16
+// BATCH: } else {
+// BATCH: memref.copy {{.*}} : memref<1x16xf16
+// BATCH: } {hivm.parallel_loop}
+// BATCH: tt.dot
 tt.func public @matrix_rows(%p: !tt.ptr<f16>, %pitch: i32, %rhs: tensor<16x16xf16>, %acc: tensor<16x16xf32>) -> tensor<16x16xf32> {
   %i = tt.make_range {start = 0 : i32, end = 16 : i32} : tensor<16xi32>
   %s = tt.splat %pitch : i32 -> tensor<16xi32>
@@ -22,6 +35,43 @@ tt.func public @matrix_rows(%p: !tt.ptr<f16>, %pitch: i32, %rhs: tensor<16x16xf1
   %p0 = tt.addptr %base, %rr : tensor<16x16x!tt.ptr<f16>>, tensor<16x16xi32>
   %ptr = tt.addptr %p0, %cc : tensor<16x16x!tt.ptr<f16>>, tensor<16x16xi32>
   %v = tt.load %ptr : tensor<16x16x!tt.ptr<f16>>
+  %dot = tt.dot %v, %rhs, %acc : tensor<16x16xf16> * tensor<16x16xf16> -> tensor<16x16xf32>
+  tt.return %dot : tensor<16x16xf32>
+}
+
+// -----
+
+// An irregular row origin leaves the K stride intact. Only a unit
+// stride permits a row copy. Both branches retain the K tail padding.
+// CHECK-LABEL: tt.func public @matrix_inner_stride
+// CHECK: %[[STEP:.*]] = arith.index_cast %arg2 : i32 to index
+// CHECK: %[[UNIT:.*]] = arith.cmpi eq, %[[STEP]], %c1 : index
+// CHECK: scf.if %[[UNIT]] -> (tensor<16x16xf16>)
+// CHECK: memref.copy {{.*}} : memref<1x?xf16
+// CHECK: arith.select {{.*}}, %arg4
+// CHECK: } else {
+// CHECK: scf.for {{.*}} iter_args({{.*}} = %arg4)
+// CHECK: scf.for
+// CHECK: memref.load
+// CHECK: tensor.insert
+// CHECK-NOT: memref<1x1xf16
+// CHECK: tt.dot
+tt.func public @matrix_inner_stride(%p: !tt.ptr<f16>, %rows: tensor<16xi32>, %stride: i32, %k: i32, %pad: tensor<16x16xf16>, %rhs: tensor<16x16xf16>, %acc: tensor<16x16xf32>) -> tensor<16x16xf32> {
+  %i = tt.make_range {start = 0 : i32, end = 16 : i32} : tensor<16xi32>
+  %step = tt.splat %stride : i32 -> tensor<16xi32>
+  %cols = arith.muli %i, %step : tensor<16xi32>
+  %r = tt.expand_dims %rows {axis = 1 : i32} : tensor<16xi32> -> tensor<16x1xi32>
+  %rr = tt.broadcast %r : tensor<16x1xi32> -> tensor<16x16xi32>
+  %c = tt.expand_dims %cols {axis = 0 : i32} : tensor<16xi32> -> tensor<1x16xi32>
+  %cc = tt.broadcast %c : tensor<1x16xi32> -> tensor<16x16xi32>
+  %offset = arith.addi %rr, %cc : tensor<16x16xi32>
+  %base = tt.splat %p : !tt.ptr<f16> -> tensor<16x16x!tt.ptr<f16>>
+  %ptr = tt.addptr %base, %offset : tensor<16x16x!tt.ptr<f16>>, tensor<16x16xi32>
+  %limit = tt.splat %k : i32 -> tensor<16xi32>
+  %active = arith.cmpi slt, %i, %limit : tensor<16xi32>
+  %m = tt.expand_dims %active {axis = 0 : i32} : tensor<16xi1> -> tensor<1x16xi1>
+  %mask = tt.broadcast %m : tensor<1x16xi1> -> tensor<16x16xi1>
+  %v = tt.load %ptr, %mask, %pad : tensor<16x16x!tt.ptr<f16>>
   %dot = tt.dot %v, %rhs, %acc : tensor<16x16xf16> * tensor<16x16xf16> -> tensor<16x16xf32>
   tt.return %dot : tensor<16x16xf32>
 }

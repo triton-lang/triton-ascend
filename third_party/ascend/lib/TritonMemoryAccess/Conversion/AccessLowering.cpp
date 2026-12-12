@@ -27,6 +27,7 @@
 #include "TritonMemoryAccess/Utils/PtrAnalysisUtils.h"
 #include "Utils/Utils.h"
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
+#include "bishengir/Dialect/HIVM/IR/HIVMImpl.h"
 #include "mlir/Dialect/Arith/Utils/Utils.h"
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -475,13 +476,20 @@ Value initializeLoadBuffer(Value buffer, Value other, Location loc,
   return {};
 }
 
+enum class SliceKind { Vector, Matrix, ParallelRows };
+
 // DynamicCV groups vector accesses with their allocation and tensor result.
 // NPU IR also treats the marker as a promise that the loop runs on AIV.
 Value enterAccessLoop(Operation *op, Value lower, Value upper, Value step,
-                      ConversionPatternRewriter &rw, bool matrixRow = false) {
+                      ConversionPatternRewriter &rw,
+                      SliceKind kind = SliceKind::Vector) {
   auto loop = rw.create<scf::ForOp>(op->getLoc(), lower, upper, step);
-  if (!matrixRow && isa<LoadOp, StoreOp>(op))
-    loop->setAttr("ExtractedLoadOrStore", rw.getUnitAttr());
+  if (kind == SliceKind::Vector && isa<LoadOp, StoreOp>(op))
+    loop->setAttr(hivm::ExtractLoadStoreAttr, rw.getUnitAttr());
+  // The sub-block partitioner must split independent row iterations
+  // rather than the single-row GM view inside the loop.
+  if (kind == SliceKind::ParallelRows)
+    loop->setAttr("hivm.parallel_loop", rw.getUnitAttr());
   rw.setInsertionPointToStart(loop.getBody());
   return loop.getInductionVar();
 }
@@ -566,11 +574,55 @@ std::optional<int64_t> getRowPitch(const Access &access, unsigned axis,
   return pitch;
 }
 
+// Unit-stride rows can be transferred independently. A single memref for
+// the whole rectangle additionally requires a pitch at least as wide as
+// a row, even when reading repeated addresses is legal.
+bool hasDynamicRowPitch(const Access &access) {
+  auto tile = access.tile;
+  if (!tile || tile.getRank() != 2 || !tile.hasStaticShape() ||
+      tile.getDimSize(0) <= 1 || tile.getDimSize(1) <= 1 || access.residual ||
+      access.info.block || !access.isStructured())
+    return false;
+  const auto &axes = access.info.offsets.axes;
+  return isConstantIntValue(axes[1].stride, 1) &&
+         !getConstantIntValue(axes[0].stride);
+}
+
+enum class MatrixLoad { Rows, DynamicPitch, DynamicInner, Gather };
+
+std::optional<MatrixLoad> planMatrixLoad(LoadOp op, const Access &access,
+                                         bool regBase, int64_t rowRun) {
+  auto tile = access.tile;
+  if (!tile || tile.getRank() != 2 || !tile.hasStaticShape() ||
+      op.getIsVolatile() || !tile.getElementType().isIntOrFloat() ||
+      tile.getElementType().isInteger(1))
+    return std::nullopt;
+
+  const auto &offsets = access.info.offsets;
+  if (!op.getMask() && op.getBoundaryCheck().empty() &&
+      hasDynamicRowPitch(access))
+    return MatrixLoad::DynamicPitch;
+  if (regBase)
+    return std::nullopt;
+  // A single column is already one complete matrix row per iteration.
+  if (rowRun > 1 || tile.getDimSize(1) == 1 || access.residual ||
+      !op.getBoundaryCheck().empty())
+    return MatrixLoad::Rows;
+
+  // A non-affine outer axis (e.g. modulo) does not invalidate the inner
+  // stride. Check for a contiguous row before falling back to exact lanes.
+  if (access.info.hasScalarBase() && !access.info.block &&
+      offsets.axes.back().kind == ptr::AxisKind::Structured &&
+      !getConstantIntValue(offsets.axes.back().stride))
+    return MatrixLoad::DynamicInner;
+  return MatrixLoad::Gather;
+}
+
 template <typename Op>
-LogicalResult emitSlices(Op op, typename Op::Adaptor adaptor,
-                         const AccessFacts &facts, const Access &access,
-                         unsigned copyAxis, int64_t run, int64_t stride,
-                         bool matrixRow, ConversionPatternRewriter &rewriter) {
+FailureOr<Value>
+emitSlices(Op op, typename Op::Adaptor adaptor, const AccessFacts &facts,
+           const Access &access, unsigned copyAxis, int64_t run, int64_t stride,
+           SliceKind kind, ConversionPatternRewriter &rewriter) {
   auto tile = access.tile;
   auto *bounds = access.bounds;
   Value residual = access.residual;
@@ -649,7 +701,7 @@ LogicalResult emitSlices(Op op, typename Op::Adaptor adaptor,
     auto enterSliceLoop = [&](OpFoldResult start, OpFoldResult end,
                               OpFoldResult step) {
       return enterAccessLoop(op, index(start), index(end), index(step),
-                             rewriter, matrixRow);
+                             rewriter, kind);
     };
     SmallVector<Value> indices(tile.getRank());
     for (unsigned i = 0; i < tile.getRank(); ++i) {
@@ -696,9 +748,10 @@ LogicalResult emitSlices(Op op, typename Op::Adaptor adaptor,
       rewriter.setInsertionPointToStart(&guard.getThenRegion().front());
     }
     auto addr = getLaneAddress(access.info, facts, indices, loc, rewriter);
-    if (failed(addr))
-      return op.emitError(
-          "cannot materialize the first address of a memory slice");
+    if (failed(addr)) {
+      op.emitError("cannot materialize the first address of a memory slice");
+      return failure();
+    }
     SmallVector<OpFoldResult> offsets(indices.begin(), indices.end());
     SmallVector<OpFoldResult> sizes(tile.getRank(), one),
         strides(tile.getRank(), one);
@@ -723,11 +776,10 @@ LogicalResult emitSlices(Op op, typename Op::Adaptor adaptor,
               rewriter.create<bufferization::MaterializeInDestinationOp>(
                   loc, source, gm);
           store.setWritable(true);
-          rewriter.eraseOp(op);
-          return success();
+          return Value{};
         }
       }
-    } else if (matrixRow) {
+    } else if (kind != SliceKind::Vector) {
       gm = accessView(*addr, sizes, {run, 1}, loc, rewriter);
     } else {
       gm = accessView(*addr, {count}, {stride}, loc, rewriter);
@@ -749,11 +801,9 @@ LogicalResult emitSlices(Op op, typename Op::Adaptor adaptor,
     if (deferredOther)
       loaded = rewriter.create<arith::SelectOp>(loc, adaptor.getMask(), loaded,
                                                 deferredOther);
-    rewriter.replaceOp(op, loaded);
-  } else {
-    rewriter.eraseOp(op);
+    return loaded;
   }
-  return success();
+  return Value{};
 }
 
 template <typename Op>
@@ -955,6 +1005,129 @@ LogicalResult emitAtomicTile(Op op, typename Op::Adaptor adaptor,
   return success();
 }
 
+// A non-unit or unknown column stride cannot use a row transfer on
+// buffer-based targets. Assemble the active rectangle in a tensor so that
+// layout conversion never sees scalar stores into an NZ allocation.
+FailureOr<Value> gatherMatrix(LoadOp op, LoadOp::Adaptor adaptor,
+                              const AccessFacts &facts, const Access &access,
+                              ConversionPatternRewriter &rw) {
+  Location loc = op.getLoc();
+  auto tile = access.tile;
+  auto index = [&](OpFoldResult v) {
+    return getValueOrCreateConstantIndexOp(rw, loc, remapBound(v, rw));
+  };
+  Value zero = rw.create<arith::ConstantIndexOp>(loc, 0);
+  Value one = rw.create<arith::ConstantIndexOp>(loc, 1);
+  Value tensor = adaptor.getOther();
+  if (!tensor)
+    tensor =
+        rw.create<tensor::EmptyOp>(loc, tile.getShape(), tile.getElementType());
+
+  OpBuilder::InsertionGuard insertion(rw);
+  SmallVector<Value> indices;
+  SmallVector<scf::ForOp> loops;
+  for (auto [i, size] : llvm::enumerate(tile.getShape())) {
+    Value start = zero, end;
+    if (auto *bounds = access.bounds) {
+      start = index(bounds->offsets[i]);
+      end = rw.create<arith::AddIOp>(loc, start, index(bounds->dims[i]));
+    } else {
+      end = rw.create<arith::ConstantIndexOp>(loc, size);
+    }
+    auto loop = rw.create<scf::ForOp>(loc, start, end, one, ValueRange{tensor});
+    loop->setAttr(hivm::ExtractLoadStoreAttr, rw.getUnitAttr());
+    loops.push_back(loop);
+    rw.setInsertionPointToStart(loop.getBody());
+    indices.push_back(loop.getInductionVar());
+    tensor = loop.getRegionIterArgs().front();
+  }
+  auto addr = getLaneAddress(access.info, facts, indices, loc, rw);
+  if (failed(addr))
+    return failure();
+  auto value = emitLane(op, adaptor, *addr, indices, {}, false, rw);
+  if (failed(value))
+    return failure();
+  Value result = rw.create<tensor::InsertOp>(loc, *value, tensor, indices);
+  for (auto loop : llvm::reverse(loops)) {
+    rw.create<scf::YieldOp>(loc, result);
+    rw.setInsertionPointAfter(loop);
+    result = loop.getResult(0);
+  }
+  return result;
+}
+
+FailureOr<Value> copyTile(LoadOp op, LoadOp::Adaptor adaptor,
+                          const AccessFacts &facts, RankedTensorType tile,
+                          ConversionPatternRewriter &rw) {
+  auto view = materializeMemoryPointer(op.getPtr(), adaptor.getPtr(),
+                                       facts.pointers, rw);
+  if (failed(view))
+    return failure();
+  Location loc = op.getLoc();
+  Value buffer = rw.create<memref::AllocOp>(
+      loc, MemRefType::get(tile.getShape(), tile.getElementType()));
+  rw.create<memref::CopyOp>(loc, *view, buffer);
+  return rw.create<bufferization::ToTensorOp>(loc, tile, buffer, true, true)
+      .getResult();
+}
+
+// On buffer-based targets a direct matrix operand can be transferred on
+// Cube. Elementwise consumers and scaled operands read the tile on AIV
+// first. Only the latter should split independent rows between sub-blocks.
+bool hasVectorConsumers(LoadOp load) {
+  return llvm::all_of(load->getUses(), [](OpOperand &use) {
+    Operation *user = use.getOwner();
+    if (auto dot = dyn_cast<DotScaledOp>(user)) {
+      if (use.getOperandNumber() == 0)
+        return static_cast<bool>(dot.getAScale());
+      if (use.getOperandNumber() == 1)
+        return static_cast<bool>(dot.getBScale());
+    }
+    return user->hasTrait<OpTrait::Elementwise>();
+  });
+}
+
+FailureOr<Value> emitMatrixLoad(LoadOp op, LoadOp::Adaptor adaptor,
+                                const AccessFacts &facts, const Access &access,
+                                MatrixLoad plan, int64_t run, bool regBase,
+                                ConversionPatternRewriter &rw) {
+  auto rows = [&](int64_t width) {
+    bool parallel =
+        plan == MatrixLoad::DynamicPitch && (regBase || hasVectorConsumers(op));
+    auto kind = parallel ? SliceKind::ParallelRows : SliceKind::Matrix;
+    return emitSlices(op, adaptor, facts, access, 1, width, 1, kind, rw);
+  };
+  if (plan == MatrixLoad::Rows)
+    return rows(run);
+  auto gather = [&] { return gatherMatrix(op, adaptor, facts, access, rw); };
+  if (plan == MatrixLoad::Gather)
+    return gather();
+
+  Location loc = op.getLoc();
+  auto tile = access.tile;
+  bool pitched = plan == MatrixLoad::DynamicPitch;
+  int64_t width = tile.getDimSize(1);
+  const auto &axis = access.info.offsets.axes[pitched ? 0 : 1];
+  Value stride =
+      getValueOrCreateConstantIndexOp(rw, loc, remapBound(axis.stride, rw));
+  Value limit = rw.create<arith::ConstantIndexOp>(loc, pitched ? width : 1);
+  auto cmp = pitched ? arith::CmpIPredicate::sge : arith::CmpIPredicate::eq;
+  Value legal = rw.create<arith::CmpIOp>(loc, cmp, stride, limit);
+  auto choice = rw.create<scf::IfOp>(loc, TypeRange{tile}, legal, true);
+  OpBuilder::InsertionGuard guard(rw);
+  rw.setInsertionPointToStart(choice.thenBlock());
+  auto fast = pitched ? copyTile(op, adaptor, facts, tile, rw) : rows(width);
+  if (failed(fast))
+    return failure();
+  rw.create<scf::YieldOp>(loc, *fast);
+  rw.setInsertionPointToStart(choice.elseBlock());
+  auto fallback = pitched ? rows(width) : gather();
+  if (failed(fallback))
+    return failure();
+  rw.create<scf::YieldOp>(loc, *fallback);
+  return choice.getResult(0);
+}
+
 // Only positive strides use a DMA view. A zero stride reads one address
 // once, and negative strides use the original lane addresses.
 LogicalResult emitDynamicStrideLoad(LoadOp op, LoadOp::Adaptor adaptor,
@@ -977,16 +1150,10 @@ LogicalResult emitDynamicStrideLoad(LoadOp op, LoadOp::Adaptor adaptor,
   {
     OpBuilder::InsertionGuard guard(rw);
     rw.setInsertionPointToStart(choice.thenBlock());
-    auto view = materializeMemoryPointer(op.getPtr(), adaptor.getPtr(),
-                                         facts.pointers, rw);
-    if (failed(view))
+    auto copied = copyTile(op, adaptor, facts, tile, rw);
+    if (failed(copied))
       return failure();
-    Value buffer = rw.create<memref::AllocOp>(
-        loc, MemRefType::get(tile.getShape(), tile.getElementType()));
-    rw.create<memref::CopyOp>(loc, *view, buffer);
-    Value copied =
-        rw.create<bufferization::ToTensorOp>(loc, tile, buffer, true, true);
-    rw.create<scf::YieldOp>(loc, copied);
+    rw.create<scf::YieldOp>(loc, *copied);
 
     rw.setInsertionPointToStart(choice.elseBlock());
     auto firstAddr = getLaneAddress(access.info, facts, zero, loc, rw);
@@ -1191,23 +1358,29 @@ private:
     bool rowCopy = run > 1 && rowMask &&
                    (op.getBoundaryCheck().empty() || info.block) &&
                    !tile.getElementType().isInteger(1);
+    auto finish = [&](FailureOr<Value> result) -> LogicalResult {
+      if (failed(result))
+        return failure();
+      if constexpr (std::is_same_v<Op, LoadOp>)
+        rewriter.replaceOp(op, *result);
+      else
+        rewriter.eraseOp(op);
+      return success();
+    };
     if constexpr (std::is_same_v<Op, LoadOp>) {
       rowCopy &= !op.getIsVolatile();
-      // The layout pass can turn a matrix buffer into NZ. Even a single
-      // element must use a matrix copy, as a scalar store cannot follow
-      // the change in rank. Keep the original predicate on such lanes.
-      if (!singleAiv && !compileOn91095 && tile && tile.getRank() == 2 &&
-          tile.hasStaticShape() && !op.getIsVolatile() &&
-          tile.getElementType().isIntOrFloat() &&
-          !tile.getElementType().isInteger(1))
-        return emitSlices(op, adaptor, facts, access, 1, rowCopy ? run : 1, 1,
-                          /*matrixRow=*/true, rewriter);
+      if (!singleAiv) {
+        int64_t width = rowCopy ? run : 1;
+        if (auto matrix = planMatrixLoad(op, access, compileOn91095, width))
+          return finish(emitMatrixLoad(op, adaptor, facts, access, *matrix,
+                                       width, compileOn91095, rewriter));
+      }
     }
     if (rowCopy &&
         (!canIndirect ||
          reachesTemplateThreshold(info.offsets, tile.getElementType(), run)))
-      return emitSlices(op, adaptor, facts, access, tile.getRank() - 1, run, 1,
-                        /*matrixRow=*/false, rewriter);
+      return finish(emitSlices(op, adaptor, facts, access, tile.getRank() - 1,
+                               run, 1, SliceKind::Vector, rewriter));
     // A predicate that is invariant along an outer axis can guard a
     // strided slice, even when it varies along the contiguous inner axis.
     // Leave row-invariant masks to the profitability decision above. Only
@@ -1228,9 +1401,9 @@ private:
           continue;
         auto stride = getConstantIntValue(axes[axis].stride);
         if (stride && *stride > 0)
-          return emitSlices(op, adaptor, facts, access, axis,
-                            tile.getDimSize(axis), *stride, /*matrixRow=*/false,
-                            rewriter);
+          return finish(emitSlices(op, adaptor, facts, access, axis,
+                                   tile.getDimSize(axis), *stride,
+                                   SliceKind::Vector, rewriter));
       }
     }
     if (canIndirect)

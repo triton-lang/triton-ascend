@@ -510,14 +510,16 @@ def make_ttir(mod, metadata, opt):
         if batch_matmul is None and not opt.target_arch.startswith("Ascend950"):
             batch_matmul = False
         report = dict(
-            rewrite(mod, getattr(opt, "block_batching_factor", None), opt.block_batching_axis, layout_policy, cv, cv and batch_matmul))
+            rewrite(mod, getattr(opt, "block_batching_factor", None), opt.block_batching_axis, layout_policy, cv, cv
+                    and batch_matmul))
         # Selection is done; hivmc rejects hacc.* module attrs it does not know.
         _remove_attr = getattr(ascend.ir, "remove_attr", None)
         if _remove_attr is not None:
             _remove_attr(mod, "hacc.block_batching_grid")
         if report.get("implementation_version") != opt.block_batching_implementation:
             raise BatchCompileError("REWRITER_IMPLEMENTATION_MISMATCH", stage="ttir")
-        if report.get("lane_width") != getattr(opt, "block_batching_factor", None) and report["compile_status"] == "REWRITTEN":
+        if report.get("lane_width") != getattr(opt, "block_batching_factor",
+                                               None) and report["compile_status"] == "REWRITTEN":
             raise BatchCompileError("CANDIDATE_LAYOUT_MISMATCH", stage="ttir")
         # Retain native evidence even when admission fails before layout.
         report["computation"] = json.loads(report.pop("computation_json", "") or "{}")
@@ -1416,7 +1418,8 @@ def _run_cpp_simd_simt_costmodel(mod, metadata, opt, analysis_ttir_code: str = "
     if mode == "off" or metadata.get("compile_mode") != "simd_simt":
         return "backend_default"
 
-    profile = getattr(opt, "auto_simt_model_profile", "") or str(_costmodel_profiles_dir() / _default_auto_simt_profile_name(opt.arch))
+    profile = getattr(opt, "auto_simt_model_profile", "") or str(
+        _costmodel_profiles_dir() / _default_auto_simt_profile_name(opt.arch))
     pm = ir.pass_manager(mod.context)
     pm.enable_debug()
     capability_json = metadata.get("route_transform_capability")
@@ -1694,7 +1697,8 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=True):
         auto_blockify_v1_enabled = metadata.get("auto_blockify_v1_enabled")
         if auto_blockify_v1_enabled is None:
             auto_blockify_v1_enabled = _resolve_auto_blockify_v1_policy(str(mod), metadata, opt)
-        selected_superblock_factor = metadata.get("auto_simt_superblock_factor", getattr(opt, "superblock_factor", None))
+        selected_superblock_factor = metadata.get("auto_simt_superblock_factor",
+                                                  getattr(opt, "superblock_factor", None))
         if (opt.enable_ta_auto_blockify_v1 and auto_blockify_v1_enabled
                 and metadata.get("ta_auto_blockify_v1_materialized", False)):
             _refine_ta_auto_blockify_v1_superblock(mod, metadata, selected_superblock_factor)
@@ -3373,7 +3377,8 @@ def ttir_to_npubin(mod, metadata, opt):
                 metadata["auto_simt_superblock_factor"] = chosen_factor
                 metadata["auto_simt_scope_report"] = updated_report
                 if getattr(opt, "auto_simt_scope_dump", ""):
-                    Path(getattr(opt, "auto_simt_scope_dump", "")).write_text(updated_report, encoding="utf-8", newline="\n")
+                    Path(getattr(opt, "auto_simt_scope_dump", "")).write_text(updated_report, encoding="utf-8",
+                                                                              newline="\n")
             post_backend_candidate = feedback.get("post_backend_selected_candidate", "all_simt_only")
             if post_backend_candidate != "all_simt_only":
                 route_neutral_ttir = metadata.get("auto_simt_route_neutral_ttir", "")
@@ -3407,8 +3412,8 @@ def ttir_to_npubin(mod, metadata, opt):
                 metadata.clear()
                 metadata.update(reroute_metadata)
                 if getattr(opt, "auto_simt_scope_dump", ""):
-                    Path(getattr(opt, "auto_simt_scope_dump", "")).write_text(metadata["auto_simt_scope_report"], encoding="utf-8",
-                                                              newline="\n")
+                    Path(getattr(opt, "auto_simt_scope_dump", "")).write_text(metadata["auto_simt_scope_report"],
+                                                                              encoding="utf-8", newline="\n")
                 return rerouted_binary
             metadata.pop("auto_simt_route_neutral_ttir", None)
             return chosen_binary

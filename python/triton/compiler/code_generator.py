@@ -543,6 +543,12 @@ class CodeGenerator(ast.NodeVisitor):
 
     # By design, only non-kernel functions can return
     def visit_Return(self, node):
+        if self.is_kernel and node.value is not None:
+            raise self._unsupported(
+                node,
+                "returning values from a kernel is not supported; "
+                "write the result with tl.store instead",
+            )
         ret_value = self.visit(node.value)
         handles = []
 

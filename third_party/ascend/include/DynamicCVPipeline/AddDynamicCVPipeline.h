@@ -40,7 +40,7 @@ using namespace mlir;
 #define GEN_PASS_DEF_ADDDYNAMICCVPIPELINE
 #include "ascend/include/DynamicCVPipeline/Passes.h.inc"
 
-extern bool compileOn91095Flag;
+extern thread_local bool compileOn91095Flag;
 
 namespace mlir {
 namespace triton {

@@ -1,4 +1,4 @@
-// RUN: triton-opt --triton-to-linalg --verify-each --split-input-file %s | FileCheck %s
+// RUN: triton-opt --triton-memory-access --triton-to-linalg --verify-each --split-input-file %s | FileCheck %s
 
 // Keep the address origin separate from the tile intersection: only the GM
 // view uses the nonnegative coordinate, while UB lanes retain the original
@@ -101,14 +101,34 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
 // The zero-stride load reads its one address into the same four logical lanes.
 // Bounds depend on coordinates even when the physical stride is zero.
 // CHECK-LABEL: func.func @nonpositive_strides
+// CHECK-SAME: %[[SRC:[^ ,]+]]: memref<?xf32>
+// CHECK-SAME: %[[BROADCAST:[^ ,]+]]: memref<?xf32>
+// CHECK-DAG: %[[ZERO:.*]] = arith.constant 0 : index
+// CHECK-DAG: %[[ONE:.*]] = arith.constant 1 : index
+// CHECK-DAG: %[[FOUR:.*]] = arith.constant 4 : index
+// CHECK-DAG: %[[EIGHT:.*]] = arith.constant 8 : index
+// CHECK-DAG: %[[MINUS_TWO:.*]] = arith.constant -2 : index
+// CHECK-DAG: %[[ZERO_F32:.*]] = arith.constant 0.000000e+00 : f32
 // CHECK: %[[NEG:.*]] = memref.reinterpret_cast {{.*}} to offset: [31], sizes: [8], strides: [-2]
-// CHECK: %[[ZERO:.*]] = memref.reinterpret_cast {{.*}} to offset: [0], sizes: [8], strides: [0]
 // CHECK: %[[NEG_GM:.*]] = memref.subview %[[NEG]][0] [4] [1]
 // CHECK: %[[NEG_UB:.*]] = memref.subview %{{.*}}[2] [4] [1]
 // CHECK: memref.copy %[[NEG_GM]], %[[NEG_UB]]
-// CHECK: %[[ZERO_GM:.*]] = memref.subview %[[ZERO]][0] [4] [1]
-// CHECK: %[[ZERO_UB:.*]] = memref.subview %{{.*}}[2] [4] [1]
-// CHECK: memref.copy %[[ZERO_GM]], %[[ZERO_UB]]
+// CHECK: %[[NEG_VALUES:.*]] = bufferization.to_tensor
+// CHECK: %[[BUFFER:.*]] = memref.alloc() : memref<8xf32>
+// CHECK: scf.for %[[IV:[^ ]+]] = %[[ZERO]] to %[[EIGHT]] step %[[ONE]]
+// CHECK: %[[COORD:.*]] = arith.addi %[[IV]], %[[MINUS_TWO]] : index
+// CHECK: %[[LOWER:.*]] = arith.cmpi sge, %[[COORD]], %[[ZERO]] : index
+// CHECK: %[[UPPER:.*]] = arith.cmpi slt, %[[COORD]], %[[FOUR]] : index
+// CHECK: %[[ACTIVE:.*]] = arith.andi %[[LOWER]], %[[UPPER]] : i1
+// CHECK: %[[VALUE:.*]] = scf.if %[[ACTIVE]] -> (f32) {
+// CHECK: %[[VIEW:.*]] = memref.reinterpret_cast %[[BROADCAST]] to offset: [%[[ZERO]]], sizes: [1], strides: [1]
+// CHECK: %[[LOADED:.*]] = memref.load %[[VIEW]][%[[ZERO]]]
+// CHECK: scf.yield %[[LOADED]] : f32
+// CHECK: } else {
+// CHECK-NEXT: scf.yield %[[ZERO_F32]] : f32
+// CHECK: memref.store %[[VALUE]], %[[BUFFER]][%[[IV]]]
+// CHECK: %[[BROADCAST_VALUES:.*]] = bufferization.to_tensor %[[BUFFER]]
+// CHECK: arith.addf %[[NEG_VALUES]], %[[BROADCAST_VALUES]]
 module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
   tt.func public @nonpositive_strides(%src: !tt.ptr<f32>, %broadcast: !tt.ptr<f32>, %dst: !tt.ptr<f32>) {
     %parent = arith.constant 4 : i64

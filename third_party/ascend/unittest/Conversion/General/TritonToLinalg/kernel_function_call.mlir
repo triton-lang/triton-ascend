@@ -1,5 +1,5 @@
-// RUN: triton-opt --triton-to-linalg --split-input-file %s | FileCheck %s
-// RUN: triton-opt --triton-to-linalg --split-input-file %s 2>&1 | FileCheck %s --check-prefix=WARN
+// RUN: triton-opt --triton-memory-access --triton-to-linalg --split-input-file %s | FileCheck %s
+// RUN: triton-opt --triton-memory-access --triton-to-linalg --split-input-file %s 2>&1 | FileCheck %s --check-prefix=WARN
 
 // Unit tests for kernel-function-call lowering in TritonToLinalg:
 // tt.call with multiple results / tensor results / noinline callees, and the
@@ -102,8 +102,8 @@ tt.func private @helper_mb(%p: !tt.ptr<i32>, %cond: i32) -> tensor<8xi32> attrib
 // -----
 // Case 4: an early-return callee (multiple return points flattened into
 // scf.if by the frontend) without the noinline attribute: the call also
-// survives the frontend inliner in a bare --triton-to-linalg run and is
-// inlined here, with the tensor result flowing through the scf.if into the
+// survives the frontend inliner and is
+// inlined during memory lowering, with its tensor result flowing through the scf.if into the
 // single kernel function.
 
 // CHECK-LABEL: func.func @kernel_early_ret

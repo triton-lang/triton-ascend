@@ -49,11 +49,12 @@ def _adapter(compiled, kernel_name):
 
 
 def _assert_simd(compiled, kernel_name):
-    """No SIMT fallback; the discrete part is folded into arith.select."""
+    """Use guarded memory copies; inactive rows perform no GM access."""
     adapter = _adapter(compiled, kernel_name)
     assert "indirect_load" not in adapter, f"{kernel_name}: fell back to indirect_load"
     assert "indirect_store" not in adapter, f"{kernel_name}: fell back to indirect_store"
-    assert "arith.select" in adapter, f"{kernel_name}: discrete part was not folded into select"
+    assert "scf.if" in adapter, f"{kernel_name}: missing access predicate guard"
+    assert "memref.copy" in adapter, f"{kernel_name}: missing structured slice copy"
     return adapter
 
 
@@ -245,7 +246,7 @@ def _axis_continuous_mask_load_kernel(
     slot = tl.load(idx_ptr + g, mask=valid, other=0)
     valid = valid & (slot >= 0)
 
-    # Axis-continuous 2D load: ptr structured along g, mask constant along g.
+    # The predicate varies along g and is invariant along the strided k axis.
     kv0 = tl.load(
         kv_ptr + k_offs[:, None] * G + g[None, :],
         mask=valid[None, :],
@@ -259,7 +260,7 @@ def _axis_continuous_mask_load_kernel(
     (64, 128),
 ])
 def test_axis_continuous_mask_load(G, BLOCK_K):
-    """Control: a continuous mask must keep using the structured path."""
+    """A column predicate can guard a structured strided column copy."""
     torch.manual_seed(0)
     kv = torch.randn(BLOCK_K, G, dtype=torch.float16, device="npu")
     idx = torch.randint(0, G, (G, ), dtype=torch.int32, device="npu")

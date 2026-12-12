@@ -1,6 +1,6 @@
-// RUN: triton-opt %s --triton-to-linalg='named-ops=true' -verify-each | FileCheck %s
-// RUN: triton-opt %s --triton-to-linalg -verify-each | FileCheck %s
-// RUN: sed 's/Ascend910B2/Ascend950PR_9579/' %s | triton-opt --triton-to-linalg='named-ops=true compile-on-910-95=true' -verify-each | FileCheck %s
+// RUN: triton-opt %s --triton-memory-access --triton-to-linalg=named-ops=true -verify-each | FileCheck %s --check-prefixes=CHECK,SCALAR
+// RUN: triton-opt %s --triton-memory-access --triton-to-linalg -verify-each | FileCheck %s --check-prefixes=CHECK,SCALAR
+// RUN: sed 's/Ascend910B2/Ascend950PR_9579/' %s | triton-opt --triton-memory-access=compile-on-910-95=true '--triton-to-linalg=named-ops=true compile-on-910-95=true' -verify-each | FileCheck %s --check-prefixes=CHECK,REGBASE
 
 module attributes {hacc.target = #hacc.target<"Ascend910B2">} {
   // Inductor embedding pattern: a boolean is numerical address data, not a
@@ -13,9 +13,10 @@ module attributes {hacc.target = #hacc.target<"Ascend910B2">} {
   // CHECK: %[[COUNT64:.*]] = arith.extsi %[[SELECTED]] : tensor<1xi32> to tensor<1xi64>
   // CHECK: %[[ROW:.*]] = arith.addi %[[COUNT64]], %{{.*}} : tensor<1xi64>
   // CHECK: %[[OFFSET:.*]] = arith.muli %[[ROW]], %{{.*}} : tensor<1xi64>
-  // CHECK: %[[VALUE:.*]] = tensor.extract %[[OFFSET]][%{{.*}}] : tensor<1xi64>
+  // CHECK: %[[VALUE:.*]] = tensor.extract %[[OFFSET]][%c0] : tensor<1xi64>
   // CHECK: %[[INDEX:.*]] = arith.index_cast %[[VALUE]] : i64 to index
-  // CHECK: memref.reinterpret_cast %{{.*}} to offset: [%[[INDEX]]]
+  // CHECK: %[[SRC:.*]] = memref.reinterpret_cast %arg4 to offset: [%[[INDEX]]], sizes: [8], strides: [1]
+  // CHECK: memref.copy %[[SRC]],
   // CHECK: return
   tt.func public @cmp_extui_row_offset(%tokens: !tt.ptr<i64>, %counts: !tt.ptr<i64>, %data: !tt.ptr<f32>, %output: !tt.ptr<f32>) {
     %pad = arith.constant dense<2047> : tensor<1xi64>
@@ -69,11 +70,12 @@ module attributes {hacc.target = #hacc.target<"Ascend910B2">} {
   // CHECK-LABEL: func.func @cmp_extui_vector_offset(
   // Scalarization uses i64 offsets; the extension must still be unsigned.
   // CHECK: %[[WIDE:.*]] = arith.extui %{{.*}} : tensor<8xi1> to tensor<8xi64>
-  // CHECK: scf.for %[[IV:[^ ]+]] =
-  // CHECK: %[[VALUE:.*]] = tensor.extract %[[WIDE]][%[[IV]]] : tensor<8xi64>
-  // CHECK: %[[INDEX:.*]] = arith.index_cast %[[VALUE]] : i64 to index
-  // CHECK: memref.reinterpret_cast %{{.*}} to offset: [%[[INDEX]]]
-  // CHECK: memref.load
+  // SCALAR: scf.for %[[IV:[^ ]+]] =
+  // SCALAR: %[[VALUE:.*]] = tensor.extract %[[WIDE]][%[[IV]]] : tensor<8xi64>
+  // SCALAR: %[[INDEX:.*]] = arith.index_cast %[[VALUE]] : i64 to index
+  // SCALAR: memref.reinterpret_cast %{{.*}} to offset: [%[[INDEX]]]
+  // SCALAR: memref.load
+  // REGBASE: call @triton_indirect_load{{[^(]*}}(%{{[^,]+}}, %[[WIDE]]) {{.*}}(memref<?xi32>, tensor<8xi64>) -> tensor<8xi32>
   // CHECK: return
   tt.func public @cmp_extui_vector_offset(%indices: !tt.ptr<i32>, %data: !tt.ptr<i32>, %output: !tt.ptr<i32>) {
     %zero = arith.constant dense<0> : tensor<8xi32>
@@ -94,11 +96,12 @@ module attributes {hacc.target = #hacc.target<"Ascend910B2">} {
 
   // CHECK-LABEL: func.func @unsigned_vector_offset(
   // CHECK: %[[WIDE:.*]] = arith.extui %{{.*}} : tensor<8xi8> to tensor<8xi64>
-  // CHECK: scf.for %[[IV:[^ ]+]] =
-  // CHECK: %[[VALUE:.*]] = tensor.extract %[[WIDE]][%[[IV]]] : tensor<8xi64>
-  // CHECK: %[[INDEX:.*]] = arith.index_cast %[[VALUE]] : i64 to index
-  // CHECK: memref.reinterpret_cast %{{.*}} to offset: [%[[INDEX]]]
-  // CHECK: memref.load
+  // SCALAR: scf.for %[[IV:[^ ]+]] =
+  // SCALAR: %[[VALUE:.*]] = tensor.extract %[[WIDE]][%[[IV]]] : tensor<8xi64>
+  // SCALAR: %[[INDEX:.*]] = arith.index_cast %[[VALUE]] : i64 to index
+  // SCALAR: memref.reinterpret_cast %{{.*}} to offset: [%[[INDEX]]]
+  // SCALAR: memref.load
+  // REGBASE: call @triton_indirect_load{{[^(]*}}(%{{[^,]+}}, %[[WIDE]]) {{.*}}(memref<?xi32>, tensor<8xi64>) -> tensor<8xi32>
   // CHECK: return
   tt.func public @unsigned_vector_offset(%indices: !tt.ptr<i8>, %data: !tt.ptr<i32>, %output: !tt.ptr<i32>) {
     %range = tt.make_range {start = 0 : i32, end = 8 : i32} : tensor<8xi32>

@@ -1,15 +1,22 @@
-// RUN: triton-opt --discrete-mask-access-conversion --triton-to-unstructure "--triton-to-linalg=global-kernel=false named-ops=True" --split-input-file %s | FileCheck %s
+// RUN: triton-opt --triton-memory-access '--triton-to-linalg=global-kernel=false named-ops=True' --split-input-file %s | FileCheck %s
+// RUN: triton-opt %s --triton-memory-access --bubble-up-operation --triton-to-linalg --split-input-file --verify-each | FileCheck %s --check-prefix=DYNAMIC
+// DYNAMIC-LABEL: func.func @load_other_mask(
+// DYNAMIC: tensor.extract_slice {{.*}} [1] : tensor<128xf32> to tensor<?xf32>
+// DYNAMIC: bufferization.materialize_in_destination
 
 // Case 1: other = uitofp(mask) -> select(mask, loaded, zeros)
 // CHECK-LABEL: func.func @load_other_mask
-// CHECK: %[[CST:.*]] = arith.constant 0.000000e+00 : f32
-// CHECK: %[[MASK:.*]] = arith.cmpi slt
+// Both accesses use the same active prefix; inactive padding is never stored.
+// CHECK: %[[COUNT:.*]] = arith.subi %{{.*}}, %{{.*}} : index
 // CHECK: %[[ALLOC:.*]] = memref.alloc() : memref<128xf32>
-// CHECK: memref.copy
+// CHECK: %[[SRC:.*]] = memref.subview %{{.*}}[0] [%[[COUNT]]] [1]
+// CHECK: %[[DST:.*]] = memref.subview %[[ALLOC]][0] [%[[COUNT]]] [1]
+// CHECK: memref.copy %[[SRC]], %[[DST]]
 // CHECK: %[[LOADED:.*]] = bufferization.to_tensor %[[ALLOC]]
-// CHECK: linalg.fill ins(%[[CST]] : f32)
-// CHECK: arith.select %[[MASK]], %[[LOADED]], {{.*}}
-// CHECK-NOT: tensor.insert_slice
+// CHECK: %[[VALID:.*]] = tensor.extract_slice %[[LOADED]][0] [%[[COUNT]]] [1]
+// CHECK: %[[OUT:.*]] = memref.subview %{{.*}}[0] [%[[COUNT]]] [1]
+// CHECK: bufferization.materialize_in_destination %[[VALID]] in writable %[[OUT]]
+// CHECK: return
 
 module attributes {hacc.target = #hacc.target<"Ascend910B4">} {
   tt.func public @load_other_mask(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %arg2: i32) attributes {noinline = false} {
@@ -36,14 +43,17 @@ module attributes {hacc.target = #hacc.target<"Ascend910B4">} {
 
 // Case 1b: other = extui(mask) for int8 — same select with zeros.
 // CHECK-LABEL: func.func @load_other_mask_i8
-// CHECK: %[[CST:.*]] = arith.constant 0 : i8
-// CHECK: %[[MASK:.*]] = arith.cmpi slt
+// Both accesses use the same active prefix; inactive padding is never stored.
+// CHECK: %[[COUNT:.*]] = arith.subi %{{.*}}, %{{.*}} : index
 // CHECK: %[[ALLOC:.*]] = memref.alloc() : memref<128xi8>
-// CHECK: memref.copy
+// CHECK: %[[SRC:.*]] = memref.subview %{{.*}}[0] [%[[COUNT]]] [1]
+// CHECK: %[[DST:.*]] = memref.subview %[[ALLOC]][0] [%[[COUNT]]] [1]
+// CHECK: memref.copy %[[SRC]], %[[DST]]
 // CHECK: %[[LOADED:.*]] = bufferization.to_tensor %[[ALLOC]]
-// CHECK: linalg.fill ins(%[[CST]] : i8)
-// CHECK: arith.select %[[MASK]], %[[LOADED]], {{.*}}
-// CHECK-NOT: tensor.insert_slice
+// CHECK: %[[VALID:.*]] = tensor.extract_slice %[[LOADED]][0] [%[[COUNT]]] [1]
+// CHECK: %[[OUT:.*]] = memref.subview %{{.*}}[0] [%[[COUNT]]] [1]
+// CHECK: bufferization.materialize_in_destination %[[VALID]] in writable %[[OUT]]
+// CHECK: return
 
 module attributes {hacc.target = #hacc.target<"Ascend910B4">} {
   tt.func public @load_other_mask_i8(%arg0: !tt.ptr<i8> {tt.divisibility = 16 : i32}, %arg1: !tt.ptr<i8> {tt.divisibility = 16 : i32}, %arg2: i32) attributes {noinline = false} {
@@ -70,14 +80,17 @@ module attributes {hacc.target = #hacc.target<"Ascend910B4">} {
 
 // Case 2: other = prior full load tensor -> select(mask, loaded, other)
 // CHECK-LABEL: func.func @load_other_tensor
-// CHECK: %[[MASK:.*]] = arith.cmpi slt
+// The full output retains the other tensor outside the loaded prefix.
+// CHECK: %[[COUNT:.*]] = arith.subi %{{.*}}, %{{.*}} : index
 // CHECK: memref.copy
 // CHECK: %[[OTHER:.*]] = bufferization.to_tensor
 // CHECK: %[[ALLOC:.*]] = memref.alloc() : memref<128xf32>
 // CHECK: memref.copy
 // CHECK: %[[LOADED:.*]] = bufferization.to_tensor %[[ALLOC]]
-// CHECK: arith.select %[[MASK]], %[[LOADED]], %[[OTHER]]
-// CHECK-NOT: tensor.insert_slice
+// CHECK: %[[VALID:.*]] = tensor.extract_slice %[[LOADED]][0] [%[[COUNT]]] [1]
+// CHECK: %[[RESULT:.*]] = tensor.insert_slice %[[VALID]] into %[[OTHER]][0] [%[[COUNT]]] [1]
+// CHECK: bufferization.materialize_in_destination %[[RESULT]]
+// CHECK: return
 
 module attributes {hacc.target = #hacc.target<"Ascend910B4">} {
   tt.func public @load_other_tensor(%in_ptr: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %out_ptr: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %fill_ptr: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %N: i32) attributes {noinline = false} {
@@ -100,6 +113,29 @@ module attributes {hacc.target = #hacc.target<"Ascend910B4">} {
     tt.store %14, %12 : tensor<128x!tt.ptr<f32>>
     tt.return
   }
+}
+
+// -----
+
+// A partial int8 load must not zero-pad the inactive tail of the other load.
+// CHECK-LABEL: func.func @load_other_tensor_i8(
+// CHECK: %[[OTHER:.*]] = bufferization.to_tensor
+// CHECK: memref.copy
+// CHECK: %[[LOADED:.*]] = bufferization.to_tensor
+// CHECK-NOT: tensor.insert_slice
+// CHECK: arith.select {{.*}}, %[[LOADED]], %[[OTHER]]
+// CHECK: return
+tt.func public @load_other_tensor_i8(%src: !tt.ptr<i8>, %fill: !tt.ptr<i8>, %n: i32) -> tensor<128xi8> {
+  %i = tt.make_range {start = 0 : i32, end = 128 : i32} : tensor<128xi32>
+  %limit = tt.splat %n : i32 -> tensor<128xi32>
+  %mask = arith.cmpi slt, %i, %limit : tensor<128xi32>
+  %fb = tt.splat %fill : !tt.ptr<i8> -> tensor<128x!tt.ptr<i8>>
+  %fp = tt.addptr %fb, %i : tensor<128x!tt.ptr<i8>>, tensor<128xi32>
+  %other = tt.load %fp : tensor<128x!tt.ptr<i8>>
+  %base = tt.splat %src : !tt.ptr<i8> -> tensor<128x!tt.ptr<i8>>
+  %ptr = tt.addptr %base, %i : tensor<128x!tt.ptr<i8>>, tensor<128xi32>
+  %v = tt.load %ptr, %mask, %other : tensor<128x!tt.ptr<i8>>
+  tt.return %v : tensor<128xi8>
 }
 
 // -----
@@ -136,14 +172,27 @@ module attributes {hacc.target = #hacc.target<"Ascend910B4">} {
 // -----
 
 // Case 4: discrete mask (offs % 2 == 0) + other = prior tensor.
-// Unstructure rewrites the marked load to full load + arith.select.
+// The residual predicate guards each actual load; inactive lanes keep other.
 // CHECK-LABEL: func.func @load_other_tensor_discrete_mask
-// CHECK: memref.copy
-// CHECK: %[[OTHER:.*]] = bufferization.to_tensor
-// CHECK: memref.copy
-// CHECK: %[[LOADED:.*]] = bufferization.to_tensor
-// CHECK: arith.select {{.*}}, %[[LOADED]], %[[OTHER]]
-// CHECK-NOT: tensor.insert_slice
+// CHECK: %[[MASK:.*]] = arith.cmpi eq, {{.*}} : tensor<128xi32>
+// CHECK: %[[MASK8:.*]] = arith.extui %[[MASK]] : tensor<128xi1> to tensor<128xi8>
+// CHECK: %[[OTHER_VIEW:.*]] = memref.reinterpret_cast %arg4 {{.*}}sizes: [128], strides: [1]
+// CHECK: memref.copy %[[OTHER_VIEW]], %[[OTHER_BUF:[a-zA-Z0-9_]+]]
+// CHECK: %[[OTHER:.*]] = bufferization.to_tensor %[[OTHER_BUF]]
+// CHECK: %[[BUF:.*]] = memref.alloc() : memref<128xf32>
+// CHECK: scf.for %[[I:.*]] = %c0 to %c128 step %c1
+// CHECK: %[[BYTE:.*]] = tensor.extract %[[MASK8]][%[[I]]] : tensor<128xi8>
+// CHECK: %[[ACTIVE:.*]] = arith.trunci %[[BYTE]] : i8 to i1
+// CHECK: %[[VALUE:.*]] = scf.if %[[ACTIVE]] -> (f32)
+// CHECK: %[[INPUT:.*]] = memref.reinterpret_cast %arg2 {{.*}}sizes: [1], strides: [1]
+// CHECK: %[[READ:.*]] = memref.load %[[INPUT]][%c0]
+// CHECK: scf.yield %[[READ]] : f32
+// CHECK: } else {
+// CHECK-NEXT: %[[FALLBACK:.*]] = tensor.extract %[[OTHER]][%[[I]]] : tensor<128xf32>
+// CHECK-NEXT: scf.yield %[[FALLBACK]] : f32
+// CHECK: memref.store %[[VALUE]], %[[BUF]][%[[I]]]
+// CHECK: %[[RESULT:.*]] = bufferization.to_tensor %[[BUF]]
+// CHECK: bufferization.materialize_in_destination %[[RESULT]] in writable
 
 module attributes {hacc.target = #hacc.target<"Ascend910B4">} {
   tt.func public @load_other_tensor_discrete_mask(%in_ptr: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %out_ptr: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %other_ptr: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %N: i32) attributes {noinline = false} {

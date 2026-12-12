@@ -1,4 +1,4 @@
-// RUN: triton-opt --triton-to-linalg="named-ops=True" --split-input-file %s | FileCheck %s
+// RUN: triton-opt --triton-memory-access --triton-to-linalg=named-ops=True --split-input-file %s | FileCheck %s
 
 // CHECK-LABEL: func.func @index_select_simd_bool
 // CHECK: memref.reinterpret_cast {{.*}} : memref<?xi8> to memref<?x8xi8

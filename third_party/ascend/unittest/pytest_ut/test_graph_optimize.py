@@ -112,7 +112,7 @@ def wrapped_tile_copy_kernel(src_ptr, dst_ptr, n, BLOCK_K: tl.constexpr, BLOCK_N
 
 @triton.jit
 def constexpr_wrapped_tile_copy_kernel(src_ptr, dst_ptr, N: tl.constexpr, BLOCK_K: tl.constexpr, BLOCK_N: tl.constexpr):
-    # Same shape with a compile-time bound.  TritonToStructured can keep this
+    # Same shape with a compile-time bound.  TritonMemoryAccess can keep this
     # wrap and re-express it as a strided access, which is exactly equivalent,
     # so ConvertModuloToMask must leave it alone.
     pid = tl.program_id(0)
@@ -825,7 +825,7 @@ def make_wrapped_tile_ttir(options, block_k=8, block_n=16, bound=None, rule_mask
 def test_convert_modulo_to_mask_linearizes_wrapped_tile():
     """The wrap gives way to a linear offset plus a boundary mask on the load.
 
-    The point of the rewrite is the address form: TritonToStructured can turn a
+    The point of the rewrite is the address form: TritonMemoryAccess can turn a
     linear masked access into one contiguous transfer, while it has no way to
     keep a wrapped address contiguous.
     """
@@ -850,7 +850,7 @@ def test_convert_modulo_to_mask_is_gated_by_its_rule_bit():
 
 
 def test_convert_modulo_to_mask_leaves_compile_time_bounds_alone():
-    """A constant divisor belongs to TritonToStructured, which stays equivalent.
+    """A constant divisor belongs to TritonMemoryAccess, which stays equivalent.
 
     visitOperandRem re-expresses such a wrap as a strided access instead of
     discarding it, so claiming this candidate would trade an exact rewrite for
@@ -893,7 +893,7 @@ def test_convert_modulo_to_mask_numerical_equivalence(monkeypatch, tmp_path):
     bound = 20
     # The wrapped lanes now address past the last row instead of folding back
     # into the tensor, so the allocation carries one tile of slack.  Whether the
-    # lowered transfer actually stops at the mask is a TritonToStructured
+    # lowered transfer actually stops at the mask is a TritonMemoryAccess
     # property, asserted structurally by the tests above.
     source = torch.rand(block_k * bound + block_n, dtype=torch.float32, device="npu")
     expected = source[:block_k * bound].cpu()

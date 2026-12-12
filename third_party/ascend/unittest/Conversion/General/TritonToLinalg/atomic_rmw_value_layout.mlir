@@ -1,4 +1,4 @@
-// RUN: triton-opt %s --triton-to-linalg="compile-on-910-95=false" --verify-each --mlir-print-op-generic | FileCheck %s
+// RUN: triton-opt %s --triton-memory-access=compile-on-910-95=false --triton-to-linalg=compile-on-910-95=false --verify-each --mlir-print-op-generic | FileCheck %s
 
 // Each four-element GM row has pitch 8 and a dynamic origin. The local
 // buffer packs the rows at pitch 4. Atomic conversion must reuse this buffer
@@ -38,13 +38,13 @@ module attributes {hacc.target = #hacc.target<"Ascend910B4">} {
     %row_tile = tt.broadcast %row_offsets : tensor<2x1x1xi32> -> tensor<2x1x4xi32>
     %col_tile = tt.broadcast %cols_3d : tensor<1x1x4xi32> -> tensor<2x1x4xi32>
     %relative = arith.addi %row_tile, %col_tile : tensor<2x1x4xi32>
-    %origins = tt.splat %origin : i32 -> tensor<2x1x4xi32>
-    %offsets = arith.addi %relative, %origins : tensor<2x1x4xi32>
-    %inputs = tt.splat %input : !tt.ptr<f32> -> tensor<2x1x4x!tt.ptr<f32>>
-    %input_ptrs = tt.addptr %inputs, %offsets : tensor<2x1x4x!tt.ptr<f32>>, tensor<2x1x4xi32>
+    %input_base = tt.addptr %input, %origin : !tt.ptr<f32>, i32
+    %output_base = tt.addptr %output, %origin : !tt.ptr<f32>, i32
+    %inputs = tt.splat %input_base : !tt.ptr<f32> -> tensor<2x1x4x!tt.ptr<f32>>
+    %input_ptrs = tt.addptr %inputs, %relative : tensor<2x1x4x!tt.ptr<f32>>, tensor<2x1x4xi32>
     %values = tt.load %input_ptrs : tensor<2x1x4x!tt.ptr<f32>>
-    %outputs = tt.splat %output : !tt.ptr<f32> -> tensor<2x1x4x!tt.ptr<f32>>
-    %output_ptrs = tt.addptr %outputs, %offsets : tensor<2x1x4x!tt.ptr<f32>>, tensor<2x1x4xi32>
+    %outputs = tt.splat %output_base : !tt.ptr<f32> -> tensor<2x1x4x!tt.ptr<f32>>
+    %output_ptrs = tt.addptr %outputs, %relative : tensor<2x1x4x!tt.ptr<f32>>, tensor<2x1x4xi32>
     scf.for %i = %zero to %three step %one : i32 {
       %old = tt.atomic_rmw exch, acq_rel, gpu, %output_ptrs, %values, %all : (tensor<2x1x4x!tt.ptr<f32>>, tensor<2x1x4xf32>, tensor<2x1x4xi1>) -> tensor<2x1x4xf32>
     }

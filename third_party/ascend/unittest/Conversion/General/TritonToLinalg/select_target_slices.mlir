@@ -597,6 +597,29 @@ module {
 
 // -----
 
+// When origin is INT64_MAX - 15 the first eight lanes match. A signed
+// clamp against origin + 16 would select the entire tile instead.
+module {
+  func.func @select_i64_tail(%a: tensor<16xi32>, %b: tensor<16xi32>, %origin: i64) -> tensor<16xi32> {
+    %lane = tt.make_range {start = 0 : i32, end = 16 : i32} : tensor<16xi32>
+    %wide = arith.extsi %lane : tensor<16xi32> to tensor<16xi64>
+    %base = tt.splat %origin : i64 -> tensor<16xi64>
+    %idx = arith.addi %base, %wide : tensor<16xi64>
+    %limit = arith.constant dense<9223372036854775799> : tensor<16xi64>
+    %mask = arith.cmpi sle, %idx, %limit : tensor<16xi64>
+    %result = arith.select %mask, %a, %b : tensor<16xi1>, tensor<16xi32>
+    return %result : tensor<16xi32>
+  }
+}
+// COMMON-LABEL: func.func @select_i64_tail(
+// COMMON-NOT: tensor.extract_slice
+// COMMON: arith.cmpi sle
+// COMMON: arith.select
+// COMMON-NOT: tensor.insert_slice
+// COMMON: return
+
+// -----
+
 // A rectangular prefix also leaves invalid columns in otherwise valid rows.
 // Its complement cannot be filled by replacing a suffix of whole rows.
 module {

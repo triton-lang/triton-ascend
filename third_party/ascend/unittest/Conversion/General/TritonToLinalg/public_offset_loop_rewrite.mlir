@@ -1,11 +1,12 @@
-// RUN: triton-opt %s --triton-to-linalg --verify-each --split-input-file | FileCheck %s
+// RUN: triton-opt %s --triton-memory-access --triton-to-linalg --verify-each --split-input-file | FileCheck %s
 
 // A loop-external yielded tensor must not make its scalar fields get inserted
 // after the loop. The verifier checks dominance through the rebuilt body.
 // CHECK-LABEL: func.func @external_backedge
-// CHECK: scf.for
-// CHECK-NOT: tensor<8xi32>
-// CHECK: memref.copy
+// CHECK: scf.for {{.*}} iter_args(%[[START:[^ ]+]] = {{.*}}) -> (index)
+// CHECK: %[[SRC:.*]] = memref.reinterpret_cast %arg2 to offset: [%[[START]]], sizes: [8], strides: [1]
+// CHECK: memref.copy %[[SRC]],
+// CHECK: scf.yield %c8 : index
 // CHECK: return
 module {
   tt.func public @external_backedge(%src: !tt.ptr<f32>, %dst: !tt.ptr<f32>, %n: index) {
@@ -35,7 +36,8 @@ module {
 // CHECK: scf.for
 // CHECK-SAME: iter_args
 // CHECK-NOT: iter_args({{.*}}tensor<8xi32>
-// CHECK: memref.copy
+// CHECK: memref.load
+// CHECK: memref.store
 // CHECK: arith.addi
 // CHECK: scf.yield
 // CHECK-SAME: index
@@ -65,17 +67,27 @@ module {
 
 // -----
 
-// The inner loop samples the outer tensor before the outer loop is rewritten.
-// That earlier sample must reuse the new scalar origin rather than retaining
-// a fill/range/add/extract chain just to recover lane zero.
+// Nested loops carry only scalar origins. Reconstructed address arithmetic
+// retains its original i32 width before an exact masked lane access.
 // CHECK-LABEL: func.func @nested_offset_samples
-// CHECK-NOT: tensor<4xi32>
-// CHECK: scf.for
-// CHECK-NOT: tensor<4xi32>
-// CHECK: scf.for
-// CHECK-NOT: tensor<4xi32>
-// CHECK: memref.copy
-// CHECK-NOT: tensor<4xi32>
+// CHECK: scf.for {{.*}} iter_args(%[[OUTER:[^ ]+]] = {{.*}}) -> (index)
+// CHECK: %[[MASK:.*]] = arith.cmpi slt, {{.*}} : tensor<4xi32>
+// CHECK: %[[MASK8:.*]] = arith.extui %[[MASK]] : tensor<4xi1> to tensor<4xi8>
+// CHECK: scf.for {{.*}} iter_args(%[[INNER:[^ ]+]] = %[[OUTER]]) -> (index)
+// CHECK: %[[ADDR:.*]] = arith.extsi {{.*}} : tensor<4xi32> to tensor<4xi64>
+// CHECK: scf.for %[[LANE:[^ ]+]] =
+// CHECK: %[[BYTE:.*]] = tensor.extract %[[MASK8]][%[[LANE]]]
+// CHECK: %[[ACTIVE:.*]] = arith.trunci %[[BYTE]] : i8 to i1
+// CHECK: tensor.extract %[[ADDR]][%[[LANE]]]
+// CHECK: scf.if %[[ACTIVE]]
+// CHECK: memref.load
+// CHECK: scf.for %[[LANE:[^ ]+]] =
+// CHECK: %[[BYTE:.*]] = tensor.extract %[[MASK8]][%[[LANE]]]
+// CHECK: %[[ACTIVE:.*]] = arith.trunci %[[BYTE]] : i8 to i1
+// CHECK: scf.if %[[ACTIVE]]
+// CHECK: memref.store
+// CHECK: scf.yield {{.*}} : index
+// CHECK: scf.yield {{.*}} : index
 // CHECK: return
 module {
   tt.func public @nested_offset_samples(%src: !tt.ptr<f32>, %dst: !tt.ptr<f32>, %n: index, %bound: i32) {
@@ -185,7 +197,11 @@ module {
 // CHECK-NOT: tensor.extract
 // CHECK: %[[AFTER_I32_PACK:.*]] = tensor.insert %[[AFTER_I32]] into
 // CHECK: bufferization.materialize_in_destination %[[AFTER_I32_PACK]] in writable
-// CHECK-NOT: tensor.extract
+// CHECK: %[[SRC:.*]] = memref.reinterpret_cast %arg2 to offset: [%[[AFTER_ORIGIN]]], sizes: [4], strides: [1]
+// CHECK: %[[DST:.*]] = memref.reinterpret_cast %arg3 to offset: [%[[AFTER_ORIGIN]]], sizes: [4], strides: [1]
+// CHECK: memref.copy %[[SRC]], %[[BUF:[^ ]+]]
+// CHECK: %[[DATA:.*]] = bufferization.to_tensor %[[BUF]]
+// CHECK: bufferization.materialize_in_destination %[[DATA]] in writable %[[DST]]
 // CHECK: %[[NEXT_ORIGIN:.*]] = arith.addi %[[AFTER_ORIGIN]], %[[C4]] : index
 // CHECK-NOT: tensor.extract
 // CHECK: scf.yield %{{.*}}, %[[NEXT_ORIGIN]] : i32, index

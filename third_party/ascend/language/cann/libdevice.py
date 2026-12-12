@@ -2543,7 +2543,9 @@ def sinh(arg0, _semantic=None):
             (core.dtype("fp32"), ): ("__hmf_sinh_fp32", core.dtype("fp32")),
         }, is_pure=True, workspace=(1, core.float32, True), _semantic=_semantic)
     else:
-        arg0 = _semantic.to_tensor(arg0)
+        # Compute exp in the same precision as its reciprocal before subtraction.
+        if arg0.dtype == core.bfloat16:
+            arg0 = _semantic.cast(arg0, core.float32)
         exp0 = core.tensor(_semantic.builder.create_exp(arg0.handle), arg0.type)
         exp1 = _semantic.truediv(1.0, exp0)
         tmp = _semantic.sub(exp0, exp1, True)
@@ -2569,7 +2571,8 @@ def cosh(arg0, _semantic=None):
             (core.dtype("fp32"), ): ("__hmf_cosh_fp32", core.dtype("fp32")),
         }, is_pure=True, workspace=(1, core.float32, True), _semantic=_semantic)
     else:
-        arg0 = _semantic.to_tensor(arg0)
+        if arg0.dtype == core.bfloat16:
+            arg0 = _semantic.cast(arg0, core.float32)
         exp0 = core.tensor(_semantic.builder.create_exp(arg0.handle), arg0.type)
         exp1 = _semantic.truediv(1.0, exp0)
         tmp = _semantic.add(exp0, exp1, True)

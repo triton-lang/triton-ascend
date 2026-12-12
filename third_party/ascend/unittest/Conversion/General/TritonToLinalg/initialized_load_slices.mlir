@@ -1,4 +1,4 @@
-// RUN: triton-opt %s --triton-to-linalg --canonicalize --cse --verify-each --split-input-file | FileCheck %s --implicit-check-not=tt.load
+// RUN: triton-opt %s --triton-memory-access --triton-to-linalg --canonicalize --cse --verify-each --split-input-file | FileCheck %s --implicit-check-not=tt.load
 
 // These inputs are the extracted load loops produced by Unstructure. The
 // consumer replaces their tensor accumulator with a shared DMA allocation.
@@ -222,18 +222,15 @@ module {
 // The extracted axis is distinct from the retained, masked row axis. A
 // singleton retained row would fold its range to a scalar predicate, which
 // Unstructure must handle before this consumer. Keep a two-row prefix here.
-// The stride-two consumer must initialize its wide scratch and write the
-// extracted lanes back to the original destination slice.
+// Read only the requested stride-two elements into the initialized row.
 // CHECK-LABEL: func.func @masked_stride_two_rows(
 // CHECK: %[[FULL:.*]] = memref.alloc() : memref<2x2x8xf32>
 // CHECK: linalg.fill {{.*}} outs(%[[FULL]] : memref<2x2x8xf32>)
 // CHECK: scf.for
 // CHECK: %[[ROW:.*]] = memref.subview %[[FULL]]
-// CHECK: %[[WIDE:.*]] = memref.alloc() : memref<1x2x16xf32>
-// CHECK: linalg.fill {{.*}} outs(%[[WIDE]] : memref<1x2x16xf32>)
-// CHECK: memref.copy
-// CHECK: %[[LANES:.*]] = tensor.extract_slice {{.*}}[0, 0, 0] [1, 2, 8] [1, 1, 2]
-// CHECK: bufferization.materialize_in_destination %[[LANES]] in writable %[[ROW]]
+// CHECK: %[[SRC:.*]] = memref.subview {{.*}} : memref<1x2x8xf32, strided<[1, 16, 2], offset: ?>>
+// CHECK: %[[DST:.*]] = memref.subview %[[ROW]]
+// CHECK: memref.copy %[[SRC]], %[[DST]]
 // CHECK: return
 module {
   tt.func public @masked_stride_two_rows(%src: !tt.ptr<f32>, %dst: !tt.ptr<f32>, %tiles: index, %rows: i32) {

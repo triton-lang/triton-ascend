@@ -29,6 +29,126 @@ using namespace mlir;
 using namespace hfusion;
 
 namespace {
+// The target reverses the innermost axis. Each XOR reduction must swap
+// exactly two elements of that axis while leaving the prefix unchanged.
+static bool splitsLastAxisIntoPairs(RankedTensorType source,
+                                    RankedTensorType expanded) {
+  if (!source.hasStaticShape() || !expanded.hasStaticShape() ||
+      source.getRank() == 0 || expanded.getRank() <= source.getRank())
+    return false;
+  auto prefix = source.getShape().drop_back();
+  auto shape = expanded.getShape();
+  return prefix == shape.take_front(prefix.size()) &&
+         llvm::all_of(shape.drop_front(prefix.size()),
+                      [](int64_t size) { return size == 2; });
+}
+
+template <typename OpTy> static OpTy getSingleUser(Value value) {
+  if (!value.hasOneUse())
+    return OpTy();
+  return dyn_cast<OpTy>(*value.user_begin());
+}
+
+static bool isXorReduce(triton::ReduceOp op) {
+  if (op.getNumOperands() != 1 || !llvm::hasSingleElement(op->getRegion(0)))
+    return false;
+  Block &body = op->getRegion(0).front();
+  auto ret = dyn_cast<triton::ReduceReturnOp>(body.getTerminator());
+  if (!ret || ret.getNumOperands() != 1 || body.getNumArguments() != 2)
+    return false;
+  auto xorOp = ret.getOperand(0).getDefiningOp<arith::XOrIOp>();
+  return xorOp && llvm::hasSingleElement(body.without_terminator()) &&
+         ((xorOp.getLhs() == body.getArgument(0) &&
+           xorOp.getRhs() == body.getArgument(1)) ||
+          (xorOp.getLhs() == body.getArgument(1) &&
+           xorOp.getRhs() == body.getArgument(0)));
+}
+
+static triton::ReduceOp findReduceXorUser(Value value, int64_t axis) {
+  triton::ReduceOp found;
+  for (auto *user : value.getUsers()) {
+    auto reduce = dyn_cast<triton::ReduceOp>(user);
+    if (reduce && static_cast<int64_t>(reduce.getAxis()) == axis &&
+        isXorReduce(reduce)) {
+      if (found)
+        return triton::ReduceOp(); // Ambiguous: bail out.
+      found = reduce;
+    }
+  }
+  return found;
+}
+
+// `tl.flip` lowers to a bit-reversal idiom: reshape 2^k -> [2]^k, then a
+// reduce-xor/expand_dims/broadcast/xori chain, then a collapse reshape. That
+// first reshape becomes an unalignable memref.expand_shape (see #1638), so we
+// recognize the idiom and rewrite it into the backend's existing (orphaned)
+// native ascend.flip, which lowers via @triton_flip -> hfusion.flip ->
+// hivm.vflip. vflip only flips the last (innermost) dim, so this pattern only
+// fires for last-dim flips; any other dim keeps the bit-reversal idiom.
+struct BitReversalFlipToAscendFlipPattern
+    : public OpRewritePattern<triton::ReshapeOp> {
+  using OpRewritePattern<triton::ReshapeOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(triton::ReshapeOp op,
+                                PatternRewriter &rewriter) const override {
+    auto srcTy = cast<RankedTensorType>(op.getSrc().getType());
+    auto resTy = cast<RankedTensorType>(op.getResult().getType());
+    if (op.getAllowReorder() || !splitsLastAxisIntoPairs(srcTy, resTy))
+      return failure();
+    int64_t flipDim = srcTy.getRank() - 1;
+    int64_t numTwos = resTy.getRank() - flipDim;
+
+    auto srcBitcast = op.getSrc().getDefiningOp<triton::BitcastOp>();
+
+    Value cur = op.getResult();
+    for (int64_t i = 0; i < numTwos; ++i) {
+      int64_t axis = flipDim + i;
+      auto reduce = findReduceXorUser(cur, axis);
+      if (!reduce)
+        return failure();
+      auto expand = getSingleUser<triton::ExpandDimsOp>(reduce->getResult(0));
+      if (!expand || static_cast<int64_t>(expand.getAxis()) != axis)
+        return failure();
+      auto broadcast = getSingleUser<triton::BroadcastOp>(expand->getResult(0));
+      if (!broadcast)
+        return failure();
+      auto xori = getSingleUser<arith::XOrIOp>(broadcast->getResult(0));
+      if (!xori)
+        return failure();
+      bool lhsCur = (xori.getLhs() == cur), rhsCur = (xori.getRhs() == cur);
+      if (lhsCur == rhsCur)
+        return failure(); // Exactly one operand == cur.
+      cur = xori->getResult(0);
+    }
+
+    auto finalReshape = getSingleUser<triton::ReshapeOp>(cur);
+    if (!finalReshape || finalReshape.getAllowReorder() ||
+        finalReshape.getResult().getType() != srcTy)
+      return failure();
+
+    auto dstBitcast =
+        getSingleUser<triton::BitcastOp>(finalReshape.getResult());
+    bool absorb = srcBitcast && dstBitcast &&
+                  srcBitcast.getSrc().getType() == dstBitcast.getType();
+    Value flipSrc = op.getSrc();
+    RankedTensorType flipSrcTy = srcTy;
+    if (absorb) {
+      // Float path: build the flip on the original element type so its result
+      // type matches the trailing bitcast's output (which we replace directly)
+      flipSrc = srcBitcast.getSrc();
+      flipSrcTy = cast<RankedTensorType>(flipSrc.getType());
+    }
+
+    rewriter.setInsertionPoint(op);
+    auto flip = rewriter.create<triton::ascend::FlipOp>(
+        op.getLoc(), flipSrcTy, flipSrc, static_cast<uint64_t>(flipDim));
+    rewriter.replaceOp(absorb ? dstBitcast.getOperation()
+                              : finalReshape.getOperation(),
+                       flip.getResult());
+    return success();
+  }
+};
+
 struct TritonModToHFusionConversion : OpRewritePattern<triton::ascend::ModOp> {
   using OpRewritePattern<triton::ascend::ModOp>::OpRewritePattern;
 
@@ -383,7 +503,8 @@ struct TritonConv2dToHFusionConversion
 namespace {
 struct TritonToHFusionPass
     : public mlir::triton::impl::TritonToHFusionBase<TritonToHFusionPass> {
-  bool compileOn91095 = false;
+  TritonToHFusionPass() = default;
+  explicit TritonToHFusionPass(bool regBase) { compileOn91095 = regBase; }
   void runOnOperation() override;
 };
 } // namespace
@@ -402,6 +523,7 @@ void TritonToHFusionPass::runOnOperation() {
     patterns.add<TritonHistogramToHFusionConversion>(patterns.getContext());
   }
   patterns.add<TritonFpToFpToHFusionConversion>(patterns.getContext());
+  patterns.add<BitReversalFlipToAscendFlipPattern>(patterns.getContext());
   patterns.add<TritonModToHFusionConversion>(patterns.getContext());
   patterns.add<TritonConv1dToHFusionConversion>(patterns.getContext());
   patterns.add<TritonConv2dToHFusionConversion>(patterns.getContext());
@@ -415,7 +537,5 @@ void TritonToHFusionPass::runOnOperation() {
 
 std::unique_ptr<OperationPass<ModuleOp>>
 mlir::triton::createTritonToHFusionPass(bool compileOn91095) {
-  auto pass = std::make_unique<TritonToHFusionPass>();
-  pass->compileOn91095 = compileOn91095;
-  return pass;
+  return std::make_unique<TritonToHFusionPass>(compileOn91095);
 }

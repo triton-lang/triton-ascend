@@ -953,6 +953,16 @@ LogicalResult MaskState::parseCmp(arith::CmpIOp cmpOp, const Location &loc,
                     : arith::CmpIPredicate::sle;
   }
 
+  // Select canonicalization can call parse directly. A range ending at
+  // INT64_MAX has valid lanes but no representable exclusive end. Only
+  // strict upper bounds can use the distance calculation below instead.
+  if ((predicate == arith::CmpIPredicate::sle ||
+       predicate == arith::CmpIPredicate::sge ||
+       predicate == arith::CmpIPredicate::sgt) &&
+      getElementTypeOrSelf(lhs.getType()).isInteger(64) &&
+      !ptr::detail::isNonWrappingUnitRange(lhs))
+    return failure();
+
   if (predicate == arith::CmpIPredicate::ne) {
     auto selOp = lhs.getDefiningOp<arith::SelectOp>();
     auto constantOp = rhs.getDefiningOp<arith::ConstantOp>();

@@ -1771,7 +1771,7 @@ index a672722a1279f68cf80d5fde3d0b654100611d7a..c59e4d63797650f49f014f34f1c7921c
      # active hooks
      active_hooks: list[Hook] = []
 diff --git a/third_party/proton/proton/hooks/instrumentation.py b/third_party/proton/proton/hooks/instrumentation.py
-index aac27ad1887339d44c3d16e47ce48c456b474d4c..87d486c12e19a1e6541df3f0235b0f5a5e3b7b88 100644
+index aac27ad1887339d44c3d16e47ce48c456b474d4c..488f7305d06f95c89e7ae702ae7b5405b41c470e 100644
 --- a/third_party/proton/proton/hooks/instrumentation.py
 +++ b/third_party/proton/proton/hooks/instrumentation.py
 @@ -42,6 +42,33 @@ class CudaAllocator:
@@ -1914,7 +1914,16 @@ index aac27ad1887339d44c3d16e47ce48c456b474d4c..87d486c12e19a1e6541df3f0235b0f5a
          InstrumentationHook.active_count -= 1
  
          backend_name = _get_backend_name()
-@@ -225,18 +297,46 @@ class InstrumentationHook(Hook):
+@@ -220,23 +292,54 @@ class InstrumentationHook(Hook):
+         # Reset the buffer reference
+         self.buffer = None
+-
++
++        if self._perf_monitor is not None:
++            self._perf_monitor.report_incomplete()
++
+     def init_handle(self, module: Any, function: Any, name: str, metadata_group: Dict[str, str], hash: str) -> None:
+         if not function:
              return
  
          # Find the IR path in metadata
@@ -1963,7 +1972,7 @@ index aac27ad1887339d44c3d16e47ce48c456b474d4c..87d486c12e19a1e6541df3f0235b0f5a
              triton_proton.load_dialects(context)
              module = triton_ir.parse_mlir_module(ir_path, context)
              module.context = context
-@@ -252,6 +352,31 @@ class InstrumentationHook(Hook):
+@@ -252,6 +355,31 @@ class InstrumentationHook(Hook):
  
      def enter(self, metadata: LazyDict) -> None:
          func = metadata.data.get("function")
@@ -1995,7 +2004,7 @@ index aac27ad1887339d44c3d16e47ce48c456b474d4c..87d486c12e19a1e6541df3f0235b0f5a
          stream = metadata.data.get("stream")
          alloc_size = 0 if self.buffer is None else self.buffer.element_size() * self.buffer.numel()
          libproton.enter_instrumented_op(stream, func, self._data_ptr(), alloc_size)
-@@ -260,6 +385,18 @@ class InstrumentationHook(Hook):
+@@ -260,6 +388,18 @@ class InstrumentationHook(Hook):
  
      def exit(self, metadata: LazyDict) -> None:
          func = metadata.data.get("function")
@@ -2014,7 +2023,7 @@ index aac27ad1887339d44c3d16e47ce48c456b474d4c..87d486c12e19a1e6541df3f0235b0f5a
          stream = metadata.data.get("stream")
          alloc_size = 0 if self.buffer is None else self.buffer.element_size() * self.buffer.numel()
          libproton.exit_instrumented_op(stream, func, self._data_ptr(), alloc_size)
-@@ -279,6 +416,9 @@ class InstrumentationHook(Hook):
+@@ -279,6 +419,9 @@ class InstrumentationHook(Hook):
                      return 1
                  elif target["backend"] == "hip":
                      return 2
@@ -2026,10 +2035,10 @@ index aac27ad1887339d44c3d16e47ce48c456b474d4c..87d486c12e19a1e6541df3f0235b0f5a
              alloc_size = 0 if self.buffer is None else self.buffer.element_size() * self.buffer.numel()
 diff --git a/third_party/proton/proton/ascend_perf_monitor.py b/third_party/proton/proton/ascend_perf_monitor.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..613b235fe7bbaee32ee38784057c9ef9b535e980
+index 0000000000000000000000000000000000000000..f6dfc6b892f895996b3d0e9daa15799601a26160
 --- /dev/null
 +++ b/third_party/proton/proton/ascend_perf_monitor.py
-@@ -0,0 +1,240 @@
+@@ -0,0 +1,250 @@
 +"""Serialized Hardware sampling. The device ABI is supplied by CANN and the driver."""
 +import ctypes as C
 +import json
@@ -2072,6 +2081,7 @@ index 0000000000000000000000000000000000000000..613b235fe7bbaee32ee38784057c9ef9
 +                    clock = clocks[(channel - _CHANNELS.start) % 3 != 0]
 +                    records.append((channel, pipe, scope, start, cycle, clock))
 +            else:
++                # A second START replaces only the pending boundary, not earlier intervals.
 +                incomplete += key in starts
 +                starts[key] = cycle
 +        incomplete += len(starts)
@@ -2143,6 +2153,7 @@ index 0000000000000000000000000000000000000000..613b235fe7bbaee32ee38784057c9ef9
 +    def __init__(self):
 +        self.driver = _Driver()
 +        self.active = False
++        self._unmatched = 0
 +        self._stop_lock = threading.Lock()
 +        warnings.warn("Hardware sampling does not cover all logical blocks; channel IDs are not core IDs.",
 +                      stacklevel=2)
@@ -2264,12 +2275,20 @@ index 0000000000000000000000000000000000000000..613b235fe7bbaee32ee38784057c9ef9
 +                    "records": records, "stats":
 +                    {"bytes": self.size, "incomplete": incomplete, "flush_errors": flush_errors}, "coverage": coverage
 +                }))
-+        if incomplete or not records:
-+            raise RuntimeError(
-+                f"Incomplete/empty performance monitor capture: {self.size} bytes, {incomplete} unmatched words/scopes")
-+        if len({r[5] for r in records}) != 1:
++        if incomplete and any(len(data) % 4 for data in self.raw.values()):
++            raise RuntimeError("Truncated performance monitor word")
++        if not records and not incomplete:
++            raise RuntimeError(f"Empty performance monitor capture: {self.size} bytes")
++        if len({r[5] for r in records}) > 1:
 +            raise RuntimeError("Mixed AIC/AIV clock domains")
++        self._unmatched += incomplete
 +        return records
++
++    def report_incomplete(self):
++        unmatched, self._unmatched = self._unmatched, 0
++        if unmatched:
++            warnings.warn(f"Hardware profiling data may be incomplete: {unmatched} unmatched scope boundaries. "
++                          "Only paired intervals contribute to scope durations.", RuntimeWarning, stacklevel=2)
 diff --git a/third_party/proton/proton/profile.py b/third_party/proton/proton/profile.py
 index 126b3abbeaf71fed1781f283fd53704cca41b42e..c1ca884d5d09e0453990310d44b42651cbfad2d9 100644
 --- a/third_party/proton/proton/profile.py

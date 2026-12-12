@@ -1173,7 +1173,7 @@ def vscatter(src, dst, index, mask=None, _semantic=None):
 
 
 @builtin
-def vlds(ptr, offsets=None, *, dist=LOAD_DIST.NORM, elem=None, _semantic=None) -> vector:
+def vlds(ptr, offsets=None, *, dist=LOAD_DIST.NORM, elem=None, unaligned=False, _semantic=None) -> vector:
     """
     Vector-register load from UB (``ave.hir.vload``).
 
@@ -1186,6 +1186,9 @@ def vlds(ptr, offsets=None, *, dist=LOAD_DIST.NORM, elem=None, _semantic=None) -
         accepted
     :param elem: result element dtype; defaults to the buffer element type.
         Use ``tl.float8e4nv`` (E4M3FN) for the packed FP8 profile.
+    :param unaligned: compile-time bool for Ascend950 FP16, BF16 or FP32
+        UB loads with ``dist="NORM"`` and the buffer element type. The
+        entire register must fit within the allocation.
     :return: full vector register (2048 bits, or 4096 bits for i64/u64)
     """
     if isinstance(ptr, buffer_access):
@@ -1199,12 +1202,21 @@ def vlds(ptr, offsets=None, *, dist=LOAD_DIST.NORM, elem=None, _semantic=None) -
     elem_tag = _elem_tag(elem_ty)
     lanes = _lanes_for(elem_tag)
     base, indices = _resolve_base_and_indices(ptr, offsets, _semantic)
-    handle = _semantic.builder.create_simd_vlds(base, indices, elem_tag, lanes, dist)
+    unaligned = _unwrap_if_constexpr(unaligned)
+    if type(unaligned) is not bool:
+        raise TypeError("vlds unaligned must be a compile-time bool")
+    if unaligned and (ptr.space != "ub" or elem_ty != ptr.dtype or elem_tag not in ("f16", "bf16", "f32")
+                      or dist != "NORM"):
+        raise ValueError("unaligned vlds requires NORM and matching FP16, BF16 or FP32 UB types")
+    builder = _semantic.builder
+    handle = builder.create_simd_vlds(base, indices, elem_tag, lanes, dist)
+    if unaligned:
+        handle.set_attr("ave.unaligned_ub_access", builder.parse_attr("#ave.unaligned_ub_access"))
     return vector(handle, vector_type(lanes, elem_ty))
 
 
 @builtin
-def vsts(ptr, offsets_or_val, val=None, *, dist=None, mask=None, _semantic=None):
+def vsts(ptr, offsets_or_val, val=None, *, dist=None, mask=None, unaligned_count=None, _semantic=None):
     """
     Vector-register masked store to UB (``ave.hir.masked_store``).
 
@@ -1216,6 +1228,10 @@ def vsts(ptr, offsets_or_val, val=None, *, dist=None, mask=None, _semantic=None)
     :param val: vector register to store
     :param dist: store distribution; defaults to ``NORM_B32``
     :param mask: predicate vector; defaults to an all-true ``pge <ALL>`` mask
+    :param unaligned_count: compile-time prefix length from 1 to the number of
+        lanes, for Ascend950 FP16, BF16 or FP32 UB stores. Supply the
+        corresponding NORM_B16 or NORM_B32 distribution. Mutually exclusive
+        with mask. The complete prefix must fit within the allocation.
     """
     if isinstance(ptr, buffer_access):
         ptr, offsets = ptr.buffer, list(ptr.indices)
@@ -1232,10 +1248,22 @@ def vsts(ptr, offsets_or_val, val=None, *, dist=None, mask=None, _semantic=None)
     if dist is None:
         dist = "NORM_B32"
     ss.check_dist(dist, ss.STORE_DISTS, "vsts")
+    unaligned_count = _unwrap_if_constexpr(unaligned_count)
+    base, indices = _resolve_base_and_indices(ptr, offsets, _semantic)
+    if unaligned_count is not None:
+        if type(unaligned_count) is not int or not 1 <= unaligned_count <= val_lanes:
+            raise ValueError("vsts unaligned_count must be a positive compile-time lane count")
+        if mask is not None:
+            raise ValueError("vsts unaligned_count and mask are mutually exclusive")
+        tag = _elem_tag(val.dtype)
+        if (ptr.space != "ub" or val.dtype != ptr.dtype or tag not in ("f16", "bf16", "f32")
+                or dist != ("NORM_B32" if tag == "f32" else "NORM_B16")):
+            raise ValueError("unaligned vsts requires a matching normal FP16, BF16 or FP32 UB store")
+        _semantic.builder.create_simd_vstu(base, indices, val.handle, dist, unaligned_count)
+        return
     if mask is None:
         mask = _all_mask(val_lanes, _semantic)
     _check_mask(mask, val_lanes)
-    base, indices = _resolve_base_and_indices(ptr, offsets, _semantic)
     _semantic.builder.create_simd_vsts(base, indices, val.handle, mask.handle, dist)
 
 

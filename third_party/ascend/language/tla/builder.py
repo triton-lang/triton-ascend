@@ -100,6 +100,7 @@ def setup_unified_builder(main_builder, ascend_builder):
         'create_simd_vscatter',
         'create_simd_vunpack',
         'create_simd_vsts',
+        'create_simd_vstu',
         'create_simd_vsstb',
         'create_simd_binary',
         'create_simd_vec_scalar',

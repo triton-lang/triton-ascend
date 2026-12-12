@@ -1131,6 +1131,37 @@ module {
         check_ttadapter(module)
 
 
+@builtin
+def _custom_vf(src, dst, mode, _semantic=None):
+    builder = _semantic.builder
+    mode = mode.value if isinstance(mode, tl.constexpr) else mode
+    attrs = {
+        "hivm.vf_mode": builder.parse_attr(f"#hivm.vf_mode<{mode}>"),
+        "hivm.pipe": builder.parse_attr("#hivm.pipe<PIPE_V>"),
+        "hivm.tcore_type": builder.parse_attr("#hivm.tcore_type<VECTOR>"),
+        "symbol": builder.parse_attr('"custom_vf"'),
+        "bitcode": builder.parse_attr('"custom_vf.bc"'),
+    }
+    builder.create_custom_op("custom_vf", attrs, [src.handle], [dst.handle], [])
+
+
+@tla.jit
+def _kernel_with_custom_vf(X, Y, MODE: tl.constexpr):
+    with tla.scope.vector():
+        x = tla.alloc((64, ), tl.int32)
+        y = tla.alloc((64, ), tl.int32)
+        tla.load_gm_to_ub(tla.view(X, (64, )), x)
+        _custom_vf(x, y, MODE)
+        tla.store_ub_to_gm(y, tla.view(Y, (64, )))
+
+
+@pytest.mark.parametrize("mode,parallel", [("SIMD", "simd"), ("SIMT", "mix_simd_simt"), ("MIX", "mix_simd_simt")])
+def test_custom_vf_kernel_parallel_mode(mode, parallel):
+    module = _lower(_kernel_with_custom_vf, {"X": "*i32", "Y": "*i32"}, {"MODE": mode})
+    entry, = _ops(module, "func.func")
+    assert entry.get_str_attr("parallel_mode") == parallel
+
+
 @pytest.mark.parametrize("value", [
     tl.tensor(None, tl.block_type(tl.float32, [1])),
     tl.tensor(None, tl.block_type(tl.int1, [64])),

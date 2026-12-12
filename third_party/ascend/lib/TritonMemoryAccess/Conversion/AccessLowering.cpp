@@ -588,6 +588,16 @@ bool hasDynamicRowPitch(const Access &access) {
          !getConstantIntValue(axes[0].stride);
 }
 
+bool needsPitchedStore(const Access &access) {
+  auto tile = access.tile;
+  if (!hasDynamicRowPitch(access) || !tile.getElementType().isIntOrFloat() ||
+      tile.getElementType().isInteger(1))
+    return false;
+  constexpr uint64_t ubBlockBits = 32 * 8;
+  uint64_t width = tile.getDimSize(1);
+  return width * tile.getElementTypeBitWidth() % ubBlockBits != 0;
+}
+
 enum class MatrixLoad { Rows, DynamicPitch, DynamicInner, Gather };
 
 std::optional<MatrixLoad> planMatrixLoad(LoadOp op, const Access &access,
@@ -1005,6 +1015,30 @@ LogicalResult emitAtomicTile(Op op, typename Op::Adaptor adaptor,
   return success();
 }
 
+// On buffer-based targets a short row may start between UB transfer
+// units. Keep the two-dimensional store when its rows are disjoint so
+// the backend sees the full layout instead of separate unaligned rows.
+LogicalResult emitPitchedStore(StoreOp op, StoreOp::Adaptor adaptor,
+                               const AccessFacts &facts, const Access &access,
+                               ConversionPatternRewriter &rw) {
+  Location loc = op.getLoc();
+  int64_t width = access.tile.getDimSize(1);
+  Value stride = getValueOrCreateConstantIndexOp(
+      rw, loc, remapBound(access.info.offsets.axes[0].stride, rw));
+  Value limit = rw.create<arith::ConstantIndexOp>(loc, width);
+  Value disjoint =
+      rw.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sge, stride, limit);
+  auto choice = rw.create<scf::IfOp>(loc, disjoint, true);
+  OpBuilder::InsertionGuard guard(rw);
+  rw.setInsertionPointToStart(choice.elseBlock());
+  if (failed(emitSlices(op, adaptor, facts, access, 1, width, 1,
+                        SliceKind::Vector, rw)))
+    return failure();
+  rw.setInsertionPointToStart(choice.thenBlock());
+  return MemoryOpConverter::emitBlockStore(op, adaptor, facts.pointers,
+                                           access.bounds, rw);
+}
+
 // A non-unit or unknown column stride cannot use a row transfer on
 // buffer-based targets. Assemble the active rectangle in a tensor so that
 // layout conversion never sees scalar stores into an NZ allocation.
@@ -1351,6 +1385,9 @@ private:
       if (whole && tile && !tile.getElementType().isInteger(1))
         return MemoryOpConverter::emitBlockStore(op, adaptor, facts.pointers,
                                                  access.bounds, rewriter);
+      if (!compileOn91095 && op.getBoundaryCheck().empty() &&
+          needsPitchedStore(access))
+        return emitPitchedStore(op, adaptor, facts, access, rewriter);
     }
     int64_t run = contiguousRun(info, tile);
     bool rowMask = !access.residual || (!access.invariantAxes.empty() &&

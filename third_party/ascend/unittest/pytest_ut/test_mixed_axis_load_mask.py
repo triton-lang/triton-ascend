@@ -76,6 +76,26 @@ def test_dot_partial_axes(stride, k):
 
 
 @triton.jit
+def _short_row_store(out, origin, pitch, cols):
+    row = tl.arange(0, 16)[:, None]
+    col = tl.arange(0, 4)[None, :]
+    tl.store(out + origin + row * pitch + col, row * 4 + col, col < cols)
+
+
+@pytest.mark.parametrize("pitch,cols", [(8, 3), (4, 4), (2, 2), (-8, 3), (0, 0)])
+def test_short_row_store(pitch, cols):
+    # A short pitch can still leave the active part of every row disjoint.
+    origin = 16 + max(0, -15 * pitch)
+    expected = torch.full((160, ), -1, dtype=torch.int32)
+    out = expected.npu()
+    row = torch.arange(16)[:, None]
+    col = torch.arange(cols)[None, :]
+    expected[origin + row * pitch + col] = (row * 4 + col).int()
+    _short_row_store[(1, )](out, origin, pitch, cols)
+    torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
+
+@triton.jit
 def _mixed_axis_bounds(input_ptr, output_ptr, rows, lower, upper, TENSOR_OTHER: tl.constexpr):
     x = tl.arange(0, 3)[:, None]
     r = tl.arange(0, 32)[None, :]

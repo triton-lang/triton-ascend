@@ -181,6 +181,33 @@ export TRITON_BENCH_METHOD="npu"
 
 This is highly recommended for short-running kernels where Host-side launch latency would otherwise dominate the community `do_bench` measurement, leading to the selection of configuration is not optimal on the device side.
 
+## Cache policy differences from the community `do_bench`
+
+The two tools do not measure under the same default conditions, so their numbers are not
+directly comparable:
+
+| Tool | Clears L2 before each timed run | Default | Measures |
+|:---|:---|:---|:---|
+| Community `triton.testing.do_bench()` | Yes (`runtime.driver.active.clear_cache(...)`, see `python/triton/testing.py`) | Enabled | Cold cache |
+| Triton Ascend `do_bench_npu()` | No (`clear_l2_cache=False`, see `third_party/ascend/backend/testing.py`) | Disabled | Warm cache |
+
+Impact: for operators whose working set fits partly or fully in L2 (memory-bound ones in
+particular), warm-cache numbers are noticeably better than cold-cache ones, and the same
+operator is not comparable across the two tools.
+
+Recommendations:
+
+1. Unify the cache policy when comparing against the community `do_bench` or other
+   frameworks: `do_bench_npu(..., clear_l2_cache=True)` matches the default behavior of
+   the community `do_bench` when cold-cache numbers are wanted;
+2. State the `clear_l2_cache` value in any performance report so warm-cache numbers are not
+   read as general-case operator performance;
+3. Warm-cache measurement has real value (it is closer to inference reusing the same
+   buffers), the point is not to compare across different conditions.
+
+Note: with `clear_l2_cache=True` the dummy kernel that clears the cache is filtered out of
+the timing (see "Scope and Behavior of the Timing Collection").
+
 ## Summary
 
 The key extension of `do_bench_npu` over community `do_bench` is the transition from event-based timing to profiler-based timing. For most users, the recommended usage is:

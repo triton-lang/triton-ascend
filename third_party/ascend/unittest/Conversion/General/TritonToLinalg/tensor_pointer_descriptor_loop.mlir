@@ -129,11 +129,15 @@ module attributes {hacc.target = #hacc.target<"Ascend910B2">} {
 // MEMORY: %[[ROWS:.*]] = arith.addi %[[S]], {{.*}} : tensor<4x4xi32>
 // MEMORY: %[[INDEX:.*]] = arith.addi %[[ROWS]], {{.*}} : tensor<4x4xi32>
 // MEMORY: %[[W:.*]] = arith.extsi %[[INDEX]] : tensor<4x4xi32> to tensor<4x4xi64>
-// MEMORY: tensor.extract %[[W]]
-// MEMORY: %[[SRC:.*]] = memref.reinterpret_cast %arg0
-// MEMORY: %[[V:.*]] = memref.load %[[SRC]]
-// MEMORY: memref.store %[[V]]
-// MEMORY: memref.reinterpret_cast %arg1
+// MEMORY: scf.for %[[R:[^ ]+]] =
+// MEMORY: tensor.extract %[[W]][%[[R]], %c0]
+// MEMORY: %[[SRC:.*]] = memref.reinterpret_cast %arg0 {{.*}} sizes: [4], strides: [1]
+// MEMORY: %[[IN:.*]] = memref.subview %[[TILE:.*]][%[[R]], 0] [1, 4]
+// MEMORY: memref.copy %[[SRC]], %[[IN]]
+// MEMORY: scf.for %[[SROW:[^ ]+]] =
+// MEMORY: %[[DST:.*]] = memref.reinterpret_cast %arg1 {{.*}} sizes: [4], strides: [1]
+// MEMORY: %[[OUT:.*]] = memref.subview %[[TILE]][%[[SROW]], 0] [1, 4]
+// MEMORY: memref.copy %[[OUT]], %[[DST]]
 // MEMORY-DAG: %[[NEXT_OUT:.*]] = arith.addi %[[OUTPUT]], %[[ADV]] : i32
 // MEMORY-DAG: %[[NEXT_IN:.*]] = arith.addi %[[INPUT]], %[[ADVI]] : index
 // MEMORY: scf.yield %[[NEXT_OUT]], %[[NEXT_IN]] : i32, index

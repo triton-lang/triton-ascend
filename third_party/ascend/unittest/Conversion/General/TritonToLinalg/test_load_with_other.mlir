@@ -117,6 +117,29 @@ module attributes {hacc.target = #hacc.target<"Ascend910B4">} {
 
 // -----
 
+// A partial int8 load must not zero-pad the inactive tail of the other load.
+// CHECK-LABEL: func.func @load_other_tensor_i8(
+// CHECK: %[[OTHER:.*]] = bufferization.to_tensor
+// CHECK: memref.copy
+// CHECK: %[[LOADED:.*]] = bufferization.to_tensor
+// CHECK-NOT: tensor.insert_slice
+// CHECK: arith.select {{.*}}, %[[LOADED]], %[[OTHER]]
+// CHECK: return
+tt.func public @load_other_tensor_i8(%src: !tt.ptr<i8>, %fill: !tt.ptr<i8>, %n: i32) -> tensor<128xi8> {
+  %i = tt.make_range {start = 0 : i32, end = 128 : i32} : tensor<128xi32>
+  %limit = tt.splat %n : i32 -> tensor<128xi32>
+  %mask = arith.cmpi slt, %i, %limit : tensor<128xi32>
+  %fb = tt.splat %fill : !tt.ptr<i8> -> tensor<128x!tt.ptr<i8>>
+  %fp = tt.addptr %fb, %i : tensor<128x!tt.ptr<i8>>, tensor<128xi32>
+  %other = tt.load %fp : tensor<128x!tt.ptr<i8>>
+  %base = tt.splat %src : !tt.ptr<i8> -> tensor<128x!tt.ptr<i8>>
+  %ptr = tt.addptr %base, %i : tensor<128x!tt.ptr<i8>>, tensor<128xi32>
+  %v = tt.load %ptr, %mask, %other : tensor<128x!tt.ptr<i8>>
+  tt.return %v : tensor<128xi8>
+}
+
+// -----
+
 // Case 3: Scalar other=0.0 (unchanged fill path)
 // CHECK-LABEL: func.func @load_other_scalar_zero
 // CHECK: %[[CST:.*]] = arith.constant 0.000000e+00 : f32

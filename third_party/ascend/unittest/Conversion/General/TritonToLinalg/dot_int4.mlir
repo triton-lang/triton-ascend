@@ -73,10 +73,12 @@ module attributes {hacc.target = #hacc.target<"Ascend910B2">} {
 // CHECK: linalg.fill
 // CHECK: memref.alloc
 // CHECK: scf.if
-// CHECK: memref.load
+// CHECK: memref.copy {{.*}} : memref<1x?xi8, {{.*}}> to memref<1x?xi8,
+// CHECK: scf.if
+// CHECK: memref.copy {{.*}} : memref<1x?xi8, strided<[128, 1], {{.*}}> to memref<1x?xi8,
 // CHECK: linalg.matmul
 // CHECK: annotation.mark %{{[0-9]+}} {enable_i4} : tensor<128x128xi32>
 // CHECK: call @triton_print{{[_0-9]*}}
 // CHECK: scf.if
-// CHECK: memref.store
+// CHECK: memref.copy {{.*}} : memref<?xi32, {{.*}}> to memref<?xi32,
 // CHECK: return

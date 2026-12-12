@@ -1,6 +1,8 @@
-// RUN: triton-opt --triton-memory-access=compile-on-910-95=true '--triton-to-linalg=global-kernel=false named-ops=True enable-nd2nz-on-vector=False compile-on-910-95=true' --split-input-file %s | FileCheck %s
+// RUN: triton-opt '--triton-memory-access=compile-on-910-95=true compile-mode=simd' '--triton-to-linalg=global-kernel=false named-ops=True enable-nd2nz-on-vector=False compile-on-910-95=true' --split-input-file %s | FileCheck %s
+// RUN: triton-opt '--triton-memory-access=compile-on-910-95=true compile-mode=simd_simt_template' '--triton-to-linalg=global-kernel=false named-ops=True enable-nd2nz-on-vector=False compile-on-910-95=true' --split-input-file %s | FileCheck %s
 
-// Dynamic i32 pitches retain exact lane arithmetic and both mask bounds.
+// Dynamic pitches permit row copies along the contiguous dimension.
+// Both modes preserve the active row and column counts.
 // CHECK-LABEL: func.func @addptr_implicit_perm_load_2d(
 // CHECK-DAG: %[[ZERO:.*]] = arith.constant 0 : index
 // CHECK-DAG: %[[FOUR:.*]] = arith.constant 4 : index
@@ -21,18 +23,18 @@
 // CHECK: %[[VIEW:.*]] = memref.reinterpret_cast %arg2 to offset: [%[[OFFSET]]], sizes: [1], strides: [1]
 // CHECK: %[[VALUE:.*]] = memref.load %[[VIEW]]
 // CHECK: memref.store %[[VALUE]], %[[BUFFER]][%[[R]], %[[C]]]
-// CHECK: %[[TENSOR:.*]] = bufferization.to_tensor %[[BUFFER]]
 // CHECK-NOT: linalg.transpose
 // CHECK: arith.muli {{.*}} : tensor<4x1xi32>
 // CHECK: %[[OUTPUT32:.*]] = arith.addi {{.*}} : tensor<4x64xi32>
 // CHECK: %[[OUTPUT64:.*]] = arith.extsi %[[OUTPUT32]] : tensor<4x64xi32> to tensor<4x64xi64>
 // CHECK: scf.for %[[R2:.*]] = %[[ZERO]] to %[[ROWS]] step
-// CHECK: scf.for %[[C2:.*]] = %[[ZERO]] to %[[COLS]] step
-// CHECK: %[[ADDRESS2:.*]] = tensor.extract %[[OUTPUT64]][%[[R2]], %[[C2]]]
+// CHECK: %[[WRITE:.*]] = arith.cmpi sgt, %[[COLS]], %[[ZERO]] : index
+// CHECK: scf.if %[[WRITE]]
+// CHECK: %[[ADDRESS2:.*]] = tensor.extract %[[OUTPUT64]][%[[R2]], %[[ZERO]]]
 // CHECK: %[[OFFSET2:.*]] = arith.index_cast %[[ADDRESS2]] : i64 to index
-// CHECK: %[[VALUE2:.*]] = tensor.extract %[[TENSOR]][%[[R2]], %[[C2]]]
-// CHECK: %[[VIEW2:.*]] = memref.reinterpret_cast %arg3 to offset: [%[[OFFSET2]]], sizes: [1], strides: [1]
-// CHECK: memref.store %[[VALUE2]], %[[VIEW2]]
+// CHECK: %[[VIEW2:.*]] = memref.reinterpret_cast %arg3 to offset: [%[[OFFSET2]]], sizes: [%[[COLS]]], strides: [1]
+// CHECK: %[[ROW2:.*]] = memref.subview %[[BUFFER]][%[[R2]], 0] [1, %[[COLS]]]
+// CHECK: memref.copy %[[ROW2]], %[[VIEW2]]
 // CHECK-NOT: linalg.transpose
 // CHECK: return
 
@@ -50,25 +52,26 @@
 // CHECK: %[[BUFFER:.*]] = memref.alloc() : memref<4x64xf32>
 // CHECK: linalg.fill {{.*}} outs(%[[BUFFER]] : memref<4x64xf32>)
 // CHECK: scf.for %[[R:.*]] = %[[ZERO]] to %[[ROWS]] step
-// CHECK: scf.for %[[C:.*]] = %[[ZERO]] to %[[COLS]] step
-// CHECK: %[[ADDRESS:.*]] = tensor.extract %[[INPUT64]][%[[R]], %[[C]]]
+// CHECK: %[[READ:.*]] = arith.cmpi sgt, %[[COLS]], %[[ZERO]] : index
+// CHECK: scf.if %[[READ]]
+// CHECK: %[[ADDRESS:.*]] = tensor.extract %[[INPUT64]][%[[R]], %[[ZERO]]]
 // CHECK: %[[OFFSET:.*]] = arith.index_cast %[[ADDRESS]] : i64 to index
-// CHECK: %[[VIEW:.*]] = memref.reinterpret_cast %arg2 to offset: [%[[OFFSET]]], sizes: [1], strides: [1]
-// CHECK: %[[VALUE:.*]] = memref.load %[[VIEW]]
-// CHECK: memref.store %[[VALUE]], %[[BUFFER]][%[[R]], %[[C]]]
+// CHECK: %[[VIEW:.*]] = memref.reinterpret_cast %arg2 to offset: [%[[OFFSET]]], sizes: [%[[COLS]]], strides: [1]
+// CHECK: %[[ROW:.*]] = memref.subview %[[BUFFER]][%[[R]], 0] [1, %[[COLS]]]
+// CHECK: memref.copy %[[VIEW]], %[[ROW]]
 // CHECK: %[[TENSOR:.*]] = bufferization.to_tensor %[[BUFFER]]
-// CHECK-NOT: linalg.transpose
-// CHECK: arith.muli {{.*}} : tensor<1x64xi32>
-// CHECK: %[[OUTPUT32:.*]] = arith.addi {{.*}} : tensor<4x64xi32>
-// CHECK: %[[OUTPUT64:.*]] = arith.extsi %[[OUTPUT32]] : tensor<4x64xi32> to tensor<4x64xi64>
-// CHECK: scf.for %[[R2:.*]] = %[[ZERO]] to %[[ROWS]] step
-// CHECK: scf.for %[[C2:.*]] = %[[ZERO]] to %[[COLS]] step
-// CHECK: %[[ADDRESS2:.*]] = tensor.extract %[[OUTPUT64]][%[[R2]], %[[C2]]]
+// CHECK: %[[BASE64:.*]] = arith.addi {{.*}} : tensor<64x4xi64>
+// CHECK: %[[OUTPUT64:.*]] = arith.addi %[[BASE64]], {{.*}} : tensor<64x4xi64>
+// CHECK: %[[TRANS:.*]] = linalg.transpose ins(%[[TENSOR]] : tensor<4x64xf32>) {{.*}} permutation = [1, 0]
+// CHECK: %[[LOCAL:.*]] = bufferization.to_memref %[[TRANS]] : memref<64x4xf32>
+// CHECK: scf.for %[[R2:.*]] = %[[ZERO]] to %[[COLS]] step
+// CHECK: %[[WRITE:.*]] = arith.cmpi sgt, %[[ROWS]], %[[ZERO]] : index
+// CHECK: scf.if %[[WRITE]]
+// CHECK: %[[ADDRESS2:.*]] = tensor.extract %[[OUTPUT64]][%[[R2]], %[[ZERO]]]
 // CHECK: %[[OFFSET2:.*]] = arith.index_cast %[[ADDRESS2]] : i64 to index
-// CHECK: %[[VALUE2:.*]] = tensor.extract %[[TENSOR]][%[[R2]], %[[C2]]]
-// CHECK: %[[VIEW2:.*]] = memref.reinterpret_cast %arg3 to offset: [%[[OFFSET2]]], sizes: [1], strides: [1]
-// CHECK: memref.store %[[VALUE2]], %[[VIEW2]]
-// CHECK-NOT: linalg.transpose
+// CHECK: %[[VIEW2:.*]] = memref.reinterpret_cast %arg3 to offset: [%[[OFFSET2]]], sizes: [%[[ROWS]]], strides: [1]
+// CHECK: %[[ROW2:.*]] = memref.subview %[[LOCAL]][%[[R2]], 0] [1, %[[ROWS]]]
+// CHECK: memref.copy %[[ROW2]], %[[VIEW2]]
 // CHECK: return
 
 // This block load has no boundaryCheck; only its output store is masked.
@@ -92,16 +95,16 @@
 // CHECK: %[[VIEW:.*]] = memref.reinterpret_cast %arg2 to offset: [%[[ADDR]]], sizes: [1], strides: [1]
 // CHECK: %[[VALUE:.*]] = memref.load %[[VIEW]]
 // CHECK: memref.store %[[VALUE]], %[[BUFFER]][%[[R]], %[[C]]]
-// CHECK: %[[TENSOR:.*]] = bufferization.to_tensor %[[BUFFER]]
 // CHECK: %[[OUTPUT32:.*]] = arith.addi {{.*}} : tensor<4x64xi32>
 // CHECK: %[[OUTPUT64:.*]] = arith.extsi %[[OUTPUT32]] : tensor<4x64xi32> to tensor<4x64xi64>
 // CHECK: scf.for %[[R2:.*]] = %[[ZERO]] to %[[ROWS]] step
-// CHECK: scf.for %[[C2:.*]] = %[[ZERO]] to %[[COLS]] step
-// CHECK: %[[ADDRESS2:.*]] = tensor.extract %[[OUTPUT64]][%[[R2]], %[[C2]]]
+// CHECK: %[[WRITE:.*]] = arith.cmpi sgt, %[[COLS]], %[[ZERO]] : index
+// CHECK: scf.if %[[WRITE]]
+// CHECK: %[[ADDRESS2:.*]] = tensor.extract %[[OUTPUT64]][%[[R2]], %[[ZERO]]]
 // CHECK: %[[OFFSET2:.*]] = arith.index_cast %[[ADDRESS2]] : i64 to index
-// CHECK: %[[VALUE2:.*]] = tensor.extract %[[TENSOR]][%[[R2]], %[[C2]]]
-// CHECK: %[[VIEW2:.*]] = memref.reinterpret_cast %arg3 to offset: [%[[OFFSET2]]], sizes: [1], strides: [1]
-// CHECK: memref.store %[[VALUE2]], %[[VIEW2]]
+// CHECK: %[[VIEW2:.*]] = memref.reinterpret_cast %arg3 to offset: [%[[OFFSET2]]], sizes: [%[[COLS]]], strides: [1]
+// CHECK: %[[ROW2:.*]] = memref.subview %[[BUFFER]][%[[R2]], 0] [1, %[[COLS]]]
+// CHECK: memref.copy %[[ROW2]], %[[VIEW2]]
 // CHECK-NOT: linalg.transpose
 // CHECK: return
 
@@ -119,12 +122,13 @@
 // CHECK: %[[BUFFER:.*]] = memref.alloc() : memref<4x64xf32>
 // CHECK: linalg.fill {{.*}} outs(%[[BUFFER]] : memref<4x64xf32>)
 // CHECK: scf.for %[[R:.*]] = %[[ZERO]] to %[[ROWS]] step
-// CHECK: scf.for %[[C:.*]] = %[[ZERO]] to %[[COLS]] step
-// CHECK: %[[ADDRESS:.*]] = tensor.extract %[[INPUT64]][%[[R]], %[[C]]]
+// CHECK: %[[READ:.*]] = arith.cmpi sgt, %[[COLS]], %[[ZERO]] : index
+// CHECK: scf.if %[[READ]]
+// CHECK: %[[ADDRESS:.*]] = tensor.extract %[[INPUT64]][%[[R]], %[[ZERO]]]
 // CHECK: %[[OFFSET:.*]] = arith.index_cast %[[ADDRESS]] : i64 to index
-// CHECK: %[[VIEW:.*]] = memref.reinterpret_cast %arg2 to offset: [%[[OFFSET]]], sizes: [1], strides: [1]
-// CHECK: %[[VALUE:.*]] = memref.load %[[VIEW]]
-// CHECK: memref.store %[[VALUE]], %[[BUFFER]][%[[R]], %[[C]]]
+// CHECK: %[[VIEW:.*]] = memref.reinterpret_cast %arg2 to offset: [%[[OFFSET]]], sizes: [%[[COLS]]], strides: [1]
+// CHECK: %[[ROW:.*]] = memref.subview %[[BUFFER]][%[[R]], 0] [1, %[[COLS]]]
+// CHECK: memref.copy %[[VIEW]], %[[ROW]]
 // CHECK: %[[TENSOR:.*]] = bufferization.to_tensor %[[BUFFER]]
 // CHECK: %[[STRIDE:.*]] = arith.index_cast %arg7 : i32 to index
 // CHECK: %[[COLUMNBASE:.*]] = arith.muli {{.*}}, %[[STRIDE]] : index

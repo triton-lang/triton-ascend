@@ -51,8 +51,6 @@ namespace mlir {
 namespace triton {
 namespace {
 
-
-
 // Expand each printed pointer while addptr still carries its pointee type.
 // Keep consecutive numeric operands together with their signedness entries.
 static WalkResult preparePointerOperands(PrintOp op) {

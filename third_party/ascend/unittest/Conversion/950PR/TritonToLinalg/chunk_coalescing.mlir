@@ -200,12 +200,28 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
 // CHECK-NOT: hacc.coalesce_factor
 // CHECK-LABEL: func.func @tile_chunk_skip_2d_dynamic_boundary
 // CHECK-NOT: tensor<2x256x256
-// CHECK: arith.cmpi slt, {{.*}} : tensor<256x1xi32>
-// CHECK: arith.cmpi slt, {{.*}} : tensor<1x256xi32>
-// CHECK: %[[MASK:.*]] = arith.andi {{.*}} : tensor<256x256xi1>
+// The dynamic pitch permits row copies. Both directions must use the
+// same masked extents, including a zero-width tail.
+// CHECK: %[[RLIMIT:.*]] = arith.minsi {{.*}}, %c256 : index
+// CHECK: %[[ROWS:.*]] = arith.maxsi %[[RLIMIT]], %c0 : index
+// CHECK: %[[CLIMIT:.*]] = arith.minsi {{.*}}, %c256 : index
+// CHECK: %[[COLS:.*]] = arith.maxsi %[[CLIMIT]], %c0 : index
 // CHECK: %[[ADDR:.*]] = arith.extsi {{.*}} : tensor<256x256xi32> to tensor<256x256xi64>
-// CHECK: %[[VAL:.*]] = call @triton_indirect_load(%arg2, %[[ADDR]], %[[MASK]], {{.*}}) {{.*}} -> tensor<256x256xf32>
-// CHECK: call @triton_indirect_store(%arg3, %[[ADDR]], %[[VAL]], %[[MASK]])
+// CHECK: linalg.fill
+// CHECK: scf.for %[[I:[^ ]+]] = %c0 to %[[ROWS]] step
+// CHECK: %[[READ:.*]] = arith.cmpi sgt, %[[COLS]], %c0 : index
+// CHECK: scf.if %[[READ]]
+// CHECK: tensor.extract %[[ADDR]][%[[I]], %c0]
+// CHECK: %[[SRC:.*]] = memref.reinterpret_cast %arg2 {{.*}} sizes: [%[[COLS]]], strides: [1]
+// CHECK: %[[IN:.*]] = memref.subview %[[BUF:.*]][%[[I]], 0] [1, %[[COLS]]]
+// CHECK: memref.copy %[[SRC]], %[[IN]]
+// CHECK: scf.for %[[J:[^ ]+]] = %c0 to %[[ROWS]] step
+// CHECK: %[[WRITE:.*]] = arith.cmpi sgt, %[[COLS]], %c0 : index
+// CHECK: scf.if %[[WRITE]]
+// CHECK: tensor.extract %[[ADDR]][%[[J]], %c0]
+// CHECK: %[[DST:.*]] = memref.reinterpret_cast %arg3 {{.*}} sizes: [%[[COLS]]], strides: [1]
+// CHECK: %[[OUT:.*]] = memref.subview %[[BUF]][%[[J]], 0] [1, %[[COLS]]]
+// CHECK: memref.copy %[[OUT]], %[[DST]]
 module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
   tt.func public @tile_chunk_skip_2d_dynamic_boundary(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32},
                                                       %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32},

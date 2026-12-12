@@ -23,8 +23,8 @@
 #include "ascend/include/TritonToLinalg/FunctionConverter.h"
 #include "ascend/include/Utils/DebugUtils.h"
 
-#include "TritonToLinalg/TritonToLinalgPass.h"
 #include "Dialect/TritonAscend/IR/TritonAscendDialect.h"
+#include "TritonToLinalg/TritonToLinalgPass.h"
 #include "bishengir/Dialect/HFusion/IR/HFusion.h"
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
 #include "mlir/Conversion/ControlFlowToSCF/ControlFlowToSCF.h"
@@ -125,8 +125,10 @@ public:
     // and duplicate its symbol name during the driver, tripping SymbolTable
     // assertions in unrelated passes.
     if (op.isExternal()) {
-      auto type = FunctionType::get(getContext(), sigConv.getConvertedTypes(), resultTypes);
-      auto decl = rewriter.create<func::FuncOp>(op.getLoc(), op.getName(), type);
+      auto type = FunctionType::get(getContext(), sigConv.getConvertedTypes(),
+                                    resultTypes);
+      auto decl =
+          rewriter.create<func::FuncOp>(op.getLoc(), op.getName(), type);
       decl.setPrivate();
       rewriter.eraseOp(op);
       return success();
@@ -175,7 +177,8 @@ LogicalResult inlineDeviceCalls(ModuleOp module) {
         DominanceInfo dominance(callee);
         if (failed(transformCFGToSCF(callee.getBody(), toSCF, dominance)) ||
             !callee.getBody().hasOneBlock())
-          return call.emitError("cannot structure device function control flow");
+          return call.emitError(
+              "cannot structure device function control flow");
       }
       Block &entry = callee.getBody().front();
       auto ret = dyn_cast<triton::ReturnOp>(entry.getTerminator());
@@ -184,8 +187,9 @@ LogicalResult inlineDeviceCalls(ModuleOp module) {
         return call.emitError("incompatible Triton device function signature");
       if (auto attr = callee->getAttrOfType<BoolAttr>("noinline");
           attr && attr.getValue())
-        call.emitWarning("Ascend has no device-side calling convention, so the "
-                         "noinline attribute is not honored; inlining the callee");
+        call.emitWarning(
+            "Ascend has no device-side calling convention, so the "
+            "noinline attribute is not honored; inlining the callee");
 
       IRMapping mapping;
       mapping.map(entry.getArguments(), call.getOperands());

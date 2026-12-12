@@ -13,12 +13,10 @@ module attributes {hacc.target = #hacc.target<"Ascend910B2">} {
   // CHECK: %[[COUNT64:.*]] = arith.extsi %[[SELECTED]] : tensor<1xi32> to tensor<1xi64>
   // CHECK: %[[ROW:.*]] = arith.addi %[[COUNT64]], %{{.*}} : tensor<1xi64>
   // CHECK: %[[OFFSET:.*]] = arith.muli %[[ROW]], %{{.*}} : tensor<1xi64>
-  // CHECK: %[[SCALAR:.*]] = tensor.collapse_shape %[[OFFSET]] [] : tensor<1xi64> into tensor<i64>
-  // CHECK: %[[ROWS:.*]] = linalg.broadcast ins(%[[SCALAR]] : tensor<i64>)
-  // CHECK: %[[OFFSETS:.*]] = arith.addi %[[ROWS]], %{{.*}} : tensor<8xi64>
-  // CHECK: %[[VALUE:.*]] = tensor.extract %[[OFFSETS]][%{{.*}}] : tensor<8xi64>
+  // CHECK: %[[VALUE:.*]] = tensor.extract %[[OFFSET]][%c0] : tensor<1xi64>
   // CHECK: %[[INDEX:.*]] = arith.index_cast %[[VALUE]] : i64 to index
-  // CHECK: memref.reinterpret_cast %{{.*}} to offset: [%[[INDEX]]]
+  // CHECK: %[[SRC:.*]] = memref.reinterpret_cast %arg4 to offset: [%[[INDEX]]], sizes: [8], strides: [1]
+  // CHECK: memref.copy %[[SRC]],
   // CHECK: return
   tt.func public @cmp_extui_row_offset(%tokens: !tt.ptr<i64>, %counts: !tt.ptr<i64>, %data: !tt.ptr<f32>, %output: !tt.ptr<f32>) {
     %pad = arith.constant dense<2047> : tensor<1xi64>

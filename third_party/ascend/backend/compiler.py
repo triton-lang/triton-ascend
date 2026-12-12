@@ -590,8 +590,7 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=True):
 
         ascend.passes.ttir.add_triton_control_flow_opt(pm)
         ascend.passes.ttir.add_triton_to_annotation(pm)
-        ascend.passes.ttir.add_triton_memory_access(pm, compile_on_910_95, compile_mode,
-                                                  force_explicit_load_transpose)
+        ascend.passes.ttir.add_triton_memory_access(pm, compile_on_910_95, compile_mode, force_explicit_load_transpose)
         ascend.passes.ttir.add_triton_to_hivm(pm)
         ascend.passes.ttir.add_triton_to_hfusion(pm, compile_on_910_95)
         ascend.passes.ttir.add_triton_to_llvm(pm)

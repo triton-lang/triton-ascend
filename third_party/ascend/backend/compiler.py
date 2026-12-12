@@ -1005,9 +1005,11 @@ def _apply_cpp_simd_simt_decision(metadata, effective: str, superblock_factor: i
     metadata["auto_simt_effective_kind"] = effective
     if effective == "all_simd":
         # ``simd_simt`` is the user's request to run the Route Model, not the
-        # backend mode after selection.  Keeping it here makes later compiler
-        # stages add mixed-runtime flags even though no SIMT scope exists.
-        metadata["compile_mode"] = "simd"
+        # backend mode after selection.  Route all-SIMD selections to the
+        # default ``simd_simt_template`` pipeline so structured operations stay
+        # on SIMD while unstructured/indirect/strided accesses can still use
+        # the faster SIMT templates instead of falling back to scalar loops.
+        metadata["compile_mode"] = "simd_simt_template"
         metadata["parallel_mode"] = "simd"
         # All-SIMD can still execute AutoBlockify V1 as a logical-program loop.
         # Keep the policy resolved before the cost model instead of disabling it.
@@ -1285,6 +1287,11 @@ def _run_cpp_simd_simt_costmodel(mod, metadata, opt, analysis_ttir_code: str = "
         superblock_factor = 1
     if not report or effective not in {"all_simd", "all_simt_only", "mixed_simd_simt", "backend_default"}:
         raise RuntimeError("invalid native SIMD/SIMT costmodel result")
+    if effective == "all_simd":
+        # Clear model-control attributes after copying the report into metadata
+        # so downstream lowering honors compile_mode="simd_simt_template"
+        # instead of suppressing SIMT templates under isModelControlled(op).
+        ascend.ir.clear_simd_simt_costmodel_attrs(mod)
     _apply_cpp_simd_simt_decision(metadata, effective, superblock_factor, report, int(opt.num_warps))
     return effective
 

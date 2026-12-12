@@ -51,6 +51,8 @@ using namespace mlir;
 namespace py = pybind11;
 
 struct TLABuilder : public AscendNPUIROpBuilder {
+  int64_t ssbufOffset = 0;
+
   explicit TLABuilder(MLIRContext *context, std::string target = "",
                       std::string compile_mode = "simd")
       : AscendNPUIROpBuilder(context, target, compile_mode) {}
@@ -1593,13 +1595,41 @@ void init_tla_builder(py::module &&m) {
              if (!memrefType || !memrefType.hasStaticShape())
                throw std::invalid_argument(
                    "TLA alloc requires a static memref");
-             return self.create<memref::AllocOp>(memrefType).getResult();
+             if (hivm::getOptionalHIVMAddressSpace(type) != hivm::AddressSpace::SSBUF)
+               return self.create<memref::AllocOp>(memrefType).getResult();
+
+             // Reserve the same aligned range before splitting Cube and Vector.
+             // The backend also enforces the smaller non-MIX limit.
+             constexpr int64_t maxBytes = 3 * 1024;
+             int64_t bytes = memrefType.getElementTypeBitWidth() / 8;
+             for (int64_t dim : memrefType.getShape()) {
+               if (dim <= 0 || bytes > (maxBytes - self.ssbufOffset) / dim)
+                 throw std::invalid_argument("SSBUF allocation exceeds capacity");
+               bytes *= dim;
+             }
+             auto address = self.create<arith::ConstantIntOp>(self.ssbufOffset, 64);
+             self.ssbufOffset += llvm::alignTo(bytes, 32);
+             return self.create<hivm::PointerCastOp>(
+                 type, ValueRange{address}, ValueRange{}).getResult();
+           })
+      .def("create_tla_reinterpret",
+           [](TLABuilder &self, Value source, Type type) -> Value {
+             auto cast = source.getDefiningOp<hivm::PointerCastOp>();
+             if (!cast || cast->getNumOperands() != 1)
+               throw std::invalid_argument("reinterpret requires a whole SSBUF allocation");
+             return self.create<hivm::PointerCastOp>(
+                 type, ValueRange{cast->getOperand(0)}, ValueRange{}).getResult();
            })
       .def("create_tla_load_scalar",
-           [](TLABuilder &self, Value source, bool bypassDCache) {
+           [](TLABuilder &self, Value source, bool bypassDCache) -> Value {
              Value zero = self.create<arith::ConstantIndexOp>(0);
              SmallVector<Value> indices(
                  cast<MemRefType>(source.getType()).getRank(), zero);
+             auto type = cast<MemRefType>(source.getType());
+             if (hivm::getOptionalHIVMAddressSpace(type) ==
+                 hivm::AddressSpace::SSBUF)
+               return self.create<hivm::SSBufLoadOp>(
+                   type.getElementType(), source, ValueRange(indices)).getResult();
              auto load = self.create<memref::LoadOp>(source, ValueRange(indices));
              if (bypassDCache)
                load->setAttr(hivm::kDisableDCacheAttr,
@@ -1611,6 +1641,11 @@ void init_tla_builder(py::module &&m) {
              Value zero = self.create<arith::ConstantIndexOp>(0);
              SmallVector<Value> indices(
                  cast<MemRefType>(dest.getType()).getRank(), zero);
+             if (hivm::getOptionalHIVMAddressSpace(dest.getType()) ==
+                 hivm::AddressSpace::SSBUF) {
+               self.create<hivm::SSBufStoreOp>(value, dest, ValueRange(indices));
+               return;
+             }
              auto store =
                  self.create<memref::StoreOp>(value, dest, ValueRange(indices));
              if (bypassDCache)

@@ -73,7 +73,7 @@ from triton.language.core import constexpr, program_id, range, static_assert, st
 from ._decorator import experimental
 from .core import AddressSpace, buffer, buffer_type, vector, vector_type
 from .scope import pipeline, scope
-from .alloc import alloc
+from .alloc import alloc, reinterpret
 from .fill import fill
 from .dma import (
     L2CachePolicy,
@@ -205,6 +205,7 @@ __all__ = [
 
     # buffer alloc / view
     "alloc",
+    "reinterpret",
     "fill",
     "view",
     "subview",

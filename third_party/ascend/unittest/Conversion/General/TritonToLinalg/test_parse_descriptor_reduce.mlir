@@ -3,15 +3,20 @@
 // CHECK-LABEL: func.func @kernel
 // CHECK: %[[VALUES:.*]] = bufferization.to_tensor {{.*}} : memref<2x16xi32>
 // CHECK: %[[OFFSETS:.*]] = arith.addi {{.*}} : tensor<2x16xi64>
-// CHECK: %[[MASK:.*]] = arith.andi {{.*}} : tensor<2x16xi1>
-// CHECK: %[[MASK8:.*]] = arith.extui %[[MASK]] : tensor<2x16xi1> to tensor<2x16xi8>
-// CHECK: scf.for %[[ROW:[^ ]+]] =
-// CHECK: scf.for %[[COL:[^ ]+]] =
-// CHECK: %[[BYTE:.*]] = tensor.extract %[[MASK8]][%[[ROW]], %[[COL]]]
-// CHECK: %[[ACTIVE:.*]] = arith.trunci %[[BYTE]] : i8 to i1
+// The two clamped loop bounds guard the atomic update, including empty tiles.
+// CHECK: %[[RLIMIT:.*]] = arith.minsi {{.*}}, %c2 : index
+// CHECK: %[[RSIZE:.*]] = arith.subi %[[RLIMIT]], %[[RSTART:.*]] : index
+// CHECK: %[[HEIGHT:.*]] = arith.maxsi %[[RSIZE]], %c0 : index
+// CHECK: %[[CLIMIT:.*]] = arith.minsi {{.*}}, %c16 : index
+// CHECK: %[[CSIZE:.*]] = arith.subi %[[CLIMIT]], %[[CSTART:.*]] : index
+// CHECK: %[[WIDTH:.*]] = arith.maxsi %[[CSIZE]], %c0 : index
+// CHECK: hivm.hir.dcci
+// CHECK: %[[REND:.*]] = arith.addi %[[RSTART]], %[[HEIGHT]] : index
+// CHECK: scf.for %[[ROW:[^ ]+]] = %[[RSTART]] to %[[REND]] step
+// CHECK: %[[CEND:.*]] = arith.addi %[[CSTART]], %[[WIDTH]] : index
+// CHECK: scf.for %[[COL:[^ ]+]] = %[[CSTART]] to %[[CEND]] step
 // CHECK: %[[OFFSET:.*]] = tensor.extract %[[OFFSETS]][%[[ROW]], %[[COL]]]
 // CHECK: %[[INDEX:.*]] = arith.index_cast %[[OFFSET]] : i64 to index
-// CHECK: scf.if %[[ACTIVE]] {
 // CHECK: %[[VALUE:.*]] = tensor.extract %[[VALUES]][%[[ROW]], %[[COL]]]
 // CHECK: %[[DST:.*]] = memref.reinterpret_cast %arg3 to offset: [%[[INDEX]]], sizes: [1], strides: [1]
 // CHECK: %[[SINGLE:.*]] = tensor.from_elements %[[VALUE]] : tensor<1xi32>

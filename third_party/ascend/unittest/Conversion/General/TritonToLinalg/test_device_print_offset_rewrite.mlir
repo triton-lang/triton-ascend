@@ -32,24 +32,23 @@ module attributes {hacc.target = #hacc.target<"Ascend910_9382">} {
 // CHECK-LABEL:  func.func private @triton_print{{[_0-9]*}}(i32)
 // CHECK-SAME:   isSigned = array<i32: 1>
 // CHECK-LABEL: func.func @triton_max_6d_dimm1
-// CHECK-DAG: %[[ROW_PITCH:.*]] = arith.constant 31744 : i32
-// CHECK-DAG: %[[PLANE_PITCH:.*]] = arith.constant 1024 : i32
-// CHECK-DAG: %[[WIDTH:.*]] = arith.constant 256 : i32
+// CHECK-DAG: %[[ROW_PITCH:.*]] = arith.constant 31744 : index
+// CHECK-DAG: %[[PLANE_PITCH:.*]] = arith.constant 1024 : index
+// CHECK-DAG: %[[WIDTH:.*]] = arith.constant 256 : index
 // CHECK: scf.for %[[I:[^ ]+]] =
 // CHECK: scf.for %[[J:[^ ]+]] =
 // CHECK: scf.for %[[K:[^ ]+]] =
 // CHECK: scf.for %[[L:[^ ]+]] =
-// CHECK: %[[I32:.*]] = arith.index_cast %[[I]] : index to i32
-// CHECK: %[[ROW:.*]] = arith.muli %[[I32]], %[[ROW_PITCH]] : i32
-// CHECK: %[[J32:.*]] = arith.index_cast %[[J]] : index to i32
-// CHECK: %[[PLANE:.*]] = arith.muli %[[J32]], %[[PLANE_PITCH]] : i32
-// CHECK: %[[BASE:.*]] = arith.addi %[[ROW]], %[[PLANE]] : i32
-// CHECK: %[[K32:.*]] = arith.index_cast %[[K]] : index to i32
-// CHECK: %[[COL:.*]] = arith.muli %[[K32]], %[[WIDTH]] : i32
-// CHECK: %[[OFF:.*]] = arith.addi %[[BASE]], %[[COL]] : i32
-// CHECK: %[[L32:.*]] = arith.index_cast %[[L]] : index to i32
-// CHECK: %[[PRINTED:.*]] = arith.addi %[[OFF]], %[[L32]] : i32
+// CHECK: %[[ROW:.*]] = arith.muli %[[I]], %[[ROW_PITCH]] : index
+// CHECK: %[[PLANE:.*]] = arith.muli %[[J]], %[[PLANE_PITCH]] : index
+// CHECK: %[[BASE:.*]] = arith.addi %[[ROW]], %[[PLANE]] : index
+// CHECK: %[[COL:.*]] = arith.muli %[[K]], %[[WIDTH]] : index
+// CHECK: %[[OFF:.*]] = arith.addi %[[BASE]], %[[COL]] : index
+// CHECK: %[[COORD:.*]] = arith.addi %[[OFF]], %[[L]] : index
+// CHECK: %[[PRINTED:.*]] = arith.index_cast %[[COORD]] : index to i32
 // CHECK: func.call @triton_print{{[_0-9]*}}(%[[PRINTED]]) : (i32) -> ()
+// CHECK: memref.reinterpret_cast %arg2 to offset: [0], sizes: [4, 31, 4, 256, 1, 1], strides: [31744, 1024, 256, 1, 1, 1]
+// CHECK: memref.copy {{.*}} to memref<4x31x4x256x1x1xi8>
 
 module attributes {hacc.target = #hacc.target<"Ascend910_9382">} {
   tt.func public @triton_max_6d_dimm1(%arg0: !tt.ptr<i8> {tt.divisibility = 16 : i32}, %arg1: !tt.ptr<i8> {tt.divisibility = 16 : i32}) attributes {noinline = false} {
@@ -139,26 +138,25 @@ module attributes {hacc.target = #hacc.target<"Ascend910_9382">} {
 // -----
 
 // CHECK-LABEL: func.func @triton_max_6d_dimm1
-// CHECK-DAG: %[[ROW_PITCH:.*]] = arith.constant 31744 : i32
-// CHECK-DAG: %[[PLANE_PITCH:.*]] = arith.constant 1024 : i32
-// CHECK-DAG: %[[WIDTH:.*]] = arith.constant 256 : i32
-// CHECK-DAG: %[[THREE:.*]] = arith.constant 3 : i32
+// CHECK-DAG: %[[ROW_PITCH:.*]] = arith.constant 95232 : index
+// CHECK-DAG: %[[PLANE_PITCH:.*]] = arith.constant 3072 : index
+// CHECK-DAG: %[[WIDTH:.*]] = arith.constant 768 : index
+// CHECK-DAG: %[[THREE:.*]] = arith.constant 3 : index
 // CHECK: scf.for %[[I:[^ ]+]] =
 // CHECK: scf.for %[[J:[^ ]+]] =
 // CHECK: scf.for %[[K:[^ ]+]] =
 // CHECK: scf.for %[[L:[^ ]+]] =
-// CHECK: %[[I32:.*]] = arith.index_cast %[[I]] : index to i32
-// CHECK: %[[ROW:.*]] = arith.muli %[[I32]], %[[ROW_PITCH]] : i32
-// CHECK: %[[J32:.*]] = arith.index_cast %[[J]] : index to i32
-// CHECK: %[[PLANE:.*]] = arith.muli %[[J32]], %[[PLANE_PITCH]] : i32
-// CHECK: %[[BASE:.*]] = arith.addi %[[ROW]], %[[PLANE]] : i32
-// CHECK: %[[K32:.*]] = arith.index_cast %[[K]] : index to i32
-// CHECK: %[[COL:.*]] = arith.muli %[[K32]], %[[WIDTH]] : i32
-// CHECK: %[[OFF:.*]] = arith.addi %[[BASE]], %[[COL]] : i32
-// CHECK: %[[L32:.*]] = arith.index_cast %[[L]] : index to i32
-// CHECK: %[[COORD:.*]] = arith.addi %[[OFF]], %[[L32]] : i32
-// CHECK: %[[PRINTED:.*]] = arith.muli %[[COORD]], %[[THREE]] : i32
+// CHECK: %[[ROW:.*]] = arith.muli %[[I]], %[[ROW_PITCH]] : index
+// CHECK: %[[PLANE:.*]] = arith.muli %[[J]], %[[PLANE_PITCH]] : index
+// CHECK: %[[BASE:.*]] = arith.addi %[[ROW]], %[[PLANE]] : index
+// CHECK: %[[COL:.*]] = arith.muli %[[K]], %[[WIDTH]] : index
+// CHECK: %[[OFF:.*]] = arith.addi %[[BASE]], %[[COL]] : index
+// CHECK: %[[LAST:.*]] = arith.muli %[[L]], %[[THREE]] : index
+// CHECK: %[[COORD:.*]] = arith.addi %[[OFF]], %[[LAST]] : index
+// CHECK: %[[PRINTED:.*]] = arith.index_cast %[[COORD]] : index to i32
 // CHECK: func.call @triton_print{{[_0-9]*}}(%[[PRINTED]]) : (i32) -> ()
+// CHECK: memref.reinterpret_cast %arg2 to offset: [0], sizes: [4, 31, 4, 256, 1, 1], strides: [95232, 3072, 768, 3, 1, 1]
+// CHECK: memref.copy {{.*}} to memref<4x31x4x256x1x1xi8>
 
 module attributes {hacc.target = #hacc.target<"Ascend910_9382">} {
   tt.func public @triton_max_6d_dimm1(%arg0: !tt.ptr<i8> {tt.divisibility = 16 : i32}, %arg1: !tt.ptr<i8> {tt.divisibility = 16 : i32}) attributes {noinline = false} {

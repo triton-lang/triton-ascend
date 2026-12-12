@@ -12,10 +12,9 @@
 // CHECK: %[[V:.*]] = memref.load %[[P]]
 // CHECK: memref.store %[[V]], {{.*}}[%[[I]], %[[J]]]
 // CHECK: %[[EXP:.*]] = math.exp
-// CHECK: scf.for
-// CHECK: scf.for
-// CHECK: %[[OUT:.*]] = tensor.extract %[[EXP]]
-// CHECK: memref.store %[[OUT]]
+// CHECK: %[[DST:.*]] = memref.reinterpret_cast %arg0 {{.*}} sizes: [8, 16], strides: [16, 1]
+// CHECK: %[[OUT:.*]] = tt.trans %[[EXP]] {order = array<i32: 1, 0>}
+// CHECK: bufferization.materialize_in_destination %[[OUT]] in writable %[[DST]]
 // CHECK: tt.return
 tt.func public @indirect_mix_kernel(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %arg1: !tt.ptr<i64> {tt.divisibility = 16 : i32}, %arg2: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %arg3: i32 {tt.divisibility = 16 : i32}) attributes {noinline = false} {
     %cst = arith.constant dense<16> : tensor<1x8xi32>

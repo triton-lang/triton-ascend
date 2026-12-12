@@ -36,10 +36,14 @@ struct AccessFacts {
   MemoryPointerInfos pointers;
   // Shared masks are decomposed once, then reused by every access to them.
   llvm::DenseMap<Value, MaskDecomposition> masks;
-  llvm::DenseSet<Value> nonWrappingPointers;
+  // Ordinary loads and stores inherit PtrAnalysis's no-overflow contract.
+  // Only atomic block lowering requires a separate source-width proof.
+  llvm::DenseSet<Operation *> blockAtomicCandidates;
   llvm::DenseMap<Value, Value> laneBaseAddresses;
   llvm::DenseSet<Operation *> volatileLoads;
   llvm::DenseSet<Operation *> pairedLoads;
+  // First load -> adjacent companion sharing one contiguous read per row.
+  llvm::DenseMap<Operation *, LoadOp> adjacentLoads;
 };
 
 /// Collect addresses, mask components and access properties after source IR

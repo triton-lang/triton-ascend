@@ -569,8 +569,9 @@ public:
 class BitcastConverter : public OpConversionPattern<triton::BitcastOp> {
 public:
   using OpConversionPattern<triton::BitcastOp>::OpConversionPattern;
-  LogicalResult matchAndRewrite(triton::BitcastOp op, OpAdaptor adaptor,
-                                ConversionPatternRewriter &rewriter) const override;
+  LogicalResult
+  matchAndRewrite(triton::BitcastOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override;
 };
 
 class TransposeConverter : public OpConversionPattern<triton::TransOp> {

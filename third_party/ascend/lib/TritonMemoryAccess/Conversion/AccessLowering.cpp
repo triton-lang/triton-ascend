@@ -83,6 +83,25 @@ bool hasDisjointLanes(const ptr::OffsetInfo &offsets) {
   return true;
 }
 
+// A non-owning view of one access in the pre-conversion snapshot. The
+// rectangle alone can describe a block only if no residual mask remains.
+struct Access {
+  const ptr::PtrInfo &info;
+  RankedTensorType tile;
+  const MaskState *bounds;
+  Value residual;
+  ArrayRef<bool> invariantAxes;
+
+  bool isStructured() const {
+    return info.hasScalarBase() && info.offsets.hasStructuredForm();
+  }
+
+  bool canUseBlock() const {
+    return isStructured() &&
+           (!tile || (!residual && hasDisjointLanes(info.offsets)));
+  }
+};
+
 Value extractLane(Value value, ValueRange indices, Location loc,
                   ConversionPatternRewriter &rewriter) {
   if (!value || !isa<RankedTensorType>(value.getType()))
@@ -109,13 +128,10 @@ struct LaneAddress {
   Value index;
 };
 
-FailureOr<LaneAddress> getLaneAddress(Value pointer, const AccessFacts &facts,
+FailureOr<LaneAddress> getLaneAddress(const ptr::PtrInfo &info,
+                                      const AccessFacts &facts,
                                       ValueRange indices, Location loc,
                                       ConversionPatternRewriter &rewriter) {
-  auto found = facts.pointers.find(pointer);
-  if (found == facts.pointers.end())
-    return failure();
-  const auto &info = found->second;
   Value addresses = facts.laneBaseAddresses.lookup(info.base);
   Value base = rewriter.getRemappedValue(addresses ? addresses : info.base);
   if (!base)
@@ -161,8 +177,9 @@ FailureOr<LaneAddress> getLaneAddress(Value pointer, const AccessFacts &facts,
 // Establish the bounds of this access directly on the underlying allocation.
 // In particular, do not take a subview past the bounds of an int_to_ptr
 // carrier.
-Value accessView(LaneAddress addr, OpFoldResult count, Location loc,
-                 ConversionPatternRewriter &rewriter, int64_t stride = 1) {
+Value accessView(LaneAddress addr, ArrayRef<OpFoldResult> sizes,
+                 ArrayRef<int64_t> strides, Location loc,
+                 ConversionPatternRewriter &rewriter) {
   auto src = cast<MemRefType>(addr.base.getType());
   OpFoldResult origin = getAsOpFoldResult(addr.index);
   int64_t displacement = src.getStridesAndOffset().second;
@@ -180,14 +197,15 @@ Value accessView(LaneAddress addr, OpFoldResult count, Location loc,
     origin = getValueOrCreateConstantIndexOp(rewriter, loc, origin);
     offset = ShapedType::kDynamic;
   }
-  auto step = rewriter.getIndexAttr(stride);
-  int64_t size = getConstantIntValue(count).value_or(ShapedType::kDynamic);
-  auto layout = StridedLayoutAttr::get(rewriter.getContext(), offset, {stride});
-  auto type = MemRefType::get({size}, src.getElementType(), layout,
+  SmallVector<int64_t> shape;
+  for (auto size : sizes)
+    shape.push_back(getConstantIntValue(size).value_or(ShapedType::kDynamic));
+  auto layout = StridedLayoutAttr::get(rewriter.getContext(), offset, strides);
+  auto type = MemRefType::get(shape, src.getElementType(), layout,
                               src.getMemorySpace());
   return rewriter.create<memref::ReinterpretCastOp>(
-      loc, type, addr.base, origin, ArrayRef<OpFoldResult>{count},
-      ArrayRef<OpFoldResult>{step});
+      loc, type, addr.base, origin, sizes,
+      getAsIndexOpFoldResult(rewriter.getContext(), strides));
 }
 
 bool canUseIndirectTemplate(const ptr::PtrInfo &info, RankedTensorType tile) {
@@ -312,7 +330,8 @@ FailureOr<Value> emitLane(Op op, typename Op::Adaptor adaptor, LaneAddress addr,
                     physical, loc, rewriter);
     if (!val)
       return failure();
-    Value view = accessView(addr, rewriter.getIndexAttr(1), loc, rewriter);
+    Value view =
+        accessView(addr, {rewriter.getIndexAttr(1)}, {1}, loc, rewriter);
     Value zero = rewriter.create<arith::ConstantIndexOp>(loc, 0);
     if (storeBuffer) {
       rewriter.create<memref::StoreOp>(loc, val, storeBuffer, ValueRange{zero});
@@ -329,7 +348,8 @@ FailureOr<Value> emitLane(Op op, typename Op::Adaptor adaptor, LaneAddress addr,
         return failure();
       result = rewriter.create<LLVM::LoadOp>(loc, physical, *pointer, 0, true);
     } else {
-      Value view = accessView(addr, rewriter.getIndexAttr(1), loc, rewriter);
+      Value view =
+          accessView(addr, {rewriter.getIndexAttr(1)}, {1}, loc, rewriter);
       Value zero = rewriter.create<arith::ConstantIndexOp>(loc, 0);
       result = rewriter.create<memref::LoadOp>(loc, view, ValueRange{zero});
     }
@@ -340,7 +360,8 @@ FailureOr<Value> emitLane(Op op, typename Op::Adaptor adaptor, LaneAddress addr,
     return result;
   } else {
     Value val = extractLane(adaptor.getVal(), indices, loc, rewriter);
-    Value view = accessView(addr, rewriter.getIndexAttr(1), loc, rewriter);
+    Value view =
+        accessView(addr, {rewriter.getIndexAttr(1)}, {1}, loc, rewriter);
     if constexpr (std::is_same_v<Op, AtomicCASOp>)
       return emitAtomicLane(
           op, val, extractLane(adaptor.getCmp(), indices, loc, rewriter), view,
@@ -348,30 +369,6 @@ FailureOr<Value> emitLane(Op op, typename Op::Adaptor adaptor, LaneAddress addr,
     else
       return emitAtomicLane(op, val, view, templates, rewriter);
   }
-}
-
-// A row origin may wrap at its source width and still be constant across
-// that row. The row copy uses its exact first address, so only variation
-// along the innermost axis needs a non-wrapping proof.
-bool hasExactRowOffsets(Value value, unsigned depth = 8) {
-  if (!value || !depth)
-    return false;
-  auto type = dyn_cast<RankedTensorType>(value.getType());
-  if (!type || type.getRank() == 0 || type.getShape().back() == 1)
-    return true;
-  if (auto bc = value.getDefiningOp<BroadcastOp>())
-    return hasExactRowOffsets(bc.getSrc(), depth - 1);
-  if (auto expand = value.getDefiningOp<ExpandDimsOp>())
-    return hasExactRowOffsets(expand.getSrc(), depth - 1);
-  if (auto extension = value.getDefiningOp<arith::ExtSIOp>())
-    return hasExactRowOffsets(extension.getIn(), depth - 1);
-  if (auto *op = value.getDefiningOp();
-      op && type.getElementType().isInteger(64) &&
-      isa<arith::AddIOp, arith::MulIOp, arith::SubIOp>(op))
-    return llvm::all_of(op->getOperands(), [&](Value v) {
-      return hasExactRowOffsets(v, depth - 1);
-    });
-  return ptr::detail::hasNonWrappingAccessOffsets(value);
 }
 
 // Only the innermost proven unit-stride run may become a copy. A mixed-radix
@@ -437,12 +434,67 @@ void initializeLoadBuffer(Value buffer, Value other, Location loc,
   fill.setWritable(true);
 }
 
+// The two loads cover each interleaved row exactly. A dynamic outer
+// stride may alias rows, so form a contiguous view of just one row.
+LogicalResult emitAdjacentLoads(LoadOp first, LoadOp second,
+                                const AccessFacts &facts, const Access &access,
+                                ConversionPatternRewriter &rw) {
+  Location loc = first.getLoc();
+  auto tile = access.tile;
+  SmallVector<int64_t> shape(tile.getShape());
+  shape.back() *= 2;
+  auto bufferType = MemRefType::get(shape, tile.getElementType());
+  Value buffer = rw.create<memref::AllocOp>(loc, bufferType);
+  {
+    OpBuilder::InsertionGuard guard(rw);
+    Value zero = rw.create<arith::ConstantIndexOp>(loc, 0);
+    SmallVector<Value> indices(tile.getRank(), zero);
+    Value dest = buffer;
+    auto width = rw.getIndexAttr(shape.back());
+    if (tile.getRank() == 2) {
+      Value one = rw.create<arith::ConstantIndexOp>(loc, 1);
+      Value end = rw.create<arith::ConstantIndexOp>(loc, shape.front());
+      auto loop = rw.create<scf::ForOp>(loc, zero, end, one);
+      loop->setAttr("ExtractedLoadOrStore", rw.getUnitAttr());
+      rw.setInsertionPointToStart(loop.getBody());
+      indices.front() = loop.getInductionVar();
+      auto unit = rw.getIndexAttr(1);
+      SmallVector<OpFoldResult> offsets{indices.front(), rw.getIndexAttr(0)};
+      SmallVector<OpFoldResult> sizes{unit, width}, strides{unit, unit};
+      auto view =
+          cast<MemRefType>(memref::SubViewOp::inferRankReducedResultType(
+              {shape.back()}, bufferType, offsets, sizes, strides));
+      dest = rw.create<memref::SubViewOp>(loc, view, buffer, offsets, sizes,
+                                          strides);
+    }
+    auto addr = getLaneAddress(access.info, facts, indices, loc, rw);
+    if (failed(addr))
+      return failure();
+    Value gm = accessView(*addr, {width}, {1}, loc, rw);
+    rw.create<memref::CopyOp>(loc, gm, dest);
+  }
+  Value both = rw.create<bufferization::ToTensorOp>(loc, tile.clone(shape),
+                                                    buffer, true, true);
+  SmallVector<OpFoldResult> starts(tile.getRank(), rw.getIndexAttr(0));
+  SmallVector<OpFoldResult> steps(tile.getRank(), rw.getIndexAttr(1));
+  steps.back() = rw.getIndexAttr(2);
+  auto sizes = getAsIndexOpFoldResult(rw.getContext(), tile.getShape());
+  rw.replaceOpWithNewOp<tensor::ExtractSliceOp>(first, tile, both, starts,
+                                                sizes, steps);
+  starts.back() = rw.getIndexAttr(1);
+  rw.replaceOpWithNewOp<tensor::ExtractSliceOp>(second, tile, both, starts,
+                                                sizes, steps);
+  return success();
+}
+
 template <typename Op>
 LogicalResult emitSlices(Op op, typename Op::Adaptor adaptor,
-                         const AccessFacts &facts, RankedTensorType tile,
-                         const MaskState *bounds, Value residual,
+                         const AccessFacts &facts, const Access &access,
                          unsigned copyAxis, int64_t run, int64_t stride,
-                         ConversionPatternRewriter &rewriter) {
+                         bool matrixRow, ConversionPatternRewriter &rewriter) {
+  auto tile = access.tile;
+  auto *bounds = access.bounds;
+  Value residual = access.residual;
   Location loc = op.getLoc();
   std::optional<MemoryBoundary> blockBounds;
   if (!op.getBoundaryCheck().empty()) {
@@ -519,7 +571,13 @@ LogicalResult emitSlices(Op op, typename Op::Adaptor adaptor,
     OpFoldResult count =
         bounded ? subOpFoldResult(ends[copyAxis], col, loc, rewriter)
                 : OpFoldResult(rewriter.getIndexAttr(run));
-    if (run != tile.getDimSize(copyAxis)) {
+    if (run == 1) {
+      auto loop = rewriter.create<scf::ForOp>(
+          loc, index(col), index(ends[copyAxis]), index(one));
+      rewriter.setInsertionPointToStart(loop.getBody());
+      col = loop.getInductionVar();
+      count = one;
+    } else if (run != tile.getDimSize(copyAxis)) {
       auto step = rewriter.getIndexAttr(run);
       auto loop = rewriter.create<scf::ForOp>(
           loc, index(zero),
@@ -549,19 +607,23 @@ LogicalResult emitSlices(Op op, typename Op::Adaptor adaptor,
       auto guard = rewriter.create<scf::IfOp>(loc, active);
       rewriter.setInsertionPointToStart(&guard.getThenRegion().front());
     }
-    auto addr = getLaneAddress(op.getPtr(), facts, indices, loc, rewriter);
+    auto addr = getLaneAddress(access.info, facts, indices, loc, rewriter);
     if (failed(addr))
       return op.emitError(
           "cannot materialize the first address of a memory slice");
-    Value gm = accessView(*addr, count, loc, rewriter, stride);
     SmallVector<OpFoldResult> offsets(indices.begin(), indices.end());
     SmallVector<OpFoldResult> sizes(tile.getRank(), one),
         strides(tile.getRank(), one);
     sizes[copyAxis] = count;
-    int64_t length = getConstantIntValue(count).value_or(ShapedType::kDynamic);
+    // ND2NZ changes a matrix destination from rank two to rank four.
+    // Keep the source row and its destination slice at the same logical
+    // rank so the layout conversion still sees both matrix dimensions.
+    Value gm = matrixRow ? accessView(*addr, sizes, {run, 1}, loc, rewriter)
+                         : accessView(*addr, {count}, {stride}, loc, rewriter);
+    auto shape = cast<MemRefType>(gm.getType()).getShape();
     auto rowType =
         cast<MemRefType>(memref::SubViewOp::inferRankReducedResultType(
-            {length}, bufType, offsets, sizes, strides));
+            shape, bufType, offsets, sizes, strides));
     Value row = rewriter.create<memref::SubViewOp>(loc, rowType, local, offsets,
                                                    sizes, strides);
     if constexpr (std::is_same_v<Op, LoadOp>)
@@ -579,10 +641,12 @@ LogicalResult emitSlices(Op op, typename Op::Adaptor adaptor,
 
 template <typename Op>
 LogicalResult emitUnstructured(Op op, typename Op::Adaptor adaptor,
-                               const AccessFacts &facts, RankedTensorType tile,
-                               const MaskState *bounds, Value residual,
+                               const AccessFacts &facts, const Access &access,
                                bool compileOn91095, bool templates,
                                ConversionPatternRewriter &rewriter) {
+  auto tile = access.tile;
+  auto *bounds = access.bounds;
+  Value residual = access.residual;
   Location loc = op.getLoc();
   if (tile && !tile.hasStaticShape())
     return op.emitError("expected a static Triton memory tile");
@@ -655,15 +719,14 @@ LogicalResult emitUnstructured(Op op, typename Op::Adaptor adaptor,
         return op.emitError("cannot remap the residual access predicate");
       mask = extractLane(predicate, indices, loc, rewriter);
     }
-    auto addr = getLaneAddress(op.getPtr(), facts, indices, loc, rewriter);
+    auto addr = getLaneAddress(access.info, facts, indices, loc, rewriter);
     if (failed(addr))
       return op.emitError("cannot materialize the exact lane address");
     if constexpr (std::is_same_v<Op, LoadOp> || std::is_same_v<Op, StoreOp>) {
       if (!op.getBoundaryCheck().empty()) {
-        auto it = facts.pointers.find(op.getPtr());
-        if (it == facts.pointers.end() || !it->second.block)
+        if (!access.info.block)
           return op.emitError("missing checked block coordinates");
-        const auto &block = *it->second.block;
+        const auto &block = *access.info.block;
         for (int32_t axis : op.getBoundaryCheck()) {
           auto origin = indexValue(
               remapField(block.coordinateOffsets[axis], loc, rewriter), loc,
@@ -780,41 +843,25 @@ LogicalResult emitAtomicTile(Op op, typename Op::Adaptor adaptor,
   return success();
 }
 
-// A dynamic rank-one stride can be zero. Build the tile view only on the
-// positive, non-wrapping path. A zero stride reads one address; every other
-// fallback lane uses its exact original offset.
+// Only positive strides use a DMA view. A zero stride reads one address
+// once, and negative strides use the original lane addresses.
 LogicalResult emitDynamicStrideLoad(LoadOp op, LoadOp::Adaptor adaptor,
                                     const AccessFacts &facts,
-                                    const ptr::OffsetInfo &offsets,
-                                    RankedTensorType tile,
+                                    const Access &access,
                                     ConversionPatternRewriter &rw) {
+  auto tile = access.tile;
+  const auto &offsets = access.info.offsets;
   Location loc = op.getLoc();
   Value zero = rw.create<arith::ConstantIndexOp>(loc, 0);
   Value one = rw.create<arith::ConstantIndexOp>(loc, 1);
   Value size = rw.create<arith::ConstantIndexOp>(loc, tile.getDimSize(0));
-  Value last = rw.create<arith::ConstantIndexOp>(loc, tile.getDimSize(0) - 1);
   Value stride = remapField(offsets.axes.front().stride, loc, rw);
-  auto firstAddr = getLaneAddress(op.getPtr(), facts, zero, loc, rw);
-  auto lastAddr = getLaneAddress(op.getPtr(), facts, last, loc, rw);
-  if (!stride || failed(firstAddr) || failed(lastAddr))
+  if (!stride)
     return failure();
   stride = indexValue(stride, loc, rw);
-
-  // The handoff can describe an affine progression in the original integer
-  // width. Check that the signed endpoints span all N-1 positive steps before
-  // using index arithmetic for its intermediate lanes. Unsigned subtraction
-  // and division avoid overflow even across the full signed index range.
   Value positive =
       rw.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sgt, stride, zero);
-  Value increasing = rw.create<arith::CmpIOp>(
-      loc, arith::CmpIPredicate::sgt, lastAddr->index, firstAddr->index);
-  Value span = rw.create<arith::SubIOp>(loc, lastAddr->index, firstAddr->index);
-  Value step = rw.create<arith::DivUIOp>(loc, span, last);
-  Value matches =
-      rw.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, step, stride);
-  Value safe = rw.create<arith::AndIOp>(loc, increasing, matches);
-  safe = rw.create<arith::AndIOp>(loc, positive, safe);
-  auto choice = rw.create<scf::IfOp>(loc, TypeRange{tile}, safe, true);
+  auto choice = rw.create<scf::IfOp>(loc, TypeRange{tile}, positive, true);
   {
     OpBuilder::InsertionGuard guard(rw);
     rw.setInsertionPointToStart(choice.thenBlock());
@@ -830,6 +877,9 @@ LogicalResult emitDynamicStrideLoad(LoadOp op, LoadOp::Adaptor adaptor,
     rw.create<scf::YieldOp>(loc, copied);
 
     rw.setInsertionPointToStart(choice.elseBlock());
+    auto firstAddr = getLaneAddress(access.info, facts, zero, loc, rw);
+    if (failed(firstAddr))
+      return failure();
     auto first = emitLane(op, adaptor, *firstAddr, zero, {}, false, rw);
     if (failed(first))
       return failure();
@@ -840,7 +890,7 @@ LogicalResult emitDynamicStrideLoad(LoadOp op, LoadOp::Adaptor adaptor,
     auto loop = rw.create<scf::ForOp>(loc, one, end, one, ValueRange{initial});
     rw.setInsertionPointToStart(loop.getBody());
     Value iv = loop.getInductionVar();
-    auto addr = getLaneAddress(op.getPtr(), facts, iv, loc, rw);
+    auto addr = getLaneAddress(access.info, facts, iv, loc, rw);
     if (failed(addr))
       return failure();
     auto value = emitLane(op, adaptor, *addr, iv, {}, false, rw);
@@ -875,201 +925,210 @@ public:
       type = op.getValue().getType();
     else
       type = op.getType();
-    auto tile = dyn_cast<RankedTensorType>(type);
-    auto it = facts.pointers.find(op.getPtr());
+    auto pointer = facts.pointers.find(op.getPtr());
+    if (pointer == facts.pointers.end())
+      return op.emitError("missing pointer analysis for memory access");
     auto mask = facts.masks.find(getMask(op));
-    const MaskState *bounds = mask != facts.masks.end() && mask->second.bounds
-                                  ? &*mask->second.bounds
-                                  : nullptr;
-    Value residual =
-        mask == facts.masks.end() ? Value{} : mask->second.residual;
-    const MaskState *rectangle = residual ? nullptr : bounds;
-    bool exactStrides = facts.nonWrappingPointers.contains(op.getPtr());
-    bool whole = exactStrides &&
-                 hasStructuredMemoryPointer(op.getPtr(), facts.pointers) &&
-                 (!tile || hasDisjointLanes(it->second.offsets));
+    const MaskDecomposition unmasked;
+    const auto &parts = mask == facts.masks.end() ? unmasked : mask->second;
+    Access access{pointer->second, dyn_cast<RankedTensorType>(type),
+                  parts.bounds ? &*parts.bounds : nullptr, parts.residual,
+                  parts.residualInvariantAxes};
     if constexpr (std::is_same_v<Op, AtomicRMWOp> ||
-                  std::is_same_v<Op, AtomicCASOp>) {
-      Location loc = op.getLoc();
-      bool blockDma = false;
-      bool laneDma = false;
-      bool blockXchg = false;
-      if constexpr (std::is_same_v<Op, AtomicRMWOp>) {
-        bool supportsDma = MemoryOpConverter::hasDmaAtomic(op);
-        bool permitsDmaResult =
-            op->use_empty() ||
-            (!templates && singleAiv && op.getScope() == MemSyncScope::GPU);
-        blockDma = supportsDma && permitsDmaResult && whole && tile &&
-                   (!op.getMask() || rectangle) &&
-                   op.getScope() != MemSyncScope::SYSTEM;
-        // An unused DMA result needs no cross-subblock old-value transport.
-        // Preserve the exact lane addresses and residual mask when a whole
-        // block view cannot represent the access.
-        laneDma = !singleAiv && op->use_empty() && supportsDma &&
-                  op.getScope() != MemSyncScope::SYSTEM;
-        blockXchg = !templates && singleAiv && op->use_empty() && whole &&
-                    tile && (!op.getMask() || rectangle) &&
-                    op.getScope() == MemSyncScope::GPU &&
-                    op.getAtomicRmwOp() == RMWOp::XCHG;
-      }
-      // The scalar executor and DMA access GM through different paths.
-      // Drain the pipes and reconcile the scalar cache at both boundaries.
-      bool scalarGM = !templates && op.getScope() == MemSyncScope::CTA &&
-                      !blockDma && !laneDma;
-      auto semantics = op.getSem();
-      if (scalarGM || semantics == MemSemantic::RELEASE ||
-          semantics == MemSemantic::ACQUIRE_RELEASE)
-        atomicFence(loc, rewriter);
-      auto lower = [&]() -> LogicalResult {
-        if constexpr (std::is_same_v<Op, AtomicRMWOp>) {
-          if (blockDma || blockXchg)
-            return MemoryOpConverter::AtomicRMWConverter(
-                       rewriter.getContext(), facts.pointers, rectangle)
-                .matchAndRewrite(op, adaptor, rewriter);
-          if (laneDma)
-            return emitUnstructured(op, adaptor, facts, tile, bounds, residual,
-                                    compileOn91095, templates, rewriter);
-        } else if (!templates && singleAiv && whole && tile &&
-                   op.getScope() == MemSyncScope::GPU) {
-          return MemoryOpConverter::AtomicCASConverter(rewriter.getContext(),
-                                                       facts.pointers)
-              .matchAndRewrite(op, adaptor, rewriter);
-        }
-        // In a mixed program other vector subblocks can see the VF output
-        // initializer instead of the old value. CAS retries also need it.
-        if (!singleAiv)
-          return op.emitError("this atomic requires one AIV executor per "
-                              "program to observe the old value");
-        if (templates && op.getScope() != MemSyncScope::SYSTEM && tile &&
-            tile.hasStaticShape() && it != facts.pointers.end() &&
-            it->second.hasScalarBase() && it->second.offsets.fullOffsets) {
-          Type t = tile.getElementType();
-          bool direct = t.isInteger(32) || t.isInteger(64) || t.isF32();
-          if constexpr (std::is_same_v<Op, AtomicRMWOp>) {
-            auto kind = op.getAtomicRmwOp();
-            direct &= kind == RMWOp::ADD || kind == RMWOp::FADD ||
-                      kind == RMWOp::XCHG || kind == RMWOp::MIN ||
-                      kind == RMWOp::MAX;
-          }
-          if (direct)
-            return emitAtomicTile(op, adaptor, it->second, rewriter);
-        }
-        return emitUnstructured(op, adaptor, facts, tile, bounds, residual,
-                                compileOn91095, templates, rewriter);
-      };
-      if (failed(lower()))
-        return failure();
-      if (scalarGM || semantics == MemSemantic::ACQUIRE ||
-          semantics == MemSemantic::ACQUIRE_RELEASE)
-        atomicFence(loc, rewriter);
-      return success();
-    }
-    if constexpr (std::is_same_v<Op, LoadOp> || std::is_same_v<Op, StoreOp>) {
-      bool singleLoad = false;
-      if constexpr (std::is_same_v<Op, LoadOp>)
-        singleLoad = tile && tile.hasStaticShape() &&
-                     tile.getNumElements() == 1 &&
-                     !tile.getElementType().isInteger(1) &&
-                     !facts.volatileLoads.contains(op);
-      bool canIndirect = templates && !singleLoad &&
-                         !op->hasAttr(ImplicitPermuteHandledTAG) &&
-                         it != facts.pointers.end() &&
-                         canUseIndirectTemplate(it->second, tile) &&
-                         op.getBoundaryCheck().empty();
-      whole &= !tile || !op.getMask() || rectangle;
-      if constexpr (std::is_same_v<Op, LoadOp>) {
-        if (tile && tile.hasStaticShape() && tile.getNumElements() > 1 &&
-            !op.getMask() && !op.getIsVolatile() &&
-            op.getBoundaryCheck().empty() && it != facts.pointers.end() &&
-            it->second.hasScalarBase() && it->second.offsets.isUniform()) {
-          Location loc = op.getLoc();
-          Value zero = rewriter.create<arith::ConstantIndexOp>(loc, 0);
-          SmallVector<Value> origin(tile.getRank(), zero);
-          auto addr = getLaneAddress(op.getPtr(), facts, origin, loc, rewriter);
-          if (failed(addr))
-            return failure();
-          auto scalar =
-              emitLane(op, adaptor, *addr, origin, {}, templates, rewriter);
-          if (failed(scalar))
-            return failure();
-          rewriter.replaceOpWithNewOp<triton::SplatOp>(op, tile, *scalar);
-          return success();
-        }
-        if (exactStrides && tile && tile.getRank() == 1 &&
-            tile.getDimSize(0) > 1 && !tile.getElementType().isInteger(1) &&
-            !op.getMask() && op.getBoundaryCheck().empty() &&
-            !facts.volatileLoads.contains(op) &&
-            hasStructuredMemoryPointer(op.getPtr(), facts.pointers) &&
-            it->second.offsets.fullOffsets &&
-            !getConstantIntValue(it->second.offsets.axes.front().stride))
-          return emitDynamicStrideLoad(op, adaptor, facts, it->second.offsets,
-                                       tile, rewriter);
-        if (whole && !op.getIsVolatile() &&
-            !getElementTypeOrSelf(type).isInteger(1))
-          return MemoryOpConverter::LoadConverter(rewriter.getContext(),
-                                                  facts.pointers, rectangle,
-                                                  &facts.pairedLoads)
-              .matchAndRewrite(op, adaptor, rewriter);
-      } else {
-        if (whole && tile && !tile.getElementType().isInteger(1))
-          return MemoryOpConverter::StoreConverter(rewriter.getContext(),
-                                                   facts.pointers, rectangle)
-              .matchAndRewrite(op, adaptor, rewriter);
-      }
-      int64_t run =
-          it != facts.pointers.end() ? contiguousRun(it->second, tile) : 1;
-      if (run > 1 && !exactStrides &&
-          !hasExactRowOffsets(
-              dyn_cast_if_present<Value>(it->second.offsets.fullOffsets)))
-        run = 1;
-      bool rowMask =
-          !residual || (!mask->second.residualInvariantAxes.empty() &&
-                        mask->second.residualInvariantAxes.back());
-      bool rowCopy = run > 1 && rowMask &&
-                     (op.getBoundaryCheck().empty() || it->second.block) &&
-                     !tile.getElementType().isInteger(1);
-      if constexpr (std::is_same_v<Op, LoadOp>)
-        rowCopy &= !op.getIsVolatile();
-      if (rowCopy && (!templates || op->hasAttr(ImplicitPermuteHandledTAG) ||
-                      reachesTemplateThreshold(it->second.offsets,
-                                               tile.getElementType(), run)))
-        return emitSlices(op, adaptor, facts, tile, bounds, residual,
-                          tile.getRank() - 1, run, 1, rewriter);
-      // A predicate that is invariant along an outer axis can guard a
-      // strided slice, even when it varies along the contiguous inner axis.
-      // Leave row-invariant masks to the profitability decision above. Only
-      // exact, positive strides can replace the original lane offsets.
-      // Buffer-based targets cannot safely lower these column copies; use
-      // guarded lanes there and keep this path on RegBase.
-      bool canSlice = compileOn91095 && residual && !rowMask && exactStrides &&
-                      tile && !tile.getElementType().isInteger(1) &&
-                      op.getBoundaryCheck().empty() &&
-                      it != facts.pointers.end() && it->second.hasScalarBase();
-      if constexpr (std::is_same_v<Op, LoadOp>)
-        canSlice &= !facts.volatileLoads.contains(op);
-      if (canSlice) {
-        const auto &axes = it->second.offsets.axes;
-        const auto &invariant = mask->second.residualInvariantAxes;
-        for (unsigned axis = 0; axis < invariant.size(); ++axis) {
-          if (!invariant[axis] || tile.getDimSize(axis) <= 1 ||
-              axes[axis].kind == ptr::AxisKind::Unknown)
-            continue;
-          auto stride = getConstantIntValue(axes[axis].stride);
-          if (stride && *stride > 0)
-            return emitSlices(op, adaptor, facts, tile, bounds, residual, axis,
-                              tile.getDimSize(axis), *stride, rewriter);
-        }
-      }
-      if (canIndirect && (!it->second.offsets.hasStructuredForm() ||
-                          (op.getMask() && !rectangle)))
-        return emitIndirectTemplate(op, adaptor, it->second,
-                                    facts.volatileLoads.contains(op), rewriter);
-    }
-    return emitUnstructured(op, adaptor, facts, tile, bounds, residual,
-                            compileOn91095, templates, rewriter);
+                  std::is_same_v<Op, AtomicCASOp>)
+      return lowerAtomic(op, adaptor, access, rewriter);
+    else
+      return lowerLoadStore(op, adaptor, access, rewriter);
   }
 
 private:
+  LogicalResult lowerAtomic(Op op, typename Op::Adaptor adaptor,
+                            const Access &access,
+                            ConversionPatternRewriter &rewriter) const {
+    const auto &info = access.info;
+    auto tile = access.tile;
+    bool whole =
+        facts.blockAtomicCandidates.contains(op) && access.canUseBlock();
+    Location loc = op.getLoc();
+    bool blockDma = false;
+    bool laneDma = false;
+    bool blockXchg = false;
+    if constexpr (std::is_same_v<Op, AtomicRMWOp>) {
+      bool supportsDma = MemoryOpConverter::hasDmaAtomic(op);
+      bool permitsDmaResult =
+          op->use_empty() ||
+          (!templates && singleAiv && op.getScope() == MemSyncScope::GPU);
+      blockDma = supportsDma && permitsDmaResult && whole && tile &&
+                 op.getScope() != MemSyncScope::SYSTEM;
+      // An unused DMA result needs no cross-subblock old-value transport.
+      // Preserve the exact lane addresses and residual mask when a whole
+      // block view cannot represent the access.
+      laneDma = !singleAiv && op->use_empty() && supportsDma &&
+                op.getScope() != MemSyncScope::SYSTEM;
+      blockXchg = !templates && singleAiv && op->use_empty() && whole && tile &&
+                  op.getScope() == MemSyncScope::GPU &&
+                  op.getAtomicRmwOp() == RMWOp::XCHG;
+    }
+    // The scalar executor and DMA access GM through different paths.
+    // Drain the pipes and reconcile the scalar cache at both boundaries.
+    bool scalarGM = !templates && op.getScope() == MemSyncScope::CTA &&
+                    !blockDma && !laneDma;
+    auto semantics = op.getSem();
+    if (scalarGM || semantics == MemSemantic::RELEASE ||
+        semantics == MemSemantic::ACQUIRE_RELEASE)
+      atomicFence(loc, rewriter);
+    auto lower = [&]() -> LogicalResult {
+      if constexpr (std::is_same_v<Op, AtomicRMWOp>) {
+        if (blockDma || blockXchg)
+          return MemoryOpConverter::emitBlockAtomicRMW(
+              op, adaptor, facts.pointers, access.bounds, rewriter);
+        if (laneDma)
+          return emitUnstructured(op, adaptor, facts, access, compileOn91095,
+                                  templates, rewriter);
+      } else if (!templates && singleAiv && whole && tile &&
+                 op.getScope() == MemSyncScope::GPU) {
+        return MemoryOpConverter::emitBlockAtomicCAS(op, adaptor,
+                                                     facts.pointers, rewriter);
+      }
+      // In a mixed program other vector subblocks can see the VF output
+      // initializer instead of the old value. CAS retries also need it.
+      if (!singleAiv)
+        return op.emitError("this atomic requires one AIV executor per "
+                            "program to observe the old value");
+      if (templates && op.getScope() != MemSyncScope::SYSTEM && tile &&
+          tile.hasStaticShape() && info.hasScalarBase() &&
+          info.offsets.fullOffsets) {
+        Type t = tile.getElementType();
+        bool direct = t.isInteger(32) || t.isInteger(64) || t.isF32();
+        if constexpr (std::is_same_v<Op, AtomicRMWOp>) {
+          auto kind = op.getAtomicRmwOp();
+          direct &= kind == RMWOp::ADD || kind == RMWOp::FADD ||
+                    kind == RMWOp::XCHG || kind == RMWOp::MIN ||
+                    kind == RMWOp::MAX;
+        }
+        if (direct)
+          return emitAtomicTile(op, adaptor, info, rewriter);
+      }
+      return emitUnstructured(op, adaptor, facts, access, compileOn91095,
+                              templates, rewriter);
+    };
+    if (failed(lower()))
+      return failure();
+    if (scalarGM || semantics == MemSemantic::ACQUIRE ||
+        semantics == MemSemantic::ACQUIRE_RELEASE)
+      atomicFence(loc, rewriter);
+    return success();
+  }
+
+  LogicalResult lowerLoadStore(Op op, typename Op::Adaptor adaptor,
+                               const Access &access,
+                               ConversionPatternRewriter &rewriter) const {
+    const auto &info = access.info;
+    auto tile = access.tile;
+    bool whole = access.canUseBlock();
+    bool singleLoad = false;
+    if constexpr (std::is_same_v<Op, LoadOp>)
+      singleLoad = tile && tile.hasStaticShape() &&
+                   tile.getNumElements() == 1 &&
+                   !tile.getElementType().isInteger(1) &&
+                   !facts.volatileLoads.contains(op);
+    bool canIndirect =
+        templates && !singleLoad && !op->hasAttr(ImplicitPermuteHandledTAG) &&
+        canUseIndirectTemplate(info, tile) && op.getBoundaryCheck().empty();
+
+    if constexpr (std::is_same_v<Op, LoadOp>) {
+      if (singleAiv && (!templates || (tile && tile.getRank() == 1)))
+        if (auto next = facts.adjacentLoads.lookup(op))
+          return emitAdjacentLoads(op, next, facts, access, rewriter);
+      if (tile && tile.hasStaticShape() && tile.getNumElements() > 1 &&
+          !op.getMask() && !op.getIsVolatile() &&
+          op.getBoundaryCheck().empty() && info.hasScalarBase() &&
+          info.offsets.isUniform()) {
+        Location loc = op.getLoc();
+        Value zero = rewriter.create<arith::ConstantIndexOp>(loc, 0);
+        SmallVector<Value> origin(tile.getRank(), zero);
+        auto addr = getLaneAddress(access.info, facts, origin, loc, rewriter);
+        if (failed(addr))
+          return failure();
+        auto scalar =
+            emitLane(op, adaptor, *addr, origin, {}, templates, rewriter);
+        if (failed(scalar))
+          return failure();
+        rewriter.replaceOpWithNewOp<triton::SplatOp>(op, tile, *scalar);
+        return success();
+      }
+      if (access.isStructured() && tile && tile.getRank() == 1 &&
+          tile.getDimSize(0) > 1 && !tile.getElementType().isInteger(1) &&
+          !op.getMask() && op.getBoundaryCheck().empty() &&
+          !facts.volatileLoads.contains(op) && info.offsets.fullOffsets &&
+          !getConstantIntValue(info.offsets.axes.front().stride))
+        return emitDynamicStrideLoad(op, adaptor, facts, access, rewriter);
+      if (whole && !op.getIsVolatile() &&
+          !getElementTypeOrSelf(op.getType()).isInteger(1))
+        return MemoryOpConverter::emitBlockLoad(
+            op, adaptor, facts.pointers, access.bounds,
+            facts.pairedLoads.contains(op), rewriter);
+    } else {
+      if (whole && tile && !tile.getElementType().isInteger(1))
+        return MemoryOpConverter::emitBlockStore(op, adaptor, facts.pointers,
+                                                 access.bounds, rewriter);
+    }
+    int64_t run = contiguousRun(info, tile);
+    bool rowMask = !access.residual || (!access.invariantAxes.empty() &&
+                                        access.invariantAxes.back());
+    bool rowCopy = run > 1 && rowMask &&
+                   (op.getBoundaryCheck().empty() || info.block) &&
+                   !tile.getElementType().isInteger(1);
+    if constexpr (std::is_same_v<Op, LoadOp>) {
+      rowCopy &= !op.getIsVolatile();
+      // The layout pass can turn a matrix buffer into NZ. Even a single
+      // element must use a matrix copy, as a scalar store cannot follow
+      // the change in rank. Keep the original predicate on such lanes.
+      if (!singleAiv && !compileOn91095 && tile && tile.getRank() == 2 &&
+          tile.hasStaticShape() && !op.getIsVolatile() &&
+          tile.getElementType().isIntOrFloat() &&
+          !tile.getElementType().isInteger(1))
+        return emitSlices(op, adaptor, facts, access, 1, rowCopy ? run : 1, 1,
+                          /*matrixRow=*/true, rewriter);
+    }
+    if (rowCopy &&
+        (!templates || op->hasAttr(ImplicitPermuteHandledTAG) ||
+         reachesTemplateThreshold(info.offsets, tile.getElementType(), run)))
+      return emitSlices(op, adaptor, facts, access, tile.getRank() - 1, run, 1,
+                        /*matrixRow=*/false, rewriter);
+    // A predicate that is invariant along an outer axis can guard a
+    // strided slice, even when it varies along the contiguous inner axis.
+    // Leave row-invariant masks to the profitability decision above. Only
+    // known positive strides can describe a column copy.
+    // Buffer-based targets cannot safely lower these column copies; use
+    // guarded lanes there and keep this path on RegBase.
+    bool canSlice = compileOn91095 && access.residual && !rowMask && tile &&
+                    !tile.getElementType().isInteger(1) &&
+                    op.getBoundaryCheck().empty() && info.hasScalarBase();
+    if constexpr (std::is_same_v<Op, LoadOp>)
+      canSlice &= !facts.volatileLoads.contains(op);
+    if (canSlice) {
+      const auto &axes = info.offsets.axes;
+      const auto &invariant = access.invariantAxes;
+      for (unsigned axis = 0; axis < invariant.size(); ++axis) {
+        if (!invariant[axis] || tile.getDimSize(axis) <= 1 ||
+            axes[axis].kind == ptr::AxisKind::Unknown)
+          continue;
+        auto stride = getConstantIntValue(axes[axis].stride);
+        if (stride && *stride > 0)
+          return emitSlices(op, adaptor, facts, access, axis,
+                            tile.getDimSize(axis), *stride, /*matrixRow=*/false,
+                            rewriter);
+      }
+    }
+    if (canIndirect && (!info.offsets.hasStructuredForm() || access.residual))
+      return emitIndirectTemplate(op, adaptor, info,
+                                  facts.volatileLoads.contains(op), rewriter);
+
+    return emitUnstructured(op, adaptor, facts, access, compileOn91095,
+                            templates, rewriter);
+  }
+
   const AccessFacts &facts;
   bool compileOn91095;
   bool templates;
@@ -1078,27 +1137,44 @@ private:
 
 } // namespace
 
+// Compare displacements outside the common pointer expression. This avoids
+// reassociating any i32 operations inside the original address.
+static bool isNextElement(Value first, Value second) {
+  auto b = second.getDefiningOp<AddPtrOp>();
+  if (!b)
+    return false;
+  auto y = ptr::detail::getIntegerConstant(b.getOffset(), 64);
+  if (failed(y))
+    return false;
+  if (b.getPtr() == first)
+    return y->isOne();
+  auto a = first.getDefiningOp<AddPtrOp>();
+  if (!a || a.getPtr() != b.getPtr())
+    return false;
+  auto x = ptr::detail::getIntegerConstant(a.getOffset(), 64);
+  return succeeded(x) && !x->isMaxSignedValue() && *x + 1 == *y;
+}
+
 // A wide read covers precisely the union of two adjacent unmasked loads.
 // A lone even or odd load can sit on the edge of its allocation.
 static void collectPairedLoads(ModuleOp module, AccessFacts &facts) {
   auto eligible = [&](LoadOp load) -> const ptr::PtrInfo * {
-    if (load.getMask() || load.getIsVolatile() ||
+    if (load.getMask() || facts.volatileLoads.contains(load) ||
         !load.getBoundaryCheck().empty())
       return nullptr;
     auto it = facts.pointers.find(load.getPtr());
     if (it == facts.pointers.end())
       return nullptr;
     const auto &info = it->second;
-    if (!info.hasScalarBase() || !info.offsets.hasStructuredForm() ||
-        info.offsets.axes.empty() ||
-        !isConstantIntValue(info.offsets.axes.back().stride, 2) ||
-        !getConstantIntValue(info.offsets.scalarOffset))
+    if (!info.hasScalarBase() || info.offsets.axes.empty() ||
+        !info.offsets.axes.back().stride ||
+        !isConstantIntValue(info.offsets.axes.back().stride, 2))
       return nullptr;
     return &info;
   };
   module.walk([&](LoadOp first) {
     const auto *a = eligible(first);
-    if (!a || !ptr::detail::hasNonWrappingAccessOffsets(a->offsets.fullOffsets))
+    if (!a)
       return;
     Operation *next = first->getNextNode();
     while (next && isMemoryEffectFree(next))
@@ -1109,31 +1185,41 @@ static void collectPairedLoads(ModuleOp module, AccessFacts &facts) {
         second.getEvict() != first.getEvict())
       return;
     const auto *b = eligible(second);
-    if (!b || a->base != b->base ||
-        !ptr::detail::hasNonWrappingAccessOffsets(b->offsets.fullOffsets))
+    if (!b || a->base != b->base)
       return;
-    for (auto [x, y] : llvm::zip_equal(a->offsets.axes, b->offsets.axes))
-      if (!isEqualConstantIntOrValue(x.stride, y.stride))
+    // The block emitter can normalize complementary constant origins
+    // directly, including odd-before-even loads and higher-rank tiles.
+    if (a->offsets.hasStructuredForm() && b->offsets.hasStructuredForm()) {
+      auto x = getConstantIntValue(a->offsets.scalarOffset);
+      auto y = getConstantIntValue(b->offsets.scalarOffset);
+      if (x && y && (*x ^ *y) == 1) {
+        for (auto [lhs, rhs] :
+             llvm::zip_equal(a->offsets.axes, b->offsets.axes))
+          if (!isEqualConstantIntOrValue(lhs.stride, rhs.stride))
+            return;
+        facts.pairedLoads.insert(first);
+        facts.pairedLoads.insert(second);
         return;
-    int64_t x = *getConstantIntValue(a->offsets.scalarOffset);
-    int64_t y = *getConstantIntValue(b->offsets.scalarOffset);
-    if ((x ^ y) == 1) {
-      facts.pairedLoads.insert(first);
-      facts.pairedLoads.insert(second);
+      }
     }
+    // A dynamic origin or outer stride need not be reconstructed in
+    // order to identify adjacent pointers with a common SSA base.
+    auto tile = cast<RankedTensorType>(first.getType());
+    if (tile.hasStaticShape() && tile.getRank() <= 2 &&
+        tile.getElementType().isIntOrFloat() &&
+        !tile.getElementType().isInteger(1) && a->offsets.fullOffsets &&
+        a->offsets.axes.back().kind == ptr::AxisKind::Structured &&
+        isNextElement(first.getPtr(), second.getPtr()))
+      facts.adjacentLoads.try_emplace(first, second);
   });
 }
 
 LogicalResult analyzeMemoryAccesses(ModuleOp module, AccessFacts &facts) {
   if (failed(collectMemoryPointerInfos(module, facts.pointers)))
     return failure();
-  collectPairedLoads(module, facts);
   // Each reconstructed base dominates every access that uses it. Put it at
   // its original definition, including inside the proper SCF region.
   for (const auto &entry : facts.pointers) {
-    if (ptr::detail::hasNonWrappingAccessOffsets(
-            entry.second.offsets.fullOffsets))
-      facts.nonWrappingPointers.insert(entry.first);
     Value base = entry.second.base;
     if (!base || entry.second.hasScalarBase() ||
         facts.laneBaseAddresses.count(base))
@@ -1145,6 +1231,13 @@ LogicalResult analyzeMemoryAccesses(ModuleOp module, AccessFacts &facts) {
       facts.laneBaseAddresses.try_emplace(base, *bytes);
   }
   module.walk([&](Operation *op) {
+    if (isa<AtomicRMWOp, AtomicCASOp>(op)) {
+      auto it = facts.pointers.find(op->getOperand(0));
+      if (it != facts.pointers.end() &&
+          ptr::detail::hasNonWrappingAccessOffsets(
+              it->second.offsets.fullOffsets))
+        facts.blockAtomicCandidates.insert(op);
+    }
     if (auto load = dyn_cast<LoadOp>(op))
       if (load.getIsVolatile() ||
           ConverterUtils::requiresVolatileIndirectLoad(load.getPtr(), load))
@@ -1157,11 +1250,10 @@ LogicalResult analyzeMemoryAccesses(ModuleOp module, AccessFacts &facts) {
     builder.setInsertionPointAfterValue(mask);
     facts.masks.try_emplace(mask, decomposeMask(mask, op->getLoc(), builder));
   });
+  collectPairedLoads(module, facts);
   return success();
 }
 
-// Block emitters in MemoryOpConverter are called directly by LowerAccess;
-// they do not compete as separate registered patterns for the same TT op.
 void populateAccessPatterns(RewritePatternSet &patterns,
                             const TypeConverter &converter,
                             const AccessFacts &facts, bool compileOn91095,

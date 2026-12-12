@@ -154,7 +154,7 @@ bool isKnownMultiple(OpFoldResult operand, uint64_t divisor, unsigned depth) {
 }
 
 // Return the original unit range through shape views and signed widening.
-static MakeRangeOp getUnitRange(Value value) {
+static MakeRangeOp getUnitRange(Value value, bool allowSingleton = false) {
   while (true) {
     if (auto expand = value.getDefiningOp<ExpandDimsOp>())
       value = expand.getSrc();
@@ -171,7 +171,7 @@ static MakeRangeOp getUnitRange(Value value) {
       break;
   }
   auto range = value.getDefiningOp<MakeRangeOp>();
-  if (!range || range.getType().getNumElements() <= 1 ||
+  if (!range || range.getType().getNumElements() < (allowSingleton ? 1 : 2) ||
       range.getEndAttr().getInt() - range.getStartAttr().getInt() !=
           range.getType().getNumElements())
     return {};
@@ -194,40 +194,13 @@ bool isUniformInteger(Value value) {
   return value.getDefiningOp<SplatOp>() || splatInteger(value).has_value();
 }
 
-// Arithmetic in a Triton offset tensor wraps at its element width. The common
-// pid * block + range(0, block) stays in one signed interval even when the
-// multiplication wrapped: its lowest log2(block) bits are zero.
-bool isNonWrappingUnitRange(Value value) {
-  if (getUnitRange(value))
-    return true;
-  auto add = value.getDefiningOp<arith::AddIOp>();
-  if (!add)
-    return false;
-  Value base = add.getLhs();
-  auto range = getUnitRange(add.getRhs());
-  if (!range) {
-    range = getUnitRange(base);
-    base = add.getRhs();
-  }
-  if (!range || !isUniformInteger(base))
-    return false;
-  int64_t start = range.getStartAttr().getInt(),
-          end = range.getEndAttr().getInt();
-  if (auto c = splatInteger(base))
-    return llvm::isInt<32>(*c + start) && llvm::isInt<32>(*c + end - 1);
-  if (start < 0 || end <= 0)
-    return false;
-  auto splat = base.getDefiningOp<SplatOp>();
-  if (!splat)
-    return false;
-  return isKnownMultiple(splat.getSrc(), llvm::PowerOf2Ceil(end));
-}
-
-// The endpoints of i32 interval sums and products fit in i64. Refuse an
-// intermediate result outside i32 even when a later operation brings it back.
+// Inclusive signed bounds for local offset expressions. Allow ten levels
+// for the scaled coordinates and additions of a five-dimensional tile.
+// Reject overflow even if a later operation brings the result back in range.
 static std::optional<std::pair<int64_t, int64_t>>
-staticI32Bounds(Value v, unsigned depth = 6) {
-  if (!depth || !mlir::getElementTypeOrSelf(v.getType()).isInteger(32))
+signedBounds(Value v, unsigned depth = 10) {
+  Type element = mlir::getElementTypeOrSelf(v.getType());
+  if (!depth || !(element.isInteger(32) || element.isInteger(64)))
     return std::nullopt;
   // Shape-only operations preserve every element's interval. Do not spend
   // the arithmetic depth budget on rank expansion and broadcasting.
@@ -238,15 +211,38 @@ staticI32Bounds(Value v, unsigned depth = 6) {
   }
   if (auto constant = splatInteger(v))
     return std::pair(*constant, *constant);
-  if (auto range = getUnitRange(v))
+  if (auto range = getUnitRange(v, /*allowSingleton=*/true))
     return std::pair(range.getStartAttr().getInt(),
                      range.getEndAttr().getInt() - 1);
+  // Batch coordinates widen the program id before scaling it. Its full
+  // signed i32 interval is sufficient even for non-power-of-two tile sizes.
+  if (auto ext = v.getDefiningOp<arith::ExtSIOp>()) {
+    if (mlir::getElementTypeOrSelf(ext.getIn().getType()).isInteger(32))
+      return std::pair<int64_t, int64_t>(INT32_MIN, INT32_MAX);
+  }
+  if (auto arg = dyn_cast<BlockArgument>(v)) {
+    auto loop = dyn_cast_if_present<scf::ForOp>(arg.getOwner()->getParentOp());
+    if (!loop || arg != loop.getInductionVar() || loop.getUnsignedCmp())
+      return std::nullopt;
+    auto lo = getConstantIntValue(loop.getLowerBound());
+    auto hi = getConstantIntValue(loop.getUpperBound());
+    // A tile loop can also be bounded by a dynamic signed trip count
+    // divided by a constant tile size.
+    if (auto div = loop.getUpperBound().getDefiningOp<arith::DivSIOp>()) {
+      auto divisor = getConstantIntValue(div.getRhs());
+      if (divisor && *divisor > 0)
+        hi = (element.isInteger(32) ? INT32_MAX : INT64_MAX) / *divisor;
+    }
+    if (lo && hi && *lo < *hi)
+      return std::pair(*lo, *hi - 1);
+    return std::nullopt;
+  }
   // A descriptor rebuilt after an if/select can carry a bounded origin or
   // pitch even when its two predecessors supply different constants.
   auto joinedBounds =
       [&](Value lhs, Value rhs) -> std::optional<std::pair<int64_t, int64_t>> {
-    auto a = staticI32Bounds(lhs, depth - 1);
-    auto b = staticI32Bounds(rhs, depth - 1);
+    auto a = signedBounds(lhs, depth - 1);
+    auto b = signedBounds(rhs, depth - 1);
     if (!a || !b)
       return std::nullopt;
     return std::pair(std::min(a->first, b->first),
@@ -262,33 +258,80 @@ staticI32Bounds(Value v, unsigned depth = 6) {
   auto *op = v.getDefiningOp();
   if (!isa_and_nonnull<arith::AddIOp, arith::SubIOp, arith::MulIOp>(op))
     return std::nullopt;
-  auto a = staticI32Bounds(op->getOperand(0), depth - 1);
-  auto b = staticI32Bounds(op->getOperand(1), depth - 1);
+  auto a = signedBounds(op->getOperand(0), depth - 1);
+  auto b = signedBounds(op->getOperand(1), depth - 1);
   if (!a || !b)
     return std::nullopt;
   int64_t lo, hi;
   if (isa<arith::AddIOp>(op)) {
-    lo = a->first + b->first;
-    hi = a->second + b->second;
+    if (llvm::AddOverflow(a->first, b->first, lo) ||
+        llvm::AddOverflow(a->second, b->second, hi))
+      return std::nullopt;
   } else if (isa<arith::SubIOp>(op)) {
-    lo = a->first - b->second;
-    hi = a->second - b->first;
+    if (llvm::SubOverflow(a->first, b->second, lo) ||
+        llvm::SubOverflow(a->second, b->first, hi))
+      return std::nullopt;
   } else {
-    int64_t products[] = {a->first * b->first, a->first * b->second,
-                          a->second * b->first, a->second * b->second};
+    int64_t products[4];
+    if (llvm::MulOverflow(a->first, b->first, products[0]) ||
+        llvm::MulOverflow(a->first, b->second, products[1]) ||
+        llvm::MulOverflow(a->second, b->first, products[2]) ||
+        llvm::MulOverflow(a->second, b->second, products[3]))
+      return std::nullopt;
     auto [min, max] =
         std::minmax_element(std::begin(products), std::end(products));
     lo = *min;
     hi = *max;
   }
-  if (!llvm::isInt<32>(lo) || !llvm::isInt<32>(hi))
+  if (element.isInteger(32) && (!llvm::isInt<32>(lo) || !llvm::isInt<32>(hi)))
     return std::nullopt;
   return std::pair(lo, hi);
 }
 
-// Axis decomposition assumes arithmetic does not wrap between adjacent
-// lanes. Check narrow arithmetic before replacing exact i64 offsets by a
-// strided descriptor. A scalar splat can wrap, but still has one value.
+// Arithmetic in a Triton offset tensor wraps at its element width. The common
+// pid * block + range(0, block) stays in one signed interval even when the
+// multiplication wrapped: its lowest log2(block) bits are zero.
+bool isNonWrappingUnitRange(Value value) {
+  // A matrix mask often compares the expanded coordinate, not the vector
+  // from which the coordinate was constructed.
+  while (auto *op = value.getDefiningOp()) {
+    if (!isa<ExpandDimsOp, BroadcastOp>(op))
+      break;
+    value = op->getOperand(0);
+  }
+  if (getUnitRange(value))
+    return true;
+  auto add = value.getDefiningOp<arith::AddIOp>();
+  if (!add)
+    return false;
+  Value base = add.getLhs();
+  auto range = getUnitRange(add.getRhs());
+  if (!range) {
+    range = getUnitRange(base);
+    base = add.getRhs();
+  }
+  if (!range || !isUniformInteger(base))
+    return false;
+  int64_t start = range.getStartAttr().getInt(),
+          end = range.getEndAttr().getInt();
+  // MaskState represents the end as an exclusive index. It must remain
+  // representable even when the last active lane is the signed maximum.
+  if (auto bounds = signedBounds(value))
+    return bounds->second != INT64_MAX;
+  if (start < 0 || end <= 0)
+    return false;
+  auto splat = base.getDefiningOp<SplatOp>();
+  if (!splat)
+    return false;
+  // An i64 range ending at INT64_MAX has no representable exclusive
+  // end. Require alignment to cover the exclusive end as well.
+  uint64_t span =
+      end + mlir::getElementTypeOrSelf(value.getType()).isInteger(64);
+  return isKnownMultiple(splat.getSrc(), llvm::PowerOf2Ceil(span));
+}
+
+// Atomics keep their conservative source-width check. A scalar splat
+// represents a single offset regardless of how its value was computed.
 bool hasNonWrappingAccessOffsets(OpFoldResult offsets) {
   auto value = dyn_cast_if_present<Value>(offsets);
   if (!value)
@@ -306,7 +349,7 @@ bool hasNonWrappingAccessOffsets(OpFoldResult offsets) {
         binary &&
         cast<RankedTensorType>(v.getType()).getElementTypeBitWidth() < 64 &&
         !binary.hasNoSignedWrap()) {
-      if (isNonWrappingUnitRange(v) || staticI32Bounds(v))
+      if (isNonWrappingUnitRange(v) || signedBounds(v))
         continue;
       return false;
     }

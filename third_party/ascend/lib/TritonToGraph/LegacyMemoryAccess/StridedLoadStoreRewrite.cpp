@@ -21,11 +21,10 @@
  */
 
 #include "TritonToGraph/LegacyMemoryAccess/StridedLoadStoreRewrite.h"
-#include "TritonMemoryAccess/Analysis/MaskAnalysis.h"
-#include "TritonMemoryAccess/Utils/MemoryAccessTags.h"
-#include "TritonMemoryAccess/Analysis/PtrAnalysis.h"
 #include "TritonMemoryAccess/Analysis/AccessLayout.h"
-#include "TritonMemoryAccess/Utils/PtrAnalysisUtils.h"
+#include "TritonMemoryAccess/Analysis/MaskAnalysis.h"
+#include "TritonMemoryAccess/Analysis/PtrAnalysis.h"
+#include "TritonMemoryAccess/Utils/MemoryAccessTags.h"
 #include "Utils/Utils.h"
 
 #include "Dialect/TritonAscend/IR/TritonAscendDialect.h"
@@ -739,15 +738,17 @@ static LogicalResult tryRewriteAddPtrLoad(triton::LoadOp op,
     return markInspectedAndReturn(); // power-of-two >= 4 -> strided DMA
 
   bool useStrideLoad = !routeMaskedPow2ToIndirect;
-  if (useStrideLoad && triton::ptr::detail::hasNonWrappingAccessOffsets(addPtrOp.getOffset()) && resultType.getRank() >= 1 && resultType.getRank() <= 3 &&
+  if (useStrideLoad && resultType.getRank() >= 1 && resultType.getRank() <= 3 &&
       resultType.hasStaticShape() &&
-      static_cast<int64_t>(pointer->offsets.axes.size()) == resultType.getRank()) {
+      static_cast<int64_t>(pointer->offsets.axes.size()) ==
+          resultType.getRank()) {
     Value src = pointer->base;
     SmallVector<Value> strides;
     SmallVector<Value> numels;
     strides.reserve(resultType.getRank());
 
-    Value baseOffset = materializeI64(pointer->offsets.scalarOffset, loc, rewriter);
+    Value baseOffset =
+        materializeI64(pointer->offsets.scalarOffset, loc, rewriter);
     bool operandsReady = src && baseOffset;
     for (int64_t d = 0; operandsReady && d < resultType.getRank(); ++d) {
       Value stride =
@@ -1063,15 +1064,17 @@ static LogicalResult tryRewriteAddPtrStore(triton::StoreOp op,
     return markInspectedAndReturn(); // power-of-two >= 4 -> strided DMA
 
   bool useStrideStore = !routeMaskedPow2ToIndirect;
-  if (useStrideStore && triton::ptr::detail::hasNonWrappingAccessOffsets(addPtrOp.getOffset()) && valueType.getRank() >= 1 && valueType.getRank() <= 3 &&
+  if (useStrideStore && valueType.getRank() >= 1 && valueType.getRank() <= 3 &&
       valueType.hasStaticShape() &&
-      static_cast<int64_t>(pointer->offsets.axes.size()) == valueType.getRank()) {
+      static_cast<int64_t>(pointer->offsets.axes.size()) ==
+          valueType.getRank()) {
     Value dst = pointer->base;
     SmallVector<Value> strides;
     SmallVector<Value> numels;
     strides.reserve(valueType.getRank());
 
-    Value baseOffset = materializeI64(pointer->offsets.scalarOffset, loc, rewriter);
+    Value baseOffset =
+        materializeI64(pointer->offsets.scalarOffset, loc, rewriter);
     bool operandsReady = dst && baseOffset;
     for (int64_t d = 0; operandsReady && d < valueType.getRank(); ++d) {
       Value stride =

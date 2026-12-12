@@ -3,10 +3,10 @@
 // A loop-external yielded tensor must not make its scalar fields get inserted
 // after the loop. The verifier checks dominance through the rebuilt body.
 // CHECK-LABEL: func.func @external_backedge
-// CHECK: scf.for {{.*}} iter_args({{.*}}) -> (index)
-// CHECK: arith.extsi {{.*}} : tensor<8xi32> to tensor<8xi64>
-// CHECK: scf.for
-// CHECK: memref.load
+// CHECK: scf.for {{.*}} iter_args(%[[START:[^ ]+]] = {{.*}}) -> (index)
+// CHECK: %[[SRC:.*]] = memref.reinterpret_cast %arg2 to offset: [%[[START]]], sizes: [8], strides: [1]
+// CHECK: memref.copy %[[SRC]],
+// CHECK: scf.yield %c8 : index
 // CHECK: return
 module {
   tt.func public @external_backedge(%src: !tt.ptr<f32>, %dst: !tt.ptr<f32>, %n: index) {
@@ -197,11 +197,11 @@ module {
 // CHECK-NOT: tensor.extract
 // CHECK: %[[AFTER_I32_PACK:.*]] = tensor.insert %[[AFTER_I32]] into
 // CHECK: bufferization.materialize_in_destination %[[AFTER_I32_PACK]] in writable
-// CHECK: arith.extsi {{.*}} : tensor<4xi32> to tensor<4xi64>
-// CHECK: scf.for
-// CHECK: memref.load
-// CHECK: scf.for
-// CHECK: memref.store
+// CHECK: %[[SRC:.*]] = memref.reinterpret_cast %arg2 to offset: [%[[AFTER_ORIGIN]]], sizes: [4], strides: [1]
+// CHECK: %[[DST:.*]] = memref.reinterpret_cast %arg3 to offset: [%[[AFTER_ORIGIN]]], sizes: [4], strides: [1]
+// CHECK: memref.copy %[[SRC]], %[[BUF:[^ ]+]]
+// CHECK: %[[DATA:.*]] = bufferization.to_tensor %[[BUF]]
+// CHECK: bufferization.materialize_in_destination %[[DATA]] in writable %[[DST]]
 // CHECK: %[[NEXT_ORIGIN:.*]] = arith.addi %[[AFTER_ORIGIN]], %[[C4]] : index
 // CHECK-NOT: tensor.extract
 // CHECK: scf.yield %{{.*}}, %[[NEXT_ORIGIN]] : i32, index

@@ -21,8 +21,8 @@
  */
 
 #include "TritonControlFlowOpt/ControlFlowRewrite.h"
-#include "TritonMemoryAccess/Conversion/MemoryPointer.h"
 #include "TritonMemoryAccess/Analysis/PtrAnalysis.h"
+#include "TritonMemoryAccess/Conversion/MemoryPointer.h"
 #include "TritonMemoryAccess/Utils/PtrAnalysisUtils.h"
 #include "Utils/Utils.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"

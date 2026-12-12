@@ -58,24 +58,28 @@ tt.func public @contiguous_columns(%p: !tt.ptr<f32>, %rows: tensor<2xi32>) -> te
 
 // -----
 
-// INT_MAX + [0,1,2,3] wraps in i32 before addptr sign extends it.
-// CHECK-LABEL: tt.func public @wrapped_columns
-// CHECK: arith.addi
-// CHECK: arith.extsi
-// CHECK-NOT: memref.copy
-// CHECK: scf.for
-// CHECK: memref.load
-// CHECK-NOT: memref.copy
+// Address arithmetic follows PtrAnalysis's no-overflow contract. A runtime
+// origin alone needs neither a guard nor per-lane loads or stores.
+// CHECK-LABEL: tt.func public @dynamic_columns
+// CHECK-NOT: scf.
+// CHECK: memref.reinterpret_cast {{.*}} sizes: [4], strides: [1]
+// CHECK-NOT: scf.
+// CHECK: memref.copy
+// CHECK-NOT: scf.
+// CHECK: bufferization.materialize_in_destination
+// CHECK-NOT: scf.
 // CHECK: tt.return
-// END-LABEL: func.func @wrapped_columns
-// END: memref.load
-tt.func public @wrapped_columns(%p: !tt.ptr<f32>, %origin: i32) -> tensor<4xf32> {
+// END-LABEL: func.func @dynamic_columns
+// END: memref.copy
+// END: bufferization.materialize_in_destination
+tt.func public @dynamic_columns(%p: !tt.ptr<f32>, %origin: i32, %value: tensor<4xf32>) -> tensor<4xf32> {
   %col = tt.make_range {start = 0 : i32, end = 4 : i32} : tensor<4xi32>
   %row = tt.splat %origin : i32 -> tensor<4xi32>
   %offset = arith.addi %row, %col : tensor<4xi32>
   %base = tt.splat %p : !tt.ptr<f32> -> tensor<4x!tt.ptr<f32>>
   %ptr = tt.addptr %base, %offset : tensor<4x!tt.ptr<f32>>, tensor<4xi32>
   %v = tt.load %ptr : tensor<4x!tt.ptr<f32>>
+  tt.store %ptr, %value : tensor<4x!tt.ptr<f32>>
   tt.return %v : tensor<4xf32>
 }
 
@@ -104,4 +108,41 @@ tt.func public @widened_byte_addresses(%p: !tt.ptr<i8>, %off: tensor<8xi32>) -> 
   %words = tt.bitcast %bytes : tensor<8x!tt.ptr<i8>> -> tensor<8x!tt.ptr<i32>>
   %v = tt.load %words : tensor<8x!tt.ptr<i32>>
   tt.return %v : tensor<8xi32>
+}
+
+// -----
+
+// A dynamic stride controls DMA eligibility, independent of the origin.
+// The zero stride reads one value. Negative strides keep the lane loop.
+// CHECK-LABEL: tt.func public @dynamic_stride(
+// CHECK: %[[STRIDE:.*]] = arith.index_cast %arg2 : i32 to index
+// CHECK-NOT: arith.divui
+// CHECK: %[[POS:.*]] = arith.cmpi sgt, %[[STRIDE]], %c0 : index
+// CHECK-NOT: arith.divui
+// CHECK: scf.if %[[POS]] -> (tensor<8xf32>)
+// CHECK: %[[VIEW:.*]] = memref.reinterpret_cast %arg0 {{.*}} sizes: [8], strides: [%[[STRIDE]]]
+// CHECK: memref.copy %[[VIEW]],
+// CHECK: } else {
+// CHECK: %[[FIRST:.*]] = memref.load
+// CHECK: tt.splat %[[FIRST]]
+// CHECK: %[[UNIFORM:.*]] = arith.cmpi eq, %[[STRIDE]], %c0 : index
+// CHECK: %[[STOP:.*]] = arith.select %[[UNIFORM]], %c1, %c8
+// CHECK: scf.for %[[I:[^ ]+]] = %c1 to %[[STOP]] step %c1
+// CHECK: tensor.extract {{.*}}[%[[I]]]
+// CHECK: memref.load
+// CHECK: tt.return
+// END-LABEL: func.func @dynamic_stride(
+// END-NOT: arith.divui
+// END: memref.copy
+// END: memref.load
+tt.func public @dynamic_stride(%p: !tt.ptr<f32>, %origin: i32, %stride: i32) -> tensor<8xf32> {
+  %i = tt.make_range {start = 0 : i32, end = 8 : i32} : tensor<8xi32>
+  %step = tt.splat %stride : i32 -> tensor<8xi32>
+  %off = tt.splat %origin : i32 -> tensor<8xi32>
+  %delta = arith.muli %i, %step : tensor<8xi32>
+  %indices = arith.addi %off, %delta : tensor<8xi32>
+  %base = tt.splat %p : !tt.ptr<f32> -> tensor<8x!tt.ptr<f32>>
+  %ptr = tt.addptr %base, %indices : tensor<8x!tt.ptr<f32>>, tensor<8xi32>
+  %v = tt.load %ptr : tensor<8x!tt.ptr<f32>>
+  tt.return %v : tensor<8xf32>
 }

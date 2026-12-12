@@ -27,81 +27,35 @@
 #include "TritonMemoryAccess/Conversion/MemoryOpConversion.h"
 #include "TritonMemoryAccess/Conversion/MemoryPointer.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
-#include "llvm/ADT/DenseSet.h"
 
 namespace MemoryOpConverter {
 
 using namespace mlir;
 using namespace triton;
 
-/// The access dispatcher calls this emitter after selecting a block/view
-/// implementation. TLA has its own adapter in TritonToLinalg/LegacyTLA.
-class LoadConverter : public OpConversionPattern<triton::LoadOp> {
-public:
-  LoadConverter(MLIRContext *context, const MemoryPointerInfos &infos,
-                const MaskState *mask = nullptr,
-                const llvm::DenseSet<Operation *> *pairs = nullptr)
-      : OpConversionPattern<triton::LoadOp>(context), pointerInfos(infos),
-        rectangle(mask), pairedLoads(pairs) {}
-
-  LogicalResult
-  matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
-                  ConversionPatternRewriter &rewriter) const override;
-
-private:
-  const MemoryPointerInfos &pointerInfos;
-  const MaskState *rectangle = nullptr;
-  const llvm::DenseSet<Operation *> *pairedLoads = nullptr;
-};
-
-class StoreConverter : public OpConversionPattern<triton::StoreOp> {
-public:
-  StoreConverter(MLIRContext *context, const MemoryPointerInfos &infos,
-                 const MaskState *mask = nullptr)
-      : OpConversionPattern<triton::StoreOp>(context), pointerInfos(infos),
-        rectangle(mask) {}
-
-  LogicalResult
-  matchAndRewrite(triton::StoreOp op, OpAdaptor adaptor,
-                  ConversionPatternRewriter &rewriter) const override;
-
-private:
-  const MemoryPointerInfos &pointerInfos;
-  const MaskState *rectangle = nullptr;
-};
-
-class AtomicCASConverter : public OpConversionPattern<triton::AtomicCASOp> {
-public:
-  AtomicCASConverter(MLIRContext *context, const MemoryPointerInfos &infos)
-      : OpConversionPattern<triton::AtomicCASOp>(context), pointerInfos(infos) {
-  }
-
-  LogicalResult
-  matchAndRewrite(triton::AtomicCASOp op, OpAdaptor adaptor,
-                  ConversionPatternRewriter &rewriter) const override;
-
-private:
-  const MemoryPointerInfos &pointerInfos;
-};
+/// Emit a view-based access selected by LowerAccess. The rectangle contains
+/// source SSA values and must be remapped before use.
+LogicalResult emitBlockLoad(triton::LoadOp op, triton::LoadOp::Adaptor adaptor,
+                            const MemoryPointerInfos &pointerInfos,
+                            const MaskState *rectangle, bool tryDeinterleave,
+                            ConversionPatternRewriter &rewriter);
+LogicalResult emitBlockStore(triton::StoreOp op,
+                             triton::StoreOp::Adaptor adaptor,
+                             const MemoryPointerInfos &pointerInfos,
+                             const MaskState *rectangle,
+                             ConversionPatternRewriter &rewriter);
+LogicalResult emitBlockAtomicRMW(triton::AtomicRMWOp op,
+                                 triton::AtomicRMWOp::Adaptor adaptor,
+                                 const MemoryPointerInfos &pointerInfos,
+                                 const MaskState *rectangle,
+                                 ConversionPatternRewriter &rewriter);
+LogicalResult emitBlockAtomicCAS(triton::AtomicCASOp op,
+                                 triton::AtomicCASOp::Adaptor adaptor,
+                                 const MemoryPointerInfos &pointerInfos,
+                                 ConversionPatternRewriter &rewriter);
 
 /// True when a GM DMA store can perform this update in hardware.
 bool hasDmaAtomic(triton::AtomicRMWOp op);
-
-class AtomicRMWConverter : public OpConversionPattern<triton::AtomicRMWOp> {
-public:
-  AtomicRMWConverter(MLIRContext *context, const MemoryPointerInfos &infos,
-                     const MaskState *mask = nullptr)
-      : OpConversionPattern<triton::AtomicRMWOp>(context), pointerInfos(infos),
-        rectangle(mask) {}
-
-  LogicalResult
-  matchAndRewrite(triton::AtomicRMWOp op, OpAdaptor adaptor,
-                  ConversionPatternRewriter &rewriter) const override;
-
-private:
-  const MemoryPointerInfos &pointerInfos;
-  const MaskState *rectangle;
-};
 
 } // namespace MemoryOpConverter
 

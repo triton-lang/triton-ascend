@@ -1,0 +1,123 @@
+// RUN: triton-opt %s --triton-memory-access --verify-each --split-input-file | FileCheck %s
+// RUN: triton-opt %s --triton-memory-access=compile-on-910-95=true --verify-each --split-input-file | FileCheck %s --check-prefix=BATCH
+
+// Keep both matrix dimensions for ND2NZ, even when the row origins are
+// computed in i32 and only the contiguous columns can be copied together.
+// CHECK-LABEL: tt.func public @matrix_rows
+// CHECK: arith.muli {{.*}} : tensor<16xi32>
+// CHECK: scf.for
+// CHECK: memref.copy {{.*}} : memref<1x16xf16{{.*}}> to memref<1x16xf16
+// CHECK: tt.dot
+tt.func public @matrix_rows(%p: !tt.ptr<f16>, %pitch: i32, %rhs: tensor<16x16xf16>, %acc: tensor<16x16xf32>) -> tensor<16x16xf32> {
+  %i = tt.make_range {start = 0 : i32, end = 16 : i32} : tensor<16xi32>
+  %s = tt.splat %pitch : i32 -> tensor<16xi32>
+  %rows = arith.muli %i, %s : tensor<16xi32>
+  %r = tt.expand_dims %rows {axis = 1 : i32} : tensor<16xi32> -> tensor<16x1xi32>
+  %rr = tt.broadcast %r : tensor<16x1xi32> -> tensor<16x16xi32>
+  %c = tt.expand_dims %i {axis = 0 : i32} : tensor<16xi32> -> tensor<1x16xi32>
+  %cc = tt.broadcast %c : tensor<1x16xi32> -> tensor<16x16xi32>
+  %base = tt.splat %p : !tt.ptr<f16> -> tensor<16x16x!tt.ptr<f16>>
+  %p0 = tt.addptr %base, %rr : tensor<16x16x!tt.ptr<f16>>, tensor<16x16xi32>
+  %ptr = tt.addptr %p0, %cc : tensor<16x16x!tt.ptr<f16>>, tensor<16x16xi32>
+  %v = tt.load %ptr : tensor<16x16x!tt.ptr<f16>>
+  %dot = tt.dot %v, %rhs, %acc : tensor<16x16xf16> * tensor<16x16xf16> -> tensor<16x16xf32>
+  tt.return %dot : tensor<16x16xf32>
+}
+
+// -----
+
+// A lane-dependent predicate prevents a row copy. Keep the matrix rank
+// even for individual elements, and never read an inactive lane.
+// CHECK-LABEL: tt.func public @masked_matrix
+// CHECK: scf.for
+// CHECK: scf.for
+// CHECK: %[[ACTIVE:.*]] = tensor.extract %arg2
+// CHECK: scf.if %[[ACTIVE]]
+// CHECK: memref.copy {{.*}} : memref<1x1xf16{{.*}}> to memref<1x1xf16
+// CHECK: tt.dot
+tt.func public @masked_matrix(%p: !tt.ptr<f16>, %offsets: tensor<16x16xi32>, %mask: tensor<16x16xi1>, %rhs: tensor<16x16xf16>, %acc: tensor<16x16xf32>) -> tensor<16x16xf32> {
+  %base = tt.splat %p : !tt.ptr<f16> -> tensor<16x16x!tt.ptr<f16>>
+  %ptr = tt.addptr %base, %offsets : tensor<16x16x!tt.ptr<f16>>, tensor<16x16xi32>
+  %v = tt.load %ptr, %mask : tensor<16x16x!tt.ptr<f16>>
+  %dot = tt.dot %v, %rhs, %acc : tensor<16x16xf16> * tensor<16x16xf16> -> tensor<16x16xf32>
+  tt.return %dot : tensor<16x16xf32>
+}
+
+// -----
+
+// Three adjacent 128-element batches do not require 512-element alignment
+// when the program id is extended before the multiplication.
+// BATCH-LABEL: tt.func public @batch_three
+// BATCH: %[[MAX:.*]] = arith.constant 9223372036854775806 : index
+// BATCH: %[[LIMIT:.*]] = arith.minsi {{.*}}, %[[MAX]] : index
+// BATCH: arith.addi %[[LIMIT]],
+// BATCH-NOT: triton_indirect_load
+// BATCH: memref.copy
+// BATCH: tt.return
+tt.func public @batch_three(%p: !tt.ptr<f32>, %pid: i32, %n: i64) -> tensor<384xf32> {
+  %wide = arith.extsi %pid : i32 to i64
+  %step = arith.constant 384 : i64
+  %origin = arith.muli %wide, %step : i64
+  %block = tt.splat %origin : i64 -> tensor<384xi64>
+  %lane = tt.make_range {start = 0 : i32, end = 384 : i32} : tensor<384xi32>
+  %i = arith.extsi %lane : tensor<384xi32> to tensor<384xi64>
+  %off = arith.addi %block, %i : tensor<384xi64>
+  %limit = tt.splat %n : i64 -> tensor<384xi64>
+  %mask = arith.cmpi sle, %off, %limit : tensor<384xi64>
+  %base = tt.splat %p : !tt.ptr<f32> -> tensor<384x!tt.ptr<f32>>
+  %ptr = tt.addptr %base, %off : tensor<384x!tt.ptr<f32>>, tensor<384xi64>
+  %v = tt.load %ptr, %mask : tensor<384x!tt.ptr<f32>>
+  tt.return %v : tensor<384xf32>
+}
+
+// -----
+
+// A 16-aligned i64 origin can still end at INT64_MAX. Its exclusive
+// upper bound cannot be represented, so keep the original comparison.
+// BATCH-LABEL: tt.func public @unbounded_i64
+// BATCH: arith.cmpi sle
+// BATCH-NOT: memref.copy
+// BATCH: triton_indirect_load
+// BATCH: tt.return
+tt.func public @unbounded_i64(%p: !tt.ptr<f32>, %pid: i64, %n: i64) -> tensor<16xf32> {
+  %step = arith.constant 16 : i64
+  %origin = arith.muli %pid, %step : i64
+  %block = tt.splat %origin : i64 -> tensor<16xi64>
+  %lane = tt.make_range {start = 0 : i32, end = 16 : i32} : tensor<16xi32>
+  %i = arith.extsi %lane : tensor<16xi32> to tensor<16xi64>
+  %off = arith.addi %block, %i : tensor<16xi64>
+  %limit = tt.splat %n : i64 -> tensor<16xi64>
+  %mask = arith.cmpi sle, %off, %limit : tensor<16xi64>
+  %base = tt.splat %p : !tt.ptr<f32> -> tensor<16x!tt.ptr<f32>>
+  %ptr = tt.addptr %base, %off : tensor<16x!tt.ptr<f32>>, tensor<16xi64>
+  %v = tt.load %ptr, %mask : tensor<16x!tt.ptr<f32>>
+  tt.return %v : tensor<16xf32>
+}
+
+// -----
+
+// A constant loop bound proves that the shifted lane mask stays contiguous.
+// BATCH-LABEL: tt.func public @bounded_loop
+// BATCH: scf.for
+// BATCH-NOT: triton_indirect_load
+// BATCH: memref.copy
+// BATCH: scf.yield
+tt.func public @bounded_loop(%p: !tt.ptr<f32>, %n: i32) -> tensor<16xf32> {
+  %zero = arith.constant 0 : i32
+  %step = arith.constant 16 : i32
+  %end = arith.constant 128 : i32
+  %init = arith.constant dense<0.0> : tensor<16xf32>
+  %base = tt.splat %p : !tt.ptr<f32> -> tensor<16x!tt.ptr<f32>>
+  %limit = tt.splat %n : i32 -> tensor<16xi32>
+  %lane = tt.make_range {start = 0 : i32, end = 16 : i32} : tensor<16xi32>
+  %result = scf.for %i = %zero to %end step %step iter_args(%acc = %init) -> tensor<16xf32> : i32 {
+    %block = tt.splat %i : i32 -> tensor<16xi32>
+    %off = arith.addi %block, %lane : tensor<16xi32>
+    %ptr = tt.addptr %base, %off : tensor<16x!tt.ptr<f32>>, tensor<16xi32>
+    %mask = arith.cmpi slt, %off, %limit : tensor<16xi32>
+    %v = tt.load %ptr, %mask, %init : tensor<16x!tt.ptr<f32>>
+    %sum = arith.addf %acc, %v : tensor<16xf32>
+    scf.yield %sum : tensor<16xf32>
+  }
+  tt.return %result : tensor<16xf32>
+}

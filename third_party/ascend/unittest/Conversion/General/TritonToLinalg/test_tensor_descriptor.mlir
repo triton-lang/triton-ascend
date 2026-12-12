@@ -54,20 +54,23 @@ module attributes {hacc.target = #hacc.target<"Ascend910B4">} {
 // CHECK-LINALG-LABEL: func.func @host_desc_load
 // CHECK-LINALG-DAG: %[[ZERO:.*]] = arith.constant 0.000000e+00 : f32
 // CHECK-LINALG-DAG: %[[NAN:.*]] = arith.constant 0x7FC00000 : f32
-// CHECK-LINALG: %[[NANS:.*]] = linalg.fill ins(%[[NAN]] : f32)
-// CHECK-LINALG: %[[ZEROS:.*]] = linalg.fill ins(%[[ZERO]] : f32)
-// CHECK-LINALG: %[[PAD:.*]] = arith.select %{{.*}}, %[[NANS]], %[[ZEROS]] : tensor<16x32xf32>
+// The descriptor offsets are widened from i32. Fill the tile once with
+// the selected padding and restrict both accesses to the clamped rectangle.
 // CHECK-LINALG: %[[ALLOC:.*]] = memref.alloc() : memref<16x32xf32>
-// CHECK-LINALG: scf.for %[[I:[^ ]+]] =
-// CHECK-LINALG: scf.for %[[J:[^ ]+]] =
-// CHECK-LINALG: %[[VALUE:.*]] = scf.if %{{.*}} -> (f32)
-// CHECK-LINALG: %[[LOAD:.*]] = memref.load
-// CHECK-LINALG: scf.yield %[[LOAD]] : f32
-// CHECK-LINALG: } else {
-// CHECK-LINALG: %[[OTHER:.*]] = tensor.extract %[[PAD]][%[[I]], %[[J]]]
-// CHECK-LINALG: scf.yield %[[OTHER]] : f32
+// CHECK-LINALG: %[[PAD:.*]] = arith.select %arg7, %[[NAN]], %[[ZERO]] : f32
+// CHECK-LINALG: linalg.fill ins(%[[PAD]] : f32) outs(%[[ALLOC]] : memref<16x32xf32>)
+// CHECK-LINALG: %[[END0:.*]] = arith.addi %[[START0:.*]], %{{.*}} : index
+// CHECK-LINALG: scf.for %[[I:[^ ]+]] = %[[START0]] to %[[END0]] step
+// CHECK-LINALG: %[[END1:.*]] = arith.addi %[[START1:.*]], %[[SIZE1:.*]] : index
+// CHECK-LINALG: scf.for %[[J:[^ ]+]] = %[[START1]] to %[[END1]] step
+// CHECK-LINALG: %[[VALUE:.*]] = memref.load
 // CHECK-LINALG: memref.store %[[VALUE]], %[[ALLOC]][%[[I]], %[[J]]]
-// CHECK-LINALG: bufferization.to_tensor %[[ALLOC]]
+// CHECK-LINALG: %[[TILE:.*]] = bufferization.to_tensor %[[ALLOC]]
+// CHECK-LINALG: scf.for %[[R:[^ ]+]] = %[[START0]] to %[[END0]] step
+// CHECK-LINALG: %[[LAST:.*]] = arith.addi %[[START1]], %[[SIZE1]] : index
+// CHECK-LINALG: scf.for %[[C:[^ ]+]] = %[[START1]] to %[[LAST]] step
+// CHECK-LINALG: tensor.extract %[[TILE]][%[[R]], %[[C]]]
+// CHECK-LINALG: memref.copy
 
 module attributes {hacc.target = #hacc.target<"Ascend910B4">} {
   tt.func public @host_desc_load(

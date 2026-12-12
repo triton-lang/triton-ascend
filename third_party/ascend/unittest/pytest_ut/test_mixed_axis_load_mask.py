@@ -109,11 +109,11 @@ def test_small_indirect_store_shared_cache_line(dtype):
     # force the exact lane path; the final program has two inactive lanes.
     count = 16
     indices = torch.arange(count, dtype=torch.int32, device="npu")
-    expected = torch.full((32,), 255, dtype=dtype)
+    expected = torch.full((32, ), 255, dtype=dtype)
     expected[:count] = torch.arange(1, count + 1).to(dtype)
     for _ in range(3):
-        output = torch.full((32,), 255, dtype=dtype, device="npu")
-        _small_indirect_store[(triton.cdiv(count, 3),)](indices, output, count, BLOCK=3)
+        output = torch.full((32, ), 255, dtype=dtype, device="npu")
+        _small_indirect_store[(triton.cdiv(count, 3), )](indices, output, count, BLOCK=3)
         torch.npu.synchronize()
         torch.testing.assert_close(output.cpu(), expected, rtol=0, atol=0)
 

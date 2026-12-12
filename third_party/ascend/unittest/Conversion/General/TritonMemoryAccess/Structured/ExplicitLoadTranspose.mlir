@@ -75,14 +75,12 @@ tt.func @strided_store(%base: !tt.ptr<f32>, %src: !tt.ptr<f32>) {
   tt.return
 }
 
-// A broadcast of pointers preserves the sign-extended offset from the
-// inner addptr. With origin = INT32_MAX, row 1 starts at INT32_MIN.
-// Rebuilding origin + row in i64 would move this row by 2^32 elements.
-// PERMUTE-LABEL: tt.func @wrapped_inner_addptr(
-// PERMUTE: %[[INNER:.*]] = arith.addi {{.*}} : tensor<16xi32>
-// PERMUTE-NOT: implicit_load_permute
+// The dynamic origin of an inner addptr does not prevent permutation.
+// PERMUTE-LABEL: tt.func @dynamic_inner_addptr(
+// PERMUTE: memref.reinterpret_cast {{.*}} sizes: [8, 16], strides: [32, 1]
+// PERMUTE: tt.trans {{.*}}implicit_load_permute
 // PERMUTE: tt.return {{.*}} : tensor<16x8xf32>
-tt.func @wrapped_inner_addptr(%base: !tt.ptr<f32>, %origin: i32) -> tensor<16x8xf32> {
+tt.func @dynamic_inner_addptr(%base: !tt.ptr<f32>, %origin: i32) -> tensor<16x8xf32> {
   %x = tt.make_range {start = 0 : i32, end = 16 : i32} : tensor<16xi32>
   %origins = tt.splat %origin : i32 -> tensor<16xi32>
   %inner = arith.addi %origins, %x : tensor<16xi32>

@@ -157,9 +157,7 @@ module {
 // CHECK: %[[DST:.*]] = memref.subview %[[TMP]][0, 0] [1, %[[LEN]]] [1, 1]
 // CHECK: memref.copy %[[READ]], %[[DST]]
 // CHECK: %[[ONE_ROW:.*]] = bufferization.to_tensor %[[TMP]] restrict writable : memref<1x64xf32>
+// CHECK: %[[OUTPUT:.*]] = memref.reinterpret_cast %arg3 {{.*}} sizes: [256, 64], strides: [64, 1]
 // CHECK: %[[ROW_DATA:.*]] = tensor.collapse_shape %[[ONE_ROW]] {{.*}} : tensor<1x64xf32> into tensor<64xf32>
 // CHECK: %[[TILE:.*]] = linalg.broadcast ins(%[[ROW_DATA]] : tensor<64xf32>) outs({{.*}} : tensor<256x64xf32>) dimensions = [0]
-// CHECK: scf.for %[[ROW:[^ ]+]] =
-// CHECK: scf.for %[[COL:[^ ]+]] =
-// CHECK: %[[VAL:.*]] = tensor.extract %[[TILE]][%[[ROW]], %[[COL]]] : tensor<256x64xf32>
-// CHECK: memref.store %[[VAL]],
+// CHECK: bufferization.materialize_in_destination %[[TILE]] in writable %[[OUTPUT]]

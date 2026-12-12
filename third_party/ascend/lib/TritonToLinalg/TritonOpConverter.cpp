@@ -22,10 +22,10 @@
  */
 
 #include "ascend/include/TritonToLinalg/TritonOpConverter.h"
+#include "ascend/include/TritonMemoryAccess/Analysis/MaskAnalysis.h"
 #include "ascend/include/TritonMemoryAccess/Utils/MemoryAccessTags.h"
 #include "ascend/include/TritonToGraph/BlockBatching/ElementwiseModels.h"
 #include "ascend/include/TritonToLinalg/MarkRedundantReduceIndexPass.h"
-#include "ascend/include/TritonMemoryAccess/Analysis/MaskAnalysis.h"
 #include "ascend/include/TritonToLinalg/TritonToLinalgPass.h"
 #include "ascend/include/Utils/DebugUtils.h"
 #include "ascend/include/Utils/Utils.h"
@@ -104,10 +104,11 @@ bool getEnvBool(const char *envVar, bool defaultValue) {
 
 LogicalResult
 BitcastConverter::matchAndRewrite(triton::BitcastOp op, OpAdaptor adaptor,
-                                 ConversionPatternRewriter &rewriter) const {
+                                  ConversionPatternRewriter &rewriter) const {
   if (isa<triton::PointerType>(getElementTypeOrSelf(op.getType())))
     return failure();
-  rewriter.replaceOpWithNewOp<arith::BitcastOp>(op, op.getType(), adaptor.getSrc());
+  rewriter.replaceOpWithNewOp<arith::BitcastOp>(op, op.getType(),
+                                                adaptor.getSrc());
   return success();
 }
 
@@ -194,6 +195,13 @@ SelectCanonicalizer::matchAndRewrite(arith::SelectOp op,
     // do nothing with bool type
     return failure();
   }
+  // On A2/A3 a partial byte DMA can zero-pad the last UB block. Inserting
+  // that load into another load's buffer would overwrite the inactive
+  // bytes of `other`. Keep both buffers distinct until the select.
+  if (!useDirectSelectSlices && elementType.isInteger(8) &&
+      op.getTrueValue().getDefiningOp<bufferization::ToTensorOp>() &&
+      op.getFalseValue().getDefiningOp<bufferization::ToTensorOp>())
+    return failure();
   auto tensorShape = type.getShape();
   auto mask = op.getCondition();
   if (!isa<ShapedType>(mask.getType())) {

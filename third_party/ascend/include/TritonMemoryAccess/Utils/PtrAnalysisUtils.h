@@ -23,8 +23,8 @@
 #ifndef TRITON_MEMORY_ACCESS_PTR_ANALYSIS_UTILS_H
 #define TRITON_MEMORY_ACCESS_PTR_ANALYSIS_UTILS_H
 
-#include "TritonMemoryAccess/Utils/OpFoldResultUtils.h"
 #include "TritonMemoryAccess/Analysis/PtrAnalysisInfo.h"
+#include "TritonMemoryAccess/Utils/OpFoldResultUtils.h"
 #include "mlir/Support/LogicalResult.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/ConstantRange.h"
@@ -72,7 +72,8 @@ bool isKnownMultiple(OpFoldResult operand, uint64_t divisor,
 bool isUniformInteger(Value value);
 /// Unit range optionally shifted by a uniform, non-wrapping origin.
 bool isNonWrappingUnitRange(Value value);
-/// Check the source-width arithmetic before using decomposed address strides.
+/// Extra source-width proof for atomic lowering. Ordinary loads and stores
+/// use the no-overflow contract of OffsetInfo directly.
 bool hasNonWrappingAccessOffsets(OpFoldResult offsets);
 /// Local sign proof for address decompositions. Add/mul follow the analysis's
 /// no-overflow assumption; narrowing casts do not preserve the proof.

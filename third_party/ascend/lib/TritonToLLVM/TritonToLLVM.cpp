@@ -233,7 +233,8 @@ static LogicalResult processVectorInlineAsm(triton::ElementwiseInlineAsmOp op,
   for (int i = 0; i < unpackedResults.size(); i++) {
     Type type = op->getResult(i).getType();
     if (isa<RankedTensorType>(type))
-      outs.push_back(rewriter.create<tensor::FromElementsOp>(loc, type, unpackedResults[i]));
+      outs.push_back(rewriter.create<tensor::FromElementsOp>(
+          loc, type, unpackedResults[i]));
     else
       outs.push_back(unpackedResults[i].front());
   }

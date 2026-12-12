@@ -29,6 +29,38 @@ module {
     tt.return
   }
 
+  // The shifted pair still covers 32 contiguous elements. The two
+  // outputs select alternating lanes of that one transfer.
+  // CHECK-LABEL: func.func @shifted_pair
+  // CHECK-NOT: scf.for
+  // CHECK: %[[PAIR:.*]] = memref.reinterpret_cast {{.*}} sizes: [32], strides: [1]
+  // CHECK: memref.copy %[[PAIR]], %[[BUF:[a-zA-Z0-9_]+]]
+  // CHECK: %[[BOTH:.*]] = bufferization.to_tensor %[[BUF]]
+  // CHECK: tensor.extract_slice %[[BOTH]][0] [16] [2]
+  // CHECK: tensor.extract_slice %[[BOTH]][1] [16] [2]
+  // CHECK-NOT: scf.for
+  // CHECK: return
+  tt.func public @shifted_pair(%src: !tt.ptr<f32>, %dst: !tt.ptr<f32>, %origin: i32) {
+    %r = tt.make_range {start = 0 : i32, end = 16 : i32} : tensor<16xi32>
+    %two = arith.constant dense<2> : tensor<16xi32>
+    %one = arith.constant dense<1> : tensor<16xi32>
+    %half = arith.constant dense<16> : tensor<16xi32>
+    %base = tt.splat %origin : i32 -> tensor<16xi32>
+    %i = arith.addi %base, %r : tensor<16xi32>
+    %step = arith.muli %i, %two : tensor<16xi32>
+    %s = tt.splat %src : !tt.ptr<f32> -> tensor<16x!tt.ptr<f32>>
+    %d = tt.splat %dst : !tt.ptr<f32> -> tensor<16x!tt.ptr<f32>>
+    %even = tt.addptr %s, %step : tensor<16x!tt.ptr<f32>>, tensor<16xi32>
+    %odd = tt.addptr %even, %one : tensor<16x!tt.ptr<f32>>, tensor<16xi32>
+    %x = tt.load %even : tensor<16x!tt.ptr<f32>>
+    %y = tt.load %odd : tensor<16x!tt.ptr<f32>>
+    %out0 = tt.addptr %d, %i : tensor<16x!tt.ptr<f32>>, tensor<16xi32>
+    %out1 = tt.addptr %out0, %half : tensor<16x!tt.ptr<f32>>, tensor<16xi32>
+    tt.store %out0, %x : tensor<16x!tt.ptr<f32>>
+    tt.store %out1, %y : tensor<16x!tt.ptr<f32>>
+    tt.return
+  }
+
   // The mask limits rows while covering the entire interleaved last axis.
   // CHECK-LABEL: func.func @masked_odd_rows
   // CHECK: %[[ODD:.*]] = memref.reinterpret_cast {{.*}} to offset: [1], sizes: [4, 8], strides: [16, 2]
@@ -63,40 +95,21 @@ module {
     tt.return
   }
 
-  // Legacy extraction places the reads in separate loops. Neither row copy
-  // may access its neighboring lane without a complementary read in that loop.
+  // A data-dependent row base still allows one contiguous read per row
+  // when both complementary loads are present.
   // CHECK-LABEL: func.func @discrete_pair
-  // row*24 is only 8-aligned. The even column offset can wrap i32
-  // within the row; the odd pointer adds one after sign extension.
   // CHECK: %[[IDS:.*]] = bufferization.to_tensor {{.*}} : memref<4xi32>
-  // CHECK: %[[EVENS:.*]] = memref.alloc() : memref<4x8xf32>
+  // CHECK: %[[TILE:.*]] = memref.alloc() : memref<4x16xf32>
   // CHECK: scf.for %[[R:.*]] = %c0 to %c4 step %c1
-  // CHECK: scf.for %[[C:.*]] = %c0 to %c8 step %c1
+  // CHECK: %[[ROW_DST:.*]] = memref.subview %[[TILE]][%[[R]], 0] [1, 16]
   // CHECK: %[[ROW:.*]] = tensor.extract %[[IDS]][%[[R]]]
   // CHECK: %[[ROWOFF:.*]] = arith.muli %[[ROW]], %c24_i32 : i32
-  // CHECK: %[[COL:.*]] = arith.index_cast %[[C]] : index to i32
-  // CHECK: %[[COLOFF:.*]] = arith.muli %[[COL]], %c2_i32 : i32
-  // CHECK: %[[EVEN:.*]] = arith.addi %[[ROWOFF]], %[[COLOFF]] : i32
-  // CHECK: %[[OFF:.*]] = arith.index_cast %[[EVEN]] : i32 to index
-  // CHECK: %[[SRC:.*]] = memref.reinterpret_cast %arg3 to offset: [%[[OFF]]], sizes: [1], strides: [1]
-  // CHECK: %[[VAL:.*]] = memref.load %[[SRC]][%c0]
-  // CHECK: memref.store %[[VAL]], %[[EVENS]][%[[R]], %[[C]]]
-  // CHECK: %[[EVEN_TILE:.*]] = bufferization.to_tensor %[[EVENS]]
-  // CHECK: %[[ODDS:.*]] = memref.alloc() : memref<4x8xf32>
-  // CHECK: scf.for %[[R:.*]] = %c0 to %c4 step %c1
-  // CHECK: scf.for %[[C:.*]] = %c0 to %c8 step %c1
-  // CHECK: %[[ROW:.*]] = tensor.extract %[[IDS]][%[[R]]]
-  // CHECK: %[[ROWOFF:.*]] = arith.muli %[[ROW]], %c24_i32 : i32
-  // CHECK: %[[COL:.*]] = arith.index_cast %[[C]] : index to i32
-  // CHECK: %[[COLOFF:.*]] = arith.muli %[[COL]], %c2_i32 : i32
-  // CHECK: %[[EVEN:.*]] = arith.addi %[[ROWOFF]], %[[COLOFF]] : i32
-  // CHECK: %[[WIDE:.*]] = arith.extsi %[[EVEN]] : i32 to i64
-  // CHECK: %[[ODD:.*]] = arith.addi %[[WIDE]], %c1_i64 : i64
-  // CHECK: %[[OFF:.*]] = arith.index_cast %[[ODD]] : i64 to index
-  // CHECK: %[[SRC:.*]] = memref.reinterpret_cast %arg3 to offset: [%[[OFF]]], sizes: [1], strides: [1]
-  // CHECK: %[[VAL:.*]] = memref.load %[[SRC]][%c0]
-  // CHECK: memref.store %[[VAL]], %[[ODDS]][%[[R]], %[[C]]]
-  // CHECK: %[[ODD_TILE:.*]] = bufferization.to_tensor %[[ODDS]]
+  // CHECK: %[[OFF:.*]] = arith.index_cast %[[ROWOFF]] : i32 to index
+  // CHECK: %[[SRC:.*]] = memref.reinterpret_cast %arg3 to offset: [%[[OFF]]], sizes: [16], strides: [1]
+  // CHECK: memref.copy %[[SRC]], %[[ROW_DST]]
+  // CHECK: %[[BOTH:.*]] = bufferization.to_tensor %[[TILE]]
+  // CHECK: %[[EVEN_TILE:.*]] = tensor.extract_slice %[[BOTH]][0, 0] [4, 8] [1, 2]
+  // CHECK: %[[ODD_TILE:.*]] = tensor.extract_slice %[[BOTH]][0, 1] [4, 8] [1, 2]
   // CHECK: %[[EVEN_DST:.*]] = memref.reinterpret_cast %arg4 to offset: [0], sizes: [4, 8], strides: [16, 1]
   // CHECK: %[[ODD_DST:.*]] = memref.reinterpret_cast %arg4 to offset: [8], sizes: [4, 8], strides: [16, 1]
   // CHECK: bufferization.materialize_in_destination %[[EVEN_TILE]] in writable %[[EVEN_DST]]

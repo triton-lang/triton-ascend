@@ -16,9 +16,9 @@ class LaunchProgramCountTest(unittest.TestCase):
         self.resolve = AscendBackend.get_launch_compile_options
 
     def test_source_grid(self):
-        for grid, count in [((56,), 56), ((8, 7), 56), ([2, 3, 5], 30)]:
+        for grid, count in [((56, ), 56), ((8, 7), 56), ([2, 3, 5], 30)]:
             self.assertEqual(self.resolve(grid, self.options, None), (grid, {"logical_program_count_hint": count}))
-        for grid in [None, (), (0,), (-1,), (True,), (1.5,), (1, 2, 3, 4)]:
+        for grid in [None, (), (0, ), (-1, ), (True, ), (1.5, ), (1, 2, 3, 4)]:
             self.assertEqual(self.resolve(grid, self.options, None), (grid, {}))
 
     def test_callable_report(self):
@@ -31,11 +31,14 @@ class LaunchProgramCountTest(unittest.TestCase):
 
     def test_passthrough(self):
         grid = Mock()
-        for override in [dict(compile_mode="simd"), dict(auto_simt_scope_mode="off"),
-                         dict(logical_program_count_hint=77)]:
+        for override in [
+                dict(compile_mode="simd"),
+                dict(auto_simt_scope_mode="off"),
+                dict(logical_program_count_hint=77)
+        ]:
             self.assertEqual(self.resolve(grid, {**self.options, **override}, None), (grid, {}))
         grid.assert_not_called()
 
     def test_environment(self):
         with patch.dict(os.environ, TRITON_ASCEND_COMPILE_MODE="simd_simt", TRITON_ASCEND_AUTO_SIMT_SCOPE="auto"):
-            self.assertEqual(self.resolve((9,), {}, None), ((9,), {"logical_program_count_hint": 9}))
+            self.assertEqual(self.resolve((9, ), {}, None), ((9, ), {"logical_program_count_hint": 9}))

@@ -58,27 +58,23 @@ module {
 }
 
 // CHECK-LABEL: func.func @tt_clamp_3d(
+// CHECK: %[[F8_PTR:.*]] = memref.reinterpret_cast %arg2 {{.*}} sizes: [2, 29, 4], strides: [116, 4, 1]
 // CHECK: %[[ALLOC_F8:.*]] = memref.alloc() : memref<2x29x4xf8E4M3FN>
-// CHECK: %[[F8_PTR:.*]] = memref.reinterpret_cast %arg2
-// CHECK: %[[F8:.*]] = memref.load %[[F8_PTR]]
-// CHECK: memref.store %[[F8]], %[[ALLOC_F8]]
+// CHECK: memref.copy %[[F8_PTR]], %[[ALLOC_F8]]
 // CHECK: %[[TENSOR_F8:.*]] = bufferization.to_tensor %[[ALLOC_F8]]
+// CHECK: %[[MIN_PTR:.*]] = memref.reinterpret_cast %arg4 {{.*}} sizes: [2, 29, 4], strides: [116, 4, 1]
 // CHECK: %[[ALLOC_MIN:.*]] = memref.alloc() : memref<2x29x4xf32>
-// CHECK: %[[MIN_PTR:.*]] = memref.reinterpret_cast %arg4
-// CHECK: %[[MIN:.*]] = memref.load %[[MIN_PTR]]
-// CHECK: memref.store %[[MIN]], %[[ALLOC_MIN]]
+// CHECK: memref.copy %[[MIN_PTR]], %[[ALLOC_MIN]]
 // CHECK: %[[TENSOR_MIN:.*]] = bufferization.to_tensor %[[ALLOC_MIN]]
+// CHECK: %[[MAX_PTR:.*]] = memref.reinterpret_cast %arg5 {{.*}} sizes: [2, 29, 4], strides: [116, 4, 1]
 // CHECK: %[[ALLOC_MAX:.*]] = memref.alloc() : memref<2x29x4xf32>
-// CHECK: %[[MAX_PTR:.*]] = memref.reinterpret_cast %arg5
-// CHECK: %[[MAX:.*]] = memref.load %[[MAX_PTR]]
-// CHECK: memref.store %[[MAX]], %[[ALLOC_MAX]]
+// CHECK: memref.copy %[[MAX_PTR]], %[[ALLOC_MAX]]
 // CHECK: %[[TENSOR_MAX:.*]] = bufferization.to_tensor %[[ALLOC_MAX]]
 // CHECK: %[[WIDE:.*]] = arith.extf %[[TENSOR_F8]] {round_mode = #hfusion.round_mode<rint>} : tensor<2x29x4xf8E4M3FN> to tensor<2x29x4xf32>
 // CHECK: %[[LOWER:.*]] = arith.maxnumf %[[WIDE]], %[[TENSOR_MIN]] : tensor<2x29x4xf32>
 // CHECK: %[[UPPER:.*]] = arith.minnumf %[[LOWER]], %[[TENSOR_MAX]] : tensor<2x29x4xf32>
+// CHECK: %[[DST:.*]] = memref.reinterpret_cast %arg3 {{.*}} sizes: [2, 29, 4], strides: [116, 4, 1]
 // CHECK: %[[NARROW:.*]] = arith.truncf %[[UPPER]] {enable_saturate = true, round_mode = #hfusion.round_mode<rint>} : tensor<2x29x4xf32> to tensor<2x29x4xf8E4M3FN>
-// CHECK: %[[OUT:.*]] = tensor.extract %[[NARROW]]
-// CHECK: %[[DST:.*]] = memref.reinterpret_cast %arg3
-// CHECK: memref.store %[[OUT]], %[[DST]]
+// CHECK: bufferization.materialize_in_destination %[[NARROW]] in writable %[[DST]]
 
 // -----

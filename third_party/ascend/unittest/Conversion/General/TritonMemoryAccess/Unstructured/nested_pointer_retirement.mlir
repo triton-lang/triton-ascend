@@ -7,20 +7,20 @@
 // CHECK-LABEL: tt.func public @nested_pointer_retirement(
 // CHECK: scf.for {{.*}} iter_args(%[[OUTER_CURSOR:[^ ]+]] = {{[^,]+}}, %[[OUTER_OFF:[^ ]+]] = {{[^)]+}}) -> (i64, i32)
 // CHECK: %[[INNER:.*]]:2 = scf.for {{.*}} iter_args(%[[CURSOR:[^ ]+]] = {{[^,]+}}, %[[OFF:[^ ]+]] = %[[OUTER_OFF]]) -> (i64, i32)
+// CHECK: %[[INDEX:.*]] = arith.index_cast %[[OFF]] : i32 to index
+// CHECK: %[[DST:.*]] = memref.reinterpret_cast %arg0 to offset: [%[[INDEX]]], sizes: [4], strides: [1]
 // CHECK: %[[L:.*]] = memref.load
 // CHECK: %[[V:.*]] = tt.splat %[[L]] : i32 -> tensor<4xi32>
-// CHECK: scf.for %[[LANE:[^ ]+]] =
-// CHECK: %[[VALUE:.*]] = tensor.extract %[[V]][%[[LANE]]]
-// CHECK: memref.store %[[VALUE]],
+// CHECK: bufferization.materialize_in_destination %[[V]] in writable %[[DST]]
 // CHECK-DAG: %[[NEXT_CURSOR:.*]] = arith.addi %[[CURSOR]], %{{[^ ]+}} : i64
 // CHECK-DAG: %[[NEXT_OFF:.*]] = arith.addi %[[OFF]], %{{[^ ]+}} : i32
 // CHECK: scf.yield %[[NEXT_CURSOR]], %[[NEXT_OFF]] : i64, i32
 // CHECK: scf.yield %{{[^,]+}}, %[[INNER]]#1 : i64, i32
 // CHECK: tt.return
 // COUNT-LABEL: tt.func public @nested_pointer_retirement(
-// COUNT-COUNT-3: scf.for
+// COUNT-COUNT-2: scf.for
 // COUNT-NOT: scf.for
-// COUNT: memref.store
+// COUNT: bufferization.materialize_in_destination
 // COUNT-NOT: bufferization.materialize_in_destination
 // COUNT-NOT: memref.store
 // COUNT-NOT: scf.for

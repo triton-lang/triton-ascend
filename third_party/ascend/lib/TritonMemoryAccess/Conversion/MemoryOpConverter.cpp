@@ -121,9 +121,10 @@ static LogicalResult getAccessRectangle(const MaskState *rectangle,
   return success();
 }
 
-LogicalResult
-LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
-                               ConversionPatternRewriter &rewriter) const {
+LogicalResult emitBlockLoad(triton::LoadOp op, triton::LoadOp::Adaptor adaptor,
+                            const MemoryPointerInfos &pointerInfos,
+                            const MaskState *rectangle, bool tryDeinterleave,
+                            ConversionPatternRewriter &rewriter) {
   auto ptr = adaptor.getPtr();
   insertDebugNopForMask(op.getMask(), rewriter);
 
@@ -159,43 +160,19 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
   const MaskState *mask = nullptr;
   if (op.getMask() && !isScalarLoad && op.getBoundaryCheck().empty()) {
     if (failed(getAccessRectangle(rectangle, rewriter, mappedMask)))
-      return rewriter.notifyMatchFailure(
-          op, "can not lower uncontinuout masked loads");
+      return rewriter.notifyMatchFailure(op,
+                                         "expected a rectangular load mask");
     mask = &mappedMask;
   }
-  bool tryDeinterleave = !isScalarLoad && !op.getMask() && pairedLoads &&
-                         pairedLoads->contains(op);
   return emitLoad(op, adaptor, ptr, mask, boundary ? &*boundary : nullptr,
                   tryDeinterleave, rewriter);
 }
 
-// lowering tt.atomicRMW to linalg.generic
-// If atomic op's return value is used by other op as it's the old value stored
-// at the ptrwe will use tt.load to get it
-//
-// example:
-// input:
-//  %return_value = tt.atomic_rmw fadd, acq_rel, gpu,
-//     %output_memref, %input_tensor, %mask :
-//             (tensor<256x!tt.ptr<f32>>, tensor<256xf32>, tensor<256xi1>)
-//                       -> tensor<256xf32>
-//
-// output:
-//  memref.copy %output_memref, %ub_buf : memref<?xf32> to memref<?xf32>
-//  %17 = bufferization.to_tensor %alloc_3 restrict writable : memref<256xf32>
-//  linalg.generic
-//    {indexing_maps = [#map, #map, #map], iterator_types = ["parallel"]}
-//    ins(%output_memref, %masked_input_memref : memref<?xf32>, memref<?xf32>)
-//    outs(%subview_2 : memref<?xf32>)
-//    attrs = {GenericAtomicRMW = "fadd", MemSemantic = "acq_rel",
-//                                        MemSyncScope = "gpu"} {
-//    ^bb0(%in: f32, %in_9: f32, %out: f32):
-//      %25 = arith.addf %in, %in_9 : f32
-//      linalg.yield %25 : f32
-//    }
-LogicalResult
-AtomicRMWConverter::matchAndRewrite(triton::AtomicRMWOp op, OpAdaptor adaptor,
-                                    ConversionPatternRewriter &rewriter) const {
+LogicalResult emitBlockAtomicRMW(triton::AtomicRMWOp op,
+                                 triton::AtomicRMWOp::Adaptor adaptor,
+                                 const MemoryPointerInfos &pointerInfos,
+                                 const MaskState *rectangle,
+                                 ConversionPatternRewriter &rewriter) {
   auto ptr = adaptor.getPtr();
   auto val = adaptor.getVal();
   auto loc = op.getLoc();
@@ -346,16 +323,17 @@ AtomicRMWConverter::matchAndRewrite(triton::AtomicRMWOp op, OpAdaptor adaptor,
   return success();
 }
 
-LogicalResult
-AtomicCASConverter::matchAndRewrite(triton::AtomicCASOp op, OpAdaptor adaptor,
-                                    ConversionPatternRewriter &rewriter) const {
+LogicalResult emitBlockAtomicCAS(triton::AtomicCASOp op,
+                                 triton::AtomicCASOp::Adaptor adaptor,
+                                 const MemoryPointerInfos &pointerInfos,
+                                 ConversionPatternRewriter &rewriter) {
   // Lower tt.atomic_cas to a single hfusion.atomic_cas.
   // When the result is used, keep it as the op result (old value) — do not
   // split into memref.copy + CAS. NPU-IR must lower that one op with sync
   // scoped to the CAS itself (e.g. inside each scf.while iteration).
   auto ptr = adaptor.getPtr();
-  auto cmp = op.getCmp();
-  auto val = op.getVal();
+  auto cmp = adaptor.getCmp();
+  auto val = adaptor.getVal();
   auto loc = op.getLoc();
 
   FailureOr<Value> resolvedPtr =
@@ -446,11 +424,12 @@ storeWithUnitBoundaryGuard(triton::StoreOp op, Value value, Value pointer,
   return success();
 }
 
-LogicalResult
-StoreConverter::matchAndRewrite(triton::StoreOp op, OpAdaptor adaptor,
-                                ConversionPatternRewriter &rewriter) const {
+LogicalResult emitBlockStore(triton::StoreOp op,
+                             triton::StoreOp::Adaptor adaptor,
+                             const MemoryPointerInfos &pointerInfos,
+                             const MaskState *rectangle,
+                             ConversionPatternRewriter &rewriter) {
 
-  // triton store op basic
   auto mask = op.getMask();
   auto loc = op.getLoc();
   insertDebugNopForMask(mask, rewriter);
@@ -485,7 +464,7 @@ StoreConverter::matchAndRewrite(triton::StoreOp op, OpAdaptor adaptor,
     return success();
   }
 
-  // 2. Simple load with no mask
+  // 2. Unmasked store
   if (!mask) {
     auto storeOp = rewriter.create<bufferization::MaterializeInDestinationOp>(
         loc, val, ptr);

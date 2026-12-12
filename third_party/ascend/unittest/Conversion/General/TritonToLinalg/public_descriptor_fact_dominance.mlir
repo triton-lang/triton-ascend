@@ -20,8 +20,9 @@
 // CHECK-DAG: %[[NEXT:.*]] = arith.index_cast %[[SECOND]] : i32 to index
 // CHECK: %[[STRIDE:.*]] = arith.subi %[[NEXT]], %[[START]] : index
 // CHECK: %[[POS:.*]] = arith.cmpi sgt, %[[STRIDE]], %[[ZERO]] : index
-// CHECK: %[[SAFE:.*]] = arith.andi %[[POS]], %{{.*}}
-// CHECK: %[[EARLY:.*]] = scf.if %[[SAFE]]
+// CHECK-NOT: arith.divui
+// CHECK-NOT: arith.andi
+// CHECK: %[[EARLY:.*]] = scf.if %[[POS]]
 // CHECK: %[[SRC:.*]] = memref.reinterpret_cast %[[BASE]] to offset: [%[[START]]], sizes: [4], strides: [%[[STRIDE]]]
 // CHECK: memref.copy %[[SRC]],
 // CHECK: } else {

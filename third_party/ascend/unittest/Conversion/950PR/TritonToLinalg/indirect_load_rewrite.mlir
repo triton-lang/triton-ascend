@@ -85,14 +85,16 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
 }
 
 // -----
-// ImplicitPermuteHandled prevents an indirect template from reclaiming this
-// access. The runtime i32 origin can wrap, so its exact lane arithmetic stays.
+// ImplicitPermuteHandled keeps the masked stride-four DMA view.
+// The same active extent limits the source and destination.
 // CHECK-LABEL: func.func @addptr_stride4_masked_implicit_permute_handled
 // CHECK-NOT: call @triton_indirect_load
-// CHECK: arith.muli {{.*}} : tensor<1024xi32>
-// CHECK: arith.extsi {{.*}} : tensor<1024xi32> to tensor<1024xi64>
-// CHECK: scf.for
-// CHECK: memref.load
+// CHECK: %[[OFF:.*]] = arith.muli {{.*}}, %c4 : index
+// CHECK: %[[SRC:.*]] = memref.reinterpret_cast %arg2 to offset: [%[[OFF]]], sizes: [1024], strides: [4]
+// CHECK: %[[PART:.*]] = memref.subview %[[SRC]][0] [%[[COUNT:[a-zA-Z0-9_]+]]] [1]
+// CHECK: memref.copy %[[PART]],
+// CHECK: %[[DST:.*]] = memref.reinterpret_cast %arg3 {{.*}} sizes: [1024], strides: [1]
+// CHECK: memref.subview %[[DST]][0] [%[[COUNT]]] [1]
 module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
   tt.func public @addptr_stride4_masked_implicit_permute_handled(%arg0: !tt.ptr<f16> {tt.divisibility = 16 : i32},
                                                                  %arg1: !tt.ptr<f16> {tt.divisibility = 16 : i32}) {

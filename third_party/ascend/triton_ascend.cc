@@ -248,13 +248,15 @@ void init_triton_ascend_passes_ttir(py::module &&m) {
           pm.addPass(mlir::triton::createTritonMemoryAccessPass(options));
         });
 
-  m.def("add_triton_to_linalg",
-        [](mlir::PassManager &pm, bool globalKernel, bool namedOps,
-           bool enableNd2nzOnVector, bool compileOn91095) {
-          pm.addPass(mlir::triton::createTritonToLinalgPass(
-              globalKernel, namedOps, enableNd2nzOnVector, compileOn91095));
-        }, py::arg("pm"), py::arg("globalKernel"), py::arg("namedOps"),
-        py::arg("enableNd2nzOnVector"), py::arg("compileOn91095"));
+  m.def(
+      "add_triton_to_linalg",
+      [](mlir::PassManager &pm, bool globalKernel, bool namedOps,
+         bool enableNd2nzOnVector, bool compileOn91095) {
+        pm.addPass(mlir::triton::createTritonToLinalgPass(
+            globalKernel, namedOps, enableNd2nzOnVector, compileOn91095));
+      },
+      py::arg("pm"), py::arg("globalKernel"), py::arg("namedOps"),
+      py::arg("enableNd2nzOnVector"), py::arg("compileOn91095"));
 
   m.def("add_tla_to_linalg", [](mlir::PassManager &pm) {
     pm.addPass(mlir::triton::createTLAToLinalgPass());

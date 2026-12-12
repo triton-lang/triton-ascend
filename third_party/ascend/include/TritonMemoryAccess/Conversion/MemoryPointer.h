@@ -68,9 +68,6 @@ private:
 using MemoryPointerInfos = llvm::DenseMap<Value, ptr::PtrInfo>;
 LogicalResult collectMemoryPointerInfos(ModuleOp module,
                                         MemoryPointerInfos &infos);
-/// A scalar base and a complete rectangular layout are prerequisites for
-/// constructing a single memref view. This query does not materialize IR.
-bool hasStructuredMemoryPointer(Value pointer, const MemoryPointerInfos &infos);
 FailureOr<Value> materializeMemoryPointer(Value pointer, Value converted,
                                           const MemoryPointerInfos &infos,
                                           ConversionPatternRewriter &rewriter);

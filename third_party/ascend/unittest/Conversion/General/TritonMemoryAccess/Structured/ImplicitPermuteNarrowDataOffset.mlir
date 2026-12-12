@@ -1,6 +1,6 @@
 // RUN: triton-opt '--triton-memory-access=compile-on-910-95=true' --verify-each --split-input-file %s | FileCheck %s
 
-// Keep the input multiplication width, including narrow integer wraparound.
+// The data-dependent origin keeps its original multiplication width.
 // CHECK-LABEL: tt.func public @i8_mul_before_extend(
 // CHECK: %[[SCALED:.*]] = arith.muli {{.*}} : tensor<1x16xi8>
 // CHECK: arith.extsi %[[SCALED]] : tensor<1x16xi8> to tensor<1x16xi64>
@@ -108,7 +108,7 @@ module {
 
 // -----
 
-// The i8 sum wraps before sign extension, e.g. 127 + 1 becomes -128.
+// Preserve the i8 sum before sign extension in the data-dependent origin.
 // CHECK-LABEL: tt.func public @i8_combined_offset_extend_before_mul(
 // CHECK: %[[SUM:.*]] = arith.addi {{.*}} : tensor<1x16xi8>
 // CHECK: %[[EXTENDED:.*]] = arith.extsi %[[SUM]] : tensor<1x16xi8> to tensor<1x16xi32>
@@ -149,14 +149,17 @@ module {
 
 // -----
 
-// A narrow add mixes a data index with the axis that would be reconstructed.
-// For index=127 and coordinate=1, the source i8 offset is -128, not 128.
-// Keep the full source-width expression instead of permuting this access.
-// CHECK-LABEL: tt.func public @i8_data_plus_coordinate_wraps(
-// CHECK-NOT: implicit_load_permute
-// CHECK: tt.return {{.*}} : tensor<32x16xf32>
+// The data-dependent origin keeps its i8 arithmetic. Under the address
+// contract the coordinate axis can be reconstructed after permutation.
+// CHECK-LABEL: tt.func public @i8_data_plus_coordinate(
+// CHECK: %[[SUM:.*]] = arith.addi {{.*}} : tensor<32x16xi8>
+// CHECK: %[[OFF:.*]] = arith.extsi %[[SUM]] : tensor<32x16xi8> to tensor<32x16xi64>
+// CHECK: tensor.extract_slice %[[OFF]][0, 0] [1, 16] [1, 1]
+// CHECK: memref.copy {{.*}} : memref<32xf32
+// CHECK: %[[TRANS:.*]] = tt.trans {{.*}}implicit_load_permute
+// CHECK: tt.return %[[TRANS]] : tensor<32x16xf32>
 module {
-  tt.func public @i8_data_plus_coordinate_wraps(%base: !tt.ptr<f32>, %idx: !tt.ptr<i8>) -> tensor<32x16xf32> {
+  tt.func public @i8_data_plus_coordinate(%base: !tt.ptr<f32>, %idx: !tt.ptr<i8>) -> tensor<32x16xf32> {
     %n = tt.make_range {start = 0 : i32, end = 16 : i32} : tensor<16xi32>
     %d = tt.make_range {start = 0 : i32, end = 32 : i32} : tensor<32xi32>
     %d8 = arith.trunci %d : tensor<32xi32> to tensor<32xi8>

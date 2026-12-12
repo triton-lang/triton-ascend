@@ -9,12 +9,9 @@
 // CHECK: %[[ADDR:.*]] = arith.addi %[[ROWS]], %[[COLS]] : tensor<8x32xi64>
 // CHECK: %[[VALUES:.*]] = func.call @triton_indirect_load(%arg2, %[[ADDR]])
 // CHECK: %[[EXP:.*]] = math.exp %[[VALUES]] : tensor<8x32xf32>
-// CHECK: %[[WIDE:.*]] = arith.extsi {{.*}} : tensor<8x32xi32> to tensor<8x32xi64>
-// CHECK: scf.for %[[I:[^ ]+]] =
-// CHECK: scf.for %[[J:[^ ]+]] =
-// CHECK: tensor.extract %[[WIDE]][%[[I]], %[[J]]]
-// CHECK: %[[V:.*]] = tensor.extract %[[EXP]][%[[I]], %[[J]]]
-// CHECK: memref.store %[[V]]
+// CHECK: %[[START:.*]] = arith.muli {{.*}}, %c32 : index
+// CHECK: %[[DST:.*]] = memref.reinterpret_cast %arg0 to offset: [%[[START]]], sizes: [8, 32], strides: [32, 1]
+// CHECK: bufferization.materialize_in_destination %[[EXP]] in writable %[[DST]]
 // CHECK: tt.return
 tt.func public @triton_indirect_load_kernel(%arg0: !tt.ptr<f32>, %arg1: !tt.ptr<i64>, %arg2: !tt.ptr<f32>, %arg3: i32) attributes {noinline = false} {
   %cst = arith.constant dense<32> : tensor<8x1xi32>

@@ -304,6 +304,10 @@ BubbleUpExtract<ExtractOpTy>::matchAndRewrite(ExtractOpTy op,
     bubbleUpOperation(op, ceilOp, loc, rewriter);
   } else if (auto extractSliceOp = dyn_cast<tensor::ExtractSliceOp>(parentOp)) {
     if constexpr (std::is_same_v<ExtractOpTy, tensor::ExtractOp>) {
+      // The composition below adds the slice origin to each lane index.
+      // A deinterleaved slice also needs its stride, so leave it intact.
+      if (!extractSliceOp.hasUnitStride())
+        return failure();
       bubbleUpOperation(op, extractSliceOp, loc, rewriter);
     } else {
       return failure();

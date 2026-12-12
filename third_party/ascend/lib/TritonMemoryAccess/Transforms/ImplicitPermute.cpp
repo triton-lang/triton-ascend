@@ -23,8 +23,8 @@
 #include "MemoryPreparation.h"
 #include "TritonMemoryAccess/Analysis/AccessLayout.h"
 #include "TritonMemoryAccess/Analysis/MaskAnalysis.h"
-#include "TritonMemoryAccess/Utils/MemoryAccessTags.h"
 #include "TritonMemoryAccess/Analysis/PtrAnalysis.h"
+#include "TritonMemoryAccess/Utils/MemoryAccessTags.h"
 #include "TritonMemoryAccess/Utils/PtrAnalysisUtils.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Arith/Utils/Utils.h"
@@ -150,7 +150,7 @@ static bool canPermuteOffset(Value offset) {
 
 // Guard each original addptr increment before replacing affine coordinates.
 // Data-only narrow arithmetic remains intact in the residual offset tensor.
-static bool canPermutePointer(Value pointer) {
+static bool canPermuteAtomicPointer(Value pointer) {
   while (Operation *producer = pointer.getDefiningOp()) {
     if (auto add = dyn_cast<AddPtrOp>(producer)) {
       if (!canPermuteOffset(add.getOffset()))
@@ -397,8 +397,12 @@ template <typename Op>
 LogicalResult permuteAccess(Op op, PatternRewriter &rw,
                             bool compileOn91095 = false, bool hasDot = false,
                             bool forceLoadTranspose = false) {
-  if (op->hasAttr(ImplicitPermuteHandledTAG) || !canPermutePointer(op.getPtr()))
+  if (op->hasAttr(ImplicitPermuteHandledTAG))
     return failure();
+  if constexpr (std::is_same_v<Op, AtomicRMWOp> ||
+                std::is_same_v<Op, AtomicCASOp>)
+    if (!canPermuteAtomicPointer(op.getPtr()))
+      return failure();
   Value source = op.getPtr();
   auto advance = source.template getDefiningOp<AdvanceOp>();
   if (advance) {

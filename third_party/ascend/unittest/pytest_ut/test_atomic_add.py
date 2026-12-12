@@ -63,8 +63,8 @@ def cta_repeated_add(counter, old, GROUPS: tl.constexpr, ACTIVE: tl.constexpr):
 @pytest.mark.parametrize("groups,active", [(1, 8), (2, 7)])
 def test_cta_repeated_add_returns_each_old_value(groups, active):
     counter = torch.zeros(groups, dtype=torch.int32, device="npu")
-    old = torch.full((8,), -1, dtype=torch.int32, device="npu")
-    cta_repeated_add[(1,)](counter, old, groups, active)
+    old = torch.full((8, ), -1, dtype=torch.int32, device="npu")
+    cta_repeated_add[(1, )](counter, old, groups, active)
     observed = old.cpu().tolist()
     final = counter.cpu().tolist()
     for group in range(groups):
@@ -77,7 +77,7 @@ def test_cta_repeated_add_returns_each_old_value(groups, active):
 @triton.jit
 def gpu_repeated_add(counter, old, ACTIVE: tl.constexpr):
     lane = tl.arange(0, 32)
-    pointers = counter + tl.full((32,), 0, tl.int32)
+    pointers = counter + tl.full((32, ), 0, tl.int32)
     value = tl.atomic_add(pointers, 1, mask=lane < ACTIVE, sem="acq_rel", scope="gpu")
     tl.store(old + tl.program_id(0) * 32 + lane, value, mask=lane < ACTIVE)
 
@@ -86,7 +86,7 @@ def gpu_repeated_add(counter, old, ACTIVE: tl.constexpr):
 def test_gpu_repeated_add_returns_each_old_value(dtype):
     counter = torch.zeros(1, dtype=dtype, device="npu")
     old = torch.full((2, 32), -1, dtype=dtype, device="npu")
-    gpu_repeated_add[(2,)](counter, old, 31)
+    gpu_repeated_add[(2, )](counter, old, 31)
     observed = old.cpu()
     assert counter.item() == 62
     assert sorted(observed[:, :31].flatten().tolist()) == list(range(62))

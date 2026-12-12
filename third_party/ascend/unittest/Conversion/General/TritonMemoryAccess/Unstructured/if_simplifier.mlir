@@ -8,8 +8,8 @@ module {
   // CHECK: %[[OFF:.*]] = arith.addi {{.*}}, %[[DELTA]] : tensor<16xi32>
   // CHECK: %[[VALID:.*]] = arith.cmpi slt, %[[OFF]]
   // CHECK: %[[DATA:.*]] = arith.select %[[VALID]], {{.*}} : tensor<16xi1>, tensor<16xf32>
-  // CHECK: %[[LANE:.*]] = tensor.extract %[[DATA]]
-  // CHECK: memref.store %[[LANE]]
+  // CHECK: %[[DST:.*]] = memref.reinterpret_cast %arg1 {{.*}} sizes: [16], strides: [1]
+  // CHECK: bufferization.materialize_in_destination %[[DATA]] in writable %[[DST]]
   tt.func public @triton_for_if_load(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32}) attributes {noinline = false} {
     %c1_i32 = arith.constant 1 : i32
     %c2_i32 = arith.constant 2 : i32

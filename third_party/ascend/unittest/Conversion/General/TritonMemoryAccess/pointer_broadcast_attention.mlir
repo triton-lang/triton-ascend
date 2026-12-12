@@ -145,15 +145,9 @@ module {
 // CHECK: linalg.broadcast ins(%[[B]] : tensor<128xf32>) outs({{.*}} : tensor<128x128xf32>) dimensions = [1]
 // CHECK: hivm.hir.store {{.*}} atomic = <add>
 // CHECK: scf.yield {{.*}} : tensor<128x64xf32>, tensor<128x64xf32>
+// CHECK: %[[DST0:.*]] = memref.reinterpret_cast %arg7 to offset: [%[[START:.*]]], sizes: [128, 64], strides: [64, 1]
 // CHECK: %[[H0:.*]] = arith.truncf %[[ACC]]#0 : tensor<128x64xf32> to tensor<128x64xf16>
-// CHECK: %[[BUF0:.*]] = bufferization.to_memref %[[H0]]
-// CHECK: scf.for %[[ROW0:[^ ]+]] =
-// CHECK: %[[DST0:.*]] = memref.reinterpret_cast %arg7 {{.*}} sizes: [64], strides: [1]
-// CHECK: %[[SLICE0:.*]] = memref.subview %[[BUF0]][%[[ROW0]], 0] [1, 64] [1, 1]
-// CHECK: memref.copy %[[SLICE0]], %[[DST0]]
+// CHECK: bufferization.materialize_in_destination %[[H0]] in writable %[[DST0]]
+// CHECK: %[[DST1:.*]] = memref.reinterpret_cast %arg8 to offset: [%[[START]]], sizes: [128, 64], strides: [64, 1]
 // CHECK: %[[H1:.*]] = arith.truncf %[[ACC]]#1 : tensor<128x64xf32> to tensor<128x64xf16>
-// CHECK: %[[BUF1:.*]] = bufferization.to_memref %[[H1]]
-// CHECK: scf.for %[[ROW1:[^ ]+]] =
-// CHECK: %[[DST1:.*]] = memref.reinterpret_cast %arg8 {{.*}} sizes: [64], strides: [1]
-// CHECK: %[[SLICE1:.*]] = memref.subview %[[BUF1]][%[[ROW1]], 0] [1, 64] [1, 1]
-// CHECK: memref.copy %[[SLICE1]], %[[DST1]]
+// CHECK: bufferization.materialize_in_destination %[[H1]] in writable %[[DST1]]

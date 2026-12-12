@@ -21,8 +21,8 @@
  * THE SOFTWARE.
  */
 
-#include "TritonMemoryAccess/Transforms/MemoryPostprocess.h"
 #include "TritonMemoryAccess/Conversion/MemoryPointer.h"
+#include "TritonMemoryAccess/Transforms/MemoryPostprocess.h"
 #include "TritonMemoryAccess/Utils/OpFoldResultUtils.h"
 #include "Utils/InterleaveOptimization.h"
 #include "Utils/Utils.h"

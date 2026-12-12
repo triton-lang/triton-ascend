@@ -9,16 +9,12 @@
 // CHECK: %[[OLD:.*]] = bufferization.to_tensor %[[OLD_BUFFER]]
 // CHECK: hivm.hir.store ins(%[[FILL]] : tensor<1xi32>) outs(%[[COUNTER]] : memref<1xi32, strided<[1]>>) {already_sync} atomic = <add>
 // CHECK: hivm.hir.sync_block_unlock {{.*}}lock_var(%[[LOCK]]
-// CHECK: %[[SCALAR:.*]] = tensor.collapse_shape %[[OLD]]
-// CHECK: %[[BROADCAST:.*]] = linalg.broadcast ins(%[[SCALAR]]
-// CHECK: %[[OFFSETS:.*]] = arith.addi %[[BROADCAST]], {{.*}} : tensor<8xi32>
-// CHECK: %[[WIDE:.*]] = arith.extsi %[[OFFSETS]] : tensor<8xi32> to tensor<8xi64>
-// CHECK: scf.for %[[LANE:[^ ]+]] =
-// CHECK: %[[OFFSET:.*]] = tensor.extract %[[WIDE]][%[[LANE]]]
-// CHECK: %[[INDEX:.*]] = arith.index_cast %[[OFFSET]] : i64 to index
-// CHECK: %[[DEST:.*]] = memref.reinterpret_cast {{.*}} to offset: [%[[INDEX]]], sizes: [1], strides: [1]
-// CHECK: memref.store {{.*}}, %[[STAGING:[a-zA-Z0-9_]+]][
-// CHECK-NEXT: memref.copy %[[STAGING]], %[[DEST]]
+// CHECK: %[[OFFSET:.*]] = tensor.extract %[[OLD]][%c0] : tensor<1xi32>
+// CHECK: %[[INDEX:.*]] = arith.index_cast %[[OFFSET]] : i32 to index
+// CHECK: %[[DEST:.*]] = memref.reinterpret_cast %arg4 to offset: [%[[INDEX]]], sizes: [8], strides: [1]
+// CHECK: %[[VALUE:.*]] = tensor.extract_slice {{.*}}[0] [%[[EXTENT:.*]]] [1]
+// CHECK: %[[DST:.*]] = memref.subview %[[DEST]][0] [%[[EXTENT]]] [1]
+// CHECK: bufferization.materialize_in_destination %[[VALUE]] in writable %[[DST]]
 
 
 module attributes {hacc.target = #hacc.target<"Ascend910B2">} {

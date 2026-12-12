@@ -21,9 +21,9 @@
  */
 
 #include "TritonMemoryAccess/Analysis/MaskAnalysis.h"
+#include "TritonMemoryAccess/Analysis/PtrAnalysis.h"
 #include "TritonMemoryAccess/Utils/MemoryAccessTags.h"
 #include "TritonMemoryAccess/Utils/OpFoldResultUtils.h"
-#include "TritonMemoryAccess/Analysis/PtrAnalysis.h"
 #include "TritonMemoryAccess/Utils/PtrAnalysisUtils.h"
 #include "mlir/IR/IRMapping.h"
 
@@ -1007,6 +1007,11 @@ LogicalResult MaskState::parseCmp(arith::CmpIOp cmpOp, const Location &loc,
   };
   if (predicate == arith::CmpIPredicate::sle ||
       predicate == arith::CmpIPredicate::sgt) {
+    // The exclusive end of the lane range fits in index. Saturate the
+    // inclusive i64 limit before adding one, including for INT64_MAX.
+    if (getElementTypeOrSelf(rhs.getType()).isInteger(64))
+      rhsState.scalar = minOpFoldResult(
+          rhsState.scalar, builder.getIndexAttr(INT64_MAX - 1), loc, builder);
     auto rhsPlusOne = addOpFoldResult(rhsState.scalar, builder.getIndexAttr(1),
                                       loc, builder, builder.getIndexType());
     if (!rhsPlusOne)

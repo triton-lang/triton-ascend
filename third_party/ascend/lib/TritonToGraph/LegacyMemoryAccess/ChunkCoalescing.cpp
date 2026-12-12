@@ -422,8 +422,8 @@ static void rewriteModule(ModuleOp moduleOp, IRRewriter &rw) {
       // bound and the wrapped group base are group-aligned, all lanes in a
       // group have exactly the same signed comparison.
       Value bound = rw.create<arith::ConstantIntOp>(ploc, seed->bound, 32);
-      Value active = rw.create<arith::CmpIOp>(
-          ploc, arith::CmpIPredicate::slt, groupBase, bound);
+      Value active = rw.create<arith::CmpIOp>(ploc, arith::CmpIPredicate::slt,
+                                              groupBase, bound);
       vmap[seedMask] =
           rw.create<triton::SplatOp>(ploc, liftTy(seedMask.getType()), active);
     }

@@ -112,45 +112,45 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
   // ACCESS: %[[END:.*]] = arith.minsi {{.*}} : index
   // ACCESS: bufferization.materialize_in_destination %arg2 in writable %[[BUF:[^ ]+]]
   // ACCESS: scf.for %[[I:[^ ]+]] = {{.*}} to %[[END]] step
-  // ACCESS: scf.for %[[J:[^ ]+]] =
+  // ACCESS-NOT: scf.for
   // ACCESS-NOT: scf.if
-  // ACCESS: %[[L:.*]] = memref.load
-  // ACCESS: memref.store %[[L]], %[[BUF]][%[[I]], %[[J]]]
+  // ACCESS: tensor.extract {{.*}}[%[[I]], %c0]
+  // ACCESS: %[[SRC:.*]] = memref.reinterpret_cast %arg0 {{.*}} sizes: [32], strides: [1]
+  // ACCESS: %[[ROW:.*]] = memref.subview %[[BUF]][%[[I]], 0] [1, 32]
+  // ACCESS: memref.copy %[[SRC]], %[[ROW]]
   // ACCESS: tt.return
   // EQ-LABEL: tt.func public @bounded_row_load_mask(
   // EQ: %[[MASK:.*]] = tt.broadcast {{.*}} : tensor<3x1xi1> -> tensor<3x32xi1>
+  // EQ: bufferization.materialize_in_destination %arg2 in writable %[[BUF:[^ ]+]]
   // EQ: scf.for %[[I:[^ ]+]] =
-  // EQ: scf.for %[[J:[^ ]+]] =
-  // EQ: %[[P:.*]] = tensor.extract %[[MASK]][%[[I]], %[[J]]]
-  // EQ: scf.if %[[P]] -> (f32)
-  // EQ: %[[L:.*]] = memref.load
-  // EQ: scf.yield %[[L]] : f32
-  // EQ: } else {
-  // EQ: %[[PAD:.*]] = tensor.extract %arg2[%[[I]], %[[J]]]
-  // EQ: scf.yield %[[PAD]] : f32
+  // EQ: %[[P:.*]] = tensor.extract %[[MASK]][%[[I]], %c0]
+  // EQ: scf.if %[[P]] {
+  // EQ: %[[SRC:.*]] = memref.reinterpret_cast %arg0 {{.*}} sizes: [32], strides: [1]
+  // EQ: %[[ROW:.*]] = memref.subview %[[BUF]][%[[I]], 0] [1, 32]
+  // EQ: memref.copy %[[SRC]], %[[ROW]]
   // EQ: tt.return
   // SGE-LABEL: tt.func public @bounded_row_load_mask(
   // SGE: %[[ROWSTART:.*]] = arith.minsi {{.*}} : index
   // SGE: scf.for {{.*}} = %[[ROWSTART]] to {{.*}} step
-  // SGE: scf.for
   // SGE-NOT: scf.if
-  // SGE: memref.load
+  // SGE: memref.copy {{.*}} : memref<32xf32
   // SGE: tt.return
   // NOOTHER-LABEL: tt.func public @bounded_row_load_mask(
   // NOOTHER: %[[END:.*]] = arith.minsi {{.*}} : index
   // NOOTHER-NOT: bufferization.materialize_in_destination %arg2
   // NOOTHER: scf.for {{.*}} to %[[END]] step
-  // NOOTHER: scf.for
   // NOOTHER-NOT: scf.if
-  // NOOTHER: memref.load
+  // NOOTHER: memref.copy {{.*}} : memref<32xf32
   // NOOTHER-NOT: tensor.extract %arg2
   // NOOTHER: tt.return
   // EMPTY-LABEL: tt.func public @bounded_row_load_mask(
   // EMPTY-SAME: %[[OTHER:[^ :]+]]: tensor<3x32xf32>
   // EMPTY-NOT: memref.load
+  // EMPTY-NOT: memref.copy
   // EMPTY-NOT: call @triton_indirect_load
   // EMPTY: {{(tt.return|bufferization.materialize_in_destination)}} %[[OTHER]]
   // EMPTY-NOT: memref.load
+  // EMPTY-NOT: memref.copy
   // EMPTY-NOT: call @triton_indirect_load
   // LOWER-LABEL: func.func @bounded_row_load_mask(
   // LOWER: scf.for
@@ -188,11 +188,13 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
   // ACCESS: %[[GATED_COLS:.*]] = arith.muli %[[ON]], {{.*}} : index
   // ACCESS: arith.minsi {{.*}}%[[GATED_ROWS]]{{.*}} : index
   // ACCESS: arith.minsi {{.*}}%[[GATED_COLS]]{{.*}} : index
-  // ACCESS: bufferization.materialize_in_destination %arg3 in writable
-  // ACCESS: scf.for
-  // ACCESS: scf.for
-  // ACCESS-NOT: scf.if
-  // ACCESS: memref.load
+  // ACCESS: bufferization.materialize_in_destination %arg3 in writable %[[BUF:[^ ]+]]
+  // ACCESS: scf.for %[[I:[^ ]+]] =
+  // ACCESS: %[[ACTIVE:.*]] = arith.cmpi sgt, %[[SIZE:.*]], %c0 : index
+  // ACCESS: scf.if %[[ACTIVE]]
+  // ACCESS: %[[SRC:.*]] = memref.reinterpret_cast %arg0 {{.*}} sizes: [%[[SIZE]]], strides: [1]
+  // ACCESS: %[[ROW:.*]] = memref.subview %[[BUF]][%[[I]], 0] [1, %[[SIZE]]]
+  // ACCESS: memref.copy %[[SRC]], %[[ROW]]
   // ACCESS: tt.return
   // EMPTY-LABEL: tt.func public @bounded_row_load_with_gate(
   tt.func public @bounded_row_load_with_gate(%input: !tt.ptr<f32>, %rows: i32, %enabled: i1, %other: tensor<3x32xf32>) -> tensor<3x32xf32> {
@@ -224,10 +226,12 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
   // ACCESS: bufferization.materialize_in_destination %arg3 in writable %[[BUF:[^ ]+]]
   // ACCESS: %[[END:.*]] = arith.addi %[[START:[^, ]+]], %[[COUNT:[^ ]+]] : index
   // ACCESS: scf.for %[[I:[^ ]+]] = %[[START]] to %[[END]] step
-  // ACCESS: scf.for %[[J:[^ ]+]] =
+  // ACCESS-NOT: scf.for
   // ACCESS-NOT: scf.if
-  // ACCESS: %[[L:.*]] = memref.load
-  // ACCESS: memref.store %[[L]], %[[BUF]][%[[I]], %[[J]]]
+  // ACCESS: tensor.extract {{.*}}[%[[I]], %c0]
+  // ACCESS: %[[SRC:.*]] = memref.reinterpret_cast %arg0 {{.*}} sizes: [32], strides: [1]
+  // ACCESS: %[[ROW:.*]] = memref.subview %[[BUF]][%[[I]], 0] [1, 32]
+  // ACCESS: memref.copy %[[SRC]], %[[ROW]]
   // ACCESS: tt.return
   tt.func public @row_interval_load_mask(%input: !tt.ptr<f32>, %rows: i32, %lower: i32, %other: tensor<3x32xf32>) -> tensor<3x32xf32> {
     %x = tt.make_range {start = 0 : i32, end = 3 : i32} : tensor<3xi32>

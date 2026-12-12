@@ -7,14 +7,13 @@
 // CHECK-DAG: %[[FALSE:.*]] = linalg.fill ins(%[[C32_I32]] : i32)
 // CHECK: %[[CMP:.*]] = arith.cmpi sgt, %{{.*}}, %[[C0_I32]] : i32
 // CHECK: %[[SELECT:.*]] = arith.select %[[CMP]], %[[TRUE]], %[[FALSE]] : tensor<8xi32>
-// CHECK: %[[SUM:.*]] = arith.addi %[[SELECT]], %{{.*}} : tensor<8xi32>
-// CHECK: %[[WIDE:.*]] = arith.extsi %[[SUM]] : tensor<8xi32> to tensor<8xi64>
-// CHECK: scf.for %[[LANE:[^ ]+]] =
-// CHECK: %[[OFFSET:.*]] = tensor.extract %[[WIDE]][%[[LANE]]]
-// CHECK: %[[INDEX:.*]] = arith.index_cast %[[OFFSET]] : i64 to index
-// CHECK: %[[VIEW:.*]] = memref.reinterpret_cast %arg3 to offset: [%[[INDEX]]]
-// CHECK: memref.store {{.*}}, %[[STAGING:[a-zA-Z0-9_]+]][
-// CHECK-NEXT: memref.copy %[[STAGING]], %[[VIEW]]
+// CHECK: %[[ORIGIN:.*]] = tensor.extract %[[SELECT]][%c0] : tensor<8xi32>
+// CHECK: %[[BIAS:.*]] = arith.index_cast %[[ORIGIN]] : i32 to index
+// CHECK: %[[INDEX:.*]] = arith.addi %[[BIAS]], %{{.*}} : index
+// CHECK: %[[VIEW:.*]] = memref.reinterpret_cast %arg3 to offset: [%[[INDEX]]], sizes: [8], strides: [1]
+// CHECK: %[[VALUE:.*]] = tensor.extract_slice {{.*}}[0] [%[[EXTENT:.*]]] [1]
+// CHECK: %[[DST:.*]] = memref.subview %[[VIEW]][0] [%[[EXTENT]]] [1]
+// CHECK: bufferization.materialize_in_destination %[[VALUE]] in writable %[[DST]]
 
 module attributes {hacc.target = #hacc.target<"Ascend910B2">} {
   tt.func public @test_parse_select_dense_const(%src_ptr: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %dst_ptr: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %numel: i32, %flag: i32) attributes {noinline = false} {

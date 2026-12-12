@@ -561,13 +561,6 @@ materializeMemoryPointer(const ptr::PtrInfo &info, Value base,
       .getResult();
 }
 
-bool hasStructuredMemoryPointer(Value pointer,
-                                const MemoryPointerInfos &infos) {
-  auto found = infos.find(pointer);
-  return found != infos.end() && found->second.hasScalarBase() &&
-         found->second.offsets.hasStructuredForm();
-}
-
 FailureOr<Value> materializeMemoryPointer(Value pointer, Value converted,
                                           const MemoryPointerInfos &infos,
                                           ConversionPatternRewriter &rewriter) {

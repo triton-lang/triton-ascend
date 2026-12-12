@@ -21,15 +21,15 @@
  * THE SOFTWARE.
  */
 
+#include "../Transforms/MemoryPreparation.h"
 #include "AccessLowering.h"
 #include "MemoryOpConverter.h"
-#include "../Transforms/MemoryPreparation.h"
 #include "PointerConverter.h"
 #include "TritonControlFlowOpt/BlockPtrDecompose.h"
 #include "TritonControlFlowOpt/ControlFlowRewrite.h"
 #include "TritonMemoryAccess/Conversion/MemoryPointer.h"
-#include "TritonMemoryAccess/Utils/OpFoldResultUtils.h"
 #include "TritonMemoryAccess/Passes.h"
+#include "TritonMemoryAccess/Utils/OpFoldResultUtils.h"
 #include "TritonMemoryAccess/Utils/PtrAnalysisUtils.h"
 #include "TritonToGraph/LayoutMemoryOptimization.h"
 #include "ascend/include/Dialect/TritonAscend/IR/TritonAscendDialect.h"

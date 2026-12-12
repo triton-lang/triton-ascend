@@ -1041,8 +1041,10 @@ def test_ttir_to_linalg_merge_concat_load_buffer_is_a5_only(
     pipeline = []
 
     def record(name):
+
         def add(_pm, *args):
             pipeline.append((name, args))
+
         return add
 
     ttir_passes = SimpleNamespace(
@@ -1090,7 +1092,15 @@ def test_ttir_to_linalg_merge_concat_load_buffer_is_a5_only(
 
     assert compiler_module.ttir_to_linalg(_FakeModule(events), metadata, options) == "module {}"
     assert [name for name, _ in pipeline] == [
-        "control_flow", "annotation", "memory", "hivm", "hfusion", "llvm", "bubble_up", "reduce_index", "linalg",
+        "control_flow",
+        "annotation",
+        "memory",
+        "hivm",
+        "hfusion",
+        "llvm",
+        "bubble_up",
+        "reduce_index",
+        "linalg",
     ]
     assert pipeline[2][1] == (compile_on_910_95, "simd", True)
     assert pipeline[-1][1] == (False, True, False, compile_on_910_95)

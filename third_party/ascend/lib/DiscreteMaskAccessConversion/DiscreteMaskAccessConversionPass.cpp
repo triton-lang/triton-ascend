@@ -42,6 +42,8 @@
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/LogicalResult.h"
 
+#include <limits>
+
 namespace mlir {
 namespace triton {
 #define GEN_PASS_DEF_DISCRETEMASKACCESSCONVERSION
@@ -374,6 +376,91 @@ static bool checkAllProgramIdNonOverlap(ModuleOp module) {
   return allNonOverlap;
 }
 
+// Conservative [lower, upper] range of the integer values an SSA value can
+// take. Only pointer-offset arithmetic is modeled; unknown producers return
+// nullopt and block the SIMD widening.
+using IntRange = std::pair<int64_t, int64_t>;
+
+static std::optional<IntRange> getIntRange(Value value) {
+  if (auto constant = value.getDefiningOp<arith::ConstantOp>()) {
+    if (auto attr = dyn_cast<IntegerAttr>(constant.getValue()))
+      return IntRange{attr.getInt(), attr.getInt()};
+    auto dense = dyn_cast<DenseIntElementsAttr>(constant.getValue());
+    if (!dense || !dense.isSplat())
+      return std::nullopt;
+    int64_t v = dense.getSplatValue<APInt>().getSExtValue();
+    return IntRange{v, v};
+  }
+  if (auto splat = value.getDefiningOp<triton::SplatOp>())
+    return getIntRange(splat.getSrc());
+  if (auto broadcast = value.getDefiningOp<triton::BroadcastOp>())
+    return getIntRange(broadcast.getSrc());
+  if (auto expand = value.getDefiningOp<triton::ExpandDimsOp>())
+    return getIntRange(expand.getSrc());
+  if (auto range = value.getDefiningOp<triton::MakeRangeOp>())
+    return IntRange{range.getStartAttr().getInt(),
+                    range.getEndAttr().getInt() - 1};
+  // Program ids are non-negative by definition of the launch grid.
+  if (value.getDefiningOp<triton::GetProgramIdOp>())
+    return IntRange{0, std::numeric_limits<int32_t>::max()};
+  if (auto ext = value.getDefiningOp<arith::ExtSIOp>())
+    return getIntRange(ext.getIn());
+
+  auto binary = [&](Value lhsValue, Value rhsValue,
+                    auto combine) -> std::optional<IntRange> {
+    auto lhs = getIntRange(lhsValue);
+    auto rhs = getIntRange(rhsValue);
+    return lhs && rhs ? combine(*lhs, *rhs) : std::nullopt;
+  };
+  // A range that leaves the signed range of the result type wraps around and
+  // cannot supply a bound.
+  auto fit = [&](__int128 lower, __int128 upper) -> std::optional<IntRange> {
+    int64_t min = std::numeric_limits<int64_t>::min();
+    int64_t max = std::numeric_limits<int64_t>::max();
+    auto intType = dyn_cast<IntegerType>(value.getType());
+    if (intType && intType.getWidth() < 64) {
+      min = APInt::getSignedMinValue(intType.getWidth()).getSExtValue();
+      max = APInt::getSignedMaxValue(intType.getWidth()).getSExtValue();
+    }
+    if (lower < min || upper > max)
+      return std::nullopt;
+    return IntRange{static_cast<int64_t>(lower), static_cast<int64_t>(upper)};
+  };
+
+  if (auto add = value.getDefiningOp<arith::AddIOp>())
+    return binary(add.getLhs(), add.getRhs(), [&](IntRange l, IntRange r) {
+      return fit((__int128)l.first + r.first, (__int128)l.second + r.second);
+    });
+  if (auto sub = value.getDefiningOp<arith::SubIOp>())
+    return binary(sub.getLhs(), sub.getRhs(), [&](IntRange l, IntRange r) {
+      return fit((__int128)l.first - r.second, (__int128)l.second - r.first);
+    });
+  if (auto mul = value.getDefiningOp<arith::MulIOp>())
+    return binary(mul.getLhs(), mul.getRhs(), [&](IntRange l, IntRange r) {
+      __int128 p0 = (__int128)l.first * r.first;
+      __int128 p1 = (__int128)l.first * r.second;
+      __int128 p2 = (__int128)l.second * r.first;
+      __int128 p3 = (__int128)l.second * r.second;
+      return fit(std::min({p0, p1, p2, p3}), std::max({p0, p1, p2, p3}));
+    });
+  return std::nullopt;
+}
+
+// The axis-discrete rewrite is only address-safe for the structured form
+// addptr(scalar_base, offset) when the offset lower bound is non-negative.
+static bool hasProvablyNonNegativePointerOffset(Value ptr) {
+  auto addPtr = ptr.getDefiningOp<triton::AddPtrOp>();
+  if (!addPtr)
+    return false;
+  Value base = addPtr.getPtr();
+  if (auto splat = base.getDefiningOp<triton::SplatOp>())
+    base = splat.getSrc();
+  if (!isa<BlockArgument>(base) || !isa<triton::PointerType>(base.getType()))
+    return false;
+  auto offset = getIntRange(addPtr.getOffset());
+  return offset && offset->first >= 0;
+}
+
 LogicalResult isDiscreteMask(Operation *op, Value mask,
                              PatternRewriter &rewriter) {
   if (!mask || op->hasAttr(ConverterUtils::mixCompileDiscreteMaskAttrName)) {
@@ -505,6 +592,12 @@ struct DiscreteMaskLoadConversion : OpRewritePattern<triton::LoadOp> {
 
     // Defer SIMD mask rewriting until pointer-based routing in unstructure.
     if (canUseSimtTemplate) {
+      // The axis-discrete SIMD rewrite drops the discrete predicate from the
+      // load mask, so it must not widen accesses that the predicate kept from
+      // moving below the base pointer. Fall back to the full-mask SIMT path
+      // unless the offset lower bound is provably non-negative.
+      if (isAxisDiscreteMask && !hasProvablyNonNegativePointerOffset(ptr))
+        isAxisDiscreteMask = false;
       if (isAxisDiscreteMask) {
         rewriter.modifyOpInPlace(op, [&] {
           op->setAttr(ConverterUtils::axisDiscreteMaskAttrName,

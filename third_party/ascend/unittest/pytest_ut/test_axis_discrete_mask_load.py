@@ -230,6 +230,62 @@ def test_axis_discrete_mask_load_rank3(BLOCK_R, BLOCK_K, G, topk):
 
 
 @triton.jit
+def _axis_discrete_negative_offset_kernel(
+    src_ptr,
+    out_ptr,
+    limit,  # runtime scalar column bound
+    BLOCK_R: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    G: tl.constexpr,
+):
+    r = tl.arange(0, BLOCK_R)
+    k_offs = tl.arange(0, BLOCK_K)
+    g = tl.arange(0, G)
+
+    # The discrete predicate also keeps `row - 8` non-negative, so the SIMD
+    # rewrite must not drop it from the load mask.
+    row = k_offs[None, :, None] + BLOCK_K * r[:, None, None]
+    disc = row >= 8
+    cont = g[None, None, :] < limit
+    offs = g[None, None, :] + 8 * (row - 8)
+
+    v = tl.load(src_ptr + offs, mask=disc & cont, other=0.0)
+    out_offs = (r[:, None, None] * BLOCK_K + k_offs[None, :, None]) * G + g[None, None, :]
+    tl.store(out_ptr + out_offs, v)
+
+
+@pytest.mark.parametrize("BLOCK_R,BLOCK_K,G,limit", [
+    (2, 8, 8, 8),
+])
+def test_axis_discrete_negative_offset_falls_back_to_simt(BLOCK_R, BLOCK_K, G, limit):
+    """The discrete predicate guards lanes with an address below the base."""
+    _skip_unless_register_based()
+    torch.manual_seed(0)
+    src = torch.randn(64, dtype=torch.float16, device="npu")
+    out = torch.zeros((BLOCK_R, BLOCK_K, G), dtype=torch.float16, device="npu")
+
+    compiled = _axis_discrete_negative_offset_kernel[(1, )](
+        src,
+        out,
+        limit,
+        BLOCK_R=BLOCK_R,
+        BLOCK_K=BLOCK_K,
+        G=G,
+    )
+    torch.npu.synchronize()
+
+    r = torch.arange(BLOCK_R, device="npu")[:, None, None]
+    k = torch.arange(BLOCK_K, device="npu")[None, :, None]
+    g = torch.arange(G, device="npu")[None, None, :]
+    row = k + BLOCK_K * r
+    disc = (row >= 8).expand(-1, -1, G)
+    offs = (g + 8 * (row - 8)).expand(BLOCK_R, BLOCK_K, G)
+    expected = torch.where(disc & (g < limit), src[offs.clamp(min=0)], torch.zeros_like(out))
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+    _assert_simt(compiled, "axis_discrete_negative_offset")
+
+
+@triton.jit
 def _axis_continuous_mask_load_kernel(
     kv_ptr,
     idx_ptr,

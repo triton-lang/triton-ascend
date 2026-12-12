@@ -42,8 +42,9 @@ module {
 // CHECK-LABEL: func.func @kernel_load_diff_axis_broadcast(
 // CHECK: %[[PADDING:.*]] = arith.constant 7.000000e+00 : f32
 // CHECK: %[[OTHER:.*]] = linalg.fill ins(%[[PADDING]] : f32) outs({{.*}} : tensor<256x64xf32>)
-// CHECK: arith.ori
-// CHECK: %[[GUARDED:.*]] = scf.if {{.*}} -> (tensor<1x64xf32>) {
+// CHECK-NOT: linalg.reduce
+// CHECK: %[[ANY:.*]] = arith.cmpi sgt, {{.*}}, %c0 : index
+// CHECK: %[[GUARDED:.*]] = scf.if %[[ANY]] -> (tensor<1x64xf32>) {
 // CHECK: %[[VIEW:.*]] = memref.reinterpret_cast {{.*}} sizes: [1, 64], strides: [64, 1]
 // CHECK: memref.copy %[[VIEW]], %[[TMP:[^ ]+]]
 // CHECK: %[[SMALL:.*]] = bufferization.to_tensor %[[TMP]] restrict writable : memref<1x64xf32>
@@ -97,8 +98,9 @@ module {
 // CHECK-LABEL: func.func @kernel_load_diff_axis_broadcast_no_other(
 // CHECK: %[[PADDING:.*]] = arith.constant 0.000000e+00 : f32
 // CHECK: %[[OTHER:.*]] = linalg.fill ins(%[[PADDING]] : f32) outs({{.*}} : tensor<256x64xf32>)
-// CHECK: arith.ori
-// CHECK: %[[GUARDED:.*]] = scf.if {{.*}} -> (tensor<1x64xf32>) {
+// CHECK-NOT: linalg.reduce
+// CHECK: %[[ANY:.*]] = arith.cmpi sgt, {{.*}}, %c0 : index
+// CHECK: %[[GUARDED:.*]] = scf.if %[[ANY]] -> (tensor<1x64xf32>) {
 // CHECK: %[[VIEW:.*]] = memref.reinterpret_cast {{.*}} sizes: [1, 64], strides: [64, 1]
 // CHECK: memref.copy %[[VIEW]], %[[TMP:[^ ]+]]
 // CHECK: %[[SMALL:.*]] = bufferization.to_tensor %[[TMP]] restrict writable : memref<1x64xf32>

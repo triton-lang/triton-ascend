@@ -29,6 +29,7 @@
 
 #include "triton/Dialect/Triton/IR/Dialect.h"
 
+#include "mlir/Dialect/Arith/Utils/Utils.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/BuiltinAttributes.h"
@@ -1040,6 +1041,22 @@ LogicalResult MaskState::parseCmp(arith::CmpIOp cmpOp, const Location &loc,
       return failure();
 
     auto realBound = maxOpFoldResult(lhsState.start, bound, loc, builder);
+    // For aligned i64 tiles the last lane may be INT64_MAX. A strict
+    // upper bound needs only the distance from the start. After maxsi
+    // this distance fits in unsigned index even across the sign bit.
+    if (!hasDivision && cmpOp.getPredicate() == arith::CmpIPredicate::slt &&
+        getElementTypeOrSelf(lhs.getType()).isInteger(64) &&
+        !ptr::detail::isNonWrappingUnitRange(lhs)) {
+      auto index = [&](OpFoldResult x) {
+        return getValueOrCreateConstantIndexOp(builder, loc, x);
+      };
+      Value distance = builder.create<arith::SubIOp>(loc, index(realBound),
+                                                     index(lhsState.start));
+      dims[cmpDim] =
+          builder.create<arith::MinUIOp>(loc, distance, index(dims[cmpDim]))
+              .getResult();
+      break;
+    }
     realBound = minOpFoldResult(lhsState.end, realBound, loc, builder);
     if (!realBound)
       return failure();
@@ -1369,10 +1386,20 @@ bool isExactAccessMask(Value mask) {
   if (matchPattern(mask, m_Constant(&lanes)))
     return lanes.isSplat() && lanes.getElementType().isInteger(1);
   if (auto cmp = mask.getDefiningOp<arith::CmpIOp>()) {
-    if (!ptr::detail::isNonWrappingUnitRange(cmp.getLhs()) ||
+    // tl.where(pred, 1, 0).to(tl.int1) preserves the active rectangle.
+    // Match the same integer round trip that parseSel and parseCmp accept.
+    if (cmp.getPredicate() == arith::CmpIPredicate::ne) {
+      auto select = cmp.getLhs().getDefiningOp<arith::SelectOp>();
+      return select && matchPattern(cmp.getRhs(), m_Zero()) &&
+             matchPattern(select.getTrueValue(), m_One()) &&
+             matchPattern(select.getFalseValue(), m_Zero()) &&
+             isExactAccessMask(select.getCondition());
+    }
+    auto pred = cmp.getPredicate();
+    bool needsEnd = pred != arith::CmpIPredicate::slt;
+    if (!ptr::detail::isNonWrappingUnitRange(cmp.getLhs(), needsEnd) ||
         !ptr::detail::isUniformInteger(cmp.getRhs()))
       return false;
-    auto pred = cmp.getPredicate();
     return pred == arith::CmpIPredicate::slt ||
            pred == arith::CmpIPredicate::sle ||
            pred == arith::CmpIPredicate::sge;

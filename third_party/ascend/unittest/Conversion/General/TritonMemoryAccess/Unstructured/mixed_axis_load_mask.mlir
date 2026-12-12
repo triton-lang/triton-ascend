@@ -31,11 +31,10 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
   // ACCESS: bufferization.materialize_in_destination %[[RESULT]]
   // EQ-LABEL: tt.func public @mixed_axis_load_mask(
   // EQ: %[[EQ:.*]] = arith.cmpi eq, {{.*}} : tensor<3xi32>
-  // EQ: %[[E:.*]] = tt.expand_dims %[[EQ]]
-  // EQ: %[[MASK:.*]] = tt.broadcast %[[E]] : tensor<3x1xi1> -> tensor<3x32xi1>
+  // EQ-NOT: tt.expand_dims %[[EQ]]
   // EQ: scf.for %[[I:[^ ]+]] =
   // EQ: scf.for %[[J:[^ ]+]] =
-  // EQ: %[[P:.*]] = tensor.extract %[[MASK]][%[[I]], %[[J]]]
+  // EQ: %[[P:.*]] = tensor.extract %[[EQ]][%[[I]]] : tensor<3xi1>
   // EQ: scf.if %[[P]] -> (f32)
   // EQ: %[[L:.*]] = memref.load
   // EQ: scf.yield %[[L]] : f32
@@ -120,10 +119,10 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
   // ACCESS: memref.copy %[[SRC]], %[[ROW]]
   // ACCESS: tt.return
   // EQ-LABEL: tt.func public @bounded_row_load_mask(
-  // EQ: %[[MASK:.*]] = tt.broadcast {{.*}} : tensor<3x1xi1> -> tensor<3x32xi1>
+  // EQ: %[[EQ:.*]] = arith.cmpi eq, {{.*}} : tensor<3xi32>
   // EQ: bufferization.materialize_in_destination %arg2 in writable %[[BUF:[^ ]+]]
   // EQ: scf.for %[[I:[^ ]+]] =
-  // EQ: %[[P:.*]] = tensor.extract %[[MASK]][%[[I]], %c0]
+  // EQ: %[[P:.*]] = tensor.extract %[[EQ]][%[[I]]] : tensor<3xi1>
   // EQ: scf.if %[[P]] {
   // EQ: %[[SRC:.*]] = memref.reinterpret_cast %arg0 {{.*}} sizes: [32], strides: [1]
   // EQ: %[[ROW:.*]] = memref.subview %[[BUF]][%[[I]], 0] [1, 32]
@@ -181,21 +180,26 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
   }
 
   // A uniform enable predicate participates in the rectangular extents.
-  // When false it makes the intersection empty.
+  // When false it makes the intersection empty. Preserve tensor padding
+  // after the copy, including lanes in the final transfer unit.
   // ACCESS-LABEL: tt.func public @bounded_row_load_with_gate(
+  // ACCESS: %[[MASK:.*]] = arith.andi {{.*}} : tensor<3x32xi1>
   // ACCESS: %[[ON:.*]] = arith.index_castui %arg2 : i1 to index
   // ACCESS: %[[GATED_ROWS:.*]] = arith.muli %[[ON]], {{.*}} : index
   // ACCESS: %[[GATED_COLS:.*]] = arith.muli %[[ON]], {{.*}} : index
   // ACCESS: arith.minsi {{.*}}%[[GATED_ROWS]]{{.*}} : index
   // ACCESS: arith.minsi {{.*}}%[[GATED_COLS]]{{.*}} : index
-  // ACCESS: bufferization.materialize_in_destination %arg3 in writable %[[BUF:[^ ]+]]
+  // ACCESS: %[[BUF:.*]] = memref.alloc() : memref<3x32xf32>
+  // ACCESS-NOT: bufferization.materialize_in_destination %arg3
   // ACCESS: scf.for %[[I:[^ ]+]] =
   // ACCESS: %[[ACTIVE:.*]] = arith.cmpi sgt, %[[SIZE:.*]], %c0 : index
   // ACCESS: scf.if %[[ACTIVE]]
   // ACCESS: %[[SRC:.*]] = memref.reinterpret_cast %arg0 {{.*}} sizes: [%[[SIZE]]], strides: [1]
   // ACCESS: %[[ROW:.*]] = memref.subview %[[BUF]][%[[I]], 0] [1, %[[SIZE]]]
   // ACCESS: memref.copy %[[SRC]], %[[ROW]]
-  // ACCESS: tt.return
+  // ACCESS: %[[LOADED:.*]] = bufferization.to_tensor %[[BUF]]
+  // ACCESS: %[[RESULT:.*]] = arith.select %[[MASK]], %[[LOADED]], %arg3
+  // ACCESS: tt.return %[[RESULT]]
   // EMPTY-LABEL: tt.func public @bounded_row_load_with_gate(
   tt.func public @bounded_row_load_with_gate(%input: !tt.ptr<f32>, %rows: i32, %enabled: i1, %other: tensor<3x32xf32>) -> tensor<3x32xf32> {
     %x = tt.make_range {start = 0 : i32, end = 3 : i32} : tensor<3xi32>

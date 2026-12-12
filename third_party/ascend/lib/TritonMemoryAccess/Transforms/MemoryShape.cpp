@@ -21,6 +21,7 @@
  */
 
 #include "MemoryPreparation.h"
+#include "TritonMemoryAccess/Analysis/MaskAnalysis.h"
 
 #include <cassert>
 #include <numeric>
@@ -266,6 +267,21 @@ static Value projectBroadcast(Value value, ArrayRef<int64_t> shape,
 // For a mask broadcast across every non-repeated pointer axis, all addresses
 // share one predicate: at least one of the source mask lanes is active.
 static Value anyMaskLane(Value mask, Location loc, PatternRewriter &rw) {
+  // An exact rectangle is nonempty iff each extent is positive. Keep this
+  // check scalar instead of materializing and reducing a boolean tensor.
+  MaskState bounds;
+  if (isExactAccessMask(mask) && succeeded(bounds.parse(mask, loc, rw)) &&
+      bounds.isMask()) {
+    Value active = rw.create<arith::ConstantIntOp>(loc, 1, 1);
+    Value zero = rw.create<arith::ConstantIndexOp>(loc, 0);
+    for (auto extent : bounds.dims) {
+      Value size = getValueOrCreateConstantIndexOp(rw, loc, extent);
+      Value nonempty =
+          rw.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sgt, size, zero);
+      active = rw.create<arith::AndIOp>(loc, active, nonempty);
+    }
+    return active;
+  }
   auto type = cast<RankedTensorType>(mask.getType());
   auto flat = rw.create<triton::ReshapeOp>(
       loc, ArrayRef<int64_t>{type.getNumElements()}, mask, false);
@@ -355,9 +371,13 @@ template <typename Op> struct FoldBroadcastAccess final : OpRewritePattern<Op> {
               b.create<scf::YieldOp>(l, smallLoad(b, {}, {}));
             },
             [&](OpBuilder &b, Location l) {
-              Value empty = b.create<tensor::EmptyOp>(
-                  l, shape, resultType.getElementType());
-              b.create<scf::YieldOp>(l, empty);
+              // Both paths feed a broadcast. Give the inactive path a
+              // defined value without touching the source allocation.
+              Value padding = smallOther;
+              if (!padding)
+                padding =
+                    b.create<arith::ConstantOp>(l, b.getZeroAttr(resultType));
+              b.create<scf::YieldOp>(l, padding);
             });
         loaded = guarded.getResult(0);
       }

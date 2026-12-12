@@ -422,7 +422,7 @@ static std::optional<int64_t> getUniformIntConstant(Value v) {
     auto cst = splat.getSrc().getDefiningOp<arith::ConstantIntOp>();
     if (!cst)
       return std::nullopt;
-    return cst.value().getSExtValue();
+    return cst.value();
   }
   auto constOp = v.getDefiningOp<arith::ConstantOp>();
   if (!constOp)
@@ -484,7 +484,10 @@ static bool matchRowWiseAccess(Value ptr, ArrayRef<int64_t> shape, Type elemTy,
   int64_t cols = shape[1];
 
   SmallVector<Value, 4> terms;
-  Value cur = ptr;
+  // Peel broadcasts between nested tt.addptr ops: triton often emits
+  // (splat(base) + idx*ROW) -> tt.broadcast -> + cols, so the row-index
+  // addptr sits under a broadcast instead of directly under the outer one.
+  Value cur = stripBroadcastOp(ptr);
   while (auto addPtr = cur.getDefiningOp<triton::AddPtrOp>()) {
     SmallVector<Value, 4> stack{addPtr.getOffset()};
     while (!stack.empty()) {
@@ -496,7 +499,7 @@ static bool matchRowWiseAccess(Value ptr, ArrayRef<int64_t> shape, Type elemTy,
         terms.push_back(v);
       }
     }
-    cur = addPtr.getPtr();
+    cur = stripBroadcastOp(addPtr.getPtr());
   }
 
   base = cur;

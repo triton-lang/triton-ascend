@@ -1152,7 +1152,7 @@ def _indexed_memory_base(ptr, op):
 
 @builtin
 def vscatter(src, dst, index, mask=None, _semantic=None):
-    """Scatter a 32-bit register to UB using uint32 element indices.
+    """Scatter i16/u16 or 32-bit data to UB with unsigned indices of the same width.
 
     Active indices must be in bounds and distinct. Inactive lanes do not
     write. Use membar("VST_VLD") before a dependent vector load.
@@ -1160,11 +1160,14 @@ def vscatter(src, dst, index, mask=None, _semantic=None):
     ptr, offsets = _indexed_memory_base(dst, "vscatter")
     _require_vector(src, "src")
     _require_vector(index, "index")
-    if _elem_tag(ptr.dtype) not in ("i32", "f32") or src.type != vector_type(64, ptr.dtype):
-        raise ValueError("vscatter requires a full 32-bit register matching the buffer dtype")
-    if index.type != vector_type(64, tl.uint32):
-        raise ValueError("vscatter requires 64 uint32 element indices")
-    mask = _mask_for(mask, 64, _semantic)
+    tag = _elem_tag(ptr.dtype)
+    lanes, index_dtype = (128, tl.uint16) if tag == "i16" else (64, tl.uint32)
+    if tag not in ("i16", "i32", "f32") or src.type != vector_type(lanes, ptr.dtype):
+        raise ValueError(
+            "vscatter requires a full int16, uint16, int32, uint32 or float32 register matching the buffer")
+    if index.type != vector_type(lanes, index_dtype):
+        raise ValueError(f"vscatter requires {lanes} {index_dtype} element indices")
+    mask = _mask_for(mask, lanes, _semantic)
     base, indices = _resolve_base_and_indices(ptr, offsets, _semantic)
     _semantic.builder.create_simd_vscatter(base, indices, index.handle, mask.handle, src.handle)
 

@@ -28,6 +28,7 @@ import subprocess
 from typing import Optional
 import functools
 import hashlib
+from triton.runtime import _allocation
 from triton.runtime.cache import get_cache_manager
 from triton import knobs
 from triton.backends.driver import DriverBase
@@ -49,6 +50,9 @@ def _npu_utils_key(source, fingerprint):
     return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
 
 
+_NPU_DEVICE_LIMIT_REGEX = re.compile(r'^\d+ *, *\d+$')
+
+
 class NPUUtils(object):
 
     def __new__(cls):
@@ -67,7 +71,7 @@ class NPUUtils(object):
             self.npu_utils_mod = None
 
     def get_so_path(self):
-        if self._cache_path is None:
+        if self._cache_path is None or not os.path.exists(self._cache_path):
             self._cache_path = self._build_or_get_cached_so()
         return self._cache_path
 
@@ -132,7 +136,7 @@ class NPUUtils(object):
         if npu_device_limit_str is None:
             return num_aic, num_aiv
 
-        is_valid = re.match(r'^\d+ *, *\d+$', npu_device_limit_str.strip())
+        is_valid = _NPU_DEVICE_LIMIT_REGEX.match(npu_device_limit_str.strip())
         if is_valid:
             parts = [part.strip() for part in npu_device_limit_str.split(",")]
             num_aic_env = int(parts[0])
@@ -167,20 +171,24 @@ class NPUUtils(object):
                              f"It should be like '14,28' (cube_core_num,vector_core_num) "
                              f"and it must be a positive number.")
 
-    @functools.lru_cache()
     def get_device_core(self):
         import torch
-        device = torch.npu.current_device()
+        return self._get_device_core(torch.npu.current_device())
+
+    @functools.lru_cache()
+    def _get_device_core(self, device):
+        import torch
         prop = torch.npu.get_device_properties(device)
         cube_core_num, vector_core_num = prop.cube_core_num, prop.vector_core_num
         return cube_core_num, vector_core_num
 
-    def has_device_limit(self):
+    def get_device_limit(self):
         num_aic, num_aiv = self.get_device_core()
         try:
-            return num_aic != self.get_aicore_num() or num_aiv != self.get_aivector_core_num()
+            limited_aic, limited_aiv = self._get_npu_device_limit_form_env()
         except ValueError:
-            return False
+            return False, num_aic, num_aiv
+        return num_aic != limited_aic or num_aiv != limited_aiv, limited_aic, limited_aiv
 
     def get_device_properties(self, device):
         # temperoarily added "max_shared_mem" properties to avoid triton-compiler complain
@@ -199,6 +207,14 @@ class NPUUtils(object):
     def get_aivector_core_num(self):
         return self.get_device_properties("npu")["num_vectorcore"]
 
+    def get_vector_clock_rate(self, device):
+        """Return the vector-core clock in kHz for a logical device ID, or warn and return zero."""
+        return self._load_mod().get_vector_clock_rate(device)
+
+    def get_hbm_clock_rate(self, device):
+        """Return the HBM clock in kHz for a logical device ID, or warn and return zero."""
+        return self._load_mod().get_hbm_clock_rate(device)
+
 
 class NPULauncher(object):
 
@@ -206,6 +222,7 @@ class NPULauncher(object):
         self.compile_only = knobs.ascend.compile_only
         self.src = src
         self.metadata = metadata
+        self._proton_collection = getattr(metadata, "proton_collection", None)
         self.mix_mode = metadata.mix_mode
         self.shared = metadata.shared
         key_index = lambda key: src.fn.arg_names.index(key) if isinstance(key, str) else key
@@ -215,8 +232,18 @@ class NPULauncher(object):
         self.launch_spec = make_launch_spec(metadata, npu_utils)
         self._argument_types = argument_types(self.signature, constants)
         runtime, self._runtime_path = get_runtime(npu_utils.get_so_path(), metadata.debug)
-        native = runtime.create_launcher(self.launch_spec.as_dict(), self._argument_types)
-        self.launch = wrap_handle_tensordesc(native, self.signature)
+        if self.launch_spec.grid_contract_version:
+            capability = getattr(runtime, "capabilities", lambda: {})()
+            if capability.get("program_grid_contract", 0) < 3 or capability.get("launch_spec", 0) < 2:
+                error = NotImplementedError("NATIVE_ABI_MISMATCH")
+                error.ascend_launcher_abi_mismatch = True
+                raise error
+            native = runtime.create_launcher_v2(self.launch_spec.as_dict(), self._argument_types)
+        else:
+            native = runtime.create_launcher(self.launch_spec.as_dict(), self._argument_types)
+        self.profile_scratch_size = int(getattr(metadata, "profile_scratch_size", 0) or 0)
+        self.profile_scratch_align = int(getattr(metadata, "profile_scratch_align", 128) or 128)
+        self.launch = wrap_handle_tensordesc(native, self.signature, bool(self.profile_scratch_size))
         self._so_launcher_path = None
 
     def _make_launcher_stub_path(self):
@@ -238,7 +265,29 @@ class NPULauncher(object):
             print("[INFO]: skip running kernel")
             print(f"[INFO]: The compiled kernel cache is in {cache_manager.cache_dir}")
             return
-        profiler_registered = self.launch(*args, **kwargs)
+        # A cached kernel can outlive the Proton hook that saw it load.
+        if self._proton_collection is not None and args[6] is not None:
+            args[6]._proton_collection = self._proton_collection
+        if self.profile_scratch_size:
+            gridX, gridY, gridZ, stream = args[:4]
+            if min(gridX, gridY, gridZ) <= 0:
+                return
+            scratch = _allocation._profile_allocator.get()(gridX * gridY * gridZ * self.profile_scratch_size,
+                                                           self.profile_scratch_align, stream)
+            exit_hook = args[8]
+            if exit_hook is not None:
+
+                def synchronized_exit(launch_metadata):
+                    # CANN stream synchronization alone does not drain Torch-NPU's
+                    # host task queue. Complete submission before Proton reads
+                    # the profile buffer from the launch-exit callback.
+                    get_backend_func("get_device_interface").synchronize()
+                    return exit_hook(launch_metadata)
+
+                args = (*args[:8], synchronized_exit, *args[9:])
+            profiler_registered = self.launch(*args, scratch, **kwargs)
+        else:
+            profiler_registered = self.launch(*args, **kwargs)
         _ascend_utils.TRITON_PROFILER_REGISTERED = (profiler_registered == 1)
 
 
@@ -248,6 +297,9 @@ class NPUDriver(DriverBase):
         self.utils = NPUUtils()
         self.launcher_cls = NPULauncher
         super().__init__()
+        # Install launch/autotune hooks in the device runtime, not as an
+        # accidental side effect of compiler-cache fingerprinting.
+        from . import runtime  # noqa: F401
 
     @classmethod
     def is_active(cls):

@@ -2,7 +2,7 @@
 
 ## Mission
 
-As an important component of the Triton ecosystem, the Triton-Ascend project is committed to providing an efficient and user-friendly Triton compilation framework for all Ascend NPU users, enabling Triton code to run efficiently on Ascend hardware and actively contributing to enriching the Triton and Ascend ecosystems.
+As an important component of the Triton ecosystem, the Triton Ascend project is committed to providing an efficient and user-friendly Triton compilation framework for all Ascend NPU users, enabling Triton code to run efficiently on Ascend hardware and actively contributing to enriching the Triton and Ascend ecosystems.
 
 ## Principles
 
@@ -12,7 +12,7 @@ As an important component of the Triton ecosystem, the Triton-Ascend project is 
 
 ## Governance Structure
 
-Triton-Ascend is an open-source project under the Triton community, with role appointments ultimately decided by the Triton community. The project adopts a layered technical governance structure:
+Triton Ascend is an open-source project under the Triton community, with role appointments ultimately decided by the Triton community. The project adopts a layered technical governance structure:
 
 ### Contributor
 
@@ -43,12 +43,17 @@ Triton-Ascend is an open-source project under the Triton community, with role ap
 
 **Requirements**:
 
-- Deep understanding of the Triton and Triton-Ascend codebase
+- Deep understanding of the Triton and Triton Ascend codebase
 - Commitment to continuous code contribution, with capabilities in design, development, and PR review workflows
 - Actively participate in community code reviews, deliver at least one major feature, and maintain continuous high-quality contributions
 - Actively handle `Issues`, respond to inquiries, and participate in discussions
 - Made significant technical contributions to the project (such as core feature development, architectural design, performance optimization, etc.)
 - Demonstrate good technical judgment and community collaboration skills
+- Meet the following quantitative election criteria:
+  - Continuously active for at least **2 months**
+  - At least **40** review comments in the last **2 months**
+  - At least **10** merged `PRs` in the last **2 months**, or more than **2000** lines of new code
+  - At least **one** software implementation design document
 
 **Permissions**: Granted GitHub repository write permissions, including read, clone, and push code to the repository, core branch protection and merge permissions, release execution permissions, and management of `Issues` and `Pull Requests`.
 
@@ -59,14 +64,19 @@ Promotion is collectively reviewed by existing `Maintainers`, considering contri
 ### Operational Principles
 
 - Membership is based on individual capability, demonstrated through contributions, reviews, and discussions
-- Candidates must agree with Triton-Ascend's principles and maintain consistent behavior
+- Candidates must agree with Triton Ascend's principles and maintain consistent behavior
 - `Maintainers` who have not contributed to the project for **6 consecutive months** may be transitioned to Emeritus status
 - Membership is granted to individuals, not tied to employers
 
 ### Nomination Process
 
-- Nominations can be initiated by anyone, including self-nominations, through a community `Issue`
-- Nominations must include the candidate's contribution record and technical capability description
+- Nominations can be initiated by anyone, including self-nominations, through a community `Issue` (see [Issue #2193](https://github.com/triton-lang/triton-ascend/issues/2193) for reference)
+- Nominations must include the candidate's contribution record and technical capability description, preferably organized with the following materials template:
+  1. Application Information
+  2. Summary of Contributions
+  3. Detailed Contributions (software implementation design documents, core code `PRs`, key review comments)
+  4. Self-Assessment
+  5. Contribution References
 - Existing `Maintainers` review and evaluate, requiring **more than half of current `Maintainers` to agree with no objections**
 
 ### Regular Review

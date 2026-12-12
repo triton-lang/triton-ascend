@@ -1,15 +1,15 @@
 add_triton_library(TritonToLinalg
         TritonToLinalgPass.cpp
+        TLAToLinalgPass.cpp
         LoadStoreConverter.cpp
         FunctionConverter.cpp
         ArgMinMaxConverter.cpp
         TritonOpConverter.cpp
         HoistBroadcast.cpp
         BlockPtrAnalysis.cpp
-        ImplicitPermute.cpp
         DescriptorConverter.cpp
         MarkTensorKindPass.cpp
-        DevicePrintOffsetRewrite.cpp
+        DevicePrintRewrite.cpp
         DeduplicateDebugNopsPass.cpp
         CanonicalizeDebugLocationsPass.cpp
 

@@ -129,13 +129,22 @@ else()
   target_compile_definitions(TritonToGraph PRIVATE TRITON_ASCEND_HAS_INPROC_COSTMODEL=0)
 endif()
 
+# MLIR analysis subclasses must match the LLVM library RTTI setting.
+if(NOT LLVM_ENABLE_RTTI)
+  set_source_files_properties(lib/BlockAuto/Analysis.cpp PROPERTIES COMPILE_OPTIONS "-fno-rtti")
+endif()
+
 add_triton_plugin(TritonAscend
+  ${CMAKE_CURRENT_SOURCE_DIR}/lib/BlockAuto/Analysis.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/triton_ascend.cc
   ${CMAKE_CURRENT_SOURCE_DIR}/ascend_ir.cc
   ${CMAKE_CURRENT_SOURCE_DIR}/language/tla/cpp/tla_builder.cc
   LINK_LIBS
   AutoBlockifyV1
   TTIRLayoutMerge
+  MLIRAnalysis
+  MLIRBytecodeWriter
+  MLIRParser
   TritonToGraph
   TritonToLinalg
   BiShengIRScopeDialect
@@ -222,4 +231,8 @@ if(TRITON_ASCEND_HAS_INPROC_COSTMODEL)
   )
 else()
   target_compile_definitions(TritonAscend PRIVATE TRITON_ASCEND_HAS_INPROC_COSTMODEL=0)
+endif()
+
+if(TRITON_BUILD_PROTON)
+  target_compile_definitions(TritonAscend PRIVATE TRITON_ASCEND_ENABLE_PROTON=1)
 endif()

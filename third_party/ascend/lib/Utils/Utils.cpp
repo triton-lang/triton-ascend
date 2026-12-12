@@ -38,6 +38,7 @@
 #include "mlir/IR/OpDefinition.h"
 #include "mlir/IR/Operation.h"
 #include "mlir/IR/PatternMatch.h"
+#include "mlir/IR/SymbolTable.h"
 #include "mlir/IR/Value.h"
 #include "mlir/Interfaces/FunctionInterfaces.h"
 #include "mlir/Interfaces/LoopLikeInterface.h"
@@ -74,6 +75,17 @@
 namespace mlir {
 
 namespace ConverterUtils {
+
+llvm::SmallString<128> generateUniqueFuncName(ModuleOp moduleOp,
+                                              llvm::StringRef funcNameBase) {
+  llvm::SmallString<128> funcName = funcNameBase;
+  int uniqueId = 0;
+  while (SymbolTable::lookupSymbolIn(moduleOp, funcName)) {
+    funcName = funcNameBase;
+    funcName += ("_" + std::to_string(uniqueId++));
+  }
+  return funcName;
+}
 
 std::optional<int64_t>
 getLastStrideOfReinterpretCastOp(memref::ReinterpretCastOp op) {
@@ -139,6 +151,21 @@ bool isaPermutedMemRefType(MemRefType memRefType) {
   }
 }
 
+// A transpose is a no-op iff every non-singleton dim keeps its relative order.
+static bool isNoOpPermutation(llvm::ArrayRef<int64_t> shape,
+                              llvm::ArrayRef<int64_t> perm) {
+  int64_t lastInDim = -1;
+  for (int64_t out = 0; out < static_cast<int64_t>(perm.size()); ++out) {
+    int64_t inDim = perm[out];
+    if (shape[inDim] <= 1)
+      continue;
+    if (inDim <= lastInDim)
+      return false;
+    lastInDim = inDim;
+  }
+  return true;
+}
+
 Value getTransposedValue(Value source, const Location loc,
                          ConversionPatternRewriter &rewriter,
                          llvm::ArrayRef<int> order) {
@@ -150,6 +177,23 @@ Value getTransposedValue(Value source, const Location loc,
   SmallVector<int64_t> transposedShape(sourceRank);
   for (size_t i = 0; i < sourceRank; i++) {
     transposedShape[i] = originalShape[perm[i]];
+  }
+
+  // Lower a no-op transpose to a reshape (collapse + expand).
+  if (isNoOpPermutation(originalShape, perm)) {
+    SmallVector<ReassociationIndices> reassoc(1);
+    for (int64_t i = 0; i < sourceRank; ++i)
+      reassoc[0].push_back(i);
+
+    RankedTensorType transposedType =
+        RankedTensorType::get(transposedShape, sourceType.getElementType());
+    Value flat = rewriter.create<tensor::CollapseShapeOp>(
+        loc,
+        RankedTensorType::get({sourceType.getNumElements()},
+                              sourceType.getElementType()),
+        source, reassoc);
+    return rewriter.create<tensor::ExpandShapeOp>(loc, transposedType, flat,
+                                                  reassoc);
   }
 
   Value transposeInit = rewriter.create<tensor::EmptyOp>(
@@ -897,13 +941,14 @@ void traverseBackwardUpdateOperandChainIf(
                                        builder, handledOperation);
 }
 
-void traverseForwardUpdateUserChainIf(
+static void traverseForwardUpdateUserChainIfImpl(
     Operation *op, std::function<bool(Operation *)> conditionFn,
     std::function<bool(Operation *)> stopFn,
     std::function<void(OpBuilder &, Operation *)> actionFn, OpBuilder &builder,
-    llvm::SmallPtrSet<Operation *, 16> &stopOps) {
+    llvm::SmallPtrSet<Operation *, 16> &stopOps,
+    DenseSet<Operation *> &handledOperations) {
 
-  if (!op) {
+  if (!op || !handledOperations.insert(op).second) {
     return;
   }
 
@@ -918,10 +963,21 @@ void traverseForwardUpdateUserChainIf(
 
   for (auto res : op->getResults()) {
     for (auto userOp : res.getUsers()) {
-      traverseForwardUpdateUserChainIf(userOp, conditionFn, stopFn, actionFn,
-                                       builder, stopOps);
+      traverseForwardUpdateUserChainIfImpl(userOp, conditionFn, stopFn,
+                                           actionFn, builder, stopOps,
+                                           handledOperations);
     }
   }
+}
+
+void traverseForwardUpdateUserChainIf(
+    Operation *op, std::function<bool(Operation *)> conditionFn,
+    std::function<bool(Operation *)> stopFn,
+    std::function<void(OpBuilder &, Operation *)> actionFn, OpBuilder &builder,
+    llvm::SmallPtrSet<Operation *, 16> &stopOps) {
+  DenseSet<Operation *> handledOperations;
+  traverseForwardUpdateUserChainIfImpl(op, conditionFn, stopFn, actionFn,
+                                       builder, stopOps, handledOperations);
 }
 
 // Note: rootOp will also be processed.

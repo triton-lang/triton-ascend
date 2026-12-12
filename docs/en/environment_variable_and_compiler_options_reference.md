@@ -1,6 +1,6 @@
 # Environment Variables and Compiler Options
 
-This page is a configuration reference for Triton-Ascend kernel developers. It lists settings for compilation, execution, debugging, and autotuning, with their purpose, defaults, and support on A2/A3 and 950. Environment variables configure compilation and runtime behavior within a process; compiler options configure individual kernels. Environment variables can also be read and written in-process through `triton.knobs` (including the Ascend-specific `triton.knobs.ascend` group), without editing startup scripts. Migration advice for existing configurations appears under [Compiler Option Cleanup and Compatibility](#compiler-option-cleanup-and-compatibility).
+This page is a configuration reference for Triton Ascend kernel developers. It lists settings for compilation, execution, debugging, and autotuning, with their purpose, defaults, and support on Atlas A2 products/Atlas A3 products and Ascend 950PR&950DT products. Environment variables configure compilation and runtime behavior within a process; compiler options configure individual kernels. Environment variables can also be read and written in-process through `triton.knobs` (including the Ascend-specific `triton.knobs.ascend` group), without editing startup scripts. Migration advice for existing configurations appears under [Compiler Option Cleanup and Compatibility](#compiler-option-cleanup-and-compatibility).
 
 ## Environment Variables
 
@@ -21,12 +21,12 @@ TRITON_DEBUG=1 python3 run_kernel.py
 
 ### Environment Variable Reference Table
 
-The 950 column covers Ascend 950PR/950DT; "—" means not applicable. Compilation mode restrictions are defined before the [compiler option table](#compiler-options-reference). Unless noted otherwise, boolean environment variables accept `1` to enable them.
+Compilation mode restrictions are defined before the [compiler option table](#compiler-options-reference). Unless noted otherwise, boolean environment variables accept `1` to enable them. "—" means not applicable.
 
-| Category | Environment variable | Description | Default | A2/A3 | 950 |
+| Category | Environment variable | Description | Default | Atlas A2 products/Atlas A3 products | Ascend 950PR&950DT products |
 |----------|----------------------|-------------|---------|-------|-----|
 | Debugging | `TRITON_DEBUG` | Enables JIT debugging and device assertions and saves TTIR; the normal path also logs compilation and saves backend IR and binaries. | Off | Yes | Yes |
-| Debugging | `USE_IR_LOC` | Rebuilds locations from an IR file. For AST compilation, `ttir` supports this; IR inputs also support source-file location snapshots. | Unset | Yes | Yes |
+| Debugging | `USE_IR_LOC` | Set to `ttir` when compiling a Python kernel to rebuild locations from TTIR file line numbers. Compiling directly from a text IR file can create a location snapshot for the input file. The values `ttadapter` and `npubin` are unsupported. | Unset | Yes | Yes |
 | Debugging | `TRITON_FRONT_END_DEBUGGING` | Preserves the original Python traceback for frontend errors. | Off | Yes | Yes |
 | Debugging | `TRITON_KERNEL_DUMP` | Saves compilation artifacts and the final `npubin` when a compilation runs. | Off | Yes | Yes |
 | Debugging | `TRITON_DUMP_DIR` | Sets the output directory for `TRITON_KERNEL_DUMP`. | `$TRITON_HOME/.triton/dump` | Yes | Yes |
@@ -36,14 +36,15 @@ The 950 column covers Ascend 950PR/950DT; "—" means not applicable. Compilatio
 | Debugging | `TRITON_MEMORY_DISPLAY` | Requests compiler memory-usage output. | Off | Yes | — |
 | Debugging | `ENABLE_PRINT_UB_BITS` | Requests the number of occupied UB bits from the compiler. | Off | Yes | Normal path |
 | Debugging | `TRITON_INTERPRET` | Runs supported Triton operations in the CPU interpreter for Python breakpoint debugging. | Off | Yes | Yes |
-| Debugging | `TRITON_ENABLE_SANITIZER` | Passes the sanitizer switch to the Ascend NPU compiler. | Off | Yes | Normal path |
+| Debugging | `TRITON_ENABLE_SANITIZER` | Passes the sanitizer switch to the Ascend NPU compiler. On Atlas A2 products/Atlas A3 products, use `mssanitizer python3 run_kernel.py` to launch the script when running a statically instrumented kernel. | Off | Yes | Normal path |
 | Compilation | `TRITON_ALWAYS_COMPILE` | Ignores compilation cache hits and recompiles kernels. | Off | Yes | Yes |
 | Compilation | `TRITON_KERNEL_OVERRIDE` | Loads an external IR or binary with a matching stage filename. | Off | Yes | Yes |
 | Compilation | `TRITON_OVERRIDE_DIR` | Sets the directory containing override files. | `$TRITON_HOME/.triton/override` | Yes | Yes |
 | Compilation | `TRITON_F32_DEFAULT` | Sets the default F32 input precision for `tl.dot`; Ascend uses `ieee` or `hf32`, and maps compatibility input `tf32` to `hf32`. | Unset; backend uses `ieee` | Yes | Yes |
 | Compilation | `TRITON_ALLOW_NON_CONSTEXPR_GLOBALS` | Allows non-`constexpr` globals in the JIT frontend. | Off | Yes | Yes |
-| Compilation | `TRITON_ENABLE_LIBDEVICE` | Adds a libdevice link on the A2/A3 compiler path. Any nonempty value, including `"0"`, enables it. | Unset | Yes | — |
-| Compilation | `TRITON_ENABLE_LIBDEVICE_SIMT` | Selects SIMT libdevice extern symbols on Ascend 950. Any nonempty value, including `"0"`, enables it. | Unset | — | Yes |
+| Compilation | `TRITON_ENABLE_LIBDEVICE` | Adds a libdevice link on the Atlas A2 products/Atlas A3 products compiler path. Any nonempty value, including `"0"`, enables it. | Unset | Yes | — |
+| Compilation | `TRITON_ENABLE_LIBDEVICE_SIMT` | Selects SIMT libdevice extern symbols on Ascend 950PR&950DT products. Any nonempty value, including `"0"`, enables it. | Unset | — | Yes |
+| Cache and autotuning | `TRITON_ASCEND_ENABLE_DYNAMIC_REUSE` | Controls automatic reuse of kernels across changes to eligible `constexpr` parameters: `0` disables reuse, `1` enables dynamic reuse, and `2` also enables tile reuse and background compilation. | `0` | Yes | Yes; tile reuse excludes `simt_only` |
 | Cache and autotuning | `TRITON_HOME` | Sets the base for cache, dump, and override directories. | User home | Yes | Yes |
 | Cache and autotuning | `TRITON_CACHE_DIR` | Sets the compilation cache directory. | `$TRITON_HOME/.triton/cache` | Yes | Yes |
 | Cache and autotuning | `TRITON_CACHE_AUTOTUNING` | Caches autotune selections. | Off | Yes | Yes |
@@ -53,17 +54,18 @@ The 950 column covers Ascend 950PR/950DT; "—" means not applicable. Compilatio
 | Cache and autotuning | `TRITON_ENABLE_UBTUNER` | Selects the UB tuning mode, `compile` or `run`. | Unset | Yes | Normal path |
 | Cache and autotuning | `TRITON_AUTOTUNE_PARALLEL_COMPILE` | Controls parallel compilation in Ascend autotune; `0` disables it. | `1` | Yes | Yes |
 | Cache and autotuning | `TRITON_BENCH_METHOD` | `npu` selects Ascend's `do_bench_npu`; `default` uses the shared benchmark path. | `default` | Yes | Yes |
-| Runtime | `TRITON_COMPILE_ONLY` | Set to `1/true` to skip kernel launches; compilation and launcher extension loading still run. | Off | Yes | Yes |
+| Runtime | `TRITON_COMPILE_ONLY` | Set to `1`, `y`, `on`, `yes`, or `true` to skip kernel launches. The value is case-insensitive. Compilation and launcher extension loading still run. | Off | Yes | Yes |
 | Runtime | `TRITON_ENABLE_TASKQUEUE` | Controls the Ascend launcher's task queue. | On | Yes | Yes |
 | Runtime | `TRITON_GRID_WARN_PRINT` | Prints Ascend launcher warnings about grid size. | Off | Yes | Yes |
 | Runtime | `NPU_DEVICE_LIMIT` | Caps AI Core and Vector Core counts with `AIcores,VectorCores`, for example `14,28`; the device ratio must be valid. | Unset; device counts | Yes | Yes |
 | Toolchain selection | `CC` | Sets the C/C++ compiler for the CPU launcher extension. | Unset; system default compiler | Yes | Yes |
+| Toolchain selection | `ASCEND_HOME_PATH` | Points to the CANN Toolkit root. Source the toolkit's `set_env.sh` before starting Python. Triton Ascend uses this directory to locate headers and libraries for building launcher extensions and to find CANN version files. | Set by `set_env.sh` | Yes | Yes |
 | Toolchain selection | `TRITON_NPU_COMPILER_PATH` | Supplies a fallback NPU compiler tool directory when packaged tools and `PATH` lookup fail. | Unset | Yes | Yes |
 | Toolchain selection | `TRITON_BUILD_DIR` | Searches this directory's `bin/` for `triton-opt` and `triton-mlir-opt`, after packaged tools and before `PATH`. | Unset | Yes | Yes |
 
 ### triton.knobs Interface
 
-`triton.knobs` is the typed configuration interface introduced in upstream Triton 3.4: descriptor fields correspond to environment variables, and a few entries are Python objects (such as callbacks) that have no corresponding environment variable and can only be set in-process. If you only need to configure a setting once before startup, set the environment variable directly. Use `triton.knobs` when you need to read the current value in-process, change a setting temporarily, or restore it by scope. Upstream groups are provided directly by `triton.knobs`; Triton-Ascend adds the `triton.knobs.ascend` group in Triton 3.6. It becomes available once the Ascend backend is imported.
+`triton.knobs` is the typed configuration interface introduced in upstream Triton 3.4: descriptor fields correspond to environment variables, and a few entries are Python objects (such as callbacks) that have no corresponding environment variable and can only be set in-process. If you only need to configure a setting once before startup, set the environment variable directly. Use `triton.knobs` when you need to read the current value in-process, change a setting temporarily, or restore it by scope. Upstream groups are provided directly by `triton.knobs`; Triton Ascend adds the `triton.knobs.ascend` group in Triton 3.6. It becomes available once the Ascend backend is imported.
 
 #### Quick start
 
@@ -133,7 +135,7 @@ The table below lists each configuration group by purpose; the fields of each gr
 
 | Field | Environment variable | Default | Value range | Description |
 |-------|----------------------|---------|-------------|-------------|
-| `enable_sanitizer` | `TRITON_ENABLE_SANITIZER` | `False` | `True` / `False` | Passes the sanitizer switch to the Ascend NPU compiler. |
+| `enable_sanitizer` | `TRITON_ENABLE_SANITIZER` | `False` | `True` / `False` | Passes the sanitizer switch to the Ascend NPU compiler. On Atlas A2 products/Atlas A3 products, launch the script with `mssanitizer` when running a statically instrumented kernel. |
 | `print_ub_bits` | `ENABLE_PRINT_UB_BITS` | `False` | `True` / `False` | Requests the number of occupied UB bits from the compiler. |
 | `memory_display` | `TRITON_MEMORY_DISPLAY` | `False` | `True` / `False` | Requests compiler memory-usage output. |
 | `npu_compiler_path` | `TRITON_NPU_COMPILER_PATH` | `None` | Directory path / `None` | Fallback NPU compiler tool directory used only when packaged tools and `PATH` lookup fail. |
@@ -156,7 +158,7 @@ The table below lists each configuration group by purpose; the fields of each gr
 | `dump_ir_extract_di_local_variables` | `LLVM_EXTRACT_DI_LOCAL_VARIABLES` | `False` | `True` / `False` | Requests debug-variable information from the BiSheng compiler. |
 | `store_binary_only` | `TRITON_STORE_BINARY_ONLY` | `False` | `True` / `False` | Writes only `cubin`/`hsaco`/`json` artifacts, not intermediate IR; the Ascend binary extension is `npubin`, which is not in that list. |
 | `always_compile` | `TRITON_ALWAYS_COMPILE` | `False` | `True` / `False` | Ignores compilation cache hits and recompiles kernels. |
-| `use_ir_loc` | `USE_IR_LOC` | `None` | `None`, a stage name (such as `"ttir"`), or a source-location snapshot | Rebuilds locations from the line numbers of the specified stage's IR file. |
+| `use_ir_loc` | `USE_IR_LOC` | `None` | `None` or `"ttir"` | Rebuilds locations from TTIR file line numbers. Compiling directly from a text IR file can also create an input-file location snapshot. The values `ttadapter` and `npubin` are unsupported. |
 | `enable_asan` | `TRITON_ENABLE_ASAN` | `False` | `True` / `False` | Not supported on Ascend. |
 | `disable_line_info` | `TRITON_DISABLE_LINE_INFO` | `False` | `True` / `False` | Omits line information from the BiSheng request. The Ascend backend reads this variable directly and treats it as `True` when unset. |
 | `front_end_debugging` | `TRITON_FRONT_END_DEBUGGING` | `False` | `True` / `False` | Preserves the original Python traceback for frontend errors. |
@@ -210,7 +212,7 @@ The table below lists each configuration group by purpose; the fields of each gr
 | Field | Environment variable | Default | Value range | Description |
 |-------|----------------------|---------|-------------|-------------|
 | `fp32_default` | `TRITON_F32_DEFAULT` | `None` | `None`, `"ieee"`, `"hf32"`, `"tf32"` (mapped to `hf32`) | Default FP32 input precision for `tl.dot`; `None` uses the backend default `ieee`. |
-| `default_fp_fusion` | `TRITON_DEFAULT_FP_FUSION` | `True` | `True` / `False` | Whether floating-point operation fusion is allowed by default. |
+| `default_fp_fusion` | `TRITON_DEFAULT_FP_FUSION` | `True` | `True` / `False` | Only the NVIDIA and AMD backends read this setting as the default for `enable_fp_fusion`. Ascend accepts `enable_fp_fusion` as a compatibility field with no effect on floating-point fusion. For pure-SIMT FMA control on Ascend 950, see `disable_fma`. |
 
 <a id="knobs-build"></a>
 
@@ -261,22 +263,21 @@ See the [Autotune Guide](./autotune_guide.md) for how to use the candidate confi
 The table lists Ascend backend defaults and notes any different `triton.Config` defaults. `None` usually leaves the decision to the backend or toolchain.
 
 - **Normal path**: `compile_mode="simd"` or `"simd_simt_template"`.
-- **Pure SIMT only**: `compile_mode="simt_only"`, available only on 950.
-- **Requires active DynamicCV**: the compiler has successfully applied [DynamicCV pipelining](./architecture_design_and_core_features.md#dynamic-cv-pipeline), meaning `enable_dynamic_cv_pipeline=True` is enabled on the 950 normal path and no fallback has occurred.
+- **Pure SIMT only**: `compile_mode="simt_only"`, available only on Ascend 950PR&950DT products.
+- **Requires active DynamicCV**: the compiler has successfully applied [DynamicCV pipelining](./architecture_design_and_core_features.md#dynamic-cv-pipeline), meaning `enable_dynamic_cv_pipeline=True` is enabled on the Ascend 950PR&950DT products normal path and no fallback has occurred.
 
-| Category | Compiler option | Description | Default / values | A2/A3 | 950 |
+| Category | Compiler option | Description | Default / values | Atlas A2 products/Atlas A3 products | Ascend 950PR&950DT products |
 |----------|-----------------|-------------|------------------|-------|-----|
 | Shared Triton | `debug` | Enables device assertions and compilation debugging. Under JIT, enabling either this option or `TRITON_DEBUG` enables debugging. | `False`; boolean | Yes | Yes |
 | Shared Triton | `sanitize_overflow` | Enables integer-overflow checks implemented with device assertions; also requires `debug`. | `True`; boolean | Yes | Yes |
 | Shared Triton | `num_stages` | Setting `1` disables automatic multi-buffering; other values use automatic mode without specifying a buffer count per level. | When `multibuffer_mode` is unset: backend `2`, `triton.Config` `3`; integer | Yes | Normal path |
 | Shared Triton | `num_warps` | Sets the warp count for pure-SIMT compilation. | Backend `32`; `triton.Config` `4`; positive integer | — | Pure SIMT only |
 | Shared Triton | `ir_override` | Replaces a compilation-stage artifact with a file of the same extension. | `None`; file path | Yes | Yes |
-| Compilation mode and graph optimization | `compile_mode` | `simd` uses SIMD; `simd_simt_template` uses SIMD on A2/A3 and enables template-SIMT subpaths on 950; `simt_only` uses pure SIMT. | `"simd_simt_template"`; also `"simd"`, `"simt_only"` | First two | All three |
+| Compilation mode and graph optimization | `compile_mode` | `simd` uses SIMD; `simd_simt_template` uses SIMD on Atlas A2 products/Atlas A3 products and enables template-SIMT subpaths on Ascend 950PR&950DT products; `simt_only` uses pure SIMT. | `"simd_simt_template"`; also `"simd"`, `"simt_only"` | First two | All three |
 | Compilation mode and graph optimization | `enable_graph_optimize` | Controls TTIR Graph Optimization. | `True`; boolean | Yes | Yes |
 | Multibuffering | `multibuffer` | Controls the automatic multi-buffering master switch; `num_stages=1` also turns it off. | `True`; boolean | Yes | Normal path |
 | Multibuffering | `multibuffer_mode` | Sets multi-buffer slot counts for `gm`, `l1`, `l0c`, and `ub`; `1` disables multi-buffering at that level, and values greater than `1` specify the slot count. Controlled by `multibuffer`; cannot be explicitly combined with `num_stages`. | `None`; a dictionary containing all four levels, with positive signed 32-bit integer values | Yes | Normal path |
 | Multibuffering | `set_workspace_multibuffer` | Sets workspace multi-buffering level. With explicit `multibuffer_mode` and `gm>1`, NPU IR overrides this value with the GM slot count. | `None`; compiler-defined integer | Yes | Normal path |
-| Synchronization | `sync_solver` | Controls the HIVM graph sync solver. | `None`; boolean | Yes | Normal path |
 | Synchronization | `unit_flag` | Controls HIVM unit-flag synchronization. | `None`; boolean | Yes | Normal path |
 | Synchronization | `inject_barrier_all` | Controls automatic barrier injection. | `None`; boolean | Yes | Normal path |
 | Synchronization | `inject_block_all` | Controls automatic block synchronization injection. | `None`; boolean | Yes | Normal path |
@@ -286,7 +287,7 @@ The table lists Ascend backend defaults and notes any different `triton.Config` 
 | Scheduling and pipelines | `tile_mix_vector_loop` | Sets the Vector loop split count. | `None`; integer | Yes | — |
 | Scheduling and pipelines | `tile_mix_cube_loop` | Sets the Cube loop split count. | `None`; integer | Yes | — |
 | Scheduling and pipelines | `enable_mixed_cv` | Controls the NPU compiler's mixed-CV path. | `None`; boolean | — | Normal path |
-| Scheduling and pipelines | `enable_dynamic_cv_pipeline` | Enables [DynamicCV pipelining](./architecture_design_and_core_features.md#dynamic-cv-pipeline) on 950. When applied, it sets `set_workspace_multibuffer=0`, `enable_mixed_cv=True`, and `disable_auto_inject_block_sync=True`. If the optimization cannot be applied, the compiler restores these options to their original values and continues compilation. | `None`, resolved by target: A2/A3 `False`, 950 `True`; boolean | — | Normal path |
+| Scheduling and pipelines | `enable_dynamic_cv_pipeline` | Enables [DynamicCV pipelining](./architecture_design_and_core_features.md#dynamic-cv-pipeline) on Ascend 950PR&950DT products. When applied, it sets `set_workspace_multibuffer=0`, `enable_mixed_cv=True`, and `disable_auto_inject_block_sync=True`. If the optimization cannot be applied, the compiler restores these options to their original values and continues compilation. | `None`, resolved by target: Atlas A2 products/Atlas A3 products `False`, Ascend 950PR&950DT products `True`; boolean | — | Normal path |
 | Scheduling and pipelines | `buf_slot_num_of_veccore` | Sets Vector-core-local buffer slots. | `None`; integer | — | Requires active DynamicCV |
 | Scheduling and pipelines | `buf_slot_num_of_crosscore` | Sets cross-core buffer slots. | `None`; integer | — | Requires active DynamicCV |
 | Scheduling and pipelines | `buf_slot_num_of_gm` | Sets GM load buffer slots. | `None`; integer | — | Requires active DynamicCV |
@@ -301,12 +302,12 @@ The table lists Ascend backend defaults and notes any different `triton.Config` 
 | Operator optimization | `enable_vf_stack_limit` | Limits fusion based on vector function (VF) stack-usage estimates during BiShengIR compilation to reduce the risk of stack overflow. | `False`; boolean | — | Normal path |
 | Operator optimization | `hfusion_enable_multiple_consumer_fusion` | Controls multiple-consumer HFusion. | `None`; boolean | — | Normal path |
 | Operator optimization | `enable_hivm_batch_matmul` | Enables batch matmul in BiShengIR compilation. | `False`; boolean | — | Normal path |
-| Operator optimization | `auto_vectorize_v2_max_fused_ops_num` | Sets the AutoVectorizeV2 fused-op limit. | `None`; integer | — | Normal path |
-| Operator optimization | `prevec_max_fused_ops_num` | Sets the pre-vectorization fused-op limit. | `None`; integer | — | Normal path |
-| Pure SIMT | `simt_optimization_mode` | Sets the pure-SIMT multi-digit optimization mode. Explicit values on A2/A3 or the 950 normal path emit a `UserWarning` and are ignored. | `0`; toolchain-defined integer | — | Pure SIMT only |
-| Pure SIMT | `shared_mem_dynamic_size` | Sets pure-SIMT dynamic shared memory size. | `122880` bytes; integer byte count | — | Pure SIMT only |
+| Operator optimization | `auto_vectorize_v2_max_fused_ops_num` | Sets the maximum number of operations fused by AutoVectorizeV2. | `None` (default) or a signed 32-bit integer. `None` and negative values use the pass default. Values of `0` or greater set the limit explicitly. | — | Normal path |
+| Operator optimization | `prevec_max_fused_ops_num` | Limits the number of elementwise operations fused during pre-vectorization. | `None` (default) or a signed 32-bit integer. Positive values set the limit. `None`, `0`, and negative values leave this limit unset. | — | Normal path |
+| Pure SIMT | `simt_optimization_mode` | Sets the pure-SIMT multi-digit optimization mode. Explicit values on Atlas A2 products/Atlas A3 products or the Ascend 950PR&950DT products normal path emit a `UserWarning` and are ignored. | `0`; toolchain-defined integer | — | Pure SIMT only |
+| Pure SIMT | `shared_mem_dynamic_size` | Sets pure-SIMT dynamic shared memory size. | Uses `122880` bytes when omitted or set to `None`. Explicit values must be integers from `122880` to `221184` bytes, inclusive. | — | Pure SIMT only |
 | Pure SIMT | `disable_fma` | Disables FMA optimization on the pure-SIMT path. | `False`; boolean | — | Pure SIMT only |
-| Pure SIMT | `superblock_factor` | Sets the pure-SIMT superblock factor when automatic block mapping is active and row coalescing has not applied. | `1`; passed when greater than `1` | — | Pure SIMT only |
+| Pure SIMT | `superblock_factor` | Sets the pure-SIMT superblock factor. The backend forwards values greater than `1` when automatic block mapping is active and row coalescing has not applied. | A power of two greater than or equal to `1`. The default `1` disables superblocking. | — | Pure SIMT only |
 
 <a id="compiler-option-cleanup-and-compatibility"></a>
 
@@ -314,7 +315,7 @@ The table lists Ascend backend defaults and notes any different `triton.Config` 
 
 The legacy compiler options listed below are accepted only during the compatibility period. **Once these options are fully removed in a future release, passing them through kernel launch arguments or `triton.Config` will cause an error.** Migrate or remove them as described below before upgrading.
 
-Renamed and deprecated settings handled by Triton-Ascend emit a `FutureWarning`, once per name per process. NPU IR emits the deprecation diagnostics for legacy multibuffer options.
+Renamed and deprecated settings handled by Triton Ascend emit a `FutureWarning`, once per name per process. NPU IR emits the deprecation diagnostics for legacy multibuffer options.
 
 ### Migrating Legacy Multibuffer Options
 
@@ -324,7 +325,7 @@ NPU IR deprecates the following three options. Their legacy behavior remains eff
 |---------------|--------------------------------------------|
 | `limit_auto_multi_buffer_only_for_local_buffer` | `True` corresponds to `gm=1`, disabling GM multi-buffering. |
 | `limit_auto_multi_buffer_of_local_buffer` | `"no-l0c"` corresponds to `l0c=1`; `"no-limit"` corresponds to `l0c>1`. |
-| `limit_auto_multi_buffer_buffer` | On the 950 normal path: `"only-cube"` corresponds to `ub=1`; `"only-vector"` corresponds to `l1=1` and `l0c=1`; `"no-limit"` corresponds to `l1>1` and `ub>1`. |
+| `limit_auto_multi_buffer_buffer` | On the Ascend 950PR&950DT products normal path: `"only-cube"` corresponds to `ub=1`; `"only-vector"` corresponds to `l1=1` and `l0c=1`; `"no-limit"` corresponds to `l1>1` and `ub>1`. |
 
 For example, to enable double-buffering only for L1:
 
@@ -340,10 +341,8 @@ Replace the following old names with the corresponding names or values:
 |-----------------|-------------------------|------------------------|
 | `force_simt_only` | `compile_mode="simt_only"` | `True` overrides an existing `compile_mode`; `False` leaves the mode unchanged. This option takes precedence when both legacy force switches are `True`. |
 | `force_simt_template` | `compile_mode="simd_simt_template"` | `True` overrides an existing `compile_mode`; `False` leaves the mode unchanged. |
-| `intra_cache_num` | `buf_slot_num_of_veccore` | Preserves the value; the new name wins when both names are supplied. |
-| `inter_cache_num` | `buf_slot_num_of_crosscore` | Preserves the value; the new name wins when both names are supplied. |
 | `load_cache_num` | `buf_slot_num_of_gm` | Preserves the value; the new name wins when both names are supplied. |
-| `enable_bishengir_simt_optimization` | `simt_optimization_mode` | Preserves the value; the new name wins when both names are supplied. Effective only on the 950 pure-SIMT path. |
+| `enable_bishengir_simt_optimization` | `simt_optimization_mode` | Preserves the value; the new name wins when both names are supplied. Effective only on the Ascend 950PR&950DT products pure-SIMT path. |
 
 The compatibility value `compile_mode="unstructured_in_simt"` is equivalent to `compile_mode="simd_simt_template"` and remains accepted without a `FutureWarning`. Use `simd_simt_template` in new code.
 
@@ -381,6 +380,8 @@ Remove the following options from kernel launch arguments and `triton.Config`; t
 | `graph_optimize_ub_capacity_bytes` | The Graph Optimization UB budget is derived from the target product. |
 | `grid_num_tiles` | The backend injects this value automatically from a static grid. |
 | `has_auto_blockify_blacklist_op` | The compiler derives the safety marker by scanning TTIR. |
+| `inter_cache_num` | Set `buf_slot_num_of_crosscore` directly. |
+| `intra_cache_num` | Set `buf_slot_num_of_veccore` directly. |
 | `kernel_name` | The kernel name is derived from TTIR. |
 | `llvm_version` | No replacement. |
 | `mix_mode` | Derived automatically by the compiler. |
@@ -389,6 +390,7 @@ Remove the following options from kernel launch arguments and `triton.Config`; t
 | `parallel_mode` | Parallel mode is derived from `compile_mode` and Linalg IR. |
 | `storage_align` | No replacement. |
 | `stream` | Execution streams are managed by the runtime and driver. |
+| `sync_solver` | Synchronization uses the NPU compiler defaults on Atlas A2 products/Atlas A3 products and Ascend 950PR&950DT products. |
 | `use_bytecode` | The bytecode pipeline is always enabled by the backend. |
 | `vf_merge_level` | The backend default VF merge level is used. |
 | `warp_size` | The Ascend backend fixes the warp size to 32. |

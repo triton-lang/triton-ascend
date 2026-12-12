@@ -35,6 +35,7 @@ from triton.language.core import (
     float8e4nv,
     float8e5,
     int8,
+    int32,
     uint8,
     float16,
     bfloat16,
@@ -287,13 +288,14 @@ def mmad_l0(a, b, acc, *, m, n, k, bias=None, clear_accum=False, disable_gemv=Tr
             _semantic=None):
     """Multiplies physical L0 tiles into L0C using A5 ``hivm.hir.mmadL0``.
 
-    :param a: FP16 or BF16 L0A zN buffer with shape ``(k//16, m//16, 16, 16)``.
+    :param a: L0A zN buffer of shape (k//C0, m//16, 16, C0).
+        C0 is 16 for FP16/BF16 and 32 for INT8. K must be divisible by C0.
     :type a: tla.buffer
-    :param b: FP16 or BF16 L0B nZ buffer with shape ``(k//16, n//16, 16, 16)``.
+    :param b: L0B nZ buffer of shape (k//C0, n//16, 16, C0).
         Must have the same dtype as ``a``; mixed FP16/BF16 inputs are rejected.
         This differs from the physical L1 B layout used by :func:`mmad`.
     :type b: tla.buffer
-    :param acc: FP32 L0C buffer with shape ``(n//16, m//16, 16, 16)``.
+    :param acc: FP32 (INT32 for INT8 inputs) L0C buffer with shape ``(n//16, m//16, 16, 16)``.
     :type acc: tla.buffer
     :param m: Compile-time M extent, a multiple of 16 in ``[16, 2048]``.
     :type m: int
@@ -311,8 +313,8 @@ def mmad_l0(a, b, acc, *, m, n, k, bias=None, clear_accum=False, disable_gemv=Tr
     :type clear_accum: bool or scalar tl.tensor of dtype tl.int1
     :param disable_gemv: Compile-time bool. The A5 implementation requires True.
     :type disable_gemv: bool
-    :param unit_flag_ctrl: Compile-time UnitFlag mode. Only None (attribute
-        absent) or ``tla.UnitFlagMode.DISABLED`` (0) is supported on A5.
+    :param unit_flag_ctrl: Compile-time UnitFlag mode. None/0 for all types; INT8 also
+        supports modes 2/3 on Ascend950.
     :type unit_flag_ctrl: tla.UnitFlagMode, int or None
     :return: None. The result is stored in ``acc``.
     :rtype: None
@@ -338,12 +340,19 @@ def mmad_l0(a, b, acc, *, m, n, k, bias=None, clear_accum=False, disable_gemv=Tr
     for name, extent in (("m", m), ("n", n), ("k", k)):
         if type(extent) is not int or not 16 <= extent <= 2048 or extent % 16:
             raise ValueError(f"tla.cube.mmad_l0 {name} must be a compile-time multiple of 16 in [16, 2048]")
-    _check_mmad_l0_buffer(a, "a", "l0a", (float16, bfloat16), (k // 16, m // 16, 16, 16), 64 * 1024, 512)
-    _check_mmad_l0_buffer(b, "b", "l0b", (float16, bfloat16), (k // 16, n // 16, 16, 16), 64 * 1024, 512)
+    i8 = isinstance(a, buffer) and a.dtype == int8
+    c0 = 32 if i8 else 16
+    dtype = int8 if i8 else (float16, bfloat16)
+    if i8 and k % 32:
+        raise ValueError("tla.cube.mmad_l0 int8 requires K divisible by 32")
+    _check_mmad_l0_buffer(a, "a", "l0a", dtype, (k // c0, m // 16, 16, c0), 64 * 1024, 512)
+    _check_mmad_l0_buffer(b, "b", "l0b", dtype, (k // c0, n // 16, 16, c0), 64 * 1024, 512)
     if a.dtype != b.dtype:
-        raise ValueError("tla.cube.mmad_l0 a and b must have same dtype (FP16 or BF16)")
-    _check_mmad_l0_buffer(acc, "acc", "l0c", float32, (n // 16, m // 16, 16, 16), 256 * 1024, 1024)
+        raise ValueError("tla.cube.mmad_l0 a and b must have same dtype")
+    _check_mmad_l0_buffer(acc, "acc", "l0c", int32 if i8 else float32, (n // 16, m // 16, 16, 16), 256 * 1024, 1024)
     bias = _unwrap_if_constexpr(bias)
+    if i8 and bias is not None:
+        raise ValueError("tla.cube.mmad_l0 int8 does not support bias")
     if bias is not None:
         _check_mmad_l0_buffer(bias, "bias", "bt", float32, (n, ), 4 * 1024, 64)
     clear_accum = _unwrap_if_constexpr(clear_accum)
@@ -359,8 +368,9 @@ def mmad_l0(a, b, acc, *, m, n, k, bias=None, clear_accum=False, disable_gemv=Tr
     if not disable_gemv:
         raise ValueError("tla.cube.mmad_l0 on A5 requires disable_gemv=True")
     unit_flag_ctrl, _ = _unit_flag_args(unit_flag_ctrl, None)
-    if unit_flag_ctrl not in (None, 0):
-        raise ValueError("tla.cube.mmad_l0 on A5 supports only DISABLED unit_flag_ctrl")
+    allowed_flags = (None, 0, 2, 3) if i8 else (None, 0)
+    if unit_flag_ctrl not in allowed_flags:
+        raise ValueError(f"tla.cube.mmad_l0 unit_flag_ctrl must be one of {allowed_flags}")
     _semantic.builder.create_hivm_mmadl0(a.handle, b.handle, acc.handle, init_condition=init_condition, real_m=m,
                                          real_k=k, real_n=n, bias=None if bias is None else bias.handle,
                                          disable_gemv=disable_gemv, unit_flag_ctrl=unit_flag_ctrl)

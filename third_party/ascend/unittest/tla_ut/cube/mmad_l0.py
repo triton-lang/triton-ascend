@@ -248,6 +248,38 @@ def test_ir_invalid_dtypes(a_dtype, b_dtype, acc_dtype, message):
 
 
 @tla.jit
+def int8_l0(K: tl.constexpr, UNIT: tl.constexpr):
+    with tla.scope.cube():
+        lhs = tla.alloc((2, 2, 16, 32), tl.int8, space="l1")
+        rhs = tla.alloc((2, 4, 16, 32), tl.int8, space="l1")
+        a = tla.alloc((2, 2, 16, 32), tl.int8, space="l0a")
+        b = tla.alloc((2, 4, 16, 32), tl.int8, space="l0b")
+        acc = tla.alloc((4, 2, 16, 16), tl.int32, space="l0c")
+        tla.copy_l1_to_l0(lhs, a)
+        tla.copy_l1_to_l0(rhs, b)
+        tla.cube.mmad_l0(a, b, acc, m=32, n=64, k=K, clear_accum=True, unit_flag_ctrl=UNIT)
+
+
+@pytest.mark.parametrize("unit", [None, 0, 2, 3])
+def test_ir_int8(unit):
+    module, _ = compile_offline(int8_l0, {}, dict(K=64, UNIT=unit), options=A5Options())
+    op, = mmad_ops(str(module))
+    assert "memref<2x2x16x32xi8," in op
+    assert "memref<2x4x16x32xi8," in op
+    assert "memref<4x2x16x16xi32," in op
+    if unit is None:
+        assert "unit_flag_mode" not in op
+    else:
+        assert f"unit_flag<{tla.UnitFlagMode(unit).name}>" in op
+
+
+@pytest.mark.parametrize("k,unit,message", [(48, 0, "K divisible by 32"), (64, 1, "unit_flag_ctrl")])
+def test_ir_invalid_int8(k, unit, message):
+    with pytest.raises(CompilationError, match=message):
+        compile_offline(int8_l0, {}, dict(K=k, UNIT=unit), options=A5Options())
+
+
+@tla.jit
 def l0_compact_subviews(A, B, C):
     with tla.scope.cube():
         a = tla.subview(A, (3, 0, 0, 0), (3, 2, 16, 16))

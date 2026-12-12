@@ -1,6 +1,7 @@
 import contextlib
 import json
 import os
+import subprocess
 import sys
 import warnings
 from pathlib import Path
@@ -285,6 +286,100 @@ def test_compile_mode_env_enables_costmodel_without_launch_options(monkeypatch, 
     assert options.auto_simt_scope_mode == "auto"
     assert options.auto_simt_scope_dump == "./test_costmodel.json"
     assert raw == original
+
+
+@pytest.mark.parametrize(
+    "enabled, failure_stage, scope_mode, retry_fails, expect_retry",
+    [
+        (None, "npubin", "auto", False, False),
+        (True, "ttadapter", "auto", False, True),
+        (True, "npubin", "auto", False, True),
+        (True, "npubin", "auto", True, True),
+        (True, "npubin", "report", False, False),
+    ],
+)
+def test_costmodel_compile_fallback(monkeypatch, tmp_path, enabled, failure_stage, scope_mode, retry_fails,
+                                    expect_retry):
+    from triton.compiler import compiler as core_compiler
+    from triton.compiler.errors import MLIRCompilationError
+
+    monkeypatch.setenv("TRITON_ASCEND_COMPILE_MODE", "simd_simt")
+    monkeypatch.setenv("TRITON_ASCEND_AUTO_SIMT_SCOPE", scope_mode)
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path))
+    monkeypatch.setenv("LLVM_EXTRACT_DI_LOCAL_VARIABLES", "0")
+
+    attempts = []
+    primary_error = (RuntimeError("PassManager::run failed")
+                     if failure_stage == "ttadapter" else subprocess.CalledProcessError(1, ["bishengir-compile"]))
+    fallback_error = subprocess.CalledProcessError(2, ["bishengir-compile"])
+
+    class Source(core_compiler.ASTSource):
+
+        def __init__(self):
+            self.name = "costmodel_fallback"
+            self.language = core_compiler.Language.TRITON
+            self.ext = "ttir"
+
+        def hash(self):
+            return self.name
+
+        def make_ir(self, target, options, codegen_fns, module_map, context):
+            attempts.append(options.compile_mode)
+            return "fresh TTIR"
+
+    def lower(module, metadata, options, **kwargs):
+        assert module == "fresh TTIR"
+        if options.compile_mode == "simd_simt":
+            if failure_stage == "ttadapter":
+                raise primary_error
+            metadata["auto_simt_effective_kind"] = "all_simt_only"
+            metadata["force_simt_only"] = True
+            metadata["is_pure_simt"] = True
+        else:
+            assert options.auto_simt_scope_mode == "off"
+            assert not options.enable_costmodel_compile_fallback
+            assert "auto_simt_effective_kind" not in metadata
+            assert metadata["force_simt_only"] is False
+            assert metadata["is_pure_simt"] is False
+        return f"{options.compile_mode} IR"
+
+    def compile_simt(module, metadata, options):
+        assert module == "simd_simt IR"
+        raise primary_error
+
+    def compile_template(module, metadata, options):
+        assert module == "simd_simt_template IR"
+        if retry_fails:
+            raise fallback_error
+        metadata.update(name="costmodel_fallback", tensor_kinds=[])
+        return b"template binary"
+
+    monkeypatch.setattr(compiler, "get_cann_version_file_hash", lambda: "test-cann")
+    monkeypatch.setattr(compiler, "make_ttir", lambda module, metadata, options: module)
+    monkeypatch.setattr(compiler, "ttir_to_linalg", lower)
+    monkeypatch.setattr(compiler, "ttir_to_npubin", compile_simt)
+    monkeypatch.setattr(compiler, "linalg_to_bin_enable_npu_compile_910_95", compile_template)
+
+    target = GPUTarget("npu", "Ascend950PR_9579", 32)
+    raw = {} if enabled is None else {"enable_costmodel_compile_fallback": enabled}
+    if not expect_retry or retry_fails:
+        with pytest.raises(MLIRCompilationError) as exc:
+            core_compiler.compile(Source(), target, raw)
+        assert exc.value.stage_name == "ConvertLinalgIRToBinary"
+        assert exc.value.__cause__ is (fallback_error if retry_fails else primary_error)
+        if retry_fails:
+            assert fallback_error.__context__ is primary_error
+    else:
+        compiled = core_compiler.compile(Source(), target, raw)
+        assert compiled.metadata.compile_mode == "simd_simt_template"
+        assert compiled.kernel == b"template binary"
+        assert compiled.hash == compiled.metadata.hash
+        monkeypatch.setenv("TRITON_ASCEND_COMPILE_MODE", "simd_simt_template")
+        cached = core_compiler.compile(Source(), target, {"auto_simt_scope_mode": "off"})
+        assert cached.hash == compiled.hash
+        assert cached.kernel == compiled.kernel
+
+    assert attempts == (["simd_simt", "simd_simt_template"] if expect_retry else ["simd_simt"])
 
 
 @pytest.mark.parametrize("env_mode", [None, ""])

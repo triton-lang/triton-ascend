@@ -644,7 +644,7 @@ index c572f81e3..4b4332368 100644
  
  
 diff --git a/python/triton/compiler/compiler.py b/python/triton/compiler/compiler.py
-index d4872a463..86348211d 100644
+index d4872a4..7f7309f 100644
 --- a/python/triton/compiler/compiler.py
 +++ b/python/triton/compiler/compiler.py
 @@ -10,12 +10,16 @@ from ..runtime.autotuner import OutOfResources
@@ -664,7 +664,7 @@ index d4872a463..86348211d 100644
  
  # - ^\s*tt\.func\s+ : match the start of the string, any leading whitespace, the keyword func,
  #    and any following whitespace
-@@ -223,6 +227,26 @@ class CompileTimer:
+@@ -223,7 +227,32 @@ class CompileTimer:
          )
  
  
@@ -689,9 +689,34 @@ index d4872a463..86348211d 100644
 +
 +
  def compile(src, target=None, options=None, _env_vars=None):
++    return _compile(src, target, options, _env_vars)
++
++
++def _compile(source, target, options, env_vars, *, retry_options=None):
++    src = source
      compilation_listener = knobs.compilation.listener
      if compilation_listener:
-@@ -266,7 +290,8 @@ def compile(src, target=None, options=None, _env_vars=None):
+         timer = CompileTimer()
+@@ -239,10 +268,15 @@ def compile(src, target=None, options=None, _env_vars=None):
+         context = ir.context()
+         src = IRSource(src, context, backend)
+ 
+-    extra_options = src.parse_options()
+-    options = backend.parse_options(dict(options or dict(), **extra_options))
++    # A retry has already resolved its backend options, including overrides
++    # that apply to this attempt only.
++    if retry_options is None:
++        extra_options = src.parse_options()
++        options = backend.parse_options(dict(options or dict(), **extra_options))
++    else:
++        options = retry_options
+     # create cache manager
+-    env_vars = get_cache_invalidating_env_vars() if _env_vars is None else _env_vars
++    env_vars = get_cache_invalidating_env_vars() if env_vars is None else env_vars
+     key = get_cache_key(src, backend, options, env_vars=env_vars)
+     hash = hashlib.sha256(key.encode("utf-8")).hexdigest()
+     fn_cache_manager = get_cache_manager(hash)
+@@ -266,7 +300,8 @@ def compile(src, target=None, options=None, _env_vars=None):
          # cache hit!
          res = CompiledKernel(src, metadata_group, hash)
          if compilation_listener:
@@ -701,7 +726,7 @@ index d4872a463..86348211d 100644
                  src=src,
                  metadata=res.metadata._asdict(),
                  metadata_group=metadata_group,
-@@ -321,7 +346,25 @@ def compile(src, target=None, options=None, _env_vars=None):
+@@ -321,7 +356,31 @@ def compile(src, target=None, options=None, _env_vars=None):
      if compilation_listener:
          timer.finished_ir_initialization()
      for ext, compile_ir in list(stages.items())[first_stage:]:
@@ -709,6 +734,12 @@ index d4872a463..86348211d 100644
 +        try:
 +            next_module = compile_ir(module, metadata)
 +        except Exception as e:
++            if retry_options is None:
++                get_fallback_options = getattr(backend, "get_compile_fallback_options", None)
++                if get_fallback_options is not None:
++                    fallback = get_fallback_options(options, ext, e, metadata)
++                    if fallback is not None:
++                        return _compile(source, target, None, env_vars, retry_options=fallback)
 +            if (ext == "ttadapter"):
 +                stage_name = "ConvertTritonIRToLinalgIR"
 +            elif (ext == "npubin"):
@@ -728,7 +759,7 @@ index d4872a463..86348211d 100644
          ir_filename = f"{file_name}.{ext}"
          if fn_override_manager is None:
              # Users can override kernels at scale by setting `ir_override` in autotune config
-@@ -331,8 +378,8 @@ def compile(src, target=None, options=None, _env_vars=None):
+@@ -331,8 +390,8 @@ def compile(src, target=None, options=None, _env_vars=None):
          elif full_name := fn_override_manager.get_file(ir_filename):
              print(f"\nOverriding kernel with file {full_name}")
              next_module = parse(full_name, ext, context)
@@ -739,7 +770,7 @@ index d4872a463..86348211d 100644
              metadata_group[ir_filename] = fn_cache_manager.put(next_module, ir_filename)
          if fn_dump_manager is not None:
              fn_dump_manager.put(next_module, ir_filename)
-@@ -354,8 +401,8 @@ def compile(src, target=None, options=None, _env_vars=None):
+@@ -354,8 +413,8 @@ def compile(src, target=None, options=None, _env_vars=None):
  
      # notify any listener
      if compilation_listener:
@@ -750,7 +781,7 @@ index d4872a463..86348211d 100644
      # return handle to compiled kernel
      return CompiledKernel(src, metadata_group, hash)
  
-@@ -402,7 +449,9 @@ def _raise_error(err, *args, **kwargs):
+@@ -402,7 +461,9 @@ def _raise_error(err, *args, **kwargs):
  
  
  class CompiledKernel:
@@ -761,7 +792,7 @@ index d4872a463..86348211d 100644
      def __init__(self, src, metadata_group, hash):
          from collections import namedtuple
          metadata_path = next((Path(p) for c, p in metadata_group.items() if c.endswith(".json")))
-@@ -432,8 +483,33 @@ class CompiledKernel:
+@@ -432,8 +493,33 @@ class CompiledKernel:
          self.module = None
          self.function = None
          self._run = None
@@ -795,7 +826,7 @@ index d4872a463..86348211d 100644
          if self.module is not None:
              return
  
-@@ -459,20 +535,19 @@ class CompiledKernel:
+@@ -459,20 +545,19 @@ class CompiledKernel:
              max_tmem_size = 512  # tmem size in number of columns
              if self.metadata.tmem_size > max_tmem_size:
                  raise_(OutOfResources(self.metadata.tmem_size, max_tmem_size, "tensor memory"))

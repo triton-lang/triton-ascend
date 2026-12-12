@@ -24,6 +24,7 @@ import functools
 import hashlib
 import glob
 import json
+import logging
 import math
 import os
 import re
@@ -32,7 +33,7 @@ import shutil
 import subprocess
 import tempfile
 import warnings
-from dataclasses import InitVar, dataclass, field
+from dataclasses import InitVar, dataclass, field, replace
 from pathlib import Path
 from types import ModuleType
 from typing import Any, Dict, Optional, Tuple, Union
@@ -1231,6 +1232,10 @@ def _publish_route_transform_capability(metadata, opt) -> str:
     return capability_json
 
 
+class _CostModelRouteCompileError(RuntimeError):
+    pass
+
+
 def _run_cpp_simd_simt_costmodel(mod, metadata, opt, analysis_ttir_code: str = "") -> str:
     """Run native selection/materialization; Python only schedules the passes."""
     mode = opt.auto_simt_scope_mode
@@ -1284,7 +1289,7 @@ def _run_cpp_simd_simt_costmodel(mod, metadata, opt, analysis_ttir_code: str = "
     if not isinstance(superblock_factor, int) or superblock_factor < 1:
         superblock_factor = 1
     if not report or effective not in {"all_simd", "all_simt_only", "mixed_simd_simt", "backend_default"}:
-        raise RuntimeError("invalid native SIMD/SIMT costmodel result")
+        raise _CostModelRouteCompileError("invalid native SIMD/SIMT costmodel result")
     _apply_cpp_simd_simt_decision(metadata, effective, superblock_factor, report, int(opt.num_warps))
     return effective
 
@@ -1735,8 +1740,8 @@ def _parse_linalg_metadata(linalg: str, metadata: dict):
         metadata["auto_simt_scope_applied"] = applied
         if not applied and os.environ.get("TRITON_ASCEND_AUTO_SIMT_STRICT_VERIFY",
                                           "").strip().lower() in {"1", "true", "yes", "on"}:
-            raise RuntimeError("C++ costmodel selected mixed SIMD/SIMT, but lowering "
-                               f"reported {metadata['parallel_mode']!r}")
+            raise _CostModelRouteCompileError(
+                f"C++ costmodel selected mixed SIMD/SIMT, but lowering reported {metadata['parallel_mode']!r}")
     metadata["kernel_name"] = re.search(KERNEL_NAME_REGEX, linalg).group(1)
     # Check the function load_binary in npu_driver.py.
     metadata["name"] = metadata["kernel_name"]
@@ -2431,7 +2436,7 @@ _COMPILE_MODE_ALIASES = {
 }
 
 
-def _normalize_compile_mode(compile_mode, arch: str) -> str:
+def _normalize_compile_mode(compile_mode, arch: str, *, use_env_override: bool = True) -> str:
     """Validate and canonicalize the public compile-mode contract.
 
     ``simd_simt_template`` is the portable default: it retains the ordinary
@@ -2442,7 +2447,8 @@ def _normalize_compile_mode(compile_mode, arch: str) -> str:
     Ascend 950-only explicit compile mode.
     """
     # Preserve the process-wide override before validation and derived options.
-    compile_mode = os.environ.get("TRITON_ASCEND_COMPILE_MODE") or compile_mode
+    if use_env_override:
+        compile_mode = os.environ.get("TRITON_ASCEND_COMPILE_MODE") or compile_mode
     if compile_mode is None:
         # TorchNPU's Inductor path forwards None when the kernel config does
         # not record a compile mode; "unspecified" resolves to the default.
@@ -2474,6 +2480,7 @@ class NPUOptions:
     # GPUTarget.arch and never forwards a user-supplied compile option.
     arch: InitVar[str] = ""
     rule_mask: InitVar[int] = DEFAULT_GRAPH_OPTIMIZATION_RULE_MASK
+    _use_compile_mode_env: InitVar[bool] = field(default=True, kw_only=True)
     # This becomes compiler metadata, so its name must also be valid for the
     # namedtuple constructed by CompiledKernel on Python 3.10.
     target_arch: str = field(init=False, repr=False)
@@ -2597,6 +2604,8 @@ class NPUOptions:
     # Native AscendModel selection: Python only schedules the C++ passes.
     # Empty/"off" disables the route model; "auto" selects, "report" dumps.
     auto_simt_scope_mode: str = ""
+    # Retry a failed automatically selected route once with template lowering.
+    enable_costmodel_compile_fallback: bool = False
     auto_simt_scope_dump: str = ""
     auto_simt_model_profile: str = ""
     # Content digest is populated in __post_init__ so profile edits invalidate
@@ -2651,7 +2660,7 @@ class NPUOptions:
     stream: Optional[int] = field(default=None, init=False)
     use_bytecode: bool = field(default=False, init=False)
 
-    def __post_init__(self, arch, rule_mask):
+    def __post_init__(self, arch, rule_mask, _use_compile_mode_env):
         from triton.backends.ascend import _apply_ascend_patch
 
         if self.ir_override and self.ir_override.endswith((".mlirbc", ".bcmlir")):
@@ -2692,7 +2701,7 @@ class NPUOptions:
         if normalized_rule_mask != DEFAULT_GRAPH_OPTIMIZATION_RULE_MASK:
             object.__setattr__(self, "rule_mask", normalized_rule_mask)
 
-        compile_mode = str(_normalize_compile_mode(self.compile_mode, arch))
+        compile_mode = _normalize_compile_mode(self.compile_mode, arch, use_env_override=_use_compile_mode_env)
         object.__setattr__(self, "compile_mode", compile_mode)
 
         if compile_mode == "simt_only":
@@ -3125,7 +3134,7 @@ class AscendBackend(BaseBackend):
             option_names = {
                 name
                 for name, option_field in NPUOptions.__dataclass_fields__.items()
-                if option_field.init and name not in {"arch", "compile_on_910_95"}
+                if option_field.init and name not in {"arch", "compile_on_910_95", "_use_compile_mode_env"}
             }
             # Serialized NPUOptions include backend-only derived fields.  Use
             # those provenance markers instead of depending on every public
@@ -3187,6 +3196,41 @@ class AscendBackend(BaseBackend):
         buffer_ir.load_dialects(ctx)
         ascend_ir.load_dialects(ctx)
         ascend.load_dialects(ctx)
+
+    def get_compile_fallback_options(self, options, stage, error, metadata):
+        if (not options.enable_costmodel_compile_fallback or options.compile_mode != "simd_simt"
+                or options.auto_simt_scope_mode != "auto"):
+            return None
+
+        route = metadata.get("auto_simt_effective_kind")
+        # Selection or scope materialization can fail before the route is
+        # published. Native pass failures surface as this RuntimeError.
+        pass_failed = type(error) is RuntimeError and str(error) == "PassManager::run failed"
+        route_failed = pass_failed or isinstance(error, _CostModelRouteCompileError)
+        if stage == "ttadapter":
+            if route == "backend_default" or not route_failed:
+                return None
+        elif stage == "npubin":
+            if route not in {"all_simd", "mixed_simd_simt", "all_simt_only"}:
+                return None
+            if not route_failed and not isinstance(error, subprocess.CalledProcessError):
+                return None
+        else:
+            return None
+
+        logging.getLogger(__name__).warning("CostModel route %s failed in %s (%s). Retrying with simd_simt_template.",
+                                            route or "selection", stage,
+                                            type(error).__name__)
+        return replace(
+            options,
+            arch=options.target_arch,
+            compile_on_910_95=None,
+            compile_mode=_DEFAULT_COMPILE_MODE,
+            _use_compile_mode_env=False,
+            auto_simt_scope_mode="off",
+            auto_simt_runtime_scalar_values=(),
+            enable_costmodel_compile_fallback=False,
+        )
 
     def add_stages(self, stages, options, language):
         if self.target.backend == "npu":

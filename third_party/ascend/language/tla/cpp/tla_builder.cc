@@ -807,6 +807,25 @@ void init_tla_builder(py::module &&m) {
           },
           py::arg("ptr"), py::arg("indices"), py::arg("elem_tag"),
           py::arg("lanes"), py::arg("dist"))
+      .def("create_simd_vld2",
+           [](TLABuilder &self, Value ptr, std::vector<Value> indices,
+              py::object elem, int32_t lanes, const std::string &dist) {
+             auto *ctx = self.getBuilder().getContext();
+             auto distEnum = hivmave::symbolizeLoadDist(dist);
+             auto elemTy = resolveSimdElementType(ctx, elem);
+             bool b16 = dist == "DINTLV_B16" && lanes == 128 &&
+                        (elemTy.isF16() || elemTy.isBF16() || elemTy.isInteger(16));
+             bool b32 = dist == "DINTLV_B32" && lanes == 64 &&
+                        (elemTy.isF32() || elemTy.isInteger(32));
+             if (!distEnum || indices.size() != 1 || !(b16 || b32))
+               throw std::invalid_argument(
+                   "vld2 requires one index and matching full-width DINTLV data");
+             auto ty = VectorType::get({lanes}, elemTy);
+             auto op = self.create<hivmave::VFLoadOp>(
+                 ty, ty, hivmave::LoadDistAttr::get(ctx, *distEnum), ptr,
+                 ValueRange(toIndexValues(self, indices)));
+             return std::make_pair(op.getResult(0), op.getResult(1));
+           })
       .def(
           "create_simd_vsts",
           [](TLABuilder &self, Value &ptr, std::vector<Value> &indices,
@@ -825,6 +844,30 @@ void init_tla_builder(py::module &&m) {
           },
           py::arg("ptr"), py::arg("indices"), py::arg("val"), py::arg("mask"),
           py::arg("dist"))
+      .def(
+          "create_simd_vstu",
+          [](TLABuilder &self, Value &ptr, std::vector<Value> &indices,
+             Value &val, std::string &dist, int32_t count) {
+            auto &builder = self.getBuilder();
+            auto *ctx = builder.getContext();
+            auto loc = self.getLastLoc();
+            auto vecTy = cast<VectorType>(val.getType());
+            auto distEnum = hivmave::symbolizeStoreDist(dist);
+            if (!distEnum || count <= 0 || count > vecTy.getNumElements())
+              throw std::invalid_argument("invalid unaligned store prefix");
+            auto length = builder.create<arith::ConstantIndexOp>(loc, count);
+            auto maskTy = VectorType::get(vecTy.getShape(), builder.getI1Type());
+            auto prefix = builder.create<hivmave::VFPltOp>(
+                loc, maskTy, builder.getIndexType(), length);
+            auto distAttr = hivmave::StoreDistAttr::get(ctx, *distEnum);
+            auto indicesIdx = toIndexValues(self, indices);
+            auto op = builder.create<hivmave::VFMaskedStoreOp>(
+                loc, distAttr, ptr, ValueRange(indicesIdx), prefix.getRes(), val);
+            op->setAttr(hivmave::UnalignedAttr::name,
+                        hivmave::UnalignedAttr::get(ctx));
+          },
+          py::arg("ptr"), py::arg("indices"), py::arg("val"), py::arg("dist"),
+          py::arg("count"))
       .def(
           "create_simd_binary",
           [](TLABuilder &self, std::string &kind, Value &lhs, Value &rhs,

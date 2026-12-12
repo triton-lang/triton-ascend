@@ -278,10 +278,15 @@ public:
       target.setArgAttrs(i + 2, attrs);
     target->setAttr("global_kernel", rewriter.getStringAttr("local"));
     target->setAttr("mix_mode", rewriter.getStringAttr("aiv"));
-    bool hasSimt = false;
-    if (auto module = source->getParentOfType<ModuleOp>())
-      module.walk(
-          [&](scope::ScopeOp scopeOp) { hasSimt |= isTLASimtScope(scopeOp); });
+    // Explicit scopes and custom calls both carry the VF mode. SIMT and
+    // mixed VFs need the launcher to request dynamic UB.
+    auto checkSimt = [](Operation *op) {
+      auto mode = op->getAttrOfType<hivm::VFModeAttr>(hivm::VFModeAttr::name);
+      return mode && mode.getValue() != hivm::VFMode::SIMD
+                 ? WalkResult::interrupt()
+                 : WalkResult::advance();
+    };
+    bool hasSimt = source.walk(checkSimt).wasInterrupted();
     target->setAttr("parallel_mode",
                     rewriter.getStringAttr(hasSimt ? "mix_simd_simt" : "simd"));
     if (hasSimt)

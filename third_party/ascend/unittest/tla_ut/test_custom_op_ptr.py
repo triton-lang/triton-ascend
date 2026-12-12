@@ -19,15 +19,37 @@ def lower(tmp_path, source):
 def custom_op(request):
     kind = request.param
     pipe = ('hivm.pipe = #hivm.pipe<PIPE_V>'
-            if kind == 'custom' else 'hivm.pipe_in = #hivm.pipe<PIPE_MTE2>, hivm.pipe_out = #hivm.pipe<PIPE_V>, '
-            'hivm.vf_mode = #hivm.vf_mode<SIMD>')
+            if kind == 'custom' else 'hivm.pipe_in = #hivm.pipe<PIPE_MTE2>, hivm.pipe_out = #hivm.pipe<PIPE_V>')
 
-    def build(mapping=None):
+    def build(mapping=None, mode=None):
         attr = f'SrcPtrIndex = {mapping}, ' if mapping is not None else ''
+        if mode or kind == 'custom_macro':
+            attr += f'hivm.vf_mode = #hivm.vf_mode<{mode or "SIMD"}>, '
         return (f'hivm.hir.{kind} {{{attr}hivm.is_distributed, {pipe}, hivm.tcore_type = #hivm.tcore_type<VECTOR>, '
                 'symbol = "test_impl"} "test"')
 
     return build
+
+
+@pytest.mark.parametrize('mode,parallel', [('SIMD', 'simd'), ('SIMT', 'mix_simd_simt'), ('MIX', 'mix_simd_simt')])
+def test_custom_vf_kernel_parallel_mode(tmp_path, custom_op, mode, parallel):
+    from triton.backends.ascend.compiler import _parse_linalg_metadata
+
+    source = f'''module {{
+      tt.func public @kernel(%src: !tt.ptr<f32>) {{
+        scope.scope : () -> () {{
+          {custom_op(mode=mode)} ins(%src : !tt.ptr<f32>)
+          scope.return
+        }} {{hivm.tcore_type = #hivm.tcore_type<VECTOR>}}
+        tt.return
+      }}
+    }}'''
+    text = str(lower(tmp_path, source))
+    header = next(line for line in text.splitlines() if 'func.func @' in line)
+    assert ('#hivm.vf_mode<MIX>' in header) == (mode != 'SIMD')
+    _, metadata = _parse_linalg_metadata(text, {})
+    assert metadata['parallel_mode'] == parallel
+    assert metadata['mix_mode'] == 'aiv'
 
 
 @pytest.mark.parametrize('index', [0, 1])

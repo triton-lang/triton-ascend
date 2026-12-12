@@ -36,7 +36,36 @@ static Value storageRoot(Value value) {
   return value;
 }
 
+// A contiguous 1D pointer induction variable (init = addptr(splat(base),
+// make_range)) lowers to one 64-bit base pointer per thread with immediate
+// offsets in SIMT LDG/STG rather than one 64-bit pointer per element.
+static bool isContiguous1DPointerInductionArg(Value value) {
+  auto arg = dyn_cast<BlockArgument>(value);
+  if (!arg)
+    return false;
+  auto loop = dyn_cast_or_null<scf::ForOp>(arg.getOwner()->getParentOp());
+  if (!loop || arg.getArgNumber() == 0)
+    return false;
+  auto shaped = dyn_cast<RankedTensorType>(value.getType());
+  if (!shaped || shaped.getRank() != 1 ||
+      !isa<triton::PointerType>(shaped.getElementType()))
+    return false;
+  const unsigned initIdx = arg.getArgNumber() - 1;
+  if (initIdx >= loop.getInitArgs().size())
+    return false;
+  Operation *initOp = loop.getInitArgs()[initIdx].getDefiningOp();
+  if (!initOp || initOp->getName().getStringRef() != "tt.addptr" ||
+      initOp->getNumOperands() < 2)
+    return false;
+  Operation *baseOp = initOp->getOperand(0).getDefiningOp();
+  Operation *offOp = initOp->getOperand(1).getDefiningOp();
+  return baseOp && baseOp->getName().getStringRef() == "tt.splat" && offOp &&
+         offOp->getName().getStringRef() == "tt.make_range";
+}
+
 static std::optional<int64_t> valueUnits(Value value, int64_t threads) {
+  if (isContiguous1DPointerInductionArg(value))
+    return 2;
   Type type = value.getType();
   int64_t elements = 1;
   bool tensor = false;
@@ -54,9 +83,15 @@ static std::optional<int64_t> valueUnits(Value value, int64_t threads) {
     bits = 64;
   else
     return std::nullopt;
-  // Do not assume f16/bool packing, or divide a scalar by the lane count.
+  // Pack 16-bit tensor elements loaded via tt.load two per 32-bit GPR when a
+  // thread holds >= 2 elements (matching hardware LDG.C.NMFV.b32 packing on
+  // Ascend SIMT; fp16 arithmetic ops lower via F2F to fp32 GPRs).
   const int64_t perThread =
       tensor ? elements / threads + (elements % threads != 0) : 1;
+  Operation *defOp = value.getDefiningOp();
+  if (tensor && bits == 16 && perThread >= 2 && defOp &&
+      defOp->getName().getStringRef() == "tt.load")
+    return (perThread + 1) / 2;
   const int64_t words = (bits + 31) / 32;
   if (words <= 0 || perThread > std::numeric_limits<int64_t>::max() / words)
     return std::nullopt;
@@ -93,8 +128,43 @@ static bool crossesIntoLoop(Value value, Operation *user) {
 
 static bool rematerializable(Value value) {
   Operation *op = value.getDefiningOp();
-  return op && (op->getName().getStringRef() == "arith.constant" ||
-                op->getName().getStringRef() == "tt.make_range");
+  if (!op)
+    return false;
+  StringRef name = op->getName().getStringRef();
+  // Pure shape/broadcast views do not allocate a fresh full-tensor register
+  // file copy in SIMT; their source operand is already tracked in liveness.
+  if (name == "arith.constant" || name == "tt.make_range" ||
+      name == "tt.broadcast" || name == "tt.expand_dims" ||
+      name == "tt.splat" || name == "tt.reshape")
+    return true;
+  // A single-use fp multiply feeding an add/sub (FFMA) or tt.reduce (fused
+  // multiply-accumulate reduction) is fused element-by-element in SIMT rather
+  // than materializing a separate full-tensor GPR copy.
+  if (name == "arith.mulf" && value.hasOneUse()) {
+    Operation *user = *value.getUsers().begin();
+    StringRef userName = user->getName().getStringRef();
+    if (userName == "arith.addf" || userName == "arith.subf" ||
+        userName == "tt.reduce")
+      return true;
+  }
+  // A single-use fp subtract feeding math.exp lowers to FADD + in-place
+  // MUFU.EXP.fp32 on Ascend SIMT without materializing a separate full-tensor
+  // GPR copy.
+  if (name == "arith.subf" && value.hasOneUse()) {
+    Operation *user = *value.getUsers().begin();
+    if (user->getName().getStringRef() == "math.exp")
+      return true;
+  }
+  // A tensor pointer formed by tt.addptr(tt.splat(scalar_ptr), offset) lowers
+  // to base-register + offset addressing in SIMT LDG/STG without materializing
+  // per-element 64-bit pointer registers across the whole tile.
+  if (name == "tt.addptr" && op->getNumOperands() >= 2) {
+    if (Operation *baseOp = op->getOperand(0).getDefiningOp()) {
+      if (baseOp->getName().getStringRef() == "tt.splat")
+        return true;
+    }
+  }
+  return false;
 }
 
 enum class PredicateClass { IntegerEquality, IntegerOrdered, Shape, Other };
@@ -456,8 +526,10 @@ llvm::Error SimtRegisterPressureAnalysis::analyze(ModuleOp module,
             remat += *units;
             continue;
           }
-          if (auto units = predicateUnits(value, baseWarpCount * 32))
-            predicates += *units;
+          if (auto pUnits = predicateUnits(value, baseWarpCount * 32)) {
+            predicates += *pUnits;
+            continue;
+          }
           (isa<ShapedType>(value.getType()) ? tensor : scalar) += *units;
           Type element = value.getType();
           if (auto shaped = dyn_cast<ShapedType>(element))

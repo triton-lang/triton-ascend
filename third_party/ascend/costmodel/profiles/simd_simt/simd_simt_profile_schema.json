@@ -3448,6 +3448,44 @@
               "type": "integer",
               "minimum": 1
             },
+            "cross_warp_reduction_barrier_system_cycles_by_warps": {
+              "type": "object",
+              "minProperties": 1,
+              "patternProperties": {
+                "^[1-9][0-9]*$": {
+                  "type": "number",
+                  "minimum": 0
+                }
+              },
+              "additionalProperties": false
+            },
+            "spill_transactions_per_system_cycle_by_warps": {
+              "type": "object",
+              "minProperties": 1,
+              "patternProperties": {
+                "^[1-9][0-9]*$": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                }
+              },
+              "additionalProperties": false
+            },
+            "llc_capacity_bytes": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "cold_hbm_read_bytes_per_system_cycle": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "cold_hbm_miss_latency_system_cycles": {
+              "type": "number",
+              "minimum": 0
+            },
+            "cold_hbm_latency_amortization_bytes": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
             "reduction_group_iteration_system_cycle_measurements": {
               "type": "object",
               "minProperties": 1,

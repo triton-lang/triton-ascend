@@ -2843,6 +2843,8 @@ def vcvt(src: vector, target_dtype, mask: vector = None, round: tl.constexpr = R
     out_name = str(_unwrap_if_constexpr(target_dtype))
     out_unsigned = out_name in _UNSIGNED_SPELLINGS
     if src_float and out_float:
+        if src_tag == "f16" and out_tag == "bf16" and (round_s != ROUND.R or part_s != PART.EVEN):
+            raise ValueError("FP16 to BF16 vcvt requires ROUND.R and PART.EVEN")
         kind = "truncf" if out_bits < src_bits else "extf"
     elif not src_float and out_float:
         kind = "u2f" if _is_unsigned(src.dtype) else "s2f"

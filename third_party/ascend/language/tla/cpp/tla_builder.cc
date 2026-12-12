@@ -1886,6 +1886,15 @@ void init_tla_builder(py::module &&m) {
                  .create<hivm::GetSubBlockIdxOp>(self.getBuilder().getI64Type())
                  .getResult();
            })
+      .def("create_tla_dcci",
+           [](TLABuilder &self, Value buffer, bool entire) {
+             bool ub = hivm::getOptionalHIVMAddressSpace(buffer.getType()) ==
+                       hivm::AddressSpace::UB;
+             self.create<hivm::DCCIOp>(
+                 entire ? hivm::DCCIMode::ALL_CACHE_LINES
+                        : hivm::DCCIMode::SINGLE_CACHE_LINE,
+                 ub ? hivm::DataCacheKind::UB : hivm::DataCacheKind::OUT, buffer);
+           })
       .def("create_tla_set_ctrl",
            [](TLABuilder &self, bool enable, int64_t idx) {
              self.create<hivm::SetCtrlOp>(

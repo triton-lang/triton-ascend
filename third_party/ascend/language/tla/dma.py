@@ -819,6 +819,22 @@ def copy_l0c_to_l1(src, dst, params=None, _semantic=None):
 
 
 @builtin
+def dcci(buf, *, entire=False, _semantic=None):
+    """Clean and invalidate the scalar DCache for a GM or UB buffer.
+
+    By default this affects the line containing the buffer's first element;
+    ``entire=True`` affects all lines of that cache. This performs no pipe or
+    cross-core synchronization. Order producers and consumers explicitly.
+    """
+    from .scope import _check_not_in_simd
+    _check_not_in_simd("tla.dcci", _semantic)
+    buf = _unwrap_if_constexpr(buf)
+    if not isinstance(buf, buffer) or buf.space not in ("gm", "ub"):
+        raise TypeError("dcci expects a GM or UB buffer")
+    _semantic.builder.create_tla_dcci(buf.handle, _boolean(entire, "entire"))
+
+
+@builtin
 def set_ctrl(enable, idx, _semantic=None):
     """Sets or clears a hardware CTRL bit using ``hivm.hir.set_ctrl``.
 

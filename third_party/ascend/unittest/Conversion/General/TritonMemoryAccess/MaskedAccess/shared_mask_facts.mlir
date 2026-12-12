@@ -1,24 +1,23 @@
 // RUN: triton-opt %s '--triton-memory-access=compile-mode=simd' --verify-each | FileCheck %s --implicit-check-not=tt.store
 
 // The same broadcast(and(prefix, gate)) is used in sibling regions. Its
-// rectangle and residual must be materialized before the branch and reused.
+// rectangle is shared and each branch indexes the original row gate.
 // Inactive rows execute no stores, and the gate still guards every active row.
 // CHECK-LABEL: tt.func @shared_broadcast_mask(
 // CHECK-DAG: %[[ZERO:.*]] = arith.constant 0 : index
 // CHECK-DAG: %[[EIGHT:.*]] = arith.constant 8 : index
-// CHECK: %[[EXP:.*]] = tt.expand_dims %arg3
-// CHECK: %[[GATE:.*]] = tt.broadcast %[[EXP]] : tensor<8x1xi1> -> tensor<8x4xi1>
+// CHECK-NOT: tt.expand_dims %arg3
 // CHECK: %[[LIMIT:.*]] = arith.index_cast %arg2 : i32 to index
 // CHECK: %[[LOWER:.*]] = arith.maxsi {{.*}} : index
 // CHECK: %[[END:.*]] = arith.minsi {{.*}} : index
 // CHECK: scf.if %arg4 {
 // CHECK: scf.for %[[I:.*]] = %[[ZERO]] to %[[END]] step
-// CHECK: %[[ON:.*]] = tensor.extract %[[GATE]][%[[I]], %[[ZERO]]]
+// CHECK: %[[ON:.*]] = tensor.extract %arg3[%[[I]]] : tensor<8xi1>
 // CHECK: scf.if %[[ON]] {
 // CHECK: memref.copy
 // CHECK: } else {
 // CHECK: scf.for %[[I2:.*]] = %[[ZERO]] to %[[END]] step
-// CHECK: %[[ON2:.*]] = tensor.extract %[[GATE]][%[[I2]], %[[ZERO]]]
+// CHECK: %[[ON2:.*]] = tensor.extract %arg3[%[[I2]]] : tensor<8xi1>
 // CHECK: scf.if %[[ON2]] {
 // CHECK: memref.copy
 // CHECK: tt.return

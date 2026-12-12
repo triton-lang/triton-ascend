@@ -70,8 +70,8 @@ FailureOr<llvm::APInt> getIntegerConstant(OpFoldResult value, unsigned width);
 bool isKnownMultiple(OpFoldResult operand, uint64_t divisor,
                      unsigned depth = 8);
 bool isUniformInteger(Value value);
-/// Unit range optionally shifted by a uniform, non-wrapping origin.
-bool isNonWrappingUnitRange(Value value);
+/// Prove that the shifted lanes, and optionally their exclusive end, fit.
+bool isNonWrappingUnitRange(Value value, bool requireExclusiveEnd = true);
 /// Extra source-width proof for atomic lowering. Ordinary loads and stores
 /// use the no-overflow contract of OffsetInfo directly.
 bool hasNonWrappingAccessOffsets(OpFoldResult offsets);

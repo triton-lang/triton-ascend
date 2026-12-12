@@ -163,8 +163,25 @@ static bool isStoreOnly(memref::MemorySpaceCastOp view) {
     value = cast.getResult();
   }
   auto store = dyn_cast<memref::StoreOp>(*value.user_begin());
-  return store && store.getValue() == value &&
-         isa<BlockArgument>(traceMemDef(store.getMemRef()));
+  if (!store || store.getValue() != value)
+    return false;
+  Value dst = store.getMemRef();
+  if (isa<BlockArgument>(traceMemDef(dst)))
+    return true;
+  // Lane stores can stage a single element in UB before the GM copy.
+  // A second consumer of that buffer would be a real vector dependency.
+  auto staging = dst.getDefiningOp<memref::AllocOp>();
+  if (!staging || !staging.getType().hasStaticShape() ||
+      staging.getType().getNumElements() != 1 || !dst.hasNUses(2))
+    return false;
+  for (auto *user : dst.getUsers()) {
+    auto copy = dyn_cast<memref::CopyOp>(user);
+    if (copy && copy.getSource() == dst &&
+        copy->getBlock() == store->getBlock() && store->isBeforeInBlock(copy) &&
+        isa<BlockArgument>(traceMemDef(copy.getTarget())))
+      return true;
+  }
+  return false;
 }
 
 // Keep the existing pipeline for matmuls reusing a cube result from an

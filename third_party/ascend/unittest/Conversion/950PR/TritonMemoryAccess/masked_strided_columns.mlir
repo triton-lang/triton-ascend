@@ -6,11 +6,11 @@
 // CHECK-LABEL: tt.func @masked_columns(
 // CHECK-DAG: %[[ZERO:.*]] = arith.constant 0 : index
 // CHECK-DAG: %[[FOUR:.*]] = arith.constant 4 : index
-// CHECK: %[[MASK:.*]] = tt.broadcast {{.*}} : tensor<1x4xi1> -> tensor<8x4xi1>
+// CHECK-NOT: tt.broadcast {{.*}} : tensor<1x4xi1>
 // CHECK: %[[RESULT:.*]] = memref.alloc() : memref<8x4xf32>
 // CHECK: linalg.fill ins(%arg2 : f32) outs(%[[RESULT]] : memref<8x4xf32>)
 // CHECK: scf.for %[[COL:.*]] = %[[ZERO]] to %[[FOUR]] step
-// CHECK: %[[ACTIVE:.*]] = tensor.extract %[[MASK]][%[[ZERO]], %[[COL]]]
+// CHECK: %[[ACTIVE:.*]] = tensor.extract %arg1[%[[COL]]] : tensor<4xi1>
 // CHECK: scf.if %[[ACTIVE]] {
 // CHECK: %[[GM:.*]] = memref.reinterpret_cast %arg0 to offset: [%{{.*}}], sizes: [8], strides: [4]
 // CHECK: %[[SLICE:.*]] = memref.subview %[[RESULT]][0, %[[COL]]] [8, 1] [1, 1]

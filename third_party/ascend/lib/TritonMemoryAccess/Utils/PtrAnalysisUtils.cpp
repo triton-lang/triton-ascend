@@ -102,9 +102,16 @@ bool isKnownMultiple(OpFoldResult operand, uint64_t divisor, unsigned depth) {
   if (succeeded(constant))
     return constant->srem(llvm::APInt(64, divisor)).isZero();
   auto value = dyn_cast<Value>(operand);
-  auto *op = value ? value.getDefiningOp() : nullptr;
-  if (!op || !depth)
+  if (!value || !depth)
     return false;
+  if (auto arg = dyn_cast<BlockArgument>(value)) {
+    auto loop = dyn_cast_if_present<scf::ForOp>(arg.getOwner()->getParentOp());
+    return loop && arg == loop.getInductionVar() &&
+           llvm::isPowerOf2_64(divisor) &&
+           isKnownMultiple(loop.getLowerBound(), divisor, depth - 1) &&
+           isKnownMultiple(loop.getStep(), divisor, depth - 1);
+  }
+  auto *op = value.getDefiningOp();
   if (!isa<ShapedType>(value.getType()))
     if (auto hint = op->getAttrOfType<DenseIntElementsAttr>("tt.divisibility"))
       if (hint.getNumElements() == 1) {
@@ -224,8 +231,11 @@ signedBounds(Value v, unsigned depth = 10) {
     auto loop = dyn_cast_if_present<scf::ForOp>(arg.getOwner()->getParentOp());
     if (!loop || arg != loop.getInductionVar() || loop.getUnsignedCmp())
       return std::nullopt;
-    auto lo = getConstantIntValue(loop.getLowerBound());
-    auto hi = getConstantIntValue(loop.getUpperBound());
+    auto lower = signedBounds(loop.getLowerBound(), depth - 1);
+    auto upper = signedBounds(loop.getUpperBound(), depth - 1);
+    std::optional<int64_t> hi;
+    if (upper)
+      hi = upper->second;
     // A tile loop can also be bounded by a dynamic signed trip count
     // divided by a constant tile size.
     if (auto div = loop.getUpperBound().getDefiningOp<arith::DivSIOp>()) {
@@ -233,8 +243,8 @@ signedBounds(Value v, unsigned depth = 10) {
       if (divisor && *divisor > 0)
         hi = (element.isInteger(32) ? INT32_MAX : INT64_MAX) / *divisor;
     }
-    if (lo && hi && *lo < *hi)
-      return std::pair(*lo, *hi - 1);
+    if (lower && hi && lower->first < *hi)
+      return std::pair(lower->first, *hi - 1);
     return std::nullopt;
   }
   // A descriptor rebuilt after an if/select can carry a bounded origin or
@@ -291,7 +301,7 @@ signedBounds(Value v, unsigned depth = 10) {
 // Arithmetic in a Triton offset tensor wraps at its element width. The common
 // pid * block + range(0, block) stays in one signed interval even when the
 // multiplication wrapped: its lowest log2(block) bits are zero.
-bool isNonWrappingUnitRange(Value value) {
+bool isNonWrappingUnitRange(Value value, bool requireExclusiveEnd) {
   // A matrix mask often compares the expanded coordinate, not the vector
   // from which the coordinate was constructed.
   while (auto *op = value.getDefiningOp()) {
@@ -314,8 +324,7 @@ bool isNonWrappingUnitRange(Value value) {
     return false;
   int64_t start = range.getStartAttr().getInt(),
           end = range.getEndAttr().getInt();
-  // MaskState represents the end as an exclusive index. It must remain
-  // representable even when the last active lane is the signed maximum.
+  // Constant folding in MaskState also constructs an exclusive index.
   if (auto bounds = signedBounds(value))
     return bounds->second != INT64_MAX;
   if (start < 0 || end <= 0)
@@ -323,10 +332,9 @@ bool isNonWrappingUnitRange(Value value) {
   auto splat = base.getDefiningOp<SplatOp>();
   if (!splat)
     return false;
-  // An i64 range ending at INT64_MAX has no representable exclusive
-  // end. Require alignment to cover the exclusive end as well.
-  uint64_t span =
-      end + mlir::getElementTypeOrSelf(value.getType()).isInteger(64);
+  // A strict upper bound can clamp the distance without using the end.
+  bool wide = mlir::getElementTypeOrSelf(value.getType()).isInteger(64);
+  uint64_t span = end + (wide && requireExclusiveEnd);
   return isKnownMultiple(splat.getSrc(), llvm::PowerOf2Ceil(span));
 }
 

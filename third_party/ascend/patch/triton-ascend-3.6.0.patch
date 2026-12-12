@@ -1382,12 +1382,17 @@ index 0f506818f..9961a4eb2 100644
      specialization = [{','.join(specialization)}]
      return params, specialization, options
  """
-@@ -704,20 +720,39 @@ class JITFunction(JITCallable, KernelInterface[T]):
+@@ -704,20 +720,44 @@ class JITFunction(JITCallable, KernelInterface[T]):
          for hook in self.pre_run_hooks:
              hook(*args, **kwargs)
  
 -        kernel_cache, kernel_key_cache, target, backend, binder = self.device_caches[device]
-+        _, _, _, backend, _ = self.device_caches[device]
++        _, _, _, backend, binder = self.device_caches[device]
++        launch_options = getattr(backend, "get_launch_compile_options", None)
++        if launch_options is not None:
++            grid, updates = launch_options(grid, kwargs, lambda: binder(*args, **kwargs)[0])
++            if updates:
++                kwargs.update(updates)
 +        get_handler = getattr(backend, "get_jit_reuse_handler", None)
 +        handler = get_handler() if get_handler is not None else None
 +        if handler is not None:
@@ -1428,7 +1433,7 @@ index 0f506818f..9961a4eb2 100644
              if kernel is None:
                  return None
  
-@@ -731,7 +766,9 @@ class JITFunction(JITCallable, KernelInterface[T]):
+@@ -731,7 +771,9 @@ class JITFunction(JITCallable, KernelInterface[T]):
          if not warmup:
              # canonicalize grid
              assert grid is not None
@@ -1439,7 +1444,7 @@ index 0f506818f..9961a4eb2 100644
                  grid = grid(bound_args)
              grid_size = len(grid)
              grid_0 = grid[0]
-@@ -739,6 +776,14 @@ class JITFunction(JITCallable, KernelInterface[T]):
+@@ -739,6 +781,14 @@ class JITFunction(JITCallable, KernelInterface[T]):
              grid_2 = grid[2] if grid_size > 2 else 1
              if hasattr(kernel, "result"):
                  kernel = kernel.result()

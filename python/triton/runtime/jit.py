@@ -705,6 +705,11 @@ class JITFunction(JITCallable, KernelInterface[T]):
             hook(*args, **kwargs)
 
         kernel_cache, kernel_key_cache, target, backend, binder = self.device_caches[device]
+        launch_options = getattr(backend, "get_launch_compile_options", None)
+        if launch_options is not None:
+            grid, updates = launch_options(grid, kwargs, lambda: binder(*args, **kwargs)[0])
+            if updates:
+                kwargs.update(updates)
         # specialization is list[tuple[str, Any]], where first element of tuple is
         # the type and the second parameter is the 'specialization' value.
         bound_args, specialization, options = binder(*args, **kwargs)

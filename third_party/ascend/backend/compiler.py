@@ -25,6 +25,7 @@ import hashlib
 import glob
 import json
 import math
+from numbers import Integral
 import os
 import re
 import shlex
@@ -3085,6 +3086,26 @@ class AscendBackend(BaseBackend):
             from triton.backends.ascend import _apply_ascend_patch
             _apply_ascend_patch()
             self.binary_ext = "npubin"
+
+    @staticmethod
+    def get_launch_compile_options(grid, options, bind_args):
+        """Specialize native route decisions on the source launch, before JIT reuse."""
+        mode = os.environ.get("TRITON_ASCEND_COMPILE_MODE") or options.get("compile_mode")
+        if getattr(mode, "value", mode) != "simd_simt" or options.get("logical_program_count_hint"):
+            return grid, {}
+        scope = options.get("auto_simt_scope_mode") or os.environ.get("TRITON_ASCEND_AUTO_SIMT_SCOPE")
+        if _normalize_auto_simt_scope_mode(scope) == "off":
+            return grid, {}
+
+        # Reuse the resolved grid at launch. A grid-stride loop can process
+        # more tiles than there are programs. Layout coalescing happens later.
+        if callable(grid):
+            grid = grid(bind_args())
+        if not isinstance(grid, (list, tuple)) or not 1 <= len(grid) <= 3:
+            return grid, {}
+        if not all(isinstance(n, Integral) and not isinstance(n, bool) and n > 0 for n in grid):
+            return grid, {}
+        return grid, {"logical_program_count_hint": math.prod(map(int, grid))}
 
     def get_runtime_compile_options(self, bound_args, specialization, options):
         """Expose concrete integer scalar values to the native route model.

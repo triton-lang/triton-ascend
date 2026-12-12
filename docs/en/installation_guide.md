@@ -397,6 +397,12 @@ pip install triton-ascend --extra-index-url=https://mirrors.huaweicloud.com/asce
 
 In addition, some test cases depend on third-party Python packages (such as `einops` and `scipy`); without them the corresponding cases cannot run, so install them as needed, for example: `pip install einops scipy`.
 
+> **Before running the whole suite, install the development requirements.** Those packages, plus the rest of
+> the test-only dependencies, are pinned in `requirements_dev.txt`. With only `pip install pytest pytest-xdist`,
+> pytest fails during collection with `ModuleNotFoundError` for roughly 15 modules - that is a missing
+> development-dependency symptom, not a broken Triton Ascend installation. Run
+> `pip install -r requirements_dev.txt` first, or run only the test files you need.
+
 <a id="installation-faq"></a>
 
 ## Installation FAQ

@@ -1615,6 +1615,8 @@ def _refine_ta_auto_blockify_v1_superblock(mod, metadata, super_block_factor) ->
     ascend.passes.ttir.add_refine_auto_blockify_v1_superblock(pm, super_block_factor)
     pm.run(mod, "refine_ta_auto_blockify_v1_superblock")
     metadata["ta_auto_blockify_v1_super_block_factor"] = super_block_factor
+
+
 def _export_profile_metadata(mod, metadata):
     metadata["profile_scratch_size"] = 0
     metadata["profile_scratch_align"] = 1

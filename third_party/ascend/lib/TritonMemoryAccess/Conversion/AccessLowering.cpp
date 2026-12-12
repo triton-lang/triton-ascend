@@ -475,12 +475,12 @@ Value initializeLoadBuffer(Value buffer, Value other, Location loc,
   return {};
 }
 
-// Keep each generated access loop with its allocation and tensor result
-// when DynamicCV partitions the program between vector and cube cores.
+// DynamicCV groups vector accesses with their allocation and tensor result.
+// NPU IR also treats the marker as a promise that the loop runs on AIV.
 Value enterAccessLoop(Operation *op, Value lower, Value upper, Value step,
-                      ConversionPatternRewriter &rw) {
+                      ConversionPatternRewriter &rw, bool matrixRow = false) {
   auto loop = rw.create<scf::ForOp>(op->getLoc(), lower, upper, step);
-  if (isa<LoadOp, StoreOp>(op))
+  if (!matrixRow && isa<LoadOp, StoreOp>(op))
     loop->setAttr("ExtractedLoadOrStore", rw.getUnitAttr());
   rw.setInsertionPointToStart(loop.getBody());
   return loop.getInductionVar();
@@ -644,6 +644,13 @@ LogicalResult emitSlices(Op op, typename Op::Adaptor adaptor,
 
   {
     OpBuilder::InsertionGuard insertion(rewriter);
+    // A matrix row can be loaded on Cube. Its predicate and row index
+    // still need scalar transfers from the vector core.
+    auto enterSliceLoop = [&](OpFoldResult start, OpFoldResult end,
+                              OpFoldResult step) {
+      return enterAccessLoop(op, index(start), index(end), index(step),
+                             rewriter, matrixRow);
+    };
     SmallVector<Value> indices(tile.getRank());
     for (unsigned i = 0; i < tile.getRank(); ++i) {
       if (i == copyAxis)
@@ -652,22 +659,19 @@ LogicalResult emitSlices(Op op, typename Op::Adaptor adaptor,
         indices[i] = index(starts[i]);
         continue;
       }
-      indices[i] = enterAccessLoop(op, index(starts[i]), index(ends[i]),
-                                   index(one), rewriter);
+      indices[i] = enterSliceLoop(starts[i], ends[i], one);
     }
     OpFoldResult col = starts[copyAxis];
     OpFoldResult count =
         bounded ? subOpFoldResult(ends[copyAxis], col, loc, rewriter)
                 : OpFoldResult(rewriter.getIndexAttr(run));
     if (run == 1) {
-      col = enterAccessLoop(op, index(col), index(ends[copyAxis]), index(one),
-                            rewriter);
+      col = enterSliceLoop(col, ends[copyAxis], one);
       count = one;
     } else if (run != tile.getDimSize(copyAxis)) {
       auto step = rewriter.getIndexAttr(run);
-      Value end = index(rewriter.getIndexAttr(tile.getDimSize(copyAxis)));
-      Value group =
-          enterAccessLoop(op, index(zero), end, index(step), rewriter);
+      auto end = rewriter.getIndexAttr(tile.getDimSize(copyAxis));
+      Value group = enterSliceLoop(zero, end, step);
       col = group;
       if (bounded) {
         col = maxOpFoldResult(group, starts[copyAxis], loc, rewriter);

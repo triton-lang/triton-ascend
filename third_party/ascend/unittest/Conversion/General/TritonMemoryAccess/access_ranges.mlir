@@ -3,10 +3,12 @@
 
 // Keep both matrix dimensions for ND2NZ, even when the row origins are
 // computed in i32 and only the contiguous columns can be copied together.
+// A Cube load must not be tagged as a vector-only loop.
 // CHECK-LABEL: tt.func public @matrix_rows
 // CHECK: arith.muli {{.*}} : tensor<16xi32>
 // CHECK: scf.for
 // CHECK: memref.copy {{.*}} : memref<1x16xf16{{.*}}> to memref<1x16xf16
+// CHECK-NOT: ExtractedLoadOrStore
 // CHECK: tt.dot
 tt.func public @matrix_rows(%p: !tt.ptr<f16>, %pitch: i32, %rhs: tensor<16x16xf16>, %acc: tensor<16x16xf32>) -> tensor<16x16xf32> {
   %i = tt.make_range {start = 0 : i32, end = 16 : i32} : tensor<16xi32>
@@ -34,6 +36,7 @@ tt.func public @matrix_rows(%p: !tt.ptr<f16>, %pitch: i32, %rhs: tensor<16x16xf1
 // CHECK: %[[ACTIVE:.*]] = tensor.extract %arg2
 // CHECK: scf.if %[[ACTIVE]]
 // CHECK: memref.copy {{.*}} : memref<1x1xf16{{.*}}> to memref<1x1xf16
+// CHECK-NOT: ExtractedLoadOrStore
 // CHECK: tt.dot
 tt.func public @masked_matrix(%p: !tt.ptr<f16>, %offsets: tensor<16x16xi32>, %mask: tensor<16x16xi1>, %rhs: tensor<16x16xf16>, %acc: tensor<16x16xf32>) -> tensor<16x16xf32> {
   %base = tt.splat %p : !tt.ptr<f16> -> tensor<16x16x!tt.ptr<f16>>

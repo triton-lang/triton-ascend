@@ -559,9 +559,12 @@ inline bool apply(const StagePartition &partition, const StageCostTable &table,
         continue;
       const bool dev7Store = factor == 1 && !geometry.isLoad;
       const auto &shape = geometry.fullGroupStoreShape;
+      const int64_t activeVectorCores =
+          std::max<int64_t>(1, baseline.runtimePhysicalProgramCount);
       const F1F2LoadShape f1f2LoadShape{shape.rows,        shape.columns,
                                         shape.activeRows,  shape.activeColumns,
-                                        geometry.rowPitch, shape.elementBytes};
+                                        geometry.rowPitch, shape.elementBytes,
+                                        activeVectorCores};
       double price;
       if (dev7Store) {
         price = fittedF1StoreSystemCycles(

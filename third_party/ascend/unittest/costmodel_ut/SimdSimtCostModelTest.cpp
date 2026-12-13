@@ -3883,3 +3883,154 @@ TEST(SimdSimtCostModelTest, RowDiscreteMaskRepricesSimdAndSimtSegments) {
       routes->allSimtFactorPlans.at(1).logicalStageCycles[1],
       mlir::ascend::simt_segments::fittedF1LoadSystemCycles(shape, 4));
 }
+
+TEST(SimdSimtCostModelTest,
+     SimtSegmentsLoadP56HbmContentionMatchesTier1AndPreservesP1) {
+  using mlir::ascend::simt_segments::F1F2LoadShape;
+  using mlir::ascend::simt_segments::fittedF1LoadSystemCycles;
+  using mlir::ascend::simt_segments::fittedSimdRank2SegmentsLoadSystemCycles;
+
+  // P=1 preserves frozen v5 identically (zero single-core regression).
+  const F1F2LoadShape r16b1024Default{16, 256, 16, 256, 256, 4};
+  const F1F2LoadShape r16b1024P1{16, 256, 16, 256, 256, 4, 1};
+  EXPECT_DOUBLE_EQ(fittedSimdRank2SegmentsLoadSystemCycles(r16b1024Default),
+                   fittedSimdRank2SegmentsLoadSystemCycles(r16b1024P1));
+  EXPECT_DOUBLE_EQ(fittedF1LoadSystemCycles(r16b1024Default, 32),
+                   fittedF1LoadSystemCycles(r16b1024P1, 32));
+
+  // Monotonic non-decreasing cost as activeVectorCores grows 1 -> 16 -> 28 ->
+  // 56.
+  const F1F2LoadShape r16b1024P16{16, 256, 16, 256, 256, 4, 16};
+  const F1F2LoadShape r16b1024P28{16, 256, 16, 256, 256, 4, 28};
+  const F1F2LoadShape r16b1024P56{16, 256, 16, 256, 256, 4, 56};
+  EXPECT_LT(fittedSimdRank2SegmentsLoadSystemCycles(r16b1024P1),
+            fittedSimdRank2SegmentsLoadSystemCycles(r16b1024P16));
+  EXPECT_LT(fittedSimdRank2SegmentsLoadSystemCycles(r16b1024P16),
+            fittedSimdRank2SegmentsLoadSystemCycles(r16b1024P28));
+  EXPECT_LT(fittedSimdRank2SegmentsLoadSystemCycles(r16b1024P28),
+            fittedSimdRank2SegmentsLoadSystemCycles(r16b1024P56));
+  EXPECT_LE(fittedF1LoadSystemCycles(r16b1024P1, 32),
+            fittedF1LoadSystemCycles(r16b1024P56, 32));
+
+  // Tier-1 P=56 full-chip HBM-saturated pure-read (1650 MHz):
+  //   16B..1024B -> SIMT < SIMD; 2048B -> SIMD < SIMT.
+  const F1F2LoadShape r16b16P56{16, 4, 16, 4, 4, 4, 56};
+  EXPECT_NEAR(fittedSimdRank2SegmentsLoadSystemCycles(r16b16P56), 4974.3, 1.0);
+  EXPECT_NEAR(fittedF1LoadSystemCycles(r16b16P56, 32), 690.1, 0.5);
+  EXPECT_LT(fittedF1LoadSystemCycles(r16b16P56, 32),
+            fittedSimdRank2SegmentsLoadSystemCycles(r16b16P56));
+
+  const F1F2LoadShape r16b64P56{16, 16, 16, 16, 16, 4, 56};
+  EXPECT_NEAR(fittedSimdRank2SegmentsLoadSystemCycles(r16b64P56), 919.5, 0.5);
+  EXPECT_NEAR(fittedF1LoadSystemCycles(r16b64P56, 32), 713.9, 0.5);
+  EXPECT_LT(fittedF1LoadSystemCycles(r16b64P56, 32),
+            fittedSimdRank2SegmentsLoadSystemCycles(r16b64P56));
+
+  const F1F2LoadShape r16b512P56{16, 128, 16, 128, 128, 4, 56};
+  EXPECT_NEAR(fittedSimdRank2SegmentsLoadSystemCycles(r16b512P56), 1161.1, 0.5);
+  EXPECT_NEAR(fittedF1LoadSystemCycles(r16b512P56, 32), 936.5, 0.5);
+  EXPECT_LT(fittedF1LoadSystemCycles(r16b512P56, 32),
+            fittedSimdRank2SegmentsLoadSystemCycles(r16b512P56));
+
+  EXPECT_NEAR(fittedSimdRank2SegmentsLoadSystemCycles(r16b1024P56), 1437.2,
+              0.5);
+  EXPECT_NEAR(fittedF1LoadSystemCycles(r16b1024P56, 32), 1190.8, 0.5);
+  EXPECT_LT(fittedF1LoadSystemCycles(r16b1024P56, 32),
+            fittedSimdRank2SegmentsLoadSystemCycles(r16b1024P56));
+
+  const F1F2LoadShape r8b2048P56{8, 512, 8, 512, 512, 4, 56};
+  EXPECT_NEAR(fittedSimdRank2SegmentsLoadSystemCycles(r8b2048P56), 1040.7, 0.5);
+  EXPECT_NEAR(fittedF1LoadSystemCycles(r8b2048P56, 32), 1190.8, 0.5);
+  EXPECT_LT(fittedSimdRank2SegmentsLoadSystemCycles(r8b2048P56),
+            fittedF1LoadSystemCycles(r8b2048P56, 32));
+}
+
+TEST(SimdSimtCostModelTest,
+     SimtSegmentsCandidateAppliesP56HbmContentionToSimdAndSimtW32) {
+  mlir::MLIRContext context;
+  context.getOrLoadDialect<mlir::arith::ArithDialect>();
+  context.getOrLoadDialect<mlir::triton::TritonDialect>();
+  auto module = mlir::parseSourceString<mlir::ModuleOp>(R"mlir(
+    module {
+      tt.func public @gather_16x256(%source: !tt.ptr<f32>, %index: !tt.ptr<i32>,
+                                    %target: !tt.ptr<f32>) {
+        %r = tt.make_range {end = 16 : i32, start = 0 : i32} : tensor<16xi32>
+        %c = tt.make_range {end = 256 : i32, start = 0 : i32} : tensor<256xi32>
+        %c256 = arith.constant dense<256> : tensor<16x256xi32>
+        %ib = tt.splat %index : !tt.ptr<i32> -> tensor<16x!tt.ptr<i32>>
+        %ip = tt.addptr %ib, %r : tensor<16x!tt.ptr<i32>>, tensor<16xi32>
+        %idx = tt.load %ip : tensor<16x!tt.ptr<i32>>
+        %ie = tt.expand_dims %idx {axis = 1 : i32} : tensor<16xi32> -> tensor<16x1xi32>
+        %ib2 = tt.broadcast %ie : tensor<16x1xi32> -> tensor<16x256xi32>
+        %ce = tt.expand_dims %c {axis = 0 : i32} : tensor<256xi32> -> tensor<1x256xi32>
+        %cb2 = tt.broadcast %ce : tensor<1x256xi32> -> tensor<16x256xi32>
+        %rowOff = arith.muli %ib2, %c256 : tensor<16x256xi32>
+        %off = arith.addi %rowOff, %cb2 : tensor<16x256xi32>
+        %sb = tt.splat %source : !tt.ptr<f32> -> tensor<16x256x!tt.ptr<f32>>
+        %sp = tt.addptr %sb, %off : tensor<16x256x!tt.ptr<f32>>, tensor<16x256xi32>
+        %val = tt.load %sp : tensor<16x256x!tt.ptr<f32>>
+        %re = tt.expand_dims %r {axis = 1 : i32} : tensor<16xi32> -> tensor<16x1xi32>
+        %rb2 = tt.broadcast %re : tensor<16x1xi32> -> tensor<16x256xi32>
+        %outRow = arith.muli %rb2, %c256 : tensor<16x256xi32>
+        %outOff = arith.addi %outRow, %cb2 : tensor<16x256xi32>
+        %tb = tt.splat %target : !tt.ptr<f32> -> tensor<16x256x!tt.ptr<f32>>
+        %tp = tt.addptr %tb, %outOff : tensor<16x256x!tt.ptr<f32>>, tensor<16x256xi32>
+        tt.store %tp, %val : tensor<16x256x!tt.ptr<f32>>
+        tt.return
+      }
+    }
+  )mlir",
+                                                        &context);
+  ASSERT_TRUE(module);
+
+  auto fn = module->lookupSymbol<mlir::triton::FuncOp>("gather_16x256");
+  ASSERT_TRUE(fn);
+  llvm::SmallVector<mlir::triton::LoadOp> loads;
+  fn.walk([&](mlir::triton::LoadOp op) { loads.push_back(op); });
+  ASSERT_EQ(loads.size(), 2u);
+
+  StagePartition partition;
+  partition.operationOwnershipComplete = true;
+  LogicalStage s0 = logicalStage("idx_load", StageCostModelKind::ScalarLoad);
+  s0.operations = {loads[0].getOperation()};
+  LogicalStage s1 =
+      logicalStage("seg_load", StageCostModelKind::PartialContinuousTileMemory);
+  s1.workload.paysKernelSetup = false;
+  s1.features.hasIndirectMemory = true;
+  s1.operations = {loads[1].getOperation()};
+  partition.stages = {s0, s1};
+
+  auto hw = hardwareProfile();
+  hw.target = "Ascend950PR/dav-c310";
+  auto table = StageCostEvaluator().evaluate(partition, hw);
+  if (!table)
+    FAIL() << llvm::toString(table.takeError());
+  table->logicalProgramCountHint = 56;
+  table->sourceLogicalProgramCountHint = 56;
+  table->physicalCoreCountHint = 56;
+
+  mlir::ascend::SimdSimtCostModelOptions opts;
+  opts.actualTarget = "Ascend950PR_9579";
+  opts.compileOn91095 = true;
+  opts.logicalProgramCountHint = 56;
+  opts.sourceLogicalProgramCountHint = 56;
+  opts.physicalVectorCoreCountHint = 56;
+
+  auto routes = solveStageRoutes(*table, hw.scopeHandoff);
+  if (!routes)
+    FAIL() << llvm::toString(routes.takeError());
+  EXPECT_TRUE(mlir::ascend::simt_segments::apply(partition, *table, hw, opts,
+                                                 1000.0, 32, *routes));
+
+  const mlir::ascend::simt_segments::F1F2LoadShape shapeP56{16,  256, 16, 256,
+                                                            256, 4,   56};
+  EXPECT_DOUBLE_EQ(
+      routes->allSimd.logicalStageCycles[1],
+      mlir::ascend::simt_segments::fittedSimdRank2SegmentsLoadSystemCycles(
+          shapeP56));
+  EXPECT_DOUBLE_EQ(
+      routes->allSimtFactorPlans.at(1).logicalStageCycles[1],
+      mlir::ascend::simt_segments::fittedF1LoadSystemCycles(shapeP56, 32));
+  EXPECT_LT(routes->allSimtFactorPlans.at(1).logicalStageCycles[1],
+            routes->allSimd.logicalStageCycles[1]);
+}

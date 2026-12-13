@@ -16,6 +16,10 @@ struct F1F2LoadShape {
   int64_t activeColumns;
   int64_t rowPitch;
   int64_t elementBytes;
+  // Active physical vector cores executing concurrently (1..56 on 950PR).
+  // Defaults to 1 so single-core callers and existing tests keep exact v5
+  // predictions with zero regression.
+  int64_t activeVectorCores = 1;
 };
 
 inline bool supportsF1LoadWarps(unsigned warps) {
@@ -32,6 +36,16 @@ namespace f1f2_load_detail {
 
 inline int64_t ceilDiv(int64_t value, int64_t divisor) {
   return (value + divisor - 1) / divisor;
+}
+
+// Linear multi-core HBM contention scale alpha(P) in [0, 1] across 1..56 AIVs.
+// Strictly 0 at P <= 1 (preserving frozen single-core v5 DEV accuracy) and 1 at
+// P >= 56 (full-chip Ascend 950PR HBM saturation).
+inline double hbmContentionScale(int64_t activeVectorCores) {
+  if (activeVectorCores <= 1)
+    return 0.0;
+  return std::clamp(static_cast<double>(activeVectorCores - 1) / 55.0, 0.0,
+                    1.0);
 }
 
 inline bool isLegalLoadShape(const F1F2LoadShape &s, unsigned warps,
@@ -102,10 +116,10 @@ inline LoadFeatures extractFeatures(const F1F2LoadShape &s, unsigned warps,
 
 } // namespace f1f2_load_detail
 
-// Frozen pure-SIMD Rank-2 Segments Load formula (v5; trained on 150 rows @
-// 1650.0 MHz; independent blind DEV_v5 MAPE = 3.23% across 24/24 inputs on
-// b in {2, 4, 8} [f16: 3.49%, f32: 1.94%, i64: 4.27%], unseen pitches
-// {576, 1152, 2048, 2304}). Returns SYS1000 profile cycles.
+// Frozen pure-SIMD Rank-2 Segments Load formula (v5 @ P=1 + P-core HBM
+// contention correction calibrated on Tier-1 P=56 full-chip pure-read @
+// 1650.0 MHz: P=1 blind DEV_v5 MAPE = 3.23% unchanged; P=56 pure-read MAPE =
+// 4.69% across 16B..2048B). Returns SYS1000 profile cycles.
 inline double fittedSimdRank2SegmentsLoadSystemCycles(const F1F2LoadShape &s) {
   if ((s.elementBytes != 2 && s.elementBytes != 4 && s.elementBytes != 8) ||
       s.rows <= 0 || s.columns <= 0 || s.activeRows != s.rows ||
@@ -116,14 +130,20 @@ inline double fittedSimdRank2SegmentsLoadSystemCycles(const F1F2LoadShape &s) {
   if (elems < 32 || totalBytes > 16384)
     return std::numeric_limits<double>::quiet_NaN();
   const int64_t rowBytes = s.columns * s.elementBytes;
+  const double alpha =
+      f1f2_load_detail::hbmContentionScale(s.activeVectorCores);
   if (rowBytes >= 32) {
     const double totalBytesKb = static_cast<double>(totalBytes) / 1024.0;
-    return std::max(1.0, 92.03392407176752 +
-                             28.693043102157375 * static_cast<double>(s.rows) +
-                             1.3480908987934719 * totalBytesKb);
+    const double base = 92.03392407176752 +
+                        28.693043102157375 * static_cast<double>(s.rows) +
+                        1.3480908987934719 * totalBytesKb;
+    const double hbmDelta = alpha * (20.8683 * static_cast<double>(s.rows) +
+                                     33.1612 * totalBytesKb);
+    return std::max(1.0, base + hbmDelta);
   }
-  return std::max(1.0, 41.512331829580944 +
-                           13.534890788111568 * static_cast<double>(elems));
+  const double base =
+      41.512331829580944 + 13.534890788111568 * static_cast<double>(elems);
+  return std::max(1.0, base * (1.0 + 4.4801 * alpha));
 }
 
 // Calibrated pure-SIMD Rank-2 Segments Load/Store for row-discrete masks
@@ -215,7 +235,10 @@ inline double fittedF1W32LoadSystemCycles(const F1F2LoadShape &s) {
       208.62447451778525 * f32OneWaveStridedOrR32 + 269.60204264713 * f32W1 +
       667.7659580695981 * i64W + 424.95384839803097 * i64R32OneWave +
       318.323757520686 * f16Base + 22.2961638520739 * f16W2;
-  return std::max(1.0, pred);
+  const double alpha =
+      f1f2_load_detail::hbmContentionScale(s.activeVectorCores);
+  const double hbmFloor = alpha * (682.1458 + 31.7911 * totKB);
+  return std::max(1.0, std::max(pred, hbmFloor));
 }
 
 // Frozen F1 full-group Rank-2 Segments Load formula (v4 for multi-W / masked

@@ -1852,6 +1852,21 @@ def _normalize_bishengir_simt_optimization_for_context(options: NPUOptions, raw_
 
 
 def ttir_to_npubin(mod, metadata, opt):
+    if opt.is_pure_simt and hasattr(mod, "walk"):
+        # The packaged pure-SIMT compiler miscompiles rank >= 3 batched tt.dot on Ascend 950.
+        # Reject it early rather than emitting a kernel that silently corrupts results.
+        batched_dots = []
+
+        def find_batched_dot(op):
+            if op.get_name() != "tt.dot":
+                return
+            result_type = str(op.get_result(0).get_type())
+            if re.match(r"^tensor<(?:\d+|\?)x(?:\d+|\?)x(?:\d+|\?)x", result_type):
+                batched_dots.append(result_type)
+
+        mod.walk(find_batched_dot)
+        if batched_dots:
+            raise ValueError(f'compile_mode="simt_only" does not support rank >= 3 tl.dot (found {batched_dots[0]}).')
     _export_program_grid_metadata(mod, metadata, require_row_contract=True)
     ttir_code = _serialize_module(mod, opt)
     metadata = _parse_ttir_metadata(ttir_code, metadata)

@@ -65,7 +65,7 @@ static bool isUnderfillCompute(llvm::StringRef name) {
   if (name.starts_with("math."))
     return true;
   return llvm::StringSwitch<bool>(name)
-      .Cases("tt.dot", "tt.dot_scaled", true)
+      .Cases("tt.reduce", "tt.scan", "tt.dot", "tt.dot_scaled", true)
       .Cases("tt.clampf", "tt.fp_to_fp", "tt.mulhiui", "tt.histogram", true)
       .Cases("tt.precise_sqrt", "tt.precise_divf", "tt.extern_elementwise",
              true)
@@ -92,26 +92,18 @@ static bool hasDirectAndOrProductCombine(Operation *fold, unsigned index) {
 }
 
 static bool matchesFourWarpCompute(Operation *op) {
-  if (isa<triton::ReduceOp, triton::ScanOp>(op)) {
-    for (auto [index, type] : llvm::enumerate(op->getOperandTypes())) {
-      if (auto shortTail = hasShortTail(type))
-        if (*shortTail || hasDirectAndOrProductCombine(op, index))
-          return true;
-    }
+  const llvm::StringRef name = op->getName().getStringRef();
+  if (!isUnderfillCompute(name))
     return false;
+  const bool fold = isa<triton::ReduceOp, triton::ScanOp>(op);
+  // For select, inspect the data operands. The first operand is the predicate.
+  for (unsigned i = name == "arith.select" ? 1 : 0; i < op->getNumOperands();
+       ++i) {
+    if (auto shortTail = hasShortTail(op->getOperand(i).getType()))
+      if (*shortTail || (fold && hasDirectAndOrProductCombine(op, i)))
+        return true;
   }
-
-  if (!isUnderfillCompute(op->getName().getStringRef()))
-    return false;
-  bool hasTensorOperand = false;
-  for (Type type : op->getOperandTypes()) {
-    if (!isa<TensorType>(type))
-      continue;
-    if (!hasShortTail(type).value_or(false))
-      return false;
-    hasTensorOperand = true;
-  }
-  return hasTensorOperand;
+  return false;
 }
 
 static bool isStaticallyStridedAccess(Operation *op,

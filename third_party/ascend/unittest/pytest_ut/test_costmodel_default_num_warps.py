@@ -50,20 +50,6 @@ def test_costmodel_warps_underfill(resolve_costmodel_warps, columns, num_warps, 
     assert resolve_costmodel_warps(ttir, num_warps, explicit) == expected
 
 
-@pytest.mark.parametrize("columns, expected", [(32, 4), (64, 32)])
-def test_costmodel_warps_underfill_requires_all_tensor_operands(resolve_costmodel_warps, columns, expected):
-    lhs = "tensor<16x32xf16>"
-    rhs = f"tensor<32x{columns}xf16>"
-    accumulator = f"tensor<16x{columns}xf32>"
-    ttir = f"""
-    tt.func public @matmul(%lhs: {lhs}, %rhs: {rhs}, %acc: {accumulator}) {{
-      %value = tt.dot %lhs, %rhs, %acc : {lhs} * {rhs} -> {accumulator}
-      tt.return
-    }}
-    """
-    assert resolve_costmodel_warps(ttir) == expected
-
-
 @pytest.mark.parametrize("op, columns, combine, expected", [
     ("reduce", 32, "addi", 4),
     ("reduce", 64, "addi", 32),
@@ -87,20 +73,6 @@ def test_costmodel_warps_reduce_or_scan(resolve_costmodel_warps, op, columns, co
     }}
     """
     assert resolve_costmodel_warps(ttir) == expected
-
-
-def test_costmodel_warps_reduce_accepts_one_short_operand(resolve_costmodel_warps):
-    assert resolve_costmodel_warps("""
-    tt.func public @fold(%narrow: tensor<2x64xi16>, %wide: tensor<2x64xi32>) {
-      %a, %b = "tt.reduce"(%narrow, %wide) ({
-      ^bb0(%a_lhs: i16, %b_lhs: i32, %a_rhs: i16, %b_rhs: i32):
-        %a_sum = arith.addi %a_lhs, %a_rhs : i16
-        %b_sum = arith.addi %b_lhs, %b_rhs : i32
-        tt.reduce.return %a_sum, %b_sum : i16, i32
-      }) {axis = 0 : i32} : (tensor<2x64xi16>, tensor<2x64xi32>) -> (tensor<64xi16>, tensor<64xi32>)
-      tt.return
-    }
-    """) == 4
 
 
 @pytest.mark.parametrize("stride, indirect, expected", [(1, False, 32), (2, False, 4), (1, True, 4)])

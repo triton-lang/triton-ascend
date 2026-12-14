@@ -1862,7 +1862,20 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=True):
             ]
             print(f"[DEBUG] cmd list: {shlex.join(cmd)}")
 
-        pm.run(mod, 'ttir_to_linalg')
+        try:
+            pm.run(mod, 'ttir_to_linalg')
+        except Exception as _lower_error:
+            # [DIAG] 临时诊断:dump 失败时的输入 IR 与选项,用于 CI 门禁 triage(随后移除)
+            import sys as _diag_sys
+            print(f"[DIAG] ttir_to_linalg failed: {_lower_error}", file=_diag_sys.stderr, flush=True)
+            print(f"[DIAG] kernel={metadata.get('kernel_name')} compile_mode={metadata.get('compile_mode')} arch={opt.target_arch}", file=_diag_sys.stderr, flush=True)
+            try:
+                print("[DIAG] === INPUT IR BEGIN ===", file=_diag_sys.stderr, flush=True)
+                print(str(mod), file=_diag_sys.stderr, flush=True)
+                print("[DIAG] === INPUT IR END ===", file=_diag_sys.stderr, flush=True)
+            except Exception as _dump_error:
+                print(f"[DIAG] IR dump failed: {_dump_error}", file=_diag_sys.stderr, flush=True)
+            raise
         if "block_batching" in metadata and metadata["block_batching"].get("cv_mode") == "disabled":
             metadata["block_batching"]["lane_scans_lowered"] = ascend.passes.ttir.lower_block_batching_scans(
                 mod, getattr(opt, "block_batching_factor", None))

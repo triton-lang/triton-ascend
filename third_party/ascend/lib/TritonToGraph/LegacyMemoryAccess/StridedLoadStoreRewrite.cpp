@@ -662,7 +662,7 @@ static DenseI64ArrayAttr getAllUnstructuredDims(RankedTensorType tensorType,
   return rewriter.getDenseI64ArrayAttr(dimensions);
 }
 
-// Build the padding "other" tensor for ascend.unstructured_load. Honours
+// Build the padding "other" tensor for ascend.indirect_load. Honours
 // PaddingOption::PAD_NAN for float element types; otherwise (including
 // PAD_ZERO or unspecified) returns a zero-splat tensor of `resultType`.
 // Returns null if PAD_NAN is requested but the element type is not float
@@ -805,16 +805,12 @@ static LogicalResult tryRewriteAddPtrLoad(triton::LoadOp op,
   offsetTensor =
       addScalarOffsetToTensor(offsetTensor, scalarOffset, loc, rewriter);
 
-  auto unstructuredLoad = rewriter.create<triton::ascend::UnstructuredLoadOp>(
-      loc, resultType, src, offsetTensor,
-      getAllUnstructuredDims(resultType, rewriter), op.getMask(), op.getOther(),
-      op.getCacheAttr(), op.getEvictAttr(),
-      rewriter.getBoolAttr(
-          ConverterUtils::requiresVolatileIndirectLoad(op.getPtr(), op)));
+  auto unstructuredLoad = rewriter.create<triton::ascend::IndirectLoadOp>(
+      loc, resultType, src, offsetTensor, op.getMask(), op.getOther());
   unstructuredLoad->setAttr(RewrittenByStridedLoadStoreRewriteTAG,
                             UnitAttr::get(rewriter.getContext()));
 
-  logMatch(loc, "AddPtr", "tt.load -> ascend.unstructured_load", lastStride);
+  logMatch(loc, "AddPtr", "tt.load -> ascend.indirect_load", lastStride);
   rewriter.replaceOp(op, unstructuredLoad.getResult());
   return success();
 }
@@ -1006,20 +1002,16 @@ static LogicalResult tryRewriteBlockPtrLoad(triton::LoadOp op,
     }
   }
 
-  // ---- Emit ascend.unstructured_load ----
-  auto unstructuredLoad = rewriter.create<triton::ascend::UnstructuredLoadOp>(
-      loc, resultType, src, offsetTensor,
-      getAllUnstructuredDims(resultType, rewriter), mask, other,
-      op.getCacheAttr(), op.getEvictAttr(),
-      rewriter.getBoolAttr(
-          ConverterUtils::requiresVolatileIndirectLoad(op.getPtr(), op)));
+  // ---- Emit ascend.indirect_load ----
+  auto unstructuredLoad = rewriter.create<triton::ascend::IndirectLoadOp>(
+      loc, resultType, src, offsetTensor, mask, other);
   unstructuredLoad->setAttr(RewrittenByStridedLoadStoreRewriteTAG,
                             UnitAttr::get(rewriter.getContext()));
 
   logMatch(loc,
            llvm::Twine("BlockPtr") + (advance ? "+Advance" : "") +
                (boundaryCheck.empty() ? "" : "+Boundary"),
-           "tt.load -> ascend.unstructured_load", lastStride);
+           "tt.load -> ascend.indirect_load", lastStride);
   rewriter.replaceOp(op, unstructuredLoad.getResult());
   return success();
 }
@@ -1132,14 +1124,12 @@ static LogicalResult tryRewriteAddPtrStore(triton::StoreOp op,
   offsetTensor =
       addScalarOffsetToTensor(offsetTensor, scalarOffset, loc, rewriter);
 
-  auto unstructuredStore = rewriter.create<triton::ascend::UnstructuredStoreOp>(
-      loc, src, offsetTensor, op.getValue(),
-      getAllUnstructuredDims(valueType, rewriter), op.getMask(),
-      op.getCacheAttr(), op.getEvictAttr());
+  auto unstructuredStore = rewriter.create<triton::ascend::IndirectStoreOp>(
+      loc, src, offsetTensor, op.getValue(), op.getMask());
   unstructuredStore->setAttr(RewrittenByStridedLoadStoreRewriteTAG,
                              UnitAttr::get(rewriter.getContext()));
 
-  logMatch(loc, "AddPtr", "tt.store -> ascend.unstructured_store", lastStride);
+  logMatch(loc, "AddPtr", "tt.store -> ascend.indirect_store", lastStride);
   rewriter.eraseOp(op);
   return success();
 }
@@ -1292,17 +1282,15 @@ static LogicalResult tryRewriteBlockPtrStore(triton::StoreOp op,
                 : boundaryMask;
   }
 
-  auto unstructuredStore = rewriter.create<triton::ascend::UnstructuredStoreOp>(
-      loc, src, offsetTensor, op.getValue(),
-      getAllUnstructuredDims(valueType, rewriter), mask, op.getCacheAttr(),
-      op.getEvictAttr());
+  auto unstructuredStore = rewriter.create<triton::ascend::IndirectStoreOp>(
+      loc, src, offsetTensor, op.getValue(), mask);
   unstructuredStore->setAttr(RewrittenByStridedLoadStoreRewriteTAG,
                              UnitAttr::get(rewriter.getContext()));
 
   logMatch(loc,
            llvm::Twine("BlockPtr") + (advance ? "+Advance" : "") +
                (boundaryCheck.empty() ? "" : "+Boundary"),
-           "tt.store -> ascend.unstructured_store", lastStride);
+           "tt.store -> ascend.indirect_store", lastStride);
   rewriter.eraseOp(op);
   return success();
 }

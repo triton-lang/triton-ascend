@@ -185,6 +185,7 @@ bool PtrOffsetInfo::isUnstructuredOrScalarlike() const {
 
 SmallVector<int64_t> PtrOffsetInfo::getUnstructuredDims() const {
   SmallVector<int64_t> dims;
+  const auto &structured = getStructured();
   for (int64_t i = 0; i < static_cast<int64_t>(structured.size()); ++i) {
     if (structured[i] == AxisInfo::unstructured)
       dims.push_back(i);
@@ -193,7 +194,7 @@ SmallVector<int64_t> PtrOffsetInfo::getUnstructuredDims() const {
 }
 
 bool PtrOffsetInfo::hasUnstructuredDim() const {
-  return llvm::any_of(structured,
+  return llvm::any_of(getStructured(),
                       [](auto dim) { return dim == AxisInfo::unstructured; });
 }
 

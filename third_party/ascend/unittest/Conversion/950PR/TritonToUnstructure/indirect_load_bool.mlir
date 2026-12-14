@@ -7,7 +7,7 @@
 
 // CHECK-LABEL: tt.func public @indirect_load_bool
 // CHECK-NOT:   tt.bitcast %arg0
-// CHECK:       ascend.unstructured_load %arg0 : <i1>, %{{[0-9]+}} : tensor<8xi64> unstructured_dims = [0]{{.*}}-> tensor<8xi8>
+// CHECK:       ascend.indirect_load %arg0 : <i1>, %{{[0-9]+}} : tensor<8xi64> unstructured_dims = [0]{{.*}}-> tensor<8xi8>
 tt.func public @indirect_load_bool(%arg0: !tt.ptr<i1>, %arg1: !tt.ptr<i32>, %arg2: !tt.ptr<i8>) attributes {noinline = false} {
   %0 = tt.make_range {end = 8 : i32, start = 0 : i32} : tensor<8xi32>
   %1 = tt.splat %arg1 : !tt.ptr<i32> -> tensor<8x!tt.ptr<i32>>

@@ -1,6 +1,6 @@
 // RUN: triton-opt --triton-to-structured '--discrete-mask-access-conversion=compile-on-910-95=True compile-mode=simd_simt_template' '--triton-to-unstructure=compile-on-910-95=True compile-mode=simd_simt_template' %s --split-input-file | FileCheck %s
 
-// tt.load -> ascend.unstructured_load
+// tt.load -> ascend.indirect_load
 tt.func public @triton_indirect_load_kernel(%arg0: !tt.ptr<f32>, %arg1: !tt.ptr<i64>, %arg2: !tt.ptr<f32>, %arg3: i32) attributes {noinline = false} {
   %cst = arith.constant dense<32> : tensor<8x1xi32>
   %c8_i32 = arith.constant 8 : i32
@@ -38,7 +38,7 @@ tt.func public @triton_indirect_load_kernel(%arg0: !tt.ptr<f32>, %arg1: !tt.ptr<
 }
 
 // CHECK-LABEL: tt.func public @triton_indirect_load_kernel
-// CHECK: ascend.unstructured_load{{.*}} : <f32>, {{.*}} : tensor<8x32xi64> {{.*}}-> tensor<8x32xf32>
+// CHECK: ascend.indirect_load{{.*}} : <f32>, {{.*}} : tensor<8x32xi64> {{.*}}-> tensor<8x32xf32>
 // CHECK: tt.store
 
 // -----
@@ -55,4 +55,4 @@ tt.func public @block_ptr_load_skip_indirect(%arg0: !tt.ptr<f32>) -> tensor<32x3
 }
 
 // CHECK-LABEL: tt.func public @block_ptr_load_skip_indirect
-// CHECK-NOT: ascend.unstructured_load
+// CHECK-NOT: ascend.indirect_load

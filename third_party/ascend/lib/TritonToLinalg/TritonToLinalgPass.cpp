@@ -23,10 +23,10 @@
 
 #include <cstdlib>
 
-#include "AscendModel/Transforms/SimtSelection.h"
 #include "TritonControlFlowOpt/ControlFlowRewrite.h"
+#include "TritonMemoryAccess/OpFoldResultUtils.h"
 #include "TritonToGraph/LayoutMemoryOptimization.h"
-#include "TritonToLinalg/BlockPtrAnalysis.h"
+#include "TritonToLinalg/MemoryPointer.h"
 #include "ascend/include/Dialect/TritonAscend/IR/TritonAscendDialect.h"
 #include "ascend/include/TritonToLinalg/ArgMinMaxConverter.h"
 #include "ascend/include/TritonToLinalg/CanonicalizeDebugLocationsPass.h"
@@ -37,19 +37,18 @@
 #include "ascend/include/TritonToLinalg/HoistBroadcast.h"
 #include "ascend/include/TritonToLinalg/LoadStoreConverter.h"
 #include "ascend/include/TritonToLinalg/MarkTensorKindPass.h"
+#include "ascend/include/TritonToLinalg/TritonAscendOpConverter.h"
 #include "ascend/include/TritonToLinalg/TritonOpConverter.h"
 #include "ascend/include/TritonToLinalg/TritonToLinalgPass.h"
 #include "ascend/include/TritonToStructured/CannonicalizerConverter.h"
-#include "ascend/include/TritonToStructured/ImplicitPermute.h"
 #include "ascend/include/TritonToUnstructure/UnstructureConversionPass.h"
 #include "ascend/include/Utils/InterleaveOptimization.h"
-#include "ascend/include/Utils/Utils.h"
 
 #include "bishengir/Dialect/HFusion/IR/HFusion.h"
-#include "bishengir/Dialect/Scope/IR/Scope.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/Operation.h"
 #include "mlir/IR/SymbolTable.h"
@@ -102,36 +101,6 @@
 
 using namespace mlir;
 using namespace triton;
-
-/// Translate the frontend Route Model contract into the native BiShengIR
-/// execution-region contract. `vector_mode` is intentionally the only
-/// attribute authored by TTIR producers, but the downstream mixed pipeline
-/// outlines a scope only when it carries the typed HIVM VF attributes.
-/// Keeping this bridge here makes hand-written and auto-materialized scopes
-/// follow the same lowering path without coupling the Route Model to HIVM.
-static void materializeSimtScopeExecutionContract(ModuleOp module) {
-  module.walk([&](scope::ScopeOp scopeOp) {
-    auto mode = mlir::ascend::simt_selection::getVectorMode(scopeOp);
-    if (!mode || mode.getValue() != "simt")
-      return;
-
-    OpBuilder builder(scopeOp);
-    // The Triton frontend historically emitted a discardable attribute named
-    // `noinline`.  BiShengIR's scope dialect instead models `no_inline` as an
-    // inherent property, and InlineScope only consults that property.  Make
-    // the boundary explicit here so the marked region survives until
-    // OutlineScope instead of being silently flattened back into SIMD code.
-    scopeOp->removeAttr("noinline");
-    scopeOp.setNoInline(true);
-    scopeOp->setAttr("outline", builder.getUnitAttr());
-    scopeOp->setAttr(hivm::TFuncCoreTypeAttr::name,
-                     hivm::TFuncCoreTypeAttr::get(module.getContext(),
-                                                  hivm::TFuncCoreType::AIV));
-    scopeOp->setAttr(
-        hivm::VFModeAttr::name,
-        hivm::VFModeAttr::get(module.getContext(), hivm::VFMode::SIMT));
-  });
-}
 
 int nd2nzFlag = 0;
 bool compileOn91095Flag = false;
@@ -440,19 +409,91 @@ static bool reachesLayoutSensitiveBoundary(Value root) {
   return false;
 }
 
-// Convert structured custom ops after operand type converted,
-// for example tt.ptr converted to memref.
+// Custom results retain their own converted address; SrcPtrIndex supplies
+// layout facts only. Inputs are materialized at this memory boundary.
 template <typename CustomOpT>
 class StructuredCustomOpConverter : public OpConversionPattern<CustomOpT> {
 public:
-  using OpConversionPattern<CustomOpT>::OpConversionPattern;
-
+  StructuredCustomOpConverter(MLIRContext *context,
+                              const MemoryPointerInfos &infos)
+      : OpConversionPattern<CustomOpT>(context), pointerInfos(infos) {}
   LogicalResult
   matchAndRewrite(CustomOpT op, typename CustomOpT::Adaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    BlockDataParser::rewriteStructuredCustomOp(op, adaptor, rewriter);
+    SmallVector<Value> inputs, outputs;
+    auto isPointer = [](Type type) {
+      if (auto tensor = dyn_cast<RankedTensorType>(type))
+        type = tensor.getElementType();
+      return isa<triton::PointerType>(type);
+    };
+    auto convertOperands = [&](ValueRange originalValues,
+                               ValueRange convertedValues,
+                               SmallVectorImpl<Value> &results) {
+      for (auto [original, converted] :
+           llvm::zip_equal(originalValues, convertedValues)) {
+        if (isPointer(original.getType())) {
+          auto value = materializeMemoryPointer(original, converted,
+                                                pointerInfos, rewriter);
+          if (failed(value))
+            return failure();
+          results.push_back(*value);
+        } else {
+          results.push_back(converted);
+        }
+      }
+      return success();
+    };
+    SmallVector<Value> tempBuffers;
+    if (failed(convertOperands(op.getInputs(), adaptor.getInputs(), inputs)) ||
+        failed(convertOperands(op.getTempBuffers(), adaptor.getTempBuffers(),
+                               tempBuffers)))
+      return failure();
+    bool distributed = isDistributedTypeCustomOp(op);
+    for (auto [original, converted] :
+         llvm::zip_equal(op.getOutputs(), adaptor.getOutputs())) {
+      auto tensor = dyn_cast<RankedTensorType>(original.getType());
+      if (distributed && tensor &&
+          isa<triton::PointerType>(tensor.getElementType()))
+        continue;
+      if (isPointer(original.getType())) {
+        auto value = materializeMemoryPointer(original, converted, pointerInfos,
+                                              rewriter);
+        if (failed(value))
+          return failure();
+        outputs.push_back(*value);
+      } else {
+        outputs.push_back(converted);
+      }
+    }
+    SmallVector<Type> types;
+    for (Type type : op->getResultTypes()) {
+      if (auto pointer = dyn_cast<triton::PointerType>(type))
+        type =
+            MemRefType::get({ShapedType::kDynamic}, pointer.getPointeeType());
+      else if (auto tensor = dyn_cast<RankedTensorType>(type)) {
+        if (auto pointer =
+                dyn_cast<triton::PointerType>(tensor.getElementType()))
+          type = MemRefType::get(tensor.getShape(), pointer.getPointeeType());
+      }
+      types.push_back(type);
+    }
+    CustomOpT replacement;
+    if constexpr (std::is_same_v<CustomOpT, hivm::CustomMacroOp>)
+      replacement = rewriter.create<CustomOpT>(op.getLoc(), types, op.getName(),
+                                               inputs, outputs, tempBuffers,
+                                               adaptor.getSyncRelatedArgs());
+    else
+      replacement = rewriter.create<CustomOpT>(op.getLoc(), types, op.getName(),
+                                               inputs, outputs, tempBuffers);
+    auto segments = replacement->getAttr("operandSegmentSizes");
+    replacement->setAttrs(op->getAttrs());
+    replacement->setAttr("operandSegmentSizes", segments);
+    rewriter.replaceOp(op, replacement.getResults());
     return success();
   }
+
+private:
+  const MemoryPointerInfos &pointerInfos;
 };
 
 // Collect the ops in a scan body that actually contribute to the yielded
@@ -529,44 +570,23 @@ static bool isCustomOpOperandTypesLegal(TypeRange types) {
 }
 
 static bool isSIMTOp(Operation *op) {
-  // scope.scope is the canonical route contract.  It is also a native
-  // BiShengIR construct, so it survives this pass and lets the backend retain
-  // the selected region as SIMT even when no individual Triton op lowers to an
-  // intrinsically SIMT custom op (for example a triangular solve loop).
-  if (op->getName().getStringRef() == "scope.scope") {
-    auto mode = mlir::ascend::simt_selection::getVectorMode(op);
-    if (mode && mode.getValue() == "simt")
-      return true;
-  }
-
   if (auto custom_op = dyn_cast<hivm::CustomOp>(op)) {
     return custom_op.getCoreType() == hivm::TCoreType::VECTOR &&
            custom_op.getVFMode() == hivm::VFMode::SIMT;
   }
 
-  // backend_default retains the historical target-specific routing.  Once a
-  // concrete cost-model decision is present, direct SIMT templates must be
-  // backed by the enclosing local SIMT scope.  The scope remains live through
-  // this pass and is carried into TTAdapter/BiShengIR as the execution-region
-  // contract.
-  const bool directSimtEnabled =
-      !mlir::ascend::simt_selection::isModelControlled(op) ||
-      mlir::ascend::simt_selection::shouldUseSimtTemplate(
-          op, /*legacyForceSimt=*/false);
-
   if (isa<triton::GatherOp>(op) && compileOn91095Flag) {
-    return directSimtEnabled;
+    return true;
   }
 
   if (isa<triton::HistogramOp>(op) && compileOn91095Flag) {
-    return directSimtEnabled;
+    return true;
   }
 
   // tt.scan: only a 1-D cumsum is treated as a SIMT op (drives the kernel
   // parallel_mode -> mix_simd_simt -> enable_simt). Everything else stays SIMD.
   if (compileOn91095Flag) {
     if (auto scan = dyn_cast<triton::ScanOp>(op)) {
-      // The SIMD 1D helper also requires the SIMT launch contract.
       return isSimt1DCumsum(scan);
     }
   }
@@ -584,10 +604,9 @@ static bool isSIMTOp(Operation *op) {
   }
 
   return isa<triton::ascend::IndexPutOp, triton::ascend::GatherOutToUbOp,
-             triton::ascend::ScatterUbToOutOp,
-             triton::ascend::UnstructuredLoadOp,
-             triton::ascend::UnstructuredStoreOp, triton::ascend::StrideLoadOp,
-             triton::ascend::StrideStoreOp>(op);
+             triton::ascend::ScatterUbToOutOp, triton::ascend::IndirectLoadOp,
+             triton::ascend::StrideLoadOp, triton::ascend::StrideStoreOp,
+             triton::ascend::IndirectStoreOp>(op);
 }
 
 // Inspect the input before normalization: implicit-permute and load lowering
@@ -1154,6 +1173,7 @@ static void addMemoryConversionLegalities(ConversionTarget &target,
   // earlier pass has already adapted the pointer operand to a memref.
   target.addIllegalOp<
       triton::LoadOp, triton::StoreOp, triton::AtomicRMWOp, triton::AtomicCASOp,
+      triton::ascend::IndirectLoadOp, triton::ascend::IndirectStoreOp,
       triton::ascend::StrideLoadOp, triton::ascend::StrideStoreOp,
       triton::ascend::GatherOutToUbOp, triton::ascend::ScatterUbToOutOp,
       triton::ascend::IndexSelectSimdOp, triton::ascend::IndexPutOp>();
@@ -1188,15 +1208,15 @@ static void addMemoryConversionLegalities(ConversionTarget &target,
   target.addDynamicallyLegalOp<scf::YieldOp, scf::ConditionOp>(
       controlFlowTerminatorLegal);
 
-  auto loopOpLegalFn = [](LoopLikeOpInterface loopOp) {
-    Operation *op = loopOp.getOperation();
-    if (op->hasAttr(controlflow::kPointerDescriptorBoundaryAttr)) {
-      return hasPointerFreeControlFlowBoundary(loopOp);
-    }
-    return !op->hasAttr("UnhandledLoopOp");
-  };
-  target.addDynamicallyLegalOp<scf::ForOp>(loopOpLegalFn);
-  target.addDynamicallyLegalOp<scf::WhileOp>(loopOpLegalFn);
+  target.addDynamicallyLegalOp<scf::ForOp, scf::WhileOp>([](Operation *op) {
+    return hasPointerFreeControlFlowBoundary(cast<LoopLikeOpInterface>(op));
+  });
+  target.addLegalOp<triton::AddPtrOp, triton::SplatOp, triton::BroadcastOp,
+                    triton::ExpandDimsOp, triton::MakeTensorPtrOp,
+                    triton::AdvanceOp, triton::ReshapeOp, triton::TransOp>();
+  target.addDynamicallyLegalOp<triton::BitcastOp>([](triton::BitcastOp op) {
+    return !isa<triton::PointerType>(op.getType());
+  });
 
   // Numerical TTIR is legal under the dialect rule above. Keeping it intact is
   // what lets ordinary DCE decide whether an address producer is dead after
@@ -1261,17 +1281,6 @@ static LogicalResult finishMemoryConversion(ModuleOp moduleOp) {
 }
 
 namespace {
-
-// Every axis of the tensor is unstructured so the downstream
-// UnstructuredStoreOp lowering can derive the scatter burst length.
-static DenseI64ArrayAttr getAllUnstructuredDims(RankedTensorType tensorType,
-                                                PatternRewriter &rewriter) {
-  SmallVector<int64_t> dimensions;
-  dimensions.reserve(tensorType.getRank());
-  for (int64_t dimension = 0; dimension < tensorType.getRank(); ++dimension)
-    dimensions.push_back(dimension);
-  return rewriter.getDenseI64ArrayAttr(dimensions);
-}
 
 /// Convert the signature of a `tt.func` like the generic function-interface
 /// pattern, but keep tensor results unconverted. A tensor crossing a call
@@ -1539,13 +1548,9 @@ public:
     rewriter.setInsertionPoint(nextAddPtr);
     Value combinedOffset = rewriter.create<arith::AddIOp>(
         nextAddPtr.getLoc(), op.getOffset(), nextAddPtr.getOffset());
-    auto valueType = dyn_cast<RankedTensorType>(store.getValue().getType());
-    if (!valueType)
-      return failure();
-    rewriter.create<triton::ascend::UnstructuredStoreOp>(
+    rewriter.create<triton::ascend::IndirectStoreOp>(
         store.getLoc(), baseSplat.getSrc(), combinedOffset, store.getValue(),
-        getAllUnstructuredDims(valueType, rewriter), store.getMask(),
-        store.getCacheAttr(), store.getEvictAttr());
+        store.getMask());
     rewriter.eraseOp(store);
     rewriter.eraseOp(nextAddPtr);
     rewriter.eraseOp(op);
@@ -1568,16 +1573,28 @@ static void specializeFullRowCopies(ModuleOp moduleOp) {
   });
   IRRewriter rewriter(moduleOp.getContext());
   for (scf::ForOp loop : loops) {
-    // Do not duplicate nested control flow, allocations, or other accesses.
+    // Allow one conditional padding fill, checked against the copied row
+    // below. Other nested control flow, allocations and accesses stay intact.
     memref::CopyOp copy;
+    scf::IfOp padding;
     bool supported = true;
     unsigned numOps = 0;
     for (Operation &op : loop.getBody()->without_terminator()) {
-      if (++numOps > 32 || op.getNumRegions() != 0) {
+      if (++numOps > 32) {
         supported = false;
         break;
       }
-      if (auto candidate = dyn_cast<memref::CopyOp>(op)) {
+      if (auto candidate = dyn_cast<scf::IfOp>(op)) {
+        if (padding || candidate.getNumResults() != 0 ||
+            !candidate.getElseRegion().empty()) {
+          supported = false;
+          break;
+        }
+        padding = candidate;
+      } else if (op.getNumRegions() != 0) {
+        supported = false;
+        break;
+      } else if (auto candidate = dyn_cast<memref::CopyOp>(op)) {
         if (copy) {
           supported = false;
           break;
@@ -1633,6 +1650,20 @@ static void specializeFullRowCopies(ModuleOp moduleOp) {
         !isConstantIntValue(row.getMixedSizes()[1], width))
       continue;
 
+    if (padding) {
+      auto condition = padding.getCondition().getDefiningOp<arith::CmpIOp>();
+      auto body = padding.thenBlock()->without_terminator();
+      if (!condition || condition.getPredicate() != arith::CmpIPredicate::slt ||
+          condition.getLhs() != extent ||
+          !isConstantIntValue(condition.getRhs(), width) ||
+          !llvm::hasSingleElement(body))
+        continue;
+      auto fill = dyn_cast<linalg::FillOp>(*body.begin());
+      if (!fill || fill.getNumResults() != 0 ||
+          fill.getOutputs().front() != row.getResult())
+        continue;
+    }
+
     rewriter.setInsertionPoint(loop);
     Location loc = copy.getLoc();
     Value fullWidth = rewriter.create<arith::ConstantIndexOp>(loc, width);
@@ -1643,6 +1674,10 @@ static void specializeFullRowCopies(ModuleOp moduleOp) {
     rewriter.setInsertionPointToStart(branch.thenBlock());
     IRMapping mapping;
     auto fastLoop = cast<scf::ForOp>(rewriter.clone(*loop, mapping));
+    // extent == width makes the recognized extent < width padding inactive.
+    // Keep the original padding and its value unchanged in the tail loop.
+    if (padding)
+      rewriter.eraseOp(*fastLoop.getBody()->getOps<scf::IfOp>().begin());
     auto fastCopy = *fastLoop.getBody()->getOps<memref::CopyOp>().begin();
     // Under extent == width the two zero-offset subviews are the complete
     // static rows. Bypass them explicitly; no branch-sensitive folding needed.
@@ -1705,7 +1740,7 @@ void TritonToLinalgPass::populateTritonToLinalgCanonicalizationPatterns(
                // TTOpConverters::ScalarMathCanonicalizer<math::TruncOp>,
                TTOpConverters::ScalarMathCanonicalizer<arith::AddFOp>,
                TTOpConverters::ScalarMathCanonicalizer<arith::SubFOp>,
-               // TTOpConverters::ScalarMathCanonicalizer<arith::MulFOp>,
+               TTOpConverters::ScalarMathCanonicalizer<arith::MulFOp>,
                // TTOpConverters::ScalarMathCanonicalizer<arith::DivFOp>,
                TTOpConverters::ScalarMathCanonicalizer<arith::NegFOp>,
                TTOpConverters::ScalarMathCanonicalizer<arith::RemFOp>,
@@ -1734,20 +1769,17 @@ void TritonToLinalgPass::populateTritonToLinalgConversionPatterns(
                                              patterns.getContext());
 
   patterns.add<TritonCallOpPattern>(typeConverter, patterns.getContext());
-  patterns.add<LoadStoreConverter::StoreConverter>(patterns.getContext());
-  patterns.add<LoadStoreConverter::AddPtrConverter>(patterns.getContext());
-  patterns
-      .add<LoadStoreConverter::MemoryPointerConverter<triton::SplatOp>,
-           LoadStoreConverter::MemoryPointerConverter<triton::BitcastOp>,
-           LoadStoreConverter::MemoryPointerConverter<triton::BroadcastOp>,
-           LoadStoreConverter::MemoryPointerConverter<triton::ExpandDimsOp>>(
-          patterns.getContext());
+  patterns.add<LoadStoreConverter::StoreConverter>(patterns.getContext(),
+                                                   pointerInfos);
   patterns.add<FunctionConverter::GetProgramIDConverter>(patterns.getContext());
   patterns.add<FunctionConverter::GetNumProgramsConverter>(
       patterns.getContext());
-  patterns.add<LoadStoreConverter::LoadConverter>(patterns.getContext());
-  patterns.add<LoadStoreConverter::AtomicRMWConverter>(patterns.getContext());
-  patterns.add<LoadStoreConverter::AtomicCASConverter>(patterns.getContext());
+  patterns.add<LoadStoreConverter::LoadConverter>(patterns.getContext(),
+                                                  pointerInfos);
+  patterns.add<LoadStoreConverter::AtomicRMWConverter>(patterns.getContext(),
+                                                       pointerInfos);
+  patterns.add<LoadStoreConverter::AtomicCASConverter>(patterns.getContext(),
+                                                       pointerInfos);
   patterns.add<TTOpConverters::MakeRangeConverter>(patterns.getContext());
   patterns.add<TTOpConverters::SplatConverter>(patterns.getContext());
   patterns.add<TTOpConverters::UnsplatConverter>(patterns.getContext());
@@ -1770,45 +1802,49 @@ void TritonToLinalgPass::populateTritonToLinalgConversionPatterns(
   patterns.add<TTOpConverters::TritonMulhiuiConverter>(patterns.getContext());
   patterns.add<TTOpConverters::TritonPreciseSqrtConverter>(
       patterns.getContext());
-  patterns.add<TTOpConverters::MakeTensorPtrConverter>(patterns.getContext());
-  patterns.add<TTOpConverters::AdvanceConverter>(patterns.getContext());
   patterns.add<TTOpConverters::TransposeConverter>(patterns.getContext());
   patterns.add<TTOpConverters::SplitConverter>(patterns.getContext());
   patterns.add<TTOpConverters::JoinConverter>(patterns.getContext());
   patterns.add<TTOpConverters::CatConverter>(patterns.getContext());
-  patterns.add<TTOpConverters::BitcastConverter>(patterns.getContext());
-  patterns.add<TTOpConverters::LoopConverter<scf::ForOp>>(patterns.getContext(),
-                                                          PatternBenefit(2));
-  patterns.add<TTOpConverters::LoopConverter<scf::WhileOp>>(
-      patterns.getContext(), PatternBenefit(2));
+  patterns.add<TTOpConverters::BitcastConverter>(patterns.getContext(),
+                                                 pointerInfos);
   patterns.add<TTOpConverters::YieldConverter>(patterns.getContext(),
-                                               PatternBenefit(2));
+                                               pointerInfos, PatternBenefit(2));
   patterns.add<TTOpConverters::IfConverter>(
       typeConverter, patterns.getContext(), PatternBenefit(2));
-  patterns.add<TTOpConverters::PointerSelectConverter>(typeConverter,
-                                                       patterns.getContext());
+  patterns.add<TTOpConverters::PointerSelectConverter>(
+      typeConverter, patterns.getContext(), pointerInfos);
 
   patterns.add<TTOpConverters::DeviceAssertConverter>(patterns.getContext());
   patterns.add<TTOpConverters::DevicePrintConverter>(patterns.getContext());
   patterns.add<TTOpConverters::MatmulConverter>(patterns.getContext());
-  patterns.add<TTOpConverters::DotConverter>(patterns.getContext());
+  patterns.add<TritonAscendOpConverters::DotConverter>(patterns.getContext());
   patterns.add<TTOpConverters::DotScaledConverter>(patterns.getContext());
-  patterns.add<TTOpConverters::PtrToIntConverter>(patterns.getContext());
+  patterns.add<TTOpConverters::PtrToIntConverter>(patterns.getContext(),
+                                                  pointerInfos);
   patterns.add<TTOpConverters::IntToPtrConverter>(typeConverter,
                                                   patterns.getContext());
 
-  patterns.add<TTOpConverters::UnstructuredLoadConverter>(
+  patterns.add<TritonAscendOpConverters::IndirectLoadConverter>(
+      patterns.getContext(), pointerInfos);
+  patterns.add<TritonAscendOpConverters::StrideLoadConverter>(
+      patterns.getContext(), pointerInfos);
+  patterns.add<TritonAscendOpConverters::StrideStoreConverter>(
+      patterns.getContext(), pointerInfos);
+  patterns.add<TritonAscendOpConverters::IndirectStoreConverter>(
+      patterns.getContext(), pointerInfos);
+  patterns.add<TritonAscendOpConverters::GatherOutToUbConverter>(
+      patterns.getContext(), pointerInfos);
+  patterns.add<TritonAscendOpConverters::ScatterUbToOutConverter>(
+      patterns.getContext(), pointerInfos);
+  patterns.add<TritonAscendOpConverters::IndexSelectSimdConverter>(
+      patterns.getContext(), pointerInfos);
+  patterns.add<TritonAscendOpConverters::IndexPutConverter>(
+      patterns.getContext(), pointerInfos);
+  patterns.add<TritonAscendOpConverters::SortOpConverter>(
       patterns.getContext());
-  patterns.add<TTOpConverters::UnstructuredStoreConverter>(
+  patterns.add<TritonAscendOpConverters::FlipOpConverter>(
       patterns.getContext());
-  patterns.add<TTOpConverters::StrideLoadConverter>(patterns.getContext());
-  patterns.add<TTOpConverters::StrideStoreConverter>(patterns.getContext());
-  patterns.add<TTOpConverters::GatherOutToUbConverter>(patterns.getContext());
-  patterns.add<TTOpConverters::ScatterUbToOutConverter>(patterns.getContext());
-  patterns.add<TTOpConverters::IndexSelectSimdConverter>(patterns.getContext());
-  patterns.add<TTOpConverters::IndexPutConverter>(patterns.getContext());
-  patterns.add<TTOpConverters::SortOpConverter>(patterns.getContext());
-  patterns.add<TTOpConverters::FlipOpConverter>(patterns.getContext());
   patterns.add<TTOpConverters::GatherConverter>(patterns.getContext());
   // On 950 (910B4/91095), histogram is lowered via hivm.custom builtin
   // template. On other targets, histogram is handled by TritonToHFusion pass
@@ -1820,7 +1856,7 @@ void TritonToLinalgPass::populateTritonToLinalgConversionPatterns(
   // Add convert pattern for structured custom ops.
   patterns.add<StructuredCustomOpConverter<hivm::CustomOp>,
                StructuredCustomOpConverter<hivm::CustomMacroOp>>(
-      patterns.getContext());
+      patterns.getContext(), pointerInfos);
 
   if (!this->namedOps) {
     linalg::populateElementwiseToLinalgConversionPatterns(patterns);
@@ -1915,63 +1951,12 @@ TritonToLinalgPass::processPtrBroadcastOperations(ModuleOp moduleOp) {
   return success();
 }
 
-LogicalResult
-TritonToLinalgPass::processImplicitPermuteOperations(ModuleOp moduleOp) {
-  mlir::RewritePatternSet patterns(&getContext());
-  patterns.add<ImplicitPermute::LoadConverter>(patterns.getContext());
-  patterns.add<ImplicitPermute::StoreConverter>(patterns.getContext());
-  patterns.add<ImplicitPermute::AtomicRMWConverter>(patterns.getContext());
-  patterns.add<ImplicitPermute::AtomicCASConverter>(patterns.getContext());
-  patterns.add<CannonicalizerConverter::SplatCmpConverter>(
-      patterns.getContext());
-
-  if (failed(applyPatternsGreedily(moduleOp, std::move(patterns)))) {
-    LLVM_DEBUG({ llvm::dbgs() << "ImplicitPermute: rewrite MemOp failed\n"; });
-  }
-
-  mlir::PassManager pm(&getContext(), moduleOp.getOperationName());
-  pm.addPass(createCSEPass());
-  pm.addPass(createCanonicalizerPass());
-  return runPipeline(pm, getOperation());
-}
-
 LogicalResult TritonToLinalgPass::processStridedLoadStoreRewriteOperations(
     ModuleOp moduleOp) {
   // The strided-axis rewrites below only apply in 950 SIMT mode. On other
   // targets we leave strided loads to the legacy strided DMA lowering.
-  bool hasModelControlledFunction =
-      mlir::ascend::simt_selection::isModelControlled(moduleOp);
-  if (!hasModelControlledFunction) {
-    moduleOp.walk([&](triton::FuncOp funcOp) {
-      if (mlir::ascend::simt_selection::isModelControlled(funcOp))
-        hasModelControlledFunction = true;
-    });
-  }
-
-  bool hasModelSelectedMemoryOp = false;
-  if (hasModelControlledFunction) {
-    moduleOp.walk([&](Operation *op) {
-      if (!isa<triton::LoadOp, triton::StoreOp>(op))
-        return WalkResult::advance();
-      if (mlir::ascend::simt_selection::isModelControlled(op) &&
-          mlir::ascend::simt_selection::shouldUseSimtTemplate(
-              op, /*legacyForceSimt=*/false)) {
-        hasModelSelectedMemoryOp = true;
-        return WalkResult::interrupt();
-      }
-      return WalkResult::advance();
-    });
-  }
-
-  // A concrete model decision owns routing for this compilation.  In
-  // particular, compile_mode=simd_simt still sets the historical global force
-  // flag, but all-SIMD and mixed-without-memory selections must not activate
-  // the module-wide strided/coalescing rewrites.
-  const bool useLegacyGlobalForce =
-      compileModeFlag == triton::ascend::CompileMode::SimdSimtTemplate &&
-      !hasModelControlledFunction;
   if (!(compileOn91095Flag &&
-        (useLegacyGlobalForce || hasModelSelectedMemoryOp))) {
+        triton::ascend::isSimtTemplateMode(compileModeFlag))) {
     return success();
   }
 
@@ -2035,7 +2020,6 @@ void TritonToLinalgPass::runOnOperation() {
   }
 
   auto moduleOp = getOperation();
-  materializeSimtScopeExecutionContract(moduleOp);
 
   // Remember whether the input carries concrete source locations before
   // conversion creates helper operations with synthetic NameLocs. If Triton
@@ -2135,19 +2119,12 @@ void TritonToLinalgPass::normalizeMemoryAccessForms(ModuleOp moduleOp) {
     signalPassFailure();
   }
 
-  // Execute implicit permute
-  if (failed(processImplicitPermuteOperations(moduleOp))) {
-    LLVM_DEBUG(
-        { llvm::dbgs() << "Failed to process implicit permute operations\n"; });
-    signalPassFailure();
-  }
-
   // SIMT IndirectLoad fast-path rewrite (runs after ImplicitPermute so the
   // permuted access patterns have already been absorbed; this step only
-  // catches non-permuted last-axis stride > 1 accesses).
+  // catches non-permuted last-axis stride > 1 loads).
   if (failed(processStridedLoadStoreRewriteOperations(moduleOp))) {
     LLVM_DEBUG({
-      llvm::dbgs() << "Failed to process strided-access rewrite operations\n";
+      llvm::dbgs() << "Failed to process indirect-load rewrite operations\n";
     });
     signalPassFailure();
   }
@@ -2212,44 +2189,26 @@ LogicalResult TritonToLinalgPass::prepareMemoryConversion(ModuleOp moduleOp) {
     addProgramInfo(func, globalKernel);
   }
 
-  // Mark the control-flow boundaries that must be structurally rewritten
-  // while pointer values and address-only tensor carriers are still present.
-  moduleOp.walk([this](LoopLikeOpInterface loopOp) {
-    auto *op = loopOp.getOperation();
-    // CFO-expanded pointer loops already carry policy-owned descriptor
-    // components. They require ordinary nested-op conversion, not the legacy
-    // pointer-loop decomposition a second time. Unmarked loops are delegated
-    // only when their original boundary still carries Triton pointer/address
-    // state. A fixed-layout memref is already a complete SCF value; the fact
-    // that its init is produced by reinterpret_cast does not make it BlockData.
-    bool hasExpandedPointerDescriptor =
-        op->hasAttr(mlir::triton::controlflow::kPointerDescriptorBoundaryAttr);
-    if (!op->hasAttr("ExtractedLoadOrStore") &&
-        needsLegacyBlockDataLoopRewrite(loopOp))
-      op->setAttr("UnhandledLoopOp", UnitAttr::get(op->getContext()));
-
-    if (hasExpandedPointerDescriptor)
-      return;
-
-    for (auto res : loopOp->getResults()) {
-      if (auto tensorType = dyn_cast<RankedTensorType>(res.getType());
-          tensorType &&
-          !isa<triton::PointerType>(tensorType.getElementType())) {
-        IRRewriter rewriter(op->getContext());
-        rewriter.setInsertionPointAfter(op);
-        auto newVal =
-            rewriter.create<tensor::CastOp>(op->getLoc(), res.getType(), res);
-        rewriter.replaceAllUsesExcept(res, newVal, newVal);
-      }
-    }
-  });
-  return success();
+  if (failed(LoadStoreConverter::rewriteOffsetLoops(moduleOp)))
+    return failure();
+  if (failed(LoadStoreConverter::scalarizeIndirectAccesses(moduleOp)))
+    return failure();
+  // Indirect expansion can introduce new scalar stores/atomics. Normalize
+  // those before collecting the immutable pointer facts for conversion.
+  RewritePatternSet scalarPatterns(&getContext());
+  scalarPatterns.add<LoadStoreConverter::ScalarStoreCanonicalizer,
+                     LoadStoreConverter::ScalarAtomicRMWCanonicalizer,
+                     LoadStoreConverter::ScalarAtomicCASCanonicalizer>(
+      &getContext());
+  return applyPatternsGreedily(moduleOp, std::move(scalarPatterns));
 }
 
 // Consume memory operations and pointer transports while numerical tensor
 // types stay intact. Both stages retain the shared pattern registration;
 // the type converter and legality rules select the work for this stage.
 LogicalResult TritonToLinalgPass::convertMemoryAndPointers(ModuleOp moduleOp) {
+  if (failed(collectMemoryPointerInfos(moduleOp, pointerInfos)))
+    return failure();
   RewritePatternSet memoryPatterns(&getContext());
   ConversionTarget memoryTarget(getContext());
   MemoryTypeConverter memoryTypeConverter;
@@ -2257,8 +2216,15 @@ LogicalResult TritonToLinalgPass::convertMemoryAndPointers(ModuleOp moduleOp) {
   this->populateTritonToLinalgConversionPatterns(
       memoryTypeConverter, memoryPatterns, LAUNCH_GRID_RANK);
 
-  if (failed(applyPartialConversion(moduleOp, memoryTarget,
-                                    std::move(memoryPatterns)))) {
+  // Pure source pointer producers survive until the memory-stage cleanup.
+  // Leave their type bridges in the IR for DCE instead of requiring reverse
+  // memref-to-pointer materializations before those producers can be erased.
+  ConversionConfig config;
+  config.buildMaterializations = false;
+  auto result = applyPartialConversion(moduleOp, memoryTarget,
+                                       std::move(memoryPatterns), config);
+  pointerInfos.clear();
+  if (failed(result)) {
     moduleOp->emitError("failed to convert memory operations");
     return failure();
   }
@@ -2274,9 +2240,7 @@ TritonToLinalgPass::convertRemainingComputations(ModuleOp moduleOp) {
   TritonTypeConverter tritonTypeConverter{};
   this->addDynamicLegal(target, tritonTypeConverter);
 
-  auto loopOpLegalFn = [](LoopLikeOpInterface loopOp) {
-    return !loopOp->hasAttr("UnhandledLoopOp");
-  };
+  auto loopOpLegalFn = [](LoopLikeOpInterface loopOp) { return true; };
 
   target.addIllegalOp<triton::ScanOp>();
   target.addIllegalOp<triton::MapElementwiseOp>();
@@ -2402,26 +2366,59 @@ LogicalResult TritonToLinalgPass::finalizePointerCasts(ModuleOp moduleOp) {
             "memref<?xdtype> type");
         return failure();
       }
-      int64_t castOpSize = 0;
-      SmallVector<int64_t> dynamicSizes;
-      for (const auto &[size, stride] : llvm::zip_equal(sizes, staticStrides)) {
-        assert(!ShapedType::isDynamic(size));
-        if (ShapedType::isDynamic(stride))
-          dynamicSizes.push_back(size);
-        else
-          castOpSize = size * stride;
-      }
       rewriter.setInsertionPoint(reinterpretCastOp);
-      Value dynamicSize = rewriter.create<arith::ConstantOp>(
-          op.getLoc(), rewriter.getIndexAttr(castOpSize));
-      for (const auto &[size, stride] :
-           llvm::zip_equal(dynamicSizes, strides)) {
-        Value axisSize = rewriter.create<arith::ConstantOp>(
-            op.getLoc(), rewriter.getIndexAttr(size));
-        axisSize =
-            rewriter.create<arith::MulIOp>(op.getLoc(), stride, axisSize);
-        dynamicSize =
-            rewriter.create<arith::AddIOp>(op.getLoc(), dynamicSize, axisSize);
+      Location loc = reinterpretCastOp.getLoc();
+      OpFoldResult zero = rewriter.getIndexAttr(0);
+      OpFoldResult one = rewriter.getIndexAttr(1);
+      OpFoldResult minimumReach = zero, maximumReach = zero;
+      bool keepLayout =
+          isScalarPointerCarrier &&
+          reachesLayoutSensitiveBoundary(reinterpretCastOp.getResult());
+      Value dynamicSize;
+      if (isScalarPointerCarrier) {
+        // A view reaches sum(min(0, (size - 1) * stride)) through
+        // sum(max(0, (size - 1) * stride)), inclusive. Summing each axis
+        // preserves multidimensional, zero and negative stride layouts.
+        // Custom memory operations can keep source dimensions dynamic.
+        for (auto [size, stride] :
+             llvm::zip_equal(reinterpretCastOp.getConstifiedMixedSizes(),
+                             reinterpretCastOp.getMixedStrides())) {
+          OpFoldResult lastIndex = subOpFoldResult(size, one, loc, rewriter);
+          OpFoldResult extent = mulOpFoldResult(
+              lastIndex, stride, loc, rewriter, rewriter.getIndexType());
+          if (!keepLayout)
+            minimumReach = addOpFoldResult(
+                minimumReach, minOpFoldResult(zero, extent, loc, rewriter), loc,
+                rewriter);
+          maximumReach = addOpFoldResult(
+              maximumReach, maxOpFoldResult(zero, extent, loc, rewriter), loc,
+              rewriter);
+        }
+        if (!keepLayout) {
+          OpFoldResult span = addOpFoldResult(
+              subOpFoldResult(maximumReach, minimumReach, loc, rewriter), one,
+              loc, rewriter);
+          dynamicSize = getValueOrCreateConstantIndexOp(rewriter, loc, span);
+        }
+      } else {
+        int64_t castOpSize = 0;
+        SmallVector<int64_t> dynamicSizes;
+        for (const auto &[size, stride] :
+             llvm::zip_equal(sizes, staticStrides)) {
+          assert(!ShapedType::isDynamic(size));
+          if (ShapedType::isDynamic(stride))
+            dynamicSizes.push_back(size);
+          else
+            castOpSize = size * stride;
+        }
+        dynamicSize = rewriter.create<arith::ConstantIndexOp>(loc, castOpSize);
+        for (const auto &[size, stride] :
+             llvm::zip_equal(dynamicSizes, strides)) {
+          Value axisSize = rewriter.create<arith::ConstantIndexOp>(loc, size);
+          axisSize = rewriter.create<arith::MulIOp>(loc, stride, axisSize);
+          dynamicSize =
+              rewriter.create<arith::AddIOp>(loc, dynamicSize, axisSize);
+        }
       }
       auto staticOffset = reinterpretCastOp.getStaticOffsets()[0];
       auto materializeOffset = [&](Type targetType) -> Value {
@@ -2498,21 +2495,16 @@ LogicalResult TritonToLinalgPass::finalizePointerCasts(ModuleOp moduleOp) {
         continue;
       }
 
-      if (reachesLayoutSensitiveBoundary(reinterpretCastOp.getResult())) {
+      if (keepLayout) {
         // Keep the original offset and result type at externally typed
         // boundaries. The replacement PointerCast still starts at the old
         // address, so its capacity must include the leading view displacement.
-        Value pointerCapacity = dynamicSize;
-        Value offsetElements = materializeOffset(pointerCapacity.getType());
-        Value leadingExtent = offsetElements;
-        if (ShapedType::isDynamic(staticOffset)) {
-          Value zero = rewriter.create<arith::ConstantIndexOp>(op.getLoc(), 0);
-          leadingExtent = rewriter.create<arith::MaxSIOp>(op.getLoc(),
-                                                          offsetElements, zero);
-        }
-        if (ShapedType::isDynamic(staticOffset) || staticOffset > 0)
-          pointerCapacity = rewriter.create<arith::AddIOp>(
-              op.getLoc(), pointerCapacity, leadingExtent);
+        OpFoldResult end = addOpFoldResult(
+            reinterpretCastOp.getConstifiedMixedOffset(), maximumReach, loc,
+            rewriter, rewriter.getIndexType());
+        end = addOpFoldResult(end, one, loc, rewriter);
+        Value pointerCapacity = getValueOrCreateConstantIndexOp(
+            rewriter, loc, maxOpFoldResult(zero, end, loc, rewriter));
         auto newCastOp = createPointerCast(addr, pointerCapacity);
         rewriter.modifyOpInPlace(reinterpretCastOp, [&] {
           reinterpretCastOp.getSourceMutable().assign(newCastOp.getResult());
@@ -2520,7 +2512,16 @@ LogicalResult TritonToLinalgPass::finalizePointerCasts(ModuleOp moduleOp) {
         continue;
       }
 
-      Value offsetValue = materializeOffset(addr.getType());
+      OpFoldResult firstElement =
+          addOpFoldResult(reinterpretCastOp.getConstifiedMixedOffset(),
+                          minimumReach, loc, rewriter, rewriter.getIndexType());
+      Value offsetValue =
+          getValueOrCreateConstantIndexOp(rewriter, loc, firstElement);
+      if (offsetValue.getType() != addr.getType())
+        offsetValue = rewriter.create<arith::IndexCastOp>(loc, addr.getType(),
+                                                          offsetValue);
+      OpFoldResult rebasedOffset =
+          subOpFoldResult(zero, minimumReach, loc, rewriter);
       Value elementTypeSize;
       if (auto intType = dyn_cast<IntegerType>(elementType)) {
         elementTypeSize = rewriter.create<arith::ConstantOp>(
@@ -2538,19 +2539,18 @@ LogicalResult TritonToLinalgPass::finalizePointerCasts(ModuleOp moduleOp) {
       Value realAddr =
           rewriter.create<arith::AddIOp>(op.getLoc(), addr, offsetValue);
       auto newCastOp = createPointerCast(realAddr, dynamicSize);
-      // realAddr already includes the old reinterpret-cast offset in bytes.
-      // The replacement view therefore starts at offset zero, and its result
-      // type must describe the same rebased layout. Reusing the old type here
-      // would combine static_offsets=[0] with (for example) a type-level
-      // offset of 1, which is rejected by the ReinterpretCast verifier.
+      // The new allocation starts at the lowest addressed element. A
+      // reverse view retains a positive origin within that allocation.
       auto oldResultType =
           cast<MemRefType>(reinterpretCastOp.getResult().getType());
       SmallVector<int64_t> rebasedStrides(
           oldResultType.getStridesAndOffset().first);
       auto rebasedResultType = MemRefType::get(
           oldResultType.getShape(), oldResultType.getElementType(),
-          StridedLayoutAttr::get(oldResultType.getContext(), /*offset=*/0,
-                                 rebasedStrides),
+          StridedLayoutAttr::get(
+              oldResultType.getContext(),
+              getConstantIntValue(rebasedOffset).value_or(ShapedType::kDynamic),
+              rebasedStrides),
           oldResultType.getMemorySpace());
 
       // Keep the old result and replacement types equal while RAUW updates all
@@ -2560,10 +2560,9 @@ LogicalResult TritonToLinalgPass::finalizePointerCasts(ModuleOp moduleOp) {
       });
       auto rebasedReinterpretCast =
           rewriter.replaceOpWithNewOp<memref::ReinterpretCastOp>(
-              reinterpretCastOp, rebasedResultType, newCastOp, ValueRange({}),
-              reinterpretCastOp.getSizes(), reinterpretCastOp.getStrides(),
-              SmallVector<int64_t>({0}), reinterpretCastOp.getStaticSizes(),
-              reinterpretCastOp.getStaticStrides());
+              reinterpretCastOp, rebasedResultType, newCastOp, rebasedOffset,
+              reinterpretCastOp.getMixedSizes(),
+              reinterpretCastOp.getMixedStrides());
       if (failed(propagateRebasedSubviewTypes(
               rebasedReinterpretCast.getResult(), rewriter))) {
         rebasedReinterpretCast.emitError(
@@ -2640,13 +2639,16 @@ void TritonToLinalgPass::optimizeInterleavedStores(ModuleOp moduleOp) {
   for (auto [blockArg, materializeVec] : interleaveCandidate) {
     // Just enable optimization where exists double materializeOp with same
     // block argument destination.
-    if (materializeVec.size() != 2)
+    // Merging stores must preserve the condition under which each executes.
+    if (materializeVec.size() != 2 ||
+        materializeVec[0]->getBlock() != materializeVec[1]->getBlock())
       continue;
     auto result = InterleaveStatusOptimization(materializeVec);
   }
 
   for (auto [blockArg, materializeVec] : interleaveCandidateWithMask) {
-    if (materializeVec.size() != 2)
+    if (materializeVec.size() != 2 ||
+        materializeVec[0]->getBlock() != materializeVec[1]->getBlock())
       continue;
     auto result = InterleaveStatusWithMaskOptimization(materializeVec);
   }
@@ -2717,22 +2719,6 @@ void TritonToLinalgPass::repairUnknownLocations(ModuleOp moduleOp) {
     }
     return WalkResult::advance();
   });
-
-  // Model report attributes are compile-time control state, not device IR.
-  // Python has already copied the report into compiler metadata.  Preserve
-  // scope.scope itself: it is the native BiShengIR execution-region contract,
-  // not a private cost-model marker.
-  for (llvm::StringRef name : {
-           "ascend.simt_costmodel.effective",
-           "ascend.simt_costmodel.recommended",
-           "ascend.simt_costmodel.selection_source",
-           "ascend.simt_costmodel.all_simd_score",
-           "ascend.simt_costmodel.all_simt_score",
-           "ascend.simt_costmodel.mixed_score",
-           "ascend.simt_costmodel.superblock_factor",
-           "ascend.simt_costmodel.report_json",
-       })
-    moduleOp->removeAttr(name);
 }
 
 std::unique_ptr<OperationPass<ModuleOp>>

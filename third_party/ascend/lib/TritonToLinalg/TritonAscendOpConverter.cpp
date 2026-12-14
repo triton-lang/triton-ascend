@@ -22,9 +22,11 @@
  */
 
 #include "TritonToLinalg/TritonAscendOpConverter.h"
+#include "TritonToLinalg/TritonToLinalgPass.h"
 #include "Utils/Utils.h"
 
 #include "bishengir/Dialect/Annotation/IR/Annotation.h"
+#include "bishengir/Dialect/HFusion/IR/HFusion.h"
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
@@ -565,17 +567,29 @@ LogicalResult ScatterUbToOutConverter::matchAndRewrite(
   return success();
 }
 
+// Derive the contiguous burst length of an unstructured access from the
+// trailing structured dimensions, mirroring the SIMD/SIMT fusion contract.
+static int64_t
+computeUnstructuredBurstLength(ArrayRef<int64_t> shape,
+                               ArrayRef<int64_t> unstructuredDims) {
+  int64_t firstStructuredDimension = 0;
+  if (!unstructuredDims.empty())
+    firstStructuredDimension = *llvm::max_element(unstructuredDims) + 1;
+
+  int64_t burstLength = 1;
+  for (int64_t i = firstStructuredDimension;
+       i < static_cast<int64_t>(shape.size()); ++i) {
+    if (ShapedType::isDynamic(shape[i]))
+      return 1;
+    burstLength *= shape[i];
+  }
+  return burstLength;
+}
+
 LogicalResult IndirectLoadConverter::matchAndRewrite(
     triton::ascend::UnstructuredLoadOp op, OpAdaptor adaptor,
     ConversionPatternRewriter &rewriter) const {
   auto loc = op.getLoc();
-
-  auto moduleOp = op->getParentOfType<ModuleOp>();
-  rewriter.setInsertionPoint(moduleOp.getBody(),
-                             std::prev(moduleOp.getBody()->end()));
-
-  auto funcName =
-      ConverterUtils::generateUniqueFuncName(moduleOp, funcNameBase);
 
   auto src = adaptor.getSrc();
   {
@@ -588,6 +602,35 @@ LogicalResult IndirectLoadConverter::matchAndRewrite(
                                          "cannot materialize memory address");
     src = *pointer;
   }
+
+  // SIMD/SIMT mixed mode fuses the unstructured access into a gather whose
+  // burst length is derived from the unstructured dimensions.
+  if (compileModeFlag == triton::ascend::CompileMode::SimdSimt) {
+    if (!isa<MemRefType>(src.getType()))
+      return rewriter.notifyMatchFailure(op, "expected MemRefType for base");
+    rewriter.setInsertionPoint(op);
+    auto resultType = cast<RankedTensorType>(op.getResult().getType());
+    int64_t burstLength = computeUnstructuredBurstLength(
+        resultType.getShape(), op.getUnstructuredDims());
+    Value burstLengthValue =
+        rewriter.create<arith::ConstantIntOp>(loc, burstLength, 32);
+    Value destination = rewriter.create<tensor::EmptyOp>(
+        loc, resultType.getShape(), resultType.getElementType());
+    auto gather = rewriter.create<hfusion::GatherLoadOp>(
+        loc, src, op.getOffsets(), burstLengthValue, op.getMask(),
+        op.getOther(), destination, hfusion::CacheModifierAttr{},
+        hfusion::EvictionPolicyAttr{}, op.getIsVolatileAttr());
+    rewriter.replaceOp(op, gather.getResult());
+    return success();
+  }
+
+  auto moduleOp = op->getParentOfType<ModuleOp>();
+  rewriter.setInsertionPoint(moduleOp.getBody(),
+                             std::prev(moduleOp.getBody()->end()));
+
+  auto funcName =
+      ConverterUtils::generateUniqueFuncName(moduleOp, funcNameBase);
+
   auto offsets = op.getOffsets();
   auto mask = op.getMask();
   auto other = op.getOther();
@@ -760,6 +803,24 @@ LogicalResult IndirectStoreConverter::matchAndRewrite(
   auto offsets = op.getOffsets();
   auto value = op.getValue();
   auto mask = op.getMask();
+
+  // SIMD/SIMT mixed mode fuses the unstructured access into a scatter whose
+  // burst length is derived from the unstructured dimensions.
+  if (compileModeFlag == triton::ascend::CompileMode::SimdSimt) {
+    if (!isa<MemRefType>(src.getType()))
+      return rewriter.notifyMatchFailure(op, "expected MemRefType for base");
+    rewriter.setInsertionPoint(op);
+    int64_t burstLength = computeUnstructuredBurstLength(
+        cast<RankedTensorType>(value.getType()).getShape(),
+        op.getUnstructuredDims());
+    Value burstLengthValue =
+        rewriter.create<arith::ConstantIntOp>(loc, burstLength, 32);
+    rewriter.create<hfusion::ScatterStoreOp>(
+        loc, TypeRange{}, offsets, value, burstLengthValue, mask, src,
+        hfusion::CacheModifierAttr{}, hfusion::EvictionPolicyAttr{});
+    rewriter.eraseOp(op);
+    return success();
+  }
 
   // convert !tt.ptr<f32> to memref<?xf32>
   auto srcTy = dyn_cast<MemRefType>(src.getType());

@@ -21,6 +21,7 @@
  */
 
 #include "TritonToUnstructure/UnstructureConversionPass.h"
+#include "AscendModel/Transforms/SimtSelection.h"
 #include "TritonMemoryAccess/PtrAnalysis.h"
 #include "TritonMemoryAccess/Utils.h"
 #include "TritonToLinalg/MaskAnalysis.h"
@@ -390,6 +391,7 @@ template <typename MemAccOpTy>
 LogicalResult tryRewriteIndirectFastPath(MemAccOpTy op, Location loc,
                                          Value srcPtr, Value ptrOffset,
                                          ArrayRef<int64_t> resultShape,
+                                         ArrayRef<int64_t> unstructuredDims,
                                          PatternRewriter &rewriter) {
   // Indirect backend operations accept one scalar base plus lane offsets. An
   // opaque tensor base can contain a different pointer in every lane, so it
@@ -422,6 +424,8 @@ LogicalResult tryRewriteIndirectFastPath(MemAccOpTy op, Location loc,
         loc, resultType, srcPtr, ptrOffset, mask, other,
         op.getIsVolatile() ||
             ConverterUtils::requiresVolatileIndirectLoad(op.getPtr(), op));
+    indirect->setAttr("unstructuredDims",
+                      rewriter.getDenseI64ArrayAttr(unstructuredDims));
     rewriter.replaceOp(op, indirect.getResult());
     LLVM_DEBUG({
       auto &os = llvm::dbgs();
@@ -453,6 +457,8 @@ LogicalResult tryRewriteIndirectFastPath(MemAccOpTy op, Location loc,
     }
     auto indirect = rewriter.create<triton::ascend::UnstructuredStoreOp>(
         loc, srcPtr, ptrOffset, value, mask);
+    indirect->setAttr("unstructuredDims",
+                      rewriter.getDenseI64ArrayAttr(unstructuredDims));
     rewriter.eraseOp(op);
     LLVM_DEBUG({
       auto &os = llvm::dbgs();
@@ -800,6 +806,13 @@ LogicalResult UnstructuredMemAccessConverter<MemAccOpTy>::matchAndRewrite(
   auto isStructured = [&] {
     return llvm::all_of(structuredAxes, [](bool v) { return v; });
   };
+  // Axes the analysis could not prove structured. Carried on the created
+  // unstructured access ops so TritonToLinalg can derive the gather/scatter
+  // burst length in SIMD/SIMT mode.
+  SmallVector<int64_t> unstructuredDims;
+  for (auto [i, axis] : llvm::enumerate(info.offsets.axes))
+    if (axis.kind == mlir::triton::ptr::AxisKind::Unknown)
+      unstructuredDims.push_back(i);
   Value srcPtr = info.base;
   Value ptrOffset;
   if (!info.block) {
@@ -874,9 +887,13 @@ LogicalResult UnstructuredMemAccessConverter<MemAccOpTy>::matchAndRewrite(
   // masks that did not scalarize continue through the existing paths below.
   if (runtimeLoopMask) {
     if (compileOn91095Flag &&
-        triton::ascend::isSimtTemplateMode(unstructureCompileMode) &&
+        (triton::ascend::isSimtTemplateMode(unstructureCompileMode) ||
+         (unstructureCompileMode == triton::ascend::CompileMode::SimdSimt &&
+          mlir::ascend::simt_selection::shouldUseSimtTemplate(
+              op, /*legacyForceSimt=*/false))) &&
         succeeded(tryRewriteIndirectFastPath(op, loc, srcPtr, ptrOffset,
-                                             ptrType.getShape(), rewriter)))
+                                             ptrType.getShape(),
+                                             unstructuredDims, rewriter)))
       return success();
     return op.emitError(
         "cannot lower this loop-carried mask with a masked "
@@ -974,10 +991,26 @@ LogicalResult UnstructuredMemAccessConverter<MemAccOpTy>::matchAndRewrite(
         continuousSize < 64) || // cont mask
        (axisDiscreteMask && discreteSize > continuousSize) ||
        mixCompileDiscreteMask);
+  // Mixed SimdSimt routing keeps the legacy unstructured fast path for
+  // genuinely unstructured accesses: a trailing structured axis shorter than
+  // 64 bytes, or a discrete mask the discrete-mask pass deferred here. The
+  // long-axis exclusion mirrors the template branch — a >= 64-byte trailing
+  // structured run is cheaper as a structured parallel copy than as an
+  // indirect gather/scatter.
+  const bool legacyMixedRoute =
+      unstructureCompileMode == triton::ascend::CompileMode::SimdSimt ||
+      unstructureCompileMode == triton::ascend::CompileMode::SimdSimtTemplate;
+  bool simtMixedFastPathEnabled =
+      compileOn91095Flag &&
+      unstructureCompileMode == triton::ascend::CompileMode::SimdSimt &&
+      mlir::ascend::simt_selection::shouldUseSimtTemplate(op,
+                                                          legacyMixedRoute) &&
+      ((!isStructured() && continuousSize < 64) || mixCompileDiscreteMask);
   bool rankWithinIndirectLoadStoreFastPathLimit = resultShape.size() <= 5;
-  if (templateIndirectFastPathEnabled &&
+  if ((templateIndirectFastPathEnabled || simtMixedFastPathEnabled) &&
       succeeded(tryRewriteIndirectFastPath(op, loc, srcPtr, ptrOffset,
-                                           resultShape, rewriter))) {
+                                           resultShape, unstructuredDims,
+                                           rewriter))) {
     return success();
   }
 

@@ -386,6 +386,9 @@ def UnstructuredLoadOp : TT_Ascend_Op<"unstructured_load", [
     - other (optional): if mask[idx] is false, return other[idx]
     - isVolatile: defaults to true. Set to false only when analysis proves
       the source pointer has no prior possible writes.
+    - unstructuredDims (optional): indices of the address axes the analysis
+      could not prove structured. TritonToLinalg uses them to derive the
+      gather burst length in SIMD/SIMT mode.
   }];
 
   let arguments = (
@@ -393,7 +396,8 @@ def UnstructuredLoadOp : TT_Ascend_Op<"unstructured_load", [
         TT_IntTensor:$offsets,
         Optional<TT_BoolLike>:$mask,
         Optional<TT_Type>:$other,
-        DefaultValuedAttr<BoolAttr, "true">:$isVolatile
+        DefaultValuedAttr<BoolAttr, "true">:$isVolatile,
+        DefaultValuedAttr<DenseI64ArrayAttr, "{}">:$unstructuredDims
   );
 
   let results = (outs TT_Tensor:$result);
@@ -428,13 +432,17 @@ def UnstructuredStoreOp : TT_Ascend_Op<"unstructured_store", [
     - offsets: Tensor of per-element offsets (relative to `src`) for accessing source memory
     - value: The tensor of elements to be stored
     - mask (optional): If mask[idx] is false, do not store value[idx] at pointer[idx]
+    - unstructuredDims (optional): indices of the address axes the analysis
+      could not prove structured. TritonToLinalg uses them to derive the
+      scatter burst length in SIMD/SIMT mode.
   }];
 
   let arguments = (
     ins TT_Ptr:$src,
         TT_IntTensor:$offsets,
         TT_Type:$value,
-        Optional<TT_BoolLike>:$mask
+        Optional<TT_BoolLike>:$mask,
+        DefaultValuedAttr<DenseI64ArrayAttr, "{}">:$unstructuredDims
   );
 
   let assemblyFormat = [{

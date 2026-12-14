@@ -3,6 +3,7 @@ import torch_npu
 import triton
 import triton.language as tl
 import triton.language.extra.cann.extension as al
+import pytest
 
 
 @triton.jit
@@ -26,6 +27,7 @@ def triton_if_advance_kernel(in_ptr0, in_ptr1, out_ptr, xnumel, ynumel, k_loops,
     tl.store(O_block_ptr, res)
 
 
+@pytest.mark.skip(reason="Block pointers have been removed in favor of the tensor descriptor API")
 def test_if_advance():
     x = torch.randn((64, 256), dtype=torch.float32, device="npu")
     y = torch.randn((256, 64), dtype=torch.float32, device="npu")

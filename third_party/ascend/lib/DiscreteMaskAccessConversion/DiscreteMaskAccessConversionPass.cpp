@@ -508,8 +508,12 @@ struct DiscreteMaskStoreConversion : OpRewritePattern<triton::StoreOp> {
         auto lockOp = rewriter.create<hivm::SyncBlockLockOp>(loc, lockVar);
         markSyncBlockLockUnordered(lockOp.getOperation());
       }
+      // The synthesized read-back must not inherit a store-only cache
+      // modifier (e.g. '.wb'/'.wt'): LoadOp::verify only accepts load cache
+      // modifiers (NONE/CA/CG/CS/CV). Read with the default cache policy.
       auto safeLoad = rewriter.create<triton::LoadOp>(
-          loc, dst, contMask, op.getCache(), op.getEvict(), false);
+          loc, dst, contMask, triton::CacheModifier::NONE, op.getEvict(),
+          false);
       auto selOp = rewriter.create<arith::SelectOp>(loc, discMask, src,
                                                     safeLoad.getResult());
       auto newStore = rewriter.create<triton::StoreOp>(
@@ -536,8 +540,10 @@ struct DiscreteMaskStoreConversion : OpRewritePattern<triton::StoreOp> {
       auto lockOp = rewriter.create<hivm::SyncBlockLockOp>(loc, lockVar);
       markSyncBlockLockUnordered(lockOp.getOperation());
     }
+    // Same store-only cache-modifier constraint as above: the read-back load
+    // cannot carry the store's '.wb'/'.wt' cache modifier.
     auto loadFromDstOp = rewriter.create<triton::LoadOp>(
-        loc, dst, op.getCache(), op.getEvict(), false);
+        loc, dst, triton::CacheModifier::NONE, op.getEvict(), false);
     auto selOp = rewriter.create<arith::SelectOp>(loc, mask, src,
                                                   loadFromDstOp.getResult());
     auto newStore = rewriter.create<triton::StoreOp>(

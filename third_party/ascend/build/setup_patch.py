@@ -142,6 +142,7 @@ def _resolve_ascend_llvm_syspath(mod):
         llvm_system_suffix=os.environ.get("TRITON_LLVM_SYSTEM_SUFFIX") or None,
         llvm_syspath=os.environ.get("LLVM_SYSPATH") or None,
         json_syspath=os.environ.get("JSON_SYSPATH") or None,
+        amd_codegen_path=None,
         ptxas_path=None,
         ptxas_blackwell_path=None,
         cuobjdump_path=None,

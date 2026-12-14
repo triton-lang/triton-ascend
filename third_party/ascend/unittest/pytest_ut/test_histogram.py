@@ -52,7 +52,15 @@ def histogram_mask_kernel(x_ptr, z_ptr, n_elements, N: tl.constexpr, BLOCK_SIZE:
 @pytest.mark.parametrize("M", [2048])
 @pytest.mark.parametrize("N", [2])
 @pytest.mark.parametrize("ncore", [1])
-@pytest.mark.parametrize("dtype", ["int32", "int64"])
+@pytest.mark.parametrize("dtype", [
+    "int32",
+    pytest.param(
+        "int64",
+        marks=pytest.mark.skip(
+            reason="tl.histogram now only accepts 32-bit integer input upstream (d59ee53cf4); "
+            "the removed op_dtype_compat shim restored wider integer support"),
+    ),
+])
 def test_histogram(M, N, ncore, dtype):
     torch.manual_seed(17)
     x = torch.randint(low=0, high=N, size=(M, ), dtype=eval(f'torch.{dtype}')).npu()

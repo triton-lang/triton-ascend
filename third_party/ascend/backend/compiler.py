@@ -1249,6 +1249,10 @@ class NPUOptions:
     launch_cooperative_grid: bool = False
     backend_name: str = 'cann'
     instrumentation_mode: str = ""
+    # Opt-in FPSan behavior flag forwarded by the JIT (upstream #11005).
+    # Ascend does not run the FPSan payload pass yet, so it is accepted as a
+    # recognized compile option but has no lowering effect.
+    fpsan_homomorphic_casts: bool = False
     enable_graph_optimize: bool = True
     supported_fp8_dtypes: Tuple[str] = ("fp8e5", "fp8e4b15", "fp8e4nv", "fp8e4b8", "fp8e5b16")
     deprecated_fp8_dtypes: Tuple[str] = ()

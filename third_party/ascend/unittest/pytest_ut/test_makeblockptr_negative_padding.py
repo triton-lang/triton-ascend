@@ -85,6 +85,7 @@ def negative_padding_with_store_kernel(
 
 
 @pytest.mark.parametrize('param_list', [(8, 8), (16, 16), (32, 32), (64, 64)])
+@pytest.mark.skip(reason="Block pointers have been removed in favor of the tensor descriptor API")
 def test_makeblockptr_load_with_negative_padding(param_list):
     shape = param_list
     torch.manual_seed(1)
@@ -111,6 +112,7 @@ def test_makeblockptr_load_with_negative_padding(param_list):
 
 
 @pytest.mark.parametrize('param_list', [(8, 8), (16, 16), (32, 32), (64, 64)])
+@pytest.mark.skip(reason="Block pointers have been removed in favor of the tensor descriptor API")
 def test_makeblockptr_store_with_negative_padding(param_list):
     shape = param_list
     torch.manual_seed(1)

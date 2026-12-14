@@ -8,9 +8,12 @@
 #define ASCEND_MODEL_TRANSFORMS_PASSES_H
 
 #include "mlir/Pass/Pass.h"
+#include <cstdint>
 #include <memory>
 
 namespace mlir {
+class ModuleOp;
+
 namespace ascend {
 
 //===----------------------------------------------------------------------===//
@@ -19,6 +22,10 @@ namespace ascend {
 
 #define GEN_PASS_DECL
 #include "AscendModel/Transforms/Passes.h.inc"
+
+/// Resolve the warp count before building the route candidates.
+int64_t resolveCostModelNumWarps(ModuleOp module, int64_t numWarps,
+                                 bool numWarpsExplicit);
 
 //===----------------------------------------------------------------------===//
 // Pass Registration (TableGen generated)

@@ -23,7 +23,9 @@
 #include "ascend/include/DynamicCVPipeline/AnalyzeDataFlow.h"
 #include "ascend/include/DynamicCVPipeline/Common/Utils.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/IR/BuiltinOps.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/StringRef.h"
 #include "llvm/Support/Debug.h"
 
 static constexpr const char *DEBUG_TYPE = "analyze-name";
@@ -41,29 +43,33 @@ using namespace triton;
 namespace {
 
 static constexpr llvm::StringLiteral interceptrFunc[]{
-    "_sparse_decode_kernel", "fused_chunk_fwd_kernel",
-    "parallel_nsa_fwd_kernel", "fused_chunk_bwd_kernel",
-    "parallel_nsa_bwd_kernel_dkv"};
+    "_sparse_decode_kernel",       "fused_chunk_fwd_kernel",
+    "parallel_nsa_fwd_kernel",     "fused_chunk_bwd_kernel",
+    "parallel_nsa_bwd_kernel_dkv", "triton_flex_attention_bwd_dkdv_mask_out"};
+
+static constexpr llvm::StringLiteral interceptrFuncPrefixes[] = {
+    "triton_tem_fused_flex_attention_backward_bwd_dkdv_"};
+
+static bool isInterceptedFunc(llvm::StringRef funcName) {
+  return llvm::is_contained(interceptrFunc, funcName) ||
+         llvm::any_of(interceptrFuncPrefixes, [&](llvm::StringRef prefix) {
+           return funcName.starts_with(prefix);
+         });
+}
 
 static LogicalResult verifyFuncNames(ModuleOp module) {
-  bool intercepted = false;
-
-  module.walk([&](func::FuncOp funcOp) -> WalkResult {
-    if (!llvm::is_contained(interceptrFunc, funcOp.getSymName())) {
+  WalkResult result = module.walk([&](func::FuncOp funcOp) -> WalkResult {
+    auto funcName = funcOp.getSymName();
+    if (!isInterceptedFunc(funcName)) {
       return WalkResult::advance();
     }
 
     LDBG("[INFO]: DynamicCVPipeline is interrupted by function name: "
-         << funcOp.getSymName());
-    intercepted = true;
+         << funcName);
     return WalkResult::interrupt();
   });
 
-  if (!intercepted) {
-    return success();
-  }
-
-  return failure();
+  return result.wasInterrupted() ? failure() : success();
 }
 
 } // namespace

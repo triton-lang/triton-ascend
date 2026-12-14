@@ -834,13 +834,24 @@ llvm::json::Object StageMemoryAccess::toJSON() const {
   };
 }
 
-std::string AtomicWorkload::profileKey() const { return kind + "." + dataType; }
+std::string AtomicWorkload::profileKey() const {
+  // The template spelling differs from the frontend spelling. Normalize to the
+  // profile keys so the unsigned halves of a float min/max split do not fall
+  // back to `default`.
+  llvm::StringRef normalized = kind;
+  if (normalized == "umax")
+    normalized = "max";
+  else if (normalized == "umin")
+    normalized = "min";
+  return normalized.str() + "." + dataType;
+}
 
 bool AtomicWorkload::isFiniteAndNonNegative() const {
   const std::array<double, 3> values = {
       logicalElements, logicalOperationInstances, provenContiguousRunWidth};
   return !kind.empty() && !dataType.empty() && !memorySemantic.empty() &&
-         !memoryScope.empty() &&
+         !memoryScope.empty() && std::isfinite(activeElementRatio) &&
+         activeElementRatio >= 0.0 && activeElementRatio <= 1.0 &&
          std::all_of(values.begin(), values.end(), [](double value) {
            return std::isfinite(value) && value >= 0.0;
          });
@@ -861,6 +872,7 @@ llvm::json::Object AtomicWorkload::toJSON() const {
     result["proven_contiguous_run_width"] = nullptr;
   result["result_used"] = resultUsed;
   result["address_depends_on_loaded_index"] = addressDependsOnLoadedIndex;
+  result["active_element_ratio"] = activeElementRatio;
   result["contention"] = contentionUnknown ? "runtime_unknown" : "proven";
   return result;
 }

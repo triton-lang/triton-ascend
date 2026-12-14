@@ -328,7 +328,13 @@ struct AtomicWorkload {
   std::string memoryScope;
   double logicalElements = 0.0;
   double logicalOperationInstances = 0.0;
+  /// Physical programs executing this atomic workload (used to price
+  /// cross-program atomic serialization).
+  int64_t physicalProgramCount = 0;
   double provenContiguousRunWidth = 0.0;
+  /// Static fraction of lanes that actually execute the atomic (mask density).
+  /// 1.0 when unmasked or the mask is statically all-true.
+  double activeElementRatio = 1.0;
   bool resultUsed = false;
   bool addressDependsOnLoadedIndex = false;
   bool contentionUnknown = true;

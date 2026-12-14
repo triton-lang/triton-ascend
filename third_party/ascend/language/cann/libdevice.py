@@ -2683,26 +2683,32 @@ def nextafter(arg0, arg1, _semantic=None):
     """
     Computes the next representable floating-point number from x toward y.
 
-    :param arg0: ``x``. Supported dtype(s): ``float32``.
+    :param arg0: ``x``. Supported dtype(s): ``float16``, ``float32`` (promoted per Triton binary promotion rules; Python literals act as weak scalars).
     :type arg0: scalar or tl.tensor
-    :param arg1: ``y``. Supported dtype(s): ``float32``.
+    :param arg1: ``y``. Supported dtype(s): ``float16``, ``float32`` (promoted per Triton binary promotion rules; Python literals act as weak scalars).
     :type arg1: scalar or tl.tensor
-    :return: The next representable floating-point number.
-    :rtype: ``float32``
+    :return: The next representable floating-point number in the promoted dtype.
+    :rtype: ``float16`` or ``float32``
     """
-    if arg0.dtype == core.dtype("fp32") and (_is_a5_target(_semantic) or _is_a3_target(_semantic)
-                                             or _is_a6_target(_semantic)):
-        return _libdevice_elementwise("", "", [arg0, arg1], {
+    raw_x = core._unwrap_if_constexpr(arg0)
+    raw_y = core._unwrap_if_constexpr(arg1)
+    x, y = _semantic.binary_op_type_checking_impl(raw_x, raw_y)
+    if x.type.scalar.name not in ("fp16", "fp32"):
+        raise ValueError(f"Expected dtype ['fp16', 'fp32'] but got {x.type.scalar.name}")
+    dtype_map = {"fp16": core.int16, "fp32": core.int32}
+    int_type = dtype_map[x.type.scalar.name]
+    if isinstance(raw_y, float) and core.is_negative_zero(raw_y):
+        y = _semantic.bitcast(_semantic.full(y.shape, int_type.get_int_min_value(), int_type), y.dtype)
+    if (x.dtype == core.dtype("fp32") and y.dtype == core.dtype("fp32")
+            and (_is_a5_target(_semantic) or _is_a3_target(_semantic) or _is_a6_target(_semantic))):
+        return _libdevice_elementwise("", "", [x, y], {
             (core.dtype("fp32"), core.dtype("fp32")): ("__hmf_nextafter_fp32", core.dtype("fp32")),
         }, is_pure=True, workspace=(6, core.int32, True), _semantic=_semantic, max_workspace_row_size=4096)
     else:
-        x = _semantic.to_tensor(arg0)
-        y = _semantic.to_tensor(arg1)
-        dtype_map = {"bf16": core.int16, "fp16": core.int16, "fp32": core.int32}
-        min_pos_bit = {"bf16": 0x0001, "fp16": 0x0001, "fp32": 0x00000001}
-        max_neg_bit = {"bf16": 0x8001, "fp16": 0x8001, "fp32": 0x80000001}
-        int_type = dtype_map[x.type.scalar.name]
+        min_pos_bit = {"fp16": 0x0001, "fp32": 0x00000001}
+        max_neg_bit = {"fp16": -0x7fff, "fp32": -0x7fffffff}
         x_eq_y = _semantic.equal(x, y)
+        is_nan = _semantic.not_(_semantic.logical_and(_semantic.equal(x, x), _semantic.equal(y, y)))
         x_gt_0 = _semantic.greater_than(x, 0)
         y_gt_x = _semantic.greater_than(y, x)
         next_neg = _semantic.xor_(x_gt_0, y_gt_x)
@@ -2711,22 +2717,23 @@ def nextafter(arg0, arg1, _semantic=None):
         p1 = _semantic.full(x.shape, 1, int_type)
         n1 = _semantic.full(x.shape, -1, int_type)
         dir_xy = _semantic.where(next_pos, p1, n1)
-        x_abs = math.abs(x, _semantic=_semantic)
-        x_is_0 = _semantic.equal(x_abs, 0)
+        x_is_0 = _semantic.equal(x, 0)
 
         min_pos = _semantic.full(x.shape, min_pos_bit[x.type.scalar.name], int_type)
         max_neg = _semantic.full(x.shape, max_neg_bit[x.type.scalar.name], int_type)
         min_pos = _semantic.bitcast(min_pos, x.dtype)
         max_neg = _semantic.bitcast(max_neg, x.dtype)
         bits_x = _semantic.bitcast(x, int_type)
-        bits_next = _semantic.add(bits_x, dir_xy, True)
+        bits_next = _semantic.add(bits_x, dir_xy, False)
         next_val = _semantic.bitcast(bits_next, x.dtype)
 
-        need_min_pos = _semantic.logical_and(x_is_0, next_pos)
-        need_max_neg = _semantic.logical_and(x_is_0, next_neg)
+        need_min_pos = _semantic.logical_and(x_is_0, _semantic.greater_than(y, 0))
+        need_max_neg = _semantic.logical_and(x_is_0, _semantic.less_than(y, 0))
         next_val = _semantic.where(need_min_pos, min_pos, next_val)
         next_val = _semantic.where(need_max_neg, max_neg, next_val)
-        return _semantic.where(x_eq_y, x, next_val)
+        res = _semantic.where(x_eq_y, y, next_val)
+        nan_val = _semantic.full(x.shape, float("nan"), x.dtype)
+        return _semantic.where(is_nan, nan_val, res)
 
 
 @core.builtin

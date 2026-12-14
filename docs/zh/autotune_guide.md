@@ -151,6 +151,8 @@ Triton-Ascend 在保持这套接口习惯不变的前提下，主要扩展了下
 
 Triton-Ascend 支持在 autotune 做 benchmark 时切换性能采集方式：除了默认 benchmark 模式外，还可以使用 profiler 来采集每个候选 config 的 kernel 性能数据，它只关注 kernel 的片上计算时间，对于执行时间较短的 kernel 比默认性能采集方式更加精确，但会增加一些耗时。这项能力可通过环境变量 `TRITON_BENCH_METHOD='npu'` 开启。
 
+使用 `TRITON_BENCH_METHOD=npu` 时，可设置 `TRITON_NPU_BENCH_RELIABLE=1`，以额外的调优时间换取设备性能波动时更可靠的配置选择。自动调优器仅对未确认的配置重测，直到有四个分数（含最小值）落在最小值以上 1.5% 的范围内。最多测量五批，仍未确认的配置会被列出，最终仍选择分数最低的配置。
+
 ## 自动 Tiling 生成能力的范围与行为
 
 前面的第 1 点说明了 Triton-Ascend 支持 `configs=[]` 自动生成候选配置。对这项能力，进行以下几点说明。

@@ -109,6 +109,8 @@ ms = do_bench_npu(fn, warmup=1, active=1)
 
 `warmup`代表在实际计时前运行fn的次数，用于预热。`active`代表fn实际的运行次数，最终结果是这active次迭代的平均值。
 
+同时设置 `TRITON_BENCH_METHOD=npu` 和 `TRITON_NPU_BENCH_RELIABLE=1` 后，直接调用也会返回各函数的最低组均值（毫秒）。每批交错测量待确认的函数各四组。每组预热 `ceil(active / 10)` 次，将耗时排序后取中间 50% 的均值（`active < 10` 时取全部样本）。首次重测前，若根据 3 毫秒的预算增加了 `active`，则清空待确认函数的历史记录。受 CV 限制时不调整。
+
 ## 计时收集的范围与行为
 
 `do_bench_npu` 相对于社区 `do_bench` 的核心扩展集中在准确性和硬件亲和性上。

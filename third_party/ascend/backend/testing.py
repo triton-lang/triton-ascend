@@ -45,6 +45,8 @@ class ProfilerResultMismatchError(RuntimeError):
 def _npu_bench_options(warmup=5, active=30):
     if active <= 0:
         raise ValueError("active must be positive")
+    if not knobs.ascend.use_reliable_bench:
+        return (warmup, active, 1, 0, 0, 1, 0, 1)
     return (max(1, math.ceil(active / 10)), active, 4, 0.015, 0.25, 0.75, 3.0, 5)
 
 
@@ -379,11 +381,12 @@ def do_bench_npu(
     Benchmark the runtime of the provided function on NPU.
     this function utilizes NPU profiling tools (mspti or torch_npu.profiler) to capture pure Device-side kernel execution time.
     By default, it returns the mean runtime in milliseconds of the provided function(s) based on `active` iterations.
+    With TRITON_BENCH_METHOD=npu and TRITON_NPU_BENCH_RELIABLE=1, it returns the lowest series score per function.
 
     :param funcs: Function (or list of functions) to benchmark. If a list is provided, returns a list of mean runtimes.
     :type funcs: Callable or List[Callable]
     :param warmup: Warmup iterations. Runs the function before actual timing to stabilize performance.
-        The argument is retained for compatibility; the effective count is max(ceil(active / 10), 1).
+        Reliable mode uses ceil(active / 10) instead.
     :type warmup: int
     :param active: Active iterations to record for timing. The final result is the average over these iterations. Defaults to 30.
     :type active: int
@@ -428,7 +431,6 @@ def do_bench_npu(
     histories = [[] for _ in funcs]
     pending = list(builtins.range(len(funcs)))
     for batch in builtins.range(max(1, batches)):
-        warmup = max(1, math.ceil(active / 10))
         selected = [funcs[index] for index in pending] * confirmations
         quantiles = (lower, upper)
         results, need_fallback = None, True
@@ -459,6 +461,7 @@ def do_bench_npu(
             previous_active = active
             active = max(active, math.ceil(budget / min(results)))
             if active != previous_active:
+                warmup = max(1, math.ceil(active / 10))
                 for index in pending:
                     histories[index].clear()
     if batches > 1:

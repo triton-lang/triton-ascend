@@ -50,9 +50,9 @@
 
 确定CANN、Python和torch_npu软件版本并安装。如需具体安装步骤，请参考华为昇腾社区官网《[CANN快速安装](https://www.hiascend.com/cann/download)》完成驱动与固件安装。
 
-- CANN版本：9.2.0
-- Python版本：3.11（推荐配套版本；支持范围3.10-3.13）
-- torch_npu版本：2.10.0.post7
+- CANN版本：9.3.0
+- Python版本：3.11（推荐配套版本；支持范围3.10-3.14）
+- torch_npu版本：2.10.0.post8
 
 注：更多配套关系请参考[版本说明表](./release_note.md#version-compatibility-matrix)。
 
@@ -61,13 +61,13 @@
 ## 快速安装
 
 ```bash
-pip install triton-ascend --extra-index-url=https://mirrors.huaweicloud.com/ascend/repos/pypi
+pip install triton-ascend
 ```
 
 > **说明**：上述命令未指定版本号，默认安装当前软件源中的最新版本。如需安装指定版本，请显式指定版本号，并确认该版本与已安装的CANN、torch_npu配套（参见[版本推荐配套表](./release_note.md#version-compatibility-matrix)）。
 
 ```bash
-pip install "triton-ascend==<版本号>" --extra-index-url=https://mirrors.huaweicloud.com/ascend/repos/pypi
+pip install "triton-ascend==<版本号>"
 ```
 
 <a id="install-from-source"></a>
@@ -437,7 +437,7 @@ Triton Ascend目录被Triton覆盖，导致Triton Ascend功能受损。
 
 ```bash
 pip uninstall triton-ascend triton
-pip install triton-ascend==3.2.1 --extra-index-url=https://mirrors.huaweicloud.com/ascend/repos/pypi
+pip install triton-ascend==3.2.1
 ```
 
 ### 问题四：Triton Ascend 3.2.1版本为何新增依赖Triton？

@@ -4,10 +4,10 @@
 
 **Q: 如何正确安装Triton Ascend？是否支持pip直接安装？**
 
-A: Triton Ascend 3.2版本可以直接使用pip安装，3.6及以上版本需要指定安装url：
+A: Triton Ascend 各版本均支持pip直接安装：
 
 ```bash
-pip install triton-ascend --extra-index-url=https://mirrors.huaweicloud.com/ascend/repos/pypi
+pip install triton-ascend
 ```
 
 **Q: 社区Triton和Triton Ascend能否同时存在？**
@@ -23,7 +23,7 @@ Triton Ascend 3.2版本在x86与ARM使用不同版本的社区Triton安装包的
 ```bash
 pip uninstall triton
 pip uninstall triton-ascend
-pip install triton-ascend --extra-index-url=https://mirrors.huaweicloud.com/ascend/repos/pypi
+pip install triton-ascend
 ```
 
 <a id="faq-identify-chip"></a>

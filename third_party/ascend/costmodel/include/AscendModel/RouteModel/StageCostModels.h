@@ -657,6 +657,10 @@ struct HardwareProfile {
   int64_t superblockUsefulFactorLimit = 1;
   int64_t superblockPersistentStatePressureFreeFactor = 1;
   double superblockPersistentStateBytesPerCycle = 1.0;
+  /// Per-invocation flag set from the concrete actual device target. Defaults
+  /// to false on cached profiles so missing or unverified targets
+  /// conservatively keep legacy transpose pricing.
+  bool simdCubeDotRhsTransposeAbsorptionVerified = false;
   StageModeProfile simd;
   StageModeProfile simt;
   ScopeHandoffCost scopeHandoff;

@@ -1028,10 +1028,47 @@ static bool isFoldedFlatAddressScaffolding(Operation *operation) {
   return proveFoldedFlatAddressUses(operation, visiting).valid;
 }
 
+static bool isDirectSimdCubeDotRhsTranspose(Operation *transOp,
+                                            RankedTensorType input,
+                                            llvm::ArrayRef<int32_t> order) {
+  if (!transOp || transOp->getNumResults() != 1 || !input ||
+      !input.hasStaticShape() || input.getRank() != 2)
+    return false;
+  if (order.size() != 2 || order[0] != 1 || order[1] != 0)
+    return false;
+  // Verified Cube RHS absorption covers 16-bit floating-point inputs only;
+  // FP32 and other dtypes stay on conservative fallback.
+  const Type elemTy = input.getElementType();
+  if (!elemTy.isF16() && !elemTy.isBF16())
+    return false;
+  Region *transRegion = transOp->getParentRegion();
+  if (!transRegion)
+    return false;
+  Value result = transOp->getResult(0);
+  if (result.use_empty())
+    return false;
+  for (OpOperand &use : result.getUses()) {
+    Operation *consumer = use.getOwner();
+    if (!consumer)
+      return false;
+    Region *consumerRegion = consumer->getParentRegion();
+    if (!consumerRegion || !transRegion->isAncestor(consumerRegion))
+      return false;
+    // Restrict absorption strictly to plain `tt.dot` RHS (operand #1),
+    // excluding `tt.dot_scaled` without changing shared `isDotOperationName`.
+    if (consumer->getName().getStringRef() != "tt.dot")
+      return false;
+    if (use.getOperandNumber() != 1)
+      return false;
+  }
+  return true;
+}
+
 static void accumulateOneOperation(
     Operation *operation, StageWorkload &work,
     RankedTensorType mappedTensor = {},
-    const StageMemoryPatternAnalysis *memoryPatterns = nullptr) {
+    const StageMemoryPatternAnalysis *memoryPatterns = nullptr,
+    const llvm::DenseSet<Operation *> *disallowedCubeTransposes = nullptr) {
   if (!operation || operation->hasTrait<OpTrait::IsTerminator>())
     return;
   const llvm::StringRef name = operation->getName().getStringRef();
@@ -1256,6 +1293,11 @@ static void accumulateOneOperation(
         transpose.legacyInnermostExtent = input.getDimSize(rank - 1);
         transpose.hasStaticGeometry = transpose.logicalElements > 0 &&
                                       transpose.legacyInnermostExtent > 0;
+        if (transpose.hasStaticGeometry &&
+            (!disallowedCubeTransposes ||
+             !disallowedCubeTransposes->contains(operation)))
+          transpose.directSimdCubeDotRhsOnly = isDirectSimdCubeDotRhsTranspose(
+              operation, input, transpose.order);
       } else {
         // Dynamic shapes or unrecognized permutations retain logical element
         // fallback counts without inflating by an unknown innermost extent.
@@ -2154,7 +2196,8 @@ static void accumulateDynamicOperationTree(
     bool skipReductionBodies = false,
     std::vector<StageWorkload> *reductions = nullptr,
     const StageMemoryPatternAnalysis *memoryPatterns = nullptr,
-    ComplementaryLoadContext *complementaryLoads = nullptr) {
+    ComplementaryLoadContext *complementaryLoads = nullptr,
+    const llvm::DenseSet<Operation *> *disallowedCubeTransposes = nullptr) {
   if (!operation)
     return;
   const auto operationName = operation->getName().getStringRef();
@@ -2164,17 +2207,18 @@ static void accumulateDynamicOperationTree(
     if (reductions) {
       StageWorkload contribution;
       auto ignored = estimates;
-      accumulateDynamicOperationTree(operation, contribution, multiplicity,
-                                     fallbackLoopTripCount, ignored,
-                                     logicalProgramCountHint, mappedTensor,
-                                     false, nullptr, memoryPatterns);
+      accumulateDynamicOperationTree(
+          operation, contribution, multiplicity, fallbackLoopTripCount, ignored,
+          logicalProgramCountHint, mappedTensor, false, nullptr, memoryPatterns,
+          nullptr, disallowedCubeTransposes);
       reductions->push_back(std::move(contribution));
     }
   }
   if (complementaryLoads)
     complementaryLoads->record(operation, work, multiplicity, memoryPatterns);
   StageWorkload local;
-  accumulateOneOperation(operation, local, mappedTensor, memoryPatterns);
+  accumulateOneOperation(operation, local, mappedTensor, memoryPatterns,
+                         disallowedCubeTransposes);
   const llvm::StringRef name = operation->getName().getStringRef();
   const bool schedulingLoop = operation->hasAttr("ta.auto_blockify_v1.loop");
   const double trips = schedulingLoop
@@ -2200,7 +2244,7 @@ static void accumulateDynamicOperationTree(
           accumulateDynamicOperationTree(
               &nested, regionWork, 1.0, fallbackLoopTripCount, estimates,
               logicalProgramCountHint, mappedTensor, skipReductionBodies,
-              nullptr, memoryPatterns);
+              nullptr, memoryPatterns, nullptr, disallowedCubeTransposes);
     local.prefixScanCombineWorkloads.emplace(
         local.prefixScanCounts.begin()->first, std::move(regionWork));
   }
@@ -2226,7 +2270,8 @@ static void accumulateDynamicOperationTree(
         accumulateDynamicOperationTree(
             &nested, work, childMultiplicity, fallbackLoopTripCount, estimates,
             logicalProgramCountHint, childMappedTensor, skipReductionBodies,
-            reductions, memoryPatterns, complementaryLoads);
+            reductions, memoryPatterns, complementaryLoads,
+            disallowedCubeTransposes);
 }
 
 static int64_t countAlgorithmLoops(const LogicalStage &stage) {
@@ -3770,6 +3815,76 @@ llvm::Error StageKindClassifier::analyze(StagePartition &partition,
   return llvm::Error::success();
 }
 
+static llvm::Error analyzeStageWorkload(
+    LogicalStage &stage, int64_t logicalProgramCountHint,
+    const StageMemoryPatternAnalysis *memoryPatterns,
+    const llvm::DenseSet<Operation *> *disallowedCubeTransposes = nullptr) {
+  stage.reductionContributions.clear();
+  ComplementaryLoadContext fullLoads, externalLoads;
+  StageWorkload work;
+  work.paysKernelSetup = stage.workload.paysKernelSetup;
+  if (memoryPatterns)
+    for (Operation *root : stage.operations)
+      root->walk([&](Operation *operation) {
+        const auto name = operation->getName().getStringRef();
+        if (name != "tt.load" && name != "tt.store")
+          return;
+        if (const auto *summary = memoryPatterns->lookupSummary(operation)) {
+          work.addressPatterns.push_back(*summary);
+          work.addressPatterns.back().stageId = stage.id;
+        }
+      });
+  // A split loop body inherits the source loop count even when the loop
+  // itself belongs to another stage. The launch hint is available here.
+  if (stage.iterationCount > 0 && logicalProgramCountHint > 0)
+    for (Operation *root : stage.operations)
+      stage.iterationCount =
+          std::max(stage.iterationCount,
+                   semanticRootIterationCount(root, logicalProgramCountHint));
+  const int64_t loopCount = countAlgorithmLoops(stage);
+  const int64_t fallbackLoopTripCount =
+      loopCount > 0 ? std::max<int64_t>(1, stage.iterationCount / loopCount)
+                    : 1;
+  stage.features.upperBoundLoopCount = 0;
+  stage.features.unknownTripCountLoopCount = 0;
+  for (Operation *root : stage.operations)
+    accumulateDynamicOperationTree(
+        root, work,
+        semanticRootEntryMultiplicity(root, logicalProgramCountHint),
+        fallbackLoopTripCount, stage.features, logicalProgramCountHint, {},
+        false, &stage.reductionContributions, memoryPatterns, &fullLoads,
+        disallowedCubeTransposes);
+  StageWorkload external;
+  external.paysKernelSetup = work.paysKernelSetup;
+  // Ordinary fitted reductions remove only pure combine work; their external
+  // memory operations retain the same static address descriptions.
+  external.addressPatterns = work.addressPatterns;
+  auto ignoredFeatures = stage.features;
+  for (Operation *root : stage.operations)
+    accumulateDynamicOperationTree(
+        root, external,
+        semanticRootEntryMultiplicity(root, logicalProgramCountHint),
+        fallbackLoopTripCount, ignoredFeatures, logicalProgramCountHint, {},
+        true, nullptr, memoryPatterns, &externalLoads,
+        disallowedCubeTransposes);
+  external.scale(1.0 / std::max<int64_t>(1, stage.iterationCount));
+  stage.reductionExternalWorkload = std::move(external);
+  for (auto &contribution : stage.reductionContributions)
+    contribution.scale(1.0 / std::max<int64_t>(1, stage.iterationCount));
+  work.recomputeIssueElements();
+  stage.workload = std::move(work);
+  makePerIteration(stage);
+  stage.features.activeLaneRatio = 1.0;
+  for (const StageMemoryAccess &access : stage.workload.memoryAccesses)
+    stage.features.activeLaneRatio =
+        std::min(stage.features.activeLaneRatio, access.activeElementRatio);
+  if (!stage.workload.isFiniteAndNonNegative())
+    return llvm::createStringError(
+        std::errc::invalid_argument,
+        "Stage '%s' has invalid operation-derived workload", stage.id.c_str());
+  return llvm::Error::success();
+}
+
 llvm::Error StageWorkloadAnalysis::analyze(
     StagePartition &partition, int64_t logicalProgramCountHint,
     const StageMemoryPatternAnalysis *memoryPatterns) const {
@@ -3777,70 +3892,10 @@ llvm::Error StageWorkloadAnalysis::analyze(
     return llvm::createStringError(
         std::errc::invalid_argument,
         "StageWorkloadAnalysis requires complete operation ownership");
-  for (LogicalStage &stage : partition.stages) {
-    stage.reductionContributions.clear();
-    ComplementaryLoadContext fullLoads, externalLoads;
-    StageWorkload work;
-    work.paysKernelSetup = stage.workload.paysKernelSetup;
-    if (memoryPatterns)
-      for (Operation *root : stage.operations)
-        root->walk([&](Operation *operation) {
-          const auto name = operation->getName().getStringRef();
-          if (name != "tt.load" && name != "tt.store")
-            return;
-          if (const auto *summary = memoryPatterns->lookupSummary(operation)) {
-            work.addressPatterns.push_back(*summary);
-            work.addressPatterns.back().stageId = stage.id;
-          }
-        });
-    // A split loop body inherits the source loop count even when the loop
-    // itself belongs to another stage. The launch hint is available here.
-    if (stage.iterationCount > 0 && logicalProgramCountHint > 0)
-      for (Operation *root : stage.operations)
-        stage.iterationCount =
-            std::max(stage.iterationCount,
-                     semanticRootIterationCount(root, logicalProgramCountHint));
-    const int64_t loopCount = countAlgorithmLoops(stage);
-    const int64_t fallbackLoopTripCount =
-        loopCount > 0 ? std::max<int64_t>(1, stage.iterationCount / loopCount)
-                      : 1;
-    stage.features.upperBoundLoopCount = 0;
-    stage.features.unknownTripCountLoopCount = 0;
-    for (Operation *root : stage.operations)
-      accumulateDynamicOperationTree(
-          root, work,
-          semanticRootEntryMultiplicity(root, logicalProgramCountHint),
-          fallbackLoopTripCount, stage.features, logicalProgramCountHint, {},
-          false, &stage.reductionContributions, memoryPatterns, &fullLoads);
-    StageWorkload external;
-    external.paysKernelSetup = work.paysKernelSetup;
-    // Ordinary fitted reductions remove only pure combine work; their external
-    // memory operations retain the same static address descriptions.
-    external.addressPatterns = work.addressPatterns;
-    auto ignoredFeatures = stage.features;
-    for (Operation *root : stage.operations)
-      accumulateDynamicOperationTree(
-          root, external,
-          semanticRootEntryMultiplicity(root, logicalProgramCountHint),
-          fallbackLoopTripCount, ignoredFeatures, logicalProgramCountHint, {},
-          true, nullptr, memoryPatterns, &externalLoads);
-    external.scale(1.0 / std::max<int64_t>(1, stage.iterationCount));
-    stage.reductionExternalWorkload = std::move(external);
-    for (auto &contribution : stage.reductionContributions)
-      contribution.scale(1.0 / std::max<int64_t>(1, stage.iterationCount));
-    work.recomputeIssueElements();
-    stage.workload = std::move(work);
-    makePerIteration(stage);
-    stage.features.activeLaneRatio = 1.0;
-    for (const StageMemoryAccess &access : stage.workload.memoryAccesses)
-      stage.features.activeLaneRatio =
-          std::min(stage.features.activeLaneRatio, access.activeElementRatio);
-    if (!stage.workload.isFiniteAndNonNegative())
-      return llvm::createStringError(
-          std::errc::invalid_argument,
-          "Stage '%s' has invalid operation-derived workload",
-          stage.id.c_str());
-  }
+  for (LogicalStage &stage : partition.stages)
+    if (llvm::Error error = analyzeStageWorkload(stage, logicalProgramCountHint,
+                                                 memoryPatterns))
+      return error;
   return llvm::Error::success();
 }
 
@@ -4105,6 +4160,76 @@ StagePartitioner::partition(ModuleOp module, const SimtAnchorPlan &anchorPlan,
                                    options.scopeSuperblockMaterializable,
                                    options.maximumScopeSuperblockFactor))
     return std::move(error);
+
+  // Guard cross-stage Mixed routes per transpose: a SIMD transpose stays
+  // Cube-absorbed only if every consuming `tt.dot` either lives in the same
+  // Stage or lives in a SIMD-legal Stage that cannot be materialized locally
+  // as SIMT. Re-evaluating only affected stages keeps `workload`,
+  // `reductionExternalWorkload`, and `reductionContributions` synchronized.
+  auto hasAbsorbedTranspose = [](const LogicalStage &stage) {
+    auto anyIn = [](const StageWorkload &work) {
+      return llvm::any_of(work.transposeWorkloads,
+                          [](const TransposeWorkload &tw) {
+                            return tw.directSimdCubeDotRhsOnly;
+                          });
+    };
+    return anyIn(stage.workload) ||
+           (stage.reductionExternalWorkload &&
+            anyIn(*stage.reductionExternalWorkload)) ||
+           llvm::any_of(stage.reductionContributions, anyIn);
+  };
+  if (llvm::any_of(result->stages, hasAbsorbedTranspose)) {
+    llvm::DenseMap<Operation *, const LogicalStage *> directRootToStage;
+    for (const LogicalStage &stage : result->stages)
+      for (Operation *root : stage.operations)
+        if (root)
+          directRootToStage[root] = &stage;
+    auto lookupStage = [&](Operation *op) -> const LogicalStage * {
+      for (Operation *cur = op; cur; cur = cur->getParentOp())
+        if (auto it = directRootToStage.find(cur);
+            it != directRootToStage.end())
+          return it->second;
+      return nullptr;
+    };
+    for (LogicalStage &stage : result->stages) {
+      if (!hasAbsorbedTranspose(stage))
+        continue;
+      llvm::DenseSet<Operation *> disallowedCubeTransposes;
+      for (Operation *root : stage.operations) {
+        if (!root)
+          continue;
+        root->walk([&](Operation *op) {
+          if (lookupStage(op) != &stage)
+            return;
+          if (op->getName().getStringRef() != "tt.trans" ||
+              op->getNumOperands() == 0 || op->getNumResults() != 1)
+            return;
+          auto input = dyn_cast<RankedTensorType>(op->getOperand(0).getType());
+          auto orderAttr = op->getAttrOfType<DenseI32ArrayAttr>("order");
+          if (!input || !orderAttr ||
+              !isDirectSimdCubeDotRhsTranspose(op, input,
+                                               orderAttr.asArrayRef()))
+            return;
+          for (OpOperand &use : op->getResult(0).getUses()) {
+            const LogicalStage *consumerStage = lookupStage(use.getOwner());
+            if (!consumerStage || (consumerStage != &stage &&
+                                   (!consumerStage->simdLegal ||
+                                    consumerStage->localSimtMaterializable))) {
+              disallowedCubeTransposes.insert(op);
+              return;
+            }
+          }
+        });
+      }
+      if (!disallowedCubeTransposes.empty()) {
+        if (llvm::Error error = analyzeStageWorkload(
+                stage, options.logicalProgramCountHint, &memoryPatterns,
+                &disallowedCubeTransposes))
+          return std::move(error);
+      }
+    }
+  }
+
   if (llvm::Error error = StagePartitionVerifier().verify(*result))
     return std::move(error);
   return std::move(*result);

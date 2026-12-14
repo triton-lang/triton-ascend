@@ -1566,11 +1566,14 @@ static std::optional<StageResourceCycles> mapWorkload(
         transposeWorkloadsDescribeOperation(work, totalElements)) {
       transposePricedViaWorkload = true;
       const StageMode mode = simd ? StageMode::SIMD : StageMode::SIMT;
+      const bool verifiedCubeDotRhsAbsorption =
+          hardwareProfile &&
+          hardwareProfile->simdCubeDotRhsTransposeAbsorptionVerified;
       const double issueWidth = static_cast<double>(profile.issueWidth);
       bool anyTriggersGridStrideStartup = false;
       for (const TransposeWorkload &transpose : work.transposeWorkloads) {
-        const TransposeCostResult priced =
-            evaluateTransposeWorkload(transpose, profile, mode);
+        const TransposeCostResult priced = evaluateTransposeWorkload(
+            transpose, profile, mode, verifiedCubeDotRhsAbsorption);
         anyTriggersGridStrideStartup |= priced.triggersGridStrideStartup;
         resources.operationCompletion += priced.operationCompletionCycles;
         resources.compute += priced.tTransposeSystemCycles;
@@ -1579,9 +1582,13 @@ static std::optional<StageResourceCycles> mapWorkload(
           transposeIssueInstructions +=
               transpose.count *
               std::ceil(priced.issueWorkElements / issueWidth);
-        resources.hasLegacyTransposeFallback = true;
-        if (!priced.hasPricingRate)
-          resources.hasUnprofiledTranspose = true;
+        if (priced.pricingMode == TransposePricingMode::CubeDotRhsAbsorbed) {
+          resources.hasAbsorbedCubeDotTranspose = true;
+        } else {
+          resources.hasLegacyTransposeFallback = true;
+          if (!priced.hasPricingRate)
+            resources.hasUnprofiledTranspose = true;
+        }
       }
       if (anyTriggersGridStrideStartup) {
         if (const StageOperationRate *rate = findOperationRate(profile, name);

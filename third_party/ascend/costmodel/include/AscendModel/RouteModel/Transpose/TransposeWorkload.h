@@ -41,6 +41,11 @@ struct TransposeWorkload {
   /// ceil-division matches legacy integer element scaling. Zero means derive
   /// from `logicalElements * legacyInnermostExtent`.
   int64_t legacyFallbackElementsOverride = 0;
+  /// True when the transpose is a static 2D `[1, 0]` FP16/BF16 op whose result
+  /// is consumed exclusively as the direct RHS operand (operand #1) of plain
+  /// `tt.dot` within the same or a descendant region, and every consuming Stage
+  /// is guaranteed SIMD-only (SIMD-legal and not local-SIMT-materializable).
+  bool directSimdCubeDotRhsOnly = false;
 
   bool isValid() const;
   bool canMergeWith(const TransposeWorkload &other) const;

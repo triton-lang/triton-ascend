@@ -115,7 +115,8 @@ class IndirectLoadConverter
 public:
   IndirectLoadConverter(MLIRContext *context, const MemoryPointerInfos &infos,
                         PatternBenefit benefit = PatternBenefit(1))
-      : OpConversionPattern<triton::ascend::UnstructuredLoadOp>(context, benefit),
+      : OpConversionPattern<triton::ascend::UnstructuredLoadOp>(context,
+                                                                benefit),
         pointerInfos(infos) {}
 
   LogicalResult
@@ -166,7 +167,8 @@ class IndirectStoreConverter
 public:
   IndirectStoreConverter(MLIRContext *context, const MemoryPointerInfos &infos,
                          PatternBenefit benefit = PatternBenefit(1))
-      : OpConversionPattern<triton::ascend::UnstructuredStoreOp>(context, benefit),
+      : OpConversionPattern<triton::ascend::UnstructuredStoreOp>(context,
+                                                                 benefit),
         pointerInfos(infos) {}
 
   LogicalResult

@@ -24,8 +24,8 @@
 #ifndef TRITON_ADAPTER_TRITONOPCONVERTER_H
 #define TRITON_ADAPTER_TRITONOPCONVERTER_H
 
-#include "TritonToLinalg/MemoryPointer.h"
 #include "AscendModel/Transforms/SimtSelection.h"
+#include "TritonToLinalg/MemoryPointer.h"
 #include "TritonToLinalg/TritonToLinalgPass.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 

@@ -23,6 +23,7 @@
 
 #include <cstdlib>
 
+#include "AscendModel/Transforms/SimtSelection.h"
 #include "TritonControlFlowOpt/ControlFlowRewrite.h"
 #include "TritonMemoryAccess/OpFoldResultUtils.h"
 #include "TritonToGraph/LayoutMemoryOptimization.h"
@@ -39,7 +40,6 @@
 #include "ascend/include/TritonToLinalg/MarkTensorKindPass.h"
 #include "ascend/include/TritonToLinalg/TritonAscendOpConverter.h"
 #include "ascend/include/TritonToLinalg/TritonOpConverter.h"
-#include "AscendModel/Transforms/SimtSelection.h"
 #include "ascend/include/TritonToLinalg/TritonToLinalgPass.h"
 #include "ascend/include/TritonToStructured/CannonicalizerConverter.h"
 #include "ascend/include/TritonToUnstructure/UnstructureConversionPass.h"
@@ -616,8 +616,9 @@ static bool isSIMTOp(Operation *op) {
   }
 
   return isa<triton::ascend::IndexPutOp, triton::ascend::GatherOutToUbOp,
-             triton::ascend::ScatterUbToOutOp, triton::ascend::UnstructuredLoadOp,
-             triton::ascend::StrideLoadOp, triton::ascend::StrideStoreOp,
+             triton::ascend::ScatterUbToOutOp,
+             triton::ascend::UnstructuredLoadOp, triton::ascend::StrideLoadOp,
+             triton::ascend::StrideStoreOp,
              triton::ascend::UnstructuredStoreOp>(op);
 }
 

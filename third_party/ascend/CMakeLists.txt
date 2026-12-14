@@ -223,3 +223,5 @@ if(TRITON_ASCEND_HAS_INPROC_COSTMODEL)
 else()
   target_compile_definitions(TritonAscend PRIVATE TRITON_ASCEND_HAS_INPROC_COSTMODEL=0)
 endif()
+
+# CI baseline probe: no functional change (gate triage for PR #3841)

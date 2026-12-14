@@ -39,6 +39,7 @@
 #include "ascend/include/TritonToLinalg/MarkTensorKindPass.h"
 #include "ascend/include/TritonToLinalg/TritonAscendOpConverter.h"
 #include "ascend/include/TritonToLinalg/TritonOpConverter.h"
+#include "AscendModel/Transforms/SimtSelection.h"
 #include "ascend/include/TritonToLinalg/TritonToLinalgPass.h"
 #include "ascend/include/TritonToStructured/CannonicalizerConverter.h"
 #include "ascend/include/TritonToUnstructure/UnstructureConversionPass.h"
@@ -570,6 +571,17 @@ static bool isCustomOpOperandTypesLegal(TypeRange types) {
 }
 
 static bool isSIMTOp(Operation *op) {
+  // scope.scope is the canonical route contract.  It is also a native
+  // BiShengIR construct, so it survives this pass and lets the backend retain
+  // the selected region as SIMT even when no individual Triton op lowers to an
+  // intrinsically SIMT custom op (for example a triangular solve loop).
+  // (Ported from the feature pipeline: main's version lacks the scope branch.)
+  if (op->getName().getStringRef() == "scope.scope") {
+    auto mode = mlir::ascend::simt_selection::getVectorMode(op);
+    if (mode && mode.getValue() == "simt")
+      return true;
+  }
+
   if (auto custom_op = dyn_cast<hivm::CustomOp>(op)) {
     return custom_op.getCoreType() == hivm::TCoreType::VECTOR &&
            custom_op.getVFMode() == hivm::VFMode::SIMT;

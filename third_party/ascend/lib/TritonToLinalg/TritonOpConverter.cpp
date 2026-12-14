@@ -434,6 +434,12 @@ SelectCanonicalizer::matchAndRewrite(arith::SelectOp op,
   if (op->hasAttr(mlir::triton::cfg::kBatchSafeInputAttr))
     return failure();
 
+  // Ported from the feature pipeline: a select inside an explicit SIMT scope
+  // must not be canonicalized -- the SIMT lowering path needs the original
+  // select, and the slice/insert form is a SIMD-side optimization.
+  if (mlir::ascend::simt_selection::hasEnclosingVectorMode(op, "simt"))
+    return failure();
+
   auto loc = op.getLoc();
 
   // 0. Shortcut for scalars and bool type

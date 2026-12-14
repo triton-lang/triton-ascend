@@ -3694,20 +3694,21 @@ class AscendBackend(BaseBackend):
     def add_stages(self, stages, options, language):
         if self.target.backend == "npu":
             stages["ttir"] = lambda src, metadata: make_ttir(src, metadata, options)
-            if options.is_pure_simt:
-                stages["npubin"] = (lambda src, metadata: ttir_to_npubin(src, metadata, options))
-                return
-            stages["ttadapter"] = lambda src, metadata: ttir_to_linalg(src, metadata, options)
+            if not options.is_pure_simt:
+                stages["ttadapter"] = lambda src, metadata: ttir_to_linalg(src, metadata, options)
             # The native Route Model may select all-SIMT during the ttadapter
             # stage, in which case ttadapter carries TTIR forward and the npubin
             # stage must dispatch to the pure-SIMT compiler at run time.
-            if options.compile_on_910_95:
-                stages["npubin"] = (lambda src, metadata: ttir_to_npubin(src, metadata, options) if metadata.get(
-                    "force_simt_only", False) else linalg_to_bin_enable_npu_compile_910_95(src, metadata, options))
+            if options.is_pure_simt and not options.enable_tla_mode:
+                stages["npubin"] = (lambda src, metadata: ttir_to_npubin(src, metadata, options))
             else:
-                stages["npubin"] = (lambda src, metadata: ttir_to_npubin(src, metadata, options) if metadata.get(
-                    "force_simt_only", False) else linalg_to_bin_enable_npu_compile_A2_A3(src, metadata, options))
-            stages["npubin"] = _with_debug_line(stages["npubin"], options, getattr(self, "_debug_jit_fn", None))
+                if options.compile_on_910_95:
+                    stages["npubin"] = (lambda src, metadata: ttir_to_npubin(src, metadata, options) if metadata.get(
+                        "force_simt_only", False) else linalg_to_bin_enable_npu_compile_910_95(src, metadata, options))
+                else:
+                    stages["npubin"] = (lambda src, metadata: ttir_to_npubin(src, metadata, options) if metadata.get(
+                        "force_simt_only", False) else linalg_to_bin_enable_npu_compile_A2_A3(src, metadata, options))
+                stages["npubin"] = _with_debug_line(stages["npubin"], options, getattr(self, "_debug_jit_fn", None))
         else:
             raise NotImplementedError(f"Backend '{self.target.backend}' is not supported. "
                                       "Please ensure the target backend is set to 'npu'.")

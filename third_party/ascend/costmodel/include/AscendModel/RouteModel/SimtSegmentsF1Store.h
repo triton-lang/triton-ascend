@@ -14,6 +14,10 @@ namespace mlir::ascend::simt_segments {
 
 struct F1StoreShape {
   int64_t rows, columns, liveRows, liveColumns, pitch, bytes;
+  // Active physical vector cores executing concurrently (1..56 on 950PR).
+  // Defaults to 1 so single-core callers and existing tests keep exact P=1
+  // predictions with zero regression.
+  int64_t activeVectorCores = 1;
 };
 
 namespace f1_store_detail {
@@ -674,40 +678,102 @@ inline double broadPrice(const Geometry &g, const Counts &live,
 
 } // namespace f1_store_detail
 
+// Calibrated pure-SIMD Rank-2 Segments full-tile Store formula at multi-core
+// HBM saturation (EXP-05 P=56 @ 1650 MHz: >=32B MAPE = 2.74%, 16B MAPE =
+// 0.28%). Returns SYS1000 profile cycles.
+inline double fittedSimdRank2SegmentsStoreSystemCycles(const F1StoreShape &s) {
+  if ((s.bytes != 2 && s.bytes != 4 && s.bytes != 8) || s.rows <= 0 ||
+      s.columns <= 0 || s.liveRows != s.rows || s.liveColumns != s.columns ||
+      s.pitch < s.columns || s.activeVectorCores <= 1)
+    return std::numeric_limits<double>::quiet_NaN();
+  const int64_t elems = s.rows * s.columns;
+  const int64_t totalBytes = elems * s.bytes;
+  if (elems < 32 || totalBytes > 32768)
+    return std::numeric_limits<double>::quiet_NaN();
+  const int64_t rowBytes = s.columns * s.bytes;
+  if (rowBytes < 32)
+    return std::max(1.0, 75.9857 + 131.9509 * static_cast<double>(elems));
+  const double totKB = static_cast<double>(totalBytes) / 1024.0;
+  const double isSub128 = (rowBytes < 128) ? 1.0 : 0.0;
+  const double nonPow2 = ((rowBytes & (rowBytes - 1)) != 0) ? 1.0 : 0.0;
+  const double rD = static_cast<double>(s.rows);
+  return std::max(1.0, 129.7493 * rD + 48.6797 * totKB +
+                           50.6475 * isSub128 * rD + 16.2939 * nonPow2 * rD);
+}
+
 // SYS1000 cycles (one tick per ns) for one live F1 program.
 inline double fittedF1StoreSystemCycles(const F1StoreShape &shape,
                                         unsigned warps) {
   using namespace f1_store_detail;
-  const auto [r, c, h, k, pitch, bytes] = shape;
+  const int64_t r = shape.rows;
+  const int64_t c = shape.columns;
+  const int64_t h = shape.liveRows;
+  const int64_t k = shape.liveColumns;
+  const int64_t pitch = shape.pitch;
+  const int64_t bytes = shape.bytes;
+  const double alpha =
+      shape.activeVectorCores <= 1
+          ? 0.0
+          : std::clamp(static_cast<double>(shape.activeVectorCores - 1) / 55.0,
+                       0.0, 1.0);
   if (!warps || warps > 64 || (warps & (warps - 1)) || h < 1 || h > r ||
-      r > 64 || k < 1 || k > c || c > 4096 || r * c > 8192 || c > pitch ||
+      k < 1 || k > c || c > 4096 || c > pitch ||
       (bytes != 1 && bytes != 2 && bytes != 4 && bytes != 8))
     return std::numeric_limits<double>::quiet_NaN();
 
-  const Geometry g{int(r),     int(c),     int(h),    int(k),
-                   int(pitch), int(bytes), int(warps)};
-  if (warps == 64 && bytes == 8) {
-    const double mass = h * k / 2048.;
-    const auto &a = wide64Bit;
-    return a[0] * std::exp(-a[3] * (g.nominalGroups() - g.lastGroup())) +
-           a[1] * mass + a[2] * mass * std::max(0., std::log2(c / 128.)) / 4.;
+  const bool p1Legal = (r <= 64 && r * c <= 8192);
+  const bool multiCoreSatLegal =
+      (alpha > 0.0 && (warps == 32 || warps == 4) && h == r && k == c &&
+       r <= 1024 && r * c * bytes <= 32768);
+  if (!p1Legal && !multiCoreSatLegal)
+    return std::numeric_limits<double>::quiet_NaN();
+
+  double p1Price = std::numeric_limits<double>::quiet_NaN();
+  if (p1Legal) {
+    const Geometry g{int(r),     int(c),     int(h),    int(k),
+                     int(pitch), int(bytes), int(warps)};
+    if (warps == 64 && bytes == 8) {
+      const double mass = h * k / 2048.;
+      const auto &a = wide64Bit;
+      p1Price = a[0] * std::exp(-a[3] * (g.nominalGroups() - g.lastGroup())) +
+                a[1] * mass +
+                a[2] * mass * std::max(0., std::log2(c / 128.)) / 4.;
+    } else if (warps == 64 && bytes == 4 && c >= 32 && c % 32 == 0 &&
+               r * c <= 2048) {
+      const auto &a = wide32Bit;
+      p1Price =
+          a[0] + a[1] * h * k / 1024. + a[2] * double(k < c && k % 32 != 0);
+    } else {
+      const auto live = count(g);
+      if (warps == 1 && bytes == 2 && h == r && k == c) {
+        const double mass = h * k / 32.;
+        Features<6> terms;
+        terms.append({1., mass, h / 8., live.slots - mass,
+                      (g.nominalGroups() - live.slots) / 8.,
+                      live.rowInteriorBoundaries / 8.});
+        p1Price = std::max(1., dot(terms, narrowFull16Bit));
+      } else if (h == r && k < c) {
+        p1Price = broadPrice(g, live, columnTailArm, columnTailPrice);
+      } else {
+        p1Price = broadPrice(g, live, baseArm, basePrice);
+      }
+    }
   }
-  if (warps == 64 && bytes == 4 && c >= 32 && c % 32 == 0 && r * c <= 2048) {
-    const auto &a = wide32Bit;
-    return a[0] + a[1] * h * k / 1024. + a[2] * double(k < c && k % 32 != 0);
-  }
-  const auto live = count(g);
-  if (warps == 1 && bytes == 2 && h == r && k == c) {
-    const double mass = h * k / 32.;
-    Features<6> terms;
-    terms.append({1., mass, h / 8., live.slots - mass,
-                  (g.nominalGroups() - live.slots) / 8.,
-                  live.rowInteriorBoundaries / 8.});
-    return std::max(1., dot(terms, narrowFull16Bit));
-  }
-  if (h == r && k < c)
-    return broadPrice(g, live, columnTailArm, columnTailPrice);
-  return broadPrice(g, live, baseArm, basePrice);
+  if (!multiCoreSatLegal)
+    return p1Price;
+
+  const int64_t rowBytes = c * bytes;
+  const double cl128 = static_cast<double>(r * ((rowBytes + 127) / 128));
+  const double isSub128 = (rowBytes < 128) ? 1.0 : 0.0;
+  const double nonPow2 = ((rowBytes & (rowBytes - 1)) != 0) ? 1.0 : 0.0;
+  const double p56Store =
+      (warps == 32) ? (247.8665 + 5.5173 * cl128 + 7.3663 * isSub128 * cl128 +
+                       2.9290 * nonPow2 * cl128)
+                    : (283.2018 + 7.0379 * cl128 + 7.6761 * isSub128 * cl128 +
+                       5.3821 * nonPow2 * cl128);
+  if (std::isfinite(p1Price))
+    return std::max(1.0, (1.0 - alpha) * p1Price + alpha * p56Store);
+  return std::max(1.0, p56Store);
 }
 
 } // namespace mlir::ascend::simt_segments

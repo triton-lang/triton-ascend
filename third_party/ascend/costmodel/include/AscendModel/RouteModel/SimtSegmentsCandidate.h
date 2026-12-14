@@ -215,7 +215,10 @@ inline std::optional<Geometry> match(Operation *op, bool fullGroupStore = false,
                              ptrType.getShape() != type.getShape()))
     return std::nullopt;
   const int64_t r = type.getDimSize(0), c = type.getDimSize(1);
-  if (fullGroupF4 || generalizedF1F2Load) {
+  if (generalizedF1F2Load) {
+    if (r <= 0 || c <= 0 || r * c < 32 || r * c * bytes > 32768)
+      return std::nullopt;
+  } else if (fullGroupF4) {
     if (r <= 0 || c <= 0 || r * c < 32 || r * c * bytes > 16384)
       return std::nullopt;
   } else if (r < 2 || c < 2 || r > 4096 || c > 4096 || r * c > 8192) {
@@ -445,6 +448,10 @@ inline bool apply(const StagePartition &partition, const StageCostTable &table,
   const bool canQuoteF1Load =
       canQuoteF1 || (f1 != routes.allSimtFactorPlans.end() &&
                      generalizedF1LoadSchedule(f1->second));
+  const bool canQuoteMultiCoreF1Store =
+      f1 != routes.allSimtFactorPlans.end() &&
+      generalizedF1LoadSchedule(f1->second) &&
+      f1->second.runtimePhysicalProgramCount > 1 && (warps == 32 || warps == 4);
 
   std::vector<std::pair<size_t, Geometry>> targets;
   std::vector<std::pair<size_t, Geometry>> f1Targets;
@@ -476,12 +483,18 @@ inline bool apply(const StagePartition &partition, const StageCostTable &table,
           f1Targets.emplace_back(i, *geometry);
       }
     }
-    if (canQuoteFullStore || canQuoteF1) {
+    if (canQuoteFullStore || canQuoteF1 || canQuoteMultiCoreF1Store) {
       if (auto geometry =
               match(s.operations.front(), /*fullGroupStore=*/true)) {
         if (canQuoteFullStore)
           fullStoreTargets.emplace_back(i, *geometry);
-        if (canQuoteF1 && geometry->fullGroupStoreShape.rows <= 64)
+        if ((canQuoteF1 && geometry->fullGroupStoreShape.rows <= 64) ||
+            (canQuoteMultiCoreF1Store &&
+             geometry->fullGroupStoreShape.rows <= 1024 &&
+             geometry->fullGroupStoreShape.rows *
+                     geometry->fullGroupStoreShape.columns *
+                     geometry->fullGroupStoreShape.elementBytes <=
+                 32768))
           f1Targets.emplace_back(i, *geometry);
       }
     }
@@ -565,13 +578,13 @@ inline bool apply(const StagePartition &partition, const StageCostTable &table,
                                         shape.activeRows,  shape.activeColumns,
                                         geometry.rowPitch, shape.elementBytes,
                                         activeVectorCores};
+      const F1StoreShape f1StoreShape{shape.rows,        shape.columns,
+                                      shape.activeRows,  shape.activeColumns,
+                                      geometry.rowPitch, shape.elementBytes,
+                                      activeVectorCores};
       double price;
       if (dev7Store) {
-        price = fittedF1StoreSystemCycles(
-            F1StoreShape{shape.rows, shape.columns, shape.activeRows,
-                         shape.activeColumns, geometry.rowPitch,
-                         shape.elementBytes},
-            warps);
+        price = fittedF1StoreSystemCycles(f1StoreShape, warps);
       } else if (factor == 1 && geometry.isLoad &&
                  f1f2_load_detail::isLegalLoadShape(f1f2LoadShape, warps, 1)) {
         price = fittedF1LoadSystemCycles(f1f2LoadShape, warps);
@@ -630,14 +643,20 @@ inline bool apply(const StagePartition &partition, const StageCostTable &table,
                        : (fullGroupF4 ? "calibrated_simt_segments_f4_full_store"
                                       : "calibrated_simt_segments"));
       }
-      // Reprice pure-SIMD Rank-2 Segments Load (and row-discrete Store)
-      // alongside F1 SIMT when no normal-segments bundle or measured operator
-      // incremental curve owns it (and unconditionally at W=32 where paired
-      // 1650 MHz single-stage SIMD vs SIMT models are jointly calibrated).
+      // Reprice pure-SIMD Rank-2 Segments Load (and full-tile multi-core or
+      // row-discrete Store) alongside F1 SIMT when no normal-segments bundle or
+      // measured operator incremental curve owns it (and unconditionally at
+      // W=32 where paired 1650 MHz single-stage SIMD vs SIMT models are jointly
+      // calibrated).
       bool repricedSimdStage = false;
+      const bool fullTileMultiCoreStore =
+          !geometry.isLoad && !geometry.isRowDiscreteMask &&
+          activeVectorCores > 1 && shape.activeRows == shape.rows &&
+          shape.activeColumns == shape.columns;
       if (factor == 1 && canQuoteSimdLoad &&
           ((geometry.isLoad && shape.activeRows == shape.rows &&
             shape.activeColumns == shape.columns) ||
+           fullTileMultiCoreStore ||
            (geometry.isRowDiscreteMask &&
             shape.activeColumns == shape.columns)) &&
           index < routes.allSimd.implementations.size()) {
@@ -650,13 +669,18 @@ inline bool apply(const StagePartition &partition, const StageCostTable &table,
                    p.superblockFactor == 1 && p.aivSubblocks == 1;
           });
           if (simdIt != costs.end() &&
-              (warps == 32 || geometry.isRowDiscreteMask ||
+              (warps == 32 || fullTileMultiCoreStore ||
+               geometry.isRowDiscreteMask ||
                simdIt->resources.indirectMemoryAnalyticalFallback)) {
             const double simdPrice =
                 geometry.isRowDiscreteMask
                     ? fittedSimdRank2SegmentsRowDiscreteSystemCycles(
                           f1f2LoadShape, geometry.isLoad)
-                    : fittedSimdRank2SegmentsLoadSystemCycles(f1f2LoadShape);
+                    : (fullTileMultiCoreStore
+                           ? fittedSimdRank2SegmentsStoreSystemCycles(
+                                 f1StoreShape)
+                           : fittedSimdRank2SegmentsLoadSystemCycles(
+                                 f1f2LoadShape));
             if (std::isfinite(simdPrice) && simdPrice > 0) {
               simdIt->totalCycles = simdPrice;
               simdIt->resources = StageResourceCycles{};
@@ -669,7 +693,9 @@ inline bool apply(const StagePartition &partition, const StageCostTable &table,
               } else {
                 simdIt->resources.store = simdPrice;
                 simdIt->indirectStorePricing =
-                    "calibrated_simd_rank2_segments_store_row_discrete";
+                    geometry.isRowDiscreteMask
+                        ? "calibrated_simd_rank2_segments_store_row_discrete"
+                        : "calibrated_simd_rank2_segments_store";
               }
               simdQuotes.emplace(index, simdPrice);
               repricedSimdStage = true;

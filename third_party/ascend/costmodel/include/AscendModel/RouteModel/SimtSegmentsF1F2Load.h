@@ -65,7 +65,7 @@ inline bool isLegalLoadShape(const F1F2LoadShape &s, unsigned warps,
       s.activeColumns > s.columns || s.rowPitch < s.columns)
     return false;
   const int64_t elems = s.rows * s.columns;
-  return elems >= 32 && elems * s.elementBytes <= 16384;
+  return elems >= 32 && elems * s.elementBytes <= 32768;
 }
 
 struct LoadFeatures {
@@ -117,9 +117,10 @@ inline LoadFeatures extractFeatures(const F1F2LoadShape &s, unsigned warps,
 } // namespace f1f2_load_detail
 
 // Frozen pure-SIMD Rank-2 Segments Load formula (v5 @ P=1 + P-core HBM
-// contention correction calibrated on Tier-1 P=56 full-chip pure-read @
-// 1650.0 MHz: P=1 blind DEV_v5 MAPE = 3.23% unchanged; P=56 pure-read MAPE =
-// 4.69% across 16B..2048B). Returns SYS1000 profile cycles.
+// contention correction calibrated on EXP-04 P=56 full-chip saturated single-
+// stage Load @ 1650.0 MHz: P=1 blind DEV_v5 MAPE = 3.23% unchanged; P=56
+// saturated Load MAPE = 4.64% for >=32B and 0.36% for 16B). Returns SYS1000
+// profile cycles.
 inline double fittedSimdRank2SegmentsLoadSystemCycles(const F1F2LoadShape &s) {
   if ((s.elementBytes != 2 && s.elementBytes != 4 && s.elementBytes != 8) ||
       s.rows <= 0 || s.columns <= 0 || s.activeRows != s.rows ||
@@ -127,7 +128,7 @@ inline double fittedSimdRank2SegmentsLoadSystemCycles(const F1F2LoadShape &s) {
     return std::numeric_limits<double>::quiet_NaN();
   const int64_t elems = s.rows * s.columns;
   const int64_t totalBytes = elems * s.elementBytes;
-  if (elems < 32 || totalBytes > 16384)
+  if (elems < 32 || totalBytes > 32768)
     return std::numeric_limits<double>::quiet_NaN();
   const int64_t rowBytes = s.columns * s.elementBytes;
   const double alpha =
@@ -137,13 +138,12 @@ inline double fittedSimdRank2SegmentsLoadSystemCycles(const F1F2LoadShape &s) {
     const double base = 92.03392407176752 +
                         28.693043102157375 * static_cast<double>(s.rows) +
                         1.3480908987934719 * totalBytesKb;
-    const double hbmDelta = alpha * (20.8683 * static_cast<double>(s.rows) +
-                                     33.1612 * totalBytesKb);
+    const double hbmDelta = alpha * (30.8889 * totalBytesKb);
     return std::max(1.0, base + hbmDelta);
   }
   const double base =
       41.512331829580944 + 13.534890788111568 * static_cast<double>(elems);
-  return std::max(1.0, base * (1.0 + 4.4801 * alpha));
+  return std::max(1.0, base * (1.0 + 4.0867 * alpha));
 }
 
 // Calibrated pure-SIMD Rank-2 Segments Load/Store for row-discrete masks
@@ -237,7 +237,10 @@ inline double fittedF1W32LoadSystemCycles(const F1F2LoadShape &s) {
       318.323757520686 * f16Base + 22.2961638520739 * f16W2;
   const double alpha =
       f1f2_load_detail::hbmContentionScale(s.activeVectorCores);
-  const double hbmFloor = alpha * (682.1458 + 31.7911 * totKB);
+  const double nonPow2 = ((rowB & (rowB - 1)) != 0) ? 1.0 : 0.0;
+  const double cl128D = static_cast<double>(cl128);
+  const double hbmFloor = alpha * (50.4184 + 7.7532 * cl128D + 17.6670 * totKB +
+                                   1.9605 * nonPow2 * cl128D);
   return std::max(1.0, std::max(pred, hbmFloor));
 }
 
@@ -309,6 +312,18 @@ inline double fittedF1LoadSystemCycles(const F1F2LoadShape &s, unsigned warps) {
       0.2983075369504807 * (f.rowCl128 * f.isI64) +
       3.891900263574239 * (igMissEff * f.isI64) +
       22.484674703937138 * subClStep + 0.17726032887032656 * subClC16m;
+  const double alpha =
+      f1f2_load_detail::hbmContentionScale(s.activeVectorCores);
+  if (alpha > 0.0 && warps == 4 && s.activeRows == s.rows &&
+      s.activeColumns == s.columns) {
+    const int64_t rowB = s.columns * s.elementBytes;
+    const double nonPow2 = ((rowB & (rowB - 1)) != 0) ? 1.0 : 0.0;
+    const double isWide512 = (rowB >= 512) ? 1.0 : 0.0;
+    const double p56W4 = 9.2225 * f.rowCl128 + 11.5385 * f.bytesKb +
+                         10.1602 * nonPow2 * f.rowCl128 +
+                         28.8336 * isWide512 * f.bytesKb;
+    return std::max(1.0, (1.0 - alpha) * pred + alpha * p56W4);
+  }
   return std::max(1.0, pred);
 }
 

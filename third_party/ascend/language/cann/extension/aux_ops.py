@@ -77,9 +77,9 @@ def compile_hint(ptr, hint_name, hint_val=None, _semantic=None):
 
     # for parameter validity
     if hint_name == "hivm.multi_buffer":
-        multibuffer(ptr, hint_val, _semantic = _semantic)
+        multibuffer(ptr, hint_val, _semantic=_semantic)
         return
-    
+
     # simt mode does not support hint annotations
     if _semantic.builder.is_simt_mode():
         return

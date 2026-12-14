@@ -59,7 +59,7 @@ The complete parameter list of `do_bench_npu` is as follows (based on source cod
 | `funcs` | Callable or List[Callable] | (required) | The callable function or list of functions to benchmark. When a list is passed, a list of corresponding times is returned. |
 | `warmup` | int | 5 | Warmup iterations. The number of times `fn` is run before actual timing, used to stabilize performance. |
 | `active` | int | 30 | Active iterations to record for timing. The final result is the average over these iterations. |
-| `clear_l2_cache` | bool | False | Whether to clear the L2 cache before each `fn` execution. Used to measure worst-case performance or simulate cold-start scenarios. |
+| `clear_l2_cache` | bool | False | Whether to clear the L2 cache before each `fn` execution. Defaults to `False` (warm cache); set to `True` (cold cache) to measure worst-case performance or align cache policy with upstream `triton.testing.do_bench()`. |
 | `prof_dir` | str | None | Directory to save profiler results. When set to non-None, forces fallback to the `torch_npu.profiler` path. |
 | `keep_res` | bool | False | Whether to keep the raw profiler output files (e.g., CSVs). When set to True, forces fallback to the `torch_npu.profiler` path. |
 | `target_kernel_name` | str | None | Specifies the NPU kernel name to measure. When set to non-None, only the execution time of that kernel is measured, and the `torch_npu.profiler` path is forced. |
@@ -114,15 +114,69 @@ Constraint:
 - When a single function is passed in, `do_bench_npu` measures the total time of all instructions in `fn`, including non kernel instructions. Therefore, do not include instructions that do not require measurement in the passed `fn`, or use the `target_kernel_name` parameter.
 - When a list of functions is passed in, `do_bench_npu` can accurately return the per-function Device-side time only if each function contains exactly one kernel. If a function contains multiple kernels (including non kernel instructions), `do_bench_npu` can not correctly attribute which kernel belongs to which function. Avoid testing lists of complex functions.
 
-### 2. Clearing the L2 Cache
+### 2. Clearing the L2 Cache (Warm vs. Cold Cache Policy)
 
-To measure the worst-case performance or simulate cold-start memory scenarios, you can clear the L2 cache before every iteration:
+`do_bench_npu` and upstream `triton.testing.do_bench` differ in their **default L2 cache clearing behavior**:
+
+- **Upstream `triton.testing.do_bench()`**: Unconditionally calls `runtime.driver.active.clear_cache(cache)` before every measured iteration, reflecting **cold-cache** performance by default.
+- **Triton Ascend `do_bench_npu()`**: Defaults to `clear_l2_cache=False`, meaning the L2 cache is not flushed between iterations and measurements reflect **warm-cache** performance. You must explicitly pass `clear_l2_cache=True` to execute a dummy buffer read before each `fn` call (`do_bench_npu` automatically filters out the time spent on this cache-clearing operation).
+
+Both modes are useful depending on the benchmarking goal:
+
+| Mode | Configuration | Cache State | Recommended Scenarios |
+|:---|:---|:---|:---|
+| Warm cache (default) | `clear_l2_cache=False` | L2 cache retained | Evaluating steady-state latency when inputs/weights stay hot in L2 (e.g., frequently reused weights or small cache-resident tensors). |
+| Cold cache | `clear_l2_cache=True` | L2 flushed before each run | Measuring worst-case / HBM-bound memory performance, simulating cold-start scenarios, and establishing fair baselines unaffected by cache residency. |
+
+> **Comparability Note**: For memory-bound operators on small tensors that fit partially or entirely in the L2 cache, warm-cache latency can be noticeably lower than cold-cache latency (the exact gap depends on the operator type, tensor size, hardware, and cache hit behavior).
+>
+> - When comparing `do_bench_npu()` against upstream `triton.testing.do_bench()`, explicitly pass `clear_l2_cache=True` so both use a cold-cache policy (while also noting that `do_bench_npu()` measures pure Device-side time whereas `do_bench()` uses Event-based timing that includes Host-side launch overhead).
+> - When comparing different implementations of the same operator, keep `clear_l2_cache` consistent across runs and avoid comparing warm-cache measurements directly against cold-cache measurements.
+
+The example below compares warm-cache and cold-cache measurements on both a small L2-resident tensor and a large HBM-bound tensor:
 
 ```python
-ms = do_bench_npu(fn, clear_l2_cache=True)
-```
+import torch
+import torch_npu
+import triton
+import triton.language as tl
+from triton.backends.ascend.testing import do_bench_npu
 
-When enabled, `do_bench_npu` will execute a dummy buffer read operation before each fn call. `do_bench_npu` will automatically filter out the time consumed by this cache-clearing operation.
+
+@triton.jit
+def add_kernel(x_ptr, y_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
+    pid = tl.program_id(axis=0)
+    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = offsets < n_elements
+    x = tl.load(x_ptr + offsets, mask=mask)
+    y = tl.load(y_ptr + offsets, mask=mask)
+    tl.store(out_ptr + offsets, x + y, mask=mask)
+
+
+def main():
+    for label, n_elements in [
+        ("small (L2-resident)", 64 * 1024),
+        ("large (HBM-bound)", 16 * 1024 * 1024),
+    ]:
+        x = torch.randn(n_elements, device="npu", dtype=torch.float16)
+        y = torch.randn(n_elements, device="npu", dtype=torch.float16)
+        out = torch.empty_like(x)
+        grid = (triton.cdiv(n_elements, 1024),)
+
+        def fn():
+            add_kernel[grid](x, y, out, n_elements, BLOCK_SIZE=1024)
+
+        warm_ms = do_bench_npu(fn, clear_l2_cache=False)
+        cold_ms = do_bench_npu(fn, clear_l2_cache=True)
+        print(
+            f"{label}: warm={warm_ms:.4f} ms, cold={cold_ms:.4f} ms, "
+            f"cold/warm={cold_ms / warm_ms:.2f}x"
+        )
+
+
+if __name__ == "__main__":
+    main()
+```
 
 ### 3. Benchmarking a specific kernel by name
 
@@ -187,5 +241,5 @@ The key extension of `do_bench_npu` over community `do_bench` is the transition 
 
 - call `do_bench_npu(fn)` to get the pure Device-side execution time;
 - use `target_kernel_name` if you need to isolate a specific kernel in a complex function;
-- enable `clear_l2_cache=True` if you need stable worst-case performance baselines;
+- enable `clear_l2_cache=True` if you need stable worst-case performance baselines or want to align L2 cache clearing behavior with upstream `triton.testing.do_bench()`;
 - ensure `mspti` is installed to maintain runtime parity with community `do_bench`.

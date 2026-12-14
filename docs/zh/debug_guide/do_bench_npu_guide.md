@@ -57,7 +57,7 @@ if __name__ == "__main__":
 | `funcs` | Callable或List[Callable] | （必填） | 待基准测试的可调用函数或函数列表。传入列表时返回对应的时间列表。 |
 | `warmup` | int | 5 | 预热迭代次数。在实际计时前运行`fn`的次数，用于稳定性能。 |
 | `active` | int | 30 | 实际计时的迭代次数。最终结果为这些迭代耗时的平均值。 |
-| `clear_l2_cache` | bool | False | 是否在每次`fn`执行前清除L2缓存。用于测量最坏情况性能或模拟冷启动场景。 |
+| `clear_l2_cache` | bool | False | 是否在每次`fn`执行前清除L2缓存。默认为`False`（热态，不主动清缓存）；设为`True`时在每轮执行前清缓存（冷态），用于测量最坏情况性能或与上游`triton.testing.do_bench()`对齐缓存策略。 |
 | `prof_dir` | str | None | profiler结果保存目录。设为非None时强制使用`torch_npu.profiler`路径。 |
 | `keep_res` | bool | False | 是否保留原始profiler输出文件（如CSV）。设为True时强制使用`torch_npu.profiler`路径。 |
 | `target_kernel_name` | str | None | 指定要测量的NPU kernel名称。设为非None时仅测量该kernel的执行时间，并强制使用`torch_npu.profiler`路径。 |
@@ -112,15 +112,69 @@ times_ms = do_bench_npu([fn_A, fn_B, fn_C])
 - 当传入单个函数时，`do_bench_npu`会测量`fn`中所有指令的总时间，包括非kernel的指令。因此不要在传入的`fn`中包含无需测量的指令，或者使用`target_kernel_name`参数；
 - 当传入多个函数时，`do_bench_npu`只有在每个函数只包含一个kernel时，才能准确返回每个函数的Device侧时间。如果函数包含多个kernel（包括非kernel的其他指令），`do_bench_npu`无法正确区分哪个kernel属于哪个函数。请避免测试复杂函数的列表。
 
-### 2. 清除L2缓存
+### 2. 清除L2缓存与冷/热态测试策略
 
-要测量最坏情况下的性能或模拟冷启动内存场景，可以在每次迭代前清除L2缓存：
+`do_bench_npu`与上游`triton.testing.do_bench`在L2缓存清理的**默认策略**上存在差异：
+
+- **上游`triton.testing.do_bench()`**：在每轮正式测量前都会无条件调用`runtime.driver.active.clear_cache(cache)`清除L2缓存，默认反映**Cache冷态**性能；
+- **Triton Ascend `do_bench_npu()`**：默认`clear_l2_cache=False`，即迭代之间不主动清除L2缓存，默认反映**Cache热态**性能；需显式传入`clear_l2_cache=True`才会在每轮`fn`执行前执行虚拟缓冲区读取以刷新L2缓存（`do_bench_npu`会自动过滤掉该缓存清除操作消耗的时间）。
+
+两种模式均具有实际参考价值，适用场景如下：
+
+| 测试模式 | 参数配置 | 缓存状态 | 适用场景 |
+|:---|:---|:---|:---|
+| 热态测试（默认） | `clear_l2_cache=False` | 不主动清理L2 | 评估数据可驻留L2的场景（如高频复用权重、小张量连续命中缓存的稳态延迟）。 |
+| 冷态测试 | `clear_l2_cache=True` | 每轮执行前清理L2 | 评估最坏情况/HBM受限访存性能、模拟冷启动场景，以及排除缓存命中差异的公平基线对比。 |
+
+> **可比性说明**：对于数据规模较小、可部分或全部驻留在L2缓存中的访存密集型算子，热态与冷态延迟可能存在较明显差异（具体幅度取决于算子类型、张量规模、硬件及缓存命中情况）。
+>
+> - 在将`do_bench_npu()`与上游`triton.testing.do_bench()`做横向对比时，请务必显式设置`clear_l2_cache=True`以统一L2缓存清理策略（同时注意前者统计纯Device侧执行时间，后者基于`Event`计时会包含Host侧启动开销）；
+> - 在对比同一算子的不同实现时，应确保双方采用相同的`clear_l2_cache`配置，避免将热态结果与冷态结果直接比较。
+
+下面给出一个热态与冷态对比示例，分别在小张量（易驻留L2）与大张量（超出L2容量、受HBM带宽主导）上运行`do_bench_npu`：
 
 ```python
-ms = do_bench_npu(fn, clear_l2_cache=True)
-```
+import torch
+import torch_npu
+import triton
+import triton.language as tl
+from triton.backends.ascend.testing import do_bench_npu
 
-启用后，`do_bench_npu`将在每次`fn`调用前执行一个虚拟缓冲区读取操作。`do_bench_npu`会自动过滤掉此缓存清除操作消耗的时间。
+
+@triton.jit
+def add_kernel(x_ptr, y_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
+    pid = tl.program_id(axis=0)
+    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = offsets < n_elements
+    x = tl.load(x_ptr + offsets, mask=mask)
+    y = tl.load(y_ptr + offsets, mask=mask)
+    tl.store(out_ptr + offsets, x + y, mask=mask)
+
+
+def main():
+    for label, n_elements in [
+        ("small (L2-resident)", 64 * 1024),
+        ("large (HBM-bound)", 16 * 1024 * 1024),
+    ]:
+        x = torch.randn(n_elements, device="npu", dtype=torch.float16)
+        y = torch.randn(n_elements, device="npu", dtype=torch.float16)
+        out = torch.empty_like(x)
+        grid = (triton.cdiv(n_elements, 1024),)
+
+        def fn():
+            add_kernel[grid](x, y, out, n_elements, BLOCK_SIZE=1024)
+
+        warm_ms = do_bench_npu(fn, clear_l2_cache=False)
+        cold_ms = do_bench_npu(fn, clear_l2_cache=True)
+        print(
+            f"{label}: warm={warm_ms:.4f} ms, cold={cold_ms:.4f} ms, "
+            f"cold/warm={cold_ms / warm_ms:.2f}x"
+        )
+
+
+if __name__ == "__main__":
+    main()
+```
 
 ### 3. 按名称对特定kernel进行基准测试
 
@@ -185,5 +239,5 @@ export TRITON_BENCH_METHOD="npu"
 
 - 调用`do_bench_npu(fn)`获取纯Device侧执行时间；
 - 如果需要在复杂函数中隔离特定kernel，请使用`target_kernel_name`；
-- 测量L2冷缓存场景时，可设置`clear_l2_cache=True`；
+- 测量L2冷缓存场景，或需要与上游`triton.testing.do_bench()`在相同L2缓存条件下对比时，请显式启用`clear_l2_cache=True`；
 - 确保安装了`mspti`，以保持与社区`do_bench`的运行时性能持平。

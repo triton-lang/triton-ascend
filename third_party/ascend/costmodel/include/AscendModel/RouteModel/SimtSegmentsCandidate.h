@@ -356,6 +356,18 @@ inline bool generalizedF1LoadSchedule(const StageRoutePlan &plan) {
          !plan.diagnostic<bool>("native_indirect_chain_applied");
 }
 
+inline bool multiCoreFactorSchedule(const StageRoutePlan &plan, unsigned warps,
+                                    int64_t factor) {
+  const bool legalWF =
+      (warps == 32 && (factor == 1 || factor == 2)) ||
+      (warps == 4 && (factor == 1 || factor == 2 || factor == 4 ||
+                      factor == 8 || factor == 16));
+  return legalWF && plan.legal && plan.runtimePhysicalProgramCount > 1 &&
+         plan.runtimeLogicalProgramsPerSchedulingSlot == factor &&
+         plan.runtimeFullGroupCount >= 1 && plan.runtimeTailProgramCount == 0 &&
+         !plan.diagnostic<bool>("native_indirect_chain_applied");
+}
+
 // This measurement owns the two concurrent logical programs of one full
 // physical group. A V1 launch with one live program per slot has its own fit.
 inline bool fullF2StoreSchedule(const StageRoutePlan &plan,
@@ -514,13 +526,16 @@ inline bool apply(const StagePartition &partition, const StageCostTable &table,
     auto &baseline = entry.second;
     const bool fullGroupStore = factor == 2 && canQuoteFullStore;
     const bool fullGroupF4 = factor == 4 && canQuoteFullF4;
-    const auto &selectedTargets = factor == 1      ? f1Targets
+    const bool multiCoreFactor =
+        !fullGroupStore && !fullGroupF4 && factor > 1 &&
+        multiCoreFactorSchedule(baseline, warps, factor);
+    const auto &selectedTargets = (factor == 1 || multiCoreFactor) ? f1Targets
                                   : fullGroupStore ? fullStoreTargets
                                   : fullGroupF4    ? fullF4Targets
                                                    : targets;
     if (selectedTargets.empty())
       continue;
-    if (!fullGroupStore && !fullGroupF4 &&
+    if (!fullGroupStore && !fullGroupF4 && !multiCoreFactor &&
         ((factor != 1 && factor != 2) ||
          (factor == 1 ? !canQuoteF1Load
                       : !priceCompatibleSchedule(baseline, factor, options))))
@@ -557,6 +572,10 @@ inline bool apply(const StagePartition &partition, const StageCostTable &table,
             run.tailMode != "factorF_only" ||
             s.features.insideAutoBlockifyV1Loop)
           continue;
+      } else if (multiCoreFactor) {
+        if (run.logicalProgramsPerSchedulingSlot != factor ||
+            run.fullGroupCount < 1 || run.tailProgramCount != 0)
+          continue;
       } else if (run.logicalProgramsPerSchedulingSlot != 1 ||
                  (factor > 1 && (!s.features.insideAutoBlockifyV1Loop ||
                                  run.tailMode != "factorF_predicated_tail"))) {
@@ -583,7 +602,13 @@ inline bool apply(const StagePartition &partition, const StageCostTable &table,
                                       geometry.rowPitch, shape.elementBytes,
                                       activeVectorCores};
       double price;
-      if (dev7Store) {
+      if (multiCoreFactor) {
+        price = geometry.isLoad
+                    ? fittedMultiCoreLoadGroupSystemCycles(f1f2LoadShape, warps,
+                                                           factor)
+                    : fittedMultiCoreStoreGroupSystemCycles(f1StoreShape, warps,
+                                                            factor);
+      } else if (dev7Store) {
         price = fittedF1StoreSystemCycles(f1StoreShape, warps);
       } else if (factor == 1 && geometry.isLoad &&
                  f1f2_load_detail::isLegalLoadShape(f1f2LoadShape, warps, 1)) {
@@ -744,9 +769,11 @@ inline bool apply(const StagePartition &partition, const StageCostTable &table,
               ? fullF2StoreSchedule(plan, options)
               : (fullGroupF4
                      ? fullF4Schedule(plan, options)
-                     : (factor == 1
-                            ? generalizedF1LoadSchedule(plan)
-                            : priceCompatibleSchedule(plan, factor, options)));
+                     : (multiCoreFactor
+                            ? multiCoreFactorSchedule(plan, warps, factor)
+                            : (factor == 1 ? generalizedF1LoadSchedule(plan)
+                                           : priceCompatibleSchedule(
+                                                 plan, factor, options))));
       if (schedulePreserved && quotesPreserved(plan, baseline, quotes)) {
         plan.diagnostic<bool>("calibrated_simt_segments_applied") = true;
         if (fullGroupStore)

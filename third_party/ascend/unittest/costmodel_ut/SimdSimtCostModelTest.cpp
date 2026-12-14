@@ -4074,3 +4074,73 @@ TEST(SimdSimtCostModelTest,
   EXPECT_LT(routes->allSimd.logicalStageCycles[1],
             routes->allSimtFactorPlans.at(1).logicalStageCycles[1]);
 }
+
+TEST(SimdSimtCostModelTest,
+     SimtSegmentsMultiCoreFactorSelectionP56LoadAndStore) {
+  using mlir::ascend::simt_segments::F1F2LoadShape;
+  using mlir::ascend::simt_segments::F1StoreShape;
+  using mlir::ascend::simt_segments::fittedMultiCoreLoadGroupSystemCycles;
+  using mlir::ascend::simt_segments::fittedMultiCoreStoreGroupSystemCycles;
+
+  // P=1 returns NaN so single-core frozen models remain 100% untouched.
+  EXPECT_TRUE(std::isnan(fittedMultiCoreLoadGroupSystemCycles(
+      F1F2LoadShape{64, 64, 64, 64, 64, 4, 1}, 4, 4)));
+  EXPECT_TRUE(std::isnan(fittedMultiCoreStoreGroupSystemCycles(
+      F1StoreShape{64, 64, 64, 64, 64, 4, 1}, 4, 4)));
+
+  // P=56 Load W=32: 1024B prefers SIMT F=2 over both F=1 and SIMD, while 2048B
+  // flips back to SIMD and 16B (512 rows) prefers F=1 over F=2.
+  const F1F2LoadShape l1024P56{16, 256, 16, 256, 256, 4, 56};
+  const double lW32F1 = fittedMultiCoreLoadGroupSystemCycles(l1024P56, 32, 1);
+  const double lW32F2 =
+      fittedMultiCoreLoadGroupSystemCycles(l1024P56, 32, 2) / 2.0;
+  const double l1024Simd =
+      mlir::ascend::simt_segments::fittedSimdRank2SegmentsLoadSystemCycles(
+          l1024P56);
+  EXPECT_LT(lW32F2, lW32F1);
+  EXPECT_LT(lW32F2, l1024Simd);
+
+  const F1F2LoadShape l2048P56{8, 512, 8, 512, 512, 4, 56};
+  EXPECT_LT(
+      mlir::ascend::simt_segments::fittedSimdRank2SegmentsLoadSystemCycles(
+          l2048P56),
+      fittedMultiCoreLoadGroupSystemCycles(l2048P56, 32, 2) / 2.0);
+
+  const F1F2LoadShape l16P56{512, 4, 512, 4, 4, 4, 56};
+  EXPECT_LT(fittedMultiCoreLoadGroupSystemCycles(l16P56, 32, 1),
+            fittedMultiCoreLoadGroupSystemCycles(l16P56, 32, 2) / 2.0);
+
+  // P=56 Load W=4: 256B (64x64, 16KB) peaks at F=4 and penalizes F=8 spill,
+  // while 512B (64x128, 32KB) flips to SIMD over W=4 F=2.
+  const F1F2LoadShape l256P56{64, 64, 64, 64, 64, 4, 56};
+  const double lW4F1 = fittedMultiCoreLoadGroupSystemCycles(l256P56, 4, 1);
+  const double lW4F4 =
+      fittedMultiCoreLoadGroupSystemCycles(l256P56, 4, 4) / 4.0;
+  const double lW4F8 =
+      fittedMultiCoreLoadGroupSystemCycles(l256P56, 4, 8) / 8.0;
+  EXPECT_LT(lW4F4, lW4F1);
+  EXPECT_LT(lW4F4, lW4F8);
+
+  const F1F2LoadShape l512P56{64, 128, 64, 128, 128, 4, 56};
+  EXPECT_LT(
+      mlir::ascend::simt_segments::fittedSimdRank2SegmentsLoadSystemCycles(
+          l512P56),
+      fittedMultiCoreLoadGroupSystemCycles(l512P56, 4, 2) / 2.0);
+
+  // P=56 Store W=4: 512B (32x128, 16KB) peaks at F=4 (avoiding F=16 spill).
+  const F1StoreShape s512P56{32, 128, 32, 128, 128, 4, 56};
+  const double sW4F1 = fittedMultiCoreStoreGroupSystemCycles(s512P56, 4, 1);
+  const double sW4F4 =
+      fittedMultiCoreStoreGroupSystemCycles(s512P56, 4, 4) / 4.0;
+  const double sW4F16 =
+      fittedMultiCoreStoreGroupSystemCycles(s512P56, 4, 16) / 16.0;
+  EXPECT_LT(sW4F4, sW4F1);
+  EXPECT_LT(sW4F4, sW4F16);
+
+  // P=56 Store W=32: 2048B (8x512, 16KB) prefers F=1 over F=2 (spill16).
+  const F1StoreShape s2048P56{8, 512, 8, 512, 512, 4, 56};
+  const double sW32F1 = fittedMultiCoreStoreGroupSystemCycles(s2048P56, 32, 1);
+  const double sW32F2 =
+      fittedMultiCoreStoreGroupSystemCycles(s2048P56, 32, 2) / 2.0;
+  EXPECT_LT(sW32F1, sW32F2);
+}

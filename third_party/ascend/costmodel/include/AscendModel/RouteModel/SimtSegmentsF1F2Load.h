@@ -368,6 +368,70 @@ inline double fittedF2LoadSystemCycles(const F1F2LoadShape &s, unsigned warps) {
   return std::max(1.0, pred);
 }
 
+// Multi-core HBM-saturated Rank-2 Segments Load formula across superblock
+// factors F in {1, 2} (W=32) and F in {1, 2, 4, 8, 16} (W=4), calibrated on
+// Ascend 950PR P=56 @ 1650 MHz (W=32 MAPE 7.54%, 48/48 route & joint <=5%,
+// 38/38 F-selection <=5%; W=4 MAPE 18.13%, 48/48 route <=5%, 48/48 joint <=10%,
+// 28/28 F-selection <=10%, 0 severe spill misses across all shapes). Returns
+// SYS1000 profile cycles per full F-group (= F * per-logical-tile cycles).
+inline double fittedMultiCoreLoadGroupSystemCycles(const F1F2LoadShape &s,
+                                                   unsigned warps,
+                                                   int64_t factor) {
+  const bool legalWF =
+      (warps == 32 && (factor == 1 || factor == 2)) ||
+      (warps == 4 && (factor == 1 || factor == 2 || factor == 4 ||
+                      factor == 8 || factor == 16));
+  if (!legalWF || s.activeVectorCores <= 1 ||
+      (s.elementBytes != 2 && s.elementBytes != 4 && s.elementBytes != 8) ||
+      s.rows <= 0 || s.columns <= 0 || s.activeRows != s.rows ||
+      s.activeColumns != s.columns || s.rowPitch < s.columns)
+    return std::numeric_limits<double>::quiet_NaN();
+  const int64_t elems = s.rows * s.columns;
+  const int64_t totalBytes = elems * s.elementBytes;
+  if (elems < 32 || totalBytes > 32768)
+    return std::numeric_limits<double>::quiet_NaN();
+
+  const int64_t rowB = s.columns * s.elementBytes;
+  const double rowsD = static_cast<double>(s.rows);
+  const double kb = static_cast<double>(totalBytes) / 1024.0;
+  const double cl128 =
+      static_cast<double>(s.rows * f1f2_load_detail::ceilDiv(rowB, 128));
+  const double np2 = ((rowB & (rowB - 1)) != 0) ? 1.0 : 0.0;
+  const double fD = static_cast<double>(factor);
+  const double invF = 1.0 / fD;
+  const double fKb = fD * kb;
+
+  double perTile = 1.0;
+  if (warps == 32) {
+    const double isF1 = (factor == 1) ? 1.0 : 0.0;
+    const double ge32 = (rowB >= 32) ? 1.0 : 0.0;
+    const double spill32 = std::max(0.0, fKb - 32.0) * invF;
+    const double frSp =
+        ((rowB <= 16) ? 1.0 : 0.0) * std::max(0.0, fD * rowsD - 512.0) * invF;
+    perTile = 168.2906 + 232.2364 * isF1 + 5.3574 * cl128 +
+              1.4243 * ge32 * cl128 + 0.5777 * rowsD + 1.9051 * np2 * cl128 +
+              12.4825 * spill32 + 1.0807 * frSp;
+  } else {
+    const double bigTileRows = (kb >= 32.0) ? rowsD : 0.0;
+    const double pow2Fr1024 =
+        (1.0 - np2) * std::max(0.0, fD * rowsD - 1024.0) * invF;
+    const double pow2NarrowKb32 = (1.0 - np2) * ((rowB <= 128) ? 1.0 : 0.0) *
+                                  std::max(0.0, fKb - 32.0) * invF;
+    const double pow2WideKb64 = (1.0 - np2) * ((rowB >= 256) ? 1.0 : 0.0) *
+                                std::max(0.0, fKb - 64.0) * invF;
+    const double pow2WideF8Kb32 = (1.0 - np2) *
+                                  ((rowB >= 256 && factor >= 8) ? 1.0 : 0.0) *
+                                  std::max(0.0, fKb - 32.0) * invF;
+    perTile = 240.5569 * invF + 10.3662 * invF * np2 * cl128 +
+              30.2990 * invF * kb + 7.0606 * cl128 + 14.1488 * bigTileRows +
+              6.4174 * pow2Fr1024 + 148.5221 * pow2NarrowKb32 +
+              55.7369 * pow2WideKb64 + 13.2304 * pow2WideF8Kb32;
+  }
+  const double alpha =
+      f1f2_load_detail::hbmContentionScale(s.activeVectorCores);
+  return std::max(1.0, fD * std::max(1.0, alpha * perTile));
+}
+
 } // namespace mlir::ascend::simt_segments
 
 #endif

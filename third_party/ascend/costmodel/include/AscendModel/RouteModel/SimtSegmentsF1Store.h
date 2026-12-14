@@ -776,6 +776,56 @@ inline double fittedF1StoreSystemCycles(const F1StoreShape &shape,
   return std::max(1.0, p56Store);
 }
 
+// Multi-core HBM-saturated Rank-2 Segments Store formula across superblock
+// factors F in {1, 2} (W=32) and F in {1, 2, 4, 8, 16} (W=4), calibrated on
+// Ascend 950PR P=56 @ 1650 MHz (W=32 MAPE 13.21%, F-selection 45/48 <=10%;
+// W=4 MAPE 22.68%, F-selection 48/48 <=5%, 0 severe spill misses). Returns
+// SYS1000 profile cycles per full F-group (= F * per-logical-tile cycles).
+inline double fittedMultiCoreStoreGroupSystemCycles(const F1StoreShape &s,
+                                                    unsigned warps,
+                                                    int64_t factor) {
+  const bool legalWF =
+      (warps == 32 && (factor == 1 || factor == 2)) ||
+      (warps == 4 && (factor == 1 || factor == 2 || factor == 4 ||
+                      factor == 8 || factor == 16));
+  if (!legalWF || s.activeVectorCores <= 1 ||
+      (s.bytes != 2 && s.bytes != 4 && s.bytes != 8) || s.rows <= 0 ||
+      s.columns <= 0 || s.liveRows != s.rows || s.liveColumns != s.columns ||
+      s.pitch < s.columns || s.rows > 1024)
+    return std::numeric_limits<double>::quiet_NaN();
+  const int64_t elems = s.rows * s.columns;
+  const int64_t totalBytes = elems * s.bytes;
+  if (elems < 32 || totalBytes > 32768)
+    return std::numeric_limits<double>::quiet_NaN();
+
+  const int64_t rowB = s.columns * s.bytes;
+  const double kb = static_cast<double>(totalBytes) / 1024.0;
+  const double cl128 = static_cast<double>(s.rows * ((rowB + 127) / 128));
+  const double sub128 = (rowB < 128) ? 1.0 : 0.0;
+  const double np2 = ((rowB & (rowB - 1)) != 0) ? 1.0 : 0.0;
+  const double fD = static_cast<double>(factor);
+  const double invF = 1.0 / fD;
+  const double fKb = fD * kb;
+
+  double perTile = 1.0;
+  if (warps == 32) {
+    const double wideF2 = (factor >= 2 && rowB >= 1024) ? kb : 0.0;
+    perTile = 135.1583 + 17.3991 * invF + 5.5651 * cl128 +
+              7.9065 * sub128 * cl128 + 3.3769 * np2 * cl128 + 0.8753 * wideF2;
+  } else {
+    const double frSpill =
+        std::max(0.0, fD * static_cast<double>(s.rows) - 512.0) * invF;
+    const double kbSpill64 = std::max(0.0, fKb - 64.0) * invF;
+    const double f16Pen = (factor >= 16) ? kb : 0.0;
+    perTile = 10.6751 + 132.1602 * invF + 5.3742 * cl128 +
+              8.2866 * sub128 * cl128 + 4.8854 * np2 * cl128 +
+              9.2100 * frSpill + 6.1765 * kbSpill64 + 9.4582 * f16Pen;
+  }
+  const double alpha =
+      std::clamp(static_cast<double>(s.activeVectorCores - 1) / 55.0, 0.0, 1.0);
+  return std::max(1.0, fD * std::max(1.0, alpha * perTile));
+}
+
 } // namespace mlir::ascend::simt_segments
 
 #endif

@@ -1212,23 +1212,66 @@ static void accumulateOneOperation(
 
   if (name == "tt.trans" && operation->getNumOperands() > 0) {
     auto input = dyn_cast<RankedTensorType>(operation->getOperand(0).getType());
-    auto order = operation->getAttrOfType<DenseI32ArrayAttr>("order");
-    if (input && input.hasStaticShape() && input.getRank() > 1 && order &&
-        static_cast<int64_t>(order.size()) == input.getRank()) {
-      bool identity = true;
-      for (auto indexed : llvm::enumerate(order.asArrayRef()))
-        identity &= indexed.value() == static_cast<int32_t>(indexed.index());
-      if (!identity) {
-        // The lowering exchanges every logical element across the moved
-        // innermost axis.
-        const int64_t inner = input.getDimSize(input.getRank() - 1);
-        const int64_t logical = input.getNumElements();
-        if (inner > 0 && logical > 0 &&
-            logical <= std::numeric_limits<int64_t>::max() / inner) {
-          work.operationCounts["layout.transpose"][logical * inner] += 1.0;
-          return;
+    auto orderAttr = operation->getAttrOfType<DenseI32ArrayAttr>("order");
+    if (input) {
+      // Empty static tensors perform zero data movement.
+      if (input.hasStaticShape() && input.getNumElements() == 0)
+        return;
+
+      const int64_t rank = input.getRank();
+      bool validPermutation =
+          orderAttr && static_cast<int64_t>(orderAttr.size()) == rank;
+      bool identity = validPermutation;
+      if (validPermutation) {
+        llvm::SmallVector<bool, 4> seen(rank, false);
+        for (auto indexed : llvm::enumerate(orderAttr.asArrayRef())) {
+          const int32_t dim = indexed.value();
+          if (dim < 0 || dim >= rank || seen[dim]) {
+            validPermutation = false;
+            identity = false;
+            break;
+          }
+          seen[dim] = true;
+          identity &= (dim == static_cast<int32_t>(indexed.index()));
         }
       }
+      // Identity permutations ([0], [0,1], [0,1,2], ...) perform no exchange.
+      if (identity)
+        return;
+
+      TransposeWorkload transpose;
+      transpose.elementBits = getScalarBitWidth(input.getElementType());
+      transpose.count = 1.0;
+      if (validPermutation) {
+        transpose.order.assign(orderAttr.asArrayRef().begin(),
+                               orderAttr.asArrayRef().end());
+        transpose.preservesInnermostAxis =
+            rank > 0 &&
+            transpose.order.back() == static_cast<int32_t>(rank - 1);
+      }
+      if (input.hasStaticShape() && rank > 1 && validPermutation) {
+        transpose.inputShape.assign(input.getShape().begin(),
+                                    input.getShape().end());
+        transpose.logicalElements = input.getNumElements();
+        transpose.legacyInnermostExtent = input.getDimSize(rank - 1);
+        transpose.hasStaticGeometry = transpose.logicalElements > 0 &&
+                                      transpose.legacyInnermostExtent > 0;
+      } else {
+        // Dynamic shapes or unrecognized permutations retain logical element
+        // fallback counts without inflating by an unknown innermost extent.
+        transpose.logicalElements =
+            std::max<int64_t>(1, static_cast<int64_t>(executionElements));
+        transpose.legacyInnermostExtent = 1;
+        transpose.hasStaticGeometry = false;
+      }
+      if (transpose.logicalElements > 0) {
+        // Record true logical elements here; pricing layers explicitly apply
+        // `legacy_materialized_fallback` weights where materialized.
+        work.operationCounts["layout.transpose"][transpose.logicalElements] +=
+            1.0;
+        work.transposeWorkloads.push_back(std::move(transpose));
+      }
+      return;
     }
   }
 

@@ -8,6 +8,7 @@
 
 #include "AscendModel/RouteModel/Models/StridedShortCostModel.h"
 #include "AscendModel/RouteModel/Reduction/ReductionCostModel.h"
+#include "AscendModel/RouteModel/Transpose/TransposeCostModel.h"
 
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringSet.h"
@@ -970,11 +971,23 @@ static bool fullyDescribed(double described, double total) {
   return std::abs(described - total) <= 1e-9 * std::max(1.0, total);
 }
 
+static bool transposeWorkloadsDescribeOperation(const StageWorkload &work,
+                                                double totalElements) {
+  if (work.transposeWorkloads.empty())
+    return false;
+  double described = 0.0;
+  for (const TransposeWorkload &transpose : work.transposeWorkloads)
+    described +=
+        static_cast<double>(transpose.logicalElements) * transpose.count;
+  return fullyDescribed(described, totalElements);
+}
+
 /// Count issue instructions without collapsing distinct short operations into
 /// one vector/warp.
 static double countIssueInstructions(const StageWorkload &work,
                                      int64_t issueWidth, bool simd,
-                                     int64_t vectorWidthBits) {
+                                     int64_t vectorWidthBits,
+                                     bool skipTranspose = false) {
   if (issueWidth <= 0)
     return 0.0;
   const double width = static_cast<double>(issueWidth);
@@ -984,6 +997,8 @@ static double countIssueInstructions(const StageWorkload &work,
       summarizeSegmentedSimdInstructions(work, vectorWidthBits);
   for (const auto &entry : work.operationCounts) {
     if (simd && entry.first() == "simd.folded_flat_address")
+      continue;
+    if (skipTranspose && entry.first() == "layout.transpose")
       continue;
     double totalElements = 0.0;
     for (const auto &[elements, count] : entry.second)
@@ -1541,16 +1556,48 @@ static std::optional<StageResourceCycles> mapWorkload(
   }
   const SegmentedSimdInstructionSummary segmented =
       summarizeSegmentedSimdInstructions(work, profile.vectorWidthBits);
+  bool transposePricedViaWorkload = false;
+  double transposeIssueInstructions = 0.0;
   for (const auto &[name, counts] : work.operationCounts) {
+    double totalElements = 0.0;
+    for (const auto &[elements, count] : counts)
+      totalElements += static_cast<double>(elements) * count;
+    if (name == "layout.transpose" &&
+        transposeWorkloadsDescribeOperation(work, totalElements)) {
+      transposePricedViaWorkload = true;
+      const StageMode mode = simd ? StageMode::SIMD : StageMode::SIMT;
+      const double issueWidth = static_cast<double>(profile.issueWidth);
+      bool anyTriggersGridStrideStartup = false;
+      for (const TransposeWorkload &transpose : work.transposeWorkloads) {
+        const TransposeCostResult priced =
+            evaluateTransposeWorkload(transpose, profile, mode);
+        anyTriggersGridStrideStartup |= priced.triggersGridStrideStartup;
+        resources.operationCompletion += priced.operationCompletionCycles;
+        resources.compute += priced.tTransposeSystemCycles;
+        resources.transpose += priced.tTransposeSystemCycles;
+        if (profile.issueWidth > 0 && priced.issueWorkElements > 0.0)
+          transposeIssueInstructions +=
+              transpose.count *
+              std::ceil(priced.issueWorkElements / issueWidth);
+        resources.hasLegacyTransposeFallback = true;
+        if (!priced.hasPricingRate)
+          resources.hasUnprofiledTranspose = true;
+      }
+      if (anyTriggersGridStrideStartup) {
+        if (const StageOperationRate *rate = findOperationRate(profile, name);
+            rate && rate->gridStrideKernelStartupCycles > 0.0) {
+          resources.gridStrideStartup = std::max(
+              resources.gridStrideStartup, rate->gridStrideKernelStartupCycles);
+        }
+      }
+      continue;
+    }
     const StageOperationRate *rate = findOperationRate(profile, name);
     if (!rate || rate->throughput <= 0.0)
       continue;
     if (rate->gridStrideKernelStartupCycles > 0.0)
       resources.gridStrideStartup = std::max(
           resources.gridStrideStartup, rate->gridStrideKernelStartupCycles);
-    double totalElements = 0.0;
-    for (const auto &[elements, count] : counts)
-      totalElements += static_cast<double>(elements) * count;
     if (simd && rate->startupCycles == 0.0 && rate->freeWorkUnits == 0.0 &&
         fullyDescribed(segmented.logicalElements.lookup(name), totalElements)) {
       resources.compute +=
@@ -2854,8 +2901,10 @@ static std::optional<StageResourceCycles> mapWorkload(
       }
     }
   }
-  resources.issue = countIssueInstructions(work, profile.issueWidth, simd,
-                                           profile.vectorWidthBits) /
+  resources.issue = (countIssueInstructions(work, profile.issueWidth, simd,
+                                            profile.vectorWidthBits,
+                                            transposePricedViaWorkload) +
+                     transposeIssueInstructions) /
                     profile.issueOperationsPerCycle;
   resources.dot += resources.dotOperandGroup / superblockFactor;
   resources.prefixScanIssue =
@@ -3012,6 +3061,11 @@ static LogicalStage perAivStage(const LogicalStage &logical, int64_t parts) {
     for (const auto &[elements, count] : entry.second)
       counts[extent(elements)] += count;
     entry.second = std::move(counts);
+  }
+  for (TransposeWorkload &transpose : work.transposeWorkloads) {
+    const int64_t legacyBefore = transpose.legacyFallbackWorkElements();
+    transpose.logicalElements = extent(transpose.logicalElements);
+    transpose.legacyFallbackElementsOverride = extent(legacyBefore);
   }
   std::map<int64_t, double> predicates;
   for (const auto &[elements, count] : work.predicateCounts)
@@ -4909,7 +4963,10 @@ StageCostEvaluator::evaluate(const StagePartition &partition,
         cost.formulaEvidence += "+elementwise_workload";
 
       bool usedSaturatedComputeFallback = false;
-      bool hasUnprofiledExecution = false;
+      bool hasUnprofiledExecution = resources->hasUnprofiledTranspose;
+      const bool transposePricedViaWorkload =
+          resources->hasLegacyTransposeFallback ||
+          resources->hasAbsorbedCubeDotTranspose;
       for (const auto &entry : stage.workload.operationCounts) {
         // generic.issue is the intentional class for shape/view/layout
         // bookkeeping that consumes issue capacity but no FP32 ALU resource.
@@ -4919,6 +4976,8 @@ StageCostEvaluator::evaluate(const StagePartition &partition,
         // folded into the flat DMA descriptor for SIMD.
         if (entry.first() == "simd.folded_flat_address")
           continue;
+        if (transposePricedViaWorkload && entry.first() == "layout.transpose")
+          continue;
         usedSaturatedComputeFallback |=
             usesSaturatedComputeFallback(modeProfile, entry.first());
         const StageOperationRate *rate =
@@ -4926,6 +4985,10 @@ StageCostEvaluator::evaluate(const StagePartition &partition,
         if (!rate || rate->throughput <= 0.0)
           hasUnprofiledExecution = true;
       }
+      if (resources->hasLegacyTransposeFallback)
+        cost.formulaEvidence += "+transpose:legacy_materialized_fallback";
+      if (resources->hasAbsorbedCubeDotTranspose)
+        cost.formulaEvidence += "+transpose:cube_dot_rhs_absorbed";
       if (hasUnprofiledExecution)
         cost.formulaEvidence += "+unprofiled_vector_execution";
       if (usedSaturatedComputeFallback)
@@ -5028,7 +5091,8 @@ StageCostEvaluator::evaluate(const StagePartition &partition,
               mapWorkload(stage, modeProfile, implementation.mode,
                           implementation.superblockFactor,
                           implementation.mode == StageMode::SIMT &&
-                              !implementation.localScope);
+                              !implementation.localScope,
+                          std::nullopt, {}, &profile);
           if (!fullResources)
             continue;
           const double unpartitionedTotal =

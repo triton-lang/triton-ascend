@@ -8,6 +8,7 @@
 #define ASCENDMODEL_ROUTEMODEL_STAGEROUTECOSTMODEL_H
 
 #include "AscendModel/RouteModel/Reduction/ReductionWorkload.h"
+#include "AscendModel/RouteModel/Transpose/TransposeWorkload.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/Error.h"
@@ -392,6 +393,8 @@ struct StageWorkload {
   // Keep operation boundaries until mode-specific lane rounding is applied.
   llvm::StringMap<std::map<int64_t, double>> operationCounts;
   std::vector<TensorOperationWorkload> tensorOperationWorkloads;
+  /// Mode-independent logical transpose geometry extracted from TTIR.
+  std::vector<TransposeWorkload> transposeWorkloads;
   /// Per-op address summaries, not multiplied by loop trips.
   std::vector<AddressPatternSummary> addressPatterns;
   double scalarOperations = 0.0;
@@ -549,6 +552,12 @@ struct StageResourceCycles {
   double singlePhysicalProgramAtomic = 0.0;
   bool hasSinglePhysicalProgramAtomicRate = false;
   double compute = 0.0;
+  /// Diagnostic attribution only: transpose compute sub-component already
+  /// included in `compute` (not additive).
+  double transpose = 0.0;
+  bool hasLegacyTransposeFallback = false;
+  bool hasAbsorbedCubeDotTranspose = false;
+  bool hasUnprofiledTranspose = false;
   /// Serialized backend completion paid once per semantic tensor-operation
   /// instance.
   double operationCompletion = 0.0;
@@ -648,7 +657,7 @@ struct StageResourceCycles {
   double criticalPath = 0.0;
   bool indirectMemoryAnalyticalFallback = false;
 
-  std::array<std::pair<llvm::StringRef, double>, 64> keyedValues() const;
+  std::array<std::pair<llvm::StringRef, double>, 65> keyedValues() const;
   bool isFiniteAndNonNegative() const;
   llvm::json::Object toJSON() const;
   /// Preserve every non-zero resource while omitting default-valued

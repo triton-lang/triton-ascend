@@ -35,6 +35,7 @@
 #include "mlir/Interfaces/FunctionInterfaces.h"
 #include "mlir/Transforms/DialectConversion.h"
 
+#include "llvm/ADT/APInt.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/TypeSwitch.h"
@@ -267,21 +268,41 @@ public:
     assert(axis >= 0 && axis < sourceType.getRank() &&
            "Expected reduction axis is within operand's rank");
 
+    // Handle rank-1 singletons before single-op vs extended dispatch so encoded
+    // singletons and multi-op or multi-result rank-1 singletons never fall
+    // through into unencoded accumulators or arity-mismatched single-result
+    // lowering.
+    if (succeeded(this->convertSingletonToTargetOp(op, adaptor, rewriter))) {
+      return success();
+    }
+
     auto realReductionOps = this->getRealReductionOps(op);
-    if (realReductionOps.size() == 1) {
+    if (this->canLowerAsSingleOp(op, adaptor, realReductionOps)) {
       return this->convertToTargetOp(op, adaptor, rewriter);
     }
     return this->convertToTargetOpExtended(op, adaptor, rewriter);
   }
 
 protected:
+  virtual LogicalResult
+  convertSingletonToTargetOp(OpTy op, typename OpTy::Adaptor adaptor,
+                             ConversionPatternRewriter &rewriter) const {
+    return failure();
+  }
+  virtual bool canLowerAsSingleOp(OpTy op, typename OpTy::Adaptor adaptor,
+                                  ArrayRef<Operation *> realOps) const {
+    return realOps.size() == 1 && adaptor.getOperands().size() == 1 &&
+           op.getNumResults() == 1;
+  }
   llvm::SmallVector<Operation *> getReductionOps(OpTy reductionOp) const {
     auto reductionBody = reductionOp.getBody();
     return llvm::map_to_vector(reductionBody->without_terminator(),
                                [](Operation &op) { return &op; });
   }
 
-  llvm::SmallVector<Operation *> getRealReductionOps(OpTy reductionOp) const {
+  void classifyLiveReductionOps(
+      OpTy reductionOp, llvm::SmallVectorImpl<Operation *> &realOps,
+      llvm::SmallVectorImpl<Operation *> *filteredCasts = nullptr) const {
     auto *body = reductionOp.getBody();
     auto *terminator = body->getTerminator();
 
@@ -300,37 +321,24 @@ protected:
       }
     }
 
-    // Count only live ops, excluding type conversions that serve as
+    // Separate core reduction ops from live type conversions used for
     // precision promotion or demotion (e.g. bf16 -> f32 -> bf16).
-    llvm::SmallVector<Operation *> realOps;
     for (Operation &bodyOp : body->without_terminator()) {
       if (!liveOps.contains(&bodyOp))
         continue;
-      if (isa<arith::ExtFOp, arith::TruncFOp, arith::BitcastOp>(&bodyOp))
+      if (isa<arith::ExtFOp, arith::TruncFOp, arith::BitcastOp>(&bodyOp)) {
+        if (filteredCasts)
+          filteredCasts->push_back(&bodyOp);
         continue;
+      }
       realOps.push_back(&bodyOp);
     }
-    return realOps;
   }
 
-  arith::ConstantOp
-  getMultiOpReductionBaseConstOp(ConversionPatternRewriter &rewriter, OpTy op,
-                                 Location loc, Type constantType) const {
-    // for multiop reduce of 1 element result is defined as exactly this element
-    // for multiop reduce of tensor with N elements default value
-    // is not involved in result computation
-    auto reductionOps = this->getReductionOps(op);
-    assert(reductionOps.size() == 1);
-    auto reductionOp = reductionOps.front();
-
-    assert(constantType.isIntOrFloat());
-
-    if (constantType.isInteger()) {
-      return rewriter.create<arith::ConstantOp>(
-          loc, constantType, rewriter.getIntegerAttr(constantType, 0));
-    }
-    return rewriter.create<arith::ConstantOp>(
-        loc, constantType, rewriter.getFloatAttr(constantType, 0.f));
+  llvm::SmallVector<Operation *> getRealReductionOps(OpTy reductionOp) const {
+    llvm::SmallVector<Operation *> realOps;
+    classifyLiveReductionOps(reductionOp, realOps);
+    return realOps;
   }
 
   arith::ConstantOp getReductionBaseConstOp(ConversionPatternRewriter &rewriter,
@@ -340,8 +348,21 @@ protected:
 
     auto attr =
         llvm::TypeSwitch<Operation *, TypedAttr>(reductionOp)
-            .Case([&](arith::AddFOp) {
-              return rewriter.getFloatAttr(constantType, 0.f);
+            .Case([&](arith::AddFOp addFOp) {
+              auto floatType = cast<FloatType>(constantType);
+              // Under IEEE-754 round-to-nearest, -0.0 is the exact additive
+              // identity (-0.0 + -0.0 = -0.0, -0.0 + +0.0 = +0.0), whereas +0.0
+              // flips an all-negative-zero reduction to +0.0. Use +0.0 only
+              // when nsz explicitly permits signed-zero relaxation or when the
+              // float format has no signed zero (FNUZ).
+              const bool allowSignedZeroRelax = arith::bitEnumContainsAll(
+                  addFOp.getFastmath(), arith::FastMathFlags::nsz);
+              const bool hasSignedZero =
+                  !llvm::isa<Float8E4M3FNUZType, Float8E5M2FNUZType>(floatType);
+              llvm::APFloat zero = llvm::APFloat::getZero(
+                  floatType.getFloatSemantics(),
+                  /*Negative=*/(!allowSignedZeroRelax && hasSignedZero));
+              return rewriter.getFloatAttr(constantType, zero);
             })
             .Case([&](arith::AddIOp) {
               return rewriter.getIntegerAttr(constantType, 0);
@@ -352,13 +373,19 @@ protected:
             .Case([&](arith::MulIOp) {
               return rewriter.getIntegerAttr(constantType, 1);
             })
-            .template Case<arith::MaximumFOp, arith::MaxNumFOp>([&](auto) {
+            .template Case<arith::MaximumFOp>([&](auto) {
+              auto floatType = cast<FloatType>(constantType);
               return rewriter.getFloatAttr(
-                  constantType, -std::numeric_limits<float>::infinity());
+                  constantType,
+                  llvm::APFloat::getInf(floatType.getFloatSemantics(),
+                                        /*Negative=*/true));
             })
-            .template Case<arith::MinimumFOp, arith::MinNumFOp>([&](auto) {
+            .template Case<arith::MinimumFOp>([&](auto) {
+              auto floatType = cast<FloatType>(constantType);
               return rewriter.getFloatAttr(
-                  constantType, std::numeric_limits<float>::infinity());
+                  constantType,
+                  llvm::APFloat::getInf(floatType.getFloatSemantics(),
+                                        /*Negative=*/false));
             })
             .Case([&](arith::MinSIOp) {
               return rewriter.getIntegerAttr(constantType,
@@ -379,7 +406,8 @@ protected:
               return rewriter.getIntegerAttr(constantType, 0);
             })
             .Case([&](arith::AndIOp) {
-              return rewriter.getIntegerAttr(constantType, 1);
+              return rewriter.getIntegerAttr(constantType,
+                                             llvm::APInt::getAllOnes(bitWidth));
             })
             .Case([&](arith::XOrIOp) {
               return rewriter.getIntegerAttr(constantType, 0);
@@ -412,7 +440,8 @@ protected:
             lhs = b.create<arith::ExtFOp>(loc, Float32Type::get(b.getContext()),
                                           lhs);
           }
-          return b.create<decltype(reductionOp)>(loc, lhs, rhs);
+          return b.create<decltype(reductionOp)>(loc, lhs, rhs,
+                                                 reductionOp.getFastmath());
         })
         .template Case<arith::AddIOp, arith::MulIOp, arith::MaximumFOp,
                        arith::MaxNumFOp, arith::MinimumFOp, arith::MinNumFOp,
@@ -449,23 +478,38 @@ public:
 protected:
   bool isReductionOpSupported(Operation *reductionOp) const override;
 
+  bool isSingleOpIdentityCompatible(triton::ReduceOp op, Operation *rop,
+                                    Type elemType,
+                                    ArrayRef<Operation *> filteredCasts) const;
+
+  LogicalResult
+  lowerMinMaxNumFReduce(triton::ReduceOp op, Value source,
+                        RankedTensorType sourceType, int64_t axis, bool isMax,
+                        ConversionPatternRewriter &rewriter) const;
+
+  bool canLowerAsSingleOp(triton::ReduceOp op,
+                          typename triton::ReduceOp::Adaptor adaptor,
+                          ArrayRef<Operation *> realOps) const override;
+
   static bool isMultiReductionOpSupported(Operation *reductionOp);
 
   Value cloneReduceOps(OpBuilder &builder, Value in, Value out, Value opIns,
                        Value opOuts, triton::ReduceOp op) const;
 
-  void
-  checkIsNotCallOp(const llvm::SmallVector<Operation *> &reductionOps) const;
+  void checkIsNotCallOp(ArrayRef<Operation *> reductionOps) const;
 
-  bool isSCFOpReduce(const llvm::SmallVector<Operation *> &reductionOps) const;
+  bool isSCFOpReduce(ArrayRef<Operation *> reductionOps) const;
 
-  bool
-  isMultiOpReduce(const llvm::SmallVector<Operation *> &reductionOps) const;
+  bool isMultiOpReduce(ArrayRef<Operation *> reductionOps) const;
 
   Value computeReduceResultWithCompileFlag(
       OpBuilder &opBuilder, Location loc, Value lhs, Value rhs, Value source,
       Value initTensor, triton::ReduceOp reductionOp,
       bool compileOn91095Flag = false) const;
+
+  LogicalResult convertSingletonToTargetOp(
+      triton::ReduceOp op, typename triton::ReduceOp::Adaptor adaptor,
+      ConversionPatternRewriter &rewriter) const override;
 
   LogicalResult
   convertToTargetOp(triton::ReduceOp op,

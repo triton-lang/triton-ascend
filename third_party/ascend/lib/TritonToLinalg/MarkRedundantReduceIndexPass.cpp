@@ -39,7 +39,7 @@ static bool hasRedundantIndex(ReduceOp op) {
 
   Value index = op.getOperand(1);
   auto indexType = dyn_cast<RankedTensorType>(index.getType());
-  if (!indexType || indexType.getRank() != 1 ||
+  if (!indexType || indexType.getRank() != 1 || indexType.getShape()[0] <= 1 ||
       !indexType.getElementType().isInteger(32))
     return false;
 
@@ -50,10 +50,11 @@ static bool hasRedundantIndex(ReduceOp op) {
       range.getEnd() != indexType.getShape()[0])
     return false;
 
-  // A second integer operand alone does not make this an indexed reduction.
+  // A second integer operand alone does not make this an indexed reduction;
+  // only mark reductions that actually lower through backend reduce_with_index.
   auto params = getReduceWithIndexParams(op);
-  return succeeded(params) &&
-         params->withIndexType != ReduceWithIndexType::None;
+  return succeeded(params) && canUseBackendIndexedReduce(
+                                  op, op.getAxis(), op.getOperands(), *params);
 }
 
 struct MarkRedundantReduceIndexPass

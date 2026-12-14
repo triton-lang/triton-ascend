@@ -1,5 +1,5 @@
-// RUN: triton-opt %s --triton-to-linalg='compile-on-910-95=true' --split-input-file | FileCheck %s --check-prefixes=ON-CHECK-LABEL,ON-CHECK-SAME
-// RUN: triton-opt %s --triton-to-linalg='compile-on-910-95=false' --split-input-file | FileCheck %s --check-prefixes=OFF-CHECK-LABEL,OFF-CHECK-SAME
+// RUN: triton-opt %s --triton-to-linalg='compile-on-910-95=true' --split-input-file | FileCheck %s --check-prefix=ON-CHECK
+// RUN: triton-opt %s --triton-to-linalg='compile-on-910-95=false' --split-input-file | FileCheck %s --check-prefix=OFF-CHECK
 
 // isSimtScan() decides which tt.scan ops are routed to the SIMT scan
 // templates; the observable signal is the converted func.func carrying
@@ -256,3 +256,41 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
 }
 
 // -----
+// Multi-result tt.scan with one live arith.addi routes to ScanConverter::
+// convertToTargetOpExtended rather than SIMT scan templates, so parallel_mode
+// must remain "simd".
+// ON-CHECK-LABEL: func.func @scan_pair_single_addi
+// ON-CHECK-SAME: parallel_mode = "simd"
+// ON-CHECK-NOT: tt.scan
+// ON-CHECK: scf.for
+// ON-CHECK-NOT: tt.scan
+// ON-CHECK: return
+// OFF-CHECK-LABEL: func.func @scan_pair_single_addi
+// OFF-CHECK-SAME: parallel_mode = "simd"
+// OFF-CHECK-NOT: tt.scan
+// OFF-CHECK: scf.for
+// OFF-CHECK-NOT: tt.scan
+// OFF-CHECK: return
+module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
+  tt.func public @scan_pair_single_addi(%arg0: !tt.ptr<i32>, %arg1: !tt.ptr<i32>, %arg2: !tt.ptr<i32>, %arg3: !tt.ptr<i32>) {
+    %offsets = tt.make_range {end = 4 : i32, start = 0 : i32} : tensor<4xi32>
+    %x_base = tt.splat %arg0 : !tt.ptr<i32> -> tensor<4x!tt.ptr<i32>>
+    %x_ptrs = tt.addptr %x_base, %offsets : tensor<4x!tt.ptr<i32>>, tensor<4xi32>
+    %y_base = tt.splat %arg1 : !tt.ptr<i32> -> tensor<4x!tt.ptr<i32>>
+    %y_ptrs = tt.addptr %y_base, %offsets : tensor<4x!tt.ptr<i32>>, tensor<4xi32>
+    %x = tt.load %x_ptrs : tensor<4x!tt.ptr<i32>>
+    %y = tt.load %y_ptrs : tensor<4x!tt.ptr<i32>>
+    %0:2 = "tt.scan"(%x, %y) <{axis = 0 : i32, reverse = false}> ({
+    ^bb0(%a0: i32, %a1: i32, %b0: i32, %b1: i32):
+      %sum = arith.addi %a0, %b0 : i32
+      tt.scan.return %sum, %b1 : i32, i32
+    }) : (tensor<4xi32>, tensor<4xi32>) -> (tensor<4xi32>, tensor<4xi32>)
+    %out0_base = tt.splat %arg2 : !tt.ptr<i32> -> tensor<4x!tt.ptr<i32>>
+    %out0_ptrs = tt.addptr %out0_base, %offsets : tensor<4x!tt.ptr<i32>>, tensor<4xi32>
+    %out1_base = tt.splat %arg3 : !tt.ptr<i32> -> tensor<4x!tt.ptr<i32>>
+    %out1_ptrs = tt.addptr %out1_base, %offsets : tensor<4x!tt.ptr<i32>>, tensor<4xi32>
+    tt.store %out0_ptrs, %0#0 : tensor<4x!tt.ptr<i32>>
+    tt.store %out1_ptrs, %0#1 : tensor<4x!tt.ptr<i32>>
+    tt.return
+  }
+}

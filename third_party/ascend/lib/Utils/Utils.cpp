@@ -29,6 +29,7 @@
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/Attributes.h"
 #include "mlir/IR/BuiltinAttributes.h"
@@ -48,6 +49,7 @@
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Types.h"
 
+#include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
@@ -1010,6 +1012,268 @@ bool haveSameTypes(TypeRange lhs, TypeRange rhs) {
   return llvm::equal(lhs, rhs);
 }
 
+bool isPositionalReduceIndex(Value indexOperand, int64_t axis,
+                             int64_t expectedExtent) {
+  if (!indexOperand || expectedExtent <= 0) {
+    return false;
+  }
+  auto curType = dyn_cast<RankedTensorType>(indexOperand.getType());
+  if (!curType || curType.getEncoding() || axis < 0 ||
+      axis >= curType.getRank() || curType.isDynamicDim(axis) ||
+      curType.getDimSize(axis) != expectedExtent ||
+      !isa<IntegerType>(curType.getElementType())) {
+    return false;
+  }
+
+  Value cur = indexOperand;
+  int64_t trackedDim = axis;
+  DenseSet<Value> visited;
+  while (cur && visited.insert(cur).second) {
+    Operation *defOp = cur.getDefiningOp();
+    if (!defOp) {
+      return false;
+    }
+    if (auto rangeOp = dyn_cast<triton::MakeRangeOp>(defOp)) {
+      return trackedDim == 0 && rangeOp.getStart() == 0 &&
+             rangeOp.getEnd() == expectedExtent;
+    }
+    if (auto genericOp = dyn_cast<linalg::GenericOp>(defOp)) {
+      if (trackedDim != 0 || !genericOp->hasAttr("tt.from_make_range")) {
+        return false;
+      }
+      auto offsetAttr =
+          genericOp->getAttrOfType<IntegerAttr>("tt.make_range_offset");
+      auto sizeAttr =
+          genericOp->getAttrOfType<IntegerAttr>("tt.make_range_size");
+      auto outType = dyn_cast<RankedTensorType>(cur.getType());
+      auto outInt =
+          outType ? dyn_cast<IntegerType>(outType.getElementType()) : nullptr;
+      return offsetAttr && sizeAttr && offsetAttr.getInt() == 0 &&
+             sizeAttr.getInt() == expectedExtent && outType &&
+             !outType.getEncoding() && outType.getRank() == 1 &&
+             !outType.isDynamicDim(0) &&
+             outType.getDimSize(0) == expectedExtent && outInt &&
+             outInt.getWidth() == 32;
+    }
+    if (auto extSI = dyn_cast<arith::ExtSIOp>(defOp)) {
+      auto inType = dyn_cast<RankedTensorType>(extSI.getIn().getType());
+      auto inInt =
+          inType ? dyn_cast<IntegerType>(inType.getElementType()) : nullptr;
+      if (!inType || !inInt || inType.getEncoding() || inInt.getWidth() <= 1) {
+        return false;
+      }
+      const unsigned inWidth = inInt.getWidth();
+      if (inWidth < 64 && static_cast<uint64_t>(expectedExtent - 1) >
+                              ((uint64_t{1} << (inWidth - 1)) - 1)) {
+        return false;
+      }
+      cur = extSI.getIn();
+      continue;
+    }
+    if (auto extUI = dyn_cast<arith::ExtUIOp>(defOp)) {
+      auto inType = dyn_cast<RankedTensorType>(extUI.getIn().getType());
+      auto inInt =
+          inType ? dyn_cast<IntegerType>(inType.getElementType()) : nullptr;
+      if (!inType || !inInt || inType.getEncoding() || inInt.getWidth() == 0) {
+        return false;
+      }
+      const unsigned inWidth = inInt.getWidth();
+      if (inWidth < 64 && static_cast<uint64_t>(expectedExtent - 1) >
+                              ((uint64_t{1} << inWidth) - 1)) {
+        return false;
+      }
+      cur = extUI.getIn();
+      continue;
+    }
+    if (auto ttBcast = dyn_cast<triton::BroadcastOp>(defOp)) {
+      auto inType = dyn_cast<RankedTensorType>(ttBcast.getSrc().getType());
+      auto outType = dyn_cast<RankedTensorType>(ttBcast.getType());
+      if (!inType || !outType || inType.getEncoding() ||
+          inType.getRank() != outType.getRank() ||
+          inType.isDynamicDim(trackedDim) ||
+          inType.getDimSize(trackedDim) != expectedExtent) {
+        return false;
+      }
+      cur = ttBcast.getSrc();
+      continue;
+    }
+    if (auto linalgBcast = dyn_cast<linalg::BroadcastOp>(defOp)) {
+      ArrayRef<int64_t> dims = linalgBcast.getDimensions();
+      if (llvm::is_contained(dims, trackedDim)) {
+        return false;
+      }
+      int64_t shift = 0;
+      for (int64_t d : dims) {
+        if (d < trackedDim) {
+          ++shift;
+        }
+      }
+      int64_t nextDim = trackedDim - shift;
+      auto inType =
+          dyn_cast<RankedTensorType>(linalgBcast.getInput().getType());
+      if (!inType || inType.getEncoding() || nextDim < 0 ||
+          nextDim >= inType.getRank() || inType.isDynamicDim(nextDim) ||
+          inType.getDimSize(nextDim) != expectedExtent) {
+        return false;
+      }
+      trackedDim = nextDim;
+      cur = linalgBcast.getInput();
+      continue;
+    }
+    if (auto expandDims = dyn_cast<triton::ExpandDimsOp>(defOp)) {
+      int64_t expandAxis = expandDims.getAxis();
+      if (expandAxis == trackedDim) {
+        return false;
+      }
+      if (expandAxis < trackedDim) {
+        --trackedDim;
+      }
+      cur = expandDims.getSrc();
+      continue;
+    }
+    if (auto collapseShape = dyn_cast<tensor::CollapseShapeOp>(defOp)) {
+      auto srcType = collapseShape.getSrcType();
+      auto dstType = collapseShape.getResultType();
+      if (!srcType || !dstType || srcType.getEncoding() ||
+          dstType.getEncoding()) {
+        return false;
+      }
+      auto reassoc = collapseShape.getReassociationIndices();
+      if (trackedDim < 0 || static_cast<size_t>(trackedDim) >= reassoc.size()) {
+        return false;
+      }
+      int64_t nextDim = -1;
+      for (int64_t d : reassoc[trackedDim]) {
+        if (srcType.isDynamicDim(d)) {
+          return false;
+        }
+        int64_t dimSize = srcType.getDimSize(d);
+        if (dimSize == expectedExtent && nextDim < 0) {
+          nextDim = d;
+        } else if (dimSize != 1) {
+          return false;
+        }
+      }
+      if (nextDim < 0) {
+        return false;
+      }
+      trackedDim = nextDim;
+      cur = collapseShape.getSrc();
+      continue;
+    }
+    if (auto expandShape = dyn_cast<tensor::ExpandShapeOp>(defOp)) {
+      auto outType = dyn_cast<RankedTensorType>(expandShape.getResultType());
+      if (!outType || outType.getEncoding()) {
+        return false;
+      }
+      auto reassoc = expandShape.getReassociationIndices();
+      int64_t nextDim = -1;
+      for (auto [groupIdx, group] : llvm::enumerate(reassoc)) {
+        if (!llvm::is_contained(group, trackedDim)) {
+          continue;
+        }
+        for (int64_t d : group) {
+          if (d == trackedDim) {
+            if (outType.isDynamicDim(d) ||
+                outType.getDimSize(d) != expectedExtent) {
+              return false;
+            }
+          } else if (outType.isDynamicDim(d) || outType.getDimSize(d) != 1) {
+            return false;
+          }
+        }
+        nextDim = static_cast<int64_t>(groupIdx);
+        break;
+      }
+      if (nextDim < 0) {
+        return false;
+      }
+      trackedDim = nextDim;
+      cur = expandShape.getSrc();
+      continue;
+    }
+    return false;
+  }
+  return false;
+}
+
+bool canUsePositionalIndexedReduce(triton::ReduceOp op, int64_t axis,
+                                   ValueRange convertedOperands) {
+  if (op.getNumOperands() != 2 || op.getNumResults() != 2) {
+    return false;
+  }
+  Value valOperand =
+      convertedOperands.size() == 2 ? convertedOperands[0] : op.getOperand(0);
+  Value idxOperand =
+      convertedOperands.size() == 2 ? convertedOperands[1] : op.getOperand(1);
+  auto valType = dyn_cast<RankedTensorType>(valOperand.getType());
+  auto idxType = dyn_cast<RankedTensorType>(idxOperand.getType());
+  if (!valType || !idxType || valType.getEncoding() || idxType.getEncoding() ||
+      valType.getShape() != idxType.getShape() || axis < 0 ||
+      axis >= valType.getRank()) {
+    return false;
+  }
+  // When only the integer extremum value is consumed (index result unused),
+  // equal integers are bit-identical regardless of label tie-breaking.
+  if (op.getResult()[1].use_empty() &&
+      isa<IntegerType>(valType.getElementType())) {
+    return true;
+  }
+  if (valType.isDynamicDim(axis) || valType.getDimSize(axis) <= 0) {
+    return false;
+  }
+  const int64_t axisExtent = valType.getDimSize(axis);
+  if (isPositionalReduceIndex(idxOperand, axis, axisExtent)) {
+    return true;
+  }
+  return idxOperand != op.getOperand(1) &&
+         isPositionalReduceIndex(op.getOperand(1), axis, axisExtent);
+}
+
+bool canUseBackendIndexedReduce(triton::ReduceOp op, int64_t axis,
+                                ValueRange convertedOperands,
+                                ReduceWithIndexParams params) {
+  if (params.withIndexType == ReduceWithIndexType::None ||
+      !canUsePositionalIndexedReduce(op, axis, convertedOperands)) {
+    return false;
+  }
+  Value valOperand =
+      convertedOperands.size() == 2 ? convertedOperands[0] : op.getOperand(0);
+  auto valType = dyn_cast<RankedTensorType>(valOperand.getType());
+  if (!valType) {
+    return false;
+  }
+  Type valElemType = valType.getElementType();
+  if (isa<IntegerType>(valElemType)) {
+    // BiShengIR's hfusion.reduce_with_index <maxui/minui> crashes in downstream
+    // lowering on unsigned integer source extrema (e.g. i1/i16/i32/i64),
+    // whereas signed source extrema (<maxsi/minsi>) and the ordered loop
+    // fallback lower cleanly. Check isUnsignedSrc (not isUnsignedIdx) so signed
+    // value reductions with unsigned index tie-breaks remain eligible.
+    return !params.isUnsignedSrc;
+  }
+  if (isa<FloatType>(valElemType)) {
+    // BiShengIR's ConvertLinalgToHFusion replaces any linalg.reduce carrying
+    // reduce_mode = "max_with_index" / "min_with_index" with the fixed
+    // hfusion.reduce_with_index op, discarding the linalg.reduce combine body.
+    // Only 1D (R) and 2D last-axis (AR) IEEE f16/bf16/f32 reductions with
+    // explicit NaN-wins and left tie-breaking match BiShengIR's
+    // ReduceR_With_Index / ReduceAR_With_Index NaN-wins semantics; ordered FP
+    // comparisons, no-tie/right-tie FP reductions, finite-only FP8, f64, 2D
+    // axis-0 (RA), and rank >= 3 reductions must preserve their exact body via
+    // ordered loop lowering.
+    const bool isSupportedFloatType =
+        valElemType.isF16() || valElemType.isBF16() || valElemType.isF32();
+    const bool isSupportedRankAndAxis =
+        valType.getRank() == 1 || (valType.getRank() == 2 && axis == 1);
+    return isSupportedFloatType && isSupportedRankAndAxis &&
+           params.hasNaNWins && params.hasTieBreak &&
+           params.tieBreakType == TieBreakType::LEFT &&
+           canUseIndexedInfinityInit(valElemType, params);
+  }
+  return false;
+}
+
 void addReduceWithIndexAttr(ReduceWithIndexParams params,
                             ConversionPatternRewriter &rewriter,
                             linalg::ReduceOp reduceOp) {
@@ -1027,6 +1291,341 @@ void addReduceWithIndexAttr(ReduceWithIndexParams params,
   reduceOp->setAttr(reduceRef, rewriter.getStringAttr(withIndexStr));
   reduceOp->setAttr(tieBreakLeftRef, rewriter.getStringAttr(tieBreakStr));
   reduceOp->setAttr(unsignedSrcRef, rewriter.getStringAttr(unsignedSrcStr));
+}
+
+namespace {
+llvm::FailureOr<SmallVector<Value>>
+collectReducedDynamicDimSizes(OpBuilder &builder, Location loc, Value operand,
+                              int64_t axis, ArrayRef<int64_t> resultShape) {
+  auto opType = dyn_cast<RankedTensorType>(operand.getType());
+  if (!opType || axis < 0 || axis >= opType.getRank()) {
+    return llvm::failure();
+  }
+  const bool isScalarReduce = resultShape.empty();
+  if (isScalarReduce) {
+    if (opType.getRank() != 1) {
+      return llvm::failure();
+    }
+    return SmallVector<Value>{};
+  }
+  if (opType.getRank() <= 1 ||
+      static_cast<int64_t>(resultShape.size()) != opType.getRank() - 1) {
+    return llvm::failure();
+  }
+  SmallVector<Value> dynamicSizes;
+  int64_t resDim = 0;
+  for (int64_t d = 0; d < opType.getRank(); ++d) {
+    if (d == axis) {
+      continue;
+    }
+    if (opType.getDimSize(d) != resultShape[resDim++]) {
+      return llvm::failure();
+    }
+    if (opType.isDynamicDim(d)) {
+      dynamicSizes.push_back(
+          builder.create<tensor::DimOp>(loc, operand, d).getResult());
+    }
+  }
+  return dynamicSizes;
+}
+} // namespace
+
+bool canUseIndexedInfinityInit(Type valueType, ReduceWithIndexParams params) {
+  auto floatType = dyn_cast<FloatType>(valueType);
+  if (!floatType) {
+    return false;
+  }
+  // Finite-only FP8 formats (e.g., F8E4M3FN, F8E4M3FNUZ, F8E5M2FNUZ) turn
+  // infinities into NaN, so +/-inf cannot serve as an accumulator identity.
+  if (!llvm::APFloat::getInf(floatType.getFloatSemantics()).isInfinity()) {
+    return false;
+  }
+  return params.hasTieBreak && params.hasNaNWins;
+}
+
+LogicalResult validateIndexedReduceGeometry(triton::ReduceOp op,
+                                            ValueRange operands, int64_t axis,
+                                            ArrayRef<int64_t> resultShape) {
+  if (operands.size() != 2 || op.getNumResults() != 2) {
+    return failure();
+  }
+  auto op0Type = dyn_cast<RankedTensorType>(operands[0].getType());
+  auto op1Type = dyn_cast<RankedTensorType>(operands[1].getType());
+  if (!op0Type || !op1Type || op0Type.getEncoding() || op1Type.getEncoding() ||
+      op0Type.getShape() != op1Type.getShape() || axis < 0 ||
+      axis >= op0Type.getRank()) {
+    return failure();
+  }
+
+  SmallVector<int64_t> expectedShape;
+  if (op0Type.getRank() > 1) {
+    expectedShape.reserve(op0Type.getRank() - 1);
+    for (int64_t d = 0; d < op0Type.getRank(); ++d) {
+      if (d != axis) {
+        expectedShape.push_back(op0Type.getDimSize(d));
+      }
+    }
+  }
+  if (resultShape != ArrayRef<int64_t>(expectedShape)) {
+    return failure();
+  }
+
+  const RankedTensorType operandTypes[] = {op0Type, op1Type};
+  for (auto [operandType, res] : llvm::zip(operandTypes, op.getResults())) {
+    if (op0Type.getRank() == 1) {
+      if (res.getType() != operandType.getElementType()) {
+        return failure();
+      }
+    } else {
+      auto resType = dyn_cast<RankedTensorType>(res.getType());
+      if (!resType || resType.getEncoding() ||
+          resType.getElementType() != operandType.getElementType() ||
+          resType.getShape() != ArrayRef<int64_t>(expectedShape)) {
+        return failure();
+      }
+    }
+  }
+  return success();
+}
+
+llvm::FailureOr<SmallVector<Value>>
+createIndexedReduceInitTensors(OpBuilder &builder, Location loc,
+                               Value sampleOperand, int64_t axis,
+                               ArrayRef<int64_t> resultShape, Type valueType,
+                               Type indexType, ReduceWithIndexParams params) {
+  if (params.withIndexType == ReduceWithIndexType::None) {
+    return llvm::failure();
+  }
+  auto dynamicSizesOrErr = collectReducedDynamicDimSizes(
+      builder, loc, sampleOperand, axis, resultShape);
+  if (failed(dynamicSizesOrErr)) {
+    return llvm::failure();
+  }
+
+  TypedAttr valueAttr;
+  if (isa<FloatType>(valueType)) {
+    if (!canUseIndexedInfinityInit(valueType, params)) {
+      return llvm::failure();
+    }
+    const float baseVal = (params.withIndexType == ReduceWithIndexType::MIN)
+                              ? std::numeric_limits<float>::infinity()
+                              : -std::numeric_limits<float>::infinity();
+    valueAttr = builder.getFloatAttr(valueType, baseVal);
+  } else if (auto intType = dyn_cast<IntegerType>(valueType)) {
+    const unsigned bitWidth = intType.getWidth();
+    const APInt baseInt =
+        (params.withIndexType == ReduceWithIndexType::MIN)
+            ? (params.isUnsignedSrc ? APInt::getMaxValue(bitWidth)
+                                    : APInt::getSignedMaxValue(bitWidth))
+            : (params.isUnsignedSrc ? APInt::getMinValue(bitWidth)
+                                    : APInt::getSignedMinValue(bitWidth));
+    valueAttr = builder.getIntegerAttr(intType, baseInt);
+  } else {
+    return llvm::failure();
+  }
+
+  auto idxIntType = dyn_cast<IntegerType>(indexType);
+  if (!idxIntType) {
+    return llvm::failure();
+  }
+  const APInt indicesInitValue =
+      (params.tieBreakType == TieBreakType::RIGHT)
+          ? (params.isUnsignedIdx
+                 ? APInt::getMinValue(idxIntType.getWidth())
+                 : APInt::getSignedMinValue(idxIntType.getWidth()))
+          : (params.isUnsignedIdx
+                 ? APInt::getMaxValue(idxIntType.getWidth())
+                 : APInt::getSignedMaxValue(idxIntType.getWidth()));
+
+  auto fillInit = [&](Value scalarVal) -> Value {
+    Value empty = builder.create<tensor::EmptyOp>(
+        loc, resultShape, scalarVal.getType(), *dynamicSizesOrErr);
+    return builder
+        .create<linalg::FillOp>(loc, ValueRange{scalarVal}, ValueRange{empty})
+        .result();
+  };
+  Value valuesAccBaseVal =
+      builder.create<arith::ConstantOp>(loc, valueType, valueAttr);
+  Value indicesAccBaseVal = builder.create<arith::ConstantOp>(
+      loc, idxIntType, builder.getIntegerAttr(idxIntType, indicesInitValue));
+  return SmallVector<Value>{fillInit(valuesAccBaseVal),
+                            fillInit(indicesAccBaseVal)};
+}
+
+llvm::FailureOr<SmallVector<Value>>
+createFirstElementReduceInitTensors(OpBuilder &builder, Location loc,
+                                    ValueRange operands, int64_t axis,
+                                    ArrayRef<int64_t> resultShape) {
+  if (operands.empty()) {
+    return llvm::failure();
+  }
+  const bool isScalarReduce = resultShape.empty();
+  for (Value operand : operands) {
+    auto opType = dyn_cast<RankedTensorType>(operand.getType());
+    if (!opType || opType.getEncoding() || axis < 0 ||
+        axis >= opType.getRank() || opType.isDynamicDim(axis) ||
+        opType.getDimSize(axis) <= 0) {
+      return llvm::failure();
+    }
+    if (isScalarReduce) {
+      if (opType.getRank() != 1) {
+        return llvm::failure();
+      }
+    } else {
+      if (opType.getRank() <= 1 ||
+          static_cast<int64_t>(resultShape.size()) != opType.getRank() - 1) {
+        return llvm::failure();
+      }
+      int64_t resDim = 0;
+      for (int64_t d = 0; d < opType.getRank(); ++d) {
+        if (d == axis) {
+          continue;
+        }
+        if (opType.getDimSize(d) != resultShape[resDim++]) {
+          return llvm::failure();
+        }
+      }
+    }
+  }
+
+  SmallVector<Value> initTensors;
+  initTensors.reserve(operands.size());
+  if (isScalarReduce) {
+    Value zero = builder.create<arith::ConstantIndexOp>(loc, 0);
+    for (Value operand : operands) {
+      auto opType = cast<RankedTensorType>(operand.getType());
+      Value firstElem = builder.create<tensor::ExtractOp>(loc, operand, zero);
+      auto initType = RankedTensorType::get({}, opType.getElementType());
+      initTensors.push_back(
+          builder.create<tensor::FromElementsOp>(loc, initType, firstElem));
+    }
+    return initTensors;
+  }
+
+  for (Value operand : operands) {
+    auto opType = cast<RankedTensorType>(operand.getType());
+    SmallVector<OpFoldResult> offsets(opType.getRank(),
+                                      builder.getIndexAttr(0));
+    SmallVector<OpFoldResult> strides(opType.getRank(),
+                                      builder.getIndexAttr(1));
+    SmallVector<OpFoldResult> sizes;
+    sizes.reserve(opType.getRank());
+    for (int64_t d = 0; d < opType.getRank(); ++d) {
+      if (d == axis) {
+        sizes.push_back(builder.getIndexAttr(1));
+      } else if (opType.isDynamicDim(d)) {
+        sizes.push_back(
+            builder.create<tensor::DimOp>(loc, operand, d).getResult());
+      } else {
+        sizes.push_back(builder.getIndexAttr(opType.getDimSize(d)));
+      }
+    }
+    auto sliceType =
+        RankedTensorType::get(resultShape, opType.getElementType());
+    initTensors.push_back(builder.create<tensor::ExtractSliceOp>(
+        loc, sliceType, operand, offsets, sizes, strides));
+  }
+  return initTensors;
+}
+
+llvm::FailureOr<SmallVector<Value>>
+extractUnitAxisReduceResults(OpBuilder &builder, Location loc,
+                             ValueRange operands, int64_t axis,
+                             ArrayRef<int64_t> resultShape) {
+  if (operands.empty()) {
+    return llvm::failure();
+  }
+  auto op0Type = dyn_cast<RankedTensorType>(operands.front().getType());
+  if (!op0Type || axis < 0 || axis >= op0Type.getRank() ||
+      op0Type.isDynamicDim(axis) || op0Type.getDimSize(axis) != 1) {
+    return llvm::failure();
+  }
+  if (!resultShape.empty()) {
+    return createFirstElementReduceInitTensors(builder, loc, operands, axis,
+                                               resultShape);
+  }
+  if (op0Type.getRank() != 1) {
+    return llvm::failure();
+  }
+  Value zero = builder.create<arith::ConstantIndexOp>(loc, 0);
+  SmallVector<Value> results;
+  results.reserve(operands.size());
+  for (Value operand : operands) {
+    auto curType = dyn_cast<RankedTensorType>(operand.getType());
+    if (!curType || curType.getEncoding() ||
+        curType.getShape() != op0Type.getShape()) {
+      return llvm::failure();
+    }
+    results.push_back(builder.create<tensor::ExtractOp>(loc, operand, zero));
+  }
+  return results;
+}
+
+llvm::FailureOr<SmallVector<Value>> initIndexedReduceAccumulators(
+    OpBuilder &builder, Location loc, triton::ReduceOp op, ValueRange operands,
+    int64_t axis, ArrayRef<int64_t> resultShape, ReduceWithIndexParams params) {
+  if (failed(validateIndexedReduceGeometry(op, operands, axis, resultShape))) {
+    return llvm::failure();
+  }
+  auto valType = cast<RankedTensorType>(operands[0].getType()).getElementType();
+  auto idxType = cast<RankedTensorType>(operands[1].getType()).getElementType();
+  if (params.hasTieBreak && (isa<IntegerType>(valType) ||
+                             canUseIndexedInfinityInit(valType, params))) {
+    return createIndexedReduceInitTensors(builder, loc, operands.front(), axis,
+                                          resultShape, valType, idxType,
+                                          params);
+  }
+  return createFirstElementReduceInitTensors(builder, loc, operands, axis,
+                                             resultShape);
+}
+
+SmallVector<Value> cloneTritonReduceBodyToLinalg(Block *tritonReduceBlock,
+                                                 ValueRange linalgInputs,
+                                                 size_t numOperands,
+                                                 OpBuilder &builder) {
+  assert(tritonReduceBlock->getNumArguments() == 2 * numOperands);
+  assert(linalgInputs.size() == 2 * numOperands);
+  IRMapping mapping;
+  // Triton combine bodies take (*acc, *cur), whereas linalg.reduce supplies
+  // current input elements first and accumulator initializers second.
+  mapping.map(tritonReduceBlock->getArguments().take_front(numOperands),
+              linalgInputs.take_back(numOperands));
+  mapping.map(tritonReduceBlock->getArguments().drop_front(numOperands),
+              linalgInputs.take_front(numOperands));
+  for (Operation &bodyOp : tritonReduceBlock->without_terminator()) {
+    builder.clone(bodyOp, mapping);
+  }
+  Operation *tritonYield = tritonReduceBlock->getTerminator();
+  return llvm::map_to_vector(tritonYield->getOperands(), [&](Value val) {
+    return mapping.lookupOrDefault(val);
+  });
+}
+
+bool hasEncodedReduceType(triton::ReduceOp op, ValueRange operands) {
+  auto isEncoded = [](Type type) {
+    auto tensorType = dyn_cast<RankedTensorType>(type);
+    return tensorType && tensorType.getEncoding() != nullptr;
+  };
+  return llvm::any_of(operands,
+                      [&](Value v) { return isEncoded(v.getType()); }) ||
+         llvm::any_of(op.getOperandTypes(), isEncoded) ||
+         llvm::any_of(op.getResultTypes(), isEncoded);
+}
+
+bool isVerifiedRank1SingletonReduce(triton::ReduceOp op, ValueRange operands) {
+  if (operands.empty() || op.getNumResults() != operands.size() ||
+      op.getAxis() != 0) {
+    return false;
+  }
+  for (auto [operand, res] : llvm::zip(operands, op.getResults())) {
+    auto srcType = dyn_cast<RankedTensorType>(operand.getType());
+    if (!srcType || srcType.getRank() != 1 || !srcType.hasStaticShape() ||
+        srcType.getShape()[0] != 1 ||
+        res.getType() != srcType.getElementType()) {
+      return false;
+    }
+  }
+  return true;
 }
 
 llvm::FailureOr<ReduceWithIndexParams>
@@ -1066,17 +1665,11 @@ getReduceWithIndexParams(triton::ReduceOp op) {
       [](arith::CmpFPredicate p) -> std::pair<Predicate, Signedness> {
     switch (p) {
     case arith::CmpFPredicate::OLT:
-      return {Predicate::lt, Signedness::Signed};
-    case arith::CmpFPredicate::ULT:
-      return {Predicate::lt, Signedness::Unsigned};
+      return {Predicate::lt, Signedness::NotApplicable};
     case arith::CmpFPredicate::OGT:
-      return {Predicate::gt, Signedness::Signed};
-    case arith::CmpFPredicate::UGT:
-      return {Predicate::gt, Signedness::Unsigned};
+      return {Predicate::gt, Signedness::NotApplicable};
     case arith::CmpFPredicate::OEQ:
-      return {Predicate::eq, Signedness::Signed};
-    case arith::CmpFPredicate::UEQ:
-      return {Predicate::eq, Signedness::Unsigned};
+      return {Predicate::eq, Signedness::NotApplicable};
     default:
       return {Predicate::Undefined, Signedness::NotApplicable};
     }
@@ -1097,64 +1690,356 @@ getReduceWithIndexParams(triton::ReduceOp op) {
   //    (new_v == old_v and new_i > old_i) or new_v > old_v
   //    new_v > old_v or (new_v == old_v and new_i > old_i)
 
-  std::map<std::vector<Predicate>, std::pair<ReduceWithIndexType, TieBreakType>>
-      m{
-          // leftmost
-          {{Predicate::eq, Predicate::lt, Predicate::lt},
-           {ReduceWithIndexType::MIN, TieBreakType::LEFT}},
-          {{Predicate::lt, Predicate::eq, Predicate::lt},
-           {ReduceWithIndexType::MIN, TieBreakType::LEFT}},
-          {{Predicate::lt}, {ReduceWithIndexType::MIN, TieBreakType::LEFT}},
-          {{Predicate::eq, Predicate::lt, Predicate::gt},
-           {ReduceWithIndexType::MAX, TieBreakType::LEFT}},
-          {{Predicate::gt, Predicate::eq, Predicate::lt},
-           {ReduceWithIndexType::MAX, TieBreakType::LEFT}},
-          {{Predicate::gt}, {ReduceWithIndexType::MAX, TieBreakType::LEFT}},
-          // rightmost
-          {{Predicate::eq, Predicate::gt, Predicate::lt},
-           {ReduceWithIndexType::MIN, TieBreakType::RIGHT}},
-          {{Predicate::lt, Predicate::eq, Predicate::gt},
-           {ReduceWithIndexType::MIN, TieBreakType::RIGHT}},
-          {{Predicate::eq, Predicate::gt, Predicate::gt},
-           {ReduceWithIndexType::MAX, TieBreakType::RIGHT}},
-          {{Predicate::gt, Predicate::eq, Predicate::gt},
-           {ReduceWithIndexType::MAX, TieBreakType::RIGHT}},
-      };
+  if (tritonReduceBlock->getNumArguments() != 4) {
+    return ReduceWithIndexParams{};
+  }
+  Value currValue = tritonReduceBlock->getArgument(0);
+  Value currIndex = tritonReduceBlock->getArgument(1);
+  Value reduceValue = tritonReduceBlock->getArgument(2);
+  Value reduceIndex = tritonReduceBlock->getArgument(3);
 
-  std::vector<Predicate> preds;
-  std::vector<Signedness> signednesses;
-  // A better way is to trace the arith.select
-  // Checking the operations one by one is hacky :(
-  for (auto &op : tritonReduceBlock->without_terminator()) {
-    Predicate pred = Predicate::Undefined;
-    Signedness signedness = Signedness::NotApplicable;
-    if (auto cmpiOp = dyn_cast<arith::CmpIOp>(op)) {
-      auto predi = cmpiOp.getPredicate();
-      std::tie(pred, signedness) = unifyPredicateI(predi);
+  // Indexed reductions track positions with integer indices (at least 8 bits
+  // wide) so paired float payloads cannot be misclassified as indices.
+  auto currIdxIntType = dyn_cast<IntegerType>(currIndex.getType());
+  if (!currIdxIntType || currIdxIntType.getWidth() < 8 ||
+      currIndex.getType() != reduceIndex.getType()) {
+    return ReduceWithIndexParams{};
+  }
+
+  auto valSelect = yieldValues[0].getDefiningOp<arith::SelectOp>();
+  auto idxSelect = yieldValues[1].getDefiningOp<arith::SelectOp>();
+  if (!valSelect || !idxSelect ||
+      valSelect.getCondition() != idxSelect.getCondition()) {
+    return ReduceWithIndexParams{};
+  }
+
+  bool selectCurrWhenTrue = false;
+  if (valSelect.getTrueValue() == currValue &&
+      valSelect.getFalseValue() == reduceValue &&
+      idxSelect.getTrueValue() == currIndex &&
+      idxSelect.getFalseValue() == reduceIndex) {
+    selectCurrWhenTrue = true;
+  } else if (valSelect.getTrueValue() == reduceValue &&
+             valSelect.getFalseValue() == currValue &&
+             idxSelect.getTrueValue() == reduceIndex &&
+             idxSelect.getFalseValue() == currIndex) {
+    selectCurrWhenTrue = false;
+  } else {
+    return ReduceWithIndexParams{};
+  }
+
+  auto flipOrder = [](Predicate p) -> Predicate {
+    if (p == Predicate::lt)
+      return Predicate::gt;
+    if (p == Predicate::gt)
+      return Predicate::lt;
+    return p;
+  };
+  auto matchCmp = [&](Operation *opPtr, Value expectedCurr,
+                      Value expectedReduce, Predicate &pred,
+                      Signedness &sign) -> bool {
+    if (!opPtr)
+      return false;
+    Value lhs;
+    Value rhs;
+    Predicate tmpPred = Predicate::Undefined;
+    Signedness tmpSign = Signedness::NotApplicable;
+    if (auto cmpiOp = dyn_cast<arith::CmpIOp>(opPtr)) {
+      std::tie(tmpPred, tmpSign) = unifyPredicateI(cmpiOp.getPredicate());
+      lhs = cmpiOp.getLhs();
+      rhs = cmpiOp.getRhs();
+    } else if (auto cmpfOp = dyn_cast<arith::CmpFOp>(opPtr)) {
+      std::tie(tmpPred, tmpSign) = unifyPredicateF(cmpfOp.getPredicate());
+      lhs = cmpfOp.getLhs();
+      rhs = cmpfOp.getRhs();
+    } else {
+      return false;
     }
-    if (auto cmpfOp = dyn_cast<arith::CmpFOp>(op)) {
-      auto predf = cmpfOp.getPredicate();
-      std::tie(pred, signedness) = unifyPredicateF(predf);
+    if (tmpPred == Predicate::Undefined)
+      return false;
+    const bool direct = (lhs == expectedCurr && rhs == expectedReduce);
+    const bool swapped = (lhs == expectedReduce && rhs == expectedCurr);
+    if (!direct && !swapped)
+      return false;
+    if (swapped)
+      tmpPred = flipOrder(tmpPred);
+    if (!selectCurrWhenTrue)
+      tmpPred = flipOrder(tmpPred);
+    pred = tmpPred;
+    sign = tmpSign;
+    return true;
+  };
+
+  auto matchCommutativeAnd = [&](Value v, auto &&matchA, auto &&matchB,
+                                 SmallVectorImpl<Operation *> &ops) -> bool {
+    auto andOp = v.getDefiningOp<arith::AndIOp>();
+    if (!andOp)
+      return false;
+    for (int order = 0; order < 2; ++order) {
+      Value first = order == 0 ? andOp.getLhs() : andOp.getRhs();
+      Value second = order == 0 ? andOp.getRhs() : andOp.getLhs();
+      SmallVector<Operation *, 8> subOps;
+      if (matchA(first, subOps) && matchB(second, subOps)) {
+        ops.push_back(andOp);
+        ops.append(subOps.begin(), subOps.end());
+        return true;
+      }
     }
-    if (pred != Predicate::Undefined) {
-      preds.push_back(pred);
-      signednesses.push_back(signedness);
+    return false;
+  };
+
+  auto matchNaNCheck = [](Value v, Value expectedArg,
+                          SmallVectorImpl<Operation *> &ops) -> bool {
+    if (!isa<FloatType>(expectedArg.getType()))
+      return false;
+    auto cmpfOp = v.getDefiningOp<arith::CmpFOp>();
+    if (!cmpfOp)
+      return false;
+    auto pred = cmpfOp.getPredicate();
+    if (pred != arith::CmpFPredicate::UNE &&
+        pred != arith::CmpFPredicate::UNO) {
+      return false;
+    }
+    if (cmpfOp.getLhs() != expectedArg || cmpfOp.getRhs() != expectedArg)
+      return false;
+    ops.push_back(cmpfOp);
+    return true;
+  };
+
+  auto matchNotNaNCheck = [&](Value v, Value expectedArg,
+                              SmallVectorImpl<Operation *> &ops) -> bool {
+    if (!isa<FloatType>(expectedArg.getType()))
+      return false;
+    if (auto cmpfOp = v.getDefiningOp<arith::CmpFOp>()) {
+      auto pred = cmpfOp.getPredicate();
+      if ((pred == arith::CmpFPredicate::OEQ ||
+           pred == arith::CmpFPredicate::ORD) &&
+          cmpfOp.getLhs() == expectedArg && cmpfOp.getRhs() == expectedArg) {
+        ops.push_back(cmpfOp);
+        return true;
+      }
+      return false;
+    }
+    auto xorOp = v.getDefiningOp<arith::XOrIOp>();
+    if (!xorOp)
+      return false;
+    for (int order = 0; order < 2; ++order) {
+      Value candidate = order == 0 ? xorOp.getLhs() : xorOp.getRhs();
+      Value mask = order == 0 ? xorOp.getRhs() : xorOp.getLhs();
+      auto cstOp = mask.getDefiningOp<arith::ConstantOp>();
+      auto intAttr =
+          cstOp ? dyn_cast<IntegerAttr>(cstOp.getValue()) : IntegerAttr{};
+      if (!intAttr || intAttr.getValue().getBitWidth() != 1 ||
+          !intAttr.getValue().isOne()) {
+        continue;
+      }
+      SmallVector<Operation *, 2> nanOps;
+      if (matchNaNCheck(candidate, expectedArg, nanOps)) {
+        ops.push_back(xorOp);
+        ops.push_back(cstOp);
+        ops.append(nanOps.begin(), nanOps.end());
+        return true;
+      }
+    }
+    return false;
+  };
+
+  Value nanWinnerArg = selectCurrWhenTrue ? currValue : reduceValue;
+  Value nanLoserArg = selectCurrWhenTrue ? reduceValue : currValue;
+
+  auto matchValueArm = [&](Value v, Predicate &valPred, Signedness &valSign,
+                           bool &valHasNaNWins,
+                           SmallVectorImpl<Operation *> &ops) -> bool {
+    Predicate tmpPred = Predicate::Undefined;
+    Signedness tmpSign = Signedness::NotApplicable;
+    if (matchCmp(v.getDefiningOp(), currValue, reduceValue, tmpPred, tmpSign) &&
+        (tmpPred == Predicate::lt || tmpPred == Predicate::gt)) {
+      valPred = tmpPred;
+      valSign = tmpSign;
+      valHasNaNWins = false;
+      ops.push_back(v.getDefiningOp());
+      return true;
+    }
+    auto orOp = v.getDefiningOp<arith::OrIOp>();
+    if (!orOp)
+      return false;
+    auto checkWin = [&](Value w, SmallVectorImpl<Operation *> &subOps) {
+      return matchNaNCheck(w, nanWinnerArg, subOps);
+    };
+    auto checkLose = [&](Value l, SmallVectorImpl<Operation *> &subOps) {
+      return matchNotNaNCheck(l, nanLoserArg, subOps);
+    };
+    for (int order = 0; order < 2; ++order) {
+      Value cmpArm = order == 0 ? orOp.getLhs() : orOp.getRhs();
+      Value nanArm = order == 0 ? orOp.getRhs() : orOp.getLhs();
+      SmallVector<Operation *, 6> nanOps;
+      if (matchCmp(cmpArm.getDefiningOp(), currValue, reduceValue, tmpPred,
+                   tmpSign) &&
+          (tmpPred == Predicate::lt || tmpPred == Predicate::gt) &&
+          matchCommutativeAnd(nanArm, checkWin, checkLose, nanOps)) {
+        valPred = tmpPred;
+        valSign = tmpSign;
+        valHasNaNWins = true;
+        ops.push_back(orOp);
+        ops.push_back(cmpArm.getDefiningOp());
+        ops.append(nanOps.begin(), nanOps.end());
+        return true;
+      }
+    }
+    return false;
+  };
+
+  auto matchEqArm = [&](Value v, bool &eqHasNaN,
+                        SmallVectorImpl<Operation *> &ops) -> bool {
+    Predicate eqPred = Predicate::Undefined;
+    Signedness tmpSign = Signedness::NotApplicable;
+    if (matchCmp(v.getDefiningOp(), currValue, reduceValue, eqPred, tmpSign) &&
+        eqPred == Predicate::eq) {
+      eqHasNaN = false;
+      ops.push_back(v.getDefiningOp());
+      return true;
+    }
+    auto orOp = v.getDefiningOp<arith::OrIOp>();
+    if (!orOp)
+      return false;
+    auto checkCurrNan = [&](Value c, SmallVectorImpl<Operation *> &subOps) {
+      return matchNaNCheck(c, currValue, subOps);
+    };
+    auto checkRedNan = [&](Value r, SmallVectorImpl<Operation *> &subOps) {
+      return matchNaNCheck(r, reduceValue, subOps);
+    };
+    for (int order = 0; order < 2; ++order) {
+      Value cmpArm = order == 0 ? orOp.getLhs() : orOp.getRhs();
+      Value nanArm = order == 0 ? orOp.getRhs() : orOp.getLhs();
+      SmallVector<Operation *, 4> nanOps;
+      if (matchCmp(cmpArm.getDefiningOp(), currValue, reduceValue, eqPred,
+                   tmpSign) &&
+          eqPred == Predicate::eq &&
+          matchCommutativeAnd(nanArm, checkCurrNan, checkRedNan, nanOps)) {
+        eqHasNaN = true;
+        ops.push_back(orOp);
+        ops.push_back(cmpArm.getDefiningOp());
+        ops.append(nanOps.begin(), nanOps.end());
+        return true;
+      }
+    }
+    return false;
+  };
+
+  auto matchTieBreak = [&](Value v, Predicate &idxPred, Signedness &idxSign,
+                           bool &eqHasNaN,
+                           SmallVectorImpl<Operation *> &ops) -> bool {
+    Predicate tmpIdxPred = Predicate::Undefined;
+    Signedness matchedIdxSign = Signedness::NotApplicable;
+    bool tmpEqHasNaN = false;
+    auto checkEq = [&](Value eqVal, SmallVectorImpl<Operation *> &subOps) {
+      return matchEqArm(eqVal, tmpEqHasNaN, subOps);
+    };
+    auto checkIdx = [&](Value idxVal, SmallVectorImpl<Operation *> &subOps) {
+      Operation *idxOp = idxVal.getDefiningOp();
+      Signedness tmpIdxSign = Signedness::NotApplicable;
+      if (!isa_and_nonnull<arith::CmpIOp>(idxOp) ||
+          !matchCmp(idxOp, currIndex, reduceIndex, tmpIdxPred, tmpIdxSign) ||
+          (tmpIdxPred != Predicate::lt && tmpIdxPred != Predicate::gt)) {
+        return false;
+      }
+      matchedIdxSign = tmpIdxSign;
+      subOps.push_back(idxOp);
+      return true;
+    };
+    if (!matchCommutativeAnd(v, checkEq, checkIdx, ops))
+      return false;
+    idxPred = tmpIdxPred;
+    idxSign = matchedIdxSign;
+    eqHasNaN = tmpEqHasNaN;
+    return true;
+  };
+
+  Value cond = valSelect.getCondition();
+  llvm::SmallPtrSet<Operation *, 16> matchedOps;
+  matchedOps.insert(valSelect);
+  matchedOps.insert(idxSelect);
+
+  Predicate valPred = Predicate::Undefined;
+  Signedness valSign = Signedness::NotApplicable;
+  Predicate idxPred = Predicate::Undefined;
+  Signedness idxSign = Signedness::NotApplicable;
+  bool valHasNaNWins = false;
+  bool eqHasNaN = false;
+  bool hasTieBreak = false;
+  bool matched = false;
+
+  SmallVector<Operation *, 8> valOps;
+  if (matchValueArm(cond, valPred, valSign, valHasNaNWins, valOps)) {
+    for (Operation *valOp : valOps)
+      matchedOps.insert(valOp);
+    matched = true;
+  } else if (auto orOp = cond.getDefiningOp<arith::OrIOp>()) {
+    for (int order = 0; order < 2; ++order) {
+      Value valArm = order == 0 ? orOp.getLhs() : orOp.getRhs();
+      Value tieArm = order == 0 ? orOp.getRhs() : orOp.getLhs();
+      Predicate tmpValPred = Predicate::Undefined;
+      Signedness tmpValSign = Signedness::NotApplicable;
+      Predicate tmpIdxPred = Predicate::Undefined;
+      Signedness tmpIdxSign = Signedness::NotApplicable;
+      bool tmpValHasNaN = false;
+      bool tmpEqHasNaN = false;
+      SmallVector<Operation *, 8> armValOps;
+      SmallVector<Operation *, 12> tieOps;
+      if (matchValueArm(valArm, tmpValPred, tmpValSign, tmpValHasNaN,
+                        armValOps) &&
+          matchTieBreak(tieArm, tmpIdxPred, tmpIdxSign, tmpEqHasNaN, tieOps)) {
+        valPred = tmpValPred;
+        valSign = tmpValSign;
+        idxPred = tmpIdxPred;
+        idxSign = tmpIdxSign;
+        valHasNaNWins = tmpValHasNaN;
+        eqHasNaN = tmpEqHasNaN;
+        hasTieBreak = true;
+        matchedOps.insert(orOp);
+        for (Operation *valOp : armValOps)
+          matchedOps.insert(valOp);
+        for (Operation *tieOp : tieOps)
+          matchedOps.insert(tieOp);
+        matched = true;
+        break;
+      }
     }
   }
 
-  // check if sequence of predicates matches any sequence for min/max
-  // leftmost/rightmost
-  if (m.find(preds) == m.end()) {
-    return llvm::failure();
+  if (!matched) {
+    return ReduceWithIndexParams{};
+  }
+  for (Operation &bodyOp : tritonReduceBlock->without_terminator()) {
+    if (!matchedOps.contains(&bodyOp)) {
+      return ReduceWithIndexParams{};
+    }
   }
 
-  assert(!signednesses.empty());
+  const ReduceWithIndexType withIndexType = (valPred == Predicate::lt)
+                                                ? ReduceWithIndexType::MIN
+                                                : ReduceWithIndexType::MAX;
+  // Without an explicit index tie-breaker, equality makes the strict value
+  // comparison false and picks the select's false arm. Under Triton's
+  // combine_fn(*acc, *cur) convention, currValue/currIndex are the accumulator
+  // (leftmost/earlier) and reduceValue/reduceIndex are the incoming element
+  // (rightmost/later), so selectCurrWhenTrue selects incoming on ties (RIGHT),
+  // whereas !selectCurrWhenTrue retains the accumulator on ties (LEFT).
+  const TieBreakType tieBreakType =
+      hasTieBreak
+          ? ((idxPred == Predicate::gt) ? TieBreakType::RIGHT
+                                        : TieBreakType::LEFT)
+          : (selectCurrWhenTrue ? TieBreakType::RIGHT : TieBreakType::LEFT);
   const bool isUnsignedSrc =
-      signednesses[0] == Signedness::Unsigned ||
-      signednesses[signednesses.size() - 1] == Signedness::Unsigned;
-  return ReduceWithIndexParams{.withIndexType = m.at(preds).first,
-                               .tieBreakType = m.at(preds).second,
-                               .isUnsignedSrc = isUnsignedSrc};
+      isa<IntegerType>(currValue.getType()) && valSign == Signedness::Unsigned;
+  const bool isUnsignedIdx = hasTieBreak && idxSign == Signedness::Unsigned;
+  const bool hasNaNWins = valHasNaNWins && (!hasTieBreak || eqHasNaN);
+  return ReduceWithIndexParams{.withIndexType = withIndexType,
+                               .tieBreakType = tieBreakType,
+                               .isUnsignedSrc = isUnsignedSrc,
+                               .isUnsignedIdx = isUnsignedIdx,
+                               .hasTieBreak = hasTieBreak,
+                               .hasNaNWins = hasNaNWins};
 }
 
 // Specialize the Typeless Value (Zero, Min, Max) into a mlir TypedAttr

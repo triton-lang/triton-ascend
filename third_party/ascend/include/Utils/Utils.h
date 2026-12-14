@@ -37,6 +37,7 @@
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/SmallString.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/Support/LogicalResult.h"
@@ -259,15 +260,102 @@ enum class TieBreakType { LEFT, RIGHT, None };
 struct ReduceWithIndexParams {
   ReduceWithIndexType withIndexType = ReduceWithIndexType::None;
   TieBreakType tieBreakType = TieBreakType::None;
-  bool isUnsignedSrc;
+  bool isUnsignedSrc = false;
+  bool isUnsignedIdx = false;
+  bool hasTieBreak = false;
+  bool hasNaNWins = false;
 };
 
 llvm::FailureOr<ReduceWithIndexParams>
 getReduceWithIndexParams(triton::ReduceOp op);
 
+/// Returns true if `op` (and `operands`) is a verified rank-1, axis-0,
+/// static all-one reduction whose result types match operand element types.
+bool isVerifiedRank1SingletonReduce(triton::ReduceOp op, ValueRange operands);
+
+/// Returns true if any operand or result of `op` (including adapted operands)
+/// carries a tensor encoding attribute.
+bool hasEncodedReduceType(triton::ReduceOp op, ValueRange operands);
+
+/// Returns true if `valueType` and `params` admit a +/-inf identity accumulator
+/// without losing NaNs or producing NaN from finite-only FP formats.
+bool canUseIndexedInfinityInit(Type valueType, ReduceWithIndexParams params);
+
+/// Validates unencoded identical-shape ranked operands, reduction axis, and
+/// matching reduced result shapes/element types for indexed reductions.
+LogicalResult
+validateIndexedReduceGeometry(triton::ReduceOp op, ValueRange operands,
+                              int64_t axis,
+                              llvm::ArrayRef<int64_t> resultShape);
+
+/// Extracts rank-1 scalar or rank>1 rank-reduced slice outputs when the
+/// static reduction-axis extent equals 1.
+llvm::FailureOr<llvm::SmallVector<Value>>
+extractUnitAxisReduceResults(OpBuilder &builder, Location loc,
+                             ValueRange operands, int64_t axis,
+                             llvm::ArrayRef<int64_t> resultShape);
+
+/// Returns true when `indexOperand` is provably the zero-based positional
+/// sequence `0, 1, ..., expectedExtent - 1` along `axis` (constructed from
+/// `tt.make_range {start = 0, end = expectedExtent}`, optionally widened via
+/// lossless integer extensions and expanded/broadcast along non-`axis` dims).
+bool isPositionalReduceIndex(Value indexOperand, int64_t axis,
+                             int64_t expectedExtent);
+
+/// Returns true when a 2-operand indexed `tt.reduce` has a provably positional
+/// index operand along `axis` (or an unused index result with an integer value
+/// type, where equal values are bit-identical regardless of labels).
+bool canUsePositionalIndexedReduce(triton::ReduceOp op, int64_t axis,
+                                   ValueRange convertedOperands = {});
+
+/// Returns true when a 2-operand indexed `tt.reduce` is both positionally
+/// index-compatible (`canUsePositionalIndexedReduce`) and semantically
+/// representable by BiShengIR's fixed `reduce_mode = "max_with_index" /
+/// "min_with_index"` operation without losing NaN or tie-breaking semantics.
+///
+/// Integer extrema are always compatible when positionally eligible.
+/// Floating-point reductions require IEEE f16/bf16/f32 in 1D (R) or 2D
+/// last-axis (AR) layout with explicit NaN-wins and left tie-breaking matching
+/// BiShengIR's `ReduceR_With_Index` / `ReduceAR_With_Index` templates; all
+/// other floating-point policies must fall back to `lowerOrderedReduceLoop`.
+bool canUseBackendIndexedReduce(triton::ReduceOp op, int64_t axis,
+                                ValueRange convertedOperands,
+                                ReduceWithIndexParams params);
+
 void addReduceWithIndexAttr(ReduceWithIndexParams params,
                             ConversionPatternRewriter &rewriter,
                             linalg::ReduceOp reduceOp);
+
+/// Creates zero/identity-initialized value and index accumulator tensors
+/// (via tensor.empty + linalg.fill, materializing dynamic retained dims from
+/// `sampleOperand`) for an indexed min/max reduction.
+llvm::FailureOr<llvm::SmallVector<Value>> createIndexedReduceInitTensors(
+    OpBuilder &builder, Location loc, Value sampleOperand, int64_t axis,
+    llvm::ArrayRef<int64_t> resultShape, Type valueType, Type indexType,
+    ReduceWithIndexParams params);
+
+/// Creates accumulator tensors initialized from element 0 along `axis` of each
+/// operand for reductions without a tie-break comparator.
+llvm::FailureOr<llvm::SmallVector<Value>>
+createFirstElementReduceInitTensors(OpBuilder &builder, Location loc,
+                                    ValueRange operands, int64_t axis,
+                                    llvm::ArrayRef<int64_t> resultShape);
+
+/// Validates indexed reduction geometry and selects either infinity/bounds
+/// fill initialization or actual first-element initialization as required.
+llvm::FailureOr<llvm::SmallVector<Value>>
+initIndexedReduceAccumulators(OpBuilder &builder, Location loc,
+                              triton::ReduceOp op, ValueRange operands,
+                              int64_t axis, llvm::ArrayRef<int64_t> resultShape,
+                              ReduceWithIndexParams params);
+
+/// Maps Triton `combine_fn(*acc, *cur)` block arguments onto `linalg.reduce`
+/// `(in..., init...)` region arguments and clones the combine region ops,
+/// returning the mapped yielded values.
+llvm::SmallVector<Value> cloneTritonReduceBodyToLinalg(Block *tritonReduceBlock,
+                                                       ValueRange linalgInputs,
+                                                       size_t numOperands,
+                                                       OpBuilder &builder);
 
 enum class TypelessValue { Undefined = 0, Zero = 1, Min = 2, Max = 3 };
 

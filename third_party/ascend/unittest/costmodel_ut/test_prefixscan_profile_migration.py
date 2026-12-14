@@ -88,6 +88,7 @@ def test_simt_segments(tmp_path, n, expected):
 
 @pytest.mark.parametrize('shape,axis,dtype,warps,extra_cycles', [
     ((64, ), 0, 'i32', 4, 88.645),
+    ((96, ), 0, 'i32', 4, 0),
     ((128, ), 0, 'i32', 4, 88.645),
     ((32, ), 0, 'i32', 4, 0),
     ((256, ), 0, 'i32', 4, 0),

@@ -93,33 +93,22 @@ int64_t product(const std::vector<int64_t> &v) {
 bool powerOfTwo(int64_t value) {
   return value > 0 && (value & (value - 1)) == 0;
 }
-// Feature allowlist for the OR/AND/XOR formula asset.
-const std::set<std::string> bitwiseFeatureNames = {
-    "one",
-    "scanLength",
-    "elements",
-    "sequences",
-    "combines",
-    "pre",
-    "post",
-    "rank",
-    "axis",
-    "is_or",
-    "is_xor",
-    "post_power_of_two",
-    "dim0",
-    "dim1",
-    "dim2",
-    "sequence_update_pairs",
-    "sequence_update_quads",
-    "compact_buffer_work",
-    "far_axis_updates",
-    "beyond4",
-    "beyond6",
-    "scalar_input_loads",
-    "scalar_previous_loads",
-    "scalar_output_stores",
-    "scan_instruction_work",
+// Features produced by bitwiseScanFeatures for each execution mode.
+const std::set<std::string> commonBitwiseFeatureNames = {
+    "one",      "scanLength", "elements", "sequences",
+    "combines", "pre",        "post",     "rank",
+    "axis",     "is_or",      "is_xor",   "post_power_of_two",
+    "dim0",     "dim1",       "dim2",     "scan_instruction_work"};
+const std::set<std::string> simdBitwiseFeatureNames = {"sequence_update_pairs",
+                                                       "sequence_update_quads",
+                                                       "compact_buffer_work",
+                                                       "far_axis_updates",
+                                                       "beyond4",
+                                                       "beyond6",
+                                                       "scalar_input_loads",
+                                                       "scalar_previous_loads",
+                                                       "scalar_output_stores"};
+const std::set<std::string> simtBitwiseFeatureNames = {
     "warps",
     "warp_log_work",
     "axis_lanes",
@@ -155,6 +144,13 @@ const std::set<std::string> bitwiseFeatureNames = {
     "dag_shared_store_depth",
     "dag_barrier_depth",
     "dag_unit_depth"};
+
+bool hasBitwiseFeature(const std::string &feature, bool simd) {
+  const auto &modeFeatures =
+      simd ? simdBitwiseFeatureNames : simtBitwiseFeatureNames;
+  return commonBitwiseFeatureNames.count(feature) ||
+         modeFeatures.count(feature);
+}
 
 /// Dependency depths for SIMT OR/AND/XOR before native instruction fusion.
 class ScanDependencies {
@@ -671,14 +667,16 @@ mlir::ascend::parsePrefixScanFormulas(const llvm::json::Value &profile) {
       formula.projection = projection->str();
     } else if (object->get("projection"))
       return invalid();
-    const auto &allowedFeatures = root ? bitwiseFeatureNames : featureNames;
     for (const auto &term : *terms) {
       auto value = term.second.getAsNumber();
-      if (!value || !std::isfinite(*value) ||
-          !allowedFeatures.count(term.first.str()) ||
+      const auto name = term.first.str();
+      const bool knownFeature =
+          root ? hasBitwiseFeature(name, true) || hasBitwiseFeature(name, false)
+               : featureNames.count(name);
+      if (!value || !std::isfinite(*value) || !knownFeature ||
           (root && term.first != "one" && *value < 0))
         return invalid();
-      formula.terms[term.first.str()] = *value;
+      formula.terms[name] = *value;
     }
     if (root && formula.terms["scan_instruction_work"] <= 0)
       return invalid();
@@ -755,7 +753,7 @@ mlir::ascend::parsePrefixScanFormulas(const llvm::json::Value &profile) {
         (*bits != 8 && *bits != 16 && *bits != 32 && *bits != 64) ||
         (object->get("reverse") && !reverse) || !algorithm || !group || !tree)
       return invalid();
-    bool modeSimd = *mode == "simd";
+    const bool modeSimd = *mode == "simd";
     if ((modeSimd && (*algorithm != "S1" || *group != "all_bitwise")) ||
         (!modeSimd && ((*algorithm != "T1" && *algorithm != "T2") ||
                        (*group != "and" && *group != "or_xor"))) ||
@@ -775,6 +773,11 @@ mlir::ascend::parsePrefixScanFormulas(const llvm::json::Value &profile) {
       if (id) {
         auto found = ids.find(id->str());
         if (found == ids.end() || (node && node->size() != 1))
+          return false;
+        const auto &formula = result[found->second];
+        if (!llvm::all_of(formula.terms, [&](const auto &term) {
+              return hasBitwiseFeature(term.first, modeSimd);
+            }))
           return false;
         for (const char *operation :
              {"arith.ori", "arith.andi", "arith.xori"}) {
@@ -797,7 +800,7 @@ mlir::ascend::parsePrefixScanFormulas(const llvm::json::Value &profile) {
       auto feature = node->getString("feature");
       auto threshold = node->getNumber("threshold");
       auto *left = node->get("left"), *right = node->get("right");
-      if (!feature || !bitwiseFeatureNames.count(feature->str()) ||
+      if (!feature || !hasBitwiseFeature(feature->str(), modeSimd) ||
           !threshold || !std::isfinite(*threshold) || !left || !right)
         return false;
       conditions.push_back({feature->str(), *threshold, true});
@@ -1166,12 +1169,11 @@ simtPrefixScan1dSegmentCost(const CalibratedPrefixScanProfile &simt,
   // count instead of a linear proxy.
   if (n <= threads && chainWarps <= 32.0) {
     const double rounds = std::ceil(std::log2(std::max(1.0, chainWarps)));
-    // Reverse i32 scans of lengths 64 and 128 share a fitted W4 intercept
-    // (SYS_CNT cycles). Warp lookup can fall back to a nearby bucket, so
-    // require an exact W4 match.
-    const double intercept = reverseI32 && numWarps == 4 && it->first == 4
-                                 ? 233.445
-                                 : segment.cFixed;
+    // Apply the reverse i32 intercept only at the calibrated W4 lengths.
+    const bool useReverseIntercept = reverseI32 && numWarps == 4 &&
+                                     it->first == 4 &&
+                                     (n == 64.0 || n == 128.0);
+    const double intercept = useReverseIntercept ? 233.445 : segment.cFixed;
     return {id + "_cross_warp", intercept + segment.cRound * rounds};
   }
   // General path.  The per-element serial slope is charged from N = 0; the

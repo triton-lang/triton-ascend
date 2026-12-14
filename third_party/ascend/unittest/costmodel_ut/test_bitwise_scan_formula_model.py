@@ -99,6 +99,25 @@ def test_invalid_equation_is_rejected(tmp_path):
         evaluate(tmp_path, (128, ), profile=profile, module_text=kernel())
 
 
+@pytest.mark.parametrize('mode,feature', [('simd', 'warps'), ('simt', 'scalar_input_loads')])
+@pytest.mark.parametrize('use_in_split', [True, False])
+def test_mode_specific_feature_is_rejected_in_other_mode(tmp_path, mode, feature, use_in_split):
+    profile, asset = local_profile(tmp_path)
+    data = json.loads(asset.read_text())
+    dispatch = next(root for root in data['dispatch'] if root['mode'] == mode)
+    formula_id = 'wrong_mode_feature'
+    terms = {'scan_instruction_work': 1}
+    if use_in_split:
+        dispatch['tree'] = {'feature': feature, 'threshold': 4, 'left': formula_id, 'right': formula_id}
+    else:
+        terms[feature] = 1
+        dispatch['tree'] = formula_id
+    data['formulas'].append({'id': formula_id, 'terms': terms})
+    asset.write_text(json.dumps(data))
+    with pytest.raises(RuntimeError):
+        evaluate(tmp_path, (128, ), profile=profile, module_text=kernel())
+
+
 def test_reverse_scan_reuses_available_forward_tree(tmp_path):
     profile, asset = local_profile(tmp_path)
     data = json.loads(asset.read_text())

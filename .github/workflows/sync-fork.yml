@@ -1,0 +1,17 @@
+name: Sync Fork
+on:
+  schedule:
+    - cron: '47 * * * *'   # UTC 每小时的第 0 分钟执行
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Sync fork
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh repo sync ${{ github.repository }} --force

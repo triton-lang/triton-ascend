@@ -76,6 +76,8 @@ struct DependencyInfo {
   // A negative ID means this dependency does not require synchronization.
   int flagId = 0;
   bool reuseStartEnd = false;
+
+  bool isVFReuseAndStore = false;
 };
 
 class DataDependencyInfo {
@@ -175,6 +177,7 @@ private:
 
   bool isControlFlowOp(mlir::Operation *op);
   bool isCubeAndVectorOp(mlir::Operation *op);
+  bool isUsedByMatmulAB(mlir::Operation *op);
   bool isValidShapeForDependency(mlir::Value value);
   bool isValidValueForDependency(mlir::Value value);
   bool isValidScalarDependency(mlir::Value value);

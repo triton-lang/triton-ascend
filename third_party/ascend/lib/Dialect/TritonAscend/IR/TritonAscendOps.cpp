@@ -105,6 +105,37 @@ LogicalResult DotOp::verify() {
   if (failed(checkRank(aTy, getFractalA(), "a")) ||
       failed(checkRank(bTy, getFractalB(), "b")))
     return failure();
+
+  // Optional accumulator: ND [M,N] (same dtype as D) or the zN L0C fractal
+  // [N1,M1,16,16]. Either layout is accepted; the lowering converts a fractal
+  // accumulator to ND before it is used as the matmul init value.
+  if (Value c = getC()) {
+    auto cTy = dyn_cast<RankedTensorType>(c.getType());
+    if (!cTy)
+      return emitOpError("accumulator must be a ranked tensor");
+    auto toND = [](ArrayRef<int64_t> shape,
+                   bool fractal) -> SmallVector<int64_t> {
+      if (!fractal || shape.size() != 4)
+        return {shape[0], shape[1]};
+      return {shape[1] * shape[2], shape[0] * shape[3]};
+    };
+    int64_t m = toND(aTy.getShape(), getFractalA())[0];
+    int64_t n = toND(bTy.getShape(), getFractalB())[1];
+    SmallVector<int64_t> ndShape{m, n};
+    SmallVector<int64_t> zNShape{n / kFractalBlock, m / kFractalBlock,
+                                 kFractalBlock, kFractalBlock};
+    if (cTy.getShape() != ArrayRef<int64_t>(ndShape) &&
+        cTy.getShape() != ArrayRef<int64_t>(zNShape))
+      return emitOpError() << "accumulator type " << cTy
+                           << " must be ND [M,N] or zN [N1,M1,16,16] of A * B";
+    Type accTy =
+        isa<IntegerType>(aTy.getElementType())
+            ? static_cast<Type>(IntegerType::get(getContext(), kDotAccIntWidth))
+            : static_cast<Type>(Float32Type::get(getContext()));
+    if (cTy.getElementType() != accTy)
+      return emitOpError() << "accumulator dtype must be " << accTy << ", got "
+                           << cTy.getElementType();
+  }
   return success();
 }
 

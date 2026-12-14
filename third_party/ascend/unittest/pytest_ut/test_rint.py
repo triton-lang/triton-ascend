@@ -44,6 +44,8 @@ def triton_rint(in_ptr0, out_ptr0, xnumel, XBLOCK: tl.constexpr, XBLOCK_SUB: tl.
 
 @pytest.mark.parametrize('param_list', [
     ['float32', (2, 4096, 8), 32, 2048, 64],
+    ['float16', (2, 4096, 8), 32, 2048, 64],
+    ['bfloat16', (2, 4096, 8), 32, 2048, 64],
 ])
 def test_rint(param_list):
     dtype, shape, ncore, xblock, xblock_sub = param_list
@@ -56,10 +58,22 @@ def test_rint(param_list):
 
 @pytest.mark.parametrize('dtype', [
     'float32',
+    'float16',
+    'bfloat16',
 ])
 def test_rint_half(dtype):
-    x0 = torch.tensor([-2.5, -1.5, -0.5, 0, 0.5, 1.5, 2.5], dtype=eval('torch.' + dtype)).npu()
-    y_ref = torch.round(x0)
-    y_cal = test_common.generate_tensor(x0.shape, dtype).npu()
-    triton_rint[32, 1, 1](x0, y_cal, x0.numel(), 2048, 64, debug=True)
+    torch_dtype = getattr(torch, dtype)
+    near_half = torch.nextafter(torch.tensor(0.5, dtype=torch_dtype), torch.tensor(0.0, dtype=torch_dtype)).item()
+    x0 = torch.tensor(
+        [
+            -4.5, -2.5, -1.5, -0.5, -near_half, -0.0, 0.0, near_half, 0.5, 1.5, 2.5, 4.5,
+            float('-inf'),
+            float('inf'),
+            float('nan'), 100.0
+        ],
+        dtype=torch_dtype,
+    ).npu()
+    y_ref = torch.round(x0.cpu()).npu()
+    y_cal = torch.empty_like(y_ref)
+    triton_rint[1, 1, 1](x0, y_cal, x0.numel(), 64, 64, debug=True)
     test_common.validate_cmp_with_expection(dtype, y_cal, y_ref, True)

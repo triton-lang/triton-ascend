@@ -30,6 +30,7 @@
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassRegistry.h"
 
+#include "ascend/include/DynamicCVPipeline/Common/LoopScheduleAttrs.h"
 #include "ascend/include/DynamicCVPipeline/Common/Utils.h"
 #include "ascend/include/DynamicCVPipeline/RemoveAttributes.h"
 
@@ -58,13 +59,23 @@ static constexpr llvm::StringLiteral kAttrsToRemove[]{
     kDepMark,           kIntraDeps,
     kSubBlock,          kMergeSmallBlockFirstRunDone,
     kSplittedIf,        kLoopDepthAttr,
-    kLoopRegionAttr};
+    kLoopRegionAttr,    kLegacyLoadPipeline,
+    kProducerCredit};
 
 void RemoveSsbufAttrPass::runOnOperation() {
   auto module = getOperation();
 
   if (CVPipeline::hasFallbackAttr(module)) {
     return;
+  }
+
+  if (module->removeAttr(kOuterMainLoopHint)) {
+    module->walk([](Operation *op) {
+      op->removeAttr(kExplicitMainLoop);
+      op->removeAttr(kOuterEventControlCount);
+      op->removeAttr(kOuterEventControl);
+      op->removeAttr(kOuterEventFallback);
+    });
   }
 
   module->walk([](Operation *op) {

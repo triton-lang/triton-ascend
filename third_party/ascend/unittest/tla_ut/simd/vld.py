@@ -34,13 +34,13 @@ def indexed_load(X, I, M, O, DT: tl.constexpr, W: tl.constexpr, BASE: tl.constex
     N: tl.constexpr = 2048 // W
     IT: tl.constexpr = tl.uint32 if W == 32 else tl.uint16
     MT: tl.constexpr = tl.int16 if W == 16 else tl.int32
-    x = tla.alloc_buffer((1024, ), DT, space="ub")
-    indices = tla.alloc_buffer((N, ), IT, space="ub")
-    m = tla.alloc_buffer((N, ), MT, space="ub")
-    o = tla.alloc_buffer((3, N), DT, space="ub")
-    tla.copy(tla.view(X, (1024, )), x)
-    tla.copy(tla.view(I, (N, )), indices)
-    tla.copy(tla.view(M, (N, )), m)
+    x = tla.alloc((1024, ), DT, space="ub")
+    indices = tla.alloc((N, ), IT, space="ub")
+    m = tla.alloc((N, ), MT, space="ub")
+    o = tla.alloc((3, N), DT, space="ub")
+    tla.load_gm_to_ub(tla.view(X, (1024, )), x)
+    tla.load_gm_to_ub(tla.view(I, (N, )), indices)
+    tla.load_gm_to_ub(tla.view(M, (N, )), m)
     with tla.scope.simd():
         mask = tla.simd.vcmps(tla.simd.vlds(m[0]), 0, op=tla.simd.CMP.NE)
         if not MASKED:
@@ -49,13 +49,13 @@ def indexed_load(X, I, M, O, DT: tl.constexpr, W: tl.constexpr, BASE: tl.constex
         a = tla.simd.vgather(x[BASE], idx, mask)
         b = tla.simd.vld(x[BASE], idx, mask, mode=tla.simd.MODE.MERGING)
         if MASKED:
-            c = tla.simd.vsel(mask, a, tla.simd.vsplat(7, DT))
+            c = tla.simd.vsel(mask, a, tla.simd.vdup(7, DT))
         else:
             c = a
         tla.simd.vsts(o[0, 0], a, dist="NORM_B16" if W == 16 else "NORM_B32")
         tla.simd.vsts(o[1, 0], b, dist="NORM_B16" if W == 16 else "NORM_B32")
         tla.simd.vsts(o[2, 0], c, dist="NORM_B16" if W == 16 else "NORM_B32")
-    tla.copy(o, tla.view(O, (3, N)))
+    tla.store_ub_to_gm(o, tla.view(O, (3, N)))
 
 
 TYPES = [("int16", "i16", 16), ("uint16", "u16", 16), ("int32", "i32", 32), ("uint32", "u32", 32),
@@ -120,6 +120,56 @@ def test_run(case, pattern, masked):
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
+@tla.jit
+def load_dist(X, O, DT: tl.constexpr, N: tl.constexpr, DIST: tl.constexpr):
+    x = tla.alloc((N, ), DT, space="ub")
+    o = tla.alloc((N, ), DT, space="ub")
+    tla.load_gm_to_ub(tla.view(X, (N, )), x)
+    with tla.scope.simd():
+        tla.simd.vsts(o[0], tla.simd.vlds(x[0], dist=DIST))
+    tla.store_ub_to_gm(o, tla.view(O, (N, )))
+
+
+def load_dist_spec(member):
+    """按 LOAD_DIST 名字后缀挑元素类型、lane 数与签名。"""
+    for suffix, dt, n, sig in (("_B8", tl.uint8, 256, "*u8"), ("_B16", tl.uint16, 128, "*u16"),
+                               ("_B32", tl.int32, 64, "*i32"), ("_B64", tl.int64, 32, "*i64")):
+        if member.name.endswith(suffix):
+            return dt, n, sig
+    return tl.int32, 64, "*i32"
+
+
+@pytest.mark.parametrize("member", list(tla.simd.LOAD_DIST), ids=lambda m: m.name)
+def test_ir_load_dist(member):
+    dt, n, sig = load_dist_spec(member)
+    module, _ = compile_offline(load_dist, dict(X=sig, O=sig), dict(DT=dt, N=n, DIST=member))
+    text = str(module)
+    assert "llvm." not in text
+    assert f"ave.hir.vload <{member.name}>" in text
+
+
+# BRC_B64 在 Ascend950 的 bishengir 里不支持（ave_vload_BRC_B64_int64），只做 IR 覆盖
+BRC_CASES = (tla.simd.LOAD_DIST.BRC_B8, tla.simd.LOAD_DIST.BRC_B16, tla.simd.LOAD_DIST.BRC_B32)
+
+
+@pytest.mark.parametrize("member", BRC_CASES, ids=lambda m: m.name)
+def test_run_load_dist_brc(member):
+    dt, n, sig = load_dist_spec(member)
+    tdt = {tl.uint8: torch.uint8, tl.uint16: torch.uint16, tl.int32: torch.int32}[dt]
+    raw = (torch.arange(n, dtype=torch.int64) + 5)
+    if tdt is torch.uint8:
+        src = raw.remainder(256).to(torch.int8).view(torch.uint8)
+    elif tdt is torch.uint16:
+        src = raw.to(torch.int16).view(torch.uint16)
+    else:
+        src = raw.to(torch.int32)
+    out = torch.empty(n, dtype=tdt, device="npu")
+    compiled = load_dist[(1, )](src.npu(), out, DT=dt, N=n, DIST=member)
+    torch.npu.synchronize()
+    torch.testing.assert_close(out.cpu(), src[0].expand(n))
+    return compiled
+
+
 if __name__ == "__main__":
     ir, compile_, run = get_stages()
     for case in CASES:
@@ -131,4 +181,10 @@ if __name__ == "__main__":
             if run:
                 for pattern in ("all", "none", "tail", "mixed"):
                     test_run(case, pattern, masked)
+    for member in tla.simd.LOAD_DIST:
+        if ir:
+            test_ir_load_dist(member)
+    if run:
+        for member in BRC_CASES:
+            test_run_load_dist_brc(member)
     print("ALL PASS: vld/vgather")

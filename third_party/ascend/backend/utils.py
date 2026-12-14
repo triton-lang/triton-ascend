@@ -84,24 +84,53 @@ def _match_arch_entry(arch):
     return None
 
 
+def _resolve_arch(arch):
+    """Return *arch*, resolving an omitted argument from the active driver.
+
+    Only ``None`` means "the caller did not name a target".  An explicit empty
+    string is a real value here: ``NPUOptions`` leaves its injected arch empty
+    when no target was supplied, and offline callers pass ``""`` for an unknown
+    target, so both must keep classifying as ``LEGACY`` rather than switching
+    to the register-based pipeline of whichever machine is running the test.
+    """
+    if arch is not None:
+        return arch
+    try:
+        from triton.runtime import driver
+        return getattr(driver.active.get_current_target(), "arch", None)
+    except Exception:
+        return None
+
+
 def arch_generation(arch: str = None) -> AscendArchGen:
     """Resolve the target generation for a (possibly partial) arch string.
 
-    Unknown / empty / non-string targets resolve to ``AscendArchGen.LEGACY``.
+    An omitted *arch* resolves through the active driver's current target; an
+    explicit empty string stays ``LEGACY`` (see ``_resolve_arch``).
+    Unknown / empty / non-string targets resolve to ``AscendArchGen.LEGACY``;
+    runtime lookup failures fall back to ``AscendArchGen.LEGACY``.
     """
-    entry = _match_arch_entry(arch)
+    entry = _match_arch_entry(_resolve_arch(arch))
     return entry[0] if entry is not None else AscendArchGen.LEGACY
 
 
 def is_register_based_arch(arch: str = None) -> bool:
-    """Return whether the target uses the register-based (A5/A6) compile pipeline."""
-    entry = _match_arch_entry(arch)
+    """Return whether the target uses the register-based (A5/A6) compile pipeline.
+
+    An omitted *arch* resolves through the active driver's current target; an
+    explicit empty string stays ``LEGACY`` (see ``_resolve_arch``).
+    """
+    entry = _match_arch_entry(_resolve_arch(arch))
     return entry is not None and entry[0] in (AscendArchGen.GEN5, AscendArchGen.GEN6)
 
 
 def rf_size_in_kbytes_for_arch(arch: str = None):
-    """Return the raw RF capacity (KiB) for *arch*, or None when not applicable."""
-    entry = _match_arch_entry(arch)
+    """Return the raw RF capacity (KiB) for *arch*, or None when not applicable.
+
+    An omitted *arch* resolves through the active driver's current target; an
+    explicit empty string stays ``LEGACY`` (see ``_resolve_arch``).
+    """
+    entry = _match_arch_entry(_resolve_arch(arch))
     return entry[2] if entry is not None else None
 
 
@@ -256,8 +285,7 @@ _DEPRECATED_NPU_OPTION_DETAILS = {
     "graph_optimize_emit_remarks": "it is ignored; the backend fixes graph-optimization remarks to False.",
     "graph_optimize_max_rewrites_per_function":
     "it is ignored; the backend fixes the maximum rewrites per function to 64.",
-    "graph_optimize_rule_mask":
-    "it is ignored; the backend fixes the graph-optimization rule mask to 3071 (legacy + IAT + PTSM).",
+    "graph_optimize_rule_mask": "it is ignored; use 'rule_mask' to select graph optimization rules.",
     "graph_optimize_ub_capacity_bytes":
     "it is ignored; the backend derives an 80%-of-raw-UB graph budget from the target architecture.",
     "has_auto_blockify_blacklist_op": "it is ignored; the safety flag is derived by scanning TTIR.",
@@ -315,10 +343,12 @@ def _is_internal_npu_option_value(value) -> bool:
 
 
 def _get_deprecated_npu_options(options) -> set[str]:
+    # Iterate over the (typically few) caller keys instead of building an
+    # intersection set with the large reserved-name set on every launch.
     return {
         name
-        for name in options.keys() & _DEPRECATED_NPU_OPTIONS
-        if not _is_internal_npu_option_value(options[name])
+        for name in options
+        if name in _DEPRECATED_NPU_OPTIONS and not _is_internal_npu_option_value(options[name])
     }
 
 
@@ -351,6 +381,11 @@ def _warn_deprecated_npu_option(name: str) -> None:
 def _remove_deprecated_npu_options(options, *, in_place=False):
     """Normalize reserved legacy NPU options, copying by default."""
     normalized = options if in_place else dict(options)
+    # Fast path: no externally supplied reserved legacy key, which is the
+    # common case. Internal markers are retained and must not take this path.
+    if not any(name in _DEPRECATED_NPU_OPTIONS and not _is_internal_npu_option_value(value)
+               for name, value in normalized.items()):
+        return normalized
     deprecated = _get_deprecated_npu_options(normalized)
     active_routes = [
         _DEPRECATED_NPU_OPTION_ROUTES[name]
@@ -418,10 +453,6 @@ AUTO_BLOCKIFY_BLACKLIST_RULES = (
     (
         re.compile(r"\btt\.load\b[^\n]*\bisVolatile\s*=\s*true\b"),
         "loads with volatile",
-    ),
-    (
-        re.compile(r"\btt\.(?:load|store)\b[^\n]*\bcacheModifier\s*="),
-        "loads or stores with cache modifiers",
     ),
 )
 
@@ -722,7 +753,7 @@ def _get_cxx():
 
 
 def _npu_ext_build_command(obj_name: str, header_or_src_path, src_path=None, *, kernel_launcher="torch",
-                           precompile=False, extra_cflags=(), extra_ldflags=()):
+                           precompile=False, extra_cflags=()):
     header_path = None
     if src_path is None:
         src_path = header_or_src_path
@@ -741,24 +772,9 @@ def _npu_ext_build_command(obj_name: str, header_or_src_path, src_path=None, *, 
         # Preserve the position of this optional include in the original command.
         cc_cmd.insert(5, f"-I{os.path.dirname(header_path)}")
     cc_cmd += list(extra_cflags)
-    cc_cmd += list(extra_ldflags)
     cc_cmd += cann_version_compile_args()
     cc_cmd += ["-std=c++17", "-shared", "-fPIC", "-o", so_path]
     return cc_cmd, so_path
-
-
-@functools.lru_cache(maxsize=1)
-def _torch_library_dirs():
-    from torch.utils.cpp_extension import library_paths
-
-    return tuple(library_paths())
-
-
-@functools.lru_cache(maxsize=1)
-def _torch_npu_library_dir():
-    import torch_npu
-
-    return os.path.join(os.path.dirname(torch_npu.__file__), "lib")
 
 
 @functools.lru_cache(maxsize=32)
@@ -801,45 +817,17 @@ def _npu_ext_build_options(obj_name, kernel_launcher, asc_path, has_runtime_head
         else:
             cc_cmd += get_backend_func("get_cc_cmd")
 
-    for lib_dir in _torch_library_dirs():
-        cc_cmd.append(f"-Wl,-rpath,{lib_dir}")
-    cc_cmd.append(f"-Wl,-rpath,{_torch_npu_library_dir()}")
-
     return tuple(cc_cmd)
 
 
 def _build_npu_ext(obj_name: str, header_or_src_path, src_path=None, *, kernel_launcher="torch", precompile=False,
-                   extra_cflags=(), extra_ldflags=()) -> str:
+                   extra_cflags=()) -> str:
     cc_cmd, so_path = _npu_ext_build_command(obj_name, header_or_src_path, src_path, kernel_launcher=kernel_launcher,
-                                             precompile=precompile, extra_cflags=extra_cflags,
-                                             extra_ldflags=extra_ldflags)
+                                             precompile=precompile, extra_cflags=extra_cflags)
     result = subprocess.run(cc_cmd, capture_output=True, text=True)
     if result.returncode != 0:
         raise RuntimeError(f"Failed to compile {header_or_src_path}, error: {result.stderr},cmd={cc_cmd}")
     return so_path
-
-
-def bin_cache_manager(key, bin_dir):
-    """Return a FileCacheManager rooted at a fixed directory (default: backend bin/).
-
-    Shared host artifacts (npu_utils.so, the launcher runtime) must not live
-    under TRITON_CACHE_DIR: PyTorch Inductor repoints that directory to a
-    fresh temporary root around every test case, stranding artifacts built
-    under earlier roots. This manager keeps the default file cache's exact
-    semantics (key sub-directory, flock coordination, atomic put) under an
-    installation-fixed directory, while custom managers configured via
-    knobs.cache.manager_class stay scoped to the per-kernel artifacts they
-    are meant to serve. Constructed via __new__ to keep the FileCacheManager
-    type (checked by build coordination) without triggering knob/env reads
-    or directory creation under a TRITON_CACHE_DIR that may be repointed.
-    """
-    from triton.runtime.cache import FileCacheManager, _base32
-    cache = FileCacheManager.__new__(FileCacheManager)
-    cache.key = _base32(key)
-    cache.cache_dir = os.path.join(str(bin_dir), cache.key)
-    cache.lock_path = os.path.join(cache.cache_dir, "lock")
-    os.makedirs(cache.cache_dir, exist_ok=True)
-    return cache
 
 
 def _is_elf_file(path):
@@ -969,14 +957,13 @@ def _npu_fingerprint(command, compiler, identity, cann, policy):
     }
 
 
-def npu_extension_fingerprint(obj_name, *, extra_cflags=(), extra_ldflags=()):
+def npu_extension_fingerprint(obj_name, *, extra_cflags=()):
     """Fingerprint the command actually used to build a host extension.
 
     Temporary source/output paths use deterministic placeholders. Runtime source
     and generated configuration are hashed separately by the cache owner.
     """
-    command, _ = _npu_ext_build_command(obj_name, "/__triton_build__/source.cpp", extra_cflags=extra_cflags,
-                                        extra_ldflags=extra_ldflags)
+    command, _ = _npu_ext_build_command(obj_name, "/__triton_build__/source.cpp", extra_cflags=extra_cflags)
     compiler = os.path.realpath(shutil.which(command[0]) or command[0])
     info = _npu_fingerprint(tuple(command), compiler, _file_identity(compiler), get_cann_version(), backend_policy
                             or "torch_npu")
@@ -986,6 +973,24 @@ def npu_extension_fingerprint(obj_name, *, extra_cflags=(), extra_ldflags=()):
         "command": list(info["command"]),
         "packages": dict(info["packages"]),
     }
+
+
+def _retire_npu_artifact(cache, filename):
+    """Move an existing cache entry aside before it is rebuilt.
+
+    FileCacheManager.put() replaces the entry with os.replace(), which deletes the
+    old inode. On shared storage that stales the descriptors and mappings other
+    nodes still hold on the artifact. Renaming the old entry away under a unique
+    name keeps it readable while put() publishes the rebuild under the real name.
+    """
+    import uuid
+
+    path = os.path.join(cache.cache_dir, filename)
+    try:
+        os.rename(path, path + ".old-" + uuid.uuid4().hex)
+    except OSError:
+        # No old entry, or it cannot be moved: let put() publish as before.
+        pass
 
 
 def _get_or_build_npu_artifact(cache, filename, build, *, validate=None):
@@ -1012,6 +1017,7 @@ def _get_or_build_npu_artifact(cache, filename, build, *, validate=None):
         path = cached()
         if path is not None:
             return path
+        _retire_npu_artifact(cache, filename)
         return cache.put(build(), filename, binary=True)
 
 
@@ -1060,6 +1066,7 @@ def convert_sigtype_to_int(sigty: str):
         "fp32": 0,  # FLOAT
         "fp64": 11,  # DOUBLE
         "fp8e5": 35,  # FLOAT8_E5M2
+        "hif8": 34,  # ACL_HIFLOAT8
         "fp8e4nv": 36,  # FLOAT8_E4M3FN
     }
     if sigty not in MAP_SIGTYPE_TO_INT:
@@ -1211,11 +1218,6 @@ def cann_version_compile_args():
     if is_cann_version_at_least(9, 1, 0):
         return ["-DTRITON_CANN_910"]
     return []
-
-
-def triton_enable_libdevice_simt(arch: str = None) -> bool:
-    """Return whether the environment switch selects SIMT libdevice."""
-    return bool(os.getenv("TRITON_ENABLE_LIBDEVICE_SIMT", False)) and is_register_based_arch(arch)
 
 
 def get_cann_version_file_hash():

@@ -178,6 +178,12 @@ LogicalResult CloneOpsPass::cloneOpsInMainLoop(Operation *op) {
   return success();
 }
 
+static bool shouldEraseClonedHandshake(Operation *op) {
+  return isa<SyncBlockWaitOp>(op) || isa<SyncBlockSetOp>(op) ||
+         isa<hivm::FixpipeOp>(op) ||
+         (op->getNumResults() == 0 && isIfOpWithOnlySyncOps(op));
+}
+
 // Should an op be erased during cube cleanup? sameBlockIdExecAfter: per-block
 // same-block-id exec-after ops (sync filtered); erasedOps no longer pin ops.
 static bool shouldEraseOpForCube(
@@ -185,17 +191,6 @@ static bool shouldEraseOpForCube(
     const llvm::DenseMap<Operation *, llvm::SmallPtrSet<Operation *, 4>>
         &sameBlockIdExecAfter,
     const llvm::DenseSet<Operation *> &erasedOps) {
-  // Rule 1: SyncBlockWaitOp, SyncBlockSetOp, FixpipeOp -> directly erase,
-  // including when inter-core multi-buffering has already wrapped them in an
-  // scf.if picking the flag for this iteration's buffer half. Only scf.ifs
-  // that yield nothing qualify: the wrapper around a transfer op yields its
-  // result and is data, not a handshake.
-  if (isa<SyncBlockWaitOp>(op) || isa<SyncBlockSetOp>(op) ||
-      isa<hivm::FixpipeOp>(op) ||
-      (op->getNumResults() == 0 && isIfOpWithOnlySyncOps(op))) {
-    return true;
-  }
-
   auto opBlockId = getLoopDirectChildBlockId(op);
 
   // Rule 2: if op has results, check via SSA whether any result is used by a
@@ -290,13 +285,42 @@ static LogicalResult validateClonedSyncOpsErased(Block *bodyBlock) {
   return success();
 }
 
-// Cleans up cloned ops in a main-loop op. `bodyBlock` is only scanned after
-// cleanup; `mainLoopOp` goes to `memGraphFactory` to rebuild the mem graph.
+// Cleans up cloned ops in a main-loop op. `bodyBlock` is used for the Rule 1
+// pre-pass and the final validation; `mainLoopOp` goes to `memGraphFactory`
+// to rebuild the mem graph.
 static LogicalResult
 cleanupClonedOps(Operation *mainLoopOp, Block *bodyBlock,
                  llvm::DenseMap<int, SmallVector<Operation *>> &blockOps,
                  const SmallVector<int> &idsInOrder, bool isCube,
                  std::function<MemDepGraph(Operation *)> memGraphFactory) {
+  // Rule 1: SyncBlockWaitOp, SyncBlockSetOp, FixpipeOp -> directly erase.
+  // including when inter-core multi-buffering has already wrapped them in an
+  // scf.if picking the flag for this iteration's buffer half. Only scf.ifs
+  // that yield nothing qualify: the wrapper around a transfer op yields its
+  // result and is data, not a handshake.
+  // Must run before the MemoryDependenceGraph is built
+  if (isCube) {
+    SmallVector<Operation *> handshakesToErase;
+    for (Operation &op : bodyBlock->without_terminator()) {
+      if (op.hasAttr(CVPipeline::kClone) && shouldEraseClonedHandshake(&op)) {
+        handshakesToErase.push_back(&op);
+      }
+    }
+    for (Operation *op : handshakesToErase) {
+      op->erase();
+    }
+
+    // The captured blockOps vectors still point at the erased ops. Refresh
+    // them before the per-block cleanup; the block-id order itself is
+    // unchanged because every block keeps its original (non-clone) ops.
+    if (!handshakesToErase.empty()) {
+      blockOps.clear();
+      if (failed(collectOpsByBlockId(mainLoopOp, blockOps))) {
+        return failure();
+      }
+    }
+  }
+
   for (int i = idsInOrder.size() - 1; i >= 0; --i) {
     auto &curOps = blockOps[idsInOrder[i]];
     if (curOps.empty()) {

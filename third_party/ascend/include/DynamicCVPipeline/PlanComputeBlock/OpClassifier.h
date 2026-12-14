@@ -99,6 +99,9 @@ private:
 
   // Seed operations for CUBE upstream propagation
   llvm::SmallVector<Operation *> cubeSeeds;
+  // Casts represented by the producer's FIXPIPE must remain CUBE-only. Their
+  // downstream users define the CUBE-to-VECTOR boundary.
+  llvm::DenseSet<Operation *> fixpipeOutputCastOps;
   // if A*B+C's C from broadcast chain, they need to keep for Normalize.
   llvm::DenseSet<Operation *> inBroadcastChain;
 
@@ -115,7 +118,7 @@ private:
   int patternMatchCUBE();
 
   // Upstream pattern matching helpers
-  void matchToTensorPattern(Operation *def);
+  void matchLoadPattern(Operation *def);
   void matchTransposePattern(Operation *def);
   void matchFillPattern(Operation *def);
   void matchEmptyPattern(Operation *def);
@@ -124,8 +127,9 @@ private:
 
   // Downstream pattern matching helpers
   void matchStorePattern(Operation *user);
-  void matchExtractSlicePattern(Operation *user);
+  void matchExtractSlicePattern(Operation *user, bool sameBlock);
   void matchMaterializePattern(Operation *user);
+  void matchFixpipeOutputCastPatterns();
 
   // Propagate CUBE core type upstream
   int propagateCubeUpstream();
@@ -197,10 +201,13 @@ private:
   // Step 6: Handle CUBE_AND_VECTOR operations
   int handleCubeAndVector();
 
-  // Helper: split CUBE_AND_VECTOR operation into CUBE and VECTOR versions
+  // Splits a CUBE_AND_VECTOR operation into CUBE and VECTOR versions.
   void splitOperationForCubeAndVector(
       Operation *op, llvm::DenseSet<Operation *> &processedOps,
       llvm::DenseMap<Operation *, Operation *> &opToVectorClone);
+
+  // Step 7.5: Clone the single-fill zero-pad guard for the VECTOR side.
+  int repairSplitFillGuards();
 
   // Step 7: Process SCF yield results
   int handleSCFYield();

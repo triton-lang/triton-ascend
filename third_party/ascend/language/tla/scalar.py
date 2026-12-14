@@ -26,6 +26,7 @@ from triton.language.math import abs as _triton_abs
 
 from .core import buffer
 from .scope import _check_not_in_simd
+from .view import _check_scalar_int
 
 __all__ = [
     "load_scalar", "store_scalar", "select", "abs", "maximum", "minimum", "cast", "max_value", "cdiv", "infinity",
@@ -72,17 +73,34 @@ def _bypass_scalar_dcache(buf, bypass_dcache, name):
 
 
 @tl.builtin
-def load_scalar(buf, *, bypass_dcache=True, _semantic=None):
-    """Load the only element of a GM or UB buffer outside a SIMD VF.
+def load_scalar(buf, indices=None, *, bypass_dcache=True, _semantic=None):
+    """Load a singleton GM/UB view or an indexed i32 UB element.
 
-    GM reads bypass the Scalar DCache by default. UB reads are independent of
-    ``bypass_dcache``.
+    GM reads bypass the Scalar DCache by default.
     """
     _check_not_in_simd("tla.load_scalar", _semantic)
+    indices = tl._unwrap_if_constexpr(indices)
+    if indices is not None:
+        return _load_indexed_ub_scalar(buf, indices, _semantic)
     buf = _check_scalar_buffer(buf, "tla.load_scalar")
     bypass_dcache = _bypass_scalar_dcache(buf, bypass_dcache, "tla.load_scalar")
     handle = _semantic.builder.create_tla_load_scalar(buf.handle, bypass_dcache)
     return tl.tensor(handle, buf.dtype)
+
+
+def _load_indexed_ub_scalar(src, indices, _semantic):
+    if not isinstance(src, buffer) or src.space != "ub" or src.dtype != tl.int32:
+        raise TypeError("tla.load_scalar expects an int32 UB buffer")
+    indices = tuple(indices)
+    if len(indices) != len(src.shape):
+        raise ValueError("tla.load_scalar indices must match the source rank")
+    offsets = []
+    for index, extent in zip(indices, src.shape):
+        index = _check_scalar_int(index)
+        if not isinstance(index, tl.tensor) and extent is not None and not 0 <= index < extent:
+            raise ValueError("tla.load_scalar index is outside the source buffer")
+        offsets.append(_semantic.to_tensor(index).handle)
+    return tl.tensor(_semantic.builder.create_tla_load_indexed_scalar(src.handle, offsets), tl.int32)
 
 
 @tl.builtin

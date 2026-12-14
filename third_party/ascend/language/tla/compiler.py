@@ -186,9 +186,11 @@ def check_ttadapter(module):
     if len(entries) != 1:
         raise ValueError("expected exactly one public func.func kernel entry")
     entry = entries[0]
-    for key, value in (("global_kernel", "local"), ("parallel_mode", "simd")):
-        if entry.get_str_attr(key) != value:
-            raise ValueError(f"kernel entry must have {key} = {value!r}")
+    if entry.get_str_attr("global_kernel") != "local":
+        raise ValueError("kernel entry must have global_kernel = 'local'")
+    parallel = entry.get_str_attr("parallel_mode")
+    if parallel not in ("simd", "mix_simd_simt"):
+        raise ValueError(f"kernel entry has unsupported parallel_mode {parallel!r}")
     mix = entry.get_str_attr("mix_mode")
     if mix not in ("aiv", "mix"):
         raise ValueError(f"kernel entry mix_mode must be 'aiv' or 'mix', got {mix!r}")

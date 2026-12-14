@@ -71,12 +71,16 @@ from triton.language.core import (
 from triton.language.core import constexpr, program_id, range, static_assert, static_range
 
 from ._decorator import experimental
+from .sort import sort_f32_with_index
 from .core import AddressSpace, buffer, buffer_type, vector, vector_type
 from .scope import pipeline, scope
 from .alloc import alloc
 from .fill import fill
 from .dma import (
     L2CachePolicy,
+    PadMode,
+    EvictionPolicy,
+    StoreUB2GMParams,
     AtomicKind,
     UnitFlagMode,
     FixpipeDMAMode,
@@ -168,6 +172,9 @@ __all__ = [
     "static_range",
     "AddressSpace",
     "L2CachePolicy",
+    "PadMode",
+    "EvictionPolicy",
+    "StoreUB2GMParams",
     "AtomicKind",
     "UnitFlagMode",
     "FixpipeDMAMode",
@@ -205,6 +212,7 @@ __all__ = [
 
     # buffer alloc / view
     "alloc",
+    "sort_f32_with_index",
     "fill",
     "view",
     "subview",

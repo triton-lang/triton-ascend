@@ -116,9 +116,11 @@ __all__ = [
     "vgatherb",
     "vld",
     "vld2",
+    "vhistogram_u8",
     "vunpack",
     "vsts",
     "vscatter",
+    "vscatter16",
     "vsstb",
     "vsub",
     "vor",
@@ -1066,8 +1068,21 @@ def vld(ptr, index, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
     return vgather(ptr, index, mask=mask, mode=mode, _semantic=_semantic)
 
 
+def _vld2_offset_add(lhs, rhs, _semantic):
+    lhs, rhs = _unwrap_if_constexpr(lhs), _unwrap_if_constexpr(rhs)
+    for value in (lhs, rhs):
+        if isinstance(value, tensor):
+            if value.type.is_block() or not value.dtype.is_int():
+                raise TypeError("vld2 offsets must be scalar integers")
+        elif type(value) is not int:
+            raise TypeError("vld2 offsets must be scalar integers")
+    if type(lhs) is int and type(rhs) is int:
+        return lhs + rhs
+    return _semantic.add(_semantic.to_tensor(lhs), _semantic.to_tensor(rhs), False)
+
+
 @builtin
-def vld2(src, dist=LOAD_DIST.DINTLV_B16, off=None, _semantic=None) -> tuple[vector, vector]:
+def vld2(src, dist=LOAD_DIST.DINTLV_B16, off=None, _semantic=None, *, native=False) -> tuple[vector, vector]:
     """Load two contiguous registers and return their even/odd lanes.
 
     ``dist`` is a :class:`LOAD_DIST` member (default ``LOAD_DIST.DINTLV_B16``);
@@ -1076,6 +1091,9 @@ def vld2(src, dist=LOAD_DIST.DINTLV_B16, off=None, _semantic=None) -> tuple[vect
     contiguous one-dimensional UB buffer.
     ``off`` is an additional element offset. The complete two-register
     range must be readable; this load has no mask or address update.
+    Pass ``native=True`` to select Ascend950's dual-result instruction for
+    FP16, BF16, FP32 or 16-/32-bit integers. The default uses two loads and
+    a register deinterleave.
     """
     base = 0
     if isinstance(src, buffer_access):
@@ -1090,13 +1108,21 @@ def vld2(src, dist=LOAD_DIST.DINTLV_B16, off=None, _semantic=None) -> tuple[vect
     if bits not in (16, 32) or dist != f"DINTLV_B{bits}":
         raise ValueError("vld2 distribution must match 16/32-bit data")
     if off is not None:
-        base = base + off
+        base = _vld2_offset_add(base, off, _semantic)
     lanes = 2048 // bits
     offset = _unwrap_if_constexpr(base)
     if type(offset) is int and not 0 <= offset <= src.shape[0] - 2 * lanes:
         raise ValueError("vld2 range is outside the buffer")
+    native = _unwrap_if_constexpr(native)
+    if type(native) is not bool:
+        raise ValueError("vld2 native must be a compile-time bool")
+    if native:
+        ptr, indices = _resolve_base_and_indices(src, [base], _semantic)
+        even, odd = _semantic.builder.create_simd_vld2(ptr, indices, _elem_tag(src.dtype), lanes, dist)
+        result_type = vector_type(lanes, src.dtype)
+        return vector(even, result_type), vector(odd, result_type)
     a = vlds(src, [base], _semantic=_semantic)
-    b = vlds(src, [base + lanes], _semantic=_semantic)
+    b = vlds(src, [_vld2_offset_add(base, lanes, _semantic)], _semantic=_semantic)
     return vdintlv(a, b, _semantic=_semantic)
 
 
@@ -1135,6 +1161,25 @@ def _indexed_memory_base(ptr, op):
 
 
 @builtin
+def vhistogram_u8(labels, mask, *, cumulative=False, _semantic=None) -> vector:
+    """Count active byte labels in one 128-bin Ascend950 register histogram.
+
+    Pass one label in the low byte of each uint32 lane, with values from 0 to
+    127. The mask selects 32-bit lanes. With cumulative=True the result holds
+    inclusive prefix counts.
+    """
+    _require_vector(labels, "labels")
+    if labels.type != vector_type(64, tl.uint32):
+        raise ValueError("vhistogram_u8 requires 64 uint32 label lanes")
+    _check_mask(mask, 64)
+    cumulative = _unwrap_if_constexpr(cumulative)
+    if not isinstance(cumulative, bool):
+        raise TypeError("vhistogram_u8 cumulative must be a boolean")
+    handle = _semantic.builder.create_simd_histogram_u8(labels.handle, mask.handle, cumulative)
+    return vector(handle, vector_type(128, tl.uint16))
+
+
+@builtin
 def vscatter(src, dst, index, mask=None, _semantic=None):
     """Scatter a 32-bit register to UB using uint32 element indices.
 
@@ -1154,7 +1199,26 @@ def vscatter(src, dst, index, mask=None, _semantic=None):
 
 
 @builtin
-def vlds(ptr, offsets=None, *, dist=LOAD_DIST.NORM, elem=None, _semantic=None) -> vector:
+def vscatter16(src, dst, index, mask=None, _semantic=None):
+    """Scatter 128 integer halfwords to UB using unsigned element indices.
+
+    This instruction requires Ascend950. Active indices must be in bounds
+    and distinct. Use membar("VST_VLD") before a dependent vector load.
+    """
+    ptr, offsets = _indexed_memory_base(dst, "vscatter16")
+    _require_vector(src, "src")
+    _require_vector(index, "index")
+    if _elem_tag(ptr.dtype) != "i16" or src.type != vector_type(128, ptr.dtype):
+        raise ValueError("vscatter16 requires an int16 or uint16 register matching the buffer dtype")
+    if index.type != vector_type(128, tl.uint16):
+        raise ValueError("vscatter16 requires 128 uint16 element indices")
+    mask = _mask_for(mask, 128, _semantic)
+    base, indices = _resolve_base_and_indices(ptr, offsets, _semantic)
+    _semantic.builder.create_simd_vscatter(base, indices, index.handle, mask.handle, src.handle)
+
+
+@builtin
+def vlds(ptr, offsets=None, *, dist=LOAD_DIST.NORM, elem=None, unaligned=False, _semantic=None) -> vector:
     """
     Vector-register load from UB (``ave.hir.vload``).
 
@@ -1167,6 +1231,9 @@ def vlds(ptr, offsets=None, *, dist=LOAD_DIST.NORM, elem=None, _semantic=None) -
         accepted
     :param elem: result element dtype; defaults to the buffer element type.
         Use ``tl.float8e4nv`` (E4M3FN) for the packed FP8 profile.
+    :param unaligned: compile-time bool for Ascend950 FP16, BF16 or FP32
+        UB loads with ``dist="NORM"`` and the buffer element type. The
+        entire register must fit within the allocation.
     :return: full vector register (2048 bits, or 4096 bits for i64/u64)
     """
     if isinstance(ptr, buffer_access):
@@ -1180,12 +1247,21 @@ def vlds(ptr, offsets=None, *, dist=LOAD_DIST.NORM, elem=None, _semantic=None) -
     elem_tag = _elem_tag(elem_ty)
     lanes = _lanes_for(elem_tag)
     base, indices = _resolve_base_and_indices(ptr, offsets, _semantic)
-    handle = _semantic.builder.create_simd_vlds(base, indices, elem_tag, lanes, dist)
+    unaligned = _unwrap_if_constexpr(unaligned)
+    if type(unaligned) is not bool:
+        raise TypeError("vlds unaligned must be a compile-time bool")
+    if unaligned and (ptr.space != "ub" or elem_ty != ptr.dtype or elem_tag not in ("f16", "bf16", "f32")
+                      or dist != "NORM"):
+        raise ValueError("unaligned vlds requires NORM and matching FP16, BF16 or FP32 UB types")
+    builder = _semantic.builder
+    handle = builder.create_simd_vlds(base, indices, elem_tag, lanes, dist)
+    if unaligned:
+        handle.set_attr("ave.unaligned_ub_access", builder.parse_attr("#ave.unaligned_ub_access"))
     return vector(handle, vector_type(lanes, elem_ty))
 
 
 @builtin
-def vsts(ptr, offsets_or_val, val=None, *, dist=None, mask=None, _semantic=None):
+def vsts(ptr, offsets_or_val, val=None, *, dist=None, mask=None, unaligned_count=None, _semantic=None):
     """
     Vector-register masked store to UB (``ave.hir.masked_store``).
 
@@ -1197,6 +1273,10 @@ def vsts(ptr, offsets_or_val, val=None, *, dist=None, mask=None, _semantic=None)
     :param val: vector register to store
     :param dist: store distribution; defaults to ``NORM_B32``
     :param mask: predicate vector; defaults to an all-true ``pge <ALL>`` mask
+    :param unaligned_count: compile-time prefix length from 1 to the number of
+        lanes, for Ascend950 FP16, BF16 or FP32 UB stores. Supply the
+        corresponding NORM_B16 or NORM_B32 distribution. Mutually exclusive
+        with mask. The complete prefix must fit within the allocation.
     """
     if isinstance(ptr, buffer_access):
         ptr, offsets = ptr.buffer, list(ptr.indices)
@@ -1213,10 +1293,22 @@ def vsts(ptr, offsets_or_val, val=None, *, dist=None, mask=None, _semantic=None)
     if dist is None:
         dist = "NORM_B32"
     ss.check_dist(dist, ss.STORE_DISTS, "vsts")
+    unaligned_count = _unwrap_if_constexpr(unaligned_count)
+    base, indices = _resolve_base_and_indices(ptr, offsets, _semantic)
+    if unaligned_count is not None:
+        if type(unaligned_count) is not int or not 1 <= unaligned_count <= val_lanes:
+            raise ValueError("vsts unaligned_count must be a positive compile-time lane count")
+        if mask is not None:
+            raise ValueError("vsts unaligned_count and mask are mutually exclusive")
+        tag = _elem_tag(val.dtype)
+        if (ptr.space != "ub" or val.dtype != ptr.dtype or tag not in ("f16", "bf16", "f32")
+                or dist != ("NORM_B32" if tag == "f32" else "NORM_B16")):
+            raise ValueError("unaligned vsts requires a matching normal FP16, BF16 or FP32 UB store")
+        _semantic.builder.create_simd_vstu(base, indices, val.handle, dist, unaligned_count)
+        return
     if mask is None:
         mask = _all_mask(val_lanes, _semantic)
     _check_mask(mask, val_lanes)
-    base, indices = _resolve_base_and_indices(ptr, offsets, _semantic)
     _semantic.builder.create_simd_vsts(base, indices, val.handle, mask.handle, dist)
 
 
@@ -2796,6 +2888,8 @@ def vcvt(src: vector, target_dtype, mask: vector = None, round: tl.constexpr = R
     out_name = str(_unwrap_if_constexpr(target_dtype))
     out_unsigned = out_name in _UNSIGNED_SPELLINGS
     if src_float and out_float:
+        if src_tag == "f16" and out_tag == "bf16" and (round_s != ROUND.R or part_s != PART.EVEN):
+            raise ValueError("FP16 to BF16 vcvt requires ROUND.R and PART.EVEN")
         kind = "truncf" if out_bits < src_bits else "extf"
     elif not src_float and out_float:
         kind = "u2f" if _is_unsigned(src.dtype) else "s2f"

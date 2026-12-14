@@ -91,7 +91,20 @@ public:
       target.setArgAttrs(i + 2, attrs);
     target->setAttr("global_kernel", rewriter.getStringAttr("local"));
     target->setAttr("mix_mode", rewriter.getStringAttr("aiv"));
-    target->setAttr("parallel_mode", rewriter.getStringAttr("simd"));
+    // The launcher needs the mixed mode to request dynamic UB for SIMT VFs.
+    const bool usesSIMT =
+        source
+            .walk([](Operation *op) {
+              auto mode =
+                  op->getAttrOfType<hivm::VFModeAttr>(hivm::VFModeAttr::name);
+              if (mode && (mode.getValue() == hivm::VFMode::SIMT ||
+                           mode.getValue() == hivm::VFMode::MIX))
+                return WalkResult::interrupt();
+              return WalkResult::advance();
+            })
+            .wasInterrupted();
+    target->setAttr("parallel_mode", rewriter.getStringAttr(
+                                         usesSIMT ? "mix_simd_simt" : "simd"));
     target->setAttr("SyncBlockLockArgIdx", rewriter.getI64IntegerAttr(0));
     target->setAttr("WorkspaceArgIdx", rewriter.getI64IntegerAttr(1));
 

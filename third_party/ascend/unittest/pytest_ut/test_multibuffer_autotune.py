@@ -68,6 +68,7 @@ def tuning(monkeypatch):
     _load_definitions(BACKEND / "runtime/autotuner.py", names, namespace)
     namespace["_get_constexpr_candidates_from_fn"] = lambda _fn: []
     namespace["get_byte_per_numel"] = lambda _dtype: 4
+    namespace["knobs"] = SimpleNamespace(ascend=SimpleNamespace(use_reliable_bench=False))
     tree = ast.parse((BACKEND / "runtime/autotuner.py").read_text())
     tuner = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "AutoTilingTuner")
     generate = next(node for node in tuner.body if getattr(node, "name", None) == "generate_key_and_configs")

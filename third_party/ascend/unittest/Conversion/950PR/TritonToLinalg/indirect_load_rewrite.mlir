@@ -29,7 +29,7 @@
 // covered at the Graph compatibility boundary.
 // SLS-INSPECT: IR Dump After {{.*}}LayoutMemoryCompatibilityPass{{.*}}
 // SLS-INSPECT: tt.func public @addptr_stride4_masked_single_tile
-// SLS-INSPECT: ascend.indirect_load {{.*}} {RewrittenByStridedLoadStoreRewrite, isVolatile = false}
+// SLS-INSPECT: ascend.unstructured_load {{.*}} {RewrittenByStridedLoadStoreRewrite, isVolatile = false}
 // SLS-INSPECT: IR Dump After TritonToLinalg
 // SLS-INSPECT: func.func @addptr_stride4_masked_single_tile
 // SLS-INSPECT: call @triton_indirect_load
@@ -59,7 +59,7 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
 // -----
 // V1 rank-1 hit (AddPtr, static power-of-two stride 4, masked single tile):
 // The structured strided-copy route would create a dynamic boundary size that
-// can become zero for over-launched programs. Route to indirect_load instead.
+// can become zero for over-launched programs. Route to unstructured_load instead.
 // CHECK-LABEL: func.func @addptr_stride4_masked_single_tile
 // CHECK-SAME: parallel_mode = "mix_simd_simt"
 // CHECK: call @triton_indirect_load(%{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}) {isVolatile = false} : (memref<?xf16>, tensor<1024xi64>, tensor<1024xi1>, tensor<1024xf16>) -> tensor<1024xf16>

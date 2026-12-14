@@ -604,9 +604,9 @@ static bool isSIMTOp(Operation *op) {
   }
 
   return isa<triton::ascend::IndexPutOp, triton::ascend::GatherOutToUbOp,
-             triton::ascend::ScatterUbToOutOp, triton::ascend::IndirectLoadOp,
+             triton::ascend::ScatterUbToOutOp, triton::ascend::UnstructuredLoadOp,
              triton::ascend::StrideLoadOp, triton::ascend::StrideStoreOp,
-             triton::ascend::IndirectStoreOp>(op);
+             triton::ascend::UnstructuredStoreOp>(op);
 }
 
 // Inspect the input before normalization: implicit-permute and load lowering
@@ -1173,7 +1173,7 @@ static void addMemoryConversionLegalities(ConversionTarget &target,
   // earlier pass has already adapted the pointer operand to a memref.
   target.addIllegalOp<
       triton::LoadOp, triton::StoreOp, triton::AtomicRMWOp, triton::AtomicCASOp,
-      triton::ascend::IndirectLoadOp, triton::ascend::IndirectStoreOp,
+      triton::ascend::UnstructuredLoadOp, triton::ascend::UnstructuredStoreOp,
       triton::ascend::StrideLoadOp, triton::ascend::StrideStoreOp,
       triton::ascend::GatherOutToUbOp, triton::ascend::ScatterUbToOutOp,
       triton::ascend::IndexSelectSimdOp, triton::ascend::IndexPutOp>();
@@ -1548,7 +1548,7 @@ public:
     rewriter.setInsertionPoint(nextAddPtr);
     Value combinedOffset = rewriter.create<arith::AddIOp>(
         nextAddPtr.getLoc(), op.getOffset(), nextAddPtr.getOffset());
-    rewriter.create<triton::ascend::IndirectStoreOp>(
+    rewriter.create<triton::ascend::UnstructuredStoreOp>(
         store.getLoc(), baseSplat.getSrc(), combinedOffset, store.getValue(),
         store.getMask());
     rewriter.eraseOp(store);

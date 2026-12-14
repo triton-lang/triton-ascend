@@ -2,7 +2,7 @@
 
 // An explicit volatile load must retain that property in indirect lowering.
 // CHECK-LABEL: sym_name = "volatile_indirect_load"
-// CHECK: "ascend.indirect_load"{{.*}}isVolatile = true
+// CHECK: "ascend.unstructured_load"{{.*}}isVolatile = true
 tt.func @volatile_indirect_load(%src: !tt.ptr<i8>, %n: i32, %stride: i32) -> tensor<4x8xi8> {
   %rows = tt.make_range {start = 0 : i32, end = 4 : i32} : tensor<4xi32>
   %cols = tt.make_range {start = 0 : i32, end = 8 : i32} : tensor<8xi32>
@@ -23,7 +23,7 @@ tt.func @volatile_indirect_load(%src: !tt.ptr<i8>, %n: i32, %stride: i32) -> ten
 
 // A read-only load without an explicit volatile flag retains its normal form.
 // CHECK-LABEL: sym_name = "ordinary_indirect_load"
-// CHECK: "ascend.indirect_load"{{.*}}isVolatile = false
+// CHECK: "ascend.unstructured_load"{{.*}}isVolatile = false
 tt.func @ordinary_indirect_load(%src: !tt.ptr<i8>, %n: i32, %stride: i32) -> tensor<4x8xi8> {
   %rows = tt.make_range {start = 0 : i32, end = 4 : i32} : tensor<4xi32>
   %cols = tt.make_range {start = 0 : i32, end = 8 : i32} : tensor<8xi32>

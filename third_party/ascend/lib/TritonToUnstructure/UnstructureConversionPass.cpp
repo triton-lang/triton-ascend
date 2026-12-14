@@ -418,7 +418,7 @@ LogicalResult tryRewriteIndirectFastPath(MemAccOpTy op, Location loc,
     Value mask = op.getMask();
     Value other = op.getOther();
     auto resultType = op.getType();
-    auto indirect = rewriter.create<triton::ascend::IndirectLoadOp>(
+    auto indirect = rewriter.create<triton::ascend::UnstructuredLoadOp>(
         loc, resultType, srcPtr, ptrOffset, mask, other,
         op.getIsVolatile() ||
             ConverterUtils::requiresVolatileIndirectLoad(op.getPtr(), op));
@@ -451,7 +451,7 @@ LogicalResult tryRewriteIndirectFastPath(MemAccOpTy op, Location loc,
         srcPtr = bitcastOp.getSrc();
       }
     }
-    auto indirect = rewriter.create<triton::ascend::IndirectStoreOp>(
+    auto indirect = rewriter.create<triton::ascend::UnstructuredStoreOp>(
         loc, srcPtr, ptrOffset, value, mask);
     rewriter.eraseOp(op);
     LLVM_DEBUG({

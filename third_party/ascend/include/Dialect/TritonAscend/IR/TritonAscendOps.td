@@ -366,7 +366,7 @@ def StrideStoreOp : TT_Ascend_Op<"stride_store", [
 //
 // Built-in: UnstructuredLoad Op
 //
-def IndirectLoadOp : TT_Ascend_Op<"indirect_load", [
+def UnstructuredLoadOp : TT_Ascend_Op<"unstructured_load", [
   MemoryEffects<[MemRead<GlobalMemory>]>,
   AttrSizedOperandSegments
 ]> {
@@ -412,7 +412,7 @@ def IndirectLoadOp : TT_Ascend_Op<"indirect_load", [
 // Built-in: StrideLoad Op
 //
 
-def IndirectStoreOp : TT_Ascend_Op<"indirect_store", [
+def UnstructuredStoreOp : TT_Ascend_Op<"unstructured_store", [
   MemoryEffects<[MemWrite<GlobalMemory>]>
 ]> {
   let summary = "Built-in: indirect store from UB using per-element offsets with optional mask/other";

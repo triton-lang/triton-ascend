@@ -566,7 +566,7 @@ LogicalResult ScatterUbToOutConverter::matchAndRewrite(
 }
 
 LogicalResult IndirectLoadConverter::matchAndRewrite(
-    triton::ascend::IndirectLoadOp op, OpAdaptor adaptor,
+    triton::ascend::UnstructuredLoadOp op, OpAdaptor adaptor,
     ConversionPatternRewriter &rewriter) const {
   auto loc = op.getLoc();
 
@@ -735,7 +735,7 @@ LogicalResult StrideStoreConverter::matchAndRewrite(
 }
 
 LogicalResult IndirectStoreConverter::matchAndRewrite(
-    triton::ascend::IndirectStoreOp op, OpAdaptor adaptor,
+    triton::ascend::UnstructuredStoreOp op, OpAdaptor adaptor,
     ConversionPatternRewriter &rewriter) const {
   auto loc = op.getLoc();
 

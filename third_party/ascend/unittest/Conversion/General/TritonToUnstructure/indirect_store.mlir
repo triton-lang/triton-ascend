@@ -1,7 +1,7 @@
 // RUN: triton-opt --triton-to-structured '--discrete-mask-access-conversion=compile-on-910-95=True compile-mode=simd_simt_template' '--triton-to-unstructure=compile-on-910-95=True compile-mode=simd_simt_template' %s --split-input-file | FileCheck %s
 // RUN: triton-opt '--triton-to-unstructure=compile-on-910-95=True compile-mode=simd_simt_template' '--triton-to-linalg=compile-on-910-95=True compile-mode=simd_simt_template' --split-input-file %s | FileCheck %s --check-prefix=LINALG
 
-// tt.store -> ascend.indirect_store
+// tt.store -> ascend.unstructured_store
 tt.func public @triton_indirect_store_kernel(%arg0: !tt.ptr<f32>, %arg1: !tt.ptr<i64>, %arg2: !tt.ptr<f32>, %arg3: i32) attributes {noinline = false} {
   %cst = arith.constant dense<32> : tensor<8x1xi32>
   %c8_i32 = arith.constant 8 : i32
@@ -38,16 +38,16 @@ tt.func public @triton_indirect_store_kernel(%arg0: !tt.ptr<f32>, %arg1: !tt.ptr
 }
 
 // CHECK-LABEL:     tt.func public @triton_indirect_store_kernel(
-// CHECK:           ascend.indirect_store {{.*}} : <f32>, {{.*}} : tensor<8x32xi64>, {{.*}} : tensor<8x32xf32>
+// CHECK:           ascend.unstructured_store {{.*}} : <f32>, {{.*}} : tensor<8x32xi64>, {{.*}} : tensor<8x32xf32>
 // CHECK:           tt.return
 // CHECK:         }
 
-// tt.int_to_ptr + tt.store -> ascend.indirect_store with the original pointer.
+// tt.int_to_ptr + tt.store -> ascend.unstructured_store with the original pointer.
 // TritonToLinalg materializes the pointer at the indirect-store consumer.
 // CHECK-LABEL:     tt.func public @triton_indirect_store_int_to_ptr_kernel(
 // CHECK:           %[[BASE:.*]] = tt.int_to_ptr {{.*}} : i64 -> !tt.ptr<f32>
 // CHECK-NOT:       tt.addptr %[[BASE]]
-// CHECK:           ascend.indirect_store %[[BASE]] : <f32>, {{.*}} : tensor<8xi64>, {{.*}} : tensor<8xf32>
+// CHECK:           ascend.unstructured_store %[[BASE]] : <f32>, {{.*}} : tensor<8xi64>, {{.*}} : tensor<8xf32>
 // CHECK:           tt.return
 // CHECK:         }
 

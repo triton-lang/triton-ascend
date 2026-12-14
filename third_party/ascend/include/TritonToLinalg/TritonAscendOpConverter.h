@@ -111,15 +111,15 @@ private:
 };
 
 class IndirectLoadConverter
-    : public OpConversionPattern<triton::ascend::IndirectLoadOp> {
+    : public OpConversionPattern<triton::ascend::UnstructuredLoadOp> {
 public:
   IndirectLoadConverter(MLIRContext *context, const MemoryPointerInfos &infos,
                         PatternBenefit benefit = PatternBenefit(1))
-      : OpConversionPattern<triton::ascend::IndirectLoadOp>(context, benefit),
+      : OpConversionPattern<triton::ascend::UnstructuredLoadOp>(context, benefit),
         pointerInfos(infos) {}
 
   LogicalResult
-  matchAndRewrite(triton::ascend::IndirectLoadOp op, OpAdaptor adaptor,
+  matchAndRewrite(triton::ascend::UnstructuredLoadOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override;
 
 private:
@@ -162,15 +162,15 @@ private:
 };
 
 class IndirectStoreConverter
-    : public OpConversionPattern<triton::ascend::IndirectStoreOp> {
+    : public OpConversionPattern<triton::ascend::UnstructuredStoreOp> {
 public:
   IndirectStoreConverter(MLIRContext *context, const MemoryPointerInfos &infos,
                          PatternBenefit benefit = PatternBenefit(1))
-      : OpConversionPattern<triton::ascend::IndirectStoreOp>(context, benefit),
+      : OpConversionPattern<triton::ascend::UnstructuredStoreOp>(context, benefit),
         pointerInfos(infos) {}
 
   LogicalResult
-  matchAndRewrite(triton::ascend::IndirectStoreOp op, OpAdaptor adaptor,
+  matchAndRewrite(triton::ascend::UnstructuredStoreOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override;
 
 private:

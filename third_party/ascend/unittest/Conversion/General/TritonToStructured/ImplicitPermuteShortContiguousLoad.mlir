@@ -37,10 +37,10 @@ module {
   }
 
   // A full 64-byte row is eligible even with a data-dependent column index.
-  // CHECK-LABEL: tt.func public @indirect_load
+  // CHECK-LABEL: tt.func public @unstructured_load
   // CHECK: tt.load {{.*}} : tensor<8x16x!tt.ptr<f32>>
   // CHECK: tt.trans {{.*}}implicit_load_permute{{.*}}tensor<8x16xf32> -> tensor<16x8xf32>
-  tt.func public @indirect_load(%base: !tt.ptr<f32>, %indices: !tt.ptr<i32>) -> tensor<16x8xf32> {
+  tt.func public @unstructured_load(%base: !tt.ptr<f32>, %indices: !tt.ptr<i32>) -> tensor<16x8xf32> {
     %r = tt.make_range {start = 0 : i32, end = 8 : i32} : tensor<8xi32>
     %p = tt.splat %indices : !tt.ptr<i32> -> tensor<8x!tt.ptr<i32>>
     %iptr = tt.addptr %p, %r : tensor<8x!tt.ptr<i32>>, tensor<8xi32>

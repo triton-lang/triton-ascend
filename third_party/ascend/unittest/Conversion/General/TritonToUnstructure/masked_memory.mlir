@@ -13,7 +13,7 @@
 // INDIRECT: %[[OTHER:.*]] = arith.constant dense<7.000000e+00> : tensor<4xf32>
 // INDIRECT: %[[ENABLED:.*]] = arith.cmpi slt,
 // INDIRECT: %[[MASK:.*]] = tt.splat %[[ENABLED]] : i1 -> tensor<4xi1>
-// INDIRECT: %[[VALUE:.*]] = ascend.indirect_load %[[INPUT]] : <f32>, %[[OFFSET]] : tensor<4xi64>, %[[MASK]] : tensor<4xi1>, %[[OTHER]] : tensor<4xf32>
+// INDIRECT: %[[VALUE:.*]] = ascend.unstructured_load %[[INPUT]] : <f32>, %[[OFFSET]] : tensor<4xi64>, %[[MASK]] : tensor<4xi1>, %[[OTHER]] : tensor<4xf32>
 // INDIRECT: tt.store %{{.*}}, %[[VALUE]] : tensor<4x!tt.ptr<f32>>
 // INDIRECT: tt.return
 

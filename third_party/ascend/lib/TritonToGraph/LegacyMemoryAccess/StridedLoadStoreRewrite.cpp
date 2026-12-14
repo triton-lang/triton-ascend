@@ -662,7 +662,7 @@ static DenseI64ArrayAttr getAllUnstructuredDims(RankedTensorType tensorType,
   return rewriter.getDenseI64ArrayAttr(dimensions);
 }
 
-// Build the padding "other" tensor for ascend.indirect_load. Honours
+// Build the padding "other" tensor for ascend.unstructured_load. Honours
 // PaddingOption::PAD_NAN for float element types; otherwise (including
 // PAD_ZERO or unspecified) returns a zero-splat tensor of `resultType`.
 // Returns null if PAD_NAN is requested but the element type is not float
@@ -805,12 +805,14 @@ static LogicalResult tryRewriteAddPtrLoad(triton::LoadOp op,
   offsetTensor =
       addScalarOffsetToTensor(offsetTensor, scalarOffset, loc, rewriter);
 
-  auto unstructuredLoad = rewriter.create<triton::ascend::IndirectLoadOp>(
-      loc, resultType, src, offsetTensor, op.getMask(), op.getOther());
+  auto unstructuredLoad = rewriter.create<triton::ascend::UnstructuredLoadOp>(
+      loc, resultType, src, offsetTensor, op.getMask(), op.getOther(),
+      rewriter.getBoolAttr(
+          ConverterUtils::requiresVolatileIndirectLoad(op.getPtr(), op)));
   unstructuredLoad->setAttr(RewrittenByStridedLoadStoreRewriteTAG,
                             UnitAttr::get(rewriter.getContext()));
 
-  logMatch(loc, "AddPtr", "tt.load -> ascend.indirect_load", lastStride);
+  logMatch(loc, "AddPtr", "tt.load -> ascend.unstructured_load", lastStride);
   rewriter.replaceOp(op, unstructuredLoad.getResult());
   return success();
 }
@@ -1002,16 +1004,18 @@ static LogicalResult tryRewriteBlockPtrLoad(triton::LoadOp op,
     }
   }
 
-  // ---- Emit ascend.indirect_load ----
-  auto unstructuredLoad = rewriter.create<triton::ascend::IndirectLoadOp>(
-      loc, resultType, src, offsetTensor, mask, other);
+  // ---- Emit ascend.unstructured_load ----
+  auto unstructuredLoad = rewriter.create<triton::ascend::UnstructuredLoadOp>(
+      loc, resultType, src, offsetTensor, mask, other,
+      rewriter.getBoolAttr(
+          ConverterUtils::requiresVolatileIndirectLoad(op.getPtr(), op)));
   unstructuredLoad->setAttr(RewrittenByStridedLoadStoreRewriteTAG,
                             UnitAttr::get(rewriter.getContext()));
 
   logMatch(loc,
            llvm::Twine("BlockPtr") + (advance ? "+Advance" : "") +
                (boundaryCheck.empty() ? "" : "+Boundary"),
-           "tt.load -> ascend.indirect_load", lastStride);
+           "tt.load -> ascend.unstructured_load", lastStride);
   rewriter.replaceOp(op, unstructuredLoad.getResult());
   return success();
 }
@@ -1124,12 +1128,12 @@ static LogicalResult tryRewriteAddPtrStore(triton::StoreOp op,
   offsetTensor =
       addScalarOffsetToTensor(offsetTensor, scalarOffset, loc, rewriter);
 
-  auto unstructuredStore = rewriter.create<triton::ascend::IndirectStoreOp>(
+  auto unstructuredStore = rewriter.create<triton::ascend::UnstructuredStoreOp>(
       loc, src, offsetTensor, op.getValue(), op.getMask());
   unstructuredStore->setAttr(RewrittenByStridedLoadStoreRewriteTAG,
                              UnitAttr::get(rewriter.getContext()));
 
-  logMatch(loc, "AddPtr", "tt.store -> ascend.indirect_store", lastStride);
+  logMatch(loc, "AddPtr", "tt.store -> ascend.unstructured_store", lastStride);
   rewriter.eraseOp(op);
   return success();
 }
@@ -1282,7 +1286,7 @@ static LogicalResult tryRewriteBlockPtrStore(triton::StoreOp op,
                 : boundaryMask;
   }
 
-  auto unstructuredStore = rewriter.create<triton::ascend::IndirectStoreOp>(
+  auto unstructuredStore = rewriter.create<triton::ascend::UnstructuredStoreOp>(
       loc, src, offsetTensor, op.getValue(), mask);
   unstructuredStore->setAttr(RewrittenByStridedLoadStoreRewriteTAG,
                              UnitAttr::get(rewriter.getContext()));
@@ -1290,7 +1294,7 @@ static LogicalResult tryRewriteBlockPtrStore(triton::StoreOp op,
   logMatch(loc,
            llvm::Twine("BlockPtr") + (advance ? "+Advance" : "") +
                (boundaryCheck.empty() ? "" : "+Boundary"),
-           "tt.store -> ascend.indirect_store", lastStride);
+           "tt.store -> ascend.unstructured_store", lastStride);
   rewriter.eraseOp(op);
   return success();
 }

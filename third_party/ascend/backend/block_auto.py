@@ -5,6 +5,18 @@ import hashlib
 from pathlib import Path
 import tempfile
 
+from .block_batching_worker import _CACHEABLE_DECLINES, _DETERMINISTIC_MODEL_LIMITS, _cacheable_decline
+
+# These proofs can depend on the requested grid, axis or layout. Only the
+# full selection key captures that context. Keep the launch fast path stricter.
+_SELECTION_DECLINES = _CACHEABLE_DECLINES | frozenset("""
+CV_BATCH_REDUCTION_MASK_NOT_PROVEN CV_SPATIAL_UNIFORM_VALUE_NOT_PROVEN
+LOOP_POINTWISE_MEMORY_VIEW_REQUIRED UNPROVEN_MEMORY_NONINTERFERENCE UNPROVEN_POSITIVE_LOOP_STEP
+UNSUPPORTED_EFFECT UNSUPPORTED_EXTERNAL_FUNCTION UNSUPPORTED_OPERATION_ATTRIBUTE UNSUPPORTED_REDUCTION_TYPE
+VV_MULTI_AXIS_REDUCTION_NOT_SUPPORTED VV_POINTWISE_MEMORY_VIEW_REQUIRED VV_SCAN_DOMAIN_NOT_SUPPORTED
+VV_SYMBOLIC_LAYOUT_NOT_PROVEN
+""".split())
+
 
 class _NotApplicable(ValueError):
     """A modeled compiler decline, not an unexpected frontend error."""
@@ -16,34 +28,37 @@ class _SelectionMiss(Exception):
 
 def _cacheable_candidate(row):
     """Whether this candidate reaches the same outcome on the same inputs."""
-    from .block_batching_worker import _CACHEABLE_DECLINES, _DETERMINISTIC_MODEL_LIMITS
     status = row.get("status")
     if status in ("TTIR_COST_ESTIMATED", "AUTO_POLICY_EXCLUDED"):
         return True
     # _NotApplicable carries a modeled decline reason, never a frontend crash.
     if status == "COMPILE_REJECTED":
-        return row.get("error") in _CACHEABLE_DECLINES
+        return row.get("error") in _SELECTION_DECLINES
     # A limit of the cost model is a property of the TTIR, and the request
     # identity already covers the backend revision that model ships with.
     if status == "TTIR_MODEL_UNSUPPORTED":
-        return row.get("error") in _DETERMINISTIC_MODEL_LIMITS
+        return (row.get("model_limit") == "UNSUPPORTED_OPERATION" or row.get("error") in _DETERMINISTIC_MODEL_LIMITS)
     return False
 
 
 def _cacheable_selection(report):
-    from .block_batching_worker import _cacheable_decline
     selection = report["selection"]
     # A decision persists when every outcome behind it reproduces, not only
     # when the model priced everything. A kernel the model cannot price is a
     # stable fact about that kernel, so each process rediscovering it buys
     # nothing. Resource limits and abnormal exits still arrive as a
     # failure_kind and stay retryable.
-    return (not selection.get("failure_kind")
-            and all(_cacheable_candidate(row) for row in selection["candidates"].values()) and all(
-                _cacheable_decline({k: v
-                                    for k, v in decline.items()
-                                    if k not in ("factor", "axis")})
-                for decline in report["plan"].get("declines", ())))
+    if selection.get("failure_kind") or selection.get("compile_rejections"):
+        return False
+    candidates = selection["candidates"]
+    if selection.get("selected_key") not in candidates or not all(
+            _cacheable_candidate(row) for row in candidates.values()):
+        return False
+    for decline in report["plan"].get("declines", ()):
+        payload = {k: v for k, v in decline.items() if k not in ("factor", "axis")}
+        if not _cacheable_decline(payload, reasons=_SELECTION_DECLINES):
+            return False
+    return True
 
 
 class _SelectionCache:

@@ -41,25 +41,25 @@ Minimum hardware configuration: 32 GB memory per card (recommended)
 
 Determine and install the CANN, Python, and TorchNPU software versions. For the driver and firmware installation, you can refer to [CANN Quick Installation](https://www.hiascend.com/cann/download) on the Huawei Ascend community official website. For complete torch_npu installation instructions, see the [PyTorch Installation Guide](https://github.com/Ascend/pytorch/blob/master/docs/zh/installation_guide/quick_install.md).
 
-- CANN version: 9.2.0
-- Python version: 3.11 (recommended; supported range: 3.10-3.13)
-- TorchNPU version: 2.10.0.post7
+- CANN version: 9.3.0
+- Python version: 3.11 (recommended; supported range: 3.10-3.14)
+- TorchNPU version: 2.10.0.post8
 
 After CANN is installed, run the following command to install torch_npu (it installs the matching PyTorch version automatically):
 
 ```bash
-pip install torch_npu==2.10.0.post7
+pip install torch_npu==2.10.0.post8
 ```
 
 If torch_npu cannot be found in the default source, install it from the Huawei Cloud mirror:
 
 ```bash
-pip install torch_npu==2.10.0.post7 --extra-index-url=https://repo.huaweicloud.com/repository/pypi/simple
+pip install torch_npu==2.10.0.post8 --extra-index-url=https://repo.huaweicloud.com/repository/pypi/simple
 ```
 
 > If the torch_npu installation fails, see Question 1 in the [Installation FAQ](./installation_guide.md#installation-faq).
 
-Note: The torch_npu version must match the CANN and Python versions (2.10.0.post7 is currently recommended). For more compatibility relationships, please refer to the [Version Description Table](./release_note.md#version-compatibility-matrix).
+Note: The torch_npu version must match the CANN and Python versions (2.10.0.post8 is currently recommended). For more compatibility relationships, please refer to the [Version Description Table](./release_note.md#version-compatibility-matrix).
 
 Once installed, verify the environment is available. The path to `set_env.sh` depends on where CANN is installed: the examples below use the default root install path `/usr/local/Ascend/ascend-toolkit`; for non-root installations the default is `$HOME/Ascend/ascend-toolkit`. Replace the path if CANN is installed elsewhere.
 
@@ -77,7 +77,7 @@ The expected output is `True`. If you get an `ImportError` or `False`, check the
 ## Quick Installation
 
 ```bash
-pip install triton-ascend --extra-index-url=https://mirrors.huaweicloud.com/ascend/repos/pypi
+pip install triton-ascend
 ```
 
 > If no version is specified, the latest version is installed. For a specific version and compatibility requirements, see [Quick Installation](./installation_guide.md#quick-installation).

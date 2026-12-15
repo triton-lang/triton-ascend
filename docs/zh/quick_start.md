@@ -41,25 +41,25 @@
 
 确定CANN、Python和TorchNPU软件版本并安装。其中，可以参考华为昇腾社区官网《[CANN快速安装](https://www.hiascend.com/cann/download)》完成驱动与固件安装。TorchNPU的完整安装方法请参考华为昇腾社区官网[《PyTorch安装指南》](https://github.com/Ascend/pytorch/blob/master/docs/zh/installation_guide/quick_install.md)。
 
-- CANN版本：9.2.0
-- Python版本：3.11（推荐配套版本；支持范围3.10-3.13）
-- TorchNPU版本：2.10.0.post7
+- CANN版本：9.3.0
+- Python版本：3.11（推荐配套版本；支持范围3.10-3.14）
+- TorchNPU版本：2.10.0.post8
 
 在CANN安装完成后，执行以下命令安装torch_npu（该命令会自动安装对应版本的PyTorch）：
 
 ```bash
-pip install torch_npu==2.10.0.post7
+pip install torch_npu==2.10.0.post8
 ```
 
 如果默认源找不到torch_npu，可使用华为云镜像安装：
 
 ```bash
-pip install torch_npu==2.10.0.post7 --extra-index-url=https://repo.huaweicloud.com/repository/pypi/simple
+pip install torch_npu==2.10.0.post8 --extra-index-url=https://repo.huaweicloud.com/repository/pypi/simple
 ```
 
 > torch_npu安装报错时，见[安装常见问题](./installation_guide.md#installation-faq)问题一。
 
-注：torch_npu版本需与CANN、Python版本配套（当前推荐2.10.0.post7），更多配套关系请参考[版本说明表](./release_note.md#version-compatibility-matrix)。
+注：torch_npu版本需与CANN、Python版本配套（当前推荐2.10.0.post8），更多配套关系请参考[版本说明表](./release_note.md#version-compatibility-matrix)。
 
 安装完成后确认环境可用。`set_env.sh`的路径取决于CANN的安装位置：下面以root用户默认安装路径`/usr/local/Ascend/ascend-toolkit`为例；普通用户默认在`$HOME/Ascend/ascend-toolkit`下，自定义安装请替换为实际路径。
 
@@ -77,7 +77,7 @@ python3 -c "import torch, torch_npu; print(torch.npu.is_available())"
 ## 快速安装
 
 ```bash
-pip install triton-ascend --extra-index-url=https://mirrors.huaweicloud.com/ascend/repos/pypi
+pip install triton-ascend
 ```
 
 > 未指定版本号时默认安装最新版本；指定版本和配套要求见[快速安装](./installation_guide.md#quick-installation)。

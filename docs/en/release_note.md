@@ -8,6 +8,7 @@ The branch cut date is when a release branch is created. The release date is whe
 
 | Major Version | Release Branch Cut Date | Release Date     | Version Nature   |
 |-------------|-------------------------|------------------|------------------|
+| 3.6.0.post3 | December 1, 2026      | December 15, 2026 | Patch version |
 | 3.6.0.post2 | October 15, 2026      | October 29, 2026 | Patch version |
 | 3.6.0       | September 30, 2026      | October 15, 2026 | Official release |
 | 3.2.2.post2 | September 30, 2026      | October 15, 2026 | Patch version    |
@@ -45,7 +46,7 @@ Maintenance branch statuses include:
 | Branch          | Status     | Triton Version | Triton Ascend Release                       | End of Maintenance |
 |-----------------| -------- | ------------ |---------------------------------------------| -------- |
 | `main`          | `Active`   | `3.6.0`      | /                                           | /        |
-| `release/3.6.0` | `Active`   | `3.6.0`   | `3.6.0.post2`, `3.6.0`                       | /        |
+| `release/3.6.0` | `Active`   | `3.6.0`   | `3.6.0.post3`, `3.6.0.post2`, `3.6.0`                       | /        |
 | `release/3.2.2` | `Maintenance`   | `3.2.0`      | `3.2.2.post2`, `3.2.2`                       | /        |
 | `release/3.2.1` | `Maintenance`   | `3.2.0`      | `3.2.1`                                     | /        |
 | `release/3.2.x` | `Maintenance`   | `3.2.0`      | `3.2.0rc2`, `3.2.0rc3`, `3.2.0rc4`, `3.2.0` | /        |
@@ -62,8 +63,10 @@ Maintenance branch statuses include:
 
 | Triton Ascend | PyTorch  | torch_npu Package | CANN    | SHMEM  | LLVM commit hash | Python              | LLVM Patch |
 |---------------|----------|------------------|---------|--------|------------------|---------------------|------------|
-| `main`        | `2.10.0` | `2.10.0.post7`   | `9.2.0` | `v1.7.0` | `f6ded0b`        | `3.10-3.13`          | [llvm_patch_f6ded0b.patch](https://github.com/triton-lang/triton-ascend/blob/main/third_party/ascend/patch/llvm_patch_f6ded0b.patch) |
-| `3.6.0`       | `2.10.0` | `2.10.0.post7`   | `9.2.0` | `v1.7.0` | `f6ded0b`        | `3.10-3.13`         | - |
+| `main`        | `2.10.0` | `2.10.0.post8`  | `9.3.0` | `v1.9.0` | `f6ded0b`        | `3.10-3.14`          | [llvm_patch_f6ded0b.patch](https://github.com/triton-lang/triton-ascend/blob/main/third_party/ascend/patch/llvm_patch_f6ded0b.patch) |
+| `3.6.0.post3` | `2.10.0` | `2.10.0.post8`  | `9.3.0` | `v1.9.0` | `f6ded0b`        | `3.10-3.14`          | - |
+| `3.6.0.post2` | `2.10.0` | `2.10.0.post7`  | `9.2.0` | `v1.7.0` | `f6ded0b`        | `3.10-3.13`          | - |
+| `3.6.0`       | `2.10.0` | `2.10.0.post7`  | `9.2.0` | `v1.7.0` | `f6ded0b`        | `3.10-3.13`         | - |
 | `3.2.2.post2` | `2.7.1`  | `2.7.1.post11`   | `9.2.0` | `v1.7.0` | `b5cc222`       | `3.9` (x86), `3.10-3.13` | -          |
 | `3.2.2`       | `2.7.1`  | `2.7.1.post8`    | `9.1.0` | -      | `b5cc222`        | `3.9` (x86), `3.10-3.13` | -          |
 | `3.2.1`       | `2.7.1`  | `2.7.1.post8`    | `9.0.0` | -      | `b5cc222`        | `3.9` (x86), `3.10-3.13` | -          |
@@ -97,6 +100,7 @@ Maintenance branch statuses include:
     <tr><td>3.2.2.post2</td><td>/</td><td>2.7.1.post11</td><td>/</td><td>2.9.0.post9</td><td>2.10.0.post7</td><td>/</td></tr>
     <tr><td>3.6.0</td><td>/</td><td>/</td><td>/</td><td>/</td><td>2.10.0.post7</td><td>2.13.0</td></tr>
     <tr><td>3.6.0.post2</td><td>/</td><td>/</td><td>/</td><td>/</td><td>2.10.0.post7</td><td>2.13.0</td></tr>
+    <tr><td>3.6.0.post3</td><td>/</td><td>/</td><td>/</td><td>/</td><td>2.10.0.post8</td><td>2.13.0.post1</td></tr>
   </tbody>
 </table>
 
@@ -106,10 +110,10 @@ Maintenance branch statuses include:
   <thead>
     <tr>
       <th rowspan="3">Triton Ascend</th>
-      <th colspan="8" style="text-align:left">CANN Version</th>
+      <th colspan="9" style="text-align:left">CANN Version</th>
     </tr>
     <tr>
-      <th colspan="4" style="text-align:left">Atlas A2 series products, Atlas A3 series products</th>
+      <th colspan="5" style="text-align:left">Atlas A2 series products, Atlas A3 series products</th>
       <th colspan="4" style="text-align:left">Ascend 950PR&950DT series products</th>
     </tr>
     <tr>
@@ -117,18 +121,20 @@ Maintenance branch statuses include:
       <td>9.0.0</td>
       <td>9.1.0</td>
       <td>9.2.0</td>
-      <td>8.5.0</td>
+      <td>9.3.0</td>
       <td>9.0.0</td>
       <td>9.1.0</td>
       <td>9.2.0</td>
+      <td>9.3.0</td>
     </tr>
   </thead>
   <tbody>
-    <tr><td>3.2.0</td><td>Y</td><td>/</td><td>/</td><td>/</td><td>/</td><td>/</td><td>/</td><td>/</td></tr>
-    <tr><td>3.2.1</td><td>/</td><td>Y</td><td>/</td><td>/</td><td>/</td><td>Y</td><td>/</td><td>/</td></tr>
-    <tr><td>3.2.2</td><td>/</td><td>Y</td><td>Y</td><td>/</td><td>/</td><td>Y</td><td>Y</td><td>/</td></tr>
-    <tr><td>3.2.2.post2</td><td>Y</td><td>Y</td><td>Y</td><td>Y</td><td>/</td><td>/</td><td>Y</td><td>Y</td></tr>
-    <tr><td>3.6.0</td><td>Y</td><td>Y</td><td>Y</td><td>Y</td><td>/</td><td>/</td><td>Y</td><td>Y</td></tr>
-    <tr><td>3.6.0.post2</td><td>Y</td><td>Y</td><td>Y</td><td>Y</td><td>/</td><td>/</td><td>Y</td><td>Y</td></tr>
+    <tr><td>3.2.0</td><td>Y</td><td>/</td><td>/</td><td>/</td><td>/</td><td>/</td><td>/</td><td>/</td><td>/</td></tr>
+    <tr><td>3.2.1</td><td>/</td><td>Y</td><td>/</td><td>/</td><td>/</td><td>Y</td><td>/</td><td>/</td><td>/</td></tr>
+    <tr><td>3.2.2</td><td>/</td><td>Y</td><td>Y</td><td>/</td><td>/</td><td>Y</td><td>Y</td><td>/</td><td>/</td></tr>
+    <tr><td>3.2.2.post2</td><td>Y</td><td>Y</td><td>Y</td><td>Y</td><td>/</td><td>/</td><td>Y</td><td>Y</td><td>/</td></tr>
+    <tr><td>3.6.0</td><td>Y</td><td>Y</td><td>Y</td><td>Y</td><td>/</td><td>/</td><td>Y</td><td>Y</td><td>/</td></tr>
+    <tr><td>3.6.0.post2</td><td>Y</td><td>Y</td><td>Y</td><td>Y</td><td>/</td><td>/</td><td>Y</td><td>Y</td><td>/</td></tr>
+    <tr><td>3.6.0.post3</td><td>/</td><td>Y</td><td>Y</td><td>Y</td><td>Y</td><td>/</td><td>Y</td><td>Y</td><td>Y</td></tr>
   </tbody>
 </table>

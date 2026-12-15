@@ -9,6 +9,7 @@ Release plans, maintenance policies, and version compatibility information are o
 | No. | Category | Description | Related Document |
 | --- | --- | --- | --- |
 | 1 | Added | Added the Proton user guide for profiling and linked it from the documentation site navigation. | [Proton User Guide](./debug_guide/proton_guide.md) |
+| 2 | Updated | Adapted to the 3.6.0.post3 software stack (CANN 9.3.0, torch_npu 2.10.0.post8/2.13.0.post1) and updated the release schedule, version compatibility matrix, and quick start guide. | [Installation Guide](./installation_guide.md) |
 
 ## October 2026
 

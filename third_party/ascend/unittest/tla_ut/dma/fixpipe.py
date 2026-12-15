@@ -97,6 +97,16 @@ def config_ir(src, dst, P: tl.constexpr, TARGET: tl.constexpr):
         tla.copy_l0c_to_ub(src, dst, P)
 
 
+def test_int32_scale_ir():
+    signature = dict(src=tla.buffer_type((2, 1, 16, 16), tl.int32, "l0c"), dst=tla.buffer_type((16, 32), tl.float16,
+                                                                                               "gm"))
+    params = tla.FixpipeL0C2GMParams(dma_mode=tla.FixpipeDMAMode.NZ2ND, quant_scale=0.5)
+    module, _ = compile_offline(config_ir, signature, dict(P=params, TARGET="gm"))
+    text = str(module)
+    assert "quant_scale = %" in text and tla.FixpipeDMAMode.NZ2ND.value in text
+    assert "5.000000e-01 : f32" in text
+
+
 def check_params():
     cases = [
         ("l1", tla.FixpipeL0C2L1Params(channel_split=True,

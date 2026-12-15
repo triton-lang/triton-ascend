@@ -7,11 +7,13 @@ Shape, dtype and hardware restrictions are checked by the backend verifier.
 """
 from dataclasses import dataclass
 from enum import Enum, IntEnum
+from math import prod
 
 from triton.language.core import (builtin, dtype as triton_dtype, float32, float16, bfloat16, int8, int16, int32,
                                   float8e4nv, float8e5, _unwrap_if_constexpr)
 from ._decorator import experimental
 from .core import buffer, _row_major_strides
+from .view import reshape
 
 
 def _is_fp8_buffer(value):
@@ -215,18 +217,21 @@ class LoadGM2UBParams:
 
 
 class LoadGM2L1Mode(Enum):
-    """Supported GM-to-L1 transfer modes."""
+    """Select ND-to-NZ conversion or a copy from caller-packed NZ."""
 
     ENABLE_ND2NZ = "enable_nd2nz"
+    NORMAL_DMA = "normal_dma"
 
 
 @dataclass(frozen=True)
 class LoadGM2L1Params:
     """Configuration for :func:`load_gm_to_l1`.
 
-    :param l2_cache_ctrl: Compile-time MTE2 cache mode from 0 to 4. ``None`` omits the attribute, selecting mode 0.
+    :param l2_cache_ctrl: Raw MTE2 cache mode from 0 to 4. ``None`` selects
+        mode 0. The selected value is forwarded to the GM-to-L1 DMA.
     :type l2_cache_ctrl: int or None
-    :param mode: Compile-time GM-to-L1 transfer mode. Only ND-to-NZ is supported.
+    :param mode: Use ``ENABLE_ND2NZ`` (default) for ND input or
+        ``NORMAL_DMA`` for caller-packed NZ.
     :type mode: LoadGM2L1Mode
     """
     l2_cache_ctrl: int = None
@@ -470,10 +475,10 @@ def store_ub_to_gm(src, dst, _semantic=None):
 @experimental(when=lambda src, dst, *args, **kwargs: _is_fp8_buffer(src) or _is_fp8_buffer(dst), feature="FP8")
 @builtin
 def load_gm_to_l1(src, dst, params=None, _semantic=None):
-    """Loads GM data into L1 with ND-to-NZ conversion using ``hivm.hir.nd2nz``.
+    """Loads a GM matrix into L1 in physical NZ order.
 
-    :param src: GM source in ND layout with a contiguous last dimension.
-        On Ascend950, source and destination use matching float16,
+    :param src: In the default mode, GM source in ND layout with a contiguous last dimension.
+        Source and destination use matching float16,
         bfloat16, float32, or experimental FP8 (E4M3FN or E5M2). For float32,
         effective addresses, source row stride and transfer width must be
         32-byte aligned.
@@ -490,9 +495,10 @@ def load_gm_to_l1(src, dst, params=None, _semantic=None):
     :rtype: None
 
     .. note::
-        Emit this Cube transfer in ``tla.scope.cube()``. The two views must
-        describe the same logical tile in their respective layouts. The
-        backend checks dtype and layout alignment.
+        Call inside ``tla.scope.cube()``. ``NORMAL_DMA`` copies
+        prepacked NZ data in physical order. Use statically shaped, contiguous
+        GM and L1 buffers with the same dtype and element count. The effective
+        L1 address must be 32-byte aligned. For L0 transfers, see :func:`copy_l1_to_l0`.
     """
     _route(src, dst, (("gm", "l1"), ))
     if (_is_fp8_buffer(src) or _is_fp8_buffer(dst)) and (len(dst.shape) != 4 or dst.shape[-1] != 32):
@@ -501,17 +507,21 @@ def load_gm_to_l1(src, dst, params=None, _semantic=None):
     mode = _unwrap_if_constexpr(p.mode)
     if not isinstance(mode, LoadGM2L1Mode):
         raise TypeError("mode must be a compile-time LoadGM2L1Mode")
-    if mode is not LoadGM2L1Mode.ENABLE_ND2NZ:
-        raise ValueError("unsupported GM-to-L1 transfer mode")
     cache = _unwrap_if_constexpr(p.l2_cache_ctrl)
-    attrs = {}
     if cache is not None:
         if type(cache) is not int:
             raise TypeError("l2_cache_ctrl must be a compile-time integer or None")
         if not 0 <= cache <= 4:
             raise ValueError("l2_cache_ctrl must be between 0 and 4")
-        attrs["l2_cache_mode"] = _semantic.builder.get_int32_attr(cache)
-    _semantic.builder.create_tla_nd2nz(src.handle, dst.handle, attrs)
+    cache_attr = None if cache is None else _semantic.builder.get_int32_attr(cache)
+    if mode is LoadGM2L1Mode.NORMAL_DMA:
+        shape = (prod(src.shape), )
+        src = reshape(src, shape, _semantic=_semantic)
+        dst = reshape(dst, shape, _semantic=_semantic)
+        _semantic.builder.create_tla_load(src.handle, dst.handle, l2_cache_mode=cache_attr)
+    else:
+        attrs = {} if cache_attr is None else {"l2_cache_mode": cache_attr}
+        _semantic.builder.create_tla_nd2nz(src.handle, dst.handle, attrs)
 
 
 @builtin

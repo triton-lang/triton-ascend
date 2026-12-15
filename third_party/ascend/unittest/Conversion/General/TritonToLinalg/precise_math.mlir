@@ -26,8 +26,11 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
   }
 
   // A5-LABEL: func.func @dynamic_tensor_math
-  // A5: arith.divf {{.*}} : tensor<?xf32>
-  // A5: math.sqrt {{.*}} : tensor<?xf32>
+  // A5: %[[DIV:.*]] = arith.precise_divf {{.*}} : tensor<?xf32>
+  // A5: math.precise_sqrt %[[DIV]] : tensor<?xf32>
+  // LEGACY-LABEL: func.func @dynamic_tensor_math
+  // LEGACY: arith.divf {{.*}} : tensor<?xf32>
+  // LEGACY: math.sqrt {{.*}} : tensor<?xf32>
   tt.func @dynamic_tensor_math(%x: tensor<?xf32>, %y: tensor<?xf32>) -> tensor<?xf32> {
     %d = tt.precise_divf %x, %y : tensor<?xf32>
     %s = tt.precise_sqrt %d : tensor<?xf32>

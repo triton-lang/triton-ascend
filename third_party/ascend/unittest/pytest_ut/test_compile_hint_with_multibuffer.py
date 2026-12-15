@@ -3,6 +3,7 @@ import triton
 import triton.language as tl
 import triton.language.extra.cann.extension as extension
 
+
 @triton.jit
 def kernel_with_invalid_multibuffer(XBLOCK: tl.constexpr):
     buf = tl.alloc(tl.float32, [XBLOCK, XBLOCK], extension.ascend_address_space.UB)

@@ -25,6 +25,15 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
     tt.return
   }
 
+  // A5-LABEL: func.func @dynamic_tensor_math
+  // A5: arith.divf {{.*}} : tensor<?xf32>
+  // A5: math.sqrt {{.*}} : tensor<?xf32>
+  tt.func @dynamic_tensor_math(%x: tensor<?xf32>, %y: tensor<?xf32>) -> tensor<?xf32> {
+    %d = tt.precise_divf %x, %y : tensor<?xf32>
+    %s = tt.precise_sqrt %d : tensor<?xf32>
+    tt.return %s : tensor<?xf32>
+  }
+
   // A5-LABEL: func.func @scalar_math
   // A5: arith.divf {{.*}} : f32
   // A5: math.sqrt

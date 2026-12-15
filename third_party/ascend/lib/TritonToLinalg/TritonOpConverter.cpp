@@ -382,8 +382,9 @@ YieldConverter::matchAndRewrite(scf::YieldOp op, OpAdaptor adaptor,
 }
 
 static bool supportsPreciseMath(Operation *op) {
-  // The A5 vector implementations require f32. LowerPreciseMath currently
-  // builds tensor.empty without dynamic sizes and has a separate scalar path.
+  // A5 vector math requires f32. For dynamic tensor types, LowerPreciseMath
+  // would create tensor.empty without the required runtime dimension sizes.
+  // A runtime input length can still have a static Triton block shape.
   auto type = dyn_cast<RankedTensorType>(op->getResult(0).getType());
   return type && type.hasStaticShape() && type.getElementType().isF32() &&
          hacc::utils::isAscend950(op->getParentOfType<ModuleOp>());

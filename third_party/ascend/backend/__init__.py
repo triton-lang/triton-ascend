@@ -107,6 +107,30 @@ def _apply_ascend_patch():
         TritonSemantic.dot = _patched_dot
         TritonSemantic._ascend_dot_patch_applied = True
 
+    # Patch _CachePolicy._to_ir: the TA source patch rewrites the C++
+    # create_load / create_store / create_masked_load / create_masked_store
+    # bindings to dyn_cast<CachePolicyAttr> the attribute they receive.
+    # The default NONE/NORMAL cache policy is materialized as a null
+    # Attribute (buildCachePolicy), which trips the LLVM assertion
+    # "dyn_cast on a non-existent value" and aborts the process.  Feed the
+    # bindings a present attribute instead for the default policy: the
+    # dyn_cast fails and the bindings fall back to their NONE/NORMAL
+    # defaults — identical semantics, no crash.
+    from triton.language.core import _CachePolicy
+
+    if not getattr(_CachePolicy, "_ascend_cache_policy_patch_applied", False):
+        _original_to_ir = _CachePolicy._to_ir
+
+        def _patched_to_ir(self, builder):
+            attr = _original_to_ir(self, builder)
+            if self.cache_modifier == "none" and self.eviction_policy == "evict_normal":
+                if hasattr(builder, "get_string_attr"):
+                    return builder.get_string_attr("none")
+            return attr
+
+        _CachePolicy._to_ir = _patched_to_ir
+        _CachePolicy._ascend_cache_policy_patch_applied = True
+
     # Install the unified, non-intrusive dtype interception for operators
     # whose dtypes are unsupported on Ascend. The rules live in
     # triton.backends.ascend.op_dtype_config, next to this backend.

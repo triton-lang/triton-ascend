@@ -37,6 +37,9 @@
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
 #include "bishengir/Dialect/HIVMAVE/IR/HIVMAVE.h"
 #include "bishengir/Dialect/Scope/IR/Scope.h"
+#ifdef TRITON_ASCEND_HAS_TLA_SCHEDULE
+#include "bishengir/Dialect/Schedule/IR/Schedule.h"
+#endif
 
 #include "mlir/AsmParser/AsmParser.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -599,6 +602,9 @@ void init_ascend_ir(py::module &&m) {
     DialectRegistry registry;
     registry.insert<annotation::AnnotationDialect, mlir::hivm::HIVMDialect,
                     mlir::hivmave::AVEDialect, scope::ScopeDialect>();
+#ifdef TRITON_ASCEND_HAS_TLA_SCHEDULE
+    registry.insert<sched::ScheduleDialect>();
+#endif
     context.appendDialectRegistry(registry);
     context.loadAllAvailableDialects();
   });

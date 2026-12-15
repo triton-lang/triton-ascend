@@ -548,6 +548,7 @@ CONSTRAINTS = {
     "triton.language.cdiv": {
         "constraints": [
             "Input Range: 0~16777216",
+            "Divisor 0: undefined; no specific value is guaranteed.",
         ],
         "dtype_support": """
             +-------------------------------------+-------+------+--------+-------+--------+-------+--------+-------+------+------+------+------+------------+-------------+------+
@@ -719,8 +720,11 @@ CONSTRAINTS = {
         ],
     },
     "triton.language.div": {
-        "constraints": [],
-        "dtype_support": """
+        "constraints": [
+            "Divisor 0: IEEE 754 special values: ``x / 0`` is ``inf`` with the sign of ``x``, and ``0 / 0`` is ``NaN``.",
+        ],
+        "dtype_support":
+        """
             +-------------------------------------+-------+------+--------+-------+--------+-------+--------+-------+------+------+------+------+------------+-------------+------+
             |                                     | uint8 | int8 | uint16 | int16 | uint32 | int32 | uint64 | int64 | fp16 | fp32 | fp64 | bf16 |  fp8e4m3   |   fp8e5m2   | bool |
             +=====================================+=======+======+========+=======+========+=======+========+=======+======+======+======+======+============+=============+======+
@@ -729,7 +733,8 @@ CONSTRAINTS = {
             | Ascend 950PR&950DT products         | √     | √    | √      | √     | √      | √     | √      | √     | √    | √    | ×    | √    | √          | √           | √    |
             +-------------------------------------+-------+------+--------+-------+--------+-------+--------+-------+------+------+------+------+------------+-------------+------+
             """,
-        "example": "triton.language.div",
+        "example":
+        "triton.language.div",
     },
     "triton.language.div_rn": {
         "constraints": [],
@@ -1111,7 +1116,9 @@ CONSTRAINTS = {
         "example": "triton.language.fma",
     },
     "triton.language.floordiv": {
-        "constraints": [],
+        "constraints": [
+            "Divisor 0: undefined; no specific value is guaranteed.",
+        ],
         "dtype_support": """
             +-------------------------------------+-------+------+--------+-------+--------+-------+--------+-------+------+------+------+------+------------+-------------+------+
             |                                     | uint8 | int8 | uint16 | int16 | uint32 | int32 | uint64 | int64 | fp16 | fp32 | fp64 | bf16 |  fp8e4m3   |   fp8e5m2   | bool |
@@ -1592,7 +1599,9 @@ CONSTRAINTS = {
         "example": "triton.language.minimum",
     },
     "triton.language.mod": {
-        "constraints": [],
+        "constraints": [
+            "Divisor 0: undefined for integers (floating-point ``%`` yields ``NaN``).",
+        ],
         "dtype_support": """
             +-------------------------------------+-------+------+--------+-------+--------+-------+--------+-------+------+------+------+------+------------+-------------+------+
             |                                     | uint8 | int8 | uint16 | int16 | uint32 | int32 | uint64 | int64 | fp16 | fp32 | fp64 | bf16 |  fp8e4m3   |   fp8e5m2   | bool |

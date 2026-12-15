@@ -50,9 +50,9 @@ Determine the method in the following order:
 
 Determine the CANN, Python, and TorchNPU software versions and install them. For the driver and firmware installation, refer to [CANN Quick Installation](https://www.hiascend.com/cann/download) on the official Huawei Ascend community website.
 
-- CANN version: 9.2.0
-- Python version: 3.11 (recommended; supported range: 3.10-3.13)
-- TorchNPU version: 2.10.0.post7
+- CANN version: 9.3.0
+- Python version: 3.11 (recommended; supported range: 3.10-3.14)
+- TorchNPU version: 2.10.0.post8
 
 Note: For more compatibility relationships, refer to the [Release Notes](./release_note.md#version-compatibility-matrix).
 
@@ -61,13 +61,13 @@ Note: For more compatibility relationships, refer to the [Release Notes](./relea
 ## Quick Installation
 
 ```bash
-pip install triton-ascend --extra-index-url=https://mirrors.huaweicloud.com/ascend/repos/pypi
+pip install triton-ascend
 ```
 
 > **Note**: The command above does not specify a version, so the latest version available in the software source is installed by default. To install a specific version, specify the version explicitly and make sure it is compatible with your installed CANN and torch_npu (see the [recommended version compatibility table](./release_note.md#version-compatibility-matrix)).
 
 ```bash
-pip install "triton-ascend==<version>" --extra-index-url=https://mirrors.huaweicloud.com/ascend/repos/pypi
+pip install "triton-ascend==<version>"
 ```
 
 <a id="install-from-source"></a>
@@ -160,14 +160,14 @@ If you need to customize the LLVM build process, follow the steps below to compi
     | `TRITON_PARALLEL_LINK_JOBS`   | None                    | Number of parallel link jobs. Linking is memory intensive; set to `1` when memory is insufficient.                                                                                                                                                                                   |
     | `IS_MANYLINUX`                | OFF                     | When set to `ON`, the generated wheel package is built in the manylinux-compatible format, so it can be installed across different Linux distributions.                                                                                                                              |
 
-4. **(Optional) Triton-distributed-ascend**: If you use the features of [Triton-distributed-ascend](https://gitcode.com/Ascend/Triton-distributed-ascend), you need to build shmem v1.7.0, the shared-memory communication library, from source.
+4. **(Optional) Triton-distributed-ascend**: If you use the features of [Triton-distributed-ascend](https://gitcode.com/Ascend/Triton-distributed-ascend), you need to build shmem v1.9.0, the shared-memory communication library, from source.
 
 4.1 Obtain the source code:
 
 ```bash
     git clone https://gitcode.com/cann/shmem.git
     cd shmem
-    git checkout v1.7.0
+    git checkout v1.9.0
 ```
 
 4.2 Compile from source:
@@ -436,7 +436,7 @@ Uninstall the corrupted Triton Ascend and reinstall it. Taking version 3.2.1 as 
 
 ```bash
 pip uninstall triton-ascend triton
-pip install triton-ascend==3.2.1 --extra-index-url=https://mirrors.huaweicloud.com/ascend/repos/pypi
+pip install triton-ascend==3.2.1
 ```
 
 ### Question 4: Why does Triton Ascend 3.2.1 add a dependency on Triton?

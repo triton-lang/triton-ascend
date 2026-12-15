@@ -386,7 +386,8 @@ def _mx_scale(scale, rows, k32, name):
 
 @builtin
 def mmad_mx(a, b, scale_a, scale_b, acc, *, format_a=None, format_b=None, transpose_a=False, transpose_b=False,
-            clear_accum=False, bias=None, real_m=None, real_k=None, real_n=None, _semantic=None):
+            clear_accum=False, bias=None, real_m=None, real_k=None, real_n=None, l0_double_buffer=False,
+            _semantic=None):
     """Multiplies microscaled L1 matrices into L0C using ``hivm.hir.mmadmxL1``.
 
     Computes ``acc = MX(a, scale_a) @ MX(b, scale_b) (+bias)``, where each
@@ -435,6 +436,9 @@ def mmad_mx(a, b, scale_a, scale_b, acc, *, format_a=None, format_b=None, transp
     :type real_k: int or None
     :param real_n: Actual N extent, or ``None`` (default) for the full ``N``.
     :type real_n: int or None
+    :param l0_double_buffer: Rotate the two L0A/L0B banks when the kernel manages
+        synchronization. Initialize and drain M-to-MTE1 events 0 and 1.
+    :type l0_double_buffer: bool
     :return: None. The result is stored in ``acc``.
     :rtype: None
 
@@ -488,4 +492,5 @@ def mmad_mx(a, b, scale_a, scale_b, acc, *, format_a=None, format_b=None, transp
                                          real_k=k_stored, real_n=n, lhs_format=code_a, rhs_format=code_b,
                                          transpose_a=bool(_unwrap_if_constexpr(transpose_a)),
                                          transpose_b=bool(_unwrap_if_constexpr(transpose_b)),
-                                         per_channel_bias=bias.handle if bias is not None else None)
+                                         per_channel_bias=bias.handle if bias is not None else None,
+                                         l0_double_buffer=_boolean(l0_double_buffer, "l0_double_buffer"))

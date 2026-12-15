@@ -2008,7 +2008,7 @@ void init_tla_builder(py::module &&m) {
              Value c, bool init_condition, int64_t real_m, int64_t real_k,
              int64_t real_n, std::optional<int32_t> lhsFormat,
              std::optional<int32_t> rhsFormat, bool transposeA,
-             bool transposeB, std::optional<Value> perChannelBias) {
+             bool transposeB, std::optional<Value> perChannelBias, bool l0DoubleBuffer) {
             auto &builder = self.getBuilder();
             auto loc = self.getLastLoc();
             auto init = builder.create<arith::ConstantOp>(
@@ -2024,11 +2024,13 @@ void init_tla_builder(py::module &&m) {
             auto rhsAttr = rhsFormat
                                ? builder.getI32IntegerAttr(*rhsFormat)
                                : IntegerAttr{};
-            self.create<hivm::MmadMxL1Op>(
+            auto op = self.create<hivm::MmadMxL1Op>(
                 TypeRange{}, a, b, scaleA, scaleB, init, m, k, n, c,
                 /*lhsFormat=*/lhsAttr, /*rhsFormat=*/rhsAttr,
                 /*a_transpose=*/aTrans, /*b_transpose=*/bTrans,
                 /*per_channel_bias=*/perChannelBias.value_or(Value{}));
+            if (l0DoubleBuffer)
+              op->setAttr("tla.l0_double_buffer", builder.getUnitAttr());
           },
           py::arg("a"), py::arg("b"), py::arg("scale_a"), py::arg("scale_b"),
           py::arg("c"), py::arg("init_condition"), py::arg("real_m"),
@@ -2036,7 +2038,7 @@ void init_tla_builder(py::module &&m) {
           py::arg("lhs_format") = std::nullopt,
           py::arg("rhs_format") = std::nullopt,
           py::arg("transpose_a") = false, py::arg("transpose_b") = false,
-          py::arg("per_channel_bias") = std::nullopt)
+          py::arg("per_channel_bias") = std::nullopt, py::arg("l0_double_buffer") = false)
       // GM -> L1 MX scale load (hivm.hir.load_scale). The source is a 2-D ND
       // E8M0 tensor and the destination the 4-D zZ/nN fractal buffer.
       .def(

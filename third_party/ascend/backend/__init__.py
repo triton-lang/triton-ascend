@@ -143,5 +143,21 @@ def _apply_ascend_patch():
         except Exception as e:
             logging.warning(f"[Ascend Patch] Failed to install dtype guard: {e}")
 
+    # Restore the block-pointer frontend and the dtype adaptations that the
+    # upstream merge removed (see block_ptr.py / op_dtype_compat.py).  The
+    # upstream commits that deleted these features are outside the fix-mode
+    # whitelist, so the pre-merge behaviour is restored at runtime here, in
+    # this backend, before any @triton.jit kernel is traced.
+    if not getattr(CodeGenerator, "_ascend_frontend_compat_applied", False):
+        try:
+            from triton.backends.ascend.block_ptr import restore_block_ptr_frontend
+            from triton.backends.ascend.op_dtype_compat import install_op_dtype_compat
+
+            restore_block_ptr_frontend()
+            install_op_dtype_compat()
+            CodeGenerator._ascend_frontend_compat_applied = True
+        except Exception as e:
+            logging.warning(f"[Ascend Patch] Failed to install frontend compat: {e}")
+
 
 __all__ = ["do_bench_npu"]

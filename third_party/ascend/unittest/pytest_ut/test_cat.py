@@ -47,9 +47,8 @@ def fn_npu_(output_ptr, x_ptr, y_ptr, XB: tl.constexpr):
 @pytest.mark.parametrize('dtype', [
     'float32',
 ])
-@pytest.mark.skip(
-    reason="upstream removed tt.cat (CatOp); Ascend backend keeps it "
-           "via TA source patch — manual adaptation required")
+@pytest.mark.skip(reason="upstream removed tt.cat (CatOp); Ascend backend keeps it "
+                  "via TA source patch — manual adaptation required")
 def test_cat(shape, dtype):
     m = shape[0]
     x = torch.full((m, ), 100, dtype=eval("torch." + dtype)).npu()
@@ -106,9 +105,8 @@ def cat_pointer_store_kernel(
 
 
 @pytest.mark.parametrize("masked", [False, True], ids=["unmasked", "masked_tensor_other"])
-@pytest.mark.skip(
-    reason="upstream removed tt.cat (CatOp); Ascend backend keeps it "
-           "via TA source patch — manual adaptation required")
+@pytest.mark.skip(reason="upstream removed tt.cat (CatOp); Ascend backend keeps it "
+                  "via TA source patch — manual adaptation required")
 def test_cat_pointer_load(masked):
     block_size = 16
     total_size = block_size * 2
@@ -129,9 +127,8 @@ def test_cat_pointer_load(masked):
 
 
 @pytest.mark.parametrize("masked", [False, True], ids=["unmasked", "masked"])
-@pytest.mark.skip(
-    reason="upstream removed tt.cat (CatOp); Ascend backend keeps it "
-           "via TA source patch — manual adaptation required")
+@pytest.mark.skip(reason="upstream removed tt.cat (CatOp); Ascend backend keeps it "
+                  "via TA source patch — manual adaptation required")
 def test_cat_pointer_store(masked):
     block_size = 16
     total_size = block_size * 2

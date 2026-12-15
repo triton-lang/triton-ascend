@@ -158,9 +158,8 @@ def test_cat_masked_load_padding_visible(dtype, y_numel, yblock, half):
     (64, 40),
     (128, 1),
 ])
-@pytest.mark.skip(
-    reason="upstream removed tt.cat (CatOp); Ascend backend keeps it "
-           "via TA source patch — manual adaptation required")
+@pytest.mark.skip(reason="upstream removed tt.cat (CatOp); Ascend backend keeps it "
+                  "via TA source patch — manual adaptation required")
 def test_cat_masked_load_1d(dtype, block, n_valid):
     """1-D tl.cat of two masked loads; the padding is always observable."""
     torch_dtype = eval('torch.' + dtype)

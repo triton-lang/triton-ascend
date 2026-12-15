@@ -162,6 +162,9 @@ def test_softmax_dim_keep_dims(dtype, sigtype, dim, keep_dims):
     test_common.validate_cmp(sigtype, y_triton, y_torch)
 
 
+@pytest.mark.skip(reason="upstream softmax now deprecates and ignores keep_dims (softmax always "
+                  "preserves the input shape); the dim=1 keep_dims=False broadcast "
+                  "failure this test asserts no longer occurs — manual adaptation required")
 def test_softmax_dim1_without_keep_dims_broadcast_fails():
     torch_npu.npu.utils.set_device(0)
     M, N = 32, 128

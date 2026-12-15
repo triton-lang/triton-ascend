@@ -219,8 +219,7 @@ if not hasattr(_triton_ir.context, '__enter__'):
 } // namespace
 
 void init_ascend_ir(py::module_ &m) {
-  auto affineExprClass =
-      py::class_<AffineExpr>(m, "affine_expr");
+  auto affineExprClass = py::class_<AffineExpr>(m, "affine_expr");
   affineExprClass
       .def("__str__",
            [](AffineExpr self) {
@@ -313,8 +312,7 @@ void init_ascend_ir(py::module_ &m) {
       "An affine expression composed of two sub-expressions combined by "
       "an operator (add, sub, mul, mod, floordiv, ceildiv).";
 
-  auto affineMapClass =
-      py::class_<AffineMap>(m, "affine_map");
+  auto affineMapClass = py::class_<AffineMap>(m, "affine_map");
   affineMapClass
       .def("__str__",
            [](AffineMap &self) {
@@ -706,8 +704,7 @@ void init_ascend_ir(py::module_ &m) {
               py::isinstance<py::str>(rawArgument))
             throw std::invalid_argument("program_mapping_scalar_specialization "
                                         "argument must be a sequence");
-          py::sequence argument =
-              py::borrow<py::sequence>(rawArgument);
+          py::sequence argument = py::borrow<py::sequence>(rawArgument);
           const size_t expectedSize = isLegacy ? 2 : 3;
           if (py::len(argument) != expectedSize)
             throw std::invalid_argument("program_mapping_scalar_specialization "
@@ -807,8 +804,8 @@ void init_ascend_ir(py::module_ &m) {
   py::class_<StringAttr, Attribute>(m, "str_attr");
   py::class_<ArrayAttr, Attribute>(m, "array_attr");
 
-  py::class_<AscendNPUIROpBuilder, TritonOpBuilder>(
-      m, "ascendnpu_ir_builder", py::dynamic_attr())
+  py::class_<AscendNPUIROpBuilder, TritonOpBuilder>(m, "ascendnpu_ir_builder",
+                                                    py::dynamic_attr())
       .def(py::init<MLIRContext *, std::string, std::string>(),
            py::arg("context"), py::arg("target") = "",
            py::arg("compile_mode") = "simd",
@@ -1293,78 +1290,87 @@ void init_ascend_ir(py::module_ &m) {
              auto layout = AffineMapAttr::get(affineMap);
              return MemRefType::get(shape, elementType, layout, memorySpace);
            })
-      .def("create_fixpipe",
-           [](AscendNPUIROpBuilder &self, Value src, py::object dst_obj,
-              hivm::FixpipeDMAMode dma_mode,
-              hivm::FixpipeDualDstMode dual_dst_mode,
-              hivm::FixpipePreQuantMode pre_quant_mode,
-              hivm::FixpipePreReluMode pre_relu_mode) -> py::object {
-             if (!dyn_cast<RankedTensorType>(src.getType())) {
-               llvm_unreachable("src is not of RankedTensorType");
-             }
+      .def(
+          "create_fixpipe",
+          [](AscendNPUIROpBuilder &self, Value src, py::object dst_obj,
+             hivm::FixpipeDMAMode dma_mode,
+             hivm::FixpipeDualDstMode dual_dst_mode,
+             hivm::FixpipePreQuantMode pre_quant_mode,
+             hivm::FixpipePreReluMode pre_relu_mode) -> py::object {
+            if (!dyn_cast<RankedTensorType>(src.getType())) {
+              llvm_unreachable("src is not of RankedTensorType");
+            }
 
-             auto *ctx = self.getBuilder().getContext();
-             auto loc = self.getLastLoc();
+            auto *ctx = self.getBuilder().getContext();
+            auto loc = self.getLastLoc();
 
-             Value dstValue;
-             bool needCreateDst = dst_obj.is_none();
+            Value dstValue;
+            bool needCreateDst = dst_obj.is_none();
 
-             if (needCreateDst) {
-               auto srcType = dyn_cast<RankedTensorType>(src.getType());
-               auto srcShape = srcType.getShape();
+            if (needCreateDst) {
+              auto srcType = dyn_cast<RankedTensorType>(src.getType());
+              auto srcShape = srcType.getShape();
 
-               llvm::SmallVector<int64_t> dstShape(srcShape.begin(),
-                                                   srcShape.end());
+              llvm::SmallVector<int64_t> dstShape(srcShape.begin(),
+                                                  srcShape.end());
 
-               if (dual_dst_mode == hivm::FixpipeDualDstMode::ROW_SPLIT) {
-                 if (dstShape.size() >= 1 && dstShape[0] > 0) {
-                   dstShape[0] = dstShape[0] / 2;
-                 }
-               } else if (dual_dst_mode ==
-                          hivm::FixpipeDualDstMode::COLUMN_SPLIT) {
-                 if (dstShape.size() >= 2 && dstShape[1] > 0) {
-                   dstShape[1] = dstShape[1] / 2;
-                 }
-               }
+              if (dual_dst_mode == hivm::FixpipeDualDstMode::ROW_SPLIT) {
+                if (dstShape.size() >= 1 && dstShape[0] > 0) {
+                  dstShape[0] = dstShape[0] / 2;
+                }
+              } else if (dual_dst_mode ==
+                         hivm::FixpipeDualDstMode::COLUMN_SPLIT) {
+                if (dstShape.size() >= 2 && dstShape[1] > 0) {
+                  dstShape[1] = dstShape[1] / 2;
+                }
+              }
 
-               auto dstType =
-                   RankedTensorType::get(dstShape, srcType.getElementType());
-               auto emptyTensor = self.create<tensor::EmptyOp>(
-                   dstType.getShape(), dstType.getElementType());
-               dstValue = emptyTensor.getResult();
-             } else {
-               dstValue = py::cast<Value>(dst_obj);
-               if (!dyn_cast<ShapedType>(dstValue.getType())) {
-                 llvm_unreachable("dst is not of ShapedType");
-               }
-             }
+              auto dstType =
+                  RankedTensorType::get(dstShape, srcType.getElementType());
+              auto emptyTensor = self.create<tensor::EmptyOp>(
+                  dstType.getShape(), dstType.getElementType());
+              dstValue = emptyTensor.getResult();
+            } else {
+              dstValue = py::cast<Value>(dst_obj);
+              if (!dyn_cast<ShapedType>(dstValue.getType())) {
+                llvm_unreachable("dst is not of ShapedType");
+              }
+            }
 
-             auto dma_mode_attr =
-                 mlir::hivm::FixpipeDMAModeAttr::get(ctx, dma_mode);
-             auto dual_dst_mode_attr =
-                 mlir::hivm::FixpipeDualDstModeAttr::get(ctx, dual_dst_mode);
-             auto pre_quant_mode_attr =
-                 mlir::hivm::FixpipePreQuantModeAttr::get(ctx, pre_quant_mode);
-             auto pre_relu_mode_attr =
-                 mlir::hivm::FixpipePreReluModeAttr::get(ctx, pre_relu_mode);
-             auto channel_split = BoolAttr::get(ctx, false);
-             if (needCreateDst) {
-               return py::cast<Value>(
-                   self.create<hivm::FixpipeOp>(
-                           mlir::TypeRange{dstValue.getType()}, src, dstValue,
-                           dma_mode_attr, dual_dst_mode_attr, nullptr,
-                           pre_quant_mode_attr, pre_relu_mode_attr,
-                           channel_split)
-                       .getResult(0));
+            auto dma_mode_attr =
+                mlir::hivm::FixpipeDMAModeAttr::get(ctx, dma_mode);
+            auto dual_dst_mode_attr =
+                mlir::hivm::FixpipeDualDstModeAttr::get(ctx, dual_dst_mode);
+            auto pre_quant_mode_attr =
+                mlir::hivm::FixpipePreQuantModeAttr::get(ctx, pre_quant_mode);
+            auto pre_relu_mode_attr =
+                mlir::hivm::FixpipePreReluModeAttr::get(ctx, pre_relu_mode);
+            auto channel_split = BoolAttr::get(ctx, false);
+            if (needCreateDst) {
+              return py::cast<Value>(
+                  self.create<hivm::FixpipeOp>(
+                          mlir::TypeRange{dstValue.getType()}, src, dstValue,
+                          dma_mode_attr, dual_dst_mode_attr, nullptr,
+                          pre_quant_mode_attr, pre_relu_mode_attr,
+                          channel_split)
+                      .getResult(0));
 
-             } else {
-               self.create<hivm::FixpipeOp>(mlir::TypeRange{}, src, dstValue,
-                                            dma_mode_attr, dual_dst_mode_attr,
-                                            nullptr, pre_quant_mode_attr,
-                                            pre_relu_mode_attr, channel_split);
-               return py::none();
-             }
-           })
+            } else {
+              self.create<hivm::FixpipeOp>(mlir::TypeRange{}, src, dstValue,
+                                           dma_mode_attr, dual_dst_mode_attr,
+                                           nullptr, pre_quant_mode_attr,
+                                           pre_relu_mode_attr, channel_split);
+              return py::none();
+            }
+          },
+          // nanobind rejects None for py::object parameters unless the
+          // argument opts into it; without this the pre-merge call
+          // `create_fixpipe(src, None, ...)` (dst == None, meaning "create an
+          // empty destination tensor") fails with "incompatible function
+          // arguments".  pybind11 accepted None here implicitly.
+          py::arg("src"), py::arg("dst_obj").none(), py::arg("dma_mode"),
+          py::arg("dual_dst_mode"), py::arg("pre_quant_mode"),
+          py::arg("pre_relu_mode"))
       .def("create_annotation_mark",
            [](TritonOpBuilder &self, Value &ptr, const std::string &attrKey,
               Attribute &attrVal) {

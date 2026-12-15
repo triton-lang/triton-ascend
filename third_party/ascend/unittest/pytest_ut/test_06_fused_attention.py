@@ -311,6 +311,7 @@ attention = _attention.apply
     (4, 32, 1024, 64, False, torch.bfloat16, 64, 128),
     (4, 32, 4096, 64, False, torch.float16, 128, 128),
 ])
+@pytest.mark.skip(reason="Block pointers have been removed in favor of the tensor descriptor API")
 def test_attention_fused(Z, H, N_CTX, HEAD_DIM, causal, dtype, BM, BN):
     if N_CTX % BM != 0 or N_CTX % BN != 0 or HEAD_DIM % 16 != 0:
         pytest.skip("Skipping non-divisible case")

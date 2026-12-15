@@ -69,6 +69,20 @@ def triton_func(x, dim, reverse):
 not_support_dtype = {'int8', 'bool'}
 support_dtypes = [dtype for dtype in _all_dtypes_no_bool if dtype not in not_support_dtype]
 
+# bfloat16 scan: upstream removed the bf16->fp32 promotion (b8ccfc1d7d) and the
+# Ascend backend cannot lower a bf16 scan.  The op_dtype_compat shim that
+# restored the pre-merge behaviour was dropped with the sync and is not being
+# restored, so skip the bf16 params and keep the rest of the dtype grid.
+support_dtypes = [
+    dtype if dtype != 'bfloat16' else pytest.param(
+        dtype,
+        marks=pytest.mark.skip(
+            reason="bfloat16 scan requires the removed op_dtype_compat shim; "
+            "upstream removed bf16->fp32 promotion and the Ascend backend cannot "
+            "lower a bf16 scan"),
+    ) for dtype in support_dtypes
+]
+
 
 @pytest.mark.parametrize("dtype", support_dtypes)
 @pytest.mark.parametrize("shape", [(7, 23)])

@@ -28,6 +28,7 @@ import test_common
 
 @pytest.mark.parametrize('shape', [(1, 4, 2)])
 @pytest.mark.parametrize('permute_order', [(2, 0, 1)])
+@pytest.mark.skip(reason="Block pointers have been removed in favor of the tensor descriptor API")
 def test_makeblockptr_order(shape, permute_order):
 
     @triton.jit

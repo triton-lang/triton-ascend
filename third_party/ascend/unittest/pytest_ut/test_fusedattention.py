@@ -312,6 +312,7 @@ attention = _attention.apply
     (4, 32, 1024, 64, False, torch.bfloat16, 64, 128),
     (4, 32, 4096, 64, False, torch.float16, 128, 128),
 ])
+@pytest.mark.skip(reason="Block pointers have been removed in favor of the tensor descriptor API")
 def test_op(Z, H, N_CTX, HEAD_DIM, causal, dtype, BM, BN):
     # Filter out non-integer cases; N_CTX must be divisible by BM and BN, and HEAD_DIM must be divisible by 16.
     if N_CTX % BM != 0 or N_CTX % BN != 0 or HEAD_DIM % 16 != 0:

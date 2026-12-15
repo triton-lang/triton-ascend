@@ -42,6 +42,7 @@ def ref_static_base(in_tensor, BLOCK_SIZE):
     return in_tensor[:BLOCK_SIZE].sum().item()
 
 
+@pytest.mark.skip(reason="Block pointers have been removed in favor of the tensor descriptor API")
 def test_static_base():
     BLOCK_SIZE = 64
     in_tensor = torch.randn(BLOCK_SIZE * 2, dtype=torch.float32).npu()
@@ -71,6 +72,7 @@ def simple_dynamic_base_boundary_check_kernel(
     tl.store(out_ptr, result)
 
 
+@pytest.mark.skip(reason="Block pointers have been removed in favor of the tensor descriptor API")
 def test_simple_dynamic_base():
     BLOCK_SIZE = 64
     offset = 32
@@ -123,6 +125,7 @@ def ref_nested_dynamic(in_tensor, OUTER_LOOP, INNER_LOOP, BLOCK_SIZE):
     return blocks.sum(dim=-1).flatten()
 
 
+@pytest.mark.skip(reason="Block pointers have been removed in favor of the tensor descriptor API")
 def test_nested_dynamic():
     BLOCK_SIZE = 8
     OUTER_LOOP = 2
@@ -155,6 +158,7 @@ def out_of_bound_zero_padding_kernel(
     tl.store(out_ptr, result)
 
 
+@pytest.mark.skip(reason="Block pointers have been removed in favor of the tensor descriptor API")
 def test_out_of_bound():
     BLOCK_SIZE = 64
     in_tensor = torch.randn(BLOCK_SIZE, dtype=torch.float32).npu()
@@ -182,6 +186,7 @@ def nan_padding_kernel(
     tl.store(out_ptr, result)
 
 
+@pytest.mark.skip(reason="Block pointers have been removed in favor of the tensor descriptor API")
 def test_nan_padding():
     BLOCK_SIZE = 64
     in_tensor = torch.randn(BLOCK_SIZE, dtype=torch.float32).npu()
@@ -214,6 +219,7 @@ def multi_advance_kernel(
     tl.store(out_ptr, result)
 
 
+@pytest.mark.skip(reason="Block pointers have been removed in favor of the tensor descriptor API")
 def test_multi_advance():
     BLOCK_SIZE = 64
     in_tensor = torch.randn(BLOCK_SIZE * 4, dtype=torch.float32).npu()
@@ -245,6 +251,7 @@ def complex_base_calculation_kernel(
     tl.store(out_ptr, result)
 
 
+@pytest.mark.skip(reason="Block pointers have been removed in favor of the tensor descriptor API")
 def test_complex_base():
     BLOCK_SIZE = 64
     offset1, offset2, scale = 2, 16, 32
@@ -277,6 +284,7 @@ def no_padding_in_bounds_kernel(
     tl.store(out_ptr, result)
 
 
+@pytest.mark.skip(reason="Block pointers have been removed in favor of the tensor descriptor API")
 def test_no_padding_in_bounds():
     """
     boundary_check enabled but all accesses are in-bounds (BLOCK_SIZE out of BLOCK_SIZE*2).
@@ -308,6 +316,7 @@ def no_padding_out_of_bounds_kernel(
     tl.store(out_ptr, result)
 
 
+@pytest.mark.skip(reason="Block pointers have been removed in favor of the tensor descriptor API")
 def test_no_padding_out_of_bounds():
     """
     boundary_check enabled with actual out-of-bounds access (BLOCK_SIZE*2 load from BLOCK_SIZE data).
@@ -341,6 +350,7 @@ def no_padding_dynamic_base_kernel(
     tl.store(out_ptr, result)
 
 
+@pytest.mark.skip(reason="Block pointers have been removed in favor of the tensor descriptor API")
 def test_no_padding_dynamic_base():
     """
     Same as test_no_padding_in_bounds but with a dynamic base address (offset).

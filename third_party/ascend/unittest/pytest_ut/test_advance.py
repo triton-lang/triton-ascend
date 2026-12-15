@@ -119,6 +119,7 @@ def fn_npu_3d(output_ptr, x_ptr, XB: tl.constexpr, YB: tl.constexpr, ZB: tl.cons
 
 @pytest.mark.parametrize('dtype', ["int32", "float32", "int16"])
 @pytest.mark.parametrize('shape', [(33, 9, 6), (8, 8, 4)])
+@pytest.mark.skip(reason="Block pointers have been removed in favor of the tensor descriptor API")
 def test_advance_with_boundary_check(dtype, shape):
     x = torch.randint(low=-128, high=128, size=shape, dtype=eval('torch.' + dtype)).npu()
 
@@ -132,6 +133,7 @@ def test_advance_with_boundary_check(dtype, shape):
 
 @pytest.mark.parametrize('dtype', ["int32", "float32", "int16"])
 @pytest.mark.parametrize('shape', [(1, 3), (3, 1), (1, 13), (13, 1)])
+@pytest.mark.skip(reason="Block pointers have been removed in favor of the tensor descriptor API")
 def test_advance_supplement(dtype, shape):
     x = torch.randint(low=-128, high=128, size=shape, dtype=eval('torch.' + dtype)).npu()
     y = torch.randint(low=-128, high=128, size=shape, dtype=eval('torch.' + dtype)).npu()
@@ -158,6 +160,7 @@ paras = [
 
 
 @pytest.mark.parametrize('para_type,data_type,XB,YB,ZB', paras)
+@pytest.mark.skip(reason="Block pointers have been removed in favor of the tensor descriptor API")
 def test_npu(para_type, data_type, XB, YB, ZB):
 
     x = torch.randint(low=-128, high=128, size=(XB, YB, ZB), dtype=data_type).npu()

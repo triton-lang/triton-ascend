@@ -587,7 +587,7 @@ def get_launch_handler():
 
 def _static_auto_decline(kernel):
     """Only complete, deterministic VV refusals can skip launch preparation."""
-    from .block_batching_worker import _cacheable_decline
+    from .block_batching_worker import _cacheable_decline, _plan_decline_payload
 
     selection = kernel.block_auto_selection
     plan = selection.get("candidate_plan", {})
@@ -599,11 +599,7 @@ def _static_auto_decline(kernel):
         return False
     planned = {(p["axis"], p["factor"]) for p in candidates}
     rejected = {(p["axis"], p["factor"]) for p in declines}
-    return planned == rejected and all(
-        _cacheable_decline({k: v
-                            for k, v in p.items()
-                            if k not in ("axis", "factor")})
-        for p in declines)
+    return planned == rejected and all(_cacheable_decline(_plan_decline_payload(p)) for p in declines)
 
 
 def initialize_auto_kernel(cache, kernel):

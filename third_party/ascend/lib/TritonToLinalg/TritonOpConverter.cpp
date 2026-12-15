@@ -63,6 +63,7 @@
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 
 #include "bishengir/Dialect/Annotation/IR/Annotation.h"
+#include "bishengir/Dialect/HACC/Utils/Utils.h"
 #include "bishengir/Dialect/HFusion/IR/HFusion.h"
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
 #include "bishengir/Dialect/Scope/IR/Scope.h"
@@ -380,22 +381,29 @@ YieldConverter::matchAndRewrite(scf::YieldOp op, OpAdaptor adaptor,
   return success();
 }
 
+static bool supportsPreciseMath(Operation *op) {
+  // The A5 vector implementations require f32. LowerPreciseMath currently
+  // builds tensor.empty without dynamic sizes and has a separate scalar path.
+  auto type = dyn_cast<RankedTensorType>(op->getResult(0).getType());
+  return type && type.hasStaticShape() && type.getElementType().isF32() &&
+         hacc::utils::isAscend950(op->getParentOfType<ModuleOp>());
+}
+
 LogicalResult PreciseDivConverter::matchAndRewrite(
     triton::PreciseDivFOp op, OpAdaptor adaptor,
     ConversionPatternRewriter &rewriter) const {
-  Value opa = adaptor.getX();
-  Value opb = adaptor.getY();
-  auto loc = op.getLoc();
+  // Keep tensor operands when function signature conversion changes the
+  // corresponding block arguments to memrefs.
+  Value opa = op.getX();
+  Value opb = op.getY();
 
   if (opa.getType() != opb.getType())
     return rewriter.notifyMatchFailure(op, "operands must have the same type");
 
-  // Let DivFOp infer its result type from converted operands.  PreciseDivFOp
-  // is valid for both scalar and tensor floating-point values; casting the
-  // original result to RankedTensorType made scalar divisions produce a null
-  // result type during partial conversion.
-  auto divOp = rewriter.create<arith::DivFOp>(loc, opa, opb);
-  rewriter.replaceOp(op, divOp.getResult());
+  if (supportsPreciseMath(op))
+    rewriter.replaceOpWithNewOp<arith::PreciseDivFOp>(op, opa, opb);
+  else
+    rewriter.replaceOpWithNewOp<arith::DivFOp>(op, opa, opb);
   return success();
 }
 
@@ -2646,7 +2654,10 @@ LogicalResult TritonMulhiuiConverter::matchAndRewrite(
 LogicalResult TritonPreciseSqrtConverter::matchAndRewrite(
     triton::PreciseSqrtOp op, OpAdaptor adaptor,
     ConversionPatternRewriter &rewriter) const {
-  rewriter.replaceOpWithNewOp<math::SqrtOp>(op, adaptor.getOperands());
+  if (supportsPreciseMath(op))
+    rewriter.replaceOpWithNewOp<math::PreciseSqrtOp>(op, op.getX());
+  else
+    rewriter.replaceOpWithNewOp<math::SqrtOp>(op, op.getX());
   return success();
 }
 

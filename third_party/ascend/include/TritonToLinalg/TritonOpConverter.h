@@ -48,20 +48,7 @@ using namespace triton;
 
 static constexpr unsigned kFuncNameCap = 128;
 
-/*
-Convert `tt.precise_div` operation to `arith.divf` operation.
-tensor_x / tensor_y
-
-```ttir
-  %11 = tt.precise_divf %7, %10 : tensor<100xf32>
-```
-
-converts to:
-
-```mlir
-  %11 = arith.divf %7, %10 : tensor<100xf32>
-```
-*/
+// Preserve the requested rounding for targets with precise math support.
 struct PreciseDivConverter : public OpConversionPattern<triton::PreciseDivFOp> {
 public:
   using OpConversionPattern<triton::PreciseDivFOp>::OpConversionPattern;

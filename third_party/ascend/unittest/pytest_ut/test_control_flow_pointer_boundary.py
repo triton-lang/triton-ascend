@@ -264,6 +264,7 @@ def _assert_output(actual, expected):
 
 
 @pytest.mark.parametrize("choose", [0, 1])
+@pytest.mark.skip(reason="Block pointers have been removed in favor of the tensor descriptor API")
 def test_block_ptr_if_carries_complete_dynamic_descriptor(choose):
     a_cpu, b_cpu, a, b = _inputs()
     descriptor = torch.tensor([40, 29, 2, 3, 3, 5], dtype=torch.int64, device="npu")

@@ -54,9 +54,9 @@ void libentry::ArgProcessor::classifyArguments(
       continue;
     }
 
-    if (param.attr("is_constexpr").cast<py::bool_>()) {
+    if (py::cast<bool>(param.attr("is_constexpr"))) {
       const_args_.append(val);
-    } else if (param.attr("do_not_specialize").cast<py::bool_>()) {
+    } else if (py::cast<bool>(param.attr("do_not_specialize"))) {
       dns_args_.append(val);
       k_args_.append(val);
     } else {
@@ -74,11 +74,11 @@ KeyType libentry::ArgProcessor::generateKey() {
   for (auto arg : spec_args_) {
     if (is_tensor(arg)) {
       auto dtype = arg.attr("dtype");
-      uintptr_t data_ptr = arg.attr("data_ptr")().cast<uintptr_t>();
+      uintptr_t data_ptr = py::cast<uintptr_t>(arg.attr("data_ptr")());
       bool aligned = (data_ptr & (divisibility_ - 1)) == 0;
       spec_key.append(py::make_tuple(dtype, aligned));
     } else {
-      spec_key.append(py::make_tuple(py::type::of(arg), arg));
+      spec_key.append(py::make_tuple(py::borrow<py::object>(arg.type()), arg));
     }
   }
 
@@ -87,9 +87,9 @@ KeyType libentry::ArgProcessor::generateKey() {
     if (is_tensor(arg)) {
       dns_key.append(arg.attr("dtype"));
     } else if (!is_int(arg)) {
-      dns_key.append(py::type::of(arg));
+      dns_key.append(py::borrow<py::object>(arg.type()));
     } else {
-      int64_t val = arg.cast<int64_t>();
+      int64_t val = py::cast<int64_t>(arg);
       if (val >= -0x80000000LL && val <= 0x7FFFFFFFLL) {
         dns_key.append(py::str("i32"));
       } else if (val >= 0 && val <= 0xFFFFFFFFFFFFFFFFLL) {
@@ -109,7 +109,7 @@ KeyType libentry::ArgProcessor::generateKey() {
   list_append(spec_key);
   list_append(dns_key);
   list_append(const_args_);
-  return result;
+  return py::tuple(result);
 }
 
 py::list libentry::ArgProcessor::getKArgs() { return k_args_; }

@@ -425,7 +425,7 @@ index 129de3b46..1b87f5556 100644
                                    SmallVectorImpl<RegionSuccessor> &regions) {
    if (!point.isParent()) {
 +#ifdef __LLVM_MAJOR_VERSION_23_COMPATIBLE__
-+    regions.push_back(RegionSuccessor::parent());
++    regions.push_back(RegionSuccessor(getOperation()));
 +#else
      regions.push_back(RegionSuccessor(getResults()));
 +#endif
@@ -437,9 +437,9 @@ index 129de3b46..1b87f5556 100644
  
 +#ifdef __LLVM_MAJOR_VERSION_23_COMPATIBLE__
 +ValueRange ScopeOp::getSuccessorInputs(RegionSuccessor successor) {
-+  // LLVM 23: RegionSuccessor::parent() no longer carries results; report them
-+  // here so scope.return operands match the parent successor inputs.
-+  return successor.isParent() ? getResults() : ValueRange();
++  // LLVM 23: the parent successor is represented as a successor operation;
++  // report its inputs here so scope.return operands match the parent successor.
++  return successor.isOperation() ? getResults() : ValueRange();
 +}
 +#endif
 +
@@ -649,13 +649,15 @@ diff --git a/bishengir/triton/lib/Dialect/TritonGPU/IR/Ops.cpp b/bishengir/trito
 index b3f5cf9a2..5afeb482c 100644
 --- a/bishengir/triton/lib/Dialect/TritonGPU/IR/Ops.cpp
 +++ b/bishengir/triton/lib/Dialect/TritonGPU/IR/Ops.cpp
-@@ -876,7 +876,11 @@ void WarpSpecializeOp::getSuccessorRegions(
+@@ -876,7 +876,13 @@ void WarpSpecializeOp::getSuccessorRegions(
    }
    // And the default region branches transparently back to the parent.
-   assert(src.getRegionOrNull() == &getDefaultRegion());
 +#ifdef __LLVM_MAJOR_VERSION_23_COMPATIBLE__
-+  successors.push_back(RegionSuccessor::parent());
++  assert(src.getTerminatorPredecessorOrNull()->getParentRegion() ==
++         &getDefaultRegion());
++  successors.push_back(RegionSuccessor(getOperation()));
 +#else
+   assert(src.getRegionOrNull() == &getDefaultRegion());
    successors.push_back(RegionSuccessor(getResults()));
 +#endif
  }

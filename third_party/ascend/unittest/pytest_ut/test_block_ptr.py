@@ -66,6 +66,7 @@ paras = [
 
 
 @pytest.mark.parametrize('para_type,data_type,XB,YB,ZB', paras)
+@pytest.mark.skip(reason="Block pointers have been removed in favor of the tensor descriptor API")
 def test_npu(para_type, data_type, XB, YB, ZB):
 
     x = torch.randint(low=-128, high=128, size=(XB, YB, ZB), dtype=data_type).npu()
@@ -179,6 +180,7 @@ def tt_func(inputs, scale, cu_lens):
     [8, 1024, 1024, True],
     [8, 1024, 1024, False],
 ])
+@pytest.mark.skip(reason="Block pointers have been removed in favor of the tensor descriptor API")
 def test_func(param_list):
     bsz, max_len, max_n, test_align = param_list
     lens = torch.randint(max_len // 2, max_len, (bsz, ), dtype=torch.int32, device="npu")

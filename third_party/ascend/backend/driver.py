@@ -103,7 +103,20 @@ class NPUUtils(object):
         return self.npu_utils_mod
 
     def load_binary(self, name, kernel, shared, device, mix_mode):
-        return self._load_mod().load_kernel_binary(name, kernel, shared, device, mix_mode)
+        mod, func, n_regs, n_spills, n_max_threads = self._load_mod().load_kernel_binary(
+            name, kernel, shared, device, mix_mode)
+        # Upstream Triton validates metadata.num_warps * metadata.warp_size
+        # against n_max_threads (commit "Validate thread count against the
+        # kernel's compiled warp size").  It used to read the target warp
+        # size, which is 0 on Ascend, so the check was effectively skipped.
+        # It now uses the compiled warp size (32 on Ascend) and would reject
+        # every launch because the C++ loader reports n_max_threads = 0.
+        # Ascend launches are block-based (aclrtLaunchKernel block_dim is the
+        # grid size) with no per-block hardware thread limit, so report a
+        # "no limit" value to keep valid SIMT launches from being rejected.
+        if n_max_threads == 0:
+            n_max_threads = 0x7FFFFFFF
+        return mod, func, n_regs, n_spills, n_max_threads
 
     def _get_npu_device_limit_form_env(self) -> tuple[int, int]:
         """Read and validate the NPU_DEVICE_LIMIT env var, return the capped AICore and AIVector counts.

@@ -118,7 +118,12 @@ def matmul_kernel(
             task_m_idx = localRelativeBlock % curThresholdM + block_idx // (BLOCK_TRESHHOLD *
                                                                             NUM_BLOCKS_N) * BLOCK_TRESHHOLD
             # 求最小公倍数，方便求基本块的坐标
-            x, y = curThresholdM, curThresholdN if curThresholdM > curThresholdN else curThresholdN, curThresholdM
+            if curThresholdM > curThresholdN:
+                x = curThresholdM
+                y = curThresholdN
+            else:
+                x = curThresholdN
+                y = curThresholdM
             while y != 0:
                 x, y = y, x % y
             lcm = curThresholdM * curThresholdN // x

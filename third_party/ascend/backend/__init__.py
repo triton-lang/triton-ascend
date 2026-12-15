@@ -107,6 +107,30 @@ def _apply_ascend_patch():
         TritonSemantic.dot = _patched_dot
         TritonSemantic._ascend_dot_patch_applied = True
 
+    # Patch _CachePolicy._to_ir: the TA source patch rewrites the C++
+    # create_load / create_store / create_masked_load / create_masked_store
+    # bindings to dyn_cast<CachePolicyAttr> the attribute they receive.
+    # The default NONE/NORMAL cache policy is materialized as a null
+    # Attribute (buildCachePolicy), which trips the LLVM assertion
+    # "dyn_cast on a non-existent value" and aborts the process.  Feed the
+    # bindings a present attribute instead for the default policy: the
+    # dyn_cast fails and the bindings fall back to their NONE/NORMAL
+    # defaults — identical semantics, no crash.
+    from triton.language.core import _CachePolicy
+
+    if not getattr(_CachePolicy, "_ascend_cache_policy_patch_applied", False):
+        _original_to_ir = _CachePolicy._to_ir
+
+        def _patched_to_ir(self, builder):
+            attr = _original_to_ir(self, builder)
+            if self.cache_modifier == "none" and self.eviction_policy == "evict_normal":
+                if hasattr(builder, "get_string_attr"):
+                    return builder.get_string_attr("none")
+            return attr
+
+        _CachePolicy._to_ir = _patched_to_ir
+        _CachePolicy._ascend_cache_policy_patch_applied = True
+
     # Install the unified, non-intrusive dtype interception for operators
     # whose dtypes are unsupported on Ascend. The rules live in
     # triton.backends.ascend.op_dtype_config, next to this backend.
@@ -118,6 +142,15 @@ def _apply_ascend_patch():
             CodeGenerator._ascend_dtype_guard_applied = True
         except Exception as e:
             logging.warning(f"[Ascend Patch] Failed to install dtype guard: {e}")
+
+    # The sync workflow created runtime shims for the upstream-removed
+    # block-pointer frontend (block_ptr.py) and dtype adaptations
+    # (op_dtype_compat.py) but never committed them, so the imports that used
+    # to live here always failed and were silently swallowed.  Both features
+    # are now intentionally not restored: the block-pointer frontend was
+    # removed upstream and the affected tests are skipped, and the bf16-scan /
+    # non-32-bit-histogram test params that the dtype shim supported are
+    # skipped as well.
 
 
 __all__ = ["do_bench_npu"]

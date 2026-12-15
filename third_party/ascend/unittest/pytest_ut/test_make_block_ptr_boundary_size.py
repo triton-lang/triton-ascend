@@ -36,6 +36,7 @@ import torch_npu
 
 import triton
 import triton.language as tl
+import pytest
 
 
 @triton.jit
@@ -120,6 +121,7 @@ def _check_boundary(actual: torch.Tensor, expected: torch.Tensor, tag: str):
     )
 
 
+@pytest.mark.skip(reason="Block pointers have been removed in favor of the tensor descriptor API")
 def test_boundary_size_unchecked_axis():
     TOTAL_M, TOTAL_N = 8, 60
     BLOCK_M, BLOCK_N = 4, 32
@@ -144,6 +146,7 @@ def test_boundary_size_unchecked_axis():
     _check_boundary(out_kernel, out_ref, "unchecked_axis")
 
 
+@pytest.mark.skip(reason="Block pointers have been removed in favor of the tensor descriptor API")
 def test_boundary_size_permuted_strides():
     shape = (20, 30, 40)
     block_shape = (1, 16, 64)

@@ -615,6 +615,11 @@ def _worker_request(backend, source, options, env_vars, variant):
                 autotuning_knobs=_knob_overrides(knobs.autotuning), propagate_env=knobs.propagate_env)
 
 
+def _plan_decline_payload(decline):
+    # Axis and factor identify the variant, not the compiler diagnostic.
+    return {k: v for k, v in decline.items() if k not in ('axis', 'factor')}
+
+
 def _cacheable_decline(payload, *, reasons=_CACHEABLE_DECLINES):
     return (isinstance(payload, dict) and payload.keys() <= {'reason', 'stage', 'analysis'}
             and payload.get('stage') == 'ttir' and payload.get('reason') in reasons

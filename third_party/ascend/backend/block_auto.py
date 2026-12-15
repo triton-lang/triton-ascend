@@ -5,7 +5,8 @@ import hashlib
 from pathlib import Path
 import tempfile
 
-from .block_batching_worker import _CACHEABLE_DECLINES, _DETERMINISTIC_MODEL_LIMITS, _cacheable_decline
+from .block_batching_worker import (_CACHEABLE_DECLINES, _DETERMINISTIC_MODEL_LIMITS, _cacheable_decline,
+                                    _plan_decline_payload)
 
 # These proofs can depend on the requested grid, axis or layout. Only the
 # full selection key captures that context. Keep the launch fast path stricter.
@@ -42,23 +43,16 @@ def _cacheable_candidate(row):
 
 
 def _cacheable_selection(report):
+    """Check the ranked candidates and any probes discarded during planning."""
     selection = report["selection"]
-    # A decision persists when every outcome behind it reproduces, not only
-    # when the model priced everything. A kernel the model cannot price is a
-    # stable fact about that kernel, so each process rediscovering it buys
-    # nothing. Resource limits and abnormal exits still arrive as a
-    # failure_kind and stay retryable.
     if selection.get("failure_kind") or selection.get("compile_rejections"):
         return False
     candidates = selection["candidates"]
-    if selection.get("selected_key") not in candidates or not all(
-            _cacheable_candidate(row) for row in candidates.values()):
+    if selection.get("selected_key") not in candidates:
         return False
-    for decline in report["plan"].get("declines", ()):
-        payload = {k: v for k, v in decline.items() if k not in ("factor", "axis")}
-        if not _cacheable_decline(payload, reasons=_SELECTION_DECLINES):
-            return False
-    return True
+    return all(_cacheable_candidate(row) for row in candidates.values()) and all(
+        _cacheable_decline(_plan_decline_payload(decline), reasons=_SELECTION_DECLINES)
+        for decline in report["plan"].get("declines", ()))
 
 
 class _SelectionCache:
@@ -301,13 +295,13 @@ def _compile_selected(backend, frozen, common, baseline_options, compile_variant
                                         _remember_decline)
     selection, plan, prepared = report["selection"], report["plan"], report["prepared"]
     for decline in plan.get("declines", ()):
+        # A selection-only refusal has no per-variant cache entry.
+        if decline.get("reason") not in _CACHEABLE_DECLINES:
+            continue
         values = dict(common, block_batching_factor=decline["factor"], block_batching_axis=decline["axis"],
                       block_batching_grid=tuple(contract["grid"]))
         identity = _variant_key(frozen, backend, backend.parse_options(values), env_vars)
-        _remember_decline(_candidate_cache(identity), identity,
-                          {k: v
-                           for k, v in decline.items()
-                           if k not in ("axis", "factor")})
+        _remember_decline(_candidate_cache(identity), identity, _plan_decline_payload(decline))
     factor, axis = selection["factor"], selection["selected_axis"]
     if type(factor) is not int or factor not in (1, 2, 4) or (factor > 1 and axis not in (0, 1, 2)):
         raise BatchCompileError("invalid TTIR selection", kind="ProtocolError", stage="select")

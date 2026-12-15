@@ -4,7 +4,7 @@
 
 **Q: 如何正确安装Triton Ascend？是否支持pip直接安装？**
 
-A: Triton Ascend 各版本均支持pip直接安装：
+A: Triton Ascend各版本均支持pip直接安装：
 
 ```bash
 pip install triton-ascend

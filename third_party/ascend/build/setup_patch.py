@@ -361,7 +361,7 @@ def _ensure_distributed_submodule():
     if os.getenv("TRITON_BUILD_TD", "OFF").upper() not in ["ON", "1", "YES", "TRUE", "Y"]:
         return
     distributed_dir = _REPO_ROOT / "third_party" / "ascend" / "Triton-distributed-ascend"
-    commit_id = "b8f77ceadbd20b769289ce7d3d53e5cb5c3eb68e"
+    commit_id = "886bd4f44f96c406800b284f47bc6deba21045a5"
     if not distributed_dir.is_dir():
         try:
             _git_check_call_with_retry([
@@ -369,7 +369,7 @@ def _ensure_distributed_submodule():
                 "clone",
                 "https://gitcode.com/Ascend/Triton-distributed-ascend.git",
                 "-b",
-                "master",
+                "release/v2.1.x",
             ], cwd=_REPO_ROOT / "third_party" / "ascend")
         except Exception:
             # A clone interrupted by a network failure leaves a partially

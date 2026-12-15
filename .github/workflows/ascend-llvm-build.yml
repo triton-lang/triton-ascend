@@ -35,6 +35,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       changed: ${{ steps.diff.outputs.changed }}
+      sdk-hash: ${{ steps.diff.outputs.sdk-hash }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -43,14 +44,26 @@ jobs:
       - name: Check LLVM inputs against the PR merge commit's base parent
         id: diff
         shell: bash
+        env:
+          TARGET_OS: ${{ inputs.target-os }}
         run: |
-          files=$(git diff --no-renames --name-only HEAD^1 HEAD -- \
-            cmake/llvm-hash.txt 'third_party/ascend/patch/llvm_patch_*.patch' \
-            .github/workflows/ascend-llvm-build.yml .github/workflows/build/almalinux.Dockerfile \
+          sdk_inputs=(
+            cmake/llvm-hash.txt
+            'third_party/ascend/patch/llvm_patch_*.patch'
+            .github/workflows/ascend-llvm-build.yml
+          )
+          almalinux_dockerfile=.github/workflows/build/almalinux.Dockerfile
+          files=$(git diff --no-renames --name-only HEAD^1 HEAD -- "${sdk_inputs[@]}" "$almalinux_dockerfile" \
             .github/workflows/build/install-llvm-artifact.sh)
           if [[ -n "$files" ]]; then
             printf 'LLVM inputs changed:\n%s\n' "$files"
             echo "changed=true" >> "$GITHUB_OUTPUT"
+            if [[ "$TARGET_OS" == almalinux ]]; then
+              sdk_inputs+=("$almalinux_dockerfile")
+            fi
+            # The index includes the paths and blob IDs of files outside the sparse checkout.
+            sdk_hash=$(git ls-files --stage -z -- "${sdk_inputs[@]}" | sha256sum | cut -d' ' -f1)
+            echo "sdk-hash=$sdk_hash" >> "$GITHUB_OUTPUT"
           else
             echo "changed=false" >> "$GITHUB_OUTPUT"
           fi
@@ -77,13 +90,6 @@ jobs:
     steps:
     - name: Checkout Repo
       uses: actions/checkout@v5
-
-    - name: Install build tools
-      if: matrix.target-os == 'ubuntu'
-      shell: bash
-      run: |
-        apt-get update
-        apt-get install -y --no-install-recommends clang lld
 
     - name: Fetch LLVM Commit Hash
       shell: bash
@@ -119,7 +125,23 @@ jobs:
         echo "LLVM installation directory name: ${INSTALL_DIR}"
         echo "llvm_install_dir=${INSTALL_DIR}" >> ${GITHUB_ENV}
 
+    - name: Cache packaged LLVM SDK for this PR
+      id: sdk
+      if: github.event_name == 'pull_request' && needs.check-pr.outputs.sdk-hash != ''
+      uses: actions/cache@v4
+      with:
+        path: ${{ env.llvm_install_dir }}.tar.gz
+        key: llvm-pr-sdk-${{ matrix.target-os }}-${{ matrix.config.arch }}-${{ needs.check-pr.outputs.sdk-hash }}
+
+    - name: Install build tools
+      if: steps.sdk.outputs.cache-hit != 'true' && matrix.target-os == 'ubuntu'
+      shell: bash
+      run: |
+        apt-get update
+        apt-get install -y --no-install-recommends clang lld
+
     - name: Checkout LLVM
+      if: steps.sdk.outputs.cache-hit != 'true'
       uses: actions/checkout@v5
       with:
         repository: llvm/llvm-project
@@ -127,6 +149,7 @@ jobs:
         ref: ${{ env.llvm_commit_hash }}
 
     - name: Apply LLVM patches
+      if: steps.sdk.outputs.cache-hit != 'true'
       shell: bash
       run: |
         LLVM_SHORT="${{ env.short_llvm_commit_hash }}"
@@ -143,6 +166,7 @@ jobs:
         fi
 
     - name: Set up Python
+      if: steps.sdk.outputs.cache-hit != 'true'
       shell: bash
       run: |
         if command -v python3 2>/dev/null; then
@@ -156,6 +180,7 @@ jobs:
         fi
 
     - name: Install Prerequisites
+      if: steps.sdk.outputs.cache-hit != 'true'
       shell: bash
       run: |
         python3 -m pip install cmake ninja sccache
@@ -166,13 +191,14 @@ jobs:
       # Linking mlir-opt with GNU ld needs 6-10GB and gets OOM-killed on the
       # 4-CPU pods.  lld uses far less memory and is required by
       # -DCMAKE_LINKER=lld in the configure step below.
-      if: matrix.target-os == 'ubuntu'
+      if: steps.sdk.outputs.cache-hit != 'true' && matrix.target-os == 'ubuntu'
       shell: bash
       run: |
         apt-get install -y lld-15
         update-alternatives --install /usr/bin/lld lld /usr/bin/lld-15 100
 
     - name: Enable Cache
+      if: steps.sdk.outputs.cache-hit != 'true'
       uses: actions/cache@v4
       with:
         path: ${{ env.SCCACHE_DIR }}
@@ -180,7 +206,7 @@ jobs:
         restore-keys: ${{ matrix.target-os }}-${{ matrix.config.arch }}-
 
     - name: Configure, Build, and Install LLVM (Ubuntu)
-      if: matrix.target-os == 'ubuntu'
+      if: steps.sdk.outputs.cache-hit != 'true' && matrix.target-os == 'ubuntu'
       shell: bash
       env:
         LLVM_INSTALL_DIR: ${{ env.llvm_install_dir }}
@@ -210,7 +236,7 @@ jobs:
         tar czf "${LLVM_INSTALL_DIR}.tar.gz" "${LLVM_INSTALL_DIR}"
 
     - name: Ensure sccache dir exists
-      if: matrix.target-os == 'almalinux'
+      if: steps.sdk.outputs.cache-hit != 'true' && matrix.target-os == 'almalinux'
       env:
         SCCACHE_DIR_PATH: ${{ env.SCCACHE_DIR }}
       run: |
@@ -218,7 +244,7 @@ jobs:
         touch "${SCCACHE_DIR_PATH}/.gitkeep"
 
     - name: Build LLVM Image (AlmaLinux)
-      if: matrix.target-os == 'almalinux'
+      if: steps.sdk.outputs.cache-hit != 'true' && matrix.target-os == 'almalinux'
       uses: docker/build-push-action@v7
       with:
         context: .
@@ -230,7 +256,7 @@ jobs:
         outputs: type=local,dest=.
 
     - name: Extract LLVM Artifacts (AlmaLinux)
-      if: matrix.target-os == 'almalinux'
+      if: steps.sdk.outputs.cache-hit != 'true' && matrix.target-os == 'almalinux'
       shell: bash
       env:
         SCCACHE_DIR_PATH: ${{ env.SCCACHE_DIR }}
@@ -275,4 +301,5 @@ jobs:
         obsutil/obsutil cp -u "${{ env.llvm_install_dir }}.tar.gz" obs://triton-ascend-artifacts/llvm-builds/
 
     - name: Dump Sccache Statistics
+      if: steps.sdk.outputs.cache-hit != 'true'
       run: sccache --show-stats

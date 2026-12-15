@@ -51,10 +51,17 @@ jobs:
           submodules: "true"
           path: pr
 
+      - name: Compute build dependency cache key
+        id: deps-key
+        run: pr/.github/workflows/scripts/triton-deps-cache-key.sh base
+
       - name: Restore build dependencies for the base build
-        uses: ./pr/.github/actions/restore-triton-dependencies
+        uses: actions/cache/restore@v4
         with:
-          source-directory: base
+          path: |
+            ~/.triton/llvm
+            ~/.triton/json
+          key: ${{ steps.deps-key.outputs.key }}
 
       - name: Build triton-ascend base
         shell: bash
@@ -151,11 +158,11 @@ jobs:
     permissions:
       contents: read
     steps:
-      # A manual run can target a PR that predates the local cache action.
-      - name: Checkout workflow action
+      # Use the workflow revision of the key script even when a manual run targets an older PR.
+      - name: Checkout workflow script
         uses: actions/checkout@v4
         with:
-          sparse-checkout: .github/actions/restore-triton-dependencies
+          sparse-checkout: .github/workflows/scripts
           persist-credentials: false
 
       - name: Checkout PR
@@ -205,10 +212,17 @@ jobs:
           python3.12 -m pip install pytest==8.3.5 einops==0.8.1
           python3.12 -c 'import torch, torch_npu, numpy, packaging; print("Mojo import dependencies are available")'
 
+      - name: Compute build dependency cache key
+        id: deps-key
+        run: .github/workflows/scripts/triton-deps-cache-key.sh pr
+
       - name: Restore build dependencies
-        uses: ./.github/actions/restore-triton-dependencies
+        uses: actions/cache/restore@v4
         with:
-          source-directory: pr
+          path: |
+            ~/.triton/llvm
+            ~/.triton/json
+          key: ${{ steps.deps-key.outputs.key }}
 
       - name: Install Bisheng compiler
         shell: bash

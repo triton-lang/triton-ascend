@@ -145,8 +145,17 @@ jobs:
           fi
           echo "/usr/local/bisheng/tools/bishengir/bin" >> $GITHUB_PATH
 
+      - name: Compute build dependency cache key
+        id: deps-key
+        run: .github/workflows/scripts/triton-deps-cache-key.sh
+
       - name: Restore build dependencies
-        uses: ./.github/actions/restore-triton-dependencies
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.triton/llvm
+            ~/.triton/json
+          key: ${{ steps.deps-key.outputs.key }}
 
       # ── Install the sync workflow package + Claude Code CLI ────────────────
       - name: Install TA_main2main_workflow

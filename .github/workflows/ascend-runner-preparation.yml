@@ -37,7 +37,7 @@ jobs:
             cmake/*.txt
             cmake/*.json
             third_party/ascend/patch/llvm_patch_*.patch
-            .github/actions/restore-triton-dependencies/**
+            .github/workflows/scripts/triton-deps-cache-key.sh
       - name: Detect if enough time has passed since last post-submit run
         id: detect-time
         if: github.event_name == 'push'

@@ -35,9 +35,18 @@ jobs:
       - name: Add git safe directory
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
+      - name: Compute build dependency cache key
+        id: deps-key
+        run: .github/workflows/scripts/triton-deps-cache-key.sh
+
       - name: Restore build dependencies
         id: deps
-        uses: ./.github/actions/restore-triton-dependencies
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.triton/llvm
+            ~/.triton/json
+          key: ${{ steps.deps-key.outputs.key }}
 
       - name: Download and install Bisheng compiler
         shell: bash
@@ -155,7 +164,7 @@ jobs:
           path: |
             ~/.triton/llvm
             ~/.triton/json
-          key: ${{ steps.deps.outputs.cache-key }}
+          key: ${{ steps.deps-key.outputs.key }}
 
       - name: CCache stats
         run: ccache --print-stats

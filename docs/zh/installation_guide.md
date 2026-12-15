@@ -174,7 +174,7 @@ pip install -e . --extra-index-url=https://repo.huaweicloud.com/repository/pypi/
 
 4.2 源码编译：
 
-请参考[shmem项目](https://gitcode.com/cann/shmem) README.md中的[“安装”→“方式三：源码编译”](https://gitcode.com/cann/shmem/blob/v1.7.0/README.md#%E5%AE%89%E8%A3%85:~:text=%E6%96%B9%E5%BC%8F%E4%B8%89%EF%BC%9A%E6%BA%90%E7%A0%81%E7%BC%96%E8%AF%91)章节。
+请参考[shmem项目](https://gitcode.com/cann/shmem) README.md中的[“安装”→“方式三：源码编译”](https://gitcode.com/cann/shmem/blob/master/README.md#%E5%AE%89%E8%A3%85:~:text=%E6%96%B9%E5%BC%8F%E4%B8%89%EF%BC%9A%E6%BA%90%E7%A0%81%E7%BC%96%E8%AF%91)章节。
 
 <a id="container-image-installation"></a>
 

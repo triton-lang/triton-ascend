@@ -172,7 +172,7 @@ If you need to customize the LLVM build process, follow the steps below to compi
 
 4.2 Compile from source:
 
-Refer to the ['Installation' -> 'Method 3: Build from source' section](https://gitcode.com/cann/shmem/blob/v1.7.0/README_en.md#installation:~:text=Method%203%3A%20Build%20from%20source) of the [shmem project](https://gitcode.com/cann/shmem) README.md.
+Refer to the ['Installation' -> 'Method 3: Build from source' section](https://gitcode.com/cann/shmem/blob/master/README_en.md#installation:~:text=Method%203%3A%20Build%20from%20source) of the [shmem project](https://gitcode.com/cann/shmem) README.md.
 
 <a id="container-image-installation"></a>
 

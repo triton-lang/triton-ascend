@@ -20,5 +20,5 @@ def test_compile_hint_multibuffer_invalid_value():
     y = torch.empty_like(x)
 
     with pytest.raises(triton.compiler.errors.CompilationError) as exc_info:
-        kernel_with_invalid_multibuffer[(1,)](x, y, XBLOCK=128)
+        kernel_with_invalid_multibuffer[(1, )](x, y, XBLOCK=128)
     assert "only support bufferize equals 2" in str(exc_info.value)

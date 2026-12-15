@@ -76,7 +76,8 @@ from .scope import pipeline, scope
 from .alloc import alloc
 from .fill import fill
 from .dma import (
-    L2CachePolicy,
+    LoadL2CachePolicy,
+    StoreL2CachePolicy,
     AtomicKind,
     UnitFlagMode,
     FixpipeDMAMode,
@@ -85,6 +86,7 @@ from .dma import (
     FixpipePreQuantMode,
     FixpipePreReluMode,
     LoadGM2UBParams,
+    StoreUB2GMParams,
     LoadGM2L1Mode,
     LoadGM2L1Params,
     CopyL12BTParams,
@@ -167,7 +169,8 @@ __all__ = [
     "static_assert",
     "static_range",
     "AddressSpace",
-    "L2CachePolicy",
+    "LoadL2CachePolicy",
+    "StoreL2CachePolicy",
     "AtomicKind",
     "UnitFlagMode",
     "FixpipeDMAMode",
@@ -176,6 +179,7 @@ __all__ = [
     "FixpipePreQuantMode",
     "FixpipePreReluMode",
     "LoadGM2UBParams",
+    "StoreUB2GMParams",
     "LoadGM2L1Mode",
     "LoadGM2L1Params",
     "CopyL12BTParams",

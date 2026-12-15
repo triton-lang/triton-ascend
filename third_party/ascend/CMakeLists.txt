@@ -135,6 +135,14 @@ add_triton_plugin(TritonAscend
   BiShengIRScopeDialect
   BiShengIRHIVMDialect
 )
+target_link_libraries(TritonAscend PRIVATE Python3::Module nanobind-static)
+
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+  # nanobind's fixed-size arg_data indexing of std::optional<> method parameters
+  # (e.g. create_gather_out_to_ub) trips a false-positive -Warray-bounds under
+  # -Werror. The core triton target applies the same suppression.
+  target_compile_options(TritonAscend PRIVATE -Wno-array-bounds)
+endif()
 
 option(TRITON_ENABLE_COVERAGE_LLVM_COV "Enable code llvm-cov coverage tool for Ascend plugin " OFF)
 if(TRITON_ENABLE_COVERAGE_LLVM_COV)

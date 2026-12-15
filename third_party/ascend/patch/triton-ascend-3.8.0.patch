@@ -1,11 +1,8 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 43e33fbc80..d45302902e 100644
+index e3cc47ceeb..4913524b8a 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -12,21 +12,30 @@ include(CTest)
- 
- set(CMAKE_CXX_STANDARD 20)
- set(CMAKE_CXX_STANDARD_REQUIRED ON)
+@@ -14,12 +14,16 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
  set(CMAKE_INCLUDE_CURRENT_DIR ON)
  list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
  
@@ -22,8 +19,7 @@ index 43e33fbc80..d45302902e 100644
  option(TRITON_BUILD_NVIDIA_GSAN_RUNTIME
         "Build the CUDA/NVPTX GSan device runtime for the NVIDIA backend" ON)
  option(TRITON_STABLE_ABI "Build with Python Stable ABI (abi3) for Python 3.12+" OFF)
- option(TRITON_BUILD_UT "Build C++ Triton Unit Tests" ON)
- option(TRITON_BUILD_WITH_CCACHE "Build with ccache (if available)" ON)
+@@ -28,6 +32,11 @@ option(TRITON_BUILD_WITH_CCACHE "Build with ccache (if available)" ON)
  option(TRITON_OFFLINE_BUILD "Build without downloading dependencies" OFF)
  option(TRITON_EXT_ENABLED "Build with default visibility for Triton+LLVM symbol exposure to plugin extensions" OFF)
  set(TRITON_CODEGEN_BACKENDS "" CACHE STRING "Enable different codegen backends")
@@ -33,6 +29,8 @@ index 43e33fbc80..d45302902e 100644
 +endif()
 +
  set(TRITON_VERSION "" CACHE STRING "Triton version string (passed from setup.py)")
+ 
+ set(TRITON_CACHE_PATH "" CACHE PATH "Path to triton cache")
 @@ -271,6 +280,21 @@ function(add_triton_library name)
    set_property(GLOBAL APPEND PROPERTY TRITON_LIBS ${name})
    add_triton_object(${name} ${ARGN})
@@ -55,15 +53,7 @@ index 43e33fbc80..d45302902e 100644
  endfunction()
  
  set_property(GLOBAL PROPERTY TRITON_PLUGINS "")
-@@ -286,15 +310,15 @@ endfunction()
- # Disable warnings that show up in external code (gtest;nanobind)
- if(NOT MSVC)
-   set(TRITON_DISABLE_EH_RTTI_FLAGS "$<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions;-fno-rtti>")
-   if(NOT TRITON_EXT_ENABLED)
-     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fvisibility=hidden")
-   else()
-     # Inform plugin loader if that libtriton is compiled with visibility
-     # so that they will not proceed with loading plugins if that will
+@@ -294,7 +318,7 @@ if(NOT MSVC)
      # crash a Triton not compiled with visibility due to missing symbols.
      set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -DTRITON_EXT_ENABLED=1")
    endif()
@@ -72,7 +62,7 @@ index 43e33fbc80..d45302902e 100644
  else()
    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} /wd4244 /wd4624 /wd4715 /wd4530")
  endif()
-@@ -318,5 +342,31 @@ if (NOT WIN32 AND NOT APPLE AND NOT BSD)
+@@ -318,6 +342,32 @@ if (NOT WIN32 AND NOT APPLE AND NOT BSD)
    link_libraries(stdc++fs)
  endif()
  
@@ -104,38 +94,19 @@ index 43e33fbc80..d45302902e 100644
 +endif()
  ################################################################################
  # Python module
-@@ -330,31 +380,41 @@ if(TRITON_BUILD_PYTHON_MODULE)
+ ################################################################################
+@@ -329,6 +379,10 @@ if(TRITON_BUILD_PYTHON_MODULE)
+ 
    # Python Interpreter is used to run lit tests
    find_package(Python3 REQUIRED COMPONENTS Development.Module Interpreter)
-+  # need to include pybind11
 +  include_directories(${Python3_INCLUDE_DIRS})
-+  include_directories(${pybind11_INCLUDE_DIR})
 +  link_directories(${Python3_LIBRARY_DIRS})
 +  link_libraries(${Python3_LIBRARIES})
 +  add_link_options(${Python3_LINK_OPTIONS})
    # nanobind expects find_package(Python) which sets Python::Module target
    # and Python_* variables. Triton uses find_package(Python3) instead.
    # Bridge the two by aliasing the target and forwarding variables.
-   if(NOT TARGET Python::Interpreter)
-     add_executable(Python::Interpreter ALIAS Python3::Interpreter)
-   endif()
-   if(NOT TARGET Python::Module)
-     add_library(Python::Module ALIAS Python3::Module)
-     set(Python_EXECUTABLE "${Python3_EXECUTABLE}")
-     set(Python_INCLUDE_DIRS "${Python3_INCLUDE_DIRS}")
-     set(Python_SOABI "${Python3_SOABI}")
-     set(Python_VERSION "${Python3_VERSION}")
-     set(Python_INTERPRETER_ID "${Python3_INTERPRETER_ID}")
-   endif()
- 
-   find_package(nanobind CONFIG REQUIRED HINTS "${Python3_SITELIB}")
-   nanobind_build_library(nanobind-static)
-   if(TRITON_STABLE_ABI)
-     target_compile_definitions(nanobind-static PUBLIC Py_LIMITED_API=0x030C0000)
-   endif()
-   target_link_libraries(nanobind-static PRIVATE Python3::Module)
- 
-   foreach(CODEGEN_BACKEND ${TRITON_CODEGEN_BACKENDS})
+@@ -355,6 +409,10 @@ if(TRITON_BUILD_PYTHON_MODULE)
      add_subdirectory(third_party/${CODEGEN_BACKEND})
    endforeach()
  
@@ -146,7 +117,7 @@ index 43e33fbc80..d45302902e 100644
    if (TRITON_BUILD_PROTON)
      add_subdirectory(third_party/proton)
    endif()
-@@ -537,7 +597,13 @@ endif()
+@@ -537,6 +595,12 @@ endif()
  find_package(Threads REQUIRED)
  
  add_subdirectory(third_party/f2reduce)
@@ -159,10 +130,8 @@ index 43e33fbc80..d45302902e 100644
  add_subdirectory(bin)
  add_subdirectory(test)
  
- if(TRITON_BUILD_UT)
-
 diff --git a/bin/CMakeLists.txt b/bin/CMakeLists.txt
-index 885cffb78e..14bf4e8526 100644
+index 2a37535d35..d5a4159dcb 100644
 --- a/bin/CMakeLists.txt
 +++ b/bin/CMakeLists.txt
 @@ -1,10 +1,35 @@
@@ -280,12 +249,11 @@ index 885cffb78e..14bf4e8526 100644
    TritonTestAnalysis
    TritonTestDialect
    TritonTestProton
-
 diff --git a/bin/RegisterTritonDialects.h b/bin/RegisterTritonDialects.h
-index a7d60d5dff..4930e8e1fa 100644
+index d2e6ec97be..830fed1d04 100644
 --- a/bin/RegisterTritonDialects.h
 +++ b/bin/RegisterTritonDialects.h
-@@ -1,8 +1,38 @@
+@@ -1,6 +1,36 @@
  #pragma once
 +#include "ascend/include/AutoBlockify/Passes.h"
 +#include "ascend/include/DiscreteMaskAccessConversion/Passes.h"
@@ -322,8 +290,6 @@ index a7d60d5dff..4930e8e1fa 100644
  #include "amd/lib/TritonAMDGPUToLLVM/TargetInfo.h"
  #include "nvidia/include/Dialect/NVGPU/IR/Dialect.h"
  #include "nvidia/include/Dialect/NVWS/IR/Dialect.h"
- #include "nvidia/lib/TritonNVIDIAGPUToLLVM/TargetInfo.h"
- #include "proton/Dialect/include/Conversion/ProtonGPUToLLVM/Passes.h"
 @@ -98,6 +128,19 @@ inline void registerTritonDialects(mlir::DialectRegistry &registry) {
    mlir::triton::registerConvertTritonGPUToLLVMPass();
    mlir::triton::registerConvertNVGPUToLLVMPass();
@@ -387,7 +353,6 @@ index a7d60d5dff..4930e8e1fa 100644
 +      mlir::memref::MemRefDialect, mlir::bufferization::BufferizationDialect,
 +      mlir::func::FuncDialect>();
  }
-
 diff --git a/bin/triton-opt.cpp b/bin/triton-opt.cpp
 index 2d2570771a..91ed8b79ae 100644
 --- a/bin/triton-opt.cpp
@@ -408,12 +373,25 @@ index 2d2570771a..91ed8b79ae 100644
    return mlir::asMainReturnCode(mlir::MlirOptMain(
        argc, argv, "Triton (GPU) optimizer driver\n", registry));
  }
-
+diff --git a/include/triton/Dialect/Triton/IR/Dialect.h b/include/triton/Dialect/Triton/IR/Dialect.h
+index 01413f271c..79b4057bf4 100644
+--- a/include/triton/Dialect/Triton/IR/Dialect.h
++++ b/include/triton/Dialect/Triton/IR/Dialect.h
+@@ -93,6 +93,9 @@ public:
+   verifyBroadcastOpEncoding(RankedTensorType srcType,
+                             RankedTensorType dstType) const = 0;
+ 
++  virtual LogicalResult
++  verifyCatOpEncodingCompatibility(Operation *op) const = 0;
++
+   // Note: This function only verifies the operand encoding.  It doesn't infer
+   // the result encoding.
+   virtual LogicalResult
 diff --git a/include/triton/Dialect/Triton/IR/TritonAttrDefs.td b/include/triton/Dialect/Triton/IR/TritonAttrDefs.td
-index 5a76a1d7b1..4114df60ce 100644
+index ca1d7fafb1..14688a54e2 100644
 --- a/include/triton/Dialect/Triton/IR/TritonAttrDefs.td
 +++ b/include/triton/Dialect/Triton/IR/TritonAttrDefs.td
-@@ -130,8 +130,9 @@ def TT_InputPrecisionAttr : I32EnumAttr<
+@@ -136,8 +136,9 @@ def TT_InputPrecisionAttr : I32EnumAttr<
        I32EnumAttrCase<"TF32", 0, "tf32">,
        I32EnumAttrCase<"TF32x3", 1, "tf32x3">,
        I32EnumAttrCase<"IEEE", 2, "ieee">,
@@ -425,12 +403,461 @@ index 5a76a1d7b1..4114df60ce 100644
      ]>{
    let cppNamespace = "::mlir::triton";
  }
-
+diff --git a/include/triton/Dialect/Triton/IR/TritonOps.td b/include/triton/Dialect/Triton/IR/TritonOps.td
+index 03ebcd8989..c3d91e43b2 100644
+--- a/include/triton/Dialect/Triton/IR/TritonOps.td
++++ b/include/triton/Dialect/Triton/IR/TritonOps.td
+@@ -229,6 +229,21 @@ def TT_AddPtrOp : TT_Op<"addptr",
+     let hasFolder = 1;
+ }
+ 
++def TT_AdvanceOp : TT_Op<"advance",
++                         [Pure,
++                          TypesMatchWith<"result type matches ptr type",
++                                         "result", "ptr", "$_self">]> {
++    let summary = "Advance a tensor pointer by offsets";
++
++    let arguments = (ins TT_TensorPtr:$ptr, Variadic<I32>:$offsets);
++
++    let results = (outs TT_TensorPtr:$result);
++
++    let assemblyFormat = "$ptr `,` `[` $offsets `]` attr-dict `:` type($result)";
++
++    let hasFolder = 1;
++}
++
+ //
+ // Load/Store Ops
+ //
+@@ -249,10 +264,14 @@ def TT_LoadOp : TT_Op<"load", [
+ 
+     let arguments = (
+       ins
+-      TT_PtrLike:$ptr,
++      AnyTypeOf<[TT_PtrLike, TT_TensorPtr]>:$ptr,
+       Optional<TT_BoolLike>:$mask,
+       Optional<TT_Type>:$other,
+-      OptionalAttr<AnyAttr>:$cachePolicy,
++
++      DefaultValuedAttr<DenseI32ArrayAttr, "::llvm::ArrayRef<int32_t>{}">:$boundaryCheck,
++      OptionalAttr<TT_PaddingOptionAttr>:$padding,
++      DefaultValuedAttr<TT_CacheModifierAttr, "::mlir::triton::CacheModifier::NONE">:$cache,
++      DefaultValuedAttr<TT_EvictionPolicyAttr, "::mlir::triton::EvictionPolicy::NORMAL">:$evict,
+       DefaultValuedAttr<BoolAttr, "false">:$isVolatile
+     );
+ 
+@@ -260,14 +279,23 @@ def TT_LoadOp : TT_Op<"load", [
+ 
+     let builders = [
+         // A tensor of pointers or a pointer to a scalar
+-        OpBuilder<(ins "Value":$ptr,
+-                       CArg<"bool", "false">:$isVolatile)>,
++        OpBuilder<(ins "Value":$ptr, "triton::CacheModifier":$cache,
++                       "triton::EvictionPolicy":$evict, "bool":$isVolatile)>,
++        // A tensor pointer with boundary check and padding
++        OpBuilder<(ins "Value":$ptr, "ArrayRef<int32_t>":$boundaryCheck,
++                       "std::optional<triton::PaddingOption>":$padding, "triton::CacheModifier":$cache,
++                       "triton::EvictionPolicy":$evict, "bool":$isVolatile)>,
+         // A tensor of pointers or a pointer to a scalar with mask
+-        OpBuilder<(ins "Value":$ptr, "Value":$mask,
+-                       CArg<"bool", "false">:$isVolatile)>,
++        OpBuilder<(ins "Value":$ptr, "Value":$mask, "triton::CacheModifier":$cache,
++                       "triton::EvictionPolicy":$evict, "bool":$isVolatile)>,
+         // A tensor of pointers or a pointer to a scalar with mask and other
++        OpBuilder<(ins "Value":$ptr, "Value":$mask, "Value":$other, "triton::CacheModifier":$cache,
++                       "triton::EvictionPolicy":$evict, "bool":$isVolatile)>,
++        // A utility function to build the operation with all attributes
+         OpBuilder<(ins "Value":$ptr, "Value":$mask, "Value":$other,
+-                       CArg<"bool", "false">:$isVolatile)>
++                       "ArrayRef<int32_t>":$boundaryCheck,
++                       "std::optional<triton::PaddingOption>":$padding, "triton::CacheModifier":$cache,
++                       "triton::EvictionPolicy":$evict, "bool":$isVolatile)>
+     ];
+ 
+     let assemblyFormat = [{
+@@ -292,19 +320,27 @@ def TT_StoreOp : TT_Op<"store", [
+     let summary = "Store through a pointer or tensor of pointers";
+ 
+     let arguments = (ins
+-      Arg<TT_PtrLike, "", [MemWrite<GlobalMemory>]>:$ptr,
++      Arg<AnyTypeOf<[TT_PtrLike, TT_TensorPtr]>, "", [MemWrite<GlobalMemory>]>:$ptr,
+       TT_Type:$value,
+       Optional<TT_BoolLike>:$mask,
+-      OptionalAttr<AnyAttr>:$cachePolicy,
++      DefaultValuedAttr<DenseI32ArrayAttr, "::llvm::ArrayRef<int32_t>{}">:$boundaryCheck,
++      DefaultValuedAttr<TT_CacheModifierAttr, "triton::CacheModifier::NONE">:$cache,
++      DefaultValuedAttr<TT_EvictionPolicyAttr, "triton::EvictionPolicy::NORMAL">:$evict,
+       UnitAttr:$ignore_cta
+     );
+ 
+     let builders = [
+         // A tensor of pointers or a pointer to a scalar
+-        OpBuilder<(ins "Value":$ptr, "Value":$value)>,
++        OpBuilder<(ins "Value":$ptr, "Value":$value, "triton::CacheModifier":$cache, "triton::EvictionPolicy":$evict)>,
+         // A tensor of pointers or a pointer to a scalar with mask
+-        OpBuilder<(ins "Value":$ptr, "Value":$value, "Value":$mask,
+-                       CArg<"bool", "false">:$ignore_cta)>
++        OpBuilder<(ins "Value":$ptr, "Value":$value, "Value":$mask, "triton::CacheModifier":$cache,
++                       "triton::EvictionPolicy":$evict)>,
++        // A tensor pointer with boundary check
++        OpBuilder<(ins "Value":$ptr, "Value":$value, "ArrayRef<int32_t>":$boundaryCheck, "triton::CacheModifier":$cache,
++                       "triton::EvictionPolicy":$evict)>,
++        // A tensor of pointers or a pointer to a scalar with mask and ignore_cta
++        OpBuilder<(ins "Value":$ptr, "Value":$value, "Value":$mask, "triton::CacheModifier":$cache,
++                       "triton::EvictionPolicy":$evict, CArg<"bool", "false">:$ignore_cta)>
+     ];
+ 
+     let assemblyFormat = [{
+@@ -606,6 +642,21 @@ def TT_BroadcastOp : TT_Op<"broadcast", [Pure,
+     let hasVerifier = 1;
+ }
+ 
++// Cat is not pure because it may reorder elements.
++def TT_CatOp : TT_Op<"cat", [NoMemoryEffect,
++                             SameTypeOperands,
++                             SameOperandsAndResultElementType]> {
++    let summary = "concatenate 2 tensors";
++
++    let arguments = (ins TT_Tensor:$lhs, TT_Tensor:$rhs);
++
++    let results = (outs TT_Tensor:$result);
++
++    let assemblyFormat = "$lhs `,` $rhs attr-dict `:` type($lhs) `->` type($result)";
++
++    let hasVerifier = 1;
++}
++
+ def TT_JoinOp : TT_Op<"join", [
+     Pure, SameTypeOperands]> {
+     let summary = "join two tensors along a new, minor dimension";
+@@ -1091,6 +1142,49 @@ def TT_AssertOp : TT_Op<"assert", [MemoryEffects<[MemWrite<GlobalMemory>]>]> {
+   let assemblyFormat = "$condition `,` $message attr-dict `:` type($condition)";
+ }
+ 
++//
++// Make Tensor Pointer Op
++//
++def TT_MakeTensorPtrOp : TT_Op<"make_tensor_ptr",
++                               [Pure,
++                                SameVariadicOperandSize,
++                                TypesMatchWith<"infer pointer type from the result type",
++                                               "result", "base",
++                                               "getPointerType(getElementTypeOfTensorPointerType($_self), getAddressSpace($_self))">]> {
++  let summary = "Make a tensor pointer type with meta information of the parent tensor and the block specified";
++
++  let description = [{
++      `tt.make_tensor_ptr` takes both meta information of the parent tensor and the block tensor, then it returns a
++      pointer to the block tensor, e.g. returns a type of `tt.ptr<tensor<8x8xf16>>`.
++  }];
++
++  // TODO(Chenggang): unify the integer types. Currently we cannot do that due to hardware constraints.
++  let arguments = (ins
++    TT_Ptr:$base,
++    Variadic<I64>:$shape,
++    Variadic<I64>:$strides,
++    Variadic<I32>:$offsets,
++    DenseI32ArrayAttr:$order
++  );
++
++  let results = (outs TT_TensorPtr:$result);
++
++  // TODO(Keren): define a custom assembly format for this op because the result type cannot be printed correctly
++  // Add additional `[]` to increase readability and split variadic lists
++  let assemblyFormat = "$base `,` `[` $shape `]` `,` `[` $strides `]` `,` `[` $offsets `]` attr-dict `:` type($result)";
++
++  let builders = [
++    OpBuilder<(ins
++        "Value":$base,
++        "ValueRange":$shape,
++        "ValueRange":$strides,
++        "ValueRange":$offsets,
++        "ArrayRef<int32_t>":$tensorShape,
++        "ArrayRef<int32_t>":$order
++    )>
++  ];
++}
++
+ //
+ // Make Tensor Descriptor Op
+ //
+diff --git a/include/triton/Dialect/Triton/IR/TritonTypes.td b/include/triton/Dialect/Triton/IR/TritonTypes.td
+index fd7ca86525..8f965befbe 100644
+--- a/include/triton/Dialect/Triton/IR/TritonTypes.td
++++ b/include/triton/Dialect/Triton/IR/TritonTypes.td
+@@ -93,8 +93,11 @@ def TT_PtrLike : AnyTypeOf<[TT_Ptr, TT_PtrTensor]>;
+ def TT_FpIntTensor : RankedTensorOf<[TT_Float, TT_Int]>;
+ def TT_Tensor : RankedTensorOf<[TT_Float, TT_Int, TT_Ptr]>;
+ 
++// Pointer Type to Tensor Type: `ptr<tensor<>>`
++def TT_TensorPtr : TT_PtrOf<[TT_Tensor]>;
++
+ // Any Type in Triton IR
+-def TT_Type : AnyTypeOf<[TT_FloatLike, TT_IntLike, TT_PtrLike]>;
++def TT_Type : AnyTypeOf<[TT_FloatLike, TT_IntLike, TT_PtrLike, TT_TensorPtr]>;
+ 
+ // Type constraint for any type implementing TensorDescInterface
+ def TT_AnyTensorDescType : Type<
+diff --git a/include/triton/Dialect/Triton/IR/Types.h b/include/triton/Dialect/Triton/IR/Types.h
+index 63eceeac48..59b9838922 100644
+--- a/include/triton/Dialect/Triton/IR/Types.h
++++ b/include/triton/Dialect/Triton/IR/Types.h
+@@ -20,6 +20,10 @@ namespace mlir {
+ 
+ namespace triton {
+ 
++bool isTensorPointerType(Type type);
++
++bool isTensorOrTensorPointerType(Type type);
++
+ unsigned getPointeeBitWidth(Type type);
+ 
+ Type getPointeeType(Type type);
+@@ -29,6 +33,8 @@ Type getPointerType(Type type,
+ 
+ PtrAddrSpace getAddressSpace(Type type);
+ 
++Type getElementTypeOfTensorPointerType(Type type);
++
+ Type getI1SameShape(Type type);
+ 
+ Type getI32SameShape(Type type);
+diff --git a/lib/Dialect/Gluon/IR/Dialect.cpp b/lib/Dialect/Gluon/IR/Dialect.cpp
+index 90c7b93247..a701d6380d 100644
+--- a/lib/Dialect/Gluon/IR/Dialect.cpp
++++ b/lib/Dialect/Gluon/IR/Dialect.cpp
+@@ -58,6 +58,10 @@ struct GluonInferLayoutInterface : public triton::DialectInferLayoutInterface {
+     return success(srcType.getEncoding() == dstType.getEncoding());
+   }
+ 
++  LogicalResult verifyCatOpEncodingCompatibility(Operation *op) const override {
++    return success();
++  }
++
+   LogicalResult
+   inferDotOpEncoding(Attribute operandEncoding, unsigned opIdx,
+                      Attribute resultEncoding,
+diff --git a/lib/Dialect/Triton/IR/Ops.cpp b/lib/Dialect/Triton/IR/Ops.cpp
+index 3d8a882464..1d28d57d57 100644
+--- a/lib/Dialect/Triton/IR/Ops.cpp
++++ b/lib/Dialect/Triton/IR/Ops.cpp
+@@ -5,6 +5,7 @@
+ #include "mlir/IR/BuiltinTypes.h"
+ #include "mlir/IR/Matchers.h"
+ #include "mlir/IR/OperationSupport.h"
++#include "mlir/Dialect/Utils/StaticValueUtils.h"
+ #include "mlir/Interfaces/FunctionImplementation.h"
+ #include "mlir/Interfaces/FunctionInterfaces.h"
+ #include "mlir/Support/LLVM.h"
+@@ -82,21 +83,47 @@ LogicalResult verifyCachePolicy(Operation *op, Attribute cachePolicy,
+ 
+ //-- LoadOp --
+ void LoadOp::build(OpBuilder &builder, OperationState &state, Value ptr,
+-                   bool isVolatile) {
++                   CacheModifier cache, EvictionPolicy evict, bool isVolatile) {
+   LoadOp::build(builder, state, ptr, /*mask=*/{}, /*other=*/{},
+-                /*cachePolicy=*/{}, isVolatile);
++                /*boundaryCheck=*/ArrayRef<int32_t>{}, /*padding=*/std::nullopt,
++                cache, evict, isVolatile);
++}
++
++void LoadOp::build(OpBuilder &builder, OperationState &state, Value ptr,
++                   ArrayRef<int32_t> boundaryCheck,
++                   std::optional<PaddingOption> padding, CacheModifier cache,
++                   EvictionPolicy evict, bool isVolatile) {
++  LoadOp::build(builder, state, ptr, /*mask=*/{}, /*other=*/{}, boundaryCheck,
++                padding, cache, evict, isVolatile);
+ }
+ 
+ void LoadOp::build(OpBuilder &builder, OperationState &state, Value ptr,
+-                   Value mask, bool isVolatile) {
++                   Value mask, CacheModifier cache, EvictionPolicy evict,
++                   bool isVolatile) {
+   LoadOp::build(builder, state, ptr, mask, /*other=*/{},
+-                /*cachePolicy=*/{}, isVolatile);
++                /*boundaryCheck=*/ArrayRef<int32_t>{},
++                /*padding=*/std::nullopt, cache, evict, isVolatile);
+ }
+ 
+ void LoadOp::build(OpBuilder &builder, OperationState &state, Value ptr,
+-                   Value mask, Value other, bool isVolatile) {
+-  LoadOp::build(builder, state, ptr, mask, other, /*cachePolicy=*/{},
+-                isVolatile);
++                   Value mask, Value other, CacheModifier cache,
++                   EvictionPolicy evict, bool isVolatile) {
++  LoadOp::build(builder, state, ptr, mask, other,
++                /*boundaryCheck=*/ArrayRef<int32_t>{},
++                /*padding=*/std::nullopt, cache, evict, isVolatile);
++}
++
++void LoadOp::build(OpBuilder &builder, OperationState &state, Value ptr,
++                   Value mask, Value other, ArrayRef<int32_t> boundaryCheck,
++                   std::optional<PaddingOption> padding, CacheModifier cache,
++                   EvictionPolicy evict, bool isVolatile) {
++  auto paddingAttr =
++      padding.has_value()
++          ? PaddingOptionAttr::get(builder.getContext(), padding.value())
++          : PaddingOptionAttr();
++  LoadOp::build(builder, state, ptr, mask, other,
++                builder.getDenseI32ArrayAttr(boundaryCheck), paddingAttr, cache,
++                evict, isVolatile);
+ }
+ 
+ Value LoadOp::getPredicateOperand() { return getMask(); }
+@@ -106,8 +133,8 @@ void LoadOp::setPredicateOperand(Value pred) { getMaskMutable().assign(pred); }
+ Type LoadOp::getPredicateOperandTypeLike() { return getPtr().getType(); }
+ 
+ LogicalResult LoadOp::verify() {
+-  return verifyCachePolicy(*this, getCachePolicyAttr(),
+-                           CachePolicyOperation::Load);
++  return verifyCacheModifier(getCache(), CachePolicyOperation::Load,
++                             [&]() { return emitOpError(); });
+ }
+ 
+ // load(ptr, splat(1), ...)        -> load(ptr, ...)
+@@ -125,7 +152,8 @@ struct CanonicalizeMaskedLoadPattern : public OpRewritePattern<LoadOp> {
+     if (matchPattern(mask, m_One())) {
+       rewriter.replaceOpWithNewOp<LoadOp>(
+           loadOp, loadOp.getType(), loadOp.getPtr(), Value(), Value(),
+-          loadOp.getCachePolicyAttr(), loadOp.getIsVolatile());
++          loadOp.getBoundaryCheckAttr(), loadOp.getPaddingAttr(),
++          loadOp.getCache(), loadOp.getEvict(), loadOp.getIsVolatile());
+       return success();
+     }
+     // Without "other", a false-masked load produces an undefined value.
+@@ -143,15 +171,24 @@ void LoadOp::getCanonicalizationPatterns(RewritePatternSet &results,
+ 
+ //-- StoreOp --
+ void StoreOp::build(OpBuilder &builder, OperationState &state, Value ptr,
+-                    Value value) {
+-  StoreOp::build(builder, state, ptr, value, /*mask=*/{},
+-                 /*cachePolicy=*/{});
++                    Value value, CacheModifier cache, EvictionPolicy evict) {
++  return StoreOp::build(builder, state, ptr, value, /*mask=*/{},
++                        /*boundaryCheck=*/{}, cache, evict);
++}
++
++void StoreOp::build(OpBuilder &builder, OperationState &state, Value ptr,
++                    Value value, ArrayRef<int32_t> boundaryCheck,
++                    CacheModifier cache, EvictionPolicy evict) {
++  return StoreOp::build(builder, state, ptr, value, /*mask=*/{},
++                        builder.getDenseI32ArrayAttr(boundaryCheck), cache,
++                        evict);
+ }
+ 
+ void StoreOp::build(OpBuilder &builder, OperationState &state, Value ptr,
+-                    Value value, Value mask, bool ignoreCTA) {
+-  StoreOp::build(builder, state, ptr, value, mask, /*cachePolicy=*/{},
+-                 ignoreCTA);
++                    Value value, Value mask, CacheModifier cache,
++                    EvictionPolicy evict, bool ignore_cta) {
++  return StoreOp::build(builder, state, ptr, value, mask, /*boundaryCheck=*/{},
++                        cache, evict, ignore_cta);
+ }
+ 
+ Value StoreOp::getPredicateOperand() { return getMask(); }
+@@ -161,8 +198,8 @@ void StoreOp::setPredicateOperand(Value pred) { getMaskMutable().assign(pred); }
+ Type StoreOp::getPredicateOperandTypeLike() { return getPtr().getType(); }
+ 
+ LogicalResult StoreOp::verify() {
+-  return verifyCachePolicy(*this, getCachePolicyAttr(),
+-                           CachePolicyOperation::Store);
++  return verifyCacheModifier(getCache(), CachePolicyOperation::Store,
++                             [&]() { return emitOpError(); });
+ }
+ 
+ // store(ptr, value, splat(1), ...) -> store(ptr, value, ...)
+@@ -180,7 +217,7 @@ struct CanonicalizeMaskedStorePattern : public OpRewritePattern<StoreOp> {
+       return failure();
+     rewriter.replaceOpWithNewOp<StoreOp>(
+         storeOp, storeOp.getPtr(), storeOp.getValue(), Value(),
+-        storeOp.getCachePolicyAttr(), storeOp.getIgnoreCta());
++        storeOp.getCache(), storeOp.getEvict(), storeOp.getIgnoreCta());
+     return success();
+   }
+ };
+@@ -1234,6 +1271,25 @@ LogicalResult BroadcastOp::verify() {
+   return success();
+ }
+ 
++//-- MakeTensorPtrOp --
++void MakeTensorPtrOp::build(OpBuilder &builder, OperationState &state,
++                            Value base, ValueRange shape, ValueRange strides,
++                            ValueRange offsets, ArrayRef<int32_t> tensorShape,
++                            ArrayRef<int32_t> order) {
++  // Get pointer type from `base`
++  auto pointerType = cast<PointerType>(base.getType());
++  assert(pointerType != nullptr);
++
++  // Build type `tt.ptr<tensor<tensorShape, base.pointeeType>>`
++  auto tensorType = RankedTensorType::get(
++      SmallVector<int64_t>(tensorShape.begin(), tensorShape.end()),
++      pointerType.getPointeeType());
++  auto result = PointerType::get(tensorType, pointerType.getAddressSpace());
++
++  return build(builder, state, result, base, shape, strides, offsets,
++               builder.getDenseI32ArrayAttr(order));
++}
++
+ //-- AddPtrOp --
+ OpFoldResult AddPtrOp::fold(FoldAdaptor adaptor) {
+   // addptr(ptr, 0) -> ptr
+@@ -1243,6 +1299,19 @@ OpFoldResult AddPtrOp::fold(FoldAdaptor adaptor) {
+   return {};
+ }
+ 
++//-- AdvanceOp --
++OpFoldResult AdvanceOp::fold(FoldAdaptor adaptor) {
++  // advance(ptr, 0, 0) -> ptr
++  SmallVector<OpFoldResult> rawOffsets = getOffsets();
++  auto offsets = getConstantIntValues(rawOffsets);
++  if (!offsets.has_value())
++    return {};
++  for (int64_t offset : offsets.value())
++    if (offset != 0)
++      return {};
++  return getPtr();
++}
++
+ //-- MakeTensorDescOp --
+ void MakeTensorDescOp::build(OpBuilder &builder, OperationState &state,
+                              Value base, ValueRange shape, ValueRange strides,
+@@ -1484,6 +1553,31 @@ void JoinOp::build(OpBuilder &builder, OperationState &state, Value lhs,
+   JoinOp::build(builder, state, retTy, lhs, rhs);
+ }
+ 
++//-- CatOp --
++LogicalResult CatOp::verify() {
++  RankedTensorType lhsTy = getLhs().getType();
++  RankedTensorType resultTy = getType();
++
++  int64_t operandElements = lhsTy.getNumElements() * 2;
++  if (resultTy.getNumElements() != operandElements) {
++    return emitOpError("result element count must equal the sum of the "
++                       "operand element counts, expected ")
++           << operandElements << " but got " << resultTy.getNumElements();
++  }
++
++  Attribute operandEnc = lhsTy.getEncoding();
++  Attribute resultEnc = resultTy.getEncoding();
++  if (!!operandEnc != !!resultEnc) {
++    return emitOpError("requires that either (a) operands and result all have "
++                       "encodings, or (b) none do.");
++  }
++  if (!resultEnc)
++    return success();
++
++  auto interface = cast<DialectInferLayoutInterface>(&resultEnc.getDialect());
++  return interface->verifyCatOpEncodingCompatibility(getOperation());
++}
++
+ LogicalResult JoinOp::verify() {
+   RankedTensorType srcTy = getLhs().getType();
+   SmallVector<int64_t> retShape(srcTy.getShape());
 diff --git a/lib/Dialect/Triton/IR/Traits.cpp b/lib/Dialect/Triton/IR/Traits.cpp
-index 857ff4aad7..11997cb952 100644
+index 46a08a5f55..b35fba57b6 100644
 --- a/lib/Dialect/Triton/IR/Traits.cpp
 +++ b/lib/Dialect/Triton/IR/Traits.cpp
-@@ -126,10 +126,11 @@ LogicalResult OpTrait::impl::verifyTensorSize(Operation *op) {
+@@ -101,10 +101,11 @@ LogicalResult OpTrait::impl::verifyTensorSize(Operation *op) {
          return op->emitError("Maximum allowed number of elements is ")
                 << maxTensorNumElements << ", but " << *op
                 << " has more than that";
@@ -446,7 +873,7 @@ index 857ff4aad7..11997cb952 100644
      }
    }
    for (auto opType : op->getResultTypes()) {
-@@ -141,10 +142,11 @@ LogicalResult OpTrait::impl::verifyTensorSize(Operation *op) {
+@@ -116,10 +117,11 @@ LogicalResult OpTrait::impl::verifyTensorSize(Operation *op) {
          return op->emitError("Maximum allowed number of elements is ")
                 << maxTensorNumElements << ", but " << *op
                 << " has more than that";
@@ -462,12 +889,103 @@ index 857ff4aad7..11997cb952 100644
      }
    }
    return success();
-
+diff --git a/lib/Dialect/Triton/IR/Types.cpp b/lib/Dialect/Triton/IR/Types.cpp
+index e514631f10..2fdc0cd1bd 100644
+--- a/lib/Dialect/Triton/IR/Types.cpp
++++ b/lib/Dialect/Triton/IR/Types.cpp
+@@ -185,6 +185,23 @@ PtrAddrSpace getAddressSpace(Type type) {
+   return PtrAddrSpace::Global;
+ }
+ 
++bool isTensorPointerType(Type type) {
++  if (auto ptrType = dyn_cast<PointerType>(type))
++    return isa<RankedTensorType>(ptrType.getPointeeType());
++  return false;
++}
++
++bool isTensorOrTensorPointerType(Type type) {
++  return isa<RankedTensorType>(type) || isTensorPointerType(type);
++}
++
++Type getElementTypeOfTensorPointerType(Type type) {
++  if (auto ptrType = dyn_cast<PointerType>(type))
++    if (auto tensorTy = dyn_cast<RankedTensorType>(ptrType.getPointeeType()))
++      return tensorTy.getElementType();
++  return {};
++}
++
+ } // namespace triton
+ 
+ } // namespace mlir
+diff --git a/lib/Dialect/Triton/Transforms/RewriteTensorDescriptorToPointer.cpp b/lib/Dialect/Triton/Transforms/RewriteTensorDescriptorToPointer.cpp
+index 6246a8441f..83d140eee0 100644
+--- a/lib/Dialect/Triton/Transforms/RewriteTensorDescriptorToPointer.cpp
++++ b/lib/Dialect/Triton/Transforms/RewriteTensorDescriptorToPointer.cpp
+@@ -329,7 +329,7 @@ struct RewriteLoadPattern : OpConversionPattern<triton::DescriptorLoadOp> {
+     auto newLoad = triton::LoadOp::create(
+         rewriter, loc, generatePtr(rewriter, loc, blockShape, desc, offsets),
+         generateMask(rewriter, loc, blockShape, desc, offsets), other,
+-        op.getCachePolicyAttr());
++        triton::CacheModifier::NONE, triton::EvictionPolicy::NORMAL, false);
+     auto attrs = filterSegmentSizes(op->getAttrs());
+     newLoad->setAttrs(attrs);
+ 
+@@ -414,7 +414,9 @@ struct RewriteGatherPattern : OpConversionPattern<triton::DescriptorGatherOp> {
+     auto other = generateOther(rewriter, loc,
+                                descTy.getSignlessBlockType().getElementType(),
+                                blockShape, desc.paddingOption);
+-    auto newLoad = triton::LoadOp::create(rewriter, loc, ptr, mask, other);
++    auto newLoad = triton::LoadOp::create(
++        rewriter, loc, ptr, mask, other, triton::CacheModifier::NONE,
++        triton::EvictionPolicy::NORMAL, false);
+     newLoad->setAttrs(filterSegmentSizes(op->getAttrs()));
+ 
+     Value result = newLoad.getResult();
+diff --git a/lib/Dialect/TritonGPU/IR/Dialect.cpp b/lib/Dialect/TritonGPU/IR/Dialect.cpp
+index 7b621e8575..93fc64c50e 100644
+--- a/lib/Dialect/TritonGPU/IR/Dialect.cpp
++++ b/lib/Dialect/TritonGPU/IR/Dialect.cpp
+@@ -3294,6 +3294,20 @@ struct TritonGPUInferLayoutInterface
+     return success();
+   }
+ 
++  LogicalResult
++  verifyCatOpEncodingCompatibility(Operation *op) const override {
++    auto cat = cast<CatOp>(op);
++    int64_t operandRegs = getUniqueElemsPerThread(cat.getLhs().getType()) * 2;
++    int64_t resultRegs = getUniqueElemsPerThread(cat.getType());
++    if (resultRegs != operandRegs) {
++      return op->emitError("tt.cat result encoding requires ")
++             << resultRegs
++             << " non-broadcast register values, but operands provide "
++             << operandRegs;
++    }
++    return success();
++  }
++
+   LogicalResult
+   verifyDotOpEncodingCompatibility(Operation *op, Attribute operandEncodingA,
+                                    Attribute operandEncodingB) const override {
+diff --git a/lib/Dialect/TritonGPU/Transforms/Pipeliner/LowerLoops.cpp b/lib/Dialect/TritonGPU/Transforms/Pipeliner/LowerLoops.cpp
+index 35b387af70..89f91329cb 100644
+--- a/lib/Dialect/TritonGPU/Transforms/Pipeliner/LowerLoops.cpp
++++ b/lib/Dialect/TritonGPU/Transforms/Pipeliner/LowerLoops.cpp
+@@ -171,7 +171,9 @@ void createAsyncCopy(scf::ForOp forOp, tt::LoadOp loadOp, Value alloc,
+   // Create async copy
+   Value view = createSingleBufferView(builder, alloc, insertIdx);
+   Operation *copy = ttg::AsyncCopyGlobalToLocalOp::create(
+-      builder, src, view, mask, other, loadOp.getCachePolicyAttr(),
++      builder, src, view, mask, other,
++      triton::CachePolicyAttr::get(loadOp.getContext(), loadOp.getCache(),
++                                   loadOp.getEvict()),
+       loadOp.getIsVolatile(), contiguity);
+   Operation *commit =
+       ttg::AsyncCommitGroupOp::create(builder, copy->getResult(0));
 diff --git a/python/src/ir.cc b/python/src/ir.cc
-index 2c27b5a5ae..74877af626 100644
+index 36748175bb..01e6f41cd4 100644
 --- a/python/src/ir.cc
 +++ b/python/src/ir.cc
-@@ -336,6 +336,7 @@ void init_triton_ir(py::module &&m) {
+@@ -312,6 +312,7 @@ void init_triton_ir(py::module_ &m) {
        .value("TF32", InputPrecision::TF32)
        .value("TF32x3", InputPrecision::TF32x3)
        .value("IEEE", InputPrecision::IEEE)
@@ -475,7 +993,65 @@ index 2c27b5a5ae..74877af626 100644
        .value("BF16x3", InputPrecision::BF16x3)
        .value("BF16x6", InputPrecision::BF16x6)
        .export_values();
-@@ -1820,6 +1821,18 @@ void init_triton_ir(py::module &&m) {
+@@ -1570,21 +1571,39 @@ void init_triton_ir(py::module_ &m) {
+       .def("create_load",
+            [](TritonOpBuilder &self, Value &ptrs, Attribute cachePolicy,
+               bool isVolatile) -> Value {
+-             return self.create<LoadOp>(ptrs, Value(), Value(), cachePolicy,
++             CacheModifier cache = CacheModifier::NONE;
++             EvictionPolicy evict = EvictionPolicy::NORMAL;
++             if (auto policy = dyn_cast<CachePolicyAttr>(cachePolicy)) {
++               cache = policy.getCacheModifier();
++               evict = policy.getEvictionPolicy();
++             }
++             return self.create<LoadOp>(ptrs, Value(), Value(), cache, evict,
+                                         isVolatile);
+            })
+       .def("create_store",
+            [](TritonOpBuilder &self, Value &ptrs, Value &value,
+               Attribute cachePolicy) -> void {
+-             self.create<StoreOp>(ptrs, value, Value(), cachePolicy);
++             CacheModifier cache = CacheModifier::NONE;
++             EvictionPolicy evict = EvictionPolicy::NORMAL;
++             if (auto policy = dyn_cast<CachePolicyAttr>(cachePolicy)) {
++               cache = policy.getCacheModifier();
++               evict = policy.getEvictionPolicy();
++             }
++             self.create<StoreOp>(ptrs, value, Value(), cache, evict);
+            })
+       .def(
+           "create_masked_load",
+           [](TritonOpBuilder &self, Value &ptrs, Value &mask,
+              std::optional<Value> &other, Attribute cachePolicy,
+              bool isVolatile) -> Value {
++            CacheModifier cache = CacheModifier::NONE;
++            EvictionPolicy evict = EvictionPolicy::NORMAL;
++            if (auto policy = dyn_cast<CachePolicyAttr>(cachePolicy)) {
++              cache = policy.getCacheModifier();
++              evict = policy.getEvictionPolicy();
++            }
+             return self.create<LoadOp>(ptrs, mask, other.value_or(Value()),
+-                                       cachePolicy, isVolatile);
++                                       cache, evict, isVolatile);
+           },
+           py::arg("ptrs"), py::arg("mask"), py::arg("other").none(),
+           py::arg("cachePolicy"), py::arg("isVolatile"))
+@@ -1592,7 +1611,13 @@ void init_triton_ir(py::module_ &m) {
+           "create_masked_store",
+           [](TritonOpBuilder &self, Value &ptrs, Value &val, Value &mask,
+              Attribute cachePolicy) -> void {
+-            self.create<StoreOp>(ptrs, val, mask, cachePolicy);
++            CacheModifier cache = CacheModifier::NONE;
++            EvictionPolicy evict = EvictionPolicy::NORMAL;
++            if (auto policy = dyn_cast<CachePolicyAttr>(cachePolicy)) {
++              cache = policy.getCacheModifier();
++              evict = policy.getEvictionPolicy();
++            }
++            self.create<StoreOp>(ptrs, val, mask, cache, evict);
+           },
+           py::arg("ptrs"), py::arg("val"), py::arg("mask"),
+           py::arg("cachePolicy"))
+@@ -1868,6 +1893,18 @@ void init_triton_ir(py::module_ &m) {
                                                  llvm::StringRef(message));
               self.create<AssertOp>(condition, messageAttr);
             })
@@ -494,12 +1070,11 @@ index 2c27b5a5ae..74877af626 100644
        .def("create_assume",
             [](TritonOpBuilder &self, Value &condition) {
               self.create<LLVM::AssumeOp>(condition);
-
 diff --git a/python/triton/_utils.py b/python/triton/_utils.py
-index aac0e676fe..9c9afbbeb8 100644
+index 83c80535b0..508f133ea1 100644
 --- a/python/triton/_utils.py
 +++ b/python/triton/_utils.py
-@@ -64,8 +64,9 @@ def validate_block_shape(shape: List[int]):
+@@ -65,8 +65,9 @@ def validate_block_shape(shape: List[int]):
      for i, d in enumerate(shape):
          if not isinstance(d, int):
              raise TypeError(f"Shape element {i} must have type `constexpr[int]`, got `constexpr[{type(d)}]")
@@ -511,9 +1086,8 @@ index aac0e676fe..9c9afbbeb8 100644
          numel *= d
  
      if numel > TRITON_MAX_TENSOR_NUMEL:
-
 diff --git a/python/triton/compiler/code_generator.py b/python/triton/compiler/code_generator.py
-index 3ffb904574..d0df0fbf82 100644
+index c4f8ec89b6..649779c543 100644
 --- a/python/triton/compiler/code_generator.py
 +++ b/python/triton/compiler/code_generator.py
 @@ -11,8 +11,16 @@ from dataclasses import dataclass
@@ -561,8 +1135,7 @@ index 3ffb904574..d0df0fbf82 100644
              self.semantic = TritonSemantic(self.builder)
  
          self.name_loc_as_prefix = None
-@@ -313,7 +332,18 @@ class CodeGenerator(ast.NodeVisitor):
-         self.begin_line = begin_line - 1
+@@ -314,6 +333,17 @@ class CodeGenerator(ast.NodeVisitor):
          self.begin_col = begin_col
          self.builder.set_loc(file_name, begin_line, begin_col)
          self.builder.options = options
@@ -580,7 +1153,7 @@ index 3ffb904574..d0df0fbf82 100644
          # dict of functions provided by the backend. Below are the list of possible functions:
          # Convert custom types not natively supported on HW.
          # convert_custom_types(input_tensor, dtype, fp_downcast_rounding=None, _builder=None)
-@@ -459,28 +489,30 @@ class CodeGenerator(ast.NodeVisitor):
+@@ -459,17 +489,19 @@ class CodeGenerator(ast.NodeVisitor):
          self.lscope[name] = value
          self.local_defs[name] = value
  
@@ -606,17 +1179,6 @@ index 3ffb904574..d0df0fbf82 100644
  
      @contextlib.contextmanager
      def _discovering_loop_carries(self):
-         # Nested loops need result placeholders, not a second complete body,
-         # while generating IR that an enclosing _find_carries will discard.
-         # This gives depth + 1 innermost-body visits instead of 2**depth.
-         self._loop_carry_discovery_depth += 1
-         try:
-             yield
-         finally:
-             self._loop_carry_discovery_depth -= 1
- 
-     def _find_carries(self, node, liveins, ignore: set[str] = set()):
-         # create loop body block
 @@ -1126,6 +1158,26 @@ class CodeGenerator(ast.NodeVisitor):
                  return self.visit(node.orelse)
  
@@ -686,7 +1248,7 @@ index 3ffb904574..d0df0fbf82 100644
                  return ret
              except Exception as e:
                  if knobs.compilation.front_end_debugging:
-@@ -1741,4 +1803,5 @@ class CodeGenerator(ast.NodeVisitor):
+@@ -1741,6 +1803,7 @@ class CodeGenerator(ast.NodeVisitor):
          ttgl.static_print: static_executor(print),
          int: static_executor(int),
          len: static_executor(len),
@@ -694,9 +1256,8 @@ index 3ffb904574..d0df0fbf82 100644
      }
  
  
-
 diff --git a/python/triton/compiler/compiler.py b/python/triton/compiler/compiler.py
-index d6f8dd26fe..eb61008092 100644
+index 05f7a64aad..8870a7273b 100644
 --- a/python/triton/compiler/compiler.py
 +++ b/python/triton/compiler/compiler.py
 @@ -10,6 +10,7 @@ from ..runtime.autotuner import OutOfResources
@@ -734,7 +1295,7 @@ index d6f8dd26fe..eb61008092 100644
          ir_filename = f"{file_name}.{ext}"
          if fn_override_manager is None:
              # Users can override kernels at scale by setting `ir_override` in autotune config
-@@ -481,8 +500,8 @@ class CompiledKernel:
+@@ -481,7 +500,7 @@ class CompiledKernel:
              knobs.runtime.kernel_load_start_hook(self.module, self.function, self.name, self.metadata_group, self.hash)
          # TODO: n_regs, n_spills should be metadata generated when calling `ptxas`
          self.module, self.function, self.n_regs, self.n_spills, self.n_max_threads = driver.active.utils.load_binary(
@@ -743,8 +1304,6 @@ index d6f8dd26fe..eb61008092 100644
          self._module_pid = os.getpid()
          warp_size = self.metadata.warp_size
          if self.metadata.num_warps * warp_size > self.n_max_threads:
-             raise_(OutOfResources(self.metadata.num_warps * warp_size, self.n_max_threads, "threads"))
-
 diff --git a/python/triton/compiler/errors.py b/python/triton/compiler/errors.py
 index 39e6c4dfb0..c72ca65c24 100644
 --- a/python/triton/compiler/errors.py
@@ -774,9 +1333,49 @@ index 39e6c4dfb0..c72ca65c24 100644
 +
 +    def format_line_delim(self, keyword):
 +        return f"///------------------{keyword}------------------\n"
-
+diff --git a/python/triton/extension/buffer/src/buffer_ir.cc b/python/triton/extension/buffer/src/buffer_ir.cc
+index 7e2a4cdfff..e496c47d5c 100644
+--- a/python/triton/extension/buffer/src/buffer_ir.cc
++++ b/python/triton/extension/buffer/src/buffer_ir.cc
+@@ -22,8 +22,9 @@
+  * THE SOFTWARE.
+  */
+ 
+-#include <pybind11/pybind11.h>
+-#include <pybind11/stl.h>
++#include <nanobind/nanobind.h>
++#include <nanobind/stl/string.h>
++#include <nanobind/stl/vector.h>
+ 
+ #include "ir.h"
+ #include "mlir/Dialect/Arith/IR/Arith.h"
+@@ -33,13 +34,13 @@
+ #include "mlir/IR/Types.h"
+ 
+ using namespace mlir;
+-namespace py = pybind11;
++namespace py = nanobind;
+ 
+ constexpr unsigned kIntegerAttrBitWidth = 64;
+ 
+ struct BufferOpBuilder : public TritonOpBuilder {};
+ 
+-void init_buffer_ir(py::module &&m) {
++void init_buffer_ir(py::module_ &m) {
+   m.def("load_dialects", [](MLIRContext &context) {
+     DialectRegistry registry;
+     registry.insert<memref::MemRefDialect>();
+@@ -49,7 +50,7 @@ void init_buffer_ir(py::module &&m) {
+   });
+ 
+   py::class_<BufferOpBuilder, TritonOpBuilder>(
+-      m, "buffer_builder", py::module_local(), py::dynamic_attr())
++      m, "buffer_builder", py::dynamic_attr())
+       .def(py::init<MLIRContext *>())
+       .def("get_null_attr", [](BufferOpBuilder &self) { return Attribute(); })
+       .def("get_str_array_attr",
 diff --git a/python/triton/language/math.py b/python/triton/language/math.py
-index 582cd876cb..13ff1cef09 100644
+index 48c35730d3..9eb0a98de0 100644
 --- a/python/triton/language/math.py
 +++ b/python/triton/language/math.py
 @@ -21,8 +21,12 @@ def _check_dtype(dtypes: List[str]) -> T:
@@ -794,8 +1393,7 @@ index 582cd876cb..13ff1cef09 100644
              return fn(*args, **kwargs)
  
          return check
-@@ -94,7 +98,7 @@ def umulhi(x, y, _semantic=None):
- 
+@@ -93,7 +97,7 @@ def umulhi(x, y, _semantic=None):
  
  @core._tensor_member_fn
  @core.builtin
@@ -803,12 +1401,12 @@ index 582cd876cb..13ff1cef09 100644
 +@_check_dtype(dtypes=["fp16", "fp32", "fp64"])
  @_add_math_1arg_docstr("exponential")
  def exp(x, _semantic=None):
-
+     x = _semantic.to_tensor(x)
 diff --git a/python/triton/language/semantic.py b/python/triton/language/semantic.py
-index 691c471296..d70d629d49 100644
+index a56a3164d6..c4fbad9f48 100644
 --- a/python/triton/language/semantic.py
 +++ b/python/triton/language/semantic.py
-@@ -225,7 +225,7 @@ class TritonSemantic(Generic[TensorTy]):
+@@ -248,7 +248,7 @@ class TritonSemantic(Generic[TensorTy]):
          min_value = self.scalar_constant(min_value, tl.int64)
          cond = self.and_(self.less_equal(ret, max_value), self.greater_equal(ret, min_value))
          msg = f"int{lhs_sca_ty.int_bitwidth} overflow detected for operation {binary_op.__name__}"
@@ -817,7 +1415,7 @@ index 691c471296..d70d629d49 100644
  
      def add(self, input: TensorTy | numbers.Number, other: TensorTy | numbers.Number,
              sanitize_overflow: bool) -> TensorTy:
-@@ -380,6 +380,9 @@ class TritonSemantic(Generic[TensorTy]):
+@@ -381,6 +381,9 @@ class TritonSemantic(Generic[TensorTy]):
                  raise TypeError("Cannot mod " + scalar_ty.__repr__() + " by " + other_scalar_ty.__repr__() + " "
                                  "because they have different signedness;"
                                  "this is unlikely to result in a useful answer. Cast them to the same signedness.")
@@ -895,7 +1493,7 @@ index 691c471296..d70d629d49 100644
          return self.invert(input)
  
      def lshr(self, input: TensorTy, other: TensorTy) -> TensorTy:
-@@ -509,16 +551,24 @@ class TritonSemantic(Generic[TensorTy]):
+@@ -506,6 +548,9 @@ class TritonSemantic(Generic[TensorTy]):
  
      def minus(self, input: TensorTy) -> TensorTy:
          input_sca_ty = input.type.scalar
@@ -905,8 +1503,7 @@ index 691c471296..d70d629d49 100644
          if input_sca_ty.is_ptr():
              raise ValueError("wrong type argument to unary minus (" + input_sca_ty.__repr__() + ")")
          if input_sca_ty.is_floating():
-             return self.make_tensor(self.builder.create_fneg(input.handle), input.type)
-         _0 = self.make_tensor(self.builder.get_null_value(input_sca_ty.to_ir(self.builder)), input_sca_ty)
+@@ -514,8 +559,13 @@ class TritonSemantic(Generic[TensorTy]):
          return self.sub(_0, input, True)
  
      def invert(self, input: TensorTy) -> TensorTy:
@@ -921,7 +1518,7 @@ index 691c471296..d70d629d49 100644
              raise ValueError("wrong type argument to unary invert (" + input_sca_ty.__repr__() + ")")
          _1 = self.make_tensor(self.builder.get_all_ones_value(input_sca_ty.to_ir(self.builder)), input_sca_ty)
          return self.xor_(input, _1)
-@@ -616,8 +666,11 @@ class TritonSemantic(Generic[TensorTy]):
+@@ -619,8 +669,11 @@ class TritonSemantic(Generic[TensorTy]):
          if end <= start:
              raise ValueError("arange's end argument must be greater than the start argument")
          range = end - start
@@ -962,13 +1559,13 @@ index 691c471296..d70d629d49 100644
 +            load_handle = self.builder.create_masked_load(ptr.handle, mask.handle, other.handle if other else None,
 +                                                          cache_policy, is_volatile)
 +
-+        if is_bool:
+         if is_bool:
+-            ret = self.cast(ret, tl.int1)
 +            load_handle.set_attr("was_bool_to_int8", self.builder.get_bool_attr(True))
 +
 +        ret = self.tensor(load_handle, dst_ty)
 +        # Do not cast back to int1 when is_bool=true. We directly use the int8 tensor given by tl.load
-         if is_bool:
--            ret = self.cast(ret, tl.int1)
++        if is_bool:
 +            ret.was_bool_to_int8 = True
 +
          return ret
@@ -994,12 +1591,11 @@ index 691c471296..d70d629d49 100644
  
      def assume(self, cond) -> TensorTy:
          return self.make_tensor(self.builder.create_assume(cond.handle), tl.void)
-
 diff --git a/python/triton/language/standard.py b/python/triton/language/standard.py
-index 57c22b0d71..b99cd89414 100644
+index bd6feb35ed..02f29f7728 100644
 --- a/python/triton/language/standard.py
 +++ b/python/triton/language/standard.py
-@@ -196,10 +196,16 @@ def _elementwise_max(a, b):
+@@ -196,11 +196,17 @@ def _elementwise_max(a, b):
      return core.maximum(a, b)
  
  
@@ -1017,6 +1613,7 @@ index 57c22b0d71..b99cd89414 100644
 +        propagate_nan: core.constexpr = core.PropagateNan.NONE):
      if return_indices:
          if return_indices_tie_break_left:
+             return core._reduce_with_indices(input, axis, _argmax_combine_tie_break_left, keep_dims=keep_dims)
 @@ -213,7 +219,10 @@ def max(input, axis=None, return_indices=False, return_indices_tie_break_left=Tr
              else:
                  assert input.dtype.is_int(), "Expecting input to be integer type"
@@ -1029,12 +1626,11 @@ index 57c22b0d71..b99cd89414 100644
  
  
  @core._tensor_member_fn
-
 diff --git a/python/triton/runtime/interpreter.py b/python/triton/runtime/interpreter.py
-index e68576b7be..7b215d0caf 100644
+index b4bc784342..2cfbfb63c3 100644
 --- a/python/triton/runtime/interpreter.py
 +++ b/python/triton/runtime/interpreter.py
-@@ -23,6 +23,25 @@ from .._utils import _tuple_create
+@@ -24,6 +24,25 @@ from .._utils import _tuple_create
  
  T = TypeVar("T")
  
@@ -1060,7 +1656,7 @@ index e68576b7be..7b215d0caf 100644
  
  @dataclass
  class TensorHandle:
-@@ -135,7 +154,7 @@ class InterpreterOptions:
+@@ -111,7 +130,7 @@ class InterpreterOptions:
      supported_fp8_dtypes: Tuple[str, ...] = ("fp8e5", "fp8e5b16", "fp8e4nv", "fp8e4b8", "fp8e4b15")
      deprecated_fp8_dot_operand_dtypes: Tuple[str, ...] = ()
      default_dot_input_precision: str = "tf32"
@@ -1069,7 +1665,7 @@ index e68576b7be..7b215d0caf 100644
      max_num_imprecise_acc_default: int = 0
      backend_name: str = "interpreter"
  
-@@ -211,6 +230,8 @@ def _convert_float(input, input_dtype, output_dtype, rounding_mode):
+@@ -197,6 +216,8 @@ def _convert_float(input, input_dtype, output_dtype, rounding_mode):
      bias_input = input_dtype.exponent_bias
      bias_output = output_dtype.exponent_bias
      exponent = ((input_bin >> input_dtype.fp_mantissa_width) & ((1 << input_exponent_width) - 1)).astype(np.int32)
@@ -1078,7 +1674,7 @@ index e68576b7be..7b215d0caf 100644
      subnormal_index = exponent == 0
      if np.any(subnormal_index):
          # Credit to Phil: phil@openai.com
-@@ -230,8 +251,13 @@ def _convert_float(input, input_dtype, output_dtype, rounding_mode):
+@@ -216,8 +237,13 @@ def _convert_float(input, input_dtype, output_dtype, rounding_mode):
          significand[subnormal_index] = (significand[subnormal_index] << bit_pos[subnormal_index]) & (
              (1 << input_dtype.fp_mantissa_width) - 1)
      # Prevent overflow and underflow
@@ -1093,13 +1689,7 @@ index e68576b7be..7b215d0caf 100644
      sign_output = sign.astype(output_unint_dtype)
      if input_dtype.primitive_bitwidth > output_dtype.primitive_bitwidth:  # Downcast
          significand_output = (significand >> (input_dtype.fp_mantissa_width - output_dtype.fp_mantissa_width)) & (
-@@ -245,12 +271,14 @@ def _convert_float(input, input_dtype, output_dtype, rounding_mode):
-         shift[subnormal_index] = (1 - bias_output) - (exponent[subnormal_index] - bias_input)
-         significand_output[subnormal_index] = (significand_output[subnormal_index] >> shift[subnormal_index]) | (
-             1 << (output_dtype.fp_mantissa_width - shift[subnormal_index]))
-     if output_dtype in (tl.float8e4b8, tl.float8e5b16):
-         # FNUZ formats have only unsigned zero; the sign bit alone encodes NaN.
-         zero_output = (exponent_output == 0) & (significand_output == 0)
+@@ -251,6 +277,8 @@ def _convert_float(input, input_dtype, output_dtype, rounding_mode):
          if input_dtype in (tl.float8e4b8, tl.float8e5b16):
              zero_output &= input_bin != 0x80
          sign_output[zero_output] = 0
@@ -1176,12 +1766,11 @@ index e68576b7be..7b215d0caf 100644
              except Exception as e:
                  if triton.knobs.compilation.front_end_debugging:
                      raise
-
 diff --git a/python/triton/runtime/jit.py b/python/triton/runtime/jit.py
-index ba21a58e19..dacab27a95 100644
+index d9d751e3fb..a61ec58aa1 100644
 --- a/python/triton/runtime/jit.py
 +++ b/python/triton/runtime/jit.py
-@@ -404,44 +404,60 @@ def create_function_from_signature(sig, kparams, backend):
+@@ -404,26 +404,39 @@ def create_function_from_signature(sig, kparams, backend):
      assert len(sig.parameters) == len(kparams)
      # Create the function argument list and the dict entries for the return statement
      specialization = []
@@ -1226,14 +1815,7 @@ index ba21a58e19..dacab27a95 100644
                  specialization.append(f"{ret}")
  
      # compute argument strings, preserving the keyword-only separator
-     arg_list = []
-     has_star = False
-     for name, param in sig.parameters.items():
-         if param.kind == inspect.Parameter.VAR_POSITIONAL:
-             arg_list.append(f"*{name}")
-             has_star = True
-             continue
-         if param.kind == inspect.Parameter.KEYWORD_ONLY and not has_star:
+@@ -438,10 +451,13 @@ def create_function_from_signature(sig, kparams, backend):
              arg_list.append("*")
              has_star = True
          arg_list.append(name if param.default is inspect.Parameter.empty else f"{name}=default_{name}")
@@ -1248,384 +1830,136 @@ index ba21a58e19..dacab27a95 100644
      specialization = [{','.join(specialization)}]
      return params, specialization, options
  """
-
-diff --git a/include/triton/Dialect/Triton/IR/TritonTypes.td b/include/triton/Dialect/Triton/IR/TritonTypes.td
-index 45249aa86f..ba2674fd83 100644
---- a/include/triton/Dialect/Triton/IR/TritonTypes.td
-+++ b/include/triton/Dialect/Triton/IR/TritonTypes.td
-@@ -88,8 +88,11 @@ def TT_PtrLike : AnyTypeOf<[TT_Ptr, TT_PtrTensor]>;
- def TT_FpIntTensor : RankedTensorOf<[TT_Float, TT_Int]>;
- def TT_Tensor : RankedTensorOf<[TT_Float, TT_Int, TT_Ptr]>;
+diff --git a/third_party/amd/lib/TritonAMDGPUToLLVM/LoadStoreOpToLLVM.cpp b/third_party/amd/lib/TritonAMDGPUToLLVM/LoadStoreOpToLLVM.cpp
+index 2907446e4f..30218766ff 100644
+--- a/third_party/amd/lib/TritonAMDGPUToLLVM/LoadStoreOpToLLVM.cpp
++++ b/third_party/amd/lib/TritonAMDGPUToLLVM/LoadStoreOpToLLVM.cpp
+@@ -575,7 +575,7 @@ struct LoadOpConversion : public ConvertOpToLLVMPattern<triton::LoadOp>,
+   LogicalResult
+   matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
+                   ConversionPatternRewriter &rewriter) const override {
+-    auto cacheModifier = LLVM::AMD::getCacheModifier(op.getCachePolicyAttr());
++    FailureOr<triton::CacheModifier> cacheModifier = op.getCache();
+     if (failed(cacheModifier)) {
+       op.emitOpError("target cache policy is not supported on AMD targets");
+       return failure();
+@@ -1734,7 +1734,7 @@ struct StoreOpConversion : public ConvertOpToLLVMPattern<triton::StoreOp>,
+   LogicalResult
+   matchAndRewrite(triton::StoreOp op, OpAdaptor adaptor,
+                   ConversionPatternRewriter &rewriter) const override {
+-    auto cacheModifier = LLVM::AMD::getCacheModifier(op.getCachePolicyAttr());
++    FailureOr<triton::CacheModifier> cacheModifier = op.getCache();
+     if (failed(cacheModifier)) {
+       op.emitOpError("target cache policy is not supported on AMD targets");
+       return failure();
+diff --git a/third_party/amd/lib/TritonAMDGPUTransforms/ConvertToBufferOps.cpp b/third_party/amd/lib/TritonAMDGPUTransforms/ConvertToBufferOps.cpp
+index 3e6d1fda85..a20ed1a1a6 100644
+--- a/third_party/amd/lib/TritonAMDGPUTransforms/ConvertToBufferOps.cpp
++++ b/third_party/amd/lib/TritonAMDGPUTransforms/ConvertToBufferOps.cpp
+@@ -544,8 +544,10 @@ struct ConvertTritonLoadToBufferLoad : public mlir::OpRewritePattern<SourceOp> {
+                 contig, axisAnalysisPass.getMaskAlignment(maybeMask));
+           return triton::amdgpu::BufferLoadOp::create(
+               rewriter, op->getLoc(), op.getType(), basePtr, tensorOffset,
+-              blockStride, op.getCachePolicyAttr(), maybeMask, maybeOther,
+-              contig);
++              blockStride,
++              triton::CachePolicyAttr::get(op.getContext(), op.getCache(),
++                                           op.getEvict()),
++              maybeMask, maybeOther, contig);
+         } else {
+           return triton::amdgpu::BufferLoadToLocalOp::create(
+               rewriter, op->getLoc(), op.getType(), op.getResult(), basePtr,
+@@ -613,7 +615,9 @@ struct ConvertTritonStoreToBufferStore
  
-+// Pointer Type to Tensor Type: `ptr<tensor<>>`
-+def TT_TensorPtr : TT_PtrOf<[TT_Tensor]>;
-+
- // Any Type in Triton IR
--def TT_Type : AnyTypeOf<[TT_FloatLike, TT_IntLike, TT_PtrLike]>;
-+def TT_Type : AnyTypeOf<[TT_FloatLike, TT_IntLike, TT_PtrLike, TT_TensorPtr]>;
- 
- // Type constraint for any type implementing TensorDescInterface
- def TT_AnyTensorDescType : Type<
-diff --git a/include/triton/Dialect/Triton/IR/Types.h b/include/triton/Dialect/Triton/IR/Types.h
-index 03e0ff726e..9c652a66a2 100644
---- a/include/triton/Dialect/Triton/IR/Types.h
-+++ b/include/triton/Dialect/Triton/IR/Types.h
-@@ -20,6 +20,10 @@ namespace mlir {
- 
- namespace triton {
- 
-+bool isTensorPointerType(Type type);
-+
-+bool isTensorOrTensorPointerType(Type type);
-+
- unsigned getPointeeBitWidth(Type type);
- 
- Type getPointeeType(Type type);
-@@ -29,6 +33,8 @@ Type getPointerType(Type type,
- 
- PtrAddrSpace getAddressSpace(Type type);
- 
-+Type getElementTypeOfTensorPointerType(Type type);
-+
- Type getI1SameShape(Type type);
- 
- Type getI32SameShape(Type type);
-diff --git a/include/triton/Dialect/Triton/IR/TritonOps.td b/include/triton/Dialect/Triton/IR/TritonOps.td
-index 556489b089..f80722dba9 100644
---- a/include/triton/Dialect/Triton/IR/TritonOps.td
-+++ b/include/triton/Dialect/Triton/IR/TritonOps.td
-@@ -229,6 +229,21 @@ def TT_AddPtrOp : TT_Op<"addptr",
-     let hasFolder = 1;
- }
- 
-+def TT_AdvanceOp : TT_Op<"advance",
-+                         [Pure,
-+                          TypesMatchWith<"result type matches ptr type",
-+                                         "result", "ptr", "$_self">]> {
-+    let summary = "Advance a tensor pointer by offsets";
-+
-+    let arguments = (ins TT_TensorPtr:$ptr, Variadic<I32>:$offsets);
-+
-+    let results = (outs TT_TensorPtr:$result);
-+
-+    let assemblyFormat = "$ptr `,` `[` $offsets `]` attr-dict `:` type($result)";
-+
-+    let hasFolder = 1;
-+}
-+
- //
- // Load/Store Ops
- //
-@@ -250,8 +250,12 @@ def TT_LoadOp : TT_Op<"load", [
-     let arguments = (
-       ins
--      TT_PtrLike:$ptr,
-+      AnyTypeOf<[TT_PtrLike, TT_TensorPtr]>:$ptr,
-       Optional<TT_BoolLike>:$mask,
-       Optional<TT_Type>:$other,
--      OptionalAttr<AnyAttr>:$cachePolicy,
-+
-+      DefaultValuedAttr<DenseI32ArrayAttr, "::llvm::ArrayRef<int32_t>{}">:$boundaryCheck,
-+      OptionalAttr<TT_PaddingOptionAttr>:$padding,
-+      DefaultValuedAttr<TT_CacheModifierAttr, "::mlir::triton::CacheModifier::NONE">:$cache,
-+      DefaultValuedAttr<TT_EvictionPolicyAttr, "::mlir::triton::EvictionPolicy::NORMAL">:$evict,
-       DefaultValuedAttr<BoolAttr, "false">:$isVolatile
-     );
-@@ -262,11 +262,20 @@ def TT_LoadOp : TT_Op<"load", [
-         // A tensor of pointers or a pointer to a scalar
--        OpBuilder<(ins "Value":$ptr,
--                       CArg<"bool", "false">:$isVolatile)>,
-+        OpBuilder<(ins "Value":$ptr, "triton::CacheModifier":$cache,
-+                       "triton::EvictionPolicy":$evict, "bool":$isVolatile)>,
-+        // A tensor pointer with boundary check and padding
-+        OpBuilder<(ins "Value":$ptr, "ArrayRef<int32_t>":$boundaryCheck,
-+                       "std::optional<triton::PaddingOption>":$padding, "triton::CacheModifier":$cache,
-+                       "triton::EvictionPolicy":$evict, "bool":$isVolatile)>,
-         // A tensor of pointers or a pointer to a scalar with mask
--        OpBuilder<(ins "Value":$ptr, "Value":$mask,
--                       CArg<"bool", "false">:$isVolatile)>,
-+        OpBuilder<(ins "Value":$ptr, "Value":$mask, "triton::CacheModifier":$cache,
-+                       "triton::EvictionPolicy":$evict, "bool":$isVolatile)>,
-         // A tensor of pointers or a pointer to a scalar with mask and other
--        OpBuilder<(ins "Value":$ptr, "Value":$mask, "Value":$other,
--                       CArg<"bool", "false">:$isVolatile)>
-+        OpBuilder<(ins "Value":$ptr, "Value":$mask, "Value":$other, "triton::CacheModifier":$cache,
-+                       "triton::EvictionPolicy":$evict, "bool":$isVolatile)>,
-+        // A utility function to build the operation with all attributes
-+        OpBuilder<(ins "Value":$ptr, "Value":$mask, "Value":$other,
-+                       "ArrayRef<int32_t>":$boundaryCheck,
-+                       "std::optional<triton::PaddingOption>":$padding, "triton::CacheModifier":$cache,
-+                       "triton::EvictionPolicy":$evict, "bool":$isVolatile)>
-     ];
- 
-@@ -292,8 +292,10 @@ def TT_StoreOp : TT_Op<"store", [
-     let summary = "Store through a pointer or tensor of pointers";
- 
-     let arguments = (ins
--      Arg<TT_PtrLike, "", [MemWrite<GlobalMemory>]>:$ptr,
-+      Arg<AnyTypeOf<[TT_PtrLike, TT_TensorPtr]>, "", [MemWrite<GlobalMemory>]>:$ptr,
-       TT_Type:$value,
-       Optional<TT_BoolLike>:$mask,
--      OptionalAttr<AnyAttr>:$cachePolicy,
-+      DefaultValuedAttr<DenseI32ArrayAttr, "::llvm::ArrayRef<int32_t>{}">:$boundaryCheck,
-+      DefaultValuedAttr<TT_CacheModifierAttr, "triton::CacheModifier::NONE">:$cache,
-+      DefaultValuedAttr<TT_EvictionPolicyAttr, "triton::EvictionPolicy::NORMAL">:$evict,
-       UnitAttr:$ignore_cta
-@@ -302,7 +302,13 @@ def TT_StoreOp : TT_Op<"store", [
-     let builders = [
-         // A tensor of pointers or a pointer to a scalar
--        OpBuilder<(ins "Value":$ptr, "Value":$value)>,
-+        OpBuilder<(ins "Value":$ptr, "Value":$value, "triton::CacheModifier":$cache, "triton::EvictionPolicy":$evict)>,
-         // A tensor of pointers or a pointer to a scalar with mask
--        OpBuilder<(ins "Value":$ptr, "Value":$value, "Value":$mask,
--                       CArg<"bool", "false">:$ignore_cta)>
-+        OpBuilder<(ins "Value":$ptr, "Value":$value, "Value":$mask, "triton::CacheModifier":$cache,
-+                       "triton::EvictionPolicy":$evict)>,
-+        // A tensor pointer with boundary check
-+        OpBuilder<(ins "Value":$ptr, "Value":$value, "ArrayRef<int32_t>":$boundaryCheck, "triton::CacheModifier":$cache,
-+                       "triton::EvictionPolicy":$evict)>,
-+        // A tensor of pointers or a pointer to a scalar with mask and ignore_cta
-+        OpBuilder<(ins "Value":$ptr, "Value":$value, "Value":$mask, "triton::CacheModifier":$cache,
-+                       "triton::EvictionPolicy":$evict, CArg<"bool", "false">:$ignore_cta)>
-     ];
-@@ -1091,6 +1091,49 @@ def TT_AssertOp : TT_Op<"assert", [MemoryEffects<[MemWrite<GlobalMemory>]>]> {
-   let assemblyFormat = "$condition `,` $message attr-dict `:` type($condition)";
- }
- 
-+//
-+// Make Tensor Pointer Op
-+//
-+def TT_MakeTensorPtrOp : TT_Op<"make_tensor_ptr",
-+                               [Pure,
-+                                SameVariadicOperandSize,
-+                                TypesMatchWith<"infer pointer type from the result type",
-+                                               "result", "base",
-+                                               "getPointerType(getElementTypeOfTensorPointerType($_self), getAddressSpace($_self))">]> {
-+  let summary = "Make a tensor pointer type with meta information of the parent tensor and the block specified";
-+
-+  let description = [{
-+      `tt.make_tensor_ptr` takes both meta information of the parent tensor and the block tensor, then it returns a
-+      pointer to the block tensor, e.g. returns a type of `tt.ptr<tensor<8x8xf16>>`.
-+  }];
-+
-+  // TODO(Chenggang): unify the integer types. Currently we cannot do that due to hardware constraints.
-+  let arguments = (ins
-+    TT_Ptr:$base,
-+    Variadic<I64>:$shape,
-+    Variadic<I64>:$strides,
-+    Variadic<I32>:$offsets,
-+    DenseI32ArrayAttr:$order
-+  );
-+
-+  let results = (outs TT_TensorPtr:$result);
-+
-+  // TODO(Keren): define a custom assembly format for this op because the result type cannot be printed correctly
-+  // Add additional `[]` to increase readability and split variadic lists
-+  let assemblyFormat = "$base `,` `[` $shape `]` `,` `[` $strides `]` `,` `[` $offsets `]` attr-dict `:` type($result)";
-+
-+  let builders = [
-+    OpBuilder<(ins
-+        "Value":$base,
-+        "ValueRange":$shape,
-+        "ValueRange":$strides,
-+        "ValueRange":$offsets,
-+        "ArrayRef<int32_t>":$tensorShape,
-+        "ArrayRef<int32_t>":$order
-+    )>
-+  ];
-+}
-+
- //
- // Make Tensor Descriptor Op
- //
-diff --git a/lib/Dialect/Triton/IR/Types.cpp b/lib/Dialect/Triton/IR/Types.cpp
-index 66f3daf10c..33a9c3cf96 100644
---- a/lib/Dialect/Triton/IR/Types.cpp
-+++ b/lib/Dialect/Triton/IR/Types.cpp
-@@ -185,6 +185,23 @@ PtrAddrSpace getAddressSpace(Type type) {
-   return PtrAddrSpace::Global;
- }
- 
-+bool isTensorPointerType(Type type) {
-+  if (auto ptrType = dyn_cast<PointerType>(type))
-+    return isa<RankedTensorType>(ptrType.getPointeeType());
-+  return false;
-+}
-+
-+bool isTensorOrTensorPointerType(Type type) {
-+  return isa<RankedTensorType>(type) || isTensorPointerType(type);
-+}
-+
-+Type getElementTypeOfTensorPointerType(Type type) {
-+  if (auto ptrType = dyn_cast<PointerType>(type))
-+    if (auto tensorTy = dyn_cast<RankedTensorType>(ptrType.getPointeeType()))
-+      return tensorTy.getElementType();
-+  return {};
-+}
-+
- } // namespace triton
- 
- } // namespace mlir
-diff --git a/lib/Dialect/Triton/IR/Ops.cpp b/lib/Dialect/Triton/IR/Ops.cpp
-index 75ee5ed439..ece2d4f28c 100644
---- a/lib/Dialect/Triton/IR/Ops.cpp
-+++ b/lib/Dialect/Triton/IR/Ops.cpp
-@@ -4,7 +4,8 @@
- #include "mlir/IR/BuiltinAttributes.h"
- #include "mlir/IR/BuiltinTypes.h"
- #include "mlir/IR/Matchers.h"
- #include "mlir/IR/OperationSupport.h"
-+#include "mlir/Dialect/Utils/StaticValueUtils.h"
- #include "mlir/Interfaces/FunctionImplementation.h"
- #include "mlir/Interfaces/FunctionInterfaces.h"
- #include "mlir/Support/LLVM.h"
-@@ -82,21 +82,47 @@
- 
- //-- LoadOp --
- void LoadOp::build(OpBuilder &builder, OperationState &state, Value ptr,
-+                   CacheModifier cache, EvictionPolicy evict, bool isVolatile) {
-+  LoadOp::build(builder, state, ptr, /*mask=*/{}, /*other=*/{},
-+                /*boundaryCheck=*/ArrayRef<int32_t>{}, /*padding=*/std::nullopt,
-+                cache, evict, isVolatile);
-+}
-+
-+void LoadOp::build(OpBuilder &builder, OperationState &state, Value ptr,
-+                   ArrayRef<int32_t> boundaryCheck,
-+                   std::optional<PaddingOption> padding, CacheModifier cache,
-+                   EvictionPolicy evict, bool isVolatile) {
-+  LoadOp::build(builder, state, ptr, /*mask=*/{}, /*other=*/{}, boundaryCheck,
-+                padding, cache, evict, isVolatile);
-+}
-+
-+void LoadOp::build(OpBuilder &builder, OperationState &state, Value ptr,
-+                   Value mask, CacheModifier cache, EvictionPolicy evict,
-                    bool isVolatile) {
--  LoadOp::build(builder, state, ptr, /*mask=*/{}, /*other=*/{},
--                /*cachePolicy=*/{}, isVolatile);
-+  LoadOp::build(builder, state, ptr, mask, /*other=*/{},
-+                /*boundaryCheck=*/ArrayRef<int32_t>{},
-+                /*padding=*/std::nullopt, cache, evict, isVolatile);
- }
- 
- void LoadOp::build(OpBuilder &builder, OperationState &state, Value ptr,
--                   Value mask, bool isVolatile) {
--  LoadOp::build(builder, state, ptr, mask, /*other=*/{},
--                /*cachePolicy=*/{}, isVolatile);
-+                   Value mask, Value other, CacheModifier cache,
-+                   EvictionPolicy evict, bool isVolatile) {
-+  LoadOp::build(builder, state, ptr, mask, other,
-+                /*boundaryCheck=*/ArrayRef<int32_t>{},
-+                /*padding=*/std::nullopt, cache, evict, isVolatile);
- }
- 
- void LoadOp::build(OpBuilder &builder, OperationState &state, Value ptr,
--                   Value mask, Value other, bool isVolatile) {
--  LoadOp::build(builder, state, ptr, mask, other, /*cachePolicy=*/{},
--                isVolatile);
-+                   Value mask, Value other, ArrayRef<int32_t> boundaryCheck,
-+                   std::optional<PaddingOption> padding, CacheModifier cache,
-+                   EvictionPolicy evict, bool isVolatile) {
-+  auto paddingAttr =
-+      padding.has_value()
-+          ? PaddingOptionAttr::get(builder.getContext(), padding.value())
-+          : PaddingOptionAttr();
-+  LoadOp::build(builder, state, ptr, mask, other,
-+                builder.getDenseI32ArrayAttr(boundaryCheck), paddingAttr, cache,
-+                evict, isVolatile);
- }
- 
- Value LoadOp::getPredicateOperand() { return getMask(); }
-@@ -125,7 +151,8 @@
-     if (matchPattern(mask, m_One())) {
-       rewriter.replaceOpWithNewOp<LoadOp>(
-           loadOp, loadOp.getType(), loadOp.getPtr(), Value(), Value(),
--          loadOp.getCachePolicyAttr(), loadOp.getIsVolatile());
-+          loadOp.getBoundaryCheckAttr(), loadOp.getPaddingAttr(),
-+          loadOp.getCache(), loadOp.getEvict(), loadOp.getIsVolatile());
+       rewriter.replaceOpWithNewOp<triton::amdgpu::BufferStoreOp>(
+           op, op.getValue(), basePtr, tensorOffset, blockStride,
+-          op.getCachePolicyAttr(), maybeMask, contig);
++          triton::CachePolicyAttr::get(op.getContext(), op.getCache(),
++                                       op.getEvict()),
++          maybeMask, contig);
        return success();
      }
-     // Without "other", a false-masked load produces an undefined value.
-@@ -143,15 +170,31 @@
+     LDBG("Failed to convert: " << op);
+diff --git a/third_party/amd/lib/TritonAMDGPUTransforms/LowerLoops.cpp b/third_party/amd/lib/TritonAMDGPUTransforms/LowerLoops.cpp
+index b0506d573a..68702772c8 100644
+--- a/third_party/amd/lib/TritonAMDGPUTransforms/LowerLoops.cpp
++++ b/third_party/amd/lib/TritonAMDGPUTransforms/LowerLoops.cpp
+@@ -138,8 +138,10 @@ AsyncCopyChainOps createAsyncCopy(tt::LoadOp loadOp, Value alloc,
  
- //-- StoreOp --
- void StoreOp::build(OpBuilder &builder, OperationState &state, Value ptr,
--                    Value value) {
--  StoreOp::build(builder, state, ptr, value, /*mask=*/{},
--                 /*cachePolicy=*/{});
-+                    Value value, CacheModifier cache, EvictionPolicy evict) {
-+  return StoreOp::build(builder, state, ptr, value, /*mask=*/{},
-+                        /*boundaryCheck=*/{}, cache, evict);
+   auto copyOp = ttg::AsyncCopyGlobalToLocalOp::create(
+       builder, loc, loadOp.getPtr(), viewLoad, loadOp.getMask(),
+-      loadOp.getOther(), loadOp.getCachePolicyAttr(), loadOp.getIsVolatile(),
+-      contiguity);
++      loadOp.getOther(),
++      triton::CachePolicyAttr::get(loadOp.getContext(), loadOp.getCache(),
++                                   loadOp.getEvict()),
++      loadOp.getIsVolatile(), contiguity);
+   auto commitOp =
+       ttg::AsyncCommitGroupOp::create(builder, loc, copyOp->getResult(0));
+   ttg::AsyncWaitOp waitOp =
+diff --git a/third_party/amd/lib/TritonAMDGPUTransforms/OptimizeEpilogue.cpp b/third_party/amd/lib/TritonAMDGPUTransforms/OptimizeEpilogue.cpp
+index 14947afcc5..9b8db3164f 100644
+--- a/third_party/amd/lib/TritonAMDGPUTransforms/OptimizeEpilogue.cpp
++++ b/third_party/amd/lib/TritonAMDGPUTransforms/OptimizeEpilogue.cpp
+@@ -93,7 +93,8 @@ usePermlaneSwapToOptimizeStore(PatternRewriter &rewriter, Value ptr, Value val,
+ 
+   auto newStore = triton::StoreOp::create(
+       rewriter, oldStoreOp.getLoc(), newPtr, newVal, newMask,
+-      oldStoreOp.getCachePolicyAttr(), oldStoreOp.getIgnoreCta());
++      oldStoreOp.getCache(), oldStoreOp.getEvict(),
++      oldStoreOp.getIgnoreCta());
+   return newStore;
  }
  
- void StoreOp::build(OpBuilder &builder, OperationState &state, Value ptr,
--                    Value value, Value mask, bool ignoreCTA) {
--  StoreOp::build(builder, state, ptr, value, mask, /*cachePolicy=*/{},
--                 ignoreCTA);
-+                    Value value, Value mask, CacheModifier cache,
-+                    EvictionPolicy evict) {
-+  return StoreOp::build(builder, state, ptr, value, mask, /*boundaryCheck=*/{},
-+                        cache, evict);
-+}
-+
-+void StoreOp::build(OpBuilder &builder, OperationState &state, Value ptr,
-+                    Value value, ArrayRef<int32_t> boundaryCheck,
-+                    CacheModifier cache, EvictionPolicy evict) {
-+  return StoreOp::build(builder, state, ptr, value, /*mask=*/{},
-+                        builder.getDenseI32ArrayAttr(boundaryCheck), cache,
-+                        evict);
-+}
-+
-+void StoreOp::build(OpBuilder &builder, OperationState &state, Value ptr,
-+                    Value value, Value mask, CacheModifier cache,
-+                    EvictionPolicy evict, bool ignore_cta) {
-+  return StoreOp::build(builder, state, ptr, value, mask, /*boundaryCheck=*/{},
-+                        cache, evict, ignore_cta);
- }
+@@ -189,8 +190,8 @@ public:
+         usePermlaneSwapToOptimizeStore(rewriter, newPtr, newVal, newMask, stOp);
+     if (!newStoreOp) {
+       newStoreOp = triton::StoreOp::create(
+-          rewriter, stOp.getLoc(), newPtr, newVal, newMask,
+-          stOp.getCachePolicyAttr(), stOp.getIgnoreCta());
++          rewriter, stOp.getLoc(), newPtr, newVal, newMask, stOp.getCache(),
++          stOp.getEvict(), stOp.getIgnoreCta());
+     }
  
- Value StoreOp::getPredicateOperand() { return getMask(); }
-@@ -1234,6 +1234,25 @@ LogicalResult BroadcastOp::verify() {
-   return success();
- }
+     rewriter.replaceOp(stOp, newStoreOp);
+diff --git a/third_party/nvidia/hopper/lib/Transforms/WarpSpecialization/WSLowerMem.cpp b/third_party/nvidia/hopper/lib/Transforms/WarpSpecialization/WSLowerMem.cpp
+index 9a4fa9eb1c..57103aa01c 100644
+--- a/third_party/nvidia/hopper/lib/Transforms/WarpSpecialization/WSLowerMem.cpp
++++ b/third_party/nvidia/hopper/lib/Transforms/WarpSpecialization/WSLowerMem.cpp
+@@ -76,7 +76,9 @@ createAsyncCopy(const DenseMap<Channel *, Value> &bufferMap, Channel *c,
+   Operation *copy =
+       builder.createWithAsyncTaskIds<ttg::AsyncCopyGlobalToLocalOp>(
+           loadOp.getLoc(), loadOp.getPtr(), view, loadOp.getMask(),
+-          loadOp.getOther(), loadOp.getCachePolicyAttr(),
++          loadOp.getOther(),
++          triton::CachePolicyAttr::get(loadOp.getContext(), loadOp.getCache(),
++                                       loadOp.getEvict()),
+           loadOp.getIsVolatile());
  
-+//-- MakeTensorPtrOp --
-+void MakeTensorPtrOp::build(OpBuilder &builder, OperationState &state,
-+                            Value base, ValueRange shape, ValueRange strides,
-+                            ValueRange offsets, ArrayRef<int32_t> tensorShape,
-+                            ArrayRef<int32_t> order) {
-+  // Get pointer type from `base`
-+  auto pointerType = cast<PointerType>(base.getType());
-+  assert(pointerType != nullptr);
-+
-+  // Build type `tt.ptr<tensor<tensorShape, base.pointeeType>>`
-+  auto tensorType = RankedTensorType::get(
-+      SmallVector<int64_t>(tensorShape.begin(), tensorShape.end()),
-+      pointerType.getPointeeType());
-+  auto result = PointerType::get(tensorType, pointerType.getAddressSpace());
-+
-+  return build(builder, state, result, base, shape, strides, offsets,
-+               builder.getDenseI32ArrayAttr(order));
-+}
-+
- //-- AddPtrOp --
- OpFoldResult AddPtrOp::fold(FoldAdaptor adaptor) {
-   // addptr(ptr, 0) -> ptr
-@@ -1243,6 +1243,19 @@ OpFoldResult AddPtrOp::fold(FoldAdaptor adaptor) {
-   return {};
- }
- 
-+//-- AdvanceOp --
-+OpFoldResult AdvanceOp::fold(FoldAdaptor adaptor) {
-+  // advance(ptr, 0, 0) -> ptr
-+  SmallVector<OpFoldResult> rawOffsets = getOffsets();
-+  auto offsets = getConstantIntValues(rawOffsets);
-+  if (!offsets.has_value())
-+    return {};
-+  for (int64_t offset : offsets.value())
-+    if (offset != 0)
-+      return {};
-+  return getPtr();
-+}
-+
- //-- MakeTensorDescOp --
- void MakeTensorDescOp::build(OpBuilder &builder, OperationState &state,
-                              Value base, ValueRange shape, ValueRange strides,
+   // Extract part.
+diff --git a/third_party/nvidia/lib/TritonNVIDIAGPUToLLVM/LoadStoreOpToLLVM.cpp b/third_party/nvidia/lib/TritonNVIDIAGPUToLLVM/LoadStoreOpToLLVM.cpp
+index 2f0c631afa..4ddbf3f525 100644
+--- a/third_party/nvidia/lib/TritonNVIDIAGPUToLLVM/LoadStoreOpToLLVM.cpp
++++ b/third_party/nvidia/lib/TritonNVIDIAGPUToLLVM/LoadStoreOpToLLVM.cpp
+@@ -235,7 +235,9 @@ struct LoadOpConversion : public ConvertOpToLLVMPattern<triton::LoadOp>,
+   LogicalResult
+   matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
+                   ConversionPatternRewriter &rewriter) const override {
+-    auto cachePolicy = getCachePolicy(op, op.getCachePolicyAttr());
++    auto cachePolicy =
++        getCachePolicy(op, triton::CachePolicyAttr::get(
++                               op.getContext(), op.getCache(), op.getEvict()));
+     if (failed(cachePolicy))
+       return failure();
+     if (failed(verifyDetailedCachePolicySupport(op, *cachePolicy,
+@@ -481,7 +483,9 @@ struct StoreOpConversion : public ConvertOpToLLVMPattern<triton::StoreOp>,
+   LogicalResult
+   matchAndRewrite(triton::StoreOp op, OpAdaptor adaptor,
+                   ConversionPatternRewriter &rewriter) const override {
+-    auto cachePolicy = getCachePolicy(op, op.getCachePolicyAttr());
++    auto cachePolicy =
++        getCachePolicy(op, triton::CachePolicyAttr::get(
++                               op.getContext(), op.getCache(), op.getEvict()));
+     if (failed(cachePolicy))
+       return failure();
+     if (failed(verifyDetailedCachePolicySupport(op, *cachePolicy,

@@ -23,9 +23,11 @@
  */
 
 #include "ir.h"
-#include "pybind11/pybind11.h"
-#include <pybind11/operators.h>
-#include <pybind11/stl.h>
+#include <nanobind/nanobind.h>
+#include <nanobind/operators.h>
+#include <nanobind/stl/optional.h>
+#include <nanobind/stl/string.h>
+#include <nanobind/stl/vector.h>
 
 #include "triton/Dialect/Triton/IR/Dialect.h"
 
@@ -54,7 +56,7 @@
 #include <vector>
 
 using namespace mlir;
-namespace py = pybind11;
+namespace py = nanobind;
 
 struct AscendNPUIROpBuilder : public TritonOpBuilder {
   std::string target;
@@ -190,7 +192,7 @@ void installTritonContextManager() {
   }
   installed = true;
 
-  py::module_ tritonIr = py::module_::import("triton._C.libtriton.ir");
+  py::module_ tritonIr = py::module_::import_("triton._C.libtriton.ir");
   py::object ctxClass = tritonIr.attr("context");
   if (py::hasattr(ctxClass, "__enter__")) {
     return;
@@ -216,9 +218,9 @@ if not hasattr(_triton_ir.context, '__enter__'):
 
 } // namespace
 
-void init_ascend_ir(py::module &&m) {
+void init_ascend_ir(py::module_ &m) {
   auto affineExprClass =
-      py::class_<AffineExpr>(m, "affine_expr", py::module_local());
+      py::class_<AffineExpr>(m, "affine_expr");
   affineExprClass
       .def("__str__",
            [](AffineExpr self) {
@@ -288,27 +290,23 @@ void init_ascend_ir(py::module &&m) {
       "Create via static methods: get_constant(value), get_dim(pos), "
       "get_symbol(pos).";
 
-  py::class_<AffineConstantExpr, AffineExpr>(m, "affine_constant_expr",
-                                             py::module_local())
+  py::class_<AffineConstantExpr, AffineExpr>(m, "affine_constant_expr")
       .def("get_value", &AffineConstantExpr::getValue)
       .attr("__doc__") =
       "An affine expression that is a constant integer value. "
       "This is the simplest form of an affine expression, "
       "representing just a numeric constant.";
-  py::class_<AffineDimExpr, AffineExpr>(m, "affine_dim_expr",
-                                        py::module_local())
+  py::class_<AffineDimExpr, AffineExpr>(m, "affine_dim_expr")
       .def("get_position", &AffineDimExpr::getPosition)
       .attr("__doc__") =
       "An affine expression representing a single dimension variable. "
       "Dimensions typically correspond to loop induction variables.";
-  py::class_<AffineSymbolExpr, AffineExpr>(m, "affine_symbol_expr",
-                                           py::module_local())
+  py::class_<AffineSymbolExpr, AffineExpr>(m, "affine_symbol_expr")
       .def("get_position", &AffineSymbolExpr::getPosition)
       .attr("__doc__") =
       "An affine expression representing a single symbol variable. "
       "Symbols represent unknown but constant values (e.g., tile sizes).";
-  py::class_<AffineBinaryOpExpr, AffineExpr>(m, "affine_binary_op_expr",
-                                             py::module_local())
+  py::class_<AffineBinaryOpExpr, AffineExpr>(m, "affine_binary_op_expr")
       .def("get_lhs", &AffineBinaryOpExpr::getLHS)
       .def("get_rhs", &AffineBinaryOpExpr::getRHS)
       .attr("__doc__") =
@@ -316,7 +314,7 @@ void init_ascend_ir(py::module &&m) {
       "an operator (add, sub, mul, mod, floordiv, ceildiv).";
 
   auto affineMapClass =
-      py::class_<AffineMap>(m, "affine_map", py::module_local());
+      py::class_<AffineMap>(m, "affine_map");
   affineMapClass
       .def("__str__",
            [](AffineMap &self) {
@@ -404,7 +402,7 @@ void init_ascend_ir(py::module &&m) {
             std::string exprStr;
             llvm::raw_string_ostream os(exprStr);
             result.print(os);
-            results.append(py::str(exprStr));
+            results.append(py::str(exprStr.c_str()));
           }
         }
 
@@ -506,7 +504,7 @@ void init_ascend_ir(py::module &&m) {
       "fundamental abstraction for describing data movement and "
       "computation placement in the Ascend NPU compiler.";
 
-  py::enum_<hivm::AddressSpace>(m, "AddressSpace", py::module_local())
+  py::enum_<hivm::AddressSpace>(m, "AddressSpace")
       .value("L1", hivm::AddressSpace::L1)
       .value("UB", hivm::AddressSpace::UB)
       .value("L0A", hivm::AddressSpace::L0A)
@@ -514,14 +512,14 @@ void init_ascend_ir(py::module &&m) {
       .value("L0C", hivm::AddressSpace::L0C)
       .export_values();
 
-  py::enum_<hivm::TCoreType>(m, "CoreType", py::module_local())
+  py::enum_<hivm::TCoreType>(m, "CoreType")
       .value("CUBE", hivm::TCoreType::CUBE)
       .value("VECTOR", hivm::TCoreType::VECTOR)
       .value("CUBE_OR_VECTOR", hivm::TCoreType::CUBE_OR_VECTOR)
       .value("CUBE_AND_VECTOR", hivm::TCoreType::CUBE_AND_VECTOR)
       .export_values();
 
-  py::enum_<hivm::PIPE>(m, "PIPE", py::module_local())
+  py::enum_<hivm::PIPE>(m, "PIPE")
       .value("PIPE_S", hivm::PIPE::PIPE_S)
       .value("PIPE_V", hivm::PIPE::PIPE_V)
       .value("PIPE_M", hivm::PIPE::PIPE_M)
@@ -532,13 +530,13 @@ void init_ascend_ir(py::module &&m) {
       .value("PIPE_FIX", hivm::PIPE::PIPE_FIX)
       .export_values();
 
-  py::enum_<hivm::SyncEventSlotMacroSync>(m, "SYNC_HINT", py::module_local())
+  py::enum_<hivm::SyncEventSlotMacroSync>(m, "SYNC_HINT")
       .value("wait", hivm::SyncEventSlotMacroSync::wait)
       .value("set", hivm::SyncEventSlotMacroSync::set)
       .value("internal", hivm::SyncEventSlotMacroSync::internal)
       .export_values();
 
-  py::enum_<hivm::EVENT>(m, "EVENT", py::module_local())
+  py::enum_<hivm::EVENT>(m, "EVENT")
       .value("EVENT_ID0", hivm::EVENT::EVENT_ID0)
       .value("EVENT_ID1", hivm::EVENT::EVENT_ID1)
       .value("EVENT_ID2", hivm::EVENT::EVENT_ID2)
@@ -549,13 +547,13 @@ void init_ascend_ir(py::module &&m) {
       .value("EVENT_ID7", hivm::EVENT::EVENT_ID7)
       .export_values();
 
-  py::enum_<hivm::VFMode>(m, "MODE", py::module_local())
+  py::enum_<hivm::VFMode>(m, "MODE")
       .value("SIMD", hivm::VFMode::SIMD)
       .value("SIMT", hivm::VFMode::SIMT)
       .value("MIX", hivm::VFMode::MIX)
       .export_values();
 
-  py::enum_<hivm::IteratorType>(m, "IteratorType", py::module_local())
+  py::enum_<hivm::IteratorType>(m, "IteratorType")
       .value("Parallel", hivm::IteratorType::kParallel)
       .value("Broadcast", hivm::IteratorType::kBroadcast)
       .value("Transpose", hivm::IteratorType::kTranspose)
@@ -570,35 +568,32 @@ void init_ascend_ir(py::module &&m) {
       .value("Opaque", hivm::IteratorType::kOpaque)
       .export_values();
 
-  py::enum_<hivm::FixpipeDMAMode>(m, "FixpipeDMAMode", py::module_local())
+  py::enum_<hivm::FixpipeDMAMode>(m, "FixpipeDMAMode")
       .value("NZ2DN", hivm::FixpipeDMAMode::NZ2DN)
       .value("NZ2ND", hivm::FixpipeDMAMode::NZ2ND)
       .value("NZ2NZ", hivm::FixpipeDMAMode::NZ2NZ)
       .export_values();
 
-  py::enum_<hivm::FixpipeDualDstMode>(m, "FixpipeDualDstMode",
-                                      py::module_local())
+  py::enum_<hivm::FixpipeDualDstMode>(m, "FixpipeDualDstMode")
       .value("NO_DUAL", hivm::FixpipeDualDstMode::NO_DUAL)
       .value("COLUMN_SPLIT", hivm::FixpipeDualDstMode::COLUMN_SPLIT)
       .value("ROW_SPLIT", hivm::FixpipeDualDstMode::ROW_SPLIT)
       .export_values();
 
-  py::enum_<hivm::FixpipePreQuantMode>(m, "FixpipePreQuantMode",
-                                       py::module_local())
+  py::enum_<hivm::FixpipePreQuantMode>(m, "FixpipePreQuantMode")
       .value("NO_QUANT", hivm::FixpipePreQuantMode::NO_QUANT)
       .value("F322BF16", hivm::FixpipePreQuantMode::F322BF16)
       .value("F322F16", hivm::FixpipePreQuantMode::F322F16)
       .value("S322I8", hivm::FixpipePreQuantMode::S322I8)
       .export_values();
 
-  py::enum_<hivm::FixpipePreReluMode>(m, "FixpipePreReluMode",
-                                      py::module_local())
+  py::enum_<hivm::FixpipePreReluMode>(m, "FixpipePreReluMode")
       .value("LEAKY_RELU", hivm::FixpipePreReluMode::LEAKY_RELU)
       .value("NO_RELU", hivm::FixpipePreReluMode::NO_RELU)
       .value("NORMAL_RELU", hivm::FixpipePreReluMode::NORMAL_RELU)
       .value("P_RELU", hivm::FixpipePreReluMode::P_RELU)
       .export_values();
-  py::enum_<hivm::DataLayout>(m, "DataLayout", py::module_local())
+  py::enum_<hivm::DataLayout>(m, "DataLayout")
       .value("nZ", hivm::DataLayout::nZ)
       .value("zN", hivm::DataLayout::zN)
       .export_values();
@@ -712,19 +707,19 @@ void init_ascend_ir(py::module &&m) {
             throw std::invalid_argument("program_mapping_scalar_specialization "
                                         "argument must be a sequence");
           py::sequence argument =
-              py::reinterpret_borrow<py::sequence>(rawArgument);
+              py::borrow<py::sequence>(rawArgument);
           const size_t expectedSize = isLegacy ? 2 : 3;
-          if (argument.size() != expectedSize)
+          if (py::len(argument) != expectedSize)
             throw std::invalid_argument("program_mapping_scalar_specialization "
                                         "argument has invalid arity");
-          uint32_t index = argument[0].cast<uint32_t>();
+          uint32_t index = py::cast<uint32_t>(argument[0]);
           if (isLegacy) {
             specialization.arguments.push_back(
-                {index, "", argument[1].cast<int64_t>()});
+                {index, "", py::cast<int64_t>(argument[1])});
           } else {
-            specialization.arguments.push_back({index,
-                                                argument[1].cast<std::string>(),
-                                                argument[2].cast<int64_t>()});
+            specialization.arguments.push_back(
+                {index, py::cast<std::string>(argument[1]),
+                 py::cast<int64_t>(argument[2])});
           }
         }
         if (failed(mlir::triton::cfg::setProgramMappingScalarSpecialization(
@@ -809,11 +804,11 @@ void init_ascend_ir(py::module &&m) {
       "tt.func.");
   m.def("remove_attr",
         [](OpState &op, std::string &name) -> void { op->removeAttr(name); });
-  py::class_<StringAttr, Attribute>(m, "str_attr", py::module_local());
-  py::class_<ArrayAttr, Attribute>(m, "array_attr", py::module_local());
+  py::class_<StringAttr, Attribute>(m, "str_attr");
+  py::class_<ArrayAttr, Attribute>(m, "array_attr");
 
   py::class_<AscendNPUIROpBuilder, TritonOpBuilder>(
-      m, "ascendnpu_ir_builder", py::module_local(), py::dynamic_attr())
+      m, "ascendnpu_ir_builder", py::dynamic_attr())
       .def(py::init<MLIRContext *, std::string, std::string>(),
            py::arg("context"), py::arg("target") = "",
            py::arg("compile_mode") = "simd",
@@ -1079,7 +1074,7 @@ void init_ascend_ir(py::module &&m) {
              int64_t dilation, int64_t groups, Type output_type) -> Value {
             Value biasValue;
             if (!bias.is_none()) {
-              biasValue = bias.cast<Value>();
+              biasValue = py::cast<Value>(bias);
             } else {
               biasValue = Value();
             }
@@ -1118,7 +1113,7 @@ void init_ascend_ir(py::module &&m) {
              py::object dilation, int64_t groups, Type output_type) -> Value {
             Value biasValue;
             if (!bias.is_none()) {
-              biasValue = bias.cast<Value>();
+              biasValue = py::cast<Value>(bias);
             } else {
               biasValue = Value();
             }
@@ -1130,13 +1125,13 @@ void init_ascend_ir(py::module &&m) {
                                           const std::string &name,
                                           bool allowFour) -> Attribute {
               if (py::isinstance<py::int_>(param)) {
-                return builder.getI64IntegerAttr(param.cast<int64_t>());
+                return builder.getI64IntegerAttr(py::cast<int64_t>(param));
               }
-              py::sequence seq = param.cast<py::sequence>();
+              py::sequence seq = py::cast<py::sequence>(param);
               size_t len = py::len(seq);
               SmallVector<int32_t> values;
               for (auto item : seq)
-                values.push_back(item.cast<int32_t>());
+                values.push_back(py::cast<int32_t>(item));
               return builder.getDenseI32ArrayAttr(values);
             };
             auto strideAttr = buildConvParamAttr(stride, "stride", false);
@@ -1402,7 +1397,7 @@ void init_ascend_ir(py::module &&m) {
              TypeRange res_types{outputs};
              auto op = self.create<hivm::CustomOp>(res_types, name, inputs,
                                                    outputs, temp_buffers);
-             for (auto &attr : attrs) {
+             for (auto attr : attrs) {
                std::string attr_name = py::cast<std::string>(attr.first);
                Attribute attr_value = py::cast<Attribute>(attr.second);
                op->setAttr(attr_name, attr_value);
@@ -1449,7 +1444,7 @@ void init_ascend_ir(py::module &&m) {
              TypeRange res_types{outputs};
              auto op = self.create<hivm::CustomMacroOp>(
                  res_types, name, inputs, outputs, temp_buffers, syncArgs);
-             for (auto &attr : attrs) {
+             for (auto attr : attrs) {
                std::string attr_name = py::cast<std::string>(attr.first);
                Attribute attr_value = py::cast<Attribute>(attr.second);
                op->setAttr(attr_name, attr_value);

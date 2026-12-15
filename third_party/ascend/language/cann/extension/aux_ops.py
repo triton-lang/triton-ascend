@@ -75,7 +75,7 @@ def compile_hint(ptr, hint_name, hint_val=None, _semantic=None):
     :type hint_val: bool | int | constexpr | list[int] | None
     """
 
-    # 'hivm.multi buffer' has a strict        constraint: it only supports a buffer size of 2.
+    # 'hivm.multi buffer' has a strict constraint: it only supports a buffer size of 2.
 
     # Therefore, delegate to multibuffer() so it can validate the value and emit the
 

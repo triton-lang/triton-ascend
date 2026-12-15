@@ -162,14 +162,14 @@ pip install -e . --extra-index-url=https://repo.huaweicloud.com/repository/pypi/
     | `TRITON_PARALLEL_LINK_JOBS`   | None          | 并行链接任务数。链接阶段占用内存较大，内存不足时可设为`1`。 |
     | `IS_MANYLINUX`                | OFF           | 设为`ON`后构建生成的wheel包为manylinux兼容格式，用于在不同Linux发行版上安装。 |
 
-4. **（可选）Triton-distributed-ascend**：若使用[Triton-distributed-ascend](https://gitcode.com/Ascend/Triton-distributed-ascend)的功能，需源码编译shmem v1.7.0组件。
+4. **（可选）Triton-distributed-ascend**：若使用[Triton-distributed-ascend](https://gitcode.com/Ascend/Triton-distributed-ascend)的功能，需源码编译shmem v1.9.0组件。
 
 4.1 获取源码：
 
   ```bash
     git clone https://gitcode.com/cann/shmem.git
     cd shmem
-    git checkout v1.7.0
+    git checkout v1.9.0
   ```
 
 4.2 源码编译：

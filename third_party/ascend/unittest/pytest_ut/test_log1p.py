@@ -58,3 +58,51 @@ def test_log1p(param_list):
     triton_log1p[ncore, 1, 1](x0, x1, triton_res, x0.numel(), xblock, xblock_sub)
     # 比较结果
     test_common.validate_cmp(dtype, triton_res, torch_res)
+
+
+@triton.jit
+def triton_log1p_direct(in_ptr0, out_ptr0, xnumel, XBLOCK: tl.constexpr):
+    x_index = tl.program_id(0) * XBLOCK + tl.arange(0, XBLOCK)[:]
+    xmask = x_index < xnumel
+    tmp0 = tl.load(in_ptr0 + x_index, xmask)
+    tl.store(out_ptr0 + x_index, libdevice.log1p(tmp0), xmask)
+
+
+def test_log1p_small_and_edge_values():
+    # Regression test for catastrophic cancellation in fp32 log1p for small
+    # |x|, where 1 + x loses significant bits (older backend intrinsics
+    # returned 0 for |x| < ~2^-24 and ~1.7e-4 relative error near 1e-4).
+    values = [
+        0.0,
+        1e-40,
+        -1e-40,
+        1e-38,
+        -1e-38,
+        1e-30,
+        -1e-30,
+        1e-20,
+        -1e-20,
+        1e-12,
+        -1e-12,
+        1e-8,
+        -1e-8,
+        2.0**-24,
+        -(2.0**-24),
+        2.0**-23,
+        -(2.0**-23),
+        1e-6,
+        -1e-6,
+        1e-4,
+        -1e-4,
+        0.5,
+        -0.5,
+        1.0,
+        -0.999999,
+        1e30,
+    ]
+    x = torch.tensor(values, dtype=torch.float32, device="npu")
+    out = torch.empty_like(x)
+    block = 64
+    triton_log1p_direct[(triton.cdiv(x.numel(), block), )](x, out, x.numel(), XBLOCK=block)
+    ref = torch.log1p(x.cpu())
+    torch.testing.assert_close(out.cpu(), ref, rtol=1e-5, atol=0.0, equal_nan=True)

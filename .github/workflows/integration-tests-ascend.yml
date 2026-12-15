@@ -35,16 +35,9 @@ jobs:
       - name: Add git safe directory
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
-      - name: Cache build dependencies
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.triton/llvm
-            ~/.triton/json
-            ~/.triton/nvidia
-            ~/.ccache
-          key: ${{ runner.os }}-${{ runner.arch }}-cann${{ matrix.config.cann_version }}-${{ matrix.config.os }}-${{ matrix.config.chip_type }}-py${{ matrix.config.python_version }}-triton-${{ hashFiles('cmake/llvm-hash.txt', 'cmake/json-version.txt', 'cmake/nvidia-toolchain-version.json', 'third_party/ascend/patch/llvm_patch_*.patch') }}
-          restore-keys: ${{ runner.os }}-${{ runner.arch }}-cann${{ matrix.config.cann_version }}-${{ matrix.config.os }}-${{ matrix.config.chip_type }}-py${{ matrix.config.python_version }}-triton-
+      - name: Restore build dependencies
+        id: deps
+        uses: ./.github/actions/restore-triton-dependencies
 
       - name: Download and install Bisheng compiler
         shell: bash
@@ -153,6 +146,16 @@ jobs:
           MAX_JOBS="$NUM_PROCS" \
           ${PYTHON} ${SETUP_PY} bdist_wheel
           ${PYTHON} -m pip install dist/*.whl
+
+      # The two Arm Python versions use the same prebuilt packages.
+      - name: Save build dependencies
+        if: github.event_name == 'push' && matrix.config.cache_writer && steps.deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.triton/llvm
+            ~/.triton/json
+          key: ${{ steps.deps.outputs.cache-key }}
 
       - name: CCache stats
         run: ccache --print-stats

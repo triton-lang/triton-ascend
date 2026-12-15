@@ -19,6 +19,7 @@ on:
       - 'Makefile'
       - 'safe_compile.cmake'
       - 'version.txt'
+      - '.github/actions/restore-triton-dependencies/**'
       - '.github/workflows/ascend-ci.yml'
       - '.github/workflows/integration-tests-ascend.yml'
       - '.github/workflows/ascend-runner-preparation.yml'

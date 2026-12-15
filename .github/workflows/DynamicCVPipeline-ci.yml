@@ -36,17 +36,6 @@ jobs:
       - name: Add git safe directory
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
-      - name: Cache build dependencies
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.triton/llvm
-            ~/.triton/json
-            ~/.triton/nvidia
-            ${{ github.workspace }}/.ccache
-          key: ${{ runner.os }}-${{ runner.arch }}-cann8.5.0-ubuntu22.04-910b-py3.11-dcv-${{ hashFiles('cmake/llvm-hash.txt', 'cmake/json-version.txt', 'cmake/nvidia-toolchain-version.json', 'third_party/ascend/llvm_patch/*.patch') }}
-          restore-keys: ${{ runner.os }}-${{ runner.arch }}-cann8.5.0-ubuntu22.04-910b-py3.11-dcv
-
       - name: Checkout base
         uses: actions/checkout@v4
         with:
@@ -61,6 +50,11 @@ jobs:
           fetch-depth: 0
           submodules: "true"
           path: pr
+
+      - name: Restore build dependencies for the base build
+        uses: ./pr/.github/actions/restore-triton-dependencies
+        with:
+          source-directory: base
 
       - name: Build triton-ascend base
         shell: bash
@@ -157,6 +151,13 @@ jobs:
     permissions:
       contents: read
     steps:
+      # A manual run can target a PR that predates the local cache action.
+      - name: Checkout workflow action
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/actions/restore-triton-dependencies
+          persist-credentials: false
+
       - name: Checkout PR
         uses: actions/checkout@v4
         with:
@@ -204,15 +205,10 @@ jobs:
           python3.12 -m pip install pytest==8.3.5 einops==0.8.1
           python3.12 -c 'import torch, torch_npu, numpy, packaging; print("Mojo import dependencies are available")'
 
-      - name: Cache Mojo build dependencies
-        uses: actions/cache@v4
+      - name: Restore build dependencies
+        uses: ./.github/actions/restore-triton-dependencies
         with:
-          path: |
-            ~/.triton/llvm
-            ~/.triton/json
-            ~/.triton/nvidia
-            ${{ github.workspace }}/.ccache
-          key: ${{ runner.os }}-${{ runner.arch }}-cann9.1.0-ubuntu22.04-950-py3.12-dcv-mojo-${{ hashFiles('pr/cmake/llvm-hash.txt', 'pr/cmake/json-version.txt', 'pr/cmake/nvidia-toolchain-version.json', 'pr/third_party/ascend/patch/llvm_patch_*.patch') }}
+          source-directory: pr
 
       - name: Install Bisheng compiler
         shell: bash

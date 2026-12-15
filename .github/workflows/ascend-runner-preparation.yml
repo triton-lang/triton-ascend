@@ -36,6 +36,8 @@ jobs:
           files: |
             cmake/*.txt
             cmake/*.json
+            third_party/ascend/patch/llvm_patch_*.patch
+            .github/actions/restore-triton-dependencies/**
       - name: Detect if enough time has passed since last post-submit run
         id: detect-time
         if: github.event_name == 'push'
@@ -107,7 +109,8 @@ jobs:
                 "chip_type": "a3",
                 "cann_version": "8.5.0",
                 "os": "ubuntu22.04",
-                "python_version": "3.10"
+                "python_version": "3.10",
+                "cache_writer": true
               },
               {
                 "runs_on": ["linux-aarch64-a3-800i-4", "cn12-001"],
@@ -121,7 +124,8 @@ jobs:
                 "chip_type": "950",
                 "cann_version": "9.1.0",
                 "os": "ubuntu22.04",
-                "python_version": "3.12"
+                "python_version": "3.12",
+                "cache_writer": true
               }
             ]' >> $GITHUB_OUTPUT
             echo 'MATRIX_EOF' >> $GITHUB_OUTPUT

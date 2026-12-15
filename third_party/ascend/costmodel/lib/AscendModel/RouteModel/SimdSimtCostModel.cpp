@@ -13,6 +13,7 @@
 #include "AscendModel/RouteModel/Models/ContiguousMemoryCostModel.h"
 #include "AscendModel/RouteModel/Models/IndirectGatherMemoryCostModel.h"
 #include "AscendModel/RouteModel/StageCostModels.h"
+#include "AscendModel/RouteModel/Transpose/TransposeCostModel.h"
 #include "ascend/include/Utils/SuperBlockFactor.h"
 
 #include "mlir/IR/BuiltinAttributes.h"
@@ -4396,6 +4397,11 @@ static llvm::Expected<StageCostModelSummary> evaluateStageModel(
   HardwareProfile hardwareProfile = profile.hardware;
   if (hardwareProfile.simd.dotPhysicalResourceTarget != options.actualTarget)
     hardwareProfile.simd.dotPhysicalResourceFormula.reset();
+  // Non-empty targets were already validated against
+  // `profile.compatibleTargets` in `estimateSimdSimtCandidatesImpl`; empty or
+  // unverified targets remain conservatively disabled.
+  hardwareProfile.simdCubeDotRhsTransposeAbsorptionVerified =
+      isVerifiedSimdCubeDotRhsTarget(options.actualTarget);
   hardwareProfile.baseSimtWarpCount = std::max<int64_t>(1, numWarps);
   hardwareProfile.logicalProgramCountHint = logicalProgramCountHint;
   hardwareProfile.physicalCoreCountHint = physicalCoreCountHint;

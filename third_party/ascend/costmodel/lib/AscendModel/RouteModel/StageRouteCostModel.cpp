@@ -917,6 +917,9 @@ llvm::json::Object AddressPatternSummary::toJSON() const {
 }
 
 void StageWorkload::recomputeIssueElements() {
+  // Route-independent logical element count summary; mode-specific issue
+  // instruction counts (including legacy fallback weights or absorbed
+  // transposes) are computed later during stage cost mapping.
   double elements = scalarOperations + scalarLoadCount + scalarStoreCount;
   for (const auto &[size, count] : predicateCounts)
     elements += static_cast<double>(size) * count;
@@ -967,6 +970,8 @@ void StageWorkload::scale(double factor) {
     tensor.logicalElements *= factor;
     tensor.segmentCount *= factor;
   }
+  for (TransposeWorkload &transpose : transposeWorkloads)
+    transpose.count *= factor;
   recomputeIssueElements();
 }
 
@@ -1030,6 +1035,17 @@ void StageWorkload::merge(StageWorkload from) {
     }
     destination->logicalElements += source.logicalElements;
     destination->segmentCount += source.segmentCount;
+  }
+  for (TransposeWorkload &source : from.transposeWorkloads) {
+    auto destination =
+        llvm::find_if(transposeWorkloads, [&](const TransposeWorkload &item) {
+          return item.canMergeWith(source);
+        });
+    if (destination == transposeWorkloads.end()) {
+      transposeWorkloads.push_back(std::move(source));
+      continue;
+    }
+    destination->count += source.count;
   }
   recomputeIssueElements();
 }
@@ -1146,10 +1162,15 @@ bool StageWorkload::isFiniteAndNonNegative() const {
       llvm::all_of(atomicWorkloads, [](const AtomicWorkload &atomic) {
         return atomic.isFiniteAndNonNegative();
       });
+  const bool validTransposeWorkloads =
+      llvm::all_of(transposeWorkloads, [](const TransposeWorkload &transpose) {
+        return transpose.isValid();
+      });
   return validAccesses && validDotPaths && validDotShapes &&
          validTensorOperations && validAtomicWorkloads &&
-         validCounts(predicateCounts) && validCounts(dotFlopCounts) &&
-         validPrefixScans && validMemoryCounts(indirectLoadCounts) &&
+         validTransposeWorkloads && validCounts(predicateCounts) &&
+         validCounts(dotFlopCounts) && validPrefixScans &&
+         validMemoryCounts(indirectLoadCounts) &&
          validSegmentedIndirect(segmentedIndirectLoadCounts) &&
          validMemoryCounts(indirectStoreCounts) &&
          validSegmentedIndirect(segmentedIndirectStoreCounts) &&
@@ -1272,6 +1293,7 @@ llvm::json::Object StageWorkload::toJSON() const {
   result["operation_instances_per_iteration"] = std::move(instances);
   result["tensor_operation_workloads"] =
       objectsToJSON(tensorOperationWorkloads);
+  result["transpose_workloads"] = objectsToJSON(transposeWorkloads);
   result["scalar_operations_per_iteration"] = scalarOperations;
   result["load_bytes_per_iteration"] = loadBytes;
   result["complementary_load_bytes_credit_per_iteration"] =
@@ -1463,7 +1485,7 @@ llvm::json::Object StageModelFeatures::toJSON() const {
   return result;
 }
 
-std::array<std::pair<llvm::StringRef, double>, 64>
+std::array<std::pair<llvm::StringRef, double>, 65>
 StageResourceCycles::keyedValues() const {
   return {
       {{"setup", setup},
@@ -1491,6 +1513,7 @@ StageResourceCycles::keyedValues() const {
        {"single_physical_program_atomic_per_iteration",
         singlePhysicalProgramAtomic},
        {"compute_per_iteration", compute},
+       {"t_transpose_per_iteration", transpose},
        {"operation_completion_per_iteration", operationCompletion},
        {"predicate_per_iteration", predicate},
        {"reduction_per_iteration", reduction},

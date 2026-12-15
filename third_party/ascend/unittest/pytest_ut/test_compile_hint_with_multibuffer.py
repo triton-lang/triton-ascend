@@ -8,6 +8,7 @@ def kernel_with_invalid_multibuffer(XBLOCK: tl.constexpr):
     buf = tl.alloc(tl.float32, [XBLOCK, XBLOCK], extension.ascend_address_space.UB)
     extension.compile_hint(buf, "hivm.multi_buffer", 4)
 
+
 def test_compile_hint_multibuffer_invalid_value():
     with pytest.raises(triton.compiler.errors.CompilationError) as exc_info:
         triton.compile(kernel_with_invalid_multibuffer, signature={"XBLOCK": "constexpr"})

@@ -1,0 +1,54 @@
+name: "Add wait-feedback from comment"
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions:
+  issues: write
+
+jobs:
+  add-wait-feedback:
+    if: ${{ github.event.issue.pull_request == null && github.event.comment.user.type == 'User' && startsWith(github.event.comment.body, '/wait-feedback') }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check user authorization
+        id: auth
+        env:
+          ACTOR: ${{ github.event.comment.user.login }}
+        run: |
+          # Active maintainer GitHub IDs from MAINTAINERS.md.
+          ALLOWED_USERS="hongziqi zhudada0120 TecJesh elstainniles insanecoder-zzj KanuaK LH-123L Skyminers WuTYSFG zhanwei33"
+
+          if echo "$ALLOWED_USERS" | grep -qw "$ACTOR"; then
+            echo "User $ACTOR is authorized to trigger /wait-feedback."
+            echo "authorized=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::User $ACTOR is not authorized to trigger /wait-feedback."
+            echo "authorized=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Post unauthorized comment
+        if: steps.auth.outputs.authorized == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          REPO: ${{ github.repository }}
+          ACTOR: ${{ github.event.comment.user.login }}
+        run: |
+          gh issue comment "${ISSUE_NUMBER}" --repo "${REPO}" --body "[Bot]: wait-feedback command failed: @${ACTOR} does not have permission. Only active maintainers listed in MAINTAINERS.md can trigger /wait-feedback."
+
+      - name: Fail if unauthorized
+        if: steps.auth.outputs.authorized == 'false'
+        run: exit 1
+
+      - name: Add wait-feedback label
+        if: steps.auth.outputs.authorized == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          REPO: ${{ github.repository }}
+          ACTOR: ${{ github.event.comment.user.login }}
+        run: |
+          echo "Adding label wait-feedback to issue #${ISSUE_NUMBER} in ${REPO} (comment by ${ACTOR})"
+          gh issue edit "${ISSUE_NUMBER}" --add-label "wait-feedback" --repo "${REPO}"

@@ -1054,8 +1054,9 @@ AtomicRMWConverter::matchAndRewrite(triton::AtomicRMWOp op, OpAdaptor adaptor,
                                            inputMemref, dstMemref, memrefMask);
   } else {
     if (isHardwareSupported) {
-      auto storeOp = rewriter.create<hivm::StoreOp>(
-          op.getLoc(), TypeRange{}, inputVal, dstMemref, atomicKind);
+      auto storeOp = rewriter.create<hivm::StoreOp>(op.getLoc(), TypeRange{},
+                                                    inputVal, dstMemref);
+      storeOp.setAtomicKindAttr(atomicKind);
       if (needsReturnValueLock) {
         // The return-value copy and the atomic update must be one critical
         // section. Mark the store so HIVM does not add another lock.

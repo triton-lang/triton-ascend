@@ -79,9 +79,7 @@ def compile_hint(ptr, hint_name, hint_val=None, _semantic=None):
 
     # Therefore, delegate to multibuffer() so it can validate the value and emit the
 
-    # corresponding hint annotation; otherwise,
-
-the generic path would silently accept
+    # corresponding hint annotation; otherwise, the generic path would silently accept
 
     # invalid values (e.g., 4) without raising a
 

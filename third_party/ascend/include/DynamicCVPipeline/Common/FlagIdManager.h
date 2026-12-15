@@ -52,6 +52,15 @@ public:
 
   bool checkCurrentId();
 
+  // Forget the remembered maximum and rescan the module from scratch.
+  // Required after existing flag ids in the IR are remapped downward (flag
+  // reuse compaction): scanExistingFlags only raises currentMaxId, so
+  // without a rescan acquireId keeps allocating above the stale
+  // pre-compaction maximum. Not folded into scanExistingFlags because
+  // callers may acquire several ids before emitting any of them into the
+  // IR; those allocations must stay monotonic.
+  void rescanExistingFlags();
+
 private:
   // Scan existing Flag IDs
   // Traverse Module to find all existing flag_id to prevent duplicate

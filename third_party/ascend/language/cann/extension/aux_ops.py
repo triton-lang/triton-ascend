@@ -81,9 +81,7 @@ def compile_hint(ptr, hint_name, hint_val=None, _semantic=None):
 
     # corresponding hint annotation; otherwise, the generic path would silently accept
 
-    # invalid values (e.g., 4) without raising a
-
-CompilationError.
+    # invalid values (e.g., 4) without raising a CompilationError.
     if hint_name == "hivm.multi_buffer":
         multibuffer(ptr, hint_val, _semantic=_semantic)
         return

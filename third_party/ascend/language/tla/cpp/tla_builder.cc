@@ -1715,6 +1715,32 @@ void init_tla_builder(py::module &&m) {
                                             mixedStrides)
                  .getResult();
            })
+      .def("create_tla_dma_prefix",
+           [](TLABuilder &self, Value source, int64_t axis,
+              Value length) -> Value {
+             auto type = dyn_cast<MemRefType>(source.getType());
+             if (!type || axis < 0 ||
+                 axis >= type.getRank() || !length.getType().isIntOrIndex())
+               throw std::invalid_argument("invalid TLA DMA prefix operands");
+             auto &builder = self.getBuilder();
+             length = dmaIndexOperand(self, length);
+             SmallVector<OpFoldResult> offsets(type.getRank(),
+                                               builder.getIndexAttr(0));
+             SmallVector<OpFoldResult> strides(type.getRank(),
+                                               builder.getIndexAttr(1));
+             SmallVector<OpFoldResult> sizes;
+             for (int64_t i = 0; i < type.getRank(); ++i) {
+               if (i == axis)
+                 sizes.push_back(length);
+               else if (type.isDynamicDim(i))
+                 sizes.push_back(self.create<memref::DimOp>(source, i).getResult());
+               else
+                 sizes.push_back(builder.getIndexAttr(type.getDimSize(i)));
+             }
+             return self.create<memref::SubViewOp>(source, offsets, sizes,
+                                                  strides)
+                 .getResult();
+           })
       // memref.collapse_shape / expand_shape materialization (see
       // createReshapeOp above for the reassociation plumbing).
       .def("create_tla_collapse_shape",
@@ -1726,23 +1752,34 @@ void init_tla_builder(py::module &&m) {
       .def(
           "create_tla_load",
           [](TLABuilder &self, Value src, Value dst,
-             std::optional<Attribute> l2CacheCtrl) {
+             const py::dict &attrs,
+             std::optional<Attribute> padMode, std::optional<Value> padValue,
+             std::optional<Value> leftPadding,
+             std::optional<Value> rightPadding) {
             checkDmaBuffers(src, dst);
             auto op = self.create<hivm::LoadOp>(
-                TypeRange{}, src, dst, hivm::PadModeAttr{}, Value{}, Value{},
-                Value{});
-            if (l2CacheCtrl)
-              op->setAttr("eviction_policy", *l2CacheCtrl);
+                TypeRange{}, src, dst,
+                padMode ? cast<hivm::PadModeAttr>(*padMode) : hivm::PadModeAttr{},
+                padValue.value_or(Value{}),
+                dmaIndexOperand(self, leftPadding.value_or(Value{})),
+                dmaIndexOperand(self, rightPadding.value_or(Value{})));
+            setDmaAttrs(op, attrs);
           },
-          py::arg("src"), py::arg("dst"),
-          py::arg("l2_cache_ctrl") = std::nullopt)
+          py::arg("src"), py::arg("dst"), py::arg("attrs") = py::dict(),
+          py::arg("pad_mode") = std::nullopt,
+          py::arg("pad_value") = std::nullopt,
+          py::arg("left_padding_num") = std::nullopt,
+          py::arg("right_padding_num") = std::nullopt)
       .def(
           "create_tla_store",
-          [](TLABuilder &self, Value src, Value dst) {
+          [](TLABuilder &self, Value src, Value dst,
+             const py::dict &attrs) {
             checkDmaBuffers(src, dst);
-            self.create<hivm::StoreOp>(TypeRange{}, src, dst);
+            auto op = self.create<hivm::StoreOp>(TypeRange{}, src, dst);
+            setDmaAttrs(op, attrs);
           },
-          py::arg("src"), py::arg("dst"))
+          py::arg("src"), py::arg("dst"),
+          py::arg("attrs") = py::dict())
       .def(
           "create_tla_nd2nz",
           [](TLABuilder &self, Value src, Value dst, const py::dict &attrs) {

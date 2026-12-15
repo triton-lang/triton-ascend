@@ -11,7 +11,7 @@ def kernel_with_invalid_multibuffer(in_ptr, out_ptr, XBLOCK: tl.constexpr):
     xoffset = tl.program_id(0) * XBLOCK
     xindex = xoffset + tl.arange(0, XBLOCK)[:]
     tmp0 = tl.load(in_ptr + xindex)
-    extension.multibuffer(tmp0, 4)
+    extension.compile_hint(tmp0, "hivm.multi_buffer", 4)
     tl.store(out_ptr + xindex, tmp0)
 
 

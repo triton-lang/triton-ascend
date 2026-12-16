@@ -324,6 +324,8 @@ struct ContiguousOpDesc {
   uint64_t basePointerId = 0;
   bool isStride2D = false;
   bool depOnLoad = true;
+  /// Both loads share one tile, but their runtime split is unknown.
+  bool splitComplementaryRows = false;
   double count = 1.0;
 };
 

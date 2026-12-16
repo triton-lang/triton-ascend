@@ -1139,9 +1139,22 @@ static void accumulateOneOperation(
     work.memoryAccesses.push_back(
         describeMemoryAccess(operation, operation->getOperand(0),
                              result.getType(), /*store=*/false));
+    auto &access = work.memoryAccesses.back();
+    // A non-affine row offset can defeat whole-pointer stride inference.
+    // Recover only a proven unit column stride, never the row pitch.
+    if (partial && memoryPatterns && !access.addressDependsOnLoadedIndex &&
+        !access.strides.back()) {
+      const auto *summary = memoryPatterns->lookupSummary(operation);
+      if (summary && summary->axes.size() == access.shape.size()) {
+        const auto &column = summary->axes.back();
+        if (column.extent == access.shape.back() &&
+            !column.hasUnknownComponent && column.knownStride == 1)
+          access.strides.back() = column.knownStride;
+      }
+    }
     // Credit a load only if all consumers use a supported dot operand path
     // in the same dynamic region. An escape or non-dot use retains GM cost.
-    auto &paths = work.memoryAccesses.back().dotConsumerPaths;
+    auto &paths = access.dotConsumerPaths;
     for (OpOperand &use : result.getUses()) {
       Operation *consumer = use.getOwner();
       auto path = describeDotOperandPath(consumer);
@@ -1152,11 +1165,8 @@ static void accumulateOneOperation(
       }
       paths.push_back(*path);
     }
-    const bool indirect =
-        name == "tt.gather" || isLoadedIndexDependentMemoryOp(operation);
-    work.memoryAccesses.back().addressDependsOnLoadedIndex = indirect;
-    const int64_t contiguousElements =
-        work.memoryAccesses.back().provenContiguousElements();
+    const bool indirect = access.addressDependsOnLoadedIndex;
+    const int64_t contiguousElements = access.provenContiguousElements();
     if (indirect && contiguousElements > 1) {
       const std::tuple<int64_t, int64_t, int64_t> segmentedKey{
           static_cast<int64_t>(std::llround(bytes)),

@@ -253,8 +253,10 @@ static std::optional<int64_t> accessElements(const StageMemoryAccess &access) {
 }
 
 static std::optional<std::pair<int64_t, int64_t>>
-accessShape(const StageMemoryAccess &access) {
-  if (!access.hasStaticLayout() || access.elementBits % 8 != 0)
+accessShape(const StageMemoryAccess &access, bool allowRuntimeRows = false) {
+  if ((!access.hasStaticLayout() &&
+       !(allowRuntimeRows && access.isRuntimeRowContiguous())) ||
+      access.elementBits % 8 != 0)
     return std::nullopt;
   const auto elements = accessElements(access);
   if (!elements)
@@ -643,11 +645,16 @@ static double evaluateContiguousGroup(const LogicalStage &stage,
           static_cast<double>(std::max<int64_t>(1, stage.iterationCount)) *
           static_cast<double>(logicalPrograms)));
   const bool isCold = ContiguousMemoryCostModel::inferIsCold(wsBytes);
+  // A partial recurrence fit prices only loads. The recurrence owns reduction.
+  const bool loadOnly =
+      stage.features.hasIndirectMemory &&
+      stage.costModelKind == StageCostModelKind::LoopCarriedRecurrence;
   auto eval = ContiguousMemoryCostModel::evaluateStageOps(
       *hardwareProfile.contiguousMemoryParameters, mode, ops, logicalPrograms,
       physicalCores, hardwareProfile.baseSimtWarpCount, superblockFactor,
       std::max<int64_t>(1, stage.iterationCount), isLoop,
-      stage.features.hasReduction, isCold, /*productionAutoBlockify=*/true);
+      stage.features.hasReduction && !loadOnly, isCold,
+      /*productionAutoBlockify=*/true);
   return eval.waveWindowCycles;
 }
 
@@ -663,20 +670,45 @@ static void mapContiguousMemoryCompletion(
       !ContiguousMemoryCostModel::isStageEligible(stage, resources))
     return;
 
-  const bool partialRowwise = stage.features.hasIndirectMemory;
+  const bool partial = stage.features.hasIndirectMemory;
+  const bool partialRecurrence =
+      partial &&
+      stage.costModelKind == StageCostModelKind::LoopCarriedRecurrence;
+  auto eligibleShape = [&](const StageMemoryAccess &access)
+      -> std::optional<std::pair<int64_t, int64_t>> {
+    // The loop fit repeats each access every iteration.
+    if ((partialRecurrence && (access.store || access.count != 1.0)) ||
+        llvm::is_contained(claimed, &access) ||
+        !ContiguousMemoryCostModel::isAccessEligible(access, profile))
+      return std::nullopt;
+    return accessShape(access, /*allowRuntimeRows=*/partial && !access.store);
+  };
+  // Coverage credits are stage-wide. Keep all pairs on generic service if
+  // any side is ineligible or already has a tighter bound on its active rows.
+  const bool splitPairs =
+      partial &&
+      llvm::all_of(work.memoryAccesses, [&](const StageMemoryAccess &a) {
+        return !a.hasComplementaryRowMask ||
+               (a.activeElementRatio == 1.0 &&
+                a.inactiveRowWarpInstructions == 0 &&
+                eligibleShape(a).has_value());
+      });
   std::vector<ContiguousOpDesc> claimedContig;
   for (const StageMemoryAccess &access : work.memoryAccesses) {
-    if (llvm::is_contained(claimed, &access))
+    const bool paired = partial && access.hasComplementaryRowMask;
+    if (paired && !splitPairs)
       continue;
-    // Complementary rows have one joint generic credit. Keep the pair together.
-    if (partialRowwise && access.hasComplementaryRowMask)
-      continue;
-    if (!ContiguousMemoryCostModel::isAccessEligible(access, profile))
-      continue;
-    const auto shape = accessShape(access);
+    const auto shape = eligibleShape(access);
     if (!shape)
       continue;
-    claimedContig.push_back(ContiguousMemoryCostModel::describeOp(access));
+    auto op = ContiguousMemoryCostModel::describeOp(access);
+    if (paired) {
+      // Keep both instructions and their full shapes for mask fill.
+      op.splitComplementaryRows = true;
+      op.bytes = op.blockBytes / 2;
+      op.maskKind = ContiguousMaskKind::DynPart;
+    }
+    claimedContig.push_back(op);
     claimed.push_back(&access);
     const double normalizedWarps = llvm::divideCeil(shape->second, int64_t(32));
     if (access.store) {
@@ -685,21 +717,23 @@ static void mapContiguousMemoryCompletion(
       layout.storeWarpInstructions += access.count * normalizedWarps;
       layout.storeShapes[*shape] += access.count;
     } else {
-      layout.loadBytes += access.count * shape->first;
+      // The generic complementary credit already removes one tile per pair.
+      const double covered = paired ? access.count * 0.5 : access.count;
+      layout.loadBytes += covered * shape->first;
       layout.loadOperations += access.count;
       // The generic rowwise service has already excluded inactive rows.
-      const int64_t inactive = partialRowwise && mode == StageMode::SIMT
-                                   ? access.inactiveRowWarpInstructions
-                                   : 0;
-      layout.loadWarpInstructions +=
-          access.count * (normalizedWarps - inactive);
+      const int64_t inactive =
+          partial && !partialRecurrence && mode == StageMode::SIMT
+              ? access.inactiveRowWarpInstructions
+              : 0;
+      layout.loadWarpInstructions += covered * (normalizedWarps - inactive);
       layout.loadShapes[*shape] += access.count;
     }
   }
   if (claimedContig.empty())
     return;
 
-  resources.contiguousMemoryClaimed = !partialRowwise;
+  resources.contiguousMemoryClaimed = !partial;
   resources.contiguousMemoryClaimedOps =
       static_cast<int64_t>(claimedContig.size());
   resources.contiguousMemoryTotal = evaluateContiguousGroup(
@@ -2006,12 +2040,15 @@ static std::optional<StageResourceCycles> mapWorkload(
     const bool genericLoadService = curvedLoadBytes == 0.0 && !fitted.load;
 
     // A partially contiguous tile can coexist with ordinary transfers. Only
-    // replace the latter, leaving the row reduction in charge of scheduling.
+    // replace the latter, leaving scheduling to the original stage.
+    const bool rowwise =
+        stage.costModelKind == StageCostModelKind::RowwiseReduction &&
+        !stage.features.hasLoop && stage.iterationCount == 1;
+    const bool recurrence =
+        stage.costModelKind == StageCostModelKind::LoopCarriedRecurrence;
     if (stage.features.hasIndirectMemory &&
         stage.features.hasPartialContinuousMemory &&
-        stage.costModelKind == StageCostModelKind::RowwiseReduction &&
-        stage.features.insideAutoBlockifyV1Loop && !stage.features.hasLoop &&
-        stage.iterationCount == 1 &&
+        stage.features.insideAutoBlockifyV1Loop && (rowwise || recurrence) &&
         (wholeSimt || (simd && !permitsSimdOverlap(stage))) &&
         genericLoadService && !fitted.store && curvedStoreBytes == 0.0 &&
         work.indirectLoadTransactions == 0 &&
@@ -3737,6 +3774,10 @@ static double estimateStage(const LogicalStage &stage,
                             const HardwareProfile &profile, StageMode mode,
                             const StageResourceCycles &r) {
   StageResourceCycles base = r;
+  if (stage.costModelKind == StageCostModelKind::LoopCarriedRecurrence &&
+      !r.contiguousMemoryClaimed && r.contiguousMemoryTotal > 0.0 &&
+      iterations(stage) > 0.0)
+    base.load += r.contiguousMemoryTotal / iterations(stage);
   base.operationCompletion = 0.0;
   base.privateStackCombinedFloor = 0.0;
   base.loopControl = 0.0;
@@ -5010,6 +5051,9 @@ StageCostEvaluator::evaluate(const StagePartition &partition,
         cost.formulaEvidence += "+strided_wide_completion";
       if (resources->contiguousMemoryClaimed)
         cost.formulaEvidence += "+contiguous_memory_v2";
+      else if (resources->contiguousMemoryTotal > 0.0 &&
+               stage.costModelKind == StageCostModelKind::LoopCarriedRecurrence)
+        cost.formulaEvidence += "+recurrence_contiguous_loads";
       else if (resources->contiguousMemoryTotal > 0.0)
         cost.formulaEvidence += "+rowwise_contiguous_transfers";
       if (!stage.workload.segmentedIndirectLoadCounts.empty())

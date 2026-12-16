@@ -1,10 +1,23 @@
-"""Check memory and reduction costs in rowwise reductions."""
+"""Check contiguous transfers in rowwise reductions and recurrences."""
 import pytest
 
 from test_prefixscan_profile_migration import evaluate
 
 
-def row_module(paired):
+def row_module(paired, recurrence=False, column_stride=1):
+    region = "scf.if %cond"
+    begin = end = ""
+    output = "%red"
+    if recurrence:
+        region = "scf.for %task = %c0 to %c1 step %c1 : i32"
+        begin = """
+        %init = arith.constant dense<0.0> : tensor<64xf16>
+        %result = scf.for %i = %c0 to %c7 step %c1 iter_args(%acc = %init) -> (tensor<64xf16>) : i32 {"""
+        end = """
+        %next = arith.addf %acc, %red : tensor<64xf16>
+        scf.yield %next : tensor<64xf16>
+        }"""
+        output = "%result"
     pair = """
         %other = arith.cmpi sge, %rows, %cut : tensor<32xi32>
         %n = tt.expand_dims %other {axis = 1 : i32} : tensor<32xi1> -> tensor<32x1xi1>
@@ -19,11 +32,12 @@ def row_module(paired):
     %c1 = arith.constant 1 : i32
     %c7 = arith.constant 7 : i32
     scf.for %pid = %c0 to %c7 step %c1 : i32 {{
-      scf.if %cond {{
+      {region} {{
         %rows = tt.make_range {{end = 32 : i32, start = 0 : i32}} : tensor<32xi32>
         %cols = tt.make_range {{end = 64 : i32, start = 0 : i32}} : tensor<64xi32>
         %col = tt.expand_dims %cols {{axis = 0 : i32}} : tensor<64xi32> -> tensor<1x64xi32>
         %cc = tt.broadcast %col : tensor<1x64xi32> -> tensor<32x64xi32>
+{begin}
         %lo = tt.splat %start : i32 -> tensor<32xi32>
         %index = arith.maxsi %rows, %lo : tensor<32xi32>
         %pitch = arith.constant dense<64> : tensor<32xi32>
@@ -33,16 +47,17 @@ def row_module(paired):
         %m = tt.expand_dims %valid {{axis = 1 : i32}} : tensor<32xi1> -> tensor<32x1xi1>
         %mask = tt.broadcast %m : tensor<32x1xi1> -> tensor<32x64xi1>
         %zero = arith.constant dense<0.0> : tensor<32x64xf16>
-{load("a", "index")}{load("b", "rows")}{pair if paired else ""}
+{load("a", "index", column_stride)}{load("b", "rows")}{pair if paired else ""}
         %sum = arith.addf %a, {rhs} : tensor<32x64xf16>
         %red = "tt.reduce"(%sum) ({{
         ^bb0(%u: f16, %v: f16):
           %r = arith.addf %u, %v : f16
           "tt.reduce.return"(%r) : (f16) -> ()
         }}) {{axis = 0 : i32}} : (tensor<32x64xf16>) -> tensor<64xf16>
+{end}
         %out = tt.splat %y : !tt.ptr<f16> -> tensor<64x!tt.ptr<f16>>
         %ptr = tt.addptr %out, %cols : tensor<64x!tt.ptr<f16>>, tensor<64xi32>
-        tt.store %ptr, %red : tensor<64x!tt.ptr<f16>>
+        tt.store %ptr, {output} : tensor<64x!tt.ptr<f16>>
       }}
     }} {{ta.auto_blockify_v1.loop}}
     tt.return
@@ -50,21 +65,33 @@ def row_module(paired):
 }}"""
 
 
-def load(name, row):
+def load(name, row, column_stride=1):
+    columns = "%cc"
+    scale = ""
+    if column_stride == 2:
+        columns = "%even"
+        scale = "        %even = arith.addi %cc, %cc : tensor<32x64xi32>"
     return f"""
         %{name}off = arith.muli %{row}, %pitch : tensor<32xi32>
         %{name}row = tt.expand_dims %{name}off {{axis = 1 : i32}} : tensor<32xi32> -> tensor<32x1xi32>
         %{name}rr = tt.broadcast %{name}row : tensor<32x1xi32> -> tensor<32x64xi32>
-        %{name}idx = arith.addi %{name}rr, %cc : tensor<32x64xi32>
+{scale}
+        %{name}idx = arith.addi %{name}rr, {columns} : tensor<32x64xi32>
         %{name}ptr = tt.addptr %base, %{name}idx : tensor<32x64x!tt.ptr<f16>>, tensor<32x64xi32>
         %{name} = tt.load %{name}ptr, %mask, %zero : tensor<32x64x!tt.ptr<f16>>
 """
 
 
 @pytest.mark.parametrize('paired', [False, True])
-def test_rowwise_contiguous_memory(tmp_path, paired):
-    report = evaluate(tmp_path, (), module_text=row_module(paired), factors=(1, 2, 4))
+@pytest.mark.parametrize('column_stride', [1, 2])
+def test_rowwise_contiguous_memory(tmp_path, paired, column_stride):
+    module = row_module(paired, column_stride=column_stride)
+    report = evaluate(tmp_path, (), module_text=module, factors=(1, 2, 4))
     stage, = (s for s in report['stage_model']['logical_stages'] if s['model'] == 'rowwise_reduction')
+    partial, direct = stage['workload']['memory_accesses_per_iteration'][:2]
+    assert partial['strides'] == [None, 1 if column_stride == 1 else None]
+    assert partial['proven_contiguous_elements'] == (64 if column_stride == 1 else 1)
+    assert direct['strides'] == [64, 1]
     whole = {(i['implementation']['mode'], i['implementation']['superblock_factor']): i
              for i in stage['implementations']
              if i['implementation']['materialization'] == 'whole_kernel'}
@@ -73,10 +100,10 @@ def test_rowwise_contiguous_memory(tmp_path, paired):
         r = item['resource_system_cycles']
         assert 'rowwise_contiguous_transfers' in item['formula_evidence']
         assert r['store_per_iteration'] == 0
-        # The partial load has 24 rows of 64 elements. Complementary direct
-        # loads share one full tile and stay on generic service together.
+        # Only the non-unit stride leaves 24 active rows on generic service.
+        # Complementary direct loads still share one full tile.
         if mode == 'simt':
-            rows = 24 + (32 if paired else 0)
+            rows = (24 if column_stride != 1 else 0) + (32 if paired else 0)
             assert r['generic_gm_load_warp_instructions_per_iteration'] == rows * 64 // 32
         group = r['contiguous_memory_total_cycles']
         assert group > 0
@@ -84,6 +111,57 @@ def test_rowwise_contiguous_memory(tmp_path, paired):
         work = r['load_per_iteration'] + r['critical_path_per_iteration'] - latency
         expected = max(group + latency + factor * work, factor * r['issue_per_iteration'])
         assert item['total_system_cycles'] == pytest.approx(expected)
+
+
+@pytest.mark.parametrize('paired', [False, True])
+@pytest.mark.parametrize('column_stride', [1, 2])
+def test_recurrence_contiguous_loads(tmp_path, paired, column_stride):
+    module = row_module(paired, recurrence=True, column_stride=column_stride)
+    report = evaluate(tmp_path, (), module_text=module, factors=(1, 2))
+    stage, = (s for s in report['stage_model']['logical_stages'] if s['model'] == 'loop_carried_recurrence')
+    assert stage['iteration_count'] == 7 and stage['features']['loop_backedge_count'] == 2
+    whole = {(i['implementation']['mode'], i['implementation']['superblock_factor']): i
+             for i in stage['implementations']
+             if i['implementation']['materialization'] == 'whole_kernel'}
+    for mode, factor in [('simd', 1), ('simt', 1), ('simt', 2)]:
+        item = whole[mode, factor]
+        r = item['resource_system_cycles']
+        has_fit = column_stride == 1 or not paired
+        assert ('recurrence_contiguous_loads' in item['formula_evidence']) == has_fit
+        assert r['store_per_iteration'] > 0  # The store is outside the recurrence.
+        if mode == 'simt':
+            generic_tiles = int(column_stride != 1) + int(paired)
+            assert r['generic_gm_load_warp_instructions_per_iteration'] == 64 * generic_tiles
+        # The contiguous fit covers all seven iterations and all active programs.
+        group = r.get('contiguous_memory_total_cycles', 0)
+        assert (group > 0) == has_fit
+        body = r['load_per_iteration'] + r['store_per_iteration'] + r['critical_path_per_iteration']
+        assert item['total_system_cycles'] == pytest.approx(group + 7 * factor * body)
+
+
+@pytest.mark.parametrize('recurrence', [False, True])
+def test_runtime_complementary_loads(tmp_path, recurrence):
+    # Two contiguous loads split at a runtime row. A third load with
+    # non-unit column stride must retain all of its generic service.
+    module = row_module(True, recurrence=recurrence, column_stride=2).replace('%rows, %cut', '%rows, %lo')
+
+    def simt_costs(text):
+        report = evaluate(tmp_path, (), module_text=text, factors=(1, 2))
+        stage, = (s for s in report['stage_model']['logical_stages']
+                  if s['model'] in ('rowwise_reduction', 'loop_carried_recurrence'))
+        return {
+            i['implementation']['superblock_factor']: i['resource_system_cycles']
+            for i in stage['implementations']
+            if i['implementation']['materialization'] == 'whole_kernel' and i['implementation']['mode'] == 'simt'
+        }
+
+    split = simt_costs(module)
+    overlapping = simt_costs(module.replace('cmpi sge', 'cmpi sle'))
+    for factor in (1, 2):
+        assert split[factor]['generic_gm_load_warp_instructions_per_iteration'] == 32 * 64 // 32
+        assert split[factor]['issue_per_iteration'] == overlapping[factor]['issue_per_iteration']
+        fit = 'contiguous_memory_total_cycles'
+        assert 0 < split[factor][fit] < overlapping[factor][fit]
 
 
 @pytest.mark.parametrize('axis, family', [(0, 'first'), (1, 'middle')])

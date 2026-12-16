@@ -1286,7 +1286,9 @@ bool ContiguousMemoryCostModel::isStageEligible(
       existingResources.swideLoadCompletion > 0.0 ||
       existingResources.swideStoreCompletion > 0.0)
     return false;
+  // A partial transfer fit leaves the loop schedule with the recurrence.
   if (stage.costModelKind == StageCostModelKind::LoopCarriedRecurrence &&
+      !stage.features.hasIndirectMemory &&
       (stage.features.loopBackedgeCount > 1 ||
        stage.workload.loopBackedges > 1.0))
     return false;
@@ -1367,9 +1369,12 @@ ContiguousMemoryCostModel::describeOp(const StageMemoryAccess &access) {
   // Only flag 2D stride penalty when rows are narrower than one 128B SIMT warp
   // coalescing transaction. Wide rows (>= 128B) issue full 128B warp
   // transactions per row and match 1D contiguous speed.
+  const int64_t rowBytes = access.isRuntimeRowContiguous()
+                               ? access.provenContiguousElements() * elemBytes
+                               : access.rowBytes();
   desc.isStride2D = !access.isFlatContiguous() && access.effectiveRank() >= 2 &&
-                    access.rowCount() >= 8 && access.rowBytes() > 0 &&
-                    access.rowBytes() < 128;
+                    rowBytes > 0 && rowBytes < 128 &&
+                    desc.blockBytes / rowBytes >= 8;
   desc.depOnLoad = access.store ? access.storeDependsOnLoad : false;
   desc.count = access.count;
 
@@ -1683,8 +1688,9 @@ ContiguousMemoryCostModel::evaluateStageOps(
   // SIMT straight-line
   const auto &m = params.simt;
   auto simtEffBytes = [](const ContiguousOpDesc &op) -> double {
-    // Statically known partial mask (StatPart) executes only active lanes.
-    return (op.maskKind == ContiguousMaskKind::StatPart)
+    // A complementary pair has a known joint bound even with dynamic masks.
+    return (op.maskKind == ContiguousMaskKind::StatPart ||
+            op.splitComplementaryRows)
                ? static_cast<double>(op.bytes)
                : static_cast<double>(op.blockBytes);
   };

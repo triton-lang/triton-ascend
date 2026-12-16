@@ -1043,6 +1043,13 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
             _compile_option_list += [
                 f"--vf-fusion-mode={vf_fusion_mode}",
             ]
+        if vf_fusion_mode == "sim-fuse":
+            if metadata.get("vf_best_fusions_count") is not None:
+                _compile_option_list.append(f"--vf-best-fusions-count={metadata['vf_best_fusions_count']}")
+            if metadata.get("vf_selected_fusion") is not None:
+                _compile_option_list.append(f"--vf-selected-fusion={metadata['vf_selected_fusion']}")
+        if metadata.get("vf_loops_unroll_factor") is not None:
+            _compile_option_list.append(f"--vf-loops-unroll-factor={metadata['vf_loops_unroll_factor']}")
 
         enable_preload = metadata["enable_preload"]
         if enable_preload is not None:
@@ -1587,6 +1594,9 @@ class NPUOptions:
     # Public dictionaries are stored as sorted pairs for hashing and JSON caches.
     multibuffer_mode: Optional[Union[Dict[str, int], Tuple[Tuple[str, int], ...]]] = None
     vf_fusion_mode: str = None
+    vf_best_fusions_count: Optional[int] = None
+    vf_selected_fusion: Optional[int] = None
+    vf_loops_unroll_factor: Optional[int] = None
     enable_ubuf_saving: bool = None
     disable_size_align_for_cast: bool = None
     enable_preload: bool = None

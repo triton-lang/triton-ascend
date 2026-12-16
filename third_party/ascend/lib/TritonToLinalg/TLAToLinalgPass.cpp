@@ -24,43 +24,96 @@
 
 #include "ascend/include/TritonMemoryAccess/OpFoldResultUtils.h"
 #include "ascend/include/TritonToLinalg/LoadStoreConverter.h"
+#include "ascend/include/TritonToLinalg/MemoryPointer.h"
 #include "ascend/include/TritonToLinalg/TritonOpConverter.h"
+#include "ascend/include/Utils/Utils.h"
+#include "bishengir/Dialect/Annotation/IR/Annotation.h"
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Bufferization/IR/Bufferization.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/TypeUtilities.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Types.h"
 
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallBitVector.h"
 #include "llvm/ADT/SmallVector.h"
 
 using namespace mlir;
 
 namespace {
 
+static MemRefType getPointerMemRef(triton::PointerType pointer,
+                                   ArrayRef<int64_t> shape) {
+  Type elementType = pointer.getPointeeType();
+  if (isa<triton::PointerType, ShapedType>(elementType))
+    return {};
+  // Match convertPointerType in the generic adapter: boolean pointers
+  // use a byte-sized backing memref in the kernel ABI.
+  if (elementType.isInteger(1))
+    elementType = IntegerType::get(pointer.getContext(), 8);
+  return MemRefType::get(shape, elementType);
+}
+
 class TLATypeConverter final : public TypeConverter {
 public:
   TLATypeConverter() {
     addConversion([](Type type) { return type; });
     addConversion([](triton::PointerType pointer) -> Type {
-      Type elementType = pointer.getPointeeType();
-      if (isa<triton::PointerType, ShapedType>(elementType))
-        return {};
-      // Match convertPointerType in the generic adapter: boolean pointers
-      // use a byte-sized backing memref in the kernel ABI.
-      if (elementType.isInteger(1))
-        elementType = IntegerType::get(pointer.getContext(), 8);
-      return MemRefType::get({ShapedType::kDynamic}, elementType);
+      return getPointerMemRef(pointer, {ShapedType::kDynamic});
+    });
+    addConversion([](RankedTensorType tensor) -> Type {
+      if (auto pointer = dyn_cast<triton::PointerType>(tensor.getElementType()))
+        return getPointerMemRef(pointer, tensor.getShape());
+      return tensor;
     });
   }
 };
+
+static void lowerPointerIf(scf::IfOp branch, IRRewriter &rewriter) {
+  for (OpResult result : branch.getResults()) {
+    auto pointer = dyn_cast<triton::PointerType>(result.getType());
+    if (!pointer || !getPointerMemRef(pointer, {ShapedType::kDynamic}))
+      continue;
+    unsigned index = result.getResultNumber();
+    for (scf::YieldOp yield : {branch.thenYield(), branch.elseYield()}) {
+      rewriter.setInsertionPoint(yield);
+      Value address = rewriter.create<triton::PtrToIntOp>(
+          yield.getLoc(), rewriter.getI64Type(), yield.getOperand(index));
+      yield.setOperand(index, address);
+    }
+    result.setType(rewriter.getI64Type());
+    rewriter.setInsertionPointAfter(branch);
+    auto restored =
+        rewriter.create<triton::IntToPtrOp>(branch.getLoc(), pointer, result);
+    rewriter.replaceAllUsesExcept(result, restored.getResult(), restored);
+  }
+}
+
+static void finalizeScalarPointers(ModuleOp module) {
+  OpBuilder builder(module.getContext());
+  module.walk([&](hivm::PointerCastOp pointer) {
+    if (!pointer->hasAttr(triton::kScalarPointerCarrierAttr) ||
+        pointer->use_empty())
+      return;
+    builder.setInsertionPointAfter(pointer);
+    auto mark = builder.create<annotation::MarkOp>(pointer.getLoc(),
+                                                   pointer.getResult());
+    mark->setAttr(hivm::AddressSpaceAttr::getMnemonic(),
+                  hivm::AddressSpaceAttr::get(builder.getContext(),
+                                              hivm::AddressSpace::GM));
+    pointer->removeAttr(triton::kScalarPointerCarrierAttr);
+  });
+}
 
 class TLAKernelEntryConversion final
     : public OpConversionPattern<triton::FuncOp> {
@@ -189,7 +242,7 @@ public:
       return rewriter.notifyMatchFailure(
           op,
           "block pointer did not lower to a compatible GM buffer descriptor");
-    if (sourceType == resultType)
+    if (source.getType() == resultType)
       rewriter.replaceOp(op, source);
     else
       rewriter.replaceOpWithNewOp<memref::CastOp>(op, resultType, source);
@@ -296,6 +349,93 @@ public:
   }
 };
 
+static bool hasPointerType(Type type) {
+  return isa<triton::PointerType>(getElementTypeOrSelf(type));
+}
+
+static bool hasPointerSignature(Operation *op) {
+  return llvm::any_of(op->getOperandTypes(), hasPointerType) ||
+         llvm::any_of(op->getResultTypes(), hasPointerType);
+}
+
+template <typename CustomOp>
+class TLACustomOpConversion final : public OpConversionPattern<CustomOp> {
+public:
+  using OpConversionPattern<CustomOp>::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(CustomOp op, typename CustomOp::Adaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto sources = op->template getAttrOfType<DenseI32ArrayAttr>(
+        ConverterUtils::customSrcPtrIndexAttrName);
+    SmallVector<Type> types(op->getResultTypes());
+    llvm::SmallBitVector mappedOuts(op.getOutputs().size());
+    SmallVector<annotation::MarkOp> continuousMarks;
+    for (auto [index, type] : llvm::enumerate(types)) {
+      if (auto pointer = dyn_cast<triton::PointerType>(type)) {
+        type = getPointerMemRef(pointer, {ShapedType::kDynamic});
+        if (!type)
+          return rewriter.notifyMatchFailure(op, "unsupported pointer result");
+        continue;
+      }
+      auto tensor = dyn_cast<RankedTensorType>(type);
+      if (!tensor || !hasPointerType(tensor))
+        continue;
+      auto previousMarkCount = continuousMarks.size();
+      for (OpOperand &use : op->getResult(index).getUses()) {
+        auto mark = dyn_cast<annotation::MarkOp>(use.getOwner());
+        if (mark && &use == &mark.getSrcMutable() &&
+            mark->hasAttr(ConverterUtils::continuousAttrName))
+          continuousMarks.push_back(mark);
+      }
+      if (continuousMarks.size() == previousMarkCount)
+        return op.emitOpError() << "pointer tensor result #" << index
+                                << " requires annotation.mark with "
+                                << ConverterUtils::continuousAttrName;
+      if (!sources)
+        return op.emitOpError("pointer tensor result requires SrcPtrIndex");
+      if (index >= static_cast<size_t>(sources.size()) || sources[index] < 0 ||
+          static_cast<unsigned>(sources[index]) >= op.getInputs().size())
+        return op.emitOpError("invalid SrcPtrIndex for pointer tensor result");
+      unsigned input = sources[index];
+      auto view = dyn_cast<MemRefType>(adaptor.getInputs()[input].getType());
+      if (op.getInputs()[input].getType() != tensor || !view ||
+          view.getShape() != tensor.getShape())
+        return op.emitOpError(
+            "SrcPtrIndex must name a matching pointer tensor input");
+      if (index >= mappedOuts.size() ||
+          op.getOutputs()[index].getType() != tensor)
+        return op.emitOpError("expected a tied out for pointer tensor result");
+      type = view;
+      mappedOuts.set(index);
+    }
+    SmallVector<Value> outputs;
+    for (auto [index, output] : llvm::enumerate(adaptor.getOutputs())) {
+      if (mappedOuts.test(index))
+        continue;
+      if (isa<TensorType>(output.getType()) && outputs.size() != index)
+        return op.emitOpError(
+            "removing a mapped out would untie a tensor result");
+      outputs.push_back(output);
+    }
+    if (llvm::any_of(adaptor.getInputs().getTypes(), hasPointerType) ||
+        llvm::any_of(adaptor.getTempBuffers().getTypes(), hasPointerType) ||
+        llvm::any_of(outputs,
+                     [](Value out) { return hasPointerType(out.getType()); }))
+      return rewriter.notifyMatchFailure(op, "expected a converted pointer");
+    auto replacement = cast<CustomOp>(rewriter.clone(*op));
+    replacement->setOperands(adaptor.getOperands());
+    replacement.getOutputsMutable().assign(outputs);
+    for (auto [result, type] :
+         llvm::zip_equal(replacement->getResults(), types))
+      result.setType(type);
+    for (auto mark : continuousMarks)
+      rewriter.eraseOp(mark);
+    rewriter.replaceOp(op, replacement->getResults());
+    return success();
+  }
+};
+
 class TLAToLinalgPass final
     : public PassWrapper<TLAToLinalgPass, OperationPass<ModuleOp>> {
 public:
@@ -307,8 +447,9 @@ public:
   }
 
   void getDependentDialects(DialectRegistry &registry) const override {
-    registry.insert<arith::ArithDialect, func::FuncDialect, hivm::HIVMDialect,
-                    memref::MemRefDialect, scf::SCFDialect>();
+    registry
+        .insert<annotation::AnnotationDialect, func::FuncDialect,
+                hivm::HIVMDialect, memref::MemRefDialect, scf::SCFDialect>();
   }
 
   void runOnOperation() override {
@@ -329,9 +470,20 @@ public:
       return;
     }
 
+    IRRewriter rewriter(&getContext());
+    source.walk([&](scf::IfOp branch) { lowerPointerIf(branch, rewriter); });
+
     TLATypeConverter typeConverter;
     RewritePatternSet patterns(&getContext());
     patterns.add<TLAKernelEntryConversion>(typeConverter, &getContext());
+    patterns.add<TTOpConverters::IntToPtrConverter>(typeConverter,
+                                                    &getContext());
+    ConversionTarget target(getContext());
+    target.addLegalOp<tensor::EmptyOp>();
+    patterns.add<TLACustomOpConversion<hivm::CustomOp>,
+                 TLACustomOpConversion<hivm::CustomMacroOp>>(&getContext());
+    target.addDynamicallyLegalOp<hivm::CustomOp, hivm::CustomMacroOp>(
+        [&](Operation *op) { return !hasPointerSignature(op); });
     patterns.add<TLABufferBridgeConversion, TLABitcastConversion,
                  TLAProgramIdConversion, TLANumProgramsConversion,
                  TLAReturnConversion, TLAOverflowAssertConversion>(
@@ -343,15 +495,14 @@ public:
                  TTOpConverters::PtrToIntConverter,
                  TTOpConverters::ClampFConverter>(&getContext());
 
-    ConversionTarget target(getContext());
     // Convert only the operations owned by this pass, not the entire Triton
     // dialect. Other pointer-free operations may be handled by later stages;
     // this does not introduce SIMT scope support or a generic Tile pipeline.
-    target.addIllegalOp<triton::FuncOp, triton::ReturnOp, triton::AddPtrOp,
-                        triton::PtrToIntOp, triton::GetProgramIdOp,
-                        triton::GetNumProgramsOp, triton::AssertOp,
-                        triton::LoadOp, triton::MakeTensorPtrOp,
-                        triton::BitcastOp, triton::ClampFOp>();
+    target.addIllegalOp<
+        triton::FuncOp, triton::ReturnOp, triton::AddPtrOp, triton::PtrToIntOp,
+        triton::IntToPtrOp, triton::GetProgramIdOp, triton::GetNumProgramsOp,
+        triton::AssertOp, triton::LoadOp, triton::StoreOp,
+        triton::MakeTensorPtrOp, triton::BitcastOp, triton::ClampFOp>();
     target.addDynamicallyLegalOp<UnrealizedConversionCastOp>(
         [&](Operation *op) {
           return !op->hasAttr("tla.gm_view") && typeConverter.isLegal(op);
@@ -366,6 +517,7 @@ public:
       signalPassFailure();
       return;
     }
+    finalizeScalarPointers(module);
   }
 };
 

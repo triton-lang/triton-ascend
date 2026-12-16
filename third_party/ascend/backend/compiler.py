@@ -1110,6 +1110,10 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
                 [f"--enable-hivm-unit-flag-sync={unit_flag}"]
 
         inject_barrier_all = metadata["inject_barrier_all"]
+        if (inject_barrier_all is None
+                and _is_a6_target_arch(metadata.get("target_arch", metadata.get("arch", "")))
+                and os.environ.get("TRITON_ASCEND_ENABLE_ROW_SCATTER", "1") != "0"):
+            inject_barrier_all = True
         if inject_barrier_all is not None:
             _compile_option_list += \
                 [f"--enable-hivm-inject-barrier-all-sync={inject_barrier_all}"]

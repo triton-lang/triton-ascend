@@ -1044,8 +1044,10 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
                 f"--vf-fusion-mode={vf_fusion_mode}",
             ]
         if vf_fusion_mode == "sim-fuse":
-            if metadata.get("vf_best_fusions_count") is not None:
-                _compile_option_list.append(f"--vf-best-fusions-count={metadata['vf_best_fusions_count']}")
+            best_fusions_count = metadata.get("vf_best_fusions_count")
+            if best_fusions_count is None:
+                best_fusions_count = 32
+            _compile_option_list.append(f"--vf-best-fusions-count={best_fusions_count}")
             if metadata.get("vf_selected_fusion") is not None:
                 _compile_option_list.append(f"--vf-selected-fusion={metadata['vf_selected_fusion']}")
         if metadata.get("vf_loops_unroll_factor") is not None:

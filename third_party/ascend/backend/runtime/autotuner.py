@@ -75,8 +75,9 @@ _RESERVED_HINT_KEYS = {
     "kernel_type",
     "tunable_parameter",
     "vv_parser_v2_mode",
-    "config_variants",
-    "unroll_top_k",
+    "vf_autotune",
+    "vf_configs",
+    "vf_first_stage_top_k",
 }
 _DEFAULT_HINT_NUM_STAGES = [1, 2]
 _DEFAULT_COMPILE_MODE = "simd_simt_template"
@@ -225,8 +226,19 @@ def _validate_reserved_npu_option_names(arg_names) -> None:
             ", ".join(conflicts)))
 
 
+def _default_vf_configs():
+    ranks = (0, 1, 3, 5, 9, 11, 13, 18, 22, 28)
+    fusion_options = [{"vf_fusion_mode": "sim-fuse", "vf_selected_fusion": rank} for rank in ranks]
+    fusion_options.extend([{"vf_fusion_mode": "all-op"}, {"vf_fusion_mode": "max-parallel"}])
+    return [{**fusion, "vf_loops_unroll_factor": factor} for fusion in fusion_options for factor in (1, 2, 4, 8)]
+
+
 def _split_hints(hints: Optional[Dict[str, object]]):
     hints = {} if hints is None else dict(hints)
+    if "vf_autotune" in hints:
+        if "vf_configs" not in hints:
+            hints["vf_configs"] = _default_vf_configs()
+        hints.setdefault("vf_first_stage_top_k", 20 if hints["vf_autotune"] == "staged" else 0)
     reserved_hints = {k: v for k, v in hints.items() if k in _RESERVED_HINT_KEYS}
     config_hints = {k: v for k, v in hints.items() if k not in _RESERVED_HINT_KEYS}
     return reserved_hints, config_hints
@@ -244,17 +256,24 @@ def _validate_user_hints(fn, hints: Optional[Dict[str, object]]) -> None:
                          "Legal keys must be reserved hints, tl.constexpr kernel parameters, "
                          "or supported compile options.".format(invalid_keys))
 
-    top_k = hints.get("unroll_top_k", 0)
+    mode = hints.get("vf_autotune")
+    if "vf_autotune" in hints and mode not in ("staged", "full"):
+        raise ValueError("vf_autotune must be 'staged' or 'full'.")
+    top_k = hints.get("vf_first_stage_top_k", 0)
     if type(top_k) is not int or top_k < 0:
-        raise ValueError("unroll_top_k must be a non-negative integer.")
-    if "config_variants" in hints:
-        variants = hints["config_variants"]
-        if not isinstance(variants, (list, tuple)) or not variants:
-            raise ValueError("config_variants must be a non-empty list or tuple of VF option dictionaries.")
+        raise ValueError("vf_first_stage_top_k must be a non-negative integer.")
+    if mode == "full" and top_k:
+        raise ValueError("vf_autotune='full' does not support a positive vf_first_stage_top_k.")
+    if mode == "staged" and hints.get("vf_first_stage_top_k") == 0:
+        raise ValueError("vf_autotune='staged' requires a positive vf_first_stage_top_k.")
+    if "vf_configs" in hints:
+        vf_configs = hints["vf_configs"]
+        if not isinstance(vf_configs, (list, tuple)) or not vf_configs:
+            raise ValueError("vf_configs must be a non-empty list or tuple of VF option dictionaries.")
         vf_options = {"vf_fusion_mode", "vf_best_fusions_count", "vf_selected_fusion", "vf_loops_unroll_factor"}
-        for variant in variants:
-            if not isinstance(variant, dict) or variant.keys() - vf_options:
-                raise ValueError(f"Invalid VF config variant: {variant}")
+        for vf_config in vf_configs:
+            if not isinstance(vf_config, dict) or vf_config.keys() - vf_options:
+                raise ValueError(f"Invalid entry in vf_configs: {vf_config}")
 
 
 def _multibuffer_to_num_stages(multibuffer: bool) -> int:
@@ -333,9 +352,9 @@ def _expand_configs_with_hints(fn, configs, config_hints: Dict[str, object]):
     return expanded_configs
 
 
-def _expand_vf_variants(configs, variants):
+def _expand_vf_configs(configs, vf_configs):
     return [
-        _clone_config_with_kwargs(config, {**config.kwargs, **variant}) for config in configs for variant in variants
+        _clone_config_with_kwargs(config, {**config.kwargs, **vf}) for config in configs for vf in vf_configs
     ]
 
 
@@ -346,11 +365,11 @@ def _group_unroll_configs(configs):
         options = config.all_kwargs()
         factor = options.pop("vf_loops_unroll_factor", None)
         if type(factor) is not int or factor < 1:
-            raise ValueError("unroll_top_k requires a positive vf_loops_unroll_factor for each candidate.")
+            raise ValueError("vf_first_stage_top_k requires a positive vf_loops_unroll_factor for each candidate.")
         group = groups.setdefault((frozenset(options.items()), config.pre_hook), {})
         group[factor] = config
     if any(1 not in group for group in groups.values()):
-        raise ValueError("unroll_top_k requires vf_loops_unroll_factor=1 for every group.")
+        raise ValueError("vf_first_stage_top_k requires vf_loops_unroll_factor=1 for every group.")
     return {group[1]: list(group.values()) for group in groups.values()}
 
 
@@ -2186,8 +2205,8 @@ class AutoTilingTuner(Autotuner):
         if self.user_specified_multibuffer_mode is not None:
             key.append(("multibuffer_mode", self.user_specified_multibuffer_mode))
         hints = getattr(self, "hints", {})
-        if hints.get("unroll_top_k"):
-            key.append(("unroll_top_k", hints["unroll_top_k"]))
+        if hints.get("vf_first_stage_top_k"):
+            key.append(("vf_first_stage_top_k", hints["vf_first_stage_top_k"]))
 
         key = tuple(key)
         if key not in self.cache:
@@ -2220,15 +2239,15 @@ class AutoTilingTuner(Autotuner):
                     [Config({}, num_warps=4, num_stages=None if has_mode else 2, num_ctas=1)],
                     self.config_hints if has_mode else {},
                 )
-            variants = hints.get("config_variants")
-            if variants:
-                generated_configs = _expand_vf_variants(generated_configs, variants)
-                expanded_user_configs = _expand_vf_variants(expanded_user_configs, variants)
+            vf_configs = hints.get("vf_configs")
+            if vf_configs:
+                generated_configs = _expand_vf_configs(generated_configs, vf_configs)
+                expanded_user_configs = _expand_vf_configs(expanded_user_configs, vf_configs)
             self._expanded_user_configs = expanded_user_configs
             if getattr(self, "_user_config_diagnostics", None) is not None:
                 self._user_config_diagnostics.reset_configs(expanded_user_configs)
             self.configs = generated_configs + expanded_user_configs
-            if hints.get("unroll_top_k"):
+            if hints.get("vf_first_stage_top_k"):
                 self._unroll_groups = _group_unroll_configs(self.configs)
                 self.configs = list(self._unroll_groups)
         return key
@@ -2293,7 +2312,7 @@ class AutoTilingTuner(Autotuner):
         self._inject_grid_num_tiles(kwargs)
         key = self.generate_key_and_configs(*args, **kwargs)
         cache_miss = key not in self.cache
-        top_k = getattr(self, "hints", {}).get("unroll_top_k", 0)
+        top_k = getattr(self, "hints", {}).get("vf_first_stage_top_k", 0)
         did_benchmark = False
         disk_cache_hit = False
         single_config_cache_pending = False
@@ -2361,7 +2380,7 @@ class AutoTilingTuner(Autotuner):
             if self.user_specified_multibuffer_mode is not None:
                 key_names.append("multibuffer_mode")
             if top_k:
-                key_names.append("unroll_top_k")
+                key_names.append("vf_first_stage_top_k")
             key_fields = ", ".join(f"{name}={value[1]!r}" if isinstance(value, tuple) and len(value) == 2
                                    and value[0] == name else f"{name}={value!r}" for name, value in zip(key_names, key))
             print(f"Triton autotuning for function {self.base_fn.__name__},\n"
@@ -2581,7 +2600,7 @@ class AutoTilingTuner(Autotuner):
         baseline = valid(screening)
         if not baseline:
             raise RuntimeError("No valid timings for vf_loops_unroll_factor=1.")
-        finalists = sorted(baseline, key=baseline.get)[:self.hints["unroll_top_k"]]
+        finalists = sorted(baseline, key=baseline.get)[:self.hints["vf_first_stage_top_k"]]
         # Remeasure factor 1 alongside the other factors to compare only fresh scores.
         configs = [cfg for base in finalists for cfg in self._unroll_groups[base]]
         timings = self._batch_bench(*args, configs=configs, _allow_empty=True, **kwargs)
@@ -3139,9 +3158,13 @@ def autotune(configs, key, prune_configs_by=None, reset_to_zero=None, restore_va
         If this parameter is None or the best config is retrieved from cache, the profiling process will be ignored.
     :type auto_prof_dir: str
     :param hints: a dict of autotune hints passed to AutoTilingTuner.
-        ``config_variants`` pairs each generated or explicit config with each VF option dictionary.
-        A positive ``unroll_top_k`` ranks candidates at ``vf_loops_unroll_factor=1``, then benchmarks
-        all supplied factors (including 1) for the fastest K candidates. Omit it for a full sweep.
+        ``vf_autotune`` pairs each generated or explicit config with ten SimFuse ranks, all-op
+        and max-parallel, each with unroll factors 1, 2, 4 and 8.
+        ``"staged"`` screens all candidates at factor 1, then benchmarks all factors
+        (including 1) for the global top 20. ``"full"`` considers all 48 combinations per config
+        in one stage. Omit ``vf_autotune`` to skip the preset.
+        ``vf_configs`` supplies a custom list of VF option dictionaries. ``vf_first_stage_top_k``
+        sets the number of finalists for staged search, or 0 for a full sweep.
     """
 
     def decorator(fn):

@@ -209,13 +209,14 @@ def decline_compiler(tmp_path, monkeypatch):
         yield compiler, caches
 
 
-def test_decline_cache_reuses_exact_attempt_and_retries_stale_entries(decline_compiler, monkeypatch):
+@pytest.mark.parametrize('reason', ['UNSUPPORTED_ADDRESS_EXPRESSION', 'UNSUPPORTED_BATCH_OP'])
+def test_decline_cache_reuses_exact_attempt_and_retries_stale_entries(decline_compiler, monkeypatch, reason):
     import json
     from contextlib import ExitStack
     from triton import knobs
     compiler, caches = decline_compiler
     calls = []
-    refusal = dict(reason='UNSUPPORTED_ADDRESS_EXPRESSION', stage='ttir', analysis={'stage': 'source'})
+    refusal = dict(reason=reason, stage='ttir', analysis={'stage': 'source'})
 
     def attempt(operation, body):
         calls.append(body['variant'])
@@ -841,7 +842,7 @@ def test_worker_private_group_and_stage_outcome(tmp_path, monkeypatch, compile_e
         backend = next(n for n in ast.parse(compiler_path.read_text()).body
                        if isinstance(n, ast.ClassDef) and n.name == 'AscendBackend')
         add_stages = next(n for n in backend.body if isinstance(n, ast.FunctionDef) and n.name == 'add_stages')
-        namespace = dict(_active_attempt=worker._active_attempt, _with_debug_line=lambda stage, opt: stage,
+        namespace = dict(_active_attempt=worker._active_attempt, _with_debug_line=lambda stage, opt, jit_fn=None: stage,
                          make_ttir=lambda module, metadata, opt: lower(module, metadata),
                          make_tla_ttir=lambda module, metadata, opt: lower(module, metadata))
         exec(compile(ast.Module(body=[add_stages], type_ignores=[]), str(compiler_path), 'exec'), namespace)

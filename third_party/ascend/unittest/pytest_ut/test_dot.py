@@ -117,6 +117,17 @@ def triton_dot_2_ignore_tf32(output_ptr, x_ptr, y_ptr, B: tl.constexpr, C: tl.co
     tl.store(output_ptr + oidx, ret, mask=out_mask)
 
 
+@triton.jit
+def triton_dot_2_hifloat8(output_ptr, x_ptr, y_ptr, B: tl.constexpr, C: tl.constexpr, D: tl.constexpr):
+    bidx = tl.arange(0, B)
+    cidx = tl.arange(0, C)
+    didx = tl.arange(0, D)
+    x = tl.load(x_ptr + bidx[:, None] * C + cidx[None, :])
+    y = tl.load(y_ptr + cidx[:, None] * D + didx[None, :])
+    z = tl.dot(x, y, out_dtype=tl.float32)
+    tl.store(output_ptr + bidx[:, None] * D + didx[None, :], z)
+
+
 testlist1 = [
     (10, 13, 35, 39),
 ]
@@ -179,6 +190,26 @@ def test_dot_2_ignore_tf32(sigtype, B, C, D):
 
     triton_dot_2_ignore_tf32[1, 1, 1](z, x, y, B, C, D)
     torch.testing.assert_close(z, z_ref, rtol=3e-02, atol=3e-02, equal_nan=True)
+
+
+@pytest.mark.parametrize("B, C, D", testlist2)
+def test_dot_hifloat8(B, C, D):
+    from triton.backends.ascend.dtype_guard import arch_bucket
+
+    if arch_bucket(triton.runtime.driver.active.get_current_target().arch) != "a5":
+        pytest.skip("HiFloat8 dot requires Ascend 950")
+
+    encodings = torch.tensor([0x00, 0x08, 0x88, 0x0C], dtype=torch.uint8)
+    values = torch.tensor([0.0, 1.0, -1.0, 1.5], dtype=torch.float32)
+    x_indices = (torch.arange(B * C).reshape(B, C) // 5) % len(values)
+    y_indices = (torch.arange(C * D).reshape(C, D) // 3) % len(values)
+    x = triton.reinterpret(encodings[x_indices].npu(), tl.hifloat8)
+    y = triton.reinterpret(encodings[y_indices].npu(), tl.hifloat8)
+    z_ref = torch_dot_None(values[x_indices], values[y_indices])
+    z = torch.zeros((B, D), dtype=torch.float32).npu()
+
+    triton_dot_2_hifloat8[1, 1, 1](z, x, y, B, C, D, enable_dynamic_cv_pipeline=False)
+    torch.testing.assert_close(z.cpu(), z_ref, rtol=0, atol=0)
 
 
 # =============================================================================
@@ -276,3 +307,18 @@ class TestDotAscendPatch:
 
         assert "max_num_imprecise_acc" not in capsys.readouterr().out
         assert semantic.builder.create_dot.call_args[0][4] == 0
+
+
+@pytest.mark.parametrize("bucket", ["a2a3", "a5"])
+def test_dot_hifloat8_dtype_guard(bucket):
+    from triton.backends.ascend.dtype_guard import UnsupportedDtypeError, validate
+
+    operand = tl.tensor(None, tl.block_type(tl.hifloat8, [16, 32]))
+    if bucket == "a5":
+        validate("dot", (operand, operand), bucket)
+        fp64_operand = tl.tensor(None, tl.block_type(tl.float64, [16, 32]))
+        with pytest.raises(UnsupportedDtypeError, match=r"supported dtypes on [^:]+: [^.]*\bhifloat8\b"):
+            validate("dot", (fp64_operand, operand), bucket)
+    else:
+        with pytest.raises(UnsupportedDtypeError, match="operator 'dot' does not support dtype 'hifloat8'"):
+            validate("dot", (operand, operand), bucket)

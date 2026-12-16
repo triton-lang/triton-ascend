@@ -218,6 +218,33 @@ static hivm::SyncBlockSetOp findMatchingSet(ArrayRef<hivm::SyncBlockSetOp> sets,
   return nullptr;
 }
 
+/// True when \p scope has another wait on the channel of \p wait. A channel
+/// hands out its tokens in the order the waits are reached, so every wait on it
+/// consumes one token of the stream. Sinking \p wait into the loop defers it
+/// behind the waits that come first, and the consumer of the token \p wait was
+/// meant to take is then taken by one of them: the handshake shifts by one and
+/// the data read is stale. Only a channel this scope waits on exactly once can
+/// have that single wait sunk.
+static bool isChannelSharedInScope(scope::ScopeOp scope,
+                                   hivm::SyncBlockWaitOp wait) {
+  auto flag = wait.getStaticFlagId();
+  if (!flag)
+    return true;
+  bool shared = false;
+  scope.walk([&](hivm::SyncBlockWaitOp other) {
+    if (other.getOperation() == wait.getOperation())
+      return;
+    auto otherFlag = other.getStaticFlagId();
+    if (!otherFlag || otherFlag->getInt() != flag->getInt())
+      return;
+    if (other.getTpipeAttr().getPipe() != wait.getTpipeAttr().getPipe() ||
+        other.getPipeAttr().getPipe() != wait.getPipeAttr().getPipe())
+      return;
+    shared = true;
+  });
+  return shared;
+}
+
 //===----------------------------------------------------------------------===//
 // Pass
 //===----------------------------------------------------------------------===//
@@ -268,6 +295,10 @@ bool ProcessLoopInvariantReadPass::processCubeScope(
   for (hivm::SyncBlockWaitOp wait : candidates) {
     if (!findMatchingSet(vectorSets, wait)) {
       LOG_DEBUG("no loop-invariant producer set for " << wait);
+      continue;
+    }
+    if (isChannelSharedInScope(cubeScope, wait)) {
+      LOG_DEBUG("channel of " << wait << " is waited on more than once");
       continue;
     }
     Value receive = findReceiveTensor(wait);

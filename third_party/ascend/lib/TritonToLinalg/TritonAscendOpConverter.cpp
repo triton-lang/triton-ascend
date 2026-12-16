@@ -221,12 +221,22 @@ DotConverter::matchAndRewrite(triton::ascend::DotOp op, OpAdaptor adaptor,
   int64_t numRows = cast<RankedTensorType>(a.getType()).getShape()[0];
   int64_t numCols = cast<RankedTensorType>(b.getType()).getShape()[1];
   auto ndResultTy = RankedTensorType::get({numRows, numCols}, accTy);
-  Value acc = rewriter.create<tensor::EmptyOp>(
-      loc, ArrayRef<int64_t>{numRows, numCols}, accTy);
-  // DynamicCV can split the accumulator add out of the matmul.
-  Value zero =
-      rewriter.create<arith::ConstantOp>(loc, rewriter.getZeroAttr(accTy));
-  acc = rewriter.create<linalg::FillOp>(loc, zero, acc).getResult(0);
+  // With an accumulator, the matmul `outs` is the accumulator itself (same
+  // shape as the standard `tt.dot` lowering does with its acc operand), so the
+  // add happens in the cube accumulator instead of a separate elementwise add.
+  // DynamicCV can still split the accumulator add out of the matmul.
+  Value acc;
+  if (Value c = adaptor.getC()) {
+    // A zN accumulator [N1,M1,16,16] is normalized to ND [M,N]; ND passes
+    // through. DotOp::verify has already checked the shape and dtype.
+    acc = dotFractalToND(rewriter, loc, c, /*isLhs=*/false);
+  } else {
+    acc = rewriter.create<tensor::EmptyOp>(
+        loc, ArrayRef<int64_t>{numRows, numCols}, accTy);
+    Value zero =
+        rewriter.create<arith::ConstantOp>(loc, rewriter.getZeroAttr(accTy));
+    acc = rewriter.create<linalg::FillOp>(loc, zero, acc).getResult(0);
+  }
   auto matmul = rewriter.create<linalg::MatmulOp>(
       loc, TypeRange{ndResultTy}, ValueRange{a, b}, ValueRange{acc});
   matmul->setAttr("input_precision", rewriter.getStringAttr("ieee"));

@@ -37,7 +37,7 @@ using namespace triton;
 
 // Functions that should use at most double buffering.
 static const llvm::SmallVector<llvm::StringRef> kBlacklistFuncNames = {
-    "_attn_bwd", "_swa_paged_decode_kernel", "paged_decode_fd_kernel"};
+    "_swa_paged_decode_kernel", "paged_decode_fd_kernel"};
 
 static constexpr const char *DEBUG_TYPE = "pre-check-disable-preload";
 #define DBGS() (llvm::dbgs() << '[' << DEBUG_TYPE << "] ")
@@ -69,18 +69,6 @@ void PreCheckDisablePreload::runOnOperation() {
   if (!foundBlacklistFunc) {
     LDBG("No preload blacklist func found, passed.");
     return;
-  }
-
-  // Keep the explicit 3-preload setting only for kernel_sdpa_fwd.
-  if (foundBlacklistFunc.getSymName() == "kernel_sdpa_fwd") {
-    auto intraBufferCount =
-        module->getAttrOfType<IntegerAttr>(CVPipeline::kIntraBufCount);
-    auto interBufferCount =
-        module->getAttrOfType<IntegerAttr>(CVPipeline::kInterCoreBufCount);
-    if (intraBufferCount && interBufferCount &&
-        intraBufferCount.getInt() == 3 && interBufferCount.getInt() == 2) {
-      return;
-    }
   }
 
   LDBG("3-preload will be disabled because "

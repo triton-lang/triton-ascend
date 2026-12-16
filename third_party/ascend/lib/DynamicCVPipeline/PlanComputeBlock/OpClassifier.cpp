@@ -21,6 +21,7 @@
  */
 
 #include <queue>
+#include <utility>
 
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseSet.h"
@@ -52,13 +53,13 @@
 #include "mlir/Support/LLVM.h"
 #include "mlir/Support/WalkResult.h"
 
+#include "ascend/include/DynamicCVPipeline/Common/Analysis.h"
+#include "ascend/include/DynamicCVPipeline/Common/ScopeOpUtils.h"
 #include "ascend/include/DynamicCVPipeline/Common/Utils.h"
 #include "ascend/include/DynamicCVPipeline/PlanComputeBlock/ComputeBlockIdManager.h"
 #include "ascend/include/DynamicCVPipeline/PlanComputeBlock/OpClassifier.h"
 #include "ascend/include/DynamicCVPipeline/SplitDataflow/Utils.h"
 
-#include "DynamicCVPipeline/Common/Analysis.h"
-#include "DynamicCVPipeline/Common/ScopeOpUtils.h"
 #include "bishengir/Dialect/Annotation/IR/Annotation.h"
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
 #include "bishengir/Dialect/HIVM/IR/HIVMImpl.h"
@@ -217,40 +218,43 @@ static bool isExtractedLoadStoreRelated(Operation *op) {
 }
 
 // ============================================================================
-// Pattern: to_tensor → matmul (Upstream)
+// Pattern: load unit -> matmul (Upstream)
 // ============================================================================
-// Matches cases where matmul's input comes from bufferization.to_tensor.
-// to_tensor converts a memref to a tensor, typically used for loading matrix
-// data from memory. IR Example
-//   %memref = memref.alloc() : memref<1024x1024xf32>
-//   %tensor = bufferization.to_tensor %memref : memref<1024x1024xf32> ->
-//   tensor<1024x1024xf32> %result = linalg.matmul ins(%tensor, %tensor_b)
-//   outs(%init)
-// Matching Logic
-//   1. Check if matmul's operand defining op is bufferization.to_tensor
-//   2. If matched, mark to_tensor as CUBE and add to cubeSeeds
-//   3. Also trace back to_tensor's memref source and mark its defining op as
-//   CUBE
-// Purpose: Ensure matmul's input data loading executes on CUBE for efficient
-// matrix data transfer.
+// Matmul's input comes from a load unit, which must run on CUBE.
+// After PackMemrefPass that unit is one `scope::ScopeOp` tagged
+// `ssbuffer.load`; a raw to_tensor only appears for unusual upstream input.
+// Matching logic:
+//   isLoadScope(`def`) => mark it CUBE and seed the BFS
+//   raw to_tensor      => mark it and its memref source CUBE (fallback)
 // ============================================================================
-void OpClassifierPass::matchToTensorPattern(Operation *def) {
-  auto toTensorOp = dyn_cast<bufferization::ToTensorOp>(def);
-  constexpr llvm::StringLiteral kMayImplicitTransposeWithLastAxis =
-      "MayImplicitTransposeWithLastAxis";
+void OpClassifierPass::matchLoadPattern(Operation *def) {
+  if (isa<scope::ScopeOp>(def)) {
+    // A scope stamped by PackMemref keeps its authoritative core type.
+    // Step 2 seeds a pre-classified CUBE scope from `allOps`, not here, so its
+    // upstream still propagates.
+    if (CVPipeline::isLoadScope(def) && !preClassifiedOps.contains(def)) {
+      opCoreTypes[def] = OP_CUBE_ONLY;
+      cubeSeeds.push_back(def);
+    }
+    return;
+  }
 
+  // PackMemref packs only units that read from GM, so a compute-pattern unit
+  // keeps its raw to_tensor and reaches this fallback by design.
+  auto toTensorOp = dyn_cast<bufferization::ToTensorOp>(def);
   if (!toTensorOp) {
     return;
   }
 
-  // special case: implicit transpose -> remains vector
-  if (utils::getAnnotateOpWithAttr(toTensorOp.getResult(),
-                                   kMayImplicitTransposeWithLastAxis)) {
+  if (CVPipeline::usesLegacyLoadPipeline(getOperation()) &&
+      isExtractedLoadStoreRelated(toTensorOp)) {
     return;
   }
 
-  // special case: ExtractedLoadOrStore -> remains vector
-  if (isExtractedLoadStoreRelated(toTensorOp)) {
+  // Packmemref pins an annotated load scope to VECTOR.
+  // An unpacked unit still needs this check on the raw to_tensor result.
+  if (utils::getAnnotateOpWithAttr(toTensorOp.getResult(),
+                                   hivm::kMayImplicitTransposeWithLastAxis)) {
     return;
   }
 
@@ -292,8 +296,14 @@ void OpClassifierPass::matchToTensorPattern(Operation *def) {
 //   When transpose's input comes from compute ops (e.g., arith.truncf),
 //   transpose itself remains CUBE, but its upstream chain stays VECTOR to avoid
 //   unnecessary CUBE expansion.
-// Purpose: transpose is a common preprocessing op for matmul; executing on CUBE
-// leverages matrix transfer capabilities.
+//   A packed load scope (`scope::ScopeOp` tagged `ssbuffer.load`) feeding
+//   transpose is coloured by markCube alone: its alloc/copy/to_tensor body sits
+//   inside the region with no external SSA operands, so no BFS seeding is
+//   needed. A raw to_tensor still needs matchLoadPattern to seed its separate
+//   memref alloc. PackMemref pre-classifies implicit-transpose units, which
+//   markCube's pre-classified guard then leaves as VECTOR.
+// Purpose: transpose is a preprocessing op for matmul, and CUBE transfers
+// matrices faster.
 // ============================================================================
 void OpClassifierPass::matchTransposePattern(Operation *def) {
   auto transposeOp = dyn_cast<linalg::TransposeOp>(def);
@@ -303,9 +313,10 @@ void OpClassifierPass::matchTransposePattern(Operation *def) {
 
   markCube(transposeOp);
 
-  // Helper lambda to check if an operand's defining op qualifies for CUBE seed
-  auto shouldMarkCubeSeed = [](Operation *opDef) -> bool {
-    if (!opDef || isExtractedLoadStoreRelated(opDef)) {
+  const bool legacy = CVPipeline::usesLegacyLoadPipeline(getOperation());
+  // CUBE-seed gate on the defining op of an operand.
+  auto shouldMarkCubeSeed = [legacy](Operation *opDef) -> bool {
+    if (!opDef || (legacy && isExtractedLoadStoreRelated(opDef))) {
       return false;
     }
     return (isa<bufferization::BufferizationDialect>(opDef->getDialect()) &&
@@ -317,13 +328,23 @@ void OpClassifierPass::matchTransposePattern(Operation *def) {
   auto operands = transposeOp->getOperands();
   for (const auto &op : operands) {
     auto defOp = op.getDefiningOp();
-    if (!shouldMarkCubeSeed(defOp) ||
-        utils::getAnnotateOpWithAttr(op,
+    // An implicit-transpose value stays VECTOR whoever produces it,
+    // so this check precedes every CUBE marking, load scopes included.
+    if (utils::getAnnotateOpWithAttr(op,
                                      hivm::kMayImplicitTransposeWithLastAxis)) {
       continue;
     }
+    // A packed load scope is atomic and needs no seeding, so markCube
+    // suffices. A raw to_tensor is left to the gate below.
+    if (CVPipeline::isLoadScope(defOp)) {
+      matchLoadPattern(defOp);
+      continue;
+    }
+    if (!shouldMarkCubeSeed(defOp)) {
+      continue;
+    }
     if (llvm::isa<bufferization::ToTensorOp>(defOp)) {
-      matchToTensorPattern(defOp);
+      matchLoadPattern(defOp);
       continue;
     }
     markCube(defOp);
@@ -504,7 +525,7 @@ void OpClassifierPass::matchStorePattern(Operation *user) {
 }
 
 // ============================================================================
-// Pattern: matmul → tensor.extract_slice → hivm.store (Downstream)
+// Pattern: matmul -> tensor.extract_slice chain -> store (Downstream)
 // ============================================================================
 // Matches cases where matmul's output is sliced before being stored.
 // extract_slice extracts a sub-region (slice) of a tensor, commonly used after
@@ -516,26 +537,63 @@ void OpClassifierPass::matchStorePattern(Operation *user) {
 //   %memref[%offset] : tensor<256x256xf32> to memref
 // Matching Logic
 //   1. Check if matmul result's user is tensor.extract_slice
-//   2. If matched, mark extract_slice as CUBE and add to cubeSeeds
-//   3. Further check all users of extract_slice and mark hivm.store as CUBE
+//   2. In the matmul's block, mark the slice and its direct stores as CUBE
+//   3. Across blocks, follow consecutive slices and seed CUBE colouring only
+//      for paths reaching a store; stop at other operations
 // Purpose: After tiled matrix computation, slice and store operations on CUBE
 // improve local data transfer efficiency.
 // ============================================================================
-void OpClassifierPass::matchExtractSlicePattern(Operation *user) {
+void OpClassifierPass::matchExtractSlicePattern(Operation *user,
+                                                bool sameBlock) {
   auto extractSliceOp = dyn_cast<tensor::ExtractSliceOp>(user);
   if (!extractSliceOp) {
     return;
   }
 
+  auto legacy = CVPipeline::usesLegacyLoadPipeline(getOperation());
+  if (sameBlock || legacy) {
+    markCube(extractSliceOp);
+    cubeSeeds.push_back(extractSliceOp);
+    for (Operation *sliceUser : extractSliceOp->getUsers()) {
+      if (isa<hivm::StoreOp, bufferization::MaterializeInDestinationOp>(
+              sliceUser)) {
+        markCube(sliceUser);
+        cubeSeeds.push_back(sliceUser);
+      }
+    }
+    return;
+  }
+
+  // Across blocks, a slice consumed by VECTOR arithmetic is not a CUBE store
+  // pattern.
+  // Seeding it would also colour its index chain CUBE and unnecessarily
+  // duplicate both the slice and the indices during CUBE_AND_VECTOR splitting.
+  llvm::SmallVector<Operation *> stores;
+  llvm::SmallVector<Operation *> worklist{extractSliceOp.getOperation()};
+  llvm::DenseSet<Operation *> visited;
+  while (!worklist.empty()) {
+    Operation *slice = worklist.pop_back_val();
+    if (!visited.insert(slice).second) {
+      continue;
+    }
+    for (Operation *sliceUser : slice->getUsers()) {
+      if (isa<tensor::ExtractSliceOp>(sliceUser)) {
+        worklist.push_back(sliceUser);
+      } else if (isa<hivm::StoreOp, bufferization::MaterializeInDestinationOp>(
+                     sliceUser)) {
+        stores.push_back(sliceUser);
+      }
+    }
+  }
+  if (stores.empty()) {
+    return;
+  }
+
   markCube(extractSliceOp);
   cubeSeeds.push_back(extractSliceOp);
-  // Also mark downstream hivm.hir.store as CUBE
-  for (Operation *sliceUser : extractSliceOp->getUsers()) {
-    if (isa<hivm::StoreOp>(sliceUser) ||
-        isa<bufferization::MaterializeInDestinationOp>(sliceUser)) {
-      markCube(sliceUser);
-      cubeSeeds.push_back(sliceUser);
-    }
+  for (Operation *store : stores) {
+    markCube(store);
+    cubeSeeds.push_back(store);
   }
 }
 
@@ -631,7 +689,7 @@ int OpClassifierPass::patternMatchCUBE() {
         continue;
       }
 
-      matchToTensorPattern(def);
+      matchLoadPattern(def);
       matchTransposePattern(def);
       matchFillPattern(def);
       matchEmptyPattern(def);
@@ -693,7 +751,8 @@ int OpClassifierPass::patternMatchCUBE() {
             break;
           }
           matchStorePattern(curUser);
-          matchExtractSlicePattern(curUser);
+          matchExtractSlicePattern(curUser,
+                                   curUser->getBlock() == op->getBlock());
           matchMaterializePattern(curUser);
           break;
         }
@@ -777,34 +836,43 @@ findIterArgUpstreamOps(Value def,
 // dependencies
 void OpClassifierPass::getUpstreamOpsWithMemoryDeps(
     Operation *cur, llvm::SmallVectorImpl<Operation *> &upstreamOps) {
-  // Collect SSA dependencies (direct operands)
-  for (Value operand : cur->getOperands()) {
-    Operation *def = operand.getDefiningOp();
-    if (def && def != cur) {
-      // Check if this def is an scf.for iter_arg that is a scalar
-      LLVM_DEBUG(DBGS() << "push op: " << *def << "\n");
-      upstreamOps.push_back(def);
-    }
-    if (isScalarIterArgOp(operand)) {
-      findIterArgUpstreamOps(operand, upstreamOps);
-    }
-  }
-  if (!isa<bufferization::ToTensorOp>(cur)) {
-    // Only consider memory dependencies for non-to_tensor ops,
-    // as to_tensor already has SSA deps to its memref source
-    return;
-  }
-  // Collect memory dependencies
-  if (memDepGraph) {
-    // Get operations that define memory used by current op
-    for (Operation *memDef : memDepGraph->getMemDefs(cur)) {
-      LLVM_DEBUG(DBGS() << "memDef: cur " << *cur << " -> memDef " << *memDef
-                        << "\n");
-      if (isa<memref::CopyOp>(memDef)) {
-        LLVM_DEBUG(DBGS() << "push op: " << *memDef << "\n");
-        upstreamOps.push_back(memDef);
+  auto collectDependencies = [&](Operation *op) {
+    // A scope captures values through its body rather than explicit operands.
+    // Inspect every nested op, including scalar loop-carried dependencies.
+    for (Value operand : op->getOperands()) {
+      Operation *def = operand.getDefiningOp();
+      if (def && def != cur) {
+        // Check if this def is an scf.for iter_arg that is a scalar
+        LLVM_DEBUG(DBGS() << "push op: " << *def << "\n");
+        upstreamOps.push_back(def);
+      }
+      if (isScalarIterArgOp(operand)) {
+        findIterArgUpstreamOps(operand, upstreamOps);
       }
     }
+    if (isa<bufferization::ToTensorOp>(op) && memDepGraph) {
+      for (Operation *memDef : memDepGraph->getMemDefs(op)) {
+        LLVM_DEBUG(DBGS() << "memDef: cur " << *cur << " -> memDef " << *memDef
+                          << "\n");
+        if (isa<memref::CopyOp>(memDef)) {
+          LLVM_DEBUG(DBGS() << "push op: " << *memDef << "\n");
+          upstreamOps.push_back(memDef);
+        }
+      }
+    }
+  };
+
+  if (isLoadScope(cur)) {
+    const size_t firstDependency = upstreamOps.size();
+    cur->walk(collectDependencies);
+    // Keep the scope atomic: only dependencies outside its body participate in
+    // the classifier's upstream propagation.
+    auto externalEnd = std::remove_if(
+        upstreamOps.begin() + firstDependency, upstreamOps.end(),
+        [&](Operation *dep) { return dep == cur || cur->isAncestor(dep); });
+    upstreamOps.erase(externalEnd, upstreamOps.end());
+  } else {
+    collectDependencies(cur);
   }
 }
 
@@ -873,8 +941,8 @@ bool OpClassifierPass::shouldSkipCubeUpstream(Operation *op) {
                       << ": inside linalg block\n");
     return true;
   }
-  if (isExtractedLoadStoreRelated(op)) {
-    LOG_DEBUG("skip " << *op << ": Extracted Load/Store Related");
+  if (CVPipeline::usesLegacyLoadPipeline(getOperation()) &&
+      isExtractedLoadStoreRelated(op)) {
     return true;
   }
   if (isa<scf::ForOp, scf::WhileOp, scf::IfOp>(op)) {
@@ -1179,10 +1247,12 @@ int OpClassifierPass::propagateVectorUpstream() {
       for (OpOperand &init : loop.getInitsMutable()) {
         BlockArgument iterArg = loop.getTiedLoopRegionIterArg(&init);
         if (iterArg && isVectorProducerOp(CVPipeline::getLoopCarriedDefOp(
-                           iterArg, iterArg.getOwner())))
+                           iterArg, iterArg.getOwner()))) {
           continue;
-        if (Operation *defOp = init.get().getDefiningOp())
+        }
+        if (Operation *defOp = init.get().getDefiningOp()) {
           skipIterArgInits.insert(defOp);
+        }
       }
     }
 
@@ -1257,6 +1327,13 @@ Value getViewSource(Value val) {
 // Any tensor-producing compute op means the loop does real vector work and must
 // not be swallowed into the cube pipe.
 bool isDisqualifyingLoaderOp(Operation *op) {
+  // Whole-loop CUBE colouring must respect a packed load's fixed core type.
+  // A loop consumer can still colour a load that has no core type yet.
+  if (CVPipeline::isLoadScope(op) && op->hasAttr(CVPipeline::kCoreType) &&
+      CVPipeline::getOpCoreType(op) != CVPipeline::CoreType::CUBE_ONLY) {
+    return true;
+  }
+
   if (isa<linalg::MatmulOp, linalg::ReduceOp, linalg::BroadcastOp,
           linalg::GenericOp, linalg::MapOp>(op)) {
     return true;
@@ -1749,15 +1826,18 @@ int OpClassifierPass::handleSCFYield() {
 }
 
 bool OpClassifierPass::isVectorProducerOp(Operation *def) const {
-  if (!def)
+  if (!def) {
     return false;
+  }
   // Region containers are excluded: the default sweep marks them VECTOR
   // even when their body is CUBE, so they are not trusted as a producer
   // signal.
-  if (def->getNumRegions() > 0)
+  if (def->getNumRegions() > 0) {
     return false;
-  if (isTensorArithOrMathOp(def))
+  }
+  if (isTensorArithOrMathOp(def)) {
     return true;
+  }
   return getCoreType(def) == OP_VECTOR_ONLY;
 }
 
@@ -1816,9 +1896,8 @@ OpCoreType OpClassifierPass::getForInitCoreType(OpOperand *operand) const {
 //       shared_fill (CUBE_ONLY)    → matmul (CUBE)
 //       shared_fill_vector_clone   → arith.addf (VECTOR)
 //         (VECTOR_ONLY)
-// This step runs after step 4 (VECTOR propagation) and before step 6
-// (SCF yield processing). The do-while loop handles cases where splitting
-// an op produces new CUBE_AND_VECTOR ops among its operands.
+// This step runs after step 6 (VECTOR propagation) and before the SCF yield
+// handling. Only an op whose core type is CUBE_AND_VECTOR is duplicated.
 // ============================================================================
 
 void OpClassifierPass::splitOperationForCubeAndVector(
@@ -1921,41 +2000,159 @@ void OpClassifierPass::splitOperationForCubeAndVector(
 // ============================================================================
 // handleCubeAndVector: entry point for CUBE_AND_VECTOR splitting
 // ============================================================================
-// Repeatedly scans for CUBE_AND_VECTOR ops and splits them until no more
-// remain. The do-while loop is needed because splitOperationForCubeAndVector
-// is called recursively on operands; each recursive call may turn a
-// CUBE_AND_VECTOR operand into CUBE_ONLY + VECTOR_ONLY (via the same
-// splitOperationForCubeAndVector), which can in turn enable more splits at
-// the current level.
-
+// A single-core marker (CUBE / VECTOR) is authoritative: it is never
+// duplicated. Only a CUBE_AND_VECTOR op is split into a CUBE copy and a VECTOR
+// copy. Cross-core consumption of a single-core op travels along the dependency
+// chain, not through OpClassifier.
 int OpClassifierPass::handleCubeAndVector() {
-  bool changed = true;
-  do {
-    changed = false;
+  // One pass suffices: a split only yields CUBE_ONLY / VECTOR_ONLY, so it can
+  // never create a new candidate. The candidates are snapshotted first because
+  // `splitOperationForCubeAndVector` appends the VECTOR clone to `allOps`.
+  llvm::SmallVector<Operation *> cubeAndVectorOps;
+  for (Operation *op : allOps) {
+    if (opCoreTypes[op] == OP_CUBE_AND_VECTOR) {
+      cubeAndVectorOps.push_back(op);
+    }
+  }
 
-    // Collect all ops still marked CUBE_AND_VECTOR
-    llvm::SmallVector<Operation *> cubeAndVectorOps;
-    for (Operation *op : allOps) {
-      if (opCoreTypes[op] == OP_CUBE_AND_VECTOR) {
-        cubeAndVectorOps.push_back(op);
+  llvm::DenseMap<Operation *, Operation *> opToVectorClone;
+  llvm::DenseSet<Operation *> processedOps;
+  for (Operation *op : cubeAndVectorOps) {
+    if (processedOps.count(op)) {
+      continue;
+    }
+    splitOperationForCubeAndVector(op, processedOps, opToVectorClone);
+  }
+  return 0;
+}
+
+// ============================================================================
+// Step 7.5: Repair fill guards after the CUBE_AND_VECTOR split
+// ============================================================================
+// The boundary-masked load zero-pad idiom lowers to
+//   %alloc = memref.alloc()
+//   scf.if %rare { linalg.fill 0.0, outs(%alloc) }   // zero-pad guard
+//   memref.copy %src, subview(%alloc)
+//   %t = bufferization.to_tensor %alloc
+// When %t feeds both a CUBE consumer (linalg.matmul) and a VECTOR consumer
+// (e.g. linalg.reduce), handleCubeAndVector splits the buffer chain into a
+// CUBE-side original and a VECTOR-side clone. The guard stays CUBE_ONLY: it
+// is result-less (never on a value def chain) and the fill is not the buffer's
+// last writer (the copy is), so VECTOR propagation never reaches it. Only the
+// CUBE-side buffer is zero-filled; the VECTOR clone keeps uninitialized
+// out-of-bounds data.
+//
+// The fix clones the guard for the VECTOR side: the cloned scf.if keeps its
+// fill, redirected to the VECTOR buffer clone and stamped VECTOR_ONLY; the
+// condition is shared (not cloned) and SeparateCVScope keeps one guard per
+// scope.
+int OpClassifierPass::repairSplitFillGuards() {
+  LLVM_DEBUG(DBGS() << "--- Step 7.5: repair fill guards after split --->\n");
+
+  // Collect candidates first: the emission loop below appends new ops to
+  // allOps, so it must not run while iterating over it.
+  llvm::SmallVector<std::pair<scf::IfOp, linalg::FillOp>> guards;
+  for (Operation *op : allOps) {
+    if (!op || !op->getBlock()) {
+      continue;
+    }
+    auto ifOp = dyn_cast<scf::IfOp>(op);
+    // Only result-less CUBE guards; real control flow keeps its classification.
+    if (!ifOp || !ifOp.getResults().empty() ||
+        opCoreTypes.lookup(ifOp) != OP_CUBE_ONLY ||
+        preClassifiedOps.contains(ifOp)) {
+      continue;
+    }
+    // Match the bug shape exactly: one fill and nothing else in the body.
+    llvm::SmallVector<Operation *> bodyOps;
+    for (Region &region : ifOp->getRegions()) {
+      for (Block &block : region) {
+        for (Operation &inner : block) {
+          if (!inner.hasTrait<OpTrait::IsTerminator>()) {
+            bodyOps.push_back(&inner);
+          }
+        }
       }
     }
+    if (bodyOps.size() != 1) {
+      continue;
+    }
+    auto fillOp = dyn_cast<linalg::FillOp>(bodyOps.front());
+    if (!fillOp) {
+      continue;
+    }
+    // Only the direct-memref form (the verified bug shape). A fill through a
+    // subview would need that view rebuilt on the VECTOR clone and is left to
+    // the old behaviour.
+    Value outs = fillOp.getDpsInits().front();
+    Operation *outsDef = outs.getDefiningOp();
+    Operation *rootDef = getViewSource(outs).getDefiningOp();
+    if (!outsDef || outsDef != rootDef || !CloneOpMap.count(rootDef)) {
+      continue;
+    }
+    guards.push_back({ifOp, fillOp});
+  }
 
-    if (cubeAndVectorOps.empty()) {
-      break;
+  // Track VECTOR-side buffers that already got a repair fill.
+  llvm::DenseSet<Operation *> repairedAllocs;
+  for (auto [ifOp, fillOp] : guards) {
+    Operation *rootDef =
+        getViewSource(fillOp.getDpsInits().front()).getDefiningOp();
+    Operation *partner = CloneOpMap.lookup(rootDef);
+    Operation *vectorAlloc = nullptr;
+    if (opCoreTypes.lookup(rootDef) == OP_VECTOR_ONLY) {
+      vectorAlloc = rootDef;
+    } else if (opCoreTypes.lookup(partner) == OP_VECTOR_ONLY) {
+      vectorAlloc = partner;
+    }
+    if (!vectorAlloc) {
+      continue;
+    }
+    // Only the constant form (the actual zero-pad idiom) is repaired.
+    // Reusing a non-constant scalar could break dominance (it may be defined
+    // inside the guard) or leak a CUBE-side value into the VECTOR pipe, so
+    // those are conservatively left to the old behaviour.
+    Value fillValue = fillOp.getDpsInputs().front();
+    auto constOp = fillValue.getDefiningOp<arith::ConstantOp>();
+    if (!constOp) {
+      continue;
+    }
+    // At most one repair fill per VECTOR-side buffer.
+    if (!repairedAllocs.insert(vectorAlloc).second) {
+      continue;
     }
 
-    llvm::DenseMap<Operation *, Operation *> opToVectorClone;
-    llvm::DenseSet<Operation *> processedOps;
-
-    for (Operation *op : cubeAndVectorOps) {
-      if (processedOps.count(op)) {
-        continue;
-      }
-      splitOperationForCubeAndVector(op, processedOps, opToVectorClone);
-      changed = true;
+    // Emit a VECTOR-side copy of the guard: clone the scf.if (regions and all)
+    // and redirect the cloned fill's output to the VECTOR-side buffer. The
+    // condition %rare is deliberately NOT mapped: both guards share it, and the
+    // scope-splitting pass forwards it (control-flow gating uses) into
+    // whichever scope holds the guard body.
+    OpBuilder builder(ifOp);
+    // The VECTOR side gets its own copy of the constant so no CUBE-side value
+    // leaks into the VECTOR pipe.
+    Operation *newConst = builder.clone(*constOp);
+    opCoreTypes[newConst] = OP_VECTOR_ONLY;
+    allOps.push_back(newConst);
+    IRMapping mapping;
+    mapping.map(constOp->getResult(0), newConst->getResult(0));
+    mapping.map(fillOp.getDpsInits().front(), vectorAlloc->getResult(0));
+    Operation *newIf = builder.clone(*ifOp.getOperation(), mapping);
+    // Find the cloned fill inside the cloned guard and stamp it VECTOR so the
+    // scope-splitting pass keeps this guard in the VECTOR scope.
+    // The guard was matched as exactly one fill, so walk over the clone to
+    // find it (a FillOp is never a terminator, so no terminator check needed).
+    linalg::FillOp newFill;
+    newIf->walk([&](linalg::FillOp candidate) { newFill = candidate; });
+    if (!newFill) {
+      // The guard was matched as exactly one fill, so the clone must contain
+      // one; bail out defensively rather than leaving an unstamped fill.
+      newIf->erase();
+      continue;
     }
-  } while (changed);
+    opCoreTypes[newFill.getOperation()] = OP_VECTOR_ONLY;
+    allOps.push_back(newFill.getOperation());
+    LLVM_DEBUG(DBGS() << "repair VECTOR-side guard: " << *newIf << "\n");
+  }
 
   return 0;
 }
@@ -2158,6 +2355,12 @@ void OpClassifierPass::runOnOperation() {
 
   // Step 7: Handle CUBE_AND_VECTOR operations
   if (handleCubeAndVector() != 0) {
+    CVPipeline::setFallbackAttr(module, CVPipeline::ERRCODE_FAILED);
+    return;
+  }
+
+  // Step 7.5: Repair single-fill zero-pad guards on the split VECTOR clones
+  if (repairSplitFillGuards() != 0) {
     CVPipeline::setFallbackAttr(module, CVPipeline::ERRCODE_FAILED);
     return;
   }

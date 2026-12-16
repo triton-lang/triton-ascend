@@ -27,7 +27,9 @@ _MANIFEST = 'block_batching.artifacts'
 _DECLINE = 'block_batching.decline'
 # Extend only for audited, deterministic TTIR failures. Resource limits,
 # analysis budgets and abnormal worker exits must remain retryable.
-_CACHEABLE_DECLINES = frozenset({'UNSUPPORTED_ADDRESS_EXPRESSION', 'UNSUPPORTED_BYTE_OPERATION'})
+# Unsupported batch ops are rejected by the static operation registry.
+_CACHEABLE_DECLINES = frozenset(
+    {'MULTI_BLOCK_ENTRY_BODY', 'UNSUPPORTED_ADDRESS_EXPRESSION', 'UNSUPPORTED_BATCH_OP', 'UNSUPPORTED_BYTE_OPERATION'})
 # Cost model limits reported by scoring itself. These are raised while reading
 # the TTIR, so the same module always reaches the same limit, and the request
 # identity carries the backend revision the model ships with.
@@ -613,9 +615,14 @@ def _worker_request(backend, source, options, env_vars, variant):
                 autotuning_knobs=_knob_overrides(knobs.autotuning), propagate_env=knobs.propagate_env)
 
 
-def _cacheable_decline(payload):
+def _plan_decline_payload(decline):
+    # Axis and factor identify the variant, not the compiler diagnostic.
+    return {k: v for k, v in decline.items() if k not in ('axis', 'factor')}
+
+
+def _cacheable_decline(payload, *, reasons=_CACHEABLE_DECLINES):
     return (isinstance(payload, dict) and payload.keys() <= {'reason', 'stage', 'analysis'}
-            and payload.get('stage') == 'ttir' and payload.get('reason') in _CACHEABLE_DECLINES
+            and payload.get('stage') == 'ttir' and payload.get('reason') in reasons
             and ('analysis' not in payload or isinstance(payload['analysis'], dict)))
 
 

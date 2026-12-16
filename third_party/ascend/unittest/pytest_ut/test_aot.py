@@ -167,12 +167,12 @@ def gen_kernel_library_npu(dir, libname):
     # against the CANN/torch_npu runtime libs its rt*/aclrt* calls need
     # (they are referenced, so --as-needed keeps them).
     subprocess.run(
-        ["gcc"] + c_files + include_flags + ["-c", "-fPIC"],
+        ["gcc"] + c_files + include_flags + ["-c", "-fPIC", "-pthread"],
         check=True,
         cwd=dir,
     )
     o_files = glob.glob(os.path.join(dir, "*.o"))
-    command = ["gcc", *o_files, "-shared", "-o", libname]
+    command = ["gcc", *o_files, "-shared", "-o", libname, "-pthread"]
     for lib_dir in lib_dirs:
         command += [f"-L{lib_dir}", f"-Wl,-rpath,{lib_dir}"]
     command += link_flags + ["-ldl"]
@@ -241,7 +241,7 @@ int main(int argc, char **argv) {{
         file.write(src)
 
     include_flags, link_flags, lib_dirs, python_libdir, python_lib, _ = _npu_toolchain()
-    command = ["gcc", "test.c"]
+    command = ["gcc", "test.c", "-pthread"]
     command.extend(include_flags)
     # The backend's link flags already carry the right -L/-l order. Keep
     # libpython in DT_NEEDED even though test.c never references it
@@ -256,6 +256,99 @@ int main(int argc, char **argv) {{
         "-Wl,--no-as-needed", f"-l{python_lib}", "-Wl,--as-needed", "-ldl", "-L", dir, "-l", "kernel", "-o", exe
     ]
     subprocess.run(command, check=True, cwd=dir)
+
+
+def gen_test_bin_npu_concurrent(dir, M, N, K, num_threads=8, exe="test_concurrent"):
+    """Build a host program whose threads race one kernel's very first launch.
+
+    No thread calls load_<kernel>() first: the stub's lazy registration and
+    the launcher's dlopen/plan setup all run from several host threads at
+    once. Duplicate lazy initialization is allowed.
+    """
+    test_src = f"""
+#include <pthread.h>
+
+static int g_M = {M}, g_N = {N}, g_K = {K};
+static void *g_A = NULL, *g_B = NULL;
+static pthread_barrier_t g_launch_barrier;
+
+typedef struct {{
+    void *C;
+    int ret;
+}} thread_arg_t;
+
+static void *launch_thread(void *opaque) {{
+    thread_arg_t *arg = (thread_arg_t *)opaque;
+    aclrtStream stream = NULL;
+    // Each host thread owns its device context and stream.
+    aclrtSetDevice(0);
+    aclrtCreateStream(&stream);
+    // Enter the first launch together to exercise the shared lazy init.
+    pthread_barrier_wait(&g_launch_barrier);
+    arg->ret = matmul_fp16_default(stream, arg->C, g_A, g_B, g_M, g_N, g_K,
+                                   g_N, 1, g_K, 1, g_N, 1);
+    aclrtDestroyStream(stream);
+    return NULL;
+}}
+
+int main(int argc, char **argv) {{
+    enum {{ NUM_THREADS = {num_threads} }};
+    aclrtStream stream = NULL;
+    void *A = NULL, *B = NULL;
+    aclInit(NULL);
+    aclrtSetDevice(0);
+    aclrtMalloc(&A, g_M * g_K * 2, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc(&B, g_K * g_N * 2, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtCreateStream(&stream);
+    int16_t hA[g_M * g_K];
+    int16_t hB[g_K * g_N];
+    memset(hA, 0, g_M * g_K * 2);
+    memset(hB, 0, g_K * g_N * 2);
+    read_csv_to_buffer(argv[1], hA, g_M * g_K);
+    read_csv_to_buffer(argv[2], hB, g_K * g_N);
+    aclrtMemcpyAsync(A, g_M * g_K * 2, hA, g_M * g_K * 2, ACL_MEMCPY_HOST_TO_DEVICE, stream);
+    aclrtMemcpyAsync(B, g_K * g_N * 2, hB, g_K * g_N * 2, ACL_MEMCPY_HOST_TO_DEVICE, stream);
+    aclrtSynchronizeStream(stream);
+    g_A = A;
+    g_B = B;
+
+    load_matmul_fp16();
+
+    // One output buffer per thread so every launch writes only its own C.
+    thread_arg_t args[NUM_THREADS];
+    pthread_t threads[NUM_THREADS];
+    pthread_barrier_init(&g_launch_barrier, NULL, NUM_THREADS);
+    for (int i = 0; i < NUM_THREADS; ++i) {{
+        args[i].ret = -1;
+        aclrtMalloc(&args[i].C, g_M * g_N * 4, ACL_MEM_MALLOC_HUGE_FIRST);
+        pthread_create(&threads[i], NULL, launch_thread, &args[i]);
+    }}
+    int failures = 0;
+    for (int i = 0; i < NUM_THREADS; ++i) {{
+        pthread_join(threads[i], NULL);
+        if (args[i].ret != 0) ++failures;
+    }}
+    printf("launch_failures=%d\\n", failures);
+    if (failures != 0) return 1;
+
+    int32_t hC[g_M * g_N];
+    memset(hC, 0, g_M * g_N * 4);
+    aclrtMemcpyAsync(hC, g_M * g_N * 4, args[0].C, g_M * g_N * 4, ACL_MEMCPY_DEVICE_TO_HOST, stream);
+    aclrtSynchronizeStream(stream);
+    write_buffer_to_csv(argv[3], hC, g_M * g_N);
+
+    unload_matmul_fp16();
+    for (int i = 0; i < NUM_THREADS; ++i) aclrtFree(args[i].C);
+    aclrtFree(A);
+    aclrtFree(B);
+    aclrtDestroyStream(stream);
+    aclFinalize();
+    return 0;
+}}
+"""
+    with open(os.path.join(dir, "test_concurrent.c"), "w") as file:
+        file.write(test_utils_src + test_src)
+    _gcc_exe(dir, "test_concurrent.c", exe)
 
 
 def _npu_run_env(tmp_dir):
@@ -564,7 +657,7 @@ def link_aot_kernel_headers(dir, headers, out_name):
 
 def _gcc_exe(dir, src_name, exe):
     include_flags, link_flags, lib_dirs, python_libdir, python_lib, _ = _npu_toolchain()
-    command = ["gcc", src_name]
+    command = ["gcc", src_name, "-pthread"]
     command.extend(include_flags)
     command.extend(link_flags)
     if python_libdir:
@@ -668,3 +761,33 @@ def test_aot_two_kernels_both_launch(order):
         np.testing.assert_allclose(c_tri, c_ref * c_ref, atol=1e-4, rtol=0.0)
         y = np.genfromtxt(y_path, delimiter=",", dtype=np.int16).view(np.float16)
         np.testing.assert_allclose(y.astype(np.float32), x.astype(np.float32)**2, rtol=1e-3, atol=1e-3)
+
+
+def test_aot_concurrent_first_launch():
+    np.random.seed(3)
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        dtype = "fp16"
+        BM, BN, BK = 16, 16, 16
+        kernel_path = write_triton_kernels(tmp_dir, kernel_src, kernel_utils_src)
+        compile_aot_kernels(tmp_dir, kernel_path, dtype, BM, BN, BK, ha_hb_hints=[(":16", ":16")])
+        link_aot_kernels(tmp_dir)
+
+        M, N, K = 16, 16, 16
+        gen_kernel_library_npu(tmp_dir, "libkernel.so")
+        gen_test_bin_npu_concurrent(tmp_dir, M, N, K, num_threads=8)
+
+        a, b, a_path, b_path, c_path = generate_matmul_test_data(tmp_dir, M, N, K)
+        result = subprocess.run(
+            ["./test_concurrent", a_path, b_path, c_path],
+            env=_npu_run_env(tmp_dir),
+            cwd=tmp_dir,
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "launch_failures=0" in result.stdout
+
+        c = np.genfromtxt(c_path, delimiter=",", dtype=np.int32)
+        c_tri = c.reshape((M, N)).view(np.float32)
+        c_ref = np.matmul(a.astype(np.float32), b.astype(np.float32))
+        np.testing.assert_allclose(c_tri, c_ref * c_ref, atol=1e-4, rtol=0.0)

@@ -375,7 +375,7 @@ TEST(PtrAnalysisBitcast, StructuredHalfWidthCastPreservesSubAxes) {
   EXPECT_TRUE(succeeded(verify(*module)));
 }
 
-TEST(PtrAnalysisBitcast, DifferentWidthScalarStartsANewBase) {
+TEST(PtrAnalysisBitcast, ScalarBitcastPreservesBaseAndRescalesOffset) {
   MLIRContext context;
   load(context);
   auto module = parseSourceString<ModuleOp>(R"mlir(module {
@@ -391,30 +391,55 @@ TEST(PtrAnalysisBitcast, DifferentWidthScalarStartsANewBase) {
   auto f = *module->getOps<triton::FuncOp>().begin();
   OpBuilder builder(f.getBody().front().getTerminator());
   PtrAnalysis analysis(builder);
-  unsigned n = count(*module);
   auto root = test::getInfo(analysis.analyze(tagged(f, "root")));
   ASSERT_TRUE(succeeded(root));
-  EXPECT_EQ(count(*module), n);
-  EXPECT_EQ(root->base, tagged(f, "root"));
-  EXPECT_EQ(test::evaluate(root->offsets.fullOffsets)->front(),
-            llvm::APInt(64, 0));
+  auto baseCast = root->base.getDefiningOp<triton::BitcastOp>();
+  ASSERT_TRUE(baseCast);
+  EXPECT_EQ(baseCast.getSrc(), f.getArgument(0));
   auto after = test::getInfo(analysis.analyze(tagged(f, "after")));
   ASSERT_TRUE(succeeded(after));
-  EXPECT_EQ(after->base, tagged(f, "root"));
+  EXPECT_EQ(after->base, root->base);
   test::Environment env{{f.getArgument(0), {llvm::APInt(64, 4096)}},
                         {f.getArgument(1), {llvm::APInt(32, -3, true)}},
                         {f.getArgument(2),
                          {llvm::APInt(32, -5, true), llvm::APInt(32, 0),
                           llvm::APInt(32, 1), llvm::APInt(32, 7)}}};
+  expectAddresses(tagged(f, "root"), *root, builder, env);
   expectAddresses(tagged(f, "after"), *after, builder, env);
   EXPECT_TRUE(succeeded(verify(*module)));
+}
+
+TEST(PtrAnalysisBitcast, WideningScalarUsesCombinedOffsetInTargetElements) {
+  MLIRContext context;
+  load(context);
+  auto module = parseSourceString<ModuleOp>(R"mlir(module {
+    tt.func @scalar(%base: !tt.ptr<i8>) {
+      %one = arith.constant 1 : i32
+      %three = arith.constant 3 : i32
+      %first = tt.addptr %base, %one : !tt.ptr<i8>, i32
+      %second = tt.addptr %first, %three : !tt.ptr<i8>, i32
+      %cast = tt.bitcast %second {tag="cast"} : !tt.ptr<i8> -> !tt.ptr<i32>
+      tt.return
+    }})mlir",
+                                            &context);
+  ASSERT_TRUE(module);
+  auto f = *module->getOps<triton::FuncOp>().begin();
+  OpBuilder builder(f.getBody().front().getTerminator());
+  PtrAnalysis analysis(builder);
+  auto info = analysis.analyze(tagged(f, "cast"));
+  ASSERT_TRUE(succeeded(info));
+  auto base = info->base.getDefiningOp<triton::BitcastOp>();
+  ASSERT_TRUE(base);
+  EXPECT_EQ(base.getSrc(), f.getArgument(0));
+  EXPECT_EQ(getConstantIntValue(info->offsets.scalarOffset), 1);
+  EXPECT_EQ(info->offsets.fullOffsets, info->offsets.scalarOffset);
 }
 
 TEST(PtrAnalysisBitcast, DifferentWidthsPreserveCombinedByteAddresses) {
   MLIRContext context;
   load(context);
   auto module = parseSourceString<ModuleOp>(R"mlir(module {
-    tt.func @units(%base:!tt.ptr<i8>, %pid:i32) {
+    tt.func @units(%base:!tt.ptr<i8>, %pid:i32, %delta:tensor<8xi32>) {
       %r = tt.make_range {start=0:i32,end=8:i32} : tensor<8xi32>
       %four = arith.constant dense<4> : tensor<8xi32>
       %scaled = arith.muli %r,%four : tensor<8xi32>
@@ -424,6 +449,18 @@ TEST(PtrAnalysisBitcast, DifferentWidthsPreserveCombinedByteAddresses) {
       %p = tt.splat %base : !tt.ptr<i8> -> tensor<8x!tt.ptr<i8>>
       %p1 = tt.addptr %p,%one : tensor<8x!tt.ptr<i8>>,tensor<8xi32>
       %unaligned = tt.bitcast %p1 {tag="unaligned"} : tensor<8x!tt.ptr<i8>> -> tensor<8x!tt.ptr<f32>>
+      %unknown = tt.addptr %p1,%delta : tensor<8x!tt.ptr<i8>>,tensor<8xi32>
+      %unknown_cast = tt.bitcast %unknown {tag="partial"} : tensor<8x!tt.ptr<i8>> -> tensor<8x!tt.ptr<f32>>
+      %small = arith.constant dense<[0,4,8,-1,16,20,24,28]> : tensor<8xi8>
+      %mixed = arith.extsi %small : tensor<8xi8> to tensor<8xi32>
+      %pm = tt.addptr %p,%mixed : tensor<8x!tt.ptr<i8>>,tensor<8xi32>
+      %mixed_cast = tt.bitcast %pm {tag="mixed"} : tensor<8x!tt.ptr<i8>> -> tensor<8x!tt.ptr<f32>>
+      %even = arith.constant dense<[0,2,4,6,8,10,12,14]> : tensor<8xi32>
+      %pe = tt.addptr %p,%even : tensor<8x!tt.ptr<i8>>,tensor<8xi32>
+      %i16 = tt.bitcast %pe {tag="even"} : tensor<8x!tt.ptr<i8>> -> tensor<8x!tt.ptr<i16>>
+      %i32 = tt.bitcast %i16 {tag="chain"} : tensor<8x!tt.ptr<i16>> -> tensor<8x!tt.ptr<i32>>
+      %pr = tt.addptr %p,%r : tensor<8x!tt.ptr<i8>>,tensor<8xi32>
+      %range_cast = tt.bitcast %pr {tag="range"} : tensor<8x!tt.ptr<i8>> -> tensor<8x!tt.ptr<f32>>
       %p4 = tt.addptr %p1,%rest : tensor<8x!tt.ptr<i8>>,tensor<8xi32>
       %wide = tt.bitcast %p4 {tag="wide"} : tensor<8x!tt.ptr<i8>> -> tensor<8x!tt.ptr<f32>>
       %advanced = tt.addptr %wide,%r {tag="advanced"} : tensor<8x!tt.ptr<f32>>,tensor<8xi32>
@@ -455,8 +492,16 @@ TEST(PtrAnalysisBitcast, DifferentWidthsPreserveCombinedByteAddresses) {
   auto f = *module->getOps<triton::FuncOp>().begin();
   OpBuilder builder(f.getBody().front().getTerminator());
   PtrAnalysis analysis(builder);
-  // Divisibility is an input precondition, even for a constant displacement.
-  EXPECT_TRUE(succeeded(analysis.analyze(tagged(f, "unaligned"))));
+  for (StringRef tag : {"even", "mixed", "chain", "partial"}) {
+    Value value = tagged(f, tag);
+    auto source = test::getInfo(
+        analysis.analyze(value.getDefiningOp<triton::BitcastOp>().getSrc()));
+    ASSERT_TRUE(succeeded(source));
+    EXPECT_FALSE(source->offsets.hasStructuredDecomposition()) << tag.str();
+    EXPECT_TRUE(succeeded(analysis.analyze(value))) << tag.str();
+  }
+  for (StringRef tag : {"unaligned", "range"})
+    EXPECT_TRUE(failed(analysis.analyze(tagged(f, tag)))) << tag.str();
   for (StringRef tag : {"wide", "advanced", "half", "byte", "dynamic",
                         "subaxis", "separate", "wrapped"}) {
     Value value = tagged(f, tag);

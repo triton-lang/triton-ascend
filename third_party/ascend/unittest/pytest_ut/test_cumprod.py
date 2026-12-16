@@ -60,9 +60,9 @@ def triton_kernel_1d(
     tl.store(out_ptr0 + idx, ret)
 
 
-def triton_func_1d(x, dim, reverse):
+def triton_func_1d(x, dim, reverse, num_warps=4):
     res = torch.empty_like(x)
-    triton_kernel_1d[1, 1, 1](res, x, dim, reverse, x.shape[0], x.shape[0])
+    triton_kernel_1d[1, 1, 1](res, x, dim, reverse, x.shape[0], x.shape[0], num_warps=num_warps)
     return res
 
 
@@ -88,9 +88,37 @@ def triton_kernel_2d(
     tl.store(out_ptr0 + idx, ret)
 
 
-def triton_func_2d(x, dim, reverse):
+def triton_func_2d(x, dim, reverse, num_warps=4):
     res = torch.empty_like(x)
-    triton_kernel_2d[1, 1, 1](res, x, dim, reverse, x.shape[0], x.shape[1], x.shape[0], x.shape[1])
+    triton_kernel_2d[1, 1, 1](res, x, dim, reverse, x.shape[0], x.shape[1], x.shape[0], x.shape[1], num_warps=num_warps)
+    return res
+
+
+@libentry()
+@triton.jit
+def triton_kernel_3d(
+    out_ptr0,
+    in_ptr0,
+    dim: tl.constexpr,
+    reverse: tl.constexpr,
+    S0: tl.constexpr,
+    S1: tl.constexpr,
+    S2: tl.constexpr,
+):
+    i0 = tl.arange(0, S0)
+    i1 = tl.arange(0, S1)
+    i2 = tl.arange(0, S2)
+    idx = (i0[:, None, None] * (S1 * S2) + i1[None, :, None] * S2 + i2[None, None, :])
+    x = tl.load(in_ptr0 + idx)
+    ret = tl.cumprod(x, axis=dim, reverse=reverse)
+    tl.store(out_ptr0 + idx, ret)
+
+
+def triton_func_3d(x, dim, reverse, num_warps=4):
+    assert x.ndim == 3, "triton_func_3d expects a 3-D tensor"
+    res = torch.empty_like(x)
+    S0, S1, S2 = x.shape
+    triton_kernel_3d[1, 1, 1](res, x, dim, reverse, S0, S1, S2, num_warps=num_warps)
     return res
 
 
@@ -175,23 +203,35 @@ support_dtypes = (_all_dtypes_no_bool + _uint_dtypes) if is_compile_on_910_95(
 
 
 @pytest.mark.parametrize("dtype", support_dtypes)
-@pytest.mark.parametrize("shape", [(1024, )])
+@pytest.mark.parametrize("num_warps", [4, 8])
+@pytest.mark.parametrize("shape", [(1024, ), (4096, )])
 @pytest.mark.parametrize("dim", [0])
 @pytest.mark.parametrize("reverse", [False, True])
-def test_cumprod_1d(dtype, shape, dim, reverse):
+def test_cumprod_1d(dtype, shape, dim, reverse, num_warps):
     x0 = cumprod_generate_tensor(shape=shape, dtype=dtype).npu()
-    triton_cal = triton_func_1d(x0, dim, reverse)
+    triton_cal = triton_func_1d(x0, dim, reverse, num_warps)
     torch_ref = torch_func(x0, dim, reverse).to(eval("torch." + dtype))
     validate_cmp(dtype, torch_ref, triton_cal)
 
 
 @pytest.mark.parametrize("dtype", support_dtypes)
-@pytest.mark.parametrize("shape", [(7, 23)])
+@pytest.mark.parametrize("shape", [(7, 23), (8, 512)])
 @pytest.mark.parametrize("dim", [0, 1])
 @pytest.mark.parametrize("reverse", [False, True])
 def test_cumprod_2d(dtype, shape, dim, reverse):
     x0 = cumprod_generate_tensor(shape=shape, dtype=dtype).npu()
     triton_cal = triton_func_2d(x0, dim, reverse)
+    torch_ref = torch_func(x0, dim, reverse).to(eval("torch." + dtype))
+    validate_cmp(dtype, torch_ref, triton_cal)
+
+
+@pytest.mark.parametrize("dtype", support_dtypes)
+@pytest.mark.parametrize("shape", [(4, 4, 128)])
+@pytest.mark.parametrize("dim", [2])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_cumprod_3d(dtype, shape, dim, reverse):
+    x0 = cumprod_generate_tensor(shape=shape, dtype=dtype).npu()
+    triton_cal = triton_func_3d(x0, dim, reverse)
     torch_ref = torch_func(x0, dim, reverse).to(eval("torch." + dtype))
     validate_cmp(dtype, torch_ref, triton_cal)
 

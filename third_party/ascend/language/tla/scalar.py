@@ -64,29 +64,44 @@ def _check_scalar_buffer(buf, name):
     return buf
 
 
+def _bypass_scalar_dcache(buf, bypass_dcache, name):
+    bypass_dcache = tl._unwrap_if_constexpr(bypass_dcache)
+    if type(bypass_dcache) is not bool:
+        raise TypeError(f"{name} bypass_dcache must be a compile-time bool")
+    return buf.space == "gm" and bypass_dcache
+
+
 @tl.builtin
-def load_scalar(buf, _semantic=None):
-    """Load the only element of a GM or UB buffer outside a SIMD VF."""
+def load_scalar(buf, *, bypass_dcache=True, _semantic=None):
+    """Load the only element of a GM or UB buffer outside a SIMD VF.
+
+    GM reads bypass the Scalar DCache by default. UB reads are independent of
+    ``bypass_dcache``.
+    """
     _check_not_in_simd("tla.load_scalar", _semantic)
     buf = _check_scalar_buffer(buf, "tla.load_scalar")
-    handle = _semantic.builder.create_tla_load_scalar(buf.handle)
+    bypass_dcache = _bypass_scalar_dcache(buf, bypass_dcache, "tla.load_scalar")
+    handle = _semantic.builder.create_tla_load_scalar(buf.handle, bypass_dcache)
     return tl.tensor(handle, buf.dtype)
 
 
 @tl.builtin
-def store_scalar(buf, value, _semantic=None):
+def store_scalar(buf, value, *, bypass_dcache=True, _semantic=None):
     """Store to the only element of a GM or UB buffer outside a SIMD VF.
 
+    GM writes bypass the Scalar DCache by default. UB writes are independent of
+    ``bypass_dcache``.
     Conversion to the buffer element type follows the numeric conversion
     restrictions of ``tla.cast``.
     """
     _check_not_in_simd("tla.store_scalar", _semantic)
     buf = _check_scalar_buffer(buf, "tla.store_scalar")
+    bypass_dcache = _bypass_scalar_dcache(buf, bypass_dcache, "tla.store_scalar")
     value = _check_scalar(value, "tla.store_scalar value", allow_bfloat16=True)
     value = _semantic.to_tensor(value)
     if value.dtype != buf.dtype:
         value = cast(value, buf.dtype, _semantic=_semantic)
-    _semantic.builder.create_tla_store_scalar(buf.handle, value.handle)
+    _semantic.builder.create_tla_store_scalar(buf.handle, value.handle, bypass_dcache)
 
 
 @tl.builtin

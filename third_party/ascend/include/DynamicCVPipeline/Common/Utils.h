@@ -38,6 +38,8 @@ namespace CVPipeline {
 
 inline constexpr llvm::StringLiteral kCoreType = "ssbuffer.core_type";
 inline constexpr llvm::StringLiteral kBlockId = "ssbuffer.block_id";
+inline constexpr llvm::StringLiteral kLegacyLoadPipeline =
+    "ssbuffer.legacy_load_pipeline";
 inline constexpr llvm::StringLiteral kExternalSync = "ssbuffer.external_sync";
 inline constexpr llvm::StringLiteral kTransferId = "ssbuffer.transfer_id";
 inline constexpr llvm::StringLiteral kCubeFirst = "ssbuffer.cube_first";
@@ -96,6 +98,9 @@ inline constexpr llvm::StringLiteral kFromMakeRange = "tt.from_make_range";
 inline constexpr llvm::StringLiteral kSubBlock = "ssbuffer.subBlock";
 inline constexpr llvm::StringLiteral kMergeSmallBlockFirstRunDone =
     "ssbuffer.merge_small_block_first_run_done";
+// The producer credit: [producerBlockId, consumerBlockId, credit] triples.
+inline constexpr llvm::StringLiteral kProducerCredit =
+    "ssbuffer.producer_credit";
 
 inline constexpr const char *ERRCODE_ATTR =
     "triton_ascend.dynamic_cv_pipeline.rc";
@@ -136,6 +141,7 @@ llvm::LogicalResult verifyOpBlockId(Operation *op);
 int getAvailableBlockId(ModuleOp module);
 void setFallbackAttr(ModuleOp module, int errorCode);
 bool hasFallbackAttr(ModuleOp module);
+bool usesLegacyLoadPipeline(Operation *op);
 bool isScfOp(Operation *op);
 bool isOnlyDirectlyUse(Operation *preOp, Operation *nextOp,
                        const CVPipeline::MemoryDependenceGraph &memGraph);

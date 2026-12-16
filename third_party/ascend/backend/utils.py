@@ -84,42 +84,54 @@ def _match_arch_entry(arch):
     return None
 
 
+def _resolve_arch(arch):
+    """Return *arch*, resolving an omitted argument from the active driver.
+
+    Only ``None`` means "the caller did not name a target".  An explicit empty
+    string is a real value here: ``NPUOptions`` leaves its injected arch empty
+    when no target was supplied, and offline callers pass ``""`` for an unknown
+    target, so both must keep classifying as ``LEGACY`` rather than switching
+    to the register-based pipeline of whichever machine is running the test.
+    """
+    if arch is not None:
+        return arch
+    try:
+        from triton.runtime import driver
+        return getattr(driver.active.get_current_target(), "arch", None)
+    except Exception:
+        return None
+
+
 def arch_generation(arch: str = None) -> AscendArchGen:
     """Resolve the target generation for a (possibly partial) arch string.
 
-    When *arch* is omitted or empty, query the active driver's current target.
-    Unknown / empty / non-string SOC names resolve to ``AscendArchGen.LEGACY``.
-    Runtime lookup failures fall back to ``AscendArchGen.LEGACY``.
+    An omitted *arch* resolves through the active driver's current target; an
+    explicit empty string stays ``LEGACY`` (see ``_resolve_arch``).
+    Unknown / empty / non-string targets resolve to ``AscendArchGen.LEGACY``;
+    runtime lookup failures fall back to ``AscendArchGen.LEGACY``.
     """
-    if arch is None or (isinstance(arch, str) and not arch):
-        try:
-            from triton.runtime import driver
-            arch = getattr(driver.active.get_current_target(), "arch", None)
-        except Exception:
-            arch = None
-    entry = _match_arch_entry(arch)
+    entry = _match_arch_entry(_resolve_arch(arch))
     return entry[0] if entry is not None else AscendArchGen.LEGACY
 
 
 def is_register_based_arch(arch: str = None) -> bool:
     """Return whether the target uses the register-based (A5/A6) compile pipeline.
 
-    An omitted or empty *arch* resolves to the current runtime target.
+    An omitted *arch* resolves through the active driver's current target; an
+    explicit empty string stays ``LEGACY`` (see ``_resolve_arch``).
     """
-    gen = arch_generation(arch)
-    return gen in (AscendArchGen.GEN5, AscendArchGen.GEN6)
+    entry = _match_arch_entry(_resolve_arch(arch))
+    return entry is not None and entry[0] in (AscendArchGen.GEN5, AscendArchGen.GEN6)
 
 
 def rf_size_in_kbytes_for_arch(arch: str = None):
     """Return the raw RF capacity (KiB) for *arch*, or None when not applicable.
 
-    An omitted or empty *arch* resolves to the current runtime target.
+    An omitted *arch* resolves through the active driver's current target; an
+    explicit empty string stays ``LEGACY`` (see ``_resolve_arch``).
     """
-    generation = arch_generation(arch)
-    for _, gen, _, rf_kb in _ARCH_TABLE:
-        if gen == generation:
-            return rf_kb
-    return None
+    entry = _match_arch_entry(_resolve_arch(arch))
+    return entry[2] if entry is not None else None
 
 
 # Cached result of the runtime SOC detection used by is_compile_on_910_95().
@@ -237,6 +249,8 @@ _DEPRECATED_NPU_OPTION_ROUTE_PRECEDENCE = (
 # Renamed value options preserve the complete user value.  A simultaneously
 # supplied canonical option wins via setdefault below.
 _DEPRECATED_NPU_OPTION_ALIASES = {
+    "intra_cache_num": "buf_slot_num_of_veccore",
+    "inter_cache_num": "buf_slot_num_of_crosscore",
     "load_cache_num": "buf_slot_num_of_gm",
     "enable_bishengir_simt_optimization": "simt_optimization_mode",
 }
@@ -275,8 +289,6 @@ _DEPRECATED_NPU_OPTION_DETAILS = {
     "graph_optimize_ub_capacity_bytes":
     "it is ignored; the backend derives an 80%-of-raw-UB graph budget from the target architecture.",
     "has_auto_blockify_blacklist_op": "it is ignored; the safety flag is derived by scanning TTIR.",
-    "inter_cache_num": "it is ignored; use 'buf_slot_num_of_crosscore' to set the inter-core buffer count.",
-    "intra_cache_num": "it is ignored; use 'buf_slot_num_of_veccore' to set the intra-core buffer count.",
     "kernel_name": "it is ignored; the kernel name is derived from TTIR.",
     "llvm_version": "it is ignored; this option has no replacement because it had no effective consumer.",
     "mix_mode": "it is ignored; mix mode is derived from Linalg IR as internal metadata.",
@@ -331,10 +343,12 @@ def _is_internal_npu_option_value(value) -> bool:
 
 
 def _get_deprecated_npu_options(options) -> set[str]:
+    # Iterate over the (typically few) caller keys instead of building an
+    # intersection set with the large reserved-name set on every launch.
     return {
         name
-        for name in options.keys() & _DEPRECATED_NPU_OPTIONS
-        if not _is_internal_npu_option_value(options[name])
+        for name in options
+        if name in _DEPRECATED_NPU_OPTIONS and not _is_internal_npu_option_value(options[name])
     }
 
 
@@ -367,6 +381,11 @@ def _warn_deprecated_npu_option(name: str) -> None:
 def _remove_deprecated_npu_options(options, *, in_place=False):
     """Normalize reserved legacy NPU options, copying by default."""
     normalized = options if in_place else dict(options)
+    # Fast path: no externally supplied reserved legacy key, which is the
+    # common case. Internal markers are retained and must not take this path.
+    if not any(name in _DEPRECATED_NPU_OPTIONS and not _is_internal_npu_option_value(value)
+               for name, value in normalized.items()):
+        return normalized
     deprecated = _get_deprecated_npu_options(normalized)
     active_routes = [
         _DEPRECATED_NPU_OPTION_ROUTES[name]
@@ -434,10 +453,6 @@ AUTO_BLOCKIFY_BLACKLIST_RULES = (
     (
         re.compile(r"\btt\.load\b[^\n]*\bisVolatile\s*=\s*true\b"),
         "loads with volatile",
-    ),
-    (
-        re.compile(r"\btt\.(?:load|store)\b[^\n]*\bcacheModifier\s*="),
-        "loads or stores with cache modifiers",
     ),
 )
 
@@ -960,6 +975,24 @@ def npu_extension_fingerprint(obj_name, *, extra_cflags=()):
     }
 
 
+def _retire_npu_artifact(cache, filename):
+    """Move an existing cache entry aside before it is rebuilt.
+
+    FileCacheManager.put() replaces the entry with os.replace(), which deletes the
+    old inode. On shared storage that stales the descriptors and mappings other
+    nodes still hold on the artifact. Renaming the old entry away under a unique
+    name keeps it readable while put() publishes the rebuild under the real name.
+    """
+    import uuid
+
+    path = os.path.join(cache.cache_dir, filename)
+    try:
+        os.rename(path, path + ".old-" + uuid.uuid4().hex)
+    except OSError:
+        # No old entry, or it cannot be moved: let put() publish as before.
+        pass
+
+
 def _get_or_build_npu_artifact(cache, filename, build, *, validate=None):
     """Coordinate default file-cache misses; preserve custom manager queries."""
     from triton.runtime.cache import FileCacheManager
@@ -984,6 +1017,7 @@ def _get_or_build_npu_artifact(cache, filename, build, *, validate=None):
         path = cached()
         if path is not None:
             return path
+        _retire_npu_artifact(cache, filename)
         return cache.put(build(), filename, binary=True)
 
 

@@ -24,6 +24,7 @@
 #include "ascend/include/TritonToLinalg/TritonOpConverter.h"
 #include "ascend/include/TritonMemoryAccess/MemoryAccessTags.h"
 #include "ascend/include/TritonToGraph/BlockBatching/ElementwiseModels.h"
+#include "ascend/include/TritonToLinalg/MarkRedundantReduceIndexPass.h"
 #include "ascend/include/TritonToLinalg/MaskAnalysis.h"
 #include "ascend/include/TritonToLinalg/TritonToLinalgPass.h"
 #include "ascend/include/Utils/DebugUtils.h"
@@ -1640,6 +1641,9 @@ LogicalResult ReduceConverter::convertToTargetOpExtended(
   } else if (params->withIndexType != ReduceWithIndexType::None) {
     addReduceWithIndexAttr(*params, rewriter, linalgOp);
   }
+
+  if (auto attr = op->getAttr(kRedundantReduceIndexAttr))
+    linalgOp->setAttr(kRedundantReduceIndexAttr, attr);
 
   insertDebugNop(loc, rewriter);
   if (isScalarReduce) {

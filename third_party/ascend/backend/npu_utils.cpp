@@ -48,8 +48,8 @@
 #include <acl/acl.h>
 #include <functional>
 #include <torch_npu/csrc/core/npu/NPUCachingAllocator.h>
-#include <torch_npu/csrc/core/npu/NPUWorkspaceAllocator.h>
 #include <torch_npu/csrc/framework/OpCommand.h>
+#include <variant>
 #endif
 
 // Compatibility shim for CANN runtime API transition (rt -> aclrt in 9.1.0).
@@ -490,26 +490,13 @@ static PyObject *copyMemory(PyObject *self, PyObject *args) {
 }
 
 #ifdef USE_TORCH_NPU
-struct RetainedTensorHandle {
-  RetainedTensorHandle(at::Tensor tensor, std::string kind, uint64_t size)
-      : tensor(std::move(tensor)), kind(std::move(kind)), size(size),
-        data(const_cast<void *>(this->tensor.storage().data())) {}
+extern "C" void triton_release_workspace(void *data);
 
-  at::Tensor tensor;
-  std::string kind;
-  uint64_t size;
-  void *data;
-};
-
-static void *retainTensor(at::Tensor tensor, void **handle, const char *kind,
-                          uint64_t size) {
-  if (handle == nullptr) {
-    return nullptr;
-  }
-  auto *retained = new RetainedTensorHandle(std::move(tensor), kind, size);
-  *handle = retained;
-  return retained->data;
-}
+// Both legacy allocation entry points return an opaque handle consumed by
+// triton_release_retained_tensor.
+using StreamWorkspace =
+    std::unique_ptr<void, decltype(&triton_release_workspace)>;
+using RetainedAllocation = std::variant<at::Tensor, StreamWorkspace>;
 
 extern "C" void *triton_allocate_workspace(uint64_t size, void **handle) {
   if (handle == nullptr) {
@@ -518,7 +505,9 @@ extern "C" void *triton_allocate_workspace(uint64_t size, void **handle) {
   *handle = nullptr;
   auto tensor = at::empty(
       size, at::TensorOptions().device(at::kPrivateUse1).dtype(at::kByte));
-  return retainTensor(std::move(tensor), handle, "workspace", size);
+  void *data = tensor.data_ptr();
+  *handle = new RetainedAllocation(std::move(tensor));
+  return data;
 }
 
 namespace {
@@ -544,9 +533,10 @@ extern "C" void *triton_allocate_workspace_on_stream(uint64_t size,
   if (ret != ACL_SUCCESS || data == nullptr) {
     return nullptr;
   }
+  std::unique_ptr<void, decltype(&aclrtFree)> allocation(data, aclrtFree);
   std::lock_guard<std::mutex> lock(g_raw_workspace_mutex);
   g_raw_workspaces.insert(data);
-  return data;
+  return allocation.release();
 }
 
 extern "C" void triton_release_workspace(void *data) {
@@ -571,14 +561,16 @@ extern "C" void *triton_allocate_sync_block_lock(uint64_t size, void *stream,
     return nullptr;
   }
   *handle = nullptr;
-  auto tensor = at_npu::native::allocate_workspace(
-      size, reinterpret_cast<cann_stream>(stream));
-  return retainTensor(std::move(tensor), handle, "sync_block_lock", size);
+  StreamWorkspace lock(triton_allocate_workspace_on_stream(size, stream),
+                       triton_release_workspace);
+  void *data = lock.get();
+  if (data)
+    *handle = new RetainedAllocation(std::move(lock));
+  return data;
 }
 
 extern "C" void triton_release_retained_tensor(void *handle) {
-  auto *retained = static_cast<RetainedTensorHandle *>(handle);
-  delete retained;
+  delete static_cast<RetainedAllocation *>(handle);
 }
 
 extern "C" void triton_async_launch(void *func_obj, const char *name) {

@@ -39,43 +39,6 @@ using namespace mlir;
 using namespace triton;
 using MemOpTransformer = MemOpConverter::MemOpTransformer;
 
-// Only remap other when pointer rebuilding is a pure permutation:
-// split or removed axes still need the existing mask analysis.
-static bool canPermuteLoadOperands(const TritonToStructured::PtrState &state,
-                                   Value oldPtr, Value newPtr) {
-  auto oldType = dyn_cast<RankedTensorType>(oldPtr.getType());
-  auto newType = dyn_cast<RankedTensorType>(newPtr.getType());
-  if (state.dynamicOffsets.empty() || state.isBlockPtr() || !oldType ||
-      !newType || oldType.getRank() != newType.getRank() ||
-      state.sizes.size() != oldType.getRank() ||
-      state.stateInfo.size() != oldType.getRank() ||
-      state.permuteIds.size() != oldType.getRank())
-    return false;
-
-  for (auto [i, id] : llvm::enumerate(state.permuteIds)) {
-    if (state.stateInfo[i].dimIndex != i ||
-        newType.getDimSize(i) != oldType.getDimSize(id))
-      return false;
-  }
-  return true;
-}
-
-static Value remapSplatOther(Value other, RankedTensorType targetType,
-                             Location loc, PatternRewriter &rewriter) {
-  if (!other)
-    return nullptr;
-  if (auto splat = other.getDefiningOp<triton::SplatOp>())
-    return rewriter.create<triton::SplatOp>(loc, targetType, splat.getSrc());
-  if (auto constant = other.getDefiningOp<arith::ConstantOp>()) {
-    auto value = dyn_cast<DenseElementsAttr>(constant.getValue());
-    if (value && value.isSplat())
-      return rewriter.create<arith::ConstantOp>(loc, value.reshape(targetType));
-  }
-  // FIXME: Support non-splat other without adding a data transpose. Reshaping
-  // an arbitrary tensor would associate its values with the wrong mask lanes.
-  return nullptr;
-}
-
 LogicalResult LoadConverter::matchAndRewrite(triton::LoadOp op,
                                              PatternRewriter &rewriter) const {
   auto loc = op.getLoc();
@@ -159,14 +122,10 @@ LogicalResult LoadConverter::matchAndRewrite(triton::LoadOp op,
   if (newMask && newMask.getType() != triton::getI1SameShape(resultType))
     return rewriter.notifyMatchFailure(op, "mask type does not match pointer");
 
-  bool permuteOperands = canPermuteLoadOperands(tf.ptrState, oldPtr, newPtr);
-  auto newOther =
-      permuteOperands
-          ? remapSplatOther(oldOther, cast<RankedTensorType>(resultType), loc,
-                            rewriter)
-          : tf.createNewOther(oldOther, loc, rewriter);
+  auto newOther = tf.createNewOther(oldOther, loc, rewriter);
   if (oldOther && !newOther)
-    return rewriter.notifyMatchFailure(op, "failed to convert load other");
+    return rewriter.notifyMatchFailure(
+        op, "cannot remap load other without transpose");
   if (newOther && newOther.getType() != resultType)
     return rewriter.notifyMatchFailure(op, "other type does not match pointer");
 

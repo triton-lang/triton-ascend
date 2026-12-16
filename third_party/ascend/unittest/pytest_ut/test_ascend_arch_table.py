@@ -19,6 +19,7 @@ BACKEND = Path(__file__).resolve().parents[2] / "backend"
 
 _ARCH_FUNCTIONS = {
     "_match_arch_entry",
+    "_resolve_arch",
     "arch_generation",
     "is_register_based_arch",
     "ub_size_in_kbytes_for_arch",
@@ -63,7 +64,7 @@ class AscendArchTableTest(unittest.TestCase):
                 self.assertIn(gen, (gen5, gen6))
                 self.assertTrue(self.mod["is_register_based_arch"](arch))
 
-    def test_arch_helpers_query_runtime_soc(self):
+    def test_arch_helpers_query_runtime_when_omitted(self):
         generations = self.mod["AscendArchGen"]
         for soc_name, gen, register_based, rf_kb in (
             ("Ascend910_958b", generations.GEN5, True, 128),
@@ -74,7 +75,7 @@ class AscendArchTableTest(unittest.TestCase):
             ("ascend910b1", generations.LEGACY, False, None),
             ("Ascend910_9791", generations.LEGACY, False, None),
         ):
-            for args in ((), (None, ), ("", )):
+            for args in ((), (None, )):
                 for helper, expected in (
                     ("arch_generation", gen),
                     ("is_register_based_arch", register_based),
@@ -87,6 +88,25 @@ class AscendArchTableTest(unittest.TestCase):
                             self.assertEqual(self.mod[helper](*args), expected)
                         get_current_target.assert_called_once_with()
 
+    def test_explicit_empty_arch_does_not_query_runtime(self):
+        """An explicit "" is the offline default, not a request for the SOC.
+
+        ``NPUOptions`` leaves its injected arch empty when no target is
+        supplied, and offline callers pass "" for an unknown target.  Resolving
+        that through the runtime would make a default-arch compile on an A5/A6
+        host silently select the register-based pipeline.
+        """
+        legacy = self.mod["AscendArchGen"].LEGACY
+        get_current_target = Mock(return_value=SimpleNamespace(arch="Ascend910_958b"))
+        triton, runtime = self._mock_driver(get_current_target)
+        with patch.dict(sys.modules, {"triton": triton, "triton.runtime": runtime}):
+            self.assertEqual(self.mod["arch_generation"](""), legacy)
+            self.assertFalse(self.mod["is_register_based_arch"](""))
+            self.assertIsNone(self.mod["rf_size_in_kbytes_for_arch"](""))
+            self.assertEqual(self.mod["ub_size_in_kbytes_for_arch"](""), 0)
+            self.assertFalse(self.mod["is_ffts_supported"](""))
+        get_current_target.assert_not_called()
+
     def test_explicit_arch_helpers_do_not_query_runtime(self):
         generations = self.mod["AscendArchGen"]
         get_current_target = Mock(return_value=SimpleNamespace(arch="Ascend960"))
@@ -98,6 +118,7 @@ class AscendArchTableTest(unittest.TestCase):
                 ("Ascend960", generations.GEN6, True, 128),
                 ("Ascend910_9391", generations.LEGACY, False, None),
                 ("Ascend910_9791", generations.LEGACY, False, None),
+                ("", generations.LEGACY, False, None),
             ):
                 with self.subTest(arch=arch):
                     self.assertEqual(self.mod["arch_generation"](arch), gen)
@@ -161,6 +182,7 @@ class AscendArchTableTest(unittest.TestCase):
         for arch in ("Ascend910A", "Ascend910B1", "Ascend910_93", "Ascend310B", "Ascend910_97"):
             with self.subTest(arch=arch):
                 self.assertFalse(self.mod["is_register_based_arch"](arch))
+        self.assertFalse(self.mod["is_register_based_arch"](""))
 
     def test_ub_and_rf_capacity(self):
         cases = {
@@ -171,12 +193,12 @@ class AscendArchTableTest(unittest.TestCase):
             "Ascend910B1": (192, None),
             "Ascend910A": (192, None),
             "Ascend910_97": (0, None),
+            "": (0, None),
         }
         for arch, (ub, rf) in cases.items():
             with self.subTest(arch=arch):
                 self.assertEqual(self.mod["ub_size_in_kbytes_for_arch"](arch), ub)
                 self.assertEqual(self.mod["rf_size_in_kbytes_for_arch"](arch), rf)
-        self.assertEqual(self.mod["ub_size_in_kbytes_for_arch"](""), 0)
 
     def test_ffts_policy(self):
         # Register-based targets (A5 / A6) do not support FFTS.
@@ -194,19 +216,32 @@ class AscendArchTableTest(unittest.TestCase):
 
     def test_non_string_inputs_do_not_query_runtime(self):
         legacy = self.mod["AscendArchGen"].LEGACY
-        get_current_target = Mock(return_value=SimpleNamespace(arch="Ascend960"))
+        get_current_target = Mock(return_value=SimpleNamespace(arch="Ascend910_958b"))
         triton, runtime = self._mock_driver(get_current_target)
         with patch.dict(sys.modules, {"triton": triton, "triton.runtime": runtime}):
-            for bad in (123, 0, False, [], {}, ()):
+            for bad in (123, [], {}):
                 with self.subTest(bad=bad):
-                    self.assertEqual(self.mod["arch_generation"](bad), legacy)
                     self.assertFalse(self.mod["is_register_based_arch"](bad))
                     self.assertEqual(self.mod["ub_size_in_kbytes_for_arch"](bad), 0)
-                    self.assertIsNone(self.mod["rf_size_in_kbytes_for_arch"](bad))
+                    self.assertEqual(self.mod["rf_size_in_kbytes_for_arch"](bad), None)
                     self.assertFalse(self.mod["is_ffts_supported"](bad))
+                    self.assertEqual(self.mod["arch_generation"](bad), legacy)
         get_current_target.assert_not_called()
-        self.assertEqual(self.mod["ub_size_in_kbytes_for_arch"](None), 0)
-        self.assertFalse(self.mod["is_ffts_supported"](None))
+
+    def test_none_resolves_through_runtime(self):
+        generations = self.mod["AscendArchGen"]
+        for soc_name, gen, register_based, rf_kb in (
+            ("Ascend910_958b", generations.GEN5, True, 128),
+            ("Ascend910_9391", generations.LEGACY, False, None),
+        ):
+            get_current_target = Mock(return_value=SimpleNamespace(arch=soc_name))
+            triton, runtime = self._mock_driver(get_current_target)
+            with patch.dict(sys.modules, {"triton": triton, "triton.runtime": runtime}):
+                with self.subTest(soc_name=soc_name):
+                    self.assertEqual(self.mod["arch_generation"](None), gen)
+                    self.assertEqual(self.mod["is_register_based_arch"](None), register_based)
+                    self.assertEqual(self.mod["rf_size_in_kbytes_for_arch"](None), rf_kb)
+            self.assertEqual(get_current_target.call_count, 3)
 
 
 if __name__ == "__main__":

@@ -2548,10 +2548,10 @@ def acosh(arg0: core.tensor, _semantic=None):
     """
     Computes the inverse hyperbolic cosine of the input parameter.
 
-    :param arg0: ``x``. Supported dtype(s): ``float32``.
+    :param arg0: ``x``. Supported dtype(s): ``bfloat16``, ``float16``, ``float32``.
     :type arg0: scalar or tl.tensor
     :return: The inverse hyperbolic cosine of the input parameter, in the range [0, +∞].
-    :rtype: ``float32``
+    :rtype: ``bfloat16``, ``float16``, ``float32``
     """
     arg0 = _semantic.to_tensor(arg0)
     if ((_is_a5_target(_semantic) or _is_a3_target(_semantic) or _is_a6_target(_semantic))
@@ -2590,10 +2590,10 @@ def asinh(arg0: core.tensor, _semantic=None):
     """
     Computes the inverse hyperbolic sine of the input parameter.
 
-    :param arg0: ``x``. Supported dtype(s): ``float32``.
+    :param arg0: ``x``. Supported dtype(s): ``bfloat16``, ``float16``, ``float32``.
     :type arg0: scalar or tl.tensor
     :return: The inverse hyperbolic sine of the input parameter.
-    :rtype: ``float32``
+    :rtype: ``bfloat16``, ``float16``, ``float32``
     """
     arg0 = _semantic.to_tensor(arg0)
     if ((_is_a5_target(_semantic) or _is_a3_target(_semantic) or _is_a6_target(_semantic))

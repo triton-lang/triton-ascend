@@ -1475,13 +1475,9 @@ static std::optional<StageResourceCycles> mapWorkload(
   std::vector<const StageMemoryAccess *> stridedAlreadyClaimed;
   StageWorkload work = stage.workload;
   const bool simd = mode == StageMode::SIMD;
-  const bool independentScan =
-      stage.costModelKind == StageCostModelKind::PrefixScan &&
-      !stage.features.isGridStrideLoopShell &&
-      !stage.features.insideGridStrideLoopBody;
   std::map<StageWorkload::PrefixScanKey, PrefixScanEstimate> fittedScans;
   for (const auto &[key, count] : stage.workload.prefixScanCounts) {
-    if (auto scan = estimateFittedScan(key, profile, simd, independentScan)) {
+    if (auto scan = estimateFittedScan(key, profile, simd)) {
       fittedScans.emplace(key, std::move(*scan));
     } else if (auto region =
                    stage.workload.prefixScanCombineWorkloads.find(key);
@@ -1633,9 +1629,11 @@ static std::optional<StageResourceCycles> mapWorkload(
     const std::string &combineClass = std::get<5>(shape);
     if (extent <= 1 || independentSequences <= 0 || count <= 0.0)
       continue;
+    const auto fitted = fittedScans.find(shape);
     auto addRate = profile.operationRates.find("f32.add");
-    if (addRate == profile.operationRates.end() ||
-        addRate->second.throughput <= 0.0)
+    if (fitted == fittedScans.end() &&
+        (addRate == profile.operationRates.end() ||
+         addRate->second.throughput <= 0.0))
       continue;
     if (stage.features.isGridStrideLoopShell ||
         stage.features.insideGridStrideLoopBody) {
@@ -1658,19 +1656,22 @@ static std::optional<StageResourceCycles> mapWorkload(
               : (reverse ? profile.gridStrideReverseScanStartupCyclesByExtent
                          : profile.gridStrideForwardScanStartupCyclesByExtent);
       if (!bodyCurve.empty()) {
-        resources.gridStridePrefixScanBody +=
-            count * independentSequences *
-            interpolateOperationCost(bodyCurve, extent);
-        if (factorBody != factorBodyCurves.end())
-          resources.gridStrideFactorSpecificResourceBody = true;
+        // A fitted scan replaces its body curve and retains loop startup.
+        if (fitted == fittedScans.end()) {
+          resources.gridStridePrefixScanBody +=
+              count * independentSequences *
+              interpolateOperationCost(bodyCurve, extent);
+          if (factorBody != factorBodyCurves.end())
+            resources.gridStrideFactorSpecificResourceBody = true;
+        }
         if (!startupCurve.empty())
           resources.gridStrideStartup =
               std::max(resources.gridStrideStartup,
                        interpolateEnvelopeCost(startupCurve, extent));
       }
     }
-    if (auto fitted = fittedScans.find(shape); fitted != fittedScans.end()) {
-      if (independentScan)
+    if (fitted != fittedScans.end()) {
+      if (stage.costModelKind == StageCostModelKind::PrefixScan)
         resources.scanCompletionCycles += count * fitted->second.cycles;
       else
         resources.prefixScanCriticalPath += count * fitted->second.cycles;
@@ -3264,7 +3265,8 @@ static void priceGridStrideTailBodies(const LogicalStage &stage,
       stage.costModelKind == StageCostModelKind::ContinuousTileStore;
   const bool scanStage =
       stage.costModelKind == StageCostModelKind::PrefixScan &&
-      r.gridStridePrefixScanBody > 0.0 && r.load == 0.0 && r.store == 0.0;
+      (r.gridStridePrefixScanBody > 0.0 || r.scanCompletionCycles > 0.0) &&
+      r.load == 0.0 && r.store == 0.0;
   if (!memoryStage && !scanStage)
     return;
   if (memoryStage &&
@@ -3309,8 +3311,11 @@ static void priceGridStrideTailBodies(const LogicalStage &stage,
     }
     const double body =
         estimateStage(stage, profile, StageMode::SIMT, tail) - tail.setup;
-    cost.predicatedTailBodyCycles.push_back(
-        activePrograms * std::max(body, iterations(stage) * tail.issue));
+    // Active programs share the same elapsed scan envelope as a full group.
+    const double completion = iterations(stage) * tail.scanCompletionCycles;
+    cost.predicatedTailBodyCycles.push_back(std::max(
+        activePrograms * iterations(stage) * tail.issue,
+        activePrograms * std::max(0.0, body - completion) + completion));
   }
   cost.formulaEvidence += "+grid_stride_active_program_tail";
 }
@@ -3386,7 +3391,8 @@ applySuperBlock(const LogicalStage &stage, const StageResourceCycles &resources,
         stage.workload.scalarLoadCount > 0.0
             ? simtUniformLoadCycles(stage.workload.scalarLoadCount,
                                     profile.simt)
-            : 0.0);
+            : 0.0,
+        profile.simt.prefixScanDependencyFactor);
   if ((stage.costModelKind == StageCostModelKind::ContinuousTileMemory ||
        stage.costModelKind == StageCostModelKind::ContinuousTileStore ||
        stage.costModelKind == StageCostModelKind::ContinuousShortLoad ||
@@ -3583,11 +3589,13 @@ static double estimateStageBase(const LogicalStage &stage,
                                  r.continuousStoreGroup + r.indirectLoadGroup +
                                  r.sharedLayout;
       return r.setup +
-             count * std::max(r.gridStridePrefixScanBody +
-                                  (mode == StageMode::SIMT ? ownedMemory : 0.0),
-                              r.issue);
+             count *
+                 std::max(r.scanCompletionCycles + r.gridStridePrefixScanBody +
+                              (mode == StageMode::SIMT ? ownedMemory : 0.0),
+                          r.issue);
     }
-    if (r.scanCompletionCycles == 0.0 && mode == StageMode::SIMT &&
+    if (r.scanCompletionCycles == 0.0 && r.scanFormulaCounts.empty() &&
+        mode == StageMode::SIMT &&
         stage.scheduleKind == StageScheduleKind::StraightLine &&
         !stage.features.isGridStrideLoopShell &&
         !stage.features.insideGridStrideLoopBody &&
@@ -5029,6 +5037,7 @@ StageCostEvaluator::evaluate(const StagePartition &partition,
         cost.formulaEvidence +=
             resources->scanCompletionCycles > 0.0
                 ? "+independent_scan_completion"
+            : !resources->scanFormulaCounts.empty() ? "+fitted_scan_dependency"
             : usesStraightLineHelper
                 ? "+straight_line_scan_structural_completion"
                 : "+prefix_scan_per_level_issue";

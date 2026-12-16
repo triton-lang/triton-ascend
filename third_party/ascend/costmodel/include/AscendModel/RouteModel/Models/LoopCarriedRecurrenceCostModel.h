@@ -74,7 +74,8 @@ double estimateRecurrenceSuperBlockCycles(const LogicalStage &stage,
                                           const StageResourceCycles &resources,
                                           double fixedCycles, double factor,
                                           double controlBodyCycles,
-                                          double uniformLoadCycles);
+                                          double uniformLoadCycles,
+                                          double prefixScanDependencyFactor);
 
 /// Copy recurrence LLC/cold-HBM parameters from HardwareProfile into
 /// StageCostTable.

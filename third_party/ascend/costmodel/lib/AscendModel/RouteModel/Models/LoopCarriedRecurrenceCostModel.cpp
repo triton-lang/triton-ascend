@@ -320,7 +320,8 @@ double estimateRecurrenceSuperBlockCycles(const LogicalStage &stage,
                                           const StageResourceCycles &resources,
                                           double fixedCycles, double factor,
                                           double controlBodyCycles,
-                                          double uniformLoadCycles) {
+                                          double uniformLoadCycles,
+                                          double prefixScanDependencyFactor) {
   const double oneProgramExecution =
       resources.scalar + resources.load + resources.store + resources.atomic +
       resources.sharedLayout + resources.compute + resources.predicate +
@@ -330,10 +331,15 @@ double estimateRecurrenceSuperBlockCycles(const LogicalStage &stage,
       resources.load + resources.store + resources.atomic +
       resources.continuousLoadGroup + resources.continuousStoreGroup +
       resources.indirectLoadGroup + resources.sharedLayout;
+  const double dependency =
+      resources.scanFormulaCounts.empty()
+          ? resources.criticalPath
+          : std::max({resources.criticalPath, resources.prefixScanCriticalPath,
+                      resources.scanShuffle *
+                          std::max(1.0, prefixScanDependencyFactor)});
   const double oneProgramDependency =
-      resources.criticalPath > 0.0
-          ? std::max(resources.criticalPath + recurrenceMemoryService,
-                     resources.issue)
+      dependency > 0.0
+          ? std::max(dependency + recurrenceMemoryService, resources.issue)
           : std::max(oneProgramExecution, resources.issue);
   // Uniform scalar loads pay a single latency envelope per SuperBlock group
   // (not multiplied by F), while warp-scaled throughput scales by F.

@@ -580,6 +580,71 @@ TEST(SimdSimtCostModelTest, PrefixScanUsesModeSpecificDependencyFactor) {
   EXPECT_GT(implementations[0].totalCycles, implementations[1].totalCycles);
 }
 
+TEST(SimdSimtCostModelTest, GridStrideScanCompletionIsSharedByActivePrograms) {
+  auto profile = hardwareProfile();
+  profile.simt.calibratedPrefixScan.formulas = {
+      {"maximum",
+       "legacy",
+       {{"cummax", "f32", "warp_local", 1, 0, 1}},
+       {{"one", 1000.0}}}};
+  profile.simt.gridStrideForwardScanCyclesByFactorAndExtent[4][32] = 50;
+  profile.simt.gridStrideForwardScanStartupCyclesByFactorAndExtent[4][32] = 20;
+  const StageWorkload::PrefixScanKey maximum{
+      32, 1, 1,  1,    false,           "minmax", "f32",
+      1,  0, 32, {32}, "arith.maxnumf", true};
+  const StageWorkload::PrefixScanKey product{
+      32, 1, 1, 1, false, "mul", "f32", 1, 0, 32, {32}, "arith.mulf", true};
+  for (bool hasFit : {false, true}) {
+    for (bool hasMiss : {false, true}) {
+      if (!hasFit && !hasMiss)
+        continue;
+      auto stage = logicalStage("scan", StageCostModelKind::PrefixScan);
+      stage.legalSimtFactors = {1, 4};
+      stage.features.hasPrefixScan = true;
+      stage.features.insideAutoBlockifyV1Loop = true;
+      stage.features.insideGridStrideLoopBody = true;
+      stage.workload.operationCounts.clear();
+      if (hasFit)
+        stage.workload.prefixScanCounts[maximum] = 2;
+      if (hasMiss)
+        stage.workload.prefixScanCounts[product] = 1;
+      auto dispatch =
+          logicalStage("dispatch", StageCostModelKind::AutoBlockifyDispatch);
+      dispatch.legalSimtFactors = {1, 4};
+      StagePartition partition;
+      partition.stages = {dispatch, stage};
+      auto table = StageCostEvaluator().evaluate(partition, profile);
+      if (!table)
+        FAIL() << llvm::toString(table.takeError());
+      const auto &group = table->stages.back().implementations.back();
+      ASSERT_EQ(group.implementation.superblockFactor, 4);
+      ASSERT_EQ(group.predicatedTailBodyCycles.size(), 3u);
+      const double completion = hasFit ? 2000 : 0;
+      const double curve = hasMiss ? 50 : 0;
+      if (hasFit)
+        EXPECT_DOUBLE_EQ(group.resources.scanFormulaCounts.at("maximum"), 2);
+      else
+        EXPECT_TRUE(group.resources.scanFormulaCounts.empty());
+      EXPECT_DOUBLE_EQ(group.resources.scanCompletionCycles, completion);
+      EXPECT_DOUBLE_EQ(group.resources.gridStridePrefixScanBody, curve);
+      EXPECT_EQ(group.resources.gridStrideFactorSpecificResourceBody, hasMiss);
+      EXPECT_DOUBLE_EQ(group.resources.gridStrideStartup, 20);
+      EXPECT_DOUBLE_EQ(group.totalCycles - group.resources.setup,
+                       completion + 4 * curve);
+      EXPECT_DOUBLE_EQ(group.predicatedTailBodyCycles[2],
+                       completion + 3 * curve);
+      table->physicalCoreCountHint = 56;
+      table->logicalProgramCountHint = 7 * 56;
+      auto routes = solveStageRoutes(*table, ScopeHandoffCost{});
+      if (!routes)
+        FAIL() << llvm::toString(routes.takeError());
+      const auto &plan = routes->allSimtFactorPlans.at(4);
+      EXPECT_DOUBLE_EQ(plan.logicalStageCycles.back(),
+                       group.totalCycles + group.predicatedTailBodyCycles[2]);
+    }
+  }
+}
+
 TEST(SimdSimtCostModelTest, LoopCarriedRecurrenceAppliesScanDependencyFactor) {
   auto buildStage = [] {
     LogicalStage stage = logicalStage(

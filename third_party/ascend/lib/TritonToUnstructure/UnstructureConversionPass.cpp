@@ -559,7 +559,9 @@ static bool isGatherScatterElemTy(Type elemTy) {
 static Value getRowUniformMask(Value mask, int64_t rows) {
   auto expand =
       stripBroadcastOp(mask).getDefiningOp<triton::ExpandDimsOp>();
-  if (!expand || expand.getAxis() != 0)
+  // A per-row mask is naturally expand_dims(rowmask[rows], axis=1) broadcast
+  // over columns; accept both axis forms and rely on the shape check below.
+  if (!expand || (expand.getAxis() != 0 && expand.getAxis() != 1))
     return nullptr;
   Value rowMask = stripBroadcastOp(expand.getSrc());
   auto rowMaskTy = dyn_cast<RankedTensorType>(rowMask.getType());

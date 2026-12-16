@@ -3083,15 +3083,14 @@ struct ComplementaryLoadContext {
   struct Pending {
     Type type;
     Value rowMask;
-    StageMemoryAccess access;
+    size_t accessIndex;
     double multiplicity;
     int64_t activeRows;
   };
   SmallVector<Pending> pending;
 
   void record(Operation *op, StageWorkload &work, double multiplicity,
-              const StageMemoryPatternAnalysis *memoryPatterns,
-              SimtAxisInfoAnalyzer *axisAnalyzer = nullptr) {
+              const StageMemoryPatternAnalysis *memoryPatterns) {
     if (op->getName().getStringRef() != "tt.load" || op->getNumResults() != 1)
       return;
     auto type = dyn_cast<RankedTensorType>(op->getResult(0).getType());
@@ -3103,8 +3102,7 @@ struct ComplementaryLoadContext {
     Value rowMask = getRowMask(op->getOperand(*maskIndex), type.getShape()[0]);
     if (!rowMask)
       return;
-    StageMemoryAccess access = describeMemoryAccess(
-        op, op->getOperand(0), type, /*store=*/false, axisAnalyzer);
+    auto &access = work.memoryAccesses.back();
     const auto tile = getPartialContinuousTile(op, memoryPatterns);
     const bool contiguousRows =
         access.provenContiguousElements() >= type.getShape()[1] ||
@@ -3117,12 +3115,15 @@ struct ComplementaryLoadContext {
     const double rowWork = (type.getShape()[1] / 32) * multiplicity;
     for (auto it = pending.begin(); it != pending.end(); ++it) {
       if (it->type != type ||
-          it->access.layoutClass() != access.layoutClass() ||
+          work.memoryAccesses[it->accessIndex].layoutClass() !=
+              access.layoutClass() ||
           it->multiplicity != multiplicity)
         continue;
       auto unionBound = disjointRowMaskUnionBound(it->rowMask, rowMask, rows);
       if (!unionBound)
         continue;
+      work.memoryAccesses[it->accessIndex].hasComplementaryRowMask = true;
+      access.hasComplementaryRowMask = true;
       work.complementaryLoadBytesCredit +=
           getValueBytes(op->getResult(0)) * multiplicity;
       work.complementaryLoadWarpServiceCredit += rows * rowWork;
@@ -3133,8 +3134,12 @@ struct ComplementaryLoadContext {
       pending.erase(it);
       return;
     }
-    work.inactiveRowLoadWarpServiceCredit += (rows - activeRows) * rowWork;
-    pending.push_back({type, rowMask, access, multiplicity, activeRows});
+    access.inactiveRowWarpInstructions =
+        (rows - activeRows) * (type.getShape()[1] / 32);
+    work.inactiveRowLoadWarpServiceCredit +=
+        access.inactiveRowWarpInstructions * multiplicity;
+    pending.push_back({type, rowMask, work.memoryAccesses.size() - 1,
+                       multiplicity, activeRows});
   }
 };
 
@@ -3171,9 +3176,6 @@ static void accumulateDynamicOperationTree(
       reductions->push_back(std::move(contribution));
     }
   }
-  if (complementaryLoads)
-    complementaryLoads->record(operation, work, multiplicity, memoryPatterns,
-                               axisAnalyzer);
   StageWorkload local;
   accumulateOneOperation(operation, local, mappedTensor, memoryPatterns,
                          disallowedCubeTransposes, axisAnalyzer);
@@ -3208,7 +3210,11 @@ static void accumulateDynamicOperationTree(
         local.prefixScanCounts.begin()->first, std::move(regionWork));
   }
   local.scale(multiplicity);
+  const bool recordLoad =
+      complementaryLoads && name == "tt.load" && !local.memoryAccesses.empty();
   work.merge(std::move(local));
+  if (recordLoad)
+    complementaryLoads->record(operation, work, multiplicity, memoryPatterns);
 
   // Retain the region separately until a candidate's fitted cost is known.
   if (schedulingLoop || hasScanRegion)

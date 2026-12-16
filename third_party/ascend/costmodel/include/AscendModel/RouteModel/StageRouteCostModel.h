@@ -290,6 +290,11 @@ struct StageMemoryAccess {
   int64_t simtPtrVecBytes = 16;
   int64_t simtMaskVecBytes = 16;
 
+  /// Warp loads already excluded by the row mask, per occurrence.
+  int64_t inactiveRowWarpInstructions = 0;
+  /// The generic service bound jointly prices both sides of this pair.
+  bool hasComplementaryRowMask = false;
+
   int64_t effectiveRank() const;
   int64_t contiguousAxisBytes() const;
   int64_t rowBytes() const;
@@ -671,6 +676,8 @@ struct StageResourceCycles {
   /// Unified contiguous load/store completion for all K iterations of one
   /// physical superblock wave (not multiplied by K or F again).
   double contiguousMemoryTotal = 0.0;
+  /// True when the contiguous model owns the stage schedule. A partial
+  /// transfer cost inside a row reduction keeps the reduction schedule.
   bool contiguousMemoryClaimed = false;
   int64_t contiguousMemoryClaimedOps = 0;
   double criticalPath = 0.0;

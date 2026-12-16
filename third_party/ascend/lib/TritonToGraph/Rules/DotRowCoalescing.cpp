@@ -572,7 +572,7 @@ private:
         rewriter.create<triton::StoreOp>(
             op->getLoc(), pointer, ensureRowDimension(store.getValue()),
             getMemoryMask(pointer, store.getMask()), store.getBoundaryCheck(),
-            store.getCache(), store.getEvict());
+            store.getCache(), store.getEvict(), store.getCachePolicyAttr());
         return true;
       }
     }

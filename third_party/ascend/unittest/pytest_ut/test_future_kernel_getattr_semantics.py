@@ -44,7 +44,7 @@ def _make_failed_future_kernel():
 
     with ThreadPoolExecutor(1) as executor:
         future = executor.submit(compile_fn)
-        return _async_compile.FutureKernel(None, future)
+        return _async_compile.FutureKernel(lambda kernel: None, lambda kernel: None, future)
 
 
 def test_future_kernel_getattr_behavior():

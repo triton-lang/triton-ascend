@@ -43,6 +43,9 @@ import triton.language as tl
 
 import test_common
 
+pytestmark = pytest.mark.skip(
+    reason="tl.cat temporarily unsupported: cat adaptation reverted; support to be restored later")
+
 
 @triton.jit
 def fused_cat_masked_load_kernel(in_ptr0, in_ptr1, out_ptr, y_numel, HALF: tl.constexpr, YBLOCK: tl.constexpr,

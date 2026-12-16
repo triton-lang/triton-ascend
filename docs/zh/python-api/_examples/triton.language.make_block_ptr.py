@@ -1,6 +1,9 @@
 import torch
 import triton
 import triton.language as tl
+import pytest
+
+pytestmark = pytest.mark.skip(reason="block pointer API removed upstream (9debefe441); use the tensor descriptor API")
 
 
 @triton.jit

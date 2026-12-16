@@ -30,6 +30,7 @@
 #include "triton/Dialect/Triton/IR/Dialect.h"
 
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 
 #include "llvm/ADT/DenseMap.h"
@@ -909,7 +910,8 @@ void rewriteUserWithNewOrder(
     storeOp.getValue().replaceAllUsesExcept(permuteOp.getResult(), permuteOp);
     auto newStoreOp = rewriter.create<triton::StoreOp>(
         loc, storeOp.getPtr(), storeOp.getValue(), storeOp.getMask(),
-        storeOp.getBoundaryCheck(), storeOp.getCache(), storeOp.getEvict());
+        storeOp.getBoundaryCheck(), storeOp.getCache(), storeOp.getEvict(),
+        storeOp.getCachePolicyAttr());
     rewriter.replaceOp(storeOp, newStoreOp);
   } else if (auto advanceOp = dyn_cast<triton::AdvanceOp>(user)) {
     auto advanceResPtrTy =
@@ -2421,76 +2423,6 @@ JoinConverter::matchAndRewrite(triton::JoinOp op, OpAdaptor adaptor,
   offsets.back() = rewriter.getIndexAttr(1);
   auto insert1 = rewriter.create<tensor::InsertSliceOp>(
       loc, opb, insert0, offsets, sizes, strides);
-  rewriter.replaceOp(op, insert1);
-  return success();
-}
-
-LogicalResult
-CatConverter::matchAndRewrite(triton::CatOp op, OpAdaptor adaptor,
-                              ConversionPatternRewriter &rewriter) const {
-  Value opa = op.getLhs();
-  Value opb = op.getRhs();
-  auto loc = op.getLoc();
-
-  auto resType = dyn_cast<RankedTensorType>(op.getResult().getType());
-  if (!resType || resType.getRank() != 1) {
-    return rewriter.notifyMatchFailure(op, "only support 1D cat");
-  }
-
-  auto inputTypeA = dyn_cast<RankedTensorType>(opa.getType());
-  auto inputTypeB = dyn_cast<RankedTensorType>(opb.getType());
-  if (!inputTypeA || !inputTypeB || inputTypeA.getRank() != 1 ||
-      inputTypeB.getRank() != 1) {
-    return rewriter.notifyMatchFailure(op, "inputs must be 1D tensors");
-  }
-
-  int64_t sizeA = inputTypeA.getShape()[0];
-  int64_t sizeB = inputTypeB.getShape()[0];
-
-  // Only handle the case where both inputs have size 1 (i.e., scalar-like)
-  if (sizeA == 1 && sizeB == 1) {
-    // Use scalar extract + insert
-    auto emptyOp = rewriter.create<tensor::EmptyOp>(loc, resType.getShape(),
-                                                    resType.getElementType());
-
-    Value zero = rewriter.create<arith::ConstantIndexOp>(loc, 0);
-    Value one = rewriter.create<arith::ConstantIndexOp>(loc, 1);
-
-    Value scalarA = rewriter.create<tensor::ExtractOp>(loc, opa, zero);
-    Value scalarB = rewriter.create<tensor::ExtractOp>(loc, opb, zero);
-
-    Value inserted0 =
-        rewriter.create<tensor::InsertOp>(loc, scalarA, emptyOp, zero);
-    Value inserted1 =
-        rewriter.create<tensor::InsertOp>(loc, scalarB, inserted0, one);
-
-    rewriter.replaceOp(op, inserted1);
-    return success();
-  }
-
-  // General case: use tensor.insert_slice
-  auto emptyOp = rewriter.create<tensor::EmptyOp>(loc, resType.getShape(),
-                                                  resType.getElementType());
-
-  auto rank = resType.getRank();
-  SmallVector<OpFoldResult> offsets(rank, rewriter.getIndexAttr(0));
-  SmallVector<OpFoldResult> strides(rank, rewriter.getIndexAttr(1));
-
-  auto inputType = dyn_cast<RankedTensorType>(opa.getType());
-
-  SmallVector<OpFoldResult> sizes =
-      llvm::map_to_vector(inputType.getShape(), [&](int64_t t) {
-        return OpFoldResult(rewriter.getI64IntegerAttr(t));
-      });
-
-  auto insert0 = rewriter.create<tensor::InsertSliceOp>(
-      loc, opa, emptyOp, offsets, sizes, strides);
-
-  offsets[0] =
-      rewriter.getIndexAttr(inputType.getRank() ? inputType.getShape()[0] : 1);
-  auto insert1 = rewriter.create<tensor::InsertSliceOp>(
-      loc, opb, insert0, offsets, sizes, strides);
-
   rewriter.replaceOp(op, insert1);
   return success();
 }

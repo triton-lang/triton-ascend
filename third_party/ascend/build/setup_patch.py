@@ -19,6 +19,7 @@ import glob
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -26,6 +27,11 @@ import time
 from pathlib import Path
 
 import python.build_helpers as build_helpers
+
+try:
+    import pybind11
+except ImportError:
+    pybind11 = None
 
 try:
     from setuptools.command.bdist_wheel import bdist_wheel
@@ -420,56 +426,6 @@ def _ensure_npuir_submodule():
     build_npuir()
 
 
-# In-place rewrites applied to the pinned Triton-Distributed checkout so it
-# builds against the triton 3.8 tree (see _patch_distributed_sources). Each
-# rule must be idempotent: the old text must not match again after the
-# replacement.
-_TD_SOURCE_REWRITES = [
-    # Triton 3.8 renamed include/triton/Tools/Sys/GetEnv.hpp to GetEnv.h
-    # (contents and namespaces unchanged).
-    ('"triton/Tools/Sys/GetEnv.hpp"', '"triton/Tools/Sys/GetEnv.h"'),
-    # LLVM 21's mlir-tblgen refuses to generate docs without -dialect= when
-    # the loaded records span more than one dialect, and setup.py builds the
-    # mlir-doc target after the main build. Triton 3.8's own dialect docs
-    # pass it (e.g. -dialect=tt); the pinned TD commit does not. The SIMT
-    # targets are not configured under TRITON_USE_ASCEND, but keep them
-    # adapted for non-ascend TD builds.
-    ("add_mlir_doc(DistributedDialect DistributedDialect dialects/ -gen-dialect-doc)",
-     "add_mlir_doc(DistributedDialect DistributedDialect dialects/ -gen-dialect-doc -dialect=distributed)"),
-    ("add_mlir_doc(DistributedOps DistributedOps dialects/ -gen-op-doc)",
-     "add_mlir_doc(DistributedOps DistributedOps dialects/ -gen-op-doc -dialect=distributed)"),
-    ("add_mlir_doc(SIMTDialect SIMTDialect dialects/ -gen-dialect-doc)",
-     "add_mlir_doc(SIMTDialect SIMTDialect dialects/ -gen-dialect-doc -dialect=simt)"),
-    ("add_mlir_doc(SIMTOps SIMTOps dialects/ -gen-op-doc)",
-     "add_mlir_doc(SIMTOps SIMTOps dialects/ -gen-op-doc -dialect=simt)"),
-]
-
-
-def _patch_distributed_sources(distributed_dir):
-    """Adapt the pinned Triton-Distributed checkout to the triton 3.8 tree.
-
-    The pinned TD commit predates triton 3.8 and upstream TD has no adapted
-    commit yet (master still ships the old forms), so apply
-    _TD_SOURCE_REWRITES here after checkout. The rewrites are idempotent and
-    become no-ops once a future TD pin carries the adaptations itself.
-    """
-    patched = []
-    for pattern in ("*.cc", "*.cpp", "*.h", "*.hpp", "CMakeLists.txt"):
-        for path in sorted(distributed_dir.rglob(pattern)):
-            try:
-                text = path.read_text(encoding="utf-8")
-            except (UnicodeDecodeError, OSError):
-                continue
-            updated = text
-            for old, new in _TD_SOURCE_REWRITES:
-                updated = updated.replace(old, new)
-            if updated != text:
-                path.write_text(updated, encoding="utf-8")
-                patched.append(path.relative_to(distributed_dir).as_posix())
-    if patched:
-        print(f"Adapted Triton-Distributed sources for triton 3.8: {', '.join(patched)}")
-
-
 def _ensure_distributed_submodule():
     if os.getenv("TRITON_BUILD_TD", "OFF").upper() not in ["ON", "1", "YES", "TRUE", "Y"]:
         return
@@ -497,22 +453,6 @@ def _ensure_distributed_submodule():
             "fetch",
             "origin",
         ], cwd=distributed_dir)
-        # Undo the include rewrite a previous build left in the tree (see
-        # _patch_distributed_sources) so re-checking out the pin, possibly a
-        # different one after a pin bump, is not blocked by local changes.
-        dirty = subprocess.run([
-            "git",
-            "diff",
-            "--name-only",
-        ], capture_output=True, text=True, cwd=distributed_dir).stdout.splitlines()
-        rewritten = []
-        for name in dirty:
-            path = distributed_dir / name
-            text = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
-            if any(new in text for _, new in _TD_SOURCE_REWRITES):
-                rewritten.append(name)
-        if rewritten:
-            checkout_file(rewritten, cwd=distributed_dir)
         subprocess.check_call([
             "git",
             "checkout",
@@ -527,7 +467,6 @@ def _ensure_distributed_submodule():
         current_id = result.stdout.strip()
         if current_id != commit_id:
             raise RuntimeError(f"Triton-Distributed submodule is not {commit_id}")
-    _patch_distributed_sources(distributed_dir)
 
 
 def _copy_ascend_tools(extdir, cmake_dir):
@@ -587,6 +526,45 @@ def _get_ascend_cmake_args():
     return cmake_args
 
 
+def _get_pybind11_cmake_args(mod):
+    """Return the pybind11 -D args upstream passes from setup.py.
+
+    Kept here so the in-tree setup.py stays pristine: resolve the include
+    dir from PYBIND11_SYSPATH when set (matching get_env_with_keys), else
+    fall back to the installed pybind11 package.
+    """
+    if pybind11 is None:
+        return []
+    pybind11_sys_path = mod.get_env_with_keys(["PYBIND11_SYSPATH"])
+    if pybind11_sys_path:
+        pybind11_include_dir = os.path.join(pybind11_sys_path, "include")
+    else:
+        pybind11_include_dir = pybind11.get_include()
+    return [
+        f"-Dpybind11_INCLUDE_DIR='{pybind11_include_dir}'",
+        f"-Dpybind11_DIR='{pybind11.get_cmake_dir()}'",
+    ]
+
+
+def _clang_major_version(clangxx):
+    try:
+        out = subprocess.run([clangxx, "--version"], check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             text=True).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return 0
+    match = re.search(r"clang version (\d+)\.", out)
+    return int(match.group(1)) if match else 0
+
+
+def _find_tool(name, ascend_llvm_syspath):
+    """Use the LLVM package's tool if present, else the default on PATH."""
+    if ascend_llvm_syspath:
+        candidate = os.path.join(ascend_llvm_syspath, "bin", name)
+        if os.path.isfile(candidate):
+            return candidate
+    return shutil.which(name)
+
+
 def _get_install_requirements():
     install_requires = [
         "attrs==24.2.0",
@@ -601,7 +579,7 @@ def _get_install_requirements():
         "pybind11",
         "pandas",
         "pyelftools>=0.29",
-        "triton==3.8.0",
+        "triton==3.9.0",
     ]
     return [*install_requires]
 
@@ -669,7 +647,10 @@ def patch_module(mod):
 
             orig_check_call = subprocess.check_call
             asc_extra_args = list(_get_ascend_cmake_args())
+            asc_extra_args.extend(_get_pybind11_cmake_args(mod))
             asc_extra_args.append("-DLLVM_MAJOR_VERSION_24_COMPATIBLE=ON")
+            # No C++20 modules; skip scanning (needs clang-scan-deps, not in the SDK).
+            asc_extra_args.append("-DCMAKE_CXX_SCAN_FOR_MODULES=OFF")
             if mod.check_env_flag("TRITON_BUILD_TD", "OFF"):
                 asc_extra_args.append("-DTRITON_BUILD_TD=ON")
             else:
@@ -682,20 +663,21 @@ def patch_module(mod):
             ascend_llvm_syspath = _provision_ascend_llvm(mod)
             if ascend_llvm_syspath:
                 asc_extra_args.append("-DLLVM_SYSPATH=" + ascend_llvm_syspath)
-            # Resolve clang++ for the NVIDIA GSan runtime build (upstream's
-            # find_program is REQUIRED). Prefer the LLVM package's clang++
-            # (upstream's search order), then fall back to PATH. The user can
-            # still override via TRITON_APPEND_CMAKE_ARGS.
-            if "TRITON_GSAN_CLANGXX" not in os.environ.get("TRITON_APPEND_CMAKE_ARGS", ""):
-                gsan_clangxx = None
-                if ascend_llvm_syspath:
-                    candidate = os.path.join(ascend_llvm_syspath, "bin", "clang++")
-                    if os.path.isfile(candidate):
-                        gsan_clangxx = candidate
-                if not gsan_clangxx:
-                    gsan_clangxx = shutil.which("clang++")
-                if gsan_clangxx:
-                    asc_extra_args.append("-DTRITON_GSAN_CLANGXX=" + gsan_clangxx)
+            clangxx = _find_tool("clang++", ascend_llvm_syspath)
+            if clangxx:
+                major = _clang_major_version(clangxx)
+                if major and major < 18:
+                    print(
+                        f"WARNING: {clangxx} is clang-{major}; upstream's "
+                        "C++20 code needs clang>=16 and the GSan runtime "
+                        "needs clang>=18", file=sys.stderr)
+                if mod.check_env_flag("TRITON_BUILD_WITH_CLANG_LLD", "OFF"):
+                    asc_extra_args.append("-DCMAKE_CXX_COMPILER=" + clangxx)
+                    lld = _find_tool("lld", ascend_llvm_syspath)
+                    if lld:
+                        asc_extra_args.append("-DCMAKE_LINKER=" + lld)
+                if "TRITON_GSAN_CLANGXX" not in os.environ.get("TRITON_APPEND_CMAKE_ARGS", ""):
+                    asc_extra_args.append("-DTRITON_GSAN_CLANGXX=" + clangxx)
             # Upstream now passes its TRITON_VERSION to CMake (Version.h);
             # pass the Ascend wheel version instead so the compiled version
             # matches the wheel.

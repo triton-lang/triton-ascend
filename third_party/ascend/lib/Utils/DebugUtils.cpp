@@ -118,6 +118,7 @@ void insertDebugNop(Location loc, PatternRewriter &rewriter) {
       /*constraints=*/"",
       /*has_side_effects=*/true,
       /*is_align_stack=*/false, LLVM::tailcallkind::TailCallKind::None,
+      /*convergent=*/false,
       LLVM::AsmDialectAttr::get(ctx, LLVM::AsmDialect::AD_ATT), ArrayAttr());
 }
 

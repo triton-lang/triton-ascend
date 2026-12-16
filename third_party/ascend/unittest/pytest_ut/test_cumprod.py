@@ -169,9 +169,14 @@ def cumprod_generate_tensor(shape, dtype):
 
 
 not_support_dtype = {'int8', 'bool'}
-support_dtypes = (_all_dtypes_no_bool + _uint_dtypes) if is_compile_on_910_95(
+# bfloat16 excluded: the Ascend backend emits a call to
+# _mlir_ciface_cumprod_ra_bfloat16_t (and reverse variants) that the external
+# bishengir toolchain does not provide (ConvertLinalgIRToBinary link failure).
+support_dtypes = [dtype for dtype in (_all_dtypes_no_bool + _uint_dtypes) if
+                  dtype != 'bfloat16'] if is_compile_on_910_95(
     triton.runtime.driver.active.get_current_target().arch) else \
-    [dtype for dtype in _all_dtypes_no_bool if dtype not in not_support_dtype]
+    [dtype for dtype in _all_dtypes_no_bool
+     if dtype not in not_support_dtype and dtype != 'bfloat16']
 
 
 @pytest.mark.parametrize("dtype", support_dtypes)

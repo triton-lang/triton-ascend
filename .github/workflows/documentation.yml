@@ -140,7 +140,7 @@ jobs:
       fail-fast: false
       matrix:
         config:
-          - {name: a3, runs_on: ["linux-aarch64-a3-800i-4", "cn12-001"], cann_version: '8.5.0', chip_type: a3, os: ubuntu22.04, python_version: '3.10'}
+          - {name: a3, runs_on: ["linux-aarch64-a3-800i-4", "cn12-001"], cann_version: '8.5.0', chip_type: a3, os: ubuntu22.04, python_version: '3.11'}
           - {name: a5, runs_on: linux-amd64-a5-2, cann_version: '9.1.0', chip_type: '950', os: ubuntu22.04, python_version: '3.12'}
     env:
       PYTHON: "python${{ matrix.config.python_version }}"
@@ -204,7 +204,7 @@ jobs:
           TRITON_DISABLE_LINE_INFO: 1
           CCACHE_COMPRESS: "true"
           TRITON_BUILD_WITH_O1: true
-          TRITON_BUILD_TD: ON
+          TRITON_BUILD_TD: OFF
           TRITON_BUILD_PROTON: OFF
           TRITON_WHEEL_NAME: triton-ascend
           TRITON_APPEND_CMAKE_ARGS: "-DTRITON_BUILD_UT=ON"

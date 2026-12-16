@@ -33,6 +33,12 @@ def AscendModel_Dialect : Dialect {
   }];
 
   let cppNamespace = "::mlir::ascend";
+
+  // LLVM 24 defaults `useStrictPropertiesInAssemblyFormat` to 1, which rejects
+  // ops whose custom assemblyFormat does not bind every inherent attribute or
+  // include `prop-dict`. Keep the pre-24 attr-dict behavior so the existing IR
+  // text format and .mlir tests stay unchanged.
+  let useStrictPropertiesInAssemblyFormat = 0;
 }
 
 //===----------------------------------------------------------------------===//

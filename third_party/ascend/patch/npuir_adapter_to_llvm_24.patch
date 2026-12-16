@@ -152,10 +152,10 @@ index c27ce733c..9afad8ce4 100644
    let results = (outs Variadic<AnyRankedTensor>:$result);
    let assemblyFormat = [{
 diff --git a/bishengir/include/bishengir/Dialect/HIVM/IR/CMakeLists.txt b/bishengir/include/bishengir/Dialect/HIVM/IR/CMakeLists.txt
-index fd663b8b0..928721531 100644
+index fd663b8b0..7a198558d 100644
 --- a/bishengir/include/bishengir/Dialect/HIVM/IR/CMakeLists.txt
 +++ b/bishengir/include/bishengir/Dialect/HIVM/IR/CMakeLists.txt
-@@ -2,6 +2,15 @@ set(tblgen_feat_list)
+@@ -2,17 +2,26 @@ set(tblgen_feat_list)
  if(BISHENGIR_BUILD_STANDALONE_IR_ONLY)
    list(APPEND tblgen_feat_list -DBISHENGIR_BUILD_STANDALONE_IR_ONLY)
  endif()
@@ -171,7 +171,30 @@ index fd663b8b0..928721531 100644
  
  set(LLVM_TARGET_DEFINITIONS HIVMOps.td)
  mlir_tablegen(HIVMDialect.h.inc -gen-dialect-decls -dialect=hivm ${tblgen_feat_list})
-@@ -29,8 +38,8 @@ add_public_tablegen_target(BiShengIRHIVMMacroOpsIncGen)
+ mlir_tablegen(HIVMDialect.cpp.inc -gen-dialect-defs -dialect=hivm ${tblgen_feat_list})
+-mlir_tablegen(HIVMOps.h.inc -gen-op-decls)
+-mlir_tablegen(HIVMOps.cpp.inc -gen-op-defs)
++mlir_tablegen(HIVMOps.h.inc -gen-op-decls ${tblgen_feat_list})
++mlir_tablegen(HIVMOps.cpp.inc -gen-op-defs ${tblgen_feat_list})
+ add_public_tablegen_target(BiShengIRHIVMIncGen)
+ 
+ set(LLVM_TARGET_DEFINITIONS HIVMInterfaces.td)
+-mlir_tablegen(HIVMInterfaces.h.inc -gen-op-interface-decls)
+-mlir_tablegen(HIVMInterfaces.cpp.inc -gen-op-interface-defs)
++mlir_tablegen(HIVMInterfaces.h.inc -gen-op-interface-decls ${tblgen_feat_list})
++mlir_tablegen(HIVMInterfaces.cpp.inc -gen-op-interface-defs ${tblgen_feat_list})
+ add_public_tablegen_target(BiShengIRHIVMInterfacesIncGen)
+ add_dependencies(mlir-headers BiShengIRHIVMInterfacesIncGen)
+ 
+@@ -23,20 +32,20 @@ add_public_tablegen_target(BiShengIRHIVMDMAOpsIncGen)
+ add_dependencies(mlir-headers BiShengIRHIVMDMAOpsIncGen)
+ 
+ set(LLVM_TARGET_DEFINITIONS HIVMMacroOps.td)
+-mlir_tablegen(HIVMMacroOps.h.inc -gen-op-decls)
+-mlir_tablegen(HIVMMacroOps.cpp.inc -gen-op-defs)
++mlir_tablegen(HIVMMacroOps.h.inc -gen-op-decls ${tblgen_feat_list})
++mlir_tablegen(HIVMMacroOps.cpp.inc -gen-op-defs ${tblgen_feat_list})
+ add_public_tablegen_target(BiShengIRHIVMMacroOpsIncGen)
  add_dependencies(mlir-headers BiShengIRHIVMMacroOpsIncGen)
  
  set(LLVM_TARGET_DEFINITIONS HIVMVectorOps.td)
@@ -181,6 +204,14 @@ index fd663b8b0..928721531 100644
 +mlir_tablegen(HIVMVectorOps.cpp.inc -gen-op-defs ${tblgen_feat_list})
  add_public_tablegen_target(BiShengIRHIVMVectorOpsIncGen)
  add_dependencies(mlir-headers BiShengIRHIVMVectorOpsIncGen)
+ 
+ set(LLVM_TARGET_DEFINITIONS HIVMSynchronizationOps.td)
+-mlir_tablegen(HIVMSynchronizationOps.h.inc -gen-op-decls)
+-mlir_tablegen(HIVMSynchronizationOps.cpp.inc -gen-op-defs)
++mlir_tablegen(HIVMSynchronizationOps.h.inc -gen-op-decls ${tblgen_feat_list})
++mlir_tablegen(HIVMSynchronizationOps.cpp.inc -gen-op-defs ${tblgen_feat_list})
+ add_public_tablegen_target(BiShengIRHIVMSynchronizationOpsIncGen)
+ add_dependencies(mlir-headers BiShengIRHIVMSynchronizationOpsIncGen)
  
 diff --git a/bishengir/include/bishengir/Dialect/HIVM/IR/HIVMOps.td b/bishengir/include/bishengir/Dialect/HIVM/IR/HIVMOps.td
 index 755b371f6..ad4e9457b 100644
@@ -663,3 +694,279 @@ index b3f5cf9a2..5afeb482c 100644
  }
  
  LogicalResult WarpSpecializeOp::verify() {
+
+diff --git a/bishengir/include/bishengir/Dialect/HIVM/IR/HIVMBase.td b/bishengir/include/bishengir/Dialect/HIVM/IR/HIVMBase.td
+index 251498c2f..303a0968a 100644
+--- a/bishengir/include/bishengir/Dialect/HIVM/IR/HIVMBase.td
++++ b/bishengir/include/bishengir/Dialect/HIVM/IR/HIVMBase.td
+@@ -47,6 +47,13 @@ def HIVM_Dialect : Dialect {
+   ];
+   let hasCanonicalizer = 1;
+   let useDefaultAttributePrinterParser = 1;
++#ifdef __LLVM_MAJOR_VERSION_24_COMPATIBLE__
++  // LLVM 24 defaults `useStrictPropertiesInAssemblyFormat` to 1, which rejects
++  // ops whose custom assemblyFormat does not bind every inherent attribute or
++  // include `prop-dict`. Keep the pre-24 attr-dict behavior so the existing IR
++  // text format and .mlir tests stay unchanged.
++  let useStrictPropertiesInAssemblyFormat = 0;
++#endif
+ }
+ 
+ //===----------------------------------------------------------------------===//
+
+diff --git a/bishengir/include/bishengir/Dialect/HFusion/IR/HFusionBase.td b/bishengir/include/bishengir/Dialect/HFusion/IR/HFusionBase.td
+index 5759bc79f..24207ab1b 100644
+--- a/bishengir/include/bishengir/Dialect/HFusion/IR/HFusionBase.td
++++ b/bishengir/include/bishengir/Dialect/HFusion/IR/HFusionBase.td
+@@ -44,6 +44,13 @@ def HFusion_Dialect : Dialect {
+   ];
+   let hasCanonicalizer = 1;
+   let useDefaultAttributePrinterParser = 1;
++#ifdef __LLVM_MAJOR_VERSION_24_COMPATIBLE__
++  // LLVM 24 defaults `useStrictPropertiesInAssemblyFormat` to 1, which rejects
++  // ops whose custom assemblyFormat does not bind every inherent attribute or
++  // include `prop-dict`. Keep the pre-24 attr-dict behavior so the existing IR
++  // text format and .mlir tests stay unchanged.
++  let useStrictPropertiesInAssemblyFormat = 0;
++#endif
+ }
+ 
+ // Define the function attribute enums matching the OpDSL functions.
+
+diff --git a/bishengir/include/bishengir/Dialect/Annotation/IR/AnnotationBase.td b/bishengir/include/bishengir/Dialect/Annotation/IR/AnnotationBase.td
+index 3b5e823ed..7ced2d2de 100644
+--- a/bishengir/include/bishengir/Dialect/Annotation/IR/AnnotationBase.td
++++ b/bishengir/include/bishengir/Dialect/Annotation/IR/AnnotationBase.td
+@@ -33,6 +33,13 @@ def Annotation_Dialect : Dialect {
+   }];
+   let useDefaultAttributePrinterParser = 1;
+   let cppNamespace = "::mlir::annotation";
++#ifdef __LLVM_MAJOR_VERSION_24_COMPATIBLE__
++  // LLVM 24 defaults `useStrictPropertiesInAssemblyFormat` to 1, which rejects
++  // ops whose custom assemblyFormat does not bind every inherent attribute or
++  // include `prop-dict`. Keep the pre-24 attr-dict behavior so the existing IR
++  // text format and .mlir tests stay unchanged.
++  let useStrictPropertiesInAssemblyFormat = 0;
++#endif
+ }
+ 
+ #endif // BISHENGIR_DIALECT_ANNOTATION_IR_ANNOTATIONBASE_TD
+
+diff --git a/bishengir/include/bishengir/Dialect/Annotation/IR/CMakeLists.txt b/bishengir/include/bishengir/Dialect/Annotation/IR/CMakeLists.txt
+index 1361be89a..1a4d1011b 100644
+--- a/bishengir/include/bishengir/Dialect/Annotation/IR/CMakeLists.txt
++++ b/bishengir/include/bishengir/Dialect/Annotation/IR/CMakeLists.txt
+@@ -1,4 +1,26 @@
+-add_bishengir_dialect(AnnotationOps annotation)
++set(tblgen_feat_list)
++if(BISHENGIR_BUILD_STANDALONE_IR_ONLY)
++  list(APPEND tblgen_feat_list -DBISHENGIR_BUILD_STANDALONE_IR_ONLY)
++endif()
++if(LLVM_MAJOR_VERSION_21_COMPATIBLE)
++  list(APPEND tblgen_feat_list -D__LLVM_MAJOR_VERSION_21_COMPATIBLE__)
++endif()
++if(LLVM_MAJOR_VERSION_22_COMPATIBLE)
++  list(APPEND tblgen_feat_list -D__LLVM_MAJOR_VERSION_22_COMPATIBLE__)
++endif()
++if(LLVM_MAJOR_VERSION_24_COMPATIBLE)
++  list(APPEND tblgen_feat_list -D__LLVM_MAJOR_VERSION_24_COMPATIBLE__)
++endif()
++
++set(LLVM_TARGET_DEFINITIONS AnnotationOps.td)
++mlir_tablegen(AnnotationOps.h.inc -gen-op-decls ${tblgen_feat_list})
++mlir_tablegen(AnnotationOps.cpp.inc -gen-op-defs ${tblgen_feat_list})
++mlir_tablegen(AnnotationOpsTypes.h.inc -gen-typedef-decls -typedefs-dialect=annotation)
++mlir_tablegen(AnnotationOpsTypes.cpp.inc -gen-typedef-defs -typedefs-dialect=annotation)
++mlir_tablegen(AnnotationOpsDialect.h.inc -gen-dialect-decls -dialect=annotation ${tblgen_feat_list})
++mlir_tablegen(AnnotationOpsDialect.cpp.inc -gen-dialect-defs -dialect=annotation ${tblgen_feat_list})
++add_public_tablegen_target(BiShengIRAnnotationOpsIncGen)
++add_dependencies(mlir-headers BiShengIRAnnotationOpsIncGen)
+ add_bishengir_doc(AnnotationOps AnnotationOps Dialects/ -gen-dialect-doc -dialect annotation)
+ 
+ set(LLVM_TARGET_DEFINITIONS AnnotationAttrs.td)
+
+diff --git a/bishengir/include/bishengir/Dialect/HFusion/TransformOps/CMakeLists.txt b/bishengir/include/bishengir/Dialect/HFusion/TransformOps/CMakeLists.txt
+index a6ede45cc..2684cf7c5 100644
+--- a/bishengir/include/bishengir/Dialect/HFusion/TransformOps/CMakeLists.txt
++++ b/bishengir/include/bishengir/Dialect/HFusion/TransformOps/CMakeLists.txt
+@@ -1,6 +1,17 @@
++set(tblgen_feat_list)
++if(LLVM_MAJOR_VERSION_21_COMPATIBLE)
++  list(APPEND tblgen_feat_list -D__LLVM_MAJOR_VERSION_21_COMPATIBLE__)
++endif()
++if(LLVM_MAJOR_VERSION_22_COMPATIBLE)
++  list(APPEND tblgen_feat_list -D__LLVM_MAJOR_VERSION_22_COMPATIBLE__)
++endif()
++if(LLVM_MAJOR_VERSION_24_COMPATIBLE)
++  list(APPEND tblgen_feat_list -D__LLVM_MAJOR_VERSION_24_COMPATIBLE__)
++endif()
++
+ set(LLVM_TARGET_DEFINITIONS HFusionTransformOps.td)
+-mlir_tablegen(HFusionTransformOps.h.inc -gen-op-decls)
+-mlir_tablegen(HFusionTransformOps.cpp.inc -gen-op-defs)
++mlir_tablegen(HFusionTransformOps.h.inc -gen-op-decls ${tblgen_feat_list})
++mlir_tablegen(HFusionTransformOps.cpp.inc -gen-op-defs ${tblgen_feat_list})
+ add_public_tablegen_target(BiShengIRHFusionTransformOpsIncGen)
+ add_bishengir_doc(HFusionTransformOps HFusionTransformOps Dialects/ -gen-op-doc)
+ add_dependencies(mlir-headers BiShengIRHFusionTransformOpsIncGen)
+
+diff --git a/bishengir/include/bishengir/Dialect/HFusion/TransformOps/HFusionTransformOps.td b/bishengir/include/bishengir/Dialect/HFusion/TransformOps/HFusionTransformOps.td
+index 2685a4a4e..7d52e2351 100644
+--- a/bishengir/include/bishengir/Dialect/HFusion/TransformOps/HFusionTransformOps.td
++++ b/bishengir/include/bishengir/Dialect/HFusion/TransformOps/HFusionTransformOps.td
+@@ -147,9 +147,17 @@ def CacheWriteOp : Op<Transform_Dialect, "structured.cache_write", [
+ 
+   let results = (outs TransformHandleTypeInterface:$cached);
+ 
++#ifdef __LLVM_MAJOR_VERSION_24_COMPATIBLE__
++  // LLVM 24 strict properties require every inherent attribute to be bound in
++  // the assembly format or covered by `prop-dict`.
++  let assemblyFormat = [{
++    $targets prop-dict attr-dict `:` functional-type(operands, results)
++  }];
++#else
+   let assemblyFormat = [{
+     $targets attr-dict `:` functional-type(operands, results)
+   }];
++#endif
+ 
+   let extraClassDeclaration = [{
+     ::mlir::DiagnosedSilenceableFailure apply(
+
+diff --git a/bishengir/test/Dialect/HFusion/TransformOps/transform-op-cache-write.mlir b/bishengir/test/Dialect/HFusion/TransformOps/transform-op-cache-write.mlir
+index c2e23ba07..01ab69623 100644
+--- a/bishengir/test/Dialect/HFusion/TransformOps/transform-op-cache-write.mlir
++++ b/bishengir/test/Dialect/HFusion/TransformOps/transform-op-cache-write.mlir
+@@ -66,9 +66,9 @@ func.func @cache_write_output_only(%arg0 : tensor<?xf32>, %dim : index) -> (tens
+ transform.named_sequence @__transform_main(%arg0: !transform.any_op {transform.readonly}) {
+   %0 = transform.structured.match ops{["func.return"]} in %arg0 : (!transform.any_op) -> !transform.any_op
+   %1 = transform.get_operand %0 [0] : (!transform.any_op) -> !transform.any_value
+-  %2 = transform.structured.cache_write %1 {output_only = true} : (!transform.any_value) -> !transform.any_op
++  %2 = transform.structured.cache_write %1 <output_only = true> : (!transform.any_value) -> !transform.any_op
+   %3 = transform.get_operand %0 [1] : (!transform.any_op) -> !transform.any_value
+-  %4 = transform.structured.cache_write %3 {output_only = true} : (!transform.any_value) -> !transform.any_op
++  %4 = transform.structured.cache_write %3 <output_only = true> : (!transform.any_value) -> !transform.any_op
+   transform.yield
+ }
+ }
+@@ -90,7 +90,7 @@ transform.named_sequence @__transform_main(%arg0: !transform.any_op {transform.r
+   %0 = transform.structured.match ops{["func.return"]} in %arg0 : (!transform.any_op) -> !transform.any_op
+   %1 = transform.get_operand %0 [0] : (!transform.any_op) -> !transform.any_value
+   %2 = transform.structured.cache_write %1
+-    {cache_write_to_output_init = true} : (!transform.any_value) -> !transform.any_op
++    <cache_write_to_output_init = true> : (!transform.any_value) -> !transform.any_op
+   transform.yield
+ }
+ }
+@@ -122,10 +122,10 @@ transform.named_sequence @__transform_main(%arg0: !transform.any_op {transform.r
+   %0 = transform.structured.match ops{["func.return"]} in %arg0 : (!transform.any_op) -> !transform.any_op
+   %1 = transform.get_operand %0 [0] : (!transform.any_op) -> !transform.any_value
+   %2 = transform.structured.cache_write %1
+-    {output_only = true, cache_write_to_output_init = true} : (!transform.any_value) -> !transform.any_op
++    <output_only = true, cache_write_to_output_init = true> : (!transform.any_value) -> !transform.any_op
+   %3 = transform.get_operand %0 [1] : (!transform.any_op) -> !transform.any_value
+   %4 = transform.structured.cache_write %3
+-    {output_only = true, cache_write_to_output_init = true} : (!transform.any_value) -> !transform.any_op
++    <output_only = true, cache_write_to_output_init = true> : (!transform.any_value) -> !transform.any_op
+   transform.yield
+ }
+ }
+@@ -148,7 +148,7 @@ transform.named_sequence @__transform_main(%arg0: !transform.any_op {transform.r
+   %0 = transform.structured.match ops{["linalg.elemwise_unary"]} in %arg0 : (!transform.any_op) -> !transform.any_op
+   %1 = transform.get_result %0[0] : (!transform.any_op) -> !transform.any_value
+   %2 = transform.structured.cache_write %1
+-    {output_only = true, cache_write_to_output_init = true} : (!transform.any_value) -> !transform.any_op
++    <output_only = true, cache_write_to_output_init = true> : (!transform.any_value) -> !transform.any_op
+   transform.yield
+  }
+ }
+@@ -178,7 +178,7 @@ transform.named_sequence @__transform_main(%arg0: !transform.any_op {transform.r
+   %0 = transform.structured.match ops{["linalg.elemwise_unary"]} in %arg0 : (!transform.any_op) -> !transform.any_op
+   %1 = transform.get_result %0[0] : (!transform.any_op) -> !transform.any_value
+   %2 = transform.structured.cache_write %1
+-    {output_only = true, cache_write_to_output_init = true} : (!transform.any_value) -> !transform.any_op
++    <output_only = true, cache_write_to_output_init = true> : (!transform.any_value) -> !transform.any_op
+   transform.yield
+  }
+ }
+
+diff --git a/bishengir/lib/Conversion/AscendDPXToHIVMRegbaseIntrins/AscendDPXMathOpsLowering.cpp b/bishengir/lib/Conversion/AscendDPXToHIVMRegbaseIntrins/AscendDPXMathOpsLowering.cpp
+index d38f62607..827022e7c 100644
+--- a/bishengir/lib/Conversion/AscendDPXToHIVMRegbaseIntrins/AscendDPXMathOpsLowering.cpp
++++ b/bishengir/lib/Conversion/AscendDPXToHIVMRegbaseIntrins/AscendDPXMathOpsLowering.cpp
+@@ -141,8 +141,15 @@ LLVM::CallOp emitOrCreateLibCall(OpBuilder &builder, Location loc,
+     func->setAttr(haccAlwaysInlineAttr, builder.getUnitAttr());
+     auto llvmEmitCAttr = LLVM::LLVMDialect::getEmitCWrapperAttrName();
+     func->setAttr(llvmEmitCAttr, builder.getUnitAttr());
++#ifdef __LLVM_MAJOR_VERSION_24_COMPATIBLE__
++    // LLVM 24 removed SymbolTable::getVisibilityAttrName(); visibility now
++    // goes through SymbolOpInterface via SymbolTable::setSymbolVisibility.
++    mlir::SymbolTable::setSymbolVisibility(
++        func, mlir::SymbolTable::Visibility::Private);
++#else
+     func->setAttr(mlir::SymbolTable::getVisibilityAttrName(),
+                   builder.getStringAttr("private"));
++#endif
+     auto ctx = builder.getContext();
+     func->setAttr(mlir::hivm::TFuncCoreTypeAttr::name,
+                   hivm::TFuncCoreTypeAttr::get(ctx, hivm::TFuncCoreType::AIV));
+diff --git a/bishengir/lib/Dialect/AscendDPX/Transforms/DivOptimization.cpp b/bishengir/lib/Dialect/AscendDPX/Transforms/DivOptimization.cpp
+index 5f8509525..520f5d620 100644
+--- a/bishengir/lib/Dialect/AscendDPX/Transforms/DivOptimization.cpp
++++ b/bishengir/lib/Dialect/AscendDPX/Transforms/DivOptimization.cpp
+@@ -70,8 +70,15 @@ static LLVM::CallOp emitOrCreateLibCall(OpBuilder &builder, Location loc,
+     func->setAttr(haccAlwaysInlineAttr, builder.getUnitAttr());
+     auto llvmEmitCAttr = LLVM::LLVMDialect::getEmitCWrapperAttrName();
+     func->setAttr(llvmEmitCAttr, builder.getUnitAttr());
++#ifdef __LLVM_MAJOR_VERSION_24_COMPATIBLE__
++    // LLVM 24 removed SymbolTable::getVisibilityAttrName(); visibility now
++    // goes through SymbolOpInterface via SymbolTable::setSymbolVisibility.
++    mlir::SymbolTable::setSymbolVisibility(
++        func, mlir::SymbolTable::Visibility::Private);
++#else
+     func->setAttr(mlir::SymbolTable::getVisibilityAttrName(),
+                   builder.getStringAttr("private"));
++#endif
+     auto ctx = builder.getContext();
+     func->setAttr(mlir::hivm::TFuncCoreTypeAttr::name,
+                   hivm::TFuncCoreTypeAttr::get(ctx, hivm::TFuncCoreType::AIV));
+diff --git a/bishengir/lib/Dialect/Triton/Transforms/DecomposeFRem.cpp b/bishengir/lib/Dialect/Triton/Transforms/DecomposeFRem.cpp
+index 70feb1b03..8820560a3 100644
+--- a/bishengir/lib/Dialect/Triton/Transforms/DecomposeFRem.cpp
++++ b/bishengir/lib/Dialect/Triton/Transforms/DecomposeFRem.cpp
+@@ -60,8 +60,15 @@ public:
+       func->setAttr(haccAlwaysInlineAttr, builder.getUnitAttr());
+       auto llvmEmitCAttr = LLVM::LLVMDialect::getEmitCWrapperAttrName();
+       func->setAttr(llvmEmitCAttr, builder.getUnitAttr());
++#ifdef __LLVM_MAJOR_VERSION_24_COMPATIBLE__
++      // LLVM 24 removed SymbolTable::getVisibilityAttrName(); visibility now
++      // goes through SymbolOpInterface via SymbolTable::setSymbolVisibility.
++      mlir::SymbolTable::setSymbolVisibility(
++          func, mlir::SymbolTable::Visibility::Private);
++#else
+       func->setAttr(mlir::SymbolTable::getVisibilityAttrName(),
+                     builder.getStringAttr("private"));
++#endif
+       auto ctx = builder.getContext();
+       func->setAttr(
+           mlir::hivm::TFuncCoreTypeAttr::name,
+diff --git a/bishengir/lib/Dialect/Utils/Util.cpp b/bishengir/lib/Dialect/Utils/Util.cpp
+index 74e89c31e..be1e2dbef 100644
+--- a/bishengir/lib/Dialect/Utils/Util.cpp
++++ b/bishengir/lib/Dialect/Utils/Util.cpp
+@@ -1927,8 +1927,15 @@ LLVM::LLVMFuncOp createLLVMFuncDecl(OpBuilder &b, Location loc, StringRef name,
+       hacc::HACCToLLVMIRTranslateAttr::ALWAYS_INLINE);
+   decl->setAttr(haccAlwaysInlineAttr, b.getUnitAttr());
+   decl->setAttr(LLVM::LLVMDialect::getEmitCWrapperAttrName(), b.getUnitAttr());
++#ifdef __LLVM_MAJOR_VERSION_24_COMPATIBLE__
++  // LLVM 24 removed SymbolTable::getVisibilityAttrName(); visibility now
++  // goes through SymbolOpInterface via SymbolTable::setSymbolVisibility.
++  mlir::SymbolTable::setSymbolVisibility(
++      decl, mlir::SymbolTable::Visibility::Private);
++#else
+   decl->setAttr(mlir::SymbolTable::getVisibilityAttrName(),
+                 b.getStringAttr("private"));
++#endif
+   MLIRContext *ctx = decl.getContext();
+   decl->setAttr(mlir::hivm::TFuncCoreTypeAttr::name,
+                 hivm::TFuncCoreTypeAttr::get(ctx, hivm::TFuncCoreType::AIV));

@@ -1217,9 +1217,14 @@ ScalarAtomicRMWCanonicalizer::matchAndRewrite(triton::AtomicRMWOp op,
   auto valTy = RankedTensorType::get({(int64_t)1}, op.getVal().getType());
   auto valSplat =
       rewriter.create<triton::SplatOp>(op.getLoc(), valTy, op.getVal());
-  auto maskTy = RankedTensorType::get({(int64_t)1}, op.getMask().getType());
-  auto maskSplat =
-      rewriter.create<triton::SplatOp>(op.getLoc(), maskTy, op.getMask());
+  // The mask is optional: FoldTruePredicate may strip a constant-true mask from
+  // a scalar atomic, leaving a maskless op. Splat a mask only when present and
+  // forward a null mask to the rebuilt tensor-typed atomic otherwise.
+  Value maskSplat;
+  if (Value mask = op.getMask()) {
+    auto maskTy = RankedTensorType::get({(int64_t)1}, mask.getType());
+    maskSplat = rewriter.create<triton::SplatOp>(op.getLoc(), maskTy, mask);
+  }
 
   auto newAtomicOp = rewriter.create<triton::AtomicRMWOp>(
       op.getLoc(), valTy, op.getAtomicRmwOp(), ptrSplat, valSplat, maskSplat,

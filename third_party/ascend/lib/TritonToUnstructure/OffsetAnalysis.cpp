@@ -1193,7 +1193,7 @@ void parseReshape(triton::ReshapeOp op, const Location &loc,
   parse(op.getSrc(), op.getLoc(), rewriter, offsetMap);
   PtrOffsetInfo info = offsetMap.at(op.getSrc());
   if (!info.getPtr() || !isScalarPointer(info.getPtr()) ||
-      (op.getAllowReorder() && dstType.getEncoding())) {
+      dstType.getEncoding()) {
     // Without a common scalar base (or a fixed lane mapping), keep the
     // actual result pointers. Never choose one lane's base for every lane.
     recordOpaqueTensorPointer(dst, offsetMap);
@@ -1202,17 +1202,12 @@ void parseReshape(triton::ReshapeOp op, const Location &loc,
 
   RewriterBase::InsertionGuard guard(rewriter);
   rewriter.setInsertionPoint(op);
-  if (op.getAllowReorder()) {
-    // Choose the order-preserving realization permitted by allow_reorder.
-    // Remaining pointer users and the derived offset must share this mapping.
-    rewriter.modifyOpInPlace(op, [&] { op->removeAttr("allow_reorder"); });
-  }
   auto offsetType = cast<RankedTensorType>(info.getOffset().getType());
   auto reshapedOffsetType = RankedTensorType::get(
       dstType.getShape(), offsetType.getElementType(), dstType.getEncoding());
   Value offset = rewriter.create<triton::ReshapeOp>(
       op.getLoc(), reshapedOffsetType, info.getOffset(),
-      /*allowReorder=*/false, op.getEfficientLayout());
+      op.getEfficientLayout());
   info.setOffset(offset);
   // Reshaping complete offsets preserves addresses, but the old per-axis
   // structure does not describe the new shape. Scalar-like state must also

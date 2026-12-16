@@ -530,7 +530,7 @@ static void rewriteModule(ModuleOp moduleOp, IRRewriter &rw) {
       auto bc = bumpBoundary(st.getBoundaryCheck());
       rw.create<triton::StoreOp>(loc, liftOpd(st.getPtr()),
                                  liftOpd(st.getValue()), m, bc, st.getCache(),
-                                 st.getEvict());
+                                 st.getEvict(), st.getCachePolicyAttr());
       continue;
     }
 

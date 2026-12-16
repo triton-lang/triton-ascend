@@ -25,6 +25,10 @@ import triton.language as tl
 import pytest
 import test_common
 
+# tl.make_block_ptr/tl.advance removed upstream (9debefe441, #10833); migrate
+# these kernels to the tensor descriptor API.
+pytestmark = pytest.mark.skip(reason="block pointer API removed upstream (9debefe441); use the tensor descriptor API")
+
 
 @triton.jit
 def negative_padding_with_load_kernel(

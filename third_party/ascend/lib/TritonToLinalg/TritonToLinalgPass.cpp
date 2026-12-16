@@ -1528,6 +1528,16 @@ void TritonToLinalgPass::populateTritonToLinalgCanonicalizationPatterns(
   if (this->enableSelectAnalysis) {
     patterns.add<TTOpConverters::SelectCanonicalizer>(patterns.getContext());
   }
+  // tt.annotate only carries optimization hints (e.g. tt.divisibility) that
+  // TritonToStructured already consumed. It is a pure pass-through with no
+  // adapter lowering, so erase it before the module is serialized for the
+  // bishengir toolchain (upstream 3a4e1d6635 emits it even for block
+  // arguments, where the AnnotateOp folder cannot fold it away).
+  patterns.add(+[](triton::AnnotateOp annotateOp,
+                   PatternRewriter &rewriter) -> LogicalResult {
+    rewriter.replaceOp(annotateOp, annotateOp.getSrc());
+    return success();
+  });
 }
 
 void TritonToLinalgPass::populateTritonToLinalgConversionPatterns(
@@ -1579,7 +1589,6 @@ void TritonToLinalgPass::populateTritonToLinalgConversionPatterns(
   patterns.add<TTOpConverters::TransposeConverter>(patterns.getContext());
   patterns.add<TTOpConverters::SplitConverter>(patterns.getContext());
   patterns.add<TTOpConverters::JoinConverter>(patterns.getContext());
-  patterns.add<TTOpConverters::CatConverter>(patterns.getContext());
   patterns.add<TTOpConverters::BitcastConverter>(patterns.getContext());
   patterns.add<TTOpConverters::LoopConverter<scf::ForOp>>(patterns.getContext(),
                                                           PatternBenefit(2));

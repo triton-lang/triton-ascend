@@ -32,8 +32,9 @@
 #include "ir.h" // TritonOpBuilder
 #include "triton/Dialect/Triton/IR/Dialect.h"
 
-#include <pybind11/pybind11.h>
-#include <pybind11/stl.h>
+#include <nanobind/nanobind.h>
+#include <nanobind/stl/string.h>
+#include <nanobind/stl/vector.h>
 
 #include <cstdint>
 #include <limits>
@@ -56,10 +57,10 @@
 #include <vector>
 #endif
 
-namespace py = pybind11;
+namespace py = nanobind;
 using namespace mlir;
 
-void init_triton_ascend_passes_ttir(py::module &&m) {
+void init_triton_ascend_passes_ttir(py::module_ &&m) {
   m.def("add_auto_blockify", [](mlir::PassManager &pm, int autoBlockifySize) {
     AutoBlockifyOptions opts;
     opts.autoBlockifySize = autoBlockifySize;
@@ -456,11 +457,15 @@ runAscendCostModelInProcess(const std::string &mlirText,
 #endif
 
 // Forward declaration for ascend_ir bindings (defined in ascend_ir.cc)
-void init_ascend_ir(py::module &&m);
-void init_buffer_ir(py::module &&m);
+void init_ascend_ir(py::module_ &&m);
+void init_buffer_ir(py::module_ &&m);
 
-void init_triton_ascend(py::module &&m) {
-  py::module_ libtriton = py::module_::import("triton._C.libtriton");
+// Entry point called by upstream python/src/main.cc (INIT_BACKEND(ascend)).
+// Upstream "Switch Python bindings to nanobind" (ec2b08420d) initializes
+// every backend as init_triton_<name>(nanobind::module_&), so this plugin's
+// bindings are now nanobind-based (matching main.cc / ir.cc).
+void init_triton_ascend(nanobind::module_ &m) {
+  py::module_ libtriton = py::module_::import_("triton._C.libtriton");
   init_buffer_ir(libtriton.def_submodule("buffer_ir"));
 
   auto passes = m.def_submodule("passes");

@@ -1249,6 +1249,9 @@ class NPUOptions:
     launch_cooperative_grid: bool = False
     backend_name: str = 'cann'
     instrumentation_mode: str = ""
+    # Accepted for community JIT parity; Ascend has no fp-sanitizer pass,
+    # so the value only participates in the compile cache key.
+    fpsan_homomorphic_casts: bool = False
     enable_graph_optimize: bool = True
     supported_fp8_dtypes: Tuple[str] = ("fp8e5", "fp8e4b15", "fp8e4nv", "fp8e4b8", "fp8e5b16")
     deprecated_fp8_dtypes: Tuple[str] = ()

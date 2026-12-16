@@ -101,9 +101,10 @@ public:
     // 在Triton中，全局内存通常由!tt.ptr类型表示
     // 可以进一步根据地址空间等信息判断
     if (auto ptrType = mlir::dyn_cast<triton::PointerType>(type)) {
-      // 地址空间1通常是全局内存
+      // 全局内存和描述符指针地址空间通常视为全局内存
       // 需要根据具体硬件进行调整
-      return ptrType.getAddressSpace() == 1 || ptrType.getAddressSpace() == 0;
+      return ptrType.getAddressSpace() == triton::PtrAddrSpace::Global ||
+             ptrType.getAddressSpace() == triton::PtrAddrSpace::Descriptor;
     }
     return false;
   }

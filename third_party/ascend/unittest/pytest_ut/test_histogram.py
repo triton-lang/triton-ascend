@@ -52,7 +52,9 @@ def histogram_mask_kernel(x_ptr, z_ptr, n_elements, N: tl.constexpr, BLOCK_SIZE:
 @pytest.mark.parametrize("M", [2048])
 @pytest.mark.parametrize("N", [2])
 @pytest.mark.parametrize("ncore", [1])
-@pytest.mark.parametrize("dtype", ["int32", "int64"])
+# int64 removed: tl.histogram now enforces a 32-bit integer input contract
+# (upstream d59ee53cf4, #10891); int64 raises ValueError at runtime.
+@pytest.mark.parametrize("dtype", ["int32"])
 def test_histogram(M, N, ncore, dtype):
     torch.manual_seed(17)
     x = torch.randint(low=0, high=N, size=(M, ), dtype=eval(f'torch.{dtype}')).npu()
@@ -67,10 +69,16 @@ def test_histogram(M, N, ncore, dtype):
 @pytest.mark.parametrize("M", [2048])
 @pytest.mark.parametrize("N", [2])
 @pytest.mark.parametrize("ncore", [1])
-@pytest.mark.parametrize("dtype", ["uint32", "uint64"])
+@pytest.mark.parametrize("dtype", [
+    "uint32",
+    pytest.param(
+        "uint64", marks=pytest.mark.skip(
+            reason="upstream tl.histogram enforces a 32-bit integer input contract "
+            "(d59ee53cf4, #10891); uint64 raises ValueError on every platform.", )),
+])
 @pytest.mark.skipif(
     not is_compile_on_910_95(triton.runtime.driver.active.get_current_target().arch),
-    reason="uint32/uint64 are only supported on Ascend 950 (A5); A2/A3 load/histogram do not support them.",
+    reason="uint32 histogram is only supported on Ascend 950 (A5); A2/A3 load/histogram do not support it.",
 )
 def test_histogram_uint(M, N, ncore, dtype):
     torch.manual_seed(17)

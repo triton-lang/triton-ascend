@@ -39,20 +39,8 @@ import torch
 import pytest
 import test_common
 
-try:
-    from triton.backends.ascend.utils import is_compile_on_910_95
-except Exception:
-
-    def is_compile_on_910_95(_arch):
-        return False
-
-
-a3_known_boundary_load_issue = pytest.mark.xfail(
-    not is_compile_on_910_95(triton.runtime.driver.active.get_current_target().arch),
-    reason=("Known A3 baseline issue on release/3.2.2-dev: make_block_ptr "
-            "boundary_check + static power-of-two stride"),
-    strict=False,
-)
+block_ptr_removed_issue = pytest.mark.skip(
+    reason="block pointer API removed upstream (9debefe441); use the tensor descriptor API")
 
 # ---------------------------------------------------------------------------
 # 1D: out[i] = in[i * STRIDE]
@@ -300,6 +288,7 @@ def _ref_block_ptr_strided(src_cpu_flat: torch.Tensor, block_m: int, block_n: in
     ("float32", 4, 8, 8, 1),
     ("float16", 8, 16, 16, 1),
 ])
+@pytest.mark.skip(reason="block pointer API removed upstream (9debefe441); use the tensor descriptor API")
 def test_block_ptr_strided(dtype, block_m, block_n, stride_m, stride_n):
     max_offset = (block_m - 1) * stride_m + (block_n - 1) * stride_n + 1
     src = test_common.generate_tensor((max_offset, ), dtype).npu()
@@ -470,6 +459,7 @@ def _ref_block_ptr_scatter(src_cpu: torch.Tensor, block_m: int, block_n: int, st
     ("float32", 4, 8, 8, 1),
     ("float16", 8, 16, 16, 1),
 ])
+@pytest.mark.skip(reason="block pointer API removed upstream (9debefe441); use the tensor descriptor API")
 def test_block_ptr_strided_scatter(dtype, block_m, block_n, stride_m, stride_n):
     src = test_common.generate_tensor((block_m, block_n), dtype).npu()
     out_numel = (block_m - 1) * stride_m + (block_n - 1) * stride_n + 1
@@ -557,15 +547,15 @@ def _ref_boundary_load(src_cpu_flat, parent_m, parent_n, stride_m, stride_n, blo
 
 @pytest.mark.parametrize("dtype,parent_m,parent_n,stride_m,stride_n,block_m,block_n,pad_nan", [
     # V1.5 hit: PAD_ZERO, stride_n=4, block exceeds parent
-    pytest.param("float32", 5, 3, 12, 4, 8, 8, False, marks=a3_known_boundary_load_issue),
+    pytest.param("float32", 5, 3, 12, 4, 8, 8, False, marks=block_ptr_removed_issue),
     # V1.5 hit: PAD_ZERO, stride_n=3, block partially out-of-bounds
-    pytest.param("float32", 7, 5, 15, 3, 8, 8, False, marks=a3_known_boundary_load_issue),
+    pytest.param("float32", 7, 5, 15, 3, 8, 8, False, marks=block_ptr_removed_issue),
     # V1.5 hit: PAD_NAN (float)
-    pytest.param("float32", 5, 3, 12, 4, 8, 8, True, marks=a3_known_boundary_load_issue),
+    pytest.param("float32", 5, 3, 12, 4, 8, 8, True, marks=block_ptr_removed_issue),
     # V1.5 hit: float16
-    pytest.param("float16", 5, 5, 20, 4, 8, 8, False, marks=a3_known_boundary_load_issue),
+    pytest.param("float16", 5, 5, 20, 4, 8, 8, False, marks=block_ptr_removed_issue),
     # OOB only on last axis: block fully fits axis 0
-    pytest.param("float32", 8, 3, 12, 4, 8, 8, False, marks=a3_known_boundary_load_issue),
+    pytest.param("float32", 8, 3, 12, 4, 8, 8, False, marks=block_ptr_removed_issue),
 ])
 def test_block_ptr_boundary_load(dtype, parent_m, parent_n, stride_m, stride_n, block_m, block_n, pad_nan):
     # in buffer covers all valid (i, j) where i < parent_m, j < parent_n.
@@ -674,6 +664,7 @@ def kernel_chunk_local_cumsum(
     ("float32", 2, 512, 4, 64),
     ("float16", 4, 1024, 8, 128),
 ])
+@pytest.mark.skip(reason="block pointer API removed upstream (9debefe441); use the tensor descriptor API")
 def test_chunk_local_cumsum_scalar_base(dtype, B, T, H, chunk_size):
     """Verify scalar-AddPtr-base make_block_ptr path produces correct results."""
     torch_dtype = eval("torch." + dtype)

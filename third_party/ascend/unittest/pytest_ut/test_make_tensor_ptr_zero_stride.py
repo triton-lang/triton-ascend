@@ -138,6 +138,7 @@ def _check_close(actual: torch.Tensor, expected: torch.Tensor, tag: str):
     )
 
 
+@pytest.mark.skip(reason="block pointer API removed upstream (9debefe441); use the tensor descriptor API")
 def test_zero_stride_make_block_ptr_load():
     BLOCK_M, BLOCK_N, BLOCK_K = 4, 16, 16
 

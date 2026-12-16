@@ -68,9 +68,9 @@ pip install -e .
     ```bash
     git clone --no-checkout https://github.com/llvm/llvm-project.git
     cd llvm-project
-    git checkout 62b7cf9623fc310525f39ed69aaecc318a909731
-    wget https://raw.githubusercontent.com/triton-lang/triton-ascend/main/third_party/ascend/patch/llvm_patch_62b7cf9.patch
-    git apply llvm_patch_62b7cf9.patch
+    git checkout 18f9e623e4c891ba31ff817c07197707ac9bc593
+    wget https://raw.githubusercontent.com/triton-lang/triton-ascend/main/third_party/ascend/patch/llvm_patch_18f9e62.patch
+    git apply llvm_patch_18f9e62.patch
     ```
 
 2. **构建LLVM**：路径`/path/llvm-install`为用户规划的LLVM安装路径，需根据实际调整；路径`{PATH_TO}`为第一步中检出LLVM源码的路径。

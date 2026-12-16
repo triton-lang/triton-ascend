@@ -1,4 +1,6 @@
 #include "mlir/Analysis/SliceAnalysis.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Types.h"
@@ -31,9 +33,9 @@ namespace {
 //  %lhs, %rhs = tt.split %t
 //
 // becomes
-//  %o0   = ttng.tmem_subslice %o { N = 0   }
+//  %o0   = ttng.tmem_subslice %o { offset = 0 }
 //  %lhs  = ttng.tmem_load     %o0
-//  %o1   = ttng.tmem_subslice %o { N = 128 }
+//  %o1   = ttng.tmem_subslice %o { offset = 128 }
 //  %rhs  = ttng.tmem_load     %o1
 //
 // and if %lhs / %rhs are split again through the same reshape->trans->split
@@ -114,7 +116,7 @@ public:
         [&](int64_t nOffset) -> std::pair<TMEMLoadOp, ttg::ConvertLayoutOp> {
       // Generate the subslice op.
       Value subSlice = TMEMSubSliceOp::create(rewriter, tmemLoad.getLoc(), tmem,
-                                              nOffset, splitNSize);
+                                              nOffset, splitNSize, 1);
 
       // Choose a layout compatible with the slice size.
       gpu::MemDescType subSliceType =
@@ -183,7 +185,8 @@ public:
     Value truePred = arith::ConstantOp::create(b, loc, b.getBoolAttr(true));
 
     auto createSlice = [&](TypedValue<RankedTensorType> input, int offset) {
-      auto subSlice = TMEMSubSliceOp::create(b, loc, tmem, offset, splitNSize);
+      auto subSlice =
+          TMEMSubSliceOp::create(b, loc, tmem, offset, splitNSize, 1);
       auto distLayout =
           nvidia_gpu::getDefaultLayoutForTmemLdSt(subSlice.getType(), numWarps);
       auto newType = input.getType().cloneWithEncoding(distLayout);

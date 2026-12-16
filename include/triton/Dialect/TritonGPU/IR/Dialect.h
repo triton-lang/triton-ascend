@@ -1,8 +1,6 @@
 #ifndef TRITON_DIALECT_TRITONGPU_IR_DIALECT_H_
 #define TRITON_DIALECT_TRITONGPU_IR_DIALECT_H_
 
-#include "mlir/Dialect/GPU/IR/GPUDialect.h"
-#include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/Dialect.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
@@ -13,6 +11,7 @@
 #include "triton/Dialect/TritonGPU/IR/Traits.h"
 #include "triton/Dialect/TritonGPU/IR/Types.h"
 
+#include <type_traits>
 #include <unordered_map>
 
 namespace mlir {
@@ -48,6 +47,7 @@ namespace mlir::triton::gpu {
 
 constexpr static char AttrMaxRegistersName[] = "ttg.maxnreg";
 constexpr static char AttrNumWarpsName[] = "ttg.num-warps";
+constexpr static char AttrWarpIdOffsetName[] = "ttg.warp-id-offset";
 constexpr static char AttrNumCTAsName[] = "ttg.num-ctas";
 constexpr static char AttrTargetName[] = "ttg.target";
 constexpr static char AttrNumThreadsPerWarp[] = "ttg.threads-per-warp";
@@ -96,10 +96,54 @@ using LinearEncodingCache = Cache<CacheKey, LinearEncodingAttr>;
 #include "triton/Dialect/TritonGPU/IR/Ops.h.inc"
 
 namespace mlir::triton::gpu {
+// A synchronous transfer preserves logical coordinates between registers
+// and shared memory. Stores can also write replicas in other CTAs.
+struct LocalLoadStore {
+  MemDescType memTy;
+  RankedTensorType regTy;
+  bool isStore;
+
+  static std::optional<LocalLoadStore> create(Operation *op);
+  bool operator==(const LocalLoadStore &) const = default;
+};
+
 struct SharedMemory : public SideEffects::Resource::Base<SharedMemory> {
   StringRef getName() const final { return "<SharedMemory>"; }
   SideEffects::Resource *getParent() const override { return nullptr; }
 };
+
+class SharedMemoryEffect {
+public:
+  SharedMemoryEffect(std::nullptr_t) : effect(nullptr) {}
+  explicit SharedMemoryEffect(const MemoryEffects::EffectInstance *effect)
+      : effect(effect) {}
+
+  explicit operator bool() const { return effect != nullptr; }
+
+  static bool classof(const MemoryEffects::EffectInstance *effect) {
+    return isa<SharedMemory>(effect->getResource()) &&
+           isa_and_present<SharedKindAttr>(effect->getParameters());
+  }
+
+  SharedKind getKind() const {
+    return cast<SharedKindAttr>(effect->getParameters()).getValue();
+  }
+
+private:
+  const MemoryEffects::EffectInstance *effect;
+};
+
+template <typename Effect, typename ValueT>
+MemoryEffects::EffectInstance makeShared(ValueT value, SharedKind kind) {
+  Value effectValue;
+  if constexpr (std::is_same_v<ValueT, OpOperand *>)
+    effectValue = value->get();
+  else
+    effectValue = value;
+  return {Effect::get(), value,
+          SharedKindAttr::get(effectValue.getContext(), kind),
+          SharedMemory::get()};
+}
 
 // Returns true iff every non-broadcast basis of `ll`, after flattening in and
 // out dimensions, maps to a single power-of-2 in the flattened output.
@@ -142,6 +186,10 @@ SmallVector<unsigned> getElemsPerThread(Type type);
 
 FailureOr<RankedTensorType> inferFp4ToFpResultType(RankedTensorType srcType,
                                                    Type elemType, int32_t axis,
+                                                   std::optional<Location> loc);
+
+FailureOr<RankedTensorType> inferFpToFp4ResultType(RankedTensorType srcType,
+                                                   int32_t axis,
                                                    std::optional<Location> loc);
 
 // Returns the number of warps per CTA that have access to non-replicated
@@ -249,13 +297,26 @@ std::optional<CGAEncodingAttr> parseCGAAttr(AsmParser &parser, Attribute attr,
 
 void printCGAAttr(AsmPrinter &printer, CGAEncodingAttr layout);
 
+// Return the CGA factor if layout = CTA * CGA, preserving broadcast block bits.
+// Pass a shape-instantiated layout when querying a tensor's CTA distribution.
+FailureOr<CGAEncodingAttr>
+maybeLinearToCGAEncodingAttr(const LinearLayout &layout);
+
 CGAEncodingAttr getCGALayout(Attribute layout);
+
+// Projects the CGA layout of a dot accumulator onto operand `opIdx`.
+CGAEncodingAttr inferDotOperandCGALayout(CGAEncodingAttr accCGALayout,
+                                         int opIdx);
+
+// Derives the CGA layout of the scale for dot operand `opIdx`. For operand A,
+// the scale shares the same CGA layout. For operand B, the last two dimensions
+// are swapped.
+CGAEncodingAttr
+inferDotScaleCGALayoutFromOperand(CGAEncodingAttr operandCGALayout, int opIdx);
 
 SmallVector<unsigned> getCTAsPerCGA(Attribute layout);
 
-SmallVector<unsigned> getCTASplitNum(Attribute layout);
-
-SmallVector<unsigned> getCTAOrder(Attribute layout);
+SmallVector<unsigned> getCTASplitNum(Attribute layout, ArrayRef<int64_t> shape);
 
 // Returns the "logical" shape per CTA.
 // When shape and CTASplitNum have different number of dimensions, we assume
@@ -269,12 +330,21 @@ SmallVector<int64_t> getShapePerCTA(ArrayRef<unsigned> CTASplitNum,
 SmallVector<int64_t> getShapePerCTA(Attribute layout, ArrayRef<int64_t> shape);
 SmallVector<int64_t> getShapePerCTA(Type type);
 
-// Returns the shape per CTA, which is "physically" allocated.
-// Such shapes may be bigger than the logical one due to, for example, padding
-// in shared memory.
-SmallVector<int64_t> getAllocationShapePerCTA(Attribute layout,
-                                              ArrayRef<int64_t> shape);
-SmallVector<int64_t> getAllocationShapePerCTA(Type type);
+// Returns the layout-ranked suffix, dropping a leading pipelining dimension.
+template <typename T>
+ArrayRef<T> dropPipeliningDim(ArrayRef<T> shape, Attribute layout) {
+  return shape.take_back(cast<LayoutEncodingTrait>(layout).getRank());
+}
+
+// Returns the number of elements per CTA in the allocation's linear address
+// space. This does not include padding introduced by padded shared layouts.
+// Leading pipelining dimensions count full allocation stages, including any
+// gaps between visible subslices of consecutive stages.
+// If allocShape is provided, shape may describe a subslice of that allocation.
+// For a pipelined slice, it computes the length of the smallest (perhaps
+// non-contiguous) run from its first element to its last element.
+int64_t getAllocationElems(Attribute layout, ArrayRef<int64_t> shape,
+                           ArrayRef<int64_t> allocShape = {});
 
 unsigned getNumCTAs(Attribute layout);
 
@@ -294,9 +364,6 @@ SmallVector<unsigned> getMatrixOrder(unsigned rank, bool rowMajor);
 // dimension.
 SmallVector<unsigned> getOrderForDotOperand(unsigned opIdx, unsigned rank,
                                             bool kContig);
-
-// Return true if \p cat would be valid with result encoding \p targetEncoding.
-bool isLegalCatEncoding(CatOp cat, Attribute targetEncoding);
 
 // Return true if a view between the two types cannot be implemented as a no-op.
 bool isExpensiveView(ArrayRef<int64_t> srcShape, Attribute srcEncoding,
@@ -344,6 +411,9 @@ bool areLayoutsEquivalent(ArrayRef<int64_t> shape, LayoutEncodingTrait lhs,
 // Return true if the innermost numElems are contiguous.
 bool isInnermostContiguous(MemDescType type, unsigned numElems);
 
+// Return true for a full buffer with rank-one swizzled_shared(1, 1, 1).
+bool isContiguousSharedMemoryLayout(MemDescType type);
+
 LinearLayout inferReshapeLinearLayout(TensorOrMemDesc srcTy,
                                       ArrayRef<int64_t> dstShape);
 
@@ -366,6 +436,9 @@ SmallVector<int64_t> getTMABlockShape(ArrayRef<int64_t> shapePerCTA,
 // Verify the types of operations that operate on memory.
 LogicalResult verifyMemoryOpTypes(Operation *op, ShapedType srcTy,
                                   ShapedType dstTy);
+// For shared-memory operands, check that the subview origin cannot change CTAs.
+LogicalResult verifyLocalSharedSubview(Operation *op, Type type,
+                                       StringRef role);
 // Verify a memory allocation operation.
 LogicalResult verifyAllocOp(Operation *op, Value src, MemDescType dstTy);
 /// Returns the size in bytes of a scalar type when stored in shared memory.
@@ -385,5 +458,14 @@ bool isPaddedEncoding(Attribute encoding);
 unsigned getMinInterval(Attribute encoding);
 
 } // namespace mlir::triton::gpu
+
+namespace llvm {
+template <typename T>
+struct CastInfo<
+    mlir::triton::gpu::SharedMemoryEffect, T *,
+    std::enable_if_t<std::is_same_v<std::remove_const_t<T>,
+                                    mlir::MemoryEffects::EffectInstance>>>
+    : ValueFromPointerCast<mlir::triton::gpu::SharedMemoryEffect, T> {};
+} // namespace llvm
 
 #endif // TRITON_DIALECT_TRITONGPU_IR_DIALECT_H_

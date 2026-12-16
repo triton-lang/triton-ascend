@@ -36,7 +36,9 @@
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 
 #include "third_party/amd/include/Dialect/TritonAMDGPU/IR/Dialect.h"
-#include "triton/Analysis/Membar.h"
+#include "triton/Analysis/BufferIndexAnalysis.h"
+#include "triton/Analysis/Membar/SmemModel.h"
+#include "triton/Analysis/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Attributes.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 
@@ -53,34 +55,48 @@ namespace mlir::triton {
 
 namespace {
 
-// Construct a virtual block describing a pipeline cluster's buffer R/W set.
-// Walks recursively so that LDS effects inside nested non-loop regions
-// (scf.if / tt.reduce / tt.scan / etc.) are accounted for.  Loops (scf.for /
-// scf.while) cannot legally appear inside a cluster, so this walk never has
-// to reason about iteration-multiplied effects.
-static BlockInfo buildBlockInfoFromBlock(Block *block, Allocation *allocation) {
-  BlockInfo info;
-  block->walk([&](MemoryEffectOpInterface mei) {
-    Operation *op = mei.getOperation();
-    SmallVector<SideEffects::EffectInstance<MemoryEffects::Effect>> effs;
-    mei.getEffects(effs);
-    for (auto &eff : effs) {
-      Value v = eff.getValue();
-      if (!v)
+// Warp pipelines use allocator intervals before buffer-region analysis.
+struct StageAccess {
+  triton::membar::SMemAccess access;
+  Interval<size_t> interval;
+};
+using StageAccesses = SmallVector<StageAccess, 0>;
+
+static StageAccesses getStageAccesses(Block *block, Allocation &allocation,
+                                      BufferIndexAnalysis &indices) {
+  using triton::membar::SMemAccess;
+  StageAccesses accesses;
+  // Walk recursively to include LDS effects inside nested regions.
+  // Pipeline stages cannot contain loops, so each access belongs to the
+  // same dynamic iteration.
+  block->walk([&](Operation *op) {
+    for (const auto &effect : triton::getMemoryAccesses(op)) {
+      if (!effect.isShared())
         continue;
-      for (auto bufId : allocation->getAllBufferIdsWithAliases(v)) {
-        if (bufId == Allocation::InvalidBufferId)
-          continue;
-        auto interval = allocation->getAllocatedInterval(bufId);
-        auto slice = AllocationSlice(v, interval, bufId);
-        if (isa<MemoryEffects::Write>(eff.getEffect()))
-          info.syncWriteSlices[slice].insert(op);
-        else if (isa<MemoryEffects::Read>(eff.getEffect()))
-          info.syncReadSlices[slice].insert(op);
-      }
+      // A stage yield can forward the slot. Subslice coordinates still
+      // describe the original view.
+      auto access = SMemAccess::fromDescriptor(
+          op, effect, indices.getRelativeAddress(effect.value));
+      for (auto id : allocation.getAllBufferIdsWithAliases(effect.value))
+        if (id != Allocation::InvalidBufferId)
+          accesses.push_back({access, allocation.getAllocatedInterval(id)});
     }
   });
-  return info;
+  return accesses;
+}
+
+static bool hasConflict(ArrayRef<StageAccess> before,
+                        ArrayRef<StageAccess> after, Allocation &allocation,
+                        bool crossesBackedge = false) {
+  // A descriptor can change between iterations. Use relative disjointness
+  // only for pairs that stay in the same iteration.
+  for (const auto &a : before)
+    for (const auto &b : after)
+      if (a.interval.intersects(b.interval) &&
+          a.access.conflicts(b.access, triton::AMD::membarFilter, allocation,
+                             crossesBackedge))
+        return true;
+  return false;
 }
 
 // Pre-existing barrier/wait ops that may legally appear at cluster
@@ -88,9 +104,17 @@ static BlockInfo buildBlockInfoFromBlock(Block *block, Allocation *allocation) {
 // isPipelineIgnorable in WarpPipeliner.cpp plus the ROCDL-lowered forms that
 // can appear after intermediate passes.
 static bool isWarpPipelineIgnorableBarrier(Operation *op) {
-  return isa<ROCDL::BarrierOp, gpu::BarrierOp, triton::gpu::AsyncWaitOp,
-             triton::amdgpu::AsyncWaitOp, triton::amdgpu::AsyncTDMWait,
+  return isa<ROCDL::BarrierOp, gpu::BarrierOp, triton::gpu::BarrierOp,
+             triton::gpu::AsyncWaitOp, triton::amdgpu::AsyncWaitOp,
+             triton::amdgpu::AsyncTDMWait,
              triton::amdgpu::AsyncTDMIntrinsicWait>(op);
+}
+
+// True if `op` reads or writes memory (a load / store / async-copy).
+static bool readsOrWritesMemory(Operation *op) {
+  auto mei = dyn_cast<MemoryEffectOpInterface>(op);
+  return mei && (mei.hasEffect<MemoryEffects::Read>() ||
+                 mei.hasEffect<MemoryEffects::Write>());
 }
 
 // True if `exec` is a stage created by the warp-pipeline frontend.
@@ -121,7 +145,7 @@ static LogicalResult validatePipelinedForBody(scf::ForOp forOp) {
             "non-warp-pipeline scf.execute_region inside pipelined_for body");
       ++numClusters;
     } else if (isWarpPipelineIgnorableBarrier(&op)) {
-      if (existingBarrierMap.count(numClusters))
+      if (existingBarrierMap.contains(numClusters))
         return op.emitError("multiple pre-existing barriers between pipeline "
                             "stages; insert a dummy stage instead");
       existingBarrierMap[numClusters] = &op;
@@ -136,7 +160,8 @@ static LogicalResult validatePipelinedForBody(scf::ForOp forOp) {
   if (numClusters < 2)
     return forOp.emitError(
         "pipelined_for body must contain at least two pipeline stages");
-  if (existingBarrierMap.count(0) && existingBarrierMap.count(numClusters))
+  if (existingBarrierMap.contains(0) &&
+      existingBarrierMap.contains(numClusters))
     return forOp.emitError("pipelined_for body has both top-of-loop and "
                            "bottom-of-loop pre-existing barriers");
   return success();
@@ -196,7 +221,7 @@ static LogicalResult validatePipelinedForBody(scf::ForOp forOp) {
 //   Walking by increasing distance ensures the shorter-range LOCAL
 //   barriers we just placed are visible when checking longer-range pairs,
 //   skipping many redundant placements.
-static void analyzePipelineDependencies(ArrayRef<BlockInfo> clusterInfo,
+static void analyzePipelineDependencies(ArrayRef<StageAccesses> clusterInfo,
                                         SmallVectorImpl<bool> &bars,
                                         Allocation *allocation, bool circular) {
   const int N = clusterInfo.size();
@@ -228,8 +253,8 @@ static void analyzePipelineDependencies(ArrayRef<BlockInfo> clusterInfo,
       const int barrierLoc = (dist == 1) ? dst : wrap(dst - 1);
       if (isCovered(src, barrierLoc))
         continue;
-      if (!clusterInfo[src].isIntersected(
-              clusterInfo[dst], mlir::triton::AMD::membarFilter, allocation))
+      if (!hasConflict(clusterInfo[src], clusterInfo[dst], *allocation,
+                       /*crossesBackedge=*/src + dist >= N))
         continue;
       bars[barrierLoc] = true;
       LDBG("cluster " << src << " need fence to " << dst
@@ -238,13 +263,37 @@ static void analyzePipelineDependencies(ArrayRef<BlockInfo> clusterInfo,
   }
 }
 
-static void emitClusterBarrier(OpBuilder &r, Location loc, bool needLocal) {
-  ROCDL::SchedBarrier::create(r, loc, 0);
+// warp_pipeline_stage(delay=N): N idle cycles at the head of the stage, as
+// s_nops between the cluster barrier and the sched_barrier that closes it, so
+// the machine scheduler cannot pull any of the stage's instructions above
+// them. s_nop N idles N + 1 cycles; the two-wave pipelines this is tuned on
+// use runs of s_nop 7.
+static int64_t getStageDelay(Operation *clusterOp) {
+  if (!clusterOp)
+    return 0;
+  if (auto attr =
+          clusterOp->getAttrOfType<IntegerAttr>("triton.warp_pipeline.delay"))
+    return attr.getInt();
+  return 0;
+}
+
+static void emitStageDelay(OpBuilder &b, Location loc, int64_t delay) {
+  for (int64_t left = delay; left > 0;) {
+    int64_t n = std::min<int64_t>(left, 8);
+    ROCDL::SNopOp::create(b, loc, b.getI16IntegerAttr(n - 1));
+    left -= n;
+  }
+}
+
+static void emitClusterBarrier(OpBuilder &r, Location loc, bool needLocal,
+                               int64_t delay = 0) {
+  ROCDL::SchedBarrier::create(r, loc, ROCDL::SchedGroupMask::none);
   if (needLocal)
     mlir::triton::gpu::BarrierOp::create(r, loc, triton::gpu::AddrSpace::Local);
   else
     ROCDL::SBarrierOp::create(r, loc);
-  ROCDL::SchedBarrier::create(r, loc, 0);
+  emitStageDelay(r, loc, delay);
+  ROCDL::SchedBarrier::create(r, loc, ROCDL::SchedGroupMask::none);
 }
 
 static void emitClusterPriority(OpBuilder &r, Location loc,
@@ -258,19 +307,58 @@ static void emitClusterPriority(OpBuilder &r, Location loc,
   }
 }
 
-// Wrap a pre-existing barrier op (e.g. async_wait) with sched_barriers so the
-// backend scheduler cannot move ops across it, and emit the cluster's
-// priority just before the barrier.  Used in place of inserting a fresh
-// cluster barrier when one already exists at the cluster boundary.
+// Fence a pre-existing cluster-boundary barrier or wait and emit the cluster's
+// priority before it. Group waits also need an explicit local rendezvous.
 static void wrapExistingBarrier(OpBuilder &b, Location loc,
                                 Operation *clusterOp,
-                                Operation *existingBarrier,
-                                bool anyHasPriority) {
+                                Operation *existingBarrier, bool anyHasPriority,
+                                bool emitPriority = true) {
   b.setInsertionPoint(existingBarrier);
-  emitClusterPriority(b, loc, clusterOp, anyHasPriority);
-  ROCDL::SchedBarrier::create(b, loc, 0);
+  if (emitPriority)
+    emitClusterPriority(b, loc, clusterOp, anyHasPriority);
+  ROCDL::SchedBarrier::create(b, loc, ROCDL::SchedGroupMask::none);
   b.setInsertionPointAfter(existingBarrier);
-  ROCDL::SchedBarrier::create(b, loc, 0);
+  // Group waits lower to per-thread completion waits. Place the rendezvous
+  // here so Membar cannot defer it into the next stage. The trailing scheduling
+  // fence also prevents ScheduleMembar from moving it to a global-load use.
+  if (isa<triton::gpu::AsyncWaitOp, triton::amdgpu::AsyncWaitOp>(
+          existingBarrier))
+    triton::gpu::BarrierOp::create(b, loc, triton::gpu::AddrSpace::Local);
+  emitStageDelay(b, loc, getStageDelay(clusterOp));
+  ROCDL::SchedBarrier::create(b, loc, ROCDL::SchedGroupMask::none);
+}
+
+static bool hasDotOp(Block *block) {
+  bool foundDot = false;
+  block->walk([&](triton::DotOp) {
+    foundDot = true;
+    return WalkResult::interrupt();
+  });
+  return foundDot;
+}
+
+// On CDNA4 four-stage pingpong attention kernels benefit from placing the
+// cluster-0 wraparound barrier at the loop head, while keeping the `setprio` at
+// section ends.  We limit this to matching on CDNA4 without explicit barrier
+// placement in the source, and with the four-stage pingpong design.
+static bool shouldPlaceBackedgeBarrierAtHead(
+    triton::amdgpu::ISAFamily isaFamily, ArrayRef<Operation *> clusterOps,
+    ArrayRef<Block *> clusterBlocks, ArrayRef<bool> bars, bool hasTopBarrier,
+    bool hasBottomBarrier) {
+  if (isaFamily != triton::amdgpu::ISAFamily::CDNA4 || hasTopBarrier ||
+      hasBottomBarrier || clusterOps.size() != 4 || bars.empty() || !bars[0])
+    return false;
+
+  for (auto [i, clusterOp] : llvm::enumerate(clusterOps)) {
+    auto priority =
+        clusterOp->getAttrOfType<IntegerAttr>("triton.warp_pipeline.priority");
+    int expectedPriority = (i % 2 == 0) ? 0 : 1;
+    if (!priority || priority.getInt() != expectedPriority)
+      return false;
+    if (expectedPriority == 0 && !hasDotOp(clusterBlocks[i]))
+      return false;
+  }
+  return true;
 }
 
 // Emit pre-barrier, thread-ID partitioning, and phase-shift cond_barrier.
@@ -300,7 +388,11 @@ emitPipelinePrelude(OpBuilder &b, Location loc, int threadsPerPipelineGroup) {
 
 // Emit priority reset and reconverge cond_barrier after a pipeline.
 static void emitPipelinePostlude(OpBuilder &b, Location loc,
-                                 bool anyHasPriority, Value warpLow) {
+                                 bool anyHasPriority, Value warpLow,
+                                 bool emitPostludeBarrier = false,
+                                 bool needLocal = false) {
+  if (emitPostludeBarrier)
+    emitClusterBarrier(b, loc, needLocal);
   if (anyHasPriority)
     ROCDL::SetPrioOp::create(b, loc, 0);
   mlir::triton::amdgpu::CondBarrierOp::create(b, loc, warpLow);
@@ -309,10 +401,12 @@ static void emitPipelinePostlude(OpBuilder &b, Location loc,
 class ConvertPipelinedForPattern : public OpRewritePattern<scf::ForOp> {
 public:
   ConvertPipelinedForPattern(MLIRContext *ctx, ModuleAllocation &moduleAlloc,
-                             int threadsPerPipelineGroup)
+                             int threadsPerPipelineGroup,
+                             triton::amdgpu::ISAFamily isaFamily)
       : OpRewritePattern<scf::ForOp>(ctx, /*benefit=*/2),
         moduleAllocation(moduleAlloc),
-        threadsPerPipelineGroup(threadsPerPipelineGroup) {}
+        threadsPerPipelineGroup(threadsPerPipelineGroup), isaFamily(isaFamily) {
+  }
 
   LogicalResult matchAndRewrite(scf::ForOp forOp,
                                 PatternRewriter &rewriter) const override {
@@ -364,9 +458,10 @@ private:
       }
     }
 
-    SmallVector<BlockInfo> clusterInfo;
+    BufferIndexAnalysis bufferIndex(forOp->getParentOfType<triton::FuncOp>());
+    SmallVector<StageAccesses> clusterInfo;
     for (auto cb : clusterBlocks)
-      clusterInfo.push_back(buildBlockInfoFromBlock(cb, allocation));
+      clusterInfo.push_back(getStageAccesses(cb, *allocation, bufferIndex));
     int numClusters = clusterInfo.size();
 
     // Check if any cluster has explicit priority.
@@ -377,9 +472,9 @@ private:
 
     // Normally, we don't expect a pipelined loop begins with a barrier
     // but sometimes required by memory prefetching pattern.
-    auto topBar = existingBarrierMap.find(0);
     auto bottomBar = existingBarrierMap.find(numClusters);
-    bool hasTopBarrier = topBar != existingBarrierMap.end();
+    bool hasTopBarrier = existingBarrierMap.contains(0);
+    bool hasBottomBarrier = bottomBar != existingBarrierMap.end();
     if (bottomBar != existingBarrierMap.end()) {
       // validatePipelinedForBody guarantees we cannot have both top and
       // bottom barriers, so rotating bottom -> 0 is unambiguous.
@@ -392,6 +487,9 @@ private:
     // 3. Circular dependency analysis (wrap-around for loop pipelines).
     analyzePipelineDependencies(clusterInfo, bars, allocation,
                                 /*circular=*/true);
+    if (shouldPlaceBackedgeBarrierAtHead(isaFamily, clusterOps, clusterBlocks,
+                                         bars, hasTopBarrier, hasBottomBarrier))
+      hasTopBarrier = true;
 
     // 4. Materializing final cluster-scope barriers.  For each cluster index:
     //  • If there is a pre-existing barrier at that location, we wrap it with
@@ -405,48 +503,159 @@ private:
     //    the first cluster barrier must be inserted just before the loop’s
     //    terminator, forming the wrap-around dependency.
     for (int i = 0; i < numClusters; i++) {
-      if (i == 0 && !hasTopBarrier) {
-        // Prime the first iteration's priority.  The loop-carried cluster-0
-        // barrier sits at the bottom of the loop body, so it only controls
-        // the next iteration.
+      if (i == 0) {
+        // Prime the first iteration's priority.  Subsequent iterations switch
+        // to cluster 0 at the loop tail.
         b.setInsertionPoint(forOp);
         emitClusterPriority(b, loc, clusterOps[i], anyHasPriority);
       }
 
-      if (auto exBar = existingBarrierMap.find(i);
-          exBar != existingBarrierMap.end()) {
-        // FIXME: If bars[i] is true, wrapping a non-LOCAL pre-existing
-        // barrier is not enough to satisfy LDS ordering.  For now we rely on
-        // the producer to place such barriers only where no local fence is
-        // needed.
-        wrapExistingBarrier(b, loc, clusterOps[i], exBar->second,
-                            anyHasPriority);
-      } else {
-        b.setInsertionPoint(clusterOps[i]);
-        // The first one wraps back to the last of the loop
-        if (i == 0 && !hasTopBarrier) {
-          // inserts just before yield (=End of the loop).
+      bool emitPriorityAtBoundary = true;
+      if (i == 0) {
+        if (hasTopBarrier) {
+          // The top barrier represents the loop backedge, so keep cluster-0
+          // priority at the loop tail for the next iteration.
+          b.setInsertionPoint(terminatorOp);
+          emitClusterPriority(b, loc, clusterOps[i], anyHasPriority);
+          b.setInsertionPoint(clusterOps[i]);
+          emitPriorityAtBoundary = false;
+        } else {
+          // Insert just before yield (= end of the loop).
           b.setInsertionPoint(terminatorOp);
         }
-        emitClusterPriority(b, loc, clusterOps[i], anyHasPriority);
-        emitClusterBarrier(b, loc, /*needLocal=*/bars[i]);
+      } else {
+        b.setInsertionPoint(clusterOps[i]);
+      }
+
+      if (auto exBar = existingBarrierMap.find(i);
+          exBar != existingBarrierMap.end()) {
+        // FIXME: Non-LOCAL barriers other than group waits do not acquire
+        // a local fence in wrapExistingBarrier. They must occur only where
+        // bars[i] is false.
+        wrapExistingBarrier(b, loc, clusterOps[i], exBar->second,
+                            anyHasPriority, emitPriorityAtBoundary);
+      } else {
+        if (emitPriorityAtBoundary)
+          emitClusterPriority(b, loc, clusterOps[i], anyHasPriority);
+        emitClusterBarrier(b, loc, /*needLocal=*/bars[i],
+                           getStageDelay(clusterOps[i]));
       }
     }
 
     // 5. Post-loop priority reset and reconverge.
     b.setInsertionPointAfter(forOp);
-    emitPipelinePostlude(b, loc, anyHasPriority, warpLow);
+    bool emitPostludeBarrier = hasTopBarrier;
+    emitPipelinePostlude(b, loc, anyHasPriority, warpLow, emitPostludeBarrier,
+                         /*needLocal=*/bars[0]);
   }
 
   ModuleAllocation &moduleAllocation;
   int threadsPerPipelineGroup;
+  triton::amdgpu::ISAFamily isaFamily;
 };
+
+// ---------------------------------------------------------------------------
+// warp_pipeline_stage(schedule_hint="mfma-valu"): the stage check and the
+// marker for the MFMA <-> VALU co-execution pass (MFMAVALUSchedule.cpp).
+// ---------------------------------------------------------------------------
+
+// What an op of a hinted stage lowers to, as far as the co-execution
+// declaration is concerned.
+enum class StageOpKind {
+  Dot,     // an MFMA sequence
+  Free,    // no instruction: constants, shape ops, register-only converts
+  Compute, // VALU / transcendental work
+};
+
+static StageOpKind classifyStageOp(Operation *op) {
+  if (isa<triton::DotOp, triton::DotScaledOp>(op))
+    return StageOpKind::Dot;
+  if (isa<arith::ConstantOp, triton::SplatOp, triton::ExpandDimsOp,
+          triton::BroadcastOp, triton::ReshapeOp, triton::JoinOp,
+          triton::SplitOp, triton::TransOp>(op))
+    return StageOpKind::Free;
+  if (auto cvt = dyn_cast<triton::gpu::ConvertLayoutOp>(op))
+    if (cvtReordersRegisters(cvt.getSrc().getType(), cvt.getType()))
+      return StageOpKind::Free;
+  // Scalar work (SALU) neither takes a VALU slot nor can depend on a dot.
+  if (llvm::none_of(op->getResultTypes(),
+                    [](Type t) { return isa<RankedTensorType>(t); }))
+    return StageOpKind::Free;
+  return StageOpKind::Compute;
+}
+
+// Whether `block`, the body of a stage, qualifies for the mfma-valu
+// declaration: register-only, straight-line, with at least one dot and some
+// VALU work, and no VALU work on either side of a dependency with the
+// stage's own dots. The pass behind the hint prices every instruction of the
+// stage and asks the machine scheduler to interleave them with the MFMAs; an
+// instruction that waits for an MFMA of the same stage, or that an MFMA waits
+// for, cannot take the slot it is given. On failure a warning names the
+// stage and the offending op, and the caller drops the hint.
+static LogicalResult checkMFMAVALUStage(Block *block, Allocation *allocation,
+                                        Location loc, StringRef stageName) {
+  auto fail = [&](Operation *op, const Twine &why) {
+    emitWarning(op ? op->getLoc() : loc)
+        << "warp_pipeline_stage '" << stageName
+        << "': schedule_hint=\"mfma-valu\" dropped: " << why;
+    return failure();
+  };
+  bool hasDot = false, hasCompute = false;
+  for (Operation &op : block->without_terminator()) {
+    if (readsOrWritesMemory(&op))
+      return fail(&op, "the stage accesses memory");
+    if (op.getNumRegions() && !isa<triton::ReduceOp, triton::ScanOp>(op))
+      return fail(&op, "the stage contains control flow");
+    if (allocation &&
+        allocation->getBufferId(&op) != Allocation::InvalidBufferId)
+      return fail(&op, "this op needs shared-memory scratch");
+    StageOpKind kind = classifyStageOp(&op);
+    hasDot |= kind == StageOpKind::Dot;
+    hasCompute |= kind == StageOpKind::Compute;
+  }
+  if (!hasDot)
+    return fail(nullptr, "the stage has no tt.dot");
+  if (!hasCompute)
+    return fail(nullptr, "the stage has no VALU work to interleave");
+
+  // Forward: values derived from a dot of this stage through free ops.
+  DenseSet<Value> fromDot;
+  for (Operation &op : block->without_terminator()) {
+    StageOpKind kind = classifyStageOp(&op);
+    bool usesDot = llvm::any_of(op.getOperands(),
+                                [&](Value v) { return fromDot.contains(v); });
+    if (kind == StageOpKind::Dot || (kind == StageOpKind::Free && usesDot))
+      fromDot.insert(op.result_begin(), op.result_end());
+    else if (kind == StageOpKind::Compute && usesDot)
+      return fail(&op, "this op consumes the stage's tt.dot result; move it "
+                       "to a later stage");
+  }
+  // Backward: ops whose result reaches a dot of this stage.
+  DenseSet<Operation *> reachesDot;
+  for (Operation &op : llvm::reverse(block->without_terminator())) {
+    StageOpKind kind = classifyStageOp(&op);
+    bool feedsDot = llvm::any_of(op.getUsers(), [&](Operation *user) {
+      return reachesDot.contains(user);
+    });
+    if (kind == StageOpKind::Dot || feedsDot)
+      reachesDot.insert(&op);
+    if (kind == StageOpKind::Compute && feedsDot)
+      return fail(&op, "the stage's tt.dot consumes this op; compute it in "
+                       "an earlier stage");
+  }
+  return success();
+}
 
 class InlineWarpPipelineExecuteRegionPattern
     : public OpRewritePattern<scf::ExecuteRegionOp> {
 public:
-  InlineWarpPipelineExecuteRegionPattern(MLIRContext *ctx)
-      : OpRewritePattern<scf::ExecuteRegionOp>(ctx, /*benefit=*/1) {}
+  InlineWarpPipelineExecuteRegionPattern(MLIRContext *ctx,
+                                         ModuleAllocation &moduleAlloc,
+                                         StringRef gfxArch,
+                                         bool supportsMFMAVALU)
+      : OpRewritePattern<scf::ExecuteRegionOp>(ctx, /*benefit=*/1),
+        moduleAllocation(moduleAlloc), gfxArch(gfxArch),
+        supportsMFMAVALU(supportsMFMAVALU) {}
 
   LogicalResult matchAndRewrite(scf::ExecuteRegionOp exec,
                                 PatternRewriter &rewriter) const override {
@@ -470,6 +679,49 @@ public:
 
     // Inline region.
     Block *block = &reg.front();
+    Location loc = exec.getLoc();
+
+    // schedule_hint="mfma-valu": check the stage and mark it for the
+    // MFMA <-> VALU co-execution pass with an llvm.amdgcn.sched.group.barrier
+    // of mask 0 and size 0 at its head; the pass takes the stage up to the
+    // next llvm.amdgcn.sched.barrier (the cluster barrier) and erases the
+    // marker.
+    if (auto hint = exec->getAttrOfType<StringAttr>(
+            "triton.warp_pipeline.schedule_hint")) {
+      StringAttr stageName =
+          exec->getAttrOfType<StringAttr>("triton.warp_pipeline.stage");
+      StringRef name = stageName ? stageName.getValue() : "";
+      if (hint.getValue() != "mfma-valu") {
+        emitWarning(loc) << "warp_pipeline_stage '" << name
+                         << "': unknown schedule_hint \"" << hint.getValue()
+                         << "\" ignored";
+      } else if (!supportsMFMAVALU) {
+        emitWarning(loc) << "warp_pipeline_stage '" << name
+                         << "': schedule_hint=\"mfma-valu\" is not supported "
+                            "on "
+                         << gfxArch << " and is ignored";
+      } else {
+        auto func = exec->getParentOfType<mlir::triton::FuncOp>();
+        Allocation *allocation =
+            func ? moduleAllocation.getFuncData(func) : nullptr;
+        if (succeeded(checkMFMAVALUStage(block, allocation, loc, name))) {
+          rewriter.setInsertionPointToStart(block);
+          ROCDL::SchedGroupBarrier::create(
+              rewriter, loc, ROCDL::SchedGroupMask::none, 0, nextSyncId++);
+        }
+      }
+    }
+
+    // Emit a scheduling barrier after every memory op in the stage so the
+    // backend scheduler keeps them in program order.
+    for (Operation &op : llvm::make_early_inc_range(*block))
+      if (readsOrWritesMemory(&op)) {
+        rewriter.setInsertionPointAfter(&op);
+        ROCDL::SchedBarrier::create(
+            rewriter, op.getLoc(),
+            ROCDL::SchedGroupMask::non_mem_non_sideeffect);
+      }
+
     Operation *terminator = block->getTerminator();
     ValueRange results = terminator->getOperands();
     rewriter.inlineBlockBefore(block, exec, {});
@@ -478,6 +730,13 @@ public:
 
     return success();
   }
+
+private:
+  ModuleAllocation &moduleAllocation;
+  StringRef gfxArch;
+  bool supportsMFMAVALU;
+  // IGroupLP sync id of the next marked stage; unique per module.
+  mutable int nextSyncId = 1;
 };
 
 // Process a flat (non-loop) sequence of warp-pipeline execute_regions.
@@ -517,9 +776,11 @@ static void emitPipelinedFlat(SmallVector<scf::ExecuteRegionOp> &clusterOps,
     clusterBlocks.push_back(&exec->getRegion(0).front());
   }
 
-  SmallVector<BlockInfo> clusterInfo;
+  BufferIndexAnalysis bufferIndex(
+      clusterOps.front()->getParentOfType<triton::FuncOp>());
+  SmallVector<StageAccesses> clusterInfo;
   for (auto *cb : clusterBlocks)
-    clusterInfo.push_back(buildBlockInfoFromBlock(cb, allocation));
+    clusterInfo.push_back(getStageAccesses(cb, *allocation, bufferIndex));
 
   bool anyHasPriority = llvm::any_of(clusterOps, [](scf::ExecuteRegionOp op) {
     return op->hasAttr("triton.warp_pipeline.priority");
@@ -535,6 +796,7 @@ static void emitPipelinedFlat(SmallVector<scf::ExecuteRegionOp> &clusterOps,
   //    barrier op (e.g., async_wait) already exists between the clusters —
   //    in that case, wrap it with sched_barriers instead of adding a new one.
   emitClusterPriority(b, loc, clusterOps[0], anyHasPriority);
+  emitStageDelay(b, loc, getStageDelay(clusterOps[0]));
 
   for (int i = 1; i < numClusters; i++) {
     Operation *existingBarrier = nullptr;
@@ -547,15 +809,16 @@ static void emitPipelinedFlat(SmallVector<scf::ExecuteRegionOp> &clusterOps,
     }
 
     if (existingBarrier) {
-      // FIXME: If bars[i] is true, wrapping a non-LOCAL pre-existing barrier
-      // is not enough to satisfy LDS ordering.  For now we rely on the
-      // producer to place such barriers only where no local fence is needed.
+      // FIXME: Non-LOCAL barriers other than group waits do not acquire
+      // a local fence in wrapExistingBarrier. They must occur only where
+      // bars[i] is false.
       wrapExistingBarrier(b, loc, clusterOps[i], existingBarrier,
                           anyHasPriority);
     } else {
       b.setInsertionPoint(clusterOps[i]);
       emitClusterPriority(b, loc, clusterOps[i], anyHasPriority);
-      emitClusterBarrier(b, loc, /*needLocal=*/bars[i]);
+      emitClusterBarrier(b, loc, /*needLocal=*/bars[i],
+                         getStageDelay(clusterOps[i]));
     }
   }
 
@@ -765,11 +1028,15 @@ static bool isCrossPipelineSafe(ArrayRef<Block *> loopBlocks,
   assert(!loopBars.empty() &&
          "expected at least one cluster in the prior loop");
 
-  SmallVector<BlockInfo> mergedInfo;
+  // These pipelines are siblings. Any indexed source or index base common
+  // to both is defined outside the first loop and keeps its binding.
+  BufferIndexAnalysis bufferIndex(
+      cast<FunctionOpInterface>(allocation->getOperation()));
+  SmallVector<StageAccesses> mergedInfo;
   for (auto *b : loopBlocks)
-    mergedInfo.push_back(buildBlockInfoFromBlock(b, allocation));
+    mergedInfo.push_back(getStageAccesses(b, *allocation, bufferIndex));
   for (auto *b : nextBlocks)
-    mergedInfo.push_back(buildBlockInfoFromBlock(b, allocation));
+    mergedInfo.push_back(getStageAccesses(b, *allocation, bufferIndex));
 
   SmallVector<bool> mergedBars;
   mergedBars.reserve(K + M);
@@ -796,8 +1063,7 @@ static bool isCrossPipelineSafe(ArrayRef<Block *> loopBlocks,
       int barrierLoc = (dist == 1) ? dst : dst - 1;
       if (isCovered(src, barrierLoc))
         continue;
-      if (!mergedInfo[src].isIntersected(
-              mergedInfo[dst], mlir::triton::AMD::membarFilter, allocation))
+      if (!hasConflict(mergedInfo[src], mergedInfo[dst], *allocation))
         continue;
       LDBG("cross-pipeline LDS dep (a_"
            << i << ", b_" << j << ") uncovered at slot " << barrierLoc);
@@ -948,7 +1214,8 @@ public:
     };
     ModuleAllocation moduleAllocation(m, allocationFn, partitionSize);
 
-    if (targetInfo.getISAFamily() == triton::amdgpu::ISAFamily::Unknown) {
+    auto isaFamily = targetInfo.getISAFamily();
+    if (isaFamily == triton::amdgpu::ISAFamily::Unknown) {
       m.emitError("unsupported target: '") << gfxArch.getValue() << "'";
       return signalPassFailure();
     }
@@ -974,9 +1241,12 @@ public:
 
     RewritePatternSet patternFor(&getContext());
     RewritePatternSet patternInline(&getContext());
-    patternFor.add<ConvertPipelinedForPattern>(&getContext(), moduleAllocation,
-                                               threadsPerPipelineGroup);
-    patternInline.add<InlineWarpPipelineExecuteRegionPattern>(&getContext());
+    patternFor.add<ConvertPipelinedForPattern>(
+        &getContext(), moduleAllocation, threadsPerPipelineGroup, isaFamily);
+    // The mfma-valu co-execution model is validated on gfx950 only.
+    patternInline.add<InlineWarpPipelineExecuteRegionPattern>(
+        &getContext(), moduleAllocation, gfxArch.getValue(),
+        /*supportsMFMAVALU=*/isaFamily == triton::amdgpu::ISAFamily::CDNA4);
 
     if (failed(applyPatternsGreedily(m, std::move(patternFor))))
       return signalPassFailure();

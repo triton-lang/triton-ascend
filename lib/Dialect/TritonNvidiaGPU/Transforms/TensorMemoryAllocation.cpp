@@ -1,5 +1,6 @@
 #include "mlir/Analysis/Liveness.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Interfaces/ControlFlowInterfaces.h"
 #include "mlir/Support/LogicalResult.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
@@ -8,6 +9,7 @@
 #include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Traits.h"
+#include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonNvidiaGPU/Transforms/Passes.h"
 #include "llvm/ADT/EquivalenceClasses.h"
@@ -119,12 +121,16 @@ private:
 static Interval<int> getLiveIntervals(Value value, Liveness &liveness,
                                       DenseMap<Operation *, int> &operationId) {
   auto liveOperations = liveness.resolveLiveness(value);
-  // Merge the alloc liverange with the liverange of any subview of the
-  // allocation.
+  // Views and selects keep their possible source allocations live.
   SmallVector<Operation *> users(value.getUsers());
+  // Select/view paths can converge on shared users.
+  DenseSet<Operation *> seen;
   while (!users.empty()) {
     Operation *user = users.pop_back_val();
-    if (!isa<ttg::MemDescIndexOp, ttg::MemDescReinterpretOp>(user))
+    if (!user->hasTrait<OpTrait::MemDescViewTrait>() &&
+        !isa<arith::SelectOp>(user))
+      continue;
+    if (!seen.insert(user).second)
       continue;
     auto usersLivness = liveness.resolveLiveness(user->getResult(0));
     liveOperations.insert(liveOperations.end(), usersLivness.begin(),
@@ -244,8 +250,6 @@ static SmallVector<Operation *> getAlloc(Value value) {
       allocs.push_back(defOp);
     } else if (defOp->hasTrait<OpTrait::MemDescViewTrait>()) {
       worklist.push_back(defOp->getOperand(0));
-    } else if (auto sliceOp = dyn_cast<TMEMSubSliceOp>(defOp)) {
-      worklist.push_back(sliceOp.getSrc());
     } else if (auto selectOp = dyn_cast<arith::SelectOp>(defOp)) {
       worklist.push_back(selectOp.getTrueValue());
       worklist.push_back(selectOp.getFalseValue());
@@ -308,23 +312,13 @@ allocateTMem(Operation *parentOp,
       if (isa<TensorMemoryEncodingAttr>(mmaOp.getA().getType().getEncoding())) {
         TMemAllocation allocSize = getTmemAllocSizes(mmaOp.getA().getType());
         if (allocSize.numRows == 64) {
-          // HW restriction, the A alloc and accumulator needs to be in the same
-          // rows.
+          // 64-row allocations must occupy the same half of each warp.
+          // 128-row allocations always start at row 0.
           SmallVector<Operation *> lhsAllocs = getAlloc(mmaOp.getA());
           SmallVector<Operation *> accAllocs = getAlloc(mmaOp.getAccumulator());
           for (Operation *lhsAlloc : lhsAllocs)
             for (Operation *accAlloc : accAllocs)
               rowIdConstraints.joinOps(lhsAlloc, accAlloc);
-        } else {
-          // TODO: we need to handle cases where the format is blockM and we
-          // have multiple blocks.
-          assert((cast<TensorMemoryEncodingAttr>(
-                      mmaOp.getA().getType().getEncoding())
-                          .getBlockM() != 64 &&
-                  cast<TensorMemoryEncodingAttr>(
-                      mmaOp.getAccumulator().getType().getEncoding())
-                          .getBlockM() != 64) &&
-                 "interleaved layout with TMEM operand is not supported yet.");
         }
       }
     }
@@ -403,11 +397,12 @@ public:
     // TODO: handle cases with multiple function with TMEMAllocOp.
     int totalMemorySize = allocateTMem(mod, offsets);
 
-    std::array<int, 6> possibleAllocations = {0, 32, 64, 128, 256, 512};
-    // NOTE: if totalMemorySize > 512 we exceeded the maximum amount of tensor
-    // memory, but we let the compilation finish so that we can raise an
+    std::vector<int> possibleAllocations = {0, 32, 64, 128, 256, 512, 576};
+    // NOTE: if totalMemorySize > the maximum available for the target (512
+    // for Blackwell and 576 for Rubin), we exceeded the maximum amount of
+    // tensor memory, but we let the compilation finish so that we can raise an
     // exception in python for the auto-tuner.
-    if (totalMemorySize <= 512) {
+    if (totalMemorySize <= possibleAllocations.back()) {
       for (int size : possibleAllocations) {
         if (totalMemorySize <= size) {
           totalMemorySize = size;

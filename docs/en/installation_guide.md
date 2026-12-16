@@ -68,9 +68,9 @@ If you need to customize the LLVM build process, follow the steps below to compi
     ```bash
     git clone --no-checkout https://github.com/llvm/llvm-project.git
     cd llvm-project
-    git checkout 62b7cf9623fc310525f39ed69aaecc318a909731
-    wget https://raw.githubusercontent.com/triton-lang/triton-ascend/main/third_party/ascend/patch/llvm_patch_62b7cf9.patch
-    git apply llvm_patch_62b7cf9.patch
+    git checkout 18f9e623e4c891ba31ff817c07197707ac9bc593
+    wget https://raw.githubusercontent.com/triton-lang/triton-ascend/main/third_party/ascend/patch/llvm_patch_18f9e62.patch
+    git apply llvm_patch_18f9e62.patch
     ```
 
 2. **Build LLVM**: The path `/path/llvm-install` is the LLVM installation path planned by the user, which needs to be adjusted according to the actual situation; the path `{PATH_TO}` refers to the root directory of the llvm-project source you checked out in step 1.

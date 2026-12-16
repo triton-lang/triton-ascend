@@ -2,7 +2,15 @@ add_triton_library(TritonAnalysis
   AxisInfo.cpp
   Allocation.cpp
   BufferRegion.cpp
-  Membar.cpp
+  BufferIndexAnalysis.cpp
+  Membar/AsyncFenceModel.cpp
+  Membar/CFGBuilder.cpp
+  Membar/Solver.cpp
+  Membar/Dependencies.cpp
+  Membar/MBarrierArrivals.cpp
+  Membar/Pass.cpp
+  Membar/SmemModel.cpp
+  Membar/TmemModel.cpp
   Alias.cpp
   Utility.cpp
 
@@ -15,9 +23,9 @@ add_triton_library(TritonAnalysis
 
   LINK_LIBS PUBLIC
   MLIRAnalysis
-  MLIRLLVMDialect
   TritonIR
   TritonGPUIR
   GluonIR
+  TritonInstrumentIR
   TritonNvidiaGPUIR
 )

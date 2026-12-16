@@ -142,8 +142,8 @@ def _resolve_ascend_llvm_syspath(mod):
         llvm_system_suffix=os.environ.get("TRITON_LLVM_SYSTEM_SUFFIX") or None,
         llvm_syspath=os.environ.get("LLVM_SYSPATH") or None,
         json_syspath=os.environ.get("JSON_SYSPATH") or None,
+        amd_codegen_path=None,
         ptxas_path=None,
-        ptxas_blackwell_path=None,
         cuobjdump_path=None,
         nvdisasm_path=None,
         cudacrt_path=None,
@@ -226,16 +226,16 @@ def _normalize_crlf(files, *, cwd=None):
 
 def get_triton_ascend_patch_file():
     patch_dir = _REPO_ROOT / "third_party" / "ascend" / "patch"
-    dev_patch = patch_dir / "triton-ascend-dev-3.8.0.patch"
-    patch = patch_dir / "triton-ascend-3.8.0.patch"
+    dev_patch = patch_dir / "triton-ascend-dev-3.9.0.patch"
+    patch = patch_dir / "triton-ascend-3.9.0.patch"
     dev_patch_files = _get_patch_files(dev_patch) if dev_patch.is_file() else []
     patch_files = _get_patch_files(patch) if patch.is_file() else []
     return patch_files, dev_patch_files
 
 
 def _apply_npuir_patch():
-    """Apply AscendNPU-IR adaptations for LLVM 23 (Triton Ascend 3.7)."""
-    patch_path = os.path.join("third_party", "ascend", "patch", "npuir_adapter_to_llvm_23.patch")
+    """Apply AscendNPU-IR adaptations for LLVM 24 (Triton Ascend 3.9)."""
+    patch_path = os.path.join("third_party", "ascend", "patch", "npuir_adapter_to_llvm_24.patch")
     npuir_dir = os.path.join("third_party", "ascend", "AscendNPU-IR")
     if not os.path.isfile(patch_path):
         raise RuntimeError(f"patch({patch_path}) not found.")
@@ -261,8 +261,8 @@ def _apply_npuir_patch():
 
 def _apply_triton_ascend_patch():
     patch_path = os.path.join("third_party", "ascend", "patch")
-    dev_patch = os.path.join(patch_path, "triton-ascend-dev-3.8.0.patch")
-    patch = os.path.join(patch_path, "triton-ascend-3.8.0.patch")
+    dev_patch = os.path.join(patch_path, "triton-ascend-dev-3.9.0.patch")
+    patch = os.path.join(patch_path, "triton-ascend-3.9.0.patch")
     if _is_dev_mode() and os.path.isfile(dev_patch):
         dev_patch_files = _get_patch_files(dev_patch)
         if dev_patch_files:
@@ -309,9 +309,9 @@ def _get_default_version():
     version_file = _REPO_ROOT / "version.txt"
     if version_file.exists():
         return version_file.read_text().strip()
-    # Fallback tracks the upstream Triton version (3.8.0 since this sync);
+    # Fallback tracks the upstream Triton version (3.9.0 since this sync);
     # version.txt is authoritative when present.
-    return "3.8.0-dev"
+    return "3.9.0-dev"
 
 
 def _get_version(is_manylinux, get_git_commit_hash):
@@ -531,7 +531,7 @@ def _ensure_distributed_submodule():
 
 
 def _copy_ascend_tools(extdir, cmake_dir):
-    # triton-mlir-opt is deprecated for Triton Ascend 3.7 / LLVM 23.
+    # triton-mlir-opt is deprecated for Triton Ascend 3.9 / LLVM 24.
     for rel_src, name in [
         ("bin/triton-opt", "triton-opt"),
     ]:
@@ -669,7 +669,7 @@ def patch_module(mod):
 
             orig_check_call = subprocess.check_call
             asc_extra_args = list(_get_ascend_cmake_args())
-            asc_extra_args.append("-DLLVM_MAJOR_VERSION_23_COMPATIBLE=ON")
+            asc_extra_args.append("-DLLVM_MAJOR_VERSION_24_COMPATIBLE=ON")
             if mod.check_env_flag("TRITON_BUILD_TD", "OFF"):
                 asc_extra_args.append("-DTRITON_BUILD_TD=ON")
             else:

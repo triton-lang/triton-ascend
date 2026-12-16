@@ -322,6 +322,10 @@ double estimateRecurrenceSuperBlockCycles(const LogicalStage &stage,
                                           double controlBodyCycles,
                                           double uniformLoadCycles,
                                           double prefixScanDependencyFactor) {
+  const double iters =
+      static_cast<double>(std::max<int64_t>(1, stage.iterationCount));
+  // The fitted loads already cover all F programs and all iterations.
+  const double groupLoad = resources.contiguousMemoryTotal / iters;
   const double oneProgramExecution =
       resources.scalar + resources.load + resources.store + resources.atomic +
       resources.sharedLayout + resources.compute + resources.predicate +
@@ -339,21 +343,20 @@ double estimateRecurrenceSuperBlockCycles(const LogicalStage &stage,
                           std::max(1.0, prefixScanDependencyFactor)});
   const double oneProgramDependency =
       dependency > 0.0
-          ? std::max(dependency + recurrenceMemoryService, resources.issue)
-          : std::max(oneProgramExecution, resources.issue);
+          ? std::max(dependency + recurrenceMemoryService + groupLoad,
+                     resources.issue)
+          : std::max(oneProgramExecution + groupLoad, resources.issue);
   // Uniform scalar loads pay a single latency envelope per SuperBlock group
   // (not multiplied by F), while warp-scaled throughput scales by F.
   const double uniformLoadLatency =
       uniformLoadCycles > 0.0 ? std::min(resources.load, uniformLoadCycles)
                               : 0.0;
   const double scaledProgramExecution =
-      uniformLoadLatency +
+      groupLoad + uniformLoadLatency +
       factor * std::max(0.0, oneProgramExecution - uniformLoadLatency);
   const double groupBody = std::max(
       {oneProgramDependency, scaledProgramExecution, factor * resources.issue,
        resources.recurrenceGroupCriticalPath});
-  const double iters =
-      static_cast<double>(std::max<int64_t>(1, stage.iterationCount));
   return fixedCycles + resources.recurrenceGroupStartup +
          iters * (groupBody + factor * resources.privateStackCombinedFloor);
 }

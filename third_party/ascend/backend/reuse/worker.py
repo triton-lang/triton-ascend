@@ -7,7 +7,7 @@ import sys
 def compile_request(request):
     import torch
     import torch_npu  # noqa: F401
-    from triton._C.libtriton import get_cache_invalidating_env_vars
+    from triton.compiler.compiler import get_cache_invalidating_env_vars
     from triton.compiler import compile, make_backend
     from triton.runtime import driver
     from triton import knobs

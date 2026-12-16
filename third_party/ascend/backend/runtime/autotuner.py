@@ -2145,6 +2145,9 @@ class AutoTilingTuner(Autotuner):
                 dtype = (arg.dtype if get_byte_per_numel(arg.dtype) >= get_byte_per_numel(dtype) else dtype)
         if dtype is None:
             raise NotImplementedError("Not support for non-Tensor inputs")
+        # A tile that fits in UB with i8 loads can overflow with i1 intermediates.
+        if knobs.ascend.enable_bool_i1:
+            key.append(("enable_bool_i1", True))
         key.append(("compile_mode", compile_mode))
         if self.user_specified_multibuffer_mode is not None:
             key.append(("multibuffer_mode", self.user_specified_multibuffer_mode))

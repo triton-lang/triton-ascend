@@ -181,6 +181,7 @@ def test_autotuning_print(capsys, monkeypatch):
 # ---------------------------------------------------------------------------
 
 _ASCEND_KNOB_FIELDS = {
+    "enable_bool_i1": "TRITON_ENABLE_BOOL_I1",
     "enable_sanitizer": "TRITON_ENABLE_SANITIZER",
     "print_ub_bits": "ENABLE_PRINT_UB_BITS",
     "memory_display": "TRITON_MEMORY_DISPLAY",
@@ -195,6 +196,7 @@ _ASCEND_KNOB_FIELDS = {
 }
 
 _COMPILE_ENV_KEYS = (
+    "TRITON_ENABLE_BOOL_I1",
     "TRITON_ENABLE_SANITIZER",
     "ENABLE_PRINT_UB_BITS",
     "TRITON_MEMORY_DISPLAY",
@@ -230,6 +232,7 @@ def test_ascend_knob_defaults_and_env(fresh_knobs, monkeypatch):
     """T32: defaults match the historical getenv() defaults; env is read live."""
     knobs = fresh_knobs.ascend
     assert knobs.knobs == {
+        "enable_bool_i1": False,
         "enable_sanitizer": False,
         "print_ub_bits": False,
         "memory_display": False,
@@ -246,6 +249,7 @@ def test_ascend_knob_defaults_and_env(fresh_knobs, monkeypatch):
     for field, key in _ASCEND_KNOB_FIELDS.items():
         monkeypatch.setenv(
             key, {
+                "enable_bool_i1": "1",
                 "enable_sanitizer": "1",
                 "print_ub_bits": "true",
                 "memory_display": "ON",
@@ -260,6 +264,7 @@ def test_ascend_knob_defaults_and_env(fresh_knobs, monkeypatch):
             }[field])
 
     assert knobs.knobs == {
+        "enable_bool_i1": True,
         "enable_sanitizer": True,
         "print_ub_bits": True,
         "memory_display": True,
@@ -276,6 +281,7 @@ def test_ascend_knob_defaults_and_env(fresh_knobs, monkeypatch):
     for key in _ASCEND_KNOB_FIELDS.values():
         monkeypatch.delenv(key)
     assert knobs.knobs == {
+        "enable_bool_i1": False,
         "enable_sanitizer": False,
         "print_ub_bits": False,
         "memory_display": False,
@@ -361,6 +367,7 @@ def test_ascend_cache_invalidating_env_vars(monkeypatch):
         monkeypatch.delenv(key, raising=False)
 
     values = {
+        "TRITON_ENABLE_BOOL_I1": "1",
         "TRITON_ENABLE_SANITIZER": "1",
         "ENABLE_PRINT_UB_BITS": "true",
         "TRITON_MEMORY_DISPLAY": "1",

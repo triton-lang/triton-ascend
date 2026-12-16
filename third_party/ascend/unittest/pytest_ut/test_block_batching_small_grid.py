@@ -42,7 +42,7 @@ def jit_source(tmp_path_factory):
 
 @pytest.fixture
 def host(monkeypatch, jit_source):
-    knobs = SimpleNamespace(ascend=SimpleNamespace(compile_only=False),
+    knobs = SimpleNamespace(ascend=SimpleNamespace(compile_only=False, enable_bool_i1=False),
                             runtime=SimpleNamespace(launch_enter_hook=None, launch_exit_hook=None))
     namespace = dict(knobs=knobs, is_namedtuple=lambda value: False, JITCallable=type("JITCallable", (), {}),
                      partial=partial, __package__="triton.runtime")

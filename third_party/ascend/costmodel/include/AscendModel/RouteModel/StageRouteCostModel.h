@@ -304,6 +304,11 @@ struct StageMemoryAccess {
   /// used to pair EVEN (`2*i`) and ODD (`2*i+1`) S=2 stores for Interleave.
   std::optional<int64_t> constantBaseOffsetMod2;
 
+  /// Warp loads already excluded by the row mask, per occurrence.
+  int64_t inactiveRowWarpInstructions = 0;
+  /// The generic service bound jointly prices both sides of this pair.
+  bool hasComplementaryRowMask = false;
+
   int64_t effectiveRank() const;
   int64_t contiguousAxisBytes() const;
   int64_t rowBytes() const;
@@ -709,6 +714,8 @@ struct StageResourceCycles {
   /// Unified contiguous load/store completion for all K iterations of one
   /// physical superblock wave (not multiplied by K or F again).
   double contiguousMemoryTotal = 0.0;
+  /// True when the contiguous model owns the stage schedule. A partial
+  /// transfer cost inside a row reduction keeps the reduction schedule.
   bool contiguousMemoryClaimed = false;
   int64_t contiguousMemoryClaimedOps = 0;
   /// Unified strided load/store completion for all K iterations of one

@@ -2,6 +2,7 @@
 #include "AscendModel/Analysis/LoopWorkloadAnalysis.h"
 #include "AscendModel/Analysis/StageMemoryPatternAnalysis.h"
 #include "AscendModel/Analysis/StagePartitioner.h"
+#include "AscendModel/RouteModel/Models/LoopCarriedRecurrenceCostModel.h"
 #include "AscendModel/RouteModel/StageCostModels.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include <array>
@@ -2480,6 +2481,34 @@ TEST(SimdSimtCostModelTest, OrdinaryTailUsesFrozenFormulaAndRecomputesPath) {
                          cost.resources.reduction + cost.resources.shuffle);
   }
   EXPECT_TRUE(found);
+}
+
+TEST(SimdSimtCostModelTest, RecurrenceSharesFittedReductionAcrossPrograms) {
+  auto stage =
+      logicalStage("recurrence", StageCostModelKind::LoopCarriedRecurrence,
+                   StageScheduleKind::LoopCarriedSerial, 3);
+  LogicalStageCost cost;
+  cost.model = "loop_carried_recurrence";
+  cost.iterationCount = stage.iterationCount;
+  StageImplementationCost group;
+  group.implementation = {StageMode::SIMT, 4};
+  auto &r = group.resources;
+  r.load = r.uniformLoadLatency = 4.0;
+  r.compute = 2.0;
+  r.reduction = 13.0;
+  r.criticalPath = r.compute + r.reduction;
+  for (double fitted : {0.0, 10.0, 13.0}) {
+    r.fittedReductionLatency = fitted;
+    group.totalCycles = mlir::ascend::estimateRecurrenceSuperBlockCycles(
+        stage, r, 0.0, 4, 0.0, r.uniformLoadLatency, 1.0);
+    const double credit =
+        mlir::ascend::computePredicatedRecurrenceTailCredit(cost, group, 2);
+    // Only compute and the unfitted part of the reduction scale with the group.
+    const double perProgram = 2.0 + (13.0 - fitted);
+    EXPECT_DOUBLE_EQ(group.totalCycles, 3 * (4.0 + fitted + 4 * perProgram));
+    EXPECT_DOUBLE_EQ(group.totalCycles - credit,
+                     3 * (4.0 + fitted + 2 * perProgram));
+  }
 }
 
 TEST(SimdSimtCostModelTest, TailCalibrationPreservesCandidateExecutionDomain) {

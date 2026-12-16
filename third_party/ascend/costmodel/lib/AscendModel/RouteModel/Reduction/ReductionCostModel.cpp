@@ -1,7 +1,9 @@
 #include "AscendModel/RouteModel/Reduction/ReductionCostModel.h"
 #include "AscendModel/RouteModel/Reduction/ReductionLayoutModel.h"
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/Twine.h"
+#include "llvm/Support/MathExtras.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -104,8 +106,25 @@ estimateSimdRankN(const ReductionWorkload &work,
     return (*p)[1] + (*p)[2] * g + (*p)[3] * g * h + (*p)[4] * g * shortK;
   }
   const std::string raw = reductionRoute(work);
+  const double combines = static_cast<double>(g) * (k - 1);
+  // Short aligned reductions use different scalar code for a single row,
+  // an unrolled tile, and a row loop.
+  const auto *shortRow =
+      getReductionParameters(profile, "rn_short_linear_" + raw, 11);
+  const double elements = static_cast<double>(g) * k;
+  if (shortRow && (*shortRow)[0] > 0 && k <= (*shortRow)[1] &&
+      std::fmod(static_cast<double>(k), (*shortRow)[0]) == 0.0 &&
+      (elements < (*shortRow)[2] ||
+       llvm::count_if(
+           llvm::ArrayRef(work.shape).drop_back(),
+           [](int64_t extent) { return extent > 1; }) == 1)) {
+    if (g == 1)
+      return (*shortRow)[3] + (*shortRow)[4] * k;
+    const auto coefficients =
+        llvm::ArrayRef(*shortRow).slice(elements < (*shortRow)[2] ? 5 : 8, 3);
+    return coefficients[0] + coefficients[1] * g + coefficients[2] * elements;
+  }
   if (const auto *p = getReductionParameters(profile, "rn_linear_" + raw, 2)) {
-    const double combines = static_cast<double>(g) * (k - 1);
     return std::max((*p)[0], (*p)[1] * combines);
   }
   return std::nullopt;
@@ -189,6 +208,17 @@ static std::optional<double>
 estimateSimtRankN(const ReductionWorkload &work,
                   const ReductionCostProfile &profile, int64_t warps, int64_t g,
                   int64_t k) {
+  // Short, single-pass trees use a measured per-level dependency cost.
+  const auto *shortTree = getReductionParameters(
+      profile, "rn_short_tree_" + reductionRoute(work), 5);
+  constexpr int64_t warpWidth = 32;
+  if (shortTree && llvm::isPowerOf2_64(k) && k <= (*shortTree)[0] &&
+      llvm::isPowerOf2_64(warps) && warps >= 2 && warps <= (*shortTree)[1] &&
+      g <= warpWidth * warps / k) {
+    const int64_t activeWarps = llvm::divideCeil(g * k, warpWidth);
+    return (*shortTree)[2] + (*shortTree)[3] * std::log2(k) +
+           (*shortTree)[4] * (activeWarps - 1);
+  }
   const std::string baseRoute = simtRankNBaseRoute(work);
   const std::string candidateKey = "rn_candidate_" + baseRoute;
   if (profile.parameters.count(candidateKey)) {

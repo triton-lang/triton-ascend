@@ -367,76 +367,98 @@ def StrideStoreOp : TT_Ascend_Op<"stride_store", [
 // Built-in: UnstructuredLoad Op
 //
 def UnstructuredLoadOp : TT_Ascend_Op<"unstructured_load", [
-  DeclareOpInterfaceMethods<MemoryEffectsOpInterface>,
+  MemoryEffects<[MemRead<GlobalMemory>]>,
   AttrSizedOperandSegments
 ]> {
-  let summary = "Unstructured load with an explicit base pointer and offset tensor";
+  let summary = "Built-in: indirect load from global memory using per-element offsets with optional mask/other";
 
   let description = [{
-    Canonical intermediate operation for unstructured memory accesses in both
-    SIMD/SIMT mixed compilation modes. It keeps the decomposed scalar base
-    pointer, per-element indices, and the dimensions that are unstructured.
-    TritonToLinalg uses the dimensions to derive the gather burst length in
-    SIMD/SIMT mode and lowers the same operation to the SIMT template ABI in
-    SIMD/SIMT-template mode.
+    Built-in operation emitted by the compiler for unstructured (discrete) memory
+    accesses.These are not written directly in the user IR.
+
+    Load values from global memory based on per-element offsets. If `mask`
+    is provided, false lanes return `other`.
+
+    The operation takes:
+    - src: Source pointer
+    - offsets: Tensor of per-element offsets (relative to `src`) for accessing source memory
+    - mask (optional):  if mask[idx] is false, do not load the data at address pointer[idx]
+    - other (optional): if mask[idx] is false, return other[idx]
+    - isVolatile: defaults to true. Set to false only when analysis proves
+      the source pointer has no prior possible writes.
+    - unstructuredDims (optional): indices of the address axes the analysis
+      could not prove structured. TritonToLinalg uses them to derive the
+      gather burst length in SIMD/SIMT mode.
   }];
 
   let arguments = (
-    ins TT_Ptr:$base,
-        TT_IntTensor:$indices,
-        DenseI64ArrayAttr:$unstructuredDims,
+    ins TT_Ptr:$src,
+        TT_IntTensor:$offsets,
         Optional<TT_BoolLike>:$mask,
         Optional<TT_Type>:$other,
-        OptionalAttr<TT_CacheModifierAttr>:$cache,
-        OptionalAttr<TT_EvictionPolicyAttr>:$evict,
-        DefaultValuedAttr<BoolAttr, "true">:$isVolatile
+        DefaultValuedAttr<BoolAttr, "true">:$isVolatile,
+        DefaultValuedAttr<DenseI64ArrayAttr, "{}">:$unstructuredDims
   );
 
   let results = (outs TT_Tensor:$result);
 
   let assemblyFormat = [{
-    $base `:` type($base) `,`
-    $indices `:` type($indices)
-    `unstructured_dims` `=` $unstructuredDims
+    $src `:` type($src) `,`
+    $offsets `:` type($offsets)
     (`,` $mask^ `:` type($mask))?
     (`,` $other^ `:` type($other))?
     attr-dict `->` type($result)
   }];
+
 }
 
 //
-// Built-in: UnstructuredStore Op
+// Built-in: StrideLoad Op
 //
+
 def UnstructuredStoreOp : TT_Ascend_Op<"unstructured_store", [
   MemoryEffects<[MemWrite<GlobalMemory>]>
 ]> {
-  let summary = "Unstructured store with an explicit base pointer and offset tensor";
+  let summary = "Built-in: indirect store from UB using per-element offsets with optional mask/other";
 
   let description = [{
-    Store counterpart of UnstructuredLoadOp. It lowers to
-    hfusion.scatter_store or the SIMT template ABI according to the active
-    mixed compilation mode.
+    Built-in operation emitted by the compiler for unstructured (discrete) memory
+    accesses.These are not written directly in the user IR.
+
+    Store values from UB based to GM on per-element offsets.
+
+    The operation takes:
+    - src: Source pointer
+    - offsets: Tensor of per-element offsets (relative to `src`) for accessing source memory
+    - value: The tensor of elements to be stored
+    - mask (optional): If mask[idx] is false, do not store value[idx] at pointer[idx]
+    - unstructuredDims (optional): indices of the address axes the analysis
+      could not prove structured. TritonToLinalg uses them to derive the
+      scatter burst length in SIMD/SIMT mode.
   }];
 
   let arguments = (
-    ins TT_Ptr:$base,
-        TT_IntTensor:$indices,
+    ins TT_Ptr:$src,
+        TT_IntTensor:$offsets,
         TT_Type:$value,
-        DenseI64ArrayAttr:$unstructuredDims,
         Optional<TT_BoolLike>:$mask,
-        OptionalAttr<TT_CacheModifierAttr>:$cache,
-        OptionalAttr<TT_EvictionPolicyAttr>:$evict
+        DefaultValuedAttr<DenseI64ArrayAttr, "{}">:$unstructuredDims
   );
 
   let assemblyFormat = [{
-    $base `:` type($base) `,`
-    $indices `:` type($indices) `,`
+    $src `:` type($src) `,`
+    $offsets `:` type($offsets) `,`
     $value `:` type($value)
-    `unstructured_dims` `=` $unstructuredDims
     (`,` $mask^ `:` type($mask))?
     attr-dict
   }];
+
 }
+
+//
+// Custom Op
+//
+
 
 //
 // Custom Op

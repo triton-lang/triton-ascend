@@ -9,6 +9,7 @@
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/OwningOpRef.h"
 #include "mlir/IR/PatternMatch.h"
+#include "mlir/Interfaces/FunctionInterfaces.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
@@ -469,6 +470,225 @@ static llvm::StringRef stringifyPointerAxis(PointerAxisInfo info) {
   llvm_unreachable("unknown pointer axis classification");
 }
 
+static std::optional<int64_t> getRuntimeOrConstantInt(Value value) {
+  if (!value)
+    return std::nullopt;
+  if (auto arg = dyn_cast<BlockArgument>(value)) {
+    if (auto fn = dyn_cast_or_null<FunctionOpInterface>(
+            arg.getOwner()->getParentOp()))
+      if (auto attr = fn.getArgAttrOfType<IntegerAttr>(
+              arg.getArgNumber(), "ascend.costmodel.runtime_value"))
+        return attr.getInt();
+  }
+  if (auto op = value.getDefiningOp()) {
+    if (op->getName().getStringRef() == "tt.splat" && op->getNumOperands() == 1)
+      return getRuntimeOrConstantInt(op->getOperand(0));
+    if (isa<arith::ExtSIOp, arith::ExtUIOp, arith::IndexCastOp,
+            arith::IndexCastUIOp>(op))
+      return getRuntimeOrConstantInt(op->getOperand(0));
+    if (auto attr = op->getAttrOfType<IntegerAttr>("value"))
+      if (attr.getValue().getBitWidth() <= 64)
+        return attr.getInt();
+    if (auto dense = op->getAttrOfType<DenseIntElementsAttr>("value"))
+      if (dense.isSplat())
+        return dense.getSplatValue<APInt>().getSExtValue();
+  }
+  return std::nullopt;
+}
+
+static Value stripIntCasts(Value value) {
+  while (Operation *op = value ? value.getDefiningOp() : nullptr) {
+    if (isa<arith::ExtSIOp, arith::ExtUIOp, arith::IndexCastOp,
+            arith::IndexCastUIOp>(op)) {
+      value = op->getOperand(0);
+      continue;
+    }
+    break;
+  }
+  return value;
+}
+
+static bool isUniformTensorValue(Value value, unsigned depth = 0) {
+  if (!value || depth > 32)
+    return false;
+  auto type = dyn_cast<RankedTensorType>(value.getType());
+  if (!type)
+    return true;
+  if (auto constant = getSplatInteger(value))
+    return true;
+  Operation *op = value.getDefiningOp();
+  if (!op)
+    return false;
+  llvm::StringRef name = op->getName().getStringRef();
+  if (name == "tt.splat" || name == "tt.get_program_id")
+    return true;
+  if (isa<arith::ExtSIOp, arith::ExtUIOp, arith::IndexCastOp,
+          arith::IndexCastUIOp>(op))
+    return isUniformTensorValue(op->getOperand(0), depth + 1);
+  if (isa<arith::AddIOp, arith::SubIOp, arith::MulIOp>(op))
+    return isUniformTensorValue(op->getOperand(0), depth + 1) &&
+           isUniformTensorValue(op->getOperand(1), depth + 1);
+  return false;
+}
+
+static std::optional<std::pair<triton::MakeRangeOp, int64_t>>
+matchZeroBasedRangeDiv(Value value) {
+  value = stripIntCasts(value);
+  auto divOp = value ? value.getDefiningOp<arith::DivSIOp>() : nullptr;
+  if (!divOp)
+    return std::nullopt;
+  auto range = divOp.getLhs().getDefiningOp<triton::MakeRangeOp>();
+  auto divisor = getSplatInteger(divOp.getRhs());
+  if (!range || !divisor || range.getStart() != 0 || *divisor <= 1)
+    return std::nullopt;
+  auto type = dyn_cast<RankedTensorType>(range.getType());
+  if (!type || !type.hasStaticShape() || type.getRank() != 1)
+    return std::nullopt;
+  int64_t n = type.getDimSize(0);
+  if (n <= *divisor || n % *divisor != 0)
+    return std::nullopt;
+  return std::make_pair(range, *divisor);
+}
+
+static std::optional<std::pair<triton::MakeRangeOp, int64_t>>
+matchZeroBasedRangeMod(Value value) {
+  value = stripIntCasts(value);
+  if (!value)
+    return std::nullopt;
+  if (auto remOp = value.getDefiningOp<arith::RemSIOp>()) {
+    auto range = remOp.getLhs().getDefiningOp<triton::MakeRangeOp>();
+    auto divisor = getSplatInteger(remOp.getRhs());
+    if (!range || !divisor || range.getStart() != 0 || *divisor <= 1)
+      return std::nullopt;
+    auto type = dyn_cast<RankedTensorType>(range.getType());
+    if (!type || !type.hasStaticShape() || type.getRank() != 1)
+      return std::nullopt;
+    int64_t n = type.getDimSize(0);
+    if (n <= *divisor || n % *divisor != 0)
+      return std::nullopt;
+    return std::make_pair(range, *divisor);
+  }
+  // Match expanded modulo: j - (j / C) * C (or j - C * (j / C)).
+  if (auto subOp = value.getDefiningOp<arith::SubIOp>()) {
+    auto range = subOp.getLhs().getDefiningOp<triton::MakeRangeOp>();
+    auto mulOp = subOp.getRhs().getDefiningOp<arith::MulIOp>();
+    if (!range || !mulOp || range.getStart() != 0)
+      return std::nullopt;
+    auto tryPair = [&](Value maybeDiv,
+                       Value maybeConst) -> std::optional<int64_t> {
+      auto divMatch = matchZeroBasedRangeDiv(maybeDiv);
+      auto c = getSplatInteger(maybeConst);
+      if (divMatch && c && divMatch->first == range && divMatch->second == *c)
+        return *c;
+      return std::nullopt;
+    };
+    if (auto c = tryPair(mulOp.getLhs(), mulOp.getRhs()))
+      return std::make_pair(range, *c);
+    if (auto c = tryPair(mulOp.getRhs(), mulOp.getLhs()))
+      return std::make_pair(range, *c);
+  }
+  return std::nullopt;
+}
+
+static std::optional<TiledRange2DAccess>
+matchTiledRange2DImpl(Operation *operation) {
+  if (!operation || operation->getNumOperands() == 0)
+    return std::nullopt;
+  llvm::StringRef opName = operation->getName().getStringRef();
+  if (opName != "tt.load" && opName != "tt.store")
+    return std::nullopt;
+  Value ptr = operation->getOperand(0);
+  auto ptrType = dyn_cast<RankedTensorType>(ptr.getType());
+  if (!ptrType || !ptrType.hasStaticShape() || ptrType.getRank() != 1)
+    return std::nullopt;
+  const int64_t totalElements = ptrType.getDimSize(0);
+  if (totalElements <= 1)
+    return std::nullopt;
+
+  SmallVector<Value, 8> terms;
+  while (auto addPtr = ptr.getDefiningOp<triton::AddPtrOp>()) {
+    terms.push_back(addPtr.getOffset());
+    ptr = addPtr.getPtr();
+  }
+  if (terms.empty() || !isUniformTensorValue(ptr))
+    return std::nullopt;
+
+  triton::MakeRangeOp matchedRange;
+  int64_t matchedDivisor = 0;
+  bool foundRow = false;
+  bool foundCol = false;
+  std::optional<int64_t> rowStride;
+  std::optional<int64_t> colStride;
+
+  while (!terms.empty()) {
+    Value term = stripIntCasts(terms.pop_back_val());
+    if (!term)
+      return std::nullopt;
+    if (auto addOp = term.getDefiningOp<arith::AddIOp>()) {
+      terms.push_back(addOp.getLhs());
+      terms.push_back(addOp.getRhs());
+      continue;
+    }
+    if (isUniformTensorValue(term))
+      continue;
+
+    Value core = term;
+    std::optional<int64_t> scale = int64_t(1);
+    if (auto mulOp = term.getDefiningOp<arith::MulIOp>()) {
+      if (isUniformTensorValue(mulOp.getRhs())) {
+        core = stripIntCasts(mulOp.getLhs());
+        scale = getRuntimeOrConstantInt(mulOp.getRhs());
+      } else if (isUniformTensorValue(mulOp.getLhs())) {
+        core = stripIntCasts(mulOp.getRhs());
+        scale = getRuntimeOrConstantInt(mulOp.getLhs());
+      } else {
+        return std::nullopt;
+      }
+    }
+
+    if (auto divMatch = matchZeroBasedRangeDiv(core)) {
+      if (foundRow)
+        return std::nullopt;
+      if (matchedRange && (matchedRange != divMatch->first ||
+                           matchedDivisor != divMatch->second))
+        return std::nullopt;
+      matchedRange = divMatch->first;
+      matchedDivisor = divMatch->second;
+      rowStride = scale;
+      foundRow = true;
+      continue;
+    }
+    if (auto modMatch = matchZeroBasedRangeMod(core)) {
+      if (foundCol)
+        return std::nullopt;
+      if (matchedRange && (matchedRange != modMatch->first ||
+                           matchedDivisor != modMatch->second))
+        return std::nullopt;
+      matchedRange = modMatch->first;
+      matchedDivisor = modMatch->second;
+      colStride = scale;
+      foundCol = true;
+      continue;
+    }
+    return std::nullopt;
+  }
+
+  if (!foundRow || !foundCol || !matchedRange || matchedDivisor <= 1 ||
+      totalElements % matchedDivisor != 0)
+    return std::nullopt;
+  if (!colStride || *colStride <= 0)
+    return std::nullopt;
+  if (rowStride && *rowStride <= 0)
+    return std::nullopt;
+
+  TiledRange2DAccess result;
+  result.rows = totalElements / matchedDivisor;
+  result.cols = matchedDivisor;
+  result.rowStride = rowStride;
+  result.colStride = colStride;
+  return result;
+}
+
 static AddressPatternSummary
 makeAddressSummary(Operation *operation, int64_t ordinal,
                    const std::optional<triton::PtrOffsetInfo> &pointerInfo) {
@@ -485,6 +705,35 @@ makeAddressSummary(Operation *operation, int64_t ordinal,
   auto type = dyn_cast<RankedTensorType>(pointer.getType());
   if (!type || !type.hasStaticShape())
     return summary;
+  if (auto tiled = matchTiledRange2DImpl(operation)) {
+    AddressAxisSummary rowAxis;
+    rowAxis.extent = tiled->rows;
+    rowAxis.offsetAxisInfo = "structured";
+    rowAxis.knownStride = tiled->rowStride;
+    rowAxis.provenance = "no_loaded_value";
+    rowAxis.hasUnknownComponent = !tiled->rowStride.has_value();
+    rowAxis.regularity =
+        tiled->rowStride ? "fixed_stride" : "uniform_runtime_stride";
+    rowAxis.reason = "tiled_range_2d_modulo";
+    AddressAxisSummary colAxis;
+    colAxis.extent = tiled->cols;
+    colAxis.offsetAxisInfo = "structured";
+    colAxis.knownStride = tiled->colStride;
+    colAxis.provenance = "no_loaded_value";
+    colAxis.hasUnknownComponent = false;
+    colAxis.regularity = "fixed_stride";
+    colAxis.reason = "tiled_range_2d_modulo";
+    summary.axes.push_back(std::move(rowAxis));
+    summary.axes.push_back(std::move(colAxis));
+    for (const AddressAxisSummary &axis : summary.axes) {
+      if (!summary.patternClass.empty())
+        summary.patternClass += "|";
+      summary.patternClass += axis.regularity;
+      if (axis.knownStride && *axis.knownStride != 0)
+        summary.patternClass += ":s" + std::to_string(*axis.knownStride);
+    }
+    return summary;
+  }
   auto terms = getAxisTerms(pointer);
   for (size_t axis = 0; axis < static_cast<size_t>(type.getRank()); ++axis) {
     AddressAxisSummary output;
@@ -559,6 +808,11 @@ classifyPartialContinuousTile(Operation *operation,
 
 namespace mlir::ascend {
 
+std::optional<TiledRange2DAccess>
+matchTiledRange2DAccess(Operation *operation) {
+  return matchTiledRange2DImpl(operation);
+}
+
 llvm::SmallVector<Operation *> collectUnstructuredMemoryOps(Operation *root) {
   llvm::SmallVector<Operation *> result;
   if (!root || !root->getContext()->getLoadedDialect<triton::TritonDialect>())
@@ -578,7 +832,8 @@ llvm::SmallVector<Operation *> collectUnstructuredMemoryOps(Operation *root) {
     auto axes =
         analyzePointerAxes(mapping.lookupOrNull(op), rewriter, offsetMap);
     if (axes && axes->hasUnstructuredDim() &&
-        !(axes->getStructured().size() == 1 && hasProvenBranchStride(op)))
+        !(axes->getStructured().size() == 1 &&
+          (hasProvenBranchStride(op) || matchTiledRange2DImpl(op))))
       result.push_back(op);
   });
   return result;
@@ -618,7 +873,7 @@ StageMemoryPatternAnalysis::StageMemoryPatternAnalysis(ModuleOp module) {
     auto axes = analyzePointerAxes(mapping.lookupOrNull(operation), rewriter,
                                    offsetMap);
     if (axes && axes->getStructured().size() == 1 &&
-        hasProvenBranchStride(operation))
+        (hasProvenBranchStride(operation) || matchTiledRange2DImpl(operation)))
       axes->getStructuredRef()[0] = PointerAxisInfo::structured;
     return axes;
   };

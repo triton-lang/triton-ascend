@@ -3,11 +3,13 @@
 #include "AscendModel/RouteModel/StageCostModels.h"
 #include "AscendModel/RouteModel/Models/ContiguousMemoryCostModel.h"
 #include "AscendModel/RouteModel/Models/IndirectGatherMemoryCostModel.h"
+#include "AscendModel/RouteModel/Models/LoopCarriedRecurrenceCostModel.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 
 #include "AscendModel/RouteModel/Models/StridedShortCostModel.h"
 #include "AscendModel/RouteModel/Reduction/ReductionCostModel.h"
+#include "AscendModel/RouteModel/Transpose/TransposeCostModel.h"
 
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringSet.h"
@@ -753,10 +755,9 @@ static void mapMaskedStridedCopyCompletion(
   const auto curve = curves->find(stridedAccess->rowStrideBytes());
   if (curve == curves->end())
     return;
-  // A strided access already priced by the closed-form strided-direct
-  // mechanism yields this floor: otherwise both charge the same bytes, and the
-  // measured absolute cost says the closed form is the more accurate of the
-  // two.  Accesses it did not claim keep the floor exactly as before.
+  // A strided access already priced by a closed-form model yields this floor:
+  // otherwise both charge the same bytes.  Accesses not claimed by a
+  // closed-form model keep the floor exactly as before.
   if (llvm::is_contained(claimed, stridedAccess))
     return;
   const auto floor =
@@ -971,11 +972,23 @@ static bool fullyDescribed(double described, double total) {
   return std::abs(described - total) <= 1e-9 * std::max(1.0, total);
 }
 
+static bool transposeWorkloadsDescribeOperation(const StageWorkload &work,
+                                                double totalElements) {
+  if (work.transposeWorkloads.empty())
+    return false;
+  double described = 0.0;
+  for (const TransposeWorkload &transpose : work.transposeWorkloads)
+    described +=
+        static_cast<double>(transpose.logicalElements) * transpose.count;
+  return fullyDescribed(described, totalElements);
+}
+
 /// Count issue instructions without collapsing distinct short operations into
 /// one vector/warp.
 static double countIssueInstructions(const StageWorkload &work,
                                      int64_t issueWidth, bool simd,
-                                     int64_t vectorWidthBits) {
+                                     int64_t vectorWidthBits,
+                                     bool skipTranspose = false) {
   if (issueWidth <= 0)
     return 0.0;
   const double width = static_cast<double>(issueWidth);
@@ -985,6 +998,8 @@ static double countIssueInstructions(const StageWorkload &work,
       summarizeSegmentedSimdInstructions(work, vectorWidthBits);
   for (const auto &entry : work.operationCounts) {
     if (simd && entry.first() == "simd.folded_flat_address")
+      continue;
+    if (skipTranspose && entry.first() == "layout.transpose")
       continue;
     double totalElements = 0.0;
     for (const auto &[elements, count] : entry.second)
@@ -1538,16 +1553,55 @@ static std::optional<StageResourceCycles> mapWorkload(
   }
   const SegmentedSimdInstructionSummary segmented =
       summarizeSegmentedSimdInstructions(work, profile.vectorWidthBits);
+  bool transposePricedViaWorkload = false;
+  double transposeIssueInstructions = 0.0;
   for (const auto &[name, counts] : work.operationCounts) {
+    double totalElements = 0.0;
+    for (const auto &[elements, count] : counts)
+      totalElements += static_cast<double>(elements) * count;
+    if (name == "layout.transpose" &&
+        transposeWorkloadsDescribeOperation(work, totalElements)) {
+      transposePricedViaWorkload = true;
+      const StageMode mode = simd ? StageMode::SIMD : StageMode::SIMT;
+      const bool verifiedCubeDotRhsAbsorption =
+          hardwareProfile &&
+          hardwareProfile->simdCubeDotRhsTransposeAbsorptionVerified;
+      const double issueWidth = static_cast<double>(profile.issueWidth);
+      bool anyTriggersGridStrideStartup = false;
+      for (const TransposeWorkload &transpose : work.transposeWorkloads) {
+        const TransposeCostResult priced = evaluateTransposeWorkload(
+            transpose, profile, mode, verifiedCubeDotRhsAbsorption);
+        anyTriggersGridStrideStartup |= priced.triggersGridStrideStartup;
+        resources.operationCompletion += priced.operationCompletionCycles;
+        resources.compute += priced.tTransposeSystemCycles;
+        resources.transpose += priced.tTransposeSystemCycles;
+        if (profile.issueWidth > 0 && priced.issueWorkElements > 0.0)
+          transposeIssueInstructions +=
+              transpose.count *
+              std::ceil(priced.issueWorkElements / issueWidth);
+        if (priced.pricingMode == TransposePricingMode::CubeDotRhsAbsorbed) {
+          resources.hasAbsorbedCubeDotTranspose = true;
+        } else {
+          resources.hasLegacyTransposeFallback = true;
+          if (!priced.hasPricingRate)
+            resources.hasUnprofiledTranspose = true;
+        }
+      }
+      if (anyTriggersGridStrideStartup) {
+        if (const StageOperationRate *rate = findOperationRate(profile, name);
+            rate && rate->gridStrideKernelStartupCycles > 0.0) {
+          resources.gridStrideStartup = std::max(
+              resources.gridStrideStartup, rate->gridStrideKernelStartupCycles);
+        }
+      }
+      continue;
+    }
     const StageOperationRate *rate = findOperationRate(profile, name);
     if (!rate || rate->throughput <= 0.0)
       continue;
     if (rate->gridStrideKernelStartupCycles > 0.0)
       resources.gridStrideStartup = std::max(
           resources.gridStrideStartup, rate->gridStrideKernelStartupCycles);
-    double totalElements = 0.0;
-    for (const auto &[elements, count] : counts)
-      totalElements += static_cast<double>(elements) * count;
     if (simd && rate->startupCycles == 0.0 && rate->freeWorkUnits == 0.0 &&
         fullyDescribed(segmented.logicalElements.lookup(name), totalElements)) {
       resources.compute +=
@@ -1663,6 +1717,8 @@ static std::optional<StageResourceCycles> mapWorkload(
                         static_cast<double>(extent - 1) *
                             helper->second.dependencyStepCycles;
           resources.prefixScanCriticalPath += count * completion;
+          if (useNonUnitStrideCompletion)
+            resources.nonUnitStrideScanCompletionCount += count;
           continue;
         }
       }
@@ -2379,11 +2435,19 @@ static std::optional<StageResourceCycles> mapWorkload(
                                 curvedLoad.warpInstructions == 0.0 &&
                                 work.complementaryLoadWarpServiceCredit == 0.0;
       const double rowCredit = genericTiles ? inactiveRowLoadWarpCredit : 0.0;
+      const SimtRecurrencePackedLoadAdjustment loadAdj =
+          genericTiles && stage.costModelKind ==
+                              StageCostModelKind::LoopCarriedRecurrence
+              ? computeSimtRecurrencePackedLoadAdjustment(work, profile)
+              : SimtRecurrencePackedLoadAdjustment{};
       resources.genericGmLoadWarpInstructions = std::max(
-          0.0, work.loadWarpInstructions - layout.loadWarpInstructions -
-                   curvedLoad.warpInstructions - rowCredit);
-      resources.load += resources.genericGmLoadWarpInstructions /
-                        profile.loadWarpInstructionsPerCycle;
+          0.0, work.loadWarpInstructions - loadAdj.packed16BitLoadSavings -
+                   loadAdj.mlpAccountedUnpackedWarps -
+                   layout.loadWarpInstructions - curvedLoad.warpInstructions -
+                   rowCredit);
+      resources.load +=
+          loadAdj.mlpLoadCycles + resources.genericGmLoadWarpInstructions /
+                                      profile.loadWarpInstructionsPerCycle;
       resources.store += std::max(0.0, work.storeWarpInstructions -
                                            layout.storeWarpInstructions -
                                            curvedStore.warpInstructions) /
@@ -2458,14 +2522,13 @@ static std::optional<StageResourceCycles> mapWorkload(
     if (wholeSimt &&
         stage.costModelKind == StageCostModelKind::LoopCarriedRecurrence &&
         profile.spillTransactionsPerCycle > 0.0) {
-      const double pressureFloor = peakLiveExcess(stage, profile) /
-                                   profile.spillTransactionsPerCycle *
-                                   profile.spillTransactionCoverage;
       const double alreadyOwned = resources.privateStackLoad +
                                   resources.privateStackStore +
                                   resources.privateStackCombinedFloor;
-      resources.spill = std::max(resources.spill,
-                                 std::max(0.0, pressureFloor - alreadyOwned));
+      resources.spill = std::max(
+          resources.spill,
+          computeSimtRecurrenceSpillFloor(
+              work, profile, peakLiveExcess(stage, profile), alreadyOwned));
     }
 
     if (work.indirectLoadCounts.empty() &&
@@ -2536,17 +2599,41 @@ static std::optional<StageResourceCycles> mapWorkload(
         std::max(0.0, resources.predicate -
                           instructions / profile.predicateOperationsPerCycle);
   }
+  double recurrenceShuffleDependency = 0.0;
   if (calibratedReduction && work.reductionOperations == 0.0) {
     resources.reduction = *calibratedReduction;
   } else {
     const double simdReductionStartupOwners =
-        std::min(1.0, std::max(0.0, work.reductionOperations));
-    resources.reduction =
-        simd && profile.reductionLaneStepsPerCycle > 0.0
-            ? simdReductionStartupOwners *
-                      profile.reductionOperationSetupCycles +
-                  work.shuffleLaneSteps / profile.reductionLaneStepsPerCycle
-            : work.shuffleLaneSteps / profile.shuffleLanesPerCycle;
+        stage.costModelKind == StageCostModelKind::LoopCarriedRecurrence
+            ? std::max(0.0, work.reductionOperations)
+            : std::min(1.0, std::max(0.0, work.reductionOperations));
+    const std::optional<double> linear1DSimdElements =
+        simd && stage.costModelKind == StageCostModelKind::LoopCarriedRecurrence
+            ? computeSimdLinear1DReductionElements(work)
+            : std::nullopt;
+    if (simd && profile.reductionLaneStepsPerCycle > 0.0) {
+      const double reductionBody =
+          linear1DSimdElements
+              ? *linear1DSimdElements /
+                    (profile.reductionLaneStepsPerCycle / 8.0)
+              : work.shuffleLaneSteps / profile.reductionLaneStepsPerCycle;
+      resources.reduction =
+          simdReductionStartupOwners * profile.reductionOperationSetupCycles +
+          reductionBody;
+    } else {
+      resources.reduction =
+          work.shuffleLaneSteps / profile.shuffleLanesPerCycle;
+    }
+    if (simd && profile.largeRowTwoReductionCompletionCycles > 0.0 &&
+        work.reductionOperations == 2.0 &&
+        work.reductionGeometryCounts.size() == 1) {
+      const auto &[geometry, count] = *work.reductionGeometryCounts.begin();
+      const auto [rows, extent, elementBits] = geometry;
+      if (count > 0.0 && rows > profile.irregularTileSmallRowMaximumRows &&
+          extent > 1 && !llvm::isPowerOf2_64(extent) && elementBits == 32)
+        resources.reduction +=
+            count * profile.largeRowTwoReductionCompletionCycles;
+    }
     if (simd && profile.scalarizedMultiResultReductionMinimumExtent > 0 &&
         profile.scalarizedMultiResultReductionReferenceResults > 0 &&
         profile.scalarizedMultiResultReductionElementsPerCycle > 0.0) {
@@ -2556,7 +2643,12 @@ static std::optional<StageResourceCycles> mapWorkload(
         const int64_t extent = std::get<1>(shape);
         const int64_t results = std::get<2>(shape);
         const int64_t bits = std::get<3>(shape);
-        if (count <= 0.0 ||
+        // BiShengIR scalarizes 2D (rows > 1) multi-result reductions into a
+        // ~14 cyc/elem nested scalar loop across all measured extents
+        // (32..1024; 48x128 holdout +0.35%), whereas 1D (rows == 1)
+        // multi-result reductions lower to hardware vector VCMAX even for
+        // narrow extents (32..128).
+        if (count <= 0.0 || rows <= 1 ||
             extent < profile.scalarizedMultiResultReductionMinimumExtent ||
             results < profile.scalarizedMultiResultReductionReferenceResults ||
             bits != 32)
@@ -2667,6 +2759,9 @@ static std::optional<StageResourceCycles> mapWorkload(
           resources.rowwiseReductionGroupBody = *body;
       }
     }
+    if (stage.costModelKind == StageCostModelKind::LoopCarriedRecurrence)
+      recurrenceShuffleDependency = applyLoopCarriedRecurrenceReduction(
+          stage, work, profile, simd, superblockFactor, resources);
     if (!simd && stage.costModelKind == StageCostModelKind::RowwiseReduction &&
         resources.rowwiseReductionGroupBody == 0.0) {
       // The generic shuffleLaneSteps workload counts source lanes at every
@@ -2697,7 +2792,6 @@ static std::optional<StageResourceCycles> mapWorkload(
                                             static_cast<double>(extent - 1);
           resources.reduction =
               scalarReductionOps / add->second.throughput * add->second.factor;
-
           const int64_t participatingLanes = std::min(extent, warpWidth);
           int64_t shuffleDepth = 0;
           for (int64_t lanes = participatingLanes; lanes > 1;
@@ -2714,33 +2808,6 @@ static std::optional<StageResourceCycles> mapWorkload(
                                        resources.rowwiseShuffleDependency);
         }
       }
-    }
-    if (stage.costModelKind == StageCostModelKind::LoopCarriedRecurrence &&
-        stage.features.hasReduction && work.shuffleLaneSteps > 0.0) {
-      auto factorCurve =
-          profile.recurrenceReductionGroupCyclesByFactorAndLaneSteps.find(
-              superblockFactor);
-      if (factorCurve !=
-              profile.recurrenceReductionGroupCyclesByFactorAndLaneSteps
-                  .end() &&
-          !factorCurve->second.empty() &&
-          work.shuffleLaneSteps <=
-              static_cast<double>(factorCurve->second.rbegin()->first))
-        resources.recurrenceGroupCriticalPath = interpolateOperationCost(
-            factorCurve->second,
-            static_cast<int64_t>(std::ceil(work.shuffleLaneSteps)));
-      auto startupCurve =
-          profile.recurrenceReductionGroupStartupCyclesByFactorAndLaneSteps
-              .find(superblockFactor);
-      if (startupCurve !=
-              profile.recurrenceReductionGroupStartupCyclesByFactorAndLaneSteps
-                  .end() &&
-          !startupCurve->second.empty() &&
-          work.shuffleLaneSteps <=
-              static_cast<double>(startupCurve->second.rbegin()->first))
-        resources.recurrenceGroupStartup = interpolateOperationCost(
-            startupCurve->second,
-            static_cast<int64_t>(std::ceil(work.shuffleLaneSteps)));
     }
   }
   if (calibratedReduction && work.reductionOperations > 0.0)
@@ -2844,20 +2911,24 @@ static std::optional<StageResourceCycles> mapWorkload(
       }
     }
   }
-  resources.issue = countIssueInstructions(work, profile.issueWidth, simd,
-                                           profile.vectorWidthBits) /
+  resources.issue = (countIssueInstructions(work, profile.issueWidth, simd,
+                                            profile.vectorWidthBits,
+                                            transposePricedViaWorkload) +
+                     transposeIssueInstructions) /
                     profile.issueOperationsPerCycle;
   resources.dot += resources.dotOperandGroup / superblockFactor;
   resources.prefixScanIssue =
       prefixScanIssuedInstructions / profile.issueOperationsPerCycle;
   resources.issue += resources.prefixScanIssue;
+  const double effectiveShuffle =
+      std::max(resources.shuffle, recurrenceShuffleDependency);
   if (stage.features.hasLoopCarriedDataDependency)
     resources.criticalPath = resources.scalar + resources.compute +
                              resources.predicate + resources.reduction +
-                             resources.shuffle + resources.dot;
+                             effectiveShuffle + resources.dot;
   else if (stage.features.hasReduction)
     resources.criticalPath = resources.compute + resources.predicate +
-                             resources.reduction + resources.shuffle;
+                             resources.reduction + effectiveShuffle;
   if (!simd && isContinuousMemoryStage(stage.costModelKind) &&
       resources.continuousStoreGroup == 0.0) {
     resources.storeLayoutService = storeLayoutService(
@@ -2973,6 +3044,18 @@ mapOrdinaryReduction(const LogicalStage &stage,
   if (!mapped)
     return std::nullopt;
   result.resources = *mapped;
+  if (mode == ReductionMode::SIMD &&
+      modeProfile.largeRowTwoReductionCompletionCycles > 0.0 &&
+      stage.workload.reductionOperations == 2.0 &&
+      stage.workload.reductionGeometryCounts.size() == 1) {
+    const auto &[geometry, count] =
+        *stage.workload.reductionGeometryCounts.begin();
+    const auto [rows, extent, elementBits] = geometry;
+    if (count > 0.0 && rows > modeProfile.irregularTileSmallRowMaximumRows &&
+        extent > 1 && !llvm::isPowerOf2_64(extent) && elementBits == 32)
+      result.resources.reduction +=
+          count * modeProfile.largeRowTwoReductionCompletionCycles;
+  }
   return result;
 }
 
@@ -2990,6 +3073,11 @@ static LogicalStage perAivStage(const LogicalStage &logical, int64_t parts) {
     for (const auto &[elements, count] : entry.second)
       counts[extent(elements)] += count;
     entry.second = std::move(counts);
+  }
+  for (TransposeWorkload &transpose : work.transposeWorkloads) {
+    const int64_t legacyBefore = transpose.legacyFallbackWorkElements();
+    transpose.logicalElements = extent(transpose.logicalElements);
+    transpose.legacyFallbackElementsOverride = extent(legacyBefore);
   }
   std::map<int64_t, double> predicates;
   for (const auto &[elements, count] : work.predicateCounts)
@@ -3232,13 +3320,6 @@ static void priceGridStrideTailBodies(const LogicalStage &stage,
   cost.formulaEvidence += "+grid_stride_active_program_tail";
 }
 
-static double recurrenceDependency(const StageResourceCycles &r,
-                                   const StageModeProfile &profile) {
-  return std::max(
-      {r.criticalPath, r.prefixScanCriticalPath,
-       r.scanShuffle * std::max(1.0, profile.prefixScanDependencyFactor)});
-}
-
 static double
 applySuperBlock(const LogicalStage &stage, const StageResourceCycles &resources,
                 const StageImplementation &implementation,
@@ -3304,34 +3385,14 @@ applySuperBlock(const LogicalStage &stage, const StageResourceCycles &resources,
   }
   if (stage.costModelKind == StageCostModelKind::RowwiseReduction)
     return fixed + rowwiseSuperBlockBody(stage, resources, factor);
-  // A recurrence is serial inside one logical program.
-  if (stage.costModelKind == StageCostModelKind::LoopCarriedRecurrence) {
-    const double oneProgramExecution =
-        resources.scalar + resources.load + resources.store + resources.atomic +
-        resources.sharedLayout + resources.compute + resources.predicate +
-        resources.reduction + resources.shuffle + resources.dot +
-        controlBody(resources) + resources.spill;
-    // A measured indirect-load group replaces the corresponding analytical load
-    // instructions.
-    const double recurrenceMemoryService =
-        resources.load + resources.store + resources.atomic +
-        resources.continuousLoadGroup + resources.continuousStoreGroup +
-        resources.indirectLoadGroup + resources.sharedLayout;
-    const double dependency =
-        resources.scanFormulaCounts.empty()
-            ? resources.criticalPath
-            : recurrenceDependency(resources, profile.simt);
-    const double oneProgramDependency =
-        dependency > 0.0
-            ? std::max(dependency + recurrenceMemoryService, resources.issue)
-            : std::max(oneProgramExecution, resources.issue);
-    const double groupBody = std::max(
-        {oneProgramDependency, factor * oneProgramExecution,
-         factor * resources.issue, resources.recurrenceGroupCriticalPath});
-    return fixed + resources.recurrenceGroupStartup +
-           iterations(stage) *
-               (groupBody + factor * resources.privateStackCombinedFloor);
-  }
+  if (stage.costModelKind == StageCostModelKind::LoopCarriedRecurrence)
+    return estimateRecurrenceSuperBlockCycles(
+        stage, resources, fixed, factor, controlBody(resources),
+        stage.workload.scalarLoadCount > 0.0
+            ? simtUniformLoadCycles(stage.workload.scalarLoadCount,
+                                    profile.simt)
+            : 0.0,
+        profile.simt.prefixScanDependencyFactor);
   if ((stage.costModelKind == StageCostModelKind::ContinuousTileMemory ||
        stage.costModelKind == StageCostModelKind::ContinuousTileStore ||
        stage.costModelKind == StageCostModelKind::ContinuousShortLoad ||
@@ -3498,24 +3559,9 @@ static double estimateStageBase(const LogicalStage &stage,
                                r.scalar + r.predicate});
     }
     return serial;
-  case StageCostModelKind::LoopCarriedRecurrence: {
-    // Loads, stores and layout conversion feed the next recurrence value.
-    const double recurrenceMemoryService =
-        r.load + r.store + r.continuousLoadGroup + r.continuousStoreGroup +
-        r.indirectLoadGroup + r.sharedLayout;
-    const double dependencyBody = recurrenceDependency(
-        r, mode == StageMode::SIMD ? profile.simd : profile.simt);
-    const double analyticalCritical =
-        dependencyBody > 0.0
-            ? std::max(dependencyBody + recurrenceMemoryService + r.atomic,
-                       r.issue)
-            : serialBody(r);
-    const double critical =
-        std::max(analyticalCritical, r.recurrenceGroupCriticalPath);
-    // Workload is already the aggregate work of all owned loops divided by
-    // count.
-    return r.setup + r.recurrenceGroupStartup + count * critical;
-  }
+  case StageCostModelKind::LoopCarriedRecurrence:
+    return estimateRecurrenceStageBaseCycles(stage, r, mode, profile, count,
+                                             serialBody(r));
   case StageCostModelKind::RowwiseReduction:
     if (mode == StageMode::SIMT && r.multiResultReductionGroupBody > 0.0)
       return r.setup +
@@ -4040,11 +4086,16 @@ bool StageModeProfile::isValid(StageMode mode) const {
                        static_cast<double>(vectorWidthBits),
                        static_cast<double>(vectorWidth),
                        static_cast<double>(issueWidth)}) ||
-      !finiteNonNegative({loadOperationSetupCycles, storeOperationSetupCycles,
-                          reductionOperationSetupCycles,
-                          reductionLaneStepsPerCycle,
-                          simtUniformLoadGroupMaxReads,
-                          maskedAccumulatorReductionCompletionSetupCycles}) ||
+      !finiteNonNegative(
+          {loadOperationSetupCycles, storeOperationSetupCycles,
+           reductionOperationSetupCycles, reductionLaneStepsPerCycle,
+           simtUniformLoadGroupMaxReads, largeRowTwoReductionCompletionCycles,
+           maskedAccumulatorReductionCompletionSetupCycles,
+           maskedStridedStoreKernelStartupCycles,
+           independentLoopExpDivPairCyclesPerElement,
+           independentLoopPredicateSelectCyclesPerElement,
+           straightLinePrefixScanKernelCompletionCycles,
+           nonUnitPrefixScanKernelCompletionCycles}) ||
       maximumReversePrefixScanExtent < 0)
     return false;
   const bool hasScalarizedMultiResultReduction =
@@ -4224,6 +4275,10 @@ bool StageModeProfile::isValid(StageMode mode) const {
   if (mode == StageMode::SIMD) {
     if (!(loadBytesPerCycle > 0.0 && storeBytesPerCycle > 0.0 &&
           reductionLaneStepsPerCycle > 0.0))
+      return false;
+    if (!finiteNonNegative(
+            {independentStridedLoadSmallGridStartupCycles.value_or(0.0),
+             tiny16BitSecondLoadStartupCycles}))
       return false;
     const bool hasIndependentLoadGroup =
         independentLoadGroupKernelStartupCycles != 0.0 ||
@@ -4532,8 +4587,26 @@ StageCostEvaluator::evaluate(const StagePartition &partition,
   table.simdLoadOperationStartupCycles = profile.simd.loadOperationSetupCycles;
   table.simdIndependentLoadGroupKernelStartupCycles =
       profile.simd.independentLoadGroupKernelStartupCycles;
+  table.simdTiny16BitSecondLoadStartupCycles =
+      profile.simd.tiny16BitSecondLoadStartupCycles;
+  table.simdIndependentLoadGroupIterationStartupCycles =
+      profile.simd.independentLoadGroupIterationStartupCycles;
+  table.simdIndependentLoadGroupBytesPerCycle =
+      profile.simd.independentLoadGroupBytesPerCycle;
+  table.simdIndependentStridedLoadSmallGridStartupCycles =
+      profile.simd.independentStridedLoadSmallGridStartupCycles;
+  table.simdIndependentLoopExpDivPairCyclesPerElement =
+      profile.simd.independentLoopExpDivPairCyclesPerElement;
+  table.simdIndependentLoopPredicateSelectCyclesPerElement =
+      profile.simd.independentLoopPredicateSelectCyclesPerElement;
+  table.simtMaskedStridedStoreKernelStartupCycles =
+      profile.simt.maskedStridedStoreKernelStartupCycles;
   table.simtStraightLinePrefixScanElementsPerCycle =
       profile.simt.straightLinePrefixScanElementsPerCycle;
+  table.simtStraightLinePrefixScanKernelCompletionCycles =
+      profile.simt.straightLinePrefixScanKernelCompletionCycles;
+  table.simdNonUnitPrefixScanKernelCompletionCycles =
+      profile.simd.nonUnitPrefixScanKernelCompletionCycles;
   table.simtStraightLinePrefixScanCompletionEvidence =
       profile.simt.straightLinePrefixScanCompletionEvidence;
   table.wholeSimdCompletionCurves = profile.simd.wholeSimdCompletionCurves;
@@ -4550,6 +4623,7 @@ StageCostEvaluator::evaluate(const StagePartition &partition,
       profile.simd.irregularTileLargeWorkingSetFullPhysicalMinimumBytes;
   table.simdIrregularTileCompletionEvidence =
       profile.simd.irregularTileCompletionEvidence;
+  populateRecurrenceCostTableFields(table, profile);
   table.simtGridStrideIndirectDotCompositionBodyResidualByFactorAndGeometry =
       profile.simt
           .gridStrideIndirectDotCompositionBodyResidualByFactorAndGeometry;
@@ -4667,7 +4741,16 @@ StageCostEvaluator::evaluate(const StagePartition &partition,
     logicalCost.localSimtFactors = stage.localSimtFactors;
 
     llvm::SmallVector<StageImplementation> implementations;
-    if (stage.simdLegal &&
+    const bool simdAtomicLowerable = llvm::none_of(
+        stage.workload.atomicWorkloads, [](const AtomicWorkload &atomic) {
+          return atomic.kind == "fadd" && atomic.dataType == "f32" &&
+                 atomic.resultUsed;
+        });
+    const bool simdPrefixScanLowerable =
+        llvm::none_of(stage.workload.prefixScanCounts, [](const auto &entry) {
+          return entry.second > 0.0 && std::get<3>(entry.first) > 1;
+        });
+    if (stage.simdLegal && simdAtomicLowerable && simdPrefixScanLowerable &&
         modeSupportsPrefixScan(stage, profile.simd, StageMode::SIMD))
       implementations.push_back({StageMode::SIMD, 1, false});
     if (stage.simtLegal)
@@ -4862,7 +4945,10 @@ StageCostEvaluator::evaluate(const StagePartition &partition,
         cost.formulaEvidence += "+elementwise_workload";
 
       bool usedSaturatedComputeFallback = false;
-      bool hasUnprofiledExecution = false;
+      bool hasUnprofiledExecution = resources->hasUnprofiledTranspose;
+      const bool transposePricedViaWorkload =
+          resources->hasLegacyTransposeFallback ||
+          resources->hasAbsorbedCubeDotTranspose;
       for (const auto &entry : stage.workload.operationCounts) {
         // generic.issue is the intentional class for shape/view/layout
         // bookkeeping that consumes issue capacity but no FP32 ALU resource.
@@ -4872,6 +4958,8 @@ StageCostEvaluator::evaluate(const StagePartition &partition,
         // folded into the flat DMA descriptor for SIMD.
         if (entry.first() == "simd.folded_flat_address")
           continue;
+        if (transposePricedViaWorkload && entry.first() == "layout.transpose")
+          continue;
         usedSaturatedComputeFallback |=
             usesSaturatedComputeFallback(modeProfile, entry.first());
         const StageOperationRate *rate =
@@ -4879,6 +4967,10 @@ StageCostEvaluator::evaluate(const StagePartition &partition,
         if (!rate || rate->throughput <= 0.0)
           hasUnprofiledExecution = true;
       }
+      if (resources->hasLegacyTransposeFallback)
+        cost.formulaEvidence += "+transpose:legacy_materialized_fallback";
+      if (resources->hasAbsorbedCubeDotTranspose)
+        cost.formulaEvidence += "+transpose:cube_dot_rhs_absorbed";
       if (hasUnprofiledExecution)
         cost.formulaEvidence += "+unprofiled_vector_execution";
       if (usedSaturatedComputeFallback)
@@ -4952,6 +5044,12 @@ StageCostEvaluator::evaluate(const StagePartition &partition,
       }
       if (resources->rowwiseReductionGroupBody > 0.0)
         cost.formulaEvidence += "+bounded_ttir_row_extent_surface";
+      populateRecurrenceUniformLoadLatency(
+          executionStage, *resources, implementation,
+          executionStage.workload.scalarLoadCount > 0.0
+              ? simtUniformLoadCycles(executionStage.workload.scalarLoadCount,
+                                      profile.simt)
+              : 0.0);
       cost.totalCycles = applySuperBlock(
           executionStage, *resources, implementation, profile,
           &cost.predicatedTailBodyCycles, &cost.formulaEvidence);
@@ -4982,7 +5080,8 @@ StageCostEvaluator::evaluate(const StagePartition &partition,
               mapWorkload(stage, modeProfile, implementation.mode,
                           implementation.superblockFactor,
                           implementation.mode == StageMode::SIMT &&
-                              !implementation.localScope);
+                              !implementation.localScope,
+                          std::nullopt, {}, &profile);
           if (!fullResources)
             continue;
           const double unpartitionedTotal =

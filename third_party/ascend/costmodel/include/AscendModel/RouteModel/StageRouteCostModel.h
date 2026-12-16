@@ -8,6 +8,7 @@
 #define ASCENDMODEL_ROUTEMODEL_STAGEROUTECOSTMODEL_H
 
 #include "AscendModel/RouteModel/Reduction/ReductionWorkload.h"
+#include "AscendModel/RouteModel/Transpose/TransposeWorkload.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/Error.h"
@@ -34,6 +35,28 @@ enum class StageScheduleKind {
   IndependentPipelined,
   LoopCarriedSerial,
   PartiallyDependent,
+};
+
+/// Device-task boundaries and concurrent body costs for one execution domain.
+/// StageRoutePlan prices the longest scheduling slot. Until per-parent body
+/// estimates are available, place that body at the last modeled parent start.
+struct KernelLaunchCost {
+  double firstDispatch = 0.0;
+  double multiParentFirstDispatch = 0.0;
+  double parentStartInterval = 0.0;
+  double scalarPrologue = 0.0;
+  double scalarEpilogue = 0.0;
+  double taskResponse = 0.0;
+  double parentBodyPressure = 0.0;
+  double pipelinedParentBodyPressure = 0.0;
+  double scalarStoreParentPressure = 0.0;
+  double scalarStorePressureCap = 0.0;
+  std::string evidence;
+
+  bool isValid() const;
+  double dispatchStart(int64_t physicalProgramCount) const;
+  double lastParentOffset(int64_t physicalProgramCount) const;
+  double estimate(int64_t physicalProgramCount) const;
 };
 
 /// Completion-inclusive correction for a structurally matched whole-SIMT dot
@@ -231,6 +254,13 @@ struct StageMemoryAccess {
   bool masked = false;
   /// True when at least one address component is produced by a memory load.
   bool addressDependsOnLoadedIndex = false;
+  /// True when the pointer depends on an enclosing non-AutoBlockify loop IV or
+  /// loop-updated pointer/address argument (streaming across iterations rather
+  /// than re-reading the same cache footprint each iteration).
+  bool addressVariesAcrossLoop = false;
+  /// True when the pointer depends on a loop-carried data value (e.g. a
+  /// previous iteration's reduction result), preventing load prefetch overlap.
+  bool addressDependsOnLoopCarriedData = false;
   bool addressHasNonAffineTensorComputation = false;
   /// True when a tensor address is selected by scalar control flow (currently
   /// an scf.if result).
@@ -370,6 +400,8 @@ struct StageWorkload {
   // Keep operation boundaries until mode-specific lane rounding is applied.
   llvm::StringMap<std::map<int64_t, double>> operationCounts;
   std::vector<TensorOperationWorkload> tensorOperationWorkloads;
+  /// Mode-independent logical transpose geometry extracted from TTIR.
+  std::vector<TransposeWorkload> transposeWorkloads;
   /// Per-op address summaries, not multiplied by loop trips.
   std::vector<AddressPatternSummary> addressPatterns;
   double scalarOperations = 0.0;
@@ -527,6 +559,12 @@ struct StageResourceCycles {
   double singlePhysicalProgramAtomic = 0.0;
   bool hasSinglePhysicalProgramAtomicRate = false;
   double compute = 0.0;
+  /// Diagnostic attribution only: transpose compute sub-component already
+  /// included in `compute` (not additive).
+  double transpose = 0.0;
+  bool hasLegacyTransposeFallback = false;
+  bool hasAbsorbedCubeDotTranspose = false;
+  bool hasUnprofiledTranspose = false;
   /// Serialized backend completion paid once per semantic tensor-operation
   /// instance.
   double operationCompletion = 0.0;
@@ -578,6 +616,8 @@ struct StageResourceCycles {
   /// Sum of scan completion costs per Stage iteration.
   double scanCompletionCycles = 0.0;
   std::map<std::string, double> scanFormulaCounts;
+  /// Scan instances already covered by the measured SIMD non-unit stride fit.
+  double nonUnitStrideScanCompletionCount = 0.0;
   /// Completion-inclusive body cost from an isolated dynamic grid-stride
   /// prefix-scan sweep. It replaces the decomposed scan/load/store estimate.
   double gridStridePrefixScanBody = 0.0;
@@ -589,6 +629,8 @@ struct StageResourceCycles {
   double recurrenceGroupCriticalPath = 0.0;
   /// One-time intercept of the matching physical-group recurrence sweep.
   double recurrenceGroupStartup = 0.0;
+  /// Shared per-group uniform scalar load latency (not multiplied by F).
+  double uniformLoadLatency = 0.0;
   /// Candidate-specific measured incremental memory cost for one physical
   /// group.
   double continuousLoadGroup = 0.0;
@@ -624,7 +666,7 @@ struct StageResourceCycles {
   double criticalPath = 0.0;
   bool indirectMemoryAnalyticalFallback = false;
 
-  std::array<std::pair<llvm::StringRef, double>, 64> keyedValues() const;
+  std::array<std::pair<llvm::StringRef, double>, 65> keyedValues() const;
   bool isFiniteAndNonNegative() const;
   llvm::json::Object toJSON() const;
   /// Preserve every non-zero resource while omitting default-valued
@@ -846,6 +888,7 @@ struct StageRouteCompletionProfile {
     double baseReductionSystemCycles = 0.0;
     double perIndependentSequenceReductionSystemCycles = 0.0;
     double maximumReductionSystemCycles = 0.0;
+    std::map<int64_t, double> smallContiguousBodyByElements;
     int64_t largeMinimumIndependentSequences = 0;
     int64_t largeMaximumIndependentSequences = 0;
     int64_t largeMinimumExtent = 0, largeMaximumExtent = 0;
@@ -861,6 +904,9 @@ struct StageRouteCompletionProfile {
     int64_t minimumRows = 0, maximumRows = 0;
     int64_t minimumExtent = 0, maximumExtent = 0;
     double sharedCompletionSystemCycles = 0.0;
+    int64_t largeMinimumRows = 0, largeMaximumRows = 0;
+    int64_t largeMinimumExtent = 0, largeMaximumExtent = 0;
+    double largeAdditionalCompletionSystemCycles = 0.0;
     std::string evidence;
     bool isValid() const;
   } straightLineAddReduction;
@@ -898,8 +944,18 @@ struct StageCostTable {
   /// One-time kernel establishment cost for a group of independent SIMD load
   /// streams.
   double simdIndependentLoadGroupKernelStartupCycles = 0.0;
+  double simdTiny16BitSecondLoadStartupCycles = 0.0;
+  double simdIndependentLoadGroupIterationStartupCycles = 0.0;
+  double simdIndependentLoadGroupBytesPerCycle = 0.0;
+  std::optional<double> simdIndependentStridedLoadSmallGridStartupCycles;
+  double simdIndependentLoopExpDivPairCyclesPerElement = 0.0;
+  double simdIndependentLoopPredicateSelectCyclesPerElement = 0.0;
+  /// One-time SIMT MTE3 establishment for a masked strided-store loop.
+  double simtMaskedStridedStoreKernelStartupCycles = 0.0;
   /// Completion-inclusive backend-helper rate for a straight-line SIMT scan.
   double simtStraightLinePrefixScanElementsPerCycle = 0.0;
+  double simtStraightLinePrefixScanKernelCompletionCycles = 0.0;
+  double simdNonUnitPrefixScanKernelCompletionCycles = 0.0;
   std::string simtStraightLinePrefixScanCompletionEvidence;
   std::vector<WholeSimdCompletionCurve> wholeSimdCompletionCurves;
   std::vector<WholeSimtCompletionCurve> wholeSimtCompletionCurves;
@@ -910,6 +966,12 @@ struct StageCostTable {
   std::string simdGridStrideIndirectDotCompositionEvidence;
   int64_t simdIrregularTileLargeWorkingSetFullPhysicalMinimumBytes = 0;
   std::string simdIrregularTileCompletionEvidence;
+  int64_t simdRecurrenceLlcCapacityBytes = 0;
+  double simdRecurrenceColdHbmMissLatencyCycles = 0.0;
+  double simdRecurrenceColdHbmLatencyAmortizationBytes = 0.0;
+  int64_t simtRecurrenceLlcCapacityBytes = 0;
+  double simtRecurrenceColdHbmReadBytesPerCycle = 0.0;
+  double simtRecurrenceColdHbmMissLatencyCycles = 0.0;
   std::map<int64_t, std::map<int64_t, std::map<int64_t, double>>>
       simtGridStrideIndirectDotCompositionBodyResidualByFactorAndGeometry;
   std::map<int64_t, std::map<int64_t, std::map<int64_t, double>>>
@@ -1001,6 +1063,13 @@ struct StageRuntimeSchedule {
   std::string tailMode;
 };
 
+struct StageParentClassCost {
+  int64_t parentCount = 0;
+  int64_t logicalPrograms = 0;
+  int64_t lastDispatchOrdinal = 0;
+  double bodySystemCycles = 0.0;
+};
+
 struct StageRoutePlan {
   StageKernelRouteKind candidate = StageKernelRouteKind::AllSIMD;
   bool legal = false;
@@ -1019,6 +1088,12 @@ struct StageRoutePlan {
   int64_t runtimeLogicalProgramsPerSchedulingSlot = 0;
   int64_t runtimeFullGroupCount = 0;
   int64_t runtimeTailProgramCount = 0;
+  // Contiguous V1 chunks with a linearly priced SIMD body.
+  int64_t fullPhysicalParentCount = 0;
+  int64_t partialPhysicalParentPrograms = 0;
+  double cyclesPerLogicalProgram = 0.0;
+  // Latest finish candidate in each calibrated physical parent class.
+  std::vector<StageParentClassCost> parentClassCosts;
   /// Per-Stage execution-domain schedule.
   std::vector<StageRuntimeSchedule> runtimeStages;
   int64_t runtimeLoopIterationCount = 1;
@@ -1048,6 +1123,9 @@ struct StageCostModelSummary {
   /// Auditable pure-SIMT plans for each legal whole-kernel factor.
   std::map<int64_t, StageRoutePlan> allSimtFactorPlans;
   StageRoutePlan mixed;
+  /// Auditable Mixed plans before the complete kernel launch envelope selects
+  /// the execution domain and factor.
+  std::vector<StageRoutePlan> mixedFactorPlans;
   /// Fixed parent context for comparing individual SIMT Stage bodies. This
   /// does not describe an all-SIMT executable (which may have a different Q).
   int64_t calibrationLogicalPrograms = 0;

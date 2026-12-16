@@ -19,11 +19,12 @@
 # THE SOFTWARE.
 
 import pytest
-import triton
-import triton.language as tl
-import time
 import torch
 import torch_npu
+import triton
+import triton.language as tl
+from triton.compiler.errors import CompilationError
+
 import test_common
 
 
@@ -56,3 +57,14 @@ def test_neg(param_list):
     y_cal = torch.zeros(shape, dtype=eval('torch.' + dtype)).npu()
     triton_neg[ncore, 1, 1](x0, y_cal, xblock, xblock_sub)
     test_common.validate_cmp(dtype, y_cal, y_ref)
+
+
+@pytest.mark.parametrize('param_list', [
+    ['bool', (8, 8), 8, 8, 8],
+])
+def test_neg_error(param_list):
+    dtype, shape, ncore, xblock, xblock_sub = param_list
+    x0 = test_common.generate_tensor(shape, dtype).npu()
+    y_cal = torch.zeros(shape, dtype=eval('torch.' + dtype)).npu()
+    with pytest.raises(CompilationError, match="does not support dtype"):
+        triton_neg[ncore, 1, 1](x0, y_cal, xblock, xblock_sub)

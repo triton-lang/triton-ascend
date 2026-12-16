@@ -806,11 +806,11 @@ static LogicalResult tryRewriteAddPtrLoad(triton::LoadOp op,
       addScalarOffsetToTensor(offsetTensor, scalarOffset, loc, rewriter);
 
   auto unstructuredLoad = rewriter.create<triton::ascend::UnstructuredLoadOp>(
-      loc, resultType, src, offsetTensor,
-      getAllUnstructuredDims(resultType, rewriter), op.getMask(), op.getOther(),
-      op.getCacheAttr(), op.getEvictAttr(),
+      loc, resultType, src, offsetTensor, op.getMask(), op.getOther(),
       rewriter.getBoolAttr(
           ConverterUtils::requiresVolatileIndirectLoad(op.getPtr(), op)));
+  unstructuredLoad->setAttr("unstructuredDims",
+                            getAllUnstructuredDims(resultType, rewriter));
   unstructuredLoad->setAttr(RewrittenByStridedLoadStoreRewriteTAG,
                             UnitAttr::get(rewriter.getContext()));
 
@@ -1008,11 +1008,11 @@ static LogicalResult tryRewriteBlockPtrLoad(triton::LoadOp op,
 
   // ---- Emit ascend.unstructured_load ----
   auto unstructuredLoad = rewriter.create<triton::ascend::UnstructuredLoadOp>(
-      loc, resultType, src, offsetTensor,
-      getAllUnstructuredDims(resultType, rewriter), mask, other,
-      op.getCacheAttr(), op.getEvictAttr(),
+      loc, resultType, src, offsetTensor, mask, other,
       rewriter.getBoolAttr(
           ConverterUtils::requiresVolatileIndirectLoad(op.getPtr(), op)));
+  unstructuredLoad->setAttr("unstructuredDims",
+                            getAllUnstructuredDims(resultType, rewriter));
   unstructuredLoad->setAttr(RewrittenByStridedLoadStoreRewriteTAG,
                             UnitAttr::get(rewriter.getContext()));
 
@@ -1133,9 +1133,9 @@ static LogicalResult tryRewriteAddPtrStore(triton::StoreOp op,
       addScalarOffsetToTensor(offsetTensor, scalarOffset, loc, rewriter);
 
   auto unstructuredStore = rewriter.create<triton::ascend::UnstructuredStoreOp>(
-      loc, src, offsetTensor, op.getValue(),
-      getAllUnstructuredDims(valueType, rewriter), op.getMask(),
-      op.getCacheAttr(), op.getEvictAttr());
+      loc, src, offsetTensor, op.getValue(), op.getMask());
+  unstructuredStore->setAttr("unstructuredDims",
+                             getAllUnstructuredDims(valueType, rewriter));
   unstructuredStore->setAttr(RewrittenByStridedLoadStoreRewriteTAG,
                              UnitAttr::get(rewriter.getContext()));
 
@@ -1293,9 +1293,9 @@ static LogicalResult tryRewriteBlockPtrStore(triton::StoreOp op,
   }
 
   auto unstructuredStore = rewriter.create<triton::ascend::UnstructuredStoreOp>(
-      loc, src, offsetTensor, op.getValue(),
-      getAllUnstructuredDims(valueType, rewriter), mask, op.getCacheAttr(),
-      op.getEvictAttr());
+      loc, src, offsetTensor, op.getValue(), mask);
+  unstructuredStore->setAttr("unstructuredDims",
+                             getAllUnstructuredDims(valueType, rewriter));
   unstructuredStore->setAttr(RewrittenByStridedLoadStoreRewriteTAG,
                              UnitAttr::get(rewriter.getContext()));
 

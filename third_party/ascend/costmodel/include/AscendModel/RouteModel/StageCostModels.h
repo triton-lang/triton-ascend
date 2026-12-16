@@ -336,10 +336,16 @@ struct StageModeProfile {
   /// SIMD independent-loop MTE2 envelope for two or more uninterrupted FP32
   /// load streams.
   double independentLoadGroupKernelStartupCycles = 0.0;
+  double tiny16BitSecondLoadStartupCycles = 0.0;
+  std::optional<double> independentStridedLoadSmallGridStartupCycles;
   double independentLoadGroupIterationStartupCycles = 0.0;
   double independentLoadGroupBytesPerCycle = 0.0;
   int64_t independentLoadGroupMinimumOperations = 0;
   int64_t independentLoadGroupMaximumOperations = 0;
+  /// Completion residuals for backend-expanded operation compositions inside
+  /// an independent SIMD loop, beyond the standalone operation rates.
+  double independentLoopExpDivPairCyclesPerElement = 0.0;
+  double independentLoopPredicateSelectCyclesPerElement = 0.0;
   int64_t computedAddressScalarizedLoadMinimumElements = 0;
   int64_t computedAddressScalarizedLoadMaximumElements = 0;
   double computedAddressScalarizedLoadCyclesPerElement = 0.0;
@@ -366,6 +372,9 @@ struct StageModeProfile {
       maskedStridedLoadCopyCompletionByStrideBytes;
   std::map<int64_t, MaskedStridedCopyCompletionCost>
       maskedStridedStoreCopyCompletionByStrideBytes;
+  /// One-time MTE3 establishment for a masked strided-store loop. Per-row
+  /// service remains in maskedStridedStoreCopyCompletionByStrideBytes.
+  double maskedStridedStoreKernelStartupCycles = 0.0;
   /// Generic SIMD completion floor for statically padded rectangular tiles.
   bool irregularTileCompletionEnabled = false;
   int64_t irregularTilePhysicalThresholdElements = 0;
@@ -422,6 +431,7 @@ struct StageModeProfile {
   /// Source-level row-reduction envelope.
   double reductionOperationSetupCycles = 0.0;
   double reductionLaneStepsPerCycle = 0.0;
+  double largeRowTwoReductionCompletionCycles = 0.0;
   int64_t scalarizedMultiResultReductionMinimumExtent = 0;
   int64_t scalarizedMultiResultReductionReferenceResults = 0;
   double scalarizedMultiResultReductionSetupCycles = 0.0;
@@ -466,6 +476,8 @@ struct StageModeProfile {
   /// Completion-inclusive throughput of the backend external helper used by a
   /// straight-line SIMT scan.
   double straightLinePrefixScanElementsPerCycle = 0.0;
+  double straightLinePrefixScanKernelCompletionCycles = 0.0;
+  double nonUnitPrefixScanKernelCompletionCycles = 0.0;
   std::string straightLinePrefixScanCompletionEvidence;
   /// SIMD helper completion curves keyed by structural combine class.
   std::map<std::string, StraightLinePrefixScanCost>
@@ -568,6 +580,19 @@ struct StageModeProfile {
   /// One-time startup of the same measured recurrence group.
   std::map<int64_t, std::map<int64_t, double>>
       recurrenceReductionGroupStartupCyclesByFactorAndLaneSteps;
+  /// Measured 3x BAR.THREAD_BLOCK + STS/LDS cross-warp reduction sync cost
+  /// indexed by participating warp count.
+  std::map<int64_t, double> crossWarpReductionBarrierCyclesByWarps;
+  /// Measured private-stack spill throughput (excess regs / sys_cnt) indexed by
+  /// active warp count (8-warp fze_default + 16/32-warp recurrence sweeps).
+  std::map<int64_t, double> spillTransactionsPerCycleByWarps;
+  /// Usable shared L2/LLC capacity and cold-HBM read parameters for
+  /// analytical LoopCarriedRecurrence stages whose active-wave read footprint
+  /// exceeds LLC.
+  int64_t recurrenceLlcCapacityBytes = 0;
+  double recurrenceColdHbmReadBytesPerCycle = 0.0;
+  double recurrenceColdHbmMissLatencyCycles = 0.0;
+  double recurrenceColdHbmLatencyAmortizationBytes = 0.0;
   bool singleResultRowReductionRecurrenceCompletionEnabled = false;
   int64_t singleResultRowReductionRecurrenceMinimumExtent = 0;
   int64_t singleResultRowReductionRecurrenceMaximumExtent = 0;
@@ -646,6 +671,10 @@ struct HardwareProfile {
   int64_t superblockUsefulFactorLimit = 1;
   int64_t superblockPersistentStatePressureFreeFactor = 1;
   double superblockPersistentStateBytesPerCycle = 1.0;
+  /// Per-invocation flag set from the concrete actual device target. Defaults
+  /// to false on cached profiles so missing or unverified targets
+  /// conservatively keep legacy transpose pricing.
+  bool simdCubeDotRhsTransposeAbsorptionVerified = false;
   StageModeProfile simd;
   StageModeProfile simt;
   ScopeHandoffCost scopeHandoff;

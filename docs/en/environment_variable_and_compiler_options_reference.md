@@ -42,7 +42,7 @@ Compilation mode restrictions are defined before the [compiler option table](#co
 | Compilation | `TRITON_OVERRIDE_DIR` | Sets the directory containing override files. | `$TRITON_HOME/.triton/override` | Yes | Yes |
 | Compilation | `TRITON_F32_DEFAULT` | Sets the default F32 input precision for `tl.dot`; Ascend uses `ieee` or `hf32`, and maps compatibility input `tf32` to `hf32`. | Unset; backend uses `ieee` | Yes | Yes |
 | Compilation | `TRITON_ALLOW_NON_CONSTEXPR_GLOBALS` | Allows non-`constexpr` globals in the JIT frontend. | Off | Yes | Yes |
-| Compilation | `TRITON_ENABLE_BOOL_I1` | Set to `1` to make `tl.load` and `index_select_simd` return `tl.int1` for bool inputs. When `tl.store` writes a number to a bool buffer, it tests for a nonzero value before storing 0 or 1. Set to `0` or leave unset to keep the legacy i8 conversions. | Off | Yes | Yes |
+| Compilation | `TRITON_ENABLE_BOOL_I1` | Set to `1` before starting Python to make `tl.load` and `index_select_simd` return `tl.int1` for bool inputs. A numeric `tl.store` to a bool buffer tests for a nonzero value before writing 0 or 1. Set to `0` or leave unset for legacy i8 conversions. Both modes use one byte per bool element. Restart the process to switch modes. | Off | Yes | Yes |
 | Compilation | `TRITON_ENABLE_LIBDEVICE` | Adds a libdevice link on the Atlas A2 products/Atlas A3 products compiler path. Any nonempty value, including `"0"`, enables it. | Unset | Yes | — |
 | Cache and autotuning | `TRITON_ASCEND_ENABLE_DYNAMIC_REUSE` | Controls automatic reuse of kernels across changes to eligible `constexpr` parameters: `0` disables reuse, `1` enables dynamic reuse, and `2` also enables tile reuse and background compilation. | `0` | Yes | Yes; tile reuse excludes `simt_only` |
 | Cache and autotuning | `TRITON_HOME` | Sets the base for cache, dump, and override directories. | User home | Yes | Yes |
@@ -135,7 +135,6 @@ The table below lists each configuration group by purpose; the fields of each gr
 
 | Field | Environment variable | Default | Value range | Description |
 |-------|----------------------|---------|-------------|-------------|
-| `enable_bool_i1` | `TRITON_ENABLE_BOOL_I1` | `False` | `True` / `False` | Enables logical i1 loads and stores for bool buffers. Both modes use one byte per bool element. Ordinary int8 operations are unchanged. |
 | `enable_sanitizer` | `TRITON_ENABLE_SANITIZER` | `False` | `True` / `False` | Passes the sanitizer switch to the Ascend NPU compiler. On Atlas A2 products/Atlas A3 products, launch the script with `mssanitizer` when running a statically instrumented kernel. |
 | `print_ub_bits` | `ENABLE_PRINT_UB_BITS` | `False` | `True` / `False` | Requests the number of occupied UB bits from the compiler. |
 | `memory_display` | `TRITON_MEMORY_DISPLAY` | `False` | `True` / `False` | Requests compiler memory-usage output. |

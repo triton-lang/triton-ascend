@@ -42,7 +42,7 @@ TRITON_DEBUG=1 python3 run_kernel.py
 | 编译 | `TRITON_OVERRIDE_DIR` | 指定覆盖文件目录。 | `$TRITON_HOME/.triton/override` | 支持 | 支持 |
 | 编译 | `TRITON_F32_DEFAULT` | 设置`tl.dot`的默认FP32输入精度；Ascend使用`ieee`、`hf32`，兼容输入`tf32`会映射为`hf32`。 | 未设置，使用后端的`ieee` | 支持 | 支持 |
 | 编译 | `TRITON_ALLOW_NON_CONSTEXPR_GLOBALS` | 允许JIT前端引用非`constexpr`全局变量。 | 关闭 | 支持 | 支持 |
-| 编译 | `TRITON_ENABLE_BOOL_I1` | 设为`1`时，`tl.load`和`index_select_simd`读取bool数据后返回`tl.int1`。普通`tl.store`向bool缓冲区写入数值时，先判断原值是否非零，再写入0或1。设为`0`或未设置时沿用原有的i8转换。 | 关闭 | 支持 | 支持 |
+| 编译 | `TRITON_ENABLE_BOOL_I1` | 启动Python前设为`1`时，`tl.load`和`index_select_simd`读取bool数据后返回`tl.int1`。普通`tl.store`向bool缓冲区写入数值时，先判断原值是否非零，再写入0或1。设为`0`或未设置时沿用原有的i8转换。两种模式下每个bool元素均占一个字节。切换模式需重启进程。 | 关闭 | 支持 | 支持 |
 | 编译 | `TRITON_ENABLE_LIBDEVICE` | 在Atlas A2系列产品/Atlas A3系列产品编译路径额外链接libdevice；非空字符串均视为开启，包括`"0"`。 | 未设置 | 支持 | — |
 | 缓存与调优 | `TRITON_ASCEND_ENABLE_DYNAMIC_REUSE` | 控制kernel在部分`constexpr`参数变化时自动复用：`0`关闭复用，`1`启用动态复用，`2`额外启用tile复用和后台编译。 | `0` | 支持 | 支持；tile复用不适用于`simt_only` |
 | 缓存与调优 | `TRITON_HOME` | 设置Triton缓存、dump和override目录的根位置。 | 用户主目录 | 支持 | 支持 |
@@ -135,7 +135,6 @@ triton.knobs.propagate_env = False  # Subsequent assignments no longer update os
 
 | 字段 | 环境变量 | 默认值 | 取值范围 | 说明 |
 |------|----------|--------|----------|------|
-| `enable_bool_i1` | `TRITON_ENABLE_BOOL_I1` | `False` | `True` / `False` | 启用bool缓冲区的逻辑i1读写。两种模式下每个bool元素均占一个字节，普通int8操作保持不变。 |
 | `enable_sanitizer` | `TRITON_ENABLE_SANITIZER` | `False` | `True` / `False` | 向Ascend NPU编译器传入sanitizer开关。在Atlas A2系列产品/Atlas A3系列产品上运行静态插桩后的kernel时，须通过`mssanitizer`运行脚本。 |
 | `print_ub_bits` | `ENABLE_PRINT_UB_BITS` | `False` | `True` / `False` | 请求编译器打印UB占用位数。 |
 | `memory_display` | `TRITON_MEMORY_DISPLAY` | `False` | `True` / `False` | 请求编译器输出内存使用信息。 |

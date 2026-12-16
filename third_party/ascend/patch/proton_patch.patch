@@ -1771,7 +1771,7 @@ index a672722a1279f68cf80d5fde3d0b654100611d7a..c59e4d63797650f49f014f34f1c7921c
      # active hooks
      active_hooks: list[Hook] = []
 diff --git a/third_party/proton/proton/hooks/instrumentation.py b/third_party/proton/proton/hooks/instrumentation.py
-index aac27ad1887339d44c3d16e47ce48c456b474d4c..87d486c12e19a1e6541df3f0235b0f5a5e3b7b88 100644
+index aac27ad1887339d44c3d16e47ce48c456b474d4c..55b730bad4145ecb7b36ae11b6d2c331a5703471 100644
 --- a/third_party/proton/proton/hooks/instrumentation.py
 +++ b/third_party/proton/proton/hooks/instrumentation.py
 @@ -42,6 +42,33 @@ class CudaAllocator:
@@ -1995,7 +1995,7 @@ index aac27ad1887339d44c3d16e47ce48c456b474d4c..87d486c12e19a1e6541df3f0235b0f5a
          stream = metadata.data.get("stream")
          alloc_size = 0 if self.buffer is None else self.buffer.element_size() * self.buffer.numel()
          libproton.enter_instrumented_op(stream, func, self._data_ptr(), alloc_size)
-@@ -260,6 +385,18 @@ class InstrumentationHook(Hook):
+@@ -260,6 +385,19 @@ class InstrumentationHook(Hook):
  
      def exit(self, metadata: LazyDict) -> None:
          func = metadata.data.get("function")
@@ -2005,6 +2005,7 @@ index aac27ad1887339d44c3d16e47ce48c456b474d4c..87d486c12e19a1e6541df3f0235b0f5a
 +        if collection in _PERF_MONITOR_COLLECTIONS:
 +            if self._skipping_warmup:
 +                import torch
++                import torch_npu  # noqa: F401
 +                torch.npu.synchronize()
 +                self._skipping_warmup = False
 +                return
@@ -2014,7 +2015,7 @@ index aac27ad1887339d44c3d16e47ce48c456b474d4c..87d486c12e19a1e6541df3f0235b0f5a
          stream = metadata.data.get("stream")
          alloc_size = 0 if self.buffer is None else self.buffer.element_size() * self.buffer.numel()
          libproton.exit_instrumented_op(stream, func, self._data_ptr(), alloc_size)
-@@ -279,6 +416,9 @@ class InstrumentationHook(Hook):
+@@ -279,6 +417,9 @@ class InstrumentationHook(Hook):
                      return 1
                  elif target["backend"] == "hip":
                      return 2
@@ -2026,10 +2027,10 @@ index aac27ad1887339d44c3d16e47ce48c456b474d4c..87d486c12e19a1e6541df3f0235b0f5a
              alloc_size = 0 if self.buffer is None else self.buffer.element_size() * self.buffer.numel()
 diff --git a/third_party/proton/proton/ascend_perf_monitor.py b/third_party/proton/proton/ascend_perf_monitor.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..613b235fe7bbaee32ee38784057c9ef9b535e980
+index 0000000000000000000000000000000000000000..714066b1dee4adbe79b119c70bec25973d393c89
 --- /dev/null
 +++ b/third_party/proton/proton/ascend_perf_monitor.py
-@@ -0,0 +1,240 @@
+@@ -0,0 +1,242 @@
 +"""Serialized Hardware sampling. The device ABI is supplied by CANN and the driver."""
 +import ctypes as C
 +import json
@@ -2149,6 +2150,7 @@ index 0000000000000000000000000000000000000000..613b235fe7bbaee32ee38784057c9ef9
 +
 +    def start(self):
 +        import torch
++        import torch_npu  # noqa: F401
 +        if not self._lock.acquire(blocking=False):
 +            raise RuntimeError("Concurrent performance monitor captures are not supported")
 +        self.channels, self.raw, self.errors = [], {}, []
@@ -2233,6 +2235,7 @@ index 0000000000000000000000000000000000000000..613b235fe7bbaee32ee38784057c9ef9
 +
 +    def _finish(self):
 +        import torch
++        import torch_npu  # noqa: F401
 +        flush_errors = {}
 +        try:
 +            torch.npu.synchronize(self.logical)

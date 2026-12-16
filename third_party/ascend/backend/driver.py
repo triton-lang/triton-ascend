@@ -173,11 +173,13 @@ class NPUUtils(object):
 
     def get_device_core(self):
         import torch
+        import torch_npu
         return self._get_device_core(torch.npu.current_device())
 
     @functools.lru_cache()
     def _get_device_core(self, device):
         import torch
+        import torch_npu
         prop = torch.npu.get_device_properties(device)
         cube_core_num, vector_core_num = prop.cube_core_num, prop.vector_core_num
         return cube_core_num, vector_core_num
@@ -334,6 +336,7 @@ class NPUDriver(DriverBase):
         Get current device
         """
         import torch
+        import torch_npu
         return torch.npu.current_device()
 
     def get_active_torch_device(self):
@@ -345,6 +348,7 @@ class NPUDriver(DriverBase):
         Set current device as the given device
         """
         import torch
+        import torch_npu
         return torch.npu.set_device(device)
 
     def get_current_stream(self, device: Optional[int] = None) -> int:

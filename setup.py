@@ -28,7 +28,7 @@ from dataclasses import dataclass
 
 import pybind11
 
-# enable-preload
+# enable-preload-package
 
 try:
     from setuptools.command.bdist_wheel import bdist_wheel

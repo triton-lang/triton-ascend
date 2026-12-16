@@ -136,6 +136,7 @@ def get_device_interface():
 @backend_strategy_registry.register("torch_npu", "get_device_interface")
 def get_device_interface():
     import torch
+    import torch_npu
     return torch.npu
 
 

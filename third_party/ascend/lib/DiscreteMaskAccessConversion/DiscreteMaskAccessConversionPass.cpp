@@ -24,6 +24,8 @@
 #include "ascend/include/DiscreteMaskAccessConversion/Passes.h"
 
 #include "TritonControlFlowOpt/ControlFlowRewrite.h"
+#include "TritonMemoryAccess/OpFoldResultUtils.h"
+#include "TritonMemoryAccess/PtrAnalysis.h"
 #include "ascend/include/TritonToLinalg/LoadStoreConverter.h"
 #include "ascend/include/TritonToLinalg/MaskAnalysis.h"
 #include "ascend/include/TritonToStructured/MemOpConverter.h"
@@ -514,6 +516,330 @@ struct DiscreteMaskStoreConversion : OpRewritePattern<triton::StoreOp> {
   }
 };
 
+namespace {
+
+Value stripMaskViews(Value value) {
+  while (auto *def = value.getDefiningOp()) {
+    if (auto broadcast = dyn_cast<triton::BroadcastOp>(def)) {
+      value = broadcast.getSrc();
+      continue;
+    }
+    if (auto expand = dyn_cast<triton::ExpandDimsOp>(def)) {
+      value = expand.getSrc();
+      continue;
+    }
+    break;
+  }
+  return value;
+}
+
+// Strip layout-only and sign-extending views so both the matcher and the mask
+// comparison see the same underlying row value.
+Value stripRowViews(Value value) {
+  while (true) {
+    value = stripMaskViews(value);
+    auto *def = value.getDefiningOp();
+    if (!def || !isa<arith::ExtSIOp>(def))
+      return value;
+    value = def->getOperand(0);
+  }
+}
+
+std::optional<int64_t> getSplatInteger(Value value) {
+  auto constant = value.getDefiningOp<arith::ConstantOp>();
+  if (!constant)
+    return std::nullopt;
+  if (auto integer = dyn_cast<IntegerAttr>(constant.getValue()))
+    return integer.getValue().getSExtValue();
+  auto dense = dyn_cast<DenseIntElementsAttr>(constant.getValue());
+  if (!dense || !dense.isSplat())
+    return std::nullopt;
+  return dense.getSplatValue<APInt>().getSExtValue();
+}
+
+OpFoldResult getScalarCmpBound(arith::CmpIOp cmp) {
+  if (!isa<ShapedType>(cmp.getRhs().getType()))
+    return cmp.getRhs();
+  if (auto splat = cmp.getRhs().getDefiningOp<triton::SplatOp>()) {
+    if (!isa<ShapedType>(splat.getSrc().getType()))
+      return splat.getSrc();
+  }
+  if (auto constant = cmp.getRhs().getDefiningOp<arith::ConstantOp>()) {
+    auto dense = dyn_cast<DenseIntElementsAttr>(constant.getValue());
+    if (dense && dense.isSplat())
+      return IntegerAttr::get(dense.getElementType(),
+                              dense.getSplatValue<APInt>());
+  }
+  return {};
+}
+
+struct ContiguousPrefixLoad {
+  Value offsets;
+  Value rowOffsets;
+  OpFoldResult flatBound;
+  int64_t innerSize = 0;
+  std::vector<Value> restMasks;
+};
+
+std::optional<Value> matchContiguous2DOffsets(Value offsets,
+                                              int64_t &innerSize) {
+  auto type = dyn_cast<RankedTensorType>(offsets.getType());
+  if (!type || type.getRank() != 2 || !type.hasStaticShape())
+    return std::nullopt;
+
+  auto add = offsets.getDefiningOp<arith::AddIOp>();
+  if (!add)
+    return std::nullopt;
+
+  for (bool swap : {false, true}) {
+    Value rowValue = stripMaskViews(swap ? add.getRhs() : add.getLhs());
+    Value columnValue = stripMaskViews(swap ? add.getLhs() : add.getRhs());
+    auto mul = rowValue.getDefiningOp<arith::MulIOp>();
+    if (!mul)
+      continue;
+
+    auto lhsScale = getSplatInteger(mul.getLhs());
+    auto rhsScale = getSplatInteger(mul.getRhs());
+    Value row;
+    std::optional<int64_t> scale;
+    if (rhsScale && !lhsScale) {
+      row = mul.getLhs();
+      scale = rhsScale;
+    } else if (lhsScale && !rhsScale) {
+      row = mul.getRhs();
+      scale = lhsScale;
+    } else {
+      continue;
+    }
+
+    // Accept the integer casts normally inserted around tt.make_range.
+    while (true) {
+      columnValue = stripMaskViews(columnValue);
+      auto *def = columnValue.getDefiningOp();
+      if (!def || !isa<arith::ExtSIOp, arith::ExtUIOp, arith::TruncIOp>(def))
+        break;
+      columnValue = def->getOperand(0);
+    }
+    auto range = columnValue.getDefiningOp<triton::MakeRangeOp>();
+    if (!range || range.getStart() != 0 || !scale || *scale <= 0 ||
+        *scale != type.getDimSize(1) || range.getEnd() != *scale)
+      continue;
+
+    row = stripRowViews(row);
+    auto rowType = dyn_cast<RankedTensorType>(row.getType());
+    if (!rowType || rowType.getRank() != 1 ||
+        rowType.getDimSize(0) != type.getDimSize(0))
+      continue;
+
+    innerSize = *scale;
+    return row;
+  }
+  return std::nullopt;
+}
+
+// Split the mask conjunction into one optional flat prefix predicate and the
+// remaining 2D predicates. The latter are re-applied with select after the
+// load, so no bound arithmetic is needed for them.
+void collectMaskLeaves(Value mask, ContiguousPrefixLoad &pattern) {
+  if (auto andOp = mask.getDefiningOp<arith::AndIOp>()) {
+    collectMaskLeaves(andOp.getLhs(), pattern);
+    collectMaskLeaves(andOp.getRhs(), pattern);
+    return;
+  }
+
+  Value stripped = stripMaskViews(mask);
+  auto cmp = stripped.getDefiningOp<arith::CmpIOp>();
+  if (!pattern.flatBound && cmp &&
+      cmp.getPredicate() == arith::CmpIPredicate::slt &&
+      cmp.getLhs() == pattern.offsets) {
+    auto cmpType = dyn_cast<RankedTensorType>(cmp.getLhs().getType());
+    auto offsetsType = dyn_cast<RankedTensorType>(pattern.offsets.getType());
+    // The bound must be compared in the offset element type, otherwise folding
+    // it into the flat predicate would truncate it.
+    if (cmpType && offsetsType &&
+        cmpType.getElementType() == offsetsType.getElementType()) {
+      if (OpFoldResult bound = getScalarCmpBound(cmp)) {
+        pattern.flatBound = bound;
+        return;
+      }
+    }
+  }
+  pattern.restMasks.push_back(mask);
+}
+
+FailureOr<Value> materializeScalar(OpFoldResult value, Type targetType,
+                                   Location loc, PatternRewriter &rewriter) {
+  Value scalar = dyn_cast<Value>(value);
+  if (!scalar) {
+    auto attr = dyn_cast<TypedAttr>(dyn_cast<Attribute>(value));
+    if (!attr)
+      return failure();
+    scalar = rewriter.create<arith::ConstantOp>(loc, attr).getResult();
+  }
+  return castIntegerLike(rewriter, loc, scalar, targetType);
+}
+
+// Convert (row[:, None] * K + range(K)[None, :]) and its prefix mask into a
+// flat affine access. All mask leaves must be bounds of either the flat offset
+// or its row component; unrelated masks retain the existing fallback.
+LogicalResult rewriteContiguousPrefixLoad(triton::LoadOp op,
+                                          PatternRewriter &rewriter) {
+  auto resultType = dyn_cast<RankedTensorType>(op.getResult().getType());
+  auto ptrType = dyn_cast<RankedTensorType>(op.getPtr().getType());
+  if (!op.getMask() || !resultType || !ptrType || resultType.getRank() != 2 ||
+      resultType.getShape() != ptrType.getShape() ||
+      resultType.getEncoding() != ptrType.getEncoding() ||
+      !resultType.hasStaticShape() || resultType.getEncoding() ||
+      resultType.getElementType().isInteger(1) || op.getIsVolatile() ||
+      !op.getBoundaryCheck().empty() || op.getPadding())
+    return failure();
+
+  rewriter.setInsertionPoint(op);
+  triton::ptr::PtrAnalysis analysis(rewriter);
+  FailureOr<triton::ptr::PtrInfo> analyzed = analysis.analyze(op.getPtr());
+  if (failed(analyzed))
+    return failure();
+  triton::ptr::PtrInfo info = *analyzed;
+  if (!info.hasScalarBase() || !info.offsets.scalarOffset ||
+      info.offsets.axes.size() != 2)
+    return failure();
+
+  auto outerStride = getConstantIntValue(info.offsets.axes[0].stride);
+  auto innerStride = getConstantIntValue(info.offsets.axes[1].stride);
+  if (!outerStride || !innerStride || *innerStride != 1 ||
+      *outerStride != resultType.getDimSize(1))
+    return failure();
+
+  Value pointer = op.getPtr();
+  while (auto cast = pointer.getDefiningOp<triton::BitcastOp>())
+    pointer = cast.getSrc();
+  auto addPtr = pointer.getDefiningOp<triton::AddPtrOp>();
+  if (!addPtr)
+    return failure();
+  auto baseSplat = addPtr.getPtr().getDefiningOp<triton::SplatOp>();
+  if (!baseSplat || isa<ShapedType>(baseSplat.getSrc().getType()))
+    return failure();
+
+  auto storageWidth = [](Type pointerType) {
+    Type element = cast<triton::PointerType>(pointerType).getPointeeType();
+    if (element.isInteger(1))
+      return 8u;
+    return element.isIntOrFloat() ? element.getIntOrFloatBitWidth() : 0u;
+  };
+  if (storageWidth(ptrType.getElementType()) == 0 ||
+      storageWidth(ptrType.getElementType()) !=
+          storageWidth(
+              cast<RankedTensorType>(pointer.getType()).getElementType()))
+    return failure();
+
+  Value offsets = addPtr.getOffset();
+  FailureOr<triton::ptr::PtrInfo> localAnalyzed = analysis.analyze(offsets);
+  if (failed(localAnalyzed) || !localAnalyzed->offsets.scalarOffset)
+    return failure();
+  OpFoldResult localOrigin = localAnalyzed->offsets.scalarOffset;
+
+  ContiguousPrefixLoad pattern;
+  pattern.offsets = offsets;
+  std::optional<Value> row =
+      matchContiguous2DOffsets(offsets, pattern.innerSize);
+  if (!row)
+    return failure();
+  pattern.rowOffsets = *row;
+  collectMaskLeaves(op.getMask(), pattern);
+  if (!pattern.flatBound)
+    return failure();
+
+  auto offsetType = cast<RankedTensorType>(offsets.getType());
+  Type scalarType = offsetType.getElementType();
+  auto integerType = dyn_cast<IntegerType>(scalarType);
+  if (!integerType ||
+      (integerType.getWidth() != 32 && integerType.getWidth() != 64))
+    return failure();
+
+  Location loc = op.getLoc();
+  int64_t numElements = resultType.getNumElements();
+  auto rangeType = RankedTensorType::get({numElements}, rewriter.getI32Type());
+  auto flatOffsetType = RankedTensorType::get({numElements}, scalarType);
+  Value flatOffsets =
+      rewriter.create<triton::MakeRangeOp>(loc, rangeType, 0, numElements);
+  if (scalarType != rewriter.getI32Type())
+    flatOffsets =
+        rewriter.create<arith::ExtSIOp>(loc, flatOffsetType, flatOffsets);
+
+  if (!isZero(localOrigin)) {
+    FailureOr<Value> origin =
+        materializeScalar(localOrigin, scalarType, loc, rewriter);
+    if (failed(origin))
+      return failure();
+    Value originTensor =
+        rewriter.create<triton::SplatOp>(loc, flatOffsetType, *origin);
+    flatOffsets =
+        rewriter.create<arith::AddIOp>(loc, originTensor, flatOffsets);
+  }
+
+  FailureOr<Value> bound =
+      materializeScalar(pattern.flatBound, scalarType, loc, rewriter);
+  if (failed(bound))
+    return failure();
+
+  Value boundTensor =
+      rewriter.create<triton::SplatOp>(loc, flatOffsetType, *bound);
+  Value flatMask = rewriter.create<arith::CmpIOp>(
+      loc, arith::CmpIPredicate::slt, flatOffsets, boundTensor);
+  auto flatPtrType =
+      RankedTensorType::get({numElements}, ptrType.getElementType());
+  Value scalarBase = baseSplat.getSrc();
+  if (scalarBase.getType() != ptrType.getElementType())
+    scalarBase = rewriter.create<triton::BitcastOp>(
+        loc, ptrType.getElementType(), scalarBase);
+  Value flatBase =
+      rewriter.create<triton::SplatOp>(loc, flatPtrType, scalarBase);
+  Value flatPtr = rewriter.create<triton::AddPtrOp>(loc, flatPtrType, flatBase,
+                                                    flatOffsets);
+
+  auto flatResultType =
+      RankedTensorType::get({numElements}, resultType.getElementType());
+  Value flatOther;
+  if (Value other = op.getOther()) {
+    if (isa<RankedTensorType>(other.getType()))
+      flatOther =
+          rewriter.create<triton::ReshapeOp>(loc, flatResultType, other);
+    else
+      flatOther = rewriter.create<triton::SplatOp>(loc, flatResultType, other);
+  }
+  auto flatLoad = rewriter.create<triton::LoadOp>(
+      loc, flatPtr, flatMask, flatOther, op.getCache(), op.getEvict(),
+      op.getIsVolatile());
+  if (auto attr = op->getAttr("was_bool_to_int8"))
+    flatLoad->setAttr("was_bool_to_int8", attr);
+  Value result =
+      rewriter.create<triton::ReshapeOp>(loc, resultType, flatLoad.getResult());
+
+  // The flat predicate only bounds the address range. Every other predicate is
+  // restored here, which keeps mask = flat && rest equivalent elementwise.
+  if (!pattern.restMasks.empty()) {
+    Value rest = pattern.restMasks.front();
+    for (size_t i = 1; i < pattern.restMasks.size(); ++i)
+      rest = rewriter.create<arith::AndIOp>(loc, rest, pattern.restMasks[i]);
+    Value other2D;
+    if (Value other = op.getOther()) {
+      if (isa<RankedTensorType>(other.getType()))
+        other2D = other;
+      else
+        other2D = rewriter.create<triton::SplatOp>(loc, resultType, other);
+    } else {
+      other2D = rewriter.create<arith::ConstantOp>(
+          loc, rewriter.getZeroAttr(resultType));
+    }
+    result = rewriter.create<arith::SelectOp>(loc, rest, result, other2D);
+  }
+
+  rewriter.replaceOp(op, result);
+  return success();
+}
+
+} // namespace
+
 struct DiscreteMaskLoadConversion : OpRewritePattern<triton::LoadOp> {
   using OpRewritePattern<triton::LoadOp>::OpRewritePattern;
 
@@ -538,6 +864,12 @@ struct DiscreteMaskLoadConversion : OpRewritePattern<triton::LoadOp> {
         compileOn91095Flag &&
         triton::ascend::isSimtTemplateMode(compileModeFlag) &&
         rankWithinIndirectFastPathLimit;
+
+    // Prefer the existing single-axis path; only flatten full 2D prefixes.
+    if (!isAxisDiscreteMask && compileOn91095Flag &&
+        triton::ascend::isSimtTemplateMode(compileModeFlag) &&
+        succeeded(rewriteContiguousPrefixLoad(op, rewriter)))
+      return success();
 
     // Defer SIMD mask rewriting until pointer-based routing in unstructure.
     if (canUseSimtTemplate) {

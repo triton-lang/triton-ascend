@@ -1,4 +1,4 @@
-"""Check transfer ownership in a row reduction with mixed address layouts."""
+"""Check memory and reduction costs in rowwise reductions."""
 import pytest
 
 from test_prefixscan_profile_migration import evaluate
@@ -84,3 +84,34 @@ def test_rowwise_contiguous_memory(tmp_path, paired):
         work = r['load_per_iteration'] + r['critical_path_per_iteration'] - latency
         expected = max(group + latency + factor * work, factor * r['issue_per_iteration'])
         assert item['total_system_cycles'] == pytest.approx(expected)
+
+
+@pytest.mark.parametrize('axis, family', [(0, 'first'), (1, 'middle')])
+def test_reduction_warp_filter_only_applies_to_simt(tmp_path, axis, family):
+    src = 'tensor<32x64xf32>' if axis == 0 else 'tensor<2x32x64xf32>'
+    dst = 'tensor<64xf32>' if axis == 0 else 'tensor<2x64xf32>'
+    module = f"""module {{
+      tt.func public @main(%input: {src}) -> {dst} {{
+        %sum = "tt.reduce"(%input) ({{
+        ^bb0(%a: f32, %b: f32):
+          %c = arith.addf %a, %b : f32
+          "tt.reduce.return"(%c) : (f32) -> ()
+        }}) {{axis = {axis} : i32}} : ({src}) -> {dst}
+        tt.return %sum : {dst}
+      }}
+    }}"""
+    calibrated = f'calibrated_{family}_reduction'
+    simd_cycles = []
+    # Three warps is an unsupported input to the model, never a device launch.
+    for warps in (4, 2, 3):
+        report = evaluate(tmp_path, (), module_text=module, warps=warps)
+        stage, = (s for s in report['stage_model']['logical_stages'] if s['model'] == 'rowwise_reduction')
+        whole = {
+            i['implementation']['mode']: i
+            for i in stage['implementations']
+            if i['implementation']['materialization'] == 'whole_kernel'
+        }
+        assert whole['simd'][calibrated]
+        assert whole['simt'][calibrated] == (warps != 3)
+        simd_cycles.append(whole['simd']['resource_system_cycles']['reduction_per_iteration'])
+    assert simd_cycles[0] == simd_cycles[1] == simd_cycles[2]

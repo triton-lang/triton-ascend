@@ -33,7 +33,8 @@ def _assert_ldexp_exact(x, n):
     _ldexp_kernel[(1, )](device_x, device_n, out, _BLOCK, compile_mode="simd")
     torch.npu.synchronize()
     actual = out.cpu()
-    expected = torch.ldexp(x, n)
+    # Scale in float64 so that 2**n itself cannot overflow or underflow float32.
+    expected = (x.to(torch.float64) * torch.exp2(n.to(torch.float64))).to(torch.float32)
     actual_bits = actual.view(torch.int32)
     expected_bits = expected.view(torch.int32)
     same = (actual_bits == expected_bits) | (actual.isnan() & expected.isnan())

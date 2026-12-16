@@ -185,6 +185,7 @@ bool PtrOffsetInfo::isUnstructuredOrScalarlike() const {
 
 SmallVector<int64_t> PtrOffsetInfo::getUnstructuredDims() const {
   SmallVector<int64_t> dims;
+  const auto &structured = getStructured();
   for (int64_t i = 0; i < static_cast<int64_t>(structured.size()); ++i) {
     if (structured[i] == AxisInfo::unstructured)
       dims.push_back(i);
@@ -193,7 +194,7 @@ SmallVector<int64_t> PtrOffsetInfo::getUnstructuredDims() const {
 }
 
 bool PtrOffsetInfo::hasUnstructuredDim() const {
-  return llvm::any_of(structured,
+  return llvm::any_of(getStructured(),
                       [](auto dim) { return dim == AxisInfo::unstructured; });
 }
 
@@ -497,9 +498,18 @@ void parse(Value operand, const Location &loc, RewriterBase &rewriter,
   }
 
   if (!offsetMap.contains(operand)) {
-    offsetMap[operand] = PtrOffsetInfo();
-    if (auto tensorType = dyn_cast<RankedTensorType>(operand.getType()))
-      offsetMap[operand].setUnstructured(tensorType.getRank());
+    if (isScalarPointer(operand)) {
+      // A scalar pointer produced by an op this analysis does not model (e.g.
+      // a noinline tt.call result) is already a complete runtime address.
+      // Record it as the opaque base with a zero displacement so later
+      // splat/addptr users keep a valid base instead of an empty
+      // PtrOffsetInfo.
+      recordOpaqueScalarPointer(operand, offsetMap);
+    } else {
+      offsetMap[operand] = PtrOffsetInfo();
+      if (auto tensorType = dyn_cast<RankedTensorType>(operand.getType()))
+        offsetMap[operand].setUnstructured(tensorType.getRank());
+    }
   }
 
   LLVM_DEBUG({
@@ -1668,8 +1678,14 @@ void parseIntToPtr(triton::IntToPtrOp op, const Location &loc,
                    RewriterBase &rewriter,
                    llvm::DenseMap<Value, PtrOffsetInfo> &offsetMap) {
   auto dst = op.getResult();
-  offsetMap[dst] = PtrOffsetInfo(dst);
-  offsetMap[dst].setScalarLike(true);
+  if (auto tensor = dyn_cast<RankedTensorType>(dst.getType());
+      tensor && tensor.getRank() > 0) {
+    // Each element may encode a different runtime address. In particular a
+    // batched scalar pointer is now a pointer tensor, not a scalar splat.
+    recordOpaqueTensorPointer(dst, offsetMap);
+  } else {
+    recordOpaqueScalarPointer(dst, offsetMap);
+  }
 }
 
 namespace {

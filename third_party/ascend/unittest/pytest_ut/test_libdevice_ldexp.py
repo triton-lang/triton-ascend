@@ -8,27 +8,44 @@ import triton
 import triton.language as tl
 from triton.language.extra.cann import libdevice
 
+_BLOCK = 1024
+
 
 @triton.jit
-def _ldexp_kernel(X, N, Y, M, BLOCK: tl.constexpr):
+def _ldexp_kernel(X, N, Y, BLOCK: tl.constexpr):
     offsets = tl.arange(0, BLOCK)
-    mask = offsets < M
-    x = tl.load(X + offsets, mask, other=0.0)
-    n = tl.load(N + offsets, mask, other=0)
-    tl.store(Y + offsets, libdevice.ldexp(x, n), mask)
+    x = tl.load(X + offsets)
+    n = tl.load(N + offsets)
+    tl.store(Y + offsets, libdevice.ldexp(x, n))
 
 
 def _assert_ldexp_exact(x, n):
+    x = x.to(torch.float32)
+    n = n.to(torch.int32)
+    if x.numel() < _BLOCK:
+        pad = _BLOCK - x.numel()
+        x = torch.cat([x, torch.zeros(pad, dtype=torch.float32)])
+        n = torch.cat([n, torch.zeros(pad, dtype=torch.int32)])
+    assert x.numel() == _BLOCK and n.numel() == _BLOCK
     device_x = x.npu()
     device_n = n.npu()
     out = torch.empty_like(device_x)
-    _ldexp_kernel[(1, )](device_x, device_n, out, x.numel(), 1024, compile_mode="simd")
+    _ldexp_kernel[(1, )](device_x, device_n, out, _BLOCK, compile_mode="simd")
+    torch.npu.synchronize()
     actual = out.cpu()
     expected = torch.ldexp(x, n)
     actual_bits = actual.view(torch.int32)
     expected_bits = expected.view(torch.int32)
     same = (actual_bits == expected_bits) | (actual.isnan() & expected.isnan())
-    assert same.all(), f"mismatched elements: {(~same).nonzero().flatten().tolist()[:10]}"
+    bad = (~same).nonzero().flatten()
+    if bad.numel():
+        x_bits = x.view(torch.int32)
+        details = []
+        for idx in bad[:8].tolist():
+            details.append(f"{idx}: x={hex(x_bits[idx].item() & 0xffffffff)} n={int(n[idx])} "
+                           f"got={hex(actual_bits[idx].item() & 0xffffffff)} "
+                           f"expected={hex(expected_bits[idx].item() & 0xffffffff)}")
+        pytest.fail(f"{bad.numel()}/{same.numel()} mismatched: " + "; ".join(details))
 
 
 def test_libdevice_ldexp_a5():
@@ -37,13 +54,13 @@ def test_libdevice_ldexp_a5():
         pytest.skip("A5-only regression")
 
     torch.manual_seed(0)
-    normal_x = torch.ldexp(torch.randn(1024), torch.randint(-120, 121, (1024,), dtype=torch.int32))
-    normal_n = torch.randint(-300, 301, (1024,), dtype=torch.int32)
+    normal_x = torch.ldexp(torch.randn(1024), torch.randint(-120, 121, (1024, ), dtype=torch.int32))
+    normal_n = torch.randint(-300, 301, (1024, ), dtype=torch.int32)
     _assert_ldexp_exact(normal_x, normal_n)
 
-    mant = torch.randint(1, 1 << 23, (512,), dtype=torch.int32)
-    subnormal_x = (mant | (torch.randint(0, 2, (512,), dtype=torch.int32) << 31)).view(torch.float32)
-    subnormal_n = torch.randint(-40, 40, (512,), dtype=torch.int32)
+    mant = torch.randint(1, 1 << 23, (512, ), dtype=torch.int32)
+    subnormal_x = (mant | (torch.randint(0, 2, (512, ), dtype=torch.int32) << 31)).view(torch.float32)
+    subnormal_n = torch.randint(-40, 40, (512, ), dtype=torch.int32)
     _assert_ldexp_exact(subnormal_x, subnormal_n)
 
     # Overflow, underflow and subnormal rounding boundaries.
@@ -55,11 +72,11 @@ def test_libdevice_ldexp_a5():
                 bits = (exp0 << 23) | mant0
                 boundary_x.append(torch.tensor(bits, dtype=torch.int32).view(torch.float32).item())
                 boundary_n.append(dn)
-    _assert_ldexp_exact(torch.tensor(boundary_x, dtype=torch.float32),
-                        torch.tensor(boundary_n, dtype=torch.int32))
+    _assert_ldexp_exact(torch.tensor(boundary_x, dtype=torch.float32), torch.tensor(boundary_n, dtype=torch.int32))
 
-    special_x = torch.tensor([0.0, -0.0, float("inf"), float("-inf"), float("nan"),
-                              1.0, -1.5, 2.0**-149, -(2.0**-149)], dtype=torch.float32)
+    special_x = torch.tensor(
+        [0.0, -0.0, float("inf"),
+         float("-inf"), float("nan"), 1.0, -1.5, 2.0**-149, -(2.0**-149)], dtype=torch.float32)
     special_n = torch.tensor([0, 1, 10, -10, 5, 1000, 1024, 1, -1], dtype=torch.int32)
     _assert_ldexp_exact(special_x, special_n)
 

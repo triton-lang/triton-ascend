@@ -34,16 +34,16 @@ from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 from triton.compiler.compiler import make_backend
 
-BOOL_LOAD_DTYPE = tl.int1 if BOOL_I1_ENABLED else tl.int8
+USE_I1 = tl.constexpr(BOOL_I1_ENABLED)
 
 
 @triton.jit
-def _masked_load(X, M, Y, N, REVERSE: tl.constexpr, BLOCK: tl.constexpr, EXPECTED: tl.constexpr):
+def _masked_load(X, M, Y, N, REVERSE: tl.constexpr, BLOCK: tl.constexpr):
     offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     boundary = offsets < N
     loaded = tl.load(M + offsets, mask=boundary, other=False)
     mask = loaded & boundary if REVERSE else boundary & loaded
-    tl.static_assert(loaded.dtype == EXPECTED)
+    tl.static_assert(loaded.dtype == (M.dtype.element_ty if USE_I1 else tl.int8))
     tl.static_assert(mask.dtype == loaded.dtype)
     value = tl.load(X + offsets, mask=mask, other=0.0)
     tl.static_assert(mask.dtype == loaded.dtype)
@@ -55,8 +55,9 @@ def _bool_mask_consumer(X, M, Y, N, OP: tl.constexpr, BLOCK: tl.constexpr):
     offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     boundary = offsets < N
     loaded = tl.load(M + offsets, mask=boundary, other=False)
-    # Legacy bool loads need an explicit conversion to serve as general masks.
-    if M.dtype.element_ty == tl.int1 and loaded.dtype == tl.int8:
+    tl.static_assert(loaded.dtype == (M.dtype.element_ty if USE_I1 else tl.int8))
+    if not USE_I1 and M.dtype.element_ty == tl.int1:
+        # Only the legacy path needs an explicit conversion for general masks.
         loaded = loaded.to(tl.int1)
     if OP == "direct":
         mask = loaded
@@ -105,12 +106,8 @@ def _frontend(fn, signature, constexprs, arch="Ascend950PR_9579"):
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("mask_type", ["*i1", "*i8"])
 def test_bool_and_mask_frontend(arch, reverse, mask_type):
-    signature = {
-        "X": "*fp32", "M": mask_type, "Y": "*fp32", "N": "i32", "REVERSE": "constexpr", "BLOCK": "constexpr",
-        "EXPECTED": "constexpr"
-    }
-    expected = BOOL_LOAD_DTYPE if mask_type == "*i1" else tl.int8
-    constexprs = {"REVERSE": reverse, "BLOCK": 1024, "EXPECTED": expected}
+    signature = {"X": "*fp32", "M": mask_type, "Y": "*fp32", "N": "i32", "REVERSE": "constexpr", "BLOCK": "constexpr"}
+    constexprs = {"REVERSE": reverse, "BLOCK": 1024}
     if mask_type == "*i1":
         _frontend(_masked_load, signature, constexprs, arch)
     else:
@@ -126,8 +123,7 @@ def test_bool_and_load_npu(size, reverse):
     mask_cpu = torch.arange(size) % 3 != 1
     x, mask = x_cpu.npu(), mask_cpu.npu()
     output = torch.empty_like(x)
-    _masked_load[(triton.cdiv(size, 1024), )](x, mask, output, size, REVERSE=reverse, BLOCK=1024,
-                                              EXPECTED=BOOL_LOAD_DTYPE)
+    _masked_load[(triton.cdiv(size, 1024), )](x, mask, output, size, REVERSE=reverse, BLOCK=1024)
     torch.testing.assert_close(output.cpu(), torch.where(mask_cpu, x_cpu, 0.0), rtol=0, atol=0)
 
 
@@ -144,9 +140,8 @@ def test_bool_load_mask_frontend(arch, op):
 @pytest.mark.parametrize("dtype", [tl.int1, tl.int8])
 def test_load_dtype_frontend(scalar, dtype):
     pointer_type = "*i1" if dtype == tl.int1 else "*i8"
-    expected = BOOL_LOAD_DTYPE if dtype == tl.int1 else tl.int8
     _frontend(_load_dtype, {"M": pointer_type, "Y": pointer_type, "SCALAR": "constexpr", "EXPECTED": "constexpr"},
-              {"SCALAR": scalar, "EXPECTED": expected})
+              {"SCALAR": scalar, "EXPECTED": dtype if BOOL_I1_ENABLED else tl.int8})
 
 
 def test_integer_load_does_not_become_valid_mask():
@@ -201,11 +196,11 @@ def test_bool_data_consumers_npu(op):
 
 
 @triton.jit
-def _index_select_bool(M, I, Y, EXPECTED: tl.constexpr):
+def _index_select_bool(M, I, Y):
     indices = tl.load(I + tl.arange(0, 2))
     value = extension.index_select_simd(src=M, dim=0, index=indices, src_shape=(4, 32), src_offset=(-1, 0),
                                         read_shape=(-1, 32))
-    tl.static_assert(value.dtype == EXPECTED)
+    tl.static_assert(value.dtype == (M.dtype.element_ty if USE_I1 else tl.int8))
     offsets = tl.arange(0, 2)[:, None] * 32 + tl.arange(0, 32)[None, :]
     # Store to int8 so an accidental bitwise inversion of pseudo-bool bytes is visible.
     tl.store(Y + offsets, ~value)
@@ -213,9 +208,7 @@ def _index_select_bool(M, I, Y, EXPECTED: tl.constexpr):
 
 @pytest.mark.parametrize("pointer", ["*i1", "*i8"])
 def test_index_select_dtype_frontend(pointer):
-    expected = BOOL_LOAD_DTYPE if pointer == "*i1" else tl.int8
-    _frontend(_index_select_bool, {"M": pointer, "I": "*i32", "Y": "*i8", "EXPECTED": "constexpr"},
-              {"EXPECTED": expected})
+    _frontend(_index_select_bool, {"M": pointer, "I": "*i32", "Y": "*i8"}, {})
 
 
 @pytest.mark.functiontest
@@ -226,8 +219,7 @@ def test_index_select_bool_npu(dtype):
     indices_cpu = torch.tensor([3, 1], dtype=torch.int32)
     source, indices = source_cpu.npu(), indices_cpu.npu()
     output = torch.empty((2, 32), dtype=torch.int8, device=source.device)
-    expected_dtype = BOOL_LOAD_DTYPE if dtype == torch.bool else tl.int8
-    _index_select_bool[(1, )](source, indices, output, EXPECTED=expected_dtype)
+    _index_select_bool[(1, )](source, indices, output)
     expected = (~source_cpu[indices_cpu.long()]).to(torch.int8)
     torch.testing.assert_close(output.cpu(), expected, rtol=0, atol=0)
 

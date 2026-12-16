@@ -14,6 +14,7 @@ from triton.language.core import (
 
 from typing import Optional, Tuple, List, overload, Union
 from triton._C.libtriton import ir
+from triton.backends.ascend.knobs import BOOL_I1_ENABLED
 
 from ..utils import _deprecated
 from ._utils import _convert_elem_to_ir_value
@@ -468,7 +469,13 @@ def index_select_simd(src, dim, index, src_shape, src_offset, read_shape, _seman
                                                 return_shape)
 
         ret = tl.tensor(out, output_ty)
-        return _semantic._bool_load_result(ret) if is_bool else ret
+        if is_bool:
+            if BOOL_I1_ENABLED:
+                ret = _semantic.cast(ret, tl.int1)
+            else:
+                out.set_attr("was_bool_to_int8", _builder.get_bool_attr(True))
+                ret.was_bool_to_int8 = True
+        return ret
 
     dim = _unwrap_if_constexpr(dim)
 

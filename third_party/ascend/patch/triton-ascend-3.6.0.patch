@@ -692,7 +692,7 @@ index c572f81e3..4b4332368 100644
  
  
 diff --git a/python/triton/compiler/compiler.py b/python/triton/compiler/compiler.py
-index d4872a463..5c9128524 100644
+index d4872a4..c75fff2 100644
 --- a/python/triton/compiler/compiler.py
 +++ b/python/triton/compiler/compiler.py
 @@ -1,4 +1,5 @@
@@ -701,7 +701,7 @@ index d4872a463..5c9128524 100644
  import hashlib
  import json
  from .._C.libtriton import get_cache_invalidating_env_vars, ir
-@@ -10,12 +11,21 @@ from ..runtime.autotuner import OutOfResources
+@@ -10,12 +11,16 @@ from ..runtime.autotuner import OutOfResources
  from ..runtime.cache import get_cache_manager, get_dump_manager, get_override_manager, get_cache_key
  from ..runtime.driver import driver
  from ..tools.disasm import get_sass
@@ -715,15 +715,10 @@ index d4872a463..5c9128524 100644
  import copy
 +from contextlib import contextmanager
 +from contextvars import ContextVar
-+from ..backends.ascend.knobs import compiling_bool_i1, install_ascend_knobs
-+
-+# Backend discovery runs before JIT and compiler import the cache-key function.
-+# Register these modules even when the optional Ascend autotuner isn't imported.
-+install_ascend_knobs()
  
  # - ^\s*tt\.func\s+ : match the start of the string, any leading whitespace, the keyword func,
  #    and any following whitespace
-@@ -223,7 +233,45 @@ class CompileTimer:
+@@ -223,7 +228,45 @@ class CompileTimer:
          )
  
  
@@ -769,7 +764,7 @@ index d4872a463..5c9128524 100644
      compilation_listener = knobs.compilation.listener
      if compilation_listener:
          timer = CompileTimer()
-@@ -245,7 +293,6 @@ def compile(src, target=None, options=None, _env_vars=None):
+@@ -245,7 +288,6 @@ def compile(src, target=None, options=None, _env_vars=None):
      env_vars = get_cache_invalidating_env_vars() if _env_vars is None else _env_vars
      key = get_cache_key(src, backend, options, env_vars=env_vars)
      hash = hashlib.sha256(key.encode("utf-8")).hexdigest()
@@ -777,7 +772,7 @@ index d4872a463..5c9128524 100644
      # For dumping/overriding only hash the source as we want it to be independent of triton
      # core changes to make it easier to track kernels by hash.
      enable_override = knobs.compilation.override
-@@ -259,14 +306,19 @@ def compile(src, target=None, options=None, _env_vars=None):
+@@ -259,14 +301,19 @@ def compile(src, target=None, options=None, _env_vars=None):
      # the file name to 150 characters to be safe.
      file_name = src.name[:150]
      metadata_filename = f"{file_name}.json"
@@ -803,7 +798,7 @@ index d4872a463..5c9128524 100644
                  src=src,
                  metadata=res.metadata._asdict(),
                  metadata_group=metadata_group,
-@@ -275,89 +327,121 @@ def compile(src, target=None, options=None, _env_vars=None):
+@@ -275,89 +322,118 @@ def compile(src, target=None, options=None, _env_vars=None):
              )
          return res
  
@@ -874,14 +869,11 @@ index d4872a463..5c9128524 100644
 +
 +        codegen_fns = backend.get_codegen_implementation(options)
 +        module_map = backend.get_module_map()
-+        token = compiling_bool_i1.set(env_vars.get("TRITON_ENABLE_BOOL_I1") == "1")
 +        try:
 +            module = src.make_ir(target, options, codegen_fns, module_map, context)
 +        except Exception as e:
 +            filter_traceback(e)
 +            raise
-+        finally:
-+            compiling_bool_i1.reset(token)
 +
 +        if ir_source:
 +            ir_filename = f"{file_name}.{src.ext}"
@@ -1004,7 +996,7 @@ index d4872a463..5c9128524 100644
  
  
  def make_backend(target: GPUTarget) -> BaseBackend:
-@@ -402,7 +486,9 @@ def _raise_error(err, *args, **kwargs):
+@@ -402,7 +478,9 @@ def _raise_error(err, *args, **kwargs):
  
  
  class CompiledKernel:
@@ -1015,7 +1007,7 @@ index d4872a463..5c9128524 100644
      def __init__(self, src, metadata_group, hash):
          from collections import namedtuple
          metadata_path = next((Path(p) for c, p in metadata_group.items() if c.endswith(".json")))
-@@ -432,8 +518,38 @@ class CompiledKernel:
+@@ -432,8 +510,38 @@ class CompiledKernel:
          self.module = None
          self.function = None
          self._run = None
@@ -1054,7 +1046,7 @@ index d4872a463..5c9128524 100644
          if self.module is not None:
              return
  
-@@ -459,20 +575,19 @@ class CompiledKernel:
+@@ -459,20 +567,19 @@ class CompiledKernel:
              max_tmem_size = 512  # tmem size in number of columns
              if self.metadata.tmem_size > max_tmem_size:
                  raise_(OutOfResources(self.metadata.tmem_size, max_tmem_size, "tensor memory"))
@@ -1211,14 +1203,14 @@ index 582cd876c..034fe0f87 100644
  @core._tensor_member_fn
  def exp(x, _semantic=None):
 diff --git a/python/triton/language/semantic.py b/python/triton/language/semantic.py
-index 42bf7024f..f30c8dd46 100644
+index 42bf7024f..399a169a3 100644
 --- a/python/triton/language/semantic.py
 +++ b/python/triton/language/semantic.py
 @@ -4,6 +4,7 @@ import warnings
  from typing import List, Optional, Sequence, Tuple, TypeVar, Generic, Type
  import numbers
 
-+from triton.backends.ascend.knobs import use_bool_i1
++from triton.backends.ascend.knobs import BOOL_I1_ENABLED
  from triton.runtime import driver
 
  from .._C.libtriton import ir
@@ -1490,7 +1482,7 @@ index 42bf7024f..f30c8dd46 100644
 +
 +    def _bool_load_result(self, value: TensorTy) -> TensorTy:
 +        # Bool buffers are byte-addressed in both modes. Only legacy users need the i8 marker.
-+        if use_bool_i1():
++        if BOOL_I1_ENABLED:
 +            return self.cast(value, tl.int1)
 +        value.handle.set_attr("was_bool_to_int8", self.builder.get_bool_attr(True))
 +        value.was_bool_to_int8 = True
@@ -1502,7 +1494,7 @@ index 42bf7024f..f30c8dd46 100644
 
          # Treat `pointer_type<tl.int1>` as `pointer_type<tl.int8>`
          if elt_ty == tl.int1:
-+            if use_bool_i1():
++            if BOOL_I1_ENABLED:
 +                # Compare against zero before narrowing (e.g. 256 and 0.5 are both true).
 +                val = self.cast(val, tl.int1)
              elt_ty = tl.int8
@@ -1576,7 +1568,7 @@ index b1dd327bb..c49330d40 100644
  
  @core._tensor_member_fn
 diff --git a/python/triton/runtime/autotuner.py b/python/triton/runtime/autotuner.py
-index 0c4d71049..0f57d01aa 100644
+index 0c4d71049..f3e55b366 100644
 --- a/python/triton/runtime/autotuner.py
 +++ b/python/triton/runtime/autotuner.py
 @@ -5,6 +5,8 @@ import time
@@ -1651,16 +1643,7 @@ index 0c4d71049..0f57d01aa 100644
              if verbose:
                  print(f"Autotuning failed with {e}")
              return [float("inf"), float("inf"), float("inf")]
-@@ -219,6 +244,8 @@ class Autotuner(KernelInterface):
-             for _, arg in _args.items():
-                 if hasattr(arg, "dtype"):
-                     key.append(str(arg.dtype))
-+            if knobs.ascend.enable_bool_i1:
-+                key.append(("enable_bool_i1", True))
-             key = tuple(key)
-             if key not in self.cache:
-                 used_cached_result = False
-@@ -249,11 +276,12 @@ class Autotuner(KernelInterface):
+@@ -249,10 +274,11 @@ class Autotuner(KernelInterface):
          if config.pre_hook is not None:
              full_nargs = {**self.nargs, **kwargs, **config.all_kwargs()}
              config.pre_hook(full_nargs)
@@ -1677,8 +1660,7 @@ index 0c4d71049..0f57d01aa 100644
 +            )
          self.nargs = None
          return ret
-
-@@ -288,11 +316,12 @@ class Autotuner(KernelInterface):
+@@ -288,11 +314,12 @@ class Autotuner(KernelInterface):
          self.nargs = dict(zip(self.arg_names, args))
          ret = []
          for autotune_config in self.prune_configs(kwargs):
@@ -1877,7 +1859,7 @@ index cd871cb2e..82eb6960d 100644
                  if triton.knobs.compilation.front_end_debugging:
                      raise
 diff --git a/python/triton/runtime/jit.py b/python/triton/runtime/jit.py
-index 0f506818f..19c1f5f1c 100644
+index 0f50681..133ec12 100644
 --- a/python/triton/runtime/jit.py
 +++ b/python/triton/runtime/jit.py
 @@ -9,7 +9,7 @@ import re
@@ -1945,27 +1927,7 @@ index 0f506818f..19c1f5f1c 100644
      specialization = [{','.join(specialization)}]
      return params, specialization, options
  """
-@@ -561,7 +577,9 @@ class JitFunctionInfo:
-
-
- def compute_cache_key(kernel_key_cache, specialization, options):
--    key = (tuple(specialization), str(options))
-+    # The in-memory lookup precedes the compiler's environment-aware disk cache.
-+    prefix = "bool_i1:" if knobs.ascend.enable_bool_i1 else ""
-+    key = (tuple(specialization), prefix + str(options))
-     cache_key = kernel_key_cache.get(key, None)
-     if cache_key is not None:
-         return cache_key
-@@ -579,7 +597,7 @@ def compute_cache_key(kernel_key_cache, specialization, options):
-             return obj.cache_key
-         return obj
-
--    cache_key = str(replace_callables(specialization)) + str(options)
-+    cache_key = prefix + str(replace_callables(specialization)) + str(options)
-     kernel_key_cache[key] = cache_key
-     return cache_key
-
-@@ -666,7 +684,17 @@ class JITFunction(JITCallable, KernelInterface[T]):
+@@ -666,7 +682,17 @@ class JITFunction(JITCallable, KernelInterface[T]):
          self.compile = compile
          self.ASTSource = ASTSource
          binder = create_function_from_signature(self.signature, self.params, backend)
@@ -1984,7 +1946,7 @@ index 0f506818f..19c1f5f1c 100644
  
      def _pack_args(self, backend, kwargs, bound_args, specialization, options):
          # options
-@@ -704,20 +732,35 @@ class JITFunction(JITCallable, KernelInterface[T]):
+@@ -704,20 +730,35 @@ class JITFunction(JITCallable, KernelInterface[T]):
          for hook in self.pre_run_hooks:
              hook(*args, **kwargs)
  
@@ -2026,7 +1988,7 @@ index 0f506818f..19c1f5f1c 100644
              if kernel is None:
                  return None
  
-@@ -731,7 +774,9 @@ class JITFunction(JITCallable, KernelInterface[T]):
+@@ -731,7 +772,9 @@ class JITFunction(JITCallable, KernelInterface[T]):
          if not warmup:
              # canonicalize grid
              assert grid is not None
@@ -2037,7 +1999,7 @@ index 0f506818f..19c1f5f1c 100644
                  grid = grid(bound_args)
              grid_size = len(grid)
              grid_0 = grid[0]
-@@ -739,6 +784,14 @@ class JITFunction(JITCallable, KernelInterface[T]):
+@@ -739,6 +782,14 @@ class JITFunction(JITCallable, KernelInterface[T]):
              grid_2 = grid[2] if grid_size > 2 else 1
              if hasattr(kernel, "result"):
                  kernel = kernel.result()
@@ -2052,15 +2014,6 @@ index 0f506818f..19c1f5f1c 100644
              # launch kernel
              launch_metadata = kernel.launch_metadata(grid, stream, *bound_args.values())
              kernel.run(grid_0, grid_1, grid_2, stream, kernel.function, kernel.packed_metadata, launch_metadata,
-@@ -811,6 +864,8 @@ class JITFunction(JITCallable, KernelInterface[T]):
-             for key, value in deserialized_obj['options'].items()
-         }
-         key = deserialized_obj['key']
-+        if key.startswith("bool_i1:") != knobs.ascend.enable_bool_i1:
-+            raise ValueError("Preloaded specialization was created with a different TRITON_ENABLE_BOOL_I1 mode")
-         _, _, _, backend, _ = self.device_caches[device]
-         options = backend.parse_options(options)
-         return self._do_compile(
 diff --git a/python/triton/tools/compile.py b/python/triton/tools/compile.py
 index 73085d3d3160..ee5eb6410dcd 100644
 --- a/python/triton/tools/compile.py

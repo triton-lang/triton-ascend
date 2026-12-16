@@ -231,8 +231,7 @@ def _prepare_launch(fn, args, kwargs, grid, warmup, device, backend, binding=Non
     if any(type(arg.get("value")) is int for arg in arguments.values()):
         # The input TTIR depends on the ordinary JIT specialization and
         # compiler options. The decision below still includes grid and layout.
-        key = ("block_auto_data_arguments", fn.cache_key, tuple(specialization), str(raw_options),
-               knobs.ascend.enable_bool_i1)
+        key = ("block_auto_data_arguments", fn.cache_key, tuple(specialization), str(raw_options))
         known = fn.device_caches[device][1].get(key)
         if known is None:
             family = key
@@ -298,7 +297,6 @@ def _make_warm_binding(fn, backend, binder, args, kwargs, bound, specialization,
     from struct import pack
 
     from torch import Tensor
-    from triton import knobs
     from triton._C.libtriton import native_specialize_impl
     from . import utils
     from .compiler import NPUOptions
@@ -338,13 +336,10 @@ def _make_warm_binding(fn, backend, binder, args, kwargs, bound, specialization,
     default_values = tuple(defaults.values())
     ordered = positions == tuple(range(len(bound)))
     default_mode = NPUOptions.compile_mode
-    # A warm binding can bypass compute_cache_key entirely.
-    bool_i1 = knobs.ascend.enable_bool_i1
     warned = utils._DEPRECATED_NPU_OPTIONS.intersection(n for n in fields if n not in params and n not in options)
 
     def lookup(args, kwargs, kernels):
         if (len(args) != nargs or tuple(kwargs) != fields or NPUOptions.compile_mode is not default_mode
-                or knobs.ascend.enable_bool_i1 != bool_i1
                 or warned and not warned.issubset(utils._WARNED_DEPRECATED_NPU_OPTIONS)):
             return None
         values = args + tuple(kwargs.values())

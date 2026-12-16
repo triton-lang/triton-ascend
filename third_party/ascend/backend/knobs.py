@@ -38,11 +38,13 @@ from __future__ import annotations
 
 import os
 import sys
-from contextvars import ContextVar
 from types import ModuleType
 from typing import Dict, Iterable
 
 import triton.knobs as _knobs
+
+# Fix bool semantics at import time so a process never mixes JIT specializations.
+BOOL_I1_ENABLED = _knobs.env_bool("TRITON_ENABLE_BOOL_I1", False).get()
 
 
 class ascend_knobs(_knobs.base_knobs):
@@ -53,7 +55,6 @@ class ascend_knobs(_knobs.base_knobs):
     """
 
     # Compilation-affecting switches.
-    enable_bool_i1: bool = _knobs.env_bool("TRITON_ENABLE_BOOL_I1", False)
     enable_sanitizer: bool = _knobs.env_bool("TRITON_ENABLE_SANITIZER", False)
     print_ub_bits: bool = _knobs.env_bool("ENABLE_PRINT_UB_BITS", False)
     memory_display: bool = _knobs.env_bool("TRITON_MEMORY_DISPLAY", False)
@@ -73,21 +74,10 @@ class ascend_knobs(_knobs.base_knobs):
 
 _ASCEND_KNOBS = ascend_knobs()
 
-# Async compilation can outlive the caller's knob scope. Use the same snapshot
-# for IR generation as for the cache key, without changing the process environment.
-compiling_bool_i1 = ContextVar("compiling_bool_i1", default=None)
-
-
-def use_bool_i1() -> bool:
-    mode = compiling_bool_i1.get()
-    return _knobs.ascend.enable_bool_i1 if mode is None else mode
-
-
 # Environment variables that change the compiled artifact.  They are not in
 # the C++ CACHE_INVALIDATING_ENV_VARS whitelist, so a switched knob would
 # otherwise reuse artifacts produced under the previous value.
 _COMPILE_ENV_VARS = (
-    "TRITON_ENABLE_BOOL_I1",
     "TRITON_ENABLE_SANITIZER",
     "ENABLE_PRINT_UB_BITS",
     "TRITON_MEMORY_DISPLAY",
@@ -102,8 +92,11 @@ _AUTOTUNE_ENV_VARS = (
     "TRITON_BENCH_METHOD",
 )
 
-# Each import binds its own copy. Backend discovery, the compiler and the
-# optional Ascend autotuner register their cache keys when they are imported.
+# Modules that imported ``get_cache_invalidating_env_vars`` by value.  Only
+# modules already imported are patched, so ``install_ascend_knobs`` runs from
+# ``triton.backends.ascend`` and again from ``triton.backends.ascend.runtime``:
+# the latter imports ``runtime.autotuner``, which is not in ``sys.modules`` yet
+# when the package-level install runs.
 _CACHE_KEY_MODULES: Dict[str, Iterable[str]] = {
     "triton.runtime.jit": _COMPILE_ENV_VARS,
     "triton.compiler.compiler": _COMPILE_ENV_VARS,

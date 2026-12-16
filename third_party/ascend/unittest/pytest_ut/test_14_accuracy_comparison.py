@@ -23,7 +23,7 @@ import torch
 import torch_npu
 import triton
 import triton.language as tl
-from triton import knobs
+from triton.backends.ascend.knobs import BOOL_I1_ENABLED
 
 
 def run_add(x0, x1):
@@ -38,7 +38,7 @@ def run_add(x0, x1):
 
     # 1. 使用 PyTorch 作为参考实现（golden truth）
     def torch_func(x0, x1):
-        if x0.dtype == torch.bool and knobs.ascend.enable_bool_i1:
+        if x0.dtype == torch.bool and BOOL_I1_ENABLED:
             # i1 加法按模 2 计算，True + True 得到 False。
             return torch.logical_xor(x0, x1)
         return x0 + x1

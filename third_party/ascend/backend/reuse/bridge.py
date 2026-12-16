@@ -78,6 +78,7 @@ class ReuseHandler:
         self.lock = RLock()
         self.device = None
         self.process = os.getpid()
+        self.environment = None
         self.failed_objects = []
         self.preparation = None
         self.preparation_lock = Lock()
@@ -224,7 +225,7 @@ class ReuseHandler:
         if self.device is not None and device != self.device:
             return original(reason="DEVICE_CHANGED")
 
-        from triton.compiler.compiler import get_cache_invalidating_env_vars
+        from triton._C.libtriton import get_cache_invalidating_env_vars
         from triton.runtime.jit import compute_cache_key
 
         from .dispatch import resolve_dispatch
@@ -237,6 +238,7 @@ class ReuseHandler:
         with self.lock:
             if self.registry is None:
                 self.device = device
+                self.environment = get_cache_invalidating_env_vars()
                 self.registry = VariantRegistry()
                 if config.mode() == 2:
                     from .service import capabilities
@@ -279,18 +281,16 @@ class ReuseHandler:
                 options_hash = self._cached(options_hash_key)
                 if options_hash is None:
                     options_hash = self._remember(options_hash_key, opts.hash())
-                # A different bool mode can reach the same handler after its first launch.
-                env = get_cache_invalidating_env_vars()
                 try:
-                    family = family_key(profile, source, opts, target, env, options_hash)
+                    family = family_key(profile, source, opts, target, self.environment, options_hash)
                 except ValueError:
                     spec = None
                 else:
                     spec = self._remember(
                         spec_key,
-                        BuildSpec(owner, source, memory_key, variant_key(source, actual_backend, opts, env,
-                                                                         options_hash), family, opts,
-                                  tuple(specialization), stamp.weak_guard()))
+                        BuildSpec(owner, source, memory_key,
+                                  variant_key(source, actual_backend, opts, self.environment, options_hash), family,
+                                  opts, tuple(specialization), stamp.weak_guard()))
         if spec is None:
             return original(reason="REUSE_FAMILY_NOT_SERIALIZABLE")
         if self.registry.disabled(spec.family_key, spec.variant_key):

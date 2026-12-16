@@ -42,7 +42,7 @@ def jit_source(tmp_path_factory):
 
 @pytest.fixture
 def host(monkeypatch, jit_source):
-    knobs = SimpleNamespace(ascend=SimpleNamespace(compile_only=False, enable_bool_i1=False),
+    knobs = SimpleNamespace(ascend=SimpleNamespace(compile_only=False),
                             runtime=SimpleNamespace(launch_enter_hook=None, launch_exit_hook=None))
     namespace = dict(knobs=knobs, is_namedtuple=lambda value: False, JITCallable=type("JITCallable", (), {}),
                      partial=partial, __package__="triton.runtime")
@@ -214,18 +214,6 @@ def test_vector_core_boundary_is_independent_of_mode(host, monkeypatch, mode, gr
     if not automatic:
         assert before == 1
         assert host.events.count("bind") == 1
-
-
-@pytest.mark.parametrize("grid", [(1, ), (256, )])
-def test_bool_mode_separates_jit_launches(host, grid):
-    ascend = host.namespace["knobs"].ascend
-    legacy = host.run(grid)
-    ascend.enable_bool_i1 = True
-    logical = host.run(grid)
-    assert logical is not legacy
-    assert host.run(grid) is logical
-    ascend.enable_bool_i1 = False
-    assert host.run(grid) is legacy
 
 
 @pytest.mark.parametrize("grids", [(16, 256, 56, 256, 16), (256, 56, 16, 256, 56)])

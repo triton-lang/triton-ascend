@@ -18,8 +18,9 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 # THE SOFTWARE.
 
-from concurrent.futures import ThreadPoolExecutor
-from threading import Event
+import os
+import subprocess
+import sys
 
 import pytest
 import torch
@@ -27,25 +28,13 @@ import torch_npu
 import triton
 import triton.language as tl
 import triton.language.extra.cann.extension as extension
-from triton import knobs
+from triton.backends.ascend.knobs import BOOL_I1_ENABLED
 from triton._C.libtriton import ir
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 from triton.compiler.compiler import make_backend
 
-
-@pytest.fixture(params=[False, True], ids=["i8", "i1"])
-def bool_load_dtype(request):
-    with knobs.ascend.scope():
-        knobs.ascend.enable_bool_i1 = request.param
-        yield tl.int1 if request.param else tl.int8
-
-
-@pytest.fixture
-def i1_mode():
-    with knobs.ascend.scope():
-        knobs.ascend.enable_bool_i1 = True
-        yield
+BOOL_LOAD_DTYPE = tl.int1 if BOOL_I1_ENABLED else tl.int8
 
 
 @triton.jit
@@ -66,6 +55,9 @@ def _bool_mask_consumer(X, M, Y, N, OP: tl.constexpr, BLOCK: tl.constexpr):
     offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     boundary = offsets < N
     loaded = tl.load(M + offsets, mask=boundary, other=False)
+    # Legacy bool loads need an explicit conversion to serve as general masks.
+    if M.dtype.element_ty == tl.int1 and loaded.dtype == tl.int8:
+        loaded = loaded.to(tl.int1)
     if OP == "direct":
         mask = loaded
     elif OP == "and":
@@ -112,12 +104,12 @@ def _frontend(fn, signature, constexprs, arch="Ascend950PR_9579"):
 @pytest.mark.parametrize("arch", ["Ascend910B3", "Ascend950PR_9579"])
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("mask_type", ["*i1", "*i8"])
-def test_bool_and_mask_frontend(arch, reverse, mask_type, bool_load_dtype):
+def test_bool_and_mask_frontend(arch, reverse, mask_type):
     signature = {
         "X": "*fp32", "M": mask_type, "Y": "*fp32", "N": "i32", "REVERSE": "constexpr", "BLOCK": "constexpr",
         "EXPECTED": "constexpr"
     }
-    expected = bool_load_dtype if mask_type == "*i1" else tl.int8
+    expected = BOOL_LOAD_DTYPE if mask_type == "*i1" else tl.int8
     constexprs = {"REVERSE": reverse, "BLOCK": 1024, "EXPECTED": expected}
     if mask_type == "*i1":
         _frontend(_masked_load, signature, constexprs, arch)
@@ -129,18 +121,17 @@ def test_bool_and_mask_frontend(arch, reverse, mask_type, bool_load_dtype):
 @pytest.mark.functiontest
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("size", [4, 510, 1024, 2048])
-def test_bool_and_load_npu(size, reverse, bool_load_dtype):
+def test_bool_and_load_npu(size, reverse):
     x_cpu = torch.arange(size, dtype=torch.float32) + 0.25
     mask_cpu = torch.arange(size) % 3 != 1
     x, mask = x_cpu.npu(), mask_cpu.npu()
     output = torch.empty_like(x)
     _masked_load[(triton.cdiv(size, 1024), )](x, mask, output, size, REVERSE=reverse, BLOCK=1024,
-                                              EXPECTED=bool_load_dtype)
+                                              EXPECTED=BOOL_LOAD_DTYPE)
     torch.testing.assert_close(output.cpu(), torch.where(mask_cpu, x_cpu, 0.0), rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("arch", ["Ascend910B3", "Ascend950PR_9579"])
-@pytest.mark.usefixtures("i1_mode")
 @pytest.mark.parametrize("op", ["direct", "and", "reverse_and", "or", "xor", "not"])
 def test_bool_load_mask_frontend(arch, op):
     # Exercise actual TTIR verification, including load and store mask types.
@@ -151,14 +142,13 @@ def test_bool_load_mask_frontend(arch, op):
 
 @pytest.mark.parametrize("scalar", [False, True])
 @pytest.mark.parametrize("dtype", [tl.int1, tl.int8])
-def test_load_dtype_frontend(scalar, dtype, bool_load_dtype):
+def test_load_dtype_frontend(scalar, dtype):
     pointer_type = "*i1" if dtype == tl.int1 else "*i8"
-    expected = bool_load_dtype if dtype == tl.int1 else tl.int8
+    expected = BOOL_LOAD_DTYPE if dtype == tl.int1 else tl.int8
     _frontend(_load_dtype, {"M": pointer_type, "Y": pointer_type, "SCALAR": "constexpr", "EXPECTED": "constexpr"},
               {"SCALAR": scalar, "EXPECTED": expected})
 
 
-@pytest.mark.usefixtures("i1_mode")
 def test_integer_load_does_not_become_valid_mask():
     with pytest.raises((RuntimeError, ValueError, triton.CompilationError)):
         _frontend(_bool_mask_consumer,
@@ -167,7 +157,6 @@ def test_integer_load_does_not_become_valid_mask():
 
 
 @pytest.mark.functiontest
-@pytest.mark.usefixtures("i1_mode")
 @pytest.mark.parametrize("size", [33, 1025])
 @pytest.mark.parametrize("op", ["direct", "and", "or", "xor", "not"])
 def test_bool_load_mask_npu(size, op):
@@ -197,7 +186,6 @@ def _bool_data(M, I, Y, OP: tl.constexpr):
 
 
 @pytest.mark.functiontest
-@pytest.mark.usefixtures("i1_mode")
 @pytest.mark.parametrize("op", ["invert", "mixed_add", "float_cast"])
 def test_bool_data_consumers_npu(op):
     mask_cpu = torch.arange(32) % 3 != 1
@@ -213,57 +201,6 @@ def test_bool_data_consumers_npu(op):
 
 
 @triton.jit
-def _bool_load_dispatch(M, Y):
-    offsets = tl.arange(0, 32)
-    value = tl.load(M + offsets)
-    if value.dtype == tl.int1:
-        value = ~value
-    tl.store(Y + offsets, value)
-
-
-@pytest.mark.functiontest
-def test_bool_load_mode_switch_npu():
-    # Keep the kernel and arguments identical so a stale cache hit changes the output.
-    mask_cpu = torch.arange(32) % 3 != 1
-    mask = mask_cpu.npu()
-    output = torch.empty_like(mask, dtype=torch.int8)
-    with knobs.ascend.scope():
-        for enabled in (False, True, False):
-            knobs.ascend.enable_bool_i1 = enabled
-            expected = (~mask_cpu if enabled else mask_cpu).to(torch.int8)
-            for _ in range(3):
-                _bool_load_dispatch[(1, )](mask, output)
-                torch.testing.assert_close(output.cpu(), expected, rtol=0, atol=0)
-
-
-def test_async_bool_mode_and_preload(tmp_path, monkeypatch):
-    # Delay compilation until the caller has exited the i1 scope.
-    release = Event()
-    saved = []
-    jit = triton.jit(_bool_load_dispatch.fn)
-    monkeypatch.setattr(knobs.runtime, "jit_post_compile_hook",
-                        lambda **kw: saved.append(kw["compile"]["specialization_data"]))
-    with knobs.cache.scope(), knobs.ascend.scope():
-        knobs.cache.dir = str(tmp_path)
-        knobs.ascend.enable_bool_i1 = False
-        with ThreadPoolExecutor(max_workers=1) as pool, triton.AsyncCompileMode(pool):
-            pool.submit(release.wait, 30)
-            try:
-                with knobs.ascend.scope():
-                    knobs.ascend.enable_bool_i1 = True
-                    pending = jit.warmup(torch.bool, torch.int8, grid=(1, ))
-            finally:
-                release.set()
-        compiled = pending.result()
-        assert "was_bool_to_int8" not in compiled.asm["ttir"]
-        restored = triton.jit(_bool_load_dispatch.fn)
-        with pytest.raises(ValueError, match="TRITON_ENABLE_BOOL_I1"):
-            restored.preload(saved[0])
-        knobs.ascend.enable_bool_i1 = True
-        assert restored.preload(saved[0]).hash == compiled.hash
-
-
-@triton.jit
 def _index_select_bool(M, I, Y, EXPECTED: tl.constexpr):
     indices = tl.load(I + tl.arange(0, 2))
     value = extension.index_select_simd(src=M, dim=0, index=indices, src_shape=(4, 32), src_offset=(-1, 0),
@@ -275,21 +212,47 @@ def _index_select_bool(M, I, Y, EXPECTED: tl.constexpr):
 
 
 @pytest.mark.parametrize("pointer", ["*i1", "*i8"])
-def test_index_select_dtype_frontend(pointer, bool_load_dtype):
-    expected = bool_load_dtype if pointer == "*i1" else tl.int8
+def test_index_select_dtype_frontend(pointer):
+    expected = BOOL_LOAD_DTYPE if pointer == "*i1" else tl.int8
     _frontend(_index_select_bool, {"M": pointer, "I": "*i32", "Y": "*i8", "EXPECTED": "constexpr"},
               {"EXPECTED": expected})
 
 
 @pytest.mark.functiontest
 @pytest.mark.parametrize("dtype", [torch.bool, torch.int8])
-def test_index_select_bool_npu(dtype, bool_load_dtype):
+def test_index_select_bool_npu(dtype):
     raw = torch.arange(128).reshape(4, 32)
     source_cpu = (raw % 3 != 1) if dtype == torch.bool else (raw - 64).to(dtype)
     indices_cpu = torch.tensor([3, 1], dtype=torch.int32)
     source, indices = source_cpu.npu(), indices_cpu.npu()
     output = torch.empty((2, 32), dtype=torch.int8, device=source.device)
-    expected_dtype = bool_load_dtype if dtype == torch.bool else tl.int8
+    expected_dtype = BOOL_LOAD_DTYPE if dtype == torch.bool else tl.int8
     _index_select_bool[(1, )](source, indices, output, EXPECTED=expected_dtype)
     expected = (~source_cpu[indices_cpu.long()]).to(torch.int8)
     torch.testing.assert_close(output.cpu(), expected, rtol=0, atol=0)
+
+
+@triton.jit
+def _cached_bool_io(M, X, Y, B):
+    offsets = tl.arange(0, 32)
+    tl.store(Y + offsets, tl.load(M + offsets))
+    tl.store(B + offsets, tl.load(X + offsets))
+
+
+def test_bool_startup_cache(tmp_path):
+    # The same kernel and cache directory must work for both process configurations.
+    arch = triton.runtime.driver.active.get_current_target().arch
+    command = [sys.executable, __file__, arch]
+    env = dict(os.environ, TRITON_CACHE_DIR=str(tmp_path))
+    env.pop("TRITON_ENABLE_BOOL_I1", None)
+    subprocess.run(command, env=env, check=True, timeout=180)
+    env["TRITON_ENABLE_BOOL_I1"] = "1"
+    subprocess.run(command, env=env, check=True, timeout=180)
+
+
+if __name__ == "__main__":
+    enabled = os.environ.get("TRITON_ENABLE_BOOL_I1") == "1"
+    src = ASTSource(_cached_bool_io, signature={"M": "*i1", "X": "*i32", "Y": "*i8", "B": "*i1"})
+    ttir = triton.compile(src, target=GPUTarget("npu", sys.argv[1], 0)).asm["ttir"]
+    assert ("was_bool_to_int8" in ttir) == (not enabled)
+    assert any("arith.cmpi ne" in line and "xi32>" in line for line in ttir.splitlines()) == enabled

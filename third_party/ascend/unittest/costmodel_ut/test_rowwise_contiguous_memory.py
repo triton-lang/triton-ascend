@@ -136,7 +136,10 @@ def test_recurrence_contiguous_loads(tmp_path, paired, column_stride):
         group = r.get('contiguous_memory_total_cycles', 0)
         assert (group > 0) == has_fit
         body = r['load_per_iteration'] + r['store_per_iteration'] + r['critical_path_per_iteration']
-        assert item['total_system_cycles'] == pytest.approx(group + 7 * factor * body)
+        # The fitted reduction in the critical path runs once per group per iteration.
+        fitted = r['fitted_reduction_latency_per_iteration']
+        assert fitted > 0
+        assert item['total_system_cycles'] == pytest.approx(group + 7 * (fitted + factor * (body - fitted)))
 
 
 @pytest.mark.parametrize('recurrence', [False, True])

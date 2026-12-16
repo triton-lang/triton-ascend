@@ -353,9 +353,7 @@ def _expand_configs_with_hints(fn, configs, config_hints: Dict[str, object]):
 
 
 def _expand_vf_configs(configs, vf_configs):
-    return [
-        _clone_config_with_kwargs(config, {**config.kwargs, **vf}) for config in configs for vf in vf_configs
-    ]
+    return [_clone_config_with_kwargs(config, {**config.kwargs, **vf}) for config in configs for vf in vf_configs]
 
 
 def _group_unroll_configs(configs):

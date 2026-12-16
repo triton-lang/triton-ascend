@@ -21,6 +21,7 @@
 import pytest
 import triton
 import triton.language as tl
+from triton import knobs
 import torch
 import torch_npu
 import test_common
@@ -96,6 +97,34 @@ def test_load_store(param_list):
     triton_load_store[(ncore, )](x0, y_cal, x0.numel(), xblock, xblock_sub)
     # 比较结果
     test_common.validate_cmp(dtype, y_cal, y_ref)
+
+
+_FLOAT_STORE_SAMPLES = (-0.0, 0.5, -0.5, 2.0)
+
+
+@pytest.mark.parametrize("enabled", [False, True], ids=["i8", "i1"])
+@pytest.mark.parametrize("input_dtype, samples", [
+    pytest.param(torch.int32, (0, 2, 256, -256), id="int32"),
+    pytest.param(torch.int8, (0, 2, -1, -128), id="int8"),
+    pytest.param(torch.uint8, (0, 2, 128, 255), id="uint8"),
+    pytest.param(torch.float16, _FLOAT_STORE_SAMPLES, id="fp16"),
+    pytest.param(torch.bfloat16, _FLOAT_STORE_SAMPLES, id="bf16"),
+    pytest.param(torch.float32, _FLOAT_STORE_SAMPLES, id="fp32"),
+])
+@pytest.mark.parametrize("output_dtype", [torch.bool, torch.int8], ids=["bool", "int8"])
+def test_store_numeric_to_byte_output(input_dtype, samples, output_dtype, enabled):
+    if enabled and output_dtype == torch.bool and input_dtype.is_floating_point:
+        samples += (0.0, float("nan"), float("inf"), float("-inf"))
+    values = torch.tensor(samples, dtype=input_dtype, device="cpu")
+    # Legacy bool stores convert directly to int8, so compare the underlying bytes.
+    expected_dtype = output_dtype if enabled else torch.int8
+    expected_bytes = values.to(expected_dtype).view(torch.uint8).tolist()
+    out = torch.empty_like(values, dtype=output_dtype, device="npu")
+    n = values.numel()
+    with knobs.ascend.scope():
+        knobs.ascend.enable_bool_i1 = enabled
+        triton_load_store[(1, )](values.npu(), out, n, n, n)
+    assert out.view(torch.uint8).cpu().tolist() == expected_bytes
 
 
 @pytest.mark.parametrize('param_list', [

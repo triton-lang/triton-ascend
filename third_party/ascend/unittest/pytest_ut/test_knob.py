@@ -123,6 +123,16 @@ def _make_tunable_add(cache_results=False):
     return tunable_add
 
 
+def test_bool_mode_separates_tuning_keys(fresh_knobs):
+    tuner = _make_tunable_add()
+    x = torch.empty(32, device="npu", dtype=torch.bool)
+    legacy = tuner.generate_key_and_configs(x, x, x, 32)
+    with fresh_knobs.ascend.scope():
+        fresh_knobs.ascend.enable_bool_i1 = True
+        assert tuner.generate_key_and_configs(x, x, x, 32) != legacy
+    assert tuner.generate_key_and_configs(x, x, x, 32) == legacy
+
+
 def test_autotuning_print(capsys, monkeypatch):
     """T28: autotuning.print is read at run time and accepts any truthy value."""
     n = 1024
@@ -394,6 +404,24 @@ def test_ascend_cache_invalidating_env_vars(monkeypatch):
         env_vars = module.get_cache_invalidating_env_vars()
         for key in _COMPILE_ENV_KEYS + _AUTOTUNE_ENV_KEYS:
             assert env_vars[key] == expected[key], (module.__name__, key)
+
+
+def test_bool_i1_cache_key_is_opt_in(fresh_knobs, monkeypatch):
+    """The default and explicit off share a key, even after a scoped override."""
+    from triton.compiler.compiler import get_cache_invalidating_env_vars
+
+    key = "TRITON_ENABLE_BOOL_I1"
+    baseline = get_cache_invalidating_env_vars()
+    assert key not in baseline
+    monkeypatch.setenv(key, "0")
+    assert get_cache_invalidating_env_vars() == baseline
+
+    fresh_knobs.propagate_env = False
+    with fresh_knobs.ascend.scope():
+        fresh_knobs.ascend.enable_bool_i1 = True
+        assert os.environ[key] == "0"
+        assert get_cache_invalidating_env_vars() == {**baseline, key: "1"}
+    assert get_cache_invalidating_env_vars() == baseline
 
 
 def test_ascend_cache_key_follows_effective_knob(monkeypatch):

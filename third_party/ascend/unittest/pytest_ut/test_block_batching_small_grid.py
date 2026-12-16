@@ -216,6 +216,18 @@ def test_vector_core_boundary_is_independent_of_mode(host, monkeypatch, mode, gr
         assert host.events.count("bind") == 1
 
 
+@pytest.mark.parametrize("grid", [(1, ), (256, )])
+def test_bool_mode_separates_jit_launches(host, grid):
+    ascend = host.namespace["knobs"].ascend
+    legacy = host.run(grid)
+    ascend.enable_bool_i1 = True
+    logical = host.run(grid)
+    assert logical is not legacy
+    assert host.run(grid) is logical
+    ascend.enable_bool_i1 = False
+    assert host.run(grid) is legacy
+
+
 @pytest.mark.parametrize("grids", [(16, 256, 56, 256, 16), (256, 56, 16, 256, 56)])
 def test_small_and_large_grids_reuse_first_specialization(host, grids):
     kernels = {}

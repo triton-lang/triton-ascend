@@ -551,6 +551,18 @@ def frontend(runtime, tensors, monkeypatch):
                 executor.shutdown(wait=True, cancel_futures=True)
 
 
+def test_bool_mode_separates_reuse_variants(frontend):
+    with knobs.ascend.scope():
+        knobs.ascend.enable_bool_i1 = False
+        legacy = frontend.run()
+        knobs.ascend.enable_bool_i1 = True
+        logical = frontend.run()
+        assert logical.hash != legacy.hash
+        assert frontend.run() is logical
+        knobs.ascend.enable_bool_i1 = False
+        assert frontend.run() is legacy
+
+
 def test_frontend_cold_reuse_background_and_exact_handoff(frontend, monkeypatch, capsys):
     f = frontend
     monkeypatch.setattr(knobs.runtime, "debug", True)

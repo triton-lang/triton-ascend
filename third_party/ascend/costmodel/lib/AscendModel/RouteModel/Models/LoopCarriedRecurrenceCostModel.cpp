@@ -346,14 +346,16 @@ double estimateRecurrenceSuperBlockCycles(const LogicalStage &stage,
           ? std::max(dependency + recurrenceMemoryService + groupLoad,
                      resources.issue)
           : std::max(oneProgramExecution + groupLoad, resources.issue);
-  // Uniform scalar loads pay a single latency envelope per SuperBlock group
-  // (not multiplied by F), while warp-scaled throughput scales by F.
+  // Uniform loads and fitted reductions overlap across programs. Fallback
+  // reduction work still uses the group's throughput and scales with F.
   const double uniformLoadLatency =
       uniformLoadCycles > 0.0 ? std::min(resources.load, uniformLoadCycles)
                               : 0.0;
+  const double sharedLatency =
+      uniformLoadLatency + resources.fittedReductionLatency;
   const double scaledProgramExecution =
-      groupLoad + uniformLoadLatency +
-      factor * std::max(0.0, oneProgramExecution - uniformLoadLatency);
+      groupLoad + sharedLatency +
+      factor * std::max(0.0, oneProgramExecution - sharedLatency);
   const double groupBody = std::max(
       {oneProgramDependency, scaledProgramExecution, factor * resources.issue,
        resources.recurrenceGroupCriticalPath});
@@ -432,7 +434,8 @@ computePredicatedRecurrenceTailCredit(const LogicalStageCost &stage,
   const double activeFraction =
       static_cast<double>(active) / static_cast<double>(factor);
   const double sharedLatency =
-      std::min(fullGroupIter, selected.resources.uniformLoadLatency);
+      std::min(fullGroupIter, selected.resources.uniformLoadLatency +
+                                  selected.resources.fittedReductionLatency);
   const double scaledTailIter =
       sharedLatency +
       activeFraction * std::max(0.0, fullGroupIter - sharedLatency);

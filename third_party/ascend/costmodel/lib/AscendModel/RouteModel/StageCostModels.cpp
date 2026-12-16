@@ -3165,7 +3165,6 @@ mapOrdinaryReduction(StridedAddressCache &addressCache,
                      const StageMemoryCost &fitted, bool allowContiguousModel) {
   if (!hardware.reductionProfile || !stage.reductionExternalWorkload ||
       implementation.aivSubblocks != 1 ||
-      stage.costModelKind != StageCostModelKind::RowwiseReduction ||
       legacy.rowwiseReductionGroupBody > 0 ||
       legacy.multiResultReductionGroupBody > 0 ||
       !stage.workload.scalarizedMultiResultReductionCounts.empty() ||
@@ -3252,6 +3251,10 @@ mapOrdinaryReduction(StridedAddressCache &addressCache,
   if (!mapped)
     return std::nullopt;
   result.resources = *mapped;
+  // These group costs are keyed by the original reduction lane steps.
+  result.resources.recurrenceGroupCriticalPath =
+      legacy.recurrenceGroupCriticalPath;
+  result.resources.recurrenceGroupStartup = legacy.recurrenceGroupStartup;
   if (mode == ReductionMode::SIMD &&
       modeProfile.largeRowTwoReductionCompletionCycles > 0.0 &&
       stage.workload.reductionOperations == 2.0 &&

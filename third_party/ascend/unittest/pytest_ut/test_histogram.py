@@ -104,3 +104,50 @@ def test_histogram_with_mask(M, N, BLOCK_SIZE, dtype):
     grid = lambda meta: (triton.cdiv(M, meta['BLOCK_SIZE']), )
     histogram_mask_kernel[grid](x, y_ref, n_elements=M // 2, N=N, BLOCK_SIZE=BLOCK_SIZE)
     test_common.validate_cmp(dtype, y_cal, y_ref)
+
+
+@triton.jit
+def masked_histogram_kernel(x_ptr, mask_ptr, out_ptr, NUMEL: tl.constexpr, NUM_BINS: tl.constexpr,
+                            BLOCK_SIZE: tl.constexpr, USE_MASK: tl.constexpr):
+    offsets = tl.arange(0, BLOCK_SIZE)
+    # Padding deliberately falls inside a valid bin so losing the histogram
+    # mask cannot be hidden by an out-of-range sentinel.
+    values = tl.load(x_ptr + offsets, mask=offsets < NUMEL, other=0)
+    if USE_MASK:
+        active = tl.load(mask_ptr + offsets, mask=offsets < NUMEL, other=0) != 0
+        result = tl.histogram(values, NUM_BINS, mask=active)
+    else:
+        result = tl.histogram(values, NUM_BINS)
+    tl.store(out_ptr + tl.arange(0, NUM_BINS), result)
+
+
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("num_bins", [16, 256])
+def test_histogram_mask(dtype, num_bins):
+    block_size = 256
+    values = ((torch.arange(block_size) * 7) % num_bins).to(dtype)
+    values_npu = values.npu()
+    output = torch.empty(num_bins, dtype=torch.int32, device="npu")
+    cases = [
+        ("none", 256),
+        ("all_true", 256),
+        ("all_false", 256),
+        ("mixed", 256),
+        ("mixed", 200),
+        ("all_true", 1),
+        ("all_true", 0),
+    ]
+    for mask_mode, numel in cases:
+        active = torch.ones(block_size, dtype=torch.int32)
+        if mask_mode == "all_false":
+            active.zero_()
+        elif mask_mode == "mixed":
+            active = (torch.arange(block_size) % 3 == 0).to(torch.int32)
+        active[numel:] = 0
+        selected = values if mask_mode == "none" else values[active.bool()]
+        expected = torch.bincount(selected, minlength=num_bins).to(torch.int32)
+
+        masked_histogram_kernel[(1, )](values_npu, active.npu(), output, NUMEL=numel, NUM_BINS=num_bins,
+                                       BLOCK_SIZE=block_size, USE_MASK=mask_mode != "none")
+
+        torch.testing.assert_close(output.cpu(), expected, rtol=0, atol=0)

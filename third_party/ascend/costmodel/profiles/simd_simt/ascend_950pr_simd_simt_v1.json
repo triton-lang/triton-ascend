@@ -625,6 +625,9 @@
       },
       "loop_carried_recurrence": {
         "description": "Measured lower bound for one physical group's iteration of a reduction recurrence. The work-size key is reduction lane-steps per logical program; SIMD has only factor 1.",
+        "llc_capacity_bytes": 121634816,
+        "cold_hbm_miss_latency_system_cycles": 390.0,
+        "cold_hbm_latency_amortization_bytes": 4096.0,
         "reduction_group_iteration_system_cycle_measurements": {
           "1": {
             "1024": "simd.recurrence.reduction_lane_steps_1024.factor_1.group_incremental_cost",
@@ -1902,6 +1905,20 @@
       "loop_carried_recurrence": {
         "description": "Measured lower bound for one physical SuperBlock group's iteration of a reduction recurrence. Each inner work-size key is reduction lane-steps in one logical program; the measured value already includes all F logical programs in the physical group.",
         "base_warp_count": 4,
+        "cross_warp_reduction_barrier_system_cycles_by_warps": {
+          "2": 96.5,
+          "4": 100.5,
+          "8": 120.0,
+          "16": 196.0
+        },
+        "spill_transactions_per_system_cycle_by_warps": {
+          "8": 0.106998555,
+          "16": 0.185,
+          "32": 0.175
+        },
+        "llc_capacity_bytes": 121634816,
+        "cold_hbm_read_bytes_per_system_cycle": 10.0,
+        "cold_hbm_miss_latency_system_cycles": 180.0,
         "reduction_group_iteration_system_cycle_measurements": {
           "1": {
             "1024": "simt.recurrence.reduction_lane_steps_1024.factor_1.group_incremental_cost",

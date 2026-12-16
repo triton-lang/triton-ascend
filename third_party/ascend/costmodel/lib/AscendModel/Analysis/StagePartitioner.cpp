@@ -1870,11 +1870,108 @@ static uint64_t computeBasePointerId(Value ptr) {
              : 0;
 }
 
+static void analyzeLoopAddressDependence(Operation *memOp, Value pointer,
+                                         bool &variesAcrossLoop,
+                                         bool &dependsOnLoopCarriedData) {
+  variesAcrossLoop = false;
+  dependsOnLoopCarriedData = false;
+  if (!memOp || !pointer)
+    return;
+  llvm::SmallPtrSet<Operation *, 4> enclosingLoops;
+  for (Operation *parent = memOp->getParentOp(); parent;
+       parent = parent->getParentOp()) {
+    const llvm::StringRef pname = parent->getName().getStringRef();
+    if ((pname == "scf.for" || pname == "scf.while") &&
+        !parent->hasAttr("ta.auto_blockify_v1.loop"))
+      enclosingLoops.insert(parent);
+  }
+  if (enclosingLoops.empty())
+    return;
+
+  auto insideEnclosingLoop = [&](Operation *op) {
+    for (Operation *p = op; p; p = p->getParentOp())
+      if (enclosingLoops.contains(p))
+        return true;
+    return false;
+  };
+
+  // Worklist items carry (value, tracedThroughPointerBackedge).
+  llvm::SmallVector<std::pair<Value, bool>, 32> worklist;
+  llvm::SmallPtrSet<Value, 32> visitedDirect;
+  llvm::SmallPtrSet<Value, 32> visitedBackedge;
+  worklist.push_back({pointer, false});
+  visitedDirect.insert(pointer);
+
+  unsigned steps = 0;
+  while (!worklist.empty() && steps < 128) {
+    ++steps;
+    auto [cur, viaBackedge] = worklist.pop_back_val();
+    if (auto arg = dyn_cast<BlockArgument>(cur)) {
+      Operation *ownerOp =
+          arg.getOwner() ? arg.getOwner()->getParentOp() : nullptr;
+      if (!ownerOp || !enclosingLoops.contains(ownerOp))
+        continue;
+      const llvm::StringRef oname = ownerOp->getName().getStringRef();
+      if (oname == "scf.for" && arg.getArgNumber() == 0) {
+        variesAcrossLoop = true;
+        continue;
+      }
+      const bool isPtrOrAddr =
+          isPointerLikeType(arg.getType()) || isAddressOnlyLoopValue(arg);
+      if (!isPtrOrAddr) {
+        // Pointer depends on a loop-carried data value (e.g., previous
+        // iteration's reduction result).
+        dependsOnLoopCarriedData = true;
+        variesAcrossLoop = true;
+        continue;
+      }
+      // Pointer/address iter_arg: inspect its scf.yield update to see whether
+      // it advances across iterations and whether the update depends on
+      // loop-carried data or a reduction/load in the loop body.
+      const unsigned firstCarried = oname == "scf.for" ? 1 : 0;
+      if (arg.getArgNumber() >= firstCarried) {
+        const unsigned yieldIdx = arg.getArgNumber() - firstCarried;
+        Operation *term = arg.getOwner()->getTerminator();
+        if (term && term->getName().getStringRef() == "scf.yield" &&
+            yieldIdx < term->getNumOperands()) {
+          Value yieldVal = term->getOperand(yieldIdx);
+          if (yieldVal != cur) {
+            variesAcrossLoop = true;
+            if (visitedBackedge.insert(yieldVal).second)
+              worklist.push_back({yieldVal, true});
+          }
+        }
+      }
+      continue;
+    }
+
+    Operation *def = cur.getDefiningOp();
+    if (!def || !insideEnclosingLoop(def))
+      continue;
+    const llvm::StringRef dname = def->getName().getStringRef();
+    if (dname == "tt.advance")
+      variesAcrossLoop = true;
+    if (viaBackedge && (dname == "tt.reduce" || dname == "linalg.reduce" ||
+                        dname == "tt.load" || dname == "tt.gather")) {
+      dependsOnLoopCarriedData = true;
+      variesAcrossLoop = true;
+      continue;
+    }
+    auto &visitedSet = viaBackedge ? visitedBackedge : visitedDirect;
+    for (Value operand : def->getOperands())
+      if (visitedSet.insert(operand).second)
+        worklist.push_back({operand, viaBackedge});
+  }
+}
+
 static StageMemoryAccess describeMemoryAccess(Operation *operation,
                                               Value pointer, Type valueType,
                                               bool store) {
   StageMemoryAccess access;
   access.store = store;
+  analyzeLoopAddressDependence(operation, pointer,
+                               access.addressVariesAcrossLoop,
+                               access.addressDependsOnLoopCarriedData);
   access.basePointerId = computeBasePointerId(pointer);
   if (store && operation->getNumOperands() > 1)
     access.storeDependsOnLoad = valueDependsOnAnyLoad(operation->getOperand(1));

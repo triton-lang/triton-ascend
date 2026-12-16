@@ -579,6 +579,19 @@ struct StageModeProfile {
   /// One-time startup of the same measured recurrence group.
   std::map<int64_t, std::map<int64_t, double>>
       recurrenceReductionGroupStartupCyclesByFactorAndLaneSteps;
+  /// Measured 3x BAR.THREAD_BLOCK + STS/LDS cross-warp reduction sync cost
+  /// indexed by participating warp count.
+  std::map<int64_t, double> crossWarpReductionBarrierCyclesByWarps;
+  /// Measured private-stack spill throughput (excess regs / sys_cnt) indexed by
+  /// active warp count (8-warp fze_default + 16/32-warp recurrence sweeps).
+  std::map<int64_t, double> spillTransactionsPerCycleByWarps;
+  /// Usable shared L2/LLC capacity and cold-HBM read parameters for
+  /// analytical LoopCarriedRecurrence stages whose active-wave read footprint
+  /// exceeds LLC.
+  int64_t recurrenceLlcCapacityBytes = 0;
+  double recurrenceColdHbmReadBytesPerCycle = 0.0;
+  double recurrenceColdHbmMissLatencyCycles = 0.0;
+  double recurrenceColdHbmLatencyAmortizationBytes = 0.0;
   bool singleResultRowReductionRecurrenceCompletionEnabled = false;
   int64_t singleResultRowReductionRecurrenceMinimumExtent = 0;
   int64_t singleResultRowReductionRecurrenceMaximumExtent = 0;

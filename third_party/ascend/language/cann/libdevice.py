@@ -509,8 +509,7 @@ def ldexp(arg0, arg1, _semantic=None):
     :rtype: ``float32``
     """
     arg0 = _semantic.to_tensor(arg0)
-    if (_is_a5_target(_semantic)
-            and _semantic.builder.options.compile_mode != "simt_only"
+    if (_is_a5_target(_semantic) and _semantic.builder.options.compile_mode != "simt_only"
             and arg0.dtype == core.dtype("fp32")):
         return _ldexp_fp32_a5_simd(arg0, arg1, _semantic)
     if ((_is_a5_target(_semantic) or _is_a3_target(_semantic) or _is_a6_target(_semantic))

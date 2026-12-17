@@ -32,6 +32,19 @@
 #include "triton/Dialect/Triton/IR/Dialect.h"
 
 namespace mlir::triton {
+/// Pointer-only classification shared by TritonToUnstructure and CostModel.
+/// Mask rewrites and backend-specific scalarization do not change these facts.
+inline SmallVector<bool> getStructuredAccessAxes(const ptr::PtrInfo &info) {
+  SmallVector<bool> structuredAxes;
+  for (auto [size, axis] :
+       llvm::zip_equal(info.offsets.getShape(), info.offsets.axes))
+    structuredAxes.push_back(
+        info.hasScalarBase() &&
+        (axis.kind == ptr::AxisKind::Structured || size == 1 ||
+         (info.block && axis.kind == ptr::AxisKind::Invariant)));
+  return structuredAxes;
+}
+
 // CFO owns these qualitative proofs. Import them at the consumer boundary;
 // obtain numerical origins/strides from the current complete offset SSA.
 // The public analysis remains independent of conversion-pass attributes.

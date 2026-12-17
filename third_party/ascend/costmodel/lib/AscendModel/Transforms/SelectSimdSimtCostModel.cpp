@@ -5,21 +5,24 @@
 //===----------------------------------------------------------------------===//
 
 #include "AscendModel/Analysis/SimtAnchorAnalysis.h"
-#include "AscendModel/Analysis/StageMemoryPatternAnalysis.h"
 #include "AscendModel/RouteModel/SimdSimtCostModel.h"
 #include "AscendModel/Transforms/Passes.h"
 #include "AscendModel/Transforms/SimtSelection.h"
 #include "ascend/include/Utils/SuperBlockFactor.h"
 
+#include "Utils/PtrAnalysisUtils.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypes.h"
+#include "mlir/IR/IRMapping.h"
 #include "mlir/IR/Operation.h"
+#include "mlir/IR/OwningOpRef.h"
 #include "mlir/Interfaces/FunctionInterfaces.h"
 #include "mlir/Parser/Parser.h"
 #include "mlir/Pass/Pass.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
@@ -53,7 +56,7 @@ static std::optional<bool> hasShortTail(Type type) {
       !isa<IntegerType, FloatType>(tensor.getElementType()))
     return std::nullopt;
   const int64_t extent = tensor.getShape().back();
-  if (extent <= 0)
+  if (extent <= 1)
     return std::nullopt;
   constexpr int64_t tailLimitBits = 256 * 8;
   return extent <= (tailLimitBits - 1) / tensor.getElementTypeBitWidth();
@@ -65,8 +68,8 @@ static bool isUnderfillCompute(llvm::StringRef name) {
   if (name.starts_with("math."))
     return true;
   return llvm::StringSwitch<bool>(name)
-      .Cases("tt.reduce", "tt.scan", "tt.dot", "tt.dot_scaled", true)
-      .Cases("tt.clampf", "tt.fp_to_fp", "tt.mulhiui", "tt.histogram", true)
+      .Cases("tt.dot", "tt.dot_scaled", true)
+      .Cases("tt.clampf", "tt.fp_to_fp", "tt.mulhiui", true)
       .Cases("tt.precise_sqrt", "tt.precise_divf", "tt.extern_elementwise",
              true)
       .Cases("tt.elementwise_inline_asm", "tt.map_elementwise", true)
@@ -91,67 +94,84 @@ static bool hasDirectAndOrProductCombine(Operation *fold, unsigned index) {
          (combine->getOperand(0) == rhs && combine->getOperand(1) == lhs);
 }
 
-static bool matchesFourWarpCompute(Operation *op) {
-  const llvm::StringRef name = op->getName().getStringRef();
-  if (!isUnderfillCompute(name))
+// 02: query the same pointer facts as TritonToUnstructure. The analysis
+// may materialize offset arithmetic, so keep all helpers on a detached copy.
+static bool hasUnstructuredPointerAccess(ModuleOp module,
+                                         ArrayRef<Operation *> accesses) {
+  if (accesses.empty())
     return false;
-  const bool fold = isa<triton::ReduceOp, triton::ScanOp>(op);
-  // For select, inspect the data operands. The first operand is the predicate.
-  for (unsigned i = name == "arith.select" ? 1 : 0; i < op->getNumOperands();
-       ++i) {
-    if (auto shortTail = hasShortTail(op->getOperand(i).getType()))
-      if (*shortTail || (fold && hasDirectAndOrProductCombine(op, i)))
-        return true;
+  IRMapping mapping;
+  OwningOpRef<ModuleOp> copy(cast<ModuleOp>(module->clone(mapping)));
+  OpBuilder builder(module.getContext());
+  triton::ptr::PtrAnalysis analysis(builder);
+  if (failed(triton::importPointerDescriptorFacts(*copy, analysis)))
+    return false;
+  for (Operation *access : accesses) {
+    Operation *op = mapping.lookup(access);
+    builder.setInsertionPoint(op);
+    auto info = analysis.analyze(op->getOperand(0));
+    if (succeeded(info) &&
+        llvm::is_contained(triton::getStructuredAccessAxes(*info), false))
+      return true;
   }
   return false;
 }
 
-static bool isStaticallyStridedAccess(Operation *op,
-                                      const AddressPatternSummary &pattern) {
-  const Type valueType = isa<triton::LoadOp>(op) ? op->getResult(0).getType()
-                                                 : op->getOperand(1).getType();
-  auto tensor = dyn_cast<RankedTensorType>(valueType);
-  if (!tensor || !isa<IntegerType, FloatType>(tensor.getElementType()))
-    return false;
-  StageMemoryAccess access;
-  access.elementBits = tensor.getElementTypeBitWidth();
-  for (const AddressAxisSummary &axis : pattern.axes) {
-    if (axis.hasUnknownComponent && axis.extent > 1)
-      return false;
-    access.shape.push_back(axis.extent);
-    access.strides.push_back(axis.extent == 1 ? std::optional<int64_t>{0}
-                                              : axis.knownStride);
-  }
-  using Layout = StageMemoryAccess::LayoutClass;
-  const Layout layout = access.layoutClass();
-  return layout == Layout::StridedShort || layout == Layout::StridedWide;
+// A short integer expression used exclusively to form addresses or memory
+// masks must not let a structured access bypass the pointer check (rule 02).
+static bool onlyUsedForAddressing(Value value,
+                                  llvm::DenseMap<Value, bool> &memo) {
+  if (auto it = memo.find(value); it != memo.end())
+    return it->second;
+  bool addressOnly =
+      !value.use_empty() && llvm::all_of(value.getUses(), [&](OpOperand &use) {
+        Operation *user = use.getOwner();
+        unsigned i = use.getOperandNumber();
+        if (isa<triton::AddPtrOp>(user))
+          return true;
+        if (isa<triton::LoadOp>(user))
+          return i == 1;
+        if (isa<triton::StoreOp>(user))
+          return i == 2;
+        if (isa<triton::AtomicRMWOp>(user))
+          return i == 2;
+        if (user->getNumResults() != 1 ||
+            !(user->getName().getStringRef().starts_with("arith.") ||
+              isa<triton::BroadcastOp, triton::ExpandDimsOp, triton::ReshapeOp,
+                  triton::TransOp>(user)))
+          return false;
+        return onlyUsedForAddressing(user->getResult(0), memo);
+      });
+  memo[value] = addressOnly;
+  return addressOnly;
 }
 
-static bool shouldUseFourWarpsForCostModel(ModuleOp module) {
-  llvm::SmallVector<Operation *> tensorMemory;
-  const WalkResult match = module.walk([&](Operation *op) {
-    if (matchesFourWarpCompute(op) ||
-        isa<triton::GatherOp, triton::DescriptorGatherOp,
-            triton::DescriptorScatterOp>(op) ||
-        isLoadedIndexDependentMemoryOp(op))
-      return WalkResult::interrupt();
-    if (isa<triton::LoadOp, triton::StoreOp>(op) &&
-        isa<RankedTensorType>(op->getOperand(0).getType()))
-      tensorMemory.push_back(op);
-    return WalkResult::advance();
-  });
-  if (match.wasInterrupted())
-    return true;
-  if (tensorMemory.empty())
+static bool matchesCostModelCompute(Operation *op,
+                                    llvm::DenseMap<Value, bool> &addressOnly) {
+  // 05: a short input qualifies for any combine. Only a direct reduce
+  // and/or/product qualifies at or above 256 B, never a wide scan.
+  if (isa<triton::ReduceOp, triton::ScanOp>(op)) {
+    for (auto [i, input] : llvm::enumerate(op->getOperands())) {
+      auto shortTail = hasShortTail(input.getType());
+      if (shortTail && (*shortTail || (isa<triton::ReduceOp>(op) &&
+                                       hasDirectAndOrProductCombine(op, i))))
+        return true;
+    }
     return false;
+  }
 
-  const StageMemoryPatternAnalysis memory(module);
-  return llvm::any_of(tensorMemory, [&](Operation *op) {
-    if (memory.hasUnstructuredAxes(op).value_or(false))
-      return true;
-    const auto *pattern = memory.lookupSummary(op);
-    return pattern && isStaticallyStridedAccess(op, *pattern);
-  });
+  // 01: inspect input tensors, skipping the select predicate.
+  auto name = op->getName().getStringRef();
+  if (!isUnderfillCompute(name))
+    return false;
+  for (unsigned i = name == "arith.select" ? 1 : 0; i < op->getNumOperands();
+       ++i) {
+    if (!hasShortTail(op->getOperand(i).getType()).value_or(false))
+      continue;
+    return op->getNumResults() != 1 ||
+           !onlyUsedForAddressing(op->getResult(0), addressOnly);
+  }
+  return false;
 }
 
 inline constexpr llvm::StringLiteral kRecommendedExecutionAttr =
@@ -585,11 +605,31 @@ struct SelectSimdSimtCostModelPass
 
 } // namespace
 
+std::optional<int64_t> costModelWarpsIfEligible(ModuleOp module,
+                                                int64_t numWarps,
+                                                bool numWarpsExplicit) {
+  llvm::DenseMap<Value, bool> addressOnly;
+  SmallVector<Operation *> accesses;
+  auto compute = module.walk([&](Operation *op) {
+    if (isa<triton::LoadOp, triton::StoreOp, triton::AtomicRMWOp,
+            triton::AtomicCASOp>(op)) {
+      Type type = op->getOperand(0).getType();
+      if (isa<RankedTensorType>(type) || triton::isTensorPointerType(type))
+        accesses.push_back(op);
+    }
+    return matchesCostModelCompute(op, addressOnly) ? WalkResult::interrupt()
+                                                    : WalkResult::advance();
+  });
+  if (!compute.wasInterrupted() &&
+      !hasUnstructuredPointerAccess(module, accesses))
+    return std::nullopt;
+  return numWarpsExplicit ? numWarps : 4;
+}
+
 int64_t resolveCostModelNumWarps(ModuleOp module, int64_t numWarps,
                                  bool numWarpsExplicit) {
-  if (!numWarpsExplicit && shouldUseFourWarpsForCostModel(module))
-    return 4;
-  return numWarps;
+  return costModelWarpsIfEligible(module, numWarps, numWarpsExplicit)
+      .value_or(numWarps);
 }
 
 } // namespace ascend

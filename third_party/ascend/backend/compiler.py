@@ -1651,30 +1651,37 @@ def tla_to_ttadapter(mod, metadata, opt):
     return text
 
 
+def _select_simd_simt_route(mod, metadata, opt):
+    """Classify optimized TTIR before changing the layout or building candidates."""
+    if metadata["compile_mode"] != "simd_simt" or getattr(opt, "auto_simt_scope_mode", "off") == "off":
+        return "backend_default"
+
+    num_warps = ascend.passes.ttir.costmodel_warps_if_eligible(mod, opt.num_warps,
+                                                               num_warps_explicit=opt.num_warps_explicit)
+    if num_warps is None:
+        # Record the effective mode for this kernel without changing shared options.
+        metadata["auto_simt_scope_mode"] = "off"
+        return "backend_default"
+
+    metadata["num_warps"] = num_warps
+    if getattr(opt, "enable_ttir_layout_merge", False):
+        _run_ttir_layout_merge(mod, metadata)
+    else:
+        metadata["ttir_layout_merge_applied"] = False
+        metadata["ttir_layout_coalesce_factor"] = 1
+        metadata["ttir_layout_coalesce_axis"] = -1
+        metadata["ttir_layout_coalesce_grid_ceil_div"] = False
+    _resolve_auto_blockify_v1_policy(str(mod), metadata, opt)
+    _publish_route_transform_capability(metadata, opt)
+    analysis_ttir_code = _build_costmodel_analysis_ttir(mod, metadata, opt)
+    return _run_cpp_simd_simt_costmodel(mod, metadata, opt, analysis_ttir_code)
+
+
 def ttir_to_linalg(mod, metadata, opt, *, named_ops=True):
     # use triton_adapter to lower Triton-MLIR to linalg
     metadata["compile_mode"] = opt.compile_mode
-    # Native SIMD/SIMT Route Model. When the user asks for compile_mode
-    # "simd_simt" the C++ cost model runs before the downstream lowering and may
-    # materialize SIMT scopes / publish the effective route. This is a no-op for
-    # every other mode (auto_simt_scope_mode defaults to "off").
     route_neutral_ttir = str(mod)
-    analysis_ttir_code = ""
-    if metadata["compile_mode"] == "simd_simt" and getattr(opt, "auto_simt_scope_mode", "off") != "off":
-        if getattr(opt, "enable_ttir_layout_merge", False):
-            _run_ttir_layout_merge(mod, metadata)
-        else:
-            metadata["ttir_layout_merge_applied"] = False
-            metadata["ttir_layout_coalesce_factor"] = 1
-            metadata["ttir_layout_coalesce_axis"] = -1
-            metadata["ttir_layout_coalesce_grid_ceil_div"] = False
-        # F legality and backend lowering share the warp count selected here.
-        metadata["num_warps"] = ascend.passes.ttir.resolve_costmodel_num_warps(
-            mod, opt.num_warps, num_warps_explicit=opt.num_warps_explicit)
-        _resolve_auto_blockify_v1_policy(str(mod), metadata, opt)
-        _publish_route_transform_capability(metadata, opt)
-        analysis_ttir_code = _build_costmodel_analysis_ttir(mod, metadata, opt)
-    cpp_decision = _run_cpp_simd_simt_costmodel(mod, metadata, opt, analysis_ttir_code)
+    cpp_decision = _select_simd_simt_route(mod, metadata, opt)
     cpp_all_simt = cpp_decision == "all_simt_only"
     if metadata["compile_mode"] == "simd_simt" and (cpp_all_simt or ascend.ir.is_whole_body_void_simt_scope(mod)):
         # The native Route Model selected pure SIMT (or the kernel body is a

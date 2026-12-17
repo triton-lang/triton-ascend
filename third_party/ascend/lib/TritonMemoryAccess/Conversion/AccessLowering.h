@@ -65,6 +65,7 @@ Value initializeLoadBuffer(Value buffer, Value other, Location loc,
                            bool partialCopy = false);
 LogicalResult emitAdjacentLoads(LoadOp first, LoadOp second,
                                 const AccessFacts &facts, const Access &access,
+                                bool parallelRows,
                                 ConversionPatternRewriter &rw);
 FailureOr<Value> emitMatrixLoad(LoadOp op, LoadOp::Adaptor adaptor,
                                 const AccessFacts &facts, const Access &access,

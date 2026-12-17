@@ -693,6 +693,7 @@ Value initializeLoadBuffer(Value buffer, Value other, Location loc,
 // stride may alias rows, so form a contiguous view of just one row.
 LogicalResult emitAdjacentLoads(LoadOp first, LoadOp second,
                                 const AccessFacts &facts, const Access &access,
+                                bool parallelRows,
                                 ConversionPatternRewriter &rw) {
   Location loc = first.getLoc();
   auto tile = access.tile;
@@ -709,7 +710,8 @@ LogicalResult emitAdjacentLoads(LoadOp first, LoadOp second,
     if (tile.getRank() == 2) {
       Value one = rw.create<arith::ConstantIndexOp>(loc, 1);
       Value end = rw.create<arith::ConstantIndexOp>(loc, shape.front());
-      indices.front() = enterAccessLoop(first, zero, end, one, rw);
+      indices.front() = enterAccessLoop(first, zero, end, one, rw,
+                                        /*onVectorCore=*/true, parallelRows);
       auto unit = rw.getIndexAttr(1);
       SmallVector<OpFoldResult> offsets{indices.front(), rw.getIndexAttr(0)};
       SmallVector<OpFoldResult> sizes{unit, width}, strides{unit, unit};

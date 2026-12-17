@@ -222,10 +222,8 @@ struct CanonicalizeIfPrefixMask : OpRewritePattern<scf::IfOp> {
                                 PatternRewriter &rewriter) const override {
     if (ifOp.getElseRegion().empty())
       return failure();
-    auto thenYield =
-        cast<scf::YieldOp>(ifOp.thenBlock()->getTerminator());
-    auto elseYield =
-        cast<scf::YieldOp>(ifOp.elseBlock()->getTerminator());
+    auto thenYield = cast<scf::YieldOp>(ifOp.thenBlock()->getTerminator());
+    auto elseYield = cast<scf::YieldOp>(ifOp.elseBlock()->getTerminator());
 
     for (auto [slot, result] : llvm::enumerate(ifOp.getResults())) {
       auto maskType = dyn_cast<RankedTensorType>(result.getType());
@@ -293,9 +291,8 @@ struct CanonicalizeIfPrefixMask : OpRewritePattern<scf::IfOp> {
       Value elseValue = materializeBound(elseBound);
       Value bound = rewriter.create<arith::SelectOp>(
           ifOp.getLoc(), ifOp.getCondition(), thenValue, elseValue);
-      auto splat =
-          rewriter.create<triton::SplatOp>(ifOp.getLoc(), index.getType(),
-                                           bound);
+      auto splat = rewriter.create<triton::SplatOp>(ifOp.getLoc(),
+                                                    index.getType(), bound);
       Value mask = rewriter.create<arith::CmpIOp>(
           ifOp.getLoc(), arith::CmpIPredicate::slt, index, splat);
       rewriter.replaceAllUsesWith(result, mask);

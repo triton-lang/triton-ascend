@@ -24,6 +24,7 @@ on:
       - '.github/workflows/build/almalinux.Dockerfile'
       - '.github/workflows/build/install-llvm-artifact.sh'
       - '.github/workflows/integration-tests-ascend.yml'
+      - '.github/workflows/scripts/run-npu-pytest.sh'
       - '.github/workflows/ascend-runner-preparation.yml'
   merge_group:
     branches: [main, 'release/**', '**-dev']

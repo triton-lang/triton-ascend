@@ -6,7 +6,10 @@ if [[ $# -ne 1 || ! -f "$1" ]]; then
   exit 1
 fi
 
-install_dir=$(mktemp -d "$RUNNER_TEMP/llvm.XXXXXX")
+# The Kubernetes runner copies RUNNER_TEMP between pods at step boundaries.
+# Keep the unpacked SDK in the job container, outside the Docker build context.
+install_dir=$(mktemp -d /tmp/triton-llvm.XXXXXXXX)
+trap 'rm -rf -- "$install_dir"' EXIT
 tar -xzf "$1" -C "$install_dir" --strip-components=1
 if [[ ! -x "$install_dir/bin/llvm-config" ]]; then
   echo "::error::LLVM artifact is missing executable bin/llvm-config" >&2
@@ -17,3 +20,4 @@ fi
 rm -- "$1"
 echo "LLVM_SYSPATH=$install_dir" >> "$GITHUB_ENV"
 echo "path=$install_dir" >> "$GITHUB_OUTPUT"
+trap - EXIT

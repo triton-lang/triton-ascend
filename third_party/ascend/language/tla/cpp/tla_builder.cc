@@ -1750,6 +1750,19 @@ void init_tla_builder(py::module &&m) {
            },
            py::arg("scores"), py::arg("indices"), py::arg("dst"),
            py::arg("scratch"))
+      .def(
+          "create_hivm_vbs32",
+          [](TLABuilder &self, Value scores, Value indices, Value dst) {
+            self.create<hivm::VBS32Op>(scores, indices, dst);
+          },
+          py::arg("scores"), py::arg("indices"), py::arg("dst"))
+      .def(
+          "create_hivm_merge_sort",
+          [](TLABuilder &self, Value src, Value dst, int64_t runSize) {
+            self.create<hivm::MergeSortOp>(
+                src, dst, self.getBuilder().getI64IntegerAttr(runSize));
+          },
+          py::arg("src"), py::arg("dst"), py::arg("run_size"))
       .def("create_tla_pointer_view",
            [](TLABuilder &self, Value source, Value linear, Type resultType,
               const std::vector<py::object> &sizes,

@@ -194,7 +194,12 @@ jobs:
             pytest_ut_workers=$default_workers
           fi
           echo "Test profile=$profile CPUs=$cpus pytest_ut=$pytest_ut_workers autotune_ut=$default_workers reuse_ut=$default_workers"
-          ${PYTHON} -m pytest -s -v -n "$pytest_ut_workers" --dist=loadfile third_party/ascend/unittest/pytest_ut
+          # The segment-boundary test fills a fresh allocator segment on NPU 0.
+          # A reused worker can count unrelated cached memory and fill the device.
+          pytest_dir=third_party/ascend/unittest/pytest_ut
+          mte_test="$pytest_dir/test_discrete_mask_tail_block_mte_oob.py"
+          ${PYTHON} -m pytest -s -v "$mte_test"
+          ${PYTHON} -m pytest -s -v -n "$pytest_ut_workers" --dist=loadfile --ignore="$mte_test" "$pytest_dir"
           ${PYTHON} -m pytest -s -v -n "$default_workers" --dist=loadfile third_party/ascend/unittest/autotune_ut
           ${PYTHON} -m pytest -s -v -n "$default_workers" --dist=loadfile third_party/ascend/unittest/reuse_ut
           # NOTE: kernel tests are temporarily disabled due to intermittent failures

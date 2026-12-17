@@ -1732,6 +1732,24 @@ void init_tla_builder(py::module &&m) {
             self.create<hivm::VBrcOp>(TypeRange{}, value, dst);
           },
           py::arg("dst"), py::arg("value"))
+      .def("create_hivm_sort_pairs",
+           [](TLABuilder &self, Value scores, Value indices, Value dst,
+              Value scratch) {
+             auto &builder = self.getBuilder();
+             if (enclosingCoreType(builder) != hivm::TCoreType::VECTOR)
+               throw std::invalid_argument("sort_pairs requires vector core");
+             Block *block = builder.getInsertionBlock();
+             for (Operation *op = block ? block->getParentOp() : nullptr; op;
+                  op = op->getParentOp()) {
+               if (op->hasAttr("hivm.vector_function") ||
+                   op->hasAttr("hivm.vf_mode") || op->hasAttr("vector_mode"))
+                 throw std::invalid_argument(
+                     "sort_pairs must be outside SIMD/SIMT scopes");
+             }
+             self.create<hivm::VSortPairsOp>(scores, indices, dst, scratch);
+           },
+           py::arg("scores"), py::arg("indices"), py::arg("dst"),
+           py::arg("scratch"))
       .def("create_tla_pointer_view",
            [](TLABuilder &self, Value source, Value linear, Type resultType,
               const std::vector<py::object> &sizes,

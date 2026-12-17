@@ -26,6 +26,7 @@ from the TLA repo's SIMD VF additions.  It does **not** reuse the existing
 
 Exports: ``alloc`` (on-chip buffer),
 ``fill`` (scalar fill of a contiguous UB buffer),
+``sort_pairs`` (UB pair sorting),
 explicit DMA routes, ``view`` (GM view), ``scope`` (core-mode scopes:
 ``tla.scope.simd()`` / ``tla.scope.simt()`` / ``tla.scope.cube()``),
 ``simd`` (vector-register ops), ``simt`` (UB Buffer pointer conversion),
@@ -77,6 +78,7 @@ from .scope import pipeline, scope
 from . import simt
 from .alloc import alloc
 from .fill import fill
+from .sort import sort_pairs
 from .dma import (
     LoadL2CachePolicy,
     StoreL2CachePolicy,
@@ -215,6 +217,7 @@ __all__ = [
     # buffer alloc / view
     "alloc",
     "fill",
+    "sort_pairs",
     "view",
     "subview",
     "reshape",

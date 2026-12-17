@@ -1156,7 +1156,10 @@ def _indexed_memory_base(ptr, op):
 
 @builtin
 def vscatter(src, dst, index, mask=None, _semantic=None):
-    """Scatter i16/u16 or 32-bit data to UB with unsigned indices of the same width.
+    """Scatter 16/32-bit integer or floating-point data to UB.
+
+    Indices are unsigned integers of the same width as the data. Floating-point
+    values retain their original bits, including NaN payloads and signed zeros.
 
     Active indices must be in bounds and distinct. Inactive lanes do not
     write. Use membar("VST_VLD") before a dependent vector load.
@@ -1165,10 +1168,9 @@ def vscatter(src, dst, index, mask=None, _semantic=None):
     _require_vector(src, "src")
     _require_vector(index, "index")
     tag = _elem_tag(ptr.dtype)
-    lanes, index_dtype = (128, tl.uint16) if tag == "i16" else (64, tl.uint32)
-    if tag not in ("i16", "i32", "f32") or src.type != vector_type(lanes, ptr.dtype):
-        raise ValueError(
-            "vscatter requires a full int16, uint16, int32, uint32 or float32 register matching the buffer")
+    lanes, index_dtype = (128, tl.uint16) if tag in ("i16", "f16", "bf16") else (64, tl.uint32)
+    if tag not in ("i16", "f16", "bf16", "i32", "f32") or src.type != vector_type(lanes, ptr.dtype):
+        raise ValueError("vscatter requires a full 16/32-bit integer or floating-point register matching the buffer")
     if index.type != vector_type(lanes, index_dtype):
         raise ValueError(f"vscatter requires {lanes} {index_dtype} element indices")
     mask = _mask_for(mask, lanes, _semantic)

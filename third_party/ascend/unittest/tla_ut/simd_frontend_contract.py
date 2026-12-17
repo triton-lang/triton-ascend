@@ -1592,7 +1592,7 @@ def test_single_load_rejects_dual_result_distribution(dist):
     assert not sem.builder.calls
 
 
-@pytest.mark.parametrize("dtype", (tl.int16, tl.uint16))
+@pytest.mark.parametrize("dtype", (tl.int16, tl.uint16, tl.float16, tl.bfloat16))
 def test_scatter_halfword_indices_and_mask(dtype):
     sem = _Semantic()
     data, indices, mask = _vec(128, dtype), _vec(128, tl.uint16), _mask(128)
@@ -1602,8 +1602,21 @@ def test_scatter_halfword_indices_and_mask(dtype):
     assert name == "vscatter" and args[0] is buf.handle and args[1][0].ty == 16
     assert args[2:] == (indices.handle, mask.handle, data.handle)
     for wrong_index, wrong_mask in ((_vec(128, tl.int16), mask), (_vec(64, tl.uint32), mask), (indices, _mask(64))):
+        bad_sem = _Semantic()
         with pytest.raises(ValueError):
-            simd.vscatter(data, buf, wrong_index, wrong_mask, _semantic=_Semantic())
+            simd.vscatter(data, buf, wrong_index, wrong_mask, _semantic=bad_sem)
+        assert not bad_sem.builder.calls
+    for wrong_data in (_vec(64, dtype), _vec(128,
+                                             tl.float32), _vec(128,
+                                                               tl.bfloat16 if dtype == tl.float16 else tl.float16)):
+        bad_sem = _Semantic()
+        with pytest.raises(ValueError, match="matching the buffer"):
+            simd.vscatter(wrong_data, buf, indices, mask, _semantic=bad_sem)
+        assert not bad_sem.builder.calls
+    default_sem = _Semantic()
+    simd.vscatter(data, buf, indices, _semantic=default_sem)
+    assert default_sem.builder.calls[0] == ("pge", ("ALL", 128))
+    assert _last(default_sem)[1][-1] is data.handle
 
 
 def test_half_to_bfloat16_controls_and_mask():

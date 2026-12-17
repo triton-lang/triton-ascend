@@ -286,6 +286,11 @@ struct StageMemoryAccess {
   bool isFloatElement = true;
   bool isBf16Element = false;
 
+  /// Warp loads already excluded by the row mask, per occurrence.
+  int64_t inactiveRowWarpInstructions = 0;
+  /// The generic service bound jointly prices both sides of this pair.
+  bool hasComplementaryRowMask = false;
+
   int64_t effectiveRank() const;
   int64_t contiguousAxisBytes() const;
   int64_t rowBytes() const;
@@ -319,6 +324,8 @@ struct ContiguousOpDesc {
   uint64_t basePointerId = 0;
   bool isStride2D = false;
   bool depOnLoad = true;
+  /// Both loads share one tile, but their runtime split is unknown.
+  bool splitComplementaryRows = false;
   double count = 1.0;
 };
 
@@ -665,6 +672,8 @@ struct StageResourceCycles {
   /// Unified contiguous load/store completion for all K iterations of one
   /// physical superblock wave (not multiplied by K or F again).
   double contiguousMemoryTotal = 0.0;
+  /// True when the contiguous model owns the stage schedule. A partial
+  /// transfer cost inside a row reduction keeps the reduction schedule.
   bool contiguousMemoryClaimed = false;
   int64_t contiguousMemoryClaimedOps = 0;
   double criticalPath = 0.0;

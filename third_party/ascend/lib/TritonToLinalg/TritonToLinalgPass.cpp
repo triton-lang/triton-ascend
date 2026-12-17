@@ -23,7 +23,7 @@
 
 #include <cstdlib>
 
-#include "TritonMemoryAccess/Transforms/MemoryPostprocess.h"
+#include "TritonMemoryAccess/Postprocessing/MemoryPostprocess.h"
 #include "ascend/include/Dialect/TritonAscend/IR/TritonAscendDialect.h"
 #include "ascend/include/TritonToLinalg/ArgMinMaxConverter.h"
 #include "ascend/include/TritonToLinalg/CanonicalizeDebugLocationsPass.h"
@@ -740,7 +740,7 @@ LogicalResult TritonToLinalgPass::finalizeLoweredModule(ModuleOp moduleOp,
     signalPassFailure();
   }
 
-  memory_access::optimizeMemoryCopies(moduleOp);
+  memory_access::optimizeLoadCopies(moduleOp);
 
   // Collapses call-site locations whose callee is an inlined Triton stdlib
   // helper (under site-packages) down to their caller (user-file) frame
@@ -766,6 +766,7 @@ LogicalResult TritonToLinalgPass::finalizeLoweredModule(ModuleOp moduleOp,
 
   if (failed(memory_access::finalizeMemoryViews(moduleOp)))
     return failure();
+  memory_access::optimizeInterleavedStores(moduleOp);
 
   return addRuntimeWorkspaceArguments(moduleOp);
 }

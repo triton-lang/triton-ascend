@@ -20,7 +20,7 @@
  * THE SOFTWARE.
  */
 
-#include "TritonMemoryAccess/Conversion/MemoryPointer.h"
+#include "TritonMemoryAccess/Preparation/SCFAddressRewrite.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/Verifier.h"
@@ -94,7 +94,7 @@ TEST(PointerBoundaryLifetime, ReleasesReplacedArguments) {
   {
     activeProbe = &probe;
     auto resetProbe = llvm::make_scope_exit([] { activeProbe = nullptr; });
-    ASSERT_TRUE(succeeded(replacePtrArguments(func)));
+    ASSERT_TRUE(succeeded(memory_access::rewriteSCFPointerValues(func)));
   }
 
   // Do not silently pass if the linker or MLIR allocation path stops routing

@@ -255,9 +255,8 @@ public:
     Value pointer;
     Value convertedPointer = adaptor.getPtr();
     if (isScalarLoad && op.getResult().getType().isInteger(8)) {
-      pointer =
-          MemoryOpConverter::unwrapCanonicalI8ScalarPointerMaterialization(
-              op.getPtr(), convertedPointer);
+      pointer = memory_access::unwrapCanonicalI8ScalarPointerMaterialization(
+          op.getPtr(), convertedPointer);
     }
     if (!pointer) {
       auto resolved =
@@ -275,9 +274,9 @@ public:
       }
     }
 
-    std::optional<MemoryBoundary> boundary;
+    std::optional<memory_access::MemoryBoundary> boundary;
     if (isa<ShapedType>(op.getType()) && !op.getBoundaryCheck().empty()) {
-      MemoryBoundary value;
+      memory_access::MemoryBoundary value;
       getLegacyBoundary(op, pointer, rewriter, value.gmStarts, value.tileStarts,
                         value.sizes);
       boundary = std::move(value);
@@ -310,9 +309,9 @@ public:
         tryDeinterleave = !skipNonComplementaryStaticDeinterleave(op);
       }
     }
-    return MemoryOpConverter::emitLoad(op, adaptor, pointer, mask,
-                                       boundary ? &*boundary : nullptr,
-                                       tryDeinterleave, rewriter);
+    return memory_access::emitLoadFromView(op, adaptor, pointer, mask,
+                                           boundary ? &*boundary : nullptr,
+                                           tryDeinterleave, rewriter);
   }
 
 private:

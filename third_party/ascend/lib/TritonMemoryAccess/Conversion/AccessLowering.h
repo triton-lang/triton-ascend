@@ -23,32 +23,11 @@
 #ifndef TRITON_MEMORY_ACCESS_LOWERING_H
 #define TRITON_MEMORY_ACCESS_LOWERING_H
 
-#include "TritonMemoryAccess/Analysis/MaskAnalysis.h"
-#include "TritonMemoryAccess/Conversion/MemoryPointer.h"
+#include "AccessFacts.h"
 #include "Utils/Utils.h"
-#include "llvm/ADT/DenseSet.h"
+#include "mlir/Transforms/DialectConversion.h"
 
 namespace mlir::triton::memory_access {
-
-/// Facts from one stable source module. Source Values remain alive until
-/// conversion finishes; no analysis is resumed while operations are rewritten.
-struct AccessFacts {
-  MemoryPointerInfos pointers;
-  // Shared masks are decomposed once, then reused by every access to them.
-  llvm::DenseMap<Value, MaskDecomposition> masks;
-  // Ordinary loads and stores inherit PtrAnalysis's no-overflow contract.
-  // Only atomic block lowering requires a separate source-width proof.
-  llvm::DenseSet<Operation *> blockAtomicCandidates;
-  llvm::DenseMap<Value, Value> laneBaseAddresses;
-  llvm::DenseSet<Operation *> volatileLoads;
-  llvm::DenseSet<Operation *> pairedLoads;
-  // First load -> adjacent companion sharing one contiguous read per row.
-  llvm::DenseMap<Operation *, LoadOp> adjacentLoads;
-};
-
-/// Collect addresses, mask components and access properties after source IR
-/// preparation. Conversion only consumes this snapshot.
-LogicalResult analyzeMemoryAccesses(ModuleOp module, AccessFacts &facts);
 
 /// Register one entry per TT memory op. Each entry selects a structured
 /// implementation before the general exact-address fallback. Once selected,
@@ -63,6 +42,79 @@ void populateAccessPatterns(RewritePatternSet &patterns,
 void populateAscendMemoryOpPatterns(RewritePatternSet &patterns,
                                     const MemoryPointerInfos &infos);
 
-} // namespace mlir::triton::memory_access
+// A non-owning view of one access in the pre-conversion snapshot. The
+// rectangle alone can describe a block only if no residual mask remains.
+struct Access {
+  const ptr::PtrInfo &info;
+  RankedTensorType tile;
+  const MaskState *bounds;
+  Value residual;
+  ArrayRef<bool> invariantAxes;
 
-#endif // TRITON_MEMORY_ACCESS_LOWERING_H
+  bool isStructured() const {
+    return info.hasScalarBase() && info.offsets.hasStructuredForm();
+  }
+
+  bool canUseBlock() const;
+};
+
+enum class MatrixLoad { Rows, DynamicPitch, DynamicInner, Gather };
+
+Value initializeLoadBuffer(Value buffer, Value other, Location loc,
+                           ConversionPatternRewriter &rewriter,
+                           bool partialCopy = false);
+LogicalResult emitAdjacentLoads(LoadOp first, LoadOp second,
+                                const AccessFacts &facts, const Access &access,
+                                ConversionPatternRewriter &rw);
+FailureOr<Value> emitMatrixLoad(LoadOp op, LoadOp::Adaptor adaptor,
+                                const AccessFacts &facts, const Access &access,
+                                MatrixLoad plan, int64_t run, bool regBase,
+                                ConversionPatternRewriter &rw);
+LogicalResult emitDynamicStrideLoad(LoadOp op, LoadOp::Adaptor adaptor,
+                                    const AccessFacts &facts,
+                                    const Access &access,
+                                    ConversionPatternRewriter &rw);
+LogicalResult emitPitchedStore(StoreOp op, StoreOp::Adaptor adaptor,
+                               const AccessFacts &facts, const Access &access,
+                               ConversionPatternRewriter &rw);
+
+/// Emit a view-based access selected by LowerAccess. The rectangle contains
+/// source SSA values and must be remapped before use.
+LogicalResult emitBlockLoad(triton::LoadOp op, triton::LoadOp::Adaptor adaptor,
+                            const MemoryPointerInfos &pointerInfos,
+                            const MaskState *rectangle, bool tryDeinterleave,
+                            ConversionPatternRewriter &rewriter);
+LogicalResult emitBlockStore(triton::StoreOp op,
+                             triton::StoreOp::Adaptor adaptor,
+                             const MemoryPointerInfos &pointerInfos,
+                             const MaskState *rectangle,
+                             ConversionPatternRewriter &rewriter);
+LogicalResult emitBlockAtomicRMW(triton::AtomicRMWOp op,
+                                 triton::AtomicRMWOp::Adaptor adaptor,
+                                 const MemoryPointerInfos &pointerInfos,
+                                 const MaskState *rectangle,
+                                 ConversionPatternRewriter &rewriter);
+LogicalResult emitBlockAtomicCAS(triton::AtomicCASOp op,
+                                 triton::AtomicCASOp::Adaptor adaptor,
+                                 const MemoryPointerInfos &pointerInfos,
+                                 ConversionPatternRewriter &rewriter);
+
+/// True when a GM DMA store can perform this update in hardware.
+bool hasDmaAtomic(triton::AtomicRMWOp op);
+
+template <typename Op>
+LogicalResult emitAtomicTile(Op op, typename Op::Adaptor adaptor,
+                             const ptr::PtrInfo &info,
+                             ConversionPatternRewriter &rw);
+
+/// The view names one active GM element. The returned scalar is the value
+/// observed by that update when the caller consumes the atomic result.
+FailureOr<Value> emitAtomicLane(AtomicRMWOp op, Value value, Value view,
+                                bool templates, ConversionPatternRewriter &rw);
+FailureOr<Value> emitAtomicLane(AtomicCASOp op, Value value, Value compare,
+                                Value view, bool templates,
+                                ConversionPatternRewriter &rw);
+void atomicFence(Location loc, ConversionPatternRewriter &rw);
+
+} // namespace mlir::triton::memory_access
+#endif

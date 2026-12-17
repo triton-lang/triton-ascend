@@ -24,13 +24,16 @@
 #define TRITON_MEMORY_ACCESS_CONVERSION_MEMORY_OP_CONVERSION_H
 
 #include "TritonMemoryAccess/Analysis/MaskAnalysis.h"
-#include "TritonMemoryAccess/Conversion/MemoryPointer.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 
-namespace MemoryOpConverter {
-using namespace mlir;
-using namespace triton;
+namespace mlir::triton::memory_access {
+
+struct MemoryBoundary {
+  SmallVector<OpFoldResult> gmStarts;
+  SmallVector<OpFoldResult> tileStarts;
+  SmallVector<OpFoldResult> sizes;
+};
 
 /// Preserve the canonical byte-backed scalar bool-pointer materialization.
 Value unwrapCanonicalI8ScalarPointerMaterialization(Value originalPointer,
@@ -38,10 +41,12 @@ Value unwrapCanonicalI8ScalarPointerMaterialization(Value originalPointer,
 
 /// Emit a load after its caller has materialized the pointer and normalized
 /// optional mask and boundary facts.
-LogicalResult emitLoad(triton::LoadOp op, triton::LoadOp::Adaptor adaptor,
-                       Value pointer, const MaskState *rectangle,
-                       const MemoryBoundary *boundary, bool tryDeinterleave,
-                       ConversionPatternRewriter &rewriter);
+LogicalResult emitLoadFromView(triton::LoadOp op,
+                               triton::LoadOp::Adaptor adaptor, Value pointer,
+                               const MaskState *rectangle,
+                               const MemoryBoundary *boundary,
+                               bool tryDeinterleave,
+                               ConversionPatternRewriter &rewriter);
 
-} // namespace MemoryOpConverter
+} // namespace mlir::triton::memory_access
 #endif

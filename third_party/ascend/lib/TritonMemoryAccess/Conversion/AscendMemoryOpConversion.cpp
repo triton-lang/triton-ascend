@@ -22,18 +22,17 @@
  */
 
 #include "AccessLowering.h"
-#include "TritonMemoryAccess/Conversion/MemoryPointer.h"
+#include "IndirectAccess.h"
+#include "MemoryView.h"
 #include "Utils/Utils.h"
 #include "ascend/include/Dialect/TritonAscend/IR/TritonAscendDialect.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "llvm/ADT/StringRef.h"
 
 #include "bishengir/Dialect/Annotation/IR/Annotation.h"
-#include "bishengir/Dialect/HIVM/IR/HIVM.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
-#include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
@@ -44,9 +43,9 @@
 #include <iterator>
 #include <string>
 
+namespace mlir::triton::memory_access {
+
 namespace {
-using namespace mlir;
-using namespace triton;
 
 class IndexPutConverter
     : public OpConversionPattern<triton::ascend::IndexPutOp> {
@@ -369,8 +368,6 @@ LogicalResult ScatterUbToOutConverter::matchAndRewrite(
 LogicalResult IndirectLoadConverter::matchAndRewrite(
     triton::ascend::IndirectLoadOp op, OpAdaptor adaptor,
     ConversionPatternRewriter &rewriter) const {
-  auto loc = op.getLoc();
-
   auto moduleOp = op->getParentOfType<ModuleOp>();
   rewriter.setInsertionPoint(moduleOp.getBody(),
                              std::prev(moduleOp.getBody()->end()));
@@ -392,35 +389,18 @@ LogicalResult IndirectLoadConverter::matchAndRewrite(
   auto offsets = op.getOffsets();
   auto mask = op.getMask();
   auto other = op.getOther();
-  auto res = op.getResult();
-  auto resTy = res.getType();
 
   // convert !tt.ptr<f32> to memref<?xf32>
   auto srcTy = dyn_cast<MemRefType>(src.getType());
   if (!srcTy) {
     return rewriter.notifyMatchFailure(op, "expected MemRefType for src");
   }
-  SmallVector<Type> inputTypes({srcTy, offsets.getType()});
-  if (mask)
-    inputTypes.push_back(mask.getType());
-  if (other)
-    inputTypes.push_back(other.getType());
-  auto libFnType = rewriter.getFunctionType(inputTypes, {resTy});
-  auto funcOp = rewriter.create<func::FuncOp>(loc, funcName.str(), libFnType);
-  SymbolTable::setSymbolVisibility(funcOp, SymbolTable::Visibility::Private);
-  auto isVolatileAttr = rewriter.getBoolAttr(op.getIsVolatile());
-  funcOp->setAttr("isVolatile", isVolatileAttr);
-
-  rewriter.setInsertionPoint(op);
   SmallVector<Value> inputVals({src, offsets});
   if (mask)
     inputVals.push_back(mask);
   if (other)
     inputVals.push_back(other);
-  auto callOp = rewriter.create<func::CallOp>(loc, funcOp.getSymNameAttr(),
-                                              TypeRange({resTy}), inputVals);
-  callOp->setAttr("isVolatile", isVolatileAttr);
-  rewriter.replaceOp(op, callOp);
+  emitIndirectCall(op, funcName.str(), inputVals, op.getIsVolatile(), rewriter);
   return success();
 }
 
@@ -538,8 +518,6 @@ LogicalResult StrideStoreConverter::matchAndRewrite(
 LogicalResult IndirectStoreConverter::matchAndRewrite(
     triton::ascend::IndirectStoreOp op, OpAdaptor adaptor,
     ConversionPatternRewriter &rewriter) const {
-  auto loc = op.getLoc();
-
   auto moduleOp = op->getParentOfType<ModuleOp>();
   rewriter.setInsertionPoint(moduleOp.getBody(),
                              std::prev(moduleOp.getBody()->end()));
@@ -567,21 +545,10 @@ LogicalResult IndirectStoreConverter::matchAndRewrite(
   if (!srcTy) {
     return rewriter.notifyMatchFailure(op, "expected MemRefType for src");
   }
-  SmallVector<Type> inputTypes({srcTy, offsets.getType(), value.getType()});
-  if (mask)
-    inputTypes.push_back(mask.getType());
-
-  auto libFnType = rewriter.getFunctionType(inputTypes, {});
-  auto funcOp = rewriter.create<func::FuncOp>(loc, funcName.str(), libFnType);
-  SymbolTable::setSymbolVisibility(funcOp, SymbolTable::Visibility::Private);
-
-  rewriter.setInsertionPoint(op);
   SmallVector<Value> inputVals({src, offsets, value});
   if (mask)
     inputVals.push_back(mask);
-  rewriter.create<func::CallOp>(loc, funcOp.getSymNameAttr(), TypeRange({}),
-                                inputVals);
-  rewriter.eraseOp(op);
+  emitIndirectCall(op, funcName.str(), inputVals, std::nullopt, rewriter);
   return success();
 }
 
@@ -828,7 +795,6 @@ LogicalResult IndexSelectSimdConverter::matchAndRewrite(
 
 } // namespace
 
-namespace mlir::triton::memory_access {
 void populateAscendMemoryOpPatterns(RewritePatternSet &patterns,
                                     const MemoryPointerInfos &infos) {
   patterns.add<IndirectLoadConverter, IndirectStoreConverter,
@@ -837,4 +803,5 @@ void populateAscendMemoryOpPatterns(RewritePatternSet &patterns,
                IndexSelectSimdConverter, IndexPutConverter>(
       patterns.getContext(), infos);
 }
+
 } // namespace mlir::triton::memory_access

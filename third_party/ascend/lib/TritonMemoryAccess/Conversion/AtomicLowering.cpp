@@ -20,35 +20,25 @@
  * THE SOFTWARE.
  */
 
-#include "MemoryOpConverter.h"
+#include "AccessLoops.h"
+#include "AccessLowering.h"
+#include "MemoryView.h"
+#include "TritonMemoryAccess/Utils/PointerAddress.h"
 #include "ascend/include/Utils/DebugUtils.h"
-#include "ascend/include/Utils/InterleaveOptimization.h"
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 
-#include "bishengir/Dialect/Annotation/IR/Annotation.h"
-#include "bishengir/Dialect/HACC/Utils/Utils.h"
 #include "bishengir/Dialect/HFusion/IR/HFusion.h"
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
 
 #include "Utils/Utils.h"
-#include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Arith/Utils/Utils.h"
-#include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
-#include "mlir/Dialect/Linalg/IR/Linalg.h"
-#include "mlir/Dialect/Linalg/Passes.h"
-#include "mlir/Dialect/Utils/ReshapeOpsUtils.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/Attributes.h"
-#include "mlir/IR/BuiltinAttributes.h"
-#include "mlir/IR/BuiltinOps.h"
-#include "mlir/IR/BuiltinTypeInterfaces.h"
-#include "mlir/IR/BuiltinTypes.h"
-#include "mlir/IR/Location.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/IR/OpDefinition.h"
 #include "mlir/IR/TypeUtilities.h"
@@ -56,24 +46,15 @@
 #include "triton/Dialect/Triton/IR/Dialect.h"
 
 #include "llvm/ADT/DenseMap.h"
-#include "llvm/ADT/SmallVectorExtras.h"
 #include "llvm/Support/Casting.h"
-#include "llvm/Support/Debug.h"
 #include "llvm/Support/ErrorHandling.h"
-#include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/MathExtras.h"
 
 #include <cassert>
 #include <numeric>
 #include <type_traits>
 
-#define DEBUG_TYPE "triton-memory-op-converter"
-
-namespace MemoryOpConverter {
-
-using namespace mlir;
-using namespace triton;
-
+namespace mlir::triton::memory_access {
 bool hasDmaAtomic(triton::AtomicRMWOp op) {
   Type type = getElementTypeOrSelf(op.getType());
   auto kind = op.getAtomicRmwOp();
@@ -100,73 +81,6 @@ static hfusion::AtomicKind getHFusionAtomicKind(RMWOp kind) {
 }
 
 static constexpr llvm::StringLiteral kAlreadySyncAttr = "already_sync";
-
-// Consume the proven source rectangle and remap its numerical bounds.
-// A missing rectangle is a dispatch error; conversion never reanalyzes masks.
-static LogicalResult getAccessRectangle(const MaskState *rectangle,
-                                        ConversionPatternRewriter &rewriter,
-                                        MaskState &result) {
-  if (!rectangle)
-    return failure();
-  result = *rectangle;
-  for (auto *fields : {&result.offsets, &result.dims}) {
-    for (OpFoldResult &field : *fields)
-      if (auto value = dyn_cast<Value>(field)) {
-        auto mapped = rewriter.getRemappedValue(value);
-        if (!mapped)
-          return failure();
-        field = mapped;
-      }
-  }
-  return success();
-}
-
-LogicalResult emitBlockLoad(triton::LoadOp op, triton::LoadOp::Adaptor adaptor,
-                            const MemoryPointerInfos &pointerInfos,
-                            const MaskState *rectangle, bool tryDeinterleave,
-                            ConversionPatternRewriter &rewriter) {
-  auto ptr = adaptor.getPtr();
-  insertDebugNopForMask(op.getMask(), rewriter);
-
-  bool isScalarLoad = !isa<ShapedType>(op.getResult().getType());
-  Value normalizedScalarMemref;
-  if (isScalarLoad && op.getResult().getType().isInteger(8))
-    normalizedScalarMemref =
-        unwrapCanonicalI8ScalarPointerMaterialization(op.getPtr(), ptr);
-
-  SmallVector<ClampedPointerAxis> clampedAxes;
-  if (normalizedScalarMemref) {
-    ptr = normalizedScalarMemref;
-  } else {
-    auto resolved = materializeBoundaryCheckedMemoryPointer(
-        op.getPtr(), ptr, op.getBoundaryCheck(), pointerInfos, rewriter);
-    if (failed(resolved))
-      return rewriter.notifyMatchFailure(
-          op, "unable to materialize the load pointer as a memref");
-    ptr = resolved->view;
-    clampedAxes = std::move(resolved->clampedAxes);
-  }
-
-  std::optional<MemoryBoundary> boundary;
-  if (!isScalarLoad && !op.getBoundaryCheck().empty()) {
-    auto resolved = getMemoryBoundary(op.getPtr(), op.getBoundaryCheck(),
-                                      clampedAxes, pointerInfos, rewriter);
-    if (failed(resolved))
-      return rewriter.notifyMatchFailure(op, "missing block boundary facts");
-    boundary = std::move(*resolved);
-  }
-
-  MaskState mappedMask;
-  const MaskState *mask = nullptr;
-  if (op.getMask() && !isScalarLoad && op.getBoundaryCheck().empty()) {
-    if (failed(getAccessRectangle(rectangle, rewriter, mappedMask)))
-      return rewriter.notifyMatchFailure(op,
-                                         "expected a rectangular load mask");
-    mask = &mappedMask;
-  }
-  return emitLoad(op, adaptor, ptr, mask, boundary ? &*boundary : nullptr,
-                  tryDeinterleave, rewriter);
-}
 
 LogicalResult emitBlockAtomicRMW(triton::AtomicRMWOp op,
                                  triton::AtomicRMWOp::Adaptor adaptor,
@@ -374,125 +288,6 @@ LogicalResult emitBlockAtomicCAS(triton::AtomicCASOp op,
   return success();
 }
 
-// getMemoryBoundary clips each checked axis to the tile. A unit axis thus
-// contains either no element or its complete element at offset zero. Guard the
-// store itself so the backend sees static storage, rather than deriving a
-// buffer capacity from a dynamic 0/1 slice on Ascend950.
-static LogicalResult
-storeWithUnitBoundaryGuard(triton::StoreOp op, Value value, Value pointer,
-                           ArrayRef<OpFoldResult> offsets,
-                           ArrayRef<OpFoldResult> sizes,
-                           ConversionPatternRewriter &rewriter) {
-  if (!hacc::utils::isAscend910_95(op->getParentOfType<ModuleOp>()))
-    return failure();
-  auto type = dyn_cast<RankedTensorType>(value.getType());
-  if (!type || !type.hasStaticShape())
-    return failure();
-
-  SmallVector<OpFoldResult> guardedSizes;
-  for (auto [dim, extent] : llvm::enumerate(type.getShape())) {
-    if (isConstantIntValue(offsets[dim], 0) &&
-        isConstantIntValue(sizes[dim], extent))
-      continue;
-    if (extent != 1)
-      return failure();
-    guardedSizes.push_back(sizes[dim]);
-  }
-  if (guardedSizes.empty())
-    return failure();
-
-  Location loc = op.getLoc();
-  Value one = rewriter.create<arith::ConstantIndexOp>(loc, 1);
-  Value active;
-  for (OpFoldResult size : guardedSizes) {
-    Value length = getValueOrCreateConstantIndexOp(rewriter, loc, size);
-    Value full = rewriter.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq,
-                                                length, one);
-    if (active)
-      full = rewriter.create<arith::AndIOp>(loc, active, full);
-    active = full;
-  }
-  auto guard = rewriter.create<scf::IfOp>(loc, active);
-  {
-    OpBuilder::InsertionGuard insertionGuard(rewriter);
-    rewriter.setInsertionPointToStart(guard.thenBlock());
-    auto store = rewriter.create<bufferization::MaterializeInDestinationOp>(
-        loc, value, pointer);
-    store.setWritable(true);
-  }
-  rewriter.eraseOp(op);
-  return success();
-}
-
-LogicalResult emitBlockStore(triton::StoreOp op,
-                             triton::StoreOp::Adaptor adaptor,
-                             const MemoryPointerInfos &pointerInfos,
-                             const MaskState *rectangle,
-                             ConversionPatternRewriter &rewriter) {
-
-  auto mask = op.getMask();
-  auto loc = op.getLoc();
-  insertDebugNopForMask(mask, rewriter);
-  auto ptr = adaptor.getPtr();
-  auto val = adaptor.getValue();
-
-  auto boundaryCheck = op.getBoundaryCheck();
-  auto resolved = materializeBoundaryCheckedMemoryPointer(
-      op.getPtr(), ptr, boundaryCheck, pointerInfos, rewriter);
-  if (failed(resolved))
-    return rewriter.notifyMatchFailure(
-        op, "unable to materialize the store pointer as a memref");
-  ptr = resolved->view;
-  // 1. boundary size check
-  if (!boundaryCheck.empty()) {
-    auto boundary =
-        getMemoryBoundary(op.getPtr(), boundaryCheck, resolved->clampedAxes,
-                          pointerInfos, rewriter);
-    if (failed(boundary))
-      return rewriter.notifyMatchFailure(op, "missing block boundary facts");
-    if (succeeded(storeWithUnitBoundaryGuard(op, val, ptr, boundary->tileStarts,
-                                             boundary->sizes, rewriter)))
-      return success();
-    auto srcSlice = mlir::ConverterUtils::makeExtractSliceOp(
-        val, boundary->tileStarts, boundary->sizes, loc, rewriter);
-    auto dstSubview = mlir::ConverterUtils::makeSubViewOp(
-        ptr, boundary->gmStarts, boundary->sizes, loc, rewriter);
-    auto storeOp = rewriter.create<bufferization::MaterializeInDestinationOp>(
-        loc, srcSlice, dstSubview);
-    storeOp.setWritable(true);
-    rewriter.eraseOp(op);
-    return success();
-  }
-
-  // 2. Unmasked store
-  if (!mask) {
-    auto storeOp = rewriter.create<bufferization::MaterializeInDestinationOp>(
-        loc, val, ptr);
-    storeOp.setWritable(true);
-    rewriter.eraseOp(op);
-    return success();
-  }
-
-  // 3. Use the already analyzed rectangular mask to bound the store.
-  MaskState mstate;
-  auto isContMask = getAccessRectangle(rectangle, rewriter, mstate);
-
-  if (isContMask.failed()) {
-    return failure();
-  }
-  LLVM_DEBUG({ llvm::dbgs() << *getModuleOpFromOperation(op) << "\n"; });
-  auto srcSlice = mstate.getExtractSlice(val, loc, rewriter);
-  auto dstSubview = mstate.getSubview(ptr, loc, rewriter);
-  auto storeOp = rewriter.create<bufferization::MaterializeInDestinationOp>(
-      loc, srcSlice, dstSubview);
-  storeOp.setWritable(true);
-  rewriter.eraseOp(op);
-  return success();
-}
-
-} // namespace MemoryOpConverter
-
-namespace mlir::triton::memory_access {
 namespace {
 constexpr llvm::StringLiteral kIndirectAtomicBuiltin =
     "__builtin_indirect_atomic";
@@ -718,7 +513,7 @@ FailureOr<Value> atomicLane(Op op, Value val, Value cmp, Value one,
     return op.emitError(
         "system-scope GM atomics require a system-coherent target primitive");
   if constexpr (std::is_same_v<Op, AtomicRMWOp>) {
-    if (op->use_empty() && MemoryOpConverter::hasDmaAtomic(op)) {
+    if (op->use_empty() && hasDmaAtomic(op)) {
       auto scalar = singleton(val, loc, rw);
       auto src = rw.create<bufferization::ToMemrefOp>(
           loc, MemRefType::get({1}, element), scalar);
@@ -782,8 +577,7 @@ FailureOr<Value> atomicLane(Op op, Value val, Value cmp, Value one,
           loc, type, singleton(val, loc, rw));
       if (op.getAtomicRmwOp() != RMWOp::XCHG) {
         auto kind = hfusion::AtomicKindAttr::get(
-            rw.getContext(),
-            MemoryOpConverter::getHFusionAtomicKind(op.getAtomicRmwOp()));
+            rw.getContext(), getHFusionAtomicKind(op.getAtomicRmwOp()));
         rw.create<hfusion::AtomicRMWOp>(loc, TypeRange{}, input, one, kind);
         return Value{};
       }
@@ -1024,9 +818,9 @@ FailureOr<Value> emitAtomicChunks(Operation *op, RankedTensorType type,
 }
 } // namespace
 
-FailureOr<Value> emitAtomicTile(triton::AtomicRMWOp op, Value base,
-                                Value offsets, Value update, Value mask,
-                                ConversionPatternRewriter &rw) {
+static FailureOr<Value> emitAtomicTile(triton::AtomicRMWOp op, Value base,
+                                       Value offsets, Value update, Value mask,
+                                       ConversionPatternRewriter &rw) {
   auto type = dyn_cast<RankedTensorType>(op.getType());
   auto operate = normalizeRmwOperate(op.getAtomicRmwOp());
   if (!type || !type.hasStaticShape() || !operate)
@@ -1035,9 +829,10 @@ FailureOr<Value> emitAtomicTile(triton::AtomicRMWOp op, Value base,
                           rw);
 }
 
-FailureOr<Value> emitAtomicTile(triton::AtomicCASOp op, Value base,
-                                Value offsets, Value update, Value compare,
-                                ConversionPatternRewriter &rw) {
+static FailureOr<Value> emitAtomicTile(triton::AtomicCASOp op, Value base,
+                                       Value offsets, Value update,
+                                       Value compare,
+                                       ConversionPatternRewriter &rw) {
   auto type = dyn_cast<RankedTensorType>(op.getType());
   if (!type || !type.hasStaticShape())
     return failure();
@@ -1055,4 +850,53 @@ FailureOr<Value> emitAtomicLane(AtomicCASOp op, Value value, Value compare,
                                 ConversionPatternRewriter &rw) {
   return atomicLane(op, value, compare, view, templates, rw);
 }
+
+// The VF accepts one GM base plus an exact offset per lane, including
+// repeated offsets. The emitter bounds VF scratch storage by chunking tiles.
+template <typename Op>
+LogicalResult emitAtomicTile(Op op, typename Op::Adaptor adaptor,
+                             const ptr::PtrInfo &info,
+                             ConversionPatternRewriter &rw) {
+  Location loc = op.getLoc();
+  Value base = rw.getRemappedValue(info.base);
+  Value offsets = remapField(info.offsets.fullOffsets, loc, rw);
+  if (!base || !offsets)
+    return failure();
+  if (offsets.getType().isIndex())
+    offsets = rw.create<arith::IndexCastOp>(loc, rw.getI64Type(), offsets);
+  auto baseType = dyn_cast<MemRefType>(base.getType());
+  if (!baseType || baseType.getRank() != 1)
+    return failure();
+  if (baseType.getStridesAndOffset().second != 0) {
+    auto bytes = materializePointerAddress(base, loc, rw);
+    if (failed(bytes))
+      return failure();
+    base = createScalarPointerCast(
+        rw, loc,
+        MemRefType::get({ShapedType::kDynamic}, baseType.getElementType()),
+        *bytes);
+  }
+  FailureOr<Value> old = failure();
+  if constexpr (std::is_same_v<Op, AtomicRMWOp>)
+    old = memory_access::emitAtomicTile(op, base, offsets, adaptor.getVal(),
+                                        adaptor.getMask(), rw);
+  else
+    old = memory_access::emitAtomicTile(op, base, offsets, adaptor.getVal(),
+                                        adaptor.getCmp(), rw);
+  if (failed(old))
+    return failure();
+  if (*old)
+    rw.replaceOp(op, *old);
+  else
+    rw.eraseOp(op);
+  return success();
+}
+
+template LogicalResult emitAtomicTile(AtomicRMWOp, AtomicRMWOp::Adaptor,
+                                      const ptr::PtrInfo &info,
+                                      ConversionPatternRewriter &rw);
+
+template LogicalResult emitAtomicTile(AtomicCASOp, AtomicCASOp::Adaptor,
+                                      const ptr::PtrInfo &info,
+                                      ConversionPatternRewriter &rw);
 } // namespace mlir::triton::memory_access

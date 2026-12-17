@@ -29,10 +29,14 @@
 namespace mlir::triton::memory_access {
 
 /// Share compatible deinterleaved loads and specialize full-row copies.
-void optimizeMemoryCopies(ModuleOp module);
+void optimizeLoadCopies(ModuleOp module);
 
-/// Rebase pointer casts and their subviews, then combine interleaved stores.
+/// Resolve pointer cast sizes, base addresses, subview layouts and GM
+/// annotations.
 LogicalResult finalizeMemoryViews(ModuleOp module);
+
+/// Combine stores after their destination views have been finalized.
+void optimizeInterleavedStores(ModuleOp module);
 
 } // namespace mlir::triton::memory_access
 

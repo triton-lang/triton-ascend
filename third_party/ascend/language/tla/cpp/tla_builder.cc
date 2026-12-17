@@ -1194,6 +1194,29 @@ void init_tla_builder(py::module &&m) {
           },
           py::arg("vector"), py::arg("mask"), py::arg("kind"))
       .def(
+          "create_simd_ave_histv2",
+          [](TLABuilder &self, const std::string &kind, Value acc, Value src,
+             Value mask, int64_t bin) -> Value {
+            // Operand shapes and types, including the 0/1 bin selector, are
+            // validated by the Python frontend. The instruction writes back to
+            // the accumulator register, modelled like the other accumulate
+            // ops: `acc` is only read and the updated counters are the result,
+            // so the result type matches `acc`.
+            if (kind == "dhistv2")
+              return self
+                  .create<hivmave::VFDHistV2Op>(acc.getType(), acc, src, mask,
+                                                static_cast<uint32_t>(bin))
+                  .getRes();
+            if (kind == "chistv2")
+              return self
+                  .create<hivmave::VFCHistV2Op>(acc.getType(), acc, src, mask,
+                                                static_cast<uint32_t>(bin))
+                  .getRes();
+            throw std::invalid_argument("unknown AVE histogram kind: " + kind);
+          },
+          py::arg("kind"), py::arg("acc"), py::arg("src"), py::arg("mask"),
+          py::arg("bin"))
+      .def(
           "create_simd_ave_vcpadd",
           [](TLABuilder &self, Value src, Value mask) -> Value {
             auto resTy = src.getType();

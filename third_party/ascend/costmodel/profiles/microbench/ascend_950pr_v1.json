@@ -3465,6 +3465,16 @@
       "source": "Triton kernel slope fit: grid=1, 4 independent chains, chain=1 vs chain=8 work points, healthy card; see data_provider/arithmetic/measured_20261027.json",
       "confidence": "medium"
     },
+    "simd.srem.pow2.throughput": {
+      "description": "SIMD signed i32 remainder on 8, 16, 32 or 64 elements with a constant power-of-two divisor from 2 to 256.",
+      "value": 0.1376294756460342,
+      "unit": "vector_instruction/system_cycle",
+      "cycle_domain": "SYS_CNT",
+      "scope": "single_aiv_kernel_level_throughput",
+      "source_kind": "isolated_microbenchmark",
+      "source": "Triton grid=1, median incremental cycles for (x + step) % D over x + step, 256 vs 4096 iterations, 11 samples per point, D=2/8/32/128, lengths=8/16/32/64.",
+      "confidence": "medium"
+    },
     "simd.urem.throughput": {
       "description": "Measured SIMD unsigned tensor remainder throughput (i32, reused across widths), fitted from Triton kernels so the calibration shares the priced kernel shape.",
       "value": 0.1108,

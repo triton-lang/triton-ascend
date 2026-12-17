@@ -93,6 +93,8 @@ def _axis_discrete_mask_load_kernel(
 @pytest.mark.parametrize("G,BLOCK_K", [
     (128, 64),
     (64, 128),
+    (256, 64),
+    (32, 128),
 ])
 def test_axis_discrete_mask_load(G, BLOCK_K):
     torch.manual_seed(0)
@@ -258,6 +260,8 @@ def _axis_continuous_mask_load_kernel(
 @pytest.mark.parametrize("G,BLOCK_K", [
     (128, 64),
     (64, 128),
+    (256, 64),
+    (32, 128),
 ])
 def test_axis_continuous_mask_load(G, BLOCK_K):
     """A column predicate can guard a structured strided column copy."""

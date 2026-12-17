@@ -61,6 +61,7 @@ def setup_unified_builder(main_builder, ascend_builder):
         'create_tla_pipeline',
         'create_tla_stage',
         'create_tla_fill',
+        'create_tla_sort_pairs',
         'create_tla_pointer_view',
         'create_tla_subview',
         'create_tla_collapse_shape',
@@ -85,6 +86,8 @@ def setup_unified_builder(main_builder, ascend_builder):
         'create_hivm_mmadl0',
         'create_hivm_mmadmx',
         'create_hivm_load_mx_scale',
+        'create_hivm_vbs',
+        'create_hivm_mergesort',
         # Shared helpers the TLA frontend calls directly.
         'create_annotation_mark',
         'create_scope_op',

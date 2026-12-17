@@ -1657,6 +1657,37 @@ void init_tla_builder(py::module &&m) {
             self.create<hivm::VBrcOp>(TypeRange{}, value, dst);
           },
           py::arg("dst"), py::arg("value"))
+      .def("create_tla_sort_pairs",
+           [](TLABuilder &self, Value scores, Value indices, Value dst,
+              Value scratch) {
+             auto &builder = self.getBuilder();
+             if (enclosingCoreType(builder) != hivm::TCoreType::VECTOR)
+               throw std::invalid_argument("sort_pairs requires vector core");
+             Block *block = builder.getInsertionBlock();
+             for (Operation *op = block ? block->getParentOp() : nullptr; op;
+                  op = op->getParentOp()) {
+               if (op->hasAttr("hivm.vector_function") ||
+                   op->hasAttr("hivm.vf_mode") || op->hasAttr("vector_mode"))
+                 throw std::invalid_argument(
+                     "sort_pairs must be outside SIMD/SIMT scopes");
+             }
+             self.create<hivm::VSortPairsOp>(scores, indices, dst, scratch);
+           },
+           py::arg("scores"), py::arg("indices"), py::arg("dst"),
+           py::arg("scratch"))
+      .def(
+          "create_hivm_vbs",
+          [](TLABuilder &self, Value scores, Value indices, Value dst) {
+            self.create<hivm::VBS32Op>(scores, indices, dst);
+          },
+          py::arg("scores"), py::arg("indices"), py::arg("dst"))
+      .def(
+          "create_hivm_mergesort",
+          [](TLABuilder &self, Value src, Value dst, int64_t runSize) {
+            self.create<hivm::MergeSortOp>(
+                src, dst, self.getBuilder().getI64IntegerAttr(runSize));
+          },
+          py::arg("src"), py::arg("dst"), py::arg("run_size"))
       .def("create_tla_pointer_view",
            [](TLABuilder &self, Value source, Value linear, Type resultType,
               const std::vector<py::object> &sizes,

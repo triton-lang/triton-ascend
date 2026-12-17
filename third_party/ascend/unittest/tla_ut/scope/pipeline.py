@@ -1,5 +1,6 @@
 """Pipeline lowering, experimental diagnostics and staged copies on A5."""
 import linecache
+import re
 
 import pytest
 import torch
@@ -83,6 +84,56 @@ def test_ir(mix, single, extra):
 def test_invalid_pipeline(invalid, message):
     with pytest.raises(CompilationError, match=message):
         compile_offline(staged_copy, _signature(False), {"MIX": False, "SINGLE": False, "INVALID": invalid})
+
+
+@tla.jit
+def ranked_loads(X, count, FIRST: tl.constexpr, SECOND: tl.constexpr, SHARED: tl.constexpr):
+    for i in tla.pipeline(count):
+        with tla.scope.vector().task("a", stage=0, issue_order=FIRST):
+            a = tla.alloc((32, ), tl.float32, space="ub")
+            tla.load_gm_to_ub(tla.view(X + i * 96, (32, )), a)
+        with tla.scope.vector().task("b", stage=2, issue_order=SECOND):
+            b = tla.alloc((32, ), tl.float32, space="ub")
+            tla.load_gm_to_ub(tla.view(X + i * 96 + 32, (32, )), b)
+        with tla.scope.vector().task("c", stage=2, issue_order=SHARED):
+            c = tla.alloc((32, ), tl.float32, space="ub")
+            tla.load_gm_to_ub(tla.view(X + i * 96 + 64, (32, )), c)
+
+
+@pytest.mark.parametrize("second,shared", [(0, None), (None, 0), (0, 0)])
+def test_grouped_issue_order(second, shared):
+    module, ctx = compile_offline(ranked_loads, {"X": "*fp32", "count": "i32"},
+                                  {"FIRST": 1, "SECOND": second, "SHARED": shared})
+    text = str(lower_offline(module, ctx))
+    assert re.findall(r"issue_order = (\d+) : i64", text) == ["1", "0"]
+    assert "tla.ordered_pipeline" not in text
+
+
+@pytest.mark.parametrize("ranks,diagnostic", [
+    ((1, 0, 1), "sharing stage 2"),
+    ((0, None, None), "permutation"),
+    ((1, 1, None), "permutation"),
+    ((2, 0, None), "permutation"),
+    ((True, 0, None), "compile-time integer"),
+    ((-1, 0, None), "compile-time integer"),
+])
+def test_invalid_issue_order(ranks, diagnostic):
+    with pytest.raises(CompilationError, match=diagnostic):
+        compile_offline(ranked_loads, {"X": "*fp32", "count": "i32"}, dict(zip(("FIRST", "SECOND", "SHARED"), ranks)))
+
+
+@tla.jit
+def dynamic_rank(count):
+    for i in tla.pipeline(count):
+        with tla.scope.vector().task("a", stage=0, issue_order=i):
+            pass
+
+
+def test_issue_order_requires_static_rank_and_stage():
+    with pytest.raises(CompilationError, match="compile-time integer"):
+        compile_offline(dynamic_rank, {"count": "i32"}, {})
+    with pytest.raises(ValueError, match="requires a stage"):
+        tla.scope.vector.task("a", issue_order=0)
 
 
 def test_rejects_handwritten_pipeline_sync():

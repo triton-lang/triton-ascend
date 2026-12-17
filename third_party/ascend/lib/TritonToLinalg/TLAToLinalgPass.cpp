@@ -23,7 +23,7 @@
 #include "ascend/include/TritonToLinalg/TLAToLinalgPass.h"
 #include "LegacyTLA/MemoryConversion.h"
 
-#include "TritonMemoryAccess/Conversion/MemoryPointer.h"
+#include "TritonMemoryAccess/Utils/PointerAddress.h"
 #include "ascend/include/TritonToLinalg/TritonOpConverter.h"
 #include "ascend/include/Utils/Utils.h"
 #include "bishengir/Dialect/Annotation/IR/Annotation.h"
@@ -124,8 +124,8 @@ public:
     auto pointer = dyn_cast<triton::PointerType>(op.getType());
     if (!pointer || isa<ShapedType>(pointer.getPointeeType()))
       return failure();
-    auto type = dyn_cast_or_null<MemRefType>(
-        getTypeConverter()->convertType(pointer));
+    auto type =
+        dyn_cast_or_null<MemRefType>(getTypeConverter()->convertType(pointer));
     if (!type)
       return failure();
     auto cast = triton::createScalarPointerCast(rewriter, op.getLoc(), type,

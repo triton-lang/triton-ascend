@@ -20,59 +20,22 @@
  * THE SOFTWARE.
  */
 
-#ifndef TRITON_MEMORY_ACCESS_MEMORY_POINTER_H
-#define TRITON_MEMORY_ACCESS_MEMORY_POINTER_H
+#ifndef TRITON_MEMORY_ACCESS_MEMORY_VIEW_H
+#define TRITON_MEMORY_ACCESS_MEMORY_VIEW_H
 
-#include "TritonMemoryAccess/Analysis/PtrAnalysisInfo.h"
-#include "mlir/IR/BuiltinOps.h"
-#include "mlir/Transforms/DialectConversion.h"
-#include "llvm/ADT/DenseMap.h"
+#include "AccessFacts.h"
+#include "TritonMemoryAccess/Conversion/MemoryOpConversion.h"
 
-namespace mlir::hivm {
-class PointerCastOp;
-}
+namespace mlir::triton::memory_access {
 
-namespace mlir::triton {
-inline constexpr llvm::StringLiteral kScalarPointerCarrierAttr =
-    "ScalarPointerCarrier";
-hivm::PointerCastOp createScalarPointerCast(OpBuilder &builder, Location loc,
-                                            MemRefType resultType,
-                                            Value address);
+/// Remap bounds proven on the source IR without restarting mask analysis.
+LogicalResult getAccessRectangle(const MaskState *rectangle,
+                                 ConversionPatternRewriter &rewriter,
+                                 MaskState &result);
 
-class FuncOp;
-/// Carry scalar byte addresses and offsets across SCF regions.
-LogicalResult replacePtrArguments(FuncOp func);
-/// Replace loop-carried pointer tensors with numerical offset tensors.
-LogicalResult rewriteOffsetLoops(ModuleOp module);
-
-/// Reconstruct source-TTIR byte addresses before dialect conversion. The
-/// conversion consumes the recorded numerical SSA via getRemappedValue.
-class PointerAddressBuilder {
-public:
-  explicit PointerAddressBuilder(OpBuilder &builder) : builder(builder) {}
-  FailureOr<Value> get(Value pointer);
-
-private:
-  Type addressType(Value value) const;
-  Value splatLike(Value value, Type type, Location loc);
-  FailureOr<Value> addOffset(Value base, Value offset, Type pointee,
-                             Type resultType, Location loc);
-  FailureOr<Value> mapLanes(OpResult result);
-  FailureOr<Value> build(Value pointer, Type pointee);
-  OpBuilder &builder;
-  llvm::DenseMap<Value, Value> addresses;
-};
-
-// Facts belong to the complete source IR of one memory-conversion stage.
-// Conversion consumes remapped SSA fields; it never resumes the analysis.
-using MemoryPointerInfos = llvm::DenseMap<Value, ptr::PtrInfo>;
-LogicalResult collectMemoryPointerInfos(ModuleOp module,
-                                        MemoryPointerInfos &infos);
 FailureOr<Value> materializeMemoryPointer(Value pointer, Value converted,
                                           const MemoryPointerInfos &infos,
                                           ConversionPatternRewriter &rewriter);
-FailureOr<Value> materializePointerAddress(Value memref, Location loc,
-                                           ConversionPatternRewriter &rewriter);
 // Checked coordinates can be clamped in the GM view while padding remains
 // relative to the original tile. Keep that choice local to this access.
 struct ClampedPointerAxis {
@@ -88,15 +51,11 @@ FailureOr<BoundaryCheckedPointer> materializeBoundaryCheckedMemoryPointer(
     Value pointer, Value converted, ArrayRef<int32_t> checks,
     const MemoryPointerInfos &infos, ConversionPatternRewriter &rewriter);
 
-struct MemoryBoundary {
-  SmallVector<OpFoldResult> gmStarts;
-  SmallVector<OpFoldResult> tileStarts;
-  SmallVector<OpFoldResult> sizes;
-};
 FailureOr<MemoryBoundary>
 getMemoryBoundary(Value pointer, ArrayRef<int32_t> checks,
                   ArrayRef<ClampedPointerAxis> clampedAxes,
                   const MemoryPointerInfos &infos,
                   ConversionPatternRewriter &rewriter);
-} // namespace mlir::triton
+
+} // namespace mlir::triton::memory_access
 #endif

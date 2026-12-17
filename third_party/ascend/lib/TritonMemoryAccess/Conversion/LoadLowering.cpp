@@ -20,12 +20,14 @@
  * THE SOFTWARE.
  */
 
+#include "AccessLoops.h"
+#include "AccessLowering.h"
+#include "MemoryView.h"
 #include "TritonMemoryAccess/Conversion/MemoryOpConversion.h"
 #include "Utils/Utils.h"
 #include "ascend/include/Utils/DebugUtils.h"
 #include "ascend/include/Utils/InterleaveOptimization.h"
 #include "bishengir/Dialect/Annotation/IR/Annotation.h"
-#include "bishengir/Dialect/HACC/Utils/Utils.h"
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
@@ -38,11 +40,58 @@
 #include "llvm/ADT/STLExtras.h"
 #include <cassert>
 
-#define DEBUG_TYPE "triton-memory-load-emitter"
+#include "TritonMemoryAccess/Utils/MemoryAccessTags.h"
+#include "TritonMemoryAccess/Utils/OpFoldResultUtils.h"
+#include "bishengir/Dialect/HIVM/IR/HIVMImpl.h"
+#include "mlir/Dialect/Arith/Utils/Utils.h"
+namespace mlir::triton::memory_access {
+LogicalResult emitBlockLoad(triton::LoadOp op, triton::LoadOp::Adaptor adaptor,
+                            const MemoryPointerInfos &pointerInfos,
+                            const MaskState *rectangle, bool tryDeinterleave,
+                            ConversionPatternRewriter &rewriter) {
+  auto ptr = adaptor.getPtr();
+  insertDebugNopForMask(op.getMask(), rewriter);
 
-namespace MemoryOpConverter {
-using namespace mlir;
-using namespace triton;
+  bool isScalarLoad = !isa<ShapedType>(op.getResult().getType());
+  Value normalizedScalarMemref;
+  if (isScalarLoad && op.getResult().getType().isInteger(8))
+    normalizedScalarMemref =
+        unwrapCanonicalI8ScalarPointerMaterialization(op.getPtr(), ptr);
+
+  SmallVector<ClampedPointerAxis> clampedAxes;
+  if (normalizedScalarMemref) {
+    ptr = normalizedScalarMemref;
+  } else {
+    auto resolved = materializeBoundaryCheckedMemoryPointer(
+        op.getPtr(), ptr, op.getBoundaryCheck(), pointerInfos, rewriter);
+    if (failed(resolved))
+      return rewriter.notifyMatchFailure(
+          op, "unable to materialize the load pointer as a memref");
+    ptr = resolved->view;
+    clampedAxes = std::move(resolved->clampedAxes);
+  }
+
+  std::optional<MemoryBoundary> boundary;
+  if (!isScalarLoad && !op.getBoundaryCheck().empty()) {
+    auto resolved = getMemoryBoundary(op.getPtr(), op.getBoundaryCheck(),
+                                      clampedAxes, pointerInfos, rewriter);
+    if (failed(resolved))
+      return rewriter.notifyMatchFailure(op, "missing block boundary facts");
+    boundary = std::move(*resolved);
+  }
+
+  MaskState mappedMask;
+  const MaskState *mask = nullptr;
+  if (op.getMask() && !isScalarLoad && op.getBoundaryCheck().empty()) {
+    if (failed(getAccessRectangle(rectangle, rewriter, mappedMask)))
+      return rewriter.notifyMatchFailure(op,
+                                         "expected a rectangular load mask");
+    mask = &mappedMask;
+  }
+  return emitLoadFromView(op, adaptor, ptr, mask,
+                          boundary ? &*boundary : nullptr, tryDeinterleave,
+                          rewriter);
+}
 
 // During dialect conversion the adaptor may expose the converted memref
 // directly, while a failed rewrite later leaves a one-input, one-output UCC in
@@ -296,10 +345,10 @@ replaceMaskedLoadWithTensorOther(triton::LoadOp op, Value alloc,
   return success();
 }
 
-LogicalResult emitLoad(triton::LoadOp op, triton::LoadOp::Adaptor adaptor,
-                       Value ptr, const MaskState *rectangle,
-                       const MemoryBoundary *boundary, bool tryDeinterleave,
-                       ConversionPatternRewriter &rewriter) {
+LogicalResult
+emitLoadFromView(triton::LoadOp op, triton::LoadOp::Adaptor adaptor, Value ptr,
+                 const MaskState *rectangle, const MemoryBoundary *boundary,
+                 bool tryDeinterleave, ConversionPatternRewriter &rewriter) {
   auto mask = op.getMask();
   auto other = adaptor.getOther();
   auto loc = op.getLoc();
@@ -619,4 +668,257 @@ LogicalResult emitLoad(triton::LoadOp op, triton::LoadOp::Adaptor adaptor,
       op, allocOp, mayImplicitTransposeWithLastAxis, rewriter);
 }
 
-} // namespace MemoryOpConverter
+// A partial DMA may pad its final transfer unit. Preserve per-lane padding
+// across such copies by selecting it afterwards. Scalar fills can stay in
+// the destination without keeping a second tile live.
+Value initializeLoadBuffer(Value buffer, Value other, Location loc,
+                           ConversionPatternRewriter &rewriter,
+                           bool partialCopy) {
+  if (Value scalar = ConverterUtils::getScalarValue(other, loc, rewriter)) {
+    auto fill = rewriter.create<linalg::FillOp>(loc, ValueRange{scalar},
+                                                ValueRange{buffer});
+    // The generated named-op builder gives its implicit yield an unknown loc.
+    fill->getRegion(0).front().getTerminator()->setLoc(loc);
+    return {};
+  }
+  if (partialCopy)
+    return other;
+  auto fill = rewriter.create<bufferization::MaterializeInDestinationOp>(
+      loc, other, buffer);
+  fill.setWritable(true);
+  return {};
+}
+
+// The two loads cover each interleaved row exactly. A dynamic outer
+// stride may alias rows, so form a contiguous view of just one row.
+LogicalResult emitAdjacentLoads(LoadOp first, LoadOp second,
+                                const AccessFacts &facts, const Access &access,
+                                ConversionPatternRewriter &rw) {
+  Location loc = first.getLoc();
+  auto tile = access.tile;
+  SmallVector<int64_t> shape(tile.getShape());
+  shape.back() *= 2;
+  auto bufferType = MemRefType::get(shape, tile.getElementType());
+  Value buffer = rw.create<memref::AllocOp>(loc, bufferType);
+  {
+    OpBuilder::InsertionGuard guard(rw);
+    Value zero = rw.create<arith::ConstantIndexOp>(loc, 0);
+    SmallVector<Value> indices(tile.getRank(), zero);
+    Value dest = buffer;
+    auto width = rw.getIndexAttr(shape.back());
+    if (tile.getRank() == 2) {
+      Value one = rw.create<arith::ConstantIndexOp>(loc, 1);
+      Value end = rw.create<arith::ConstantIndexOp>(loc, shape.front());
+      indices.front() = enterAccessLoop(first, zero, end, one, rw);
+      auto unit = rw.getIndexAttr(1);
+      SmallVector<OpFoldResult> offsets{indices.front(), rw.getIndexAttr(0)};
+      SmallVector<OpFoldResult> sizes{unit, width}, strides{unit, unit};
+      auto view =
+          cast<MemRefType>(memref::SubViewOp::inferRankReducedResultType(
+              {shape.back()}, bufferType, offsets, sizes, strides));
+      dest = rw.create<memref::SubViewOp>(loc, view, buffer, offsets, sizes,
+                                          strides);
+    }
+    auto addr = getLaneAddress(access.info, facts, indices, loc, rw);
+    if (failed(addr))
+      return failure();
+    Value gm = accessView(*addr, {width}, {1}, loc, rw);
+    rw.create<memref::CopyOp>(loc, gm, dest);
+  }
+  Value both = rw.create<bufferization::ToTensorOp>(loc, tile.clone(shape),
+                                                    buffer, true, true);
+  SmallVector<OpFoldResult> starts(tile.getRank(), rw.getIndexAttr(0));
+  SmallVector<OpFoldResult> steps(tile.getRank(), rw.getIndexAttr(1));
+  steps.back() = rw.getIndexAttr(2);
+  auto sizes = getAsIndexOpFoldResult(rw.getContext(), tile.getShape());
+  rw.replaceOpWithNewOp<tensor::ExtractSliceOp>(first, tile, both, starts,
+                                                sizes, steps);
+  starts.back() = rw.getIndexAttr(1);
+  rw.replaceOpWithNewOp<tensor::ExtractSliceOp>(second, tile, both, starts,
+                                                sizes, steps);
+  return success();
+}
+
+// A non-unit or unknown column stride cannot use a row transfer on
+// buffer-based targets. Assemble the active rectangle in a tensor so that
+// layout conversion never sees scalar stores into an NZ allocation.
+static FailureOr<Value> gatherMatrix(LoadOp op, LoadOp::Adaptor adaptor,
+                                     const AccessFacts &facts,
+                                     const Access &access,
+                                     ConversionPatternRewriter &rw) {
+  Location loc = op.getLoc();
+  auto tile = access.tile;
+  auto index = [&](OpFoldResult v) {
+    return getValueOrCreateConstantIndexOp(rw, loc, remapBound(v, rw));
+  };
+  Value zero = rw.create<arith::ConstantIndexOp>(loc, 0);
+  Value one = rw.create<arith::ConstantIndexOp>(loc, 1);
+  Value tensor = adaptor.getOther();
+  if (!tensor)
+    tensor =
+        rw.create<tensor::EmptyOp>(loc, tile.getShape(), tile.getElementType());
+
+  OpBuilder::InsertionGuard insertion(rw);
+  SmallVector<Value> indices;
+  SmallVector<scf::ForOp> loops;
+  for (auto [i, size] : llvm::enumerate(tile.getShape())) {
+    Value start = zero, end;
+    if (auto *bounds = access.bounds) {
+      start = index(bounds->offsets[i]);
+      end = rw.create<arith::AddIOp>(loc, start, index(bounds->dims[i]));
+    } else {
+      end = rw.create<arith::ConstantIndexOp>(loc, size);
+    }
+    auto loop = rw.create<scf::ForOp>(loc, start, end, one, ValueRange{tensor});
+    loop->setAttr(hivm::ExtractLoadStoreAttr, rw.getUnitAttr());
+    loops.push_back(loop);
+    rw.setInsertionPointToStart(loop.getBody());
+    indices.push_back(loop.getInductionVar());
+    tensor = loop.getRegionIterArgs().front();
+  }
+  auto addr = getLaneAddress(access.info, facts, indices, loc, rw);
+  if (failed(addr))
+    return failure();
+  auto value = emitLane(op, adaptor, *addr, indices, {}, false, rw);
+  if (failed(value))
+    return failure();
+  Value result = rw.create<tensor::InsertOp>(loc, *value, tensor, indices);
+  for (auto loop : llvm::reverse(loops)) {
+    rw.create<scf::YieldOp>(loc, result);
+    rw.setInsertionPointAfter(loop);
+    result = loop.getResult(0);
+  }
+  return result;
+}
+
+static FailureOr<Value> copyTile(LoadOp op, LoadOp::Adaptor adaptor,
+                                 const AccessFacts &facts,
+                                 RankedTensorType tile,
+                                 ConversionPatternRewriter &rw) {
+  auto view = materializeMemoryPointer(op.getPtr(), adaptor.getPtr(),
+                                       facts.pointers, rw);
+  if (failed(view))
+    return failure();
+  Location loc = op.getLoc();
+  Value buffer = rw.create<memref::AllocOp>(
+      loc, MemRefType::get(tile.getShape(), tile.getElementType()));
+  rw.create<memref::CopyOp>(loc, *view, buffer);
+  return rw.create<bufferization::ToTensorOp>(loc, tile, buffer, true, true)
+      .getResult();
+}
+
+// On buffer-based targets a direct matrix operand can be transferred on
+// Cube. Elementwise consumers and scaled operands read the tile on AIV
+// first. Only the latter should split independent rows between sub-blocks.
+static bool hasVectorConsumers(LoadOp load) {
+  return llvm::all_of(load->getUses(), [](OpOperand &use) {
+    Operation *user = use.getOwner();
+    if (auto dot = dyn_cast<DotScaledOp>(user)) {
+      if (use.getOperandNumber() == 0)
+        return static_cast<bool>(dot.getAScale());
+      if (use.getOperandNumber() == 1)
+        return static_cast<bool>(dot.getBScale());
+    }
+    return user->hasTrait<OpTrait::Elementwise>();
+  });
+}
+
+FailureOr<Value> emitMatrixLoad(LoadOp op, LoadOp::Adaptor adaptor,
+                                const AccessFacts &facts, const Access &access,
+                                MatrixLoad plan, int64_t run, bool regBase,
+                                ConversionPatternRewriter &rw) {
+  auto rows = [&](int64_t width) {
+    bool parallel =
+        plan == MatrixLoad::DynamicPitch && (regBase || hasVectorConsumers(op));
+    auto kind = parallel ? SliceKind::ParallelRows : SliceKind::Matrix;
+    return emitSlices(op, adaptor, facts, access, 1, width, 1, kind, rw);
+  };
+  if (plan == MatrixLoad::Rows)
+    return rows(run);
+  auto gather = [&] { return gatherMatrix(op, adaptor, facts, access, rw); };
+  if (plan == MatrixLoad::Gather)
+    return gather();
+
+  Location loc = op.getLoc();
+  auto tile = access.tile;
+  bool pitched = plan == MatrixLoad::DynamicPitch;
+  int64_t width = tile.getDimSize(1);
+  const auto &axis = access.info.offsets.axes[pitched ? 0 : 1];
+  Value stride =
+      getValueOrCreateConstantIndexOp(rw, loc, remapBound(axis.stride, rw));
+  Value limit = rw.create<arith::ConstantIndexOp>(loc, pitched ? width : 1);
+  auto cmp = pitched ? arith::CmpIPredicate::sge : arith::CmpIPredicate::eq;
+  Value legal = rw.create<arith::CmpIOp>(loc, cmp, stride, limit);
+  auto choice = rw.create<scf::IfOp>(loc, TypeRange{tile}, legal, true);
+  OpBuilder::InsertionGuard guard(rw);
+  rw.setInsertionPointToStart(choice.thenBlock());
+  auto fast = pitched ? copyTile(op, adaptor, facts, tile, rw) : rows(width);
+  if (failed(fast))
+    return failure();
+  rw.create<scf::YieldOp>(loc, *fast);
+  rw.setInsertionPointToStart(choice.elseBlock());
+  auto fallback = pitched ? rows(width) : gather();
+  if (failed(fallback))
+    return failure();
+  rw.create<scf::YieldOp>(loc, *fallback);
+  return choice.getResult(0);
+}
+
+// Only positive strides use a DMA view. A zero stride reads one address
+// once, and negative strides use the original lane addresses.
+LogicalResult emitDynamicStrideLoad(LoadOp op, LoadOp::Adaptor adaptor,
+                                    const AccessFacts &facts,
+                                    const Access &access,
+                                    ConversionPatternRewriter &rw) {
+  auto tile = access.tile;
+  const auto &offsets = access.info.offsets;
+  Location loc = op.getLoc();
+  Value zero = rw.create<arith::ConstantIndexOp>(loc, 0);
+  Value one = rw.create<arith::ConstantIndexOp>(loc, 1);
+  Value size = rw.create<arith::ConstantIndexOp>(loc, tile.getDimSize(0));
+  Value stride = remapField(offsets.axes.front().stride, loc, rw);
+  if (!stride)
+    return failure();
+  stride = indexValue(stride, loc, rw);
+  Value positive =
+      rw.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sgt, stride, zero);
+  auto choice = rw.create<scf::IfOp>(loc, TypeRange{tile}, positive, true);
+  {
+    OpBuilder::InsertionGuard guard(rw);
+    rw.setInsertionPointToStart(choice.thenBlock());
+    auto copied = copyTile(op, adaptor, facts, tile, rw);
+    if (failed(copied))
+      return failure();
+    rw.create<scf::YieldOp>(loc, *copied);
+
+    rw.setInsertionPointToStart(choice.elseBlock());
+    auto firstAddr = getLaneAddress(access.info, facts, zero, loc, rw);
+    if (failed(firstAddr))
+      return failure();
+    auto first = emitLane(op, adaptor, *firstAddr, zero, {}, false, rw);
+    if (failed(first))
+      return failure();
+    Value initial = rw.create<triton::SplatOp>(loc, tile, *first);
+    Value uniform =
+        rw.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, stride, zero);
+    Value end = rw.create<arith::SelectOp>(loc, uniform, one, size);
+    auto loop = rw.create<scf::ForOp>(loc, one, end, one, ValueRange{initial});
+    rw.setInsertionPointToStart(loop.getBody());
+    Value iv = loop.getInductionVar();
+    auto addr = getLaneAddress(access.info, facts, iv, loc, rw);
+    if (failed(addr))
+      return failure();
+    auto value = emitLane(op, adaptor, *addr, iv, {}, false, rw);
+    if (failed(value))
+      return failure();
+    Value updated = rw.create<tensor::InsertOp>(
+        loc, *value, loop.getRegionIterArgs().front(), ValueRange{iv});
+    rw.create<scf::YieldOp>(loc, updated);
+    rw.setInsertionPointAfter(loop);
+    rw.create<scf::YieldOp>(loc, loop.getResults());
+  }
+  rw.replaceOp(op, choice.getResults());
+  return success();
+}
+
+} // namespace mlir::triton::memory_access

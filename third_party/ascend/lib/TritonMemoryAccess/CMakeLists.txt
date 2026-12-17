@@ -45,10 +45,9 @@ add_triton_library(TritonPtrAnalysis
   TritonMemoryAccessCore
 )
 
-# Address and view materialization is shared by memory lowering and the
-# adapter's conversion patterns.
+# Shared by memory lowering, DevicePrint and legacy TLA.
 add_triton_library(TritonMemoryAccessViews
-  Conversion/MemoryPointer.cpp
+  Utils/PointerAddress.cpp
 
   LINK_LIBS PUBLIC
   TritonPtrAnalysis
@@ -58,21 +57,28 @@ add_triton_library(TritonMemoryAccessViews
 )
 
 add_triton_library(TritonMemoryAccess
+  TritonMemoryAccessPass.cpp
+  Preparation/CanonicalizeExpressions.cpp
+  Preparation/ExpandDescriptors.cpp
+  Preparation/ImplicitPermute.cpp
+  Preparation/MemoryPreparation.cpp
+  Preparation/MemoryShape.cpp
+  Preparation/NormalizeMemoryOps.cpp
+  Preparation/SCFAddressRewrite.cpp
+  Preparation/SimplifyTensorIterArgs.cpp
+  Conversion/AccessFacts.cpp
+  Conversion/AccessLoops.cpp
   Conversion/AccessLowering.cpp
-  Conversion/AscendMemoryOpConverter.cpp
-  Conversion/MemoryLoadEmitter.cpp
-  Conversion/MemoryOpConverter.cpp
-  Conversion/OffsetLoopRewrite.cpp
-  Conversion/PointerConverter.cpp
-  Conversion/ReplaceArguments.cpp
-  Conversion/TritonMemoryAccessPass.cpp
-  Transforms/ExpandDescriptors.cpp
-  Transforms/FinalizeMemory.cpp
-  Transforms/ImplicitPermute.cpp
-  Transforms/MemoryCanonicalize.cpp
-  Transforms/MemoryOpCanonicalization.cpp
-  Transforms/MemoryShape.cpp
-  Transforms/SimplifyTensorIterArgs.cpp
+  Conversion/AscendMemoryOpConversion.cpp
+  Conversion/AtomicLowering.cpp
+  Conversion/IndirectAccess.cpp
+  Conversion/LoadLowering.cpp
+  Conversion/MemoryConversion.cpp
+  Conversion/MemoryView.cpp
+  Conversion/PointerConversion.cpp
+  Conversion/StoreLowering.cpp
+  Postprocessing/FinalizeMemoryViews.cpp
+  Postprocessing/OptimizeMemoryCopies.cpp
 
   DEPENDS
   TritonMemoryAccessPassIncGen

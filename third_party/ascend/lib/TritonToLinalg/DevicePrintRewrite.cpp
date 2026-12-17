@@ -21,7 +21,7 @@
  */
 
 #include "ascend/include/TritonToLinalg/DevicePrintRewrite.h"
-#include "TritonMemoryAccess/Conversion/MemoryPointer.h"
+#include "TritonMemoryAccess/Utils/PointerAddress.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"

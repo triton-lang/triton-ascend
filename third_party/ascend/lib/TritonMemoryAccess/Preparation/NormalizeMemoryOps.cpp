@@ -21,12 +21,14 @@
  */
 
 #include "MemoryPreparation.h"
+#include "Utils/DebugUtils.h"
 #include "Utils/Utils.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/TypeSwitch.h"
 #include <type_traits>
 
 using namespace mlir;
@@ -401,6 +403,89 @@ AtomicMaxMinCanonicalizer::matchAndRewrite(triton::AtomicRMWOp op,
   return success();
 }
 
+class BitcastCanonicalizer : public OpRewritePattern<triton::BitcastOp> {
+public:
+  using OpRewritePattern<triton::BitcastOp>::OpRewritePattern;
+  LogicalResult matchAndRewrite(triton::BitcastOp bitcastOp,
+                                PatternRewriter &rewriter) const override;
+};
+
+LogicalResult
+BitcastCanonicalizer::matchAndRewrite(triton::BitcastOp bitcastOp,
+                                      PatternRewriter &rewriter) const {
+  Value castSrc = bitcastOp.getSrc();
+  Value castRes = bitcastOp.getResult();
+  Type castSrcTy = castSrc.getType();
+  Type castSrcPtrTy = isa<ShapedType>(castSrcTy)
+                          ? cast<ShapedType>(castSrcTy).getElementType()
+                          : castSrcTy;
+  if (!isa<triton::PointerType>(castSrcPtrTy))
+    return failure();
+
+  auto origBitwidth = getPointeeBitWidth(castSrc.getType());
+  auto castBitwidth = getPointeeBitWidth(castRes.getType());
+
+  if (origBitwidth == 1)
+    origBitwidth = 8;
+  if (castBitwidth == 1)
+    castBitwidth = 8;
+  if (origBitwidth != castBitwidth)
+    return rewriter.notifyMatchFailure(
+        bitcastOp,
+        "moving a pointer bitcast across addptr requires equal storage widths");
+
+  Operation *beforeCastOp = castSrc.getDefiningOp();
+  if (beforeCastOp == nullptr) {
+    return failure();
+  }
+
+  auto newRes =
+      TypeSwitch<Operation *, FailureOr<Operation *>>(beforeCastOp)
+          // before: addptr - bitcast - load/store
+          // after: bitcast - addptr - load/store
+          .Case<triton::AddPtrOp>([&](triton::AddPtrOp addptrOp) {
+            auto newCastOp = rewriter.create<triton::BitcastOp>(
+                bitcastOp.getLoc(), castRes.getType(), addptrOp.getPtr());
+            return rewriter.create<triton::AddPtrOp>(
+                bitcastOp.getLoc(), castRes.getType(), newCastOp.getResult(),
+                addptrOp.getOffset());
+          })
+          .Case<triton::SplatOp>([&](triton::SplatOp splatOp) {
+            Type newCastSrcTy =
+                cast<RankedTensorType>(castRes.getType()).getElementType();
+
+            Value splatSrc = splatOp.getSrc();
+            Type splatSrcTy = splatSrc.getType();
+            if (auto splatSrcTensorTy = dyn_cast<RankedTensorType>(splatSrcTy))
+              newCastSrcTy =
+                  splatSrcTensorTy.cloneWith(std::nullopt, newCastSrcTy);
+            auto newCastOp = rewriter.create<triton::BitcastOp>(
+                bitcastOp.getLoc(), newCastSrcTy, splatSrc);
+            return rewriter.create<triton::SplatOp>(
+                bitcastOp.getLoc(), castRes.getType(), newCastOp);
+          })
+          // before: bitcast - bitcast
+          // after(fusion optimization): bitcast
+          .Case<triton::BitcastOp>([&](triton::BitcastOp prevCastOp) {
+            return rewriter.create<triton::BitcastOp>(
+                bitcastOp.getLoc(), castRes.getType(), prevCastOp.getSrc());
+          })
+          .Default([&](Operation *op) {
+            return rewriter.notifyMatchFailure(bitcastOp,
+                                               "Unknown bitcast pattern");
+          });
+  if (succeeded(newRes)) {
+    // Preserve debug location in case beforeCastOp is erased below.
+    insertDebugNop(beforeCastOp->getLoc(), rewriter);
+    rewriter.replaceOp(bitcastOp, newRes.value());
+    if (beforeCastOp->use_empty()) {
+      rewriter.eraseOp(beforeCastOp);
+    }
+    return success();
+  }
+  return failure();
+}
+
 } // namespace
 
 namespace mlir::triton::memory_access {
@@ -410,6 +495,7 @@ void populateMemoryOpPreparationPatterns(RewritePatternSet &patterns) {
                MemoryOpCanonicalizer<triton::AtomicRMWOp>,
                MemoryOpCanonicalizer<triton::AtomicCASOp>>(
       patterns.getContext());
+  patterns.add<BitcastCanonicalizer>(patterns.getContext());
 }
 
 void populateAtomicMaxMinPatterns(RewritePatternSet &patterns) {

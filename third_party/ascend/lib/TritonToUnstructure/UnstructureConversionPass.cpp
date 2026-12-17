@@ -656,9 +656,25 @@ tryRewriteEmbeddingGather(triton::LoadOp op, PatternRewriter &rewriter) {
   auto gather = rewriter.create<triton::ascend::EmbeddingGatherOp>(
       loc, resTy, base, idx, makeConst(maxBound), makeConst(cols), offsets,
       numels);
+  // A masked load's `other` only matters for rows that are observed. When
+  // every use of the result is a store guarded by the same row-uniform mask,
+  // masked-off rows are never written, so the post-gather select (a full-tile
+  // AIV op that sits between the gather MTE and the store MTE and breaks the
+  // MTE->MTE fast path) can be dropped.
+  bool otherIsDead = op.getOther() && !op.getResult().use_empty();
+  if (otherIsDead) {
+    for (Operation *user : op.getResult().getUsers()) {
+      auto store = dyn_cast<triton::StoreOp>(user);
+      if (!store || store.getValue() != op.getResult() ||
+          store.getMask() != op.getMask()) {
+        otherIsDead = false;
+        break;
+      }
+    }
+  }
   // A row that is not gathered keeps the (uninitialized) destination value,
   // as the masked load leaves its lanes undefined.
-  if (op.getOther())
+  if (op.getOther() && !otherIsDead)
     rewriter.replaceOpWithNewOp<arith::SelectOp>(op, op.getMask(),
                                                  gather.getResult(),
                                                  op.getOther());

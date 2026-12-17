@@ -988,6 +988,13 @@ FailureOr<PtrInfo> PtrAnalysis::parseBitcast(triton::BitcastOp op) {
     targetPtrType = targetTensor.getElementType();
   }
 
+  // Packed casts separate physical byte offsets from subsequent bit offsets.
+  // Keep their complete address as the base; ordinary casts retain rescaling.
+  if (!targetTensor &&
+      cast<triton::PointerType>(targetPtrType).getPointeeType().isInteger(1) &&
+      hasPackedBoolUser(op.getResult()))
+    return buildPointerInfo(op.getResult(), builder);
+
   // Restrict element-unit conversion to the supported storage widths.
   auto storageWidth = [](Type ptrType) -> unsigned {
     Type type = cast<triton::PointerType>(ptrType).getPointeeType();

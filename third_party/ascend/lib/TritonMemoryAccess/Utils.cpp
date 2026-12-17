@@ -23,6 +23,7 @@
 #include "TritonMemoryAccess/Utils.h"
 #include "TritonMemoryAccess/PtrAnalysis.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/PatternMatch.h"
@@ -808,6 +809,52 @@ FailureOr<OpFoldResult> materializeOffsetAt(const OffsetInfo &info,
     }
   }
   return sum;
+}
+
+// The hint may mark a derived scalar pointer rather than the cast itself.
+// Follow pointer aliases to preserve the same unit boundary in either form.
+bool hasPackedBoolUser(Value pointer) {
+  SmallVector<Value> worklist{pointer};
+  llvm::DenseSet<Value> visited;
+  unsigned budget = 256;
+  while (!worklist.empty()) {
+    Value current = worklist.pop_back_val();
+    if (!visited.insert(current).second)
+      continue;
+    // An inconclusive use walk must keep the original address-unit boundary.
+    if (budget == 0)
+      return true;
+    --budget;
+    for (Operation *user : current.getUsers()) {
+      if (user->hasAttr("packed_bool"))
+        return true;
+      if (auto loop = dyn_cast<scf::ForOp>(user)) {
+        for (auto [i, init] : llvm::enumerate(loop.getInitArgs()))
+          if (init == current) {
+            worklist.push_back(loop.getRegionIterArgs()[i]);
+            worklist.push_back(loop.getResult(i));
+          }
+      } else if (auto yield = dyn_cast<scf::YieldOp>(user)) {
+        if (auto parentLoop = dyn_cast<scf::ForOp>(yield->getParentOp()))
+          for (auto [i, value] : llvm::enumerate(yield.getOperands()))
+            if (value == current) {
+              worklist.push_back(parentLoop.getRegionIterArgs()[i]);
+              worklist.push_back(parentLoop.getResult(i));
+            }
+        if (auto branch = dyn_cast<scf::IfOp>(yield->getParentOp()))
+          for (auto [i, value] : llvm::enumerate(yield.getOperands()))
+            if (value == current)
+              worklist.push_back(branch.getResult(i));
+      } else if (isa<triton::AddPtrOp, triton::BitcastOp, triton::SplatOp,
+                     triton::BroadcastOp, triton::ExpandDimsOp,
+                     triton::MakeTensorPtrOp, triton::AdvanceOp,
+                     triton::ReshapeOp, triton::TransOp, arith::SelectOp>(
+                     user)) {
+        llvm::append_range(worklist, user->getResults());
+      }
+    }
+  }
+  return false;
 }
 
 } // namespace mlir::triton::ptr

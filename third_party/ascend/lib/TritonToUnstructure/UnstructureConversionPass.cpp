@@ -639,23 +639,42 @@ tryRewriteEmbeddingGather(triton::LoadOp op, PatternRewriter &rewriter) {
 
   auto idxElemTy = cast<RankedTensorType>(idx.getType()).getElementType();
   int64_t maxBound = getSkipRowBound(idxElemTy);
-  auto makeSplat = [&](int64_t value) {
-    return rewriter.create<arith::ConstantOp>(
-        loc, SplatElementsAttr::get(cast<RankedTensorType>(idx.getType()),
-                                    APInt(idxElemTy.getIntOrFloatBitWidth(),
-                                          value, true)));
-  };
-  auto makeConst = [&](int64_t value) {
-    return rewriter.create<arith::ConstantIntOp>(loc, idxElemTy, value);
-  };
-  idx = makeSkippableRowIndex(rewriter, loc, idx, rowMask, makeSplat(maxBound));
+  auto idxTy = cast<RankedTensorType>(idx.getType());
+  auto boundSplat = rewriter.create<arith::ConstantOp>(
+      loc, SplatElementsAttr::get(
+               idxTy, APInt(idxElemTy.getIntOrFloatBitWidth(), maxBound,
+                            true)));
+  idx = makeSkippableRowIndex(rewriter, loc, idx, rowMask, boundSplat);
 
-  // coords[d] < rows keeps every row in window.
-  SmallVector<Value> offsets = {makeConst(0), makeConst(0)};
-  SmallVector<Value> numels = {makeConst(rows), makeConst(rowStride)};
-  auto gather = rewriter.create<triton::ascend::EmbeddingGatherOp>(
-      loc, resTy, base, idx, makeConst(maxBound), makeConst(cols), offsets,
-      numels);
+  // Mirror the scatter row-fold: broadcast the row number along the columns so
+  // the template receives one row number per value element.
+  // No mask: hand the 1-D row index straight to the row-gather template. A
+  // row-masked load keeps the full broadcast so the masked path stays on the
+  // validated element-wise template.
+  Value indexTile = idx;
+  if (rowMask) {
+    Value idxCol = rewriter.create<triton::ExpandDimsOp>(
+        loc, RankedTensorType::get({rows, 1}, idxElemTy, idxTy.getEncoding()),
+        idx, 1);
+    indexTile = rewriter.create<triton::BroadcastOp>(
+        loc,
+        RankedTensorType::get({rows, cols}, idxElemTy, idxTy.getEncoding()),
+        idxCol);
+  }
+  auto makeI64 = [&](int64_t value) {
+    return rewriter.create<arith::ConstantIntOp>(loc, rewriter.getI64Type(),
+                                                 value);
+  };
+  auto makeI32 = [&](int64_t value) {
+    return rewriter.create<arith::ConstantIntOp>(loc, rewriter.getI32Type(),
+                                                 value);
+  };
+  SmallVector<Value> srcStride = {makeI64(rowStride), makeI64(1)};
+  SmallVector<Value> endOffset = {makeI32(rows), makeI32(cols)};
+  SmallVector<Value> startOffset = {makeI32(0), makeI32(0)};
+  auto gather = rewriter.create<triton::ascend::GatherOutToUbOp>(
+      loc, resTy, base, indexTile, makeI64(maxBound), makeI32(0), srcStride,
+      endOffset, startOffset, /*other=*/Value());
   // A masked load's `other` only matters for rows that are observed. When
   // every use of the result is a store guarded by the same row-uniform mask,
   // masked-off rows are never written, so the post-gather select (a full-tile

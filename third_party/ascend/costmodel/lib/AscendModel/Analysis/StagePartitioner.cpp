@@ -10,6 +10,7 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypes.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/Interfaces/FunctionInterfaces.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "llvm/ADT/DenseMap.h"
@@ -263,11 +264,30 @@ static bool isSaturatedComputeFallback(Operation *operation) {
   return hasNumericResult;
 }
 
+// A constant power of two lowers to shifts, masks and sign correction.
+// Only single-vector i32 remainders in the measured range share this rate.
+static bool isCalibratedPow2Remainder(arith::RemSIOp rem) {
+  auto type = dyn_cast<RankedTensorType>(rem.getType());
+  if (!type || type.getRank() != 1 || !type.getElementType().isInteger(32))
+    return false;
+  const int64_t length = type.getDimSize(0);
+  if (length < 8 || length > 64 || !llvm::isPowerOf2_64(length))
+    return false;
+
+  Value divisor = rem.getRhs();
+  if (auto splat = divisor.getDefiningOp<triton::SplatOp>())
+    divisor = splat.getSrc();
+  APInt value;
+  return matchPattern(divisor, m_ConstantInt(&value)) && value.isPowerOf2() &&
+         value.uge(2) && value.ule(256);
+}
+
 static std::string getProfileOperationName(Operation *operation) {
   const llvm::StringRef name = operation->getName().getStringRef();
-  // Tensor remainder keeps one rate per signedness across widths.
-  if (name == "arith.remsi" || name == "arith.remui")
-    return name == "arith.remsi" ? "srem" : "urem";
+  if (auto rem = dyn_cast<arith::RemSIOp>(operation))
+    return isCalibratedPow2Remainder(rem) ? "srem.pow2" : "srem";
+  if (name == "arith.remui")
+    return "urem";
   if (name == "tt.histogram") {
     for (Type type : operation->getResultTypes())
       if (getScalarBitWidth(type) == 32)

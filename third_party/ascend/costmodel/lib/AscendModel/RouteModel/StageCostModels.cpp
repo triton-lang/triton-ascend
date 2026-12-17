@@ -46,6 +46,9 @@ static double iterations(const LogicalStage &stage) {
 static const StageOperationRate *
 findOperationRate(const StageModeProfile &profile, llvm::StringRef name) {
   auto exact = profile.operationRates.find(name);
+  // SIMT and older SIMD profiles use the ordinary signed remainder rate.
+  if (exact == profile.operationRates.end() && name == "srem.pow2")
+    exact = profile.operationRates.find("srem");
   if (exact != profile.operationRates.end())
     return &exact->second;
   if (!name.starts_with("fp32.saturated."))

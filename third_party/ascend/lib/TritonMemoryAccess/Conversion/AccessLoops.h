@@ -53,8 +53,8 @@ OpFoldResult remapBound(OpFoldResult bound,
                         ConversionPatternRewriter &rewriter);
 
 Value enterAccessLoop(Operation *op, Value lower, Value upper, Value step,
-                      ConversionPatternRewriter &rw,
-                      SliceKind kind = SliceKind::Vector);
+                      ConversionPatternRewriter &rw, bool onVectorCore = true,
+                      bool parallelRows = false);
 
 template <typename Op>
 FailureOr<Value> emitLane(Op op, typename Op::Adaptor adaptor, LaneAddress addr,

@@ -1,4 +1,6 @@
-// RUN: triton-opt %s --triton-memory-access --bubble-up-operation --triton-to-linalg --canonicalize --cse --verify-each | FileCheck %s --implicit-check-not='!tt.ptr' --implicit-check-not=unrealized_conversion_cast
+// RUN: triton-opt %s --triton-memory-access --bubble-up-operation --triton-to-linalg --canonicalize --cse --verify-each | FileCheck %s --check-prefixes=CHECK,BUFFER,SIMD --implicit-check-not='!tt.ptr' --implicit-check-not=unrealized_conversion_cast
+// RUN: triton-opt %s '--triton-memory-access=compile-on-910-95=true compile-mode=simd' --bubble-up-operation --triton-to-linalg=compile-on-910-95=true --canonicalize --cse --verify-each | FileCheck %s --check-prefixes=CHECK,REGBASE,SIMD
+// RUN: triton-opt %s '--triton-memory-access=compile-on-910-95=true compile-mode=simd_simt_template' --bubble-up-operation --triton-to-linalg=compile-on-910-95=true --canonicalize --cse --verify-each | FileCheck %s --check-prefixes=CHECK,REGBASE,TEMPLATE
 
 // Both load paths must use the memref materialized from public pointer facts.
 // Adjacent complementary reads cover the entire widened transfer.
@@ -107,6 +109,8 @@ module {
   // CHECK: %[[OFF:.*]] = arith.index_cast %[[ROWOFF]] : i32 to index
   // CHECK: %[[SRC:.*]] = memref.reinterpret_cast %arg3 to offset: [%[[OFF]]], sizes: [16], strides: [1]
   // CHECK: memref.copy %[[SRC]], %[[ROW_DST]]
+  // BUFFER-NEXT: } {ExtractedLoadOrStore}
+  // REGBASE-NEXT: } {ExtractedLoadOrStore, hivm.parallel_loop}
   // CHECK: %[[BOTH:.*]] = bufferization.to_tensor %[[TILE]]
   // CHECK: %[[EVEN_TILE:.*]] = tensor.extract_slice %[[BOTH]][0, 0] [4, 8] [1, 2]
   // CHECK: %[[ODD_TILE:.*]] = tensor.extract_slice %[[BOTH]][0, 1] [4, 8] [1, 2]
@@ -149,5 +153,31 @@ module {
     tt.store %out0, %x : tensor<4x8x!tt.ptr<f32>>
     tt.store %out1, %y : tensor<4x8x!tt.ptr<f32>>
     tt.return
+  }
+
+  // The two loads cover only 16 bytes per row. Keep the indirect reads
+  // when the widened destination rows would share a UB block.
+  // CHECK-LABEL: func.func @short_pair
+  // SIMD: } {ExtractedLoadOrStore}
+  // TEMPLATE-NOT: scf.for
+  // TEMPLATE-COUNT-2: call @triton_indirect_load
+  // CHECK-NOT: hivm.parallel_loop
+  // CHECK: return
+  tt.func public @short_pair(%src: !tt.ptr<f32>, %idx: tensor<4xi32>) -> (tensor<4x2xf32>, tensor<4x2xf32>) {
+    %c = tt.make_range {start = 0 : i32, end = 2 : i32} : tensor<2xi32>
+    %two = arith.constant dense<2> : tensor<2xi32>
+    %col = arith.muli %c, %two : tensor<2xi32>
+    %cols = tt.expand_dims %col {axis = 0 : i32} : tensor<2xi32> -> tensor<1x2xi32>
+    %one = arith.constant dense<1> : tensor<4x2xi32>
+    %r = tt.expand_dims %idx {axis = 1 : i32} : tensor<4xi32> -> tensor<4x1xi32>
+    %rows = tt.broadcast %r : tensor<4x1xi32> -> tensor<4x2xi32>
+    %steps = tt.broadcast %cols : tensor<1x2xi32> -> tensor<4x2xi32>
+    %offset = arith.addi %rows, %steps : tensor<4x2xi32>
+    %base = tt.splat %src : !tt.ptr<f32> -> tensor<4x2x!tt.ptr<f32>>
+    %even = tt.addptr %base, %offset : tensor<4x2x!tt.ptr<f32>>, tensor<4x2xi32>
+    %odd = tt.addptr %even, %one : tensor<4x2x!tt.ptr<f32>>, tensor<4x2xi32>
+    %x = tt.load %even : tensor<4x2x!tt.ptr<f32>>
+    %y = tt.load %odd : tensor<4x2x!tt.ptr<f32>>
+    tt.return %x, %y : tensor<4x2xf32>, tensor<4x2xf32>
   }
 }

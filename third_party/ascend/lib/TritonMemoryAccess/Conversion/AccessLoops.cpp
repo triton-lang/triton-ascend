@@ -255,13 +255,14 @@ OpFoldResult remapBound(OpFoldResult bound,
 // DynamicCV groups vector accesses with their allocation and tensor result.
 // NPU IR also treats the marker as a promise that the loop runs on AIV.
 Value enterAccessLoop(Operation *op, Value lower, Value upper, Value step,
-                      ConversionPatternRewriter &rw, SliceKind kind) {
+                      ConversionPatternRewriter &rw, bool onVectorCore,
+                      bool parallelRows) {
   auto loop = rw.create<scf::ForOp>(op->getLoc(), lower, upper, step);
-  if (kind == SliceKind::Vector && isa<LoadOp, StoreOp>(op))
+  if (onVectorCore && isa<LoadOp, StoreOp>(op))
     loop->setAttr(hivm::ExtractLoadStoreAttr, rw.getUnitAttr());
   // The sub-block partitioner must split independent row iterations
   // rather than the single-row GM view inside the loop.
-  if (kind == SliceKind::ParallelRows)
+  if (parallelRows)
     loop->setAttr("hivm.parallel_loop", rw.getUnitAttr());
   rw.setInsertionPointToStart(loop.getBody());
   return loop.getInductionVar();
@@ -380,7 +381,8 @@ emitSlices(Op op, typename Op::Adaptor adaptor, const AccessFacts &facts,
     auto enterSliceLoop = [&](OpFoldResult start, OpFoldResult end,
                               OpFoldResult step) {
       return enterAccessLoop(op, index(start), index(end), index(step),
-                             rewriter, kind);
+                             rewriter, kind == SliceKind::Vector,
+                             kind == SliceKind::ParallelRows);
     };
     SmallVector<Value> indices(tile.getRank());
     for (unsigned i = 0; i < tile.getRank(); ++i) {

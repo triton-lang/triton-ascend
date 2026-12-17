@@ -137,14 +137,28 @@ bool hasDynamicRowPitch(const Access &access) {
          !getConstantIntValue(axes[0].stride);
 }
 
+bool hasAlignedRows(RankedTensorType tile, uint64_t interleave = 1) {
+  constexpr uint64_t ubBlockBits = 32 * 8;
+  uint64_t width = interleave * tile.getDimSize(1);
+  return width * tile.getElementTypeBitWidth() % ubBlockBits == 0;
+}
+
+// collectPairedLoads has proved that the two stride-2 loads cover the
+// widened row exactly. Source indices can repeat: each iteration writes
+// a distinct row of whole UB blocks in the new allocation.
+bool canPairIndexedRows(const Access &access) {
+  auto tile = access.tile;
+  return tile.getRank() == 2 && tile.getDimSize(0) > 1 &&
+         access.info.offsets.axes.front().kind == ptr::AxisKind::Unknown &&
+         hasAlignedRows(tile, /*interleave=*/2);
+}
+
 bool needsPitchedStore(const Access &access) {
   auto tile = access.tile;
   if (!hasDynamicRowPitch(access) || !tile.getElementType().isIntOrFloat() ||
       tile.getElementType().isInteger(1))
     return false;
-  constexpr uint64_t ubBlockBits = 32 * 8;
-  uint64_t width = tile.getDimSize(1);
-  return width * tile.getElementTypeBitWidth() % ubBlockBits != 0;
+  return !hasAlignedRows(tile);
 }
 
 std::optional<MatrixLoad> planMatrixLoad(LoadOp op, const Access &access,
@@ -305,9 +319,12 @@ private:
         canUseIndirectTemplate(info, tile) && op.getBoundaryCheck().empty();
 
     if constexpr (std::is_same_v<Op, LoadOp>) {
-      if (singleAiv && (!templates || (tile && tile.getRank() == 1)))
-        if (auto next = facts.adjacentLoads.lookup(op))
-          return emitAdjacentLoads(op, next, facts, access, rewriter);
+      if (auto next = facts.adjacentLoads.lookup(op); singleAiv && next) {
+        bool parallelRows = compileOn91095 && canPairIndexedRows(access);
+        if (!templates || tile.getRank() == 1 || (canIndirect && parallelRows))
+          return emitAdjacentLoads(op, next, facts, access, parallelRows,
+                                   rewriter);
+      }
       if (tile && tile.hasStaticShape() && tile.getNumElements() > 1 &&
           !op.getMask() && !op.getIsVolatile() &&
           op.getBoundaryCheck().empty() && info.hasScalarBase() &&

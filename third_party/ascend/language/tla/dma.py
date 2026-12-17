@@ -18,18 +18,41 @@ def _is_fp8_buffer(value):
     return isinstance(value, buffer) and value.dtype in (float8e4nv, float8e5)
 
 
-class L2CachePolicy(Enum):
-    """L2 eviction hint for GM loads.
+class LoadL2CachePolicy(Enum):
+    """L2 cache control for GM loads (MTE2 descriptor cache field).
 
-    - ``NORMAL_FV``: mark the data as likely to be evicted first.
-    - ``NORMAL_LV``: mark the data as likely to be evicted last.
+    - ``NORMAL_FV``: L2 enabled, first-victim (evict first).
+    - ``NORMAL_LV``: L2 enabled, last-victim (evict last / keep).
+    - ``NORMAL_PERSISTENT``: L2 enabled, persistent lines.
+    - ``NOTALLOC_KEEP``: bypass L2, keep existing cache lines.
+    - ``NOTALLOC_CLEAN``: bypass L2, keep existing lines marked clean.
+    - ``NOTALLOC_DROP``: bypass L2, drop existing lines for the address.
 
-    The hint does not change correctness; the backend decides whether a
-    target honors it.
+    The policy does not change correctness; the backend decides whether a
+    target honors it. Values follow the AscendC load cache-mode field; 3 is
+    not a valid policy.
     """
 
-    NORMAL_FV = "EvictFirst"
-    NORMAL_LV = "EvictLast"
+    NORMAL_FV = 0
+    NORMAL_LV = 1
+    NORMAL_PERSISTENT = 2
+    NOTALLOC_KEEP = 4
+    NOTALLOC_CLEAN = 5
+    NOTALLOC_DROP = 6
+
+
+class StoreL2CachePolicy(Enum):
+    """L2 cache control for UB-to-GM DMA (MTE3 descriptor cache field).
+
+    Store encodings are independent of :class:`LoadL2CachePolicy`:
+    ``NOTALLOC_CLEAN`` is 4 on stores and 5 on loads.
+    """
+
+    NORMAL_FV = 0
+    NORMAL_LV = 1
+    NORMAL_PERSISTENT = 2
+    NOTALLOC_CLEAN = 4
+    WT_SHARE_FIRST_VICTIM = 12
 
 
 class AtomicKind(Enum):
@@ -207,11 +230,23 @@ def _unit_flag_args(control, group_id):
 class LoadGM2UBParams:
     """Cache configuration for :func:`load_gm_to_ub`.
 
-    :param l2_cache_ctrl: Compile-time L2 cache control: ``NORMAL_FV`` or
-        ``NORMAL_LV``. ``None`` selects ``NORMAL_FV``.
-    :type l2_cache_ctrl: tla.L2CachePolicy or None
+    :param l2_cache_ctrl: Compile-time L2 cache control, one of the
+        ``tla.LoadL2CachePolicy`` members. ``None`` selects ``NORMAL_FV``.
+    :type l2_cache_ctrl: tla.LoadL2CachePolicy or None
     """
-    l2_cache_ctrl: L2CachePolicy = None
+    l2_cache_ctrl: LoadL2CachePolicy = None
+
+
+@dataclass(frozen=True)
+class StoreUB2GMParams:
+    """Cache configuration for :func:`store_ub_to_gm`.
+
+    :param l2_cache_ctrl: Compile-time write policy from
+        ``tla.StoreL2CachePolicy``. ``None`` keeps the default ``NORMAL_FV``.
+        Read policies and raw integers are rejected.
+    :type l2_cache_ctrl: tla.StoreL2CachePolicy or None
+    """
+    l2_cache_ctrl: StoreL2CachePolicy = None
 
 
 class LoadGM2L1Mode(Enum):
@@ -439,14 +474,14 @@ def load_gm_to_ub(src, dst, params=None, _semantic=None):
     p = _params(params, LoadGM2UBParams)
     l2_cache_ctrl = _unwrap_if_constexpr(p.l2_cache_ctrl)
     if l2_cache_ctrl is None:
-        l2_cache_ctrl = L2CachePolicy.NORMAL_FV
-    # Keep the public cache control independent of HIVM attribute names.
-    eviction = _enum_attr(l2_cache_ctrl, L2CachePolicy, "eviction_policy", _semantic)
-    _semantic.builder.create_tla_load(src.handle, dst.handle, eviction)
+        l2_cache_ctrl = LoadL2CachePolicy.NORMAL_FV
+    if not isinstance(l2_cache_ctrl, LoadL2CachePolicy):
+        raise TypeError("l2_cache_ctrl must be a tla.LoadL2CachePolicy or None")
+    _semantic.builder.create_tla_load(src.handle, dst.handle, l2_cache_ctrl.value)
 
 
 @builtin
-def store_ub_to_gm(src, dst, _semantic=None):
+def store_ub_to_gm(src, dst, params=None, _semantic=None):
     """Stores UB data to global memory using ``hivm.hir.store``.
 
     :param src: UB source with ``space="ub"``.
@@ -454,6 +489,9 @@ def store_ub_to_gm(src, dst, _semantic=None):
     :param dst: GM destination with ``space="gm"``, typically created with
         ``tla.view``. Its element type must match ``src``.
     :type dst: tla.buffer
+    :param params: Optional write-cache configuration. Omission keeps
+        ``NORMAL_FV``. The policy applies to MTE3 DMA stores.
+    :type params: tla.StoreUB2GMParams or None
     :return: None. The destination buffer is updated in place.
     :rtype: None
 
@@ -464,7 +502,11 @@ def store_ub_to_gm(src, dst, _semantic=None):
         ``AtomicKind.NONE``.
     """
     _route(src, dst, (("ub", "gm"), ))
-    _semantic.builder.create_tla_store(src.handle, dst.handle)
+    p = _params(params, StoreUB2GMParams)
+    policy = _unwrap_if_constexpr(p.l2_cache_ctrl)
+    if policy is not None and not isinstance(policy, StoreL2CachePolicy):
+        raise TypeError("l2_cache_ctrl must be a tla.StoreL2CachePolicy or None")
+    _semantic.builder.create_tla_store(src.handle, dst.handle, None if policy is None else policy.value)
 
 
 @experimental(when=lambda src, dst, *args, **kwargs: _is_fp8_buffer(src) or _is_fp8_buffer(dst), feature="FP8")

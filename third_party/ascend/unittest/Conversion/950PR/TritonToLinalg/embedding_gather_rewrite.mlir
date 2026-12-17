@@ -3,11 +3,11 @@
 // RUN: | FileCheck %s
 
 // Row-wise fp32 gather (base + index[:, None] * ROW + columns[None, :]) with
-// 128B rows: rewritten to ascend.embedding_gather and lowered to a
-// triton_embedding_gather call.
+// 128B rows: rewritten to ascend.gather_out_to_ub and lowered to a
+// triton__gather_out_to_ub call.
 // CHECK-LABEL: func.func @row_gather
-// CHECK: func.func private @triton_embedding_gather
-// CHECK: call @triton_embedding_gather
+// CHECK: func.func private @triton__gather_out_to_ub
+// CHECK: call @triton__gather_out_to_ub
 // CHECK-NOT: call @triton_indirect_load
 module attributes {hacc.target = #hacc.target<"Ascend960">} {
   tt.func public @row_gather(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32},
@@ -40,7 +40,7 @@ module attributes {hacc.target = #hacc.target<"Ascend960">} {
 // row number -1): rewritten. Masked-off rows get an out-of-range row number
 // and nothing is gathered for them.
 // CHECK-LABEL: func.func @row_gather_masked
-// CHECK: call @triton_embedding_gather
+// CHECK: call @triton__gather_out_to_ub
 // CHECK-NOT: arith.select
 // CHECK-NOT: call @triton_indirect_load
 module attributes {hacc.target = #hacc.target<"Ascend960">} {
@@ -77,7 +77,7 @@ module attributes {hacc.target = #hacc.target<"Ascend960">} {
 // Row mask with `other`: the gather is followed by a select that fills the
 // masked-off rows.
 // CHECK-LABEL: func.func @row_gather_masked_other
-// CHECK: call @triton_embedding_gather
+// CHECK: call @triton__gather_out_to_ub
 // CHECK: arith.select
 // CHECK-NOT: call @triton_indirect_load
 module attributes {hacc.target = #hacc.target<"Ascend960">} {
@@ -113,7 +113,7 @@ module attributes {hacc.target = #hacc.target<"Ascend960">} {
 // -----
 // A mask that varies along the row cannot skip whole rows: not rewritten.
 // CHECK-LABEL: func.func @row_gather_column_mask
-// CHECK-NOT: call @triton_embedding_gather
+// CHECK-NOT: call @triton__gather_out_to_ub
 module attributes {hacc.target = #hacc.target<"Ascend960">} {
   tt.func public @row_gather_column_mask(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32},
                                           %arg1: !tt.ptr<i32> {tt.divisibility = 16 : i32}) {
@@ -211,7 +211,7 @@ module attributes {hacc.target = #hacc.target<"Ascend960">} {
 // -----
 // 16-element (64B) rows stay on the existing lowering.
 // CHECK-LABEL: func.func @row_gather_short_row
-// CHECK-NOT: call @triton_embedding_gather
+// CHECK-NOT: call @triton__gather_out_to_ub
 module attributes {hacc.target = #hacc.target<"Ascend960">} {
   tt.func public @row_gather_short_row(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32},
                                         %arg1: !tt.ptr<i32> {tt.divisibility = 16 : i32},

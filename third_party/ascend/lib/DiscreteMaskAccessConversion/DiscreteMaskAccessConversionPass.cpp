@@ -201,6 +201,110 @@ struct CanonicalizeLoopPrefixMask : OpRewritePattern<scf::ForOp> {
   }
 };
 
+// A prefix mask merged across scf.if (index < bound_a in one branch,
+// index < bound_b in the other) is still a continuous prefix mask with
+// effective bound select(cond, bound_a, bound_b). Without this, MaskState
+// cannot parse the scf.if result, the mask is classified discrete, and a
+// masked store falls back to a locked full-block RMW that touches GM on
+// masked-out lanes (SMMU fault at tensor tails on A2/A3, issue #3927).
+// Rebuild the mask outside the branch so the existing bounded
+// subview/copy lowering applies. Only bounds defined outside the scf.if
+// (or constants) can be hoisted into the select. The index is the plain
+// make_range or, as in the issue's loop form, make_range offset by a
+// splat scalar (col = start + arange); it is reused as-is for the rebuilt
+// comparison, so the rewrite is an exact identity with no bound/offset
+// arithmetic (and no overflow corner), and MaskState::parseAdd already
+// parses the offset form as a continuous range.
+struct CanonicalizeIfPrefixMask : OpRewritePattern<scf::IfOp> {
+  using OpRewritePattern<scf::IfOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(scf::IfOp ifOp,
+                                PatternRewriter &rewriter) const override {
+    if (ifOp.getElseRegion().empty())
+      return failure();
+    auto thenYield =
+        cast<scf::YieldOp>(ifOp.thenBlock()->getTerminator());
+    auto elseYield =
+        cast<scf::YieldOp>(ifOp.elseBlock()->getTerminator());
+
+    for (auto [slot, result] : llvm::enumerate(ifOp.getResults())) {
+      auto maskType = dyn_cast<RankedTensorType>(result.getType());
+      if (!maskType || !maskType.getElementType().isInteger(1) ||
+          maskType.getRank() != 1 || result.use_empty())
+        continue;
+      Value thenMask = thenYield.getOperand(slot);
+      Value elseMask = elseYield.getOperand(slot);
+      auto thenCmp = thenMask.getDefiningOp<arith::CmpIOp>();
+      if (!thenCmp)
+        continue;
+      Value index = thenCmp.getLhs();
+      auto definedOutsideIf = [&](Value value) {
+        if (Operation *defOp = value.getDefiningOp())
+          return !ifOp->isAncestor(defOp);
+        Operation *parent =
+            cast<BlockArgument>(value).getOwner()->getParentOp();
+        return parent && parent != ifOp.getOperation() &&
+               !ifOp->isAncestor(parent);
+      };
+      // Accept make_range and make_range offset by a splat scalar
+      // (either operand order); anything else keeps the fallback.
+      auto isPrefixIndex = [](Value value) {
+        if (value.getDefiningOp<triton::MakeRangeOp>())
+          return true;
+        auto add = value.getDefiningOp<arith::AddIOp>();
+        if (!add)
+          return false;
+        auto isRangePlusSplat = [](Value lhs, Value rhs) {
+          return lhs.getDefiningOp<triton::MakeRangeOp>() &&
+                 rhs.getDefiningOp<triton::SplatOp>();
+        };
+        return isRangePlusSplat(add.getLhs(), add.getRhs()) ||
+               isRangePlusSplat(add.getRhs(), add.getLhs());
+      };
+      auto indexType = dyn_cast<RankedTensorType>(index.getType());
+      if (!indexType || !isPrefixIndex(index) || !definedOutsideIf(index))
+        continue;
+      OpFoldResult thenBound = getPrefixBound(thenMask, index);
+      OpFoldResult elseBound = getPrefixBound(elseMask, index);
+      if (!thenBound || !elseBound)
+        continue;
+
+      // Validate both bounds (hoistable, element type aligned with the
+      // index) before creating any op, so a rejected slot leaves no
+      // dead ops behind.
+      Type elementType = indexType.getElementType();
+      auto isValidBound = [&](OpFoldResult bound) {
+        if (auto value = dyn_cast<Value>(bound))
+          return definedOutsideIf(value) && value.getType() == elementType;
+        auto attr = dyn_cast<IntegerAttr>(cast<Attribute>(bound));
+        return attr && attr.getType() == elementType;
+      };
+      if (!isValidBound(thenBound) || !isValidBound(elseBound))
+        continue;
+
+      auto materializeBound = [&](OpFoldResult bound) -> Value {
+        if (auto value = dyn_cast<Value>(bound))
+          return value;
+        return rewriter.create<arith::ConstantOp>(
+            ifOp.getLoc(), cast<IntegerAttr>(cast<Attribute>(bound)));
+      };
+      rewriter.setInsertionPoint(ifOp);
+      Value thenValue = materializeBound(thenBound);
+      Value elseValue = materializeBound(elseBound);
+      Value bound = rewriter.create<arith::SelectOp>(
+          ifOp.getLoc(), ifOp.getCondition(), thenValue, elseValue);
+      auto splat =
+          rewriter.create<triton::SplatOp>(ifOp.getLoc(), index.getType(),
+                                           bound);
+      Value mask = rewriter.create<arith::CmpIOp>(
+          ifOp.getLoc(), arith::CmpIPredicate::slt, index, splat);
+      rewriter.replaceAllUsesWith(result, mask);
+      return success();
+    }
+    return failure();
+  }
+};
+
 static bool dependsOnLoopMask(Value mask) {
   if (!mask)
     return false;
@@ -683,7 +787,8 @@ void DiscreteMaskAccessConversionPass::runOnOperation() {
   compileModeFlag = *compileMode;
   auto moduleOp = getOperation();
   RewritePatternSet loopMaskPatterns(&getContext());
-  loopMaskPatterns.add<CanonicalizeLoopPrefixMask>(&getContext());
+  loopMaskPatterns.add<CanonicalizeLoopPrefixMask, CanonicalizeIfPrefixMask>(
+      &getContext());
   if (failed(applyPatternsGreedily(moduleOp, std::move(loopMaskPatterns)))) {
     moduleOp.emitError("failed to canonicalize loop prefix masks");
     signalPassFailure();

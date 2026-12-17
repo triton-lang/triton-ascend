@@ -14,7 +14,9 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import pytest
 import torch
+from triton.compiler.errors import CompilationError
 import triton
 import triton.language as tl
 import triton.language.extra.tla as tla
@@ -130,3 +132,19 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+@tla.jit
+def convert_half(ROUND: tl.constexpr, PART: tl.constexpr):
+    x = tla.alloc((128, ), tl.float16)
+    with tla.scope.simd():
+        tla.simd.vcvt(tla.simd.vlds(x[0]), tl.bfloat16, round=ROUND, part=PART)
+
+
+def test_half_to_bfloat16():
+    r, p = tla.simd.ROUND, tla.simd.PART
+    module, _ = compile_offline(convert_half, {}, dict(ROUND=r.R, PART=p.EVEN))
+    assert "vector<128xbf16>" in str(module)
+    for rounding, part in ((r.Z, p.EVEN), (r.R, p.ODD)):
+        with pytest.raises(CompilationError, match="requires ROUND.R and PART.EVEN"):
+            compile_offline(convert_half, {}, dict(ROUND=rounding, PART=part))

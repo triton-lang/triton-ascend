@@ -94,6 +94,10 @@ class _Handle:
 
     def __init__(self, ty):
         self.ty = ty
+        self.attrs = {}
+
+    def set_attr(self, name, value):
+        self.attrs[name] = value
 
 
 class _Recorder:
@@ -162,6 +166,15 @@ class _Recorder:
 
     def create_simd_vgather(self, *args):
         return self._record("vgather", *args)
+
+    def create_simd_vld2(self, *args):
+        return self._record("vld2", *args), _Handle("vld2-second")
+
+    def create_simd_vscatter(self, *args):
+        return self._record("vscatter", *args)
+
+    def parse_attr(self, text):
+        return text
 
     def create_simd_vunpack(self, *args):
         return self._record("vunpack", *args)
@@ -1537,3 +1550,70 @@ def test_vunpack_rejects_unsupported_widths(src, dst):
 def test_byte_gather_is_explicitly_unsupported(dtype, mask):
     with pytest.raises(ValueError, match="only 16/32-bit"):
         simd.vgather(_buffer(dtype), (_vec(128, tl.uint16), _vec(128, tl.uint16)), mask, _semantic=_Semantic())
+
+
+@pytest.mark.parametrize("dtype,bits", [(tl.float16, 16), (tl.bfloat16, 16), (tl.int16, 16), (tl.uint16, 16),
+                                        (tl.float32, 32), (tl.int32, 32), (tl.uint32, 32)])
+@pytest.mark.parametrize("view_offset,base,extra,unaligned", [(0, 0, 0, False), (0, 16, 16, False), (0, 0, 1, True),
+                                                              (1, 0, 0, True), (None, 0, 0, True)])
+def test_vld2_types_and_effective_alignment(dtype, bits, view_offset, base, extra, unaligned):
+    sem = _Semantic()
+    lanes = 2048 // bits
+    buf = _buffer(dtype, shape=(4 * lanes, ), offset=view_offset)
+    even, odd = simd.vld2(buf[base], dist=f"DINTLV_B{bits}", off=extra, _semantic=sem)
+    name, args = _last(sem)
+    assert name == "vld2" and args[0] is buf.handle
+    assert args[1][0].ty == base + extra
+    assert even.type == odd.type == simd.vector_type(lanes, dtype)
+    assert ("ave.unaligned_ub_access" in even.handle.attrs) == unaligned
+
+
+def test_vld2_runtime_offset_uses_unaligned_path():
+    sem = _Semantic()
+    offset = tl.tensor(_Handle("runtime-offset"), tl.int32)
+    even, _ = simd.vld2(_buffer(tl.float16, shape=(512, ))[offset], _semantic=sem)
+    assert _last(sem)[1][1][0] is offset.handle
+    assert even.handle.attrs["ave.unaligned_ub_access"] == "#ave.unaligned_ub_access"
+
+
+@pytest.mark.parametrize("offset", (-1, 257, 1.5, True))
+def test_vld2_rejects_invalid_offsets(offset):
+    sem = _Semantic()
+    with pytest.raises((TypeError, ValueError)):
+        simd.vld2(_buffer(tl.float16, shape=(512, ))[offset], _semantic=sem)
+    assert not sem.builder.calls
+
+
+@pytest.mark.parametrize("dist", ("DINTLV_B16", "DINTLV_B32"))
+def test_single_load_rejects_dual_result_distribution(dist):
+    sem = _Semantic()
+    with pytest.raises(ValueError, match="use vld2"):
+        simd.vlds(_buffer(tl.float16, shape=(512, ))[0], dist=dist, _semantic=sem)
+    assert not sem.builder.calls
+
+
+@pytest.mark.parametrize("dtype", (tl.int16, tl.uint16))
+def test_scatter_halfword_indices_and_mask(dtype):
+    sem = _Semantic()
+    data, indices, mask = _vec(128, dtype), _vec(128, tl.uint16), _mask(128)
+    buf = _buffer(dtype, shape=(256, ))
+    simd.vscatter(data, buf[16], indices, mask, _semantic=sem)
+    name, args = _last(sem)
+    assert name == "vscatter" and args[0] is buf.handle and args[1][0].ty == 16
+    assert args[2:] == (indices.handle, mask.handle, data.handle)
+    for wrong_index, wrong_mask in ((_vec(128, tl.int16), mask), (_vec(64, tl.uint32), mask), (indices, _mask(64))):
+        with pytest.raises(ValueError):
+            simd.vscatter(data, buf, wrong_index, wrong_mask, _semantic=_Semantic())
+
+
+def test_half_to_bfloat16_controls_and_mask():
+    src, sem = _vec(128, tl.float16), _Semantic()
+    result = simd.vcvt(src, tl.bfloat16, _semantic=sem)
+    assert result.type == simd.vector_type(128, tl.bfloat16)
+    assert sem.builder.calls[0] == ("pge", ("ALL", 128))
+    assert _last(sem)[0] == "vcvt" and _last(sem)[1][0] == "extf"
+    for rounding, part in ((simd.ROUND.Z, simd.PART.EVEN), (simd.ROUND.R, simd.PART.ODD)):
+        with pytest.raises(ValueError, match="requires ROUND.R and PART.EVEN"):
+            simd.vcvt(src, tl.bfloat16, round=rounding, part=part, _semantic=_Semantic())
+    with pytest.raises(ValueError, match="mask must be vector<128xint1>"):
+        simd.vcvt(src, tl.bfloat16, mask=_mask(64), _semantic=_Semantic())

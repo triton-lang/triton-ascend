@@ -1,6 +1,21 @@
 #!/bin/sh
 # Effective CPU + RAM available to this process, cgroup-aware (v1 and v2).
 
+# A shared pool selects its profile inside the job container. Only dedicated
+# comparison jobs have a matrix fallback before the pools are joined.
+ci_resource_profile() {
+    profile=${TRITON_CI_RESOURCE_PROFILE:-${MATRIX_RESOURCE_PROFILE:-legacy}}
+    case "$profile" in
+        legacy|karc) ;;
+        *) echo "Unknown CI resource profile: $profile" >&2; return 1 ;;
+    esac
+    if [ -n "${MATRIX_RESOURCE_PROFILE:-}" ] && [ "$profile" != "$MATRIX_RESOURCE_PROFILE" ]; then
+        echo "Container profile $profile conflicts with dedicated runner profile $MATRIX_RESOURCE_PROFILE" >&2
+        return 1
+    fi
+    echo "$profile"
+}
+
 cg_cpus() {
     quota=max; period=100000
     if [ -r /sys/fs/cgroup/cpu.max ]; then                      # cgroup v2

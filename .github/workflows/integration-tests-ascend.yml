@@ -9,21 +9,19 @@ on:
 
 jobs:
   integration-tests-ascend:
-    name: integration-tests-ascend (${{ matrix.config.runs_on[0] }}, py${{ matrix.config.python_version }})
+    name: integration-tests-ascend (${{ matrix.config.runs_on[0] }}, py${{ matrix.config.python_version }})${{ matrix.config.name_suffix }}
     runs-on: ${{ matrix.config.runs_on }}
     container:
       image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/triton:${{ matrix.config.cann_version }}-${{ matrix.config.chip_type }}-${{ matrix.config.os }}-py${{ matrix.config.python_version }}-latest
     timeout-minutes: 300
     strategy:
       matrix:
-        # Each config entry carries its full environment (cann_version,
-        # chip_type, os, python_version) because chips differ: a3 uses
-        # cann8.5.0/py3.10+3.11 while a5 (Ascend 950) uses cann9.1.0/py3.12.
         config: ${{ fromJson(inputs.matrix) }}
       fail-fast: false
     env:
       PROTON_SKIP_PC_SAMPLING_TEST: 1
       PYTHON: "python${{ matrix.config.python_version }}"
+      MATRIX_RESOURCE_PROFILE: ${{ matrix.config.resource_profile }}
       PIP_EXTRA_INDEX_URL: "https://repo.huaweicloud.com/ascend/repos/pypi"
 
     steps:
@@ -125,7 +123,6 @@ jobs:
           TRITON_WHEEL_NAME: triton-ascend
           TRITON_APPEND_CMAKE_ARGS: "-DTRITON_BUILD_UT=ON"
         run: |
-          nproc
           source /usr/local/Ascend/cann/set_env.sh
           export PATH="/usr/local/bisheng/tools/bishengir/bin:$PATH"
           npu-smi info
@@ -135,13 +132,19 @@ jobs:
 
           ccache --zero-stats
           source .github/workflows/build/cgroup-resources.sh
-          build_cpus=$(cg_cpus)
-          build_mem=$(cg_mem_bytes)
-          cpu_budget=$(( $(nproc) / 3 ))
-          if [ "$cpu_budget" -gt "$build_cpus" ]; then cpu_budget=$build_cpus; fi
-          MAX_JOBS=$(cg_build_jobs "$cpu_budget" "$build_mem")
+          profile=$(ci_resource_profile)
+          cpus=$(nproc)
+          MAX_JOBS=$((cpus / 3))
+          if (( MAX_JOBS < 1 )); then MAX_JOBS=1; fi
+          if [[ "$profile" == karc ]]; then
+            build_cpus=$(cg_cpus)
+            build_mem=$(cg_mem_bytes)
+            if (( MAX_JOBS > build_cpus )); then MAX_JOBS=$build_cpus; fi
+            MAX_JOBS=$(cg_build_jobs "$MAX_JOBS" "$build_mem")
+            echo "Container resources: $build_cpus CPUs, $((build_mem / 1024 / 1024)) MiB"
+          fi
           export MAX_JOBS
-          echo "Build resources: $build_cpus CPUs, $((build_mem / 1024 / 1024)) MiB, MAX_JOBS=$MAX_JOBS"
+          echo "Build profile=$profile container=${TRITON_CI_RESOURCE_PROFILE:-unset} matrix=${MATRIX_RESOURCE_PROFILE:-unset} nproc=$cpus MAX_JOBS=$MAX_JOBS"
           if [ -f setup_ascend.py ]; then
             SETUP_DIR="./"
             SETUP_PY="setup_ascend.py"
@@ -164,28 +167,33 @@ jobs:
 
       - name: Run unit tests on NPU
         shell: bash
-        env:
-          PYTEST_UT_WORKERS_PER_NPU: ${{ matrix.config.pytest_ut_workers_per_npu || 1 }}
         run: |
           source /usr/local/Ascend/cann/set_env.sh
           export PATH="/usr/local/bisheng/tools/bishengir/bin:$PATH"
-          NPU_COUNT=$("${PYTHON}" -c 'import torch, torch_npu; print(torch.npu.device_count())')
-          if ! [ "$NPU_COUNT" -gt 0 ]; then
-            echo "Expected a positive visible NPU count from torch, got '$NPU_COUNT'." >&2
-            exit 1
-          fi
-          if [[ ! "$PYTEST_UT_WORKERS_PER_NPU" =~ ^[1-9][0-9]*$ ]]; then
-            echo "Invalid pytest_ut workers per NPU: '$PYTEST_UT_WORKERS_PER_NPU'" >&2
-            exit 1
-          fi
           source .github/workflows/build/cgroup-resources.sh
-          cpu_workers=$(( $(cg_cpus) / 9 ))
-          if (( cpu_workers < 1 )); then cpu_workers=1; fi
-          pytest_ut_workers=$(( NPU_COUNT * PYTEST_UT_WORKERS_PER_NPU ))
-          if (( pytest_ut_workers > cpu_workers )); then pytest_ut_workers=$cpu_workers; fi
-          default_workers=$NPU_COUNT
-          if (( default_workers > cpu_workers )); then default_workers=$cpu_workers; fi
-          echo "Visible NPUs=$NPU_COUNT; pytest_ut workers=$pytest_ut_workers; autotune_ut and reuse_ut workers=$default_workers"
+          profile=$(ci_resource_profile)
+          if [[ "$profile" == karc ]]; then
+            NPU_COUNT=$("${PYTHON}" -c 'import torch, torch_npu; print(torch.npu.device_count())')
+            if [[ ! "$NPU_COUNT" =~ ^[1-9][0-9]*$ ]]; then
+              echo "Expected a positive visible NPU count from torch, got '$NPU_COUNT'." >&2
+              exit 1
+            fi
+            cpus=$(cg_cpus)
+            cpu_workers=$((cpus / 9))
+            if (( cpu_workers < 1 )); then cpu_workers=1; fi
+            default_workers=$NPU_COUNT
+            if (( default_workers > cpu_workers )); then default_workers=$cpu_workers; fi
+            pytest_ut_workers=$NPU_COUNT
+            if (( NPU_COUNT <= 4 )); then pytest_ut_workers=$((2 * NPU_COUNT)); fi
+            if (( pytest_ut_workers > cpu_workers )); then pytest_ut_workers=$cpu_workers; fi
+            echo "Visible NPUs=$NPU_COUNT"
+          else
+            cpus=$(nproc)
+            default_workers=$((cpus / 9))
+            if (( default_workers < 1 )); then default_workers=1; fi
+            pytest_ut_workers=$default_workers
+          fi
+          echo "Test profile=$profile CPUs=$cpus pytest_ut=$pytest_ut_workers autotune_ut=$default_workers reuse_ut=$default_workers"
           ${PYTHON} -m pytest -s -v -n "$pytest_ut_workers" --dist=loadfile third_party/ascend/unittest/pytest_ut
           ${PYTHON} -m pytest -s -v -n "$default_workers" --dist=loadfile third_party/ascend/unittest/autotune_ut
           ${PYTHON} -m pytest -s -v -n "$default_workers" --dist=loadfile third_party/ascend/unittest/reuse_ut

@@ -59,3 +59,26 @@ def test_sqrt_rn():
     out = torch.empty_like(x, device="npu")
     _sqrt_rn_kernel[(1, )](x.npu(), out, x.numel(), compile_mode="simd_simt_template", num_warps=1)
     torch.testing.assert_close(out.cpu(), x.double().sqrt().float(), rtol=0, atol=0)
+
+
+@triton.jit
+def _scalar_rn_kernel(x_ptr, y_ptr, a_ptr, q_ptr, s_ptr):
+    i = tl.program_id(0)
+    x = tl.load(x_ptr + i)
+    y = tl.load(y_ptr + i)
+    a = tl.load(a_ptr + i)
+    tl.store(q_ptr + i, tl.div_rn(x, y))
+    tl.store(s_ptr + i, tl.sqrt_rn(a))
+
+
+def test_scalar_rn():
+    # The smallest normal divided by itself also distinguishes scalar and vector lowering.
+    tiny = torch.finfo(torch.float32).tiny
+    x = torch.tensor([1.0, 2281.86181640625, -1.0, tiny], dtype=torch.float32)
+    y = torch.tensor([0.006994559895247221, 0.02525005303323269, 3.0, tiny], dtype=torch.float32)
+    a = torch.tensor([3431014.0, 2.0, 4.0, tiny], dtype=torch.float32)
+    q = torch.empty_like(x, device="npu")
+    s = torch.empty_like(a, device="npu")
+    _scalar_rn_kernel[(x.numel(), )](x.npu(), y.npu(), a.npu(), q, s, compile_mode="simd_simt_template", num_warps=1)
+    torch.testing.assert_close(q.cpu(), (x.double() / y.double()).float(), rtol=0, atol=0)
+    torch.testing.assert_close(s.cpu(), a.double().sqrt().float(), rtol=0, atol=0)

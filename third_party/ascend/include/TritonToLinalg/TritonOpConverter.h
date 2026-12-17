@@ -48,7 +48,7 @@ using namespace triton;
 
 static constexpr unsigned kFuncNameCap = 128;
 
-// Preserve the requested rounding for targets with precise math support.
+// Preserve the requested precision on targets with high-precision division.
 struct PreciseDivConverter : public OpConversionPattern<triton::PreciseDivFOp> {
 public:
   using OpConversionPattern<triton::PreciseDivFOp>::OpConversionPattern;

@@ -1524,11 +1524,70 @@ ReduceConverter::convertToTargetOp(triton::ReduceOp op,
   return success();
 }
 
+// VReduce accepts one value or a value/index pair. Split a tensor-valued
+// tuple only when result i combines exactly arguments i and i + arity.
+// A cross-component dependency (e.g. argmax or Welford) must stay intact.
+static bool matchIndependentReductions(triton::ReduceOp op,
+                                       SmallVectorImpl<Operation *> &combines) {
+  unsigned arity = op->getNumOperands();
+  Block *body = op.getBody();
+  auto yields = body->getTerminator()->getOperands();
+  if (arity < 2 || yields.size() != arity ||
+      body->getNumArguments() != 2 * arity ||
+      std::distance(body->begin(), body->end()) != arity + 1)
+    return false;
+
+  for (auto [i, result] : llvm::enumerate(yields)) {
+    Operation *combine = result.getDefiningOp();
+    if (!combine || combine->getBlock() != body ||
+        !isa<arith::AddFOp, arith::MulFOp, arith::AddIOp, arith::MulIOp>(
+            combine) ||
+        combine->getOperand(0) != body->getArgument(i) ||
+        combine->getOperand(1) != body->getArgument(i + arity))
+      return false;
+    auto type = dyn_cast<RankedTensorType>(op.getType(i));
+    if (!type || !type.hasStaticShape() ||
+        type.getElementType() != result.getType())
+      return false;
+    combines.push_back(combine);
+  }
+  return true;
+}
+
 LogicalResult ReduceConverter::convertToTargetOpExtended(
     triton::ReduceOp op, typename triton::ReduceOp::Adaptor adaptor,
     ConversionPatternRewriter &rewriter) const {
   auto loc = op.getLoc();
   auto operands = adaptor.getOperands();
+
+  SmallVector<Operation *> combines;
+  if (matchIndependentReductions(op, combines)) {
+    SmallVector<Value> results;
+    for (auto [i, input] : llvm::enumerate(operands)) {
+      auto type = cast<RankedTensorType>(op.getType(i));
+      Operation *combine = combines[i];
+      // Each component needs its own identity, e.g. (0, 1) for (sum, prod).
+      Value init =
+          getReductionBaseConstOp(rewriter, combine, type.getElementType());
+      Value empty = rewriter.create<tensor::EmptyOp>(loc, type.getShape(),
+                                                     type.getElementType());
+      Value filled =
+          rewriter.create<linalg::FillOp>(loc, init, empty).getResult(0);
+      auto reduced = rewriter.create<linalg::ReduceOp>(
+          loc, ValueRange{input}, ValueRange{filled},
+          SmallVector<int64_t>{adaptor.getAxis()},
+          [&](OpBuilder &builder, Location loc, ValueRange args) {
+            IRMapping mapping;
+            mapping.map(combine->getOperands(), args);
+            Operation *cloned = builder.clone(*combine, mapping);
+            builder.create<linalg::YieldOp>(loc, cloned->getResult(0));
+          });
+      results.push_back(reduced.getResult(0));
+    }
+    insertDebugNop(loc, rewriter);
+    rewriter.replaceOp(op, results);
+    return success();
+  }
 
   // BiShengIR's VReduce lowering only supports a single value input (or a
   // value/index pair).  A multi-input `tt.reduce`, such as Welford's

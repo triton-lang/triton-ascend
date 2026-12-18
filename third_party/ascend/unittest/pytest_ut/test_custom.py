@@ -215,54 +215,59 @@ def kernel_cube_address_space(a_ptr, b_ptr, out_ptr, n, BLOCK: tl.constexpr):
 # ============== Pytest tests ==============
 
 
+def _custom_lines(mlir: str, op_name: str):
+    # Match CustomOpV2 only (not custom_macro_v2) and the exact op name string.
+    quoted = f'"{op_name}"'
+    return [
+        line for line in mlir.splitlines()
+        if "hivm.hir.custom_v2" in line and quoted in line
+    ]
+
+
 def test_custom_op():
     """Test custom op compile to linalg MLIR."""
     mlir = compile_kernel(my_kernel, {"x_ptr": "*fp32", "y_ptr": "*fp32", "out_ptr": "*fp32", "n": "i32"},
                           {"BLOCK": 256})
     assert mlir and len(mlir) > 0
     assert "func.func @my_kernel(" in mlir
-    assert "hivm.hir.custom" in mlir
-    for line in mlir.splitlines():
-        if "hivm.hir.custom" in line:
-            # custom op name
-            assert '"my_custom_op"' in line
-            # All tt.ptr converted to memref.
-            assert "tt.ptr" not in line
-            # Required attributes are set.
-            assert "hivm.pipe = #hivm.pipe" in line
-            assert "hivm.tcore_type = #hivm.tcore_type" in line
-            assert "hivm.vf_mode = #hivm.vf_mode" in line
-            # Optional indexing map attribute should be attached.
-            assert "indexing_map = [" in line
-            # Tagged argument alignment info is attached as integer operand attr.
-            assert "align_dim = 1" in line
-            assert "align_dim = 0" in line
-            # All offset converted to int64.
-            assert 'i64, ' in line
-            assert 'i32, ' not in line
-            assert "iterator_types" in line
-            for iterator_name in (
-                    "parallel",
-                    "broadcast",
-                    "transpose",
-                    "reduction",
-                    "interleave",
-                    "deinterleave",
-                    "inverse",
-                    "pad",
-                    "concat",
-                    "gather",
-                    "cumulative",
-                    "opaque",
-            ):
-                assert iterator_name in line
-
-
-def _custom_lines(mlir: str, op_name: str):
-    # Match the MLIR string attribute exactly (avoid `my_custom_op` matching
-    # `my_custom_op_extra_buf`).
-    quoted = f'"{op_name}"'
-    return [line for line in mlir.splitlines() if "hivm.hir.custom" in line and quoted in line]
+    assert "hivm.hir.custom_v2" in mlir
+    lines = _custom_lines(mlir, "my_custom_op")
+    assert lines, "expected at least one hivm.hir.custom_v2 for my_custom_op"
+    for line in lines:
+        # All tt.ptr converted to memref.
+        assert "tt.ptr" not in line
+        # Required attributes are set.
+        assert "hivm.pipe = #hivm.pipe" in line
+        assert "hivm.tcore_type = #hivm.tcore_type" in line
+        assert "hivm.vf_mode = #hivm.vf_mode" in line
+        # V2: former outs folded into ins with outs_index + write memory_effects.
+        assert "outs_index" in line
+        assert "memory_effects = #hivm.memory_effect<write>" in line
+        assert "outs(" not in line
+        # Optional indexing map attribute should be attached.
+        assert "indexing_map = [" in line
+        # Tagged argument alignment info is attached as integer operand attr.
+        assert "align_dim = 1" in line
+        assert "align_dim = 0" in line
+        # All offset converted to int64.
+        assert 'i64, ' in line
+        assert 'i32, ' not in line
+        assert "iterator_types" in line
+        for iterator_name in (
+                "parallel",
+                "broadcast",
+                "transpose",
+                "reduction",
+                "interleave",
+                "deinterleave",
+                "inverse",
+                "pad",
+                "concat",
+                "gather",
+                "cumulative",
+                "opaque",
+        ):
+            assert iterator_name in line
 
 
 def test_custom_op_extra_buffers_mixed_scalar_types():
@@ -274,7 +279,7 @@ def test_custom_op_extra_buffers_mixed_scalar_types():
     )
     assert mlir and len(mlir) > 0
     lines = _custom_lines(mlir, "my_custom_op_extra_buf")
-    assert lines, "expected at least one hivm.hir.custom line for my_custom_op_extra_buf"
+    assert lines, "expected at least one hivm.hir.custom_v2 line for my_custom_op_extra_buf"
     line = lines[0]
     assert "extra_buffers_types" in line
     assert "extra_buffers_sizes" in line
@@ -294,7 +299,7 @@ def test_custom_op_extra_buffers_single_buffer():
     )
     assert mlir and len(mlir) > 0
     lines = _custom_lines(mlir, "my_custom_op_extra_buf_single_buf")
-    assert lines, "expected at least one hivm.hir.custom line for my_custom_op_extra_buf_single_buf"
+    assert lines, "expected at least one hivm.hir.custom_v2 line for my_custom_op_extra_buf_single_buf"
     line = lines[0]
     assert "extra_buffers_types" in line
     assert "extra_buffers_sizes" in line
@@ -343,7 +348,7 @@ def test_custom_op_cube_with_data_layout():
     )
     assert mlir and len(mlir) > 0
     lines = _custom_lines(mlir, "my_custom_op_cube_data_layout")
-    assert lines, "expected at least one hivm.hir.custom line for my_custom_op_cube_data_layout"
+    assert lines, "expected at least one hivm.hir.custom_v2 line for my_custom_op_cube_data_layout"
     line = lines[0]
     # Check that data_layout attribute is present
     assert "data_layout" in line
@@ -360,7 +365,7 @@ def test_custom_op_cube_with_address_space():
     )
     assert mlir and len(mlir) > 0
     lines = _custom_lines(mlir, "my_custom_op_cube_address_space")
-    assert lines, "expected at least one hivm.hir.custom line for my_custom_op_cube_address_space"
+    assert lines, "expected at least one hivm.hir.custom_v2 line for my_custom_op_cube_address_space"
     line = lines[0]
     # Check that address_space attribute is present
     assert "address_space" in line

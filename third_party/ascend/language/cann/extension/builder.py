@@ -85,6 +85,7 @@ def setup_unified_builder(main_builder, ascend_builder):
         'get_core_type_attr',
         'get_pipe_attr',
         'get_vf_mode_attr',
+        'get_memory_effect_attr',
         'get_iterator_types_attr',
         'get_int_attr',
         'get_type_array_attr',

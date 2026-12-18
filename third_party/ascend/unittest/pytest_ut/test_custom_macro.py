@@ -80,7 +80,10 @@ def my_macro_sync_kernel(x_ptr, y_ptr, out_ptr, n, BLOCK: tl.constexpr):
 
 def _custom_macro_lines(mlir: str, op_name: str):
     quoted = f'"{op_name}"'
-    return [line for line in mlir.splitlines() if "hivm.hir.custom_macro" in line and quoted in line]
+    return [
+        line for line in mlir.splitlines()
+        if "hivm.hir.custom_macro_v2" in line and quoted in line
+    ]
 
 
 def test_custom_macro_op_lowers_to_custom_macro():
@@ -92,16 +95,19 @@ def test_custom_macro_op_lowers_to_custom_macro():
     assert mlir and len(mlir) > 0
     assert "func.func @my_macro_kernel(" in mlir
     lines = _custom_macro_lines(mlir, "my_custom_macro_op")
-    assert lines, "expected hivm.hir.custom_macro for my_custom_macro_op"
+    assert lines, "expected hivm.hir.custom_macro_v2 for my_custom_macro_op"
     for line in lines:
-        assert "hivm.hir.custom_macro" in line
-        assert "hivm.hir.custom " not in line
+        assert "hivm.hir.custom_macro_v2" in line
+        assert "hivm.hir.custom_v2" not in line
         assert "hivm.pipe_in = #hivm.pipe<PIPE_MTE2>" in line
         assert "hivm.pipe_out = #hivm.pipe<PIPE_V>" in line
         assert "hivm.tcore_type = #hivm.tcore_type<VECTOR>" in line
         assert "hivm.vf_mode = #hivm.vf_mode<SIMD>" in line
         assert "indexing_map = [" in line
         assert "hivm.pipe = #hivm.pipe" not in line
+        assert "outs_index" in line
+        assert "memory_effects = #hivm.memory_effect<write>" in line
+        assert "outs(" not in line
 
 
 def test_custom_macro_op_sync_event_slots():
@@ -112,7 +118,7 @@ def test_custom_macro_op_sync_event_slots():
     )
     assert mlir and len(mlir) > 0
     lines = _custom_macro_lines(mlir, "my_custom_macro_sync_op")
-    assert lines, "expected hivm.hir.custom_macro for my_custom_macro_sync_op"
+    assert lines, "expected hivm.hir.custom_macro_v2 for my_custom_macro_sync_op"
     line = lines[0]
     assert "hivm.pipe_in = #hivm.pipe<PIPE_MTE2>" in line
     assert "hivm.pipe_out = #hivm.pipe<PIPE_V>" in line
@@ -122,7 +128,9 @@ def test_custom_macro_op_sync_event_slots():
     assert "#hivm.sync_event_slot<#hivm.pipe<PIPE_MTE2>, #hivm.pipe<PIPE_MTE1>, wait, <EVENT_ID1>>" in line
     assert "#hivm.sync_event_slot<#hivm.pipe<PIPE_M>, #hivm.pipe<PIPE_MTE2>, set>" in line
     assert "ins(%" in line and ": tensor<256xf32>" in line
-    assert "outs(%" in line
+    assert "outs_index" in line
+    assert "memory_effects = #hivm.memory_effect<write>" in line
+    assert "outs(" not in line
 
 
 def test_custom_macro_op_does_not_emit_single_pipe_attr():

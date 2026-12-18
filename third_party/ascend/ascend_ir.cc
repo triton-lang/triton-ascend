@@ -76,6 +76,54 @@ MLIRContext *resolveContext(const py::object &contextObj) {
       "ascend_ir.load_dialects(context) first.");
 }
 
+/// Build arg_attrs for CustomOpV2 / CustomMacroOpV2. Former outs are folded
+/// into the input prefix; default their memory_effects to write when unset.
+static void setCustomOpV2ArgAttrs(OpBuilder &builder, Operation *op,
+                                  size_t numInputsBeforeOuts, size_t numOuts,
+                                  const std::vector<py::dict> &arg_attrs) {
+  const size_t numOperands = op->getNumOperands();
+  const size_t numDicts =
+      std::max(arg_attrs.size(), static_cast<size_t>(numOperands));
+  SmallVector<Attribute> dictAttrs(numDicts);
+  Attribute emptyDict = builder.getDictionaryAttr({});
+  StringAttr memEffectsKey =
+      builder.getStringAttr(hivm::CustomOpV2::kMemoryEffectsAttrName);
+  Attribute writeEffect =
+      hivm::MemoryEffectAttr::get(builder.getContext(), hivm::MemoryEffect::WRITE);
+
+  for (size_t idx = 0; idx < numDicts; ++idx) {
+    llvm::SmallVector<NamedAttribute> namedAttrs;
+    if (idx < arg_attrs.size() && !arg_attrs[idx].is_none()) {
+      for (const auto &attr : arg_attrs[idx]) {
+        std::string attr_name = py::cast<std::string>(attr.first);
+        Attribute attr_value = py::cast<Attribute>(attr.second);
+        namedAttrs.push_back(
+            NamedAttribute(builder.getStringAttr(attr_name), attr_value));
+      }
+    }
+    // Former outs (trailing inputs) default to write when not specified.
+    if (idx >= numInputsBeforeOuts && idx < numInputsBeforeOuts + numOuts) {
+      bool hasMemEffects = llvm::any_of(namedAttrs, [&](NamedAttribute na) {
+        return na.getName() == memEffectsKey;
+      });
+      if (!hasMemEffects)
+        namedAttrs.push_back(NamedAttribute(memEffectsKey, writeEffect));
+    }
+    dictAttrs[idx] =
+        namedAttrs.empty() ? emptyDict : builder.getDictionaryAttr(namedAttrs);
+  }
+  op->setAttr("arg_attrs", builder.getArrayAttr(dictAttrs));
+
+  if (numOuts == 0)
+    return;
+  SmallVector<int64_t, 4> outsIndex;
+  outsIndex.reserve(numOuts);
+  for (size_t i = 0; i < numOuts; ++i)
+    outsIndex.push_back(static_cast<int64_t>(numInputsBeforeOuts + i));
+  op->setAttr(hivm::CustomOpV2::kOutsIndexAttrName,
+              builder.getDenseI64ArrayAttr(outsIndex));
+}
+
 struct ModeAndPipes {
   hivm::SyncBlockModeAttr modeAttr = {};
   hivm::PipeAttr cubePipe = {};
@@ -592,6 +640,12 @@ void init_ascend_ir(py::module &&m) {
       .value("nZ", hivm::DataLayout::nZ)
       .value("zN", hivm::DataLayout::zN)
       .value("Fractal", hivm::DataLayout::Fractal)
+      .export_values();
+
+  py::enum_<hivm::MemoryEffect>(m, "MemoryEffect", py::module_local())
+      .value("READ", hivm::MemoryEffect::READ)
+      .value("WRITE", hivm::MemoryEffect::WRITE)
+      .value("READ_WRITE", hivm::MemoryEffect::READ_WRITE)
       .export_values();
 
   m.def("load_dialects", [](MLIRContext &context) {
@@ -1282,6 +1336,12 @@ void init_ascend_ir(py::module &&m) {
             auto *ctx = self.getBuilder().getContext();
             return hivm::DataLayoutAttr::get(ctx, layout);
           })
+      .def("get_memory_effect_attr",
+           [](AscendNPUIROpBuilder &self,
+              hivm::MemoryEffect effect) -> Attribute {
+             return hivm::MemoryEffectAttr::get(self.getBuilder().getContext(),
+                                                effect);
+           })
       .def("get_iterator_types_attr",
            [](AscendNPUIROpBuilder &self,
               const std::vector<hivm::IteratorType> &array) {
@@ -1437,55 +1497,23 @@ void init_ascend_ir(py::module &&m) {
               const py::dict &attrs, const std::vector<Value> &ins,
               const std::vector<Value> &outs,
               const std::vector<py::dict> &arg_attrs) -> std::vector<Value> {
-             ValueRange inputs{ins};
-             ValueRange outputs{outs};
-             ValueRange temp_buffers{};
-             // An out that is already a buffer is written in place, so a result
-             // would only hand back that same buffer. Keeping it makes the
-             // library call return a memref, which reaches the template as an
-             // sret pointer ahead of the real arguments and shifts every one of
-             // them by a position. Tensor outs still need the result;
-             // bufferization folds it away later.
-             const bool bufferSemantics =
-                 !outs.empty() && llvm::all_of(outs, [](Value v) {
-                   return isa<MemRefType>(v.getType());
-                 });
-             TypeRange res_types =
-                 bufferSemantics ? TypeRange{} : TypeRange{outputs};
-             auto op = self.create<hivm::CustomOp>(res_types, name, inputs,
-                                                   outputs, temp_buffers);
+             // V2: fold former outs into inputs; always yield SSA results.
+             SmallVector<Value> allInputs(ins.begin(), ins.end());
+             allInputs.append(outs.begin(), outs.end());
+             SmallVector<Type> resTypes;
+             resTypes.reserve(outs.size());
+             for (Value out : outs)
+               resTypes.push_back(out.getType());
+             // Convenience builder is (name, resultTypes, inputs).
+             auto op = self.create<hivm::CustomOpV2>(
+                 name, TypeRange(resTypes), ValueRange(allInputs));
              for (auto &attr : attrs) {
                std::string attr_name = py::cast<std::string>(attr.first);
                Attribute attr_value = py::cast<Attribute>(attr.second);
                op->setAttr(attr_name, attr_value);
              }
-
-             SmallVector<Attribute> dictAttrs(arg_attrs.size());
-             Attribute emptyDict = self.getBuilder().getDictionaryAttr({});
-             for (const auto &[idx, attrs] : llvm::enumerate(arg_attrs)) {
-               if (idx >= op.getNumOperands())
-                 continue;
-
-               if (attrs.is_none()) {
-                 dictAttrs[idx] = emptyDict;
-                 continue;
-               }
-
-               llvm::SmallVector<NamedAttribute> namedAttrs;
-               for (const auto &attr : attrs) {
-                 std::string attr_name = py::cast<std::string>(attr.first);
-                 Attribute attr_value = py::cast<Attribute>(attr.second);
-                 namedAttrs.push_back(NamedAttribute(
-                     self.getBuilder().getStringAttr(attr_name), attr_value));
-               }
-
-               dictAttrs[idx] = self.getBuilder().getDictionaryAttr(namedAttrs);
-             }
-
-             ArrayAttr arg_attrs_array =
-                 self.getBuilder().getArrayAttr(dictAttrs);
-             op->setAttr("arg_attrs", arg_attrs_array);
-
+             setCustomOpV2ArgAttrs(self.getBuilder(), op.getOperation(),
+                                   ins.size(), outs.size(), arg_attrs);
              auto results = op->getResults();
              return std::vector<Value>(results.begin(), results.end());
            })
@@ -1494,45 +1522,23 @@ void init_ascend_ir(py::module &&m) {
               const py::dict &attrs, const std::vector<Value> &ins,
               const std::vector<Value> &outs,
               const std::vector<py::dict> &arg_attrs) -> std::vector<Value> {
-             ValueRange inputs{ins};
-             ValueRange outputs{outs};
-             ValueRange temp_buffers{};
-             ValueRange syncArgs{};
-             TypeRange res_types{outputs};
-             auto op = self.create<hivm::CustomMacroOp>(
-                 res_types, name, inputs, outputs, temp_buffers, syncArgs);
+             // V2: fold former outs into inputs; always yield SSA results.
+             SmallVector<Value> allInputs(ins.begin(), ins.end());
+             allInputs.append(outs.begin(), outs.end());
+             SmallVector<Type> resTypes;
+             resTypes.reserve(outs.size());
+             for (Value out : outs)
+               resTypes.push_back(out.getType());
+             // Convenience builder is (name, resultTypes, inputs).
+             auto op = self.create<hivm::CustomMacroOpV2>(
+                 name, TypeRange(resTypes), ValueRange(allInputs));
              for (auto &attr : attrs) {
                std::string attr_name = py::cast<std::string>(attr.first);
                Attribute attr_value = py::cast<Attribute>(attr.second);
                op->setAttr(attr_name, attr_value);
              }
-
-             SmallVector<Attribute> dictAttrs(arg_attrs.size());
-             Attribute emptyDict = self.getBuilder().getDictionaryAttr({});
-             for (const auto &[idx, attrs] : llvm::enumerate(arg_attrs)) {
-               if (idx >= op.getNumOperands())
-                 continue;
-
-               if (attrs.is_none()) {
-                 dictAttrs[idx] = emptyDict;
-                 continue;
-               }
-
-               llvm::SmallVector<NamedAttribute> namedAttrs;
-               for (const auto &attr : attrs) {
-                 std::string attr_name = py::cast<std::string>(attr.first);
-                 Attribute attr_value = py::cast<Attribute>(attr.second);
-                 namedAttrs.push_back(NamedAttribute(
-                     self.getBuilder().getStringAttr(attr_name), attr_value));
-               }
-
-               dictAttrs[idx] = self.getBuilder().getDictionaryAttr(namedAttrs);
-             }
-
-             ArrayAttr arg_attrs_array =
-                 self.getBuilder().getArrayAttr(dictAttrs);
-             op->setAttr("arg_attrs", arg_attrs_array);
-
+             setCustomOpV2ArgAttrs(self.getBuilder(), op.getOperation(),
+                                   ins.size(), outs.size(), arg_attrs);
              auto results = op->getResults();
              return std::vector<Value>(results.begin(), results.end());
            })

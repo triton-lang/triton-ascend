@@ -1330,6 +1330,7 @@ bool checkStructureAnnotated(Operation *op, RewriterBase &rewriter) {
 
 bool isDistributedTypeCustomOp(Operation *op) {
   return op->hasAttr("hivm.is_distributed") &&
-         (llvm::isa<hivm::CustomOp>(op) || llvm::isa<hivm::CustomMacroOp>(op));
+         (llvm::isa<hivm::CustomOp, hivm::CustomMacroOp, hivm::CustomOpV2,
+                    hivm::CustomMacroOpV2>(op));
 }
 } // namespace mlir

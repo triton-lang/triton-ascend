@@ -307,6 +307,15 @@ public:
                                         hivm::CustomMacroOp::Adaptor &adaptor,
                                         ConversionPatternRewriter &rewriter);
 
+  static void rewriteStructuredCustomOp(hivm::CustomOpV2 op,
+                                        hivm::CustomOpV2::Adaptor &adaptor,
+                                        ConversionPatternRewriter &rewriter);
+
+  static void
+  rewriteStructuredCustomOp(hivm::CustomMacroOpV2 op,
+                            hivm::CustomMacroOpV2::Adaptor &adaptor,
+                            ConversionPatternRewriter &rewriter);
+
   static void rewriteStructuredCustomOp(Operation *op,
                                         ConversionPatternRewriter &rewriter);
 

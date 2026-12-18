@@ -300,6 +300,45 @@ def _make_address_space_attrs(op, builder, arg_attrs):
         arg_attrs[arg_idx][name] = builder.get_target_attribute(space_value)
 
 
+def _memory_effect_value(effect):
+    if isinstance(effect, core.MemoryEffect):
+        return effect.value
+    if isinstance(effect, str):
+        mapping = {
+            'read': core.MemoryEffect.Read,
+            'write': core.MemoryEffect.Write,
+            'read_write': core.MemoryEffect.ReadWrite,
+        }
+        assert effect in mapping, (
+            "memory_effect must be 'read', 'write', or 'read_write'")
+        return mapping[effect].value
+    return effect
+
+
+def _make_memory_effect_attrs(op, builder, arg_attrs):
+    # memory_effect maps an argument name or index to read, write, or
+    # read_write. Emitted as V2 arg_attrs key ``memory_effects``. Former outs
+    # folded into ins also get write by default in the C++ binding.
+    name = 'memory_effect'
+    ir_key = 'memory_effects'
+    if not hasattr(op, name):
+        return
+
+    param_names = list(op.signature.parameters.keys()) if hasattr(op, "signature") else []
+
+    for arg, effect in op.memory_effect.items():
+        effect_value = _memory_effect_value(effect)
+        if isinstance(arg, str) and arg in param_names:
+            arg_idx = param_names.index(arg)
+        elif isinstance(arg, int):
+            arg_idx = arg
+        else:
+            assert False, f"{name}'s keys should be string or int"
+        assert 0 <= arg_idx < len(arg_attrs), (
+            f"{name} index {arg_idx} is outside arg_attrs")
+        arg_attrs[arg_idx][ir_key] = builder.get_memory_effect_attr(effect_value)
+
+
 def _make_arg_attrs(op, builder):
     num_args = len(op.signature.parameters) if hasattr(op, "signature") else 0
     arg_attrs = [{} for _ in range(num_args)]
@@ -309,6 +348,7 @@ def _make_arg_attrs(op, builder):
     if op.core == core.CORE.CUBE:
         _make_data_layout_attrs(op, builder, arg_attrs)
         _make_address_space_attrs(op, builder, arg_attrs)
+    _make_memory_effect_attrs(op, builder, arg_attrs)
 
     return arg_attrs
 
@@ -475,8 +515,7 @@ def custom_semantic(name: str, *args, _semantic=None, **kwargs):
         res = _semantic.builder.create_custom_macro_op(name, attrs, inputs, outputs, arg_attrs)
     else:
         res = _semantic.builder.create_custom_op(name, attrs, inputs, outputs, arg_attrs)
-    # Results with same types as outputs. A buffer out is written in place and
-    # the op yields nothing, so there is nothing to rewrap.
+    # V2 always yields SSA results typed like the former outs (folded into ins).
     res_types = [out.type for out in outs][:len(res)]
     return _to_result(res, res_types)
 

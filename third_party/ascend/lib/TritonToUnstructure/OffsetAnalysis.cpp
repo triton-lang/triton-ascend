@@ -1725,6 +1725,10 @@ void parseStructuredCustomOp(Operation *op, const Location &loc,
     parseStructuredCustomOpImpl(customOp, loc, rewriter, offsetMap, resultIdx);
   } else if (auto macroOp = dyn_cast<hivm::CustomMacroOp>(op)) {
     parseStructuredCustomOpImpl(macroOp, loc, rewriter, offsetMap, resultIdx);
+  } else if (auto customOp = dyn_cast<hivm::CustomOpV2>(op)) {
+    parseStructuredCustomOpImpl(customOp, loc, rewriter, offsetMap, resultIdx);
+  } else if (auto macroOp = dyn_cast<hivm::CustomMacroOpV2>(op)) {
+    parseStructuredCustomOpImpl(macroOp, loc, rewriter, offsetMap, resultIdx);
   } else {
     llvm_unreachable("expected hivm custom op");
   }

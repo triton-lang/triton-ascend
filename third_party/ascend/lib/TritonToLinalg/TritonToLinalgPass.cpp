@@ -448,21 +448,26 @@ public:
         failed(convertOperands(op.getTempBuffers(), adaptor.getTempBuffers(),
                                tempBuffers)))
       return failure();
-    bool distributed = isDistributedTypeCustomOp(op);
-    for (auto [original, converted] :
-         llvm::zip_equal(op.getOutputs(), adaptor.getOutputs())) {
-      auto tensor = dyn_cast<RankedTensorType>(original.getType());
-      if (distributed && tensor &&
-          isa<triton::PointerType>(tensor.getElementType()))
-        continue;
-      if (isPointer(original.getType())) {
-        auto value = materializeMemoryPointer(original, converted, pointerInfos,
-                                              rewriter);
-        if (failed(value))
-          return failure();
-        outputs.push_back(*value);
-      } else {
-        outputs.push_back(converted);
+    constexpr bool isV2 =
+        std::is_same_v<CustomOpT, hivm::CustomOpV2> ||
+        std::is_same_v<CustomOpT, hivm::CustomMacroOpV2>;
+    if constexpr (!isV2) {
+      bool distributed = isDistributedTypeCustomOp(op);
+      for (auto [original, converted] :
+           llvm::zip_equal(op.getOutputs(), adaptor.getOutputs())) {
+        auto tensor = dyn_cast<RankedTensorType>(original.getType());
+        if (distributed && tensor &&
+            isa<triton::PointerType>(tensor.getElementType()))
+          continue;
+        if (isPointer(original.getType())) {
+          auto value = materializeMemoryPointer(original, converted,
+                                                pointerInfos, rewriter);
+          if (failed(value))
+            return failure();
+          outputs.push_back(*value);
+        } else {
+          outputs.push_back(converted);
+        }
       }
     }
     SmallVector<Type> types;
@@ -478,13 +483,22 @@ public:
       types.push_back(type);
     }
     CustomOpT replacement;
-    if constexpr (std::is_same_v<CustomOpT, hivm::CustomMacroOp>)
+    if constexpr (std::is_same_v<CustomOpT, hivm::CustomMacroOpV2>) {
+      replacement = rewriter.create<CustomOpT>(
+          op.getLoc(), types, op.getName(), inputs, tempBuffers,
+          adaptor.getSyncRelatedArgs(), /*no_side_effect=*/false);
+    } else if constexpr (std::is_same_v<CustomOpT, hivm::CustomOpV2>) {
+      replacement = rewriter.create<CustomOpT>(
+          op.getLoc(), types, op.getName(), inputs, tempBuffers,
+          /*no_side_effect=*/false);
+    } else if constexpr (std::is_same_v<CustomOpT, hivm::CustomMacroOp>) {
       replacement = rewriter.create<CustomOpT>(op.getLoc(), types, op.getName(),
                                                inputs, outputs, tempBuffers,
                                                adaptor.getSyncRelatedArgs());
-    else
+    } else {
       replacement = rewriter.create<CustomOpT>(op.getLoc(), types, op.getName(),
                                                inputs, outputs, tempBuffers);
+    }
     auto segments = replacement->getAttr("operandSegmentSizes");
     replacement->setAttrs(op->getAttrs());
     replacement->setAttr("operandSegmentSizes", segments);
@@ -583,10 +597,14 @@ static bool isCustomOpOperandTypesLegal(TypeRange types) {
 }
 
 static bool isSIMTOp(Operation *op) {
-  if (auto custom_op = dyn_cast<hivm::CustomOp>(op)) {
-    return custom_op.getCoreType() == hivm::TCoreType::VECTOR &&
-           custom_op.getVFMode() == hivm::VFMode::SIMT;
-  }
+  auto isSimtCustom = [](auto customOp) {
+    return customOp.getCoreType() == hivm::TCoreType::VECTOR &&
+           customOp.getVFMode() == hivm::VFMode::SIMT;
+  };
+  if (auto custom_op = dyn_cast<hivm::CustomOp>(op))
+    return isSimtCustom(custom_op);
+  if (auto custom_op = dyn_cast<hivm::CustomOpV2>(op))
+    return isSimtCustom(custom_op);
 
   if (isa<triton::GatherOp>(op) && compileOn91095Flag) {
     return true;
@@ -627,22 +645,21 @@ static bool isSIMTOp(Operation *op) {
 // use this module-wide CUBE requirement, as does the final mix_mode attribute.
 static bool collectCubeRequirements(ModuleOp moduleOp) {
   bool existDot = false;
-  moduleOp.walk([&](hivm::CustomOp customOp) {
+  auto walkCubeCustom = [&](auto customOp) -> WalkResult {
     if (customOp.getCoreType() == hivm::TCoreType::CUBE_AND_VECTOR ||
         customOp.getCoreType() == hivm::TCoreType::CUBE) {
       existDot = true;
       return WalkResult::interrupt();
     }
     return WalkResult::advance();
-  });
-  moduleOp.walk([&](hivm::CustomMacroOp customMacroOp) {
-    if (customMacroOp.getCoreType() == hivm::TCoreType::CUBE_AND_VECTOR ||
-        customMacroOp.getCoreType() == hivm::TCoreType::CUBE) {
-      existDot = true;
-      return WalkResult::interrupt();
-    }
-    return WalkResult::advance();
-  });
+  };
+  moduleOp.walk([&](hivm::CustomOp customOp) { return walkCubeCustom(customOp); });
+  moduleOp.walk(
+      [&](hivm::CustomMacroOp op) { return walkCubeCustom(op); });
+  moduleOp.walk(
+      [&](hivm::CustomOpV2 op) { return walkCubeCustom(op); });
+  moduleOp.walk(
+      [&](hivm::CustomMacroOpV2 op) { return walkCubeCustom(op); });
   moduleOp.walk([&](Operation *op) {
     if (isa<triton::DotOp, triton::DotScaledOp, triton::ascend::DotOp,
             hfusion::Conv1DOp, hfusion::Conv2DOp>(op)) {
@@ -1201,6 +1218,13 @@ static void addMemoryConversionLegalities(ConversionTarget &target,
   target.addDynamicallyLegalOp<hivm::CustomMacroOp>([](hivm::CustomMacroOp op) {
     return isCustomOpOperandTypesLegal(op->getOperandTypes());
   });
+  target.addDynamicallyLegalOp<hivm::CustomOpV2>([](hivm::CustomOpV2 op) {
+    return isCustomOpOperandTypesLegal(op->getOperandTypes());
+  });
+  target.addDynamicallyLegalOp<hivm::CustomMacroOpV2>(
+      [](hivm::CustomMacroOpV2 op) {
+        return isCustomOpOperandTypesLegal(op->getOperandTypes());
+      });
   target.addDynamicallyLegalOp<arith::SelectOp>([](arith::SelectOp op) {
     return !TTOpConverters::isScalarPointerSelect(op);
   });
@@ -1867,9 +1891,11 @@ void TritonToLinalgPass::populateTritonToLinalgConversionPatterns(
     patterns.add<TTOpConverters::HistogramConverter>(patterns.getContext());
   }
 
-  // Add convert pattern for structured custom ops.
+  // Add convert pattern for structured custom ops (V1 DPS and V2 non-DPS).
   patterns.add<StructuredCustomOpConverter<hivm::CustomOp>,
-               StructuredCustomOpConverter<hivm::CustomMacroOp>>(
+               StructuredCustomOpConverter<hivm::CustomMacroOp>,
+               StructuredCustomOpConverter<hivm::CustomOpV2>,
+               StructuredCustomOpConverter<hivm::CustomMacroOpV2>>(
       patterns.getContext(), pointerInfos);
 
   if (!this->namedOps) {

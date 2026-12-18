@@ -1302,11 +1302,25 @@ parseStructuredCustomOpImpl(CustomOpT op, BlockData &data, const Location &loc,
 }
 
 template <typename CustomOpT>
+constexpr bool isCustomOpV2Family =
+    std::is_same_v<CustomOpT, hivm::CustomOpV2> ||
+    std::is_same_v<CustomOpT, hivm::CustomMacroOpV2>;
+
+template <typename CustomOpT>
 CustomOpT createRewrittenStructuredCustomOp(
     ConversionPatternRewriter &rewriter, Location loc,
     llvm::ArrayRef<Type> resultTypes, CustomOpT op,
     typename CustomOpT::Adaptor &adaptor, ValueRange newOutputs) {
-  if constexpr (std::is_same_v<CustomOpT, hivm::CustomMacroOp>) {
+  if constexpr (std::is_same_v<CustomOpT, hivm::CustomMacroOpV2>) {
+    return rewriter.create<hivm::CustomMacroOpV2>(
+        loc, resultTypes, op.getName(), adaptor.getInputs(),
+        adaptor.getTempBuffers(), adaptor.getSyncRelatedArgs(),
+        /*no_side_effect=*/false);
+  } else if constexpr (std::is_same_v<CustomOpT, hivm::CustomOpV2>) {
+    return rewriter.create<hivm::CustomOpV2>(
+        loc, resultTypes, op.getName(), adaptor.getInputs(),
+        adaptor.getTempBuffers(), /*no_side_effect=*/false);
+  } else if constexpr (std::is_same_v<CustomOpT, hivm::CustomMacroOp>) {
     return rewriter.create<hivm::CustomMacroOp>(
         loc, resultTypes, op.getName(), adaptor.getInputs(), newOutputs,
         adaptor.getTempBuffers(), adaptor.getSyncRelatedArgs());
@@ -1326,12 +1340,14 @@ void rewriteStructuredCustomOpImpl(CustomOpT op,
     rewriter.setInsertionPoint(op);
     auto loc = op.getLoc();
     llvm::SmallVector<Value> newOutputs;
-    for (auto out : op.getOutputs()) {
-      auto tensorTy = llvm::cast<RankedTensorType>(out.getType());
-      if (llvm::isa<triton::PointerType>(tensorTy.getElementType())) {
-        continue;
+    if constexpr (!isCustomOpV2Family<CustomOpT>) {
+      for (auto out : op.getOutputs()) {
+        auto tensorTy = llvm::cast<RankedTensorType>(out.getType());
+        if (llvm::isa<triton::PointerType>(tensorTy.getElementType())) {
+          continue;
+        }
+        newOutputs.emplace_back(rewriter.getRemappedValue(out));
       }
-      newOutputs.emplace_back(rewriter.getRemappedValue(out));
     }
     llvm::SmallVector<Type> resultTypes;
     for (auto ty : op->getResultTypes()) {
@@ -1360,8 +1376,11 @@ void rewriteStructuredCustomOpImpl(CustomOpT op,
   } else {
     SmallVector<Type> resultTypes(op->getResultTypes().begin(),
                                   op->getResultTypes().end());
+    ValueRange outs = {};
+    if constexpr (!isCustomOpV2Family<CustomOpT>)
+      outs = adaptor.getOutputs();
     auto newOp = createRewrittenStructuredCustomOp(
-        rewriter, op.getLoc(), resultTypes, op, adaptor, adaptor.getOutputs());
+        rewriter, op.getLoc(), resultTypes, op, adaptor, outs);
     auto operandSegmentSizesAttr = newOp->getAttr("operandSegmentSizes");
     newOp->setAttrs(op->getAttrs());
     newOp->setAttr("operandSegmentSizes", operandSegmentSizesAttr);
@@ -1382,6 +1401,18 @@ void BlockDataParser::rewriteStructuredCustomOp(
   rewriteStructuredCustomOpImpl(op, adaptor, rewriter);
 }
 
+void BlockDataParser::rewriteStructuredCustomOp(
+    hivm::CustomOpV2 op, hivm::CustomOpV2::Adaptor &adaptor,
+    ConversionPatternRewriter &rewriter) {
+  rewriteStructuredCustomOpImpl(op, adaptor, rewriter);
+}
+
+void BlockDataParser::rewriteStructuredCustomOp(
+    hivm::CustomMacroOpV2 op, hivm::CustomMacroOpV2::Adaptor &adaptor,
+    ConversionPatternRewriter &rewriter) {
+  rewriteStructuredCustomOpImpl(op, adaptor, rewriter);
+}
+
 LogicalResult BlockDataParser::parseStructuredCustomOp(
     Operation *op, BlockData &data, const Location &loc,
     ConversionPatternRewriter &rewriter,
@@ -1390,6 +1421,12 @@ LogicalResult BlockDataParser::parseStructuredCustomOp(
     return parseStructuredCustomOpImpl(customOp, data, loc, rewriter, known,
                                        resultIdx);
   } else if (auto macroOp = dyn_cast<hivm::CustomMacroOp>(op)) {
+    return parseStructuredCustomOpImpl(macroOp, data, loc, rewriter, known,
+                                       resultIdx);
+  } else if (auto customOp = dyn_cast<hivm::CustomOpV2>(op)) {
+    return parseStructuredCustomOpImpl(customOp, data, loc, rewriter, known,
+                                       resultIdx);
+  } else if (auto macroOp = dyn_cast<hivm::CustomMacroOpV2>(op)) {
     return parseStructuredCustomOpImpl(macroOp, data, loc, rewriter, known,
                                        resultIdx);
   }
@@ -1403,6 +1440,12 @@ void BlockDataParser::rewriteStructuredCustomOp(
     rewriteStructuredCustomOpImpl(customOp, adaptor, rewriter);
   } else if (auto macroOp = dyn_cast<hivm::CustomMacroOp>(op)) {
     hivm::CustomMacroOp::Adaptor adaptor(macroOp);
+    rewriteStructuredCustomOpImpl(macroOp, adaptor, rewriter);
+  } else if (auto customOp = dyn_cast<hivm::CustomOpV2>(op)) {
+    hivm::CustomOpV2::Adaptor adaptor(customOp);
+    rewriteStructuredCustomOpImpl(customOp, adaptor, rewriter);
+  } else if (auto macroOp = dyn_cast<hivm::CustomMacroOpV2>(op)) {
+    hivm::CustomMacroOpV2::Adaptor adaptor(macroOp);
     rewriteStructuredCustomOpImpl(macroOp, adaptor, rewriter);
   } else {
     llvm_unreachable("expected hivm custom op");

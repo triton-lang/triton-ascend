@@ -1065,6 +1065,29 @@ void init_ascend_ir(py::module &&m) {
                  resType, src, index, bound_val, dim_val, srcStride, endOffset,
                  startOffset, other.value_or(Value()));
            })
+      .def("create_embedding_gather",
+           [](AscendNPUIROpBuilder &self, Value &src, Value &index,
+              const int64_t indexBoundary, const int64_t blockSize,
+              std::vector<Value> &offsets, std::vector<Value> &numels)
+              -> Value {
+             auto elemTy =
+                 cast<triton::PointerType>(src.getType()).getPointeeType();
+             auto idxTy = cast<RankedTensorType>(index.getType());
+             // bound / blksiz / offsets / numels follow the index scalar type
+             // (the embedding_gather template ABI).
+             Type scalarTy = idxTy.getElementType();
+             auto makeConst = [&](int64_t value) {
+               return self.create<arith::ConstantIntOp>(scalarTy, value);
+             };
+             std::vector<int64_t> retShape(idxTy.getShape().begin(),
+                                           idxTy.getShape().end());
+             retShape.push_back(blockSize);
+             auto resType = RankedTensorType::get(retShape, elemTy);
+
+             return self.create<triton::ascend::EmbeddingGatherOp>(
+                 resType, src, index, makeConst(indexBoundary),
+                 makeConst(blockSize), offsets, numels);
+           })
       .def("create_scatter_ub_to_out",
            [](AscendNPUIROpBuilder &self, Value &ptr, Value &value,
               Value &index, const int64_t indexBoundary, const int32_t dim,

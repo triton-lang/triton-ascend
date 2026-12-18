@@ -1203,10 +1203,18 @@ index 582cd876c..034fe0f87 100644
  @core._tensor_member_fn
  def exp(x, _semantic=None):
 diff --git a/python/triton/language/semantic.py b/python/triton/language/semantic.py
-index 42bf7024f..5bdd17f45 100644
+index 42bf7024f..57ff0713e 100644
 --- a/python/triton/language/semantic.py
 +++ b/python/triton/language/semantic.py
-@@ -66,6 +66,8 @@ class TritonSemantic(Generic[TensorTy]):
+@@ -4,6 +4,7 @@ import warnings
+ from typing import List, Optional, Sequence, Tuple, TypeVar, Generic, Type
+ import numbers
+
++from triton.backends.ascend.knobs import BOOL_I1_ENABLED
+ from triton.runtime import driver
+
+ from .._C.libtriton import ir
+@@ -66,6 +67,8 @@ class TritonSemantic(Generic[TensorTy]):
  
      def computation_type_impl(self, a_ty: tl.dtype, a_is_scalar: bool, b_ty: tl.dtype, b_is_scalar: bool,
                                div_or_mod: bool) -> tl.dtype:
@@ -1215,7 +1223,7 @@ index 42bf7024f..5bdd17f45 100644
          # 0) For scalars we follow semantics similar to PyTorch, namely:
          # - If the scalar is of a lower or equal kind (bool < uint < int < fp),
          #   it doesn't participate in the promotion
-@@ -210,16 +212,24 @@ class TritonSemantic(Generic[TensorTy]):
+@@ -210,16 +213,24 @@ class TritonSemantic(Generic[TensorTy]):
          rhs_sca_ty = rhs.type.scalar
          assert lhs_sca_ty == rhs_sca_ty
          assert lhs_sca_ty.is_int()
@@ -1250,7 +1258,7 @@ index 42bf7024f..5bdd17f45 100644
  
      def add(self, input: TensorTy | numbers.Number, other: TensorTy | numbers.Number,
              sanitize_overflow: bool) -> TensorTy:
-@@ -344,6 +354,9 @@ class TritonSemantic(Generic[TensorTy]):
+@@ -344,6 +355,9 @@ class TritonSemantic(Generic[TensorTy]):
                  raise TypeError("Cannot mod " + scalar_ty.__repr__() + " by " + other_scalar_ty.__repr__() + " "
                                  "because they have different signedness;"
                                  "this is unlikely to result in a useful answer. Cast them to the same signedness.")
@@ -1260,7 +1268,7 @@ index 42bf7024f..5bdd17f45 100644
              if scalar_ty.is_int_signed():
                  return self.tensor(self.builder.create_srem(input.handle, other.handle), input.type)
              else:
-@@ -417,8 +430,18 @@ class TritonSemantic(Generic[TensorTy]):
+@@ -417,8 +431,18 @@ class TritonSemantic(Generic[TensorTy]):
          return input, other
  
      def and_(self, input: TensorTy, other: TensorTy) -> TensorTy:
@@ -1280,7 +1288,7 @@ index 42bf7024f..5bdd17f45 100644
  
      def or_(self, input: TensorTy, other: TensorTy) -> TensorTy:
          input, other = self.bitwise_op_type_checking_impl(input, other)
-@@ -429,22 +452,61 @@ class TritonSemantic(Generic[TensorTy]):
+@@ -429,22 +453,61 @@ class TritonSemantic(Generic[TensorTy]):
          return self.tensor(self.builder.create_xor(input.handle, other.handle), input.type)
  
      def logical_and(self, input: TensorTy, other: TensorTy) -> TensorTy:
@@ -1348,7 +1356,7 @@ index 42bf7024f..5bdd17f45 100644
          return self.invert(input)
  
      def lshr(self, input: TensorTy, other: TensorTy) -> TensorTy:
-@@ -468,14 +530,22 @@ class TritonSemantic(Generic[TensorTy]):
+@@ -468,14 +531,22 @@ class TritonSemantic(Generic[TensorTy]):
  
      def minus(self, input: TensorTy) -> TensorTy:
          input_sca_ty = input.type.scalar
@@ -1372,7 +1380,7 @@ index 42bf7024f..5bdd17f45 100644
              raise ValueError("wrong type argument to unary invert (" + input_sca_ty.__repr__() + ")")
          _1 = self.tensor(self.builder.get_all_ones_value(input_sca_ty.to_ir(self.builder)), input_sca_ty)
          return self.xor_(input, _1)
-@@ -579,8 +649,6 @@ class TritonSemantic(Generic[TensorTy]):
+@@ -579,8 +650,6 @@ class TritonSemantic(Generic[TensorTy]):
          if end <= start:
              raise ValueError("arange's end argument must be greater than the start argument")
          range = end - start
@@ -1381,7 +1389,7 @@ index 42bf7024f..5bdd17f45 100644
          shape = [range]
          if ret_ty is None:
              ret_ty = tl.block_type(tl.int32, shape)
-@@ -606,6 +674,11 @@ class TritonSemantic(Generic[TensorTy]):
+@@ -606,6 +675,11 @@ class TritonSemantic(Generic[TensorTy]):
          return self.scalar_constant(value, dtype)
  
      def full(self, shape: List[int], value, dtype: tl.dtype) -> TensorTy:
@@ -1393,7 +1401,7 @@ index 42bf7024f..5bdd17f45 100644
          return self.splat(self.make_scalar(value, dtype), shape)
  
  # ===----------------------------------------------------------------------===//
-@@ -795,6 +868,26 @@ class TritonSemantic(Generic[TensorTy]):
+@@ -795,6 +869,26 @@ class TritonSemantic(Generic[TensorTy]):
          src_ty = input.type
          src_sca_ty = src_ty.scalar
          dst_sca_ty = dst_ty.scalar
@@ -1420,7 +1428,7 @@ index 42bf7024f..5bdd17f45 100644
          if src_sca_ty == dst_sca_ty:
              return input
          if src_ty.is_block():
-@@ -1009,6 +1102,8 @@ class TritonSemantic(Generic[TensorTy]):
+@@ -1009,6 +1103,8 @@ class TritonSemantic(Generic[TensorTy]):
          # Check `boundary_check` argument
          boundary_check = self._canonicalize_boundary_check(boundary_check, dst_ty.get_block_shapes())
  
@@ -1429,7 +1437,7 @@ index 42bf7024f..5bdd17f45 100644
          # Build IR
          return self.tensor(
              self.builder.create_tensor_pointer_load(ptr.handle, boundary_check, padding, cache, eviction, is_volatile),
-@@ -1026,7 +1121,12 @@ class TritonSemantic(Generic[TensorTy]):
+@@ -1026,7 +1122,12 @@ class TritonSemantic(Generic[TensorTy]):
              raise ValueError("`padding_option` or `boundary_check` argument is not supported for loading a tensor of"
                               "pointers or loading a scalar. Because the compiler does not know the boundary; please "
                               "use block pointers (defined by `make_block_ptr`) instead")
@@ -1443,7 +1451,7 @@ index 42bf7024f..5bdd17f45 100644
          # For a pointer of scalar, check the type of `mask` and `other`
          if not ptr.type.is_block():
              if mask and mask.type.is_block():
-@@ -1034,6 +1134,9 @@ class TritonSemantic(Generic[TensorTy]):
+@@ -1034,6 +1135,9 @@ class TritonSemantic(Generic[TensorTy]):
              if other and other.type.is_block():
                  raise ValueError("Other argument cannot be block type if pointer argument is not a block")
  
@@ -1453,7 +1461,7 @@ index 42bf7024f..5bdd17f45 100644
          # Make `mask` and `other` into the same shape as `ptr`
          if ptr.type.is_block():
              if mask is not None:
-@@ -1065,13 +1168,19 @@ class TritonSemantic(Generic[TensorTy]):
+@@ -1065,13 +1169,19 @@ class TritonSemantic(Generic[TensorTy]):
  
          # Build IR
          if mask is None:
@@ -1466,19 +1474,39 @@ index 42bf7024f..5bdd17f45 100644
 +            load_handle = self.builder.create_masked_load(ptr.handle, mask.handle, other.handle if other else None,
 +                                                          cache, eviction, is_volatile)
 +
++        ret = self.tensor(load_handle, dst_ty)
          if is_bool:
 -            ret = self.cast(ret, tl.int1)
-+            load_handle.set_attr("was_bool_to_int8", self.builder.get_bool_attr(True))
-+
-+        ret = self.tensor(load_handle, dst_ty)
-+        # Do not cast back to int1 when is_bool=true. We directly use the int8 tensor given by tl.load
-+        if is_bool:
-+            ret.was_bool_to_int8 = True
++            if BOOL_I1_ENABLED:
++                ret = self.cast(ret, tl.int1)
++            else:
++                load_handle.set_attr("was_bool_to_int8", self.builder.get_bool_attr(True))
++                ret.was_bool_to_int8 = True
 +
          return ret
  
      def load(self, ptr: TensorTy, mask: Optional[TensorTy], other: Optional[TensorTy], boundary_check: Tuple,
-@@ -1481,7 +1590,10 @@ class TritonSemantic(Generic[TensorTy]):
+@@ -1267,14 +1377,16 @@ class TritonSemantic(Generic[TensorTy]):
+         ptr_ty = ptr.type.scalar
+         elt_ty = ptr_ty.element_ty
+
++        # Cast to the logical element type before choosing its storage type.
++        if elt_ty != tl.int1 or BOOL_I1_ENABLED:
++            val = self.cast(val, elt_ty)
++
+         # Treat `pointer_type<tl.int1>` as `pointer_type<tl.int8>`
+         if elt_ty == tl.int1:
+             elt_ty = tl.int8
+             ptr_ty = tl.pointer_type(elt_ty, ptr_ty.address_space)
+             ptr = self.cast(ptr, ptr_ty)
+-
+-        # Cast to target data type
+-        val = self.cast(val, elt_ty)
++            val = self.cast(val, elt_ty)
+
+         # Build IR
+         if mask is None:
+@@ -1481,7 +1593,10 @@ class TritonSemantic(Generic[TensorTy]):
              max_num_imprecise_acc: int, out_dtype: tl.dtype) -> TensorTy:
          assert lhs.type.is_block() and rhs.type.is_block()
  
@@ -1490,7 +1518,7 @@ index 42bf7024f..5bdd17f45 100644
              # All combinations of supported fp8 x fp8 are permitted
              pass
          else:
-@@ -1837,12 +1949,17 @@ class TritonSemantic(Generic[TensorTy]):
+@@ -1837,12 +1952,17 @@ class TritonSemantic(Generic[TensorTy]):
          is_signed = [arg.dtype.is_int_signed() for arg in args]
          return self.tensor(self.builder.create_print(prefix, hex, new_args, is_signed), tl.void)
  

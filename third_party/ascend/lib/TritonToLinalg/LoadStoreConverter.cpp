@@ -679,6 +679,19 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
   // insert_slice. Ordinary loads only need their tensor result.
   Value writebackDest = hasValidDiscreteLoop ? allocOp : Value{};
   auto tensorType = RankedTensorType::get(memRefShape, memRefElementType);
+  auto createLoadCopy = [&](Value src, Value dst) {
+    auto copy = rewriter.create<memref::CopyOp>(loc, src, dst);
+    propagateWasBoolToInt8Attr(op.getOperation(), copy.getOperation(),
+                               rewriter);
+    // Keep the hint on the individual transfer. The backend selects the DMA
+    // instruction and decides whether cache maintenance is required.
+    auto cache = op.getCache();
+    if (cache == CacheModifier::CA || cache == CacheModifier::CG ||
+        cache == CacheModifier::CV)
+      copy->setAttr("cache_modifier",
+                    rewriter.getStringAttr(stringifyCacheModifier(cache)));
+  };
+
   // boundary check
   auto boundaryCheck = op.getBoundaryCheck();
   if (!boundaryCheck.empty()) {
@@ -715,9 +728,7 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
         ptr, srcOffsets, boundarySizes, loc, rewriter);
     auto dstSubview = mlir::ConverterUtils::makeSubViewOp(
         allocOp, dstOffsets, boundarySizes, loc, rewriter);
-    auto copyOp = rewriter.create<memref::CopyOp>(loc, srcSubView, dstSubview);
-    propagateWasBoolToInt8Attr(op.getOperation(), copyOp.getOperation(),
-                               rewriter);
+    createLoadCopy(srcSubView, dstSubview);
     if (mayImplicitTransposeWithLastAxis) {
       auto markOp = rewriter.create<annotation::MarkOp>(loc, dstSubview);
       markOp->setAttr(MayImplicitTransposeWithLastAxisTAG,
@@ -746,9 +757,7 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
               .succeeded()) {
         return success();
       }
-      auto copyOp = rewriter.create<memref::CopyOp>(loc, ptr, allocOp);
-      propagateWasBoolToInt8Attr(op.getOperation(), copyOp.getOperation(),
-                                 rewriter);
+      createLoadCopy(ptr, allocOp);
       if (mayImplicitTransposeWithLastAxis &&
           allocOp.getDefiningOp<memref::AllocOp>()) {
         auto markOp = rewriter.create<annotation::MarkOp>(loc, allocOp);
@@ -829,9 +838,7 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
           makeStridedLinearLayoutMap(srcStrides, srcOffset,
                                      rewriter.getContext()));
       auto castOp = rewriter.create<memref::CastOp>(loc, castType, dstSubView);
-      auto copyOp = rewriter.create<memref::CopyOp>(loc, srcSubView, castOp);
-      propagateWasBoolToInt8Attr(op.getOperation(), copyOp.getOperation(),
-                                 rewriter);
+      createLoadCopy(srcSubView, castOp);
     }
 
     if (mayImplicitTransposeWithLastAxis &&

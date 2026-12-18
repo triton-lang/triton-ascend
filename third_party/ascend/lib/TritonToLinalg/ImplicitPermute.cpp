@@ -187,9 +187,9 @@ LogicalResult StoreConverter::matchAndRewrite(triton::StoreOp op,
 
   auto newBoundaryCheck = tf.getBoundaryCheck(op.getBoundaryCheck());
 
-  auto storeOp = rewriter.create<triton::StoreOp>(loc, newPtr, permuteResult,
-                                                  newMask, newBoundaryCheck,
-                                                  op.getCache(), op.getEvict());
+  auto storeOp = rewriter.create<triton::StoreOp>(
+      loc, newPtr, permuteResult, newMask, newBoundaryCheck, op.getCache(),
+      op.getEvict(), op.getCachePolicyAttr());
   storeOp->setAttr(ImplicitPermuteHandledTAG,
                    UnitAttr::get(rewriter.getContext()));
 

@@ -4,6 +4,8 @@
 #include "triton/Dialect/TritonGPU/Transforms/Schedule.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonNvidiaGPU/Transforms/TMAUtilities.h"
+#include "llvm/ADT/MapVector.h"
+#include <tuple>
 
 using namespace mlir;
 namespace tt = mlir::triton;
@@ -16,14 +18,17 @@ struct TMAStore {
   mlir::TypedValue<RankedTensorType> src;
 };
 
-static SmallVector<TMAStore> getTMAStores(scf::ForOp forOp) {
+static SmallVector<TMAStore> getTMAStores(LoopLikeOpInterface loop) {
   SmallVector<TMAStore> tmaStores;
 
-  forOp.getBody()->walk<mlir::WalkOrder::PreOrder>([&](Operation *op) {
+  assert((isa<scf::ForOp, scf::WhileOp>(loop)) &&
+         "expected a For or While loop");
+  auto body = &loop.getLoopRegions().back()->front();
+  body->walk<mlir::WalkOrder::PreOrder>([&](Operation *op) {
     if (auto storeOp = dyn_cast<tt::DescriptorStoreLikeOpInterface>(op)) {
       tmaStores.push_back({storeOp, storeOp.getDesc(), storeOp.getSrc()});
       // Don't walk into nested loops.
-    } else if (isa<scf::ForOp>(op)) {
+    } else if (isa<scf::ForOp, scf::WhileOp>(op)) {
       return WalkResult::skip();
     }
     return WalkResult::advance();
@@ -32,29 +37,19 @@ static SmallVector<TMAStore> getTMAStores(scf::ForOp forOp) {
   return tmaStores;
 }
 
-static bool hasAcquireOrReleaseSemantic(tt::MemSemantic sem) {
-  return sem != tt::MemSemantic::RELAXED;
-}
-
-static bool hasAcquireOrReleaseOp(scf::ForOp forOp) {
-  bool hasAcquireOrRelease = false;
-  forOp.getBody()->walk([&](Operation *op) {
-    if (auto atomicRMW = dyn_cast<tt::AtomicRMWOp>(op)) {
-      hasAcquireOrRelease = hasAcquireOrReleaseSemantic(atomicRMW.getSem());
-    } else if (auto atomicCAS = dyn_cast<tt::AtomicCASOp>(op)) {
-      hasAcquireOrRelease = hasAcquireOrReleaseSemantic(atomicCAS.getSem());
-    }
-    return hasAcquireOrRelease ? WalkResult::interrupt()
-                               : WalkResult::advance();
+static bool hasAcquireOrReleaseOp(LoopLikeOpInterface loop) {
+  auto result = loop->walk([](tt::AtomicOpInterface atomic) {
+    return atomic.getMemSemantic() == tt::MemSemantic::RELAXED
+               ? WalkResult::advance()
+               : WalkResult::interrupt();
   });
-  return hasAcquireOrRelease;
+  return result.wasInterrupted();
 }
 
-static Value createAlloc(scf::ForOp &forOp, const TMAStore &store) {
-  OpBuilder builder(forOp);
+static Value createAlloc(LoopLikeOpInterface loop, const TMAStore &store,
+                         Attribute encoding) {
+  OpBuilder builder(loop);
   RankedTensorType ty = store.src.getType();
-  auto encoding =
-      triton::nvidia_gpu::getEncodingFromDescriptor(store.op, ty, store.desc);
   Attribute sharedMemorySpace =
       triton::gpu::SharedMemorySpaceAttr::get(ty.getContext());
   Type memdescType =
@@ -65,8 +60,7 @@ static Value createAlloc(scf::ForOp &forOp, const TMAStore &store) {
   return alloc;
 }
 
-static void createTMAAsyncCopy(scf::ForOp forOp, const TMAStore &store,
-                               Value alloc) {
+static void createTMAAsyncCopy(const TMAStore &store, Value alloc) {
   OpBuilder builder(store.op);
   Location loc = store.op->getLoc();
 
@@ -74,7 +68,6 @@ static void createTMAAsyncCopy(scf::ForOp forOp, const TMAStore &store,
   // need the TMA read from the allocation to complete before reusing it.
   ttng::TMAStoreWaitOp::create(builder, loc, 0, /*read_only=*/true);
   ttg::LocalStoreOp::create(builder, loc, store.src, alloc);
-  ttng::FenceAsyncSharedOp::create(builder, loc, false);
   auto desc = store.desc;
   if (auto storeOp = dyn_cast<tt::DescriptorStoreOp>(store.op)) {
     ttng::AsyncTMACopyLocalToGlobalOp::create(builder, loc, desc,
@@ -93,31 +86,33 @@ static void createTMAAsyncCopy(scf::ForOp forOp, const TMAStore &store,
   store.op->erase();
 }
 
-static void lowerTMADescriptorCreation(scf::ForOp forOp) {
+static void lowerTMADescriptorCreation(LoopLikeOpInterface loop) {
   // Use max_stage=3 to double buffer the descriptor.
   triton::CoarseSchedule schedule(3);
-  triton::lowerTMADescriptors(forOp, schedule);
+  triton::lowerTMADescriptors(loop, schedule);
 }
 
-bool mlir::triton::pipelineTMAStores(scf::ForOp forOp) {
-  SmallVector<TMAStore> tmaStores = getTMAStores(forOp);
+bool mlir::triton::pipelineTMAStores(LoopLikeOpInterface loop) {
+  SmallVector<TMAStore> tmaStores = getTMAStores(loop);
   if (tmaStores.empty())
     return false;
-  if (hasAcquireOrReleaseOp(forOp))
+  if (hasAcquireOrReleaseOp(loop))
     return false;
 
   DenseMap<Operation *, Value> storeToAlloc;
-  DenseMap<std::pair<ArrayRef<int64_t>, Type>, Value> allocs;
+  llvm::MapVector<std::tuple<ArrayRef<int64_t>, Type, Attribute>, Value> allocs;
   for (const TMAStore &store : tmaStores) {
     // Reuse allocations for stores of the same shape and types. This allows
     // saving shared memory usage. It is valid since we have a wait 0 before
     // every local_store. We could pipeline more aggressively if we didn't
     // reuse but there is a tradeoff with shared memory usage.
     RankedTensorType srcTy = store.src.getType();
-    auto key = std::make_pair(srcTy.getShape(), srcTy.getElementType());
+    Attribute encoding =
+        ttng::getEncodingFromDescriptor(store.op, srcTy, store.desc);
+    auto key = std::tuple(srcTy.getShape(), srcTy.getElementType(), encoding);
     Value &alloc = allocs[key];
     if (!alloc) {
-      alloc = createAlloc(forOp, store);
+      alloc = createAlloc(loop, store, encoding);
     }
     storeToAlloc[store.op] = alloc;
   }
@@ -126,22 +121,22 @@ bool mlir::triton::pipelineTMAStores(scf::ForOp forOp) {
     return !triton::isHostSideDescriptor(store.desc);
   });
   for (const TMAStore &store : tmaStores) {
-    createTMAAsyncCopy(forOp, store, storeToAlloc[store.op]);
+    createTMAAsyncCopy(store, storeToAlloc[store.op]);
   }
 
   // Deallocate shared memory buffers.
-  OpBuilder builder(forOp);
-  builder.setInsertionPointAfter(forOp);
-  ttng::TMAStoreWaitOp::create(builder, forOp->getLoc(), 0,
+  OpBuilder builder(loop);
+  builder.setInsertionPointAfter(loop);
+  ttng::TMAStoreWaitOp::create(builder, loop->getLoc(), 0,
                                /*read_only=*/false);
-  for (auto it : storeToAlloc) {
-    ttg::LocalDeallocOp::create(builder, forOp->getLoc(), it.second);
+  for (auto it : allocs) {
+    ttg::LocalDeallocOp::create(builder, loop->getLoc(), it.second);
   }
 
   if (hasDeviceSideTMA) {
     // This is a bit coarse as it would multibuffer any descriptor in the loop
     // but it likely to not have a big impact.
-    lowerTMADescriptorCreation(forOp);
+    lowerTMADescriptorCreation(loop);
   }
   return true;
 }

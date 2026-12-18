@@ -146,6 +146,7 @@ createDestOps(triton::ElementwiseInlineAsmOp op, RewriterBase &rewriter,
               /*has_side_effects=*/!op.getPure(),
               /*is_align_stack=*/false,
               /*tail_call_kind=*/LLVM::tailcallkind::TailCallKind::None,
+              /*convergent=*/false,
               /*asm_dialect=*/
               LLVM::AsmDialectAttr::get(rewriter.getContext(),
                                         LLVM::AsmDialect::AD_ATT),

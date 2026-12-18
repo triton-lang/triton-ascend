@@ -63,6 +63,20 @@ LinearLayout toLinearLayout(ArrayRef<int64_t> shape, Attribute layout);
 LinearLayout paddedLinearLayout(MemDescType type);
 LinearLayout paddedLinearLayout(ArrayRef<int64_t> shape, Attribute encoding);
 
+// Convert to a linear layout, returning only the linear component of padded
+// encodings because padding cannot be represented by LinearLayout.
+LinearLayout toLinearLayoutIgnoringPadding(MemDescType type);
+LinearLayout toLinearLayoutIgnoringPadding(ArrayRef<int64_t> shape,
+                                           Attribute encoding);
+
+// Bits of the unpadded element offset and CTA rank that a subview origin
+// can change. The access layout describes the coordinates within the view.
+struct SharedSubviewMasks {
+  uint32_t offset = 0;
+  uint32_t block = 0;
+};
+SharedSubviewMasks getSharedSubviewMasks(MemDescType type);
+
 // Convert the shared encoding of a tensor with `nvmma_shared` layout to a
 // LinearLayout that maps from a linear shared memory offset to tensor index.
 //
@@ -86,9 +100,9 @@ nvmmaSharedToLinearLayout(ArrayRef<int64_t> shape,
 // `inDimNames`. The latter does not modify the output sizes.
 LinearLayout getLayoutWithinBlock(const LinearLayout &layout);
 
-// Combines the layout of a CTA (input dims [register, lane, warp]) with the
-// layout of a CGA (i.e. a block), and ensures that the resulting layout has the
-// given shape.
+// Combines CTA and CGA layouts and fits the result to shape. Repetitions grow
+// "col" for TMEM, "offset" for shared layouts, and "register" otherwise,
+// following the CTA layout's output dimension order.
 //
 // See the nomenclature note at the top of LinearLayoutConversions.cpp for why
 // the variable with type CGAEncodingAttr is called cgaLayoutAttr.
@@ -127,13 +141,6 @@ LinearLayout chooseShemLayoutForRegToRegConversion(
     MLIRContext *ctx, ArrayRef<unsigned> tensorShape,
     ArrayRef<unsigned> repShape, ArrayRef<unsigned> order);
 
-// The primary goal of this function is to efficiently load 2D tiles of a
-// tensor from shared memory using the `ds_read_tr` instruction for AMD GPUs.
-std::optional<LinearLayout>
-chooseDsReadTrLayout(Attribute enc, ArrayRef<int64_t> shape,
-                     int32_t elemBitWidth, unsigned instBitWidth,
-                     unsigned numLanesInShuffleGroup);
-
 // Create LinearLayout for scale in scaled mfma.
 LinearLayout chooseScaledMfmaScaleLayout(MLIRContext *ctx, int dotOperandIdx,
                                          ArrayRef<int64_t> dotOperandShape,
@@ -141,6 +148,9 @@ LinearLayout chooseScaledMfmaScaleLayout(MLIRContext *ctx, int dotOperandIdx,
                                          ArrayRef<unsigned> tilesPerWarp,
                                          ArrayRef<unsigned> warpsPerCTA);
 
+// Create LinearLayout for scale in scaled wmma. `ctaLayout` and `cgaLayout`
+// describe the dot operand itself, i.e. they are given in the operand's
+// dimension order (will be transposed for scale b)
 LinearLayout chooseScaledWmmaScaleLayout(
     MLIRContext *ctx, int dotOperandIdx, ArrayRef<int64_t> dotOperandShape,
     unsigned wmmaMDim, unsigned wmmaNDim, bool isTransposed,
@@ -173,13 +183,15 @@ LinearLayout getScaleSmemLayoutForTMEMCopy(MLIRContext *ctx,
                                            ArrayRef<int64_t> shape,
                                            CGAEncodingAttr cgaLayout);
 
-// Create a TDM (Tensor DMA) LinearLayout: (message, warp, block) ->
+// Create a TDM (Tensor DMA) LinearLayout: (message, warp, instr, block) ->
 // (dim0, dim1, ...).  TDM is warp-granular.  The "warp" sublayout is an
 // identity over `warpsPerCTA`, zero-padded up to log2(numWarps) so the
 // full module warpId is covered; padded rows expose the redundant bits
 // as free variables (via getFreeVariableMasks("warp")) so partial copies
 // (K < numWarps) can pred-off inactive warps.  "message" covers the
-// per-warp tile (surjectivity); "block" comes from `cgaLayout`.
+// per-warp tile (surjectivity).  `blockShape` is the block one instruction
+// copies; "instr" tiles it `instrsPerCTA` times to cover the CTA tile, below
+// the "block" bases from `cgaLayout`.
 //
 // `warpUsedHint`: power-of-two-popcount bitmask whose K = popcount(hint)
 // set bits select active warps.  The varying warpId bit positions in the
@@ -188,8 +200,25 @@ LinearLayout getScaleSmemLayoutForTMEMCopy(MLIRContext *ctx,
 // Empty = no-hint default (lowest log2(K) bits, K = prod(warpsPerCTA)).
 LinearLayout getTDMLinearLayout(ArrayRef<int64_t> blockShape,
                                 ArrayRef<unsigned> warpsPerCTA,
+                                ArrayRef<unsigned> instrsPerCTA,
                                 const LinearLayout &cgaLayout, int totalWarps,
                                 std::optional<uint32_t> warpUsedHint = {});
 
 } // namespace mlir::triton::gpu
+
+namespace mlir {
+
+// Conversion from `srcLayout` to `dstLayout` involving the minimum amount of
+// data transfer. The output will be such that layout.getInDimNames() ==
+// layout.getOutDimNames() and the conversion will not include block (resp.
+// warp or lane) if it can be avoided.
+triton::LinearLayout minimalCvtLayout(const triton::LinearLayout &srcLayout,
+                                      const triton::LinearLayout &dstLayout);
+
+// Type-based convenience overload for layouts that can be converted to a
+// linear layout.
+triton::LinearLayout minimalCvtLayout(Type srcTy, Type dstTy);
+
+} // namespace mlir
+
 #endif // TRITON_DIALECT_TRITONGPU_IR_LINEARLAYOUTCONVERSIONS_H

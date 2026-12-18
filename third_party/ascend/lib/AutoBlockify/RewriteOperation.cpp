@@ -203,7 +203,7 @@ void PropagateUnrealizedCastDown::rewriteStore(
                                            [](int32_t idx) { return idx + 1; });
   auto newOp = rewriter.create<triton::StoreOp>(
       storeOp.getLoc(), ptr, value, mask, boundaryCheck, storeOp.getCache(),
-      storeOp.getEvict());
+      storeOp.getEvict(), storeOp.getCachePolicyAttr());
   for (auto attr : storeOp->getAttrs()) {
     if (!newOp->hasAttr(attr.getName()))
       newOp->setAttr(attr.getName(), attr.getValue());

@@ -67,7 +67,10 @@ def triton_func(x, dim, reverse):
 
 # dtype=int8, reverse=True not support;
 not_support_dtype = {'int8', 'bool'}
-support_dtypes = [dtype for dtype in _all_dtypes_no_bool if dtype not in not_support_dtype]
+# bfloat16 excluded: the Ascend backend emits a call to
+# _mlir_ciface_cumsum_ra_bfloat16_t that the external bishengir toolchain does
+# not provide (ConvertLinalgIRToBinary link failure).
+support_dtypes = [dtype for dtype in _all_dtypes_no_bool if dtype not in not_support_dtype and dtype != 'bfloat16']
 
 
 @pytest.mark.parametrize("dtype", support_dtypes)

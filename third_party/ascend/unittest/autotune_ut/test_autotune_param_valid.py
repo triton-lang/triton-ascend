@@ -1242,7 +1242,14 @@ def test_add_invalid_hints_axes_name():
                 "reduction_axes": [],
             })
         @triton.jit
-        def add_kernel_exception():
+        def add_kernel_exception(
+            x_ptr,
+            y_ptr,
+            output_ptr,
+            n_elements,
+            BLOCK_SIZE: tl.constexpr,
+            BLOCK_SIZE_SUB: tl.constexpr,
+        ):
             pass
 
 

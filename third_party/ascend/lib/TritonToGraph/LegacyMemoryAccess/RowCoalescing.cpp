@@ -472,7 +472,8 @@ static bool rewriteMatchedRow(ModuleOp moduleOp, const RowSeed &seed,
                     : rowMaskForStore;
       }
       rw.create<triton::StoreOp>(opLoc, ptr, val, mask, st.getBoundaryCheck(),
-                                 st.getCache(), st.getEvict());
+                                 st.getCache(), st.getEvict(),
+                                 st.getCachePolicyAttr());
       return true;
     }
 

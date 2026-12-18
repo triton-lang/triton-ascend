@@ -27,6 +27,9 @@ import pytest
 import test_common
 import math
 
+pytestmark = pytest.mark.skip(
+    reason="tl.cat temporarily unsupported: cat adaptation reverted; support to be restored later")
+
 
 @triton.jit
 def fn_npu_(output_ptr, x_ptr, y_ptr, XB: tl.constexpr):

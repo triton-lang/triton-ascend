@@ -2,6 +2,18 @@ include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include)
 include_directories(${CMAKE_CURRENT_BINARY_DIR}/include)
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/lib)
 
+# AscendNPU-IR's Python bindings (DialectHIVM.cpp, HFusionPasses.cpp, ...)
+# and the TritonDistributed plugin still bind through pybind11, but
+# upstream's root CMakeLists.txt now only resolves nanobind, so
+# pybind11_INCLUDE_DIR is left unset. Resolve pybind11 here so every
+# Ascend target finds the headers.
+if(TRITON_BUILD_PYTHON_MODULE)
+  if(NOT pybind11_FOUND)
+    find_package(pybind11 CONFIG REQUIRED HINTS "${Python3_SITELIB}")
+  endif()
+  include_directories(${pybind11_INCLUDE_DIR})
+endif()
+
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 
 # Triton Ascend is dependent on AscendNPU IR
@@ -135,6 +147,14 @@ add_triton_plugin(TritonAscend
   BiShengIRScopeDialect
   BiShengIRHIVMDialect
 )
+
+if(TRITON_BUILD_PYTHON_MODULE)
+  # Upstream main.cc initializes every backend through nanobind
+  # (upstream "Switch Python bindings to nanobind"), so triton_ascend.cc /
+  # ascend_ir.cc now provide init_triton_ascend(nanobind::module_&) directly.
+  # The plugin needs the nanobind implementation (nb_combined) to be linked.
+  target_link_libraries(TritonAscend PRIVATE nanobind-static)
+endif()
 
 option(TRITON_ENABLE_COVERAGE_LLVM_COV "Enable code llvm-cov coverage tool for Ascend plugin " OFF)
 if(TRITON_ENABLE_COVERAGE_LLVM_COV)

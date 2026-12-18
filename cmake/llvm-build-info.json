@@ -1,5 +1,5 @@
 {
-  "llvm_hash": "1f126a6dea50d185c0781743a667390037ae88bd",
+  "llvm_hash": "7c265affacccff92374ff6f3288e7086ca2cdcfe",
   "repository": "triton-lang/llvm-project",
-  "build_number": 2
+  "build_number": 1
 }

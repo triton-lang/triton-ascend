@@ -837,7 +837,7 @@ bool rebuildTensorizedFunction(triton::FuncOp function,
         return false;
       auto replacement = rewriter.create<triton::StoreOp>(
           operation->getLoc(), pointer, value, mask, store.getBoundaryCheck(),
-          store.getCache(), store.getEvict());
+          store.getCache(), store.getEvict(), store.getCachePolicyAttr());
       copyMissingAttrs(operation, replacement.getOperation());
       continue;
     }

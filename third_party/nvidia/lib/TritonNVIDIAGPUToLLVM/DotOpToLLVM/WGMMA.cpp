@@ -21,6 +21,7 @@
  * SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
 
+#include "Dialect/NVGPU/IR/Dialect.h"
 #include "MMAHelpers.h"
 #include "Utility.h"
 #include "mlir/Dialect/LLVMIR/NVVMDialect.h"
@@ -150,13 +151,15 @@ SmallVector<Value> unpackAccumulator(ConversionPatternRewriter &rewriter,
 }
 
 Value faddAccumulate(ConversionPatternRewriter &rewriter, Location loc, Value a,
-                     Value b) {
+                     Value b, Value useA) {
   int numEl = cast<LLVM::LLVMStructType>(a.getType()).getBody().size();
   Value newStruct = LLVM::UndefOp::create(rewriter, loc, a.getType());
   for (int i = 0; i < numEl; ++i) {
     Value lhs = LLVM::ExtractValueOp::create(rewriter, loc, a, i);
     Value rhs = LLVM::ExtractValueOp::create(rewriter, loc, b, i);
     Value add = LLVM::FAddOp::create(rewriter, loc, lhs, rhs);
+    if (useA)
+      add = LLVM::SelectOp::create(rewriter, loc, useA, add, rhs);
     newStruct = LLVM::InsertValueOp::create(rewriter, loc, newStruct, add, i);
   }
   return newStruct;
@@ -209,7 +212,7 @@ LogicalResult convertDot(const LLVMTypeConverter *typeConverter,
   unsigned M = 4 * instrMNK[0];
   unsigned N = instrMNK[1];
   unsigned K = instrMNK[2];
-  bool zeroAcc = isZeroConst(c);
+  bool zeroAcc = isZeroFillConst(c);
   auto warpSize = mmaEncoding.getWarpsPerCTA();
   auto shapePerCTATile = SmallVector<unsigned>{instrMNK[0] * warpSize[0],
                                                instrMNK[1] * warpSize[1]};
@@ -235,7 +238,7 @@ LogicalResult convertDot(const LLVMTypeConverter *typeConverter,
     aLoader = std::move(*loader);
     transA = aLoader.getDescriptor().transposed;
   } else {
-    structA = unpackLLElements(loc, loadedA, rewriter);
+    structA = unpackTensorElements(loc, loadedA, rewriter, aTensorTy);
   }
   auto bLoader = DotOpMmaSmemLoader::build(loc, rewriter, bTensorTy, baseB,
                                            {K, N}, 1, 3, false, dTensorTy);
@@ -247,7 +250,7 @@ LogicalResult convertDot(const LLVMTypeConverter *typeConverter,
   }
   bool transB = !bLoader->getDescriptor().transposed;
 
-  auto fc = unpackLLElements(loc, loadedC, rewriter);
+  auto fc = unpackTensorElements(loc, loadedC, rewriter, dTensorTy);
 
   triton::nvgpu::WGMMAEltType eltTypeC = getMmaRetType(d);
   triton::nvgpu::WGMMAEltType eltTypeA = getMmaOperandType(a, allowTF32);
@@ -278,6 +281,7 @@ LogicalResult convertDot(const LLVMTypeConverter *typeConverter,
       }
       if (useCOperand)
         useC = tb.and_(useC, useCOperand);
+      Value useInitialAcc = useCOperand;
       uint32_t numLowPrecisionAcc = 0;
       Value partialAcc;
       for (int k = 0; k < numRepK; ++k) {
@@ -346,7 +350,9 @@ LogicalResult convertDot(const LLVMTypeConverter *typeConverter,
         // If we need accumulate separately to have higher precision, insert
         // adds.
         if (requireAddAccumulator) {
-          d = d ? faddAccumulate(rewriter, loc, d, partialAcc) : partialAcc;
+          d = d ? faddAccumulate(rewriter, loc, d, partialAcc, useInitialAcc)
+                : partialAcc;
+          useInitialAcc = Value();
           numLowPrecisionAcc = 0;
           partialAcc = Value();
         }
@@ -366,10 +372,8 @@ LogicalResult convertDot(const LLVMTypeConverter *typeConverter,
       unpackAccumulator(rewriter, loc, mmaResults, dTensorTy);
 
   // replace with new packed result
-  Type structTy = LLVM::LLVMStructType::getLiteral(
-      mmaEncoding.getContext(),
-      SmallVector<Type>(results.size(), dTensorTy.getElementType()));
-  auto res = packLLElements(loc, typeConverter, results, rewriter, structTy);
+  auto res =
+      packTensorElements(loc, typeConverter, results, rewriter, dTensorTy);
   rewriter.replaceOp(op, res);
   return success();
 }

@@ -168,7 +168,18 @@ def test_simd_annotated_integer_one_is_constexpr_and_recompiles(mode, values):
             assert (3, ) not in constants
 
 
-@pytest.mark.parametrize("compile_graph", [False, True], ids=["jit", "inductor"])
+@pytest.mark.parametrize(
+    "compile_graph",
+    [
+        False,
+        pytest.param(
+            True,
+            marks=pytest.mark.skip(
+                reason="Inductor path unusable with triton#13087 CompiledKernel RLock (known issue)"),
+        ),
+    ],
+    ids=["jit", "inductor"],
+)
 @pytest.mark.parametrize(
     "name, value",
     [("use_bytecode", False), ("warp_size", 1), ("stream", 0), ("enable_vf_fusion", True), ("enable_vf_fusion", False)],

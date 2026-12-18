@@ -25,6 +25,10 @@ import torch
 import torch_npu
 import pytest
 
+# tl.make_block_ptr/tl.advance removed upstream (9debefe441, #10833); migrate
+# these kernels to the tensor descriptor API.
+pytestmark = pytest.mark.skip(reason="block pointer API removed upstream (9debefe441); use the tensor descriptor API")
+
 
 @triton.jit
 def fn_npu_(output_ptr, x_ptr, y_ptr, z_ptr, output_ptr1, XB: tl.constexpr, YB: tl.constexpr, ZB: tl.constexpr):

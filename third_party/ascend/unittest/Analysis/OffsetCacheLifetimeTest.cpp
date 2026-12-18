@@ -106,7 +106,7 @@ TEST(OffsetCacheLifetime, ReleasesOldValuesAfterCacheInvalidation) {
   ASSERT_EQ(activeProbe, nullptr);
   {
     activeProbe = &probe;
-    auto resetProbe = llvm::make_scope_exit([] { activeProbe = nullptr; });
+    auto resetProbe = llvm::scope_exit([] { activeProbe = nullptr; });
     replacePtrArguments(func, cache);
   }
 

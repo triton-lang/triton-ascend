@@ -1,3 +1,5 @@
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Transforms/Passes.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
 #include "triton/Dialect/Triton/IR/OpInterfaces.h"
@@ -37,7 +39,7 @@ public:
         mmaOp = mma;
       }
     }
-    if (!mmaOp)
+    if (!mmaOp || mmaOp.getAccumulator() != op.getResult())
       return failure();
     if (tmemLoad && !mmaOp->isBeforeInBlock(tmemLoad))
       return failure();
@@ -67,6 +69,29 @@ bool dotSupportsAccInitFlag(Operation *op) {
     return true;
   }
   return false;
+}
+
+// Return true if the allocation's initial contents reach the MMA unchanged.
+// Any intervening write invalidates useD=false.
+bool accumulatorInitReachesMMA(triton::nvidia_gpu::MMAv5OpInterface mma) {
+  auto alloc =
+      mma.getAccumulator().getDefiningOp<triton::nvidia_gpu::TMEMAllocOp>();
+  if (!alloc)
+    return false;
+  Value token = mma.getAccDep();
+  Value allocToken = alloc.getToken();
+  if (!token || !allocToken)
+    return false;
+
+  while (token != allocToken) {
+    // TMEM loads advance the token without modifying the accumulator.
+    auto load = token.getDefiningOp<triton::nvidia_gpu::TMEMLoadOp>();
+    if (!load || token != load.getToken() ||
+        load.getSrc() != alloc.getResult() || !load.getDep())
+      return false;
+    token = load.getDep();
+  }
+  return true;
 }
 
 std::pair<Value, Operation *> getAccumulatorUseAndDef(Operation *op) {
@@ -132,13 +157,35 @@ bool isConstantZeroTensor(Value v) {
 std::optional<std::pair<Operation *, int>>
 findZeroInitOp(Value accUse, scf::ForOp forOp, bool &loopArgIsZero) {
   Value v = accUse;
+  // Only the MMA sees its use-accumulator flag. To fold a loop-carried reset
+  // into that flag, we require this use pattern:
+  //
+  //   ret = for (arg = init) {          // ret is unused after the loop
+  //     acc = mma(a, b, arg)            // arg only feeds the MMA accumulator
+  //     v = select(reset, zero, acc)
+  //     yield v                         // the yield is the only use of v
+  //   }
+  //
+  // A reset before the MMA has this shape:
+  //
+  //   ret = for (arg = init) {
+  //     v = select(reset, zero, arg)
+  //     acc = mma(a, b, v)              // the MMA is the only use of v
+  //     yield acc
+  //   }
   if (auto arg = dyn_cast<BlockArgument>(v)) {
     assert(arg.getOwner() == forOp.getBody());
-    if (isConstantZeroTensor(forOp.getInitArgs()[arg.getArgNumber() - 1])) {
+    unsigned index = arg.getArgNumber() - 1;
+    if (isConstantZeroTensor(forOp.getInitArgs()[index])) {
       loopArgIsZero = true;
     }
-    v = forOp.getBody()->getTerminator()->getOperand(arg.getArgNumber() - 1);
+    if (!arg.hasOneUse() || !forOp.getResult(index).use_empty())
+      return std::nullopt;
+    v = forOp.getBody()->getTerminator()->getOperand(index);
   }
+
+  if (!v.hasOneUse())
+    return std::nullopt;
 
   auto defOp = v.getDefiningOp();
   if (!defOp) {
@@ -208,6 +255,11 @@ public:
       // Find the accumulator
       auto [accUse, accDef] = getAccumulatorUseAndDef(mmaOp);
       if (!accUse || !accDef) {
+        continue;
+      }
+      if (auto tc05MmaOp =
+              dyn_cast<triton::nvidia_gpu::MMAv5OpInterface>(mmaOp);
+          tc05MmaOp && !accumulatorInitReachesMMA(tc05MmaOp)) {
         continue;
       }
       if (isConstantZeroTensor(accUse)) {

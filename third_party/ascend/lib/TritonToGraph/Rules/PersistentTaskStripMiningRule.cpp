@@ -786,7 +786,7 @@ materializePersistentTaskStripMining(triton::FuncOp function,
                   : tailMask;
       auto replacement = rewriter.create<triton::StoreOp>(
           operation->getLoc(), pointer, value, mask, store.getBoundaryCheck(),
-          store.getCache(), store.getEvict());
+          store.getCache(), store.getEvict(), store.getCachePolicyAttr());
       copyMissingAttrs(operation, replacement.getOperation());
       continue;
     }

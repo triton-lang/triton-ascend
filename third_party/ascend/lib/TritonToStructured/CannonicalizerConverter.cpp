@@ -455,11 +455,13 @@ StoreBroadcastConverter::matchAndRewrite(triton::StoreOp storeOp,
   if (newMask) {
     rewriter.create<triton::StoreOp>(loc, ptrBroadcast.getSrc(), newValue,
                                      newMask, storeOp.getBoundaryCheck(),
-                                     storeOp.getCache(), storeOp.getEvict());
+                                     storeOp.getCache(), storeOp.getEvict(),
+                                     storeOp.getCachePolicyAttr());
   } else {
     rewriter.create<triton::StoreOp>(loc, ptrBroadcast.getSrc(), newValue,
-                                     storeOp.getBoundaryCheck(),
-                                     storeOp.getCache(), storeOp.getEvict());
+                                     newMask, storeOp.getBoundaryCheck(),
+                                     storeOp.getCache(), storeOp.getEvict(),
+                                     storeOp.getCachePolicyAttr());
   }
   rewriter.eraseOp(storeOp);
   return success();

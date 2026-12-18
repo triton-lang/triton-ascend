@@ -41,6 +41,10 @@ import triton.language.extra.cann.extension as extension
 
 DEVICE = "npu"
 
+# tl.make_block_ptr/tl.advance removed upstream (9debefe441, #10833); migrate
+# these kernels to the tensor descriptor API.
+pytestmark = pytest.mark.skip(reason="block pointer API removed upstream (9debefe441); use the tensor descriptor API")
+
 
 @triton.jit
 def _attn_fwd_inner(acc_ptr, l_i, m_i, q,  # Accumulator, local l, local m, query vector

@@ -114,9 +114,9 @@ pip install -e .
 # Check out the specified version of LLVM source code and apply patches
 git clone --no-checkout https://github.com/llvm/llvm-project.git
 cd llvm-project
-git checkout 62b7cf9623fc310525f39ed69aaecc318a909731
-wget https://raw.githubusercontent.com/triton-lang/triton-ascend/main/third_party/ascend/patch/llvm_patch_62b7cf9.patch
-git apply llvm_patch_62b7cf9.patch
+git checkout 18f9e623e4c891ba31ff817c07197707ac9bc593
+wget https://raw.githubusercontent.com/triton-lang/triton-ascend/main/third_party/ascend/patch/llvm_patch_18f9e62.patch
+git apply llvm_patch_18f9e62.patch
 
 export LLVM_INSTALL_PREFIX=/path/to/llvm-install
 

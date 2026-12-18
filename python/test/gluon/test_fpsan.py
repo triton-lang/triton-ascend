@@ -8,9 +8,9 @@ import triton
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 from triton import language as tl
-from triton._internal_testing import is_blackwell, is_cuda, is_hip, is_hip_cdna3, is_hip_cdna4, is_hip_gfx1250, is_hopper, is_interpreter
+from triton._internal_testing import is_blackwell, is_cuda, is_hip, is_hip_cdna3, is_hip_cdna4, is_hip_cdna5, is_hopper, is_interpreter
 from triton._internal_testing import is_blackwell_ultra
-from triton.experimental.gluon.language.nvidia.ampere import mma_v2
+from triton.experimental.gluon.language.nvidia.ampere import async_copy, mma_v2
 from triton.experimental.gluon.language.nvidia import hopper
 from triton.experimental.gluon.language.nvidia.blackwell import (
     TensorMemoryLayout,
@@ -27,7 +27,7 @@ THREADS_PER_WARP = triton.runtime.driver.active.get_current_target().warp_size
 
 
 def _hip_device_supports_fpsan():
-    return is_hip_cdna3() or is_hip_cdna4() or is_hip_gfx1250()
+    return is_hip_cdna3() or is_hip_cdna4() or is_hip_cdna5()
 
 
 def _require_cuda_backend(device: str):
@@ -72,7 +72,7 @@ def _mix_config(bitwidth: int, one_bits: int) -> tuple[np.uint64, np.uint64, np.
         sign_mask = np.uint64(1 << (bitwidth - 1))
         mag_mask = sign_mask - np.uint64(1)
         shift = int((one_bits & -one_bits).bit_length() - 1)
-        y = (np.uint64(one_bits) * np.uint64(922291)) & mag_mask
+        y = (np.uint64(one_bits) * np.uint64(14940041)) & mag_mask
         z = y ^ (y >> np.uint64(shift))
         mul_b_pos = _inv_odd_u64(z) & full_mask
         mul_b_neg = (mul_b_pos * mag_mask) & full_mask
@@ -95,7 +95,7 @@ def _mix_float_bits_to_payload_u64(bits, bitwidth: int, one_bits: int) -> np.nda
     x = bits.astype(np.uint64) & full_mask
     neg = (x & sign_mask) != 0
     sign = np.where(neg, sign_mask, np.uint64(0))
-    y = (((x ^ sign) * np.uint64(922291)) & mag_mask)
+    y = (((x ^ sign) * np.uint64(14940041)) & mag_mask)
     z = _xor_shift_right_u64(y, shift)
     factor = np.where(neg, mul_b_neg, mul_b_pos)
     return (((z * factor) & mag_mask) ^ sign) & full_mask
@@ -109,7 +109,7 @@ def _unmix_payload_u64_to_float_bits(payload, bitwidth: int, one_bits: int) -> n
     factor = np.where(neg, _inv_odd_u64(mul_b_neg), _inv_odd_u64(mul_b_pos))
     z = (((v ^ sign) * factor) & mag_mask)
     y = _inverse_xor_shift_right_u64(z, shift, bitwidth)
-    x = (y * _inv_odd_u64(np.uint64(922291))) & mag_mask
+    x = (y * _inv_odd_u64(np.uint64(14940041))) & mag_mask
     return (x ^ sign) & full_mask
 
 
@@ -122,14 +122,87 @@ def _unmix_payload_u32_to_f32_bits_i32(v_u32: np.ndarray) -> np.ndarray:
     return _u32_to_i32(_unmix_payload_u64_to_float_bits(v_u32, 32, 0x3F800000).astype(np.uint32))
 
 
-def _signed_cast_payload_u64(payload, src_bitwidth: int, dst_bitwidth: int) -> np.ndarray:
-    x = payload.astype(np.uint64) & _low_mask_u64(src_bitwidth)
-    if dst_bitwidth <= src_bitwidth:
-        return x & _low_mask_u64(dst_bitwidth)
+@pytest.mark.parametrize(("constant", "trailing_zeros"), [
+    (240.0, 0),
+    (448.0, 0),
+    (57344.0, 2),
+    (1 / 240, 0),
+    (1 / 448, 0),
+    (1.702, 0),
+    (2.5, 1),
+    (2.827, 0),
+    (1e-5, 0),
+    (1e-6, 0),
+])
+def test_float_payload_common_constant_valuation(constant, trailing_zeros):
+    bits = np.asarray([constant], dtype=np.float32).view(np.int32)
+    payload = int(_mix_f32_bits_to_payload_u32(bits)[0])
+    assert payload & -payload == 1 << trailing_zeros
+
+
+def _cast_float_payload_u64(payload, src_bitwidth: int, dst_bitwidth: int) -> np.ndarray:
+    src_mask = _low_mask_u64(src_bitwidth)
+    x = payload.astype(np.uint64) & src_mask
+    if dst_bitwidth == src_bitwidth:
+        return x
 
     sign = np.uint64(1 << (src_bitwidth - 1))
-    extension = _low_mask_u64(dst_bitwidth) ^ _low_mask_u64(src_bitwidth)
-    return np.where((x & sign) != 0, x | extension, x) & _low_mask_u64(dst_bitwidth)
+    if dst_bitwidth > src_bitwidth:
+        extension = _low_mask_u64(dst_bitwidth) ^ _low_mask_u64(src_bitwidth)
+        return np.where((x & sign) != 0, x | extension, x) & _low_mask_u64(dst_bitwidth)
+
+    dst_mask = _low_mask_u64(dst_bitwidth)
+    low = x & dst_mask
+    low_sign = np.uint64(1 << (dst_bitwidth - 1))
+    extension = src_mask ^ dst_mask
+    canonical = np.where((low & low_sign) != 0, low | extension, low)
+    residual = x ^ canonical
+    multiplier = (np.uint64(3511) & dst_mask) * (src_mask // dst_mask)
+    with np.errstate(over="ignore"):
+        high = ((residual * multiplier) & src_mask) >> np.uint64(src_bitwidth - dst_bitwidth)
+    high ^= high >> np.uint64(dst_bitwidth // 2)
+    return (low ^ high) & dst_mask
+
+
+@pytest.mark.parametrize(("src_bitwidth", "dst_bitwidth"), [(8, 16), (8, 32), (16, 32), (16, 64), (32, 64)])
+def test_float_payload_upcast_downcast_identity(src_bitwidth, dst_bitwidth):
+    rs = np.random.RandomState(src_bitwidth * 257 + dst_bitwidth)
+    payload = rs.randint(0, 1 << src_bitwidth, size=1024, dtype=np.uint64)
+    payload[:3] = np.asarray([0, 1, _low_mask_u64(src_bitwidth)], dtype=np.uint64)
+    widened = _cast_float_payload_u64(payload, src_bitwidth, dst_bitwidth)
+    narrowed = _cast_float_payload_u64(widened, dst_bitwidth, src_bitwidth)
+    np.testing.assert_array_equal(narrowed, payload)
+
+
+@pytest.mark.parametrize(("src_bitwidth", "dst_bitwidth"), [(16, 8), (32, 8), (32, 16), (64, 8), (64, 16), (64, 32)])
+def test_float_payload_downcast_mixes_every_discarded_bit(src_bitwidth, dst_bitwidth):
+    rng = np.random.default_rng(src_bitwidth * 257 + dst_bitwidth)
+    src_mask = _low_mask_u64(src_bitwidth)
+    payload = rng.integers(0, np.iinfo(np.uint64).max, size=512, dtype=np.uint64) & src_mask
+    payload[:5] = np.asarray([0, 1, src_mask, 1 << (src_bitwidth - 1), 1 << (dst_bitwidth - 1)], dtype=np.uint64)
+    expected = _cast_float_payload_u64(payload, src_bitwidth, dst_bitwidth)
+
+    for bit in range(dst_bitwidth, src_bitwidth):
+        flipped = payload ^ (np.uint64(1) << np.uint64(bit))
+        actual = _cast_float_payload_u64(flipped, src_bitwidth, dst_bitwidth)
+        assert np.all(actual != expected), f"{src_bitwidth}-to-{dst_bitwidth} discarded bit {bit}"
+
+
+@pytest.mark.parametrize(("src_bitwidth", "dst_bitwidth", "x", "y"), [
+    (16, 8, 0x0003, 0x0101),
+    (32, 16, 0x00000003, 0x00023456),
+])
+def test_float_payload_downcast_is_not_multiplicative(src_bitwidth, dst_bitwidth, x, y):
+    src_mask = _low_mask_u64(src_bitwidth)
+    dst_mask = _low_mask_u64(dst_bitwidth)
+    x = np.asarray([x], dtype=np.uint64)
+    y = np.asarray([y], dtype=np.uint64)
+    with np.errstate(over="ignore"):
+        product = (x * y) & src_mask
+        downcast_product = _cast_float_payload_u64(product, src_bitwidth, dst_bitwidth)
+        product_downcasts = (_cast_float_payload_u64(x, src_bitwidth, dst_bitwidth) *
+                             _cast_float_payload_u64(y, src_bitwidth, dst_bitwidth)) & dst_mask
+    assert downcast_product[0] != product_downcasts[0]
 
 
 _FLOAT_DTYPE_INFO = {
@@ -192,6 +265,20 @@ def _unmix_payload_to_float_bits(payload: np.ndarray, dtype: str) -> np.ndarray:
     return bits.astype(np_unsigned_dtype).view(np_storage_dtype)
 
 
+def _cast_float_bits(bits: np.ndarray, src_dtype: str, dst_dtype: str) -> np.ndarray:
+    src_width = _float_dtype_info(src_dtype)[0]
+    dst_width = _float_dtype_info(dst_dtype)[0]
+    payload = _cast_float_payload_u64(_mix_float_bits(bits, src_dtype), src_width, dst_width)
+    return _unmix_payload_to_float_bits(payload, dst_dtype)
+
+
+def _mul_float_bits(x_bits: np.ndarray, y_bits: np.ndarray, dtype: str) -> np.ndarray:
+    bitwidth = _float_dtype_info(dtype)[0]
+    with np.errstate(over="ignore"):
+        payload = _mix_float_bits(x_bits, dtype) * _mix_float_bits(y_bits, dtype)
+    return _unmix_payload_to_float_bits(payload & _low_mask_u64(bitwidth), dtype)
+
+
 def _payload_u32_to_f32_bits_i32(x_u64: np.ndarray) -> np.ndarray:
     return _unmix_payload_u32_to_f32_bits_i32((x_u64 & np.uint64(0xFFFFFFFF)).astype(np.uint32))
 
@@ -231,6 +318,14 @@ def _expected_max_i32(x_i32: np.ndarray, y_i32: np.ndarray) -> np.ndarray:
     return _unmix_payload_u32_to_f32_bits_i32(np.maximum(x, y).astype(np.int32).view(np.uint32))
 
 
+def _expected_clamp_i32(x_i32: np.ndarray, lo_i32: np.ndarray, hi_i32: np.ndarray) -> np.ndarray:
+    x = _u32_to_i32(_mix_f32_bits_to_payload_u32(x_i32))
+    lo = _u32_to_i32(_mix_f32_bits_to_payload_u32(lo_i32))
+    hi = _u32_to_i32(_mix_f32_bits_to_payload_u32(hi_i32))
+    clamped = np.minimum(np.maximum(x, lo), hi)
+    return _unmix_payload_u32_to_f32_bits_i32(clamped.astype(np.int32).view(np.uint32))
+
+
 def _expected_srem_i32(x_i32: np.ndarray, y_i32: np.ndarray) -> np.ndarray:
     # Match LLVM srem semantics: remainder after trunc-toward-zero division.
     # NOTE: Python/NumPy '%' uses floor division for negatives, so we implement explicitly.
@@ -268,6 +363,7 @@ OP_TO_ID_U64 = {
     "floor": np.uint64(9),
     "ceil": np.uint64(10),
     "sqrt_rn": np.uint64(11),
+    "barrier": np.uint64(12),
 }
 
 OP_TO_TAG_U32 = {name: np.uint32(murmur64Mixer(op_id) & np.uint64(0xFFFFFFFF)) for name, op_id in OP_TO_ID_U64.items()}
@@ -281,15 +377,27 @@ def _expected_unary_tag_payload_u32(x_u32: np.ndarray, op: str) -> np.ndarray:
     return (out_u64 & np.uint64(0xFFFFFFFF)).astype(np.uint32)
 
 
+def _expected_barrier_payload_u64(payload: np.ndarray, bitwidth: int) -> np.ndarray:
+    mask = _low_mask_u64(bitwidth)
+    x = payload.astype(np.uint64) ^ (murmur64Mixer(OP_TO_ID_U64["barrier"]) & mask)
+    shift = np.uint64(bitwidth // 2)
+    with np.errstate(over="ignore"):
+        for multiplier in (0xff51afd7ed558ccd, 0xc4ceb9fe1a85ec53):
+            x ^= x >> shift
+            x = (x * np.uint64(multiplier)) & mask
+    return x ^ (x >> shift)
+
+
 def _expected_u32_inv(x_u32: np.ndarray) -> np.ndarray:
-    mask = np.uint64(0xFFFFFFFF)
-    a = x_u32.astype(np.uint64) | np.uint64(1)
-    x = (np.uint64(2) - a) & mask
-    for _ in range(4):
-        factor = (np.uint64(2) - ((a * x) & mask)) & mask
-        x = (x * factor) & mask
-    x = (x & np.uint64(0xFFFFFFFE)) | (x_u32.astype(np.uint64) & np.uint64(1))
-    return x.astype(np.uint32)
+
+    def inv(d):
+        d = int(d)
+        if d == 0:
+            return 0
+        scale = d & -d
+        return scale * pow(d // scale, -1, 2**32 // scale)
+
+    return np.vectorize(inv, otypes=[np.uint32])(x_u32)
 
 
 def _expected_div_payload_i32(x_i32: np.ndarray, y_i32: np.ndarray) -> np.ndarray:
@@ -300,61 +408,37 @@ def _expected_div_payload_i32(x_i32: np.ndarray, y_i32: np.ndarray) -> np.ndarra
 
 
 def _expected_exp2_i32(x_i32: np.ndarray) -> np.ndarray:
-    mask = np.uint64(0xFFFFFFFF)
-    x = _mix_f32_bits_to_payload_u32(x_i32).astype(np.uint64)
-    x_minus_one = (x + mask) & mask
-    choose2 = ((x * x_minus_one) & mask) >> np.uint64(1)
-    x_low = (x & np.uint64(0x1FF)).astype(np.int64)
-    choose3 = (x_low * (x_low - 1) * (x_low - 2) // 6).astype(np.uint64)
-    y = (np.uint64(1) + (x << np.uint64(8)) + (choose2 << np.uint64(16)) + (choose3 << np.uint64(24))) & mask
-    return _unmix_payload_u32_to_f32_bits_i32(y.astype(np.uint32))
+    x = _mix_f32_bits_to_payload_u32(x_i32)
+    return _unmix_payload_u32_to_f32_bits_i32(np.power(np.uint32(3), x))
 
 
 def _expected_exp2_i64(x_i64: np.ndarray) -> np.ndarray:
     x = _mix_float_bits(x_i64, "f64")
-    with np.errstate(over="ignore"):
-        choose2 = (x * (x - np.uint64(1))) >> np.uint64(1)
-        x_low = (x & np.uint64(0x1FFFF)).astype(np.int64)
-        choose3 = (x_low * (x_low - 1) * (x_low - 2) // 6).astype(np.uint64)
-        y = (np.uint64(1) + (x << np.uint64(16)) + (choose2 << np.uint64(32)) + (choose3 << np.uint64(48)))
-    return _unmix_payload_to_float_bits(y, "f64")
+    return _unmix_payload_to_float_bits(np.power(np.uint64(3), x), "f64")
 
 
 def _expected_exp_i32(x_i32: np.ndarray) -> np.ndarray:
     x = _mix_f32_bits_to_payload_u32(x_i32).astype(np.uint64)
-    rcp_log2 = np.uint64(0x236ee9bf)
+    rcp_log2 = np.uint64(0x26a29a75)
     scaled = ((x * rcp_log2) & np.uint64(0xFFFFFFFF)).astype(np.uint32)
     return _expected_exp2_i32(_unmix_payload_u32_to_f32_bits_i32(scaled))
 
 
-def _expected_cossin_payload_u32(x_u32: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    mask = np.uint64(0xFFFFFFFF)
-    rcp5 = int(_inv_odd_u64(np.uint64(5)) & mask)
-    a = np.uint64((-3 * rcp5) & 0xFFFFFFFF)
-    b = np.uint64((4 * rcp5) & 0xFFFFFFFF)
-    x = x_u32.astype(np.uint64)
-    c = np.ones_like(x, dtype=np.uint64)
-    s = np.zeros_like(x, dtype=np.uint64)
+def _expected_trig(x_bits: np.ndarray, dtype: str, op: str) -> np.ndarray:
+    # Reference via complex exponentiation by squaring, wrapping in uint64.
+    x = _mix_float_bits(x_bits, dtype)
+    rcp5 = _inv_odd_u64(np.uint64(5))
+    c, s = np.ones_like(x), np.zeros_like(x)
     with np.errstate(over="ignore"):
-        for i in range(32):
-            c_double = (c * c - s * s) & mask
-            s_double = (np.uint64(2) * c * s) & mask
-            c_inc = (a * c_double - b * s_double) & mask
-            s_inc = (a * s_double + b * c_double) & mask
-            inc = (x & np.uint64(1 << (31 - i))) != 0
-            c = np.where(inc, c_inc, c_double) & mask
-            s = np.where(inc, s_inc, s_double) & mask
-    return c.astype(np.uint32), s.astype(np.uint32)
-
-
-def _expected_cos_i32(x_i32: np.ndarray) -> np.ndarray:
-    c, _ = _expected_cossin_payload_u32(_mix_f32_bits_to_payload_u32(x_i32))
-    return _unmix_payload_u32_to_f32_bits_i32(c)
-
-
-def _expected_sin_i32(x_i32: np.ndarray) -> np.ndarray:
-    _, s = _expected_cossin_payload_u32(_mix_f32_bits_to_payload_u32(x_i32))
-    return _unmix_payload_u32_to_f32_bits_i32(s)
+        a = -np.uint64(3) * rcp5
+        b = np.uint64(4) * rcp5
+        for bit in reversed(range(_float_dtype_info(dtype)[0])):
+            c_double = c * c - s * s
+            s_double = np.uint64(2) * c * s
+            inc = (x & np.uint64(1 << bit)) != 0
+            c = np.where(inc, a * c_double - b * s_double, c_double)
+            s = np.where(inc, a * s_double + b * c_double, s_double)
+    return _unmix_payload_to_float_bits(s if op == "sin" else c, dtype)
 
 
 def _expected_unary_tag_i32(x_i32: np.ndarray, op: str) -> np.ndarray:
@@ -433,11 +517,9 @@ BINARY_EXTERN_SYMBOLS = {
 
 TERNARY_EXTERN_SYMBOLS = {
     "cuda": [
-        ("fma", "__nv_fmaf"),
+        ("fma_rz", "__nv_fmaf_rz"),
     ],
-    "hip": [
-        ("fma", "__ocml_fma_f32"),
-    ],
+    "hip": [],
 }
 
 MIXED_EXTERN_SYMBOLS = {
@@ -511,6 +593,20 @@ def _binop_kernel(x_ptr, y_ptr, out_ptr, n_elements, OP: gl.constexpr, BLOCK: gl
         gl.static_assert(False, "unsupported OP")
 
     gl.store(out_ptr + offs, z, mask=mask)
+
+
+@triton.jit
+def _clamp_kernel(x_ptr, lo_ptr, hi_ptr, out_ptr, n_elements, PROPAGATE_NAN: tl.constexpr, BLOCK: tl.constexpr):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n_elements
+    x = tl.load(x_ptr + offs, mask=mask, other=0.0)
+    lo = tl.load(lo_ptr + offs, mask=mask, other=0.0)
+    hi = tl.load(hi_ptr + offs, mask=mask, other=0.0)
+    if PROPAGATE_NAN:
+        out = tl.clamp(x, lo, hi, propagate_nan=tl.PropagateNan.ALL)
+    else:
+        out = tl.clamp(x, lo, hi, propagate_nan=tl.PropagateNan.NONE)
+    tl.store(out_ptr + offs, out, mask=mask)
 
 
 @gluon.jit
@@ -631,6 +727,27 @@ def test_reciprocal_involution(device, fresh_knobs):
     _assert_payload_equal(out, x)
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_fpsan_softmax_shift_invariance(device, fresh_knobs, dtype):
+    _require_cuda_backend(device)
+    fresh_knobs.compilation.instrumentation_mode = "fpsan"
+
+    @triton.jit
+    def kernel(Logits, Raw, Shifted):
+        offsets = 2 * tl.program_id(0) + tl.arange(0, 2)
+        x = tl.load(Logits + offsets)
+        weights = tl.exp(x)
+        tl.store(Raw + offsets, weights / tl.sum(weights, 0))
+        tl.store(Shifted + offsets, tl.softmax(x))
+
+    # Each row sums two odd exponential payloads to an even denominator.
+    logits = torch.tensor([[1.0, 1.0], [1.0, 2.0]], device=device, dtype=dtype)
+    raw = torch.empty_like(logits)
+    shifted = torch.empty_like(logits)
+    kernel[(logits.shape[0], )](logits, raw, shifted)
+    _assert_payload_equal(raw, shifted)
+
+
 @pytest.mark.parametrize(
     "op,expected_fn",
     [
@@ -668,6 +785,54 @@ def test_binops_payload_semantics(device, op, expected_fn, fresh_knobs):
 
     out_np = out.cpu().numpy().astype(np.int32, copy=False)
     exp_np = expected_fn(x.cpu().numpy().astype(np.int32, copy=False), y.cpu().numpy().astype(np.int32, copy=False))
+    _assert_payload_equal(out_np, exp_np)
+
+
+@pytest.mark.parametrize("propagate_nan", [False, True], ids=["none", "all"])
+def test_clamp_payload_semantics(device, propagate_nan, fresh_knobs):
+    _require_cuda_backend(device)
+
+    fresh_knobs.compilation.instrumentation_mode = "fpsan"
+
+    n_elements = 1024
+    BLOCK = 256
+
+    g = torch.Generator(device="cuda")
+    g.manual_seed(17)
+    x = torch.randint(-(2**31), 2**31 - 1, (n_elements, ), dtype=torch.int32, device="cuda", generator=g)
+    a = torch.randint(-(2**31), 2**31 - 1, (n_elements, ), dtype=torch.int32, device="cuda", generator=g)
+    b = torch.randint(-(2**31), 2**31 - 1, (n_elements, ), dtype=torch.int32, device="cuda", generator=g)
+
+    # Exercise payload carriers whose raw float representation is a NaN.
+    nan_bits = np.array([0x7FC00000, 0x7F800001, 0xFFC12345, 0xFF800001], dtype=np.uint32).view(np.int32)
+    x[:len(nan_bits)] = torch.from_numpy(nan_bits.copy()).to(device="cuda")
+
+    x_np = x.cpu().numpy().astype(np.int32, copy=False)
+    a_np = a.cpu().numpy().astype(np.int32, copy=False)
+    b_np = b.cpu().numpy().astype(np.int32, copy=False)
+    a_payload = _u32_to_i32(_mix_f32_bits_to_payload_u32(a_np))
+    b_payload = _u32_to_i32(_mix_f32_bits_to_payload_u32(b_np))
+    a_is_lower = a_payload <= b_payload
+    lo_np = np.where(a_is_lower, a_np, b_np).astype(np.int32)
+    hi_np = np.where(a_is_lower, b_np, a_np).astype(np.int32)
+
+    lo = torch.from_numpy(lo_np).to(device="cuda")
+    hi = torch.from_numpy(hi_np).to(device="cuda")
+    out = torch.empty((n_elements, ), dtype=torch.int32, device="cuda")
+
+    grid = (triton.cdiv(n_elements, BLOCK), )
+    _clamp_kernel[grid](
+        triton.TensorWrapper(x, dtype=torch.float32),
+        triton.TensorWrapper(lo, dtype=torch.float32),
+        triton.TensorWrapper(hi, dtype=torch.float32),
+        triton.TensorWrapper(out, dtype=torch.float32),
+        n_elements,
+        PROPAGATE_NAN=propagate_nan,
+        BLOCK=BLOCK,
+    )
+
+    out_np = out.cpu().numpy().astype(np.int32, copy=False)
+    exp_np = _expected_clamp_i32(x_np, lo_np, hi_np)
     _assert_payload_equal(out_np, exp_np)
 
 
@@ -864,16 +1029,165 @@ def test_unary_math_identity(device, op, fresh_knobs):
         exp_bits = _expected_exp2_i32(x_bits)
     elif op == "neg":
         exp_bits = _expected_neg_i32(x_bits)
-    elif op == "cos":
-        exp_bits = _expected_cos_i32(x_bits)
-    elif op == "sin":
-        exp_bits = _expected_sin_i32(x_bits)
+    elif op in ("cos", "sin"):
+        exp_bits = _expected_trig(x_bits, "f32", op)
     else:
         exp_bits = _expected_unary_tag_i32(x_bits, op)
     _assert_payload_equal(out, exp_bits)
 
 
-def test_exp2_payload_f64(device, fresh_knobs):
+@pytest.mark.parametrize("frontend", ["triton", "gluon"])
+@pytest.mark.parametrize("expression", ["multiply", "fma"])
+def test_fpsan_barrier_expression_structure(device, fresh_knobs, frontend, expression):
+    _require_cuda_backend(device)
+    fresh_knobs.compilation.instrumentation_mode = "fpsan"
+    jit, lang = (triton.jit, tl) if frontend == "triton" else (gluon.jit, gl)
+
+    @jit
+    def kernel(A, B, C, Out, ANNOTATE: tl.constexpr, RHS: tl.constexpr, EXPR: tl.constexpr, GLUON: tl.constexpr,
+               WARP_SIZE: tl.constexpr):
+        if GLUON:
+            offsets = gl.arange(0, 256, layout=gl.BlockedLayout([1], [WARP_SIZE], [4], [0]))
+        else:
+            offsets = tl.arange(0, 256)
+        a = lang.load(A + offsets)
+        b = lang.load(B + offsets)
+        c = lang.load(C + offsets)
+        if RHS:
+            if EXPR == "multiply":
+                bc = b * c
+                if ANNOTATE:
+                    bc = lang.fpsan.barrier(bc)
+                out = a * bc
+            else:
+                out = lang.fma(a, b, c)
+        else:
+            ab = a * b
+            if ANNOTATE:
+                ab = lang.fpsan.barrier(ab)
+            if EXPR == "multiply":
+                out = ab * c
+            else:
+                out = ab + c
+        lang.store(Out + offsets, out)
+
+    rng = np.random.RandomState(17)
+    bits = [rng.randn(256).astype(np.float32).view(np.int32) for _ in range(3)]
+    inputs = [triton.TensorWrapper(torch.tensor(x, device=device), dtype=torch.float32) for x in bits]
+    outputs = {}
+    for annotate, rhs in itertools.product([False, True], repeat=2):
+        output = torch.empty(256, dtype=torch.int32, device=device)
+        kernel[(1, )](*inputs, triton.TensorWrapper(output, dtype=torch.float32), annotate, rhs, expression,
+                      frontend == "gluon", THREADS_PER_WARP, enable_fp_fusion=False)
+        outputs[annotate, rhs] = output.cpu().numpy()
+
+    np.testing.assert_array_equal(outputs[False, False], outputs[False, True])
+    assert np.any(outputs[True, False] != outputs[True, True])
+
+    a, b, c = [_mix_f32_bits_to_payload_u32(x) for x in bits]
+    product = _expected_barrier_payload_u64(a * b, 32).astype(np.uint32)
+    expected = product * c if expression == "multiply" else product + c
+    np.testing.assert_array_equal(outputs[True, False], _unmix_payload_u32_to_f32_bits_i32(expected))
+    if expression == "multiply":
+        expected = a * _expected_barrier_payload_u64(b * c, 32).astype(np.uint32)
+        np.testing.assert_array_equal(outputs[True, True], _unmix_payload_u32_to_f32_bits_i32(expected))
+    else:
+        np.testing.assert_array_equal(outputs[True, True], outputs[False, True])
+
+
+@pytest.mark.parametrize("frontend", ["triton", "gluon"])
+@pytest.mark.parametrize("src, dst", [("f64", "f32"), ("f32", "f16"), ("f16", "e5m2"), ("f64", "e5m2"),
+                                      ("f16", "bf16")])
+@pytest.mark.parametrize("op", ["add", "mul"])
+def test_fpsan_homomorphic_cast_barrier_placement(device, fresh_knobs, frontend, src, dst, op):
+    _require_cuda_backend(device)
+    fresh_knobs.compilation.instrumentation_mode = "fpsan"
+    fresh_knobs.compilation.fpsan_homomorphic_casts = False
+    jit, lang = (triton.jit, tl) if frontend == "triton" else (gluon.jit, gl)
+
+    @jit
+    def kernel(A, B, Cast, After, Before, BarrierAfter, BarrierBefore, BarrierRoundtrip, SRC: tl.constexpr,
+               DST: tl.constexpr, OP: tl.constexpr, GLUON: tl.constexpr, WARP_SIZE: tl.constexpr):
+        if GLUON:
+            offsets = gl.arange(0, 256, layout=gl.BlockedLayout([1], [WARP_SIZE], [4], [0]))
+        else:
+            offsets = tl.arange(0, 256)
+        a = lang.load(A + offsets)
+        b = lang.load(B + offsets)
+        narrow_a = lang.fpsan.homomorphic_cast(a, DST)
+        narrow_b = lang.fpsan.homomorphic_cast(b, DST)
+        if OP == "add":
+            wide = a + b
+            early = narrow_a.to(SRC) + narrow_b.to(SRC)
+        else:
+            wide = a * b
+            early = narrow_a.to(SRC) * narrow_b.to(SRC)
+        lang.store(Cast + offsets, narrow_a)
+        lang.store(After + offsets, lang.fpsan.homomorphic_cast(wide, DST))
+        lang.store(Before + offsets, lang.fpsan.homomorphic_cast(early, DST))
+        lang.store(BarrierAfter + offsets, lang.fpsan.homomorphic_cast(lang.fpsan.barrier(a), DST))
+        lang.store(BarrierBefore + offsets, lang.fpsan.barrier(narrow_a))
+        lang.store(BarrierRoundtrip + offsets, lang.fpsan.homomorphic_cast(lang.fpsan.barrier(narrow_a.to(SRC)), DST))
+
+    rng = np.random.RandomState(19)
+    a_bits, b_bits = [_random_float_bits(rng, (256, ), src) for _ in range(2)]
+    src_width, _, _, _, _, src_dtype = _float_dtype_info(src)
+    dst_width, _, _, storage_dtype, torch_dtype, dst_dtype = _float_dtype_info(dst)
+    _, a = _as_float_bits_tensor(a_bits, src)
+    _, b = _as_float_bits_tensor(b_bits, src)
+    outputs = [torch.empty(256, dtype=storage_dtype, device=device) for _ in range(6)]
+    kernel[(1, )](a, b, *[triton.TensorWrapper(out, dtype=torch_dtype) for out in outputs], src_dtype, dst_dtype, op,
+                  frontend == "gluon", THREADS_PER_WARP)
+
+    a_payload, b_payload = _mix_float_bits(a_bits, src), _mix_float_bits(b_bits, src)
+    mask = _low_mask_u64(dst_width)
+    narrow = a_payload & mask
+    with np.errstate(over="ignore"):
+        arithmetic = (a_payload + b_payload if op == "add" else a_payload * b_payload) & mask
+    after_barrier = _expected_barrier_payload_u64(a_payload, src_width) & mask
+    before_barrier = _expected_barrier_payload_u64(narrow, dst_width)
+    widened = _cast_float_payload_u64(narrow, dst_width, src_width)
+    roundtrip_barrier = _expected_barrier_payload_u64(widened, src_width) & mask
+    expected = [narrow, arithmetic, arithmetic, after_barrier, before_barrier, roundtrip_barrier]
+    for output, payload in zip(outputs, expected):
+        np.testing.assert_array_equal(output.cpu().numpy(), _unmix_payload_to_float_bits(payload, dst))
+    if src_width > dst_width:
+        assert np.any(after_barrier != before_barrier)
+        assert np.any(after_barrier != roundtrip_barrier)
+
+
+def test_absf_payload_semantics(device, fresh_knobs):
+    _require_cuda_backend(device)
+
+    fresh_knobs.compilation.instrumentation_mode = "fpsan"
+
+    n_elements = 1024
+    BLOCK = 256
+    rs = np.random.RandomState(0)
+    x_bits = rs.randint(-(2**31), 2**31 - 1, n_elements, dtype=np.int32)
+    # Zero, a subnormal, one, infinity, and signaling/quiet NaNs.
+    edges = np.array([0, 1, 0x3F800000, 0x7F800000, 0x7F800001, 0x7FC00001], dtype=np.uint32)
+    # Set the sign bit to add negative versions. The int32 view preserves the bits.
+    x_bits[:2 * len(edges)] = np.concatenate([edges, edges | np.uint32(0x80000000)]).view(np.int32)
+    x = torch.tensor(x_bits, dtype=torch.int32, device=device)
+    out = torch.empty_like(x)
+
+    grid = (triton.cdiv(n_elements, BLOCK), )
+    _unary_math_kernel[grid](
+        triton.TensorWrapper(x, dtype=torch.float32),
+        triton.TensorWrapper(out, dtype=torch.float32),
+        n_elements,
+        OP="abs",
+        BLOCK=BLOCK,
+        THREADS_PER_WARP=THREADS_PER_WARP,
+    )
+
+    # Clear only the sign bit, including for NaNs and negative zero.
+    _assert_payload_equal(out, x_bits & np.int32(0x7FFFFFFF))
+
+
+@pytest.mark.parametrize("op", ["exp2", "cos", "sin"])
+def test_unary_math_payload_f64(device, op, fresh_knobs):
     _require_cuda_backend(device)
 
     fresh_knobs.compilation.instrumentation_mode = "fpsan"
@@ -889,12 +1203,13 @@ def test_exp2_payload_f64(device, fresh_knobs):
         x,
         triton.TensorWrapper(out, dtype=torch.float64),
         n_elements,
-        OP="exp2",
+        OP=op,
         BLOCK=block,
         THREADS_PER_WARP=THREADS_PER_WARP,
     )
 
-    _assert_payload_equal(out, _expected_exp2_i64(x_bits))
+    expected = _expected_exp2_i64(x_bits) if op == "exp2" else _expected_trig(x_bits, "f64", op)
+    _assert_payload_equal(out, expected)
 
 
 def test_exp_add_mul_identity(device, fresh_knobs):
@@ -962,6 +1277,23 @@ def test_exp_add_mul_identity_f64(device, fresh_knobs):
     )
 
     _assert_payload_equal(out_add, out_mul)
+
+
+def test_exp2_homomorphic_cast_fp8(device, fresh_knobs):
+    _require_cuda_backend(device)
+    fresh_knobs.compilation.instrumentation_mode = "fpsan"
+
+    @gluon.jit
+    def kernel(out_ptr, WARP_SIZE: gl.constexpr):
+        offsets = gl.arange(0, 256, layout=gl.BlockedLayout([1], [WARP_SIZE], [4], [0]))
+        x = gl.fpsan.unembed(offsets, gl.float32)
+        p = gl.fpsan.homomorphic_cast(gl.exp2(x), gl.float8e5)
+        gl.store(out_ptr + offsets, gl.fpsan.embed(p))
+
+    out = torch.empty(256, dtype=torch.int8, device=device)
+    kernel[(1, )](out, THREADS_PER_WARP)
+    expected = np.power(np.uint8(3), np.arange(256, dtype=np.uint8))
+    np.testing.assert_array_equal(out.cpu().numpy().view(np.uint8), expected)
 
 
 def test_exp_exp2_scaled_identity(device, fresh_knobs):
@@ -1134,8 +1466,8 @@ def _extern_ternary_math_kernel(x_ptr, y_ptr, z_ptr, out_ptr, n_elements, OP: gl
     x = gl.load(x_ptr + offs, mask=mask, other=0.0)
     y = gl.load(y_ptr + offs, mask=mask, other=0.0)
     z = gl.load(z_ptr + offs, mask=mask, other=0.0)
-    if OP == "fma":
-        out = gl.extra.libdevice.fma(x, y, z)
+    if OP == "fma_rz":
+        out = gl.extra.libdevice.fma_rz(x, y, z)
     else:
         gl.static_assert(False, "unsupported OP")
     gl.store(out_ptr + offs, out, mask=mask)
@@ -1222,10 +1554,7 @@ def test_extern_ternary_payload_semantics(device, op, symbol, fresh_knobs):
         y.cpu().numpy().astype(np.int32, copy=False),
         z.cpu().numpy().astype(np.int32, copy=False),
     ]
-    if symbol == "__nv_fmaf":
-        exp_bits = _expected_fma_i32(*input_bits)
-    else:
-        exp_bits = _expected_extern_variadic_tag_i32(input_bits, symbol)
+    exp_bits = _expected_extern_variadic_tag_i32(input_bits, symbol)
     _assert_payload_equal(out, exp_bits)
 
 
@@ -1263,20 +1592,122 @@ def test_extern_mixed_payload_semantics(device, op, symbol, fresh_knobs):
     _assert_payload_equal(out, exp_bits)
 
 
+@gluon.jit
+def _inline_asm_math_kernel(x_ptr, y_ptr, out_ptr, n_elements, ASM: gl.constexpr, BLOCK: gl.constexpr,
+                            THREADS_PER_WARP: gl.constexpr):
+    pid = gl.program_id(0)
+    layout: gl.constexpr = gl.BlockedLayout(size_per_thread=[2], threads_per_warp=[THREADS_PER_WARP], warps_per_cta=[4],
+                                            order=[0])
+    offs = pid * BLOCK + gl.arange(0, BLOCK, layout=layout)
+    mask = offs < n_elements
+    x = gl.load(x_ptr + offs, mask=mask, other=0.0)
+    y = gl.load(y_ptr + offs, mask=mask, other=0.0)
+    out = gl.inline_asm_elementwise(ASM, "=r,r,r", [x, y], dtype=gl.float32, is_pure=True, pack=1)
+    gl.store(out_ptr + offs, out, mask=mask)
+
+
+@pytest.mark.parametrize("asm", ["add.f32 $0, $1, $2;", "sub.f32 $0, $1, $2;"])
+def test_inline_asm_payload_semantics(device, asm, fresh_knobs):
+    _require_cuda_backend(device)
+
+    fresh_knobs.compilation.instrumentation_mode = "fpsan"
+
+    n_elements = 1024
+    BLOCK = 256
+    g = torch.Generator(device="cuda")
+    g.manual_seed(43)
+    x = torch.randint(-(2**31), 2**31 - 1, (n_elements, ), dtype=torch.int32, device="cuda", generator=g)
+    y = torch.randint(-(2**31), 2**31 - 1, (n_elements, ), dtype=torch.int32, device="cuda", generator=g)
+    out = torch.empty((n_elements, ), dtype=torch.int32, device="cuda")
+
+    grid = (triton.cdiv(n_elements, BLOCK), )
+    _inline_asm_math_kernel[grid](
+        triton.TensorWrapper(x, dtype=torch.float32),
+        triton.TensorWrapper(y, dtype=torch.float32),
+        triton.TensorWrapper(out, dtype=torch.float32),
+        n_elements,
+        ASM=asm,
+        BLOCK=BLOCK,
+        THREADS_PER_WARP=THREADS_PER_WARP,
+    )
+
+    exp_bits = _expected_extern_variadic_tag_i32(
+        [x.cpu().numpy().astype(np.int32, copy=False),
+         y.cpu().numpy().astype(np.int32, copy=False)], asm)
+    _assert_payload_equal(out, exp_bits)
+
+
+@gluon.jit
+def _inline_asm_ue8m0_payload_kernel(scale_ptr, out_ptr, ASM: gl.constexpr, THREADS_PER_WARP: gl.constexpr):
+    layout: gl.constexpr = gl.BlockedLayout([2], [THREADS_PER_WARP], [4], [0])
+    offsets = gl.arange(0, 256, layout=layout)
+    scale = gl.load(scale_ptr + offsets)
+    out = gl.inline_asm_elementwise(ASM, "=r,h", [scale], dtype=gl.bfloat16, is_pure=True, pack=2)
+    gl.store(out_ptr + offsets, gl.fpsan.embed(out))
+
+
+@pytest.mark.parametrize("asm", ["cvt.rn.bf16x2.ue8m0x2 $0, $1;", "cvt.rn.bf16x2.ue8m0x2 $0,$1;"])
+def test_inline_asm_ue8m0_payload_semantics(device, asm, fresh_knobs):
+    _require_cuda_backend(device)
+    fresh_knobs.compilation.instrumentation_mode = "fpsan"
+
+    scales = torch.arange(256, device=device, dtype=torch.int32).to(torch.uint8)
+    out = torch.empty(256, device=device, dtype=torch.int16)
+    _inline_asm_ue8m0_payload_kernel[(1, )](scales, out, asm, THREADS_PER_WARP)
+
+    # Integer operands are sign-extended before applying the assembly's tag.
+    tag = np.uint16(stable_string_hash_u64(asm) & np.uint64(0xFFFF))
+    expected = scales.cpu().numpy().view(np.int8).astype(np.int16).view(np.uint16) ^ tag
+    _assert_payload_equal(out, expected)
+
+
+@gluon.jit
+def _swiglu_tanh_kernel(gate_ptr, linear_ptr, out_ptr, BLOCK: gl.constexpr, THREADS_PER_WARP: gl.constexpr):
+    layout: gl.constexpr = gl.BlockedLayout(size_per_thread=[2], threads_per_warp=[THREADS_PER_WARP], warps_per_cta=[4],
+                                            order=[0])
+    offs = gl.arange(0, BLOCK, layout=layout)
+    gate = gl.load(gate_ptr + offs)
+    linear = gl.load(linear_ptr + offs)
+    tanh = gl.inline_asm_elementwise("tanh.approx.f32 $0, $1;", "=f,f", [0.851 * gate], dtype=gl.float32, is_pure=True,
+                                     pack=1)
+    sig = gate * gl.fma(tanh, 0.5, 0.5)
+    gl.store(out_ptr + offs, gl.fma(sig, linear, sig))
+
+
+def test_swiglu_tanh_payload_semantics(device, fresh_knobs):
+    _require_cuda_backend(device)
+    fresh_knobs.compilation.instrumentation_mode = "fpsan"
+    g = torch.Generator(device="cuda")
+    g.manual_seed(44)
+    gate = torch.randint(-(2**31), 2**31 - 1, (128, ), dtype=torch.int32, device="cuda", generator=g)
+    linear = torch.randint(-(2**31), 2**31 - 1, (128, ), dtype=torch.int32, device="cuda", generator=g)
+    out = torch.empty_like(gate)
+    _swiglu_tanh_kernel[(1, )](triton.TensorWrapper(gate, dtype=torch.float32),
+                               triton.TensorWrapper(linear, dtype=torch.float32),
+                               triton.TensorWrapper(out, dtype=torch.float32), BLOCK=128,
+                               THREADS_PER_WARP=THREADS_PER_WARP)
+    gate_bits = gate.cpu().numpy()
+    half = np.full_like(gate_bits, np.float32(0.5).view(np.int32))
+    arg = _expected_mul_i32(gate_bits, np.full_like(gate_bits, np.float32(0.851).view(np.int32)))
+    tanh = _expected_extern_unary_tag_i32(arg, "tanh.approx.f32 $0, $1;")
+    sig = _expected_mul_i32(gate_bits, _expected_fma_i32(tanh, half, half))
+    _assert_payload_equal(out, _expected_fma_i32(sig, linear.cpu().numpy(), sig))
+
+
 def _expected_fma_i32(x_i32: np.ndarray, y_i32: np.ndarray, z_i32: np.ndarray) -> np.ndarray:
     return _expected_add_i32(_expected_mul_i32(x_i32, y_i32), z_i32)
 
 
 def _expected_trunc_ext_roundtrip_i32(x_i32: np.ndarray) -> np.ndarray:
     x_u32 = _mix_f32_bits_to_payload_u32(x_i32)
-    trunc_u16 = _signed_cast_payload_u64(x_u32, 32, 16)
-    out_u32 = _signed_cast_payload_u64(trunc_u16, 16, 32).astype(np.uint32)
+    trunc_u16 = _cast_float_payload_u64(x_u32, 32, 16)
+    out_u32 = _cast_float_payload_u64(trunc_u16, 16, 32).astype(np.uint32)
     return _unmix_payload_u32_to_f32_bits_i32(out_u32)
 
 
 def _expected_ext_f16_to_f32_i32(x_i16: np.ndarray) -> np.ndarray:
     payload_u16 = _mix_float_bits_to_payload_u64(x_i16.view(np.uint16), 16, 0x3C00)
-    out_u32 = _signed_cast_payload_u64(payload_u16, 16, 32).astype(np.uint32)
+    out_u32 = _cast_float_payload_u64(payload_u16, 16, 32).astype(np.uint32)
     return _unmix_payload_u32_to_f32_bits_i32(out_u32)
 
 
@@ -1406,14 +1837,56 @@ def test_cast_ext_payload_semantics(device, fresh_knobs):
     _assert_payload_equal(out_np[:3], special_f32_bits)
 
 
+@gluon.jit
+def _downcast_placement_kernel(x_ptr, y_ptr, after_ptr, before_ptr, n_elements, BLOCK: gl.constexpr,
+                               THREADS_PER_WARP: gl.constexpr):
+    pid = gl.program_id(0)
+    layout: gl.constexpr = gl.BlockedLayout(size_per_thread=[2], threads_per_warp=[THREADS_PER_WARP], warps_per_cta=[4],
+                                            order=[0])
+    offs = pid * BLOCK + gl.arange(0, BLOCK, layout=layout)
+    mask = offs < n_elements
+    x = gl.load(x_ptr + offs, mask=mask, other=0.0)
+    y = gl.load(y_ptr + offs, mask=mask, other=0.0)
+    after = (x * y).to(gl.bfloat16)
+    before = x.to(gl.bfloat16) * y.to(gl.bfloat16)
+    gl.store(after_ptr + offs, after, mask=mask)
+    gl.store(before_ptr + offs, before, mask=mask)
+
+
+def test_downcast_placement_payload_semantics(device, fresh_knobs):
+    _require_cuda_backend(device)
+    fresh_knobs.compilation.instrumentation_mode = "fpsan"
+
+    n_elements = 1024
+    BLOCK = 256
+    rs = np.random.RandomState(41)
+    x_bits = _random_float_bits(rs, (n_elements, ), "f32")
+    y_bits = _random_float_bits(rs, (n_elements, ), "f32")
+    _, xw = _as_float_bits_tensor(x_bits, "f32")
+    _, yw = _as_float_bits_tensor(y_bits, "f32")
+    after, afterw = _as_float_bits_tensor(np.empty((n_elements, ), dtype=np.int16), "bf16")
+    before, beforew = _as_float_bits_tensor(np.empty((n_elements, ), dtype=np.int16), "bf16")
+
+    grid = (triton.cdiv(n_elements, BLOCK), )
+    _downcast_placement_kernel[grid](xw, yw, afterw, beforew, n_elements, BLOCK=BLOCK,
+                                     THREADS_PER_WARP=THREADS_PER_WARP)
+
+    expected_after = _cast_float_bits(_mul_float_bits(x_bits, y_bits, "f32"), "f32", "bf16")
+    expected_before = _mul_float_bits(_cast_float_bits(x_bits, "f32", "bf16"), _cast_float_bits(y_bits, "f32", "bf16"),
+                                      "bf16")
+    _assert_payload_equal(after, expected_after)
+    _assert_payload_equal(before, expected_before)
+    assert torch.any(after != before)
+
+
 def _mm_payload_bits(a_bits: np.ndarray, b_bits: np.ndarray, c_bits: np.ndarray, type_a: str, type_b: str,
                      acc_type: str) -> np.ndarray:
     # Computes: c + a @ b in Z/(2^acc_width) on mixed float payload bits.
     a_width = _float_dtype_info(type_a)[0]
     b_width = _float_dtype_info(type_b)[0]
     acc_width = _float_dtype_info(acc_type)[0]
-    a_u = _signed_cast_payload_u64(_mix_float_bits(a_bits, type_a), a_width, acc_width)
-    b_u = _signed_cast_payload_u64(_mix_float_bits(b_bits, type_b), b_width, acc_width)
+    a_u = _cast_float_payload_u64(_mix_float_bits(a_bits, type_a), a_width, acc_width)
+    b_u = _cast_float_payload_u64(_mix_float_bits(b_bits, type_b), b_width, acc_width)
     c_u = _mix_float_bits(c_bits, acc_type) if c_bits is not None else None
     assert a_u.shape[-1] == b_u.shape[-2]
     with np.errstate(over="ignore"):
@@ -1454,8 +1927,8 @@ def _mix_dot_scaled_elem(val: np.uint64, elem_type: str) -> np.uint64:
     return val
 
 
-def _signed_cast_payload_scalar(payload: np.uint64, src_bitwidth: int, dst_bitwidth: int) -> np.uint64:
-    casted = _signed_cast_payload_u64(np.asarray([payload], dtype=np.uint64), src_bitwidth, dst_bitwidth)
+def _cast_float_payload_scalar(payload: np.uint64, src_bitwidth: int, dst_bitwidth: int) -> np.uint64:
+    casted = _cast_float_payload_u64(np.asarray([payload], dtype=np.uint64), src_bitwidth, dst_bitwidth)
     return np.uint64(casted[0])
 
 
@@ -1464,13 +1937,13 @@ def _dot_scaled_compute_payload_elem(val: np.uint64, elem_type: str, compute_typ
     compute_width = 16
     if elem_type in ("e4m3", "e5m2"):
         payload = _mix_dot_scaled_elem(val, elem_type)
-        return _signed_cast_payload_scalar(payload, 8, compute_width)
+        return _cast_float_payload_scalar(payload, 8, compute_width)
     if elem_type == "bf16":
         payload = _mix_float_scalar(val, 16, 0x3F80)
-        return _signed_cast_payload_scalar(payload, 16, compute_width)
+        return _cast_float_payload_scalar(payload, 16, compute_width)
     if elem_type == "fp16":
         payload = _mix_float_scalar(val, 16, 0x3C00)
-        return _signed_cast_payload_scalar(payload, 16, compute_width)
+        return _cast_float_payload_scalar(payload, 16, compute_width)
 
     # Match sanitized fp4_to_fp: unpacked e2m1 bits are zero-extended into the
     # destination floating-point payload.  Float6 formats use the same fallback
@@ -1480,12 +1953,12 @@ def _dot_scaled_compute_payload_elem(val: np.uint64, elem_type: str, compute_typ
 
 def _dot_scaled_scale_payload(raw_scale: np.uint64, compute_type: str) -> np.uint64:
     if compute_type == "bf16":
-        raw_bf16 = (raw_scale & np.uint64(0xFF)) << np.uint64(7)
+        raw_bf16 = np.maximum((raw_scale & np.uint64(0xFF)) << np.uint64(7), np.uint64(0x0040))
         return _mix_float_scalar(raw_bf16, 16, 0x3F80)
     if compute_type == "fp16":
         raw_f32 = (raw_scale & np.uint64(0xFF)) << np.uint64(23)
         payload_f32 = _mix_float_scalar(raw_f32, 32, 0x3F800000)
-        return _signed_cast_payload_scalar(payload_f32, 32, 16)
+        return _cast_float_payload_scalar(payload_f32, 32, 16)
     raise ValueError(f"unsupported dot_scaled compute type: {compute_type}")
 
 
@@ -1513,8 +1986,8 @@ def _dot_scaled_payload_u32(a_data: np.ndarray, b_data: np.ndarray, a_scale, b_s
             if b_scale is not None:
                 b_scale_val = _dot_scaled_scale_payload(np.uint64(b_scale[j, kk // 32]), scale_compute_type)
                 b_val = (b_val * b_scale_val) & compute_mask
-            a_val = _signed_cast_payload_scalar(a_val, 16, 32)
-            b_val = _signed_cast_payload_scalar(b_val, 16, 32)
+            a_val = _cast_float_payload_scalar(a_val, 16, 32)
+            b_val = _cast_float_payload_scalar(b_val, 16, 32)
             s = (s + a_val * b_val) & mask
         out[i, j] = s
     return _unmix_payload_u32_to_f32_bits_i32(out.astype(np.uint32))
@@ -1552,15 +2025,15 @@ def _mm_scaled_payload_u32(a_u8: np.ndarray, b_u8: np.ndarray, a_scale_u8: np.nd
         if elem_type in ("e4m3", "e5m2"):
             one_bits = 0x38 if elem_type == "e4m3" else 0x3C
             payload = _mix_float_bits_to_payload_u64(data, 8, one_bits)
-            return _signed_cast_payload_u64(payload, 8, 16)
+            return _cast_float_payload_u64(payload, 8, 16)
         return data & np.uint64(0xFFFF)
 
     def scale_payload_matrix(raw_scale: np.ndarray) -> np.ndarray:
         if scale_type == "e4m3":
             payload = _mix_float_bits_to_payload_u64(raw_scale, 8, 0x38)
-            return _signed_cast_payload_u64(payload, 8, 16)
+            return _cast_float_payload_u64(payload, 8, 16)
         assert scale_type == "e8m0"
-        raw_bf16 = (raw_scale & np.uint64(0xFF)) << np.uint64(7)
+        raw_bf16 = np.maximum((raw_scale & np.uint64(0xFF)) << np.uint64(7), np.uint64(0x0040))
         return _mix_float_bits_to_payload_u64(raw_bf16, 16, 0x3F80)
 
     a_payload = compute_payload_matrix(unpack_payload_matrix(a_u8, a_pack, pack_axis=1), type_a)
@@ -1576,8 +2049,8 @@ def _mm_scaled_payload_u32(a_u8: np.ndarray, b_u8: np.ndarray, a_scale_u8: np.nd
         end = start + scale_factor
         lhs = (a_payload[:, start:end] * a_scale_payload[:, group:group + 1]) & compute_mask
         rhs = (b_payload[start:end, :] * b_scale_payload[:, group][None, :]) & compute_mask
-        lhs = _signed_cast_payload_u64(lhs, 16, 32)
-        rhs = _signed_cast_payload_u64(rhs, 16, 32)
+        lhs = _cast_float_payload_u64(lhs, 16, 32)
+        rhs = _cast_float_payload_u64(rhs, 16, 32)
         out = (out + (lhs @ rhs)) & mask32
     return _unmix_payload_u32_to_f32_bits_i32(out.astype(np.uint32))
 
@@ -1657,11 +2130,17 @@ _WARP_GROUP_MMA_CASES = [
 ]
 
 _TCGEN05_MMA_CASES = [
-    *[pytest.param(*dtypes, 64, 64, 64, id=f"{'-'.join(dtypes)}-broad") for dtypes in _TCGEN05_FLOAT_DTYPES],
+    *[pytest.param(*dtypes, 64, 64, 64, False, id=f"{'-'.join(dtypes)}-broad") for dtypes in _TCGEN05_FLOAT_DTYPES],
     *[
-        pytest.param(*dtypes, 64, 8, _native_mma_k(dtypes[0]), id=f"{'-'.join(dtypes)}-minimum")
+        pytest.param(*dtypes, 64, 8, _native_mma_k(dtypes[0]), False, id=f"{'-'.join(dtypes)}-minimum")
         for dtypes in _TCGEN05_FLOAT_DTYPES
     ],
+    # Exercise the short byte MMA with both narrow and multi-byte accumulations.
+    pytest.param("f16", "f16", "f16", 64, 64, 16, False, id="k16-f16-acc"),
+    pytest.param("f32", "f32", "f32", 64, 64, 16, False, id="k16-f32-inputs"),
+    pytest.param("bf16", "bf16", "f32", 64, 64, 64, True, id="nonzero-shared-subviews"),
+    # FPSan tiles A in M but loads the entire transposed B subview.
+    pytest.param("bf16", "bf16", "f32", 128, 64, 32, True, id="whole-and-tiled-subviews"),
 ]
 
 _TCGEN05_MMA_SCALED_CASES = [
@@ -1674,6 +2153,7 @@ _TCGEN05_MMA_SCALED_CASES = [
                      id=f"{type_a}-{type_b}-mxfp-minimum") for type_a, type_b in _TCGEN05_SCALED_DTYPES
     ],
     pytest.param("e2m1", "e2m1", 128, 128, 64, 16, "e4m3", id="e2m1-e2m1-nvfp4-minimum"),
+    pytest.param("e2m1", "e2m1", 128, 128, 256, 16, "e4m3", id="e2m1-e2m1-nvfp4-wide-scales"),
 ]
 
 
@@ -1726,6 +2206,122 @@ def test_dot_fma(device, type_a, type_b, acc_type, m, n, k, fresh_knobs):
     assert "ttng.warp_group_dot" not in ttgir
 
     _assert_payload_equal(out, exp_bits)
+
+
+@pytest.mark.skipif(not is_cuda(), reason="Requires NVIDIA dot acceleration")
+@pytest.mark.parametrize(("src_type", "mid_type"), [
+    pytest.param("f16", "f32", id="f16-f32"),
+    pytest.param("e4m3", "bf16", id="e4m3-bf16"),
+])
+@pytest.mark.parametrize("m", [
+    pytest.param(16, id="mma-v2"),
+    pytest.param(64, id="tcgen05", marks=pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")),
+])
+def test_dot_explicit_and_implicit_upcasts_match(device, src_type, mid_type, m, fresh_knobs):
+    _require_cuda_backend(device)
+    capability = torch.cuda.get_device_capability()[0]
+    if capability < 8:
+        pytest.skip("dot acceleration requires Ampere or newer")
+    if src_type == "e4m3" and capability < 9:
+        pytest.skip("E4M3 requires Hopper or newer")
+
+    M = m
+    N = 16
+    K = 32
+    fresh_knobs.compilation.instrumentation_mode = "fpsan"
+
+    @triton.jit
+    def kernel(a, b, out, EXPLICIT: tl.constexpr, UPCAST_TYPE: tl.constexpr, M: tl.constexpr, N: tl.constexpr,
+               K: tl.constexpr):
+        rows = tl.arange(0, M)[:, None]
+        cols = tl.arange(0, N)[None, :]
+        kk_a = tl.arange(0, K)[None, :]
+        kk_b = tl.arange(0, K)[:, None]
+        av = tl.load(a + rows * K + kk_a)
+        bv = tl.load(b + kk_b * N + cols)
+        if EXPLICIT:
+            av = av.to(UPCAST_TYPE)
+            bv = bv.to(UPCAST_TYPE)
+        tl.store(out + rows * N + cols, tl.dot(av, bv))
+
+    rs = np.random.RandomState(37)
+    a_bits = _random_float_bits(rs, (M, K), src_type)
+    b_bits = _random_float_bits(rs, (K, N), src_type)
+    _, aw = _as_float_bits_tensor(a_bits, src_type)
+    _, bw = _as_float_bits_tensor(b_bits, src_type)
+    implicit, implicitw = _as_float_bits_tensor(np.empty((M, N), dtype=np.int32), "f32")
+    explicit, explicitw = _as_float_bits_tensor(np.empty((M, N), dtype=np.int32), "f32")
+    upcast_type = tl.bfloat16 if mid_type == "bf16" else tl.float32
+
+    kernel[(1, )](aw, bw, implicitw, EXPLICIT=False, UPCAST_TYPE=upcast_type, M=M, N=N, K=K, num_warps=4)
+    kernel[(1, )](aw, bw, explicitw, EXPLICIT=True, UPCAST_TYPE=upcast_type, M=M, N=N, K=K, num_warps=4)
+
+    implicit_expected = _mm_payload_bits(a_bits, b_bits, None, src_type, src_type, "f32")
+    explicit_expected = _mm_payload_bits(_cast_float_bits(a_bits, src_type, mid_type),
+                                         _cast_float_bits(b_bits, src_type, mid_type), None, mid_type, mid_type, "f32")
+    np.testing.assert_array_equal(implicit_expected, explicit_expected)
+    _assert_payload_equal(implicit, implicit_expected)
+    _assert_payload_equal(explicit, explicit_expected)
+
+
+@pytest.mark.skipif(not is_cuda(), reason="Requires NVIDIA dot acceleration")
+@pytest.mark.parametrize("homomorphic_casts", [
+    pytest.param(False, id="non-homomorphic", marks=pytest.mark.xfail(
+        strict=True, reason="FPSan downcasts are non-homomorphic by default")),
+    pytest.param(True, id="homomorphic"),
+])
+def test_bf16_dot_sharding(device, homomorphic_casts, fresh_knobs):
+    _require_cuda_backend(device)
+    if torch.cuda.get_device_capability()[0] < 8:
+        pytest.skip("dot acceleration requires Ampere or newer")
+
+    M = N = K = 64
+    HALF = K // 2
+    fresh_knobs.compilation.instrumentation_mode = "fpsan"
+
+    @triton.jit
+    def dot(a, b, out, K_START: tl.constexpr, BLOCK_K: tl.constexpr):
+        rows = tl.arange(0, 64)[:, None]
+        cols = tl.arange(0, 64)[None, :]
+        ka = tl.arange(0, BLOCK_K)[None, :] + K_START
+        kb = tl.arange(0, BLOCK_K)[:, None] + K_START
+        av = tl.load(a + rows * 64 + ka)
+        bv = tl.load(b + kb * 64 + cols)
+        tl.store(out + rows * 64 + cols, tl.dot(av, bv).to(tl.bfloat16))
+
+    @triton.jit
+    def add(left, right, out):
+        offsets = tl.arange(0, 4096)
+        tl.store(out + offsets, tl.load(left + offsets) + tl.load(right + offsets))
+
+    # The two non-zero products are 0x00ff * 0x0101 = 0xffff and 1.
+    # The whole dot therefore narrows 0x00010000 once, while sharding narrows
+    # 0xffff and 1 separately and adds them in the BF16 payload ring.
+    a_payload = np.zeros((M, K), dtype=np.uint64)
+    b_payload = np.zeros((K, N), dtype=np.uint64)
+    a_payload[:, 0] = 0x00FF
+    b_payload[0, :] = 0x0101
+    a_payload[:, HALF] = 1
+    b_payload[HALF, :] = 1
+    a_bits = _unmix_payload_to_float_bits(a_payload, "bf16")
+    b_bits = _unmix_payload_to_float_bits(b_payload, "bf16")
+    _, aw = _as_float_bits_tensor(a_bits, "bf16")
+    _, bw = _as_float_bits_tensor(b_bits, "bf16")
+    whole, wholew = _as_float_bits_tensor(np.empty((M, N), dtype=np.int16), "bf16")
+    left, leftw = _as_float_bits_tensor(np.empty((M, N), dtype=np.int16), "bf16")
+    right, rightw = _as_float_bits_tensor(np.empty((M, N), dtype=np.int16), "bf16")
+    split, splitw = _as_float_bits_tensor(np.empty((M, N), dtype=np.int16), "bf16")
+
+    # Ensure toggling the knob cannot reuse an in-process cached kernel.
+    fresh_knobs.compilation.fpsan_homomorphic_casts = False
+    dot[(1, )](aw, bw, wholew, K_START=0, BLOCK_K=K, num_warps=4)
+    fresh_knobs.compilation.fpsan_homomorphic_casts = homomorphic_casts
+
+    dot[(1, )](aw, bw, wholew, K_START=0, BLOCK_K=K, num_warps=4)
+    dot[(1, )](aw, bw, leftw, K_START=0, BLOCK_K=HALF, num_warps=4)
+    dot[(1, )](aw, bw, rightw, K_START=HALF, BLOCK_K=HALF, num_warps=4)
+    add[(1, )](leftw, rightw, splitw, num_warps=4)
+    torch.testing.assert_close(whole, split, atol=0, rtol=0)
 
 
 @pytest.mark.skipif(not is_cuda(), reason="Requires NVIDIA MMA v2")
@@ -1900,7 +2496,7 @@ def test_warpgroup_mma(device, use_acc, is_async, type_a, type_b, acc_type, m, n
     _assert_payload_equal(out, exp_bits)
 
 
-@pytest.mark.skipif(not (is_hip_cdna4() or is_hip_gfx1250()), reason="Requires DotScaledOp support (CDNA4, or GFX1250)")
+@pytest.mark.skipif(not (is_hip_cdna4() or is_hip_cdna5()), reason="Requires DotScaledOp support (CDNA4, or CDNA5)")
 @pytest.mark.parametrize("type_a", ["e2m1", "e4m3", "e5m2", "bf16", "fp16"])
 @pytest.mark.parametrize("type_b", ["e2m1", "e4m3", "e5m2", "bf16", "fp16"])
 def test_dot_scaled(device, type_a, type_b, fresh_knobs):
@@ -1980,13 +2576,14 @@ def test_dot_scaled(device, type_a, type_b, fresh_knobs):
 
 @pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
 @pytest.mark.parametrize("use_acc", [False, True])
-@pytest.mark.parametrize(("type_a", "type_b", "acc_type", "m", "n", "k"), _TCGEN05_MMA_CASES)
-def test_tcgen05_mma(device, use_acc, type_a, type_b, acc_type, m, n, k, fresh_knobs):
+@pytest.mark.parametrize(("type_a", "type_b", "acc_type", "m", "n", "k", "subview"), _TCGEN05_MMA_CASES)
+def test_tcgen05_mma(device, use_acc, type_a, type_b, acc_type, m, n, k, subview, fresh_knobs):
     _require_cuda_backend(device)
 
     M = gl.constexpr(m)
     N = gl.constexpr(n)
     K = gl.constexpr(k)
+    SUBVIEW = gl.constexpr(subview)
 
     fresh_knobs.compilation.instrumentation_mode = "fpsan"
 
@@ -2009,8 +2606,16 @@ def test_tcgen05_mma(device, use_acc, type_a, type_b, acc_type, m, n, k, fresh_k
 
         smem_layout_a: gl.constexpr = gl.NVMMASharedLayout.get_default_for([M, K], A_DTYPE)
         smem_layout_b: gl.constexpr = gl.NVMMASharedLayout.get_default_for([N, K], B_DTYPE)
-        smem_a = gl.allocate_shared_memory(A_DTYPE, [M, K], smem_layout_a)
-        smem_b = gl.allocate_shared_memory(B_DTYPE, [N, K], smem_layout_b)
+        if SUBVIEW:
+            # Both the parent's offset and the dynamic MMA tile offset contribute
+            # to the shared address, including after the RHS transpose.
+            parent_a = gl.allocate_shared_memory(A_DTYPE, [2 * M, K], smem_layout_a)
+            parent_b = gl.allocate_shared_memory(B_DTYPE, [N, 2 * K], smem_layout_b)
+            smem_a = parent_a.slice(M, M, dim=0)
+            smem_b = parent_b.slice(K, K, dim=1)
+        else:
+            smem_a = gl.allocate_shared_memory(A_DTYPE, [M, K], smem_layout_a)
+            smem_b = gl.allocate_shared_memory(B_DTYPE, [N, K], smem_layout_b)
         smem_a.store(a_tile)
         smem_b.store(b_tile)
 
@@ -2053,6 +2658,45 @@ def test_tcgen05_mma(device, use_acc, type_a, type_b, acc_type, m, n, k, fresh_k
                   ACC_BITWIDTH=acc_bitwidth)
 
     _assert_payload_equal(out, exp_bits)
+
+
+@pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
+@pytest.mark.parametrize("block_k", [16, 64])
+@pytest.mark.parametrize("steps", [0, 1, 3])
+def test_tcgen05_mma_loop_payload(device, fresh_knobs, block_k, steps):
+    _require_cuda_backend(device)
+    fresh_knobs.compilation.instrumentation_mode = "fpsan"
+
+    @triton.jit
+    def kernel(A, B, C, OUT, STEPS, BK: tl.constexpr):
+        i = tl.arange(0, 128)
+        j = tl.arange(0, 128)
+        k = tl.arange(0, BK)
+        idx = i[:, None] * 128 + j[None, :]
+        acc = tl.load(C + idx)
+        for t in range(STEPS):
+            a = tl.load(A + i[:, None] * (3 * BK) + t * BK + k[None, :])
+            b = tl.load(B + j[None, :] * (3 * BK) + t * BK + k[:, None])
+            acc = tl.dot(a, b, acc)
+        tl.store(OUT + idx, acc)
+
+    rs = np.random.RandomState(27)
+    a = _random_float_bits(rs, (128, 3 * block_k), "bf16")
+    b = _random_float_bits(rs, (128, 3 * block_k), "bf16")
+    c = _random_float_bits(rs, (128, 128), "f32")
+    _, aw = _as_float_bits_tensor(a, "bf16")
+    _, bw = _as_float_bits_tensor(b, "bf16")
+    _, cw = _as_float_bits_tensor(c, "f32")
+    out, outw = _as_float_bits_tensor(np.empty_like(c), "f32")
+    compiled = kernel[(1, )](aw, bw, cw, outw, steps, block_k, num_warps=4, num_stages=1)
+    end = steps * block_k
+    expected = _mm_payload_bits(a[:, :end], b[:, :end].T, c, "bf16", "bf16", "f32")
+    _assert_payload_equal(out, expected)
+    if steps == 3:
+        # The dynamic loop carries its accumulator without emulated TMEM.
+        assert compiled.metadata.profile_scratch_size == 0
+    if block_k == 16:
+        assert "mma.sync.aligned.m16n8k16.row.col.s32" in compiled.asm["ptx"]
 
 
 @pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
@@ -2120,6 +2764,118 @@ def test_tcgen05_mma_warp_specialize_partition(device, partition_warps, fresh_kn
 
 
 @pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
+@pytest.mark.parametrize("mode", ["fpsan", "fpsan,consan"])
+def test_tcgen05_partition_tma_reuse(device, fresh_knobs, mode):
+    _require_cuda_backend(device)
+    fresh_knobs.compilation.instrumentation_mode = mode
+    N = gl.constexpr(64)
+
+    @gluon.jit
+    def fill(desc, tile, ready, done):
+        for i in range(2):
+            mbarrier.expect(ready, N * N * 2)
+            hopper.tma.async_load(desc, [i * N, 0], ready, tile)
+            mbarrier.wait(done, phase=i)
+
+    @gluon.jit
+    def multiply(tile, acc, ready, done):
+        for i in range(2):
+            mbarrier.wait(ready, phase=i)
+            # The other partition can overwrite the tile as soon as the MMA completes.
+            tcgen05_mma(tile, tile.permute((1, 0)), acc, use_acc=i != 0, mbarriers=[done])
+
+    @gluon.jit
+    def kernel(desc, out):
+        tile = gl.allocate_shared_memory(gl.float16, [N, N], desc.layout)
+        acc = allocate_tensor_memory(gl.float32, [N, N], layout=TensorMemoryLayout((N, N), col_stride=1))
+        ready = mbarrier.allocate_mbarrier()
+        done = mbarrier.allocate_mbarrier()
+        mbarrier.init(ready, count=1)
+        mbarrier.init(done, count=1)
+        gl.warp_specialize([(fill, (desc, tile, ready, done)), (multiply, (tile, acc, ready, done))], [2])
+        mbarrier.invalidate(ready)
+        mbarrier.invalidate(done)
+        row = gl.arange(0, N)[:, None]
+        col = gl.arange(0, N)[None, :]
+        gl.store(out + row * N + col, acc.load())
+
+    n = N.value
+    bits = _random_float_bits(np.random.RandomState(0), (2 * n, n), "f16")
+    x = torch.tensor(bits, device=device).view(torch.float16)
+    layout = gl.NVMMASharedLayout.get_default_for([n, n], gl.float16)
+    desc = gluon.nvidia.hopper.TensorDescriptor.from_tensor(x, [n, n], layout)
+    out = torch.empty((n, n), device=device, dtype=torch.float32)
+    kernel[(1, )](desc, out)
+    expected = None
+    for a in np.split(bits, 2):
+        expected = _mm_payload_bits(a, a.T, expected, "f16", "f16", "f32")
+    _assert_payload_equal(out, expected)
+
+
+@pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
+@pytest.mark.parametrize("num_ctas,async_uses", [(1, 0), (2, 0), (4, 0), (1, 1), (1, 2), (2, 2)])
+def test_tcgen05_mma_independent_ctas(device, num_ctas, async_uses, fresh_knobs):
+    _require_cuda_backend(device)
+    fresh_knobs.compilation.instrumentation_mode = "fpsan"
+    m, n, k = 64, 64 * num_ctas, 32
+    replicated = tuple((0, 0) for _ in range(num_ctas.bit_length() - 1))
+    columns = tuple((0, 1 << i) for i in range(num_ctas.bit_length() - 1))
+    b_rows = tuple((1 << i, 0) for i in range(num_ctas.bit_length() - 1))
+
+    @gluon.jit
+    def kernel(a_ptr, b_ptr, out_ptr, N: gl.constexpr, ACGA: gl.constexpr, BCGA: gl.constexpr, DCGA: gl.constexpr,
+               ASYNC_USES: gl.constexpr):
+        al: gl.constexpr = gl.BlockedLayout([1, 4], [4, 8], [4, 1], [1, 0], cga_layout=ACGA)
+        bl: gl.constexpr = gl.BlockedLayout([1, 4], [4, 8], [4, 1], [1, 0], cga_layout=BCGA)
+        am = gl.arange(0, 64, gl.SliceLayout(1, al))
+        ak = gl.arange(0, 32, gl.SliceLayout(0, al))
+        bn = gl.arange(0, N, gl.SliceLayout(1, bl))
+        bk = gl.arange(0, 32, gl.SliceLayout(0, bl))
+        a_ptrs = a_ptr + am[:, None] * 32 + ak[None, :]
+        b = gl.load(b_ptr + bn[:, None] * 32 + bk[None, :])
+        ash: gl.constexpr = gl.NVMMASharedLayout.get_default_for((64, 32), gl.bfloat16, cga_layout=ACGA)
+        bsh: gl.constexpr = gl.NVMMASharedLayout.get_default_for((N, 32), gl.bfloat16, cga_layout=BCGA)
+        if ASYNC_USES:
+            stages = gl.allocate_shared_memory(gl.bfloat16, (2, 64, 32), ash)
+            smem_a = stages.index(0)
+            async_copy.async_load(smem_a, a_ptrs)
+            async_copy.commit_group()
+            async_copy.wait_group(0)
+        else:
+            smem_a = gl.allocate_shared_memory(gl.bfloat16, (64, 32), ash, gl.load(a_ptrs))
+        smem_b = gl.allocate_shared_memory(gl.bfloat16, (N, 32), bsh, b)
+        tmem_layout: gl.constexpr = TensorMemoryLayout((64, 64), col_stride=1, cga_layout=DCGA)
+        acc = allocate_tensor_memory(gl.float32, (64, N), tmem_layout)
+        layout: gl.constexpr = acc.get_reg_layout()
+        rows = gl.arange(0, 64, gl.SliceLayout(1, layout))
+        cols = gl.arange(0, N, gl.SliceLayout(0, layout))
+        offsets = rows[:, None] * N + cols[None, :]
+        bar = mbarrier.allocate_mbarrier()
+        mbarrier.init(bar, count=1)
+        # Independent MMAs own columns; FPSan may compute using a row partition.
+        for i in gl.static_range(ASYNC_USES if ASYNC_USES else 1):
+            tcgen05_mma(smem_a, smem_b.permute((1, 0)), acc, use_acc=i != 0, multicast=False, mbarriers=[bar])
+            mbarrier.wait(bar, phase=i % 2, deps=[smem_a, smem_b])
+        mbarrier.invalidate(bar)
+        gl.store(out_ptr + offsets, acc.load())
+
+    rs = np.random.RandomState(0)
+    a_bits = _random_float_bits(rs, (m, k), "bf16")
+    b_bits = _random_float_bits(rs, (n, k), "bf16")
+    expected = None
+    for _ in range(async_uses or 1):
+        expected = _mm_payload_bits(a_bits, b_bits.T, expected, "bf16", "bf16", "f32")
+    _, a = _as_float_bits_tensor(a_bits, "bf16")
+    _, b = _as_float_bits_tensor(b_bits, "bf16")
+    out, output = _as_float_bits_tensor(np.empty((m, n), dtype=np.int32), "f32")
+    compiled = kernel[(1, )](a, b, output, n, replicated, b_rows, columns, async_uses, num_warps=4, num_ctas=num_ctas)
+    if async_uses:
+        # Only a reused single-CTA stage should give up cp.async.
+        assert ("ttg.async_copy_global_to_local" in compiled.asm["ttgir"]) == (async_uses == 1 or num_ctas > 1)
+    _assert_payload_equal(out, expected)
+
+
+@pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
 @pytest.mark.parametrize("use_acc", [False, True])
 def test_tcgen05_mma_two_ctas(device, use_acc, fresh_knobs):
     _require_cuda_backend(device)
@@ -2152,7 +2908,7 @@ def test_tcgen05_mma_two_ctas(device, use_acc, fresh_knobs):
         smem_layout_a: gl.constexpr = gl.NVMMASharedLayout.get_default_for([BLOCK_M, BLOCK_K], gl.float32,
                                                                            cga_layout=((1, 0), ))
         smem_layout_b: gl.constexpr = gl.NVMMASharedLayout.get_default_for([BLOCK_K, BLOCK_N], gl.float32,
-                                                                           cga_layout=((0, 1), ))
+                                                                           transposed=True, cga_layout=((0, 1), ))
         smem_a = gl.allocate_shared_memory(gl.float32, [BLOCK_M, BLOCK_K], smem_layout_a, a_tile)
         smem_b = gl.allocate_shared_memory(gl.float32, [BLOCK_K, BLOCK_N], smem_layout_b, b_tile)
 
@@ -2284,8 +3040,8 @@ def test_tcgen05_mma_scaled(device, type_a, type_b, m, n, k, scale_factor, scale
     else:
         b_bits = rs.randint(20, 40, size=(packed_k_b, n), dtype=np.uint8)
         b_ref_bits = b_bits
-    a_scale_bits = rs.randint(1, 4, size=(m, k // scale_factor), dtype=np.int8)
-    b_scale_bits = rs.randint(1, 4, size=(n, k // scale_factor), dtype=np.int8)
+    a_scale_bits = rs.randint(0, 4, size=(m, k // scale_factor), dtype=np.int8)
+    b_scale_bits = rs.randint(0, 4, size=(n, k // scale_factor), dtype=np.int8)
     if scale_type == "e4m3":
         a_scale_bits = rs.randint(1, 0x40, size=(m, k // scale_factor), dtype=np.uint8)
         b_scale_bits = rs.randint(1, 0x40, size=(n, k // scale_factor), dtype=np.uint8)
@@ -2319,6 +3075,76 @@ def test_tcgen05_mma_scaled(device, type_a, type_b, m, n, k, scale_factor, scale
     kernel[(1, )](a, b, a_scale, b_scale, cw, outw, TYPE_A=type_a, TYPE_B=type_b, SCALE_DTYPE=scale_dtype)
 
     _assert_payload_equal(out, exp_bits)
+
+
+@pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
+@pytest.mark.parametrize("view_access", ["load", "store", "both"])
+def test_tcgen05_mma_scaled_reinterpret(device, fresh_knobs, view_access):
+    _require_cuda_backend(device)
+    fresh_knobs.compilation.instrumentation_mode = "fpsan"
+
+    @gluon.jit
+    def kernel(A, B, AS, BS, Out, VIEW_ACCESS: gl.constexpr):
+        N: gl.constexpr = 128 if VIEW_ACCESS == "store" else (32 if VIEW_ACCESS == "both" else 64)
+        G: gl.constexpr = 4 if VIEW_ACCESS == "store" else 8
+        K: gl.constexpr = 32 * G
+        layout: gl.constexpr = gl.BlockedLayout([1, 1], [32, 1], [4, 1], [1, 0])
+        m = gl.arange(0, 128, layout=gl.SliceLayout(1, layout))[:, None]
+        n = gl.arange(0, N, layout=gl.SliceLayout(1, layout))[:, None]
+        k = gl.arange(0, K, layout=gl.SliceLayout(0, layout))[None, :]
+        a_layout: gl.constexpr = gl.NVMMASharedLayout.get_default_for([128, K], gl.float8e4nv)
+        b_layout: gl.constexpr = gl.NVMMASharedLayout.get_default_for([N, K], gl.float8e4nv)
+        a = gl.allocate_shared_memory(gl.float8e4nv, [128, K], a_layout, gl.load(A + m * K + k))
+        b = gl.allocate_shared_memory(gl.float8e4nv, [N, K], b_layout, gl.load(B + n * K + k))
+        acc = allocate_tensor_memory(gl.float32, [128, N], layout=TensorMemoryLayout((128, N), col_stride=1))
+        scales: gl.constexpr = TensorMemoryScalesLayout()
+        sa = allocate_tensor_memory(gl.int8, [128, G], layout=scales)
+        sb = allocate_tensor_memory(gl.int8, [128, G], layout=scales)
+        rows: gl.constexpr = 32 if VIEW_ACCESS == "both" else 64
+        narrow = sb.reinterpret(shape=[rows, 8])
+        dst = sb if VIEW_ACCESS == "load" else narrow
+        operand = sb if VIEW_ACCESS == "store" else narrow
+        la: gl.constexpr = sa.get_reg_layout()
+        lb: gl.constexpr = dst.get_reg_layout()
+        ar = gl.arange(0, 128, layout=gl.SliceLayout(1, la))[:, None]
+        ag = gl.arange(0, G, layout=gl.SliceLayout(0, la))[None, :]
+        br = gl.arange(0, dst.shape[0], layout=gl.SliceLayout(1, lb))[:, None]
+        bg = gl.arange(0, 8, layout=gl.SliceLayout(0, lb))[None, :]
+        sa.store(gl.load(AS + ar * G + ag))
+        dst.store(gl.load(BS + br * 8 + bg))
+        bar = gl.allocate_shared_memory(gl.int64, [1], gl.constexpr(mbarrier.MBarrierLayout()))
+        mbarrier.init(bar, count=1)
+        tcgen05_mma_scaled(a, b.permute((1, 0)), acc, sa, operand, "e4m3", "e4m3", use_acc=False, mbarriers=[bar])
+        mbarrier.wait(bar, phase=0)
+        mbarrier.invalidate(bar)
+        col = gl.arange(0, N, layout=gl.SliceLayout(0, layout))[None, :]
+        gl.store(Out + m * N + col, gl.convert_layout(acc.load(), layout))
+
+    # Each TMEM word packs four consecutive K groups. The second group
+    # of four in the narrow view is rows 64:128 of the first four in the
+    # wide view, not the next four groups of rows 0:64.
+    wide = np.random.RandomState(0).randint(125, 128, size=(128, 8), dtype=np.int8)
+    narrow = np.concatenate([wide[:64, :4], wide[64:, :4]], axis=1)
+    if view_access == "store":
+        stored, expected = narrow, wide[:, :4]
+    elif view_access == "load":
+        stored, expected = wide, narrow
+    else:
+        # At 32 rows one logical byte has multiple physical copies. The wide
+        # descriptor is never accessed, so there is no cross-view ambiguity.
+        stored = expected = wide[:32]
+    n, groups = expected.shape
+    # Select one scale group per row so that a permutation cannot cancel in the sum.
+    a = np.zeros((128, 32 * groups), dtype=np.uint8)
+    a[np.arange(128), 32 * (np.arange(128) % groups)] = 0x38
+    b = np.full((n, 32 * groups), 0x38, dtype=np.uint8)
+    sa = np.full((128, groups), 127, dtype=np.int8)
+    out = torch.empty((128, n), dtype=torch.float32, device=device)
+    kernel[(1, )](torch.tensor(a, device=device).view(torch.float8_e4m3fn),
+                  torch.tensor(b, device=device).view(torch.float8_e4m3fn), torch.tensor(sa, device=device),
+                  torch.tensor(stored, device=device), out, view_access)
+    ref = _mm_scaled_payload_u32(a, b.T, sa, expected, type_a="e4m3", type_b="e4m3")
+    _assert_payload_equal(out.view(torch.int32), ref)
 
 
 @pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
@@ -2490,6 +3316,71 @@ def test_tmem_index_subslice(device, fresh_knobs):
     _assert_payload_equal(out, exp_bits)
 
 
+@pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
+@pytest.mark.parametrize("operation,pred", [("store", False), ("store", True), ("copy", False), ("copy", True)])
+@pytest.mark.parametrize("column_slice", [False, True])
+def test_tmem_row_subslice(device, operation, pred, column_slice, fresh_knobs):
+    _require_cuda_backend(device)
+
+    m, n = 256, 128
+    view_m = m // 2
+    view_n = n // 2 if column_slice else n
+
+    fresh_knobs.compilation.instrumentation_mode = "fpsan"
+
+    @gluon.jit(do_not_specialize=["pred"])
+    def kernel(parent_ptr, value_ptr, view_out_ptr, parent_out_ptr, pred, OPERATION: gl.constexpr,
+               COLUMN_SLICE: gl.constexpr, VIEW_N: gl.constexpr):
+        parent = allocate_tensor_memory(gl.float32, [256, 128], TensorMemoryLayout([128, 64], col_stride=1))
+        parent_layout: gl.constexpr = parent.get_reg_layout()
+        parent_rows = gl.arange(0, 256, layout=gl.SliceLayout(1, parent_layout))[:, None]
+        parent_cols = gl.arange(0, 128, layout=gl.SliceLayout(0, parent_layout))[None, :]
+        parent.store(gl.load(parent_ptr + parent_rows * 128 + parent_cols))
+
+        view = parent.slice(128, 128, dim=0)
+        if COLUMN_SLICE:
+            view = view.slice(64, 64)
+        view_layout: gl.constexpr = view.get_reg_layout()
+        view_rows = gl.arange(0, 128, layout=gl.SliceLayout(1, view_layout))[:, None]
+        view_cols = gl.arange(0, VIEW_N, layout=gl.SliceLayout(0, view_layout))[None, :]
+        values = gl.load(value_ptr + view_rows * VIEW_N + view_cols)
+
+        if OPERATION == "copy":
+            smem_layout: gl.constexpr = gl.NVMMASharedLayout(swizzle_byte_width=128, element_bitwidth=32, rank=2)
+            smem = gl.allocate_shared_memory(gl.float32, [128, VIEW_N], layout=smem_layout)
+            smem.store(values)
+            bar = mbarrier.allocate_mbarrier()
+            mbarrier.init(bar, count=1)
+            tcgen05_copy(smem, view, pred=pred)
+            tcgen05_commit(bar)
+            mbarrier.wait(bar, phase=0)
+        else:
+            view.store(values, pred=pred)
+
+        gl.store(view_out_ptr + view_rows * VIEW_N + view_cols, view.load(view_layout))
+        gl.store(parent_out_ptr + parent_rows * 128 + parent_cols, parent.load(parent_layout))
+
+    rs = np.random.RandomState(0)
+    parent_bits = rs.randint(-(2**31), 2**31 - 1, size=(m, n), dtype=np.int32)
+    value_bits = rs.randint(-(2**31), 2**31 - 1, size=(view_m, view_n), dtype=np.int32)
+    expected_parent = parent_bits.copy()
+    if pred:
+        expected_parent[view_m:, n - view_n:] = value_bits
+    expected_view = expected_parent[view_m:, n - view_n:]
+
+    parent = torch.tensor(parent_bits, device=device, dtype=torch.int32)
+    value = torch.tensor(value_bits, device=device, dtype=torch.int32)
+    view_out = torch.empty((view_m, view_n), device=device, dtype=torch.int32)
+    parent_out = torch.empty_like(parent)
+    kernel[(1, )](triton.TensorWrapper(parent, dtype=torch.float32), triton.TensorWrapper(value, dtype=torch.float32),
+                  triton.TensorWrapper(view_out, dtype=torch.float32),
+                  triton.TensorWrapper(parent_out, dtype=torch.float32), pred, operation, column_slice, view_n,
+                  num_warps=4)
+
+    _assert_payload_equal(view_out, expected_view)
+    _assert_payload_equal(parent_out, expected_parent)
+
+
 @pytest.mark.skipif(not is_blackwell_ultra(), reason="Requires Blackwell Ultra")
 @pytest.mark.parametrize("red_op,use_abs", [("min", False), ("max", True)])
 def test_tmem_load_reduce(device, red_op, use_abs, fresh_knobs):
@@ -2582,7 +3473,7 @@ def test_tmem_copy_scales_in_warp_specialize_partition(device, scale_shape, two_
         if TWO_CTAS:
             mma_a_layout: gl.constexpr = gl.NVMMASharedLayout.get_default_for([256, 64], gl.float32,
                                                                               cga_layout=((1, 0), ))
-            mma_b_layout: gl.constexpr = gl.NVMMASharedLayout.get_default_for([64, 128], gl.float32,
+            mma_b_layout: gl.constexpr = gl.NVMMASharedLayout.get_default_for([64, 128], gl.float32, transposed=True,
                                                                               cga_layout=((0, 1), ))
             mma_a = gl.allocate_shared_memory(gl.float32, [256, 64], mma_a_layout)
             mma_b = gl.allocate_shared_memory(gl.float32, [64, 128], mma_b_layout)
@@ -2634,7 +3525,7 @@ def test_tmem_copy_scales_in_warp_specialize_partition(device, scale_shape, two_
         bar = mbarrier.allocate_mbarrier()
         mbarrier.init(bar, count=1)
         physical_layout: gl.constexpr = TensorMemoryLayout((TMEM_ROWS, TMEM_COLS), col_stride=1, cga_layout=cga_layout)
-        physical = tmem._reinterpret(shape=(TMEM_ROWS, TMEM_COLS), layout=physical_layout)
+        physical = tmem.reinterpret(shape=(TMEM_ROWS, TMEM_COLS), layout=physical_layout)
 
         gl.warp_specialize(
             [
@@ -2794,8 +3685,8 @@ def test_f32_loop_preserves_snan_payload(device, fresh_knobs):
     block = 128
     # The first two finite values sum to an sNaN; the zero row forces it through the next loop embed.
     input_bits = np.zeros((3, block), dtype=np.int32)
-    input_bits[0].fill(0x1B0F577C)
-    input_bits[1].fill(0x65E031B7)
+    input_bits[0].fill(0x1B0F5789)
+    input_bits[1].fill(0x4EBA6F3C)
     assert np.isfinite(input_bits.view(np.float32)).all()
     x = torch.tensor(input_bits, dtype=torch.int32, device="cuda")
     out = torch.empty((block, ), dtype=torch.int32, device="cuda")
@@ -2866,7 +3757,7 @@ def test_mfma_dot(device, type_a, type_b, acc_type, m, n, k, instr_m, instr_n, i
     _assert_payload_equal(out, exp_bits)
 
 
-@pytest.mark.skipif(not is_hip_gfx1250(), reason="Requires gfx1250")
+@pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5")
 @pytest.mark.parametrize(("type_a", "type_b", "acc_type", "m", "n", "k", "instr_k", "k_width"), _WMMA_DOT_CASES)
 def test_wmma_dot(device, type_a, type_b, acc_type, m, n, k, instr_k, k_width, fresh_knobs):
     _require_cuda_backend(device)
@@ -2891,7 +3782,7 @@ def test_wmma_dot(device, type_a, type_b, acc_type, m, n, k, instr_k, k_width, f
 
         a = gl.convert_layout(a, gl.DotOperandLayout(0, wmma, K_WIDTH))
         b = gl.convert_layout(b, gl.DotOperandLayout(1, wmma, K_WIDTH))
-        acc = gl.amd.gfx1250.wmma(a, b, c)
+        acc = gl.amd.cdna5.wmma(a, b, c)
 
         out_layout: gl.constexpr = gl.SliceLayout(1, wmma)
         offs_cm = gl.arange(0, BLOCK_M, layout=out_layout)[:, None]
@@ -2912,3 +3803,316 @@ def test_wmma_dot(device, type_a, type_b, acc_type, m, n, k, instr_k, k_width, f
     kernel[(1, )](aw, bw, cw, outw, BLOCK_M=m, BLOCK_N=n, BLOCK_K=k, INSTR_SHAPE_K=instr_k, K_WIDTH=k_width)
 
     _assert_payload_equal(out, exp_bits)
+
+
+@pytest.mark.skipif(not _hip_device_supports_fpsan(), reason="Requires AMD target")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("scale_factor", [32, 64])
+def test_scaled_upcast_fp4_compact_scales(device, dtype, scale_factor, fresh_knobs):
+    _require_cuda_backend(device)
+    fresh_knobs.compilation.instrumentation_mode = "fpsan"
+    amd = gl.amd.cdna5 if is_hip_cdna5() else gl.amd.cdna4 if is_hip_cdna4() else gl.amd.cdna3
+
+    @gluon.jit
+    def kernel(src_ptr, scale_ptr, out_ptr, SCALE_FACTOR: gl.constexpr, THREADS_PER_WARP: gl.constexpr):
+        layout: gl.constexpr = gl.BlockedLayout([32], [THREADS_PER_WARP], [1], [0])
+        src = gl.load(src_ptr + gl.arange(0, 256, layout=layout))
+        scale_layout: gl.constexpr = amd.get_scaled_upcast_fp4_scale_layout(src, SCALE_FACTOR, out_ptr.dtype.element_ty,
+                                                                            axis=0)
+        scale = gl.load(scale_ptr + gl.arange(0, 512 // SCALE_FACTOR, layout=scale_layout))
+        out = amd.scaled_upcast(src, scale, out_ptr.dtype.element_ty, axis=0)
+        gl.store(out_ptr + gl.arange(0, 512, layout=out.type.layout), out)
+
+    src = torch.arange(256, device=device).to(torch.uint8)
+    scale = (torch.arange(512 // scale_factor, device=device) * 17).to(torch.uint8)
+    out = torch.empty(512, dtype=dtype, device=device)
+    kernel[(1, )](src, scale, out, scale_factor, THREADS_PER_WARP, num_warps=1)
+
+    # Split each byte into two 4-bit values, low bits first.
+    # FPSan uses these values as integers.
+    src_bits = src.cpu().numpy()
+    unpacked = np.stack((src_bits & 0xF, src_bits >> 4), axis=1).reshape(-1)
+
+    # Convert each scale to the integer value used by FPSan.
+    compute_type = "bf16" if dtype == torch.bfloat16 else "fp16"
+    scale_payload = np.array([_dot_scaled_scale_payload(np.uint64(s), compute_type) for s in scale.cpu().numpy()],
+                             dtype=np.uint64)
+
+    # Repeat each scale for its group, multiply, and keep the low 16 bits.
+    payload = (unpacked * np.repeat(scale_payload, scale_factor)) & 0xFFFF
+
+    # Encode the integer results as FP16/BF16 bits and compare the bits.
+    expected = _unmix_payload_to_float_bits(payload, "bf16" if dtype == torch.bfloat16 else "f16")
+    _assert_payload_equal(out.view(torch.int16), expected)
+
+
+@gluon.jit
+def _probability_cast_partial(Scores, Values, Partial, Maxima, WIDTH: gl.constexpr, MUTATION: gl.constexpr,
+                              STORAGE: gl.constexpr):
+    M: gl.constexpr = 128
+    N: gl.constexpr = 128
+    layout: gl.constexpr = gl.BlockedLayout([1, 1], [1, 32], [4, 1], [1, 0])
+    rows = gl.arange(0, M, layout=gl.SliceLayout(1, layout))
+    keys = gl.arange(0, WIDTH, layout=gl.SliceLayout(0, layout))
+    cols = gl.arange(0, N, layout=gl.SliceLayout(0, layout))
+    shard = gl.program_id(0)
+    score = gl.load(Scores + shard * WIDTH + keys)
+    maximum = gl.max(score, 0)
+    centered = (score - maximum)[None, :].broadcast_to((M, WIDTH))
+    p = gl.fpsan.compact_exp2(centered)
+    mask = ((shard * WIDTH + keys) % 11 == 2)[None, :]
+    if MUTATION == "drop_token":
+        mask = mask | ((shard * WIDTH + keys)[None, :] == 0)
+
+    if MUTATION == "narrow_math":
+        p = p.to(gl.float8e5).to(gl.float32)
+    if MUTATION == "ordinary_cast":
+        p = gl.expect_zero(p.to(gl.float8e5), mask)
+    else:
+        p = gl.fpsan.probability_cast(p, gl.float8e5, expect_zero=mask)
+    smem: gl.constexpr = gl.NVMMASharedLayout.get_default_for([M, WIDTH], gl.float8e5)
+    if STORAGE == "tmem" or STORAGE == "scaled_tmem":
+        tmem: gl.constexpr = TensorMemoryLayout((M, WIDTH), col_stride=1)
+        scores = allocate_tensor_memory(gl.float32, (M, WIDTH), tmem)
+        pmem = scores.reinterpret(gl.float8e5, (M, WIDTH), tmem)
+        pmem.store(gl.convert_layout(p, pmem.get_reg_layout()))
+        if MUTATION == "overwrite":
+            scores.store(gl.full((M, WIDTH), 0, gl.float32, layout=scores.get_reg_layout()))
+    else:
+        pmem = gl.allocate_shared_memory(gl.float8e5, (M, WIDTH), smem)
+        pmem.store(p)
+        if MUTATION == "overwrite":
+            pmem.store(gl.full((M, WIDTH), 0, gl.float8e5, layout=layout))
+    vrows = gl.arange(0, N, layout=gl.SliceLayout(1, layout))
+    v = gl.load(Values + vrows[:, None] * 128 + shard * WIDTH + keys[None, :])
+    vmem = gl.allocate_shared_memory(gl.float8e5, (N, WIDTH), smem, v)
+    acc = allocate_tensor_memory(gl.float32, (M, N), TensorMemoryLayout((M, N), col_stride=1))
+    bar = mbarrier.allocate_mbarrier()
+    mbarrier.init(bar, count=1)
+    hopper.fence_async_shared()
+    fmt: gl.constexpr = None if MUTATION == "missing_tag" else "fpsan_probability"
+    if STORAGE == "scaled_tmem":
+        p_scale = allocate_tensor_memory(gl.uint8, (M, 4), TensorMemoryScalesLayout())
+        v_scale = allocate_tensor_memory(gl.uint8, (N, 4), TensorMemoryScalesLayout())
+        groups = gl.arange(0, 4, layout=gl.SliceLayout(0, layout))
+        scales = (127 + (shard * (WIDTH // 32) + groups) % 2).to(gl.uint8)
+        p_scale.store(gl.convert_layout(scales[None, :].broadcast_to((M, 4)), p_scale.get_reg_layout()))
+        v_scale.store(gl.full((N, 4), 127, gl.uint8, layout=v_scale.get_reg_layout()))
+        tcgen05_mma_scaled(pmem, vmem.permute(
+            (1, 0)), acc, p_scale.slice(0, WIDTH // 32), v_scale.slice(0, WIDTH // 32), "e5m2" if fmt is None else fmt,
+                           "e5m2", use_acc=False, mbarriers=[bar])
+    elif STORAGE == "smem_rhs":
+        tcgen05_mma(vmem, pmem.permute((1, 0)), acc, b_type=fmt, use_acc=False, mbarriers=[bar])
+    else:
+        tcgen05_mma(pmem, vmem.permute((1, 0)), acc, a_type=fmt, use_acc=False, mbarriers=[bar])
+    mbarrier.wait(bar, phase=0)
+    mbarrier.invalidate(bar)
+    out = gl.convert_layout(acc.load(), layout)
+    if STORAGE == "smem_rhs":
+        out = gl.convert_layout(out.permute(1, 0), layout)
+    gl.store(Partial + (shard * M + rows[:, None]) * N + cols[None, :], out)
+    gl.store(Maxima + shard, maximum)
+
+
+@triton.jit
+def _probability_cast_merge(Partial, Maxima, Out, SHARDS: tl.constexpr, MUTATION: tl.constexpr):
+    offsets = tl.program_id(0) * 128 + tl.arange(0, 128)
+    maximum = tl.load(Maxima)
+    acc = tl.load(Partial + offsets)
+    for shard in tl.static_range(1, SHARDS):
+        next_max = tl.load(Maxima + shard)
+        merged = tl.maximum(maximum, next_max)
+        alpha = tl.fpsan.compact_exp2(maximum - merged)
+        if MUTATION == "missing_alpha":
+            alpha = tl.fpsan.compact_exp2(maximum - maximum)
+        elif MUTATION == "reversed_alpha":
+            alpha = tl.fpsan.compact_exp2(merged - maximum)
+        elif MUTATION == "ordinary_alpha":
+            alpha = tl.exp2(maximum - merged)
+        rhs = tl.load(Partial + shard * 128 * 128 + offsets)
+        acc = tl.fma(acc, alpha, rhs * tl.fpsan.compact_exp2(next_max - merged))
+        maximum = merged
+    tl.store(Out + offsets, acc)
+
+
+@pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
+@pytest.mark.parametrize("storage", ["tmem", "smem_lhs", "smem_rhs", "scaled_tmem"])
+def test_fpsan_probability_cast_shard_identity(device, fresh_knobs, storage):
+    fresh_knobs.compilation.instrumentation_mode = "fpsan"
+    # Successive maxima differ by 33, so alpha and its inverse differ.
+    scores = np.arange(128, dtype=np.uint64)
+    scores += scores // 32
+    score_bits = _unmix_payload_to_float_bits(scores, "f32")
+    _, s = _as_float_bits_tensor(score_bits, "f32")
+    rng = np.random.default_rng(2037)
+    v = rng.integers(-8, 9, size=(128, 128), dtype=np.int8)
+    v[-1, :] = 1  # The last PV column is the unnormalized denominator.
+    vbits = _unmix_payload_to_float_bits(v.astype(np.uint64), "e5m2")
+    _, vals = _as_float_bits_tensor(vbits, "e5m2")
+    weights = [pow(1 + 2**25, int(s) - int(scores[-1]), 2**32) if i % 11 != 2 else 0 for i, s in enumerate(scores)]
+    if storage == "scaled_tmem":
+        scales = [_dot_scaled_scale_payload(np.uint64(raw), "bf16") for raw in (127, 128)]
+        scales = np.array(scales, dtype=np.uint16).view(np.int16)
+        weights = [w * int(scales[(i // 32) % 2]) for i, w in enumerate(weights)]
+    expected = np.array([sum(w * int(x) for w, x in zip(weights, row)) % 2**32 for row in v], dtype=np.uint64)
+    unmarked_bits = _unmix_payload_to_float_bits(expected, "f32").view(np.uint32)
+    # Full-width unchunked reference with one E5M2 cast marker per live weight.
+    expected_bits = _unmix_payload_to_float_bits(expected * np.uint64(0x71b39a53), "f32").view(np.uint32)
+    for mutation in ("none", "missing_alpha", "reversed_alpha", "drop_token", "narrow_math", "overwrite", "missing_tag",
+                     "ordinary_cast", "ordinary_alpha"):
+        for shards in ((1, 2, 4) if mutation == "none" else (4, )):
+            partial = torch.empty((shards, 128, 128), device=device, dtype=torch.float32)
+            maxima = torch.empty((shards, ), device=device, dtype=torch.float32)
+            out = torch.empty_like(partial[0])
+            _probability_cast_partial[(shards, )](s, vals, partial, maxima, 128 // shards, mutation, storage)
+            _probability_cast_merge[(128, )](partial, maxima, out, shards, mutation)
+            actual = out.view(torch.int32).cpu().numpy().view(np.uint32)
+            if mutation == "overwrite":
+                assert np.all(actual == 0)
+            if mutation == "none":
+                np.testing.assert_array_equal(actual, np.broadcast_to(expected_bits, actual.shape))
+                assert np.any(actual[:, :-1] != unmarked_bits[:-1])
+                assert np.all(actual[:, -1] != unmarked_bits[-1])
+            else:
+                assert np.any(actual[:, :-1] != expected_bits[:-1])
+                assert np.all(actual[:, -1] != expected_bits[-1])
+
+
+@gluon.jit
+def _probability_roundtrip(X, Out, OrdinaryExp, DST: gl.constexpr, TAGGED: gl.constexpr, WARP: gl.constexpr):
+    i = gl.arange(0, 256, layout=gl.BlockedLayout([2], [WARP], [4], [0]))
+    x = gl.load(X + i)
+    ordinary = gl.exp2(x)
+    gl.store(OrdinaryExp + i, ordinary)
+    if TAGGED:
+        p = gl.fpsan.probability_cast(gl.fpsan.compact_exp2(x), DST, expect_zero=i == 0)
+        wide = gl.fpsan.probability_cast(p, gl.float32)
+    else:
+        wide = ordinary.to(DST).to(gl.float32)
+    gl.store(Out + i, wide)
+
+
+@pytest.mark.parametrize("dst, tag", [(gl.float8e5, 0x71b39a53), (gl.float8e4nv, 0x5b7a9d23)])
+def test_fpsan_probability_roundtrip(device, fresh_knobs, dst, tag):
+    _require_cuda_backend(device)
+    if dst == gl.float8e4nv and is_cuda() and torch.cuda.get_device_capability()[0] < 9:
+        pytest.skip("E4M3 requires SM90 or newer")
+    fresh_knobs.compilation.instrumentation_mode = "fpsan"
+    scores = np.arange(-128, 128, dtype=np.int32)
+    bits = _unmix_payload_to_float_bits(scores.astype(np.uint64), "f32")
+    _, x = _as_float_bits_tensor(bits, "f32")
+    out = torch.empty((256, ), dtype=torch.float32, device=device)
+    ordinary_exp = torch.empty_like(out)
+    _probability_roundtrip[(1, )](x, out, ordinary_exp, dst, True, THREADS_PER_WARP)
+    np.testing.assert_array_equal(ordinary_exp.cpu().numpy().view(np.int32), _expected_exp2_i32(bits.view(np.int32)))
+    expected = np.array([tag * pow(1 + 2**25, int(s), 2**32) % 2**32 for s in scores], dtype=np.uint64)
+    expected[0] = 0
+    np.testing.assert_array_equal(_mix_float_bits(out.cpu().numpy().view(np.uint32), "f32"), expected)
+
+    fresh_knobs.compilation.instrumentation_mode = ""
+    x = torch.linspace(-20, 4, 256, device=device)
+    ordinary = torch.empty_like(out)
+    _probability_roundtrip[(1, )](x, out, ordinary_exp, dst, True, THREADS_PER_WARP, debug=True)
+    _probability_roundtrip[(1, )](x, ordinary, ordinary_exp, dst, False, THREADS_PER_WARP)
+    assert torch.equal(out, ordinary)
+
+
+@pytest.mark.parametrize("dtype", ["e4m3", "e5m2", "f16", "bf16", "f32"])
+@pytest.mark.parametrize("vector", [1, 4])
+def test_fpsan_payload_lanes(device, fresh_knobs, dtype, vector):
+    _require_cuda_backend(device)
+    if not is_cuda() or (dtype == "e4m3" and torch.cuda.get_device_capability()[0] < 9):
+        pytest.skip("NVIDIA packed payload lowering")
+    fresh_knobs.compilation.instrumentation_mode = "fpsan"
+
+    @gluon.jit
+    def kernel(X, I, Encoded, Decoded, N: gl.constexpr, TY: gl.constexpr, V: gl.constexpr):
+        layout: gl.constexpr = gl.BlockedLayout([V], [32], [4], [0])
+        i = gl.program_id(0) * 512 + gl.arange(0, 512, layout=layout)
+        x = gl.load(X + i, mask=i < N)
+        bits = gl.load(I + i, mask=i < N)
+        gl.store(Encoded + i, gl.fpsan.embed(x), mask=i < N)
+        gl.store(Decoded + i, gl.fpsan.unembed(bits, TY), mask=i < N)
+
+    width, _, storage, _, torch_type, ty = _float_dtype_info(dtype)
+    # Exercise every 8/16-bit value in each packed position, with independently
+    # shuffled neighbours. Include a final partial word with masked-off lanes.
+    rng = np.random.default_rng(572)
+    count = 1 << min(width, 16)
+    unsigned = np.dtype(f"u{width // 8}")
+    if width < 32:
+        lanes = np.stack([rng.permutation(count) for _ in range(32 // width)], axis=1)
+    else:
+        lanes = rng.integers(0, 1 << width, size=count, dtype=np.uint32)
+    bits = np.append(lanes.ravel(), [0, 1, (1 << width) - 1]).astype(unsigned).view(storage)
+    raw, x = _as_float_bits_tensor(bits, dtype)
+    encoded = torch.empty_like(raw)
+    decoded = torch.empty_like(raw)
+    kernel[(triton.cdiv(len(bits), 512), )](x, raw, encoded, triton.TensorWrapper(decoded, dtype=torch_type), len(bits),
+                                            ty, vector)
+    expected = _mix_float_bits(bits, dtype).astype(unsigned).view(storage)
+    np.testing.assert_array_equal(encoded.cpu().numpy(), expected)
+    np.testing.assert_array_equal(decoded.cpu().numpy(), _unmix_payload_to_float_bits(bits.astype(np.uint64), dtype))
+
+
+@pytest.mark.skipif(not is_blackwell(), reason="TCGen5")
+@pytest.mark.parametrize("stages,bk,k", [(1, 16, 48), (1, 64, 192), (3, 64, 128), (3, 64, 288)])
+@pytest.mark.parametrize("dtype", ["bf16", "e4m3"])
+def test_fpsan_pipelined_dot_payload(device, fresh_knobs, stages, bk, k, dtype):
+    fresh_knobs.compilation.instrumentation_mode = "fpsan"
+    if dtype == "e4m3" and bk < 32:
+        pytest.skip("FP8 TCGen5 uses a K multiple of 32")
+
+    @triton.jit
+    def kernel(A, B, Out, K: tl.constexpr, BK: tl.constexpr):
+        row = tl.arange(0, 128)
+        acc = tl.full((128, 128), 1, tl.float32)
+        for i in range(tl.cdiv(K, BK)):
+            r = i * BK + tl.arange(0, BK)
+            a = tl.load(A + row[:, None] * K + r[None, :], mask=r[None, :] < K, other=0.0)
+            b = tl.load(B + row[:, None] * K + r[None, :], mask=r[None, :] < K, other=0.0)
+            acc = tl.dot(a, tl.trans(b), acc)
+        tl.store(Out + row[:, None] * 128 + row[None, :], acc)
+
+    rng = np.random.RandomState(711)
+    a, b = [_random_float_bits(rng, (128, k), dtype) for _ in range(2)]
+    _, x = _as_float_bits_tensor(a, dtype)
+    _, y = _as_float_bits_tensor(b, dtype)
+    out = torch.empty((128, 128), dtype=torch.float32, device=device)
+    kernel[(1, )](x, y, out, k, bk, num_stages=stages)
+    initial = np.ones((128, 128), dtype=np.float32).view(np.int32)
+    _assert_payload_equal(out, _mm_payload_bits(a, b.T, initial, dtype, dtype, "f32"))
+
+
+@pytest.mark.skipif(not is_blackwell(), reason="TCGen5 descriptor loads")
+@pytest.mark.parametrize("observe", [False, True])
+def test_fpsan_descriptor_dot_reuse(device, fresh_knobs, observe):
+    from triton.tools.tensor_descriptor import TensorDescriptor
+    fresh_knobs.compilation.instrumentation_mode = "fpsan"
+
+    @triton.jit
+    def kernel(Q, K, Out, Copy, N, OBSERVE: tl.constexpr):
+        rows = tl.arange(0, 128)
+        cols = tl.arange(0, 64)
+        q = Q.load([0, 0])
+        for i in range(N):
+            k = K.load([i * 64, 0])
+            out = tl.dot(q, tl.trans(k))
+            offs = (i * 128 + rows[:, None]) * 64 + cols[None, :]
+            tl.store(Out + offs, out)
+        if OBSERVE:
+            tl.store(Copy + rows[:, None] * 64 + cols[None, :], q)
+
+    rng = np.random.RandomState(17)
+    a = _random_float_bits(rng, (128, 64), "f16")
+    b = _random_float_bits(rng, (192, 64), "f16")
+    q = torch.tensor(a, device=device).view(torch.float16)
+    k = torch.tensor(b, device=device).view(torch.float16)
+    out = torch.empty((3, 128, 64), dtype=torch.float32, device=device)
+    copied = torch.empty_like(q)
+    kernel[(1, )](TensorDescriptor.from_tensor(q, [128, 64]), TensorDescriptor.from_tensor(k, [64, 64]), out, copied, 3,
+                  observe, num_stages=1)
+    expected = _mm_payload_bits(a, b.reshape(3, 64, 64).transpose(0, 2, 1), None, "f16", "f16", "f32")
+    _assert_payload_equal(out, expected)
+    if observe:
+        _assert_payload_equal(copied, a)

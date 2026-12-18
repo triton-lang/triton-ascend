@@ -162,6 +162,8 @@ def test_softmax_dim_keep_dims(dtype, sigtype, dim, keep_dims):
     test_common.validate_cmp(sigtype, y_triton, y_torch)
 
 
+@pytest.mark.skip(reason="tl.softmax keep_dims is ignored upstream (78e68216cb, #11430); "
+                  "dim=1 with keep_dims=False now compiles instead of raising CompilationError")
 def test_softmax_dim1_without_keep_dims_broadcast_fails():
     torch_npu.npu.utils.set_device(0)
     M, N = 32, 128

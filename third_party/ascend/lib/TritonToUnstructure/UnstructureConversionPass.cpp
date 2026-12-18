@@ -31,6 +31,7 @@
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Pass/PassManager.h"
@@ -718,8 +719,9 @@ UnstructuredMemAccessConverter<triton::LoadOp>::splatAndLoadScenario<
     Value other = op.getOther();
     Value loadedValue = rewriter.create<triton::LoadOp>(
         loc, extractedPtr, /*mask=*/nullptr, /*other=*/nullptr,
-        /*boundaryCheck=*/ArrayRef<int32_t>(),
-        /*PaddingOptionAttr=*/nullptr);
+        /*boundaryCheck=*/ArrayRef<int32_t>(), /*padding=*/nullptr,
+        triton::CacheModifier::NONE, triton::EvictionPolicy::NORMAL,
+        /*cachePolicy=*/nullptr);
     loadedValue = rewriter.create<triton::SplatOp>(
         loc, op.getResult().getType(), loadedValue);
     if (mask)
@@ -759,8 +761,9 @@ UnstructuredMemAccessConverter<triton::LoadOp>::splatAndLoadScenario<
   Value other = op.getOther();
   Value loadedValue = rewriter.create<triton::LoadOp>(
       loc, ptrToLoad, /*mask=*/nullptr, /*other=*/nullptr,
-      /*boundaryCheck=*/ArrayRef<int32_t>(),
-      /*PaddingOptionAttr=*/nullptr);
+      /*boundaryCheck=*/ArrayRef<int32_t>(), /*padding=*/nullptr,
+      triton::CacheModifier::NONE, triton::EvictionPolicy::NORMAL,
+      /*cachePolicy=*/nullptr);
   loadedValue = rewriter.create<triton::SplatOp>(loc, op.getResult().getType(),
                                                  loadedValue);
   if (mask)

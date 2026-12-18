@@ -287,7 +287,8 @@ LogicalResult DescriptorLoadConverter::matchAndRewrite(
       loc, descTy.getSignlessBlockType(), tensorPtr,
       Value(), // mask
       Value(), // other
-      boundaryCheck, padding, cache, evict, isVolatile);
+      boundaryCheck, padding, cache, evict, /*cachePolicy=*/nullptr,
+      isVolatile);
 
   rewriter.replaceOp(op, newLoad.getResult());
 
@@ -332,10 +333,10 @@ LogicalResult DescriptorStoreConverter::matchAndRewrite(
   auto evictionPolicy = triton::EvictionPolicyAttr::get(
       rewriter.getContext(), triton::EvictionPolicy::NORMAL);
 
-  auto newStore = rewriter.create<triton::StoreOp>(loc, tensorPtr, valueToStore,
-                                                   Value(), // mask
-                                                   boundaryCheck, cacheModifier,
-                                                   evictionPolicy);
+  auto newStore = rewriter.create<triton::StoreOp>(
+      loc, tensorPtr, valueToStore, Value(), // mask
+      boundaryCheck, cacheModifier, evictionPolicy, /*cachePolicy=*/nullptr,
+      /*ignore_cta=*/nullptr);
 
   rewriter.eraseOp(op);
   return success();
@@ -393,7 +394,8 @@ LogicalResult DescriptorScatterConverter::matchAndRewrite(
             extractStrides);
         auto rowStore = nestedBuilder.create<triton::StoreOp>(
             nestedLoc, tensorPtr, rowValue.getResult(), Value(),
-            rowBoundaryCheck, cacheModifier, evictionPolicy);
+            rowBoundaryCheck, cacheModifier, evictionPolicy,
+            /*cachePolicy=*/nullptr, /*ignore_cta=*/nullptr);
         rowStore->setAttr(ConverterUtils::discreteAttrName,
                           nestedBuilder.getUnitAttr());
         nestedBuilder.create<scf::YieldOp>(nestedLoc);
@@ -478,7 +480,8 @@ LogicalResult DescriptorGatherConverter::matchAndRewrite(
             nestedLoc, descTy.getSignlessBlockType(), tensorPtr,
             Value(), // mask
             Value(), // other
-            rowBoundaryCheck, desc.padding, cache, evict, isVolatile);
+            rowBoundaryCheck, desc.padding, cache, evict,
+            /*cachePolicy=*/nullptr, isVolatile);
         for (const auto &attr : filterSegmentSizes(op->getAttrs())) {
           if (!rowLoad->hasAttr(attr.getName())) {
             rowLoad->setAttr(attr.getName(), attr.getValue());

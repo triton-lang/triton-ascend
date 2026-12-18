@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <string>
 #include <tuple>
@@ -206,7 +207,11 @@ static PyObject *loadKernelBinary(PyObject *self, PyObject *args) {
   int shared;              // shared_memory(meaningless now)
   int device;              // device ID
   const char *kernel_mode; // kernel mode
-  int32_t n_max_threads = 0;
+  // Ascend schedules one program (block) per AI core, so there is no
+  // threads-per-block hardware limit to validate against.  Report the largest
+  // int32 so the runtime's `num_warps * warp_size > n_max_threads` guard does
+  // not reject a valid Ascend launch.
+  int32_t n_max_threads = std::numeric_limits<int32_t>::max();
 
   if (!PyArg_ParseTuple(args, "ss#iis", &name, &data, &data_size, &shared,
                         &device, &kernel_mode)) {

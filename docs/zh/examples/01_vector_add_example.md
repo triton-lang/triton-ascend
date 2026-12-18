@@ -1,12 +1,12 @@
-# 向量相加 （Vector Addition）
+# 向量相加（Vector Addition）
 
-在本节中，我们将使用 Triton 编写一个简单的向量相加的程序。
+本文档介绍使用Triton实现向量相加的完整流程，涵盖计算内核编写、辅助函数封装与结果验证，适用于需要了解Triton基本编程模式的开发者。
 在此过程中，你会学习到：
 
-- Triton 的基本编程模式。
+- Triton的基本编程模式；
 - 用于定义Triton内核的`triton.jit`装饰器（decorator）。
 
-## 计算内核
+## 定义计算内核
 
 ```python
 import torch
@@ -17,58 +17,60 @@ import triton.language as tl
 
 
 @triton.jit
-def add_kernel(x_ptr,  # 指向第一个输入向量的指针。
-               y_ptr,  # 指向第二个输入向量的指针。
-               output_ptr,  # 指向输出向量的指针。
-               n_elements,  # 向量的大小。
-               BLOCK_SIZE: tl.constexpr,  # 每个程序应处理的元素数量。
-               # 注意：`constexpr` 将标记变量为常量。
+def add_kernel(x_ptr,  # Pointer to the first input vector.
+               y_ptr,  # Pointer to the second input vector.
+               output_ptr,  # Pointer to the output vector.
+               n_elements,  # Number of elements in each vector.
+               BLOCK_SIZE: tl.constexpr,  # Number of elements per program; must be a power of two.
+               # constexpr makes BLOCK_SIZE a compile-time constant.
                ):
-    # 不同的数据由不同的“process”来处理，因此需要分配：
-    pid = tl.program_id(axis=0)  # 使用 1D 启动网格，因此轴为 0。
-    # 该程序将处理相对初始数据偏移的输入。
-    # 例如，如果有一个长度为 256, 块大小为 64 的向量，程序将各自访问 [0:64, 64:128, 128:192, 192:256] 的元素。
-    # 注意 offsets 是指针列表：
+    # Each program computes a different block of the vector.
+    pid = tl.program_id(axis=0)  # The launch grid is one-dimensional, so use axis 0.
+    # Compute the input offsets for this program.
+    # For 256 elements and a block size of 64, the four programs cover [0:64], [64:128], [128:192], and [192:256].
+    # offsets contains element indices relative to the start of the vector.
     block_start = pid * BLOCK_SIZE
     offsets = block_start + tl.arange(0, BLOCK_SIZE)
-    # 创建掩码以防止内存操作超出边界访问。
+    # Mask out elements past the end of the vector.
     mask = offsets < n_elements
-    # 从 DRAM 加载 x 和 y，如果输入不是块大小的整数倍，则屏蔽掉任何多余的元素。
+    # Load x and y from DRAM, masking any unused lanes in the final block.
     x = tl.load(x_ptr + offsets, mask=mask)
     y = tl.load(y_ptr + offsets, mask=mask)
     output = x + y
-    # 将 x + y 写回 DRAM。
+    # Write x + y back to DRAM.
     tl.store(output_ptr + offsets, output, mask=mask)
 ```
 
 创建一个辅助函数用于：
 
-- 生成 z 张量；
-- 用适当的 grid/block sizes 将上述内核加入队列。
+- 生成z张量；
+- 设置启动网格和块大小，然后调用上述内核。
 
 ```python
 def add(x: torch.Tensor, y: torch.Tensor):
-    # 需要预分配输出。
+    # Allocate the output tensor before launching the kernel.
     z = torch.empty_like(x)
     n_elements = z.numel()
-    # 启动网格表示并行运行的内核实例的数量。
-    # 可以是 Tuple[int]，也可以是 Callable(metaparameters) -> Tuple[int]。
-    # 在本例中，使用 1D 网格，其中大小是块的数量：
+    # The launch grid specifies the number of kernel instances.
+    # It can be a tuple of integers or a callable that maps the kernel metadata to a tuple.
+    # Use a one-dimensional grid with one program per block.
     grid = lambda meta: (triton.cdiv(n_elements, meta['BLOCK_SIZE']), )
     # NOTE:
-    #  - 每个 torch.tensor 对象都会隐式转换为其第一个元素的指针。
-    #  - `triton.jit` 函数可以通过启动网格索引来获得可调用的 NPU 内核。
-    #  - 必须以关键字参数的形式传递元参数。
+    #  - Each torch.Tensor is implicitly converted to a pointer to its first element.
+    #  - Index the triton.jit function with the launch grid to obtain a callable NPU kernel.
+    #  - Pass the meta-parameters as keyword arguments.
     add_kernel[grid](x, y, z, n_elements, BLOCK_SIZE=1024)
-    # 返回 z 的句柄。
+    # Return the output tensor z.
     return z
 ```
 
-使用上述函数计算两个 `torch.tensor` 对象的 element-wise sum，并测试其正确性：
+## 运行与验证
+
+使用上述函数计算两个`torch.tensor`对象的逐元素和，并测试其正确性：
 
 ```python
 torch.manual_seed(0)
-size = 98432
+size = 98432  # Choose a length that is not a multiple of the block size to exercise the tail mask.
 x = torch.rand(size, device='npu')
 y = torch.rand(size, device='npu')
 output_torch = x + y
@@ -81,10 +83,10 @@ print(f'The maximum difference between torch and triton is '
 
 ## 输出结果
 
-```text
+```output
 tensor([0.8329, 1.0024, 1.3639,  ..., 1.0796, 1.0406, 1.5811], device='npu:0')
 tensor([0.8329, 1.0024, 1.3639,  ..., 1.0796, 1.0406, 1.5811], device='npu:0')
 The maximum difference between torch and triton is 0.0
 ```
 
-"The maximum difference between torch and triton is 0.0" 表示Triton和PyTorch的输出结果一致。
+“The maximum difference between torch and triton is 0.0”表示Triton和PyTorch的输出结果一致。

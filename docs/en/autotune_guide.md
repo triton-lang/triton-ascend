@@ -1,16 +1,16 @@
-# Triton-Ascend Autotune Guide
+# Triton Ascend Autotune Guide
 
-## Positioning
+## Document Positioning
 
-This guide is intended for users who already know how to write Triton kernels and already understand the basic concepts of community `triton.autotune`. It focuses on the recommended Triton-Ascend usage:
+This guide is intended for users who already know how to write Triton kernels and already understand the basic concepts of community `triton.autotune`. It focuses on the recommended Triton Ascend usage:
 
-- the recommended autotune usage on Triton-Ascend;
+- the recommended autotune usage on Triton Ascend;
 - what `configs=[]` means on the Ascend backend;
 - when automatic tiling is a good fit, and when you should fall back to handwritten `triton.Config`.
 
 ## Recommended Usage
 
-On Triton-Ascend, the recommended usage is to keep the community-style `@triton.autotune` interface and set `configs` to `[]` when you want the backend to generate and evaluate candidate configurations automatically:
+On Triton Ascend, the recommended usage is to keep the community-style `@triton.autotune` interface and set `configs` to `[]` when you want the backend to generate and evaluate candidate configurations automatically:
 
 ```python
 """
@@ -89,13 +89,11 @@ if __name__ == "__main__":
 This means:
 
 - `key` has the same semantics as in community Triton and determines which runtime-input changes trigger re-selection of a configuration;
-- `configs=[]` on Triton-Ascend means "let the Ascend backend generate candidate configurations and tune them", not "there are no configurations".
-
-## Prerequisites
+- `configs=[]` on Triton Ascend means "let the Ascend backend generate candidate configurations and tune them", not "there are no configurations".
 
 ### 1. Enable the Ascend autotune extension first
 
-Only after importing the following line will Triton-Ascend enter the autotune extension path:
+Only after importing the following line will Triton Ascend enter the autotune extension path:
 
 ```python
 import triton.backends.ascend.runtime
@@ -114,7 +112,7 @@ def kernel(...):
     ...
 ```
 
-`@triton.autotune` must wrap `@triton.jit` directly, and no other decorator should be inserted between them. Otherwise, the kernel DSL may not be parsed correctly, and Triton-Ascend may fail to enter the automatic-tiling generation and tuning path.
+`@triton.autotune` must wrap `@triton.jit` directly, and no other decorator should be inserted between them. Otherwise, the kernel DSL may not be parsed correctly, and Triton Ascend may fail to enter the automatic-tiling generation and tuning path.
 
 ### 3. `key` has the same meaning as in community Triton
 
@@ -178,17 +176,17 @@ If a tiling parameter affects the grid size, the grid must not be written as a f
 grid = lambda meta: (triton.cdiv(M, meta["BLOCK_M"]),)
 ```
 
-The reason is that when autotune evaluates different candidate configurations, parameters such as `BLOCK_M` change. If the grid does not change with the candidate configuration, Triton-Ascend cannot guarantee that each candidate is launched correctly.
+The reason is that when autotune evaluates different candidate configurations, parameters such as `BLOCK_M` change. If the grid does not change with the candidate configuration, Triton Ascend cannot guarantee that each candidate is launched correctly.
 
 ## Practical Notes
 
 The benchmark semantics are the same as in community autotune: the kernel may be executed multiple times. If the kernel has side effects, such as atomic operations, in-place writes, or accumulated modifications to input or output buffers, the existing community hook mechanism is still required.
 
-## What Triton-Ascend Adds Beyond Community Autotune
+## What Triton Ascend Adds Beyond Community Autotune
 
 The typical community `triton.autotune` workflow is that the user provides a set of handwritten `triton.Config` objects, the framework benchmarks them, and the best result is cached.
 
-Triton-Ascend keeps the same usage style but extends it in several important ways.
+Triton Ascend keeps the same usage style but extends it in several important ways.
 
 ### 1. Support for `configs=[]` to generate candidate configurations automatically
 
@@ -196,17 +194,17 @@ This is the core extension. Users do not have to handwrite a list of `triton.Con
 
 ### 2. Parallel compilation of multiple candidates
 
-When autotune needs to evaluate multiple candidate configurations, Triton-Ascend compiles them in parallel by default to reduce first-tune latency.
+When autotune needs to evaluate multiple candidate configurations, Triton Ascend compiles them in parallel by default to reduce first-tune latency.
 
 This behavior is enabled by default and can be disabled with `TRITON_AUTOTUNE_PARALLEL_COMPILE=0`.
 
 ### 3. Support for profiler-based performance collection
 
-Triton-Ascend supports switching the performance-collection method used during autotune benchmark. In addition to the default benchmark path, you can use profiler-based collection for each candidate configuration. This path focuses on on-chip execution time and is more accurate than the default method for short-running kernels, but it also increases autotune time. This feature can be enabled by setting `TRITON_BENCH_METHOD="npu"`.
+Triton Ascend supports switching the performance-collection method used during autotune benchmark. In addition to the default benchmark path, you can use profiler-based collection for each candidate configuration. This path focuses on on-chip execution time and is more accurate than the default method for short-running kernels, but it also increases autotune time. This feature can be enabled by setting `TRITON_BENCH_METHOD="npu"`.
 
 ## Scope and Behavior of Automatic Tiling Generation
 
-The first extension above shows that Triton-Ascend supports automatic generation of candidate configurations with `configs=[]`. The following points further clarify the behavior of this capability.
+The first extension above shows that Triton Ascend supports automatic generation of candidate configurations with `configs=[]`. The following points further clarify the behavior of this capability.
 
 ### 1. Automatic generation focuses on tiling parameters
 
@@ -226,11 +224,11 @@ The goal of this feature is to lower the usage barrier and tuning cost while mak
 
 ### 4. When automatic tiling fails, users need handwritten `triton.Config`
 
-If automatic tiling cannot generate any valid candidate configurations, you need to switch back to handwritten `triton.Config`. It is also recommended to file an issue for such cases so that Triton-Ascend can improve parsing and automatic-generation coverage later.
+If automatic tiling cannot generate any valid candidate configurations, you need to switch back to handwritten `triton.Config`. It is also recommended to file an issue for such cases so that Triton Ascend can improve parsing and automatic-generation coverage later.
 
 ## Handwritten `triton.Config` Mode
 
-If automatic tiling fails, or if the generated tiling result does not meet your performance target, you can return directly to the standard community-style handwritten configuration path. Triton-Ascend keeps this part of the interface compatible:
+If automatic tiling fails, or if the generated tiling result does not meet your performance target, you can return directly to the standard community-style handwritten configuration path. Triton Ascend keeps this part of the interface compatible:
 
 ```python
 @triton.autotune(
@@ -255,7 +253,7 @@ In this mode:
 
 Set `TRITON_PRINT_AUTOTUNING=1` to view autotuning logs. When benchmarking completes, the output shows the tuning time, the best configuration, and the benchmark results for each successful configuration. The following output is illustrative (`...` indicates omitted configuration parameters):
 
-```text
+```output
 Triton autotuning for function kernel finished after 0.12s; best config selected: BLOCK_M: 128, BLOCK_N: 128, ...;
 Triton autotuning benchmark results for function kernel:
   config=BLOCK_M: 128, BLOCK_N: 128, ...; p50=0.0100 ms, p20=0.0090 ms, p80=0.0110 ms [selected]
@@ -266,7 +264,7 @@ Triton autotuning benchmark results for function kernel:
 
 If a user-provided configuration (`configs`, including configurations expanded through `hints`) fails, or an exception interrupts autotuning, the logs report the affected configuration's status and reason. The following examples illustrate a compilation failure and interrupted autotuning, respectively:
 
-```text
+```output
 Triton autotuning: config=BLOCK_M: 128, BLOCK_N: 128, ...; compile_failed; reason=CompileTimeAssertionFailure: <error message>
 Triton autotuning: config=BLOCK_M: 64, BLOCK_N: 256, ...; not_evaluated; reason=No benchmark result was produced. Autotuning interrupted: RuntimeError: <error message>
 ```
@@ -302,13 +300,13 @@ In the standard community style, users enumerate all candidate configurations ma
     key=["M", "N", "K"],
 )
 @triton.jit
-def matmul_kernel(a, b, M, N, K, BLOCK_M, BLOCK_N, BLOCK_K, GROUP_SIZE_M):
+def matmul_kernel(a, b, M, N, K, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr, GROUP_SIZE_M: tl.constexpr):
     ...
 ```
 
-### 2. Triton-Ascend: enumerate tiling parameters and Ascend compilation parameters manually
+### 2. Triton Ascend: enumerate tiling parameters and Ascend compilation parameters manually
 
-In Triton-Ascend, if you still want to use manual enumeration, you can also put Ascend-side parameters into the handwritten configuration space:
+In Triton Ascend, if you still want to use manual enumeration, you can also put Ascend-side parameters into the handwritten configuration space:
 
 ```python
 @triton.autotune(
@@ -331,11 +329,11 @@ In Triton-Ascend, if you still want to use manual enumeration, you can also put 
     key=["M", "N", "K"],
 )
 @triton.jit
-def matmul_kernel(a, b, M, N, K, BLOCK_M, BLOCK_N, BLOCK_K, GROUP_SIZE_M):
+def matmul_kernel(a, b, M, N, K, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr, GROUP_SIZE_M: tl.constexpr):
     ...
 ```
 
-### 3. Triton-Ascend: generate tiling automatically while tuning other parameters jointly
+### 3. Triton Ascend: generate tiling automatically while tuning other parameters jointly
 
 If you want tiling parameters to continue being generated automatically through `configs=[]`, but also want to tune additional non-tiling parameters or compilation parameters, you can pass those extra search dimensions through `hints`:
 
@@ -349,7 +347,7 @@ If you want tiling parameters to continue being generated automatically through 
     },
 )
 @triton.jit
-def matmul_kernel(a, b, M, N, K, BLOCK_M, BLOCK_N, BLOCK_K, GROUP_SIZE_M):
+def matmul_kernel(a, b, M, N, K, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr, GROUP_SIZE_M: tl.constexpr):
     ...
 
 
@@ -359,7 +357,7 @@ matmul_kernel[grid](a, b, M, N, K)
 
 This means:
 
-- tiling-related parameters are still generated automatically by Triton-Ascend;
+- tiling-related parameters are still generated automatically by Triton Ascend;
 - non-tiling parameters or compilation parameters (such as `GROUP_SIZE_M` and `multibuffer`) are provided explicitly by the user through `hints`;
 - autotune evaluates the combined search space of both parts.
 
@@ -367,13 +365,13 @@ This means:
 
 | autotune                | tutorials |
 |-------------------------|----|
-| Vector Add autotune     |[01-vector-add.py](https://github.com/triton-lang/triton-ascend/tree/main/third_party/ascend/unittest/autotune_ut/01-vector-add.py)|
-| Fusion Softmax autotune |[02-fused-softmax.py](https://github.com/triton-lang/triton-ascend/tree/main/third_party/ascend/unittest/autotune_ut/02-fused-softmax.py)|
-| Layer Norm autotune     |[03-layer-norm.py](https://github.com/triton-lang/triton-ascend/tree/main/third_party/ascend/unittest/autotune_ut/03-layer-norm.py)|
+| Vector Add autotune     |[01-vector-add.py](https://github.com/triton-lang/triton-ascend/blob/main/third_party/ascend/unittest/autotune_ut/01-vector-add.py)|
+| Fusion Softmax autotune |[02-fused-softmax.py](https://github.com/triton-lang/triton-ascend/blob/main/third_party/ascend/unittest/autotune_ut/02-fused-softmax.py)|
+| Layer Norm autotune     |[03-layer-norm.py](https://github.com/triton-lang/triton-ascend/blob/main/third_party/ascend/unittest/autotune_ut/03-layer-norm.py)|
 
 ## Summary
 
-The key extension of Triton-Ascend over community autotune is not a change in user-facing interfaces, but the addition of automatic tiling-candidate generation and tuning on top of the community interface. For most users, the recommended usage is:
+The key extension of Triton Ascend over community autotune is not a change in user-facing interfaces, but the addition of automatic tiling-candidate generation and tuning on top of the community interface. For most users, the recommended usage is:
 
 - keep the community-style `@triton.autotune` interface;
 - set `configs` to `[]`;

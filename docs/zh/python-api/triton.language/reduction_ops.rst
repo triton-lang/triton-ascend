@@ -1,6 +1,8 @@
 Reduction Ops
 =============
 
+Combine elements along an axis of a tensor to obtain a sum, an extremum, its index, or a reduction defined by a combine function.
+
 .. currentmodule:: triton.language
 
 .. autosummary::

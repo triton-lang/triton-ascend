@@ -22,6 +22,8 @@
 
 #include "TritonToGraph/DotRowCoalescing.h"
 #include "TritonToGraph/ProgramGridTransform.h"
+#include "TritonToGraph/ResourceCostModel.h"
+#include "TritonToGraph/RowLifting.h"
 
 #include "bishengir/Dialect/HACC/Utils/Utils.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -33,7 +35,6 @@
 #include "mlir/IR/Matchers.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/IR/Verifier.h"
-#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
@@ -42,6 +43,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 
@@ -70,67 +72,6 @@ static std::optional<int64_t> getConstantIntValue(Value v) {
     return value.getSExtValue();
 
   return std::nullopt;
-}
-
-struct IntegerBounds {
-  int64_t lo;
-  int64_t hi;
-};
-
-// Prove monotonicity together with a signed range. A syntactically increasing
-// expression is not monotonic if an intermediate integer operation wraps.
-static std::optional<IntegerBounds> inferMonotonicBounds(Value value, Value pid,
-                                                         int64_t grid) {
-  if (value == pid)
-    return IntegerBounds{0, grid - 1};
-
-  if (auto constant = getConstantIntValue(value))
-    return IntegerBounds{*constant, *constant};
-
-  if (auto ext = value.getDefiningOp<arith::ExtSIOp>())
-    return inferMonotonicBounds(ext.getIn(), pid, grid);
-
-  Operation *op = value.getDefiningOp();
-  if (!op || op->getNumOperands() != 2)
-    return std::nullopt;
-
-  auto lhs = inferMonotonicBounds(op->getOperand(0), pid, grid);
-  auto rhs = inferMonotonicBounds(op->getOperand(1), pid, grid);
-  if (!lhs || !rhs)
-    return std::nullopt;
-
-  IntegerBounds result;
-  if (isa<arith::AddIOp>(op)) {
-    if (__builtin_add_overflow(lhs->lo, rhs->lo, &result.lo) ||
-        __builtin_add_overflow(lhs->hi, rhs->hi, &result.hi))
-      return std::nullopt;
-  } else if (isa<arith::MulIOp>(op)) {
-    if (lhs->lo < 0 || rhs->lo < 0 ||
-        __builtin_mul_overflow(lhs->lo, rhs->lo, &result.lo) ||
-        __builtin_mul_overflow(lhs->hi, rhs->hi, &result.hi))
-      return std::nullopt;
-  } else if (isa<arith::DivSIOp>(op) && rhs->lo == rhs->hi && rhs->lo > 0) {
-    result = {lhs->lo / rhs->lo, lhs->hi / rhs->lo};
-  } else {
-    return std::nullopt;
-  }
-
-  auto integer = dyn_cast<IntegerType>(value.getType());
-  if (!integer || integer.getWidth() > 64 ||
-      !APInt(64, result.lo, true).isSignedIntN(integer.getWidth()) ||
-      !APInt(64, result.hi, true).isSignedIntN(integer.getWidth()))
-    return std::nullopt;
-
-  return result;
-}
-
-static bool dependsOnValue(Value v, Value pid) {
-  if (v == pid)
-    return true;
-
-  Operation *op = v.getDefiningOp();
-  return op && llvm::any_of(op->getOperands(),
-                            [&](Value a) { return dependsOnValue(a, pid); });
 }
 
 struct RowAddressRange {
@@ -200,34 +141,25 @@ static std::optional<RowAddressRange> analyzeRowAddress(Value v, Value pid) {
   return std::nullopt;
 }
 
-static int64_t chooseRowCoalescingFactor(int64_t grid, int64_t maxDotRows,
-                                         int64_t maxTensorBytes) {
-  // Profitability policy, not a correctness requirement. Bound the widened M
-  // dimension and the largest materialized value, including pointer tensors.
-  // This is deliberately conservative, not a claim about peak live UB use or
-  // an autotuned optimum. A known grid selects an exact factor; zero denotes
-  // a runtime extent whose partial group is masked.
-  constexpr int64_t targetDotRows = 128;
-  constexpr int64_t maxLiftedValueBytes = 128 * 1024;
+// The row-coalescing engine is shared; this rule only owns the matcher and
+// plan.
+using RowCandidate = RowLiftCandidate;
 
-  for (int64_t factor : {32, 16, 8, 4, 2}) {
-    if ((!grid || grid % factor == 0) && maxDotRows <= targetDotRows / factor &&
-        maxTensorBytes <= maxLiftedValueBytes / factor) {
-      return factor;
-    }
-  }
-
-  return 1;
+static int64_t tensorStorageBytes(RankedTensorType tensor) {
+  Type element = tensor.getElementType();
+  const int64_t bytes = isa<triton::PointerType>(element)
+                            ? 8
+                            : (element.getIntOrFloatBitWidth() + 7) / 8;
+  int64_t size = 0;
+  if (__builtin_mul_overflow(tensor.getNumElements(), bytes, &size))
+    return std::numeric_limits<int64_t>::max();
+  return size;
 }
 
-struct RowCandidate {
-  triton::FuncOp function;
-  Operation *anchor = nullptr;
-  int64_t rowsPerProgram = 1;
-  bool runtimeGrid = false;
-};
-
-static std::optional<RowCandidate> matchDotRows(triton::FuncOp fn) {
+static std::optional<RowCandidate> matchDotRows(triton::FuncOp fn,
+                                                uint64_t l0aBudgetBytes,
+                                                uint64_t l0cBudgetBytes,
+                                                uint64_t coreNum) {
   ModuleOp module = fn->getParentOfType<ModuleOp>();
   auto grid = module->getAttrOfType<IntegerAttr>("hacc.grid_num_tiles");
   if ((grid && (grid.getInt() <= 0 || grid.getInt() > INT32_MAX)) ||
@@ -247,6 +179,10 @@ static std::optional<RowCandidate> matchDotRows(triton::FuncOp fn) {
   unsigned pids = 0, loops = 0, dots = 0, stores = 0;
   int64_t maxDotRows = 1;
   int64_t maxTensorBytes = 1;
+  // Cube-tile demands of the original dots; the rewrite widens the lhs and
+  // accumulator M dimension by the factor while the rhs stays shared.
+  int64_t maxL0ABytes = 1;
+  int64_t maxL0CBytes = 1;
   bool safe = true;
   DenseSet<Value> lifted;
 
@@ -300,8 +236,14 @@ static std::optional<RowCandidate> matchDotRows(triton::FuncOp fn) {
           (dependent &&
            (!lifted.contains(d.getA()) || lifted.contains(d.getB()))))
         safe = false;
-      else
+      else {
         maxDotRows = std::max(maxDotRows, a.getShape()[0]);
+        maxL0ABytes = std::max(maxL0ABytes, tensorStorageBytes(a));
+        if (auto acc = dyn_cast<RankedTensorType>(d.getC().getType()))
+          maxL0CBytes = std::max(maxL0CBytes, tensorStorageBytes(acc));
+        if (auto res = dyn_cast<RankedTensorType>(d.getD().getType()))
+          maxL0CBytes = std::max(maxL0CBytes, tensorStorageBytes(res));
+      }
       return;
     }
 
@@ -332,10 +274,6 @@ static std::optional<RowCandidate> matchDotRows(triton::FuncOp fn) {
             triton::AddPtrOp, triton::TransOp, triton::ReshapeOp>(op))
       return;
     StringRef ns = op->getName().getDialectNamespace();
-    // A partial group evaluates arithmetic for inactive rows as well.
-    if (!grid && dependent && (ns == "arith" || ns == "math") &&
-        !isSpeculatable(op))
-      safe = false;
     if ((ns != "arith" && ns != "math") || op->getNumRegions())
       safe = false;
   });
@@ -346,21 +284,8 @@ static std::optional<RowCandidate> matchDotRows(triton::FuncOp fn) {
   if (!safe || pids != 1 || loops != 1 || dots == 0 || stores != 1 ||
       loop.getNumResults() == 0 ||
       getConstantIntValue(loop.getLowerBound()) != std::optional<int64_t>(0) ||
-      (dependsOnValue(loop.getUpperBound(), pid.getResult()) &&
-       !inferMonotonicBounds(loop.getUpperBound(), pid.getResult(),
-                             grid ? grid.getInt() : INT32_MAX)))
+      !canUseLastRowLoopBound(loop, pid.getResult(), grid ? grid.getInt() : 0))
     return std::nullopt;
-
-  // Merging unequal trip counts speculates pure arithmetic for inactive rows.
-  // Preserve the old accumulator, but do not speculate potentially trapping
-  // operations such as integer division with an unproven nonzero divisor.
-  if (dependsOnValue(loop.getUpperBound(), pid.getResult())) {
-    for (Operation &op : loop.getBody()->without_terminator()) {
-      StringRef ns = op.getName().getDialectNamespace();
-      if ((ns == "arith" || ns == "math") && !isSpeculatable(&op))
-        return std::nullopt;
-    }
-  }
 
   for (Value init : loop.getInitArgs())
     if (!isa<RankedTensorType>(init.getType()))
@@ -376,19 +301,21 @@ static std::optional<RowCandidate> matchDotRows(triton::FuncOp fn) {
   if (!step || *step <= 0)
     return std::nullopt;
 
-  int64_t rows = chooseRowCoalescingFactor(grid ? grid.getInt() : 0, maxDotRows,
-                                           maxTensorBytes);
+  RowCountPolicy policy;
+  policy.targetDotRows = 128;
+  policy.maxL0ABytes = maxL0ABytes;
+  policy.maxL0CBytes = maxL0CBytes;
+  policy.l0ABudgetBytes = l0aBudgetBytes;
+  policy.l0CBudgetBytes = l0cBudgetBytes;
+  policy.coreNum = coreNum;
+  int64_t rows =
+      selectRowsPerProgram(grid ? grid.getInt() : 0, maxDotRows, maxTensorBytes,
+                           /*peakLiveBytes=*/0, policy);
   if (rows <= 1)
     return std::nullopt;
 
-  return RowCandidate{fn, pid.getOperation(), rows, !grid};
-}
-
-// Lift only query-dependent values. Invariant K/V loads stay two-dimensional;
-// a lifted lhs [BT,G,K] is reshaped to [BT*G,K] at each dot, not batched dots.
-class DotRowBuilder {
-  IRRewriter &rewriter;
   RowCandidate candidate;
+<<<<<<< HEAD
 
   // Original SSA values mapped to the rebuilt computation.
   IRMapping valueMapping;
@@ -705,15 +632,32 @@ private:
     return rewriter.create<triton::BroadcastOp>(v.getLoc(), target, v);
   }
 };
+=======
+  candidate.function = fn;
+  candidate.anchor = pid.getOperation();
+  candidate.rowsPerProgram = rows;
+  candidate.runtimeGrid = !grid;
+  candidate.grid = grid ? grid.getInt() : 0;
+  return candidate;
+}
+>>>>>>> upstream/main
 
 class DotRowPlan final : public RewritePlan {
   RowCandidate candidate;
   unsigned epoch;
   OwningOpRef<ModuleOp> prepared;
+  // Safe L0 budgets captured at plan creation; zero means the target's cube
+  // capacities are unknown and the factor stays unconstrained.
+  uint64_t l0aBudgetBytes = 0;
+  uint64_t l0cBudgetBytes = 0;
+  uint64_t coreNum = 0;
 
   DotRowPlan(RowCandidate candidate, unsigned epoch,
-             OwningOpRef<ModuleOp> prepared)
-      : candidate(candidate), epoch(epoch), prepared(std::move(prepared)) {}
+             OwningOpRef<ModuleOp> prepared, uint64_t l0aBudgetBytes,
+             uint64_t l0cBudgetBytes, uint64_t coreNum)
+      : candidate(candidate), epoch(epoch), prepared(std::move(prepared)),
+        l0aBudgetBytes(l0aBudgetBytes), l0cBudgetBytes(l0cBudgetBytes),
+        coreNum(coreNum) {}
 
 public:
   GraphOptimizationRuleId getRuleId() const override {
@@ -723,20 +667,23 @@ public:
   unsigned getBenefit() const override { return 1; }
 
   Operation *getAnchor() const override { return candidate.function; }
+
   unsigned getCreationEpoch() const override { return epoch; }
 
   LogicalResult revalidate(GraphOptimizationContext &context) const override {
     if (context.getFunction() != candidate.function)
       return failure();
 
-    auto current = matchDotRows(candidate.function);
+    auto current = matchDotRows(candidate.function, l0aBudgetBytes,
+                                l0cBudgetBytes, coreNum);
     return success(current && current->anchor == candidate.anchor &&
                    current->rowsPerProgram == candidate.rowsPerProgram &&
                    current->runtimeGrid == candidate.runtimeGrid);
   }
 
-  static std::unique_ptr<DotRowPlan> create(RowCandidate candidate,
-                                            unsigned epoch) {
+  static std::unique_ptr<DotRowPlan>
+  create(RowCandidate candidate, unsigned epoch, uint64_t l0aBudgetBytes,
+         uint64_t l0cBudgetBytes, uint64_t coreNum) {
     // Prepare and verify privately before offering a plan to the scheduler.
     // An unsupported rewrite must leave the input and its diagnostics
     // untouched.
@@ -764,7 +711,7 @@ public:
         failed(addProgramGridHiddenExtentArguments(copy.function)))
       return nullptr;
 
-    DotRowBuilder builder(rw, copy);
+    RowLiftBuilder builder(rw, copy);
     if (!builder.run(copy.function) || failed(verify(*sandbox)))
       return nullptr;
 
@@ -776,7 +723,8 @@ public:
     }
 
     return std::unique_ptr<DotRowPlan>(
-        new DotRowPlan(candidate, epoch, std::move(sandbox)));
+        new DotRowPlan(candidate, epoch, std::move(sandbox), l0aBudgetBytes,
+                       l0cBudgetBytes, coreNum));
   }
 
   LogicalResult apply(IRRewriter &rw) override {
@@ -805,15 +753,26 @@ public:
 } // namespace
 
 std::unique_ptr<RewritePlan>
-cfg::createDotRowCoalescingPlan(triton::FuncOp function, unsigned epoch) {
+cfg::createDotRowCoalescingPlan(triton::FuncOp function, unsigned epoch,
+                                const ResourceSnapshot &resources) {
   // Dot row coalescing is supported only on Ascend 950.
   auto module = function->getParentOfType<ModuleOp>();
   if (!module || !hacc::utils::isAscend950(module))
     return nullptr;
 
-  auto candidate = matchDotRows(function);
+  // Zero budgets (unknown cube capacities) leave the factor unconstrained.
+  uint64_t l0aBudgetBytes = 0;
+  uint64_t l0cBudgetBytes = 0;
+  if (resources.hasL0Budgets()) {
+    l0aBudgetBytes = resources.getSafeL0ABudget().value_or(0);
+    l0cBudgetBytes = resources.getSafeL0CBudget().value_or(0);
+  }
+
+  auto candidate =
+      matchDotRows(function, l0aBudgetBytes, l0cBudgetBytes, resources.coreNum);
   if (!candidate)
     return nullptr;
 
-  return DotRowPlan::create(*candidate, epoch);
+  return DotRowPlan::create(*candidate, epoch, l0aBudgetBytes, l0cBudgetBytes,
+                            resources.coreNum);
 }

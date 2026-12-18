@@ -1,0 +1,137 @@
+# 贡献指南
+
+本文档介绍Triton Ascend项目的贡献流程与开发规范，涵盖开发者来源认证、编码与单元测试风格、Fork-Pull开发模式、代码门禁异常处理、Issue提交与Pull Request合入要求，适用于需要向Triton Ascend项目提交代码的贡献者。
+
+## 入门
+
+- 在[GitHub](https://github.com/triton-lang/triton-ascend)上fork Triton Ascend代码库；
+- 阅读[README_zh.md](https://github.com/triton-lang/triton-ascend/blob/main/README_zh.md)获取项目信息和构建开发环境。
+
+## 开发者来源认证（DCO）
+
+所有提交需包含`Signed-off-by:`行，使用`git commit -s`自动添加：
+
+```bash
+git commit -s -m "your commit message"
+```
+
+这会在提交信息末尾自动添加一行`Signed-off-by: Your Name <your.email@example.com>`，表明你确认该贡献的来源和授权。
+
+## 开发指导
+
+### 代码风格
+
+请遵循以下编码指南，以使得Triton Ascend易于开发、维护和审查：
+
+- 编码指南
+
+  请使用Triton Ascend社区统一的编码风格，Python建议的编码风格是[PEP 8编码风格](https://pep8.org/)，C++编码所建议的风格是[LLVM编码规范](https://llvm.org/docs/CodingStandards.html)。可以使用[clang-tidy](https://github.com/llvm/llvm-project/blob/main/.clang-tidy)、[CppLint](https://github.com/cpplint/cpplint)、[CppCheck](http://cppcheck.sourceforge.net/)、[CMakeLint](https://github.com/cmake-lint/cmake-lint)、[CodeSpell](https://github.com/codespell-project/codespell)、[ShellCheck](https://github.com/koalaman/shellcheck)和[pylint](https://pylint.org/)检查代码的格式，建议在你的IDE中安装这些插件。
+
+- 单元测试指南
+
+  请使用Triton Ascend社区统一的单元测试风格，Python建议的单元测试风格是[pytest](https://www.pytest.org/en/latest/)，C++建议的单元测试风格是[Googletest Primer](https://github.com/google/googletest/blob/main/docs/primer.md)。测试用例的设计意图应该通过它的注释名称来反映。Python侧测试用例设计可参考[gather测试用例](https://github.com/triton-lang/triton-ascend/blob/main/third_party/ascend/unittest/pytest_ut/test_gather.py)、[layer_norm测试用例](https://github.com/triton-lang/triton-ascend/blob/main/third_party/ascend/tutorials/05-layer-norm.py)；编译器/MLIR转换（C++后端）的测试用例可参考[lit MLIR测试目录](https://github.com/triton-lang/triton-ascend/tree/main/third_party/ascend/unittest/Conversion)下的示例。
+
+- 重构指南
+
+  我们鼓励开发人员对我们的代码进行重构来消除【代码坏味道】。重构的代码也应该遵循编码风格和测试风格的要求。当你收到警告时，你需要重构要合并的代码。
+
+### Fork-Pull开发模式
+
+1. Fork Triton Ascend项目
+
+    在你向Triton Ascend项目提交自己的代码之前，请确保已经将Triton Ascend项目Fork到你自己的仓库。后续你将在自己Fork的项目上进行开发，并通过Pull Request的方式合并到Triton Ascend项目。这意味着Triton Ascend仓库和你自己的仓库之间存在并行开发，因此请注意保持仓库之间的一致性。
+
+2. 克隆远程仓库
+
+    使用git克隆你fork的Triton Ascend项目&添加上游仓库upstream：
+
+    ```bash
+    git clone https://github.com/{your_forked_repo}/triton-ascend.git && cd triton-ascend && git submodule update --init --depth 1
+    git remote add upstream https://github.com/triton-lang/triton-ascend.git
+    ```
+
+3. 本地环境开发代码
+
+    在开发你的代码之前，你需要根据[Triton Ascend安装指南](https://github.com/triton-lang/triton-ascend/blob/main/docs/zh/installation_guide.md)搭建开发环境。
+    为避免多个分支间的不一致问题，请创建新的本地开发分支进行新特性的开发：
+
+    ```bash
+    git checkout -b {new_branch_name} origin/main
+    git fetch upstream       # Fetch the latest code from the upstream repository
+    git rebase upstream/main # Rebase onto the latest upstream trunk
+    ```
+
+    以main分支为例，Triton Ascend可能会根据需要创建版本分支或下游开发分支。当你创建完分支&同步上游main分支更新后，就可以开始开发你的代码了。
+
+4. 代码更改自测
+
+    完成代码更改后，请检查你的更改是否可以通过测试：
+
+    在本地代码分支的third_party/ascend/unittest/pytest_ut路径下为你开发的代码编写测试用例代码，并在本地环境中验证你的测试脚本，确保你的更改可以通过测试。
+
+5. 代码推送到远程仓库
+
+    代码更新&测试完成&代码静态检查后，推送你的commit到你的远程仓库。
+
+    ```bash
+    # pip install pre-commit
+    pre-commit run --files {file1} {file2}
+    git add xxx
+    git status #Check the updated files
+    git commit -s -m "your commit message"
+    git push origin {your_new_branch_name}
+    ```
+
+6. 在Triton Ascend主仓创建Pull Request
+
+    代码推送至你的远程仓库后，你需要在你的新分支和Triton Ascend main分支之间新建Pull Request。完成新建Pull Request后，“GitHub Actions CI”将自动为你运行构建流水线测试。你的Pull Request请尽快合并到上游main分支，以降低合并风险。
+
+### 代码门禁异常处理
+
+提交PR后，CI会运行编译、静态检查和测试。根据失败步骤的日志，可按下列方式排查。
+
+- 编译失败
+
+  请根据提示信息，检查编译失败的原因，解决后重新编译即可。
+
+- 静态检查失败
+
+  请根据提示信息，查找出代码中的异常信息并解决。
+
+- CI流水线未通过
+
+  请根据提示信息，查找出CI流水线未通过的测试用例并检查原因，解决后重新运行CI流水线。
+
+### Issue规范
+
+在报告Issue时，请参考以下格式：
+
+- 你环境里使用的软件版本（Triton Ascend、Python、OS等）？
+- 这是一个错误报告还是功能请求？
+- 你报告的是什么样的问题，添加对应的标签以便在问题仪表盘上突出显示？
+- 发生了什么？
+- 你预计会发生什么？
+- 如何重现它？（尽可能精确）
+
+你也可以选择其中一个预定义的[Issue填写模板](https://github.com/triton-lang/triton-ascend/issues/new/choose)。
+
+问题咨询：
+
+- 如果你发现一个未解决的问题，而这个问题正是你要解决的，请对该问题发表评论，告诉其他人你将负责这个问题；
+- 如果问题已经打开一段时间，请你在解决该问题前进行预检查；
+- 如果你解决了自己报告的问题，在关闭该问题前还需要让其他人知道。
+
+### 提出PR
+
+- 在[GitHub](https://github.com/triton-lang/triton-ascend)上提出你的想法作为问题；
+- 如果要开发的新功能需要大量设计细节，你还应提交设计方案；
+- 在问题讨论和设计方案审查达成共识后，再进行fork开发并提交PR；
+- 在从审批人那里收到2+LGTM（Looks Good To Me）前不允许合并任何PR。请注意审批人不允许在自己的PR上添加LGTM；
+- 在PR被充分讨论后，将根据讨论结果对PR进行合并、拒绝或放弃。
+
+## 注意事项
+
+- 应避免任何不相关的更改；
+- 确保你的提交历史是简洁有序的；
+- 创建PR前请rebase上游仓库最新代码；
+- 对于错误修复PR，请确保关联所有相关Issue和PR。

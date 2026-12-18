@@ -1,6 +1,8 @@
 Debug Ops
 =========
 
+Print diagnostic values and check assertions at compile time or during kernel execution.
+
 .. currentmodule:: triton.language
 
 .. autosummary::

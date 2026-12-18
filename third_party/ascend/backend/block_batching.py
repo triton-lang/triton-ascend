@@ -128,29 +128,6 @@ def _available_vector_cores(fn, device):
     return saved[1]
 
 
-def _prepare_costmodel_grid(fn, args, kwargs, grid, warmup, device):
-    """Make the source program count part of both ordinary and batched JIT keys."""
-    mode = os.environ.get("TRITON_ASCEND_COMPILE_MODE") or kwargs.get("compile_mode")
-    if (getattr(mode, "value", mode) != "simd_simt" or "logical_program_count_hint" in fn.arg_names
-            or kwargs.get("logical_program_count_hint")):
-        return kwargs, grid
-    from .compiler import _normalize_auto_simt_scope_mode
-    scope = kwargs.get("auto_simt_scope_mode") or os.environ.get("TRITON_ASCEND_AUTO_SIMT_SCOPE")
-    if _normalize_auto_simt_scope_mode(scope) == "off":
-        return kwargs, grid
-
-    if callable(grid):
-        # Dynamic reuse must resolve the callback with its adapted tile sizes.
-        from .reuse.config import enabled as reuse_enabled
-        if warmup or reuse_enabled():
-            return kwargs, grid
-        bound, _, _ = fn.device_caches[device][4](*args, **kwargs)
-        grid = grid(bound)
-    if (isinstance(grid, (tuple, list)) and 1 <= len(grid) <= 3 and all(type(dim) is int and dim > 0 for dim in grid)):
-        kwargs = dict(kwargs, logical_program_count_hint=math.prod(grid))
-    return kwargs, grid
-
-
 def _prepare_launch(fn, args, kwargs, grid, warmup, device, backend, binding=None):
     """Resolve the automatic launch contract before the ordinary JIT lookup.
 
@@ -276,7 +253,6 @@ class _BatchLaunchHandler:
     """Block-batching policy behind the existing backend JIT continuation."""
 
     def run(self, fn, args, kwargs, grid, warmup, device, stream, backend, jit_tail):
-        kwargs, grid = _prepare_costmodel_grid(fn, args, kwargs, grid, warmup, device)
         binding = {}
         kwargs, grid, family = _prepare_launch(fn, args, kwargs, grid, warmup, device, backend, binding=binding)
         if binding and kwargs.get("block_batching_factor", 1) == 1:

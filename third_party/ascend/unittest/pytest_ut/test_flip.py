@@ -50,6 +50,22 @@ def test_flip(dtype):
     assert (torch_ref == triton_res).all(), (torch_ref, triton_res)
 
 
+@triton.jit
+def extension_flip_2d_kernel(x_ptr, out_ptr, M: tl.constexpr, N: tl.constexpr, DIM: tl.constexpr):
+    offsets = tl.arange(0, M)[:, None] * N + tl.arange(0, N)[None, :]
+    x = tl.load(x_ptr + offsets)
+    tl.store(out_ptr + offsets, al.flip(x, dim=DIM))
+
+
+@pytest.mark.parametrize("shape,dim", [((4, 8), 0), ((4, 8), -1), ((4, 8), -2), ((1, 8), 0)])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.int32])
+def test_extension_flip_simt(shape, dim, dtype):
+    x = torch.arange(shape[0] * shape[1], dtype=dtype).reshape(shape)
+    out = torch.empty_like(x, device="npu")
+    extension_flip_2d_kernel[(1, )](x.npu(), out, *shape, dim, compile_mode="simt_only")
+    assert torch.equal(out.cpu(), torch.flip(x, [dim]))
+
+
 # ---------------
 # test tl.flip op
 # ---------------

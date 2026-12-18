@@ -6,7 +6,7 @@
 # gather
 
 import triton.language as tl
-from triton.language import semantic, core, standard
+from triton.language import semantic, standard
 from triton.language.core import (_unwrap_if_constexpr, _tensor_member_fn, _unwrap_iterable, builtin, constexpr, dtype,
                                   tensor, check_bit_width, _unwrap_if_constexpr, range)
 
@@ -159,93 +159,43 @@ def flip(ptr, dim=-1, _semantic=None, _generator=None):
     :type dim: int
     """
 
-    def flip_impl(ptr: tensor, dim: int, builder: ir.builder, generator=None):
+    def flip_simd(ptr: tensor, dim: int, builder: ir.builder):
         """
-        Flips a tensor `ptr` along the dimension `dim`.
+        Triton flip operation for simd
 
-        :param ptr: the first input tensor
-        :type ptr: tensor
-        :param dim: the dimension to flip along
-        :type dim: int
-        :param generator: the code generator (required for reduce operations)
-        :type generator: generator object
+        Args:
+            ptr: tensor, input tensor
+            dim: int, dimension to flip (can be negative, normalized here)
+            builder: ir.builder, underlying IR builder
+        Returns:
+            flipped: tensor, same type and shape as input
         """
 
-        def _get_flip_dim(dim, shape):
-            dim = _unwrap_if_constexpr(dim)
-            shape = _unwrap_if_constexpr(shape)
-            if dim is None:
-                dim = len(shape) - 1
-            if dim < 0:  # flip doesn't work if dim < 0 because the xor-swap for loop will start/end at the wrong index
-                dim += len(shape)
-            return constexpr(dim)
+        shape = getattr(ptr, "shape", None)
+        if shape is None or shape == ():
+            shape = getattr(getattr(ptr, "type", None), "shape", None)
 
-        def _log2(i: core.constexpr):
-            log2 = 0
-            n = core.constexpr(i).value
-            while n > 1:
-                n >>= 1
-                log2 += 1
-            return core.constexpr(log2)
+        rank = None
+        if shape is not None:
+            try:
+                rank = len(shape)
+            except Exception:
+                rank = len(list(shape))
 
-        def flip_simd(ptr: tensor, dim: int, builder: ir.builder):
-            """
-            Triton flip operation for simd
+        if rank is not None:
+            if rank < 1:
+                raise ValueError("ascend.flip requires tensor rank >= 1")
+            norm_dim = dim if dim >= 0 else dim + rank
+            if not (0 <= norm_dim < rank):
+                raise ValueError(f"ascend.flip got invalid dim={dim} for shape {tuple(shape)}")
+            dim = norm_dim
+        else:
+            if dim < 0:
+                raise ValueError("ascend.flip with unknown rank requires non-negative dim")
 
-            Args:
-                ptr: tensor, input tensor
-                dim: int, dimension to flip (can be negative, normalized here)
-                builder: ir.builder, underlying IR builder
-            Returns:
-                flipped: tensor, same type and shape as input
-            """
-
-            shape = getattr(ptr, "shape", None)
-            if shape is None or shape == ():
-                shape = getattr(getattr(ptr, "type", None), "shape", None)
-
-            rank = None
-            if shape is not None:
-                try:
-                    rank = len(shape)
-                except Exception:
-                    rank = len(list(shape))
-
-            if rank is not None:
-                if rank < 1:
-                    raise ValueError("ascend.flip requires tensor rank >= 1")
-                norm_dim = dim if dim >= 0 else dim + rank
-                if not (0 <= norm_dim < rank):
-                    raise ValueError(f"ascend.flip got invalid dim={dim} for shape {tuple(shape)}")
-                dim = norm_dim
-            else:
-                if dim < 0:
-                    raise ValueError("ascend.flip with unknown rank requires non-negative dim")
-
-            flipped_vals = builder.create_flip(ptr.handle, dim)
-            flipped = tensor(flipped_vals, type=ptr.type)
-            return flipped
-
-        # If compile_mode is not simt, use the simd implementation
-        if not builder.is_simt_mode():
-            return flip_simd(ptr, dim, builder)
-        core.static_assert(-len(ptr.shape) <= dim and dim < len(ptr.shape), _builder=builder)
-        _dim: core.constexpr = _get_flip_dim(dim, ptr.shape)
-        core.static_assert(standard._is_power_of_two(ptr.shape[_dim]), _builder=builder)
-        steps: core.constexpr = _log2(ptr.shape[_dim])
-        # If steps is 0, return the original tensor
-        if steps == 0:
-            return ptr
-        # reshape the swap dimension to (2, 2, ..., 2)
-        idtype = core.get_int_dtype(bitwidth=ptr.dtype.primitive_bitwidth, signed=True)
-        y = core.reshape(
-            ptr.to(idtype, bitcast=True, _builder=builder),
-            ptr.shape.__getitem__(slice(None, _dim)) + [2] * steps + ptr.shape.__getitem__(slice(_dim + 1, None)),
-            _builder=builder)
-        for i in static_range(steps):
-            y = y.__xor__(standard.xor_sum(y, _dim + i, True, _builder=builder, _generator=generator), _builder=builder)
-        ptr = core.reshape(y, ptr.shape, _builder=builder).to(ptr.dtype, bitcast=True, _builder=builder)
-        return ptr
+        flipped_vals = builder.create_flip(ptr.handle, dim)
+        flipped = tensor(flipped_vals, type=ptr.type)
+        return flipped
 
     try:
         dim = int(dim.value) if hasattr(dim, "value") else int(dim)
@@ -253,44 +203,13 @@ def flip(ptr, dim=-1, _semantic=None, _generator=None):
         raise TypeError(f"dim must be an integer (or tl.constexpr int), got {dim!r}") from e
 
     dim = len(ptr.shape) - 1 if dim == -1 else dim
-    return flip_impl(ptr, dim, _semantic.builder, _generator)
+    if not _semantic.builder.is_simt_mode():
+        return flip_simd(ptr, dim, _semantic.builder)
 
-
-class static_range:
-    """
-    Iterator for non-JIT Python functions that need to iterate over constexpr values.
-    This is used in functions like flip that are called during compilation.
-    """
-
-    def __init__(self, arg1, arg2=None, step=None):
-        if step is None:
-            self.step = core.constexpr(1)
-        else:
-            self.step = step
-        if arg2 is None:
-            self.start = core.constexpr(0)
-            self.end = arg1
-        else:
-            self.start = arg1
-            self.end = arg2
-
-    def __iter__(self):
-        # Extract actual values from constexpr objects for iteration
-        start_val = core._unwrap_if_constexpr(self.start)
-        end_val = core._unwrap_if_constexpr(self.end)
-        step_val = core._unwrap_if_constexpr(self.step)
-        # Store as regular Python integers for iteration
-        self._current = start_val
-        self._end = end_val
-        self._step = step_val
-        return self
-
-    def __next__(self):
-        if self._current >= self._end:
-            raise StopIteration
-        value = self._current
-        self._current += self._step
-        return value
+    # SIMT uses the standard XOR-swap implementation. A singleton axis needs no swaps.
+    if -len(ptr.shape) <= dim < len(ptr.shape) and ptr.shape[dim] == 1:
+        return ptr
+    return _generator.call_JitFunction(standard.flip, [ptr, dim], {})
 
 
 @builtin

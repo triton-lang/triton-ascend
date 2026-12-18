@@ -25,7 +25,7 @@ In this case, you also need to uninstall the community Triton and Triton Ascend 
 ```bash
 pip uninstall triton
 pip uninstall triton-ascend
-pip install triton-ascend --extra-index-url=https://mirrors.huaweicloud.com/ascend/repos/pypi
+pip install triton-ascend
 ```
 
 <a id="faq-identify-chip"></a>

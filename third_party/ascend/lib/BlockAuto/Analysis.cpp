@@ -542,6 +542,11 @@ static double lastLoopIssue(scf::ForOp loop, double entry, double trips,
   return last;
 }
 
+struct UnsupportedCostOperation : std::runtime_error {
+  explicit UnsupportedCostOperation(StringRef name)
+      : std::runtime_error("unsupported TTIR cost operation: " + name.str()) {}
+};
+
 static TtirWork ttirWork(ModuleOp module, const Profile &profile, const A &grid,
                          bool cv) {
   TtirWork work;
@@ -585,8 +590,7 @@ static TtirWork ttirWork(ModuleOp module, const Profile &profile, const A &grid,
     if (op->hasTrait<OpTrait::IsTerminator>())
       return WalkResult::skip();
     if (name == "tt.call" || name == "tt.dot_scaled" || name == "scf.while")
-      throw std::runtime_error("unsupported TTIR cost operation: " +
-                               name.str());
+      throw UnsupportedCostOperation(name);
     double iterations = ttirIterations(op, solver, work.boundedLoops);
     auto record = [&](double throughput, double latency) {
       double begin = 0;
@@ -783,7 +787,8 @@ static TtirWork ttirWork(ModuleOp module, const Profile &profile, const A &grid,
     else if (name == "math.fma")
       instructions = {"vmul", "vadd"};
     else {
-      check(!opcode.empty(), "unsupported TTIR cost operation: " + name.str());
+      if (opcode.empty())
+        throw UnsupportedCostOperation(name);
       instructions.push_back(opcode);
     }
     double throughput = 0, latency = 0;
@@ -928,6 +933,10 @@ std::string scoreBlockTtir(ModuleOp module, llvm::StringRef request) {
                      {"bytes_per_program", work.readBytes + work.writeBytes},
                      {"live_bytes_known", live.known},
                      {"estimated_live_bytes", int64_t(live.peakLiveBytes)}});
+  } catch (const UnsupportedCostOperation &error) {
+    update(output, O{{"status", "TTIR_MODEL_UNSUPPORTED"},
+                     {"model_limit", "UNSUPPORTED_OPERATION"},
+                     {"error", std::string(error.what())}});
   } catch (const std::exception &error) {
     update(output, O{{"status", "TTIR_MODEL_UNSUPPORTED"},
                      {"error", std::string(error.what())}});

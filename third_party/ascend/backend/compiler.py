@@ -3088,10 +3088,11 @@ class AscendBackend(BaseBackend):
             self.binary_ext = "npubin"
 
     @staticmethod
-    def get_launch_compile_options(grid, options, bind_args):
+    def get_launch_compile_options(grid, options, bind_args, *, warmup=False, arg_names=()):
         """Specialize native route decisions on the source launch, before JIT reuse."""
         mode = os.environ.get("TRITON_ASCEND_COMPILE_MODE") or options.get("compile_mode")
-        if getattr(mode, "value", mode) != "simd_simt" or options.get("logical_program_count_hint"):
+        if (getattr(mode, "value", mode) != "simd_simt" or "logical_program_count_hint" in arg_names
+                or options.get("logical_program_count_hint")):
             return grid, {}
         scope = options.get("auto_simt_scope_mode") or os.environ.get("TRITON_ASCEND_AUTO_SIMT_SCOPE")
         if _normalize_auto_simt_scope_mode(scope) == "off":
@@ -3100,6 +3101,11 @@ class AscendBackend(BaseBackend):
         # Reuse the resolved grid at launch. A grid-stride loop can process
         # more tiles than there are programs. Layout coalescing happens later.
         if callable(grid):
+            # Warmup may lack launch arguments. Dynamic reuse must evaluate
+            # the callback itself after adapting constexprs and tile sizes.
+            from .reuse.config import enabled as reuse_enabled
+            if warmup or reuse_enabled():
+                return grid, {}
             grid = grid(bind_args())
         if not isinstance(grid, (list, tuple)) or not 1 <= len(grid) <= 3:
             return grid, {}

@@ -322,6 +322,74 @@ def test_compile_mode_env_rejects_invalid_modes_and_targets(monkeypatch, env_mod
         backend.parse_options({})
 
 
+def test_costmodel_launch_grid_cache(monkeypatch):
+    from triton.backends.ascend.reuse import config
+    from triton.runtime import jit
+
+    @triton.jit
+    def kernel(n, BLOCK: tl.constexpr = 32):
+        pass
+
+    monkeypatch.setenv("TRITON_ASCEND_COMPILE_MODE", "simd_simt")
+    monkeypatch.setenv("TRITON_ASCEND_AUTO_SIMT_SCOPE", "auto")
+    monkeypatch.setattr(config, "enabled", lambda: False)
+    driver = MagicMock()
+    driver.active.get_current_device.return_value = 0
+    driver.active.get_current_stream.return_value = 0
+    monkeypatch.setattr(jit, "driver", driver)
+    backend = compiler.AscendBackend(GPUTarget("npu", "Ascend950PR_9579", 32))
+    # Exercise the ordinary JIT path without device-specific reuse handlers.
+    monkeypatch.setattr(backend, "get_jit_reuse_handler", lambda: None)
+    binder = jit.create_function_from_signature(kernel.signature, kernel.params, backend)
+    kernel.device_caches[0] = {}, {}, backend.target, backend, binder
+    compiled = []
+
+    def compile_kernel(key, signature, device, constexprs, options, attrs, warmup):
+        compiled.append(options.logical_program_count_hint)
+        result = SimpleNamespace(function=None, packed_metadata=(), launch_metadata=MagicMock(), run=MagicMock(),
+                                 _init_handles=MagicMock())
+        kernel.device_caches[device][0][key] = result
+        return result
+
+    monkeypatch.setattr(kernel, "_do_compile", compile_kernel)
+
+    def launch(grid, **opts):
+        return kernel.run(128, grid=grid, warmup=False, **opts)
+
+    small = launch((8, ))
+    callback = MagicMock(side_effect=lambda meta: (meta["BLOCK"], 2, 3))
+    large = launch(callback)
+    callback.assert_called_once()
+    assert large.run.call_args.args[:3] == (32, 2, 3)
+    assert launch((32, 2, 3)) is large
+    assert launch((32, 2)) is not large
+    assert launch((8, )) is small
+    assert compiled == [8, 192, 64]
+    launch((4, ), logical_program_count_hint=17)
+    launch((4, ), logical_program_count_hint=0)
+    launch((4, ), auto_simt_scope_mode="off")
+    assert compiled[-3:] == [17, 4, 0]
+
+    deferred = MagicMock(return_value=(4, ))
+    kernel.run(128, grid=deferred, warmup=True)
+    deferred.assert_not_called()
+
+
+def test_costmodel_deferred_grid_and_kernel_parameter(monkeypatch):
+    from triton.backends.ascend.reuse import config
+
+    monkeypatch.setenv("TRITON_ASCEND_COMPILE_MODE", "simd_simt")
+    monkeypatch.setenv("TRITON_ASCEND_AUTO_SIMT_SCOPE", "auto")
+    monkeypatch.setattr(config, "enabled", lambda: True)
+    resolve = compiler.AscendBackend.get_launch_compile_options
+    callback = MagicMock()
+    bind = MagicMock()
+    assert resolve(callback, {}, bind) == (callback, {})
+    callback.assert_not_called()
+    bind.assert_not_called()
+    assert resolve((8, ), {}, bind, arg_names=["logical_program_count_hint"]) == ((8, ), {})
+
+
 def test_compile_mode_env_keeps_runtime_scalar_binding_consistent(monkeypatch):
     monkeypatch.setenv("TRITON_ASCEND_COMPILE_MODE", "simd_simt")
     backend = compiler.AscendBackend(GPUTarget("npu", "Ascend950PR_9579", 32))

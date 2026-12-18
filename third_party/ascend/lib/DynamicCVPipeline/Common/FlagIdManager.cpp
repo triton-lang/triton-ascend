@@ -57,6 +57,13 @@ void FlagIdManager::scanExistingFlags(ModuleOp module) {
   });
 }
 
+void FlagIdManager::resetAndRescan() {
+  currentMaxId = INVALID_FLAG_ID;
+  scanExistingFlags(module);
+  LOG_DEBUG("FlagIdManager: Rescanned module, max_id = " << currentMaxId
+                                                         << "\n");
+}
+
 int FlagIdManager::acquireId() {
   scanExistingFlags(module);
   return ++currentMaxId;

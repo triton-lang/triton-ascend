@@ -52,6 +52,12 @@ public:
 
   bool checkCurrentId();
 
+  // Reset currentMaxId and re-scan the module from scratch. Use after the
+  // existing flag ids in the IR have been remapped/compacted downward, so
+  // subsequent acquireId() calls start from the live ids instead of a stale
+  // pre-compaction maximum.
+  void resetAndRescan();
+
 private:
   // Scan existing Flag IDs
   // Traverse Module to find all existing flag_id to prevent duplicate

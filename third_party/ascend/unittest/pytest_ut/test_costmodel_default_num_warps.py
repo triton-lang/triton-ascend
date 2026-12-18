@@ -163,16 +163,42 @@ def test_costmodel_unstructured_write(resolve_costmodel_warps, access):
     """) == 4
 
 
-@pytest.mark.parametrize("mode, columns, explicit, expected", [
-    ("off", 32, False, None),
-    ("auto", 64, False, None),
-    ("auto", 64, True, None),
-    ("report", 64, False, None),
-    ("report", 32, False, 4),
-    ("auto", 32, True, 32),
-    ("auto", 32, False, 4),
+def test_costmodel_classification_cache(monkeypatch):
+    monkeypatch.setenv("TRITON_ASCEND_COMPILE_MODE", "simd_simt")
+    monkeypatch.setenv("TRITON_ASCEND_AUTO_SIMT_SCOPE", "auto")
+    key = "TRITON_ASCEND_COSTMODEL_ENABLE_CLASSIFICATION"
+    monkeypatch.delenv(key, raising=False)
+    backend = compiler.AscendBackend(GPUTarget("npu", "Ascend950PR_9579", 32))
+    default = backend.parse_options({})
+    assert default.costmodel_enable_classification
+    original = backend.get_runtime_compile_options({}, [], {})
+    monkeypatch.setenv(key, "0")
+    disabled = backend.parse_options({})
+    assert not disabled.costmodel_enable_classification
+    assert disabled.hash() != default.hash()
+    assert backend.get_runtime_compile_options({}, [], {}) != original
+    assert backend.parse_options({"costmodel_enable_classification": True}).costmodel_enable_classification
+    monkeypatch.setenv(key, "1")
+    assert backend.get_runtime_compile_options({}, [], {}) == original
+    assert not backend.parse_options({"costmodel_enable_classification": False}).costmodel_enable_classification
+
+
+@pytest.mark.parametrize("mode, columns, explicit, classify, expected", [
+    ("off", 32, False, True, None),
+    ("off", 32, False, False, None),
+    ("auto", 64, False, True, None),
+    ("auto", 64, True, True, None),
+    ("report", 64, False, True, None),
+    ("report", 32, False, True, 4),
+    ("auto", 32, True, True, 32),
+    ("auto", 32, False, True, 4),
+    ("auto", 64, False, False, 32),
+    ("report", 64, False, False, 32),
+    ("auto", 1, False, False, 4),
+    ("auto", 1, True, False, 32),
 ])
-def test_costmodel_gate_before_layout(monkeypatch, resolve_costmodel_warps, mode, columns, explicit, expected):
+def test_costmodel_gate_before_layout(monkeypatch, resolve_costmodel_warps, mode, columns, explicit, classify,
+                                      expected):
     mod = compiler._parse_ttir_text(f"""
     tt.func public @pointwise(%input: tensor<2x{columns}xf32>) {{
       %value = arith.addf %input, %input : tensor<2x{columns}xf32>
@@ -180,7 +206,8 @@ def test_costmodel_gate_before_layout(monkeypatch, resolve_costmodel_warps, mode
     }}
     """)
     opt = SimpleNamespace(compile_mode="simd_simt", auto_simt_scope_mode=mode, num_warps=32,
-                          num_warps_explicit=explicit, enable_ttir_layout_merge=True)
+                          num_warps_explicit=explicit, enable_ttir_layout_merge=True,
+                          costmodel_enable_classification=classify)
     metadata = {"compile_mode": opt.compile_mode, "num_warps": 32, "auto_simt_scope_mode": mode}
     calls = []
 

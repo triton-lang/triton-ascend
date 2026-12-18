@@ -38,7 +38,14 @@ source-of-truth Cost Model directory.
 
 ## SIMD/SIMT route eligibility
 
-With `compile_mode="simd_simt"`, both `auto` and `report` first inspect the
+Classification is enabled by default. Set
+`TRITON_ASCEND_COSTMODEL_ENABLE_CLASSIFICATION=0` or pass
+`costmodel_enable_classification=False` to bypass rules 01, 02 and 05.
+This restores unrestricted route evaluation and the original post-layout
+warp heuristic. An explicit kernel option takes precedence over the environment.
+The switch applies to `auto` and `report` only. Scope `off` still disables routing.
+
+With classification enabled and `compile_mode="simd_simt"`, both `auto` and `report` first inspect the
 optimized TTIR before layout merging. Any one of these conditions admits the
 kernel to route selection.
 

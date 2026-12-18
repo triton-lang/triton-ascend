@@ -5,6 +5,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "AscendModel/Analysis/SimtAnchorAnalysis.h"
+#include "AscendModel/Analysis/StageMemoryPatternAnalysis.h"
 #include "AscendModel/RouteModel/SimdSimtCostModel.h"
 #include "AscendModel/Transforms/Passes.h"
 #include "AscendModel/Transforms/SimtSelection.h"
@@ -50,13 +51,13 @@ namespace {
 
 using namespace simt_selection;
 
-static std::optional<bool> hasShortTail(Type type) {
+static std::optional<bool> hasShortTail(Type type, int64_t minExtent = 2) {
   auto tensor = dyn_cast<RankedTensorType>(type);
   if (!tensor || tensor.getRank() == 0 ||
       !isa<IntegerType, FloatType>(tensor.getElementType()))
     return std::nullopt;
   const int64_t extent = tensor.getShape().back();
-  if (extent <= 1)
+  if (extent < minExtent)
     return std::nullopt;
   constexpr int64_t tailLimitBits = 256 * 8;
   return extent <= (tailLimitBits - 1) / tensor.getElementTypeBitWidth();
@@ -92,6 +93,72 @@ static bool hasDirectAndOrProductCombine(Operation *fold, unsigned index) {
   const Value rhs = block.getArgument(index + operands);
   return (combine->getOperand(0) == lhs && combine->getOperand(1) == rhs) ||
          (combine->getOperand(0) == rhs && combine->getOperand(1) == lhs);
+}
+
+// Preserve the pre-gate warp heuristic for unfiltered route selection.
+static bool matchesFourWarpCompute(Operation *op) {
+  const llvm::StringRef name = op->getName().getStringRef();
+  if (!isUnderfillCompute(name) && name != "tt.histogram" &&
+      !isa<triton::ReduceOp, triton::ScanOp>(op))
+    return false;
+  const bool fold = isa<triton::ReduceOp, triton::ScanOp>(op);
+  // For select, inspect the data operands. The first operand is the predicate.
+  for (unsigned i = name == "arith.select" ? 1 : 0; i < op->getNumOperands();
+       ++i) {
+    if (auto shortTail =
+            hasShortTail(op->getOperand(i).getType(), /*minExtent=*/1))
+      if (*shortTail || (fold && hasDirectAndOrProductCombine(op, i)))
+        return true;
+  }
+  return false;
+}
+
+static bool isStaticallyStridedAccess(Operation *op,
+                                      const AddressPatternSummary &pattern) {
+  const Type valueType = isa<triton::LoadOp>(op) ? op->getResult(0).getType()
+                                                 : op->getOperand(1).getType();
+  auto tensor = dyn_cast<RankedTensorType>(valueType);
+  if (!tensor || !isa<IntegerType, FloatType>(tensor.getElementType()))
+    return false;
+  StageMemoryAccess access;
+  access.elementBits = tensor.getElementTypeBitWidth();
+  for (const AddressAxisSummary &axis : pattern.axes) {
+    if (axis.hasUnknownComponent && axis.extent > 1)
+      return false;
+    access.shape.push_back(axis.extent);
+    access.strides.push_back(axis.extent == 1 ? std::optional<int64_t>{0}
+                                              : axis.knownStride);
+  }
+  using Layout = StageMemoryAccess::LayoutClass;
+  const Layout layout = access.layoutClass();
+  return layout == Layout::StridedShort || layout == Layout::StridedWide;
+}
+
+static bool shouldUseFourWarpsForCostModel(ModuleOp module) {
+  llvm::SmallVector<Operation *> tensorMemory;
+  const WalkResult match = module.walk([&](Operation *op) {
+    if (matchesFourWarpCompute(op) ||
+        isa<triton::GatherOp, triton::DescriptorGatherOp,
+            triton::DescriptorScatterOp>(op) ||
+        isLoadedIndexDependentMemoryOp(op))
+      return WalkResult::interrupt();
+    if (isa<triton::LoadOp, triton::StoreOp>(op) &&
+        isa<RankedTensorType>(op->getOperand(0).getType()))
+      tensorMemory.push_back(op);
+    return WalkResult::advance();
+  });
+  if (match.wasInterrupted())
+    return true;
+  if (tensorMemory.empty())
+    return false;
+
+  const StageMemoryPatternAnalysis memory(module);
+  return llvm::any_of(tensorMemory, [&](Operation *op) {
+    if (memory.hasUnstructuredAxes(op).value_or(false))
+      return true;
+    const auto *pattern = memory.lookupSummary(op);
+    return pattern && isStaticallyStridedAccess(op, *pattern);
+  });
 }
 
 // 02: query the same pointer facts as TritonToUnstructure. The analysis
@@ -628,8 +695,9 @@ std::optional<int64_t> costModelWarpsIfEligible(ModuleOp module,
 
 int64_t resolveCostModelNumWarps(ModuleOp module, int64_t numWarps,
                                  bool numWarpsExplicit) {
-  return costModelWarpsIfEligible(module, numWarps, numWarpsExplicit)
-      .value_or(numWarps);
+  if (!numWarpsExplicit && shouldUseFourWarpsForCostModel(module))
+    return 4;
+  return numWarps;
 }
 
 } // namespace ascend

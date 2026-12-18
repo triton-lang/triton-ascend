@@ -27,6 +27,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sysconfig
 import threading
 import time
 from types import SimpleNamespace
@@ -34,6 +35,8 @@ from types import SimpleNamespace
 import pytest
 
 from triton.backends.ascend import launcher, utils
+
+NPU_UTILS_FILENAME = "npu_utils" + (sysconfig.get_config_var("EXT_SUFFIX") or ".so")
 
 
 @pytest.fixture(autouse=True)
@@ -507,7 +510,7 @@ def test_custom_cache_queries_and_materialization_are_not_bypassed(prepared_back
     for _ in range(4):
         state.driver.NPULauncher(state.src, metadata())
     assert len(queries) == 8
-    assert queries.count("npu_utils.so") == 4
+    assert queries.count(NPU_UTILS_FILENAME) == 4
     assert len(state.builds) == 2
 
 
@@ -546,7 +549,7 @@ def test_preparation_preserves_existing_content_keys(prepared_backend):
     from triton.runtime.cache import get_cache_manager
     source = (state.root / "npu_utils.cpp").read_text()
     expected = hashlib.sha256(json.dumps([source, state.fingerprint], sort_keys=True).encode()).hexdigest()
-    assert state.driver.NPUUtils().get_so_path() == get_cache_manager(expected).get_file("npu_utils.so")
+    assert state.driver.NPUUtils().get_so_path() == get_cache_manager(expected).get_file(NPU_UTILS_FILENAME)
     sources = launcher._runtime_sources()
     config = launcher._runtime_config(state.driver.NPUUtils().get_so_path(), utils.backend_policy, None)
     key = hashlib.sha256(json.dumps([state.fingerprint, {**sources, **config}], sort_keys=True).encode()).hexdigest()

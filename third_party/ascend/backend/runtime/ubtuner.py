@@ -31,8 +31,9 @@ overflow error.
 
 from __future__ import annotations
 
-import os
 import functools
+import math
+import os
 from dataclasses import dataclass, field
 from itertools import product
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
@@ -238,7 +239,7 @@ def _measure_option_cost_onboard(fn: Callable, args: Tuple[Any, ...], kwargs: Di
     Measure the cost (UB bits) for a single option configuration.
 
     Returns:
-        Tuple of (cost, benefit) where benefit is negative execution time in ms
+        Tuple of (cost, benefit) where benefit is positive inverse execution time (1 / ms)
     """
     test_kwargs = dict(kwargs)
     test_config = UBConfig(kwargs={opt: opt_value})
@@ -257,8 +258,10 @@ def _measure_option_cost_onboard(fn: Callable, args: Tuple[Any, ...], kwargs: Di
     test_kwargs.update({"warmup": False})
     bench_fn = functools.partial(fn.run, *args, **test_kwargs)
     opt_time = do_bench_npu(bench_fn, clear_l2_cache=False)
+    if not math.isfinite(opt_time) or opt_time <= 0:
+        raise RuntimeError(f"Invalid benchmark time from do_bench_npu: {opt_time}")
 
-    return metadata.get('required_ub_bits', 0), -opt_time * 1000
+    return metadata.get('required_ub_bits', 0), 1.0 / opt_time
 
 
 def run_mode_get_benefit_cost(available_options: List[str], fn: Callable, args: Tuple[Any, ...],

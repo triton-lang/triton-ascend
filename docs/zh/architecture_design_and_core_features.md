@@ -4,7 +4,7 @@
 
 ## 1 逻辑架构
 
-![Triton Ascend架构：语言扩展和前端编译器、Ascend后端与设备运行时](./figures/architectural_diagram.png)
+![Triton Ascend架构：语言扩展和前端编译器、Ascend后端与设备运行时](./figures/architectural_diagram.svg)
 **Triton Ascend架构说明**
 
 **核心组件：**

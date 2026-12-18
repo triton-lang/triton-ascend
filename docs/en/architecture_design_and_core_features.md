@@ -4,7 +4,7 @@ This guide follows a Triton kernel from the Ascend language extension through co
 
 ## 1. Logical Architecture
 
-![Triton Ascend architecture showing the language extension, compiler and device driver](./figures/architectural_diagram.png)
+![Triton Ascend architecture showing the language extension, compiler and device driver](./figures/architectural_diagram.svg)
 **Triton Ascend Architecture Description**
 
 **Core components:**

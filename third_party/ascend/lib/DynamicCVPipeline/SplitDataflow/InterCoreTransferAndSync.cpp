@@ -2684,6 +2684,10 @@ LogicalResult InterCoreTransferAndSyncPass::processDependencies(
     DenseMap<int, int> remapResult =
         flagIdReuseManager.reuseInterCoreTransferFlagIds(analyzeFlagIdOps);
     remapInterCoreTransferFlagIds(remapResult);
+    // Compaction moved flag ids down; drop the stale pre-compaction maximum
+    // so the direct-store sync below allocates the next compact id instead
+    // of jumping above the old high-water mark.
+    flagManager.rescanExistingFlags();
   }
 
   // Remove VECTOR pseudo-ops before inserting the direct-store sync.

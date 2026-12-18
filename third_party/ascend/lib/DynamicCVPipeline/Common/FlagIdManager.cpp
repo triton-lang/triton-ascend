@@ -62,6 +62,11 @@ int FlagIdManager::acquireId() {
   return ++currentMaxId;
 }
 
+void FlagIdManager::rescanExistingFlags() {
+  currentMaxId = INVALID_FLAG_ID;
+  scanExistingFlags(module);
+}
+
 bool FlagIdManager::checkCurrentId() {
   BufferCountManager::DepType depType = BufferCountManager::DepType::InterCore;
   BufferCountManager bufferCountMgr(module);

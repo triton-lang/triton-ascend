@@ -25,6 +25,7 @@ from triton.language import core as tl
 from triton.language.math import abs as _triton_abs
 
 from .core import buffer
+from .view import subview
 from .scope import _check_not_in_simd
 
 __all__ = [
@@ -56,11 +57,13 @@ def _check_scalar(value, name, *, allow_bfloat16=False):
 
 def _check_scalar_buffer(buf, name):
     buf = tl._unwrap_if_constexpr(buf)
-    if not isinstance(buf, buffer) or buf.space not in ("gm", "ub"):
-        raise TypeError(f"{name} expects a GM or UB tla.buffer")
+    if not isinstance(buf, buffer) or buf.space not in ("gm", "ub", "ssbuf"):
+        raise TypeError(f"{name} expects a GM, UB or SSBUF tla.buffer")
     if any(extent != 1 for extent in buf.shape):
         raise ValueError(f"{name} requires a single-element buffer with every extent equal to 1")
     _check_scalar_type(buf.dtype, name, allow_bfloat16=True, require_byte_addressable=True)
+    if buf.space == "ssbuf" and (not buf.dtype.is_int() or buf.dtype.primitive_bitwidth not in (32, 64)):
+        raise TypeError(f"{name} SSBUF access requires 32/64-bit integer elements")
     return buf
 
 
@@ -72,13 +75,24 @@ def _bypass_scalar_dcache(buf, bypass_dcache, name):
 
 
 @tl.builtin
-def load_scalar(buf, *, bypass_dcache=True, _semantic=None):
-    """Load the only element of a GM or UB buffer outside a SIMD VF.
+def load_scalar(buf, indices=None, *, bypass_dcache=True, _semantic=None):
+    """Load a singleton GM, UB or SSBUF buffer outside a SIMD VF.
+
+    For int32 UB buffers, pass one index per dimension or a single index
+    for rank one. Runtime indices must be in bounds.
 
     GM reads bypass the Scalar DCache by default. UB reads are independent of
-    ``bypass_dcache``.
+    ``bypass_dcache``. SSBUF reads are always volatile 32/64-bit loads and
+    require explicit synchronization with writers.
     """
     _check_not_in_simd("tla.load_scalar", _semantic)
+    indices = tl._unwrap_if_constexpr(indices)
+    if indices is not None:
+        if not isinstance(buf, buffer) or buf.space != "ub" or buf.dtype != tl.int32:
+            raise TypeError("indexed load_scalar requires an int32 UB buffer")
+        if not isinstance(indices, (tuple, list, tl.tuple)):
+            indices = (indices, )
+        buf = subview(buf, indices, (1, ) * len(buf.shape), _semantic=_semantic)
     buf = _check_scalar_buffer(buf, "tla.load_scalar")
     bypass_dcache = _bypass_scalar_dcache(buf, bypass_dcache, "tla.load_scalar")
     handle = _semantic.builder.create_tla_load_scalar(buf.handle, bypass_dcache)
@@ -87,10 +101,11 @@ def load_scalar(buf, *, bypass_dcache=True, _semantic=None):
 
 @tl.builtin
 def store_scalar(buf, value, *, bypass_dcache=True, _semantic=None):
-    """Store to the only element of a GM or UB buffer outside a SIMD VF.
+    """Store to the only element of a GM, UB or SSBUF buffer outside a SIMD VF.
 
     GM writes bypass the Scalar DCache by default. UB writes are independent of
     ``bypass_dcache``.
+    SSBUF writes are always volatile 32/64-bit stores.
     Conversion to the buffer element type follows the numeric conversion
     restrictions of ``tla.cast``.
     """

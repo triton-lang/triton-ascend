@@ -2,7 +2,7 @@
 
 IR checks cover every mapped allocation space and the reserved scale spaces.
 Compile/run checks exercise UB, L1 and L0C, which the current backend can plan.
-L0A/L0B/SSBUF/BT/FB IR coverage does not imply backend allocation support.
+L0A/L0B/BT/FB IR coverage does not imply backend allocation support.
 """
 import sys
 from pathlib import Path
@@ -22,6 +22,11 @@ def _allocate_only(SPACE: tl.constexpr, VERSIONS: tl.constexpr):
     with tla.scope.cube():
         buf = tla.alloc((16, 16), tl.float32, space=SPACE)
         tla.annotate_multi_buffer(buf, VERSIONS)
+
+
+@tla.jit
+def _allocate_ssbuf(SPACE: tl.constexpr):
+    tla.alloc((16, ), tl.int32, space=SPACE)
 
 
 @tla.jit
@@ -50,8 +55,8 @@ def _cube_product(A, B, C):
 
 def test_ir():
     spaces = ((tla.AddressSpace.UB, "ub"), (tla.AddressSpace.L1, "cbuf"), (tla.AddressSpace.L0A, "ca"),
-              (tla.AddressSpace.L0B, "cb"), (tla.AddressSpace.L0C, "cc"), (tla.AddressSpace.SSBUF, "ssbuf"),
-              (tla.AddressSpace.BT, "biasbuf"), (tla.AddressSpace.FB, "fixbuf"))
+              (tla.AddressSpace.L0B, "cb"), (tla.AddressSpace.L0C, "cc"), (tla.AddressSpace.BT,
+                                                                           "biasbuf"), (tla.AddressSpace.FB, "fixbuf"))
     for space, native in spaces:
         # Inspect frontend IR: dead allocations can disappear during lowering.
         for spelling in (space, space.value):
@@ -61,6 +66,11 @@ def test_ir():
             assert "mem_unique" not in text
             assert "hivm.multi_buffer = 2" in text
             assert "#hivm.tcore_type<CUBE>" in text
+
+    for spelling in (tla.AddressSpace.SSBUF, "ssbuf"):
+        module, _ = compile_offline(_allocate_ssbuf, {}, dict(SPACE=spelling))
+        assert "#hivm.address_space<ssbuf>" in str(module)
+        assert "memref.alloc" not in str(module)
 
     for fn, signature, allocs, core in (
         (_copy_two_tiles, {"X": "*fp32", "Y": "*fp32"}, 2, "VECTOR"),

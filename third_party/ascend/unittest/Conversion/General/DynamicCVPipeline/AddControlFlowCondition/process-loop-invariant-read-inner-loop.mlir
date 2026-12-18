@@ -117,7 +117,7 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">, ssbuffer.inte
         scf.for %sub = %c0_i32 to %c16_i32 step %c1_i32 : i32 {
           %qmm = linalg.matmul {ssbuffer.block_id = 4 : i32} ins(%q, %qk : tensor<128x64xf16>, tensor<64x64xf16>) outs(%qacc : tensor<128x64xf32>) -> tensor<128x64xf32>
           scf.yield
-        }
+        } {ssbuffer.block_id = 4 : i32}
         %tc = tensor.empty() {ssbuffer.block_id = 5 : i32} : tensor<128xf32>
         hivm.hir.copy ins(%tc : tensor<128xf32>) outs(%mem : memref<128xf32>) {ssbuffer.block_id = 5 : i32, ssbuffer.intraDeps = [20 : i32, 0 : i32]}
         scf.yield

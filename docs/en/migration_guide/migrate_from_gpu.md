@@ -23,9 +23,11 @@ GPU kernels often use a large logical grid and rely on the runtime and hardware 
 - If the logical grid is much larger than the physical core count, the backend automatically folds eligible independent logical programs onto the available physical cores. For kernels with ordering dependencies or kernels rejected by IR safety analysis, let each program process multiple tiles in an inner loop.
 - `coreDim` cannot exceed `UINT16_MAX` (65535). For large shapes, control grid size through BLOCK_SIZE or tiling.
 
+The logical grid, the physical core count, and the `Block Dim` in msprof op can therefore all differ. `Block Dim` reflects the number of blocks actually delivered and the cores occupied after folding, not the Triton grid. For the relationship between the two, see [Triton Grid vs. Block Dim in msprof op](../debug_guide/profiling.md#grid-vs-block-dim).
+
 | Dimension | Core Structure | Operator Type |
 |-----------|----------------|---------------|
-| Ascend NPU | Multiple AI cores, categorized into Cube Cores for matrix multiplication and Vector Cores for vector computation | Vector-only operators -> concurrent task count = Vector Core count; operators containing `tl.dot` -> concurrent task count = AI Core count |
+| Ascend NPU | Multiple AI Cores, categorized into Cube Cores for matrix multiplication and Vector Cores for vector computation | Vector-only operators -> concurrent task count = Vector Core count; operators containing `tl.dot` -> concurrent task count = AI Core count |
 | NVIDIA/AMD GPU | Multiple CUDA cores for scalar/vector computation and Tensor Cores for matrix multiplication | GPU concurrency is generally determined by the compiler and hardware |
 
 ### Check Single-Program Data Transfer
@@ -102,6 +104,14 @@ print(
 )
 ```
 
+Save the code above as `test_vector_add.py` and run `python3 test_vector_add.py`. The expected output is as follows:
+
+```text
+tensor([0.8329, 1.0024, 1.3639,  ..., 1.0796, 1.0406, 1.5811], device='npu:0')
+tensor([0.8329, 1.0024, 1.3639,  ..., 1.0796, 1.0406, 1.5811], device='npu:0')
+The maximum difference between torch and triton is 0.0
+```
+
 ### Example 2: Device Replacement and Single-Program Data Transfer
 
 The following example replaces CUDA tensors with NPU tensors and verifies correctness for a single-program data transfer case.
@@ -136,11 +146,20 @@ def test_npu_1d(shape, dtype):
     assert torch.allclose(std, output)
 ```
 
+Save the code above as `test_migrate_from_gpu.py` and run `pytest -sv test_migrate_from_gpu.py`. The expected output is as follows:
+
+```text
+test_migrate_from_gpu.py::test_npu_1d[dtype0-shape0] PASSED
+test_migrate_from_gpu.py::test_npu_1d[dtype0-shape1] PASSED
+test_migrate_from_gpu.py::test_npu_1d[dtype0-shape2] PASSED
+======================== 3 passed, 3 warnings in 18.44s ========================
+```
+
 ## FAQ
 
 After completing the basic migration procedure, you may encounter the following two types of new issues:
 
-1. **coreDim** limit
+1. `coreDim` limit
 
    This issue is triggered when grid dimensions exceed the hardware limit of NPUs.
    Typical error message: `coreDim=xxxx can't be greater than UINT16_MAX`.
@@ -156,13 +175,13 @@ Issue analysis:
 The **coreDim** parameter of NPUs cannot exceed **UINT16_MAX** (**65535**). When processing large-scale data, simplistic grid division may exceed this limit.
 
 Case: Optimizing the `zeros_like` function
-(data scale `N = 1073741824`; original `BLOCK_SIZE = 2048`; calculated `coreDim = 524288`, exceeding the limit of **65535**)
+(data scale `N = 1073741824`; original `BLOCK_SIZE = 2048`; calculated `coreDim = 524288`, exceeding the limit of `65535`)
 
 Solution 1:
 The backend automatically enables block mapping for kernels that pass IR safety analysis, so no environment variable is required. Confirm that logical programs have no ordering dependency. If the compiler reports that automatic block mapping was skipped, use explicit tiling as described in Solution 2.
 
 Solution 2:
-Another solution is to increase **BLOCK_SIZE** to reduce the number of required cores and ensure that **coreDim** remains within the limit.
+Another solution is to increase `BLOCK_SIZE` to reduce the number of required cores and ensure that `coreDim` remains within the limit.
 The calculation is:
 
 ```text
@@ -212,7 +231,7 @@ def zeros_like(x, *, dtype=None, layout=None, device=None, pin_memory=None, memo
     N = x.numel()
     grid_fn = lambda meta: (triton.cdiv(N, meta["BLOCK_SIZE"]),)
 
-    zeros_kernel[grid_fn](out, N, BLOCK_SIZE=1024)  # The original value is too small.
+    zeros_kernel[grid_fn](out, N, BLOCK_SIZE=2048)  # 2**30 elements require 524288 programs.
     return out
 ```
 
@@ -254,15 +273,17 @@ def zeros_like(x, *, dtype=None, layout=None, device=None, pin_memory=None, memo
     return out
 ```
 
-### Dynamically Calculating **BLOCK_SIZE** to Ensure **coreDim** Remains Within the Limit
+### Dynamically Calculating BLOCK_SIZE to Ensure coreDim Remains Within the Limit
 
-```diff
-optimal_block_size = 32768 # Optimized value obtained after calculation
-
-grid_fn = lambda meta: (triton.cdiv(N, optimal_block_size),)
-
-zeros_kernel[grid_fn](out, N, BLOCK_SIZE=optimal_block_size)
-return out
+```python
+# Reuse zeros_kernel above. For nonempty inputs, size the tile for the launch limit.
+def zeros_like(x):
+    out = torch.empty_like(x)
+    n = out.numel()
+    if n:
+        block = triton.next_power_of_2(triton.cdiv(n, 65535))
+        zeros_kernel[(triton.cdiv(n, block),)](out, n, BLOCK_SIZE=block)
+    return out
 ```
 
 ### Handling the Compound Issue: coreDim + UB Overflow
@@ -271,7 +292,7 @@ Issue analysis:
 In some scenarios, solving the **coreDim** limit issue may inadvertently trigger a new issue—UB overflow. This typically occurs when increasing **BLOCK_SIZE** causes the data volume processed by a single thread block to exceed the UB cache capacity of NPUs.
 
 Case:
-Data scale `N = 1073741824`; original `BLOCK_SIZE = 4096`; calculated `coreDim = 262144`, exceeding the limit of **65535**. After **BLOCK_SIZE** is adjusted to **32768**, **coreDim** is **32768** (within the limit), but UB overflow occurs.
+Data scale `N = 1073741824`; original `BLOCK_SIZE = 4096`; calculated `coreDim = 262144`, exceeding the limit of `65535`. After **BLOCK_SIZE** is adjusted to **32768**, **coreDim** is **32768** (within the limit), but UB overflow occurs.
 
 Solution:
 Introduce the **BLOCK_SIZE_SUB** parameter to further subdivide large blocks, thereby controlling memory usage while maintaining a reasonable **coreDim**.
@@ -360,16 +381,16 @@ def masked_fill(inp, expand_mask, value):
     return out
 ```
 
-### Why Does the UBSIZE Out of Memory Error Occur?
+### Why Does the UB Overflow Error Occur?
 
-Improper data tiling can lead to excessive unaligned memory access or computation. Consider a 2D data transfer of shape `(64, 32)` as an example. The corresponding stride is `(12832, 128)`. If aligned memory access is required, the stride becomes `(32, 1)`. In unaligned access scenarios, an additional axis of size `1` is added to the innermost dimension, yielding a shape of `(64, 32, 4)`. Because the hardware mandates 32-byte UB memory alignment in vector operator scenarios, the corresponding stride is recalculated as `(12832, 128, 1)`, assuming `type=float16`.
+A row-major FP16 tile of shape `(64, 32)` has strides `(32, 1)`. With strides `(12832, 128)`, adjacent logical columns instead lie 128 elements apart. Each FP16 value occupies two bytes. A 32-byte UB alignment therefore corresponds to 16 FP16 elements. The logical input shape stays `(64, 32)`; the compiler may pad the on-chip representation, increasing UB usage.
 
 ### Discrete Memory Access and Inefficient Scalar Mapping Observed by Line-by-Line Code Comparison
 
-Set the environment variable *TRITON_DEBUG* to **1**, save **~/.triton/cache/xxx.ttadapter**, and execute:
+Set the environment variable `TRITON_DEBUG` to `1`, take `kernel.ttadapter.mlir` from `~/.triton/dump/<hash>/` after compilation (the root directory can be set with **TRITON_DUMP_DIR**), and execute:
 
-```diff
-bishengir-compile xxx.ttadapter --target=Ascend910B3 --enable-auto-multi-buffer=True --enable-hfusion-compile=true --enable-hivm-compile=true --enable-triton-kernel-compile=true --hivm-compile-args=bishengir-print-ir-after=hivm-inject-sync
+```bash
+bishengir-compile kernel.ttadapter.mlir --target=Ascend910B3 --enable-auto-multi-buffer=True --enable-hfusion-compile=true --enable-hivm-compile=true --enable-triton-kernel-compile=true --hivm-compile-args=bishengir-print-ir-after=hivm-inject-sync
 ```
 
 Compare the Triton kernel's logic with the internal operations of the output intermediate representations (IRs) to identify any operations that are not mapped to instructions.
@@ -378,24 +399,22 @@ Check whether pure scalar transfer or computation exists in the HIVM IR phase wi
 Problem: Discrete memory access and inefficient scalar mapping
 Given `b[1024, 32] = a[1024, 32]`, the original Triton code binds thread blocks to the lowest dimension `32` in `[1024, 32]`, and then splits `1024` into `16` parts, yielding `[64, 16, 32]`. Finally, it binds thread blocks to dimension `64`.
 
-```diff
-chunk_fwd_kernel_o[(NT, B * H)](
-    p_g = tl.make_block_ptr(g, (T,), (H,), (i_t * BT,), (BT,), (0,))
-    block_ptr = tl.make_block_ptr(
-        base=input_ptr,
-        shape=(1024,), # 1D tensor
-        strides=(32,), # Contiguous memory
-        offsets=(i_t * 16,), # Start position
-        block_shape=(BT,), # Block size
-        order=(0,) # Sequential access
-    )
+```python
+# Original: 1D shape/stride, binding the innermost 32 with a thread-style mindset
+block_ptr = tl.make_block_ptr(
+    base=input_ptr,
+    shape=(1024,), # 1D tensor
+    strides=(32,), # Contiguous memory
+    offsets=(i_t * 16,), # Start position
+    block_shape=(BT,), # Block size
+    order=(0,), # Sequential access
 )
 ```
 
 Optimization Approach
 
 Adjust **shape** and **stride** for **block_ptr** as follows:
-The shape (1024, 32) is treated as a 2D matrix, where the lowest dimension `32` is contiguous. Accordingly, the stride should be `(32, 1)` instead of `(32,)`. This enables each thread block to access 32 contiguous elements. Bind thread blocks to the row dimension `(1024)` and configure each thread to process all 32 elements in a row. This approach guarantees contiguous memory access and high memory affinity
+The shape (1024, 32) is treated as a 2D matrix, where the lowest dimension `32` is contiguous. Accordingly, the stride should be `(32, 1)` instead of `(32,)`. This enables each thread block to access 32 contiguous elements. Bind thread blocks to the row dimension `(1024)` and configure each thread to process all 32 elements in a row. This approach guarantees contiguous memory access and high memory affinity.
 
 Example:
 

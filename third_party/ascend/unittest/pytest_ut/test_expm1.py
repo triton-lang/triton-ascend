@@ -18,11 +18,14 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 # THE SOFTWARE.
 
+import math
+
 import pytest
 
 import triton
 import triton.language as tl
 import triton.language.extra.cann.libdevice as libdevice
+from triton.backends.ascend.utils import AscendArchGen, arch_generation
 import test_common
 
 import torch
@@ -60,3 +63,21 @@ def test_expm1(param_list):
     y_cal = torch.zeros(shape, dtype=eval('torch.' + dtype)).npu()
     triton_expm1[ncore, 1, 1](x0, y_cal, xblock, xblock_sub)
     test_common.validate_cmp(dtype, y_cal, y_ref)
+
+
+@pytest.mark.skipif(
+    arch_generation(triton.runtime.driver.active.get_current_target().arch) != AscendArchGen.GEN5,
+    reason="A5 FP32 libdevice regression",
+)
+def test_expm1_issue_3316():
+    inputs = (1e-8, -1e-8, 1e-6, -1e-6)
+    x_cpu = torch.tensor(inputs, dtype=torch.float32)
+    expected = torch.tensor([math.expm1(v) for v in x_cpu.tolist()], dtype=torch.float64).float()
+    x = x_cpu.npu()
+    y = torch.empty_like(x)
+    triton_expm1[(1, )](x, y, x.numel(), x.numel())
+
+    # A default absolute tolerance would hide small outputs flushed to zero.
+    actual = y.cpu()
+    torch.testing.assert_close(actual.double(), expected.double(), rtol=1e-5, atol=0)
+    assert torch.equal(torch.signbit(actual), torch.signbit(expected))

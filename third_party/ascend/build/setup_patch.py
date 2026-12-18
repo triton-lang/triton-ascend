@@ -101,6 +101,7 @@ def _get_ascend_llvm_package_info(base_dir):
         elif arch == "arm64":
             system_suffix = "ubuntu-arm64"
         elif arch == "x64":
+<<<<<<< HEAD
             # Check the EL family first, mirroring the arm64 branch above and
             # python/build_helpers.py: the glibc-version heuristic below
             # misclassifies manylinux_2_34 (AlmaLinux 9, glibc 2.34) as Ubuntu
@@ -108,6 +109,13 @@ def _get_ascend_llvm_package_info(base_dir):
             # built on Ubuntu 22.04 and need GLIBCXX_3.4.30 — newer than the
             # EL9 libstdc++ provides (3.4.29). The almalinux-x64 tarball
             # (EL8, glibc 2.28) runs on both EL8 and EL9.
+=======
+            # AlmaLinux (manylinux) images always take the almalinux build,
+            # which is compiled against glibc 2.28 and therefore runs on any
+            # >= 2.28 image. The glibc-version heuristic below picked
+            # ubuntu-x64 on manylinux_2_34 (glibc 2.34 > 2.28), whose
+            # Ubuntu 22.04 binaries need glibc 2.35 and fail to run there.
+>>>>>>> upstream/main
             if _is_linux_os("almalinux"):
                 system_suffix = "almalinux-x64"
             else:
@@ -131,6 +139,7 @@ def _get_ascend_llvm_package_info(base_dir):
     return {"name": name, "sym_name": sym_name, "url": url}
 
 
+<<<<<<< HEAD
 def _resolve_ascend_llvm_syspath(mod):
     """Resolve the Ascend LLVM package dir to hand to CMake as LLVM_SYSPATH.
 
@@ -174,13 +183,40 @@ def _apply_patch(patch_path, *, directory=None, cwd=None):
     cmd.append(patch_path)
     try:
         subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, cwd=str(cwd or _REPO_ROOT))
+=======
+def _apply_patch(patch_path, reverse=False):
+    try:
+        command = ["git", "apply"] + (["--reverse"] if reverse else []) + [str(patch_path)]
+        subprocess.run(command, check=True, stdout=subprocess.DEVNULL, cwd=str(_REPO_ROOT))
+>>>>>>> upstream/main
     except subprocess.CalledProcessError as e:
         raise RuntimeError(f"patch({patch_path}) failed,cmd={e.cmd}, retcode={e.returncode}") from e
     except FileNotFoundError:
         raise RuntimeError(f"patch({patch_path}) not found.")
 
 
+<<<<<<< HEAD
 def checkout_file(files, *, cwd=None):
+=======
+def _apply_proton_patch(enabled):
+    """Toggle the Proton patch without resetting local source changes."""
+    patch_path = _REPO_ROOT / "third_party" / "ascend" / "patch" / "proton_patch.patch"
+    command = ["git", "apply", "--check"]
+    # Check the opposite direction to detect the desired state already exists.
+    already_applied = ["--reverse"] if enabled else []
+    result = subprocess.run(command + already_applied + [str(patch_path)], cwd=_REPO_ROOT, capture_output=True)
+    if result.returncode == 0:
+        return
+    direction = [] if enabled else ["--reverse"]
+    result = subprocess.run(command + direction + [str(patch_path)], cwd=_REPO_ROOT, capture_output=True, text=True)
+    if result.returncode:
+        raise RuntimeError("Proton patch conflicts with local changes or is incomplete; "
+                           "no files were changed. Resolve the conflict before rebuilding.\n" + result.stderr)
+    _apply_patch(patch_path, reverse=not enabled)
+
+
+def checkout_file(files):
+>>>>>>> upstream/main
     try:
         subprocess.run(["git", "checkout", "--"] + files, check=True, stdout=subprocess.DEVNULL, cwd=str(cwd
                                                                                                          or _REPO_ROOT))
@@ -231,11 +267,45 @@ def _normalize_crlf(files, *, cwd=None):
 
 
 def get_triton_ascend_patch_file():
+<<<<<<< HEAD
     patch_dir = _REPO_ROOT / "third_party" / "ascend" / "patch"
     dev_patch = patch_dir / "triton-ascend-dev-3.9.0.patch"
     patch = patch_dir / "triton-ascend-3.9.0.patch"
     dev_patch_files = _get_patch_files(dev_patch) if dev_patch.is_file() else []
     patch_files = _get_patch_files(patch) if patch.is_file() else []
+=======
+    patch_files = [
+        "CMakeLists.txt",
+        "include/triton/Dialect/Triton/IR/TritonAttrDefs.td",
+        "include/triton/Dialect/Triton/IR/TritonTypes.td",
+        "lib/Dialect/Triton/IR/Ops.cpp",
+        "lib/Dialect/Triton/IR/Traits.cpp",
+        "lib/Dialect/Triton/Transforms/Combine.cpp",
+        "lib/Dialect/Triton/Transforms/ReorderBroadcast.cpp",
+        "python/src/ir.cc",
+        "python/triton/_utils.py",
+        "python/triton/compiler/code_generator.py",
+        "python/triton/compiler/compiler.py",
+        "python/triton/compiler/errors.py",
+        "python/triton/extension/buffer/src/buffer_ir.cc",
+        "python/triton/language/__init__.py",
+        "python/triton/language/core.py",
+        "python/triton/language/math.py",
+        "python/triton/language/semantic.py",
+        "python/triton/language/standard.py",
+        "python/triton/runtime/autotuner.py",
+        "python/triton/runtime/cache.py",
+        "python/triton/runtime/interpreter.py",
+        "python/triton/runtime/autotuner.py",
+        "python/triton/runtime/jit.py",
+        "python/triton/tools/compile.py",
+        "python/triton/tools/link.py",
+        "bin/RegisterTritonDialects.h",
+        "bin/triton-opt.cpp",
+        "bin/CMakeLists.txt",
+    ]
+    dev_patch_files = ["python/triton/runtime/autotuner.py"]
+>>>>>>> upstream/main
     return patch_files, dev_patch_files
 
 
@@ -420,8 +490,15 @@ def _git_check_call_with_retry(cmd, cwd=None, retries=3, interval=5):
     raise last_error
 
 
-def _ensure_npuir_submodule():
-    if os.getenv("TRITON_BUILD_NPUIR", "OFF").upper() not in ["ON", "1", "YES", "TRUE", "Y"]:
+def _npuir_build_enabled():
+    return os.getenv("TRITON_BUILD_NPUIR", "OFF").upper() in ["ON", "1", "YES", "TRUE", "Y"]
+
+
+def _ensure_npuir_payload():
+    """ON mode: build the BishengIR payload via build_npuir.py (which uses
+    the pinned AscendNPU-IR submodule unless a source tree is already
+    present — the wheel CI pre-fetches its own sources)."""
+    if not _npuir_build_enabled():
         return
     build_npuir()
 
@@ -430,7 +507,7 @@ def _ensure_distributed_submodule():
     if os.getenv("TRITON_BUILD_TD", "OFF").upper() not in ["ON", "1", "YES", "TRUE", "Y"]:
         return
     distributed_dir = _REPO_ROOT / "third_party" / "ascend" / "Triton-distributed-ascend"
-    commit_id = "8c1dae1acbb4bcf99c3e473c8ed876f2cd42ba35"
+    commit_id = "886bd4f44f96c406800b284f47bc6deba21045a5"
     if not distributed_dir.is_dir():
         try:
             _git_check_call_with_retry([
@@ -438,7 +515,7 @@ def _ensure_distributed_submodule():
                 "clone",
                 "https://gitcode.com/Ascend/Triton-distributed-ascend.git",
                 "-b",
-                "master",
+                "release/v2.1.x",
             ], cwd=_REPO_ROOT / "third_party" / "ascend")
         except Exception:
             # A clone interrupted by a network failure leaves a partially
@@ -489,18 +566,25 @@ def _copy_ascend_tools(extdir, cmake_dir):
 
 
 def _get_bishengir_payload_source():
+    # The wheel CI supplies the unpacked OBS package via TRITON_ASCEND_BISHENGIR_PATH.
+    # Source builds can use the output of build_npuir.py when TRITON_BUILD_NPUIR=ON.
     raw_path = os.getenv(_BISHENGIR_PAYLOAD_ENV)
-    if not raw_path:
+    if raw_path:
+        source = Path(raw_path).expanduser().resolve()
+        origin = _BISHENGIR_PAYLOAD_ENV
+    elif _npuir_build_enabled():
+        source = _REPO_ROOT / "third_party" / "ascend" / "backend" / "bishengir"
+        origin = "TRITON_BUILD_NPUIR (build_npuir output)"
+    else:
         return None
 
-    source = Path(raw_path).expanduser().resolve()
     required_paths = [
         source / "bin" / "bishengir-compile",
         source / "bin" / "bishengir-opt",
         source / "lib",
     ]
     if not source.is_dir() or any(not path.exists() for path in required_paths):
-        raise RuntimeError(f"{_BISHENGIR_PAYLOAD_ENV} must name a BishengIR directory containing "
+        raise RuntimeError(f"{origin} must name a BishengIR directory containing "
                            "bin/bishengir-compile, bin/bishengir-opt, and lib")
     return source
 
@@ -510,6 +594,13 @@ def _copy_bishengir_payload(build_lib):
     if source is None:
         return
 
+    # Must match the runtime lookup in utils.py:
+    #   <dir of utils.py>/bishengir/bin/bishengir-compile
+    # utils.py installs to triton/backends/ascend/utils.py (the source
+    # tree's backend/ dir flattens into the ascend package), so the payload
+    # must land at triton/backends/ascend/bishengir — WITHOUT the extra
+    # backend/ layer (build_npuir.py's source-tree copy is flattened the
+    # same way at package time).
     destination = Path(build_lib) / "triton" / "backends" / "ascend" / "bishengir"
     if destination.exists():
         shutil.rmtree(destination)
@@ -526,6 +617,7 @@ def _get_ascend_cmake_args():
     return cmake_args
 
 
+<<<<<<< HEAD
 def _get_pybind11_cmake_args(mod):
     """Return the pybind11 -D args upstream passes from setup.py.
 
@@ -563,24 +655,56 @@ def _find_tool(name, ascend_llvm_syspath):
         if os.path.isfile(candidate):
             return candidate
     return shutil.which(name)
+=======
+def _get_ascend_proton_cmake_args():
+    """Return CANN and MSPTI paths for both Ascend Proton backends."""
+    cann_home = os.getenv("ASCEND_TOOLKIT_HOME", "") or os.getenv("ASCEND_HOME_PATH", "")
+    cann_include_dir = os.getenv("CANN_INCLUDE_DIR", "") or os.getenv("ASCEND_INCLUDE_DIR", "")
+    if not cann_include_dir and cann_home:
+        for candidate in (os.path.join(cann_home, "include"), os.path.join(cann_home, "runtime", "include")):
+            if os.path.exists(os.path.join(candidate, "acl", "acl.h")):
+                cann_include_dir = candidate
+                break
+    cmake_args = [
+        "-DPROTON_BUILD_CUDA=OFF",
+        "-DPROTON_BUILD_HIP=OFF",
+        "-DPROTON_BUILD_CANN=ON",
+        "-DPROTON_BUILD_MSPTI=ON",
+    ]
+    if cann_include_dir:
+        cmake_args.append(f"-DCANN_INCLUDE_DIR={cann_include_dir}")
+    for variable, suffix in (("MSPTI_INCLUDE_DIR", "include"), ("MSPTI_LIB_DIR", "lib64")):
+        path = os.getenv(variable, "")
+        if not path and cann_home:
+            path = os.path.join(cann_home, "tools", "mspti", suffix)
+        if path:
+            cmake_args.append(f"-D{variable}={path}")
+    return cmake_args
+>>>>>>> upstream/main
 
 
 def _get_install_requirements():
     install_requires = [
-        "attrs==24.2.0",
-        "numpy==1.26.4",
-        "scipy==1.13.1;python_version<'3.13'",
-        "scipy==1.15.1;python_version>='3.13'",
-        "decorator==5.1.1",
-        "psutil==6.0.0",
-        "pytest>=8.3.2,<9.0.0",
-        "pytest-xdist==3.6.1",
+        "attrs",
+        "numpy",
+        "scipy",
+        "decorator",
+        "psutil",
         "pyyaml",
         "pybind11",
         "pandas",
+<<<<<<< HEAD
         "pyelftools>=0.29",
         "triton==3.9.0",
+=======
+        "pyelftools",
+>>>>>>> upstream/main
     ]
+    argv = " ".join(sys.argv).lower()
+    if "editable_wheel" not in argv and "dist_info" not in argv:
+        install_requires.append("triton==3.6.0")
+    if os.getenv("TRITON_BUILD_PROTON", "OFF").lower() not in ("0", "false", "off", "no"):
+        install_requires.append("llnl-hatchet")
     return [*install_requires]
 
 
@@ -623,7 +747,14 @@ def patch_module(mod):
 
     class CMakeBuild(_OrigCMakeBuild):
 
+        def get_proton_cmake_args(self):
+            cmake_args = mod.get_thirdparty_packages([mod.get_json_package_info()])
+            cmake_args += self.get_pybind11_cmake_args()
+            cmake_args += _get_ascend_proton_cmake_args()
+            return cmake_args
+
         def run(self):
+            _apply_proton_patch(mod.check_env_flag("TRITON_BUILD_PROTON", "OFF"))
             _apply_triton_ascend_patch()
 
             enable_hitest = os.getenv("TRITON_ENABLE_COVERAGE_HITEST", "0").lower() \
@@ -700,6 +831,8 @@ def patch_module(mod):
 
             _copy_ascend_tools(extdir, mod.get_cmake_dir())
 
+    mod.open_url = _robust_open_url
+
     mod.CMakeBuild = CMakeBuild
 
     _OrigCMakeBuildPy = mod.CMakeBuildPy
@@ -722,6 +855,10 @@ def patch_module(mod):
 
             if is_manylinux:
                 file = glob.glob(os.path.join(self.dist_dir, "*-linux_*.whl"))[0]
+                # Target policy is fixed to the build image (manylinux_2_34);
+                # auditwheel's own repair error names the policy if the image
+                # ever drifts to a toolchain that does not know it.
+                target_policy = f"manylinux_2_34_{platform.machine()}"
                 auditwheel_cmd = [
                     "auditwheel",
                     "-v",
@@ -731,7 +868,11 @@ def patch_module(mod):
                     # so they carry GLIBC_2.34 / GLIBCXX_3.4.29 / CXXABI_1.3.13
                     # symbols and can only be repaired to manylinux_2_34.
                     "--plat",
+<<<<<<< HEAD
                     f"manylinux_2_34_{platform.machine()}",
+=======
+                    target_policy,
+>>>>>>> upstream/main
                     "-w",
                     self.dist_dir,
                     file,
@@ -759,6 +900,8 @@ def patch_module(mod):
 
     def get_packages():
         yield from _orig_get_packages()
+        yield "triton.backends.ascend.reuse"
+        yield "triton.backends.ascend.reuse.dsl"
         if mod.check_env_flag("TRITON_BUILD_TD", "OFF"):
             distributed_pkg_root = os.path.join("third_party", "ascend", "Triton-distributed-ascend", "python",
                                                 "triton_dist")
@@ -790,18 +933,52 @@ def patch_module(mod):
     mod._ascend_is_manylinux = is_manylinux
 
 
+def _robust_open_url(url, retries=5):
+    """Download ``url`` fully to a temp file with resumable retries.
+
+    The prebuilt LLVM tarballs are ~1.2 GB. The upstream setup.py streams
+    them via urllib with a 300 s timeout and no retry: OBS serves large
+    objects at ~2.5 MB/s per connection, so every download exceeds the
+    timeout (or gets cut) and the build dies — systematically, on every
+    job. Use curl with `-C -` so each attempt resumes from the bytes
+    already on disk instead of restarting.
+    """
+    import subprocess
+    import tempfile
+
+    tmp = tempfile.NamedTemporaryFile(delete=False)
+    tmp.close()
+    last_error = None
+    for attempt in range(1, retries + 1):
+        # The outer loop also retries partial transfers on older manylinux curl versions.
+        proc = subprocess.run(
+            [
+                "curl", "-fsSL", "-C", "-", "--retry", "2", "--connect-timeout", "30", "--max-time", "1000", "-o",
+                tmp.name, url
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        if proc.returncode == 0:
+            return open(tmp.name, "rb")
+        last_error = proc.stderr.decode(errors="replace")[-300:]
+        print(f"[setup_patch] download of {url} attempt {attempt}/{retries} failed: {last_error}")
+    raise RuntimeError(f"download failed after {retries} attempts: {last_error}")
+
+
 def _build_setup_kwargs(mod, kwargs):
     """Modify kwargs passed to setup() for Ascend."""
     is_manylinux = mod._ascend_is_manylinux
 
     kwargs["name"] = os.environ.get("TRITON_WHEEL_NAME", "triton_ascend")
     kwargs["version"] = _get_version(is_manylinux, mod.get_git_commit_hash)
-    kwargs["url"] = "https://gitcode.com/Ascend/triton-ascend/"
+    kwargs["url"] = "https://github.com/triton-lang/triton-ascend/"
 
     # README as long_description
     readme = _REPO_ROOT / "README.md"
     if readme.exists():
         kwargs["long_description"] = readme.read_text(encoding="utf-8")
+        kwargs["long_description_content_type"] = "text/markdown"
 
     # install_requires
     kwargs["install_requires"] = _get_install_requirements()
@@ -830,9 +1007,15 @@ def _build_setup_kwargs(mod, kwargs):
 
 
 def prepare():
-    """Top-of-setup.py hook: defaults and optional submodules."""
+    """Top-of-setup.py hook: defaults and optional npuir/distributed sources."""
     _set_default_env_vars()
-    _ensure_npuir_submodule()
+    # OFF-mode note: the C++ plugin build needs the AscendNPU-IR source tree
+    # (add_subdirectory), but only its top level (the STANDALONE_IR_ONLY
+    # dialects; MLIR comes from Triton's own LLVM). Initializing the pinned
+    # submodule is left to the root setup.py's BackendInstaller.prepare
+    # (`git submodule update --init <backend>`); the wheel CI images pre-fetch
+    # their own sources, and ON mode goes through build_npuir() below.
+    _ensure_npuir_payload()
     _ensure_distributed_submodule()
 
 

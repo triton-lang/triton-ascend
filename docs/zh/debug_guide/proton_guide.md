@@ -1,0 +1,482 @@
+# Proton使用指南
+
+## 1. 功能概述
+
+Proton是Triton提供的kernel性能分析框架，在Triton Ascend中支持性能采集（profiling）和核内打点（instrumentation）两种模式。Triton Ascend通过MSPTI后端将profiling模式扩展到NPU。用户可以沿用Triton社区的Session、Scope、State和暂停、恢复接口指定采集范围，获取kernel调用次数、设备执行时间（`time (ns)`，即kernel在NPU上执行的时间，不含Host发射耗时）和设备标识，也可以通过Hook为kernel指定自定义名称，并补充FLOPs和访存量。该模式支持多Session、多线程和多Stream场景，并输出NPU架构、核心数和时钟频率等设备信息。核内打点模式支持在Triton kernel中使用`pl.scope`标记可嵌套的代码区间，采集各区间的执行周期，用于比较数据加载、计算和写回等阶段的开销。两种模式的结果均可保存为Hatchet聚合调用树或Chrome Trace时间线：前者可通过Proton Viewer查看、过滤和对比，后者可通过Perfetto查看各次事件的起止时间。
+
+## 2. 运行依赖
+
+在Triton Ascend环境中使用Proton前，需满足以下条件：
+
+- 已安装与Triton Ascend配套的CANN 9.1.0或更高版本；
+- 使用`proton-viewer`查看Hatchet文件时，需在当前Python环境中安装`llnl-hatchet`；
+- 使用性能采集模式（`backend="mspti"`）时，需通过`LD_PRELOAD`预加载`libmspti.so`。核内打点模式无需预加载该库。
+
+以CANN 9.2.0为例，性能采集模式的环境配置如下：
+
+```bash
+source /usr/local/Ascend/cann-9.2.0/set_env.sh
+export LD_PRELOAD="${ASCEND_HOME_PATH}/lib64/libmspti.so"
+```
+
+上述路径以实际安装环境为准。`libmspti.so`应与当前CANN版本配套。`LD_PRELOAD`必须在启动Python进程前设置；进程启动后再修改该环境变量，无法使MSPTI回调生效。
+
+## 3. 用户接口总表
+
+以下接口在Host侧的Python代码中调用，导入方式为`import triton.profiler as proton`。其中`proton.scope`用于组织kernel调用，不是kernel内部的打点区间。
+
+| 接口 | 主要参数 | 作用 | 返回值或输出 |
+| --- | --- | --- | --- |
+| `proton.start(...)` | `name`、`context`、`data`、`backend`、`mode`、`hook` | 创建并启动Session | Session ID |
+| `proton.activate(session=None)` | Session ID；`None`表示全部 | 恢复采集 | 无 |
+| `proton.deactivate(session=None)` | Session ID；`None`表示全部 | 暂停采集但保留已有数据 | 无 |
+| `proton.finalize(session=None, output_format="")` | Session ID；`output_format`通常留空，使用`data`对应的默认格式。显式指定时，`tree`对应`"hatchet"`，`trace`对应`"chrome_trace"` | 写出结果并结束Session | Profile文件 |
+| `proton.profile(...)` | 与`start()`相同 | 装饰一个Python函数并采集其执行范围 | 函数返回值 |
+| `proton.scope(name, metrics=None)` | 名称、自定义数值指标 | 创建逻辑区间，可作为上下文管理器或装饰器 | Scope节点 |
+| `proton.cpu_timed_scope(name, metrics=None)` | 名称、自定义数值指标 | 创建Scope并记录Host墙钟时间 | `cpu_time (ns)(exc)` |
+| `proton.enter_scope(name, metrics=None)` | 名称、自定义数值指标 | 手动进入Scope | Scope ID |
+| `proton.exit_scope(name=None, metrics=None)` | 可选名称和指标 | 手动退出最近进入的Scope | Scope ID |
+| `proton.state(name)` | State名称 | 在当前Scope下区分运行状态 | State节点 |
+| `proton.enter_state(name)` | State名称 | 手动进入State | 无 |
+| `proton.exit_state()` | 无 | 退出当前State | 无 |
+| `proton.context.depth(session=0)` | Session ID | 查询当前上下文深度 | 整数或`None` |
+
+### 3.1 proton.start() 参数
+
+```text
+proton.start(
+    name=None,
+    *,
+    context="shadow",
+    data="tree",
+    backend=None,
+    mode=None,
+    hook=None,
+)
+```
+
+| 参数 | 可用值 | 默认值 | 行为 |
+| --- | --- | --- | --- |
+| `name` | 文件名或带目录的路径，不含扩展名 | `"proton"` | 决定输出文件基础名 |
+| `context` | `"shadow"`、`"python"` | `"shadow"` | 按显式标记的Scope/State查看业务阶段时用`"shadow"`；要追溯发起kernel调用的Python函数和代码行时用`"python"` |
+| `data` | `"tree"`、`"trace"` | `"tree"` | 分别输出聚合调用树或逐事件时间线 |
+| `backend` | `None`、`"mspti"`、`"instrumentation"` | `None` | `"mspti"`启动性能采集（profiling）模式；`"instrumentation"`启动核内打点模式。NPU上默认选择`"mspti"`。 |
+| `mode` | `None` | `None` | MSPTI当前仅支持默认模式，不支持`pcsampling` |
+| `hook` | `None`、`"triton"` | `None` | 两者都采集基础MSPTI指标；显式Triton hook额外解析`launch_metadata` |
+
+输出扩展名由`data`决定：
+
+- `data="tree"`：`<name>.hatchet`
+- `data="trace"`：`<name>.chrome_trace`
+
+### 3.2 核内打点接口
+
+导入方式为`import triton.profiler.language as pl`。使用Triton DSL时，在Host侧启用打点语义，再在JIT kernel内标记需要测量的代码区间。
+
+| 接口 | 调用位置 | 参数 | 作用 |
+| --- | --- | --- | --- |
+| `pl.enable_semantic(semantic_name)` | Host侧Python代码，首次编译带打点的kernel前 | `semantic_name`：使用Triton DSL时传入`"triton"` | 允许在该DSL中使用打点接口，不会启动采集。采集需调用`proton.start(..., backend="instrumentation")`。 |
+| `pl.scope(name)` | JIT kernel内 | `name`：编译时确定的区间名称，如`"load"` | 以`with pl.scope(name):`标记一段代码，进入和退出代码块时自动打点，支持嵌套。 |
+| `pl.enter_scope(name)` | JIT kernel内 | `name`：编译时确定的区间名称 | 手动标记区间起点，需与同名的`pl.exit_scope(name)`配对。 |
+| `pl.exit_scope(name)` | JIT kernel内 | `name`：与对应起点相同的区间名称 | 手动标记区间终点；区间嵌套时，先结束内层，再结束外层。 |
+
+## 4. 性能采集使用说明
+
+### 4.1 启动与结束采集
+
+`proton.start`与`proton.finalize`应配套使用。执行待测代码前，调用`session = proton.start(name, backend="mspti")`启动采集并保存返回的Session ID；待测kernel执行完成后，调用`proton.finalize(session)`结束同一Session并写出结果。默认生成`<name>.hatchet`；启动时指定`data="trace"`则生成`<name>.chrome_trace`。
+
+### 4.2 Scope：组织逻辑区间
+
+例如，下列两次调用都属于`encoder`（`kernel_a`、`kernel_b`代表应用中的两个kernel）：
+
+```python
+with proton.scope("encoder"):
+    kernel_a[grid](...)
+    torch.npu.synchronize()
+    kernel_b[grid](...)
+    torch.npu.synchronize()
+```
+
+装饰器写法：
+
+```python
+@proton.scope("encoder")
+def run_encoder():
+    kernel_a[grid](...)
+    torch.npu.synchronize()
+    kernel_b[grid](...)
+    torch.npu.synchronize()
+```
+
+手动写法：
+
+```python
+proton.enter_scope("encoder", metrics={"batch_size": 8})
+kernel_a[grid](...)
+torch.npu.synchronize()
+proton.exit_scope("encoder")
+```
+
+前两种写法在调用两个kernel后，会得到相同的Hatchet层级：
+
+```text
+ROOT
+└── encoder
+    ├── kernel_a
+    └── kernel_b
+```
+
+Scope节点的原始`metrics`可以为空，因为设备指标记录在子kernel节点。Viewer默认展示包含子节点在内的累计时间。
+
+Tree模式会聚合同一路径下的同名节点，其子节点排布不承诺等同于实际启动顺序。需要检查逐次调用顺序时应使用`data="trace"`。
+
+### 4.3 hook=None与hook="triton"
+
+对于普通Triton kernel，以下两种方式都能采集基础MSPTI数据：
+
+```python
+proton.start("basic", backend="mspti")
+```
+
+```python
+proton.start("basic", backend="mspti", hook="triton")
+```
+
+对于没有自定义指标的kernel，两者得到的基础指标相同。
+
+| 项目 | `hook=None` | `hook="triton"` |
+| --- | --- | --- |
+| MSPTI kernel设备执行时间 | 支持 | 支持 |
+| `count`和设备ID | 支持 | 支持 |
+| 解析`launch_metadata` | 不支持 | 支持 |
+| 自定义kernel名称 | 不支持 | 支持 |
+| `flops8/16/32/64`、`bytes` | 不支持 | 支持 |
+
+### 4.4 metadata_fn：增加名称和工作量指标
+
+下面以FP32向量加法为例，指定kernel的显示名称，并声明每次调用的浮点运算次数和访存字节数。
+
+```python
+def metadata_fn(grid, metadata, args):
+    n = args["n_elements"]
+    return {
+        "name": "vector_add_fp32",
+        "flops32": n,
+        "bytes": n * 3 * 4,
+    }
+
+
+@triton.jit(launch_metadata=metadata_fn)
+def vector_add_kernel(x_ptr, y_ptr, out_ptr, n_elements, BLOCK: tl.constexpr):
+    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offsets < n_elements
+    x = tl.load(x_ptr + offsets, mask=mask)
+    y = tl.load(y_ptr + offsets, mask=mask)
+    tl.store(out_ptr + offsets, x + y, mask=mask)
+```
+
+假设`x`、`y`和`out`是已分配的、包含4096个元素的FP32 NPU张量。下文用`launch()`表示执行一次向量加法并同步。预热后显式指定hook，采集一次调用：
+
+```python
+def launch():
+    vector_add_kernel[(16,)](x, y, out, 4096, BLOCK=256)
+    torch.npu.synchronize()
+
+
+for _ in range(5):
+    launch()
+
+session = proton.start(
+    "vector_add_metadata",
+    backend="mspti",
+    hook="triton",
+)
+launch()
+proton.finalize(session)
+```
+
+当`n_elements=4096`时，一次向量加法有4096次加法，两读一写共49152字节。Hatchet节点示例如下，设备ID和时间仅作示意：
+
+```json
+{
+  "frame": {"name": "vector_add_fp32", "type": "function"},
+  "metrics": {
+    "bytes": 49152,
+    "count": 1,
+    "device_id": "5",
+    "device_type": "NPU",
+    "flops32": 4096,
+    "time (ns)": 12000
+  }
+}
+```
+
+其中`flops32`和`bytes`是用户描述的工作量，`time (ns)`是MSPTI测到的设备执行时间。多次同路径调用后，这些指标与`count/time`一样聚合求和。
+
+### 4.5 State：区分同一Scope的运行阶段
+
+```python
+session = proton.start("state_profile", backend="mspti")
+
+with proton.scope("vector_add"):
+    with proton.state("warmup"):
+        launch()
+
+    with proton.state("steady"):
+        launch()
+
+proton.finalize(session)
+```
+
+预期层级：
+
+```text
+ROOT
+└── vector_add
+    ├── warmup
+    │   └── vector_add_kernel
+    └── steady
+        └── vector_add_kernel
+```
+
+### 4.6 proton.context.depth()：查询当前Scope深度
+
+`context.depth()`是Host Python侧的只读查询接口，用于返回指定Session当前所在的Scope深度。根节点深度为0，每进入一层`scope`增加1，退出后减少1。
+
+```python
+import triton.profiler as proton
+
+
+session = proton.start("context_depth", backend="mspti")
+
+print(proton.context.depth(session))  # 0
+
+with proton.scope("outer"):
+    print(proton.context.depth(session))  # 1
+
+    with proton.scope("inner"):
+        print(proton.context.depth(session))  # 2
+
+    print(proton.context.depth(session))  # 1
+
+print(proton.context.depth(session))  # 0
+proton.finalize(session)
+```
+
+### 4.7 Session生命周期
+
+```python
+session = proton.start("lifecycle", backend="mspti")
+
+launch()              # Recorded
+proton.deactivate(session)
+launch()              # Not recorded
+proton.activate(session)
+launch()              # Recorded
+
+proton.finalize(session)
+```
+
+上例中kernel的预期`count`为2。
+
+接口语义：
+
+- `deactivate()`：暂停后续采集，不删除已采集结果；
+- `activate()`：重新启用Session，之后的kernel继续写入同一结果；
+- `finalize()`：写出结果并结束Session；
+- 参数为`None`时操作当前全部Session。
+
+### 4.8 cpu_timed_scope
+
+```python
+session = proton.start("host_time", backend="mspti")
+with proton.cpu_timed_scope("host_region"):
+    launch()
+proton.finalize(session)
+```
+
+`host_region`会多一个`cpu_time (ns)(exc)`指标。这是Python从进入到退出区间经过的时间。示例中的`launch()`包含同步，因此这段时间也包含Host等待NPU的时间；子节点的`time (ns)`才是kernel的设备执行时间。
+
+### 4.9 proton.profile装饰器
+
+```python
+@proton.profile(name="decorated_run", backend="mspti")
+def run():
+    launch()
+
+
+run()
+proton.finalize()
+```
+
+装饰器在函数进入时创建Session，在函数返回时执行`deactivate()`。结果仍需在程序结束前调用`proton.finalize()`写出。
+
+## 5. 核内打点使用说明
+
+核内打点用于测量Triton kernel中指定的代码区间。使用时需要区分两处操作：
+
+1. 在Host侧调用`pl.enable_semantic("triton")`，允许在Triton DSL中打点。在kernel内用`with pl.scope("区间名"):`包住待测代码。区间可以嵌套，也可使用同名的`pl.enter_scope`和`pl.exit_scope`手动配对；
+2. 在Host侧调用`proton.start(..., backend="instrumentation")`启动采集，执行待测kernel并同步，然后用`proton.finalize(session)`结束本次采集。仅调用`pl.enable_semantic`不会启动采集。
+
+下面的`intra_add.py`将向量加法分为`load`、`compute`和`store`三段，并用外层`kernel`区间记录这三段的整体耗时。
+
+```python
+import torch
+import torch_npu
+import triton
+import triton.language as tl
+import triton.profiler as proton
+import triton.profiler.language as pl
+
+pl.enable_semantic("triton")
+
+
+@triton.jit
+def scoped_add(x, y, out, n: tl.constexpr, BLOCK: tl.constexpr):
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    with pl.scope("kernel"):
+        with pl.scope("load"):
+            a = tl.load(x + i, i < n, other=0)
+            b = tl.load(y + i, i < n, other=0)
+        with pl.scope("compute"):
+            value = a + b
+        with pl.scope("store"):
+            tl.store(out + i, value, i < n)
+
+
+n = 4096
+x = torch.randn(n, device="npu")
+y = torch.randn_like(x)
+out = torch.empty_like(x)
+
+
+def launch():
+    scoped_add[(16,)](x, y, out, n, BLOCK=256)
+    torch.npu.synchronize()
+
+
+launch()  # Warm up before profiling.
+session = proton.start("intra_add", backend="instrumentation", data="tree")
+launch()
+proton.finalize(session)
+torch.testing.assert_close(out, x + y)
+```
+
+## 6. 输出文件与结果解释
+
+### 6.1 Hatchet调用树
+
+默认使用`data="tree"`。结束采集后，Proton将结果写入`<name>.hatchet`，按调用路径聚合，同一路径下的多次调用不会逐次列出。
+
+**性能采集**：文件包含调用树和设备信息表。kernel节点记录调用次数和累计设备执行时间；节点中的`device_id`对应设备信息表中的条目。使用`hook="triton"`并提供工作量时，节点还会包含`flops32`、`bytes`等自定义指标。
+
+下面是一个kernel节点的示例：
+
+```json
+{
+  "children": [],
+  "frame": {"name": "vector_add_kernel", "type": "function"},
+  "metrics": {"count": 5, "device_id": "3", "device_type": "NPU", "time (ns)": 82421}
+}
+```
+
+`vector_add_kernel`在设备3上执行了5次，累计设备执行时间为82421 ns。
+
+**核内打点**：调用树按照kernel内标记的区间组织。嵌套的scope对应父子节点，每个区间的周期指标保存在该节点的`metrics`中。
+
+下面是kernel单个scope节点示例：
+
+```json
+{
+  "children": [],
+  "frame": {"name": "load", "type": "function"},
+  "metrics": {
+    "cycles": 700,
+    "device_id": "0",
+    "device_type": "2",
+    "normalized_cycles": 700.0
+  }
+}
+```
+
+`cycles`表示该区间的累计周期数，`normalized_cycles`表示归一化周期数。本例中，`load`区间记录了700个周期。
+
+两种模式沿用Proton的Hatchet输出格式：性能采集的kernel节点用类型名称表示`device_type`（`"NPU"`），核内打点的scope节点用枚举值的字符串表示（在Triton Ascend中，`"2"`表示NPU）。设备编号由`device_id`给出，因此上例记录的是编号为0的NPU上的区间，而不是2号设备。
+
+### 6.2 Chrome Trace时间线
+
+指定`data="trace"`后，Proton将结果写入`<name>.chrome_trace`。文件中的`traceEvents`按事件保存采集记录，不按调用路径聚合。
+
+**性能采集**：每次被采集的kernel调用对应一个时间线事件，记录kernel名称、开始时间和持续时间。下面是一次调用的事件节选：
+
+```json
+{"name": "vector_sub_kernel", "cat": "kernel", "ph": "X", "ts": 222.058, "dur": 30.008}
+```
+
+这次调用的开始时间（`ts`）为222.058 µs，持续时间（`dur`）为30.008 µs。
+
+**核内打点**：时间线记录kernel内各个scope的起止位置。对于嵌套区间，可以在同一组轨道中看到外层区间及其内部各段。下图是Chrome Trace Viewer中的`scoped_add`采集结果：
+
+![Chrome Trace Viewer中两次scoped_add调用的kernel、load、compute和store区间](../figures/proton_scoped_add_chrome_trace.png)
+
+图中第一组的上排是外层`kernel`区间，约1.48 µs；下排依次是`load`、`compute`和`store`，其中`load`约0.67 µs。
+
+### 6.3 Proton Viewer
+
+`proton-viewer`命令随启用了Proton的Triton Ascend安装包提供。查看Hatchet调用树时，还需在同一Python环境中安装读取依赖：
+
+```bash
+python3 -m pip install llnl-hatchet
+```
+
+列出原始和可派生指标：
+
+```bash
+proton-viewer --list vector_add_metadata.hatchet
+```
+
+查看[第4.4节](#44-metadata_fn增加名称和工作量指标)示例生成的Hatchet文件中向量加法的累计设备执行时间和调用次数：
+
+```bash
+proton-viewer -m time/us,count vector_add_metadata.hatchet
+```
+
+```text
+12.000 1.000 ROOT
+└─ 12.000 1.000 vector_add_fp32
+```
+
+两列依次为累计设备执行时间（µs）和调用次数。按[第4.4节](#44-metadata_fn增加名称和工作量指标)的示例数据，`vector_add_fp32`调用了1次，耗时12 µs（12000 ns）。`ROOT`显示子树的合计值，不代表额外执行了一次。
+
+查看同一文件的单次平均设备执行时间：
+
+```bash
+proton-viewer -m avg_time/us,count vector_add_metadata.hatchet
+```
+
+存在`flops32`和`bytes`时查看吞吐率：
+
+```bash
+proton-viewer -m flop32/s vector_add_metadata.hatchet
+proton-viewer -m byte/s vector_add_metadata.hatchet
+```
+
+每次最多指定两个展示指标。常用选项：
+
+| 选项 | 作用 |
+| --- | --- |
+| `-l, --list` | 列出可用指标 |
+| `-m, --metrics` | 指定最多两个指标 |
+| `-i, --include` | 只保留匹配正则表达式的路径 |
+| `-e, --exclude` | 排除匹配节点及其子节点 |
+| `-t, --threshold` | 按第一个指标过滤低于阈值的节点 |
+| `-d, --depth` | 限制显示深度 |
+| `--print-sorted` | 按指标值排序 |
+| `-diff, --diff-profile` | 对比两个Profile |
+
+## 7. 注意事项
+
+1. **逐次采集MSPTI时，在相邻kernel之间同步。** NPU发射是异步的。需要逐次核对设备执行时间和次数时，在每次发射后调用`torch.npu.synchronize()`，尤其不要带着未完成的工作暂停或结束Session；否则部分环境可能拿不到完整的kernel性能记录。逐次同步会改变原本的多stream重叠行为，不要把这种测量当作原应用的并发吞吐率；
+2. **先预热，再测稳态性能。** 和[do_bench_npu](./do_bench_npu_guide.md)不同，MSPTI的`proton.start()`不会替用户运行warmup。用与待测场景相同的shape、dtype和启动参数，在Session外执行若干次并同步，再开始正式采集。比较时用平均单次设备执行时间，注意单位：`1 µs = 1000 ns`；
+3. **真机采集避免争用。** 不要让Proton和`msprof`等工具在同一设备上同时占用profiling通道。核内打点本身也有开销；要比较算子优化前后的整核时间，用不带核内打点的MSPTI结果，或用相同条件的`do_bench_npu`基线。

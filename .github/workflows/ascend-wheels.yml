@@ -1,0 +1,339 @@
+name: Wheels
+
+on:
+  workflow_dispatch:
+    inputs:
+      npuir_archive:
+        description: "NPUIR archive directory (npu-ir-latest or stable_YYYYMMDDhhmmss)"
+        type: string
+        default: npu-ir-latest
+  push:
+    branches: [release/**]
+  pull_request:
+    paths:
+      - .github/workflows/ascend-wheels.yml
+      - .github/workflows/build/wheels.Dockerfile
+      - setup.py
+      - pyproject.toml
+      - version.txt
+      - cmake/llvm-hash.txt
+      - cmake/json-version.txt
+  schedule:
+    - cron: "0 8 * * *"
+
+concurrency:
+  group: wheels-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions: read-all
+
+jobs:
+
+  Build-Wheels:
+    name: Build wheels for ${{ matrix.config.arch }}-${{ matrix.python }}-${{ matrix.branch.tag }}
+    runs-on: ${{ matrix.config.runs_on }}
+    container:
+      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/cann:9.2.1-a3-ubuntu22.04-py3.12
+      # PYTHON must live under container.env (not job env) so ARC maps it into
+      # the job container's pod-spec env, where the runner pod's postStart hook
+      # (buildkitd node pinning) can read it. Same pattern as vllm-ascend's SOC.
+      env:
+        PYTHON: ${{matrix.python}}
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      # Limit parallelism: wheel builds compile hundreds of C++ files on
+      # memory-constrained workers; too many at once causes OOM kills and
+      # buildkitd/SWR auth timeouts.
+      max-parallel: 8
+      matrix:
+        config:
+        - {runs_on: 'linux-amd64-cpu-4', arch: 'x86_64', platform: 'linux/amd64'}
+        - {runs_on: 'linux-aarch64-cpu-4', arch: 'aarch64', platform: 'linux/arm64'}
+        python: ["cp310", "cp311", "cp312", "cp313"]
+        branch:
+        - {ref: 'main', tag: 'main', local: 'dev'}
+        # - {ref: 'main-dev', tag: 'main-dev', local: 'dev'}
+        # - {ref: 'release/3.2.2', tag: 'release-3.2.2', local: 'release'}
+
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+
+      - name: Check for new commits
+        if: github.event_name == 'push'
+        id: new-commits
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          LAST_SHA=$(curl -fsSG -H "Authorization: Bearer $GH_TOKEN" \
+            --data-urlencode "branch=$GITHUB_REF_NAME" --data 'status=success&per_page=1' \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/workflows/ascend-wheels.yml/runs" | \
+            jq -r '.workflow_runs[0].head_sha // empty')
+          if [ "$LAST_SHA" = "${{ github.sha }}" ]; then
+            echo "Current commit already has a successful wheel build. Skipping."
+            echo "has_new_commits=false" >> $GITHUB_OUTPUT
+          else
+            echo "New commits detected. Proceeding with wheel build."
+            echo "has_new_commits=true" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          # PR: checkout the PR head, not the matrix.branch ref (main).
+          # push/workflow_dispatch/schedule: use the matrix branch ref.
+          ref: ${{ github.event_name != 'pull_request' && matrix.branch.ref || '' }}
+
+      - name: Set up Python for the NPUIR manifest
+        if: github.event_name != 'push' || steps.new-commits.outputs.has_new_commits != 'false'
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Download NPUIR payload from OBS
+        id: npuir
+        if: github.event_name != 'push' || steps.new-commits.outputs.has_new_commits != 'false'
+        shell: bash
+        env:
+          NPUIR_ARCHIVE: ${{ inputs.npuir_archive || 'npu-ir-latest' }}
+          ARCH: ${{ matrix.config.arch }}
+        run: |
+          set -euo pipefail
+          if [[ "$NPUIR_ARCHIVE" != npu-ir-latest && ! "$NPUIR_ARCHIVE" =~ ^stable_[0-9]{14}$ ]]; then
+            echo "::error::Expected npu-ir-latest or stable_YYYYMMDDhhmmss"
+            exit 1
+          fi
+          base_url="https://ascend-cann-open.obs.cn-north-4.myhuaweicloud.com/Triton_Innersource/npu-ir/version"
+          url="$base_url/$NPUIR_ARCHIVE/ascendnpu-ir_2.0.0_linux-${ARCH}.tar.gz"
+          archive="$RUNNER_TEMP/ascendnpu-ir.tar.gz"
+          echo "Downloading $url"
+          curl -fsSL --retry 5 --retry-all-errors --connect-timeout 30 "$url" -o "$archive"
+          mkdir .npuir-payload
+          tar -xzf "$archive" -C .npuir-payload
+          rm "$archive"
+          if [[ ! -x .npuir-payload/bin/bishengir-compile || ! -x .npuir-payload/bin/bishengir-opt || ! -d .npuir-payload/lib ]]; then
+            echo "::error::Missing BishengIR compiler, optimizer or lib directory in $url"
+            exit 1
+          fi
+
+          # Compile the Triton plugin's dialects at the same revision as the bundled tools.
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import re
+          import xml.etree.ElementTree as ET
+
+          manifest = ET.parse(".npuir-payload/manifest.xml")
+          project = manifest.find("./project[@name='Ascend/AscendNPU-IR']")
+          # OBS manifests use "reversion" for the commit SHA.
+          revision = project.get("reversion", "") if project is not None else ""
+          if not re.fullmatch(r"[0-9a-fA-F]{40}", revision):
+              raise SystemExit("Missing AscendNPU-IR commit in manifest.xml")
+          print(f"revision={revision}")
+          PY
+
+      - name: Compute build variables
+        id: vars
+        shell: bash
+        run: |
+          # Parallelism is decided inside the Docker build (the job pod's
+          # cgroup here is tiny and unrelated to the shared buildkitd the
+          # compile actually runs on; see wheels.Dockerfile).
+          BUILD_DATE=$(date -u +%Y%m%d)
+          echo "build_date=${BUILD_DATE}" >> $GITHUB_OUTPUT
+
+      - name: Build wheels
+        if: github.event_name != 'push' || steps.new-commits.outputs.has_new_commits != 'false'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: .github/workflows/build/wheels.Dockerfile
+          platforms: ${{ matrix.config.platform }}
+          build-args: |
+            PYTHON_VERSION=${{ matrix.python }}
+            NPUIR_REF=${{ steps.npuir.outputs.revision }}
+            TRITON_WHEEL_VERSION_SUFFIX=+${{ matrix.branch.local }}
+            BUILD_DATE=${{ steps.vars.outputs.build_date }}
+          # Same registry-cache pattern as build-docker-image.yml: the dnf and
+          # pip layers of wheels.Dockerfile (kept before the COPY of the
+          # workspace) hit the cache across runs; the source-dependent wheel
+          # build layer still rebuilds, but skips the dependency setup.
+          # cache-from only (no cache-to): the cache is warmed from a single
+          # cache-to run and then read-only, avoiding the expensive mode=max
+          # export on every build.
+          cache-from: type=registry,ref=swr.cn-north-12.myhuaweicloud.com/modelfoundry/triton-wheel-buildcache:${{ matrix.config.arch }}
+          outputs: type=local,dest=./wheelhouse
+
+      - uses: actions/upload-artifact@v4
+        # Consumed by the Test-Wheels NPU job below (and manually during PR
+        # review), so it must run on every event that builds.
+        if: github.event_name != 'push' || steps.new-commits.outputs.has_new_commits != 'false'
+        with:
+          name: cibw-wheels-manylinux_2_34_${{ matrix.config.arch }}-${{ matrix.python }}-${{ matrix.branch.tag }}-wheels-upload
+          path: ./wheelhouse/*.whl
+          # Wheels are already zip-compressed; skip the re-compress pass.
+          compression-level: 0
+
+  # Installs the built wheels on real NPU pods and runs a representative
+  # subset of the Ascend unit tests (vector add / softmax / matmul / layer
+  # norm / attention / grouped gemm / argmax / cumsum / add / dot). This
+  # exercises the wheel's bundled BishengIR compiler end to end.
+  # The job reports status only; Build-Wheels uploads to OBS independently.
+  Test-Wheels:
+    name: Test wheels on NPU (${{ matrix.config.chip_type }})
+    needs: Build-Wheels
+    runs-on: ${{ matrix.config.runs_on }}
+    container:
+      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/cann:9.2.1-${{ matrix.config.chip_type }}-ubuntu22.04-py${{ matrix.config.python_version }}
+    timeout-minutes: 120
+    env:
+      PYTHON: python3
+      PIP_EXTRA_INDEX_URL: "https://repo.huaweicloud.com/ascend/repos/pypi"
+    strategy:
+      fail-fast: false
+      matrix:
+        config:
+          - {runs_on: ['linux-aarch64-a3-800i-4', 'cn12-001'], chip_type: 'a3', arch: 'aarch64', python_version: '3.11', python: 'cp311'}
+          - {runs_on: ['linux-amd64-a5-2'], chip_type: '950', arch: 'x86_64', python_version: '3.12', python: 'cp312'}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event_name != 'pull_request' && 'main' || '' }}
+          submodules: "true"
+
+      - name: Add git safe directory
+        run: git config --global --add safe.directory "*"
+
+      - name: Download built wheel
+        id: download
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: cibw-wheels-manylinux_2_34_${{ matrix.config.arch }}-${{ matrix.config.python }}-main-wheels-upload
+          path: wheelhouse
+
+      - name: Test wheel on NPU
+        shell: bash
+        run: |
+          set -eu
+          WHL=$(ls wheelhouse/*.whl 2>/dev/null | head -1 || true)
+          if [ -z "${WHL}" ]; then
+            echo "No wheel artifact (commit already published or build skipped); skipping tests"
+            exit 0
+          fi
+          echo "Testing ${WHL}"
+          source /usr/local/Ascend/cann/set_env.sh || true
+          python3 -m pip install --find-links https://download.pytorch.org/whl/cpu/torch/ \
+            'torch==2.13.0+cpu' 'torch-npu==2.13.0' \
+            -r requirements.txt pandas pytest pytest-xdist
+          python3 -m pip install --force-reinstall --no-deps "${WHL}"
+          npu-smi info || true
+          # Verify the wheel actually carries the bundled BishengIR payload
+          # (backend/utils.py prefers this dir; without it the backend falls
+          # back to the system bishengir whose MLIR version mismatches).
+          python3 - <<'PYEOF'
+          import os
+          import triton
+          from triton.backends.ascend.utils import _get_npucompiler_path
+
+          backend_dir = os.path.join(os.path.dirname(triton.__file__), "backends", "ascend", "bishengir")
+          print("bundled bishengir dir:", backend_dir)
+          for tool in ("bishengir-compile", "bishengir-opt"):
+              path = os.path.join(backend_dir, "bin", tool)
+              assert os.path.isfile(path) and os.access(path, os.X_OK), f"missing executable {path}"
+          assert os.path.isdir(os.path.join(backend_dir, "lib")), f"missing libraries in {backend_dir}"
+          compiler, _ = _get_npucompiler_path()
+          assert os.path.samefile(compiler, os.path.join(backend_dir, "bin", "bishengir-compile")), compiler
+
+          # Verify the TD build (wheels.Dockerfile TRITON_BUILD_TD=ON) bundled
+          # triton_dist next to triton. File-existence check only: importing
+          # triton_dist pulls runtime deps (torch/shmem) this pod may lack.
+          site_packages = os.path.dirname(os.path.dirname(triton.__file__))
+          libshmem = os.path.join(site_packages, "triton_dist", "language",
+                                  "extra", "libshmem_device.py")
+          print("triton_dist libshmem_device:", libshmem)
+          assert os.path.isfile(libshmem), f"missing {libshmem}"
+          PYEOF
+          python3 -m pytest -s -v -n 4 --dist=loadfile \
+            third_party/ascend/unittest/pytest_ut/test_01_vector_add.py \
+            third_party/ascend/unittest/pytest_ut/test_02_fused_softmax.py \
+            third_party/ascend/unittest/pytest_ut/test_03_matrix_multiplication.py \
+            third_party/ascend/unittest/pytest_ut/test_05_layer_norm.py \
+            third_party/ascend/unittest/pytest_ut/test_06_fused_attention.py \
+            third_party/ascend/unittest/pytest_ut/test_08_grouped_gemm.py \
+            third_party/ascend/unittest/pytest_ut/test_argmax.py \
+            third_party/ascend/unittest/pytest_ut/test_cumsum.py \
+            third_party/ascend/unittest/pytest_ut/test_add.py \
+            third_party/ascend/unittest/pytest_ut/test_dot.py
+
+  # Publishes the wheels to the OBS nightly pypi repo, gated on the NPU
+  # tests: if Test-Wheels fails, this job never starts, so a broken wheel
+  # is never published. Matrix mirrors Build-Wheels so each combination
+  # publishes its own artifact.
+  Publish-Wheels:
+    name: Publish wheels (${{ matrix.config.arch }}-${{ matrix.python }}-${{ matrix.branch.tag }})
+    needs: [Build-Wheels, Test-Wheels]
+    if: github.event_name != 'pull_request'
+    runs-on: ${{ matrix.config.runs_on }}
+    container:
+      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/cann:9.2.1-a3-ubuntu22.04-py3.12
+      env:
+        PYTHON: ${{matrix.python}}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        config:
+        - {runs_on: 'linux-amd64-cpu-4', arch: 'x86_64'}
+        - {runs_on: 'linux-aarch64-cpu-4', arch: 'aarch64'}
+        python: ["cp310", "cp311", "cp312", "cp313"]
+        branch:
+        - {ref: 'main', tag: 'main', local: 'dev'}
+    steps:
+      - name: Download built wheel
+        id: download
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: cibw-wheels-manylinux_2_34_${{ matrix.config.arch }}-${{ matrix.python }}-${{ matrix.branch.tag }}-wheels-upload
+          path: wheelhouse
+
+      - name: Setup obsutil and upload to OBS
+        shell: bash
+        env:
+          AK: ${{ secrets.NIGHTLY_OBS_AK }}
+          SK: ${{ secrets.NIGHTLY_OBS_SK }}
+          ARCH: ${{ matrix.config.arch == 'x86_64' && 'amd64' || 'arm64' }}
+        run: |
+          set -eu
+          WHL_COUNT=$(ls wheelhouse/*.whl 2>/dev/null | wc -l)
+          if [ "${WHL_COUNT}" -eq 0 ]; then
+            echo "No wheel artifact (commit already published or build skipped); skipping publish"
+            exit 0
+          fi
+          if [ -z "${AK}" ] || [ -z "${SK}" ]; then
+            echo "OBS credentials are empty."
+            exit 1
+          fi
+          curl -fL "https://obs-community.obs.cn-north-1.myhuaweicloud.com/obsutil/current/obsutil_linux_${ARCH}.tar.gz" -o obsutil.tar.gz
+          gzip -t obsutil.tar.gz || { echo "obsutil.tar.gz is not a valid gzip"; exit 1; }
+          tar xzf obsutil.tar.gz
+          rm -f obsutil.tar.gz
+          mv obsutil_linux_* obsutil
+
+          obsutil/obsutil config -i="${AK}" -k="${SK}" -e=https://obs.cn-north-4.myhuaweicloud.com
+          OBS_DIR="obs://ascend-artifcat-packages/pypi/packages/ascend/repos/pypi/nightly/triton-ascend/"
+          obsutil/obsutil cp -u wheelhouse/*.whl "${OBS_DIR}"
+
+          # Regenerate index.html from every .whl currently in the directory
+          # (non-recursive, short format), keeping only the basenames.
+          obsutil/obsutil ls "${OBS_DIR}" -d -s -limit=0 \
+            | grep -oE '[^/]+\.whl$' \
+            | sort -u > files.txt
+          while IFS= read -r f; do
+            printf "<a href='%s'>%s</a><br />\n" "$f" "$f"
+          done < files.txt > index.html
+          obsutil/obsutil cp index.html "${OBS_DIR}"

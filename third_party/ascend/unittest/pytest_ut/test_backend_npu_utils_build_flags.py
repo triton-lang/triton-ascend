@@ -5,12 +5,15 @@ import importlib.util
 import json
 import os
 import sys
+import sysconfig
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 pytestmark = pytest.mark.backend("none")
+
+NPU_UTILS_FILENAME = "npu_utils" + (sysconfig.get_config_var("EXT_SUFFIX") or ".so")
 
 DEFAULT_UTILS_PATH = (Path(__file__).resolve().parents[2] / "backend" / "utils.py")
 DEFAULT_REGISTER_PATH = (Path(__file__).resolve().parents[2] / "backend" / "backend_register.py")
@@ -220,7 +223,7 @@ def test_npu_utils_initialization_builds_and_caches_shared_object(monkeypatch, t
         def put(self, data, filename, binary=True):
             self.put_calls += 1
             assert data == b"built"
-            assert filename == "npu_utils.so"
+            assert filename == NPU_UTILS_FILENAME
             assert binary is True
             cached_so.write_bytes(data)
             return str(cached_so)
@@ -253,7 +256,7 @@ def test_npu_utils_cache_key_uses_build_fingerprint_and_source(monkeypatch, tmp_
     class FakeCache:
 
         def get_file(self, filename):
-            assert filename == "npu_utils.so"
+            assert filename == NPU_UTILS_FILENAME
             return str(cached_so)
 
     compiler = tmp_path / "c++"

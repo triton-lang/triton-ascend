@@ -25,6 +25,7 @@ import os
 import os.path
 import re
 import subprocess
+import sysconfig
 from typing import Optional
 import functools
 import hashlib
@@ -83,7 +84,9 @@ class NPUUtils(object):
                                  sort_keys=True)
         key = _npu_utils_key(src, fingerprint)
         cache = get_cache_manager(key)
-        fname = "npu_utils.so"
+        # Keep the full Python extension suffix (matching _build_npu_ext):
+        # PyTorch's precompile runtime-cache export rejects a bare ".so".
+        fname = "npu_utils" + (sysconfig.get_config_var("EXT_SUFFIX") or ".so")
 
         def build():
             with tempfile.TemporaryDirectory() as tmpdir:

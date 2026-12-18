@@ -1535,7 +1535,8 @@ LogicalResult ReduceConverter::convertToTargetOpExtended(
   // (mean, count, m2) reduction, cannot be represented by that VReduceOp.
   // Keep the current reduction body, but lower the static rank-1 scalar case
   // to an explicit scalar loop so it never reaches the variadic VReduce path.
-  if (operands.size() > 2) {
+  auto params = getReduceWithIndexParams(op);
+  if (operands.size() > 2 || (operands.size() == 2 && failed(params))) {
     auto inputType = dyn_cast<RankedTensorType>(operands.front().getType());
     if (!inputType || inputType.getRank() != 1 || adaptor.getAxis() != 0 ||
         ShapedType::isDynamic(inputType.getShape()[0]) ||
@@ -1635,7 +1636,6 @@ LogicalResult ReduceConverter::convertToTargetOpExtended(
         b.create<linalg::YieldOp>(loc, results);
       });
 
-  auto params = getReduceWithIndexParams(op);
   if (failed(params)) {
     return rewriter.notifyMatchFailure(op, "meaningless reduce operation");
   } else if (params->withIndexType != ReduceWithIndexType::None) {

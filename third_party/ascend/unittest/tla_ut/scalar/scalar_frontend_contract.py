@@ -1384,6 +1384,44 @@ def test_scalar_operations_reject_simd_control_flow(loop):
 
 
 @tla.jit
+def _scalar_simt_scope_caller(x, OP: tl.constexpr, EXTRA: tl.constexpr):
+    with tla.scope.simt():
+        if len(EXTRA) == 0:
+            OP(x)
+        elif len(EXTRA) == 1:
+            OP(x, EXTRA[0])
+        else:
+            OP(x, EXTRA[0], EXTRA[1])
+
+
+@pytest.mark.parametrize("operation,extra", SCALAR_SCOPE_CASES, ids=[op.__name__ for op, _ in SCALAR_SCOPE_CASES])
+def test_scalar_operations_reject_simt_scope(operation, extra):
+    with pytest.raises(CompilationError) as caught:
+        compile_offline(_scalar_simt_scope_caller, {"x": "i32"}, dict(OP=operation, EXTRA=extra))
+    error = caught.value
+    while error.__cause__ is not None:
+        error = error.__cause__
+    assert isinstance(error, ValueError)
+    assert str(error) == f"tla.{operation.__name__} cannot be used inside SIMT VF"
+
+
+@tla.jit
+def _scalar_buffer_in_simt(KIND: tl.constexpr):
+    ub = tla.alloc((1, ), tl.float32)
+    with tla.scope.simt():
+        if KIND == 0:
+            tla.load_scalar(ub)
+        else:
+            tla.store_scalar(ub, 1.0)
+
+
+@pytest.mark.parametrize("kind,name", [(0, "load_scalar"), (1, "store_scalar")], ids=["load", "store"])
+def test_scalar_buffer_operations_reject_simt_scope(kind, name):
+    with pytest.raises(CompilationError, match=f"tla.{name} cannot be used inside SIMT VF"):
+        compile_offline(_scalar_buffer_in_simt, {}, {"KIND": kind})
+
+
+@tla.jit
 def _constant_scope_helper(DTYPE: tl.constexpr, MAXIMUM: tl.constexpr):
     if MAXIMUM:
         return tla.max_value(DTYPE)

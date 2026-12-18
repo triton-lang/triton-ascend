@@ -1,3 +1,5 @@
+<!-- markdownlint-configure-file {"MD024":{"siblings_only":true}} -->
+
 # Libdevice Developer Guide
 
 ## SIMT Compilation Mode Example
@@ -2601,17 +2603,17 @@ Computes the next representable floating-point number from x toward y.
 Prototype:
 
 ```python
-triton.language.extra.cann.libdevice.nextafter(x, y, _builder=None)
+triton.language.extra.cann.libdevice.nextafter(x, y)
 ```
 
 Input Types:
 
-- x: `float32`
-- y: `float32`
+- x: `float16`, `float32` (promoted per Triton binary promotion rules; Python literals act as weak scalars)
+- y: `float16`, `float32` (promoted per Triton binary promotion rules; Python literals act as weak scalars)
 
 Return Value: `tl.tensor`, containing the next representable floating-point number.
 
-Return Type: `float32`
+Return Type: `float16`, `float32` (the promoted input type)
 
 Supported Compilation Mode: SIMD, SIMT
 

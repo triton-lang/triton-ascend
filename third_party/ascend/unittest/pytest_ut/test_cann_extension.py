@@ -68,8 +68,8 @@ def compile_kernel(kernel, signature, constants):
 
 @pytest.mark.parametrize("operation", ["gather", "scatter", "index_put"])
 def test_interpreter_index_boundary(monkeypatch, operation):
-    from triton.backends.ascend import ascend_interpreter
     from triton.runtime.interpreter import TensorHandle
+    from triton.backends.ascend import ascend_interpreter
 
     builder = ascend_interpreter.AscendInterpreterBuilder()
     storage = np.zeros(3, dtype=np.float32)

@@ -7,6 +7,8 @@
 # COPY of the workspace, so those layers hit the cache across runs.
 
 ARG MANYLINUX_IMAGE=swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/manylinux:9.2.1-a3-manylinux_2_34-py3.12
+# LLVM-changing PRs override this empty stage with a local BuildKit context.
+FROM scratch AS pr-llvm
 FROM ${MANYLINUX_IMAGE} AS builder
 
 # ---------------------------------------------------------------------------
@@ -91,7 +93,9 @@ RUN set -eu; \
 # headroom if the 32-core quota is shared with other matrix jobs. If the
 # nightly numbers show the quota is shared (no speedup), drop back to 16.
 # The BuildKit cache mount preserves ccache across nightly rebuilds.
+ARG USE_PR_LLVM=false
 RUN --mount=type=cache,target=/root/.cache/ccache \
+    --mount=type=bind,from=pr-llvm,target=/opt/pr-llvm \
     . /project/.github/workflows/build/cgroup-resources.sh \
     || { echo "FAILED to source cgroup-resources.sh; build dir contents:"; ls -la /project/.github/workflows/build/ 2>/dev/null || true; exit 1; } \
     && export MAX_JOBS=$(cg_cpus) \
@@ -114,6 +118,10 @@ RUN --mount=type=cache,target=/root/.cache/ccache \
          exit 1; \
        fi \
     && cd "$SETUP_DIR" \
+    && if [ "$USE_PR_LLVM" = "true" ]; then \
+         export LLVM_SYSPATH=/opt/pr-llvm; \
+         test -x "$LLVM_SYSPATH/bin/llvm-config"; \
+       fi \
     && python3 ${SETUP_PY} bdist_wheel \
     && ccache -s \
     && mkdir -p /out \

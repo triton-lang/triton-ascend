@@ -465,11 +465,8 @@ void setUnitFlagAttrs(OpBuilder &builder, Operation *op,
     op->setAttr("unit_flag_group_id", builder.getI64IntegerAttr(*groupId));
 }
 
-// Static rank-reshape pieces: memref.collapse_shape / expand_shape with an
-// explicit reassociation (groups of source dims per result dim).  The
-// decomposition logic lives in the Python frontend (tla.reshape); these
-// bindings only materialize the ops.  Shapes must be static and identity
-// layouts are enforced there, so the emitted ops stay canonical.
+// Rank changes with explicit reassociation. The Python frontend validates
+// shapes and layouts; these bindings materialize native ops.
 template <typename ReshapeOp>
 Value createReshapeOp(TLABuilder &self, Value source, Type resultType,
                       const std::vector<std::vector<int64_t>> &reassociation) {
@@ -1720,8 +1717,30 @@ void init_tla_builder(py::module &&m) {
       .def("create_tla_collapse_shape",
            &createReshapeOp<memref::CollapseShapeOp>, py::arg("source"),
            py::arg("result_type"), py::arg("reassociation"))
-      .def("create_tla_expand_shape", &createReshapeOp<memref::ExpandShapeOp>,
-           py::arg("source"), py::arg("result_type"), py::arg("reassociation"))
+      .def(
+          "create_tla_expand_shape",
+          [](TLABuilder &self, Value source, Type resultType,
+             const std::vector<std::vector<int64_t>> &reassociation,
+             const std::optional<std::vector<py::object>> &outputShape) -> Value {
+            if (!outputShape) {
+              return createReshapeOp<memref::ExpandShapeOp>(
+                  self, source, resultType, reassociation);
+            }
+            SmallVector<ReassociationIndices> groups;
+            for (const auto &group : reassociation) {
+              groups.emplace_back(group.begin(), group.end());
+            }
+            SmallVector<OpFoldResult> mixedShape;
+            for (const auto &size : *outputShape) {
+              mixedShape.push_back(toMixedDim(self, size));
+            }
+            return self
+                .create<memref::ExpandShapeOp>(resultType, source, groups,
+                                             mixedShape)
+                .getResult();
+          },
+          py::arg("source"), py::arg("result_type"), py::arg("reassociation"),
+          py::arg("output_shape") = std::nullopt)
       // Each explicit DMA binding materializes one native HIVM operation.
       .def(
           "create_tla_load",

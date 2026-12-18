@@ -171,7 +171,7 @@ jobs:
 
       - name: Run Doc Quality Review
         id: doc-review
-        uses: alibaba/open-code-review@90457245bcd4a0af3ad32856c8a4f03051c43e5f # v1.14.9
+        uses: alibaba/open-code-review@d15d02ffda8f4319406af310d9fec1a2b32eedda # v1.14.13
         if: github.event_name == 'pull_request_target' || steps.pr-context.outputs.base_ok == 'true'
         timeout-minutes: 60
         continue-on-error: true

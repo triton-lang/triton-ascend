@@ -1647,7 +1647,10 @@ def fmod(arg0, arg1, _semantic=None):
 @core.extern
 def remainder(arg0, arg1, _semantic=None):
     """
-    Computes the remainder of x divided by y, where r = x - ny, and n is the nearest integer to x / y.
+    Computes the remainder using floor division, following ``torch.remainder``.
+    For finite inputs and nonzero ``y``, the mathematical result is
+    ``x - floor(x / y) * y``. For example, ``remainder(5, 3)`` is ``2``
+    and ``remainder(5, -3)`` is ``-1``.
 
     :param arg0: ``x``. Supported dtype(s): ``float32``.
     :type arg0: scalar or tl.tensor

@@ -60,6 +60,17 @@ def test_remainder_simd():
     torch.testing.assert_close(out, ref, rtol=1e-04, atol=1e-04, equal_nan=True)
 
 
+@pytest.mark.parametrize("mode", ["simd", "simt_only"])
+def test_remainder_floor_division(mode):
+    if mode == "simt_only" and not _is_a5_target_arch(NPUUtils().get_arch()):
+        pytest.skip(_SIMT_SKIP_MSG)
+    x = torch.tensor([5., -5., 5., -5., 6., -6., 1., -1.])
+    y = torch.tensor([3., 3., -3., -3., 3., -3., -3., 3.])
+    out = torch.empty_like(x, device="npu")
+    triton_kernel[(1, )](x.npu(), y.npu(), out, 8, XBLOCK=8, XBLOCK_SUB=8, compile_mode=mode)
+    torch.testing.assert_close(out.cpu(), torch_remainder_reference(x, y), rtol=0, atol=0)
+
+
 if __name__ == "__main__":
     test_remainder_simd()
     print("test_remainder_simd passed!")

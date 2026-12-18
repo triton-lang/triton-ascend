@@ -611,6 +611,19 @@ def _costmodel_profiles_dir() -> Path:
     return source if source.is_dir() else native_packaged
 
 
+def _costmodel_classification_enabled(value):
+    if value is None:
+        value = os.environ.get("TRITON_ASCEND_COSTMODEL_ENABLE_CLASSIFICATION", "1")
+    if isinstance(value, bool):
+        return value
+    normalized = str(value).strip().lower()
+    if normalized in ("1", "true", "on", "yes"):
+        return True
+    if normalized in ("0", "false", "off", "no"):
+        return False
+    raise ValueError("costmodel_enable_classification expects a boolean or 0/1")
+
+
 def _normalize_auto_simt_scope_mode(mode: Optional[str]) -> str:
     if mode is None:
         return "off"
@@ -1651,30 +1664,42 @@ def tla_to_ttadapter(mod, metadata, opt):
     return text
 
 
+def _select_simd_simt_route(mod, metadata, opt):
+    """Classify optimized TTIR before changing the layout or building candidates."""
+    if metadata["compile_mode"] != "simd_simt" or getattr(opt, "auto_simt_scope_mode", "off") == "off":
+        return "backend_default"
+
+    classify = getattr(opt, "costmodel_enable_classification", True)
+    if classify:
+        num_warps = ascend.passes.ttir.costmodel_warps_if_eligible(mod, opt.num_warps,
+                                                                   num_warps_explicit=opt.num_warps_explicit)
+        if num_warps is None:
+            metadata["auto_simt_scope_mode"] = "off"
+            return "backend_default"
+        metadata["num_warps"] = num_warps
+
+    if getattr(opt, "enable_ttir_layout_merge", False):
+        _run_ttir_layout_merge(mod, metadata)
+    else:
+        metadata["ttir_layout_merge_applied"] = False
+        metadata["ttir_layout_coalesce_factor"] = 1
+        metadata["ttir_layout_coalesce_axis"] = -1
+        metadata["ttir_layout_coalesce_grid_ceil_div"] = False
+    if not classify:
+        # The original policy resolves warps on the post-merge TTIR.
+        metadata["num_warps"] = ascend.passes.ttir.resolve_costmodel_num_warps(
+            mod, opt.num_warps, num_warps_explicit=opt.num_warps_explicit)
+    _resolve_auto_blockify_v1_policy(str(mod), metadata, opt)
+    _publish_route_transform_capability(metadata, opt)
+    analysis_ttir_code = _build_costmodel_analysis_ttir(mod, metadata, opt)
+    return _run_cpp_simd_simt_costmodel(mod, metadata, opt, analysis_ttir_code)
+
+
 def ttir_to_linalg(mod, metadata, opt, *, named_ops=True):
     # use triton_adapter to lower Triton-MLIR to linalg
     metadata["compile_mode"] = opt.compile_mode
-    # Native SIMD/SIMT Route Model. When the user asks for compile_mode
-    # "simd_simt" the C++ cost model runs before the downstream lowering and may
-    # materialize SIMT scopes / publish the effective route. This is a no-op for
-    # every other mode (auto_simt_scope_mode defaults to "off").
     route_neutral_ttir = str(mod)
-    analysis_ttir_code = ""
-    if metadata["compile_mode"] == "simd_simt" and getattr(opt, "auto_simt_scope_mode", "off") != "off":
-        if getattr(opt, "enable_ttir_layout_merge", False):
-            _run_ttir_layout_merge(mod, metadata)
-        else:
-            metadata["ttir_layout_merge_applied"] = False
-            metadata["ttir_layout_coalesce_factor"] = 1
-            metadata["ttir_layout_coalesce_axis"] = -1
-            metadata["ttir_layout_coalesce_grid_ceil_div"] = False
-        # F legality and backend lowering share the warp count selected here.
-        metadata["num_warps"] = ascend.passes.ttir.resolve_costmodel_num_warps(
-            mod, opt.num_warps, num_warps_explicit=opt.num_warps_explicit)
-        _resolve_auto_blockify_v1_policy(str(mod), metadata, opt)
-        _publish_route_transform_capability(metadata, opt)
-        analysis_ttir_code = _build_costmodel_analysis_ttir(mod, metadata, opt)
-    cpp_decision = _run_cpp_simd_simt_costmodel(mod, metadata, opt, analysis_ttir_code)
+    cpp_decision = _select_simd_simt_route(mod, metadata, opt)
     cpp_all_simt = cpp_decision == "all_simt_only"
     if metadata["compile_mode"] == "simd_simt" and (cpp_all_simt or ascend.ir.is_whole_body_void_simt_scope(mod)):
         # The native Route Model selected pure SIMT (or the kernel body is a
@@ -2968,6 +2993,7 @@ class NPUOptions:
     # Native AscendModel selection: Python only schedules the C++ passes.
     # Empty/"off" disables the route model; "auto" selects, "report" dumps.
     auto_simt_scope_mode: str = ""
+    costmodel_enable_classification: Optional[bool] = None
     auto_simt_scope_dump: str = ""
     auto_simt_model_profile: str = ""
     # Content digest is populated in __post_init__ so profile edits invalidate
@@ -3102,6 +3128,9 @@ class NPUOptions:
         # stays out of the compile cache key until a profile is actually used.
         mode = self.auto_simt_scope_mode or os.environ.get("TRITON_ASCEND_AUTO_SIMT_SCOPE", "")
         object.__setattr__(self, "auto_simt_scope_mode", _normalize_auto_simt_scope_mode(mode))
+        classify = self.compile_mode != "simd_simt" or self.auto_simt_scope_mode == "off" or (
+            _costmodel_classification_enabled(self.costmodel_enable_classification))
+        object.__setattr__(self, "costmodel_enable_classification", classify)
         dump = self.auto_simt_scope_dump or os.environ.get("TRITON_ASCEND_AUTO_SIMT_SCOPE_DUMP", "")
         profile = self.auto_simt_model_profile or os.environ.get("TRITON_ASCEND_AUTO_SIMT_PROFILE", "")
         if self.auto_simt_scope_mode == "off":
@@ -3513,14 +3542,20 @@ class AscendBackend(BaseBackend):
         # Binding runs before option parsing, including cache-key-only callers.
         # Resolve precedence here; leave mode/target validation to NPUOptions.
         compile_mode = os.environ.get("TRITON_ASCEND_COMPILE_MODE") or options.get("compile_mode")
-        if compile_mode != "simd_simt":
+        if getattr(compile_mode, "value", compile_mode) != "simd_simt":
             return {}
+        # Include the environment override in the in-memory JIT key before parse_options.
+        runtime = {}
+        scope = options.get("auto_simt_scope_mode") or os.environ.get("TRITON_ASCEND_AUTO_SIMT_SCOPE")
+        if _normalize_auto_simt_scope_mode(scope) != "off":
+            if not _costmodel_classification_enabled(options.get("costmodel_enable_classification")):
+                runtime["costmodel_enable_classification"] = False
         explicit = options.get("auto_simt_runtime_scalar_values")
         # parse_options defaults this field to an empty tuple and some launch
         # paths feed that default back through the binder.  Empty therefore
         # means "not supplied"; only a non-empty value is an explicit override.
         if explicit:
-            return {"auto_simt_runtime_scalar_values": tuple(tuple(pair) for pair in explicit)}
+            return {**runtime, "auto_simt_runtime_scalar_values": tuple(tuple(pair) for pair in explicit)}
 
         values = []
         ttir_argument_index = 0
@@ -3530,7 +3565,7 @@ class AscendBackend(BaseBackend):
             if isinstance(value, int) and not isinstance(value, bool):
                 values.append((ttir_argument_index, int(value)))
             ttir_argument_index += 1
-        return {"auto_simt_runtime_scalar_values": tuple(values)}
+        return {**runtime, "auto_simt_runtime_scalar_values": tuple(values)}
 
     def parse_options(self, opts) -> Any:
         # TODO: get available targets when building options?

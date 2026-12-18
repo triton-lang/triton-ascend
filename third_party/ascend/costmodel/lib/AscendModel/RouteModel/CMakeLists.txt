@@ -39,6 +39,8 @@ add_mlir_library(AscendModelRouteModel
   LINK_LIBS PUBLIC
   AscendModelProfile
   TritonOffsetAnalysis
+  TritonPtrAnalysis
+  MLIRTritonNPUUtils
   TritonIR
   MLIRArithDialect
   MLIRIR

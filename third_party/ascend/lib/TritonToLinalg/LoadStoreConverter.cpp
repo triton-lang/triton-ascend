@@ -1502,6 +1502,12 @@ storeWithUnitBoundaryGuard(triton::StoreOp op, Value value, Value pointer,
     auto store = rewriter.create<bufferization::MaterializeInDestinationOp>(
         loc, value, pointer);
     store.setWritable(true);
+    // Propagate SIMD store cache modifier hint to ttadapter.
+    if (auto cache = op.getCache();
+        cache == CacheModifier::WB || cache == CacheModifier::CG ||
+        cache == CacheModifier::CS || cache == CacheModifier::WT)
+      store->setAttr("cache_modifier",
+                     rewriter.getStringAttr(stringifyCacheModifier(cache)));
   }
   rewriter.eraseOp(op);
   return success();
@@ -1517,6 +1523,17 @@ StoreConverter::matchAndRewrite(triton::StoreOp op, OpAdaptor adaptor,
   insertDebugNopForMask(mask, rewriter);
   auto ptr = adaptor.getPtr();
   auto val = adaptor.getValue();
+
+  // Propagate cache modifier hints from the original store to each individual
+  // materialize operation. The backend selects the DMA write strategy.
+  auto applyStoreCacheModifier = [&](Operation *materializeOp) {
+    auto cache = op.getCache();
+    if (cache == CacheModifier::WB || cache == CacheModifier::CG ||
+        cache == CacheModifier::CS || cache == CacheModifier::WT)
+      materializeOp->setAttr(
+          "cache_modifier",
+          rewriter.getStringAttr(stringifyCacheModifier(cache)));
+  };
 
   auto boundaryCheck = op.getBoundaryCheck();
   auto resolved = materializeBoundaryCheckedMemoryPointer(
@@ -1542,6 +1559,7 @@ StoreConverter::matchAndRewrite(triton::StoreOp op, OpAdaptor adaptor,
     auto storeOp = rewriter.create<bufferization::MaterializeInDestinationOp>(
         loc, srcSlice, dstSubview);
     storeOp.setWritable(true);
+    applyStoreCacheModifier(storeOp.getOperation());
     rewriter.eraseOp(op);
     return success();
   }
@@ -1551,6 +1569,7 @@ StoreConverter::matchAndRewrite(triton::StoreOp op, OpAdaptor adaptor,
     auto storeOp = rewriter.create<bufferization::MaterializeInDestinationOp>(
         loc, val, ptr);
     storeOp.setWritable(true);
+    applyStoreCacheModifier(storeOp.getOperation());
     rewriter.eraseOp(op);
     return success();
   }
@@ -1570,6 +1589,7 @@ StoreConverter::matchAndRewrite(triton::StoreOp op, OpAdaptor adaptor,
   auto storeOp = rewriter.create<bufferization::MaterializeInDestinationOp>(
       loc, srcSlice, dstSubview);
   storeOp.setWritable(true);
+  applyStoreCacheModifier(storeOp.getOperation());
   rewriter.eraseOp(op);
   return success();
 }

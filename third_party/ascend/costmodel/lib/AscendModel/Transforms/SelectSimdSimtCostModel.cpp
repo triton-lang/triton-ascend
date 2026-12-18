@@ -327,8 +327,9 @@ struct SelectSimdSimtCostModelPass
     const char *detailedReport =
         std::getenv("TRITON_ASCEND_COSTMODEL_DETAILED_REPORT");
     const bool includeDiagnosticStageDetails =
-        !autoMode || (detailedReport && *detailedReport &&
-                      llvm::StringRef(detailedReport) != "0");
+        !autoMode || !reportFile.getValue().empty() ||
+        (detailedReport && *detailedReport &&
+         llvm::StringRef(detailedReport) != "0");
     options.includeDiagnosticStageDetailsInJSON = includeDiagnosticStageDetails;
     options.collectCalibrationEstimates = includeDiagnosticStageDetails;
     options.compileOn91095 = compileOn91095.getValue();

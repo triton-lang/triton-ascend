@@ -420,14 +420,50 @@ mlir::ascend::parseReductionParameters(const llvm::json::Object &object) {
   return profile;
 }
 
+namespace {
+struct AxisRange {
+  unsigned axis;
+  const char *name;
+  size_t begin, end;
+};
+#include "ReductionProfileIndex.inc"
+
+llvm::Expected<llvm::json::Value>
+parseProfile(llvm::StringRef bytes, llvm::StringRef digest, unsigned axes) {
+  if (axes == ReductionProfile::All || digest != profileDigest)
+    return llvm::json::parse(bytes);
+
+  // Parse the original metadata, then construct only the requested families.
+  auto parsed = llvm::json::parse(
+      (bytes.take_front(familiesBegin) + "{}" + bytes.drop_front(familiesEnd))
+          .str());
+  if (!parsed)
+    return parsed.takeError();
+  auto *families = parsed->getAsObject()->getObject("families");
+  for (const auto &range : axisRanges) {
+    if (!(axes & range.axis))
+      continue;
+    auto family = llvm::json::parse(bytes.slice(range.begin, range.end));
+    if (!family)
+      return family.takeError();
+    (*families)[range.name] = std::move(*family);
+  }
+  return parsed;
+}
+} // namespace
+
 llvm::Expected<ReductionProfile>
-ReductionProfile::loadFromFile(llvm::StringRef path) {
+ReductionProfile::loadFromFile(llvm::StringRef path, unsigned axes) {
   auto buffer = llvm::MemoryBuffer::getFile(path);
   if (!buffer)
     return llvm::createStringError(buffer.getError(),
                                    "cannot read reduction profile '%s'",
                                    path.str().c_str());
-  auto parsed = llvm::json::parse(buffer.get()->getBuffer());
+  auto bytes = buffer.get()->getBuffer();
+  auto hash = llvm::SHA256::hash(llvm::ArrayRef<uint8_t>(
+      reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size()));
+  auto digest = llvm::toHex(llvm::ArrayRef<uint8_t>(hash), true);
+  auto parsed = parseProfile(bytes, digest, axes);
   if (!parsed)
     return parsed.takeError();
   const auto *root = parsed->getAsObject();
@@ -441,20 +477,22 @@ ReductionProfile::loadFromFile(llvm::StringRef path) {
         "invalid reduction profile schema, target, version or unit");
   const auto *families = root->getObject("families");
   const auto *tail = families ? families->getObject("tail_axis") : nullptr;
-  if (!tail || !tail->getObject("simd") || !tail->getObject("simt"))
-    return llvm::createStringError(
-        std::errc::invalid_argument,
-        "reduction profile requires tail_axis simd and simt parameters");
-  auto simdParameters = parseReductionParameters(*tail->getObject("simd"));
-  if (!simdParameters)
-    return simdParameters.takeError();
-  auto simtParameters = parseReductionParameters(*tail->getObject("simt"));
-  if (!simtParameters)
-    return simtParameters.takeError();
   ReductionProfile profile;
   profile.target = root->getString("target")->str();
-  profile.simd = std::move(*simdParameters);
-  profile.simt = std::move(*simtParameters);
+  if (tail || (axes & Tail) || digest != profileDigest) {
+    if (!tail || !tail->getObject("simd") || !tail->getObject("simt"))
+      return llvm::createStringError(
+          std::errc::invalid_argument,
+          "reduction profile requires tail_axis simd and simt parameters");
+    auto simdParameters = parseReductionParameters(*tail->getObject("simd"));
+    if (!simdParameters)
+      return simdParameters.takeError();
+    auto simtParameters = parseReductionParameters(*tail->getObject("simt"));
+    if (!simtParameters)
+      return simtParameters.takeError();
+    profile.simd = std::move(*simdParameters);
+    profile.simt = std::move(*simtParameters);
+  }
   profile.state = std::make_shared<State>();
   profile.state->path = path.str();
   profile.state->raw = std::move(*parsed);
@@ -465,10 +503,7 @@ ReductionProfile::loadFromFile(llvm::StringRef path) {
       if (auto error = profile.state->index(*value, family))
         return std::move(error);
   }
-  auto bytes = buffer.get()->getBuffer();
-  auto hash = llvm::SHA256::hash(llvm::ArrayRef<uint8_t>(
-      reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size()));
-  profile.contentHash = llvm::toHex(llvm::ArrayRef<uint8_t>(hash), true);
+  profile.contentHash = std::move(digest);
   return profile;
 }
 

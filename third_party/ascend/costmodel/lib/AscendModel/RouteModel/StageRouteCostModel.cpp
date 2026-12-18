@@ -1994,22 +1994,31 @@ void StageRouteDiagnostics::appendTo(llvm::json::Object &result) const {
                entry.second);
 }
 
-llvm::json::Object StageRoutePlan::toJSON() const {
+// Keep the runtime schedule and both scores used by backend F reselection.
+static llvm::json::Object routeSummary(const StageRoutePlan &plan) {
   llvm::json::Object result;
-  result["candidate"] = stringifyStageKernelRoute(candidate);
-  result["legal"] = legal;
-  result["diagnostic_cost_available"] = diagnosticCostAvailable;
-  if (!ineligibilityReason.empty())
-    result["ineligibility_reason"] = ineligibilityReason;
-  result["total_system_cycles"] = totalCycles;
-  result["route_superblock_factor"] = routeSuperblockFactor;
-  result["runtime_physical_program_count"] = runtimePhysicalProgramCount;
-  result["runtime_scheduling_slot_count"] = runtimeSchedulingSlotCount;
+  result["candidate"] = stringifyStageKernelRoute(plan.candidate);
+  result["legal"] = plan.legal;
+  result["diagnostic_cost_available"] = plan.diagnosticCostAvailable;
+  if (!plan.ineligibilityReason.empty())
+    result["ineligibility_reason"] = plan.ineligibilityReason;
+  result["total_system_cycles"] = plan.totalCycles;
+  result["route_superblock_factor"] = plan.routeSuperblockFactor;
+  result["runtime_physical_program_count"] = plan.runtimePhysicalProgramCount;
+  result["runtime_scheduling_slot_count"] = plan.runtimeSchedulingSlotCount;
   result["runtime_logical_programs_per_scheduling_slot"] =
-      runtimeLogicalProgramsPerSchedulingSlot;
-  result["runtime_full_group_count"] = runtimeFullGroupCount;
-  result["runtime_tail_program_count"] = runtimeTailProgramCount;
-  result["runtime_loop_iteration_count"] = runtimeLoopIterationCount;
+      plan.runtimeLogicalProgramsPerSchedulingSlot;
+  result["runtime_full_group_count"] = plan.runtimeFullGroupCount;
+  result["runtime_tail_program_count"] = plan.runtimeTailProgramCount;
+  result["runtime_loop_iteration_count"] = plan.runtimeLoopIterationCount;
+  if (plan.routeDiagnostics.values.count("complete_kernel_system_cycles"))
+    result["complete_kernel_system_cycles"] =
+        plan.diagnostic<double>("complete_kernel_system_cycles");
+  return result;
+}
+
+llvm::json::Object StageRoutePlan::toJSON() const {
+  auto result = routeSummary(*this);
   routeDiagnostics.appendTo(result);
   if (!parentClassCosts.empty()) {
     llvm::json::Array classes;
@@ -2152,13 +2161,19 @@ StageCostModelSummary::toJSON(bool includeDiagnosticImplementations) const {
   result["operation_ownership_complete"] = operationOwnershipComplete;
   result["modeled_operation_count"] = modeledOperationCount;
   result["profile_version"] = profileVersion;
+  llvm::json::Object simtFactors;
+  for (const auto &[factor, plan] : allSimtFactorPlans)
+    simtFactors[std::to_string(factor)] =
+        includeDiagnosticImplementations ? plan.toJSON() : routeSummary(plan);
+  result["all_simt_factor_routes"] = std::move(simtFactors);
+  if (!includeDiagnosticImplementations)
+    return result;
   llvm::json::Array stageArray;
   for (const LogicalStageCost &stage : stages)
     stageArray.push_back(stage.toJSON(includeDiagnosticImplementations));
   result["logical_stages"] = std::move(stageArray);
   result["scope_handoff_cost"] = scopeHandoff.toJSON();
-  if (includeDiagnosticImplementations)
-    result["simt_cost_calibration"] = simtCalibrationToJSON(*this);
+  result["simt_cost_calibration"] = simtCalibrationToJSON(*this);
   llvm::json::Array dependencyArray;
   for (const StageDependency &dependency : dependencies)
     dependencyArray.push_back(dependency.toJSON());
@@ -2168,10 +2183,6 @@ StageCostModelSummary::toJSON(bool includeDiagnosticImplementations) const {
   routes["all_simt_only"] = allSimt.toJSON();
   routes["mixed_simd_simt"] = mixed.toJSON();
   result["routes"] = std::move(routes);
-  llvm::json::Object simtFactors;
-  for (const auto &[factor, plan] : allSimtFactorPlans)
-    simtFactors[std::to_string(factor)] = plan.toJSON();
-  result["all_simt_factor_routes"] = std::move(simtFactors);
   llvm::json::Array mixedFactors;
   for (const StageRoutePlan &plan : mixedFactorPlans)
     mixedFactors.push_back(plan.toJSON());

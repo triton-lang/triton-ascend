@@ -58,8 +58,9 @@ def setup_unified_builder(main_builder, ascend_builder):
         'create_tla_alloc',
         'create_tla_load_scalar',
         'create_tla_store_scalar',
-        'create_tla_pipeline',
-        'create_tla_stage',
+        'can_preload_tla_pipeline',
+        'create_tla_for',
+        'create_tla_preload_scope',
         'create_tla_fill',
         'create_tla_pointer_view',
         'create_tla_subview',
@@ -136,4 +137,6 @@ def setup_unified_builder(main_builder, ascend_builder):
         'create_simd_preg_unary',
         'create_simd_vmull',
     ]
+    if hasattr(ascend_builder, 'create_tla_pipeline'):
+        ascend_methods.extend(['create_tla_pipeline', 'create_tla_stage', 'finish_tla_pipeline'])
     attach_builder_methods(main_builder, ascend_builder, ascend_methods)

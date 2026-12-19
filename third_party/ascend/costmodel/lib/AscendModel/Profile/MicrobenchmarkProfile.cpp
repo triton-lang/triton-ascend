@@ -31,6 +31,61 @@ static llvm::Error invalidProfile(llvm::Twine message) {
                                  message.str().c_str());
 }
 
+struct Slice {
+  size_t start, length;
+  llvm::StringRef read(llvm::StringRef bytes) const {
+    return bytes.substr(start, length);
+  }
+};
+
+struct IndexedMeasurement {
+  Slice key, value, unit, cycleDomain, scope, sourceKind, source, confidence;
+};
+
+#include "MeasurementIndex.inc"
+
+static llvm::Expected<MicrobenchmarkMeasurement>
+readMeasurement(llvm::StringRef key, std::optional<double> value,
+                std::optional<llvm::StringRef> unit,
+                std::optional<llvm::StringRef> cycleDomain,
+                std::optional<llvm::StringRef> scope,
+                std::optional<llvm::StringRef> sourceKind,
+                std::optional<llvm::StringRef> source,
+                std::optional<llvm::StringRef> confidence) {
+  if (!value || !std::isfinite(*value))
+    return invalidProfile("measurement '" + key +
+                          "' must have a finite numeric value");
+  if (!unit || unit->empty())
+    return invalidProfile("measurement '" + key + "' must have a unit");
+  if (!cycleDomain || cycleDomain->empty())
+    return invalidProfile("measurement '" + key + "' must have a cycle_domain");
+  if (!scope || scope->empty())
+    return invalidProfile("measurement '" + key + "' must have a scope");
+  if (!sourceKind || sourceKind->empty())
+    return invalidProfile("measurement '" + key + "' must have a source_kind");
+  if (!source || source->empty())
+    return invalidProfile("measurement '" + key + "' must have a source");
+  if (!confidence || confidence->empty())
+    return invalidProfile("measurement '" + key + "' must have a confidence");
+  if (*confidence != "high" && *confidence != "medium" && *confidence != "low")
+    return invalidProfile("measurement '" + key +
+                          "' confidence must be high, medium, or low");
+  if (*cycleDomain != "none" && *cycleDomain != "wall_clock" &&
+      *cycleDomain != "SYS_CNT" && *cycleDomain != "device_compute")
+    return invalidProfile("measurement '" + key +
+                          "' has an unsupported cycle_domain");
+
+  MicrobenchmarkMeasurement measurement;
+  measurement.value = *value;
+  measurement.unit = unit->str();
+  measurement.cycleDomain = cycleDomain->str();
+  measurement.scope = scope->str();
+  measurement.sourceKind = sourceKind->str();
+  measurement.source = source->str();
+  measurement.confidence = confidence->str();
+  return measurement;
+}
+
 } // namespace
 
 llvm::Expected<MicrobenchmarkProfile>
@@ -42,18 +97,44 @@ MicrobenchmarkProfile::loadFromFile(llvm::StringRef path) {
                                    path.str().c_str());
 
   llvm::StringRef content = buffer.get()->getBuffer();
+  // Only the exact packaged file can use these byte ranges. Parse numbers
+  // with LLVM and apply the same field validation as the general JSON path.
+  const auto digest = sha256(content);
+  if (digest == indexedDigest) {
+    MicrobenchmarkProfile result;
+    result.profileVersion = indexedVersion.read(content).str();
+    result.target = indexedTarget.read(content).str();
+    result.contentSha256 = digest;
+    for (const auto &entry : indexedMeasurements) {
+      auto number = llvm::json::parse(entry.value.read(content));
+      if (!number)
+        return number.takeError();
+      auto key = entry.key.read(content);
+      auto measurement = readMeasurement(
+          key, number->getAsNumber(), entry.unit.read(content),
+          entry.cycleDomain.read(content), entry.scope.read(content),
+          entry.sourceKind.read(content), entry.source.read(content),
+          entry.confidence.read(content));
+      if (!measurement)
+        return measurement.takeError();
+      result.measurements[key] = std::move(*measurement);
+    }
+    return result;
+  }
   auto parsed = llvm::json::parse(content);
   if (!parsed)
     return llvm::createStringError(
         std::errc::invalid_argument,
         "failed to parse microbenchmark profile '%s': %s", path.str().c_str(),
         llvm::toString(parsed.takeError()).c_str());
-  return loadFromJSON(*parsed, content);
+  auto result = parseMeasurements(*parsed);
+  if (result)
+    result->contentSha256 = digest;
+  return result;
 }
 
 llvm::Expected<MicrobenchmarkProfile>
-MicrobenchmarkProfile::loadFromJSON(const llvm::json::Value &json,
-                                    llvm::StringRef contentForHash) {
+MicrobenchmarkProfile::parseMeasurements(const llvm::json::Value &json) {
   const auto *root = json.getAsObject();
   if (!root)
     return invalidProfile("root must be an object");
@@ -82,58 +163,33 @@ MicrobenchmarkProfile::loadFromJSON(const llvm::json::Value &json,
     if (!object)
       return invalidProfile("measurement '" + key + "' must be an object");
 
-    auto value = object->getNumber("value");
-    auto unit = object->getString("unit");
-    auto cycleDomain = object->getString("cycle_domain");
-    auto scope = object->getString("scope");
-    auto sourceKind = object->getString("source_kind");
-    auto source = object->getString("source");
-    auto confidence = object->getString("confidence");
-    if (!value || !std::isfinite(*value))
-      return invalidProfile("measurement '" + key +
-                            "' must have a finite numeric value");
-    if (!unit || unit->empty())
-      return invalidProfile("measurement '" + key + "' must have a unit");
-    if (!cycleDomain || cycleDomain->empty())
-      return invalidProfile("measurement '" + key +
-                            "' must have a cycle_domain");
-    if (!scope || scope->empty())
-      return invalidProfile("measurement '" + key + "' must have a scope");
-    if (!sourceKind || sourceKind->empty())
-      return invalidProfile("measurement '" + key +
-                            "' must have a source_kind");
-    if (!source || source->empty())
-      return invalidProfile("measurement '" + key + "' must have a source");
-    if (!confidence || confidence->empty())
-      return invalidProfile("measurement '" + key + "' must have a confidence");
-    if (*confidence != "high" && *confidence != "medium" &&
-        *confidence != "low")
-      return invalidProfile("measurement '" + key +
-                            "' confidence must be high, medium, or low");
-    if (*cycleDomain != "none" && *cycleDomain != "wall_clock" &&
-        *cycleDomain != "SYS_CNT" && *cycleDomain != "device_compute")
-      return invalidProfile("measurement '" + key +
-                            "' has an unsupported cycle_domain");
-
-    MicrobenchmarkMeasurement measurement;
-    measurement.value = *value;
-    measurement.unit = unit->str();
-    measurement.cycleDomain = cycleDomain->str();
-    measurement.scope = scope->str();
-    measurement.sourceKind = sourceKind->str();
-    measurement.source = source->str();
-    measurement.confidence = confidence->str();
-    result.measurements[key] = std::move(measurement);
+    auto measurement = readMeasurement(
+        key, object->getNumber("value"), object->getString("unit"),
+        object->getString("cycle_domain"), object->getString("scope"),
+        object->getString("source_kind"), object->getString("source"),
+        object->getString("confidence"));
+    if (!measurement)
+      return measurement.takeError();
+    result.measurements[key] = std::move(*measurement);
   }
 
+  return result;
+}
+
+llvm::Expected<MicrobenchmarkProfile>
+MicrobenchmarkProfile::loadFromJSON(const llvm::json::Value &json,
+                                    llvm::StringRef contentForHash) {
+  auto result = parseMeasurements(json);
+  if (!result)
+    return result;
   if (!contentForHash.empty()) {
-    result.contentSha256 = sha256(contentForHash);
+    result->contentSha256 = sha256(contentForHash);
   } else {
     std::string serialized;
     llvm::raw_string_ostream stream(serialized);
     stream << json;
     stream.flush();
-    result.contentSha256 = sha256(serialized);
+    result->contentSha256 = sha256(serialized);
   }
   return result;
 }

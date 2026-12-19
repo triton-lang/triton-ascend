@@ -2087,23 +2087,23 @@
     },
     "simt.grid_stride.indirect_load.fp16.warp_instructions_8.incremental_cost": {
       "description": "Dynamic grid-stride FP16 loaded-index group cost after subtracting separately modeled issue/store resources.",
-      "value": 504.736481,
-      "scope": "56_AIV_num_warps_4_dynamic_grid_stride_rows_16_columns_16",
+      "value": 390.30,
+      "scope": "64_AIV_num_warps_4_dynamic_grid_stride_rows_16_columns_16",
       "unit": "system_cycle",
       "cycle_domain": "SYS_CNT",
       "source_kind": "isolated_microbenchmark",
       "confidence": "medium",
-      "source": "bench_grid_stride_gather_costmodel.py; /data/kaixin/grid_stride_gather_probe_20261004; Q=1,2,4,8 linear resource residual"
+      "source": "bench_grid_stride_gather_costmodel.py; fresh Q=1,2,4,8 profiler sweep at 64 AIV; linear resource residual"
     },
     "simt.grid_stride.indirect_load.fp16.warp_instructions_8.startup_cost": {
       "description": "Route-shared dynamic grid-stride loaded-index initialization residual after kernel-boundary and ordinary resource accounting.",
-      "value": 551.181605,
-      "scope": "56_AIV_num_warps_4_dynamic_grid_stride_rows_16_columns_16",
+      "value": 265.18,
+      "scope": "64_AIV_num_warps_4_dynamic_grid_stride_rows_16_columns_16",
       "unit": "system_cycle",
       "cycle_domain": "SYS_CNT",
       "source_kind": "isolated_microbenchmark",
       "confidence": "medium",
-      "source": "bench_grid_stride_gather_costmodel.py; /data/kaixin/grid_stride_gather_probe_20261004; Q=1,2,4,8 intercept residual"
+      "source": "bench_grid_stride_gather_costmodel.py; fresh Q=1,2,4,8 profiler sweep at 64 AIV; linear intercept residual"
     },
     "simd.grid_stride.dot.fp16.flops_8192.body_cost": {
       "description": "Steady-state cost per independent FP16 16x16x16 dot iteration in an AutoBlockify SIMD dynamic grid-stride shell.",

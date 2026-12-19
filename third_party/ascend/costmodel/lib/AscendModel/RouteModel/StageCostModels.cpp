@@ -30,6 +30,7 @@
 #include <set>
 #include <system_error>
 #include <type_traits>
+#include <utility>
 
 using namespace mlir;
 using namespace mlir::ascend;
@@ -77,15 +78,23 @@ static double selectWarpCurveValue(const std::map<int64_t, double> &curve,
   return selected->second;
 }
 
-/// Resolve occupancy-sensitive SIMT rates for one concrete implementation.
-static StageModeProfile
-resolveModeProfile(const HardwareProfile &hardware,
-                   const StageImplementation &implementation,
-                   bool dependentDotRecurrence) {
-  StageModeProfile resolved =
-      implementation.mode == StageMode::SIMD ? hardware.simd : hardware.simt;
+// Within one evaluation, only the factor and dependent dot recurrence change
+// the rates derived from the same hardware profile.
+using SimtProfileCache = std::map<std::pair<int64_t, bool>, StageModeProfile>;
+
+static const StageModeProfile &resolveModeProfile(
+    const HardwareProfile &hardware, const StageImplementation &implementation,
+    bool dependentDotRecurrence, SimtProfileCache &simtProfiles) {
   if (implementation.mode == StageMode::SIMD)
-    return resolved;
+    return hardware.simd;
+
+  const auto key =
+      std::make_pair(implementation.superblockFactor, dependentDotRecurrence);
+  auto [it, inserted] = simtProfiles.try_emplace(key, hardware.simt);
+  if (!inserted)
+    return it->second;
+
+  StageModeProfile &resolved = it->second;
   resolved.prefixScanWarpCount =
       std::max<int64_t>(1, hardware.baseSimtWarpCount);
 
@@ -4725,6 +4734,7 @@ StageCostEvaluator::evaluate(const StagePartition &partition,
             });
       });
   llvm::StringSet<> stageIds;
+  SimtProfileCache simtProfiles;
 
   for (const LogicalStage &stage : partition.stages) {
     if (stage.id.empty() || !stageIds.insert(stage.id).second)
@@ -4814,10 +4824,11 @@ StageCostEvaluator::evaluate(const StagePartition &partition,
         return llvm::createStringError(std::errc::invalid_argument,
                                        "Stage '%s' has an illegal candidate",
                                        stage.id.c_str());
-      const StageModeProfile modeProfile = resolveModeProfile(
+      const StageModeProfile &modeProfile = resolveModeProfile(
           profile, implementation,
           stage.costModelKind == StageCostModelKind::LoopCarriedRecurrence &&
-              stage.workload.dotFlops > 0.0);
+              stage.workload.dotFlops > 0.0,
+          simtProfiles);
       const LogicalStage executionStage =
           perAivStage(stage, implementation.aivSubblocks);
       const StageMemoryCost fitted = IndirectGatherMemoryCostModel().cost(

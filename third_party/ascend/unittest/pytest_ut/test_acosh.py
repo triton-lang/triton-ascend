@@ -71,3 +71,27 @@ def test_acosh_special(param_list):
     y_cal = torch.zeros(shape, dtype=eval('torch.' + dtype)).npu()
     triton_acosh[ncore, 1, 1](x0, y_cal, xblock, xblock_sub)
     test_common.validate_cmp(dtype, y_cal, y_ref)
+
+
+@pytest.mark.parametrize('dtype', ['float32', 'float16', 'bfloat16'])
+def test_acosh_large_and_invalid_boundaries(dtype):
+    torch_dtype = getattr(torch, dtype)
+    if dtype == 'float16':
+        vals = [
+            -1000.0, -300.0, 0.5, 1.0, 1.5, 100.0, 300.0, 1000.0, 65504.0,
+            float('-inf'),
+            float('inf'),
+            float('nan'), 2.0, 16.0, 256.0, 4096.0
+        ]
+    else:
+        vals = [
+            -1e20, -300.0, 0.5, 1.0, 1.5, 100.0, 1e10, 1e20, 1e30,
+            float('-inf'),
+            float('inf'),
+            float('nan'), 2.0, 16.0, 256.0, 16384.0
+        ]
+    x0 = torch.tensor(vals, dtype=torch_dtype).npu()
+    y_ref = torch.acosh(x0.cpu()).npu()
+    y_cal = torch.empty_like(y_ref)
+    triton_acosh[1, 1, 1](x0, y_cal, x0.shape[0], x0.shape[0])
+    test_common.validate_cmp(dtype, y_cal, y_ref)

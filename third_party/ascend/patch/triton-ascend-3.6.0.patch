@@ -1546,10 +1546,9 @@ index b1dd327bb..c49330d40 100644
  
  @core._tensor_member_fn
 diff --git a/python/triton/runtime/autotuner.py b/python/triton/runtime/autotuner.py
-index 0c4d71049..f3e55b366 100644
 --- a/python/triton/runtime/autotuner.py
 +++ b/python/triton/runtime/autotuner.py
-@@ -5,6 +5,8 @@ import time
+@@ -5,6 +5,8 @@
  import inspect
  import hashlib
  import json
@@ -1558,10 +1557,12 @@ index 0c4d71049..f3e55b366 100644
  from functools import cached_property
  from typing import Dict, Tuple, List, Optional
  
-@@ -16,6 +18,28 @@ from .cache import get_cache_manager, triton_key
+@@ -14,6 +16,28 @@
+ from .driver import driver
+ from .cache import get_cache_manager, triton_key
  from triton._C.libtriton import get_cache_invalidating_env_vars
- 
- 
++
++
 +_autotuning_kernel = ContextVar("triton_autotuning_kernel", default=None)
 +
 +
@@ -1582,12 +1583,10 @@ index 0c4d71049..f3e55b366 100644
 +    backend = make_backend(driver.active.get_current_target())
 +    factory = getattr(backend, "get_exact_request_scope", None)
 +    return nullcontext() if factory is None else factory()
-+
-+
- class Autotuner(KernelInterface):
  
-     def __init__(self, fn, arg_names, configs, key, reset_to_zero, restore_value, pre_hook=None, post_hook=None,
-@@ -126,7 +150,7 @@ class Autotuner(KernelInterface):
+ 
+ class Autotuner(KernelInterface):
+@@ -126,7 +150,7 @@
          return self._do_bench
  
      def _bench(self, *args, config, **meta):
@@ -1596,7 +1595,7 @@ index 0c4d71049..f3e55b366 100644
  
          verbose = knobs.autotuning.print
          if verbose:
-@@ -147,10 +171,11 @@ class Autotuner(KernelInterface):
+@@ -147,10 +171,11 @@
                  config.pre_hook(full_nargs)
              self.pre_hook(full_nargs)
              try:
@@ -1612,7 +1611,7 @@ index 0c4d71049..f3e55b366 100644
              except Exception as e:
                  try:
                      self.post_hook(full_nargs, exception=e)
-@@ -162,7 +187,7 @@ class Autotuner(KernelInterface):
+@@ -162,7 +187,7 @@
  
          try:
              return self.do_bench(kernel_call, quantiles=(0.5, 0.2, 0.8))
@@ -1621,7 +1620,20 @@ index 0c4d71049..f3e55b366 100644
              if verbose:
                  print(f"Autotuning failed with {e}")
              return [float("inf"), float("inf"), float("inf")]
-@@ -249,10 +274,11 @@ class Autotuner(KernelInterface):
+@@ -211,6 +236,12 @@
+ 
+     def run(self, *args, **kwargs):
+         self.nargs = dict(zip(self.arg_names, args))
++        try:
++            return self._run_impl(*args, **kwargs)
++        finally:
++            self.nargs = None
++
++    def _run_impl(self, *args, **kwargs):
+         used_cached_result = True
+         if len(self.configs) > 1:
+             all_args = {**self.nargs, **kwargs}
+@@ -249,12 +280,12 @@
          if config.pre_hook is not None:
              full_nargs = {**self.nargs, **kwargs, **config.all_kwargs()}
              config.pre_hook(full_nargs)
@@ -1630,32 +1642,44 @@ index 0c4d71049..f3e55b366 100644
 -            **kwargs,
 -            **config.all_kwargs(),
 -        )
+-        self.nargs = None
 +        with _autotune_scope(self.base_fn):
 +            ret = self.fn.run(
 +                *args,
 +                **kwargs,
 +                **config.all_kwargs(),
 +            )
-         self.nargs = None
          return ret
-@@ -288,11 +314,12 @@ class Autotuner(KernelInterface):
+ 
+     def prune_configs(self, kwargs: Dict) -> List[Config]:
+@@ -286,15 +317,18 @@
+ 
+     def warmup(self, *args, **kwargs):
          self.nargs = dict(zip(self.arg_names, args))
-         ret = []
-         for autotune_config in self.prune_configs(kwargs):
+-        ret = []
+-        for autotune_config in self.prune_configs(kwargs):
 -            ret.append(self.fn.warmup(
 -                *args,
 -                **kwargs,
 -                **autotune_config.all_kwargs(),
 -            ))
-+            with _autotune_scope(self.base_fn), _exact_request_scope():
-+                ret.append(self.fn.warmup(
-+                    *args,
-+                    **kwargs,
-+                    **autotune_config.all_kwargs(),
-+                ))
-         self.nargs = None
-         return ret
+-        self.nargs = None
+-        return ret
++        try:
++            ret = []
++            for autotune_config in self.prune_configs(kwargs):
++                with _autotune_scope(self.base_fn), _exact_request_scope():
++                    ret.append(self.fn.warmup(
++                        *args,
++                        **kwargs,
++                        **autotune_config.all_kwargs(),
++                    ))
++            return ret
++        finally:
++            self.nargs = None
  
+ 
+ class Config:
 diff --git a/python/triton/runtime/cache.py b/python/triton/runtime/cache.py
 index 0442f00e6..3553931de 100644
 --- a/python/triton/runtime/cache.py

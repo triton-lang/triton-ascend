@@ -225,6 +225,9 @@ def test_costmodel_gate_before_layout(monkeypatch, resolve_costmodel_warps, mode
 
     assert compiler._select_simd_simt_route(mod, metadata, opt) == "backend_default"
     assert opt.auto_simt_scope_mode == mode
+    assert opt.compile_mode == "simd_simt"
+    filtered = mode != "off" and expected is None
+    assert metadata["compile_mode"] == ("simd_simt_template" if filtered else "simd_simt")
     assert metadata["auto_simt_scope_mode"] == ("off" if expected is None else mode)
     assert metadata["num_warps"] == (32 if expected is None else expected)
     assert calls == ([] if expected is None else [

@@ -1675,6 +1675,7 @@ def _select_simd_simt_route(mod, metadata, opt):
                                                                    num_warps_explicit=opt.num_warps_explicit)
         if num_warps is None:
             metadata["auto_simt_scope_mode"] = "off"
+            metadata["compile_mode"] = _DEFAULT_COMPILE_MODE
             return "backend_default"
         metadata["num_warps"] = num_warps
 
@@ -1701,7 +1702,10 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=True):
     route_neutral_ttir = str(mod)
     cpp_decision = _select_simd_simt_route(mod, metadata, opt)
     cpp_all_simt = cpp_decision == "all_simt_only"
-    if metadata["compile_mode"] == "simd_simt" and (cpp_all_simt or ascend.ir.is_whole_body_void_simt_scope(mod)):
+    # A classification miss changes the lowering default, but explicit SIMT
+    # scopes still require the originally requested mixed-mode ABI.
+    scope_mode = opt.compile_mode if cpp_decision == "backend_default" else metadata["compile_mode"]
+    if scope_mode == "simd_simt" and (cpp_all_simt or ascend.ir.is_whole_body_void_simt_scope(mod)):
         # The native Route Model selected pure SIMT (or the kernel body is a
         # single void SIMT scope). Carry TTIR forward to the pure-SIMT compiler;
         # the npubin stage dispatches on metadata["force_simt_only"].
@@ -1751,10 +1755,11 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=True):
     # A hand-written mixed kernel already owns its scope boundary, so no Route
     # Model pass runs to attach the requested factor. Publish the same local
     # scope ABI here; automatic routes attach it during C++ materialization.
-    if cpp_decision == "backend_default" and metadata["compile_mode"] == "simd_simt":
+    if cpp_decision == "backend_default" and scope_mode == "simd_simt":
         manual_scope_factor = max(1, int(getattr(opt, "superblock_factor", None) or 1))
         manual_scope_count = ascend.ir.set_simt_scope_superblock_factor(mod, manual_scope_factor)
         if manual_scope_count:
+            metadata["compile_mode"] = scope_mode
             metadata["auto_simt_scope_superblock_factor"] = manual_scope_factor
             metadata["manual_simt_scope_count"] = manual_scope_count
 

@@ -376,11 +376,22 @@ def _bind_ordinary_launch(fn, backend, jit_tail):
     names = tuple(fn.arg_names)
     original_policy = backend.use_alignment_specialization
     original_binder = None
-    lookup = None
     plans = {}
+    from struct import pack
+    from torch import Tensor
+
+    def _hashable(value):
+        kind = type(value)
+        if kind is Tensor:
+            return ("t", id(value))
+        if kind is float:
+            return ("f", pack("d", value))
+        if kind in (int, bool, str, type(None)):
+            return value
+        return ("o", id(value))
 
     def launch(args, kwargs, grid, warmup, device, stream, **continuation):
-        nonlocal lookup, original_binder
+        nonlocal original_binder
         if warmup or continuation or backend.use_alignment_specialization is not original_policy:
             return jit_tail(args, kwargs, grid, warmup, device, stream, **continuation)
         kernels, keys, _, _, binder = fn.device_caches[device]
@@ -388,6 +399,9 @@ def _bind_ordinary_launch(fn, backend, jit_tail):
             original_binder = binder
         elif binder is not original_binder:
             return jit_tail(args, kwargs, grid, False, device, stream)
+        form = (len(args), tuple(kwargs), tuple(_hashable(v)
+                                                for v in args), tuple(_hashable(v) for v in kwargs.values()))
+        lookup = plans.get(form)
         hit = lookup(args, kwargs, kernels) if lookup is not None else None
         if hit is not None:
             kernel, values = hit
@@ -404,12 +418,10 @@ def _bind_ordinary_launch(fn, backend, jit_tail):
         key = jit.compute_cache_key(keys, specialization, options)
         kernel = kernels.get(key)
         if kernel is not None:
-            form = (key, len(args), tuple(kwargs))
             if form not in plans:
-                if len(plans) == 8:
+                if len(plans) == 16:
                     plans.clear()
                 plans[form] = _make_warm_binding(fn, backend, binder, args, kwargs, bound, specialization, options, key)
-            lookup = plans[form]
         return jit_tail(args, kwargs, grid, False, device, stream, bound=bound, specialization=specialization,
                         raw_options=options, memory_key=key, prepared=kernel)
 

@@ -477,9 +477,9 @@ def copy_ub_to_ub(src, dst, *, _semantic=None):
     and satisfy backend alignment constraints. Overlapping copies do not have
     memmove semantics; use disjoint source/destination regions.
     """
-    from .scope import _check_not_in_simd
+    from .scope import _check_not_in_vf
 
-    _check_not_in_simd("tla.copy_ub_to_ub", _semantic)
+    _check_not_in_vf("tla.copy_ub_to_ub", _semantic)
     _ub_pair(src, dst, "tla.copy_ub_to_ub")
     _compatible_shape(dst.shape, src.shape, "tla.copy_ub_to_ub")
     _semantic.builder.create_tla_copy(src.handle, dst.handle, {})
@@ -745,12 +745,14 @@ def copy_l1_to_l0(src, dst, params=None, _semantic=None):
     Logical L0A is ``[M,K]`` and L0B is ``[K,N]``. Physical L0A/L0B is
     ``[K/C0,MN/16,16,C0]``. Both physical endpoints must have inner dimensions
     ``(16, C0)``, where ``C0=32/sizeof(dtype)``: 16 for float16/bfloat16 and
-    8 for float32. Partial or oversized inner fractals are rejected,
+    8 for float32 and 32 for int8. Partial or oversized inner fractals are rejected,
     including when ``is_transpose=True``.
-    Both endpoints must have the same float16, bfloat16 or float32 dtype.
-    K and effective M/N must be multiples of 16. No rounding or zero fill
-    is performed. NPUIR interprets source transpose and layout hints, checks
-    matrix compatibility and performs any required layout conversion.
+    Both endpoints must have the same float16, bfloat16, float32 or int8 dtype.
+    On Ascend950, int8 uses one complete 32-aligned K tile. Transposed copies
+    to L0A require M aligned to 32. Non-transposed copies to L0B require N
+    aligned to 32. No rounding or zero fill is performed. NPUIR interprets
+    source transpose and layout hints, checks matrix compatibility and performs
+    any required layout conversion.
 
     .. note::
         Emit in ``tla.scope.cube()``. Use ``tla.subview`` for matrix origins
@@ -769,8 +771,8 @@ def copy_l1_to_l0(src, dst, params=None, _semantic=None):
     _route(src, dst, (("l1", "l0a"), ("l1", "l0b")))
     p = _params(params, CopyL1ToL0Params)
     transpose = _boolean(p.is_transpose, "is_transpose")
-    if src.dtype != dst.dtype or src.dtype not in (float16, bfloat16, float32):
-        raise TypeError("copy_l1_to_l0 requires matching float16, bfloat16 or float32 types")
+    if src.dtype != dst.dtype or src.dtype not in (float16, bfloat16, float32, int8):
+        raise TypeError("copy_l1_to_l0 requires matching float16, bfloat16, float32 or int8 types")
     c0 = 256 // src.dtype.primitive_bitwidth
     for view in (src, dst):
         if len(view.shape) not in (2, 4):
@@ -897,6 +899,22 @@ def copy_l0c_to_l1(src, dst, params=None, _semantic=None):
     """
     _route(src, dst, (("l0c", "l1"), ))
     _fixpipe(src, dst, _params(params, FixpipeL0C2L1Params), _semantic)
+
+
+@builtin
+def dcci(buf, *, entire=False, _semantic=None):
+    """Clean and invalidate the scalar DCache for a GM or UB buffer.
+
+    By default this affects the line containing the buffer's first element;
+    ``entire=True`` affects all lines of that cache. This performs no pipe or
+    cross-core synchronization. Order producers and consumers explicitly.
+    """
+    from .scope import _check_not_in_vf
+    _check_not_in_vf("tla.dcci", _semantic)
+    buf = _unwrap_if_constexpr(buf)
+    if not isinstance(buf, buffer) or buf.space not in ("gm", "ub"):
+        raise TypeError("dcci expects a GM or UB buffer")
+    _semantic.builder.create_tla_dcci(buf.handle, _boolean(entire, "entire"))
 
 
 @builtin

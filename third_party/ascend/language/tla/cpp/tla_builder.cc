@@ -28,6 +28,7 @@
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
 #include "bishengir/Dialect/HIVM/Utils/Utils.h"
 #include "bishengir/Dialect/HIVMAVE/IR/HIVMAVE.h"
+#include "bishengir/Dialect/MemRefExt/IR/MemRefExt.h"
 #include "bishengir/Dialect/Scope/IR/Scope.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -118,6 +119,21 @@ Value predicateByteView(TLABuilder &self, Value ptr, Value byteOffset) {
   auto bitsTy = MemRefType::get(
       {256}, b.getI1Type(), MemRefLayoutAttrInterface{}, ty.getMemorySpace());
   return self.create<memref::ViewOp>(bitsTy, ptr, byteOffset, ValueRange{});
+}
+
+// Threshold: a compile-time int stays an attribute so it folds to an
+// immediate; a runtime scalar is forwarded as an i32 value.
+std::pair<IntegerAttr, Value> getPBarrierThreshold(TLABuilder &self,
+                                                   const py::object &value) {
+  auto &b = self.getBuilder();
+  if (py::isinstance<py::int_>(value) && !py::isinstance<py::bool_>(value)) {
+    auto threshold = value.cast<int32_t>();
+    return {b.getI32IntegerAttr(threshold), Value{}};
+  }
+  auto v = value.cast<Value>();
+  if (!v.getType().isInteger(32))
+    throw std::invalid_argument("pbarrier threshold must be an i32 scalar");
+  return {IntegerAttr{}, v};
 }
 
 // Core type of the enclosing TLA core-mode scope, defaulting to the AIV
@@ -515,6 +531,46 @@ Value applySimdMode(TLABuilder &self, Value result, Value mask,
       .getResult();
 }
 
+void loadTlaDialects(MLIRContext &context) {
+  context.getOrLoadDialect<bishengir::memref_ext::MemRefExtDialect>();
+}
+
+bool isSsbufMemRef(Type type) {
+  auto memref = dyn_cast<MemRefType>(type);
+  return memref &&
+         hivm::getOptionalHIVMAddressSpace(memref) == hivm::AddressSpace::SSBUF;
+}
+
+SmallVector<Value> zeroIndices(TLABuilder &self, Value memref) {
+  Value zero = self.create<arith::ConstantIndexOp>(0);
+  return SmallVector<Value>(cast<MemRefType>(memref.getType()).getRank(), zero);
+}
+
+Value createScalarAtomic(TLABuilder &self, const std::string &kind, Value dest,
+                         const std::vector<Value> &values, bool isUnsigned) {
+  auto indices = zeroIndices(self, dest);
+  if (kind == "cas") {
+    if (values.size() != 2)
+      throw std::invalid_argument("atomic_cas requires 2 scalar operands");
+    return self.create<hivm::ScalarAtomicCasOp>(dest, values[0], values[1],
+                                                indices);
+  }
+  if (values.size() != 1)
+    throw std::invalid_argument("atomic_" + kind +
+                                " requires 1 scalar operand");
+  Value val = values.front();
+  if (kind == "xchg")
+    return self.create<hivm::ScalarAtomicXchgOp>(dest, val, indices,
+                                                 isUnsigned);
+  if (kind == "add")
+    return self.create<hivm::ScalarAtomicAddOp>(dest, val, indices, isUnsigned);
+  if (kind == "max")
+    return self.create<hivm::ScalarAtomicMaxOp>(dest, val, indices, isUnsigned);
+  if (kind == "min")
+    return self.create<hivm::ScalarAtomicMinOp>(dest, val, indices, isUnsigned);
+  throw std::invalid_argument("unsupported scalar atomic kind: " + kind);
+}
+
 struct TLAKernelFeatures {
   bool hasIntraCoreSync = false;
   bool hasCrossCoreSync = false;
@@ -536,7 +592,9 @@ TLAKernelFeatures getTLAKernelFeatures(ModuleOp module) {
             hivm::GetBufOp, hivm::RlsBufOp>(op);
     features.hasCrossCoreSync |=
         isa<hivm::SyncBlockOp, hivm::SyncBlockSetOp, hivm::SyncBlockWaitOp,
-            hivm::SyncIntraBlockSetOp, hivm::SyncIntraBlockWaitOp>(op);
+            hivm::SyncIntraBlockSetOp, hivm::SyncIntraBlockWaitOp,
+            hivm::PBarrierArriveOp, hivm::PBarrierWaitOp,
+            hivm::PBarrierTryWaitOp>(op);
     features.hasMultiBuffer |=
         isa<annotation::MarkOp>(op) && op->hasAttr(hivm::MultiBufferAttr::name);
     features.usesPipeline |=
@@ -564,6 +622,8 @@ void init_tla_builder(py::module &&m) {
       .def_readonly("has_multi_buffer", &TLAKernelFeatures::hasMultiBuffer)
       .def_readonly("uses_pipeline", &TLAKernelFeatures::usesPipeline)
       .def_readonly("pipeline_preload", &TLAKernelFeatures::pipelinePreload);
+  m.attr("_PBARRIER_STRIDE") = hivm::CreatePBarriersOp::kDefaultStride;
+  m.def("load_tla_dialects", &loadTlaDialects, py::arg("context"));
   m.def("get_tla_kernel_features", &getTLAKernelFeatures, py::arg("module"));
   m.def("lower_tla_sync_all", &lowerTlaSyncAll, py::arg("module"));
   py::class_<TLABuilder, AscendNPUIROpBuilder>(
@@ -646,6 +706,35 @@ void init_tla_builder(py::module &&m) {
             createBufferSync<hivm::RlsBufOp>(self, buf_id, pipe, nonblocking);
           },
           py::arg("buf_id"), py::arg("pipe"), py::arg("nonblocking") = false)
+      // The Python builtin selects a single slot before emitting the HIVM op.
+      .def(
+          "create_tla_pbarrier_arrive",
+          [](TLABuilder &self, Value barriers) {
+            self.create<hivm::PBarrierArriveOp>(
+                barriers, self.create<arith::ConstantIndexOp>(0));
+          },
+          py::arg("barriers"))
+      .def(
+          "create_tla_pbarrier_wait",
+          [](TLABuilder &self, Value barriers,
+             const py::object &threshold) {
+            auto [attr, value] = getPBarrierThreshold(self, threshold);
+            self.create<hivm::PBarrierWaitOp>(
+                barriers, self.create<arith::ConstantIndexOp>(0), attr, value);
+          },
+          py::arg("barriers"), py::arg("threshold"))
+      .def(
+          "create_tla_pbarrier_try_wait",
+          [](TLABuilder &self, Value barriers,
+             const py::object &threshold) -> Value {
+            auto [attr, value] = getPBarrierThreshold(self, threshold);
+            return self
+                .create<hivm::PBarrierTryWaitOp>(
+                    self.getBuilder().getI1Type(),
+                    barriers, self.create<arith::ConstantIndexOp>(0), attr, value)
+                .getResult();
+          },
+          py::arg("barriers"), py::arg("threshold"))
       // SIMD vector-register ops (AVE dialect, ave.hir.*).
       .def(
           "create_simd_vgatherb",
@@ -804,6 +893,25 @@ void init_tla_builder(py::module &&m) {
           },
           py::arg("ptr"), py::arg("indices"), py::arg("elem_tag"),
           py::arg("lanes"), py::arg("dist"))
+      .def("create_simd_vld2",
+           [](TLABuilder &self, Value ptr, std::vector<Value> indices,
+              py::object elem, int32_t lanes, const std::string &dist) {
+             auto *ctx = self.getBuilder().getContext();
+             auto distEnum = hivmave::symbolizeLoadDist(dist);
+             auto elemTy = resolveSimdElementType(ctx, elem);
+             bool b16 = dist == "DINTLV_B16" && lanes == 128 &&
+                        (elemTy.isF16() || elemTy.isBF16() || elemTy.isInteger(16));
+             bool b32 = dist == "DINTLV_B32" && lanes == 64 &&
+                        (elemTy.isF32() || elemTy.isInteger(32));
+             if (!distEnum || indices.size() != 1 || !(b16 || b32))
+               throw std::invalid_argument(
+                   "vld2 requires one index and matching full-width DINTLV data");
+             auto ty = VectorType::get({lanes}, elemTy);
+             auto op = self.create<hivmave::VFLoadOp>(
+                 ty, ty, hivmave::LoadDistAttr::get(ctx, *distEnum), ptr,
+                 ValueRange(toIndexValues(self, indices)));
+             return std::make_pair(op.getResult(0), op.getResult(1));
+           })
       .def(
           "create_simd_vsts",
           [](TLABuilder &self, Value &ptr, std::vector<Value> &indices,
@@ -1127,6 +1235,29 @@ void init_tla_builder(py::module &&m) {
             return op.getResult();
           },
           py::arg("vector"), py::arg("mask"), py::arg("kind"))
+      .def(
+          "create_simd_ave_histv2",
+          [](TLABuilder &self, const std::string &kind, Value acc, Value src,
+             Value mask, int64_t bin) -> Value {
+            // Operand shapes and types, including the 0/1 bin selector, are
+            // validated by the Python frontend. The instruction writes back to
+            // the accumulator register, modelled like the other accumulate
+            // ops: `acc` is only read and the updated counters are the result,
+            // so the result type matches `acc`.
+            if (kind == "dhistv2")
+              return self
+                  .create<hivmave::VFDHistV2Op>(acc.getType(), acc, src, mask,
+                                                static_cast<uint32_t>(bin))
+                  .getRes();
+            if (kind == "chistv2")
+              return self
+                  .create<hivmave::VFCHistV2Op>(acc.getType(), acc, src, mask,
+                                                static_cast<uint32_t>(bin))
+                  .getRes();
+            throw std::invalid_argument("unknown AVE histogram kind: " + kind);
+          },
+          py::arg("kind"), py::arg("acc"), py::arg("src"), py::arg("mask"),
+          py::arg("bin"))
       .def(
           "create_simd_ave_vcpadd",
           [](TLABuilder &self, Value src, Value mask) -> Value {
@@ -1584,6 +1715,11 @@ void init_tla_builder(py::module &&m) {
                      ? Attribute{}
                      : hivm::AddressSpaceAttr::get(ctx, *memorySpace));
            })
+      .def("create_tla_simt_pointer",
+           [](TLABuilder &self, Value source, Type pointerType) -> Value {
+             return self.create<UnrealizedConversionCastOp>(pointerType, source)
+                 .getResult(0);
+           })
       .def("create_tla_alloc",
            [](TLABuilder &self, Type type) -> Value {
              auto memrefType = dyn_cast<MemRefType>(type);
@@ -1592,11 +1728,22 @@ void init_tla_builder(py::module &&m) {
                    "TLA alloc requires a static memref");
              return self.create<memref::AllocOp>(memrefType).getResult();
            })
+      .def("create_tla_reinterpret",
+           [](TLABuilder &self, Value source, Type type) -> Value {
+             return self
+                 .create<UnrealizedConversionCastOp>(TypeRange{type},
+                                                     ValueRange{source})
+                 .getResult(0);
+           })
+      .def("create_tla_atomic", &createScalarAtomic)
       .def("create_tla_load_scalar",
-           [](TLABuilder &self, Value source, bool bypassDCache) {
-             Value zero = self.create<arith::ConstantIndexOp>(0);
-             SmallVector<Value> indices(
-                 cast<MemRefType>(source.getType()).getRank(), zero);
+           [](TLABuilder &self, Value source, bool bypassDCache) -> Value {
+             auto indices = zeroIndices(self, source);
+             if (isSsbufMemRef(source.getType()))
+               return self
+                   .create<bishengir::memref_ext::LoadOp>(
+                       source, ValueRange(indices), /*volatile_=*/true)
+                   .getResult();
              auto load = self.create<memref::LoadOp>(source, ValueRange(indices));
              if (bypassDCache)
                load->setAttr(hivm::kDisableDCacheAttr,
@@ -1605,9 +1752,12 @@ void init_tla_builder(py::module &&m) {
            })
       .def("create_tla_store_scalar",
            [](TLABuilder &self, Value dest, Value value, bool bypassDCache) {
-             Value zero = self.create<arith::ConstantIndexOp>(0);
-             SmallVector<Value> indices(
-                 cast<MemRefType>(dest.getType()).getRank(), zero);
+             auto indices = zeroIndices(self, dest);
+             if (isSsbufMemRef(dest.getType())) {
+               self.create<bishengir::memref_ext::StoreOp>(
+                   value, dest, ValueRange(indices), /*volatile_=*/true);
+               return;
+             }
              auto store =
                  self.create<memref::StoreOp>(value, dest, ValueRange(indices));
              if (bypassDCache)
@@ -1638,6 +1788,37 @@ void init_tla_builder(py::module &&m) {
             self.create<hivm::VBrcOp>(TypeRange{}, value, dst);
           },
           py::arg("dst"), py::arg("value"))
+      .def("create_hivm_sort_pairs",
+           [](TLABuilder &self, Value scores, Value indices, Value dst,
+              Value scratch) {
+             auto &builder = self.getBuilder();
+             if (enclosingCoreType(builder) != hivm::TCoreType::VECTOR)
+               throw std::invalid_argument("sort_pairs requires vector core");
+             Block *block = builder.getInsertionBlock();
+             for (Operation *op = block ? block->getParentOp() : nullptr; op;
+                  op = op->getParentOp()) {
+               if (op->hasAttr("hivm.vector_function") ||
+                   op->hasAttr("hivm.vf_mode") || op->hasAttr("vector_mode"))
+                 throw std::invalid_argument(
+                     "sort_pairs must be outside SIMD/SIMT scopes");
+             }
+             self.create<hivm::VSortPairsOp>(scores, indices, dst, scratch);
+           },
+           py::arg("scores"), py::arg("indices"), py::arg("dst"),
+           py::arg("scratch"))
+      .def(
+          "create_hivm_vbs32",
+          [](TLABuilder &self, Value scores, Value indices, Value dst) {
+            self.create<hivm::VBS32Op>(scores, indices, dst);
+          },
+          py::arg("scores"), py::arg("indices"), py::arg("dst"))
+      .def(
+          "create_hivm_merge_sort",
+          [](TLABuilder &self, Value src, Value dst, int64_t runSize) {
+            self.create<hivm::MergeSortOp>(
+                src, dst, self.getBuilder().getI64IntegerAttr(runSize));
+          },
+          py::arg("src"), py::arg("dst"), py::arg("run_size"))
       .def("create_tla_pointer_view",
            [](TLABuilder &self, Value source, Value linear, Type resultType,
               const std::vector<py::object> &sizes,
@@ -1816,10 +1997,11 @@ void init_tla_builder(py::module &&m) {
                  space(dstType).getAddressSpace() != hivm::AddressSpace::L0B))
               throw py::value_error("copy_l1_to_l0 requires L1 to L0A/L0B");
             Type elem = srcType.getElementType();
+            const bool int8 = elem.isInteger(8);
             if (elem != dstType.getElementType() ||
-                !(elem.isF16() || elem.isBF16() || elem.isF32()))
+                !(elem.isF16() || elem.isBF16() || elem.isF32() || int8))
               throw py::type_error(
-                  "copy_l1_to_l0 requires matching f16/bf16/f32");
+                  "copy_l1_to_l0 requires matching f16/bf16/f32/i8");
             int64_t c0 = 256 / srcType.getElementTypeBitWidth();
             for (auto type : {srcType, dstType}) {
               if (!type.hasStaticShape() ||
@@ -1841,6 +2023,17 @@ void init_tla_builder(py::module &&m) {
               op.erase();
               throw py::value_error(
                   "copy_l1_to_l0 K and M/N must be multiples of 16");
+            }
+            if (int8) {
+              const bool transposesFractals =
+                  isTransposed ? op.isToL0A() : op.isToL0B();
+              if (k % 32 || (transposesFractals && mn % 32)) {
+                op.erase();
+                throw py::value_error(
+                    "int8 copy_l1_to_l0 requires 32-aligned K, 32-aligned M "
+                    "for transposed L0A, and 32-aligned N for non-transposed "
+                    "L0B");
+              }
             }
           },
           py::arg("src"), py::arg("dst"), py::arg("is_transposed") = false)
@@ -1875,6 +2068,15 @@ void init_tla_builder(py::module &&m) {
              return self
                  .create<hivm::GetSubBlockIdxOp>(self.getBuilder().getI64Type())
                  .getResult();
+           })
+      .def("create_tla_dcci",
+           [](TLABuilder &self, Value buffer, bool entire) {
+             bool ub = hivm::getOptionalHIVMAddressSpace(buffer.getType()) ==
+                       hivm::AddressSpace::UB;
+             self.create<hivm::DCCIOp>(
+                 entire ? hivm::DCCIMode::ALL_CACHE_LINES
+                        : hivm::DCCIMode::SINGLE_CACHE_LINE,
+                 ub ? hivm::DataCacheKind::UB : hivm::DataCacheKind::OUT, buffer);
            })
       .def("create_tla_set_ctrl",
            [](TLABuilder &self, bool enable, int64_t idx) {
@@ -1966,7 +2168,8 @@ void init_tla_builder(py::module &&m) {
           [](TLABuilder &self, Value a, Value b, Value c, bool init_condition,
              int64_t real_m, int64_t real_k, int64_t real_n, bool transposeA,
              bool transposeB, std::optional<int32_t> unitFlagCtrl,
-             std::optional<int64_t> unitFlagGroupId) {
+             std::optional<int64_t> unitFlagGroupId,
+             std::optional<Value> perChannelBias) {
             auto &builder = self.getBuilder();
             auto loc = self.getLastLoc();
             auto init = builder.create<arith::ConstantOp>(
@@ -1978,7 +2181,7 @@ void init_tla_builder(py::module &&m) {
             auto bTrans = transposeB ? builder.getUnitAttr() : UnitAttr{};
             auto op = self.create<hivm::MmadL1Op>(
                 TypeRange{}, a, b, init, m, k, n, c,
-                /*per_channel_bias=*/Value{}, /*a_transpose=*/aTrans,
+                perChannelBias.value_or(Value{}), /*a_transpose=*/aTrans,
                 /*b_transpose=*/bTrans, /*enable_HF32=*/UnitAttr{},
                 /*enable_I4=*/UnitAttr{});
             setUnitFlagAttrs(builder, op, unitFlagCtrl, unitFlagGroupId);
@@ -1987,7 +2190,8 @@ void init_tla_builder(py::module &&m) {
           py::arg("real_m"), py::arg("real_k"), py::arg("real_n"),
           py::arg("transpose_a") = false, py::arg("transpose_b") = false,
           py::arg("unit_flag_ctrl") = std::nullopt,
-          py::arg("unit_flag_group_id") = std::nullopt)
+          py::arg("unit_flag_group_id") = std::nullopt,
+          py::arg("per_channel_bias") = std::nullopt)
       .def(
           "create_hivm_mmadl0",
           [](TLABuilder &self, Value a, Value b, Value c,
@@ -2068,8 +2272,8 @@ void init_tla_builder(py::module &&m) {
           "create_hivm_load_mx_scale",
           [](TLABuilder &self, Value src, Value dst, bool isTransposed) {
             checkDmaBuffers(src, dst);
-            self.create<hivm::LoadMXScaleOp>(TypeRange{}, src, dst,
-                                             isTransposed);
+            self.create<hivm::LoadMXScaleOp>(
+                TypeRange{}, src, dst, isTransposed, /*pre_alloc=*/UnitAttr{});
           },
           py::arg("src"), py::arg("dst"), py::arg("is_transposed") = false)
       .def("create_scope_op",

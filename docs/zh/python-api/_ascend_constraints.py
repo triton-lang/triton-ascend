@@ -1415,10 +1415,11 @@ CONSTRAINTS = {
     },
     f"{_TLA_PREFIX}.simd.vci": {
         "constraints": [
-            "固定为 ``int32`` / 64 lane。",
-            "``base`` 可以是编译期 int32，或标量 int32 tensor。",
+            "``dtype`` 支持 ``tl.int32``（默认，64 个元素）和 ``tl.int16``（128 个元素）。",
+            "``base`` 为该类型范围内的编译期整数或同类型标量 tensor。",
         ],
-        "example": "simd_const",
+        "example":
+        "simd_const",
     },
     f"{_TLA_PREFIX}.simd.pge": {
         "constraints": [

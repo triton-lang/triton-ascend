@@ -45,6 +45,7 @@ API                           AVE op
 ``vabsdif`` / ``vexpdif``     ``ave.hir.vabs_diff`` / ``ave.hir.vexpdif``
 ``vdup`` / ``vdups``          ``ave.hir.broadcast`` (masked ``vdups``)
 ``vdupv``                     ``ave.hir.vector_broadcast`` (lowest/highest lane)
+``vci``                       ``ave.hir.vci`` (64 int32 or 128 int16 indices)
 ``ppack`` / ``punpack``        ``ave.hir.preg.pack`` / ``ave.hir.preg.unpack``
 ``pintlv`` / ``pdintlv``       ``ave.hir.preg.interleave`` / ``ave.hir.preg.deinterleave``
 ``vselr``                     ``ave.hir.vselr`` (bitwise register gather)
@@ -97,7 +98,7 @@ import enum
 
 import triton.language as tl
 from .core import buffer, buffer_access, vector, vector_type
-from triton.language.core import builtin, tensor, _unwrap_if_constexpr
+from triton.language.core import builtin, int32, tensor, _unwrap_if_constexpr
 
 from . import simd_semantic as ss
 
@@ -3314,29 +3315,30 @@ def vreduce_min(regs, _semantic=None) -> vector:
 
 
 @builtin
-def vci(base, _semantic=None) -> vector:
+def vci(base, dtype=int32, _semantic=None) -> vector:
     """
     Lane-index register: lane ``i`` holds ``base + i`` (``ave.hir.vci``).
 
-    The AVE VCI lowering supports i8/i16/i32/f16/f32 element widths; this
-    interface fixes the element type to i32 with 64 lanes (2048 bits).  The
-    ``base`` is either a Python int / constexpr (lowered to an ``arith.constant
-    i32``) or a scalar i32 tensor (e.g. ``tl.program_id(0) * 64``).
+    To avoid wraparound, ensure that the last index fits in ``dtype``.
 
-    :param base: starting index for lane 0
+    :param base: starting index for lane 0, either a compile-time integer
+        representable in ``dtype`` or a scalar tensor of exactly that dtype.
+    :param dtype: ``tl.int32`` (default, 64 lanes) or ``tl.int16`` (128 lanes).
     """
+    dtype = _unwrap_if_constexpr(dtype)
+    if not isinstance(dtype, tl.dtype) or dtype not in (tl.int16, tl.int32):
+        raise ValueError("vci dtype must be tl.int16 or tl.int32")
     base = _unwrap_if_constexpr(base)
     if isinstance(base, tensor):
-        if base.type.is_block() or base.dtype != tl.int32:
-            raise TypeError("vci base must be a scalar int32")
-        base_handle = base.handle
-    else:
-        if type(base) is not int or not -(2**31) <= base < 2**31:
-            raise ValueError("vci base must be a compile-time int32 or scalar int32 tensor")
-        base_handle = _semantic.builder.create_simd_scalar("i32", float(base))
-    lanes = _lanes_for("i32")
-    handle = _semantic.builder.create_simd_vci(base_handle, "i32", lanes, False)
-    return vector(handle, vector_type(lanes, tl.int32))
+        if base.type.is_block() or base.dtype != dtype:
+            raise TypeError(f"vci base must be a scalar {dtype}")
+    elif type(base) is not int:
+        raise ValueError(f"vci base must be a compile-time {dtype} or scalar {dtype} tensor")
+    tag = _elem_tag(dtype)
+    base_handle = _make_scalar(base, dtype, tag, "vci", _semantic)
+    lanes = _lanes_for(tag)
+    handle = _semantic.builder.create_simd_vci(base_handle, tag, lanes, False)
+    return vector(handle, vector_type(lanes, dtype))
 
 
 @builtin

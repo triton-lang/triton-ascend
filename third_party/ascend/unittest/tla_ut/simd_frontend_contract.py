@@ -618,6 +618,23 @@ def test_phase1_extended_ops_use_expected_builder_calls():
             call(_Semantic())
 
 
+@pytest.mark.parametrize("dtype", [tl.uint16, tl.uint32, tl.int8, tl.int64, tl.float16, tl.int1])
+def test_vci_rejects_unsupported_dtypes(dtype):
+    with pytest.raises(ValueError, match="vci dtype"):
+        simd.vci(0, dtype=dtype, _semantic=_Semantic())
+
+
+@pytest.mark.parametrize("dtype,limit", [(tl.int16, 2**15), (tl.int32, 2**31)])
+def test_vci_rejects_invalid_bases(dtype, limit):
+    for value in (-limit - 1, limit, True, 1.0):
+        with pytest.raises(ValueError, match="vci"):
+            simd.vci(value, dtype=dtype, _semantic=_Semantic())
+    other = tl.int32 if dtype == tl.int16 else tl.int16
+    for ty in (other, tl.block_type(dtype, [1])):
+        with pytest.raises(TypeError, match="vci base"):
+            simd.vci(tl.tensor(_Handle(ty), ty), dtype=dtype, _semantic=_Semantic())
+
+
 def test_vdup_uses_masked_broadcast_with_tla_lane_convention():
     sem = _Semantic()
     simd.vdup(1.0, tl.float32, _semantic=sem)

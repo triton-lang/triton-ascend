@@ -15,8 +15,9 @@ def simd_const_example(O_ptr, N: tl.constexpr):
         # vfull：显式指定 lane 数。
         ones = tla.simd.vfull(1.0, tl.float32, 64)
 
-        # vci：lane i 的值为 base + i，固定 int32 / 64 lane。
-        index = tla.simd.vci(0)
+        # vci 在第 i 个位置生成 base + i。
+        index = tla.simd.vci(0)  # int32，0 到 63
+        index16 = tla.simd.vci(0, dtype=tl.int16)  # int16，0 到 127
 
         # pge：前 n 个 lane 为真。
         prefix = tla.simd.pge(32, 64)

@@ -1267,6 +1267,24 @@ CONSTRAINTS = {
     # ------------------------------------------------------------------
     # SIMD conversion / layout
     # ------------------------------------------------------------------
+    f"{_TLA_PREFIX}.simd.vunpack": {
+        "constraints": [
+            "整数扩展支持 8→16、16→32、8→32 和 32→64 位。``signed`` 选择符号扩展或零扩展。",
+            "掩码按输出元素编号。32→64 位保留全部 64 个元素，使用默认的 ``part`` 和 ``pp``。",
+        ],
+        "example":
+        "simd_integer_convert",
+    },
+    f"{_TLA_PREFIX}.simd.vcvt": {
+        "constraints": [
+            "整数窄化支持 16→8、32→16、32→8 和 64→32 位，掩码按输入元素编号。",
+            "默认饱和到目标类型范围。``sat=False`` 保留低位。",
+            "16→8 和 32→16 位用 ``part`` 选择奇偶位置，32→8 位用 ``pp0`` 到 ``pp3`` 选择每组四个位置中的一个。"
+            "64→32 位逐元素转换，使用默认选择器。",
+        ],
+        "example":
+        "simd_integer_convert",
+    },
     f"{_TLA_PREFIX}.simd.vextf": {
         "constraints": [
             "当前只支持拓宽到 ``f32``，结果为 64 lane 满寄存器。",
@@ -1415,10 +1433,13 @@ CONSTRAINTS = {
     },
     f"{_TLA_PREFIX}.simd.vci": {
         "constraints": [
-            "固定为 ``int32`` / 64 lane。",
-            "``base`` 可以是编译期 int32，或标量 int32 tensor。",
+            "``dtype`` 支持 int8、int16、int32（默认）、float16 和 float32。元素数 N 为 2048 除以元素位宽。",
+            "``base`` 可用同类型运行时标量。编译期起点需为数值，整数类型要求起点为范围内的整数。",
+            "``reverse`` 为编译期布尔值。第 i 项默认为 ``base + i``，倒序时为 ``base + (N - 1 - i)``。",
+            "整数结果溢出时回绕。浮点起点和结果以所选精度表示，相邻结果可能相同。",
         ],
-        "example": "simd_const",
+        "example":
+        "simd_const",
     },
     f"{_TLA_PREFIX}.simd.pge": {
         "constraints": [

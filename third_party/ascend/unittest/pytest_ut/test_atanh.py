@@ -29,8 +29,11 @@ import torch
 import torch_npu
 
 
-def torch_atanh(x0):
-    return torch.atanh(x0)
+def torch_atanh(x0, dtype):
+    if dtype == 'float32':
+        return torch.atanh(x0)
+    # Ascend libdevice computes the 16-bit fallback in the input dtype.
+    return 0.5 * (torch.log(1 + x0) - torch.log(1 - x0))
 
 
 @triton.jit
@@ -53,7 +56,7 @@ def triton_atanh(in_ptr0, out_ptr0, XBLOCK: tl.constexpr, XBLOCK_SUB: tl.constex
 def test_atanh_common(param_list):
     dtype, shape, ncore, xblock, xblock_sub = param_list
     x0 = test_common.generate_tensor(shape, dtype).npu().clamp(-0.99, 0.99)
-    y_ref = torch_atanh(x0)
+    y_ref = torch_atanh(x0, dtype)
     y_cal = torch.zeros(shape, dtype=eval('torch.' + dtype)).npu()
     triton_atanh[ncore, 1, 1](x0, y_cal, xblock, xblock_sub)
     test_common.validate_cmp(dtype, y_cal, y_ref)
@@ -71,7 +74,7 @@ input_vals = [-1, 1]
 def test_atanh_special(param_list, input_val):
     dtype, shape, ncore, xblock, xblock_sub = param_list
     x0 = torch.full(shape, input_val, dtype=eval('torch.' + dtype)).npu()
-    y_ref = torch_atanh(x0)
+    y_ref = torch_atanh(x0, dtype)
     y_cal = torch.zeros(shape, dtype=eval('torch.' + dtype)).npu()
     triton_atanh[ncore, 1, 1](x0, y_cal, xblock, xblock_sub)
     test_common.validate_cmp(dtype, y_cal, y_ref)

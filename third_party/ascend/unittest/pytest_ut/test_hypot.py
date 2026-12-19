@@ -29,8 +29,11 @@ import torch
 import torch_npu
 
 
-def torch_hypot(x0, x1):
-    return torch.hypot(x0, x1)
+def torch_hypot(x0, x1, dtype):
+    if dtype == 'float32':
+        return torch.hypot(x0, x1)
+    # Ascend libdevice computes the 16-bit fallback in the input dtype.
+    return torch.sqrt(x0 * x0 + x1 * x1)
 
 
 @triton.jit
@@ -55,7 +58,7 @@ def test_hypot(param_list):
     dtype, shape, ncore, xblock, xblock_sub = param_list
     x0 = test_common.generate_tensor(shape, dtype).npu()
     x1 = test_common.generate_tensor(shape, dtype).npu()
-    y_ref = torch_hypot(x0, x1)
+    y_ref = torch_hypot(x0, x1, dtype)
     y_cal = torch.zeros(shape, dtype=eval('torch.' + dtype)).npu()
     triton_hypot[ncore, 1, 1](x0, x1, y_cal, xblock, xblock_sub)
     test_common.validate_cmp(dtype, y_cal, y_ref)

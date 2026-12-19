@@ -66,7 +66,38 @@ static bool isPointerLikeType(Type type) {
 
 static std::optional<unsigned> getMemoryMaskOperandIndex(Operation *operation);
 static bool isMemoryMaskOnlyValue(Value value);
-static bool shouldSplitLoopBodyIntoStages(Operation *operation);
+/// Shared only while partitioning one immutable TTIR module.
+class PartitionLoops {
+public:
+  struct TripFacts {
+    int64_t workloadTripCount;
+    bool workloadUsesUpperBound;
+    bool workloadUsesFallback;
+    bool knownAtMostOne;
+  };
+
+  TripFacts tripFacts(Operation *loop, int64_t logicalProgramCountHint) {
+    auto key = std::make_pair(loop, logicalProgramCountHint);
+    auto it = tripCounts.find(key);
+    if (it != tripCounts.end())
+      return it->second;
+
+    // Keep the caller-specific fallback and estimate counters out of the cache.
+    const auto info = analyzeLoopTripCount(loop, logicalProgramCountHint);
+    const auto exact = info.constantTripCount ? info.constantTripCount
+                                              : info.launchBoundTripCount;
+    TripFacts facts{info.workloadTripCount, info.workloadUsesUpperBound,
+                    info.workloadUsesFallback, exact && *exact <= 1};
+    tripCounts.try_emplace(key, facts);
+    return facts;
+  }
+
+  bool shouldSplitLoopBodyIntoStages(Operation *operation);
+
+private:
+  llvm::DenseMap<std::pair<Operation *, int64_t>, TripFacts> tripCounts;
+  llvm::DenseMap<Operation *, bool> splitDecisions;
+};
 static bool isGridStrideLoop(Operation *operation);
 
 static bool isAddressOnlyLoopValue(Value root) {
@@ -2153,15 +2184,14 @@ static bool blockPointerCanUseFlatMemoryCurve(Value pointer, Type valueType) {
   return true;
 }
 
-static int64_t getLoopTripCount(Operation *operation,
+static int64_t getLoopTripCount(PartitionLoops &loops, Operation *operation,
                                 int64_t stageIterationCount,
                                 StageModelFeatures *estimates = nullptr,
                                 int64_t logicalProgramCountHint = 0) {
   const llvm::StringRef name = operation->getName().getStringRef();
   if (name != "scf.for" && name != "scf.while")
     return 1;
-  const LoopTripCountInfo solution =
-      analyzeLoopTripCount(operation, logicalProgramCountHint);
+  const auto solution = loops.tripFacts(operation, logicalProgramCountHint);
   if (estimates && solution.workloadUsesUpperBound)
     ++estimates->upperBoundLoopCount;
   if (estimates && solution.workloadUsesFallback)
@@ -2171,13 +2201,9 @@ static int64_t getLoopTripCount(Operation *operation,
              : solution.workloadTripCount;
 }
 
-static bool hasKnownAtMostOneIteration(Operation *operation) {
-  if (!operation)
-    return false;
-  const LoopTripCountInfo solution = analyzeLoopTripCount(operation);
-  const auto exact = solution.constantTripCount ? solution.constantTripCount
-                                                : solution.launchBoundTripCount;
-  return exact && *exact <= 1;
+static bool hasKnownAtMostOneIteration(Operation *operation,
+                                       PartitionLoops &loops) {
+  return operation && loops.tripFacts(operation, 0).knownAtMostOne;
 }
 
 /// Only row-uniform masks qualify: a full contiguous row contains complete
@@ -2304,10 +2330,10 @@ struct ComplementaryLoadContext {
 
 /// Accumulate dynamic work, not merely the number of syntactic TTIR ops.
 static void accumulateDynamicOperationTree(
-    Operation *operation, StageWorkload &work, double multiplicity,
-    int64_t fallbackLoopTripCount, StageModelFeatures &estimates,
-    int64_t logicalProgramCountHint, RankedTensorType mappedTensor = {},
-    bool skipReductionBodies = false,
+    PartitionLoops &loops, Operation *operation, StageWorkload &work,
+    double multiplicity, int64_t fallbackLoopTripCount,
+    StageModelFeatures &estimates, int64_t logicalProgramCountHint,
+    RankedTensorType mappedTensor = {}, bool skipReductionBodies = false,
     std::vector<StageWorkload> *reductions = nullptr,
     const StageMemoryPatternAnalysis *memoryPatterns = nullptr,
     ComplementaryLoadContext *complementaryLoads = nullptr,
@@ -2322,9 +2348,9 @@ static void accumulateDynamicOperationTree(
       StageWorkload contribution;
       auto ignored = estimates;
       accumulateDynamicOperationTree(
-          operation, contribution, multiplicity, fallbackLoopTripCount, ignored,
-          logicalProgramCountHint, mappedTensor, false, nullptr, memoryPatterns,
-          nullptr, disallowedCubeTransposes);
+          loops, operation, contribution, multiplicity, fallbackLoopTripCount,
+          ignored, logicalProgramCountHint, mappedTensor, false, nullptr,
+          memoryPatterns, nullptr, disallowedCubeTransposes);
       reductions->push_back(std::move(contribution));
     }
   }
@@ -2338,8 +2364,8 @@ static void accumulateDynamicOperationTree(
   const double trips = schedulingLoop
                            ? 1.0
                            : static_cast<double>(getLoopTripCount(
-                                 operation, fallbackLoopTripCount, &estimates,
-                                 logicalProgramCountHint));
+                                 loops, operation, fallbackLoopTripCount,
+                                 &estimates, logicalProgramCountHint));
   if (name == "scf.for" || name == "scf.while")
     local.loopBackedges = trips;
   if (name == "scf.if" || name == "cf.cond_br")
@@ -2356,7 +2382,7 @@ static void accumulateDynamicOperationTree(
       for (Block &block : region)
         for (Operation &nested : block.getOperations())
           accumulateDynamicOperationTree(
-              &nested, regionWork, 1.0, fallbackLoopTripCount, estimates,
+              loops, &nested, regionWork, 1.0, fallbackLoopTripCount, estimates,
               logicalProgramCountHint, mappedTensor, skipReductionBodies,
               nullptr, memoryPatterns, nullptr, disallowedCubeTransposes);
     local.prefixScanCombineWorkloads.emplace(
@@ -2370,7 +2396,7 @@ static void accumulateDynamicOperationTree(
     return;
   // A split loop shell owns only control and carried-state overhead; its body
   // operations are separate roots and must not be double-counted.
-  if (shouldSplitLoopBodyIntoStages(operation))
+  if (loops.shouldSplitLoopBodyIntoStages(operation))
     return;
   if (trips == 0)
     return;
@@ -2382,9 +2408,9 @@ static void accumulateDynamicOperationTree(
     for (Block &block : region)
       for (Operation &nested : block.getOperations())
         accumulateDynamicOperationTree(
-            &nested, work, childMultiplicity, fallbackLoopTripCount, estimates,
-            logicalProgramCountHint, childMappedTensor, skipReductionBodies,
-            reductions, memoryPatterns, complementaryLoads,
+            loops, &nested, work, childMultiplicity, fallbackLoopTripCount,
+            estimates, logicalProgramCountHint, childMappedTensor,
+            skipReductionBodies, reductions, memoryPatterns, complementaryLoads,
             disallowedCubeTransposes);
 }
 
@@ -2410,14 +2436,15 @@ static void makePerIteration(LogicalStage &stage) {
 }
 
 static Operation *getTopLevelSemanticRoot(Operation *operation);
-static Operation *getPartitionSemanticRoot(Operation *operation);
+static Operation *getPartitionSemanticRoot(PartitionLoops &loops,
+                                           Operation *operation);
 
-static bool stageOwnsAnchor(const LogicalStage &stage,
+static bool stageOwnsAnchor(PartitionLoops &loops, const LogicalStage &stage,
                             const SimtAnchorDescriptor &anchor) {
   if (!anchor.materializable || !stage.localSimtMaterializable)
     return false;
   auto owns = [&](Operation *operation) {
-    Operation *root = getPartitionSemanticRoot(operation);
+    Operation *root = getPartitionSemanticRoot(loops, operation);
     return root && llvm::is_contained(stage.operations, root);
   };
   if (anchor.scopeOperations.empty())
@@ -2425,7 +2452,8 @@ static bool stageOwnsAnchor(const LogicalStage &stage,
   return llvm::all_of(anchor.scopeOperations, owns);
 }
 
-static void attachExactAnchorOwnership(StagePartition &partition,
+static void attachExactAnchorOwnership(PartitionLoops &loops,
+                                       StagePartition &partition,
                                        const SimtAnchorPlan &anchorPlan) {
   for (LogicalStage &stage : partition.stages) {
     if (!stage.localSimtMaterializable)
@@ -2435,7 +2463,7 @@ static void attachExactAnchorOwnership(StagePartition &partition,
     bool allAnchorsDirectlyOwnedByV1Loop = true;
     for (auto indexedAnchor : llvm::enumerate(anchorPlan.anchors)) {
       const SimtAnchorDescriptor &anchor = indexedAnchor.value();
-      if (anchor.materializable && stageOwnsAnchor(stage, anchor)) {
+      if (anchor.materializable && stageOwnsAnchor(loops, stage, anchor)) {
         stage.simtAnchorIndices.push_back(
             static_cast<unsigned>(indexedAnchor.index()));
         Operation *insertionPoint = anchor.scopeOperations.size() > 1
@@ -2609,13 +2637,14 @@ static bool operationTreeHasOnlyPartialContinuousMemory(
   return hasPartial && !hasOtherIndirect;
 }
 
-static bool loopHasTrueCarriedDataDependency(Operation *operation) {
+static bool loopHasTrueCarriedDataDependency(PartitionLoops &loops,
+                                             Operation *operation) {
   if (!operation || operation->hasAttr("ta.auto_blockify_v1.loop"))
     return false;
   const llvm::StringRef name = operation->getName().getStringRef();
   if ((name != "scf.for" && name != "scf.while") ||
       operation->getNumRegions() == 0 || operation->getRegion(0).empty() ||
-      hasKnownAtMostOneIteration(operation))
+      hasKnownAtMostOneIteration(operation, loops))
     return false;
   Block &body = operation->getRegion(0).front();
   const unsigned firstCarriedArgument = name == "scf.for" ? 1 : 0;
@@ -2629,11 +2658,12 @@ static bool loopHasTrueCarriedDataDependency(Operation *operation) {
   return false;
 }
 
-static bool operationTreeHasTrueLoopCarriedDependency(Operation *root) {
+static bool operationTreeHasTrueLoopCarriedDependency(PartitionLoops &loops,
+                                                      Operation *root) {
   bool found = false;
   if (root)
     root->walk([&](Operation *operation) {
-      found |= loopHasTrueCarriedDataDependency(operation);
+      found |= loopHasTrueCarriedDataDependency(loops, operation);
     });
   return found;
 }
@@ -2723,14 +2753,15 @@ static bool isMemoryMaskOnlyValue(Value value) {
 }
 
 /// A structured algorithmic loop with no true loop-carried dependency.
-static bool isIndependentStructuredLoop(Operation *operation) {
+static bool isIndependentStructuredLoop(PartitionLoops &loops,
+                                        Operation *operation) {
   if (!operation || operation->hasAttr("ta.auto_blockify_v1.loop"))
     return false;
   const llvm::StringRef name = operation->getName().getStringRef();
   if ((name != "scf.for" && name != "scf.while") ||
       operation->getNumRegions() == 0 || operation->getRegion(0).empty())
     return false;
-  return !operationTreeHasTrueLoopCarriedDependency(operation);
+  return !operationTreeHasTrueLoopCarriedDependency(loops, operation);
 }
 
 /// Follow scalar cast/shape helpers to a Triton launch builtin.
@@ -2818,23 +2849,35 @@ static bool loopRequiresDominantStructureSplit(Operation *operation) {
 /// otherwise fail StageKindClassifier with `requires_split`.  This is a
 /// structural, conservative split: cross-iteration overlap remains a later
 /// schedule-model concern.
-static bool shouldSplitLoopBodyIntoStages(Operation *operation) {
-  return loopRequiresDominantStructureSplit(operation) ||
-         (isIndependentStructuredLoop(operation) &&
-          hasSimtAnchorInBody(operation));
+bool PartitionLoops::shouldSplitLoopBodyIntoStages(Operation *operation) {
+  if (!operation)
+    return false;
+  const auto name = operation->getName().getStringRef();
+  if (name != "scf.for" && name != "scf.while")
+    return false;
+  auto it = splitDecisions.find(operation);
+  if (it != splitDecisions.end())
+    return it->second;
+  const bool split = loopRequiresDominantStructureSplit(operation) ||
+                     (isIndependentStructuredLoop(*this, operation) &&
+                      hasSimtAnchorInBody(operation));
+  splitDecisions.try_emplace(operation, split);
+  return split;
 }
 
-static Operation *getEnclosingSplitLoop(Operation *operation) {
+static Operation *getEnclosingSplitLoop(PartitionLoops &loops,
+                                        Operation *operation) {
   if (!operation)
     return nullptr;
   for (Operation *parent = operation->getParentOp(); parent;
        parent = parent->getParentOp())
-    if (shouldSplitLoopBodyIntoStages(parent))
+    if (loops.shouldSplitLoopBodyIntoStages(parent))
       return parent;
   return nullptr;
 }
 
-static Operation *getPartitionSemanticRoot(Operation *operation) {
+static Operation *getPartitionSemanticRoot(PartitionLoops &loops,
+                                           Operation *operation) {
   Operation *topLevelRoot = getTopLevelSemanticRoot(operation);
   if (!topLevelRoot)
     return topLevelRoot;
@@ -2842,16 +2885,17 @@ static Operation *getPartitionSemanticRoot(Operation *operation) {
   Operation *root = operation;
   while (root != topLevelRoot) {
     Operation *parent = root->getParentOp();
-    if (shouldSplitLoopBodyIntoStages(parent))
+    if (loops.shouldSplitLoopBodyIntoStages(parent))
       return root;
     root = parent;
   }
   return topLevelRoot;
 }
 
-static void appendSplitLoopBodyRoots(Operation *operation,
+static void appendSplitLoopBodyRoots(PartitionLoops &loops,
+                                     Operation *operation,
                                      std::vector<Operation *> &roots) {
-  if (!shouldSplitLoopBodyIntoStages(operation) ||
+  if (!loops.shouldSplitLoopBodyIntoStages(operation) ||
       operation->hasAttr("ta.auto_blockify_v1.loop"))
     return;
 
@@ -2861,18 +2905,19 @@ static void appendSplitLoopBodyRoots(Operation *operation,
         if (nested.hasTrait<OpTrait::IsTerminator>())
           continue;
         roots.push_back(&nested);
-        appendSplitLoopBodyRoots(&nested, roots);
+        appendSplitLoopBodyRoots(loops, &nested, roots);
       }
     }
   }
 }
 
-static std::vector<Operation *> collectPartitionSemanticRoots(ModuleOp module) {
+static std::vector<Operation *>
+collectPartitionSemanticRoots(PartitionLoops &loops, ModuleOp module) {
   std::vector<Operation *> roots = collectTopLevelSemanticRoots(module);
   std::vector<Operation *> expandedRoots;
   for (Operation *root : roots) {
     expandedRoots.push_back(root);
-    appendSplitLoopBodyRoots(root, expandedRoots);
+    appendSplitLoopBodyRoots(loops, root, expandedRoots);
   }
   return expandedRoots;
 }
@@ -2888,24 +2933,26 @@ static int64_t multiplyTripCounts(int64_t left, int64_t right) {
   return left * right;
 }
 
-static int64_t enclosingSplitLoopTripCount(Operation *root,
+static int64_t enclosingSplitLoopTripCount(PartitionLoops &loops,
+                                           Operation *root,
                                            int64_t logicalProgramCountHint) {
   int64_t trips = 1;
   if (!root)
     return trips;
   for (Operation *parent = root->getParentOp(); parent;
        parent = parent->getParentOp()) {
-    if (!shouldSplitLoopBodyIntoStages(parent))
+    if (!loops.shouldSplitLoopBodyIntoStages(parent))
       continue;
     const int64_t factor =
-        getLoopTripCount(parent, 1, nullptr, logicalProgramCountHint);
+        getLoopTripCount(loops, parent, 1, nullptr, logicalProgramCountHint);
     trips = multiplyTripCounts(trips, factor);
   }
   return trips;
 }
 
 /// Entry multiplicity for one root when accumulating dynamic Stage work.
-static double semanticRootEntryMultiplicity(Operation *root,
+static double semanticRootEntryMultiplicity(PartitionLoops &loops,
+                                            Operation *root,
                                             int64_t logicalProgramCountHint) {
   if (!root)
     return 1.0;
@@ -2913,18 +2960,18 @@ static double semanticRootEntryMultiplicity(Operation *root,
   // backedges are already counted by accumulateDynamicOperationTree; adding
   // its trip count here would charge a t-trip shell t² times.
   return static_cast<double>(
-      enclosingSplitLoopTripCount(root, logicalProgramCountHint));
+      enclosingSplitLoopTripCount(loops, root, logicalProgramCountHint));
 }
 
 /// Classify one transitive semantic ownership unit.
 static StageCostModelKind
-classifySemanticRoot(Operation *root,
+classifySemanticRoot(PartitionLoops &loops, Operation *root,
                      const StageMemoryPatternAnalysis *memoryPatterns) {
   if (root->hasAttr("ta.auto_blockify_v1.loop"))
     return StageCostModelKind::AutoBlockifyLoop;
   if (root->hasAttr("ta.auto_blockify_v1.schedule"))
     return StageCostModelKind::AutoBlockifyDispatch;
-  if (operationTreeHasTrueLoopCarriedDependency(root))
+  if (operationTreeHasTrueLoopCarriedDependency(loops, root))
     return StageCostModelKind::LoopCarriedRecurrence;
   if (operationTreeHasAnyName(root, {"tt.scan"}))
     return StageCostModelKind::PrefixScan;
@@ -2986,23 +3033,24 @@ static StageScheduleKind scheduleForSemanticRoot(Operation *root,
   return StageScheduleKind::StraightLine;
 }
 
-static int64_t semanticRootIterationCount(Operation *root,
+static int64_t semanticRootIterationCount(PartitionLoops &loops,
+                                          Operation *root,
                                           int64_t logicalProgramCountHint = 0) {
   if (!root || root->hasAttr("ta.auto_blockify_v1.loop"))
     return 1;
   const int64_t enclosingIterations =
-      enclosingSplitLoopTripCount(root, logicalProgramCountHint);
-  if (shouldSplitLoopBodyIntoStages(root))
+      enclosingSplitLoopTripCount(loops, root, logicalProgramCountHint);
+  if (loops.shouldSplitLoopBodyIntoStages(root))
     return multiplyTripCounts(
         enclosingIterations,
-        getLoopTripCount(root, 1, nullptr, logicalProgramCountHint));
+        getLoopTripCount(loops, root, 1, nullptr, logicalProgramCountHint));
   if (enclosingIterations == 0)
     return 0;
   int64_t iterations = 1;
   root->walk([&](Operation *operation) {
     if (!operation->hasAttr("ta.auto_blockify_v1.loop"))
       iterations =
-          std::max(iterations, getLoopTripCount(operation, 1, nullptr,
+          std::max(iterations, getLoopTripCount(loops, operation, 1, nullptr,
                                                 logicalProgramCountHint));
   });
   // Exposed body roots inherit their enclosing split loops' trip counts.
@@ -3027,7 +3075,7 @@ static std::string makeStageId(size_t ordinal, StageCostModelKind kind) {
       .str();
 }
 
-static void collectOwnedOperationTree(Operation *root,
+static void collectOwnedOperationTree(PartitionLoops &loops, Operation *root,
                                       llvm::DenseSet<Operation *> &owned) {
   if (!root)
     return;
@@ -3035,7 +3083,7 @@ static void collectOwnedOperationTree(Operation *root,
   // The AutoBlockify loop is intentionally split into a scheduling shell and
   // direct semantic body roots.
   if (root->hasAttr("ta.auto_blockify_v1.loop") ||
-      shouldSplitLoopBodyIntoStages(root))
+      loops.shouldSplitLoopBodyIntoStages(root))
     return;
   root->walk([&](Operation *nested) {
     if (nested != root)
@@ -3081,11 +3129,12 @@ static int64_t staticTensorBytes(llvm::ArrayRef<Value> values) {
 }
 
 /// Derive the exact SSA contract of every Stage from operation ownership.
-static void deriveStageLiveValues(StagePartition &partition) {
+static void deriveStageLiveValues(PartitionLoops &loops,
+                                  StagePartition &partition) {
   for (LogicalStage &stage : partition.stages) {
     llvm::DenseSet<Operation *> owned;
     for (Operation *root : stage.operations)
-      collectOwnedOperationTree(root, owned);
+      collectOwnedOperationTree(loops, root, owned);
 
     llvm::SetVector<Value> liveIns;
     llvm::SetVector<Value> liveOuts;
@@ -3183,15 +3232,15 @@ static void deriveLocalSimtScopeTraffic(StagePartition &partition,
 
 } // namespace
 
-llvm::Expected<ProgramStructure>
-ProgramStructureAnalysis::analyze(ModuleOp module,
-                                  const SimtAnchorPlan &anchorPlan) const {
+static llvm::Expected<ProgramStructure>
+analyzeProgramStructure(PartitionLoops &loops, ModuleOp module,
+                        const SimtAnchorPlan &anchorPlan) {
   if (!module)
     return llvm::createStringError(
         std::errc::invalid_argument,
         "ProgramStructureAnalysis requires ModuleOp");
   ProgramStructure structure;
-  structure.rootOperations = collectPartitionSemanticRoots(module);
+  structure.rootOperations = collectPartitionSemanticRoots(loops, module);
   if (structure.rootOperations.empty())
     return llvm::createStringError(
         std::errc::invalid_argument,
@@ -3205,13 +3254,13 @@ ProgramStructureAnalysis::analyze(ModuleOp module,
 
     llvm::SmallVector<Operation *, 8> scopeRoots;
     for (Operation *operation : anchor.scopeOperations) {
-      Operation *root = getPartitionSemanticRoot(operation);
+      Operation *root = getPartitionSemanticRoot(loops, operation);
       if (root && llvm::is_contained(structure.rootOperations, root) &&
           !llvm::is_contained(scopeRoots, root))
         scopeRoots.push_back(root);
     }
     Operation *insertionRoot =
-        getPartitionSemanticRoot(anchor.scopeInsertionPoint);
+        getPartitionSemanticRoot(loops, anchor.scopeInsertionPoint);
     auto insertionIt = llvm::find(structure.rootOperations, insertionRoot);
     if (scopeRoots.empty() || insertionIt == structure.rootOperations.end())
       return llvm::createStringError(
@@ -3236,6 +3285,13 @@ ProgramStructureAnalysis::analyze(ModuleOp module,
   }
 
   return structure;
+}
+
+llvm::Expected<ProgramStructure>
+ProgramStructureAnalysis::analyze(ModuleOp module,
+                                  const SimtAnchorPlan &anchorPlan) const {
+  PartitionLoops loops;
+  return analyzeProgramStructure(loops, module, anchorPlan);
 }
 
 static int semanticKindPriority(StageCostModelKind kind) {
@@ -3296,7 +3352,8 @@ static bool isSupportingSemanticKind(StageCostModelKind kind) {
   }
 }
 
-static bool hasDataDependencyOnStage(ArrayRef<Operation *> stageOperations,
+static bool hasDataDependencyOnStage(PartitionLoops &loops,
+                                     ArrayRef<Operation *> stageOperations,
                                      Operation *candidate) {
   if (!candidate)
     return false;
@@ -3305,7 +3362,7 @@ static bool hasDataDependencyOnStage(ArrayRef<Operation *> stageOperations,
     if (!producer)
       return false;
     return llvm::is_contained(stageOperations,
-                              getPartitionSemanticRoot(producer));
+                              getPartitionSemanticRoot(loops, producer));
   });
 }
 
@@ -3337,11 +3394,12 @@ static std::string printDependencySourceLocation(Location location) {
   return result;
 }
 
-static llvm::Error deriveStageLoopMembership(StagePartition &partition) {
+static llvm::Error deriveStageLoopMembership(PartitionLoops &loops,
+                                             StagePartition &partition) {
   llvm::DenseMap<Operation *, std::string> loopStages;
   for (const LogicalStage &stage : partition.stages)
     for (Operation *root : stage.operations)
-      if (shouldSplitLoopBodyIntoStages(root))
+      if (loops.shouldSplitLoopBodyIntoStages(root))
         loopStages.try_emplace(root, stage.id);
 
   for (LogicalStage &stage : partition.stages) {
@@ -3381,13 +3439,14 @@ static std::string innermostCommonLoop(const LogicalStage &source,
 /// Convert inter-Stage SSA uses and scf.for iter-arg/yield semantics into
 /// explicit same-iteration and distance-one edges. Pointer-only induction
 /// remains a scheduling/address concern and is deliberately excluded.
-static llvm::Error deriveStageDependencies(StagePartition &partition) {
+static llvm::Error deriveStageDependencies(PartitionLoops &loops,
+                                           StagePartition &partition) {
   partition.dependencies.clear();
   llvm::DenseMap<Operation *, size_t> operationOwners;
   for (auto indexedStage : llvm::enumerate(partition.stages)) {
     llvm::DenseSet<Operation *> owned;
     for (Operation *root : indexedStage.value().operations)
-      collectOwnedOperationTree(root, owned);
+      collectOwnedOperationTree(loops, root, owned);
     for (Operation *operation : owned) {
       auto inserted =
           operationOwners.try_emplace(operation, indexedStage.index());
@@ -3402,7 +3461,7 @@ static llvm::Error deriveStageDependencies(StagePartition &partition) {
   for (auto indexedStage : llvm::enumerate(partition.stages)) {
     llvm::DenseSet<Operation *> owned;
     for (Operation *root : indexedStage.value().operations)
-      collectOwnedOperationTree(root, owned);
+      collectOwnedOperationTree(loops, root, owned);
     for (Operation *consumer : owned) {
       for (OpOperand &operand : consumer->getOpOperands()) {
         Value value = operand.get();
@@ -3438,9 +3497,9 @@ static llvm::Error deriveStageDependencies(StagePartition &partition) {
   for (auto indexedStage : llvm::enumerate(partition.stages)) {
     const LogicalStage &loopShell = indexedStage.value();
     for (Operation *root : loopShell.operations) {
-      if (!shouldSplitLoopBodyIntoStages(root) ||
+      if (!loops.shouldSplitLoopBodyIntoStages(root) ||
           root->getName().getStringRef() != "scf.for" ||
-          !loopHasTrueCarriedDataDependency(root) ||
+          !loopHasTrueCarriedDataDependency(loops, root) ||
           root->getNumRegions() == 0 || root->getRegion(0).empty())
         continue;
 
@@ -3518,7 +3577,7 @@ static llvm::Error deriveStageDependencies(StagePartition &partition) {
 }
 
 static llvm::Expected<std::vector<int64_t>>
-buildAnchorGroups(const ProgramStructure &structure,
+buildAnchorGroups(PartitionLoops &loops, const ProgramStructure &structure,
                   const SimtAnchorPlan &anchorPlan) {
   std::vector<int64_t> groups(structure.rootOperations.size(), -1);
   int64_t nextGroup = 0;
@@ -3527,7 +3586,7 @@ buildAnchorGroups(const ProgramStructure &structure,
       continue;
     llvm::SmallVector<size_t, 8> positions;
     auto addPosition = [&](Operation *operation) {
-      Operation *root = getPartitionSemanticRoot(operation);
+      Operation *root = getPartitionSemanticRoot(loops, operation);
       auto iterator = llvm::find(structure.rootOperations, root);
       if (iterator == structure.rootOperations.end())
         return;
@@ -3570,14 +3629,15 @@ buildAnchorGroups(const ProgramStructure &structure,
   return groups;
 }
 
-llvm::Expected<StagePartition> StageBoundaryAnalysis::analyze(
-    const ProgramStructure &structure, const SimtAnchorPlan &anchorPlan,
-    const StageMemoryPatternAnalysis *memoryPatterns) const {
+static llvm::Expected<StagePartition>
+analyzeStageBoundaries(PartitionLoops &loops, const ProgramStructure &structure,
+                       const SimtAnchorPlan &anchorPlan,
+                       const StageMemoryPatternAnalysis *memoryPatterns) {
   if (structure.rootOperations.empty())
     return llvm::createStringError(
         std::errc::invalid_argument,
         "StageBoundaryAnalysis requires ordered semantic roots");
-  auto anchorGroups = buildAnchorGroups(structure, anchorPlan);
+  auto anchorGroups = buildAnchorGroups(loops, structure, anchorPlan);
   if (!anchorGroups)
     return anchorGroups.takeError();
 
@@ -3591,19 +3651,19 @@ llvm::Expected<StagePartition> StageBoundaryAnalysis::analyze(
           "StageBoundaryAnalysis received duplicate or null semantic root");
 
     const int64_t anchorGroup = (*anchorGroups)[index];
-    StageCostModelKind kind = classifySemanticRoot(root, memoryPatterns);
+    StageCostModelKind kind = classifySemanticRoot(loops, root, memoryPatterns);
     // A split loop's shell owns only control and carried-state semantics;
     // classification must not reach into the body it no longer owns.  Keep a
     // real recurrence on the shell, while independent PR #2112 loops retain
     // their pipelined-loop kind.
-    if (shouldSplitLoopBodyIntoStages(root))
-      kind = loopHasTrueCarriedDataDependency(root)
+    if (loops.shouldSplitLoopBodyIntoStages(root))
+      kind = loopHasTrueCarriedDataDependency(loops, root)
                  ? StageCostModelKind::LoopCarriedRecurrence
                  : StageCostModelKind::IndependentPipelinedLoop;
     StageScheduleKind schedule = scheduleForSemanticRoot(root, kind);
     LogicalStage stage;
     stage.operations.push_back(root);
-    stage.iterationCount = semanticRootIterationCount(root);
+    stage.iterationCount = semanticRootIterationCount(loops, root);
     stage.localSimtMaterializable = anchorGroup >= 0;
     if (stage.localSimtMaterializable)
       stage.localSimtFactors = {1};
@@ -3613,7 +3673,7 @@ llvm::Expected<StagePartition> StageBoundaryAnalysis::analyze(
       Operation *candidate = structure.rootOperations[next];
       const int64_t candidateAnchorGroup = (*anchorGroups)[next];
       const StageCostModelKind candidateKind =
-          classifySemanticRoot(candidate, memoryPatterns);
+          classifySemanticRoot(loops, candidate, memoryPatterns);
       const StageScheduleKind candidateSchedule =
           scheduleForSemanticRoot(candidate, candidateKind);
       const bool sameCompoundAnchor =
@@ -3626,10 +3686,10 @@ llvm::Expected<StagePartition> StageBoundaryAnalysis::analyze(
            isSupportingSemanticKind(candidateKind)) &&
           schedule == StageScheduleKind::StraightLine &&
           candidateSchedule == StageScheduleKind::StraightLine &&
-          hasDataDependencyOnStage(stage.operations, candidate);
+          hasDataDependencyOnStage(loops, stage.operations, candidate);
       const bool sameSplitLoopRegion =
-          getEnclosingSplitLoop(stage.operations.back()) ==
-          getEnclosingSplitLoop(candidate);
+          getEnclosingSplitLoop(loops, stage.operations.back()) ==
+          getEnclosingSplitLoop(loops, candidate);
       const bool mergePlainStage =
           anchorGroup < 0 && candidateAnchorGroup < 0 && sameSplitLoopRegion &&
           ((candidateKind == kind && candidateSchedule == schedule) ||
@@ -3643,8 +3703,8 @@ llvm::Expected<StagePartition> StageBoundaryAnalysis::analyze(
             std::errc::invalid_argument,
             "StageBoundaryAnalysis overlaps semantic root ownership");
       stage.operations.push_back(candidate);
-      stage.iterationCount =
-          std::max(stage.iterationCount, semanticRootIterationCount(candidate));
+      stage.iterationCount = std::max(
+          stage.iterationCount, semanticRootIterationCount(loops, candidate));
       if (semanticKindPriority(candidateKind) > semanticKindPriority(kind)) {
         kind = candidateKind;
         schedule = candidateSchedule;
@@ -3663,15 +3723,22 @@ llvm::Expected<StagePartition> StageBoundaryAnalysis::analyze(
   if (!partition.stages.empty())
     partition.stages.front().workload.paysKernelSetup = true;
 
-  attachExactAnchorOwnership(partition, anchorPlan);
-  deriveStageLiveValues(partition);
+  attachExactAnchorOwnership(loops, partition, anchorPlan);
+  deriveStageLiveValues(loops, partition);
   deriveLocalSimtScopeTraffic(partition, anchorPlan);
   return partition;
 }
 
-llvm::Error StageFeatureAnalysis::analyze(
-    StagePartition &partition,
+llvm::Expected<StagePartition> StageBoundaryAnalysis::analyze(
+    const ProgramStructure &structure, const SimtAnchorPlan &anchorPlan,
     const StageMemoryPatternAnalysis *memoryPatterns) const {
+  PartitionLoops loops;
+  return analyzeStageBoundaries(loops, structure, anchorPlan, memoryPatterns);
+}
+
+static llvm::Error
+analyzeStageFeatures(PartitionLoops &loops, StagePartition &partition,
+                     const StageMemoryPatternAnalysis *memoryPatterns) {
   for (LogicalStage &stage : partition.stages) {
     StageModelFeatures &facts = stage.features;
     const double activeLaneRatio = facts.activeLaneRatio;
@@ -3683,7 +3750,7 @@ llvm::Error StageFeatureAnalysis::analyze(
     facts.unknownTripCountLoopCount = unknownTripCountLoopCount;
     llvm::DenseSet<Operation *> owned;
     for (Operation *root : stage.operations)
-      collectOwnedOperationTree(root, owned);
+      collectOwnedOperationTree(loops, root, owned);
     bool hasMemory = false;
     bool hasContiguousMemory = false;
     bool hasPartialContinuousMemory = false;
@@ -3701,7 +3768,7 @@ llvm::Error StageFeatureAnalysis::analyze(
         if (!operation->hasAttr("ta.auto_blockify_v1.loop") &&
             operation->getNumRegions() > 0 &&
             !operation->getRegion(0).empty() &&
-            !hasKnownAtMostOneIteration(operation)) {
+            !hasKnownAtMostOneIteration(operation, loops)) {
           Block &body = operation->getRegion(0).front();
           const unsigned firstCarriedArgument = name == "scf.for" ? 1 : 0;
           for (unsigned argumentIndex = firstCarriedArgument;
@@ -3771,6 +3838,13 @@ llvm::Error StageFeatureAnalysis::analyze(
                                      stage.id.c_str());
   }
   return llvm::Error::success();
+}
+
+llvm::Error StageFeatureAnalysis::analyze(
+    StagePartition &partition,
+    const StageMemoryPatternAnalysis *memoryPatterns) const {
+  PartitionLoops loops;
+  return analyzeStageFeatures(loops, partition, memoryPatterns);
 }
 
 llvm::Error StageKindClassifier::analyze(StagePartition &partition,
@@ -3930,7 +4004,7 @@ llvm::Error StageKindClassifier::analyze(StagePartition &partition,
 }
 
 static llvm::Error analyzeStageWorkload(
-    LogicalStage &stage, int64_t logicalProgramCountHint,
+    PartitionLoops &loops, LogicalStage &stage, int64_t logicalProgramCountHint,
     const StageMemoryPatternAnalysis *memoryPatterns,
     const llvm::DenseSet<Operation *> *disallowedCubeTransposes = nullptr) {
   stage.reductionContributions.clear();
@@ -3952,9 +4026,9 @@ static llvm::Error analyzeStageWorkload(
   // itself belongs to another stage. The launch hint is available here.
   if (stage.iterationCount > 0 && logicalProgramCountHint > 0)
     for (Operation *root : stage.operations)
-      stage.iterationCount =
-          std::max(stage.iterationCount,
-                   semanticRootIterationCount(root, logicalProgramCountHint));
+      stage.iterationCount = std::max(
+          stage.iterationCount,
+          semanticRootIterationCount(loops, root, logicalProgramCountHint));
   const int64_t loopCount = countAlgorithmLoops(stage);
   const int64_t fallbackLoopTripCount =
       loopCount > 0 ? std::max<int64_t>(1, stage.iterationCount / loopCount)
@@ -3963,8 +4037,8 @@ static llvm::Error analyzeStageWorkload(
   stage.features.unknownTripCountLoopCount = 0;
   for (Operation *root : stage.operations)
     accumulateDynamicOperationTree(
-        root, work,
-        semanticRootEntryMultiplicity(root, logicalProgramCountHint),
+        loops, root, work,
+        semanticRootEntryMultiplicity(loops, root, logicalProgramCountHint),
         fallbackLoopTripCount, stage.features, logicalProgramCountHint, {},
         false, &stage.reductionContributions, memoryPatterns, &fullLoads,
         disallowedCubeTransposes);
@@ -3976,8 +4050,8 @@ static llvm::Error analyzeStageWorkload(
   auto ignoredFeatures = stage.features;
   for (Operation *root : stage.operations)
     accumulateDynamicOperationTree(
-        root, external,
-        semanticRootEntryMultiplicity(root, logicalProgramCountHint),
+        loops, root, external,
+        semanticRootEntryMultiplicity(loops, root, logicalProgramCountHint),
         fallbackLoopTripCount, ignoredFeatures, logicalProgramCountHint, {},
         true, nullptr, memoryPatterns, &externalLoads,
         disallowedCubeTransposes);
@@ -3999,18 +4073,27 @@ static llvm::Error analyzeStageWorkload(
   return llvm::Error::success();
 }
 
-llvm::Error StageWorkloadAnalysis::analyze(
-    StagePartition &partition, int64_t logicalProgramCountHint,
-    const StageMemoryPatternAnalysis *memoryPatterns) const {
+static llvm::Error
+analyzeStageWorkloads(PartitionLoops &loops, StagePartition &partition,
+                      int64_t logicalProgramCountHint,
+                      const StageMemoryPatternAnalysis *memoryPatterns) {
   if (!partition.operationOwnershipComplete)
     return llvm::createStringError(
         std::errc::invalid_argument,
         "StageWorkloadAnalysis requires complete operation ownership");
   for (LogicalStage &stage : partition.stages)
-    if (llvm::Error error = analyzeStageWorkload(stage, logicalProgramCountHint,
-                                                 memoryPatterns))
+    if (llvm::Error error = analyzeStageWorkload(
+            loops, stage, logicalProgramCountHint, memoryPatterns))
       return error;
   return llvm::Error::success();
+}
+
+llvm::Error StageWorkloadAnalysis::analyze(
+    StagePartition &partition, int64_t logicalProgramCountHint,
+    const StageMemoryPatternAnalysis *memoryPatterns) const {
+  PartitionLoops loops;
+  return analyzeStageWorkloads(loops, partition, logicalProgramCountHint,
+                               memoryPatterns);
 }
 
 llvm::Error
@@ -4246,27 +4329,26 @@ llvm::Error StageResourceLegalityAnalysis::applySimtUbCapacity(
 llvm::Expected<StagePartition>
 StagePartitioner::partition(ModuleOp module, const SimtAnchorPlan &anchorPlan,
                             const StagePartitionerOptions &options) const {
-  auto structure = ProgramStructureAnalysis().analyze(module, anchorPlan);
+  PartitionLoops loops;
+  auto structure = analyzeProgramStructure(loops, module, anchorPlan);
   if (!structure)
     return structure.takeError();
   StageMemoryPatternAnalysis memoryPatterns(module);
   auto result =
-      StageBoundaryAnalysis().analyze(*structure, anchorPlan, &memoryPatterns);
+      analyzeStageBoundaries(loops, *structure, anchorPlan, &memoryPatterns);
   if (!result)
     return result.takeError();
-  StageWorkloadAnalysis workloadAnalysis;
-  if (llvm::Error error = workloadAnalysis.analyze(
-          *result, options.logicalProgramCountHint, &memoryPatterns))
+  if (llvm::Error error = analyzeStageWorkloads(
+          loops, *result, options.logicalProgramCountHint, &memoryPatterns))
     return std::move(error);
-  StageFeatureAnalysis featureAnalysis;
-  if (llvm::Error error = featureAnalysis.analyze(*result, &memoryPatterns))
+  if (llvm::Error error = analyzeStageFeatures(loops, *result, &memoryPatterns))
     return std::move(error);
   if (llvm::Error error =
           StageKindClassifier().analyze(*result, options.tinyDotFlopsMax))
     return std::move(error);
-  if (llvm::Error error = deriveStageLoopMembership(*result))
+  if (llvm::Error error = deriveStageLoopMembership(loops, *result))
     return std::move(error);
-  if (llvm::Error error = deriveStageDependencies(*result))
+  if (llvm::Error error = deriveStageDependencies(loops, *result))
     return std::move(error);
   StageModeLegalityAnalysis legalityAnalysis;
   if (llvm::Error error =
@@ -4337,7 +4419,7 @@ StagePartitioner::partition(ModuleOp module, const SimtAnchorPlan &anchorPlan,
       }
       if (!disallowedCubeTransposes.empty()) {
         if (llvm::Error error = analyzeStageWorkload(
-                stage, options.logicalProgramCountHint, &memoryPatterns,
+                loops, stage, options.logicalProgramCountHint, &memoryPatterns,
                 &disallowedCubeTransposes))
           return std::move(error);
       }

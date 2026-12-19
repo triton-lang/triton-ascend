@@ -144,7 +144,15 @@ public:
       target.setArgAttrs(i + 2, attrs);
     target->setAttr("global_kernel", rewriter.getStringAttr("local"));
     target->setAttr("mix_mode", rewriter.getStringAttr("aiv"));
-    target->setAttr("parallel_mode", rewriter.getStringAttr("simd"));
+    // Strided GM transfers call SIMT templates even inside a Vector scope.
+    // The launcher uses parallel_mode to enable dynamic shared memory.
+    auto simt = source.walk([](Operation *op) {
+      return isa<hivm::StrideLoadOp, hivm::StrideStoreOp>(op)
+                 ? WalkResult::interrupt()
+                 : WalkResult::advance();
+    });
+    StringRef parallelMode = simt.wasInterrupted() ? "mix_simd_simt" : "simd";
+    target->setAttr("parallel_mode", rewriter.getStringAttr(parallelMode));
     target->setAttr("SyncBlockLockArgIdx", rewriter.getI64IntegerAttr(0));
     target->setAttr("WorkspaceArgIdx", rewriter.getI64IntegerAttr(1));
 

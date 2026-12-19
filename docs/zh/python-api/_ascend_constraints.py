@@ -1191,6 +1191,24 @@ CONSTRAINTS = {
         "example":
         "copy",
     },
+    **{
+        f"{_TLA_PREFIX}.{name}": {
+            "constraints": [
+                "Ascend 950 上，在 ``tla.scope.vector()`` 内、SIMD 和 SIMT VF 外调用。",
+                "GM 视图为一维且步长为 1，UB 缓冲区为静态、连续、偏移为 0 的一至三维数组。",
+                "两端元素类型须相同，可选 float16、bfloat16、float32 或 int32。",
+                "偏移和步长以 GM 元素计。每个 UB 轴指定一个正步长和一个非负有效数，各轴有效数按 UB 形状截取。",
+                "偏移非负。运行时下标可用 int32 或 int64，须保证地址在视图内，偏移加各轴有效数乘步长的总和可用 int32 表示。",
+                behavior,
+            ],
+            "example":
+            "stride",
+        }
+        for name, behavior in (
+            ("stride_load", "无效位置填入 ``other``，运行时填充值的类型须与缓冲区元素相同。"),
+            ("stride_store", "有效位置的 GM 写入范围须互不重叠，其余 GM 元素保持原值。"),
+        )
+    },
     f"{_TLA_PREFIX}.view": {
         "constraints": [
             "指针入口：``src`` 必须是指针 tensor，``strides`` 为最终 memref 步长，默认行主序。",

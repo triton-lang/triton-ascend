@@ -46,6 +46,7 @@ def _stamp_tla_mode(module):
 
 def lower_for_backend(module, options):
     from triton._C.libtriton.ascend import ir as ascend_ir
+    from triton.backends.ascend.compiler import _is_a5_target_arch
 
     features = ascend_ir.get_tla_kernel_features(module)
     preload = features.pipeline_preload
@@ -54,6 +55,10 @@ def lower_for_backend(module, options):
     extra = options.npuir_extra_options
     inferred = infer_sync_options(features, options.disable_auto_inject_block_sync, extra)
     lower_ttir(module, module.context)
+    if not _is_a5_target_arch(options.arch):
+        entry, = _kernel_entries(module)
+        if entry.get_str_attr("parallel_mode") == "mix_simd_simt":
+            raise ValueError("TLA strided transfers require an Ascend 950 target")
     if preload and preload_override(extra) is None:
         inferred += (f"--{_PRELOAD_OPTION}=true", )
     return inferred + extra
@@ -192,9 +197,11 @@ def check_ttadapter(module):
     if len(entries) != 1:
         raise ValueError("expected exactly one public func.func kernel entry")
     entry = entries[0]
-    for key, value in (("global_kernel", "local"), ("parallel_mode", "simd")):
-        if entry.get_str_attr(key) != value:
-            raise ValueError(f"kernel entry must have {key} = {value!r}")
+    if entry.get_str_attr("global_kernel") != "local":
+        raise ValueError("kernel entry must have global_kernel = 'local'")
+    parallel = entry.get_str_attr("parallel_mode")
+    if parallel not in ("simd", "mix_simd_simt"):
+        raise ValueError(f"kernel entry parallel_mode must be 'simd' or 'mix_simd_simt', got {parallel!r}")
     mix = entry.get_str_attr("mix_mode")
     if mix not in ("aiv", "mix"):
         raise ValueError(f"kernel entry mix_mode must be 'aiv' or 'mix', got {mix!r}")

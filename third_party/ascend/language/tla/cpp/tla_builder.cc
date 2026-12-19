@@ -1760,6 +1760,28 @@ void init_tla_builder(py::module &&m) {
           },
           py::arg("source"), py::arg("result_type"), py::arg("reassociation"),
           py::arg("output_shape") = std::nullopt)
+      .def(
+          "create_tla_stride_load",
+          [](TLABuilder &self, Value src, Value dst, Value offset, Value other,
+             const std::vector<Value> &strides,
+             const std::vector<Value> &numels) {
+            checkDmaBuffers(src, dst);
+            self.create<hivm::StrideLoadOp>(TypeRange{}, src, dst, offset,
+                                            other, strides, numels);
+          },
+          py::arg("src"), py::arg("dst"), py::arg("offset"), py::arg("other"),
+          py::arg("strides"), py::arg("numels"))
+      .def(
+          "create_tla_stride_store",
+          [](TLABuilder &self, Value src, Value dst, Value offset,
+             const std::vector<Value> &strides,
+             const std::vector<Value> &numels) {
+            checkDmaBuffers(src, dst);
+            // StrideStoreOp lists the GM destination first in ODS.
+            self.create<hivm::StrideStoreOp>(dst, src, offset, strides, numels);
+          },
+          py::arg("src"), py::arg("dst"), py::arg("offset"),
+          py::arg("strides"), py::arg("numels"))
       // Each explicit DMA binding materializes one native HIVM operation.
       .def(
           "create_tla_load",

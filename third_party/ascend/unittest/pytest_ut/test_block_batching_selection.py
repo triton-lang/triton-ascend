@@ -2,17 +2,16 @@
 """TTIR scoring, isolated selection and bounded backend compilation; CPU-only."""
 from block_batching_test_utils import assign_npu  # noqa: F401 - CPU-only fixture
 from block_batching_test_utils import parse
-import importlib
 import json
-import hashlib
 import os
 import subprocess
 import sys
 from pathlib import Path
 import tempfile
 import unittest
+import pytest
 from contextlib import ExitStack
-from types import SimpleNamespace, ModuleType
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from triton._C.libtriton import ascend, ir
@@ -297,10 +296,10 @@ for _ in range(20):
             self.assertEqual(result["ranked_candidates"], ["a0_f4", "unmerged"])
 
     def test_selection_worker_passes_target_to_ranking(self):
-        from triton.backends.ascend import block_auto, block_batching_report, block_batching_worker, compiler
+        from triton.backends.ascend import block_auto
 
-        def make_ttir(module, metadata, options):
-            metadata["block_batching"] = {"selected_axis": -1 if options.block_batching_factor == 1 else 0}
+        def lower(axis, factor):
+            return object(), {"selected_axis": -1 if factor == 1 else 0}
 
         def score(module, request):
             factor = json.loads(request)["factor"]
@@ -309,19 +308,9 @@ for _ in range(20):
                      score={1: 100, 2: 75, 4: 60}[factor], cores=48, blocks=256 // factor))
 
         for arch, expected in (("Ascend910_9382", 1), ("Ascend910_9391", 1), ("Ascend910B2", 4), ("Ascend950", 4)):
-            with self.subTest(arch=arch), ExitStack() as stack:
-                backend = Mock()
-                backend.parse_options.side_effect = lambda opts: SimpleNamespace(
-                    block_compile_context=(arch, None, (False, 24, 48), None), **opts)
-                stack.enter_context(patch.object(block_batching_report, "_has_dot", return_value=False))
-                stack.enter_context(patch.object(compiler, "make_ttir", side_effect=make_ttir))
-                stack.enter_context(patch.object(block_batching_worker, "_variant_key", return_value="variant"))
-                stack.enter_context(patch.object(block_batching_worker, "_candidate_cache"))
-                stack.enter_context(patch.object(block_batching_worker, "_cached_decline", return_value=None))
-                stack.enter_context(patch.object(block_batching_worker, "_pack_ttir", return_value={}))
-                stack.enter_context(patch.object(ascend, "score_block_ttir", side_effect=score))
-                result = block_auto._select_ttir(backend, Mock(), {}, {}, dict(grid=[256, 1, 1]), [], Path("unused"))
-                self.assertEqual(result["selection"]["factor"], expected)
+            with self.subTest(arch=arch), patch.object(ascend, "score_block_ttir", side_effect=score):
+                result = block_auto.select(dict(grid=[256, 1, 1]), [], arch, (False, 24, 48), -1, False, lower)
+                self.assertEqual(result["selected_factor"], expected)
 
     def test_missing_baseline_cost_forces_f1(self):
         request = dict(
@@ -423,116 +412,6 @@ for _ in range(20):
     def test_missing_target_resources_cannot_use_a5_defaults(self):
         result = self.score("module { tt.func public @kernel() { tt.return } }", cores=0)
         self.assertEqual(result["status"], "TTIR_MODEL_UNSUPPORTED")
-
-
-def selection_report(factor=2):
-    key = "unmerged" if factor == 1 else f"a0_f{factor}"
-    return dict(
-        selection=dict(factor=factor, selected_axis=-1 if factor == 1 else 0, selected_key=key, model_complete=True,
-                       reason="LOWEST_TTIR_SCORE",
-                       candidates={key: dict(factor=factor, axis=0, requested_axis=0, status="TTIR_COST_ESTIMATED")}),
-        plan=dict(candidates=[dict(axis=0, factor=factor)]), prepared=None if factor == 1 else dict(
-            variant="candidate", digest=hashlib.sha256(b"ttir").hexdigest(), report=dict(selected_axis=0)))
-
-
-class TestSelectionCache(unittest.TestCase):
-
-    def setUp(self):
-        from triton import knobs
-        from triton.backends.ascend import block_auto
-        self.auto = block_auto
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        self.root = Path(directory.name)
-        scope = knobs.cache.scope()
-        scope.__enter__()
-        self.addCleanup(scope.__exit__, None, None, None)
-        knobs.cache.dir = str(self.root / "cache")
-        self.body = dict(variant="source-target-options-env", contract=dict(grid=[256, 1, 1]), scalar_arguments=[123],
-                         target=dict(arch="Ascend950"), knobs={})
-        self.cache = block_auto._SelectionCache(self.body)
-        self.output = self.root / "selected.ttir"
-        self.output.write_bytes(b"ttir")
-
-    def test_decision_survives_new_cache_object_and_binds_full_request(self):
-        report = selection_report()
-        self.cache.store(report, self.output)
-        self.assertEqual(self.auto._SelectionCache(self.body).load(), report)
-        for field, value in (("variant", "changed"), ("contract", dict(grid=[128, 1, 1])), ("scalar_arguments", [124]),
-                             ("target", dict(arch="Ascend910_9391")), ("knobs", dict(debug=True))):
-            with self.subTest(field=field):
-                changed = self.auto._SelectionCache(dict(self.body, **{field: value}))
-                self.assertIsNone(changed.load())
-
-    def test_normal_f1_needs_no_snapshot(self):
-        report = selection_report(1)
-        self.cache.store(report, self.root / "absent")
-        self.assertEqual(self.cache.load(), report)
-
-    def test_corrupt_record_is_a_miss(self):
-        self.cache.store(selection_report(), self.output)
-        record = Path(self.cache.cache.get_file("block_auto.selection"))
-        for data in ("{", json.dumps(dict(version=99)), record.read_text().replace("LOWEST_TTIR_SCORE", "changed")):
-            record.write_text(data)
-            self.assertIsNone(self.cache.load())
-
-    def test_snapshot_is_checked_only_when_requested(self):
-        report = selection_report()
-        self.cache.store(report, self.output)
-        prepared = report["prepared"]
-        path = Path(self.cache.cache.get_file(f"selected-{prepared['digest']}.ttir"))
-        restored = self.root / "restored"
-        self.cache.restore_ttir(prepared, restored)
-        self.assertEqual(restored.read_bytes(), b"ttir")
-        path.write_bytes(b"corrupt")
-        self.assertEqual(self.cache.load(), report)
-        with self.assertRaises(self.auto._SelectionMiss):
-            self.cache.restore_ttir(prepared, restored)
-        path.unlink()
-        with self.assertRaises(self.auto._SelectionMiss):
-            self.cache.restore_ttir(prepared, restored)
-
-    def test_retryable_outcomes_and_unaudited_refusals_are_not_cached(self):
-        for change in ("failure", "candidate", "model_limit", "rejection", "decline"):
-            report = selection_report(1)
-            candidate = report["selection"]["candidates"]["unmerged"]
-            if change == "failure":
-                report["selection"]["failure_kind"] = "Timeout"
-            elif change == "candidate":
-                candidate["status"] = "TTIR_MODEL_UNSUPPORTED"
-            elif change == "model_limit":
-                candidate.update(status="TTIR_MODEL_UNSUPPORTED", error="analysis budget exhausted")
-            elif change == "rejection":
-                candidate.update(status="COMPILE_REJECTED", error="UNSUPPORTED_CALL")
-            else:
-                report["plan"]["declines"] = [dict(axis=0, factor=2, stage="ttir", reason="UNSUPPORTED_CALL")]
-            with self.subTest(change=change):
-                report["selection"]["model_complete"] = False
-                self.assertFalse(self.auto._cacheable_selection(report))
-
-    def test_audited_deterministic_outcomes_are_cached_without_a_priced_baseline(self):
-        from triton.backends.ascend.block_batching_worker import _CACHEABLE_DECLINES, _DETERMINISTIC_MODEL_LIMITS
-        # A kernel the model cannot price reaches the same verdict every time,
-        # so the decision persists instead of being rediscovered per process.
-        report = selection_report(1)
-        report["selection"].update(model_complete=False, reason="TTIR_BASELINE_MODEL_UNSUPPORTED")
-        report["selection"]["candidates"]["unmerged"].update(status="TTIR_MODEL_UNSUPPORTED",
-                                                             error=sorted(_DETERMINISTIC_MODEL_LIMITS)[0])
-        report["selection"]["candidates"]["a0_f2"] = dict(factor=2, axis=0, requested_axis=0, status="COMPILE_REJECTED",
-                                                          error="UNSUPPORTED_BYTE_OPERATION")
-        report["plan"]["declines"] = [dict(axis=0, factor=2, stage="ttir", reason="UNSUPPORTED_BYTE_OPERATION")]
-        self.assertIn("UNSUPPORTED_BYTE_OPERATION", _CACHEABLE_DECLINES)
-        self.assertTrue(self.auto._cacheable_selection(report))
-
-    def test_unsupported_batch_op_selection_is_cached_for_the_same_request(self):
-        report = selection_report(1)
-        report["selection"]["candidates"]["a0_f2"] = dict(status="COMPILE_REJECTED", error="UNSUPPORTED_BATCH_OP")
-        report["plan"]["declines"] = [dict(axis=-1, factor=2, stage="ttir", reason="UNSUPPORTED_BATCH_OP")]
-        self.assertTrue(self.auto._cacheable_selection(report))
-        self.cache.store(report, self.root / "absent")
-        self.assertEqual(self.auto._SelectionCache(self.body).load(), report)
-        report["plan"]["declines"][0]["stage"] = "ttadapter"
-        self.assertFalse(self.auto._cacheable_selection(report))
 
 
 class TestCompileContextCache(unittest.TestCase):
@@ -637,200 +516,6 @@ class TestCompileContextCache(unittest.TestCase):
         self.assertEqual(self.cache, {})
 
 
-class TestRankedRecovery(unittest.TestCase):
-
-    def setUp(self):
-        from triton import knobs
-        scope = knobs.compilation.scope()
-        scope.__enter__()
-        self.addCleanup(scope.__exit__, None, None, None)
-        knobs.compilation.always_compile = False
-
-    def run_selection(self, *, selected=4, decline=False, failure=None, arch="Ascend950", saved=None, binary_hit=True,
-                      baseline_error=None):
-        from triton.backends.ascend import block_auto as dispatch, block_batching_worker as worker
-        backend = Mock(target=GPUTarget("npu", arch, 32))
-        backend.parse_options.side_effect = lambda options: SimpleNamespace(block_batching_backend_revision="test", **
-                                                                            options)
-        source = SimpleNamespace(fn=SimpleNamespace(arg_names=["X"]))
-        baseline = SimpleNamespace(hash="f1")
-        events = []
-        env = {"TRITON_ENABLE_SANITIZER": "1", "NPU_DEVICE_LIMIT": "12,24"}
-
-        def compile_f1(*args):
-            events.append("f1")
-            if baseline_error is not None:
-                raise baseline_error
-            return baseline
-
-        plan = dict(candidates=[dict(axis=0, factor=2), dict(axis=0, factor=4)])
-        key = "unmerged" if selected == 1 else f"a0_f{selected}"
-        selection = dict(
-            factor=selected, selected_axis=-1 if selected == 1 else 0, selected_key=key,
-            candidates={key: dict(factor=selected, axis=0, requested_axis=0,
-                                  status="TTIR_COST_ESTIMATED")}, model_complete=True, reason="TTIR_SELECTED")
-        prepared = None if selected == 1 else dict(report=dict(selected_axis=0))
-
-        def attempt(operation, body, *, timeout):
-            self.assertGreater(timeout, 0)
-            self.assertEqual(operation, "select")
-            self.assertEqual(body["env_vars"], env)
-            events.append("ttir")
-            if failure:
-                raise worker.BatchCompileError("worker failed", kind=failure, stage="select")
-            return SimpleNamespace(payload=dict(report=dict(selection=selection, plan=plan, prepared=prepared)))
-
-        def compile_candidate(baseline, options, request, positions, *, allow_layout_retry=True, cached_only=False):
-            self.assertFalse(allow_layout_retry)
-            self.assertIn(request.factor, (2, 4))
-            events.append("binary-hit" if cached_only else request.factor)
-            if cached_only and not binary_hit:
-                return None
-            return SimpleNamespace(
-                candidate=None if decline else object(),
-                block_batching=decline if isinstance(decline, dict) else dict(reason="VV_TARGET_RESOURCE_REJECTED"))
-
-        contract = dict(grid=[256, 1, 1], arguments=dict(X=dict(kind="tensor")))
-        options = dict(block_auto_contract=json.dumps(contract), block_batching_factor="auto")
-        with ExitStack() as stack:
-            store = saved if saved is not None else Mock(load=lambda: None)
-            stack.enter_context(patch.object(dispatch, "_SelectionCache", return_value=store))
-            for name, value in [("_freeze_refusal", None), ("_candidate_refusal", None), ("_runtime_positions", [0]),
-                                ("_freeze_source", Mock())]:
-                stack.enter_context(patch.object(worker, name, return_value=value))
-            stack.enter_context(patch.object(worker, "_variant_key", return_value="f1"))
-            stack.enter_context(
-                patch.object(worker, "_worker_request", side_effect=lambda b, s, o, e, v: dict(env_vars=e)))
-            stack.enter_context(patch.object(worker, "_attempt", side_effect=attempt))
-            stack.enter_context(patch.object(worker.CandidateCompiler, "compile", side_effect=compile_candidate))
-            stack.enter_context(patch.object(batching, "BatchKernel", return_value=SimpleNamespace()))
-            result = dispatch.compile_auto_bundle(backend, source, options, compile_f1, env_vars=env)
-        return result.block_auto_selection, events
-
-    def test_only_winner_and_f1_enter_backend(self):
-        result, events = self.run_selection()
-        self.assertEqual(events, ["ttir", "f1", 4])
-        self.assertEqual(result["selected_factor"], 4)
-
-    def test_cached_binary_does_not_start_worker_or_read_ttir(self):
-        saved = Mock()
-        saved.load.return_value = selection_report()
-        saved.restore_ttir.side_effect = AssertionError("binary hit must not read TTIR")
-        result, events = self.run_selection(selected=2, saved=saved)
-        self.assertEqual(events, ["f1", "binary-hit"])
-        self.assertEqual(result["selected_factor"], 2)
-        saved.store.assert_not_called()
-
-    def test_evicted_binary_uses_saved_ttir_without_reselection(self):
-        saved = Mock(load=lambda: selection_report())
-        result, events = self.run_selection(selected=2, saved=saved, binary_hit=False)
-        self.assertEqual(events, ["f1", "binary-hit", 2])
-        saved.restore_ttir.assert_called_once()
-
-    def test_evicted_binary_and_ttir_reselect(self):
-        from triton.backends.ascend import block_auto
-        saved = Mock(load=lambda: selection_report(), restore_ttir=Mock(side_effect=block_auto._SelectionMiss))
-        result, events = self.run_selection(selected=2, saved=saved, binary_hit=False)
-        self.assertEqual(events, ["f1", "binary-hit", "ttir", "f1", 2])
-        saved.store.assert_called_once()
-
-    def test_complete_f1_decision_is_cached_but_failures_are_not(self):
-        for options, stored in ((dict(selected=1), True), (dict(decline=True), False), (dict(failure="Timeout"),
-                                                                                        False)):
-            saved = Mock(load=lambda: None)
-            self.run_selection(saved=saved, **options)
-            self.assertEqual(saved.store.called, stored)
-
-    def test_cached_f1_does_not_start_a_worker(self):
-        saved = Mock(load=lambda: selection_report(1))
-        result, events = self.run_selection(saved=saved)
-        self.assertEqual(events, ["f1"])
-        self.assertEqual(result["selected_factor"], 1)
-        saved.restore_ttir.assert_not_called()
-
-    def test_forced_compile_ignores_decision_cache(self):
-        from triton import knobs
-        saved = Mock(load=Mock(side_effect=AssertionError("forced compile read selection cache")))
-        with knobs.compilation.scope():
-            knobs.compilation.always_compile = True
-            _, events = self.run_selection(saved=saved)
-        self.assertEqual(events, ["ttir", "f1", 4])
-        saved.store.assert_not_called()
-
-    def test_baseline_winner_only_compiles_f1(self):
-        result, events = self.run_selection(selected=1)
-        self.assertEqual(events, ["ttir", "f1"])
-        self.assertEqual(result["selected_factor"], 1)
-
-    def test_rejected_winner_keeps_f1_without_compiling_runner_up(self):
-        result, events = self.run_selection(decline=True)
-        self.assertEqual(events, ["ttir", "f1", 4])
-        self.assertEqual(result["selected_factor"], 1)
-        self.assertEqual(result["reason"], "BASELINE_AFTER_CANDIDATE_REJECTION")
-
-    def test_candidate_failure_preserves_diagnostics_without_caching_selection(self):
-        decline = dict(reason="CANDIDATE_COMPILATION_FAILED", failure_kind="InternalError", stage="npubin",
-                       backend_diagnostic="ub overflow; operations cannot be fused")
-        for cached in (False, True):
-            with self.subTest(cached=cached):
-                saved = Mock(load=lambda: selection_report() if cached else None)
-                result, events = self.run_selection(decline=decline, saved=saved)
-                self.assertEqual(events, ["f1", "binary-hit"] if cached else ["ttir", "f1", 4])
-                self.assertEqual(result["selected_factor"], 1)
-                self.assertEqual(result["compile_rejections"], [dict(key="a0_f2" if cached else "a0_f4", **decline)])
-                saved.store.assert_not_called()
-                saved.restore_ttir.assert_not_called()
-
-    def test_baseline_failure_is_not_a_candidate_fallback(self):
-        error = RuntimeError("F1 compilation failed")
-        with self.assertRaises(RuntimeError) as caught:
-            self.run_selection(baseline_error=error)
-        self.assertIs(caught.exception, error)
-
-    def test_supported_targets_use_the_selection_worker(self):
-        for arch in ("Ascend950", "Ascend910_9391", "Ascend910B1", "Ascend910B4"):
-            with self.subTest(arch=arch):
-                result, events = self.run_selection(arch=arch, selected=2)
-                self.assertEqual(events, ["ttir", "f1", 2])
-                self.assertEqual(result["selected_factor"], 2)
-
-    def test_abnormal_worker_exits_do_not_masquerade_as_declines(self):
-        from triton.backends.ascend.block_batching_worker import BatchCompileError
-        for kind in ("Signal", "InternalError"):
-            with self.subTest(kind=kind), self.assertRaises(BatchCompileError) as caught:
-                self.run_selection(failure=kind)
-            self.assertEqual(caught.exception.kind, kind)
-
-    def test_selection_timeout_keeps_retryable_f1(self):
-        result, events = self.run_selection(failure="Timeout")
-        self.assertEqual(events, ["ttir", "f1"])
-        self.assertEqual(result["failure_kind"], "Timeout")
-
-    def test_auto_does_not_retry_a_rejected_layout(self):
-        from triton.backends.ascend import block_batching_worker as worker
-        compiler = worker.CandidateCompiler(Mock(), Mock(), {})
-        decline = dict(reason="LAYOUT_TARGET_RESOURCE_REJECTED", stage="npubin", diagnostic="UB capacity exceeded",
-                       factor=4, axis=0)
-        with patch.object(compiler, "_variant", return_value=(decline, None)) as attempt, \
-             patch.object(worker, "rejected_bundle", return_value="fallback"):
-            result = compiler.compile(Mock(), dict(block_batching_layout="auto"), batching.BatchRequest(4, 0), [],
-                                      allow_layout_retry=False)
-        self.assertEqual(result, "fallback")
-        attempt.assert_called_once()
-
-
-BACKEND = Path(__file__).resolve().parents[2] / "backend"
-
-
-def module(name, **values):
-    result = ModuleType(name)
-    result.__dict__.update(values)
-    return result
-
-
-PACKAGE = "_block_auto_private_test"
-
-
 class Tensor:
     dtype = "torch.float32"
     shape = (256, 512)
@@ -846,154 +531,49 @@ class TestHostIntegration(unittest.TestCase):
 
     def setUp(self):
         self.calls = []
-        self.config = module(PACKAGE + ".reuse.config", enabled=lambda: False)
-        self.patcher = patch.dict(
-            sys.modules, {
-                PACKAGE: module(PACKAGE, __path__=[str(BACKEND)]),
-                PACKAGE + ".reuse": module(PACKAGE + ".reuse", __path__=[]),
-                PACKAGE + ".reuse.config": self.config,
-            })
-        self.patcher.start()
-        self.addCleanup(self.patcher.stop)
-        self.batching = importlib.import_module(PACKAGE + ".block_batching")
-        self.dispatch = self.batching
+        self.batching = batching
         capture = patch.object(self.batching, "_capture_state", return_value=False)
         self.capture = capture.start()
         self.addCleanup(capture.stop)
-        cores = patch.object(self.batching, "_available_vector_cores", return_value=56)
-        cores.start()
-        self.addCleanup(cores.stop)
-        self.backend = SimpleNamespace(target=SimpleNamespace(arch="Ascend950"),
-                                       prepare_block_compile_options=lambda values, **_: dict(values))
-        self.fn = SimpleNamespace(fn=lambda: None, cache_key="test-kernel", arg_names=["x", "size", "BLOCK"],
-                                  device_caches={0: [{}, {}, None, None, self.bind]})
+        self.fn = SimpleNamespace(fn=lambda: None, arg_names=["x", "size", "BLOCK"])
         self.kwargs = dict(block_batching_factor="auto", BLOCK=512)
-        self.result = object()
 
     def bind(self, *args, **kwargs):
         self.calls.append("bind")
         return dict(x=args[0], size=args[1], BLOCK=kwargs["BLOCK"]), [("*fp32", None), ("i32", None),
                                                                       ("constexpr", 512)], kwargs
 
-    def tail(self, *args, **kwargs):
-        self.calls.append((args, kwargs))
-        if kwargs.get("memory_key") is not None:
-            self.fn.device_caches[0][0][kwargs["memory_key"]] = self.result
-        return self.result
+    def request(self, options, grid=(256, )):
+        from triton.runtime.autotuner import _autotuning_kernel
+        return self.batching._request(options, True, _autotuning_kernel.get() is self.fn.fn, grid, self.fn.arg_names)
 
-    def run_handler(self, grid=(256, ), warmup=False):
-        return self.batching.get_launch_handler().run(self.fn, (Tensor(), 131072), self.kwargs, grid, warmup, 0, 42,
-                                                      self.backend, self.tail)
-
-    def test_cached_proof_shares_data_values_only_within_one_abi(self):
-
-        def bind(output, seed, offset, **options):
-            # A kernel that disables alignment specialization for these runtime integers.
-            seed_type = "i32" if seed < 2**31 else "u32"
-            return dict(output=output, seed=seed, offset=offset), [("*fp32", None), (seed_type, None),
-                                                                   ("i32", None)], options
-
-        self.fn.arg_names = ["output", "seed", "offset"]
-        self.fn.device_caches[0][4] = bind
-        kernel = Mock(spec=self.batching.BatchKernel)
-        kernel.block_auto_data_arguments = ("seed", )
-        seen = []
-
-        def tail(args, kwargs, *more, **hooks):
-            seen.append((args[1:], json.loads(kwargs["block_auto_contract"])["arguments"]))
-            self.fn.device_caches[0][0][hooks["memory_key"]] = kernel
-            return kernel
-
-        def launch(seed, offset=32):
-            args = (Tensor(), seed, offset)
-            self.batching.get_launch_handler().run(self.fn, args, {}, (256, ), False, 0, 42, self.backend, tail)
-            self.assertEqual(seen[-1][0], (seed, offset))
-            return seen[-1][1]
-
-        self.assertEqual(launch(8)["seed"]["value"], 8)  # A cold family needs the native TTIR proof.
-        shared = launch(8)
-        self.assertNotIn("value", shared["seed"])
-        self.assertEqual(launch(16), shared)
-        self.assertEqual(launch(16, 64)["offset"]["value"], 64)
-        for value in (-1, 0, 1):
-            self.assertEqual(launch(value)["seed"]["value"], value)
-        self.assertEqual(launch(2**31)["seed"]["value"], 2**31)  # A new ABI needs its own proof.
-        self.fn.cache_key = "different-source"
-        self.assertEqual(launch(8)["seed"]["value"], 8)
-
-    def test_auto_contract_resolves_grid_once_and_excludes_constexpr(self):
-
-        def grid(bound):
-            self.calls.append("grid")
-            return (bound["size"] // bound["BLOCK"], )
-
-        self.assertIs(self.run_handler(grid), self.result)
-        self.assertEqual(self.calls[:2], ["bind", "grid"])
-        self.assertEqual(len(self.calls), 3)
-        args, kwargs = self.calls[-1]
-        self.assertEqual(args[2], (256, ))
-        contract = json.loads(args[1]["block_auto_contract"])
+    def test_auto_contract_uses_bound_values_and_excludes_constexpr(self):
+        args = (Tensor(), 131072)
+        plain, request = self.request(self.kwargs)
+        bound, spec, _ = self.bind(*args, **plain)
+        options = self.batching._prepare_launch(request, (256, 1, 1), bound, spec, False)
+        contract = options["block_auto_contract"]
         self.assertEqual(contract["argument_order"], ["x", "size"])
-        self.assertEqual(contract["grid"], [256, 1, 1])
+        self.assertEqual(contract["grid"], (256, 1, 1))
         self.assertEqual(contract["arguments"]["x"]["shape"], [256, 512])
         self.assertNotIn("block_auto_contract", self.kwargs)
+        self.assertEqual(self.calls, ["bind"])
+        self.assertEqual(self.request(dict(BLOCK=512)), (plain, request))
 
-    def test_cv_reselects_changed_grid_and_reuses_warm_decisions(self):
-        compiled = []
-
-        def tail(args, options, grid, *unused, memory_key, **hooks):
-            self.assertIsInstance(memory_key, str)
-            self.assertEqual(json.loads(json.dumps(memory_key)), memory_key)
-            kernels = self.fn.device_caches[0][0]
-            if memory_key not in kernels:
-                compiled.append(tuple(grid))
-                kernels[memory_key] = SimpleNamespace(block_auto_cache_grid=options['block_batching_grid'])
-            return kernels[memory_key]
-
-        self.tail = tail
-        large = self.run_handler((512, ))
-        small = self.run_handler((128, ), warmup=True)
-        self.assertIsNot(large, small)
-        self.assertIs(self.run_handler((128, 1, 1)), small)
-        self.assertIs(self.run_handler((512, )), large)
-        self.assertEqual(compiled, [(512, ), (128, )])
-        self.fn.device_caches[0][0].clear()
-        self.assertIsNot(self.run_handler((128, )), small)
-        self.assertEqual(len(compiled), 3)
-
-    def test_vv_shapes_keep_ordinary_specialization_reuse(self):
-        keys = []
-
-        def tail(*args, memory_key, **hooks):
-            keys.append(memory_key)
-            return self.fn.device_caches[0][0].setdefault(memory_key, SimpleNamespace())
-
-        self.tail = tail
-        first = self.run_handler((512, ))
-        self.assertIs(self.run_handler((128, )), first)
-        self.assertEqual(keys[0], keys[1])
-
-    def test_omitted_factor_matches_explicit_auto(self):
-        explicit, _ = self.dispatch.prepare_launch(self.fn, (Tensor(), 131072), self.kwargs, (256, ), False, 0,
-                                                   self.backend)
-        self.kwargs.pop("block_batching_factor")
-        self.calls.clear()
-        self.run_handler()
-        prepared = self.calls[-1][0][1]
-        self.assertEqual(prepared, explicit)
-        self.assertEqual(list(prepared), list(explicit))
-        self.assertEqual(prepared["block_batching_factor"], "auto")
-        self.assertNotIn("block_batching_factor", self.kwargs)
+    def test_generalization_only_removes_proven_data_arguments(self):
+        for value in (-1, 0, 1, 2, 64):
+            arguments = {"data": {"value": value}, "bound": {"value": value}}
+            self.batching._generalize_data_arguments(arguments, ("data", ))
+            self.assertEqual(arguments["bound"], {"value": value})
+            self.assertEqual(arguments["data"], {} if value > 1 else {"value": value})
 
     def test_generic_autotune_default_and_explicit_options(self):
         from contextlib import nullcontext
         from triton.runtime import autotuner
 
         def launch(*args, grid, **options):
-            prepared, _ = self.dispatch.prepare_launch(self.fn, args, options, grid, False, 0, self.backend)
-            # An omitted factor is the ordinary compilation, which the option
-            # default already spells as 1, so the key stays out of the options.
-            seen.append(prepared.get("block_batching_factor", 1))
+            prepared, request = self.request(options, grid)
+            seen.append(request)
             return prepared
 
         def bench(fn, quantiles):
@@ -1022,13 +602,13 @@ class TestHostIntegration(unittest.TestCase):
                     tuned.warmup(Tensor(), 131072, **options)
                     tuned.run(Tensor(), 131072, **options)
                     tuned.run(Tensor(), 131072, **options)  # Cached best configuration.
-                self.assertEqual(seen, [1 if factor is None else factor] * 6)
+                self.assertEqual(seen, [None] * 6)
                 if factor is None:
                     self.assertEqual(self.calls, [])
                     self.capture.assert_not_called()
                 self.assertIsNone(autotuner._autotuning_kernel.get())
-                direct = launch(Tensor(), 131072, grid=(256, ), BLOCK=512)
-                self.assertEqual(direct["block_batching_factor"], "auto")
+                launch(Tensor(), 131072, grid=(256, ), BLOCK=512)
+                self.assertEqual(seen[-1], "auto")
 
     def test_generic_autotune_scope_resets_on_failure(self):
         from contextlib import nullcontext
@@ -1057,197 +637,84 @@ class TestHostIntegration(unittest.TestCase):
         with ThreadPoolExecutor(max_workers=1) as pool, autotuner._autotune_scope(self.fn.fn):
             self.assertIsNone(pool.submit(autotuner._autotuning_kernel.get).result())
             with autotuner._autotune_scope(other):
-                self.run_handler()
-                self.assertEqual(self.calls[-1][0][1]["block_batching_factor"], "auto")
+                self.assertEqual(self.request(self.kwargs)[1], "auto")
             self.assertIs(autotuner._autotuning_kernel.get(), self.fn.fn)
-            self.run_handler()
-            self.assertNotIn("block_batching_factor", self.calls[-1][0][1])
+            self.assertIsNone(self.request(self.kwargs)[1])
             self.fn.arg_names.append("block_batching_factor")
-            options, _ = self.dispatch.prepare_launch(self.fn, (), self.kwargs, (256, ), True, 0, self.backend)
-            self.assertIs(options, self.kwargs)  # A kernel argument is not a compiler option.
+            self.assertIs(self.request(self.kwargs)[0], self.kwargs)
         self.assertIsNone(autotuner._autotuning_kernel.get())
 
     def test_incomplete_tensor_metadata_does_not_break_default_launch(self):
-        wrapper = SimpleNamespace(dtype="fp32", shape=(256, 512), stride=lambda: (512, 1))
-        self.assertEqual(self.dispatch._argument(wrapper), dict(kind="unsupported"))
+        self.assertEqual(self.batching._argument(object()), {"kind": "unsupported"})
+        self.assertIsNone(self.batching._prepare_launch("auto", (256, 1, 1), {"x": object()}, [("*fp32", None)], True))
 
-    def test_float_launch_arguments_keep_finite_values_only(self):
-        for value in (0.75, float("inf"), float("nan")):
-            with self.subTest(value=value):
-                options, _ = self.dispatch.prepare_launch(self.fn, (Tensor(), value), self.kwargs, (256, ), False, 0,
-                                                          self.backend)
-                argument = json.loads(options["block_auto_contract"])["arguments"]["size"]
-                expected = dict(kind="scalar", value=value) if value == 0.75 else dict(kind="unsupported")
-                self.assertEqual(argument, expected)
+    def test_finite_scalars_only(self):
+        for value in (float("nan"), float("inf"), -float("inf")):
+            self.assertEqual(self.batching._argument(value), {"kind": "unsupported"})
+        self.assertEqual(self.batching._argument(1.25), {"kind": "scalar", "value": 1.25})
 
-    def test_explicit_factors_keep_manual_dispatch(self):
+    def test_manual_options_do_not_split_baseline(self):
         for factor in (1, 2, 4):
-            context = ("Ascend950", 24 // factor, (True, 24 // factor, 48 // factor), None)
-            self.backend.prepare_block_compile_options = Mock(
-                side_effect=lambda values, **_: dict(values, block_compile_context=context))
-            self.kwargs = dict(BLOCK=512, block_batching_axis=0)
-            self.kwargs["block_batching_factor"] = factor
-            self.calls.clear()
-            self.assertIs(self.run_handler(), self.result)
-            self.assertEqual(len(self.calls), 1)
-            if factor == 1:
-                self.assertIs(self.calls[0][0][1], self.kwargs)
-                self.backend.prepare_block_compile_options.assert_not_called()
-            else:
-                self.assertEqual(self.calls[0][0][1], dict(self.kwargs, block_compile_context=context))
-                self.backend.prepare_block_compile_options.assert_called_once_with(self.kwargs,
-                                                                                   cache=self.fn.device_caches[0][1])
+            options = dict(self.kwargs, block_batching_factor=factor, block_batching_axis=1,
+                           block_batching_layout="semantic_only")
+            plain, request = self.request(options)
+            self.assertEqual(plain, {"BLOCK": 512})
+            self.assertEqual(request, (factor, 1, "semantic_only") if factor > 1 else None)
+            self.assertEqual(options["block_batching_factor"], factor)
 
-    def test_warmup_uses_the_same_contract_as_launch(self):
-        self.kwargs.pop("block_batching_factor")
-        self.run_handler(warmup=True)
-        warmed = self.calls[-1][0][1]
-        self.run_handler()
-        self.assertEqual(warmed, self.calls[-1][0][1])
-        self.assertEqual(warmed["block_batching_factor"], "auto")
-        incomplete = SimpleNamespace(dtype="fp32", shape=(1, ), stride=lambda: (1, ))
-        options, _ = self.dispatch.prepare_launch(self.fn, (incomplete, 131072), self.kwargs, (256, ), True, 0,
-                                                  self.backend)
-        self.assertNotIn("block_batching_factor", options)
-        self.assertNotIn("block_auto_contract", options)
-
-    def test_capture_uses_baseline_without_binding_or_grid_evaluation(self):
-        self.kwargs.pop("block_batching_factor")
-
-        def unavailable(_):
-            self.fail("grid must stay lazy")
-
-        for warmup, capture in ((True, True), (False, True), (False, None)):
-            self.calls.clear()
-            self.capture.return_value = capture
-            self.run_handler(unavailable, warmup)
-            self.assertEqual(len(self.calls), 1)
-            values, _ = self.calls[0]
-            self.assertNotIn("block_batching_factor", values[1])
-            self.assertIs(values[2], unavailable)
-
-    def test_auto_disabled_target_and_invalid_grid_keep_baseline(self):
-        self.kwargs.pop("block_batching_factor")
-        for target, grid in (("Ascend310B4", (256, )), ("Ascend910_9391", (256, )), ("Ascend950", (0, ))):
-            self.backend.target.arch = target
-            self.calls.clear()
-            self.run_handler(grid)
-            self.assertNotIn("block_batching_factor", self.calls[-1][0][1])
-
-    def test_supported_targets_enter_auto_with_the_same_contract(self):
-        self.run_handler()
-        expected = self.calls[-1][0][1]["block_auto_contract"]
-        for target in ("Ascend950PR_9579", "Ascend910_9589", "Ascend910B1", "Ascend910B2", "Ascend910B3",
-                       "Ascend910B4"):
-            self.backend.target.arch = target
-            self.calls.clear()
-            self.run_handler()
-            options = self.calls[-1][0][1]
-            self.assertEqual(options["block_batching_factor"], "auto", target)
-            self.assertEqual(options["block_auto_contract"], expected, target)
-
-    def test_single_program_keeps_normal_cache_without_contract(self):
-        for grid, axis in (((1, ), -1), ((1, 1, 1), -1), ((8, 1), 1)):
-            self.kwargs["block_batching_axis"] = axis
-            self.calls.clear()
-            self.run_handler(grid)
-            options = self.calls[-1][0][1]
-            self.assertNotIn("block_batching_factor", options)
-            self.assertNotIn("block_auto_contract", options)
-
-    def test_other_frontends_keep_their_original_compilation_path(self):
-        self.fn.ASTSource = SimpleNamespace(frontend_kind="tla")
-        self.kwargs.pop("block_batching_factor")
-        self.run_handler()
-        self.assertEqual(len(self.calls), 1)
-        self.assertNotIn("block_batching_factor", self.calls[0][0][1])
-
-    def test_shape_and_scalar_values_are_part_of_jit_option_identity(self):
-        first, _ = self.dispatch.prepare_launch(self.fn, (Tensor(), 131072), self.kwargs, (256, ), False, 0,
-                                                self.backend)
-        second, _ = self.dispatch.prepare_launch(self.fn, (Tensor(), 65536), self.kwargs, (128, ), False, 0,
-                                                 self.backend)
-        self.assertNotEqual(first["block_auto_contract"], second["block_auto_contract"])
-
-    def test_reuse_keeps_original_grid_and_unfragmented_options(self):
-        self.config.enabled = lambda: True
-        grid = Mock(side_effect=AssertionError("reuse must receive the unevaluated grid"))
-
-        def reuse(fn, args, kwargs, grid, warmup, device, stream, backend, tail):
-            self.assertIs(fn, self.fn)
-            self.assertNotIn("block_auto_contract", kwargs)
-            self.assertNotIn("block_batching_factor", kwargs)
-            return tail(args, kwargs, grid, warmup, device, stream)
-
-        with patch.dict(sys.modules,
-                        {PACKAGE + ".reuse.bridge": module("bridge", get_handler=lambda: SimpleNamespace(run=reuse))}):
-            self.assertIs(self.run_handler(grid), self.result)
+    def test_callable_grid_is_left_to_jit(self):
+        grid = Mock(side_effect=AssertionError("premature evaluation"))
+        for factor in ("auto", 1, 2, 4):
+            plain, request = self.request(dict(self.kwargs, block_batching_factor=factor), grid)
+            self.assertEqual(plain, {"BLOCK": 512})
+            self.assertIsNone(request)
         grid.assert_not_called()
-        self.assertNotIn("bind", self.calls)
-        self.assertEqual(len([item for item in self.calls if isinstance(item, tuple)]), 1)
 
-    def test_equivalent_auto_decisions_share_device_handle_and_identity(self):
-        cache = {}
+    def test_invalid_options_are_rejected_even_when_autotuning(self):
+        for factor in (0, -1, True, False, "2", None):
+            with self.assertRaises(ValueError):
+                self.batching._request({"block_batching_factor": factor}, False, True, lambda: None, ())
 
-        class Report(dict):
 
-            def __repr__(self):
-                representations.append(self)
-                return super().__repr__()
+@pytest.mark.parametrize("mode", ["simd", "simt_only"])
+def test_ordinary_binding_reuses_rotating_specializations_and_current_arguments(mode):
+    import inspect
+    import weakref
+    import torch
+    from triton.runtime.jit import KernelParam, create_function_from_signature, compute_cache_key
+    from triton.backends.ascend.utils import _InternalNPUOptionInt
 
-        representations = []
+    def kernel(x, n, out, alpha=2):
+        pass
 
-        class Kernel:
-            hash = "same-artifact"
-            block_batching = Report(reason="DISABLED")
-            block_auto_selection = Report(selected_factor=1, reason="GRID_BELOW_CORE_FLOOR")
+    sig = inspect.signature(kernel)
+    params = [KernelParam(i, p, False, False) for i, p in enumerate(sig.parameters.values())]
+    backend = AscendBackend(GPUTarget("npu", "Ascend950", 0))
+    binder = create_function_from_signature(sig, params, backend)
+    keys = batching.get_launch_handler().create_key_cache()
 
-            def __init__(self):
-                self._init_handles = Mock()
+    def key(x, n, **options):
+        out = torch.empty_like(x)
+        bound, spec, opts = binder(x, n, out=out, compile_mode=mode, **options)
+        assert bound["x"] is x and bound["out"] is out and bound["alpha"] == 2
+        return compute_cache_key(keys, spec, opts)
 
-        first, second = Kernel(), Kernel()
-        with patch.object(self.batching, "BatchKernel", Kernel):
-            self.assertIs(self.dispatch.initialize_auto_kernel(cache, first), first)
-            self.assertIs(self.dispatch.initialize_auto_kernel(cache, first), first)
-            first._init_handles.assert_called_once()
-            self.assertEqual(len(representations), 2)
-            self.assertIs(self.dispatch.initialize_auto_kernel(cache, second), first)
-            self.assertIs(self.dispatch.initialize_auto_kernel(cache, second), first)
-            self.assertEqual(len(representations), 4)
-            self.assertEqual(first._init_handles.call_count, 2)
-            second._init_handles.assert_not_called()
-            # A different device/native cache cannot reuse the previous handle.
-            self.assertIs(self.dispatch.initialize_auto_kernel({}, second), second)
-            changed = Kernel()
-            changed.block_auto_selection = {"selected_factor": 1, "reason": "MODEL_INCOMPLETE"}
-            self.assertIs(self.dispatch.initialize_auto_kernel(cache, changed), changed)
-            cache.clear()
-            self.assertIs(self.dispatch.initialize_auto_kernel(cache, second), second)
-
-    def test_failed_auto_initialization_is_retried(self):
-
-        class Kernel:
-            hash = "artifact"
-            block_batching = {"reason": "DISABLED"}
-            block_auto_selection = {"selected_factor": 1}
-
-        kernel = Kernel()
-        kernel._init_handles = Mock(side_effect=[RuntimeError("load failed"), None])
-        cache = {}
-        with patch.object(self.batching, "BatchKernel", Kernel):
-            with self.assertRaisesRegex(RuntimeError, "load failed"):
-                self.dispatch.initialize_auto_kernel(cache, kernel)
-            self.assertIs(self.dispatch.initialize_auto_kernel(cache, kernel), kernel)
-            self.assertIs(self.dispatch.initialize_auto_kernel(cache, kernel), kernel)
-        self.assertEqual(kernel._init_handles.call_count, 2)
-
-    def test_launch_exception_is_not_replayed(self):
-
-        def fail(*args, **kwargs):
-            self.calls.append("launch")
-            raise RuntimeError("launch error")
-
-        self.tail = fail
-        with self.assertRaisesRegex(RuntimeError, "launch error"):
-            self.run_handler()
-        self.assertEqual(self.calls.count("launch"), 1)
+    x = torch.empty(33)
+    ref = weakref.ref(x)
+    sizes = (32, 1, 1 << 40)
+    expected = [key(x, n) for n in sizes]
+    assert len(set(expected)) == 3
+    del x
+    assert ref() is None
+    buf = torch.empty(33)
+    assert [key(buf, n) for n in sizes * 3] == expected * 3
+    assert key(buf, 48) == expected[0]
+    assert (key(buf, 33) != expected[0]) == (mode == "simt_only")
+    assert (key(buf[1:], 32) != expected[0]) == (mode == "simt_only")
+    assert key(buf.half(), 32) != expected[0]
+    assert key(buf, 32, debug=True) != expected[0]
+    tiled = key(buf, 32, grid_num_tiles=_InternalNPUOptionInt(512))
+    assert tiled != expected[0] and key(buf, 32, grid_num_tiles=_InternalNPUOptionInt(256)) != tiled
+    assert key(buf, 32, grid_num_tiles=512) == expected[0]
+    keys.clear()
+    assert [key(buf, n) for n in sizes] == expected

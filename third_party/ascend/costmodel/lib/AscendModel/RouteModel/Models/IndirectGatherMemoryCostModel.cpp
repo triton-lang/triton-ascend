@@ -595,6 +595,16 @@ double IndirectGatherMemoryCostModel::nativeChainCycles(
       isa<Float8E4M3FNType, Float8E5M2Type>(element));
 }
 
+bool IndirectGatherMemoryCostModel::matchesLayout(const LogicalStage &stage) {
+  const auto &patterns = stage.workload.addressPatterns;
+  if (patterns.size() != 1 || patterns.front().axes.empty())
+    return false;
+  return llvm::all_of(patterns.front().axes,
+                      [](const AddressAxisSummary &axis) {
+                        return axis.offsetAxisInfo == "unstructured";
+                      });
+}
+
 StageMemoryCost IndirectGatherMemoryCostModel::cost(
     const LogicalStage &stage, const HardwareProfile &profile,
     const StageImplementation &implementation) const {
@@ -602,13 +612,7 @@ StageMemoryCost IndirectGatherMemoryCostModel::cost(
     return {};
   // The calibration used one AIV and the original unsliced TTIR tensor.
   // CV partitioned implementations retain the generic resource model.
-  if (implementation.aivSubblocks != 1 ||
-      stage.workload.addressPatterns.size() != 1)
-    return {};
-  const auto &axes = stage.workload.addressPatterns.front().axes;
-  if (axes.empty() || !llvm::all_of(axes, [](const AddressAxisSummary &axis) {
-        return axis.offsetAxisInfo == "unstructured";
-      }))
+  if (implementation.aivSubblocks != 1 || !matchesLayout(stage))
     return {};
   StageMemoryCost result;
   if (implementation.mode == StageMode::SIMD) {

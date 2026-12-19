@@ -651,8 +651,32 @@ struct KernelTimingProfile {
   }
 };
 
+// Stage layouts are known only after partitioning. Share a successful load
+// across kernels using the same cached profile and its dependency stamps.
+struct DeferredIndirectParameters {
+  explicit DeferredIndirectParameters(std::string path)
+      : path(std::move(path)) {}
+
+  llvm::Expected<std::shared_ptr<const IndirectMemoryParameters>> get() {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (!parameters) {
+      auto loaded = IndirectMemoryParameters::load(path);
+      if (!loaded)
+        return loaded.takeError();
+      parameters = std::move(*loaded);
+    }
+    return parameters;
+  }
+
+private:
+  std::string path;
+  std::mutex mutex;
+  std::shared_ptr<const IndirectMemoryParameters> parameters;
+};
+
 struct CandidateProfile {
   HardwareProfile hardware;
+  std::shared_ptr<DeferredIndirectParameters> deferredIndirect;
   std::vector<std::string> compatibleTargets;
   std::string scoreUnit;
   std::string contentSha256;
@@ -2645,12 +2669,18 @@ loadCandidateProfileUncached(llvm::StringRef pathRef, unsigned sections,
   hardware.target = reader.string(*root, "target", "profile");
   if (auto reference = root->getString("indirect_memory_profile")) {
     std::string resolved = resolveProfileReference(path, *reference);
-    auto parameters = IndirectMemoryParameters::load(resolved);
-    if (!parameters)
-      return parameters.takeError();
-    hardware.indirectMemoryParameters = std::move(*parameters);
     if (dependencies)
       dependencies->push_back(resolved);
+    if (sections & Diagnostics) {
+      // The full report includes the indirect asset in the profile digest.
+      auto parameters = IndirectMemoryParameters::load(resolved);
+      if (!parameters)
+        return parameters.takeError();
+      hardware.indirectMemoryParameters = std::move(*parameters);
+    } else {
+      profile.deferredIndirect =
+          std::make_shared<DeferredIndirectParameters>(std::move(resolved));
+    }
   } else if (root->get("simt_indirect_load_model") ||
              root->get("simd_indirect_load_model") ||
              root->get("simt_indirect_store_model") ||
@@ -4530,6 +4560,14 @@ static llvm::Expected<StageCostModelSummary> evaluateStageModel(
     subwarpIndirectCompositeOwner.reset();
 
   HardwareProfile hardwareProfile = profile.hardware;
+  if (profile.deferredIndirect &&
+      llvm::any_of(partition->stages,
+                   IndirectGatherMemoryCostModel::matchesLayout)) {
+    auto parameters = profile.deferredIndirect->get();
+    if (!parameters)
+      return parameters.takeError();
+    hardwareProfile.indirectMemoryParameters = std::move(*parameters);
+  }
   if (hardwareProfile.simd.dotPhysicalResourceTarget != options.actualTarget)
     hardwareProfile.simd.dotPhysicalResourceFormula.reset();
   // Non-empty targets were already validated against

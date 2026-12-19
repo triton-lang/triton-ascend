@@ -41,6 +41,19 @@ def reduction(axis):
 PLAIN = '''module { tt.func public @f(%x: tensor<64xi32>) -> tensor<64xi32> {
     %r = arith.addi %x, %x : tensor<64xi32>
     tt.return %r : tensor<64xi32> } }'''
+GATHER = '''module { tt.func @probe(%x: !tt.ptr<f32>, %i: !tt.ptr<i64>, %o: !tt.ptr<f32>) {
+      %r = tt.make_range {start = 0 : i32, end = 8 : i32} : tensor<8xi32>
+      %ip = tt.splat %i : !tt.ptr<i64> -> tensor<8x!tt.ptr<i64>>
+      %ia = tt.addptr %ip, %r : tensor<8x!tt.ptr<i64>>, tensor<8xi32>
+      %idx = tt.load %ia : tensor<8x!tt.ptr<i64>>
+      %xp = tt.splat %x : !tt.ptr<f32> -> tensor<8x!tt.ptr<f32>>
+      %xa = tt.addptr %xp, %idx : tensor<8x!tt.ptr<f32>>, tensor<8xi64>
+      %v = tt.load %xa : tensor<8x!tt.ptr<f32>>
+      %op = tt.splat %o : !tt.ptr<f32> -> tensor<8x!tt.ptr<f32>>
+      %oa = tt.addptr %op, %r : tensor<8x!tt.ptr<f32>>, tensor<8xi32>
+      tt.store %oa, %v : tensor<8x!tt.ptr<f32>>
+      tt.return
+    } }'''
 SCAN = scan_module((64, ), 0, dtype='i32')
 BITWISE = SCAN.replace('arith.addi', 'arith.andi')
 BOTH = scan_module((64, ), 0, copies=2, dtype='i32').replace('arith.addi', 'arith.andi', 1)
@@ -48,7 +61,8 @@ BOTH = scan_module((64, ), 0, copies=2, dtype='i32').replace('arith.addi', 'arit
 
 @pytest.mark.parametrize(
     'text', [PLAIN, SCAN, BITWISE, BOTH, reduction(2),
-             reduction(0), reduction(1)], ids=['plain', 'scan', 'bitwise', 'both', 'tail', 'first', 'middle'])
+             reduction(0), reduction(1), GATHER],
+    ids=['plain', 'scan', 'bitwise', 'both', 'tail', 'first', 'middle', 'gather'])
 def test_auto_agrees_with_full_profile(tmp_path, monkeypatch, text):
     monkeypatch.delenv('TRITON_ASCEND_COSTMODEL_DETAILED_REPORT', raising=False)
     compact = run_pass(tmp_path, text)
@@ -67,7 +81,8 @@ def test_auto_agrees_with_full_profile(tmp_path, monkeypatch, text):
 
 @pytest.mark.parametrize('missing,unused,required', [('prefixscan_profile', BITWISE, SCAN),
                                                      ('bitwise_scan_profile', SCAN, BITWISE),
-                                                     ('reduction_profile', SCAN, reduction(2))])
+                                                     ('reduction_profile', SCAN, reduction(2)),
+                                                     ('indirect_memory_profile', SCAN, GATHER)])
 def test_unused_dependency_then_required_in_same_process(tmp_path, monkeypatch, missing, unused, required):
     monkeypatch.delenv('TRITON_ASCEND_COSTMODEL_DETAILED_REPORT', raising=False)
     selection = local_selection()

@@ -46,7 +46,7 @@ API                           AVE op
 ``vabsdif`` / ``vexpdif``     ``ave.hir.vabs_diff`` / ``ave.hir.vexpdif``
 ``vdup`` / ``vdups``          ``ave.hir.broadcast`` (masked ``vdups``)
 ``vdupv``                     ``ave.hir.vector_broadcast`` (lowest/highest lane)
-``vci``                       ``ave.hir.vci`` (64 int32 or 128 int16 indices)
+``vci``                       ``ave.hir.vci`` (ascending or reversed indices)
 ``ppack`` / ``punpack``        ``ave.hir.preg.pack`` / ``ave.hir.preg.unpack``
 ``pintlv`` / ``pdintlv``       ``ave.hir.preg.interleave`` / ``ave.hir.preg.deinterleave``
 ``vselr``                     ``ave.hir.vselr`` (bitwise register gather)
@@ -406,6 +406,12 @@ _POS_HIGHEST_ALIASES = ("POS_HIGHEST", "HIGHEST")
 # MLIR element types are signless, so the frontend must select the unsigned AVE
 # op / cast attribute itself.
 _OP_ELEM_SUPPORT = {
+    "vci": {
+        "float": ("f16", "f32"),
+        "signed": ("i8", "i16", "i32"),
+        "unsigned": (),
+        "hint": "i8/i16/i32/f16/f32",
+    },
     # VFDivOp: f16/f32 lower to the VdivSX intrinsic.  HIVMAVEToStandard
     # forces 16/32-bit integer VFDivOp to the library wrappers
     # _mlir_ciface_vdiv_{int,uint}{16,32}_t (not to VdivS/VdivU intrinsics),
@@ -3383,29 +3389,37 @@ def vreduce_min(regs, _semantic=None) -> vector:
 
 
 @builtin
-def vci(base, dtype=int32, _semantic=None) -> vector:
+def vci(base, dtype=int32, reverse=False, _semantic=None) -> vector:
     """
-    Lane-index register: lane ``i`` holds ``base + i`` (``ave.hir.vci``).
+    Generate one full register of consecutive values with ``ave.hir.vci``.
+    For ``N = 2048 // dtype.primitive_bitwidth``, lane ``i`` holds
+    ``base + i`` or, with ``reverse=True``, ``base + (N - 1 - i)``.
+    Integer results wrap on overflow. Floating-point results are rounded
+    to the selected format and can repeat.
 
-    To avoid wraparound, ensure that the last index fits in ``dtype``.
-
-    :param base: starting index for lane 0, either a compile-time integer
-        representable in ``dtype`` or a scalar tensor of exactly that dtype.
-    :param dtype: ``tl.int32`` (default, 64 lanes) or ``tl.int16`` (128 lanes).
+    :param base: compile-time number or a scalar tensor of exactly ``dtype``.
+        Integer registers require an in-range integer base.
+    :param dtype: ``tl.int8``, ``tl.int16``, ``tl.int32`` (default),
+        ``tl.float16`` or ``tl.float32``.
+    :param reverse: compile-time bool selecting the reversed sequence.
     """
     dtype = _unwrap_if_constexpr(dtype)
-    if not isinstance(dtype, tl.dtype) or dtype not in (tl.int16, tl.int32):
-        raise ValueError("vci dtype must be tl.int16 or tl.int32")
+    if not isinstance(dtype, tl.dtype):
+        raise ValueError("vci dtype must be a tl.dtype")
+    tag = _elem_tag(dtype)
+    _require_elem_support("vci", tag, _is_unsigned(dtype))
+    reverse = _unwrap_if_constexpr(reverse)
+    if type(reverse) is not bool:
+        raise TypeError("vci reverse must be a compile-time bool")
     base = _unwrap_if_constexpr(base)
     if isinstance(base, tensor):
         if base.type.is_block() or base.dtype != dtype:
             raise TypeError(f"vci base must be a scalar {dtype}")
-    elif type(base) is not int:
+    elif type(base) is not int and not (dtype.is_floating() and type(base) is float):
         raise ValueError(f"vci base must be a compile-time {dtype} or scalar {dtype} tensor")
-    tag = _elem_tag(dtype)
     base_handle = _make_scalar(base, dtype, tag, "vci", _semantic)
     lanes = _lanes_for(tag)
-    handle = _semantic.builder.create_simd_vci(base_handle, tag, lanes, False)
+    handle = _semantic.builder.create_simd_vci(base_handle, tag, lanes, reverse)
     return vector(handle, vector_type(lanes, dtype))
 
 

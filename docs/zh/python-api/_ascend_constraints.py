@@ -1433,8 +1433,10 @@ CONSTRAINTS = {
     },
     f"{_TLA_PREFIX}.simd.vci": {
         "constraints": [
-            "``dtype`` 支持 ``tl.int32``（默认，64 个元素）和 ``tl.int16``（128 个元素）。",
-            "``base`` 为该类型范围内的编译期整数或同类型标量 tensor。",
+            "``dtype`` 支持 int8、int16、int32（默认）、float16 和 float32。元素数 N 为 2048 除以元素位宽。",
+            "``base`` 可用同类型运行时标量。编译期起点需为数值，整数类型要求起点为范围内的整数。",
+            "``reverse`` 为编译期布尔值。第 i 项默认为 ``base + i``，倒序时为 ``base + (N - 1 - i)``。",
+            "整数结果溢出时回绕。浮点起点和结果以所选精度表示，相邻结果可能相同。",
         ],
         "example":
         "simd_const",

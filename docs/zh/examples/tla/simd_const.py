@@ -15,9 +15,10 @@ def simd_const_example(O_ptr, N: tl.constexpr):
         # vfull：显式指定 lane 数。
         ones = tla.simd.vfull(1.0, tl.float32, 64)
 
-        # vci 在第 i 个位置生成 base + i。
+        # vci 默认从 base 递增，reverse=True 将整段序列翻转。
         index = tla.simd.vci(0)  # int32，0 到 63
-        index16 = tla.simd.vci(0, dtype=tl.int16)  # int16，0 到 127
+        index8 = tla.simd.vci(126, dtype=tl.int8)  # 126, 127, -128, -127, ...
+        descending = tla.simd.vci(0.5, dtype=tl.float16, reverse=True)  # 127.5 到 0.5
 
         # pge：前 n 个 lane 为真。
         prefix = tla.simd.pge(32, 64)

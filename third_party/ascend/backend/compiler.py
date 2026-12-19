@@ -1885,7 +1885,7 @@ def ttir_to_npubin(mod, metadata, opt):
             _compile_option_list += [f"--simt-stack-limit={stack}"]
             if opt.shared_mem_dynamic_size is not None:
                 _compile_option_list += [f"--shared-mem-dynamic-size={opt.shared_mem_dynamic_size}"]
-            if opt.disable_fma:
+            if opt.disable_fma or not opt.enable_fp_fusion:
                 _compile_option_list += [f"--disable-fma"]
             if opt.compile_on_910_95:
                 has_limit, aic, aiv = _compile_device_limit(opt)

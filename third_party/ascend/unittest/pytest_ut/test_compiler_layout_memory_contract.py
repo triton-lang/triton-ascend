@@ -411,6 +411,7 @@ def _make_opt(
     superblock_factor=0,
     simt_optimization_mode=0,
     shared_mem_dynamic_size=None,
+    enable_fp_fusion=True,
     disable_fma=False,
     compile_on_910_95=False,
 ):
@@ -420,6 +421,7 @@ def _make_opt(
         warp_size=32,
         simt_optimization_mode=simt_optimization_mode,
         shared_mem_dynamic_size=shared_mem_dynamic_size,
+        enable_fp_fusion=enable_fp_fusion,
         disable_fma=disable_fma,
         superblock_factor=superblock_factor,
         compile_on_910_95=compile_on_910_95,
@@ -450,6 +452,7 @@ def _run_ttir_to_npubin(
     simt_optimization_mode=0,
     resolved_simt_stack_limit=1152,
     shared_mem_dynamic_size=None,
+    enable_fp_fusion=True,
     disable_fma=False,
 ):
     events = []
@@ -510,6 +513,7 @@ def _run_ttir_to_npubin(
             superblock_factor=superblock_factor,
             simt_optimization_mode=simt_optimization_mode,
             shared_mem_dynamic_size=shared_mem_dynamic_size,
+            enable_fp_fusion=enable_fp_fusion,
             disable_fma=disable_fma,
         ),
     )
@@ -798,6 +802,20 @@ def test_make_ttir_forwards_normalized_graph_ub_budget(compiler_module, monkeypa
 
     assert graph_calls[0]["ub_capacity_bytes"] == expected_capacity
     assert events[-1] == "run_row"
+
+
+@pytest.mark.parametrize(
+    "enable_fp_fusion, disable_fma, expected_count",
+    [(True, False, 0), (False, False, 1), (True, True, 1), (False, True, 1)],
+)
+def test_ttir_to_npubin_disable_fma(compiler_module, monkeypatch, enable_fp_fusion, disable_fma, expected_count):
+    _, command = _run_ttir_to_npubin(
+        compiler_module,
+        monkeypatch,
+        enable_fp_fusion=enable_fp_fusion,
+        disable_fma=disable_fma,
+    )
+    assert command.count("--disable-fma") == expected_count
 
 
 def test_ttir_to_npubin_auto_blockify_argv_matrix(compiler_module, monkeypatch):

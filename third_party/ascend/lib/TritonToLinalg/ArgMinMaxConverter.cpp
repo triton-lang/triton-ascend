@@ -22,7 +22,6 @@
 
 #include "ascend/include/TritonToLinalg/ArgMinMaxConverter.h"
 #include <cstdint>
-#include <limits>
 
 namespace TTOpConverters {
 using namespace mlir;
@@ -59,17 +58,6 @@ LogicalResult ArgMinConverter::matchComparisonResult(
   return success();
 }
 
-float ArgMinConverter::getBaseReductionValue() {
-  return std::numeric_limits<float>::infinity();
-}
-
-APInt ArgMinConverter::getBaseReductionIntValue(unsigned bitWidth) {
-  return APInt::getSignedMaxValue(bitWidth);
-}
-APInt ArgMinConverter::getBaseReductionUIntValue(unsigned bitWidth) {
-  return APInt::getMaxValue(bitWidth);
-}
-
 // ArgMaxConverter functions
 LogicalResult ArgMaxConverter::matchComparisonResult(
     Value currValue, Value currIndex, Value reduceValue, Value reduceIndex,
@@ -99,17 +87,6 @@ LogicalResult ArgMaxConverter::matchComparisonResult(
   return success();
 }
 
-float ArgMaxConverter::getBaseReductionValue() {
-  return -std::numeric_limits<float>::infinity();
-}
-
-APInt ArgMaxConverter::getBaseReductionIntValue(unsigned bitWidth) {
-  return APInt::getSignedMinValue(bitWidth);
-}
-APInt ArgMaxConverter::getBaseReductionUIntValue(unsigned bitWidth) {
-  return APInt::getMinValue(bitWidth);
-}
-
 } // namespace TTOpConverters
 
 namespace {
@@ -121,13 +98,14 @@ struct FoldOneHotGatherAfterReduceWithIndex
                                 PatternRewriter &rewriter) const final {
     if (op->getAttrOfType<StringAttr>("reduce_mode"))
       return failure();
-    if (op.getNumResults() != 1 || op.getInputs().size() != 1)
+    if (op.getNumResults() != 1 || op.getInputs().size() != 1 ||
+        op.getDimensions().size() != 1)
       return failure();
-    if (!isAddFReduction(op))
+    if (!isFastMathZeroInitAddFReduction(op))
       return failure();
 
     auto mulOp = op.getInputs()[0].getDefiningOp<arith::MulFOp>();
-    if (!mulOp)
+    if (!mulOp || !hasRequiredFastMathFlags(mulOp.getFastmath()))
       return failure();
 
     Value logits;
@@ -154,9 +132,13 @@ struct FoldOneHotGatherAfterReduceWithIndex
     Value rhsBase = stripShapeAndBroadcast(cmpOp.getRhs());
 
     linalg::ReduceOp reduceWithIndex = getMaxWithIndexFromIndexValue(lhsBase);
+    Value winnerOperand = cmpOp.getLhs();
+    Value arangeOperand = cmpOp.getRhs();
     Value arangeBase = rhsBase;
     if (!reduceWithIndex) {
       reduceWithIndex = getMaxWithIndexFromIndexValue(rhsBase);
+      winnerOperand = cmpOp.getRhs();
+      arangeOperand = cmpOp.getLhs();
       arangeBase = lhsBase;
     }
     if (!reduceWithIndex)
@@ -173,14 +155,30 @@ struct FoldOneHotGatherAfterReduceWithIndex
     if (op.getDimensionsAttr() != reduceWithIndex.getDimensionsAttr())
       return failure();
 
-    // Fold is valid only if `max` is the logit the one-hot gather selects:
-    // no mask, or a -inf fill that argmax can never select (issue #2585).
-    if (!matchMaxReplacesGather(reduceWithIndex.getInputs()[0], logits))
+    const int64_t reduceDim = op.getDimensions()[0];
+    const int64_t extent = getReducedExtent(op, reduceWithIndex);
+    if (extent <= 0)
       return failure();
 
-    // ... and only if the one-hot row has exactly one set bit.
-    if (!matchUniqueIndexSource(arangeBase,
-                                getReducedExtent(op, reduceWithIndex)))
+    // Fold is valid only when fast-math guarantees finite logits and signed-
+    // zero insensitivity (otherwise nonfinite lanes yield NaN via x * 0.0 or
+    // signed zeros differ), AND either logits are unmasked or a static -inf
+    // mask has at least one unmasked lane in every slice (preventing all-masked
+    // rows from returning -inf instead of the tie-break lane's original logit).
+    if (!matchMaxReplacesGather(reduceWithIndex.getInputs()[0], logits,
+                                reduceDim))
+      return failure();
+
+    // ... and only if both the reduced and compared indices vary 1-to-1 along
+    // the reduced dimension without duplication, and the winning-index operand
+    // broadcasts reduceWithIndex#1 strictly along `reduceDim` while preserving
+    // every retained coordinate in place.
+    if (!matchUniqueIndexAlongReduceDim(reduceWithIndex.getInputs()[1],
+                                        arangeBase, reduceDim, extent) ||
+        !matchUniqueIndexAlongReduceDim(arangeOperand, arangeBase, reduceDim,
+                                        extent) ||
+        !matchWinningIndexBroadcast(winnerOperand, reduceWithIndex.getResult(1),
+                                    reduceDim))
       return failure();
 
     if (op.getResult(0).getType() != reduceWithIndex.getResult(0).getType())
@@ -191,8 +189,76 @@ struct FoldOneHotGatherAfterReduceWithIndex
   }
 
 private:
+  static bool hasRequiredFastMathFlags(arith::FastMathFlags flags) {
+    return arith::bitEnumContainsAll(flags, arith::FastMathFlags::nnan |
+                                                arith::FastMathFlags::ninf |
+                                                arith::FastMathFlags::nsz);
+  }
+
+  /// True if `cond` is a static constant boolean tensor (or constant fill)
+  /// selecting `logitsIsTrueArm` in at least one lane of every slice along
+  /// `reduceDim`.
+  static bool hasStaticUnmaskedLaneInEverySlice(Value cond,
+                                                bool logitsIsTrueArm,
+                                                int64_t reduceDim) {
+    if (auto fill = cond.getDefiningOp<linalg::FillOp>()) {
+      if (fill.getInputs().empty())
+        return false;
+      auto cst = fill.getInputs()[0].getDefiningOp<arith::ConstantOp>();
+      auto boolAttr = cst ? dyn_cast<BoolAttr>(cst.getValue()) : BoolAttr();
+      return boolAttr && boolAttr.getValue() == logitsIsTrueArm;
+    }
+    auto cst = cond.getDefiningOp<arith::ConstantOp>();
+    if (!cst)
+      return false;
+    auto dense = dyn_cast<DenseElementsAttr>(cst.getValue());
+    if (!dense || !dense.getElementType().isInteger(1))
+      return false;
+    if (dense.isSplat())
+      return dense.getSplatValue<bool>() == logitsIsTrueArm;
+
+    auto tensorType = dyn_cast<RankedTensorType>(dense.getType());
+    if (!tensorType || !tensorType.hasStaticShape() || reduceDim < 0 ||
+        reduceDim >= tensorType.getRank())
+      return false;
+
+    ArrayRef<int64_t> shape = tensorType.getShape();
+    const int64_t axisSize = shape[reduceDim];
+    if (axisSize <= 0)
+      return false;
+
+    int64_t outerCount = 1;
+    for (int64_t d = 0; d < reduceDim; ++d)
+      outerCount *= shape[d];
+    int64_t innerStride = 1;
+    for (int64_t d = reduceDim + 1; d < tensorType.getRank(); ++d)
+      innerStride *= shape[d];
+
+    SmallVector<bool> vals;
+    vals.reserve(dense.getNumElements());
+    for (bool v : dense.getValues<bool>())
+      vals.push_back(v);
+
+    for (int64_t o = 0; o < outerCount; ++o) {
+      for (int64_t in = 0; in < innerStride; ++in) {
+        bool hasUnmasked = false;
+        const int64_t baseIdx = o * axisSize * innerStride + in;
+        for (int64_t k = 0; k < axisSize; ++k) {
+          if (vals[baseIdx + k * innerStride] == logitsIsTrueArm) {
+            hasUnmasked = true;
+            break;
+          }
+        }
+        if (!hasUnmasked)
+          return false;
+      }
+    }
+    return true;
+  }
+
   /// True if `max` is also the logit selected by the one-hot gather.
-  static bool matchMaxReplacesGather(Value maxInput, Value logits) {
+  static bool matchMaxReplacesGather(Value maxInput, Value logits,
+                                     int64_t reduceDim) {
     if (maxInput == logits)
       return true;
     auto select = maxInput.getDefiningOp<arith::SelectOp>();
@@ -202,19 +268,237 @@ private:
     Value rhs = select.getFalseValue();
     if (lhs != logits && rhs != logits)
       return false;
-    return isNegativeInfSplat(lhs == logits ? rhs : lhs);
+    const bool logitsIsTrueArm = (lhs == logits);
+    Value fillVal = logitsIsTrueArm ? rhs : lhs;
+    if (!isNegativeInfSplat(fillVal))
+      return false;
+    return hasStaticUnmaskedLaneInEverySlice(select.getCondition(),
+                                             logitsIsTrueArm, reduceDim);
   }
 
-  /// True if `index` is a tt.make_range not replicated along the reduced
-  /// dimension. A dynamic extent (-1) is accepted.
+  /// True if `index` is a 1D tt.make_range of exact size `extent`.
   static bool matchUniqueIndexSource(Value index, int64_t extent) {
+    if (extent <= 0)
+      return false;
+    auto indexType = dyn_cast<RankedTensorType>(index.getType());
+    if (!indexType || !indexType.hasStaticShape() || indexType.getRank() != 1 ||
+        indexType.getDimSize(0) != extent)
+      return false;
     auto generic = index.getDefiningOp<linalg::GenericOp>();
     if (!generic || !generic->hasAttr("tt.from_make_range"))
       return false;
     auto size = generic->getAttrOfType<IntegerAttr>("tt.make_range_size");
-    if (!size)
+    return size && size.getInt() == extent;
+  }
+
+  /// Verify that `winnerOperand` evaluates to `reduceIdxResult` indexed by the
+  /// exact retained coordinates (i.e. broadcast strictly along `reduceDim`
+  /// without permuting or shifting outer coordinates, such as axis-0 vs axis-1
+  /// expansion on square tensors).
+  static bool matchWinningIndexBroadcast(Value winnerOperand,
+                                         Value reduceIdxResult,
+                                         int64_t reduceDim) {
+    auto winnerType = dyn_cast<RankedTensorType>(winnerOperand.getType());
+    auto reduceIdxType = dyn_cast<RankedTensorType>(reduceIdxResult.getType());
+    if (!winnerType || !winnerType.hasStaticShape() || !reduceIdxType ||
+        !reduceIdxType.hasStaticShape())
       return false;
-    return extent < 0 || size.getInt() == extent;
+    const int64_t winnerRank = winnerType.getRank();
+    if (reduceDim < 0 || reduceDim >= winnerRank ||
+        reduceIdxType.getRank() != winnerRank - 1)
+      return false;
+    for (int64_t r = 0; r < reduceIdxType.getRank(); ++r) {
+      const int64_t expectedDim = (r < reduceDim) ? r : (r + 1);
+      if (reduceIdxType.getDimSize(r) != winnerType.getDimSize(expectedDim))
+        return false;
+    }
+
+    // Track backward which output coordinate of `winnerOperand` each dimension
+    // of `cur` depends on (-1 denotes a constant 0 coordinate for unit dims).
+    SmallVector<int64_t> coords(winnerRank, -1);
+    for (int64_t d = 0; d < winnerRank; ++d) {
+      if (winnerType.getDimSize(d) != 1)
+        coords[d] = d;
+    }
+
+    Value cur = winnerOperand;
+    while (cur != reduceIdxResult) {
+      Operation *def = cur.getDefiningOp();
+      if (!def)
+        return false;
+      auto curType = dyn_cast<RankedTensorType>(cur.getType());
+      if (!curType || !curType.hasStaticShape() ||
+          coords.size() != static_cast<size_t>(curType.getRank()))
+        return false;
+
+      if (auto brc = dyn_cast<linalg::BroadcastOp>(def)) {
+        auto srcType = dyn_cast<RankedTensorType>(brc.getInput().getType());
+        if (!srcType || !srcType.hasStaticShape())
+          return false;
+        ArrayRef<int64_t> dims = brc.getDimensions();
+        SmallVector<int64_t> prevCoords;
+        prevCoords.reserve(srcType.getRank());
+        for (int64_t d = 0; d < curType.getRank(); ++d) {
+          if (!llvm::is_contained(dims, d))
+            prevCoords.push_back(coords[d]);
+        }
+        if (prevCoords.size() != static_cast<size_t>(srcType.getRank()))
+          return false;
+        coords = std::move(prevCoords);
+        cur = brc.getInput();
+        continue;
+      }
+
+      if (auto expand = dyn_cast<tensor::ExpandShapeOp>(def)) {
+        auto srcType = dyn_cast<RankedTensorType>(expand.getSrc().getType());
+        if (!srcType || !srcType.hasStaticShape())
+          return false;
+        auto reassoc = expand.getReassociationIndices();
+        if (reassoc.size() != static_cast<size_t>(srcType.getRank()))
+          return false;
+        SmallVector<int64_t> prevCoords(srcType.getRank(), -1);
+        for (auto [srcDim, group] : llvm::enumerate(reassoc)) {
+          const int64_t srcSize = srcType.getDimSize(srcDim);
+          if (srcSize == 1)
+            continue;
+          int64_t nonUnitOutDim = -1;
+          for (int64_t outDim : group) {
+            if (outDim < 0 || outDim >= curType.getRank())
+              return false;
+            if (curType.getDimSize(outDim) == 1)
+              continue;
+            if (nonUnitOutDim >= 0)
+              return false;
+            nonUnitOutDim = outDim;
+          }
+          if (nonUnitOutDim < 0 || curType.getDimSize(nonUnitOutDim) != srcSize)
+            return false;
+          prevCoords[srcDim] = coords[nonUnitOutDim];
+        }
+        coords = std::move(prevCoords);
+        cur = expand.getSrc();
+        continue;
+      }
+
+      if (auto collapse = dyn_cast<tensor::CollapseShapeOp>(def)) {
+        auto srcType = dyn_cast<RankedTensorType>(collapse.getSrc().getType());
+        if (!srcType || !srcType.hasStaticShape())
+          return false;
+        auto reassoc = collapse.getReassociationIndices();
+        if (reassoc.size() != static_cast<size_t>(curType.getRank()))
+          return false;
+        SmallVector<int64_t> prevCoords(srcType.getRank(), -1);
+        for (auto [outDim, group] : llvm::enumerate(reassoc)) {
+          const int64_t outSize = curType.getDimSize(outDim);
+          if (outSize == 1)
+            continue;
+          int64_t nonUnitInDim = -1;
+          for (int64_t inDim : group) {
+            if (inDim < 0 || inDim >= srcType.getRank())
+              return false;
+            if (srcType.getDimSize(inDim) == 1)
+              continue;
+            if (nonUnitInDim >= 0)
+              return false;
+            nonUnitInDim = inDim;
+          }
+          if (nonUnitInDim < 0 || srcType.getDimSize(nonUnitInDim) != outSize)
+            return false;
+          prevCoords[nonUnitInDim] = coords[outDim];
+        }
+        coords = std::move(prevCoords);
+        cur = collapse.getSrc();
+        continue;
+      }
+
+      return false;
+    }
+
+    if (coords.size() != static_cast<size_t>(reduceIdxType.getRank()))
+      return false;
+    for (int64_t r = 0; r < reduceIdxType.getRank(); ++r) {
+      if (reduceIdxType.getDimSize(r) == 1) {
+        if (coords[r] != -1)
+          return false;
+        continue;
+      }
+      const int64_t expectedDim = (r < reduceDim) ? r : (r + 1);
+      if (coords[r] != expectedDim)
+        return false;
+    }
+    return true;
+  }
+
+  /// Verify that `indexTensor` traces back to `arangeBase` with `reduceDim`
+  /// preserved 1-to-1 (never broadcast or duplicated along `reduceDim`).
+  static bool matchUniqueIndexAlongReduceDim(Value indexTensor,
+                                             Value arangeBase,
+                                             int64_t reduceDim,
+                                             int64_t extent) {
+    Value cur = indexTensor;
+    int64_t curDim = reduceDim;
+    while (Operation *def = cur.getDefiningOp()) {
+      auto curType = dyn_cast<RankedTensorType>(cur.getType());
+      if (!curType || curDim < 0 || curDim >= curType.getRank())
+        return false;
+      if (auto brc = dyn_cast<linalg::BroadcastOp>(def)) {
+        ArrayRef<int64_t> dims = brc.getDimensions();
+        if (llvm::is_contained(dims, curDim))
+          return false;
+        int64_t shift = 0;
+        for (int64_t d : dims) {
+          if (d < curDim)
+            ++shift;
+        }
+        curDim -= shift;
+        cur = brc.getInput();
+        continue;
+      }
+      if (auto expand = dyn_cast<tensor::ExpandShapeOp>(def)) {
+        auto reassoc = expand.getReassociationIndices();
+        int64_t mappedDim = -1;
+        for (auto [groupIdx, group] : llvm::enumerate(reassoc)) {
+          if (!llvm::is_contained(group, curDim))
+            continue;
+          for (int64_t outDim : group) {
+            if (outDim != curDim && curType.getDimSize(outDim) != 1)
+              return false;
+          }
+          mappedDim = static_cast<int64_t>(groupIdx);
+          break;
+        }
+        if (mappedDim < 0)
+          return false;
+        curDim = mappedDim;
+        cur = expand.getSrc();
+        continue;
+      }
+      if (auto collapse = dyn_cast<tensor::CollapseShapeOp>(def)) {
+        auto srcType = dyn_cast<RankedTensorType>(collapse.getSrc().getType());
+        if (!srcType)
+          return false;
+        auto group = collapse.getReassociationIndices()[curDim];
+        int64_t mappedDim = -1;
+        for (int64_t inDim : group) {
+          if (srcType.getDimSize(inDim) == 1)
+            continue;
+          if (mappedDim >= 0)
+            return false;
+          mappedDim = inDim;
+        }
+        if (mappedDim < 0) {
+          if (extent != 1 || group.empty())
+            return false;
+          mappedDim = group.front();
+        }
+        curDim = mappedDim;
+        cur = collapse.getSrc();
+        continue;
+      }
+      break;
+    }
+    return cur == arangeBase && curDim == 0 &&
+           matchUniqueIndexSource(arangeBase, extent);
   }
 
   /// Size of the reduced dimension, or -1 if unknown.
@@ -227,6 +511,26 @@ private:
     if (!inputType || !inputType.hasStaticShape())
       return -1;
     return inputType.getDimSize(sumOp.getDimensions()[0]);
+  }
+
+  /// True for a +/-0.0 float splat, directly or through a linalg.fill.
+  static bool isZeroFloatSplat(Value value) {
+    if (auto fill = value.getDefiningOp<linalg::FillOp>()) {
+      if (fill.getInputs().empty())
+        return false;
+      value = fill.getInputs()[0];
+    }
+    auto constant = value.getDefiningOp<arith::ConstantOp>();
+    if (!constant)
+      return false;
+    Attribute attr = constant.getValue();
+    if (auto dense = dyn_cast<DenseElementsAttr>(attr)) {
+      if (!dense.isSplat())
+        return false;
+      attr = dense.getSplatValue<Attribute>();
+    }
+    auto floatAttr = dyn_cast<FloatAttr>(attr);
+    return floatAttr && floatAttr.getValue().isZero();
   }
 
   /// True for a -inf splat, directly or through a linalg.fill.
@@ -249,15 +553,28 @@ private:
     return floatAttr && floatAttr.getValue().isNegInfinity();
   }
 
-  static bool isAddFReduction(linalg::ReduceOp op) {
+  static bool isFastMathZeroInitAddFReduction(linalg::ReduceOp op) {
+    if (op.getInits().size() != 1 || !isZeroFloatSplat(op.getInits()[0]))
+      return false;
     Region &region = op.getRegion();
     if (!region.hasOneBlock())
       return false;
     Block &block = region.front();
+    if (block.getNumArguments() != 2)
+      return false;
+    auto bodyOps = block.without_terminator();
+    if (std::distance(bodyOps.begin(), bodyOps.end()) != 1)
+      return false;
     auto yieldOp = dyn_cast<linalg::YieldOp>(block.getTerminator());
     if (!yieldOp || yieldOp.getNumOperands() != 1)
       return false;
-    return yieldOp.getOperand(0).getDefiningOp<arith::AddFOp>() != nullptr;
+    auto addOp = yieldOp.getOperand(0).getDefiningOp<arith::AddFOp>();
+    if (!addOp || !hasRequiredFastMathFlags(addOp.getFastmath()))
+      return false;
+    Value a0 = block.getArgument(0);
+    Value a1 = block.getArgument(1);
+    return (addOp.getLhs() == a0 && addOp.getRhs() == a1) ||
+           (addOp.getLhs() == a1 && addOp.getRhs() == a0);
   }
 
   static Value stripShapeAndBroadcast(Value value) {

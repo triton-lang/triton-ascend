@@ -358,7 +358,9 @@ LogicalResult fuseNZSoftmax(linalg::TransposeOp pack, Value nz,
   if (sumUser == exp.getResult().getUsers().end())
     return failure();
   auto sum = cast<linalg::ReduceOp>(*sumUser);
-  if (!isRowReduction<arith::AddFOp>(sum, exp, m_PosZeroFloat()) ||
+  // Strict floating-point addition reductions initialize with -0.0; both +0.0
+  // and -0.0 are exact identities when summing nonnegative exp() results.
+  if (!isRowReduction<arith::AddFOp>(sum, exp, m_AnyZeroFloat()) ||
       sum->getBlock() != block ||
       !hasTensorType(sum->getResult(0), {rows}, f32))
     return failure();

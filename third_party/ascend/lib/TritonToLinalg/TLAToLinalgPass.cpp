@@ -29,6 +29,7 @@
 #include "ascend/include/Utils/Utils.h"
 #include "bishengir/Dialect/Annotation/IR/Annotation.h"
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
+#include "bishengir/Dialect/Scope/IR/Scope.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
@@ -44,13 +45,58 @@
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Types.h"
 
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallBitVector.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/Support/MathExtras.h"
 
 using namespace mlir;
 
 namespace {
+
+// Assign slots after inlining. Each helper invocation has its own allocations,
+// while whole-buffer reinterprets share the address of their source.
+static LogicalResult lowerTlaSsbuf(triton::FuncOp kernel) {
+  constexpr int64_t maxBytes = 3 * 1024;
+  int64_t offset = 0;
+  DenseMap<Value, Value> addresses;
+  auto lowerOp = [&](Operation *op) -> WalkResult {
+    if (!isa<memref::AllocOp, UnrealizedConversionCastOp>(op) ||
+        op->getNumResults() != 1)
+      return WalkResult::advance();
+
+    auto type = dyn_cast<MemRefType>(op->getResult(0).getType());
+    if (!type ||
+        hivm::getOptionalHIVMAddressSpace(type) != hivm::AddressSpace::SSBUF)
+      return WalkResult::advance();
+
+    OpBuilder builder(op);
+    Value address;
+    if (isa<memref::AllocOp>(op)) {
+      int64_t bytes = type.getElementTypeBitWidth() / 8;
+      for (int64_t dim : type.getShape()) {
+        if (dim <= 0 || bytes > (maxBytes - offset) / dim)
+          return op->emitError("SSBUF allocation exceeds capacity");
+        bytes *= dim;
+      }
+      address = builder.create<arith::ConstantIntOp>(op->getLoc(), offset, 64);
+      offset += llvm::alignTo(bytes, 32);
+    } else {
+      if (op->getNumOperands() != 1)
+        return WalkResult::advance();
+      address = addresses.lookup(op->getOperand(0));
+      if (!address)
+        return op->emitError("reinterpret requires a whole SSBUF allocation");
+    }
+    auto ptr = builder.create<hivm::PointerCastOp>(op->getLoc(), type, address);
+    addresses[ptr.getResult()] = address;
+    op->getResult(0).replaceAllUsesWith(ptr.getResult());
+    op->erase();
+    return WalkResult::skip();
+  };
+  return failure(kernel.walk<WalkOrder::PreOrder>(lowerOp).wasInterrupted());
+}
 
 static MemRefType getPointerMemRef(triton::PointerType pointer,
                                    ArrayRef<int64_t> shape) {
@@ -64,10 +110,98 @@ static MemRefType getPointerMemRef(triton::PointerType pointer,
   return MemRefType::get(shape, elementType);
 }
 
+static bool isTLASimtScope(scope::ScopeOp scopeOp) {
+  auto mode = scopeOp->getAttrOfType<hivm::VFModeAttr>("hivm.vf_mode");
+  auto vectorMode = scopeOp->getAttrOfType<StringAttr>("vector_mode");
+  return mode && mode.getValue() == hivm::VFMode::SIMT && vectorMode &&
+         vectorMode.getValue() == "simt";
+}
+
+static scope::ScopeOp getTLASimtScope(Operation *op) {
+  for (Operation *parent = op->getParentOp(); parent;
+       parent = parent->getParentOp())
+    if (auto scopeOp = dyn_cast<scope::ScopeOp>(parent))
+      if (isTLASimtScope(scopeOp))
+        return scopeOp;
+  return {};
+}
+
+// Signature conversion and explicit Buffer access both use pointer bridges.
+// Localize the bridges consumed by a SIMT VF so outlining captures memrefs
+// rather than pointers. Other conversion casts belong to their own lowering.
+static LogicalResult localizeSimtPointerBridges(ModuleOp module) {
+  SmallVector<UnrealizedConversionCastOp> bridges;
+  WalkResult collected = module.walk([&](UnrealizedConversionCastOp bridge) {
+    if (getTLASimtScope(bridge))
+      return WalkResult::advance();
+    if (bridge.getInputs().size() != 1 || bridge.getNumResults() != 1 ||
+        !isa<MemRefType>(bridge.getInputs().front().getType()) ||
+        !isa<triton::PointerType>(bridge.getResult(0).getType()))
+      return WalkResult::advance();
+    if (llvm::none_of(bridge.getResult(0).getUsers(), [](Operation *user) {
+          return getTLASimtScope(user) != nullptr;
+        }))
+      return WalkResult::advance();
+    auto memref = cast<MemRefType>(bridge.getInputs().front().getType());
+    // Identity layout guarantees zero offset and contiguous row-major data.
+    if (!memref.getLayout().isIdentity()) {
+      bridge.emitError(
+          "TLA SIMT pointer bridge requires a zero-offset identity layout");
+      return WalkResult::interrupt();
+    }
+    bridges.push_back(bridge);
+    return WalkResult::advance();
+  });
+  if (collected.wasInterrupted())
+    return failure();
+
+  for (auto bridge : bridges) {
+    SmallVector<OpOperand *> uses;
+    for (OpOperand &use : bridge.getResult(0).getUses())
+      uses.push_back(&use);
+    DenseMap<Operation *, Value> scopeBridges;
+    for (OpOperand *use : uses) {
+      auto scopeOp = getTLASimtScope(use->getOwner());
+      if (!scopeOp)
+        continue;
+      Value &local = scopeBridges[scopeOp.getOperation()];
+      if (!local) {
+        OpBuilder builder(&scopeOp.getRegion().front(),
+                          scopeOp.getRegion().front().begin());
+        local = builder
+                    .create<UnrealizedConversionCastOp>(
+                        bridge.getLoc(), bridge.getResult(0).getType(),
+                        bridge.getInputs())
+                    .getResult(0);
+      }
+      use->set(local);
+    }
+    if (!bridge.getResult(0).use_empty())
+      return bridge.emitError("TLA conversion bridge remains outside SIMT VF");
+    bridge.erase();
+  }
+  return success();
+}
+
 class TLATypeConverter final : public TypeConverter {
 public:
   TLATypeConverter() {
     addConversion([](Type type) { return type; });
+    addSourceMaterialization([](OpBuilder &builder, triton::PointerType pointer,
+                                ValueRange inputs, Location loc) -> Value {
+      if (inputs.size() != 1)
+        return {};
+      Type element = pointer.getPointeeType();
+      if (isa<triton::PointerType, ShapedType>(element))
+        return {};
+      if (element.isInteger(1))
+        element = builder.getI8Type();
+      if (inputs.front().getType() !=
+          MemRefType::get({ShapedType::kDynamic}, element))
+        return {};
+      return builder.create<UnrealizedConversionCastOp>(loc, pointer, inputs)
+          .getResult(0);
+    });
     addConversion([](triton::PointerType pointer) -> Type {
       return getPointerMemRef(pointer, {ShapedType::kDynamic});
     });
@@ -144,7 +278,16 @@ public:
       target.setArgAttrs(i + 2, attrs);
     target->setAttr("global_kernel", rewriter.getStringAttr("local"));
     target->setAttr("mix_mode", rewriter.getStringAttr("aiv"));
-    target->setAttr("parallel_mode", rewriter.getStringAttr("simd"));
+    bool hasSimt = false;
+    if (auto module = source->getParentOfType<ModuleOp>())
+      module.walk(
+          [&](scope::ScopeOp scopeOp) { hasSimt |= isTLASimtScope(scopeOp); });
+    target->setAttr("parallel_mode",
+                    rewriter.getStringAttr(hasSimt ? "mix_simd_simt" : "simd"));
+    if (hasSimt)
+      target->setAttr(
+          "hivm.vf_mode",
+          hivm::VFModeAttr::get(rewriter.getContext(), hivm::VFMode::MIX));
     target->setAttr("SyncBlockLockArgIdx", rewriter.getI64IntegerAttr(0));
     target->setAttr("WorkspaceArgIdx", rewriter.getI64IntegerAttr(1));
 
@@ -447,9 +590,9 @@ public:
   }
 
   void getDependentDialects(DialectRegistry &registry) const override {
-    registry
-        .insert<annotation::AnnotationDialect, func::FuncDialect,
-                hivm::HIVMDialect, memref::MemRefDialect, scf::SCFDialect>();
+    registry.insert<annotation::AnnotationDialect, arith::ArithDialect,
+                    func::FuncDialect, hivm::HIVMDialect, memref::MemRefDialect,
+                    scf::SCFDialect, scope::ScopeDialect>();
   }
 
   void runOnOperation() override {
@@ -466,6 +609,11 @@ public:
     if (source.getFunctionType().getNumResults() != 0 ||
         !source.getBody().hasOneBlock()) {
       source.emitError("TLA adapter requires a single-block void kernel");
+      signalPassFailure();
+      return;
+    }
+
+    if (failed(lowerTlaSsbuf(source))) {
       signalPassFailure();
       return;
     }
@@ -495,25 +643,29 @@ public:
                  TTOpConverters::PtrToIntConverter,
                  TTOpConverters::ClampFConverter>(&getContext());
 
+    target.addDynamicallyLegalOp<scope::ScopeOp>(
+        [&](scope::ScopeOp scopeOp) { return typeConverter.isLegal(scopeOp); });
+    target.markOpRecursivelyLegal<scope::ScopeOp>(isTLASimtScope);
     // Convert only the operations owned by this pass, not the entire Triton
-    // dialect. Other pointer-free operations may be handled by later stages;
-    // this does not introduce SIMT scope support or a generic Tile pipeline.
+    // dialect. Other pointer-free operations may be handled by later stages.
+    // Explicit SIMT scope bodies are preserved for their own lowering pipeline.
     target.addIllegalOp<
         triton::FuncOp, triton::ReturnOp, triton::AddPtrOp, triton::PtrToIntOp,
         triton::IntToPtrOp, triton::GetProgramIdOp, triton::GetNumProgramsOp,
         triton::AssertOp, triton::LoadOp, triton::StoreOp,
         triton::MakeTensorPtrOp, triton::BitcastOp, triton::ClampFOp>();
     target.addDynamicallyLegalOp<UnrealizedConversionCastOp>(
-        [&](Operation *op) {
-          return !op->hasAttr("tla.gm_view") && typeConverter.isLegal(op);
-        });
-    // Unsupported pointer uses still need a conversion. No pointer source
-    // materialization is provided, so entry pointers cannot leak through.
+        [&](Operation *op) { return !op->hasAttr("tla.gm_view"); });
+    // Unsupported main-module pointer uses still need a conversion.
     target.markUnknownOpDynamicallyLegal(
         [&](Operation *op) { return typeConverter.isLegal(op); });
     if (failed(applyPartialConversion(module, target, std::move(patterns)))) {
       module.emitError(
           "unsupported TTIR or pointer use in TLA affinity module");
+      signalPassFailure();
+      return;
+    }
+    if (failed(localizeSimtPointerBridges(module))) {
       signalPassFailure();
       return;
     }

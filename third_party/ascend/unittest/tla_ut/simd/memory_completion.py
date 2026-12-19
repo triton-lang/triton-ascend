@@ -33,12 +33,12 @@ from utils.tla_test_utils import compile_offline, check_kernel_binary
 def memory_completion(X, I, M, D, O, DT: tl.constexpr, W: tl.constexpr, OP: tl.constexpr, BASE: tl.constexpr):
     N: tl.constexpr = 2048 // W
     x = tla.alloc((1024, ), DT, space="ub")
-    i = tla.alloc((64, ), tl.uint32, space="ub")
+    i = tla.alloc((N, ), tl.uint16 if W == 16 else tl.uint32, space="ub")
     m = tla.alloc((N, ), tl.int16 if W == 16 else tl.int32, space="ub")
     dst = tla.alloc((1024, ), DT, space="ub")
     out = tla.alloc((2, N), DT, space="ub")
     tla.load_gm_to_ub(tla.view(X, (1024, )), x)
-    tla.load_gm_to_ub(tla.view(I, (64, )), i)
+    tla.load_gm_to_ub(tla.view(I, (N, )), i)
     tla.load_gm_to_ub(tla.view(M, (N, )), m)
     tla.load_gm_to_ub(tla.view(D, (1024, )), dst)
     with tla.scope.simd():
@@ -69,6 +69,8 @@ def memory_completion(X, I, M, D, O, DT: tl.constexpr, W: tl.constexpr, OP: tl.c
 CASES = [(op, name, sig, width)
          for op in ("vcadd", "vld2", "vgatherb", "vscatter")
          for name, sig, width in (("int32", "i32", 32), ("float32", "fp32", 32))]
+CASES += [("vscatter", name, sig, 16)
+          for name, sig in (("int16", "i16"), ("uint16", "u16"), ("float16", "fp16"), ("bfloat16", "bf16"))]
 CASES += [("vld2", "int16", "i16", 16), ("vld2", "float16", "fp16", 16)]
 CASES += [(op, "uint32", "u32", 32) for op in ("vgatherb", "vscatter")]
 
@@ -80,15 +82,21 @@ def constants(case, base):
 
 @pytest.mark.parametrize("case", CASES)
 def test_ir(case):
-    op, _, sig, width = case
-    module, _ = compile_offline(memory_completion, dict(X=f"*{sig}", I="*u32", M=f"*i{width}", D=f"*{sig}",
-                                                        O=f"*{sig}"), constants(case, 32))
+    op, name, sig, width = case
+    module, _ = compile_offline(memory_completion,
+                                dict(X=f"*{sig}", I=f"*u{width}", M=f"*i{width}", D=f"*{sig}", O=f"*{sig}"),
+                                constants(case, 32))
     text = str(module)
     expected = {
-        "vcadd": "ave.hir.reduction", "vld2": "ave.hir.vdintlv", "vgatherb": "ave.hir.vgatherb", "vscatter":
-        "ave.hir.vscatter"
+        "vcadd": "ave.hir.reduction", "vld2": f"ave.hir.vload <DINTLV_B{width}>", "vgatherb": "ave.hir.vgatherb",
+        "vscatter": "ave.hir.vscatter"
     }
     assert expected[op] in text
+    if op == "vscatter" and name in ("float16", "bfloat16"):
+        elem = "f16" if name == "float16" else "bf16"
+        assert f"vector<128x{elem}>" in text
+        assert "vector<128xi16>" in text and "vector<128xi1>" in text
+        assert "ave.hir.vcastf" not in text and "ave.hir.vcasti" not in text
     assert "llvm." not in text
 
 
@@ -100,24 +108,40 @@ def test_run(case, pattern, base):
     n = 2048 // width
     dtype = getattr(torch, name)
     raw = (torch.arange(1024) * 7 + 5) % 31
-    if name != "uint32":
+    if not name.startswith("uint"):
         raw -= 15
     data = raw.to(dtype)
+    if op == "vscatter" and name in ("float16", "bfloat16"):
+        # Preserve signed zeros, subnormals, infinities and NaN payloads.
+        bits = torch.tensor([
+            0x0000, 0x8000, 0x0001, 0x8001, 0x3c00, 0x7c00, 0xfc00, 0x7e01, 0x7fff, 0x7f80, 0xff80, 0x7fc1, 0x1234,
+            0xabcd
+        ], dtype=torch.int32)
+        data = bits[torch.arange(1024) % bits.numel()].to(torch.int16).view(dtype)
     lane = torch.arange(n)
     masks = {"all": lane >= 0, "none": lane < 0, "tail": lane < n - 7, "mixed": lane % 3 == 1}
     mask = masks[pattern]
-    index = (torch.arange(64) * 17 + 3) % 64
+    index = (torch.arange(n) * 17 + 3) % n
     if op == "vgatherb":
         # Blocks are deliberately nonadjacent, repeated, and not sorted.
         index[:8] = torch.tensor([384, 0, 128, 128, 64, 512, 32, 256])
     initial = torch.full((1024, ), 23, dtype=dtype)
     out = torch.empty((2, n), dtype=dtype, device="npu")
-    kernel = memory_completion[(1, )](data.to("npu"), index.to(torch.uint32).to("npu"),
+    kernel = memory_completion[(1, )](data.to("npu"), index.to(torch.uint16 if width == 16 else torch.uint32).to("npu"),
                                       mask.to(torch.int16 if width == 16 else torch.int32).to("npu"), initial.to("npu"),
                                       out, **constants(case, base))
     torch.npu.synchronize()
     check_kernel_binary(kernel)
-    result = out.cpu().to(torch.float64)
+    result = out.cpu()
+    if op == "vscatter":
+        bit_dtype = torch.int16 if width == 16 else torch.int32
+        before = initial[base:base + n].view(bit_dtype)
+        updated = before.clone()
+        updated[index[mask]] = data[base:base + n].view(bit_dtype)[mask]
+        expected = torch.stack((before, updated))
+        torch.testing.assert_close(result.view(bit_dtype), expected, rtol=0, atol=0)
+        return
+    result = result.to(torch.float64)
     if op == "vcadd":
         expected = data[base:base + n].to(torch.float64)[mask].sum()
         torch.testing.assert_close(result[:, 0], expected.expand(2), rtol=0, atol=0)
@@ -129,10 +153,6 @@ def test_run(case, pattern, base):
         values = torch.cat([data[base + int(off) // 4:base + int(off) // 4 + 8] for off in index[:8]]).to(torch.float64)
         values = torch.where(mask, values, 0)
         expected = torch.stack((values, values))
-    else:
-        updated = initial[base:base + n].to(torch.float64).clone()
-        updated[index[mask]] = data[base:base + n].to(torch.float64)[mask]
-        expected = torch.stack((initial[base:base + n].to(torch.float64), updated))
     torch.testing.assert_close(result, expected, rtol=0, atol=0)
 
 

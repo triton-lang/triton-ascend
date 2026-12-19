@@ -1,4 +1,4 @@
-// RUN: triton-opt --triton-to-linalg --split-input-file %s | FileCheck %s
+// RUN: triton-opt --triton-memory-access --triton-to-linalg --split-input-file %s | FileCheck %s
 
 // CHECK-LABEL: func.func @test_parse_select_dense_const
 // CHECK: %[[C32_I32:.*]] = arith.constant 32 : i32
@@ -7,9 +7,13 @@
 // CHECK-DAG: %[[FALSE:.*]] = linalg.fill ins(%[[C32_I32]] : i32)
 // CHECK: %[[CMP:.*]] = arith.cmpi sgt, %{{.*}}, %[[C0_I32]] : i32
 // CHECK: %[[SELECT:.*]] = arith.select %[[CMP]], %[[TRUE]], %[[FALSE]] : tensor<8xi32>
-// CHECK: %[[ORIGIN:.*]] = tensor.extract %[[SELECT]][%{{.*}}] : tensor<8xi32>
-// CHECK: %[[IDX_CAST:.*]] = arith.index_cast %[[ORIGIN]] : i32 to index
-// CHECK: %[[ADD:.*]] = arith.addi %[[IDX_CAST]], %{{.*}} : index
+// CHECK: %[[ORIGIN:.*]] = tensor.extract %[[SELECT]][%c0] : tensor<8xi32>
+// CHECK: %[[BIAS:.*]] = arith.index_cast %[[ORIGIN]] : i32 to index
+// CHECK: %[[INDEX:.*]] = arith.addi %[[BIAS]], %{{.*}} : index
+// CHECK: %[[VIEW:.*]] = memref.reinterpret_cast %arg3 to offset: [%[[INDEX]]], sizes: [8], strides: [1]
+// CHECK: %[[VALUE:.*]] = tensor.extract_slice {{.*}}[0] [%[[EXTENT:.*]]] [1]
+// CHECK: %[[DST:.*]] = memref.subview %[[VIEW]][0] [%[[EXTENT]]] [1]
+// CHECK: bufferization.materialize_in_destination %[[VALUE]] in writable %[[DST]]
 
 module attributes {hacc.target = #hacc.target<"Ascend910B2">} {
   tt.func public @test_parse_select_dense_const(%src_ptr: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %dst_ptr: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %numel: i32, %flag: i32) attributes {noinline = false} {

@@ -34,6 +34,7 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/Debug.h"
+#include "llvm/Support/MathExtras.h"
 
 #define DEBUG_TYPE "graph-optimize"
 
@@ -57,7 +58,7 @@ constexpr llvm::StringLiteral kCoalesceAxisAttr = "hacc.coalesce_axis";
 constexpr llvm::StringLiteral kGridNumTilesAttr = "hacc.grid_num_tiles";
 
 struct TileSeed {
-  triton::GetProgramIdOp pid;
+  SmallVector<triton::GetProgramIdOp> pids;
   int32_t axis = 0;
   int64_t tileLen = 0;
   int64_t bound = 0;
@@ -118,18 +119,47 @@ static bool onlyFeedsDeviceAssert(Value predicate) {
   return true;
 }
 
+// Match pid * T + arange(0, T), retaining the original integer width.
+static triton::MakeRangeOp matchTileIndices(Value value, int32_t axis) {
+  auto add = value.getDefiningOp<arith::AddIOp>();
+  if (!add)
+    return {};
+  for (unsigned i = 0; i < 2; ++i) {
+    auto range = add->getOperand(i).getDefiningOp<triton::MakeRangeOp>();
+    auto splat = add->getOperand(1 - i).getDefiningOp<triton::SplatOp>();
+    if (!range || !splat || range.getStart() != 0 || range.getEnd() <= 1)
+      continue;
+    auto mul = splat.getSrc().getDefiningOp<arith::MulIOp>();
+    if (!mul)
+      continue;
+    for (unsigned j = 0; j < 2; ++j) {
+      auto pid = mul->getOperand(j).getDefiningOp<triton::GetProgramIdOp>();
+      int64_t factor;
+      if (pid && pid.getAxisAsInt() == axis &&
+          getConstInt(mul->getOperand(1 - j), factor) &&
+          factor == range.getEnd())
+        return range;
+    }
+  }
+  return {};
+}
+
 static std::optional<TileSeed> findSeed(ModuleOp moduleOp) {
   int32_t maxAxis = -1;
   moduleOp.walk([&](triton::GetProgramIdOp pid) {
     maxAxis = std::max<int32_t>(maxAxis, pid.getAxisAsInt());
   });
 
-  int32_t maxAxisPids = 0;
+  SmallVector<triton::GetProgramIdOp> pids;
   moduleOp.walk([&](triton::GetProgramIdOp pid) {
     if (pid.getAxisAsInt() == maxAxis)
-      ++maxAxisPids;
+      pids.push_back(pid);
   });
-  if (maxAxisPids != 1)
+  // Repeated reads in one block denote the same launch coordinate. The lifted
+  // group coordinate must dominate every use; leave other blocks alone.
+  if (pids.empty() || llvm::any_of(pids, [&](triton::GetProgramIdOp pid) {
+        return pid->getBlock() != pids.front()->getBlock();
+      }))
     return std::nullopt;
 
   bool readsMaxAxisNumPrograms = false;
@@ -141,98 +171,60 @@ static std::optional<TileSeed> findSeed(ModuleOp moduleOp) {
     return std::nullopt;
 
   std::optional<TileSeed> result;
-  moduleOp.walk([&](triton::GetProgramIdOp pid) {
-    if (result || pid.getAxisAsInt() != maxAxis)
+  moduleOp.walk([&](arith::AddIOp add) {
+    if (result)
       return;
-    for (Operation *u : pid.getResult().getUsers()) {
-      auto mul = dyn_cast<arith::MulIOp>(u);
-      if (!mul)
-        continue;
-      Value other =
-          (mul.getLhs() == pid.getResult()) ? mul.getRhs() : mul.getLhs();
-      int64_t T = 0;
-      if (!getConstInt(other, T) || T <= 1)
-        continue;
-
-      for (Operation *mu : mul.getResult().getUsers()) {
-        auto sp = dyn_cast<triton::SplatOp>(mu);
-        if (!sp)
-          continue;
-        for (Operation *su : sp.getResult().getUsers()) {
-          auto add = dyn_cast<arith::AddIOp>(su);
-          if (!add)
+    auto range = matchTileIndices(add, maxAxis);
+    if (!range)
+      return;
+    int64_t tileLen = range.getEnd();
+    int64_t bound = 0;
+    Value mask;
+    DenseSet<Value> taint;
+    SmallVector<Value> worklist;
+    for (auto pid : pids) {
+      taint.insert(pid.getResult());
+      worklist.push_back(pid.getResult());
+    }
+    while (!worklist.empty()) {
+      Value cur = worklist.pop_back_val();
+      for (Operation *user : cur.getUsers()) {
+        if (auto cmp = dyn_cast<arith::CmpIOp>(user)) {
+          if (mask && cmp.getResult() == mask)
             continue;
-          Value rangeV =
-              (add.getLhs() == sp.getResult()) ? add.getRhs() : add.getLhs();
-          auto range = rangeV.getDefiningOp<triton::MakeRangeOp>();
-          if (!range || range.getStart() != 0 || range.getEnd() != T)
+          int64_t b;
+          if (!mask && cur == add.getResult() && cmp.getLhs() == cur &&
+              cmp.getPredicate() == arith::CmpIPredicate::slt &&
+              getConstInt(cmp.getRhs(), b) && b >= tileLen &&
+              b % tileLen == 0) {
+            bound = b;
+            mask = cmp.getResult();
             continue;
-
-          int64_t bound = 0;
-          Value mask;
-          bool unsafe = false;
-          DenseSet<Value> taint;
-          SmallVector<Value> twl;
-          taint.insert(pid.getResult());
-          twl.push_back(pid.getResult());
-          while (!twl.empty() && !unsafe) {
-            Value cur = twl.pop_back_val();
-            for (Operation *tu : cur.getUsers()) {
-              if (auto cmp = dyn_cast<arith::CmpIOp>(tu)) {
-                if (mask && cmp.getResult() == mask)
-                  continue;
-                int64_t b = 0;
-                if (!mask && cur == add.getResult() && cmp.getLhs() == cur &&
-                    cmp.getPredicate() == arith::CmpIPredicate::slt &&
-                    getConstInt(cmp.getRhs(), b) && b >= T && b % T == 0) {
-                  bound = b;
-                  mask = cmp.getResult();
-                  continue;
-                }
-                if (onlyFeedsDeviceAssert(cmp.getResult()))
-                  continue;
-                unsafe = true;
-                break;
-              }
-              if (isa<arith::MinSIOp, arith::MaxSIOp, arith::MinUIOp,
-                      arith::MaxUIOp, arith::RemSIOp, arith::RemUIOp,
-                      arith::DivSIOp, arith::DivUIOp, arith::CeilDivSIOp,
-                      arith::FloorDivSIOp>(tu)) {
-                unsafe = true;
-                break;
-              }
-              bool propagates = isa<triton::SplatOp, triton::ExpandDimsOp,
-                                    triton::BroadcastOp, triton::AddPtrOp>(tu);
-              if (auto *d = tu->getDialect())
-                propagates |= d->getNamespace() ==
-                              arith::ArithDialect::getDialectNamespace();
-              if (!propagates)
-                continue;
-              for (Value r : tu->getResults())
-                if (taint.insert(r).second)
-                  twl.push_back(r);
-            }
           }
-          if (unsafe)
-            return;
-          if (!mask) {
-            auto hintAttr =
-                moduleOp->getAttrOfType<IntegerAttr>(kGridNumTilesAttr);
-            if (!hintAttr)
-              return;
-            int64_t numTiles = hintAttr.getInt();
-            if (numTiles <= 0)
-              return;
-            bound = numTiles * T;
-            result = TileSeed{pid, maxAxis, T, bound, /*mask=*/Value()};
-            return;
-          }
-
-          result = TileSeed{pid, maxAxis, T, bound, mask};
+          if (onlyFeedsDeviceAssert(cmp.getResult()))
+            continue;
           return;
         }
+        if (isa<arith::MinSIOp, arith::MaxSIOp, arith::MinUIOp, arith::MaxUIOp,
+                arith::RemSIOp, arith::RemUIOp, arith::DivSIOp, arith::DivUIOp,
+                arith::CeilDivSIOp, arith::FloorDivSIOp>(user))
+          return;
+        if (!isa<triton::SplatOp, triton::ExpandDimsOp, triton::BroadcastOp,
+                 triton::AddPtrOp>(user) &&
+            user->getDialect() != add->getDialect())
+          continue;
+        for (Value r : user->getResults())
+          if (taint.insert(r).second)
+            worklist.push_back(r);
       }
     }
+    if (!mask) {
+      auto hint = moduleOp->getAttrOfType<IntegerAttr>(kGridNumTilesAttr);
+      if (!hint || hint.getInt() <= 0 ||
+          llvm::MulOverflow(hint.getInt(), tileLen, bound))
+        return;
+    }
+    result = TileSeed{pids, maxAxis, tileLen, bound, mask};
   });
   return result;
 }
@@ -243,8 +235,8 @@ static bool collectRegion(TileSeed &seed, ModuleOp moduleOp,
   SmallVector<Operation *> wl;
   DenseSet<Operation *> visited;
   bool hasStore = false;
-  for (Operation *u : seed.pid.getResult().getUsers())
-    wl.push_back(u);
+  for (auto pid : seed.pids)
+    llvm::append_range(wl, pid.getResult().getUsers());
   while (!wl.empty()) {
     Operation *op = wl.pop_back_val();
     if (!visited.insert(op).second)
@@ -345,15 +337,16 @@ static void rewriteModule(ModuleOp moduleOp, IRRewriter &rw) {
   if (maxH < 2)
     return; // even H=2 would overflow UB
 
-  int64_t numTiles = (seed->bound + seed->tileLen - 1) / seed->tileLen;
+  int64_t numTiles = seed->bound / seed->tileLen;
   int64_t H = chooseH(numTiles, seed->tileLen, elemBytes, maxH);
   if (H <= 1)
     return;
 
-  Value pidVal = seed->pid.getResult();
-  Location ploc = seed->pid.getLoc();
+  Value pidVal = seed->pids.front().getResult();
+  Location ploc = seed->pids.front().getLoc();
   Value seedMask = seed->mask;
-  Operation *seedMaskOp = seedMask ? seedMask.getDefiningOp() : nullptr;
+  auto gridHint = moduleOp->getAttrOfType<IntegerAttr>(kGridNumTilesAttr);
+  bool dropSeedMask = seedMask && gridHint && gridHint.getInt() == numTiles;
 
   if (seedMask) {
     for (Operation *u : seedMask.getUsers()) {
@@ -366,7 +359,7 @@ static void rewriteModule(ModuleOp moduleOp, IRRewriter &rw) {
     }
   }
 
-  Block *pidBlock = seed->pid->getBlock();
+  Block *pidBlock = seed->pids.front()->getBlock();
   for (Operation *op : ordered) {
     if (op->getBlock() != pidBlock)
       return;
@@ -407,7 +400,7 @@ static void rewriteModule(ModuleOp moduleOp, IRRewriter &rw) {
                           << " numTiles=" << numTiles << " maxH=" << maxH
                           << " H=" << H << "\n");
 
-  rw.setInsertionPointAfter(seed->pid);
+  rw.setInsertionPointAfter(seed->pids.front());
   Value cH = rw.create<arith::ConstantIntOp>(ploc, H, 32);
   Value pidH = rw.create<arith::MulIOp>(ploc, pidVal, cH);
   auto i32 = rw.getI32Type();
@@ -417,9 +410,25 @@ static void rewriteModule(ModuleOp moduleOp, IRRewriter &rw) {
   Value tileVec = rw.create<arith::AddIOp>(ploc, splatPidH, rangeH);
 
   DenseMap<Value, Value> vmap;
+  for (auto pid : seed->pids)
+    vmap[pid.getResult()] = tileVec;
+  int64_t groupSize = H * seed->tileLen;
+  Value groupBase;
+  if (llvm::isPowerOf2_64(groupSize) && llvm::isInt<32>(groupSize)) {
+    Value size = rw.create<arith::ConstantIntOp>(ploc, groupSize, 32);
+    groupBase = rw.create<arith::MulIOp>(ploc, pidVal, size);
+    if (seedMask && !dropSeedMask) {
+      // The runtime grid may extend beyond the masked tile count. Since the
+      // bound and the wrapped group base are group-aligned, all lanes in a
+      // group have exactly the same signed comparison.
+      Value bound = rw.create<arith::ConstantIntOp>(ploc, seed->bound, 32);
+      Value active = rw.create<arith::CmpIOp>(ploc, arith::CmpIPredicate::slt,
+                                              groupBase, bound);
+      vmap[seedMask] =
+          rw.create<triton::SplatOp>(ploc, liftTy(seedMask.getType()), active);
+    }
+  }
   std::function<Value(Value)> lift = [&](Value v) -> Value {
-    if (v == pidVal)
-      return tileVec;
     auto it = vmap.find(v);
     if (it != vmap.end())
       return it->second;
@@ -457,12 +466,38 @@ static void rewriteModule(ModuleOp moduleOp, IRRewriter &rw) {
   };
 
   for (Operation *op : ordered) {
-    if (op == seedMaskOp)
+    if (seedMask && op == seedMask.getDefiningOp() &&
+        (dropSeedMask || vmap.count(seedMask)))
       continue;
 
     rw.setInsertionPoint(op);
     Location loc = op->getLoc();
 
+    if (auto addr = dyn_cast<triton::AddPtrOp>(op)) {
+      auto range = matchTileIndices(addr.getOffset(), seed->axis);
+      auto splat = addr.getPtr().getDefiningOp<triton::SplatOp>();
+      if (groupBase && range && splat &&
+          !region.contains(splat.getOperation()) &&
+          range.getEnd() == seed->tileLen) {
+        // The i32 product may wrap. Its low log2(groupSize) bits are zero,
+        // so adding any lane in [0, groupSize) stays in its signed interval.
+        // Shift the scalar pointer by that exact product before adding lanes.
+        Value width = rw.create<arith::ConstantIntOp>(loc, seed->tileLen, 32);
+        Value base = rw.create<triton::AddPtrOp>(loc, splat.getSrc().getType(),
+                                                 splat.getSrc(), groupBase);
+        Value bases =
+            rw.create<triton::SplatOp>(loc, liftTy(addr.getType()), base);
+        Value widths = rw.create<triton::SplatOp>(loc, hVecTy, width);
+        Value rows = rw.create<arith::MulIOp>(loc, rangeH, widths);
+        rows = rw.create<triton::ExpandDimsOp>(loc, rows, 1);
+        rows =
+            rw.create<triton::BroadcastOp>(loc, liftTy(range.getType()), rows);
+        Value offsets = rw.create<arith::AddIOp>(loc, rows, lift(range));
+        vmap[addr.getResult()] = rw.create<triton::AddPtrOp>(
+            loc, liftTy(addr.getType()), bases, offsets);
+        continue;
+      }
+    }
     if (auto sp = dyn_cast<triton::SplatOp>(op)) {
       Value lin = lift(sp.getSrc());
       if (!isa<RankedTensorType>(lin.getType())) {
@@ -513,7 +548,7 @@ static void rewriteModule(ModuleOp moduleOp, IRRewriter &rw) {
       continue;
     }
     if (auto ld = dyn_cast<triton::LoadOp>(op)) {
-      bool dropMask = ld.getMask() == seedMask;
+      bool dropMask = dropSeedMask && ld.getMask() == seedMask;
       Value m = dropMask ? Value() : liftOpdOrNull(ld.getMask());
       Value o = dropMask ? Value() : liftOpdOrNull(ld.getOther());
       auto bc = bumpBoundary(ld.getBoundaryCheck());
@@ -525,12 +560,13 @@ static void rewriteModule(ModuleOp moduleOp, IRRewriter &rw) {
       continue;
     }
     if (auto st = dyn_cast<triton::StoreOp>(op)) {
-      bool dropMask = st.getMask() == seedMask;
+      bool dropMask = dropSeedMask && st.getMask() == seedMask;
       Value m = dropMask ? Value() : liftOpdOrNull(st.getMask());
       auto bc = bumpBoundary(st.getBoundaryCheck());
-      rw.create<triton::StoreOp>(loc, liftOpd(st.getPtr()),
-                                 liftOpd(st.getValue()), m, bc, st.getCache(),
-                                 st.getEvict());
+      auto nu = rw.create<triton::StoreOp>(loc, liftOpd(st.getPtr()),
+                                           liftOpd(st.getValue()), m, bc,
+                                           st.getCache(), st.getEvict());
+      copyAttrs(st, nu);
       continue;
     }
 

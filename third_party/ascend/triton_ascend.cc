@@ -16,8 +16,8 @@
 #include "ascend/include/ProtonToHIVM/Passes.h"
 #endif
 #include "ascend/include/Dialect/TritonAscend/IR/TritonAscendDialect.h"
-#include "ascend/include/DiscreteMaskAccessConversion/Passes.h"
 #include "ascend/include/TritonControlFlowOpt/Passes.h"
+#include "ascend/include/TritonMemoryAccess/Passes.h"
 #include "ascend/include/TritonToAnnotation/Passes.h"
 #include "ascend/include/TritonToGraph/BlockBatching/BatchOpRegistry.h"
 #include "ascend/include/TritonToGraph/BlockBatching/BatchRequest.h"
@@ -31,8 +31,6 @@
 #include "ascend/include/TritonToLLVM/Passes.h"
 #include "ascend/include/TritonToLinalg/Passes.h"
 #include "ascend/include/TritonToLinalg/TLAToLinalgPass.h"
-#include "ascend/include/TritonToStructured/Passes.h"
-#include "ascend/include/TritonToUnstructure/Passes.h"
 
 #include "ascend/include/DynamicCVPipeline/AnalyzeDataFlow.h"
 #include "ascend/include/DynamicCVPipeline/Common/BufferCountManager.h"
@@ -228,15 +226,6 @@ void init_triton_ascend_passes_ttir(py::module &&m) {
     pm.addPass(mlir::triton::createAutoBlockifyPass(opts));
   });
 
-  m.def("add_triton_to_structure",
-        [](mlir::PassManager &pm, bool enableMaskFallbackConversion,
-           bool optimizeDynamicOffset, bool compileOn91095,
-           bool forceExplicitLoadTranspose) {
-          pm.addPass(mlir::triton::createTritonToStructuredPass(
-              enableMaskFallbackConversion, optimizeDynamicOffset,
-              compileOn91095, forceExplicitLoadTranspose));
-        });
-
   m.def("add_triton_control_flow_opt", [](mlir::PassManager &pm) {
     pm.addPass(mlir::triton::createTritonControlFlowOptPass());
   });
@@ -249,14 +238,25 @@ void init_triton_ascend_passes_ttir(py::module &&m) {
     pm.addPass(mlir::triton::createMarkRedundantReduceIndexPass());
   });
 
-  m.def("add_triton_to_linalg",
-        [](mlir::PassManager &pm, bool globalKernel, bool namedOps,
-           bool enableNd2nzOnVector, bool enableSelectAnalysis,
-           bool compileOn91095, const std::string &compileMode) {
-          pm.addPass(mlir::triton::createTritonToLinalgPass(
-              globalKernel, namedOps, enableNd2nzOnVector, enableSelectAnalysis,
-              compileOn91095, compileMode));
+  m.def("add_triton_memory_access",
+        [](mlir::PassManager &pm, bool compileOn91095,
+           const std::string &compileMode, bool forceExplicitLoadTranspose) {
+          mlir::triton::TritonMemoryAccessOptions options;
+          options.forceExplicitLoadTranspose = forceExplicitLoadTranspose;
+          options.compileOn91095 = compileOn91095;
+          options.compileMode = compileMode;
+          pm.addPass(mlir::triton::createTritonMemoryAccessPass(options));
         });
+
+  m.def(
+      "add_triton_to_linalg",
+      [](mlir::PassManager &pm, bool globalKernel, bool namedOps,
+         bool enableNd2nzOnVector, bool compileOn91095) {
+        pm.addPass(mlir::triton::createTritonToLinalgPass(
+            globalKernel, namedOps, enableNd2nzOnVector, compileOn91095));
+      },
+      py::arg("pm"), py::arg("globalKernel"), py::arg("namedOps"),
+      py::arg("enableNd2nzOnVector"), py::arg("compileOn91095"));
 
   m.def("add_tla_to_linalg", [](mlir::PassManager &pm) {
     pm.addPass(mlir::triton::createTLAToLinalgPass());
@@ -266,29 +266,9 @@ void init_triton_ascend_passes_ttir(py::module &&m) {
     pm.addPass(mlir::triton::cfg::createMergeConcatLoadBufferPass());
   });
 
-  m.def("add_triton_to_unstructure",
-        [](mlir::PassManager &pm, bool compileOn91095,
-           const std::string &compileMode, bool keepPureDiscreteGatherOnSimt) {
-          TritonToUnstructureOptions opts;
-          opts.compileOn91095 = compileOn91095;
-          opts.compileMode = compileMode;
-          opts.keepPureDiscreteGatherOnSimt = keepPureDiscreteGatherOnSimt;
-          pm.addPass(mlir::triton::createTritonToUnstructurePass(opts));
-        });
-
   m.def("add_triton_to_hfusion",
         [](mlir::PassManager &pm, bool compileOn91095) {
           pm.addPass(mlir::triton::createTritonToHFusionPass(compileOn91095));
-        });
-
-  m.def("add_discrete_mask_access_conversion",
-        [](mlir::PassManager &pm, bool compileOn91095,
-           const std::string &compileMode) {
-          DiscreteMaskAccessConversionOptions opts;
-          opts.compileOn91095 = compileOn91095;
-          opts.compileMode = compileMode;
-          pm.addPass(
-              mlir::triton::createDiscreteMaskAccessConversionPass(opts));
         });
 
   m.def("add_triton_to_hivm", [](mlir::PassManager &pm) {
@@ -305,7 +285,7 @@ void init_triton_ascend_passes_ttir(py::module &&m) {
 
   m.def("add_bubble_up_operation",
         [](mlir::PassManager &pm, bool compileOn91095) {
-          BubbleUpOperationOptions opts;
+          mlir::triton::BubbleUpOperationOptions opts;
           opts.compileOn91095 = compileOn91095;
           pm.addPass(mlir::triton::createBubbleUpOperationPass(opts));
         });

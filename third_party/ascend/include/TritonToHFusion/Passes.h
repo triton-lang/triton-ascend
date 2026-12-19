@@ -31,6 +31,9 @@ class ModuleOp;
 
 namespace triton {
 
+#define GEN_PASS_DECL_TRITONTOHFUSION
+#include "ascend/include/TritonToHFusion/Passes.h.inc"
+
 /// Creates a pass to convert Triton dialect to HFusion dialect.
 /// When compileOn91095 is true (950 target), histogram is handled by
 /// TritonToLinalg pass instead of this pass.

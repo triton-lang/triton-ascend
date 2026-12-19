@@ -344,7 +344,7 @@ std::optional<ModuloCandidate> analyzeModulo(Operation *op) {
   if (!candidate.boundScalar)
     return std::nullopt;
 
-  // A constant divisor belongs to TritonToStructured, whose visitOperandRem
+  // A constant divisor belongs to TritonMemoryAccess, whose visitOperandRem
   // keeps the wrap and re-expresses it as a strided access.  That is exactly
   // equivalent, so it is always preferable to discarding the wrap here.
   if (isCompileTimeConstant(candidate.boundScalar))

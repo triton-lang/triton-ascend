@@ -72,6 +72,10 @@
 
 #define DEBUG_TYPE "TritonNPU-Utils"
 
+thread_local int nd2nzFlag = 0;
+thread_local bool compileOn91095Flag = false;
+thread_local bool existDotFlag = false;
+
 namespace mlir {
 
 namespace ConverterUtils {

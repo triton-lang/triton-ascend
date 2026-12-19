@@ -112,8 +112,6 @@ def compile_ttadapter(kernel, signature, constants=None, *, arch="Ascend910_9589
             setattr(options, name, value)
         except dataclasses.FrozenInstanceError:
             object.__setattr__(options, name, value)
-    if ignored_options:
-        setattr(options, "_ignored_compile_options", ignored_options)
     source = ASTSource(kernel, signature, _resolve_triton_constant_values(constants))
     context = ir.context()
     ir.load_dialects(context)
@@ -121,6 +119,8 @@ def compile_ttadapter(kernel, signature, constants=None, *, arch="Ascend910_9589
 
     ttir = ast_to_ttir(kernel, source, context, options, {"min_dot_size": min_dot_size(None)}, {})
     metadata = dict(options.__dict__)
+    if ignored_options:
+        metadata["_ignored_compile_options"] = ignored_options
     ttir = make_ttir(ttir, metadata, options)
     mlir = ttir_to_linalg(ttir, metadata, options, named_ops=True)
 

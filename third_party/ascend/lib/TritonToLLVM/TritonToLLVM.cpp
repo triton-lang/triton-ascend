@@ -37,8 +37,8 @@ static Type getElementType(Value value) {
 }
 
 static int64_t getTensorNumElements(Value tensor) {
-  auto type = mlir::cast<RankedTensorType>(tensor.getType());
-  return type.getNumElements();
+  auto type = dyn_cast<RankedTensorType>(tensor.getType());
+  return type ? type.getNumElements() : 1;
 }
 
 static Value getInt32Value(RewriterBase &rewriter, Location loc, int val) {
@@ -78,7 +78,9 @@ SmallVector<Value> packOperands(mlir::triton::ElementwiseInlineAsmOp op,
 
 static SmallVector<Value> unpackElements(Location loc, Value packedValues,
                                          RewriterBase &rewriter) {
-  auto type = mlir::cast<RankedTensorType>(packedValues.getType());
+  auto type = dyn_cast<RankedTensorType>(packedValues.getType());
+  if (!type)
+    return {packedValues};
   auto elementType = type.getElementType();
   auto shape = type.getShape();
 
@@ -229,8 +231,12 @@ static LogicalResult processVectorInlineAsm(triton::ElementwiseInlineAsmOp op,
   // Reorder and pack the results.
   SmallVector<Value> outs;
   for (int i = 0; i < unpackedResults.size(); i++) {
-    outs.push_back(rewriter.create<tensor::FromElementsOp>(
-        loc, op->getResult(i).getType(), unpackedResults[i]));
+    Type type = op->getResult(i).getType();
+    if (isa<RankedTensorType>(type))
+      outs.push_back(rewriter.create<tensor::FromElementsOp>(
+          loc, type, unpackedResults[i]));
+    else
+      outs.push_back(unpackedResults[i].front());
   }
   rewriter.replaceOp(op, outs);
 

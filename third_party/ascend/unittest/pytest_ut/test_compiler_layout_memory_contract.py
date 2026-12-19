@@ -1038,18 +1038,25 @@ def test_ttir_to_linalg_merge_concat_load_buffer_is_a5_only(
     def noop(*_args, **_kwargs):
         return None
 
+    pipeline = []
+
+    def record(name):
+
+        def add(_pm, *args):
+            pipeline.append((name, args))
+
+        return add
+
     ttir_passes = SimpleNamespace(
-        add_triton_control_flow_opt=noop,
-        add_triton_to_structure=noop,
-        add_discrete_mask_access_conversion=noop,
-        add_triton_to_annotation=noop,
-        add_triton_to_unstructure=noop,
-        add_triton_to_hivm=noop,
-        add_triton_to_hfusion=noop,
-        add_triton_to_llvm=noop,
-        add_bubble_up_operation=noop,
-        add_mark_redundant_reduce_index=noop,
-        add_triton_to_linalg=noop,
+        add_triton_control_flow_opt=record("control_flow"),
+        add_triton_to_annotation=record("annotation"),
+        add_triton_memory_access=record("memory"),
+        add_triton_to_hivm=record("hivm"),
+        add_triton_to_hfusion=record("hfusion"),
+        add_triton_to_llvm=record("llvm"),
+        add_bubble_up_operation=record("bubble_up"),
+        add_mark_redundant_reduce_index=record("reduce_index"),
+        add_triton_to_linalg=record("linalg"),
         add_merge_concat_load_buffer=lambda _pm: merge_calls.append(arch),
     )
     monkeypatch.setattr(
@@ -1080,9 +1087,23 @@ def test_ttir_to_linalg_merge_concat_load_buffer_is_a5_only(
         compile_mode="simd",
         target_arch=arch or "Ascend910B1",
         enable_tla_mode=False,
+        force_explicit_load_transpose=True,
     )
 
     assert compiler_module.ttir_to_linalg(_FakeModule(events), metadata, options) == "module {}"
+    assert [name for name, _ in pipeline] == [
+        "control_flow",
+        "annotation",
+        "memory",
+        "hivm",
+        "hfusion",
+        "llvm",
+        "bubble_up",
+        "reduce_index",
+        "linalg",
+    ]
+    assert pipeline[2][1] == (compile_on_910_95, "simd", True)
+    assert pipeline[-1][1] == (False, True, False, compile_on_910_95)
     assert merge_calls == ([] if arch is None else [arch] * expected_calls)
     assert events[-1] == "run_row"
 
@@ -1112,10 +1133,8 @@ def test_ttir_to_linalg_dynamic_cv_pipeline_is_a5_only(
 
     ttir_passes = SimpleNamespace(
         add_triton_control_flow_opt=noop,
-        add_triton_to_structure=noop,
-        add_discrete_mask_access_conversion=noop,
         add_triton_to_annotation=noop,
-        add_triton_to_unstructure=noop,
+        add_triton_memory_access=noop,
         add_triton_to_hivm=noop,
         add_triton_to_hfusion=noop,
         add_triton_to_llvm=noop,

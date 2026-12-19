@@ -1,4 +1,4 @@
-// RUN: triton-opt --triton-control-flow-opt --triton-to-unstructure --triton-to-linalg --split-input-file %s -verify-each | FileCheck %s --check-prefix=E2E --implicit-check-not='!tt.ptr' --implicit-check-not=unrealized_conversion_cast --implicit-check-not=PointerDescriptorBoundary --implicit-check-not=PointerDescriptorRebuild --implicit-check-not=PointerDescriptorOffsetForm --implicit-check-not=PointerDescriptorStructuredAxes
+// RUN: triton-opt --triton-control-flow-opt --triton-memory-access --triton-to-linalg --split-input-file %s -verify-each | FileCheck %s --check-prefix=E2E --implicit-check-not='!tt.ptr' --implicit-check-not=unrealized_conversion_cast --implicit-check-not=PointerDescriptorBoundary --implicit-check-not=PointerDescriptorRebuild --implicit-check-not=PointerDescriptorOffsetForm --implicit-check-not=PointerDescriptorStructuredAxes
 
 module attributes {hacc.target = #hacc.target<"Ascend910B2">} {
   tt.func public @scope_block_ptr_load_store(%base: !tt.ptr<f32>, %output: !tt.ptr<f32>) {
@@ -18,11 +18,32 @@ module attributes {hacc.target = #hacc.target<"Ascend910B2">} {
   }
 }
 
-// E2E-LABEL: func.func @scope_block_ptr_load_store
-// E2E:       scope.scope
-// E2E:       memref.copy
-// E2E:       bufferization.materialize_in_destination %{{.*}} in writable %{{.*}}
-// E2E:       return
+// E2E-LABEL: func.func @scope_block_ptr_load_store(
+// E2E-DAG: %[[ONE:.*]] = arith.constant 1 : i64
+// E2E-DAG: %[[START:.*]] = arith.constant 3 : i32
+// E2E: %[[RAW:.*]] = memref.extract_aligned_pointer_as_index %arg2
+// E2E: %[[BASE:.*]] = arith.index_cast %[[RAW]] : index to i64
+// E2E: %[[DESC:.*]]:3 = scope.scope : () -> (i64, i64, i32)
+// E2E: scope.return %[[BASE]], %[[ONE]], %[[START]] : i64, i64, i32
+// E2E-DAG: %[[STARTIDX:.*]] = arith.index_cast %[[DESC]]#2 : i32 to index
+// E2E-DAG: %[[STRIDE:.*]] = arith.index_cast %[[DESC]]#1 : i64 to index
+// E2E: %[[OFF:.*]] = arith.muli %[[STARTIDX]], %[[STRIDE]] : index
+// E2E: %[[TMP:.*]] = memref.alloc() : memref<16xf32>
+// E2E: scf.for %[[LANE:[^ ]+]] =
+// E2E: %[[DELTA:.*]] = arith.muli %[[LANE]], %[[STRIDE]] : index
+// E2E: %[[ELEMENT:.*]] = arith.addi %[[OFF]], %[[DELTA]] : index
+// E2E: %[[WIDE:.*]] = arith.index_cast %[[ELEMENT]] : index to i64
+// E2E: %[[FOUR:.*]] = arith.constant 4 : i64
+// E2E: %[[BYTES:.*]] = arith.muli %[[WIDE]], %[[FOUR]] : i64
+// E2E: %[[ADDRESS:.*]] = arith.addi %[[DESC]]#0, %[[BYTES]] : i64
+// E2E: %[[PTR:.*]] = hivm.hir.pointer_cast(%[[ADDRESS]])
+// E2E: %[[SRC:.*]] = memref.reinterpret_cast %[[PTR]] to offset: [0], sizes: [1], strides: [1]
+// E2E: %[[LOADED:.*]] = memref.load %[[SRC]]
+// E2E: memref.store %[[LOADED]], %[[TMP]][%[[LANE]]]
+// E2E: %[[DATA:.*]] = bufferization.to_tensor %[[TMP]]
+// E2E: %[[DST:.*]] = memref.reinterpret_cast %arg3 to offset: [0], sizes: [16], strides: [1]
+// E2E: bufferization.materialize_in_destination %[[DATA]] in writable %[[DST]]
+// E2E: return
 
 // -----
 
@@ -44,8 +65,29 @@ module attributes {hacc.target = #hacc.target<"Ascend910B2">} {
   }
 }
 
-// E2E-LABEL: func.func @scope_tensor_ptr_masked_load_store
-// E2E:       scope.scope
-// E2E:       memref.copy
-// E2E:       bufferization.materialize_in_destination %{{.*}} in writable %{{.*}}
-// E2E:       return
+// E2E-LABEL: func.func @scope_tensor_ptr_masked_load_store(
+// E2E-DAG: %[[ONE:.*]] = arith.constant 1 : i32
+// E2E-DAG: %[[START:.*]] = arith.constant 0 : i32
+// E2E: %[[RAW:.*]] = memref.extract_aligned_pointer_as_index %arg2
+// E2E: %[[BASE:.*]] = arith.index_cast %[[RAW]] : index to i64
+// E2E: %[[DESC:.*]]:3 = scope.scope : () -> (i64, i32, i32)
+// E2E: scope.return %[[BASE]], %[[ONE]], %[[START]] : i64, i32, i32
+// E2E: %[[STRIDES:.*]] = linalg.fill ins(%[[DESC]]#1 : i32)
+// E2E: %[[STARTS:.*]] = linalg.fill ins(%[[DESC]]#2 : i32)
+// E2E: %[[DELTAS:.*]] = arith.muli %{{.*}}, %[[STRIDES]] : tensor<4xi32>
+// E2E: %[[OFFSETS:.*]] = arith.addi %[[DELTAS]], %[[STARTS]] : tensor<4xi32>
+// E2E: %[[WIDE:.*]] = arith.extsi %[[OFFSETS]] : tensor<4xi32> to tensor<4xi64>
+// E2E: %[[TMP:.*]] = memref.alloc() : memref<4xf32>
+// E2E: scf.for %[[LANE:[^ ]+]] =
+// E2E: tensor.extract %[[WIDE]][%[[LANE]]]
+// E2E: %[[FOUR:.*]] = arith.constant 4 : i64
+// E2E: %[[BYTES:.*]] = arith.muli %{{.*}}, %[[FOUR]] : i64
+// E2E: %[[ADDRESS:.*]] = arith.addi %[[DESC]]#0, %[[BYTES]] : i64
+// E2E: %[[PTR:.*]] = hivm.hir.pointer_cast(%[[ADDRESS]])
+// E2E: %[[SRC:.*]] = memref.reinterpret_cast %[[PTR]] to offset: [0], sizes: [1], strides: [1]
+// E2E: %[[LOADED:.*]] = memref.load %[[SRC]]
+// E2E: memref.store %[[LOADED]], %[[TMP]][%[[LANE]]]
+// E2E: %[[DATA:.*]] = bufferization.to_tensor %[[TMP]]
+// E2E: %[[DST:.*]] = memref.reinterpret_cast %arg3 to offset: [0], sizes: [4], strides: [1]
+// E2E: bufferization.materialize_in_destination %[[DATA]] in writable %[[DST]]
+// E2E: return

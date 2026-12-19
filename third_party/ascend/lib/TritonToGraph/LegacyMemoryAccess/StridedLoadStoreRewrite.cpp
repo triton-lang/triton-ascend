@@ -21,9 +21,10 @@
  */
 
 #include "TritonToGraph/LegacyMemoryAccess/StridedLoadStoreRewrite.h"
-#include "TritonMemoryAccess/LoadStoreMaskAnalysis.h"
-#include "TritonMemoryAccess/MemoryAccessTags.h"
-#include "TritonToStructured/PtrAnalysis.h"
+#include "TritonMemoryAccess/Analysis/AccessLayout.h"
+#include "TritonMemoryAccess/Analysis/MaskAnalysis.h"
+#include "TritonMemoryAccess/Analysis/PtrAnalysis.h"
+#include "TritonMemoryAccess/Utils/MemoryAccessTags.h"
 #include "Utils/Utils.h"
 
 #include "Dialect/TritonAscend/IR/TritonAscendDialect.h"
@@ -461,6 +462,8 @@ static Value getPrefixMaskNumel(Operation *op, Value mask,
         rewriter.getI64IntegerAttr(resultType.getShape().front()));
   }
 
+  if (!triton::isExactAccessMask(mask))
+    return {};
   auto maskState = triton::runMaskAnalysis(op, rewriter);
   if (!maskState || maskState->getRank() != 1)
     return Value();
@@ -502,6 +505,8 @@ getAddPtrStrideNumels(Operation *op, Value mask, RankedTensorType resultType,
     return SmallVector<Value>{numel};
   }
 
+  if (!triton::isExactAccessMask(mask))
+    return failure();
   auto maskState = triton::runMaskAnalysis(op, rewriter);
   if (!maskState || maskState->getRank() != rank)
     return failure();
@@ -702,24 +707,24 @@ static LogicalResult tryRewriteAddPtrLoad(triton::LoadOp op,
   // MUST stamp InspectedByStridedLoadStoreRewriteTAG and return success() so
   // the greedy driver does not re-walk the same op (which would re-run
   // PtrAnalysis and accumulate dead IR until maxIterations).
-  TritonToStructured::PtrAnalysis ptrAnalysis;
-  TritonToStructured::PtrState ptrState;
+  triton::ptr::PtrAnalysis ptrAnalysis(rewriter);
   auto markInspectedAndReturn = [&]() {
     op->setAttr(InspectedByStridedLoadStoreRewriteTAG,
                 UnitAttr::get(rewriter.getContext()));
     return success();
   };
-  if (ptrAnalysis.visitOperand(op.getPtr(), ptrState, loc, rewriter).failed())
+  auto pointer = ptrAnalysis.analyze(op.getPtr());
+  if (failed(pointer) || !pointer->hasScalarBase() ||
+      !pointer->offsets.hasStructuredForm())
     return markInspectedAndReturn();
-  if (ptrState.stateInfo.empty())
+  if (pointer->offsets.axes.empty())
     return markInspectedAndReturn();
-  ptrState.analyzePermute();
-  if (ptrState.isPermuted)
+  if (!triton::memory_access::getMemoryAccessPermutation(*pointer).empty())
     return markInspectedAndReturn();
 
   // Use SIMT indirect only for static non-pow2 or masked single-tile pow2
   // strides; keep dynamic strides on the structured SIMD path.
-  auto lastStrideOpt = getConstantIntValue(ptrState.stateInfo.back().stride);
+  auto lastStrideOpt = getConstantIntValue(pointer->offsets.axes.back().stride);
   if (!lastStrideOpt.has_value())
     return markInspectedAndReturn();
   int64_t lastStride = std::abs(lastStrideOpt.value());
@@ -735,17 +740,19 @@ static LogicalResult tryRewriteAddPtrLoad(triton::LoadOp op,
   bool useStrideLoad = !routeMaskedPow2ToIndirect;
   if (useStrideLoad && resultType.getRank() >= 1 && resultType.getRank() <= 3 &&
       resultType.hasStaticShape() &&
-      static_cast<int64_t>(ptrState.stateInfo.size()) == resultType.getRank()) {
-    Value src = ptrState.source;
+      static_cast<int64_t>(pointer->offsets.axes.size()) ==
+          resultType.getRank()) {
+    Value src = pointer->base;
     SmallVector<Value> strides;
     SmallVector<Value> numels;
     strides.reserve(resultType.getRank());
 
-    Value baseOffset = materializeI64(ptrState.offset, loc, rewriter);
+    Value baseOffset =
+        materializeI64(pointer->offsets.scalarOffset, loc, rewriter);
     bool operandsReady = src && baseOffset;
     for (int64_t d = 0; operandsReady && d < resultType.getRank(); ++d) {
       Value stride =
-          materializeI64(ptrState.stateInfo[d].stride, loc, rewriter);
+          materializeI64(pointer->offsets.axes[d].stride, loc, rewriter);
       if (!stride) {
         operandsReady = false;
         break;
@@ -1026,24 +1033,24 @@ static LogicalResult tryRewriteAddPtrStore(triton::StoreOp op,
   if (!offsetMayContainStrideGtOne(addPtrOp.getOffset()))
     return failure();
 
-  TritonToStructured::PtrAnalysis ptrAnalysis;
-  TritonToStructured::PtrState ptrState;
+  triton::ptr::PtrAnalysis ptrAnalysis(rewriter);
   auto markInspectedAndReturn = [&]() {
     op->setAttr(InspectedByStridedLoadStoreRewriteTAG,
                 UnitAttr::get(rewriter.getContext()));
     return success();
   };
-  if (ptrAnalysis.visitOperand(op.getPtr(), ptrState, loc, rewriter).failed())
+  auto pointer = ptrAnalysis.analyze(op.getPtr());
+  if (failed(pointer) || !pointer->hasScalarBase() ||
+      !pointer->offsets.hasStructuredForm())
     return markInspectedAndReturn();
-  if (ptrState.stateInfo.empty())
+  if (pointer->offsets.axes.empty())
     return markInspectedAndReturn();
-  ptrState.analyzePermute();
-  if (ptrState.isPermuted)
+  if (!triton::memory_access::getMemoryAccessPermutation(*pointer).empty())
     return markInspectedAndReturn();
 
   // Use SIMT indirect only for static non-pow2 or masked single-tile pow2
   // strides; keep dynamic strides on the structured SIMD path.
-  auto lastStrideOpt = getConstantIntValue(ptrState.stateInfo.back().stride);
+  auto lastStrideOpt = getConstantIntValue(pointer->offsets.axes.back().stride);
   if (!lastStrideOpt.has_value())
     return markInspectedAndReturn();
   int64_t lastStride = std::abs(lastStrideOpt.value());
@@ -1059,17 +1066,19 @@ static LogicalResult tryRewriteAddPtrStore(triton::StoreOp op,
   bool useStrideStore = !routeMaskedPow2ToIndirect;
   if (useStrideStore && valueType.getRank() >= 1 && valueType.getRank() <= 3 &&
       valueType.hasStaticShape() &&
-      static_cast<int64_t>(ptrState.stateInfo.size()) == valueType.getRank()) {
-    Value dst = ptrState.source;
+      static_cast<int64_t>(pointer->offsets.axes.size()) ==
+          valueType.getRank()) {
+    Value dst = pointer->base;
     SmallVector<Value> strides;
     SmallVector<Value> numels;
     strides.reserve(valueType.getRank());
 
-    Value baseOffset = materializeI64(ptrState.offset, loc, rewriter);
+    Value baseOffset =
+        materializeI64(pointer->offsets.scalarOffset, loc, rewriter);
     bool operandsReady = dst && baseOffset;
     for (int64_t d = 0; operandsReady && d < valueType.getRank(); ++d) {
       Value stride =
-          materializeI64(ptrState.stateInfo[d].stride, loc, rewriter);
+          materializeI64(pointer->offsets.axes[d].stride, loc, rewriter);
       if (!stride) {
         operandsReady = false;
         break;
@@ -1291,6 +1300,9 @@ static LogicalResult tryRewriteBlockPtrStore(triton::StoreOp op,
 
 LogicalResult LoadConverter::matchAndRewrite(triton::LoadOp op,
                                              PatternRewriter &rewriter) const {
+  if (op.getIsVolatile())
+    return failure();
+
   auto loc = op.getLoc();
   (void)loc;
 

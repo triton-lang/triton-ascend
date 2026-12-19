@@ -31,6 +31,76 @@ def _is_a5_target(_semantic) -> bool:
     return isinstance(arch, str) and arch.startswith(("Ascend910_95", "Ascend950"))
 
 
+def _is_a5_simd_target(_semantic) -> bool:
+    options = _semantic.builder.options
+    return _is_a5_target(_semantic) and options.compile_mode != "simt_only"
+
+
+def _fmod_fp32_a5_simd(x, y, _semantic):
+    # Exact IEEE 754 binary remainder in 8 fixed 36-bit int64 reduction steps.
+    # Avoids __hmf_fmod_fp32 precision loss for large |x/y| and handles fmod(x, +/-inf) = x.
+    ix = _semantic.bitcast(x, core.int32)
+    iy = _semantic.bitcast(y, core.int32)
+
+    c_sign = _semantic.cast(_semantic.to_tensor(-2147483648), core.int32)
+    c_abs = _semantic.cast(_semantic.to_tensor(0x7FFFFFFF), core.int32)
+    c_inf = _semantic.cast(_semantic.to_tensor(0x7F800000), core.int32)
+    c_mant = _semantic.cast(_semantic.to_tensor(0x007FFFFF), core.int32)
+    c_imp = _semantic.cast(_semantic.to_tensor(0x00800000), core.int32)
+    c_one_bits = _semantic.cast(_semantic.to_tensor(0x3F800000), core.int32)
+    c_zero_i32 = _semantic.cast(_semantic.to_tensor(0), core.int32)
+    c_one_i32 = _semantic.cast(_semantic.to_tensor(1), core.int32)
+    c_23 = _semantic.cast(_semantic.to_tensor(23), core.int32)
+    c_ff = _semantic.cast(_semantic.to_tensor(0xFF), core.int32)
+    c_36 = _semantic.cast(_semantic.to_tensor(36), core.int32)
+
+    sx = _semantic.and_(ix, c_sign)
+    ax = _semantic.and_(ix, c_abs)
+    ay = _semantic.and_(iy, c_abs)
+
+    is_nan = _semantic.or_(
+        _semantic.or_(_semantic.greater_than(ax, c_inf), _semantic.greater_than(ay, c_inf)),
+        _semantic.or_(_semantic.equal(ax, c_inf), _semantic.equal(ay, c_zero_i32)),
+    )
+    ret_x = _semantic.or_(
+        _semantic.or_(_semantic.equal(ay, c_inf), _semantic.less_than(ax, ay)),
+        _semantic.equal(ax, c_zero_i32),
+    )
+    special = _semantic.or_(is_nan, ret_x)
+
+    safe_ax = _semantic.where(special, c_one_bits, ax)
+    safe_ay = _semantic.where(special, c_one_bits, ay)
+
+    raw_ex = _semantic.and_(_semantic.lshr(safe_ax, c_23), c_ff)
+    raw_ey = _semantic.and_(_semantic.lshr(safe_ay, c_23), c_ff)
+    x_sub = _semantic.equal(raw_ex, c_zero_i32)
+    y_sub = _semantic.equal(raw_ey, c_zero_i32)
+    ex = _semantic.where(x_sub, c_one_i32, raw_ex)
+    ey = _semantic.where(y_sub, c_one_i32, raw_ey)
+
+    mx_low = _semantic.and_(safe_ax, c_mant)
+    my_low = _semantic.and_(safe_ay, c_mant)
+    mx = _semantic.cast(_semantic.where(x_sub, mx_low, _semantic.or_(mx_low, c_imp)), core.int64)
+    my = _semantic.cast(_semantic.where(y_sub, my_low, _semantic.or_(my_low, c_imp)), core.int64)
+
+    diff = _semantic.sub(ex, ey, True)
+    diff = _semantic.where(_semantic.less_than(diff, c_zero_i32), c_zero_i32, diff)
+    rem = _semantic.mod(mx, my)
+    for _ in range(8):
+        step = _semantic.where(_semantic.less_than(diff, c_36), diff, c_36)
+        rem = _semantic.mod(_semantic.shl(rem, _semantic.cast(step, core.int64)), my)
+        diff = _semantic.sub(diff, step, True)
+
+    scale_pow2 = _semantic.bitcast(_semantic.shl(ey, c_23), core.float32)
+    inv_2p23 = _semantic.cast(_semantic.to_tensor(2.0**-23), core.float32)
+    mag = _semantic.mul(_semantic.mul(_semantic.cast(rem, core.float32), inv_2p23, True), scale_pow2, True)
+    res = _semantic.bitcast(_semantic.or_(sx, _semantic.bitcast(mag, core.int32)), core.float32)
+
+    nan_val = _semantic.cast(_semantic.to_tensor(float("nan")), core.float32)
+    res = _semantic.where(ret_x, x, res)
+    return _semantic.where(is_nan, nan_val, res)
+
+
 def _is_a3_target(_semantic) -> bool:
     # A2 and A3 share the memory-vector libdevice ABI.
     arch = _semantic.builder.options.arch
@@ -1631,12 +1701,14 @@ def fmod(arg0, arg1, _semantic=None):
     :return: The floating-point modulo result.
     :rtype: ``float32``
     """
+    arg0 = _semantic.to_tensor(arg0)
+    arg1 = _semantic.to_tensor(arg1)
+    if _is_a5_simd_target(_semantic) and arg0.dtype == core.dtype("fp32") and arg1.dtype == core.dtype("fp32"):
+        return _fmod_fp32_a5_simd(arg0, arg1, _semantic)
     if (_is_a5_target(_semantic) or _is_a3_target(_semantic) or _is_a6_target(_semantic)):
         return _libdevice_elementwise("", "", [arg0, arg1], {
             (core.dtype("fp32"), core.dtype("fp32")): ("__hmf_fmod_fp32", core.dtype("fp32")),
         }, is_pure=True, workspace=(2, core.float32, True), _semantic=_semantic)
-    arg0 = _semantic.to_tensor(arg0)
-    arg1 = _semantic.to_tensor(arg1)
     ret = _semantic.mod(arg0, arg1)
     return ret
 

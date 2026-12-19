@@ -31,7 +31,9 @@ add_triton_library(TritonToLinalg
   MLIRTensorDialect
   MLIRTransforms
   MLIRSupport
+  BiShengIRArithExtDialect
   BiShengIRHIVMDialect
+  BiShengIRMathExtDialect
   BiShengIRScopeDialect
   TritonIR
   TritonTransforms

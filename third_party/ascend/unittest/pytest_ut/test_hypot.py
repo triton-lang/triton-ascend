@@ -43,6 +43,7 @@ def triton_hypot(in_ptr0, in_ptr1, out_ptr0, XBLOCK: tl.constexpr, XBLOCK_SUB: t
         tmp0 = tl.load(in_ptr0 + (x0), None)
         tmp1 = tl.load(in_ptr1 + (x0), None)
         tmp2 = libdevice.hypot(tmp0, tmp1)
+        tl.static_assert(tmp2.dtype == tmp0.dtype)
         tl.store(out_ptr0 + (x0), tmp2, None)
 
 
@@ -59,3 +60,14 @@ def test_hypot(param_list):
     y_cal = torch.zeros(shape, dtype=eval('torch.' + dtype)).npu()
     triton_hypot[ncore, 1, 1](x0, x1, y_cal, xblock, xblock_sub)
     test_common.validate_cmp(dtype, y_cal, y_ref)
+
+
+@pytest.mark.parametrize("dtype, large", [(torch.float16, 30000.0), (torch.bfloat16, 1e30)])
+def test_hypot_extreme_inputs(dtype, large):
+    small = torch.finfo(dtype).tiny
+    x = torch.tensor([1000, 256, -200, 0, large, -large, 7, 0, small, -small], dtype=dtype)
+    y = torch.tensor([7, 0, 200, -large, large, 7, 1000, 0, small, 0], dtype=dtype)
+    expected = torch.hypot(x.double(), y.double()).to(dtype)
+    actual = torch.empty_like(x, device="npu")
+    triton_hypot[1, 1, 1](x.npu(), y.npu(), actual, x.numel(), x.numel())
+    torch.testing.assert_close(actual.cpu(), expected, rtol=torch.finfo(dtype).eps, atol=0)

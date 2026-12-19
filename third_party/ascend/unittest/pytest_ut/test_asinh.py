@@ -29,13 +29,6 @@ import torch
 import torch_npu
 
 
-def torch_asinh(x0, dtype):
-    if dtype == 'float32':
-        return torch.asinh(x0)
-    # Ascend libdevice computes the 16-bit fallback in the input dtype.
-    return torch.log(x0 + torch.sqrt(x0 * x0 + 1))
-
-
 @triton.jit
 def triton_asinh(in_ptr0, out_ptr0, XBLOCK: tl.constexpr, XBLOCK_SUB: tl.constexpr):
     offset = tl.program_id(0) * XBLOCK
@@ -59,7 +52,7 @@ def test_asinh_special(param_list):
 
     if dtype == 'float16':
         x0 = torch.clamp(x0, max=240)
-    y_ref = torch_asinh(x0, dtype)
+    y_ref = torch.asinh(x0)
     y_cal = torch.zeros_like(y_ref)
     triton_asinh[1, 1, 1](x0, y_cal, x0.shape[0], x0.shape[0])
     test_common.validate_cmp(dtype, y_cal, y_ref)

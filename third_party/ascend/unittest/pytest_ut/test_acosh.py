@@ -29,11 +29,8 @@ import torch
 import torch_npu
 
 
-def torch_acosh(x0, dtype):
-    if dtype == 'float32':
-        return torch.acosh(x0)
-    # Ascend libdevice computes the 16-bit fallback in the input dtype.
-    return torch.log(x0 + torch.sqrt(x0 * x0 - 1))
+def torch_acosh(x0):
+    return torch.acosh(x0)
 
 
 @triton.jit
@@ -56,7 +53,7 @@ def triton_acosh(in_ptr0, out_ptr0, XBLOCK: tl.constexpr, XBLOCK_SUB: tl.constex
 def test_acosh_common(param_list):
     dtype, shape, ncore, xblock, xblock_sub = param_list
     x0 = test_common.generate_tensor(shape, dtype).npu().abs() + 1.0
-    y_ref = torch_acosh(x0, dtype)
+    y_ref = torch_acosh(x0)
     y_cal = torch.zeros(shape, dtype=eval('torch.' + dtype)).npu()
     triton_acosh[ncore, 1, 1](x0, y_cal, xblock, xblock_sub)
     test_common.validate_cmp(dtype, y_cal, y_ref)
@@ -70,7 +67,7 @@ def test_acosh_common(param_list):
 def test_acosh_special(param_list):
     dtype, shape, ncore, xblock, xblock_sub = param_list
     x0 = -test_common.generate_tensor(shape, dtype).npu().abs() + 1.0
-    y_ref = torch_acosh(x0, dtype)
+    y_ref = torch_acosh(x0)
     y_cal = torch.zeros(shape, dtype=eval('torch.' + dtype)).npu()
     triton_acosh[ncore, 1, 1](x0, y_cal, xblock, xblock_sub)
     test_common.validate_cmp(dtype, y_cal, y_ref)

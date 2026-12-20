@@ -362,6 +362,32 @@ def _add_optional_iterator_types_attr(op, builder, attrs):
     attrs[name] = builder.get_iterator_types_attr([iterator_type.value for iterator_type in getattr(op, name)])
 
 
+def _add_optional_flatten_symbols_attr(op, builder, attrs):
+    try:
+        table = op.flatten_symbols
+    except AttributeError:
+        return
+
+    if not isinstance(table, dict):
+        raise TypeError("flatten_symbols must be a dict mapping ranks to symbols")
+    if not table:
+        raise ValueError("flatten_symbols must not be empty")
+    for rank, symbol in table.items():
+        if isinstance(rank, bool) or not isinstance(rank, int):
+            raise TypeError("flatten_symbols keys must be integers")
+        if not 0 < rank < (1 << 63):
+            raise ValueError("flatten_symbols keys must be positive signed 64-bit integers")
+        if not isinstance(symbol, str):
+            raise TypeError("flatten_symbols values must be strings")
+        if not symbol:
+            raise ValueError("flatten_symbols values must not be empty")
+
+    # HIVM pairs the two arrays by position. Keep the original symbol until the pass selects a lower rank.
+    ranks = sorted(table)
+    symbols = [builder.get_string_attr(table[rank]) for rank in ranks]
+    attrs.update(flatten_ranks=builder.get_i64_array_attr(ranks), flatten_symbols=builder.get_array_attr(symbols))
+
+
 def _add_sync_event_slots_attr(op, builder, attrs):
     if not hasattr(op, 'sync_event_slots'):
         return
@@ -395,6 +421,7 @@ def _make_attrs(op, builder, is_macro):
 
     _add_optional_indexing_map_attr(op, builder, attrs)
     _add_optional_iterator_types_attr(op, builder, attrs)
+    _add_optional_flatten_symbols_attr(op, builder, attrs)
 
     _add_optional_extra_buffer_attr(op, builder, attrs)
 

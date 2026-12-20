@@ -1066,6 +1066,23 @@ def vld(ptr, index, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
     return vgather(ptr, index, mask=mask, mode=mode, _semantic=_semantic)
 
 
+def _vld2_offset_add(lhs, rhs, _semantic):
+    lhs, rhs = _unwrap_if_constexpr(lhs), _unwrap_if_constexpr(rhs)
+    for value in (lhs, rhs):
+        if isinstance(value, tensor):
+            if value.type.is_block() or not value.dtype.is_int():
+                raise TypeError("vld2 offsets must be scalar integers")
+        elif type(value) is not int:
+            raise TypeError("vld2 offsets must be scalar integers")
+    if type(lhs) is int and lhs == 0:
+        return rhs
+    if type(rhs) is int and rhs == 0:
+        return lhs
+    if type(lhs) is int and type(rhs) is int:
+        return lhs + rhs
+    return _semantic.add(_semantic.to_tensor(lhs), _semantic.to_tensor(rhs), False)
+
+
 @builtin
 def vld2(src, dist=LOAD_DIST.DINTLV_B16, off=None, _semantic=None) -> tuple[vector, vector]:
     """Load two contiguous registers and return their even/odd lanes.
@@ -1076,6 +1093,8 @@ def vld2(src, dist=LOAD_DIST.DINTLV_B16, off=None, _semantic=None) -> tuple[vect
     contiguous one-dimensional UB buffer.
     ``off`` is an additional element offset. The complete two-register
     range must be readable; this load has no mask or address update.
+    Dynamic offsets and offsets without 32-byte alignment use two unaligned
+    loads followed by deinterleaving in the backend.
     """
     base = 0
     if isinstance(src, buffer_access):
@@ -1089,15 +1108,16 @@ def vld2(src, dist=LOAD_DIST.DINTLV_B16, off=None, _semantic=None) -> tuple[vect
     dist = _resolve_load_dist(dist)
     if bits not in (16, 32) or dist != f"DINTLV_B{bits}":
         raise ValueError("vld2 distribution must match 16/32-bit data")
-    if off is not None:
-        base = base + off
+    offset = _vld2_offset_add(base, 0 if off is None else off, _semantic)
     lanes = 2048 // bits
-    offset = _unwrap_if_constexpr(base)
-    if type(offset) is int and not 0 <= offset <= src.shape[0] - 2 * lanes:
+    if type(offset) is int and (offset < 0 or (src.shape[0] is not None and offset + 2 * lanes > src.shape[0])):
         raise ValueError("vld2 range is outside the buffer")
-    a = vlds(src, [base], _semantic=_semantic)
-    b = vlds(src, [base + lanes], _semantic=_semantic)
-    return vdintlv(a, b, _semantic=_semantic)
+    ptr, indices = _resolve_base_and_indices(src, [offset], _semantic)
+    handles = _semantic.builder.create_simd_vld2(ptr, indices, _elem_tag(src.dtype), lanes, dist)
+    if type(offset) is not int or src.offset is None or (src.offset + offset) * (bits // 8) % 32:
+        handles[0].set_attr("ave.unaligned_ub_access", _semantic.builder.parse_attr("#ave.unaligned_ub_access"))
+    ty = vector_type(lanes, src.dtype)
+    return tuple(vector(handle, ty) for handle in handles)
 
 
 @builtin
@@ -1136,7 +1156,10 @@ def _indexed_memory_base(ptr, op):
 
 @builtin
 def vscatter(src, dst, index, mask=None, _semantic=None):
-    """Scatter a 32-bit register to UB using uint32 element indices.
+    """Scatter 16/32-bit integer or floating-point data to UB.
+
+    Indices are unsigned integers of the same width as the data. Floating-point
+    values retain their original bits, including NaN payloads and signed zeros.
 
     Active indices must be in bounds and distinct. Inactive lanes do not
     write. Use membar("VST_VLD") before a dependent vector load.
@@ -1144,11 +1167,13 @@ def vscatter(src, dst, index, mask=None, _semantic=None):
     ptr, offsets = _indexed_memory_base(dst, "vscatter")
     _require_vector(src, "src")
     _require_vector(index, "index")
-    if _elem_tag(ptr.dtype) not in ("i32", "f32") or src.type != vector_type(64, ptr.dtype):
-        raise ValueError("vscatter requires a full 32-bit register matching the buffer dtype")
-    if index.type != vector_type(64, tl.uint32):
-        raise ValueError("vscatter requires 64 uint32 element indices")
-    mask = _mask_for(mask, 64, _semantic)
+    tag = _elem_tag(ptr.dtype)
+    lanes, index_dtype = (128, tl.uint16) if tag in ("i16", "f16", "bf16") else (64, tl.uint32)
+    if tag not in ("i16", "f16", "bf16", "i32", "f32") or src.type != vector_type(lanes, ptr.dtype):
+        raise ValueError("vscatter requires a full 16/32-bit integer or floating-point register matching the buffer")
+    if index.type != vector_type(lanes, index_dtype):
+        raise ValueError(f"vscatter requires {lanes} {index_dtype} element indices")
+    mask = _mask_for(mask, lanes, _semantic)
     base, indices = _resolve_base_and_indices(ptr, offsets, _semantic)
     _semantic.builder.create_simd_vscatter(base, indices, index.handle, mask.handle, src.handle)
 
@@ -1177,6 +1202,8 @@ def vlds(ptr, offsets=None, *, dist=LOAD_DIST.NORM, elem=None, _semantic=None) -
         raise TypeError("simd.vlds expects a tla.buffer")
     elem_ty = ptr.dtype if elem is None else elem
     dist = _resolve_load_dist(dist)
+    if dist in ("DINTLV_B16", "DINTLV_B32"):
+        raise ValueError("use vld2 for a deinterleaving load")
     elem_tag = _elem_tag(elem_ty)
     lanes = _lanes_for(elem_tag)
     base, indices = _resolve_base_and_indices(ptr, offsets, _semantic)
@@ -2751,6 +2778,7 @@ def vcvt(src: vector, target_dtype, mask: vector = None, round: tl.constexpr = R
     Elementwise dtype conversion selected by the source/target dtypes:
 
     * fp -> narrower fp: ``ave.hir.vtruncf`` (lane count grows)
+    * fp16 -> bf16: 128 lanes on Ascend950, ROUND.R and PART.EVEN only
     * fp -> wider fp: ``ave.hir.vextf`` (lane count shrinks)
     * int -> fp: ``ave.hir.vcasti``-family (``s2f``/``u2f`` by signedness)
     * fp -> int: ``ave.hir.vcastf``-family (``f2s``/``f2u`` by signedness,
@@ -2796,6 +2824,8 @@ def vcvt(src: vector, target_dtype, mask: vector = None, round: tl.constexpr = R
     out_name = str(_unwrap_if_constexpr(target_dtype))
     out_unsigned = out_name in _UNSIGNED_SPELLINGS
     if src_float and out_float:
+        if src_tag == "f16" and out_tag == "bf16" and (round_s != ROUND.R or part_s != PART.EVEN):
+            raise ValueError("FP16 to BF16 vcvt requires ROUND.R and PART.EVEN")
         kind = "truncf" if out_bits < src_bits else "extf"
     elif not src_float and out_float:
         kind = "u2f" if _is_unsigned(src.dtype) else "s2f"

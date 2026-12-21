@@ -234,6 +234,33 @@ def test_conv1d_padding_real_ttir(kernel_size, padding, padding_attr):
     assert "-> tensor<4x8xf16>" in convolution
 
 
+@pytest.mark.parametrize("batched", [False, True])
+@pytest.mark.parametrize("kernel_size, dilation, expected_padding, output_shape", [
+    (1, 1, (0, 0, 0, 0), (8, 8)),
+    (3, 1, (1, 1, 1, 1), (8, 8)),
+    (4, 1, (1, 2, 1, 2), (8, 8)),
+    (3, 2, (2, 2, 2, 2), (8, 8)),
+    (4, 3, (4, 5, 4, 5), (8, 8)),
+])
+def test_conv2d_same_padding_frontend(monkeypatch, batched, kernel_size, dilation, expected_padding, output_shape):
+    input_shape = [1, 2, 8, 8] if batched else [2, 8, 8]
+    input_tensor = tl.tensor(None, tl.block_type(tl.float16, input_shape))
+    weight = tl.tensor(None, tl.block_type(tl.float16, [4, 2, kernel_size, kernel_size]))
+    semantic_conv2d = Mock()
+    monkeypatch.setattr(al.semantic, "conv2d", semantic_conv2d)
+    semantic = object()
+
+    al.conv2d(input_tensor, weight, padding="same", dilation=dilation, _semantic=semantic)
+
+    expected_output_shape = [1, 4, *output_shape] if batched else [4, *output_shape]
+    semantic_conv2d.assert_called_once_with(input_tensor, weight, None, 1, expected_padding, dilation, 1,
+                                            expected_output_shape, semantic)
+    actual_padding = semantic_conv2d.call_args.args[4]
+    padding_values = actual_padding if isinstance(actual_padding, tuple) else (actual_padding, )
+    assert all(type(value) is int for value in padding_values)
+    assert all(type(value) is int for value in semantic_conv2d.call_args.args[7][-2:])
+
+
 # Test cases for core.py
 @triton.jit
 def kernel_core_functions(M: tl.constexpr, N: tl.constexpr):

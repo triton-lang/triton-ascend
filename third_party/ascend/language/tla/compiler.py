@@ -157,10 +157,15 @@ def _infer_tla_kernel_mode(module, context):
     if len(entries) != 1:
         raise ValueError("expected exactly one public func.func kernel entry")
     entry = entries[0]
+    builder = ascend_ir.tla_builder(context, "")
+    features = ascend_ir.get_tla_kernel_features(module)
+    if features.uses_simt_template:
+        builder.set_op_attr(entry, "parallel_mode", builder.get_string_attr("mix_simd_simt"))
+    if features.has_simt_vf:
+        builder.set_op_attr(entry, "hivm.vf_mode", builder.parse_attr("#hivm.vf_mode<MIX>"))
     core_type = infer_func_core_type(module)
     if core_type is None:
         return
-    builder = ascend_ir.tla_builder(context, "")
     builder.set_op_attr(entry, "hivm.func_core_type", builder.parse_attr(f"#hivm.func_core_type<{core_type}>"))
     builder.set_op_attr(entry, "mix_mode", builder.get_string_attr("aiv" if core_type == "AIV" else "mix"))
     module.set_attr("hivm.module_core_type", builder.parse_attr(f"#hivm.module_core_type<{core_type}>"))
@@ -207,7 +212,11 @@ def check_ttadapter(module):
     if len(entries) != 1:
         raise ValueError("expected exactly one public func.func kernel entry")
     entry = entries[0]
-    parallel_mode = "mix_simd_simt" if _has_simt_scope(module, operations) else "simd"
+    from triton._C.libtriton.ascend import ir as ascend_ir
+
+    features = ascend_ir.get_tla_kernel_features(module)
+    has_simt = _has_simt_scope(module, operations) or features.uses_simt_template
+    parallel_mode = "mix_simd_simt" if has_simt else "simd"
     for key, value in (("global_kernel", "local"), ("parallel_mode", parallel_mode)):
         if entry.get_str_attr(key) != value:
             raise ValueError(f"kernel entry must have {key} = {value!r}")

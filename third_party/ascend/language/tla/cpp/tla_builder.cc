@@ -578,6 +578,8 @@ struct TLAKernelFeatures {
   bool hasUnitFlag = false;
   bool hasMultiBuffer = false;
   bool usesPipeline = false;
+  bool hasSimtVF = false;
+  bool usesSimtTemplate = false;
   std::optional<bool> pipelinePreload;
 };
 
@@ -588,6 +590,11 @@ TLAKernelFeatures getTLAKernelFeatures(ModuleOp module) {
     features.pipelinePreload = mode.getInt() != 0;
   }
   module.walk([&](Operation *op) {
+    // SIMT custom calls need the same launch resources as explicit SIMT scopes.
+    if (isa<scope::ScopeOp, hivm::CustomOp, hivm::CustomMacroOp>(op)) {
+      auto mode = op->getAttrOfType<hivm::VFModeAttr>("hivm.vf_mode");
+      features.hasSimtVF |= mode && mode.getValue() == hivm::VFMode::SIMT;
+    }
     features.hasIntraCoreSync |=
         isa<hivm::SetFlagOp, hivm::WaitFlagOp, hivm::PipeBarrierOp,
             hivm::GetBufOp, hivm::RlsBufOp>(op);
@@ -610,6 +617,7 @@ TLAKernelFeatures getTLAKernelFeatures(ModuleOp module) {
             });
     }
   });
+  features.usesSimtTemplate = features.hasSimtVF;
   return features;
 }
 
@@ -622,6 +630,8 @@ void init_tla_builder(py::module &&m) {
       .def_readonly("has_unit_flag", &TLAKernelFeatures::hasUnitFlag)
       .def_readonly("has_multi_buffer", &TLAKernelFeatures::hasMultiBuffer)
       .def_readonly("uses_pipeline", &TLAKernelFeatures::usesPipeline)
+      .def_readonly("has_simt_vf", &TLAKernelFeatures::hasSimtVF)
+      .def_readonly("uses_simt_template", &TLAKernelFeatures::usesSimtTemplate)
       .def_readonly("pipeline_preload", &TLAKernelFeatures::pipelinePreload);
   m.attr("_PBARRIER_STRIDE") = hivm::CreatePBarriersOp::kDefaultStride;
   m.def("load_tla_dialects", &loadTlaDialects, py::arg("context"));

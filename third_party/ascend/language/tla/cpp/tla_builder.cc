@@ -40,8 +40,10 @@
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Region.h"
 #include "mlir/IR/Types.h"
+#include "mlir/Interfaces/ViewLikeInterface.h"
 #include "mlir/Support/LLVM.h"
 #include "llvm/ADT/StringMap.h"
+#include "llvm/Support/MathExtras.h"
 
 #include <optional>
 #include <utility>
@@ -434,6 +436,20 @@ void checkDmaBuffers(Value src, Value dst) {
     throw std::invalid_argument("TLA DMA requires memref operands");
 }
 
+// A reshape or zero-offset subview can hide an in-place update from Python.
+void checkBufferOutput(Value dst, ValueRange inputs) {
+  auto base = [](Value value) {
+    while (auto view = value.getDefiningOp<ViewLikeOpInterface>())
+      value = view.getViewSource();
+    return value;
+  };
+  Value output = base(dst);
+  for (Value input : inputs)
+    if (base(input) == output)
+      throw std::invalid_argument(
+          "TLA gather and scans require a separate destination buffer");
+}
+
 void setDmaAttrs(Operation *op, const py::dict &attrs) {
   for (auto item : attrs)
     if (!item.second.is_none())
@@ -515,10 +531,14 @@ Value applySimdMode(TLABuilder &self, Value result, Value mask,
       .getResult();
 }
 
-// Strided transfers need dynamic shared memory even without a SIMT scope.
+// These templates need dynamic shared memory even without a SIMT scope.
+// Only the 1D sum uses SIMT. FP32 products and higher-rank sums use SIMD.
 bool usesSimtTemplate(Operation *entry) {
   auto result = entry->walk([](Operation *op) {
-    if (isa<hivm::StrideLoadOp, hivm::StrideStoreOp>(op))
+    if (isa<hivm::StrideLoadOp, hivm::StrideStoreOp, hivm::VGatherOp>(op))
+      return WalkResult::interrupt();
+    if (auto sum = dyn_cast<hivm::VCumsumOp>(op);
+        sum && cast<ShapedType>(sum.getSrc().getType()).getRank() == 1)
       return WalkResult::interrupt();
     return WalkResult::advance();
   });
@@ -543,7 +563,8 @@ TLAKernelFeatures getTLAKernelFeatures(ModuleOp module) {
   }
   module.walk([&](Operation *op) {
     features.requiresAscend950 |=
-        isa<hivm::StrideLoadOp, hivm::StrideStoreOp>(op);
+        isa<hivm::StrideLoadOp, hivm::StrideStoreOp, hivm::VGatherOp,
+            hivm::VCumsumOp, hivm::VCumprodOp>(op);
     features.hasIntraCoreSync |=
         isa<hivm::SetFlagOp, hivm::WaitFlagOp, hivm::PipeBarrierOp,
             hivm::GetBufOp, hivm::RlsBufOp>(op);
@@ -1672,6 +1693,44 @@ void init_tla_builder(py::module &&m) {
             self.create<hivm::VBrcOp>(TypeRange{}, value, dst);
           },
           py::arg("dst"), py::arg("value"))
+      .def(
+          "create_tla_vgather",
+          [](TLABuilder &self, Value src, Value indices, Value dst, int64_t axis) {
+            checkBufferOutput(dst, {src, indices});
+            auto op = self.create<hivm::VGatherOp>(TypeRange{}, src, indices, dst, axis);
+            op->setAttr(hivm::VFModeAttr::name,
+                        self.getBuilder().getAttr<hivm::VFModeAttr>(hivm::VFMode::SIMT));
+          },
+          py::arg("src"), py::arg("indices"), py::arg("dst"), py::arg("axis"))
+      .def(
+          "create_tla_vcumsum",
+          [](TLABuilder &self, Value src, Value dst, int64_t axis, bool reverse,
+             bool needsCompensation) {
+            checkBufferOutput(dst, src);
+            auto type = cast<MemRefType>(src.getType());
+            Value temp;
+            if (type.getRank() == 1) {
+              // Match HIVM's 1D SIMT scan allocation. Reusing dst for warp
+              // totals would overwrite earlier blocks of the prefix sum.
+              int64_t slots = 2 * llvm::divideCeil(type.getDimSize(0), 32);
+              auto tempType = MemRefType::get({slots}, type.getElementType(),
+                                             MemRefLayoutAttrInterface{}, type.getMemorySpace());
+              temp = self.create<memref::AllocOp>(tempType).getResult();
+            }
+            auto op = self.create<hivm::VCumsumOp>(TypeRange{}, src, dst, temp,
+                                                   ArrayRef<int64_t>{axis}, reverse);
+            if (needsCompensation)
+              op->setAttr("needs_compensation", self.getBuilder().getUnitAttr());
+          },
+          py::arg("src"), py::arg("dst"), py::arg("axis"), py::arg("reverse"),
+          py::arg("needs_compensation"))
+      .def(
+          "create_tla_vcumprod",
+          [](TLABuilder &self, Value src, Value dst, int64_t axis, bool reverse) {
+            checkBufferOutput(dst, src);
+            self.create<hivm::VCumprodOp>(TypeRange{}, src, dst, ArrayRef<int64_t>{axis}, reverse);
+          },
+          py::arg("src"), py::arg("dst"), py::arg("axis"), py::arg("reverse"))
       .def("create_tla_pointer_view",
            [](TLABuilder &self, Value source, Value linear, Type resultType,
               const std::vector<py::object> &sizes,

@@ -75,6 +75,7 @@ from .core import AddressSpace, buffer, buffer_type, vector, vector_type
 from .scope import pipeline, scope
 from .alloc import alloc
 from .fill import fill
+from .buffer_ops import vgather, vcumsum, vcumprod
 from .stride import stride_load, stride_store
 from .dma import (
     LoadL2CachePolicy,
@@ -195,6 +196,9 @@ __all__ = [
     "store_ub_to_gm",
     "stride_load",
     "stride_store",
+    "vgather",
+    "vcumsum",
+    "vcumprod",
     "load_gm_to_l1",
     "load_gm_to_l1_mx_scale",
     "copy_ub_to_ub",

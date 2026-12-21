@@ -45,12 +45,6 @@ jobs:
         with:
           node-version: '20'
 
-      - name: Cache cspell dictionaries
-        uses: actions/cache@v4
-        with:
-          path: .cache
-          key: docs-ci-${{ runner.os }}-${{ hashFiles('.github/docs-ci/docs-ci-v2.js', '.github/docs-ci/config.json') }}
-
       - name: Run docs gate
         shell: bash
         env:
@@ -75,7 +69,7 @@ jobs:
 
           # codespell-check relies on cspell-lib and its dictionaries, which the
           # bundle resolves from node_modules next to itself. Install them on
-          # demand in .cache (cached across runs) and symlink into the vendored
+          # demand in .cache and symlink into the vendored
           # directory so the bundle can find them.
           NEED_CSPELL="${DOCS_NEED_CSPELL:-}"
           if [ -z "$NEED_CSPELL" ] && [ -f "$CI_CONFIG" ] && grep -q "codespell-check" "$CI_CONFIG"; then
@@ -174,16 +168,17 @@ jobs:
       - name: Add git safe directory
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
-      - name: Cache build dependencies
-        uses: actions/cache@v4
+      - name: Compute build dependency cache key
+        id: deps-key
+        run: .github/workflows/scripts/triton-deps-cache-key.sh
+
+      - name: Restore build dependencies
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.triton/llvm
             ~/.triton/json
-            ~/.triton/nvidia
-            ~/.ccache
-          key: ${{ runner.os }}-${{ runner.arch }}-cann${{ matrix.config.cann_version }}-${{ matrix.config.os }}-${{ matrix.config.chip_type }}-py${{ matrix.config.python_version }}-triton-${{ hashFiles('cmake/llvm-hash.txt', 'cmake/json-version.txt', 'cmake/nvidia-toolchain-version.json', 'third_party/ascend/patch/llvm_patch_*.patch') }}
-          restore-keys: ${{ runner.os }}-${{ runner.arch }}-cann${{ matrix.config.cann_version }}-${{ matrix.config.os }}-${{ matrix.config.chip_type }}-py${{ matrix.config.python_version }}-triton-
+          key: ${{ steps.deps-key.outputs.key }}
 
       - name: Download and install Bisheng compiler
         shell: bash

@@ -25,7 +25,7 @@ from triton.language import core as tl
 from triton.language.math import abs as _triton_abs
 
 from .core import buffer
-from .scope import _check_not_in_simd
+from .scope import _check_not_in_vf
 
 __all__ = [
     "load_scalar", "store_scalar", "select", "abs", "maximum", "minimum", "cast", "max_value", "cdiv", "infinity",
@@ -73,12 +73,12 @@ def _bypass_scalar_dcache(buf, bypass_dcache, name):
 
 @tl.builtin
 def load_scalar(buf, *, bypass_dcache=True, _semantic=None):
-    """Load the only element of a GM or UB buffer outside a SIMD VF.
+    """Load the only element of a GM or UB buffer outside a VF.
 
     GM reads bypass the Scalar DCache by default. UB reads are independent of
     ``bypass_dcache``.
     """
-    _check_not_in_simd("tla.load_scalar", _semantic)
+    _check_not_in_vf("tla.load_scalar", _semantic)
     buf = _check_scalar_buffer(buf, "tla.load_scalar")
     bypass_dcache = _bypass_scalar_dcache(buf, bypass_dcache, "tla.load_scalar")
     handle = _semantic.builder.create_tla_load_scalar(buf.handle, bypass_dcache)
@@ -87,14 +87,14 @@ def load_scalar(buf, *, bypass_dcache=True, _semantic=None):
 
 @tl.builtin
 def store_scalar(buf, value, *, bypass_dcache=True, _semantic=None):
-    """Store to the only element of a GM or UB buffer outside a SIMD VF.
+    """Store to the only element of a GM or UB buffer outside a VF.
 
     GM writes bypass the Scalar DCache by default. UB writes are independent of
     ``bypass_dcache``.
     Conversion to the buffer element type follows the numeric conversion
     restrictions of ``tla.cast``.
     """
-    _check_not_in_simd("tla.store_scalar", _semantic)
+    _check_not_in_vf("tla.store_scalar", _semantic)
     buf = _check_scalar_buffer(buf, "tla.store_scalar")
     bypass_dcache = _bypass_scalar_dcache(buf, bypass_dcache, "tla.store_scalar")
     value = _check_scalar(value, "tla.store_scalar value", allow_bfloat16=True)
@@ -113,7 +113,7 @@ def select(condition, true_value, false_value, _semantic=None):
     Both value expressions are evaluated before the selection. This operation
     cannot guard side effects or out-of-bounds accesses.
     """
-    _check_not_in_simd("tla.select", _semantic)
+    _check_not_in_vf("tla.select", _semantic)
     condition = _check_scalar(condition, "tla.select condition")
     true_value = _check_scalar(true_value, "tla.select true_value")
     false_value = _check_scalar(false_value, "tla.select false_value")
@@ -134,7 +134,7 @@ def abs(x, _semantic=None):
     positions, SIMD registers and Blocks require their explicit interfaces.
     This operation allocates no buffer and performs no SIMD broadcast.
     """
-    _check_not_in_simd("tla.abs", _semantic)
+    _check_not_in_vf("tla.abs", _semantic)
     x = _check_scalar(x, "tla.abs x")
     if isinstance(x, tl.tensor) and x.dtype.is_floating() and x.dtype not in (tl.float16, tl.float32):
         raise TypeError(f"tla.abs does not support dtype {x.dtype}")
@@ -149,7 +149,7 @@ def maximum(a, b, propagate_nan: tl.constexpr = tl.PropagateNan.NONE, _semantic=
     ``tl.PropagateNan.NONE``; use ``ALL`` to propagate either input NaN.
     With ``NONE``, exactly one NaN input is temporarily unsupported on Ascend.
     """
-    _check_not_in_simd("tla.maximum", _semantic)
+    _check_not_in_vf("tla.maximum", _semantic)
     a = _check_scalar(a, "tla.maximum a")
     b = _check_scalar(b, "tla.maximum b")
     for name, value in (("a", a), ("b", b)):
@@ -166,7 +166,7 @@ def minimum(a, b, propagate_nan: tl.constexpr = tl.PropagateNan.NONE, _semantic=
     ``tl.PropagateNan.NONE``.
     With ``NONE``, exactly one NaN input is temporarily unsupported on Ascend.
     """
-    _check_not_in_simd("tla.minimum", _semantic)
+    _check_not_in_vf("tla.minimum", _semantic)
     a = _check_scalar(a, "tla.minimum a")
     b = _check_scalar(b, "tla.minimum b")
     for name, value in (("a", a), ("b", b)):
@@ -188,7 +188,7 @@ def cdiv(x, div, _semantic=None, _generator=None):
     this does not provide overflow-safe ceiling division. Bfloat16 and float8 inputs
     are unsupported.
     """
-    _check_not_in_simd("tla.cdiv", _semantic)
+    _check_not_in_vf("tla.cdiv", _semantic)
     from triton.language import cdiv as triton_cdiv
 
     x = _check_scalar(x, "tla.cdiv x")
@@ -207,7 +207,7 @@ def cast(input, dtype, fp_downcast_rounding=None, bitcast=False, _semantic=None)
     source and destination types are unsupported. Numeric fp64 conversions to narrower
     floating-point types are unsupported because they can require implicit buffers.
     """
-    _check_not_in_simd("tla.cast", _semantic)
+    _check_not_in_vf("tla.cast", _semantic)
     input = _check_scalar(input, "tla.cast input")
     dtype = tl._unwrap_if_constexpr(dtype)
     _check_scalar_type(dtype, "tla.cast")
@@ -235,7 +235,7 @@ def max_value(dtype, _semantic=None):
         upper = tla.max_value(tla.int32)
 
     This operation creates no buffer and performs no runtime conversion.
-    Constants may be constructed inside or outside SIMD VF.
+    Constants may be constructed inside or outside a VF.
     Pointer, block, buffer, SIMD vector and float8 types are unsupported.
     """
     dtype = tl._unwrap_if_constexpr(dtype)
@@ -258,7 +258,7 @@ def infinity(dtype, _semantic=None):
     dtype. The result is a scalar, with no buffer allocation or SIMD
     broadcast. Use ``-tla.infinity(dtype)`` for negative infinity and
     ``tla.simd.vdup`` to broadcast it explicitly.
-    Constants may be constructed inside or outside SIMD VF.
+    Constants may be constructed inside or outside a VF.
     """
     dtype = tl._unwrap_if_constexpr(dtype)
     if not isinstance(dtype, tl.dtype):
@@ -278,9 +278,9 @@ def clamp(x, min, max, propagate_nan: tl.constexpr = tl.PropagateNan.NONE, _sema
     only to ``x``. With ``NONE``, NaN ``x`` is temporarily unsupported on Ascend.
     Behavior is undefined if either bound is NaN or ``min > max``.
     No buffer allocation or SIMD broadcast is performed. Compute the scalar
-    outside SIMD VF and broadcast it explicitly inside VF.
+    outside a VF and broadcast it explicitly inside VF.
     """
-    _check_not_in_simd("tla.clamp", _semantic)
+    _check_not_in_vf("tla.clamp", _semantic)
     x = _check_scalar(x, "tla.clamp x")
     min = _check_scalar(min, "tla.clamp min")
     max = _check_scalar(max, "tla.clamp max")

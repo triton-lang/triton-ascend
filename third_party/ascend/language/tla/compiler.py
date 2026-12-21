@@ -46,8 +46,11 @@ def _stamp_tla_mode(module):
 
 def lower_for_backend(module, options):
     from triton._C.libtriton.ascend import ir as ascend_ir
+    from triton.backends.ascend.compiler import _is_a5_target_arch
 
     features = ascend_ir.get_tla_kernel_features(module)
+    if features.requires_ascend950 and not _is_a5_target_arch(options.arch):
+        raise ValueError("TLA strided transfers require an Ascend 950 target")
     preload = features.pipeline_preload
     if preload is not None and not options.compile_on_register_based:
         raise ValueError("tla.pipeline requires a register-based Ascend target")

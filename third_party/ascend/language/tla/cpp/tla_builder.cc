@@ -607,6 +607,7 @@ struct TLAKernelFeatures {
   bool hasUnitFlag = false;
   bool hasMultiBuffer = false;
   bool usesPipeline = false;
+  bool requiresAscend950 = false;
   bool hasSimtVF = false;
   bool usesSimtTemplate = false;
   std::optional<bool> pipelinePreload;
@@ -619,6 +620,9 @@ TLAKernelFeatures getTLAKernelFeatures(ModuleOp module) {
     features.pipelinePreload = mode.getInt() != 0;
   }
   module.walk([&](Operation *op) {
+    bool bufferTemplate = isa<hivm::StrideLoadOp, hivm::StrideStoreOp>(op);
+    features.requiresAscend950 |= bufferTemplate;
+    features.usesSimtTemplate |= bufferTemplate;
     // SIMT custom calls need the same launch resources as explicit SIMT scopes.
     if (isa<scope::ScopeOp, hivm::CustomOp, hivm::CustomMacroOp>(op)) {
       auto mode = op->getAttrOfType<hivm::VFModeAttr>("hivm.vf_mode");
@@ -646,7 +650,7 @@ TLAKernelFeatures getTLAKernelFeatures(ModuleOp module) {
             });
     }
   });
-  features.usesSimtTemplate = features.hasSimtVF;
+  features.usesSimtTemplate |= features.hasSimtVF;
   return features;
 }
 
@@ -659,6 +663,7 @@ void init_tla_builder(py::module &&m) {
       .def_readonly("has_unit_flag", &TLAKernelFeatures::hasUnitFlag)
       .def_readonly("has_multi_buffer", &TLAKernelFeatures::hasMultiBuffer)
       .def_readonly("uses_pipeline", &TLAKernelFeatures::usesPipeline)
+      .def_readonly("requires_ascend950", &TLAKernelFeatures::requiresAscend950)
       .def_readonly("has_simt_vf", &TLAKernelFeatures::hasSimtVF)
       .def_readonly("uses_simt_template", &TLAKernelFeatures::usesSimtTemplate)
       .def_readonly("pipeline_preload", &TLAKernelFeatures::pipelinePreload);
@@ -2019,6 +2024,28 @@ void init_tla_builder(py::module &&m) {
           },
           py::arg("source"), py::arg("result_type"), py::arg("reassociation"),
           py::arg("output_shape") = std::nullopt)
+      .def(
+          "create_tla_stride_load",
+          [](TLABuilder &self, Value src, Value dst, Value offset, Value other,
+             const std::vector<Value> &strides,
+             const std::vector<Value> &numels) {
+            checkDmaBuffers(src, dst);
+            self.create<hivm::StrideLoadOp>(TypeRange{}, src, dst, offset,
+                                            other, strides, numels);
+          },
+          py::arg("src"), py::arg("dst"), py::arg("offset"), py::arg("other"),
+          py::arg("strides"), py::arg("numels"))
+      .def(
+          "create_tla_stride_store",
+          [](TLABuilder &self, Value src, Value dst, Value offset,
+             const std::vector<Value> &strides,
+             const std::vector<Value> &numels) {
+            checkDmaBuffers(src, dst);
+            // StrideStoreOp lists the GM destination first in ODS.
+            self.create<hivm::StrideStoreOp>(dst, src, offset, strides, numels);
+          },
+          py::arg("src"), py::arg("dst"), py::arg("offset"),
+          py::arg("strides"), py::arg("numels"))
       // Each explicit DMA binding materializes one native HIVM operation.
       .def(
           "create_tla_load",

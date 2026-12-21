@@ -3136,6 +3136,9 @@ loadCandidateProfileUncached(llvm::StringRef pathRef,
     }
     timing.systemCounterFrequencyMHz = reader.number(
         *kernelTiming, "system_counter_frequency_mhz", "profile.kernel_timing");
+    hardware.transposeProfile =
+        readTransposeProfile(root->getObject("transpose_physical"),
+                             timing.systemCounterFrequencyMHz);
     timing.evidence =
         reader.string(*kernelTiming, "evidence", "profile.kernel_timing");
     if (!timing.isValid())
@@ -4094,7 +4097,8 @@ static llvm::Expected<StageCostModelSummary> evaluateStageModel(
     bool scopeSuperblockMaterializable, int64_t logicalProgramCountHint,
     int64_t physicalCoreCountHint, int64_t physicalAiCoreCountHint,
     int64_t kernelArgumentCount, ModuleOp module,
-    const SimtAnchorPlan *anchorPlan, const SimdSimtCostModelOptions &options) {
+    const SimtAnchorPlan *anchorPlan, const SimdSimtCostModelOptions &options,
+    bool priceTransposePair) {
   StagePartitionerOptions partitionerOptions;
   partitionerOptions.tinyDotFlopsMax = profile.structural.tinyDotFlopsMax;
   const auto largestFactor = [](llvm::ArrayRef<int64_t> factors,
@@ -4485,6 +4489,15 @@ static llvm::Expected<StageCostModelSummary> evaluateStageModel(
   // unverified targets remain conservatively disabled.
   hardwareProfile.simdCubeDotRhsTransposeAbsorptionVerified =
       isVerifiedSimdCubeDotRhsTarget(options.actualTarget);
+  if (options.actualTarget != "Ascend950PR_9579")
+    hardwareProfile.transposeProfile.reset();
+  if (!priceTransposePair && hardwareProfile.transposeProfile &&
+      hardwareProfile.transposeProfile->applyFusedAndW1) {
+    auto baseline =
+        std::make_shared<TransposeProfile>(*hardwareProfile.transposeProfile);
+    baseline->applyFusedAndW1 = false;
+    hardwareProfile.transposeProfile = std::move(baseline);
+  }
   hardwareProfile.baseSimtWarpCount = std::max<int64_t>(1, numWarps);
   hardwareProfile.logicalProgramCountHint = logicalProgramCountHint;
   hardwareProfile.physicalCoreCountHint = physicalCoreCountHint;
@@ -5836,14 +5849,66 @@ estimateSimdSimtCandidatesImpl(const SimdSimtFeatureSummary &features,
 
   const int64_t numWarps =
       std::max<int64_t>(1, static_cast<int64_t>(options.numWarps));
-  auto stageModel = evaluateStageModel(
-      features, profile, static_cast<unsigned>(numWarps),
-      options.wholeKernelSuperblockMaterializable,
-      options.scopeSuperblockMaterializable, options.logicalProgramCountHint,
-      options.physicalVectorCoreCountHint, options.physicalAiCoreCountHint,
-      report.kernelArgumentCount, module, anchorPlan, options);
+  auto evaluate = [&](bool pricePair) {
+    return evaluateStageModel(
+        features, profile, static_cast<unsigned>(numWarps),
+        options.wholeKernelSuperblockMaterializable,
+        options.scopeSuperblockMaterializable, options.logicalProgramCountHint,
+        options.physicalVectorCoreCountHint, options.physicalAiCoreCountHint,
+        report.kernelArgumentCount, module, anchorPlan, options, pricePair);
+  };
+  // Build the baseline first. A missing price must also restore the original
+  // conversion issue/compute buckets, so never patch an aggregate score.
+  auto stageModel = evaluate(false);
   if (!stageModel)
     return stageModel.takeError();
+  const auto &calibration = profile.hardware.transposeProfile;
+  if (calibration && calibration->applyFusedAndW1 && numWarps == 1 &&
+      llvm::any_of(stageModel->stages, [](const auto &stage) {
+        return llvm::any_of(
+            stage.workload.transposeWorkloads, [](const auto &t) {
+              return t.layout == TransposeLayout::DynamicMaskedTrunc;
+            });
+      })) {
+    stageModel->transposeCompetition = "baseline_incomplete_pair";
+    if (report.allSimdCandidateLegal && report.allSimtOnlyCandidateLegal &&
+        stageModel->hasCompleteTransposePair(false)) {
+      auto priced = evaluate(true);
+      if (!priced)
+        return priced.takeError();
+      // Equal comparison scores give no evidence for a mode change.
+      if (priced->hasCompleteTransposePair(true) &&
+          priced->allSimd.diagnostic<double>("complete_kernel_system_cycles") !=
+              priced->allSimt.diagnostic<double>(
+                  "complete_kernel_system_cycles") &&
+          priced->allSimtFactorPlans.size() ==
+              stageModel->allSimtFactorPlans.size() &&
+          llvm::all_of(stageModel->allSimtFactorPlans, [&](const auto &entry) {
+            auto it = priced->allSimtFactorPlans.find(entry.first);
+            return it != priced->allSimtFactorPlans.end() &&
+                   it->second.legal == entry.second.legal;
+          })) {
+        priced->transposeCompetition = "complete_pair";
+        // No multi-group sequence is certified. A mode change must use
+        // the baseline winner *within the new mode*, not the prior route's F.
+        if (llvm::any_of(stageModel->allSimtFactorPlans, [](const auto &entry) {
+              const auto &plan = entry.second;
+              return plan.legal &&
+                     plan.runtimeLogicalProgramsPerSchedulingSlot > entry.first;
+            })) {
+          for (const auto &[factor, plan] : stageModel->allSimtFactorPlans)
+            if (plan.legal)
+              priced->transposeFactorOrder[factor] =
+                  plan.diagnostic<double>("complete_kernel_system_cycles");
+          priced->transposeComparisonFactor =
+              priced->allSimt.routeSuperblockFactor;
+          priced->allSimt = priced->allSimtFactorPlans.at(
+              stageModel->allSimt.routeSuperblockFactor);
+        }
+        *stageModel = std::move(*priced);
+      }
+    }
+  }
   report.stageModel = std::move(*stageModel);
   report.candidateCosts.allSimd = report.stageModel.allSimd.totalCycles;
   report.candidateCosts.allSimtOnly = report.stageModel.allSimt.totalCycles;
@@ -5861,8 +5926,14 @@ estimateSimdSimtCandidatesImpl(const SimdSimtFeatureSummary &features,
         "Stage Route Model found no materializable candidate");
   report.candidateElapsedCosts =
       completeCandidateCosts(report, profile, report.kernelArgumentCount);
+  auto modeScores = report.candidateElapsedCosts;
+  if (!report.stageModel.transposeFactorOrder.empty())
+    modeScores.allSimtOnly =
+        report.stageModel.allSimtFactorPlans
+            .at(report.stageModel.transposeComparisonFactor)
+            .diagnostic<double>("complete_kernel_system_cycles");
   report.decision =
-      chooseBest(report.candidateElapsedCosts, report.allSimdCandidateLegal,
+      chooseBest(modeScores, report.allSimdCandidateLegal,
                  report.allSimtOnlyCandidateLegal, report.mixedCandidateLegal);
   if (options.backendForcedDecision) {
     const SimdSimtCandidateKind forced = *options.backendForcedDecision;

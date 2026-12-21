@@ -12,9 +12,36 @@
 #include "llvm/Support/JSON.h"
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace mlir::ascend {
+
+enum class TransposeLayout {
+  Unknown,
+  Dense,
+  DynamicMaskedTrunc,
+  StridedHalf,
+  DenseRows
+};
+
+/// Candidate diagnostics keep the complete group time separate from the
+/// per-program resource contribution and the legacy fallback.
+struct TransposeQuote {
+  std::string family;
+  double systemCycles = 0;
+  int64_t warps = 0, factor = 0, activePrograms = 0;
+  int64_t outputRowBytes = 0;
+  int64_t programsPerSlot = 0;
+  // A group mean compares modes. It is not an elapsed sequence estimate.
+  double fullCycles = 0, tailCycles = 0;
+  int64_t lastSlotPrograms = 0;
+  double lastSlotMeanCycles = 0;
+  int64_t pairsPerThread = 0, exchangeBits = 0, internalBarriers = 0;
+  bool applied = false;
+  bool ownsTrunc = false;
+  llvm::json::Object toJSON() const;
+};
 
 /// Mode-independent semantic description of one TTIR `tt.trans` operation.
 struct TransposeWorkload {
@@ -46,6 +73,13 @@ struct TransposeWorkload {
   /// `tt.dot` within the same or a descendant region, and every consuming Stage
   /// is guaranteed SIMD-only (SIMD-legal and not local-SIMT-materializable).
   bool directSimdCubeDotRhsOnly = false;
+
+  TransposeLayout layout = TransposeLayout::Unknown;
+  std::string sourceType, transposeType, outputType;
+  int64_t inputDivisibility = 0, outputDivisibility = 0;
+  // Exact generic tensor operation bucket of the same-stage unique truncf.
+  int64_t truncSegment = 0;
+  int64_t truncElementBits = 0;
 
   bool isValid() const;
   bool canMergeWith(const TransposeWorkload &other) const;

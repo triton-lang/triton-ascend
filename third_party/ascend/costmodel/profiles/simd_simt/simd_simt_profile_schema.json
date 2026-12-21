@@ -4747,6 +4747,136 @@
   },
   "description": "Target-specific hardware resource profile consumed by the online Stage Cost Model. Stage partitions and workloads are derived from transformed TTIR.",
   "properties": {
+    "transpose_physical": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Ascend950PR on-chip transpose calibration v4. Fused short rows and scatter-32 W1 use a shared competition gate. Unverified sequences preserve baseline factor order.",
+      "required": [
+        "version",
+        "target",
+        "apply_single",
+        "apply_fused_and_w1",
+        "simt_mhz",
+        "gather_fixed_ns",
+        "gather_stride_ns",
+        "gather_unaligned_ns",
+        "copy_fixed_ns",
+        "copy_loop_ns",
+        "bar_fixed_ticks",
+        "bar_slope_ticks",
+        "bar_warp_ticks",
+        "parallel_slope_ticks",
+        "copy_row_ns",
+        "fused_fixed_ns",
+        "fused_slope_ns",
+        "w4_fixed_ticks",
+        "w4_pair_ticks",
+        "w1_fixed_ticks",
+        "w1_pair_ticks",
+        "w1_inactive_ticks",
+        "w1_bandwidth_ticks",
+        "w1_tail_ticks",
+        "group_knee"
+      ],
+      "properties": {
+        "version": {
+          "const": 4
+        },
+        "target": {
+          "const": "Ascend950PR_9579"
+        },
+        "apply_single": {
+          "type": "boolean"
+        },
+        "apply_fused_and_w1": {
+          "type": "boolean"
+        },
+        "simt_mhz": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "gather_fixed_ns": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "gather_stride_ns": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "gather_unaligned_ns": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "copy_fixed_ns": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "copy_loop_ns": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "bar_fixed_ticks": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "bar_slope_ticks": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "bar_warp_ticks": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "parallel_slope_ticks": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "copy_row_ns": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "fused_fixed_ns": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "fused_slope_ns": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "w4_fixed_ticks": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "w4_pair_ticks": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "w1_fixed_ticks": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "w1_pair_ticks": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "w1_inactive_ticks": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "w1_bandwidth_ticks": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "w1_tail_ticks": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "group_knee": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        }
+      }
+    },
     "simt_indirect_store_model": {
       "enum": [
         "unmasked_complete_factor_20261020",

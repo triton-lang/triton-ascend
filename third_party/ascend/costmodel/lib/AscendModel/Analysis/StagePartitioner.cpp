@@ -1031,6 +1031,282 @@ static bool isFoldedFlatAddressScaffolding(Operation *operation) {
   return proveFoldedFlatAddressUses(operation, visiting).valid;
 }
 
+// Normalize address expressions by their dataflow, independent of kernel
+// names, launch parameters and the padding used in calibration kernels.
+static Operation *producer(Value v, StringRef name) {
+  Operation *op = v ? v.getDefiningOp() : nullptr;
+  return op && op->getName().getStringRef() == name ? op : nullptr;
+}
+
+static Value inputOf(Value v, StringRef name, unsigned i = 0) {
+  Operation *op = producer(v, name);
+  return op && i < op->getNumOperands() ? op->getOperand(i) : Value();
+}
+
+static Operation *onlyUser(Value v, StringRef name) {
+  if (!v || !v.hasOneUse())
+    return nullptr;
+  Operation *op = *v.getUsers().begin();
+  return op->getName().getStringRef() == name ? op : nullptr;
+}
+
+static int64_t pointerAlignment(Value base) {
+  if (!base)
+    return 0;
+  if (auto arg = dyn_cast<BlockArgument>(base))
+    if (auto func =
+            dyn_cast<FunctionOpInterface>(arg.getOwner()->getParentOp()))
+      if (auto a = func.getArgAttrOfType<IntegerAttr>(arg.getArgNumber(),
+                                                      "tt.divisibility"))
+        return a.getInt();
+  return 0;
+}
+
+static bool unitRange(Value v) {
+  if (Value rhs = inputOf(v, "arith.addi", 1)) {
+    Value lhs = inputOf(v, "arith.addi");
+    if (!producer(lhs, "tt.splat"))
+      return false;
+    v = rhs;
+  }
+  if (Value source = inputOf(v, "arith.extsi"))
+    v = source;
+  auto *op = producer(v, "tt.make_range");
+  if (!op)
+    return false;
+  auto start = op->getAttrOfType<IntegerAttr>("start");
+  return start && start.getInt() == 0;
+}
+
+static Value expandedAxis(Value v, int64_t axis) {
+  auto *op = producer(v, "tt.expand_dims");
+  if (!op)
+    return {};
+  auto a = op->getAttrOfType<IntegerAttr>("axis");
+  return a && a.getInt() == axis ? op->getOperand(0) : Value();
+}
+
+// A dynamic row stride and a unit-stride column. Return the column and row
+// indices so rectangular masks can be matched against the same axes.
+struct TransposeAddress {
+  Value row, col;
+  int64_t alignment = 0;
+};
+
+static TransposeAddress dynamicRows(Value ptr) {
+  Value rows = inputOf(inputOf(ptr, "tt.addptr"), "tt.broadcast");
+  Value base = inputOf(inputOf(rows, "tt.addptr"), "tt.splat");
+  Value offset = inputOf(rows, "tt.addptr", 1);
+  Value stride = inputOf(inputOf(offset, "arith.muli", 1), "tt.splat");
+  if (Value source = inputOf(stride, "arith.extsi"))
+    stride = source;
+  if (!stride || !isa<BlockArgument>(stride))
+    return {};
+  Value row = expandedAxis(inputOf(offset, "arith.muli"), 1);
+  Value col =
+      expandedAxis(inputOf(inputOf(ptr, "tt.addptr", 1), "tt.broadcast"), 0);
+  if (!unitRange(row) || !unitRange(col))
+    return {};
+  // Masked dynamic rows use the function argument's divisibility contract.
+  // Dense and constant-stride paths instead require an unshifted base.
+  if (Value origin = inputOf(base, "tt.addptr"))
+    base = origin;
+  return {row, col, pointerAlignment(base)};
+}
+
+static bool rectangularMask(Value mask, const TransposeAddress &a) {
+  Value rows =
+      expandedAxis(inputOf(inputOf(mask, "arith.andi"), "tt.broadcast"), 1);
+  Value cols =
+      expandedAxis(inputOf(inputOf(mask, "arith.andi", 1), "tt.broadcast"), 0);
+  auto cmp = [](Value pred, Value index, arith::CmpIPredicate kind) {
+    if (!index || !pred)
+      return false;
+    auto comparison = pred.getDefiningOp<arith::CmpIOp>();
+    return comparison && comparison.getPredicate() == kind &&
+           comparison.getLhs() == index;
+  };
+  using Pred = arith::CmpIPredicate;
+  return (cmp(cols, a.col, Pred::slt) || cmp(cols, a.col, Pred::sge)) &&
+         (cmp(rows, a.row, Pred::slt) ||
+          (cmp(inputOf(rows, "arith.andi"), a.row, Pred::sge) &&
+           cmp(inputOf(rows, "arith.andi", 1), a.row, Pred::slt)));
+}
+
+static int64_t constantRows(Value ptr, int64_t width) {
+  Value offsets = inputOf(ptr, "tt.addptr", 1);
+  Value mul =
+      expandedAxis(inputOf(inputOf(offsets, "arith.addi"), "tt.broadcast"), 1);
+  Value col = expandedAxis(
+      inputOf(inputOf(offsets, "arith.addi", 1), "tt.broadcast"), 0);
+  Value step = inputOf(mul, "arith.muli", 1);
+  auto *constant = producer(step, "arith.constant");
+  if (!constant || !unitRange(inputOf(mul, "arith.muli")) || !unitRange(col))
+    return 0;
+  auto val = constant->getAttrOfType<DenseIntElementsAttr>("value");
+  if (!val || !val.isSplat() ||
+      val.getSplatValue<APInt>().getSExtValue() < width)
+    return 0;
+  const auto alignment =
+      pointerAlignment(inputOf(inputOf(ptr, "tt.addptr"), "tt.splat"));
+  const auto stride = val.getSplatValue<APInt>().getSExtValue();
+  // A half-aligned output uses an odd stride. Input rows retain the
+  // argument's byte alignment. Padding itself is not a model feature.
+  if (alignment == 2)
+    return stride % 2 ? alignment : 0;
+  return (alignment == 8 || alignment == 16) && stride % (alignment / 2) == 0
+             ? alignment
+             : 0;
+}
+
+// For plain two-dimensional memory operations, prove an unshifted
+// row-major i * width + j on both sides. Keep the spelling distinct from
+// flat reshape: only SIMD Gather has equivalent lowering for both.
+static int64_t denseRowsAlignment(Value ptr, int64_t height, int64_t width) {
+  auto range = [](Value index, int64_t extent) {
+    auto *op = producer(index, "tt.make_range");
+    if (!op || !unitRange(index))
+      return false;
+    auto end = op->getAttrOfType<IntegerAttr>("end");
+    return end && end.getInt() == extent;
+  };
+  // Both addptr(base, i * width + j) and two consecutive addptrs
+  // must prove the same two broadcast offsets and an unshifted base.
+  Value base = inputOf(ptr, "tt.addptr");
+  Value offsets = inputOf(ptr, "tt.addptr", 1);
+  Value terms[2];
+  if (producer(base, "tt.addptr")) {
+    if (!base.hasOneUse())
+      return 0;
+    terms[0] = inputOf(base, "tt.addptr", 1);
+    terms[1] = offsets;
+    base = inputOf(base, "tt.addptr");
+  } else {
+    terms[0] = inputOf(offsets, "arith.addi");
+    terms[1] = inputOf(offsets, "arith.addi", 1);
+  }
+  auto alignment = pointerAlignment(inputOf(base, "tt.splat"));
+  if (alignment < 16 || !terms[0] || !terms[1])
+    return 0;
+  for (unsigned i = 0; i < 2; ++i) {
+    auto row = expandedAxis(inputOf(terms[i], "tt.broadcast"), 1);
+    auto col = expandedAxis(inputOf(terms[1 - i], "tt.broadcast"), 0);
+    if (!range(col, width) || !producer(row, "arith.muli"))
+      continue;
+    for (unsigned j = 0; j < 2; ++j) {
+      auto *step = producer(inputOf(row, "arith.muli", j), "arith.constant");
+      if (!step || !range(inputOf(row, "arith.muli", 1 - j), height))
+        continue;
+      auto value = step->getAttrOfType<DenseIntElementsAttr>("value");
+      if (value && value.isSplat() &&
+          value.getSplatValue<APInt>().getSExtValue() == width)
+        return alignment;
+    }
+  }
+  return 0;
+}
+
+static void describeTransposeLayout(Operation *op, RankedTensorType input,
+                                    TransposeWorkload &t) {
+  if (op->getNumResults() != 1 || !op->getOperand(0).hasOneUse() ||
+      !op->getResult(0).hasOneUse())
+    return;
+  Value src = op->getOperand(0), dst = op->getResult(0);
+  auto elem = input.getElementType();
+  if (elem.isF32() ||
+      ((elem.isF16() || elem.isBF16()) && producer(src, "tt.reshape"))) {
+    t.transposeType = elem.isF32() ? "f32" : (elem.isF16() ? "f16" : "bf16");
+    if (auto *reshape = onlyUser(dst, "tt.reshape")) {
+      Value flat = inputOf(src, "tt.reshape");
+      Operation *load = producer(flat, "tt.load");
+      Operation *store = onlyUser(reshape->getResult(0), "tt.store");
+      if (!load || !flat.hasOneUse() || !store || load->getNumOperands() != 1 ||
+          store->getNumOperands() != 2 ||
+          store->getOperand(1) != reshape->getResult(0))
+        return;
+      auto flatTy = dyn_cast<RankedTensorType>(flat.getType());
+      if (!flatTy || flatTy.getRank() != 1 ||
+          flatTy != reshape->getResult(0).getType())
+        return;
+      Value in = load->getOperand(0), out = store->getOperand(0);
+      Value offsets = inputOf(in, "tt.addptr", 1);
+      if (!producer(offsets, "tt.make_range") || !unitRange(offsets) ||
+          offsets != inputOf(out, "tt.addptr", 1))
+        return;
+      t.inputDivisibility =
+          pointerAlignment(inputOf(inputOf(in, "tt.addptr"), "tt.splat"));
+      t.outputDivisibility =
+          pointerAlignment(inputOf(inputOf(out, "tt.addptr"), "tt.splat"));
+      if (t.inputDivisibility >= 16 && t.outputDivisibility >= 16) {
+        t.layout = TransposeLayout::Dense;
+        t.sourceType = t.outputType = t.transposeType;
+      }
+      return;
+    }
+    if (!elem.isF32())
+      return;
+    if (auto *plain = producer(src, "tt.load")) {
+      auto *store = onlyUser(dst, "tt.store");
+      if (t.order != std::vector<int32_t>{1, 0} || !store ||
+          plain->getNumOperands() != 1 || store->getNumOperands() != 2 ||
+          store->getOperand(1) != dst || plain->getBlock() != op->getBlock() ||
+          store->getBlock() != op->getBlock())
+        return;
+      auto x = input.getDimSize(0), y = input.getDimSize(1);
+      auto in = denseRowsAlignment(plain->getOperand(0), x, y);
+      auto out = denseRowsAlignment(store->getOperand(0), y, x);
+      if (in && out) {
+        t.layout = TransposeLayout::DenseRows;
+        t.sourceType = t.outputType = "f32";
+        t.inputDivisibility = in;
+        t.outputDivisibility = out;
+      }
+      return;
+    }
+    Value half = inputOf(src, "arith.extf");
+    Operation *load = producer(half, "tt.load");
+    Operation *cast = onlyUser(dst, "arith.truncf");
+    if (!load || !cast || !half.hasOneUse() || load->getNumOperands() != 3)
+      return;
+    auto srcTy = dyn_cast<RankedTensorType>(half.getType());
+    auto dstTy = dyn_cast<RankedTensorType>(cast->getResult(0).getType());
+    auto *store = onlyUser(cast->getResult(0), "tt.store");
+    if (!srcTy || !dstTy || !srcTy.getElementType().isF16() ||
+        !dstTy.getElementType().isF16() || !store ||
+        store->getNumOperands() != 3 ||
+        store->getOperand(1) != cast->getResult(0) ||
+        op->getBlock() != cast->getBlock())
+      return;
+    auto in = dynamicRows(load->getOperand(0));
+    auto out = dynamicRows(store->getOperand(0));
+    if (!in.col || in.col != out.row ||
+        !rectangularMask(load->getOperand(1), in) ||
+        !rectangularMask(store->getOperand(2), out))
+      return;
+    t.inputDivisibility = in.alignment;
+    t.outputDivisibility = out.alignment;
+    t.layout = TransposeLayout::DynamicMaskedTrunc;
+    t.sourceType = t.outputType = "f16";
+    t.truncSegment = getPostFlattenPointwiseRun(cast, dstTy);
+    t.truncElementBits = getScalarBitWidth(dstTy.getElementType());
+    return;
+  }
+  auto *load = producer(src, "tt.load");
+  auto *store = onlyUser(dst, "tt.store");
+  if (input.getRank() != 2 || !(elem.isF16() || elem.isBF16()) || !load ||
+      !store || load->getNumOperands() != 1 || store->getNumOperands() != 2 ||
+      store->getOperand(1) != dst)
+    return;
+  t.inputDivisibility = constantRows(load->getOperand(0), input.getDimSize(1));
+  t.outputDivisibility =
+      constantRows(store->getOperand(0), input.getDimSize(0));
+  if (t.inputDivisibility && t.outputDivisibility) {
+    t.sourceType = t.transposeType = t.outputType =
+        elem.isF16() ? "f16" : "bf16";
+    t.layout = TransposeLayout::StridedHalf;
+  }
+}
+
 static bool isDirectSimdCubeDotRhsTranspose(Operation *transOp,
                                             RankedTensorType input,
                                             llvm::ArrayRef<int32_t> order) {
@@ -1305,6 +1581,8 @@ static void accumulateOneOperation(
         transpose.legacyInnermostExtent = input.getDimSize(rank - 1);
         transpose.hasStaticGeometry = transpose.logicalElements > 0 &&
                                       transpose.legacyInnermostExtent > 0;
+        if (transpose.hasStaticGeometry)
+          describeTransposeLayout(operation, input, transpose);
         if (transpose.hasStaticGeometry &&
             (!disallowedCubeTransposes ||
              !disallowedCubeTransposes->contains(operation)))
@@ -4292,7 +4570,13 @@ StagePartitioner::partition(ModuleOp module, const SimtAnchorPlan &anchorPlan,
             anyIn(*stage.reductionExternalWorkload)) ||
            llvm::any_of(stage.reductionContributions, anyIn);
   };
-  if (llvm::any_of(result->stages, hasAbsorbedTranspose)) {
+  auto hasFusedTrunc = [](const LogicalStage &stage) {
+    return llvm::any_of(stage.workload.transposeWorkloads, [](const auto &t) {
+      return t.layout == TransposeLayout::DynamicMaskedTrunc;
+    });
+  };
+  if (llvm::any_of(result->stages, hasAbsorbedTranspose) ||
+      llvm::any_of(result->stages, hasFusedTrunc)) {
     llvm::DenseMap<Operation *, const LogicalStage *> directRootToStage;
     for (const LogicalStage &stage : result->stages)
       for (Operation *root : stage.operations)
@@ -4341,6 +4625,27 @@ StagePartitioner::partition(ModuleOp module, const SimtAnchorPlan &anchorPlan,
                 &disallowedCubeTransposes))
           return std::move(error);
       }
+    }
+    // Never remove a cast owned by a different stage, even when this
+    // stage contains another convert.cast with the same dimensions.
+    for (LogicalStage &stage : result->stages) {
+      if (!hasFusedTrunc(stage))
+        continue;
+      bool sameStage = true;
+      for (auto *root : stage.operations)
+        if (root)
+          root->walk([&](Operation *op) {
+            if (lookupStage(op) != &stage ||
+                op->getName().getStringRef() != "tt.trans" ||
+                op->getNumResults() != 1)
+              return;
+            if (auto *user = onlyUser(op->getResult(0), "arith.truncf"))
+              sameStage &= lookupStage(user) == &stage;
+          });
+      if (!sameStage)
+        for (auto &t : stage.workload.transposeWorkloads)
+          if (t.layout == TransposeLayout::DynamicMaskedTrunc)
+            t.layout = TransposeLayout::Unknown;
     }
   }
 

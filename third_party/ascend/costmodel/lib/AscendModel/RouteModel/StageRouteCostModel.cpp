@@ -1590,6 +1590,8 @@ bool StageResourceCycles::isFiniteAndNonNegative() const {
 
 llvm::json::Object StageResourceCycles::toJSON() const {
   llvm::json::Object result;
+  if (!transposeQuotes.empty())
+    result["transpose_quotes"] = objectsToJSON(transposeQuotes);
   for (const auto &[key, value] : keyedValues())
     result[key] = value;
   llvm::json::Object scanFormulas;
@@ -1613,6 +1615,8 @@ llvm::json::Object StageResourceCycles::toJSON() const {
 
 llvm::json::Object StageResourceCycles::toCompactJSON() const {
   llvm::json::Object result;
+  if (!transposeQuotes.empty())
+    result["transpose_quotes"] = objectsToJSON(transposeQuotes);
   if (!scanFormulaCounts.empty()) {
     llvm::json::Object scanFormulas;
     for (const auto &[id, count] : scanFormulaCounts)
@@ -2144,6 +2148,47 @@ simtCalibrationToJSON(const StageCostModelSummary &summary) {
   return result;
 }
 
+// Check the executable competition set, not the superset of analytical
+// Stage implementations (which includes infeasible factors and local scopes).
+bool StageCostModelSummary::hasCompleteTransposePair(bool appliedPair) const {
+  if (!allSimd.legal || !allSimt.legal || mixed.legal ||
+      allSimtFactorPlans.empty())
+    return false;
+  bool found = false;
+  for (const auto &stage : stages) {
+    const auto &work = stage.workload.transposeWorkloads;
+    if (work.empty())
+      continue;
+    // A second transpose needs its own ownership and coverage proof.
+    if (found || work.size() != 1 || work.front().count != 1 ||
+        work.front().layout != TransposeLayout::DynamicMaskedTrunc)
+      return false;
+    found = true;
+    auto covered = [&](StageMode mode, int64_t factor) {
+      return llvm::any_of(stage.implementations, [&](const auto &cost) {
+        const auto &impl = cost.implementation;
+        const auto &quotes = cost.resources.transposeQuotes;
+        if (impl.localScope || impl.mode != mode ||
+            impl.superblockFactor != factor || impl.aivSubblocks != 1 ||
+            quotes.size() != 1)
+          return false;
+        const auto &q = quotes.front();
+        return q.applied == appliedPair && q.factor == factor &&
+               q.programsPerSlot >= factor &&
+               (mode == StageMode::SIMD
+                    ? q.family == "fused_short" && q.ownsTrunc == appliedPair
+                    : q.family == "w1_b16" && q.fullCycles > 0 && !q.ownsTrunc);
+      });
+    };
+    if (!covered(StageMode::SIMD, 1))
+      return false;
+    for (const auto &[factor, plan] : allSimtFactorPlans)
+      if (plan.legal && !covered(StageMode::SIMT, factor))
+        return false;
+  }
+  return found && allSimtFactorPlans.count(allSimt.routeSuperblockFactor);
+}
+
 llvm::json::Object
 StageCostModelSummary::toJSON(bool includeDiagnosticImplementations) const {
   llvm::json::Object result;
@@ -2172,6 +2217,18 @@ StageCostModelSummary::toJSON(bool includeDiagnosticImplementations) const {
   for (const auto &[factor, plan] : allSimtFactorPlans)
     simtFactors[std::to_string(factor)] = plan.toJSON();
   result["all_simt_factor_routes"] = std::move(simtFactors);
+  if (!transposeCompetition.empty())
+    result["transpose_competition"] = transposeCompetition;
+  if (!transposeFactorOrder.empty()) {
+    llvm::json::Object order;
+    for (const auto &[factor, cycles] : transposeFactorOrder)
+      order[std::to_string(factor)] = cycles;
+    result["transpose_baseline_factor_cycles"] = std::move(order);
+    result["transpose_mode_comparison_factor"] = transposeComparisonFactor;
+    result["transpose_mode_comparison_system_cycles"] =
+        allSimtFactorPlans.at(transposeComparisonFactor)
+            .diagnostic<double>("complete_kernel_system_cycles");
+  }
   llvm::json::Array mixedFactors;
   for (const StageRoutePlan &plan : mixedFactorPlans)
     mixedFactors.push_back(plan.toJSON());

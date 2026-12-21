@@ -643,6 +643,7 @@ struct StageModeProfile {
 class IndirectMemoryParameters;
 class ContiguousMemoryParameters;
 
+struct TransposeProfile;
 struct HardwareProfile {
   std::shared_ptr<const IndirectMemoryParameters> indirectMemoryParameters;
   std::shared_ptr<const ContiguousMemoryParameters> contiguousMemoryParameters;
@@ -680,6 +681,7 @@ struct HardwareProfile {
   /// to false on cached profiles so missing or unverified targets
   /// conservatively keep legacy transpose pricing.
   bool simdCubeDotRhsTransposeAbsorptionVerified = false;
+  std::shared_ptr<const TransposeProfile> transposeProfile;
   StageModeProfile simd;
   StageModeProfile simt;
   ScopeHandoffCost scopeHandoff;

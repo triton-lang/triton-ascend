@@ -563,12 +563,13 @@ struct StageResourceCycles {
   double singlePhysicalProgramAtomic = 0.0;
   bool hasSinglePhysicalProgramAtomicRate = false;
   double compute = 0.0;
-  /// Diagnostic attribution only: transpose compute sub-component already
-  /// included in `compute` (not additive).
+  /// Per-program compute share already included in compute. The full
+  /// independent group time is recorded separately in transposeQuotes.
   double transpose = 0.0;
   bool hasLegacyTransposeFallback = false;
   bool hasAbsorbedCubeDotTranspose = false;
   bool hasUnprofiledTranspose = false;
+  std::vector<TransposeQuote> transposeQuotes;
   /// Serialized backend completion paid once per semantic tensor-operation
   /// instance.
   double operationCompletion = 0.0;
@@ -1126,6 +1127,13 @@ struct StageCostModelSummary {
   StageRoutePlan allSimt;
   /// Auditable pure-SIMT plans for each legal whole-kernel factor.
   std::map<int64_t, StageRoutePlan> allSimtFactorPlans;
+  // Mode comparison can use calibrated group means before multi-group
+  // ordering is verified. Keep the complete original factor scores for
+  // resource feedback, including factors not selected on the first pass.
+  std::map<int64_t, double> transposeFactorOrder;
+  std::string transposeCompetition;
+  int64_t transposeComparisonFactor = 0;
+  bool hasCompleteTransposePair(bool applied) const;
   StageRoutePlan mixed;
   /// Auditable Mixed plans before the complete kernel launch envelope selects
   /// the execution domain and factor.

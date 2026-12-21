@@ -44,6 +44,7 @@
 #include "triton/Dialect/Triton/IR/Dialect.h"
 
 #include <nanobind/nanobind.h>
+#include <nanobind/stl/map.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/vector.h>
 
@@ -71,10 +72,7 @@
 namespace py = nanobind;
 using namespace mlir;
 
-<<<<<<< HEAD
 void init_triton_ascend_passes_ttir(py::module_ &&m) {
-=======
-void init_triton_ascend_passes_ttir(py::module &&m) {
 #ifdef TRITON_ASCEND_ENABLE_PROTON
   m.def("add_assign_ascend_proton_scope_ids", [](mlir::PassManager &pm) {
     pm.addPass(mlir::triton::proton::createAssignAscendProtonScopeIdsPass());
@@ -134,21 +132,21 @@ void init_triton_ascend_passes_ttir(py::module &&m) {
          py::object batchObject) {
         if (!PyBool_Check(cvObject.ptr()))
           throw py::value_error("block batching cv must be bool");
-        bool cv = cvObject.cast<bool>();
+        bool cv = py::cast<bool>(cvObject);
         if (!batchObject.is_none() && !PyBool_Check(batchObject.ptr()))
           throw py::value_error(
               "block batching cv batch matmul must be bool or None");
         std::optional<bool> cvBatchMatmul;
         if (!batchObject.is_none())
-          cvBatchMatmul = batchObject.cast<bool>();
+          cvBatchMatmul = py::cast<bool>(batchObject);
         if (cvBatchMatmul.value_or(true) && !cv)
           throw py::value_error("batch matmul requires CV opt-in");
         if (!PyLong_CheckExact(factorObject.ptr()) ||
             !PyLong_CheckExact(axisObject.ptr()))
           throw py::value_error(
               "block batching factor and axis must be integers (not bool)");
-        int64_t factor = factorObject.cast<int64_t>();
-        int64_t axisValue = axisObject.cast<int64_t>();
+        int64_t factor = py::cast<int64_t>(factorObject);
+        int64_t axisValue = py::cast<int64_t>(axisObject);
         if (factor <= 0 || axisValue < -1 || axisValue > 2)
           throw py::value_error("invalid block batching factor or axis");
         int32_t axis = static_cast<int32_t>(axisValue);
@@ -186,7 +184,7 @@ void init_triton_ascend_passes_ttir(py::module &&m) {
       },
       py::arg("module"), py::arg("factor"), py::arg("axis"),
       py::arg("layout_policy") = "auto", py::arg("cv") = false,
-      py::arg("cv_batch_matmul") = false);
+      py::arg("cv_batch_matmul").none() = false);
   m.def(
       "analyze_block_batching",
       [](mlir::ModuleOp module, py::object factor, py::object axis,
@@ -196,13 +194,13 @@ void init_triton_ascend_passes_ttir(py::module &&m) {
         if (!PyLong_CheckExact(factor.ptr()) || !PyLong_CheckExact(axis.ptr()))
           throw py::value_error(
               "block batching factor and axis must be integers (not bool)");
-        const auto factorValue = factor.cast<int64_t>();
-        const auto axisValue = axis.cast<int64_t>();
+        const auto factorValue = py::cast<int64_t>(factor);
+        const auto axisValue = py::cast<int64_t>(axis);
         if (factorValue <= 0 || axisValue < -1 || axisValue > 2)
           throw py::value_error("invalid block batching factor or axis");
         mlir::triton::cfg::BatchRequest request{factorValue,
                                                 static_cast<int32_t>(axisValue),
-                                                true, cv.cast<bool>()};
+                                                true, py::cast<bool>(cv)};
         auto report = mlir::triton::cfg::analyzeBlockBatching(module, request);
         if (mlir::failed(report))
           throw py::value_error("invalid block batching request");
@@ -226,7 +224,6 @@ void init_triton_ascend_passes_ttir(py::module &&m) {
       },
       py::arg("module"), py::arg("factor"), py::arg("axis"),
       py::arg("cv") = false);
->>>>>>> upstream/main
   m.def("add_auto_blockify", [](mlir::PassManager &pm, int autoBlockifySize) {
     AutoBlockifyOptions opts;
     opts.autoBlockifySize = autoBlockifySize;
@@ -665,15 +662,10 @@ runAscendCostModelInProcess(const std::string &mlirText,
 #endif
 
 // Forward declaration for ascend_ir bindings (defined in ascend_ir.cc)
-<<<<<<< HEAD
 void init_ascend_ir(py::module_ &&m);
 void init_buffer_ir(py::module_ &&m);
-=======
-void init_ascend_ir(py::module &&m);
-void init_buffer_ir(py::module &&m);
 // TLA-specific builder bindings (defined in language/tla/cpp/tla_builder.cc)
-void init_tla_builder(py::module &&m);
->>>>>>> upstream/main
+void init_tla_builder(py::module_ &&m);
 
 // Entry point called by upstream python/src/main.cc (INIT_BACKEND(ascend)).
 // Upstream "Switch Python bindings to nanobind" (ec2b08420d) initializes
@@ -708,7 +700,7 @@ void init_triton_ascend(nanobind::module_ &m) {
     if (failed(mlir::writeBytecodeToFile(module, stream)))
       throw std::runtime_error(
           "cannot serialize block batching frontend input");
-    return py::bytes(data);
+    return py::bytes(data.data(), data.size());
   });
 
   m.def("load_dialects", [](mlir::MLIRContext &context) {

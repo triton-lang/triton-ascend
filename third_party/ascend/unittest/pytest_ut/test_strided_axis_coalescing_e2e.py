@@ -37,12 +37,7 @@ except Exception:
         return False
 
 
-pytestmark = pytest.mark.skip(
-    reason=("Triton 3.8 frontend materializes tl.make_block_ptr into addptr/arange "
-            "loads; TTIR no longer contains tt.make_tensor_ptr. "
-            "rewriteStridedAxisCoalesce therefore collects 0 seeds and the "
-            "MakeTensorPtrOp pattern is ineffective (coalesce_factor stays 1). "
-            "Skip until the Axis matcher is updated for the expanded IR."), )
+pytestmark = pytest.mark.skip(reason="block pointer API removed upstream (9debefe441); use the tensor descriptor API")
 
 
 @triton.jit

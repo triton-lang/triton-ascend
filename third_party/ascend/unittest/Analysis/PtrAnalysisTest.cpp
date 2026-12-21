@@ -469,7 +469,7 @@ TEST(PtrAnalysis, DenseSplatPtrLanes) {
       auto module = ModuleOp::create(b.getUnknownLoc());
       OwningOpRef<ModuleOp> owner(module);
       b.setInsertionPointToStart(module.getBody());
-      auto ptr = triton::PointerType::get(b.getI32Type(), 1);
+      auto ptr = triton::PointerType::get(b.getI32Type());
       auto f = b.create<triton::FuncOp>(b.getUnknownLoc(), "dense",
                                         b.getFunctionType({ptr}, {}));
       b.setInsertionPointToStart(f.addEntryBlock());
@@ -927,7 +927,7 @@ TEST(PtrAnalysis, RankZeroSplatAddressAndPtrHaveScalarUniform) {
     auto module = ModuleOp::create(b.getUnknownLoc());
     OwningOpRef<ModuleOp> owner(module);
     b.setInsertionPointToStart(module.getBody());
-    auto ptr = triton::PointerType::get(b.getI32Type(), 1);
+    auto ptr = triton::PointerType::get(b.getI32Type());
     auto integer = b.getIntegerType(width);
     auto f = b.create<triton::FuncOp>(b.getUnknownLoc(), "rank_zero",
                                       b.getFunctionType({ptr, integer}, {}));

@@ -719,42 +719,8 @@ LogicalResult
 UnstructuredMemAccessConverter<triton::LoadOp>::splatAndLoadScenario<
     triton::LoadOp>(triton::LoadOp op, const mlir::triton::ptr::PtrInfo &info,
                     PatternRewriter &rewriter) const {
-<<<<<<< HEAD
-  auto loc = op.getLoc();
-  if (!ptrOffsetInfo.isPointerDescriptorOwned()) {
-    // Preserve the legacy scalar-like path for unmarked pointer tensors. The
-    // analyzed-base reconstruction below is a descriptor handoff contract.
-    // Provenance is carried by PtrOffsetInfo so supported pointer-preserving
-    // operations, such as an ordinary addptr after the rebuild, do not lose
-    // ownership; unrelated pointer tensors still keep this legacy path.
-    SmallVector<OpFoldResult> indices(ptrOffsetInfo.getRank(),
-                                      rewriter.getIndexAttr(0));
-    Value extractedPtr = createExtractOp(loc, op.getPtr(), rewriter, indices);
-    Value mask = op.getMask();
-    Value other = op.getOther();
-    Value loadedValue = rewriter.create<triton::LoadOp>(
-        loc, extractedPtr, /*mask=*/nullptr, /*other=*/nullptr,
-        /*boundaryCheck=*/ArrayRef<int32_t>(), /*padding=*/nullptr,
-        triton::CacheModifier::NONE, triton::EvictionPolicy::NORMAL,
-        /*cachePolicy=*/nullptr);
-    loadedValue = rewriter.create<triton::SplatOp>(
-        loc, op.getResult().getType(), loadedValue);
-    if (mask)
-      rewriter.replaceOpWithNewOp<arith::SelectOp>(op, mask, loadedValue,
-                                                   other);
-    else
-      rewriter.replaceOp(op, loadedValue);
-    return success();
-  }
-
-  Value scalarBase = ptrOffsetInfo.getPtr();
-  Value scalarOffset = ptrOffsetInfo.getOffset();
-  if (!scalarBase || !isa<triton::PointerType>(scalarBase.getType()) ||
-      !scalarOffset)
-=======
   // A masked or volatile load must retain the individual access semantics.
   if (op.getMask() || op.getIsVolatile() || !info.hasScalarBase() || info.block)
->>>>>>> upstream/main
     return failure();
   Value origin = getValueOrCreateConstantIndexOp(rewriter, op.getLoc(),
                                                  info.offsets.scalarOffset);
@@ -762,36 +728,11 @@ UnstructuredMemAccessConverter<triton::LoadOp>::splatAndLoadScenario<
       castIntegerLike(rewriter, op.getLoc(), origin, rewriter.getI64Type());
   if (failed(offset))
     return failure();
-<<<<<<< HEAD
-  }
-
-  // PtrOffsetInfo already represents the analyzed address as scalarBase plus
-  // scalarOffset. Rebuild that scalar pointer directly instead of extracting
-  // a pointer lane from the original tensor-of-pointers value. This keeps the
-  // pointer producer in the T2L-supported addptr family; only the numerical
-  // offset is extracted from a tensor when necessary.
-  Value ptrToLoad = rewriter.create<triton::AddPtrOp>(loc, scalarBase.getType(),
-                                                      scalarBase, scalarOffset);
-  Value mask = op.getMask();
-  Value other = op.getOther();
-  Value loadedValue = rewriter.create<triton::LoadOp>(
-      loc, ptrToLoad, /*mask=*/nullptr, /*other=*/nullptr,
-      /*boundaryCheck=*/ArrayRef<int32_t>(), /*padding=*/nullptr,
-      triton::CacheModifier::NONE, triton::EvictionPolicy::NORMAL,
-      /*cachePolicy=*/nullptr);
-  loadedValue = rewriter.create<triton::SplatOp>(loc, op.getResult().getType(),
-                                                 loadedValue);
-  if (mask)
-    rewriter.replaceOpWithNewOp<arith::SelectOp>(op, mask, loadedValue, other);
-  else
-    rewriter.replaceOp(op, loadedValue);
-=======
   Value pointer = rewriter.create<triton::AddPtrOp>(
       op.getLoc(), info.base.getType(), info.base, *offset);
   Value loaded = rewriter.create<triton::LoadOp>(
       op.getLoc(), pointer, op.getCache(), op.getEvict(), op.getIsVolatile());
   rewriter.replaceOpWithNewOp<triton::SplatOp>(op, op.getType(), loaded);
->>>>>>> upstream/main
   return success();
 }
 

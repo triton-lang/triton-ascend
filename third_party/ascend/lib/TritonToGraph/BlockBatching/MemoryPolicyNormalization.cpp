@@ -63,8 +63,9 @@ LogicalResult normalizeBatchMemory(ModuleOp module, Operation *&failedOp,
           return reject(op, "UNSUPPORTED_OPERATION_ATTRIBUTE");
       auto ptr = cast<triton::PointerType>(op->getResult(0).getType());
       auto tile = cast<RankedTensorType>(ptr.getPointeeType());
-      if (ptr.getAddressSpace() != 1 || tile.getEncoding() ||
-          !tile.hasStaticShape() || tile.getRank() < 1 || tile.getRank() > 8)
+      if (ptr.getAddressSpace() != triton::PtrAddrSpace::Global ||
+          tile.getEncoding() || !tile.hasStaticShape() || tile.getRank() < 1 ||
+          tile.getRank() > 8)
         return reject(op, "UNSUPPORTED_BLOCK_POINTER_TYPE");
       int64_t elements = 1;
       for (int64_t extent : tile.getShape()) {
@@ -93,13 +94,14 @@ LogicalResult normalizeBatchMemory(ModuleOp module, Operation *&failedOp,
     return failure();
   if (!hasBlockPointers)
     return success();
-  PassManager pm(module.getContext());
-  pm.addPass(triton::createTritonRewriteTensorPointer());
-  if (failed(pm.run(module))) {
-    failedOp = module;
-    reason = "BLOCK_POINTER_NORMALIZATION_FAILED";
-    return failure();
-  }
+  // Community removed TritonRewriteTensorPointer together with the block
+  // pointer rewrite pass. PassManager pm(module.getContext());
+  // pm.addPass(triton::createTritonRewriteTensorPointer());
+  // if (failed(pm.run(module))) {
+  //   failedOp = module;
+  //   reason = "BLOCK_POINTER_NORMALIZATION_FAILED";
+  //   return failure();
+  // }
   return success();
 }
 } // namespace mlir::triton::cfg

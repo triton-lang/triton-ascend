@@ -624,9 +624,8 @@ static Value remapBroadcastMask(Value mask, const PtrState &state, Location loc,
       if (extent == 1)
         source = rewriter.create<triton::ExpandDimsOp>(loc, source, i);
   } else if (sourceType.getShape() != ArrayRef<int64_t>(shape)) {
-    // Only singleton axes move; allow_reorder=false preserves element order.
-    source = rewriter.create<triton::ReshapeOp>(loc, shape, source,
-                                                /*allowReorder=*/false);
+    // Only singleton axes move; tt.reshape preserves element order.
+    source = rewriter.create<triton::ReshapeOp>(loc, shape, source);
   }
   auto targetType =
       RankedTensorType::get(targetShape, maskType.getElementType());

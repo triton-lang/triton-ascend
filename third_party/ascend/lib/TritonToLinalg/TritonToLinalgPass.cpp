@@ -58,7 +58,7 @@
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 
 #include "triton/Dialect/Triton/IR/Dialect.h"
-#include "triton/Tools/Sys/GetEnv.hpp"
+#include "triton/Tools/Sys/GetEnv.h"
 
 #include "bishengir/Dialect/Annotation/IR/Annotation.h"
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
@@ -1829,17 +1829,8 @@ void TritonToLinalgPass::populateTritonToLinalgConversionPatterns(
   patterns.add<TTOpConverters::TransposeConverter>(patterns.getContext());
   patterns.add<TTOpConverters::SplitConverter>(patterns.getContext());
   patterns.add<TTOpConverters::JoinConverter>(patterns.getContext());
-<<<<<<< HEAD
-  patterns.add<TTOpConverters::BitcastConverter>(patterns.getContext());
-  patterns.add<TTOpConverters::LoopConverter<scf::ForOp>>(patterns.getContext(),
-                                                          PatternBenefit(2));
-  patterns.add<TTOpConverters::LoopConverter<scf::WhileOp>>(
-      patterns.getContext(), PatternBenefit(2));
-=======
-  patterns.add<TTOpConverters::CatConverter>(patterns.getContext());
   patterns.add<TTOpConverters::BitcastConverter>(patterns.getContext(),
                                                  pointerInfos);
->>>>>>> upstream/main
   patterns.add<TTOpConverters::YieldConverter>(patterns.getContext(),
                                                pointerInfos, PatternBenefit(2));
   patterns.add<TTOpConverters::IfConverter>(

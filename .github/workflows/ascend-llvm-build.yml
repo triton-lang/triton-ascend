@@ -1,15 +1,12 @@
 name: LLVM Build
 
 on:
-<<<<<<< HEAD:.github/workflows/llvm-build.yml
-=======
   push:
     paths:
       - cmake/llvm-hash.txt
       - third_party/ascend/patch/llvm_patch_*.patch
       - .github/workflows/ascend-llvm-build.yml
       - .github/workflows/build/almalinux.Dockerfile
->>>>>>> upstream/main:.github/workflows/ascend-llvm-build.yml
   pull_request:
     branches: [release/**, main]
     paths:

@@ -2,18 +2,6 @@ include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include)
 include_directories(${CMAKE_CURRENT_BINARY_DIR}/include)
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/lib)
 
-# AscendNPU-IR's Python bindings (DialectHIVM.cpp, HFusionPasses.cpp, ...)
-# and the TritonDistributed plugin still bind through pybind11, but
-# upstream's root CMakeLists.txt now only resolves nanobind, so
-# pybind11_INCLUDE_DIR is left unset. Resolve pybind11 here so every
-# Ascend target finds the headers.
-if(TRITON_BUILD_PYTHON_MODULE)
-  if(NOT pybind11_FOUND)
-    find_package(pybind11 CONFIG REQUIRED HINTS "${Python3_SITELIB}")
-  endif()
-  include_directories(${pybind11_INCLUDE_DIR})
-endif()
-
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 
 # Triton Ascend is dependent on AscendNPU IR
@@ -55,17 +43,17 @@ if(TRITON_BUILD_TD)
   add_compile_definitions(TRITON_USE_ASCEND=1)
 
   if(TRITON_BUILD_PYTHON_MODULE)
-    # Python3::Module / pybind11::headers targets are created in the root
+    # Python3::Module / nanobind-static targets are created in the root
     # CMakeLists.txt *after* this directory is processed, so resolve them here
     # when the distributed plugin needs them.
     if(NOT Python3_FOUND OR NOT TARGET Python3::Module)
       find_package(Python3 REQUIRED COMPONENTS Development Interpreter)
     endif()
-    if(NOT pybind11_FOUND)
-      find_package(pybind11 CONFIG REQUIRED HINTS "${Python3_SITELIB}")
+    if(NOT TARGET nanobind-static)
+      find_package(nanobind CONFIG REQUIRED HINTS "${Python3_SITELIB}")
+      nanobind_build_library(nanobind-static)
     endif()
     include_directories(${Python3_INCLUDE_DIRS})
-    include_directories(${pybind11_INCLUDE_DIR})
   endif()
 
   include_directories(${TRITON_DISTRIBUTED_ASCEND_SRC_DIR}/include)
@@ -81,7 +69,7 @@ if(TRITON_BUILD_TD)
       ${PYTHON_DIST_SRC_PATH}/triton_distributed.cc
       ${PYTHON_DIST_SRC_PATH}/ascend_passes.cc
       ${PYTHON_DIST_SRC_PATH}/ir.cc)
-    target_link_libraries(TritonDistributed PRIVATE DistributedIR Python3::Module pybind11::headers)
+    target_link_libraries(TritonDistributed PRIVATE DistributedIR Python3::Module nanobind-static)
   endif()
 endif()
 

@@ -123,13 +123,13 @@ TEST(PtrAnalysisBitcast,
   MLIRContext context;
   load(context);
   auto module = parseSourceString<ModuleOp>(R"mlir(module {
-    tt.func @chain(%base:!tt.ptr<f32,3>,%x:tensor<4xi32>,%y:tensor<4xi32>) {
-      %p=tt.splat %base:!tt.ptr<f32,3> -> tensor<4x!tt.ptr<f32,3>>
-      %first=tt.addptr %p,%x:tensor<4x!tt.ptr<f32,3>>,tensor<4xi32>
-      %cast=tt.bitcast %first {tag="cast"}:tensor<4x!tt.ptr<f32,3>> -> tensor<4x!tt.ptr<i32,3>>
-      %next=tt.addptr %cast,%y {tag="next"}:tensor<4x!tt.ptr<i32,3>>,tensor<4xi32>
-      %back=tt.bitcast %next {tag="back"}:tensor<4x!tt.ptr<i32,3>> -> tensor<4x!tt.ptr<f32,3>>
-      %shape="tt.reshape"(%back) {tag="shape"}:(tensor<4x!tt.ptr<f32,3>>) -> tensor<2x2x!tt.ptr<f32,3>>
+    tt.func @chain(%base:!tt.ptr<f32, "constant">,%x:tensor<4xi32>,%y:tensor<4xi32>) {
+      %p=tt.splat %base:!tt.ptr<f32, "constant"> -> tensor<4x!tt.ptr<f32, "constant">>
+      %first=tt.addptr %p,%x:tensor<4x!tt.ptr<f32, "constant">>,tensor<4xi32>
+      %cast=tt.bitcast %first {tag="cast"}:tensor<4x!tt.ptr<f32, "constant">> -> tensor<4x!tt.ptr<i32, "constant">>
+      %next=tt.addptr %cast,%y {tag="next"}:tensor<4x!tt.ptr<i32, "constant">>,tensor<4xi32>
+      %back=tt.bitcast %next {tag="back"}:tensor<4x!tt.ptr<i32, "constant">> -> tensor<4x!tt.ptr<f32, "constant">>
+      %shape="tt.reshape"(%back) {tag="shape"}:(tensor<4x!tt.ptr<f32, "constant">>) -> tensor<2x2x!tt.ptr<f32, "constant">>
       tt.return
     }})mlir",
                                             &context);
@@ -152,13 +152,15 @@ TEST(PtrAnalysisBitcast,
       auto result = test::getInfo(analysis.analyze(source));
       ASSERT_TRUE(succeeded(result));
       EXPECT_EQ(builder.getInsertionPoint(), caller.getPoint());
-      EXPECT_EQ(result->getAddressSpace(), 3u);
+      EXPECT_EQ(result->getAddressSpace(), 4u);
       Type element =
           cast<triton::PointerType>(
               cast<RankedTensorType>(source.getType()).getElementType())
               .getPointeeType();
       EXPECT_EQ(result->getElementType(), element);
-      EXPECT_EQ(result->base.getType(), triton::PointerType::get(element, 3));
+      EXPECT_EQ(
+          result->base.getType(),
+          triton::PointerType::get(element, triton::PtrAddrSpace::Constant));
       EXPECT_TRUE(result->offsets.fullOffsets);
       unsigned n = count(*module);
       ASSERT_TRUE(succeeded(analysis.analyze(source)));
@@ -340,13 +342,13 @@ TEST(PtrAnalysisBitcast, StructuredHalfWidthCastPreservesSubAxes) {
   MLIRContext context;
   load(context);
   auto module = parseSourceString<ModuleOp>(R"mlir(module {
-    tt.func @partition(%base:!tt.ptr<f16,3>) {
+    tt.func @partition(%base:!tt.ptr<f16, "constant">) {
       %r=tt.make_range {start=0:i32,end=8:i32}:tensor<8xi32>
       %four=arith.constant dense<4>:tensor<8xi32>
       %rem=arith.remsi %r,%four:tensor<8xi32>
-      %p=tt.splat %base:!tt.ptr<f16,3> -> tensor<8x!tt.ptr<f16,3>>
-      %before=tt.addptr %p,%rem {tag="before"}:tensor<8x!tt.ptr<f16,3>>,tensor<8xi32>
-      %cast=tt.bitcast %before {tag="cast"}:tensor<8x!tt.ptr<f16,3>> -> tensor<8x!tt.ptr<bf16,3>>
+      %p=tt.splat %base:!tt.ptr<f16, "constant"> -> tensor<8x!tt.ptr<f16, "constant">>
+      %before=tt.addptr %p,%rem {tag="before"}:tensor<8x!tt.ptr<f16, "constant">>,tensor<8xi32>
+      %cast=tt.bitcast %before {tag="cast"}:tensor<8x!tt.ptr<f16, "constant">> -> tensor<8x!tt.ptr<bf16, "constant">>
       tt.return
     }})mlir",
                                             &context);
@@ -369,7 +371,7 @@ TEST(PtrAnalysisBitcast, StructuredHalfWidthCastPreservesSubAxes) {
     EXPECT_EQ(left.stride, right.stride);
   }
   EXPECT_TRUE(after->getElementType().isBF16());
-  EXPECT_EQ(after->getAddressSpace(), 3u);
+  EXPECT_EQ(after->getAddressSpace(), 4u);
   expectAddresses(tagged(f, "cast"), *after, builder,
                   {{f.getArgument(0), {llvm::APInt(64, 4096)}}});
   EXPECT_TRUE(succeeded(verify(*module)));
@@ -379,11 +381,11 @@ TEST(PtrAnalysisBitcast, ScalarBitcastPreservesBaseAndRescalesOffset) {
   MLIRContext context;
   load(context);
   auto module = parseSourceString<ModuleOp>(R"mlir(module {
-    tt.func @scalar(%base:!tt.ptr<f32,3>,%shift:i32,%x:tensor<4xi32>) {
-      %before=tt.addptr %base,%shift:!tt.ptr<f32,3>,i32
-      %root=tt.bitcast %before {tag="root"}:!tt.ptr<f32,3> -> !tt.ptr<i8,3>
-      %p=tt.splat %root:!tt.ptr<i8,3> -> tensor<4x!tt.ptr<i8,3>>
-      %after=tt.addptr %p,%x {tag="after"}:tensor<4x!tt.ptr<i8,3>>,tensor<4xi32>
+    tt.func @scalar(%base:!tt.ptr<f32, "constant">,%shift:i32,%x:tensor<4xi32>) {
+      %before=tt.addptr %base,%shift:!tt.ptr<f32, "constant">,i32
+      %root=tt.bitcast %before {tag="root"}:!tt.ptr<f32, "constant"> -> !tt.ptr<i8, "constant">
+      %p=tt.splat %root:!tt.ptr<i8, "constant"> -> tensor<4x!tt.ptr<i8, "constant">>
+      %after=tt.addptr %p,%x {tag="after"}:tensor<4x!tt.ptr<i8, "constant">>,tensor<4xi32>
       tt.return
     }})mlir",
                                             &context);
@@ -585,7 +587,8 @@ TEST(PtrAnalysisBitcast,
   auto loc = builder.getUnknownLoc();
   auto module = ModuleOp::create(loc);
   builder.setInsertionPointToStart(module.getBody());
-  auto ptr = [&](Type pointee, unsigned space = 3) {
+  auto ptr = [&](Type pointee,
+                 triton::PtrAddrSpace space = triton::PtrAddrSpace::Constant) {
     return triton::PointerType::get(pointee, space);
   };
   SmallVector<std::pair<Type, Type>> types{

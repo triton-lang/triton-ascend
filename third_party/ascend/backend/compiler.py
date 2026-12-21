@@ -1553,15 +1553,12 @@ class NPUOptions:
     launch_cooperative_grid: bool = False
     backend_name: str = 'cann'
     instrumentation_mode: str = ""
-<<<<<<< HEAD
     # Accepted for community JIT parity; Ascend has no fp-sanitizer pass,
     # so the value only participates in the compile cache key.
     fpsan_homomorphic_casts: bool = False
-=======
     # Proton profile scratch bytes per block; 0 (default) keeps the
     # driver-side profile scratch path inert.
     profile_scratch_size: int = 0
->>>>>>> upstream/main
     enable_graph_optimize: bool = True
     block_auto_contract: Optional[str] = None
     # Parent-resolved (architecture, graph core count, effective core limit,
@@ -2146,20 +2143,9 @@ class AscendBackend(BaseBackend):
 
     def add_stages(self, stages, options, language):
         if self.target.backend == "npu":
-<<<<<<< HEAD
-            stages["ttir"] = lambda src, metadata: make_ttir(src, metadata, options)
-            if options.is_pure_simt:
-                stages["npubin"] = (lambda src, metadata: ttir_to_npubin(src, metadata, options))
-                return
-            stages["ttadapter"] = lambda src, metadata: ttir_to_linalg(src, metadata, options)
-            if options.compile_on_910_95:
-                stages["npubin"] = (
-                    lambda src, metadata: linalg_to_bin_enable_npu_compile_910_95(src, metadata, options))
-=======
             if options.enable_tla_mode:
                 stages["ttir"] = lambda src, metadata: make_tla_ttir(src, metadata, options)
                 stages["ttadapter"] = lambda src, metadata: tla_to_ttadapter(src, metadata, options)
->>>>>>> upstream/main
             else:
                 stages["ttir"] = lambda src, metadata: make_ttir(src, metadata, options)
                 if not options.is_pure_simt:

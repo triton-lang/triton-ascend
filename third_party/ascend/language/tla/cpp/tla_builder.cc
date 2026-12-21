@@ -21,8 +21,10 @@
 #include "Utils/AscendNPUIROpBuilder.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 
-#include "pybind11/pybind11.h"
-#include <pybind11/stl.h>
+#include <nanobind/nanobind.h>
+#include <nanobind/stl/optional.h>
+#include <nanobind/stl/string.h>
+#include <nanobind/stl/vector.h>
 
 #include "bishengir/Dialect/Annotation/IR/Annotation.h"
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
@@ -48,7 +50,7 @@
 #include <vector>
 
 using namespace mlir;
-namespace py = pybind11;
+namespace py = nanobind;
 
 struct TLABuilder : public AscendNPUIROpBuilder {
   explicit TLABuilder(MLIRContext *context, std::string target = "",
@@ -71,7 +73,7 @@ Type resolveSimdElementType(MLIRContext *ctx, const py::object &elem) {
     throw std::invalid_argument(
         "simd element spec must be a tag string: i8 / bf16 / f32 / fp8e4nv");
   }
-  const std::string tag = elem.cast<std::string>();
+  const std::string tag = py::cast<std::string>(elem);
   if (tag == "i8")
     return IntegerType::get(ctx, 8);
   if (tag == "i16")
@@ -185,8 +187,8 @@ OpFoldResult getSyncId(TLABuilder &self, const py::object &id_value,
   if (py::isinstance<py::int_>(id_value) &&
       !py::isinstance<py::bool_>(id_value))
     return self.getBuilder().getI64IntegerAttr(
-        checkSyncRange(id_value.cast<int64_t>(), max_id, what));
-  auto value = id_value.cast<Value>();
+        checkSyncRange(py::cast<int64_t>(id_value), max_id, what));
+  auto value = py::cast<Value>(id_value);
   if (!value.getType().isInteger(64))
     throw std::invalid_argument(std::string(what) + " must be an i64 scalar");
   return value;
@@ -404,8 +406,8 @@ MemRefLayoutAttrInterface tlaBufferLayout(MLIRContext *ctx,
 // is a compile-time constant, anything else a runtime scalar.
 OpFoldResult toMixedDim(TLABuilder &self, const py::object &value) {
   if (py::isinstance<py::int_>(value) && !py::isinstance<py::bool_>(value))
-    return self.getBuilder().getIndexAttr(value.cast<int64_t>());
-  auto dim = value.cast<Value>();
+    return self.getBuilder().getIndexAttr(py::cast<int64_t>(value));
+  auto dim = py::cast<Value>(value);
   if (!dim.getType().isIndex())
     dim =
         self.create<arith::IndexCastOp>(self.getBuilder().getIndexType(), dim);
@@ -416,13 +418,13 @@ OpFoldResult toMixedDim(TLABuilder &self, const py::object &value) {
 // become i64 constants, dynamic entries must already be i64 scalars.
 Value toI64Dim(TLABuilder &self, const py::object &value) {
   if (py::isinstance<py::int_>(value) && !py::isinstance<py::bool_>(value)) {
-    int64_t dim = value.cast<int64_t>();
+    int64_t dim = py::cast<int64_t>(value);
     if (dim <= 0)
       throw std::invalid_argument(
           "TLA GM view requires positive sizes and strides");
     return self.create<arith::ConstantIntOp>(dim, 64);
   }
-  auto dim = value.cast<Value>();
+  auto dim = py::cast<Value>(value);
   if (!dim.getType().isInteger(64))
     throw std::invalid_argument(
         "TLA GM view dynamic sizes and strides must be i64 scalars");
@@ -559,18 +561,18 @@ TLAKernelFeatures getTLAKernelFeatures(ModuleOp module) {
 
 } // namespace
 
-void init_tla_builder(py::module &&m) {
-  py::class_<TLAKernelFeatures>(m, "TLAKernelFeatures", py::module_local())
-      .def_readonly("has_intra_core_sync", &TLAKernelFeatures::hasIntraCoreSync)
-      .def_readonly("has_cross_core_sync", &TLAKernelFeatures::hasCrossCoreSync)
-      .def_readonly("has_unit_flag", &TLAKernelFeatures::hasUnitFlag)
-      .def_readonly("has_multi_buffer", &TLAKernelFeatures::hasMultiBuffer)
-      .def_readonly("uses_pipeline", &TLAKernelFeatures::usesPipeline)
-      .def_readonly("pipeline_preload", &TLAKernelFeatures::pipelinePreload);
+void init_tla_builder(py::module_ &&m) {
+  py::class_<TLAKernelFeatures>(m, "TLAKernelFeatures")
+      .def_ro("has_intra_core_sync", &TLAKernelFeatures::hasIntraCoreSync)
+      .def_ro("has_cross_core_sync", &TLAKernelFeatures::hasCrossCoreSync)
+      .def_ro("has_unit_flag", &TLAKernelFeatures::hasUnitFlag)
+      .def_ro("has_multi_buffer", &TLAKernelFeatures::hasMultiBuffer)
+      .def_ro("uses_pipeline", &TLAKernelFeatures::usesPipeline)
+      .def_ro("pipeline_preload", &TLAKernelFeatures::pipelinePreload);
   m.def("get_tla_kernel_features", &getTLAKernelFeatures, py::arg("module"));
   m.def("lower_tla_sync_all", &lowerTlaSyncAll, py::arg("module"));
   py::class_<TLABuilder, AscendNPUIROpBuilder>(
-      m, "tla_builder", py::module_local(), py::dynamic_attr())
+      m, "tla_builder", py::dynamic_attr())
       .def(py::init<MLIRContext *, std::string, std::string>(),
            py::arg("context"), py::arg("target") = "",
            py::arg("compile_mode") = "simd")
@@ -1977,9 +1979,9 @@ void init_tla_builder(py::module &&m) {
             };
             Value init;
             if (py::isinstance<py::bool_>(initCondition))
-              init = boolConstant(initCondition.cast<bool>());
+              init = boolConstant(py::cast<bool>(initCondition));
             else
-              init = initCondition.cast<Value>();
+              init = py::cast<Value>(initCondition);
             if (!init || !init.getType().isInteger(1))
               throw std::invalid_argument(
                   "mmad_l0 init_condition must be a bool or scalar i1 value");
@@ -2095,7 +2097,7 @@ void init_tla_builder(py::module &&m) {
       // Ensures the TLA scope has its entry block; the cann-shared
       // create_scope_op makes its own, so the emplace stays here to avoid
       // two blocks in non-TLA scopes.
-      // pybind11 wraps Block in unique_ptr; reference keeps it alive.
+      // Keep the returned Block alive with a reference policy.
       .def(
           "get_scope_entry_block",
           [](TLABuilder &self, OpState op) -> Block
@@ -2106,7 +2108,7 @@ void init_tla_builder(py::module &&m) {
                                                    region.emplaceBlock();
                                                  return &region.front();
                                                },
-          py::return_value_policy::reference)
+          py::rv_policy::reference)
       // Set an attribute on an existing operation. module.get_function is not
       // usable for the ttadapter entry: triton_to_linalg lowers it from
       // triton::FuncOp to mlir func::FuncOp, so lookupSymbol<FuncOp> misses it
@@ -2118,17 +2120,16 @@ void init_tla_builder(py::module &&m) {
           py::arg("op"), py::arg("name"), py::arg("attr"));
 
   // Minimal func::FuncOp exposure for frontends that outline functions.
-  py::class_<func::FuncOp, OpState>(m, "func_op", py::module_local())
+  py::class_<func::FuncOp, OpState>(m, "func_op")
       .def("args",
            [](func::FuncOp &self, unsigned idx) -> BlockArgument {
              if (idx >= self.getNumArguments())
-               throw pybind11::index_error(
-                   "Function argument index out of range");
+               throw py::index_error("Function argument index out of range");
              return self.getArgument(idx);
            })
       .def("get_num_args", &func::FuncOp::getNumArguments)
       .def(
           "add_entry_block",
           [](func::FuncOp &self) -> Block * { return self.addEntryBlock(); },
-          py::return_value_policy::reference);
+          py::rv_policy::reference);
 }

@@ -1,6 +1,6 @@
 """Offline tests for the centralized Ascend arch classification table.
 
-The table lives in ``backend/utils.py``; that module pulls in pybind11 and
+The table lives in ``backend/utils.py``; that module pulls in
 triton internals, so this test execs just the classification block with
 ``ast`` instead of importing it.  Runnable without an installed Triton wheel
 or an NPU runtime.

@@ -959,8 +959,8 @@ bool RowLiftBuilder::rewriteDescriptorStore(
     return false;
 
   rewriter.create<triton::StoreOp>(loc, descriptor.pointer, value, mask,
-                                   rewriter.getDenseI32ArrayAttr({}),
-                                   store.getCache(), store.getEvict());
+                                   ArrayRef<int32_t>{}, store.getCache(),
+                                   store.getEvict());
   return true;
 }
 

@@ -143,10 +143,10 @@ private:
     Operation *op = pointer.getDefiningOp();
     if (op &&
         isa<SplatOp, UnsplatOp, BroadcastOp, ExpandDimsOp, ReshapeOp, TransOp,
-            CatOp, JoinOp, SplitOp, GatherOp, arith::SelectOp,
-            tensor::ExtractOp, tensor::InsertOp, tensor::ExtractSliceOp,
-            tensor::InsertSliceOp, tensor::CastOp, tensor::CollapseShapeOp,
-            tensor::ExpandShapeOp, tensor::FromElementsOp>(op))
+            JoinOp, SplitOp, GatherOp, arith::SelectOp, tensor::ExtractOp,
+            tensor::InsertOp, tensor::ExtractSliceOp, tensor::InsertSliceOp,
+            tensor::CastOp, tensor::CollapseShapeOp, tensor::ExpandShapeOp,
+            tensor::FromElementsOp>(op))
       return mapLanes(cast<OpResult>(pointer));
 
     if (!isa<RankedTensorType>(pointer.getType()))

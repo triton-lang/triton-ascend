@@ -186,6 +186,7 @@ def nan_padding_kernel(
     tl.store(out_ptr, result)
 
 
+@pytest.mark.skip(reason="block pointer API removed upstream (9debefe441); use the tensor descriptor API")
 def test_nan_padding():
     BLOCK_SIZE = 64
     in_tensor = torch.randn(BLOCK_SIZE, dtype=torch.float32).npu()

@@ -261,7 +261,7 @@ bool supportedType(Type type, unsigned indexBits = 0) {
   if (type.isIndex())
     return indexBits == 64;
   if (auto ptr = dyn_cast<triton::PointerType>(type)) {
-    if (ptr.getAddressSpace() != 1)
+    if (ptr.getAddressSpace() != triton::PtrAddrSpace::Global)
       return false;
     type = ptr.getPointeeType();
   }
@@ -330,8 +330,8 @@ void normalizeIdentityReductionReshapes(triton::FuncOp function) {
     auto type = dyn_cast<RankedTensorType>(reshape.getType());
     if (!type || type.getRank() != 1 || type.getEncoding() ||
         !type.hasStaticShape() || type != reshape.getSrc().getType() ||
-        !reshape.getAllowReorder() || reshape->hasAttr("efficient_layout") ||
-        !attrsSupported(reshape) || !reshape->hasOneUse())
+        reshape->hasAttr("efficient_layout") || !attrsSupported(reshape) ||
+        !reshape->hasOneUse())
       return;
     auto reduce = dyn_cast<triton::ReduceOp>(*reshape->getUsers().begin());
     if (reduce && reduce.getAxis() == 0)

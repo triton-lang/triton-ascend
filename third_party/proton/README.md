@@ -87,8 +87,6 @@ Use the intra-kernel instrumentation backend:
 
 ```python
 import triton.profiler as proton
-<<<<<<< HEAD
-=======
 
 
 session_id = proton.start(name="profile_name", context="shadow")
@@ -115,7 +113,7 @@ with proton.scope("test2", {"bytes": 3000}):
     foo[1,](x, y)
 ```
 
-#### NVTX compatibility
+### NVTX compatibility
 
 Proton scopes coexist with NVTX ranges.
 NVTX pushes and pops (for example, `torch.cuda.nvtx.range_push`) appear as nested scopes in the Proton profile, letting you correlate custom NVTX annotations with Proton's aggregated metrics.
@@ -162,7 +160,6 @@ proton.start(
 
 # or
 
->>>>>>> upstream/main
 import triton.profiler.mode as pmode
 
 proton.start(
@@ -171,8 +168,6 @@ proton.start(
     mode=pmode.Default(buffer_type="shared"),
 )
 ```
-<<<<<<< HEAD
-=======
 
 **Kernel-side usage:**
 
@@ -405,4 +400,3 @@ Continuous sampling can allow for more runtime optimizations, but it makes it mo
 - Visible devices on AMD GPUs
 
 Environment variables such as `HIP_VISIBLE_DEVICES`, and `CUDA_VISIBLE_DEVICES` are not supported on AMD GPUs. Once it's set, we cannot find a valid mapping between the device ID returned by RocTracer and the physical device ID. Instead, `ROCR_VISIBLE_DEVICES` is recommended to be used.
->>>>>>> upstream/main

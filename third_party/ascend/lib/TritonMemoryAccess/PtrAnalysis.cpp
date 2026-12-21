@@ -477,13 +477,8 @@ FailureOr<PtrInfo> PtrAnalysis::parseExpandDims(triton::ExpandDimsOp op) {
 }
 
 FailureOr<PtrInfo> PtrAnalysis::parseReshape(triton::ReshapeOp op) {
-  // allow_reorder has no fixed lane correspondence. Normalization is a caller
-  // decision; analysis must not change the source op or choose two
-  // permutations.
-  if (op.getAllowReorder())
-    return failure();
-
-  // Obtain the source facts under the fixed lane ordering.
+  // Current tt.reshape has no allow_reorder flag: lane order is fixed.
+  // Obtain the source facts under that ordering.
   auto sourceInfo = analyze(op.getSrc());
   if (failed(sourceInfo))
     return failure();
@@ -500,9 +495,8 @@ FailureOr<PtrInfo> PtrAnalysis::parseReshape(triton::ReshapeOp op) {
       if (info.base == op.getSrc())
         info.base = op.getResult();
       else
-        info.base = builder.create<triton::ReshapeOp>(op.getLoc(), op.getType(),
-                                                      info.base, false,
-                                                      op.getEfficientLayout());
+        info.base = builder.create<triton::ReshapeOp>(
+            op.getLoc(), op.getType(), info.base, op.getEfficientLayout());
     }
     targetType = cast<RankedTensorType>(addressValueType(targetType, builder));
     auto inputOffset = materializeFullOffset(
@@ -512,7 +506,7 @@ FailureOr<PtrInfo> PtrAnalysis::parseReshape(triton::ReshapeOp op) {
       return failure();
     full = builder.create<triton::ReshapeOp>(
         op.getLoc(), addressStorageType(targetType, builder), *inputOffset,
-        false, op.getEfficientLayout());
+        op.getEfficientLayout());
   }
 
   // Preserve uniformity and axes whose coordinates only gain or lose unit dims.
@@ -1302,7 +1296,7 @@ FailureOr<PtrInfo> PtrAnalysis::parseFor(Value value, scf::ForOp loop) {
   bool changed;
   do {
     loopCaches[loop].emplace_back();
-    auto cleanup = llvm::make_scope_exit([&] { popLoopCache(loop); });
+    auto cleanup = llvm::scope_exit([&] { popLoopCache(loop); });
     for (auto &[argument, info] : assumptions(carriers, {}, builder))
       getCacheMap(loop).insert_or_assign(argument, std::move(info));
     changed = joinIncoming(carriers, *this);
@@ -1329,7 +1323,7 @@ FailureOr<PtrInfo> PtrAnalysis::parseWhile(Value value, scf::WhileOp loop) {
   // Their count, order and types need not match the before region.
   {
     loopCaches[loop].emplace_back();
-    auto cleanup = llvm::make_scope_exit([&] { popLoopCache(loop); });
+    auto cleanup = llvm::scope_exit([&] { popLoopCache(loop); });
     for (auto &[argument, info] : assumptions(before, {}, builder))
       getCacheMap(loop).insert_or_assign(argument, std::move(info));
     for (auto [arg, condition] : llvm::zip_equal(
@@ -1341,7 +1335,7 @@ FailureOr<PtrInfo> PtrAnalysis::parseWhile(Value value, scf::WhileOp loop) {
   bool changed;
   do {
     loopCaches[loop].emplace_back();
-    auto cleanup = llvm::make_scope_exit([&] { popLoopCache(loop); });
+    auto cleanup = llvm::scope_exit([&] { popLoopCache(loop); });
     for (auto &[argument, info] : assumptions(before, after, builder))
       getCacheMap(loop).insert_or_assign(argument, std::move(info));
     changed = joinIncoming(before, *this);

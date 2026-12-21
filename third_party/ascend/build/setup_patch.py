@@ -29,11 +29,6 @@ from pathlib import Path
 import python.build_helpers as build_helpers
 
 try:
-    import pybind11
-except ImportError:
-    pybind11 = None
-
-try:
     from setuptools.command.bdist_wheel import bdist_wheel
 except ImportError:
     from wheel.bdist_wheel import bdist_wheel
@@ -101,7 +96,6 @@ def _get_ascend_llvm_package_info(base_dir):
         elif arch == "arm64":
             system_suffix = "ubuntu-arm64"
         elif arch == "x64":
-<<<<<<< HEAD
             # Check the EL family first, mirroring the arm64 branch above and
             # python/build_helpers.py: the glibc-version heuristic below
             # misclassifies manylinux_2_34 (AlmaLinux 9, glibc 2.34) as Ubuntu
@@ -109,13 +103,6 @@ def _get_ascend_llvm_package_info(base_dir):
             # built on Ubuntu 22.04 and need GLIBCXX_3.4.30 — newer than the
             # EL9 libstdc++ provides (3.4.29). The almalinux-x64 tarball
             # (EL8, glibc 2.28) runs on both EL8 and EL9.
-=======
-            # AlmaLinux (manylinux) images always take the almalinux build,
-            # which is compiled against glibc 2.28 and therefore runs on any
-            # >= 2.28 image. The glibc-version heuristic below picked
-            # ubuntu-x64 on manylinux_2_34 (glibc 2.34 > 2.28), whose
-            # Ubuntu 22.04 binaries need glibc 2.35 and fail to run there.
->>>>>>> upstream/main
             if _is_linux_os("almalinux"):
                 system_suffix = "almalinux-x64"
             else:
@@ -139,7 +126,6 @@ def _get_ascend_llvm_package_info(base_dir):
     return {"name": name, "sym_name": sym_name, "url": url}
 
 
-<<<<<<< HEAD
 def _resolve_ascend_llvm_syspath(mod):
     """Resolve the Ascend LLVM package dir to hand to CMake as LLVM_SYSPATH.
 
@@ -176,28 +162,21 @@ def _provision_ascend_llvm(mod):
     return _resolve_ascend_llvm_syspath(mod)
 
 
-def _apply_patch(patch_path, *, directory=None, cwd=None):
+def _apply_patch(patch_path, reverse=False, *, directory=None, cwd=None):
     cmd = ["git", "apply"]
+    if reverse:
+        cmd.append("--reverse")
     if directory:
         cmd.extend(["--directory", directory])
-    cmd.append(patch_path)
+    cmd.append(str(patch_path))
     try:
         subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, cwd=str(cwd or _REPO_ROOT))
-=======
-def _apply_patch(patch_path, reverse=False):
-    try:
-        command = ["git", "apply"] + (["--reverse"] if reverse else []) + [str(patch_path)]
-        subprocess.run(command, check=True, stdout=subprocess.DEVNULL, cwd=str(_REPO_ROOT))
->>>>>>> upstream/main
     except subprocess.CalledProcessError as e:
         raise RuntimeError(f"patch({patch_path}) failed,cmd={e.cmd}, retcode={e.returncode}") from e
     except FileNotFoundError:
         raise RuntimeError(f"patch({patch_path}) not found.")
 
 
-<<<<<<< HEAD
-def checkout_file(files, *, cwd=None):
-=======
 def _apply_proton_patch(enabled):
     """Toggle the Proton patch without resetting local source changes."""
     patch_path = _REPO_ROOT / "third_party" / "ascend" / "patch" / "proton_patch.patch"
@@ -215,8 +194,7 @@ def _apply_proton_patch(enabled):
     _apply_patch(patch_path, reverse=not enabled)
 
 
-def checkout_file(files):
->>>>>>> upstream/main
+def checkout_file(files, *, cwd=None):
     try:
         subprocess.run(["git", "checkout", "--"] + files, check=True, stdout=subprocess.DEVNULL, cwd=str(cwd
                                                                                                          or _REPO_ROOT))
@@ -267,45 +245,11 @@ def _normalize_crlf(files, *, cwd=None):
 
 
 def get_triton_ascend_patch_file():
-<<<<<<< HEAD
     patch_dir = _REPO_ROOT / "third_party" / "ascend" / "patch"
     dev_patch = patch_dir / "triton-ascend-dev-3.9.0.patch"
     patch = patch_dir / "triton-ascend-3.9.0.patch"
     dev_patch_files = _get_patch_files(dev_patch) if dev_patch.is_file() else []
     patch_files = _get_patch_files(patch) if patch.is_file() else []
-=======
-    patch_files = [
-        "CMakeLists.txt",
-        "include/triton/Dialect/Triton/IR/TritonAttrDefs.td",
-        "include/triton/Dialect/Triton/IR/TritonTypes.td",
-        "lib/Dialect/Triton/IR/Ops.cpp",
-        "lib/Dialect/Triton/IR/Traits.cpp",
-        "lib/Dialect/Triton/Transforms/Combine.cpp",
-        "lib/Dialect/Triton/Transforms/ReorderBroadcast.cpp",
-        "python/src/ir.cc",
-        "python/triton/_utils.py",
-        "python/triton/compiler/code_generator.py",
-        "python/triton/compiler/compiler.py",
-        "python/triton/compiler/errors.py",
-        "python/triton/extension/buffer/src/buffer_ir.cc",
-        "python/triton/language/__init__.py",
-        "python/triton/language/core.py",
-        "python/triton/language/math.py",
-        "python/triton/language/semantic.py",
-        "python/triton/language/standard.py",
-        "python/triton/runtime/autotuner.py",
-        "python/triton/runtime/cache.py",
-        "python/triton/runtime/interpreter.py",
-        "python/triton/runtime/autotuner.py",
-        "python/triton/runtime/jit.py",
-        "python/triton/tools/compile.py",
-        "python/triton/tools/link.py",
-        "bin/RegisterTritonDialects.h",
-        "bin/triton-opt.cpp",
-        "bin/CMakeLists.txt",
-    ]
-    dev_patch_files = ["python/triton/runtime/autotuner.py"]
->>>>>>> upstream/main
     return patch_files, dev_patch_files
 
 
@@ -617,27 +561,6 @@ def _get_ascend_cmake_args():
     return cmake_args
 
 
-<<<<<<< HEAD
-def _get_pybind11_cmake_args(mod):
-    """Return the pybind11 -D args upstream passes from setup.py.
-
-    Kept here so the in-tree setup.py stays pristine: resolve the include
-    dir from PYBIND11_SYSPATH when set (matching get_env_with_keys), else
-    fall back to the installed pybind11 package.
-    """
-    if pybind11 is None:
-        return []
-    pybind11_sys_path = mod.get_env_with_keys(["PYBIND11_SYSPATH"])
-    if pybind11_sys_path:
-        pybind11_include_dir = os.path.join(pybind11_sys_path, "include")
-    else:
-        pybind11_include_dir = pybind11.get_include()
-    return [
-        f"-Dpybind11_INCLUDE_DIR='{pybind11_include_dir}'",
-        f"-Dpybind11_DIR='{pybind11.get_cmake_dir()}'",
-    ]
-
-
 def _clang_major_version(clangxx):
     try:
         out = subprocess.run([clangxx, "--version"], check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -655,7 +578,8 @@ def _find_tool(name, ascend_llvm_syspath):
         if os.path.isfile(candidate):
             return candidate
     return shutil.which(name)
-=======
+
+
 def _get_ascend_proton_cmake_args():
     """Return CANN and MSPTI paths for both Ascend Proton backends."""
     cann_home = os.getenv("ASCEND_TOOLKIT_HOME", "") or os.getenv("ASCEND_HOME_PATH", "")
@@ -680,7 +604,6 @@ def _get_ascend_proton_cmake_args():
         if path:
             cmake_args.append(f"-D{variable}={path}")
     return cmake_args
->>>>>>> upstream/main
 
 
 def _get_install_requirements():
@@ -691,18 +614,11 @@ def _get_install_requirements():
         "decorator",
         "psutil",
         "pyyaml",
-        "pybind11",
+        "nanobind",
         "pandas",
-<<<<<<< HEAD
         "pyelftools>=0.29",
         "triton==3.9.0",
-=======
-        "pyelftools",
->>>>>>> upstream/main
     ]
-    argv = " ".join(sys.argv).lower()
-    if "editable_wheel" not in argv and "dist_info" not in argv:
-        install_requires.append("triton==3.6.0")
     if os.getenv("TRITON_BUILD_PROTON", "OFF").lower() not in ("0", "false", "off", "no"):
         install_requires.append("llnl-hatchet")
     return [*install_requires]
@@ -748,8 +664,10 @@ def patch_module(mod):
     class CMakeBuild(_OrigCMakeBuild):
 
         def get_proton_cmake_args(self):
-            cmake_args = mod.get_thirdparty_packages([mod.get_json_package_info()])
-            cmake_args += self.get_pybind11_cmake_args()
+            # Upstream 3.9 resolves json/llvm inside CMake via
+            # python/build_helpers.py; setup.py no longer exposes
+            # get_thirdparty_packages / get_json_package_info.
+            cmake_args = super().get_proton_cmake_args()
             cmake_args += _get_ascend_proton_cmake_args()
             return cmake_args
 
@@ -778,7 +696,6 @@ def patch_module(mod):
 
             orig_check_call = subprocess.check_call
             asc_extra_args = list(_get_ascend_cmake_args())
-            asc_extra_args.extend(_get_pybind11_cmake_args(mod))
             asc_extra_args.append("-DLLVM_MAJOR_VERSION_24_COMPATIBLE=ON")
             # No C++20 modules; skip scanning (needs clang-scan-deps, not in the SDK).
             asc_extra_args.append("-DCMAKE_CXX_SCAN_FOR_MODULES=OFF")
@@ -868,11 +785,7 @@ def patch_module(mod):
                     # so they carry GLIBC_2.34 / GLIBCXX_3.4.29 / CXXABI_1.3.13
                     # symbols and can only be repaired to manylinux_2_34.
                     "--plat",
-<<<<<<< HEAD
-                    f"manylinux_2_34_{platform.machine()}",
-=======
                     target_policy,
->>>>>>> upstream/main
                     "-w",
                     self.dist_dir,
                     file,

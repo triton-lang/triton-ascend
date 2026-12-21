@@ -141,23 +141,15 @@ jobs:
           # x86_64 (a5) each have their own; select by the container's arch.
           ARCH=$(uname -m)
           OBS_BASE="https://triton-ascend-artifacts.obs.cn-southwest-2.myhuaweicloud.com"
-<<<<<<< HEAD
-=======
           ARCH=$(uname -m)
->>>>>>> upstream/main
           BISHENG_FILENAME=$(sed -n "s/^${ARCH}: //p" cmake/bisheng-version.txt | xargs)
           BISHENG_SHA256=$(sed -n "s/^${ARCH}_sha256: //p" cmake/bisheng-version.txt | xargs)
           if [ -z "${BISHENG_FILENAME}" ]; then
             echo "Error: cmake/bisheng-version.txt has no entry for arch ${ARCH}." >&2
             exit 1
           fi
-<<<<<<< HEAD
-          echo "Downloading: ${BISHENG_FILENAME} (arch=${ARCH})"
-          curl -fL "${OBS_BASE}/cann/${BISHENG_FILENAME}" -o bisheng.run
-=======
           echo "Downloading: ${BISHENG_FILENAME}"
           curl -fL "${OBS_BASE}/cann/${BISHENG_FILENAME}" -o bisheng.pkg
->>>>>>> upstream/main
           if [ -n "${BISHENG_SHA256}" ]; then
             echo "${BISHENG_SHA256}  bisheng.pkg" | sha256sum -c -
           else

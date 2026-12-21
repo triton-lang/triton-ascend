@@ -32,6 +32,7 @@ Extra Credits:
 
 """
 
+import pytest
 import torch
 import torch_npu
 import triton
@@ -303,6 +304,7 @@ class _attention(torch.autograd.Function):
 attention = _attention.apply
 
 
+@pytest.mark.skip(reason="block pointer API removed upstream (9debefe441); use the tensor descriptor API")
 def test_attention_fused():
     Z, H, N_CTX, HEAD_DIM, causal, dtype, BM, BN = 4, 32, 1024, 64, False, torch.bfloat16, 64, 128
     torch.manual_seed(20)

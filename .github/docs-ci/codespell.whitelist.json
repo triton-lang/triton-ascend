@@ -256,17 +256,12 @@
   "ctypes",
   "xdist",
   "CUPTI",
-<<<<<<< HEAD
-  "cutile",
   "Ettiore",
-  "Lotfi",
   "MTIA",
   "MTIA's",
   "NPUIR",
   "NVTX",
-  "Puyan",
   "Raoux",
-  "Robeck",
   "TTGIR",
   "ttgir",
   "upstreamed",
@@ -274,12 +269,8 @@
   "shmem",
   "SHMEM",
   "msdebug",
-  "oilist"
-=======
+  "oilist",
   "MSPTI",
-  "shmem",
-  "SHMEM",
-  "msdebug",
   "Maher",
   "Ilya",
   "Enkovich",
@@ -289,11 +280,9 @@
   "Casado",
   "Pawel",
   "Szczerbuk",
-  "Raoux",
   "Zahi",
   "mbarriers",
   "TMEM",
-  "TTGIR",
   "mbarrier",
   "Moudallal",
   "LLDB",
@@ -329,7 +318,5 @@
   "Referer",
   "dagre",
   "mixcv",
-  "myhuaweicloud",
-  "NPUIR"
->>>>>>> upstream/main
+  "myhuaweicloud"
 ]

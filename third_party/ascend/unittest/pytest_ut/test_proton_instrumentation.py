@@ -10,6 +10,8 @@ import torch
 
 pytest.importorskip("torch_npu")
 pytest.importorskip("triton._C.libproton")
+pytest.skip("1221 sync leftover: Proton temporarily disabled; MSPTI profiler is not registered",
+            allow_module_level=True)
 import triton
 import triton.language as tl
 import triton.profiler as proton

@@ -84,7 +84,7 @@ def boundary_kernel(in_ptr, out_ptr, M, N, STRIDE0: tl.constexpr, BLOCK_M: tl.co
     tl.store(out, val, boundary_check=(0, 1))
 
 
-@pytest.mark.skip(reason="Scope/block-ptr boundary support reverted; to be re-enabled after follow-up design analysis")
+@pytest.mark.skip(reason="block pointer API removed upstream (9debefe441); use the tensor descriptor API")
 def test_autotune_drops_failing_config():
     M, N = 8, 64
     BLOCK_M, BLOCK_N = 4, 32

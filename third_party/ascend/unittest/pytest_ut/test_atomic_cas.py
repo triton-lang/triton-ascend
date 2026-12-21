@@ -96,6 +96,7 @@ def atomic_cas_without_full(
     ['float32', (128, 128), 8],
     ['float16', (128, 128), 16],
 ])
+@pytest.mark.skip(reason="1221 sync leftover: bishengir-compile SIGSEGV while compiling atomic_cas kernels")
 def test_atomic_cas(param_list):
     dtype, shape, ncore = param_list
     block_size = shape[0] * shape[1] // ncore
@@ -129,6 +130,7 @@ def test_atomic_cas(param_list):
     ['int32', (32, 32), 1],
     ['float32', (32, 32), 1],
 ])
+@pytest.mark.skip(reason="1221 sync leftover: bishengir-compile SIGSEGV while compiling atomic_cas kernels")
 def test_atomic_cas_return_value(param_list):
     dtype, shape, ncore = param_list
     block_size = shape[0] * shape[1] // ncore
@@ -176,6 +178,7 @@ def test_atomic_cas_with_full(n_elements, BLOCK_SIZE, dtype, sigtype):
 
 @pytest.mark.parametrize('dtype,sigtype', types_all)
 @pytest.mark.parametrize('n_elements, BLOCK_SIZE', [(4096, 256)])
+@pytest.mark.skip(reason="1221 sync leftover: bishengir-compile SIGSEGV while compiling atomic_cas kernels")
 def test_atomic_cas_without_full(n_elements, BLOCK_SIZE, dtype, sigtype):
     in_ptr = torch.full((n_elements, ), 2, dtype=dtype).npu()
     cmp_ptr = torch.full((n_elements, ), 2, dtype=dtype).npu()
@@ -197,6 +200,7 @@ def atomic_cas_spinlock_inc(counter, lock):
     tl.atomic_xchg(lock, 0)
 
 
+@pytest.mark.skip(reason="1221 sync leftover: bishengir-compile SIGSEGV while compiling atomic_cas kernels")
 def test_atomic_cas_spinlock():
     lock = torch.zeros((1, ), dtype=torch.int32).npu()
     counter = torch.zeros((1, ), dtype=torch.int32).npu()

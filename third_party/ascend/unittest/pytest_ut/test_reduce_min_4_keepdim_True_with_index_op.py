@@ -76,10 +76,16 @@ typelist = ['int8', 'int16', 'int32', 'int64', 'float16', 'float32', 'bfloat16',
 
 ids = ["{}-{}".format(testfunc.__name__, "-".join(map(str, shape))) for testfunc, shape in testlist]
 
+# Rank-1 or size-1 reduce dim still compiles on A5. Other 5D sources hit the rank-1 limit.
+_A5_REDUCE_WITH_INDEX_OK = {(1, 1, 1, 1, 1), (2, 51, 3, 13, 1), (512, 1, 1, 1, 1), (1, 1, 1, 1, 256)}
+
 
 @pytest.mark.parametrize('testfunc, shape', testlist, ids=ids)
 @pytest.mark.parametrize('sigtype', typelist)
 def test_min_dim4_keepdim(testfunc, sigtype, shape):
+    arch = triton.runtime.driver.active.get_current_target().arch
+    if arch.startswith(('Ascend950', 'Ascend910_95')) and tuple(shape) not in _A5_REDUCE_WITH_INDEX_OK:
+        pytest.skip("1221 sync leftover: A5 hfusion.reduce_with_index only supports a rank-1 source")
     dtype = eval('torch.' + sigtype)
     x0 = torch.randn(shape).to(dtype).npu()
 

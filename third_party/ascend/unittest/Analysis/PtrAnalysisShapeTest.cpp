@@ -110,10 +110,10 @@ TEST(PtrAnalysisShape, OrderedReshapeKeepsAddressesWithoutRebuildingAxes) {
          {SmallVector<int64_t>{8, 4, 1}, SmallVector<int64_t>{64, 16, 1},
           SmallVector<int64_t>{0, 0, 1}}) {
       std::string text =
-          R"mlir(module { tt.func @shape(%base: !tt.ptr<i16, 3>, %off: tensor<2x2x4xiW>) {
-        %p = tt.splat %base : !tt.ptr<i16, 3> -> tensor<2x2x4x!tt.ptr<i16, 3>>
-        %a = tt.addptr %p, %off : tensor<2x2x4x!tt.ptr<i16, 3>>, tensor<2x2x4xiW>
-        %r = "tt.reshape"(%a) {tag="reshape"} : (tensor<2x2x4x!tt.ptr<i16, 3>>) -> tensor<4x4x!tt.ptr<i16, 3>>
+          R"mlir(module { tt.func @shape(%base: !tt.ptr<i16, "constant">, %off: tensor<2x2x4xiW>) {
+        %p = tt.splat %base : !tt.ptr<i16, "constant"> -> tensor<2x2x4x!tt.ptr<i16, "constant">>
+        %a = tt.addptr %p, %off : tensor<2x2x4x!tt.ptr<i16, "constant">>, tensor<2x2x4xiW>
+        %r = "tt.reshape"(%a) {tag="reshape"} : (tensor<2x2x4x!tt.ptr<i16, "constant">>) -> tensor<4x4x!tt.ptr<i16, "constant">>
         tt.return
       } })mlir";
       for (size_t pos; (pos = text.find("iW")) != std::string::npos;)
@@ -138,7 +138,7 @@ TEST(PtrAnalysisShape, OrderedReshapeKeepsAddressesWithoutRebuildingAxes) {
       auto result = test::getInfo(analysis.analyze(reshape));
       ASSERT_TRUE(succeeded(result));
       EXPECT_EQ(result->base, f.getArgument(0));
-      EXPECT_EQ(result->getAddressSpace(), 3u);
+      EXPECT_EQ(result->getAddressSpace(), 4u);
       EXPECT_EQ(result->getElementType(), b.getI16Type());
       EXPECT_EQ(result->offsets.valueType,
                 RankedTensorType::get({4, 4}, b.getIndexType()));

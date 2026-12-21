@@ -23,6 +23,7 @@
 #include "TritonMemoryAccess/PtrAnalysisInfo.h"
 #include "TritonMemoryAccess/Utils.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 
 namespace mlir::triton::ptr {
@@ -57,7 +58,8 @@ unsigned PtrInfo::getAddressSpace() const {
   Type type = base.getType();
   if (auto tensor = dyn_cast<RankedTensorType>(type))
     type = tensor.getElementType();
-  return cast<triton::PointerType>(type).getAddressSpace();
+  return static_cast<unsigned>(
+      cast<triton::PointerType>(type).getAddressSpace());
 }
 
 FailureOr<OffsetInfo> buildOffsetInfo(Value value, OpBuilder &builder) {
@@ -278,17 +280,18 @@ FailureOr<PtrInfo> buildPointerInfo(Value value, OpBuilder &builder) {
   info.offsets.valueType = addressValueType(value.getType(), builder);
   info.offsets.fullOffsets = builder.getIndexAttr(0);
   info.offsets.scalarOffset = builder.getIndexAttr(0);
-  if (auto tensor = dyn_cast<RankedTensorType>(value.getType())) {
-    auto storage = tensor.clone(builder.getI64Type());
-    info.offsets.axes.assign(tensor.getRank(), makeInvariantAxisInfo(builder));
-    if (tensor.hasStaticShape()) {
+  if (auto tensorType = dyn_cast<RankedTensorType>(value.getType())) {
+    auto storage = tensorType.clone(builder.getI64Type());
+    info.offsets.axes.assign(tensorType.getRank(),
+                             makeInvariantAxisInfo(builder));
+    if (tensorType.hasStaticShape()) {
       info.offsets.fullOffsets = DenseIntElementsAttr::get(storage, int64_t(0));
     } else {
       OpBuilder::InsertionGuard guard(builder);
       builder.setInsertionPointAfterValue(value);
       SmallVector<Value> sizes;
-      for (int64_t dim = 0; dim < tensor.getRank(); ++dim)
-        if (tensor.isDynamicDim(dim))
+      for (int64_t dim = 0; dim < tensorType.getRank(); ++dim)
+        if (tensorType.isDynamicDim(dim))
           sizes.push_back(
               builder.create<tensor::DimOp>(value.getLoc(), value, dim));
       info.offsets.fullOffsets =

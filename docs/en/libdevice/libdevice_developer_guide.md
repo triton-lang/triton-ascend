@@ -34,8 +34,6 @@ torch.testing.assert_close(output, input.abs())
 
 ## 1. triton.language.extra.cann.libdevice.abs
 
-### OP Overview
-
 Computes the absolute value of the input parameter.
 
 Prototype:
@@ -55,8 +53,6 @@ Return Type: `int32`, `float32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 2. triton.language.extra.cann.libdevice.acos
-
-### OP Overview
 
 Computes the inverse cosine (arccos) of the input parameter.
 
@@ -78,8 +74,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 3. triton.language.extra.cann.libdevice.acosh
 
-### OP Overview
-
 Computes the inverse hyperbolic cosine of the input parameter.
 
 Prototype:
@@ -99,8 +93,6 @@ Return Type: `float32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 4. triton.language.extra.cann.libdevice.add_rd
-
-### OP Overview
 
 Floating-point addition with round-down (toward negative infinity) rounding mode.
 
@@ -123,8 +115,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 5. triton.language.extra.cann.libdevice.add_rn
 
-### OP Overview
-
 Floating-point addition with round-to-nearest-even rounding mode.
 
 Prototype:
@@ -145,8 +135,6 @@ Return Type: `float32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 6. triton.language.extra.cann.libdevice.add_ru
-
-### OP Overview
 
 Floating-point addition with round-up (toward positive infinity) rounding mode.
 
@@ -169,8 +157,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 7. triton.language.extra.cann.libdevice.add_rz
 
-### OP Overview
-
 Floating-point addition with round-toward-zero rounding mode.
 
 Prototype:
@@ -192,8 +178,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 8. triton.language.extra.cann.libdevice.asin
 
-### OP Overview
-
 Computes the inverse sine (arcsin) of the input parameter.
 
 Prototype:
@@ -213,8 +197,6 @@ Return Type: `float32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 9. triton.language.extra.cann.libdevice.asinh
-
-### OP Overview
 
 Computes the inverse hyperbolic sine of the input parameter.
 
@@ -236,8 +218,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 10. triton.language.extra.cann.libdevice.atan
 
-### OP Overview
-
 Computes the inverse tangent (arctan) of the input parameter.
 
 Prototype:
@@ -257,8 +237,6 @@ Return Type: `float32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 11. triton.language.extra.cann.libdevice.atan2
-
-### OP Overview
 
 Two-argument inverse tangent function, computes the arctangent of x / y.
 
@@ -281,8 +259,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 12. triton.language.extra.cann.libdevice.atanh
 
-### OP Overview
-
 Inverse hyperbolic tangent function, computes the inverse hyperbolic tangent of the input parameter.
 
 Prototype:
@@ -303,8 +279,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 13. triton.language.extra.cann.libdevice.brev
 
-### OP Overview
-
 Bit reversal function, reverses the bit order of a 32-bit integer.
 
 Prototype:
@@ -324,8 +298,6 @@ Return Type: `int32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 14. triton.language.extra.cann.libdevice.byte_perm
-
-### OP Overview
 
 Byte permutation operation, selects bytes from two 32-bit integers to form a new integer. The byte order of input integers x and y is as follows:
 
@@ -363,8 +335,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 15. triton.language.extra.cann.libdevice.cbrt
 
-### OP Overview
-
 Computes the cube root of the input parameter.
 
 Prototype:
@@ -384,8 +354,6 @@ Return Type: `float32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 16. triton.language.extra.cann.libdevice.ceil
-
-### OP Overview
 
 Ceiling operation, returns the smallest integer greater than or equal to x.
 
@@ -407,8 +375,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 17. triton.language.extra.cann.libdevice.clz
 
-### OP Overview
-
 Counts the number of leading zeros in a 32-bit integer.
 
 Prototype:
@@ -428,8 +394,6 @@ Return Type: `int32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 18. triton.language.extra.cann.libdevice.copysign
-
-### OP Overview
 
 Generates a floating-point number with magnitude equal to the magnitude of x and sign equal to the sign of y.
 
@@ -452,8 +416,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 19. triton.language.extra.cann.libdevice.cos
 
-### OP Overview
-
 Computes the cosine of the input parameter (in radians).
 
 Prototype:
@@ -473,8 +435,6 @@ Return Type: `float32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 20. triton.language.extra.cann.libdevice.cosh
-
-### OP Overview
 
 Computes the hyperbolic cosine of the input parameter.
 
@@ -496,8 +456,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 21. triton.language.extra.cann.libdevice.cospi
 
-### OP Overview
-
 Computes the value of cos(π × x).
 
 Prototype:
@@ -517,8 +475,6 @@ Return Type: `float32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 22. triton.language.extra.cann.libdevice.cyl_bessel_i0
-
-### OP Overview
 
 Computes the modified Bessel function of the first kind, order 0, of the input parameter.
 
@@ -540,8 +496,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 23. triton.language.extra.cann.libdevice.cyl_bessel_i1
 
-### OP Overview
-
 Computes the modified Bessel function of the first kind, order 1, of the input parameter.
 
 Prototype:
@@ -561,8 +515,6 @@ Return Type: `float32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 24. triton.language.extra.cann.libdevice.div_rd
-
-### OP Overview
 
 Floating-point division with round-down (toward negative infinity) rounding mode.
 
@@ -585,8 +537,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 25. triton.language.extra.cann.libdevice.div_rn
 
-### OP Overview
-
 Floating-point division with round-to-nearest-even rounding mode.
 
 Prototype:
@@ -607,8 +557,6 @@ Return Type: `float32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 26. triton.language.extra.cann.libdevice.div_ru
-
-### OP Overview
 
 Floating-point division with round-up (toward positive infinity) rounding mode.
 
@@ -631,8 +579,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 27. triton.language.extra.cann.libdevice.div_rz
 
-### OP Overview
-
 Floating-point division with round-toward-zero rounding mode.
 
 Prototype:
@@ -654,8 +600,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 28. triton.language.extra.cann.libdevice.erf
 
-### OP Overview
-
 Computes the error function of the input parameter.
 
 Prototype:
@@ -675,8 +619,6 @@ Return Type: `float32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 29. triton.language.extra.cann.libdevice.erfc
-
-### OP Overview
 
 Computes the complementary error function of the input parameter, i.e., 1 - erf(x).
 
@@ -698,8 +640,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 30. triton.language.extra.cann.libdevice.erfcinv
 
-### OP Overview
-
 Inverse complementary error function, finds the value y such that x = erfc(y).
 
 Prototype:
@@ -719,8 +659,6 @@ Return Type: `float32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 31. triton.language.extra.cann.libdevice.erfcx
-
-### OP Overview
 
 Computes the scaled complementary error function of the input parameter, i.e., exp(x²) × erfc(x).
 
@@ -742,8 +680,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 32. triton.language.extra.cann.libdevice.erfinv
 
-### OP Overview
-
 Inverse error function, finds the value y such that x = erf(y).
 
 Prototype:
@@ -763,8 +699,6 @@ Return Type: `float32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 33. triton.language.extra.cann.libdevice.exp
-
-### OP Overview
 
 Exponential function, computes e raised to the power of x.
 
@@ -786,8 +720,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 34. triton.language.extra.cann.libdevice.exp10
 
-### OP Overview
-
 Base-10 exponential function, computes 10 raised to the power of x.
 
 Prototype:
@@ -807,8 +739,6 @@ Return Type: `float32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 35. triton.language.extra.cann.libdevice.exp2
-
-### OP Overview
 
 Base-2 exponential function, computes 2 raised to the power of x.
 
@@ -830,8 +760,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 36. triton.language.extra.cann.libdevice.expm1
 
-### OP Overview
-
 Computes e raised to the power of x, minus 1.
 
 Prototype:
@@ -852,8 +780,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 37. triton.language.extra.cann.libdevice.fast_cosf
 
-### OP Overview
-
 Fast approximate cosine function.
 
 Prototype:
@@ -873,8 +799,6 @@ Return Type: `float32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 38. triton.language.extra.cann.libdevice.fast_dividef
-
-### OP Overview
 
 Fast approximate division.
 
@@ -897,8 +821,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 39. triton.language.extra.cann.libdevice.fast_expf
 
-### OP Overview
-
 Fast approximate exponential function.
 
 Prototype:
@@ -918,8 +840,6 @@ Return Type: `float32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 40. triton.language.extra.cann.libdevice.fast_exp10f
-
-### OP Overview
 
 Fast approximate base-10 exponential function.
 
@@ -941,8 +861,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 41. triton.language.extra.cann.libdevice.fast_logf
 
-### OP Overview
-
 Fast approximate natural logarithm function.
 
 Prototype:
@@ -962,8 +880,6 @@ Return Type: `float32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 42. triton.language.extra.cann.libdevice.fast_log10f
-
-### OP Overview
 
 Fast approximate base-10 logarithm function.
 
@@ -985,8 +901,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 43. triton.language.extra.cann.libdevice.fast_log2f
 
-### OP Overview
-
 Fast approximate base-2 logarithm function.
 
 Prototype:
@@ -1006,8 +920,6 @@ Return Type: `float32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 44. triton.language.extra.cann.libdevice.fast_powf
-
-### OP Overview
 
 Fast approximate power function.
 
@@ -1030,8 +942,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 45. triton.language.extra.cann.libdevice.fast_sinf
 
-### OP Overview
-
 Fast approximate sine function.
 
 Prototype:
@@ -1051,8 +961,6 @@ Return Type: `float32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 46. triton.language.extra.cann.libdevice.fast_tanf
-
-### OP Overview
 
 Fast approximate tangent function.
 
@@ -1074,8 +982,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 47. triton.language.extra.cann.libdevice.fast_tanhf
 
-### OP Overview
-
 Computes the hyperbolic tangent of x using a fast approximation.
 
 Prototype:
@@ -1095,8 +1001,6 @@ Return Type: `float32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 48. triton.language.extra.cann.libdevice.fdim
-
-### OP Overview
 
 Computes the positive difference between x and y. When x > y, returns x - y; otherwise returns 0.
 
@@ -1119,8 +1023,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 49. triton.language.extra.cann.libdevice.ffs
 
-### OP Overview
-
 Finds the first bit set to 1 and returns the index of the lowest bit set to 1.
 
 Prototype:
@@ -1140,8 +1042,6 @@ Return Type: `int32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 50. triton.language.extra.cann.libdevice.finitef
-
-### OP Overview
 
 Determines whether the input is a finite floating-point number.
 
@@ -1163,8 +1063,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 51. triton.language.extra.cann.libdevice.float_as_int
 
-### OP Overview
-
 Reinterprets the bit pattern of a floating-point number as a 32-bit integer. No numeric conversion is performed.
 
 Prototype:
@@ -1184,8 +1082,6 @@ Return Type: `int32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 52. triton.language.extra.cann.libdevice.float_as_uint
-
-### OP Overview
 
 Reinterprets the bit pattern of a floating-point number as a 32-bit unsigned integer. No numeric conversion is performed.
 
@@ -1207,8 +1103,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 53. triton.language.extra.cann.libdevice.float2half_rn
 
-### OP Overview
-
 Converts x from a 32-bit floating-point value to a 16-bit floating-point value using round-to-nearest-even.
 
 Prototype:
@@ -1228,8 +1122,6 @@ Return Type: `float16`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 54. triton.language.extra.cann.libdevice.float2int_rd
-
-### OP Overview
 
 Converts a floating-point number to a 32-bit integer with round-down mode.
 
@@ -1251,8 +1143,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 55. triton.language.extra.cann.libdevice.float2int_rn
 
-### OP Overview
-
 Converts a floating-point number to a 32-bit integer with round-to-nearest-even mode.
 
 Prototype:
@@ -1272,8 +1162,6 @@ Return Type: `int32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 56. triton.language.extra.cann.libdevice.float2int_ru
-
-### OP Overview
 
 Converts a floating-point number to a 32-bit integer with round-up mode.
 
@@ -1295,8 +1183,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 57. triton.language.extra.cann.libdevice.float2int_rz
 
-### OP Overview
-
 Converts a floating-point number to a 32-bit integer with round-toward-zero mode.
 
 Prototype:
@@ -1316,8 +1202,6 @@ Return Type: `int32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 58. triton.language.extra.cann.libdevice.float2ll_rd
-
-### OP Overview
 
 Converts a floating-point number to a 64-bit integer with round-down mode.
 
@@ -1339,8 +1223,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 59. triton.language.extra.cann.libdevice.float2ll_rn
 
-### OP Overview
-
 Converts a floating-point number to a 64-bit integer with round-to-nearest-even mode.
 
 Prototype:
@@ -1360,8 +1242,6 @@ Return Type: `int64`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 60. triton.language.extra.cann.libdevice.float2ll_ru
-
-### OP Overview
 
 Converts a floating-point number to a 64-bit integer with round-up mode.
 
@@ -1383,8 +1263,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 61. triton.language.extra.cann.libdevice.float2ll_rz
 
-### OP Overview
-
 Converts a floating-point number to a 64-bit integer with round-toward-zero mode.
 
 Prototype:
@@ -1404,8 +1282,6 @@ Return Type: `int64`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 62. triton.language.extra.cann.libdevice.float2uint_rd
-
-### OP Overview
 
 Converts a floating-point number to a 32-bit unsigned integer with round-down mode.
 
@@ -1427,8 +1303,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 63. triton.language.extra.cann.libdevice.float2uint_rn
 
-### OP Overview
-
 Converts a floating-point number to a 32-bit unsigned integer with round-to-nearest-even mode.
 
 Prototype:
@@ -1448,8 +1322,6 @@ Return Type: `uint32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 64. triton.language.extra.cann.libdevice.float2uint_ru
-
-### OP Overview
 
 Converts a floating-point number to a 32-bit unsigned integer with round-up mode.
 
@@ -1471,8 +1343,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 65. triton.language.extra.cann.libdevice.float2uint_rz
 
-### OP Overview
-
 Converts a floating-point number to a 32-bit unsigned integer with round-toward-zero mode.
 
 Prototype:
@@ -1492,8 +1362,6 @@ Return Type: `uint32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 66. triton.language.extra.cann.libdevice.float2ull_rd
-
-### OP Overview
 
 Converts a floating-point number to a 64-bit unsigned integer with round-down mode.
 
@@ -1515,8 +1383,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 67. triton.language.extra.cann.libdevice.float2ull_rn
 
-### OP Overview
-
 Converts a floating-point number to a 64-bit unsigned integer with round-to-nearest-even mode.
 
 Prototype:
@@ -1536,8 +1402,6 @@ Return Type: `uint64`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 68. triton.language.extra.cann.libdevice.float2ull_ru
-
-### OP Overview
 
 Converts a floating-point number to a 64-bit unsigned integer with round-up mode.
 
@@ -1559,8 +1423,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 69. triton.language.extra.cann.libdevice.float2ull_rz
 
-### OP Overview
-
 Converts a floating-point number to a 64-bit unsigned integer with round-toward-zero mode.
 
 Prototype:
@@ -1581,8 +1443,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 70. triton.language.extra.cann.libdevice.floor
 
-### OP Overview
-
 Floor operation, returns the largest integer less than or equal to x.
 
 Prototype:
@@ -1602,8 +1462,6 @@ Return Type: `float32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 71. triton.language.extra.cann.libdevice.fma
-
-### OP Overview
 
 Fused multiply-add, computes x × y + z.
 
@@ -1627,8 +1485,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 72. triton.language.extra.cann.libdevice.fma_rd
 
-### OP Overview
-
 Fused multiply-add operation with round-down rounding mode.
 
 Prototype:
@@ -1650,8 +1506,6 @@ Return Type: `float32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 73. triton.language.extra.cann.libdevice.fma_rn
-
-### OP Overview
 
 Fused multiply-add operation with round-to-nearest-even rounding mode.
 
@@ -1675,8 +1529,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 74. triton.language.extra.cann.libdevice.fma_ru
 
-### OP Overview
-
 Fused multiply-add operation with round-up rounding mode.
 
 Prototype:
@@ -1698,8 +1550,6 @@ Return Type: `float32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 75. triton.language.extra.cann.libdevice.fma_rz
-
-### OP Overview
 
 Fused multiply-add operation with round-toward-zero rounding mode.
 
@@ -1723,8 +1573,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 76. triton.language.extra.cann.libdevice.fmod
 
-### OP Overview
-
 Floating-point modulo, computes the remainder of x / y, with the same sign as x.
 
 Prototype:
@@ -1746,8 +1594,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 77. triton.language.extra.cann.libdevice.gamma
 
-### OP Overview
-
 Computes the gamma function of the input parameter.
 
 Prototype:
@@ -1767,8 +1613,6 @@ Return Type: `float32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 78. triton.language.extra.cann.libdevice.hadd
-
-### OP Overview
 
 Computes the average of x and y.
 
@@ -1791,8 +1635,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 79. triton.language.extra.cann.libdevice.half2float
 
-### OP Overview
-
 Converts x from a 16-bit floating-point value to a 32-bit floating-point value.
 
 Prototype:
@@ -1812,8 +1654,6 @@ Return Type: `float32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 80. triton.language.extra.cann.libdevice.hypot
-
-### OP Overview
 
 Computes the Euclidean distance between x and y.
 
@@ -1836,8 +1676,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 81. triton.language.extra.cann.libdevice.ilogb
 
-### OP Overview
-
 Extracts the unbiased exponent (base-2 integer logarithm) of a floating-point number.
 
 Prototype:
@@ -1857,8 +1695,6 @@ Return Type: `float32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 82. triton.language.extra.cann.libdevice.int_as_float
-
-### OP Overview
 
 Reinterprets the bit pattern of a 32-bit integer as a floating-point number. No numeric conversion is performed.
 
@@ -1880,8 +1716,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 83. triton.language.extra.cann.libdevice.int2float_rd
 
-### OP Overview
-
 Converts a 32-bit integer to a floating-point number with round-down mode.
 
 Prototype:
@@ -1901,8 +1735,6 @@ Return Type: `float32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 84. triton.language.extra.cann.libdevice.int2float_rn
-
-### OP Overview
 
 Converts a 32-bit integer to a floating-point number with round-to-nearest-even mode.
 
@@ -1924,8 +1756,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 85. triton.language.extra.cann.libdevice.int2float_ru
 
-### OP Overview
-
 Converts a 32-bit integer to a floating-point number with round-up mode.
 
 Prototype:
@@ -1945,8 +1775,6 @@ Return Type: `float32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 86. triton.language.extra.cann.libdevice.int2float_rz
-
-### OP Overview
 
 Converts a 32-bit integer to a floating-point number with round-toward-zero mode.
 
@@ -1968,8 +1796,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 87. triton.language.extra.cann.libdevice.isinf
 
-### OP Overview
-
 Determines whether the input is infinity.
 
 Prototype:
@@ -1989,8 +1815,6 @@ Return Type: `bool`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 88. triton.language.extra.cann.libdevice.isnan
-
-### OP Overview
 
 Determines whether the input is NaN (not a number).
 
@@ -2012,8 +1836,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 89. triton.language.extra.cann.libdevice.j0
 
-### OP Overview
-
 Computes the Bessel function of the first kind of order 0 of the input parameter.
 
 Prototype:
@@ -2034,8 +1856,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 90. triton.language.extra.cann.libdevice.j1
 
-### OP Overview
-
 Computes the Bessel function of the first kind of order 1 of the input parameter.
 
 Prototype:
@@ -2055,8 +1875,6 @@ Return Type: `float32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 91. triton.language.extra.cann.libdevice.jn
-
-### OP Overview
 
 Computes the Bessel function of the first kind of order n of the input parameter.
 
@@ -2079,8 +1897,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 92. triton.language.extra.cann.libdevice.ldexp
 
-### OP Overview
-
 Computes the value of x × 2^exp.
 
 Prototype:
@@ -2102,8 +1918,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 93. triton.language.extra.cann.libdevice.lgamma
 
-### OP Overview
-
 Computes the natural logarithm of the absolute value of the gamma function for input x.
 
 Prototype:
@@ -2123,8 +1937,6 @@ Return Type: `float32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 94. triton.language.extra.cann.libdevice.ll2float_rd
-
-### OP Overview
 
 Converts a 64-bit integer to a floating-point number with round-down mode.
 
@@ -2146,8 +1958,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 95. triton.language.extra.cann.libdevice.ll2float_rn
 
-### OP Overview
-
 Converts a 64-bit integer to a floating-point number with round-to-nearest-even mode.
 
 Prototype:
@@ -2167,8 +1977,6 @@ Return Type: `float32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 96. triton.language.extra.cann.libdevice.ll2float_ru
-
-### OP Overview
 
 Converts a 64-bit integer to a floating-point number with round-up mode.
 
@@ -2190,8 +1998,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 97. triton.language.extra.cann.libdevice.ll2float_rz
 
-### OP Overview
-
 Converts a 64-bit integer to a floating-point number with round-toward-zero mode.
 
 Prototype:
@@ -2211,8 +2017,6 @@ Return Type: `float32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 98. triton.language.extra.cann.libdevice.llrint
-
-### OP Overview
 
 Rounds a floating-point number to the nearest 64-bit integer value.
 
@@ -2234,8 +2038,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 99. triton.language.extra.cann.libdevice.llround
 
-### OP Overview
-
 Rounds a floating-point number to the nearest 64-bit integer value.
 
 Prototype:
@@ -2255,8 +2057,6 @@ Return Type: `int64`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 100. triton.language.extra.cann.libdevice.log
-
-### OP Overview
 
 Computes the natural (base-e) logarithm of input x.
 
@@ -2278,8 +2078,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 101. triton.language.extra.cann.libdevice.log10
 
-### OP Overview
-
 Computes the base-10 logarithm of input x.
 
 Prototype:
@@ -2299,8 +2097,6 @@ Return Type: `float32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 102. triton.language.extra.cann.libdevice.log1p
-
-### OP Overview
 
 Computes the value of log(1 + x).
 
@@ -2322,8 +2118,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 103. triton.language.extra.cann.libdevice.log2
 
-### OP Overview
-
 Computes the base-2 logarithm of input x.
 
 Prototype:
@@ -2344,8 +2138,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 104. triton.language.extra.cann.libdevice.logb
 
-### OP Overview
-
 Extracts the exponent value of a floating-point number.
 
 Prototype:
@@ -2365,8 +2157,6 @@ Return Type: `float32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 105. triton.language.extra.cann.libdevice.max
-
-### OP Overview
 
 Computes the element-wise maximum of x and y.
 
@@ -2389,8 +2179,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 106. triton.language.extra.cann.libdevice.min
 
-### OP Overview
-
 Computes the element-wise minimum of x and y.
 
 Prototype:
@@ -2411,8 +2199,6 @@ Return Type: Same as the input type (`int32` or `float32`).
 Supported Compilation Mode: SIMD, SIMT
 
 ## 107. triton.language.extra.cann.libdevice.mul_rd
-
-### OP Overview
 
 Floating-point multiplication with round-down rounding mode.
 
@@ -2435,8 +2221,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 108. triton.language.extra.cann.libdevice.mul_rn
 
-### OP Overview
-
 Floating-point multiplication with round-to-nearest-even rounding mode.
 
 Prototype:
@@ -2457,8 +2241,6 @@ Return Type: `float32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 109. triton.language.extra.cann.libdevice.mul_ru
-
-### OP Overview
 
 Floating-point multiplication with round-up rounding mode.
 
@@ -2481,8 +2263,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 110. triton.language.extra.cann.libdevice.mul_rz
 
-### OP Overview
-
 Floating-point multiplication with round-toward-zero rounding mode.
 
 Prototype:
@@ -2503,8 +2283,6 @@ Return Type: `float32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 111. triton.language.extra.cann.libdevice.mul24
-
-### OP Overview
 
 Computes the lower 24-bit multiplication result of x and y.
 
@@ -2527,8 +2305,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 112. triton.language.extra.cann.libdevice.mulhi
 
-### OP Overview
-
 Computes the high 32 bits of the multiplication result of x and y.
 
 Prototype:
@@ -2550,8 +2326,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 113. triton.language.extra.cann.libdevice.nan
 
-### OP Overview
-
 Generates a NaN value from x.
 
 Prototype:
@@ -2572,8 +2346,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 114. triton.language.extra.cann.libdevice.nearbyint
 
-### OP Overview
-
 Converts x to the nearest integer.
 
 Prototype:
@@ -2593,8 +2365,6 @@ Return Type: `float32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 115. triton.language.extra.cann.libdevice.nextafter
-
-### OP Overview
 
 Computes the next representable floating-point number from x toward y.
 
@@ -2617,8 +2387,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 116. triton.language.extra.cann.libdevice.norm3d
 
-### OP Overview
-
 Computes the Euclidean norm of a 3D vector, i.e., sqrt(x² + y² + z²).
 
 Prototype:
@@ -2640,8 +2408,6 @@ Return Type: `float32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 117. triton.language.extra.cann.libdevice.norm4d
-
-### OP Overview
 
 Computes the Euclidean norm of a 4D vector, i.e., sqrt(x² + y² + z² + w²).
 
@@ -2666,8 +2432,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 118. triton.language.extra.cann.libdevice.normcdf
 
-### OP Overview
-
 Computes the cumulative distribution function of the standard normal distribution.
 
 Prototype:
@@ -2687,8 +2451,6 @@ Return Type: `float32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 119. triton.language.extra.cann.libdevice.normcdfinv
-
-### OP Overview
 
 Computes the inverse of the cumulative distribution function of the standard normal distribution.
 
@@ -2710,8 +2472,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 120. triton.language.extra.cann.libdevice.popc
 
-### OP Overview
-
 Counts the number of bits set to 1 in x.
 
 Prototype:
@@ -2731,8 +2491,6 @@ Return Type: `int32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 121. triton.language.extra.cann.libdevice.pow
-
-### OP Overview
 
 Power function, computes x raised to the power of y.
 
@@ -2755,8 +2513,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 122. triton.language.extra.cann.libdevice.rcbrt
 
-### OP Overview
-
 Computes the reciprocal cube root of x.
 
 Prototype:
@@ -2776,8 +2532,6 @@ Return Type: `float32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 123. triton.language.extra.cann.libdevice.rcp_rd
-
-### OP Overview
 
 Floating-point reciprocal with round-down rounding mode.
 
@@ -2799,8 +2553,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 124. triton.language.extra.cann.libdevice.rcp_rn
 
-### OP Overview
-
 Floating-point reciprocal with round-to-nearest-even rounding mode.
 
 Prototype:
@@ -2820,8 +2572,6 @@ Return Type: `float32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 125. triton.language.extra.cann.libdevice.rcp_ru
-
-### OP Overview
 
 Floating-point reciprocal with round-up rounding mode.
 
@@ -2843,8 +2593,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 126. triton.language.extra.cann.libdevice.rcp_rz
 
-### OP Overview
-
 Floating-point reciprocal with round-toward-zero rounding mode.
 
 Prototype:
@@ -2864,8 +2612,6 @@ Return Type: `float32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 127. triton.language.extra.cann.libdevice.reciprocal
-
-### OP Overview
 
 Computes the reciprocal of x (i.e., 1 / x).
 
@@ -2887,8 +2633,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 128. triton.language.extra.cann.libdevice.relu
 
-### OP Overview
-
 Rectified linear unit function, returns x when x > 0, otherwise returns 0.
 
 Prototype:
@@ -2908,8 +2652,6 @@ Return Type: `float32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 129. triton.language.extra.cann.libdevice.remainder
-
-### OP Overview
 
 Computes the remainder of x divided by y, where r = x - ny, and n is the nearest integer to x / y.
 
@@ -2932,8 +2674,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 130. triton.language.extra.cann.libdevice.rhadd
 
-### OP Overview
-
 Computes the rounded average of x and y.
 
 Prototype:
@@ -2954,8 +2694,6 @@ Return Type: Same as the input type (`int32` or `uint32`).
 Supported Compilation Mode: SIMD, SIMT
 
 ## 131. triton.language.extra.cann.libdevice.rhypot
-
-### OP Overview
 
 Computes the reciprocal of the Euclidean distance between x and y.
 
@@ -2978,8 +2716,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 132. triton.language.extra.cann.libdevice.rint
 
-### OP Overview
-
 Computes the nearest integer to x using round-to-nearest-even rounding mode.
 
 Prototype:
@@ -2999,8 +2735,6 @@ Return Type: `float32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 133. triton.language.extra.cann.libdevice.rnorm3d
-
-### OP Overview
 
 Computes the reciprocal of the Euclidean norm of a 3D vector.
 
@@ -3023,8 +2757,6 @@ Return Type: `float32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 134. triton.language.extra.cann.libdevice.rnorm4d
-
-### OP Overview
 
 Computes the reciprocal of the Euclidean norm of a 4D vector.
 
@@ -3049,8 +2781,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 135. triton.language.extra.cann.libdevice.round
 
-### OP Overview
-
 Computes the nearest integer to x using round-to-nearest-even rounding mode.
 
 Prototype:
@@ -3070,8 +2800,6 @@ Return Type: `float32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 136. triton.language.extra.cann.libdevice.rsqrt
-
-### OP Overview
 
 Computes the reciprocal square root of x.
 
@@ -3093,8 +2821,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 137. triton.language.extra.cann.libdevice.rsqrt_rn
 
-### OP Overview
-
 Computes the reciprocal square root of x using round-to-nearest-even rounding mode.
 
 Prototype:
@@ -3114,8 +2840,6 @@ Return Type: `float32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 138. triton.language.extra.cann.libdevice.sad
-
-### OP Overview
 
 Computes |x-y|+z for signed or unsigned 32-bit integers.
 
@@ -3139,8 +2863,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 139. triton.language.extra.cann.libdevice.saturatef
 
-### OP Overview
-
 Clamps x to the range \[+0.0, 1.0].
 
 Prototype:
@@ -3160,8 +2882,6 @@ Return Type: `float32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 140. triton.language.extra.cann.libdevice.scalbn
-
-### OP Overview
 
 Computes the value of x × 2^n.
 
@@ -3184,8 +2904,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 141. triton.language.extra.cann.libdevice.signbit
 
-### OP Overview
-
 Extracts the sign bit of x.
 
 Prototype:
@@ -3205,8 +2923,6 @@ Return Type: `int32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 142. triton.language.extra.cann.libdevice.sin
-
-### OP Overview
 
 Computes the sine of the input parameter x (in radians).
 
@@ -3228,8 +2944,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 143. triton.language.extra.cann.libdevice.sinh
 
-### OP Overview
-
 Computes the hyperbolic sine of input parameter x.
 
 Prototype:
@@ -3249,8 +2963,6 @@ Return Type: `float32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 144. triton.language.extra.cann.libdevice.sinpi
-
-### OP Overview
 
 Computes the value of sin(π × x).
 
@@ -3272,8 +2984,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 145. triton.language.extra.cann.libdevice.sqrt
 
-### OP Overview
-
 Computes the square root of x.
 
 Prototype:
@@ -3293,8 +3003,6 @@ Return Type: `float32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 146. triton.language.extra.cann.libdevice.sqrt_rd
-
-### OP Overview
 
 Computes the square root of x with round-down rounding mode.
 
@@ -3316,8 +3024,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 147. triton.language.extra.cann.libdevice.sqrt_rn
 
-### OP Overview
-
 Computes the square root of x with round-to-nearest-even rounding mode.
 
 Prototype:
@@ -3337,8 +3043,6 @@ Return Type: `float32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 148. triton.language.extra.cann.libdevice.sqrt_ru
-
-### OP Overview
 
 Computes the square root of x with round-up rounding mode.
 
@@ -3360,8 +3064,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 149. triton.language.extra.cann.libdevice.sqrt_rz
 
-### OP Overview
-
 Computes the square root of x with round-toward-zero rounding mode.
 
 Prototype:
@@ -3381,8 +3083,6 @@ Return Type: `float32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 150. triton.language.extra.cann.libdevice.sub_rd
-
-### OP Overview
 
 Floating-point subtraction with round-down rounding mode.
 
@@ -3405,8 +3105,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 151. triton.language.extra.cann.libdevice.sub_rn
 
-### OP Overview
-
 Floating-point subtraction with round-to-nearest-even rounding mode.
 
 Prototype:
@@ -3427,8 +3125,6 @@ Return Type: `float32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 152. triton.language.extra.cann.libdevice.sub_ru
-
-### OP Overview
 
 Floating-point subtraction with round-up rounding mode.
 
@@ -3451,8 +3147,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 153. triton.language.extra.cann.libdevice.sub_rz
 
-### OP Overview
-
 Floating-point subtraction with round-toward-zero rounding mode.
 
 Prototype:
@@ -3474,8 +3168,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 154. triton.language.extra.cann.libdevice.tan
 
-### OP Overview
-
 Computes the tangent of input parameter x (in radians).
 
 Prototype:
@@ -3495,8 +3187,6 @@ Return Type: `float32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 155. triton.language.extra.cann.libdevice.tanh
-
-### OP Overview
 
 Computes the hyperbolic tangent of input parameter x.
 
@@ -3518,8 +3208,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 156. triton.language.extra.cann.libdevice.tgamma
 
-### OP Overview
-
 Computes the gamma function of the input parameter.
 
 Prototype:
@@ -3539,8 +3227,6 @@ Return Type: `float32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 157. triton.language.extra.cann.libdevice.trunc
-
-### OP Overview
 
 Truncation operation, rounds toward zero to the nearest integer.
 
@@ -3562,8 +3248,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 158. triton.language.extra.cann.libdevice.uint_as_float
 
-### OP Overview
-
 Reinterprets the bit pattern of a 32-bit unsigned integer as a floating-point number. No numeric conversion is performed.
 
 Prototype:
@@ -3583,8 +3267,6 @@ Return Type: `float32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 159. triton.language.extra.cann.libdevice.uint2float_rd
-
-### OP Overview
 
 Converts a 32-bit unsigned integer to a floating-point number with round-down mode.
 
@@ -3606,8 +3288,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 160. triton.language.extra.cann.libdevice.uint2float_rn
 
-### OP Overview
-
 Converts a 32-bit unsigned integer to a floating-point number with round-to-nearest-even mode.
 
 Prototype:
@@ -3627,8 +3307,6 @@ Return Type: `float32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 161. triton.language.extra.cann.libdevice.uint2float_ru
-
-### OP Overview
 
 Converts a 32-bit unsigned integer to a floating-point number with round-up mode.
 
@@ -3650,8 +3328,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 162. triton.language.extra.cann.libdevice.uint2float_rz
 
-### OP Overview
-
 Converts a 32-bit unsigned integer to a floating-point number with round-toward-zero mode.
 
 Prototype:
@@ -3671,8 +3347,6 @@ Return Type: `float32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 163. triton.language.extra.cann.libdevice.ull2float_rd
-
-### OP Overview
 
 Converts a 64-bit unsigned integer to a floating-point number with round-down mode.
 
@@ -3694,8 +3368,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 164. triton.language.extra.cann.libdevice.ull2float_rn
 
-### OP Overview
-
 Converts a 64-bit unsigned integer to a floating-point number with round-to-nearest-even mode.
 
 Prototype:
@@ -3715,8 +3387,6 @@ Return Type: `float32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 165. triton.language.extra.cann.libdevice.ull2float_ru
-
-### OP Overview
 
 Converts a 64-bit unsigned integer to a floating-point number with round-up mode.
 
@@ -3738,8 +3408,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 166. triton.language.extra.cann.libdevice.ull2float_rz
 
-### OP Overview
-
 Converts a 64-bit unsigned integer to a floating-point number with round-toward-zero mode.
 
 Prototype:
@@ -3759,8 +3427,6 @@ Return Type: `float32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 167. triton.language.extra.cann.libdevice.y0
-
-### OP Overview
 
 Computes the Bessel function of the second kind of order 0 of the input parameter.
 
@@ -3782,8 +3448,6 @@ Supported Compilation Mode: SIMD, SIMT
 
 ## 168. triton.language.extra.cann.libdevice.y1
 
-### OP Overview
-
 Computes the Bessel function of the second kind of order 1 of the input parameter.
 
 Prototype:
@@ -3803,8 +3467,6 @@ Return Type: `float32`
 Supported Compilation Mode: SIMD, SIMT
 
 ## 169. triton.language.extra.cann.libdevice.yn
-
-### OP Overview
 
 Computes the Bessel function of the second kind of order n of the input parameter.
 

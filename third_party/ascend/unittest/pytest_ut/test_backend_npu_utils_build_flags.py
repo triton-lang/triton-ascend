@@ -61,7 +61,6 @@ def _guard_torch_npu_import(monkeypatch):
 def _assert_npu_utils_uses_special_flags(utils, monkeypatch, tmp_path):
     monkeypatch.setattr(utils, "_get_cxx", lambda: "c++")
     monkeypatch.setattr(utils, "_get_ascend_path", lambda: str(tmp_path / "ascend"))
-    monkeypatch.setattr(utils.pybind11, "get_include", lambda: "/pybind11")
     monkeypatch.setattr(utils.sysconfig, "get_config_var", lambda name: ".so")
     monkeypatch.setattr(utils.sysconfig, "get_default_scheme", lambda: "posix_prefix", raising=False)
     monkeypatch.setattr(utils.sysconfig, "get_paths", lambda scheme=None: {"include": "/pyinclude"})

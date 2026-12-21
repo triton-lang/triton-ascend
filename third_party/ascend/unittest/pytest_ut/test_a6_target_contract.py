@@ -1,6 +1,6 @@
 """Offline target/launch policy checks; runnable with Python's unittest runner.
 
-The backend modules pull in pybind11 and triton internals, so these checks
+The backend modules pull in triton internals, so these checks
 extract just the policy functions from this checkout with ``ast``.  That keeps
 them runnable without an installed Triton wheel or an NPU runtime; device
 execution is tested separately.

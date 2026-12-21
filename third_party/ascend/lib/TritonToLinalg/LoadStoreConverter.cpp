@@ -950,9 +950,6 @@ AtomicRMWConverter::matchAndRewrite(triton::AtomicRMWOp op, OpAdaptor adaptor,
   auto getInputMemref = [&]() -> Value {
     if (isa<MemRefType>(inputVal.getType()))
       return inputVal;
-<<<<<<< HEAD
-    return rewriter.create<bufferization::ToMemrefOp>(loc, ptrType, inputVal);
-=======
     auto tensorType = cast<RankedTensorType>(inputVal.getType());
     auto inputType =
         MemRefType::get(tensorType.getShape(), tensorType.getElementType());
@@ -967,7 +964,6 @@ AtomicRMWConverter::matchAndRewrite(triton::AtomicRMWOp op, OpAdaptor adaptor,
                                   tensorType.getElementType(), layout);
     }
     return rewriter.create<bufferization::ToMemrefOp>(loc, inputType, inputVal);
->>>>>>> upstream/main
   };
   auto inputMemref = getInputMemref();
   auto inputMemrefType = cast<MemRefType>(inputMemref.getType());
@@ -1139,44 +1135,8 @@ AtomicCASConverter::matchAndRewrite(triton::AtomicCASOp op, OpAdaptor adaptor,
         op, "AtomicCASOp expects a memref, not a memref of pointers");
   }
 
-<<<<<<< HEAD
-  auto dstMemref = ptr;
-  // Well, linalg structure op wouldn't support mixed tensor/buffer semantics
-  // any more in latest LLVM(triton LLVM dependency has involed this), so we
-  // need to convert tensor to buffer early.
-  auto dstOriType = cast<MemRefType>(dstMemref.getType());
-  MemRefType dstType =
-      MemRefType::get(dstOriType.getShape(), dstOriType.getElementType());
-  Value inputMemref =
-      rewriter.create<bufferization::ToMemrefOp>(loc, dstType, val);
-
-  Value cmpMemref =
-      rewriter.create<bufferization::ToMemrefOp>(loc, dstType, cmp);
-
-  // create element-wise map
-  int64_t rank = type.getRank();
-  SmallVector<AffineExpr> inputDims;
-  auto context = rewriter.getContext();
-
-  for (int i = 0; i < rank; i++) {
-    inputDims.push_back(getAffineDimExpr(i, context));
-  }
-
-  SmallVector<AffineMap> indexingMaps;
-  // As mask has been erased for now
-  // the number of input must be 2
-  // the input memref is also the output memref
-  // Thus, there are a total of four inputs and outputs.
-  // so here we have 4 map to create
-  for (int i = 0; i < 4; i++) { // 4: 3 input and 1 output
-    indexingMaps.push_back(AffineMap::get(rank, 0, inputDims, context));
-  }
-
-  if (!op.getResult().use_empty()) {
-=======
   bool hasUsedReturn = !op.getResult().use_empty();
   if (hasUsedReturn) {
->>>>>>> upstream/main
     auto tensorType =
         RankedTensorType::get(type.getShape(), type.getElementType());
     auto casOp = rewriter.create<hfusion::AtomicCasOp>(
@@ -1234,18 +1194,9 @@ ScalarAtomicRMWCanonicalizer::matchAndRewrite(triton::AtomicRMWOp op,
   auto valTy = RankedTensorType::get({(int64_t)1}, op.getVal().getType());
   auto valSplat =
       rewriter.create<triton::SplatOp>(op.getLoc(), valTy, op.getVal());
-<<<<<<< HEAD
-  // The mask is optional: FoldTruePredicate may strip a constant-true mask from
-  // a scalar atomic, leaving a maskless op. Splat a mask only when present and
-  // forward a null mask to the rebuilt tensor-typed atomic otherwise.
-  Value maskSplat;
-  if (Value mask = op.getMask()) {
-    auto maskTy = RankedTensorType::get({(int64_t)1}, mask.getType());
-=======
   Value maskSplat;
   if (Value mask = op.getMask()) {
     auto maskTy = RankedTensorType::get({1}, mask.getType());
->>>>>>> upstream/main
     maskSplat = rewriter.create<triton::SplatOp>(op.getLoc(), maskTy, mask);
   }
 

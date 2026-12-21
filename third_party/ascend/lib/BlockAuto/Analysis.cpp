@@ -746,28 +746,30 @@ static TtirWork ttirWork(ModuleOp module, const Profile &profile, const A &grid,
         }
     std::string opcode =
         llvm::StringSwitch<std::string>(name)
-            .Cases("arith.addf", "arith.addi", "tt.addptr", "vadd")
-            .Cases("arith.subf", "arith.subi", "vsub")
-            .Cases("arith.mulf", "arith.muli", "vmul")
-            .Cases("arith.divf", "arith.divsi", "arith.divui", "vdiv")
+            .Cases({"arith.addf", "arith.addi", "tt.addptr"}, "vadd")
+            .Cases({"arith.subf", "arith.subi"}, "vsub")
+            .Cases({"arith.mulf", "arith.muli"}, "vmul")
+            .Cases({"arith.divf", "arith.divsi", "arith.divui"}, "vdiv")
             .Case("math.exp", "vexp")
             .Case("math.log", "vln")
             .Case("math.sqrt", "vsqrt")
             .Case("math.rsqrt", "vrsqrt")
             .Case("arith.select", "vsel")
-            .Cases("arith.maximumf", "arith.maxnumf", "arith.maxsi",
-                   "arith.maxui", "vmax")
-            .Cases("arith.minimumf", "arith.minnumf", "arith.minsi",
-                   "arith.minui", "vmin")
-            .Cases("arith.andi", "arith.ori", "arith.xori", "vadd")
-            .Cases("arith.cmpf", "arith.cmpi", "vsel")
-            .Cases("arith.extf", "arith.truncf", "arith.extsi", "arith.extui",
+            .Cases({"arith.maximumf", "arith.maxnumf", "arith.maxsi",
+                    "arith.maxui"},
+                   "vmax")
+            .Cases({"arith.minimumf", "arith.minnumf", "arith.minsi",
+                    "arith.minui"},
+                   "vmin")
+            .Cases({"arith.andi", "arith.ori", "arith.xori"}, "vadd")
+            .Cases({"arith.cmpf", "arith.cmpi"}, "vsel")
+            .Cases({"arith.extf", "arith.truncf", "arith.extsi", "arith.extui"},
                    "vadd")
-            .Cases("arith.trunci", "arith.sitofp", "arith.uitofp", "vadd")
-            .Cases("arith.fptosi", "arith.fptoui", "arith.index_cast", "vadd")
-            .Cases("arith.shli", "arith.shrsi", "arith.shrui", "vadd")
-            .Cases("arith.remsi", "arith.remui", "vdiv")
-            .Cases("math.absf", "math.absi", "vabs")
+            .Cases({"arith.trunci", "arith.sitofp", "arith.uitofp"}, "vadd")
+            .Cases({"arith.fptosi", "arith.fptoui", "arith.index_cast"}, "vadd")
+            .Cases({"arith.shli", "arith.shrsi", "arith.shrui"}, "vadd")
+            .Cases({"arith.remsi", "arith.remui"}, "vdiv")
+            .Cases({"math.absf", "math.absi"}, "vabs")
             .Case("arith.negf", "vneg")
             .Default("");
     std::string dtype =

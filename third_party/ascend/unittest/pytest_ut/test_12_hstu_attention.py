@@ -928,6 +928,7 @@ def test_hstu_attention_fwd(batch_size, max_seq_len, num_heads, attention_dim, d
         (2, 1024, 2, 32, torch.float32),
     ],
 )
+@pytest.mark.skip(reason="block pointer API removed upstream (9debefe441); use the tensor descriptor API")
 def test_hstu_attention_bwd(batch_size, max_seq_len, num_heads, attention_dim, data_type):
     np.random.seed(0)
     torch.manual_seed(0)

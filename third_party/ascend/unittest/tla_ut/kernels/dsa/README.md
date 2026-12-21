@@ -45,7 +45,7 @@ normal 输入，seed=1103。测量日期 2026-11-03，物理卡 7，编译目标
 | `HEADS` | `(128, 64, 32, 16)` | Q head 数 |
 | `SEED` | `1103` | 固定随机种子 |
 | `ACCURACY_FAMILIES` | 五种分布 | normal、uniform、peaked、duplicates、invalid；仅精度检测使用 |
-| `ACCURACY_OPERATOR` | `'tla'` | 精度检测对象：tla、ascendc、both |
+| `ACCURACY_OPERATOR` | `'tla'` | 精度检测对象：`tla`、`ascendc`、`both` |
 | `CORE_LIMIT` | `None` | 可选的 TLA 启动核数上限 |
 | `RUN_PERF` | `False` | 是否启用性能测试 |
 | `PERF_OPERATOR` | `'both'` | 性能比较对象 |

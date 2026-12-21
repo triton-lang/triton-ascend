@@ -75,15 +75,15 @@ TEST(PtrAnalysisAddress, IndependentExtensionsSurviveShapeAndSelect) {
   MLIRContext context;
   load(context);
   auto module = parseSourceString<ModuleOp>(R"mlir(module {
-    tt.func @chain(%base:!tt.ptr<i32,3>, %x:tensor<4xi32>, %y:tensor<4xi32>, %c:tensor<2x2xi1>) {
-      %p=tt.splat %base:!tt.ptr<i32,3> -> tensor<4x!tt.ptr<i32,3>>
-      %first=tt.addptr %p,%x:tensor<4x!tt.ptr<i32,3>>,tensor<4xi32>
-      %twice=tt.addptr %first,%y:tensor<4x!tt.ptr<i32,3>>,tensor<4xi32>
+    tt.func @chain(%base:!tt.ptr<i32, "constant">, %x:tensor<4xi32>, %y:tensor<4xi32>, %c:tensor<2x2xi1>) {
+      %p=tt.splat %base:!tt.ptr<i32, "constant"> -> tensor<4x!tt.ptr<i32, "constant">>
+      %first=tt.addptr %p,%x:tensor<4x!tt.ptr<i32, "constant">>,tensor<4xi32>
+      %twice=tt.addptr %first,%y:tensor<4x!tt.ptr<i32, "constant">>,tensor<4xi32>
       %sum=arith.addi %x,%y:tensor<4xi32>
-      %once=tt.addptr %p,%sum:tensor<4x!tt.ptr<i32,3>>,tensor<4xi32>
-      %a="tt.reshape"(%twice) {tag="twice"}:(tensor<4x!tt.ptr<i32,3>>) -> tensor<2x2x!tt.ptr<i32,3>>
-      %b="tt.reshape"(%once) {tag="once"}:(tensor<4x!tt.ptr<i32,3>>) -> tensor<2x2x!tt.ptr<i32,3>>
-      %s=arith.select %c,%a,%b {tag="selected"}:tensor<2x2xi1>,tensor<2x2x!tt.ptr<i32,3>>
+      %once=tt.addptr %p,%sum:tensor<4x!tt.ptr<i32, "constant">>,tensor<4xi32>
+      %a="tt.reshape"(%twice) {tag="twice"}:(tensor<4x!tt.ptr<i32, "constant">>) -> tensor<2x2x!tt.ptr<i32, "constant">>
+      %b="tt.reshape"(%once) {tag="once"}:(tensor<4x!tt.ptr<i32, "constant">>) -> tensor<2x2x!tt.ptr<i32, "constant">>
+      %s=arith.select %c,%a,%b {tag="selected"}:tensor<2x2xi1>,tensor<2x2x!tt.ptr<i32, "constant">>
       tt.return
     }})mlir",
                                             &context);
@@ -104,7 +104,7 @@ TEST(PtrAnalysisAddress, IndependentExtensionsSurviveShapeAndSelect) {
     ASSERT_TRUE(succeeded(info));
     EXPECT_TRUE(info->offsets.fullOffsets);
     EXPECT_FALSE(info->offsets.hasStructuredDecomposition());
-    EXPECT_EQ(info->getAddressSpace(), 3u);
+    EXPECT_EQ(info->getAddressSpace(), 4u);
     unsigned before = count(*module);
     ASSERT_TRUE(succeeded(analysis.analyze(tagged(f, name))));
     EXPECT_EQ(count(*module), before);
@@ -246,12 +246,12 @@ TEST(PtrAnalysisAddress,
   MLIRContext context;
   load(context);
   auto module = parseSourceString<ModuleOp>(R"mlir(module {
-    tt.func @bind(%base:!tt.ptr<i32,3>,%wrongspace:!tt.ptr<i32>,%wrongtype:!tt.ptr<i8,3>,%x:tensor<4xi32>,%other:i32) {
-      %p=tt.splat %base:!tt.ptr<i32,3> -> tensor<4x!tt.ptr<i32,3>>
-      %a=tt.addptr %p,%x:tensor<4x!tt.ptr<i32,3>>,tensor<4xi32>
+    tt.func @bind(%base:!tt.ptr<i32, "constant">,%wrongspace:!tt.ptr<i32>,%wrongtype:!tt.ptr<i8, "constant">,%x:tensor<4xi32>,%other:i32) {
+      %p=tt.splat %base:!tt.ptr<i32, "constant"> -> tensor<4x!tt.ptr<i32, "constant">>
+      %a=tt.addptr %p,%x:tensor<4x!tt.ptr<i32, "constant">>,tensor<4xi32>
       %n=arith.constant 16:i64
       %zero=arith.constant 0:i32
-      %block=tt.make_tensor_ptr %base,[%n],[%n],[%zero] {order=array<i32:0>}:!tt.ptr<tensor<4xi32>,3>
+      %block=tt.make_tensor_ptr %base,[%n],[%n],[%zero] {order=array<i32:0>}:!tt.ptr<tensor<4xi32>, "constant">
       tt.return
     }})mlir",
                                             &context);
@@ -447,13 +447,13 @@ TEST(PtrAnalysisAddress, OpaqueTensorBasePreservesLanesAndOffsetUnits) {
   MLIRContext context;
   load(context);
   auto module = parseSourceString<ModuleOp>(R"mlir(module {
-    tt.func @opaque(%raw:tensor<4x!tt.ptr<i32,3>>) {
-      %base="tt.reshape"(%raw) {tag="base"}:(tensor<4x!tt.ptr<i32,3>>) -> tensor<2x2x!tt.ptr<i32,3>>
+    tt.func @opaque(%raw:tensor<4x!tt.ptr<i32, "constant">>) {
+      %base="tt.reshape"(%raw) {tag="base"}:(tensor<4x!tt.ptr<i32, "constant">>) -> tensor<2x2x!tt.ptr<i32, "constant">>
       %r=tt.make_range {start=0:i32,end=4:i32}:tensor<4xi32>
       %offset="tt.reshape"(%r):(tensor<4xi32>) -> tensor<2x2xi32>
-      %shift=tt.addptr %base,%offset {tag="shift"}:tensor<2x2x!tt.ptr<i32,3>>,tensor<2x2xi32>
-      %slice=tensor.extract_slice %shift[0,1][2,1][1,1]:tensor<2x2x!tt.ptr<i32,3>> to tensor<2x1x!tt.ptr<i32,3>>
-      %cast=tt.bitcast %slice {tag="cast"}:tensor<2x1x!tt.ptr<i32,3>> -> tensor<2x1x!tt.ptr<i16,3>>
+      %shift=tt.addptr %base,%offset {tag="shift"}:tensor<2x2x!tt.ptr<i32, "constant">>,tensor<2x2xi32>
+      %slice=tensor.extract_slice %shift[0,1][2,1][1,1]:tensor<2x2x!tt.ptr<i32, "constant">> to tensor<2x1x!tt.ptr<i32, "constant">>
+      %cast=tt.bitcast %slice {tag="cast"}:tensor<2x1x!tt.ptr<i32, "constant">> -> tensor<2x1x!tt.ptr<i16, "constant">>
       tt.return
     }})mlir",
                                             &context);
@@ -474,7 +474,7 @@ TEST(PtrAnalysisAddress, OpaqueTensorBasePreservesLanesAndOffsetUnits) {
   ASSERT_TRUE(succeeded(cast));
   EXPECT_FALSE(cast->hasScalarBase());
   EXPECT_EQ(cast->getElementType(), b.getI16Type());
-  EXPECT_EQ(cast->getAddressSpace(), 3u);
+  EXPECT_EQ(cast->getAddressSpace(), 4u);
   auto baseCast = cast->base.getDefiningOp<triton::BitcastOp>();
   ASSERT_TRUE(baseCast);
   auto baseSlice = baseCast.getSrc().getDefiningOp<tensor::ExtractSliceOp>();

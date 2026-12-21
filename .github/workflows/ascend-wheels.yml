@@ -248,14 +248,13 @@ jobs:
           compiler, _ = _get_npucompiler_path()
           assert os.path.samefile(compiler, os.path.join(backend_dir, "bin", "bishengir-compile")), compiler
 
-          # Verify the TD build (wheels.Dockerfile TRITON_BUILD_TD=ON) bundled
-          # triton_dist next to triton. File-existence check only: importing
-          # triton_dist pulls runtime deps (torch/shmem) this pod may lack.
+          # wheels.Dockerfile keeps TRITON_BUILD_TD=OFF on this upgrade branch,
+          # so the wheel must not ship triton_dist.
           site_packages = os.path.dirname(os.path.dirname(triton.__file__))
           libshmem = os.path.join(site_packages, "triton_dist", "language",
                                   "extra", "libshmem_device.py")
           print("triton_dist libshmem_device:", libshmem)
-          assert os.path.isfile(libshmem), f"missing {libshmem}"
+          assert not os.path.isfile(libshmem), f"TD is OFF but found {libshmem}"
           PYEOF
           python3 -m pytest -s -v -n 4 --dist=loadfile \
             third_party/ascend/unittest/pytest_ut/test_01_vector_add.py \

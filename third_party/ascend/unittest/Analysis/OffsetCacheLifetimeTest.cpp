@@ -92,13 +92,8 @@ TEST(PointerBoundaryLifetime, ReleasesReplacedArguments) {
   ASSERT_EQ(activeProbe, nullptr);
   {
     activeProbe = &probe;
-<<<<<<< HEAD
     auto resetProbe = llvm::scope_exit([] { activeProbe = nullptr; });
-    replacePtrArguments(func, cache);
-=======
-    auto resetProbe = llvm::make_scope_exit([] { activeProbe = nullptr; });
     ASSERT_TRUE(succeeded(replacePtrArguments(func)));
->>>>>>> upstream/main
   }
 
   // Do not silently pass if the linker or MLIR allocation path stops routing

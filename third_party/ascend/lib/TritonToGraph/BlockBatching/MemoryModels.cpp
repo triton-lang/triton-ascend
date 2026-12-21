@@ -65,8 +65,9 @@ bool isBatchBoolToByteCast(Operation *op) {
   auto source =
       dyn_cast<triton::PointerType>(scalarType(cast.getSrc().getType()));
   auto result = dyn_cast<triton::PointerType>(scalarType(cast.getType()));
-  return source && result && source.getAddressSpace() == 1 &&
-         result.getAddressSpace() == 1 &&
+  return source && result &&
+         source.getAddressSpace() == triton::PtrAddrSpace::Global &&
+         result.getAddressSpace() == triton::PtrAddrSpace::Global &&
          source.getPointeeType().isInteger(1) &&
          result.getPointeeType().isInteger(8);
 }

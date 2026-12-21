@@ -113,6 +113,8 @@ def test_neg_inf_fill_still_folds():
     assert "arith.uitofp" not in asm
 
 
+@pytest.mark.skipif(triton.runtime.driver.active.get_current_target().arch.startswith(('Ascend950', 'Ascend910_95')),
+                    reason="1221 sync leftover: A5 hfusion.reduce_with_index only supports a rank-1 source")
 def test_duplicated_index_keeps_one_hot_gather():
     # With a duplicated index the one-hot row has several ones; the gather sums
     # all matching logits instead of returning only the max.

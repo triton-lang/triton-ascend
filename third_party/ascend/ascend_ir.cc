@@ -196,20 +196,14 @@ if not hasattr(_triton_ir.context, '__enter__'):
 
 } // namespace
 
-<<<<<<< HEAD
 void init_ascend_ir(py::module_ &&m) {
-  auto affineExprClass = py::class_<AffineExpr>(m, "affine_expr");
-=======
-void init_ascend_ir(py::module &&m) {
   m.def("get_overflow_check_loc", [](Location loc) {
     if (auto namedLoc = dyn_cast<NameLoc>(loc))
       return namedLoc.getChildLoc();
     return loc;
   });
 
-  auto affineExprClass =
-      py::class_<AffineExpr>(m, "affine_expr", py::module_local());
->>>>>>> upstream/main
+  auto affineExprClass = py::class_<AffineExpr>(m, "affine_expr");
   affineExprClass
       .def("__str__",
            [](AffineExpr self) {
@@ -492,13 +486,9 @@ void init_ascend_ir(py::module &&m) {
       "fundamental abstraction for describing data movement and "
       "computation placement in the Ascend NPU compiler.";
 
-<<<<<<< HEAD
   py::enum_<hivm::AddressSpace>(m, "AddressSpace")
-=======
-  py::enum_<hivm::AddressSpace>(m, "AddressSpace", py::module_local())
       .value("Zero", hivm::AddressSpace::Zero)
       .value("GM", hivm::AddressSpace::GM)
->>>>>>> upstream/main
       .value("L1", hivm::AddressSpace::L1)
       .value("L0A", hivm::AddressSpace::L0A)
       .value("L0B", hivm::AddressSpace::L0B)
@@ -590,12 +580,8 @@ void init_ascend_ir(py::module &&m) {
       .value("NORMAL_RELU", hivm::FixpipePreReluMode::NORMAL_RELU)
       .value("P_RELU", hivm::FixpipePreReluMode::P_RELU)
       .export_values();
-<<<<<<< HEAD
   py::enum_<hivm::DataLayout>(m, "DataLayout")
-=======
-  py::enum_<hivm::DataLayout>(m, "DataLayout", py::module_local())
       .value("ND", hivm::DataLayout::ND)
->>>>>>> upstream/main
       .value("nZ", hivm::DataLayout::nZ)
       .value("zN", hivm::DataLayout::zN)
       .value("Fractal", hivm::DataLayout::Fractal)
@@ -1094,17 +1080,11 @@ void init_ascend_ir(py::module &&m) {
       .def(
           "create_conv1d",
           [](AscendNPUIROpBuilder &self, Value input, Value weight,
-<<<<<<< HEAD
-             std::optional<py::object> bias, int64_t stride,
-             int64_t padding_size, int64_t dilation, int64_t groups,
-             Type output_type) -> Value {
-=======
              py::object bias, int64_t stride, py::object padding,
              int64_t dilation, int64_t groups, Type output_type) -> Value {
->>>>>>> upstream/main
             Value biasValue;
-            if (bias.has_value()) {
-              biasValue = py::cast<Value>(*bias);
+            if (!bias.is_none()) {
+              biasValue = py::cast<Value>(bias);
             } else {
               biasValue = Value();
             }
@@ -1113,16 +1093,17 @@ void init_ascend_ir(py::module &&m) {
             // padding = [pad_left, pad_right] or a uniform scalar.
             Attribute paddingAttr;
             if (py::isinstance<py::int_>(padding)) {
-              paddingAttr = builder.getI64IntegerAttr(padding.cast<int64_t>());
+              paddingAttr =
+                  builder.getI64IntegerAttr(py::cast<int64_t>(padding));
             } else {
-              py::sequence seq = padding.cast<py::sequence>();
+              py::sequence seq = py::cast<py::sequence>(padding);
               if (py::len(seq) != 2) {
                 throw std::invalid_argument(
                     "padding must be an integer or a 2-element sequence");
               }
               SmallVector<int32_t> values;
               for (auto item : seq)
-                values.push_back(item.cast<int32_t>());
+                values.push_back(py::cast<int32_t>(item));
               paddingAttr = builder.getDenseI32ArrayAttr(values);
             }
             auto strideAttr = builder.getI64IntegerAttr(stride);
@@ -1133,7 +1114,7 @@ void init_ascend_ir(py::module &&m) {
                 dilationAttr, groupsAttr);
             return op.getResult();
           },
-          py::arg("input"), py::arg("weight"), py::arg("bias"),
+          py::arg("input"), py::arg("weight"), py::arg("bias").none(),
           py::arg("stride"), py::arg("padding"), py::arg("dilation"),
           py::arg("groups"), py::arg("output_type"))
       // dot: D = A * B (+ C) with per-operand fractal (zN) flags; result type
@@ -1145,7 +1126,7 @@ void init_ascend_ir(py::module &&m) {
              bool fractalA, bool fractalB, bool fractalC) -> Value {
             Value cValue;
             if (!c.is_none()) {
-              cValue = c.cast<Value>();
+              cValue = py::cast<Value>(c);
             } else {
               cValue = Value();
             }
@@ -1155,7 +1136,7 @@ void init_ascend_ir(py::module &&m) {
                 builder.getBoolAttr(fractalB), builder.getBoolAttr(fractalC));
             return op.getResult();
           },
-          py::arg("a"), py::arg("b"), py::arg("c"), py::arg("fractal_a"),
+          py::arg("a"), py::arg("b"), py::arg("c").none(), py::arg("fractal_a"),
           py::arg("fractal_b"), py::arg("fractal_c"))
       // conv2d operation
       .def(

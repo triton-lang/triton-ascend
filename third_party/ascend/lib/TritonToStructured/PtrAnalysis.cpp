@@ -921,8 +921,8 @@ triton::AddPtrOp PtrState::createAddPtrOp(OpBuilder &builder, Location loc) {
 
         // The check above guarantees that only singleton axes move or are
         // removed, so the data's element order must be preserved.
-        dataTile = builder.create<triton::ReshapeOp>(
-            loc, permutedSizes, dataTile, /*allowReorder=*/false);
+        dataTile =
+            builder.create<triton::ReshapeOp>(loc, permutedSizes, dataTile);
       }
       dataTile =
           builder.create<triton::BroadcastOp>(loc, broadCastType, dataTile);

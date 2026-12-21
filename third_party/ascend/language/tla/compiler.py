@@ -49,16 +49,14 @@ def lower_for_backend(module, options):
     from triton.backends.ascend.compiler import _is_a5_target_arch
 
     features = ascend_ir.get_tla_kernel_features(module)
+    if features.requires_ascend950 and not _is_a5_target_arch(options.arch):
+        raise ValueError("TLA strided transfers, UB gather and scans require an Ascend 950 target")
     preload = features.pipeline_preload
     if preload is not None and not options.compile_on_register_based:
         raise ValueError("tla.pipeline requires a register-based Ascend target")
     extra = options.npuir_extra_options
     inferred = infer_sync_options(features, options.disable_auto_inject_block_sync, extra)
     lower_ttir(module, module.context)
-    if not _is_a5_target_arch(options.arch):
-        entry, = _kernel_entries(module)
-        if entry.get_str_attr("parallel_mode") == "mix_simd_simt":
-            raise ValueError("TLA strided transfers require an Ascend 950 target")
     if preload and preload_override(extra) is None:
         inferred += (f"--{_PRELOAD_OPTION}=true", )
     return inferred + extra

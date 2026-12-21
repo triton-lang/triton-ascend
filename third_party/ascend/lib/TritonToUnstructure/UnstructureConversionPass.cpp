@@ -993,26 +993,7 @@ LogicalResult UnstructuredMemAccessConverter<MemAccOpTy>::matchAndRewrite(
        (axisDiscreteMask && discreteSize > continuousSize) ||
        mixCompileDiscreteMask);
   bool rankWithinIndirectLoadStoreFastPathLimit = resultShape.size() <= 5;
-  bool preferHintedRowRead = false;
-  if constexpr (std::is_same_v<MemAccOpTy, triton::LoadOp>) {
-    preferHintedRowRead =
-        rank == 2 && !op.getMask() && !op.getIsVolatile() &&
-        structuredAxes.back() && !structuredAxes.front() &&
-        continuousSize % 32 == 0 &&
-        llvm::any_of(op->getUsers(), [](Operation *user) {
-          if (!isa<annotation::MarkOp>(user))
-            return false;
-          for (auto key : {"EnableL1Gather", "hivm.enable_l1_gather"}) {
-            if (user->hasAttrOfType<UnitAttr>(key))
-              return true;
-            if (auto attr = user->getAttrOfType<BoolAttr>(key);
-                attr && attr.getValue())
-              return true;
-          }
-          return false;
-        });
-  }
-  if (templateIndirectFastPathEnabled && !preferHintedRowRead &&
+  if (templateIndirectFastPathEnabled &&
       succeeded(tryRewriteIndirectFastPath(op, loc, srcPtr, ptrOffset,
                                            resultShape, rewriter))) {
     return success();

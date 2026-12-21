@@ -1,4 +1,4 @@
-// RUN: triton-opt %s | FileCheck %s
+// RUN: triton-opt %s --export-bishengir | FileCheck %s
 // CHECK-LABEL: func.func @batch_matmul
 // CHECK: %{{.*}} = linalg.batch_matmul ins(%{{.*}} : tensor<2x4x8xf32>, tensor<2x8x4xf32>)
 // CHECK-SAME: outs(%{{.*}} : tensor<2x4x4xf32>) -> tensor<2x4x4xf32>

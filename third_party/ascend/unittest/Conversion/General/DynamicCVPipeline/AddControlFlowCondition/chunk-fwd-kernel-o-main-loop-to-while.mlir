@@ -407,7 +407,7 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">, ssbuffer.inse
         %subview_22 = memref.subview %alloc_20[0, 0] [128, %58] [1, 1] {ssbuffer.block_id = 3 : i32} : memref<128x128xbf16> to memref<128x?xbf16, strided<[128, 1]>>
         memref.copy %subview_21, %subview_22 {ssbuffer.block_id = 3 : i32} : memref<128x?xbf16, strided<[128, 1], offset: ?>> to memref<128x?xbf16, strided<[128, 1]>>
         %60 = bufferization.to_tensor %alloc_20 restrict writable {ssbuffer.block_id = 3 : i32} : memref<128x128xbf16> to tensor<128x128xbf16>
-        %61 = linalg.matmul {indexing_maps = [affine_map<(d0, d1, d2) -> (d0, d2)>, affine_map<(d0, d1, d2) -> (d2, d1)>, affine_map<(d0, d1, d2) -> (d0, d1)>], input_precision = "ieee", ssbuffer.block_id = 3 : i32, ssbuffer.loop_carried_l0c} ins(%53, %60 : tensor<64x128xbf16>, tensor<128x128xbf16>) outs(%1 : tensor<64x128xf32>) -> tensor<64x128xf32>
+        %61 = linalg.matmul indexing_maps = [affine_map<(d0, d1, d2) -> (d0, d2)>, affine_map<(d0, d1, d2) -> (d2, d1)>, affine_map<(d0, d1, d2) -> (d0, d1)>] {input_precision = "ieee", ssbuffer.block_id = 3 : i32, ssbuffer.loop_carried_l0c} ins(%53, %60 : tensor<64x128xbf16>, tensor<128x128xbf16>) outs(%1 : tensor<64x128xf32>) -> tensor<64x128xf32>
         scf.if %33 {
           hivm.hir.sync_block_wait {ssbuffer.analyze_flag_id, ssbuffer.block_id = 3 : i32, ssbuffer.transfer_id = 2 : i32}[<CUBE>, <PIPE_V>, <PIPE_FIX>] flag = 2
         } else {
@@ -434,7 +434,7 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">, ssbuffer.inse
         %62 = bufferization.to_tensor %alloc_24 restrict writable {ssbuffer.block_id = 5 : i32} : memref<64x128xbf16> to tensor<64x128xbf16>
         %63 = tensor.empty() {ssbuffer.block_id = 5 : i32} : tensor<128x64xbf16>
         %transposed = linalg.transpose ins(%62 : tensor<64x128xbf16>) outs(%63 : tensor<128x64xbf16>) permutation = [1, 0]  {implicit_load_permute, ssbuffer.block_id = 5 : i32}
-        %64 = linalg.matmul {indexing_maps = [affine_map<(d0, d1, d2) -> (d0, d2)>, affine_map<(d0, d1, d2) -> (d2, d1)>, affine_map<(d0, d1, d2) -> (d0, d1)>], input_precision = "ieee", ssbuffer.block_id = 5 : i32, ssbuffer.loop_carried_l0c} ins(%53, %transposed : tensor<64x128xbf16>, tensor<128x64xbf16>) outs(%3 : tensor<64x64xf32>) -> tensor<64x64xf32>
+        %64 = linalg.matmul indexing_maps = [affine_map<(d0, d1, d2) -> (d0, d2)>, affine_map<(d0, d1, d2) -> (d2, d1)>, affine_map<(d0, d1, d2) -> (d0, d1)>] {input_precision = "ieee", ssbuffer.block_id = 5 : i32, ssbuffer.loop_carried_l0c} ins(%53, %transposed : tensor<64x128xbf16>, tensor<128x64xbf16>) outs(%3 : tensor<64x64xf32>) -> tensor<64x64xf32>
         scf.if %33 {
           hivm.hir.sync_block_wait {ssbuffer.analyze_flag_id, ssbuffer.block_id = 5 : i32, ssbuffer.transfer_id = 1 : i32}[<CUBE>, <PIPE_V>, <PIPE_FIX>] flag = 1
         } else {
@@ -477,7 +477,7 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">, ssbuffer.inse
           %71 = bufferization.to_tensor %memspacecast restrict writable {ssbuffer.block_id = 7 : i32, ssbuffer.transfer_id = 0 : i32} : memref<64x64xbf16> to tensor<64x64xbf16>
           scf.yield %71 : tensor<64x64xbf16>
         } {ssbuffer.block_id = 7 : i32, ssbuffer.crossCoreDeps = [0 : i32, 0 : i32], ssbuffer.cross_buffer = 1 : i32, ssbuffer.transfer_id = 0 : i32}
-        %69 = linalg.matmul {indexing_maps = [affine_map<(d0, d1, d2) -> (d0, d2)>, affine_map<(d0, d1, d2) -> (d2, d1)>, affine_map<(d0, d1, d2) -> (d0, d1)>], input_precision = "ieee", ssbuffer.block_id = 7 : i32, ssbuffer.loop_carried_l0c} ins(%68, %67 : tensor<64x64xbf16>, tensor<64x128xbf16>) outs(%1 : tensor<64x128xf32>) -> tensor<64x128xf32>
+        %69 = linalg.matmul indexing_maps = [affine_map<(d0, d1, d2) -> (d0, d2)>, affine_map<(d0, d1, d2) -> (d2, d1)>, affine_map<(d0, d1, d2) -> (d0, d1)>] {input_precision = "ieee", ssbuffer.block_id = 7 : i32, ssbuffer.loop_carried_l0c} ins(%68, %67 : tensor<64x64xbf16>, tensor<64x128xbf16>) outs(%1 : tensor<64x128xf32>) -> tensor<64x128xf32>
         scf.if %33 {
           hivm.hir.sync_block_wait {ssbuffer.analyze_flag_id, ssbuffer.block_id = 7 : i32, ssbuffer.transfer_id = 3 : i32}[<CUBE>, <PIPE_V>, <PIPE_FIX>] flag = 3
         } else {

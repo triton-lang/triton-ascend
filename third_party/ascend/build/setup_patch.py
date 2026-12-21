@@ -175,7 +175,6 @@ def get_triton_ascend_patch_file():
         "python/triton/compiler/code_generator.py",
         "python/triton/compiler/compiler.py",
         "python/triton/compiler/errors.py",
-        "python/triton/extension/buffer/src/buffer_ir.cc",
         "python/triton/language/__init__.py",
         "python/triton/language/core.py",
         "python/triton/language/math.py",

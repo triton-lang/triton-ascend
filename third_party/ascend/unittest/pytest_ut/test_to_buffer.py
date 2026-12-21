@@ -83,5 +83,5 @@ def test_to_buffer_after_if(take_first, dtype):
     selector = torch.tensor(int(take_first), dtype=torch.int32, device="npu")
     kernel = _to_buffer_after_if[(1, )](x, y, output, selector, BLOCK=64)
     torch.testing.assert_close(output, x if take_first else y, rtol=0, atol=0)
-    assert "bufferization.to_memref " in kernel.asm["ttadapter"]
+    assert "hfusion.to_buffer " in kernel.asm["ttadapter"]
     assert "bufferization.to_buffer " not in kernel.asm["ttadapter"]

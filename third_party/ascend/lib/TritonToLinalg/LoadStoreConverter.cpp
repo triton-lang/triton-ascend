@@ -960,7 +960,7 @@ AtomicRMWConverter::matchAndRewrite(triton::AtomicRMWOp op, OpAdaptor adaptor,
       inputType = MemRefType::get(tensorType.getShape(),
                                   tensorType.getElementType(), layout);
     }
-    return rewriter.create<bufferization::ToMemrefOp>(loc, inputType, inputVal);
+    return rewriter.create<bufferization::ToBufferOp>(loc, inputType, inputVal);
   };
   auto inputMemref = getInputMemref();
   auto inputMemrefType = cast<MemRefType>(inputMemref.getType());
@@ -1048,7 +1048,7 @@ AtomicRMWConverter::matchAndRewrite(triton::AtomicRMWOp op, OpAdaptor adaptor,
       MemRefType maskTypeM =
           MemRefType::get(maskTypeT.getShape(), maskTypeT.getElementType());
       memrefMask =
-          rewriter.create<bufferization::ToMemrefOp>(loc, maskTypeM, mask);
+          rewriter.create<bufferization::ToBufferOp>(loc, maskTypeM, mask);
     }
     rewriter.create<hfusion::AtomicXchgOp>(op.getLoc(), TypeRange(),
                                            inputMemref, dstMemref, memrefMask);

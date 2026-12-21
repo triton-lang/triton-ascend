@@ -3017,11 +3017,24 @@ def vsstb(src, dst, stride, mask=None, update=False, _semantic=None):
 
 
 @builtin
-def vmod(lhs, rhs, _semantic=None) -> vector:
+def vmod(lhs, rhs, mask=None, _semantic=None) -> vector:
     """
-    Elementwise integer modulo (``ave.hir.vmod``) under an all-true mask.
+    Compute signed integer remainders (``ave.hir.vmod``).
+
+    The quotient is truncated toward zero, so the remainder of -10
+    divided by 3 is -1. Inactive lanes return zero.
+
+    :param lhs: Dividend vector with 128 int16, 64 int32 or 64 int64 lanes.
+    :param rhs: Divisor vector with the same dtype and lane count as
+        ``lhs``. Active divisors must be nonzero.
+    :param mask: Optional predicate with one ``i1`` per lane. By default
+        all lanes are active.
+    :return: Remainder vector with the same type as ``lhs``.
     """
-    return _binary("mod", lhs, rhs, _semantic)
+    _require_vector(lhs, "lhs")
+    if lhs.dtype not in (tl.int16, tl.int32, tl.int64) or lhs.type.lanes != _lanes_for(_elem_tag(lhs.dtype)):
+        raise ValueError("vmod requires 128 int16, 64 int32 or 64 int64 lanes")
+    return _binary("mod", lhs, rhs, _semantic, mask=_unwrap_if_constexpr(mask))
 
 
 @builtin

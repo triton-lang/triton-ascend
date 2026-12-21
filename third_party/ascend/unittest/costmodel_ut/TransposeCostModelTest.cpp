@@ -10,11 +10,13 @@
 #include "mlir/Parser/Parser.h"
 
 #include "llvm/Support/Error.h"
+#include "llvm/Support/MemoryBuffer.h"
 #include <gtest/gtest.h>
 
 namespace {
 
 using mlir::ascend::analyzeSimdSimtCandidates;
+using mlir::ascend::evaluateTransposeSequence;
 using mlir::ascend::evaluateTransposeWorkload;
 using mlir::ascend::HardwareProfile;
 using mlir::ascend::isVerifiedSimdCubeDotRhsTarget;
@@ -36,6 +38,7 @@ using mlir::ascend::StagePartitionerOptions;
 using mlir::ascend::StageScheduleKind;
 using mlir::ascend::StageWorkloadAnalysis;
 using mlir::ascend::TransposePricingMode;
+using mlir::ascend::TransposeSequenceInput;
 using mlir::ascend::TransposeWorkload;
 
 HardwareProfile makeTransposeProfile(bool verifiedCubeDotRhsAbsorption = true) {
@@ -1075,6 +1078,446 @@ TEST(TransposeCostModelTest,
     EXPECT_NE(err.find("not compatible with actual target"), std::string::npos)
         << err;
   }
+}
+
+static std::shared_ptr<mlir::ascend::TransposeProfile> testCalibration() {
+  auto p = std::make_shared<mlir::ascend::TransposeProfile>();
+  p->systemMHz = 1000;
+  p->simtMHz = 2000;
+  p->applySingle = true;
+  p->fusedFixed = 10;
+  p->fusedSlope = 1;
+  p->gatherFixed = 5;
+  p->gatherStride = 1;
+  p->gatherUnaligned = 2;
+  p->copyFixed = 7;
+  p->copyRow = 1;
+  p->w4Fixed = 20;
+  p->w4Pair = 3;
+  p->w1Fixed = 10;
+  p->w1Pair = 2;
+  p->w1Inactive = 1;
+  p->w1Bandwidth = 2;
+  p->w1Tail = 1;
+  p->groupKnee = 4;
+  return p;
+}
+
+static TransposeWorkload fusedWork() {
+  TransposeWorkload t;
+  t.hasStaticGeometry = true;
+  t.inputShape = {4, 128};
+  t.order = {1, 0};
+  t.elementBits = 32;
+  t.logicalElements = 512;
+  t.legacyInnermostExtent = 128;
+  t.sourceType = t.outputType = "f16";
+  t.transposeType = "f32";
+  t.inputDivisibility = t.outputDivisibility = 16;
+  t.layout = mlir::ascend::TransposeLayout::DynamicMaskedTrunc;
+  t.truncSegment = 512;
+  t.truncElementBits = 16;
+  return t;
+}
+
+TEST(TransposeCostModelTest, FusedTruncOwnedExactlyOnceOnlyOnAppliedSimd) {
+  mlir::MLIRContext context;
+  mlir::OwningOpRef<mlir::ModuleOp> mod;
+  StagePartition part;
+  ASSERT_NO_FATAL_FAILURE(analyzeSingleStageFromIR(R"mlir(
+    module {
+      func.func @kernel(%x: tensor<4x128xf16>, %z: tensor<128x4xf32>) {
+        %a = arith.extf %x : tensor<4x128xf16> to tensor<4x128xf32>
+        %b = tt.trans %a {order = array<i32: 1, 0>} : tensor<4x128xf32> -> tensor<128x4xf32>
+        %c = arith.truncf %b : tensor<128x4xf32> to tensor<128x4xf16>
+        %d = arith.truncf %z : tensor<128x4xf32> to tensor<128x4xf16>
+        return
+      }
+    }
+  )mlir",
+                                                   context, mod, part));
+  auto &work = part.stages.front().workload;
+  ASSERT_EQ(work.transposeWorkloads.size(), 1u);
+  ASSERT_EQ(work.operationCounts["convert.cast"][512], 3);
+  // Inject a proved address class to isolate stage accounting from extraction.
+  work.transposeWorkloads.front() = fusedWork();
+  auto hw = makeTransposeProfile();
+  auto baseline = StageCostEvaluator().evaluate(part, hw);
+  ASSERT_TRUE(bool(baseline)) << llvm::toString(baseline.takeError());
+  auto p = testCalibration();
+  hw.transposeProfile = p;
+  // Exercise the applied pair and its exact fallback ledger.
+  hw.logicalProgramCountHint = hw.physicalCoreCountHint = 56;
+  p->applyFusedAndW1 = true;
+  auto model = StageCostEvaluator().evaluate(part, hw);
+  ASSERT_TRUE(bool(model)) << llvm::toString(model.takeError());
+  for (StageMode mode : {StageMode::SIMD, StageMode::SIMT}) {
+    auto *before = findImpl(*baseline, mode);
+    auto *after = findImpl(*model, mode);
+    ASSERT_NE(before, nullptr);
+    ASSERT_NE(after, nullptr);
+    const auto &a = before->resources;
+    const auto &b = after->resources;
+    ASSERT_EQ(b.transposeQuotes.size(), 1u);
+    if (mode == StageMode::SIMD) {
+      EXPECT_TRUE(b.transposeQuotes[0].ownsTrunc);
+      EXPECT_DOUBLE_EQ(b.transpose, 394);
+      EXPECT_NEAR(a.compute - a.transpose - (b.compute - b.transpose), 4, 1e-8);
+      EXPECT_NEAR(a.issue - b.issue, (1024.0 + 4) / 4, 1e-8);
+    } else {
+      EXPECT_TRUE(b.transposeQuotes[0].applied);
+      EXPECT_FALSE(b.transposeQuotes[0].ownsTrunc);
+      EXPECT_NEAR(a.compute - a.transpose, b.compute - b.transpose, 1e-8);
+      EXPECT_NEAR(a.issue - b.issue,
+                  (65536.0 / hw.simt.issueWidth) /
+                      hw.simt.issueOperationsPerCycle,
+                  1e-8);
+    }
+  }
+  EXPECT_EQ(work.operationCounts["convert.cast"][512], 3);
+  work.operationCounts["f32.add"][512] = 7;
+  auto extra = StageCostEvaluator().evaluate(part, hw);
+  ASSERT_TRUE(bool(extra)) << llvm::toString(extra.takeError());
+  const auto &extraSimd = findImpl(*extra, StageMode::SIMD)->resources;
+  const auto &origSimd = findImpl(*model, StageMode::SIMD)->resources;
+  EXPECT_DOUBLE_EQ(extraSimd.transpose, origSimd.transpose);
+  EXPECT_GT(extraSimd.compute, origSimd.compute);
+  work.operationCounts.erase("f32.add");
+  p->applyFusedAndW1 = false;
+  auto disabled = StageCostEvaluator().evaluate(part, hw);
+  ASSERT_TRUE(bool(disabled)) << llvm::toString(disabled.takeError());
+  const auto &simd = findImpl(*disabled, StageMode::SIMD)->resources;
+  const auto &old = findImpl(*baseline, StageMode::SIMD)->resources;
+  EXPECT_DOUBLE_EQ(simd.compute, old.compute);
+  EXPECT_DOUBLE_EQ(simd.issue, old.issue);
+  p->applyFusedAndW1 = true;
+  work.transposeWorkloads.front().truncSegment = 1;
+  auto mismatch = StageCostEvaluator().evaluate(part, hw);
+  ASSERT_TRUE(bool(mismatch)) << llvm::toString(mismatch.takeError());
+  const auto &guard = findImpl(*mismatch, StageMode::SIMD)->resources;
+  EXPECT_DOUBLE_EQ(guard.compute, old.compute);
+  EXPECT_DOUBLE_EQ(guard.issue, old.issue);
+}
+
+TEST(TransposeCostModelTest,
+     GeneralPricingLeavesBothFusedCompetitorsUnchanged) {
+  auto hw = makeTransposeProfile();
+  auto p = testCalibration();
+  hw.transposeProfile = p;
+  hw.logicalProgramCountHint = hw.physicalCoreCountHint = 56;
+  auto t = fusedWork();
+  for (auto y : {64, 128, 256}) {
+    t.inputShape[1] = t.legacyInnermostExtent = y;
+    t.logicalElements = t.truncSegment = 4 * y;
+    for (auto mode : {StageMode::SIMD, StageMode::SIMT}) {
+      const auto &profile = mode == StageMode::SIMD ? hw.simd : hw.simt;
+      auto legacy = evaluateTransposeWorkload(t, profile, mode);
+      auto cost = evaluateTransposeWorkload(t, profile, mode, false, 1, &hw);
+      EXPECT_EQ(cost.pricingMode,
+                TransposePricingMode::LegacyMaterializedFallback);
+      EXPECT_DOUBLE_EQ(cost.tTransposeSystemCycles,
+                       legacy.tTransposeSystemCycles);
+      EXPECT_DOUBLE_EQ(cost.issueWorkElements, legacy.issueWorkElements);
+      if (mode == StageMode::SIMT && y == 64) {
+        EXPECT_FALSE(cost.quote);
+        continue;
+      }
+      ASSERT_TRUE(cost.quote);
+      EXPECT_GT(cost.quote->systemCycles, 0);
+      EXPECT_FALSE(cost.quote->applied);
+      EXPECT_FALSE(cost.quote->ownsTrunc);
+    }
+  }
+}
+
+TEST(TransposeCostModelTest, GroupTimeIsNotMultipliedTwiceOrExtrapolated) {
+  auto hw = makeTransposeProfile();
+  auto p = testCalibration();
+  hw.transposeProfile = p;
+  hw.physicalCoreCountHint = 56;
+  hw.logicalProgramCountHint = 1024;
+  auto t = fusedWork();
+  auto eval = [&](int64_t f) {
+    return evaluateTransposeWorkload(t, hw.simt, StageMode::SIMT, true, f, &hw);
+  };
+  auto shadow = eval(16);
+  ASSERT_TRUE(shadow.quote);
+  EXPECT_FALSE(shadow.quote->applied);
+  EXPECT_EQ(shadow.pricingMode,
+            TransposePricingMode::LegacyMaterializedFallback);
+  p->applyFusedAndW1 = true;
+  auto enabled = eval(16);
+  ASSERT_TRUE(enabled.quote);
+  EXPECT_EQ(enabled.quote->programsPerSlot, 19);
+  EXPECT_DOUBLE_EQ(enabled.quote->fullCycles, 325);
+  EXPECT_DOUBLE_EQ(enabled.quote->tailCycles, 123.5);
+  EXPECT_DOUBLE_EQ(enabled.quote->systemCycles, (325 + 123.5) / 2);
+  EXPECT_DOUBLE_EQ(enabled.tTransposeSystemCycles * 16,
+                   enabled.quote->systemCycles);
+  EXPECT_EQ(enabled.quote->lastSlotPrograms, 17);
+  EXPECT_DOUBLE_EQ(enabled.quote->lastSlotMeanCycles, (325 + 92.5) / 2);
+  EXPECT_FALSE(eval(32).quote);
+  hw.logicalProgramCountHint = 56;
+  EXPECT_FALSE(eval(4).quote);
+  hw.baseSimtWarpCount = 2;
+  EXPECT_FALSE(eval(1).quote);
+  hw.baseSimtWarpCount = 1;
+  t.elementBits = 16;
+  EXPECT_FALSE(eval(1).quote);
+  t.elementBits = 32;
+  t.legacyFallbackElementsOverride = 10;
+  EXPECT_FALSE(eval(1).quote);
+  t = fusedWork();
+  t.logicalElements = 1024;
+  t.inputShape[1] = 256;
+  EXPECT_TRUE(eval(1).quote);
+  EXPECT_FALSE(eval(16).quote);
+  TransposeSequenceInput seq;
+  seq.fullGroupCount = 1;
+  seq.fullGroupFactor = 16;
+  seq.fullGroupTTransposeSystemCycles = 256;
+  seq.verifiedSingleGroup = true;
+  EXPECT_TRUE(evaluateTransposeSequence(seq).applicable);
+  seq.tailActivePrograms = 3;
+  EXPECT_FALSE(evaluateTransposeSequence(seq).applicable);
+  seq.fullGroupCount = 2;
+  seq.tailActivePrograms = 0;
+  EXPECT_FALSE(evaluateTransposeSequence(seq).applicable);
+}
+
+TEST(TransposeCostModelTest, ByteSegmentsAndOuterLoopsKeepLayoutGuards) {
+  auto hw = makeTransposeProfile();
+  auto profile = testCalibration();
+  profile->copyLoop = 3;
+  hw.baseSimtWarpCount = 4;
+  hw.transposeProfile = profile;
+  TransposeWorkload t;
+  t.hasStaticGeometry = true;
+  t.inputDivisibility = t.outputDivisibility = 16;
+  t.sourceType = t.transposeType = t.outputType = "f32";
+  t.elementBits = 32;
+  t.layout = mlir::ascend::TransposeLayout::Dense;
+  t.inputShape = {96, 32};
+  t.order = {1, 0};
+  t.logicalElements = 3072;
+  auto eval = [&]() {
+    return evaluateTransposeWorkload(t, hw.simd, StageMode::SIMD, true, 1, &hw);
+  };
+  ASSERT_TRUE(eval().quote);
+  EXPECT_DOUBLE_EQ(eval().quote->systemCycles, 3077);
+  t.layout = mlir::ascend::TransposeLayout::DenseRows;
+  EXPECT_FALSE(eval().quote);
+  t.layout = mlir::ascend::TransposeLayout::Dense;
+  t.sourceType = t.transposeType = t.outputType = "bf16";
+  t.elementBits = 16;
+  ASSERT_TRUE(eval().quote);
+  EXPECT_DOUBLE_EQ(eval().quote->systemCycles, 1541);
+  EXPECT_EQ(eval().quote->outputRowBytes, 192);
+  t.outputType = "f16";
+  EXPECT_FALSE(eval().quote);
+  t.sourceType = t.transposeType = t.outputType = "f32";
+  t.elementBits = 32;
+  t.inputShape = {2, 5, 8, 16};
+  t.order = {0, 2, 1, 3};
+  t.logicalElements = 1280;
+  ASSERT_TRUE(eval().quote);
+  EXPECT_DOUBLE_EQ(eval().quote->systemCycles, 135);
+  t.inputShape.back() = 32;
+  t.logicalElements *= 2;
+  EXPECT_FALSE(eval().quote);
+}
+
+TEST(TransposeCostModelTest, BarrierGroupsRejectPartialSlotsAndMixedWidths) {
+  auto hw = makeTransposeProfile();
+  auto profile = testCalibration();
+  profile->barFixed = 10;
+  profile->barSlope = 2;
+  profile->barWarp = 5;
+  profile->parallelSlope = 3;
+  hw.transposeProfile = profile;
+  hw.logicalProgramCountHint = 448;
+  hw.physicalCoreCountHint = 56;
+  hw.baseSimtWarpCount = 4;
+  TransposeWorkload t;
+  t.hasStaticGeometry = true;
+  t.inputDivisibility = t.outputDivisibility = 16;
+  t.sourceType = t.transposeType = t.outputType = "f32";
+  t.elementBits = 32;
+  t.layout = mlir::ascend::TransposeLayout::Dense;
+  t.inputShape = {128, 16};
+  t.order = {1, 0};
+  t.logicalElements = 2048;
+  auto eval = [&](int f) {
+    return evaluateTransposeWorkload(t, hw.simd, StageMode::SIMT, true, f, &hw);
+  };
+  ASSERT_TRUE(eval(4).quote);
+  EXPECT_DOUBLE_EQ(eval(4).quote->systemCycles, 242);
+  EXPECT_EQ(eval(4).quote->internalBarriers, 1);
+  hw.logicalProgramCountHint = 447;
+  EXPECT_FALSE(eval(4).quote);
+  hw.logicalProgramCountHint = 392;
+  EXPECT_FALSE(eval(4).quote);
+  hw.logicalProgramCountHint = 448;
+  t.inputShape = {2, 8, 32};
+  t.order = {0, 2, 1};
+  t.logicalElements = 512;
+  ASSERT_TRUE(eval(1).quote);
+  EXPECT_DOUBLE_EQ(eval(1).quote->systemCycles, 16);
+  EXPECT_FALSE(eval(4).quote);
+  hw.baseSimtWarpCount = 2;
+  t.inputShape = {8, 64};
+  t.order = {1, 0};
+  t.layout = mlir::ascend::TransposeLayout::StridedHalf;
+  t.inputDivisibility = 8;
+  t.outputDivisibility = 2;
+  t.elementBits = 16;
+  t.sourceType = t.transposeType = t.outputType = "f16";
+  ASSERT_TRUE(eval(2).quote);
+  EXPECT_DOUBLE_EQ(eval(2).quote->systemCycles, 79);
+  EXPECT_DOUBLE_EQ(eval(2).tTransposeSystemCycles, 39.5);
+  t.sourceType = "bf16";
+  EXPECT_FALSE(eval(2).quote);
+}
+
+TEST(TransposeCostModelTest, DensePriceDependsOnLayoutNotPeripheralWork) {
+  auto hw = makeTransposeProfile();
+  hw.baseSimtWarpCount = 4;
+  hw.transposeProfile = testCalibration();
+  TransposeWorkload t;
+  t.hasStaticGeometry = true;
+  t.sourceType = t.transposeType = t.outputType = "f32";
+  t.inputDivisibility = t.outputDivisibility = 16;
+  t.elementBits = 32;
+  t.layout = mlir::ascend::TransposeLayout::Dense;
+  t.inputShape = {64, 32};
+  t.order = {1, 0};
+  t.logicalElements = 2048;
+  auto eval = [&](StageMode mode) {
+    return evaluateTransposeWorkload(t, hw.simd, mode, true, 1, &hw);
+  };
+  EXPECT_DOUBLE_EQ(eval(StageMode::SIMD).tTransposeSystemCycles, 2053);
+  EXPECT_DOUBLE_EQ(eval(StageMode::SIMT).tTransposeSystemCycles, 34);
+  auto flat = t;
+  for (int w : {1, 2, 4}) {
+    hw.baseSimtWarpCount = w;
+    for (auto layout : {mlir::ascend::TransposeLayout::Dense,
+                        mlir::ascend::TransposeLayout::DenseRows}) {
+      t.layout = layout;
+      EXPECT_DOUBLE_EQ(eval(StageMode::SIMD).tTransposeSystemCycles, 2053);
+    }
+    EXPECT_FALSE(t.canMergeWith(flat));
+    EXPECT_FALSE(eval(StageMode::SIMT).quote);
+    EXPECT_FALSE(
+        evaluateTransposeWorkload(t, hw.simd, StageMode::SIMD, true, 2, &hw)
+            .quote);
+  }
+  t.inputDivisibility = 8;
+  EXPECT_FALSE(eval(StageMode::SIMD).quote);
+  t = flat;
+  t.count = 17;
+  auto repeated = eval(StageMode::SIMD);
+  ASSERT_TRUE(repeated.quote);
+  EXPECT_DOUBLE_EQ(repeated.quote->systemCycles, 2053);
+  t.count = 1;
+  auto other = t;
+  t.outputDivisibility = 2;
+  EXPECT_FALSE(t.canMergeWith(other));
+  EXPECT_FALSE(eval(StageMode::SIMD).quote);
+  t = other;
+  t.inputShape = {12, 32};
+  t.logicalElements = 384;
+  EXPECT_DOUBLE_EQ(eval(StageMode::SIMD).tTransposeSystemCycles, 453);
+  t.inputShape = {2, 12, 16};
+  t.order = {1, 0, 2};
+  EXPECT_DOUBLE_EQ(eval(StageMode::SIMD).tTransposeSystemCycles, 31);
+  t.order = {0, 2, 1};
+  EXPECT_FALSE(eval(StageMode::SIMD).quote);
+  llvm::json::Object incomplete{{"version", 1},
+                                {"target", "Ascend950PR_9579"},
+                                {"apply_single", true},
+                                {"apply_w1", false}};
+  EXPECT_FALSE(mlir::ascend::readTransposeProfile(nullptr, 1000));
+  EXPECT_FALSE(mlir::ascend::readTransposeProfile(&incomplete, 1000));
+}
+
+TEST(TransposeCostModelTest,
+     Scatter32UsesLockedRatesAndRejectsOtherMechanisms) {
+  auto buffer = llvm::MemoryBuffer::getFile(
+      TRITON_ASCEND_950PR_SIMD_SIMT_TEST_PROFILE_PATH);
+  ASSERT_TRUE(bool(buffer));
+  auto value = llvm::json::parse((*buffer)->getBuffer());
+  ASSERT_TRUE(bool(value)) << llvm::toString(value.takeError());
+  auto *object = value->getAsObject()->getObject("transpose_physical");
+  auto hw = makeTransposeProfile();
+  hw.transposeProfile = mlir::ascend::readTransposeProfile(object, 1000);
+  ASSERT_TRUE(hw.transposeProfile && hw.transposeProfile->applyFusedAndW1);
+  hw.physicalCoreCountHint = 56;
+  hw.logicalProgramCountHint = 1024;
+  auto t = fusedWork();
+  auto quote = [&](int64_t x, int64_t y, int64_t f) {
+    t.inputShape = {x, y};
+    t.logicalElements = x * y;
+    return evaluateTransposeWorkload(t, hw.simt, StageMode::SIMT, false, f, &hw)
+        .quote;
+  };
+  auto q = quote(4, 128, 4);
+  ASSERT_TRUE(q);
+  EXPECT_NEAR(q->fullCycles, 279.414, 0.001);
+  EXPECT_NEAR(q->tailCycles, 247.730, 0.01);
+  EXPECT_NEAR(quote(4, 128, 1)->systemCycles, 151.900, 0.001);
+  EXPECT_EQ(q->lastSlotPrograms, 17);
+  EXPECT_EQ(q->programsPerSlot, 19);
+  EXPECT_FALSE(quote(4, 64, 1));
+  EXPECT_FALSE(quote(4, 128, 32));
+  EXPECT_FALSE(quote(4, 256, 16));
+  EXPECT_FALSE(quote(4, 128, 64));
+
+  t.layout = mlir::ascend::TransposeLayout::StridedHalf;
+  t.outputDivisibility = 2;
+  t.elementBits = 16;
+  t.truncElementBits = t.truncSegment = 0;
+  for (auto type : {"f16", "bf16"}) {
+    t.sourceType = t.transposeType = t.outputType = type;
+    EXPECT_TRUE(quote(2, 256, 16));
+    EXPECT_TRUE(quote(4, 256, 8));
+    EXPECT_FALSE(quote(8, 64, 4));
+    EXPECT_FALSE(quote(16, 32, 4));
+    EXPECT_FALSE(quote(2, 512, 1));
+    EXPECT_FALSE(quote(4, 128, 3));
+  }
+  t.outputType = "f32";
+  EXPECT_FALSE(quote(4, 128, 1));
+  object->erase("w1_tail_ticks");
+  EXPECT_FALSE(mlir::ascend::readTransposeProfile(object, 1000));
+}
+
+TEST(TransposeCostModelTest, MissingLegalPriceRejectsTheWholePair) {
+  mlir::ascend::StageCostModelSummary summary;
+  summary.allSimd.legal = summary.allSimt.legal = true;
+  summary.allSimtFactorPlans[1].legal = true;
+  auto &stage = summary.stages.emplace_back();
+  stage.workload.transposeWorkloads.push_back(fusedWork());
+  for (auto mode : {StageMode::SIMD, StageMode::SIMT}) {
+    auto &cost = stage.implementations.emplace_back();
+    cost.implementation.mode = mode;
+    auto &q = cost.resources.transposeQuotes.emplace_back();
+    q.factor = 1;
+    q.programsPerSlot = 74;
+    q.family = mode == StageMode::SIMD ? "fused_short" : "w1_b16";
+    q.fullCycles = 10;
+  }
+  EXPECT_TRUE(summary.hasCompleteTransposePair(false));
+  summary.allSimtFactorPlans[64].legal = true;
+  EXPECT_FALSE(summary.hasCompleteTransposePair(false));
+  summary.allSimtFactorPlans[64].legal = false;
+  EXPECT_TRUE(summary.hasCompleteTransposePair(false));
+  auto &simd = stage.implementations.front().resources.transposeQuotes.front();
+  simd.applied = simd.ownsTrunc = true;
+  EXPECT_FALSE(summary.hasCompleteTransposePair(true));
+  stage.implementations.back().resources.transposeQuotes.front().applied = true;
+  EXPECT_TRUE(summary.hasCompleteTransposePair(true));
+  simd.ownsTrunc = false;
+  EXPECT_FALSE(summary.hasCompleteTransposePair(true));
 }
 
 } // namespace

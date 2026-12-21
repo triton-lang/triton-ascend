@@ -983,6 +983,42 @@ static bool transposeWorkloadsDescribeOperation(const StageWorkload &work,
   return fullyDescribed(described, totalElements);
 }
 
+// Only consume the typed, segmented cast proved by the TTIR def-use chain.
+// Check both ledgers before changing either one. Other casts of the same
+// logical size (including a preceding extf) keep their own segment counts.
+static bool consumeFusedTrunc(StageWorkload &work, const TransposeWorkload &t) {
+  auto op = work.operationCounts.find("convert.cast");
+  if (op == work.operationCounts.end() || t.truncSegment <= 0 ||
+      t.truncElementBits != 16 || t.logicalElements % t.truncSegment)
+    return false;
+  auto bucket = op->second.find(t.logicalElements);
+  if (bucket == op->second.end() || bucket->second < t.count)
+    return false;
+  const double elements = t.logicalElements * t.count;
+  const double segments = elements / t.truncSegment;
+  auto &tensors = work.tensorOperationWorkloads;
+  auto found =
+      llvm::find_if(tensors, [&](const TensorOperationWorkload &entry) {
+        return entry.operation == "convert.cast" &&
+               entry.elementBitWidth == t.truncElementBits &&
+               entry.contiguousElementsPerSegment == t.truncSegment &&
+               entry.logicalElements >= elements &&
+               entry.segmentCount >= segments;
+      });
+  if (found == tensors.end())
+    return false;
+  found->logicalElements -= elements;
+  found->segmentCount -= segments;
+  if (found->logicalElements == 0 && found->segmentCount == 0)
+    tensors.erase(found);
+  bucket->second -= t.count;
+  if (bucket->second == 0)
+    op->second.erase(bucket);
+  if (op->second.empty())
+    work.operationCounts.erase(op);
+  return true;
+}
+
 /// Count issue instructions without collapsing distinct short operations into
 /// one vector/warp.
 static double countIssueInstructions(const StageWorkload &work,
@@ -1459,15 +1495,16 @@ static void mapCompositeDotPaths(StageWorkload &work,
 // / general path) keyed off N and the kernel warp count; the segment cost
 // replaces the legacy factor * laneSteps pricing for the whole 1D pool,
 // including its startups.
-static std::optional<StageResourceCycles> mapWorkload(
-    const LogicalStage &stage, const StageModeProfile &profile, StageMode mode,
-    int64_t superblockFactor, bool wholeSimt,
-    std::optional<double> calibratedReduction = std::nullopt,
-    StageMemoryCost fitted = {},
-    const HardwareProfile *hardwareProfile = nullptr,
-    std::vector<ContiguousOpDesc> *outContiguousOps = nullptr,
-    bool allowContiguousModel = true,
-    const SimdInterleavedStorePairOps *interleavedStorePairs = nullptr) {
+static std::optional<StageResourceCycles>
+mapWorkload(const LogicalStage &stage, const StageModeProfile &profile,
+            StageMode mode, int64_t superblockFactor, bool wholeSimt,
+            std::optional<double> calibratedReduction = std::nullopt,
+            StageMemoryCost fitted = {},
+            const HardwareProfile *hardwareProfile = nullptr,
+            std::vector<ContiguousOpDesc> *outContiguousOps = nullptr,
+            bool allowContiguousModel = true,
+            const SimdInterleavedStorePairOps *interleavedStorePairs = nullptr,
+            bool enablePhysicalTranspose = true) {
   StageResourceCycles resources;
   resources.fittedReductionLatency = calibratedReduction.value_or(0.0);
   // Accesses priced by the closed-form strided-direct mechanism.  The masked
@@ -1551,6 +1588,31 @@ static std::optional<StageResourceCycles> mapWorkload(
           atomic.logicalOperationInstances * atomicRate.resultDependencyCycles;
     }
   }
+  // Derive the price once, before either compute or issue sees the local
+  // workload. Only a matching, applied SIMD quote can consume a cast.
+  SmallVector<TransposeCostResult> transposeCosts;
+  auto trans = work.operationCounts.find("layout.transpose");
+  if (trans != work.operationCounts.end()) {
+    double total = 0;
+    for (auto [elements, count] : trans->second)
+      total += elements * count;
+    if (transposeWorkloadsDescribeOperation(work, total)) {
+      bool cube = hardwareProfile &&
+                  hardwareProfile->simdCubeDotRhsTransposeAbsorptionVerified;
+      for (const auto &t : work.transposeWorkloads) {
+        auto cost = evaluateTransposeWorkload(
+            t, profile, mode, cube, superblockFactor,
+            enablePhysicalTranspose && (simd || wholeSimt) ? hardwareProfile
+                                                           : nullptr);
+        if (cost.quote && cost.quote->ownsTrunc && !consumeFusedTrunc(work, t))
+          cost = evaluateTransposeWorkload(t, profile, mode, cube,
+                                           superblockFactor);
+        if (cost.quote)
+          resources.transposeQuotes.push_back(*cost.quote);
+        transposeCosts.push_back(cost);
+      }
+    }
+  }
   const SegmentedSimdInstructionSummary segmented =
       summarizeSegmentedSimdInstructions(work, profile.vectorWidthBits);
   bool transposePricedViaWorkload = false;
@@ -1559,18 +1621,12 @@ static std::optional<StageResourceCycles> mapWorkload(
     double totalElements = 0.0;
     for (const auto &[elements, count] : counts)
       totalElements += static_cast<double>(elements) * count;
-    if (name == "layout.transpose" &&
-        transposeWorkloadsDescribeOperation(work, totalElements)) {
+    if (name == "layout.transpose" && !transposeCosts.empty()) {
       transposePricedViaWorkload = true;
-      const StageMode mode = simd ? StageMode::SIMD : StageMode::SIMT;
-      const bool verifiedCubeDotRhsAbsorption =
-          hardwareProfile &&
-          hardwareProfile->simdCubeDotRhsTransposeAbsorptionVerified;
       const double issueWidth = static_cast<double>(profile.issueWidth);
       bool anyTriggersGridStrideStartup = false;
-      for (const TransposeWorkload &transpose : work.transposeWorkloads) {
-        const TransposeCostResult priced = evaluateTransposeWorkload(
-            transpose, profile, mode, verifiedCubeDotRhsAbsorption);
+      for (auto [index, transpose] : llvm::enumerate(work.transposeWorkloads)) {
+        const auto &priced = transposeCosts[index];
         anyTriggersGridStrideStartup |= priced.triggersGridStrideStartup;
         resources.operationCompletion += priced.operationCompletionCycles;
         resources.compute += priced.tTransposeSystemCycles;
@@ -1581,7 +1637,8 @@ static std::optional<StageResourceCycles> mapWorkload(
               std::ceil(priced.issueWorkElements / issueWidth);
         if (priced.pricingMode == TransposePricingMode::CubeDotRhsAbsorbed) {
           resources.hasAbsorbedCubeDotTranspose = true;
-        } else {
+        } else if (priced.pricingMode ==
+                   TransposePricingMode::LegacyMaterializedFallback) {
           resources.hasLegacyTransposeFallback = true;
           if (!priced.hasPricingRate)
             resources.hasUnprofiledTranspose = true;
@@ -4980,9 +5037,13 @@ StageCostEvaluator::evaluate(const StagePartition &partition,
         cost.formulaEvidence += "+elementwise_workload";
 
       bool usedSaturatedComputeFallback = false;
+      const bool physical = llvm::any_of(
+          resources->transposeQuotes, [](const auto &q) { return q.applied; });
+      if (physical)
+        cost.formulaEvidence += "+transpose:physical";
       bool hasUnprofiledExecution = resources->hasUnprofiledTranspose;
       const bool transposePricedViaWorkload =
-          resources->hasLegacyTransposeFallback ||
+          physical || resources->hasLegacyTransposeFallback ||
           resources->hasAbsorbedCubeDotTranspose;
       for (const auto &entry : stage.workload.operationCounts) {
         // generic.issue is the intentional class for shape/view/layout
@@ -5105,6 +5166,14 @@ StageCostEvaluator::evaluate(const StagePartition &partition,
       }
       if (!fitted.densityRange)
         priceGridStrideTailBodies(executionStage, profile, modeProfile, cost);
+      // W1 has already folded the active tail into the mean group price.
+      // Charging a separate predicated body would reinsert legacy work.
+      if (llvm::any_of(resources->transposeQuotes, [](const auto &quote) {
+            return quote.applied && quote.fullCycles > 0;
+          })) {
+        cost.predicatedTailBodyCycles.clear();
+        cost.formulaEvidence += "+transpose:active_group_mean";
+      }
       if (implementation.aivSubblocks > 1) {
         cost.cvPartitionIdealTotalCycles = cost.totalCycles;
         cost.cvPartitionPayloadEfficiency =

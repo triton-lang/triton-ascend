@@ -992,7 +992,18 @@ def _select_backend_resource_aware_factor(report, factor_resources, selected_fac
                 break
 
     admissible = [factor for factor in ordered_factors if factor not in dominated]
-    chosen = min(admissible or ordered_factors, key=lambda factor: (adjusted_scores[factor], factor))
+    # A calibrated group mean can select the mode, but cannot rank
+    # unverified sequences. Apply the backend legality filter to both lists.
+    order = report_data.get("stage_model", {}).get("transpose_baseline_factor_cycles", {})
+    protected = bool(order) and all(str(factor) in order for factor in ordered_factors)
+    eligible = admissible or ordered_factors
+    mode_factor = min(eligible, key=lambda factor: (adjusted_scores[factor], factor))
+    if protected:
+        # Resource charges belong to the executable in either ledger.
+        baseline = {f: order[str(f)] + private_load_charges.get(f, {}).get("system_cycles", 0.0) for f in eligible}
+        chosen = min(eligible, key=lambda factor: (baseline[factor], factor))
+    else:
+        chosen = mode_factor
     resource_report = {str(factor): factor_resources[factor] for factor in ordered_factors}
     feedback = {
         "policy":
@@ -1022,6 +1033,9 @@ def _select_backend_resource_aware_factor(report, factor_resources, selected_fac
         chosen,
     }
 
+    if protected:
+        feedback["transpose_mode_comparison_factor"] = mode_factor
+        feedback["transpose_preserve_factor_order"] = True
     chosen_route = routes.get(str(chosen), {})
     report_data["backend_resource_feedback"] = feedback
     report_data["selected_superblock_factor"] = chosen
@@ -1062,6 +1076,8 @@ def _select_backend_resource_aware_factor(report, factor_resources, selected_fac
                     continue
                 if math.isfinite(score) and score >= 0.0:
                     post_backend_scores[candidate] = score
+            if protected and "all_simt_only" in post_backend_scores:
+                post_backend_scores["all_simt_only"] = adjusted_scores[mode_factor]
             if post_backend_scores:
                 candidate_order = {
                     "all_simd": 0,
@@ -3305,19 +3321,20 @@ def ttir_to_npubin(mod, metadata, opt):
                 and any(option.startswith("--super-block-factor=") for option in _compile_option_list)):
             try:
                 report_data = json.loads(metadata.get("auto_simt_scope_report", ""))
-                factor_routes = report_data.get("stage_model", {}).get("all_simt_factor_routes", {})
+                stage_model = report_data.get("stage_model", {})
+                factor_routes = stage_model.get("all_simt_factor_routes", {})
+                preserve_order = bool(stage_model.get("transpose_baseline_factor_cycles"))
                 feedback_factors = sorted(
                     int(factor)
                     for factor, route in factor_routes.items()
-                    if route.get("legal", False) and int(factor) <= selected_factor)
+                    if route.get("legal", False) and (preserve_order or int(factor) <= selected_factor))
             except (AttributeError, TypeError, ValueError, json.JSONDecodeError):
                 feedback_factors = []
 
         if len(feedback_factors) > 1:
-            # Compile the selected factor first, then only narrower fallbacks.
-            # A narrower factor cannot introduce the widening allocation cliff
-            # that this feedback resolves, and factors already more expensive
-            # than the native minimum do not need speculative compilation.
+            # Normally only narrower fallbacks matter. With separate mode
+            # and factor scores a wider plan can win the mode comparison,
+            # or be the next baseline choice after a resource rejection.
             compile_order = [selected_factor] + [factor for factor in feedback_factors if factor != selected_factor]
             compiled = {}
             factor_resources = {}
@@ -3338,11 +3355,11 @@ def ttir_to_npubin(mod, metadata, opt):
                         "returncode": error.returncode,
                         "stderr": (error.stderr or b"").decode("utf-8", errors="replace")[-4096:],
                     }
-                    if factor == selected_factor:
+                    if factor == selected_factor and not preserve_order:
                         raise
                     continue
                 if not Path(factor_bin_path).exists():
-                    if factor == selected_factor:
+                    if factor == selected_factor and not preserve_order:
                         raise subprocess.CalledProcessError(factor_ret.returncode, factor_cmd, factor_ret.stdout,
                                                             factor_ret.stderr)
                     failures[str(factor)] = {
@@ -3361,6 +3378,12 @@ def ttir_to_npubin(mod, metadata, opt):
                     factor_resources[factor] = representative
                 compiled[factor] = (Path(factor_bin_path).read_bytes(), factor_ret)
 
+            if preserve_order:
+                if not compiled:
+                    raise RuntimeError("no eligible SIMT factor compiled successfully")
+                # A missing allocator remark is not a compilation failure.
+                for factor in compiled:
+                    factor_resources.setdefault(factor, {})
             chosen_factor, feedback, updated_report = _select_backend_resource_aware_factor(
                 metadata.get("auto_simt_scope_report", ""), factor_resources, selected_factor, num_warps=num_warps,
                 private_load_group_cycles=_private_stack_dependent_load_group_cycles(opt.arch))

@@ -1,7 +1,6 @@
-// RUN: triton-opt %s | FileCheck %s
-// Input needs empty op_bundle_sizes (LLVM 23 property). Print must drop it.
+// RUN: triton-opt %s --export-bishengir | FileCheck %s
 // CHECK-LABEL: func.func @assume
-// CHECK: "llvm.intr.assume"(%{{.*}}) : (i1) -> ()
+// CHECK: hfusion.assume %{{.*}}
 // CHECK: return
 // CHECK-NOT: op_bundle_sizes
 

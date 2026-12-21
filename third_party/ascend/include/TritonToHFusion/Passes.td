@@ -14,4 +14,9 @@ def TritonToHFusion : Pass<"triton-to-hfusion", "mlir::ModuleOp"> {
   let dependentDialects = ["hfusion::HFusionDialect"];
 }
 
+def ExportBishengIRPass : Pass<"export-bishengir", "mlir::ModuleOp"> {
+  let summary = "Prepare the final ttadapter module for BishengIR";
+  let dependentDialects = ["hfusion::HFusionDialect"];
+}
+
 #endif // TRITON_TO_HFUSION_CONVERSION_PASSES

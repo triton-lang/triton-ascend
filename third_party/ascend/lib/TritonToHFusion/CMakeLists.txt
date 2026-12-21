@@ -6,6 +6,10 @@ add_triton_library(TritonToHFusion
 
   LINK_LIBS
     BiShengIRHFusionDialect
+    MLIRBufferizationDialect
+    MLIRControlFlowDialect
+    MLIRLLVMDialect
+    MLIRLinalgTransforms
     MLIRIR
     MLIRPass
     MLIRTransforms

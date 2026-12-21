@@ -9,6 +9,10 @@
 #include "bishengir/Dialect/HFusion/IR/HFusion.h"
 #include "bishengir/Dialect/HFusion/IR/HFusionImpl.h"
 #include "bishengir/Dialect/Tensor/IR/TensorImpl.h"
+#include "mlir/Dialect/Bufferization/IR/Bufferization.h"
+#include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/Dialect/Linalg/Transforms/Transforms.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/Attributes.h"
 #include "mlir/Pass/Pass.h"
@@ -20,6 +24,7 @@
 
 namespace mlir {
 namespace triton {
+#define GEN_PASS_DEF_EXPORTBISHENGIRPASS
 #define GEN_PASS_DEF_TRITONTOHFUSION
 #include "ascend/include/TritonToHFusion/Passes.h.inc"
 } // namespace triton
@@ -419,3 +424,52 @@ mlir::triton::createTritonToHFusionPass(bool compileOn91095) {
   pass->compileOn91095 = compileOn91095;
   return pass;
 }
+
+namespace {
+// Run last, after all native bufferization folds and DynamicCV analyses.
+struct ExportBishengIRPass
+    : mlir::triton::impl::ExportBishengIRPassBase<ExportBishengIRPass> {
+  void runOnOperation() override {
+    IRRewriter rewriter(&getContext());
+    auto result = getOperation().walk([&](Operation *op) -> WalkResult {
+      rewriter.setInsertionPoint(op);
+      if (isa<bufferization::ToTensorOp>(op)) {
+        rewriter.replaceOpWithNewOp<hfusion::ToTensorOp>(
+            op, op->getResultTypes(), op->getOperands(), op->getAttrs());
+      } else if (isa<bufferization::ToBufferOp>(op)) {
+        rewriter.replaceOpWithNewOp<hfusion::ToBufferOp>(
+            op, op->getResultTypes(), op->getOperands(), op->getAttrs());
+      } else if (auto assume = dyn_cast<LLVM::AssumeOp>(op)) {
+        if (!assume.getOpBundleSizes().empty())
+          return op->emitOpError("cannot export operand bundles to BishengIR");
+        auto attrs = op->getDiscardableAttrDictionary();
+        auto replacement = rewriter.replaceOpWithNewOp<hfusion::AssumeOp>(
+            op, assume.getCond());
+        replacement->setDiscardableAttrs(attrs);
+      } else if (isa<linalg::MatmulOp, linalg::BatchMatmulOp>(op)) {
+        // Dropping non-default indexing maps would change the contraction.
+        bool custom =
+            isa<linalg::MatmulOp>(op)
+                ? cast<linalg::MatmulOp>(op).hasUserDefinedMaps()
+                : cast<linalg::BatchMatmulOp>(op).hasUserDefinedMaps();
+        if (custom && failed(linalg::generalizeNamedOp(
+                          rewriter, cast<linalg::LinalgOp>(op))))
+          return op->emitOpError("could not export custom indexing maps");
+      } else if (auto trunc = dyn_cast<arith::TruncIOp>(op)) {
+        // The consumer cannot parse these optional optimization hints.
+        trunc.setOverflowFlags(arith::IntegerOverflowFlags::none);
+      } else if (isa<cf::CondBranchOp>(op)) {
+        op->removeAttr("branch_weights");
+      } else if (auto asmOp = dyn_cast<LLVM::InlineAsmOp>(op)) {
+        asmOp.setTailCallKind(LLVM::TailCallKind::None);
+      } else if (isa<LLVM::LoadOp, LLVM::StoreOp, LLVM::IntToPtrOp>(op)) {
+        op->removeAttr("invariantGroup");
+        op->removeAttr("dereferenceable");
+      }
+      return WalkResult::advance();
+    });
+    if (result.wasInterrupted())
+      signalPassFailure();
+  }
+};
+} // namespace

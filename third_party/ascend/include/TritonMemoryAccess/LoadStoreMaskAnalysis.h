@@ -50,27 +50,21 @@ public:
   SmallVector<OpFoldResult> dims;
   SmallVector<OpFoldResult> offsets;
   OpFoldResult scalar;
-  // Records the quotient relation `trunc(numerator / divisor) + postScalar`.
-  // `divisor == 1` means the state has not gone through division, and
-  // `start`/`end` are the bounds of the value itself. Otherwise `start`/`end`
-  // are the bounds of the numerator, so parseCmp converts a bound on the
-  // quotient back to numerator bounds. The conversion is piecewise because
-  // `arith.divsi` truncates towards zero.
-  struct DivisionInfo {
-    // Divisor d in `trunc(numerator / d) + postScalar`.
-    int64_t divisor = 1;
-    // Scalar C added to the quotient after `numerator // divisor` is computed:
-    // the state represents `q + postScalar`, so this is an offset on the
-    // quotient q, not on the numerator v. It cannot be folded into
-    // `start`/`end` because truncation is not shift-invariant across zero.
-    // parseCmp subtracts it from the comparison bound (`q + postScalar < B` is
-    // `q < B - postScalar`) before converting that bound back to numerator
-    // bounds. Empty means zero.
+  // Keep [start, end) in unit-stride coordinates until parseCmp inverts
+  // x * factor + postScalar or trunc(x / factor) + postScalar.
+  struct RangeTransformInfo {
+    enum class Kind { Identity, Mul, Div };
+    Kind kind = Kind::Identity;
+    int64_t factor = 1;
+    // Empty means zero. Offsets applied before the transform are already
+    // included in start/end.
     OpFoldResult postScalar;
 
-    bool hasDivision() const { return divisor != 1; }
+    bool hasTransform() const { return kind != Kind::Identity; }
+    bool hasMultiplication() const { return kind == Kind::Mul; }
+    bool hasDivision() const { return kind == Kind::Div; }
   };
-  DivisionInfo division;
+  RangeTransformInfo transform;
 
   int64_t getRank() const {
     assert(dims.size() == offsets.size() && "dims and offsets rank mismatch!");
@@ -188,12 +182,17 @@ private:
   LogicalResult subStates(const MaskState &lhsState, const MaskState &rhsState,
                           const Location &loc, OpBuilder &builder);
 
-  // Accumulate a scalar applied to the division result into
-  // `DivisionInfo::postScalar`, leaving the numerator bounds in start/end
-  // unchanged. Requires an active division.
+  // Accumulate a shift on the result side of the active transform.
   LogicalResult accumulatePostScalar(const OpFoldResult &scalar,
                                      bool isSubtract, const Location &loc,
                                      OpBuilder &builder);
+
+  LogicalResult mulStateScalar(const MaskState &state,
+                               const OpFoldResult scalar, const Location &loc,
+                               OpBuilder &builder);
+
+  LogicalResult mulStates(const MaskState &lhsState, const MaskState &rhsState,
+                          const Location &loc, OpBuilder &builder);
 
   LogicalResult divStateScalar(const MaskState &state,
                                const OpFoldResult scalar, const Location &loc,
@@ -225,6 +224,10 @@ private:
 
   // Operand is the result of subi (range - scalar).
   LogicalResult parseSub(arith::SubIOp subOp, const Location &loc,
+                         OpBuilder &builder);
+
+  // operand is the result of muli
+  LogicalResult parseMul(arith::MulIOp mulOp, const Location &loc,
                          OpBuilder &builder);
 
   // operand is the result of divsi

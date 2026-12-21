@@ -210,8 +210,8 @@ tt.func @atomic_max_f16(%arg0: !tt.ptr<f16>, %arg1: !tt.ptr<f16>) {
 // CHECK: tt.atomic_rmw add, acq_rel, gpu, %{{.*}}, %[[VALUE]], %[[CONT_MASK]] : (tensor<8x8x!tt.ptr<i32>>, tensor<8x8xi32>, tensor<8x8xi1>) -> tensor<8x8xi32>
 tt.func @atomic_add_cont_disc_i32(%arg0: !tt.ptr<i32>, %arg1: i32) {
   %cst_0 = arith.constant dense<8> : tensor<8x1xi32>
-  %cst_1 = arith.constant dense<2> : tensor<1x8xi32>
-  %cst_2 = arith.constant dense<8> : tensor<1x8xi32>
+  %cst_1 = arith.constant dense<1> : tensor<1x8xi32>
+  %cst_2 = arith.constant dense<0> : tensor<1x8xi32>
   %cst_3 = arith.constant dense<1> : tensor<8x8xi32>
   %0 = tt.make_range {end = 8 : i32, start = 0 : i32} : tensor<8xi32>
   %1 = tt.expand_dims %0 {axis = 1 : i32} : tensor<8xi32> -> tensor<8x1xi32>
@@ -219,8 +219,8 @@ tt.func @atomic_add_cont_disc_i32(%arg0: !tt.ptr<i32>, %arg1: i32) {
   %3 = tt.splat %arg1 : i32 -> tensor<8x1xi32>
   %4 = arith.cmpi slt, %1, %3 : tensor<8x1xi32>
   %5 = tt.broadcast %4 : tensor<8x1xi1> -> tensor<8x8xi1>
-  %6 = arith.muli %2, %cst_1 : tensor<1x8xi32>
-  %7 = arith.cmpi slt, %6, %cst_2 : tensor<1x8xi32>
+  %6 = arith.andi %2, %cst_1 : tensor<1x8xi32>
+  %7 = arith.cmpi eq, %6, %cst_2 : tensor<1x8xi32>
   %8 = tt.broadcast %7 : tensor<1x8xi1> -> tensor<8x8xi1>
   %9 = arith.andi %5, %8 : tensor<8x8xi1>
   %10 = arith.muli %1, %cst_0 : tensor<8x1xi32>

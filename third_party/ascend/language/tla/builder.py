@@ -61,6 +61,8 @@ def setup_unified_builder(main_builder, ascend_builder):
         'create_tla_pipeline',
         'create_tla_stage',
         'create_tla_fill',
+        'create_tla_stride_load',
+        'create_tla_stride_store',
         'create_tla_pointer_view',
         'create_tla_subview',
         'create_tla_collapse_shape',

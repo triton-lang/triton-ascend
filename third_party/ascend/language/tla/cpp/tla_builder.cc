@@ -544,12 +544,23 @@ Value applySimdMode(TLABuilder &self, Value result, Value mask,
       .getResult();
 }
 
+// Strided transfers need dynamic shared memory even without a SIMT scope.
+bool usesSimtTemplate(Operation *entry) {
+  auto result = entry->walk([](Operation *op) {
+    if (isa<hivm::StrideLoadOp, hivm::StrideStoreOp>(op))
+      return WalkResult::interrupt();
+    return WalkResult::advance();
+  });
+  return result.wasInterrupted();
+}
+
 struct TLAKernelFeatures {
   bool hasIntraCoreSync = false;
   bool hasCrossCoreSync = false;
   bool hasUnitFlag = false;
   bool hasMultiBuffer = false;
   bool usesPipeline = false;
+  bool requiresAscend950 = false;
   std::optional<bool> pipelinePreload;
 };
 
@@ -560,6 +571,8 @@ TLAKernelFeatures getTLAKernelFeatures(ModuleOp module) {
     features.pipelinePreload = mode.getInt() != 0;
   }
   module.walk([&](Operation *op) {
+    features.requiresAscend950 |=
+        isa<hivm::StrideLoadOp, hivm::StrideStoreOp>(op);
     features.hasIntraCoreSync |=
         isa<hivm::SetFlagOp, hivm::WaitFlagOp, hivm::PipeBarrierOp,
             hivm::GetBufOp, hivm::RlsBufOp>(op);
@@ -592,8 +605,10 @@ void init_tla_builder(py::module &&m) {
       .def_readonly("has_unit_flag", &TLAKernelFeatures::hasUnitFlag)
       .def_readonly("has_multi_buffer", &TLAKernelFeatures::hasMultiBuffer)
       .def_readonly("uses_pipeline", &TLAKernelFeatures::usesPipeline)
+      .def_readonly("requires_ascend950", &TLAKernelFeatures::requiresAscend950)
       .def_readonly("pipeline_preload", &TLAKernelFeatures::pipelinePreload);
   m.def("get_tla_kernel_features", &getTLAKernelFeatures, py::arg("module"));
+  m.def("tla_uses_simt_template", &usesSimtTemplate, py::arg("entry"));
   m.def("lower_tla_sync_all", &lowerTlaSyncAll, py::arg("module"));
   py::class_<TLABuilder, AscendNPUIROpBuilder>(
       m, "tla_builder", py::module_local(), py::dynamic_attr())
@@ -1800,6 +1815,28 @@ void init_tla_builder(py::module &&m) {
           },
           py::arg("source"), py::arg("result_type"), py::arg("reassociation"),
           py::arg("output_shape") = std::nullopt)
+      .def(
+          "create_tla_stride_load",
+          [](TLABuilder &self, Value src, Value dst, Value offset, Value other,
+             const std::vector<Value> &strides,
+             const std::vector<Value> &numels) {
+            checkDmaBuffers(src, dst);
+            self.create<hivm::StrideLoadOp>(TypeRange{}, src, dst, offset,
+                                            other, strides, numels);
+          },
+          py::arg("src"), py::arg("dst"), py::arg("offset"), py::arg("other"),
+          py::arg("strides"), py::arg("numels"))
+      .def(
+          "create_tla_stride_store",
+          [](TLABuilder &self, Value src, Value dst, Value offset,
+             const std::vector<Value> &strides,
+             const std::vector<Value> &numels) {
+            checkDmaBuffers(src, dst);
+            // StrideStoreOp lists the GM destination first in ODS.
+            self.create<hivm::StrideStoreOp>(dst, src, offset, strides, numels);
+          },
+          py::arg("src"), py::arg("dst"), py::arg("offset"),
+          py::arg("strides"), py::arg("numels"))
       // Each explicit DMA binding materializes one native HIVM operation.
       .def(
           "create_tla_load",

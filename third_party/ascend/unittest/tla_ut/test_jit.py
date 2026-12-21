@@ -42,6 +42,19 @@ def _kernel(N: tl.constexpr):
         tla.sync.barrier(tla.sync.PIPE.ALL)
 
 
+def _transfer_kernel(X, Y, OP: tl.constexpr):
+    with tla.scope.vector():
+        ub = tla.alloc((32, ), tl.float32)
+        if OP == "load":
+            tla.stride_load(tla.view(X, (64, )), ub, 0, 0.0, (2, ), (32, ))
+        else:
+            tla.load_gm_to_ub(tla.view(X, (32, )), ub)
+        if OP == "store":
+            tla.stride_store(ub, tla.view(Y, (64, )), 0, (2, ), (32, ))
+        else:
+            tla.store_ub_to_gm(ub, tla.view(Y, (32, )))
+
+
 def _sync_kernel(LOCAL: tl.constexpr, CROSS: tl.constexpr, GLOBAL: tl.constexpr):
     with tla.scope.vector():
         if LOCAL == "pipe" or LOCAL == "signal":
@@ -108,6 +121,27 @@ def compiler_argv(request, tmp_path, monkeypatch):
 
     monkeypatch.setattr(subprocess, "run", run)
     return calls
+
+
+@pytest.mark.parametrize("op", ["dma", "load", "store"])
+def test_stride_launch_mode(compiler_argv, op):
+    from triton.backends.ascend.launcher import DYNAMIC_SHARED, make_launch_spec
+
+    ptr = MockTensor(tl.float32)
+    kernel = tla.jit(_transfer_kernel)
+    strided = op != "dma"
+    if strided and driver.active.get_current_target().arch == "Ascend910B2":
+        with pytest.raises(triton.TritonError, match="Ascend 950"):
+            kernel.warmup(ptr, ptr, op, grid=(1, ))
+        assert not compiler_argv
+        return
+
+    metadata = kernel.warmup(ptr, ptr, op, grid=(1, )).metadata
+    assert metadata.parallel_mode == ("mix_simd_simt" if strided else "simd")
+    assert (f"--num-warps={metadata.num_warps}" in compiler_argv[0]) == strided
+    spec = make_launch_spec(metadata, SimpleNamespace(get_aivector_core_num=lambda: 48))
+    assert bool(spec.flags & DYNAMIC_SHARED) == strided
+    assert spec.shared_mem_dynamic_size == (metadata.shared_mem_dynamic_size if strided else 0)
 
 
 def test_extra_options_cache_and_argv(compiler_argv):

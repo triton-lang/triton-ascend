@@ -1580,10 +1580,38 @@ def test_vunpack_rejects_invalid_controls(kwargs):
 
 
 @pytest.mark.parametrize("src,dst", [(tl.float16, tl.int32), (tl.int8, tl.float16), (tl.int16, tl.int8),
-                                     (tl.int32, tl.int64)])
+                                     (tl.int16, tl.int64)])
 def test_vunpack_rejects_unsupported_widths(src, dst):
     with pytest.raises(ValueError, match="supports integer"):
         simd.vunpack(_vec(64, src), dst, _semantic=_Semantic())
+
+
+@pytest.mark.parametrize("kwargs", [dict(part=simd.PART.ODD), dict(pp="pp1"), dict(mask=_mask(32))])
+def test_vunpack_double_register_requires_one_to_one_lanes(kwargs):
+    with pytest.raises(ValueError):
+        simd.vunpack(_vec(64, tl.int32), tl.int64, _semantic=_Semantic(), **kwargs)
+
+
+@pytest.mark.parametrize("src,dst,kwargs,reason", [
+    (_vec(64, tl.int32), tl.int64, {}, "use vunpack"),
+    (_vec(64, tl.int64), tl.int8, {}, "supports"),
+    (_vec(64, tl.int32), tl.uint32, {}, "supports"),
+    (_vec(32, tl.int64), tl.int32, {}, "full source"),
+    (_vec(64, tl.int32), tl.int8, dict(mask=_mask(256)), "mask"),
+    (_vec(64, tl.int32), tl.uint8, dict(part=simd.PART.ODD), "pp only"),
+    (_vec(64, tl.int32), tl.int8, dict(pp="pp4"), "pp0"),
+    (_vec(128, tl.int16), tl.int8, dict(pp="pp1"), "pp is only"),
+    (_vec(64, tl.int64), tl.int32, dict(part=simd.PART.ODD), "PART.EVEN"),
+    (_vec(64, tl.int32), tl.int16, dict(sat=1), "compile-time bool"),
+    (_vec(64, tl.int32), tl.int16, dict(round=simd.ROUND.Z), "no rounding"),
+    (_vec(64, tl.int32), tl.int16, dict(mode=simd.MODE.MERGING), "MERGING"),
+    (_vec(64, tl.float32), tl.float16, dict(pp="pp2"), "pp is only"),
+])
+def test_vcvt_rejects_unsupported_integer_pairs_and_controls(src, dst, kwargs, reason):
+    sem = _Semantic()
+    with pytest.raises(ValueError, match=reason):
+        simd.vcvt(src, dst, _semantic=sem, **kwargs)
+    assert not sem.builder.calls
 
 
 @pytest.mark.parametrize("dtype", (tl.int8, tl.uint8, tl.float8e4nv, tl.float8e5))

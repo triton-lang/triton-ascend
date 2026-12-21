@@ -274,8 +274,9 @@ def _validate_cv_contract(metadata):
                 or report.get("guard", {}).get("require_same_fractal_bounds") is not True):
             raise BatchCompileError("CV_MASKED_BATCH_MEMORY_CONTRACT_MISSING", kind='InvalidArtifact', stage='validate')
         contract = report["guard"].get("cv_mask_contract")
-        if (type(contract) is not dict or contract.get("version") != 1 or type(contract.get("inputs")) is not list
-                or len(contract["inputs"]) != 2 or type(contract.get("outputs")) is not list
+        if (type(contract) is not dict or contract.get("version") not in (1, 2)
+                or type(contract.get("inputs")) is not list
+                or len(contract["inputs"]) != contract["version"] + 1 or type(contract.get("outputs")) is not list
                 or not contract["outputs"]):
             raise BatchCompileError("CV_MASKED_BATCH_DOT_CONTRACT_MISSING", kind='InvalidArtifact', stage='validate')
     if report.get("tail_policy") != "full_groups_only":

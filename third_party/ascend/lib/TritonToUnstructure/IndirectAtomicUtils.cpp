@@ -173,11 +173,13 @@ std::optional<llvm::StringRef> normalizeRmwOperate(RMWOp op) {
   case RMWOp::FADD:
     return llvm::StringRef("add");
   case RMWOp::MAX:
-  case RMWOp::UMAX:
     return llvm::StringRef("max");
+  case RMWOp::UMAX:
+    return llvm::StringRef("umax");
   case RMWOp::MIN:
-  case RMWOp::UMIN:
     return llvm::StringRef("min");
+  case RMWOp::UMIN:
+    return llvm::StringRef("umin");
   case RMWOp::XCHG:
     return llvm::StringRef("xchg");
   case RMWOp::AND:
@@ -298,7 +300,18 @@ tryConvertAtomicRmwToIndirectCustom(triton::AtomicRMWOp op, Value srcPtr,
     return failure();
   }
 
-  auto operate = normalizeRmwOperate(op.getAtomicRmwOp());
+  // Unsigned indirect atomics have only 32/64-bit integer wrappers; leave
+  // other element types on the legacy path instead of emitting an unavailable
+  // symbol.
+  auto rmwOp = op.getAtomicRmwOp();
+  if (rmwOp == RMWOp::UMIN || rmwOp == RMWOp::UMAX) {
+    auto elementType = dyn_cast<IntegerType>(resultTensorType.getElementType());
+    if (!elementType ||
+        (elementType.getWidth() != 32 && elementType.getWidth() != 64))
+      return failure();
+  }
+
+  auto operate = normalizeRmwOperate(rmwOp);
   if (!operate) {
     return failure();
   }

@@ -104,6 +104,7 @@ def setup_unified_builder(main_builder, ascend_builder):
         'create_index_select_simd',
         'create_index_put',
         'create_gather_out_to_ub',
+        'create_embedding_gather',
         'create_scatter_ub_to_out',
         'create_conv1d',
         'create_conv2d',

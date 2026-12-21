@@ -94,6 +94,35 @@ Type resolveSimdElementType(MLIRContext *ctx, const py::object &elem) {
                               "\"; expected i8 / bf16 / f32 / fp8e4nv");
 }
 
+// The 64-bit library ABI represents 64 elements in two registers.
+VectorType integerConversionType(Type elem) {
+  int64_t lanes = elem.isInteger(64) ? 64 : 2048 / elem.getIntOrFloatBitWidth();
+  return VectorType::get({lanes}, elem);
+}
+
+struct IntegerConversionPart {
+  hivmave::VCVT_PartTypeAttr part;
+  hivmave::VCVT_PPTypeAttr pp;
+};
+
+IntegerConversionPart integerConversionPart(Type src, Type dst,
+                                            const std::string &part,
+                                            const std::string &pp) {
+  auto *ctx = src.getContext();
+  if ((src.isInteger(8) && dst.isInteger(32)) ||
+      (src.isInteger(32) && dst.isInteger(8))) {
+    auto value = hivmave::symbolizeVCVT_PPType(pp);
+    if (!value || part != "part_even")
+      throw std::invalid_argument("invalid integer conversion pp selector");
+    return {{}, hivmave::VCVT_PPTypeAttr::get(ctx, *value)};
+  }
+  auto value = hivmave::symbolizeVCVT_PartType(part);
+  if (!value || pp != "pp0" ||
+      ((src.isInteger(64) || dst.isInteger(64)) && part != "part_even"))
+    throw std::invalid_argument("invalid integer conversion part selector");
+  return {hivmave::VCVT_PartTypeAttr::get(ctx, *value), {}};
+}
+
 // memref.view needs a one-dimensional identity-layout byte source. Rebase a
 // strided descriptor without losing its offset or the buffer's alias identity.
 Value predicateByteView(TLABuilder &self, Value ptr, Value byteOffset) {
@@ -1362,24 +1391,15 @@ void init_tla_builder(py::module &&m) {
             auto *ctx = builder.getContext();
             auto srcTy = cast<VectorType>(src.getType());
             auto elemTy = resolveSimdElementType(ctx, elem);
-            auto outTy = VectorType::get(
-                {2048 / elemTy.getIntOrFloatBitWidth()}, elemTy);
-            auto partEnum = hivmave::symbolizeVCVT_PartType(part);
-            auto ppEnum = hivmave::symbolizeVCVT_PPType(pp);
-            if (!partEnum || !ppEnum)
-              throw std::invalid_argument("invalid integer extension selector");
+            auto outTy = integerConversionType(elemTy);
+            auto [partAttr, ppAttr] =
+                integerConversionPart(srcTy.getElementType(), elemTy, part, pp);
             // Extension predicates are indexed by source position. Apply the
             // user-supplied output mask with vsel in the Python frontend.
             auto maskTy = VectorType::get({srcTy.getNumElements()},
                                           builder.getI1Type());
             Value mask = self.create<hivmave::VFPgeOp>(
                 maskTy, hivmave::PgePattern::ALL);
-            bool factor4 = srcTy.getElementType().isInteger(8) &&
-                           elemTy.isInteger(32);
-            auto partAttr = factor4 ? hivmave::VCVT_PartTypeAttr{}
-                                   : hivmave::VCVT_PartTypeAttr::get(ctx, *partEnum);
-            auto ppAttr = factor4 ? hivmave::VCVT_PPTypeAttr::get(ctx, *ppEnum)
-                                 : hivmave::VCVT_PPTypeAttr{};
             if (isSigned)
               return self.create<hivmave::VFExtSIOp>(
                   outTy, src, mask, partAttr, ppAttr).getResult();
@@ -1388,6 +1408,26 @@ void init_tla_builder(py::module &&m) {
           },
           py::arg("src"), py::arg("elem"), py::arg("part"), py::arg("pp"),
           py::arg("signed"))
+      .def(
+          "create_simd_vtrunci",
+          [](TLABuilder &self, Value src, Value mask, py::object elem,
+             const std::string &part, const std::string &pp, bool sat,
+             const std::string &uni) -> Value {
+            auto &builder = self.getBuilder();
+            auto *ctx = builder.getContext();
+            auto srcTy = cast<VectorType>(src.getType());
+            auto elemTy = resolveSimdElementType(ctx, elem);
+            auto [partAttr, ppAttr] =
+                integerConversionPart(srcTy.getElementType(), elemTy, part, pp);
+            auto mode = hivm::symbolizeUnsignedMode(uni);
+            if (!mode)
+              throw std::invalid_argument("invalid integer conversion signedness");
+            return self.create<hivmave::VFTruncIOp>(
+                integerConversionType(elemTy), src, mask, builder.getBoolAttr(sat),
+                partAttr, ppAttr, hivm::UnsignedModeAttr::get(ctx, *mode)).getResult();
+          },
+          py::arg("src"), py::arg("mask"), py::arg("elem"), py::arg("part"),
+          py::arg("pp"), py::arg("sat"), py::arg("uni"))
       .def(
           "create_simd_vcvt",
           [](TLABuilder &self, std::string &kind, Value &src, Value &mask,

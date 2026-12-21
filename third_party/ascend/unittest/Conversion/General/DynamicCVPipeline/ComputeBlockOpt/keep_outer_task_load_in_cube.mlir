@@ -96,3 +96,74 @@ func.func @private_vector_computation_rejected(%q: memref<128x128xbf16>, %k: ten
   } {ssbuffer.core_type = "UNDETERMINED, VECTOR", ssbuffer.explicit_main_loop, ssbuffer.outer_event_control_count = 1 : i32}
   return
 }
+
+// -----
+
+// Keep the packed load intact and yield its result across the first-event guard.
+// CHECK-LABEL: func.func @packed_q_load(
+// CHECK: %[[Q:[a-zA-Z0-9_]+]] = scf.if
+// CHECK: %[[PACKED:[a-zA-Z0-9_]+]] = scope.scope
+// CHECK: memref.copy
+// CHECK: scope.return
+// CHECK: } {ssbuffer.block_id = 20 : i32, ssbuffer.core_type = "CUBE", ssbuffer.load}
+// CHECK: scf.yield {{.*}}%[[PACKED]]
+// CHECK: } {ssbuffer.block_id = 20 : i32, ssbuffer.core_type = "CUBE"}
+// CHECK: linalg.matmul {{.*}}ins(%[[Q]],
+// CHECK: scf.yield {{.*}}%[[Q]]
+// CHECK: ssbuffer.core_type = "UNDETERMINED, CUBE"
+func.func @packed_q_load(%q: memref<128x128xbf16>, %k: tensor<128x128xbf16>, %acc: tensor<128x128xf32>, %n: index) {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %empty = tensor.empty() : tensor<128x128xbf16>
+  %result:2 = scf.for %iv = %c0 to %n step %c1 iter_args(%phase = %c0, %old = %empty) -> (index, tensor<128x128xbf16>) {
+    %first = arith.cmpi eq, %phase, %c0 {ssbuffer.block_id = 5 : i32, ssbuffer.outer_event_control} : index
+    %loaded = scf.if %first -> (tensor<128x128xbf16>) {
+      %packed = scope.scope : () -> tensor<128x128xbf16> {
+        %buffer = memref.alloc() : memref<128x128xbf16>
+        memref.copy %q, %buffer : memref<128x128xbf16> to memref<128x128xbf16>
+        %tensor = bufferization.to_tensor %buffer restrict writable : memref<128x128xbf16> to tensor<128x128xbf16>
+        scope.return %tensor : tensor<128x128xbf16>
+      } {ssbuffer.block_id = 10 : i32, ssbuffer.core_type = "VECTOR", ssbuffer.load}
+      scf.yield %packed : tensor<128x128xbf16>
+    } else {
+      scf.yield %old : tensor<128x128xbf16>
+    } {ssbuffer.block_id = 10 : i32, ssbuffer.core_type = "VECTOR"}
+    %product = linalg.matmul {ssbuffer.block_id = 20 : i32, ssbuffer.core_type = "CUBE"} ins(%loaded, %k : tensor<128x128xbf16>, tensor<128x128xbf16>) outs(%acc : tensor<128x128xf32>) -> tensor<128x128xf32>
+    scf.yield %c1, %loaded : index, tensor<128x128xbf16>
+  } {ssbuffer.core_type = "UNDETERMINED, VECTOR", ssbuffer.explicit_main_loop, ssbuffer.outer_event_control_count = 1 : i32}
+  return
+}
+
+// -----
+
+// Legacy scheduling only recognizes a direct to_tensor, even for a tagged load.
+// CHECK-LABEL: func.func @legacy_packed_q_load(
+// CHECK: scope.scope
+// CHECK: } {ssbuffer.block_id = 10 : i32, ssbuffer.core_type = "VECTOR", ssbuffer.load}
+// CHECK: } {ssbuffer.block_id = 10 : i32, ssbuffer.core_type = "VECTOR"}
+// CHECK: linalg.matmul {{.*}}ssbuffer.block_id = 20 : i32, ssbuffer.core_type = "CUBE"
+// CHECK: ssbuffer.core_type = "UNDETERMINED, VECTOR"
+module attributes {ssbuffer.legacy_load_pipeline} {
+  func.func @legacy_packed_q_load(%q: memref<128x128xbf16>, %k: tensor<128x128xbf16>, %acc: tensor<128x128xf32>, %n: index) {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %empty = tensor.empty() : tensor<128x128xbf16>
+    %result:2 = scf.for %iv = %c0 to %n step %c1 iter_args(%phase = %c0, %old = %empty) -> (index, tensor<128x128xbf16>) {
+      %first = arith.cmpi eq, %phase, %c0 {ssbuffer.block_id = 5 : i32, ssbuffer.outer_event_control} : index
+      %loaded = scf.if %first -> (tensor<128x128xbf16>) {
+        %packed = scope.scope : () -> tensor<128x128xbf16> {
+          %buffer = memref.alloc() : memref<128x128xbf16>
+          memref.copy %q, %buffer : memref<128x128xbf16> to memref<128x128xbf16>
+          %tensor = bufferization.to_tensor %buffer restrict writable : memref<128x128xbf16> to tensor<128x128xbf16>
+          scope.return %tensor : tensor<128x128xbf16>
+        } {ssbuffer.block_id = 10 : i32, ssbuffer.core_type = "VECTOR", ssbuffer.load}
+        scf.yield %packed : tensor<128x128xbf16>
+      } else {
+        scf.yield %old : tensor<128x128xbf16>
+      } {ssbuffer.block_id = 10 : i32, ssbuffer.core_type = "VECTOR"}
+      %product = linalg.matmul {ssbuffer.block_id = 20 : i32, ssbuffer.core_type = "CUBE"} ins(%loaded, %k : tensor<128x128xbf16>, tensor<128x128xbf16>) outs(%acc : tensor<128x128xf32>) -> tensor<128x128xf32>
+      scf.yield %c1, %loaded : index, tensor<128x128xbf16>
+    } {ssbuffer.core_type = "UNDETERMINED, VECTOR", ssbuffer.explicit_main_loop, ssbuffer.outer_event_control_count = 1 : i32}
+    return
+  }
+}

@@ -16,6 +16,8 @@ CASES = [
     dict(name="table", op="vgather", shape=(320, ), out=(129, ), dtype="i32"),
     dict(name="rows", op="vgather", shape=(32, 128), out=(1, 128)),
     dict(name="sum", op="vcumsum", shape=(65, )),
+    dict(name="sum_cross_block", op="vcumsum", shape=(1025, )),
+    dict(name="suffix_cross_block", op="vcumsum", shape=(1025, ), reverse=True),
     dict(name="suffix", op="vcumsum", shape=(64, 16), reverse=True, comp=True),
     dict(name="volume", op="vcumsum", shape=(64, 8, 8)),
     dict(name="compensated", op="vcumsum", shape=(17, 2, 8), comp=True),
@@ -65,6 +67,7 @@ def test_ir(case):
     text = str(lower_offline(module, ctx))
     assert text.count("hivm.hir." + case["op"] + " ") == 1
     assert ("needs_compensation" in text) == constants["COMP"]
+    assert ("temp_buffer(" in text) == (case["op"] == "vcumsum" and len(case["shape"]) == 1)
     if case["op"] == "vgather":
         assert "gather_axis = 0" in text and "#hivm.vf_mode<SIMT>" in text
     else:

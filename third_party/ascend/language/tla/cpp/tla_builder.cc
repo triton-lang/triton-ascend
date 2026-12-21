@@ -43,6 +43,7 @@
 #include "mlir/Interfaces/ViewLikeInterface.h"
 #include "mlir/Support/LLVM.h"
 #include "llvm/ADT/StringMap.h"
+#include "llvm/Support/MathExtras.h"
 
 #include <optional>
 #include <utility>
@@ -1691,7 +1692,18 @@ void init_tla_builder(py::module &&m) {
           [](TLABuilder &self, Value src, Value dst, int64_t axis, bool reverse,
              bool needsCompensation) {
             checkBufferOutput(dst, src);
-            auto op = self.create<hivm::VCumsumOp>(TypeRange{}, src, dst, ArrayRef<int64_t>{axis}, reverse);
+            auto type = cast<MemRefType>(src.getType());
+            Value temp;
+            if (type.getRank() == 1) {
+              // Match HIVM's 1D SIMT scan allocation. Reusing dst for warp
+              // totals would overwrite earlier blocks of the prefix sum.
+              int64_t slots = 2 * llvm::divideCeil(type.getDimSize(0), 32);
+              auto tempType = MemRefType::get({slots}, type.getElementType(),
+                                             MemRefLayoutAttrInterface{}, type.getMemorySpace());
+              temp = self.create<memref::AllocOp>(tempType).getResult();
+            }
+            auto op = self.create<hivm::VCumsumOp>(TypeRange{}, src, dst, temp,
+                                                   ArrayRef<int64_t>{axis}, reverse);
             if (needsCompensation)
               op->setAttr("needs_compensation", self.getBuilder().getUnitAttr());
           },

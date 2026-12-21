@@ -16,6 +16,14 @@
 
 namespace mlir::ascend {
 
+enum class TransposeOwner : uint8_t {
+  Materialized,
+  DotLhs,
+  DotRhs,
+  DotBoth,
+  FixpipeGM
+};
+
 /// Mode-independent semantic description of one TTIR `tt.trans` operation.
 struct TransposeWorkload {
   /// Input tensor shape when statically known; empty for dynamic shapes.
@@ -41,11 +49,9 @@ struct TransposeWorkload {
   /// ceil-division matches legacy integer element scaling. Zero means derive
   /// from `logicalElements * legacyInnermostExtent`.
   int64_t legacyFallbackElementsOverride = 0;
-  /// True when the transpose is a static 2D `[1, 0]` FP16/BF16 op whose result
-  /// is consumed exclusively as the direct RHS operand (operand #1) of plain
-  /// `tt.dot` within the same or a descendant region, and every consuming Stage
-  /// is guaranteed SIMD-only (SIMD-legal and not local-SIMT-materializable).
-  bool directSimdCubeDotRhsOnly = false;
+  /// Proven owner of this layout on a verified SIMD route. SIMT and
+  /// unverified targets still price a materialized transpose.
+  TransposeOwner owner = TransposeOwner::Materialized;
 
   bool isValid() const;
   bool canMergeWith(const TransposeWorkload &other) const;

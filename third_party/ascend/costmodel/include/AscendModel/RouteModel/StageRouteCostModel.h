@@ -567,7 +567,9 @@ struct StageResourceCycles {
   /// included in `compute` (not additive).
   double transpose = 0.0;
   bool hasLegacyTransposeFallback = false;
-  bool hasAbsorbedCubeDotTranspose = false;
+  bool hasAbsorbedDotRhs = false;
+  bool hasAbsorbedDotLhs = false;
+  bool hasAbsorbedFixpipeGM = false;
   bool hasUnprofiledTranspose = false;
   /// Serialized backend completion paid once per semantic tensor-operation
   /// instance.

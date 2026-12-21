@@ -4483,8 +4483,8 @@ static llvm::Expected<StageCostModelSummary> evaluateStageModel(
   // Non-empty targets were already validated against
   // `profile.compatibleTargets` in `estimateSimdSimtCandidatesImpl`; empty or
   // unverified targets remain conservatively disabled.
-  hardwareProfile.simdCubeDotRhsTransposeAbsorptionVerified =
-      isVerifiedSimdCubeDotRhsTarget(options.actualTarget);
+  hardwareProfile.simdCubeTransposeAbsorptionVerified =
+      isVerifiedSimdCubeTransposeTarget(options.actualTarget);
   hardwareProfile.baseSimtWarpCount = std::max<int64_t>(1, numWarps);
   hardwareProfile.logicalProgramCountHint = logicalProgramCountHint;
   hardwareProfile.physicalCoreCountHint = physicalCoreCountHint;

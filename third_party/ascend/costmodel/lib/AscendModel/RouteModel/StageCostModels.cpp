@@ -1563,14 +1563,14 @@ static std::optional<StageResourceCycles> mapWorkload(
         transposeWorkloadsDescribeOperation(work, totalElements)) {
       transposePricedViaWorkload = true;
       const StageMode mode = simd ? StageMode::SIMD : StageMode::SIMT;
-      const bool verifiedCubeDotRhsAbsorption =
+      const bool verifiedCubeAbsorption =
           hardwareProfile &&
-          hardwareProfile->simdCubeDotRhsTransposeAbsorptionVerified;
+          hardwareProfile->simdCubeTransposeAbsorptionVerified;
       const double issueWidth = static_cast<double>(profile.issueWidth);
       bool anyTriggersGridStrideStartup = false;
       for (const TransposeWorkload &transpose : work.transposeWorkloads) {
         const TransposeCostResult priced = evaluateTransposeWorkload(
-            transpose, profile, mode, verifiedCubeDotRhsAbsorption);
+            transpose, profile, mode, verifiedCubeAbsorption);
         anyTriggersGridStrideStartup |= priced.triggersGridStrideStartup;
         resources.operationCompletion += priced.operationCompletionCycles;
         resources.compute += priced.tTransposeSystemCycles;
@@ -1579,12 +1579,24 @@ static std::optional<StageResourceCycles> mapWorkload(
           transposeIssueInstructions +=
               transpose.count *
               std::ceil(priced.issueWorkElements / issueWidth);
-        if (priced.pricingMode == TransposePricingMode::CubeDotRhsAbsorbed) {
-          resources.hasAbsorbedCubeDotTranspose = true;
-        } else {
+        switch (priced.pricingMode) {
+        case TransposePricingMode::CubeDotLhsAbsorbed:
+          resources.hasAbsorbedDotLhs = true;
+          break;
+        case TransposePricingMode::CubeDotRhsAbsorbed:
+          resources.hasAbsorbedDotRhs = true;
+          break;
+        case TransposePricingMode::CubeDotBothAbsorbed:
+          resources.hasAbsorbedDotLhs = resources.hasAbsorbedDotRhs = true;
+          break;
+        case TransposePricingMode::FixpipeGMAbsorbed:
+          resources.hasAbsorbedFixpipeGM = true;
+          break;
+        case TransposePricingMode::LegacyMaterializedFallback:
           resources.hasLegacyTransposeFallback = true;
           if (!priced.hasPricingRate)
             resources.hasUnprofiledTranspose = true;
+          break;
         }
       }
       if (anyTriggersGridStrideStartup) {
@@ -4983,7 +4995,8 @@ StageCostEvaluator::evaluate(const StagePartition &partition,
       bool hasUnprofiledExecution = resources->hasUnprofiledTranspose;
       const bool transposePricedViaWorkload =
           resources->hasLegacyTransposeFallback ||
-          resources->hasAbsorbedCubeDotTranspose;
+          resources->hasAbsorbedDotRhs || resources->hasAbsorbedDotLhs ||
+          resources->hasAbsorbedFixpipeGM;
       for (const auto &entry : stage.workload.operationCounts) {
         // generic.issue is the intentional class for shape/view/layout
         // bookkeeping that consumes issue capacity but no FP32 ALU resource.
@@ -5004,7 +5017,11 @@ StageCostEvaluator::evaluate(const StagePartition &partition,
       }
       if (resources->hasLegacyTransposeFallback)
         cost.formulaEvidence += "+transpose:legacy_materialized_fallback";
-      if (resources->hasAbsorbedCubeDotTranspose)
+      if (resources->hasAbsorbedFixpipeGM)
+        cost.formulaEvidence += "+transpose:fixpipe_gm_absorbed";
+      if (resources->hasAbsorbedDotLhs)
+        cost.formulaEvidence += "+transpose:cube_dot_lhs_absorbed";
+      if (resources->hasAbsorbedDotRhs)
         cost.formulaEvidence += "+transpose:cube_dot_rhs_absorbed";
       if (hasUnprofiledExecution)
         cost.formulaEvidence += "+unprofiled_vector_execution";

@@ -115,6 +115,15 @@ static void finalizeScalarPointers(ModuleOp module) {
   });
 }
 
+// SIMT templates need dynamic shared memory even in a Vector scope.
+// The 1-D cumsum symbol uses SIMT Sklansky. The 1-D f32 cumprod symbol
+// uses the vector template, as do the supported multi-dimensional scans.
+static bool usesSimtTemplate(Operation *op) {
+  if (auto sum = dyn_cast<hivm::VCumsumOp>(op))
+    return cast<ShapedType>(sum.getSrc().getType()).getRank() == 1;
+  return isa<hivm::StrideLoadOp, hivm::StrideStoreOp, hivm::VGatherOp>(op);
+}
+
 class TLAKernelEntryConversion final
     : public OpConversionPattern<triton::FuncOp> {
 public:
@@ -144,7 +153,12 @@ public:
       target.setArgAttrs(i + 2, attrs);
     target->setAttr("global_kernel", rewriter.getStringAttr("local"));
     target->setAttr("mix_mode", rewriter.getStringAttr("aiv"));
-    target->setAttr("parallel_mode", rewriter.getStringAttr("simd"));
+    auto simt = source.walk([](Operation *op) {
+      return usesSimtTemplate(op) ? WalkResult::interrupt()
+                                  : WalkResult::advance();
+    });
+    StringRef parallelMode = simt.wasInterrupted() ? "mix_simd_simt" : "simd";
+    target->setAttr("parallel_mode", rewriter.getStringAttr(parallelMode));
     target->setAttr("SyncBlockLockArgIdx", rewriter.getI64IntegerAttr(0));
     target->setAttr("WorkspaceArgIdx", rewriter.getI64IntegerAttr(1));
 

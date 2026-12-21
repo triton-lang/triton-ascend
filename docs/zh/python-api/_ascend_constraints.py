@@ -1191,6 +1191,49 @@ CONSTRAINTS = {
         "example":
         "copy",
     },
+    **{
+        f"{_TLA_PREFIX}.{name}": {
+            "constraints": [
+                "Ascend 950 上，在 ``tla.scope.vector()`` 内、SIMD 和 SIMT VF 外调用。",
+                "GM 视图为一维且步长为 1，UB 缓冲区为静态、连续、偏移为 0 的一至三维数组。",
+                "两端元素类型须相同，可选 float16、bfloat16、float32 或 int32。",
+                "偏移和步长以 GM 元素计。每个 UB 轴指定一个正步长和一个非负有效数，各轴有效数按 UB 形状截取。",
+                "偏移非负。运行时下标可用 int32 或 int64，须保证地址在视图内，偏移加各轴有效数乘步长的总和可用 int32 表示。",
+                behavior,
+            ],
+            "example":
+            "stride",
+        }
+        for name, behavior in (
+            ("stride_load", "无效位置填入 ``other``，运行时填充值的类型须与缓冲区元素相同。"),
+            ("stride_store", "有效位置的 GM 写入范围须互不重叠，其余 GM 元素保持原值。"),
+        )
+    },
+    **{
+        f"{_TLA_PREFIX}.{name}": {
+            "constraints": [
+                "Ascend 950 上，在 ``tla.scope.vector()`` 内、SIMD 和 SIMT VF 外调用。",
+                "使用静态、连续、偏移为 0 的 UB 缓冲区。目标与输入不得共享存储。仅支持第 0 维。",
+                *constraints,
+            ],
+            "example":
+            "buffer_ops",
+        }
+        for name, constraints in (
+            ("vgather", [
+                "一维或二维，源和目标同为 float32 或 int32，非收集维长度相同。索引为与目标同形的 int32。",
+                "负索引加一次源第 0 维长度。调整后仍越界时保留目标原值，需要确定值时请先初始化目标。",
+            ]),
+            ("vcumsum", [
+                "输入输出为同形的一至三维 float32，二维或三维时末维长度须为 8 的倍数。",
+                "前缀和包含当前位置。``reverse=True`` 从末行向首行累加，二维和三维支持 ``needs_compensation=True`` 补偿求和。",
+            ]),
+            ("vcumprod", [
+                "输入输出为同形的一至三维 float32，二维或三维时末维长度须为 8 的倍数。",
+                "前缀积包含当前位置。``reverse=True`` 从末行向首行累乘。",
+            ]),
+        )
+    },
     f"{_TLA_PREFIX}.view": {
         "constraints": [
             "指针入口：``src`` 必须是指针 tensor，``strides`` 为最终 memref 步长，默认行主序。",

@@ -118,6 +118,7 @@ from .scalar import load_scalar, store_scalar, select, abs, maximum, minimum, ca
 from .aux_ops import annotate_multi_buffer, assume
 
 from . import math
+from . import libdevice
 from .math import compensated_rstd, truncmod, sqrt
 from .debug import device_assert, device_print
 
@@ -238,6 +239,7 @@ __all__ = [
 
     # math helpers / diagnostics
     "math",
+    "libdevice",
     "compensated_rstd",
     "truncmod",
     "sqrt",

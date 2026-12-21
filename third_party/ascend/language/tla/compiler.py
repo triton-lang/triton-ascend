@@ -156,12 +156,16 @@ def _infer_tla_kernel_mode(module, context):
     builder.set_op_attr(entry, "hivm.func_core_type", builder.parse_attr(f"#hivm.func_core_type<{core_type}>"))
     builder.set_op_attr(entry, "mix_mode", builder.get_string_attr("aiv" if core_type == "AIV" else "mix"))
     module.set_attr("hivm.module_core_type", builder.parse_attr(f"#hivm.module_core_type<{core_type}>"))
-    # MIX only when a SIMT scope exists; the binding can't read dialect-typed
-    # vf_mode, so match it on the printed scope too.
+    # SIMT custom calls also require mixed launch metadata, even when their
+    # surrounding Vector scope carries no VF mode.
     scopes = []
     module.walk(scopes.append)
-    has_simt = any(op.get_name() == "scope.scope" and (
-        op.get_str_attr("vector_mode") == "simt" or "#hivm.vf_mode<SIMT>" in str(op)) for op in scopes)
+    has_simt = any(op.get_name() == "scope.scope" and op.get_str_attr("vector_mode") == "simt" for op in scopes)
+    # Generic operation bindings do not expose dialect attributes or print IR.
+    # Inspect the module text for SIMT custom-call attributes instead.
+    has_simt = has_simt or any(
+        re.search(r"\bhivm\.hir\.custom(?:_macro)?\b", line) and "#hivm.vf_mode<SIMT>" in line
+        for line in str(module).splitlines())
     if has_simt:
         builder.set_op_attr(entry, "hivm.vf_mode", builder.parse_attr("#hivm.vf_mode<MIX>"))
 

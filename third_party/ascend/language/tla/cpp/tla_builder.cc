@@ -1205,19 +1205,19 @@ void init_tla_builder(py::module &&m) {
       .def(
           "create_simd_vci",
           [](TLABuilder &self, Value &index, py::object elem_tag, int32_t lanes,
-             bool increase) -> Value {
+             bool reverse) -> Value {
             auto &builder = self.getBuilder();
             auto *ctx = builder.getContext();
             auto elemTy = resolveSimdElementType(ctx, elem_tag);
             auto vecTy = VectorType::get({lanes}, elemTy);
-            auto vciTy = increase ? hivmave::VCIType::DECREASE
-                                  : hivmave::VCIType::INCREASE;
+            auto vciTy = reverse ? hivmave::VCIType::DECREASE
+                                 : hivmave::VCIType::INCREASE;
             auto op = self.create<hivmave::VFVCIOp>(
                 vecTy, index, hivmave::VCITypeAttr::get(ctx, vciTy));
             return op.getResult();
           },
           py::arg("index"), py::arg("elem_tag"), py::arg("lanes"),
-          py::arg("increase"))
+          py::arg("reverse"))
       .def(
           "create_simd_vcmp",
           [](TLABuilder &self, std::string &cmp, Value &lhs, Value &rhs,

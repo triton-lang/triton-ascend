@@ -1032,13 +1032,29 @@ def test_vdiv_exact_uses_vdivfhp_and_forwards_mask():
         simd.vdiv(_vec(64, tl.float32), _vec(64, tl.float32), precision="FTZ_FALSE", _semantic=_Semantic())
 
 
-def test_all_eight_apis_forward_the_exact_custom_mask_handle():
+@pytest.mark.parametrize("lanes,dtype", [(128, tl.uint16), (64, tl.uint32), (64, tl.uint64), (256, tl.int8),
+                                         (64, tl.float32), (32, tl.int32), (32, tl.int64)])
+def test_vmod_rejects_unsupported_vectors(lanes, dtype):
+    value = _vec(lanes, dtype)
+    with pytest.raises(ValueError, match="vmod requires"):
+        simd.vmod(value, value, mask=_mask(lanes), _semantic=_NoBuilder())
+
+
+def test_vmod_explicit_none_uses_all_lanes():
+    sem = _Semantic()
+    value = _vec(128, tl.int16)
+    simd.vmod(value, value, mask=tl.constexpr(None), _semantic=sem)
+    assert sem.builder.calls[0] == ("pge", ("ALL", 128))
+
+
+def test_apis_forward_the_exact_custom_mask_handle():
     """A caller-supplied mask must reach every builder call unchanged."""
     mask = _mask(64)
     a = _vec(64, tl.float32)
     b = _vec(64, tl.float32)
     cases = (
         (simd.vdiv, (a, b), 3),
+        (simd.vmod, (_vec(64, tl.int64), _vec(64, tl.int64)), 3),
         (simd.vmax, (a, b), 3),
         (simd.vmin, (a, b), 3),
         (simd.vmaxs, (a, 1.0), 3),
@@ -1064,6 +1080,8 @@ def test_mask_validation_and_custom_mask():
     # no default pge was emitted when a mask is supplied
     assert all(c[0] != "pge" for c in sem.builder.calls)
 
+    with pytest.raises(ValueError, match="mask must be vector<64xint1>"):
+        simd.vmod(_vec(64, tl.int64), _vec(64, tl.int64), mask=_mask(32), _semantic=_Semantic())
     with pytest.raises(ValueError, match="mask must be vector"):
         simd.vmax(_vec(64, tl.float32), _vec(64, tl.float32), mask=_mask(32), _semantic=_Semantic())
     with pytest.raises(ValueError, match="mask must be vector"):

@@ -80,6 +80,7 @@ from .alloc import alloc, reinterpret
 from .atomic import atomic_cas, atomic_xchg, atomic_add, atomic_max, atomic_min
 from .fill import fill
 from .sort import vbs32, merge_sort, sort_pairs
+from .buffer_ops import vgather, vcumsum, vcumprod
 from .stride import stride_load, stride_store
 from .dma import (
     LoadL2CachePolicy,
@@ -209,6 +210,9 @@ __all__ = [
     "store_ub_to_gm",
     "stride_load",
     "stride_store",
+    "vgather",
+    "vcumsum",
+    "vcumprod",
     "load_gm_to_l1",
     "load_gm_to_l1_mx_scale",
     "copy_ub_to_ub",

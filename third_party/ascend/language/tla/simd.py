@@ -45,6 +45,7 @@ API                           AVE op
 ``vabsdif`` / ``vexpdif``     ``ave.hir.vabs_diff`` / ``ave.hir.vexpdif``
 ``vdup`` / ``vdups``          ``ave.hir.broadcast`` (masked ``vdups``)
 ``vdupv``                     ``ave.hir.vector_broadcast`` (lowest/highest lane)
+``vci``                       ``ave.hir.vci`` (ascending or reversed indices)
 ``ppack`` / ``punpack``        ``ave.hir.preg.pack`` / ``ave.hir.preg.unpack``
 ``pintlv`` / ``pdintlv``       ``ave.hir.preg.interleave`` / ``ave.hir.preg.deinterleave``
 ``vselr``                     ``ave.hir.vselr`` (bitwise register gather)
@@ -97,7 +98,7 @@ import enum
 
 import triton.language as tl
 from .core import buffer, buffer_access, vector, vector_type
-from triton.language.core import builtin, tensor, _unwrap_if_constexpr
+from triton.language.core import builtin, int32, tensor, _unwrap_if_constexpr
 
 from . import simd_semantic as ss
 
@@ -404,6 +405,12 @@ _POS_HIGHEST_ALIASES = ("POS_HIGHEST", "HIGHEST")
 # MLIR element types are signless, so the frontend must select the unsigned AVE
 # op / cast attribute itself.
 _OP_ELEM_SUPPORT = {
+    "vci": {
+        "float": ("f16", "f32"),
+        "signed": ("i8", "i16", "i32"),
+        "unsigned": (),
+        "hint": "i8/i16/i32/f16/f32",
+    },
     # VFDivOp: f16/f32 lower to the VdivSX intrinsic.  HIVMAVEToStandard
     # forces 16/32-bit integer VFDivOp to the library wrappers
     # _mlir_ciface_vdiv_{int,uint}{16,32}_t (not to VdivS/VdivU intrinsics),
@@ -3344,29 +3351,38 @@ def vreduce_min(regs, _semantic=None) -> vector:
 
 
 @builtin
-def vci(base, _semantic=None) -> vector:
+def vci(base, dtype=int32, reverse=False, _semantic=None) -> vector:
     """
-    Lane-index register: lane ``i`` holds ``base + i`` (``ave.hir.vci``).
+    Generate one full register of consecutive values with ``ave.hir.vci``.
+    For ``N = 2048 // dtype.primitive_bitwidth``, lane ``i`` holds
+    ``base + i`` or, with ``reverse=True``, ``base + (N - 1 - i)``.
+    Integer results wrap on overflow. Floating-point results are rounded
+    to the selected format and can repeat.
 
-    The AVE VCI lowering supports i8/i16/i32/f16/f32 element widths; this
-    interface fixes the element type to i32 with 64 lanes (2048 bits).  The
-    ``base`` is either a Python int / constexpr (lowered to an ``arith.constant
-    i32``) or a scalar i32 tensor (e.g. ``tl.program_id(0) * 64``).
-
-    :param base: starting index for lane 0
+    :param base: compile-time number or a scalar tensor of exactly ``dtype``.
+        Integer registers require an in-range integer base.
+    :param dtype: ``tl.int8``, ``tl.int16``, ``tl.int32`` (default),
+        ``tl.float16`` or ``tl.float32``.
+    :param reverse: compile-time bool selecting the reversed sequence.
     """
+    dtype = _unwrap_if_constexpr(dtype)
+    if not isinstance(dtype, tl.dtype):
+        raise ValueError("vci dtype must be a tl.dtype")
+    tag = _elem_tag(dtype)
+    _require_elem_support("vci", tag, _is_unsigned(dtype))
+    reverse = _unwrap_if_constexpr(reverse)
+    if type(reverse) is not bool:
+        raise TypeError("vci reverse must be a compile-time bool")
     base = _unwrap_if_constexpr(base)
     if isinstance(base, tensor):
-        if base.type.is_block() or base.dtype != tl.int32:
-            raise TypeError("vci base must be a scalar int32")
-        base_handle = base.handle
-    else:
-        if type(base) is not int or not -(2**31) <= base < 2**31:
-            raise ValueError("vci base must be a compile-time int32 or scalar int32 tensor")
-        base_handle = _semantic.builder.create_simd_scalar("i32", float(base))
-    lanes = _lanes_for("i32")
-    handle = _semantic.builder.create_simd_vci(base_handle, "i32", lanes, False)
-    return vector(handle, vector_type(lanes, tl.int32))
+        if base.type.is_block() or base.dtype != dtype:
+            raise TypeError(f"vci base must be a scalar {dtype}")
+    elif type(base) is not int and not (dtype.is_floating() and type(base) is float):
+        raise ValueError(f"vci base must be a compile-time {dtype} or scalar {dtype} tensor")
+    base_handle = _make_scalar(base, dtype, tag, "vci", _semantic)
+    lanes = _lanes_for(tag)
+    handle = _semantic.builder.create_simd_vci(base_handle, tag, lanes, reverse)
+    return vector(handle, vector_type(lanes, dtype))
 
 
 @builtin

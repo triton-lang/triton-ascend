@@ -21,6 +21,7 @@
 import triton
 import triton.language as tl
 import triton.language.extra.cann.extension as al
+from triton.backends.ascend.utils import is_register_based_arch
 
 import torch
 import torch_npu
@@ -60,6 +61,10 @@ def extension_flip_2d_kernel(x_ptr, out_ptr, M: tl.constexpr, N: tl.constexpr, D
 @pytest.mark.parametrize("shape,dim", [((4, 8), 0), ((4, 8), -1), ((4, 8), -2), ((1, 8), 0)])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.int32])
 def test_extension_flip_simt(shape, dim, dtype):
+    target = triton.runtime.driver.active.get_current_target()
+    if not is_register_based_arch(target.arch):
+        pytest.skip('simt_only requires an Ascend 950 or 960 target')
+
     x = torch.arange(shape[0] * shape[1], dtype=dtype).reshape(shape)
     out = torch.empty_like(x, device="npu")
     extension_flip_2d_kernel[(1, )](x.npu(), out, *shape, dim, compile_mode="simt_only")

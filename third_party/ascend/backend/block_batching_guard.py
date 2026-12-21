@@ -770,9 +770,7 @@ def static_cv_mask_refusal(guard):
     if guard.get("require_same_fractal_bounds") is not True:
         return None
     inputs = guard.get("cv_mask_contract", {}).get("inputs", [])
-    reduction_axes = {}
-    for item in inputs:
-        reduction_axes.setdefault(item["access"], set()).add(item["axes"][1 if item["operand"] == 0 else 0])
+    reduction_axes = {item["access"]: item["axes"][1 if item["operand"] == 0 else 0] for item in inputs}
     for aid, access in enumerate(guard.get("accesses", [])):
         shape, width = access.get("shape", []), access.get("bytes")
         if access.get("write") or len(shape) != 2 or width not in (2, 4):
@@ -821,7 +819,8 @@ def static_cv_mask_refusal(guard):
         if any(n == 0 or (n + quantum - 1) // quantum != (full + quantum - 1) // quantum
                for n, full in zip(active, shape)):
             return "CV_BATCH_PADDING_NOT_PROVEN"
-        if any(active[axis] < shape[axis] for axis in reduction_axes.get(aid, ())):
+        reduction = reduction_axes.get(aid)
+        if reduction is not None and active[reduction] < shape[reduction]:
             return "CV_BATCH_REDUCTION_MASK_NOT_PROVEN"
     return None
 
@@ -873,26 +872,14 @@ def _cv_requirements(guard):
         raise GuardFailure("INVALID_GUARD_SCHEMA")
     cv_contract = guard.get("cv_mask_contract") if require_same_fractal_bounds else None
     if require_same_fractal_bounds:
-        if (type(cv_contract) is not dict or cv_contract.get("version") not in (1, 2)
-                or type(cv_contract.get("inputs")) is not list
+        if (type(cv_contract) is not dict or cv_contract.get("version") != 1
+                or type(cv_contract.get("inputs")) is not list or len(cv_contract["inputs"]) != 2
                 or type(cv_contract.get("outputs")) is not list or not cv_contract["outputs"]):
             raise GuardFailure("CV_BATCH_DOT_CONTRACT_NOT_PROVEN")
         if any(type(x) is not dict for x in cv_contract["inputs"]):
             raise GuardFailure("CV_BATCH_DOT_CONTRACT_NOT_PROVEN")
-        inputs = cv_contract["inputs"]
-        if cv_contract["version"] == 1:
-            if len(inputs) != 2 or {x.get("operand") for x in inputs} != {0, 1}:
-                raise GuardFailure("CV_BATCH_DOT_CONTRACT_NOT_PROVEN")
-        else:
-            if len(inputs) != 3 or any(type(x.get("dot")) is not int or
-                                       type(x.get("operand")) is not int for x in inputs):
-                raise GuardFailure("CV_BATCH_DOT_CONTRACT_NOT_PROVEN")
-            slots = {(x["dot"], x["operand"]) for x in inputs}
-            if slots not in ({(0, 0), (0, 1), (1, 0)}, {(0, 0), (0, 1), (1, 1)}):
-                raise GuardFailure("CV_BATCH_DOT_CONTRACT_NOT_PROVEN")
-            # The first dot's spatial tails could become the second dot's K
-            # tails. Until that relationship is modeled, require full tiles.
-            require_full_masks = True
+        if {x.get("operand") for x in cv_contract["inputs"]} != {0, 1}:
+            raise GuardFailure("CV_BATCH_DOT_CONTRACT_NOT_PROVEN")
         input_axes = {}
         for item in cv_contract["inputs"]:
             aid, operand, axes = item.get("access"), item["operand"], item.get("axes")

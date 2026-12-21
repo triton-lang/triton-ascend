@@ -527,73 +527,49 @@ bool constantZero(Value value) {
 std::optional<llvm::json::Object>
 cvMaskContract(ArrayRef<Operation *> originals,
                const BatchRewriteWorkspace &access) {
-  SmallVector<Operation *, 2> dots;
+  Operation *dot = nullptr;
+  bool multiple = false;
   for (auto *top : originals)
     top->walk([&](Operation *op) {
       if (!isa<triton::DotOp>(op))
         return;
-      dots.push_back(op);
+      if (dot)
+        multiple = true;
+      dot = op;
     });
-  if (dots.empty() || dots.size() > 2 ||
-      (dots.size() == 2 && dots[0]->getBlock() != dots[1]->getBlock()))
+  if (!dot || multiple)
     return std::nullopt;
   const auto &ids = access.sourceIDsByOp();
   A inputs, outputs;
-  bool chained = false;
-  for (auto [dotIndex, dot] : llvm::enumerate(dots)) {
-    for (unsigned operand = 0; operand < 2; ++operand) {
-      Value value = dot->getOperand(operand);
-      SmallVector<int32_t> axes{0, 1};
-      unsigned budget = 4096;
-      while (true) {
-        auto type = dyn_cast<RankedTensorType>(value.getType());
-        Operation *op = value.getDefiningOp();
-        if (!budget-- || !type || type.getRank() != 2 || !op)
+  for (unsigned operand = 0; operand < 2; ++operand) {
+    Value value = dot->getOperand(operand);
+    SmallVector<int32_t> axes{0, 1};
+    unsigned budget = 4096;
+    while (true) {
+      auto type = dyn_cast<RankedTensorType>(value.getType());
+      Operation *op = value.getDefiningOp();
+      if (!budget-- || !type || type.getRank() != 2 || !op)
+        return std::nullopt;
+      if (isa<triton::LoadOp>(op)) {
+        auto it = ids.find(op);
+        if (it == ids.end())
           return std::nullopt;
-        if (isa<triton::LoadOp>(op)) {
-          auto it = ids.find(op);
-          if (it == ids.end())
-            return std::nullopt;
-          llvm::json::Object input{{"access", it->second},
-                                   {"operand", operand},
-                                   {"axes", A{axes[0], axes[1]}}};
-          if (dots.size() == 2)
-            input["dot"] = static_cast<int64_t>(dotIndex);
-          inputs.push_back(std::move(input));
-          break;
-        }
-        if (dotIndex == 1 && op == dots.front()) {
-          if (chained)
-            return std::nullopt;
-          chained = true;
-          break;
-        }
-        if (auto trans = dyn_cast<triton::TransOp>(op)) {
-          for (auto &axis : axes)
-            axis = trans.getOrder()[axis];
-          value = trans.getSrc();
-        } else if (isa<arith::ExtFOp, arith::TruncFOp>(op)) {
-          value = op->getOperand(0);
-        } else if (dotIndex == 1 && isa<arith::MulFOp>(op)) {
-          // Follow exactly one data input; the other must be a uniform literal.
-          auto lhs = op->getOperand(0), rhs = op->getOperand(1);
-          auto isSplatConstant = [](Value v) {
-            auto c = v.getDefiningOp<arith::ConstantOp>();
-            auto dense = c ? dyn_cast<DenseFPElementsAttr>(c.getValue())
-                           : DenseFPElementsAttr{};
-            return dense && dense.isSplat();
-          };
-          if (isSplatConstant(lhs) == isSplatConstant(rhs))
-            return std::nullopt;
-          value = isSplatConstant(lhs) ? rhs : lhs;
-        } else {
-          return std::nullopt;
-        }
+        inputs.push_back(llvm::json::Object{{"access", it->second},
+                                            {"operand", operand},
+                                            {"axes", A{axes[0], axes[1]}}});
+        break;
+      }
+      if (auto trans = dyn_cast<triton::TransOp>(op)) {
+        for (auto &axis : axes)
+          axis = trans.getOrder()[axis];
+        value = trans.getSrc();
+      } else if (isa<arith::ExtFOp, arith::TruncFOp>(op)) {
+        value = op->getOperand(0);
+      } else {
+        return std::nullopt;
       }
     }
   }
-  if (dots.size() == 2 && (!chained || inputs.size() != 3))
-    return std::nullopt;
   for (auto [id, fact] : llvm::enumerate(access.facts->accesses())) {
     if (!fact.write)
       continue;
@@ -604,7 +580,7 @@ cvMaskContract(ArrayRef<Operation *> originals,
   }
   if (outputs.empty())
     return std::nullopt;
-  return llvm::json::Object{{"version", dots.size() == 2 ? 2 : 1},
+  return llvm::json::Object{{"version", 1},
                             {"inputs", std::move(inputs)},
                             {"outputs", std::move(outputs)}};
 }

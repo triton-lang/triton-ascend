@@ -683,7 +683,7 @@ class BatchKernel:
         self._vv_mode = report.get("cv_mode") == "disabled"
         if self._vv_mode:
             report = deepcopy(report)
-        self.request, self._compile_report = request, report
+        self.request, self.block_batching = request, report
         self.positions = positions
         from .block_batching_report import validate_vv_loop_contract
         self._preserve_grid = (validate_vv_loop_contract(candidate.metadata._asdict())
@@ -703,7 +703,7 @@ class BatchKernel:
     def _set_primary(self, kernel):
         self._primary = kernel
         self.hash = kernel.hash
-        fields = dict(kernel.metadata._asdict(), block_batching=self._compile_report)
+        fields = dict(kernel.metadata._asdict(), block_batching=self.block_batching)
         self.metadata = namedtuple("BatchKernelMetadata", sorted(fields))(**fields)
 
     def publish_manifest(self):
@@ -711,7 +711,7 @@ class BatchKernel:
         manifest = {
             "version": 1, "baseline_hash": self.baseline.hash, "candidate_hash":
             self.candidate.hash if self.candidate is not None else None, "request":
-            {"factor": self.request.factor, "axis": self.request.axis}, "report": self._compile_report
+            {"factor": self.request.factor, "axis": self.request.axis}, "report": self.block_batching
         }
         payload = json.dumps(manifest, sort_keys=True)
         identity = hashlib.sha256(payload.encode()).hexdigest()
@@ -729,17 +729,8 @@ class BatchKernel:
         return getattr(self._primary, name)
 
     @property
-    def block_batching(self):
-        # Preserve the compile report for manifests and expose the actual CV
-        # launch factor to legacy callers, without leaking across threads.
-        launch = getattr(self._local, "launch", None)
-        if self._vv_mode or launch is None:
-            return self._compile_report
-        return {**self._compile_report, **launch}
-
-    @property
     def last_launch(self):
-        result = getattr(self._local, "launch", None) or {"runtime_status": "NOT_LAUNCHED"}
+        result = getattr(self._local, "launch", {"runtime_status": "NOT_LAUNCHED"})
         if self._vv_mode:
             return deepcopy(result)
         return result
@@ -761,7 +752,7 @@ class BatchKernel:
                     if isinstance(error,
                                   NotImplementedError) and not getattr(error, 'ascend_launcher_abi_mismatch', False):
                         raise
-                    self._compile_report.update(compile_status="REJECTED", reason=str(error), owner="none")
+                    self.block_batching.update(compile_status="REJECTED", reason=str(error), owner="none")
                     self.candidate = None
                     self._contract = None
                     self._set_primary(self.baseline)
@@ -779,7 +770,6 @@ class BatchKernel:
     def _dispatch(self, *launch):
         from triton import knobs
         from .block_batching_guard import integer, I32_MAX
-        self._local.launch = None
         grid = tuple(integer(x) for x in launch[:3])
         if any(x < 0 or x > I32_MAX for x in grid):
             raise ValueError("original grid must contain nonnegative i32 extents")
@@ -787,7 +777,7 @@ class BatchKernel:
             self._local.launch = {"runtime_status": "EMPTY_GRID", "applied_factor": 1, "original_grid": grid}
             return
         selected = self.baseline
-        reason = self._compile_report.get("reason", "CANDIDATE_UNAVAILABLE")
+        reason = self.block_batching.get("reason", "CANDIDATE_UNAVAILABLE")
         accepted = False
         arguments = launch[9:]
         contract = self._contract
@@ -809,7 +799,7 @@ class BatchKernel:
         result = selected.run(*forwarded)
         requested_factor = contract.factor if contract is not None else self.request.factor
         preserve_grid = contract.preserve_grid if contract is not None else self._preserve_grid
-        axis = contract.axis if contract is not None else self._compile_report.get("selected_axis")
+        axis = contract.axis if contract is not None else self.block_batching.get("selected_axis")
         factor = requested_factor if accepted else 1
         batch_grid = list(grid)
         if accepted and not preserve_grid:
@@ -822,7 +812,7 @@ class BatchKernel:
         }
         self._local.launch['grouping'] = 'loop_iterations' if accepted and preserve_grid else 'programs'
         if knobs.ascend.compile_only:
-            self._local.launch.update(runtime_status="NOT_LAUNCHED", applied_factor=1, reason="COMPILE_ONLY")
+            self._local.launch.update(runtime_status="NOT_LAUNCHED", reason="COMPILE_ONLY")
         return result
 
     def __getitem__(self, grid):

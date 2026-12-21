@@ -12,7 +12,6 @@ import subprocess
 import unittest
 from block_batching_test_utils import batching, bundle_environment, guard_module, PACKAGE, worker_module, assign_npu  # noqa: F401 - pytest fixtures
 from collections import namedtuple
-from copy import deepcopy
 from contextvars import ContextVar
 from pathlib import Path
 from types import SimpleNamespace, ModuleType
@@ -314,40 +313,6 @@ def test_cv_effect_proof_keeps_both_reduction_axes_and_padding(version):
         assert guard_module.check_guard(spec, [1 << 20, 1 << 30, 32], (2, 1, 1), 2) == (False, 'INVALID_EFFECT_PROOF')
 
 
-def _chained_dot_requirements(inputs):
-    return {
-        'require_full_masks': False,
-        'require_same_fractal_bounds': True,
-        'cv_mask_contract': {'version': 2, 'inputs': inputs, 'outputs': [1]},
-        'accesses': [{'write': False}, {'write': True}],
-    }
-
-
-@pytest.mark.parametrize('last_operand', [0, 1])
-def test_chained_dot_contract_requires_full_masks_for_each_consumer(last_operand):
-    inputs = [dict(access=0, operand=operand, axes=[0, 1], dot=dot)
-              for dot, operand in ((0, 0), (0, 1), (1, last_operand))]
-    full_masks, same_bounds, input_axes = guard_module._cv_requirements(
-        _chained_dot_requirements(inputs))
-    assert (full_masks, same_bounds) == (True, True)
-    # All three operands share one load. Both its axes are reduction axes;
-    # keeping only the last operand's axis would admit a masked K operand.
-    assert input_axes == {0: [1, 0]}
-
-
-@pytest.mark.parametrize('inputs', [
-    [dict(access=0, operand=operand, axes=[0, 1], dot=0) for operand in (0, 1)],
-    [dict(access=0, operand=1, axes=[0, 1], dot=0),
-     dict(access=0, operand=0, axes=[0, 1], dot=1),
-     dict(access=0, operand=0, axes=[0, 1], dot=1)],
-    [dict(access=0, operand=operand, axes=[0, 1], dot=dot)
-     for dot, operand in ((0, 0), (0, 1), (True, 0))],
-])
-def test_chained_dot_contract_rejects_incomplete_or_duplicate_slots(inputs):
-    with pytest.raises(guard_module.GuardFailure, match='CV_BATCH_DOT_CONTRACT_NOT_PROVEN'):
-        guard_module._cv_requirements(_chained_dot_requirements(inputs))
-
-
 # Public compile and deferred JIT hooks
 
 
@@ -634,22 +599,6 @@ class TestPreparedFallback(unittest.TestCase):
         self.dispatch()
         self.assertEqual(self.events, [("f1", "f1"), ("f1", "f1")])
         self.assertEqual(self.bundle.last_launch["applied_factor"], 1)
-
-    def test_runtime_status_stays_out_of_candidate_metadata(self):
-        compile_report = deepcopy(self.bundle._compile_report)
-        self.dispatch()
-        self.assertEqual(self.bundle._compile_report, compile_report)
-        self.assertEqual(self.bundle.metadata.block_batching, compile_report)
-        self.assertEqual(self.bundle.last_launch["runtime_status"], "APPLIED")
-        self.assertEqual(self.bundle.last_launch["applied_factor"], 2)
-        self.assertEqual(self.bundle.block_batching["runtime_status"], "APPLIED")
-        self.assertEqual(self.bundle.block_batching["applied_factor"], 2)
-
-    def test_unlaunched_report_is_static_and_has_no_previous_launch_status(self):
-        self.dispatch()
-        self.bundle._local.launch = None
-        self.assertEqual(self.bundle.last_launch, {"runtime_status": "NOT_LAUNCHED"})
-        self.assertEqual(self.bundle.block_batching, self.bundle._compile_report)
 
     def test_candidate_load_resource_failure_uses_complete_f1(self):
         from triton.runtime.errors import OutOfResources

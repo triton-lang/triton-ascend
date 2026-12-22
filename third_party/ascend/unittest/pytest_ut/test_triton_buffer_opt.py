@@ -18,9 +18,7 @@ def linearized_grouped_gather_kernel(
     query = row // G
     selected = tl.load(idx_ptr + query)
     cols = tl.arange(0, K)
-    values = tl.load(
-        src_ptr + selected[:, None] * (G * K) + head[:, None] * K + cols[None, :]
-    )
+    values = tl.load(src_ptr + selected[:, None] * (G * K) + head[:, None] * K + cols[None, :])
     tl.store(out_ptr + row[:, None] * K + cols[None, :], values)
 
 

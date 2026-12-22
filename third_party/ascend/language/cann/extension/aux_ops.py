@@ -36,23 +36,37 @@ class parallel(range):
         self.bind_sub_block = bind_sub_block
 
 
+def _unwrap_i64_hint_sequence(hint_val):
+    items = hint_val.values if isinstance(hint_val, core.tuple) else hint_val
+    unwrapped = []
+    for elem in items:
+        if isinstance(elem, core.constexpr):
+            elem = elem.value
+        if not isinstance(elem, int) or isinstance(elem, bool):
+            raise ValueError(f"Unsupported hint sequence element type: {type(elem)}")
+        unwrapped.append(elem)
+    return unwrapped
+
+
 def compile_hint_impl(ptr: tensor, hint_name: str, hint_val, builder: ir.builder):
     # simt mode does not support hint annotations
     # FIXME: is_simt_mode
     # if builder.is_simt_mode():
     #     return
+    if isinstance(hint_val, core.constexpr):
+        hint_val = hint_val.value
     # Check isinstance(hint_val, bool) first to handle False explicitly
     if isinstance(hint_val, bool):
         hint_val = builder.get_bool_attr(hint_val)
-    elif not hint_val:
+    elif hint_val is None:
         hint_val = builder.get_unit_attr()
     elif isinstance(hint_val, int):
         hint_val = builder.get_int32_attr(hint_val)
-    elif isinstance(hint_val, core.constexpr):
-        hint_val = builder.get_string_attr(hint_val.value)
-    elif isinstance(hint_val, (list, core.tuple)):
+    elif isinstance(hint_val, str):
+        hint_val = builder.get_string_attr(hint_val)
+    elif isinstance(hint_val, (list, tuple, core.tuple)):
         # only support i64 array attr for now
-        hint_val = builder.get_i64_array_attr(hint_val)
+        hint_val = builder.get_i64_array_attr(_unwrap_i64_hint_sequence(hint_val))
     else:
         raise ValueError(f"Unsupported hint value type: {type(hint_val)}")
     builder.create_annotation_mark(ptr.handle, hint_name, hint_val)
@@ -70,24 +84,16 @@ def compile_hint(ptr, hint_name, hint_val=None, _semantic=None):
     :type ptr: tensor
     :param hint_name: Hint identifier string (e.g., ``"hivm.multi_buffer"``).
     :type hint_name: str
-    :param hint_val: Hint value. Can be a bool, int, constexpr string, or list of
+    :param hint_val: Hint value. Can be a bool, int, str, constexpr, or list/tuple of
         integers (serialized as an i64 array attribute).
-    :type hint_val: bool | int | constexpr | list[int] | None
+    :type hint_val: bool | int | str | constexpr | list[int] | tuple[int, ...] | None
     """
     # simt mode does not support hint annotations
     if _semantic.builder.is_simt_mode():
         return
 
-    def _unwrap(val):
-        return _unwrap_if_constexpr(val) if val else val
-
     hint_name = _unwrap_if_constexpr(hint_name)
     assert isinstance(hint_name, str), f"hint name: {hint_name} is not string"
-    if isinstance(hint_val, (list, core.tuple)):
-        hint_val = [_unwrap(val) for val in hint_val]
-    else:
-        hint_val = _unwrap(hint_val)
-    hint_val = _unwrap_if_constexpr(hint_val) if hint_val else hint_val
     compile_hint_impl(ptr, hint_name, hint_val, _semantic.builder)
 
 

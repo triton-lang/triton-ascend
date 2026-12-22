@@ -2235,9 +2235,14 @@ class AutoTilingTuner(Autotuner):
                 self._user_config_diagnostics.abort(exc)
             raise
         finally:
-            if self._user_config_diagnostics is not None:
-                self._user_config_diagnostics.report()
-            self._user_config_diagnostics = None
+            # Configuration generation, pruning and benchmarking can fail before
+            # the final launch's cleanup block is reached.
+            self.nargs = None
+            try:
+                if self._user_config_diagnostics is not None:
+                    self._user_config_diagnostics.report()
+            finally:
+                self._user_config_diagnostics = None
 
     def _default_block_batching(self, options):
         # Apply after Config/caller options are combined, preserving explicit
@@ -2547,11 +2552,15 @@ class AutoTilingTuner(Autotuner):
             max_workers = min(psutil.cpu_count(logical=False) * 3 // 4, len(kernels_call))
             future_kernels = []
             failed_submission = None
+            submitted = None
             try:
                 with (
                         ThreadPoolExecutor(max_workers=max_workers) as executor,
                         triton.AsyncCompileMode(executor) as mode,
                 ):
+                    # AsyncCompileMode replaces its containers on exit. Keep the originals
+                    # until the executor has joined, including submissions that failed late.
+                    submitted = mode.raw_futures, mode.future_kernels
                     for config, fn in kernels_call.items():
                         self._record_user_config(config, "compiling", "Compilation did not complete.")
                         try:
@@ -2586,15 +2595,15 @@ class AutoTilingTuner(Autotuner):
                         # it cannot identify a failure in this pending config.
                         self._record_user_config(pending, "not_evaluated", "Parallel compilation interrupted:", exc=e)
             finally:
-                mode_obj = locals().get("mode") if "mode" in locals() else None
-                if mode_obj is not None:
-                    for raw in mode_obj.raw_futures:
+                if submitted is not None:
+                    raw_futures, kernels_by_key = submitted
+                    for raw in raw_futures:
                         e2 = getattr(raw, "_exception", None)
                         if e2 is not None:
                             e2.__traceback__ = None
                             e2.__context__ = None
                             e2.__cause__ = None
-                    for fk in mode_obj.future_kernels.values():
+                    for fk in kernels_by_key.values():
                         raw = getattr(fk, "future", None)
                         if raw is not None:
                             e2 = getattr(raw, "_exception", None)
@@ -2602,8 +2611,8 @@ class AutoTilingTuner(Autotuner):
                                 e2.__traceback__ = None
                                 e2.__context__ = None
                                 e2.__cause__ = None
-                    mode_obj.raw_futures.clear()
-                    mode_obj.future_kernels.clear()
+                    raw_futures.clear()
+                    kernels_by_key.clear()
         else:
             for config, fn in kernels_call.items():
                 self._record_user_config(config, "compiling", "Compilation or initial execution did not complete.")
@@ -2730,37 +2739,39 @@ class AutoTilingTuner(Autotuner):
     def warmup(self, *args, **kwargs):
         # refer to triton.runtime.jit.KernelInterface.warmup, and wrap args with MockTensor.wrap_dtype
         args = tuple(map(MockTensor.wrap_dtype, args))
-        kwargs = _remove_deprecated_npu_options(kwargs)
-        self._inject_grid_num_tiles(kwargs)
-        _ = self.generate_key_and_configs(*args, **kwargs)
-        pruned_configs = self.prune_configs(kwargs)
-        ret = []
+        try:
+            kwargs = _remove_deprecated_npu_options(kwargs)
+            self._inject_grid_num_tiles(kwargs)
+            _ = self.generate_key_and_configs(*args, **kwargs)
+            pruned_configs = self.prune_configs(kwargs)
+            ret = []
 
-        def warmup_config(config):
-            from triton.backends.ascend.reuse.context import exact_request_scope
+            def warmup_config(config):
+                from triton.backends.ascend.reuse.context import exact_request_scope
 
-            compile_options = dict(config.all_kwargs(), **kwargs)
-            self._default_block_batching(compile_options)
-            with exact_request_scope():
-                return self.fn.warmup(*args, **compile_options)
+                compile_options = dict(config.all_kwargs(), **kwargs)
+                self._default_block_batching(compile_options)
+                with exact_request_scope():
+                    return self.fn.warmup(*args, **compile_options)
 
-        if self.compile_parallel:
-            import psutil
+            if self.compile_parallel:
+                import psutil
 
-            max_workers = min(psutil.cpu_count(logical=False) // 2, len(pruned_configs))
-            with (
-                    ThreadPoolExecutor(max_workers=max_workers) as executor,
-                    triton.AsyncCompileMode(executor),
-            ):
+                max_workers = min(psutil.cpu_count(logical=False) // 2, len(pruned_configs))
+                with (
+                        ThreadPoolExecutor(max_workers=max_workers) as executor,
+                        triton.AsyncCompileMode(executor),
+                ):
+                    for config in pruned_configs:
+                        ret.append(warmup_config(config))
+                # Resolve handles only after all parallel compilations have completed.
+                ret = [kernel.result() if isinstance(kernel, triton.FutureKernel) else kernel for kernel in ret]
+            else:
                 for config in pruned_configs:
                     ret.append(warmup_config(config))
-            # Resolve handles only after all parallel compilations have completed.
-            ret = [kernel.result() if isinstance(kernel, triton.FutureKernel) else kernel for kernel in ret]
-        else:
-            for config in pruned_configs:
-                ret.append(warmup_config(config))
-        self.nargs = None
-        return ret
+            return ret
+        finally:
+            self.nargs = None
 
     def _profile(self, *args, config, **meta):
         from ..testing import do_bench_npu

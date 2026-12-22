@@ -170,7 +170,9 @@ jobs:
           export PATH="/usr/local/bisheng/tools/bishengir/bin:$PATH"
           "${PYTHON}" -m pip install coverage==7.18.0
           read -r -a targets <<< "$TARGETS"
-          "${PYTHON}" scripts/ci/coverage/run.py --output "$RUNNER_TEMP/ascend-coverage" -- "${targets[@]}"
+          workers=$("${PYTHON}" -c 'import torch, torch_npu; print(torch.npu.device_count())')
+          "${PYTHON}" scripts/ci/coverage/run.py --workers "$workers" \
+            --output "$RUNNER_TEMP/ascend-coverage" -- "${targets[@]}"
 
       - name: Summarize Ascend coverage
         if: always() && inputs.coverage_targets != ''
@@ -201,7 +203,7 @@ jobs:
         run: |
           cd "$RUNNER_TEMP/ascend-coverage"
           mkdir reports
-          cp -r html summary.txt coverage.xml coverage.json reports/
+          cp -r logs html summary.txt coverage.xml coverage.json reports/
 
       - name: Upload coverage reports
         if: always() && inputs.coverage_targets != ''

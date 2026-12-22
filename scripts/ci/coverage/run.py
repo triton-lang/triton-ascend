@@ -5,8 +5,11 @@ import subprocess
 import sys
 import sysconfig
 import tarfile
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
+from queue import Queue
+from tempfile import TemporaryDirectory
 
 from coverage import Coverage
 
@@ -35,6 +38,7 @@ def test_files(targets):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=True, type=Path, help="New report directory")
+    parser.add_argument("--workers", type=int, default=1, help="Parallel files, one per visible NPU")
     parser.add_argument("targets", nargs="+", help=f"Files or directories relative to {TESTS}")
     args = parser.parse_args()
     out = args.output.resolve()
@@ -50,18 +54,62 @@ def main():
     out.mkdir(parents=True)
     date = datetime.now(timezone.utc).strftime("%Y%m%d")
     root = out / "outputs" / f"triton-ascend@{date}"
-    env = dict(os.environ, ASCEND_COVERAGE_SOURCE=str(installed), COVERAGE_RCFILE=str(CONFIG),
-               TRITON_ALWAYS_COMPILE="1")
-    failed = []
-    for test in files:
-        folder = root / "__".join(test.with_suffix("").parts)
+    env = dict(os.environ, ASCEND_COVERAGE_SOURCE=str(installed), COVERAGE_RCFILE=str(CONFIG))
+    if args.workers < 1:
+        parser.error("--workers must be positive")
+    devices = Queue()
+    if args.workers > 1:
+        import torch
+        import torch_npu  # noqa: F401
+
+        count = torch.npu.device_count()
+        visible = os.environ.get("ASCEND_RT_VISIBLE_DEVICES")
+        ids = visible.split(",") if visible else list(map(str, range(count)))
+        if args.workers > min(count, len(ids)):
+            parser.error(f"Requested {args.workers} workers but only {count} NPUs are visible")
+        for device in ids[:args.workers]:
+            devices.put(device)
+
+    logs = out / "logs"
+    logs.mkdir()
+
+    def run_file(test):
+        name = "__".join(test.with_suffix("").parts)
+        folder = root / name
         folder.mkdir(parents=True)
-        env["COVERAGE_FILE"] = str(folder / "coverage")
-        print(f"Running {test}", flush=True)
-        result = subprocess.run([sys.executable, "-m", "coverage", "run", "-m", "pytest", "-q", str(test)], env=env)
-        if result.returncode or not any(folder.glob("coverage.*")):
-            (folder / "FAILED").touch()
-            failed.append(test)
+        child = dict(env, COVERAGE_FILE=str(folder / "coverage"))
+        device = devices.get() if args.workers > 1 else None
+        try:
+            if device is not None:
+                child["ASCEND_RT_VISIBLE_DEVICES"] = device
+            print(f"Running {test} on NPU {device or 'default'}", flush=True)
+            # Start cold, but preserve normal cache behavior within each test file.
+            with TemporaryDirectory() as cache, (logs / f"{name}.log").open("w") as log:
+                child["TRITON_CACHE_DIR"] = cache
+                result = subprocess.run(
+                    [sys.executable, "-m", "coverage", "run", "-m", "pytest", "-q", str(test)],
+                    env=child, stdout=log, stderr=subprocess.STDOUT,
+                )
+            # Directory discovery includes helpers such as test_common.py.
+            if result.returncode == 5:
+                print(f"NO TESTS {test}", flush=True)
+                return "empty"
+            if result.returncode or not any(folder.glob("coverage.*")):
+                (folder / "FAILED").touch()
+                print(f"FAILED {test}", flush=True)
+                return "failed"
+            print(f"PASSED {test}", flush=True)
+            return "passed"
+        finally:
+            if device is not None:
+                devices.put(device)
+
+    with ThreadPoolExecutor(max_workers=args.workers) as pool:
+        results = dict(zip(files, pool.map(run_file, files)))
+    failed = [test for test, status in results.items() if status == "failed"]
+    empty = list(results.values()).count("empty")
+    if empty == len(files):
+        sys.exit("No tests collected")
 
     # Keep the per-file databases for test selection, even on a failed run.
     with tarfile.open(out / "outputs.tar.gz", "w:gz") as archive:
@@ -82,7 +130,7 @@ def main():
     cov.json_report(outfile=str(out / "coverage.json"))
     cov.html_report(directory=str(out / "html"))
     print((out / "summary.txt").read_text().splitlines()[-1])
-    print(f"Reports: {out} | Files: {len(files)} | Failed: {len(failed)}")
+    print(f"Reports: {out} | Files: {len(files)} | No tests: {empty} | Failed: {len(failed)}")
     if failed:
         sys.exit("Failed: " + ", ".join(map(str, failed)))
 

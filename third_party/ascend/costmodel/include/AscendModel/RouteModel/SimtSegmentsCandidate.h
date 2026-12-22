@@ -31,6 +31,202 @@ inline constexpr double kRowDiscreteF4W16LoadDivergenceScale = 2.43;
 inline constexpr double kRowDiscreteF2StoreOverlapScale = 0.33;
 inline constexpr double kRowDiscreteF4StoreOverlapScale = 0.35;
 
+inline Value peelIntCasts(Value value) {
+  while (Operation *op = def(value)) {
+    if (!(named(op, "arith.extsi") || named(op, "arith.extui") ||
+          named(op, "arith.trunci")) ||
+        op->getNumOperands() != 1)
+      break;
+    value = op->getOperand(0);
+  }
+  return value;
+}
+
+inline Value peelViewsAndCasts(Value value) {
+  while (Operation *op = def(value)) {
+    if (!(named(op, "tt.splat") || named(op, "tt.expand_dims") ||
+          named(op, "tt.broadcast") || named(op, "arith.extsi") ||
+          named(op, "arith.extui") || named(op, "arith.trunci")) ||
+        op->getNumOperands() != 1)
+      break;
+    value = op->getOperand(0);
+  }
+  return value;
+}
+
+inline bool matchColumnRange(Value plane, int64_t rows, int64_t cols,
+                             bool allowCastsAndUnit) {
+  if (rectangularAxisRange(plane, rows, cols, 0))
+    return true;
+  if (!allowCastsAndUnit)
+    return false;
+  auto planeType = dyn_cast<RankedTensorType>(plane.getType());
+  if (!planeType || planeType.getRank() != 2 ||
+      planeType.getDimSize(0) != rows || planeType.getDimSize(1) != cols ||
+      planeType.getEncoding())
+    return false;
+  if (cols == 1) {
+    if (auto zero = uniformInteger(peelViewsAndCasts(plane));
+        zero && *zero == 0)
+      return true;
+  }
+  Value cur = peelIntCasts(plane);
+  if (Operation *b = def(cur);
+      named(b, "tt.broadcast") && b->getNumOperands() == 1)
+    cur = peelIntCasts(b->getOperand(0));
+  Operation *expanded = def(cur);
+  if (!named(expanded, "tt.expand_dims") || expanded->getNumOperands() != 1 ||
+      !axis(expanded, 0))
+    return false;
+  Value leaf = peelIntCasts(expanded->getOperand(0));
+  if (range(leaf, cols))
+    return true;
+  if (cols == 1) {
+    if (auto zero = uniformInteger(leaf); zero && *zero == 0)
+      return true;
+  }
+  return false;
+}
+
+inline bool isGridRowOffsets1D(Value v, int64_t r) {
+  v = peelIntCasts(v);
+  if (range(v, r))
+    return true;
+  Operation *op = def(v);
+  if ((named(op, "arith.addi") || named(op, "arith.subi")) &&
+      op->getNumOperands() == 2) {
+    return isGridRowOffsets1D(op->getOperand(0), r) ||
+           isGridRowOffsets1D(op->getOperand(1), r);
+  }
+  return false;
+}
+
+inline bool isUniformOrScalarValue(Value v) {
+  v = peelViewsAndCasts(v);
+  return !isa<RankedTensorType>(v.getType()) || uniformInteger(v).has_value();
+}
+
+// Match a standard grid-tile row boundary mask `(pid * r + arange(0, r) < N)[:,
+// None]` where the mask guards only the final grid tile and steady-state tiles
+// are full.
+inline bool isGridRowBoundaryMask(Value mask, int64_t r) {
+  auto checkCmp = [&](Value cmpVal) -> bool {
+    auto cmp = dyn_cast_or_null<arith::CmpIOp>(def(cmpVal));
+    if (!cmp)
+      return false;
+    const auto pred = cmp.getPredicate();
+    if (pred != arith::CmpIPredicate::slt &&
+        pred != arith::CmpIPredicate::ult &&
+        pred != arith::CmpIPredicate::sle && pred != arith::CmpIPredicate::ule)
+      return false;
+    Value lhs = cmp.getLhs();
+    Value rhs = cmp.getRhs();
+    if (Operation *ex = def(lhs);
+        named(ex, "tt.expand_dims") && ex->getNumOperands() == 1 && axis(ex, 1))
+      lhs = ex->getOperand(0);
+    return isGridRowOffsets1D(lhs, r) && isUniformOrScalarValue(rhs);
+  };
+  Value cur = mask;
+  if (Operation *b = def(cur);
+      named(b, "tt.broadcast") && b->getNumOperands() == 1)
+    cur = b->getOperand(0);
+  if (checkCmp(cur))
+    return true;
+  if (Operation *ex = def(cur);
+      named(ex, "tt.expand_dims") && ex->getNumOperands() == 1 && axis(ex, 1))
+    return checkCmp(ex->getOperand(0));
+  return false;
+}
+
+inline std::optional<std::pair<Value, int64_t>>
+matchRowIndexAndPitch(Value rowOffset, int64_t r, int64_t c,
+                      bool generalizedF1F2Load, bool fullGroupF4,
+                      bool fullGroupStore) {
+  auto validatePitch = [&](int64_t pitch) -> bool {
+    if (fullGroupF4 || generalizedF1F2Load || fullGroupStore)
+      return pitch >= c;
+    return pitch == 32768;
+  };
+  auto extractPitchFromMulOrShl =
+      [&](Operation *op) -> std::optional<std::pair<Value, int64_t>> {
+    if (!op || op->getNumOperands() != 2)
+      return std::nullopt;
+    if (named(op, "arith.muli")) {
+      for (int idxOp = 0; idxOp < 2; ++idxOp) {
+        Value maybePitch = op->getOperand(1 - idxOp);
+        Value maybeIdx = op->getOperand(idxOp);
+        std::optional<int64_t> pitch =
+            uniformInteger(peelViewsAndCasts(maybePitch));
+        if (!pitch && generalizedF1F2Load && idxOp == 0) {
+          Value pitchLeaf = peelViewsAndCasts(maybePitch);
+          if (pitchLeaf.getType().isSignlessInteger())
+            pitch = std::max<int64_t>(c, 256);
+        }
+        if (pitch && validatePitch(*pitch))
+          return std::pair<Value, int64_t>{maybeIdx, *pitch};
+      }
+      return std::nullopt;
+    }
+    if (generalizedF1F2Load && named(op, "arith.shli")) {
+      if (auto shift = uniformInteger(peelViewsAndCasts(op->getOperand(1)));
+          shift && *shift >= 0 && *shift < 62) {
+        const int64_t pitch = int64_t(1) << *shift;
+        if (validatePitch(pitch))
+          return std::pair<Value, int64_t>{op->getOperand(0), pitch};
+      }
+    }
+    return std::nullopt;
+  };
+  auto extractLoadedIndex1D = [&](Value idx1D) -> std::optional<Value> {
+    Value leaf = peelIntCasts(idx1D);
+    auto indexType = dyn_cast<RankedTensorType>(leaf.getType());
+    if (!leaf.getDefiningOp<triton::LoadOp>() || !indexType ||
+        indexType.getRank() != 1 || indexType.getDimSize(0) != r ||
+        (!indexType.getElementType().isSignlessInteger(32) &&
+         !indexType.getElementType().isSignlessInteger(64)))
+      return std::nullopt;
+    return leaf;
+  };
+
+  Value cur = peelIntCasts(rowOffset);
+  if (Operation *b = def(cur);
+      named(b, "tt.broadcast") && b->getNumOperands() == 1)
+    cur = peelIntCasts(b->getOperand(0));
+
+  // Form 1: 2D mul/shl outside expand_dims (`expand_dims(idx, 1) * pitch`).
+  if (auto mulPair = extractPitchFromMulOrShl(def(cur))) {
+    Value expandedVal = peelIntCasts(mulPair->first);
+    if (Operation *b = def(expandedVal);
+        named(b, "tt.broadcast") && b->getNumOperands() == 1)
+      expandedVal = peelIntCasts(b->getOperand(0));
+    Operation *expanded = def(expandedVal);
+    if (named(expanded, "tt.expand_dims") && expanded->getNumOperands() == 1 &&
+        axis(expanded, 1)) {
+      if (auto leaf = extractLoadedIndex1D(expanded->getOperand(0)))
+        return std::pair<Value, int64_t>{*leaf, mulPair->second};
+    }
+  }
+
+  // Form 2: 1D mul/shl inside expand_dims (`(idx * pitch)[:, None]`), or
+  // folded unit-stride (`idx[:, None]` when c == 1).
+  if (generalizedF1F2Load) {
+    Operation *expanded = def(cur);
+    if (named(expanded, "tt.expand_dims") && expanded->getNumOperands() == 1 &&
+        axis(expanded, 1)) {
+      Value inner = peelIntCasts(expanded->getOperand(0));
+      if (auto mulPair = extractPitchFromMulOrShl(def(inner))) {
+        if (auto leaf = extractLoadedIndex1D(mulPair->first))
+          return std::pair<Value, int64_t>{*leaf, mulPair->second};
+      }
+      if (c == 1 && validatePitch(1)) {
+        if (auto leaf = extractLoadedIndex1D(inner))
+          return std::pair<Value, int64_t>{*leaf, 1};
+      }
+    }
+  }
+  return std::nullopt;
+}
+
 // Prefix masks occur in either expanded comparison form after canonicalization.
 inline std::optional<int64_t> prefixBound(Value mask, int64_t size,
                                           int64_t expansionAxis) {
@@ -228,10 +424,24 @@ inline std::optional<Geometry> match(Operation *op, bool fullGroupStore = false,
   if (!named(add, "tt.addptr") || add->getNumOperands() != 2)
     return std::nullopt;
   Value rowOffset, columnOffset;
+  bool unitFoldedOffset = false;
   Operation *sum = def(add->getOperand(1));
   if (named(sum, "arith.addi") && sum->getNumOperands() == 2) {
-    rowOffset = sum->getOperand(0);
-    columnOffset = sum->getOperand(1);
+    if (matchColumnRange(sum->getOperand(1), r, c, generalizedF1F2Load)) {
+      rowOffset = sum->getOperand(0);
+      columnOffset = sum->getOperand(1);
+    } else if (generalizedF1F2Load &&
+               matchColumnRange(sum->getOperand(0), r, c,
+                                /*allowCastsAndUnit=*/true)) {
+      rowOffset = sum->getOperand(1);
+      columnOffset = sum->getOperand(0);
+    } else {
+      return std::nullopt;
+    }
+  } else if (generalizedF1F2Load && c == 1) {
+    // For UNIT_SIZE == 1 (e.g. 2B fp16 gather), `+ arange(0, 1)` folds away.
+    rowOffset = add->getOperand(1);
+    unitFoldedOffset = true;
   } else {
     Operation *rowAdd = def(add->getOperand(0));
     if (named(rowAdd, "tt.broadcast") && rowAdd->getNumOperands() == 1)
@@ -240,46 +450,17 @@ inline std::optional<Geometry> match(Operation *op, bool fullGroupStore = false,
       return std::nullopt;
     rowOffset = rowAdd->getOperand(1);
     columnOffset = add->getOperand(1);
+    if (!matchColumnRange(columnOffset, r, c, generalizedF1F2Load))
+      return std::nullopt;
   }
-  if (!rectangularAxisRange(columnOffset, r, c, 0))
-    return std::nullopt;
+  (void)unitFoldedOffset;
 
-  Operation *mul = def(rowOffset);
-  if (named(mul, "tt.broadcast") && mul->getNumOperands() == 1)
-    mul = def(mul->getOperand(0));
-  if (!named(mul, "arith.muli") || mul->getNumOperands() != 2)
+  auto rowMatch = matchRowIndexAndPitch(rowOffset, r, c, generalizedF1F2Load,
+                                        fullGroupF4, fullGroupStore);
+  if (!rowMatch)
     return std::nullopt;
-  std::optional<int64_t> pitch = uniformInteger(mul->getOperand(1));
-  if (!pitch) {
-    if (!generalizedF1F2Load)
-      return std::nullopt;
-    Value pitchLeaf = peelViews(mul->getOperand(1));
-    if (!pitchLeaf.getType().isSignlessInteger())
-      return std::nullopt;
-    pitch = std::max<int64_t>(c, 256);
-  }
-  if (fullGroupF4 || generalizedF1F2Load || fullGroupStore) {
-    if (*pitch < c)
-      return std::nullopt;
-  } else if (*pitch != 32768) {
-    return std::nullopt;
-  }
-  Operation *expanded = def(mul->getOperand(0));
-  if (named(expanded, "tt.broadcast") && expanded->getNumOperands() == 1)
-    expanded = def(expanded->getOperand(0));
-  if (!named(expanded, "tt.expand_dims") || expanded->getNumOperands() != 1 ||
-      !axis(expanded, 1))
-    return std::nullopt;
-  Value indexLeaf = expanded->getOperand(0);
-  if (Operation *trunc = def(indexLeaf);
-      named(trunc, "arith.trunci") && trunc->getNumOperands() == 1)
-    indexLeaf = trunc->getOperand(0);
-  auto indexType = dyn_cast<RankedTensorType>(indexLeaf.getType());
-  if (!indexLeaf.getDefiningOp<triton::LoadOp>() || !indexType ||
-      indexType.getRank() != 1 || indexType.getDimSize(0) != r ||
-      (!indexType.getElementType().isSignlessInteger(32) &&
-       !indexType.getElementType().isSignlessInteger(64)))
-    return std::nullopt;
+  Value indexLeaf = rowMatch->first;
+  const int64_t pitch = rowMatch->second;
 
   const auto makeGeometry = [&](int64_t h, int64_t k,
                                 bool rowDiscrete = false) {
@@ -288,7 +469,7 @@ inline std::optional<Geometry> match(Operation *op, bool fullGroupStore = false,
         k,
         bool(load),
         F2StoreShape{r, c, h, k, bytes, element.isSignlessInteger(8)},
-        *pitch,
+        pitch,
         rowDiscrete};
   };
   if (!mask)
@@ -300,6 +481,8 @@ inline std::optional<Geometry> match(Operation *op, bool fullGroupStore = false,
       return makeGeometry(r, *k);
     if (auto rd = matchRowDiscreteMask(mask, r, c, indexLeaf))
       return makeGeometry(rd->first, rd->second, /*rowDiscrete=*/true);
+    if (generalizedF1F2Load && isGridRowBoundaryMask(mask, r))
+      return makeGeometry(r, c);
   }
   Operation *both = def(mask);
   if (!named(both, "arith.andi") || both->getNumOperands() != 2)
@@ -351,9 +534,13 @@ inline bool priceCompatibleSchedule(const StageRoutePlan &plan, int64_t factor,
 }
 
 inline bool generalizedF1LoadSchedule(const StageRoutePlan &plan) {
-  return plan.legal && plan.runtimeLogicalProgramsPerSchedulingSlot == 1 &&
-         plan.runtimeFullGroupCount == 1 && plan.runtimeTailProgramCount == 0 &&
-         !plan.diagnostic<bool>("native_indirect_chain_applied");
+  if (!plan.legal || plan.diagnostic<bool>("native_indirect_chain_applied"))
+    return false;
+  if (plan.runtimePhysicalProgramCount > 1)
+    return plan.runtimeLogicalProgramsPerSchedulingSlot >= 1 &&
+           plan.runtimeFullGroupCount >= 1 && plan.runtimeTailProgramCount == 0;
+  return plan.runtimeLogicalProgramsPerSchedulingSlot == 1 &&
+         plan.runtimeFullGroupCount == 1 && plan.runtimeTailProgramCount == 0;
 }
 
 inline bool multiCoreFactorSchedule(const StageRoutePlan &plan, unsigned warps,
@@ -363,8 +550,9 @@ inline bool multiCoreFactorSchedule(const StageRoutePlan &plan, unsigned warps,
       (warps == 4 && (factor == 1 || factor == 2 || factor == 4 ||
                       factor == 8 || factor == 16));
   return legalWF && plan.legal && plan.runtimePhysicalProgramCount > 1 &&
-         plan.runtimeLogicalProgramsPerSchedulingSlot == factor &&
-         plan.runtimeFullGroupCount >= 1 && plan.runtimeTailProgramCount == 0 &&
+         plan.runtimeLogicalProgramsPerSchedulingSlot >= factor &&
+         plan.runtimeFullGroupCount >= 1 && plan.runtimeTailProgramCount >= 0 &&
+         plan.runtimeTailProgramCount < factor &&
          !plan.diagnostic<bool>("native_indirect_chain_applied");
 }
 
@@ -403,17 +591,51 @@ inline bool fullF4Schedule(const StageRoutePlan &plan,
          !plan.diagnostic<bool>("native_indirect_chain_applied");
 }
 
+inline double expectedScaledQuote(const StageRoutePlan &plan, size_t stageIndex,
+                                  double unitPrice, bool hasV1Schedule,
+                                  bool insideV1Loop,
+                                  bool hasLinearPredicatedTail) {
+  if (stageIndex >= plan.runtimeStages.size())
+    return unitPrice;
+  const auto &run = plan.runtimeStages[stageIndex];
+  if (hasV1Schedule && !insideV1Loop)
+    return unitPrice;
+  if (plan.candidate == StageKernelRouteKind::AllSIMD)
+    return static_cast<double>(
+               std::max<int64_t>(1, run.logicalProgramsPerSchedulingSlot)) *
+           unitPrice;
+  if (plan.candidate == StageKernelRouteKind::AllSIMT) {
+    if (hasV1Schedule && insideV1Loop && hasLinearPredicatedTail &&
+        run.tailProgramCount > 0 && plan.routeSuperblockFactor > 1) {
+      return static_cast<double>(run.fullGroupCount) * unitPrice +
+             (unitPrice / static_cast<double>(plan.routeSuperblockFactor)) *
+                 static_cast<double>(run.tailProgramCount);
+    }
+    return static_cast<double>(std::max<int64_t>(1, run.loopIterationCount)) *
+           unitPrice;
+  }
+  return unitPrice;
+}
+
 inline bool quotesPreserved(const StageRoutePlan &plan,
                             const StageRoutePlan &baseline,
-                            const std::map<size_t, double> &quotes) {
+                            const StagePartition &partition,
+                            const std::map<size_t, double> &quotes,
+                            bool hasV1Schedule, bool hasLinearPredicatedTail) {
   if (plan.logicalStageCycles.size() != baseline.logicalStageCycles.size() ||
       plan.scopeHandoffCycles != baseline.scopeHandoffCycles)
     return false;
   for (size_t i = 0; i < plan.logicalStageCycles.size(); ++i) {
     auto q = quotes.find(i);
     const double expected =
-        q == quotes.end() ? baseline.logicalStageCycles[i] : q->second;
-    if (std::abs(plan.logicalStageCycles[i] - expected) >= 1.e-8)
+        q == quotes.end()
+            ? baseline.logicalStageCycles[i]
+            : expectedScaledQuote(
+                  plan, i, q->second, hasV1Schedule,
+                  partition.stages[i].features.insideAutoBlockifyV1Loop,
+                  hasLinearPredicatedTail);
+    const double tol = 1.e-8 * std::max(1.0, std::abs(expected));
+    if (std::abs(plan.logicalStageCycles[i] - expected) >= tol)
       return false;
   }
   return true;
@@ -437,7 +659,8 @@ inline bool apply(const StagePartition &partition, const StageCostTable &table,
       llvm::any_of(partition.stages,
                    [](const auto &stage) { return stage.features.hasDot; });
   const bool canQuoteSimdLoad =
-      !hasV1Schedule && !hasDotStage && routes.allSimd.legal &&
+      (!hasV1Schedule || routes.allSimd.runtimePhysicalProgramCount > 1) &&
+      !hasDotStage && routes.allSimd.legal &&
       routes.allSimd.routeSuperblockFactor == 1 &&
       !routes.allSimd.diagnostic<bool>(
           "qualified_normal_segments_load_bundle_applied") &&
@@ -555,9 +778,14 @@ inline bool apply(const StagePartition &partition, const StageCostTable &table,
         continue;
       const auto &impl = baseline.implementations[index];
       const auto &run = baseline.runtimeStages[index];
+      const bool multiTileMultiCoreF1 =
+          factor == 1 && baseline.runtimePhysicalProgramCount > 1 &&
+          run.logicalProgramsPerSchedulingSlot >= 1 &&
+          run.fullGroupCount >= 1 && run.tailProgramCount == 0;
       if (impl.mode != StageMode::SIMT || impl.localScope ||
           impl.superblockFactor != factor || impl.aivSubblocks != 1 ||
-          run.loopIterationCount != 1)
+          (!multiCoreFactor && !multiTileMultiCoreF1 &&
+           run.loopIterationCount != 1))
         continue;
       if (fullGroupStore) {
         if (run.logicalProgramsPerSchedulingSlot != 2 ||
@@ -573,9 +801,12 @@ inline bool apply(const StagePartition &partition, const StageCostTable &table,
             s.features.insideAutoBlockifyV1Loop)
           continue;
       } else if (multiCoreFactor) {
-        if (run.logicalProgramsPerSchedulingSlot != factor ||
-            run.fullGroupCount < 1 || run.tailProgramCount != 0)
+        if (run.logicalProgramsPerSchedulingSlot < factor ||
+            run.fullGroupCount < 1 || run.tailProgramCount < 0 ||
+            run.tailProgramCount >= factor)
           continue;
+      } else if (multiTileMultiCoreF1) {
+        // Multi-core F=1 supports arbitrary logicalProgramsPerSchedulingSlot.
       } else if (run.logicalProgramsPerSchedulingSlot != 1 ||
                  (factor > 1 && (!s.features.insideAutoBlockifyV1Loop ||
                                  run.tailMode != "factorF_predicated_tail"))) {
@@ -647,6 +878,15 @@ inline bool apply(const StagePartition &partition, const StageCostTable &table,
       const double delta = price - it->totalCycles;
       it->totalCycles = price;
       it->resources = StageResourceCycles{};
+      if (multiCoreFactor) {
+        it->predicatedTailBodyCycles.clear();
+        it->predicatedTailBodyCycles.reserve(static_cast<size_t>(factor - 1));
+        const double perTilePrice = price / static_cast<double>(factor);
+        for (int64_t activePrograms = 1; activePrograms < factor;
+             ++activePrograms)
+          it->predicatedTailBodyCycles.push_back(
+              perTilePrice * static_cast<double>(activePrograms));
+      }
       if (geometry.isLoad) {
         it->resources.load = price;
         it->indirectLoadPricing =
@@ -674,6 +914,10 @@ inline bool apply(const StagePartition &partition, const StageCostTable &table,
       // W=32 where paired 1650 MHz single-stage SIMD vs SIMT models are jointly
       // calibrated).
       bool repricedSimdStage = false;
+      const bool fullTileMultiCoreLoad =
+          geometry.isLoad && !geometry.isRowDiscreteMask &&
+          activeVectorCores > 1 && shape.activeRows == shape.rows &&
+          shape.activeColumns == shape.columns;
       const bool fullTileMultiCoreStore =
           !geometry.isLoad && !geometry.isRowDiscreteMask &&
           activeVectorCores > 1 && shape.activeRows == shape.rows &&
@@ -694,7 +938,7 @@ inline bool apply(const StagePartition &partition, const StageCostTable &table,
                    p.superblockFactor == 1 && p.aivSubblocks == 1;
           });
           if (simdIt != costs.end() &&
-              (warps == 32 || fullTileMultiCoreStore ||
+              (warps == 32 || fullTileMultiCoreLoad || fullTileMultiCoreStore ||
                geometry.isRowDiscreteMask ||
                simdIt->resources.indirectMemoryAnalyticalFallback)) {
             const bool loopPipelinedRowMaskLoad =
@@ -796,7 +1040,9 @@ inline bool apply(const StagePartition &partition, const StageCostTable &table,
                             : (factor == 1 ? generalizedF1LoadSchedule(plan)
                                            : priceCompatibleSchedule(
                                                  plan, factor, options))));
-      if (schedulePreserved && quotesPreserved(plan, baseline, quotes)) {
+      if (schedulePreserved &&
+          quotesPreserved(plan, baseline, partition, quotes, hasV1Schedule,
+                          multiCoreFactor)) {
         plan.diagnostic<bool>("calibrated_simt_segments_applied") = true;
         if (fullGroupStore)
           plan.diagnostic<bool>(
@@ -813,7 +1059,8 @@ inline bool apply(const StagePartition &partition, const StageCostTable &table,
     }
     bool simdApplied = false;
     if (!simdQuotes.empty() && updated->allSimd.legal &&
-        quotesPreserved(updated->allSimd, routes.allSimd, simdQuotes)) {
+        quotesPreserved(updated->allSimd, routes.allSimd, partition, simdQuotes,
+                        hasV1Schedule, /*hasLinearPredicatedTail=*/false)) {
       updated->allSimd.diagnostic<bool>(
           "calibrated_simd_segments_load_applied") = true;
       updated->allSimd.diagnostic<int64_t>(

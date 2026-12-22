@@ -3118,30 +3118,6 @@ TEST(SimdSimtCostModelTest, ReductionExternalSnapshotPreservesMemoryPatterns) {
   EXPECT_TRUE(found);
 }
 
-TEST(SimdSimtCostModelTest, ReductionRemappingPreservesStridedShortCompletion) {
-  auto profile = tailMigrationProfile();
-  auto stage = ordinaryTailStage();
-  stage.workload.memoryAccesses.front().strides = {2};
-  stage.workload.loadBytes = 256;
-  stage.workload.continuousLoadCounts[{256, 32}] = 1;
-  stage.reductionExternalWorkload = stage.workload;
-  mlir::ascend::StridedShortCompletionFit fit;
-  fit.intercept = 123;
-  fit.evidence = "unit-test";
-  profile.simd.stridedShortCompletionFits["simd_load_stride2_r1"] = fit;
-  auto fitted = evaluateOneStage(stage, profile);
-  profile.reductionProfile.reset();
-  auto baseline = evaluateOneStage(stage, profile);
-  ASSERT_TRUE(static_cast<bool>(fitted));
-  ASSERT_TRUE(static_cast<bool>(baseline));
-  const auto &cost = fitted->stages.front().implementations.front();
-  const auto &old = baseline->stages.front().implementations.front();
-  ASSERT_EQ(cost.implementation.mode, StageMode::SIMD);
-  EXPECT_TRUE(cost.calibratedTailReduction);
-  EXPECT_GT(cost.resources.load, 0);
-  EXPECT_DOUBLE_EQ(cost.resources.load, old.resources.load);
-}
-
 namespace {
 
 mlir::OwningOpRef<mlir::ModuleOp> parseArithTriton(mlir::MLIRContext &ctx,

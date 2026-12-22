@@ -101,7 +101,7 @@ def test_unused_dependency_then_required_in_same_process(tmp_path, monkeypatch, 
 def local_selection():
     selection = json.loads(PROFILE.read_text())
     for name in ('prefixscan_profile', 'bitwise_scan_profile', 'reduction_profile', 'microbenchmark_profile',
-                 'indirect_memory_profile', 'contiguous_memory_profile'):
+                 'indirect_memory_profile', 'contiguous_memory_profile', 'strided_memory_profile'):
         if name in selection:
             selection[name] = str((PROFILE.parent / selection[name]).resolve())
     return selection

@@ -4427,4 +4427,14 @@ TEST(SimdSimtCostModelTest,
             r2.allSimtFactorPlans.at(2).logicalStageCycles[2]);
   EXPECT_LT(r2.allSimtFactorPlans.at(4).logicalStageCycles[2],
             r2.allSimd.logicalStageCycles[2]);
+
+  // High-warp W=16/W=32 fp16 cold-HBM formula: 512B (64x256) F=2 beats SIMD,
+  // while fp32 W=16 remains NaN (zero regression to non-fp16 shapes).
+  const F1F2LoadShape f16_512{64, 256, 64, 256, 256, 2, 56};
+  const F1F2LoadShape f32_512{64, 128, 64, 128, 128, 4, 56};
+  EXPECT_TRUE(std::isnan(fittedMultiCoreLoadGroupSystemCycles(f32_512, 16, 2)));
+  EXPECT_LT(fittedMultiCoreLoadGroupSystemCycles(f16_512, 16, 2) / 2.0,
+            fittedSimdRank2SegmentsLoadSystemCycles(f16_512));
+  EXPECT_DOUBLE_EQ(fittedMultiCoreLoadGroupSystemCycles(f16_512, 16, 2),
+                   fittedMultiCoreLoadGroupSystemCycles(f16_512, 32, 2));
 }

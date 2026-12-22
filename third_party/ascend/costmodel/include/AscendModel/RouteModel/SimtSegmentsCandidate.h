@@ -546,7 +546,7 @@ inline bool generalizedF1LoadSchedule(const StageRoutePlan &plan) {
 inline bool multiCoreFactorSchedule(const StageRoutePlan &plan, unsigned warps,
                                     int64_t factor) {
   const bool legalWF =
-      (warps == 32 && (factor == 1 || factor == 2)) ||
+      ((warps == 32 || warps == 16) && (factor == 1 || factor == 2)) ||
       (warps == 4 && (factor == 1 || factor == 2 || factor == 4 ||
                       factor == 8 || factor == 16));
   return legalWF && plan.legal && plan.runtimePhysicalProgramCount > 1 &&
@@ -744,6 +744,8 @@ inline bool apply(const StagePartition &partition, const StageCostTable &table,
     return false;
 
   bool changed = false;
+  StageCostTable mixedPriced = table;
+  bool syncedMixedAny = false;
   for (auto &entry : routes.allSimtFactorPlans) {
     const int64_t factor = entry.first;
     auto &baseline = entry.second;
@@ -766,6 +768,7 @@ inline bool apply(const StagePartition &partition, const StageCostTable &table,
     StageCostTable priced = table;
     std::map<size_t, double> quotes;
     std::map<size_t, double> simdQuotes;
+    std::map<size_t, std::pair<double, double>> localMixedUpdates;
     bool syncedMixedLocal = false;
     bool syncedMixedSimd = false;
     for (const auto &[index, geometry] : selectedTargets) {
@@ -999,22 +1002,28 @@ inline bool apply(const StagePartition &partition, const StageCostTable &table,
         }
       }
       // Keep mixed local-scope SIMT pricing symmetric with whole-kernel SIMT
-      // so route comparison does not flip due to one-sided stage repricing.
-      if (factor == 1 && routes.mixed.legal &&
-          index < routes.mixed.implementations.size()) {
-        const auto &mImpl = routes.mixed.implementations[index];
-        if (repricedSimdStage ||
-            (mImpl.mode == StageMode::SIMT && mImpl.localScope &&
-             mImpl.superblockFactor == 1 && mImpl.aivSubblocks == 1)) {
-          auto localIt = llvm::find_if(costs, [&](const auto &cost) {
-            const auto &p = cost.implementation;
-            return p.mode == StageMode::SIMT && p.localScope &&
-                   p.superblockFactor == 1 && p.aivSubblocks == 1;
-          });
-          if (localIt != costs.end()) {
-            localIt->totalCycles = std::max(1.0, localIt->totalCycles + delta);
-            syncedMixedLocal = true;
+      // so route comparison and mixedFactorPlans reflect calibrated pricing.
+      if (routes.mixed.legal && index < routes.mixed.implementations.size()) {
+        if (factor == 1) {
+          const auto &mImpl = routes.mixed.implementations[index];
+          if (repricedSimdStage ||
+              (mImpl.mode == StageMode::SIMT && mImpl.localScope &&
+               mImpl.superblockFactor == 1 && mImpl.aivSubblocks == 1)) {
+            auto localIt = llvm::find_if(costs, [&](const auto &cost) {
+              const auto &p = cost.implementation;
+              return p.mode == StageMode::SIMT && p.localScope &&
+                     p.superblockFactor == 1 && p.aivSubblocks == 1;
+            });
+            if (localIt != costs.end()) {
+              localIt->totalCycles =
+                  std::max(1.0, localIt->totalCycles + delta);
+              syncedMixedLocal = true;
+            }
           }
+        }
+        if (baseline.runtimePhysicalProgramCount > 1 &&
+            (factor == 1 || multiCoreFactor)) {
+          localMixedUpdates.emplace(index, std::make_pair(price, delta));
         }
       }
       quotes.emplace(index, price);
@@ -1073,6 +1082,47 @@ inline bool apply(const StagePartition &partition, const StageCostTable &table,
     if ((factorApplied || simdApplied) &&
         (syncedMixedLocal || syncedMixedSimd) && updated->mixed.legal)
       routes.mixed = std::move(updated->mixed);
+    if (simdApplied) {
+      for (const auto &[index, simdPrice] : simdQuotes) {
+        auto &mCosts = mixedPriced.stages[index].implementations;
+        auto mSimdIt = llvm::find_if(mCosts, [&](const auto &cost) {
+          const auto &p = cost.implementation;
+          return p.mode == StageMode::SIMD && !p.localScope &&
+                 p.superblockFactor == 1 && p.aivSubblocks == 1;
+        });
+        if (mSimdIt != mCosts.end()) {
+          mSimdIt->totalCycles = simdPrice;
+          mSimdIt->resources = StageResourceCycles{};
+          syncedMixedAny = true;
+        }
+      }
+    }
+    if (factorApplied && !localMixedUpdates.empty()) {
+      for (const auto &[index, priceAndDelta] : localMixedUpdates) {
+        auto &mCosts = mixedPriced.stages[index].implementations;
+        auto mLocalIt = llvm::find_if(mCosts, [&](const auto &cost) {
+          const auto &p = cost.implementation;
+          return p.mode == StageMode::SIMT && p.localScope &&
+                 p.superblockFactor == factor && p.aivSubblocks == 1;
+        });
+        if (mLocalIt != mCosts.end()) {
+          mLocalIt->totalCycles = priceAndDelta.first;
+          mLocalIt->resources = StageResourceCycles{};
+          mLocalIt->localScopeCompletionInclusive = false;
+          syncedMixedAny = true;
+        }
+      }
+    }
+  }
+  if (syncedMixedAny) {
+    auto mixedUpdated = solveStageRoutes(mixedPriced, hardware.scopeHandoff);
+    if (!mixedUpdated) {
+      llvm::consumeError(mixedUpdated.takeError());
+    } else if (mixedUpdated->mixed.legal) {
+      routes.mixed = std::move(mixedUpdated->mixed);
+      routes.mixedFactorPlans = std::move(mixedUpdated->mixedFactorPlans);
+      changed = true;
+    }
   }
   return changed;
 }

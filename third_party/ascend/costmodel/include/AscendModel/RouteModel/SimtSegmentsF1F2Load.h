@@ -143,6 +143,21 @@ inline double p56W4Fp16PerTileCycles(int64_t rows, int64_t rowBytes,
          245.9816 * invF * wide128Kb + 99.2909 * spill64;
 }
 
+// Cold-HBM fp16 (eb == 2) full-chip P=56 high-warp (W in {16, 32})
+// per-logical-tile load cycles calibrated on b231 2 GB random gather across
+// 2B..512B @ 1650 MHz: 3 all-positive physical terms (random row activate R,
+// 64B warp LDG miss first64Kb, open-row streaming tailKb) plus F=1 fixed delta.
+inline double p56HighWFp16PerTileCycles(int64_t rows, int64_t rowBytes,
+                                        int64_t factor) {
+  const double rowsD = static_cast<double>(rows);
+  const double first64Kb =
+      static_cast<double>(rows * std::min<int64_t>(rowBytes, 64)) / 1024.0;
+  const double tailKb =
+      static_cast<double>(rows * std::max<int64_t>(0, rowBytes - 64)) / 1024.0;
+  const double f1Penalty = (factor == 1) ? 232.2364 : 0.0;
+  return f1Penalty + 5.6705 * rowsD + 310.3617 * first64Kb + 30.1613 * tailKb;
+}
+
 } // namespace f1f2_load_detail
 
 // Frozen pure-SIMD Rank-2 Segments Load formula (v5 @ P=1 + P-core HBM
@@ -307,6 +322,11 @@ inline double fittedF1W32LoadSystemCycles(const F1F2LoadShape &s) {
       318.323757520686 * f16Base + 22.2961638520739 * f16W2;
   const double alpha =
       f1f2_load_detail::hbmContentionScale(s.activeVectorCores);
+  if (alpha > 0.0 && eb == 2 && R >= 64) {
+    const double p56Fp16 =
+        f1f2_load_detail::p56HighWFp16PerTileCycles(R, rowB, 1);
+    return std::max(1.0, (1.0 - alpha) * pred + alpha * p56Fp16);
+  }
   const double nonPow2 = ((rowB & (rowB - 1)) != 0) ? 1.0 : 0.0;
   const double cl128D = static_cast<double>(cl128);
   const double hbmFloor = alpha * (50.4184 + 7.7532 * cl128D + 17.6670 * totKB +
@@ -384,6 +404,13 @@ inline double fittedF1LoadSystemCycles(const F1F2LoadShape &s, unsigned warps) {
       22.484674703937138 * subClStep + 0.17726032887032656 * subClC16m;
   const double alpha =
       f1f2_load_detail::hbmContentionScale(s.activeVectorCores);
+  if (alpha > 0.0 && warps == 16 && s.elementBytes == 2 && s.rows >= 64 &&
+      s.activeRows == s.rows && s.activeColumns == s.columns) {
+    const int64_t rowB = s.columns * s.elementBytes;
+    const double p56W16 =
+        f1f2_load_detail::p56HighWFp16PerTileCycles(s.rows, rowB, 1);
+    return std::max(1.0, (1.0 - alpha) * pred + alpha * p56W16);
+  }
   if (alpha > 0.0 && warps == 4 && s.activeRows == s.rows &&
       s.activeColumns == s.columns) {
     const int64_t rowB = s.columns * s.elementBytes;
@@ -454,6 +481,7 @@ inline double fittedMultiCoreLoadGroupSystemCycles(const F1F2LoadShape &s,
                                                    int64_t factor) {
   const bool legalWF =
       (warps == 32 && (factor == 1 || factor == 2)) ||
+      (warps == 16 && (factor == 1 || factor == 2) && s.elementBytes == 2) ||
       (warps == 4 && (factor == 1 || factor == 2 || factor == 4 ||
                       factor == 8 || factor == 16));
   if (!legalWF || s.activeVectorCores <= 1 ||
@@ -477,7 +505,9 @@ inline double fittedMultiCoreLoadGroupSystemCycles(const F1F2LoadShape &s,
   const double fKb = fD * kb;
 
   double perTile = 1.0;
-  if (warps == 32) {
+  if ((warps == 32 || warps == 16) && s.elementBytes == 2 && s.rows >= 64) {
+    perTile = f1f2_load_detail::p56HighWFp16PerTileCycles(s.rows, rowB, factor);
+  } else if (warps == 32) {
     const double isF1 = (factor == 1) ? 1.0 : 0.0;
     const double ge32 = (rowB >= 32) ? 1.0 : 0.0;
     const double spill32 = std::max(0.0, fKb - 32.0) * invF;

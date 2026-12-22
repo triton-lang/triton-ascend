@@ -34,6 +34,7 @@
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 
+#include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVectorExtras.h"
@@ -1034,64 +1035,88 @@ MakeTensorPtrCanonicalizer::matchAndRewrite(triton::MakeTensorPtrOp op,
 LogicalResult
 ReduceSingleCanonicalizer::matchAndRewrite(triton::ReduceOp reduceOp,
                                            PatternRewriter &rewriter) const {
-  // This canonicalization only handles value reductions and value/index
-  // reductions.  Multi-input reductions, such as Welford's
-  // (mean, count, m2) reduction, must fall through to ReduceConverter's
-  // extended lowering instead of terminating the compiler here.
-  if (reduceOp.getSrcs().size() > 2)
+  if (reduceOp.getSrcs().empty() ||
+      reduceOp.getNumResults() != reduceOp.getSrcs().size())
     return rewriter.notifyMatchFailure(
-        reduceOp, "only canonicalizes value and value/index reductions");
-  auto src = reduceOp.getSrcs()[0];
-  auto srcType = cast<RankedTensorType>(src.getType());
-  auto srcShape = srcType.getShape();
+        reduceOp, "reduce has empty or mismatched operands");
+  auto src0Type = dyn_cast<RankedTensorType>(reduceOp.getSrcs()[0].getType());
+  if (!src0Type || !src0Type.hasStaticShape() || src0Type.getEncoding() ||
+      src0Type.getRank() < 1)
+    return rewriter.notifyMatchFailure(
+        reduceOp, "reduce operand 0 must be static unencoded ranked tensor");
+  auto srcShape = src0Type.getShape();
   if (llvm::any_of(srcShape, [](auto s) { return s != 1; }))
     return rewriter.notifyMatchFailure(
         reduceOp, "reduce's srcs are not all with single element");
-  auto loc = reduceOp->getLoc();
 
-  // Handle Reduce Value
-  auto res = reduceOp.getResult()[0];
-  Value extracted;
-  if (srcType.getRank() == 1) {
+  for (Value src : reduceOp.getSrcs()) {
+    auto curSrcType = dyn_cast<RankedTensorType>(src.getType());
+    if (!curSrcType || !curSrcType.hasStaticShape() ||
+        curSrcType.getEncoding() || curSrcType.getShape() != srcShape) {
+      return rewriter.notifyMatchFailure(
+          reduceOp, "all reduce operands must share an identical static "
+                    "unencoded all-1 shape");
+    }
+  }
+
+  auto loc = reduceOp->getLoc();
+  SmallVector<Value> results;
+  results.reserve(reduceOp.getSrcs().size());
+  if (src0Type.getRank() == 1) {
+    for (auto [src, res] :
+         llvm::zip(reduceOp.getSrcs(), reduceOp.getResults())) {
+      auto curSrcType = cast<RankedTensorType>(src.getType());
+      if (res.getType() != curSrcType.getElementType()) {
+        return rewriter.notifyMatchFailure(
+            reduceOp, "rank-1 reduce result type mismatch");
+      }
+    }
     auto zero =
         rewriter.create<arith::ConstantOp>(loc, rewriter.getIndexAttr(0));
-    extracted = rewriter.create<tensor::ExtractOp>(loc, src, zero.getResult())
-                    .getResult();
+    for (Value src : reduceOp.getSrcs()) {
+      results.push_back(
+          rewriter.create<tensor::ExtractOp>(loc, src, zero.getResult())
+              .getResult());
+    }
   } else {
-    auto resShape = cast<RankedTensorType>(res.getType()).getShape();
+    auto res0Type =
+        dyn_cast<RankedTensorType>(reduceOp.getResult()[0].getType());
+    if (!res0Type || !res0Type.hasStaticShape() || res0Type.getEncoding()) {
+      return rewriter.notifyMatchFailure(
+          reduceOp, "rank>1 reduce result 0 must be unencoded static tensor");
+    }
+    auto resShape = res0Type.getShape();
     auto collapseReassociationIndicesOptional =
         getReassociationIndicesForCollapse(srcShape, resShape);
     if (!collapseReassociationIndicesOptional.has_value()) {
       return rewriter.notifyMatchFailure(
           reduceOp, "Failure with getReassociationIndicesForCollapse call");
     }
+    for (auto [src, res] :
+         llvm::zip(reduceOp.getSrcs(), reduceOp.getResults())) {
+      auto curSrcType = cast<RankedTensorType>(src.getType());
+      auto curResType = dyn_cast<RankedTensorType>(res.getType());
+      if (!curResType || !curResType.hasStaticShape() ||
+          curResType.getEncoding() || curResType.getShape() != resShape ||
+          curResType.getElementType() != curSrcType.getElementType()) {
+        return rewriter.notifyMatchFailure(
+            reduceOp,
+            "all reduce results must match expected unencoded collapsed types");
+      }
+    }
     auto collapseReassociationIndices =
         collapseReassociationIndicesOptional.value();
-    extracted = rewriter
-                    .create<tensor::CollapseShapeOp>(
-                        loc, src, collapseReassociationIndices)
-                    .getResult();
-  }
-  res.replaceAllUsesWith(extracted);
-
-  // Handle Reduce Index
-  if (reduceOp.getSrcs().size() == 1)
-    return success();
-
-  auto resIdx = reduceOp.getResult()[1];
-  auto zeroI32 =
-      rewriter.create<arith::ConstantOp>(loc, rewriter.getI32IntegerAttr(0));
-  if (srcType.getRank() == 1) {
-    resIdx.replaceAllUsesWith(zeroI32);
-  } else {
-    auto resIdxShape = cast<RankedTensorType>(resIdx.getType()).getShape();
-    auto initTensor = rewriter.create<tensor::EmptyOp>(loc, resIdxShape,
-                                                       rewriter.getI32Type());
-    auto fillOp = rewriter.create<linalg::FillOp>(loc, ValueRange{zeroI32},
-                                                  ValueRange{initTensor});
-    resIdx.replaceAllUsesWith(fillOp.getResult(0));
+    for (auto [src, res] :
+         llvm::zip(reduceOp.getSrcs(), reduceOp.getResults())) {
+      results.push_back(
+          rewriter
+              .create<tensor::CollapseShapeOp>(loc, res.getType(), src,
+                                               collapseReassociationIndices)
+              .getResult());
+    }
   }
 
+  rewriter.replaceOp(reduceOp, results);
   return success();
 }
 
@@ -1370,6 +1395,508 @@ bool ReduceConverter::isReductionOpSupported(Operation *redOp) const {
              arith::MaxUIOp, arith::AndIOp, arith::OrIOp, arith::XOrIOp>(redOp);
 }
 
+namespace {
+
+bool isValidReducedResultType(RankedTensorType sourceType, Type resType,
+                              int64_t axis) {
+  if (!sourceType || sourceType.getEncoding() || axis < 0 ||
+      axis >= sourceType.getRank()) {
+    return false;
+  }
+  Type elemType = sourceType.getElementType();
+  if (sourceType.getRank() == 1) {
+    return resType == elemType;
+  }
+  auto resTensorType = dyn_cast<RankedTensorType>(resType);
+  if (!resTensorType || resTensorType.getEncoding() ||
+      resTensorType.getElementType() != elemType ||
+      resTensorType.getRank() != sourceType.getRank() - 1) {
+    return false;
+  }
+  int64_t resDim = 0;
+  for (int64_t d = 0; d < sourceType.getRank(); ++d) {
+    if (d == axis) {
+      continue;
+    }
+    if (sourceType.getDimSize(d) != resTensorType.getDimSize(resDim++)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+SmallVector<Value> collectSourceDynamicDims(OpBuilder &builder, Location loc,
+                                            Value source) {
+  auto sourceType = cast<RankedTensorType>(source.getType());
+  SmallVector<Value> dynSizes;
+  for (int64_t d = 0; d < sourceType.getRank(); ++d) {
+    if (sourceType.isDynamicDim(d)) {
+      dynSizes.push_back(
+          builder.create<tensor::DimOp>(loc, source, d).getResult());
+    }
+  }
+  return dynSizes;
+}
+
+SmallVector<Value> collectReducedDynamicDims(OpBuilder &builder, Location loc,
+                                             Value source, int64_t axis) {
+  auto sourceType = cast<RankedTensorType>(source.getType());
+  SmallVector<Value> dynSizes;
+  for (int64_t d = 0; d < sourceType.getRank(); ++d) {
+    if (d != axis && sourceType.isDynamicDim(d)) {
+      dynSizes.push_back(
+          builder.create<tensor::DimOp>(loc, source, d).getResult());
+    }
+  }
+  return dynSizes;
+}
+
+/// Lower scalar FP8 (`f8E4M3FN` / `f8E5M2`) `arith.cmpf` using exact bitwise
+/// `i8` classification so ordered reduction loops never emit `llvm.fcmp` on
+/// integer-legalized FP8 values in downstream HIVM-to-LLVM lowering while
+/// preserving original FP8 payloads and IEEE NaN / signed-zero ordering.
+Value lowerBitwiseFP8CmpF(OpBuilder &b, Location loc, arith::CmpFPredicate pred,
+                          Value lhs, Value rhs) {
+  if (pred == arith::CmpFPredicate::AlwaysFalse) {
+    return b.create<arith::ConstantOp>(loc, b.getBoolAttr(false));
+  }
+  if (pred == arith::CmpFPredicate::AlwaysTrue) {
+    return b.create<arith::ConstantOp>(loc, b.getBoolAttr(true));
+  }
+
+  Type i8Ty = b.getI8Type();
+  Value c0 = b.create<arith::ConstantIntOp>(loc, 0, i8Ty);
+  Value mask7f = b.create<arith::ConstantIntOp>(loc, 0x7F, i8Ty);
+  const bool isE5M2 = isa<Float8E5M2Type>(lhs.getType());
+  Value nanThresh =
+      b.create<arith::ConstantIntOp>(loc, isE5M2 ? 0x7C : 0x7F, i8Ty);
+
+  Value aBits = b.create<arith::BitcastOp>(loc, i8Ty, lhs);
+  Value bBits = b.create<arith::BitcastOp>(loc, i8Ty, rhs);
+  Value aAbs = b.create<arith::AndIOp>(loc, aBits, mask7f);
+  Value bAbs = b.create<arith::AndIOp>(loc, bBits, mask7f);
+  auto nanPred = isE5M2 ? arith::CmpIPredicate::ugt : arith::CmpIPredicate::eq;
+  Value aNaN = b.create<arith::CmpIOp>(loc, nanPred, aAbs, nanThresh);
+  Value bNaN = b.create<arith::CmpIOp>(loc, nanPred, bAbs, nanThresh);
+  Value anyNaN = b.create<arith::OrIOp>(loc, aNaN, bNaN);
+  if (pred == arith::CmpFPredicate::UNO) {
+    return anyNaN;
+  }
+
+  Value cTrue = b.create<arith::ConstantOp>(loc, b.getBoolAttr(true));
+  Value bothOrd = b.create<arith::XOrIOp>(loc, anyNaN, cTrue);
+  if (pred == arith::CmpFPredicate::ORD) {
+    return bothOrd;
+  }
+
+  // Map non-NaN FP8 sign-magnitude bit patterns to monotonic signed i8 keys
+  // with both +0.0 (0x00) and -0.0 (0x80) mapped to 0.
+  Value aNeg =
+      b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, aBits, c0);
+  Value bNeg =
+      b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, bBits, c0);
+  Value aNegKey = b.create<arith::SubIOp>(loc, c0, aAbs);
+  Value bNegKey = b.create<arith::SubIOp>(loc, c0, bAbs);
+  Value aKey = b.create<arith::SelectOp>(loc, aNeg, aNegKey, aBits);
+  Value bKey = b.create<arith::SelectOp>(loc, bNeg, bNegKey, bBits);
+
+  bool isOrdered = true;
+  arith::CmpIPredicate intPred = arith::CmpIPredicate::eq;
+  switch (pred) {
+  case arith::CmpFPredicate::OEQ:
+    isOrdered = true;
+    intPred = arith::CmpIPredicate::eq;
+    break;
+  case arith::CmpFPredicate::OGT:
+    isOrdered = true;
+    intPred = arith::CmpIPredicate::sgt;
+    break;
+  case arith::CmpFPredicate::OGE:
+    isOrdered = true;
+    intPred = arith::CmpIPredicate::sge;
+    break;
+  case arith::CmpFPredicate::OLT:
+    isOrdered = true;
+    intPred = arith::CmpIPredicate::slt;
+    break;
+  case arith::CmpFPredicate::OLE:
+    isOrdered = true;
+    intPred = arith::CmpIPredicate::sle;
+    break;
+  case arith::CmpFPredicate::ONE:
+    isOrdered = true;
+    intPred = arith::CmpIPredicate::ne;
+    break;
+  case arith::CmpFPredicate::UEQ:
+    isOrdered = false;
+    intPred = arith::CmpIPredicate::eq;
+    break;
+  case arith::CmpFPredicate::UGT:
+    isOrdered = false;
+    intPred = arith::CmpIPredicate::sgt;
+    break;
+  case arith::CmpFPredicate::UGE:
+    isOrdered = false;
+    intPred = arith::CmpIPredicate::sge;
+    break;
+  case arith::CmpFPredicate::ULT:
+    isOrdered = false;
+    intPred = arith::CmpIPredicate::slt;
+    break;
+  case arith::CmpFPredicate::ULE:
+    isOrdered = false;
+    intPred = arith::CmpIPredicate::sle;
+    break;
+  case arith::CmpFPredicate::UNE:
+    isOrdered = false;
+    intPred = arith::CmpIPredicate::ne;
+    break;
+  default:
+    llvm_unreachable("handled CmpFPredicate above");
+  }
+
+  Value keyCmp = b.create<arith::CmpIOp>(loc, intPred, aKey, bKey);
+  if (isOrdered) {
+    return b.create<arith::AndIOp>(loc, bothOrd, keyCmp);
+  }
+  return b.create<arith::OrIOp>(loc, anyNaN, keyCmp);
+}
+
+void legalizeNestedFP8CmpFs(ConversionPatternRewriter &rewriter,
+                            Operation *root) {
+  SmallVector<arith::CmpFOp> fp8Cmps;
+  root->walk([&](arith::CmpFOp cmpF) {
+    if (isa<Float8E4M3FNType, Float8E5M2Type>(cmpF.getLhs().getType())) {
+      fp8Cmps.push_back(cmpF);
+    }
+  });
+  OpBuilder::InsertionGuard guard(rewriter);
+  for (arith::CmpFOp cmpF : fp8Cmps) {
+    rewriter.setInsertionPoint(cmpF);
+    Value lowered =
+        lowerBitwiseFP8CmpF(rewriter, cmpF.getLoc(), cmpF.getPredicate(),
+                            cmpF.getLhs(), cmpF.getRhs());
+    rewriter.replaceOp(cmpF, lowered);
+  }
+}
+
+LogicalResult lowerOrderedReduceLoop(triton::ReduceOp op, ValueRange operands,
+                                     int64_t axis,
+                                     ConversionPatternRewriter &rewriter) {
+  auto loc = op.getLoc();
+  if (operands.empty() || op.getNumResults() != operands.size() ||
+      hasEncodedReduceType(op, operands)) {
+    return rewriter.notifyMatchFailure(
+        op, "ordered reduce loop requires matching unencoded operands and "
+            "results");
+  }
+  auto input0Type = dyn_cast<RankedTensorType>(operands.front().getType());
+  if (!input0Type || axis < 0 || axis >= input0Type.getRank() ||
+      input0Type.isDynamicDim(axis) || input0Type.getDimSize(axis) < 1) {
+    return rewriter.notifyMatchFailure(
+        op, "ordered reduce loop requires a positive static reduction axis");
+  }
+  for (auto [i, operand] : llvm::enumerate(operands)) {
+    auto operandType = dyn_cast<RankedTensorType>(operand.getType());
+    if (!operandType || operandType.getShape() != input0Type.getShape() ||
+        !isValidReducedResultType(operandType, op.getResult()[i].getType(),
+                                  axis)) {
+      return rewriter.notifyMatchFailure(
+          op, "ordered reduce loop requires matching operand shapes and "
+              "reduced result types");
+    }
+  }
+  Block *reduceBlock = op.getBody();
+  if (!reduceBlock || reduceBlock->getNumArguments() != 2 * operands.size() ||
+      reduceBlock->getTerminator()->getNumOperands() != operands.size()) {
+    return rewriter.notifyMatchFailure(
+        op, "unexpected reduce combine region for ordered loop lowering");
+  }
+
+  Value zero = rewriter.create<arith::ConstantIndexOp>(loc, 0);
+  Value one = rewriter.create<arith::ConstantIndexOp>(loc, 1);
+  Value redUpper =
+      rewriter.create<arith::ConstantIndexOp>(loc, input0Type.getDimSize(axis));
+
+  auto emitInnerReduction =
+      [&](OpBuilder &b, Location innerLoc,
+          ArrayRef<Value> outerCoords) -> SmallVector<Value> {
+    auto buildFullCoords = [&](Value redIdx) {
+      SmallVector<Value> coords;
+      coords.reserve(input0Type.getRank());
+      size_t outPos = 0;
+      for (int64_t d = 0; d < input0Type.getRank(); ++d) {
+        coords.push_back(d == axis ? redIdx : outerCoords[outPos++]);
+      }
+      return coords;
+    };
+
+    SmallVector<Value> initCoords = buildFullCoords(zero);
+    SmallVector<Value> initialValues;
+    initialValues.reserve(operands.size());
+    for (Value operand : operands) {
+      initialValues.push_back(
+          b.create<tensor::ExtractOp>(innerLoc, operand, initCoords));
+    }
+
+    auto innerLoop = b.create<scf::ForOp>(
+        innerLoc, one, redUpper, one, initialValues,
+        [&](OpBuilder &loopBuilder, Location loopLoc, Value inductionVar,
+            ValueRange iterArgs) {
+          SmallVector<Value> curCoords = buildFullCoords(inductionVar);
+          IRMapping mapping;
+          for (auto [i, operand] : llvm::enumerate(operands)) {
+            Value current = loopBuilder.create<tensor::ExtractOp>(
+                loopLoc, operand, curCoords);
+            mapping.map(reduceBlock->getArgument(i), iterArgs[i]);
+            mapping.map(reduceBlock->getArgument(i + operands.size()), current);
+          }
+          for (Operation &innerOp : reduceBlock->without_terminator()) {
+            loopBuilder.clone(innerOp, mapping);
+          }
+          SmallVector<Value> yielded;
+          yielded.reserve(operands.size());
+          for (Value value : reduceBlock->getTerminator()->getOperands()) {
+            yielded.push_back(mapping.lookupOrDefault(value));
+          }
+          loopBuilder.create<scf::YieldOp>(loopLoc, yielded);
+        });
+    legalizeNestedFP8CmpFs(rewriter, innerLoop);
+    return SmallVector<Value>(innerLoop.getResults().begin(),
+                              innerLoop.getResults().end());
+  };
+
+  if (input0Type.getRank() == 1) {
+    SmallVector<Value> results = emitInnerReduction(rewriter, loc, {});
+    rewriter.replaceOp(op, results);
+    return success();
+  }
+
+  SmallVector<int64_t> resShape;
+  resShape.reserve(input0Type.getRank() - 1);
+  SmallVector<Value> outerLBs;
+  SmallVector<Value> outerUBs;
+  SmallVector<Value> outerSteps;
+  SmallVector<Value> resDynSizes;
+  for (int64_t d = 0; d < input0Type.getRank(); ++d) {
+    if (d == axis) {
+      continue;
+    }
+    resShape.push_back(input0Type.getDimSize(d));
+    outerLBs.push_back(zero);
+    outerSteps.push_back(one);
+    if (input0Type.isDynamicDim(d)) {
+      Value dimVal =
+          rewriter.create<tensor::DimOp>(loc, operands.front(), d).getResult();
+      outerUBs.push_back(dimVal);
+      resDynSizes.push_back(dimVal);
+    } else {
+      outerUBs.push_back(rewriter.create<arith::ConstantIndexOp>(
+          loc, input0Type.getDimSize(d)));
+    }
+  }
+
+  SmallVector<Value> initOuts;
+  initOuts.reserve(operands.size());
+  for (Value operand : operands) {
+    auto elemType = cast<RankedTensorType>(operand.getType()).getElementType();
+    initOuts.push_back(
+        rewriter.create<tensor::EmptyOp>(loc, resShape, elemType, resDynSizes)
+            .getResult());
+  }
+
+  SmallVector<Value> outerIvs;
+  outerIvs.reserve(resShape.size());
+  auto outerLoop = triton::createNestedLoops(
+      rewriter, loc, /*currentDim=*/0,
+      /*totalDims=*/static_cast<unsigned>(resShape.size()), outerLBs, outerUBs,
+      outerSteps, outerIvs, initOuts,
+      [&](OpBuilder &nestedBuilder, Location nestedLoc, SmallVector<Value> &ivs,
+          ValueRange outTensors) {
+        SmallVector<Value> reducedVals =
+            emitInnerReduction(nestedBuilder, nestedLoc, ivs);
+        SmallVector<Value> updatedOuts;
+        updatedOuts.reserve(operands.size());
+        for (auto [val, outTensor] : llvm::zip(reducedVals, outTensors)) {
+          updatedOuts.push_back(nestedBuilder.create<tensor::InsertOp>(
+              nestedLoc, val, outTensor, ivs));
+        }
+        nestedBuilder.create<scf::YieldOp>(nestedLoc, updatedOuts);
+      });
+
+  insertDebugNop(loc, rewriter);
+  rewriter.replaceOp(op, outerLoop.getResults());
+  return success();
+}
+
+} // namespace
+
+bool ReduceConverter::isSingleOpIdentityCompatible(
+    triton::ReduceOp op, Operation *rop, Type elemType,
+    ArrayRef<Operation *> filteredCasts) const {
+  Block *body = op.getBody();
+  if (!body || body->getNumArguments() != 2) {
+    return false;
+  }
+  Operation *yieldOp = body->getTerminator();
+  if (!yieldOp || yieldOp->getNumOperands() != 1) {
+    return false;
+  }
+  if (!rop || rop->getNumOperands() != 2 || rop->getNumResults() != 1) {
+    return false;
+  }
+
+  auto elemFloatType = dyn_cast<FloatType>(elemType);
+  DenseSet<Operation *> allowedCasts;
+  for (Operation *castOp : filteredCasts) {
+    if (isa<arith::BitcastOp>(castOp) || !elemFloatType) {
+      return false;
+    }
+    if (!isa<arith::ExtFOp, arith::TruncFOp>(castOp)) {
+      return false;
+    }
+    auto inFloat = dyn_cast<FloatType>(castOp->getOperand(0).getType());
+    auto outFloat = dyn_cast<FloatType>(castOp->getResult(0).getType());
+    if (!inFloat || !outFloat ||
+        inFloat.getWidth() < elemFloatType.getWidth() ||
+        outFloat.getWidth() < elemFloatType.getWidth()) {
+      return false;
+    }
+    allowedCasts.insert(castOp);
+  }
+
+  // Prove that the single combiner consumes both distinct reduction block
+  // arguments (directly or through lossless widening ExtFOp chains) and that
+  // the yielded value comes from rop (directly or through narrowing TruncFOp
+  // chains). This rejects external captures (e.g. arith.andi %acc, %mask) and
+  // duplicated-argument bodies (e.g. arith.addi %acc, %acc).
+  DenseSet<Operation *> usedCasts;
+  auto traceInputToBlockArg = [&](Value v) -> BlockArgument {
+    DenseSet<Operation *> visited;
+    while (Operation *def = v.getDefiningOp()) {
+      if (!allowedCasts.contains(def) || !isa<arith::ExtFOp>(def) ||
+          !visited.insert(def).second) {
+        return nullptr;
+      }
+      auto inFloat = dyn_cast<FloatType>(def->getOperand(0).getType());
+      auto outFloat = dyn_cast<FloatType>(def->getResult(0).getType());
+      if (!inFloat || !outFloat || outFloat.getWidth() <= inFloat.getWidth()) {
+        return nullptr;
+      }
+      usedCasts.insert(def);
+      v = def->getOperand(0);
+    }
+    auto arg = dyn_cast<BlockArgument>(v);
+    return (arg && arg.getOwner() == body && arg.getType() == elemType)
+               ? arg
+               : nullptr;
+  };
+
+  BlockArgument lhsArg = traceInputToBlockArg(rop->getOperand(0));
+  BlockArgument rhsArg = traceInputToBlockArg(rop->getOperand(1));
+  if (!lhsArg || !rhsArg || lhsArg == rhsArg) {
+    return false;
+  }
+  Type opValueType = rop->getResult(0).getType();
+  if (rop->getOperand(0).getType() != opValueType ||
+      rop->getOperand(1).getType() != opValueType) {
+    return false;
+  }
+
+  Value yielded = yieldOp->getOperand(0);
+  if (yielded.getType() != elemType) {
+    return false;
+  }
+  {
+    DenseSet<Operation *> visited;
+    Value cur = yielded;
+    while (cur != rop->getResult(0)) {
+      Operation *def = cur.getDefiningOp();
+      if (!def || !allowedCasts.contains(def) || !isa<arith::TruncFOp>(def) ||
+          !visited.insert(def).second) {
+        return false;
+      }
+      auto inFloat = dyn_cast<FloatType>(def->getOperand(0).getType());
+      auto outFloat = dyn_cast<FloatType>(def->getResult(0).getType());
+      if (!inFloat || !outFloat || inFloat.getWidth() <= outFloat.getWidth()) {
+        return false;
+      }
+      usedCasts.insert(def);
+      cur = def->getOperand(0);
+    }
+  }
+  if (usedCasts.size() != allowedCasts.size()) {
+    return false;
+  }
+
+  if (isa<arith::AddFOp, arith::MulFOp, arith::MaximumFOp, arith::MinimumFOp,
+          arith::MaxNumFOp, arith::MinNumFOp>(rop)) {
+    if (!elemFloatType || !isa<FloatType>(opValueType)) {
+      return false;
+    }
+    if (filteredCasts.empty() && opValueType != elemType) {
+      return false;
+    }
+    if (isa<arith::MaximumFOp, arith::MinimumFOp, arith::MaxNumFOp,
+            arith::MinNumFOp>(rop) &&
+        !llvm::APFloat::getInf(elemFloatType.getFloatSemantics())
+             .isInfinity()) {
+      return false;
+    }
+    return true;
+  }
+
+  if (isa<arith::AddIOp, arith::MulIOp, arith::MinSIOp, arith::MinUIOp,
+          arith::MaxSIOp, arith::MaxUIOp, arith::AndIOp, arith::OrIOp,
+          arith::XOrIOp>(rop)) {
+    return isa<IntegerType>(elemType) && filteredCasts.empty() &&
+           opValueType == elemType;
+  }
+
+  return false;
+}
+
+bool ReduceConverter::canLowerAsSingleOp(
+    triton::ReduceOp op, typename triton::ReduceOp::Adaptor adaptor,
+    ArrayRef<Operation *> realOps) const {
+  if (realOps.size() != 1 || adaptor.getOperands().size() != 1 ||
+      op.getNumResults() != 1) {
+    return false;
+  }
+  if (hasEncodedReduceType(op, adaptor.getOperands())) {
+    return true;
+  }
+  SmallVector<Operation *> liveRealOps;
+  SmallVector<Operation *> filteredCasts;
+  this->classifyLiveReductionOps(op, liveRealOps, &filteredCasts);
+  if (liveRealOps.size() != 1) {
+    return false;
+  }
+  Operation *rop = liveRealOps.front();
+  auto sourceType =
+      cast<RankedTensorType>(adaptor.getOperands().front().getType());
+  auto elemType = sourceType.getElementType();
+  int64_t axis = op.getAxis();
+  if (this->isMultiOpReduce(liveRealOps)) {
+    // Non-identity combiners (sub/div/rem/scf) cannot lower through BiShengIR
+    // linalg.reduce and route to the ordered element-0 scf.for lowering in
+    // convertToTargetOpExtended under both target flags.
+    return false;
+  }
+  if (!this->isReductionOpSupported(rop)) {
+    return false;
+  }
+  if (!isSingleOpIdentityCompatible(op, rop, elemType, filteredCasts)) {
+    return false;
+  }
+  if (isa<arith::MaxNumFOp, arith::MinNumFOp>(rop)) {
+    return !sourceType.isDynamicDim(axis) && sourceType.getDimSize(axis) > 0 &&
+           isValidReducedResultType(sourceType,
+                                    op.getResult().front().getType(), axis);
+  }
+  return true;
+}
+
 bool ReduceConverter::isMultiReductionOpSupported(Operation *redOp) {
   return isa<arith::SubFOp, arith::SubIOp, arith::DivFOp, arith::DivSIOp,
              arith::DivUIOp, arith::RemFOp, arith::RemSIOp, arith::RemUIOp>(
@@ -1382,40 +1909,29 @@ Value ReduceConverter::cloneReduceOps(OpBuilder &builder, Value in, Value out,
   auto &reg = op->getRegion(0);
   assert(reg.getBlocks().size() == 1);
   auto &body = reg.getBlocks().front();
-  auto numArguments = 2;
-  assert(body.getNumArguments() == numArguments);
-
-  Value ttIn = body.getArgument(0);
-  Value ttOut = body.getArgument(1);
-
-  IRMapping mapping;
-  mapping.map(ttIn, in);
-  mapping.map(ttOut, out);
-
-  for (auto &op : body.without_terminator()) {
-    builder.clone(op, mapping);
-  }
-  auto yield = cast<triton::ReduceReturnOp>(body.getTerminator());
-  return mapping.lookup(yield->getOperand(0));
+  assert(body.getNumArguments() == 2);
+  auto results =
+      cloneTritonReduceBodyToLinalg(&body, ValueRange{in, out}, 1, builder);
+  assert(results.size() == 1);
+  return results.front();
 }
 
 void ReduceConverter::checkIsNotCallOp(
-    const llvm::SmallVector<Operation *> &reductionOps) const {
+    ArrayRef<Operation *> reductionOps) const {
   llvm::for_each(reductionOps, [](Operation *op) {
     assert(!isa<triton::CallOp>(op) && "tt.call ops expected to be inlined in "
                                        "tt.reduce body in ttir building stage");
   });
 }
 
-bool ReduceConverter::isSCFOpReduce(
-    const llvm::SmallVector<Operation *> &reductionOps) const {
+bool ReduceConverter::isSCFOpReduce(ArrayRef<Operation *> reductionOps) const {
   return (reductionOps.size() == 1 &&
           reductionOps.front()->getDialect()->getNamespace() ==
               scf::SCFDialect::getDialectNamespace());
 }
 
 bool ReduceConverter::isMultiOpReduce(
-    const llvm::SmallVector<Operation *> &reductionOps) const {
+    ArrayRef<Operation *> reductionOps) const {
   this->checkIsNotCallOp(reductionOps);
 
   return (reductionOps.size() > 1) ||
@@ -1431,10 +1947,12 @@ Value ReduceConverter::computeReduceResultWithCompileFlag(
   auto originalReductionOps = this->getReductionOps(op);
   auto realReductionOps = this->getRealReductionOps(op);
 
-  // If the size of the original operation list is greater than 1,
-  // there are additional operations such as type conversion, and these
-  // operations must be cloned.
-  bool needClone = compileOn91095Flag || originalReductionOps.size() > 1;
+  // Clone when the body is a non-identity multi-op reduction or contains
+  // additional operations such as promotion/demotion casts. Single commutative
+  // identity ops use getReductionElement() directly so operand printing stays
+  // consistent across target flags.
+  bool needClone = this->isMultiOpReduce(realReductionOps) ||
+                   originalReductionOps.size() > 1;
   if (needClone) {
     return this->cloneReduceOps(opBuilder, lhs, rhs, source, initTensor, op);
   } else {
@@ -1444,46 +1962,262 @@ Value ReduceConverter::computeReduceResultWithCompileFlag(
   }
 }
 
+LogicalResult ReduceConverter::convertSingletonToTargetOp(
+    triton::ReduceOp op, typename triton::ReduceOp::Adaptor adaptor,
+    ConversionPatternRewriter &rewriter) const {
+  auto operands = adaptor.getOperands();
+  auto loc = op.getLoc();
+  if (isVerifiedRank1SingletonReduce(op, operands)) {
+    Value zero =
+        rewriter.create<arith::ConstantOp>(loc, rewriter.getIndexAttr(0));
+    SmallVector<Value> extracted;
+    extracted.reserve(operands.size());
+    for (Value operand : operands) {
+      auto elemType =
+          cast<RankedTensorType>(operand.getType()).getElementType();
+      extracted.push_back(
+          rewriter.create<tensor::ExtractOp>(loc, elemType, operand, zero));
+    }
+    insertDebugNop(loc, rewriter);
+    rewriter.replaceOp(op, extracted);
+    return success();
+  }
+
+  // Handle any unencoded higher-rank reduction whose reduction axis has static
+  // extent 1 by directly extracting the sole slice along that axis without
+  // invoking the combiner or a synthetic accumulator.
+  if (operands.empty() || operands.size() != op.getNumResults() ||
+      hasEncodedReduceType(op, operands)) {
+    return failure();
+  }
+  auto src0Type = dyn_cast<RankedTensorType>(operands.front().getType());
+  int64_t axis = adaptor.getAxis();
+  if (!src0Type || src0Type.getRank() <= 1 || axis < 0 ||
+      axis >= src0Type.getRank() || src0Type.isDynamicDim(axis) ||
+      src0Type.getDimSize(axis) != 1) {
+    return failure();
+  }
+  SmallVector<int64_t> expectedShape;
+  expectedShape.reserve(src0Type.getRank() - 1);
+  for (int64_t d = 0; d < src0Type.getRank(); ++d) {
+    if (d != axis) {
+      expectedShape.push_back(src0Type.getDimSize(d));
+    }
+  }
+  for (auto [operand, res] : llvm::zip(operands, op.getResults())) {
+    auto curSrcType = dyn_cast<RankedTensorType>(operand.getType());
+    auto curResType = dyn_cast<RankedTensorType>(res.getType());
+    if (!curSrcType || !curResType ||
+        curSrcType.getShape() != src0Type.getShape() ||
+        curResType.getElementType() != curSrcType.getElementType() ||
+        curResType.getShape() != ArrayRef<int64_t>(expectedShape)) {
+      return failure();
+    }
+  }
+  auto directResults = extractUnitAxisReduceResults(rewriter, loc, operands,
+                                                    axis, expectedShape);
+  if (failed(directResults)) {
+    return failure();
+  }
+  insertDebugNop(loc, rewriter);
+  rewriter.replaceOp(op, *directResults);
+  return success();
+}
+
+LogicalResult ReduceConverter::lowerMinMaxNumFReduce(
+    triton::ReduceOp op, Value source, RankedTensorType sourceType,
+    int64_t axis, bool isMax, ConversionPatternRewriter &rewriter) const {
+  auto loc = op.getLoc();
+  auto floatType = cast<FloatType>(sourceType.getElementType());
+  Type resType = op.getResult().front().getType();
+  const bool isVectorReduce = sourceType.getRank() == 1;
+
+  // Number-preferring maxnumf/minnumf returns the numeric extremum whenever at
+  // least one element is non-NaN and returns NaN only when every element along
+  // the reduction axis is NaN. Scrub NaNs to +/-inf before a NaN-propagating
+  // maximumf/minimumf linalg.reduce, reduce the NaN mask with arith.andi, and
+  // select the first element/slice when all elements are NaN.
+  Value zeroIdx;
+  if (isVectorReduce) {
+    zeroIdx = rewriter.create<arith::ConstantIndexOp>(loc, 0);
+  }
+  Value trueConst = rewriter.create<arith::ConstantOp>(
+      loc, rewriter.getI1Type(), rewriter.getBoolAttr(true));
+  Value infScalar = rewriter.create<arith::ConstantOp>(
+      loc, floatType,
+      rewriter.getFloatAttr(floatType,
+                            llvm::APFloat::getInf(floatType.getFloatSemantics(),
+                                                  /*Negative=*/isMax)));
+  Value isNan =
+      rewriter
+          .create<arith::CmpFOp>(loc, arith::CmpFPredicate::UNE, source, source)
+          .getResult();
+  SmallVector<Value> srcDynSizes =
+      collectSourceDynamicDims(rewriter, loc, source);
+  Value infEmpty = rewriter.create<tensor::EmptyOp>(loc, sourceType.getShape(),
+                                                    floatType, srcDynSizes);
+  Value infTensor = rewriter
+                        .create<linalg::FillOp>(loc, ValueRange{infScalar},
+                                                ValueRange{infEmpty})
+                        .getResult(0);
+  Value cleanSource =
+      rewriter.create<arith::SelectOp>(loc, isNan, infTensor, source)
+          .getResult();
+
+  SmallVector<Value> resDynSizes =
+      isVectorReduce ? SmallVector<Value>{}
+                     : collectReducedDynamicDims(rewriter, loc, source, axis);
+  Value initNum;
+  if (isVectorReduce) {
+    auto numHolder = rewriter.create<bufferization::AllocTensorOp>(
+        loc, RankedTensorType::get({}, floatType), ValueRange{});
+    initNum = rewriter
+                  .create<linalg::FillOp>(loc, ValueRange{infScalar},
+                                          ValueRange{numHolder.getResult()})
+                  .getResult(0);
+  } else {
+    auto resShape = cast<RankedTensorType>(resType).getShape();
+    Value numEmpty =
+        rewriter.create<tensor::EmptyOp>(loc, resShape, floatType, resDynSizes);
+    initNum = rewriter
+                  .create<linalg::FillOp>(loc, ValueRange{infScalar},
+                                          ValueRange{numEmpty})
+                  .getResult(0);
+  }
+
+  Value numExtremum =
+      rewriter
+          .create<linalg::ReduceOp>(
+              loc, ValueRange{cleanSource}, ValueRange{initNum},
+              SmallVector<int64_t>{axis},
+              [&](OpBuilder &opBuilder, Location bodyLoc, ValueRange inputs) {
+                assert(inputs.size() == 2);
+                Value res = isMax ? static_cast<Value>(
+                                        opBuilder.create<arith::MaximumFOp>(
+                                            bodyLoc, inputs[0], inputs[1]))
+                                  : static_cast<Value>(
+                                        opBuilder.create<arith::MinimumFOp>(
+                                            bodyLoc, inputs[0], inputs[1]));
+                opBuilder.create<linalg::YieldOp>(bodyLoc, res);
+              })
+          .getResult(0);
+
+  Value initAllNan;
+  if (isVectorReduce) {
+    auto nanHolder = rewriter.create<bufferization::AllocTensorOp>(
+        loc, RankedTensorType::get({}, rewriter.getI1Type()), ValueRange{});
+    initAllNan = rewriter
+                     .create<linalg::FillOp>(loc, ValueRange{trueConst},
+                                             ValueRange{nanHolder.getResult()})
+                     .getResult(0);
+  } else {
+    auto resShape = cast<RankedTensorType>(resType).getShape();
+    Value nanEmpty = rewriter.create<tensor::EmptyOp>(
+        loc, resShape, rewriter.getI1Type(), resDynSizes);
+    initAllNan = rewriter
+                     .create<linalg::FillOp>(loc, ValueRange{trueConst},
+                                             ValueRange{nanEmpty})
+                     .getResult(0);
+  }
+
+  Value allNan =
+      rewriter
+          .create<linalg::ReduceOp>(
+              loc, ValueRange{isNan}, ValueRange{initAllNan},
+              SmallVector<int64_t>{axis},
+              [&](OpBuilder &opBuilder, Location bodyLoc, ValueRange inputs) {
+                assert(inputs.size() == 2);
+                Value bothNan = opBuilder.create<arith::AndIOp>(
+                    bodyLoc, inputs[0], inputs[1]);
+                opBuilder.create<linalg::YieldOp>(bodyLoc, bothNan);
+              })
+          .getResult(0);
+
+  Value finalResult;
+  if (isVectorReduce) {
+    Value numScalar =
+        rewriter.create<tensor::ExtractOp>(loc, floatType, numExtremum);
+    Value allNanScalar =
+        rewriter.create<tensor::ExtractOp>(loc, rewriter.getI1Type(), allNan);
+    Value firstElem =
+        rewriter.create<tensor::ExtractOp>(loc, floatType, source, zeroIdx);
+    finalResult = rewriter.create<arith::SelectOp>(loc, allNanScalar, firstElem,
+                                                   numScalar);
+  } else {
+    auto resShape = cast<RankedTensorType>(resType).getShape();
+    auto firstSlices = createFirstElementReduceInitTensors(
+        rewriter, loc, ValueRange{source}, axis, resShape);
+    if (failed(firstSlices)) {
+      return rewriter.notifyMatchFailure(
+          op, "failed to extract first slice for maxnumf/minnumf reduction");
+    }
+    finalResult = rewriter.create<arith::SelectOp>(
+        loc, allNan, firstSlices->front(), numExtremum);
+  }
+
+  insertDebugNop(loc, rewriter);
+  rewriter.replaceOp(op, finalResult);
+  return success();
+}
+
 LogicalResult
 ReduceConverter::convertToTargetOp(triton::ReduceOp op,
                                    typename triton::ReduceOp::Adaptor adaptor,
                                    ConversionPatternRewriter &rewriter) const {
+  if (adaptor.getOperands().size() != 1 || op.getNumResults() != 1) {
+    return rewriter.notifyMatchFailure(
+        op, "Single-op ReduceConverter expects one operand and one result");
+  }
+  if (hasEncodedReduceType(op, adaptor.getOperands())) {
+    return rewriter.notifyMatchFailure(
+        op, "encoded reduction operand or result types are not supported");
+  }
   auto source = adaptor.getOperands().front();
   auto sourceType = cast<RankedTensorType>(source.getType());
   auto elemType = sourceType.getElementType();
   auto resType = op.getResult().front().getType();
   auto loc = op.getLoc();
+  auto axis = op.getAxis();
 
   // Actual operation list (filtering type conversion operations, leaving only
   // actual reduce operations)
-  auto realReductionOps = this->getRealReductionOps(op);
+  SmallVector<Operation *> realReductionOps;
+  SmallVector<Operation *> filteredCasts;
+  this->classifyLiveReductionOps(op, realReductionOps, &filteredCasts);
+  if (realReductionOps.size() != 1) {
+    return rewriter.notifyMatchFailure(
+        op, "Single-op ReduceConverter expects one live reduction op");
+  }
 
   bool multiOpReduce = this->isMultiOpReduce(realReductionOps);
-  // Reduction of arbitrary operations isn't supported because using the first
-  // element across the reduction dimension requires us to iterate over a
-  // subview that skips over each first element.
-  if (!multiOpReduce &&
+  if (multiOpReduce ||
       !this->isReductionOpSupported(realReductionOps.front())) {
-    if (compileOn91095Flag) {
-      llvm_unreachable("All reduction cases expected to be covered");
-    }
     return rewriter.notifyMatchFailure(
         op, "Only support lowering reduction with single op and limited types "
             "of reduction");
   }
 
   auto rop = realReductionOps.front();
-  auto ropLoc = rop->getLoc();
-  auto axis = op.getAxis();
+  if (!isSingleOpIdentityCompatible(op, rop, elemType, filteredCasts)) {
+    return rewriter.notifyMatchFailure(
+        op, "Reduction body is incompatible with single-op identity init");
+  }
+
+  if (isa<arith::MaxNumFOp, arith::MinNumFOp>(rop)) {
+    if (sourceType.isDynamicDim(axis) || sourceType.getDimSize(axis) <= 0 ||
+        !isValidReducedResultType(sourceType, resType, axis)) {
+      return rewriter.notifyMatchFailure(
+          op, "maxnumf/minnumf lowering requires positive static reduction "
+              "axis");
+    }
+    return lowerMinMaxNumFReduce(op, source, sourceType, axis,
+                                 isa<arith::MaxNumFOp>(rop), rewriter);
+  }
+
   auto isVectorReduce = sourceType.getRank() == 1;
-
   auto constantType = elemType;
-
   auto accBaseConstOp =
-      multiOpReduce
-          ? this->getMultiOpReductionBaseConstOp(rewriter, op, ropLoc,
-                                                 constantType)
-          : this->getReductionBaseConstOp(rewriter, rop, constantType);
+      this->getReductionBaseConstOp(rewriter, rop, constantType);
 
   Value initTensor;
   if (isVectorReduce) {
@@ -1494,8 +2228,11 @@ ReduceConverter::convertToTargetOp(triton::ReduceOp op,
                                              holder.getResult())
                      .getResult(0);
   } else {
+    SmallVector<Value> resDynSizes =
+        collectReducedDynamicDims(rewriter, loc, source, axis);
     Value init = rewriter.create<tensor::EmptyOp>(
-        loc, cast<RankedTensorType>(resType).getShape(), constantType);
+        loc, cast<RankedTensorType>(resType).getShape(), constantType,
+        resDynSizes);
     initTensor =
         rewriter.create<linalg::FillOp>(loc, accBaseConstOp.getResult(), init)
             .getResult(0);
@@ -1506,12 +2243,12 @@ ReduceConverter::convertToTargetOp(triton::ReduceOp op,
           .create<linalg::ReduceOp>(
               loc, ValueRange{source}, ValueRange{initTensor},
               SmallVector<int64_t>{axis},
-              [&](OpBuilder &opBuilder, Location loc, ValueRange inputs) {
+              [&](OpBuilder &opBuilder, Location bodyLoc, ValueRange inputs) {
                 assert(inputs.size() == 2);
                 Value result = this->computeReduceResultWithCompileFlag(
-                    opBuilder, loc, inputs[0], inputs[1], source, initTensor,
-                    op, compileOn91095Flag);
-                opBuilder.create<linalg::YieldOp>(loc, result);
+                    opBuilder, bodyLoc, inputs[0], inputs[1], source,
+                    initTensor, op, compileOn91095Flag);
+                opBuilder.create<linalg::YieldOp>(bodyLoc, result);
               })
           .getResult(0);
 
@@ -1529,118 +2266,90 @@ LogicalResult ReduceConverter::convertToTargetOpExtended(
     ConversionPatternRewriter &rewriter) const {
   auto loc = op.getLoc();
   auto operands = adaptor.getOperands();
+  if (hasEncodedReduceType(op, operands)) {
+    return rewriter.notifyMatchFailure(
+        op, "encoded reduction operand or result types are not supported");
+  }
 
-  // BiShengIR's VReduce lowering only supports a single value input (or a
-  // value/index pair).  A multi-input `tt.reduce`, such as Welford's
-  // (mean, count, m2) reduction, cannot be represented by that VReduceOp.
-  // Keep the current reduction body, but lower the static rank-1 scalar case
-  // to an explicit scalar loop so it never reaches the variadic VReduce path.
-  if (operands.size() > 2) {
-    auto inputType = dyn_cast<RankedTensorType>(operands.front().getType());
-    if (!inputType || inputType.getRank() != 1 || adaptor.getAxis() != 0 ||
-        ShapedType::isDynamic(inputType.getShape()[0]) ||
-        inputType.getShape()[0] < 1) {
-      return rewriter.notifyMatchFailure(
-          op, "multi-input reduce fallback requires static rank-1 axis-0 "
-              "inputs");
-    }
-    if (op.getResult().size() != operands.size()) {
-      return rewriter.notifyMatchFailure(
-          op, "multi-input reduce results do not match input count");
-    }
-
-    for (auto [i, operand] : llvm::enumerate(operands)) {
-      auto operandType = dyn_cast<RankedTensorType>(operand.getType());
-      if (!operandType || operandType.getShape() != inputType.getShape() ||
-          op.getResult()[i].getType() != operandType.getElementType()) {
-        return rewriter.notifyMatchFailure(
-            op, "multi-input reduce fallback requires matching scalar "
-                "results");
+  // A static unit reduction axis performs zero combine invocations regardless
+  // of combiner semantics, arity, or index provenance; extract slice 0 directly
+  // whenever all operand/result shapes and element types match.
+  if (!operands.empty() && op.getNumResults() == operands.size()) {
+    auto src0Type = dyn_cast<RankedTensorType>(operands.front().getType());
+    const int64_t axis = adaptor.getAxis();
+    if (src0Type && axis >= 0 && axis < src0Type.getRank() &&
+        !src0Type.isDynamicDim(axis) && src0Type.getDimSize(axis) == 1) {
+      bool allValid = true;
+      for (auto [i, operand] : llvm::enumerate(operands)) {
+        auto opType = dyn_cast<RankedTensorType>(operand.getType());
+        if (!opType || opType.getShape() != src0Type.getShape() ||
+            !isValidReducedResultType(opType, op.getResult()[i].getType(),
+                                      axis)) {
+          allValid = false;
+          break;
+        }
+      }
+      if (allValid) {
+        auto valueResultType = dyn_cast<RankedTensorType>(op.getType(0));
+        SmallVector<int64_t> unitResultShape{
+            valueResultType == nullptr
+                ? SmallVector<int64_t>{}
+                : SmallVector<int64_t>(valueResultType.getShape())};
+        auto directResults = extractUnitAxisReduceResults(
+            rewriter, loc, operands, axis, unitResultShape);
+        if (succeeded(directResults)) {
+          rewriter.replaceOp(op, *directResults);
+          return success();
+        }
       }
     }
+  }
 
-    auto reduceBlock = op.getBody();
-    if (reduceBlock->getNumArguments() != 2 * operands.size() ||
-        reduceBlock->getTerminator()->getNumOperands() != operands.size()) {
-      return rewriter.notifyMatchFailure(
-          op, "unexpected multi-input reduce combine region");
-    }
-
-    Value zero = rewriter.create<arith::ConstantIndexOp>(loc, 0);
-    Value one = rewriter.create<arith::ConstantIndexOp>(loc, 1);
-    Value upper =
-        rewriter.create<arith::ConstantIndexOp>(loc, inputType.getShape()[0]);
-    SmallVector<Value> initialValues;
-    initialValues.reserve(operands.size());
-    for (Value operand : operands)
-      initialValues.push_back(
-          rewriter.create<tensor::ExtractOp>(loc, operand, zero));
-
-    auto loop = rewriter.create<scf::ForOp>(
-        loc, one, upper, one, initialValues,
-        [&](OpBuilder &builder, Location loopLoc, Value inductionVar,
-            ValueRange iterArgs) {
-          IRMapping mapping;
-          for (auto [i, operand] : llvm::enumerate(operands)) {
-            Value current = builder.create<tensor::ExtractOp>(loopLoc, operand,
-                                                              inductionVar);
-            mapping.map(reduceBlock->getArgument(i), current);
-            mapping.map(reduceBlock->getArgument(i + operands.size()),
-                        iterArgs[i]);
-          }
-          for (Operation &innerOp : reduceBlock->without_terminator())
-            builder.clone(innerOp, mapping);
-
-          SmallVector<Value> yielded;
-          yielded.reserve(operands.size());
-          for (Value value : reduceBlock->getTerminator()->getOperands())
-            yielded.push_back(mapping.lookup(value));
-          builder.create<scf::YieldOp>(loopLoc, yielded);
-        });
-    rewriter.replaceOp(op, loop.getResults());
-    return success();
+  // BiShengIR's VReduce lowering only supports a single value input (or a
+  // compatible positional value/index pair). Multi-input reductions,
+  // non-positional labels, and floating-point indexed reductions whose NaN or
+  // tie-breaking policy does not match BiShengIR's fixed reduce_with_index op
+  // lower via ordered element-0 initialized scf.for loops.
+  auto indexParams = getReduceWithIndexParams(op);
+  const bool isIndexedReduce =
+      operands.size() == 2 && llvm::succeeded(indexParams) &&
+      indexParams->withIndexType != ReduceWithIndexType::None &&
+      canUseBackendIndexedReduce(op, adaptor.getAxis(), operands, *indexParams);
+  if (!isIndexedReduce) {
+    return lowerOrderedReduceLoop(op, operands, adaptor.getAxis(), rewriter);
   }
 
   auto elemTypes = op.getElementTypes();
-
   auto valueResultType = dyn_cast<RankedTensorType>(op.getType(0));
   const auto isScalarReduce = valueResultType == nullptr;
-
-  SmallVector<Value> outputs;
-  for (auto i = 0; i < op.getResult().size() && i < elemTypes.size(); i++) {
-    auto result = dyn_cast<RankedTensorType>(op.getType(i));
-    SmallVector<int64_t> resultShape{
-        isScalarReduce ? SmallVector<int64_t>{}
-                       : SmallVector<int64_t>(result.getShape())};
-    outputs.push_back(
-        rewriter.create<tensor::EmptyOp>(loc, resultShape, elemTypes[i]));
+  SmallVector<int64_t> resultShape{
+      isScalarReduce ? SmallVector<int64_t>{}
+                     : SmallVector<int64_t>(valueResultType.getShape())};
+  if (failed(validateIndexedReduceGeometry(op, operands, adaptor.getAxis(),
+                                           resultShape))) {
+    return rewriter.notifyMatchFailure(
+        op, "unsupported operand or result geometry for indexed reduction");
   }
+
+  auto initOutputs = initIndexedReduceAccumulators(rewriter, loc, op, operands,
+                                                   adaptor.getAxis(),
+                                                   resultShape, *indexParams);
+  if (failed(initOutputs)) {
+    return rewriter.notifyMatchFailure(
+        op, "unsupported value or index type for indexed reduction");
+  }
+  SmallVector<Value> outputs = std::move(*initOutputs);
 
   auto linalgOp = rewriter.create<linalg::ReduceOp>(
       loc, adaptor.getOperands(), outputs,
       SmallVector<int64_t>{adaptor.getAxis()},
       [&](OpBuilder &b, Location loc, ValueRange inputs) {
-        auto tritonReduceBlock = op.getBody();
-        IRMapping mapping;
-        mapping.map(tritonReduceBlock->getArguments(), inputs);
-
-        for (auto &op : tritonReduceBlock->without_terminator()) {
-          b.clone(op, mapping);
-        }
-
-        auto tritonYield = tritonReduceBlock->getTerminator();
-        auto results =
-            llvm::map_to_vector(tritonYield->getOperands(),
-                                [&](Value val) { return mapping.lookup(val); });
+        auto results = cloneTritonReduceBodyToLinalg(
+            op.getBody(), inputs, adaptor.getOperands().size(), b);
         b.create<linalg::YieldOp>(loc, results);
       });
 
-  auto params = getReduceWithIndexParams(op);
-  if (failed(params)) {
-    return rewriter.notifyMatchFailure(op, "meaningless reduce operation");
-  } else if (params->withIndexType != ReduceWithIndexType::None) {
-    addReduceWithIndexAttr(*params, rewriter, linalgOp);
-  }
+  addReduceWithIndexAttr(*indexParams, rewriter, linalgOp);
 
   if (auto attr = op->getAttr(kRedundantReduceIndexAttr))
     linalgOp->setAttr(kRedundantReduceIndexAttr, attr);
@@ -1867,7 +2576,7 @@ ScanConverter::convertToTargetOp(triton::ScanOp op,
       }
 
       Operation *yieldOp = combineBlock.getTerminator();
-      Value resultVal = mapping.lookup(yieldOp->getOperand(0));
+      Value resultVal = mapping.lookupOrDefault(yieldOp->getOperand(0));
 
       rewriter.create<memref::StoreOp>(loc, resultVal, outputMemRef, currIdx);
 
@@ -2080,7 +2789,7 @@ LogicalResult ScanConverter::convertToTargetOpExtended(
       return;
     }
     for (size_t i = 0; i < outputMemRefs.size(); ++i) {
-      Value resultVal = mapping.lookup(yieldOp->getOperand(i));
+      Value resultVal = mapping.lookupOrDefault(yieldOp->getOperand(i));
       rewriter.create<memref::StoreOp>(loc, resultVal, outputMemRefs[i],
                                        currIdx);
     }

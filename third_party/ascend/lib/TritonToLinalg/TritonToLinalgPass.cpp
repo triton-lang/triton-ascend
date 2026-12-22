@@ -534,6 +534,8 @@ static llvm::SmallVector<Operation *> getRealScanBodyOps(triton::ScanOp op) {
 // (the last-axis 2D/3D templates are SIMT and require mix_simd_simt).
 // Everything else stays on SIMD.
 static bool isSimtScan(triton::ScanOp op) {
+  if (op->getNumOperands() != 1 || op->getNumResults() != 1)
+    return false;
   // Single add or mul combine body, mirroring getRealReductionOps.
   llvm::SmallVector<Operation *> realOps = getRealScanBodyOps(op);
   if (realOps.size() != 1)

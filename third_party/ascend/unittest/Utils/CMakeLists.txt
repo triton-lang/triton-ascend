@@ -2,7 +2,9 @@ include(${CMAKE_SOURCE_DIR}/cmake/AddTritonUnitTest.cmake)
 
 add_triton_ut(
   NAME TestTritonAscendUtils
-  SRCS ForwardTraversalTest.cpp
+  SRCS
+    ForwardTraversalTest.cpp
+    IndexedReduceUtilsTest.cpp
   LIBS
     MLIRTritonNPUUtils
     TritonGPUIR
@@ -13,5 +15,7 @@ add_triton_ut(
     MLIRParser
     MLIRArithDialect
     MLIRFuncDialect
+    MLIRLinalgDialect
+    MLIRTensorDialect
     MLIRTensorUtils
 )

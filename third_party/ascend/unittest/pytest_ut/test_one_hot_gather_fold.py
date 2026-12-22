@@ -1,4 +1,4 @@
-# Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #
 # Permission is hereby granted, free of charge, to any person obtaining a copy
 # of this software and associated documentation files (the "Software"), to deal
@@ -19,11 +19,14 @@
 # THE SOFTWARE.
 """Regression tests for folding one-hot gather after max_with_index.
 
-The fold is only safe when the argmax cannot select a masked lane and the
-comparison index is a one-to-one range. Issue #2585 showed a finite fill (0)
-breaks the first precondition; a duplicated index breaks the second.
+The fold is only safe when finite-value/signed-zero preconditions and a
+non-all-masked winner are statically proven, and the comparison index is a
+one-to-one range. Dynamic masks (which may mask every lane or mask a NaN),
+strict IEEE arithmetic, finite fills (issue #2585), and duplicated indices
+must preserve the one-hot reconstruction.
 """
 
+import math
 import pytest
 import torch
 import torch_npu  # noqa: F401
@@ -34,7 +37,13 @@ import triton.language as tl
 @triton.jit
 def _choose(a, ai, b, bi):
     greater = a > b
-    return tl.where(greater, a, b), tl.where(greater, ai, bi)
+    equal = a == b
+    a_isnan = a != a
+    b_isnan = b != b
+    greater = greater | (a_isnan & (~b_isnan))
+    equal = equal | (a_isnan & b_isnan)
+    choose = greater | (equal & (ai < bi))
+    return tl.where(choose, a, b), tl.where(choose, ai, bi)
 
 
 @triton.jit
@@ -92,14 +101,29 @@ def test_zero_fill_keeps_one_hot_gather():
     assert "arith.uitofp" in asm
 
 
-def test_neg_inf_fill_still_folds():
-    # A masked lane holds a large logit; -inf fill keeps argmax away from it, so
-    # the fold returns the selected original logit (-3).
-    m, n = 4, 32
+def test_dynamic_mask_neg_inf_fill_keeps_one_hot_gather():
+    # With a dynamic mask and strict IEEE arithmetic, folding would return -inf
+    # on an all-masked row (instead of -3.0), drop NaN on a masked NaN (instead
+    # of NaN from NaN * 0.0), drop NaN on unmasked/masked -inf ties, or change
+    # signed zero on [-0.0, +0.0].
+    m, n = 5, 32
     logits_cpu = -(torch.arange(n, dtype=torch.float32) + 3).repeat(m, 1)
-    logits_cpu[:, 1] = 100.0
     mask_cpu = torch.ones((m, n), dtype=torch.bool)
-    mask_cpu[:, 1] = False
+    # Row 0: masked large logit, unmasked winner is -3.0.
+    logits_cpu[0, 1] = 100.0
+    mask_cpu[0, 1] = False
+    # Row 1: all-masked finite row -> argmax is lane 0 -> gather returns -3.0.
+    mask_cpu[1, :] = False
+    # Row 2: masked NaN -> NaN * 0.0 propagates NaN.
+    logits_cpu[2, 1] = float("nan")
+    mask_cpu[2, 1] = False
+    # Row 3: unmasked -inf tied with masked -inf -> -inf * 0.0 propagates NaN.
+    logits_cpu[3, :] = float("-inf")
+    mask_cpu[3, 1] = False
+    # Row 4: [-0.0, +0.0, ...] -> max_with_index picks -0.0 at lane 0, while
+    # strict sum(-0.0 * 1.0 + +0.0 * 0.0 + ...) evaluates to +0.0.
+    logits_cpu[4, 0] = -0.0
+    logits_cpu[4, 1] = 0.0
 
     logits = logits_cpu.npu()
     mask = mask_cpu.npu()
@@ -107,10 +131,15 @@ def test_neg_inf_fill_still_folds():
     masked_one_hot_gather[(1, )](logits, mask, out, m, n, True)
     torch.npu.synchronize()
 
-    torch.testing.assert_close(out.cpu(), torch.full((m, ), -3.0))
+    got = out.cpu()
+    assert got[0].item() == -3.0
+    assert got[1].item() == -3.0
+    assert torch.isnan(got[2]).item()
+    assert torch.isnan(got[3]).item()
+    assert got[4].item() == 0.0 and math.copysign(1.0, got[4].item()) > 0.0
     asm = _ttadapter(masked_one_hot_gather, logits, mask, out, m, n, True, grid=(1, ))
     assert "reduce_mode = \"max_with_index\"" in asm
-    assert "arith.uitofp" not in asm
+    assert "arith.uitofp" in asm
 
 
 def test_duplicated_index_keeps_one_hot_gather():

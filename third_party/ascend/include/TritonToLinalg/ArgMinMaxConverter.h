@@ -36,7 +36,6 @@
 
 #define DEBUG_TYPE "triton-to-linalg"
 
-#include "llvm/ADT/APInt.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/LogicalResult.h"
 
@@ -123,17 +122,6 @@ class ArgMinMaxBaseConverter : public OpConversionPattern<triton::ReduceOp> {
     return success();
   }
 
-  Value getInitTensor(ConversionPatternRewriter &rewriter,
-                      ArrayRef<int64_t> shape, Value fillValue,
-                      Location loc) const {
-    Value initTensor =
-        rewriter.create<tensor::EmptyOp>(loc, shape, fillValue.getType());
-    return rewriter
-        .create<linalg::FillOp>(loc, ValueRange{fillValue},
-                                ValueRange{initTensor})
-        .result();
-  }
-
 public:
   // Prefer initialized argmin/argmax outputs over the generic ReduceConverter,
   // independently of pattern registration and legalization graph traversal.
@@ -143,7 +131,18 @@ public:
   LogicalResult
   matchAndRewrite(triton::ReduceOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
+    // Let ReduceConverter extract rank-1 singletons (including encoded inputs)
+    // directly, and leave encoded rank>1 reductions to layout conversion paths.
+    if (isVerifiedRank1SingletonReduce(op, adaptor.getOperands()) ||
+        hasEncodedReduceType(op, adaptor.getOperands())) {
+      return failure();
+    }
     if (op.getBody()->getNumArguments() != 4) {
+      return failure();
+    }
+    auto reduceWithIndexParams = getReduceWithIndexParams(op);
+    if (failed(reduceWithIndexParams) ||
+        reduceWithIndexParams->withIndexType == ReduceWithIndexType::None) {
       return failure();
     }
 
@@ -186,13 +185,55 @@ public:
       return failure();
     }
 
-    // Rewrite phase: perform the actual conversion
-    auto loc = op.getLoc();
-    auto elemTypes = op.getElementTypes();
+    // Validate geometry and compute accumulators before reordering any body ops
+    // so returning failure leaves the source region completely untouched.
+    auto valueResultType = dyn_cast<RankedTensorType>(op.getType(0));
+    const auto isScalarReduce = valueResultType == nullptr;
+    SmallVector<int64_t> reductionResultShape{
+        isScalarReduce ? SmallVector<int64_t>{}
+                       : SmallVector<int64_t>(valueResultType.getShape())};
+    if (failed(validateIndexedReduceGeometry(op, adaptor.getOperands(),
+                                             adaptor.getAxis(),
+                                             reductionResultShape))) {
+      return rewriter.notifyMatchFailure(
+          op, "unsupported operand or result geometry for indexed reduction");
+    }
 
+    auto srcType = cast<RankedTensorType>(adaptor.getOperands()[0].getType());
+    const auto loc = op.getLoc();
+    if (!srcType.isDynamicDim(adaptor.getAxis()) &&
+        srcType.getDimSize(adaptor.getAxis()) == 1) {
+      auto directResults =
+          extractUnitAxisReduceResults(rewriter, loc, adaptor.getOperands(),
+                                       adaptor.getAxis(), reductionResultShape);
+      if (failed(directResults)) {
+        return rewriter.notifyMatchFailure(
+            op, "failed to extract unit-axis indexed reduction output");
+      }
+      rewriter.replaceOp(op, *directResults);
+      return success();
+    }
+
+    if (!canUseBackendIndexedReduce(op, adaptor.getAxis(),
+                                    adaptor.getOperands(),
+                                    *reduceWithIndexParams)) {
+      return rewriter.notifyMatchFailure(
+          op, "indexed reduction requires pair-preserving ordered loop "
+              "lowering");
+    }
+
+    auto initOutputs = initIndexedReduceAccumulators(
+        rewriter, loc, op, adaptor.getOperands(), adaptor.getAxis(),
+        reductionResultShape, *reduceWithIndexParams);
+    if (failed(initOutputs)) {
+      return rewriter.notifyMatchFailure(
+          op, "unsupported value or index type for indexed reduction");
+    }
+
+    // Rewrite phase: perform the actual conversion after all checks succeed.
+    auto elemTypes = op.getElementTypes();
     auto valueType = elemTypes[0];
     // tl.argmin reorder
-    bool isUnsigned = false;
     if (isa<mlir::FloatType>(valueType)) {
       arith::CmpFOp cmpFOp;
       block->walk([&](arith::CmpFOp cmpOp) {
@@ -211,15 +252,12 @@ public:
         }
         return WalkResult::advance();
       });
-      cmpFOp->moveBefore(block, block->getOperations().begin());
+      if (cmpFOp)
+        cmpFOp->moveBefore(block, block->getOperations().begin());
     } else if (isa<mlir::IntegerType>(valueType)) {
       arith::CmpIOp cmpIOp;
       block->walk([&](arith::CmpIOp cmpOp) {
         auto pred = cmpOp.getPredicate();
-        if (pred == arith::CmpIPredicate::ugt ||
-            pred == arith::CmpIPredicate::ult) {
-          isUnsigned = true;
-        }
         if (pred == arith::CmpIPredicate::eq ||
             pred == arith::CmpIPredicate::ne) {
           return WalkResult::advance();
@@ -235,72 +273,22 @@ public:
         }
         return WalkResult::advance();
       });
-      cmpIOp->moveBefore(block, block->getOperations().begin());
+      if (cmpIOp)
+        cmpIOp->moveBefore(block, block->getOperations().begin());
     }
-
-    TypedAttr valueAttr;
-    if (isa<mlir::FloatType>(valueType)) {
-      valueAttr = rewriter.getFloatAttr(valueType, T::getBaseReductionValue());
-    } else if (isa<mlir::IntegerType>(valueType)) {
-      unsigned bitWidth = cast<IntegerType>(valueType).getWidth();
-      if (isUnsigned) {
-        valueAttr = rewriter.getIntegerAttr(
-            valueType, T::getBaseReductionUIntValue(bitWidth));
-      } else {
-        valueAttr = rewriter.getIntegerAttr(
-            valueType, T::getBaseReductionIntValue(bitWidth));
-      }
-    }
-
-    auto reduceWithIndexParams = getReduceWithIndexParams(op);
-    auto valuesAccBaseVal =
-        rewriter.create<arith::ConstantOp>(loc, valueType, valueAttr);
-    auto indexType = cast<IntegerType>(elemTypes[1]);
-    APInt indicesInitValue =
-        (llvm::succeeded(reduceWithIndexParams) &&
-         reduceWithIndexParams->tieBreakType == TieBreakType::RIGHT)
-            ? APInt::getAllOnes(indexType.getWidth())
-            : APInt::getSignedMaxValue(indexType.getWidth());
-    auto indicesAccBaseVal = rewriter.create<arith::ConstantOp>(
-        loc, indexType, rewriter.getIntegerAttr(indexType, indicesInitValue));
-
-    auto valueResultType = dyn_cast<RankedTensorType>(op.getType(0));
-    const auto isScalarReduce = valueResultType == nullptr;
-    SmallVector<int64_t> reductionResultShape{
-        isScalarReduce ? SmallVector<int64_t>{}
-                       : SmallVector<int64_t>(valueResultType.getShape())};
-
-    SmallVector<Value> outputs{
-        getInitTensor(rewriter, reductionResultShape, valuesAccBaseVal, loc),
-        getInitTensor(rewriter, reductionResultShape, indicesAccBaseVal, loc)};
 
     auto linalgOp = rewriter.create<linalg::ReduceOp>(
-        loc, adaptor.getOperands(), outputs,
+        loc, adaptor.getOperands(), *initOutputs,
         SmallVector<int64_t>{adaptor.getAxis()},
         [&](OpBuilder &b, Location loc, ValueRange inputs) {
           assert(inputs.size() == 4);
-
-          auto tritonReduceBlock = op.getBody();
-          IRMapping mapping;
-          mapping.map(tritonReduceBlock->getArguments(), inputs);
-
-          for (auto &op : tritonReduceBlock->without_terminator()) {
-            b.clone(op, mapping);
-          }
-
-          auto tritonYield = tritonReduceBlock->getTerminator();
-          auto results =
-              llvm::map_to_vector(tritonYield->getOperands(), [&](Value val) {
-                return mapping.lookup(val);
-              });
+          auto results = cloneTritonReduceBodyToLinalg(
+              op.getBody(), inputs, adaptor.getOperands().size(), b);
           b.create<linalg::YieldOp>(loc, results);
         });
 
-    // before we rewrite the argmax reduce op, we know it has return value
-    // so addReduceWithIndexAttrIfNeeded won't fail
-    // but ignoring it will lead to compiling failure
-    if (llvm::succeeded(reduceWithIndexParams) &&
-        reduceWithIndexParams->tieBreakType != TieBreakType::None) {
+    // Preserve tie-break attributes on the lowered indexed linalg.reduce op.
+    if (reduceWithIndexParams->tieBreakType != TieBreakType::None) {
       addReduceWithIndexAttr(*reduceWithIndexParams, rewriter, linalgOp);
     }
 
@@ -312,7 +300,7 @@ public:
           rewriter.create<tensor::ExtractOp>(
               loc, valueType, linalgOp.getResults()[0], ValueRange{}),
           rewriter.create<tensor::ExtractOp>(
-              loc, indexType, linalgOp.getResults()[1], ValueRange{})};
+              loc, elemTypes[1], linalgOp.getResults()[1], ValueRange{})};
       rewriter.replaceOp(op, reduceResults);
     } else {
       rewriter.replaceOp(op, linalgOp);
@@ -330,11 +318,6 @@ public:
                                              mlir::Block::iterator &it,
                                              Value &comparisonResult);
 
-  static float getBaseReductionValue();
-
-  static APInt getBaseReductionIntValue(unsigned bitWidth);
-  static APInt getBaseReductionUIntValue(unsigned bitWidth);
-
   ArgMinConverter(MLIRContext *context) : ArgMinMaxBaseConverter(context) {}
 };
 
@@ -345,11 +328,6 @@ public:
                                              Value reduceIndex,
                                              mlir::Block::iterator &it,
                                              Value &comparisonResult);
-
-  static float getBaseReductionValue();
-
-  static APInt getBaseReductionIntValue(unsigned bitWidth);
-  static APInt getBaseReductionUIntValue(unsigned bitWidth);
 
   ArgMaxConverter(MLIRContext *context) : ArgMinMaxBaseConverter(context) {}
 };

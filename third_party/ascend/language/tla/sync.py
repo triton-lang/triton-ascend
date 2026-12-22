@@ -28,7 +28,7 @@ synchronization and buffer rotation. SIMD memory barriers are managed separately
 
 import enum
 
-from .scope import _check_not_in_simd
+from .scope import _check_not_in_vf
 from .view import view
 
 from triton.language.core import builtin, _unwrap_if_constexpr, tensor, int1, int32, int64
@@ -323,7 +323,7 @@ def create_pbarriers(count=1, *, device="npu"):
 
 
 def _pbarrier_slot(barriers, index, semantic, *, write=False):
-    _check_not_in_simd("pbarrier", semantic)
+    _check_not_in_vf("pbarrier", semantic)
     if not isinstance(barriers, tensor) or not barriers.dtype.is_ptr() or barriers.dtype.element_ty != int32:
         raise TypeError("pbarrier expects the i32 GM pointer returned by create_pbarriers")
     if write and barriers.dtype.is_const():

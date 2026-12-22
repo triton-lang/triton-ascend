@@ -24,7 +24,7 @@ module {
     %sum = arith.addf %ab, %cd : tensor<16xf32>
     %dst = tt.splat %out : !tt.ptr<f32> -> tensor<16x!tt.ptr<f32>>
     %q = tt.addptr %dst, %r : tensor<16x!tt.ptr<f32>>, tensor<16xi32>
-    tt.store %q, %sum cacheModifier = cg : tensor<16x!tt.ptr<f32>>
+    tt.store %q, %sum : tensor<16x!tt.ptr<f32>>
     tt.return
   }
 }

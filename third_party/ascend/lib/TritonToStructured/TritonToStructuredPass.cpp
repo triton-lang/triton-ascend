@@ -84,26 +84,26 @@ static LogicalResult matchExpandToTwos(RankedTensorType srcTy,
   if (resTy.getRank() <= srcTy.getRank())
     return failure(); // Expand only.
   auto reassoc = getReassociationIndicesForReshape(srcTy, resTy);
-  if (!reassoc)
+  if (!reassoc || reassoc->empty())
     return failure();
+  int64_t lastDim = srcTy.getRank() - 1;
+  ArrayRef<int64_t> srcShape = srcTy.getShape();
   ArrayRef<int64_t> resShape = resTy.getShape();
-  for (int64_t d = 0; d < static_cast<int64_t>(reassoc->size()); ++d) {
+  for (int64_t d = 0; d < lastDim; ++d) {
     ArrayRef<int64_t> group = (*reassoc)[d];
-    if (group.size() < 2)
-      continue; // This source dim didn't split.
-    bool allTwos = true;
-    for (int64_t idx : group)
-      if (resShape[idx] != 2) {
-        allTwos = false;
-        break;
-      }
-    if (allTwos) {
-      flipDim = d;
-      numTwos = static_cast<int64_t>(group.size());
-      return success();
-    }
+    if (group.size() != 1 || group[0] != d || srcShape[d] != resShape[d])
+      return failure();
   }
-  return failure();
+  ArrayRef<int64_t> lastGroup = (*reassoc)[lastDim];
+  if (lastGroup.size() < 2 ||
+      resTy.getRank() != lastDim + static_cast<int64_t>(lastGroup.size()))
+    return failure();
+  for (int64_t i = 0; i < static_cast<int64_t>(lastGroup.size()); ++i)
+    if (lastGroup[i] != lastDim + i || resShape[lastDim + i] != 2)
+      return failure();
+  flipDim = lastDim;
+  numTwos = static_cast<int64_t>(lastGroup.size());
+  return success();
 }
 
 template <typename OpTy> static OpTy getSingleUser(Value value) {
@@ -113,26 +113,43 @@ template <typename OpTy> static OpTy getSingleUser(Value value) {
 }
 
 static bool isXorReduce(triton::ReduceOp op) {
-  if (!op->getNumRegions() || op->getRegion(0).getBlocks().size() != 1)
+  if (op.getNumOperands() != 1 || op->getNumResults() != 1 ||
+      op->getNumRegions() != 1 || op->getRegion(0).getBlocks().size() != 1)
     return false;
-  for (Operation &inner : op->getRegion(0).front().without_terminator())
-    if (!isa<arith::XOrIOp>(inner))
-      return false;
-  return true;
+  Block &block = op->getRegion(0).front();
+  if (block.getNumArguments() != 2 ||
+      !llvm::hasSingleElement(block.without_terminator()))
+    return false;
+  Operation *single = &*block.without_terminator().begin();
+  Operation *term = block.getTerminator();
+  return isa<arith::XOrIOp>(single) && isa<triton::ReduceReturnOp>(term) &&
+         term->getNumOperands() == 1 &&
+         term->getOperand(0) == single->getResult(0) &&
+         ((single->getOperand(0) == block.getArgument(0) &&
+           single->getOperand(1) == block.getArgument(1)) ||
+          (single->getOperand(0) == block.getArgument(1) &&
+           single->getOperand(1) == block.getArgument(0)));
 }
 
 static triton::ReduceOp findReduceXorUser(Value value, int64_t axis) {
   triton::ReduceOp found;
   for (auto *user : value.getUsers()) {
     auto reduce = dyn_cast<triton::ReduceOp>(user);
-    if (reduce && static_cast<int64_t>(reduce.getAxis()) == axis &&
-        isXorReduce(reduce)) {
+    if (reduce && reduce.getNumOperands() == 1 &&
+        reduce->getOperand(0) == value &&
+        static_cast<int64_t>(reduce.getAxis()) == axis && isXorReduce(reduce)) {
       if (found)
         return triton::ReduceOp(); // Ambiguous: bail out.
       found = reduce;
     }
   }
   return found;
+}
+
+static bool isVFlipSupportedElemType(Type elemTy) {
+  return elemTy.isF16() || elemTy.isBF16() || elemTy.isF32() ||
+         elemTy.isInteger(8) || elemTy.isInteger(16) || elemTy.isInteger(32) ||
+         elemTy.isInteger(64);
 }
 
 // `tl.flip` lowers to a bit-reversal idiom: reshape 2^k -> [2]^k, then a
@@ -156,6 +173,8 @@ struct BitReversalFlipToAscendFlipPattern
     // hivm.vflip only flips the innermost dim; keep the bit-reversal idiom for
     // any other dim so non-last-dim tl.flip still compiles.
     if (flipDim != srcTy.getRank() - 1)
+      return failure();
+    if (!isVFlipSupportedElemType(srcTy.getElementType()))
       return failure();
 
     auto srcBitcast = op.getSrc().getDefiningOp<triton::BitcastOp>();
@@ -192,14 +211,21 @@ struct BitReversalFlipToAscendFlipPattern
 
     auto dstBitcast =
         getSingleUser<triton::BitcastOp>(finalReshape.getResult());
-    bool absorb = srcBitcast && dstBitcast;
+    RankedTensorType origTy =
+        srcBitcast ? dyn_cast<RankedTensorType>(srcBitcast.getSrc().getType())
+                   : RankedTensorType();
+    bool absorb = srcBitcast && dstBitcast && origTy &&
+                  dstBitcast.getResult().getType() == origTy &&
+                  isVFlipSupportedElemType(origTy.getElementType());
     Value flipSrc = op.getSrc();
     RankedTensorType flipSrcTy = srcTy;
     if (absorb) {
-      // Float path: build the flip on the original element type so its result
-      // type matches the trailing bitcast's output (which we replace directly)
+      // Supported float/int path: build the flip on the original element type
+      // so its result type matches the trailing bitcast's output (which we
+      // replace directly). Unsupported types such as f64/fp8 keep both bitcasts
+      // and flip the integer representation so hivm::VFlipOp stays valid.
       flipSrc = srcBitcast.getSrc();
-      flipSrcTy = cast<RankedTensorType>(flipSrc.getType());
+      flipSrcTy = origTy;
     }
 
     rewriter.setInsertionPoint(op);
@@ -213,8 +239,10 @@ struct BitReversalFlipToAscendFlipPattern
       rewriter.replaceOp(finalReshape, flip.getResult());
     }
     // Erase bottom-up (consumers before producers) since erasure is immediate.
+    // Producers such as a CSE-shared srcBitcast may still have external users.
     for (auto it = toErase.rbegin(); it != toErase.rend(); ++it)
-      rewriter.eraseOp(*it);
+      if ((*it)->use_empty())
+        rewriter.eraseOp(*it);
     return success();
   }
 };

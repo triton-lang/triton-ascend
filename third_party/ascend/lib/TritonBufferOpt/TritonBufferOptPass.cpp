@@ -25,7 +25,6 @@ struct TritonBufferOptPass
 
   void runOnOperation() override {
     ModuleOp module = getOperation();
-    bufferopt::foldIndexBroadcast(module);
     bufferopt::coalesceGroupedRowCopies(module);
   }
 };

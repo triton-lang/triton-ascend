@@ -43,7 +43,7 @@ symbol for each entry in `library.variants`. For a MIX helper, register the
 Cube and Vector symbols separately with the same object path. The final
 link includes that object once.
 
-The export ABI takes scalar arguments. Pass GM addresses as `u64`, write results
+The default export ABI takes scalar arguments. Pass GM addresses as `u64`, write results
 through those addresses, and pass program IDs explicitly. The caller owns
 pipeline completion and must join the participating cores before reusing scratch.
 
@@ -52,3 +52,49 @@ for a fingerprinted filename, or a path ending in `.o` to choose its name.
 
 For operators with handwritten intra-core synchronization, set
 `disable_hivm_auto_inject_sync=True` on the export.
+
+## Exporting one logical program
+
+An A5 scheduler can call an existing Triton kernel once per logical program.
+Use `program_context="explicit"` with `emit="obj"` in the Python API. The
+kernel keeps its original pointers and grid queries.
+
+```python
+import triton
+import triton.language as tl
+from triton.backends.compiler import GPUTarget
+from triton.compiler import ASTSource
+
+
+@triton.jit
+def mark_tiles(out, BLOCK: tl.constexpr):
+    tile = tl.program_id(0)
+    indices = tile * BLOCK + tl.arange(0, BLOCK)
+    tl.store(out + indices, tile + tl.num_programs(0))
+
+
+src = ASTSource(mark_tiles, {"out": "*i32", "BLOCK": "constexpr"}, constexprs={"BLOCK": 32})
+op = triton.compile(src, target=GPUTarget("npu", "Ascend950DT_9582", 0),
+                    options={"emit": "obj", "program_context": "explicit"})
+assert op.signature == ("u64",) + ("i32",) * 6
+```
+
+Each GM pointer becomes one `u64` address at the call boundary. Runtime
+scalars keep their types and `tl.constexpr` arguments disappear. The caller
+then supplies six `i32` values, including the unused axes.
+
+| Trailing arguments | Kernel expression |
+| --- | --- |
+| `grid_x, grid_y, grid_z` | `tl.num_programs(0)`, `tl.num_programs(1)`, `tl.num_programs(2)` |
+| `pid_x, pid_y, pid_z` | `tl.program_id(0)`, `tl.program_id(1)`, `tl.program_id(2)` |
+
+For a grid of four tiles, the call for tile 2 passes
+`(out_address, 4, 1, 1, 2, 0, 0)`. It writes 6 to elements 64 through 95.
+The scheduler supplies the logical tile ID even if one physical core handles
+several tiles. TA replaces the grid queries with these arguments before
+lowering to Linalg.
+
+This mode requires the Triton SIMD pipeline. Helpers that read the grid must
+inline. Launch-time workspace, program regrouping and manual synchronization
+are unsupported. For a MIX object, call both variants with the same program
+context and keep automatic Cube/Vector synchronization enabled.

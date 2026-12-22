@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 
 from triton import knobs
-from triton._C.libtriton import ir
+from triton._C.libtriton import ascend, ir, passes
 from triton.runtime.cache import get_cache_key, get_cache_manager
 
 from . import device_object
@@ -52,6 +52,12 @@ def compile_device_library(backend, source, options, env_vars):
     signature = tuple(source.signature[name]
                       for i, name in enumerate(source.fn.arg_names)
                       if (i, ) not in source.constants)
+    if options.program_context == "explicit":
+        if options.enable_tla_mode:
+            raise ValueError("explicit program context requires a Triton source")
+        # Each GM pointer crosses the device boundary as one address.
+        signature = tuple("u64" if isinstance(ty, str) and ty.startswith("*") else ty
+                          for ty in signature) + ("i32", ) * 6
     scalar_types = {"i1", "i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64", "fp16", "bf16", "fp32", "fp64"}
     if any(not isinstance(ty, str) or ty not in scalar_types for ty in signature):
         raise ValueError("Device exports require scalar signatures; use u64 for GM addresses")
@@ -63,6 +69,15 @@ def compile_device_library(backend, source, options, env_vars):
     backend.load_dialects(context)
     module = source.make_ir(backend.target, options, backend.get_codegen_implementation(options),
                             backend.get_module_map(), context)
+    if options.program_context == "explicit":
+        # Inline helpers before replacing grid queries and hashing the device ABI.
+        pm = ir.pass_manager(context)
+        passes.common.add_inliner(pm)
+        passes.common.add_symbol_dce(pm)
+        pm.run(module, "inline_program_helpers")
+        entry = module.get_function(module.get_entry_func_name())
+        if ascend.ir.bind_program_context(entry) != len(signature):
+            raise ValueError("program context signature mismatch")
     key = get_cache_key(source, backend, options, env_vars)
     # The traced calls include selected symbols and pinned native object digests.
     flags, paths = _split_bitcode_options(options.bisheng_options)

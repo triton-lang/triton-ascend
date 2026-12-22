@@ -120,3 +120,11 @@ For separate compilation on Ascend 950, pass `options={"emit": "obj"}` to
 exported symbol for each participating core. A caller imports the object
 through a CANN custom op. See the [device object example](../../third_party/ascend/examples/device_object/README.md)
 for the Python and command-line interfaces and the scalar calling convention.
+
+For a Triton kernel that uses `tl.program_id` or `tl.num_programs`, add
+`"program_context": "explicit"` to the Python export options. Each call
+executes one logical program. The caller passes each GM pointer as a single
+`u64` and appends six `i32` values in the order
+`(grid_x, grid_y, grid_z, pid_x, pid_y, pid_z)`. See the
+[explicit context example](../../third_party/ascend/examples/device_object/README.md#exporting-one-logical-program)
+for the one-dimensional case. Omitting this option preserves the scalar ABI.

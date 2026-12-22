@@ -1033,6 +1033,14 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
     relocatable = export_symbol is not None
     linalg, metadata = _parse_linalg_metadata(linalg, metadata)
     _finalize_program_launch_policy(metadata, opt)
+    explicit = metadata.get("program_context") == "explicit"
+    if explicit:
+        if (not relocatable or metadata["parallel_mode"] != "simd" or metadata["program_grid_mapping_applied"]
+                or metadata["row_coalescing_applied"] or metadata.get("enable_sync_block_lock")
+                or metadata.get("sync_block_lock_layout") or metadata.get("workspace_size")
+                or metadata.get("profile_scratch_size") or re.search(r"\bsync_block_lock\b", linalg)):
+            raise ValueError("program exports require one SIMD program without launch-only state")
+        metadata["auto_blockify_enabled"] = False
     objects = (*metadata.get("device_objects", ()), *metadata.get("extern_device_objects", ()))
     temp_parent = "/tmp" if "," in tempfile.gettempdir() else None
     with tempfile.TemporaryDirectory(dir=temp_parent) as tmpdir:
@@ -1286,6 +1294,8 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
             if core is None:
                 raise RuntimeError("Missing core type in NPUIR's lowered device module")
             metadata["mix_mode"] = core[1].lower()
+            if explicit and metadata["mix_mode"] == "mix" and metadata.get("disable_auto_inject_block_sync"):
+                raise ValueError("paired program exports require automatic Cube/Vector synchronization")
         if objects:
             linked = Path(tmpdir) / "linked.o"
             device_object.device_link([bin_path, *device_object.get_objects(objects)], linked, relocatable=relocatable,
@@ -1591,6 +1601,8 @@ class NPUOptions:
     emit: Optional[str] = None
     output_file: Optional[str] = None
     export_symbol: Optional[str] = None
+    # Export one logical program with explicit (grid_x, grid_y, grid_z, pid_x, pid_y, pid_z).
+    program_context: Optional[str] = field(default=None, kw_only=True)
     # Exported operators with handwritten pipe events manage their own intra-core sync.
     disable_hivm_auto_inject_sync: bool = False
     debug: bool = False
@@ -1776,6 +1788,23 @@ class NPUOptions:
             raise ValueError(f"Unsupported Ascend output kind: {self.emit}")
         if self.emit is None and (self.output_file is not None or self.export_symbol is not None):
             raise ValueError("output_file and export_symbol require emit='obj'")
+        if self.program_context is not None:
+            if self.program_context != "explicit":
+                raise ValueError(f"Unsupported program_context: {self.program_context!r}")
+            if self.emit != "obj":
+                raise ValueError("program_context='explicit' requires emit='obj'")
+            if (not _is_a5_target_arch(arch) or self.block_batching_factor != 1 or self.superblock_factor != 1
+                    or self.enable_cube_block_merge or self.enable_auto_bind_sub_block):
+                raise ValueError("program exports require A5 without program regrouping")
+            if (self.debug or self.enable_dynamic_cv_pipeline or self.set_workspace_multibuffer or self.inject_block_all
+                    or self.disable_hivm_auto_inject_sync or self.enable_sanitizer or self.profile_scratch_size):
+                raise ValueError("program exports do not support additional launch state or manual synchronization")
+            # The caller owns the mapping and supplies no launch-time workspace.
+            object.__setattr__(self, "enable_graph_optimize", False)
+            object.__setattr__(self, "enable_auto_bind_sub_block", False)
+            object.__setattr__(self, "enable_dynamic_cv_pipeline", False)
+            if self.disable_auto_inject_block_sync is None:
+                object.__setattr__(self, "disable_auto_inject_block_sync", False)
         BatchRequest(1 if self.block_batching_factor == "auto" else self.block_batching_factor,
                      self.block_batching_axis)
         if self.block_batching_grid is not None:

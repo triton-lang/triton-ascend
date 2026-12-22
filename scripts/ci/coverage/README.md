@@ -20,8 +20,15 @@ python scripts/ci/coverage/run.py --output /tmp/ascend-coverage-001 \
   pytest_ut/test_01_vector_add.py pytest_ut/test_02_fused_softmax.py
 ```
 
-Use a new output directory for each run. Extract the Actions artifact and open
-`html/index.html`. The XML, JSON and text reports cover Python files under
+Use a new output directory for each local run. CI publishes two separate
+artifacts on the Actions run summary page.
+
+- `ascend-coverage-raw-a3-py3.11` contains `outputs.tar.gz`. Extract the ZIP
+  and run `tar -tzf outputs.tar.gz` to list the original files.
+- `ascend-coverage-a3-py3.11` contains the reports. Extract the ZIP and open
+  `html/index.html` alongside its assets.
+
+The XML, JSON and text reports cover Python files under
 `third_party/ascend/backend`, including modules that were never loaded.
 The summary combines statement and branch coverage. C++ and device code are
 outside this measurement.

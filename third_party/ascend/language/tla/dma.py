@@ -477,9 +477,9 @@ def copy_ub_to_ub(src, dst, *, _semantic=None):
     and satisfy backend alignment constraints. Overlapping copies do not have
     memmove semantics; use disjoint source/destination regions.
     """
-    from .scope import _check_not_in_simd
+    from .scope import _check_not_in_vf
 
-    _check_not_in_simd("tla.copy_ub_to_ub", _semantic)
+    _check_not_in_vf("tla.copy_ub_to_ub", _semantic)
     _ub_pair(src, dst, "tla.copy_ub_to_ub")
     _compatible_shape(dst.shape, src.shape, "tla.copy_ub_to_ub")
     _semantic.builder.create_tla_copy(src.handle, dst.handle, {})

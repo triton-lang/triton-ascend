@@ -3,10 +3,14 @@
 // RFC scenario 3: source = key[row / 4] + (row % 4) * 64.
 // Rows in each group come from a strided source and go to contiguous targets.
 // CHECK-LABEL: func.func @strided_within_group
-// CHECK: scf.for %[[ROW:.*]] = %{{.*}} to %{{.*}} step %{{.*}} {
+// CHECK: %[[WIDTH:.*]] = arith.constant 4 : index
+// CHECK: %[[GROUPS:.*]] = arith.ceildivsi %{{.*}}, %[[WIDTH]] : index
+// CHECK: scf.for %[[GROUP:.*]] = %{{.*}} to %[[GROUPS]] step %{{.*}} {
 // CHECK-NOT: arith.remui
+// CHECK: %[[ROW:.*]] = arith.muli %[[GROUP]], %[[WIDTH]] : index
+// CHECK: tensor.extract %{{.*}}[%[[GROUP]]] : tensor<8xi32>
 // CHECK: %[[LEFT:.*]] = arith.subi %{{.*}}, %[[ROW]] : index
-// CHECK: %[[COUNT:.*]] = arith.minsi %[[LEFT]], %{{.*}} : index
+// CHECK: %[[COUNT:.*]] = arith.minsi %[[LEFT]], %[[WIDTH]] : index
 // CHECK: memref.reinterpret_cast %{{.*}} to offset: [%{{.*}}], sizes: [%[[COUNT]], 64], strides: [64, 1]
 // CHECK: memref.subview %{{.*}}[%[[ROW]], 0] [%[[COUNT]], 64] [1, 1]
 // CHECK: memref.copy
@@ -35,13 +39,53 @@ module attributes {hacc.target = #hacc.target<"Ascend910B4">} {
 
 // -----
 
+// Column stride greater than one still coalesces when adjacent source rows do
+// not overlap: 32 columns * stride 2 = 64 elements per source row.
+// CHECK-LABEL: func.func @strided_within_group_column_stride
+// CHECK: %[[WIDTH:.*]] = arith.constant 4 : index
+// CHECK: %[[GROUPS:.*]] = arith.ceildivsi %{{.*}}, %[[WIDTH]] : index
+// CHECK: scf.for %[[GROUP:.*]] = %{{.*}} to %[[GROUPS]] step %{{.*}} {
+// CHECK-NOT: arith.remui
+// CHECK: %[[ROW:.*]] = arith.muli %[[GROUP]], %[[WIDTH]] : index
+// CHECK: memref.reinterpret_cast %{{.*}} to offset: [%{{.*}}], sizes: [%{{.*}}, 32], strides: [64, 2]
+// CHECK: memref.subview %{{.*}}[%[[ROW]], 0] [%{{.*}}, 32] [1, 1]
+// CHECK: memref.copy
+module attributes {hacc.target = #hacc.target<"Ascend910B4">} {
+  func.func @strided_within_group_column_stride(%table: tensor<8xi32>, %input: memref<?xf32>, %rows: index) -> memref<32x32xf32> {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %c4 = arith.constant 4 : index
+    %c64 = arith.constant 64 : index
+    %buffer = memref.alloc() : memref<32x32xf32>
+    scf.for %row = %c0 to %rows step %c1 {
+      %group = arith.divui %row, %c4 : index
+      %rem = arith.remui %row, %c4 : index
+      %q32 = tensor.extract %table[%group] : tensor<8xi32>
+      %q = arith.index_cast %q32 : i32 to index
+      %base = arith.muli %q, %c64 : index
+      %lane = arith.muli %rem, %c64 : index
+      %offset = arith.addi %base, %lane : index
+      %src = memref.reinterpret_cast %input to offset: [%offset], sizes: [1, 32], strides: [64, 2] : memref<?xf32> to memref<1x32xf32, strided<[64, 2], offset: ?>>
+      %dst = memref.subview %buffer[%row, 0] [1, 32] [1, 1] : memref<32x32xf32> to memref<1x32xf32, strided<[32, 1], offset: ?>>
+      memref.copy %src, %dst : memref<1x32xf32, strided<[64, 2], offset: ?>> to memref<1x32xf32, strided<[32, 1], offset: ?>>
+    } {ExtractedLoadOrStore, hivm.parallel_loop}
+    return %buffer : memref<32x32xf32>
+  }
+}
+
+// -----
+
 // RFC scenario 2: source = key[row / 4], repeated over one contiguous group.
+// Broadcast rows are not represented with a zero-stride multi-row view.
 // CHECK-LABEL: func.func @broadcast_contiguous
-// CHECK: scf.for %[[ROW:.*]] = %{{.*}} to %{{.*}} step %{{.*}} {
-// CHECK: %[[LEFT:.*]] = arith.subi %{{.*}}, %[[ROW]] : index
-// CHECK: %[[COUNT:.*]] = arith.minsi %[[LEFT]], %{{.*}} : index
-// CHECK: memref.reinterpret_cast %{{.*}} to offset: [%{{.*}}], sizes: [%[[COUNT]], 64], strides: [0, 1]
-// CHECK: memref.subview %{{.*}}[%[[ROW]], 0] [%[[COUNT]], 64] [1, 1]
+// CHECK-NOT: arith.ceildiv
+// CHECK-NOT: strides: [0,
+// CHECK: scf.for %[[ROW:.*]] = %c0 to %{{.*}} step %c1 {
+// CHECK-NOT: arith.minsi
+// CHECK-NOT: arith.ceildiv
+// CHECK-NOT: strides: [0,
+// CHECK: memref.reinterpret_cast %{{.*}} to offset: [%{{.*}}], sizes: [1, 64], strides: [64, 1]
+// CHECK: memref.subview %{{.*}}[%[[ROW]], 0] [1, 64] [1, 1]
 // CHECK: memref.copy
 module attributes {hacc.target = #hacc.target<"Ascend910B4">} {
   func.func @broadcast_contiguous(%table: tensor<8xi32>, %input: memref<?xf32>, %rows: index) -> memref<32x64xf32> {
@@ -67,13 +111,18 @@ module attributes {hacc.target = #hacc.target<"Ascend910B4">} {
 
 // RFC scenario 1: source = key[row % 4].
 // Rows p, p + 4, p + 8, ... copy the same source row to strided targets.
+// This also stays as a single-row copy instead of using a zero stride.
 // CHECK-LABEL: func.func @broadcast_strided
-// CHECK: %[[CAPPED:.*]] = arith.minsi %{{.*}}, %{{.*}} : index
-// CHECK: scf.for %[[ROW:.*]] = %{{.*}} to %[[CAPPED]] step %{{.*}} {
-// CHECK: %[[LEFT:.*]] = arith.subi %{{.*}}, %[[ROW]] : index
-// CHECK: %[[COUNT:.*]] = arith.ceildivui %[[LEFT]], %{{.*}} : index
-// CHECK: memref.reinterpret_cast %{{.*}} to offset: [%{{.*}}], sizes: [%[[COUNT]], 64], strides: [0, 1]
-// CHECK: memref.subview %{{.*}}[%[[ROW]], 0] [%[[COUNT]], 64] [4, 1]
+// CHECK-NOT: arith.minsi
+// CHECK-NOT: arith.ceildiv
+// CHECK-NOT: strides: [0,
+// CHECK: scf.for %[[ROW:.*]] = %c0 to %{{.*}} step %c1 {
+// CHECK: %[[REM:.*]] = arith.remui %[[ROW]], %{{.*}} : index
+// CHECK: tensor.extract %{{.*}}[%[[REM]]] : tensor<8xi32>
+// CHECK-NOT: arith.minsi
+// CHECK-NOT: strides: [0,
+// CHECK: memref.reinterpret_cast %{{.*}} to offset: [%{{.*}}], sizes: [1, 64], strides: [64, 1]
+// CHECK: memref.subview %{{.*}}[%[[ROW]], 0] [1, 64] [1, 1]
 // CHECK: memref.copy
 module attributes {hacc.target = #hacc.target<"Ascend910B4">} {
   func.func @broadcast_strided(%table: tensor<8xi32>, %input: memref<?xf32>, %rows: index) -> memref<32x64xf32> {
@@ -175,15 +224,17 @@ module attributes {hacc.target = #hacc.target<"Ascend910B4">} {
 
 // Scenario 3 with a runtime tile start and a non-multiple row count.
 // CHECK-LABEL: func.func @strided_within_group_shifted_tail
-// CHECK: scf.for %[[ROW:.*]] = %{{.*}} to %{{.*}} step %{{.*}} {
+// CHECK: %[[WIDTH:.*]] = arith.constant 4 : index
+// CHECK: %[[GROUPS:.*]] = arith.ceildivsi %{{.*}}, %[[WIDTH]] : index
+// CHECK: scf.for %[[GROUP:.*]] = %{{.*}} to %[[GROUPS]] step %{{.*}} {
 // CHECK-NOT: arith.remui
-// CHECK: %[[GROUP:.*]] = arith.divui %[[ROW]], %{{.*}} : index
+// CHECK: %[[ROW:.*]] = arith.muli %[[GROUP]], %[[WIDTH]] : index
 // CHECK: %[[Q32:.*]] = tensor.extract %{{.*}}[%[[GROUP]]] : tensor<8xi32>
 // CHECK: %[[Q:.*]] = arith.index_cast %[[Q32]] : i32 to index
 // CHECK: %[[BASE:.*]] = arith.muli %[[Q]], %{{.*}} : index
 // CHECK: %[[DSTROW:.*]] = arith.addi %[[ROW]], %{{.*}} : index
 // CHECK: %[[LEFT:.*]] = arith.subi %{{.*}}, %[[ROW]] : index
-// CHECK: %[[COUNT:.*]] = arith.minsi %[[LEFT]], %{{.*}} : index
+// CHECK: %[[COUNT:.*]] = arith.minsi %[[LEFT]], %[[WIDTH]] : index
 // CHECK: memref.reinterpret_cast %{{.*}} to offset: [%[[BASE]]], sizes: [%[[COUNT]], 64], strides: [64, 1]
 // CHECK: memref.subview %{{.*}}[%[[DSTROW]], 0] [%[[COUNT]], 64] [1, 1]
 // CHECK: memref.copy
@@ -216,16 +267,16 @@ module attributes {hacc.target = #hacc.target<"Ascend910B4">} {
 
 // Scenario 2 with a runtime tile start and a partial tail group.
 // CHECK-LABEL: func.func @broadcast_contiguous_shifted_tail
-// CHECK: scf.for %[[ROW:.*]] = %{{.*}} to %{{.*}} step %{{.*}} {
-// CHECK: %[[GROUP:.*]] = arith.divui %[[ROW]], %{{.*}} : index
-// CHECK: %[[Q32:.*]] = tensor.extract %{{.*}}[%[[GROUP]]] : tensor<8xi32>
-// CHECK: %[[Q:.*]] = arith.index_cast %[[Q32]] : i32 to index
-// CHECK: %[[BASE:.*]] = arith.muli %[[Q]], %{{.*}} : index
+// CHECK-NOT: arith.minsi
+// CHECK-NOT: arith.ceildiv
+// CHECK-NOT: strides: [0,
+// CHECK: scf.for %[[ROW:.*]] = %c0 to %{{.*}} step %c1 {
 // CHECK: %[[DSTROW:.*]] = arith.addi %[[ROW]], %{{.*}} : index
-// CHECK: %[[LEFT:.*]] = arith.subi %{{.*}}, %[[ROW]] : index
-// CHECK: %[[COUNT:.*]] = arith.minsi %[[LEFT]], %{{.*}} : index
-// CHECK: memref.reinterpret_cast %{{.*}} to offset: [%[[BASE]]], sizes: [%[[COUNT]], 64], strides: [0, 1]
-// CHECK: memref.subview %{{.*}}[%[[DSTROW]], 0] [%[[COUNT]], 64] [1, 1]
+// CHECK-NOT: arith.minsi
+// CHECK-NOT: arith.ceildiv
+// CHECK-NOT: strides: [0,
+// CHECK: memref.reinterpret_cast %{{.*}} to offset: [%{{.*}}], sizes: [1, 64], strides: [64, 1]
+// CHECK: memref.subview %{{.*}}[%[[DSTROW]], 0] [1, 64] [1, 1]
 // CHECK: memref.copy
 module attributes {hacc.target = #hacc.target<"Ascend910B4">} {
   func.func @broadcast_contiguous_shifted_tail(%table: tensor<8xi32>, %input: memref<?xf32>, %rows: index) -> memref<32x64xf32> {
@@ -253,17 +304,19 @@ module attributes {hacc.target = #hacc.target<"Ascend910B4">} {
 
 // Scenario 1 with a runtime tile start and a non-multiple total row count.
 // CHECK-LABEL: func.func @broadcast_strided_shifted_tail
-// CHECK: %[[CAPPED:.*]] = arith.minsi %{{.*}}, %{{.*}} : index
-// CHECK: scf.for %[[ROW:.*]] = %{{.*}} to %[[CAPPED]] step %{{.*}} {
+// CHECK-NOT: arith.minsi
+// CHECK-NOT: arith.ceildiv
+// CHECK-NOT: strides: [0,
+// CHECK: scf.for %[[ROW:.*]] = %c0 to %{{.*}} step %c1 {
 // CHECK: %[[REM:.*]] = arith.remui %[[ROW]], %{{.*}} : index
 // CHECK: %[[Q32:.*]] = tensor.extract %{{.*}}[%[[REM]]] : tensor<8xi32>
 // CHECK: %[[Q:.*]] = arith.index_cast %[[Q32]] : i32 to index
 // CHECK: %[[BASE:.*]] = arith.muli %[[Q]], %{{.*}} : index
 // CHECK: %[[DSTROW:.*]] = arith.addi %[[ROW]], %{{.*}} : index
-// CHECK: %[[LEFT:.*]] = arith.subi %{{.*}}, %[[ROW]] : index
-// CHECK: %[[COUNT:.*]] = arith.ceildivui %[[LEFT]], %{{.*}} : index
-// CHECK: memref.reinterpret_cast %{{.*}} to offset: [%[[BASE]]], sizes: [%[[COUNT]], 64], strides: [0, 1]
-// CHECK: memref.subview %{{.*}}[%[[DSTROW]], 0] [%[[COUNT]], 64] [4, 1]
+// CHECK-NOT: arith.minsi
+// CHECK-NOT: strides: [0,
+// CHECK: memref.reinterpret_cast %{{.*}} to offset: [%[[BASE]]], sizes: [1, 64], strides: [64, 1]
+// CHECK: memref.subview %{{.*}}[%[[DSTROW]], 0] [1, 64] [1, 1]
 // CHECK: memref.copy
 module attributes {hacc.target = #hacc.target<"Ascend910B4">} {
   func.func @broadcast_strided_shifted_tail(%table: tensor<8xi32>, %input: memref<?xf32>, %rows: index) -> memref<32x64xf32> {
@@ -294,8 +347,11 @@ module attributes {hacc.target = #hacc.target<"Ascend910B4">} {
 // CHECK-LABEL: func.func @dynamic_columns_overlap_guard
 // CHECK: %[[FITS:.*]] = arith.cmpi ule, %{{.*}}, %{{.*}} : index
 // CHECK: scf.if %[[FITS]] {
-// CHECK: scf.for %{{.*}} = %{{.*}} to %{{.*}} step %{{.*}} {
+// CHECK: %[[GROUPS:.*]] = arith.ceildivsi %{{.*}}, %{{.*}} : index
+// CHECK: scf.for %[[GROUP:.*]] = %{{.*}} to %[[GROUPS]] step %{{.*}} {
+// CHECK: %[[ROW:.*]] = arith.muli %[[GROUP]], %{{.*}} : index
 // CHECK: memref.reinterpret_cast %{{.*}} to offset: [%{{.*}}], sizes: [%{{.*}}, %{{.*}}], strides: [64, 1]
+// CHECK: memref.subview %{{.*}}[%[[ROW]], 0] [%{{.*}}, %{{.*}}] [1, 1]
 // CHECK: memref.copy
 // CHECK: } else {
 // CHECK: scf.for %{{.*}} = %{{.*}} to %{{.*}} step %{{.*}} {
@@ -330,7 +386,7 @@ module attributes {hacc.target = #hacc.target<"Ascend910B4">} {
 // A source view of the destination tile still aliases it after a reshape.
 // CHECK-LABEL: func.func @aliased_source_via_collapse
 // CHECK-NOT: arith.minsi
-// CHECK-NOT: arith.ceildivui
+// CHECK-NOT: arith.ceildiv
 // CHECK: scf.for %{{.*}} = %{{.*}} to %{{.*}} step %c1 {
 // CHECK: memref.reinterpret_cast %{{.*}} to offset: [%{{.*}}], sizes: [1, 64], strides: [64, 1]
 // CHECK: memref.copy
@@ -357,10 +413,13 @@ module attributes {hacc.target = #hacc.target<"Ascend910B4">} {
 
 // The discrete lowering can keep masked row prefixes as nested subviews.
 // CHECK-LABEL: func.func @grouped_copy_with_row_prefix_views
+// CHECK: %[[WIDTH:.*]] = arith.constant 4 : index
+// CHECK: %[[GROUPS:.*]] = arith.ceildivsi %{{.*}}, %[[WIDTH]] : index
+// CHECK: scf.for %[[GROUP:.*]] = %{{.*}} to %[[GROUPS]] step %{{.*}} {
 // CHECK-NOT: arith.remui
-// CHECK: scf.for %[[ROW:.*]] = %{{.*}} to %{{.*}} step %{{.*}} {
+// CHECK: %[[ROW:.*]] = arith.muli %[[GROUP]], %[[WIDTH]] : index
 // CHECK: %[[LEFT:.*]] = arith.subi %{{.*}}, %[[ROW]] : index
-// CHECK: %[[COUNT:.*]] = arith.minsi %[[LEFT]], %{{.*}} : index
+// CHECK: %[[COUNT:.*]] = arith.minsi %[[LEFT]], %[[WIDTH]] : index
 // CHECK: memref.reinterpret_cast %{{.*}} to offset: [%{{.*}}], sizes: [%[[COUNT]], %[[COLS:.*]]], strides: [64, 1]
 // CHECK: memref.subview %{{.*}}[%[[ROW]], 0] [%[[COUNT]], %[[COLS]]] [1, 1]
 // CHECK: memref.copy

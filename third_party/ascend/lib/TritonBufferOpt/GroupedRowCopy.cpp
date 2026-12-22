@@ -116,16 +116,11 @@ int64_t signedMaximum(Type type, unsigned indexBits) {
                     : (int64_t{1} << (bits - 1)) - 1;
 }
 
-enum class RowGroupMode {
-  StridedWithinGroup,
-  BroadcastContiguous,
-  BroadcastStrided,
-};
-
 struct RowGroup {
-  RowGroupMode mode;
   int64_t width;
   int64_t stride;
+  Value group;
+  Value widthValue;
   Value lane;
   llvm::SmallDenseSet<Value> uniform;
 };
@@ -141,7 +136,7 @@ bool isUniformValue(Value value, scf::ForOp loop,
 }
 
 // Mark every value that is constant for all rows in one group. The seed is the
-// row / width or row % width result; loop invariants are uniform as well.
+// row / width result; loop invariants are uniform as well.
 llvm::SmallDenseSet<Value> buildUniformSet(scf::ForOp loop, Value seed) {
   llvm::SmallDenseSet<Value> uniform{seed};
   for (Operation &op : loop.getBody()->without_terminator())
@@ -153,14 +148,11 @@ llvm::SmallDenseSet<Value> buildUniformSet(scf::ForOp loop, Value seed) {
   return uniform;
 }
 
-SmallVector<RowSplit> collectRowSplits(scf::ForOp loop, Value row,
-                                       bool collectDivision) {
+SmallVector<RowSplit> collectRowSplits(scf::ForOp loop, Value row) {
   SmallVector<RowSplit> splits;
   for (Operation &op : loop.getBody()->without_terminator()) {
-    bool matches = collectDivision ? isa<arith::DivUIOp, arith::DivSIOp>(&op)
-                                   : isa<arith::RemUIOp, arith::RemSIOp>(&op);
-    if (!matches || op.getNumOperands() != 2 || op.getNumResults() != 1 ||
-        op.getOperand(0) != row)
+    if (!isa<arith::DivUIOp, arith::DivSIOp>(&op) || op.getNumOperands() != 2 ||
+        op.getNumResults() != 1 || op.getOperand(0) != row)
       continue;
     splits.push_back(RowSplit{op.getResult(0), op.getOperand(1)});
   }
@@ -180,8 +172,8 @@ std::optional<int64_t> matchWidth(Value divisor, Value row, int64_t tileRows,
 // division group. The base may include arbitrary group-invariant arithmetic
 // and an outer tile offset.
 std::optional<RowGroup> matchRamp(scf::ForOp loop, Value offset, Value row,
-                                  int64_t width, int64_t tileRows,
-                                  unsigned indexBits,
+                                  const RowSplit &split, int64_t width,
+                                  int64_t tileRows, unsigned indexBits,
                                   llvm::SmallDenseSet<Value> uniform) {
   auto isUniform = [&](Value value) {
     return isUniformValue(value, loop, uniform);
@@ -244,36 +236,25 @@ std::optional<RowGroup> matchRamp(scf::ForOp loop, Value offset, Value row,
     dividend = castOp.getIn();
   if (dividend != row)
     return std::nullopt;
-  return RowGroup{RowGroupMode::StridedWithinGroup, width, stride, offset,
-                  std::move(uniform)};
+  Value widthValue =
+      loop.isDefinedOutsideOfLoop(split.divisor) ? split.divisor : Value();
+  return RowGroup{width,      stride, split.result,
+                  widthValue, offset, std::move(uniform)};
 }
 
 std::optional<RowGroup> matchRowGroup(scf::ForOp loop, Value offset,
                                       int64_t tileRows, unsigned indexBits) {
   Value row = loop.getInductionVar();
 
-  for (const RowSplit &split : collectRowSplits(loop, row, true)) {
+  for (const RowSplit &split : collectRowSplits(loop, row)) {
     std::optional<int64_t> width =
         matchWidth(split.divisor, row, tileRows, indexBits);
     if (!width)
       continue;
     llvm::SmallDenseSet<Value> uniform = buildUniformSet(loop, split.result);
-    if (isUniformValue(offset, loop, uniform))
-      return RowGroup{
-          RowGroupMode::BroadcastContiguous, *width, 0, Value(), {}};
-    if (auto group = matchRamp(loop, offset, row, *width, tileRows, indexBits,
-                               std::move(uniform)))
+    if (auto group = matchRamp(loop, offset, row, split, *width, tileRows,
+                               indexBits, std::move(uniform)))
       return group;
-  }
-
-  for (const RowSplit &split : collectRowSplits(loop, row, false)) {
-    std::optional<int64_t> width =
-        matchWidth(split.divisor, row, tileRows, indexBits);
-    if (!width)
-      continue;
-    llvm::SmallDenseSet<Value> uniform = buildUniformSet(loop, split.result);
-    if (isUniformValue(offset, loop, uniform))
-      return RowGroup{RowGroupMode::BroadcastStrided, *width, 0, Value(), {}};
   }
   return std::nullopt;
 }
@@ -457,37 +438,36 @@ void coalesceRowLoop(scf::ForOp loop, IRRewriter &rewriter,
   int64_t tileRows = dst.getSourceType().getDimSize(0);
   std::optional<RowGroup> group =
       matchRowGroup(loop, offset, tileRows, indexBits);
-  if (!group)
-    return;
-  if (group->mode == RowGroupMode::StridedWithinGroup && !group->lane)
+  if (!group || !group->lane)
     return;
 
   auto staticColumns = getConstantIntValue(readColumns);
-  if (group->mode == RowGroupMode::StridedWithinGroup && staticColumns &&
-      *staticColumns > group->stride / *columnStride)
+  if (staticColumns && *staticColumns > group->stride / *columnStride)
     return;
   if (staticColumns)
     readColumns = rewriter.getIndexAttr(*staticColumns);
 
   int64_t tileColumns = dst.getSourceType().getDimSize(1);
-  bool columnsFit = true;
-  if (group->mode == RowGroupMode::StridedWithinGroup)
-    columnsFit = !ShapedType::isDynamic(tileColumns) &&
-                 tileColumns <= group->stride / *columnStride;
+  bool columnsFit = !ShapedType::isDynamic(tileColumns) &&
+                    tileColumns <= group->stride / *columnStride;
   // The runtime overlap check runs before the loop, so it needs a column count
   // that is already available there.
-  if (group->mode == RowGroupMode::StridedWithinGroup && !staticColumns &&
-      !columnsFit && !loop.isDefinedOutsideOfLoop(cast<Value>(readColumns)))
+  if (!staticColumns && !columnsFit &&
+      !loop.isDefinedOutsideOfLoop(cast<Value>(readColumns)))
     return;
 
   Location loc = copy.getLoc();
   Value upper = loop.getUpperBound();
-  rewriter.setInsertionPoint(loop);
-  Value step = rewriter.create<arith::ConstantIndexOp>(loc, group->width);
+  rewriter.setInsertionPoint(copy);
+  std::optional<Value> rebuilt = rebuildOffsetWithoutLane(
+      offset, group->lane, loop, group->uniform, rewriter, loc);
+  if (!rebuilt)
+    return;
+  Value sourceOffset = *rebuilt;
 
-  if (group->mode == RowGroupMode::StridedWithinGroup && !staticColumns &&
-      !columnsFit) {
+  if (!staticColumns && !columnsFit) {
     // Keep the individual copies when adjacent source rows would overlap.
+    rewriter.setInsertionPoint(loop);
     Value extent = cast<Value>(readColumns);
     if (*columnStride != 1)
       extent = rewriter.create<arith::MulIOp>(
@@ -499,55 +479,52 @@ void coalesceRowLoop(scf::ForOp loop, IRRewriter &rewriter,
     auto branch =
         rewriter.create<scf::IfOp>(loc, fits, /*withElseRegion=*/true);
     rewriter.setInsertionPointToStart(branch.elseBlock());
-    rewriter.clone(*loop);
+    auto cloned = cast<scf::ForOp>(rewriter.clone(*loop));
     loop->moveBefore(branch.thenBlock()->getTerminator());
+    eraseDeadBodyOps(cloned, rewriter);
   }
 
-  Value sourceOffset = offset;
-  if (group->mode == RowGroupMode::StridedWithinGroup) {
-    rewriter.setInsertionPoint(copy);
-    std::optional<Value> rebuilt = rebuildOffsetWithoutLane(
-        offset, group->lane, loop, group->uniform, rewriter, loc);
-    if (!rebuilt)
-      return;
-    sourceOffset = *rebuilt;
-  }
+  rewriter.setInsertionPoint(loop);
+  Value width = group->widthValue;
+  if (!width)
+    width = rewriter.create<arith::ConstantIndexOp>(loc, group->width);
+  Value numGroups = rewriter.create<arith::CeilDivSIOp>(loc, upper, width);
+  loop.getUpperBoundMutable().assign(numGroups);
 
-  if (group->mode == RowGroupMode::BroadcastStrided) {
-    Value cappedUpper = rewriter.create<arith::MinSIOp>(loc, upper, step);
-    loop.getUpperBoundMutable().assign(cappedUpper);
-  } else {
-    loop.getStepMutable().assign(step);
-  }
+  SmallVector<OpOperand *> rowUses;
+  for (OpOperand &use : row.getUses())
+    rowUses.push_back(&use);
+  rewriter.setInsertionPointToStart(loop.getBody());
+  Value groupedRow = rewriter.create<arith::MulIOp>(loc, row, width);
+  for (OpOperand *use : rowUses)
+    use->set(groupedRow);
+
+  Value oldGroup = group->group;
+  oldGroup.replaceAllUsesWith(row);
+  if (sourceOffset == oldGroup)
+    sourceOffset = row;
 
   rewriter.setInsertionPoint(copy);
-  Value left = rewriter.create<arith::SubIOp>(loc, upper, row);
-  Value count;
-  if (group->mode == RowGroupMode::BroadcastStrided)
-    count = rewriter.create<arith::CeilDivUIOp>(loc, left, step);
-  else
-    count = rewriter.create<arith::MinSIOp>(loc, left, step);
+  Value left = rewriter.create<arith::SubIOp>(loc, upper, groupedRow);
+  Value count = rewriter.create<arith::MinSIOp>(loc, left, width);
   SmallVector<OpFoldResult> sizes{count, readColumns};
   auto one = rewriter.getIndexAttr(1);
-  int64_t sourceRowStride =
-      group->mode == RowGroupMode::StridedWithinGroup ? group->stride : 0;
   auto layout =
       StridedLayoutAttr::get(rewriter.getContext(), ShapedType::kDynamic,
-                             {sourceRowStride, *columnStride});
+                             {group->stride, *columnStride});
   auto type = MemRefType::get(
       {ShapedType::kDynamic, staticColumns.value_or(ShapedType::kDynamic)},
       src.getType().getElementType(), layout, src.getType().getMemorySpace());
   auto source = rewriter.create<memref::ReinterpretCastOp>(
       loc, type, src.getSource(), sourceOffset, sizes,
-      SmallVector<OpFoldResult>{rewriter.getIndexAttr(sourceRowStride),
+      SmallVector<OpFoldResult>{rewriter.getIndexAttr(group->stride),
                                 rewriter.getIndexAttr(*columnStride)});
-  OpFoldResult targetRowStride = group->mode == RowGroupMode::BroadcastStrided
-                                     ? rewriter.getIndexAttr(group->width)
-                                     : one;
+  OpFoldResult targetRow =
+      rowOffset == row ? OpFoldResult(groupedRow) : OpFoldResult(rowOffset);
   auto target = rewriter.create<memref::SubViewOp>(
       loc, dst.getSource(),
-      SmallVector<OpFoldResult>{rowOffset, rewriter.getIndexAttr(0)}, sizes,
-      SmallVector<OpFoldResult>{targetRowStride, one});
+      SmallVector<OpFoldResult>{targetRow, rewriter.getIndexAttr(0)}, sizes,
+      SmallVector<OpFoldResult>{one, one});
   rewriter.replaceOpWithNewOp<memref::CopyOp>(copy, source, target);
   eraseDeadBodyOps(loop, rewriter);
 }

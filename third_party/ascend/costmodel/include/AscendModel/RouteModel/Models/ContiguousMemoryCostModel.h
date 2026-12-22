@@ -101,6 +101,36 @@ public:
     double hbmBwEff = 0.58;
   };
 
+  struct SimtAlignParam {
+    // Mode 1 (mask-restricted: maskVecBytes < ptrVecBytes):
+    //   dNs = warpInsts * clamp(bpt, 4, 16) * maskC[vecIdx]
+    // Mode 2 (ptr-restricted: ptrVecBytes < 8 && ptrVecBytes <= maskVecBytes):
+    //   Store: dNs = warpInsts * ptrStoreC[vecIdx]
+    //   Load : dNs = warpInsts * (max(0, L_ldg(hot/cold) / R_eff -
+    //   ptrLoadHideC[vecIdx]) + ptrLoadC[vecIdx])
+    // vecIdx: 0 -> 1B, 1 -> 2B, 2 -> 4B.
+    std::array<double, 3> maskStoreC = {0.985, 1.084, 0.086};
+    double maskStore1BDynC = 1.15;
+    std::array<double, 3> maskLoadC = {0.185, 0.063, 0.062};
+    std::array<double, 3> ptrStoreC = {5.25, 5.95, 0.00};
+    std::array<double, 3> ptrLoadC = {0.00, 0.00, 0.00};
+    double ptrLoadLatencyHotNs = 108.0;
+    double ptrLoadLatencyColdNs = 350.0;
+    std::array<double, 3> ptrLoadHideC = {5.20, 6.00, 2.50};
+    double ptrLoadCl32Scale = 0.50;
+    double ptrLoadCl64Scale = 0.66;
+    double loopSbLog2fSlope = 0.0;
+    // Low-warp (W < 8) Mode 1 refinements & small-block store-loop floor
+    // overlap:
+    double maskStoreW1Scale = 0.77;
+    double maskStoreW2Scale = 0.84;
+    std::array<double, 3> maskLoadW1C = {1.20, 1.25, 0.50};
+    std::array<double, 3> maskLoadW2C = {0.40, 0.25, 0.25};
+    double maskLoadW4_4BC = 0.14;
+    double storeLoopFloorOverlapNs = 32.0;
+    double storeLoopFloorMaxBytes = 1024.0;
+  };
+
   struct SimtRedDeltaParam {
     double floorNs = 142.0;
     double slopeWNs = 11.7;
@@ -151,6 +181,7 @@ public:
     Stride2DMult stride2dLoad;
     Stride2DMult stride2dStore;
     SimtStride2DParam stride2dParam;
+    SimtAlignParam alignParam;
 
     double loadAlphaLowI = 0.13;
     double loadAlphaHighI = 0.39;
@@ -182,6 +213,12 @@ public:
     double multiLd4MultW64 = 8.854;
     double spillSlopeMidW = 1.35;
     double spillSlopeHiW = 0.55;
+    // Small-block (I_raw < 1, W <= 4) & low-warp high-I (W <= 4, I > 8) hot
+    // copy:
+    double smallCopySub4BBase = 0.35;
+    double smallCopySub4BSlope = 0.52;
+    double lowWHighICopyFp32NsPerI = 44.5;
+    double lowWHighICopyFp16NsPerI = 54.0;
   };
 
   struct RooflineModeParams {

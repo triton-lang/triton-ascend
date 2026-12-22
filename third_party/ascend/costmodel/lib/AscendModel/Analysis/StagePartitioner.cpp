@@ -25,7 +25,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <limits>
+#include <numeric>
 #include <optional>
 #include <system_error>
 #include <utility>
@@ -2007,6 +2009,620 @@ static void analyzeLoopAddressDependence(Operation *memOp, Value pointer,
   }
 }
 
+struct SimtAxisSummary {
+  llvm::SmallVector<int64_t, 4> contiguity;
+  llvm::SmallVector<int64_t, 4> divisibility;
+  llvm::SmallVector<int64_t, 4> constancy;
+  std::optional<int64_t> constantValue;
+
+  static constexpr int64_t kMaxDiv = 1LL << 30;
+
+  static SimtAxisSummary pessimistic(int64_t rank, int64_t defaultDiv = 1) {
+    SimtAxisSummary s;
+    const int64_t r = std::max<int64_t>(1, rank);
+    s.contiguity.assign(r, 1);
+    s.divisibility.assign(r, std::max<int64_t>(1, defaultDiv));
+    s.constancy.assign(r, 1);
+    return s;
+  }
+
+  static int64_t highestPow2(int64_t v) {
+    if (v == 0)
+      return kMaxDiv;
+    const uint64_t u = static_cast<uint64_t>(v);
+    const uint64_t p = u & (~u + 1ULL);
+    return static_cast<int64_t>(
+        std::min<uint64_t>(p, static_cast<uint64_t>(kMaxDiv)));
+  }
+
+  static int64_t gcdPos(int64_t a, int64_t b) {
+    const int64_t aa = std::max<int64_t>(1, a);
+    const int64_t bb = std::max<int64_t>(1, b);
+    return std::gcd(aa, bb);
+  }
+
+  static int64_t mulDiv(int64_t a, int64_t b) {
+    const int64_t aa = std::max<int64_t>(1, a);
+    const int64_t bb = std::max<int64_t>(1, b);
+    if (aa >= kMaxDiv || bb >= kMaxDiv || aa > kMaxDiv / bb)
+      return kMaxDiv;
+    return aa * bb;
+  }
+};
+
+static std::pair<int64_t, int64_t>
+inferSimtAlignmentBytes(Operation *operation, Value origPointer,
+                        int64_t elementBits,
+                        llvm::ArrayRef<int64_t> accessShape) {
+  const int64_t elemBytes = std::max<int64_t>(1, (elementBits + 7) / 8);
+  const int64_t maxVecBytes = 16;
+  const int64_t maxVecElems = std::max<int64_t>(1, maxVecBytes / elemBytes);
+  if (elemBytes >= 8)
+    return {maxVecBytes, maxVecBytes};
+
+  // Detect whether the enclosing function carries Triton JIT divisibility
+  // metadata (all Triton JIT functions emit `noinline` and/or `tt.divisibility`
+  // arg attrs). Synthetic handwritten MLIR UTs omit both, so their unannotated
+  // function arguments default to aligned (16).
+  bool hasJitDivisibilityMetadata = false;
+  if (auto func = operation->getParentOfType<FunctionOpInterface>()) {
+    if (func->hasAttr("noinline")) {
+      hasJitDivisibilityMetadata = true;
+    } else {
+      for (unsigned i = 0; i < func.getNumArguments(); ++i) {
+        if (func.getArgAttr(i, "tt.divisibility")) {
+          hasJitDivisibilityMetadata = true;
+          break;
+        }
+      }
+    }
+  }
+
+  llvm::DenseMap<Value, SimtAxisSummary> cache;
+  llvm::SmallPtrSet<Value, 32> visiting;
+
+  auto getValueRank = [](Value v) -> int64_t {
+    if (auto rTy = dyn_cast<RankedTensorType>(v.getType()))
+      return std::max<int64_t>(1, rTy.getRank());
+    return 1;
+  };
+
+  auto applyOpHints = [](Operation *op, SimtAxisSummary &s) {
+    auto applyHint = [&](llvm::StringRef attrName,
+                         llvm::SmallVector<int64_t, 4> &dst) {
+      Attribute attr = op->getDiscardableAttr(attrName);
+      if (!attr)
+        return;
+      if (auto intAttr = dyn_cast<IntegerAttr>(attr)) {
+        const int64_t val =
+            std::max<int64_t>(1, intAttr.getValue().getZExtValue());
+        dst.assign(dst.size(), val);
+      } else if (auto denseAttr = dyn_cast<DenseElementsAttr>(attr)) {
+        if (denseAttr.getElementType().isIntOrIndex()) {
+          llvm::SmallVector<int64_t, 4> vals;
+          for (const APInt &ap : denseAttr.getValues<APInt>())
+            vals.push_back(std::max<int64_t>(1, ap.getZExtValue()));
+          if (vals.size() == dst.size())
+            dst = std::move(vals);
+        }
+      }
+    };
+    applyHint("tt.contiguity", s.contiguity);
+    applyHint("tt.divisibility", s.divisibility);
+    applyHint("tt.constancy", s.constancy);
+  };
+
+  std::function<SimtAxisSummary(Value, int)> evalAxis =
+      [&](Value v, int depth) -> SimtAxisSummary {
+    if (!v || depth > 64)
+      return SimtAxisSummary::pessimistic(v ? getValueRank(v) : 1);
+    if (auto it = cache.find(v); it != cache.end())
+      return it->second;
+    const int64_t rank = getValueRank(v);
+    if (!visiting.insert(v).second)
+      return SimtAxisSummary::pessimistic(rank);
+
+    auto finish = [&](SimtAxisSummary res) -> SimtAxisSummary {
+      visiting.erase(v);
+      cache[v] = res;
+      return res;
+    };
+
+    if (auto arg = dyn_cast<BlockArgument>(v)) {
+      Operation *parent =
+          arg.getOwner() ? arg.getOwner()->getParentOp() : nullptr;
+      if (auto func = dyn_cast_or_null<FunctionOpInterface>(parent)) {
+        const int64_t defaultDiv = hasJitDivisibilityMetadata ? 1 : 16;
+        auto res = SimtAxisSummary::pessimistic(rank, defaultDiv);
+        const unsigned idx = arg.getArgNumber();
+        if (auto attr =
+                func.getArgAttrOfType<IntegerAttr>(idx, "tt.divisibility"))
+          res.divisibility.assign(
+              rank, std::max<int64_t>(1, attr.getValue().getZExtValue()));
+        if (auto attr =
+                func.getArgAttrOfType<IntegerAttr>(idx, "tt.contiguity"))
+          res.contiguity.assign(
+              rank, std::max<int64_t>(1, attr.getValue().getZExtValue()));
+        if (auto attr = func.getArgAttrOfType<IntegerAttr>(idx, "tt.constancy"))
+          res.constancy.assign(
+              rank, std::max<int64_t>(1, attr.getValue().getZExtValue()));
+        return finish(res);
+      }
+      if (auto forOp = dyn_cast_or_null<scf::ForOp>(parent)) {
+        if (arg == forOp.getInductionVar()) {
+          auto lb = evalAxis(forOp.getLowerBound(), depth + 1);
+          auto step = evalAxis(forOp.getStep(), depth + 1);
+          auto res = SimtAxisSummary::pessimistic(1);
+          res.divisibility[0] =
+              SimtAxisSummary::gcdPos(lb.divisibility[0], step.divisibility[0]);
+          return finish(res);
+        }
+        if (auto *initOp = forOp.getTiedLoopInit(arg)) {
+          auto initInfo = evalAxis(initOp->get(), depth + 1);
+          // Account for loop-carried pointer/index increments (e.g.
+          // addptr/addi).
+          if (auto yieldOp =
+                  dyn_cast<scf::YieldOp>(forOp.getBody()->getTerminator())) {
+            const unsigned iterIdx = arg.getArgNumber() - 1;
+            if (iterIdx < yieldOp.getNumOperands()) {
+              Value yVal = yieldOp.getOperand(iterIdx);
+              if (Operation *yDef = yVal.getDefiningOp()) {
+                const llvm::StringRef yName = yDef->getName().getStringRef();
+                if ((yName == "tt.addptr" || yName == "arith.addi" ||
+                     yName == "arith.subi") &&
+                    yDef->getNumOperands() >= 2 && yDef->getOperand(0) == arg) {
+                  auto stepInfo = evalAxis(yDef->getOperand(1), depth + 1);
+                  int64_t stepScale = 1;
+                  if (yName == "tt.addptr") {
+                    Type pTy = yDef->getOperand(0).getType();
+                    if (auto rTy = dyn_cast<RankedTensorType>(pTy))
+                      pTy = rTy.getElementType();
+                    if (auto ptrTy = dyn_cast<triton::PointerType>(pTy))
+                      stepScale = std::max<int64_t>(
+                          1, (getElementBits(ptrTy.getPointeeType()) + 7) / 8);
+                    else
+                      stepScale = elemBytes;
+                  }
+                  for (int64_t d = 0;
+                       d < rank &&
+                       d < static_cast<int64_t>(stepInfo.divisibility.size());
+                       ++d) {
+                    const int64_t sDiv = SimtAxisSummary::mulDiv(
+                        stepInfo.divisibility[d], stepScale);
+                    initInfo.divisibility[d] =
+                        SimtAxisSummary::gcdPos(initInfo.divisibility[d], sDiv);
+                  }
+                }
+              }
+            }
+          }
+          return finish(initInfo);
+        }
+      }
+      return finish(SimtAxisSummary::pessimistic(rank));
+    }
+
+    Operation *def = v.getDefiningOp();
+    if (!def)
+      return finish(SimtAxisSummary::pessimistic(rank));
+
+    const llvm::StringRef name = def->getName().getStringRef();
+    SimtAxisSummary res = SimtAxisSummary::pessimistic(rank);
+
+    if (auto constOp = dyn_cast<arith::ConstantOp>(def)) {
+      Attribute valAttr = constOp.getValue();
+      if (auto intAttr = dyn_cast<IntegerAttr>(valAttr)) {
+        const int64_t cv = intAttr.getValue().getSExtValue();
+        res.divisibility[0] = SimtAxisSummary::highestPow2(cv);
+        res.constantValue = cv;
+      } else if (auto splat = dyn_cast<SplatElementsAttr>(valAttr)) {
+        if (auto intAttr =
+                dyn_cast<IntegerAttr>(splat.getSplatValue<Attribute>())) {
+          const int64_t cv = intAttr.getValue().getSExtValue();
+          auto rTy = dyn_cast<RankedTensorType>(v.getType());
+          res.contiguity.assign(rank, 1);
+          res.divisibility.assign(rank, SimtAxisSummary::highestPow2(cv));
+          res.constancy.clear();
+          for (int64_t d = 0; d < rank; ++d)
+            res.constancy.push_back(
+                (rTy && rTy.hasStaticShape())
+                    ? std::max<int64_t>(1, rTy.getDimSize(d))
+                    : 1);
+          res.constantValue = cv;
+        }
+      }
+    } else if (name == "tt.make_range") {
+      auto startAttr = def->getAttrOfType<IntegerAttr>("start");
+      auto endAttr = def->getAttrOfType<IntegerAttr>("end");
+      if (startAttr && endAttr) {
+        const int64_t start = startAttr.getInt();
+        const int64_t end = endAttr.getInt();
+        res.contiguity[0] = std::max<int64_t>(1, end - start);
+        res.divisibility[0] = SimtAxisSummary::highestPow2(start);
+        res.constancy[0] = 1;
+      }
+    } else if (name == "tt.splat" && def->getNumOperands() >= 1) {
+      auto opInfo = evalAxis(def->getOperand(0), depth + 1);
+      auto rTy = dyn_cast<RankedTensorType>(v.getType());
+      res.contiguity.assign(rank, 1);
+      res.divisibility.assign(rank, opInfo.divisibility[0]);
+      res.constancy.clear();
+      for (int64_t d = 0; d < rank; ++d)
+        res.constancy.push_back((rTy && rTy.hasStaticShape())
+                                    ? std::max<int64_t>(1, rTy.getDimSize(d))
+                                    : 1);
+      res.constantValue = opInfo.constantValue;
+    } else if (name == "tt.expand_dims" && def->getNumOperands() >= 1) {
+      auto opInfo = evalAxis(def->getOperand(0), depth + 1);
+      auto axisAttr = def->getAttrOfType<IntegerAttr>("axis");
+      const int64_t axis = axisAttr ? axisAttr.getInt() : 0;
+      int64_t newDiv = 1;
+      if (opInfo.constantValue.has_value()) {
+        newDiv = SimtAxisSummary::highestPow2(*opInfo.constantValue);
+      } else if (!opInfo.divisibility.empty()) {
+        newDiv = opInfo.contiguity[0] > 1 ? 1 : opInfo.divisibility[0];
+        for (size_t d = 1; d < opInfo.divisibility.size(); ++d)
+          newDiv = SimtAxisSummary::gcdPos(
+              newDiv, opInfo.contiguity[d] > 1 ? 1 : opInfo.divisibility[d]);
+      }
+      res.contiguity = opInfo.contiguity;
+      res.divisibility = opInfo.divisibility;
+      res.constancy = opInfo.constancy;
+      const int64_t pos = std::clamp<int64_t>(
+          axis, 0, static_cast<int64_t>(res.divisibility.size()));
+      res.contiguity.insert(res.contiguity.begin() + pos, 1);
+      res.divisibility.insert(res.divisibility.begin() + pos, newDiv);
+      res.constancy.insert(res.constancy.begin() + pos, 1);
+      res.constantValue = opInfo.constantValue;
+    } else if (name == "tt.broadcast" && def->getNumOperands() >= 1) {
+      auto opInfo = evalAxis(def->getOperand(0), depth + 1);
+      auto retTy = dyn_cast<RankedTensorType>(v.getType());
+      auto opTy = dyn_cast<RankedTensorType>(def->getOperand(0).getType());
+      if (retTy && opTy && retTy.hasStaticShape() && opTy.hasStaticShape() &&
+          retTy.getRank() == opTy.getRank()) {
+        res.contiguity.clear();
+        res.divisibility.clear();
+        res.constancy.clear();
+        for (int64_t d = 0; d < rank; ++d) {
+          const bool bcastDim = opTy.getDimSize(d) == 1;
+          res.contiguity.push_back(bcastDim ? 1 : opInfo.contiguity[d]);
+          res.divisibility.push_back(opInfo.divisibility[d]);
+          res.constancy.push_back(
+              bcastDim ? std::max<int64_t>(1, retTy.getDimSize(d))
+                       : opInfo.constancy[d]);
+        }
+        res.constantValue = opInfo.constantValue;
+      }
+    } else if ((name == "arith.extsi" || name == "arith.extui" ||
+                name == "arith.trunci" || name == "arith.index_cast" ||
+                name == "tt.bitcast" || name == "unrealized_conversion_cast") &&
+               def->getNumOperands() >= 1) {
+      res = evalAxis(def->getOperand(0), depth + 1);
+    } else if ((name == "arith.addi" || name == "arith.subi" ||
+                name == "tt.addptr") &&
+               def->getNumOperands() >= 2) {
+      auto lhs = evalAxis(def->getOperand(0), depth + 1);
+      auto rhs = evalAxis(def->getOperand(1), depth + 1);
+      int64_t rhsScale = 1;
+      if (name == "tt.addptr") {
+        Type pTy = def->getOperand(0).getType();
+        if (auto rTy = dyn_cast<RankedTensorType>(pTy))
+          pTy = rTy.getElementType();
+        if (auto ptrTy = dyn_cast<triton::PointerType>(pTy))
+          rhsScale = std::max<int64_t>(
+              1, (getElementBits(ptrTy.getPointeeType()) + 7) / 8);
+        else
+          rhsScale = elemBytes;
+      }
+      for (int64_t d = 0; d < rank; ++d) {
+        const int64_t ld =
+            d < static_cast<int64_t>(lhs.divisibility.size()) ? d : 0;
+        const int64_t rd =
+            d < static_cast<int64_t>(rhs.divisibility.size()) ? d : 0;
+        const int64_t rDiv =
+            SimtAxisSummary::mulDiv(rhs.divisibility[rd], rhsScale);
+        res.divisibility[d] =
+            SimtAxisSummary::gcdPos(lhs.divisibility[ld], rDiv);
+        res.constancy[d] =
+            SimtAxisSummary::gcdPos(lhs.constancy[ld], rhs.constancy[rd]);
+        if (name == "arith.subi") {
+          res.contiguity[d] =
+              SimtAxisSummary::gcdPos(lhs.contiguity[ld], rhs.constancy[rd]);
+        } else {
+          res.contiguity[d] = std::max(
+              SimtAxisSummary::gcdPos(lhs.constancy[ld], rhs.contiguity[rd]),
+              SimtAxisSummary::gcdPos(lhs.contiguity[ld], rhs.constancy[rd]));
+        }
+      }
+      if (lhs.constantValue && rhs.constantValue) {
+        if (name == "arith.addi")
+          res.constantValue = *lhs.constantValue + *rhs.constantValue;
+        else if (name == "arith.subi")
+          res.constantValue = *lhs.constantValue - *rhs.constantValue;
+        else
+          res.constantValue =
+              *lhs.constantValue + (*rhs.constantValue) * rhsScale;
+      }
+    } else if (name == "arith.muli" && def->getNumOperands() >= 2) {
+      auto lhs = evalAxis(def->getOperand(0), depth + 1);
+      auto rhs = evalAxis(def->getOperand(1), depth + 1);
+      for (int64_t d = 0; d < rank; ++d) {
+        const int64_t ld =
+            d < static_cast<int64_t>(lhs.divisibility.size()) ? d : 0;
+        const int64_t rd =
+            d < static_cast<int64_t>(rhs.divisibility.size()) ? d : 0;
+        const bool rhsIs1 = rhs.constantValue && *rhs.constantValue == 1;
+        const bool lhsIs1 = lhs.constantValue && *lhs.constantValue == 1;
+        const int64_t lDiv =
+            (lhs.contiguity[ld] > 1 && !rhsIs1) ? 1 : lhs.divisibility[ld];
+        const int64_t rDiv =
+            (rhs.contiguity[rd] > 1 && !lhsIs1) ? 1 : rhs.divisibility[rd];
+        res.divisibility[d] = SimtAxisSummary::mulDiv(lDiv, rDiv);
+        res.constancy[d] =
+            SimtAxisSummary::gcdPos(lhs.constancy[ld], rhs.constancy[rd]);
+        res.contiguity[d] = std::max(rhsIs1 ? lhs.contiguity[ld] : 1,
+                                     lhsIs1 ? rhs.contiguity[rd] : 1);
+      }
+      if (lhs.constantValue && rhs.constantValue)
+        res.constantValue = (*lhs.constantValue) * (*rhs.constantValue);
+    } else if (name == "arith.shli" && def->getNumOperands() >= 2) {
+      auto lhs = evalAxis(def->getOperand(0), depth + 1);
+      auto rhs = evalAxis(def->getOperand(1), depth + 1);
+      const int64_t shift = (rhs.constantValue && *rhs.constantValue >= 0 &&
+                             *rhs.constantValue < 30)
+                                ? *rhs.constantValue
+                                : 0;
+      for (int64_t d = 0; d < rank; ++d) {
+        const int64_t ld =
+            d < static_cast<int64_t>(lhs.divisibility.size()) ? d : 0;
+        const int64_t lDiv =
+            (lhs.contiguity[ld] > 1 && shift > 0) ? 1 : lhs.divisibility[ld];
+        res.divisibility[d] = SimtAxisSummary::mulDiv(lDiv, 1LL << shift);
+        res.contiguity[d] = (shift == 0) ? lhs.contiguity[ld] : 1;
+        res.constancy[d] =
+            SimtAxisSummary::gcdPos(lhs.constancy[ld], rhs.constancy[0]);
+      }
+    } else if ((name == "arith.divsi" || name == "arith.divui" ||
+                name == "arith.shrsi" || name == "arith.shrui") &&
+               def->getNumOperands() >= 2) {
+      auto lhs = evalAxis(def->getOperand(0), depth + 1);
+      auto rhs = evalAxis(def->getOperand(1), depth + 1);
+      auto rTy = dyn_cast<RankedTensorType>(v.getType());
+      int64_t pow2Div = 0;
+      if (rhs.constantValue) {
+        if (name == "arith.shrsi" || name == "arith.shrui") {
+          if (*rhs.constantValue >= 0 && *rhs.constantValue < 30)
+            pow2Div = 1LL << *rhs.constantValue;
+        } else if (*rhs.constantValue > 0 &&
+                   llvm::isPowerOf2_64(
+                       static_cast<uint64_t>(*rhs.constantValue))) {
+          pow2Div = *rhs.constantValue;
+        }
+      }
+      for (int64_t d = 0; d < rank; ++d) {
+        const int64_t ld =
+            d < static_cast<int64_t>(lhs.divisibility.size()) ? d : 0;
+        const int64_t rd =
+            d < static_cast<int64_t>(rhs.divisibility.size()) ? d : 0;
+        const int64_t dimSize =
+            (rTy && rTy.hasStaticShape()) ? rTy.getDimSize(d) : 1;
+        if (pow2Div > 0 && lhs.contiguity[ld] == 1)
+          res.divisibility[d] =
+              std::max<int64_t>(1, lhs.divisibility[ld] / pow2Div);
+        int64_t cHint =
+            SimtAxisSummary::gcdPos(lhs.constancy[ld], rhs.constancy[rd]);
+        if (lhs.contiguity[ld] == dimSize && rhs.constancy[rd] == dimSize) {
+          const int64_t rDivEff =
+              (name == "arith.shrsi" || name == "arith.shrui")
+                  ? std::max<int64_t>(1, pow2Div)
+                  : rhs.divisibility[rd];
+          cHint = std::max(cHint, SimtAxisSummary::gcdPos(
+                                      lhs.contiguity[ld],
+                                      SimtAxisSummary::gcdPos(
+                                          lhs.divisibility[ld], rDivEff)));
+        }
+        res.constancy[d] = cHint;
+      }
+    } else if ((name == "arith.remsi" || name == "arith.remui") &&
+               def->getNumOperands() >= 2) {
+      auto lhs = evalAxis(def->getOperand(0), depth + 1);
+      auto rhs = evalAxis(def->getOperand(1), depth + 1);
+      auto rTy = dyn_cast<RankedTensorType>(v.getType());
+      for (int64_t d = 0; d < rank; ++d) {
+        const int64_t ld =
+            d < static_cast<int64_t>(lhs.divisibility.size()) ? d : 0;
+        const int64_t rd =
+            d < static_cast<int64_t>(rhs.divisibility.size()) ? d : 0;
+        const int64_t dimSize =
+            (rTy && rTy.hasStaticShape()) ? rTy.getDimSize(d) : 1;
+        if (rhs.constancy[rd] > 1)
+          res.divisibility[d] = SimtAxisSummary::gcdPos(lhs.divisibility[ld],
+                                                        rhs.divisibility[rd]);
+        if (lhs.contiguity[ld] == dimSize && rhs.constancy[rd] == dimSize)
+          res.contiguity[d] = SimtAxisSummary::gcdPos(
+              lhs.contiguity[ld],
+              SimtAxisSummary::gcdPos(lhs.divisibility[ld],
+                                      rhs.divisibility[rd]));
+        res.constancy[d] =
+            SimtAxisSummary::gcdPos(lhs.constancy[ld], rhs.constancy[rd]);
+      }
+    } else if (auto cmpOp = dyn_cast<arith::CmpIOp>(def)) {
+      auto lhs = evalAxis(cmpOp.getLhs(), depth + 1);
+      auto rhs = evalAxis(cmpOp.getRhs(), depth + 1);
+      auto rTy = dyn_cast<RankedTensorType>(v.getType());
+      const auto pred = cmpOp.getPredicate();
+      const bool isLtOrGe = pred == arith::CmpIPredicate::slt ||
+                            pred == arith::CmpIPredicate::ult ||
+                            pred == arith::CmpIPredicate::sge ||
+                            pred == arith::CmpIPredicate::uge;
+      const bool isGtOrLe = pred == arith::CmpIPredicate::sgt ||
+                            pred == arith::CmpIPredicate::ugt ||
+                            pred == arith::CmpIPredicate::sle ||
+                            pred == arith::CmpIPredicate::ule;
+      for (int64_t d = 0; d < rank; ++d) {
+        const int64_t ld =
+            d < static_cast<int64_t>(lhs.constancy.size()) ? d : 0;
+        const int64_t rd =
+            d < static_cast<int64_t>(rhs.constancy.size()) ? d : 0;
+        const int64_t dimSize =
+            (rTy && rTy.hasStaticShape()) ? rTy.getDimSize(d) : 1;
+        int64_t cHint =
+            SimtAxisSummary::gcdPos(lhs.constancy[ld], rhs.constancy[rd]);
+        if (isLtOrGe && lhs.contiguity[ld] == dimSize &&
+            rhs.constancy[rd] == dimSize) {
+          cHint = std::max(cHint,
+                           SimtAxisSummary::gcdPos(
+                               lhs.contiguity[ld],
+                               SimtAxisSummary::gcdPos(lhs.divisibility[ld],
+                                                       rhs.divisibility[rd])));
+        } else if (isGtOrLe && lhs.constancy[ld] == dimSize &&
+                   rhs.contiguity[rd] == dimSize) {
+          cHint = std::max(cHint,
+                           SimtAxisSummary::gcdPos(
+                               rhs.contiguity[rd],
+                               SimtAxisSummary::gcdPos(lhs.divisibility[ld],
+                                                       rhs.divisibility[rd])));
+        }
+        res.constancy[d] = cHint;
+      }
+    } else if ((name == "arith.andi" || name == "arith.ori" ||
+                name == "arith.xori") &&
+               def->getNumOperands() >= 2) {
+      auto lhs = evalAxis(def->getOperand(0), depth + 1);
+      auto rhs = evalAxis(def->getOperand(1), depth + 1);
+      for (int64_t d = 0; d < rank; ++d) {
+        const int64_t ld =
+            d < static_cast<int64_t>(lhs.constancy.size()) ? d : 0;
+        const int64_t rd =
+            d < static_cast<int64_t>(rhs.constancy.size()) ? d : 0;
+        res.constancy[d] =
+            SimtAxisSummary::gcdPos(lhs.constancy[ld], rhs.constancy[rd]);
+      }
+    } else if (name == "arith.select" && def->getNumOperands() >= 3) {
+      auto cond = evalAxis(def->getOperand(0), depth + 1);
+      auto lhs = evalAxis(def->getOperand(1), depth + 1);
+      auto rhs = evalAxis(def->getOperand(2), depth + 1);
+      const bool i1Cond = isa<IntegerType>(def->getOperand(0).getType());
+      for (int64_t d = 0; d < rank; ++d) {
+        const int64_t ld =
+            d < static_cast<int64_t>(lhs.constancy.size()) ? d : 0;
+        const int64_t rd =
+            d < static_cast<int64_t>(rhs.constancy.size()) ? d : 0;
+        const int64_t cd =
+            d < static_cast<int64_t>(cond.constancy.size()) ? d : 0;
+        res.constancy[d] =
+            i1Cond
+                ? SimtAxisSummary::gcdPos(lhs.constancy[ld], rhs.constancy[rd])
+                : SimtAxisSummary::gcdPos(
+                      cond.constancy[cd],
+                      SimtAxisSummary::gcdPos(lhs.constancy[ld],
+                                              rhs.constancy[rd]));
+        res.divisibility[d] =
+            SimtAxisSummary::gcdPos(lhs.divisibility[ld], rhs.divisibility[rd]);
+      }
+    }
+
+    applyOpHints(def, res);
+    return finish(res);
+  };
+
+  // 1. Pointer alignment along inner dimension (bytes, clamped to 16).
+  int64_t ptrVecBytes = maxVecBytes;
+  int64_t maskVecBytes = maxVecBytes;
+
+  // Unwrap tt.advance chains for block pointers while tracking advance offsets.
+  Value curPtr = origPointer;
+  int64_t advanceInnerDivElems = SimtAxisSummary::kMaxDiv;
+  Operation *ptrDef = curPtr.getDefiningOp();
+  while (ptrDef && ptrDef->getName().getStringRef() == "tt.advance") {
+    const int64_t rank = static_cast<int64_t>(accessShape.size());
+    if (ptrDef->getNumOperands() == 1 + rank && rank > 0) {
+      auto advInfo = evalAxis(ptrDef->getOperand(rank), 0);
+      advanceInnerDivElems = SimtAxisSummary::gcdPos(advanceInnerDivElems,
+                                                     advInfo.divisibility[0]);
+    }
+    curPtr = ptrDef->getOperand(0);
+    ptrDef = curPtr.getDefiningOp();
+  }
+
+  const int64_t rank =
+      std::max<int64_t>(1, static_cast<int64_t>(accessShape.size()));
+  const int64_t innerDim = rank - 1;
+  const int64_t innerExtent =
+      accessShape.empty() ? 1 : std::max<int64_t>(1, accessShape.back());
+
+  if (ptrDef && ptrDef->getName().getStringRef() == "tt.make_tensor_ptr" &&
+      ptrDef->getNumOperands() == 1 + 3 * rank) {
+    auto baseInfo = evalAxis(ptrDef->getOperand(0), 0);
+    int64_t ptrDivBytes = baseInfo.divisibility[0];
+    auto offInfo = evalAxis(ptrDef->getOperand(1 + 2 * rank + innerDim), 0);
+    const int64_t offDivElems =
+        SimtAxisSummary::gcdPos(offInfo.divisibility[0], advanceInnerDivElems);
+    ptrDivBytes = SimtAxisSummary::gcdPos(
+        ptrDivBytes, SimtAxisSummary::mulDiv(offDivElems, elemBytes));
+    for (int64_t d = 0; d < innerDim; ++d) {
+      if (accessShape[d] > 1) {
+        auto strideInfo = evalAxis(ptrDef->getOperand(1 + rank + d), 0);
+        ptrDivBytes = SimtAxisSummary::gcdPos(
+            ptrDivBytes,
+            SimtAxisSummary::mulDiv(strideInfo.divisibility[0], elemBytes));
+      }
+    }
+    const int64_t maxMultiple = std::max<int64_t>(1, ptrDivBytes / elemBytes);
+    const int64_t vecElems = std::min(
+        {maxVecElems, maxMultiple, SimtAxisSummary::highestPow2(innerExtent)});
+    ptrVecBytes =
+        std::clamp<int64_t>(vecElems * elemBytes, elemBytes, maxVecBytes);
+
+    // Check boundaryCheck on innerDim for block pointers.
+    bool innerChecked = false;
+    for (llvm::StringRef attrName : {"boundaryCheck", "boundary_check"}) {
+      if (auto bc = operation->getAttrOfType<DenseI32ArrayAttr>(attrName)) {
+        for (int32_t dim : bc.asArrayRef())
+          if (dim == innerDim)
+            innerChecked = true;
+      }
+    }
+    if (innerChecked) {
+      auto shapeInfo = evalAxis(ptrDef->getOperand(1 + innerDim), 0);
+      const int64_t maskConstElems = SimtAxisSummary::gcdPos(
+          SimtAxisSummary::highestPow2(innerExtent),
+          SimtAxisSummary::gcdPos(shapeInfo.divisibility[0], offDivElems));
+      const int64_t maskElems = std::min(maxVecElems, maskConstElems);
+      maskVecBytes =
+          std::clamp<int64_t>(maskElems * elemBytes, elemBytes, maxVecBytes);
+    }
+  } else if (auto ptrTensorTy = dyn_cast<RankedTensorType>(curPtr.getType())) {
+    auto ptrInfo = evalAxis(curPtr, 0);
+    const int64_t dim = std::max<int64_t>(
+        0, static_cast<int64_t>(ptrInfo.divisibility.size()) - 1);
+    const int64_t ptrDivBytes = ptrInfo.divisibility[dim];
+    const int64_t ptrContig = std::max<int64_t>(1, ptrInfo.contiguity[dim]);
+    const int64_t maxMultiple = std::max<int64_t>(1, ptrDivBytes / elemBytes);
+    const int64_t vecElems = std::min({maxVecElems, maxMultiple, ptrContig});
+    ptrVecBytes =
+        std::clamp<int64_t>(vecElems * elemBytes, elemBytes, maxVecBytes);
+
+    if (auto maskIdx = getMemoryMaskOperandIndex(operation);
+        maskIdx && *maskIdx < operation->getNumOperands() &&
+        isPredicateType(operation->getOperand(*maskIdx).getType())) {
+      Value maskVal = operation->getOperand(*maskIdx);
+      if (isa<RankedTensorType>(maskVal.getType())) {
+        auto maskInfo = evalAxis(maskVal, 0);
+        const int64_t mDim = std::max<int64_t>(
+            0, static_cast<int64_t>(maskInfo.constancy.size()) - 1);
+        const int64_t maskConstElems =
+            std::max<int64_t>(1, maskInfo.constancy[mDim]);
+        const int64_t maskElems = std::min(maxVecElems, maskConstElems);
+        maskVecBytes =
+            std::clamp<int64_t>(maskElems * elemBytes, elemBytes, maxVecBytes);
+      }
+    }
+  }
+
+  return {ptrVecBytes, maskVecBytes};
+}
+
 static StageMemoryAccess describeMemoryAccess(Operation *operation,
                                               Value pointer, Type valueType,
                                               bool store) {
@@ -2016,6 +2632,7 @@ static StageMemoryAccess describeMemoryAccess(Operation *operation,
                                access.addressVariesAcrossLoop,
                                access.addressDependsOnLoopCarriedData);
   access.basePointerId = computeBasePointerId(pointer);
+  const Value origPointer = pointer;
   if (store && operation->getNumOperands() > 1)
     access.storeDependsOnLoad = valueDependsOnAnyLoad(operation->getOperand(1));
   else
@@ -2101,6 +2718,10 @@ static StageMemoryAccess describeMemoryAccess(Operation *operation,
   } else if (access.masked) {
     access.isDynamicMask = true;
   }
+  auto [ptrVecBytes, maskVecBytes] = inferSimtAlignmentBytes(
+      operation, origPointer, access.elementBits, access.shape);
+  access.simtPtrVecBytes = ptrVecBytes;
+  access.simtMaskVecBytes = maskVecBytes;
   return access;
 }
 

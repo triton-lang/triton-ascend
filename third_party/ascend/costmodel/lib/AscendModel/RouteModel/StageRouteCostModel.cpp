@@ -2858,8 +2858,10 @@ deductOverlappingContiguousSetupStages(StageRoutePlan &plan,
                !st.features.hasReduction && !st.features.hasPrefixScan &&
                !st.features.hasAtomicMemory && !st.features.hasIndirectMemory &&
                (sel->resources.compute <= 1.0e-12 ||
-                (!seenGlobalMemoryStage && sel->resources.predicate > 1.0e-12 &&
-                 plan.logicalStageCycles[idx] <= contigTotalCycles)) &&
+                (!seenGlobalMemoryStage &&
+                 (sel->resources.compute <= 200.0 ||
+                  (sel->resources.predicate > 1.0e-12 &&
+                   plan.logicalStageCycles[idx] <= contigTotalCycles)))) &&
                (sel->resources.predicate <= 1.0e-12 ||
                 !seenGlobalMemoryStage) &&
                sel->resources.reduction <= 1.0e-12 &&

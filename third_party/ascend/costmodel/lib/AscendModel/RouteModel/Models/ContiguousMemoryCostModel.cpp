@@ -521,6 +521,76 @@ static double simtSingle(const ContiguousMemoryParameters &p, SimtOpKind kind,
   return val;
 }
 
+static double simtOpAlignPenaltyNs(const ContiguousMemoryParameters &params,
+                                   const ContiguousOpDesc &op, int64_t wBase,
+                                   double rEff, bool isCold) {
+  const int64_t ptrVb = std::clamp<int64_t>(op.simtPtrVecBytes, 1, 16);
+  const int64_t maskVb = std::clamp<int64_t>(op.simtMaskVecBytes, 1, 16);
+  const int64_t vecB = std::min(ptrVb, maskVb);
+  if (vecB >= 8)
+    return 0.0;
+  const int vecIdx = (vecB <= 1) ? 0 : ((vecB <= 2) ? 1 : 2);
+  const double bpt = static_cast<double>(std::max<int64_t>(1, op.blockBytes)) /
+                     (32.0 * static_cast<double>(std::max<int64_t>(1, wBase)));
+  // Mode 1 (mask-restricted) cannot split a thread's access below bpt when
+  // bpt <= vecB. Mode 2 (pointer-restricted, e.g. Y[1:] at W=64 with bpt=2B)
+  // still incurs cross-boundary coalescing penalty per warp instruction.
+  if (maskVb < ptrVb && bpt <= static_cast<double>(vecB) + 1.0e-9)
+    return 0.0;
+  const double warpInsts = static_cast<double>(std::max<int64_t>(1, op.bytes)) /
+                           (32.0 * static_cast<double>(vecB));
+  const auto &ap = params.simt.alignParam;
+  if (maskVb < ptrVb) {
+    // Mode 1: mask-restricted — Coalesce kept aligned sizePerThread, then
+    // LoadStoreOpToLLVM sliced vec width via getMaskAlignment(mask).
+    double c = op.isStore ? ap.maskStoreC[vecIdx] : ap.maskLoadC[vecIdx];
+    if (op.isStore) {
+      if (vecIdx == 0 && isDynMaskKind(op.maskKind))
+        c = ap.maskStore1BDynC;
+      // Fewer active warps (W=1,2) have lower write-coalescer contention on
+      // 1B/2B.
+      if (vecIdx <= 1 && wBase < 4)
+        c *= (wBase <= 1) ? ap.maskStoreW1Scale : ap.maskStoreW2Scale;
+    } else if (wBase < 8) {
+      // Scalarized Mode 1 loads lose warp-level latency hiding at W < 8.
+      if (wBase <= 1)
+        c = ap.maskLoadW1C[vecIdx];
+      else if (wBase <= 2)
+        c = ap.maskLoadW2C[vecIdx];
+      else if (wBase <= 4 && vecIdx == 2)
+        c = ap.maskLoadW4_4BC;
+    }
+    const double laneStrideB =
+        std::clamp(std::min(bpt, static_cast<double>(ptrVb)), 4.0, 16.0);
+    return std::max(0.0, warpInsts * laneStrideB * c);
+  }
+  // Mode 2: pointer-restricted — Coalesce already shrank sizePerThread to
+  // match pointer alignment, so adjacent lanes stay coalesced.
+  // Stores pay a fixed per-warp-inst issue cost (with low-warp W=1,2
+  // contention attenuation shared with Mode 1); loads follow Little's Law
+  // warp-level latency hiding with 128B cache-line MSHR merging when a full
+  // warp-sweep (32 * W_base * vecB) is narrower than 128B.
+  const double lowWScale = (wBase <= 1)
+                               ? ap.maskStoreW1Scale
+                               : ((wBase == 2) ? ap.maskStoreW2Scale : 1.0);
+  if (op.isStore)
+    return std::max(0.0, warpInsts * ap.ptrStoreC[vecIdx] * lowWScale);
+  double ldgLat = isCold ? ap.ptrLoadLatencyColdNs : ap.ptrLoadLatencyHotNs;
+  if (!isCold) {
+    const int64_t warpSweepQuarters = wBase * vecB; // *32B = sweep bytes
+    if (warpSweepQuarters == 1)
+      ldgLat *= ap.ptrLoadCl32Scale;
+    else if (warpSweepQuarters == 2)
+      ldgLat *= ap.ptrLoadCl64Scale;
+    ldgLat *= lowWScale;
+  }
+  const double rClamped = std::max(1.0, rEff);
+  const double cLoad =
+      std::max(0.0, ldgLat / rClamped - ap.ptrLoadHideC[vecIdx]) +
+      ap.ptrLoadC[vecIdx];
+  return std::max(0.0, warpInsts * cLoad);
+}
+
 static std::pair<double, double>
 loopABG1(const ContiguousMemoryParameters &p, StageMode mode, bool isStoreOnly,
          bool hasStore, double bytesPerOp, double w, bool isCold, double nl,
@@ -621,7 +691,8 @@ loopABG1(const ContiguousMemoryParameters &p, StageMode mode, bool isStoreOnly,
 
   // SIMT loop model
   const double effBytes = bytesPerOp * (isDynPart ? 0.70 : 1.0);
-  const double iv = std::max(1.0, effBytes / (128.0 * std::max(1.0, w)));
+  const double rawIv = effBytes / (128.0 * std::max(1.0, w));
+  const double iv = std::max(1.0, rawIv);
   const auto &lp = p.simt;
   const bool effDyn = hasDyn;
 
@@ -765,7 +836,27 @@ loopABG1(const ContiguousMemoryParameters &p, StageMode mode, bool isStoreOnly,
     const double extraSt =
         std::max(0.0, effNs - 1.0) *
         (isCold ? (samePtrStore ? tComp : tSus) : (0.74 * tSus));
-    const double b = bLd + bSt1 + extraSt;
+    double b = bLd + bSt1 + extraSt;
+    if (!isCold && !hasRed) {
+      // Sub-4B per-thread small-block hot copy (I_raw < 1, W <= 4):
+      // scales down from the clamped I=1 load floor toward 1B/2B actual
+      // latency.
+      if (rawIv < 1.0 && w <= 4.0 && lp.smallCopySub4BBase > 0.0) {
+        const double sc = std::clamp(
+            lp.smallCopySub4BBase + lp.smallCopySub4BSlope * rawIv, 0.35, 1.0);
+        b *= sc;
+      }
+      // Low-warp high-I dependent copy (W <= 4, I > 8; or W == 1, I >= 8):
+      // unrolled load->store chain serializes per thread at ~44.5-54 ns/I.
+      if (((w <= 1.5 && rawIv >= 8.0) || (w <= 4.0 && rawIv > 8.0)) &&
+          !(w <= 1.5 && dtype == "fp16" && rawIv <= 16.0) &&
+          lp.lowWHighICopyFp32NsPerI > 0.0) {
+        const double slope = (dtype == "fp32" || dtype == "int8")
+                                 ? lp.lowWHighICopyFp32NsPerI
+                                 : lp.lowWHighICopyFp16NsPerI;
+        b = std::max(b, slope * rawIv);
+      }
+    }
     const double a = aLd + aSt1;
     return {a, b};
   }
@@ -1170,6 +1261,38 @@ ContiguousMemoryParameters::load(llvm::StringRef path) {
           s2->getObject("store"), {0.975, 0.546, 0.471, 0.555});
     }
   }
+  if (const auto *ap = simt->getObject("align_param")) {
+    parseFixedArray(ap, "mask_store_c", result->simt.alignParam.maskStoreC);
+    result->simt.alignParam.maskStore1BDynC =
+        getNumOr(ap, "mask_store_1b_dyn_c", 1.15);
+    parseFixedArray(ap, "mask_load_c", result->simt.alignParam.maskLoadC);
+    parseFixedArray(ap, "ptr_store_c", result->simt.alignParam.ptrStoreC);
+    parseFixedArray(ap, "ptr_load_c", result->simt.alignParam.ptrLoadC);
+    result->simt.alignParam.ptrLoadLatencyHotNs =
+        getNumOr(ap, "ptr_load_latency_hot_ns", 108.0);
+    result->simt.alignParam.ptrLoadLatencyColdNs =
+        getNumOr(ap, "ptr_load_latency_cold_ns", 350.0);
+    parseFixedArray(ap, "ptr_load_hide_c",
+                    result->simt.alignParam.ptrLoadHideC);
+    result->simt.alignParam.ptrLoadCl32Scale =
+        getNumOr(ap, "ptr_load_cl32_scale", 0.50);
+    result->simt.alignParam.ptrLoadCl64Scale =
+        getNumOr(ap, "ptr_load_cl64_scale", 0.66);
+    result->simt.alignParam.loopSbLog2fSlope =
+        getNumOr(ap, "loop_sb_log2f_slope", 0.0);
+    result->simt.alignParam.maskStoreW1Scale =
+        getNumOr(ap, "mask_store_w1_scale", 0.77);
+    result->simt.alignParam.maskStoreW2Scale =
+        getNumOr(ap, "mask_store_w2_scale", 0.84);
+    parseFixedArray(ap, "mask_load_w1_c", result->simt.alignParam.maskLoadW1C);
+    parseFixedArray(ap, "mask_load_w2_c", result->simt.alignParam.maskLoadW2C);
+    result->simt.alignParam.maskLoadW4_4BC =
+        getNumOr(ap, "mask_load_w4_4b_c", 0.14);
+    result->simt.alignParam.storeLoopFloorOverlapNs =
+        getNumOr(ap, "store_loop_floor_overlap_ns", 32.0);
+    result->simt.alignParam.storeLoopFloorMaxBytes =
+        getNumOr(ap, "store_loop_floor_max_bytes", 1024.0);
+  }
   if (const auto *m = simt->getObject("multi")) {
     result->simt.loadAlphaLowI = getNumOr(m, "load_alpha_low_i", 0.13);
     result->simt.loadAlphaHighI = getNumOr(m, "load_alpha_high_i", 0.39);
@@ -1228,6 +1351,14 @@ ContiguousMemoryParameters::load(llvm::StringRef path) {
     result->simt.multiLd4MultW64 = getNumOr(lp, "multi_ld4_mult_w64", 8.854);
     result->simt.spillSlopeMidW = getNumOr(lp, "spill_slope_midW", 1.35);
     result->simt.spillSlopeHiW = getNumOr(lp, "spill_slope_hiW", 0.55);
+    result->simt.smallCopySub4BBase =
+        getNumOr(lp, "small_copy_sub4b_base", 0.35);
+    result->simt.smallCopySub4BSlope =
+        getNumOr(lp, "small_copy_sub4b_slope", 0.52);
+    result->simt.lowWHighICopyFp32NsPerI =
+        getNumOr(lp, "low_w_high_i_copy_fp32_ns_per_i", 44.5);
+    result->simt.lowWHighICopyFp16NsPerI =
+        getNumOr(lp, "low_w_high_i_copy_fp16_ns_per_i", 54.0);
   }
 
   // ---- Roofline ----
@@ -1364,23 +1495,26 @@ ContiguousMemoryCostModel::describeOp(const StageMemoryAccess &access) {
   desc.isBf16 = access.isBf16Element;
   desc.hasMaskOther = access.hasMaskOther;
   desc.basePointerId = access.basePointerId;
+  desc.simtPtrVecBytes = std::clamp<int64_t>(access.simtPtrVecBytes, 1, 16);
+  desc.simtMaskVecBytes = std::clamp<int64_t>(access.simtMaskVecBytes, 1, 16);
   // Only flag 2D stride penalty when rows are narrower than one 128B SIMT warp
-  // coalescing transaction. Wide rows (>= 128B) issue full 128B warp
-  // transactions per row and match 1D contiguous speed.
+  // coalescing transaction AND vectorization is not already degraded below 8B
+  // (where simtOpAlignPenaltyNs models the exact scalarized transaction cost).
   desc.isStride2D = !access.isFlatContiguous() && access.effectiveRank() >= 2 &&
                     access.rowCount() >= 8 && access.rowBytes() > 0 &&
-                    access.rowBytes() < 128;
+                    access.rowBytes() < 128 &&
+                    std::min(desc.simtPtrVecBytes, desc.simtMaskVecBytes) >= 8;
   desc.depOnLoad = access.store ? access.storeDependsOnLoad : false;
   desc.count = access.count;
 
   if (!access.masked) {
     desc.maskKind = ContiguousMaskKind::None;
   } else if (access.isDynamicMask) {
-    desc.maskKind = (ratio < 0.999) ? ContiguousMaskKind::DynPart
-                                    : ContiguousMaskKind::DynAllTrue;
+    desc.maskKind = (ratio < 1.0 - 1.0e-9) ? ContiguousMaskKind::DynPart
+                                           : ContiguousMaskKind::DynAllTrue;
   } else {
-    desc.maskKind = (ratio < 0.999) ? ContiguousMaskKind::StatPart
-                                    : ContiguousMaskKind::None;
+    desc.maskKind = (ratio < 1.0 - 1.0e-9) ? ContiguousMaskKind::StatPart
+                                           : ContiguousMaskKind::None;
   }
   return desc;
 }
@@ -1447,6 +1581,15 @@ ContiguousMemoryCostModel::evaluateStageOps(
     maxOpBytesCore =
         std::max(maxOpBytesCore, static_cast<double>(s.blockBytes) *
                                      static_cast<double>(factor));
+  }
+
+  double alignCoreNs = 0.0;
+  if (mode == StageMode::SIMT) {
+    for (const auto &l : loads)
+      alignCoreNs += simtOpAlignPenaltyNs(params, l, wBase, rEff, isCold);
+    for (const auto &s : stores)
+      alignCoreNs += simtOpAlignPenaltyNs(params, s, wBase, rEff, isCold);
+    alignCoreNs *= static_cast<double>(factor);
   }
 
   auto hasSamePtrStore = [&]() {
@@ -1564,16 +1707,42 @@ ContiguousMemoryCostModel::evaluateStageOps(
     const double chipW =
         static_cast<double>(gPhys) * static_cast<double>(kIters) * wB;
 
+    const bool hasSimtAlign = (mode == StageMode::SIMT && alignCoreNs > 0.0);
+    const double loopSbMultVal =
+        (mode == StageMode::SIMT && factor > 1)
+            ? sbLoopMult(params, factor, bCore, isCold, isStoreOnly,
+                         productionAutoBlockify, hasReduction)
+            : 1.0;
+    const double alignSbMultVal =
+        (hasSimtAlign && factor > 1)
+            ? (1.0 + params.simt.alignParam.loopSbLog2fSlope *
+                         std::log2(static_cast<double>(factor)))
+            : 1.0;
+    const double a1Eff = hasSimtAlign ? (a1 * loopSbMultVal) : a1;
+    double effAlignCoreNs = alignCoreNs * alignSbMultVal;
+    if (hasSimtAlign && isStoreOnly &&
+        bCore <= params.simt.alignParam.storeLoopFloorMaxBytes &&
+        params.simt.alignParam.storeLoopFloorOverlapNs > 0.0) {
+      // Small-block store-only loops (<=1KB) hit the ~32 ns/iter fixed control
+      // floor in b1; scalarized store issue overlaps with that floor.
+      const double overlapNs = std::min(
+          b1 * loopSbMultVal, params.simt.alignParam.storeLoopFloorOverlapNs);
+      effAlignCoreNs = std::max(0.0, effAlignCoreNs - overlapNs);
+    }
+    const double b1Eff =
+        hasSimtAlign ? (b1 * loopSbMultVal + effAlignCoreNs) : b1;
+
     auto evalLoopStartup = [&](int64_t ga) {
       if (ga <= 1)
-        return a1;
+        return a1Eff;
       // Pipeline fill/drain startup latency does not transfer extra bytes
       // beyond the kIters loop body iterations.
-      return a1 * (isCold ? 1.0 : (1.0 + 0.001 * static_cast<double>(ga - 1)));
+      return a1Eff *
+             (isCold ? 1.0 : (1.0 + 0.001 * static_cast<double>(ga - 1)));
     };
     auto evalLoopBody = [&](int64_t ga) {
       const double bW =
-          oneWaveRoofline(params, mode, b1, ga, rB, wB, true, isCold, chipW,
+          oneWaveRoofline(params, mode, b1Eff, ga, rB, wB, true, isCold, chipW,
                           rEff, bCore, isMultiWave);
       return bW * static_cast<double>(kIters);
     };
@@ -1599,11 +1768,9 @@ ContiguousMemoryCostModel::evaluateStageOps(
       if (gPhys <= pCores)
         winNs += params.redFirstWaveRampNs;
     }
-    if (mode == StageMode::SIMT && factor > 1) {
-      const double mult = sbLoopMult(params, factor, bCore, isCold, isStoreOnly,
-                                     productionAutoBlockify, hasReduction);
-      winNs *= mult;
-      totNs *= mult;
+    if (!hasSimtAlign && mode == StageMode::SIMT && factor > 1) {
+      winNs *= loopSbMultVal;
+      totNs *= loopSbMultVal;
     }
     out.waveWindowCycles = winNs;
     out.totalCycles = totNs;
@@ -1796,9 +1963,16 @@ ContiguousMemoryCostModel::evaluateStageOps(
     t1 = tLd + tSt;
   }
 
+  const bool hasSimtAlign = (alignCoreNs > 0.0);
+  const double sbSlMult =
+      (factor > 1 && isCold && params.sb.straightLineLog2fSlope > 0.0)
+          ? (1.0 + params.sb.straightLineLog2fSlope *
+                       std::log2(static_cast<double>(factor)))
+          : 1.0;
+  const double t1Eff = hasSimtAlign ? (t1 * sbSlMult + alignCoreNs) : t1;
   const double chipW = static_cast<double>(gPhys) * wBytesCore;
   auto evalWave = [&](int64_t ga) {
-    return oneWaveRoofline(params, StageMode::SIMT, t1, ga, rBytesCore,
+    return oneWaveRoofline(params, StageMode::SIMT, t1Eff, ga, rBytesCore,
                            wBytesCore, false, isCold, chipW, effR,
                            maxOpBytesCore, isMultiWave, anyStride2D);
   };
@@ -1807,9 +1981,7 @@ ContiguousMemoryCostModel::evaluateStageOps(
                         ? out.waveWindowCycles
                         : (static_cast<double>(fullWaves) * evalWave(pCores) +
                            (remCores > 0 ? evalWave(remCores) : 0.0));
-  if (factor > 1 && isCold && params.sb.straightLineLog2fSlope > 0.0) {
-    const double sbSlMult = 1.0 + params.sb.straightLineLog2fSlope *
-                                      std::log2(static_cast<double>(factor));
+  if (!hasSimtAlign && sbSlMult != 1.0) {
     out.waveWindowCycles *= sbSlMult;
     out.totalCycles *= sbSlMult;
   }

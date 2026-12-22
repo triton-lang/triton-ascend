@@ -143,7 +143,8 @@ inline double fittedSimdRank2SegmentsLoadSystemCycles(const F1F2LoadShape &s) {
   }
   const double base =
       41.512331829580944 + 13.534890788111568 * static_cast<double>(elems);
-  return std::max(1.0, base * (1.0 + 4.0867 * alpha));
+  const double p56ScalarRow = 278.2100 * static_cast<double>(s.rows);
+  return std::max(1.0, (1.0 - alpha) * base + alpha * p56ScalarRow);
 }
 
 // Calibrated pure-SIMD Rank-2 Segments Load/Store for row-discrete masks
@@ -164,6 +165,38 @@ fittedSimdRank2SegmentsRowDiscreteSystemCycles(const F1F2LoadShape &s,
   if (isLoad)
     return std::max(1.0, 49.7962 + 93.1600 * h);
   return std::max(1.0, (s.elementBytes == 8 ? 112.0646 : 138.1971) * h);
+}
+
+// Calibrated pure-SIMD Rank-2 Segments Load for loop-pipelined row-masked
+// accesses (`valid[:, None]` inside `scf.for`, rowBytes >= 32B). Measured on
+// Ascend 950PR (CANN 9.3, P=56, R in {16, 32}, rowBytes in {128B, 256B},
+// nloads in {1, 4}): loop-pipelined row-mask overhead is +0.41 cycles/row over
+// full-tile pipelined MTE2 load, and the 92.03-cycle per-iteration startup
+// amortizes across `sharedMaskLoadCount` consecutive loads sharing the same
+// `valid` mask in the loop body.
+inline double fittedSimdRank2SegmentsLoopRowMaskedLoadSystemCycles(
+    const F1F2LoadShape &s, int64_t sharedMaskLoadCount = 1) {
+  if ((s.elementBytes != 2 && s.elementBytes != 4 && s.elementBytes != 8) ||
+      s.rows <= 0 || s.columns <= 0 || s.activeRows <= 0 ||
+      s.activeRows > s.rows || s.activeColumns != s.columns ||
+      s.rowPitch < s.columns)
+    return std::numeric_limits<double>::quiet_NaN();
+  const int64_t elems = s.rows * s.columns;
+  const int64_t totalBytes = elems * s.elementBytes;
+  const int64_t rowBytes = s.columns * s.elementBytes;
+  if (elems < 32 || totalBytes > 32768 || rowBytes < 32)
+    return std::numeric_limits<double>::quiet_NaN();
+  const double alpha =
+      f1f2_load_detail::hbmContentionScale(s.activeVectorCores);
+  const double totalBytesKb = static_cast<double>(totalBytes) / 1024.0;
+  const double shareCount =
+      static_cast<double>(std::max<int64_t>(1, sharedMaskLoadCount));
+  constexpr double kLoopRowMaskOverheadPerRow = 0.41;
+  const double startup = 92.03392407176752 / shareCount;
+  const double body = (28.693043102157375 + kLoopRowMaskOverheadPerRow) *
+                          static_cast<double>(s.rows) +
+                      (1.3480908987934719 + alpha * 30.8889) * totalBytesKb;
+  return std::max(1.0, startup + body);
 }
 
 // Frozen W=32, F=1 full-tile Rank-2 Segments Load formula (v5; trained on 150

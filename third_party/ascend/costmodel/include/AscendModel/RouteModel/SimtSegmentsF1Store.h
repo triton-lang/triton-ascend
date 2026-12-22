@@ -692,7 +692,8 @@ inline double fittedSimdRank2SegmentsStoreSystemCycles(const F1StoreShape &s) {
     return std::numeric_limits<double>::quiet_NaN();
   const int64_t rowBytes = s.columns * s.bytes;
   if (rowBytes < 32)
-    return std::max(1.0, 75.9857 + 131.9509 * static_cast<double>(elems));
+    return std::max(1.0, 72.4229 * static_cast<double>(s.rows) +
+                             116.2412 * static_cast<double>(elems));
   const double totKB = static_cast<double>(totalBytes) / 1024.0;
   const double isSub128 = (rowBytes < 128) ? 1.0 : 0.0;
   const double nonPow2 = ((rowBytes & (rowBytes - 1)) != 0) ? 1.0 : 0.0;
@@ -813,13 +814,15 @@ inline double fittedMultiCoreStoreGroupSystemCycles(const F1StoreShape &s,
     perTile = 135.1583 + 17.3991 * invF + 5.5651 * cl128 +
               7.9065 * sub128 * cl128 + 3.3769 * np2 * cl128 + 0.8753 * wideF2;
   } else {
-    const double frSpill =
-        std::max(0.0, fD * static_cast<double>(s.rows) - 512.0) * invF;
+    const double rowsD = static_cast<double>(s.rows);
+    const double ge128 = (rowB >= 128) ? 1.0 : 0.0;
+    const double frSpill = std::max(0.0, fD * rowsD - 512.0) * invF;
     const double kbSpill64 = std::max(0.0, fKb - 64.0) * invF;
     const double f16Pen = (factor >= 16) ? kb : 0.0;
-    perTile = 10.6751 + 132.1602 * invF + 5.3742 * cl128 +
-              8.2866 * sub128 * cl128 + 4.8854 * np2 * cl128 +
-              9.2100 * frSpill + 6.1765 * kbSpill64 + 9.4582 * f16Pen;
+    perTile = 35.7104 + 50.3928 * invF + 21.2467 * invF * ge128 * rowsD +
+              14.1737 * invF * np2 * cl128 + 4.2513 * cl128 +
+              8.4026 * sub128 * cl128 + 0.7653 * np2 * cl128 +
+              5.6409 * frSpill + 14.7016 * kbSpill64 + 8.3135 * f16Pen;
   }
   const double alpha =
       std::clamp(static_cast<double>(s.activeVectorCores - 1) / 55.0, 0.0, 1.0);

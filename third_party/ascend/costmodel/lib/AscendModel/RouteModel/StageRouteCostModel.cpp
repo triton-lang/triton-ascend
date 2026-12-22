@@ -104,6 +104,12 @@ template <typename Map> static void mergeCounts(Map &into, const Map &from) {
     into[key] += count;
 }
 
+static double mixedLocalScopeLoopMultiplicity(const LogicalStageCost &stage) {
+  return !stage.enclosingLoopStages.empty() && stage.iterationCount > 1
+             ? static_cast<double>(stage.iterationCount)
+             : 1.0;
+}
+
 static double mixedEquivalentStageCost(const LogicalStageCost &stage,
                                        const StageImplementationCost &selected,
                                        const ScopeHandoffCost &scopeHandoff) {
@@ -111,18 +117,22 @@ static double mixedEquivalentStageCost(const LogicalStageCost &stage,
       !selected.implementation.localScope || !stage.localSimtMaterializable)
     return selected.totalCycles;
   // All anchors owned by a Stage are merged into one compound scope before this
-  // candidate becomes legal.
-  const double boundaryData = scopeHandoff.estimateScopeBoundaryData(
-      llvm::divideCeil(stage.scopeInputTensorBytes,
-                       selected.implementation.aivSubblocks),
-      llvm::divideCeil(stage.scopeOutputTensorBytes,
-                       selected.implementation.aivSubblocks),
-      selected.implementation.superblockFactor);
+  // candidate becomes legal. When the Stage sits inside an enclosing split
+  // loop, each iteration enters and exits the local SIMT scope.
+  const double loopMultiplicity = mixedLocalScopeLoopMultiplicity(stage);
+  const double boundaryData =
+      loopMultiplicity *
+      scopeHandoff.estimateScopeBoundaryData(
+          llvm::divideCeil(stage.scopeInputTensorBytes,
+                           selected.implementation.aivSubblocks),
+          llvm::divideCeil(stage.scopeOutputTensorBytes,
+                           selected.implementation.aivSubblocks),
+          selected.implementation.superblockFactor);
   return selected.totalCycles + boundaryData +
          (selected.localScopeCompletionInclusive
               ? 0.0
-              : scopeHandoff.fixedCyclesForAivSubblocks(
-                    selected.implementation.aivSubblocks));
+              : loopMultiplicity * scopeHandoff.fixedCyclesForAivSubblocks(
+                                       selected.implementation.aivSubblocks));
 }
 
 static double mixedExecutionMultiplicity(const LogicalStageCost &stage,
@@ -151,12 +161,13 @@ static double mixedBodyStageCost(const LogicalStageCost &stage,
   double body = mixedBaseStageCost(stage, cost, factor);
   if (cost.implementation.mode == StageMode::SIMT &&
       cost.implementation.localScope && stage.localSimtMaterializable)
-    body += scopeHandoff.estimateScopeBoundaryData(
-        llvm::divideCeil(stage.scopeInputTensorBytes,
-                         cost.implementation.aivSubblocks),
-        llvm::divideCeil(stage.scopeOutputTensorBytes,
-                         cost.implementation.aivSubblocks),
-        factor);
+    body += mixedLocalScopeLoopMultiplicity(stage) *
+            scopeHandoff.estimateScopeBoundaryData(
+                llvm::divideCeil(stage.scopeInputTensorBytes,
+                                 cost.implementation.aivSubblocks),
+                llvm::divideCeil(stage.scopeOutputTensorBytes,
+                                 cost.implementation.aivSubblocks),
+                factor);
   return body;
 }
 

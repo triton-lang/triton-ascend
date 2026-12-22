@@ -697,8 +697,28 @@ inline bool apply(const StagePartition &partition, const StageCostTable &table,
               (warps == 32 || fullTileMultiCoreStore ||
                geometry.isRowDiscreteMask ||
                simdIt->resources.indirectMemoryAnalyticalFallback)) {
+            const bool loopPipelinedRowMaskLoad =
+                geometry.isRowDiscreteMask && geometry.isLoad &&
+                s.iterationCount > 1 &&
+                shape.columns * shape.elementBytes >= 32;
+            int64_t sharedLoopMaskLoadCount = 1;
+            if (loopPipelinedRowMaskLoad) {
+              int64_t count = 0;
+              for (const auto &[otherIdx, otherGeom] : selectedTargets) {
+                if (otherGeom.isRowDiscreteMask && otherGeom.isLoad &&
+                    partition.stages[otherIdx].iterationCount ==
+                        s.iterationCount &&
+                    partition.stages[otherIdx].enclosingLoopStages ==
+                        s.enclosingLoopStages)
+                  ++count;
+              }
+              sharedLoopMaskLoadCount = std::max<int64_t>(1, count);
+            }
             const double simdPrice =
-                geometry.isRowDiscreteMask
+                loopPipelinedRowMaskLoad
+                    ? fittedSimdRank2SegmentsLoopRowMaskedLoadSystemCycles(
+                          f1f2LoadShape, sharedLoopMaskLoadCount)
+                : geometry.isRowDiscreteMask
                     ? fittedSimdRank2SegmentsRowDiscreteSystemCycles(
                           f1f2LoadShape, geometry.isLoad)
                     : (fullTileMultiCoreStore
@@ -712,7 +732,9 @@ inline bool apply(const StagePartition &partition, const StageCostTable &table,
               if (geometry.isLoad) {
                 simdIt->resources.load = simdPrice;
                 simdIt->indirectLoadPricing =
-                    geometry.isRowDiscreteMask
+                    loopPipelinedRowMaskLoad
+                        ? "calibrated_simd_rank2_segments_load_loop_row_masked"
+                    : geometry.isRowDiscreteMask
                         ? "calibrated_simd_rank2_segments_load_row_discrete"
                         : "calibrated_simd_rank2_segments_load";
               } else {

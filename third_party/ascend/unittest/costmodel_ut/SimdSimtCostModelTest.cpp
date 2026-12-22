@@ -4144,3 +4144,102 @@ TEST(SimdSimtCostModelTest,
       fittedMultiCoreStoreGroupSystemCycles(s2048P56, 32, 2) / 2.0;
   EXPECT_LT(sW32F1, sW32F2);
 }
+
+TEST(SimdSimtCostModelTest,
+     LoopRowMaskedSimdSegmentsLoadUsesPipelinedFormulaAndAmortizesStartup) {
+  using mlir::ascend::simt_segments::F1F2LoadShape;
+  using mlir::ascend::simt_segments::fittedSimdRank2SegmentsLoadSystemCycles;
+  using mlir::ascend::simt_segments::
+      fittedSimdRank2SegmentsLoopRowMaskedLoadSystemCycles;
+  using mlir::ascend::simt_segments::
+      fittedSimdRank2SegmentsRowDiscreteSystemCycles;
+
+  // Sparse MLA KV shape: 16x128 bf16 (256B/row, 4KB) and 16x64 bf16 (128B/row,
+  // 2KB) at P=56.
+  const F1F2LoadShape kv256{16, 128, 16, 128, 576, 2, 56};
+  const F1F2LoadShape kv128{16, 64, 16, 64, 576, 2, 56};
+
+  const double unmasked256 = fittedSimdRank2SegmentsLoadSystemCycles(kv256);
+  const double loopMask256Single =
+      fittedSimdRank2SegmentsLoopRowMaskedLoadSystemCycles(kv256, 1);
+  const double loopMask256Shared5 =
+      fittedSimdRank2SegmentsLoopRowMaskedLoadSystemCycles(kv256, 5);
+  const double isolatedRowMask256 =
+      fittedSimdRank2SegmentsRowDiscreteSystemCycles(kv256, true);
+
+  // Smoothly tracks full-tile pipelined cost (+0.41 cycles/row) with no 2.5x
+  // discontinuity at H == R, and stays far below isolated row-discrete pricing.
+  EXPECT_NEAR(loopMask256Single - unmasked256, 0.41 * 16.0, 1.0e-6);
+  EXPECT_LT(loopMask256Shared5, loopMask256Single);
+  EXPECT_LT(loopMask256Single, isolatedRowMask256 * 0.5);
+
+  const double loopMask128Shared5 =
+      fittedSimdRank2SegmentsLoopRowMaskedLoadSystemCycles(kv128, 5);
+  EXPECT_LT(loopMask128Shared5, loopMask256Shared5);
+
+  // Narrow <32B rows (16x8 bf16 = 16B/row) are not eligible for pipelined MTE2.
+  const F1F2LoadShape narrow16B{16, 8, 16, 8, 576, 2, 56};
+  EXPECT_TRUE(std::isnan(
+      fittedSimdRank2SegmentsLoopRowMaskedLoadSystemCycles(narrow16B, 1)));
+}
+
+TEST(SimdSimtCostModelTest,
+     MixedLoopLocalSimtScopeScalesHandoffByLoopIterations) {
+  StageCostTable table;
+  table.logicalProgramCountHint = 1;
+  table.sourceLogicalProgramCountHint = 1;
+  table.physicalCoreCountHint = 56;
+  table.physicalAiCoreCountHint = 28;
+
+  LogicalStageCost anchor;
+  anchor.id = "stage_0_anchor";
+  anchor.model = "vector_issue";
+  anchor.iterationCount = 1;
+  anchor.localSimtMaterializable = false;
+  StageImplementationCost anchorSimd;
+  anchorSimd.implementation = {StageMode::SIMD, 1, false, 1};
+  anchorSimd.totalCycles = 100.0;
+  StageImplementationCost anchorSimt;
+  anchorSimt.implementation = {StageMode::SIMT, 1, false, 1};
+  anchorSimt.totalCycles = 200.0;
+  anchor.implementations = {anchorSimd, anchorSimt};
+
+  LogicalStageCost loopBody;
+  loopBody.id = "stage_1_loop_body";
+  loopBody.model = "partial_continuous_tile_memory";
+  loopBody.enclosingLoopStages = {"stage_loop_0"};
+  loopBody.iterationCount = 64;
+  loopBody.localSimtMaterializable = true;
+  loopBody.scopeOutputTensorBytes = 2048;
+  StageImplementationCost bodySimd;
+  bodySimd.implementation = {StageMode::SIMD, 1, false, 1};
+  bodySimd.totalCycles = 40000.0;
+  StageImplementationCost bodyLocalSimt;
+  bodyLocalSimt.implementation = {StageMode::SIMT, 1, true, 1};
+  bodyLocalSimt.totalCycles = 30000.0;
+  StageImplementationCost bodyWholeSimt;
+  bodyWholeSimt.implementation = {StageMode::SIMT, 1, false, 1};
+  bodyWholeSimt.totalCycles = 30000.0;
+  loopBody.implementations = {bodySimd, bodyLocalSimt, bodyWholeSimt};
+
+  table.stages = {anchor, loopBody};
+
+  ScopeHandoffCost handoff;
+  handoff.fixedScopeCycles = 277.0;
+  handoff.inputHandoffBytesPerCycle = 85.33333333333333;
+  handoff.outputHandoffBytesPerCycle = 102.4;
+
+  auto routes = solveStageRoutes(table, handoff);
+  ASSERT_TRUE(static_cast<bool>(routes)) << llvm::toString(routes.takeError());
+  ASSERT_TRUE(routes->mixed.legal);
+
+  // Inside a 64-iteration split loop, the local SIMT scope pays both fixed
+  // handoff (277 * 64 = 17728) and boundary data ((2048 / 102.4) * 64 = 1280),
+  // making local SIMT (30000 + 17728 + 1280 = 49008) more expensive than SIMD
+  // (40000).
+  EXPECT_EQ(routes->mixed.implementations[1].mode, StageMode::SIMT);
+  EXPECT_NEAR(routes->mixed.scopeHandoffCycles[1], 277.0 * 64.0, 1.0e-6);
+  EXPECT_NEAR(routes->mixed.logicalStageCycles[1],
+              30000.0 + (277.0 + 2048.0 / 102.4) * 64.0, 1.0e-6);
+  EXPECT_GT(routes->mixed.totalCycles, routes->allSimd.totalCycles);
+}

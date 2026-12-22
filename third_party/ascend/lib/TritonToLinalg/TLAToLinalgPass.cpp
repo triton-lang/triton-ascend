@@ -560,10 +560,10 @@ public:
   }
 
   void getDependentDialects(DialectRegistry &registry) const override {
-    registry.insert<annotation::AnnotationDialect, arith::ArithDialect,
-                    func::FuncDialect, hacc::HACCDialect, hivm::HIVMDialect,
-                    memref::MemRefDialect, scf::SCFDialect,
-                    scope::ScopeDialect>();
+    registry
+        .insert<annotation::AnnotationDialect, arith::ArithDialect,
+                func::FuncDialect, hacc::HACCDialect, hivm::HIVMDialect,
+                memref::MemRefDialect, scf::SCFDialect, scope::ScopeDialect>();
   }
 
   void runOnOperation() override {

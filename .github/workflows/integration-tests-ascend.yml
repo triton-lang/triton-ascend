@@ -6,6 +6,9 @@ on:
       matrix:
         required: true
         type: string
+      coverage_targets:
+        type: string
+        default: ''
 
 jobs:
   integration-tests-ascend:
@@ -157,7 +160,47 @@ jobs:
       - name: CCache stats
         run: ccache --print-stats
 
+      - name: Collect Ascend backend coverage
+        if: inputs.coverage_targets != ''
+        shell: bash
+        env:
+          TARGETS: ${{ inputs.coverage_targets }}
+        run: |
+          source /usr/local/Ascend/cann/set_env.sh
+          export PATH="/usr/local/bisheng/tools/bishengir/bin:$PATH"
+          "${PYTHON}" -m pip install coverage==7.18.0
+          read -r -a targets <<< "$TARGETS"
+          "${PYTHON}" scripts/ci/coverage/run.py --output "$RUNNER_TEMP/ascend-coverage" -- "${targets[@]}"
+
+      - name: Summarize Ascend coverage
+        if: always() && inputs.coverage_targets != ''
+        shell: bash
+        run: |
+          if [[ -f "$RUNNER_TEMP/ascend-coverage/summary.txt" ]]; then
+            {
+              echo '### Ascend Python backend coverage'
+              echo '```'
+              head -n 1 "$RUNNER_TEMP/ascend-coverage/summary.txt"
+              tail -n 1 "$RUNNER_TEMP/ascend-coverage/summary.txt"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload coverage reports and per-test data
+        if: always() && inputs.coverage_targets != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: ascend-coverage-${{ matrix.config.chip_type }}-py${{ matrix.config.python_version }}
+          path: |
+            ${{ runner.temp }}/ascend-coverage/html/
+            ${{ runner.temp }}/ascend-coverage/summary.txt
+            ${{ runner.temp }}/ascend-coverage/coverage.xml
+            ${{ runner.temp }}/ascend-coverage/coverage.json
+            ${{ runner.temp }}/ascend-coverage/outputs.tar.gz
+          if-no-files-found: error
+
       - name: Run unit tests on NPU
+        if: inputs.coverage_targets == ''
         shell: bash
         run: |
           source /usr/local/Ascend/cann/set_env.sh
@@ -172,6 +215,7 @@ jobs:
           # ${PYTHON} -m pytest -s -v -n "$NUM_PROCS" --dist=loadfile third_party/ascend/unittest/kernels/test_triton_kernel.py
 
       - name: Run compiler unit and MLIR tests
+        if: inputs.coverage_targets == ''
         shell: bash
         run: |
           source /usr/local/Ascend/cann/set_env.sh

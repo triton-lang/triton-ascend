@@ -1,0 +1,29 @@
+name: Ascend Python coverage
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  workflow_dispatch:
+    inputs:
+      targets:
+        description: Space-separated test files or directories relative to third_party/ascend/unittest
+        type: string
+        required: true
+        default: pytest_ut/test_01_vector_add.py
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ascend-coverage-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  coverage:
+    uses: ./.github/workflows/integration-tests-ascend.yml
+    with:
+      coverage_targets: ${{ inputs.targets || 'pytest_ut/test_01_vector_add.py' }}
+      # Use the A3 Python 3.11 configuration from ascend-runner-preparation.yml.
+      matrix: >-
+        [{"runs_on":["linux-aarch64-a3-800i-4","cn12-001"],
+          "chip_type":"a3","cann_version":"8.5.0","os":"ubuntu22.04","python_version":"3.11"}]

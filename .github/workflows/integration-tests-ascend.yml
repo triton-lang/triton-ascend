@@ -186,17 +186,29 @@ jobs:
             } >> "$GITHUB_STEP_SUMMARY"
           fi
 
-      - name: Upload coverage reports and per-test data
+      - name: Upload raw coverage data and source snapshot
+        if: always() && inputs.coverage_targets != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: ascend-coverage-raw-${{ matrix.config.chip_type }}-py${{ matrix.config.python_version }}
+          path: ${{ runner.temp }}/ascend-coverage/outputs.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+
+      - name: Stage coverage reports
+        if: always() && inputs.coverage_targets != ''
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP/ascend-coverage"
+          mkdir reports
+          cp -r html summary.txt coverage.xml coverage.json reports/
+
+      - name: Upload coverage reports
         if: always() && inputs.coverage_targets != ''
         uses: actions/upload-artifact@v4
         with:
           name: ascend-coverage-${{ matrix.config.chip_type }}-py${{ matrix.config.python_version }}
-          path: |
-            ${{ runner.temp }}/ascend-coverage/html/
-            ${{ runner.temp }}/ascend-coverage/summary.txt
-            ${{ runner.temp }}/ascend-coverage/coverage.xml
-            ${{ runner.temp }}/ascend-coverage/coverage.json
-            ${{ runner.temp }}/ascend-coverage/outputs.tar.gz
+          path: ${{ runner.temp }}/ascend-coverage/reports/
           if-no-files-found: error
 
       - name: Run unit tests on NPU

@@ -9,7 +9,7 @@ on:
         description: Space-separated test files or directories relative to third_party/ascend/unittest
         type: string
         required: true
-        default: pytest_ut/test_01_vector_add.py
+        default: pytest_ut autotune_ut reuse_ut
 
 permissions:
   contents: read
@@ -22,7 +22,7 @@ jobs:
   coverage:
     uses: ./.github/workflows/integration-tests-ascend.yml
     with:
-      coverage_targets: ${{ inputs.targets || 'pytest_ut/test_01_vector_add.py' }}
+      coverage_targets: ${{ inputs.targets || 'pytest_ut autotune_ut reuse_ut' }}
       # Use the A3 Python 3.11 configuration from ascend-runner-preparation.yml.
       matrix: >-
         [{"runs_on":["linux-aarch64-a3-800i-4","cn12-001"],

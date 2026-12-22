@@ -29,6 +29,9 @@ import triton.language as tl
 import torch_npu
 
 
+pytestmark = pytest.mark.skip(reason="1221 sync leftover: A5 hangs on block_batching_worker._cache_lock flock during artifact publish when TRITON_DEBUG is off")
+
+
 @triton.jit
 def _layer_norm_fwd_fused(
     X,  # pointer to the input

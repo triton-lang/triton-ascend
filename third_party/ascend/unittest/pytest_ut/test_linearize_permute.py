@@ -27,6 +27,8 @@ import test_common
 import torch
 import torch_npu
 
+pytestmark = pytest.mark.skip(reason="1221 sync leftover: A5 hangs on block_batching_worker._cache_lock flock during artifact publish when TRITON_DEBUG is off")
+
 types_all = [
     (torch.float32, 'float32'),
 ]

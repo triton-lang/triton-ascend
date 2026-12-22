@@ -33,6 +33,7 @@
 #include "ascend/include/TritonToLinalg/DeduplicateDebugNopsPass.h"
 #include "ascend/include/TritonToLinalg/DescriptorConverter.h"
 #include "ascend/include/TritonToLinalg/DevicePrintRewrite.h"
+#include "ascend/include/TritonToLinalg/FoldIndexBroadcast.h"
 #include "ascend/include/TritonToLinalg/FunctionConverter.h"
 #include "ascend/include/TritonToLinalg/HoistBroadcast.h"
 #include "ascend/include/TritonToLinalg/LoadStoreConverter.h"
@@ -2275,6 +2276,8 @@ TritonToLinalgPass::convertRemainingComputations(ModuleOp moduleOp) {
 LogicalResult TritonToLinalgPass::finalizeLoweredModule(ModuleOp moduleOp,
                                                         bool hasCubeOps,
                                                         bool hasSimtOps) {
+  foldIndexBroadcast(moduleOp);
+
   // Workaround: fold duplicated one-hot reconstruction emitted after
   // ArgMax lowering. The issue is not in triton::ReduceOp semantics themselves;
   // redundant value reconstruction is materialized later and can lower to

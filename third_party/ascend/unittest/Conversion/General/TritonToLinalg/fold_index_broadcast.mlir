@@ -1,4 +1,4 @@
-// RUN: triton-opt --triton-buffer-opt --split-input-file --verify-each %s | FileCheck %s
+// RUN: triton-opt --triton-to-linalg --split-input-file --verify-each %s | FileCheck %s
 
 // Broadcast along dim 0: flat index row maps to row % 8 in the input.
 // CHECK-LABEL: func.func @broadcast_dim0
@@ -57,18 +57,15 @@ module {
 // CHECK: %[[FLAT:.*]] = tensor.reshape %[[BCAST]]
 // CHECK: %[[IDX:.*]] = arith.remui %[[ROW]], %{{.*}} : index
 // CHECK: %[[VAL:.*]] = tensor.extract %[[SRC]][%[[IDX]]] {DiscreteMemAccess} : tensor<8xf32>
-// CHECK: tensor.dim %[[FLAT]], %{{.*}} : tensor<32xf32>
-// CHECK: return %[[VAL]]
+// CHECK: return %[[VAL]], %[[FLAT]] : f32, tensor<32xf32>
 module {
-  func.func @keep_broadcast_for_other_user(%src: tensor<8xf32>, %row: index) -> (f32, index) {
-    %c0 = arith.constant 0 : index
+  func.func @keep_broadcast_for_other_user(%src: tensor<8xf32>, %row: index) -> (f32, tensor<32xf32>) {
     %shape = arith.constant dense<32> : tensor<1xi64>
     %empty = tensor.empty() : tensor<4x8xf32>
     %bcast = linalg.broadcast ins(%src : tensor<8xf32>) outs(%empty : tensor<4x8xf32>) dimensions = [0]
     %flat = tensor.reshape %bcast(%shape) : (tensor<4x8xf32>, tensor<1xi64>) -> tensor<32xf32>
     %val = tensor.extract %flat[%row] {DiscreteMemAccess} : tensor<32xf32>
-    %dim = tensor.dim %flat, %c0 : tensor<32xf32>
-    return %val, %dim : f32, index
+    return %val, %flat : f32, tensor<32xf32>
   }
 }
 

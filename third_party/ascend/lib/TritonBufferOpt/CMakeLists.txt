@@ -1,6 +1,5 @@
 add_triton_library(TritonBufferOpt
         TritonBufferOptPass.cpp
-        FoldIndexBroadcast.cpp
         GroupedRowCopy.cpp
 
   DEPENDS

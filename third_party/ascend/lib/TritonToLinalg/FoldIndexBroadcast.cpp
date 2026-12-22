@@ -1,4 +1,4 @@
-#include "TritonBufferOpt/BufferOptimizations.h"
+#include "TritonToLinalg/FoldIndexBroadcast.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
@@ -12,7 +12,7 @@
 
 using namespace mlir;
 
-namespace mlir::triton::bufferopt {
+namespace mlir::triton {
 
 namespace {
 
@@ -151,4 +151,4 @@ void foldIndexBroadcast(ModuleOp module) {
       rewriter.eraseOp(shape);
 }
 
-} // namespace mlir::triton::bufferopt
+} // namespace mlir::triton

@@ -8,8 +8,7 @@ def TritonBufferOpt : Pass<"triton-buffer-opt", "mlir::ModuleOp"> {
   let description = [{
     Applies buffer-level rewrites after Triton-to-Linalg conversion.
 
-    The pass folds broadcast-plus-reshape index expressions into direct index
-    arithmetic and coalesces grouped row copies into multi-row memref copies.
+    The pass coalesces grouped row copies into multi-row memref copies.
   }];
   let constructor = "mlir::triton::createTritonBufferOptPass()";
 }

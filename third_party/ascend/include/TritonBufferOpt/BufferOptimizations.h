@@ -5,7 +5,6 @@
 
 namespace mlir::triton::bufferopt {
 
-void foldIndexBroadcast(ModuleOp module);
 void coalesceGroupedRowCopies(ModuleOp module);
 
 } // namespace mlir::triton::bufferopt

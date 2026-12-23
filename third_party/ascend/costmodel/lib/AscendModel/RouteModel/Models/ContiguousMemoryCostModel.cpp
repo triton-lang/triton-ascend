@@ -547,12 +547,14 @@ static double simtOpAlignPenaltyNs(const ContiguousMemoryParameters &params,
     if (op.isStore) {
       if (vecIdx == 0 && isDynMaskKind(op.maskKind))
         c = ap.maskStore1BDynC;
-      // Fewer active warps (W=1,2) have lower write-coalescer contention on
-      // 1B/2B.
+      // Fewer active warps (W=1,2; Triton num_warps is always a power of 2)
+      // have lower write-coalescer contention on 1B/2B.
       if (vecIdx <= 1 && wBase < 4)
-        c *= (wBase <= 1) ? ap.maskStoreW1Scale : ap.maskStoreW2Scale;
+        c *= (wBase <= 1) ? ap.lowWarpW1Scale : ap.lowWarpW2Scale;
     } else if (wBase < 8) {
       // Scalarized Mode 1 loads lose warp-level latency hiding at W < 8.
+      // Triton enforces power-of-two num_warps (1, 2, 4), so these buckets
+      // partition W < 8 exactly without interpolation gaps.
       if (wBase <= 1)
         c = ap.maskLoadW1C[vecIdx];
       else if (wBase <= 2)
@@ -571,8 +573,8 @@ static double simtOpAlignPenaltyNs(const ContiguousMemoryParameters &params,
   // warp-level latency hiding with 128B cache-line MSHR merging when a full
   // warp-sweep (32 * W_base * vecB) is narrower than 128B.
   const double lowWScale = (wBase <= 1)
-                               ? ap.maskStoreW1Scale
-                               : ((wBase == 2) ? ap.maskStoreW2Scale : 1.0);
+                               ? ap.lowWarpW1Scale
+                               : ((wBase == 2) ? ap.lowWarpW2Scale : 1.0);
   if (op.isStore)
     return std::max(0.0, warpInsts * ap.ptrStoreC[vecIdx] * lowWScale);
   double ldgLat = isCold ? ap.ptrLoadLatencyColdNs : ap.ptrLoadLatencyHotNs;
@@ -1280,10 +1282,10 @@ ContiguousMemoryParameters::load(llvm::StringRef path) {
         getNumOr(ap, "ptr_load_cl64_scale", 0.66);
     result->simt.alignParam.loopSbLog2fSlope =
         getNumOr(ap, "loop_sb_log2f_slope", 0.0);
-    result->simt.alignParam.maskStoreW1Scale =
-        getNumOr(ap, "mask_store_w1_scale", 0.77);
-    result->simt.alignParam.maskStoreW2Scale =
-        getNumOr(ap, "mask_store_w2_scale", 0.84);
+    result->simt.alignParam.lowWarpW1Scale = getNumOr(
+        ap, "low_warp_w1_scale", getNumOr(ap, "mask_store_w1_scale", 0.77));
+    result->simt.alignParam.lowWarpW2Scale = getNumOr(
+        ap, "low_warp_w2_scale", getNumOr(ap, "mask_store_w2_scale", 0.84));
     parseFixedArray(ap, "mask_load_w1_c", result->simt.alignParam.maskLoadW1C);
     parseFixedArray(ap, "mask_load_w2_c", result->simt.alignParam.maskLoadW2C);
     result->simt.alignParam.maskLoadW4_4BC =

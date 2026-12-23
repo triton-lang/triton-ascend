@@ -217,8 +217,8 @@
       "ptr_load_cl32_scale": 0.5,
       "ptr_load_cl64_scale": 0.66,
       "loop_sb_log2f_slope": 0.0,
-      "mask_store_w1_scale": 0.77,
-      "mask_store_w2_scale": 0.84,
+      "low_warp_w1_scale": 0.77,
+      "low_warp_w2_scale": 0.84,
       "mask_load_w1_c": [
         1.2,
         1.25,

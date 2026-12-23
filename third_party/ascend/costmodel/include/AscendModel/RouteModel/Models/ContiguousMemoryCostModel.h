@@ -120,10 +120,11 @@ public:
     double ptrLoadCl32Scale = 0.50;
     double ptrLoadCl64Scale = 0.66;
     double loopSbLog2fSlope = 0.0;
-    // Low-warp (W < 8) Mode 1 refinements & small-block store-loop floor
-    // overlap:
-    double maskStoreW1Scale = 0.77;
-    double maskStoreW2Scale = 0.84;
+    // Low-warp (W < 8; Triton num_warps is always a power of 2: 1, 2, 4, ...)
+    // shared contention scaling (Mode 1 store + Mode 2 store/hot-load), Mode 1
+    // low-warp load coefficients, and small-block store-loop floor overlap:
+    double lowWarpW1Scale = 0.77;
+    double lowWarpW2Scale = 0.84;
     std::array<double, 3> maskLoadW1C = {1.20, 1.25, 0.50};
     std::array<double, 3> maskLoadW2C = {0.40, 0.25, 0.25};
     double maskLoadW4_4BC = 0.14;

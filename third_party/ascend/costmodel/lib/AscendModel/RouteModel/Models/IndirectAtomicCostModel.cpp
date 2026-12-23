@@ -355,6 +355,22 @@ IndirectAtomicCostModel::cost(const AtomicWorkload &atomic, StageMode mode,
                           *slot, instances, elements,
                           slot->singlePhysicalProgramLogicalElementsPerCycle)
                     : baseCycles;
+  // Semi-structured rows with trailing contiguous width >= 128B still coalesce
+  // along the row on SIMT even when a discrete mask routes them here.
+  if (atomic.hasDiscreteMask && *family == IndirectAtomicOpFamily::HardwareRmw &&
+      atomic.provenContiguousRunWidth > 1.0) {
+    const double elemBytes =
+        (dtype == "i64" || dtype == "f64")
+            ? 8.0
+            : ((dtype == "f16" || dtype == "bf16" || dtype == "i16") ? 2.0
+                                                                     : 4.0);
+    const double runBytes = atomic.provenContiguousRunWidth * elemBytes;
+    if (runBytes >= 128.0) {
+      const double coalesceScale = 0.28;
+      baseCycles *= coalesceScale;
+      singleProgramCycles *= coalesceScale;
+    }
+  }
 
   double usedDelta = 0.0;
   if (atomic.resultUsed) {
@@ -363,8 +379,17 @@ IndirectAtomicCostModel::cost(const AtomicWorkload &atomic, StageMode mode,
       usedDelta = evaluateSlotCycles(*usedSlot, instances, elements);
   }
 
+  double effectiveBaseCycles = baseCycles;
+  if (hasSingleRate && atomic.physicalProgramCount > 0 &&
+      atomic.physicalProgramCount < 56) {
+    const double alpha =
+        static_cast<double>(atomic.physicalProgramCount - 1) / 55.0;
+    effectiveBaseCycles =
+        singleProgramCycles + alpha * (baseCycles - singleProgramCycles);
+  }
+
   IndirectAtomicEstimate estimate;
-  estimate.atomicCycles = (baseCycles + usedDelta) * contention;
+  estimate.atomicCycles = (effectiveBaseCycles + usedDelta) * contention;
   estimate.singlePhysicalProgramAtomicCycles =
       (singleProgramCycles + usedDelta) * contention;
   estimate.hasSinglePhysicalProgramRate = hasSingleRate;

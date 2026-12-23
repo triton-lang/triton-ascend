@@ -9,6 +9,7 @@
         "i32": {
           "operation_startup_system_cycles": 0,
           "logical_elements_per_system_cycle": 0.1729,
+          "single_physical_program_logical_elements_per_system_cycle": 1.6,
           "unknown_contention_multiplier": 1,
           "body_system_cycles_by_logical_elements": {
             "128": 1.0,
@@ -24,11 +25,12 @@
         "f32": {
           "operation_startup_system_cycles": 0,
           "logical_elements_per_system_cycle": 0.171,
+          "single_physical_program_logical_elements_per_system_cycle": 1.6,
           "unknown_contention_multiplier": 1,
           "body_system_cycles_by_logical_elements": {
-            "1024": 4780.0,
-            "2048": 13550.0,
-            "4096": 25651.0
+            "1024": 6500.0,
+            "2048": 16000.0,
+            "4096": 30500.0
           },
           "source": "PR#3005 differential scatter sweep on Ascend950PR (56 AIV, 1 elem per 128 B line), unified across {add, fadd, max, min}.f32.",
           "confidence": "medium"
@@ -38,10 +40,10 @@
           "logical_elements_per_system_cycle": 0.068571,
           "unknown_contention_multiplier": 1,
           "body_system_cycles_by_logical_elements": {
-            "512": 5275.9739,
-            "1024": 12742.6872,
-            "2048": 27676.1139,
-            "4096": 57542.9672
+            "512": 7200.0,
+            "1024": 17200.0,
+            "2048": 34000.0,
+            "4096": 68000.0
           },
           "source": "PR#3005 differential scatter sweep on Ascend950PR (56 AIV, 1 elem per 128 B line) for hw_rmw.f16.",
           "confidence": "medium"
@@ -51,10 +53,10 @@
           "logical_elements_per_system_cycle": 0.066541,
           "unknown_contention_multiplier": 1,
           "body_system_cycles_by_logical_elements": {
-            "512": 5503.7647,
-            "1024": 13198.2688,
-            "2048": 28587.2771,
-            "4096": 59365.2937
+            "512": 7200.0,
+            "1024": 17200.0,
+            "2048": 34000.0,
+            "4096": 68000.0
           },
           "source": "PR#3005 differential scatter sweep on Ascend950PR (56 AIV, 1 elem per 128 B line) for hw_rmw.bf16.",
           "confidence": "medium"
@@ -64,10 +66,10 @@
           "logical_elements_per_system_cycle": 0.089549,
           "unknown_contention_multiplier": 1,
           "body_system_cycles_by_logical_elements": {
-            "512": 3526.8007,
-            "1024": 9244.3408,
-            "2048": 20679.421,
-            "4096": 43549.5815
+            "512": 5000.0,
+            "1024": 12500.0,
+            "2048": 26000.0,
+            "4096": 52000.0
           },
           "source": "PR#3005 differential scatter sweep on Ascend950PR (56 AIV, 1 elem per 128 B line), unified across {add, max, min}.i64.",
           "confidence": "medium"

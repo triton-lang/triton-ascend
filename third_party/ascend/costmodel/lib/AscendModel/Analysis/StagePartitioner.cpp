@@ -921,16 +921,31 @@ getAtomicWorkload(Operation *operation,
   atomic.addressDependsOnLoadedIndex =
       isIndirectMemoryOperation(operation, memoryPatterns);
   if (operation->getNumOperands() > 0 && value) {
+    Value pointerOperand = operation->getOperand(0);
+    while (Operation *def = pointerOperand.getDefiningOp()) {
+      if (def->getName().getStringRef() != "tt.bitcast" ||
+          def->getNumOperands() != 1)
+        break;
+      pointerOperand = def->getOperand(0);
+    }
     const StageMemoryAccess access = describeMemoryAccess(
-        operation, operation->getOperand(0), value.getType(), /*store=*/true);
+        operation, pointerOperand, value.getType(), /*store=*/true);
     bool tailAxisNonUnitStride = false;
+    int64_t innerKnownStride = 0;
+    int64_t unitStrideExtent = 0;
     if (access.shape.size() == access.strides.size()) {
       for (int axis = static_cast<int>(access.shape.size()) - 1; axis >= 0;
            --axis) {
         if (access.shape[axis] > 1) {
-          tailAxisNonUnitStride =
-              access.strides[axis].has_value() && *access.strides[axis] != 1;
-          break;
+          if (innerKnownStride == 0 && access.strides[axis].has_value() &&
+              *access.strides[axis] > 0) {
+            innerKnownStride = *access.strides[axis];
+            tailAxisNonUnitStride = (innerKnownStride != 1);
+          }
+          if (unitStrideExtent == 0 && access.strides[axis].has_value() &&
+              *access.strides[axis] == 1) {
+            unitStrideExtent = access.shape[axis];
+          }
         }
       }
     }
@@ -939,6 +954,25 @@ getAtomicWorkload(Operation *operation,
             ? 1.0
             : static_cast<double>(access.provenContiguousElements());
     atomic.activeElementRatio = access.activeElementRatio;
+    if (!atomic.addressDependsOnLoadedIndex &&
+        atomic.provenContiguousRunWidth <= 1.0 && elementType &&
+        elementType.isIntOrFloat() && atomic.logicalElements > 1.0) {
+      const int64_t elemBytes =
+          std::max<int64_t>(1, elementType.getIntOrFloatBitWidth() / 8);
+      const int64_t totalElems =
+          static_cast<int64_t>(std::llround(atomic.logicalElements));
+      if (unitStrideExtent > 1) {
+        const int64_t linesPerSeg =
+            std::max<int64_t>(1, (unitStrideExtent * elemBytes + 127) / 128);
+        const int64_t outerSegs =
+            std::max<int64_t>(1, totalElems / unitStrideExtent);
+        atomic.estimatedCacheLines128 = outerSegs * linesPerSeg;
+      } else if (innerKnownStride > 1) {
+        const int64_t spanBytes = totalElems * innerKnownStride * elemBytes;
+        atomic.estimatedCacheLines128 =
+            std::min<int64_t>(totalElems, (spanBytes + 127) / 128);
+      }
+    }
   }
   if (name == "tt.atomic_rmw" && operation->getNumOperands() > 2) {
     llvm::DenseSet<Value> visited;

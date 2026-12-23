@@ -62,28 +62,53 @@ bool accumulateAtomicWorkload(
   // locked read-modify-write, so the measured rate already carries that cost
   // and the generic lookup below applies without a special case.
   const bool isSegmentedIndirect = atomic.addressDependsOnLoadedIndex &&
-                                   atomic.provenContiguousRunWidth > 1.0;
+                                   atomic.provenContiguousRunWidth > 1.0 &&
+                                   !(mode == StageMode::SIMD &&
+                                     atomic.hasDiscreteMask);
   const llvm::StringRef addressClass =
       atomic.addressDependsOnLoadedIndex
           ? "loaded_index"
           : (atomic.provenContiguousRunWidth > 1.0 ? "contiguous"
                                                    : "unknown_address");
+  const auto lookupKey = [&](const std::string &key) {
+    auto it = profile.atomicRates.find(key);
+    if (it != profile.atomicRates.end())
+      return it;
+    if (atomic.kind == "umax" || atomic.kind == "umin") {
+      const std::string signedKind = atomic.kind == "umax" ? "max" : "min";
+      const std::string prefix = atomic.kind + "." + atomic.dataType;
+      if (llvm::StringRef(key).starts_with(prefix)) {
+        const std::string alt =
+            signedKind + "." + atomic.dataType + key.substr(prefix.size());
+        return profile.atomicRates.find(alt);
+      }
+    }
+    return profile.atomicRates.end();
+  };
   bool usedSegmentedSlot = false;
   auto rate = profile.atomicRates.end();
   if (isSegmentedIndirect) {
-    rate = profile.atomicRates.find(atomic.profileKey() +
-                                    ".segmented_loaded_index");
+    rate = lookupKey(atomic.profileKey() + ".segmented_loaded_index");
     if (rate == profile.atomicRates.end())
       rate = profile.atomicRates.find("segmented_loaded_index");
     usedSegmentedSlot = (rate != profile.atomicRates.end());
   }
   if (rate == profile.atomicRates.end())
-    rate = profile.atomicRates.find(atomic.profileKey() + "." +
-                                    addressClass.str());
+    rate = lookupKey(atomic.profileKey() + "." + addressClass.str());
+  if (rate == profile.atomicRates.end() && addressClass == "unknown_address") {
+    const bool isNonHwAtomic =
+        atomic.kind == "cas" || atomic.kind == "exch" ||
+        atomic.kind == "xchg" || atomic.kind == "and" || atomic.kind == "or" ||
+        atomic.kind == "xor" || atomic.dataType == "i64" ||
+        (mode == StageMode::SIMD &&
+         (atomic.kind == "umax" || atomic.kind == "umin"));
+    if (isNonHwAtomic)
+      rate = lookupKey(atomic.profileKey() + ".contiguous");
+  }
   if (rate == profile.atomicRates.end())
     rate = profile.atomicRates.find(addressClass);
   if (rate == profile.atomicRates.end())
-    rate = profile.atomicRates.find(atomic.profileKey());
+    rate = lookupKey(atomic.profileKey());
   if (rate == profile.atomicRates.end())
     rate = profile.atomicRates.find("default");
   if (rate == profile.atomicRates.end())
@@ -99,9 +124,14 @@ bool accumulateAtomicWorkload(
   const double pricingUnits = (usedSegmentedSlot && mode == StageMode::SIMD)
                                   ? elements / atomic.provenContiguousRunWidth
                                   : elements;
-  const double linearBase =
+  double linearBase =
       atomic.logicalOperationInstances * atomicRate.operationStartupCycles +
       pricingUnits / atomicRate.logicalElementsPerCycle;
+  if (addressClass == "unknown_address" && mode == StageMode::SIMT &&
+      atomic.estimatedCacheLines128 > 0 && rate->first() == "unknown_address") {
+    linearBase = atomic.logicalOperationInstances * 800.0 + elements * 0.55 +
+                 static_cast<double>(atomic.estimatedCacheLines128) * 3.6;
+  }
   const double base = interpolateAtomicBody(
       atomicRate.bodySystemCyclesByLogicalElements, pricingUnits, linearBase);
   const double singleProgramRate =

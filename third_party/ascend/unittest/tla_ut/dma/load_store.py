@@ -74,6 +74,62 @@ def transfer(X, Y, DTYPE: tl.constexpr, L2_CACHE_CTRL: tl.constexpr, STORE_POLIC
             tla.set_atomic(tla.AtomicKind.NONE, DTYPE)
 
 
+@tla.jit
+def initialized_transfer(X, Y, N, ROW, COL, DTYPE: tl.constexpr):
+    with tla.scope.vector():
+        storage = tla.alloc((128, 32), DTYPE)
+        src = tla.view(X, (N, 16), strides=(32, 1))
+        dst = tla.subview(storage, (ROW, COL), (N, 16))
+        params: tl.constexpr = tla.LoadGM2UBParams(
+            pad_mode=tla.PadMode.PadValue, pad_value=0,
+            left_padding_num=COL % 8, right_padding_num=0,
+            init_out_buffer=True, init_condition=N < 128)
+        tla.load_gm_to_ub(src, dst, params)
+        tla.store_ub_to_gm(storage, tla.view(Y, (128, 32)))
+
+
+@pytest.mark.parametrize("dtype", ["bf16", "fp32", "i8"])
+def test_initialization_and_padding_ir(dtype):
+    types = {"bf16": tl.bfloat16, "fp32": tl.float32, "i8": tl.int8}
+    mod, ctx = compile_offline(
+        initialized_transfer,
+        {"X": "*" + dtype, "Y": "*" + dtype, "N": "i32", "ROW": "i32", "COL": "i32"},
+        {"DTYPE": types[dtype]})
+    lowered = lower_offline(mod, ctx)
+    assert lowered.verify()
+    loads = [line for line in str(lowered).splitlines() if "hivm.hir.load " in line]
+    assert len(loads) == 1
+    for field in ("pad_mode = <PadValue>", "pad_value =", "left_padding_num =",
+                  "right_padding_num =", "init_out_buffer = true", "init_condition ="):
+        assert field in loads[0]
+
+
+@tla.jit
+def invalid_initialization(X, CASE: tl.constexpr):
+    with tla.scope.vector():
+        dst = tla.alloc((64,), tl.float32)
+        if CASE == "value":
+            params: tl.constexpr = tla.LoadGM2UBParams(init_out_buffer=True)
+        elif CASE == "condition":
+            params: tl.constexpr = tla.LoadGM2UBParams(init_condition=True)
+        elif CASE == "type":
+            params: tl.constexpr = tla.LoadGM2UBParams(
+                pad_mode=tla.PadMode.PadValue, pad_value=0,
+                init_out_buffer=True, init_condition=1)
+        else:
+            params: tl.constexpr = tla.LoadGM2UBParams(left_padding_num=-1)
+        tla.load_gm_to_ub(tla.view(X, (64,)), dst, params)
+
+
+@pytest.mark.parametrize("case,message", [
+    ("value", "requires pad_value"), ("condition", "requires init_out_buffer"),
+    ("type", "boolean scalar"), ("padding", "nonnegative integer"),
+])
+def test_invalid_initialization(case, message):
+    with pytest.raises(Exception, match=message):
+        compile_offline(invalid_initialization, {"X": "*fp32"}, {"CASE": case})
+
+
 def constants(case):
     shape = case.get("shape", (2, 32))
     return dict(DTYPE=DTYPES[case["dtype"]][0], L2_CACHE_CTRL=case.get("l2_cache_ctrl"),

@@ -1764,17 +1764,41 @@ void init_tla_builder(py::module &&m) {
       .def(
           "create_tla_load",
           [](TLABuilder &self, Value src, Value dst,
-             std::optional<int64_t> l2CacheMode) {
+             std::optional<int64_t> l2CacheMode,
+             std::optional<std::string> padMode, std::optional<Value> padValue,
+             std::optional<Value> leftPadding, std::optional<Value> rightPadding,
+             bool initialize, std::optional<Value> condition) {
             checkDmaBuffers(src, dst);
+            hivm::PadModeAttr mode;
+            if (padMode) {
+              if (*padMode != "PadValue") {
+                throw py::value_error("unsupported GM-to-UB padding mode");
+              }
+              mode = hivm::PadModeAttr::get(self.getBuilder().getContext(),
+                                          hivm::PadMode::PadValue);
+            }
             auto op = self.create<hivm::LoadOp>(
-                TypeRange{}, src, dst, hivm::PadModeAttr{}, Value{}, Value{},
-                Value{});
-            if (l2CacheMode)
+                TypeRange{}, src, dst, mode, padValue.value_or(Value{}),
+                leftPadding.value_or(Value{}), rightPadding.value_or(Value{}));
+            if (initialize) {
+              op.setInitOutBuffer(true);
+            }
+            if (condition) {
+              op.getInitConditionMutable().assign(*condition);
+            }
+            if (l2CacheMode) {
               op->setAttr("l2_cache_mode",
                           self.getBuilder().getI32IntegerAttr(*l2CacheMode));
+            }
           },
           py::arg("src"), py::arg("dst"),
-          py::arg("l2_cache_mode") = std::nullopt)
+          py::arg("l2_cache_mode") = std::nullopt,
+          py::arg("pad_mode") = std::nullopt,
+          py::arg("pad_value") = std::nullopt,
+          py::arg("left_padding_num") = std::nullopt,
+          py::arg("right_padding_num") = std::nullopt,
+          py::arg("init_out_buffer") = false,
+          py::arg("init_condition") = std::nullopt)
       .def(
           "create_tla_store",
           [](TLABuilder &self, Value src, Value dst,
@@ -1789,13 +1813,27 @@ void init_tla_builder(py::module &&m) {
           py::arg("l2_cache_mode") = std::nullopt)
       .def(
           "create_tla_nd2nz",
-          [](TLABuilder &self, Value src, Value dst, const py::dict &attrs) {
+          [](TLABuilder &self, Value src, Value dst, const py::dict &attrs,
+             bool initialize, std::optional<Value> padValue,
+             std::optional<Value> condition) {
             checkDmaBuffers(src, dst);
             auto op = self.create<hivm::ND2NZOp>(
                 TypeRange{}, src, dst, self.getBuilder().getUnitAttr());
+            if (initialize) {
+              op.setInitOutBuffer(true);
+            }
+            if (padValue) {
+              op.getPadValueMutable().assign(*padValue);
+            }
+            if (condition) {
+              op.getInitConditionMutable().assign(*condition);
+            }
             setDmaAttrs(op, attrs);
           },
-          py::arg("src"), py::arg("dst"), py::arg("attrs"))
+          py::arg("src"), py::arg("dst"), py::arg("attrs"),
+          py::arg("init_out_buffer") = false,
+          py::arg("pad_value") = std::nullopt,
+          py::arg("init_condition") = std::nullopt)
       .def(
           "create_tla_copy",
           [](TLABuilder &self, Value src, Value dst, const py::dict &attrs,

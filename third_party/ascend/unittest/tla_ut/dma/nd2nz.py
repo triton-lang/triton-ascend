@@ -22,6 +22,46 @@ CONFIGS = [
 
 
 @tla.jit
+def initialized_tile(X, CONDITION, CONDITIONAL: tl.constexpr, DTYPE: tl.constexpr):
+    with tla.scope.cube():
+        l1 = tla.alloc((2, 1, 16, 16), DTYPE, space="l1")
+        if CONDITIONAL:
+            params: tl.constexpr = tla.LoadGM2L1Params(
+                init_out_buffer=True, pad_value=0, init_condition=CONDITION != 0,
+                l2_cache_ctrl=2)
+        else:
+            params: tl.constexpr = tla.LoadGM2L1Params(init_out_buffer=True, pad_value=0)
+        tla.load_gm_to_l1(tla.view(X, (16, 32)), l1, params)
+
+
+@pytest.mark.parametrize("conditional", [False, True])
+@pytest.mark.parametrize("dtype,signature", [(tl.float16, "*fp16"), (tl.bfloat16, "*bf16")])
+def test_initialization_ir(conditional, dtype, signature):
+    module, ctx = compile_offline(initialized_tile, {"X": signature, "CONDITION": "i32"},
+                                  {"CONDITIONAL": conditional, "DTYPE": dtype})
+    lowered = lower_offline(module, ctx)
+    assert lowered.verify()
+    calls = [line for line in str(lowered).splitlines() if "hivm.hir.nd2nz " in line]
+    assert len(calls) == 1
+    assert "init_out_buffer = true" in calls[0]
+    assert "pad_value =" in calls[0]
+    assert ("init_condition =" in calls[0]) == conditional
+    if conditional:
+        assert "l2_cache_mode = 2" in calls[0]
+
+
+@pytest.mark.parametrize("params,message", [
+    (tla.LoadGM2L1Params(init_out_buffer=True), "requires init_out_buffer"),
+    (tla.LoadGM2L1Params(pad_value=0), "requires init_out_buffer"),
+    (tla.LoadGM2L1Params(init_condition=True), "requires init_out_buffer"),
+    (tla.LoadGM2L1Params(init_out_buffer=True, pad_value=0, init_condition=1), "boolean scalar"),
+])
+def test_invalid_initialization(params, message):
+    with pytest.raises(Exception, match=message):
+        compile_offline(roundtrip, {"X": "*fp16", "Y": "*fp16"}, {"P": params})
+
+
+@tla.jit
 def roundtrip(X, Y, P: tl.constexpr):
     out = tla.alloc((16, 32), tl.float16)
     with tla.scope.cube():

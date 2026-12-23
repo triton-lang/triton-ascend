@@ -25,15 +25,24 @@ import triton.language as tl
 
 @triton.jit
 def add_kernel(x_ptr, y_ptr, output_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
+    # 向量加法Kernel：按BLOCK_SIZE分块，逐元素计算 x + y 并写回 output_ptr
+    # x_ptr/y_ptr：输入张量指针；output_ptr：输出张量指针
+    # n_elements：元素总数；BLOCK_SIZE：每个program处理的元素数
+    # 获取当前program的一维ID（每个program负责一批元素）
     pid = tl.program_id(axis=0)
+    # 当前program负责的元素索引：从 pid*BLOCK_SIZE 开始，共 BLOCK_SIZE 个
     offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    # mask：尾块越界保护，超出 n_elements 的元素不加载、不写回
     mask = offsets < n_elements
+    # 按mask加载x、y的元素
     x = tl.load(x_ptr + offsets, mask=mask)
     y = tl.load(y_ptr + offsets, mask=mask)
+    # 计算结果并按mask写回输出缓冲区
     tl.store(output_ptr + offsets, x + y, mask=mask)
 
 
 n = 1024
+# 计算所需program数量：ceil(1024/256)=4，即启动4个program，每个处理256个元素
 grid = (triton.cdiv(n, 256),)
 ```
 

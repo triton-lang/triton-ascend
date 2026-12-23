@@ -18,6 +18,10 @@ struct F1StoreShape {
   // Defaults to 1 so single-core callers and existing tests keep exact P=1
   // predictions with zero regression.
   int64_t activeVectorCores = 1;
+  // Fraction of random-access destination working set missing shared L2 and
+  // hitting cold HBM, in [0.0, 1.0]. Defaults to 1.0 (cold HBM large-table
+  // regime) and is only active when activeVectorCores > 1.
+  double coldHbmRatio = 1.0;
 };
 
 namespace f1_store_detail {
@@ -676,11 +680,59 @@ inline double broadPrice(const Geometry &g, const Counts &live,
   return price - drain + drain * remaining;
 }
 
+inline bool isLegalMultiCoreStoreWF(unsigned warps, int64_t factor) {
+  if (factor < 1 || (factor & (factor - 1)) != 0)
+    return false;
+  if (warps != 4 && warps != 8 && warps != 16 && warps != 32)
+    return false;
+  return static_cast<int64_t>(warps) * factor <= 64;
+}
+
+// Unified full-chip P=56 SIMT Rank-2 Segments Store per-logical-tile cycles
+// (SYS1000) across W in {4, 8, 16, 32}, F with W * F <= 64, totalBytes <=
+// 64 KiB, eb in {2, 4, 8}, and coldHbmRatio in [0.0, 1.0].
+inline double p56UnifiedStorePerTileCycles(int64_t rows, int64_t rowBytes,
+                                           unsigned warps, int64_t factor,
+                                           double coldHbmRatio) {
+  const double cold = std::clamp(coldHbmRatio, 0.0, 1.0);
+  const double fD = static_cast<double>(std::max<int64_t>(1, factor));
+  const double invF = 1.0 / fD;
+  const double weff = static_cast<double>(warps) * fD;
+  const double invWeff16 = std::max(0.0, 1.0 / weff - 1.0 / 16.0);
+  const double rowsD = static_cast<double>(rows);
+  const double kb = static_cast<double>(rows * rowBytes) / 1024.0;
+  const double first64 =
+      static_cast<double>(rows * std::min<int64_t>(rowBytes, 64)) / 1024.0;
+  const double tail64 =
+      static_cast<double>(rows * std::max<int64_t>(0, rowBytes - 64)) / 1024.0;
+  const double wide128 =
+      static_cast<double>(rows * std::max<int64_t>(0, rowBytes - 128)) / 1024.0;
+  const double fKb = fD * kb;
+  const double spill64 = std::max(0.0, std::min(fKb, 128.0) - 64.0) * invF;
+  const double spill128 = std::max(0.0, fKb - 128.0) * invF;
+  const double np2 = ((rowBytes & (rowBytes - 1)) != 0) ? 1.0 : 0.0;
+  const double cl128 = static_cast<double>(rows * ((rowBytes + 127) / 128));
+  const double frSpill = ((warps <= 8 && factor >= 4) ? 1.0 : 0.0) *
+                         std::max(0.0, fD * rowsD - 512.0) * invF;
+  const double wideOver32 =
+      ((static_cast<int64_t>(warps) * factor > 32 && rowBytes >= 1024) ? 1.0
+                                                                       : 0.0) *
+      kb;
+  const double f16Pen = ((factor >= 16) ? 1.0 : 0.0) * kb;
+  const double w4HighF =
+      ((warps <= 4 && factor >= 8 && rowBytes >= 2048) ? 1.0 : 0.0) * kb;
+  return 80.0 * invF + 420.0 * invWeff16 + 13.5868 * cold * rowsD +
+         147.9346 * first64 + 42.7725 * cold * first64 + 33.2954 * tail64 +
+         820.0 * invWeff16 * wide128 + 28.7370 * spill64 + 131.8067 * spill128 +
+         3.3769 * np2 * cl128 + 5.6409 * frSpill + 12.0 * wideOver32 +
+         8.3135 * f16Pen + 12.0 * w4HighF;
+}
+
 } // namespace f1_store_detail
 
 // Calibrated pure-SIMD Rank-2 Segments full-tile Store formula at multi-core
 // HBM saturation (EXP-05 P=56 @ 1650 MHz: >=32B MAPE = 2.74%, 16B MAPE =
-// 0.28%). Returns SYS1000 profile cycles.
+// 0.28%; <=64 KiB P0-1/P0-2 MAPE = 5.87%). Returns SYS1000 profile cycles.
 inline double fittedSimdRank2SegmentsStoreSystemCycles(const F1StoreShape &s) {
   if ((s.bytes != 2 && s.bytes != 4 && s.bytes != 8) || s.rows <= 0 ||
       s.columns <= 0 || s.liveRows != s.rows || s.liveColumns != s.columns ||
@@ -688,7 +740,7 @@ inline double fittedSimdRank2SegmentsStoreSystemCycles(const F1StoreShape &s) {
     return std::numeric_limits<double>::quiet_NaN();
   const int64_t elems = s.rows * s.columns;
   const int64_t totalBytes = elems * s.bytes;
-  if (elems < 32 || totalBytes > 32768)
+  if (elems < 32 || totalBytes > 65536)
     return std::numeric_limits<double>::quiet_NaN();
   const int64_t rowBytes = s.columns * s.bytes;
   if (rowBytes < 32)
@@ -724,8 +776,8 @@ inline double fittedF1StoreSystemCycles(const F1StoreShape &shape,
 
   const bool p1Legal = (r <= 64 && r * c <= 8192);
   const bool multiCoreSatLegal =
-      (alpha > 0.0 && (warps == 32 || warps == 4) && h == r && k == c &&
-       r <= 1024 && r * c * bytes <= 32768);
+      (alpha > 0.0 && isLegalMultiCoreStoreWF(warps, 1) && h == r && k == c &&
+       r <= 1024 && r * c >= 32 && r * c * bytes <= 65536);
   if (!p1Legal && !multiCoreSatLegal)
     return std::numeric_limits<double>::quiet_NaN();
 
@@ -764,66 +816,35 @@ inline double fittedF1StoreSystemCycles(const F1StoreShape &shape,
     return p1Price;
 
   const int64_t rowBytes = c * bytes;
-  const double cl128 = static_cast<double>(r * ((rowBytes + 127) / 128));
-  const double isSub128 = (rowBytes < 128) ? 1.0 : 0.0;
-  const double nonPow2 = ((rowBytes & (rowBytes - 1)) != 0) ? 1.0 : 0.0;
   const double p56Store =
-      (warps == 32) ? (247.8665 + 5.5173 * cl128 + 7.3663 * isSub128 * cl128 +
-                       2.9290 * nonPow2 * cl128)
-                    : (283.2018 + 7.0379 * cl128 + 7.6761 * isSub128 * cl128 +
-                       5.3821 * nonPow2 * cl128);
+      p56UnifiedStorePerTileCycles(r, rowBytes, warps, 1, shape.coldHbmRatio);
   if (std::isfinite(p1Price))
     return std::max(1.0, (1.0 - alpha) * p1Price + alpha * p56Store);
-  return std::max(1.0, p56Store);
+  return std::max(1.0, alpha * p56Store);
 }
 
-// Multi-core HBM-saturated Rank-2 Segments Store formula across superblock
-// factors F in {1, 2} (W=32) and F in {1, 2, 4, 8, 16} (W=4), calibrated on
-// Ascend 950PR P=56 @ 1650 MHz (W=32 MAPE 13.21%, F-selection 45/48 <=10%;
-// W=4 MAPE 22.68%, F-selection 48/48 <=5%, 0 severe spill misses). Returns
-// SYS1000 profile cycles per full F-group (= F * per-logical-tile cycles).
+// Unified multi-core HBM-saturated Rank-2 Segments Store formula across
+// W in {4, 8, 16, 32} and power-of-2 F with W * F <= 64, totalBytes <= 64 KiB,
+// eb in {2, 4, 8}, and coldHbmRatio in [0.0, 1.0]. Returns SYS1000 profile
+// cycles per full F-group (= F * per-logical-tile cycles).
 inline double fittedMultiCoreStoreGroupSystemCycles(const F1StoreShape &s,
                                                     unsigned warps,
                                                     int64_t factor) {
-  const bool legalWF =
-      (warps == 32 && (factor == 1 || factor == 2)) ||
-      (warps == 4 && (factor == 1 || factor == 2 || factor == 4 ||
-                      factor == 8 || factor == 16));
-  if (!legalWF || s.activeVectorCores <= 1 ||
+  if (!f1_store_detail::isLegalMultiCoreStoreWF(warps, factor) ||
+      s.activeVectorCores <= 1 ||
       (s.bytes != 2 && s.bytes != 4 && s.bytes != 8) || s.rows <= 0 ||
       s.columns <= 0 || s.liveRows != s.rows || s.liveColumns != s.columns ||
       s.pitch < s.columns || s.rows > 1024)
     return std::numeric_limits<double>::quiet_NaN();
   const int64_t elems = s.rows * s.columns;
   const int64_t totalBytes = elems * s.bytes;
-  if (elems < 32 || totalBytes > 32768)
+  if (elems < 32 || totalBytes > 65536)
     return std::numeric_limits<double>::quiet_NaN();
 
   const int64_t rowB = s.columns * s.bytes;
-  const double kb = static_cast<double>(totalBytes) / 1024.0;
-  const double cl128 = static_cast<double>(s.rows * ((rowB + 127) / 128));
-  const double sub128 = (rowB < 128) ? 1.0 : 0.0;
-  const double np2 = ((rowB & (rowB - 1)) != 0) ? 1.0 : 0.0;
   const double fD = static_cast<double>(factor);
-  const double invF = 1.0 / fD;
-  const double fKb = fD * kb;
-
-  double perTile = 1.0;
-  if (warps == 32) {
-    const double wideF2 = (factor >= 2 && rowB >= 1024) ? kb : 0.0;
-    perTile = 135.1583 + 17.3991 * invF + 5.5651 * cl128 +
-              7.9065 * sub128 * cl128 + 3.3769 * np2 * cl128 + 0.8753 * wideF2;
-  } else {
-    const double rowsD = static_cast<double>(s.rows);
-    const double ge128 = (rowB >= 128) ? 1.0 : 0.0;
-    const double frSpill = std::max(0.0, fD * rowsD - 512.0) * invF;
-    const double kbSpill64 = std::max(0.0, fKb - 64.0) * invF;
-    const double f16Pen = (factor >= 16) ? kb : 0.0;
-    perTile = 35.7104 + 50.3928 * invF + 21.2467 * invF * ge128 * rowsD +
-              14.1737 * invF * np2 * cl128 + 4.2513 * cl128 +
-              8.4026 * sub128 * cl128 + 0.7653 * np2 * cl128 +
-              5.6409 * frSpill + 14.7016 * kbSpill64 + 8.3135 * f16Pen;
-  }
+  const double perTile = f1_store_detail::p56UnifiedStorePerTileCycles(
+      s.rows, rowB, warps, factor, s.coldHbmRatio);
   const double alpha =
       std::clamp(static_cast<double>(s.activeVectorCores - 1) / 55.0, 0.0, 1.0);
   return std::max(1.0, fD * std::max(1.0, alpha * perTile));

@@ -3968,8 +3968,9 @@ TEST(SimdSimtCostModelTest,
                    fittedF1StoreSystemCycles(s16b128P1, 4));
   EXPECT_TRUE(std::isnan(fittedSimdRank2SegmentsStoreSystemCycles(s16b128P1)));
 
-  // EXP-05 P=56 saturated discrete Store (16B..2048B):
-  // SIMT (both W=32 and W=4) strictly beats SIMD across the entire width range.
+  // EXP-05 & P0-1 P=56 saturated discrete Store (16B..2048B):
+  // SIMT W=32 F=1 beats SIMD across 16B..2048B; W=4 beats SIMD at F=1 through
+  // 512B and via superblock F=4 at 2048B (matching CANN 9.2 W=4 wave latency).
   const std::array<std::pair<int64_t, int64_t>, 6> satStoreShapes = {
       {{512, 4}, {256, 16}, {128, 32}, {128, 64}, {64, 128}, {8, 512}}};
   for (const auto &[rows, cols] : satStoreShapes) {
@@ -3977,11 +3978,18 @@ TEST(SimdSimtCostModelTest,
     const double simdCy = fittedSimdRank2SegmentsStoreSystemCycles(sP56);
     const double w32Cy = fittedF1StoreSystemCycles(sP56, 32);
     const double w4Cy = fittedF1StoreSystemCycles(sP56, 4);
+    const double w4F4PerTile =
+        mlir::ascend::simt_segments::fittedMultiCoreStoreGroupSystemCycles(
+            sP56, 4, 4) /
+        4.0;
     EXPECT_TRUE(std::isfinite(simdCy));
     EXPECT_TRUE(std::isfinite(w32Cy));
     EXPECT_TRUE(std::isfinite(w4Cy));
     EXPECT_LT(w32Cy, simdCy);
-    EXPECT_LT(w4Cy, simdCy);
+    if (cols * 4 <= 512)
+      EXPECT_LT(w4Cy, simdCy);
+    else
+      EXPECT_LT(w4F4PerTile, simdCy);
   }
 }
 
@@ -4168,10 +4176,14 @@ TEST(SimdSimtCostModelTest,
       fittedSimdRank2SegmentsRowDiscreteSystemCycles(kv256, true);
 
   // Smoothly tracks full-tile pipelined cost (+0.41 cycles/row) with no 2.5x
-  // discontinuity at H == R, and stays far below isolated row-discrete pricing.
+  // discontinuity at H == R, and stays well below isolated row-discrete pricing
+  // even under full-chip P=56 cold-HBM contention (coldHbmRatio = 1.0).
   EXPECT_NEAR(loopMask256Single - unmasked256, 0.41 * 16.0, 1.0e-6);
   EXPECT_LT(loopMask256Shared5, loopMask256Single);
-  EXPECT_LT(loopMask256Single, isolatedRowMask256 * 0.5);
+  EXPECT_LT(loopMask256Single, isolatedRowMask256 * 0.70);
+  const F1F2LoadShape warmKv256{16, 128, 16, 128, 576, 2, 56, 0.0};
+  EXPECT_LT(fittedSimdRank2SegmentsLoopRowMaskedLoadSystemCycles(warmKv256, 1),
+            loopMask256Single);
 
   const double loopMask128Shared5 =
       fittedSimdRank2SegmentsLoopRowMaskedLoadSystemCycles(kv128, 5);
@@ -4428,13 +4440,245 @@ TEST(SimdSimtCostModelTest,
   EXPECT_LT(r2.allSimtFactorPlans.at(4).logicalStageCycles[2],
             r2.allSimd.logicalStageCycles[2]);
 
-  // High-warp W=16/W=32 fp16 cold-HBM formula: 512B (64x256) F=2 beats SIMD,
-  // while fp32 W=16 remains NaN (zero regression to non-fp16 shapes).
+  // Unified P0 W=16/W=32 formula decouples cold-HBM from dtype: both fp16 and
+  // fp32 512B F=2 beat SIMD and match identically at equal rowBytes.
   const F1F2LoadShape f16_512{64, 256, 64, 256, 256, 2, 56};
   const F1F2LoadShape f32_512{64, 128, 64, 128, 128, 4, 56};
-  EXPECT_TRUE(std::isnan(fittedMultiCoreLoadGroupSystemCycles(f32_512, 16, 2)));
   EXPECT_LT(fittedMultiCoreLoadGroupSystemCycles(f16_512, 16, 2) / 2.0,
             fittedSimdRank2SegmentsLoadSystemCycles(f16_512));
+  EXPECT_LT(fittedMultiCoreLoadGroupSystemCycles(f32_512, 16, 2) / 2.0,
+            fittedSimdRank2SegmentsLoadSystemCycles(f32_512));
+  EXPECT_DOUBLE_EQ(fittedMultiCoreLoadGroupSystemCycles(f16_512, 16, 2),
+                   fittedMultiCoreLoadGroupSystemCycles(f32_512, 16, 2));
   EXPECT_DOUBLE_EQ(fittedMultiCoreLoadGroupSystemCycles(f16_512, 16, 2),
                    fittedMultiCoreLoadGroupSystemCycles(f16_512, 32, 2));
+}
+
+TEST(SimdSimtCostModelTest,
+     SimtSegmentsP0UnifiedWarpFactor64KiBAndColdHbmDecoupling) {
+  using mlir::ascend::simt_segments::coldHbmRatioFromWorkingSetBytes;
+  using mlir::ascend::simt_segments::F1F2LoadShape;
+  using mlir::ascend::simt_segments::F1StoreShape;
+  using mlir::ascend::simt_segments::fittedF1LoadSystemCycles;
+  using mlir::ascend::simt_segments::fittedF1StoreSystemCycles;
+  using mlir::ascend::simt_segments::fittedMultiCoreLoadGroupSystemCycles;
+  using mlir::ascend::simt_segments::fittedMultiCoreStoreGroupSystemCycles;
+  using mlir::ascend::simt_segments::fittedSimdRank2SegmentsLoadSystemCycles;
+  using mlir::ascend::simt_segments::fittedSimdRank2SegmentsStoreSystemCycles;
+
+  // Working-set -> coldHbmRatio mapping: 32 MiB warm L2 -> 0.0, 128 MiB mid,
+  // 2 GiB cold HBM -> ~0.98+.
+  EXPECT_DOUBLE_EQ(coldHbmRatioFromWorkingSetBytes(32LL << 20, false), 0.0);
+  EXPECT_NEAR(coldHbmRatioFromWorkingSetBytes(128LL << 20, false),
+              1.0 - 35.0 / 128.0, 1.0e-6);
+  EXPECT_GT(coldHbmRatioFromWorkingSetBytes(2048LL << 20, false), 0.98);
+  EXPECT_DOUBLE_EQ(coldHbmRatioFromWorkingSetBytes(0, false), 1.0);
+
+  // P == 1 rejects 64 KiB tiles (zero regression to frozen single-core scope).
+  const F1F2LoadShape l64kP1{128, 256, 128, 256, 256, 2, 1};
+  EXPECT_TRUE(std::isnan(fittedF1LoadSystemCycles(l64kP1, 32)));
+  EXPECT_TRUE(std::isnan(fittedSimdRank2SegmentsLoadSystemCycles(l64kP1)));
+
+  // P == 56 supports W in {4, 8, 16, 32} with W * F <= 64 and 64 KiB tiles,
+  // while rejecting W * F > 64 (e.g. W=32 F=4).
+  const F1F2LoadShape l64kP56{128, 256, 128, 256, 256, 2, 56};
+  EXPECT_TRUE(std::isfinite(fittedSimdRank2SegmentsLoadSystemCycles(l64kP56)));
+  EXPECT_TRUE(std::isfinite(fittedF1LoadSystemCycles(l64kP56, 8)));
+  EXPECT_TRUE(
+      std::isfinite(fittedMultiCoreLoadGroupSystemCycles(l64kP56, 8, 2)));
+  EXPECT_TRUE(
+      std::isfinite(fittedMultiCoreLoadGroupSystemCycles(l64kP56, 16, 4)));
+  EXPECT_TRUE(std::isnan(fittedMultiCoreLoadGroupSystemCycles(l64kP56, 32, 4)));
+  // On 64 KiB single tile at W=32, F=1 (64 KiB group) beats F=2 (128 KiB).
+  EXPECT_LT(fittedMultiCoreLoadGroupSystemCycles(l64kP56, 32, 1),
+            fittedMultiCoreLoadGroupSystemCycles(l64kP56, 32, 2) / 2.0);
+
+  // Unified Store supports W in {4, 8, 16, 32} and 64 KiB single tiles.
+  const F1StoreShape s64kP56{128, 256, 128, 256, 256, 2, 56};
+  EXPECT_TRUE(std::isfinite(fittedSimdRank2SegmentsStoreSystemCycles(s64kP56)));
+  EXPECT_TRUE(std::isfinite(fittedF1StoreSystemCycles(s64kP56, 8)));
+  EXPECT_TRUE(
+      std::isfinite(fittedMultiCoreStoreGroupSystemCycles(s64kP56, 8, 2)));
+  EXPECT_TRUE(
+      std::isfinite(fittedMultiCoreStoreGroupSystemCycles(s64kP56, 16, 2)));
+  EXPECT_TRUE(
+      std::isnan(fittedMultiCoreStoreGroupSystemCycles(s64kP56, 32, 4)));
+
+  // Explicit coldHbmRatio monotonically separates warm L2 (0.0) < mid (0.73) <
+  // cold HBM (1.0) for both fp16 and fp32, and covers small-R (R=16) fp16.
+  const F1F2LoadShape warm16{512, 8, 512, 8, 8, 2, 56, 0.0};
+  const F1F2LoadShape mid16{512, 8, 512, 8, 8, 2, 56, 0.7266};
+  const F1F2LoadShape cold16{512, 8, 512, 8, 8, 2, 56, 1.0};
+  EXPECT_LT(fittedMultiCoreLoadGroupSystemCycles(warm16, 16, 2),
+            fittedMultiCoreLoadGroupSystemCycles(mid16, 16, 2));
+  EXPECT_LT(fittedMultiCoreLoadGroupSystemCycles(mid16, 16, 2),
+            fittedMultiCoreLoadGroupSystemCycles(cold16, 16, 2));
+  EXPECT_LT(fittedSimdRank2SegmentsLoadSystemCycles(warm16),
+            fittedSimdRank2SegmentsLoadSystemCycles(cold16));
+  const F1F2LoadShape smallRFp16{16, 256, 16, 256, 256, 2, 56, 1.0};
+  EXPECT_LT(fittedMultiCoreLoadGroupSystemCycles(smallRFp16, 16, 2) / 2.0,
+            fittedSimdRank2SegmentsLoadSystemCycles(smallRFp16));
+}
+
+TEST(SimdSimtCostModelTest,
+     SimtSegmentsP0LoopCvDotMultiOpAndGenericScatterStore) {
+  using mlir::ascend::simt_segments::F1F2LoadShape;
+  using mlir::ascend::simt_segments::F1StoreShape;
+  using mlir::ascend::simt_segments::fittedF1LoadSystemCycles;
+  using mlir::ascend::simt_segments::fittedF1StoreSystemCycles;
+  using mlir::ascend::simt_segments::fittedMultiCoreLoadGroupSystemCycles;
+  using mlir::ascend::simt_segments::fittedMultiCoreStoreGroupSystemCycles;
+  using mlir::ascend::simt_segments::fittedSimdRank2SegmentsLoadSystemCycles;
+  using mlir::ascend::simt_segments::fittedSimdRank2SegmentsStoreSystemCycles;
+
+  mlir::MLIRContext context;
+  context.getOrLoadDialect<mlir::arith::ArithDialect>();
+  context.getOrLoadDialect<mlir::triton::TritonDialect>();
+
+  // IR containing:
+  //  - 2 indirect 64x128 f16 Gather loads (for multi-op / loop / CV-dot tests)
+  //  - 1 generic computed Scatter store (arith.addf -> tt.store, NOT direct
+  //    LoadOp)
+  const char *ir = R"mlir(
+module {
+  tt.func public @p0_kernel(%src1: !tt.ptr<f16>, %src2: !tt.ptr<f16>,
+                            %idxp: !tt.ptr<i32>, %dst: !tt.ptr<f16>,
+                            %bias: f16) {
+    %r = tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32>
+    %ip = tt.splat %idxp : !tt.ptr<i32> -> tensor<64x!tt.ptr<i32>>
+    %idx = tt.load %ip : tensor<64x!tt.ptr<i32>>
+    %c128 = arith.constant dense<128> : tensor<64xi32>
+    %ro1d = arith.muli %idx, %c128 : tensor<64xi32>
+    %ro2d = tt.expand_dims %ro1d {axis = 1 : i32} : tensor<64xi32> -> tensor<64x1xi32>
+    %rob = tt.broadcast %ro2d : tensor<64x1xi32> -> tensor<64x128xi32>
+    %c = tt.make_range {end = 128 : i32, start = 0 : i32} : tensor<128xi32>
+    %c2d = tt.expand_dims %c {axis = 0 : i32} : tensor<128xi32> -> tensor<1x128xi32>
+    %cb = tt.broadcast %c2d : tensor<1x128xi32> -> tensor<64x128xi32>
+    %off = arith.addi %rob, %cb : tensor<64x128xi32>
+    %sp1 = tt.splat %src1 : !tt.ptr<f16> -> tensor<64x128x!tt.ptr<f16>>
+    %p1 = tt.addptr %sp1, %off : tensor<64x128x!tt.ptr<f16>>, tensor<64x128xi32>
+    %v1 = tt.load %p1 : tensor<64x128x!tt.ptr<f16>>
+    %sp2 = tt.splat %src2 : !tt.ptr<f16> -> tensor<64x128x!tt.ptr<f16>>
+    %p2 = tt.addptr %sp2, %off : tensor<64x128x!tt.ptr<f16>>, tensor<64x128xi32>
+    %v2 = tt.load %p2 : tensor<64x128x!tt.ptr<f16>>
+    %sum = arith.addf %v1, %v2 : tensor<64x128xf16>
+    %dp = tt.splat %dst : !tt.ptr<f16> -> tensor<64x128x!tt.ptr<f16>>
+    %pd = tt.addptr %dp, %off : tensor<64x128x!tt.ptr<f16>>, tensor<64x128xi32>
+    tt.store %pd, %sum : tensor<64x128x!tt.ptr<f16>>
+    tt.return
+  }
+}
+)mlir";
+  auto module = mlir::parseSourceString<mlir::ModuleOp>(ir, &context);
+  ASSERT_TRUE(module);
+  auto fn = module->lookupSymbol<mlir::triton::FuncOp>("p0_kernel");
+  ASSERT_TRUE(fn);
+  llvm::SmallVector<mlir::triton::LoadOp, 4> loads;
+  llvm::SmallVector<mlir::triton::StoreOp, 2> stores;
+  fn.walk([&](mlir::triton::LoadOp op) { loads.push_back(op); });
+  fn.walk([&](mlir::triton::StoreOp op) { stores.push_back(op); });
+  ASSERT_EQ(loads.size(), 3u);
+  ASSERT_EQ(stores.size(), 1u);
+
+  const int64_t grid = 448; // 8 logical programs per 56 AIVs
+  const int64_t lps = 8;
+  const int64_t loopIters = 4;
+
+  StagePartition partition;
+  partition.operationOwnershipComplete = true;
+  LogicalStage loopShell =
+      logicalStage("v1_loop", StageCostModelKind::AutoBlockifyLoop);
+  LogicalStage sDot = logicalStage("cube_dot", StageCostModelKind::VectorIssue);
+  sDot.features.hasDot = true;
+  sDot.features.insideAutoBlockifyV1Loop = true;
+  // Stage 2: multi-op (2 Gathers) inside scf.for (iterationCount = 4) alongside
+  // a CV dot stage!
+  LogicalStage sDualGather = logicalStage(
+      "dual_kv_gather", StageCostModelKind::PartialContinuousTileMemory);
+  sDualGather.workload.paysKernelSetup = false;
+  sDualGather.iterationCount = loopIters;
+  sDualGather.features.hasIndirectMemory = true;
+  sDualGather.features.insideAutoBlockifyV1Loop = true;
+  sDualGather.operations = {loads[1].getOperation(), loads[2].getOperation()};
+  // Stage 3: generic computed Scatter Store (value = arith.addf)
+  LogicalStage sScatter = logicalStage(
+      "generic_scatter", StageCostModelKind::PartialContinuousTileMemory);
+  sScatter.workload.paysKernelSetup = false;
+  sScatter.features.hasIndirectMemory = true;
+  sScatter.features.insideAutoBlockifyV1Loop = true;
+  sScatter.operations = {stores[0].getOperation()};
+  partition.stages = {loopShell, sDot, sDualGather, sScatter};
+
+  auto hw = hardwareProfile();
+  hw.target = "Ascend950PR/dav-c310";
+  auto table = StageCostEvaluator().evaluate(partition, hw);
+  ASSERT_TRUE(static_cast<bool>(table)) << llvm::toString(table.takeError());
+  table->logicalProgramCountHint = grid;
+  table->sourceLogicalProgramCountHint = grid;
+  table->physicalCoreCountHint = 56;
+  for (auto &stage : table->stages) {
+    for (int64_t f : {2}) {
+      const bool hasF = llvm::any_of(stage.implementations, [&](const auto &c) {
+        return c.implementation.mode == StageMode::SIMT &&
+               !c.implementation.localScope &&
+               c.implementation.superblockFactor == f;
+      });
+      if (!hasF) {
+        StageImplementationCost extra = stage.implementations.back();
+        extra.implementation = {StageMode::SIMT, f, false, 1};
+        stage.implementations.push_back(extra);
+      }
+    }
+  }
+
+  mlir::ascend::SimdSimtCostModelOptions opts;
+  opts.actualTarget = "Ascend950PR_9579";
+  opts.compileOn91095 = true;
+  opts.logicalProgramCountHint = grid;
+  opts.sourceLogicalProgramCountHint = grid;
+  opts.physicalVectorCoreCountHint = 56;
+
+  auto routes = solveStageRoutes(*table, hw.scopeHandoff);
+  ASSERT_TRUE(static_cast<bool>(routes)) << llvm::toString(routes.takeError());
+  ASSERT_TRUE(mlir::ascend::simt_segments::apply(partition, *table, hw, opts,
+                                                 1000.0, 8, *routes));
+
+  const F1F2LoadShape loadShape{64, 128, 64, 128, 128, 2, 56};
+  const F1StoreShape storeShape{64, 128, 64, 128, 128, 2, 56};
+
+  // Both stages repriced on SIMD despite the presence of a CV dot stage.
+  EXPECT_TRUE(routes->allSimd.diagnostic<bool>(
+      "calibrated_simd_segments_load_applied"));
+  EXPECT_NEAR(routes->allSimd.logicalStageCycles[2],
+              static_cast<double>(lps) * static_cast<double>(loopIters) * 2.0 *
+                  fittedSimdRank2SegmentsLoadSystemCycles(loadShape),
+              1.0e-5);
+  EXPECT_NEAR(routes->allSimd.logicalStageCycles[3],
+              static_cast<double>(lps) *
+                  fittedSimdRank2SegmentsStoreSystemCycles(storeShape),
+              1.0e-5);
+
+  // Both stages repriced on SIMT W=8 F=1 and F=2 (verifying W=8, loop scaling,
+  // multi-op summation, and multi-core F=2 generic Scatter Store!).
+  for (int64_t f : {1, 2}) {
+    const auto &plan = routes->allSimtFactorPlans.at(f);
+    EXPECT_TRUE(plan.diagnostic<bool>("calibrated_simt_segments_applied"))
+        << "W=8 F=" << f;
+    const double loadPerTile =
+        f == 1 ? fittedF1LoadSystemCycles(loadShape, 8)
+               : fittedMultiCoreLoadGroupSystemCycles(loadShape, 8, f) /
+                     static_cast<double>(f);
+    const double storePerTile =
+        f == 1 ? fittedF1StoreSystemCycles(storeShape, 8)
+               : fittedMultiCoreStoreGroupSystemCycles(storeShape, 8, f) /
+                     static_cast<double>(f);
+    EXPECT_NEAR(plan.logicalStageCycles[2],
+                static_cast<double>(lps) * static_cast<double>(loopIters) *
+                    2.0 * loadPerTile,
+                1.0e-5)
+        << "dual_kv_gather W=8 F=" << f;
+    EXPECT_NEAR(plan.logicalStageCycles[3],
+                static_cast<double>(lps) * storePerTile, 1.0e-5)
+        << "generic_scatter W=8 F=" << f;
+  }
 }

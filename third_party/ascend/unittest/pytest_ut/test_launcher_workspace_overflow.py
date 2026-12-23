@@ -84,7 +84,8 @@ def test_workspace_multiplier_uses_the_full_logical_count():
     assert "result.logicalBlocks = blocks;" in header, "logicalBlocks must keep the 64-bit total"
     # workspace sizing has to consume logicalBlocks, otherwise it inherits the
     # 32-bit block_dim limit again.
-    pattern = r"checkedMultiply\(spec\.workspace_size,\s*call->?grid\.logicalBlocks\)"
+    assert "TRITON_NPU_L1_PAIRS ? grid.physicalBlocks : grid.logicalBlocks" in runtime
+    pattern = r"checkedMultiply\(spec\.workspace_size,\s*call(?:->|\.)workspaceBlocks\(\)\)"
     assert re.search(pattern, runtime), "workspace total must be derived from logicalBlocks"
 
 

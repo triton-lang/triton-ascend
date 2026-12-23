@@ -28,6 +28,7 @@ import subprocess
 from typing import Optional
 import functools
 import hashlib
+import importlib.util
 from triton.runtime import _allocation
 from triton.runtime.cache import get_cache_manager
 from triton import knobs
@@ -218,6 +219,8 @@ class NPUUtils(object):
 
 class NPULauncher(object):
 
+    _validate_split_submission = None
+
     def __init__(self, src, metadata):
         self.compile_only = knobs.ascend.compile_only
         self.src = src
@@ -232,7 +235,22 @@ class NPULauncher(object):
         self.launch_spec = make_launch_spec(metadata, npu_utils)
         self._argument_types = argument_types(self.signature, constants)
         runtime, self._runtime_path = get_runtime(npu_utils.get_so_path(), metadata.debug)
-        if self.launch_spec.grid_contract_version:
+        self._so_launcher_path = None
+        self._l1_dispatch = None
+        if self.launch_spec.l1_capacity:
+            from .l1_launch_contract import export_guard_source
+            source = export_guard_source(metadata, constants, self.signature, self.launch_spec.l1_capacity)
+            self._so_launcher_path = export_launcher(self.launch_spec, self._argument_types, self._runtime_path,
+                                                     metadata.debug, l1_source=source)
+            spec = importlib.util.spec_from_file_location("__triton_launcher", self._so_launcher_path)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            native = module.launch
+            self._validate_split_submission = wrap_handle_tensordesc(module.validate_submission, self.signature)
+            if getattr(metadata, "l1_dispatch", None) is not None:
+                from .l1_dispatch import L1Dispatch
+                self._l1_dispatch = L1Dispatch(src, metadata, self._submit, module.validate_submission, self.compile_only)
+        elif self.launch_spec.grid_contract_version:
             capability = getattr(runtime, "capabilities", lambda: {})()
             if capability.get("program_grid_contract", 0) < 3 or capability.get("launch_spec", 0) < 2:
                 error = NotImplementedError("NATIVE_ABI_MISMATCH")
@@ -244,7 +262,12 @@ class NPULauncher(object):
         self.profile_scratch_size = int(getattr(metadata, "profile_scratch_size", 0) or 0)
         self.profile_scratch_align = int(getattr(metadata, "profile_scratch_align", 128) or 128)
         self.launch = wrap_handle_tensordesc(native, self.signature, bool(self.profile_scratch_size))
-        self._so_launcher_path = None
+
+    def get_l1_dispatch_descriptor(self, function):
+        if self._l1_dispatch is None:
+            raise RuntimeError("kernel has no dual-artifact dispatch")
+        from .l1_c_dispatch import export
+        return export(self._l1_dispatch, self.so_launcher_path, function)
 
     def _make_launcher_stub_path(self):
         return export_launcher(self.launch_spec, self._argument_types, self._runtime_path, self.metadata.debug)
@@ -265,6 +288,13 @@ class NPULauncher(object):
             print("[INFO]: skip running kernel")
             print(f"[INFO]: The compiled kernel cache is in {cache_manager.cache_dir}")
             return
+        if self._l1_dispatch is not None:
+            return self._l1_dispatch(*args, **kwargs)
+        if self.profile_scratch_size and self._validate_split_submission is not None:
+            self._validate_split_submission(*args)
+        return self._submit(*args, **kwargs)
+
+    def _submit(self, *args, **kwargs):
         # A cached kernel can outlive the Proton hook that saw it load.
         if self._proton_collection is not None and args[6] is not None:
             args[6]._proton_collection = self._proton_collection

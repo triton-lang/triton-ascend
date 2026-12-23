@@ -45,6 +45,9 @@ CONSTEXPR, POINTER, I8, I16, I32, I64, U8, U16, U32, U64, F32, F64, F16, BF16 = 
 FFTS, PURE_SIMT, TASKQUEUE, AUTO_MAP, GRID_WARNING, COALESCE_CEIL, DYNAMIC_SHARED, DEVICE_PRINT, IAT, PTSM, DOT_ROW, IAT64, ATOMIC_REMOVE = (
     1 << i for i in range(13))
 
+L1_PAIRS = 1 << 13
+L1_ADAPTIVE = 1 << 14
+
 _KINDS = {
     "constexpr": CONSTEXPR,
     "i1": I32,
@@ -103,9 +106,12 @@ class LaunchSpec:
     batch_factor: int = 1
 
     profile_scratch_size: int = 0
+    # Full effective MIX capacity is bound by the generated submission guard.
+    l1_capacity: int = 0
 
     def as_dict(self):
         result = asdict(self)
+        result.pop("l1_capacity")
         if not self.grid_contract_version:
             for key in ("grid_contract_version", "batch_axis", "batch_factor"):
                 result.pop(key)
@@ -210,6 +216,21 @@ def make_launch_spec(metadata, npu_utils):
         if candidate in (1, 2, 3, 4):
             task_type = candidate
     physical = npu_utils.get_aivector_core_num() if metadata.mix_mode == "aiv" else npu_utils.get_aicore_num()
+    from .l1_launch_contract import SPLIT_KIND, validate_launch_metadata
+    validate_launch_metadata(metadata, coalesce_factor)
+    l1_capacity = 0
+    if getattr(metadata, "l1_program_split_kind", None) == SPLIT_KIND:
+        if transforms is not None:
+            raise RuntimeError("New-L1 launch contract cannot be combined with program-grid transforms")
+        mapping = metadata.l1_program_split_runtime_contract["launch"]
+        l1_capacity = npu_utils.get_aicore_num()
+        flags = (flags & ~AUTO_MAP) | L1_PAIRS
+        if mapping["distribution"] in ("adaptive", "resident_adaptive"):
+            flags |= L1_ADAPTIVE
+            l1_capacity = min(l1_capacity, npu_utils.get_aivector_core_num() // 2)
+        if not 0 < l1_capacity <= (1 << 31) - 1:
+            raise RuntimeError("invalid physical MIX core limit")
+        physical = min(l1_capacity, mapping.get("resident_stride", l1_capacity))
     batch = transforms if transforms is not None and transforms["version"] == 3 else None
     return LaunchSpec(
         profile_scratch_size=int(getattr(metadata, "profile_scratch_size", 0) or 0),
@@ -217,6 +238,7 @@ def make_launch_spec(metadata, npu_utils):
         batch_axis=batch["transforms"][0]["axis"] if batch else -1,
         batch_factor=batch["transforms"][0]["factor"] if batch else 1,
         flags=flags,
+        l1_capacity=l1_capacity,
         workspace_size=max(int(getattr(metadata, "workspace_size", 0)), 0),
         ordered_locks=ordered,
         unordered_locks=unordered,
@@ -252,17 +274,20 @@ def _expand_signature(sig, constants=(), path=()):
     return [sig]
 
 
-def argument_types(signature, constants=()):
+def expanded_argument_types(signature, constants=()):
     # Constants refer to original argument paths, before descriptor expansion
     # and tuple flattening. They can fold values whose signature remains typed.
     constant_paths = {key if isinstance(key, tuple) else (key, ) for key in constants}
+    return [ty for index, sig in signature.items() for ty in _expand_signature(sig, constant_paths, (index, ))]
+
+
+def argument_types(signature, constants=()):
     result = []
-    for index, sig in signature.items():
-        for ty in _expand_signature(sig, constant_paths, (index, )):
-            if ty.startswith("*"):
-                result.append((POINTER, utils.convert_sigtype_to_int(ty[1:].removeprefix("k"))))
-            else:
-                result.append((_KINDS[ty], -1))
+    for ty in expanded_argument_types(signature, constants):
+        if ty.startswith("*"):
+            result.append((POINTER, utils.convert_sigtype_to_int(ty[1:].removeprefix("k"))))
+        else:
+            result.append((_KINDS[ty], -1))
     return result
 
 
@@ -385,10 +410,12 @@ def get_runtime(npu_utils_path, debug=False):
     return _load_runtime(path), path
 
 
-def export_launcher(spec, types, runtime_path, debug=False):
+def export_launcher(spec, types, runtime_path, debug=False, *, l1_source=None):
     """Bind the legacy C ABI using constants and a fixed export adapter."""
     if spec.grid_contract_version:
         raise RuntimeError("guarded block batching bundles require baseline export")
+    if spec.l1_capacity and l1_source is None:
+        raise RuntimeError("this export requires the New-L1 launch contract and argument signature")
     fields = ", ".join(str(value) for value in spec.as_dict().values())
     initializers = ", ".join(f"{{{kind}, {dtype}}}" for kind, dtype in types) or "{0, -1}"
     config = (f"#define TRITON_EXPORT_RUNTIME_PATH {json.dumps(runtime_path)}\n"
@@ -399,6 +426,9 @@ def export_launcher(spec, types, runtime_path, debug=False):
     sources = {name: native[name] for name in ("launcher_abi.h", "launcher_cache.h")}
     export_source = str(Path(__file__).with_name("launcher_src") / "launcher_export.cpp")
     sources["launcher_export.cpp"] = Path(export_source).read_text()
+    if l1_source is not None:
+        config += "#define TRITON_L1_GUARDED_EXPORT\n"
+        sources["launcher_l1.h"] = l1_source
     sources["launcher_export_config.h"] = config
     return _build_shared("launcher_export", sources, debug)
 

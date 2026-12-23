@@ -1,4 +1,5 @@
 #include "mlir/Bytecode/BytecodeWriter.h"
+#include "ascend/include/L1SoftwarePrefetchPasses/Passes.h"
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
@@ -405,6 +406,14 @@ void init_triton_ascend_passes_ttir(py::module &&m) {
       py::arg("mapping_l0c_capacity_bytes") = 0,
       py::arg("l0_safety_percent") = 80, py::arg("core_num") = 0,
       py::arg("compile_on_910_95") = false);
+
+  // Materialize the caller promise only; semantic recognition stays in IR-Dev.
+  m.def("add_l1_prefetch_attach_noalias", [](mlir::PassManager &pm,
+                                         unsigned onlyArgumentCount) {
+    L1PrefetchAttachNoaliasOptions options;
+    options.onlyArgumentCount = onlyArgumentCount;
+    pm.addPass(mlir::triton::createL1PrefetchAttachNoaliasPass(options));
+  });
 
   m.def("set_buffer_count", [](mlir::ModuleOp &module, const std::string &type,
                                int count) {

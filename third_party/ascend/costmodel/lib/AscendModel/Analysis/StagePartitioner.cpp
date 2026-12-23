@@ -3064,16 +3064,21 @@ describeMemoryAccess(Operation *operation, Value pointer, Type valueType,
       access.isDynamicMask = true;
     }
     // Detect discrete / non-interval mask (e.g. `(c % 2) == 0` or `(c & 1) ==
-    // 0`)
+    // 0`). Use a visited set to avoid redundant DAG traversal and stop at
+    // `tt.splat` because scalar modulo splatted to a uniform predicate does not
+    // create element-wise discrete holes.
     {
+      llvm::SmallPtrSet<Operation *, 16> discreteVisited;
       std::function<bool(Value, unsigned)> hasDiscreteOp =
           [&](Value v, unsigned depth) -> bool {
         if (!v || depth > 12 || !isa<RankedTensorType>(v.getType()))
           return false;
         Operation *def = v.getDefiningOp();
-        if (!def)
+        if (!def || !discreteVisited.insert(def).second)
           return false;
         llvm::StringRef nm = def->getName().getStringRef();
+        if (nm == "tt.splat")
+          return false;
         if (nm == "arith.remsi" || nm == "arith.remui")
           return true;
         if (nm == "arith.andi") {
@@ -3090,8 +3095,11 @@ describeMemoryAccess(Operation *operation, Value pointer, Type valueType,
       // Detect whether a 2D+ mask constrains the innermost (column) axis.
       // Outer-only guards (e.g. `row < rows` broadcast across the inner axis)
       // leave every active row full-width and do not emit per-row partial
-      // fills.
+      // fills. Conservatively treat `tt.trans`/`tt.reshape` as inner-varying
+      // since axis permutations or flattens may map non-trivial axes into the
+      // innermost dimension.
       if (access.shape.size() >= 2) {
+        llvm::SmallPtrSet<Operation *, 16> innerVisited;
         std::function<bool(Value, unsigned)> variesAlongInner =
             [&](Value v, unsigned depth) -> bool {
           if (!v || depth > 12)
@@ -3100,10 +3108,10 @@ describeMemoryAccess(Operation *operation, Value pointer, Type valueType,
           if (!ty)
             return false;
           Operation *def = v.getDefiningOp();
-          if (!def)
+          if (!def || !innerVisited.insert(def).second)
             return false;
           llvm::StringRef nm = def->getName().getStringRef();
-          if (nm == "tt.make_range")
+          if (nm == "tt.make_range" || nm == "tt.trans" || nm == "tt.reshape")
             return true;
           if (nm == "tt.splat")
             return false;

@@ -212,6 +212,14 @@ public:
     double hotMode2LoadScale = 0.85;
   };
 
+  struct SimtDiscreteLoadHotParams {
+    double floorUs = 0.205;
+    double baseUs = 0.095;
+    double cActELoUs = 0.020;
+    double cActEHiUs = 0.017;
+    double cL128OverSqrtWUs = 0.0045;
+  };
+
   struct SimtParams {
     SimtStore1DParams store1DEbLe2;
     SimtStore1DParams store1DEbGe4;
@@ -221,6 +229,7 @@ public:
     SimtLoad1DHotParams load1DHot;
     SimtLoad2DHotParams load2DHot;
     SimtStoreHotParams storeHot;
+    SimtDiscreteLoadHotParams discreteLoadHot;
     double wfRegSpillSlope = 1.15;
     double hotScaleLoad = 0.50;
     double hotScaleStore = 1.00;
@@ -269,6 +278,8 @@ public:
   SimtParams simt;
   StageOverlapParams stageOverlap;
   SystemParams system;
+
+  bool isValid() const;
 
   static llvm::Expected<std::shared_ptr<const StridedMemoryParameters>>
   load(llvm::StringRef path);

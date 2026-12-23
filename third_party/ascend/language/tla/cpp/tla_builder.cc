@@ -546,6 +546,31 @@ SmallVector<Value> zeroIndices(TLABuilder &self, Value memref) {
   return SmallVector<Value>(cast<MemRefType>(memref.getType()).getRank(), zero);
 }
 
+Value createScalarAtomic(TLABuilder &self, const std::string &kind, Value dest,
+                         const std::vector<Value> &values, bool isUnsigned) {
+  auto indices = zeroIndices(self, dest);
+  if (kind == "cas") {
+    if (values.size() != 2)
+      throw std::invalid_argument("atomic_cas requires 2 scalar operands");
+    return self.create<hivm::ScalarAtomicCasOp>(dest, values[0], values[1],
+                                                indices);
+  }
+  if (values.size() != 1)
+    throw std::invalid_argument("atomic_" + kind +
+                                " requires 1 scalar operand");
+  Value val = values.front();
+  if (kind == "xchg")
+    return self.create<hivm::ScalarAtomicXchgOp>(dest, val, indices,
+                                                 isUnsigned);
+  if (kind == "add")
+    return self.create<hivm::ScalarAtomicAddOp>(dest, val, indices, isUnsigned);
+  if (kind == "max")
+    return self.create<hivm::ScalarAtomicMaxOp>(dest, val, indices, isUnsigned);
+  if (kind == "min")
+    return self.create<hivm::ScalarAtomicMinOp>(dest, val, indices, isUnsigned);
+  throw std::invalid_argument("unsupported scalar atomic kind: " + kind);
+}
+
 struct TLAKernelFeatures {
   bool hasIntraCoreSync = false;
   bool hasCrossCoreSync = false;
@@ -1710,6 +1735,7 @@ void init_tla_builder(py::module &&m) {
                                                      ValueRange{source})
                  .getResult(0);
            })
+      .def("create_tla_atomic", &createScalarAtomic)
       .def("create_tla_load_scalar",
            [](TLABuilder &self, Value source, bool bypassDCache) -> Value {
              auto indices = zeroIndices(self, source);

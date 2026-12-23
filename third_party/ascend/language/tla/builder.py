@@ -62,6 +62,7 @@ def setup_unified_builder(main_builder, ascend_builder):
         'create_tla_alloc',
         'create_tla_reinterpret',
         'create_tla_load_scalar',
+        'create_tla_atomic',
         'create_tla_store_scalar',
         'create_tla_pipeline',
         'create_tla_stage',

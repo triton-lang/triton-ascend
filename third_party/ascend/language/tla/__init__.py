@@ -77,6 +77,7 @@ from .core import AddressSpace, buffer, buffer_type, vector, vector_type
 from .scope import pipeline, scope
 from . import simt
 from .alloc import alloc, reinterpret
+from .atomic import atomic_cas, atomic_xchg, atomic_add, atomic_max, atomic_min
 from .fill import fill
 from .sort import vbs32, merge_sort, sort_pairs
 from .dma import (
@@ -157,6 +158,11 @@ def jit(fn=None, **kwargs):
 
 
 __all__ = [
+    "atomic_cas",
+    "atomic_xchg",
+    "atomic_add",
+    "atomic_max",
+    "atomic_min",
     # scalar dtypes (shared with triton.language)
     "bfloat16",
     "dtype",

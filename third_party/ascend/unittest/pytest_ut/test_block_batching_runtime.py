@@ -7,11 +7,11 @@ import pytest
 import ast
 import hashlib
 import sys
-import shutil
-import subprocess
 import unittest
 from block_batching_test_utils import batching, bundle_environment, guard_module, PACKAGE, worker_module, assign_npu  # noqa: F401 - pytest fixtures
+from block_batching_test_utils import packaged_source
 from collections import namedtuple
+from contextlib import ExitStack
 from contextvars import ContextVar
 from pathlib import Path
 from types import SimpleNamespace, ModuleType
@@ -320,17 +320,10 @@ def test_cv_effect_proof_keeps_both_reduction_axes_and_padding(version):
 def packaged_entries(tmp_path_factory):
     root = Path(__file__).resolve().parents[4]
     staging = tmp_path_factory.mktemp('bundle-hook')
-    files = ('python/triton/compiler/compiler.py', 'python/triton/runtime/jit.py')
-    for name in files:
-        out = staging / name
-        out.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(root / name, out)
-    # CI can run from the already-patched worktree. Otherwise apply the same
-    # distribution patch as the package build, restricted to the two inputs.
-    if 'def _compile(' not in (staging / files[0]).read_text():
-        patch = root / 'third_party/ascend/patch/triton-ascend-3.9.0.patch'
-        subprocess.run(['git', 'apply', *('--include=' + f for f in files), str(patch)], cwd=staging, check=True)
-    compiler, jit = [ast.parse((staging / name).read_text()) for name in files]
+    # Upstream also defines _compile, so look for the Ascend listener instead.
+    compiler_path = packaged_source(staging, 'python/triton/compiler/compiler.py', 'def _compilation_listener_scope(')
+    jit_path = packaged_source(staging, 'python/triton/runtime/jit.py', 'def _run_jit_tail(')
+    compiler, jit = ast.parse(compiler_path.read_text()), ast.parse(jit_path.read_text())
     entry = next(n for n in compiler.body if isinstance(n, ast.FunctionDef) and n.name == 'compile')
     jit_cls = next(n for n in jit.body if isinstance(n, ast.ClassDef) and n.name == 'JITFunction')
     do_compile = next(n for n in jit_cls.body if isinstance(n, ast.FunctionDef) and n.name == '_do_compile')
@@ -342,8 +335,7 @@ def packaged_entries(tmp_path_factory):
         exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), 'exec'), namespace)
         return namespace[node.name]
 
-    return (lambda scope: bind(entry, staging / files[0], scope),
-            lambda scope: bind(do_compile, staging / files[1], scope),
+    return (lambda scope: bind(entry, compiler_path, scope), lambda scope: bind(do_compile, jit_path, scope),
             bind(cache_key, cache_path, {'triton_key': lambda: 'host-test-installation'}))
 
 
@@ -376,8 +368,10 @@ def boundary(packaged_entries, bundle_environment, monkeypatch):  # noqa: F811
     groups = {}
     candidates = []
 
-    def single(src, selected_target, options, env):
+    def single(src, selected_target, options, env, build_stack=None):
         assert selected_target is target
+        if build_stack is not None:
+            assert isinstance(build_stack, ExitStack)
         environment = current if env is None else env
         normalized = backend.parse_options(dict(options))
         key = cache_key(src, backend, normalized, environment)
@@ -393,7 +387,7 @@ def boundary(packaged_entries, bundle_environment, monkeypatch):  # noqa: F811
 
     monkeypatch.setattr(worker.CandidateCompiler, 'compile', observe_candidate)
     compile_fn = public(
-        dict(make_backend=lambda _: backend, GPUTarget=object, _compile=single,
+        dict(make_backend=lambda _: backend, GPUTarget=object, _compile=single, ExitStack=ExitStack,
              get_cache_invalidating_env_vars=lambda: dict(current),
              driver=SimpleNamespace(active=SimpleNamespace(get_current_target=lambda: target))))
     return SimpleNamespace(compile=compile_fn, jit=jit, cache_key=cache_key, backend=backend, target=target, src=source,
@@ -401,10 +395,6 @@ def boundary(packaged_entries, bundle_environment, monkeypatch):  # noqa: F811
 
 
 @pytest.mark.parametrize('submitted', [{}, {'COMPILER_ENV': 'submitted', 'CUSTOM_ENV': 'caller-only'}])
-@pytest.mark.skip(
-    reason=
-    "1221 sync leftover: compiler.py copy used by fixture misses ExitStack import; deferred JIT unpack expects 3 values"
-)
 def test_cold_and_cached_baseline_prove_exact_environment(boundary, submitted):
     b = boundary
     standard = b.compile(b.src, options={'block_batching_factor': 1, 'block_batching_axis': -1}, _env_vars=submitted)
@@ -419,10 +409,6 @@ def test_cold_and_cached_baseline_prove_exact_environment(boundary, submitted):
 
 
 @pytest.mark.parametrize('submitted', [None, {}, {'TRITON_ENABLE_ASAN': '1', 'CUSTOM_ENV': 'caller'}])
-@pytest.mark.skip(
-    reason=
-    "1221 sync leftover: compiler.py copy used by fixture misses ExitStack import; deferred JIT unpack expects 3 values"
-)
 def test_auto_hook_freezes_the_same_environment_for_selection_and_f1(boundary, submitted):
     b = boundary
     opts = {'block_batching_factor': 1, 'block_batching_axis': -1}
@@ -441,10 +427,6 @@ def test_auto_hook_freezes_the_same_environment_for_selection_and_f1(boundary, s
     assert actual.hash == standard.hash and actual.metadata == standard.metadata
 
 
-@pytest.mark.skip(
-    reason=
-    "1221 sync leftover: compiler.py copy used by fixture misses ExitStack import; deferred JIT unpack expects 3 values"
-)
 def test_unprovable_environment_falls_back_without_compiling_candidate(boundary):
     b = boundary
     result = b.compile(b.src, options={'block_batching_factor': 4}, _env_vars={'mixedCase': 'unprovable'})
@@ -453,10 +435,6 @@ def test_unprovable_environment_falls_back_without_compiling_candidate(boundary)
     assert b.candidates == []
 
 
-@pytest.mark.skip(
-    reason=
-    "1221 sync leftover: compiler.py copy used by fixture misses ExitStack import; deferred JIT unpack expects 3 values"
-)
 def test_mismatched_baseline_identity_is_an_error(boundary):
     b = boundary
     opts = {'block_batching_factor': 1, 'block_batching_axis': -1}
@@ -467,14 +445,11 @@ def test_mismatched_baseline_identity_is_an_error(boundary):
     assert (caught.value.kind, caught.value.stage) == ('InvalidArtifact', 'bind')
 
 
-@pytest.mark.skip(
-    reason=
-    "1221 sync leftover: compiler.py copy used by fixture misses ExitStack import; deferred JIT unpack expects 3 values"
-)
 def test_deferred_jit_uses_submission_environment_for_baseline_and_candidate(boundary):
     b = boundary
     submitted = dict(b.current)
-    submit = Mock(return_value='pending')
+    pending = object()
+    submit = Mock(return_value=pending)
     cache = {}
     kernel = SimpleNamespace(device_caches={0: (cache, {}, b.target, b.backend, None)}, _call_hook=lambda *args: False,
                              ASTSource=lambda *args: b.src, compile=b.compile)
@@ -484,12 +459,19 @@ def test_deferred_jit_uses_submission_environment_for_baseline_and_candidate(bou
         dict(knobs=SimpleNamespace(runtime=SimpleNamespace(jit_cache_hook=None, jit_post_compile_hook=None)),
              _async_compile=SimpleNamespace(active_mode=active),
              get_cache_invalidating_env_vars=lambda: dict(b.current), get_cache_key=b.cache_key))
-    assert run(kernel, 'jit-key', {}, 0, {}, options, {}, False) == 'pending'
-    key, deferred, finalize = submit.call_args.args
+    assert run(kernel, 'jit-key', {}, 0, {}, options, {}, False) is pending
+    submit.assert_called_once()
+    key, deferred, finalize, *cleanup = submit.call_args.args
     assert key == b.cache_key(b.src, b.backend, options, submitted)
+    # Older JITs cache only the final result. Newer JITs install a pending
+    # entry and submit its cleanup callback alongside the finalizer.
+    assert cache == ({'jit-key': pending} if cleanup else {})
     b.current.clear()
     result = deferred()
     finalize(result)
+    if cleanup:
+        remove_pending, = cleanup
+        remove_pending(pending)
     assert result.metadata.COMPILER_ENV == 'current'
     assert b.candidates == [(result.hash, submitted)] and cache == {'jit-key': result}
 

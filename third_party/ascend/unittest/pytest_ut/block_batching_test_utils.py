@@ -1,6 +1,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Shared fixtures for host contracts, native IR and device correctness."""
 import importlib
+import subprocess
 import sys
 import types
 import pytest
@@ -25,6 +26,23 @@ worker_module = importlib.import_module(PACKAGE + ".block_batching_worker")
 batching = importlib.import_module(PACKAGE + ".block_batching")
 
 check_guard = guard_module.check_guard
+
+
+def packaged_source(staging, relative, marker):
+    """Use the packaged Ascend source or prepare a copy in the test directory."""
+    root = Path(__file__).resolve().parents[4]
+    source = root / relative
+    text = source.read_text()
+    if marker in text:
+        return source
+
+    path = staging / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    version = (root / 'version.txt').read_text().strip()
+    patch = root / 'third_party/ascend/patch' / f'triton-ascend-{version}.patch'
+    subprocess.run(['git', 'apply', '--include=' + relative, str(patch)], cwd=staging, check=True)
+    return path
 
 
 def arg(index, bits=64):

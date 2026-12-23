@@ -5342,7 +5342,7 @@ static llvm::Expected<StageCostModelSummary> evaluateStageModel(
                                 ? profile.kernelTiming.boundarySystemCycles(
                                       route, plan.routeSuperblockFactor,
                                       plan.runtimePhysicalProgramCount)
-                                : routeFixedCost(profile, route, *costTable,
+                                : routeFixedCost(profile, route, *routes,
                                                  plan, kernelArgumentCount)
                                       .fixed;
       plan.totalCycles = std::max(0.0, *target - fixed);

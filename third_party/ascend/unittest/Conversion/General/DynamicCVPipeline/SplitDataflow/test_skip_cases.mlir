@@ -15,7 +15,7 @@ func.func @test_scf_if_with_linalg_reduce(%input : tensor<16x16xf32>, %init : te
     %val = tensor.extract %reduced[%c0] : tensor<16xf32>
     %cond = arith.cmpf ogt, %val, %zero : f32
 
-    // CHECK: [analyze-cube-control-flow-input-chain] Fallback reason: incompatible upstream op for control flow: {{.*}} = linalg.reduce
+    // CHECK: [analyze-cube-control-flow-input-chain] Fallback reason: incompatible upstream op for control flow: {{.*}} = tensor.extract
     scf.if %cond {
       // some body
     }
@@ -37,7 +37,7 @@ func.func @test_scf_for_with_tensor_select(%cond : i1, %t1 : tensor<16xindex>, %
     %ub = tensor.extract %select_tensor[%c0] : tensor<16xindex>
     %lb = arith.constant 0 : index
 
-    // CHECK: [analyze-cube-control-flow-input-chain] Fallback reason: incompatible upstream op for control flow: {{.*}} = arith.select
+    // CHECK: [analyze-cube-control-flow-input-chain] Fallback reason: incompatible upstream op for control flow: {{.*}} = tensor.extract
     scf.for %i = %lb to %ub step %step {
       // some body
     }
@@ -58,13 +58,48 @@ func.func @test_scf_while_with_tensor_floor(%input : tensor<16xf32>, %c0 : index
     %floor_tensor = math.floor %input : tensor<16xf32>
     %init_val = tensor.extract %floor_tensor[%c0] : tensor<16xf32>
 
-    // CHECK: [analyze-cube-control-flow-input-chain] Fallback reason: incompatible upstream op for control flow: {{.*}} = math.floor
+    // CHECK: [analyze-cube-control-flow-input-chain] Fallback reason: incompatible upstream op for control flow: {{.*}} = tensor.extract
     %result = scf.while (%arg = %init_val) : (f32) -> f32 {
       %cond = arith.constant true
       scf.condition(%cond) %arg : f32
     } do {
     ^bb0(%arg2: f32):
       scf.yield %arg2 : f32
+    }
+    scope.return
+  } {hivm.tcore_type = #hivm.tcore_type<CUBE>}
+  return
+}
+
+// -----
+
+// ============================================================================
+// Scenario 7: Fallback case for an scf.while whose loop-carried (yielded)
+// value is produced by a tensor.extract.
+//
+// This mirrors the CUBE-scope scf.while of
+// while.mlir:263 (`scf.yield %extracted : f32`): the yielded scalar comes from
+// a `tensor.insert -> arith.subf -> tensor.extract` chain (plus a
+// linalg.fill).  The tensor.extract in the yield's defining chain cannot be
+// recomputed on CUBE, so backtracking the yield's defining chain must trigger
+// fallback.
+// ============================================================================
+
+func.func @test_scf_while_with_yield_tensor_extract(%init : f32, %t : tensor<1xf32>, %c0 : index) {
+  scope.scope : () -> () {
+    %one = arith.constant 1.000000e+00 : f32
+    %filled = linalg.fill ins(%one : f32) outs(%t : tensor<1xf32>) -> tensor<1xf32>
+
+    // CHECK: [analyze-cube-control-flow-input-chain] Fallback reason: incompatible upstream op for control flow: {{.*}} = tensor.extract
+    %result = scf.while (%arg = %init) : (f32) -> f32 {
+      %cond = arith.cmpf ogt, %arg, %one : f32
+      scf.condition(%cond) %arg : f32
+    } do {
+    ^bb0(%arg2: f32):
+      %inserted = tensor.insert %arg2 into %t[%c0] : tensor<1xf32>
+      %sub = arith.subf %inserted, %filled : tensor<1xf32>
+      %extracted = tensor.extract %sub[%c0] : tensor<1xf32>
+      scf.yield %extracted : f32
     }
     scope.return
   } {hivm.tcore_type = #hivm.tcore_type<CUBE>}

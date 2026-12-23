@@ -12,7 +12,13 @@ def TritonToStructured : Pass<"triton-to-structured", "mlir::ModuleOp"> {
             "If enabled, select will perform a fallback conversion when mask matching fails.">,
         Option<"optimizeDynamicOffset", "optimize-dynamic-offset",
             "bool", /*default*/"false",
-            "Enable dynamic offset feature">
+            "Enable dynamic offset feature">,
+        Option<"compileOn91095", "compile-on-910-95",
+            "bool", /*default*/"false",
+            "Use register-based target constraints when rewriting memory accesses.">,
+        Option<"forceExplicitLoadTranspose", "force-explicit-load-transpose",
+            "bool", /*default*/"false",
+            "Force an explicit restoring transpose for eligible ordinary loads when compile-on-910-95 is set.">
     ];
 }
 

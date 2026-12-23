@@ -154,7 +154,7 @@ def test_zero_stride_make_block_ptr_load():
     _check_close(out_kernel, out_ref, "load")
 
 
-@pytest.mark.skip(reason="waiting for fix")
+@pytest.mark.skip(reason="block pointer API removed upstream (9debefe441); use the tensor descriptor API")
 def test_zero_stride_make_block_ptr_store():
 
     BLOCK_M, BLOCK_N, BLOCK_K = 4, 16, 16
@@ -170,7 +170,7 @@ def test_zero_stride_make_block_ptr_store():
     _check_close(sink, sink_ref, "store")
 
 
-@pytest.mark.skip(reason="waiting for fix")
+@pytest.mark.skip(reason="block pointer API removed upstream (9debefe441); use the tensor descriptor API")
 def test_zero_stride_make_block_ptr_advance():
 
     BLOCK_M, BLOCK_N, BLOCK_K = 4, 16, 16

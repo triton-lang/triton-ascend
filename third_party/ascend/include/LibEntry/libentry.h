@@ -29,10 +29,11 @@
 #include <unordered_set>
 #include <vector>
 
-#include <pybind11/pybind11.h>
-#include <pybind11/stl.h>
+#include <nanobind/nanobind.h>
+#include <nanobind/stl/string.h>
+#include <nanobind/stl/unordered_set.h>
 
-namespace py = pybind11;
+namespace py = nanobind;
 
 using KeyType = py::tuple;
 
@@ -62,7 +63,7 @@ private:
 
 } // namespace libentry
 
-PYBIND11_MODULE(libentryC, m) {
+NB_MODULE(libentryC, m) {
   py::class_<libentry::ArgProcessor>(m, "ArgProcessor")
       .def(py::init<int>())
       .def("classify_arguments", &libentry::ArgProcessor::classifyArguments,

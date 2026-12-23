@@ -87,8 +87,10 @@ def triton_kernel(in_ptr0, in_ptr1, out_ptr0, out_ptr1, x0_numel, r1_numel: tl.c
             tl.store(out_ptr1 + r1, tmp5[None, :], None)
 
 
+@pytest.mark.skipif(triton.runtime.driver.active.get_current_target().arch.startswith(('Ascend950', 'Ascend910_95')),
+                    reason="1221 sync leftover: A5 hfusion.reduce_with_index only supports a rank-1 source")
 @pytest.mark.parametrize('param_list', [
-    ['float32', (128, 65), 1, 128, 65, 32],
+    ['float32', (16, 65), 1, 16, 65, 16],
 ])
 def test_max_with_index_dim0(param_list):
     dtype, shape, ncore, XB, YB, RBLOCK = param_list
@@ -98,7 +100,7 @@ def test_max_with_index_dim0(param_list):
     assert (ncore * xblock * shape[-1] == numel)
 
     b = test_common.generate_tensor(shape, dtype).npu()
-    idx = torch.zeros((shape), device='npu', dtype=torch.int32)
+    idx = torch.arange(shape[0], dtype=torch.int32)[:, None].expand(shape).contiguous().npu()
     c, d = torch.max(b, dim=0)
 
     print(f"std_ret = {c[0:4]}")

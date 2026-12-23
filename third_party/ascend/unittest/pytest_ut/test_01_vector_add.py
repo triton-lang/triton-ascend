@@ -28,6 +28,7 @@ import torch_npu
 
 import triton
 import triton.language as tl
+import pytest
 
 
 @triton.jit

@@ -23,8 +23,7 @@ def zj_fa_fwd_pattern(in_ptr0, in_ptr1, out_ptr, M, K, N, MBLOCK: tl.constexpr, 
     tl.store(c_ptr, c, boundary_check=(0, 1))
 
 
-@pytest.mark.skip(
-    reason="Transposed flattened store support reverted; to be re-enabled after follow-up design analysis")
+@pytest.mark.skip(reason="block pointer API removed upstream (9debefe441); use the tensor descriptor API")
 def test_permute_boundary_check():
     M = 8
     K = 3

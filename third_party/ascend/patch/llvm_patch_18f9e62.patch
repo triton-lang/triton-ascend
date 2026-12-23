@@ -1,5 +1,5 @@
 diff --git a/mlir/include/mlir/Dialect/Arith/IR/ArithOps.td b/mlir/include/mlir/Dialect/Arith/IR/ArithOps.td
-index 219fb12ab4ed1..929a547441fe5 100644
+index 219fb12ab4ed..929a547441fe 100644
 --- a/mlir/include/mlir/Dialect/Arith/IR/ArithOps.td
 +++ b/mlir/include/mlir/Dialect/Arith/IR/ArithOps.td
 @@ -123,9 +123,9 @@ class Arith_FloatBinaryOpWithRoundingMode<string mnemonic,
@@ -79,7 +79,7 @@ index 219fb12ab4ed1..929a547441fe5 100644
    let hasCanonicalizer = 1;
  }
 diff --git a/mlir/include/mlir/Dialect/Bufferization/IR/Bufferization.h b/mlir/include/mlir/Dialect/Bufferization/IR/Bufferization.h
-index 3d0fcde58fda2..667527afcca26 100644
+index 3d0fcde58fda..667527afcca2 100644
 --- a/mlir/include/mlir/Dialect/Bufferization/IR/Bufferization.h
 +++ b/mlir/include/mlir/Dialect/Bufferization/IR/Bufferization.h
 @@ -56,6 +56,12 @@ LogicalResult foldToBufferToTensorPair(RewriterBase &rewriter,
@@ -96,17 +96,18 @@ index 3d0fcde58fda2..667527afcca26 100644
  /// pattern set to make them available to other passes (such as
  /// BufferDeallocationSimplification).
 diff --git a/mlir/include/mlir/Dialect/Bufferization/IR/BufferizationOps.td b/mlir/include/mlir/Dialect/Bufferization/IR/BufferizationOps.td
-index 30317c2d7fd4d..fa307f9e712d2 100644
+index 30317c2d7fd4..ece3f5fd1f8d 100644
 --- a/mlir/include/mlir/Dialect/Bufferization/IR/BufferizationOps.td
 +++ b/mlir/include/mlir/Dialect/Bufferization/IR/BufferizationOps.td
-@@ -12,5 +12,6 @@ include "mlir/Dialect/Bufferization/IR/BufferizationTypeInterfaces.td"
+@@ -11,6 +11,7 @@
+ 
  include "mlir/Dialect/Bufferization/IR/AllocationOpInterface.td"
  include "mlir/Dialect/Bufferization/IR/BufferViewFlowOpInterface.td"
 +include "mlir/Dialect/Bufferization/IR/BufferizableOpInterface.td"
  include "mlir/Dialect/Bufferization/IR/BufferizationTypeInterfaces.td"
  include "mlir/Dialect/Bufferization/IR/BufferizationBase.td"
  include "mlir/Interfaces/DestinationStyleOpInterface.td"
-@@ -398,13 +398,85 @@ def Bufferization_ToTensorOp : Bufferization_Op<"to_tensor", [
+@@ -398,13 +399,85 @@ def Bufferization_ToTensorOp : Bufferization_Op<"to_tensor", [
      }
    }];
  
@@ -196,7 +197,7 @@ index 30317c2d7fd4d..fa307f9e712d2 100644
  
  
 diff --git a/mlir/include/mlir/Dialect/ControlFlow/IR/ControlFlowOps.td b/mlir/include/mlir/Dialect/ControlFlow/IR/ControlFlowOps.td
-index 329814dd11184..fb971b067abf7 100644
+index 329814dd1118..fb971b067abf 100644
 --- a/mlir/include/mlir/Dialect/ControlFlow/IR/ControlFlowOps.td
 +++ b/mlir/include/mlir/Dialect/ControlFlow/IR/ControlFlowOps.td
 @@ -227,12 +227,7 @@ def CondBranchOp
@@ -214,7 +215,7 @@ index 329814dd11184..fb971b067abf7 100644
  
  //===----------------------------------------------------------------------===//
 diff --git a/mlir/include/mlir/Dialect/Func/IR/FuncOps.td b/mlir/include/mlir/Dialect/Func/IR/FuncOps.td
-index a99147b380eb3..73bec22c7a3c4 100644
+index a99147b380eb..73bec22c7a3c 100644
 --- a/mlir/include/mlir/Dialect/Func/IR/FuncOps.td
 +++ b/mlir/include/mlir/Dialect/Func/IR/FuncOps.td
 @@ -119,10 +119,7 @@ def CallOp : Func_Op<"call",
@@ -230,7 +231,7 @@ index a99147b380eb3..73bec22c7a3c4 100644
  
  //===----------------------------------------------------------------------===//
 diff --git a/mlir/include/mlir/Dialect/GPU/IR/GPUOps.td b/mlir/include/mlir/Dialect/GPU/IR/GPUOps.td
-index 1b6c4ec26ab68..fed8b76c0c0cc 100644
+index 1b6c4ec26ab6..fed8b76c0c0c 100644
 --- a/mlir/include/mlir/Dialect/GPU/IR/GPUOps.td
 +++ b/mlir/include/mlir/Dialect/GPU/IR/GPUOps.td
 @@ -1516,13 +1516,8 @@ def GPU_BarrierOp : GPU_Op<"barrier">,
@@ -250,7 +251,7 @@ index 1b6c4ec26ab68..fed8b76c0c0cc 100644
    let hasVerifier = 1;
    let builders = [OpBuilder<(
 diff --git a/mlir/include/mlir/Dialect/LLVMIR/LLVMIntrinsicOps.td b/mlir/include/mlir/Dialect/LLVMIR/LLVMIntrinsicOps.td
-index c88800e663122..6554a043dd661 100644
+index c88800e66312..6554a043dd66 100644
 --- a/mlir/include/mlir/Dialect/LLVMIR/LLVMIntrinsicOps.td
 +++ b/mlir/include/mlir/Dialect/LLVMIR/LLVMIntrinsicOps.td
 @@ -875,12 +875,6 @@ def LLVM_AssumeOp
@@ -267,7 +268,7 @@ index c88800e663122..6554a043dd661 100644
    let builders = [
      OpBuilder<(ins "Value":$cond)>,
 diff --git a/mlir/include/mlir/Dialect/LLVMIR/LLVMOps.td b/mlir/include/mlir/Dialect/LLVMIR/LLVMOps.td
-index 39d2952912c51..817ab351c6204 100644
+index 39d2952912c5..817ab351c620 100644
 --- a/mlir/include/mlir/Dialect/LLVMIR/LLVMOps.td
 +++ b/mlir/include/mlir/Dialect/LLVMIR/LLVMOps.td
 @@ -422,17 +422,7 @@ def LLVM_LoadOp : LLVM_MemAccessOpBase<"load",
@@ -335,8 +336,78 @@ index 39d2952912c51..817ab351c6204 100644
  
    let extraClassDeclaration = [{
      static StringRef getElementTypeAttrName() {
+diff --git a/mlir/include/mlir/IR/BuiltinTypes.td b/mlir/include/mlir/IR/BuiltinTypes.td
+index ffb0e542153e..4e1315595d56 100644
+--- a/mlir/include/mlir/IR/BuiltinTypes.td
++++ b/mlir/include/mlir/IR/BuiltinTypes.td
+@@ -173,6 +173,18 @@ def Builtin_Float8E4M3 : Builtin_FloatType<"Float8E4M3", "f8E4M3"> {
+   }];
+ }
+ 
++//===----------------------------------------------------------------------===//
++// HiFloat8Type
++//===----------------------------------------------------------------------===//
++
++def Builtin_HiFloat8 : Builtin_FloatType<"HiFloat8", "f8HIF"> {
++  let summary = "Ascend HiFloat8 storage and intrinsic operand type";
++  let description = [{
++    An eight-bit tapered-precision format. Numerical conversions use target
++    intrinsics; generic floating constants and APFloat arithmetic are unsupported.
++  }];
++}
++
+ //===----------------------------------------------------------------------===//
+ // Float8E4M3FNType
+ //===----------------------------------------------------------------------===//
+diff --git a/mlir/include/mlir/IR/CommonTypeConstraints.td b/mlir/include/mlir/IR/CommonTypeConstraints.td
+index 8dbd7ac4b976..e47c27782bbc 100644
+--- a/mlir/include/mlir/IR/CommonTypeConstraints.td
++++ b/mlir/include/mlir/IR/CommonTypeConstraints.td
+@@ -355,6 +355,8 @@ def BF16 : Type<CPred<"::llvm::isa<::mlir::BFloat16Type>($_self)">, "bfloat16 ty
+            BuildableType<"$_builder.getType<BFloat16Type>()">;
+ def TF32 : Type<CPred<"::llvm::isa<::mlir::FloatTF32Type>($_self)">, "tf32 type">,
+            BuildableType<"$_builder.getType<FloatTF32Type>()">;
++def HiF8 : Type<CPred<"::llvm::isa<::mlir::HiFloat8Type>($_self)">, "Ascend HiFloat8 type">,
++           BuildableType<"$_builder.getType<::mlir::HiFloat8Type>()">;
+ def F8E4M3FN : Type<CPred<"::llvm::isa<::mlir::Float8E4M3FNType>($_self)">, "f8E4M3FN type">,
+                BuildableType<"$_builder.getType<Float8E4M3FNType>()">;
+ def F8E5M2 : Type<CPred<"::llvm::isa<::mlir::Float8E5M2Type>($_self)">, "f8E5M2 type">,
+diff --git a/mlir/lib/AsmParser/TokenKinds.def b/mlir/lib/AsmParser/TokenKinds.def
+index e9a883bdee92..2c2791712b49 100644
+--- a/mlir/lib/AsmParser/TokenKinds.def
++++ b/mlir/lib/AsmParser/TokenKinds.def
+@@ -97,6 +97,7 @@ TOK_KEYWORD(f64)
+ TOK_KEYWORD(f80)
+ TOK_KEYWORD(f8E5M2)
+ TOK_KEYWORD(f8E4M3)
++TOK_KEYWORD(f8HIF)
+ TOK_KEYWORD(f8E4M3FN)
+ TOK_KEYWORD(f8E5M2FNUZ)
+ TOK_KEYWORD(f8E4M3FNUZ)
+diff --git a/mlir/lib/AsmParser/TypeParser.cpp b/mlir/lib/AsmParser/TypeParser.cpp
+index 0617e7331718..2381bc50e878 100644
+--- a/mlir/lib/AsmParser/TypeParser.cpp
++++ b/mlir/lib/AsmParser/TypeParser.cpp
+@@ -43,6 +43,7 @@ OptionalParseResult Parser::parseOptionalType(Type &type) {
+   case Token::kw_f6E3M2FN:
+   case Token::kw_f8E5M2:
+   case Token::kw_f8E4M3:
++  case Token::kw_f8HIF:
+   case Token::kw_f8E4M3FN:
+   case Token::kw_f8E5M2FNUZ:
+   case Token::kw_f8E4M3FNUZ:
+@@ -323,6 +324,9 @@ Type Parser::parseNonFunctionType() {
+   case Token::kw_f8E4M3:
+     consumeToken(Token::kw_f8E4M3);
+     return builder.getType<Float8E4M3Type>();
++  case Token::kw_f8HIF:
++    consumeToken(Token::kw_f8HIF);
++    return builder.getType<HiFloat8Type>();
+   case Token::kw_f8E4M3FN:
+     consumeToken(Token::kw_f8E4M3FN);
+     return builder.getType<Float8E4M3FNType>();
 diff --git a/mlir/lib/Dialect/Arith/IR/ArithOps.cpp b/mlir/lib/Dialect/Arith/IR/ArithOps.cpp
-index be02143ea2771..6b1fcce5672aa 100644
+index be02143ea277..4abd1157da31 100644
 --- a/mlir/lib/Dialect/Arith/IR/ArithOps.cpp
 +++ b/mlir/lib/Dialect/Arith/IR/ArithOps.cpp
 @@ -789,6 +789,254 @@ void arith::MulUIExtendedOp::getCanonicalizationPatterns(
@@ -1036,7 +1107,18 @@ index be02143ea2771..6b1fcce5672aa 100644
  //===----------------------------------------------------------------------===//
  // ExtUIOp
  //===----------------------------------------------------------------------===//
-@@ -2005,6 +2681,83 @@ LogicalResult arith::ScalingExtFOp::verify() {
+@@ -1865,6 +2541,10 @@ LogicalResult arith::ExtSIOp::verify() {
+ /// Fold extension of float constants when there is no information loss due the
+ /// difference in fp semantics.
+ OpFoldResult arith::ExtFOp::fold(FoldAdaptor adaptor) {
++  // HiFloat8 has no fixed IEEE APFloat semantics. Preserve target casts.
++  if (isa<HiFloat8Type>(getElementTypeOrSelf(getType())) ||
++      isa<HiFloat8Type>(getElementTypeOrSelf(getOperand().getType())))
++    return {};
+   if (auto truncFOp = getOperand().getDefiningOp<TruncFOp>()) {
+     if (truncFOp.getOperand().getType() == getType()) {
+       arith::FastMathFlags truncFMF =
+@@ -2005,6 +2685,83 @@ LogicalResult arith::ScalingExtFOp::verify() {
  // TruncIOp
  //===----------------------------------------------------------------------===//
  
@@ -1120,7 +1202,18 @@ index be02143ea2771..6b1fcce5672aa 100644
  OpFoldResult arith::TruncIOp::fold(FoldAdaptor adaptor) {
    if (matchPattern(getOperand(), m_Op<arith::ExtUIOp>()) ||
        matchPattern(getOperand(), m_Op<arith::ExtSIOp>())) {
-@@ -2244,6 +2997,82 @@ static bool checkIntFloatCast(TypeRange inputs, TypeRange outputs) {
+@@ -2064,6 +2821,10 @@ LogicalResult arith::TruncIOp::verify() {
+ /// Perform safe const propagation for truncf, i.e., only propagate if FP value
+ /// can be represented without precision loss.
+ OpFoldResult arith::TruncFOp::fold(FoldAdaptor adaptor) {
++  // HiFloat8 has no fixed IEEE APFloat semantics. Preserve target casts.
++  if (isa<HiFloat8Type>(getElementTypeOrSelf(getType())) ||
++      isa<HiFloat8Type>(getElementTypeOrSelf(getOperand().getType())))
++    return {};
+   auto resElemType = cast<FloatType>(getElementTypeOrSelf(getType()));
+   if (auto extOp = getOperand().getDefiningOp<arith::ExtFOp>()) {
+     Value src = extOp.getIn();
+@@ -2244,6 +3005,82 @@ static bool checkIntFloatCast(TypeRange inputs, TypeRange outputs) {
    return srcType && dstType;
  }
  
@@ -1203,7 +1296,7 @@ index be02143ea2771..6b1fcce5672aa 100644
  //===----------------------------------------------------------------------===//
  // UIToFPOp
  //===----------------------------------------------------------------------===//
-@@ -2404,6 +3233,82 @@ void arith::IndexCastOp::getCanonicalizationPatterns(
+@@ -2404,6 +3241,82 @@ void arith::IndexCastOp::getCanonicalizationPatterns(
    patterns.add<IndexCastOfExtSI>(context);
  }
  
@@ -1286,8 +1379,19 @@ index be02143ea2771..6b1fcce5672aa 100644
  //===----------------------------------------------------------------------===//
  // IndexCastUIOp
  //===----------------------------------------------------------------------===//
+@@ -2461,6 +3374,10 @@ bool arith::BitcastOp::areCastCompatible(TypeRange inputs, TypeRange outputs) {
+ }
+ 
+ OpFoldResult arith::BitcastOp::fold(FoldAdaptor adaptor) {
++  // HiFloat8 has no fixed IEEE APFloat semantics. Preserve target casts.
++  if (isa<HiFloat8Type>(getElementTypeOrSelf(getType())) ||
++      isa<HiFloat8Type>(getElementTypeOrSelf(getOperand().getType())))
++    return {};
+   auto resType = getType();
+   auto operand = adaptor.getIn();
+   if (!operand)
 diff --git a/mlir/lib/Dialect/Bufferization/IR/BufferizableOpInterface.cpp b/mlir/lib/Dialect/Bufferization/IR/BufferizableOpInterface.cpp
-index e39b20492e5ed..e03b65a7541b5 100644
+index e39b20492e5e..e03b65a7541b 100644
 --- a/mlir/lib/Dialect/Bufferization/IR/BufferizableOpInterface.cpp
 +++ b/mlir/lib/Dialect/Bufferization/IR/BufferizableOpInterface.cpp
 @@ -722,7 +722,9 @@ bool AnalysisState::canOmitTensorCopy(OpOperand &opOperand) const {
@@ -1302,7 +1406,7 @@ index e39b20492e5ed..e03b65a7541b5 100644
      return true;
  
 diff --git a/mlir/lib/Dialect/Bufferization/IR/BufferizationOps.cpp b/mlir/lib/Dialect/Bufferization/IR/BufferizationOps.cpp
-index 9b835c5afff5c..48ebceef2830d 100644
+index 9b835c5afff5..48ebceef2830 100644
 --- a/mlir/lib/Dialect/Bufferization/IR/BufferizationOps.cpp
 +++ b/mlir/lib/Dialect/Bufferization/IR/BufferizationOps.cpp
 @@ -14,6 +14,7 @@
@@ -1582,7 +1686,7 @@ index 9b835c5afff5c..48ebceef2830d 100644
  // TableGen'd op method definitions
  //===----------------------------------------------------------------------===//
 diff --git a/mlir/lib/Dialect/ControlFlow/IR/ControlFlowOps.cpp b/mlir/lib/Dialect/ControlFlow/IR/ControlFlowOps.cpp
-index b3f063142a560..3cc7dac75f4c2 100644
+index b3f063142a56..3cc7dac75f4c 100644
 --- a/mlir/lib/Dialect/ControlFlow/IR/ControlFlowOps.cpp
 +++ b/mlir/lib/Dialect/ControlFlow/IR/ControlFlowOps.cpp
 @@ -561,6 +561,114 @@ struct DropUnreachableCondBranch : public OpRewritePattern<CondBranchOp> {
@@ -1701,7 +1805,7 @@ index b3f063142a560..3cc7dac75f4c2 100644
                                                 MLIRContext *context) {
    results.add<SimplifyConstCondBranchPred, SimplifyPassThroughCondBranch,
 diff --git a/mlir/lib/Dialect/Func/IR/FuncOps.cpp b/mlir/lib/Dialect/Func/IR/FuncOps.cpp
-index 6c41eeb36e9cb..9a5e801583b4b 100644
+index 6c41eeb36e9c..9a5e801583b4 100644
 --- a/mlir/lib/Dialect/Func/IR/FuncOps.cpp
 +++ b/mlir/lib/Dialect/Func/IR/FuncOps.cpp
 @@ -60,6 +60,66 @@ Operation *FuncDialect::materializeConstant(OpBuilder &builder, Attribute value,
@@ -1772,7 +1876,7 @@ index 6c41eeb36e9cb..9a5e801583b4b 100644
    // Check that the callee attribute was specified.
    auto fnAttr = getCalleeAttr();
 diff --git a/mlir/lib/Dialect/GPU/IR/GPUDialect.cpp b/mlir/lib/Dialect/GPU/IR/GPUDialect.cpp
-index 5c1a7004ebbc3..217b353e332e1 100644
+index 5c1a7004ebbc..217b353e332e 100644
 --- a/mlir/lib/Dialect/GPU/IR/GPUDialect.cpp
 +++ b/mlir/lib/Dialect/GPU/IR/GPUDialect.cpp
 @@ -1562,6 +1562,16 @@ static LogicalResult eraseRedundantGpuBarrierOps(BarrierOp op,
@@ -1793,7 +1897,7 @@ index 5c1a7004ebbc3..217b353e332e1 100644
                                              MLIRContext *context) {
    results.add(eraseRedundantGpuBarrierOps);
 diff --git a/mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp b/mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp
-index 89bbb4c642112..b3c710b25cbb8 100644
+index 89bbb4c64211..b3c710b25cbb 100644
 --- a/mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp
 +++ b/mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp
 @@ -864,6 +864,172 @@ LogicalResult LLVM::GEPOp::verify() {
@@ -2373,7 +2477,7 @@ index 89bbb4c642112..b3c710b25cbb8 100644
  // UDivOp
  //===----------------------------------------------------------------------===//
 diff --git a/mlir/lib/Dialect/Linalg/IR/LinalgOps.cpp b/mlir/lib/Dialect/Linalg/IR/LinalgOps.cpp
-index a5d04b2f72574..1b9b2fd7582c4 100644
+index a5d04b2f7257..1b9b2fd7582c 100644
 --- a/mlir/lib/Dialect/Linalg/IR/LinalgOps.cpp
 +++ b/mlir/lib/Dialect/Linalg/IR/LinalgOps.cpp
 @@ -1711,10 +1711,15 @@ void MapOp::print(OpAsmPrinter &p) {
@@ -2448,7 +2552,7 @@ index a5d04b2f72574..1b9b2fd7582c4 100644
                             elidedAttrs);
  }
 diff --git a/mlir/lib/Dialect/SCF/IR/SCF.cpp b/mlir/lib/Dialect/SCF/IR/SCF.cpp
-index ea2fecd63c2ec..90a977395dc4c 100644
+index ea2fecd63c2e..90a977395dc4 100644
 --- a/mlir/lib/Dialect/SCF/IR/SCF.cpp
 +++ b/mlir/lib/Dialect/SCF/IR/SCF.cpp
 @@ -516,9 +516,6 @@ static void printInitializationList(OpAsmPrinter &p,
@@ -2462,10 +2566,18 @@ index ea2fecd63c2ec..90a977395dc4c 100644
      << getUpperBound() << " step " << getStep();
  
 diff --git a/mlir/lib/IR/AsmPrinter.cpp b/mlir/lib/IR/AsmPrinter.cpp
-index f78d33338904b..394c2fac49cb8 100644
+index f78d33338904..4529577d19af 100644
 --- a/mlir/lib/IR/AsmPrinter.cpp
 +++ b/mlir/lib/IR/AsmPrinter.cpp
-@@ -3852,9 +3852,17 @@ void OperationPrinter::printGenericOp(Operation *op, bool printOpName) {
+@@ -2810,6 +2810,7 @@ void AsmPrinter::Impl::printTypeImpl(Type type) {
+       .Case<Float6E3M2FNType>([&](Type) { os << "f6E3M2FN"; })
+       .Case<Float8E5M2Type>([&](Type) { os << "f8E5M2"; })
+       .Case<Float8E4M3Type>([&](Type) { os << "f8E4M3"; })
++      .Case<HiFloat8Type>([&](Type) { os << "f8HIF"; })
+       .Case<Float8E4M3FNType>([&](Type) { os << "f8E4M3FN"; })
+       .Case<Float8E5M2FNUZType>([&](Type) { os << "f8E5M2FNUZ"; })
+       .Case<Float8E4M3FNUZType>([&](Type) { os << "f8E4M3FNUZ"; })
+@@ -3852,9 +3853,17 @@ void OperationPrinter::printGenericOp(Operation *op, bool printOpName) {
  
    // Print the properties.
    if (Attribute prop = op->getPropertiesAsAttribute()) {
@@ -2486,8 +2598,45 @@ index f78d33338904b..394c2fac49cb8 100644
    }
  
    // Print regions.
+diff --git a/mlir/lib/IR/BuiltinTypeInterfaces.cpp b/mlir/lib/IR/BuiltinTypeInterfaces.cpp
+index 29303d95eb00..98ecabbe6dda 100644
+--- a/mlir/lib/IR/BuiltinTypeInterfaces.cpp
++++ b/mlir/lib/IR/BuiltinTypeInterfaces.cpp
+@@ -58,6 +58,8 @@ mlir::detail::convertFloatTypeFromAttribute(Type type, Attribute attr,
+ //===----------------------------------------------------------------------===//
+ 
+ unsigned FloatType::getWidth() {
++  if (llvm::isa<HiFloat8Type>(*this))
++    return 8;
+   return APFloat::semanticsSizeInBits(getFloatSemantics());
+ }
+ 
+diff --git a/mlir/lib/IR/BuiltinTypes.cpp b/mlir/lib/IR/BuiltinTypes.cpp
+index 845143f863d9..387e80633280 100644
+--- a/mlir/lib/IR/BuiltinTypes.cpp
++++ b/mlir/lib/IR/BuiltinTypes.cpp
+@@ -23,6 +23,7 @@
+ #include "llvm/ADT/Sequence.h"
+ #include "llvm/ADT/TypeSwitch.h"
+ #include "llvm/Support/CheckedArithmetic.h"
++#include "llvm/Support/ErrorHandling.h"
+ #include <cstring>
+ 
+ using namespace mlir;
+@@ -178,6 +179,11 @@ IndexType::convertFromAttribute(Attribute attr,
+ //===----------------------------------------------------------------------===//
+ 
+ // Mapping from MLIR FloatType to APFloat semantics.
++const llvm::fltSemantics &HiFloat8Type::getFloatSemantics() const {
++  llvm::report_fatal_error(
++      "HiFloat8 requires target conversions, not APFloat arithmetic");
++}
++
+ #define FLOAT_TYPE_SEMANTICS(TYPE, SEM)                                        \
+   const llvm::fltSemantics &TYPE::getFloatSemantics() const {                  \
+     return APFloat::SEM();                                                     \
 diff --git a/mlir/lib/Interfaces/FunctionImplementation.cpp b/mlir/lib/Interfaces/FunctionImplementation.cpp
-index 3913081b58383..92688922814ca 100644
+index 3913081b5838..92688922814c 100644
 --- a/mlir/lib/Interfaces/FunctionImplementation.cpp
 +++ b/mlir/lib/Interfaces/FunctionImplementation.cpp
 @@ -194,7 +194,7 @@ void function_interface_impl::printFunctionOp(
@@ -2499,12 +2648,14 @@ index 3913081b58383..92688922814ca 100644
    // Print the body if this is not an external function.
    Region &body = op->getRegion(0);
    if (!body.empty()) {
-
 diff --git a/mlir/lib/Tools/mlir-opt/MlirOptMain.cpp b/mlir/lib/Tools/mlir-opt/MlirOptMain.cpp
-index d4812aec50fc1..1c34bef76e062 100644
+index d4812aec50fc..1c34bef76e06 100644
 --- a/mlir/lib/Tools/mlir-opt/MlirOptMain.cpp
 +++ b/mlir/lib/Tools/mlir-opt/MlirOptMain.cpp
-@@ -80,6 +80,8 @@ MlirOptMainConfigCLOptions::MlirOptMainConfigCLOptions()
+@@ -77,10 +77,12 @@ struct MlirOptMainConfigCLOptions : public MlirOptMainConfig {
+     // singleton it basically attaches command line option to the singleton
+     // members.
+ 
 +    // LLVM 20 compat: allow unregistered dialects by default so *-opt tools
 +    // can round-trip IR whose dialects they don't register (e.g. ub).
      static cl::opt<bool, /*ExternalStorage=*/true> allowUnregisteredDialects(
@@ -2514,3 +2665,4 @@ index d4812aec50fc1..1c34bef76e062 100644
 +        cl::location(allowUnregisteredDialectsFlag), cl::init(true));
  
      static cl::opt<bool, /*ExternalStorage=*/true> dumpPassPipeline(
+         "dump-pass-pipeline", cl::desc("Print the pipeline that will be run"),

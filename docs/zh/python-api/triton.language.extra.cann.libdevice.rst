@@ -3,6 +3,8 @@
 triton.language.extra.cann.libdevice
 ====================================
 
+Call Ascend device-library functions from a kernel for mathematical operations, rounding and bit manipulation.
+
 .. currentmodule:: triton.language.extra.cann.libdevice
 
 Libdevice Ops

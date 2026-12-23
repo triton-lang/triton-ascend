@@ -1,0 +1,2361 @@
+diff --git a/third_party/proton/CMakeLists.txt b/third_party/proton/CMakeLists.txt
+index 95842b563..96e603a38 100644
+--- a/third_party/proton/CMakeLists.txt
++++ b/third_party/proton/CMakeLists.txt
+@@ -6,16 +6,41 @@ include(CheckCXXSourceCompiles)
+ set(PROTON_SRC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/csrc")
+ set(PROTON_COMMON_DIR "${CMAKE_CURRENT_SOURCE_DIR}/common")
+ 
+-# ============ Check for includes =============
+-if(NOT CUPTI_INCLUDE_DIR)
+-  message(FATAL_ERROR "CUPTI include directory not defined")
++# ============ Configure optional backends =============
++# Community builds keep CUDA and HIP. Ascend turns both off and enables CANN/MSPTI.
++option(PROTON_BUILD_CUDA "Build the CUPTI and CUDA instrumentation backends" ON)
++option(PROTON_BUILD_HIP "Build the ROCProfiler/ROCtracer and HIP instrumentation backends" ON)
++option(PROTON_BUILD_MSPTI "Build the MSPTI backend" OFF)
++option(PROTON_BUILD_CANN "Build the CANN device and instrumentation runtime" OFF)
++
++function(proton_require_header directory header backend)
++  if(NOT DEFINED ${directory} OR "${${directory}}" STREQUAL "" OR NOT EXISTS "${${directory}}/${header}")
++    message(FATAL_ERROR "${backend} is enabled but ${header} is missing from ${directory}. Set ${directory} or explicitly disable ${backend}.")
++  endif()
++endfunction()
++
++if(PROTON_BUILD_CUDA)
++  proton_require_header(CUPTI_INCLUDE_DIR cupti.h PROTON_BUILD_CUDA)
++endif()
++if(PROTON_BUILD_HIP)
++  proton_require_header(ROCM_INCLUDE_DIR hip/hip_runtime_api.h PROTON_BUILD_HIP)
+ endif()
+-if(NOT ROCM_INCLUDE_DIR)
+-  message(FATAL_ERROR "ROCM include directory not defined")
++if(PROTON_BUILD_MSPTI)
++  if(NOT PROTON_BUILD_CANN)
++    message(FATAL_ERROR "PROTON_BUILD_MSPTI requires PROTON_BUILD_CANN")
++  endif()
++  proton_require_header(MSPTI_INCLUDE_DIR mspti.h PROTON_BUILD_MSPTI)
++endif()
++if(PROTON_BUILD_CANN)
++  proton_require_header(CANN_INCLUDE_DIR acl/acl.h PROTON_BUILD_CANN)
+ endif()
++message(STATUS "Proton backends: CUDA=${PROTON_BUILD_CUDA}; HIP=${PROTON_BUILD_HIP}; MSPTI=${PROTON_BUILD_MSPTI}; CANN=${PROTON_BUILD_CANN}")
++
++# ============ Check for includes =============
+ if(NOT JSON_INCLUDE_DIR)
+   message(FATAL_ERROR "JSON include directory not defined")
+ endif()
++if(PROTON_BUILD_HIP)
+ if(NOT ROCPROFILER_SDK_INCLUDE_DIR)
+   set(ROCPROFILER_SDK_INCLUDE_DIR "${ROCM_INCLUDE_DIR}")
+ endif()
+@@ -79,6 +104,7 @@ if(PROTON_ROCPROFILER_SDK_HAS_CODEOBJ_ADDRESS_TRANSLATE)
+ else()
+   message(STATUS "Proton ROCProfiler-SDK code object source locations: disabled")
+ endif()
++endif() # PROTON_BUILD_HIP
+ 
+ # ============ Dependencies =============
+ find_package(Python3 REQUIRED Interpreter Development.Module)
+@@ -106,25 +132,43 @@ function(add_proton_library name)
+ 
+   target_link_libraries(${name} PRIVATE Python3::Module nanobind-static)
+ 
+-  # Use system to skip warnings caused by legacy clang compilers
+-  target_include_directories(${name}
+-    SYSTEM PRIVATE
+-      ${ROCPROFILER_SDK_INCLUDE_DIR}
+-      "${ROCM_INCLUDE_DIR}"
+-  )
+-
+   target_include_directories(${name}
+     PRIVATE
+-      "${CUPTI_INCLUDE_DIR}"
+       "${JSON_INCLUDE_DIR}"
+       "${PROTON_COMMON_DIR}/include"
+       "${PROTON_SRC_DIR}/include"
+   )
++
++  if(PROTON_BUILD_CUDA)
++    target_include_directories(${name} PRIVATE "${CUPTI_INCLUDE_DIR}")
++    target_compile_definitions(${name} PRIVATE PROTON_BUILD_CUDA)
++  endif()
++  if(PROTON_BUILD_HIP)
++    # Use system to skip warnings caused by legacy clang compilers
++    target_include_directories(${name}
++      SYSTEM PRIVATE
++        ${ROCPROFILER_SDK_INCLUDE_DIR}
++        "${ROCM_INCLUDE_DIR}"
++    )
++    target_compile_definitions(${name} PRIVATE PROTON_BUILD_HIP)
++  endif()
++  if(PROTON_BUILD_MSPTI)
++    target_include_directories(${name} PRIVATE "${MSPTI_INCLUDE_DIR}")
++    target_compile_definitions(${name} PRIVATE PROTON_BUILD_MSPTI)
++    if(DEFINED MSPTI_LIB_DIR AND NOT "${MSPTI_LIB_DIR}" STREQUAL "")
++      target_compile_definitions(${name} PRIVATE MSPTI_LIB_DIR=${MSPTI_LIB_DIR})
++    endif()
++  endif()
++  if(PROTON_BUILD_CANN)
++    target_include_directories(${name} PRIVATE "${CANN_INCLUDE_DIR}")
++    target_compile_definitions(${name} PRIVATE PROTON_BUILD_CANN)
++  endif()
+   if(PROTON_ROCPROFILER_SDK_HAS_CODEOBJ_ADDRESS_TRANSLATE)
+     target_include_directories(${name} SYSTEM PRIVATE
+       "${PROTON_DWARF_INCLUDE_DIR}")
+   endif()
+ 
++  if(PROTON_BUILD_HIP)
+   # If HIP is AMD-based
+   target_compile_definitions(${name} PRIVATE __HIP_PLATFORM_AMD__)
+   if(PROTON_ROCPROFILER_SDK_HAS_HIP_GRAPH)
+@@ -148,6 +192,7 @@ function(add_proton_library name)
+     target_compile_definitions(${name} PRIVATE
+       PROTON_ROCPROFILER_SDK_HAS_CODEOBJ_ADDRESS_TRANSLATE=0)
+   endif()
++  endif() # PROTON_BUILD_HIP
+ 
+   # Append this library name to the GLOBAL property "PROTON_LIBS"
+   set_property(GLOBAL APPEND PROPERTY PROTON_LIBS ${name})
+@@ -164,6 +209,9 @@ add_subdirectory(test)
+ discover_proton_backends()
+ 
+ # ============ Codegen the templates allowing for Proton backend registration ============
++if(PROTON_BUILD_CANN)
++  add_proton_device_type(NPU)
++endif()
+ codegen_proton_backend_templates()
+ 
+ # ============ Possibly handle macOS specifics ============
+@@ -189,7 +237,10 @@ endforeach()
+ add_library(proton SHARED ${_proton_obj_sources})
+ 
+ target_link_libraries(proton PRIVATE Python3::Module nanobind-static)
+-if(PROTON_ROCPROFILER_SDK_HAS_CODEOBJ_ADDRESS_TRANSLATE)
++if(PROTON_BUILD_CANN)
++  target_link_libraries(proton PRIVATE ${CMAKE_DL_LIBS})
++endif()
++if(PROTON_BUILD_HIP AND PROTON_ROCPROFILER_SDK_HAS_CODEOBJ_ADDRESS_TRANSLATE)
+   target_link_libraries(proton PRIVATE
+     "${PROTON_AMD_COMGR_LIBRARY}"
+     "${PROTON_DW_LIBRARY}")
+diff --git a/third_party/proton/common/include/TraceDataIO/Parser.h b/third_party/proton/common/include/TraceDataIO/Parser.h
+index c774e5f41..2dba44628 100644
+--- a/third_party/proton/common/include/TraceDataIO/Parser.h
++++ b/third_party/proton/common/include/TraceDataIO/Parser.h
+@@ -10,6 +10,7 @@
+ namespace proton {
+ 
+ struct ParserConfig {
++  enum class ErrorPolicy { Strict, BestEffort };
+   enum class PrintMode {
+     SILENT, // Don't print anything
+     ALL     // Print all messages
+@@ -17,6 +18,7 @@ struct ParserConfig {
+ 
+   // Configure exception message visibility
+   PrintMode printLevel = PrintMode::SILENT;
++  ErrorPolicy errorPolicy = ErrorPolicy::Strict;
+ 
+   // Device type that generated the trace
+   Device device;
+diff --git a/third_party/proton/common/include/TraceDataIO/TraceWriter.h b/third_party/proton/common/include/TraceDataIO/TraceWriter.h
+index 7ec2e6414..c0d6b1d99 100644
+--- a/third_party/proton/common/include/TraceDataIO/TraceWriter.h
++++ b/third_party/proton/common/include/TraceDataIO/TraceWriter.h
+@@ -16,6 +16,9 @@ struct KernelMetadata {
+   std::map<int, std::string> scopeName;
+   std::string kernelName;
+   std::vector<std::string> callStack;
++  double cycleCounterFreqMhz = 1000.0;
++  std::map<int, double> channelFreqMhz;
++  bool channelTrace = false;
+ };
+ 
+ using KernelTrace = std::pair<std::shared_ptr<CircularLayoutParserResult>,
+diff --git a/third_party/proton/common/lib/TraceDataIO/CircularLayoutParser.cpp b/third_party/proton/common/lib/TraceDataIO/CircularLayoutParser.cpp
+index 4b0a34a25..4f9121efb 100644
+--- a/third_party/proton/common/lib/TraceDataIO/CircularLayoutParser.cpp
++++ b/third_party/proton/common/lib/TraceDataIO/CircularLayoutParser.cpp
+@@ -243,6 +243,10 @@ Device decodeDevice(const uint32_t dev) {
+     device.type = DeviceType::HIP;
+     device.arch = "";
+     break;
++  case 3:
++    device.type = DeviceType::NPU;
++    device.arch = "";
++    break;
+   default:
+     break;
+   }
+@@ -329,6 +333,9 @@ uint64_t proton::getTimeShiftCost(const CircularLayoutParserConfig &config) {
+     return 7;
+   else if (config.device.type == DeviceType::HIP)
+     return 36;
++  else if (config.device.type == DeviceType::NPU)
++    // GetSysCntOp + PipeBarrier overhead on the in-order AICore pipeline.
++    return 12;
+ 
+   return 0;
+ }
+diff --git a/third_party/proton/common/lib/TraceDataIO/Parser.cpp b/third_party/proton/common/lib/TraceDataIO/Parser.cpp
+index 5d47b72c0..b74a91ef8 100644
+--- a/third_party/proton/common/lib/TraceDataIO/Parser.cpp
++++ b/third_party/proton/common/lib/TraceDataIO/Parser.cpp
+@@ -17,7 +17,8 @@ void ParserBase::reportException(const ParserException &e, size_t pos) {
+               << std::endl;
+   }
+ 
+-  if (e.severity == ExceptionSeverity::WARNING)
++  if (e.severity == ExceptionSeverity::WARNING ||
++      config.errorPolicy == ParserConfig::ErrorPolicy::BestEffort)
+     return;
+ 
+   throw e;
+diff --git a/third_party/proton/common/lib/TraceDataIO/TraceWriter.cpp b/third_party/proton/common/lib/TraceDataIO/TraceWriter.cpp
+index 28107d947..6976838d7 100644
+--- a/third_party/proton/common/lib/TraceDataIO/TraceWriter.cpp
++++ b/third_party/proton/common/lib/TraceDataIO/TraceWriter.cpp
+@@ -1,5 +1,7 @@
+ #include "TraceDataIO/TraceWriter.h"
+ #include <algorithm>
++#include <cmath>
++#include <stdexcept>
+ #include <iostream>
+ #include <limits>
+ #include <sstream>
+@@ -197,7 +199,9 @@ void writeProfileEvents(json &object, const BlockTrace &blockTrace,
+                         const EventLineIds &eventLineIds,
+                         ScopeColors &scopeColor, int &curColorIndex,
+                         const std::vector<std::string> &colors) {
+-  constexpr double freq = 1000.0;
++  const double freq = metadata.channelTrace
++                          ? metadata.channelFreqMhz.at(blockTrace.blockId)
++                          : metadata.cycleCounterFreqMhz;
+   for (const auto &trace : blockTrace.traces) {
+     int warpId = trace.uid;
+     for (const auto &event : trace.profileEvents) {
+@@ -213,6 +217,13 @@ void writeProfileEvents(json &object, const BlockTrace &blockTrace,
+                              : metadata.scopeName.at(scopeId);
+       std::string tid = "warp " + std::to_string(warpId) + " (line " +
+                         std::to_string(lineId) + ")";
++      std::string eventPid = pid;
++      if (metadata.channelTrace) {
++        eventPid = metadata.kernelName + " profiling channel " +
++                   std::to_string(blockTrace.blockId);
++        tid = "pipe " + std::to_string(warpId) + " (line " +
++              std::to_string(lineId) + ")";
++      }
+       int64_t ts = static_cast<int64_t>(event.first->cycle) + cycleAdjust;
+       int64_t dur =
+           static_cast<int64_t>(event.second->cycle) - event.first->cycle;
+@@ -222,10 +233,16 @@ void writeProfileEvents(json &object, const BlockTrace &blockTrace,
+       element["name"] = name;
+       element["cat"] = metadata.kernelName;
+       element["ph"] = "X";
+-      element["pid"] = pid;
++      element["pid"] = eventPid;
+       element["tid"] = tid;
+-      element["ts"] = static_cast<double>(ts) / freq;
+-      element["dur"] = static_cast<double>(dur) / freq;
++      if (freq > 0) {
++        element["ts"] = static_cast<double>(ts) / freq;
++        element["dur"] = static_cast<double>(dur) / freq;
++      } else {
++        element["ph"] = "i";
++        element["s"] = "t";
++        element["ts"] = 0;
++      }
+       json args;
+       args["Init Time (ns)"] = blockTrace.initTime;
+       args["Post Final Time (ns)"] = blockTrace.postFinalTime;
+@@ -234,6 +251,18 @@ void writeProfileEvents(json &object, const BlockTrace &blockTrace,
+       args["Frequency (MHz)"] = freq;
+       element["args"] = args;
+       element["args"]["call_stack"] = callStack;
++      if (metadata.channelTrace) {
++        element["args"]["coverage"] = "sampled_hardware_channels";
++        element["args"]["all_logical_blocks"] = false;
++        element["args"]["channel_id_is_core_id"] = false;
++        element["args"]["clock_domain"] =
++            freq > 0 ? "channel-relative; not host synchronized"
++                     : "uncalibrated; raw cycles only";
++        element["args"]["start_cycle"] = event.first->cycle;
++        element["args"]["end_cycle"] = event.second->cycle;
++        element["args"]["channel_id"] = blockTrace.blockId;
++        element["args"]["pipe_id"] = warpId;
++      }
+ 
+       object["traceEvents"].push_back(std::move(element));
+     }
+@@ -314,6 +343,12 @@ void StreamChromeTraceWriter::writeKernel(json &object,
+                                           uint64_t &nextFlowId) {
+   auto result = kernelTrace.first;
+   auto metadata = kernelTrace.second;
++  if (!metadata->channelTrace &&
++      (!std::isfinite(metadata->cycleCounterFreqMhz) ||
++       metadata->cycleCounterFreqMhz <= 0)) {
++    throw std::invalid_argument(
++        "Cycle counter frequency must be positive and finite");
++  }
+ 
+   json callStack = json::array();
+   for (auto const &frame : metadata->callStack) {
+diff --git a/third_party/proton/csrc/Proton.cpp b/third_party/proton/csrc/Proton.cpp
+index 69337a655..1007cab73 100644
+--- a/third_party/proton/csrc/Proton.cpp
++++ b/third_party/proton/csrc/Proton.cpp
+@@ -1,4 +1,5 @@
+ #include "Proton.h"
++#include "Profiler/Instrumentation/InstrumentationProfiler.h"
+ 
+ #include <cstdint>
+ #include <map>
+@@ -15,6 +16,7 @@
+ #include <nanobind/stl/pair.h>
+ #include <nanobind/stl/string.h>
+ #include <nanobind/stl/variant.h>
++#include <nanobind/stl/array.h>
+ #include <nanobind/stl/vector.h>
+ 
+ using namespace proton;
+@@ -156,6 +158,13 @@ static void initProton(nanobind::module_ &m) {
+         streamId, functionId, reinterpret_cast<uint8_t *>(buffer), size);
+   });
+ 
++  m.def("record_instrumentation_events",
++        [](uint64_t functionId,
++           const std::vector<std::array<uint64_t, 6>> &records) {
++          InstrumentationProfiler::instance().recordInstrumentationEvents(
++              functionId, records);
++        });
++
+   m.def("exit_instrumented_op", [](uint64_t streamId, uint64_t functionId,
+                                    uint64_t buffer, size_t size) {
+     SessionManager::instance().exitInstrumentedOp(
+@@ -163,7 +172,7 @@ static void initProton(nanobind::module_ &m) {
+   });
+ 
+   m.def("enter_state", [](const std::string &state) {
+-    SessionManager::instance().setState(state);
++    SessionManager::instance().setState(Context(state));
+   });
+ 
+   m.def("exit_state",
+diff --git a/third_party/proton/csrc/include/Context/Context.h b/third_party/proton/csrc/include/Context/Context.h
+index 2055b8a5f..faeac8c15 100644
+--- a/third_party/proton/csrc/include/Context/Context.h
++++ b/third_party/proton/csrc/include/Context/Context.h
+@@ -95,6 +95,12 @@ public:
+ 
+   virtual void clear() { ContextSource::state = std::nullopt; }
+ 
++  static std::optional<Context> getThreadState() { return state; }
++
++  static void setThreadState(std::optional<Context> newState) {
++    state = std::move(newState);
++  }
++
+   virtual size_t getDepth() = 0;
+ 
+ protected:
+@@ -102,6 +108,14 @@ protected:
+   static thread_local std::optional<Context> state;
+ };
+ 
++/// Optional notifications for profilers whose callbacks need launch-thread
++/// state.
++class StateInterface {
++public:
++  virtual ~StateInterface() = default;
++  virtual void setState(std::optional<Context> state) = 0;
++};
++
+ /// A scope is a context with a unique identifier.
+ struct Scope : public Context {
+   const static size_t DummyScopeId = std::numeric_limits<size_t>::max();
+diff --git a/third_party/proton/csrc/include/Data/Metric.h b/third_party/proton/csrc/include/Data/Metric.h
+index afc7abf02..5ed410f00 100644
+--- a/third_party/proton/csrc/include/Data/Metric.h
++++ b/third_party/proton/csrc/include/Data/Metric.h
+@@ -370,7 +370,8 @@ public:
+               uint64_t processorId, uint64_t unitId, uint64_t deviceId,
+               uint64_t deviceType, uint64_t timeShiftCost, uint64_t initTime,
+               uint64_t preFinalTime, uint64_t postFinalTime,
+-              bool isAsync = false, uint64_t endUnitId = 0)
++              bool isAsync = false, uint64_t endUnitId = 0,
++              double cycleCounterFreqMhz = 1000.0, bool channelTrace = false)
+       : CycleMetric() {
+     this->values[StartCycle] = startCycle;
+     this->values[EndCycle] = endCycle;
+@@ -389,8 +390,13 @@ public:
+     this->values[PostFinalTime] = postFinalTime;
+     this->values[IsAsync] = static_cast<uint64_t>(isAsync);
+     this->values[EndUnitId] = endUnitId;
++    this->cycleCounterFreqMhz = cycleCounterFreqMhz;
++    this->channelTrace = channelTrace;
+   }
+ 
++  double getCycleCounterFreqMhz() const { return cycleCounterFreqMhz; }
++  bool isChannelTrace() const { return channelTrace; }
++
+   const std::string &getName() const override { return name; }
+ 
+   // Fast path for callers that already know they are working with CycleMetric.
+@@ -408,6 +414,8 @@ public:
+   bool isExclusive(int valueId) const override { return EXCLUSIVE[valueId]; }
+ 
+ private:
++  double cycleCounterFreqMhz{1000.0};
++  bool channelTrace{false};
+   const static inline bool PROPERTY[CycleMetricKind::Count] = {
+       false, false, false, false, true,  true,  true, true, true,
+       true,  true,  true,  false, false, false, true, true};
+diff --git a/third_party/proton/csrc/include/Driver/GPU/CannApi.h b/third_party/proton/csrc/include/Driver/GPU/CannApi.h
+new file mode 100644
+index 000000000..5b3fdde05
+--- /dev/null
++++ b/third_party/proton/csrc/include/Driver/GPU/CannApi.h
+@@ -0,0 +1,16 @@
++#ifndef PROTON_DRIVER_GPU_CANN_H_
++#define PROTON_DRIVER_GPU_CANN_H_
++
++#include "Device.h"
++
++namespace proton {
++
++namespace cann {
++
++Device getDevice(uint64_t index);
++
++} // namespace cann
++
++} // namespace proton
++
++#endif // PROTON_DRIVER_GPU_CANN_H_
+diff --git a/third_party/proton/csrc/include/Driver/GPU/MsptiApi.h b/third_party/proton/csrc/include/Driver/GPU/MsptiApi.h
+new file mode 100644
+index 000000000..e4f205b1a
+--- /dev/null
++++ b/third_party/proton/csrc/include/Driver/GPU/MsptiApi.h
+@@ -0,0 +1,49 @@
++#ifndef PROTON_DRIVER_GPU_MSPTI_H_
++#define PROTON_DRIVER_GPU_MSPTI_H_
++
++#include "mspti.h"
++
++namespace proton {
++
++namespace mspti {
++
++template <bool CheckSuccess>
++msptiResult subscribe(msptiSubscriberHandle *subscriber,
++                      msptiCallbackFunc callback, void *userdata);
++
++template <bool CheckSuccess>
++msptiResult unsubscribe(msptiSubscriberHandle subscriber);
++
++template <bool CheckSuccess>
++msptiResult enableCallback(uint32_t enable, msptiSubscriberHandle subscriber,
++                           msptiCallbackDomain domain, msptiCallbackId cbid);
++
++template <bool CheckSuccess>
++msptiResult
++activityRegisterCallbacks(msptiBuffersCallbackRequestFunc funcBufferRequested,
++                          msptiBuffersCallbackCompleteFunc funcBufferCompleted);
++
++template <bool CheckSuccess> msptiResult activityEnable(msptiActivityKind kind);
++
++template <bool CheckSuccess>
++msptiResult activityDisable(msptiActivityKind kind);
++
++template <bool CheckSuccess> msptiResult activityFlushAll(uint32_t flag);
++
++template <bool CheckSuccess>
++msptiResult activityGetNextRecord(uint8_t *buffer, size_t validBufferSizeBytes,
++                                  msptiActivity **record);
++
++template <bool CheckSuccess>
++msptiResult activityPushExternalCorrelationId(msptiExternalCorrelationKind kind,
++                                              uint64_t id);
++
++template <bool CheckSuccess>
++msptiResult activityPopExternalCorrelationId(msptiExternalCorrelationKind kind,
++                                             uint64_t *lastId);
++
++} // namespace mspti
++
++} // namespace proton
++
++#endif // PROTON_EXTERN_DISPATCH_H_
+diff --git a/third_party/proton/csrc/include/Profiler/Instrumentation/AscendRuntime.h b/third_party/proton/csrc/include/Profiler/Instrumentation/AscendRuntime.h
+new file mode 100644
+index 000000000..6ad7fcab4
+--- /dev/null
++++ b/third_party/proton/csrc/include/Profiler/Instrumentation/AscendRuntime.h
+@@ -0,0 +1,55 @@
++#ifndef PROTON_PROFILER_INSTRUMENTATION_ASCEND_RUNTIME_H_
++#define PROTON_PROFILER_INSTRUMENTATION_ASCEND_RUNTIME_H_
++
++#include "Runtime/Runtime.h"
++#include "TraceDataIO/Parser.h"
++#include "Utility/Singleton.h"
++
++#include <optional>
++
++namespace proton {
++
++class AscendRuntime : public Singleton<AscendRuntime>, public Runtime {
++public:
++  AscendRuntime() : Runtime(DeviceType::NPU) {}
++  ~AscendRuntime() override = default;
++
++  void launchKernel(void *kernel, unsigned int gridDimX, unsigned int gridDimY,
++                    unsigned int gridDimZ, unsigned int blockDimX,
++                    unsigned int blockDimY, unsigned int blockDimZ,
++                    unsigned int sharedMemBytes, void *stream,
++                    void **kernelParams, void **extra) override;
++  void memset(void *devicePtr, uint32_t value, size_t size,
++              void *stream) override;
++  void allocateHostBuffer(uint8_t **buffer, size_t size, bool mapped) override;
++  void getHostDevicePointer(uint8_t *hostPtr, uint8_t **devicePtr) override;
++  void freeHostBuffer(uint8_t *buffer) override;
++  void allocateDeviceBuffer(uint8_t **buffer, size_t size) override;
++  void freeDeviceBuffer(uint8_t *buffer) override;
++  void copyDeviceToHostAsync(void *dst, const void *src, size_t size,
++                             void *stream) override;
++  void *getDevice() override;
++  void *getPriorityStream() override;
++  void destroyStream(void *stream) override;
++  void synchronizeStream(void *stream) override;
++  void synchronizeDevice() override;
++  void
++  processHostBuffer(uint8_t *hostBuffer, size_t hostBufferSize,
++                    uint8_t *deviceBuffer, size_t deviceBufferSize,
++                    void *stream,
++                    std::function<void(uint8_t *, size_t)> callback) override;
++
++  ParserConfig::ErrorPolicy getParserErrorPolicy() const override {
++    return ParserConfig::ErrorPolicy::BestEffort;
++  }
++  bool allowRepeatedFunctionMetadata() const override { return true; }
++  double getCycleCounterFreqMhz() const override { return 50.0; }
++  std::optional<int64_t> getTimeShiftCost() const override;
++
++private:
++  [[noreturn]] static void unsupported(const char *what);
++};
++
++} // namespace proton
++
++#endif // PROTON_PROFILER_INSTRUMENTATION_ASCEND_RUNTIME_H_
+diff --git a/third_party/proton/csrc/include/Profiler/Instrumentation/InstrumentationMetadata.h b/third_party/proton/csrc/include/Profiler/Instrumentation/InstrumentationMetadata.h
+index eddea3f93..18c87af95 100644
+--- a/third_party/proton/csrc/include/Profiler/Instrumentation/InstrumentationMetadata.h
++++ b/third_party/proton/csrc/include/Profiler/Instrumentation/InstrumentationMetadata.h
+@@ -1,6 +1,7 @@
+ #ifndef PROTON_PROFILER_INSTRUMENTATION_METADATA_H_
+ #define PROTON_PROFILER_INSTRUMENTATION_METADATA_H_
+ 
++#include <string>
+ #include <vector>
+ 
+ namespace proton {
+@@ -17,12 +18,21 @@ public:
+ 
+   size_t getNumWarps() const { return numWarps; }
+ 
++  size_t getNumUnits() const { return numUnits; }
++
++  bool operator==(const InstrumentationMetadata &other) const {
++    return metadataPath == other.metadataPath &&
++           scratchMemorySize == other.scratchMemorySize &&
++           numWarps == other.numWarps && numUnits == other.numUnits;
++  }
++
+ private:
+   void parse();
+ 
+   const std::string metadataPath;
+   size_t scratchMemorySize{};
+   size_t numWarps{};
++  size_t numUnits{};
+ };
+ 
+ } // namespace proton
+diff --git a/third_party/proton/csrc/include/Profiler/Instrumentation/InstrumentationProfiler.h b/third_party/proton/csrc/include/Profiler/Instrumentation/InstrumentationProfiler.h
+index 42b40d8d3..f2167b256 100644
+--- a/third_party/proton/csrc/include/Profiler/Instrumentation/InstrumentationProfiler.h
++++ b/third_party/proton/csrc/include/Profiler/Instrumentation/InstrumentationProfiler.h
+@@ -8,6 +8,7 @@
+ #include "Runtime/Runtime.h"
+ #include "TraceDataIO/Parser.h"
+ #include "Utility/Singleton.h"
++#include <array>
+ 
+ namespace proton {
+ 
+@@ -18,6 +19,8 @@ class InstrumentationProfiler : public Profiler,
+ public:
+   InstrumentationProfiler() = default;
+   virtual ~InstrumentationProfiler();
++  void recordInstrumentationEvents(
++      uint64_t functionId, const std::vector<std::array<uint64_t, 6>> &records);
+ 
+ protected:
+   // Profiler
+@@ -64,6 +67,7 @@ private:
+   uint8_t *hostBuffer{nullptr};
+   // functionId -> scopeId -> scopeName
+   std::map<uint64_t, std::map<size_t, std::string>> functionScopeIdNames;
++  std::map<uint64_t, std::map<size_t, size_t>> functionScopeIdParents;
+   // functionId -> scopeId -> contexts
+   std::map<uint64_t, std::map<size_t, std::vector<Context>>>
+       functionScopeIdContexts;
+diff --git a/third_party/proton/csrc/include/Profiler/Mspti/MsptiProfiler.h b/third_party/proton/csrc/include/Profiler/Mspti/MsptiProfiler.h
+new file mode 100644
+index 000000000..650d62e9b
+--- /dev/null
++++ b/third_party/proton/csrc/include/Profiler/Mspti/MsptiProfiler.h
+@@ -0,0 +1,27 @@
++#ifndef PROTON_PROFILER_MSPTI_PROFILER_H_
++#define PROTON_PROFILER_MSPTI_PROFILER_H_
++
++#include "Profiler/GPUProfiler.h"
++
++namespace proton {
++
++class MsptiProfiler : public GPUProfiler<MsptiProfiler>, public StateInterface {
++public:
++  MsptiProfiler();
++  virtual ~MsptiProfiler();
++
++  void setState(std::optional<Context> state) override;
++
++protected:
++  void startOp(const Scope &scope) override;
++  void stopOp(const Scope &scope) override;
++
++private:
++  struct MsptiProfilerPimpl;
++  virtual void
++  doSetMode(const std::vector<std::string> &modeAndOptions) override;
++};
++
++} // namespace proton
++
++#endif // PROTON_PROFILER_MSPTI_PROFILER_H_
+diff --git a/third_party/proton/csrc/include/Runtime/Runtime.h b/third_party/proton/csrc/include/Runtime/Runtime.h
+index a09deaac3..93150ffbc 100644
+--- a/third_party/proton/csrc/include/Runtime/Runtime.h
++++ b/third_party/proton/csrc/include/Runtime/Runtime.h
+@@ -4,8 +4,10 @@
+ #include <cstddef>
+ #include <cstdlib>
+ #include <functional>
++#include <optional>
+ 
+ #include "Device.h"
++#include "TraceDataIO/Parser.h"
+ 
+ namespace proton {
+ 
+@@ -55,6 +57,16 @@ public:
+                     void *stream,
+                     std::function<void(uint8_t *, size_t)> callback) = 0;
+ 
++  // Preserve the upstream policies unless a runtime explicitly opts in.
++  virtual ParserConfig::ErrorPolicy getParserErrorPolicy() const {
++    return ParserConfig::ErrorPolicy::Strict;
++  }
++  virtual bool allowRepeatedFunctionMetadata() const { return false; }
++  virtual double getCycleCounterFreqMhz() const { return 1000.0; }
++  virtual std::optional<int64_t> getTimeShiftCost() const {
++    return std::nullopt;
++  }
++
+   DeviceType getDeviceType() const { return deviceType; }
+ 
+ protected:
+diff --git a/third_party/proton/csrc/include/Session/Session.h b/third_party/proton/csrc/include/Session/Session.h
+index 060fb6d84..feb4c0882 100644
+--- a/third_party/proton/csrc/include/Session/Session.h
++++ b/third_party/proton/csrc/include/Session/Session.h
+@@ -232,6 +232,7 @@ private:
+   std::vector<std::pair<MetricInterface *, size_t>> metricInterfaceCounts;
+   // {context source, active count}
+   std::vector<std::pair<ContextSource *, size_t>> contextSourceCounts;
++  std::vector<std::pair<StateInterface *, size_t>> stateInterfaceCounts;
+ };
+ 
+ } // namespace proton
+diff --git a/third_party/proton/csrc/lib/Backend/Backend.cpp b/third_party/proton/csrc/lib/Backend/Backend.cpp
+index a497bb203..a2ec62c82 100644
+--- a/third_party/proton/csrc/lib/Backend/Backend.cpp
++++ b/third_party/proton/csrc/lib/Backend/Backend.cpp
+@@ -1,21 +1,39 @@
+ #include "Backend/Backend.h"
++#ifdef PROTON_BUILD_CUDA
+ #include "Driver/GPU/CudaApi.h"
+-#include "Driver/GPU/HipApi.h"
+ #include "Profiler/Cupti/CuptiProfiler.h"
+-#include "Profiler/Instrumentation/InstrumentationProfiler.h"
++#include "Runtime/CudaRuntime.h"
++#endif
++#ifdef PROTON_BUILD_HIP
++#include "Driver/GPU/HipApi.h"
+ #include "Profiler/RocprofSDK/RocprofSDKProfiler.h"
+ #include "Profiler/Roctracer/RoctracerProfiler.h"
+-#include "Runtime/CudaRuntime.h"
+ #include "Runtime/HipRuntime.h"
++#endif
++#ifdef PROTON_BUILD_CANN
++#include "Driver/GPU/CannApi.h"
++#include "Profiler/Instrumentation/AscendRuntime.h"
++#endif
++#ifdef PROTON_BUILD_MSPTI
++#include "Profiler/Mspti/MsptiProfiler.h"
++#endif
++#include "Profiler/Instrumentation/InstrumentationProfiler.h"
+ #include <vector>
+ 
+ namespace proton {
+ 
+ const std::vector<ProfilerRegistration> getProfilerRegistrations() {
+   std::vector<ProfilerRegistration> registeredProfilers = {
++#ifdef PROTON_BUILD_CUDA
+       {"cupti", "cuda", []() { return &CuptiProfiler::instance(); }},
++#endif
++#ifdef PROTON_BUILD_HIP
+       {"rocprofiler", "hip", []() { return &RocprofSDKProfiler::instance(); }},
+       {"roctracer", {}, []() { return &RoctracerProfiler::instance(); }},
++#endif
++#ifdef PROTON_BUILD_MSPTI
++      {"mspti", "npu", []() { return &MsptiProfiler::instance(); }},
++#endif
+       {"instrumentation",
+        {},
+        []() { return &InstrumentationProfiler::instance(); }},
+@@ -30,10 +48,18 @@ const std::vector<ProfilerRegistration> getProfilerRegistrations() {
+ 
+ const std::vector<DeviceRegistration> getDeviceRegistrations() {
+   std::vector<DeviceRegistration> registeredDevices = {
++#ifdef PROTON_BUILD_CUDA
+       {"CUDA", DeviceType::CUDA,
+        [](uint64_t index) { return cuda::getDevice(index); }},
++#endif
++#ifdef PROTON_BUILD_HIP
+       {"HIP", DeviceType::HIP,
+        [](uint64_t index) { return hip::getDevice(index); }},
++#endif
++#ifdef PROTON_BUILD_CANN
++      {"NPU", DeviceType::NPU,
++       [](uint64_t index) { return cann::getDevice(index); }},
++#endif
+   };
+   for (const auto &backend : getBackendRegistrations()) {
+     const auto &device = backend.getDevice();
+@@ -45,8 +71,15 @@ const std::vector<DeviceRegistration> getDeviceRegistrations() {
+ 
+ const std::vector<RuntimeRegistration> getRuntimeRegistrations() {
+   std::vector<RuntimeRegistration> registeredRuntimes = {
++#ifdef PROTON_BUILD_CUDA
+       {"CUDA", []() { return &CudaRuntime::instance(); }},
++#endif
++#ifdef PROTON_BUILD_HIP
+       {"HIP", []() { return &HipRuntime::instance(); }},
++#endif
++#ifdef PROTON_BUILD_CANN
++      {"NPU", []() { return &AscendRuntime::instance(); }},
++#endif
+   };
+   for (const auto &backend : getBackendRegistrations()) {
+     const auto &runtime = backend.getRuntime();
+diff --git a/third_party/proton/csrc/lib/Data/Dump/TraceDataDump.cpp b/third_party/proton/csrc/lib/Data/Dump/TraceDataDump.cpp
+index 12bcb17d7..13a5754e9 100644
+--- a/third_party/proton/csrc/lib/Data/Dump/TraceDataDump.cpp
++++ b/third_party/proton/csrc/lib/Data/Dump/TraceDataDump.cpp
+@@ -178,6 +178,9 @@ convertToTimelineTrace(std::vector<CycleEvent> &cycleEvents) {
+            getKernelId(sortedEvents[eventIndex]) == currentKernelId) {
+       const auto &blockEvent = sortedEvents[eventIndex];
+       uint32_t currentBlockId = getBlockId(blockEvent);
++      if (blockEvent.cycleMetric->isChannelTrace())
++        metadata->channelFreqMhz[currentBlockId] =
++            blockEvent.cycleMetric->getCycleCounterFreqMhz();
+       uint32_t currentProcId =
+           getInt64Value(blockEvent.cycleMetric, CycleMetric::ProcessorId);
+ 
+@@ -281,6 +284,9 @@ convertToTimelineTrace(std::vector<CycleEvent> &cycleEvents) {
+         getStringValue(kernelEvent.cycleMetric, CycleMetric::KernelName);
+     metadata->scopeName = scopeIdToName;
+     metadata->callStack = std::move(callStack);
++    metadata->cycleCounterFreqMhz =
++        kernelEvent.cycleMetric->getCycleCounterFreqMhz();
++    metadata->channelTrace = kernelEvent.cycleMetric->isChannelTrace();
+     if (timeShiftCost > 0)
+       timeShift(timeShiftCost, parserResult);
+     results.emplace_back(parserResult, metadata);
+diff --git a/third_party/proton/csrc/lib/Driver/CMakeLists.txt b/third_party/proton/csrc/lib/Driver/CMakeLists.txt
+index 9d85eafe5..ed4b0652f 100644
+--- a/third_party/proton/csrc/lib/Driver/CMakeLists.txt
++++ b/third_party/proton/csrc/lib/Driver/CMakeLists.txt
+@@ -1,10 +1,21 @@
+-add_proton_library(ProtonDriver
+-  Device.cpp
+-  GPU/CudaApi.cpp
+-  GPU/CuptiApi.cpp
+-  GPU/HipApi.cpp
+-  GPU/HsaApi.cpp
+-  GPU/NvtxApi.cpp
+-  GPU/RoctracerApi.cpp
+-  GPU/RocprofApi.cpp
+-)
++set(_proton_driver_sources Device.cpp)
++if(PROTON_BUILD_CUDA)
++  list(APPEND _proton_driver_sources
++    GPU/CudaApi.cpp
++    GPU/CuptiApi.cpp
++    GPU/NvtxApi.cpp)
++endif()
++if(PROTON_BUILD_HIP)
++  list(APPEND _proton_driver_sources
++    GPU/HipApi.cpp
++    GPU/HsaApi.cpp
++    GPU/RoctracerApi.cpp
++    GPU/RocprofApi.cpp)
++endif()
++if(PROTON_BUILD_CANN)
++  list(APPEND _proton_driver_sources GPU/CannApi.cpp)
++endif()
++if(PROTON_BUILD_MSPTI)
++  list(APPEND _proton_driver_sources GPU/MsptiApi.cpp)
++endif()
++add_proton_library(ProtonDriver ${_proton_driver_sources})
+diff --git a/third_party/proton/csrc/lib/Driver/GPU/CannApi.cpp b/third_party/proton/csrc/lib/Driver/GPU/CannApi.cpp
+new file mode 100644
+index 000000000..62109964c
+--- /dev/null
++++ b/third_party/proton/csrc/lib/Driver/GPU/CannApi.cpp
+@@ -0,0 +1,27 @@
++#include "Driver/GPU/CannApi.h"
++
++#include <nanobind/nanobind.h>
++#include <nanobind/stl/string.h>
++
++namespace nb = nanobind;
++
++namespace proton::cann {
++
++Device getDevice(uint64_t index) {
++  nb::gil_scoped_acquire gil;
++  auto utils = nb::module_::import_("triton.runtime")
++                   .attr("driver")
++                   .attr("active")
++                   .attr("utils");
++  auto arch = nb::cast<std::string>(utils.attr("get_arch")());
++  auto vectorCoreCount =
++      nb::cast<uint64_t>(utils.attr("get_aivector_core_num")());
++  auto vectorClockRate =
++      nb::cast<uint64_t>(utils.attr("get_vector_clock_rate")(index));
++  auto hbmClockRate =
++      nb::cast<uint64_t>(utils.attr("get_hbm_clock_rate")(index));
++  return Device(DeviceType::NPU, index, vectorClockRate, hbmClockRate,
++                /*busWidth=*/0, vectorCoreCount, arch);
++}
++
++} // namespace proton::cann
+diff --git a/third_party/proton/csrc/lib/Driver/GPU/MsptiApi.cpp b/third_party/proton/csrc/lib/Driver/GPU/MsptiApi.cpp
+new file mode 100644
+index 000000000..d90df0531
+--- /dev/null
++++ b/third_party/proton/csrc/lib/Driver/GPU/MsptiApi.cpp
+@@ -0,0 +1,63 @@
++#include "Driver/GPU/MsptiApi.h"
++#include "Device.h"
++#include "Driver/Dispatch.h"
++
++namespace proton {
++
++namespace mspti {
++
++#define STRINGIFY(x) #x
++#define TOSTRING(x) STRINGIFY(x)
++
++struct ExternLibMspti : public ExternLibBase {
++  using RetType = msptiResult;
++#ifdef MSPTI_LIB_DIR
++  // Dispatch loads ExternLib::name. A full path is required when libmspti.so
++  // is not already on the dynamic linker search path.
++  static constexpr const char *name =
++      TOSTRING(MSPTI_LIB_DIR) "/libmspti.so";
++#else
++  static constexpr const char *name = "libmspti.so";
++#endif
++  static constexpr RetType success = MSPTI_SUCCESS;
++  static void *lib;
++};
++
++void *ExternLibMspti::lib = nullptr;
++
++DEFINE_DISPATCH(ExternLibMspti, subscribe, msptiSubscribe,
++                msptiSubscriberHandle *, msptiCallbackFunc, void *)
++
++DEFINE_DISPATCH(ExternLibMspti, unsubscribe, msptiUnsubscribe,
++                msptiSubscriberHandle)
++
++DEFINE_DISPATCH(ExternLibMspti, enableCallback, msptiEnableCallback, uint32_t,
++                msptiSubscriberHandle, msptiCallbackDomain, msptiCallbackId)
++
++DEFINE_DISPATCH(ExternLibMspti, activityRegisterCallbacks,
++                msptiActivityRegisterCallbacks, msptiBuffersCallbackRequestFunc,
++                msptiBuffersCallbackCompleteFunc)
++
++DEFINE_DISPATCH(ExternLibMspti, activityEnable, msptiActivityEnable,
++                msptiActivityKind)
++
++DEFINE_DISPATCH(ExternLibMspti, activityDisable, msptiActivityDisable,
++                msptiActivityKind)
++
++DEFINE_DISPATCH(ExternLibMspti, activityFlushAll, msptiActivityFlushAll,
++                uint32_t)
++
++DEFINE_DISPATCH(ExternLibMspti, activityGetNextRecord,
++                msptiActivityGetNextRecord, uint8_t *, size_t, msptiActivity **)
++
++DEFINE_DISPATCH(ExternLibMspti, activityPushExternalCorrelationId,
++                msptiActivityPushExternalCorrelationId,
++                msptiExternalCorrelationKind, uint64_t)
++
++DEFINE_DISPATCH(ExternLibMspti, activityPopExternalCorrelationId,
++                msptiActivityPopExternalCorrelationId,
++                msptiExternalCorrelationKind, uint64_t *)
++
++} // namespace mspti
++
++} // namespace proton
+diff --git a/third_party/proton/csrc/lib/Profiler/CMakeLists.txt b/third_party/proton/csrc/lib/Profiler/CMakeLists.txt
+index 4993b013e..2d411fe43 100644
+--- a/third_party/proton/csrc/lib/Profiler/CMakeLists.txt
++++ b/third_party/proton/csrc/lib/Profiler/CMakeLists.txt
+@@ -1,13 +1,26 @@
+-add_proton_library(ProtonProfiler
++set(_proton_profiler_sources
+   Profiler.cpp
+   GPUProfiler.cpp
+   Graph.cpp
+-  Cupti/CuptiPCSampling.cpp
+-  Cupti/CuptiProfiler.cpp
+-  RocprofSDK/RocprofSDKPCSampling.cpp
+-  RocprofSDK/RocprofSDKPCSamplingSourceLocations.cpp
+-  RocTracer/RoctracerProfiler.cpp
+-  RocprofSDK/RocprofSDKProfiler.cpp
+   Instrumentation/InstrumentationProfiler.cpp
+   Instrumentation/Metadata.cpp
+ )
++if(PROTON_BUILD_CUDA)
++  list(APPEND _proton_profiler_sources
++    Cupti/CuptiPCSampling.cpp
++    Cupti/CuptiProfiler.cpp)
++endif()
++if(PROTON_BUILD_HIP)
++  list(APPEND _proton_profiler_sources
++    RocprofSDK/RocprofSDKPCSampling.cpp
++    RocprofSDK/RocprofSDKPCSamplingSourceLocations.cpp
++    RocTracer/RoctracerProfiler.cpp
++    RocprofSDK/RocprofSDKProfiler.cpp)
++endif()
++if(PROTON_BUILD_MSPTI)
++  list(APPEND _proton_profiler_sources Mspti/MsptiProfiler.cpp)
++endif()
++if(PROTON_BUILD_CANN)
++  list(APPEND _proton_profiler_sources Instrumentation/AscendRuntime.cpp)
++endif()
++add_proton_library(ProtonProfiler ${_proton_profiler_sources})
+diff --git a/third_party/proton/csrc/lib/Profiler/Instrumentation/AscendRuntime.cpp b/third_party/proton/csrc/lib/Profiler/Instrumentation/AscendRuntime.cpp
+new file mode 100644
+index 000000000..5ff106b87
+--- /dev/null
++++ b/third_party/proton/csrc/lib/Profiler/Instrumentation/AscendRuntime.cpp
+@@ -0,0 +1,171 @@
++#include "Profiler/Instrumentation/AscendRuntime.h"
++#include "Driver/Dispatch.h"
++
++#include <acl/acl.h>
++#include <acl/acl_rt.h>
++#include <algorithm>
++#include <cstdint>
++#include <stdexcept>
++#include <string>
++
++namespace proton {
++
++namespace {
++struct ExternLibAcl : public ExternLibBase {
++  using RetType = aclError;
++  static constexpr const char *name = "libascendcl.so";
++  static constexpr RetType success = ACL_ERROR_NONE;
++  static inline void *lib = nullptr;
++};
++} // namespace
++
++void AscendRuntime::unsupported(const char *what) {
++  throw std::runtime_error(std::string("AscendRuntime does not implement ") +
++                           what);
++}
++
++void AscendRuntime::launchKernel(void *, unsigned int, unsigned int,
++                                 unsigned int, unsigned int, unsigned int,
++                                 unsigned int, unsigned int, void *, void **,
++                                 void **) {
++  unsupported("launchKernel");
++}
++
++void AscendRuntime::memset(void *, uint32_t, size_t, void *) {
++  unsupported("memset");
++}
++
++void AscendRuntime::allocateHostBuffer(uint8_t **buffer, size_t size, bool) {
++  static decltype(&aclrtMallocHost) mallocHost = nullptr;
++  aclError ret = Dispatch<ExternLibAcl>::exec<false>(
++      mallocHost, "aclrtMallocHost", reinterpret_cast<void **>(buffer), size);
++  if (ret != ACL_ERROR_NONE) {
++    throw std::runtime_error("Failed to allocate host buffer: " +
++                             std::to_string(ret));
++  }
++}
++
++void AscendRuntime::getHostDevicePointer(uint8_t *, uint8_t **) {
++  unsupported("getHostDevicePointer");
++}
++
++void AscendRuntime::freeHostBuffer(uint8_t *buffer) {
++  static decltype(&aclrtFreeHost) freeHost = nullptr;
++  aclError ret =
++      Dispatch<ExternLibAcl>::exec<false>(freeHost, "aclrtFreeHost", buffer);
++  if (ret != ACL_ERROR_NONE) {
++    throw std::runtime_error("Failed to free host buffer: " +
++                             std::to_string(ret));
++  }
++}
++
++void AscendRuntime::allocateDeviceBuffer(uint8_t **, size_t) {
++  unsupported("allocateDeviceBuffer");
++}
++
++void AscendRuntime::freeDeviceBuffer(uint8_t *) {
++  unsupported("freeDeviceBuffer");
++}
++
++void AscendRuntime::copyDeviceToHostAsync(void *, const void *, size_t,
++                                          void *) {
++  unsupported("copyDeviceToHostAsync");
++}
++
++void *AscendRuntime::getDevice() {
++  static decltype(&aclrtGetDevice) getDeviceFn = nullptr;
++  int32_t deviceId = 0;
++  aclError ret = Dispatch<ExternLibAcl>::exec<false>(getDeviceFn,
++                                                     "aclrtGetDevice",
++                                                     &deviceId);
++  if (ret != ACL_ERROR_NONE) {
++    throw std::runtime_error("Failed to get device: " + std::to_string(ret));
++  }
++  return reinterpret_cast<void *>(static_cast<uintptr_t>(deviceId));
++}
++
++void *AscendRuntime::getPriorityStream() {
++  static decltype(&aclrtCreateStreamWithConfig) createStream = nullptr;
++  aclrtStream stream = nullptr;
++  aclError ret = Dispatch<ExternLibAcl>::exec<false>(
++      createStream, "aclrtCreateStreamWithConfig", &stream, 0,
++      ACL_STREAM_FAST_LAUNCH);
++  if (ret != ACL_ERROR_NONE) {
++    throw std::runtime_error("Failed to create stream: " + std::to_string(ret));
++  }
++  return reinterpret_cast<void *>(stream);
++}
++
++void AscendRuntime::destroyStream(void *stream) {
++  static decltype(&aclrtDestroyStream) destroyStreamFn = nullptr;
++  aclError ret = Dispatch<ExternLibAcl>::exec<false>(
++      destroyStreamFn, "aclrtDestroyStream",
++      reinterpret_cast<aclrtStream>(stream));
++  if (ret != ACL_ERROR_NONE) {
++    throw std::runtime_error("Failed to destroy stream: " +
++                             std::to_string(ret));
++  }
++}
++
++void AscendRuntime::synchronizeStream(void *stream) {
++  static decltype(&aclrtSynchronizeStream) synchronizeStreamFn = nullptr;
++  aclError ret = Dispatch<ExternLibAcl>::exec<false>(
++      synchronizeStreamFn, "aclrtSynchronizeStream",
++      reinterpret_cast<aclrtStream>(stream));
++  if (ret != ACL_ERROR_NONE) {
++    throw std::runtime_error("Failed to synchronize stream: " +
++                             std::to_string(ret));
++  }
++}
++
++void AscendRuntime::synchronizeDevice() {
++  static decltype(&aclrtSynchronizeDevice) synchronizeDeviceFn = nullptr;
++  aclError ret = Dispatch<ExternLibAcl>::exec<false>(
++      synchronizeDeviceFn, "aclrtSynchronizeDevice");
++  if (ret != ACL_ERROR_NONE) {
++    throw std::runtime_error("Failed to synchronize device: " +
++                             std::to_string(ret));
++  }
++}
++
++std::optional<int64_t> AscendRuntime::getTimeShiftCost() const {
++  // Uncalibrated subtraction can invert short and nested scope intervals.
++  // Keep raw timestamps until a device-specific calibration is validated.
++  return 0;
++}
++
++void AscendRuntime::processHostBuffer(
++    uint8_t *hostBuffer, size_t hostBufferSize, uint8_t *deviceBuffer,
++    size_t deviceBufferSize, void *stream,
++    std::function<void(uint8_t *, size_t)> callback) {
++  static decltype(&aclrtMemcpyAsync) memcpyAsync = nullptr;
++  static decltype(&aclrtSynchronizeStream) synchronizeStreamFn = nullptr;
++  int64_t chunkSize = std::min(hostBufferSize, deviceBufferSize);
++  int64_t sizeLeftOnDevice = deviceBufferSize;
++
++  while (chunkSize > 0) {
++    aclError ret = Dispatch<ExternLibAcl>::exec<false>(
++        memcpyAsync, "aclrtMemcpyAsync", reinterpret_cast<void *>(hostBuffer),
++        chunkSize, reinterpret_cast<void *>(deviceBuffer), chunkSize,
++        ACL_MEMCPY_DEVICE_TO_HOST, reinterpret_cast<aclrtStream>(stream));
++    if (ret != ACL_ERROR_NONE) {
++      throw std::runtime_error("Failed to copy memory from device to host: " +
++                               std::to_string(ret));
++    }
++    ret = Dispatch<ExternLibAcl>::exec<false>(
++        synchronizeStreamFn, "aclrtSynchronizeStream",
++        reinterpret_cast<aclrtStream>(stream));
++    if (ret != ACL_ERROR_NONE) {
++      throw std::runtime_error(
++          "Failed to synchronize stream during buffer processing: " +
++          std::to_string(ret));
++    }
++    callback(hostBuffer, chunkSize);
++    sizeLeftOnDevice -= chunkSize;
++    deviceBuffer += chunkSize;
++    chunkSize =
++        std::min(static_cast<int64_t>(hostBufferSize), sizeLeftOnDevice);
++  }
++}
++
++} // namespace proton
+diff --git a/third_party/proton/csrc/lib/Profiler/Instrumentation/InstrumentationProfiler.cpp b/third_party/proton/csrc/lib/Profiler/Instrumentation/InstrumentationProfiler.cpp
+index 38b518abc..c1574c0db 100644
+--- a/third_party/proton/csrc/lib/Profiler/Instrumentation/InstrumentationProfiler.cpp
++++ b/third_party/proton/csrc/lib/Profiler/Instrumentation/InstrumentationProfiler.cpp
+@@ -26,6 +26,48 @@ constexpr size_t MAX_HOST_BUFFER_SIZE = 4LL * 1024LL * 1024LL * 1024LL; // 4GB
+ 
+ InstrumentationProfiler::~InstrumentationProfiler() {}
+ 
++void InstrumentationProfiler::recordInstrumentationEvents(
++    uint64_t functionId, const std::vector<std::array<uint64_t, 6>> &records) {
++#ifndef PROTON_BUILD_CANN
++  (void)functionId;
++  (void)records;
++  throw makeInvalidArgument("NPU instrumentation support is not built");
++#else
++  if (!runtime || runtime->getDeviceType() != DeviceType::NPU) {
++    throw makeInvalidArgument(
++        "Instrumentation events require an active NPU instrumentation session");
++  }
++  auto &contexts = functionScopeIdContexts.at(functionId);
++  for (const auto &record : records) {
++    if (record[0] < 11 || record[0] > 28 || record[1] > 10 ||
++        record[4] < record[3] || !contexts.contains(record[2])) {
++      throw makeInvalidArgument("Invalid instrumentation scope event");
++    }
++  }
++  const auto &name = functionNames.at(functionId);
++  enterOp(Scope(name));
++  void *device = runtime->getDevice();
++  for (const auto &record : records) {
++    auto duration = record[4] - record[3];
++    for (const auto &[data, baseEntry] : dataToEntryMap) {
++      auto kernelId = baseEntry.id;
++      auto entry =
++          data->addOp(baseEntry.phase, kernelId, contexts.at(record[2]));
++      entry.upsertMetric(std::make_unique<CycleMetric>(
++          record[3], record[4], duration, static_cast<double>(duration),
++          kernelId,
++          name + " [instrumentation capture " + std::to_string(kernelId) + "]",
++          record[0], (record[0] - 11) / 3, record[1],
++          static_cast<uint64_t>(reinterpret_cast<uintptr_t>(device)),
++          static_cast<uint64_t>(runtime->getDeviceType()), 0, 0, 0, 0,
++          /*isAsync=*/false, /*endUnitId=*/0, static_cast<double>(record[5]),
++          /*channelTrace=*/true));
++    }
++  }
++  exitOp(Scope(name));
++#endif
++}
++
+ void InstrumentationProfiler::doStart() {
+   // Start the instrumentation profiler.
+ }
+@@ -116,13 +158,14 @@ InstrumentationProfiler::getParserConfig(uint64_t functionId,
+   // Only support circular layout parser for now, but we will extend the support
+   // to other parsers in the future
+   auto config = std::make_shared<CircularLayoutParserConfig>();
++  config->errorPolicy = runtime->getParserErrorPolicy();
+   config->scratchMemSize =
+       functionMetadata.at(functionId).getScratchMemorySize();
+   if (modeOptions.contains("granularity") &&
+       modeOptions.at("granularity") != "GRANULARITY.WARP") {
+     throw makeInvalidArgument("Only warp granularity is supported for now");
+   }
+-  config->totalUnits = functionMetadata.at(functionId).getNumWarps();
++  config->totalUnits = functionMetadata.at(functionId).getNumUnits();
+   config->numBlocks = bufferSize / config->scratchMemSize;
+   config->uidVec = getUnitIdVector(modeOptions, config->totalUnits);
+ 
+@@ -147,6 +190,18 @@ void InstrumentationProfiler::initFunctionMetadata(
+     const std::vector<std::pair<size_t, size_t>> &scopeIdParentPairs,
+     const std::string &metadataPath) {
+   if (functionScopeIdNames.contains(functionId)) {
++    if (runtime->allowRepeatedFunctionMetadata() &&
++        functionNames.at(functionId) == functionName &&
++        scopeIdPairs.size() == functionScopeIdNames.at(functionId).size() &&
++        functionScopeIdNames.at(functionId) ==
++            std::map<size_t, std::string>(scopeIdPairs.begin(),
++                                          scopeIdPairs.end()) &&
++        functionScopeIdParents.at(functionId) ==
++            std::map<size_t, size_t>(scopeIdParentPairs.begin(),
++                                     scopeIdParentPairs.end()) &&
++        functionMetadata.at(functionId) ==
++            InstrumentationMetadata(metadataPath))
++      return;
+     throw makeInvalidArgument(
+         "Duplicate function id: " + std::to_string(functionId) +
+         " for function " + functionName);
+@@ -169,6 +224,7 @@ void InstrumentationProfiler::initFunctionMetadata(
+     auto parentId = pair.second;
+     scopeIdParentMap[scopeId] = parentId;
+   }
++  functionScopeIdParents[functionId] = scopeIdParentMap;
+   for (auto &[scopeId, name] : functionScopeIdNames[functionId]) {
+     std::vector<Context> reversedContexts;
+     reversedContexts.emplace_back(name);
+@@ -192,6 +248,7 @@ void InstrumentationProfiler::initFunctionMetadata(
+ 
+ void InstrumentationProfiler::destroyFunctionMetadata(uint64_t functionId) {
+   functionScopeIdNames.erase(functionId);
++  functionScopeIdParents.erase(functionId);
+   functionScopeIdContexts.erase(functionId);
+   functionNames.erase(functionId);
+   functionMetadata.erase(functionId);
+@@ -239,7 +296,9 @@ void InstrumentationProfiler::exitInstrumentedOp(uint64_t streamId,
+   }
+ 
+   int64_t timeShiftCost = 0;
+-  if (modeOptions.contains("optimizations")) {
++  if (auto runtimeCost = runtime->getTimeShiftCost()) {
++    timeShiftCost = *runtimeCost;
++  } else if (modeOptions.contains("optimizations")) {
+     auto optimizations = proton::split(modeOptions.at("optimizations"), ",");
+     if (std::find(optimizations.begin(), optimizations.end(), "time_shift") !=
+         optimizations.end())
+@@ -272,7 +331,8 @@ void InstrumentationProfiler::exitInstrumentedOp(uint64_t streamId,
+                     static_cast<uint64_t>(reinterpret_cast<uintptr_t>(device)),
+                     static_cast<uint64_t>(runtime->getDeviceType()),
+                     timeShiftCost, blockTrace.initTime, blockTrace.preFinalTime,
+-                    blockTrace.postFinalTime));
++                    blockTrace.postFinalTime, /*isAsync=*/false,
++                    /*endUnitId=*/0, runtime->getCycleCounterFreqMhz()));
+               }
+             }
+           }
+@@ -294,7 +354,8 @@ void InstrumentationProfiler::exitInstrumentedOp(uint64_t streamId,
+                   static_cast<uint64_t>(reinterpret_cast<uintptr_t>(device)),
+                   static_cast<uint64_t>(runtime->getDeviceType()),
+                   timeShiftCost, blockTrace.initTime, blockTrace.preFinalTime,
+-                  blockTrace.postFinalTime, /*isAsync=*/true, end.uid));
++                  blockTrace.postFinalTime, /*isAsync=*/true, end.uid,
++                  runtime->getCycleCounterFreqMhz()));
+             }
+           }
+         }
+diff --git a/third_party/proton/csrc/lib/Profiler/Instrumentation/Metadata.cpp b/third_party/proton/csrc/lib/Profiler/Instrumentation/Metadata.cpp
+index e61553741..48b3f1b81 100644
+--- a/third_party/proton/csrc/lib/Profiler/Instrumentation/Metadata.cpp
++++ b/third_party/proton/csrc/lib/Profiler/Instrumentation/Metadata.cpp
+@@ -25,6 +25,11 @@ void InstrumentationMetadata::parse() {
+   if (metadataJson.contains("num_warps")) {
+     numWarps = metadataJson["num_warps"].get<size_t>();
+   }
++
++  numUnits = numWarps;
++  if (metadataJson.contains("profile_num_units")) {
++    numUnits = metadataJson["profile_num_units"].get<size_t>();
++  }
+ }
+ 
+ } // namespace proton
+diff --git a/third_party/proton/csrc/lib/Profiler/Mspti/MsptiProfiler.cpp b/third_party/proton/csrc/lib/Profiler/Mspti/MsptiProfiler.cpp
+new file mode 100644
+index 000000000..1861beeb6
+--- /dev/null
++++ b/third_party/proton/csrc/lib/Profiler/Mspti/MsptiProfiler.cpp
+@@ -0,0 +1,361 @@
++#include "Profiler/Mspti/MsptiProfiler.h"
++#include "Context/Context.h"
++#include "Data/Metric.h"
++#include "Device.h"
++#include "Driver/GPU/MsptiApi.h"
++
++#include <atomic>
++#include <cstdlib>
++#include <deque>
++#include <memory>
++#include <mutex>
++#include <stdexcept>
++#include <string>
++#include <thread>
++#include <utility>
++#include <vector>
++
++namespace proton {
++
++template <>
++thread_local GPUProfiler<MsptiProfiler>::ThreadState
++    GPUProfiler<MsptiProfiler>::threadState(MsptiProfiler::instance());
++
++template <>
++thread_local std::deque<size_t>
++    GPUProfiler<MsptiProfiler>::Correlation::externIdQueue{};
++
++namespace {
++
++thread_local std::vector<bool> callbackOwnsOp;
++thread_local bool callbackCreatingOp = false;
++// Triton launch hooks and MSPTI runtime callbacks can run on different
++// threads. Preserve launch order so callbacks can reuse hook-created ops.
++std::deque<uint64_t> pendingExternalIds;
++std::mutex pendingExternalIdsMutex;
++std::atomic<size_t> pendingKernelActivities{0};
++std::mutex activeStatesMutex;
++std::map<std::thread::id, Context> activeStates;
++
++std::optional<Context> getActiveState() {
++  std::lock_guard<std::mutex> lock(activeStatesMutex);
++  if (activeStates.empty())
++    return std::nullopt;
++  const auto &state = activeStates.begin()->second;
++  for (const auto &entry : activeStates) {
++    if (entry.second != state)
++      return std::nullopt;
++  }
++  return state;
++}
++
++class ScopedCallbackState {
++public:
++  ScopedCallbackState() : previousState(ContextSource::getThreadState()) {
++    if (previousState.has_value())
++      return;
++    auto activeState = getActiveState();
++    if (!activeState.has_value())
++      return;
++    ContextSource::setThreadState(std::move(activeState));
++    installedState = true;
++  }
++
++  ~ScopedCallbackState() {
++    if (installedState)
++      ContextSource::setThreadState(std::move(previousState));
++  }
++
++private:
++  std::optional<Context> previousState;
++  bool installedState{false};
++};
++
++std::unique_ptr<Metric>
++convertActivityToMetric(const msptiActivityKernel *kernel) {
++  if (kernel->start == 0 && kernel->end == 0)
++    return nullptr;
++  if (kernel->start >= kernel->end)
++    return nullptr;
++  return std::make_unique<KernelMetric>(
++      static_cast<uint64_t>(kernel->start), static_cast<uint64_t>(kernel->end),
++      /*invocations=*/1, static_cast<uint64_t>(kernel->ds.deviceId),
++      static_cast<uint64_t>(DeviceType::NPU),
++      static_cast<uint64_t>(kernel->ds.streamId));
++}
++
++void processActivityKernel(CorrIdToExternIdMap &corrIdToExternId,
++                           ExternIdToStateMap &externIdToState,
++                           const msptiActivityKernel *kernel,
++                           const std::string &activityKernelName) {
++  auto corrId = kernel->correlationId;
++  size_t externId = 0;
++  if (!corrIdToExternId.withRead(
++          corrId, [&](size_t value) { externId = value; })) {
++    return;
++  }
++  bool isMissingName = false;
++  DataToEntryMap dataToEntry;
++  if (!externIdToState.withRead(externId, [&](const ExternIdState &state) {
++        isMissingName = state.isMissingName;
++        dataToEntry = state.dataToEntry;
++      })) {
++    return;
++  }
++  const std::string apiKernelName =
++      activityKernelName.empty() ? "kernel" : activityKernelName;
++  for (auto &[data, entry] : dataToEntry) {
++    auto metric = convertActivityToMetric(kernel);
++    if (!metric)
++      continue;
++    if (isMissingName) {
++      auto child =
++          data->addOp(entry.phase, entry.id, {Context(apiKernelName)});
++      child.upsertMetric(std::move(metric));
++    } else {
++      entry.upsertMetric(std::move(metric));
++    }
++  }
++  externIdToState.erase(externId);
++  corrIdToExternId.erase(corrId);
++
++  auto pending = pendingKernelActivities.load(std::memory_order_relaxed);
++  while (pending != 0 && !pendingKernelActivities.compare_exchange_weak(
++                             pending, pending - 1, std::memory_order_relaxed)) {
++  }
++}
++
++bool isDriverAPILaunch(msptiCallbackId cbId) {
++  return cbId == MSPTI_CBID_RUNTIME_LAUNCH ||
++         cbId == MSPTI_CBID_RUNTIME_AICPU_LAUNCH ||
++         cbId == MSPTI_CBID_RUNTIME_AIV_LAUNCH ||
++         cbId == MSPTI_CBID_RUNTIME_FFTS_LAUNCH ||
++         cbId == MSPTI_CBID_RUNTIME_CPU_LAUNCH;
++}
++
++void setRuntimeCallbacks(msptiSubscriberHandle subscriber, bool enable) {
++#define CALLBACK_ENABLE(id)                                                    \
++  mspti::enableCallback<true>(static_cast<uint32_t>(enable), subscriber,       \
++                              MSPTI_CB_DOMAIN_RUNTIME, (id))
++
++  CALLBACK_ENABLE(MSPTI_CBID_RUNTIME_LAUNCH);
++  CALLBACK_ENABLE(MSPTI_CBID_RUNTIME_AICPU_LAUNCH);
++  CALLBACK_ENABLE(MSPTI_CBID_RUNTIME_AIV_LAUNCH);
++  CALLBACK_ENABLE(MSPTI_CBID_RUNTIME_FFTS_LAUNCH);
++  CALLBACK_ENABLE(MSPTI_CBID_RUNTIME_CPU_LAUNCH);
++#undef CALLBACK_ENABLE
++}
++
++} // namespace
++
++struct MsptiProfiler::MsptiProfilerPimpl
++    : public GPUProfiler<MsptiProfiler>::GPUProfilerPimplInterface {
++
++  MsptiProfilerPimpl(MsptiProfiler &profiler)
++      : GPUProfiler<MsptiProfiler>::GPUProfilerPimplInterface(profiler) {}
++  virtual ~MsptiProfilerPimpl() = default;
++
++  void doStart() override;
++  void doFlush() override;
++  void doStop() override;
++
++  static void allocBuffer(uint8_t **buffer, size_t *bufferSize,
++                          size_t *maxNumRecords);
++  static void completeBuffer(uint8_t *buffer, size_t size, size_t validSize);
++  static void callbackFn(void *userData, msptiCallbackDomain domain,
++                         msptiCallbackId cbId, const msptiCallbackData *cbData);
++
++  static constexpr size_t BufferSize = 64 * 1024 * 1024;
++
++  msptiSubscriberHandle subscriber{};
++};
++
++void MsptiProfiler::MsptiProfilerPimpl::allocBuffer(uint8_t **buffer,
++                                                    size_t *bufferSize,
++                                                    size_t *maxNumRecords) {
++  *buffer = static_cast<uint8_t *>(std::malloc(BufferSize));
++  if (!*buffer)
++    throw std::runtime_error("[proton/mspti] allocBuffer: malloc failed");
++  *bufferSize = BufferSize;
++  *maxNumRecords = 0;
++}
++
++void MsptiProfiler::MsptiProfilerPimpl::completeBuffer(uint8_t *buffer,
++                                                       size_t /*size*/,
++                                                       size_t validSize) {
++  MsptiProfiler &profiler = threadState.profiler;
++  if (validSize == 0 || buffer == nullptr) {
++    std::free(buffer);
++    return;
++  }
++
++  msptiActivity *record = nullptr;
++  std::vector<msptiActivityKernel> kernelRecords;
++  std::vector<std::string> kernelNames;
++  do {
++    auto status =
++        mspti::activityGetNextRecord<false>(buffer, validSize, &record);
++    if (status == MSPTI_SUCCESS) {
++      if (record->kind == MSPTI_ACTIVITY_KIND_KERNEL) {
++        auto *kernel = reinterpret_cast<const msptiActivityKernel *>(record);
++        kernelRecords.push_back(*kernel);
++        // The name pointer is only stable while MSPTI owns the current record.
++        kernelNames.emplace_back(kernel->name == nullptr ? "" : kernel->name);
++      } else if (record->kind == MSPTI_ACTIVITY_KIND_EXTERNAL_CORRELATION) {
++        auto *external =
++            reinterpret_cast<const msptiActivityExternalCorrelation *>(record);
++        if (external->externalKind == MSPTI_EXTERNAL_CORRELATION_KIND_CUSTOM0) {
++          profiler.correlation.corrIdToExternId.insert(
++              external->correlationId,
++              static_cast<size_t>(external->externalId));
++        }
++      }
++    } else if (status == MSPTI_ERROR_MAX_LIMIT_REACHED) {
++      break;
++    } else {
++      throw std::runtime_error("mspti::activityGetNextRecord failed");
++    }
++  } while (true);
++
++  // MSPTI does not guarantee that external-correlation records precede kernel
++  // records in a completed buffer. Build all mappings before consuming kernels.
++  for (size_t index = 0; index < kernelRecords.size(); ++index) {
++    processActivityKernel(profiler.correlation.corrIdToExternId,
++                          profiler.correlation.externIdToState,
++                          &kernelRecords[index], kernelNames[index]);
++  }
++
++  std::free(buffer);
++}
++
++void MsptiProfiler::MsptiProfilerPimpl::callbackFn(
++    void * /*userData*/, msptiCallbackDomain domain, msptiCallbackId cbId,
++    const msptiCallbackData *cbData) {
++  if (domain != MSPTI_CB_DOMAIN_RUNTIME)
++    return;
++  if (!isDriverAPILaunch(cbId))
++    return;
++
++  if (cbData->callbackSite == MSPTI_API_ENTER) {
++    uint64_t externalId = Scope::DummyScopeId;
++    bool hasHookOp = false;
++    {
++      std::lock_guard<std::mutex> lock(pendingExternalIdsMutex);
++      if (!pendingExternalIds.empty()) {
++        externalId = pendingExternalIds.front();
++        pendingExternalIds.pop_front();
++        hasHookOp = true;
++      }
++    }
++
++    bool ownsOp = false;
++    if (!hasHookOp) {
++      ScopedCallbackState callbackState;
++      callbackCreatingOp = true;
++      threadState.enterOp(Scope(""));
++      callbackCreatingOp = false;
++      externalId = threadState.scopeStack.back().scopeId;
++      ownsOp = true;
++    }
++    mspti::activityPushExternalCorrelationId<true>(
++        MSPTI_EXTERNAL_CORRELATION_KIND_CUSTOM0, externalId);
++    callbackOwnsOp.push_back(ownsOp);
++    pendingKernelActivities.fetch_add(1, std::memory_order_relaxed);
++  } else if (cbData->callbackSite == MSPTI_API_EXIT) {
++    if (!callbackOwnsOp.empty()) {
++      uint64_t externalId = 0;
++      mspti::activityPopExternalCorrelationId<true>(
++          MSPTI_EXTERNAL_CORRELATION_KIND_CUSTOM0, &externalId);
++      if (callbackOwnsOp.back())
++        threadState.exitOp();
++      callbackOwnsOp.pop_back();
++    }
++  }
++}
++
++void MsptiProfiler::MsptiProfilerPimpl::doStart() {
++  {
++    std::lock_guard<std::mutex> lock(pendingExternalIdsMutex);
++    pendingExternalIds.clear();
++  }
++  profiler.correlation.corrIdToExternId.clear();
++  profiler.correlation.externIdToState.clear();
++  pendingKernelActivities.store(0, std::memory_order_relaxed);
++  mspti::subscribe<true>(&subscriber, callbackFn, nullptr);
++  mspti::activityRegisterCallbacks<true>(allocBuffer, completeBuffer);
++  mspti::activityEnable<true>(MSPTI_ACTIVITY_KIND_KERNEL);
++  mspti::activityEnable<true>(MSPTI_ACTIVITY_KIND_EXTERNAL_CORRELATION);
++  setRuntimeCallbacks(subscriber, /*enable=*/true);
++}
++
++void MsptiProfiler::MsptiProfilerPimpl::doFlush() {
++  mspti::activityFlushAll<true>(/*flag=*/0);
++  if (pendingKernelActivities.load(std::memory_order_relaxed) != 0) {
++    // MSPTI 26.1 flushes its host ActivityBuffer but does not flush the
++    // device profiling channel. Cycling only KERNEL forces those SOC records
++    // through KernelParser while the Proton Data objects are still registered.
++    mspti::activityDisable<true>(MSPTI_ACTIVITY_KIND_KERNEL);
++    mspti::activityFlushAll<true>(/*flag=*/0);
++    mspti::activityEnable<true>(MSPTI_ACTIVITY_KIND_KERNEL);
++  }
++  mspti::activityFlushAll<true>(/*flag=*/1);
++}
++
++void MsptiProfiler::MsptiProfilerPimpl::doStop() {
++  mspti::activityDisable<true>(MSPTI_ACTIVITY_KIND_EXTERNAL_CORRELATION);
++  mspti::activityDisable<true>(MSPTI_ACTIVITY_KIND_KERNEL);
++  setRuntimeCallbacks(subscriber, /*enable=*/false);
++  mspti::unsubscribe<true>(subscriber);
++  subscriber = nullptr;
++  {
++    std::lock_guard<std::mutex> lock(activeStatesMutex);
++    activeStates.clear();
++  }
++  profiler.correlation.corrIdToExternId.clear();
++  profiler.correlation.externIdToState.clear();
++  pendingKernelActivities.store(0, std::memory_order_relaxed);
++  std::lock_guard<std::mutex> lock(pendingExternalIdsMutex);
++  pendingExternalIds.clear();
++}
++
++MsptiProfiler::MsptiProfiler() {
++  pImpl = std::make_unique<MsptiProfilerPimpl>(*this);
++}
++
++MsptiProfiler::~MsptiProfiler() = default;
++
++void MsptiProfiler::setState(std::optional<Context> state) {
++  std::lock_guard<std::mutex> lock(activeStatesMutex);
++  const auto threadId = std::this_thread::get_id();
++  if (state)
++    activeStates[threadId] = std::move(*state);
++  else
++    activeStates.erase(threadId);
++}
++
++void MsptiProfiler::startOp(const Scope &scope) {
++  GPUProfiler<MsptiProfiler>::startOp(scope);
++  correlation.externIdToState.upsert(scope.scopeId, [&](ExternIdState &state) {
++    state.numNodes = 1;
++    state.dataToEntry = threadState.dataToEntry;
++    state.isMissingName = callbackCreatingOp;
++  });
++  if (callbackCreatingOp)
++    return;
++  std::lock_guard<std::mutex> lock(pendingExternalIdsMutex);
++  pendingExternalIds.push_back(static_cast<uint64_t>(scope.scopeId));
++}
++
++void MsptiProfiler::stopOp(const Scope &scope) {
++  GPUProfiler<MsptiProfiler>::stopOp(scope);
++}
++
++void MsptiProfiler::doSetMode(const std::vector<std::string> &modeAndOptions) {
++  auto mode = modeAndOptions[0];
++  if (!mode.empty()) {
++    throw std::invalid_argument("[PROTON] MsptiProfiler: unsupported mode: " +
++                                mode);
++  }
++}
++
++} // namespace proton
+diff --git a/third_party/proton/csrc/lib/Runtime/CMakeLists.txt b/third_party/proton/csrc/lib/Runtime/CMakeLists.txt
+index 8c8e93e35..a6cd9e66e 100644
+--- a/third_party/proton/csrc/lib/Runtime/CMakeLists.txt
++++ b/third_party/proton/csrc/lib/Runtime/CMakeLists.txt
+@@ -1,4 +1,10 @@
+-add_proton_library(ProtonRuntime
+-  CudaRuntime.cpp
+-  HipRuntime.cpp
+-)
++set(_proton_runtime_sources)
++if(PROTON_BUILD_CUDA)
++  list(APPEND _proton_runtime_sources CudaRuntime.cpp)
++endif()
++if(PROTON_BUILD_HIP)
++  list(APPEND _proton_runtime_sources HipRuntime.cpp)
++endif()
++if(_proton_runtime_sources)
++  add_proton_library(ProtonRuntime ${_proton_runtime_sources})
++endif()
+diff --git a/third_party/proton/csrc/lib/Session/Session.cpp b/third_party/proton/csrc/lib/Session/Session.cpp
+index 4ff36a251..0cbe64050 100644
+--- a/third_party/proton/csrc/lib/Session/Session.cpp
++++ b/third_party/proton/csrc/lib/Session/Session.cpp
+@@ -160,6 +160,9 @@ void SessionManager::activateSessionImpl(size_t sessionId) {
+                                               instrumentationInterfaceCounts);
+   registerInterface<ContextSource>(sessionId, contextSourceCounts);
+   registerInterface<MetricInterface>(sessionId, metricInterfaceCounts);
++  registerInterface<StateInterface>(sessionId, stateInterfaceCounts);
++  for (auto *interface : sessions[sessionId]->getInterfaces<StateInterface>())
++    interface->setState(ContextSource::getThreadState());
+ }
+ 
+ void SessionManager::deactivateSessionImpl(size_t sessionId, bool flushing) {
+@@ -175,6 +178,7 @@ void SessionManager::deactivateSessionImpl(size_t sessionId, bool flushing) {
+                                                 instrumentationInterfaceCounts);
+   unregisterInterface<ContextSource>(sessionId, contextSourceCounts);
+   unregisterInterface<MetricInterface>(sessionId, metricInterfaceCounts);
++  unregisterInterface<StateInterface>(sessionId, stateInterfaceCounts);
+ }
+ 
+ void SessionManager::removeSession(size_t sessionId) {
+@@ -338,6 +342,8 @@ void SessionManager::setState(std::optional<Context> context) {
+       contextSource->setState(context);
+     }
+   }
++  executeInterface(stateInterfaceCounts,
++                   [&](auto *interface) { interface->setState(context); });
+ }
+ 
+ size_t SessionManager::getContextDepth(size_t sessionId) {
+diff --git a/third_party/proton/proton/ascend_perf_monitor.py b/third_party/proton/proton/ascend_perf_monitor.py
+new file mode 100644
+index 000000000..613b235fe
+--- /dev/null
++++ b/third_party/proton/proton/ascend_perf_monitor.py
+@@ -0,0 +1,240 @@
++"""Serialized Hardware sampling. The device ABI is supplied by CANN and the driver."""
++import ctypes as C
++import json
++import os
++from pathlib import Path
++import struct
++import threading
++import time
++import warnings
++
++_CHANNELS = range(11, 29)  # Six triplets: AIC, AIV0, AIV1.
++_MAX_BYTES = 64 << 20
++_MAX_RECORDS = (16 << 20) // 32
++
++
++def _decode(raw, clocks):
++    records = []
++    incomplete = 0
++    for channel, data in raw.items():
++        starts = {}
++        cycle = 0
++        tail = len(data) % 4
++        incomplete += bool(tail)
++        for delta, info in struct.iter_unpack("<HH", memoryview(data)[:len(data) - tail]):
++            pipe = info >> 12
++            if pipe not in (0, 1, 2, 3, 4, 5, 10, 15):
++                continue
++            cycle += delta
++            scope = info & 0x3ff
++            if pipe == 15 or not info & 0x400 or scope >= 0x188:
++                continue  # Status words and the protocol-v2 drain markers are not user scopes.
++            key = (pipe, scope)
++            if info & 0x800:
++                start = starts.pop(key, None)
++                if start is None:
++                    incomplete += 1
++                else:
++                    if len(records) >= _MAX_RECORDS:
++                        raise RuntimeError("Decoded record limit exceeded")
++                    clock = clocks[(channel - _CHANNELS.start) % 3 != 0]
++                    records.append((channel, pipe, scope, start, cycle, clock))
++            else:
++                incomplete += key in starts
++                starts[key] = cycle
++        incomplete += len(starts)
++    return records, incomplete
++
++
++class _CommandParams(C.Structure):
++    _fields_ = [("path_len", C.c_uint32), ("limit", C.c_uint32), ("data_len", C.c_uint32), ("path", C.c_char * 1024),
++                ("data", C.c_char * 4096)]
++
++
++class _Command(C.Structure):
++    _fields_ = [("switch", C.c_uint64), ("switch_hi", C.c_uint64), ("count", C.c_uint32), ("devices", C.c_uint32 * 64),
++                ("model", C.c_uint32), ("kind", C.c_uint32), ("cache", C.c_uint32), ("params", _CommandParams)]
++
++
++class _Start(C.Structure):
++    _fields_ = [("kind", C.c_int), ("period", C.c_uint), ("realtime", C.c_uint), ("config", C.c_void_p),
++                ("config_size", C.c_uint)]
++
++
++def _bind(lib, symbol, *args):
++    fn = getattr(lib, symbol)
++    fn.argtypes, fn.restype = args, C.c_int
++    return fn
++
++
++def _check(rc, operation):
++    if rc:
++        raise RuntimeError(f"Performance monitor: {operation} failed ({rc})")
++
++
++class _Driver:
++
++    def __init__(self):
++        hal = C.CDLL("libascend_hal.so")
++        u, p = C.c_uint32, C.c_void_p
++        self.physical = _bind(C.CDLL("libruntime.so"), "rtGetDevicePhyIdByIndex", u, C.POINTER(u))
++        self.command = _bind(C.CDLL("libprofapi.so"), "profSetProfCommand", p, u)
++        self.info = (_bind(hal, "halGetDeviceInfo", u, C.c_int, C.c_int, C.POINTER(C.c_int64))
++                     if hasattr(hal, "halGetDeviceInfo") else None)
++        self.start = _bind(hal, "prof_drv_start", u, u, C.POINTER(_Start))
++        self.read = _bind(hal, "prof_channel_read", u, u, p, u)
++        self.flush = _bind(hal, "halProfDataFlush", u, u, C.POINTER(u))
++        self.stop = _bind(hal, "prof_stop", u, u)
++
++    def set_command(self, device, kind):
++        cmd = _Command()
++        cmd.switch = (1 << 23) | (1 << 32)  # PROF_INSTR | PROF_OP_TIMESTAMP
++        cmd.count, cmd.devices[0], cmd.model, cmd.kind = 1, device, 0xffffffff, kind
++        _check(self.command(C.byref(cmd), C.sizeof(cmd)), f"command {kind}")
++
++    def clocks(self, device):
++        values = []
++        for module in (4, 7):  # AICORE / VECTOR_CORE, DRV_INFO_TYPE_FREQUE, in MHz.
++            value = C.c_int64()
++            rc = self.info(device, module, 4, C.byref(value)) if self.info else None
++            if rc != 0 or not 0 < value.value <= 0xffffffff:
++                warnings.warn(f"Device {device} module {module}: clock unavailable (rc={rc}, MHz={value.value}); "
++                              "reporting cycles without wall time", RuntimeWarning, stacklevel=2)
++                value.value = 0
++            values.append(value.value)
++        return values
++
++
++class PerfMonitorCollector:
++    _lock = threading.Lock()
++
++    def __init__(self):
++        self.driver = _Driver()
++        self.active = False
++        self._stop_lock = threading.Lock()
++        warnings.warn("Hardware sampling does not cover all logical blocks; channel IDs are not core IDs.",
++                      stacklevel=2)
++
++    def start(self):
++        import torch
++        if not self._lock.acquire(blocking=False):
++            raise RuntimeError("Concurrent performance monitor captures are not supported")
++        self.channels, self.raw, self.errors = [], {}, []
++        self.size, self.reader, self.command_started = 0, None, False
++        self.done = threading.Event()
++        try:
++            logical = torch.npu.current_device()
++            torch.npu.synchronize(logical)
++            physical = C.c_uint32()
++            _check(self.driver.physical(logical, C.byref(physical)), "physical device lookup")
++            self.logical, self.device = logical, physical.value
++            self.clocks = self.driver.clocks(self.device)
++            self.driver.set_command(self.device, 1)
++            self.command_started = True
++            config = (C.c_uint32 * 4)(32, 0, 0, 0)  # period, timeline mode, group type, group number
++            params = _Start(0, 0, 1, C.cast(config, C.c_void_p), C.sizeof(config))
++            for ch in _CHANNELS:
++                _check(self.driver.start(self.device, ch, C.byref(params)), f"start channel {ch}")
++                self.channels.append(ch)
++            self.reader = threading.Thread(target=self._read)
++            self.reader.start()
++            self.active = True
++        except BaseException:
++            try:
++                self._close()
++                if self.errors:
++                    warnings.warn("Performance monitor cleanup after failed start: " + "; ".join(self.errors))
++            finally:
++                self._lock.release()
++            raise
++
++    def _read(self):
++        buf = C.create_string_buffer(2 << 20)
++        try:
++            while True:
++                # Nonblocking reads of our own channels only. After flush, drain to empty before closing.
++                final = self.done.is_set()
++                received = False
++                for ch in self.channels:
++                    n = self.driver.read(self.device, ch, buf, len(buf))
++                    if n < 0 or n > len(buf):
++                        raise RuntimeError(f"Failed to read channel {ch}: {n}")
++                    if n:
++                        if n > _MAX_BYTES - self.size:
++                            raise RuntimeError("Raw capture limit exceeded")
++                        self.raw.setdefault(ch, bytearray()).extend(memoryview(buf).cast("B")[:n])
++                        self.size += n
++                        received = True
++                if not received:
++                    if final:
++                        break
++                    self.done.wait(0.005)
++        except Exception as error:
++            self.errors.append(str(error))
++
++    def _close(self):
++        try:
++            self.done.set()
++            if self.reader is not None and self.reader.ident is not None:
++                self.reader.join()
++            for ch in reversed(self.channels):
++                try:
++                    _check(self.driver.stop(self.device, ch), f"stop channel {ch}")
++                except Exception as error:
++                    self.errors.append(str(error))
++            if self.command_started:
++                try:
++                    self.driver.set_command(self.device, 2)
++                except Exception as error:
++                    self.errors.append(str(error))
++        finally:
++            self.active = False
++
++    def stop(self):
++        with self._stop_lock:
++            if not self.active:
++                return []
++            try:
++                return self._finish()
++            finally:
++                self._lock.release()
++
++    def _finish(self):
++        import torch
++        flush_errors = {}
++        try:
++            torch.npu.synchronize(self.logical)
++            for ch in self.channels:
++                rc = self.driver.flush(self.device, ch, C.byref(C.c_uint32()))
++                if rc:
++                    flush_errors[ch] = rc
++            time.sleep(0.2)
++        finally:
++            self._close()
++        if self.errors:
++            raise RuntimeError("; ".join(self.errors))
++        if flush_errors:
++            warnings.warn(f"Channel flush errors: {flush_errors}; collection may be incomplete")
++        records, incomplete = _decode(self.raw, self.clocks)
++        root = os.environ.get("PROTON_INSTRUMENTATION_DEBUG_DIR")
++        if root:
++            directory = Path(root) / str(time.time_ns())
++            directory.mkdir(parents=True)
++            for ch, data in self.raw.items():
++                (directory / f"channel-{ch}.bin").write_bytes(data)
++            coverage = {
++                "kind": "sampled_hardware_channels", "requested_channels": list(_CHANNELS), "observed_channels":
++                sorted({r[0]
++                        for r in records}), "all_logical_blocks": False
++            }
++            (directory / "records.json").write_text(
++                json.dumps({
++                    "records": records, "stats":
++                    {"bytes": self.size, "incomplete": incomplete, "flush_errors": flush_errors}, "coverage": coverage
++                }))
++        if incomplete or not records:
++            raise RuntimeError(
++                f"Incomplete/empty performance monitor capture: {self.size} bytes, {incomplete} unmatched words/scopes")
++        if len({r[5] for r in records}) != 1:
++            raise RuntimeError("Mixed AIC/AIV clock domains")
++        return records
+diff --git a/third_party/proton/proton/hooks/__init__.py b/third_party/proton/proton/hooks/__init__.py
+index 5ba3ff539..830c71e20 100644
+--- a/third_party/proton/proton/hooks/__init__.py
++++ b/third_party/proton/proton/hooks/__init__.py
+@@ -1,4 +1,4 @@
+ # ruff: noqa
+-from .hook import HookManager
++from .hook import HookManager, MsptiCorrelationHook
+ from .instrumentation import InstrumentationHook
+ from .launch import LaunchHook
+diff --git a/third_party/proton/proton/hooks/hook.py b/third_party/proton/proton/hooks/hook.py
+index 757569f78..a6d633abc 100644
+--- a/third_party/proton/proton/hooks/hook.py
++++ b/third_party/proton/proton/hooks/hook.py
+@@ -1,8 +1,12 @@
+ from triton.compiler import LazyDict
+ from abc import abstractmethod
++from contextvars import ContextVar
+ from typing import Dict, Any, Optional
+ from collections import defaultdict
+ import triton.knobs as knobs
++from triton._C.libproton import proton as libproton
++
++_mspti_correlation_op = ContextVar("mspti_correlation_op", default=None)
+ 
+ 
+ class Hook:
+@@ -33,6 +37,42 @@ class Hook:
+         raise NotImplementedError
+ 
+ 
++class MsptiCorrelationHook(Hook):
++    """Capture the Triton launch context without evaluating launch metadata."""
++
++    priority = 100
++    _instance = None
++
++    def __new__(cls):
++        if cls._instance is None:
++            cls._instance = super().__new__(cls)
++        return cls._instance
++
++    def init_handle(self, module, function, name, metadata_group, hash):
++        pass
++
++    def activate(self):
++        pass
++
++    def deactivate(self):
++        pass
++
++    def enter(self, metadata: LazyDict) -> None:
++        kernel_name = metadata.data.get("name")
++        if not kernel_name:
++            return
++        scope_id = libproton.record_scope()
++        libproton.enter_op(scope_id, kernel_name)
++        _mspti_correlation_op.set((scope_id, kernel_name))
++
++    def exit(self, metadata: LazyDict) -> None:
++        op = _mspti_correlation_op.get()
++        if op is None:
++            return
++        libproton.exit_op(*op)
++        _mspti_correlation_op.set(None)
++
++
+ class HookManager:
+     # active hooks
+     active_hooks: list[Hook] = []
+diff --git a/third_party/proton/proton/hooks/instrumentation.py b/third_party/proton/proton/hooks/instrumentation.py
+index 6ff501872..9f78f2940 100644
+--- a/third_party/proton/proton/hooks/instrumentation.py
++++ b/third_party/proton/proton/hooks/instrumentation.py
+@@ -44,6 +44,60 @@ class CudaAllocator:
+         return buffer
+ 
+ 
++_PERF_MONITOR_COLLECTIONS = ("perf_monitor", "a5_perf_monitor", "mspti")
++
++
++class NpuAllocator:
++    """Profile scratch allocator for Ascend NPU; torch_npu is imported lazily."""
++
++    def __init__(self, instrumentation_hook):
++        self.instrumentation_hook = instrumentation_hook
++
++    def __call__(self, size: int, alignment: int, stream: Optional[int]):
++        if alignment != self.instrumentation_hook.profile_buffer_alignment:
++            raise RuntimeError(
++                f"Alignment mismatch: {alignment} != {self.instrumentation_hook.profile_buffer_alignment}")
++        aligned_size = (size + alignment - 1) // alignment * alignment
++        aligned_size = max(aligned_size, self.instrumentation_hook.profile_buffer_size)
++
++        import torch
++        try:
++            import torch_npu  # noqa: F401
++        except ImportError as e:
++            raise RuntimeError("torch_npu is required to allocate the NPU profiling buffer") from e
++        buffer = torch.empty((aligned_size, ), dtype=torch.uint8, device="npu")
++        self.instrumentation_hook.buffer = buffer
++        return buffer
++
++
++class Instrumentation:
++    """Legacy compiler instrumentation object still used by the Ascend backend."""
++
++    def __init__(self, ir_map):
++        self.ir_map = ir_map
++
++    def patch(self, ir, pm, ctx):
++        callback = self.ir_map.get(ir)
++        if callback is not None:
++            callback(pm)
++
++    def load_dialects(self, ctx):
++        triton_proton.load_dialects(ctx)
++
++
++class AscendInstrumentation(Instrumentation):
++    """Ascend instrumentation; also loads the dialects needed to parse Ascend IR."""
++
++    def load_dialects(self, ctx):
++        super().load_dialects(ctx)
++        from triton._C.libtriton import buffer_ir
++        from triton._C.libtriton import ascend as triton_ascend
++        from triton._C.libtriton.ascend import ir as ascend_ir
++        buffer_ir.load_dialects(ctx)
++        ascend_ir.load_dialects(ctx)
++        triton_ascend.load_dialects(ctx)
++
++
+ def _interpret_mode(mode_obj: Union[str, mode.InstrumentationMode]) -> mode.InstrumentationMode:
+     if isinstance(mode_obj, mode.InstrumentationMode):
+         return mode_obj
+@@ -104,6 +158,8 @@ def _get_backend_name() -> str:
+         return "nvidia"
+     elif backend == "hip":
+         return "amd"
++    elif backend == "npu":
++        return "ascend"
+     else:
+         raise RuntimeError(f"Unsupported backend: {backend}")
+ 
+@@ -122,18 +178,27 @@ class InstrumentationHook(Hook):
+         # Mapping of function objects to their scope ID pairs
+         self.mode: mode.InstrumentationMode = _interpret_mode(mode_obj)
+ 
+-        self.allocator = CudaAllocator(self)
++        backend_name = _get_backend_name()
++        self.allocator = NpuAllocator(self) if backend_name == "ascend" else CudaAllocator(self)
+         self.buffer = None
+         self.metadata_path: Dict[Any, Optional[str]] = {}
+         self._instrumentation_backend: Optional[str] = None
++        self._perf_monitor = None
++        self._warmup_remaining = {}
++        self._skipping_warmup = False
+ 
+     def activate(self):
+         if InstrumentationHook.active_count > 0:
+             raise RuntimeError("Only one instance of the instrumentation hook can be active at a time.")
+ 
+         device = triton.runtime.driver.active.get_current_device()
+-        max_shared_mem = triton.runtime.driver.active.utils.get_device_properties(device)["max_shared_mem"]
++        device_props = triton.runtime.driver.active.utils.get_device_properties(device)
+         backend_name = _get_backend_name()
++        if backend_name == "ascend":
++            max_shared_mem = device_props.get("max_shared_mem", 0)
++            self.profile_buffer_alignment = 64
++        else:
++            max_shared_mem = device_props["max_shared_mem"]
+ 
+         def to_llvmir_passes(pm):
+             is_long_clk = False if mode.Optimize.CLOCK32 in self.mode.optimizations else True
+@@ -160,9 +225,21 @@ class InstrumentationHook(Hook):
+                 arch = triton.runtime.driver.active.utils.get_device_properties(device)["arch"].split(":")[0]
+                 triton_proton.add_convert_proton_amd_gpu_to_llvm(pm, arch)
+ 
+-        register_instrumentation(point="load-dialects", backend=backend_name, callback=triton_proton.load_dialects)
+-        register_instrumentation(point="ttgpuir-to-llvmir", backend=backend_name, callback=to_llvmir_passes)
+-        register_instrumentation(point="llvmir-to-llvm", backend=backend_name, callback=to_llvm_passes)
++        if backend_name == "ascend":
++            from triton._C.libtriton import ascend as triton_ascend
++            from triton.backends import backends
++
++            def ttir_to_linalg_passes(pm):
++                triton_ascend.passes.ttir.add_lower_ascend_proton_to_hivm(pm, self.mode.buffer_size or 4096)
++
++            backends[backend_name].compiler.instrumentation = AscendInstrumentation({
++                "ttir": triton_ascend.passes.ttir.add_assign_ascend_proton_scope_ids,
++                "ttir_to_linalg": ttir_to_linalg_passes,
++            })
++        else:
++            register_instrumentation(point="load-dialects", backend=backend_name, callback=triton_proton.load_dialects)
++            register_instrumentation(point="ttgpuir-to-llvmir", backend=backend_name, callback=to_llvmir_passes)
++            register_instrumentation(point="llvmir-to-llvm", backend=backend_name, callback=to_llvm_passes)
+         self._instrumentation_backend = backend_name
+ 
+         InstrumentationHook.active_count += 1
+@@ -180,12 +257,18 @@ class InstrumentationHook(Hook):
+ 
+         InstrumentationHook.active_count -= 1
+ 
++        if self._perf_monitor is not None and self._perf_monitor.active:
++            self._perf_monitor.stop()
++
+         backend_name = self._instrumentation_backend
+-        if backend_name is not None:
++        if backend_name == "ascend":
++            from triton.backends import backends
++            backends[backend_name].compiler.instrumentation = None
++        elif backend_name is not None:
+             unregister_instrumentation(point="load-dialects", backend=backend_name)
+             unregister_instrumentation(point="ttgpuir-to-llvmir", backend=backend_name)
+             unregister_instrumentation(point="llvmir-to-llvm", backend=backend_name)
+-            self._instrumentation_backend = None
++        self._instrumentation_backend = None
+ 
+         # No runtime instrumentation hook is active anymore
+         flags.instrumentation_on = False
+@@ -206,19 +289,44 @@ class InstrumentationHook(Hook):
+         if not function:
+             return
+ 
+-        # Find the IR path in metadata
+-        ir_path = next((path for key, path in metadata_group.items() if key.endswith(("ttgir"))), None)
++        # Find the IR path in metadata. Ascend has no ttgir stage.
++        backend_name = _get_backend_name()
++        ir_suffix = "ttir" if backend_name == "ascend" else "ttgir"
++        ir_path = next((path for key, path in metadata_group.items() if key.endswith(ir_suffix)), None)
+         metadata_path = next((path for key, path in metadata_group.items() if key.endswith(("json"))), None)
+         self.metadata_path[function] = metadata_path
+ 
++        if backend_name == "ascend" and metadata_path:
++            import json
++            with open(metadata_path) as file:
++                compiled_metadata = json.load(file)
++            if compiled_metadata.get("proton_collection") == "none":
++                return
++            if compiled_metadata.get("proton_collection") in _PERF_MONITOR_COLLECTIONS:
++                entries = compiled_metadata.get("proton_metadata", [])
++                if len(entries) != 1 or entries[0]["proton"]["format_version"] != 2:
++                    raise RuntimeError(
++                        "A5 instrumentation capture requires NPU-IR instrumentation drain protocol version 2")
++                scopes = entries[0]["proton"]["scopes"]
++                names = [(s["start_region_id"] & 0x3ff, s["name"]) for s in scopes]
++                parents = [(s["start_region_id"] & 0x3ff, s["parent_id"]) for s in scopes if s["parent_id"] >= 0]
++                libproton.init_function_metadata(function, name, names, parents, metadata_path)
++                return
++
+         if ir_path:
+             context = triton_ir.context()
+             triton_ir.load_dialects(context)
+-            backend_name = _get_backend_name()
+             if backend_name == "nvidia":
+                 triton_nvidia.load_dialects(context)
+             elif backend_name == "amd":
+                 triton_amd.load_dialects(context)
++            elif backend_name == "ascend":
++                from triton._C.libtriton import buffer_ir
++                from triton._C.libtriton import ascend as triton_ascend
++                from triton._C.libtriton.ascend import ir as ascend_ir
++                buffer_ir.load_dialects(context)
++                ascend_ir.load_dialects(context)
++                triton_ascend.load_dialects(context)
+             triton_proton.load_dialects(context)
+             module = triton_ir.parse_mlir_module(ir_path, context)
+             module.context = context
+@@ -240,6 +348,30 @@ class InstrumentationHook(Hook):
+ 
+     def enter(self, metadata: LazyDict) -> None:
+         func = metadata.data.get("function")
++        collection = getattr(metadata, "_proton_collection", None)
++        if collection == "none":
++            return
++        if collection in _PERF_MONITOR_COLLECTIONS:
++            if func not in self._warmup_remaining:
++                import os
++                import warnings
++                warmup = int(os.environ.get("PROTON_INSTRUMENTATION_WARMUP_LAUNCHES", "0"))
++                if not 0 <= warmup <= 100:
++                    raise ValueError("PROTON_INSTRUMENTATION_WARMUP_LAUNCHES must be between 0 and 100")
++                self._warmup_remaining[func] = warmup
++                if warmup:
++                    warnings.warn(
++                        f"Hardware instrumentation: the first {warmup} launch(es) of {metadata.data['name']} are explicit warmup and not collected"
++                    )
++            if self._perf_monitor is None:
++                from ..ascend_perf_monitor import PerfMonitorCollector
++                self._perf_monitor = PerfMonitorCollector()
++            if self._warmup_remaining[func]:
++                self._warmup_remaining[func] -= 1
++                self._skipping_warmup = True
++                return
++            self._perf_monitor.start()
++            return
+         stream = metadata.data.get("stream")
+         alloc_size = 0 if self.buffer is None else self.buffer.element_size() * self.buffer.numel()
+         libproton.enter_instrumented_op(stream, func, self._data_ptr(), alloc_size)
+@@ -248,6 +380,18 @@ class InstrumentationHook(Hook):
+ 
+     def exit(self, metadata: LazyDict) -> None:
+         func = metadata.data.get("function")
++        collection = getattr(metadata, "_proton_collection", None)
++        if collection == "none":
++            return
++        if collection in _PERF_MONITOR_COLLECTIONS:
++            if self._skipping_warmup:
++                import torch
++                torch.npu.synchronize()
++                self._skipping_warmup = False
++                return
++            records = self._perf_monitor.stop()
++            libproton.record_instrumentation_events(func, records)
++            return
+         stream = metadata.data.get("stream")
+         alloc_size = 0 if self.buffer is None else self.buffer.element_size() * self.buffer.numel()
+         libproton.exit_instrumented_op(stream, func, self._data_ptr(), alloc_size)
+@@ -269,6 +413,9 @@ class InstrumentationHook(Hook):
+                     return 1
+                 elif target["backend"] == "hip":
+                     return 2
++                elif target["backend"] == "npu":
++                    # Matches decodeDevice() case 3 in CircularLayoutParser.cpp.
++                    return 3
+                 return 0
+ 
+             alloc_size = 0 if self.buffer is None else self.buffer.element_size() * self.buffer.numel()
+diff --git a/third_party/proton/proton/profile.py b/third_party/proton/proton/profile.py
+index bd8ecba17..e0379a94a 100644
+--- a/third_party/proton/proton/profile.py
++++ b/third_party/proton/proton/profile.py
+@@ -4,7 +4,7 @@ import triton
+ from triton._C.libproton import proton as libproton  # type: ignore
+ from triton._C.libtriton import getenv  # type: ignore
+ from .flags import flags
+-from .hooks import HookManager, LaunchHook, InstrumentationHook
++from .hooks import HookManager, LaunchHook, InstrumentationHook, MsptiCorrelationHook
+ from .hooks.hook import Hook
+ from .mode import BaseMode
+ from typing import Optional, Union
+@@ -80,16 +80,19 @@ def start(
+                               Available options are ["tree", "trace"].
+                               Defaults to "tree".
+         backend (str, optional): The backend to use for profiling.
+-                                 Available options are [None, "cupti", "rocprofiler", "roctracer", "instrumentation"].
++                                 Available options are [None, "cupti", "rocprofiler", "roctracer", "mspti", "instrumentation"].
+                                  Defaults to None, which automatically selects the backend matching the current active runtime.
+                                  On AMD GPUs, "rocprofiler" is preferred and will fall back to "roctracer" if
+                                  rocprofiler-sdk is not available.
++                                 On Ascend NPU, explicitly select backend="instrumentation" for scope instrumentation,
++                                 or backend="mspti" for runtime activity tracing.
+         mode (Union[str, BaseMode], optional): The "mode" to use for profiling, which is specific to the backend.
+                                                Can be a string or an instance of BaseMode (or any subclass thereof).
+                                                Defaults to None.
+                                                For "cupti", available options are [None, "pcsampling", "periodic_flushing"].
+                                                For "rocprofiler", available options are [None, "pcsampling", "periodic_flushing"].
+                                                For "roctracer", available options are [None, "periodic_flushing"].
++                                               For "mspti", available options are [None].
+                                                For "instrumentation", available options are [None].
+                                                Each mode has a set of control knobs following with the mode name.
+                                                For example, "periodic_flushing" mode has a knob:
+@@ -116,12 +119,20 @@ def start(
+ 
+     _check_env(backend)
+ 
+-    session = libproton.start(name, context, data, backend, mode_str)
++    try:
++        session = libproton.start(name, context, data, backend, mode_str)
++    except RuntimeError as error:
++        if backend == "mspti" and "msptiEnableCallback with error 6" in str(error):
++            raise RuntimeError("MSPTI profiling requires libmspti.so in LD_PRELOAD "
++                               "before the Python process starts") from error
++        raise
+ 
+     if isinstance(hook, Hook):
+         HookManager.register(hook, session)
+     elif hook == "triton":
+         HookManager.register(LaunchHook(), session)
++    elif backend == "mspti" and hook is None:
++        HookManager.register(MsptiCorrelationHook(), session)
+     elif hook is not None:
+         raise ValueError(f"Unsupported hook: {hook!r}")
+     if backend == "instrumentation":
+diff --git a/third_party/proton/proton/specs.py b/third_party/proton/proton/specs.py
+index b30c3416d..c29f5d6ea 100644
+--- a/third_party/proton/proton/specs.py
++++ b/third_party/proton/proton/specs.py
+@@ -64,6 +64,6 @@ def max_bps(device_type, arch, bus_width, memory_clock_rate):
+     """
+     if device_type == "CUDA":
+         return 2 * bus_width * memory_clock_rate * 1e3 / 8
+-    else:
+-        assert device_type == "HIP"
++    if device_type == "HIP":
+         return amd_bps_by_arch[arch]
++    raise ValueError(f"Peak memory bandwidth is unavailable for device type {device_type}")

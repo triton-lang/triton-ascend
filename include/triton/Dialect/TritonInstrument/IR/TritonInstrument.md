@@ -12,8 +12,12 @@ WGMMA, TMA store, and AMD TDM copies.
 The pass is target-hook based. The module target selects the hook
 implementation:
 
+<<<<<<< HEAD
 - `cuda:*` uses the NVIDIA hooks.
 - `hip:*` uses the AMD hooks.
+=======
+## Thread model
+>>>>>>> upstream/main
 
 ConSan instruments the module's one public entry point. It uses BufferRegion
 analysis to collect exact shared-memory and tensor-memory address sets plus
@@ -25,7 +29,11 @@ effects outside this call-frame model is rejected with a diagnostic asking the
 compiler to inline it. Most scratch state is CTA-qualified so cluster and
 multicast effects can be modeled explicitly.
 
+<<<<<<< HEAD
 ## Visibility Model
+=======
+Indexing uses a logical thread id in [0, 48], with column vectors sized to 64 for layout convenience.
+>>>>>>> upstream/main
 
 ConSan models races by tracking visibility of completed accesses, not by
 building a general happens-before graph. For each tracked buffer, ConSan records
@@ -48,6 +56,7 @@ ConSan uses logical thread ids rather than hardware lane ids. The number of base
 threads, `N`, is one plus the largest warp-specialize partition count in the
 entry point: one without warp specialization, and at most 16.
 
+<<<<<<< HEAD
 - Base threads occupy `[0, N)`. The default region is thread 0;
   warp-specialize partition regions use `partition_index + 1`.
 - TMA, Tensor Core (`tcgen05`), CLC, and AsyncCopyMbarrierArrive peer classes
@@ -55,6 +64,18 @@ entry point: one without warp specialization, and at most 16.
   appended after the base threads in that order; absent classes reserve no ids.
 - There are at most 64 logical threads per CTA. Base-thread and all-thread
   tensor axes are padded to powers of two.
+=======
+- buffers (tensor, <B,x,i64>): Base pointers of all (sub)buffers per memory space
+- barriers (tensor, <K,x,i64>): Pointers of all mbarriers
+- writeVisibility (scratch, <B,x,i64>): Per-buffer bitmask. Bit i set ⇒ thread i can see latest completed write to that buffer
+- readVisibility (scratch, <B,x,64,x,i64>): Per-buffer, per-thread lanes. Each lane stores a 64-bit mask of other threads whose reads are visible to that lane’s thread
+- writeTracking (scratch, <B,x,K,x,i8>): Map buffers → barriers tracking writes (boolean stored in i8)
+- readTracking (scratch, <B,x,K,x,i64>): Map buffers → barriers tracking reads (bitmask of threads)
+- barrierStates (scratch, <K,x,i32>): Packed barrier metadata. Bit 0 stores the current phase, bits [1~8] the initial arrival count, bits [9~16] the current arrival count. The verifier checks underflow before updating, and flips the phase when the current count reaches zero.
+- waiting (scratch, <K,x,i32>): Per-barrier bitfield describing waiting threads.Each base thread gets two bits:bit (2*thread + 0) is the waiting flag,bit (2*thread + 1) stores the phase the thread is waiting on.
+
+- outstandingCommits (scratch, <B,x,16,x,i8>): Per-buffer, per-base-thread commit counters for cp.async and wgmma
+>>>>>>> upstream/main
 
 Read/write visibility and barrier read-tracking masks use 32 bits when at most
 32 logical threads are allocated, otherwise 64 bits. Packed barrier-state words
@@ -90,14 +111,22 @@ row, but only the lead CTA initializes, waits on, and invalidates it. This is
 the same model as several independent logical threads arriving on one barrier
 while only one logical thread waits on it; non-leader barrier rows are not live.
 
+<<<<<<< HEAD
 ## Runtime State
+=======
+## Barrier phase/count tracking
+>>>>>>> upstream/main
 
 ConSan keeps enough runtime state to answer two questions at each instrumented
 operation: which logical threads can see the latest writes, and which prior
 reads must be visible before a write is legal. The state is tracked separately
 for shared memory and tensor memory when those memory types are present.
 
+<<<<<<< HEAD
 At a high level, the pass maintains:
+=======
+## Deadlock detection
+>>>>>>> upstream/main
 
 - Exact compile-time buffer regions and runtime barrier descriptors discovered
   by BufferRegion analysis.

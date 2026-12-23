@@ -63,3 +63,31 @@ dt.sig span.pre {
 h1, h2, h3 {
     overflow-wrap: anywhere;
 }
+
+/* Fullscreen mode: when the page enters browser fullscreen via the theme's
+   "Fullscreen mode" button, hide the primary (left) and secondary (right
+   "on this page") sidebars and let the article fill the viewport.
+   :fullscreen and :-webkit-full-screen are kept in separate rules because a
+   selector list is dropped entirely when any one selector is invalid. */
+html:fullscreen #pst-primary-sidebar,
+html:fullscreen #pst-secondary-sidebar {
+    display: none !important;
+}
+html:-webkit-full-screen #pst-primary-sidebar,
+html:-webkit-full-screen #pst-secondary-sidebar {
+    display: none !important;
+}
+
+html:fullscreen .bd-container__inner {
+    max-width: none;
+}
+html:-webkit-full-screen .bd-container__inner {
+    max-width: none;
+}
+
+html:fullscreen .bd-main .bd-content .bd-article-container {
+    max-width: none;
+}
+html:-webkit-full-screen .bd-main .bd-content .bd-article-container {
+    max-width: none;
+}

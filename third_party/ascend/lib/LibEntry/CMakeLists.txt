@@ -1,4 +1,5 @@
 add_library(entryC SHARED libentry.cpp)
+target_link_libraries(entryC PRIVATE nanobind-static Python3::Module)
 if(APPLE)
   target_link_libraries(entryC PRIVATE -undefined dynamic_lookup)
 endif()

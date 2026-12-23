@@ -27,7 +27,8 @@
 #   * STRIDE > 2 / odd       -> V1 should rewrite tt.load -> tt.indirect_load
 #   * STRIDE == 2, even size -> DeinterleaveStatusOptimization handles (V1 yields)
 #   * STRIDE == 2, odd size  -> V1 should rewrite (deinterleave precondition fails)
-#   * Permuted layout        -> ImplicitPermute handles (V1 must not touch)
+#   * Permuted layout        -> TritonToStructured ImplicitPermute handles
+#                              (V1 must not touch; tag ImplicitPermuteHandled)
 #   * Last-axis stride == 1  -> No rewrite (normal strided memref.copy)
 #
 # Verifies correctness only -- to confirm which path actually fired, dump IR
@@ -692,7 +693,7 @@ def test_chunk_local_cumsum_scalar_base(dtype, B, T, H, chunk_size):
     assert diff < atol, f"max abs diff = {diff:.6e}"
 
 
-@pytest.mark.skip(reason="The case is failed, skipping for now. Will be fixed in future.")
+@pytest.mark.skip(reason="block pointer API removed upstream (9debefe441); use the tensor descriptor API")
 @pytest.mark.parametrize("dtype,parent_m,parent_n,stride_m,stride_n,block_m,block_n", [
     ("float32", 5, 3, 12, 4, 8, 8),
     ("float32", 7, 5, 15, 3, 8, 8),

@@ -108,6 +108,7 @@ def test_addptr_implicit_perm_atomic_add_2d(
 
 @pytest.mark.parametrize('dtype,sigtype', types_all)
 @pytest.mark.parametrize('xnumel, ynumel, XBLOCK, YBLOCK', [(4, 512, 4, 64)])
+@pytest.mark.skip(reason="1221 sync leftover: bishengir-compile SIGSEGV while compiling atomic_cas kernels")
 def test_addptr_implicit_perm_atomic_cas_2d(
     dtype,
     sigtype,

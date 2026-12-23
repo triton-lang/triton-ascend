@@ -1,8 +1,8 @@
 # Build triton-ascend wheels inside a manylinux container.
-# Used by wheels.yml via docker/build-push-action@v7 — no Docker daemon needed
+# Used by ascend-wheels.yml via docker/build-push-action@v7 — no Docker daemon needed
 # on the runner; buildx talks to remote buildkitd.
 #
-# Layer order matters for the registry cache used by wheels.yml: everything
+# Layer order matters for the registry cache used by ascend-wheels.yml: everything
 # that does not depend on the source tree (dnf, pip) must come BEFORE the
 # COPY of the workspace, so those layers hit the cache across runs.
 
@@ -19,10 +19,9 @@ ARG TRITON_BUILD_NPUIR=OFF
 ARG ASCEND_HOME_PATH=/usr/local/Ascend/cann-9.2.0-beta.2
 
 # ---------------------------------------------------------------------------
-# Build dependencies (matching CIBW_BEFORE_ALL). git is required by the
-# TRITON_BUILD_TD=ON path below, whose setup_patch.py clones the pinned
-# Triton-Distributed checkout from gitcode during the wheel build (the
-# in-image npuir fallback in build_npuir.py uses git as well).
+# Build dependencies (matching CIBW_BEFORE_ALL). git stays installed for
+# setup_patch.py and the in-image npuir fallback. The wheel itself leaves
+# TRITON_BUILD_TD=OFF.
 # ---------------------------------------------------------------------------
 RUN dnf install -y clang lld ccache cmake git
 
@@ -35,24 +34,22 @@ RUN export PIP_INDEX_URL=http://cache-service.nginx-pypi-cache.svc.cluster.local
     && export PIP_TIMEOUT=120 \
     && /opt/python/${PYTHON_VERSION}-${PYTHON_VERSION}/bin/python3 -m ensurepip \
     && /opt/python/${PYTHON_VERSION}-${PYTHON_VERSION}/bin/python3 -m pip install --upgrade pip \
-    && /opt/python/${PYTHON_VERSION}-${PYTHON_VERSION}/bin/python3 -m pip install setuptools wheel cmake ninja pybind11
+    && /opt/python/${PYTHON_VERSION}-${PYTHON_VERSION}/bin/python3 -m pip install setuptools wheel cmake ninja pybind11 nanobind==2.10.2
 
 # ---------------------------------------------------------------------------
 # Environment matching the original CIBW_ENVIRONMENT
 # ---------------------------------------------------------------------------
-# TRITON_BUILD_TD=ON ships Triton-Distributed in the wheel: setup_patch.py
-# clones the pinned TD commit from gitcode at build time, cmake builds the
-# TritonDistributed plugin and the TD csrc, and the triton_dist Python
-# package is bundled next to triton. Same flag the integration-tests and
-# documentation workflows already build with.
+# TD stays off on this upgrade branch. Proton follows triton-ascend main.
+# ASCEND_TOOLKIT_HOME is the CANN root Proton's CANN backend searches.
 ENV TRITON_BUILD_WITH_CLANG_LLD=true \
     TRITON_BUILD_PROTON=OFF \
-    TRITON_BUILD_TD=ON \
+    TRITON_BUILD_TD=OFF \
     TRITON_WHEEL_NAME=triton-ascend \
     TRITON_APPEND_CMAKE_ARGS="-DTRITON_BUILD_UT=OFF" \
     TRITON_WHEEL_VERSION_SUFFIX=${TRITON_WHEEL_VERSION_SUFFIX}${BUILD_DATE} \
     TRITON_BUILD_NPUIR=${TRITON_BUILD_NPUIR} \
     ASCEND_HOME_PATH=${ASCEND_HOME_PATH} \
+    ASCEND_TOOLKIT_HOME=${ASCEND_HOME_PATH} \
     IS_MANYLINUX=TRUE
 
 # ---------------------------------------------------------------------------

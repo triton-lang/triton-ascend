@@ -325,14 +325,9 @@ bool ProcessLoopInvariantReadPass::processCubeScope(
       LOG_DEBUG("cannot identify the ssbuffer block counter");
       continue;
     }
-    // The consumer may be nested inside control flow within the block (an
-    // inner scf.for, or an scf.if that is false on the first iteration).
-    // Guarding the wait right in front of the consumer would then execute
-    // it once per inner iteration, or never on the first iteration, while
-    // the producer published exactly one token. Anchor the guard at the
-    // direct child of the block's then-region instead: the block executes
-    // at most once per counter value, so the wait runs exactly once on the
-    // first execution and dominates every nested consumer.
+
+    // Anchor the guard at the direct child of the block's then-region
+    // The wait will run exactly once on the first execution
     Operation *insertAnchor = consumer;
     while (insertAnchor->getParentOp() != blockIf.getOperation())
       insertAnchor = insertAnchor->getParentOp();

@@ -89,6 +89,9 @@ def setup_unified_builder(main_builder, ascend_builder):
         'create_hivm_mmadl0',
         'create_hivm_mmadmx',
         'create_hivm_load_mx_scale',
+        'create_hivm_sort_pairs',
+        'create_hivm_vbs32',
+        'create_hivm_merge_sort',
         # Shared helpers the TLA frontend calls directly.
         'create_annotation_mark',
         'create_scope_op',
@@ -114,6 +117,7 @@ def setup_unified_builder(main_builder, ascend_builder):
         'create_simd_vfma',
         'create_simd_vreduce',
         'create_simd_ave_vcpadd',
+        'create_simd_ave_histv2',
         'create_simd_ave_carry',
         'create_simd_ave_vsqz',
         'create_simd_ave_vusqz',

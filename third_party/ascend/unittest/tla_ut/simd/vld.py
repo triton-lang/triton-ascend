@@ -122,12 +122,20 @@ def test_run(case, pattern, masked):
 
 @tla.jit
 def load_dist(X, O, DT: tl.constexpr, N: tl.constexpr, DIST: tl.constexpr):
-    x = tla.alloc((N, ), DT, space="ub")
-    o = tla.alloc((N, ), DT, space="ub")
-    tla.load_gm_to_ub(tla.view(X, (N, )), x)
+    PAIR: tl.constexpr = DIST == tla.simd.LOAD_DIST.DINTLV_B16 or DIST == tla.simd.LOAD_DIST.DINTLV_B32
+    SIZE: tl.constexpr = 2 * N if PAIR else N
+    x = tla.alloc((SIZE, ), DT, space="ub")
+    o = tla.alloc((SIZE, ), DT, space="ub")
+    tla.load_gm_to_ub(tla.view(X, (SIZE, )), x)
     with tla.scope.simd():
-        tla.simd.vsts(o[0], tla.simd.vlds(x[0], dist=DIST))
-    tla.store_ub_to_gm(o, tla.view(O, (N, )))
+        if PAIR:
+            even, odd = tla.simd.vld2(x[0], dist=DIST)
+            STORE: tl.constexpr = "NORM_B16" if DIST == tla.simd.LOAD_DIST.DINTLV_B16 else "NORM_B32"
+            tla.simd.vsts(o[0], even, dist=STORE)
+            tla.simd.vsts(o[N], odd, dist=STORE)
+        else:
+            tla.simd.vsts(o[0], tla.simd.vlds(x[0], dist=DIST))
+    tla.store_ub_to_gm(o, tla.view(O, (SIZE, )))
 
 
 def load_dist_spec(member):
@@ -145,7 +153,9 @@ def test_ir_load_dist(member):
     module, _ = compile_offline(load_dist, dict(X=sig, O=sig), dict(DT=dt, N=n, DIST=member))
     text = str(module)
     assert "llvm." not in text
-    assert f"ave.hir.vload <{member.name}>" in text
+    assert text.count(f"ave.hir.vload <{member.name}>") == 1
+    if member in (tla.simd.LOAD_DIST.DINTLV_B16, tla.simd.LOAD_DIST.DINTLV_B32):
+        assert text.count("ave.hir.masked_store") == 2
 
 
 # BRC_B64 在 Ascend950 的 bishengir 里不支持（ave_vload_BRC_B64_int64），只做 IR 覆盖
@@ -154,7 +164,7 @@ BRC_CASES = (tla.simd.LOAD_DIST.BRC_B8, tla.simd.LOAD_DIST.BRC_B16, tla.simd.LOA
 
 @pytest.mark.parametrize("member", BRC_CASES, ids=lambda m: m.name)
 def test_run_load_dist_brc(member):
-    dt, n, sig = load_dist_spec(member)
+    dt, n, _ = load_dist_spec(member)
     tdt = {tl.uint8: torch.uint8, tl.uint16: torch.uint16, tl.int32: torch.int32}[dt]
     raw = (torch.arange(n, dtype=torch.int64) + 5)
     if tdt is torch.uint8:
@@ -164,10 +174,9 @@ def test_run_load_dist_brc(member):
     else:
         src = raw.to(torch.int32)
     out = torch.empty(n, dtype=tdt, device="npu")
-    compiled = load_dist[(1, )](src.npu(), out, DT=dt, N=n, DIST=member)
+    load_dist[(1, )](src.npu(), out, DT=dt, N=n, DIST=member)
     torch.npu.synchronize()
     torch.testing.assert_close(out.cpu(), src[0].expand(n))
-    return compiled
 
 
 if __name__ == "__main__":

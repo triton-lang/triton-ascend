@@ -28,6 +28,7 @@
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
 #include "bishengir/Dialect/HIVM/Utils/Utils.h"
 #include "bishengir/Dialect/HIVMAVE/IR/HIVMAVE.h"
+#include "bishengir/Dialect/MemRefExt/IR/MemRefExt.h"
 #include "bishengir/Dialect/Scope/IR/Scope.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -530,6 +531,21 @@ Value applySimdMode(TLABuilder &self, Value result, Value mask,
       .getResult();
 }
 
+void loadTlaDialects(MLIRContext &context) {
+  context.getOrLoadDialect<bishengir::memref_ext::MemRefExtDialect>();
+}
+
+bool isSsbufMemRef(Type type) {
+  auto memref = dyn_cast<MemRefType>(type);
+  return memref &&
+         hivm::getOptionalHIVMAddressSpace(memref) == hivm::AddressSpace::SSBUF;
+}
+
+SmallVector<Value> zeroIndices(TLABuilder &self, Value memref) {
+  Value zero = self.create<arith::ConstantIndexOp>(0);
+  return SmallVector<Value>(cast<MemRefType>(memref.getType()).getRank(), zero);
+}
+
 struct TLAKernelFeatures {
   bool hasIntraCoreSync = false;
   bool hasCrossCoreSync = false;
@@ -582,6 +598,7 @@ void init_tla_builder(py::module &&m) {
       .def_readonly("uses_pipeline", &TLAKernelFeatures::usesPipeline)
       .def_readonly("pipeline_preload", &TLAKernelFeatures::pipelinePreload);
   m.attr("_PBARRIER_STRIDE") = hivm::CreatePBarriersOp::kDefaultStride;
+  m.def("load_tla_dialects", &loadTlaDialects, py::arg("context"));
   m.def("get_tla_kernel_features", &getTLAKernelFeatures, py::arg("module"));
   m.def("lower_tla_sync_all", &lowerTlaSyncAll, py::arg("module"));
   py::class_<TLABuilder, AscendNPUIROpBuilder>(
@@ -1686,11 +1703,21 @@ void init_tla_builder(py::module &&m) {
                    "TLA alloc requires a static memref");
              return self.create<memref::AllocOp>(memrefType).getResult();
            })
+      .def("create_tla_reinterpret",
+           [](TLABuilder &self, Value source, Type type) -> Value {
+             return self
+                 .create<UnrealizedConversionCastOp>(TypeRange{type},
+                                                     ValueRange{source})
+                 .getResult(0);
+           })
       .def("create_tla_load_scalar",
-           [](TLABuilder &self, Value source, bool bypassDCache) {
-             Value zero = self.create<arith::ConstantIndexOp>(0);
-             SmallVector<Value> indices(
-                 cast<MemRefType>(source.getType()).getRank(), zero);
+           [](TLABuilder &self, Value source, bool bypassDCache) -> Value {
+             auto indices = zeroIndices(self, source);
+             if (isSsbufMemRef(source.getType()))
+               return self
+                   .create<bishengir::memref_ext::LoadOp>(
+                       source, ValueRange(indices), /*volatile_=*/true)
+                   .getResult();
              auto load = self.create<memref::LoadOp>(source, ValueRange(indices));
              if (bypassDCache)
                load->setAttr(hivm::kDisableDCacheAttr,
@@ -1699,9 +1726,12 @@ void init_tla_builder(py::module &&m) {
            })
       .def("create_tla_store_scalar",
            [](TLABuilder &self, Value dest, Value value, bool bypassDCache) {
-             Value zero = self.create<arith::ConstantIndexOp>(0);
-             SmallVector<Value> indices(
-                 cast<MemRefType>(dest.getType()).getRank(), zero);
+             auto indices = zeroIndices(self, dest);
+             if (isSsbufMemRef(dest.getType())) {
+               self.create<bishengir::memref_ext::StoreOp>(
+                   value, dest, ValueRange(indices), /*volatile_=*/true);
+               return;
+             }
              auto store =
                  self.create<memref::StoreOp>(value, dest, ValueRange(indices));
              if (bypassDCache)

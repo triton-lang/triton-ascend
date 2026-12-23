@@ -76,7 +76,7 @@ from ._decorator import experimental
 from .core import AddressSpace, buffer, buffer_type, vector, vector_type
 from .scope import pipeline, scope
 from . import simt
-from .alloc import alloc
+from .alloc import alloc, reinterpret
 from .fill import fill
 from .sort import vbs32, merge_sort, sort_pairs
 from .dma import (
@@ -216,6 +216,7 @@ __all__ = [
 
     # buffer alloc / view
     "alloc",
+    "reinterpret",
     "fill",
     "vbs32",
     "merge_sort",

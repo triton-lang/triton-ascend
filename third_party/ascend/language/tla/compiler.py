@@ -230,6 +230,7 @@ def ast_to_ttir(fn, signature, constexprs, context, options, module=None, *, att
     Only top-level constexpr parameters are supported by this offline entry.
     """
     from triton._C.libtriton.ascend import ir as ascend_ir
+    ascend_ir.load_tla_dialects(context)
     types, constants = [], {}
     for index, name in enumerate(fn.arg_names):
         if name in constexprs:

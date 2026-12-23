@@ -160,6 +160,9 @@ void SessionManager::activateSessionImpl(size_t sessionId) {
                                               instrumentationInterfaceCounts);
   registerInterface<ContextSource>(sessionId, contextSourceCounts);
   registerInterface<MetricInterface>(sessionId, metricInterfaceCounts);
+  registerInterface<StateInterface>(sessionId, stateInterfaceCounts);
+  for (auto *interface : sessions[sessionId]->getInterfaces<StateInterface>())
+    interface->setState(ContextSource::getThreadState());
 }
 
 void SessionManager::deactivateSessionImpl(size_t sessionId, bool flushing) {
@@ -175,6 +178,7 @@ void SessionManager::deactivateSessionImpl(size_t sessionId, bool flushing) {
                                                 instrumentationInterfaceCounts);
   unregisterInterface<ContextSource>(sessionId, contextSourceCounts);
   unregisterInterface<MetricInterface>(sessionId, metricInterfaceCounts);
+  unregisterInterface<StateInterface>(sessionId, stateInterfaceCounts);
 }
 
 void SessionManager::removeSession(size_t sessionId) {
@@ -338,6 +342,8 @@ void SessionManager::setState(std::optional<Context> context) {
       contextSource->setState(context);
     }
   }
+  executeInterface(stateInterfaceCounts,
+                   [&](auto *interface) { interface->setState(context); });
 }
 
 size_t SessionManager::getContextDepth(size_t sessionId) {

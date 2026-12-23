@@ -370,7 +370,8 @@ public:
               uint64_t processorId, uint64_t unitId, uint64_t deviceId,
               uint64_t deviceType, uint64_t timeShiftCost, uint64_t initTime,
               uint64_t preFinalTime, uint64_t postFinalTime,
-              bool isAsync = false, uint64_t endUnitId = 0)
+              bool isAsync = false, uint64_t endUnitId = 0,
+              double cycleCounterFreqMhz = 1000.0, bool channelTrace = false)
       : CycleMetric() {
     this->values[StartCycle] = startCycle;
     this->values[EndCycle] = endCycle;
@@ -389,7 +390,12 @@ public:
     this->values[PostFinalTime] = postFinalTime;
     this->values[IsAsync] = static_cast<uint64_t>(isAsync);
     this->values[EndUnitId] = endUnitId;
+    this->cycleCounterFreqMhz = cycleCounterFreqMhz;
+    this->channelTrace = channelTrace;
   }
+
+  double getCycleCounterFreqMhz() const { return cycleCounterFreqMhz; }
+  bool isChannelTrace() const { return channelTrace; }
 
   const std::string &getName() const override { return name; }
 
@@ -408,6 +414,8 @@ public:
   bool isExclusive(int valueId) const override { return EXCLUSIVE[valueId]; }
 
 private:
+  double cycleCounterFreqMhz{1000.0};
+  bool channelTrace{false};
   const static inline bool PROPERTY[CycleMetricKind::Count] = {
       false, false, false, false, true,  true,  true, true, true,
       true,  true,  true,  false, false, false, true, true};

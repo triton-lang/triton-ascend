@@ -1,21 +1,39 @@
 #include "Backend/Backend.h"
+#ifdef PROTON_BUILD_CUDA
 #include "Driver/GPU/CudaApi.h"
-#include "Driver/GPU/HipApi.h"
 #include "Profiler/Cupti/CuptiProfiler.h"
-#include "Profiler/Instrumentation/InstrumentationProfiler.h"
+#include "Runtime/CudaRuntime.h"
+#endif
+#ifdef PROTON_BUILD_HIP
+#include "Driver/GPU/HipApi.h"
 #include "Profiler/RocprofSDK/RocprofSDKProfiler.h"
 #include "Profiler/Roctracer/RoctracerProfiler.h"
-#include "Runtime/CudaRuntime.h"
 #include "Runtime/HipRuntime.h"
+#endif
+#ifdef PROTON_BUILD_CANN
+#include "Driver/GPU/CannApi.h"
+#include "Profiler/Instrumentation/AscendRuntime.h"
+#endif
+#ifdef PROTON_BUILD_MSPTI
+#include "Profiler/Mspti/MsptiProfiler.h"
+#endif
+#include "Profiler/Instrumentation/InstrumentationProfiler.h"
 #include <vector>
 
 namespace proton {
 
 const std::vector<ProfilerRegistration> getProfilerRegistrations() {
   std::vector<ProfilerRegistration> registeredProfilers = {
+#ifdef PROTON_BUILD_CUDA
       {"cupti", "cuda", []() { return &CuptiProfiler::instance(); }},
+#endif
+#ifdef PROTON_BUILD_HIP
       {"rocprofiler", "hip", []() { return &RocprofSDKProfiler::instance(); }},
       {"roctracer", {}, []() { return &RoctracerProfiler::instance(); }},
+#endif
+#ifdef PROTON_BUILD_MSPTI
+      {"mspti", "npu", []() { return &MsptiProfiler::instance(); }},
+#endif
       {"instrumentation",
        {},
        []() { return &InstrumentationProfiler::instance(); }},
@@ -30,10 +48,18 @@ const std::vector<ProfilerRegistration> getProfilerRegistrations() {
 
 const std::vector<DeviceRegistration> getDeviceRegistrations() {
   std::vector<DeviceRegistration> registeredDevices = {
+#ifdef PROTON_BUILD_CUDA
       {"CUDA", DeviceType::CUDA,
        [](uint64_t index) { return cuda::getDevice(index); }},
+#endif
+#ifdef PROTON_BUILD_HIP
       {"HIP", DeviceType::HIP,
        [](uint64_t index) { return hip::getDevice(index); }},
+#endif
+#ifdef PROTON_BUILD_CANN
+      {"NPU", DeviceType::NPU,
+       [](uint64_t index) { return cann::getDevice(index); }},
+#endif
   };
   for (const auto &backend : getBackendRegistrations()) {
     const auto &device = backend.getDevice();
@@ -45,8 +71,15 @@ const std::vector<DeviceRegistration> getDeviceRegistrations() {
 
 const std::vector<RuntimeRegistration> getRuntimeRegistrations() {
   std::vector<RuntimeRegistration> registeredRuntimes = {
+#ifdef PROTON_BUILD_CUDA
       {"CUDA", []() { return &CudaRuntime::instance(); }},
+#endif
+#ifdef PROTON_BUILD_HIP
       {"HIP", []() { return &HipRuntime::instance(); }},
+#endif
+#ifdef PROTON_BUILD_CANN
+      {"NPU", []() { return &AscendRuntime::instance(); }},
+#endif
   };
   for (const auto &backend : getBackendRegistrations()) {
     const auto &runtime = backend.getRuntime();

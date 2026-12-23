@@ -1,5 +1,7 @@
 #include "TraceDataIO/TraceWriter.h"
 #include <algorithm>
+#include <cmath>
+#include <stdexcept>
 #include <iostream>
 #include <limits>
 #include <sstream>
@@ -197,7 +199,9 @@ void writeProfileEvents(json &object, const BlockTrace &blockTrace,
                         const EventLineIds &eventLineIds,
                         ScopeColors &scopeColor, int &curColorIndex,
                         const std::vector<std::string> &colors) {
-  constexpr double freq = 1000.0;
+  const double freq = metadata.channelTrace
+                          ? metadata.channelFreqMhz.at(blockTrace.blockId)
+                          : metadata.cycleCounterFreqMhz;
   for (const auto &trace : blockTrace.traces) {
     int warpId = trace.uid;
     for (const auto &event : trace.profileEvents) {
@@ -213,6 +217,13 @@ void writeProfileEvents(json &object, const BlockTrace &blockTrace,
                              : metadata.scopeName.at(scopeId);
       std::string tid = "warp " + std::to_string(warpId) + " (line " +
                         std::to_string(lineId) + ")";
+      std::string eventPid = pid;
+      if (metadata.channelTrace) {
+        eventPid = metadata.kernelName + " profiling channel " +
+                   std::to_string(blockTrace.blockId);
+        tid = "pipe " + std::to_string(warpId) + " (line " +
+              std::to_string(lineId) + ")";
+      }
       int64_t ts = static_cast<int64_t>(event.first->cycle) + cycleAdjust;
       int64_t dur =
           static_cast<int64_t>(event.second->cycle) - event.first->cycle;
@@ -222,10 +233,16 @@ void writeProfileEvents(json &object, const BlockTrace &blockTrace,
       element["name"] = name;
       element["cat"] = metadata.kernelName;
       element["ph"] = "X";
-      element["pid"] = pid;
+      element["pid"] = eventPid;
       element["tid"] = tid;
-      element["ts"] = static_cast<double>(ts) / freq;
-      element["dur"] = static_cast<double>(dur) / freq;
+      if (freq > 0) {
+        element["ts"] = static_cast<double>(ts) / freq;
+        element["dur"] = static_cast<double>(dur) / freq;
+      } else {
+        element["ph"] = "i";
+        element["s"] = "t";
+        element["ts"] = 0;
+      }
       json args;
       args["Init Time (ns)"] = blockTrace.initTime;
       args["Post Final Time (ns)"] = blockTrace.postFinalTime;
@@ -234,6 +251,18 @@ void writeProfileEvents(json &object, const BlockTrace &blockTrace,
       args["Frequency (MHz)"] = freq;
       element["args"] = args;
       element["args"]["call_stack"] = callStack;
+      if (metadata.channelTrace) {
+        element["args"]["coverage"] = "sampled_hardware_channels";
+        element["args"]["all_logical_blocks"] = false;
+        element["args"]["channel_id_is_core_id"] = false;
+        element["args"]["clock_domain"] =
+            freq > 0 ? "channel-relative; not host synchronized"
+                     : "uncalibrated; raw cycles only";
+        element["args"]["start_cycle"] = event.first->cycle;
+        element["args"]["end_cycle"] = event.second->cycle;
+        element["args"]["channel_id"] = blockTrace.blockId;
+        element["args"]["pipe_id"] = warpId;
+      }
 
       object["traceEvents"].push_back(std::move(element));
     }
@@ -314,6 +343,12 @@ void StreamChromeTraceWriter::writeKernel(json &object,
                                           uint64_t &nextFlowId) {
   auto result = kernelTrace.first;
   auto metadata = kernelTrace.second;
+  if (!metadata->channelTrace &&
+      (!std::isfinite(metadata->cycleCounterFreqMhz) ||
+       metadata->cycleCounterFreqMhz <= 0)) {
+    throw std::invalid_argument(
+        "Cycle counter frequency must be positive and finite");
+  }
 
   json callStack = json::array();
   for (auto const &frame : metadata->callStack) {

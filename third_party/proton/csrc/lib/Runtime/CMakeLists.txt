@@ -1,4 +1,10 @@
-add_proton_library(ProtonRuntime
-  CudaRuntime.cpp
-  HipRuntime.cpp
-)
+set(_proton_runtime_sources)
+if(PROTON_BUILD_CUDA)
+  list(APPEND _proton_runtime_sources CudaRuntime.cpp)
+endif()
+if(PROTON_BUILD_HIP)
+  list(APPEND _proton_runtime_sources HipRuntime.cpp)
+endif()
+if(_proton_runtime_sources)
+  add_proton_library(ProtonRuntime ${_proton_runtime_sources})
+endif()

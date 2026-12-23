@@ -26,6 +26,48 @@ constexpr size_t MAX_HOST_BUFFER_SIZE = 4LL * 1024LL * 1024LL * 1024LL; // 4GB
 
 InstrumentationProfiler::~InstrumentationProfiler() {}
 
+void InstrumentationProfiler::recordInstrumentationEvents(
+    uint64_t functionId, const std::vector<std::array<uint64_t, 6>> &records) {
+#ifndef PROTON_BUILD_CANN
+  (void)functionId;
+  (void)records;
+  throw makeInvalidArgument("NPU instrumentation support is not built");
+#else
+  if (!runtime || runtime->getDeviceType() != DeviceType::NPU) {
+    throw makeInvalidArgument(
+        "Instrumentation events require an active NPU instrumentation session");
+  }
+  auto &contexts = functionScopeIdContexts.at(functionId);
+  for (const auto &record : records) {
+    if (record[0] < 11 || record[0] > 28 || record[1] > 10 ||
+        record[4] < record[3] || !contexts.contains(record[2])) {
+      throw makeInvalidArgument("Invalid instrumentation scope event");
+    }
+  }
+  const auto &name = functionNames.at(functionId);
+  enterOp(Scope(name));
+  void *device = runtime->getDevice();
+  for (const auto &record : records) {
+    auto duration = record[4] - record[3];
+    for (const auto &[data, baseEntry] : dataToEntryMap) {
+      auto kernelId = baseEntry.id;
+      auto entry =
+          data->addOp(baseEntry.phase, kernelId, contexts.at(record[2]));
+      entry.upsertMetric(std::make_unique<CycleMetric>(
+          record[3], record[4], duration, static_cast<double>(duration),
+          kernelId,
+          name + " [instrumentation capture " + std::to_string(kernelId) + "]",
+          record[0], (record[0] - 11) / 3, record[1],
+          static_cast<uint64_t>(reinterpret_cast<uintptr_t>(device)),
+          static_cast<uint64_t>(runtime->getDeviceType()), 0, 0, 0, 0,
+          /*isAsync=*/false, /*endUnitId=*/0, static_cast<double>(record[5]),
+          /*channelTrace=*/true));
+    }
+  }
+  exitOp(Scope(name));
+#endif
+}
+
 void InstrumentationProfiler::doStart() {
   // Start the instrumentation profiler.
 }
@@ -116,13 +158,14 @@ InstrumentationProfiler::getParserConfig(uint64_t functionId,
   // Only support circular layout parser for now, but we will extend the support
   // to other parsers in the future
   auto config = std::make_shared<CircularLayoutParserConfig>();
+  config->errorPolicy = runtime->getParserErrorPolicy();
   config->scratchMemSize =
       functionMetadata.at(functionId).getScratchMemorySize();
   if (modeOptions.contains("granularity") &&
       modeOptions.at("granularity") != "GRANULARITY.WARP") {
     throw makeInvalidArgument("Only warp granularity is supported for now");
   }
-  config->totalUnits = functionMetadata.at(functionId).getNumWarps();
+  config->totalUnits = functionMetadata.at(functionId).getNumUnits();
   config->numBlocks = bufferSize / config->scratchMemSize;
   config->uidVec = getUnitIdVector(modeOptions, config->totalUnits);
 
@@ -147,6 +190,18 @@ void InstrumentationProfiler::initFunctionMetadata(
     const std::vector<std::pair<size_t, size_t>> &scopeIdParentPairs,
     const std::string &metadataPath) {
   if (functionScopeIdNames.contains(functionId)) {
+    if (runtime->allowRepeatedFunctionMetadata() &&
+        functionNames.at(functionId) == functionName &&
+        scopeIdPairs.size() == functionScopeIdNames.at(functionId).size() &&
+        functionScopeIdNames.at(functionId) ==
+            std::map<size_t, std::string>(scopeIdPairs.begin(),
+                                          scopeIdPairs.end()) &&
+        functionScopeIdParents.at(functionId) ==
+            std::map<size_t, size_t>(scopeIdParentPairs.begin(),
+                                     scopeIdParentPairs.end()) &&
+        functionMetadata.at(functionId) ==
+            InstrumentationMetadata(metadataPath))
+      return;
     throw makeInvalidArgument(
         "Duplicate function id: " + std::to_string(functionId) +
         " for function " + functionName);
@@ -169,6 +224,7 @@ void InstrumentationProfiler::initFunctionMetadata(
     auto parentId = pair.second;
     scopeIdParentMap[scopeId] = parentId;
   }
+  functionScopeIdParents[functionId] = scopeIdParentMap;
   for (auto &[scopeId, name] : functionScopeIdNames[functionId]) {
     std::vector<Context> reversedContexts;
     reversedContexts.emplace_back(name);
@@ -192,6 +248,7 @@ void InstrumentationProfiler::initFunctionMetadata(
 
 void InstrumentationProfiler::destroyFunctionMetadata(uint64_t functionId) {
   functionScopeIdNames.erase(functionId);
+  functionScopeIdParents.erase(functionId);
   functionScopeIdContexts.erase(functionId);
   functionNames.erase(functionId);
   functionMetadata.erase(functionId);
@@ -239,7 +296,9 @@ void InstrumentationProfiler::exitInstrumentedOp(uint64_t streamId,
   }
 
   int64_t timeShiftCost = 0;
-  if (modeOptions.contains("optimizations")) {
+  if (auto runtimeCost = runtime->getTimeShiftCost()) {
+    timeShiftCost = *runtimeCost;
+  } else if (modeOptions.contains("optimizations")) {
     auto optimizations = proton::split(modeOptions.at("optimizations"), ",");
     if (std::find(optimizations.begin(), optimizations.end(), "time_shift") !=
         optimizations.end())
@@ -272,7 +331,8 @@ void InstrumentationProfiler::exitInstrumentedOp(uint64_t streamId,
                     static_cast<uint64_t>(reinterpret_cast<uintptr_t>(device)),
                     static_cast<uint64_t>(runtime->getDeviceType()),
                     timeShiftCost, blockTrace.initTime, blockTrace.preFinalTime,
-                    blockTrace.postFinalTime));
+                    blockTrace.postFinalTime, /*isAsync=*/false,
+                    /*endUnitId=*/0, runtime->getCycleCounterFreqMhz()));
               }
             }
           }
@@ -294,7 +354,8 @@ void InstrumentationProfiler::exitInstrumentedOp(uint64_t streamId,
                   static_cast<uint64_t>(reinterpret_cast<uintptr_t>(device)),
                   static_cast<uint64_t>(runtime->getDeviceType()),
                   timeShiftCost, blockTrace.initTime, blockTrace.preFinalTime,
-                  blockTrace.postFinalTime, /*isAsync=*/true, end.uid));
+                  blockTrace.postFinalTime, /*isAsync=*/true, end.uid,
+                  runtime->getCycleCounterFreqMhz()));
             }
           }
         }

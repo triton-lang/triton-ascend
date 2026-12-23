@@ -178,6 +178,9 @@ convertToTimelineTrace(std::vector<CycleEvent> &cycleEvents) {
            getKernelId(sortedEvents[eventIndex]) == currentKernelId) {
       const auto &blockEvent = sortedEvents[eventIndex];
       uint32_t currentBlockId = getBlockId(blockEvent);
+      if (blockEvent.cycleMetric->isChannelTrace())
+        metadata->channelFreqMhz[currentBlockId] =
+            blockEvent.cycleMetric->getCycleCounterFreqMhz();
       uint32_t currentProcId =
           getInt64Value(blockEvent.cycleMetric, CycleMetric::ProcessorId);
 
@@ -281,6 +284,9 @@ convertToTimelineTrace(std::vector<CycleEvent> &cycleEvents) {
         getStringValue(kernelEvent.cycleMetric, CycleMetric::KernelName);
     metadata->scopeName = scopeIdToName;
     metadata->callStack = std::move(callStack);
+    metadata->cycleCounterFreqMhz =
+        kernelEvent.cycleMetric->getCycleCounterFreqMhz();
+    metadata->channelTrace = kernelEvent.cycleMetric->isChannelTrace();
     if (timeShiftCost > 0)
       timeShift(timeShiftCost, parserResult);
     results.emplace_back(parserResult, metadata);

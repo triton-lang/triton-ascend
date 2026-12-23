@@ -6,16 +6,41 @@ include(CheckCXXSourceCompiles)
 set(PROTON_SRC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/csrc")
 set(PROTON_COMMON_DIR "${CMAKE_CURRENT_SOURCE_DIR}/common")
 
+# ============ Configure optional backends =============
+# Community builds keep CUDA and HIP. Ascend turns both off and enables CANN/MSPTI.
+option(PROTON_BUILD_CUDA "Build the CUPTI and CUDA instrumentation backends" ON)
+option(PROTON_BUILD_HIP "Build the ROCProfiler/ROCtracer and HIP instrumentation backends" ON)
+option(PROTON_BUILD_MSPTI "Build the MSPTI backend" OFF)
+option(PROTON_BUILD_CANN "Build the CANN device and instrumentation runtime" OFF)
+
+function(proton_require_header directory header backend)
+  if(NOT DEFINED ${directory} OR "${${directory}}" STREQUAL "" OR NOT EXISTS "${${directory}}/${header}")
+    message(FATAL_ERROR "${backend} is enabled but ${header} is missing from ${directory}. Set ${directory} or explicitly disable ${backend}.")
+  endif()
+endfunction()
+
+if(PROTON_BUILD_CUDA)
+  proton_require_header(CUPTI_INCLUDE_DIR cupti.h PROTON_BUILD_CUDA)
+endif()
+if(PROTON_BUILD_HIP)
+  proton_require_header(ROCM_INCLUDE_DIR hip/hip_runtime_api.h PROTON_BUILD_HIP)
+endif()
+if(PROTON_BUILD_MSPTI)
+  if(NOT PROTON_BUILD_CANN)
+    message(FATAL_ERROR "PROTON_BUILD_MSPTI requires PROTON_BUILD_CANN")
+  endif()
+  proton_require_header(MSPTI_INCLUDE_DIR mspti.h PROTON_BUILD_MSPTI)
+endif()
+if(PROTON_BUILD_CANN)
+  proton_require_header(CANN_INCLUDE_DIR acl/acl.h PROTON_BUILD_CANN)
+endif()
+message(STATUS "Proton backends: CUDA=${PROTON_BUILD_CUDA}; HIP=${PROTON_BUILD_HIP}; MSPTI=${PROTON_BUILD_MSPTI}; CANN=${PROTON_BUILD_CANN}")
+
 # ============ Check for includes =============
-if(NOT CUPTI_INCLUDE_DIR)
-  message(FATAL_ERROR "CUPTI include directory not defined")
-endif()
-if(NOT ROCM_INCLUDE_DIR)
-  message(FATAL_ERROR "ROCM include directory not defined")
-endif()
 if(NOT JSON_INCLUDE_DIR)
   message(FATAL_ERROR "JSON include directory not defined")
 endif()
+if(PROTON_BUILD_HIP)
 if(NOT ROCPROFILER_SDK_INCLUDE_DIR)
   set(ROCPROFILER_SDK_INCLUDE_DIR "${ROCM_INCLUDE_DIR}")
 endif()
@@ -79,6 +104,7 @@ if(PROTON_ROCPROFILER_SDK_HAS_CODEOBJ_ADDRESS_TRANSLATE)
 else()
   message(STATUS "Proton ROCProfiler-SDK code object source locations: disabled")
 endif()
+endif() # PROTON_BUILD_HIP
 
 # ============ Dependencies =============
 find_package(Python3 REQUIRED Interpreter Development.Module)
@@ -106,25 +132,43 @@ function(add_proton_library name)
 
   target_link_libraries(${name} PRIVATE Python3::Module nanobind-static)
 
-  # Use system to skip warnings caused by legacy clang compilers
-  target_include_directories(${name}
-    SYSTEM PRIVATE
-      ${ROCPROFILER_SDK_INCLUDE_DIR}
-      "${ROCM_INCLUDE_DIR}"
-  )
-
   target_include_directories(${name}
     PRIVATE
-      "${CUPTI_INCLUDE_DIR}"
       "${JSON_INCLUDE_DIR}"
       "${PROTON_COMMON_DIR}/include"
       "${PROTON_SRC_DIR}/include"
   )
+
+  if(PROTON_BUILD_CUDA)
+    target_include_directories(${name} PRIVATE "${CUPTI_INCLUDE_DIR}")
+    target_compile_definitions(${name} PRIVATE PROTON_BUILD_CUDA)
+  endif()
+  if(PROTON_BUILD_HIP)
+    # Use system to skip warnings caused by legacy clang compilers
+    target_include_directories(${name}
+      SYSTEM PRIVATE
+        ${ROCPROFILER_SDK_INCLUDE_DIR}
+        "${ROCM_INCLUDE_DIR}"
+    )
+    target_compile_definitions(${name} PRIVATE PROTON_BUILD_HIP)
+  endif()
+  if(PROTON_BUILD_MSPTI)
+    target_include_directories(${name} PRIVATE "${MSPTI_INCLUDE_DIR}")
+    target_compile_definitions(${name} PRIVATE PROTON_BUILD_MSPTI)
+    if(DEFINED MSPTI_LIB_DIR AND NOT "${MSPTI_LIB_DIR}" STREQUAL "")
+      target_compile_definitions(${name} PRIVATE MSPTI_LIB_DIR=${MSPTI_LIB_DIR})
+    endif()
+  endif()
+  if(PROTON_BUILD_CANN)
+    target_include_directories(${name} PRIVATE "${CANN_INCLUDE_DIR}")
+    target_compile_definitions(${name} PRIVATE PROTON_BUILD_CANN)
+  endif()
   if(PROTON_ROCPROFILER_SDK_HAS_CODEOBJ_ADDRESS_TRANSLATE)
     target_include_directories(${name} SYSTEM PRIVATE
       "${PROTON_DWARF_INCLUDE_DIR}")
   endif()
 
+  if(PROTON_BUILD_HIP)
   # If HIP is AMD-based
   target_compile_definitions(${name} PRIVATE __HIP_PLATFORM_AMD__)
   if(PROTON_ROCPROFILER_SDK_HAS_HIP_GRAPH)
@@ -148,6 +192,7 @@ function(add_proton_library name)
     target_compile_definitions(${name} PRIVATE
       PROTON_ROCPROFILER_SDK_HAS_CODEOBJ_ADDRESS_TRANSLATE=0)
   endif()
+  endif() # PROTON_BUILD_HIP
 
   # Append this library name to the GLOBAL property "PROTON_LIBS"
   set_property(GLOBAL APPEND PROPERTY PROTON_LIBS ${name})
@@ -164,6 +209,9 @@ add_subdirectory(test)
 discover_proton_backends()
 
 # ============ Codegen the templates allowing for Proton backend registration ============
+if(PROTON_BUILD_CANN)
+  add_proton_device_type(NPU)
+endif()
 codegen_proton_backend_templates()
 
 # ============ Possibly handle macOS specifics ============
@@ -189,7 +237,10 @@ endforeach()
 add_library(proton SHARED ${_proton_obj_sources})
 
 target_link_libraries(proton PRIVATE Python3::Module nanobind-static)
-if(PROTON_ROCPROFILER_SDK_HAS_CODEOBJ_ADDRESS_TRANSLATE)
+if(PROTON_BUILD_CANN)
+  target_link_libraries(proton PRIVATE ${CMAKE_DL_LIBS})
+endif()
+if(PROTON_BUILD_HIP AND PROTON_ROCPROFILER_SDK_HAS_CODEOBJ_ADDRESS_TRANSLATE)
   target_link_libraries(proton PRIVATE
     "${PROTON_AMD_COMGR_LIBRARY}"
     "${PROTON_DW_LIBRARY}")

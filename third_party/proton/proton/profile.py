@@ -4,7 +4,7 @@ import triton
 from triton._C.libproton import proton as libproton  # type: ignore
 from triton._C.libtriton import getenv  # type: ignore
 from .flags import flags
-from .hooks import HookManager, LaunchHook, InstrumentationHook
+from .hooks import HookManager, LaunchHook, InstrumentationHook, MsptiCorrelationHook
 from .hooks.hook import Hook
 from .mode import BaseMode
 from typing import Optional, Union
@@ -80,16 +80,19 @@ def start(
                               Available options are ["tree", "trace"].
                               Defaults to "tree".
         backend (str, optional): The backend to use for profiling.
-                                 Available options are [None, "cupti", "rocprofiler", "roctracer", "instrumentation"].
+                                 Available options are [None, "cupti", "rocprofiler", "roctracer", "mspti", "instrumentation"].
                                  Defaults to None, which automatically selects the backend matching the current active runtime.
                                  On AMD GPUs, "rocprofiler" is preferred and will fall back to "roctracer" if
                                  rocprofiler-sdk is not available.
+                                 On Ascend NPU, explicitly select backend="instrumentation" for scope instrumentation,
+                                 or backend="mspti" for runtime activity tracing.
         mode (Union[str, BaseMode], optional): The "mode" to use for profiling, which is specific to the backend.
                                                Can be a string or an instance of BaseMode (or any subclass thereof).
                                                Defaults to None.
                                                For "cupti", available options are [None, "pcsampling", "periodic_flushing"].
                                                For "rocprofiler", available options are [None, "pcsampling", "periodic_flushing"].
                                                For "roctracer", available options are [None, "periodic_flushing"].
+                                               For "mspti", available options are [None].
                                                For "instrumentation", available options are [None].
                                                Each mode has a set of control knobs following with the mode name.
                                                For example, "periodic_flushing" mode has a knob:
@@ -116,12 +119,20 @@ def start(
 
     _check_env(backend)
 
-    session = libproton.start(name, context, data, backend, mode_str)
+    try:
+        session = libproton.start(name, context, data, backend, mode_str)
+    except RuntimeError as error:
+        if backend == "mspti" and "msptiEnableCallback with error 6" in str(error):
+            raise RuntimeError("MSPTI profiling requires libmspti.so in LD_PRELOAD "
+                               "before the Python process starts") from error
+        raise
 
     if isinstance(hook, Hook):
         HookManager.register(hook, session)
     elif hook == "triton":
         HookManager.register(LaunchHook(), session)
+    elif backend == "mspti" and hook is None:
+        HookManager.register(MsptiCorrelationHook(), session)
     elif hook is not None:
         raise ValueError(f"Unsupported hook: {hook!r}")
     if backend == "instrumentation":

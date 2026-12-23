@@ -162,10 +162,8 @@ def _provision_ascend_llvm(mod):
     return _resolve_ascend_llvm_syspath(mod)
 
 
-def _apply_patch(patch_path, reverse=False, *, directory=None, cwd=None):
+def _apply_patch(patch_path, *, directory=None, cwd=None):
     cmd = ["git", "apply"]
-    if reverse:
-        cmd.append("--reverse")
     if directory:
         cmd.extend(["--directory", directory])
     cmd.append(str(patch_path))
@@ -175,23 +173,6 @@ def _apply_patch(patch_path, reverse=False, *, directory=None, cwd=None):
         raise RuntimeError(f"patch({patch_path}) failed,cmd={e.cmd}, retcode={e.returncode}") from e
     except FileNotFoundError:
         raise RuntimeError(f"patch({patch_path}) not found.")
-
-
-def _apply_proton_patch(enabled):
-    """Toggle the Proton patch without resetting local source changes."""
-    patch_path = _REPO_ROOT / "third_party" / "ascend" / "patch" / "proton_patch.patch"
-    command = ["git", "apply", "--check"]
-    # Check the opposite direction to detect the desired state already exists.
-    already_applied = ["--reverse"] if enabled else []
-    result = subprocess.run(command + already_applied + [str(patch_path)], cwd=_REPO_ROOT, capture_output=True)
-    if result.returncode == 0:
-        return
-    direction = [] if enabled else ["--reverse"]
-    result = subprocess.run(command + direction + [str(patch_path)], cwd=_REPO_ROOT, capture_output=True, text=True)
-    if result.returncode:
-        raise RuntimeError("Proton patch conflicts with local changes or is incomplete; "
-                           "no files were changed. Resolve the conflict before rebuilding.\n" + result.stderr)
-    _apply_patch(patch_path, reverse=not enabled)
 
 
 def checkout_file(files, *, cwd=None):
@@ -672,7 +653,6 @@ def patch_module(mod):
             return cmake_args
 
         def run(self):
-            _apply_proton_patch(mod.check_env_flag("TRITON_BUILD_PROTON", "OFF"))
             _apply_triton_ascend_patch()
 
             enable_hitest = os.getenv("TRITON_ENABLE_COVERAGE_HITEST", "0").lower() \

@@ -8,6 +8,7 @@
 #include "Runtime/Runtime.h"
 #include "TraceDataIO/Parser.h"
 #include "Utility/Singleton.h"
+#include <array>
 
 namespace proton {
 
@@ -18,6 +19,8 @@ class InstrumentationProfiler : public Profiler,
 public:
   InstrumentationProfiler() = default;
   virtual ~InstrumentationProfiler();
+  void recordInstrumentationEvents(
+      uint64_t functionId, const std::vector<std::array<uint64_t, 6>> &records);
 
 protected:
   // Profiler
@@ -64,6 +67,7 @@ private:
   uint8_t *hostBuffer{nullptr};
   // functionId -> scopeId -> scopeName
   std::map<uint64_t, std::map<size_t, std::string>> functionScopeIdNames;
+  std::map<uint64_t, std::map<size_t, size_t>> functionScopeIdParents;
   // functionId -> scopeId -> contexts
   std::map<uint64_t, std::map<size_t, std::vector<Context>>>
       functionScopeIdContexts;

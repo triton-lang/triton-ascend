@@ -16,6 +16,9 @@ struct KernelMetadata {
   std::map<int, std::string> scopeName;
   std::string kernelName;
   std::vector<std::string> callStack;
+  double cycleCounterFreqMhz = 1000.0;
+  std::map<int, double> channelFreqMhz;
+  bool channelTrace = false;
 };
 
 using KernelTrace = std::pair<std::shared_ptr<CircularLayoutParserResult>,

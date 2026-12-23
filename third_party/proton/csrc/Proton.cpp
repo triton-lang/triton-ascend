@@ -1,4 +1,5 @@
 #include "Proton.h"
+#include "Profiler/Instrumentation/InstrumentationProfiler.h"
 
 #include <cstdint>
 #include <map>
@@ -15,6 +16,7 @@
 #include <nanobind/stl/pair.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/variant.h>
+#include <nanobind/stl/array.h>
 #include <nanobind/stl/vector.h>
 
 using namespace proton;
@@ -156,6 +158,13 @@ static void initProton(nanobind::module_ &m) {
         streamId, functionId, reinterpret_cast<uint8_t *>(buffer), size);
   });
 
+  m.def("record_instrumentation_events",
+        [](uint64_t functionId,
+           const std::vector<std::array<uint64_t, 6>> &records) {
+          InstrumentationProfiler::instance().recordInstrumentationEvents(
+              functionId, records);
+        });
+
   m.def("exit_instrumented_op", [](uint64_t streamId, uint64_t functionId,
                                    uint64_t buffer, size_t size) {
     SessionManager::instance().exitInstrumentedOp(
@@ -163,7 +172,7 @@ static void initProton(nanobind::module_ &m) {
   });
 
   m.def("enter_state", [](const std::string &state) {
-    SessionManager::instance().setState(state);
+    SessionManager::instance().setState(Context(state));
   });
 
   m.def("exit_state",

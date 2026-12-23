@@ -1780,7 +1780,7 @@ class NPUOptions:
         if self.enable_l1_program_split is not None:
             raise ValueError("enable_l1_program_split was renamed to enable_l1_staging; use enable_l1_staging")
         if self.enable_l1_prefetch is not None or os.getenv("TRITON_L1_CACHE_PASS") == "1":
-            raise ValueError("enable_l1_prefetch was removed; use enable_l1_staging for New-L1")
+            raise ValueError("enable_l1_prefetch was removed; use enable_l1_staging")
         if self.enable_l1_staging:
             object.__setattr__(self, "l1_pointer_args_noalias", True)
         BatchRequest(1 if self.block_batching_factor == "auto" else self.block_batching_factor,

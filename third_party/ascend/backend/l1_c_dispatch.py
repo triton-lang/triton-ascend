@@ -45,7 +45,7 @@ def emit(metadata, constants, signature, c_guard, cpp_type):
     if getattr(metadata, 'l1_dispatch', None) is None:
         return ''
     if any(not isinstance(ty, str) or ty.startswith('tensordesc') for ty in signature.values()):
-        raise RuntimeError('New-L1 dispatch requires a flat public argument ABI')
+        raise RuntimeError('L1 staging dispatch requires a flat public argument ABI')
     public = [(key, ty) for key, ty in sorted(signature.items())
               if ty != 'constexpr' and key not in constants and (key,) not in constants]
     checks = [f'if (!kernel_args[{i}] || arg_sizes[{i}] != sizeof({cpp_type(ty)})) return fail(2,"invalid public argument ABI");'

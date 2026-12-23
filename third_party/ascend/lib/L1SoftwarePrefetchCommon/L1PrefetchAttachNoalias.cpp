@@ -27,13 +27,9 @@ bool isKernelEntry(Operation *operation)
 
 } // namespace
 
-/// Materializes the caller's promise that the kernel's pointer arguments do not
-/// alias. The promise arrives as the `l1_pointer_args_noalias` kernel
-/// compilation argument; enabling L1 prefetch implies it.
-///
-/// This is the ONLY writer of the contract. The analyses read it and never
-/// synthesize it, so the contract cannot be conjured by the very pass that
-/// benefits from believing it.
+/// Materializes the caller's promise that kernel pointer arguments do not alias.
+/// On Ascend 950, `enable_l1_staging` adds this pass and sets
+/// `l1_pointer_args_noalias`. Backend analyses consume the resulting attribute.
 L1PrefetchAttachNoaliasPass::L1PrefetchAttachNoaliasPass(
     const L1PrefetchAttachNoaliasOptions &options)
     : L1PrefetchAttachNoaliasBase(options) {}

@@ -221,7 +221,7 @@ def make_launch_spec(metadata, npu_utils):
     l1_capacity = 0
     if getattr(metadata, "l1_program_split_kind", None) == SPLIT_KIND:
         if transforms is not None:
-            raise RuntimeError("New-L1 launch contract cannot be combined with program-grid transforms")
+            raise RuntimeError("L1 staging launch contract cannot be combined with program-grid transforms")
         mapping = metadata.l1_program_split_runtime_contract["launch"]
         l1_capacity = npu_utils.get_aicore_num()
         flags = (flags & ~AUTO_MAP) | L1_PAIRS
@@ -415,7 +415,7 @@ def export_launcher(spec, types, runtime_path, debug=False, *, l1_source=None):
     if spec.grid_contract_version:
         raise RuntimeError("guarded block batching bundles require baseline export")
     if spec.l1_capacity and l1_source is None:
-        raise RuntimeError("this export requires the New-L1 launch contract and argument signature")
+        raise RuntimeError("this export requires the L1 staging launch contract and argument signature")
     fields = ", ".join(str(value) for value in spec.as_dict().values())
     initializers = ", ".join(f"{{{kind}, {dtype}}}" for kind, dtype in types) or "{0, -1}"
     config = (f"#define TRITON_EXPORT_RUNTIME_PATH {json.dumps(runtime_path)}\n"

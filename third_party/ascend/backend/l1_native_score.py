@@ -91,7 +91,7 @@ class PreparedScore:
         self.function = SELECT(('l1_score_v1', self.library))
         self.library.l1_score_identity_v1.restype = ctypes.c_char_p
         if self.library.l1_score_identity_v1().decode() != self.identity:
-            raise RuntimeError('inconsistent cached New-L1 scoring helper')
+            raise RuntimeError('inconsistent cached L1 staging scoring helper')
 
     def select(self, arguments, grid):
         grid = list(grid or [])

@@ -3,8 +3,8 @@
 
 include "mlir/Pass/PassBase.td"
 
-// Materialize the caller's no-alias promise for New-L1. New-L1 recognition
-// and transformation are implemented by AscendNPU-IR.
+// Materialize the caller's no-alias promise for L1 staging.
+// AscendNPU-IR recognizes and transforms eligible kernels.
 def L1PrefetchAttachNoalias
     : Pass<"l1-prefetch-attach-noalias", "mlir::ModuleOp"> {
   let summary = "Materialize the caller's kernel-pointer no-alias contract onto kernel entries";

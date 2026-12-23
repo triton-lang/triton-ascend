@@ -1,5 +1,5 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""New-L1 option behavior and migration diagnostics."""
+"""L1 staging option behavior and migration diagnostics."""
 import pytest
 
 from triton.backends.ascend.compiler import AscendBackend, NPUOptions

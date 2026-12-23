@@ -407,7 +407,7 @@ void init_triton_ascend_passes_ttir(py::module &&m) {
       py::arg("l0_safety_percent") = 80, py::arg("core_num") = 0,
       py::arg("compile_on_910_95") = false);
 
-  // Materialize the caller promise only; semantic recognition stays in IR-Dev.
+  // AscendNPU-IR uses this no-alias promise when recognizing eligible kernels.
   m.def("add_l1_prefetch_attach_noalias", [](mlir::PassManager &pm,
                                          unsigned onlyArgumentCount) {
     L1PrefetchAttachNoaliasOptions options;

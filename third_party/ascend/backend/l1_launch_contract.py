@@ -159,13 +159,13 @@ def validate_profitability(facts):
     previously cached kernels, including binaries compiled without the filter.
     """
     import math
-    _require(isinstance(facts, dict), "missing New-L1 profitability facts")
+    _require(isinstance(facts, dict), "missing L1 staging profitability facts")
     version = facts.get("version")
     required = {"version", "threshold", "decision", "reason", "inputs", "compute_score"}
     if version == 3:
         required.add("model")
     _require(set(facts) - {"candidate"} == required,
-             "missing or invalid New-L1 profitability facts; rebuild compiler")
+             "missing or invalid L1 staging profitability facts; rebuild compiler")
     if "candidate" in facts:
         from .l1_scoring import validate_candidate_score
         validate_candidate_score(facts["candidate"])
@@ -176,10 +176,10 @@ def validate_profitability(facts):
              and isinstance(facts["reason"], str)
              and (score is None or type(score) in (int, float)
                   and math.isfinite(score) and score >= 0),
-             "invalid New-L1 profitability facts")
+             "invalid L1 staging profitability facts")
     if version == 3:
         _require(facts["model"] in ("selected_allocation_v2", "programmed_gm_l1_v1"),
-                 "unsupported New-L1 score model")
+                 "unsupported L1 staging score model")
         if facts["model"] == "programmed_gm_l1_v1":
             candidate = facts.get("candidate", {})
             _require(score is not None and "static_transfer_score" in candidate and
@@ -190,7 +190,7 @@ def validate_profitability(facts):
         from .l1_scoring import static_one_tile
         _require(static_one_tile(facts.get("candidate", {})), "unproved static one-tile decision")
         decision = "filtered"
-    _require(facts["decision"] == decision, "inconsistent New-L1 profitability decision")
+    _require(facts["decision"] == decision, "inconsistent L1 staging profitability decision")
 
 
 def validate_compile_result(result, metadata):
@@ -205,7 +205,7 @@ def validate_compile_result(result, metadata):
     if "profitability" in result:
         validate_profitability(result["profitability"])
         _require(result.get("kind") != SPLIT_KIND or result["profitability"]["decision"] != "filtered",
-                 "filtered New-L1 candidate produced a split binary")
+                 "filtered L1 staging candidate produced a split binary")
         result = {k: v for k, v in result.items() if k != "profitability"}
     if "compile_options" in result:
         options = result["compile_options"]
@@ -224,7 +224,7 @@ def validate_compile_result(result, metadata):
              "program-split result does not match the compiled kernel")
     _require(not metadata.get("program_grid_mapping_applied") and metadata.get("program_grid_transforms") is None
              and metadata.get("block_batching") is None,
-             "accepted New-L1 split and block batching or program-grid transforms require different launch contracts")
+             "accepted L1 staging split and block batching or program-grid transforms require different launch contracts")
     validate_runtime_contract({k: result[k] for k in ("launch", "guard")})
 
 
@@ -294,7 +294,7 @@ static bool valid_adaptive_mix_capacity(int expected) {
   return v && !*limits && c * vectors == v * cubes && std::min(c, v / 2) == expected;
 }
 """
-    message = "New-L1 launcher capacity differs from the effective device limit; regenerate the launcher for this device and NPU_DEVICE_LIMIT"
+    message = "L1 staging launcher capacity differs from the effective device limit; regenerate the launcher for this device and NPU_DEVICE_LIMIT"
     check = f"if (!valid_adaptive_mix_capacity({expected}))"
     return (definition, f'{check} {{ PyErr_SetString(PyExc_ValueError, "{message}"); return NULL; }}\n',
             f'{check} {{ fprintf(stderr, "Error: {message}\\n"); return; }}\n')
@@ -326,7 +326,7 @@ def _bind_roles(contract, constants, signature):
     # Backend positions refer to the specialized ABI, not source parameters.
     # ast_to_ttir removes specialization constants before assigning arguments;
     # the driver's exported-C kernel_args array uses this same compact order.
-    # Maple4 ASTSource uses tuple paths for constexpr keys; the flattened
+    # ASTSource uses tuple paths for constexpr keys. The flattened
     # launcher signature explicitly labels those arguments as constexpr.
     args = [(i, ty) for i, ty in signature.items()
             if ty != "constexpr" and i not in constants and (i,) not in constants]
@@ -498,7 +498,7 @@ static bool valid_persistent_tiles(int gridX, int gridY, int gridZ,
                                           int64_t matrix_stride) {{
       // The compiler iterates logical sequence pairs inside resident MIX trios.
       // The launcher caps physical blocks without discarding logical work.
-      // Bound generated i32 arithmetic by the dense extent, not a tested grid size.
+      // The dense output extent bounds the kernel's i32 index arithmetic.
       // For positive rows/stride, tiles_per_sequence <= matrix_stride. Each
       // resident group owns at most gridX/2 pairs, so the extent check below also
       // bounds flattened stream steps and their next-step lookahead. Half-grid
@@ -540,7 +540,7 @@ def export_guard_source(metadata, constants, signature, capacity):
     # can represent a flat public signature, including specialized constants.
     if getattr(metadata, "l1_dispatch", None) is not None and any(
             not isinstance(ty, str) or ty.startswith("tensordesc") for ty in signature.values()):
-        raise RuntimeError("New-L1 dispatch requires a flat public argument ABI")
+        raise RuntimeError("L1 staging dispatch requires a flat public argument ABI")
     signature = dict(enumerate(expanded_argument_types(signature, constants)))
     definition, python_guard, c_guard = emit_launch_guards(metadata, (), signature, capacity)
     public, _, indices = _bind_roles(contract, (), signature)
@@ -571,7 +571,7 @@ static bool read_i32(PyObject *value, int &out) {{
   auto n = PyLong_AsLongLong(value);
   if (n == -1 && PyErr_Occurred()) return false;
   if (n < INT32_MIN || n > INT32_MAX) {{
-    PyErr_SetString(PyExc_OverflowError, "New-L1 launch argument exceeds int32");
+    PyErr_SetString(PyExc_OverflowError, "L1 staging launch argument exceeds int32");
     return false;
   }}
   out = static_cast<int>(n);
@@ -580,7 +580,7 @@ static bool read_i32(PyObject *value, int &out) {{
 template<bool submit, bool device> static PyObject *split_python(
     PyObject *native, PyObject *const *args, Py_ssize_t count) {{
   if (count != {9 + len(signature)} + (submit ? {int(bool(getattr(metadata, "profile_scratch_size", 0)))} : 0)) {{
-    PyErr_SetString(PyExc_TypeError, "invalid New-L1 launch argument count");
+    PyErr_SetString(PyExc_TypeError, "invalid L1 staging launch argument count");
     return nullptr;
   }}
   int gridX, gridY, gridZ;

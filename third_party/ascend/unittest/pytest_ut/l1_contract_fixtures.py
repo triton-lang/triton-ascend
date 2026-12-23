@@ -1,4 +1,4 @@
-"""Typed role fixtures. These are interface tests, not backend acceptance claims."""
+"""Typed argument roles for L1 staging launch-contract tests."""
 from copy import deepcopy
 
 

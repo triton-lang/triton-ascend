@@ -356,7 +356,7 @@ def test_jagged_guards_compile_and_agree_across_abis(tmp_path, physical_limit):
         ((258,1,1),256,256,32768,True),
         ((2048,1,1),256,256,32768,True),
         ((8192,1,1),256,256,32768,True),
-        # Large grids are bounded by output indexing, not the old tested cap.
+        # gridX times the matrix stride must fit in a signed 32-bit integer.
         ((65534,1,1),256,256,32768,True),
         ((65536,1,1),256,256,32768,False),
         (((1 << 31) - 2,1,1),1,1,1,True),
@@ -590,7 +590,6 @@ def test_per_input_tile_geometry_roundtrip_and_validation():
 
 
 def test_shared_scalar_reordered_roles_unused_arguments_and_constants():
-    # Interface-level coverage independent of the compiled workload corpus.
     c = deepcopy(CONTRACT)
     c['guard']['roles'] = dict(inputs=[arg(5, '*fp16')], output=arg(3, '*fp16'),
                                rows=arg(6), cols=arg(4), stride=arg(4))
@@ -981,7 +980,7 @@ extern "C" PyObject *triton_npu_python_launcher_v1(const TritonNpuLaunchPlan *) 
     signature = {0: "*fp32", 1: "*fp32"}
     spec = launcher.LaunchSpec(launcher.L1_PAIRS, 0, 0, 0, 0, 1, 32, 1, -1, 1, 0, 0, l1_capacity=32)
     types = launcher.argument_types(signature)
-    with pytest.raises(RuntimeError, match="requires the New-L1 launch contract"):
+    with pytest.raises(RuntimeError, match="requires the L1 staging launch contract"):
         launcher.export_launcher(spec, types, str(runtime))
     libpath = launcher.export_launcher(spec, types, str(runtime), l1_source=export_guard_source(meta, {}, signature, 32))
     module_spec = importlib.util.spec_from_file_location("__triton_launcher", libpath)

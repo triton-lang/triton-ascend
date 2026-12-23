@@ -47,7 +47,7 @@ def validate_descriptor(record, candidate):
             type(record['version']) is int and record['version'] == 1 and
             record['policy'] == POLICY and valid_companion_path(record['ordinary_binary']) and
             needs_companion(candidate)):
-        raise RuntimeError('invalid New-L1 runtime dispatch descriptor')
+        raise RuntimeError('invalid L1 staging runtime dispatch descriptor')
 
 
 def select_variant(candidate, arguments, logical_grid) -> DispatchDecision:
@@ -59,13 +59,13 @@ def public_argument_indices(src):
     def index(key):
         if isinstance(key, tuple):
             if len(key) != 1:
-                raise RuntimeError('New-L1 dispatch requires a flat public argument ABI')
+                raise RuntimeError('L1 staging dispatch requires a flat public argument ABI')
             key = key[0]
         return src.fn.arg_names.index(key) if isinstance(key, str) else key
     constants = {index(key) for key in getattr(src, 'constants', {})}
     signature = sorted((index(key), ty) for key, ty in src.signature.items())
     if any(isinstance(ty, (tuple, list)) or str(ty).startswith('tensordesc') for _, ty in signature):
-        raise RuntimeError('New-L1 dispatch requires a flat public argument ABI')
+        raise RuntimeError('L1 staging dispatch requires a flat public argument ABI')
     public = [i for i, ty in signature if i not in constants and ty != 'constexpr']
     return public
 
@@ -105,10 +105,10 @@ def load_companion(src, metadata):
     if not (isinstance(record, dict) and set(record) == fields and
             type(record['version']) is int and record['version'] == 1 and record['policy'] == POLICY and
             record['binary'] == BINARY and record['metadata'] == METADATA):
-        raise RuntimeError('invalid cached New-L1 dispatch manifest')
+        raise RuntimeError('invalid cached L1 staging dispatch manifest')
     candidate = metadata.l1_program_split_profitability['candidate']
     if not needs_companion(candidate):
-        raise RuntimeError('New-L1 dispatch manifest has no launch-dependent decision')
+        raise RuntimeError('L1 staging dispatch manifest has no launch-dependent decision')
     cache = get_cache_manager(metadata.hash)
     paths = {}
     for name, digest in ((BINARY, record['ordinary_binary_sha256']),
@@ -116,7 +116,7 @@ def load_companion(src, metadata):
                          (src.name[:150] + '.npubin', record['l1_binary_sha256'])):
         path = cache.get_file(name)
         if path is None or hashlib.sha256(Path(path).read_bytes()).hexdigest() != digest:
-            raise RuntimeError('missing or inconsistent New-L1 variant: ' + name + '; recompile kernel')
+            raise RuntimeError('missing or inconsistent L1 staging variant: ' + name + '; recompile kernel')
         paths[name] = path
     companion_metadata = json.loads(Path(paths[METADATA]).read_text())
     if (companion_metadata.get('l1_program_split_kind') != 'ordinary' or

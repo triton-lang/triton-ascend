@@ -299,7 +299,7 @@ static TritonNpuLaunchPlan *createPlan(const TritonNpuLaunchSpecV1 *spec,
       throw std::invalid_argument("missing launcher spec");
     validateSpec(*spec);
     if (bool(spec->flags & TRITON_NPU_L1_PAIRS) != guarded)
-      throw std::invalid_argument("New-L1 requires a per-kernel guarded export");
+      throw std::invalid_argument("L1 staging requires a per-kernel guarded export");
 #ifndef TRITON_LAUNCHER_DEVICE_PRINT
     if (spec->flags & TRITON_NPU_DEVICE_PRINT)
       throw std::invalid_argument(

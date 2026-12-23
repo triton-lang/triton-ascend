@@ -450,7 +450,7 @@ Notes:
 - The generated C stubs are self-contained (`launcher_cann.h` provides `NPUresult/NPUstream` and the `ASCEND_*` definitions); `launcher_cann.h` is only needed when compiling the C program and does not need to be provided in the runtime environment;
 - Keep the build environment and the runtime environment configured consistently (for example, the same CANN version, driver version and environment variables); otherwise unknown problems may occur.
 
-## Exporting a JIT kernel with New-L1 staging
+## Exporting a JIT kernel with L1 staging
 
 An accepted program-split binary requires its per-kernel launcher. Obtain it
 from `compiled.run.get_launcher_so_path()` after initializing the JIT kernel.

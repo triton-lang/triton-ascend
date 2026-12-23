@@ -561,25 +561,6 @@ def _get_ascend_cmake_args():
     return cmake_args
 
 
-def _clang_major_version(clangxx):
-    try:
-        out = subprocess.run([clangxx, "--version"], check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                             text=True).stdout
-    except (OSError, subprocess.CalledProcessError):
-        return 0
-    match = re.search(r"clang version (\d+)\.", out)
-    return int(match.group(1)) if match else 0
-
-
-def _find_tool(name, ascend_llvm_syspath):
-    """Use the LLVM package's tool if present, else the default on PATH."""
-    if ascend_llvm_syspath:
-        candidate = os.path.join(ascend_llvm_syspath, "bin", name)
-        if os.path.isfile(candidate):
-            return candidate
-    return shutil.which(name)
-
-
 def _get_ascend_proton_cmake_args():
     """Return CANN and MSPTI paths for both Ascend Proton backends."""
     cann_home = os.getenv("ASCEND_TOOLKIT_HOME", "") or os.getenv("ASCEND_HOME_PATH", "")
@@ -711,21 +692,10 @@ def patch_module(mod):
             ascend_llvm_syspath = _provision_ascend_llvm(mod)
             if ascend_llvm_syspath:
                 asc_extra_args.append("-DLLVM_SYSPATH=" + ascend_llvm_syspath)
-            clangxx = _find_tool("clang++", ascend_llvm_syspath)
-            if clangxx:
-                major = _clang_major_version(clangxx)
-                if major and major < 18:
-                    print(
-                        f"WARNING: {clangxx} is clang-{major}; upstream's "
-                        "C++20 code needs clang>=16 and the GSan runtime "
-                        "needs clang>=18", file=sys.stderr)
-                if mod.check_env_flag("TRITON_BUILD_WITH_CLANG_LLD", "OFF"):
-                    asc_extra_args.append("-DCMAKE_CXX_COMPILER=" + clangxx)
-                    lld = _find_tool("lld", ascend_llvm_syspath)
-                    if lld:
-                        asc_extra_args.append("-DCMAKE_LINKER=" + lld)
-                if "TRITON_GSAN_CLANGXX" not in os.environ.get("TRITON_APPEND_CMAKE_ARGS", ""):
-                    asc_extra_args.append("-DTRITON_GSAN_CLANGXX=" + clangxx)
+            if "TRITON_GSAN_CLANGXX" not in os.environ.get("TRITON_APPEND_CMAKE_ARGS", ""):
+                gsan_clangxx = shutil.which("clang++")
+                if gsan_clangxx:
+                    asc_extra_args.append("-DTRITON_GSAN_CLANGXX=" + gsan_clangxx)
             # Upstream now passes its TRITON_VERSION to CMake (Version.h);
             # pass the Ascend wheel version instead so the compiled version
             # matches the wheel.

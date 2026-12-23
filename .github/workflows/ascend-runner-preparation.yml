@@ -113,16 +113,18 @@ jobs:
               {
                 "runs_on": ["linux-aarch64-a3-800i-4", "cn12-001"],
                 "chip_type": "a3",
-                "cann_version": "8.5.0",
+                "cann_version": "9.2.2",
                 "os": "ubuntu22.04",
-                "python_version": "3.11"
+                "python_version": "3.11",
+                "suffix": "clang20-v1"
               },
               {
                 "runs_on": ["linux-amd64-a5-2"],
                 "chip_type": "950",
-                "cann_version": "9.1.0",
+                "cann_version": "9.2.2",
                 "os": "ubuntu22.04",
-                "python_version": "3.12"
+                "python_version": "3.11",
+                "suffix": "clang20-v1"
               }
             ]' >> $GITHUB_OUTPUT
             echo 'MATRIX_EOF' >> $GITHUB_OUTPUT

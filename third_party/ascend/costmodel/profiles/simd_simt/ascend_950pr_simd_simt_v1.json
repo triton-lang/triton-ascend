@@ -715,7 +715,7 @@
           },
           "and.i32.contiguous": {
             "logical_elements_per_system_cycle": 0.35216924,
-            "operation_startup_system_cycles": 51081.1,
+            "operation_startup_system_cycles": 180000.0,
             "result_dependency_system_cycles": 470,
             "unknown_contention_multiplier": 1,
             "source": "Bitwise contiguous atomic sweep on Ascend950PR, 56 programs. and/or/xor lower to the locked read-modify-write decomposition; fitted over the linear block range.",
@@ -725,7 +725,7 @@
           },
           "and.i64.contiguous": {
             "logical_elements_per_system_cycle": 0.16154655,
-            "operation_startup_system_cycles": 51576.6,
+            "operation_startup_system_cycles": 180000.0,
             "result_dependency_system_cycles": 470,
             "unknown_contention_multiplier": 1,
             "source": "Bitwise contiguous atomic sweep on Ascend950PR, 56 programs. and/or/xor lower to the locked read-modify-write decomposition; fitted over the linear block range.",
@@ -735,7 +735,7 @@
           },
           "or.i32.contiguous": {
             "logical_elements_per_system_cycle": 0.32290344,
-            "operation_startup_system_cycles": 51021.4,
+            "operation_startup_system_cycles": 180000.0,
             "result_dependency_system_cycles": 470,
             "unknown_contention_multiplier": 1,
             "source": "Bitwise contiguous atomic sweep on Ascend950PR, 56 programs. and/or/xor lower to the locked read-modify-write decomposition; fitted over the linear block range.",
@@ -745,7 +745,7 @@
           },
           "or.i64.contiguous": {
             "logical_elements_per_system_cycle": 0.16621656,
-            "operation_startup_system_cycles": 51517.3,
+            "operation_startup_system_cycles": 180000.0,
             "result_dependency_system_cycles": 470,
             "unknown_contention_multiplier": 1,
             "source": "Bitwise contiguous atomic sweep on Ascend950PR, 56 programs. and/or/xor lower to the locked read-modify-write decomposition; fitted over the linear block range.",
@@ -755,7 +755,7 @@
           },
           "xor.i32.contiguous": {
             "logical_elements_per_system_cycle": 0.3982535,
-            "operation_startup_system_cycles": 51408.4,
+            "operation_startup_system_cycles": 180000.0,
             "result_dependency_system_cycles": 470,
             "unknown_contention_multiplier": 1,
             "source": "Bitwise contiguous atomic sweep on Ascend950PR, 56 programs. and/or/xor lower to the locked read-modify-write decomposition; fitted over the linear block range.",
@@ -765,7 +765,7 @@
           },
           "xor.i64.contiguous": {
             "logical_elements_per_system_cycle": 0.18127428,
-            "operation_startup_system_cycles": 50627.1,
+            "operation_startup_system_cycles": 180000.0,
             "result_dependency_system_cycles": 470,
             "unknown_contention_multiplier": 1,
             "source": "Bitwise contiguous atomic sweep on Ascend950PR, 56 programs. and/or/xor lower to the locked read-modify-write decomposition; fitted over the linear block range.",
@@ -2907,7 +2907,7 @@
             }
           },
           "and.i32.contiguous": {
-            "logical_elements_per_system_cycle": 0.02150628,
+            "logical_elements_per_system_cycle": 0.01398,
             "operation_startup_system_cycles": 0.0,
             "result_dependency_system_cycles": 470,
             "unknown_contention_multiplier": 1,
@@ -2915,15 +2915,15 @@
             "confidence": "medium"
           },
           "and.i64.contiguous": {
-            "logical_elements_per_system_cycle": 0.02222447,
-            "operation_startup_system_cycles": 3325.5,
+            "logical_elements_per_system_cycle": 0.01398,
+            "operation_startup_system_cycles": 0.0,
             "result_dependency_system_cycles": 470,
             "unknown_contention_multiplier": 1,
             "source": "Bitwise contiguous atomic sweep on Ascend950PR, 56 programs. and/or/xor lower to the locked read-modify-write decomposition; fitted over the linear block range.",
             "confidence": "medium"
           },
           "or.i32.contiguous": {
-            "logical_elements_per_system_cycle": 0.02174412,
+            "logical_elements_per_system_cycle": 0.01398,
             "operation_startup_system_cycles": 0.0,
             "result_dependency_system_cycles": 470,
             "unknown_contention_multiplier": 1,
@@ -2931,15 +2931,15 @@
             "confidence": "medium"
           },
           "or.i64.contiguous": {
-            "logical_elements_per_system_cycle": 0.02210514,
-            "operation_startup_system_cycles": 1287.5,
+            "logical_elements_per_system_cycle": 0.01398,
+            "operation_startup_system_cycles": 0.0,
             "result_dependency_system_cycles": 470,
             "unknown_contention_multiplier": 1,
             "source": "Bitwise contiguous atomic sweep on Ascend950PR, 56 programs. and/or/xor lower to the locked read-modify-write decomposition; fitted over the linear block range.",
             "confidence": "medium"
           },
           "xor.i32.contiguous": {
-            "logical_elements_per_system_cycle": 0.0215799,
+            "logical_elements_per_system_cycle": 0.01398,
             "operation_startup_system_cycles": 0.0,
             "result_dependency_system_cycles": 470,
             "unknown_contention_multiplier": 1,
@@ -2947,8 +2947,8 @@
             "confidence": "medium"
           },
           "xor.i64.contiguous": {
-            "logical_elements_per_system_cycle": 0.02236862,
-            "operation_startup_system_cycles": 3494.0,
+            "logical_elements_per_system_cycle": 0.01398,
+            "operation_startup_system_cycles": 0.0,
             "result_dependency_system_cycles": 470,
             "unknown_contention_multiplier": 1,
             "source": "Bitwise contiguous atomic sweep on Ascend950PR, 56 programs. and/or/xor lower to the locked read-modify-write decomposition; fitted over the linear block range.",
@@ -3113,8 +3113,8 @@
             }
           },
           "exch.f32.contiguous": {
-            "logical_elements_per_system_cycle": 0.0337,
-            "operation_startup_system_cycles": 0,
+            "logical_elements_per_system_cycle": 0.02158,
+            "operation_startup_system_cycles": 0.0,
             "result_dependency_system_cycles": 470,
             "unknown_contention_multiplier": 1,
             "source": "Contiguous-address atomic sweep on Ascend950PR, 56 programs, 512 to 4096 elements per program. The atomic target is a direct pointer expression, so the workload takes the contiguous address class.",
@@ -3134,8 +3134,8 @@
             }
           },
           "exch.i32.contiguous": {
-            "logical_elements_per_system_cycle": 0.0337,
-            "operation_startup_system_cycles": 0,
+            "logical_elements_per_system_cycle": 0.02158,
+            "operation_startup_system_cycles": 0.0,
             "result_dependency_system_cycles": 470,
             "unknown_contention_multiplier": 1,
             "source": "Contiguous-address atomic sweep on Ascend950PR, 56 programs, 512 to 4096 elements per program. The atomic target is a direct pointer expression, so the workload takes the contiguous address class.",
@@ -3155,8 +3155,8 @@
             }
           },
           "cas.f32.contiguous": {
-            "logical_elements_per_system_cycle": 0.0337,
-            "operation_startup_system_cycles": 226,
+            "logical_elements_per_system_cycle": 0.02158,
+            "operation_startup_system_cycles": 0.0,
             "result_dependency_system_cycles": 470,
             "unknown_contention_multiplier": 1,
             "source": "Contiguous-address atomic sweep on Ascend950PR, 56 programs, 512 to 4096 elements per program. The atomic target is a direct pointer expression, so the workload takes the contiguous address class.",
@@ -3176,8 +3176,8 @@
             }
           },
           "cas.i32.contiguous": {
-            "logical_elements_per_system_cycle": 0.0337,
-            "operation_startup_system_cycles": 0,
+            "logical_elements_per_system_cycle": 0.02158,
+            "operation_startup_system_cycles": 0.0,
             "result_dependency_system_cycles": 470,
             "unknown_contention_multiplier": 1,
             "source": "Contiguous-address atomic sweep on Ascend950PR, 56 programs, 512 to 4096 elements per program. The atomic target is a direct pointer expression, so the workload takes the contiguous address class.",
@@ -3264,8 +3264,8 @@
             }
           },
           "exch.i64.contiguous": {
-            "logical_elements_per_system_cycle": 0.0346,
-            "operation_startup_system_cycles": 2481,
+            "logical_elements_per_system_cycle": 0.02158,
+            "operation_startup_system_cycles": 0.0,
             "result_dependency_system_cycles": 470,
             "unknown_contention_multiplier": 1,
             "source": "Contiguous-address atomic sweep on Ascend950PR, 56 programs, 512 to 4096 elements per program. The atomic target is a direct pointer expression, so the workload takes the contiguous address class.",
@@ -3286,8 +3286,8 @@
             }
           },
           "cas.i64.contiguous": {
-            "logical_elements_per_system_cycle": 0.0332,
-            "operation_startup_system_cycles": 1805,
+            "logical_elements_per_system_cycle": 0.02158,
+            "operation_startup_system_cycles": 0.0,
             "result_dependency_system_cycles": 470,
             "unknown_contention_multiplier": 1,
             "source": "Contiguous-address atomic sweep on Ascend950PR, 56 programs, 512 to 4096 elements per program. The atomic target is a direct pointer expression, so the workload takes the contiguous address class.",
@@ -3354,7 +3354,7 @@
             "confidence": "medium"
           },
           "cas.i32.segmented_loaded_index": {
-            "logical_elements_per_system_cycle": 0.02145,
+            "logical_elements_per_system_cycle": 0.0224,
             "operation_startup_system_cycles": 0.0,
             "result_dependency_system_cycles": 470,
             "unknown_contention_multiplier": 1,
@@ -3362,7 +3362,7 @@
             "confidence": "high"
           },
           "cas.i64.segmented_loaded_index": {
-            "logical_elements_per_system_cycle": 0.02145,
+            "logical_elements_per_system_cycle": 0.0224,
             "operation_startup_system_cycles": 0.0,
             "result_dependency_system_cycles": 470,
             "unknown_contention_multiplier": 1,
@@ -3370,7 +3370,7 @@
             "confidence": "high"
           },
           "cas.f32.segmented_loaded_index": {
-            "logical_elements_per_system_cycle": 0.02145,
+            "logical_elements_per_system_cycle": 0.0224,
             "operation_startup_system_cycles": 0.0,
             "result_dependency_system_cycles": 470,
             "unknown_contention_multiplier": 1,
@@ -3378,7 +3378,7 @@
             "confidence": "high"
           },
           "exch.i32.segmented_loaded_index": {
-            "logical_elements_per_system_cycle": 0.02145,
+            "logical_elements_per_system_cycle": 0.0224,
             "operation_startup_system_cycles": 0.0,
             "result_dependency_system_cycles": 470,
             "unknown_contention_multiplier": 1,
@@ -3386,7 +3386,7 @@
             "confidence": "high"
           },
           "exch.i64.segmented_loaded_index": {
-            "logical_elements_per_system_cycle": 0.02145,
+            "logical_elements_per_system_cycle": 0.0224,
             "operation_startup_system_cycles": 0.0,
             "result_dependency_system_cycles": 470,
             "unknown_contention_multiplier": 1,
@@ -3394,7 +3394,7 @@
             "confidence": "high"
           },
           "exch.f32.segmented_loaded_index": {
-            "logical_elements_per_system_cycle": 0.02145,
+            "logical_elements_per_system_cycle": 0.0224,
             "operation_startup_system_cycles": 0.0,
             "result_dependency_system_cycles": 470,
             "unknown_contention_multiplier": 1,

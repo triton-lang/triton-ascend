@@ -923,8 +923,21 @@ getAtomicWorkload(Operation *operation,
   if (operation->getNumOperands() > 0 && value) {
     const StageMemoryAccess access = describeMemoryAccess(
         operation, operation->getOperand(0), value.getType(), /*store=*/true);
+    bool tailAxisNonUnitStride = false;
+    if (access.shape.size() == access.strides.size()) {
+      for (int axis = static_cast<int>(access.shape.size()) - 1; axis >= 0;
+           --axis) {
+        if (access.shape[axis] > 1) {
+          tailAxisNonUnitStride =
+              access.strides[axis].has_value() && *access.strides[axis] != 1;
+          break;
+        }
+      }
+    }
     atomic.provenContiguousRunWidth =
-        static_cast<double>(access.provenContiguousElements());
+        tailAxisNonUnitStride
+            ? 1.0
+            : static_cast<double>(access.provenContiguousElements());
     atomic.activeElementRatio = access.activeElementRatio;
   }
   if (name == "tt.atomic_rmw" && operation->getNumOperands() > 2) {

@@ -3314,7 +3314,7 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
                                         unscaledHandoffCycles[index]);
     if (plan.candidate == StageKernelRouteKind::AllSIMD &&
         plan.runtimePhysicalProgramCount == 1 &&
-        stage.model == "atomic_memory" &&
+        !stage.workload.atomicWorkloads.empty() &&
         selected->resources.hasSinglePhysicalProgramAtomicRate) {
       const double adjustment =
           static_cast<double>(std::max<int64_t>(1, stage.iterationCount)) *

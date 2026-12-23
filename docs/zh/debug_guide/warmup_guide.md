@@ -24,10 +24,10 @@ import triton.language as tl
 
 
 @triton.jit
-def add_kernel(x_ptr, y_ptr, output_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
-    pid = tl.program_id(axis=0)
-    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask = offsets < n_elements
+def add_kernel(x_ptr, y_ptr, output_ptr, n_elements, BLOCK_SIZE: tl.constexpr): #向量加法Kernel：按BLOCK_SIZE分块，逐元素计算x + y并写回output_ptr
+    pid = tl.program_id(axis=0) #x_ptr/y_ptr：输入张量指针；output_ptr：输出张量指针
+    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE) #n_elements：元素总数；BLOCK_SIZE：每个program处理的元素数
+    mask = offsets < n_elements #mask：尾块越界保护，超出n_elements的元素不加载、不写回add_kernel(x_ptr, y_ptr, output_ptr, n_elements, BLOCK_SIZE: tl.constexpr)
     x = tl.load(x_ptr + offsets, mask=mask)
     y = tl.load(y_ptr + offsets, mask=mask)
     tl.store(output_ptr + offsets, x + y, mask=mask)

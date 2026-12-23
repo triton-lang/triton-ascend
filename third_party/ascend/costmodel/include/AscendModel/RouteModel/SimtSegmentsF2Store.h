@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 
 namespace mlir::ascend::simt_segments {
 
@@ -205,6 +206,8 @@ inline double direct(const F2StoreShape &s, int64_t w, const WarpGeometry &g) {
 } // namespace f2_store_detail
 
 inline double fittedF2StoreSystemCycles(const F2StoreShape &s, unsigned warps) {
+  if (!supportsF2StoreWarps(warps))
+    return std::numeric_limits<double>::quiet_NaN();
   using namespace f2_store_detail;
   const auto g = geometry(s, warps);
   if (warps != 1 || (s.activeRows == s.rows && s.activeColumns == s.columns))

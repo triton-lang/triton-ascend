@@ -54,6 +54,27 @@ inline Value peelViewsAndCasts(Value value) {
   return value;
 }
 
+inline bool isUniformOrScalarValue(Value v) {
+  v = peelViewsAndCasts(v);
+  return !isa<RankedTensorType>(v.getType()) || uniformInteger(v).has_value();
+}
+
+inline bool isContiguousColumnRange1D(Value v, int64_t cols) {
+  Value leaf = peelIntCasts(v);
+  if (range(leaf, cols))
+    return true;
+  if (Operation *add = def(leaf);
+      named(add, "arith.addi") && add->getNumOperands() == 2) {
+    Value lhs = add->getOperand(0);
+    Value rhs = add->getOperand(1);
+    if (isUniformOrScalarValue(rhs) && range(peelIntCasts(lhs), cols))
+      return true;
+    if (isUniformOrScalarValue(lhs) && range(peelIntCasts(rhs), cols))
+      return true;
+  }
+  return false;
+}
+
 inline bool matchColumnRange(Value plane, int64_t rows, int64_t cols,
                              bool allowCastsAndUnit) {
   if (rectangularAxisRange(plane, rows, cols, 0))
@@ -71,6 +92,13 @@ inline bool matchColumnRange(Value plane, int64_t rows, int64_t cols,
       return true;
   }
   Value cur = peelIntCasts(plane);
+  if (Operation *add = def(cur);
+      named(add, "arith.addi") && add->getNumOperands() == 2) {
+    if (isUniformOrScalarValue(add->getOperand(1)))
+      cur = peelIntCasts(add->getOperand(0));
+    else if (isUniformOrScalarValue(add->getOperand(0)))
+      cur = peelIntCasts(add->getOperand(1));
+  }
   if (Operation *b = def(cur);
       named(b, "tt.broadcast") && b->getNumOperands() == 1)
     cur = peelIntCasts(b->getOperand(0));
@@ -79,7 +107,7 @@ inline bool matchColumnRange(Value plane, int64_t rows, int64_t cols,
       !axis(expanded, 0))
     return false;
   Value leaf = peelIntCasts(expanded->getOperand(0));
-  if (range(leaf, cols))
+  if (isContiguousColumnRange1D(leaf, cols))
     return true;
   if (cols == 1) {
     if (auto zero = uniformInteger(leaf); zero && *zero == 0)
@@ -99,11 +127,6 @@ inline bool isGridRowOffsets1D(Value v, int64_t r) {
            isGridRowOffsets1D(op->getOperand(1), r);
   }
   return false;
-}
-
-inline bool isUniformOrScalarValue(Value v) {
-  v = peelViewsAndCasts(v);
-  return !isa<RankedTensorType>(v.getType()) || uniformInteger(v).has_value();
 }
 
 // Match a standard grid-tile row boundary mask `(pid * r + arange(0, r) < N)[:,
@@ -180,6 +203,20 @@ matchRowIndexAndPitch(Value rowOffset, int64_t r, int64_t c,
   };
   auto extractLoadedIndex1D = [&](Value idx1D) -> std::optional<Value> {
     Value leaf = peelIntCasts(idx1D);
+    if (allowTritonForms) {
+      // Peel guarded index clamping such as `page = tl.where(valid, slot, 0)`.
+      for (unsigned depth = 0; depth < 4; ++depth) {
+        auto sel = dyn_cast_or_null<arith::SelectOp>(def(leaf));
+        if (!sel)
+          break;
+        if (isUniformOrScalarValue(sel.getFalseValue()))
+          leaf = peelIntCasts(sel.getTrueValue());
+        else if (isUniformOrScalarValue(sel.getTrueValue()))
+          leaf = peelIntCasts(sel.getFalseValue());
+        else
+          break;
+      }
+    }
     auto indexType = dyn_cast<RankedTensorType>(leaf.getType());
     if (!leaf.getDefiningOp<triton::LoadOp>() || !indexType ||
         indexType.getRank() != 1 || indexType.getDimSize(0) != r ||
@@ -431,7 +468,6 @@ inline std::optional<Geometry> match(Operation *op, bool fullGroupStore = false,
   if (!named(add, "tt.addptr") || add->getNumOperands() != 2)
     return std::nullopt;
   Value rowOffset, columnOffset;
-  bool unitFoldedOffset = false;
   Operation *sum = def(add->getOperand(1));
   if (named(sum, "arith.addi") && sum->getNumOperands() == 2) {
     if (matchColumnRange(sum->getOperand(1), r, c, allowTritonForms)) {
@@ -448,7 +484,6 @@ inline std::optional<Geometry> match(Operation *op, bool fullGroupStore = false,
   } else if (allowTritonForms && c == 1) {
     // For UNIT_SIZE == 1 (e.g. 2B fp16 gather/scatter), `+ arange(0, 1)` folds.
     rowOffset = add->getOperand(1);
-    unitFoldedOffset = true;
   } else {
     Operation *rowAdd = def(add->getOperand(0));
     if (named(rowAdd, "tt.broadcast") && rowAdd->getNumOperands() == 1)
@@ -460,7 +495,6 @@ inline std::optional<Geometry> match(Operation *op, bool fullGroupStore = false,
     if (!matchColumnRange(columnOffset, r, c, allowTritonForms))
       return std::nullopt;
   }
-  (void)unitFoldedOffset;
 
   auto rowMatch = matchRowIndexAndPitch(rowOffset, r, c, generalizedF1F2Load,
                                         fullGroupF4, fullGroupStore);
@@ -638,6 +672,8 @@ inline bool quotesPreserved(const StageRoutePlan &plan,
                   plan, i, q->second, hasV1Schedule,
                   partition.stages[i].features.insideAutoBlockifyV1Loop,
                   hasLinearPredicatedTail);
+    if (!std::isfinite(expected) || !std::isfinite(plan.logicalStageCycles[i]))
+      return false;
     const double tol = 1.e-8 * std::max(1.0, std::abs(expected));
     if (std::abs(plan.logicalStageCycles[i] - expected) >= tol)
       return false;
@@ -793,7 +829,7 @@ inline bool apply(const StagePartition &partition, const StageCostTable &table,
     StageCostTable priced = table;
     std::map<size_t, double> quotes;
     std::map<size_t, double> simdQuotes;
-    std::map<size_t, std::pair<double, double>> localMixedUpdates;
+    std::map<size_t, double> localMixedUpdates;
     bool syncedMixedLocal = false;
     bool syncedMixedSimd = false;
     for (const auto &[index, geoms] : selectedTargets) {
@@ -1102,7 +1138,7 @@ inline bool apply(const StagePartition &partition, const StageCostTable &table,
         }
         if (baseline.runtimePhysicalProgramCount > 1 &&
             (factor == 1 || multiCoreFactor)) {
-          localMixedUpdates.emplace(index, std::make_pair(price, delta));
+          localMixedUpdates.emplace(index, price);
         }
       }
       quotes.emplace(index, price);
@@ -1176,13 +1212,13 @@ inline bool apply(const StagePartition &partition, const StageCostTable &table,
       }
     }
     if (factorApplied && !localMixedUpdates.empty()) {
-      for (const auto &[index, priceAndDelta] : localMixedUpdates) {
+      for (const auto &[index, mixedPrice] : localMixedUpdates) {
         auto &mCosts = mixedPriced.stages[index].implementations;
         for (auto &cost : mCosts) {
           const auto &p = cost.implementation;
           if (p.mode == StageMode::SIMT && p.localScope &&
               p.superblockFactor == factor) {
-            cost.totalCycles = priceAndDelta.first;
+            cost.totalCycles = mixedPrice;
             cost.resources = StageResourceCycles{};
             cost.localScopeCompletionInclusive = false;
             syncedMixedAny = true;

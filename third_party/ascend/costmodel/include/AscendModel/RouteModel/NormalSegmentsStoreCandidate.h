@@ -88,14 +88,15 @@ inline bool tryApplyStoreCandidate(ModuleOp module,
                                  routes))
     return false;
   Operation *target = nullptr;
-  int stores = 0;
   for (const auto &stage : partition.stages)
-    for (Operation *op : stage.operations)
-      if (op->getName().getStringRef() == "tt.store") {
-        target = op;
-        ++stores;
-      }
-  if (stores != 1)
+    for (Operation *op : stage.operations) {
+      if (op->getName().getStringRef() != "tt.store")
+        continue;
+      if (target)
+        return false;
+      target = op;
+    }
+  if (!target)
     return false;
   StageMemoryPatternAnalysis patterns(module);
   auto bundle = specialized_segments_ownership::prepareKnownNormalStoreBundle(
@@ -186,12 +187,12 @@ inline bool tryApplyStoreCandidate(ModuleOp module,
   candidate.logicalStageCycles[targetOwner] += *quote;
   candidate.totalCycles = aux->allSimd.totalCycles + *quote;
   eraseLegacyChainDiagnostics(candidate);
-  graph.push_back(
-      llvm::json::Object{{"id", "qualified_normal_Store_terminal_bundle"},
-                         {"owned_operation_count", 17},
-                         {"system_cycles", *quote},
-                         {"pays_kernel_setup", false},
-                         {"original_stage_slot", int64_t(targetOwner)}});
+  graph.push_back(llvm::json::Object{
+      {"id", "qualified_normal_Store_terminal_bundle"},
+      {"owned_operation_count", int64_t(bundle->coveredOperations.size())},
+      {"system_cycles", *quote},
+      {"pays_kernel_setup", false},
+      {"original_stage_slot", int64_t(targetOwner)}});
   llvm::json::Object report{
       {"schema", "qualified_normal_segments_Store_per_route_graph_v1"},
       {"auxiliary_solver_body_system_cycles", aux->allSimd.totalCycles},

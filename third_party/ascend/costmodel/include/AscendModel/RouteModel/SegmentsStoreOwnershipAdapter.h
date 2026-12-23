@@ -1,4 +1,4 @@
-//===- SpecializedSegmentsOwnershipAdapter.h --------------------*- C++ -*-===//
+//===- SegmentsStoreOwnershipAdapter.h --------------------------*- C++ -*-===//
 // Match and partition the calibrated target without mutating the input IR.
 // Replace a proven target bundle only after independently qualifying its price.
 // The original IR is never mutated. Unsupported cases retain the full old
@@ -426,9 +426,8 @@ inline llvm::Expected<TargetBundle> prepareKnownNormalStoreBundle(
           typedLoad.getEvict() != triton::EvictionPolicy::NORMAL ||
           !typedLoad.getBoundaryCheck().empty())
         return reject("unqualified_preload_cache_eviction_or_boundary");
-      if (auto attr = op->getAttrOfType<BoolAttr>("isVolatile"))
-        if (attr.getValue())
-          return reject("volatile_preload_unsupported");
+      if (typedLoad.getIsVolatile())
+        return reject("volatile_preload_unsupported");
       loads.push_back(op);
     } else if (!pure(op)) {
       return reject("unsupported_operation_or_side_effect");
@@ -552,21 +551,13 @@ inline llvm::Expected<TargetBundle> prepareKnownNormalStoreBundle(
   result.knownRows = *h;
   result.knownColumns = *k;
   result.rowPitchElements = 256;
-  result.payloadIsI32 = cast<RankedTensorType>(target->getOperand(1).getType())
-                            .getElementType()
-                            .isSignlessInteger(32);
-  result.payloadIsF16 = cast<RankedTensorType>(target->getOperand(1).getType())
-                            .getElementType()
-                            .isF16();
-  result.payloadIsBF16 = cast<RankedTensorType>(target->getOperand(1).getType())
-                             .getElementType()
-                             .isBF16();
-  result.payloadIsU8 = cast<RankedTensorType>(target->getOperand(1).getType())
-                           .getElementType()
-                           .isSignlessInteger(8);
-  result.payloadIsI64 = cast<RankedTensorType>(target->getOperand(1).getType())
-                            .getElementType()
-                            .isSignlessInteger(64);
+  auto payloadType =
+      cast<RankedTensorType>(typedStore.getValue().getType()).getElementType();
+  result.payloadIsI32 = payloadType.isSignlessInteger(32);
+  result.payloadIsF16 = payloadType.isF16();
+  result.payloadIsBF16 = payloadType.isBF16();
+  result.payloadIsU8 = payloadType.isSignlessInteger(8);
+  result.payloadIsI64 = payloadType.isSignlessInteger(64);
   result.requiresWholeSimtPressureReanalysis = uniform.mode == StageMode::SIMT;
   llvm::DenseSet<Value> inputs;
   for (Operation &op : *block) {

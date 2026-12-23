@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -111,6 +112,7 @@ template <std::size_t N> struct Features {
   std::size_t size = 0;
 
   void append(std::initializer_list<double> more) {
+    assert(more.size() <= N - size);
     for (double item : more)
       values[size++] = item;
   }
@@ -685,7 +687,7 @@ inline bool isLegalMultiCoreStoreWF(unsigned warps, int64_t factor) {
     return false;
   if (warps != 4 && warps != 8 && warps != 16 && warps != 32)
     return false;
-  return static_cast<int64_t>(warps) * factor <= 64;
+  return factor <= 64 / static_cast<int64_t>(warps);
 }
 
 // Unified full-chip P=56 SIMT Rank-2 Segments Store per-logical-tile cycles

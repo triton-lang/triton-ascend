@@ -112,7 +112,7 @@ _TYPES = ("u8", "f16", "bf16", "f32", "i32", "i64")
 
 def memory_module(operation, payload):
     dtype = "i8" if payload == "u8" else payload
-    source = (_LOAD if operation == "Load" else _STORE)
+    source = {"Load": _LOAD, "Store": _STORE}[operation]
     source = source.replace("!tt.ptr<i8>", "!tt.ptr<" + dtype + ">").replace("xi8>", "x" + dtype + ">")
     if dtype in ("f16", "bf16", "f32"):
         source = source.replace("dense<0> : tensor<4x16x" + dtype + ">", "dense<0.0> : tensor<4x16x" + dtype + ">")
@@ -156,7 +156,9 @@ def analyze(tmp_path, source, programs=224, capability=True, factor2=True, basel
                                                       True, 4, 4, programs, "",
                                                       json.dumps(caps) if capability else "{}", str(report))
     pm.run(module, "calibrated_memory")
-    return json.loads(report.read_text().splitlines()[-1])
+    lines = report.read_text().splitlines()
+    assert lines, f"空的分析报告 {report}"
+    return json.loads(lines[-1])
 
 
 def _routes(report):
@@ -246,6 +248,18 @@ def test_simd_load_keeps_the_output_store(tmp_path, payload):
     assert not graph["external_kernel_boundary_added_here"]
     mapping = graph["Op_pointer_derived_mapping"]
     assert len(mapping) == 37
+    assert {m["original_operation_ordinal"] for m in mapping} == set(range(37))
+
+
+@pytest.mark.parametrize("active_rows,expected_cycles", ((1, 154.530310), (2, 311.377093)))
+def test_simd_load_u8_tail_row_loop_overhead(tmp_path, active_rows, expected_cycles):
+    source = single_program_module(memory_module("Load", "u8"))
+    source = source.replace("%proved_H = arith.constant 4 : i32", f"%proved_H = arith.constant {active_rows} : i32")
+    route = analyze(tmp_path, source, programs=1)["stage_model"]["routes"]["all_simd"]
+    assert route["qualified_normal_segments_load_bundle_applied"]
+    assert route["qualified_normal_segments_load_target_system_cycles"] == pytest.approx(expected_cycles, abs=1e-5)
+    graph = json.loads(route["qualified_normal_segments_load_per_route_graph_json"])
+    assert graph["target_system_cycles"] == pytest.approx(expected_cycles, abs=1e-5)
 
 
 @pytest.mark.parametrize("payload", _TYPES)

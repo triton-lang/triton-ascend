@@ -1465,9 +1465,11 @@ inferTensorAffineStrides(Value value, unsigned depth = 0) {
       if (!operandType)
         continue;
       sawTensorOperand = true;
-      auto operandStrides = inferTensorAffineStrides(operand, depth + 1);
       if (!operandType.hasStaticShape() ||
-          operandType.getShape() != outputType.getShape() || !operandStrides ||
+          operandType.getShape() != outputType.getShape())
+        return makeUnknownTensorStrides(outputType);
+      auto operandStrides = inferTensorAffineStrides(operand, depth + 1);
+      if (!operandStrides ||
           static_cast<int64_t>(operandStrides->size()) != rank)
         return makeUnknownTensorStrides(outputType);
       for (int64_t axis = 0; axis < rank; ++axis)

@@ -149,8 +149,7 @@ prepare(ModuleOp module, Operation *target, const StagePartition &original,
     return reject("Load_target_requires_calibrated_literal_rectangle");
   auto activeRows = bound(mask->getOperand(0), 4, 1);
   auto activeColumns = bound(mask->getOperand(1), 16, 0);
-  if (!activeRows || !activeColumns || *activeRows < 1 || *activeRows > 4 ||
-      *activeColumns < 1 || *activeColumns > 16)
+  if (!activeRows || !activeColumns)
     return reject("Load_target_requires_calibrated_literal_rectangle");
   // Dense output with the same row/column axes is part of the matched consumer.
   if (!baseIs(sink->getOperand(0), block->getArgument(2)))
@@ -211,10 +210,8 @@ prepare(ModuleOp module, Operation *target, const StagePartition &original,
   result.payloadIsI64 = payloadType.isSignlessInteger(64);
   result.activeRows = *activeRows;
   result.activeColumns = *activeColumns;
-  result.payloadBytes = result.payloadIsI64                             ? 8
-                        : result.payloadIsU8                            ? 1
-                        : (result.payloadIsF16 || result.payloadIsBF16) ? 2
-                                                                        : 4;
+  result.payloadBytes =
+      static_cast<int64_t>(payloadType.getIntOrFloatBitWidth() / 8);
   const int64_t targetTensorBytes = 4 * 16 * result.payloadBytes;
   unsigned targetOwner = oldOwner.lookup(target);
   LogicalStage bundled = original.stages[targetOwner];

@@ -99,6 +99,7 @@ inline bool tryApplyLoadCandidate(ModuleOp module,
       old.logicalStageCycles.size() != count ||
       old.scopeHandoffCycles.size() != count ||
       plan.logicalStageCycles.size() != full.stages.size() ||
+      plan.scopeHandoffCycles.size() != full.stages.size() ||
       bundle->originalStageSlots.size() != full.stages.size())
     return false;
   llvm::DenseMap<Operation *, size_t> owner, ordinal;
@@ -131,13 +132,14 @@ inline bool tryApplyLoadCandidate(ModuleOp module,
       auxiliary += s.operations.size();
     }
     for (Operation *op : s.operations) {
-      if (!owner.count(op))
+      auto it = owner.find(op);
+      if (it == owner.end())
         return false;
       mapping.push_back(llvm::json::Object{
           {"original_operation_ordinal", int64_t(ordinal.lookup(op))},
           {"operation", op->getName().getStringRef()},
           {"owner", targetNode ? "target_bundle" : "auxiliary"},
-          {"original_stage", partition.stages[owner.lookup(op)].id},
+          {"original_stage", partition.stages[it->second].id},
           {"route_node", s.id}});
     }
     graph.push_back(llvm::json::Object{

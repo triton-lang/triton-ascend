@@ -63,408 +63,294 @@ struct SingleOpEval {
   double simtLoadPipeUs = 0.0;
 };
 
-static SingleOpEval evalSingleOpBodyUs(const StridedMemoryParameters &params,
-                                       StageMode mode, const StridedOpDesc &op,
-                                       double wEff, int64_t fCompile,
-                                       bool isCold, bool hasLoopAccum) {
+static double
+evalSimdScalar2DColdUs(const StridedMemoryParameters::SimdParams &sd, bool isSt,
+                       int64_t gmRows, int64_t gmCols) {
+  const auto &p = isSt ? sd.scalar2DStore : sd.scalar2DLoad;
+  if (!isSt) {
+    return p.tIterUs +
+           (p.cRowNs * gmRows + p.cElLoNs * gmRows * gmCols +
+            p.cElHiNs * gmRows * std::max<int64_t>(0, gmCols - 16)) *
+               1e-3;
+  }
+  return p.tIterUs +
+         (p.cRowNs * gmRows +
+          p.cElLoNs * gmRows * std::min<int64_t>(gmCols, 2) +
+          p.cElMidNs * gmRows *
+              std::min<int64_t>(std::max<int64_t>(0, gmCols - 2), 10) +
+          p.cElHiNs * gmRows * std::max<int64_t>(0, gmCols - 12)) *
+             1e-3;
+}
+
+static SingleOpEval
+evalSimd1DMicroDmaUs(const StridedMemoryParameters::SimdParams &sd, bool isSt,
+                     bool isDiscreteMask, int64_t numElems, int64_t eb,
+                     int64_t isb, double l128, bool isCold) {
+  SingleOpEval out;
+  const auto &p = isSt ? sd.elem1DStore : sd.elem1DLoad;
+  const auto &dr = sd.discreteRmwStore;
+  const double knee = std::max(1.0, p.confKneeB);
+  const double isbD = std::max(1.0, static_cast<double>(isb));
+  double t = 0.0;
+  if (!isSt && p.cScL128Ns > 0.0) {
+    // Sub-32B UB buffer falls back to PIPE_S scalar load; >=32B uses micro-DMA
+    // roofline max(c_iter, c_lat2 + N*(c_burst + c_conf/min(isb, knee))).
+    if (numElems * eb < 32) {
+      t = (p.cScLatUs + p.cScL128Ns * 1e-3 * l128) *
+          (isCold ? 1.0 : p.hotScale);
+    } else {
+      const double dmaBody = static_cast<double>(numElems) *
+                             (p.cBurstNs + p.cConfNsB / std::min(isbD, knee)) *
+                             1e-3;
+      const double bodyHotScale = (isb < 32) ? 0.93 : p.hotScale;
+      const double latScale = isCold ? 1.0 : 0.27;
+      t = std::max(p.cIterUs * latScale,
+                   p.cLat2Us * latScale +
+                       dmaBody * (isCold ? 1.0 : bodyHotScale));
+    }
+  } else {
+    const double dHead = std::min(static_cast<double>(numElems), knee / isbD);
+    const double remN = std::max(0.0, static_cast<double>(numElems) - dHead);
+    const double confTerm = p.cConfNsB * 1e-3 * (remN / std::min(isbD, knee));
+    const double dmaBody = p.cHeadNs * 1e-3 * dHead + p.cBurstNs * 1e-3 * remN +
+                           p.cL128Ns * 1e-3 * l128;
+    const double bodyHotScale =
+        (!isSt && isb < 32) ? 1.0 : ((isSt && isb >= 32) ? 0.65 : p.hotScale);
+    const double latScale = isCold ? 1.0 : (isSt ? bodyHotScale : 0.27);
+    t = p.cIterUs * latScale +
+        (dmaBody + confTerm) * (isCold ? 1.0 : bodyHotScale);
+  }
+  double outL128 = l128;
+  if (isDiscreteMask) {
+    if (isSt) {
+      t = dr.elem1DStoreMult * t +
+          (isCold ? dr.elem1DStoreColdLockUs : dr.elem1DStoreHotLockUs);
+      outL128 = 2.0 * l128;
+    } else {
+      t += dr.loadVselUsPer1kElem * (static_cast<double>(numElems) / 1024.0);
+    }
+  }
+  out.tIterUs = t;
+  out.l128 = outL128;
+  out.simd1DIsb = isbD;
+  return out;
+}
+
+static SingleOpEval
+evalSimdRow2DBodyUs(const StridedMemoryParameters::SimdParams &sd,
+                    const StridedOpDesc &op, int64_t eb, bool isCold) {
   SingleOpEval out;
   const bool isSt = op.isStore;
-  const int64_t eb = std::max<int64_t>(1, (op.elementBits + 7) / 8);
+  const auto &dr = sd.discreteRmwStore;
+  const int64_t R = std::max<int64_t>(1, op.R);
+  const int64_t cEff = std::max<int64_t>(1, op.cEff);
+  const int64_t BN = std::max<int64_t>(cEff, op.BN);
+  const int64_t RS = std::max<int64_t>(1, op.RS);
+  const int64_t gmRows = op.colMajor ? cEff : R;
+  const int64_t gmCols = op.colMajor ? R : cEff;
+  const int64_t ubCols = op.colMajor ? R : BN;
+  const int64_t runB = gmCols * eb;
+  const int64_t pitchB = RS * eb;
+  const int64_t gapB = std::max<int64_t>(0, pitchB - runB);
+  const int64_t ubStrideB = ubCols * eb;
+  const double l128 =
+      StridedMemoryCostModel::exactLines2D(gmRows, runB, pitchB);
+  out.runBytes = static_cast<double>(runB);
 
-  if (mode == StageMode::SIMD) {
-    const auto &sd = params.simd;
-    const auto &dr = sd.discreteRmwStore;
-    if (op.kind == StridedOpKind::Contig) {
-      const double payKB = static_cast<double>(op.N * eb) / 1024.0;
-      const double baseL128 = std::ceil(static_cast<double>(op.N * eb) / 128.0);
-      if (isSt && op.isDiscreteMask) {
-        out.tIterUs = isCold
-                          ? (dr.tLatUs + dr.cUsPerKB * payKB)
-                          : (dr.hotContigLatUs + dr.hotContigUsPerKB * payKB);
-        out.l128 = 2.0 * baseL128;
-        out.runBytes = static_cast<double>(op.N * eb);
-        return out;
-      }
-      if (!isCold && !isSt) {
-        const auto &ph = sd.dma2DLoadHot;
-        out.tIterUs = ph.tLatUs + ph.cPayUsPerKB * payKB;
-        out.hotCrossbarLatUs = ph.latG56Us;
-      } else {
-        const auto &p = isSt ? sd.dma2DStore : sd.dma2DLoad;
-        const double sc = isCold ? 1.0 : p.hotScale;
-        const double latSc = (isCold || !isSt) ? sc : 0.52;
-        out.tIterUs = p.tLatUs * latSc + p.cPayUsPerKB * payKB * sc;
-      }
-      if (!isSt && op.isDiscreteMask)
-        out.tIterUs +=
-            dr.loadVselUsPer1kElem * (static_cast<double>(op.N) / 1024.0) +
-            dr.loadVselUsPerKB * payKB;
-      out.l128 = baseL128;
-      out.runBytes = static_cast<double>(op.N * eb);
-      return out;
-    }
-
-    if (op.kind == StridedOpKind::ElemStrided1D) {
-      const int64_t N = std::max<int64_t>(1, op.N);
-      const int64_t S = std::max<int64_t>(1, op.S);
-      const int64_t isb = S * eb;
-      const double l128 = (op.l128Override > 0.0)
-                              ? op.l128Override
-                              : StridedMemoryCostModel::exactLines1D(N, isb);
-      if (!isSt && S == 2 && op.staticInnerStride) {
-        const auto &p = sd.s2DeinterleaveLoad;
-        const double rowDescUs =
-            (op.l128Override > 0.0)
-                ? (sd.dma2DLoad.cRowNs * 1e-3 *
-                   std::max(1.0,
-                            op.l128Override /
-                                std::max(1.0, std::ceil(2.0 * eb / 128.0))))
-                : 0.0;
-        double t = (isCold ? p.tLatUs : sd.dma2DLoadHot.tLatUs) +
-                   (p.cUsPer2NKB * (2.0 * N * eb / 1024.0) +
-                    std::min(rowDescUs, sd.dma2DLoad.cRowNs * 1e-3 *
-                                            static_cast<double>(N))) *
-                       (isCold ? 1.0 : p.hotScale);
-        if (op.isDiscreteMask)
-          t += dr.loadVselUsPer1kElem * (static_cast<double>(N) / 1024.0);
-        if (!isCold)
-          out.hotCrossbarLatUs = sd.dma2DLoadHot.latG56Us;
-        out.tIterUs = t;
-        out.l128 = l128;
-        out.runBytes = static_cast<double>(2 * N * eb);
-        return out;
-      }
-      if (isSt && op.pairedS2Interleave) {
-        const auto &p = sd.s2InterleaveStore;
-        const double pairKB = 2.0 * N * eb / 1024.0;
-        double t = 0.0;
-        if (isCold) {
-          const double step = (2 * N * eb >= 1024) ? p.tGe1kStepUs : 0.0;
-          t = p.tLatUs + step + p.cUsPer2NKB * pairKB;
-        } else {
-          // Proven on cal_s1 P3_inter_st hot rows: L2-hot interleaved store
-          // has no cold HBM 1 KB write-allocate cliff; scales smoothly in
-          // pairKB.
-          t = 0.86 * p.tLatUs + 1.50 * p.cUsPer2NKB * pairKB;
-        }
-        out.tIterUs = t;
-        out.l128 = StridedMemoryCostModel::exactLines1D(2 * N, eb);
-        out.runBytes = static_cast<double>(2 * N * eb);
-        return out;
-      }
-      const auto &p = isSt ? sd.elem1DStore : sd.elem1DLoad;
-      const double knee = std::max(1.0, p.confKneeB);
-      double t = 0.0;
-      if (!isSt && p.cScL128Ns > 0.0) {
-        // Sub-32B UB buffer falls back to PIPE_S scalar load; >=32B uses
-        // micro-DMA roofline max(c_iter, c_lat2 + N*(c_burst +
-        // c_conf/min(isb,32))).
-        if (N * eb < 32) {
-          t = (p.cScLatUs + p.cScL128Ns * 1e-3 * l128) *
-              (isCold ? 1.0 : p.hotScale);
-        } else {
-          const double dmaBody =
-              static_cast<double>(N) *
-              (p.cBurstNs +
-               p.cConfNsB / std::min(static_cast<double>(isb), knee)) *
-              1e-3;
-          const double bodyHotScale = (isb < 32) ? 0.93 : p.hotScale;
-          const double latScale = isCold ? 1.0 : 0.27;
-          t = std::max(p.cIterUs * latScale,
-                       p.cLat2Us * latScale +
-                           dmaBody * (isCold ? 1.0 : bodyHotScale));
-        }
-      } else {
-        const double dHead = std::min(static_cast<double>(N), knee / isb);
-        const double remN = std::max(0.0, static_cast<double>(N) - dHead);
-        const double confTerm =
-            p.cConfNsB * 1e-3 *
-            (remN / std::min(static_cast<double>(isb), knee));
-        const double dmaBody = p.cHeadNs * 1e-3 * dHead +
-                               p.cBurstNs * 1e-3 * remN +
-                               p.cL128Ns * 1e-3 * l128;
-        const double bodyHotScale =
-            (!isSt && isb < 32) ? 1.0
-                                : ((isSt && isb >= 32) ? 0.65 : p.hotScale);
-        const double latScale = isCold ? 1.0 : (isSt ? bodyHotScale : 0.27);
-        t = p.cIterUs * latScale +
-            (dmaBody + confTerm) * (isCold ? 1.0 : bodyHotScale);
-      }
-      double outL128 = l128;
-      if (op.isDiscreteMask) {
-        if (isSt) {
-          t = dr.elem1DStoreMult * t +
-              (isCold ? dr.elem1DStoreColdLockUs : dr.elem1DStoreHotLockUs);
-          outL128 = 2.0 * l128;
-        } else {
-          t += dr.loadVselUsPer1kElem * (static_cast<double>(N) / 1024.0);
-        }
-      }
-      out.tIterUs = t;
-      out.l128 = outL128;
-      out.simd1DIsb = static_cast<double>(isb);
-      return out;
-    }
-
-    // Row2D (including folded 3D and column-major)
-    const int64_t R = std::max<int64_t>(1, op.R);
-    const int64_t cEff = std::max<int64_t>(1, op.cEff);
-    const int64_t BN = std::max<int64_t>(cEff, op.BN);
-    const int64_t RS = std::max<int64_t>(1, op.RS);
-    const int64_t gmRows = op.colMajor ? cEff : R;
-    const int64_t gmCols = op.colMajor ? R : cEff;
-    const int64_t ubCols = op.colMajor ? R : BN;
-    const int64_t runB = gmCols * eb;
-    const int64_t pitchB = RS * eb;
-    const int64_t gapB = std::max<int64_t>(0, pitchB - runB);
-    const int64_t ubStrideB = ubCols * eb;
-    const double l128 =
-        StridedMemoryCostModel::exactLines2D(gmRows, runB, pitchB);
-    out.runBytes = static_cast<double>(runB);
-
-    // 3D+ non-innermost unit-stride SIMD Load lowers to ND_DMA_OUT_TO_UB with
-    // UB-padded scattered inner elements (cal_s8: 7.50 ns * (D0*D1),
-    // cold==hot).
-    if (!isSt && op.ndDmaNonInnerLoadOuterCount > 0) {
-      out.tIterUs =
-          0.0075 * static_cast<double>(op.ndDmaNonInnerLoadOuterCount);
-      out.l128 = l128;
-      return out;
-    }
-
-    if (ubCols == 1) {
-      const auto &p = isSt ? sd.elem1DStore : sd.elem1DLoad;
-      const double knee = std::max(1.0, p.confKneeB);
-      const double isb = std::max(1.0, static_cast<double>(pitchB));
-      double t = 0.0;
-      if (!isSt && p.cScL128Ns > 0.0) {
-        if (gmRows * eb < 32) {
-          t = (p.cScLatUs + p.cScL128Ns * 1e-3 * l128) *
-              (isCold ? 1.0 : p.hotScale);
-        } else {
-          const double dmaBody =
-              static_cast<double>(gmRows) *
-              (p.cBurstNs + p.cConfNsB / std::min(isb, knee)) * 1e-3;
-          const double bodyHotScale = (isb < 32.0) ? 0.93 : p.hotScale;
-          const double latScale = isCold ? 1.0 : 0.27;
-          t = std::max(p.cIterUs * latScale,
-                       p.cLat2Us * latScale +
-                           dmaBody * (isCold ? 1.0 : bodyHotScale));
-        }
-      } else {
-        const double dHead = std::min(static_cast<double>(gmRows), knee / isb);
-        const double remN = std::max(0.0, static_cast<double>(gmRows) - dHead);
-        t = p.cIterUs + p.cHeadNs * 1e-3 * dHead + p.cBurstNs * 1e-3 * remN +
-            p.cConfNsB * 1e-3 * (remN / std::min(isb, knee)) +
-            p.cL128Ns * 1e-3 * l128;
-        if (!isCold)
-          t *= p.hotScale;
-      }
-      double outL128 = l128;
-      if (op.isDiscreteMask) {
-        if (isSt) {
-          t = dr.elem1DStoreMult * t +
-              (isCold ? dr.elem1DStoreColdLockUs : dr.elem1DStoreHotLockUs);
-          outL128 = 2.0 * l128;
-        } else {
-          t += dr.loadVselUsPer1kElem * (static_cast<double>(gmRows) / 1024.0);
-        }
-      }
-      out.tIterUs = t;
-      out.l128 = outL128;
-      out.simd1DIsb = isb;
-      return out;
-    }
-
-    if (ubStrideB % 32 != 0) {
-      if (isSt && op.isDiscreteMask) {
-        // UB-unaligned 2D discrete-mask store falls back to scalar-loop RMW
-        // (cal_s10 P3_2d_un_st_disc: ~50 ns/elem <=8 cols, ~73 ns/elem >8
-        // cols).
-        double t = 0.0;
-        if (!isCold) {
-          t = dr.scalar2DHotLockUs +
-              static_cast<double>(gmRows) *
-                  (dr.scalar2DHotLoNs * std::min<int64_t>(gmCols, 8) +
-                   dr.scalar2DHotHiNs * std::max<int64_t>(0, gmCols - 8)) *
-                  1e-3;
-        } else {
-          const auto &pl = sd.scalar2DLoad;
-          const auto &ps = sd.scalar2DStore;
-          const double tLdCold =
-              pl.tIterUs +
-              (pl.cRowNs * gmRows + pl.cElLoNs * gmRows * gmCols +
-               pl.cElHiNs * gmRows * std::max<int64_t>(0, gmCols - 16)) *
-                  1e-3;
-          const double tStCold =
-              ps.tIterUs +
-              (ps.cRowNs * gmRows +
-               ps.cElLoNs * gmRows * std::min<int64_t>(gmCols, 2) +
-               ps.cElMidNs * gmRows *
-                   std::min<int64_t>(std::max<int64_t>(0, gmCols - 2), 10) +
-               ps.cElHiNs * gmRows * std::max<int64_t>(0, gmCols - 12)) *
-                  1e-3;
-          t = dr.scalar2DColdLockUs + tLdCold + tStCold;
-        }
-        out.tIterUs = t;
-        out.l128 = 2.0 * l128;
-        out.isSimdScalar = true;
-        return out;
-      }
-      double t = 0.0;
-      if (!isCold) {
-        if (!isSt) {
-          const auto &ph = sd.scalar2DLoadHot;
-          t = static_cast<double>(gmRows) *
-              (ph.cRowNs + ph.cElNs * static_cast<double>(gmCols) +
-               ph.cRunBNs * static_cast<double>(runB)) *
-              1e-3;
-        } else {
-          const auto &ph = sd.scalar2DStoreHot;
-          const int64_t c1 = std::min<int64_t>(gmCols, 2);
-          const int64_t c2 =
-              std::max<int64_t>(0, std::min<int64_t>(gmCols, 4) - 2);
-          const int64_t c3 = std::max<int64_t>(0, gmCols - 4);
-          t = static_cast<double>(gmRows) *
-              (ph.cElLe2Ns * c1 + ph.cEl3To4Ns * c2 + ph.cElGt4Ns * c3) * 1e-3;
-        }
-      } else {
-        const auto &p = isSt ? sd.scalar2DStore : sd.scalar2DLoad;
-        if (!isSt) {
-          t = p.tIterUs +
-              (p.cRowNs * gmRows + p.cElLoNs * gmRows * gmCols +
-               p.cElHiNs * gmRows * std::max<int64_t>(0, gmCols - 16)) *
-                  1e-3;
-        } else {
-          t = p.tIterUs +
-              (p.cRowNs * gmRows +
-               p.cElLoNs * gmRows * std::min<int64_t>(gmCols, 2) +
-               p.cElMidNs * gmRows *
-                   std::min<int64_t>(std::max<int64_t>(0, gmCols - 2), 10) +
-               p.cElHiNs * gmRows * std::max<int64_t>(0, gmCols - 12)) *
-                  1e-3;
-        }
-      }
-      if (!isSt && op.isDiscreteMask)
-        t += dr.loadVselUsPer1kElem *
-             (static_cast<double>(gmRows * gmCols) / 1024.0);
-      out.tIterUs = t;
-      out.l128 = l128;
-      out.isSimdScalar = true;
-      return out;
-    }
-
-    // UB-32B aligned 2D DMA fast path
-    if (isSt && op.isDiscreteMask) {
-      const double sc = isCold ? 1.0 : dr.hotScale;
-      out.tIterUs =
-          (dr.tLatUs +
-           dr.cUsPerKB * (static_cast<double>(gmRows * runB) / 1024.0)) *
-          sc;
-      out.l128 = 2.0 * l128;
-      return out;
-    }
-    const double payKB = static_cast<double>(gmRows * runB) / 1024.0;
-    const double isMaskedLd = (!isSt && op.masked && !op.isDiscreteMask &&
-                               (op.cEff < op.BN || (op.hasScalarMaskOther &&
-                                                    op.maskDependsOnInnerAxis)))
-                                  ? 1.0
-                                  : 0.0;
-    const double discLoadVselUs =
-        (!isSt && op.isDiscreteMask)
-            ? (dr.loadVselUsPer1kElem * (static_cast<double>(R * BN) / 1024.0) +
-               dr.loadVselUsPerKB * payKB)
-            : 0.0;
-    double transposeUs = 0.0;
-    if (op.colMajor) {
-      const double minLines = static_cast<double>(gmRows) *
-                              std::ceil(static_cast<double>(runB) / 128.0);
-      const double extraL128 = std::max(0.0, l128 - minLines);
-      const double stMult = isSt ? 1.5 : 1.0;
-      transposeUs =
-          (sd.colMajorTranspose.c0Us +
-           sd.colMajorTranspose.cNsPerElem * 1e-3 *
-               static_cast<double>(R * cEff) +
-           sd.colMajorTranspose.cPayUsPerKB * payKB +
-           sd.colMajorTranspose.cXlineExtraL128Ns * 1e-3 * extraL128) *
-          stMult;
-    }
-
-    if (!isCold && !isSt) {
-      // Dedicated L2-hot SIMD 2D DMA Load model (cal_s9 P3a + P2c):
-      // Cross-line penalty fires on non-32B-aligned GM pitches (e.g. RS=129,
-      // RS=200) or small sub-128B non-128B-aligned gaps, NOT on 32B-aligned
-      // wide gaps (>= 128B).
-      const auto &ph = sd.dma2DLoadHot;
-      const double xlineHot =
-          (!op.colMajor && gapB > 0 &&
-           ((pitchB % 32) != 0 || (gapB < 128 && (pitchB % 128) != 0)))
-              ? 1.0
-              : 0.0;
-      const double shortBurstXline =
-          (!op.colMajor && !isMaskedLd && xlineHot == 0.0 && gapB > 0 &&
-           runB <= 32 && (pitchB % 128) != 0)
-              ? 0.035
-              : 0.0;
-      double t = ph.tLatUs + ph.cRowNs * 1e-3 * gmRows +
-                 ph.cPayUsPerKB * payKB + ph.cXlineUs * xlineHot +
-                 shortBurstXline +
-                 (ph.cMaskBaseUs + ph.cMaskRowNs * 1e-3 * gmRows +
-                  ph.cMaskPayUsPerKB * payKB) *
-                     isMaskedLd;
-      if (op.outerDescriptors > 1)
-        t += static_cast<double>(op.outerDescriptors - 1) * 0.005;
-      t += transposeUs + discLoadVselUs;
-      out.tIterUs = t;
-      out.hotCrossbarLatUs = ph.latG56Us;
-      out.l128 = l128;
-      return out;
-    }
-
-    const auto &p = isSt ? sd.dma2DStore : sd.dma2DLoad;
-    const bool isContig2D = (gapB == 0);
-    const double rEff = isContig2D ? 1.0 : static_cast<double>(gmRows);
-    const double sub128Row = (isCold && !isContig2D && runB < 128) ? 1.0 : 0.0;
-    const double isRfo =
-        (isSt && !isContig2D)
-            ? (isCold ? (runB < 128 ? 1.0 : 0.0) : (runB <= 32 ? 0.45 : 0.0))
-            : 0.0;
-    const double xlineFlag =
-        (gapB > 0 && gapB < 128 && (pitchB % 128) != 0) ? 1.0 : 0.0;
-    const double xlineInv =
-        (xlineFlag > 0.0) ? (1.0 / std::max(4.0, static_cast<double>(gapB)))
-                          : 0.0;
-    double body = (p.cRowNs + p.cRowSub128Ns * sub128Row) * 1e-3 * rEff +
-                  p.cPayUsPerKB * payKB + p.cRfoUs * isRfo +
-                  p.cXlineUs * xlineFlag + p.cXlineInvUsB * xlineInv +
-                  p.cMaskOtherUs * isMaskedLd +
-                  p.cMaskRowNs * 1e-3 * gmRows * isMaskedLd;
-    if (isSt && !op.colMajor && gapB >= 128 && (pitchB % 32) != 0)
-      body += sd.dma2DLoadHot.cXlineUs;
-    if (op.outerDescriptors > 1) {
-      body += static_cast<double>(op.outerDescriptors - 1) * 0.005;
-    }
-    const double sc = isCold ? 1.0 : p.hotScale;
-    const double latSc = (isCold || !isSt) ? sc : 0.52;
-    out.tIterUs = p.tLatUs * latSc + body * sc + transposeUs + discLoadVselUs;
+  // 3D+ non-innermost unit-stride SIMD Load lowers to ND_DMA_OUT_TO_UB with
+  // UB-padded scattered inner elements (cal_s8: 7.50 ns * (D0*D1), cold==hot).
+  if (!isSt && op.ndDmaNonInnerLoadOuterCount > 0) {
+    out.tIterUs = 0.0075 * static_cast<double>(op.ndDmaNonInnerLoadOuterCount);
     out.l128 = l128;
     return out;
   }
 
-  // ==================== SIMT MODE ====================
-  const auto &st = params.simt;
-  const double W = std::max(1.0, wEff);
+  if (ubCols == 1) {
+    out = evalSimd1DMicroDmaUs(sd, isSt, op.isDiscreteMask, gmRows, eb,
+                               std::max<int64_t>(1, pitchB), l128, isCold);
+    out.runBytes = static_cast<double>(runB);
+    return out;
+  }
+
+  if (ubStrideB % 32 != 0) {
+    if (isSt && op.isDiscreteMask) {
+      // UB-unaligned 2D discrete-mask store falls back to scalar-loop RMW
+      // (cal_s10 P3_2d_un_st_disc: ~50 ns/elem <=8 cols, ~73 ns/elem >8 cols).
+      double t = 0.0;
+      if (!isCold) {
+        t = dr.scalar2DHotLockUs +
+            static_cast<double>(gmRows) *
+                (dr.scalar2DHotLoNs * std::min<int64_t>(gmCols, 8) +
+                 dr.scalar2DHotHiNs * std::max<int64_t>(0, gmCols - 8)) *
+                1e-3;
+      } else {
+        t = dr.scalar2DColdLockUs +
+            evalSimdScalar2DColdUs(sd, /*isSt=*/false, gmRows, gmCols) +
+            evalSimdScalar2DColdUs(sd, /*isSt=*/true, gmRows, gmCols);
+      }
+      out.tIterUs = t;
+      out.l128 = 2.0 * l128;
+      out.isSimdScalar = true;
+      return out;
+    }
+    double t = 0.0;
+    if (!isCold) {
+      if (!isSt) {
+        const auto &ph = sd.scalar2DLoadHot;
+        t = static_cast<double>(gmRows) *
+            (ph.cRowNs + ph.cElNs * static_cast<double>(gmCols) +
+             ph.cRunBNs * static_cast<double>(runB)) *
+            1e-3;
+      } else {
+        const auto &ph = sd.scalar2DStoreHot;
+        const int64_t c1 = std::min<int64_t>(gmCols, 2);
+        const int64_t c2 =
+            std::max<int64_t>(0, std::min<int64_t>(gmCols, 4) - 2);
+        const int64_t c3 = std::max<int64_t>(0, gmCols - 4);
+        t = static_cast<double>(gmRows) *
+            (ph.cElLe2Ns * c1 + ph.cEl3To4Ns * c2 + ph.cElGt4Ns * c3) * 1e-3;
+      }
+    } else {
+      t = evalSimdScalar2DColdUs(sd, isSt, gmRows, gmCols);
+    }
+    if (!isSt && op.isDiscreteMask)
+      t += dr.loadVselUsPer1kElem *
+           (static_cast<double>(gmRows * gmCols) / 1024.0);
+    out.tIterUs = t;
+    out.l128 = l128;
+    out.isSimdScalar = true;
+    return out;
+  }
+
+  // UB-32B aligned 2D DMA fast path
+  if (isSt && op.isDiscreteMask) {
+    const double sc = isCold ? 1.0 : dr.hotScale;
+    out.tIterUs =
+        (dr.tLatUs +
+         dr.cUsPerKB * (static_cast<double>(gmRows * runB) / 1024.0)) *
+        sc;
+    out.l128 = 2.0 * l128;
+    return out;
+  }
+  const double payKB = static_cast<double>(gmRows * runB) / 1024.0;
+  const double isMaskedLd = (!isSt && op.masked && !op.isDiscreteMask &&
+                             (op.cEff < op.BN || (op.hasScalarMaskOther &&
+                                                  op.maskDependsOnInnerAxis)))
+                                ? 1.0
+                                : 0.0;
+  const double discLoadVselUs =
+      (!isSt && op.isDiscreteMask)
+          ? (dr.loadVselUsPer1kElem * (static_cast<double>(R * BN) / 1024.0) +
+             dr.loadVselUsPerKB * payKB)
+          : 0.0;
+  double transposeUs = 0.0;
+  if (op.colMajor) {
+    const double minLines = static_cast<double>(gmRows) *
+                            std::ceil(static_cast<double>(runB) / 128.0);
+    const double extraL128 = std::max(0.0, l128 - minLines);
+    const double stMult = isSt ? 1.5 : 1.0;
+    transposeUs = (sd.colMajorTranspose.c0Us +
+                   sd.colMajorTranspose.cNsPerElem * 1e-3 *
+                       static_cast<double>(R * cEff) +
+                   sd.colMajorTranspose.cPayUsPerKB * payKB +
+                   sd.colMajorTranspose.cXlineExtraL128Ns * 1e-3 * extraL128) *
+                  stMult;
+  }
+
+  if (!isCold && !isSt) {
+    // Dedicated L2-hot SIMD 2D DMA Load model (cal_s9 P3a + P2c):
+    // Cross-line penalty fires on non-32B-aligned GM pitches (e.g. RS=129,
+    // RS=200) or small sub-128B non-128B-aligned gaps, NOT on 32B-aligned
+    // wide gaps (>= 128B).
+    const auto &ph = sd.dma2DLoadHot;
+    const double xlineHot =
+        (!op.colMajor && gapB > 0 &&
+         ((pitchB % 32) != 0 || (gapB < 128 && (pitchB % 128) != 0)))
+            ? 1.0
+            : 0.0;
+    const double shortBurstXline =
+        (!op.colMajor && !isMaskedLd && xlineHot == 0.0 && gapB > 0 &&
+         runB <= 32 && (pitchB % 128) != 0)
+            ? 0.035
+            : 0.0;
+    double t = ph.tLatUs + ph.cRowNs * 1e-3 * gmRows + ph.cPayUsPerKB * payKB +
+               ph.cXlineUs * xlineHot + shortBurstXline +
+               (ph.cMaskBaseUs + ph.cMaskRowNs * 1e-3 * gmRows +
+                ph.cMaskPayUsPerKB * payKB) *
+                   isMaskedLd;
+    if (op.outerDescriptors > 1)
+      t += static_cast<double>(op.outerDescriptors - 1) * 0.005;
+    t += transposeUs + discLoadVselUs;
+    out.tIterUs = t;
+    out.hotCrossbarLatUs = ph.latG56Us;
+    out.l128 = l128;
+    return out;
+  }
+
+  const auto &p = isSt ? sd.dma2DStore : sd.dma2DLoad;
+  const bool isContig2D = (gapB == 0);
+  const double rEff = isContig2D ? 1.0 : static_cast<double>(gmRows);
+  const double sub128Row = (isCold && !isContig2D && runB < 128) ? 1.0 : 0.0;
+  const double isRfo =
+      (isSt && !isContig2D)
+          ? (isCold ? (runB < 128 ? 1.0 : 0.0) : (runB <= 32 ? 0.45 : 0.0))
+          : 0.0;
+  const double xlineFlag =
+      (gapB > 0 && gapB < 128 && (pitchB % 128) != 0) ? 1.0 : 0.0;
+  const double xlineInv = (xlineFlag > 0.0)
+                              ? (1.0 / std::max(4.0, static_cast<double>(gapB)))
+                              : 0.0;
+  double body = (p.cRowNs + p.cRowSub128Ns * sub128Row) * 1e-3 * rEff +
+                p.cPayUsPerKB * payKB + p.cRfoUs * isRfo +
+                p.cXlineUs * xlineFlag + p.cXlineInvUsB * xlineInv +
+                p.cMaskOtherUs * isMaskedLd +
+                p.cMaskRowNs * 1e-3 * gmRows * isMaskedLd;
+  if (isSt && !op.colMajor && gapB >= 128 && (pitchB % 32) != 0)
+    body += sd.dma2DLoadHot.cXlineUs;
+  if (op.outerDescriptors > 1)
+    body += static_cast<double>(op.outerDescriptors - 1) * 0.005;
+  const double sc = isCold ? 1.0 : p.hotScale;
+  const double latSc = (isCold || !isSt) ? sc : 0.52;
+  out.tIterUs = p.tLatUs * latSc + body * sc + transposeUs + discLoadVselUs;
+  out.l128 = l128;
+  return out;
+}
+
+static SingleOpEval
+evalSimdSingleOpBodyUs(const StridedMemoryParameters &params,
+                       const StridedOpDesc &op, int64_t eb, bool isCold) {
+  SingleOpEval out;
+  const bool isSt = op.isStore;
+  const auto &sd = params.simd;
+  const auto &dr = sd.discreteRmwStore;
 
   if (op.kind == StridedOpKind::Contig) {
-    StridedOpDesc op2 = op;
-    op2.kind = StridedOpKind::Row2D;
-    op2.R = 1;
-    op2.cEff = std::max<int64_t>(1, op.N);
-    op2.BN = op2.cEff;
-    op2.RS = op2.cEff;
-    op2.colMajor = false;
-    return evalSingleOpBodyUs(params, mode, op2, wEff, fCompile, isCold,
-                              hasLoopAccum);
+    const double payKB = static_cast<double>(op.N * eb) / 1024.0;
+    const double baseL128 = std::ceil(static_cast<double>(op.N * eb) / 128.0);
+    if (isSt && op.isDiscreteMask) {
+      out.tIterUs = isCold ? (dr.tLatUs + dr.cUsPerKB * payKB)
+                           : (dr.hotContigLatUs + dr.hotContigUsPerKB * payKB);
+      out.l128 = 2.0 * baseL128;
+      out.runBytes = static_cast<double>(op.N * eb);
+      return out;
+    }
+    if (!isCold && !isSt) {
+      const auto &ph = sd.dma2DLoadHot;
+      out.tIterUs = ph.tLatUs + ph.cPayUsPerKB * payKB;
+      out.hotCrossbarLatUs = ph.latG56Us;
+    } else {
+      const auto &p = isSt ? sd.dma2DStore : sd.dma2DLoad;
+      const double sc = isCold ? 1.0 : p.hotScale;
+      const double latSc = (isCold || !isSt) ? sc : 0.52;
+      out.tIterUs = p.tLatUs * latSc + p.cPayUsPerKB * payKB * sc;
+    }
+    if (!isSt && op.isDiscreteMask)
+      out.tIterUs +=
+          dr.loadVselUsPer1kElem * (static_cast<double>(op.N) / 1024.0) +
+          dr.loadVselUsPerKB * payKB;
+    out.l128 = baseL128;
+    out.runBytes = static_cast<double>(op.N * eb);
+    return out;
   }
 
   if (op.kind == StridedOpKind::ElemStrided1D) {
@@ -474,66 +360,128 @@ static SingleOpEval evalSingleOpBodyUs(const StridedMemoryParameters &params,
     const double l128 = (op.l128Override > 0.0)
                             ? op.l128Override
                             : StridedMemoryCostModel::exactLines1D(N, isb);
-    if (isSt) {
-      if (!isCold) {
-        const auto &ph = st.storeHot;
-        const double cL = (eb <= 2) ? ph.c1DL128EbLe2Ns : ph.c1DL128EbGe4Ns;
-        const double discScale =
-            op.isDiscreteMask ? ((eb <= 2) ? 1.18 : 0.72) : 1.0;
-        out.tIterUs = std::max(0.025, cL * 1e-3 * l128 * discScale);
-        out.hotCongAt56 = ph.congAt56;
-      } else {
-        const auto &p = (eb <= 2) ? st.store1DEbLe2 : st.store1DEbGe4;
-        const double discScale =
-            op.isDiscreteMask ? ((eb <= 2) ? 1.18 : 0.72) : 1.0;
-        out.tIterUs = std::max(p.cIterUs + p.cIssueNs * 1e-3 * N / W,
-                               p.cL128Ns * 1e-3 * l128) *
-                      discScale;
-      }
+    if (!isSt && S == 2 && op.staticInnerStride) {
+      const auto &p = sd.s2DeinterleaveLoad;
+      const double rowDescUs =
+          (op.l128Override > 0.0)
+              ? (sd.dma2DLoad.cRowNs * 1e-3 *
+                 std::max(1.0, op.l128Override /
+                                   std::max(1.0, std::ceil(2.0 * eb / 128.0))))
+              : 0.0;
+      double t = (isCold ? p.tLatUs : sd.dma2DLoadHot.tLatUs) +
+                 (p.cUsPer2NKB * (2.0 * N * eb / 1024.0) +
+                  std::min(rowDescUs, sd.dma2DLoad.cRowNs * 1e-3 *
+                                          static_cast<double>(N))) *
+                     (isCold ? 1.0 : p.hotScale);
+      if (op.isDiscreteMask)
+        t += dr.loadVselUsPer1kElem * (static_cast<double>(N) / 1024.0);
+      if (!isCold)
+        out.hotCrossbarLatUs = sd.dma2DLoadHot.latG56Us;
+      out.tIterUs = t;
       out.l128 = l128;
+      out.runBytes = static_cast<double>(2 * N * eb);
       return out;
     }
-    const auto &p = st.load1D;
-    double mwl = std::min(32.0, std::ceil(32.0 * isb / 128.0));
-    if (op.dual2dMwl > mwl)
-      mwl = op.dual2dMwl;
-    // Exact cache lines per warp from total l128 / warps-of-elements (handles
-    // both 1D and dual-axis 2D/3D where outer pitch splits warp lines).
-    const double exactMwl =
-        std::min(32.0, l128 / std::max(1.0, static_cast<double>(N) / 32.0));
-    mwl = std::max(mwl, exactMwl);
-    const double ept = static_cast<double>(N) / (32.0 * W);
-    const double bpt = ept * eb;
-    const double ex = p.spillBpt128 * std::max(0.0, bpt / 128.0 - 1.0) +
-                      p.spillEpt32 * std::max(0.0, ept / 32.0 - 1.0);
-    double t = 0.0;
-    if (isCold) {
-      const double wi = static_cast<double>(N) / 32.0;
-      const double sat = std::min(1.0, std::max(0.0, ept - 1.0) / 2.0);
-      const double cWi = (mwl <= 1.0 || mwl >= 32.0)
-                             ? 0.0
-                             : ((eb <= 2) ? p.cWiLe2Ns : p.cWiGe4Ns);
-      const double tPipe = p.cL128Ns * 1e-3 * l128 + cWi * 1e-3 * wi * sat;
-      const double tLatW =
-          p.cBaseUs + p.cEptNs * 1e-3 * ept + p.cL128PerWNs * 1e-3 * (l128 / W);
-      t = std::max(tPipe, tLatW) * (1.0 + ex);
-      out.simtLoadPipeUs = tPipe;
-    } else {
-      const auto &ph = st.load1DHot;
-      const double tPipe = ph.cL128Ns * 1e-3 * l128 +
-                           ph.cElemNs * 1e-3 * static_cast<double>(N) *
-                               (1.0 - 1.0 / (1.0 + mwl / 2.0));
-      const double tLatW = ph.cBaseUs + ph.cMwlWUs * ept * std::log2(1.0 + mwl);
-      t = std::max(tPipe, tLatW) * (1.0 + ex);
-      out.hotCongAt56 = ph.congAt56;
-      out.simtLoadPipeUs = tPipe;
+    if (isSt && op.pairedS2Interleave) {
+      const auto &p = sd.s2InterleaveStore;
+      const double pairKB = 2.0 * N * eb / 1024.0;
+      double t = 0.0;
+      if (isCold) {
+        const double step = (2 * N * eb >= 1024) ? p.tGe1kStepUs : 0.0;
+        t = p.tLatUs + step + p.cUsPer2NKB * pairKB;
+      } else {
+        // Proven on cal_s1 P3_inter_st hot rows: L2-hot interleaved store has
+        // no cold HBM 1 KB write-allocate cliff; scales smoothly in pairKB.
+        t = 0.86 * p.tLatUs + 1.50 * p.cUsPer2NKB * pairKB;
+      }
+      out.tIterUs = t;
+      out.l128 = StridedMemoryCostModel::exactLines1D(2 * N, eb);
+      out.runBytes = static_cast<double>(2 * N * eb);
+      return out;
     }
-    out.tIterUs = t;
+    return evalSimd1DMicroDmaUs(sd, isSt, op.isDiscreteMask, N, eb, isb, l128,
+                                isCold);
+  }
+
+  return evalSimdRow2DBodyUs(sd, op, eb, isCold);
+}
+
+static SingleOpEval
+evalSimt1DBodyUs(const StridedMemoryParameters::SimtParams &st,
+                 const StridedOpDesc &op, int64_t eb, double W, bool isCold) {
+  SingleOpEval out;
+  const int64_t N = std::max<int64_t>(1, op.N);
+  const int64_t S = std::max<int64_t>(1, op.S);
+  const int64_t isb = S * eb;
+  const double l128 = (op.l128Override > 0.0)
+                          ? op.l128Override
+                          : StridedMemoryCostModel::exactLines1D(N, isb);
+  if (op.isStore) {
+    if (!isCold) {
+      const auto &ph = st.storeHot;
+      const double cL = (eb <= 2) ? ph.c1DL128EbLe2Ns : ph.c1DL128EbGe4Ns;
+      const double discScale =
+          op.isDiscreteMask ? ((eb <= 2) ? 1.18 : 0.72) : 1.0;
+      out.tIterUs = std::max(0.025, cL * 1e-3 * l128 * discScale);
+      out.hotCongAt56 = ph.congAt56;
+    } else {
+      const auto &p = (eb <= 2) ? st.store1DEbLe2 : st.store1DEbGe4;
+      const double discScale =
+          op.isDiscreteMask ? ((eb <= 2) ? 1.18 : 0.72) : 1.0;
+      out.tIterUs = std::max(p.cIterUs + p.cIssueNs * 1e-3 * N / W,
+                             p.cL128Ns * 1e-3 * l128) *
+                    discScale;
+    }
     out.l128 = l128;
     return out;
   }
+  const auto &p = st.load1D;
+  double mwl = std::min(32.0, std::ceil(32.0 * isb / 128.0));
+  if (op.dual2dMwl > mwl)
+    mwl = op.dual2dMwl;
+  // Exact cache lines per warp from total l128 / warps-of-elements (handles
+  // both 1D and dual-axis 2D/3D where outer pitch splits warp lines).
+  const double exactMwl =
+      std::min(32.0, l128 / std::max(1.0, static_cast<double>(N) / 32.0));
+  mwl = std::max(mwl, exactMwl);
+  const double ept = static_cast<double>(N) / (32.0 * W);
+  const double bpt = ept * eb;
+  const double ex = p.spillBpt128 * std::max(0.0, bpt / 128.0 - 1.0) +
+                    p.spillEpt32 * std::max(0.0, ept / 32.0 - 1.0);
+  double t = 0.0;
+  if (isCold) {
+    const double wi = static_cast<double>(N) / 32.0;
+    const double sat = std::min(1.0, std::max(0.0, ept - 1.0) / 2.0);
+    const double cWi = (mwl <= 1.0 || mwl >= 32.0)
+                           ? 0.0
+                           : ((eb <= 2) ? p.cWiLe2Ns : p.cWiGe4Ns);
+    const double tPipe = p.cL128Ns * 1e-3 * l128 + cWi * 1e-3 * wi * sat;
+    const double tLatW =
+        p.cBaseUs + p.cEptNs * 1e-3 * ept + p.cL128PerWNs * 1e-3 * (l128 / W);
+    t = std::max(tPipe, tLatW) * (1.0 + ex);
+    out.simtLoadPipeUs = tPipe;
+  } else {
+    const auto &ph = st.load1DHot;
+    const double tPipe =
+        ph.cL128Ns * 1e-3 * l128 + ph.cElemNs * 1e-3 * static_cast<double>(N) *
+                                       (1.0 - 1.0 / (1.0 + mwl / 2.0));
+    const double tLatW = ph.cBaseUs + ph.cMwlWUs * ept * std::log2(1.0 + mwl);
+    t = std::max(tPipe, tLatW) * (1.0 + ex);
+    out.hotCongAt56 = ph.congAt56;
+    out.simtLoadPipeUs = tPipe;
+  }
+  out.tIterUs = t;
+  out.l128 = l128;
+  return out;
+}
 
-  // SIMT Row2D
+static SingleOpEval evalSimtRow2DBodyUs(const StridedMemoryParameters &params,
+                                        const StridedOpDesc &op, int64_t eb,
+                                        double W, int64_t fCompile, bool isCold,
+                                        bool hasLoopAccum) {
+  SingleOpEval out;
+  const auto &st = params.simt;
+  const bool isSt = op.isStore;
   const int64_t R = std::max<int64_t>(1, op.R);
   const int64_t cEff = std::max<int64_t>(1, op.cEff);
   const int64_t BN = std::max<int64_t>(cEff, op.BN);
@@ -594,23 +542,18 @@ static SingleOpEval evalSingleOpBodyUs(const StridedMemoryParameters &params,
                             p.spillBpt128 * std::max(0.0, bptReg / 128.0 - 1.0);
       t = tBase * spMult;
     } else {
-      // Dedicated L2-hot SIMT 2D Load additive law (cal_s9 P1, 4.29% MAPE):
-      // L2 transfers in 32B sub-sectors, so unmasked rows narrower than 32B
-      // (ubRowB = BN*eb < 32) only consume ubRowB/32 of a 32B L2 sector cycle.
-      // Per cal_s9 P2c, masked SIMT loads only shrink below activeRatio < 0.50.
       const auto &ph = st.load2DHot;
       if (op.isDiscreteMask) {
-        // Unified SIMT discrete-mask Load physical roof (cal_s10 P1 + P3):
-        // Latency-bounded floor at small actE, scaling linearly with active
-        // elements per thread + active L2 sector return bandwidth above floor.
+        const auto &dh = st.discreteLoadHot;
         const double effAct =
             (activeRatio > 0.99) ? 0.5 : std::max(1.0 / 32.0, activeRatio);
         const double actE = ept * effAct;
         const double l128Eff =
             l128 * (0.50 + 0.50 * std::min(1.0, 2.0 * effAct));
-        t = std::max(0.205, 0.095 + 0.020 * actE +
-                                0.017 * std::max(0.0, actE - 16.0) +
-                                0.0045 * l128Eff / std::sqrt(W));
+        t = std::max(dh.floorUs,
+                     dh.baseUs + dh.cActELoUs * actE +
+                         dh.cActEHiUs * std::max(0.0, actE - 16.0) +
+                         dh.cL128OverSqrtWUs * l128Eff / std::sqrt(W));
         out.hotCongAt56 = ph.congAt56;
       } else {
         const double maskFrac =
@@ -620,8 +563,6 @@ static SingleOpEval evalSingleOpBodyUs(const StridedMemoryParameters &params,
         const double l128Eff =
             hasSubTileMask ? (l128 * (0.40 + 0.60 * maskFrac)) : l128;
         const int64_t tileRowB = (op.colMajor ? R : BN) * eb;
-        // Sub-32B rows (< 1 L2 sector) coalesce onto L2's 64B/cycle return bus
-        // with quadratic sub-sector attenuation (cal_s8 P2_sub32_unalign).
         const double secRatio =
             std::min(1.0, static_cast<double>(tileRowB) / 32.0);
         const double l128Sec = l128Eff * secRatio * secRatio;
@@ -645,8 +586,6 @@ static SingleOpEval evalSingleOpBodyUs(const StridedMemoryParameters &params,
   }
 
   // SIMT Layer 2: Mode 1 (maskVb < 8) & Mode 2 (ptrVb/pitchVb < 8) alignment.
-  // Compute vEff first so compile-time register packing knows whether LDG is
-  // vectorized (bpt/4 packed regs for f16/i8 at W>=8) or scalarized (ept regs).
   const int64_t ptrVb = std::clamp<int64_t>(op.simtPtrVecBytes, 1, 16);
   const int64_t maskVb = std::clamp<int64_t>(op.simtMaskVecBytes, 1, 16);
   const int64_t pitchVb = std::gcd<int64_t>(pitchB, 16);
@@ -655,11 +594,6 @@ static SingleOpEval evalSingleOpBodyUs(const StridedMemoryParameters &params,
   const int64_t vEff = std::min(effPtrVb, maskVb);
 
   // SIMT Compile-Time W * F Register-Cap Spill (cal_s9 P5):
-  // Compiler reserves W * superblockFactor warps per core even on a single wave
-  // (g <= 56), capping per-thread registers at 1024 / (W * fCompile).
-  // Pointer-aligned f16/i8 loads (effPtrVb >= 8) pack 2-4 elems per 32-bit
-  // register at W >= 8 even under Mode-1 masks; pointer-unaligned loads
-  // (effPtrVb < 8) unpack 1 register per element.
   if (!isSt && fCompile > 1) {
     const double capRegs = 1024.0 / (W * static_cast<double>(fCompile));
     const bool packedVecLoad = (W >= 8.0 && eb <= 2 && effPtrVb >= 8);
@@ -709,9 +643,6 @@ static SingleOpEval evalSingleOpBodyUs(const StridedMemoryParameters &params,
           out.isMode1StoreSerial = true;
         }
       } else if (!op.isDiscreteMask || isCold) {
-        // Hardware LSU scalarized-issue roof max(T_al, c_m1[v] * ept *
-        // actRatio): small ept scalarized LDGs hide behind base HBM latency;
-        // calibrated on cal_s4 mode1_c47 (activeRatio = 47/64 = 0.734375).
         const double actNorm = std::min(1.0, effActive / 0.734375);
         const double m1Scale = isCold ? 1.0 : al.hotMode1LoadScale;
         const double m1Roof =
@@ -725,8 +656,6 @@ static SingleOpEval evalSingleOpBodyUs(const StridedMemoryParameters &params,
         t = std::max(t, m2Roof);
       } else {
         const double m2Scale = isCold ? 1.0 : al.hotMode2LoadScale;
-        // At W > 4, scalarized Mode 2 LDG hits LSU issue-port throughput
-        // scaling as 1/sqrt(W) rather than pure 1/W latency hiding.
         const double wPortScale = (W > 4.0) ? std::sqrt(W / 4.0) : 1.0;
         t += ept * wPortScale * al.mode2LoadCNsPerEpt[vi] * 1e-3 * m2Scale;
       }
@@ -736,6 +665,38 @@ static SingleOpEval evalSingleOpBodyUs(const StridedMemoryParameters &params,
   out.tIterUs = t;
   out.l128 = l128;
   return out;
+}
+
+static SingleOpEval
+evalSimtSingleOpBodyUs(const StridedMemoryParameters &params,
+                       const StridedOpDesc &op, int64_t eb, double wEff,
+                       int64_t fCompile, bool isCold, bool hasLoopAccum) {
+  const double W = std::max(1.0, wEff);
+  if (op.kind == StridedOpKind::Contig) {
+    StridedOpDesc op2 = op;
+    op2.kind = StridedOpKind::Row2D;
+    op2.R = 1;
+    op2.cEff = std::max<int64_t>(1, op.N);
+    op2.BN = op2.cEff;
+    op2.RS = op2.cEff;
+    op2.colMajor = false;
+    return evalSimtRow2DBodyUs(params, op2, eb, W, fCompile, isCold,
+                               hasLoopAccum);
+  }
+  if (op.kind == StridedOpKind::ElemStrided1D)
+    return evalSimt1DBodyUs(params.simt, op, eb, W, isCold);
+  return evalSimtRow2DBodyUs(params, op, eb, W, fCompile, isCold, hasLoopAccum);
+}
+
+static SingleOpEval evalSingleOpBodyUs(const StridedMemoryParameters &params,
+                                       StageMode mode, const StridedOpDesc &op,
+                                       double wEff, int64_t fCompile,
+                                       bool isCold, bool hasLoopAccum) {
+  const int64_t eb = std::max<int64_t>(1, (op.elementBits + 7) / 8);
+  if (mode == StageMode::SIMD)
+    return evalSimdSingleOpBodyUs(params, op, eb, isCold);
+  return evalSimtSingleOpBodyUs(params, op, eb, wEff, fCompile, isCold,
+                                hasLoopAccum);
 }
 
 } // namespace
@@ -965,6 +926,15 @@ StridedMemoryParameters::load(llvm::StringRef path) {
       d.bptLe8Scale = readNumberOr(*o, "bpt_le8_scale", d.bptLe8Scale);
       d.congAt56 = readNumberOr(*o, "cong_at56", d.congAt56);
     }
+    if (const auto *o = simt->getObject("discrete_mask_load_hot")) {
+      auto &d = res->simt.discreteLoadHot;
+      d.floorUs = readNumberOr(*o, "floor_us", d.floorUs);
+      d.baseUs = readNumberOr(*o, "base_us", d.baseUs);
+      d.cActELoUs = readNumberOr(*o, "c_act_e_lo_us", d.cActELoUs);
+      d.cActEHiUs = readNumberOr(*o, "c_act_e_hi_us", d.cActEHiUs);
+      d.cL128OverSqrtWUs =
+          readNumberOr(*o, "c_l128_over_sqrtw_us", d.cL128OverSqrtWUs);
+    }
     res->simt.wfRegSpillSlope =
         readNumberOr(*simt, "wf_reg_spill_slope", res->simt.wfRegSpillSlope);
     if (const auto *o = simt->getObject("hot_scale")) {
@@ -1058,7 +1028,64 @@ StridedMemoryParameters::load(llvm::StringRef path) {
     d.waveDispatchUs = readNumberOr(*sys, "wave_dispatch_us", d.waveDispatchUs);
   }
 
+  if (!res->isValid())
+    return llvm::createStringError(
+        llvm::inconvertibleErrorCode(),
+        "strided memory profile contains invalid non-finite or out-of-range "
+        "parameters: %s",
+        path.str().c_str());
+
   return res;
+}
+
+bool StridedMemoryParameters::isValid() const {
+  auto isPos = [](double v) { return std::isfinite(v) && v > 0.0; };
+  auto isNonNeg = [](double v) { return std::isfinite(v) && v >= 0.0; };
+  if (system.physicalCores <= 0 || system.l2ResidentLimitBytes <= 0)
+    return false;
+  const std::array positiveFields = {
+      simd.elem1DLoad.confKneeB,        simd.elem1DStore.confKneeB,
+      system.simd1DMulticoreLoadGknee,  system.simd1DMulticoreStoreGknee,
+      system.simd1DMulticoreIsbCutoffB, system.hbmBwSimdLoadGbs,
+      system.hbmBwSimdStoreGbs,         system.hbmBwSimd1DStoreRfoGbs,
+      system.hbmBwSimtLoadGbs,          system.hbmBwSimtStoreGbs,
+      system.hbmBwSimtSparseStoreGbs,   system.hbmRwDuplexFactor,
+  };
+  if (!llvm::all_of(positiveFields, isPos))
+    return false;
+  if (system.simd1DMulticoreIsbCutoffB <= 16.0)
+    return false;
+  const std::array nonNegFields = {
+      simd.s2DeinterleaveLoad.tLatUs,
+      simd.s2InterleaveStore.tLatUs,
+      simd.dma2DLoad.tLatUs,
+      simd.dma2DLoadHot.tLatUs,
+      simd.dma2DStore.tLatUs,
+      simd.scalar2DLoad.tIterUs,
+      simd.scalar2DStore.tIterUs,
+      simd.discreteRmwStore.tLatUs,
+      simd.discreteRmwStore.hotContigLatUs,
+      simt.wfRegSpillSlope,
+      simt.discreteLoadHot.floorUs,
+      simt.discreteLoadHot.baseUs,
+      simt.discreteLoadHot.cActELoUs,
+      simt.discreteLoadHot.cActEHiUs,
+      simt.discreteLoadHot.cL128OverSqrtWUs,
+      stageOverlap.simdRwMinWeight,
+      stageOverlap.simdRwDepMinWeight,
+      stageOverlap.simdMultiLoadExtraWeight,
+      stageOverlap.simdMultiStoreExtraWeight,
+      stageOverlap.simtRwMinWeight,
+      stageOverlap.simtMultiLoadExtraWeight,
+      stageOverlap.simtMultiStoreExtraWeight,
+      system.simd1DMulticoreIsbFloor,
+      system.simd2DMulticoreCongestionAt56,
+      system.simtMulticoreCongestionAt56,
+      system.firstIterFillSimdUs,
+      system.firstIterFillSimtUs,
+      system.waveDispatchUs,
+  };
+  return llvm::all_of(nonNegFields, isNonNeg);
 }
 
 double StridedMemoryCostModel::exactLines1D(int64_t N, int64_t innerStrideBytes,
@@ -1377,13 +1404,30 @@ StridedMemoryCostModel::EvalResult StridedMemoryCostModel::evaluateStageOps(
   if (rawOps.empty())
     return result;
 
-  // Expand count multiplicities into concrete op instances
-  llvm::SmallVector<StridedOpDesc, 16> expanded;
+  // Expand small integer multiplicities into concrete op instances (needed for
+  // S==2 EVEN+ODD pairing and multi-op overlap). Cap explicit instance
+  // expansion at kMaxExpandedInstances=64 to keep pairing O(N^2) bounded, while
+  // preserving any excess multiplicity (> 64) via `extraWeight` so large
+  // unrolled stages are never silently truncated.
+  constexpr int64_t kMaxExpandedInstances = 64;
+  struct WeightedOp {
+    StridedOpDesc desc;
+    double extraWeight = 1.0; // > 1.0 only when raw count exceeds 64
+  };
+  llvm::SmallVector<WeightedOp, 16> expanded;
   for (const auto &op : rawOps) {
-    const int64_t mult = std::clamp<int64_t>(
-        static_cast<int64_t>(std::llround(op.count)), 1, 64);
-    for (int64_t i = 0; i < mult; ++i)
-      expanded.push_back(op);
+    const double rawCount = std::max(1.0, op.count);
+    const int64_t rounded = static_cast<int64_t>(std::llround(rawCount));
+    if (rounded <= kMaxExpandedInstances) {
+      const int64_t mult = std::max<int64_t>(1, rounded);
+      for (int64_t i = 0; i < mult; ++i)
+        expanded.push_back({op, 1.0});
+    } else {
+      const double perSlot =
+          rawCount / static_cast<double>(kMaxExpandedInstances);
+      for (int64_t i = 0; i < kMaxExpandedInstances; ++i)
+        expanded.push_back({op, perSlot});
+    }
   }
   if (expanded.empty())
     return result;
@@ -1391,13 +1435,13 @@ StridedMemoryCostModel::EvalResult StridedMemoryCostModel::evaluateStageOps(
   // SIMD Stage-level pairing: unmasked or outer-dim-only-masked static S==2
   // EVEN+ODD stores to the same base pointer fuse into one Interleave DMA store
   // (InterleaveStatusOptimization & InterleaveStatusWithMaskOptimization).
-  llvm::SmallVector<StridedOpDesc, 16> ops;
+  llvm::SmallVector<WeightedOp, 16> ops;
   if (mode == StageMode::SIMD) {
     llvm::SmallVector<bool, 16> consumed(expanded.size(), false);
     for (size_t i = 0; i < expanded.size(); ++i) {
       if (consumed[i])
         continue;
-      const auto &a = expanded[i];
+      const auto &a = expanded[i].desc;
       const bool aMaskOk = !a.masked || !a.maskDependsOnInnerAxis;
       if (a.isStore && a.kind == StridedOpKind::ElemStrided1D && aMaskOk &&
           a.S == 2 && a.staticInnerStride && a.basePointerId != 0 &&
@@ -1406,14 +1450,12 @@ StridedMemoryCostModel::EvalResult StridedMemoryCostModel::evaluateStageOps(
         for (size_t j = i + 1; j < expanded.size(); ++j) {
           if (consumed[j])
             continue;
-          const auto &b = expanded[j];
+          const auto &b = expanded[j].desc;
           const bool bMaskOk = !b.masked || !b.maskDependsOnInnerAxis;
           if (b.isStore && b.kind == StridedOpKind::ElemStrided1D && bMaskOk &&
               b.masked == a.masked && b.S == 2 && b.staticInnerStride &&
               b.basePointerId == a.basePointerId && b.N == a.N &&
               b.elementBits == a.elementBits) {
-            // Require distinct parity when known, or accept same-base unmasked
-            // pair
             if (!a.baseOffsetMod2 || !b.baseOffsetMod2 ||
                 *a.baseOffsetMod2 != *b.baseOffsetMod2) {
               matchIdx = j;
@@ -1426,11 +1468,12 @@ StridedMemoryCostModel::EvalResult StridedMemoryCostModel::evaluateStageOps(
           consumed[matchIdx] = true;
           StridedOpDesc fused = a;
           fused.pairedS2Interleave = true;
-          ops.push_back(fused);
+          ops.push_back({fused, std::max(expanded[i].extraWeight,
+                                         expanded[matchIdx].extraWeight)});
           continue;
         }
       }
-      ops.push_back(a);
+      ops.push_back(expanded[i]);
     }
   } else {
     ops.assign(expanded.begin(), expanded.end());
@@ -1466,7 +1509,8 @@ StridedMemoryCostModel::EvalResult StridedMemoryCostModel::evaluateStageOps(
   bool hasSamePtrMultiStore = false;
 
   for (size_t idx = 0; idx < ops.size(); ++idx) {
-    const auto &op = ops[idx];
+    const auto &op = ops[idx].desc;
+    const double opWeight = ops[idx].extraWeight;
     const auto ev = evalSingleOpBodyUs(params, mode, op, wBase, fCompile,
                                        isCold, hasLoopAccum);
     anySimdScalar |= ev.isSimdScalar;
@@ -1475,7 +1519,7 @@ StridedMemoryCostModel::EvalResult StridedMemoryCostModel::evaluateStageOps(
     if (ev.runBytes > maxRunB)
       maxRunB = ev.runBytes;
     if (op.isStore) {
-      stTimes.push_back(ev.tIterUs);
+      stTimes.push_back(ev.tIterUs * opWeight);
       hasM1StSerial |= ev.isMode1StoreSerial;
       hasDepCopy |= op.depOnLoad;
       if (isCold) {
@@ -1513,12 +1557,12 @@ StridedMemoryCostModel::EvalResult StridedMemoryCostModel::evaluateStageOps(
       } else {
         if (op.basePointerId != 0)
           seenStPtrs.push_back(op.basePointerId);
-        l128St1 += ev.l128;
+        l128St1 += ev.l128 * opWeight;
       }
     } else {
-      ldTimes.push_back(ev.tIterUs);
-      tLdPipe1 += ev.simtLoadPipeUs;
-      l128Ld1 += ev.l128;
+      ldTimes.push_back(ev.tIterUs * opWeight);
+      tLdPipe1 += ev.simtLoadPipeUs * opWeight;
+      l128Ld1 += ev.l128 * opWeight;
       if (ev.simd1DIsb > 0.0) {
         has1DLd = true;
         minIsb1D =
@@ -1550,12 +1594,12 @@ StridedMemoryCostModel::EvalResult StridedMemoryCostModel::evaluateStageOps(
     // small flat contiguous burst (<= 0.25 us), double-buffered UB hides it
     // behind the slower strided DMA.
     const bool allStoresContig =
-        !stTimes.empty() && llvm::all_of(ops, [](const StridedOpDesc &o) {
-          return !o.isStore || o.kind == StridedOpKind::Contig;
+        !stTimes.empty() && llvm::all_of(ops, [](const WeightedOp &w) {
+          return !w.desc.isStore || w.desc.kind == StridedOpKind::Contig;
         });
     const bool allLoadsContig =
-        !ldTimes.empty() && llvm::all_of(ops, [](const StridedOpDesc &o) {
-          return o.isStore || o.kind == StridedOpKind::Contig;
+        !ldTimes.empty() && llvm::all_of(ops, [](const WeightedOp &w) {
+          return w.desc.isStore || w.desc.kind == StridedOpKind::Contig;
         });
     const bool smallHotPipelined = !isCold && kIters > 1 &&
                                    (((allStoresContig || allLoadsContig) &&

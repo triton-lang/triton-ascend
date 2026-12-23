@@ -1609,6 +1609,35 @@ TEST(SimdSimtCostModelTest, PureSimtRejectsTailOnlySuperBlockFactor) {
 }
 
 TEST(SimdSimtCostModelTest,
+     StridedMemoryExportsTailFactorPlansWhileAutoSelectsFactorOne) {
+  StageCostTable table;
+  table.profileVersion = "unit-test-profile-v1";
+  table.logicalProgramCountHint = 56;
+  table.physicalCoreCountHint = 56;
+  mlir::ascend::LogicalStageCost stage;
+  stage.id = "strided_payload";
+  for (int64_t factor : {1, 2, 4}) {
+    mlir::ascend::StageImplementationCost cost;
+    cost.implementation = {StageMode::SIMT, factor};
+    cost.totalCycles = factor == 1 ? 8.0 : 1.0;
+    cost.resources.stridedMemoryClaimed = true;
+    stage.implementations.push_back(cost);
+  }
+  table.stages = {stage};
+
+  auto routes = solveStageRoutes(table, ScopeHandoffCost{});
+  if (!routes)
+    FAIL() << llvm::toString(routes.takeError());
+  EXPECT_TRUE(routes->allSimtFactorPlans.at(1).legal);
+  ASSERT_EQ(routes->allSimtFactorPlans.count(2), 1u);
+  EXPECT_TRUE(routes->allSimtFactorPlans.at(2).legal);
+  ASSERT_EQ(routes->allSimtFactorPlans.count(4), 1u);
+  EXPECT_TRUE(routes->allSimtFactorPlans.at(4).legal);
+  // Auto route selection still honors #3085 by excluding fullGroups == 0.
+  EXPECT_EQ(routes->allSimt.routeSuperblockFactor, 1);
+}
+
+TEST(SimdSimtCostModelTest,
      OverlappingMaskedRowsUseTheirActiveWorkingSetFootprint) {
   StageCostTable table;
   table.profileVersion = "unit-test-profile-v1";

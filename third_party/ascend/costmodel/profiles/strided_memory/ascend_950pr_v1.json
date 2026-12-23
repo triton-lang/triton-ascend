@@ -183,6 +183,13 @@
       "bpt_le8_scale": 0.55,
       "cong_at56": 0.1166
     },
+    "discrete_mask_load_hot": {
+      "floor_us": 0.205,
+      "base_us": 0.095,
+      "c_act_e_lo_us": 0.020,
+      "c_act_e_hi_us": 0.017,
+      "c_l128_over_sqrtw_us": 0.0045
+    },
     "wf_reg_spill_slope": 1.15,
     "hot_scale": {
       "load": 0.50,

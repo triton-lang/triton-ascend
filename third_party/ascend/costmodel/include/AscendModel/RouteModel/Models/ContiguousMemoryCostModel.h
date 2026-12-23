@@ -246,6 +246,22 @@ public:
     double straightLineLog2fSlope = 0.18;
   };
 
+  struct DiscreteMaskParams {
+    double simdLoadVselNsPer1kElem = 24.0;
+    double simdStoreRmwColdLatNs = 635.76;
+    double simdStoreRmwColdNsPerKB = 19.70;
+    double simdStoreRmwHotLatNs = 205.0;
+    double simdStoreRmwHotNsPerKB = 23.8;
+    // Index 0 -> 1B, 1 -> 2B, 2 -> 4B.
+    std::array<double, 3> simtLoadColdNsPerActEpt = {6.0, 25.0, 42.0};
+    double simtLoadHotFloorNs = 205.0;
+    double simtLoadHotBaseNs = 95.0;
+    double simtLoadHotActELoNs = 20.0;
+    double simtLoadHotActEHiNs = 17.0;
+    double simtLoadHotL128OverSqrtWNs = 4.5;
+    double simtLoadHotCongAt56 = 0.0933;
+  };
+
   std::string version;
   std::string hardware;
   std::string contentSha256;
@@ -255,6 +271,7 @@ public:
   RooflineModeParams rooflineSimd;
   RooflineModeParams rooflineSimt;
   SuperblockParams sb;
+  DiscreteMaskParams discreteMask;
   double redFirstWaveRampNs = 1800.0;
 
   static llvm::Expected<std::shared_ptr<const ContiguousMemoryParameters>>

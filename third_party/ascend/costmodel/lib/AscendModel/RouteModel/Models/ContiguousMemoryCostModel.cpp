@@ -546,13 +546,13 @@ static double simtOpAlignPenaltyNs(const ContiguousMemoryParameters &params,
     if (!op.isStore && op.isDiscreteMask) {
       if (!isCold)
         return 0.0; // Modeled directly by unified discrete-mask SIMT Load roof.
-      static constexpr double kDiscLoadColdNsPerActEpt[3] = {6.0, 25.0, 42.0};
       const int64_t eb = std::max<int64_t>(1, (op.elementBits + 7) / 8);
       const double actEpt =
           static_cast<double>(std::max<int64_t>(1, op.bytes)) /
           (static_cast<double>(eb) * 32.0 *
            static_cast<double>(std::max<int64_t>(1, wBase)));
-      return std::max(0.0, actEpt * kDiscLoadColdNsPerActEpt[vecIdx]);
+      return std::max(
+          0.0, actEpt * params.discreteMask.simtLoadColdNsPerActEpt[vecIdx]);
     }
     double c = op.isStore ? ap.maskStoreC[vecIdx] : ap.maskLoadC[vecIdx];
     if (op.isStore) {
@@ -1410,6 +1410,33 @@ ContiguousMemoryParameters::load(llvm::StringRef path) {
     result->sb.straightLineLog2fSlope =
         getNumOr(sb, "straight_line_log2f_slope", 0.18);
   }
+  if (const auto *dm = root->getObject("discrete_mask")) {
+    auto &d = result->discreteMask;
+    d.simdLoadVselNsPer1kElem = getNumOr(dm, "simd_load_vsel_ns_per_1k_elem",
+                                         d.simdLoadVselNsPer1kElem);
+    d.simdStoreRmwColdLatNs =
+        getNumOr(dm, "simd_store_rmw_cold_lat_ns", d.simdStoreRmwColdLatNs);
+    d.simdStoreRmwColdNsPerKB = getNumOr(dm, "simd_store_rmw_cold_ns_per_kb",
+                                         d.simdStoreRmwColdNsPerKB);
+    d.simdStoreRmwHotLatNs =
+        getNumOr(dm, "simd_store_rmw_hot_lat_ns", d.simdStoreRmwHotLatNs);
+    d.simdStoreRmwHotNsPerKB =
+        getNumOr(dm, "simd_store_rmw_hot_ns_per_kb", d.simdStoreRmwHotNsPerKB);
+    parseFixedArray(dm, "simt_load_cold_ns_per_act_ept",
+                    d.simtLoadColdNsPerActEpt);
+    d.simtLoadHotFloorNs =
+        getNumOr(dm, "simt_load_hot_floor_ns", d.simtLoadHotFloorNs);
+    d.simtLoadHotBaseNs =
+        getNumOr(dm, "simt_load_hot_base_ns", d.simtLoadHotBaseNs);
+    d.simtLoadHotActELoNs =
+        getNumOr(dm, "simt_load_hot_act_e_lo_ns", d.simtLoadHotActELoNs);
+    d.simtLoadHotActEHiNs =
+        getNumOr(dm, "simt_load_hot_act_e_hi_ns", d.simtLoadHotActEHiNs);
+    d.simtLoadHotL128OverSqrtWNs = getNumOr(
+        dm, "simt_load_hot_l128_over_sqrtw_ns", d.simtLoadHotL128OverSqrtWNs);
+    d.simtLoadHotCongAt56 =
+        getNumOr(dm, "simt_load_hot_cong_at56", d.simtLoadHotCongAt56);
+  }
   result->redFirstWaveRampNs = getNumOr(root, "red_first_wave_ramp_ns", 1800.0);
   return result;
 }
@@ -1593,13 +1620,14 @@ ContiguousMemoryCostModel::evaluateStageOps(
     }
     return static_cast<double>(op.bytes);
   };
+  const auto &dm = params.discreteMask;
   auto simdDiscreteLoadVselNs = [&](const ContiguousOpDesc &l) -> double {
     if (!l.isDiscreteMask)
       return 0.0;
     const int64_t eb = std::max<int64_t>(1, (l.elementBits + 7) / 8);
     const double elems =
         static_cast<double>(l.blockBytes * factor) / static_cast<double>(eb);
-    return 24.0 * (elems / 1024.0);
+    return dm.simdLoadVselNsPer1kElem * (elems / 1024.0);
   };
   auto simtDiscreteLoadHotNs = [&](const ContiguousOpDesc &l,
                                    int64_t ga) -> double {
@@ -1613,18 +1641,23 @@ ContiguousMemoryCostModel::evaluateStageOps(
         std::ceil(static_cast<double>(l.blockBytes * factor) / 128.0);
     const double l128Eff = l128 * (0.50 + 0.50 * std::min(1.0, 2.0 * ratio));
     const double baseNs =
-        std::max(205.0, 95.0 + 20.0 * actE + 17.0 * std::max(0.0, actE - 16.0) +
-                            4.5 * l128Eff / std::sqrt(std::max(1.0, rEff)));
+        std::max(dm.simtLoadHotFloorNs,
+                 dm.simtLoadHotBaseNs + dm.simtLoadHotActELoNs * actE +
+                     dm.simtLoadHotActEHiNs * std::max(0.0, actE - 16.0) +
+                     dm.simtLoadHotL128OverSqrtWNs * l128Eff /
+                         std::sqrt(std::max(1.0, rEff)));
     const double cong =
         1.0 +
-        0.0933 *
+        dm.simtLoadHotCongAt56 *
             std::min(1.0,
                      static_cast<double>(std::max<int64_t>(0, ga - 1)) / 55.0);
     return baseNs * cong;
   };
   auto simdDiscreteStoreRmwNs = [&](const ContiguousOpDesc &s) -> double {
     const double payKB = static_cast<double>(s.blockBytes * factor) / 1024.0;
-    return isCold ? (635.76 + 19.70 * payKB) : (205.0 + 23.8 * payKB);
+    return isCold
+               ? (dm.simdStoreRmwColdLatNs + dm.simdStoreRmwColdNsPerKB * payKB)
+               : (dm.simdStoreRmwHotLatNs + dm.simdStoreRmwHotNsPerKB * payKB);
   };
 
   double rBytesCore = 0.0, wBytesCore = 0.0, maxOpBytesCore = 0.0;

@@ -213,6 +213,18 @@ def _scalar(value, semantic, dtype=None):
     return result.handle
 
 
+def _init_condition(value, initialize, semantic):
+    value = _unwrap_if_constexpr(value)
+    if value is None:
+        return None
+    if not initialize:
+        raise ValueError("init_condition requires init_out_buffer=True")
+    value = semantic.to_tensor(value)
+    if value.shape or not value.dtype.is_bool():
+        raise TypeError("init_condition must be a boolean scalar")
+    return value.handle
+
+
 def _unit_flag_args(control, group_id):
     """Unwrap static inputs; native op builders encode the HIVM attributes."""
     control = _unwrap_if_constexpr(control)
@@ -226,15 +238,34 @@ def _unit_flag_args(control, group_id):
     return control, group_id
 
 
+class PadMode(Enum):
+    """Native GM-to-UB padding mode."""
+
+    PadValue = "PadValue"
+
+
 @dataclass(frozen=True)
 class LoadGM2UBParams:
-    """Cache configuration for :func:`load_gm_to_ub`.
+    """Cache, padding and destination initialization for :func:`load_gm_to_ub`.
 
     :param l2_cache_ctrl: Compile-time L2 cache control, one of the
         ``tla.LoadL2CachePolicy`` members. ``None`` selects ``NORMAL_FV``.
     :type l2_cache_ctrl: tla.LoadL2CachePolicy or None
+    ``pad_mode=PadMode.PadValue`` requires ``pad_value``, converted to the
+    destination element type. Padding counts are nonnegative integer scalar
+    operands. ``init_out_buffer`` is a compile-time bool. With initialization
+    enabled, ``init_condition`` optionally supplies a boolean scalar guarding
+    only initialization, not the transfer. The native backend chooses the
+    allocation, marked page or pipeline slot to initialize. DMA padding and
+    initialization retain native HIVM semantics, including destination offsets.
     """
     l2_cache_ctrl: LoadL2CachePolicy = None
+    pad_mode: PadMode = None
+    pad_value: object = None
+    left_padding_num: object = None
+    right_padding_num: object = None
+    init_out_buffer: bool = False
+    init_condition: object = None
 
 
 @dataclass(frozen=True)
@@ -263,9 +294,19 @@ class LoadGM2L1Params:
     :type l2_cache_ctrl: int or None
     :param mode: Compile-time GM-to-L1 transfer mode. Only ND-to-NZ is supported.
     :type mode: LoadGM2L1Mode
+    :param init_out_buffer: Initialize the native destination allocation before
+        transfer. The backend selects a marked page or active pipeline slot
+        when applicable. This does not restrict the transfer to the fill condition.
+    :type init_out_buffer: compile-time bool
+    :param pad_value: Scalar fill value converted to the destination dtype;
+        required exactly when initialization is enabled.
+    :param init_condition: Optional boolean scalar guarding initialization only.
     """
     l2_cache_ctrl: int = None
     mode: LoadGM2L1Mode = LoadGM2L1Mode.ENABLE_ND2NZ
+    init_out_buffer: bool = False
+    pad_value: object = None
+    init_condition: object = None
 
 
 @dataclass(frozen=True)
@@ -516,7 +557,26 @@ def load_gm_to_ub(src, dst, params=None, _semantic=None):
         l2_cache_ctrl = LoadL2CachePolicy.NORMAL_FV
     if not isinstance(l2_cache_ctrl, LoadL2CachePolicy):
         raise TypeError("l2_cache_ctrl must be a tla.LoadL2CachePolicy or None")
-    _semantic.builder.create_tla_load(src.handle, dst.handle, l2_cache_ctrl.value)
+    mode = _unwrap_if_constexpr(p.pad_mode)
+    if mode is not None and not isinstance(mode, PadMode):
+        raise TypeError("pad_mode must be a tla.PadMode or None")
+    initialize = _boolean(p.init_out_buffer, "init_out_buffer")
+    value = _unwrap_if_constexpr(p.pad_value)
+    if (mode is None) != (value is None):
+        raise ValueError("PadValue mode and pad_value must be specified together")
+    if initialize and value is None:
+        raise ValueError("init_out_buffer requires pad_value and PadValue mode")
+    condition = _init_condition(p.init_condition, initialize, _semantic)
+    for name in ("left_padding_num", "right_padding_num"):
+        count = _unwrap_if_constexpr(getattr(p, name))
+        if count is not None and isinstance(count, (int, float)) and (type(count) is not int or count < 0):
+            raise ValueError(f"{name} must be a nonnegative integer scalar")
+    _semantic.builder.create_tla_load(
+        src.handle, dst.handle, l2_cache_ctrl.value,
+        mode.value if mode is not None else None,
+        _scalar(value, _semantic, dst.dtype),
+        _scalar(p.left_padding_num, _semantic),
+        _scalar(p.right_padding_num, _semantic), initialize, condition)
 
 
 @builtin
@@ -592,7 +652,14 @@ def load_gm_to_l1(src, dst, params=None, _semantic=None):
         if not 0 <= cache <= 4:
             raise ValueError("l2_cache_ctrl must be between 0 and 4")
         attrs["l2_cache_mode"] = _semantic.builder.get_int32_attr(cache)
-    _semantic.builder.create_tla_nd2nz(src.handle, dst.handle, attrs)
+    initialize = _boolean(p.init_out_buffer, "init_out_buffer")
+    value = _unwrap_if_constexpr(p.pad_value)
+    if initialize != (value is not None):
+        raise ValueError("ND2NZ initialization requires init_out_buffer=True and pad_value together")
+    condition = _init_condition(p.init_condition, initialize, _semantic)
+    _semantic.builder.create_tla_nd2nz(
+        src.handle, dst.handle, attrs, initialize,
+        _scalar(value, _semantic, dst.dtype), condition)
 
 
 @builtin

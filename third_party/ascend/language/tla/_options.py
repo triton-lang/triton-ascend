@@ -36,8 +36,10 @@ def normalize_extra_options(value):
 _INTRA = "disable-hivm-auto-inject-sync"
 _CROSS = "disable-auto-inject-block-sync"
 _PIPELINE_MODE = "tla.pipeline"
+_ORDERED_PIPELINE = "tla.ordered_pipeline"
 _PRELOAD_LOOP = "hivm.cv_pipelined_loop"
 _PRELOAD_OPTION = "enable-tla-cv-pipelining"
+_SCHEDULE_OPTION = "enable-tla-schedule"
 
 
 def _flag_override(flag, argv):
@@ -50,6 +52,10 @@ def _flag_override(flag, argv):
 
 def preload_override(argv):
     return _flag_override(_PRELOAD_OPTION, argv)
+
+
+def schedule_override(argv):
+    return _flag_override(_SCHEDULE_OPTION, argv)
 
 
 def infer_sync_options(features, disable_block_sync, argv):

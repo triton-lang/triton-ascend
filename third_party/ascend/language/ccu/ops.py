@@ -1,0 +1,463 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+# THE SOFTWARE.
+"""Native customer-facing PyTorch / Triton-Ascend IO-Die CCU operators.
+
+Provides ergonomic functional ops (``all_gather``, ``reduce_scatter``, ``all_reduce``,
+``all_to_all``, ``allgather_matmul``, ``matmul_reduce_scatter``, ``moe_shared_expert_overlap``)
+on standard ``torch.npu`` tensors with ``0`` AIV/UB usage and ``0`` ``aclshmem`` dependency,
+and registers ``torch.ops.triton_ccu.*`` custom ops with ``FakeTensor`` shape inference for
+``torch.compile`` compatibility.
+"""
+
+from __future__ import annotations
+
+from typing import Callable
+import torch
+import torch.distributed as dist
+
+from .collectives import (
+    ccu_all_gather_into_tensor,
+    ccu_all_reduce,
+    ccu_all_to_all_reduce,
+    ccu_all_to_all_single,
+    ccu_all_to_all_v_gm,
+    ccu_reduce_scatter_tensor,
+)
+from .context import CcuContext
+
+
+def _cached_row_slice(buf: torch.Tensor, r0: int, r1: int) -> torch.Tensor:
+    """Return a persistent contiguous row-slice view cached on ``buf`` so ``_ccu_peer_handles`` stays warm."""
+    ptr = int(buf.data_ptr())
+    cached = getattr(buf, "_ccu_row_slice", None)
+    if cached is not None and cached[0] == ptr and cached[1] == r0 and cached[2] == r1:
+        return cached[3]
+    view = buf[r0:r1]
+    setattr(buf, "_ccu_row_slice", (ptr, r0, r1, view))
+    return view
+
+
+def _is_default_world_group(group: dist.ProcessGroup | None) -> bool:
+    return group is None or (dist.is_initialized() and group is dist.group.WORLD)
+
+
+def _all_gather_impl(input: torch.Tensor, group: dist.ProcessGroup | None = None) -> torch.Tensor:
+    x = input if input.is_contiguous() else input.contiguous()
+    ctx = CcuContext.get(group)
+    out = torch.empty((ctx.world_size * x.shape[0], *x.shape[1:]), dtype=x.dtype, device=x.device)
+    ccu_all_gather_into_tensor(out, x, group=group, async_op=False)
+    return out
+
+
+def _reduce_scatter_impl(input: torch.Tensor, group: dist.ProcessGroup | None = None) -> torch.Tensor:
+    x = input if input.is_contiguous() else input.contiguous()
+    ctx = CcuContext.get(group)
+    if x.shape[0] % ctx.world_size != 0:
+        raise ValueError(f"input.shape[0] ({x.shape[0]}) must be divisible by world_size ({ctx.world_size})")
+    out = torch.empty((x.shape[0] // ctx.world_size, *x.shape[1:]), dtype=x.dtype, device=x.device)
+    ccu_reduce_scatter_tensor(out, x, group=group, async_op=False)
+    return out
+
+
+def _all_reduce_impl(input: torch.Tensor, group: dist.ProcessGroup | None = None) -> torch.Tensor:
+    x = input if input.is_contiguous() else input.contiguous()
+    out = torch.empty_like(x)
+    ccu_all_reduce(out, x, group=group, async_op=False)
+    return out
+
+
+def _all_to_all_impl(
+    input: torch.Tensor,
+    output_split_sizes: list[int] | None = None,
+    input_split_sizes: list[int] | None = None,
+    group: dist.ProcessGroup | None = None,
+) -> torch.Tensor:
+    x = input if input.is_contiguous() else input.contiguous()
+    out_rows = x.shape[0] if output_split_sizes is None else sum(int(s) for s in output_split_sizes)
+    out = torch.empty((out_rows, *x.shape[1:]), dtype=x.dtype, device=x.device)
+    ccu_all_to_all_single(
+        out,
+        x,
+        output_split_sizes=output_split_sizes,
+        input_split_sizes=input_split_sizes,
+        group=group,
+        async_op=False,
+    )
+    return out
+
+
+def dual_stream_overlap(
+    compute_fn: Callable[[], torch.Tensor],
+    comm_fn: Callable[[], object],
+) -> torch.Tensor:
+    """Run ``comm_fn`` (an ``async_op=True`` CCU collective) concurrently with full-chip ``compute_fn``."""
+    work = comm_fn()
+    comp_out = compute_fn()
+    if work is not None and hasattr(work, "wait"):
+        work.wait(torch.npu.current_stream())
+    return comp_out
+
+
+def _allgather_matmul_impl(
+    x_local: torch.Tensor,
+    weight: torch.Tensor,
+    ag_buffer: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
+    group: dist.ProcessGroup | None = None,
+) -> torch.Tensor:
+    x = x_local if x_local.is_contiguous() else x_local.contiguous()
+    ctx = CcuContext.get(group)
+    w = ctx.world_size
+    rank = ctx.rank
+    m_local, k = x.shape
+    _, n = weight.shape
+
+    if ag_buffer is None:
+        ag_buffer = ctx.get_workspace("ag_mm_buf", (w * m_local, k), x.dtype)
+    if out is None:
+        out = torch.empty((w * m_local, n), dtype=x.dtype, device=x.device)
+
+    if 2 * m_local * k * n < 50_000_000_000:
+        ccu_all_gather_into_tensor(
+            ag_buffer,
+            x,
+            group=group,
+            async_op=False,
+            include_self=True,
+            cache_handles=True,
+        )
+        torch.matmul(ag_buffer, weight, out=out)
+        return out
+
+    work = ccu_all_gather_into_tensor(
+        ag_buffer,
+        x,
+        group=group,
+        async_op=True,
+        include_self=False,
+        cache_handles=True,
+    )
+    torch.matmul(x, weight, out=out[rank * m_local:(rank + 1) * m_local])
+    assert work is not None
+    work.wait()
+
+    if rank > 0:
+        torch.matmul(ag_buffer[:rank * m_local], weight, out=out[:rank * m_local])
+    if rank + 1 < w:
+        torch.matmul(ag_buffer[(rank + 1) * m_local:], weight, out=out[(rank + 1) * m_local:])
+    return out
+
+
+def _matmul_reduce_scatter_impl(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    gemm_buffer: torch.Tensor | None = None,
+    rs_output: torch.Tensor | None = None,
+    num_chunks: int | None = None,
+    group: dist.ProcessGroup | None = None,
+) -> torch.Tensor:
+    x_c = x if x.is_contiguous() else x.contiguous()
+    ctx = CcuContext.get(group)
+    w = ctx.world_size
+    rank = ctx.rank
+    m_total, k = x_c.shape
+    _, n = weight.shape
+    if m_total % w != 0:
+        raise ValueError(f"x.shape[0] ({m_total}) must be divisible by world_size ({w})")
+    m_shard = m_total // w
+
+    if num_chunks is None or num_chunks <= 0:
+        total_flops = 2 * m_total * k * n
+        total_out_bytes = m_total * n * x_c.element_size()
+        if total_flops >= 1_000_000_000_000 and total_out_bytes >= 64 * 1024 * 1024 and n >= 1024:
+            chunks = 4
+        elif total_flops >= 300_000_000_000 and total_out_bytes >= 16 * 1024 * 1024 and n >= 512:
+            chunks = 2
+        else:
+            chunks = 1
+    else:
+        chunks = max(1, int(num_chunks))
+
+    if chunks > 1:
+        panel_n = ((n // chunks + 127) // 128) * 128
+        if panel_n <= 0 or panel_n >= n:
+            chunks = 1
+
+    if chunks == 1:
+        if gemm_buffer is None:
+            gemm_buffer = ctx.get_workspace("mm_rs_full", (m_total, n), x_c.dtype)
+        torch.matmul(x_c, weight, out=gemm_buffer)
+        if rs_output is not None:
+            ccu_reduce_scatter_tensor(rs_output, gemm_buffer, group=group, async_op=False, cache_handles=True)
+            return rs_output
+        local_inbox = _cached_row_slice(gemm_buffer, rank * m_shard, (rank + 1) * m_shard)
+        ccu_reduce_scatter_tensor(local_inbox, gemm_buffer, group=group, async_op=False, cache_handles=True)
+        return local_inbox.clone()
+
+    if rs_output is None:
+        rs_output = torch.empty((m_shard, n), dtype=x_c.dtype, device=x_c.device)
+
+    spans: list[tuple[int, int]] = []
+    col = 0
+    while col < n:
+        nxt = min(n, col + panel_n)
+        spans.append((col, nxt))
+        col = nxt
+
+    gemm_panels = [
+        ctx.get_workspace(f"mm_rs_gp_{i}_{c1 - c0}", (m_total, c1 - c0), x_c.dtype) for i, (c0, c1) in enumerate(spans)
+    ]
+    inbox_views = [_cached_row_slice(gp, rank * m_shard, (rank + 1) * m_shard) for gp in gemm_panels]
+
+    prev_work = None
+    prev_idx = -1
+    for i, (c0, c1) in enumerate(spans):
+        torch.matmul(x_c, weight[:, c0:c1], out=gemm_panels[i])
+        if prev_work is not None:
+            prev_work.wait()
+            pc0, pc1 = spans[prev_idx]
+            rs_output[:, pc0:pc1].copy_(inbox_views[prev_idx])
+        prev_work = ccu_reduce_scatter_tensor(
+            inbox_views[i],
+            gemm_panels[i],
+            group=group,
+            async_op=True,
+            cache_handles=True,
+        )
+        prev_idx = i
+
+    if prev_work is not None:
+        prev_work.wait()
+        pc0, pc1 = spans[prev_idx]
+        rs_output[:, pc0:pc1].copy_(inbox_views[prev_idx])
+    return rs_output
+
+
+def moe_shared_expert_overlap(
+    shared_expert_fn: Callable[[], torch.Tensor],
+    routed_send: torch.Tensor,
+    routed_recv: torch.Tensor,
+    gm_descriptor: torch.Tensor | None = None,
+    combine_reduce: bool = False,
+    group: dist.ProcessGroup | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Overlap a full-chip Shared-Expert (or MLA) compute pass with ``0-AIV`` CCU MoE communication."""
+    if combine_reduce:
+        ctx = CcuContext.get(group)
+        expected_shape = (ctx.world_size, *routed_recv.shape)
+        peer_inputs = (routed_send
+                       if tuple(routed_send.shape) == expected_shape else routed_send.reshape(expected_shape))
+        work = ccu_all_to_all_reduce(routed_recv, peer_inputs, group=group, async_op=True)
+    elif gm_descriptor is not None:
+        work = ccu_all_to_all_v_gm(routed_recv, routed_send, gm_descriptor, group=group, async_op=True)
+    else:
+        work = ccu_all_to_all_single(routed_recv, routed_send, group=group, async_op=True)
+
+    shared_out = shared_expert_fn()
+    assert work is not None
+    work.wait()
+    return shared_out, routed_recv
+
+
+# Register PyTorch custom ops (`torch.ops.triton_ccu.*`) with FakeTensor shape inference
+_HAS_TORCH_CUSTOM_OP = hasattr(getattr(torch, "library", None), "custom_op")
+
+if _HAS_TORCH_CUSTOM_OP:
+
+    @torch.library.custom_op("triton_ccu::all_gather", mutates_args=())
+    def _torch_op_all_gather(x: torch.Tensor, world_size: int) -> torch.Tensor:
+        return _all_gather_impl(x, group=None)
+
+    @_torch_op_all_gather.register_fake
+    def _(x: torch.Tensor, world_size: int) -> torch.Tensor:
+        return x.new_empty((int(world_size) * x.shape[0], *x.shape[1:]))
+
+    @torch.library.custom_op("triton_ccu::reduce_scatter", mutates_args=())
+    def _torch_op_reduce_scatter(x: torch.Tensor, world_size: int) -> torch.Tensor:
+        return _reduce_scatter_impl(x, group=None)
+
+    @_torch_op_reduce_scatter.register_fake
+    def _(x: torch.Tensor, world_size: int) -> torch.Tensor:
+        w = int(world_size)
+        if x.shape[0] % w != 0:
+            raise ValueError(f"input.shape[0] ({x.shape[0]}) must be divisible by world_size ({w})")
+        return x.new_empty((x.shape[0] // w, *x.shape[1:]))
+
+    @torch.library.custom_op("triton_ccu::all_reduce", mutates_args=())
+    def _torch_op_all_reduce(x: torch.Tensor) -> torch.Tensor:
+        return _all_reduce_impl(x, group=None)
+
+    @_torch_op_all_reduce.register_fake
+    def _(x: torch.Tensor) -> torch.Tensor:
+        return x.new_empty(x.shape)
+
+    @torch.library.custom_op("triton_ccu::all_to_all", mutates_args=())
+    def _torch_op_all_to_all(x: torch.Tensor, world_size: int) -> torch.Tensor:
+        return _all_to_all_impl(x, group=None)
+
+    @_torch_op_all_to_all.register_fake
+    def _(x: torch.Tensor, world_size: int) -> torch.Tensor:
+        w = int(world_size)
+        if x.shape[0] % w != 0:
+            raise ValueError(f"input.shape[0] ({x.shape[0]}) must be divisible by world_size ({w})")
+        return x.new_empty(x.shape)
+
+    @torch.library.custom_op("triton_ccu::allgather_matmul", mutates_args=())
+    def _torch_op_allgather_matmul(x_local: torch.Tensor, weight: torch.Tensor, world_size: int) -> torch.Tensor:
+        return _allgather_matmul_impl(x_local, weight, group=None)
+
+    @_torch_op_allgather_matmul.register_fake
+    def _(x_local: torch.Tensor, weight: torch.Tensor, world_size: int) -> torch.Tensor:
+        return x_local.new_empty((int(world_size) * x_local.shape[0], weight.shape[1]))
+
+    @torch.library.custom_op("triton_ccu::matmul_reduce_scatter", mutates_args=())
+    def _torch_op_matmul_reduce_scatter(
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        world_size: int,
+        num_chunks: int = 0,
+    ) -> torch.Tensor:
+        return _matmul_reduce_scatter_impl(x, weight, num_chunks=(None if num_chunks <= 0 else num_chunks), group=None)
+
+    @_torch_op_matmul_reduce_scatter.register_fake
+    def _(
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        world_size: int,
+        num_chunks: int = 0,
+    ) -> torch.Tensor:
+        w = int(world_size)
+        if x.shape[0] % w != 0:
+            raise ValueError(f"x.shape[0] ({x.shape[0]}) must be divisible by world_size ({w})")
+        return x.new_empty((x.shape[0] // w, weight.shape[1]))
+
+
+def all_gather(input: torch.Tensor, group: dist.ProcessGroup | None = None) -> torch.Tensor:
+    """Functional ``0-AIV`` IO-Die CCU ``AllGather`` returning ``[world_size * M, ...]``."""
+    if _HAS_TORCH_CUSTOM_OP and _is_default_world_group(group):
+        return torch.ops.triton_ccu.all_gather(input, dist.get_world_size())
+    return _all_gather_impl(input, group=group)
+
+
+def reduce_scatter(input: torch.Tensor, group: dist.ProcessGroup | None = None) -> torch.Tensor:
+    """Functional ``0-AIV`` IO-Die CCU hardware ``WriteReduce`` ``ReduceScatter`` (``FP16``/``BF16``/``FP32``)."""
+    if _HAS_TORCH_CUSTOM_OP and _is_default_world_group(group):
+        return torch.ops.triton_ccu.reduce_scatter(input, dist.get_world_size())
+    return _reduce_scatter_impl(input, group=group)
+
+
+def all_reduce(input: torch.Tensor, group: dist.ProcessGroup | None = None) -> torch.Tensor:
+    """Functional ``0-AIV`` IO-Die CCU ``AllReduce`` (``FP16``/``BF16``/``FP32`` ``SUM``)."""
+    if _HAS_TORCH_CUSTOM_OP and _is_default_world_group(group):
+        return torch.ops.triton_ccu.all_reduce(input)
+    return _all_reduce_impl(input, group=group)
+
+
+def all_to_all(
+    input: torch.Tensor,
+    output_split_sizes: list[int] | None = None,
+    input_split_sizes: list[int] | None = None,
+    group: dist.ProcessGroup | None = None,
+) -> torch.Tensor:
+    """Functional ``0-AIV`` IO-Die CCU ``AllToAll`` supporting uniform and variable splits."""
+    if (_HAS_TORCH_CUSTOM_OP and _is_default_world_group(group) and output_split_sizes is None
+            and input_split_sizes is None):
+        return torch.ops.triton_ccu.all_to_all(input, dist.get_world_size())
+    return _all_to_all_impl(
+        input,
+        output_split_sizes=output_split_sizes,
+        input_split_sizes=input_split_sizes,
+        group=group,
+    )
+
+
+def all_to_all_v_gm(
+    input: torch.Tensor,
+    output_rows: int,
+    gm_descriptor: torch.Tensor,
+    group: dist.ProcessGroup | None = None,
+) -> torch.Tensor:
+    """Functional zero-D2H dynamic MoE ``AllToAll-V`` reading ``[3, world_size]`` byte descriptors from NPU GM."""
+    x = input if input.is_contiguous() else input.contiguous()
+    out = torch.empty((int(output_rows), *x.shape[1:]), dtype=x.dtype, device=x.device)
+    ccu_all_to_all_v_gm(out, x, gm_descriptor, group=group, async_op=False)
+    return out
+
+
+def all_to_all_reduce(
+    peer_inputs: torch.Tensor,
+    group: dist.ProcessGroup | None = None,
+) -> torch.Tensor:
+    """Functional ``0-AIV`` MoE Combine via IO-Die hardware ``WriteReduce`` on ``[world_size, *out_shape]``."""
+    x = peer_inputs if peer_inputs.is_contiguous() else peer_inputs.contiguous()
+    out = torch.empty(x.shape[1:], dtype=x.dtype, device=x.device)
+    ccu_all_to_all_reduce(out, x, group=group, async_op=False)
+    return out
+
+
+def allgather_matmul(
+    x_local: torch.Tensor,
+    weight: torch.Tensor,
+    ag_buffer: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
+    group: dist.ProcessGroup | None = None,
+) -> torch.Tensor:
+    """Overlap ``0-AIV`` CCU ``AllGather`` of remote shards with full-chip local-shard ``GEMM``."""
+    if _HAS_TORCH_CUSTOM_OP and _is_default_world_group(group) and ag_buffer is None and out is None:
+        return torch.ops.triton_ccu.allgather_matmul(x_local, weight, dist.get_world_size())
+    return _allgather_matmul_impl(x_local, weight, ag_buffer=ag_buffer, out=out, group=group)
+
+
+def matmul_reduce_scatter(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    gemm_buffer: torch.Tensor | None = None,
+    rs_output: torch.Tensor | None = None,
+    num_chunks: int | None = None,
+    group: dist.ProcessGroup | None = None,
+) -> torch.Tensor:
+    """N-chunked pipeline overlapping full-M ``GEMM`` with all-port ``0-AIV`` ``CCU WriteReduce``."""
+    if _HAS_TORCH_CUSTOM_OP and _is_default_world_group(group) and gemm_buffer is None and rs_output is None:
+        return torch.ops.triton_ccu.matmul_reduce_scatter(
+            x,
+            weight,
+            dist.get_world_size(),
+            0 if num_chunks is None else int(num_chunks),
+        )
+    return _matmul_reduce_scatter_impl(
+        x,
+        weight,
+        gemm_buffer=gemm_buffer,
+        rs_output=rs_output,
+        num_chunks=num_chunks,
+        group=group,
+    )
+
+
+def register_torch_ops() -> bool:
+    """Ensure ``torch.ops.triton_ccu.*`` custom ops are registered; returns True if available."""
+    return bool(_HAS_TORCH_CUSTOM_OP)
+
+
+# Backward-compatible aliases matching triton_dist.layers.ascend.ccu_gemm_overlap
+ccu_dual_stream_overlap = dual_stream_overlap
+ccu_chunked_allgather_matmul = allgather_matmul
+ccu_chunked_matmul_reduce_scatter = matmul_reduce_scatter
+ccu_moe_shared_expert_overlap = moe_shared_expert_overlap

@@ -747,12 +747,12 @@ def _build_setup_kwargs(mod, kwargs):
     # install_requires
     kwargs["install_requires"] = _get_install_requirements()
 
-    # package_data for distributed
+    # package_data for ccu C++ runtime source and optional distributed package
     package_data = dict(kwargs.get("package_data") or {})
+    package_data["triton.language.extra.ccu"] = ["csrc/*.cpp", "*.md"]
     if mod.check_env_flag("TRITON_BUILD_TD", "OFF"):
         package_data["triton_dist"] = ["*.py", "*.pyi"]
-    if package_data:
-        kwargs["package_data"] = package_data
+    kwargs["package_data"] = package_data
 
     cmdclass = dict(kwargs.get("cmdclass") or {})
     cmdclass["bdist_wheel"] = mod.BuildWheel

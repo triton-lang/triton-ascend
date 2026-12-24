@@ -80,7 +80,7 @@ from .alloc import alloc, reinterpret
 from .atomic import atomic_cas, atomic_xchg, atomic_add, atomic_max, atomic_min
 from .fill import fill
 from .sort import vbs32, merge_sort, sort_pairs
-from .buffer_ops import vgather, vcumsum, vcumprod
+from .buffer_ops import vgather, vcumsum, vcumprod, indirect_load, indirect_store, bitcast_view, vshr
 from .stride import stride_load, stride_store
 from .dma import (
     LoadL2CachePolicy,
@@ -167,6 +167,7 @@ __all__ = [
     "atomic_add",
     "atomic_max",
     "atomic_min",
+    "indirect_load", "indirect_store", "bitcast_view", "vshr",
     # scalar dtypes (shared with triton.language)
     "bfloat16",
     "dtype",

@@ -243,7 +243,8 @@ def reshape(src, shape, _semantic=None):
     if numel != _numel(src.shape):
         raise ValueError(f"tla.reshape element count mismatch: "
                          f"{src.shape} -> {sizes}")
-    if src.strides != _row_major_strides(src.shape):
+    if any(dim != 1 and stride != expected
+           for dim, stride, expected in zip(src.shape, src.strides, _row_major_strides(src.shape))):
         raise ValueError("tla.reshape requires a contiguous row-major buffer; "
                          "use tla.subview for strided tiles")
     if sizes == src.shape:

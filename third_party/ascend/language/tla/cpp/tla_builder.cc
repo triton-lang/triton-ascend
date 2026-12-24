@@ -485,8 +485,14 @@ void checkDmaBuffers(Value src, Value dst) {
 // A reshape or zero-offset subview can hide an in-place update from Python.
 void checkBufferOutput(Value dst, ValueRange inputs) {
   auto base = [](Value value) {
-    while (auto view = value.getDefiningOp<ViewLikeOpInterface>())
-      value = view.getViewSource();
+    while (true) {
+      if (auto view = value.getDefiningOp<ViewLikeOpInterface>())
+        value = view.getViewSource();
+      else if (auto bits = value.getDefiningOp<hivm::BitcastOp>())
+        value = bits.getSrc();
+      else
+        break;
+    }
     return value;
   };
   Value output = base(dst);
@@ -637,7 +643,8 @@ TLAKernelFeatures getTLAKernelFeatures(ModuleOp module) {
   }
   module.walk([&](Operation *op) {
     bool bufferTemplate =
-        isa<hivm::StrideLoadOp, hivm::StrideStoreOp, hivm::VGatherOp>(op);
+        isa<hivm::StrideLoadOp, hivm::StrideStoreOp, hivm::VGatherOp,
+            hivm::IndirectLoadOp, hivm::IndirectStoreOp>(op);
     // Only the 1D sum uses a SIMT template. Higher-rank sums and products
     // still require Ascend950, but keep the SIMD launch mode.
     bool scan = isa<hivm::VCumsumOp, hivm::VCumprodOp>(op);
@@ -1641,6 +1648,10 @@ void init_tla_builder(py::module &&m) {
                                 srcTy.getElementType().getIntOrFloatBitWidth();
             auto outVecTy = VectorType::get(
                 {totalBits / outElemTy.getIntOrFloatBitWidth()}, outElemTy);
+            if ((kind == "s2f" || kind == "u2f") &&
+                srcTy.getElementType().isInteger(64) && outElemTy.isF32()) {
+              outVecTy = VectorType::get(srcTy.getShape(), outElemTy);
+            }
             Value result;
             if (kind == "truncf") {
               // vtruncf narrows keeping the total register bits: f32 (64) ->
@@ -1860,6 +1871,35 @@ void init_tla_builder(py::module &&m) {
                  .getResult(0);
            })
       .def("create_tla_atomic", &createScalarAtomic)
+      .def("create_tla_indexed_base",
+           [](TLABuilder &self, Value pointer, Type type) -> Value {
+             auto op = self.create<UnrealizedConversionCastOp>(TypeRange{type}, ValueRange{pointer});
+             op->setAttr("tla.gm_view", self.getBuilder().getUnitAttr());
+             return op.getResult(0);
+           })
+      .def("create_tla_indirect_load",
+           [](TLABuilder &self, Value src, Value offsets, Value dst,
+              std::optional<Value> mask, std::optional<Value> other, bool isVolatile) {
+             self.create<hivm::IndirectLoadOp>(
+                 TypeRange{}, src, offsets, dst, mask.value_or(Value{}),
+                 other.value_or(Value{}), self.getBuilder().getBoolAttr(isVolatile));
+           })
+      .def("create_tla_indirect_store",
+           [](TLABuilder &self, Value src, Value offsets, Value dst,
+              std::optional<Value> mask) {
+             self.create<hivm::IndirectStoreOp>(dst, offsets, src, mask.value_or(Value{}));
+           })
+      .def("create_tla_bitcast_view",
+           [](TLABuilder &self, Value src, Type result) -> Value {
+             return self.create<hivm::BitcastOp>(result, src).getResult();
+           })
+      .def("create_tla_vshr",
+           [](TLABuilder &self, Value src, Value shift, Value dst, bool isSigned, bool round) {
+             auto &builder = self.getBuilder();
+             self.create<hivm::VShROp>(TypeRange{}, ValueRange{src, shift}, ValueRange{dst},
+                                      builder.getBoolAttr(isSigned), builder.getBoolAttr(round),
+                                      DenseI64ArrayAttr{}, DenseI64ArrayAttr{});
+           })
       .def("create_tla_load_scalar",
            [](TLABuilder &self, Value source, bool bypassDCache) -> Value {
              auto indices = zeroIndices(self, source);
@@ -2125,7 +2165,8 @@ void init_tla_builder(py::module &&m) {
             }
             auto op = self.create<hivm::LoadOp>(
                 TypeRange{}, src, dst, mode, padValue.value_or(Value{}),
-                leftPadding.value_or(Value{}), rightPadding.value_or(Value{}));
+                dmaIndexOperand(self, leftPadding.value_or(Value{})),
+                dmaIndexOperand(self, rightPadding.value_or(Value{})));
             if (initialize) {
               op.setInitOutBuffer(true);
             }

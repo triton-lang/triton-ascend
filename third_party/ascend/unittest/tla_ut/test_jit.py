@@ -285,8 +285,8 @@ def test_sync_ownership_rejects_conflicting_options(compiler_argv):
     jit = tla.jit(_sync_kernel)
     with pytest.raises(triton.TritonError, match="cannot combine handwritten and automatic intra-core"):
         jit.warmup("pipe", None, False, grid=(1, ), npuir_extra_options=["--disable-hivm-auto-inject-sync=false"])
-    with pytest.raises(triton.TritonError, match="requires handwritten cross-core"):
-        jit.warmup("", None, False, grid=(1, ), disable_auto_inject_block_sync=False)
+    with pytest.raises(triton.TritonError, match="cannot combine handwritten and automatic cross-core"):
+        jit.warmup("", tla.sync.MODE.BLOCK, False, grid=(1, ), disable_auto_inject_block_sync=False)
     assert not compiler_argv
     with pytest.raises(triton.TritonError, match="cannot combine handwritten and automatic intra-core"):
         jit.warmup(

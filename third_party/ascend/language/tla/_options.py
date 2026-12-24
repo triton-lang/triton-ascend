@@ -73,8 +73,8 @@ def infer_sync_options(features, disable_block_sync, argv):
                          "intra-core synchronization and the auto-sync disable flag")
     if manual_intra and intra is False:
         raise ValueError("TLA cannot combine handwritten and automatic intra-core synchronization")
-    if cross is False:
-        raise ValueError("TLA requires handwritten cross-core synchronization outside tla.pipeline")
+    if cross is False and (features.has_cross_core_sync or features.has_unit_flag):
+        raise ValueError("TLA cannot combine handwritten and automatic cross-core synchronization")
 
     flags = []
     if manual_intra and intra is None:

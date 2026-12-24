@@ -22,8 +22,10 @@
 
 #include "TritonToStructured/CannonicalizerConverter.h"
 
+#include <algorithm>
 #include <cassert>
 #include <numeric>
+#include <optional>
 #include <type_traits>
 
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
@@ -44,10 +46,12 @@
 #include "mlir/IR/Location.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/IR/OpDefinition.h"
+#include "mlir/IR/TypeUtilities.h"
 #include "mlir/IR/Value.h"
 #include "mlir/Support/LLVM.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 
+#include "llvm/ADT/APInt.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/SmallVectorExtras.h"
@@ -60,6 +64,7 @@
 
 #include "llvm/Support/Debug.h"
 
+#include "TritonControlFlowOpt/ControlFlowRewrite.h"
 #include "TritonToStructured/PtrAnalysis.h"
 #include "TritonToStructured/TritonToStructuredPass.h"
 #include "Utils/InterleaveOptimization.h"
@@ -2795,6 +2800,496 @@ IfYieldAddHoistConverter::matchAndRewrite(scf::IfOp ifOp,
 
   rewriter.replaceOp(ifOp, finalResults);
   return success();
+}
+
+namespace {
+
+struct DivRemMatch {
+  Value dividend;
+  Type wideType;
+  bool isSigned = true;
+  bool needsExt = false;
+};
+
+static std::optional<llvm::APInt> getSplatIntConstant(Value v) {
+  while (auto splat = v.getDefiningOp<triton::SplatOp>())
+    v = splat.getSrc();
+
+  auto cst = v.getDefiningOp<arith::ConstantOp>();
+  if (!cst)
+    return std::nullopt;
+
+  if (auto intAttr = dyn_cast<IntegerAttr>(cst.getValue()))
+    return intAttr.getValue();
+
+  if (auto denseAttr = dyn_cast<DenseIntElementsAttr>(cst.getValue())) {
+    if (denseAttr.isSplat())
+      return denseAttr.getSplatValue<llvm::APInt>();
+  }
+  return std::nullopt;
+}
+
+static bool isStaticallyZeroConstant(Value v) {
+  while (auto splat = v.getDefiningOp<triton::SplatOp>())
+    v = splat.getSrc();
+
+  auto cst = v.getDefiningOp<arith::ConstantOp>();
+  if (!cst)
+    return false;
+
+  if (auto intAttr = dyn_cast<IntegerAttr>(cst.getValue()))
+    return intAttr.getValue().isZero();
+
+  if (auto denseAttr = dyn_cast<DenseIntElementsAttr>(cst.getValue())) {
+    if (denseAttr.isSplat())
+      return denseAttr.getSplatValue<llvm::APInt>().isZero();
+    for (llvm::APInt elem : denseAttr.getValues<llvm::APInt>()) {
+      if (elem.isZero())
+        return true;
+    }
+  }
+  return false;
+}
+
+static unsigned getIntElementBitWidth(Type ty) {
+  Type elemTy = getElementTypeOrSelf(ty);
+  if (auto intTy = dyn_cast<IntegerType>(elemTy))
+    return intTy.getWidth();
+  return 0;
+}
+
+// Strips an integer widening op (extsi or extui) that may appear either outside
+// or inside a tt.splat, returning a value whose element type matches targetElem
+// if possible.
+static std::optional<Value> stripMatchingExtToElemType(Value v, Type targetElem,
+                                                       bool isSigned) {
+  if (getElementTypeOrSelf(v.getType()) == targetElem)
+    return v;
+
+  auto stripExtOnce = [&](Value cur) -> Value {
+    if (isSigned) {
+      if (auto ext = cur.getDefiningOp<arith::ExtSIOp>())
+        return ext.getIn();
+    } else {
+      if (auto ext = cur.getDefiningOp<arith::ExtUIOp>())
+        return ext.getIn();
+    }
+    return Value();
+  };
+
+  if (Value unwrapped = stripExtOnce(v)) {
+    if (getElementTypeOrSelf(unwrapped.getType()) == targetElem)
+      return unwrapped;
+  }
+
+  if (auto splat = v.getDefiningOp<triton::SplatOp>()) {
+    if (Value unwrapped = stripExtOnce(splat.getSrc())) {
+      if (getElementTypeOrSelf(unwrapped.getType()) == targetElem)
+        return unwrapped;
+    }
+  }
+
+  return std::nullopt;
+}
+
+static bool areEquivalentDivisors(Value a, Value b, bool isSigned) {
+  if (a == b)
+    return true;
+
+  // Compare splat integer constants across matching or widened bitwidths.
+  if (getElementTypeOrSelf(a.getType()).isIndex() ==
+      getElementTypeOrSelf(b.getType()).isIndex()) {
+    if (auto cstA = getSplatIntConstant(a)) {
+      if (auto cstB = getSplatIntConstant(b)) {
+        unsigned wA = cstA->getBitWidth();
+        unsigned wB = cstB->getBitWidth();
+        if (wA == wB)
+          return *cstA == *cstB;
+        unsigned maxW = std::max(wA, wB);
+        llvm::APInt extA = isSigned ? cstA->sext(maxW) : cstA->zext(maxW);
+        llvm::APInt extB = isSigned ? cstB->sext(maxW) : cstB->zext(maxW);
+        return extA == extB;
+      }
+    }
+  }
+
+  Type elemA = getElementTypeOrSelf(a.getType());
+  Type elemB = getElementTypeOrSelf(b.getType());
+  unsigned wA = getIntElementBitWidth(a.getType());
+  unsigned wB = getIntElementBitWidth(b.getType());
+
+  Value normA = a;
+  Value normB = b;
+  if (elemA != elemB) {
+    if (wA > 0 && wB > 0 && wA > wB) {
+      auto stripped = stripMatchingExtToElemType(normA, elemB, isSigned);
+      if (!stripped)
+        return false;
+      normA = *stripped;
+    } else if (wA > 0 && wB > 0 && wB > wA) {
+      auto stripped = stripMatchingExtToElemType(normB, elemA, isSigned);
+      if (!stripped)
+        return false;
+      normB = *stripped;
+    } else {
+      return false;
+    }
+  }
+
+  if (normA == normB)
+    return true;
+
+  // If both are splats (or one was unwrapped from a splat of a widened scalar),
+  // unwrap tt.splat on both sides only when both represent splat values.
+  bool aWasSplat = isa_and_nonnull<triton::SplatOp>(normA.getDefiningOp()) ||
+                   !isa<RankedTensorType>(normA.getType());
+  bool bWasSplat = isa_and_nonnull<triton::SplatOp>(normB.getDefiningOp()) ||
+                   !isa<RankedTensorType>(normB.getType());
+  if (aWasSplat && bWasSplat) {
+    while (auto s = normA.getDefiningOp<triton::SplatOp>())
+      normA = s.getSrc();
+    while (auto s = normB.getDefiningOp<triton::SplatOp>())
+      normB = s.getSrc();
+    return normA == normB;
+  }
+
+  return false;
+}
+
+static Value unwrapExt(Value v, bool isSigned, bool &wasExtended) {
+  wasExtended = false;
+  if (isSigned) {
+    if (auto ext = v.getDefiningOp<arith::ExtSIOp>()) {
+      wasExtended = true;
+      return ext.getIn();
+    }
+  } else {
+    if (auto ext = v.getDefiningOp<arith::ExtUIOp>()) {
+      wasExtended = true;
+      return ext.getIn();
+    }
+  }
+  return v;
+}
+
+struct MulDivInfo {
+  Value dividend;
+  Value divDivisor;
+  bool isExtended = false;
+  Type outerType;
+};
+
+// Matches `(x / c) * c` or `c * (x / c)` with optional matching integer
+// widening either around the muli (`ext(div(x, c) * c)`) or around the div
+// (`ext(div(x, c)) * c_wide`).
+static std::optional<MulDivInfo> matchMulOfDiv(Value v, bool isSigned) {
+  bool mulWrappedInExt = false;
+  Value innerMulVal = unwrapExt(v, isSigned, mulWrappedInExt);
+  auto mulOp = innerMulVal.getDefiningOp<arith::MulIOp>();
+  if (!mulOp)
+    return std::nullopt;
+
+  auto tryOperands = [&](Value maybeDiv,
+                         Value mulDivisor) -> std::optional<MulDivInfo> {
+    bool divWrappedInExt = false;
+    Value divCandidate = maybeDiv;
+    if (!mulWrappedInExt)
+      divCandidate = unwrapExt(maybeDiv, isSigned, divWrappedInExt);
+
+    Value dividend;
+    Value divDivisor;
+    if (isSigned) {
+      auto divOp = divCandidate.getDefiningOp<arith::DivSIOp>();
+      if (!divOp)
+        return std::nullopt;
+      dividend = divOp.getLhs();
+      divDivisor = divOp.getRhs();
+    } else {
+      auto divOp = divCandidate.getDefiningOp<arith::DivUIOp>();
+      if (!divOp)
+        return std::nullopt;
+      dividend = divOp.getLhs();
+      divDivisor = divOp.getRhs();
+    }
+
+    if (isStaticallyZeroConstant(divDivisor) ||
+        isStaticallyZeroConstant(mulDivisor))
+      return std::nullopt;
+
+    if (!areEquivalentDivisors(divDivisor, mulDivisor, isSigned))
+      return std::nullopt;
+
+    MulDivInfo info;
+    info.dividend = dividend;
+    info.divDivisor = divDivisor;
+    info.isExtended = mulWrappedInExt || divWrappedInExt;
+    info.outerType = v.getType();
+    return info;
+  };
+
+  if (auto matched = tryOperands(mulOp.getLhs(), mulOp.getRhs()))
+    return matched;
+  return tryOperands(mulOp.getRhs(), mulOp.getLhs());
+}
+
+struct RemInfo {
+  Value dividend;
+  Value remDivisor;
+  bool isExtended = false;
+  Type outerType;
+};
+
+static std::optional<RemInfo> matchRemOrSubOfMulDiv(Value v, bool isSigned) {
+  bool remWrappedInExt = false;
+  Value innerRem = unwrapExt(v, isSigned, remWrappedInExt);
+
+  if (isSigned) {
+    if (auto remOp = innerRem.getDefiningOp<arith::RemSIOp>()) {
+      if (isStaticallyZeroConstant(remOp.getRhs()))
+        return std::nullopt;
+      RemInfo info;
+      info.dividend = remOp.getLhs();
+      info.remDivisor = remOp.getRhs();
+      info.isExtended = remWrappedInExt;
+      info.outerType = v.getType();
+      return info;
+    }
+    // Also recognize expanded signed modulo: subi(x, muli(divsi(x, c), c)).
+    // Restricting the subtracted term to a proven signed divsi*c product
+    // guarantees no signed overflow in x - prod, keeping tt.addptr folding
+    // sound for i32.
+    if (auto subOp = innerRem.getDefiningOp<arith::SubIOp>()) {
+      if (auto prodInfo = matchMulOfDiv(subOp.getRhs(), /*isSigned=*/true)) {
+        if (!prodInfo->isExtended && prodInfo->dividend == subOp.getLhs()) {
+          RemInfo info;
+          info.dividend = subOp.getLhs();
+          info.remDivisor = prodInfo->divDivisor;
+          info.isExtended = remWrappedInExt;
+          info.outerType = v.getType();
+          return info;
+        }
+      }
+    }
+  } else {
+    if (auto remOp = innerRem.getDefiningOp<arith::RemUIOp>()) {
+      if (isStaticallyZeroConstant(remOp.getRhs()))
+        return std::nullopt;
+      RemInfo info;
+      info.dividend = remOp.getLhs();
+      info.remDivisor = remOp.getRhs();
+      info.isExtended = remWrappedInExt;
+      info.outerType = v.getType();
+      return info;
+    }
+  }
+  return std::nullopt;
+}
+
+static bool isCompatibleAddPtrOffsetType(Type ptrType, Type offsetType) {
+  auto intTy = dyn_cast<IntegerType>(getElementTypeOrSelf(offsetType));
+  if (!intTy || !intTy.isSignless())
+    return false;
+  unsigned width = intTy.getWidth();
+  if (width != 1 && width != 4 && width != 8 && width != 16 && width != 32 &&
+      width != 64)
+    return false;
+  auto ptrTensorTy = dyn_cast<RankedTensorType>(ptrType);
+  auto offTensorTy = dyn_cast<RankedTensorType>(offsetType);
+  if (ptrTensorTy && offTensorTy)
+    return ptrTensorTy.getShape() == offTensorTy.getShape() &&
+           ptrTensorTy.getEncoding() == offTensorTy.getEncoding();
+  return !ptrTensorTy && !offTensorTy;
+}
+
+static std::optional<DivRemMatch>
+matchDivRemOrdered(Value maybeRem, Value maybeMul, bool forAddPtr) {
+  for (bool isSigned : {true, false}) {
+    auto remInfo = matchRemOrSubOfMulDiv(maybeRem, isSigned);
+    if (!remInfo)
+      continue;
+    auto mulInfo = matchMulOfDiv(maybeMul, isSigned);
+    if (!mulInfo)
+      continue;
+
+    if (remInfo->dividend != mulInfo->dividend)
+      continue;
+
+    if (!areEquivalentDivisors(remInfo->remDivisor, mulInfo->divDivisor,
+                               isSigned))
+      continue;
+
+    Value dividend = remInfo->dividend;
+    unsigned dividendWidth = getIntElementBitWidth(dividend.getType());
+
+    if (!forAddPtr) {
+      // For arith.addi, both operands share the exact result type.
+      if (remInfo->outerType != mulInfo->outerType)
+        continue;
+      if (remInfo->isExtended != mulInfo->isExtended)
+        continue;
+      DivRemMatch matched;
+      matched.dividend = dividend;
+      matched.wideType = remInfo->outerType;
+      matched.isSigned = isSigned;
+      matched.needsExt = remInfo->isExtended;
+      return matched;
+    }
+
+    // For tt.addptr:
+    // - Signed divsi/remsi has zero signed overflow in both r and q*c, so
+    //   sext64(r) + sext64(q*c) == sext64(x) holds at every integer bitwidth.
+    //   We can emit x directly (tt.addptr sign-extends sub-64-bit offsets).
+    // - Unsigned divui/remui is unsound at sub-64-bit widths unless BOTH
+    //   offsets were zero-extended via arith.extui to >=64-bit; otherwise e.g.
+    //   x = 0x80000000 (i32) would change from +2^31 to -2^31.
+    if (isSigned) {
+      DivRemMatch matched;
+      matched.dividend = dividend;
+      matched.wideType = dividend.getType();
+      matched.isSigned = true;
+      matched.needsExt = false;
+      return matched;
+    }
+
+    if (dividendWidth >= 64) {
+      DivRemMatch matched;
+      matched.dividend = dividend;
+      matched.wideType = dividend.getType();
+      matched.isSigned = false;
+      matched.needsExt = false;
+      return matched;
+    }
+
+    if (remInfo->isExtended && mulInfo->isExtended &&
+        getIntElementBitWidth(remInfo->outerType) >= 64 &&
+        getIntElementBitWidth(mulInfo->outerType) >= 64) {
+      DivRemMatch matched;
+      matched.dividend = dividend;
+      matched.wideType = remInfo->outerType;
+      matched.isSigned = false;
+      matched.needsExt = true;
+      return matched;
+    }
+  }
+  return std::nullopt;
+}
+
+static std::optional<DivRemMatch> matchDivRemPair(Value a, Value b,
+                                                  bool forAddPtr) {
+  if (auto matched = matchDivRemOrdered(a, b, forAddPtr))
+    return matched;
+  return matchDivRemOrdered(b, a, forAddPtr);
+}
+
+static Value materializeMatchedOffset(const DivRemMatch &match, Location loc,
+                                      PatternRewriter &rewriter) {
+  if (!match.needsExt)
+    return match.dividend;
+  if (match.isSigned)
+    return rewriter.create<arith::ExtSIOp>(loc, match.wideType, match.dividend);
+  return rewriter.create<arith::ExtUIOp>(loc, match.wideType, match.dividend);
+}
+
+} // namespace
+
+LogicalResult
+DivRemAddSimplifyPattern::matchAndRewrite(arith::AddIOp op,
+                                          PatternRewriter &rewriter) const {
+  Value lhs = op.getLhs();
+  Value rhs = op.getRhs();
+  Location loc = op.getLoc();
+
+  // Direct form: (x % c) + (x / c) * c -> x (or ext(x)).
+  if (auto matched = matchDivRemPair(lhs, rhs, /*forAddPtr=*/false)) {
+    Value replacement = materializeMatchedOffset(*matched, loc, rewriter);
+    rewriter.replaceOp(op, replacement);
+    return success();
+  }
+
+  // One-level reassociation: (other + a) + b -> other + x, with default
+  // overflow flags (`none`) so no stale nsw/nuw poison flag is introduced.
+  auto tryReassociate = [&](Value nestedVal, Value outerVal) -> LogicalResult {
+    auto nestedAdd = nestedVal.getDefiningOp<arith::AddIOp>();
+    if (!nestedAdd)
+      return failure();
+
+    if (auto matched = matchDivRemPair(nestedAdd.getRhs(), outerVal,
+                                       /*forAddPtr=*/false)) {
+      Value folded = materializeMatchedOffset(*matched, loc, rewriter);
+      rewriter.replaceOpWithNewOp<arith::AddIOp>(op, nestedAdd.getLhs(),
+                                                 folded);
+      return success();
+    }
+    if (auto matched = matchDivRemPair(nestedAdd.getLhs(), outerVal,
+                                       /*forAddPtr=*/false)) {
+      Value folded = materializeMatchedOffset(*matched, loc, rewriter);
+      rewriter.replaceOpWithNewOp<arith::AddIOp>(op, nestedAdd.getRhs(),
+                                                 folded);
+      return success();
+    }
+    return failure();
+  };
+
+  if (succeeded(tryReassociate(lhs, rhs)))
+    return success();
+  return tryReassociate(rhs, lhs);
+}
+
+LogicalResult
+AddPtrDivRemSimplifyPattern::matchAndRewrite(triton::AddPtrOp op,
+                                             PatternRewriter &rewriter) const {
+  if (op->hasAttr(controlflow::kPointerDescriptorRebuildAttr))
+    return failure();
+
+  // Collect up to kMaxChainDepth preceding same-type tt.addptr ops, stopping
+  // before any CFO pointer-descriptor rebuild boundary.
+  constexpr unsigned kMaxChainDepth = 8;
+  SmallVector<triton::AddPtrOp, kMaxChainDepth> chain;
+  chain.push_back(op);
+  triton::AddPtrOp curr = op;
+  while (chain.size() < kMaxChainDepth) {
+    auto prev = curr.getPtr().getDefiningOp<triton::AddPtrOp>();
+    if (!prev || prev.getType() != op.getType() ||
+        prev->hasAttr(controlflow::kPointerDescriptorRebuildAttr))
+      break;
+    chain.push_back(prev);
+    curr = prev;
+  }
+
+  if (chain.size() < 2)
+    return failure();
+
+  // chain[0] is `op` (innermost/latest), chain[idx] is an earlier addptr.
+  Value latestOffset = op.getOffset();
+  for (size_t idx = 1; idx < chain.size(); ++idx) {
+    // For non-adjacent pairs, avoid duplicating multi-use intermediate addptrs.
+    if (idx > 1 && !chain[idx - 1]->hasOneUse())
+      break;
+
+    auto matched = matchDivRemPair(chain[idx].getOffset(), latestOffset,
+                                   /*forAddPtr=*/true);
+    if (!matched)
+      continue;
+
+    Type replacementOffsetTy =
+        matched->needsExt ? matched->wideType : matched->dividend.getType();
+    if (!isCompatibleAddPtrOffsetType(op.getType(), replacementOffsetTy))
+      continue;
+
+    Location loc = op.getLoc();
+    Value replacementOffset = materializeMatchedOffset(*matched, loc, rewriter);
+    Value rebuiltPtr = rewriter.create<triton::AddPtrOp>(
+        loc, op.getType(), chain[idx].getPtr(), replacementOffset);
+    // Re-apply intervening offsets in their original order (idx-1 down to 1).
+    for (size_t m = idx; m-- > 1;) {
+      rebuiltPtr = rewriter.create<triton::AddPtrOp>(
+          loc, op.getType(), rebuiltPtr, chain[m].getOffset());
+    }
+    rewriter.replaceOp(op, rebuiltPtr);
+    return success();
+  }
+
+  return failure();
 }
 
 } // namespace CannonicalizerConverter

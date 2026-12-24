@@ -29,6 +29,16 @@ struct TiledRange2DAccess {
 // arith.subi(j, arith.muli(arith.divsi(j, C), C)).
 std::optional<TiledRange2DAccess> matchTiledRange2DAccess(Operation *operation);
 
+struct SharedScalarTable {
+  int64_t rows;
+  int64_t programsPerRow;
+};
+
+/// Match table[row] and table[rows + row], where row = task / programsPerRow.
+std::optional<SharedScalarTable>
+matchSharedScalarTable(llvm::ArrayRef<Operation *> operations,
+                       int64_t logicalPrograms);
+
 // Run OffsetAnalysis on a detached clone without modifying the input module.
 // Cache only original-operation facts, never cloned Values. Classification
 // and calibrated pricing share this snapshot; rebuild it after IR mutation.

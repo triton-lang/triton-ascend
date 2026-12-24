@@ -230,6 +230,7 @@ def ast_to_ttir(fn, signature, constexprs, context, options, module=None, *, att
     Only top-level constexpr parameters are supported by this offline entry.
     """
     from triton._C.libtriton.ascend import ir as ascend_ir
+    ascend_ir.load_tla_dialects(context)
     types, constants = [], {}
     for index, name in enumerate(fn.arg_names):
         if name in constexprs:
@@ -247,12 +248,6 @@ def ast_to_ttir(fn, signature, constexprs, context, options, module=None, *, att
                                  jit_fn=fn, is_kernel=True, file_name=file_name, begin_line=begin_line, options=options,
                                  codegen_fns={}, module_map={}, module=module, is_gluon=False)
     arch = getattr(options, "arch", None)
-    # Mount the TLA builder on the code generator before visiting the AST.
-    from triton.language.extra.tla.builder import setup_unified_builder
-
-    tla_builder = ascend_ir.tla_builder(context, arch or "")
-    tla_builder.set_loc(file_name, begin_line, 0)
-    setup_unified_builder(generator.builder, tla_builder)
     generator.visit(fn.parse())
     module = generator.module
     module.context = context

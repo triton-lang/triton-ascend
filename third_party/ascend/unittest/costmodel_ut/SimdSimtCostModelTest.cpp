@@ -2138,6 +2138,41 @@ TEST(SimdSimtCostModelTest, ClippedDynamicLoopUsesStaticTripCountCap) {
   }
 }
 
+TEST(SimdSimtCostModelTest, GridStrideWorkloadUsesHintAfterBoundaryAnalysis) {
+  mlir::MLIRContext context;
+  context.getOrLoadDialect<mlir::arith::ArithDialect>();
+  context.getOrLoadDialect<mlir::scf::SCFDialect>();
+  context.getOrLoadDialect<mlir::triton::TritonDialect>();
+  auto module = mlir::parseSourceString<mlir::ModuleOp>(R"mlir(
+    module {
+      tt.func public @kernel() {
+        %pid = tt.get_program_id x : i32
+        %step = tt.get_num_programs x : i32
+        %end = arith.constant 17 : i32
+        scf.for %i = %pid to %end step %step : i32 {
+          %next = arith.addi %i, %step : i32
+        }
+        tt.return
+      }
+    }
+  )mlir",
+                                                        &context);
+  ASSERT_TRUE(module);
+
+  // Boundary analysis sees no hint. Workload analysis must still infer 3 trips.
+  StagePartitionerOptions options;
+  options.logicalProgramCountHint = 8;
+  auto partition = StagePartitioner().partition(*module, {}, options);
+  if (!partition)
+    FAIL() << llvm::toString(partition.takeError());
+  auto loop = llvm::find_if(partition->stages, [](const LogicalStage &stage) {
+    return stage.features.hasLoop;
+  });
+  ASSERT_NE(loop, partition->stages.end());
+  EXPECT_EQ(loop->iterationCount, 3);
+  EXPECT_EQ(loop->features.unknownTripCountLoopCount, 0);
+}
+
 TEST(SimdSimtCostModelTest, LaunchBoundLoopTripCountMatchesStageWorkload) {
   mlir::MLIRContext context;
   context.getOrLoadDialect<mlir::arith::ArithDialect>();

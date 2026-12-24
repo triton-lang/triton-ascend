@@ -3477,7 +3477,7 @@
     },
     "simd.segmented_indirect_load.fp32.segments_64.contiguous_64.factor_1.incremental_cost": {
       "description": "Incremental SIMD service of one FP32 segmented loaded-index load with 64 independently indexed contiguous 64-element segments, row-major result (unit stride on the innermost axis).",
-      "value": 41449.0,
+      "value": 1146.0,
       "scope": "one_physical_program_num_warps_4_fp32_segmented_loaded_index_rows_64_contiguous_64_factor_1_row_major",
       "unit": "system_cycle",
       "cycle_domain": "SYS_CNT",
@@ -3497,7 +3497,7 @@
     },
     "simd.segmented_indirect_load.fp16.segments_64.contiguous_64.factor_1.incremental_cost": {
       "description": "Incremental SIMD service of one FP16 segmented loaded-index load with 64 independently indexed contiguous 64-element segments, row-major result (unit stride on the innermost axis).",
-      "value": 38357.0,
+      "value": 1180.7,
       "scope": "one_physical_program_num_warps_4_fp16_segmented_loaded_index_rows_64_contiguous_64_factor_1_row_major",
       "unit": "system_cycle",
       "cycle_domain": "SYS_CNT",

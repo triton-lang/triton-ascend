@@ -105,6 +105,12 @@ template <typename Map> static void mergeCounts(Map &into, const Map &from) {
     into[key] += count;
 }
 
+static double mixedLocalScopeLoopMultiplicity(const LogicalStageCost &stage) {
+  return !stage.enclosingLoopStages.empty() && stage.iterationCount > 1
+             ? static_cast<double>(stage.iterationCount)
+             : 1.0;
+}
+
 static double mixedEquivalentStageCost(const LogicalStageCost &stage,
                                        const StageImplementationCost &selected,
                                        const ScopeHandoffCost &scopeHandoff) {
@@ -112,18 +118,22 @@ static double mixedEquivalentStageCost(const LogicalStageCost &stage,
       !selected.implementation.localScope || !stage.localSimtMaterializable)
     return selected.totalCycles;
   // All anchors owned by a Stage are merged into one compound scope before this
-  // candidate becomes legal.
-  const double boundaryData = scopeHandoff.estimateScopeBoundaryData(
-      llvm::divideCeil(stage.scopeInputTensorBytes,
-                       selected.implementation.aivSubblocks),
-      llvm::divideCeil(stage.scopeOutputTensorBytes,
-                       selected.implementation.aivSubblocks),
-      selected.implementation.superblockFactor);
+  // candidate becomes legal. When the Stage sits inside an enclosing split
+  // loop, each iteration enters and exits the local SIMT scope.
+  const double loopMultiplicity = mixedLocalScopeLoopMultiplicity(stage);
+  const double boundaryData =
+      loopMultiplicity *
+      scopeHandoff.estimateScopeBoundaryData(
+          llvm::divideCeil(stage.scopeInputTensorBytes,
+                           selected.implementation.aivSubblocks),
+          llvm::divideCeil(stage.scopeOutputTensorBytes,
+                           selected.implementation.aivSubblocks),
+          selected.implementation.superblockFactor);
   return selected.totalCycles + boundaryData +
          (selected.localScopeCompletionInclusive
               ? 0.0
-              : scopeHandoff.fixedCyclesForAivSubblocks(
-                    selected.implementation.aivSubblocks));
+              : loopMultiplicity * scopeHandoff.fixedCyclesForAivSubblocks(
+                                       selected.implementation.aivSubblocks));
 }
 
 static double mixedExecutionMultiplicity(const LogicalStageCost &stage,
@@ -152,12 +162,13 @@ static double mixedBodyStageCost(const LogicalStageCost &stage,
   double body = mixedBaseStageCost(stage, cost, factor);
   if (cost.implementation.mode == StageMode::SIMT &&
       cost.implementation.localScope && stage.localSimtMaterializable)
-    body += scopeHandoff.estimateScopeBoundaryData(
-        llvm::divideCeil(stage.scopeInputTensorBytes,
-                         cost.implementation.aivSubblocks),
-        llvm::divideCeil(stage.scopeOutputTensorBytes,
-                         cost.implementation.aivSubblocks),
-        factor);
+    body += mixedLocalScopeLoopMultiplicity(stage) *
+            scopeHandoff.estimateScopeBoundaryData(
+                llvm::divideCeil(stage.scopeInputTensorBytes,
+                                 cost.implementation.aivSubblocks),
+                llvm::divideCeil(stage.scopeOutputTensorBytes,
+                                 cost.implementation.aivSubblocks),
+                factor);
   return body;
 }
 
@@ -3268,6 +3279,7 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
         return stage.model == "auto_blockify_dispatch" ||
                stage.model == "auto_blockify_loop";
       });
+
   const bool hasGridStrideLoop =
       llvm::any_of(costTable.stages, [](const LogicalStageCost &stage) {
         return stage.features.isGridStrideLoopShell;
@@ -4993,10 +5005,12 @@ mlir::ascend::solveStageRoutes(const StageCostTable &costTable,
   };
   const bool hasUnlowerableSimdMaskedLoadedIndexVector =
       llvm::any_of(costTable.stages, [](const LogicalStageCost &stage) {
-        // All-D GM stages support masked scalar-loop SIMD lowering. Keep the
-        // historical row-coalescing protection for other stage kinds: model
-        // applicability (and density knowledge) is not backend legality.
-        if (stage.model == "indirect_gather_memory")
+        // All-D GM stages support masked scalar-loop SIMD lowering, and
+        // partial-continuous tile stages lower via contiguous row DMA loops.
+        // Keep the historical row-coalescing protection for other stage kinds:
+        // model applicability (and density knowledge) is not backend legality.
+        if (stage.model == "indirect_gather_memory" ||
+            stage.model == "partial_continuous_tile_memory")
           return false;
         return llvm::any_of(
             stage.workload.memoryAccesses, [](const StageMemoryAccess &access) {

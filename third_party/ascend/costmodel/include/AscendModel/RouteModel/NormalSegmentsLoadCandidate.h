@@ -37,18 +37,15 @@ inline bool tryApplyLoadCandidate(ModuleOp module,
     llvm::consumeError(bundle.takeError());
     return false;
   }
-  const bool shared16 = bundle->payloadIsF16 || bundle->payloadIsBF16;
-  const bool u8 = bundle->payloadIsU8;
-  const bool i64 = bundle->payloadIsI64;
-  const int64_t activeRows = bundle->activeRows;
-  const int64_t activeColumns = bundle->activeColumns;
-  const bool tailMask = activeRows < 4 || activeColumns < 16;
-  const double H = static_cast<double>(activeRows);
-  const double K = static_cast<double>(activeColumns);
+  const bool shared16 = bundle->payloadIsF16 || bundle->payloadIsBF16,
+             u8 = bundle->payloadIsU8, i64 = bundle->payloadIsI64,
+             tailMask = bundle->activeRows < 4 || bundle->activeColumns < 16;
+  const double H = double(bundle->activeRows),
+               K = double(bundle->activeColumns);
   const double quote =
       tailMask ? (u8 ? 61.67710657318711 + 73.06526390788964 * H +
                            1.236746220600414 * (H * K) +
-                           (activeRows >= 2 ? 63.99358004936197 : 0.0)
+                           (bundle->activeRows >= 2 ? 63.99358004936197 : 0.0)
                   : shared16 ? 78.31734110944325 + 33.08733138933786 * H +
                                    19.303660834498025
                   : i64 ? 79.29154931590108 + 28.895862670451095 * H +
@@ -103,12 +100,7 @@ inline bool tryApplyLoadCandidate(ModuleOp module,
       bundle->originalStageSlots.size() != full.stages.size())
     return false;
   llvm::DenseMap<Operation *, size_t> owner, ordinal;
-  size_t next = 0;
-  for (size_t i = 0; i < count; ++i)
-    for (Operation *op : partition.stages[i].operations) {
-      owner[op] = i;
-      ordinal[op] = next++;
-    }
+  buildOwnerOrdinalMaps(partition, owner, ordinal);
   StageRoutePlan result = old;
   result.logicalStageCycles.assign(count, 0);
   result.scopeHandoffCycles.assign(count, 0);
@@ -135,12 +127,9 @@ inline bool tryApplyLoadCandidate(ModuleOp module,
       auto it = owner.find(op);
       if (it == owner.end())
         return false;
-      mapping.push_back(llvm::json::Object{
-          {"original_operation_ordinal", int64_t(ordinal.lookup(op))},
-          {"operation", op->getName().getStringRef()},
-          {"owner", targetNode ? "target_bundle" : "auxiliary"},
-          {"original_stage", partition.stages[it->second].id},
-          {"route_node", s.id}});
+      mapping.push_back(makeOpMappingEntry(
+          op, ordinal.lookup(op), targetNode ? "target_bundle" : "auxiliary",
+          partition.stages[it->second].id, s.id));
     }
     graph.push_back(llvm::json::Object{
         {"id", s.id},

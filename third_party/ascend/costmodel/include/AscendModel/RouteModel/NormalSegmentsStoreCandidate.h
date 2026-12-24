@@ -51,6 +51,29 @@ solveRebuiltSimdSummary(const StageCostTable &originalContext,
                                : std::nullopt;
 }
 
+inline void
+buildOwnerOrdinalMaps(const StagePartition &partition,
+                      llvm::DenseMap<Operation *, size_t> &owner,
+                      llvm::DenseMap<Operation *, size_t> &ordinal) {
+  size_t next = 0;
+  for (size_t i = 0; i < partition.stages.size(); ++i)
+    for (Operation *op : partition.stages[i].operations) {
+      owner[op] = i;
+      ordinal[op] = next++;
+    }
+}
+
+inline llvm::json::Object makeOpMappingEntry(Operation *op, size_t opOrdinal,
+                                             llvm::StringRef ownerKind,
+                                             llvm::StringRef originalStage,
+                                             llvm::StringRef routeNode) {
+  return llvm::json::Object{{"original_operation_ordinal", int64_t(opOrdinal)},
+                            {"operation", op->getName().getStringRef()},
+                            {"owner", ownerKind},
+                            {"original_stage", originalStage},
+                            {"route_node", routeNode}};
+}
+
 inline void eraseLegacyChainDiagnostics(StageRoutePlan &plan) {
   for (const char *k : {"native_indirect_chain_applied",
                         "native_indirect_chain_elapsed_system_cycles",
@@ -132,16 +155,11 @@ inline bool tryApplyStoreCandidate(ModuleOp module,
           bundle->auxiliaryPartition.stages.size())
     return false;
   llvm::DenseMap<Operation *, size_t> owner, ordinal;
-  size_t targetOwner = count, nextOrdinal = 0;
-  for (size_t i = 0; i < count; ++i)
-    for (Operation *op : partition.stages[i].operations) {
-      owner[op] = i;
-      ordinal[op] = nextOrdinal++;
-      if (op == target)
-        targetOwner = i;
-    }
-  if (targetOwner == count)
+  buildOwnerOrdinalMaps(partition, owner, ordinal);
+  auto targetOwnerIt = owner.find(target);
+  if (targetOwnerIt == owner.end())
     return false;
+  const size_t targetOwner = targetOwnerIt->second;
   StageRoutePlan candidate = old;
   candidate.logicalStageCycles.assign(count, 0);
   candidate.scopeHandoffCycles.assign(count, 0);
@@ -155,12 +173,9 @@ inline bool tryApplyStoreCandidate(ModuleOp module,
       if (found == owner.end() || (parent && *parent != found->second))
         return false;
       parent = found->second;
-      mapping.push_back(llvm::json::Object{
-          {"original_operation_ordinal", int64_t(ordinal.lookup(op))},
-          {"operation", op->getName().getStringRef()},
-          {"owner", "auxiliary"},
-          {"original_stage", partition.stages[*parent].id},
-          {"route_node", stage.id}});
+      mapping.push_back(makeOpMappingEntry(op, ordinal.lookup(op), "auxiliary",
+                                           partition.stages[*parent].id,
+                                           stage.id));
     }
     if (!parent)
       return false;
@@ -174,12 +189,10 @@ inline bool tryApplyStoreCandidate(ModuleOp module,
         {"original_stage_slot", int64_t(*parent)}});
   }
   for (Operation *op : bundle->coveredOperations)
-    mapping.push_back(llvm::json::Object{
-        {"original_operation_ordinal", int64_t(ordinal.lookup(op))},
-        {"operation", op->getName().getStringRef()},
-        {"owner", "target_bundle"},
-        {"original_stage", partition.stages[owner.lookup(op)].id},
-        {"route_node", "qualified_normal_Store_terminal_bundle"}});
+    mapping.push_back(
+        makeOpMappingEntry(op, ordinal.lookup(op), "target_bundle",
+                           partition.stages[owner.lookup(op)].id,
+                           "qualified_normal_Store_terminal_bundle"));
   if (setupOwners != 1 || bundle->coveredOperations.size() != 17 ||
       bundle->auxiliaryPartition.modeledOperationCount != 15 ||
       mapping.size() != 32)

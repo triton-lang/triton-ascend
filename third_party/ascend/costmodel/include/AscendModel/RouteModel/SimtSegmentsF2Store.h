@@ -12,17 +12,12 @@
 namespace mlir::ascend::simt_segments {
 
 struct F2StoreShape {
-  int64_t rows;
-  int64_t columns;
-  int64_t activeRows;
-  int64_t activeColumns;
-  int64_t elementBytes;
+  int64_t rows, columns, activeRows, activeColumns, elementBytes;
   bool unsignedBytePayload;
 };
 
 inline bool supportsF2StoreWarps(unsigned warps) {
-  return warps == 1 || warps == 2 || warps == 4 || warps == 8 || warps == 16 ||
-         warps == 32;
+  return warps >= 1 && warps <= 32 && (warps & (warps - 1)) == 0;
 }
 
 namespace f2_store_detail {
@@ -32,20 +27,11 @@ inline int64_t ceilDiv(int64_t value, int64_t divisor) {
 }
 
 struct WarpGeometry {
-  int64_t nominalWarps = 0;
-  int64_t liveWarps = 0;
-  int64_t issueGroups = 0;
-  int64_t touchedGroups = 0;
-  int64_t trailingGroups = 0;
-  int64_t largestGroupLanes = 0;
-  int64_t missingRowWarps = 0;
-  int64_t columnPartialWarps = 0;
-  int64_t rowFragments = 0;
-  int64_t weightedPartialLanes = 0;
-  int64_t crossingWarps = 0;
-  int64_t activeCrossingWarps = 0;
-  int64_t lastGroupCrossingWarps = 0;
-  int64_t lastGroupActiveCrossingWarps = 0;
+  int64_t nominalWarps = 0, liveWarps = 0, issueGroups = 0, touchedGroups = 0,
+          trailingGroups = 0, largestGroupLanes = 0, missingRowWarps = 0,
+          columnPartialWarps = 0, rowFragments = 0, weightedPartialLanes = 0,
+          crossingWarps = 0, activeCrossingWarps = 0,
+          lastGroupCrossingWarps = 0, lastGroupActiveCrossingWarps = 0;
 };
 
 // Logical row-major 32-lane groups. Both logical programs have the same
@@ -124,36 +110,35 @@ inline constexpr std::array<double, 7> Drain = {
     0.151052435015411};
 
 inline double smoothPositiveFloor(double flow, double floor) {
-  constexpr double temperature = 0.02;
-  const double delta = (flow - floor) / temperature;
+  const double delta = (flow - floor) / 0.02;
   if (delta >= 35)
     return flow;
   if (delta <= -35)
     return floor;
-  return floor + temperature * std::log1p(std::exp(delta));
+  return floor + 0.02 * std::log1p(std::exp(delta));
 }
 
 inline double direct(const F2StoreShape &s, int64_t w, const WarpGeometry &g) {
-  const double r = s.rows, c = s.columns, h = s.activeRows, k = s.activeColumns;
-  const double b = s.elementBytes;
-  const double wNorm = std::log2(w) / 5.0;
-  const double activeBytes = 2.0 * b * h * k;
-  const double rr = (r - h) / r, cc = (c - k) / c;
-  const double partial = g.columnPartialWarps / double(g.nominalWarps);
-  const double warpScale = std::min(1.0, w / 16.0);
-  const double rowShare = std::log2(std::max(1.0, c / (32 * w))) / 3.0;
-  const double addressOps = s.unsignedBytePayload || c > 32 * w
+  const double r = s.rows, c = s.columns, h = s.activeRows, k = s.activeColumns,
+               b = s.elementBytes, wNorm = std::log2(w) / 5.0,
+               activeBytes = 2.0 * b * h * k, rr = (r - h) / r,
+               cc = (c - k) / c,
+               partial = g.columnPartialWarps / double(g.nominalWarps),
+               warpScale = std::min(1.0, w / 16.0),
+               rowShare = std::log2(std::max(1.0, c / (32 * w))) / 3.0,
+               addressOps = s.unsignedBytePayload || c > 32 * w
                                 ? 0
-                                : (g.issueGroups == 1 ? 6 : 2 * g.issueGroups);
-  const double low = w <= 4 ? 1.0 : 0.0;
-  const double fragmentsPerWarp = g.rowFragments / double(g.liveWarps);
-  const double overlapWeight = std::sqrt(2.0 / (w + 1));
-  const double shortRow = std::log2(1.0 + 32.0 / c);
+                                : (g.issueGroups == 1 ? 6 : 2 * g.issueGroups),
+               low = w <= 4 ? 1.0 : 0.0,
+               fragmentsPerWarp = g.rowFragments / double(g.liveWarps),
+               logFrag = std::log2(std::max(1.0, fragmentsPerWarp)),
+               overlapWeight = std::sqrt(2.0 / (w + 1)),
+               shortRow = std::log2(1.0 + 32.0 / c), logB = std::log2(b) / 3.0;
   const std::array<double, 27> x = {
       1.0,
       std::log2(1.0 + activeBytes / 64.0) / 8.0,
       wNorm,
-      std::log2(b) / 3.0,
+      logB,
       std::log2(1.0 + g.touchedGroups) / 5.0,
       g.missingRowWarps /
           double(std::min(w, g.nominalWarps) + g.missingRowWarps),
@@ -174,12 +159,10 @@ inline double direct(const F2StoreShape &s, int64_t w, const WarpGeometry &g) {
       g.weightedPartialLanes / (256.0 * g.nominalWarps) * warpScale,
       (g.nominalWarps - g.liveWarps) / double(g.nominalWarps) * warpScale,
       fragmentsPerWarp - 1.0,
-      overlapWeight * std::log2(std::max(1.0, fragmentsPerWarp)),
-      overlapWeight * std::log2(std::max(1.0, fragmentsPerWarp)) *
-          std::log2(b) / 3.0,
+      overlapWeight * logFrag,
+      overlapWeight * logFrag * logB,
       overlapWeight * shortRow * std::log2(1.0 + r) / 7.0,
-      overlapWeight * shortRow * cc,
-  };
+      overlapWeight * shortRow * cc};
   double linear = 0;
   for (std::size_t i = 0; i < x.size(); ++i)
     linear += x[i] * Coefficients[i];

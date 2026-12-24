@@ -43,18 +43,10 @@ struct Geometry {
 };
 
 struct Counts {
-  int groups = 0;
-  int slots = 0;
-  int fragments = 0;
-  int peakGroupLanes = 0;
-  int peakRows = 0;
-  int rowShares = 0;
-  int partialSlots = 0;
-  int peakPartialSlots = 0;
-  int peakLiveSlotsPerWarp = 0;
-  int peakLanesPerWarp = 0;
-  int slotTransitions = 0;
-  int rowInteriorBoundaries = 0;
+  int groups = 0, slots = 0, fragments = 0, peakGroupLanes = 0, peakRows = 0,
+      rowShares = 0, partialSlots = 0, peakPartialSlots = 0,
+      peakLiveSlotsPerWarp = 0, peakLanesPerWarp = 0, slotTransitions = 0,
+      rowInteriorBoundaries = 0;
 };
 
 // Row-major logical slots and issue groups under the frozen layout model.
@@ -154,12 +146,11 @@ inline std::array<double, 2> pressureTerms(const Geometry &g) {
 // prefix independently, followed by their joint interaction.
 inline void appendPrimary(Features<157> &out, const Geometry &g,
                           const Counts &full) {
-  const double w = g.warpScale();
-  const double volume = std::log1p(g.r * g.c * g.bytes / 32.);
-  const double depth = std::log1p(full.groups);
-  const double row = std::log1p(full.peakRows);
-  const double wait = g.waitsOnIndex();
-  const double rowSpan = std::log1p(double(g.r) / g.warps);
+  const double w = g.warpScale(),
+               volume = std::log1p(g.r * g.c * g.bytes / 32.),
+               depth = std::log1p(full.groups), row = std::log1p(full.peakRows),
+               wait = g.waitsOnIndex(),
+               rowSpan = std::log1p(double(g.r) / g.warps);
   out.append(
       {1.,
        w,
@@ -191,16 +182,13 @@ inline void appendPrimary(Features<157> &out, const Geometry &g,
   const double p = std::log2(g.pitch / 8192.) / 5.;
   out.append({pressure, crossed, pressure * wait,
               std::min(1., std::log2(full.peakRows) / 5.) * p});
-
   const double u = std::log2(double(g.c) / g.threads());
   const double v = std::log2(double(g.r * g.c) / g.threads());
-  const auto colHat = hat(u, -4., -1., 1.);
-  const auto depthHat = hat(v, -1., 1., 4.);
+  const auto colHat = hat(u, -4., -1., 1.), depthHat = hat(v, -1., 1., 4.);
   for (int i = 0; i < 8; ++i)
     out.append({colHat[i / 3] * depthHat[i % 3]});
-  const double packed = 1. - ramp(u, -4., 0.);
-  const double streamed = ramp(u, -1., 2.);
-  const double serial = ramp(v, 0., 4.);
+  const double packed = 1. - ramp(u, -4., 0.), streamed = ramp(u, -1., 2.),
+               serial = ramp(v, 0., 4.);
   const auto pitch = pitchTerms(g);
   out.append({packed * w, streamed * (1. - w) * g.byteScale(), packed * w * p,
               packed * serial * p, pitch[0], pitch[1], pitch[2]});
@@ -208,14 +196,13 @@ inline void appendPrimary(Features<157> &out, const Geometry &g,
 
 inline void appendTail(Features<157> &out, const Geometry &g,
                        const Counts &live, const Counts &full) {
-  const double s = g.warpScale();
-  const double dr = std::log(double(g.r) / g.h);
-  const double dc = std::log(double(g.c) / g.k);
-  const double dg = std::log(double(full.groups) / live.groups);
-  const double df = std::log(double(full.fragments) / live.fragments);
-  const double db = std::log(double(full.peakGroupLanes) / live.peakGroupLanes);
-  const double row = 1. - g.rowRatio(), col = 1. - g.columnRatio();
-  const double wait = g.waitsOnIndex();
+  const double s = g.warpScale(), dr = std::log(double(g.r) / g.h),
+               dc = std::log(double(g.c) / g.k),
+               dg = std::log(double(full.groups) / live.groups),
+               df = std::log(double(full.fragments) / live.fragments),
+               db = std::log(double(full.peakGroupLanes) / live.peakGroupLanes),
+               row = 1. - g.rowRatio(), col = 1. - g.columnRatio(),
+               wait = g.waitsOnIndex();
   out.append({dr,
               dc,
               dg,
@@ -248,21 +235,18 @@ inline void appendTail(Features<157> &out, const Geometry &g,
   out.append({unaligned, unaligned * split, padding,
               unaligned * std::log1p(live.groups), pressure * dr, pressure * dc,
               crossed * row * col});
-
-  const double u = std::log2(double(g.c) / g.threads());
-  const double v = std::log2(double(g.r * g.c) / g.threads());
-  const double packed = 1. - ramp(u, -4., 0.);
-  const double streamed = ramp(u, -1., 2.);
-  const double serial = ramp(v, 0., 4.);
-  const double trailing = std::log1p(g.nominalGroups() - g.lastGroup());
-  const double interior = std::log1p(g.lastGroup() - live.groups);
+  const double u = std::log2(double(g.c) / g.threads()),
+               v = std::log2(double(g.r * g.c) / g.threads());
+  const double packed = 1. - ramp(u, -4., 0.), streamed = ramp(u, -1., 2.),
+               serial = ramp(v, 0., 4.);
+  const double trailing = std::log1p(g.nominalGroups() - g.lastGroup()),
+               interior = std::log1p(g.lastGroup() - live.groups);
   out.append({packed * dr * trailing, streamed * dr * trailing,
               serial * dr * trailing, serial * dr * s, packed * dc * s,
               streamed * dc * (1. - s), dr * dc * packed, dr * dc * streamed,
               interior / 4., trailing / 4.,
               col * std::log1p(live.peakPartialSlots) / 4.,
               col * std::log1p(double(live.partialSlots) / live.groups)});
-
   const double lowWarps = std::max(0., 1. - std::log2(g.warps) / 3.);
   const double frame =
       g.c < g.threads()
@@ -445,82 +429,7 @@ inline constexpr std::array<double, 163> basePrice = {
     0.004022556536142155,
 };
 
-inline constexpr std::array<double, 148> columnTailArm = {
-    5.929959095559131,       -0.003038860631828344,
-    0.09320353574869328,     0.18926148362491357,
-    0.39621407450816604,     0.01628967978013164,
-    0.028567558199805984,    0.06668186739378194,
-    0.01538179875308636,     0.13015994337295472,
-    -0.0493690862361727,     -0.1497799890361639,
-    -0.013689711454034012,   0.06622392883108853,
-    0.2014216567187455,      -0.013689711454025033,
-    -0.026273179961390572,   0.011780859541192727,
-    0.04425560340729752,     0.034026057702208685,
-    0.003854561095967046,    0.0225700258928353,
-    0.10967193611338555,     -0.03316365731959882,
-    -0.10666149579957934,    0.11345387581968837,
-    0.13905005401309223,     0.19143976142490698,
-    -0.05010440683379297,    0.019532311198824693,
-    -0.009057452218636956,   0.0069778000735377654,
-    -0.027559556265415543,   0.10152920235669702,
-    0.11165260090949687,     0.06250031321506992,
-    6.245004513516506e-17,   -0.09531132078477926,
-    0.14589319942524448,     0.015482618343205107,
-    -0.11120553759906487,    0.012429583115854924,
-    -0.05633611465623661,    0.08731494151310207,
-    -0.11178080134858068,    -0.014144449948525425,
-    2.0816681711721685e-17,  -0.05825817744347763,
-    -0.014144449948526261,   0.022733986177592015,
-    -0.10239802469394481,    -2.7755575615628914e-17,
-    0.022733986177591772,    -2.0816681711721685e-17,
-    0.017930932880919487,    7.28583859910259e-17,
-    0.02273398617759172,     -0.01414444994852599,
-    1.3877787807814457e-16,  -0.012124074410111194,
-    0.007802267180667307,    -6.938893903907228e-17,
-    -0.018485878482071907,   0.0078022671806673004,
-    -0.06430861501383055,    0.0037298624252719743,
-    -0.0336031009064589,     0.04849928669361058,
-    4.85722573273506e-17,    -2.7308342219478643e-18,
-    -2.7755575615628914e-17, 6.938893903907228e-18,
-    0.03849813416002479,     0.0,
-    1.3877787807814457e-17,  0.17265969872151657,
-    0.03192846892903681,     -0.02403898638224012,
-    -0.030888788554320316,   0.0,
-    3.469446951953614e-17,   -2.7755575615628914e-17,
-    -2.7755575615628914e-17, -6.938893903907228e-18,
-    -0.019726681787242448,   6.938893903907228e-17,
-    1.3877787807814457e-17,  -0.02256691017443755,
-    -0.10973629009449266,    -0.0185509088218417,
-    -0.051578855013117944,   -0.05033270151618299,
-    0.017582570778659358,    -0.07036559296313602,
-    -2.889205805001077e-18,  -0.006484472136502609,
-    -0.0627977766421399,     -0.020208842866970413,
-    0.04899242459574262,     1.3805065841367707e-30,
-    -0.024709912367854876,   -1.1832913578315177e-30,
-    -0.005979100733094851,   -9.860761315262648e-32,
-    3.944304526105059e-31,   9.860761315262648e-31,
-    -0.06279777664213995,    0.01620758462079021,
-    -5.9164567891575885e-31, 2.465190328815662e-31,
-    -0.011767403153928088,   -0.06279777664213983,
-    -0.013445542017880535,   7.913504851399041e-19,
-    7.913504851395097e-19,   1.5827009702787236e-18,
-    1.5827009702787236e-18,  -0.007255178406210976,
-    -0.008827326708612408,   0.004049299086386153,
-    0.003234662221135609,    3.9567524256965624e-19,
-    -7.122060006802683e-05,  3.956752425693481e-19,
-    3.9567524257093814e-19,  3.1654019405576937e-18,
-    3.1654019405583346e-18,  9.860761315262648e-31,
-    0.027377425428457315,    -0.023474576332816077,
-    4.437342591868191e-31,   9.860761315262648e-32,
-    -0.027927847970432115,   -0.011817883678273917,
-    -0.004212492716843915,   -0.019550760834801898,
-    1.9721522630525295e-31,  3.944304526105059e-31,
-    -9.860761315262648e-32,  9.860761315262648e-32,
-    2.9582283945787943e-31,  -2.0954117794933126e-31,
-    1.7872629883913549e-31,  0.05286493641631943,
-    0.0025164152447976693,   -0.04952750275441345,
-    0.09235933924636323,     0.01831784905319591,
-};
+// Note: column-tail and base arms share identical frozen DEV7 coefficients.
 
 inline constexpr std::array<double, 167> columnTailPrice = {
     5.469971406808852,       0.008466808572847215,    0.01037456605615642,
@@ -582,22 +491,13 @@ inline constexpr std::array<double, 167> columnTailPrice = {
 };
 
 inline constexpr std::array<double, 4> wide64Bit = {
-    111.90812431843165,
-    286.85568267528885,
-    2.4829545921007215e-09,
-    3.0770052571216593,
-};
-
+    111.90812431843165, 286.85568267528885, 2.4829545921007215e-09,
+    3.0770052571216593};
 inline constexpr std::array<double, 3> wide32Bit = {
-    175.1103585764083,
-    37.17970419622539,
-    179.44980870928197,
-};
-
+    175.1103585764083, 37.17970419622539, 179.44980870928197};
 inline constexpr std::array<double, 6> narrowFull16Bit = {
     184.3348892234786,  4.277238251134568,  62.53035805947146,
-    30.827430268836057, -172.4442315727285, 3.1813366358789444e-20,
-};
+    30.827430268836057, -172.4442315727285, 3.1813366358789444e-20};
 
 inline double supply(const Geometry &g, const Counts &live,
                      const std::array<double, 148> &coef) {
@@ -683,94 +583,85 @@ inline double broadPrice(const Geometry &g, const Counts &live,
 }
 
 inline bool isLegalMultiCoreStoreWF(unsigned warps, int64_t factor) {
-  if (factor < 1 || (factor & (factor - 1)) != 0)
-    return false;
-  if (warps != 4 && warps != 8 && warps != 16 && warps != 32)
-    return false;
-  return factor <= 64 / static_cast<int64_t>(warps);
+  return factor >= 1 && (factor & (factor - 1)) == 0 &&
+         (warps == 4 || warps == 8 || warps == 16 || warps == 32) &&
+         factor <= 64 / static_cast<int64_t>(warps);
 }
 
-// Unified full-chip P=56 SIMT Rank-2 Segments Store per-logical-tile cycles
-// (SYS1000) across W in {4, 8, 16, 32}, F with W * F <= 64, totalBytes <=
-// 64 KiB, eb in {2, 4, 8}, and coldHbmRatio in [0.0, 1.0].
+inline double storeHbmScale(int64_t activeVectorCores) {
+  return activeVectorCores <= 1
+             ? 0.0
+             : std::clamp(double(activeVectorCores - 1) / 55.0, 0.0, 1.0);
+}
+
+inline bool isValidMultiCoreStoreShape(const F1StoreShape &s,
+                                       int64_t maxRows = INT64_MAX) {
+  if (s.activeVectorCores <= 1 ||
+      (s.bytes != 2 && s.bytes != 4 && s.bytes != 8) || s.rows <= 0 ||
+      s.rows > maxRows || s.columns <= 0 || s.liveRows != s.rows ||
+      s.liveColumns != s.columns || s.pitch < s.columns)
+    return false;
+  const int64_t elems = s.rows * s.columns;
+  return elems >= 32 && elems * s.bytes <= 65536;
+}
+
 inline double p56UnifiedStorePerTileCycles(int64_t rows, int64_t rowBytes,
                                            unsigned warps, int64_t factor,
                                            double coldHbmRatio) {
   const double cold = std::clamp(coldHbmRatio, 0.0, 1.0);
-  const double fD = static_cast<double>(std::max<int64_t>(1, factor));
-  const double invF = 1.0 / fD;
-  const double weff = static_cast<double>(warps) * fD;
-  const double invWeff16 = std::max(0.0, 1.0 / weff - 1.0 / 16.0);
-  const double rowsD = static_cast<double>(rows);
-  const double kb = static_cast<double>(rows * rowBytes) / 1024.0;
+  const double fD = double(std::max<int64_t>(1, factor)), invF = 1.0 / fD;
+  const double invWeff16 =
+      std::max(0.0, 1.0 / (double(warps) * fD) - 1.0 / 16.0);
+  const double rowsD = double(rows), kb = double(rows * rowBytes) / 1024.0;
   const double first64 =
-      static_cast<double>(rows * std::min<int64_t>(rowBytes, 64)) / 1024.0;
+      double(rows * std::min<int64_t>(rowBytes, 64)) / 1024.0;
   const double tail64 =
-      static_cast<double>(rows * std::max<int64_t>(0, rowBytes - 64)) / 1024.0;
+      double(rows * std::max<int64_t>(0, rowBytes - 64)) / 1024.0;
   const double wide128 =
-      static_cast<double>(rows * std::max<int64_t>(0, rowBytes - 128)) / 1024.0;
+      double(rows * std::max<int64_t>(0, rowBytes - 128)) / 1024.0;
   const double fKb = fD * kb;
   const double spill64 = std::max(0.0, std::min(fKb, 128.0) - 64.0) * invF;
   const double spill128 = std::max(0.0, fKb - 128.0) * invF;
-  const double np2 = ((rowBytes & (rowBytes - 1)) != 0) ? 1.0 : 0.0;
-  const double cl128 = static_cast<double>(rows * ((rowBytes + 127) / 128));
-  const double frSpill = ((warps <= 8 && factor >= 4) ? 1.0 : 0.0) *
-                         std::max(0.0, fD * rowsD - 512.0) * invF;
-  const double wideOver32 =
-      ((static_cast<int64_t>(warps) * factor > 32 && rowBytes >= 1024) ? 1.0
-                                                                       : 0.0) *
-      kb;
-  const double f16Pen = ((factor >= 16) ? 1.0 : 0.0) * kb;
-  const double w4HighF =
-      ((warps <= 4 && factor >= 8 && rowBytes >= 2048) ? 1.0 : 0.0) * kb;
+  const double np2 = (rowBytes & (rowBytes - 1)) != 0 ? 1.0 : 0.0;
+  const double cl128 = double(rows * ((rowBytes + 127) / 128));
+  const double frSpill = (warps <= 8 && factor >= 4)
+                             ? std::max(0.0, fD * rowsD - 512.0) * invF
+                             : 0.0;
+  const double extraKb =
+      ((static_cast<int64_t>(warps) * factor > 32 && rowBytes >= 1024) ? 12.0
+                                                                       : 0.0) +
+      (factor >= 16 ? 8.3135 : 0.0) +
+      ((warps <= 4 && factor >= 8 && rowBytes >= 2048) ? 12.0 : 0.0);
   return 80.0 * invF + 420.0 * invWeff16 + 13.5868 * cold * rowsD +
-         147.9346 * first64 + 42.7725 * cold * first64 + 33.2954 * tail64 +
+         (147.9346 + 42.7725 * cold) * first64 + 33.2954 * tail64 +
          820.0 * invWeff16 * wide128 + 28.7370 * spill64 + 131.8067 * spill128 +
-         3.3769 * np2 * cl128 + 5.6409 * frSpill + 12.0 * wideOver32 +
-         8.3135 * f16Pen + 12.0 * w4HighF;
+         3.3769 * np2 * cl128 + 5.6409 * frSpill + extraKb * kb;
 }
 
 } // namespace f1_store_detail
 
 // Calibrated pure-SIMD Rank-2 Segments full-tile Store formula at multi-core
-// HBM saturation (EXP-05 P=56 @ 1650 MHz: >=32B MAPE = 2.74%, 16B MAPE =
-// 0.28%; <=64 KiB P0-1/P0-2 MAPE = 5.87%). Returns SYS1000 profile cycles.
+// HBM saturation (EXP-05 P=56 @ 1650 MHz). Returns SYS1000 profile cycles.
 inline double fittedSimdRank2SegmentsStoreSystemCycles(const F1StoreShape &s) {
-  if ((s.bytes != 2 && s.bytes != 4 && s.bytes != 8) || s.rows <= 0 ||
-      s.columns <= 0 || s.liveRows != s.rows || s.liveColumns != s.columns ||
-      s.pitch < s.columns || s.activeVectorCores <= 1)
+  if (!f1_store_detail::isValidMultiCoreStoreShape(s))
     return std::numeric_limits<double>::quiet_NaN();
-  const int64_t elems = s.rows * s.columns;
-  const int64_t totalBytes = elems * s.bytes;
-  if (elems < 32 || totalBytes > 65536)
-    return std::numeric_limits<double>::quiet_NaN();
-  const int64_t rowBytes = s.columns * s.bytes;
+  const int64_t elems = s.rows * s.columns, rowBytes = s.columns * s.bytes;
   if (rowBytes < 32)
-    return std::max(1.0, 72.4229 * static_cast<double>(s.rows) +
-                             116.2412 * static_cast<double>(elems));
-  const double totKB = static_cast<double>(totalBytes) / 1024.0;
-  const double isSub128 = (rowBytes < 128) ? 1.0 : 0.0;
-  const double nonPow2 = ((rowBytes & (rowBytes - 1)) != 0) ? 1.0 : 0.0;
-  const double rD = static_cast<double>(s.rows);
-  return std::max(1.0, 129.7493 * rD + 48.6797 * totKB +
-                           50.6475 * isSub128 * rD + 16.2939 * nonPow2 * rD);
+    return std::max(1.0, 72.4229 * double(s.rows) + 116.2412 * double(elems));
+  const double rD = double(s.rows), totKB = double(elems * s.bytes) / 1024.0;
+  return std::max(1.0, (129.7493 + (rowBytes < 128 ? 50.6475 : 0.0) +
+                        ((rowBytes & (rowBytes - 1)) != 0 ? 16.2939 : 0.0)) *
+                               rD +
+                           48.6797 * totKB);
 }
 
 // SYS1000 cycles (one tick per ns) for one live F1 program.
 inline double fittedF1StoreSystemCycles(const F1StoreShape &shape,
                                         unsigned warps) {
   using namespace f1_store_detail;
-  const int64_t r = shape.rows;
-  const int64_t c = shape.columns;
-  const int64_t h = shape.liveRows;
-  const int64_t k = shape.liveColumns;
-  const int64_t pitch = shape.pitch;
-  const int64_t bytes = shape.bytes;
-  const double alpha =
-      shape.activeVectorCores <= 1
-          ? 0.0
-          : std::clamp(static_cast<double>(shape.activeVectorCores - 1) / 55.0,
-                       0.0, 1.0);
+  const int64_t r = shape.rows, c = shape.columns, h = shape.liveRows,
+                k = shape.liveColumns, pitch = shape.pitch, bytes = shape.bytes;
+  const double alpha = storeHbmScale(shape.activeVectorCores);
   if (!warps || warps > 64 || (warps & (warps - 1)) || h < 1 || h > r ||
       k < 1 || k > c || c > 4096 || c > pitch ||
       (bytes != 1 && bytes != 2 && bytes != 4 && bytes != 8))
@@ -789,15 +680,14 @@ inline double fittedF1StoreSystemCycles(const F1StoreShape &shape,
                      int(pitch), int(bytes), int(warps)};
     if (warps == 64 && bytes == 8) {
       const double mass = h * k / 2048.;
-      const auto &a = wide64Bit;
-      p1Price = a[0] * std::exp(-a[3] * (g.nominalGroups() - g.lastGroup())) +
-                a[1] * mass +
-                a[2] * mass * std::max(0., std::log2(c / 128.)) / 4.;
+      p1Price = wide64Bit[0] * std::exp(-wide64Bit[3] *
+                                        (g.nominalGroups() - g.lastGroup())) +
+                wide64Bit[1] * mass +
+                wide64Bit[2] * mass * std::max(0., std::log2(c / 128.)) / 4.;
     } else if (warps == 64 && bytes == 4 && c >= 32 && c % 32 == 0 &&
                r * c <= 2048) {
-      const auto &a = wide32Bit;
-      p1Price =
-          a[0] + a[1] * h * k / 1024. + a[2] * double(k < c && k % 32 != 0);
+      p1Price = wide32Bit[0] + wide32Bit[1] * h * k / 1024. +
+                wide32Bit[2] * double(k < c && k % 32 != 0);
     } else {
       const auto live = count(g);
       if (warps == 1 && bytes == 2 && h == r && k == c) {
@@ -808,7 +698,7 @@ inline double fittedF1StoreSystemCycles(const F1StoreShape &shape,
                       live.rowInteriorBoundaries / 8.});
         p1Price = std::max(1., dot(terms, narrowFull16Bit));
       } else if (h == r && k < c) {
-        p1Price = broadPrice(g, live, columnTailArm, columnTailPrice);
+        p1Price = broadPrice(g, live, baseArm, columnTailPrice);
       } else {
         p1Price = broadPrice(g, live, baseArm, basePrice);
       }
@@ -817,39 +707,25 @@ inline double fittedF1StoreSystemCycles(const F1StoreShape &shape,
   if (!multiCoreSatLegal)
     return p1Price;
 
-  const int64_t rowBytes = c * bytes;
   const double p56Store =
-      p56UnifiedStorePerTileCycles(r, rowBytes, warps, 1, shape.coldHbmRatio);
-  if (std::isfinite(p1Price))
-    return std::max(1.0, (1.0 - alpha) * p1Price + alpha * p56Store);
-  return std::max(1.0, alpha * p56Store);
+      p56UnifiedStorePerTileCycles(r, c * bytes, warps, 1, shape.coldHbmRatio);
+  return std::max(1.0, std::isfinite(p1Price)
+                           ? (1.0 - alpha) * p1Price + alpha * p56Store
+                           : alpha * p56Store);
 }
 
 // Unified multi-core HBM-saturated Rank-2 Segments Store formula across
-// W in {4, 8, 16, 32} and power-of-2 F with W * F <= 64, totalBytes <= 64 KiB,
-// eb in {2, 4, 8}, and coldHbmRatio in [0.0, 1.0]. Returns SYS1000 profile
-// cycles per full F-group (= F * per-logical-tile cycles).
+// W in {4, 8, 16, 32} and power-of-2 F with W * F <= 64, totalBytes <= 64 KiB.
 inline double fittedMultiCoreStoreGroupSystemCycles(const F1StoreShape &s,
                                                     unsigned warps,
                                                     int64_t factor) {
   if (!f1_store_detail::isLegalMultiCoreStoreWF(warps, factor) ||
-      s.activeVectorCores <= 1 ||
-      (s.bytes != 2 && s.bytes != 4 && s.bytes != 8) || s.rows <= 0 ||
-      s.columns <= 0 || s.liveRows != s.rows || s.liveColumns != s.columns ||
-      s.pitch < s.columns || s.rows > 1024)
+      !f1_store_detail::isValidMultiCoreStoreShape(s, /*maxRows=*/1024))
     return std::numeric_limits<double>::quiet_NaN();
-  const int64_t elems = s.rows * s.columns;
-  const int64_t totalBytes = elems * s.bytes;
-  if (elems < 32 || totalBytes > 65536)
-    return std::numeric_limits<double>::quiet_NaN();
-
-  const int64_t rowB = s.columns * s.bytes;
-  const double fD = static_cast<double>(factor);
   const double perTile = f1_store_detail::p56UnifiedStorePerTileCycles(
-      s.rows, rowB, warps, factor, s.coldHbmRatio);
-  const double alpha =
-      std::clamp(static_cast<double>(s.activeVectorCores - 1) / 55.0, 0.0, 1.0);
-  return std::max(1.0, fD * std::max(1.0, alpha * perTile));
+      s.rows, s.columns * s.bytes, warps, factor, s.coldHbmRatio);
+  const double alpha = f1_store_detail::storeHbmScale(s.activeVectorCores);
+  return std::max(1.0, double(factor) * std::max(1.0, alpha * perTile));
 }
 
 } // namespace mlir::ascend::simt_segments

@@ -65,12 +65,10 @@ inline bool isContiguousColumnRange1D(Value v, int64_t cols) {
     return true;
   if (Operation *add = def(leaf);
       named(add, "arith.addi") && add->getNumOperands() == 2) {
-    Value lhs = add->getOperand(0);
-    Value rhs = add->getOperand(1);
-    if (isUniformOrScalarValue(rhs) && range(peelIntCasts(lhs), cols))
-      return true;
-    if (isUniformOrScalarValue(lhs) && range(peelIntCasts(rhs), cols))
-      return true;
+    return (isUniformOrScalarValue(add->getOperand(1)) &&
+            range(peelIntCasts(add->getOperand(0)), cols)) ||
+           (isUniformOrScalarValue(add->getOperand(0)) &&
+            range(peelIntCasts(add->getOperand(1)), cols));
   }
   return false;
 }
@@ -86,11 +84,8 @@ inline bool matchColumnRange(Value plane, int64_t rows, int64_t cols,
       planeType.getDimSize(0) != rows || planeType.getDimSize(1) != cols ||
       planeType.getEncoding())
     return false;
-  if (cols == 1) {
-    if (auto zero = uniformInteger(peelViewsAndCasts(plane));
-        zero && *zero == 0)
-      return true;
-  }
+  if (cols == 1 && uniformInteger(peelViewsAndCasts(plane)) == 0)
+    return true;
   Value cur = peelIntCasts(plane);
   if (Operation *add = def(cur);
       named(add, "arith.addi") && add->getNumOperands() == 2) {
@@ -99,21 +94,13 @@ inline bool matchColumnRange(Value plane, int64_t rows, int64_t cols,
     else if (isUniformOrScalarValue(add->getOperand(0)))
       cur = peelIntCasts(add->getOperand(1));
   }
-  if (Operation *b = def(cur);
-      named(b, "tt.broadcast") && b->getNumOperands() == 1)
-    cur = peelIntCasts(b->getOperand(0));
-  Operation *expanded = def(cur);
-  if (!named(expanded, "tt.expand_dims") || expanded->getNumOperands() != 1 ||
-      !axis(expanded, 0))
+  Value inner =
+      unwrapExpandAxis(peelIntCasts(peelUnary(cur, "tt.broadcast")), 0);
+  if (!inner)
     return false;
-  Value leaf = peelIntCasts(expanded->getOperand(0));
-  if (isContiguousColumnRange1D(leaf, cols))
-    return true;
-  if (cols == 1) {
-    if (auto zero = uniformInteger(leaf); zero && *zero == 0)
-      return true;
-  }
-  return false;
+  Value leaf = peelIntCasts(inner);
+  return isContiguousColumnRange1D(leaf, cols) ||
+         (cols == 1 && uniformInteger(leaf) == 0);
 }
 
 inline bool isGridRowOffsets1D(Value v, int64_t r) {
@@ -121,19 +108,15 @@ inline bool isGridRowOffsets1D(Value v, int64_t r) {
   if (range(v, r))
     return true;
   Operation *op = def(v);
-  if ((named(op, "arith.addi") || named(op, "arith.subi")) &&
-      op->getNumOperands() == 2) {
-    return isGridRowOffsets1D(op->getOperand(0), r) ||
-           isGridRowOffsets1D(op->getOperand(1), r);
-  }
-  return false;
+  return (named(op, "arith.addi") || named(op, "arith.subi")) &&
+         op->getNumOperands() == 2 &&
+         (isGridRowOffsets1D(op->getOperand(0), r) ||
+          isGridRowOffsets1D(op->getOperand(1), r));
 }
 
-// Match a standard grid-tile row boundary mask `(pid * r + arange(0, r) < N)[:,
-// None]` where the mask guards only the final grid tile and steady-state tiles
-// are full.
+// Match grid-tile row boundary mask `(pid * r + arange(0, r) < N)[:, None]`.
 inline bool isGridRowBoundaryMask(Value mask, int64_t r) {
-  auto checkCmp = [&](Value cmpVal) -> bool {
+  auto checkCmp = [&](Value cmpVal) {
     auto cmp = dyn_cast_or_null<arith::CmpIOp>(def(cmpVal));
     if (!cmp)
       return false;
@@ -143,21 +126,15 @@ inline bool isGridRowBoundaryMask(Value mask, int64_t r) {
         pred != arith::CmpIPredicate::sle && pred != arith::CmpIPredicate::ule)
       return false;
     Value lhs = cmp.getLhs();
-    Value rhs = cmp.getRhs();
-    if (Operation *ex = def(lhs);
-        named(ex, "tt.expand_dims") && ex->getNumOperands() == 1 && axis(ex, 1))
-      lhs = ex->getOperand(0);
-    return isGridRowOffsets1D(lhs, r) && isUniformOrScalarValue(rhs);
+    if (Value ex = unwrapExpandAxis(lhs, 1))
+      lhs = ex;
+    return isGridRowOffsets1D(lhs, r) && isUniformOrScalarValue(cmp.getRhs());
   };
-  Value cur = mask;
-  if (Operation *b = def(cur);
-      named(b, "tt.broadcast") && b->getNumOperands() == 1)
-    cur = b->getOperand(0);
+  Value cur = peelUnary(mask, "tt.broadcast");
   if (checkCmp(cur))
     return true;
-  if (Operation *ex = def(cur);
-      named(ex, "tt.expand_dims") && ex->getNumOperands() == 1 && axis(ex, 1))
-    return checkCmp(ex->getOperand(0));
+  if (Value ex = unwrapExpandAxis(cur, 1))
+    return checkCmp(ex);
   return false;
 }
 
@@ -166,38 +143,28 @@ matchRowIndexAndPitch(Value rowOffset, int64_t r, int64_t c,
                       bool generalizedF1F2Load, bool fullGroupF4,
                       bool fullGroupStore) {
   const bool allowTritonForms = generalizedF1F2Load || fullGroupStore;
-  auto validatePitch = [&](int64_t pitch) -> bool {
-    if (fullGroupF4 || generalizedF1F2Load || fullGroupStore)
-      return pitch >= c;
-    return pitch == 32768;
+  auto validatePitch = [&](int64_t pitch) {
+    return (fullGroupF4 || allowTritonForms) ? pitch >= c : pitch == 32768;
   };
-  auto extractPitchFromMulOrShl =
+  auto extractPitch =
       [&](Operation *op) -> std::optional<std::pair<Value, int64_t>> {
     if (!op || op->getNumOperands() != 2)
       return std::nullopt;
     if (named(op, "arith.muli")) {
-      for (int idxOp = 0; idxOp < 2; ++idxOp) {
-        Value maybePitch = op->getOperand(1 - idxOp);
-        Value maybeIdx = op->getOperand(idxOp);
-        std::optional<int64_t> pitch =
-            uniformInteger(peelViewsAndCasts(maybePitch));
-        if (!pitch && allowTritonForms && idxOp == 0) {
-          Value pitchLeaf = peelViewsAndCasts(maybePitch);
-          if (pitchLeaf.getType().isSignlessInteger())
-            pitch = std::max<int64_t>(c, 256);
-        }
+      for (int i = 0; i < 2; ++i) {
+        Value maybePitch = peelViewsAndCasts(op->getOperand(1 - i));
+        auto pitch = uniformInteger(maybePitch);
+        if (!pitch && allowTritonForms && i == 0 &&
+            maybePitch.getType().isSignlessInteger())
+          pitch = std::max<int64_t>(c, 256);
         if (pitch && validatePitch(*pitch))
-          return std::pair<Value, int64_t>{maybeIdx, *pitch};
+          return std::pair{op->getOperand(i), *pitch};
       }
-      return std::nullopt;
-    }
-    if (allowTritonForms && named(op, "arith.shli")) {
+    } else if (allowTritonForms && named(op, "arith.shli")) {
       if (auto shift = uniformInteger(peelViewsAndCasts(op->getOperand(1)));
-          shift && *shift >= 0 && *shift < 62) {
-        const int64_t pitch = int64_t(1) << *shift;
-        if (validatePitch(pitch))
-          return std::pair<Value, int64_t>{op->getOperand(0), pitch};
-      }
+          shift && *shift >= 0 && *shift < 62 &&
+          validatePitch(int64_t(1) << *shift))
+        return std::pair{op->getOperand(0), int64_t(1) << *shift};
     }
     return std::nullopt;
   };
@@ -226,40 +193,26 @@ matchRowIndexAndPitch(Value rowOffset, int64_t r, int64_t c,
     return leaf;
   };
 
-  Value cur = peelIntCasts(rowOffset);
-  if (Operation *b = def(cur);
-      named(b, "tt.broadcast") && b->getNumOperands() == 1)
-    cur = peelIntCasts(b->getOperand(0));
-
+  Value cur = peelIntCasts(peelUnary(peelIntCasts(rowOffset), "tt.broadcast"));
   // Form 1: 2D mul/shl outside expand_dims (`expand_dims(idx, 1) * pitch`).
-  if (auto mulPair = extractPitchFromMulOrShl(def(cur))) {
-    Value expandedVal = peelIntCasts(mulPair->first);
-    if (Operation *b = def(expandedVal);
-        named(b, "tt.broadcast") && b->getNumOperands() == 1)
-      expandedVal = peelIntCasts(b->getOperand(0));
-    Operation *expanded = def(expandedVal);
-    if (named(expanded, "tt.expand_dims") && expanded->getNumOperands() == 1 &&
-        axis(expanded, 1)) {
-      if (auto leaf = extractLoadedIndex1D(expanded->getOperand(0)))
-        return std::pair<Value, int64_t>{*leaf, mulPair->second};
-    }
+  if (auto mulPair = extractPitch(def(cur))) {
+    Value expandedVal =
+        peelIntCasts(peelUnary(peelIntCasts(mulPair->first), "tt.broadcast"));
+    if (Value ex = unwrapExpandAxis(expandedVal, 1))
+      if (auto leaf = extractLoadedIndex1D(ex))
+        return std::pair{*leaf, mulPair->second};
   }
-
   // Form 2: 1D mul/shl inside expand_dims (`(idx * pitch)[:, None]`), or
   // folded unit-stride (`idx[:, None]` when c == 1).
   if (allowTritonForms) {
-    Operation *expanded = def(cur);
-    if (named(expanded, "tt.expand_dims") && expanded->getNumOperands() == 1 &&
-        axis(expanded, 1)) {
-      Value inner = peelIntCasts(expanded->getOperand(0));
-      if (auto mulPair = extractPitchFromMulOrShl(def(inner))) {
+    if (Value ex = unwrapExpandAxis(cur, 1)) {
+      Value inner = peelIntCasts(ex);
+      if (auto mulPair = extractPitch(def(inner)))
         if (auto leaf = extractLoadedIndex1D(mulPair->first))
-          return std::pair<Value, int64_t>{*leaf, mulPair->second};
-      }
-      if (c == 1 && validatePitch(1)) {
+          return std::pair{*leaf, mulPair->second};
+      if (c == 1 && validatePitch(1))
         if (auto leaf = extractLoadedIndex1D(inner))
-          return std::pair<Value, int64_t>{*leaf, 1};
-      }
+          return std::pair{*leaf, int64_t(1)};
     }
   }
   return std::nullopt;
@@ -273,18 +226,13 @@ inline std::optional<int64_t> prefixBound(Value mask, int64_t size,
   Operation *b = def(mask);
   if (!named(b, "tt.broadcast") || b->getNumOperands() != 1)
     return std::nullopt;
-  Operation *expand = def(b->getOperand(0));
-  if (!named(expand, "tt.expand_dims") || expand->getNumOperands() != 1 ||
-      !axis(expand, expansionAxis))
-    return std::nullopt;
-  auto cmp = dyn_cast_or_null<arith::CmpIOp>(def(expand->getOperand(0)));
+  Value ex = unwrapExpandAxis(b->getOperand(0), expansionAxis);
+  auto cmp = ex ? dyn_cast_or_null<arith::CmpIOp>(def(ex)) : arith::CmpIOp{};
   if (!cmp || cmp.getPredicate() != arith::CmpIPredicate::slt ||
       !range(cmp.getLhs(), size))
     return std::nullopt;
   auto active = uniformInteger(peelViews(cmp.getRhs()));
-  if (!active || *active <= 0 || *active > size)
-    return std::nullopt;
-  return active;
+  return (active && *active > 0 && *active <= size) ? active : std::nullopt;
 }
 
 inline bool isRowIndexPredicate1D(Value v, Value indexLeaf, int64_t r,
@@ -348,38 +296,30 @@ inline int64_t deriveRowDiscreteUpperBound(Value valid1D, Value indexLeaf,
 inline std::optional<std::pair<int64_t, int64_t>>
 matchRowDiscreteMask(Value mask, int64_t r, int64_t c, Value indexLeaf) {
   auto matchRowOnly2D = [&](Value m) -> Value {
-    Operation *b = def(m);
-    Operation *ex = (named(b, "tt.broadcast") && b->getNumOperands() == 1)
-                        ? def(b->getOperand(0))
-                        : nullptr;
-    if (!named(ex, "tt.expand_dims") || ex->getNumOperands() != 1 ||
-        !axis(ex, 1) || !isRowIndexPredicate1D(ex->getOperand(0), indexLeaf, r))
-      return Value{};
-    return ex->getOperand(0);
+    Value ex = unwrapExpandAxis(unwrapUnary(m, "tt.broadcast"), 1);
+    return (ex && isRowIndexPredicate1D(ex, indexLeaf, r)) ? ex : Value{};
   };
   Value valid1D = matchRowOnly2D(mask);
   int64_t activeCols = c;
   if (!valid1D) {
     if (Operation *both = def(mask);
         named(both, "arith.andi") && both->getNumOperands() == 2) {
-      for (int i = 0; i < 2 && !valid1D; ++i) {
-        if (Value v = matchRowOnly2D(both->getOperand(i))) {
+      for (int i = 0; i < 2 && !valid1D; ++i)
+        if (Value v = matchRowOnly2D(both->getOperand(i)))
           if (auto k = prefixBound(both->getOperand(1 - i), c, 0)) {
             valid1D = v;
             activeCols = *k;
           }
-        }
-      }
     }
   }
   if (!valid1D)
     return std::nullopt;
   const int64_t hMax = deriveRowDiscreteUpperBound(valid1D, indexLeaf, r);
-  const int64_t hHat =
-      std::clamp<int64_t>(std::llround(static_cast<double>(hMax) *
-                                       kRowDiscreteMaskDefaultActiveRatio),
-                          1, r);
-  return std::pair<int64_t, int64_t>{hHat, activeCols};
+  return std::pair<int64_t, int64_t>{
+      std::clamp<int64_t>(
+          std::llround(double(hMax) * kRowDiscreteMaskDefaultActiveRatio), 1,
+          r),
+      activeCols};
 }
 
 inline std::optional<Geometry> match(Operation *op, bool fullGroupStore = false,
@@ -391,10 +331,7 @@ inline std::optional<Geometry> match(Operation *op, bool fullGroupStore = false,
   auto load = dyn_cast<triton::LoadOp>(op);
   if (load) {
     if ((fullGroupStore && !fullGroupF4 && !generalizedF1F2Load) ||
-        load.getIsVolatile() ||
-        load.getCache() != triton::CacheModifier::NONE ||
-        load.getEvict() != triton::EvictionPolicy::NORMAL ||
-        !load.getBoundaryCheck().empty())
+        !isDefaultLoadPolicy(load))
       return std::nullopt;
     if (!generalizedF1F2Load) {
       if (!load.getResult().hasOneUse())
@@ -409,12 +346,8 @@ inline std::optional<Geometry> match(Operation *op, bool fullGroupStore = false,
     address = load.getPtr();
     mask = load.getMask();
   } else {
-    if (generalizedF1F2Load)
-      return std::nullopt;
     auto store = dyn_cast<triton::StoreOp>(op);
-    if (!store || store.getCache() != triton::CacheModifier::NONE ||
-        store.getEvict() != triton::EvictionPolicy::NORMAL ||
-        !store.getBoundaryCheck().empty() ||
+    if (generalizedF1F2Load || !isDefaultStorePolicy(store) ||
         (!generalizedPayload &&
          !store.getValue().getDefiningOp<triton::LoadOp>()))
       return std::nullopt;
@@ -444,67 +377,52 @@ inline std::optional<Geometry> match(Operation *op, bool fullGroupStore = false,
     return std::nullopt;
   }
   auto leaf = dyn_cast<triton::PointerType>(ptrType.getElementType());
-  if (!leaf || leaf.getAddressSpace() != 1)
-    return std::nullopt;
-  if (generalizedPayload && (leaf.getPointeeType() != element ||
-                             ptrType.getShape() != type.getShape()))
+  if (!leaf || leaf.getAddressSpace() != 1 ||
+      (generalizedPayload && (leaf.getPointeeType() != element ||
+                              ptrType.getShape() != type.getShape())))
     return std::nullopt;
   const int64_t r = type.getDimSize(0), c = type.getDimSize(1);
-  if (generalizedF1F2Load) {
-    if (r <= 0 || c <= 0 || r * c < 32 || r * c * bytes > 65536)
-      return std::nullopt;
-  } else if (fullGroupF4) {
-    if (r <= 0 || c <= 0 || r * c < 32 || r * c * bytes > 16384)
-      return std::nullopt;
-  } else if (fullGroupStore) {
-    if (r <= 0 || c <= 0 || r > 1024 || c > 4096 || r * c < 32 ||
-        r * c * bytes > 65536)
-      return std::nullopt;
-  } else if (r < 2 || c < 2 || r > 4096 || c > 4096 || r * c > 8192) {
+  const bool shapeOk =
+      generalizedF1F2Load
+          ? (r > 0 && c > 0 && r * c >= 32 && r * c * bytes <= 65536)
+      : fullGroupF4 ? (r > 0 && c > 0 && r * c >= 32 && r * c * bytes <= 16384)
+      : fullGroupStore
+          ? (r > 0 && c > 0 && r <= 1024 && c <= 4096 && r * c >= 32 &&
+             r * c * bytes <= 65536)
+          : (r >= 2 && c >= 2 && r <= 4096 && c <= 4096 && r * c <= 8192);
+  if (!shapeOk)
     return std::nullopt;
-  }
   const bool allowTritonForms = generalizedF1F2Load || fullGroupStore;
   Operation *add = def(address);
   if (!named(add, "tt.addptr") || add->getNumOperands() != 2)
     return std::nullopt;
-  Value rowOffset, columnOffset;
-  Operation *sum = def(add->getOperand(1));
-  if (named(sum, "arith.addi") && sum->getNumOperands() == 2) {
-    if (matchColumnRange(sum->getOperand(1), r, c, allowTritonForms)) {
+  Value rowOffset;
+  if (Operation *sum = def(add->getOperand(1));
+      named(sum, "arith.addi") && sum->getNumOperands() == 2) {
+    if (matchColumnRange(sum->getOperand(1), r, c, allowTritonForms))
       rowOffset = sum->getOperand(0);
-      columnOffset = sum->getOperand(1);
-    } else if (allowTritonForms &&
-               matchColumnRange(sum->getOperand(0), r, c,
-                                /*allowCastsAndUnit=*/true)) {
+    else if (allowTritonForms &&
+             matchColumnRange(sum->getOperand(0), r, c, true))
       rowOffset = sum->getOperand(1);
-      columnOffset = sum->getOperand(0);
-    } else {
+    else
       return std::nullopt;
-    }
   } else if (allowTritonForms && c == 1) {
     // For UNIT_SIZE == 1 (e.g. 2B fp16 gather/scatter), `+ arange(0, 1)` folds.
     rowOffset = add->getOperand(1);
   } else {
-    Operation *rowAdd = def(add->getOperand(0));
-    if (named(rowAdd, "tt.broadcast") && rowAdd->getNumOperands() == 1)
-      rowAdd = def(rowAdd->getOperand(0));
-    if (!named(rowAdd, "tt.addptr") || rowAdd->getNumOperands() != 2)
+    Operation *rowAdd = def(peelUnary(add->getOperand(0), "tt.broadcast"));
+    if (!named(rowAdd, "tt.addptr") || rowAdd->getNumOperands() != 2 ||
+        !matchColumnRange(add->getOperand(1), r, c, allowTritonForms))
       return std::nullopt;
     rowOffset = rowAdd->getOperand(1);
-    columnOffset = add->getOperand(1);
-    if (!matchColumnRange(columnOffset, r, c, allowTritonForms))
-      return std::nullopt;
   }
 
   auto rowMatch = matchRowIndexAndPitch(rowOffset, r, c, generalizedF1F2Load,
                                         fullGroupF4, fullGroupStore);
   if (!rowMatch)
     return std::nullopt;
-  Value indexLeaf = rowMatch->first;
-  const int64_t pitch = rowMatch->second;
-
-  const auto makeGeometry = [&](int64_t h, int64_t k,
-                                bool rowDiscrete = false) {
+  auto [indexLeaf, pitch] = *rowMatch;
+  auto makeGeometry = [&](int64_t h, int64_t k, bool rowDiscrete = false) {
     return Geometry{
         h,
         k,
@@ -521,7 +439,7 @@ inline std::optional<Geometry> match(Operation *op, bool fullGroupStore = false,
     if (auto k = prefixBound(mask, c, 0))
       return makeGeometry(r, *k);
     if (auto rd = matchRowDiscreteMask(mask, r, c, indexLeaf))
-      return makeGeometry(rd->first, rd->second, /*rowDiscrete=*/true);
+      return makeGeometry(rd->first, rd->second, true);
     if (allowTritonForms && isGridRowBoundaryMask(mask, r))
       return makeGeometry(r, c);
   }
@@ -534,15 +452,11 @@ inline std::optional<Geometry> match(Operation *op, bool fullGroupStore = false,
     h = prefixBound(both->getOperand(1), r, 1);
     k = prefixBound(both->getOperand(0), c, 0);
   }
-  if (!h || !k)
-    return std::nullopt;
-  return makeGeometry(*h, *k);
+  return (h && k) ? std::optional(makeGeometry(*h, *k)) : std::nullopt;
 }
 
 inline double fittedStageCycles(const Geometry &g, int64_t factor) {
   const double bytes512 = (4.0 * g.rows * g.columns) / 512.0;
-  // SYS1000 from matched device-event A/B. A higher F in this scope is a
-  // one-live-program predicated tail, so there is no factor multiplier.
   if (factor == 1)
     return 43.46427574221577 + 108.32142184621522 * bytes512;
   if (factor == 2)
@@ -575,13 +489,14 @@ inline bool priceCompatibleSchedule(const StageRoutePlan &plan, int64_t factor,
 }
 
 inline bool generalizedF1LoadSchedule(const StageRoutePlan &plan) {
-  if (!plan.legal || plan.diagnostic<bool>("native_indirect_chain_applied"))
+  if (!plan.legal || plan.diagnostic<bool>("native_indirect_chain_applied") ||
+      plan.runtimeTailProgramCount != 0)
     return false;
-  if (plan.runtimePhysicalProgramCount > 1)
-    return plan.runtimeLogicalProgramsPerSchedulingSlot >= 1 &&
-           plan.runtimeFullGroupCount >= 1 && plan.runtimeTailProgramCount == 0;
-  return plan.runtimeLogicalProgramsPerSchedulingSlot == 1 &&
-         plan.runtimeFullGroupCount == 1 && plan.runtimeTailProgramCount == 0;
+  return plan.runtimePhysicalProgramCount > 1
+             ? (plan.runtimeLogicalProgramsPerSchedulingSlot >= 1 &&
+                plan.runtimeFullGroupCount >= 1)
+             : (plan.runtimeLogicalProgramsPerSchedulingSlot == 1 &&
+                plan.runtimeFullGroupCount == 1);
 }
 
 inline bool multiCoreFactorSchedule(const StageRoutePlan &plan, unsigned warps,
@@ -594,39 +509,32 @@ inline bool multiCoreFactorSchedule(const StageRoutePlan &plan, unsigned warps,
          !plan.diagnostic<bool>("native_indirect_chain_applied");
 }
 
-// This measurement owns the two concurrent logical programs of one full
-// physical group. A V1 launch with one live program per slot has its own fit.
-inline bool fullF2StoreSchedule(const StageRoutePlan &plan,
-                                const SimdSimtCostModelOptions &options) {
+inline bool fullGroupSchedule(const StageRoutePlan &plan,
+                              const SimdSimtCostModelOptions &options,
+                              int64_t factor, int64_t blocks) {
+  const int64_t programs = factor * blocks;
   return plan.legal && options.compileOn91095 &&
          options.wholeKernelSuperblockMaterializable &&
-         options.logicalProgramCountHint == 2 &&
-         options.sourceLogicalProgramCountHint == 2 &&
-         plan.runtimePhysicalProgramCount == 1 &&
-         plan.runtimeSchedulingSlotCount == 1 &&
-         plan.runtimeLogicalProgramsPerSchedulingSlot == 2 &&
+         options.logicalProgramCountHint == programs &&
+         options.sourceLogicalProgramCountHint == programs &&
+         plan.runtimePhysicalProgramCount == blocks &&
+         plan.runtimeSchedulingSlotCount == blocks &&
+         plan.runtimeLogicalProgramsPerSchedulingSlot == factor &&
          plan.runtimeFullGroupCount == 1 && plan.runtimeTailProgramCount == 0 &&
          plan.runtimeLoopIterationCount == 1 &&
          !plan.diagnostic<bool>("native_indirect_chain_applied");
 }
 
-// Full-group F4 calibration covers four concurrent logical programs per
-// physical AIV block across B in {1, 2, 4, 8} (P = 4 * B, no tail group).
+inline bool fullF2StoreSchedule(const StageRoutePlan &plan,
+                                const SimdSimtCostModelOptions &options) {
+  return fullGroupSchedule(plan, options, 2, 1);
+}
+
 inline bool fullF4Schedule(const StageRoutePlan &plan,
                            const SimdSimtCostModelOptions &options) {
-  const int64_t blocks = plan.runtimePhysicalProgramCount;
-  if (blocks != 1 && blocks != 2 && blocks != 4 && blocks != 8)
-    return false;
-  const int64_t programs = 4 * blocks;
-  return plan.legal && options.compileOn91095 &&
-         options.wholeKernelSuperblockMaterializable &&
-         options.logicalProgramCountHint == programs &&
-         options.sourceLogicalProgramCountHint == programs &&
-         plan.runtimeSchedulingSlotCount == blocks &&
-         plan.runtimeLogicalProgramsPerSchedulingSlot == 4 &&
-         plan.runtimeFullGroupCount == 1 && plan.runtimeTailProgramCount == 0 &&
-         plan.runtimeLoopIterationCount == 1 &&
-         !plan.diagnostic<bool>("native_indirect_chain_applied");
+  const int64_t b = plan.runtimePhysicalProgramCount;
+  return (b == 1 || b == 2 || b == 4 || b == 8) &&
+         fullGroupSchedule(plan, options, 4, b);
 }
 
 inline double expectedScaledQuote(const StageRoutePlan &plan, size_t stageIndex,
@@ -639,18 +547,15 @@ inline double expectedScaledQuote(const StageRoutePlan &plan, size_t stageIndex,
   if (hasV1Schedule && !insideV1Loop)
     return unitPrice;
   if (plan.candidate == StageKernelRouteKind::AllSIMD)
-    return static_cast<double>(
-               std::max<int64_t>(1, run.logicalProgramsPerSchedulingSlot)) *
+    return double(std::max<int64_t>(1, run.logicalProgramsPerSchedulingSlot)) *
            unitPrice;
   if (plan.candidate == StageKernelRouteKind::AllSIMT) {
     if (hasV1Schedule && insideV1Loop && hasLinearPredicatedTail &&
-        run.tailProgramCount > 0 && plan.routeSuperblockFactor > 1) {
-      return static_cast<double>(run.fullGroupCount) * unitPrice +
-             (unitPrice / static_cast<double>(plan.routeSuperblockFactor)) *
-                 static_cast<double>(run.tailProgramCount);
-    }
-    return static_cast<double>(std::max<int64_t>(1, run.loopIterationCount)) *
-           unitPrice;
+        run.tailProgramCount > 0 && plan.routeSuperblockFactor > 1)
+      return double(run.fullGroupCount) * unitPrice +
+             (unitPrice / double(plan.routeSuperblockFactor)) *
+                 double(run.tailProgramCount);
+    return double(std::max<int64_t>(1, run.loopIterationCount)) * unitPrice;
   }
   return unitPrice;
 }
@@ -681,6 +586,246 @@ inline bool quotesPreserved(const StageRoutePlan &plan,
   return true;
 }
 
+inline F1F2LoadShape makeLoadShape(const Geometry &g, int64_t activeCores) {
+  const auto &sh = g.fullGroupStoreShape;
+  return F1F2LoadShape{sh.rows,          sh.columns, sh.activeRows,
+                       sh.activeColumns, g.rowPitch, sh.elementBytes,
+                       activeCores};
+}
+
+inline F1StoreShape makeStoreShape(const Geometry &g, int64_t activeCores) {
+  const auto &sh = g.fullGroupStoreShape;
+  return F1StoreShape{sh.rows,          sh.columns, sh.activeRows,
+                      sh.activeColumns, g.rowPitch, sh.elementBytes,
+                      activeCores};
+}
+
+template <typename Costs>
+inline auto findImpl(Costs &costs, StageMode mode, bool localScope,
+                     int64_t factor, int64_t aivSubblocks) {
+  return llvm::find_if(costs, [&](const auto &cost) {
+    const auto &p = cost.implementation;
+    return p.mode == mode && p.localScope == localScope &&
+           p.superblockFactor == factor && p.aivSubblocks == aivSubblocks;
+  });
+}
+
+inline std::vector<Geometry> matchAllStageOps(ArrayRef<Operation *> ops,
+                                              bool fullGroupStore,
+                                              bool fullGroupF4,
+                                              bool generalizedF1F2Load) {
+  std::vector<Geometry> out;
+  out.reserve(ops.size());
+  for (Operation *op : ops) {
+    auto g = match(op, fullGroupStore, fullGroupF4, generalizedF1F2Load);
+    if (!g)
+      return {};
+    out.push_back(*g);
+  }
+  return out;
+}
+
+inline double priceSimtOp(const Geometry &g, int64_t factor, unsigned warps,
+                          int64_t activeCores, int64_t physicalPrograms,
+                          bool multiCoreFactor, bool fullGroupStore,
+                          bool fullGroupF4, bool allowLegacyFallback,
+                          bool &usedF1LoadFormula) {
+  const auto &sh = g.fullGroupStoreShape;
+  if (multiCoreFactor)
+    return g.isLoad ? fittedMultiCoreLoadGroupSystemCycles(
+                          makeLoadShape(g, activeCores), warps, factor)
+                    : fittedMultiCoreStoreGroupSystemCycles(
+                          makeStoreShape(g, activeCores), warps, factor);
+  if (factor == 1 && !g.isLoad)
+    return fittedF1StoreSystemCycles(makeStoreShape(g, activeCores), warps);
+  if (factor == 1 && g.isLoad) {
+    const double p =
+        fittedF1LoadSystemCycles(makeLoadShape(g, activeCores), warps);
+    if (std::isfinite(p)) {
+      usedF1LoadFormula = true;
+      return p;
+    }
+    return allowLegacyFallback ? fittedStageCycles(g, factor) : p;
+  }
+  if (fullGroupStore) {
+    if (g.isLoad)
+      return fittedF2LoadSystemCycles(makeLoadShape(g, activeCores), warps);
+    if (g.rowPitch != 256 && g.rowPitch != 1024 && g.rowPitch != 32768)
+      return std::numeric_limits<double>::quiet_NaN();
+    double p = fittedF2StoreSystemCycles(sh, warps);
+    return (g.isRowDiscreteMask && std::isfinite(p))
+               ? std::max(1.0, p * kRowDiscreteF2StoreOverlapScale)
+               : p;
+  }
+  if (fullGroupF4) {
+    const F4SegmentsShape f4{sh.rows,          sh.columns, sh.activeRows,
+                             sh.activeColumns, g.rowPitch, sh.elementBytes};
+    double p =
+        g.isLoad ? fittedF4LoadSystemCycles(f4, warps)
+                 : fittedF4StoreSystemCycles(f4, warps, physicalPrograms,
+                                             /*disableConf2kMultiBlock=*/true);
+    if (g.isRowDiscreteMask && std::isfinite(p)) {
+      if (g.isLoad && warps == 16)
+        p = std::max(1.0, p * kRowDiscreteF4W16LoadDivergenceScale);
+      else if (!g.isLoad)
+        p = std::max(1.0, p * kRowDiscreteF4StoreOverlapScale);
+    }
+    return p;
+  }
+  return fittedStageCycles(g, factor);
+}
+
+inline double priceSimdOp(const Geometry &g, int64_t activeCores,
+                          int64_t iterCount, int64_t sharedLoopMaskLoadCount,
+                          bool &anyLoopRowMask) {
+  const auto &sh = g.fullGroupStoreShape;
+  const bool loopRowMask = g.isRowDiscreteMask && g.isLoad && iterCount > 1 &&
+                           sh.columns * sh.elementBytes >= 32;
+  anyLoopRowMask |= loopRowMask;
+  if (loopRowMask)
+    return fittedSimdRank2SegmentsLoopRowMaskedLoadSystemCycles(
+        makeLoadShape(g, activeCores), sharedLoopMaskLoadCount);
+  if (g.isRowDiscreteMask)
+    return fittedSimdRank2SegmentsRowDiscreteSystemCycles(
+        makeLoadShape(g, activeCores), g.isLoad);
+  if (!g.isLoad && activeCores > 1 && sh.activeRows == sh.rows &&
+      sh.activeColumns == sh.columns)
+    return fittedSimdRank2SegmentsStoreSystemCycles(
+        makeStoreShape(g, activeCores));
+  return fittedSimdRank2SegmentsLoadSystemCycles(makeLoadShape(g, activeCores));
+}
+
+inline bool syncMixedStageQuotes(StageCostTable &mixedPriced,
+                                 const std::map<size_t, double> &stageQuotes,
+                                 StageMode mode, bool localScope,
+                                 int64_t factor,
+                                 bool clearLocalCompletionInclusive) {
+  bool synced = false;
+  for (const auto &[index, price] : stageQuotes) {
+    for (auto &cost : mixedPriced.stages[index].implementations) {
+      const auto &p = cost.implementation;
+      if (p.mode == mode && p.localScope == localScope &&
+          p.superblockFactor == factor) {
+        cost.totalCycles = price;
+        cost.resources = StageResourceCycles{};
+        if (clearLocalCompletionInclusive)
+          cost.localScopeCompletionInclusive = false;
+        synced = true;
+      }
+    }
+  }
+  return synced;
+}
+
+inline bool stageRunMatches(const StageRoutePlan &baseline,
+                            const LogicalStage &s,
+                            const StageRuntimeSchedule &run, int64_t factor,
+                            bool fullGroupStore, bool fullGroupF4,
+                            bool multiCoreFactor, bool multiTileMultiCoreF1) {
+  if (!multiCoreFactor && !multiTileMultiCoreF1 && run.loopIterationCount != 1)
+    return false;
+  if (fullGroupStore || fullGroupF4) {
+    const int64_t expectedLps = fullGroupF4 ? 4 : 2;
+    const int64_t expectedSlots =
+        fullGroupF4 ? baseline.runtimePhysicalProgramCount : 1;
+    return run.logicalProgramsPerSchedulingSlot == expectedLps &&
+           run.schedulingSlotCount == expectedSlots &&
+           run.fullGroupCount == 1 && run.tailProgramCount == 0 &&
+           run.tailMode == "factorF_only" &&
+           !s.features.insideAutoBlockifyV1Loop;
+  }
+  if (multiCoreFactor)
+    return run.logicalProgramsPerSchedulingSlot >= factor &&
+           run.fullGroupCount >= 1 && run.tailProgramCount >= 0 &&
+           run.tailProgramCount < factor;
+  return multiTileMultiCoreF1 ||
+         (run.logicalProgramsPerSchedulingSlot == 1 &&
+          (factor <= 1 || (s.features.insideAutoBlockifyV1Loop &&
+                           run.tailMode == "factorF_predicated_tail")));
+}
+
+using TargetList = std::vector<std::pair<size_t, std::vector<Geometry>>>;
+
+inline bool tryRepriceSimdStage(
+    size_t index, const std::vector<Geometry> &geoms,
+    const StagePartition &partition, const TargetList &selectedTargets,
+    const StageCostModelSummary &routes,
+    std::vector<StageImplementationCost> &costs, int64_t activeCores,
+    unsigned warps, double iterScale, std::map<size_t, double> &simdQuotes,
+    bool &syncedMixedSimd) {
+  if (index >= routes.allSimd.implementations.size())
+    return false;
+  const auto &sImpl = routes.allSimd.implementations[index];
+  if (sImpl.mode != StageMode::SIMD || sImpl.localScope ||
+      sImpl.superblockFactor != 1 || sImpl.aivSubblocks != 1)
+    return false;
+  bool allEligible = true, anyFullMc = false, anyRowDiscrete = false;
+  for (const Geometry &g : geoms) {
+    const auto &sh = g.fullGroupStoreShape;
+    const bool full =
+        sh.activeRows == sh.rows && sh.activeColumns == sh.columns;
+    allEligible &=
+        (g.isLoad && full) ||
+        (!g.isLoad && !g.isRowDiscreteMask && activeCores > 1 && full) ||
+        (g.isRowDiscreteMask && sh.activeColumns == sh.columns);
+    anyFullMc |= !g.isRowDiscreteMask && activeCores > 1 && full;
+    anyRowDiscrete |= g.isRowDiscreteMask;
+  }
+  if (!allEligible)
+    return false;
+  auto simdIt = findImpl(costs, StageMode::SIMD, false, 1, 1);
+  if (simdIt == costs.end() ||
+      !(warps == 32 || anyFullMc || anyRowDiscrete ||
+        simdIt->resources.indirectMemoryAnalyticalFallback))
+    return false;
+  const auto &s = partition.stages[index];
+  int64_t sharedLoopMaskLoadCount = 1;
+  if (s.iterationCount > 1 && anyRowDiscrete) {
+    int64_t count = 0;
+    for (const auto &[otherIdx, otherGeoms] : selectedTargets) {
+      if (partition.stages[otherIdx].iterationCount != s.iterationCount ||
+          partition.stages[otherIdx].enclosingLoopStages !=
+              s.enclosingLoopStages)
+        continue;
+      count += llvm::count_if(otherGeoms, [](const Geometry &og) {
+        return og.isRowDiscreteMask && og.isLoad;
+      });
+    }
+    sharedLoopMaskLoadCount = std::max<int64_t>(1, count);
+  }
+  double singleIterSimd = 0.0;
+  bool anyLoopRowMask = false;
+  for (const Geometry &g : geoms) {
+    const double opSimd = priceSimdOp(g, activeCores, s.iterationCount,
+                                      sharedLoopMaskLoadCount, anyLoopRowMask);
+    if (!std::isfinite(opSimd) || opSimd <= 0)
+      return false;
+    singleIterSimd += opSimd;
+  }
+  if (!std::isfinite(singleIterSimd) || singleIterSimd <= 0)
+    return false;
+  const double simdPrice = iterScale * singleIterSimd;
+  simdIt->totalCycles = simdPrice;
+  simdIt->resources = StageResourceCycles{};
+  if (geoms.front().isLoad) {
+    simdIt->resources.load = simdPrice;
+    simdIt->indirectLoadPricing =
+        anyLoopRowMask   ? "calibrated_simd_rank2_segments_load_loop_row_masked"
+        : anyRowDiscrete ? "calibrated_simd_rank2_segments_load_row_discrete"
+                         : "calibrated_simd_rank2_segments_load";
+  } else {
+    simdIt->resources.store = simdPrice;
+    simdIt->indirectStorePricing =
+        anyRowDiscrete ? "calibrated_simd_rank2_segments_store_row_discrete"
+                       : "calibrated_simd_rank2_segments_store";
+  }
+  simdQuotes.emplace(index, simdPrice);
+  if (routes.mixed.legal && index < routes.mixed.implementations.size() &&
+      routes.mixed.implementations[index].mode == StageMode::SIMD)
+    syncedMixedSimd = true;
+  return true;
+}
+
 inline bool apply(const StagePartition &partition, const StageCostTable &table,
                   const HardwareProfile &hardware,
                   const SimdSimtCostModelOptions &options, double mhz,
@@ -707,12 +852,10 @@ inline bool apply(const StagePartition &partition, const StageCostTable &table,
                                  !hasV1Schedule &&
                                  fullF2 != routes.allSimtFactorPlans.end() &&
                                  fullF2StoreSchedule(fullF2->second, options);
-
   const auto fullF4 = routes.allSimtFactorPlans.find(4);
   const bool canQuoteFullF4 = supportsF4Warps(warps) && !hasV1Schedule &&
                               fullF4 != routes.allSimtFactorPlans.end() &&
                               fullF4Schedule(fullF4->second, options);
-
   const auto f1 = routes.allSimtFactorPlans.find(1);
   const bool canQuoteF1 = f1 != routes.allSimtFactorPlans.end() &&
                           priceCompatibleSchedule(f1->second, 1, options);
@@ -725,10 +868,7 @@ inline bool apply(const StagePartition &partition, const StageCostTable &table,
       f1->second.runtimePhysicalProgramCount > 1 &&
       f1_store_detail::isLegalMultiCoreStoreWF(warps, 1);
 
-  std::vector<std::pair<size_t, std::vector<Geometry>>> targets;
-  std::vector<std::pair<size_t, std::vector<Geometry>>> f1Targets;
-  std::vector<std::pair<size_t, std::vector<Geometry>>> fullStoreTargets;
-  std::vector<std::pair<size_t, std::vector<Geometry>>> fullF4Targets;
+  TargetList targets, f1Targets, fullStoreTargets, fullF4Targets;
   for (size_t i = 0; i < partition.stages.size(); ++i) {
     const auto &s = partition.stages[i];
     if (table.stages[i].model != "partial_continuous_tile_memory" ||
@@ -739,74 +879,51 @@ inline bool apply(const StagePartition &partition, const StageCostTable &table,
         (s.operations.size() == 1 && s.iterationCount == 1);
     bool f1Matched = false;
     if (canQuoteF1Load || (canQuoteFullStore && singleStraightLine)) {
-      std::vector<Geometry> matchedLoads;
-      bool allMatched = true;
-      for (Operation *op : s.operations) {
-        auto geometry = match(op, /*fullGroupStore=*/false,
-                              /*fullGroupF4=*/false,
-                              /*generalizedF1F2Load=*/true);
-        if (!geometry) {
-          allMatched = false;
-          break;
-        }
-        matchedLoads.push_back(*geometry);
-      }
-      if (allMatched && !matchedLoads.empty()) {
+      if (auto matched = matchAllStageOps(s.operations, false, false, true);
+          !matched.empty()) {
         if (canQuoteF1Load) {
-          f1Targets.emplace_back(i, matchedLoads);
+          f1Targets.emplace_back(i, matched);
           f1Matched = true;
         }
         if (canQuoteFullStore && singleStraightLine)
-          fullStoreTargets.emplace_back(i, std::move(matchedLoads));
+          fullStoreTargets.emplace_back(i, std::move(matched));
       }
     }
     if (warps == 4 && singleStraightLine) {
-      if (auto geometry = match(s.operations.front())) {
-        std::vector<Geometry> one{*geometry};
+      if (auto g = match(s.operations.front())) {
+        std::vector<Geometry> one{*g};
         targets.emplace_back(i, one);
-        if (canQuoteF1 && geometry->isLoad && !f1Matched)
+        if (canQuoteF1 && g->isLoad && !f1Matched)
           f1Targets.emplace_back(i, std::move(one));
       }
     }
     if (canQuoteFullStore || canQuoteF1 || canQuoteMultiCoreF1Store) {
-      std::vector<Geometry> matchedStores;
-      bool allMatched = true;
-      bool allF1Legal = true;
-      for (Operation *op : s.operations) {
-        auto geometry = match(op, /*fullGroupStore=*/true);
-        if (!geometry) {
-          allMatched = false;
-          break;
-        }
-        const auto &sh = geometry->fullGroupStoreShape;
-        const bool p1StoreOk = canQuoteF1 && singleStraightLine &&
-                               sh.rows <= 64 && sh.rows * sh.columns <= 8192;
-        const bool mcStoreOk = canQuoteMultiCoreF1Store && sh.rows <= 1024 &&
-                               sh.rows * sh.columns * sh.elementBytes <= 65536;
-        if (!p1StoreOk && !mcStoreOk)
-          allF1Legal = false;
-        matchedStores.push_back(*geometry);
-      }
-      if (allMatched && !matchedStores.empty()) {
+      if (auto matched = matchAllStageOps(s.operations, true, false, false);
+          !matched.empty()) {
+        const bool allF1Legal = llvm::all_of(matched, [&](const Geometry &g) {
+          const auto &sh = g.fullGroupStoreShape;
+          return (canQuoteF1 && singleStraightLine && sh.rows <= 64 &&
+                  sh.rows * sh.columns <= 8192) ||
+                 (canQuoteMultiCoreF1Store && sh.rows <= 1024 &&
+                  sh.rows * sh.columns * sh.elementBytes <= 65536);
+        });
         if (canQuoteFullStore && singleStraightLine)
-          fullStoreTargets.emplace_back(i, matchedStores);
+          fullStoreTargets.emplace_back(i, matched);
         if (allF1Legal)
-          f1Targets.emplace_back(i, std::move(matchedStores));
+          f1Targets.emplace_back(i, std::move(matched));
       }
     }
     if (canQuoteFullF4 && singleStraightLine) {
-      if (auto geometry = match(s.operations.front(), /*fullGroupStore=*/false,
-                                /*fullGroupF4=*/true))
-        fullF4Targets.emplace_back(i, std::vector<Geometry>{*geometry});
+      if (auto g = match(s.operations.front(), false, true))
+        fullF4Targets.emplace_back(i, std::vector<Geometry>{*g});
     }
   }
   if (targets.empty() && f1Targets.empty() && fullStoreTargets.empty() &&
       fullF4Targets.empty())
     return false;
 
-  bool changed = false;
+  bool changed = false, syncedMixedAny = false;
   StageCostTable mixedPriced = table;
-  bool syncedMixedAny = false;
   for (auto &entry : routes.allSimtFactorPlans) {
     const int64_t factor = entry.first;
     auto &baseline = entry.second;
@@ -819,31 +936,24 @@ inline bool apply(const StagePartition &partition, const StageCostTable &table,
                                   : fullGroupStore ? fullStoreTargets
                                   : fullGroupF4    ? fullF4Targets
                                                    : targets;
-    if (selectedTargets.empty())
+    if (selectedTargets.empty() ||
+        (!fullGroupStore && !fullGroupF4 && !multiCoreFactor &&
+         ((factor != 1 && factor != 2) ||
+          (factor == 1 ? !canQuoteF1Load
+                       : !priceCompatibleSchedule(baseline, factor, options)))))
       continue;
-    if (!fullGroupStore && !fullGroupF4 && !multiCoreFactor &&
-        ((factor != 1 && factor != 2) ||
-         (factor == 1 ? !canQuoteF1Load
-                      : !priceCompatibleSchedule(baseline, factor, options))))
-      continue;
+
     StageCostTable priced = table;
-    std::map<size_t, double> quotes;
-    std::map<size_t, double> simdQuotes;
-    std::map<size_t, double> localMixedUpdates;
-    bool syncedMixedLocal = false;
-    bool syncedMixedSimd = false;
+    std::map<size_t, double> quotes, simdQuotes, localMixedUpdates;
+    bool syncedMixedLocal = false, syncedMixedSimd = false;
     for (const auto &[index, geoms] : selectedTargets) {
-      if (geoms.empty())
+      if (geoms.empty() || index >= baseline.implementations.size() ||
+          index >= baseline.runtimeStages.size())
         continue;
       const Geometry &primary = geoms.front();
-      // F2 Store calibration on P=1 is defined only for a full two-program
-      // group; multi-core F=2 Store is priced via the unified P=56 Store model.
       if (factor == 2 && !fullGroupStore && !multiCoreFactor && !primary.isLoad)
         continue;
       const auto &s = partition.stages[index];
-      if (index >= baseline.implementations.size() ||
-          index >= baseline.runtimeStages.size())
-        continue;
       const auto &impl = baseline.implementations[index];
       const auto &run = baseline.runtimeStages[index];
       const bool multiTileMultiCoreF1 =
@@ -852,105 +962,23 @@ inline bool apply(const StagePartition &partition, const StageCostTable &table,
           run.fullGroupCount >= 1 && run.tailProgramCount == 0;
       if (impl.mode != StageMode::SIMT || impl.localScope ||
           impl.superblockFactor != factor || impl.aivSubblocks != 1 ||
-          (!multiCoreFactor && !multiTileMultiCoreF1 &&
-           run.loopIterationCount != 1))
+          !stageRunMatches(baseline, s, run, factor, fullGroupStore,
+                           fullGroupF4, multiCoreFactor, multiTileMultiCoreF1))
         continue;
-      if (fullGroupStore) {
-        if (run.logicalProgramsPerSchedulingSlot != 2 ||
-            run.schedulingSlotCount != 1 || run.fullGroupCount != 1 ||
-            run.tailProgramCount != 0 || run.tailMode != "factorF_only" ||
-            s.features.insideAutoBlockifyV1Loop)
-          continue;
-      } else if (fullGroupF4) {
-        if (run.logicalProgramsPerSchedulingSlot != 4 ||
-            run.schedulingSlotCount != baseline.runtimePhysicalProgramCount ||
-            run.fullGroupCount != 1 || run.tailProgramCount != 0 ||
-            run.tailMode != "factorF_only" ||
-            s.features.insideAutoBlockifyV1Loop)
-          continue;
-      } else if (multiCoreFactor) {
-        if (run.logicalProgramsPerSchedulingSlot < factor ||
-            run.fullGroupCount < 1 || run.tailProgramCount < 0 ||
-            run.tailProgramCount >= factor)
-          continue;
-      } else if (multiTileMultiCoreF1) {
-        // Multi-core F=1 supports arbitrary logicalProgramsPerSchedulingSlot.
-      } else if (run.logicalProgramsPerSchedulingSlot != 1 ||
-                 (factor > 1 && (!s.features.insideAutoBlockifyV1Loop ||
-                                 run.tailMode != "factorF_predicated_tail"))) {
-        continue;
-      }
       auto &costs = priced.stages[index].implementations;
-      auto it = llvm::find_if(costs, [&](const auto &cost) {
-        const auto &p = cost.implementation;
-        return p.mode == StageMode::SIMT && !p.localScope &&
-               p.superblockFactor == factor && p.aivSubblocks == 1;
-      });
+      auto it = findImpl(costs, StageMode::SIMT, false, factor, 1);
       if (it == costs.end())
         continue;
-      const int64_t activeVectorCores =
+      const int64_t activeCores =
           std::max<int64_t>(1, baseline.runtimePhysicalProgramCount);
-      const double iterScale =
-          static_cast<double>(std::max<int64_t>(1, s.iterationCount));
-      const bool dev7Store = factor == 1 && !primary.isLoad;
+      const double iterScale = double(std::max<int64_t>(1, s.iterationCount));
       double singleIterPrice = 0.0;
-      bool allOpsPriced = true;
-      bool usedF1LoadFormula = false;
-      for (const Geometry &geometry : geoms) {
-        const auto &shape = geometry.fullGroupStoreShape;
-        const F1F2LoadShape f1f2LoadShape{
-            shape.rows,          shape.columns,     shape.activeRows,
-            shape.activeColumns, geometry.rowPitch, shape.elementBytes,
-            activeVectorCores};
-        const F1StoreShape f1StoreShape{shape.rows,        shape.columns,
-                                        shape.activeRows,  shape.activeColumns,
-                                        geometry.rowPitch, shape.elementBytes,
-                                        activeVectorCores};
-        double opPrice = std::numeric_limits<double>::quiet_NaN();
-        if (multiCoreFactor) {
-          opPrice = geometry.isLoad
-                        ? fittedMultiCoreLoadGroupSystemCycles(f1f2LoadShape,
-                                                               warps, factor)
-                        : fittedMultiCoreStoreGroupSystemCycles(f1StoreShape,
-                                                                warps, factor);
-        } else if (factor == 1 && !geometry.isLoad) {
-          opPrice = fittedF1StoreSystemCycles(f1StoreShape, warps);
-        } else if (factor == 1 && geometry.isLoad) {
-          opPrice = fittedF1LoadSystemCycles(f1f2LoadShape, warps);
-          if (std::isfinite(opPrice))
-            usedF1LoadFormula = true;
-          else if (geoms.size() == 1 && s.iterationCount == 1)
-            opPrice = fittedStageCycles(geometry, factor);
-        } else if (fullGroupStore) {
-          if (geometry.isLoad) {
-            opPrice = fittedF2LoadSystemCycles(f1f2LoadShape, warps);
-          } else if (geometry.rowPitch == 256 || geometry.rowPitch == 1024 ||
-                     geometry.rowPitch == 32768) {
-            opPrice = fittedF2StoreSystemCycles(shape, warps);
-            if (geometry.isRowDiscreteMask && std::isfinite(opPrice))
-              opPrice =
-                  std::max(1.0, opPrice * kRowDiscreteF2StoreOverlapScale);
-          }
-        } else if (fullGroupF4) {
-          const F4SegmentsShape f4Shape{shape.rows,        shape.columns,
-                                        shape.activeRows,  shape.activeColumns,
-                                        geometry.rowPitch, shape.elementBytes};
-          opPrice = geometry.isLoad ? fittedF4LoadSystemCycles(f4Shape, warps)
-                                    : fittedF4StoreSystemCycles(
-                                          f4Shape, warps,
-                                          baseline.runtimePhysicalProgramCount,
-                                          /*disableConf2kMultiBlock=*/true);
-          if (geometry.isRowDiscreteMask && std::isfinite(opPrice)) {
-            if (geometry.isLoad && warps == 16)
-              opPrice =
-                  std::max(1.0, opPrice * kRowDiscreteF4W16LoadDivergenceScale);
-            else if (!geometry.isLoad)
-              opPrice =
-                  std::max(1.0, opPrice * kRowDiscreteF4StoreOverlapScale);
-          }
-        } else {
-          opPrice = fittedStageCycles(geometry, factor);
-        }
+      bool allOpsPriced = true, usedF1LoadFormula = false;
+      for (const Geometry &g : geoms) {
+        const double opPrice = priceSimtOp(
+            g, factor, warps, activeCores, baseline.runtimePhysicalProgramCount,
+            multiCoreFactor, fullGroupStore, fullGroupF4,
+            geoms.size() == 1 && s.iterationCount == 1, usedF1LoadFormula);
         if (!std::isfinite(opPrice) || opPrice <= 0) {
           allOpsPriced = false;
           break;
@@ -967,179 +995,47 @@ inline bool apply(const StagePartition &partition, const StageCostTable &table,
       if (multiCoreFactor) {
         it->predicatedTailBodyCycles.clear();
         it->predicatedTailBodyCycles.reserve(static_cast<size_t>(factor - 1));
-        const double perTilePrice = price / static_cast<double>(factor);
-        for (int64_t activePrograms = 1; activePrograms < factor;
-             ++activePrograms)
-          it->predicatedTailBodyCycles.push_back(
-              perTilePrice * static_cast<double>(activePrograms));
+        const double perTilePrice = price / double(factor);
+        for (int64_t active = 1; active < factor; ++active)
+          it->predicatedTailBodyCycles.push_back(perTilePrice * double(active));
       }
       if (primary.isLoad) {
         it->resources.load = price;
         it->indirectLoadPricing =
-            fullGroupF4
-                ? "calibrated_simt_segments_f4_full_load"
-                : (fullGroupStore
-                       ? "calibrated_simt_segments_f2_full_load"
-                       : (usedF1LoadFormula ? "calibrated_simt_segments_f1_load"
-                                            : "calibrated_simt_segments"));
+            fullGroupF4         ? "calibrated_simt_segments_f4_full_load"
+            : fullGroupStore    ? "calibrated_simt_segments_f2_full_load"
+            : usedF1LoadFormula ? "calibrated_simt_segments_f1_load"
+                                : "calibrated_simt_segments";
       } else {
         it->resources.store = price;
         it->indirectStorePricing =
-            dev7Store
-                ? "calibrated_simt_segments_f1_dev7_store"
-                : (fullGroupStore
-                       ? "calibrated_simt_segments_f2_full_store"
-                       : (fullGroupF4 ? "calibrated_simt_segments_f4_full_store"
-                                      : "calibrated_simt_segments"));
+            (factor == 1)    ? "calibrated_simt_segments_f1_dev7_store"
+            : fullGroupStore ? "calibrated_simt_segments_f2_full_store"
+            : fullGroupF4    ? "calibrated_simt_segments_f4_full_store"
+                             : "calibrated_simt_segments";
       }
-      // Reprice pure-SIMD Rank-2 Segments Load (and full-tile multi-core or
-      // row-discrete Store) alongside F1 SIMT when no normal-segments bundle or
-      // measured operator incremental curve owns it (and unconditionally at
-      // W=32 where paired 1650 MHz single-stage SIMD vs SIMT models are jointly
-      // calibrated).
-      bool repricedSimdStage = false;
-      const bool allSimdEligible = llvm::all_of(geoms, [&](const Geometry &g) {
-        const auto &sh = g.fullGroupStoreShape;
-        const bool fullLoad = g.isLoad && sh.activeRows == sh.rows &&
-                              sh.activeColumns == sh.columns;
-        const bool fullMcStore =
-            !g.isLoad && !g.isRowDiscreteMask && activeVectorCores > 1 &&
-            sh.activeRows == sh.rows && sh.activeColumns == sh.columns;
-        const bool rowDisc =
-            g.isRowDiscreteMask && sh.activeColumns == sh.columns;
-        return fullLoad || fullMcStore || rowDisc;
-      });
-      const bool anyFullMc = llvm::any_of(geoms, [&](const Geometry &g) {
-        const auto &sh = g.fullGroupStoreShape;
-        return !g.isRowDiscreteMask && activeVectorCores > 1 &&
-               sh.activeRows == sh.rows && sh.activeColumns == sh.columns;
-      });
-      const bool anyRowDiscrete = llvm::any_of(
-          geoms, [](const Geometry &g) { return g.isRowDiscreteMask; });
-      if (factor == 1 && canQuoteSimdLoad && allSimdEligible &&
-          index < routes.allSimd.implementations.size()) {
-        const auto &sImpl = routes.allSimd.implementations[index];
-        if (sImpl.mode == StageMode::SIMD && !sImpl.localScope &&
-            sImpl.superblockFactor == 1 && sImpl.aivSubblocks == 1) {
-          auto simdIt = llvm::find_if(costs, [&](const auto &cost) {
-            const auto &p = cost.implementation;
-            return p.mode == StageMode::SIMD && !p.localScope &&
-                   p.superblockFactor == 1 && p.aivSubblocks == 1;
-          });
-          if (simdIt != costs.end() &&
-              (warps == 32 || anyFullMc || anyRowDiscrete ||
-               simdIt->resources.indirectMemoryAnalyticalFallback)) {
-            int64_t sharedLoopMaskLoadCount = 1;
-            if (s.iterationCount > 1 && anyRowDiscrete) {
-              int64_t count = 0;
-              for (const auto &[otherIdx, otherGeoms] : selectedTargets) {
-                if (partition.stages[otherIdx].iterationCount !=
-                        s.iterationCount ||
-                    partition.stages[otherIdx].enclosingLoopStages !=
-                        s.enclosingLoopStages)
-                  continue;
-                for (const Geometry &og : otherGeoms) {
-                  if (og.isRowDiscreteMask && og.isLoad)
-                    ++count;
-                }
-              }
-              sharedLoopMaskLoadCount = std::max<int64_t>(1, count);
-            }
-            double singleIterSimd = 0.0;
-            bool allSimdPriced = true;
-            bool anyLoopRowMask = false;
-            for (const Geometry &geometry : geoms) {
-              const auto &shape = geometry.fullGroupStoreShape;
-              const F1F2LoadShape f1f2LoadShape{
-                  shape.rows,          shape.columns,     shape.activeRows,
-                  shape.activeColumns, geometry.rowPitch, shape.elementBytes,
-                  activeVectorCores};
-              const F1StoreShape f1StoreShape{
-                  shape.rows,          shape.columns,     shape.activeRows,
-                  shape.activeColumns, geometry.rowPitch, shape.elementBytes,
-                  activeVectorCores};
-              const bool loopPipelinedRowMaskLoad =
-                  geometry.isRowDiscreteMask && geometry.isLoad &&
-                  s.iterationCount > 1 &&
-                  shape.columns * shape.elementBytes >= 32;
-              anyLoopRowMask |= loopPipelinedRowMaskLoad;
-              const bool fullTileMultiCoreStore =
-                  !geometry.isLoad && !geometry.isRowDiscreteMask &&
-                  activeVectorCores > 1 && shape.activeRows == shape.rows &&
-                  shape.activeColumns == shape.columns;
-              const double opSimd =
-                  loopPipelinedRowMaskLoad
-                      ? fittedSimdRank2SegmentsLoopRowMaskedLoadSystemCycles(
-                            f1f2LoadShape, sharedLoopMaskLoadCount)
-                  : geometry.isRowDiscreteMask
-                      ? fittedSimdRank2SegmentsRowDiscreteSystemCycles(
-                            f1f2LoadShape, geometry.isLoad)
-                      : (fullTileMultiCoreStore
-                             ? fittedSimdRank2SegmentsStoreSystemCycles(
-                                   f1StoreShape)
-                             : fittedSimdRank2SegmentsLoadSystemCycles(
-                                   f1f2LoadShape));
-              if (!std::isfinite(opSimd) || opSimd <= 0) {
-                allSimdPriced = false;
-                break;
-              }
-              singleIterSimd += opSimd;
-            }
-            if (allSimdPriced && std::isfinite(singleIterSimd) &&
-                singleIterSimd > 0) {
-              const double simdPrice = iterScale * singleIterSimd;
-              simdIt->totalCycles = simdPrice;
-              simdIt->resources = StageResourceCycles{};
-              if (primary.isLoad) {
-                simdIt->resources.load = simdPrice;
-                simdIt->indirectLoadPricing =
-                    anyLoopRowMask
-                        ? "calibrated_simd_rank2_segments_load_loop_row_masked"
-                    : anyRowDiscrete
-                        ? "calibrated_simd_rank2_segments_load_row_discrete"
-                        : "calibrated_simd_rank2_segments_load";
-              } else {
-                simdIt->resources.store = simdPrice;
-                simdIt->indirectStorePricing =
-                    anyRowDiscrete
-                        ? "calibrated_simd_rank2_segments_store_row_discrete"
-                        : "calibrated_simd_rank2_segments_store";
-              }
-              simdQuotes.emplace(index, simdPrice);
-              repricedSimdStage = true;
-              if (routes.mixed.legal &&
-                  index < routes.mixed.implementations.size() &&
-                  routes.mixed.implementations[index].mode == StageMode::SIMD)
-                syncedMixedSimd = true;
-            }
-          }
-        }
-      }
-      // Keep mixed local-scope SIMT pricing symmetric with whole-kernel SIMT
-      // so route comparison and mixedFactorPlans reflect calibrated pricing.
+      const bool repricedSimdStage =
+          factor == 1 && canQuoteSimdLoad &&
+          tryRepriceSimdStage(index, geoms, partition, selectedTargets, routes,
+                              costs, activeCores, warps, iterScale, simdQuotes,
+                              syncedMixedSimd);
+      // Keep mixed local-scope SIMT pricing symmetric with whole-kernel SIMT.
       if (routes.mixed.legal && index < routes.mixed.implementations.size()) {
         const auto &mImpl = routes.mixed.implementations[index];
-        if (factor == 1) {
-          if (repricedSimdStage ||
-              (mImpl.mode == StageMode::SIMT && mImpl.localScope &&
-               mImpl.superblockFactor == 1)) {
-            auto localIt = llvm::find_if(costs, [&](const auto &cost) {
-              const auto &p = cost.implementation;
-              return p.mode == StageMode::SIMT && p.localScope &&
-                     p.superblockFactor == 1 &&
-                     p.aivSubblocks == mImpl.aivSubblocks;
-            });
-            if (localIt != costs.end()) {
-              localIt->totalCycles =
-                  std::max(1.0, localIt->totalCycles + delta);
-              syncedMixedLocal = true;
-            }
+        if (factor == 1 &&
+            (repricedSimdStage ||
+             (mImpl.mode == StageMode::SIMT && mImpl.localScope &&
+              mImpl.superblockFactor == 1))) {
+          if (auto localIt =
+                  findImpl(costs, StageMode::SIMT, true, 1, mImpl.aivSubblocks);
+              localIt != costs.end()) {
+            localIt->totalCycles = std::max(1.0, localIt->totalCycles + delta);
+            syncedMixedLocal = true;
           }
         }
         if (baseline.runtimePhysicalProgramCount > 1 &&
-            (factor == 1 || multiCoreFactor)) {
+            (factor == 1 || multiCoreFactor))
           localMixedUpdates.emplace(index, price);
-        }
       }
       quotes.emplace(index, price);
     }
@@ -1150,20 +1046,16 @@ inline bool apply(const StagePartition &partition, const StageCostTable &table,
       llvm::consumeError(updated.takeError());
       continue;
     }
-    bool factorApplied = false;
-    auto result = updated->allSimtFactorPlans.find(factor);
-    if (!quotes.empty() && result != updated->allSimtFactorPlans.end()) {
+    bool factorApplied = false, simdApplied = false;
+    if (auto result = updated->allSimtFactorPlans.find(factor);
+        !quotes.empty() && result != updated->allSimtFactorPlans.end()) {
       auto &plan = result->second;
       const bool schedulePreserved =
-          fullGroupStore
-              ? fullF2StoreSchedule(plan, options)
-              : (fullGroupF4
-                     ? fullF4Schedule(plan, options)
-                     : (multiCoreFactor
-                            ? multiCoreFactorSchedule(plan, warps, factor)
-                            : (factor == 1 ? generalizedF1LoadSchedule(plan)
-                                           : priceCompatibleSchedule(
-                                                 plan, factor, options))));
+          fullGroupStore    ? fullF2StoreSchedule(plan, options)
+          : fullGroupF4     ? fullF4Schedule(plan, options)
+          : multiCoreFactor ? multiCoreFactorSchedule(plan, warps, factor)
+          : factor == 1     ? generalizedF1LoadSchedule(plan)
+                            : priceCompatibleSchedule(plan, factor, options);
       if (schedulePreserved &&
           quotesPreserved(plan, baseline, partition, quotes, hasV1Schedule,
                           multiCoreFactor)) {
@@ -1177,11 +1069,9 @@ inline bool apply(const StagePartition &partition, const StageCostTable &table,
         plan.diagnostic<int64_t>("calibrated_simt_segments_owner_count") =
             static_cast<int64_t>(quotes.size());
         baseline = std::move(plan);
-        factorApplied = true;
-        changed = true;
+        factorApplied = changed = true;
       }
     }
-    bool simdApplied = false;
     if (!simdQuotes.empty() && updated->allSimd.legal &&
         quotesPreserved(updated->allSimd, routes.allSimd, partition, simdQuotes,
                         hasV1Schedule, /*hasLinearPredicatedTail=*/false)) {
@@ -1191,41 +1081,17 @@ inline bool apply(const StagePartition &partition, const StageCostTable &table,
           "calibrated_simd_segments_load_owner_count") =
           static_cast<int64_t>(simdQuotes.size());
       routes.allSimd = std::move(updated->allSimd);
-      simdApplied = true;
-      changed = true;
+      simdApplied = changed = true;
     }
     if ((factorApplied || simdApplied) &&
         (syncedMixedLocal || syncedMixedSimd) && updated->mixed.legal)
       routes.mixed = std::move(updated->mixed);
-    if (simdApplied) {
-      for (const auto &[index, simdPrice] : simdQuotes) {
-        auto &mCosts = mixedPriced.stages[index].implementations;
-        for (auto &cost : mCosts) {
-          const auto &p = cost.implementation;
-          if (p.mode == StageMode::SIMD && !p.localScope &&
-              p.superblockFactor == 1) {
-            cost.totalCycles = simdPrice;
-            cost.resources = StageResourceCycles{};
-            syncedMixedAny = true;
-          }
-        }
-      }
-    }
-    if (factorApplied && !localMixedUpdates.empty()) {
-      for (const auto &[index, mixedPrice] : localMixedUpdates) {
-        auto &mCosts = mixedPriced.stages[index].implementations;
-        for (auto &cost : mCosts) {
-          const auto &p = cost.implementation;
-          if (p.mode == StageMode::SIMT && p.localScope &&
-              p.superblockFactor == factor) {
-            cost.totalCycles = mixedPrice;
-            cost.resources = StageResourceCycles{};
-            cost.localScopeCompletionInclusive = false;
-            syncedMixedAny = true;
-          }
-        }
-      }
-    }
+    if (simdApplied)
+      syncedMixedAny |= syncMixedStageQuotes(mixedPriced, simdQuotes,
+                                             StageMode::SIMD, false, 1, false);
+    if (factorApplied && !localMixedUpdates.empty())
+      syncedMixedAny |= syncMixedStageQuotes(
+          mixedPriced, localMixedUpdates, StageMode::SIMT, true, factor, true);
   }
   if (syncedMixedAny) {
     auto mixedUpdated = solveStageRoutes(mixedPriced, hardware.scopeHandoff);

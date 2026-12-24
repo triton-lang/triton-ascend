@@ -35,18 +35,40 @@ struct TargetBundle {
   std::vector<Value> bundleInputs;
   std::vector<std::string> bundleInputAuxiliaryStageIds;
   StageImplementation uniformImplementation;
-  int64_t rows = 0, columns = 0, knownRows = 0, knownColumns = 0;
-  int64_t rowPitchElements = 0;
-  bool payloadIsI32 = false;
-  bool payloadIsF16 = false;
-  bool payloadIsBF16 = false;
-  bool payloadIsU8 = false;
-  bool payloadIsI64 = false;
+  int64_t rows = 0, columns = 0, knownRows = 0, knownColumns = 0,
+          rowPitchElements = 0;
+  bool payloadIsI32 = false, payloadIsF16 = false, payloadIsBF16 = false,
+       payloadIsU8 = false, payloadIsI64 = false;
   bool auxiliaryCostsRequireReevaluation = true;
   // A SIMT caller must additionally rebuild whole-route pressure/resource
   // legality; stale pressure copied from the original partition is not usable.
   bool requiresWholeSimtPressureReanalysis = false;
 };
+
+template <typename Bundle>
+inline void setPayloadFlags(Bundle &b, Type payloadType) {
+  b.payloadIsI32 = payloadType.isSignlessInteger(32);
+  b.payloadIsF16 = payloadType.isF16();
+  b.payloadIsBF16 = payloadType.isBF16();
+  b.payloadIsU8 = payloadType.isSignlessInteger(8);
+  b.payloadIsI64 = payloadType.isSignlessInteger(64);
+}
+
+inline LogicalStage
+filterStageWithoutCovered(const LogicalStage &orig,
+                          const llvm::DenseSet<Operation *> &covered) {
+  LogicalStage s = orig;
+  s.operations.clear();
+  for (Operation *op : orig.operations)
+    if (!covered.contains(op))
+      s.operations.push_back(op);
+  if (!s.operations.empty()) {
+    s.wholeSimtRegisterPressure.reset();
+    s.simtUbWorkingSetBytesPerProgram = 0;
+    s.simtFactorsRejectedByUb.clear();
+  }
+  return s;
+}
 
 inline llvm::Error reject(llvm::StringRef reason) {
   return llvm::createStringError(llvm::inconvertibleErrorCode(), reason);
@@ -54,7 +76,9 @@ inline llvm::Error reject(llvm::StringRef reason) {
 inline bool named(Operation *op, llvm::StringRef name) {
   return op && op->getName().getStringRef() == name;
 }
-inline Operation *def(Value value) { return value.getDefiningOp(); }
+inline Operation *def(Value value) {
+  return value ? value.getDefiningOp() : nullptr;
+}
 
 inline std::optional<int64_t> uniformInteger(Value value) {
   Operation *op = def(value);
@@ -104,24 +128,56 @@ inline bool axis(Operation *op, int64_t wanted) {
   auto attr = op ? op->getAttrOfType<IntegerAttr>("axis") : IntegerAttr{};
   return attr && attr.getInt() == wanted;
 }
+inline bool isDedicatedMaskTree(Value root,
+                                const llvm::DenseSet<Operation *> &covered,
+                                int64_t r, int64_t c, bool checkAxis) {
+  llvm::DenseSet<Operation *> seen;
+  std::function<bool(Value)> check = [&](Value v) {
+    Operation *op = def(v);
+    if (!op || named(op, "tt.make_range") ||
+        (named(op, "tt.expand_dims") && op->getNumOperands() == 1 &&
+         (checkAxis
+              ? range(op->getOperand(0), axis(op, 1) ? r : c)
+              : (range(op->getOperand(0), r) || range(op->getOperand(0), c)))))
+      return true;
+    if (!covered.contains(op))
+      return false;
+    if (!seen.insert(op).second)
+      return true;
+    return llvm::all_of(op->getOperands(), check);
+  };
+  return check(root);
+}
+inline Value peelUnary(Value v, llvm::StringRef opName) {
+  Operation *op = def(v);
+  return (named(op, opName) && op->getNumOperands() == 1) ? op->getOperand(0)
+                                                          : v;
+}
+inline Value unwrapUnary(Value v, llvm::StringRef opName) {
+  Operation *op = def(v);
+  return (named(op, opName) && op->getNumOperands() == 1) ? op->getOperand(0)
+                                                          : Value{};
+}
+inline Value unwrapExpandAxis(Value v, int64_t ax) {
+  Operation *op = def(v);
+  return (named(op, "tt.expand_dims") && op->getNumOperands() == 1 &&
+          axis(op, ax))
+             ? op->getOperand(0)
+             : Value{};
+}
 inline std::optional<int64_t> bound(Value value, int64_t extent,
                                     int64_t expansionAxis) {
-  Operation *broadcast = def(value);
-  if (!named(broadcast, "tt.broadcast") || broadcast->getNumOperands() != 1)
-    return std::nullopt;
-  auto cmp = dyn_cast_or_null<arith::CmpIOp>(def(broadcast->getOperand(0)));
+  Value b = unwrapUnary(value, "tt.broadcast");
+  auto cmp = b ? dyn_cast_or_null<arith::CmpIOp>(def(b)) : arith::CmpIOp{};
   if (!cmp || cmp.getPredicate() != arith::CmpIPredicate::slt)
     return std::nullopt;
-  Operation *expanded = def(cmp.getLhs()), *splat = def(cmp.getRhs());
-  if (!named(expanded, "tt.expand_dims") || expanded->getNumOperands() != 1 ||
-      !axis(expanded, expansionAxis) ||
-      !range(expanded->getOperand(0), extent) || !named(splat, "tt.splat") ||
-      splat->getNumOperands() != 1)
+  Value lhs = unwrapExpandAxis(cmp.getLhs(), expansionAxis);
+  Value rhs = unwrapUnary(cmp.getRhs(), "tt.splat");
+  if (!lhs || !range(lhs, extent) || !rhs)
     return std::nullopt;
-  auto literal = uniformInteger(splat->getOperand(0));
-  if (!literal || *literal <= 0 || *literal > extent)
-    return std::nullopt;
-  return literal;
+  auto literal = uniformInteger(rhs);
+  return (literal && *literal > 0 && *literal <= extent) ? literal
+                                                         : std::nullopt;
 }
 inline bool baseIs(Value pointer, Value base) {
   Operation *addptr = def(pointer);
@@ -133,18 +189,15 @@ inline std::optional<Value> rectangularAxisRange(Value plane, int64_t rows,
                                                  int64_t cols,
                                                  int64_t expansionAxis) {
   auto planeType = dyn_cast<RankedTensorType>(plane.getType());
-  Operation *broadcast = def(plane);
   if (!planeType || planeType.getRank() != 2 ||
       planeType.getDimSize(0) != rows || planeType.getDimSize(1) != cols ||
-      planeType.getEncoding() || !named(broadcast, "tt.broadcast") ||
-      broadcast->getNumOperands() != 1)
+      planeType.getEncoding())
     return std::nullopt;
-  Operation *expanded = def(broadcast->getOperand(0));
-  if (!named(expanded, "tt.expand_dims") || expanded->getNumOperands() != 1 ||
-      !axis(expanded, expansionAxis) ||
-      !range(expanded->getOperand(0), expansionAxis == 1 ? rows : cols))
+  Value inner =
+      unwrapExpandAxis(unwrapUnary(plane, "tt.broadcast"), expansionAxis);
+  if (!inner || !range(inner, expansionAxis == 1 ? rows : cols))
     return std::nullopt;
-  return expanded->getOperand(0);
+  return inner;
 }
 inline bool admittedCalibratedPayloadTile(Value value, int64_t rows,
                                           int64_t cols) {
@@ -171,6 +224,34 @@ inline std::optional<int64_t> tensorBytes(Value value) {
   if (bits && n > (uint64_t(std::numeric_limits<int64_t>::max()) - 7) / bits)
     return std::nullopt;
   return int64_t((n * bits + 7) / 8);
+}
+
+inline bool isDefaultStorePolicy(triton::StoreOp op) {
+  return op && op.getCache() == triton::CacheModifier::NONE &&
+         op.getEvict() == triton::EvictionPolicy::NORMAL &&
+         op.getBoundaryCheck().empty();
+}
+inline bool isDefaultLoadPolicy(triton::LoadOp op) {
+  return op && op.getCache() == triton::CacheModifier::NONE &&
+         op.getEvict() == triton::EvictionPolicy::NORMAL &&
+         op.getBoundaryCheck().empty() && !op.getIsVolatile();
+}
+inline bool hasEncodedTensorType(TypeRange types) {
+  return llvm::any_of(types, [](Type ty) {
+    auto t = dyn_cast<RankedTensorType>(ty);
+    return t && t.getEncoding();
+  });
+}
+template <typename Values>
+inline llvm::Error accumulateTensorBytes(const Values &values, int64_t &total,
+                                         llvm::StringRef err) {
+  for (Value value : values) {
+    auto bytes = tensorBytes(value);
+    if (!bytes || total > INT64_MAX - *bytes)
+      return reject(err);
+    total += *bytes;
+  }
+  return llvm::Error::success();
 }
 
 inline llvm::Error
@@ -200,8 +281,7 @@ inline llvm::Error rebuildSsaBoundaries(StagePartition &part) {
     llvm::DenseSet<Value> in, out;
     stage.liveIns.clear();
     stage.liveOuts.clear();
-    stage.liveInBytes = 0;
-    stage.liveOutBytes = 0;
+    stage.liveInBytes = stage.liveOutBytes = 0;
     for (Operation *op : stage.operations) {
       for (Value value : op->getOperands())
         if (!local.contains(def(value)) && in.insert(value).second)
@@ -211,18 +291,12 @@ inline llvm::Error rebuildSsaBoundaries(StagePartition &part) {
           if (!local.contains(user) && out.insert(value).second)
             stage.liveOuts.push_back(value);
     }
-    for (Value value : stage.liveIns) {
-      auto bytes = tensorBytes(value);
-      if (!bytes || stage.liveInBytes > INT64_MAX - *bytes)
-        return reject("unsupported_live_in_tensor_bytes");
-      stage.liveInBytes += *bytes;
-    }
-    for (Value value : stage.liveOuts) {
-      auto bytes = tensorBytes(value);
-      if (!bytes || stage.liveOutBytes > INT64_MAX - *bytes)
-        return reject("unsupported_live_out_tensor_bytes");
-      stage.liveOutBytes += *bytes;
-    }
+    if (auto err = accumulateTensorBytes(stage.liveIns, stage.liveInBytes,
+                                         "unsupported_live_in_tensor_bytes"))
+      return err;
+    if (auto err = accumulateTensorBytes(stage.liveOuts, stage.liveOutBytes,
+                                         "unsupported_live_out_tensor_bytes"))
+      return err;
   }
   return llvm::Error::success();
 }
@@ -244,12 +318,9 @@ inline llvm::Error rebuildInterStageDependencies(
     edge.iterationDistance = 0;
     edge.carriedValueIndex = 0;
     edge.carriedValueName = "inter_stage_ssa";
-    for (Value value : entry.second) {
-      auto bytes = tensorBytes(value);
-      if (!bytes || edge.carriedValueBytes > INT64_MAX - *bytes)
-        return reject("unsupported_dependency_tensor_bytes");
-      edge.carriedValueBytes += *bytes;
-    }
+    if (auto err = accumulateTensorBytes(entry.second, edge.carriedValueBytes,
+                                         "unsupported_dependency_tensor_bytes"))
+      return err;
     part.dependencies.push_back(std::move(edge));
   }
   return llvm::Error::success();
@@ -358,12 +429,9 @@ inline llvm::Expected<Block *> validateThreePointerEntryAndOwners(
       if (!op || op->getBlock() != block || op->getNumRegions() ||
           op->getNumSuccessors() || !oldOwner.try_emplace(op, i).second)
         return reject("duplicate_or_cross_region_ownership");
-      for (Type ty : op->getOperandTypes())
-        if (auto t = dyn_cast<RankedTensorType>(ty); t && t.getEncoding())
-          return reject("unqualified_ranked_tensor_layout_encoding");
-      for (Type ty : op->getResultTypes())
-        if (auto t = dyn_cast<RankedTensorType>(ty); t && t.getEncoding())
-          return reject("unqualified_ranked_tensor_layout_encoding");
+      if (hasEncodedTensorType(op->getOperandTypes()) ||
+          hasEncodedTensorType(op->getResultTypes()))
+        return reject("unqualified_ranked_tensor_layout_encoding");
     }
   }
   if (!oldOwner.count(target) ||
@@ -395,9 +463,7 @@ inline llvm::Expected<TargetBundle> prepareKnownNormalStoreBundle(
     return blockOrErr.takeError();
   Block *block = *blockOrErr;
   auto typedStore = dyn_cast<triton::StoreOp>(target);
-  if (!typedStore || typedStore.getCache() != triton::CacheModifier::NONE ||
-      typedStore.getEvict() != triton::EvictionPolicy::NORMAL ||
-      !typedStore.getBoundaryCheck().empty())
+  if (!isDefaultStorePolicy(typedStore))
     return reject("unqualified_Store_cache_eviction_or_boundary_policy");
   Type leafType = typedStore.getPtr().getType();
   if (auto tensor = dyn_cast<RankedTensorType>(leafType))
@@ -422,12 +488,10 @@ inline llvm::Expected<TargetBundle> prepareKnownNormalStoreBundle(
       if (op->getNumResults() != 1 || op->getNumOperands() != 1)
         return reject("masked_or_nonstandard_preload_unsupported");
       auto typedLoad = dyn_cast<triton::LoadOp>(op);
-      if (!typedLoad || typedLoad.getCache() != triton::CacheModifier::NONE ||
-          typedLoad.getEvict() != triton::EvictionPolicy::NORMAL ||
-          !typedLoad.getBoundaryCheck().empty())
-        return reject("unqualified_preload_cache_eviction_or_boundary");
-      if (typedLoad.getIsVolatile())
+      if (typedLoad && typedLoad.getIsVolatile())
         return reject("volatile_preload_unsupported");
+      if (!isDefaultLoadPolicy(typedLoad))
+        return reject("unqualified_preload_cache_eviction_or_boundary");
       loads.push_back(op);
     } else if (!pure(op)) {
       return reject("unsupported_operation_or_side_effect");
@@ -480,15 +544,8 @@ inline llvm::Expected<TargetBundle> prepareKnownNormalStoreBundle(
       valuesOffset->getOperand(1) != sum->getOperand(1) ||
       indexPointer->getOperand(1) != *rowRange)
     return reject("Index_preload_must_be_same_contiguous_original_row_range");
-  Operation *indexBroadcast = def(mul->getOperand(0));
-  Operation *indexExpanded =
-      indexBroadcast && indexBroadcast->getNumOperands() == 1
-          ? def(indexBroadcast->getOperand(0))
-          : nullptr;
-  if (!named(indexBroadcast, "tt.broadcast") ||
-      !named(indexExpanded, "tt.expand_dims") || !axis(indexExpanded, 1) ||
-      indexExpanded->getNumOperands() != 1 ||
-      indexExpanded->getOperand(0) != indexLoad->getResult(0))
+  if (unwrapExpandAxis(unwrapUnary(mul->getOperand(0), "tt.broadcast"), 1) !=
+      indexLoad->getResult(0))
     return reject(
         "Store_row_selector_must_use_original_row_axis_Index_broadcast");
 
@@ -526,38 +583,19 @@ inline llvm::Expected<TargetBundle> prepareKnownNormalStoreBundle(
   for (Operation *op : requiredAddress)
     if (!covered.contains(op))
       return reject("dedicated_target_address_has_shared_consumer");
-  llvm::DenseSet<Operation *> dedicatedMask;
-  std::function<void(Value)> collectMask = [&](Value value) {
-    Operation *op = def(value);
-    if (!op || named(op, "tt.make_range") ||
-        (named(op, "tt.expand_dims") &&
-         range(op->getOperand(0), axis(op, 1) ? 16 : 256)))
-      return;
-    if (!dedicatedMask.insert(op).second)
-      return;
-    for (Value input : op->getOperands())
-      collectMask(input);
-  };
-  collectMask(target->getOperand(2));
-  for (Operation *op : dedicatedMask)
-    if (!covered.contains(op))
-      return reject("dedicated_target_mask_has_shared_consumer");
+  if (!isDedicatedMaskTree(target->getOperand(2), covered, 16, 256, true))
+    return reject("dedicated_target_mask_has_shared_consumer");
 
   TargetBundle result;
   result.target = target;
   result.uniformImplementation = uniform;
   result.rows = 16;
-  result.columns = 256;
+  result.columns = result.rowPitchElements = 256;
   result.knownRows = *h;
   result.knownColumns = *k;
-  result.rowPitchElements = 256;
   auto payloadType =
       cast<RankedTensorType>(typedStore.getValue().getType()).getElementType();
-  result.payloadIsI32 = payloadType.isSignlessInteger(32);
-  result.payloadIsF16 = payloadType.isF16();
-  result.payloadIsBF16 = payloadType.isBF16();
-  result.payloadIsU8 = payloadType.isSignlessInteger(8);
-  result.payloadIsI64 = payloadType.isSignlessInteger(64);
+  setPayloadFlags(result, payloadType);
   result.requiresWholeSimtPressureReanalysis = uniform.mode == StageMode::SIMT;
   llvm::DenseSet<Value> inputs;
   for (Operation &op : *block) {
@@ -568,38 +606,27 @@ inline llvm::Expected<TargetBundle> prepareKnownNormalStoreBundle(
       if (!covered.contains(def(value)) && inputs.insert(value).second)
         result.bundleInputs.push_back(value);
   }
-
   // Keep the exact remaining operations; do not retain stale per-stage prices.
   StagePartition &aux = result.auxiliaryPartition;
   aux.operationOwnershipComplete = true;
   for (const LogicalStage &stage : original.stages) {
-    LogicalStage remaining = stage;
-    remaining.operations.clear();
-    for (Operation *op : stage.operations)
-      if (!covered.contains(op))
-        remaining.operations.push_back(op);
+    LogicalStage remaining = filterStageWithoutCovered(stage, covered);
     if (remaining.operations.empty()) {
       if (stage.workload.paysKernelSetup)
         return reject("cannot_drop_kernel_setup_owner");
       continue;
     }
-    remaining.wholeSimtRegisterPressure.reset();
-    remaining.simtUbWorkingSetBytesPerProgram = 0;
-    remaining.simtFactorsRejectedByUb.clear();
     aux.modeledOperationCount += remaining.operations.size();
     aux.stages.push_back(std::move(remaining));
   }
   if (aux.modeledOperationCount + int64_t(covered.size()) !=
       original.modeledOperationCount)
     return reject("covered_auxiliary_union_not_exact");
-  // A Store bundle has no SSA result. An auxiliary use of a covered value would
-  // invalidate its claimed exclusivity and must not silently get re-costed.
   for (const LogicalStage &stage : aux.stages)
     for (Operation *op : stage.operations)
       for (Value value : op->getOperands())
         if (covered.contains(def(value)))
           return reject("covered_value_escapes_to_auxiliary");
-
   if (auto error = analyzeFilteredPartition(aux, originalAnalysisOptions,
                                             memoryPatterns))
     return std::move(error);
@@ -616,17 +643,13 @@ inline llvm::Expected<TargetBundle> prepareKnownNormalStoreBundle(
             aux, originalUsableUb))
       return std::move(error);
   } else {
-    // Missing SIMT capacity is never converted into an unqualified SIMT route.
     for (LogicalStage &stage : aux.stages) {
-      stage.simtLegal = false;
+      stage.simtLegal = stage.localSimtMaterializable =
+          stage.localSuperblockMaterializable = false;
       stage.legalSimtFactors.clear();
       stage.localSimtFactors.clear();
-      stage.localSimtMaterializable = false;
-      stage.localSuperblockMaterializable = false;
     }
   }
-
-  // Rebuild straight-line SSA boundaries after filtering and classification.
   llvm::DenseMap<Operation *, unsigned> owner;
   for (unsigned i = 0; i < aux.stages.size(); ++i)
     for (Operation *op : aux.stages[i].operations)
@@ -636,11 +659,9 @@ inline llvm::Expected<TargetBundle> prepareKnownNormalStoreBundle(
   if (auto error = rebuildInterStageDependencies(aux, owner))
     return std::move(error);
   std::set<unsigned> inputOwners;
-  for (Value value : result.bundleInputs) {
-    auto found = owner.find(def(value));
-    if (found != owner.end())
+  for (Value value : result.bundleInputs)
+    if (auto found = owner.find(def(value)); found != owner.end())
       inputOwners.insert(found->second);
-  }
   for (unsigned i : inputOwners)
     result.bundleInputAuxiliaryStageIds.push_back(aux.stages[i].id);
   return result;

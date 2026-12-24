@@ -75,7 +75,7 @@ from .core import AddressSpace, buffer, buffer_type, vector, vector_type
 from .scope import pipeline, scope
 from .alloc import alloc
 from .fill import fill
-from .buffer_ops import vgather, vcumsum, vcumprod
+from .buffer_ops import vgather, vcumsum, vcumprod, indirect_load, indirect_store, bitcast_view, vshr
 from .stride import stride_load, stride_store
 from .dma import (
     LoadL2CachePolicy,
@@ -156,6 +156,7 @@ def jit(fn=None, **kwargs):
 
 
 __all__ = [
+    "indirect_load", "indirect_store", "bitcast_view", "vshr",
     # scalar dtypes (shared with triton.language)
     "bfloat16",
     "dtype",

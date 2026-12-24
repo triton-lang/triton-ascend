@@ -564,7 +564,8 @@ Value applySimdMode(TLABuilder &self, Value result, Value mask,
 // Only the 1D sum uses SIMT. FP32 products and higher-rank sums use SIMD.
 bool usesSimtTemplate(Operation *entry) {
   auto result = entry->walk([](Operation *op) {
-    if (isa<hivm::StrideLoadOp, hivm::StrideStoreOp, hivm::VGatherOp>(op))
+    if (isa<hivm::StrideLoadOp, hivm::StrideStoreOp, hivm::VGatherOp,
+            hivm::IndirectLoadOp, hivm::IndirectStoreOp>(op))
       return WalkResult::interrupt();
     if (auto sum = dyn_cast<hivm::VCumsumOp>(op);
         sum && cast<ShapedType>(sum.getSrc().getType()).getRank() == 1)
@@ -593,7 +594,8 @@ TLAKernelFeatures getTLAKernelFeatures(ModuleOp module) {
   module.walk([&](Operation *op) {
     features.requiresAscend950 |=
         isa<hivm::StrideLoadOp, hivm::StrideStoreOp, hivm::VGatherOp,
-            hivm::VCumsumOp, hivm::VCumprodOp>(op);
+            hivm::VCumsumOp, hivm::VCumprodOp, hivm::IndirectLoadOp,
+            hivm::IndirectStoreOp>(op);
     features.hasIntraCoreSync |=
         isa<hivm::SetFlagOp, hivm::WaitFlagOp, hivm::PipeBarrierOp,
             hivm::GetBufOp, hivm::RlsBufOp>(op);
@@ -1506,6 +1508,10 @@ void init_tla_builder(py::module &&m) {
                                 srcTy.getElementType().getIntOrFloatBitWidth();
             auto outVecTy = VectorType::get(
                 {totalBits / outElemTy.getIntOrFloatBitWidth()}, outElemTy);
+            if ((kind == "s2f" || kind == "u2f") &&
+                srcTy.getElementType().isInteger(64) && outElemTy.isF32()) {
+              outVecTy = VectorType::get(srcTy.getShape(), outElemTy);
+            }
             Value result;
             if (kind == "truncf") {
               // vtruncf narrows keeping the total register bits: f32 (64) ->
@@ -1686,6 +1692,35 @@ void init_tla_builder(py::module &&m) {
                throw std::invalid_argument(
                    "TLA alloc requires a static memref");
              return self.create<memref::AllocOp>(memrefType).getResult();
+           })
+      .def("create_tla_indexed_base",
+           [](TLABuilder &self, Value pointer, Type type) -> Value {
+             auto op = self.create<UnrealizedConversionCastOp>(TypeRange{type}, ValueRange{pointer});
+             op->setAttr("tla.gm_view", self.getBuilder().getUnitAttr());
+             return op.getResult(0);
+           })
+      .def("create_tla_indirect_load",
+           [](TLABuilder &self, Value src, Value offsets, Value dst,
+              std::optional<Value> mask, std::optional<Value> other, bool isVolatile) {
+             self.create<hivm::IndirectLoadOp>(
+                 TypeRange{}, src, offsets, dst, mask.value_or(Value{}),
+                 other.value_or(Value{}), self.getBuilder().getBoolAttr(isVolatile));
+           })
+      .def("create_tla_indirect_store",
+           [](TLABuilder &self, Value src, Value offsets, Value dst,
+              std::optional<Value> mask) {
+             self.create<hivm::IndirectStoreOp>(dst, offsets, src, mask.value_or(Value{}));
+           })
+      .def("create_tla_bitcast_view",
+           [](TLABuilder &self, Value src, Type result) -> Value {
+             return self.create<hivm::BitcastOp>(result, src).getResult();
+           })
+      .def("create_tla_vshr",
+           [](TLABuilder &self, Value src, Value shift, Value dst, bool isSigned, bool round) {
+             auto &builder = self.getBuilder();
+             self.create<hivm::VShROp>(TypeRange{}, ValueRange{src, shift}, ValueRange{dst},
+                                      builder.getBoolAttr(isSigned), builder.getBoolAttr(round),
+                                      DenseI64ArrayAttr{}, DenseI64ArrayAttr{});
            })
       .def("create_tla_load_scalar",
            [](TLABuilder &self, Value source, bool bypassDCache) {
@@ -1913,9 +1948,19 @@ void init_tla_builder(py::module &&m) {
               mode = hivm::PadModeAttr::get(self.getBuilder().getContext(),
                                           hivm::PadMode::PadValue);
             }
+            auto paddingIndex = [&](std::optional<Value> value) -> Value {
+              if (!value) {
+                return {};
+              }
+              if (value->getType().isIndex()) {
+                return *value;
+              }
+              return self.create<arith::IndexCastOp>(
+                  self.getBuilder().getIndexType(), *value);
+            };
             auto op = self.create<hivm::LoadOp>(
                 TypeRange{}, src, dst, mode, padValue.value_or(Value{}),
-                leftPadding.value_or(Value{}), rightPadding.value_or(Value{}));
+                paddingIndex(leftPadding), paddingIndex(rightPadding));
             if (initialize) {
               op.setInitOutBuffer(true);
             }

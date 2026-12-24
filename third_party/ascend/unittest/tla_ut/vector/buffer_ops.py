@@ -28,6 +28,35 @@ CASES = [
 
 
 @tla.jit
+def indexed_roundtrip(X, Y):
+    with tla.scope.vector():
+        offsets = tla.alloc((32,), tl.int64)
+        mask = tla.alloc((32,), tl.int8)
+        other = tla.alloc((32,), tl.float32)
+        data = tla.alloc((32,), tl.float32)
+        shifted = tla.alloc((32,), tl.int32)
+        tla.indirect_load(X, offsets, data, mask=mask, other=other, is_volatile=False)
+        bits = tla.bitcast_view(data, tl.int32)
+        tla.vshr(bits, 23, shifted, is_signed=False, rounding=False)
+        tla.indirect_store(data, offsets, Y, mask=mask)
+
+
+def test_indexed_roundtrip_ir():
+    module, ctx = compile_offline(indexed_roundtrip, {"X": "*fp32", "Y": "*fp32"}, {})
+    lowered = lower_offline(module, ctx)
+    assert lowered.verify()
+    text = str(lowered)
+    assert text.count("hivm.hir.indirect_load ") == 1
+    assert text.count("hivm.hir.indirect_store ") == 1
+    assert "isVolatile = false" in text
+    assert "memref<32xi64" in text
+    assert "hivm.hir.bitcast " in text
+    shift = next(line for line in text.splitlines() if "hivm.hir.vshr " in line)
+    assert "is_signed : false" in shift
+    assert "round : false" in shift
+
+
+@tla.jit
 def _kernel(X, I, Y, OP: tl.constexpr, DTYPE: tl.constexpr, SHAPE: tl.constexpr, OUT: tl.constexpr,
             REVERSE: tl.constexpr, COMP: tl.constexpr):
     with tla.scope.vector():

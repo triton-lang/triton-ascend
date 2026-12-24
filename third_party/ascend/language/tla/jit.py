@@ -50,6 +50,10 @@ class TLAJITFunction(JITFunction):
     CompiledKernel = CompiledKernel
     compile = staticmethod(compile_tla)
 
+    def __init__(self, fn, *args, disable_auto_inject_block_sync=None, **kwargs):
+        super().__init__(fn, *args, **kwargs)
+        self._disable_block_sync = disable_auto_inject_block_sync
+
     def create_binder(self):
         target = driver.active.get_current_target()
         backend = make_backend(target)
@@ -63,6 +67,8 @@ class TLAJITFunction(JITFunction):
         return super()._pack_args(backend, kwargs, bound_args, specialization, options)
 
     def run(self, *args, grid, warmup, **kwargs):
+        if self._disable_block_sync is not None:
+            kwargs.setdefault("disable_auto_inject_block_sync", self._disable_block_sync)
         if _EXTRA_OPTIONS in kwargs and _EXTRA_OPTIONS not in self.signature.parameters:
             extra_options = normalize_extra_options(kwargs.pop(_EXTRA_OPTIONS))
             if extra_options:

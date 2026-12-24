@@ -98,7 +98,7 @@ from __future__ import annotations
 import enum
 
 import triton.language as tl
-from .core import buffer, buffer_access, vector, vector_type
+from .core import buffer, buffer_access, vector, vector_type, _row_major_strides
 from triton.language.core import builtin, int32, tensor, _unwrap_if_constexpr
 
 from . import simd_semantic as ss
@@ -1030,7 +1030,8 @@ def vgather(ptr, index, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
     32-bit data requires 64 uint32 indices; 16-bit data requires 128 uint16
     indices. 8-bit data is not supported by this interface yet.
 
-    ``ptr`` is a 1-D buffer or ``buf[base_offset]``; the base offset and
+    ``ptr`` is a contiguous row-major buffer or ``buf[base_coordinates]``;
+    the base coordinates identify the first element and
     indices are in elements. Active indices must be in bounds. The mask
     has one predicate lane per result lane and suppresses inactive memory
     accesses. Both modes return zero for inactive lanes, using the same
@@ -1039,14 +1040,15 @@ def vgather(ptr, index, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
     if isinstance(ptr, buffer_access):
         ptr, offsets = ptr.buffer, list(ptr.indices)
     else:
-        offsets = [0]
+        offsets = [0] * len(ptr.shape) if isinstance(ptr, buffer) else []
     if not isinstance(ptr, buffer) or ptr.space != "ub":
         raise TypeError("vgather requires a UB buffer")
-    if len(ptr.shape) != 1 or ptr.strides != (1, ) or len(offsets) != 1:
-        raise ValueError("vgather requires a contiguous one-dimensional buffer")
-    offset = _unwrap_if_constexpr(offsets[0])
-    if type(offset) is int and not 0 <= offset < ptr.shape[0]:
-        raise ValueError("vgather base offset is outside the buffer")
+    if not ptr.shape or any(n is None for n in ptr.shape) or ptr.strides != _row_major_strides(ptr.shape) or len(offsets) != len(ptr.shape):
+        raise ValueError("vgather requires a contiguous row-major buffer")
+    for offset, extent in zip(offsets, ptr.shape):
+        offset = _unwrap_if_constexpr(offset)
+        if type(offset) is int and not 0 <= offset < extent:
+            raise ValueError("vgather base offset is outside the buffer")
     tag = _elem_tag(ptr.dtype)
     if tag not in ("i16", "i32", "f16", "bf16", "f32"):
         raise ValueError("vgather supports only 16/32-bit elements")
@@ -2675,7 +2677,7 @@ class ROUND:
     O = "odd"
 
 
-_ROUND_MODES = frozenset(("rint", "round", "floor", "ceil", "trunc", "odd"))
+_ROUND_MODES = frozenset(("rint", "round", "floor", "ceil", "trunc", "odd", "truncwithoverflow"))
 
 
 class PART:
@@ -2906,6 +2908,8 @@ def vcvt(src: vector, target_dtype, mask: vector = None, round: tl.constexpr = R
         kind = "truncf" if out_bits < src_bits else "extf"
     elif not src_float and out_float:
         kind = "u2f" if _is_unsigned(src.dtype) else "s2f"
+        if src_bits == 64 and out_tag == "f32":
+            out_lanes = src.shape[0]
     else:
         kind = "f2u" if out_unsigned else "f2s"
     lanes = src.type.lanes

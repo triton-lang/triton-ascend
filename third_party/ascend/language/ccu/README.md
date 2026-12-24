@@ -79,7 +79,12 @@ def epilogue_wakeup_ccu_kernel(
     ccu_wakeup_stage(stage_ctrl_ptr)
 ```
 
-> **Important:** Always pre-warm `@triton.jit` kernels once before calling `mailbox.prelaunch(stage)` so cold Triton compilation does not run while IO-Die `CCU`'s hardware watchdog is spinning. For ergonomic peer-indexed puts and chunked pipelining, `triton.language.extra.ccu` also provides `putmem_nbi(ctrl, dst_off, src_off, nbytes, pe, RANK, WORLD_SIZE, SLOT=0)`, `commit(ctrl, epoch)`, `plan_chunk_rows(...)`, `READY_STRIDE`, `num_chunks=2..8`, `stages_per_launch=2..8` (fused multi-substage DMA pipelining in a single `HcommCcuKernelLaunch`), and `publish_ready=False` (direct-to-output zero-receiver-copy transfers).
+> **Important:** Always pre-warm `@triton.jit` kernels once before calling `mailbox.prelaunch(stage)` so cold Triton compilation does not run while IO-Die `CCU`'s hardware watchdog is spinning. For ergonomic pointer-expressed puts and chunked pipelining, `triton.language.extra.ccu` provides `put(ctrl, dst_ptr, dst_base, src_ptr, src_base, num_elems, pe, RANK, WORLD_SIZE, SLOT=0)` (typed pointer wrapper over low-level `putmem_nbi`), `commit(ctrl, epoch)` (auto-reading `(num_local_slots, ready_base_word)` from `ctrl[4]`), per-slot independent `src_tensor=[x, y]` bindings, `plan_chunk_rows(...)`, `plan_chunk_bytes(...)`, `READY_STRIDE`, `num_chunks=2..8`, `stages_per_launch=2..8`, and `publish_ready=False`.
+
+### Contracts & Synchronization Rules
+1. **Source & Destination Registration:** `dst_tensor` is collectively registered across all ranks at `CcuPipelinedMailbox` construction (or via `ctx.register_buffer(name, dst)` for destination-passing collectives; unregistered user buffers always exchange `(ptr, token)` collectively in lockstep). `src_tensor` may be a single tensor or a sequence of `num_local_slots` independent tensors.
+2. **Signals & Timeout Consistency:** Producer publish sets `ctrl[0] = 1` via `PIPE_MTE3` (`commit`); remote write completion writes 64B `ready_tensor` cachelines (or finishes at `CCU_NOTIFY_DONE` barrier when `publish_ready=False`); consumer reuse is guarded by ring parity (`num_stages >= 2`) or `sync_on_start=True`. If L2 wakeup exceeds `spin_timeout_iters`, CCU sets `ctrl[5] = 2`, skips `WriteMem`, still completes channel barriers so peers never deadlock, and raises `TimeoutError` naming the failed stage on `work.synchronize()`.
+3. **Scale, Subgroups & Buffer Reuse:** Both ordinary and chunked mailbox modes support arbitrary `world_size >= 2` via multi-event wave allocation (`<= 256 MiB` per individual `WriteMem` on both head and tail chunks). Create CCU subgroups at setup via `CcuContext.create_subgroup(ranks)` so subset ranks can invoke ops with `group=sub_pg` without non-member ranks blocking.
 
 ---
 

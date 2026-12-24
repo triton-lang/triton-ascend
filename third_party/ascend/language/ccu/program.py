@@ -218,7 +218,13 @@ class CcuProgramBuilder:
         timeout_iters: int = 50_000_000,
         reset_to_zero: bool = True,
     ) -> int:
-        """Spin in IO-Die CCU hardware until ``*flag_ptr_var != 0`` via coherent L2."""
+        """Spin in IO-Die CCU hardware until ``*flag_ptr_var != 0`` via coherent L2.
+
+        Returns ``v_flag`` (``1`` on normal producer wakeup, ``2`` if ``timeout_iters``
+        expired). When ``reset_to_zero`` is True, normal wakeup resets ``*flag_ptr_var``
+        to ``0`` while a timeout writes ``2`` back to ``*flag_ptr_var`` so host error
+        checks can distinguish timeout from normal completion.
+        """
         v_flag = self.var(0)
         v_cnt = self.var(0)
         v_one = self.var(1)
@@ -234,7 +240,11 @@ class CcuProgramBuilder:
 
         if reset_to_zero:
             v_zero = self.var(0)
-            self.store_gm(flag_ptr_var, v_zero, 1)
+            v_two = self.var(2)
+            with self.if_block(v_flag, 1, CCU_COND_EQ, label=self._next_label("l2ok")):
+                self.store_gm(flag_ptr_var, v_zero, 1)
+            with self.if_block(v_flag, 2, CCU_COND_EQ, label=self._next_label("l2err")):
+                self.store_gm(flag_ptr_var, v_two, 1)
         return v_flag
 
 

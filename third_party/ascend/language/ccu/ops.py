@@ -42,20 +42,34 @@ from .collectives import (
 )
 from .context import CcuContext
 
+_DEFAULT_AG_MM_OVERLAP_WORK_THRESHOLD = 50_000_000_000
+
 
 def _cached_row_slice(buf: torch.Tensor, r0: int, r1: int) -> torch.Tensor:
-    """Return a persistent contiguous row-slice view cached on ``buf`` so ``_ccu_peer_handles`` stays warm."""
+    """Return a persistent contiguous row-slice view cached on ``buf`` so collective peer handles stay warm."""
     ptr = int(buf.data_ptr())
     cached = getattr(buf, "_ccu_row_slice", None)
     if cached is not None and cached[0] == ptr and cached[1] == r0 and cached[2] == r1:
         return cached[3]
     view = buf[r0:r1]
+    if getattr(buf, "_ccu_is_collective_buf", False):
+        setattr(view, "_ccu_is_collective_buf", True)
     setattr(buf, "_ccu_row_slice", (ptr, r0, r1, view))
     return view
 
 
 def _is_default_world_group(group: dist.ProcessGroup | None) -> bool:
     return group is None or (dist.is_initialized() and group is dist.group.WORLD)
+
+
+def _validate_custom_op_world_size(world_size: int, ctx: CcuContext | None = None) -> int:
+    w = int(world_size)
+    if w < 2:
+        raise ValueError(f"world_size must be >= 2, got {w}")
+    if ctx is not None and w != ctx.world_size:
+        raise ValueError(f"torch.ops.triton_ccu world_size argument ({w}) does not match active "
+                         f"ProcessGroup world_size ({ctx.world_size})")
+    return w
 
 
 def _all_gather_impl(input: torch.Tensor, group: dist.ProcessGroup | None = None) -> torch.Tensor:
@@ -121,6 +135,8 @@ def _allgather_matmul_impl(
     ag_buffer: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
     group: dist.ProcessGroup | None = None,
+    *,
+    overlap_threshold: int = _DEFAULT_AG_MM_OVERLAP_WORK_THRESHOLD,
 ) -> torch.Tensor:
     x = x_local if x_local.is_contiguous() else x_local.contiguous()
     ctx = CcuContext.get(group)
@@ -129,12 +145,14 @@ def _allgather_matmul_impl(
     m_local, k = x.shape
     _, n = weight.shape
 
+    owns_ws = ag_buffer is None
     if ag_buffer is None:
         ag_buffer = ctx.get_workspace("ag_mm_buf", (w * m_local, k), x.dtype)
     if out is None:
         out = torch.empty((w * m_local, n), dtype=x.dtype, device=x.device)
 
-    if 2 * m_local * k * n < 50_000_000_000:
+    caller_stream = torch.npu.current_stream()
+    if 2 * m_local * k * n < int(overlap_threshold):
         ccu_all_gather_into_tensor(
             ag_buffer,
             x,
@@ -144,6 +162,8 @@ def _allgather_matmul_impl(
             cache_handles=True,
         )
         torch.matmul(ag_buffer, weight, out=out)
+        if owns_ws:
+            ctx.mark_workspace_used(ag_buffer, caller_stream)
         return out
 
     work = ccu_all_gather_into_tensor(
@@ -162,6 +182,8 @@ def _allgather_matmul_impl(
         torch.matmul(ag_buffer[:rank * m_local], weight, out=out[:rank * m_local])
     if rank + 1 < w:
         torch.matmul(ag_buffer[(rank + 1) * m_local:], weight, out=out[(rank + 1) * m_local:])
+    if owns_ws:
+        ctx.mark_workspace_used(ag_buffer, caller_stream)
     return out
 
 
@@ -182,6 +204,7 @@ def _matmul_reduce_scatter_impl(
     if m_total % w != 0:
         raise ValueError(f"x.shape[0] ({m_total}) must be divisible by world_size ({w})")
     m_shard = m_total // w
+    caller_stream = torch.npu.current_stream()
 
     if num_chunks is None or num_chunks <= 0:
         total_flops = 2 * m_total * k * n
@@ -201,15 +224,21 @@ def _matmul_reduce_scatter_impl(
             chunks = 1
 
     if chunks == 1:
+        owns_ws = gemm_buffer is None
         if gemm_buffer is None:
             gemm_buffer = ctx.get_workspace("mm_rs_full", (m_total, n), x_c.dtype)
         torch.matmul(x_c, weight, out=gemm_buffer)
         if rs_output is not None:
             ccu_reduce_scatter_tensor(rs_output, gemm_buffer, group=group, async_op=False, cache_handles=True)
+            if owns_ws:
+                ctx.mark_workspace_used(gemm_buffer, caller_stream)
             return rs_output
         local_inbox = _cached_row_slice(gemm_buffer, rank * m_shard, (rank + 1) * m_shard)
         ccu_reduce_scatter_tensor(local_inbox, gemm_buffer, group=group, async_op=False, cache_handles=True)
-        return local_inbox.clone()
+        out_cloned = local_inbox.clone()
+        if owns_ws:
+            ctx.mark_workspace_used(gemm_buffer, caller_stream)
+        return out_cloned
 
     if rs_output is None:
         rs_output = torch.empty((m_shard, n), dtype=x_c.dtype, device=x_c.device)
@@ -247,6 +276,8 @@ def _matmul_reduce_scatter_impl(
         prev_work.wait()
         pc0, pc1 = spans[prev_idx]
         rs_output[:, pc0:pc1].copy_(inbox_views[prev_idx])
+    for gp in gemm_panels:
+        ctx.mark_workspace_used(gp, caller_stream)
     return rs_output
 
 
@@ -283,19 +314,24 @@ if _HAS_TORCH_CUSTOM_OP:
 
     @torch.library.custom_op("triton_ccu::all_gather", mutates_args=())
     def _torch_op_all_gather(x: torch.Tensor, world_size: int) -> torch.Tensor:
+        ctx = CcuContext.get(None)
+        _validate_custom_op_world_size(world_size, ctx)
         return _all_gather_impl(x, group=None)
 
     @_torch_op_all_gather.register_fake
     def _(x: torch.Tensor, world_size: int) -> torch.Tensor:
-        return x.new_empty((int(world_size) * x.shape[0], *x.shape[1:]))
+        w = _validate_custom_op_world_size(world_size)
+        return x.new_empty((w * x.shape[0], *x.shape[1:]))
 
     @torch.library.custom_op("triton_ccu::reduce_scatter", mutates_args=())
     def _torch_op_reduce_scatter(x: torch.Tensor, world_size: int) -> torch.Tensor:
+        ctx = CcuContext.get(None)
+        _validate_custom_op_world_size(world_size, ctx)
         return _reduce_scatter_impl(x, group=None)
 
     @_torch_op_reduce_scatter.register_fake
     def _(x: torch.Tensor, world_size: int) -> torch.Tensor:
-        w = int(world_size)
+        w = _validate_custom_op_world_size(world_size)
         if x.shape[0] % w != 0:
             raise ValueError(f"input.shape[0] ({x.shape[0]}) must be divisible by world_size ({w})")
         return x.new_empty((x.shape[0] // w, *x.shape[1:]))
@@ -310,22 +346,27 @@ if _HAS_TORCH_CUSTOM_OP:
 
     @torch.library.custom_op("triton_ccu::all_to_all", mutates_args=())
     def _torch_op_all_to_all(x: torch.Tensor, world_size: int) -> torch.Tensor:
+        ctx = CcuContext.get(None)
+        _validate_custom_op_world_size(world_size, ctx)
         return _all_to_all_impl(x, group=None)
 
     @_torch_op_all_to_all.register_fake
     def _(x: torch.Tensor, world_size: int) -> torch.Tensor:
-        w = int(world_size)
+        w = _validate_custom_op_world_size(world_size)
         if x.shape[0] % w != 0:
             raise ValueError(f"input.shape[0] ({x.shape[0]}) must be divisible by world_size ({w})")
         return x.new_empty(x.shape)
 
     @torch.library.custom_op("triton_ccu::allgather_matmul", mutates_args=())
     def _torch_op_allgather_matmul(x_local: torch.Tensor, weight: torch.Tensor, world_size: int) -> torch.Tensor:
+        ctx = CcuContext.get(None)
+        _validate_custom_op_world_size(world_size, ctx)
         return _allgather_matmul_impl(x_local, weight, group=None)
 
     @_torch_op_allgather_matmul.register_fake
     def _(x_local: torch.Tensor, weight: torch.Tensor, world_size: int) -> torch.Tensor:
-        return x_local.new_empty((int(world_size) * x_local.shape[0], weight.shape[1]))
+        w = _validate_custom_op_world_size(world_size)
+        return x_local.new_empty((w * x_local.shape[0], weight.shape[1]))
 
     @torch.library.custom_op("triton_ccu::matmul_reduce_scatter", mutates_args=())
     def _torch_op_matmul_reduce_scatter(
@@ -334,6 +375,8 @@ if _HAS_TORCH_CUSTOM_OP:
         world_size: int,
         num_chunks: int = 0,
     ) -> torch.Tensor:
+        ctx = CcuContext.get(None)
+        _validate_custom_op_world_size(world_size, ctx)
         return _matmul_reduce_scatter_impl(x, weight, num_chunks=(None if num_chunks <= 0 else num_chunks), group=None)
 
     @_torch_op_matmul_reduce_scatter.register_fake
@@ -343,9 +386,9 @@ if _HAS_TORCH_CUSTOM_OP:
         world_size: int,
         num_chunks: int = 0,
     ) -> torch.Tensor:
-        w = int(world_size)
+        w = _validate_custom_op_world_size(world_size)
         if x.shape[0] % w != 0:
-            raise ValueError(f"x.shape[0] ({x.shape[0]}) must be divisible by world_size ({w})")
+            raise ValueError(f"input.shape[0] ({x.shape[0]}) must be divisible by world_size ({w})")
         return x.new_empty((x.shape[0] // w, weight.shape[1]))
 
 
@@ -397,7 +440,7 @@ def all_to_all_v_gm(
     """Functional zero-D2H dynamic MoE ``AllToAll-V`` reading ``[3, world_size]`` byte descriptors from NPU GM."""
     x = input if input.is_contiguous() else input.contiguous()
     out = torch.empty((int(output_rows), *x.shape[1:]), dtype=x.dtype, device=x.device)
-    ccu_all_to_all_v_gm(out, x, gm_descriptor, group=group, async_op=False)
+    ccu_all_to_all_v_gm(out, x, gm_descriptor, group=group, async_op=False, include_self=True)
     return out
 
 
@@ -418,11 +461,21 @@ def allgather_matmul(
     ag_buffer: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
     group: dist.ProcessGroup | None = None,
+    *,
+    overlap_threshold: int = _DEFAULT_AG_MM_OVERLAP_WORK_THRESHOLD,
 ) -> torch.Tensor:
     """Overlap ``0-AIV`` CCU ``AllGather`` of remote shards with full-chip local-shard ``GEMM``."""
-    if _HAS_TORCH_CUSTOM_OP and _is_default_world_group(group) and ag_buffer is None and out is None:
+    if (_HAS_TORCH_CUSTOM_OP and _is_default_world_group(group) and ag_buffer is None and out is None
+            and overlap_threshold == _DEFAULT_AG_MM_OVERLAP_WORK_THRESHOLD):
         return torch.ops.triton_ccu.allgather_matmul(x_local, weight, dist.get_world_size())
-    return _allgather_matmul_impl(x_local, weight, ag_buffer=ag_buffer, out=out, group=group)
+    return _allgather_matmul_impl(
+        x_local,
+        weight,
+        ag_buffer=ag_buffer,
+        out=out,
+        group=group,
+        overlap_threshold=overlap_threshold,
+    )
 
 
 def matmul_reduce_scatter(

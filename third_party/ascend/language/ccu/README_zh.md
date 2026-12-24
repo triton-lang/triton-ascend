@@ -43,7 +43,12 @@ work.wait()                                                 # STARS 硬件事件
 
 ## 2. `@triton.jit` ↔ IO-Die `CCU` 一致性 L2 零 D2H 流水信箱
 
-在 `@triton.jit` 算子内部可通过 `putmem_nbi` + `commit`（或底层 `ccu_publish_slice_desc`、`ccu_publish_ready_value`、`ccu_wakeup_stage`，强制走 `PIPE_MTE3` 向量写直达一致性 L2）动态发布切片偏移并实时唤醒 `ctx.ccu_stream` 上预启动的 `CCU` 旁路任务。`CcuPipelinedMailbox` 同时支持 `num_chunks=2..8`（配合 `plan_chunk_rows` 与 `READY_STRIDE` 分块流水）、`stages_per_launch=2..8`（单次 `HcommCcuKernelLaunch` 融合多子阶段双缓冲 UB DMA 流水）以及 `publish_ready=False`（直写目标输出张量、接收端零拷贝模式），兼容 CANN 9.1 / 9.2 4 槽位硬件通知规范与任意 `world_size >= 2` 灵衢 UB 超节点。
+在 `@triton.jit` 算子内部可通过按指针表达的高层接口 `put(ctrl, dst_ptr, dst_base, src_ptr, src_base, num_elems, pe, RANK, WORLD_SIZE, SLOT=0)`（或底层字节偏移原语 `putmem_nbi`）配合 `commit(ctrl, epoch)`（自动从 `ctrl[4]` 读取当前信箱的 `(num_local_slots, ready_base_word)`，避免 `>= 17` 切片时的偏移冲突）动态发布请求并实时唤醒 `ctx.ccu_stream` 上预启动的 `CCU` 旁路任务。
+
+### 核心契约与复用规范
+1. **源与接收区绑定：** 接收区（`dst_tensor`）由各卡共同登记（信箱初始化时或集合算子显式调用 `ctx.register_buffer(name, dst)`；未显式登记的临时输出张量每轮全卡同步交换句柄，避免单卡命中缓存跳过集体交换）；发送源（`src_tensor`）既支持单一张量，也支持传入长度为 `num_local_slots` 的独立张量序列 `[x, y, ...]` 按槽绑定。
+2. **三级信号与一致超时退出：** 请求发布走 `PIPE_MTE3` 置 `ctrl[0] = 1`；跨卡写入完成走 64B `ready_tensor` 缓存行（或 `publish_ready=False` 下的 `CCU_NOTIFY_DONE` 通道屏障）；消费者复用通过多 Stage 乒乓环或 `sync_on_start=True` 保证。若轮询达 `spin_timeout_iters` 超时，CCU 置 `ctrl[5] = 2` 并跳过 `WriteMem`，但仍正常完成通道屏障以保证对端一致退出，并在 `work.synchronize()` 抛出包含出错 `stage` 编号的 `TimeoutError`。
+3. **规模上限、子组与工作区并发：** 普通模式与分段模式（`num_chunks=2..8`，配合 `plan_chunk_rows` / `plan_chunk_bytes` 同时校验首段与尾段 `<= 256 MiB`）均通过多事件分波机制支持任意 `world_size >= 2`；多子阶段 `prelaunch(stage)` 严格校验 `(stage % num_stages) + stages_per_launch <= num_stages`。子通信组建议在初始化阶段通过 `CcuContext.create_subgroup(ranks)` 统一创建，之后仅子组成员进入算子也不会阻塞其他卡；内置持久化工作区按最后消费流事件自动做跨流读写保护。
 
 > **注意事项：** 调用 `mailbox.prelaunch(stage)` 前请先执行一次 `@triton.jit` 预热编译，避免 `CCU` 硬件自旋等待期间因首次 Triton JIT 编译耗时数秒而触发设备看门狗超时（`507015`）。
 

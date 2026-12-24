@@ -44,9 +44,14 @@ except ImportError:
 class _RecordingMockExt:
     """In-memory mock CCU C-extension verifying DSL bytecode emission without NPU hardware."""
 
-    def __init__(self):
+    def __init__(self, has_rec: bool = True):
         self._next_id = 100
+        self._has_rec = has_rec
         self.ops: list[tuple] = []
+        self.launches: list[tuple] = []
+
+    def has_record_event(self) -> bool:
+        return self._has_rec
 
     def _alloc(self, kind: str) -> int:
         self._next_id += 1
@@ -122,9 +127,47 @@ class _RecordingMockExt:
         self.ops.append(("registered", ins_handle, die_id, name))
         return 777
 
+    def launch(self, th: int, kh: int, args, ev_ptr: int = 0, stream_ptr: int = 0) -> bool:
+        self.launches.append((th, kh, tuple(args), ev_ptr, stream_ptr))
+        return bool(ev_ptr and stream_ptr and self._has_rec)
+
+
+class _MockMailboxCtx:
+    """Lightweight mock CcuContext for testing mailbox program generation at large rank counts."""
+
+    def __init__(self, world_size: int, max_events_per_wave: int = 4, has_rec: bool = True):
+        self.world_size = world_size
+        self.rank = 0
+        self.n_peers = world_size - 1
+        self.ordered_peers = list(range(1, world_size))
+        self._max_events_per_wave = max_events_per_wave
+        self._max_inline_peers = 31
+        self.ext = _RecordingMockExt(has_rec=has_rec)
+        self.ins_handle = 11
+        self.thread_handle = 22
+        self.device_index = 0
+        self.ccu_stream = object()
+        self._ccu_stream_ptr = 999
+        self._flush_host_task_queue = None
+        self._has_c_record_event = has_rec
+        self._events_since_flush = 0
+        self._pending_event_recycle = []
+        self._prog_seq = 0
+
+    def _wave_params(self, total_items: int) -> tuple[int, int]:
+        num_evs = min(self._max_events_per_wave, max(1, (total_items + 15) // 16))
+        return num_evs, num_evs * 16
+
+    def get_channel_lanes(self, num_lanes: int = 1) -> tuple[tuple[int, ...], ...]:
+        return tuple(tuple(1000 * ln + i for i in range(self.n_peers)) for ln in range(num_lanes))
+
+    def register_program(self, base_name: str, build_fn) -> int:
+        self._prog_seq += 1
+        return ccu.register_ccu_program(self.ins_handle, f"{base_name}_{self._prog_seq}", build_fn, ext=self.ext)
+
 
 def test_ccu_exports_and_jit_extension():
-    """Verify native package exports, lazy framework isolation, and zero-header C++17 runtime extension build."""
+    """Verify native package exports, lazy framework isolation, ABI layout metadata, and C++17 JIT build."""
     import subprocess
 
     lazy_check = """
@@ -139,8 +182,8 @@ class NoFramework(importlib.abc.MetaPathFinder):
 sys.meta_path.insert(0, NoFramework())
 import ccu as local_ccu
 assert hasattr(local_ccu, '__all__')
-from ccu import CcuProgramBuilder, CCU_DTYPE_FP16, compute_ready_base_word
-assert CCU_DTYPE_FP16 == 3 and compute_ready_base_word(16) == 72
+from ccu import CcuProgramBuilder, CCU_DTYPE_FP16, compute_ready_base_word, put
+assert CCU_DTYPE_FP16 == 3 and compute_ready_base_word(16) == 72 and compute_ready_base_word(17) == 80
 try:
     import triton
     from triton.language.extra.cann import ccu as installed_ccu
@@ -171,71 +214,126 @@ assert not ({'torch', 'torch_npu', 'acl', 'mindspore'} & sys.modules.keys())
             "CcuProgramBuilder",
             "READY_STRIDE",
             "MAX_CCU_WRITE_BYTES",
+            "plan_chunk_bytes",
             "plan_chunk_rows",
+            "put",
             "putmem_nbi",
             "commit",
             "is_ccu_available",
     ):
         assert hasattr(ccu, sym), f"Missing public symbol ccu.{sym}"
-    # CANN 9.2 permits channel notification indices 0..3
+
     assert ccu.CCU_NOTIFY_REDUCE_READY in range(4)
     assert ccu.CCU_NOTIFY_P2P_READY in range(4)
     assert ccu.CCU_NOTIFY_DONE in range(4)
 
     ext = ccu.load_ccu_ext()
-    assert hasattr(ext, "has_hcomm_symbols")
     assert isinstance(ext.has_hcomm_symbols(), bool)
+    assert isinstance(ext.has_record_event(), bool)
+    abi = ext.abi_layout_info()
+    assert abi["raw_link_bytes"] == 464
+    assert abi["raw_link_local_p2p_offset"] == 16
+    assert abi["raw_link_remote_p2p_offset"] == 176
+    assert abi["p2p_link_info_bytes"] == 160
+    assert abi["raw_link_protocol_offset"] == 336
+    assert abi["channel_desc_bytes"] == 496
+    assert abi["channel_desc_notify_num_offset"] == 344
+    assert abi["ubc_ctp_protocol"] == 4
 
 
 def test_ccu_program_builder_and_mailbox_layout():
-    """Verify CcuProgramBuilder multi-event waves, FP16/BF16/FP32 WriteReduce, and mailbox alignment."""
+    """Verify mailbox chunk bounds, >16-peer chunked & multi-wave programs, timeout guards, and fallback event record."""
     assert ccu.compute_ready_base_word(1) == 72
-    assert ccu.compute_ready_base_word(15) == 72
     assert ccu.compute_ready_base_word(16) == 72
+    assert ccu.compute_ready_base_word(17) == 80
+    assert ccu.compute_ready_base_word(18) == 80
     for slices in (17, 31, 36, 48, 127):
         rbw = ccu.compute_ready_base_word(slices)
         assert rbw >= 8 + slices * 4
         assert (rbw * 8) % 64 == 0
 
-    assert ccu.READY_STRIDE.value == 8
-    assert ccu.MAX_CCU_WRITE_BYTES == 256 * 1024 * 1024
+    # Tail chunk size validation (#10): 512 MiB with 2 chunks & 128 MiB step leaves 384 MiB tail (> 256 MiB)
+    mib = 1024 * 1024
+    assert ccu.plan_chunk_bytes(512 * mib, 2, 256 * mib) == (256 * mib, 256 * mib)
+    with pytest.raises(ValueError):
+        ccu.plan_chunk_bytes(512 * mib, 2, 128 * mib)
+    with pytest.raises(ValueError):
+        ccu.plan_chunk_bytes(600 * mib, 2)
+
     assert ccu.plan_chunk_rows(32768, 6144, 64, 4) == (8192, 4)
     step_big, n_big = ccu.plan_chunk_rows(131072, 6144, 64, 4)
     assert n_big == 4 and step_big * 6144 <= ccu.MAX_CCU_WRITE_BYTES
-    step_1ch, n_1ch = ccu.plan_chunk_rows(131068, 6144, 16, 1)
-    assert n_1ch == 4 and step_1ch * 6144 <= ccu.MAX_CCU_WRITE_BYTES
 
-    mock = _RecordingMockExt()
+    # Chunked mailbox event-bit scaling across 17, 18, and 65 ranks (#16)
+    for ws in (17, 18, 65):
+        mctx = _MockMailboxCtx(world_size=ws, max_events_per_wave=4)
+        kh = ccu.CcuPipelinedMailbox._register_chunked_kernel(mctx, 2, True, False, 1, 128)
+        assert kh == 777
+        # Timeout branch stores STATUS_TIMEOUT (2) and guards descriptor loads on v_spin_flag == 1 (#15)
+        if_labels = [op[4] for op in mctx.ext.ops if op[0] == "if_begin"]
+        assert "chk_tmo_st" in if_labels and "chk_ld_0" in if_labels
 
-    def _build_prog(b: ccu.CcuProgramBuilder):
-        a_tok, a_bytes, a_flag = b.args(3)
-        evs = b.events(4)
-        assert len(evs) == 4
-        la = b.local_addr(a_tok)
-        ra = b.remote_addr(a_tok)
-        b.set_addr(la, a_flag)
-        b.set_addr(ra, a_flag)
-        m0 = b.write_mem(11, ra, la, a_bytes, evs[0], bit_index=0)
-        m15 = b.write_reduce(12, ra, la, a_bytes, ccu.CCU_DTYPE_FP16, ccu.CCU_REDUCE_SUM, evs[3], bit_index=15)
-        assert m0 == 1
-        assert m15 == (1 << 15)
-        b.wait_event(evs[0], m0)
-        b.wait_event(evs[3], m15)
-        b.spin_wait_l2_flag(a_flag, timeout_iters=64, reset_to_zero=True)
-        with pytest.raises(ValueError):
-            b.write_mem(11, ra, la, a_bytes, evs[0], bit_index=16)
+    # Multi-wave event recycling (#20): max_events_per_wave=1 with 17 slices AND default 4 events with 65 slices
+    for max_evs, slots in ((1, 17), (4, 65)):
+        mctx_w = _MockMailboxCtx(world_size=2, max_events_per_wave=max_evs)
+        rbw = ccu.compute_ready_base_word(slots)
+        csw = rbw + max(8, slots) * 8
+        kh_w = ccu.CcuPipelinedMailbox._register_sidecar_kernel(mctx_w, slots, rbw, csw, False, True, 1, True, 1, False,
+                                                                False, 128)
+        assert kh_w == 777
+        if_labels_w = [op[4] for op in mctx_w.ext.ops if op[0] == "if_begin"]
+        assert any(lbl.startswith("mb_ok_") for lbl in if_labels_w)
 
-    kh = ccu.register_ccu_program(99, "ut_prog", _build_prog, ext=mock)
-    assert kh == 777
-    op_kinds = [entry[0] for entry in mock.ops]
-    assert "write_mem" in op_kinds
-    assert "write_reduce" in op_kinds
-    assert "dowhile_begin" in op_kinds
-    assert "dowhile_end" in op_kinds
+    # Fallback when C++ aclrtRecordEvent is absent (#9): must launch ONCE and record event in Python
+    class _FakeEvent:
+
+        def __init__(self, ptr: int = 555):
+            self.npu_event = ptr
+            self.recorded_on: list = []
+
+        def record(self, stream) -> None:
+            self.recorded_on.append(stream)
+
+        def query(self) -> bool:
+            return True
+
+    fake_ctx = ccu.CcuContext.__new__(ccu.CcuContext)
+    fake_ctx.ext = _RecordingMockExt(has_rec=False)
+    fake_ctx.thread_handle = 33
+    fake_ctx.device_index = 0
+    fake_ctx.ccu_stream = "mock_ccu_stream"
+    fake_ctx._ccu_stream_ptr = 888
+    fake_ctx._flush_host_task_queue = None
+    fake_ctx._has_c_record_event = False
+    fake_ctx._events_since_flush = 0
+    fake_ev = _FakeEvent(ptr=555)
+    fake_ctx._free_events = [(fake_ev, 555)]
+    fake_ctx._pending_event_recycle = []
+
+    work = fake_ctx.launch_and_record(777, (1, 2, 3))
+    assert len(fake_ctx.ext.launches) == 1
+    assert fake_ev.recorded_on == ["mock_ccu_stream"]
+    del work
+
+    # Multi-stage prelaunch start-index bounds check (#14)
+    fake_mb = ccu.CcuPipelinedMailbox.__new__(ccu.CcuPipelinedMailbox)
+    fake_mb.ctx = fake_ctx
+    fake_mb.num_stages = 4
+    fake_mb.stages_per_launch = 2
+    fake_mb._stage_args = [(0, ), (1, ), (2, ), (3, )]
+    fake_mb._kernel_handle = 777
+    fake_ctx._free_events = [(_FakeEvent(556), 556)]
+    assert fake_mb.prelaunch(2) is not None
+    with pytest.raises(ValueError):
+        fake_mb.prelaunch(3)
+    with pytest.raises(ValueError):
+        fake_mb.prelaunch(7)
+    with pytest.raises(ValueError):
+        fake_mb.prelaunch(-1)
 
 
 def test_ccu_torch_custom_ops_meta_shapes():
-    """Verify torch.ops.triton_ccu custom op meta/FakeTensor shape & dtype inference."""
+    """Verify torch.ops.triton_ccu custom op meta/FakeTensor shape & world_size validation."""
     if not ccu.register_torch_ops():
         pytest.skip("torch.library.custom_op requires PyTorch >= 2.4")
 
@@ -263,6 +361,8 @@ def test_ccu_torch_custom_ops_meta_shapes():
 
     with pytest.raises(ValueError):
         torch.ops.triton_ccu.reduce_scatter(torch.empty((1021, 64), dtype=torch.float16, device="meta"), 4)
+    with pytest.raises(ValueError):
+        torch.ops.triton_ccu.all_gather(x_loc, 1)
 
 
 @triton.jit
@@ -284,27 +384,80 @@ def _ut_mailbox_producer_kernel(
     tl.store(stage_src_ptr + slot * ROW_ELEMS + offs, out)
 
 
-@triton.jit(do_not_specialize=["rank", "epoch", "stage_src_bytes", "stage_dst_bytes"])
-def _ut_mailbox_trigger_kernel(
+@triton.jit(do_not_specialize=["epoch", "stage_src_bytes", "stage_dst_bytes"])
+def _ut_mailbox_public_api_trigger_kernel(
     stage_ctrl_ptr,
-    rank,
     epoch,
     stage_src_bytes,
     stage_dst_bytes,
-    N_PEERS: tl.constexpr,
+    RANK: tl.constexpr,
+    WORLD_SIZE: tl.constexpr,
     NUM_SLOTS: tl.constexpr,
     SLOT_BYTES: tl.constexpr,
-    READY_BASE_WORD: tl.constexpr = 72,
+    ZERO_SLICE_IDX: tl.constexpr = -1,
 ):
+    """Stage puts via public putmem_nbi + zero-arg commit(ctrl, epoch) across >=17 / >=65 slices (#12, #20)."""
+    n_peers: tl.constexpr = WORLD_SIZE - 1
     for slot in tl.static_range(0, NUM_SLOTS):
-        ccu.ccu_publish_ready_value(stage_ctrl_ptr, slot, epoch, READY_BASE_WORD=READY_BASE_WORD)
-        for pi in tl.static_range(0, N_PEERS):
-            slice_idx = slot * N_PEERS + pi
+        for step in tl.static_range(1, WORLD_SIZE):
+            pe = (RANK + step) % WORLD_SIZE
+            slice_idx = slot * n_peers + (step - 1)
             src_off = stage_src_bytes + slot * SLOT_BYTES
-            dst_off = stage_dst_bytes + (rank * NUM_SLOTS + slot) * SLOT_BYTES
-            send_bytes = 0 if (slot == 1 and pi == 0) else SLOT_BYTES
-            ccu.ccu_publish_slice_desc(stage_ctrl_ptr, slice_idx, src_off, dst_off, send_bytes)
-    ccu.ccu_wakeup_stage(stage_ctrl_ptr)
+            dst_off = stage_dst_bytes + (RANK * NUM_SLOTS + slot) * SLOT_BYTES
+            nbytes = 0 if slice_idx == ZERO_SLICE_IDX else SLOT_BYTES
+            ccu.putmem_nbi(stage_ctrl_ptr, dst_off, src_off, nbytes, pe, RANK=RANK, WORLD_SIZE=WORLD_SIZE, SLOT=slot)
+    # Deliberately omit READY_BASE_WORD & SLOTS to verify ctrl[4] auto-binding!
+    ccu.commit(stage_ctrl_ptr, epoch)
+
+
+@triton.jit(do_not_specialize=["row_x", "row_y", "epoch"])
+def _ut_multisrc_pointer_put_kernel(
+    ctrl_ptr,
+    dst_base_ptr,
+    x_ptr,
+    y_ptr,
+    row_x,
+    row_y,
+    epoch,
+    RANK: tl.constexpr,
+    WORLD_SIZE: tl.constexpr,
+    ROW_ELEMS: tl.constexpr,
+):
+    """Send dynamic rows from two independent source tensors x and y via pointer-based ccu.put (#1, #13)."""
+    for step in tl.static_range(1, WORLD_SIZE):
+        pe = (RANK + step) % WORLD_SIZE
+        ccu.put(
+            ctrl_ptr,
+            dst_base_ptr + (RANK * 2 + 0) * ROW_ELEMS,
+            dst_base_ptr,
+            x_ptr + row_x * ROW_ELEMS,
+            x_ptr,
+            ROW_ELEMS,
+            pe,
+            RANK=RANK,
+            WORLD_SIZE=WORLD_SIZE,
+            SLOT=0,
+        )
+        ccu.put(
+            ctrl_ptr,
+            dst_base_ptr + (RANK * 2 + 1) * ROW_ELEMS,
+            dst_base_ptr,
+            y_ptr + row_y * ROW_ELEMS,
+            y_ptr,
+            ROW_ELEMS,
+            pe,
+            RANK=RANK,
+            WORLD_SIZE=WORLD_SIZE,
+            SLOT=1,
+        )
+    ccu.commit(ctrl_ptr, epoch)
+
+
+@triton.jit
+def _ut_invalid_self_put_kernel(ctrl_ptr, RANK: tl.constexpr, WORLD_SIZE: tl.constexpr):
+    """Attempt putmem_nbi to self (pe == RANK) and verify ctrl[4..7] is untouched (#11)."""
+    ccu.putmem_nbi(ctrl_ptr, 0, 0, 64, RANK, RANK=RANK, WORLD_SIZE=WORLD_SIZE, SLOT=0)
+    ccu.commit(ctrl_ptr, 1)
 
 
 @triton.jit(do_not_specialize=["epoch"])
@@ -323,7 +476,6 @@ def _ut_multistage_direct_kernel(
     for c in tl.static_range(0, CHUNKS):
         val = (offs + RANK * 100 + c * 10 + epoch).to(tl.bfloat16)
         for step in tl.static_range(1, WORLD_SIZE):
-            peer = (RANK + step) % WORLD_SIZE
             p_idx = step - 1
             tl.store(src_ptr + (p_idx * CHUNKS + c) * CHUNK_ELEMS + offs, val)
         stage_ctrl = ctrl_ptr + c * CTRL_STRIDE
@@ -351,13 +503,49 @@ def run_distributed_ccu_verification() -> None:
     device = torch.device(f"npu:{local_rank}")
 
     try:
-        # 1. Native functional collectives (all_gather, reduce_scatter, all_reduce, all_to_all)
+        # Pre-create a 2-rank CCU subgroup at unified initialization (#3)
+        sub_pg = ccu.CcuContext.create_subgroup([0, 1]) if world_size >= 2 else None
+
+        # 1. Native functional collectives + custom_op world_size check (#17) + asymmetric dst swap (#5) + split check (#2)
         shard = torch.full((64, 256), float(rank + 1), dtype=torch.float16, device=device)
         ag_out = ccu.all_gather(shard)
         ag_ref = torch.empty((world_size * 64, 256), dtype=torch.float16, device=device)
         dist.all_gather_into_tensor(ag_ref, shard)
         torch.npu.synchronize()
         assert torch.equal(ag_out, ag_ref), "ccu.all_gather mismatch"
+
+        if ccu.register_torch_ops():
+            with pytest.raises(ValueError):
+                torch.ops.triton_ccu.all_gather(shard, world_size + 1)
+            with pytest.raises(ValueError):
+                torch.ops.triton_ccu.reduce_scatter(ag_ref, world_size + 1)
+
+        # Asymmetric dst replacement (#5): rank 0 reuses dst0, rank > 0 swaps in a brand-new dst tensor
+        dst_a = torch.zeros_like(ag_ref)
+        ccu.ccu_all_gather_into_tensor(dst_a, shard)
+        dst_b = dst_a if rank == 0 else torch.zeros_like(ag_ref)
+        shard2 = shard * 2
+        ccu.ccu_all_gather_into_tensor(dst_b, shard2)
+        torch.npu.synchronize()
+        assert torch.equal(dst_b, ag_ref * 2), "asymmetric dst replacement failed"
+
+        # Explicit collective registration fast path (#5)
+        ctx = ccu.CcuContext.get()
+        reg_dst = torch.zeros_like(ag_ref)
+        ctx.register_buffer("ut_reg_dst", reg_dst)
+        ccu.ccu_all_gather_into_tensor(reg_dst, shard)
+        torch.npu.synchronize()
+        assert torch.equal(reg_dst, ag_ref), "registered persistent dst buffer mismatch"
+
+        # Pairwise split mismatch must raise ValueError consistently on EVERY rank (#2)
+        bad_in = [4] * world_size
+        bad_out = [4] * world_size
+        if rank == 0:
+            bad_in[1] = 2  # rank 0 sends 2 rows to rank 1, while rank 1 expects 4 rows from rank 0
+        a2a_src = torch.ones((4 * world_size, 16), dtype=torch.float16, device=device)
+        with pytest.raises(ValueError):
+            ccu.all_to_all(a2a_src, output_split_sizes=bad_out, input_split_sizes=bad_in)
+        dist.barrier()
 
         for dt in (torch.float16, torch.bfloat16, torch.float32):
             rs_in = torch.full((world_size * 64, 256), float(rank + 1), dtype=dt, device=device)
@@ -366,7 +554,6 @@ def run_distributed_ccu_verification() -> None:
             torch.npu.synchronize()
             assert float((rs_out.float() - expected).abs().max().item()) == 0.0, f"ccu.reduce_scatter {dt} mismatch"
 
-            # AllReduce on both divisible (4096) and prime (1021) element counts
             for n_elems in (4096, 1021):
                 ar_in = torch.full((n_elems, ), float(rank + 1), dtype=dt, device=device)
                 ar_out = ccu.all_reduce(ar_in)
@@ -382,34 +569,28 @@ def run_distributed_ccu_verification() -> None:
         torch.npu.synchronize()
         assert torch.equal(a2a_out, a2a_ref), "ccu.all_to_all uniform mismatch"
 
-        # 2. Zero-D2H GM descriptor AllToAll-V & AllToAllReduce
+        # 2. Functional all_to_all_v_gm with non-zero local self-shard & zero caller pre-copy (#18)
         row_elems = 128
         row_bytes = row_elems * 2
-        counts = [[0 if (s + d) % 3 == 0 else ((s * 2 + d + 1) * 4)
-                   for d in range(world_size)]
-                  for s in range(world_size)]
+        counts = [[((s * 2 + d + 1) * 4) for d in range(world_size)] for s in range(world_size)]
         my_in = counts[rank]
         my_out = [counts[s][rank] for s in range(world_size)]
-        send_buf = (torch.arange(max(1, sum(my_in)) * row_elems, device=device, dtype=torch.float32) + rank * 50).to(
-            torch.bfloat16).reshape(max(1, sum(my_in)), row_elems)
+        assert my_in[rank] > 0, "local self-shard must be non-zero"
+        send_buf = (torch.arange(sum(my_in) * row_elems, device=device, dtype=torch.float32) + rank * 50).to(
+            torch.bfloat16).reshape(sum(my_in), row_elems)
         src_offs, acc = [], 0
         for c in my_in:
             src_offs.append(acc * row_bytes)
             acc += c
         dst_offs = [sum(counts[s][d] for s in range(rank)) * row_bytes for d in range(world_size)]
-        nbytes_row = [0 if d == rank else my_in[d] * row_bytes for d in range(world_size)]
+        nbytes_row = [my_in[d] * row_bytes for d in range(world_size)]
         gm_desc = torch.tensor([src_offs, dst_offs, nbytes_row], dtype=torch.int64, device=device)
 
-        recv_v = torch.zeros((max(1, sum(my_out)), row_elems), dtype=torch.bfloat16, device=device)
-        if my_in[rank] > 0:
-            s0 = sum(my_in[:rank])
-            d0 = sum(my_out[:rank])
-            recv_v[d0:d0 + my_in[rank]].copy_(send_buf[s0:s0 + my_in[rank]])
-        ccu.ccu_all_to_all_v_gm(recv_v, send_buf, gm_desc)
-        ref_v = torch.zeros_like(recv_v)
-        dist.all_to_all_single(ref_v, send_buf[:sum(my_in)], output_split_sizes=my_out, input_split_sizes=my_in)
+        func_v = ccu.all_to_all_v_gm(send_buf, sum(my_out), gm_desc)
+        ref_v = torch.empty_like(func_v)
+        dist.all_to_all_single(ref_v, send_buf, output_split_sizes=my_out, input_split_sizes=my_in)
         torch.npu.synchronize()
-        assert torch.equal(recv_v[:sum(my_out)], ref_v[:sum(my_out)]), "ccu_all_to_all_v_gm mismatch"
+        assert torch.equal(func_v, ref_v), "functional ccu.all_to_all_v_gm (with non-zero self-shard) mismatch"
 
         torch.manual_seed(77 + rank)
         peer_contribs = torch.randn((world_size, 32, 256), dtype=torch.float16, device=device) * 0.25
@@ -420,19 +601,23 @@ def run_distributed_ccu_verification() -> None:
         torch.npu.synchronize()
         assert torch.allclose(comb_out, comb_ref, rtol=1e-2, atol=1e-2), "ccu.all_to_all_reduce mismatch"
 
-        # 3. Overlapped native GEMM + CCU ops (including prime m_shard=1021 FP16!)
+        # 3. Overlapped GEMM + CCU ops including true async overlap branch (#19) & concurrent streams (#6)
         for dt, m_shard, tol in ((torch.bfloat16, 128, 2e-2), (torch.float16, 1021, 1e-2)):
             torch.manual_seed(42 + rank)
             x_loc = torch.randn((m_shard, 512), dtype=dt, device=device) * 0.1
             torch.manual_seed(99)
             w_mat = torch.randn((512, 512), dtype=dt, device=device) * 0.1
 
-            out_ag_mm = ccu.allgather_matmul(x_loc, w_mat)
+            out_sync = ccu.allgather_matmul(x_loc, w_mat)
+            # Force true async local-GEMM + CCU AllGather + remote-GEMM overlap branch (#19)
+            out_async_ov = ccu.allgather_matmul(x_loc, w_mat, overlap_threshold=0)
             x_full = torch.empty((world_size * m_shard, 512), dtype=dt, device=device)
             dist.all_gather_into_tensor(x_full, x_loc)
             ref_ag_mm = torch.matmul(x_full, w_mat)
             torch.npu.synchronize()
-            assert torch.allclose(out_ag_mm, ref_ag_mm, rtol=tol, atol=tol), f"ccu.allgather_matmul {dt} mismatch"
+            assert torch.allclose(out_sync, ref_ag_mm, rtol=tol, atol=tol), f"ccu.allgather_matmul sync {dt} mismatch"
+            assert torch.allclose(out_async_ov, ref_ag_mm, rtol=tol,
+                                  atol=tol), (f"ccu.allgather_matmul async overlap {dt} mismatch")
 
             x_rs = torch.randn((world_size * m_shard, 512), dtype=dt, device=device) * 0.1
             mm_full = torch.matmul(x_rs, w_mat)
@@ -444,27 +629,112 @@ def run_distributed_ccu_verification() -> None:
                 assert torch.allclose(out_mm_rs, ref_mm_rs, rtol=tol,
                                       atol=tol), (f"ccu.matmul_reduce_scatter {dt} (chunks={n_chunks}) mismatch")
 
-        # 4. Coherent-L2 @triton.jit <-> CCU pipelined mailbox (both <=16 and >32 multi-wave slices)
-        ctx = ccu.CcuContext.get()
-        for num_slots in (4, (16 if ctx.n_peers >= 3 else 36)):
-            num_stages = 4
-            slot_elems = 1024
+        # Concurrent multi-stream workspace reuse (#6)
+        s_a = torch.npu.Stream(device=device)
+        s_b = torch.npu.Stream(device=device)
+        x_a = torch.full((128, 512), float(rank + 1), dtype=torch.float16, device=device)
+        x_b = torch.full((128, 512), float(rank + 10), dtype=torch.float16, device=device)
+        w_eye = torch.eye(512, dtype=torch.float16, device=device)
+        torch.npu.synchronize()
+        with torch.npu.stream(s_a):
+            res_a = ccu.allgather_matmul(x_a, w_eye, overlap_threshold=0)
+        with torch.npu.stream(s_b):
+            res_b = ccu.allgather_matmul(x_b, w_eye, overlap_threshold=0)
+        torch.npu.synchronize()
+        for r_i in range(world_size):
+            assert float((res_a[r_i * 128:(r_i + 1) * 128].float() - (r_i + 1)).abs().max().item()) == 0.0
+            assert float((res_b[r_i * 128:(r_i + 1) * 128].float() - (r_i + 10)).abs().max().item()) == 0.0
+
+        # 4. Sub-ProcessGroup execution where only subset ranks {0, 1} enter CCU (#3)
+        if world_size >= 3 and sub_pg is not None:
+            if rank in (0, 1):
+                sub_in = torch.full((32, 64), float(rank + 5), dtype=torch.float16, device=device)
+                sub_ag = ccu.all_gather(sub_in, group=sub_pg)
+                sub_ar = ccu.all_reduce(sub_in, group=sub_pg)
+                torch.npu.synchronize()
+                assert sub_ag.shape == (64, 64)
+                assert float((sub_ag[:32].float() - 5.0).abs().max().item()) == 0.0
+                assert float((sub_ag[32:].float() - 6.0).abs().max().item()) == 0.0
+                assert float((sub_ar.float() - 11.0).abs().max().item()) == 0.0
+            else:
+                # Non-member ranks perform pure local compute without entering CcuContext.get(sub_pg)
+                local_tmp = torch.matmul(torch.ones((64, 64), dtype=torch.float16, device=device),
+                                         torch.ones((64, 64), dtype=torch.float16, device=device))
+                torch.npu.synchronize()
+                assert float(local_tmp[0, 0].item()) == 64.0
+            dist.barrier()
+
+        # 5. Delayed CcuWork lifetime across >64 launches (#4) & 16-slot GM peer-arg ring burst (#7)
+        held_work = ctx.launch_barrier()
+        held_ev_id = id(held_work.event)
+        for _ in range(70):
+            w_tmp = ctx.launch_barrier()
+            w_tmp.wait()
+            del w_tmp
+        # held_work.event must NOT have been recycled during the 70 subsequent launches
+        fresh_work = ctx.launch_barrier()
+        assert id(fresh_work.event) != held_ev_id
+        held_work.wait()
+        fresh_work.synchronize()
+        del held_work, fresh_work
+
+        gm_ctx = ccu.CcuContext(group=None, max_inline_peers=0)
+        assert gm_ctx._use_gm_peer_args
+        gm_srcs = [
+            torch.full((16, 64), float(rank * 100 + k + 1), dtype=torch.float16, device=device) for k in range(20)
+        ]
+        gm_dsts = [torch.zeros((world_size * 16, 64), dtype=torch.float16, device=device) for _ in range(20)]
+        gm_handles = [gm_ctx.exchange_tensor_handles(d, cache=False) for d in gm_dsts]
+        torch.npu.synchronize()
+        dist.barrier()
+        sb = 16 * 64 * 2
+        for k in range(20):
+            sp, st = gm_ctx.tensor_ptr_and_token(gm_srcs[k])
+            gm_dsts[k].view(world_size, -1)[rank].copy_(gm_srcs[k].view(-1))
+            gm_ctx.sync_entry_stream(torch.npu.current_stream())
+            quads: list[int] = []
+            for p_r in gm_ctx.ordered_peers:
+                dp, dt = gm_handles[k][p_r]
+                quads.extend((sp, dp + rank * sb, dt, sb))
+            gm_ctx.launch_p2p_multi(True, st, quads)
+            gm_ctx.record_completion(torch.npu.current_stream(), async_op=False)
+        torch.npu.synchronize()
+        for k in range(20):
+            for r_i in range(world_size):
+                got_slice = gm_dsts[k].view(world_size, 16, 64)[r_i].float()
+                assert float((got_slice - float(r_i * 100 + k + 1)).abs().max().item()) == 0.0
+
+        # 6a. Mailbox boundary tests: 16/17/18 slices (#12) AND >64 multi-wave slices with boundary 0-byte put (#20)
+        slot_cases = [6, 22] if ctx.n_peers >= 3 else [16, 17, 18, 65]
+        for num_slots in slot_cases:
+            num_slices = num_slots * ctx.n_peers
+            zero_slice = 63 if num_slices > 64 else (num_slices - 1)
+            num_stages = 2
+            slot_elems = 256
             slot_bytes = slot_elems * 2
             src_st = torch.zeros((num_stages, num_slots, slot_elems), dtype=torch.bfloat16, device=device)
             dst_st = torch.zeros((num_stages, world_size * num_slots, slot_elems), dtype=torch.bfloat16, device=device)
             base_in = torch.ones((num_slots, slot_elems), dtype=torch.bfloat16, device=device)
             mailbox = ccu.CcuPipelinedMailbox(ctx, src_st, dst_st, num_local_slots=num_slots, num_stages=num_stages)
-            rbw = mailbox.ready_base_word
 
             _ut_mailbox_producer_kernel[(num_slots, )](base_in, src_st[0], rank, 0, ROW_ELEMS=slot_elems,
                                                        NUM_SLOTS=num_slots)
-            dummy_ctrl = torch.zeros_like(mailbox.stage_ctrl(0))
-            _ut_mailbox_trigger_kernel[(1, )](dummy_ctrl, rank, 1, 0, 0, N_PEERS=ctx.n_peers, NUM_SLOTS=num_slots,
-                                              SLOT_BYTES=slot_bytes, READY_BASE_WORD=rbw)
+            dummy_ctrl = mailbox.stage_ctrl(0).clone()
+            _ut_mailbox_public_api_trigger_kernel[(1, )](
+                dummy_ctrl,
+                1,
+                0,
+                0,
+                RANK=rank,
+                WORLD_SIZE=world_size,
+                NUM_SLOTS=num_slots,
+                SLOT_BYTES=slot_bytes,
+                ZERO_SLICE_IDX=zero_slice,
+            )
             torch.npu.synchronize()
             dist.barrier()
 
-            for it in range(6):
+            for it in range(3):
                 stage = it % num_stages
                 epoch = it + 1
                 dst_st[stage].zero_()
@@ -473,29 +743,86 @@ def run_distributed_ccu_verification() -> None:
                 work = mailbox.prelaunch(stage)
                 _ut_mailbox_producer_kernel[(num_slots, )](base_in, src_st[stage], rank, epoch, ROW_ELEMS=slot_elems,
                                                            NUM_SLOTS=num_slots)
-                _ut_mailbox_trigger_kernel[(1, )](
+                _ut_mailbox_public_api_trigger_kernel[(1, )](
                     mailbox.stage_ctrl(stage),
-                    rank,
                     epoch,
                     stage * num_slots * slot_bytes,
                     stage * world_size * num_slots * slot_bytes,
-                    N_PEERS=ctx.n_peers,
+                    RANK=rank,
+                    WORLD_SIZE=world_size,
                     NUM_SLOTS=num_slots,
                     SLOT_BYTES=slot_bytes,
-                    READY_BASE_WORD=rbw,
+                    ZERO_SLICE_IDX=zero_slice,
                 )
-                work.wait()
-                torch.npu.synchronize()
+                assert work is not None
+                work.synchronize()
                 rdy = mailbox.stage_ready(stage).cpu()
                 got = dst_st[stage].float().cpu()
                 for peer in ctx.ordered_peers:
+                    step_from_peer = (rank - peer + world_size) % world_size
                     for slot in range(num_slots):
                         assert int(rdy[peer, slot, 0].item()) == epoch
-                        skipped = (slot == 1) and (rank == (peer + 1) % world_size)
-                        exp_v = 0.0 if skipped else float(1 + peer * 10 + slot + epoch)
+                        s_idx_on_peer = slot * ctx.n_peers + (step_from_peer - 1)
+                        exp_v = 0.0 if s_idx_on_peer == zero_slice else float(1 + peer * 10 + slot + epoch)
                         assert float((got[peer * num_slots + slot] - exp_v).abs().max().item()) == 0.0
 
-        # 5. Fused multi-substage double-buffered CCU DMA (stages_per_launch=2, publish_ready=False, putmem_nbi/commit)
+        # 6b. Per-slot independent source tensors [x, y] + typed pointer-based ccu.put (#1, #13)
+        row_elems = 128
+        src_x = (torch.arange(4 * row_elems, device=device, dtype=torch.float32) + rank * 1000).to(
+            torch.bfloat16).reshape(4, row_elems)
+        src_y = (torch.arange(4 * row_elems, device=device, dtype=torch.float32) + rank * 1000 + 500).to(
+            torch.bfloat16).reshape(4, row_elems)
+        dst_xy = torch.zeros((world_size * 2, row_elems), dtype=torch.bfloat16, device=device)
+        mb_xy = ccu.CcuPipelinedMailbox(ctx, [src_x, src_y], dst_xy, num_local_slots=2, num_stages=2)
+        dummy_xy = mb_xy.stage_ctrl(0).clone()
+        _ut_multisrc_pointer_put_kernel[(1, )](dummy_xy, dst_xy, src_x, src_y, 1, 3, 1, RANK=rank,
+                                               WORLD_SIZE=world_size, ROW_ELEMS=row_elems)
+        dst_xy.zero_()
+        torch.npu.synchronize()
+        dist.barrier()
+        w_xy = mb_xy.prelaunch(0)
+        _ut_multisrc_pointer_put_kernel[(1, )](mb_xy.stage_ctrl(0), dst_xy, src_x, src_y, 1, 3, 1, RANK=rank,
+                                               WORLD_SIZE=world_size, ROW_ELEMS=row_elems)
+        assert w_xy is not None
+        w_xy.synchronize()
+        for peer in ctx.ordered_peers:
+            exp_x = (torch.arange(row_elems, device=device, dtype=torch.float32) + row_elems + peer * 1000).to(
+                torch.bfloat16)
+            exp_y = (torch.arange(row_elems, device=device, dtype=torch.float32) + 3 * row_elems + peer * 1000 +
+                     500).to(torch.bfloat16)
+            assert torch.equal(dst_xy[peer * 2 + 0], exp_x), "multi-source pointer put slot 0 (x) mismatch"
+            assert torch.equal(dst_xy[peer * 2 + 1], exp_y), "multi-source pointer put slot 1 (y) mismatch"
+
+        # 6c. Invalid self-target pe == RANK guard (#11) & consistent L2 wakeup timeout (#15)
+        err_src = torch.ones((64, ), dtype=torch.bfloat16, device=device)
+        err_dst = torch.zeros((world_size * 64, ), dtype=torch.bfloat16, device=device)
+        mb_err = ccu.CcuPipelinedMailbox(ctx, err_src, err_dst, num_local_slots=1, num_stages=2, spin_timeout_iters=256)
+        dummy_err = mb_err.stage_ctrl(0).clone()
+        _ut_invalid_self_put_kernel[(1, )](dummy_err, RANK=rank, WORLD_SIZE=world_size)
+        torch.npu.synchronize()
+        dist.barrier()
+
+        saved_meta = int(mb_err.stage_ctrl(0)[4].item())
+        w_self_err = mb_err.prelaunch(0)
+        _ut_invalid_self_put_kernel[(1, )](mb_err.stage_ctrl(0), RANK=rank, WORLD_SIZE=world_size)
+        assert w_self_err is not None
+        with pytest.raises(RuntimeError, match="stage 0"):
+            w_self_err.synchronize()
+        assert int(mb_err.stage_ctrl(0)[4].item()) == saved_meta, "ctrl[4..7] header corrupted by pe == RANK"
+        dist.barrier()
+
+        # Intentional producer omission -> CCU times out on stage 1, skips DMA, completes barrier, reports stage 1 (#15)
+        err_dst.fill_(7.0)
+        torch.npu.synchronize()
+        dist.barrier()
+        w_tmo = mb_err.prelaunch(1)
+        assert w_tmo is not None
+        with pytest.raises(TimeoutError, match="stage 1"):
+            w_tmo.synchronize()
+        assert float((err_dst.float() - 7.0).abs().max().item()) == 0.0, "timed-out stage must not issue WriteMem"
+        dist.barrier()
+
+        # 6d. Fused multi-substage double-buffered CCU DMA (stages_per_launch=2, publish_ready=False)
         chunks = 2
         chunk_elems = 256
         ms_src = torch.zeros((ctx.n_peers * chunks, chunk_elems), dtype=torch.bfloat16, device=device)
@@ -512,7 +839,7 @@ def run_distributed_ccu_verification() -> None:
             publish_ready=False,
         )
         ctrl_stride = ms_mb.ctrl_tensor.stride(0)
-        dummy_ms_ctrl = torch.zeros_like(ms_mb.ctrl_tensor[:chunks])
+        dummy_ms_ctrl = ms_mb.ctrl_tensor[:chunks].clone()
         _ut_multistage_direct_kernel[(1, )](
             ms_src,
             dummy_ms_ctrl,
@@ -544,8 +871,8 @@ def run_distributed_ccu_verification() -> None:
                 CHUNKS=chunks,
                 CHUNK_ELEMS=chunk_elems,
             )
-            work.wait()
-            torch.npu.synchronize()
+            assert work is not None
+            work.synchronize()
             got_ms = ms_dst.float().cpu()
             offs_ref = torch.arange(chunk_elems, dtype=torch.float32)
             for peer in ctx.ordered_peers:

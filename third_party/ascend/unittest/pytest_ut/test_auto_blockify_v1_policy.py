@@ -269,6 +269,96 @@ def test_backend_reranking_refreshes_elapsed_breakdown():
             elapsed["fixed_system_cycles"] == elapsed["predicted_system_counter_cycles"])
 
 
+def test_backend_reranking_does_not_flip_to_unevaluated_mixed_route():
+    base_report = {
+        "selectable_candidates": ["all_simd", "all_simt_only", "mixed_simd_simt"],
+        "candidate_costs": {
+            "all_simd": 352740.0,
+            "all_simt_only": 175580.0,
+            "mixed_simd_simt": 216680.0,
+        },
+        "candidate_elapsed_costs": {
+            "all_simd": 352740.0,
+            "all_simt_only": 175580.0,
+            "mixed_simd_simt": 216680.0,
+        },
+        "selected_route_elapsed_prediction": {
+            "candidate": "all_simt_only",
+            "system_counter_frequency_mhz": 1000.0,
+        },
+        "stage_model": {
+            "all_simt_factor_routes": {
+                "1": {
+                    "legal": True,
+                    "total_system_cycles": 356080.0,
+                    "complete_kernel_system_cycles": 356080.0,
+                    "runtime_loop_iteration_count": 74,
+                },
+                "4": {
+                    "legal": True,
+                    "total_system_cycles": 175580.0,
+                    "complete_kernel_system_cycles": 175580.0,
+                    "runtime_loop_iteration_count": 19,
+                },
+            },
+        },
+    }
+    factor_resources = {
+        1: {"used_registers": 127, "stack_size_bytes": 184},
+        4: {
+            "used_registers": 127,
+            "stack_size_bytes": 216,
+            "simt_private_stack_disassembly": {
+                "static_private_stack_instructions": {
+                    "once_before": {"load": 0},
+                    "per_persistent_iteration": {"load": 99},
+                    "once_after": {"load": 0},
+                },
+            },
+        },
+    }
+
+    # Case 1: penalized all_simt_only (226.9 us) exceeds unevaluated mixed_simd_simt (216.7 us),
+    # but stays below all_simd (352.7 us) -> must stay on all_simt_only.
+    factor, feedback, updated = _select_backend_resource_aware_factor(base_report, factor_resources, 4, num_warps=2,
+                                                                      private_load_group_cycles=27.266)
+    updated_data = json.loads(updated)
+    assert factor == 4
+    assert feedback["post_backend_selected_candidate"] == "all_simt_only"
+    assert "mixed_simd_simt" not in feedback["post_backend_candidate_scores"]
+    assert updated_data["backend_recommended_decision_kind"] == "all_simt_only"
+
+    # Case 2: penalized all_simt_only exceeds all_simd -> must still allow flipping to all_simd.
+    simd_faster_report = json.loads(json.dumps(base_report))
+    simd_faster_report["candidate_costs"]["all_simd"] = 200000.0
+    simd_faster_report["candidate_elapsed_costs"]["all_simd"] = 200000.0
+    _, feedback_simd, updated_simd = _select_backend_resource_aware_factor(simd_faster_report, factor_resources, 4,
+                                                                           num_warps=2,
+                                                                           private_load_group_cycles=27.266)
+    assert feedback_simd["post_backend_selected_candidate"] == "all_simd"
+    assert json.loads(updated_simd)["backend_recommended_decision_kind"] == "all_simd"
+
+    # Case 3: Cube-offload mixed_simd_simt (e.g., dynamic CV / aic_parent) beating the
+    # unpenalized post-cliff all_simt_only score must still be allowed to win.
+    cube_mixed_report = json.loads(json.dumps(base_report))
+    cube_mixed_report["route_transform_capability"] = {"dynamic_cv_pipeline_requested": True}
+    cube_mixed_report["candidate_costs"]["mixed_simd_simt"] = 160000.0
+    cube_mixed_report["candidate_elapsed_costs"]["mixed_simd_simt"] = 160000.0
+    _, feedback_cube, updated_cube = _select_backend_resource_aware_factor(cube_mixed_report, factor_resources, 4,
+                                                                           num_warps=2,
+                                                                           private_load_group_cycles=27.266)
+    assert feedback_cube["post_backend_selected_candidate"] == "mixed_simd_simt"
+    assert json.loads(updated_cube)["backend_recommended_decision_kind"] == "mixed_simd_simt"
+
+    # Case 4: Even with Cube offload, mixed_simd_simt must not win solely via one-sided
+    # private-stack charge when unpenalized all_simt_only (175.6 us) < mixed_simd_simt (216.7 us).
+    cube_asymmetric_report = json.loads(json.dumps(base_report))
+    cube_asymmetric_report["route_transform_capability"] = {"dynamic_cv_pipeline_requested": True}
+    _, feedback_asym, _ = _select_backend_resource_aware_factor(cube_asymmetric_report, factor_resources, 4,
+                                                                num_warps=2, private_load_group_cycles=27.266)
+    assert feedback_asym["post_backend_selected_candidate"] == "all_simt_only"
+
+
 @pytest.mark.parametrize("programs,critical_offset,working_parents", [(97, 235, 49), (112, 275, 56)])
 def test_v1_wave_uses_last_full_parent_start(tmp_path, programs, critical_offset, working_parents):
     from triton._C.libtriton import ascend, ir

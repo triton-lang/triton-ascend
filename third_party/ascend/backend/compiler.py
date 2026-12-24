@@ -912,6 +912,26 @@ def _representative_simt_resource(resources):
     return max(candidates, key=lambda row: (int(row.get("stack_size_bytes", 0)), int(row.get("used_registers", 0))))
 
 
+def _allow_backend_mixed_cross_route_reselection(report_data, base_simt_complete_score, mixed_score):
+    """Allow flipping all_simt_only -> mixed_simd_simt only on symmetric Cube-offload evidence.
+
+    Backend private-stack LDK load charges are evaluated only for all_simt_only,
+    not for mixed_simd_simt.  Require mixed_simd_simt to beat the unpenalized
+    post-cliff all_simt_only StageCostModel score and offload work to Cube
+    (aic_parent / dynamic CV pipeline) before overriding all_simt_only.
+    """
+    if not (math.isfinite(base_simt_complete_score) and math.isfinite(mixed_score)):
+        return False
+    if mixed_score >= base_simt_complete_score:
+        return False
+    capability = report_data.get("route_transform_capability", {})
+    if isinstance(capability, dict) and capability.get("dynamic_cv_pipeline_requested"):
+        return True
+    mixed_route = report_data.get("stage_model", {}).get("routes", {}).get("mixed_simd_simt", {})
+    stages = mixed_route.get("stages", []) if isinstance(mixed_route, dict) else []
+    return any(isinstance(stage, dict) and stage.get("runtime_execution_domain") == "aic_parent" for stage in stages)
+
+
 def _select_backend_resource_aware_factor(report, factor_resources, selected_factor, num_warps=1,
                                           private_load_group_cycles=0.0):
     """Reject SuperBlock factors that cross a backend allocation cliff.
@@ -1059,6 +1079,9 @@ def _select_backend_resource_aware_factor(report, factor_resources, selected_fac
                 try:
                     score = float(complete_candidate_costs[candidate])
                 except (KeyError, TypeError, ValueError):
+                    continue
+                if candidate == "mixed_simd_simt" and not _allow_backend_mixed_cross_route_reselection(
+                        report_data, complete_scores[chosen], score):
                     continue
                 if math.isfinite(score) and score >= 0.0:
                     post_backend_scores[candidate] = score

@@ -2238,12 +2238,20 @@ static void readStageResources(ProfileJSONReader &reader,
       rate.singlePhysicalProgramLogicalElementsPerCycle = reader.optionalNumber(
           object, "single_physical_program_logical_elements_per_system_cycle",
           0.0);
+      rate.singlePhysicalProgramOperationStartupCycles = reader.optionalNumber(
+          object, "single_physical_program_operation_startup_system_cycles",
+          -1.0);
+      rate.perPhysicalProgramElementCycles = reader.optionalNumber(
+          object, "per_physical_program_element_system_cycles", 0.0);
       rate.operationStartupCycles =
           reader.number(object, "operation_startup_system_cycles", ratePath);
       rate.resultDependencyCycles =
           reader.number(object, "result_dependency_system_cycles", ratePath);
       rate.unknownContentionMultiplier =
           reader.number(object, "unknown_contention_multiplier", ratePath);
+      readPositiveIntegerNumberCurve(
+          object, "body_system_cycles_by_logical_elements", reader, ratePath,
+          rate.bodySystemCyclesByLogicalElements);
       profile.atomicRates[key] = rate;
     };
     if (const auto *fallback = atomic->getObject("default"))

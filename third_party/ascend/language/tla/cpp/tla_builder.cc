@@ -2264,7 +2264,7 @@ void init_tla_builder(py::module &&m) {
              int64_t real_m, int64_t real_k, int64_t real_n, bool transposeA,
              bool transposeB, std::optional<int32_t> unitFlagCtrl,
              std::optional<int64_t> unitFlagGroupId,
-             std::optional<Value> perChannelBias) {
+             std::optional<Value> perChannelBias, bool enableHF32) {
             auto &builder = self.getBuilder();
             auto loc = self.getLastLoc();
             auto init = builder.create<arith::ConstantOp>(
@@ -2277,7 +2277,8 @@ void init_tla_builder(py::module &&m) {
             auto op = self.create<hivm::MmadL1Op>(
                 TypeRange{}, a, b, init, m, k, n, c,
                 perChannelBias.value_or(Value{}), /*a_transpose=*/aTrans,
-                /*b_transpose=*/bTrans, /*enable_HF32=*/UnitAttr{},
+                /*b_transpose=*/bTrans,
+                /*enable_HF32=*/enableHF32 ? builder.getUnitAttr() : UnitAttr{},
                 /*enable_I4=*/UnitAttr{});
             setUnitFlagAttrs(builder, op, unitFlagCtrl, unitFlagGroupId);
           },
@@ -2286,7 +2287,8 @@ void init_tla_builder(py::module &&m) {
           py::arg("transpose_a") = false, py::arg("transpose_b") = false,
           py::arg("unit_flag_ctrl") = std::nullopt,
           py::arg("unit_flag_group_id") = std::nullopt,
-          py::arg("per_channel_bias") = std::nullopt)
+          py::arg("per_channel_bias") = std::nullopt,
+          py::arg("enable_hf32") = false)
       .def(
           "create_hivm_mmadl0",
           [](TLABuilder &self, Value a, Value b, Value c,

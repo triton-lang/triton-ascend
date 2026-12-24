@@ -24,7 +24,6 @@ One test per op category / control-flow scenario.
 import torch
 import triton
 import triton.language as tl
-import pytest
 
 # ---- integer arith ----
 
@@ -264,10 +263,6 @@ def _add(a, b):
     return a + b
 
 
-@pytest.mark.skip(
-    reason=
-    "1221 sync leftover: TritonToLinalg fails on tt.map_elementwise; arith.extsi destroyed but still has uses, can abort worker"
-)
 def test_map_2d():
 
     @triton.jit
@@ -297,10 +292,6 @@ def _accumulate(a):
     return result
 
 
-@pytest.mark.skip(
-    reason=
-    "1221 sync leftover: TritonToLinalg fails on tt.map_elementwise; arith.extsi destroyed but still has uses, can abort worker"
-)
 def test_map_for_loop():
 
     @triton.jit

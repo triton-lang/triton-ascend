@@ -722,9 +722,6 @@ def test_aot_two_kernels_independent():
 
 
 @pytest.mark.parametrize("order", ["matmul_first", "square_first"])
-@pytest.mark.skip(
-    reason="1221 sync leftover: AOT compile.py hangs when launching two kernels in one process (matmul+square dispatch)"
-)
 def test_aot_two_kernels_both_launch(order):
     np.random.seed(3)
     with tempfile.TemporaryDirectory() as tmp_dir:

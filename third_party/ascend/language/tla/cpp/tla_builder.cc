@@ -29,6 +29,10 @@
 #include "bishengir/Dialect/HIVM/Utils/Utils.h"
 #include "bishengir/Dialect/HIVMAVE/IR/HIVMAVE.h"
 #include "bishengir/Dialect/Scope/IR/Scope.h"
+#ifdef TRITON_ASCEND_HAS_TLA_SCHEDULE
+#include "bishengir/Dialect/HIVM/IR/TLASchedule.h"
+#include "bishengir/Dialect/Schedule/IR/Schedule.h"
+#endif
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
@@ -427,6 +431,82 @@ OpFoldResult toMixedDim(TLABuilder &self, const py::object &value) {
   return dim;
 }
 
+#ifdef TRITON_ASCEND_HAS_TLA_SCHEDULE
+Value buildPipelineGMView(TLABuilder &self, sched::PipelineOp pipeline,
+                          Value source, Value linear, MemRefType type,
+                          const std::vector<py::object> &sizes,
+                          const std::vector<py::object> &strides) {
+  // Stage ports carry the GM storage. Keep IV-dependent element
+  // offsets inside the isolated stage, never a captured !tt.ptr.
+  auto &builder = self.getBuilder();
+  while (auto ptr = source.getDefiningOp<triton::AddPtrOp>()) {
+    Value offset = ptr.getOffset();
+    if (!offset.getType().isInteger(64))
+      offset = self.create<arith::ExtSIOp>(builder.getI64Type(), offset);
+    linear = self.create<arith::AddIOp>(linear, offset);
+    source = ptr.getPtr();
+  }
+  if (pipeline.getBody().isAncestor(source.getParentRegion()))
+    throw py::value_error("TLA GM base must be loop invariant");
+  auto baseType =
+      MemRefType::get({ShapedType::kDynamic}, type.getElementType());
+  Value base;
+  for (auto *user : source.getUsers()) {
+    auto cast = dyn_cast<UnrealizedConversionCastOp>(user);
+    if (cast && cast->hasAttr("tla.gm_view") &&
+        cast->getBlock() == pipeline->getBlock() &&
+        cast->isBeforeInBlock(pipeline) && cast.getNumResults() == 1 &&
+        cast.getResult(0).getType() == baseType) {
+      base = cast.getResult(0);
+      break;
+    }
+  }
+  if (!base) {
+    OpBuilder before(pipeline);
+    auto bridge = before.create<UnrealizedConversionCastOp>(
+        pipeline.getLoc(), TypeRange{baseType}, ValueRange{source});
+    bridge->setAttr("tla.gm_view", before.getUnitAttr());
+    base = bridge.getResult(0);
+  }
+  auto gmDim = [&](const py::object &value) {
+    auto dim = toMixedDim(self, value);
+    if (auto attr = dyn_cast<Attribute>(dim)) {
+      if (cast<IntegerAttr>(attr).getInt() <= 0)
+        throw std::invalid_argument(
+            "TLA GM view requires positive sizes and strides");
+    } else if (!value.cast<Value>().getType().isInteger(64)) {
+      throw std::invalid_argument(
+          "TLA GM view dynamic sizes and strides must be i64 scalars");
+    }
+    return dim;
+  };
+  auto shape = llvm::map_to_vector(sizes, gmDim);
+  auto stride = llvm::map_to_vector(strides, gmDim);
+  Value offset =
+      self.create<arith::IndexCastOp>(builder.getIndexType(), linear);
+  return self
+      .create<memref::ReinterpretCastOp>(type, base, OpFoldResult(offset),
+                                         shape, stride)
+      .getResult();
+}
+
+// The TLA adapter replaces these queries with function arguments. Make
+// them explicit inputs before the stage becomes isolated.
+void exposeProgramQueries(sched::StageOp stage) {
+  auto *pipeline = stage->getParentOp();
+  SmallVector<Operation *> queries;
+  stage.walk([&](Operation *op) {
+    if (isa<triton::GetProgramIdOp, triton::GetNumProgramsOp>(op))
+      queries.push_back(op);
+  });
+  for (auto &op : *stage->getBlock())
+    if (isa<triton::GetProgramIdOp, triton::GetNumProgramsOp>(op))
+      queries.push_back(&op);
+  for (auto *op : queries)
+    op->moveBefore(pipeline);
+}
+#endif
+
 // Runtime i64 shape/stride operand for tt.make_tensor_ptr: static entries
 // become i64 constants, dynamic entries must already be i64 scalars.
 Value toI64Dim(TLABuilder &self, const py::object &value) {
@@ -556,6 +636,12 @@ TLAKernelFeatures getTLAKernelFeatures(ModuleOp module) {
             hivm::PBarrierTryWaitOp>(op);
     features.hasMultiBuffer |=
         isa<annotation::MarkOp>(op) && op->hasAttr(hivm::MultiBufferAttr::name);
+#ifdef TRITON_ASCEND_HAS_TLA_SCHEDULE
+    if (isa<sched::PipelineOp>(op)) {
+      features.usesPipeline = true;
+      features.pipelinePreload = true;
+    }
+#endif
     features.usesPipeline |=
         isa<scf::ForOp>(op) && op->hasAttr(hivm::CVPipelinedLoopAttr::name);
     if (auto flagged = dyn_cast<hivm::UnitFlagEnabledInterface>(op)) {
@@ -1783,6 +1869,14 @@ void init_tla_builder(py::module &&m) {
              if (failed(type.getStridesAndOffset(staticStrides, staticOffset)))
                throw std::invalid_argument(
                    "TLA GM view requires a strided layout");
+#ifdef TRITON_ASCEND_HAS_TLA_SCHEDULE
+             Operation *parent = self.getBuilder().getInsertionBlock()->getParentOp();
+             auto pipeline = dyn_cast<sched::PipelineOp>(parent);
+             if (!pipeline)
+               pipeline = parent->getParentOfType<sched::PipelineOp>();
+             if (pipeline)
+               return buildPipelineGMView(self, pipeline, source, linear, type, sizes, strides);
+#endif
              // Put the full signed displacement in the scalar base. Block
              // offsets are i32 and their standard lowering clamps negatives.
              Value base =
@@ -2225,7 +2319,59 @@ void init_tla_builder(py::module &&m) {
              scopeOp->setAttrs(attrs);
              return OpState(scopeOp);
            })
-      .def("create_tla_stage", [](TLABuilder &, std::vector<OpState> tasks) {
+      .def("can_preload_tla_pipeline", [](TLABuilder &, Value stop) {
+        auto bound = stop.getDefiningOp<arith::ConstantIntOp>();
+        return !bound || bound.value() > 1;
+      })
+#ifdef TRITON_ASCEND_HAS_TLA_SCHEDULE
+      .def("create_tla_pipeline", [](TLABuilder &self, Value stop) {
+        auto &builder = self.getBuilder();
+        if (!stop.getType().isInteger(32) && !stop.getType().isInteger(64))
+          throw py::value_error("pipeline stop must be i32 or i64");
+        Value count = self.create<arith::IndexCastOp>(builder.getIndexType(), stop);
+        auto pipeline = self.create<sched::PipelineOp>(count);
+        Block &body = pipeline.getBody().emplaceBlock();
+        Value index = body.addArgument(builder.getIndexType(), pipeline.getLoc());
+        builder.setInsertionPointToStart(&body);
+        Value iv = self.create<arith::IndexCastOp>(builder.getI64Type(), index);
+        return std::make_tuple(OpState(pipeline), iv);
+      })
+      .def("create_tla_stage", [](TLABuilder &, OpState op, int64_t offset) {
+        auto task = cast<scope::ScopeOp>(op.getOperation());
+        OpBuilder builder(task);
+        auto stage = builder.create<sched::StageOp>(
+            task.getLoc(), ValueRange{}, ValueRange{}, ValueRange{},
+            builder.getI64IntegerAttr(offset), IntegerAttr{});
+        // Each task owns its placement, including tasks at the same offset.
+        // Transfer the task body with any nested VF scopes intact.
+        for (auto attr : task->getAttrs())
+          stage->setAttr(attr.getName(), attr.getValue());
+        stage.getBody().takeBody(task.getRegion());
+        stage.getBody().front().getTerminator()->erase();
+        task.erase();
+        exposeProgramQueries(stage);
+        // The GM view builder folds pointer offsets into the memref view.
+        // Drop unused pointer arithmetic only once the whole task is known.
+        SmallVector<triton::AddPtrOp> pointers;
+        stage.getBody().walk([&](triton::AddPtrOp ptr){ pointers.push_back(ptr); });
+        for (auto ptr : llvm::reverse(pointers))
+          if (ptr->use_empty())
+            ptr.erase();
+        if (failed(hivm::bindTlaStage(stage)))
+          throw py::value_error("failed to bind TLA stage ports");
+        return OpState(stage);
+      })
+      .def("finish_tla_pipeline", [](TLABuilder &, OpState loop) {
+        auto pipeline = cast<sched::PipelineOp>(loop.getOperation());
+        for (auto &op : llvm::make_early_inc_range(llvm::reverse(pipeline.getBody().front()))) {
+          if (isa<triton::AddPtrOp>(op) && op.use_empty())
+            op.erase();
+        }
+        if (failed(hivm::finishTlaPipeline(pipeline)))
+          throw py::value_error("failed to finish TLA pipeline");
+      })
+#endif
+      .def("create_tla_preload_scope", [](TLABuilder &, std::vector<OpState> tasks) {
         OpState last = tasks.at(tasks.size() - 1);
         if (tasks.size() == 1)
           return last;
@@ -2238,7 +2384,7 @@ void init_tla_builder(py::module &&m) {
         builder.create<scope::ReturnOp>(last.getLoc(), ValueRange{});
         return OpState(stage);
       })
-      .def("create_tla_pipeline",
+      .def("create_tla_for",
            [](TLABuilder &self, Value stop) {
              auto &builder = self.getBuilder();
              if (!stop.getType().isInteger(32) && !stop.getType().isInteger(64))
@@ -2253,8 +2399,7 @@ void init_tla_builder(py::module &&m) {
              builder.setInsertionPointToStart(loop.getBody());
              Value iv = self.create<arith::IndexCastOp>(builder.getI64Type(),
                                                         loop.getInductionVar());
-             auto bound = stop.getDefiningOp<arith::ConstantIntOp>();
-             return std::make_tuple(loop, iv, !bound || bound.value() > 1);
+             return std::make_tuple(OpState(loop), iv);
            })
       // Ensures the TLA scope has its entry block; the cann-shared
       // create_scope_op makes its own, so the emplace stays here to avoid

@@ -24,7 +24,7 @@ import triton.language as tl
 from triton.compiler.code_generator import CodeGenerator, enter_sub_region, flatten_values_to_ir
 from triton.language.core import _unwrap_if_constexpr, base_value
 
-from ._options import _EXTRA_OPTIONS, _PIPELINE_MODE, _PRELOAD_LOOP, preload_override
+from ._options import _EXTRA_OPTIONS, _PIPELINE_MODE, _PRELOAD_LOOP, preload_override, schedule_enabled
 from .scope import cube, pipeline, vector
 
 __all__ = ["TLACodeGenerator", "handle_scope_with"]
@@ -104,11 +104,18 @@ class _PipelineTasks:
             raise ValueError("pipeline stages must be nondecreasing in source order")
         self.stages.setdefault(spec.stage, []).append(op)
 
+    def emit_schedule(self, builder, loop):
+        # Tasks at one offset keep their source order and individual placement.
+        for offset, tasks in self.stages.items():
+            for task in tasks:
+                builder.create_tla_stage(task, offset)
+        builder.finish_tla_pipeline(loop)
+
     def mark_preload(self, builder, loop):
         depth = max(self.stages) + 1
         loop.set_attr(_PRELOAD_LOOP, builder.get_unit_attr())
         for stage, tasks in self.stages.items():
-            op = builder.create_tla_stage(tasks)
+            op = builder.create_tla_preload_scope(tasks)
             op.set_attr("hivm.preload_num", builder.get_int32_attr(depth - 1 - stage))
             op.set_attr("hivm.max_preload_num", builder.get_int32_attr(depth))
             op.set_attr("no_inline", builder.get_unit_attr())
@@ -147,8 +154,15 @@ class TLACodeGenerator(CodeGenerator):
 
         builder = self.builder
         with enter_sub_region(self) as (liveins, _):
-            loop, iv, can_preload = builder.create_tla_pipeline(stop.handle)
-            body = loop.get_body(0)
+            extra = getattr(builder.options, _EXTRA_OPTIONS, ())
+            schedule = schedule_enabled(extra)
+            if schedule and not hasattr(builder, "create_tla_pipeline"):
+                raise ValueError("--enable-tla-schedule requires a Triton build with AscendNPU-IR Schedule support")
+            preload = preload_override(extra) is not False and builder.can_preload_tla_pipeline(stop.handle)
+            direct = schedule and preload
+            create_loop = builder.create_tla_pipeline if direct else builder.create_tla_for
+            loop, iv = create_loop(stop.handle)
+            body = builder.get_scope_entry_block(loop)
             builder.set_insertion_point_to_end(body)
             self.set_value(node.target.id, tl.tensor(iv, tl.int64))
             tasks = self._tla_pipeline = _PipelineTasks(body)
@@ -161,8 +175,9 @@ class TLACodeGenerator(CodeGenerator):
             self._check_pipeline_carries(liveins, node.target.id)
             if not tasks.stages:
                 raise ValueError("tla.pipeline requires at least one direct vector/cube task")
-            extra = getattr(builder.options, _EXTRA_OPTIONS, ())
-            preload = can_preload and preload_override(extra) is not False
+            if direct:
+                tasks.emit_schedule(builder, loop)
+                return
             if preload:
                 tasks.mark_preload(builder, loop)
             # A kernel can contain several independent pipeline loops.

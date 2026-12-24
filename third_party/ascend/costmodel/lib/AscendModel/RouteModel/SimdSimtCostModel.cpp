@@ -5327,13 +5327,22 @@ static RouteFixedCost routeFixedCost(const CandidateProfile &profile,
   const bool contiguousMemoryOwnsBoundary =
       plan.diagnostic<bool>("contiguous_memory_v2_owns_boundary");
   if (contiguousMemoryOwnsBoundary) {
-    // This body includes GM fill. Keep the measured empty-launch floor.
+    // ContiguousMemoryCostModel was calibrated against the physical-parent
+    // boundary curve (without global_load_boundary_residual) and owns
+    // multi-parent memory pressure. Keep launch phase fields intact for
+    // diagnostics, and raise effectiveLaunch so (effectiveLaunch +
+    // bodyPressure) reaches at least max(legacyBoundary, minLaunch).
     const bool hotLaunch =
         !plan.diagnostic<bool>("contiguous_memory_v2_is_cold");
     const double minLaunch = (route == kAllSimtOnly)
                                  ? (hotLaunch ? 850.0 : 1050.0)
                                  : (hotLaunch ? 780.0 : 820.0);
-    cost.effectiveLaunch = std::max(cost.effectiveLaunch, minLaunch);
+    const double legacyBoundary = profile.kernelTiming.boundarySystemCycles(
+        route, plan.routeSuperblockFactor, boundaryParents);
+    const double targetFixed = std::max(legacyBoundary, minLaunch);
+    cost.effectiveLaunch =
+        std::max(cost.effectiveLaunch,
+                 std::max(minLaunch, targetFixed - cost.bodyPressure));
   }
   cost.fixed = cost.effectiveLaunch + cost.bodyPressure;
   if (!contiguousMemoryOwnsBoundary &&

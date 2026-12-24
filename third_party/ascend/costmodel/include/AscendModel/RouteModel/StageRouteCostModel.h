@@ -285,6 +285,10 @@ struct StageMemoryAccess {
   /// Element type classification for SIMT dtype multipliers.
   bool isFloatElement = true;
   bool isBf16Element = false;
+  /// Inferred SIMT vectorization alignment bounds (bytes, clamped to 16) from
+  /// TTIR pointer divisibility and mask constancy along the inner dimension.
+  int64_t simtPtrVecBytes = 16;
+  int64_t simtMaskVecBytes = 16;
 
   int64_t effectiveRank() const;
   int64_t contiguousAxisBytes() const;
@@ -320,6 +324,8 @@ struct ContiguousOpDesc {
   bool isStride2D = false;
   bool depOnLoad = true;
   double count = 1.0;
+  int64_t simtPtrVecBytes = 16;
+  int64_t simtMaskVecBytes = 16;
 };
 
 class ContiguousMemoryParameters;

@@ -2646,6 +2646,10 @@ static bool isMixedAxisMemory(Operation *op,
   const auto *p = patterns ? patterns->lookupSummary(op) : nullptr;
   if (!p || p->axes.empty())
     return false;
+  const llvm::StringRef innerAxis = p->axes.back().offsetAxisInfo;
+  if (innerAxis != "structured" && innerAxis != "scalar" &&
+      innerAxis != "scalarlike")
+    return false;
   bool structured = false, unstructured = false;
   for (const auto &axis : p->axes) {
     if (axis.offsetAxisInfo == "structured" ||
@@ -3991,6 +3995,8 @@ llvm::Error StageKindClassifier::analyze(StagePartition &partition,
         return StageCostModelKind::PartialContinuousTileMemory;
       if (hasAllDAddressPattern(stage.workload))
         return StageCostModelKind::IndirectGatherMemory;
+      if (facts.hasIndirectMemory)
+        return StageCostModelKind::IndirectScalarMemory;
       if (facts.hasConversionPack)
         return StageCostModelKind::ConversionPack;
       if (stage.workload.scalarLoadCount > 0.0 && !facts.hasContiguousMemory)

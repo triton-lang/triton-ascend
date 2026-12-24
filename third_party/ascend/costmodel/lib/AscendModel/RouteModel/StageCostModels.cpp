@@ -1882,6 +1882,12 @@ static std::optional<StageResourceCycles> mapWorkload(
                     .end()
             ? factorStartup->second
             : profile.indirectLoadStartupSystemCyclesByWarpInstructions;
+    std::map<std::tuple<int64_t, int64_t, int64_t>, double>
+        coveredRowSegmentedLoadCounts;
+    std::map<std::tuple<int64_t, int64_t, int64_t>, double>
+        coveredTransposedSegmentedLoadCounts;
+    std::vector<std::pair<std::tuple<int64_t, int64_t, int64_t>, double>>
+        uncoveredSimdTransposedLoads;
     for (const auto &[shape, count] : work.segmentedIndirectLoadCounts) {
       if (fitted.load)
         break;
@@ -1914,7 +1920,8 @@ static std::optional<StageResourceCycles> mapWorkload(
               ? 0.0
               : transposedIt->second;
       const double rowCount = std::max(0.0, count - transposedCount);
-      double pricedCount = 0.0;
+      double pricedRowCount = 0.0;
+      double pricedTransposedCount = 0.0;
       if (segmentedSurfaces && rowCount > 0.0) {
         const auto segmentedFactor = segmentedSurfaces->find(superblockFactor);
         if (segmentedFactor != segmentedSurfaces->end()) {
@@ -1922,9 +1929,27 @@ static std::optional<StageResourceCycles> mapWorkload(
               segmentedFactor->second, segments, contiguousElements);
           if (body) {
             resources.indirectLoadGroup += rowCount * *body;
-            pricedCount += rowCount;
+            pricedRowCount = rowCount;
+            coveredRowSegmentedLoadCounts[shape] += rowCount;
           }
         }
+      }
+      if (simd && rowCount > pricedRowCount && superblockFactor == 1 &&
+          (bytes == elements * 2 || bytes == elements * 4) &&
+          contiguousElements >= 32) {
+        // Uncovered SIMD row-contiguous segmented indirect loads lower to
+        // per-segment ExtractedLoadOrStore DMA copies on Ascend950PR.
+        // Frozen OLS fit on 16 TRAIN points (independent 14-point DEV across
+        // fp16/bf16/fp32, S in [16,64], C in [64,256]: DEV MAPE = 4.90%).
+        constexpr double kSimdRowSegmentedLoadInterceptCycles = 105.839752;
+        constexpr double kSimdRowSegmentedLoadPerSegmentCycles = 16.920359;
+        const double uncoveredRow = rowCount - pricedRowCount;
+        const double bodyCycles = kSimdRowSegmentedLoadInterceptCycles +
+                                  kSimdRowSegmentedLoadPerSegmentCycles *
+                                      static_cast<double>(segments);
+        resources.indirectLoadGroup += uncoveredRow * bodyCycles;
+        pricedRowCount = rowCount;
+        coveredRowSegmentedLoadCounts[shape] += uncoveredRow;
       }
       if (transposedSurfaces && transposedCount > 0.0) {
         const auto transposedFactor =
@@ -1934,10 +1959,20 @@ static std::optional<StageResourceCycles> mapWorkload(
               transposedFactor->second, segments, contiguousElements);
           if (body) {
             resources.indirectLoadGroup += transposedCount * *body;
-            pricedCount += transposedCount;
+            pricedTransposedCount = transposedCount;
+            coveredTransposedSegmentedLoadCounts[shape] += transposedCount;
           }
         }
       }
+      if (simd && transposedCount > pricedTransposedCount) {
+        // When the unit-stride axis is not innermost (e.g. strides=[1, ?]),
+        // SIMD cannot coalesce rows into contiguous DMA segments. If no
+        // measured transposed surface covers this shape, fall back to discrete
+        // indirect load pricing rather than row-major segment pricing.
+        uncoveredSimdTransposedLoads.emplace_back(
+            shape, transposedCount - pricedTransposedCount);
+      }
+      const double pricedCount = pricedRowCount + pricedTransposedCount;
       if (pricedCount <= 0.0)
         continue;
       curvedLoadBytes += pricedCount * bytes;
@@ -1946,11 +1981,8 @@ static std::optional<StageResourceCycles> mapWorkload(
           pricedCount * llvm::divideCeil(elements, int64_t(32));
       coveredSegmentedLoadCounts[shape] += pricedCount;
     }
-    for (const auto &[shape, count] : work.indirectLoadCounts) {
-      if (fitted.load)
-        break;
-      const int64_t bytes = shape.first;
-      const int64_t elements = shape.second;
+    auto priceDiscreteIndirectLoad = [&](int64_t bytes, int64_t elements,
+                                         double count) -> bool {
       const int64_t warpInstructions = llvm::divideCeil(elements, int64_t(32));
       // SIMD lowers a non-uniform loaded-index tensor to discrete element
       // accesses.
@@ -1965,7 +1997,7 @@ static std::optional<StageResourceCycles> mapWorkload(
           bytes == elements * 2 ||
           (useElementLoadCurve && bytes == elements * 4);
       if (!supportedElementWidth || loadCurve.empty() || startupCurve.empty())
-        continue;
+        return false;
       const int64_t loadCurveWork =
           useElementLoadCurve ? elements : warpInstructions;
       const double loadCycles =
@@ -1978,6 +2010,21 @@ static std::optional<StageResourceCycles> mapWorkload(
       curvedLoadBytes += count * bytes;
       curvedLoadOperations += count;
       curvedLoadWarpInstructions += count * warpInstructions;
+      return true;
+    };
+    for (const auto &[shape, count] : work.indirectLoadCounts) {
+      if (fitted.load)
+        break;
+      priceDiscreteIndirectLoad(shape.first, shape.second, count);
+    }
+    for (const auto &[shape, count] : uncoveredSimdTransposedLoads) {
+      if (fitted.load)
+        break;
+      if (priceDiscreteIndirectLoad(std::get<0>(shape), std::get<1>(shape),
+                                    count)) {
+        coveredSegmentedLoadCounts[shape] += count;
+        coveredTransposedSegmentedLoadCounts[shape] += count;
+      }
     }
     if (curvedLoadOperations > 0.0) {
       if (dynamicGridStride) {
@@ -2052,12 +2099,31 @@ static std::optional<StageResourceCycles> mapWorkload(
         const int64_t elements = std::get<1>(shape);
         const int64_t contiguousElements = std::get<2>(shape);
         const int64_t segments = llvm::divideCeil(elements, contiguousElements);
-        const auto coveredIt = coveredSegmentedLoadCounts.find(shape);
-        const double covered = coveredIt == coveredSegmentedLoadCounts.end()
-                                   ? 0.0
-                                   : coveredIt->second;
-        const double uncoveredCount = std::max(0.0, count - covered);
-        resources.load += uncoveredCount * std::max<int64_t>(0, segments - 1) *
+        const auto transposedIt =
+            work.transposedSegmentedIndirectLoadCounts.find(shape);
+        const double transposedCount =
+            transposedIt == work.transposedSegmentedIndirectLoadCounts.end()
+                ? 0.0
+                : transposedIt->second;
+        const double rowCount = std::max(0.0, count - transposedCount);
+        const auto coveredRowIt = coveredRowSegmentedLoadCounts.find(shape);
+        const double coveredRow =
+            coveredRowIt == coveredRowSegmentedLoadCounts.end()
+                ? 0.0
+                : coveredRowIt->second;
+        const auto coveredTransposedIt =
+            coveredTransposedSegmentedLoadCounts.find(shape);
+        const double coveredTransposed =
+            coveredTransposedIt == coveredTransposedSegmentedLoadCounts.end()
+                ? 0.0
+                : coveredTransposedIt->second;
+        const double uncoveredRow = std::max(0.0, rowCount - coveredRow);
+        const double uncoveredTransposed =
+            std::max(0.0, transposedCount - coveredTransposed);
+        resources.load += uncoveredRow * std::max<int64_t>(0, segments - 1) *
+                          profile.loadOperationSetupCycles;
+        resources.load += uncoveredTransposed *
+                          std::max<int64_t>(0, elements - 1) *
                           profile.loadOperationSetupCycles;
       }
       resources.store +=
@@ -4205,9 +4271,9 @@ bool StageModeProfile::isValid(StageMode mode) const {
       !controlFlow.isFiniteAndNonNegative() ||
       (!atomicRates.empty() &&
        (!atomicRates.contains("default") ||
-        !llvm::all_of(
-            atomicRates,
-            [](const auto &entry) { return entry.second.isValid(); }))))
+        !llvm::all_of(atomicRates, [](const auto &entry) {
+          return entry.second.isValid();
+        }))))
     return false;
   if (irregularTileCompletionEnabled &&
       (irregularTilePhysicalThresholdElements < 0 ||

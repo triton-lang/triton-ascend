@@ -4917,3 +4917,211 @@ TEST(SimdSimtCostModelTest,
   EXPECT_NEAR(routes->allSimd.logicalStageCycles[1], expectedStage, 1.0e-5);
   EXPECT_NEAR(routes->allSimd.logicalStageCycles[2], expectedStage, 1.0e-5);
 }
+
+TEST(SimdSimtCostModelTest,
+     RowSegmentedIndirectLoadUncoveredUsesFittedLinearSimdModel) {
+  auto makeRowStage = [](llvm::StringRef id, int64_t segments,
+                         int64_t contiguous, int64_t elemBytes) {
+    auto stage =
+        logicalStage(id, StageCostModelKind::PartialContinuousTileMemory);
+    stage.workload.paysKernelSetup = false;
+    stage.workload.operationCounts.clear();
+    stage.features.hasIndirectMemory = true;
+    stage.features.hasPartialContinuousMemory = true;
+    const int64_t elements = segments * contiguous;
+    const int64_t bytes = elements * elemBytes;
+    stage.workload.loadBytes = static_cast<double>(bytes);
+    stage.workload.loadOperations = 1.0;
+    stage.workload.loadWarpInstructions =
+        static_cast<double>(llvm::divideCeil(elements, int64_t(32)));
+    stage.workload.indirectLoadBytes = static_cast<double>(bytes);
+    stage.workload.indirectLoadTransactions =
+        stage.workload.loadWarpInstructions;
+    stage.workload.segmentedIndirectLoadCounts[{bytes, elements, contiguous}] =
+        1.0;
+    return stage;
+  };
+
+  HardwareProfile profile = hardwareProfile();
+  auto r64x256 =
+      evaluateOneStage(makeRowStage("row_64x256", 64, 256, 2), profile);
+  auto r32x128 =
+      evaluateOneStage(makeRowStage("row_32x128", 32, 128, 2), profile);
+  ASSERT_TRUE(static_cast<bool>(r64x256))
+      << llvm::toString(r64x256.takeError());
+  ASSERT_TRUE(static_cast<bool>(r32x128))
+      << llvm::toString(r32x128.takeError());
+
+  const double c64x256 =
+      r64x256->stages.front().implementations[0].resources.indirectLoadGroup;
+  const double c32x128 =
+      r32x128->stages.front().implementations[0].resources.indirectLoadGroup;
+  EXPECT_NEAR(c64x256, 105.839752 + 16.920359 * 64.0, 1.0e-3);
+  EXPECT_NEAR(c32x128, 105.839752 + 16.920359 * 32.0, 1.0e-3);
+  EXPECT_GT(c64x256, c32x128);
+}
+
+TEST(SimdSimtCostModelTest,
+     TransposedSegmentedIndirectLoadUncoveredUsesDiscreteSimdPricing) {
+  auto makeLoadStage = [](llvm::StringRef id, int64_t bytes, int64_t elements,
+                          int64_t contiguous, bool transposed) {
+    auto stage = logicalStage(
+        id, transposed ? StageCostModelKind::IndirectGatherMemory
+                       : StageCostModelKind::PartialContinuousTileMemory);
+    stage.workload.paysKernelSetup = false;
+    stage.workload.operationCounts.clear();
+    stage.features.hasIndirectMemory = true;
+    stage.features.hasPartialContinuousMemory = !transposed;
+    stage.workload.loadBytes = static_cast<double>(bytes);
+    stage.workload.loadOperations = 1.0;
+    stage.workload.loadWarpInstructions =
+        static_cast<double>(llvm::divideCeil(elements, int64_t(32)));
+    stage.workload.indirectLoadBytes = static_cast<double>(bytes);
+    stage.workload.indirectLoadTransactions =
+        stage.workload.loadWarpInstructions;
+    const std::tuple<int64_t, int64_t, int64_t> key{bytes, elements,
+                                                    contiguous};
+    stage.workload.segmentedIndirectLoadCounts[key] = 1.0;
+    if (transposed)
+      stage.workload.transposedSegmentedIndirectLoadCounts[key] = 1.0;
+    return stage;
+  };
+
+  // 1) Covered transposed point (64, 64) still uses the measured transposed
+  //    surface, while uncovered (64, 256) routes to discrete element pricing
+  //    instead of row-major segment fallback.
+  HardwareProfile profile = hardwareProfile();
+  profile.simd.loadOperationSetupCycles = 100.0;
+  profile.simd.loadBytesPerCycle = 32.0;
+  profile.simd.indirectLoadSystemCyclesByElements = {{8, 200.0}, {128, 2560.0}};
+  profile.simd.indirectLoadStartupSystemCyclesByWarpInstructions = {{8, 1.0}};
+  profile.simd
+      .segmentedIndirectLoadTransposedGroupCyclesByFactorSegmentsAndContiguousElements
+          [1][64][64] = 12345.0;
+
+  auto coveredTransposed = evaluateOneStage(
+      makeLoadStage("transposed_64x64", 8192, 4096, 64, true), profile);
+  ASSERT_TRUE(static_cast<bool>(coveredTransposed))
+      << llvm::toString(coveredTransposed.takeError());
+  EXPECT_DOUBLE_EQ(coveredTransposed->stages.front()
+                       .implementations[0]
+                       .resources.indirectLoadGroup,
+                   12345.0);
+
+  auto rowMajor256 = evaluateOneStage(
+      makeLoadStage("row_64x256", 32768, 16384, 256, false), profile);
+  auto transposed256 = evaluateOneStage(
+      makeLoadStage("transposed_64x256", 32768, 16384, 256, true), profile);
+  ASSERT_TRUE(static_cast<bool>(rowMajor256))
+      << llvm::toString(rowMajor256.takeError());
+  ASSERT_TRUE(static_cast<bool>(transposed256))
+      << llvm::toString(transposed256.takeError());
+
+  const auto &rowSimd = rowMajor256->stages.front().implementations[0];
+  const auto &transSimd = transposed256->stages.front().implementations[0];
+  EXPECT_FALSE(rowSimd.resources.indirectMemoryAnalyticalFallback);
+  EXPECT_NEAR(rowSimd.resources.indirectLoadGroup,
+              105.839752 + 16.920359 * 64.0, 1.0e-3);
+  EXPECT_FALSE(transSimd.resources.indirectMemoryAnalyticalFallback);
+  EXPECT_GT(transSimd.resources.indirectLoadGroup, 100000.0);
+  EXPECT_GT(transSimd.totalCycles, rowSimd.totalCycles * 10.0);
+
+  // 2) When no discrete curve is present, uncovered transposed loads still pay
+  //    per-element setup rather than per-segment row-major setup.
+  HardwareProfile noCurveProfile = hardwareProfile();
+  noCurveProfile.simd.loadOperationSetupCycles = 10.0;
+  noCurveProfile.simd.loadBytesPerCycle = 32.0;
+  auto noCurveRow = evaluateOneStage(
+      makeLoadStage("row_no_curve", 32768, 16384, 256, false), noCurveProfile);
+  auto noCurveTrans = evaluateOneStage(
+      makeLoadStage("trans_no_curve", 32768, 16384, 256, true), noCurveProfile);
+  ASSERT_TRUE(static_cast<bool>(noCurveRow))
+      << llvm::toString(noCurveRow.takeError());
+  ASSERT_TRUE(static_cast<bool>(noCurveTrans))
+      << llvm::toString(noCurveTrans.takeError());
+  EXPECT_NEAR(
+      noCurveRow->stages.front().implementations[0].resources.indirectLoadGroup,
+      105.839752 + 16.920359 * 64.0, 1.0e-3);
+  EXPECT_DOUBLE_EQ(
+      noCurveTrans->stages.front().implementations[0].resources.load,
+      16384.0 * 10.0 + 32768.0 / 32.0);
+}
+
+TEST(SimdSimtCostModelTest,
+     TransposedMixedAxisLoadNotClassifiedAsPartialContinuousTile) {
+  mlir::MLIRContext ctx;
+  ctx.loadDialect<mlir::triton::TritonDialect, mlir::arith::ArithDialect,
+                  mlir::scf::SCFDialect, mlir::func::FuncDialect>();
+  const char *ir = R"mlir(
+module {
+  tt.func public @sparse_gqa_keys_values(
+      %k_ptr: !tt.ptr<bf16>, %v_ptr: !tt.ptr<bf16>,
+      %idx_ptr: !tt.ptr<i32>, %out_k: !tt.ptr<bf16>, %out_v: !tt.ptr<bf16>) {
+    %c256_i32 = arith.constant dense<256> : tensor<16xi32>
+    %offs_n = tt.make_range {end = 16 : i32, start = 0 : i32} : tensor<16xi32>
+    %idx_base = tt.splat %idx_ptr : !tt.ptr<i32> -> tensor<16x!tt.ptr<i32>>
+    %idx_ptrs = tt.addptr %idx_base, %offs_n : tensor<16x!tt.ptr<i32>>, tensor<16xi32>
+    %tok = tt.load %idx_ptrs : tensor<16x!tt.ptr<i32>>
+    %tok_stride = arith.muli %tok, %c256_i32 : tensor<16xi32>
+
+    %offs_d = tt.make_range {end = 256 : i32, start = 0 : i32} : tensor<256xi32>
+
+    // keys: shape [256, 16], strides [1, ?] (outer contiguous, inner discrete)
+    %tok_row = tt.expand_dims %tok_stride {axis = 0 : i32} : tensor<16xi32> -> tensor<1x16xi32>
+    %tok_row_b = tt.broadcast %tok_row : tensor<1x16xi32> -> tensor<256x16xi32>
+    %d_col = tt.expand_dims %offs_d {axis = 1 : i32} : tensor<256xi32> -> tensor<256x1xi32>
+    %d_col_b = tt.broadcast %d_col : tensor<256x1xi32> -> tensor<256x16xi32>
+    %k_off = arith.addi %tok_row_b, %d_col_b : tensor<256x16xi32>
+    %k_base = tt.splat %k_ptr : !tt.ptr<bf16> -> tensor<256x16x!tt.ptr<bf16>>
+    %k_ptrs = tt.addptr %k_base, %k_off : tensor<256x16x!tt.ptr<bf16>>, tensor<256x16xi32>
+    %keys = tt.load %k_ptrs : tensor<256x16x!tt.ptr<bf16>>
+
+    // values: shape [16, 256], strides [?, 1] (outer discrete, inner contiguous)
+    %tok_col = tt.expand_dims %tok_stride {axis = 1 : i32} : tensor<16xi32> -> tensor<16x1xi32>
+    %tok_col_b = tt.broadcast %tok_col : tensor<16x1xi32> -> tensor<16x256xi32>
+    %d_row = tt.expand_dims %offs_d {axis = 0 : i32} : tensor<256xi32> -> tensor<1x256xi32>
+    %d_row_b = tt.broadcast %d_row : tensor<1x256xi32> -> tensor<16x256xi32>
+    %v_off = arith.addi %tok_col_b, %d_row_b : tensor<16x256xi32>
+    %v_base = tt.splat %v_ptr : !tt.ptr<bf16> -> tensor<16x256x!tt.ptr<bf16>>
+    %v_ptrs = tt.addptr %v_base, %v_off : tensor<16x256x!tt.ptr<bf16>>, tensor<16x256xi32>
+    %vals = tt.load %v_ptrs : tensor<16x256x!tt.ptr<bf16>>
+
+    %k_out_base = tt.splat %out_k : !tt.ptr<bf16> -> tensor<256x16x!tt.ptr<bf16>>
+    %k_out_ptrs = tt.addptr %k_out_base, %d_col_b : tensor<256x16x!tt.ptr<bf16>>, tensor<256x16xi32>
+    tt.store %k_out_ptrs, %keys : tensor<256x16x!tt.ptr<bf16>>
+    %v_out_base = tt.splat %out_v : !tt.ptr<bf16> -> tensor<16x256x!tt.ptr<bf16>>
+    %v_out_ptrs = tt.addptr %v_out_base, %d_row_b : tensor<16x256x!tt.ptr<bf16>>, tensor<16x256xi32>
+    tt.store %v_out_ptrs, %vals : tensor<16x256x!tt.ptr<bf16>>
+    tt.return
+  }
+}
+)mlir";
+  auto module = mlir::parseSourceString<mlir::ModuleOp>(ir, &ctx);
+  ASSERT_TRUE(static_cast<bool>(module));
+  mlir::ascend::SimtAnchorPlan anchorPlan;
+  auto partition = StagePartitioner().partition(*module, anchorPlan,
+                                                StagePartitionerOptions{});
+  ASSERT_TRUE(static_cast<bool>(partition))
+      << llvm::toString(partition.takeError());
+
+  bool sawKeys = false;
+  bool sawValues = false;
+  const std::tuple<int64_t, int64_t, int64_t> expectedKey{8192, 4096, 256};
+  for (const LogicalStage &stage : partition->stages) {
+    if (stage.workload.segmentedIndirectLoadCounts.count(expectedKey) == 0)
+      continue;
+    if (stage.workload.transposedSegmentedIndirectLoadCounts.count(
+            expectedKey) > 0) {
+      sawKeys = true;
+      EXPECT_EQ(stage.costModelKind, StageCostModelKind::IndirectScalarMemory);
+      EXPECT_FALSE(stage.features.hasPartialContinuousMemory);
+    } else {
+      sawValues = true;
+      EXPECT_EQ(stage.costModelKind,
+                StageCostModelKind::PartialContinuousTileMemory);
+      EXPECT_TRUE(stage.features.hasPartialContinuousMemory);
+    }
+  }
+  EXPECT_TRUE(sawKeys);
+  EXPECT_TRUE(sawValues);
+}

@@ -17,16 +17,19 @@ namespace mlir::ascend {
 enum class TransposePricingMode {
   /// Legacy weighted fallback pricing for materialized transposes.
   LegacyMaterializedFallback,
-  /// Verified SIMD Cube on-the-fly RHS layout absorption.
+  /// Direct matrix operands folded into the Cube input transfers.
   CubeDotRhsAbsorbed,
+  CubeDotLhsAbsorbed,
+  CubeDotBothAbsorbed,
+  FixpipeGMAbsorbed,
 };
 
 llvm::StringRef stringifyTransposePricingMode(TransposePricingMode mode);
 
 /// Returns true only for concrete device targets with verified SIMD Cube
-/// `LOAD_L1_TO_L0B_2DV2` dot-RHS absorption (`Ascend950PR_9579`). Empty
+/// input and Fixpipe output absorption (`Ascend950PR_9579`). Empty
 /// targets, profile names, generic aliases, and unverified SKUs return false.
-bool isVerifiedSimdCubeDotRhsTarget(llvm::StringRef actualTarget);
+bool isVerifiedSimdCubeTransposeTarget(llvm::StringRef actualTarget);
 
 /// Pricing breakdown returned for one `TransposeWorkload` entry.
 struct TransposeCostResult {
@@ -47,11 +50,11 @@ struct TransposeCostResult {
 };
 
 /// Evaluate one `TransposeWorkload` entry for a candidate execution mode and
-/// per-invocation Cube dot-RHS absorption capability (defaulting to false).
+/// per-invocation Cube absorption capability (defaulting to false).
 TransposeCostResult
 evaluateTransposeWorkload(const TransposeWorkload &workload,
                           const StageModeProfile &modeProfile, StageMode mode,
-                          bool verifiedSimdCubeDotRhsAbsorption = false);
+                          bool verifiedSimdCubeAbsorption = false);
 
 } // namespace mlir::ascend
 

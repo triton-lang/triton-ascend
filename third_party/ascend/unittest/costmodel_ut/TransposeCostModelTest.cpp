@@ -17,7 +17,7 @@ namespace {
 using mlir::ascend::analyzeSimdSimtCandidates;
 using mlir::ascend::evaluateTransposeWorkload;
 using mlir::ascend::HardwareProfile;
-using mlir::ascend::isVerifiedSimdCubeDotRhsTarget;
+using mlir::ascend::isVerifiedSimdCubeTransposeTarget;
 using mlir::ascend::LogicalStage;
 using mlir::ascend::LogicalStageCost;
 using mlir::ascend::SimdSimtCostModelOptions;
@@ -35,15 +35,15 @@ using mlir::ascend::StagePartitioner;
 using mlir::ascend::StagePartitionerOptions;
 using mlir::ascend::StageScheduleKind;
 using mlir::ascend::StageWorkloadAnalysis;
+using mlir::ascend::TransposeOwner;
 using mlir::ascend::TransposePricingMode;
 using mlir::ascend::TransposeWorkload;
 
-HardwareProfile makeTransposeProfile(bool verifiedCubeDotRhsAbsorption = true) {
+HardwareProfile makeTransposeProfile(bool verifiedCubeAbsorption = true) {
   HardwareProfile profile;
   profile.profileVersion = "transpose-ut-v1";
   profile.target = "Ascend950PR/dav-c310";
-  profile.simdCubeDotRhsTransposeAbsorptionVerified =
-      verifiedCubeDotRhsAbsorption;
+  profile.simdCubeTransposeAbsorptionVerified = verifiedCubeAbsorption;
   profile.superblockUsefulFactorLimit = 4;
   profile.superblockPersistentStatePressureFreeFactor = 2;
   profile.superblockPersistentStateBytesPerCycle = 8.0;
@@ -258,6 +258,131 @@ TEST(TransposeCostModelTest, IdentityAndEmptyTransposesProduceZeroWork) {
   }
 }
 
+TEST(TransposeCostModelTest, SingletonMovesPreserveLinearOrder) {
+  mlir::MLIRContext context;
+  mlir::OwningOpRef<mlir::ModuleOp> mod;
+  StagePartition partition;
+  ASSERT_NO_FATAL_FAILURE(analyzeSingleStageFromIR(R"mlir(
+    module {
+      func.func @kernel(%a: tensor<1x128xf16>, %b: tensor<512x1xf32>,
+                        %c: tensor<2x1x2xf32>) {
+        %at = tt.trans %a {order = array<i32: 1, 0>} : tensor<1x128xf16> -> tensor<128x1xf16>
+        %ar = tt.trans %at {order = array<i32: 1, 0>} : tensor<128x1xf16> -> tensor<1x128xf16>
+        %bt = tt.trans %b {order = array<i32: 1, 0>} : tensor<512x1xf32> -> tensor<1x512xf32>
+        %br = tt.trans %bt {order = array<i32: 1, 0>} : tensor<1x512xf32> -> tensor<512x1xf32>
+        %ct = tt.trans %c {order = array<i32: 1, 0, 2>} : tensor<2x1x2xf32> -> tensor<1x2x2xf32>
+        %swap = tt.trans %c {order = array<i32: 2, 1, 0>} : tensor<2x1x2xf32> -> tensor<2x1x2xf32>
+        return
+      }
+    }
+  )mlir",
+                                                   context, mod, partition));
+  const auto &work = partition.stages.front().workload;
+  ASSERT_EQ(work.transposeWorkloads.size(), 1u);
+  EXPECT_EQ(work.transposeWorkloads.front().order.front(), 2);
+  EXPECT_EQ(work.transposeWorkloads.front().logicalElements, 4);
+  auto it = work.operationCounts.find("layout.transpose");
+  ASSERT_NE(it, work.operationCounts.end());
+  EXPECT_DOUBLE_EQ(it->second.at(4), 1.0);
+}
+
+TEST(TransposeCostModelTest,
+     SingletonMoveZeroesCostAndMatchesDirectReadAcrossTargets) {
+  {
+    mlir::MLIRContext context;
+    mlir::OwningOpRef<mlir::ModuleOp> mod;
+    StagePartition partition;
+    ASSERT_NO_FATAL_FAILURE(analyzeSingleStageFromIR(R"mlir(
+      module {
+        func.func @kernel(%a: tensor<1x128xf16>) {
+          %at = tt.trans %a {order = array<i32: 1, 0>} : tensor<1x128xf16> -> tensor<128x1xf16>
+          return
+        }
+      }
+    )mlir",
+                                                     context, mod, partition));
+    const auto &work = partition.stages.front().workload;
+    EXPECT_TRUE(work.transposeWorkloads.empty());
+    EXPECT_EQ(work.operationCounts.find("layout.transpose"),
+              work.operationCounts.end());
+
+    auto table =
+        StageCostEvaluator().evaluate(partition, makeTransposeProfile());
+    ASSERT_TRUE(static_cast<bool>(table)) << llvm::toString(table.takeError());
+    for (StageMode mode : {StageMode::SIMD, StageMode::SIMT}) {
+      const StageImplementationCost *impl = findImpl(*table, mode);
+      ASSERT_NE(impl, nullptr);
+      EXPECT_DOUBLE_EQ(impl->resources.compute, 0.0);
+      EXPECT_DOUBLE_EQ(impl->resources.transpose, 0.0);
+      EXPECT_DOUBLE_EQ(impl->resources.issue, 0.0);
+    }
+  }
+
+  // Singleton-axis elision is a pure linear-order identity and applies
+  // identically on verified and unverified targets.
+  mlir::MLIRContext context;
+  mlir::OwningOpRef<mlir::ModuleOp> transMod, ctrlMod;
+  ASSERT_NO_FATAL_FAILURE(parseTritonModule(R"mlir(
+    module {
+      tt.func public @kernel(%src: !tt.ptr<f16>, %dst: !tt.ptr<f16>) {
+        %r = tt.make_range {start = 0 : i32, end = 128 : i32} : tensor<128xi32>
+        %r0 = tt.expand_dims %r {axis = 0 : i32} : tensor<128xi32> -> tensor<1x128xi32>
+        %r1 = tt.expand_dims %r {axis = 1 : i32} : tensor<128xi32> -> tensor<128x1xi32>
+        %ps = tt.splat %src : !tt.ptr<f16> -> tensor<1x128x!tt.ptr<f16>>
+        %pd = tt.splat %dst : !tt.ptr<f16> -> tensor<128x1x!tt.ptr<f16>>
+        %p0 = tt.addptr %ps, %r0 : tensor<1x128x!tt.ptr<f16>>, tensor<1x128xi32>
+        %p1 = tt.addptr %pd, %r1 : tensor<128x1x!tt.ptr<f16>>, tensor<128x1xi32>
+        %x = tt.load %p0 : tensor<1x128x!tt.ptr<f16>>
+        %t = tt.trans %x {order = array<i32: 1, 0>} : tensor<1x128xf16> -> tensor<128x1xf16>
+        tt.store %p1, %t : tensor<128x1x!tt.ptr<f16>>
+        tt.return
+      }
+    }
+  )mlir",
+                                            context, transMod));
+  ASSERT_NO_FATAL_FAILURE(parseTritonModule(R"mlir(
+    module {
+      tt.func public @kernel(%src: !tt.ptr<f16>, %dst: !tt.ptr<f16>) {
+        %r = tt.make_range {start = 0 : i32, end = 128 : i32} : tensor<128xi32>
+        %r1 = tt.expand_dims %r {axis = 1 : i32} : tensor<128xi32> -> tensor<128x1xi32>
+        %ps = tt.splat %src : !tt.ptr<f16> -> tensor<128x1x!tt.ptr<f16>>
+        %pd = tt.splat %dst : !tt.ptr<f16> -> tensor<128x1x!tt.ptr<f16>>
+        %p0 = tt.addptr %ps, %r1 : tensor<128x1x!tt.ptr<f16>>, tensor<128x1xi32>
+        %p1 = tt.addptr %pd, %r1 : tensor<128x1x!tt.ptr<f16>>, tensor<128x1xi32>
+        %x = tt.load %p0 : tensor<128x1x!tt.ptr<f16>>
+        tt.store %p1, %x : tensor<128x1x!tt.ptr<f16>>
+        tt.return
+      }
+    }
+  )mlir",
+                                            context, ctrlMod));
+
+  for (llvm::StringRef target : {"Ascend950PR_9579", ""}) {
+    SCOPED_TRACE(target.str());
+    SimdSimtCostModelOptions opts;
+    opts.profilePath = TRITON_ASCEND_950PR_SIMD_SIMT_TEST_PROFILE_PATH;
+    opts.actualTarget = target.str();
+    opts.numWarps = 4;
+    opts.compileOn91095 = true;
+    opts.wholeKernelSuperblockMaterializable = true;
+    opts.logicalProgramCountHint = 112;
+    opts.physicalVectorCoreCountHint = 56;
+    opts.physicalAiCoreCountHint = 28;
+    auto transRep = analyzeSimdSimtCandidates(*transMod, opts);
+    auto ctrlRep = analyzeSimdSimtCandidates(*ctrlMod, opts);
+    ASSERT_TRUE(static_cast<bool>(transRep))
+        << llvm::toString(transRep.takeError());
+    ASSERT_TRUE(static_cast<bool>(ctrlRep))
+        << llvm::toString(ctrlRep.takeError());
+    for (const LogicalStageCost &st : transRep->stageModel.stages)
+      EXPECT_TRUE(st.workload.transposeWorkloads.empty());
+    EXPECT_NEAR(transRep->candidateElapsedCosts.allSimd,
+                ctrlRep->candidateElapsedCosts.allSimd, 1e-6);
+    EXPECT_NEAR(transRep->candidateElapsedCosts.allSimtOnly,
+                ctrlRep->candidateElapsedCosts.allSimtOnly, 1e-6);
+  }
+}
+
 TEST(TransposeCostModelTest, ThreeDimInnermostPreservingAndDynamicShape) {
   mlir::MLIRContext context;
   mlir::OwningOpRef<mlir::ModuleOp> mod;
@@ -385,7 +510,7 @@ TEST(TransposeCostModelTest, SimdCubeAbsorbsVerifiedDotRhsAndRejectsSimt) {
   const auto &transWork = transPart.stages.front().workload;
   ASSERT_EQ(transWork.transposeWorkloads.size(), 1u);
   EXPECT_EQ(transWork.transposeWorkloads.front().logicalElements, 16384);
-  EXPECT_TRUE(transWork.transposeWorkloads.front().directSimdCubeDotRhsOnly);
+  EXPECT_EQ(transWork.transposeWorkloads.front().owner, TransposeOwner::DotRhs);
 
   HardwareProfile profile = makeTransposeProfile();
   auto transTable = StageCostEvaluator().evaluate(transPart, profile);
@@ -448,7 +573,7 @@ TEST(TransposeCostModelTest,
   const auto &work = partition.stages.front().workload;
   ASSERT_EQ(work.transposeWorkloads.size(), 1u);
   EXPECT_EQ(work.transposeWorkloads.front().logicalElements, 8192);
-  EXPECT_TRUE(work.transposeWorkloads.front().directSimdCubeDotRhsOnly);
+  EXPECT_EQ(work.transposeWorkloads.front().owner, TransposeOwner::DotRhs);
 
   auto table = StageCostEvaluator().evaluate(partition, makeTransposeProfile());
   ASSERT_TRUE(static_cast<bool>(table)) << llvm::toString(table.takeError());
@@ -458,6 +583,806 @@ TEST(TransposeCostModelTest,
   ASSERT_NE(simt, nullptr);
   EXPECT_DOUBLE_EQ(simd->resources.transpose, 0.0);
   EXPECT_GT(simt->resources.transpose, 0.0);
+}
+
+TEST(TransposeCostModelTest, CubeOwnsDirectMatrixInputsOnVerifiedSimd) {
+  auto check = [](llvm::StringRef ir, TransposeOwner owner) {
+    mlir::MLIRContext context;
+    mlir::OwningOpRef<mlir::ModuleOp> mod;
+    StagePartition partition;
+    ASSERT_NO_FATAL_FAILURE(
+        analyzeSingleStageFromIR(ir, context, mod, partition));
+    const auto &work = partition.stages.front().workload;
+    ASSERT_EQ(work.transposeWorkloads.size(), 1u);
+    const auto &tw = work.transposeWorkloads.front();
+    EXPECT_EQ(tw.owner, owner);
+    auto profile = makeTransposeProfile();
+    EXPECT_GT(evaluateTransposeWorkload(tw, profile.simd, StageMode::SIMD)
+                  .tTransposeSystemCycles,
+              0.0);
+    auto table = StageCostEvaluator().evaluate(partition, profile);
+    ASSERT_TRUE(static_cast<bool>(table)) << llvm::toString(table.takeError());
+    auto *simd = findImpl(*table, StageMode::SIMD);
+    auto *simt = findImpl(*table, StageMode::SIMT);
+    ASSERT_NE(simd, nullptr);
+    ASSERT_NE(simt, nullptr);
+    EXPECT_DOUBLE_EQ(simd->resources.transpose, 0.0);
+    EXPECT_GT(simt->resources.transpose, 0.0);
+    EXPECT_TRUE(simd->resources.hasAbsorbedDotLhs);
+    EXPECT_EQ(simd->resources.hasAbsorbedDotRhs,
+              owner == TransposeOwner::DotBoth);
+  };
+  check(R"mlir(
+    module {
+      func.func @kernel(%q: tensor<128x16xbf16>, %k: tensor<128x128xbf16>,
+                        %acc: tensor<16x128xf32>) {
+        %qt = tt.trans %q {order = array<i32: 1, 0>} : tensor<128x16xbf16> -> tensor<16x128xbf16>
+        %out = tt.dot %qt, %k, %acc : tensor<16x128xbf16> * tensor<128x128xbf16> -> tensor<16x128xf32>
+        return
+      }
+    }
+  )mlir",
+        TransposeOwner::DotLhs);
+  check(R"mlir(
+    module {
+      func.func @kernel(%a: tensor<32x32xf16>, %acc: tensor<32x32xf32>) {
+        %t = tt.trans %a {order = array<i32: 1, 0>} : tensor<32x32xf16> -> tensor<32x32xf16>
+        %x = tt.dot %t, %t, %acc : tensor<32x32xf16> * tensor<32x32xf16> -> tensor<32x32xf32>
+        %y = tt.dot %a, %t, %x : tensor<32x32xf16> * tensor<32x32xf16> -> tensor<32x32xf32>
+        return
+      }
+    }
+  )mlir",
+        TransposeOwner::DotBoth);
+}
+
+TEST(TransposeCostModelTest, DotLhsGuardrailsAndBothSerializationContract) {
+  auto checkRefused = [](llvm::StringRef label, llvm::StringRef ir) {
+    SCOPED_TRACE(label.str());
+    mlir::MLIRContext context;
+    mlir::OwningOpRef<mlir::ModuleOp> mod;
+    StagePartition partition;
+    ASSERT_NO_FATAL_FAILURE(
+        analyzeSingleStageFromIR(ir, context, mod, partition));
+    const auto &work = partition.stages.front().workload;
+    ASSERT_EQ(work.transposeWorkloads.size(), 1u);
+    EXPECT_EQ(work.transposeWorkloads.front().owner,
+              TransposeOwner::Materialized);
+  };
+  checkRefused("lhs_non_f32_accumulator", R"mlir(
+    module {
+      func.func @kernel(%a: tensor<32x32xf16>, %b: tensor<32x32xf16>,
+                        %acc: tensor<32x32xf16>) {
+        %at = tt.trans %a {order = array<i32: 1, 0>} : tensor<32x32xf16> -> tensor<32x32xf16>
+        %out = tt.dot %at, %b, %acc : tensor<32x32xf16> * tensor<32x32xf16> -> tensor<32x32xf16>
+        return
+      }
+    }
+  )mlir");
+  checkRefused("lhs_fp32_input", R"mlir(
+    module {
+      func.func @kernel(%a: tensor<32x32xf32>, %b: tensor<32x32xf32>,
+                        %acc: tensor<32x32xf32>) {
+        %at = tt.trans %a {order = array<i32: 1, 0>} : tensor<32x32xf32> -> tensor<32x32xf32>
+        %out = tt.dot %at, %b, %acc : tensor<32x32xf32> * tensor<32x32xf32> -> tensor<32x32xf32>
+        return
+      }
+    }
+  )mlir");
+  checkRefused("lhs_dot_scaled", R"mlir(
+    module {
+      func.func @kernel(%a: tensor<64x16xbf16>, %b: tensor<64x64xbf16>,
+                        %acc: tensor<16x64xf32>) {
+        %at = tt.trans %a {order = array<i32: 1, 0>} : tensor<64x16xbf16> -> tensor<16x64xbf16>
+        %out = tt.dot_scaled %at, %b, %acc lhs = bf16 rhs = bf16 {fastMath = false} : tensor<16x64xbf16> * tensor<64x64xbf16> -> tensor<16x64xf32>
+        return
+      }
+    }
+  )mlir");
+
+  // Verify JSON fields, merge keys, and stage formulaEvidence for DotLhs and
+  // DotBoth (including preserving `direct_simd_cube_dot_rhs_only == false`).
+  mlir::MLIRContext context;
+  mlir::OwningOpRef<mlir::ModuleOp> mod;
+  StagePartition partition;
+  ASSERT_NO_FATAL_FAILURE(analyzeSingleStageFromIR(R"mlir(
+    module {
+      func.func @kernel(%a: tensor<32x32xf16>, %b: tensor<32x32xf16>,
+                        %acc: tensor<32x32xf32>) {
+        %tl = tt.trans %a {order = array<i32: 1, 0>} : tensor<32x32xf16> -> tensor<32x32xf16>
+        %tb = tt.trans %b {order = array<i32: 1, 0>} : tensor<32x32xf16> -> tensor<32x32xf16>
+        %x = tt.dot %tl, %b, %acc : tensor<32x32xf16> * tensor<32x32xf16> -> tensor<32x32xf32>
+        %y = tt.dot %tb, %tb, %x : tensor<32x32xf16> * tensor<32x32xf16> -> tensor<32x32xf32>
+        return
+      }
+    }
+  )mlir",
+                                                   context, mod, partition));
+  const auto &work = partition.stages.front().workload;
+  ASSERT_EQ(work.transposeWorkloads.size(), 2u);
+  const auto &lhsWork = work.transposeWorkloads[0];
+  const auto &bothWork = work.transposeWorkloads[1];
+  EXPECT_EQ(lhsWork.owner, TransposeOwner::DotLhs);
+  EXPECT_EQ(bothWork.owner, TransposeOwner::DotBoth);
+  EXPECT_FALSE(lhsWork.canMergeWith(bothWork));
+
+  llvm::json::Object lhsJson = lhsWork.toJSON();
+  EXPECT_EQ(lhsJson.getBoolean("direct_simd_cube_dot_lhs_only"),
+            std::optional<bool>(true));
+  EXPECT_EQ(lhsJson.getBoolean("direct_simd_cube_dot_rhs_only"),
+            std::optional<bool>(false));
+  EXPECT_EQ(lhsJson.getBoolean("direct_simd_cube_dot_both"),
+            std::optional<bool>(false));
+
+  llvm::json::Object bothJson = bothWork.toJSON();
+  EXPECT_EQ(bothJson.getBoolean("direct_simd_cube_dot_both"),
+            std::optional<bool>(true));
+  EXPECT_EQ(bothJson.getBoolean("direct_simd_cube_dot_rhs_only"),
+            std::optional<bool>(false));
+  EXPECT_EQ(bothJson.getBoolean("direct_simd_cube_dot_lhs_only"),
+            std::optional<bool>(false));
+
+  auto table = StageCostEvaluator().evaluate(partition, makeTransposeProfile());
+  ASSERT_TRUE(static_cast<bool>(table)) << llvm::toString(table.takeError());
+  const StageImplementationCost *simd = findImpl(*table, StageMode::SIMD);
+  ASSERT_NE(simd, nullptr);
+  EXPECT_DOUBLE_EQ(simd->resources.transpose, 0.0);
+  EXPECT_NE(simd->formulaEvidence.find("transpose:cube_dot_lhs_absorbed"),
+            std::string::npos);
+  EXPECT_NE(simd->formulaEvidence.find("transpose:cube_dot_rhs_absorbed"),
+            std::string::npos);
+}
+
+TEST(TransposeCostModelTest,
+     LoopHoistedDotLhsAbsorbedOnSimdAndGuardedByLocalSimt) {
+  constexpr llvm::StringLiteral kLoopHoistedDotLhsIR = R"mlir(
+    module {
+      tt.func public @kernel(%pa: tensor<32x16x!tt.ptr<f16>>,
+                             %pb: tensor<32x16x!tt.ptr<f16>>,
+                             %po: tensor<16x16x!tt.ptr<f32>>) {
+        %c0 = arith.constant 0 : i32
+        %c1 = arith.constant 1 : i32
+        %c4 = arith.constant 4 : i32
+        %cst = arith.constant dense<0.000000e+00> : tensor<16x16xf32>
+        %a = tt.load %pa : tensor<32x16x!tt.ptr<f16>>
+        %b = tt.load %pb : tensor<32x16x!tt.ptr<f16>>
+        %at = tt.trans %a {order = array<i32: 1, 0>} : tensor<32x16xf16> -> tensor<16x32xf16>
+        scf.for %i = %c0 to %c4 step %c1 : i32 {
+          %d = tt.dot %at, %b, %cst : tensor<16x32xf16> * tensor<32x16xf16> -> tensor<16x16xf32>
+          tt.store %po, %d : tensor<16x16x!tt.ptr<f32>>
+        }
+        tt.return
+      }
+    }
+  )mlir";
+
+  for (bool anchorLocalSimt : {false, true}) {
+    SCOPED_TRACE(anchorLocalSimt ? "local_simt_guarded" : "simd_hoisted");
+    mlir::MLIRContext context;
+    mlir::OwningOpRef<mlir::ModuleOp> mod;
+    StagePartition part;
+    ASSERT_NO_FATAL_FAILURE(partitionWithLocalSimtLoop(
+        kLoopHoistedDotLhsIR, context, mod, anchorLocalSimt, part));
+    const LogicalStage *txStage = nullptr;
+    for (const LogicalStage &st : part.stages)
+      if (!st.workload.transposeWorkloads.empty())
+        txStage = &st;
+    ASSERT_NE(txStage, nullptr);
+    ASSERT_EQ(txStage->workload.transposeWorkloads.size(), 1u);
+    EXPECT_EQ(txStage->workload.transposeWorkloads.front().owner,
+              anchorLocalSimt ? TransposeOwner::Materialized
+                              : TransposeOwner::DotLhs);
+
+    auto table = StageCostEvaluator().evaluate(part, makeTransposeProfile());
+    ASSERT_TRUE(static_cast<bool>(table)) << llvm::toString(table.takeError());
+    const StageImplementationCost *simd =
+        findImpl(*table, StageMode::SIMD, txStage->id);
+    const StageImplementationCost *simt =
+        findImpl(*table, StageMode::SIMT, txStage->id);
+    ASSERT_NE(simd, nullptr);
+    ASSERT_NE(simt, nullptr);
+    EXPECT_GT(simt->resources.transpose, 0.0);
+    if (anchorLocalSimt) {
+      EXPECT_GT(simd->resources.transpose, 0.0);
+    } else {
+      EXPECT_DOUBLE_EQ(simd->resources.transpose, 0.0);
+      EXPECT_NE(simd->formulaEvidence.find("transpose:cube_dot_lhs_absorbed"),
+                std::string::npos);
+    }
+  }
+}
+
+TEST(TransposeCostModelTest,
+     RealEntryGatesDotLhsOnActualTargetWithoutCacheLeak) {
+  mlir::MLIRContext context;
+  mlir::OwningOpRef<mlir::ModuleOp> transMod, ctrlMod;
+  ASSERT_NO_FATAL_FAILURE(parseTritonModule(R"mlir(
+    module {
+      tt.func public @kernel(%pa: tensor<32x32x!tt.ptr<bf16>>,
+                             %pb: tensor<32x64x!tt.ptr<bf16>>,
+                             %po: tensor<32x64x!tt.ptr<f32>>) {
+        %acc = arith.constant dense<0.000000e+00> : tensor<32x64xf32>
+        %a = tt.load %pa : tensor<32x32x!tt.ptr<bf16>>
+        %b = tt.load %pb : tensor<32x64x!tt.ptr<bf16>>
+        %at = tt.trans %a {order = array<i32: 1, 0>} : tensor<32x32xbf16> -> tensor<32x32xbf16>
+        %out = tt.dot %at, %b, %acc : tensor<32x32xbf16> * tensor<32x64xbf16> -> tensor<32x64xf32>
+        tt.store %po, %out : tensor<32x64x!tt.ptr<f32>>
+        tt.return
+      }
+    }
+  )mlir",
+                                            context, transMod));
+  ASSERT_NO_FATAL_FAILURE(parseTritonModule(R"mlir(
+    module {
+      tt.func public @kernel(%pa: tensor<32x32x!tt.ptr<bf16>>,
+                             %pb: tensor<32x64x!tt.ptr<bf16>>,
+                             %po: tensor<32x64x!tt.ptr<f32>>) {
+        %acc = arith.constant dense<0.000000e+00> : tensor<32x64xf32>
+        %at = tt.load %pa : tensor<32x32x!tt.ptr<bf16>>
+        %b = tt.load %pb : tensor<32x64x!tt.ptr<bf16>>
+        %out = tt.dot %at, %b, %acc : tensor<32x32xbf16> * tensor<32x64xbf16> -> tensor<32x64xf32>
+        tt.store %po, %out : tensor<32x64x!tt.ptr<f32>>
+        tt.return
+      }
+    }
+  )mlir",
+                                            context, ctrlMod));
+
+  auto makeOpts = [](llvm::StringRef actualTarget) {
+    SimdSimtCostModelOptions opts;
+    opts.profilePath = TRITON_ASCEND_950PR_SIMD_SIMT_TEST_PROFILE_PATH;
+    opts.actualTarget = actualTarget.str();
+    opts.numWarps = 4;
+    opts.compileOn91095 = true;
+    opts.logicalProgramCountHint = 112;
+    opts.physicalVectorCoreCountHint = 56;
+    opts.physicalAiCoreCountHint = 28;
+    return opts;
+  };
+  auto findSimdTx =
+      [](const SimdSimtCostReport &report) -> const StageImplementationCost * {
+    for (const LogicalStageCost &st : report.stageModel.stages) {
+      if (st.workload.transposeWorkloads.empty())
+        continue;
+      for (const StageImplementationCost &impl : st.implementations)
+        if (impl.implementation.mode == StageMode::SIMD &&
+            !impl.implementation.localScope &&
+            impl.implementation.superblockFactor == 1)
+          return &impl;
+    }
+    return nullptr;
+  };
+
+  auto ctrl = analyzeSimdSimtCandidates(*ctrlMod, makeOpts("Ascend950PR_9579"));
+  auto first =
+      analyzeSimdSimtCandidates(*transMod, makeOpts("Ascend950PR_9579"));
+  auto empty = analyzeSimdSimtCandidates(*transMod, makeOpts(""));
+  auto second =
+      analyzeSimdSimtCandidates(*transMod, makeOpts("Ascend950PR_9579"));
+  auto unverified =
+      analyzeSimdSimtCandidates(*transMod, makeOpts("Ascend950PR_9589"));
+  ASSERT_TRUE(static_cast<bool>(ctrl)) << llvm::toString(ctrl.takeError());
+  ASSERT_TRUE(static_cast<bool>(first)) << llvm::toString(first.takeError());
+  ASSERT_TRUE(static_cast<bool>(empty)) << llvm::toString(empty.takeError());
+  ASSERT_TRUE(static_cast<bool>(second)) << llvm::toString(second.takeError());
+  ASSERT_TRUE(static_cast<bool>(unverified))
+      << llvm::toString(unverified.takeError());
+
+  const StageImplementationCost *firstSimd = findSimdTx(*first);
+  const StageImplementationCost *emptySimd = findSimdTx(*empty);
+  const StageImplementationCost *secondSimd = findSimdTx(*second);
+  const StageImplementationCost *unverifiedSimd = findSimdTx(*unverified);
+  ASSERT_NE(firstSimd, nullptr);
+  ASSERT_NE(emptySimd, nullptr);
+  ASSERT_NE(secondSimd, nullptr);
+  ASSERT_NE(unverifiedSimd, nullptr);
+
+  EXPECT_DOUBLE_EQ(firstSimd->resources.transpose, 0.0);
+  EXPECT_NE(firstSimd->formulaEvidence.find("transpose:cube_dot_lhs_absorbed"),
+            std::string::npos);
+  EXPECT_NEAR(first->candidateElapsedCosts.allSimd,
+              ctrl->candidateElapsedCosts.allSimd, 1e-6);
+
+  EXPECT_GT(emptySimd->resources.transpose, 0.0);
+  EXPECT_GT(empty->candidateElapsedCosts.allSimd,
+            first->candidateElapsedCosts.allSimd);
+  EXPECT_DOUBLE_EQ(unverifiedSimd->resources.transpose,
+                   emptySimd->resources.transpose);
+  EXPECT_DOUBLE_EQ(secondSimd->resources.transpose, 0.0);
+  EXPECT_DOUBLE_EQ(second->candidateElapsedCosts.allSimd,
+                   first->candidateElapsedCosts.allSimd);
+}
+
+TEST(TransposeCostModelTest, FixpipeRequiresExclusiveContiguousGmWrite) {
+  constexpr llvm::StringLiteral plain = R"mlir(
+    module {
+      func.func @kernel(%p: !tt.ptr<f32>, %a: tensor<32x32xf16>,
+                        %b: tensor<32x32xf16>, %bias: tensor<32x32xf32>,
+                        %mask: tensor<32x32xi1>) {
+        %zero = arith.constant dense<0.0> : tensor<32x32xf32>
+        %pitch = arith.constant dense<32> : tensor<32x1xi32>
+        %i = tt.make_range {start = 0 : i32, end = 32 : i32} : tensor<32xi32>
+        %r = tt.expand_dims %i {axis = 1 : i32} : tensor<32xi32> -> tensor<32x1xi32>
+        %c = tt.expand_dims %i {axis = 0 : i32} : tensor<32xi32> -> tensor<1x32xi32>
+        %offset = arith.muli %r, %pitch : tensor<32x1xi32>
+        %base = tt.splat %p : !tt.ptr<f32> -> tensor<32x1x!tt.ptr<f32>>
+        %rp = tt.addptr %base, %offset : tensor<32x1x!tt.ptr<f32>>, tensor<32x1xi32>
+        %ptr = tt.broadcast %rp : tensor<32x1x!tt.ptr<f32>> -> tensor<32x32x!tt.ptr<f32>>
+        %col = tt.broadcast %c : tensor<1x32xi32> -> tensor<32x32xi32>
+        %dst = tt.addptr %ptr, %col : tensor<32x32x!tt.ptr<f32>>, tensor<32x32xi32>
+        %d = tt.dot %a, %b, %zero : tensor<32x32xf16> * tensor<32x32xf16> -> tensor<32x32xf32>
+        %t = tt.trans %d {order = array<i32: 1, 0>} : tensor<32x32xf32> -> tensor<32x32xf32>
+        tt.store %dst, %t : tensor<32x32x!tt.ptr<f32>>
+        return
+      }
+    }
+  )mlir";
+
+  auto check = [&](llvm::StringRef before, llvm::StringRef after) {
+    std::string ir = plain.str();
+    bool accepted = before.empty();
+    if (!accepted)
+      ir.replace(ir.find(before.str()), before.size(), after.str());
+    mlir::MLIRContext context;
+    mlir::OwningOpRef<mlir::ModuleOp> mod;
+    StagePartition part;
+    ASSERT_NO_FATAL_FAILURE(analyzeSingleStageFromIR(ir, context, mod, part));
+    const auto &work = part.stages.front().workload;
+    ASSERT_EQ(work.transposeWorkloads.size(), 1u);
+    const auto &tw = work.transposeWorkloads.front();
+    EXPECT_EQ(tw.owner, accepted ? TransposeOwner::FixpipeGM
+                                 : TransposeOwner::Materialized);
+    auto profile = makeTransposeProfile();
+    for (bool verified : {true, false}) {
+      for (auto mode : {StageMode::SIMD, StageMode::SIMT}) {
+        auto price = evaluateTransposeWorkload(
+            tw, mode == StageMode::SIMD ? profile.simd : profile.simt, mode,
+            verified);
+        bool absorbed = accepted && verified && mode == StageMode::SIMD;
+        EXPECT_EQ(price.pricingMode == TransposePricingMode::FixpipeGMAbsorbed,
+                  absorbed);
+        EXPECT_EQ(price.tTransposeSystemCycles == 0, absorbed);
+        EXPECT_EQ(price.issueWorkElements == 0, absorbed);
+      }
+    }
+  };
+  check("", "");
+  check("dense<0.0>", "dense<-0.0>");
+  check("dense<0.0>", "dense<1.0>");
+  check("%b, %zero", "%b, %bias");
+  check("dense<32>", "dense<64>");
+  check("tt.store %dst, %t", "tt.store %dst, %t, %mask");
+  check("%t = tt.trans", "%other = arith.negf %d : tensor<32x32xf32>\n"
+                         "        %t = tt.trans");
+  check("tt.store %dst", "%other = arith.negf %t : tensor<32x32xf32>\n"
+                         "        tt.store %dst");
+}
+
+TEST(TransposeCostModelTest, FixpipeEnforcesTileAlignmentAndElementLimit) {
+  auto checkShape = [](int64_t m, int64_t n, bool expected) {
+    SCOPED_TRACE(std::to_string(m) + "x" + std::to_string(n));
+    std::string ir =
+        R"mlir(
+      module {
+        func.func @kernel(%p: !tt.ptr<f32>, %a: tensor<)mlir" +
+        std::to_string(m) + R"mlir(x32xf16>,
+                          %b: tensor<32x)mlir" +
+        std::to_string(n) + R"mlir(xf16>) {
+          %zero = arith.constant dense<0.0> : tensor<)mlir" +
+        std::to_string(m) + "x" + std::to_string(n) + R"mlir(xf32>
+          %pitch = arith.constant dense<)mlir" +
+        std::to_string(m) + R"mlir(> : tensor<)mlir" + std::to_string(n) +
+        R"mlir(x1xi32>
+          %rn = tt.make_range {start = 0 : i32, end = )mlir" +
+        std::to_string(n) + R"mlir( : i32} : tensor<)mlir" + std::to_string(n) +
+        R"mlir(xi32>
+          %rm = tt.make_range {start = 0 : i32, end = )mlir" +
+        std::to_string(m) + R"mlir( : i32} : tensor<)mlir" + std::to_string(m) +
+        R"mlir(xi32>
+          %r = tt.expand_dims %rn {axis = 1 : i32} : tensor<)mlir" +
+        std::to_string(n) + R"mlir(xi32> -> tensor<)mlir" + std::to_string(n) +
+        R"mlir(x1xi32>
+          %c = tt.expand_dims %rm {axis = 0 : i32} : tensor<)mlir" +
+        std::to_string(m) + R"mlir(xi32> -> tensor<1x)mlir" +
+        std::to_string(m) + R"mlir(xi32>
+          %offset = arith.muli %r, %pitch : tensor<)mlir" +
+        std::to_string(n) + R"mlir(x1xi32>
+          %base = tt.splat %p : !tt.ptr<f32> -> tensor<)mlir" +
+        std::to_string(n) + R"mlir(x1x!tt.ptr<f32>>
+          %rp = tt.addptr %base, %offset : tensor<)mlir" +
+        std::to_string(n) + R"mlir(x1x!tt.ptr<f32>>, tensor<)mlir" +
+        std::to_string(n) + R"mlir(x1xi32>
+          %ptr = tt.broadcast %rp : tensor<)mlir" +
+        std::to_string(n) + R"mlir(x1x!tt.ptr<f32>> -> tensor<)mlir" +
+        std::to_string(n) + "x" + std::to_string(m) +
+        R"mlir(x!tt.ptr<f32>>
+          %col = tt.broadcast %c : tensor<1x)mlir" +
+        std::to_string(m) + R"mlir(xi32> -> tensor<)mlir" + std::to_string(n) +
+        "x" + std::to_string(m) + R"mlir(xi32>
+          %dst = tt.addptr %ptr, %col : tensor<)mlir" +
+        std::to_string(n) + "x" + std::to_string(m) +
+        R"mlir(x!tt.ptr<f32>>, tensor<)mlir" + std::to_string(n) + "x" +
+        std::to_string(m) + R"mlir(xi32>
+          %d = tt.dot %a, %b, %zero : tensor<)mlir" +
+        std::to_string(m) + R"mlir(x32xf16> * tensor<32x)mlir" +
+        std::to_string(n) + R"mlir(xf16> -> tensor<)mlir" + std::to_string(m) +
+        "x" + std::to_string(n) + R"mlir(xf32>
+          %t = tt.trans %d {order = array<i32: 1, 0>} : tensor<)mlir" +
+        std::to_string(m) + "x" + std::to_string(n) +
+        R"mlir(xf32> -> tensor<)mlir" + std::to_string(n) + "x" +
+        std::to_string(m) + R"mlir(xf32>
+          tt.store %dst, %t : tensor<)mlir" +
+        std::to_string(n) + "x" + std::to_string(m) +
+        R"mlir(x!tt.ptr<f32>>
+          return
+        }
+      }
+    )mlir";
+    mlir::MLIRContext context;
+    mlir::OwningOpRef<mlir::ModuleOp> mod;
+    StagePartition part;
+    ASSERT_NO_FATAL_FAILURE(analyzeSingleStageFromIR(ir, context, mod, part));
+    const auto &work = part.stages.front().workload;
+    ASSERT_EQ(work.transposeWorkloads.size(), 1u);
+    EXPECT_EQ(work.transposeWorkloads.front().owner,
+              expected ? TransposeOwner::FixpipeGM
+                       : TransposeOwner::Materialized);
+  };
+  checkShape(32, 32, true);
+  checkShape(64, 32, true);
+  checkShape(128, 64, true);
+  checkShape(64, 128, true);
+  checkShape(16, 32, false);
+  checkShape(48, 32, false);
+  checkShape(96, 96, false);
+  checkShape(128, 128, false);
+  checkShape(256, 32, false);
+}
+
+TEST(
+    TransposeCostModelTest,
+    FixpipePlainCubeBodyAcceptsAutoBlockifyAndInputTransRejectsVectorAndKLoop) {
+  // Positive: AutoBlockify v1 loop with simultaneous A, B, and Fixpipe output
+  // transposes (all three absorbed on verified SIMD).
+  {
+    mlir::MLIRContext context;
+    mlir::OwningOpRef<mlir::ModuleOp> mod;
+    StagePartition part;
+    ASSERT_NO_FATAL_FAILURE(partitionWithLocalSimtLoop(R"mlir(
+      module {
+        tt.func public @kernel(%pa: tensor<32x32x!tt.ptr<f16>>,
+                               %pb: tensor<32x32x!tt.ptr<f16>>,
+                               %pd: !tt.ptr<f32>)
+            attributes {ta.auto_blockify_v1, ta.auto_blockify_v1.superblock_factor = 1 : i32} {
+          %c0 = arith.constant 0 : i32
+          %c1 = arith.constant 1 : i32
+          %c4 = arith.constant 4 : i32
+          scf.for %iv = %c0 to %c4 step %c1 : i32 {
+            %zero = arith.constant dense<0.0> : tensor<32x32xf32>
+            %pitch = arith.constant dense<32> : tensor<32x1xi32>
+            %i = tt.make_range {start = 0 : i32, end = 32 : i32} : tensor<32xi32>
+            %r = tt.expand_dims %i {axis = 1 : i32} : tensor<32xi32> -> tensor<32x1xi32>
+            %c = tt.expand_dims %i {axis = 0 : i32} : tensor<32xi32> -> tensor<1x32xi32>
+            %off = arith.muli %r, %pitch : tensor<32x1xi32>
+            %base = tt.splat %pd : !tt.ptr<f32> -> tensor<32x1x!tt.ptr<f32>>
+            %rp = tt.addptr %base, %off : tensor<32x1x!tt.ptr<f32>>, tensor<32x1xi32>
+            %ptr = tt.broadcast %rp : tensor<32x1x!tt.ptr<f32>> -> tensor<32x32x!tt.ptr<f32>>
+            %col = tt.broadcast %c : tensor<1x32xi32> -> tensor<32x32xi32>
+            %dst = tt.addptr %ptr, %col : tensor<32x32x!tt.ptr<f32>>, tensor<32x32xi32>
+            %a = tt.load %pa : tensor<32x32x!tt.ptr<f16>>
+            %b = tt.load %pb : tensor<32x32x!tt.ptr<f16>>
+            %at = tt.trans %a {order = array<i32: 1, 0>} : tensor<32x32xf16> -> tensor<32x32xf16>
+            %bt = tt.trans %b {order = array<i32: 1, 0>} : tensor<32x32xf16> -> tensor<32x32xf16>
+            %d = tt.dot %at, %bt, %zero : tensor<32x32xf16> * tensor<32x32xf16> -> tensor<32x32xf32>
+            %dt = tt.trans %d {order = array<i32: 1, 0>} : tensor<32x32xf32> -> tensor<32x32xf32>
+            tt.store %dst, %dt : tensor<32x32x!tt.ptr<f32>>
+          } {ta.auto_blockify_v1.loop, ta.auto_blockify_v1.schedule, ta.auto_blockify_v1.superblock_factor = 1 : i32}
+          tt.return
+        }
+      }
+    )mlir",
+                                                       context, mod, false,
+                                                       part));
+    bool sawLhs = false, sawRhs = false, sawFixpipe = false;
+    for (const LogicalStage &st : part.stages) {
+      for (const TransposeWorkload &tw : st.workload.transposeWorkloads) {
+        if (tw.owner == TransposeOwner::DotLhs)
+          sawLhs = true;
+        if (tw.owner == TransposeOwner::DotRhs)
+          sawRhs = true;
+        if (tw.owner == TransposeOwner::FixpipeGM)
+          sawFixpipe = true;
+      }
+    }
+    EXPECT_TRUE(sawLhs);
+    EXPECT_TRUE(sawRhs);
+    EXPECT_TRUE(sawFixpipe);
+    auto table = StageCostEvaluator().evaluate(part, makeTransposeProfile());
+    ASSERT_TRUE(static_cast<bool>(table)) << llvm::toString(table.takeError());
+    for (const LogicalStageCost &st : table->stages) {
+      if (const StageImplementationCost *simd =
+              findImpl(*table, StageMode::SIMD, st.id))
+        EXPECT_DOUBLE_EQ(simd->resources.transpose, 0.0);
+    }
+  }
+
+  // Negatives: K-loop epilogue, post-trans cast, pointwise addf in body, and
+  // masked load in body must all stay Materialized.
+  auto checkFixpipeRefused = [](llvm::StringRef label, llvm::StringRef ir) {
+    SCOPED_TRACE(label.str());
+    mlir::MLIRContext context;
+    mlir::OwningOpRef<mlir::ModuleOp> mod;
+    StagePartition part;
+    ASSERT_NO_FATAL_FAILURE(analyzeSingleStageFromIR(ir, context, mod, part));
+    ASSERT_EQ(part.stages.front().workload.transposeWorkloads.size(), 1u);
+    EXPECT_EQ(part.stages.front().workload.transposeWorkloads.front().owner,
+              TransposeOwner::Materialized);
+  };
+  checkFixpipeRefused("k_loop_accumulated_epilogue", R"mlir(
+    module {
+      func.func @kernel(%p: !tt.ptr<f32>, %a: tensor<32x32xf16>,
+                        %b: tensor<32x32xf16>) {
+        %c0 = arith.constant 0 : index
+        %c1 = arith.constant 1 : index
+        %c4 = arith.constant 4 : index
+        %zero = arith.constant dense<0.0> : tensor<32x32xf32>
+        %pitch = arith.constant dense<32> : tensor<32x1xi32>
+        %i = tt.make_range {start = 0 : i32, end = 32 : i32} : tensor<32xi32>
+        %r = tt.expand_dims %i {axis = 1 : i32} : tensor<32xi32> -> tensor<32x1xi32>
+        %c = tt.expand_dims %i {axis = 0 : i32} : tensor<32xi32> -> tensor<1x32xi32>
+        %off = arith.muli %r, %pitch : tensor<32x1xi32>
+        %base = tt.splat %p : !tt.ptr<f32> -> tensor<32x1x!tt.ptr<f32>>
+        %rp = tt.addptr %base, %off : tensor<32x1x!tt.ptr<f32>>, tensor<32x1xi32>
+        %ptr = tt.broadcast %rp : tensor<32x1x!tt.ptr<f32>> -> tensor<32x32x!tt.ptr<f32>>
+        %col = tt.broadcast %c : tensor<1x32xi32> -> tensor<32x32xi32>
+        %dst = tt.addptr %ptr, %col : tensor<32x32x!tt.ptr<f32>>, tensor<32x32xi32>
+        %acc = scf.for %iv = %c0 to %c4 step %c1 iter_args(%cur = %zero) -> (tensor<32x32xf32>) {
+          %next = tt.dot %a, %b, %cur : tensor<32x32xf16> * tensor<32x32xf16> -> tensor<32x32xf32>
+          scf.yield %next : tensor<32x32xf32>
+        }
+        %t = tt.trans %acc {order = array<i32: 1, 0>} : tensor<32x32xf32> -> tensor<32x32xf32>
+        tt.store %dst, %t : tensor<32x32x!tt.ptr<f32>>
+        return
+      }
+    }
+  )mlir");
+  checkFixpipeRefused("post_trans_cast", R"mlir(
+    module {
+      func.func @kernel(%p: !tt.ptr<f16>, %a: tensor<32x32xf16>,
+                        %b: tensor<32x32xf16>) {
+        %zero = arith.constant dense<0.0> : tensor<32x32xf32>
+        %pitch = arith.constant dense<32> : tensor<32x1xi32>
+        %i = tt.make_range {start = 0 : i32, end = 32 : i32} : tensor<32xi32>
+        %r = tt.expand_dims %i {axis = 1 : i32} : tensor<32xi32> -> tensor<32x1xi32>
+        %c = tt.expand_dims %i {axis = 0 : i32} : tensor<32xi32> -> tensor<1x32xi32>
+        %off = arith.muli %r, %pitch : tensor<32x1xi32>
+        %base = tt.splat %p : !tt.ptr<f16> -> tensor<32x1x!tt.ptr<f16>>
+        %rp = tt.addptr %base, %off : tensor<32x1x!tt.ptr<f16>>, tensor<32x1xi32>
+        %ptr = tt.broadcast %rp : tensor<32x1x!tt.ptr<f16>> -> tensor<32x32x!tt.ptr<f16>>
+        %col = tt.broadcast %c : tensor<1x32xi32> -> tensor<32x32xi32>
+        %dst = tt.addptr %ptr, %col : tensor<32x32x!tt.ptr<f16>>, tensor<32x32xi32>
+        %d = tt.dot %a, %b, %zero : tensor<32x32xf16> * tensor<32x32xf16> -> tensor<32x32xf32>
+        %t = tt.trans %d {order = array<i32: 1, 0>} : tensor<32x32xf32> -> tensor<32x32xf32>
+        %narrow = arith.truncf %t : tensor<32x32xf32> to tensor<32x32xf16>
+        tt.store %dst, %narrow : tensor<32x32x!tt.ptr<f16>>
+        return
+      }
+    }
+  )mlir");
+  checkFixpipeRefused("extra_vector_addf_in_body", R"mlir(
+    module {
+      func.func @kernel(%p: !tt.ptr<f32>, %a: tensor<32x32xf16>,
+                        %b: tensor<32x32xf16>, %v: tensor<32x32xf32>) {
+        %zero = arith.constant dense<0.0> : tensor<32x32xf32>
+        %pitch = arith.constant dense<32> : tensor<32x1xi32>
+        %i = tt.make_range {start = 0 : i32, end = 32 : i32} : tensor<32xi32>
+        %r = tt.expand_dims %i {axis = 1 : i32} : tensor<32xi32> -> tensor<32x1xi32>
+        %c = tt.expand_dims %i {axis = 0 : i32} : tensor<32xi32> -> tensor<1x32xi32>
+        %off = arith.muli %r, %pitch : tensor<32x1xi32>
+        %base = tt.splat %p : !tt.ptr<f32> -> tensor<32x1x!tt.ptr<f32>>
+        %rp = tt.addptr %base, %off : tensor<32x1x!tt.ptr<f32>>, tensor<32x1xi32>
+        %ptr = tt.broadcast %rp : tensor<32x1x!tt.ptr<f32>> -> tensor<32x32x!tt.ptr<f32>>
+        %col = tt.broadcast %c : tensor<1x32xi32> -> tensor<32x32xi32>
+        %dst = tt.addptr %ptr, %col : tensor<32x32x!tt.ptr<f32>>, tensor<32x32xi32>
+        %side = arith.addf %v, %zero : tensor<32x32xf32>
+        %d = tt.dot %a, %b, %zero : tensor<32x32xf16> * tensor<32x32xf16> -> tensor<32x32xf32>
+        %t = tt.trans %d {order = array<i32: 1, 0>} : tensor<32x32xf32> -> tensor<32x32xf32>
+        tt.store %dst, %t : tensor<32x32x!tt.ptr<f32>>
+        return
+      }
+    }
+  )mlir");
+  checkFixpipeRefused("masked_load_in_body", R"mlir(
+    module {
+      func.func @kernel(%p: !tt.ptr<f32>, %pa: tensor<32x32x!tt.ptr<f16>>,
+                        %m: tensor<32x32xi1>, %b: tensor<32x32xf16>) {
+        %zero = arith.constant dense<0.0> : tensor<32x32xf32>
+        %pitch = arith.constant dense<32> : tensor<32x1xi32>
+        %i = tt.make_range {start = 0 : i32, end = 32 : i32} : tensor<32xi32>
+        %r = tt.expand_dims %i {axis = 1 : i32} : tensor<32xi32> -> tensor<32x1xi32>
+        %c = tt.expand_dims %i {axis = 0 : i32} : tensor<32xi32> -> tensor<1x32xi32>
+        %off = arith.muli %r, %pitch : tensor<32x1xi32>
+        %base = tt.splat %p : !tt.ptr<f32> -> tensor<32x1x!tt.ptr<f32>>
+        %rp = tt.addptr %base, %off : tensor<32x1x!tt.ptr<f32>>, tensor<32x1xi32>
+        %ptr = tt.broadcast %rp : tensor<32x1x!tt.ptr<f32>> -> tensor<32x32x!tt.ptr<f32>>
+        %col = tt.broadcast %c : tensor<1x32xi32> -> tensor<32x32xi32>
+        %dst = tt.addptr %ptr, %col : tensor<32x32x!tt.ptr<f32>>, tensor<32x32xi32>
+        %a = tt.load %pa, %m : tensor<32x32x!tt.ptr<f16>>
+        %d = tt.dot %a, %b, %zero : tensor<32x32xf16> * tensor<32x32xf16> -> tensor<32x32xf32>
+        %t = tt.trans %d {order = array<i32: 1, 0>} : tensor<32x32xf32> -> tensor<32x32xf32>
+        tt.store %dst, %t : tensor<32x32x!tt.ptr<f32>>
+        return
+      }
+    }
+  )mlir");
+}
+
+TEST(TransposeCostModelTest, FixpipeCrossStageGuardChecksConsumerStage) {
+  constexpr llvm::StringLiteral kFixpipeIr = R"mlir(
+    module {
+      tt.func public @kernel(%pa: tensor<32x32x!tt.ptr<f16>>,
+                             %pb: tensor<32x64x!tt.ptr<f16>>,
+                             %p: !tt.ptr<f32>) {
+        %zero = arith.constant dense<0.0> : tensor<32x64xf32>
+        %pitch = arith.constant dense<32> : tensor<64x1xi32>
+        %i32 = tt.make_range {start = 0 : i32, end = 32 : i32} : tensor<32xi32>
+        %i64 = tt.make_range {start = 0 : i32, end = 64 : i32} : tensor<64xi32>
+        %r = tt.expand_dims %i64 {axis = 1 : i32} : tensor<64xi32> -> tensor<64x1xi32>
+        %c = tt.expand_dims %i32 {axis = 0 : i32} : tensor<32xi32> -> tensor<1x32xi32>
+        %off = arith.muli %r, %pitch : tensor<64x1xi32>
+        %base = tt.splat %p : !tt.ptr<f32> -> tensor<64x1x!tt.ptr<f32>>
+        %rp = tt.addptr %base, %off : tensor<64x1x!tt.ptr<f32>>, tensor<64x1xi32>
+        %ptr = tt.broadcast %rp : tensor<64x1x!tt.ptr<f32>> -> tensor<64x32x!tt.ptr<f32>>
+        %col = tt.broadcast %c : tensor<1x32xi32> -> tensor<64x32xi32>
+        %dst = tt.addptr %ptr, %col : tensor<64x32x!tt.ptr<f32>>, tensor<64x32xi32>
+        %a = tt.load %pa : tensor<32x32x!tt.ptr<f16>>
+        %b = tt.load %pb : tensor<32x64x!tt.ptr<f16>>
+        %d = tt.dot %a, %b, %zero : tensor<32x32xf16> * tensor<32x64xf16> -> tensor<32x64xf32>
+        %t = tt.trans %d {order = array<i32: 1, 0>} : tensor<32x64xf32> -> tensor<64x32xf32>
+        tt.store %dst, %t : tensor<64x32x!tt.ptr<f32>>
+        tt.return
+      }
+    }
+  )mlir";
+
+  for (bool anchorStoreLocalSimt : {false, true}) {
+    SCOPED_TRACE(anchorStoreLocalSimt ? "store_local_simt" : "store_simd");
+    mlir::MLIRContext context;
+    mlir::OwningOpRef<mlir::ModuleOp> mod;
+    ASSERT_NO_FATAL_FAILURE(parseTritonModule(kFixpipeIr, context, mod));
+    SimtAnchorPlan plan;
+    StagePartitionerOptions opts;
+    if (anchorStoreLocalSimt) {
+      mlir::Operation *storeOp = nullptr;
+      mod->walk([&](mlir::Operation *op) {
+        if (op->getName().getStringRef() == "tt.store")
+          storeOp = op;
+      });
+      ASSERT_NE(storeOp, nullptr);
+      SimtAnchorDescriptor anchor;
+      anchor.operation = storeOp;
+      anchor.scopeOperations.push_back(storeOp);
+      anchor.scopeInsertionPoint = storeOp;
+      anchor.kind = SimtAnchorKind::LoadedIndexDependentMemory;
+      anchor.lowerability.mixed = true;
+      anchor.materializable = true;
+      plan.anchors.push_back(anchor);
+      opts.scopeSuperblockMaterializable = true;
+    }
+    auto partOrErr = StagePartitioner().partition(*mod, plan, opts);
+    ASSERT_TRUE(static_cast<bool>(partOrErr))
+        << llvm::toString(partOrErr.takeError());
+    const LogicalStage *txStage = nullptr;
+    const LogicalStage *storeStage = nullptr;
+    for (const LogicalStage &st : partOrErr->stages) {
+      if (!st.workload.transposeWorkloads.empty())
+        txStage = &st;
+      if (st.workload.storeOperations > 0.0)
+        storeStage = &st;
+    }
+    ASSERT_NE(txStage, nullptr);
+    ASSERT_NE(storeStage, nullptr);
+    ASSERT_NE(txStage, storeStage);
+    EXPECT_EQ(storeStage->localSimtMaterializable, anchorStoreLocalSimt);
+    ASSERT_EQ(txStage->workload.transposeWorkloads.size(), 1u);
+    EXPECT_EQ(txStage->workload.transposeWorkloads.front().owner,
+              anchorStoreLocalSimt ? TransposeOwner::Materialized
+                                   : TransposeOwner::FixpipeGM);
+  }
+}
+
+TEST(TransposeCostModelTest,
+     RealEntryGatesFixpipeGmOnActualTargetWithoutCacheLeak) {
+  mlir::MLIRContext context;
+  mlir::OwningOpRef<mlir::ModuleOp> mod;
+  ASSERT_NO_FATAL_FAILURE(parseTritonModule(R"mlir(
+    module {
+      tt.func public @kernel(%pa: tensor<64x32x!tt.ptr<f16>>,
+                             %pb: tensor<32x128x!tt.ptr<f16>>,
+                             %p: !tt.ptr<f32>) {
+        %zero = arith.constant dense<0.0> : tensor<64x128xf32>
+        %pitch = arith.constant dense<64> : tensor<128x1xi32>
+        %i64 = tt.make_range {start = 0 : i32, end = 64 : i32} : tensor<64xi32>
+        %i128 = tt.make_range {start = 0 : i32, end = 128 : i32} : tensor<128xi32>
+        %r = tt.expand_dims %i128 {axis = 1 : i32} : tensor<128xi32> -> tensor<128x1xi32>
+        %c = tt.expand_dims %i64 {axis = 0 : i32} : tensor<64xi32> -> tensor<1x64xi32>
+        %off = arith.muli %r, %pitch : tensor<128x1xi32>
+        %base = tt.splat %p : !tt.ptr<f32> -> tensor<128x1x!tt.ptr<f32>>
+        %rp = tt.addptr %base, %off : tensor<128x1x!tt.ptr<f32>>, tensor<128x1xi32>
+        %ptr = tt.broadcast %rp : tensor<128x1x!tt.ptr<f32>> -> tensor<128x64x!tt.ptr<f32>>
+        %col = tt.broadcast %c : tensor<1x64xi32> -> tensor<128x64xi32>
+        %dst = tt.addptr %ptr, %col : tensor<128x64x!tt.ptr<f32>>, tensor<128x64xi32>
+        %a = tt.load %pa : tensor<64x32x!tt.ptr<f16>>
+        %b = tt.load %pb : tensor<32x128x!tt.ptr<f16>>
+        %d = tt.dot %a, %b, %zero : tensor<64x32xf16> * tensor<32x128xf16> -> tensor<64x128xf32>
+        %t = tt.trans %d {order = array<i32: 1, 0>} : tensor<64x128xf32> -> tensor<128x64xf32>
+        tt.store %dst, %t : tensor<128x64x!tt.ptr<f32>>
+        tt.return
+      }
+    }
+  )mlir",
+                                            context, mod));
+
+  auto makeOpts = [](llvm::StringRef actualTarget) {
+    SimdSimtCostModelOptions opts;
+    opts.profilePath = TRITON_ASCEND_950PR_SIMD_SIMT_TEST_PROFILE_PATH;
+    opts.actualTarget = actualTarget.str();
+    opts.numWarps = 4;
+    opts.compileOn91095 = true;
+    opts.logicalProgramCountHint = 112;
+    opts.physicalVectorCoreCountHint = 56;
+    opts.physicalAiCoreCountHint = 28;
+    return opts;
+  };
+  auto findSimdTx =
+      [](const SimdSimtCostReport &report) -> const StageImplementationCost * {
+    for (const LogicalStageCost &st : report.stageModel.stages) {
+      if (st.workload.transposeWorkloads.empty())
+        continue;
+      for (const StageImplementationCost &impl : st.implementations)
+        if (impl.implementation.mode == StageMode::SIMD &&
+            !impl.implementation.localScope &&
+            impl.implementation.superblockFactor == 1)
+          return &impl;
+    }
+    return nullptr;
+  };
+
+  auto first = analyzeSimdSimtCandidates(*mod, makeOpts("Ascend950PR_9579"));
+  auto empty = analyzeSimdSimtCandidates(*mod, makeOpts(""));
+  auto second = analyzeSimdSimtCandidates(*mod, makeOpts("Ascend950PR_9579"));
+  auto unverified =
+      analyzeSimdSimtCandidates(*mod, makeOpts("Ascend950PR_9589"));
+  ASSERT_TRUE(static_cast<bool>(first)) << llvm::toString(first.takeError());
+  ASSERT_TRUE(static_cast<bool>(empty)) << llvm::toString(empty.takeError());
+  ASSERT_TRUE(static_cast<bool>(second)) << llvm::toString(second.takeError());
+  ASSERT_TRUE(static_cast<bool>(unverified))
+      << llvm::toString(unverified.takeError());
+
+  const StageImplementationCost *firstSimd = findSimdTx(*first);
+  const StageImplementationCost *emptySimd = findSimdTx(*empty);
+  const StageImplementationCost *secondSimd = findSimdTx(*second);
+  const StageImplementationCost *unverifiedSimd = findSimdTx(*unverified);
+  ASSERT_NE(firstSimd, nullptr);
+  ASSERT_NE(emptySimd, nullptr);
+  ASSERT_NE(secondSimd, nullptr);
+  ASSERT_NE(unverifiedSimd, nullptr);
+
+  EXPECT_DOUBLE_EQ(firstSimd->resources.transpose, 0.0);
+  EXPECT_NE(firstSimd->formulaEvidence.find("transpose:fixpipe_gm_absorbed"),
+            std::string::npos)
+      << firstSimd->formulaEvidence;
+  EXPECT_LT(first->candidateElapsedCosts.allSimd,
+            first->candidateElapsedCosts.allSimtOnly);
+
+  EXPECT_GT(emptySimd->resources.transpose, 0.0);
+  EXPECT_GT(empty->candidateElapsedCosts.allSimd,
+            first->candidateElapsedCosts.allSimd);
+  EXPECT_DOUBLE_EQ(unverifiedSimd->resources.transpose,
+                   emptySimd->resources.transpose);
+  EXPECT_DOUBLE_EQ(secondSimd->resources.transpose, 0.0);
+  EXPECT_DOUBLE_EQ(second->candidateElapsedCosts.allSimd,
+                   first->candidateElapsedCosts.allSimd);
 }
 
 TEST(TransposeCostModelTest, NegativeGuardrailsRejectUnsafeAbsorption) {
@@ -470,7 +1395,8 @@ TEST(TransposeCostModelTest, NegativeGuardrailsRejectUnsafeAbsorption) {
         analyzeSingleStageFromIR(ir, context, mod, partition));
     const auto &work = partition.stages.front().workload;
     ASSERT_EQ(work.transposeWorkloads.size(), 1u);
-    EXPECT_FALSE(work.transposeWorkloads.front().directSimdCubeDotRhsOnly);
+    EXPECT_EQ(work.transposeWorkloads.front().owner,
+              TransposeOwner::Materialized);
 
     auto table =
         StageCostEvaluator().evaluate(partition, makeTransposeProfile());
@@ -522,12 +1448,29 @@ TEST(TransposeCostModelTest, NegativeGuardrailsRejectUnsafeAbsorption) {
     }
   )mlir");
 
-  checkRefused("unverified_lhs_dot_operand", R"mlir(
+  checkRefused("conditional_capture", R"mlir(
     module {
-      func.func @kernel(%q: tensor<128x16xbf16>, %k: tensor<128x128xbf16>,
-                        %acc: tensor<16x128xf32>) {
-        %qt = tt.trans %q {order = array<i32: 1, 0>} : tensor<128x16xbf16> -> tensor<16x128xbf16>
-        %out = tt.dot %qt, %k, %acc : tensor<16x128xbf16> * tensor<128x128xbf16> -> tensor<16x128xf32>
+      func.func @kernel(%a: tensor<32x32xf16>, %acc: tensor<32x32xf32>, %c: i1) {
+        %t = tt.trans %a {order = array<i32: 1, 0>} : tensor<32x32xf16> -> tensor<32x32xf16>
+        scf.if %c {
+          %x = tt.dot %t, %a, %acc : tensor<32x32xf16> * tensor<32x32xf16> -> tensor<32x32xf32>
+        }
+        return
+      }
+    }
+  )mlir");
+
+  checkRefused("loop_carried_input", R"mlir(
+    module {
+      func.func @kernel(%a: tensor<32x32xf16>, %acc: tensor<32x32xf32>) {
+        %c0 = arith.constant 0 : index
+        %c1 = arith.constant 1 : index
+        %c4 = arith.constant 4 : index
+        %t = tt.trans %a {order = array<i32: 1, 0>} : tensor<32x32xf16> -> tensor<32x32xf16>
+        %r = scf.for %i = %c0 to %c4 step %c1 iter_args(%v = %t) -> (tensor<32x32xf16>) {
+          %x = tt.dot %v, %a, %acc : tensor<32x32xf16> * tensor<32x32xf16> -> tensor<32x32xf32>
+          scf.yield %a : tensor<32x32xf16>
+        }
         return
       }
     }
@@ -567,12 +1510,12 @@ TEST(TransposeCostModelTest, NegativeGuardrailsRejectUnsafeAbsorption) {
 }
 
 TEST(TransposeCostModelTest, UnknownOrNon950PrTargetRefusesCubeAbsorption) {
-  EXPECT_TRUE(isVerifiedSimdCubeDotRhsTarget("Ascend950PR_9579"));
+  EXPECT_TRUE(isVerifiedSimdCubeTransposeTarget("Ascend950PR_9579"));
   for (llvm::StringRef target :
        {"", "Ascend950PR/dav-c310", "Ascend950PR", "Ascend950PR_unknown",
         "Ascend950PR_9589", "Ascend910_95", "Ascend910_9589", "dav-c310",
         "Ascend950DT", "Ascend950DT_9582", "Ascend910B3", "test"})
-    EXPECT_FALSE(isVerifiedSimdCubeDotRhsTarget(target)) << target.str();
+    EXPECT_FALSE(isVerifiedSimdCubeTransposeTarget(target)) << target.str();
 
   mlir::MLIRContext context;
   mlir::OwningOpRef<mlir::ModuleOp> mod;
@@ -589,15 +1532,14 @@ TEST(TransposeCostModelTest, UnknownOrNon950PrTargetRefusesCubeAbsorption) {
   )mlir",
                                                    context, mod, partition));
   ASSERT_EQ(partition.stages.front().workload.transposeWorkloads.size(), 1u);
-  EXPECT_TRUE(partition.stages.front()
-                  .workload.transposeWorkloads.front()
-                  .directSimdCubeDotRhsOnly);
+  EXPECT_EQ(partition.stages.front().workload.transposeWorkloads.front().owner,
+            TransposeOwner::DotRhs);
 
   for (llvm::StringRef profileTarget : {"Ascend950PR/dav-c310", "Ascend950DT",
                                         "Ascend910B3", "unknown_target"}) {
     SCOPED_TRACE(profileTarget.str());
     HardwareProfile profile =
-        makeTransposeProfile(/*verifiedCubeDotRhsAbsorption=*/false);
+        makeTransposeProfile(/*verifiedCubeAbsorption=*/false);
     profile.target = profileTarget.str();
     auto table = StageCostEvaluator().evaluate(partition, profile);
     ASSERT_TRUE(static_cast<bool>(table)) << llvm::toString(table.takeError());
@@ -627,8 +1569,8 @@ TEST(TransposeCostModelTest, LoopHoistedDotRhsAbsorbedOnSimdAndGuardedOnSimt) {
   ASSERT_NE(txStage, nullptr);
   ASSERT_EQ(txStage->workload.transposeWorkloads.size(), 1u);
   EXPECT_EQ(txStage->workload.transposeWorkloads.front().logicalElements, 512);
-  EXPECT_TRUE(
-      txStage->workload.transposeWorkloads.front().directSimdCubeDotRhsOnly);
+  EXPECT_EQ(txStage->workload.transposeWorkloads.front().owner,
+            TransposeOwner::DotRhs);
 
   auto table = StageCostEvaluator().evaluate(part, makeTransposeProfile());
   ASSERT_TRUE(static_cast<bool>(table)) << llvm::toString(table.takeError());
@@ -668,8 +1610,8 @@ TEST(TransposeCostModelTest,
   ASSERT_NE(dotStage, nullptr);
   EXPECT_TRUE(dotStage->localSimtMaterializable);
   ASSERT_EQ(txStage->workload.transposeWorkloads.size(), 1u);
-  EXPECT_FALSE(
-      txStage->workload.transposeWorkloads.front().directSimdCubeDotRhsOnly);
+  EXPECT_EQ(txStage->workload.transposeWorkloads.front().owner,
+            TransposeOwner::Materialized);
 }
 
 TEST(TransposeCostModelTest,
@@ -734,7 +1676,7 @@ TEST(TransposeCostModelTest,
   int fallbackCount = 0;
   for (const TransposeWorkload &tw : txStage->workload.transposeWorkloads) {
     EXPECT_EQ(tw.logicalElements, 512);
-    if (tw.directSimdCubeDotRhsOnly)
+    if (tw.owner == TransposeOwner::DotRhs)
       ++absorbedCount;
     else
       ++fallbackCount;
@@ -746,7 +1688,7 @@ TEST(TransposeCostModelTest,
 TEST(TransposeCostModelTest, CrossStageGuardClearsReductionExternalWorkload) {
   // Stage containing both an ordinary `tt.reduce` and a cross-stage
   // `tt.trans` feeding a local-SIMT loop `tt.dot`: both `stage.workload` and
-  // `stage.reductionExternalWorkload` must clear `directSimdCubeDotRhsOnly`.
+  // `stage.reductionExternalWorkload` must restore materialized pricing.
   mlir::MLIRContext context;
   mlir::OwningOpRef<mlir::ModuleOp> mod;
   StagePartition part;
@@ -789,12 +1731,13 @@ TEST(TransposeCostModelTest, CrossStageGuardClearsReductionExternalWorkload) {
       txStage = &st;
   ASSERT_NE(txStage, nullptr);
   ASSERT_EQ(txStage->workload.transposeWorkloads.size(), 1u);
-  EXPECT_FALSE(
-      txStage->workload.transposeWorkloads.front().directSimdCubeDotRhsOnly);
+  EXPECT_EQ(txStage->workload.transposeWorkloads.front().owner,
+            TransposeOwner::Materialized);
   ASSERT_TRUE(txStage->reductionExternalWorkload.has_value());
   ASSERT_EQ(txStage->reductionExternalWorkload->transposeWorkloads.size(), 1u);
-  EXPECT_FALSE(txStage->reductionExternalWorkload->transposeWorkloads.front()
-                   .directSimdCubeDotRhsOnly);
+  EXPECT_EQ(
+      txStage->reductionExternalWorkload->transposeWorkloads.front().owner,
+      TransposeOwner::Materialized);
 }
 
 TEST(TransposeCostModelTest,
@@ -887,12 +1830,10 @@ TEST(TransposeCostModelTest,
                                                      context, matOnlyMod,
                                                      matOnlyPart));
     ASSERT_EQ(mixedPart.stages.front().workload.transposeWorkloads.size(), 2u);
-    EXPECT_TRUE(mixedPart.stages.front()
-                    .workload.transposeWorkloads[0]
-                    .directSimdCubeDotRhsOnly);
-    EXPECT_FALSE(mixedPart.stages.front()
-                     .workload.transposeWorkloads[1]
-                     .directSimdCubeDotRhsOnly);
+    EXPECT_EQ(mixedPart.stages.front().workload.transposeWorkloads[0].owner,
+              TransposeOwner::DotRhs);
+    EXPECT_EQ(mixedPart.stages.front().workload.transposeWorkloads[1].owner,
+              TransposeOwner::Materialized);
 
     auto mixedTable = StageCostEvaluator().evaluate(mixedPart, profile);
     auto matOnlyTable = StageCostEvaluator().evaluate(matOnlyPart, profile);
@@ -1075,6 +2016,51 @@ TEST(TransposeCostModelTest,
     EXPECT_NE(err.find("not compatible with actual target"), std::string::npos)
         << err;
   }
+}
+
+TEST(TransposeCostModelTest, AbsorbedDotLhsCoexistsWithMaterializedTranspose) {
+  mlir::MLIRContext context;
+  mlir::OwningOpRef<mlir::ModuleOp> mod;
+  StagePartition part;
+  ASSERT_NO_FATAL_FAILURE(analyzeSingleStageFromIR(R"mlir(
+    module {
+      func.func @kernel(%a: tensor<32x16xf16>, %b: tensor<32x32xf16>,
+                        %acc: tensor<16x32xf32>, %x: tensor<64x32xf32>,
+                        %ptr: tensor<32x64x!tt.ptr<f32>>) {
+        %at = tt.trans %a {order = array<i32: 1, 0>} : tensor<32x16xf16> -> tensor<16x32xf16>
+        %out = tt.dot %at, %b, %acc : tensor<16x32xf16> * tensor<32x32xf16> -> tensor<16x32xf32>
+        %xt = tt.trans %x {order = array<i32: 1, 0>} : tensor<64x32xf32> -> tensor<32x64xf32>
+        tt.store %ptr, %xt : tensor<32x64x!tt.ptr<f32>>
+        return
+      }
+    }
+  )mlir",
+                                                   context, mod, part));
+  auto &work = part.stages.front().workload;
+  ASSERT_EQ(work.transposeWorkloads.size(), 2u);
+  EXPECT_EQ(work.transposeWorkloads[0].owner, TransposeOwner::DotLhs);
+  EXPECT_EQ(work.transposeWorkloads[1].owner, TransposeOwner::Materialized);
+  auto table = StageCostEvaluator().evaluate(part, makeTransposeProfile());
+  ASSERT_TRUE(static_cast<bool>(table)) << llvm::toString(table.takeError());
+
+  const StageImplementationCost *simd = findImpl(*table, StageMode::SIMD);
+  const StageImplementationCost *simt = findImpl(*table, StageMode::SIMT);
+  ASSERT_NE(simd, nullptr);
+  ASSERT_NE(simt, nullptr);
+  EXPECT_TRUE(simd->resources.hasAbsorbedDotLhs);
+  EXPECT_TRUE(simd->resources.hasLegacyTransposeFallback);
+  EXPECT_NE(simd->formulaEvidence.find("transpose:cube_dot_lhs_absorbed"),
+            std::string::npos);
+  EXPECT_FALSE(simt->resources.hasAbsorbedDotLhs);
+  EXPECT_TRUE(simt->resources.hasLegacyTransposeFallback);
+
+  // SIMD absorbs the Dot input and still prices the separate 64x32 swap.
+  // SIMT prices both swaps at the test profile's materialization rate.
+  constexpr double materialized = 64.0 * 32 * 32;
+  constexpr double dotInput = 32.0 * 16 * 16;
+  EXPECT_NEAR(simd->resources.transpose, (materialized / 64.0) / 0.79375, 1e-6);
+  EXPECT_NEAR(simt->resources.transpose, (materialized + dotInput) / 50.8,
+              1e-6);
 }
 
 } // namespace

@@ -1062,40 +1062,166 @@ static bool isFoldedFlatAddressScaffolding(Operation *operation) {
   return proveFoldedFlatAddressUses(operation, visiting).valid;
 }
 
-static bool isDirectSimdCubeDotRhsTranspose(Operation *transOp,
-                                            RankedTensorType input,
-                                            llvm::ArrayRef<int32_t> order) {
-  if (!transOp || transOp->getNumResults() != 1 || !input ||
-      !input.hasStaticShape() || input.getRank() != 2)
+// For a validated permutation of plain TTIR tensors, removing singleton
+// dimensions must preserve the order of axis identities, not just extents.
+static bool movesOnlySingletonAxes(Operation *op, RankedTensorType input,
+                                   llvm::ArrayRef<int32_t> order) {
+  if (!input.hasStaticShape() || input.getEncoding() ||
+      op->getNumResults() != 1)
     return false;
-  if (order.size() != 2 || order[0] != 1 || order[1] != 0)
+  auto output = dyn_cast<RankedTensorType>(op->getResult(0).getType());
+  if (!output || output.getEncoding() || output.getRank() != input.getRank() ||
+      output.getElementType() != input.getElementType())
     return false;
-  // Verified Cube RHS absorption covers 16-bit floating-point inputs only;
-  // FP32 and other dtypes stay on conservative fallback.
-  const Type elemTy = input.getElementType();
-  if (!elemTy.isF16() && !elemTy.isBF16())
-    return false;
-  Region *transRegion = transOp->getParentRegion();
-  if (!transRegion)
-    return false;
-  Value result = transOp->getResult(0);
-  if (result.use_empty())
-    return false;
-  for (OpOperand &use : result.getUses()) {
-    Operation *consumer = use.getOwner();
-    if (!consumer)
+
+  int32_t last = -1;
+  for (auto [index, axis] : llvm::enumerate(order)) {
+    const int64_t extent = input.getDimSize(axis);
+    if (output.getDimSize(index) != extent)
       return false;
-    Region *consumerRegion = consumer->getParentRegion();
-    if (!consumerRegion || !transRegion->isAncestor(consumerRegion))
+    if (extent == 1)
+      continue;
+    if (axis <= last)
       return false;
-    // Restrict absorption strictly to plain `tt.dot` RHS (operand #1),
-    // excluding `tt.dot_scaled` without changing shared `isDotOperationName`.
-    if (consumer->getName().getStringRef() != "tt.dot")
-      return false;
-    if (use.getOperandNumber() != 1)
+    last = axis;
+  }
+  return true;
+}
+
+// A value captured directly by a for loop is invariant. Region arguments,
+// yields and conditional crossings do not prove the same def-use chain.
+static bool isDirectOrLoopInvariant(Operation *def, Operation *use) {
+  while (use->getBlock() != def->getBlock()) {
+    use = use->getParentOp();
+    if (!use || use->getName().getStringRef() != "scf.for")
       return false;
   }
   return true;
+}
+
+// Restrict the output fold to a direct Cube epilogue. TTIR does not carry
+// the final vector scope, so exclude user control flow, other stores and
+// vector work instead of inferring a GM Fixpipe from tt.store alone.
+static bool isPlainCubeBody(Operation *trans, Operation *dot,
+                            Operation *store) {
+  Block *body = trans->getBlock();
+  if (dot->getBlock() != body || store->getBlock() != body)
+    return false;
+  Operation *parent = body->getParentOp();
+  if (isa<scf::ForOp>(parent) && parent->hasAttr("ta.auto_blockify_v1.loop"))
+    parent = parent->getParentOp();
+  if (!isa<FunctionOpInterface>(parent))
+    return false;
+
+  for (Operation &op : *body) {
+    if (&op == trans || &op == dot || &op == store ||
+        op.hasTrait<OpTrait::IsTerminator>())
+      continue;
+    llvm::StringRef name = op.getName().getStringRef();
+    if (name == "tt.trans" && op.getNumResults() == 1 &&
+        llvm::all_of(op.getResult(0).getUsers(),
+                     [&](Operation *user) { return user == dot; }))
+      continue;
+    if (name == "tt.load" && op.getNumOperands() == 1)
+      continue;
+    if (!llvm::StringSwitch<bool>(name)
+             .Cases("tt.get_program_id", "tt.get_num_programs", true)
+             .Cases("tt.make_range", "tt.expand_dims", "tt.broadcast", true)
+             .Cases("tt.addptr", "tt.splat", "arith.constant", true)
+             .Cases("arith.addi", "arith.muli", "arith.divui", true)
+             .Cases("arith.remui", "arith.minui", "arith.ceildivui", true)
+             .Default(false))
+      return false;
+  }
+  return true;
+}
+
+static bool isDirectFixpipeStore(Operation *trans, RankedTensorType input) {
+  // Measured FP32 output tiles, aligned on both axes. Casts, tails and
+  // non-contiguous or indirect destinations retain independent pricing.
+  if (!input.getElementType().isF32() || input.getEncoding() ||
+      trans->getNumOperands() != 1 || input.getNumElements() > 8192 ||
+      !llvm::all_of(input.getShape(), [](int64_t extent) {
+        return extent >= 32 && extent <= 128 && extent % 32 == 0;
+      }))
+    return false;
+  Value value = trans->getOperand(0);
+  Operation *dot = value.getDefiningOp();
+  Value output = trans->getResult(0);
+  if (!dot || dot->getName().getStringRef() != "tt.dot" ||
+      dot->getNumOperands() != 3 || !value.hasOneUse() || !output.hasOneUse())
+    return false;
+  auto a = dyn_cast<RankedTensorType>(dot->getOperand(0).getType());
+  auto b = dyn_cast<RankedTensorType>(dot->getOperand(1).getType());
+  if (!a || !b || !a.hasStaticShape() || !b.hasStaticShape() ||
+      a.getRank() != 2 || b.getRank() != 2 || a.getEncoding() ||
+      b.getEncoding() || a.getElementType() != b.getElementType() ||
+      (!a.getElementType().isF16() && !a.getElementType().isBF16()))
+    return false;
+  auto init = dot->getOperand(2).getDefiningOp<arith::ConstantOp>();
+  if (!init)
+    return false;
+  auto values = dyn_cast<DenseFPElementsAttr>(init.getValue());
+  if (!values || !values.isSplat() ||
+      !values.getSplatValue<APFloat>().isPosZero())
+    return false;
+
+  Operation *store = *output.getUsers().begin();
+  if (store->getName().getStringRef() != "tt.store" ||
+      store->getNumOperands() != 2 || store->getOperand(1) != output ||
+      !isPlainCubeBody(trans, dot, store))
+    return false;
+  Value ptr = store->getOperand(0);
+  auto pointers = dyn_cast<RankedTensorType>(ptr.getType());
+  if (!pointers || pointers.getEncoding())
+    return false;
+  auto element = dyn_cast<triton::PointerType>(pointers.getElementType());
+  if (!element || element.getAddressSpace() != 1)
+    return false;
+  auto access = describeMemoryAccess(store, ptr, output.getType(), true);
+  return access.isFlatContiguous() && !access.addressDependsOnLoadedIndex &&
+         !access.addressHasNonAffineTensorComputation &&
+         !access.addressHasTensorControlFlowSelection;
+}
+
+static TransposeOwner classifyCubeTranspose(Operation *op,
+                                            RankedTensorType input,
+                                            llvm::ArrayRef<int32_t> order) {
+  constexpr auto fallback = TransposeOwner::Materialized;
+  if (op->getNumResults() != 1 || !input.hasStaticShape() ||
+      input.getRank() != 2 || order.size() != 2 || order[0] != 1 ||
+      order[1] != 0)
+    return fallback;
+
+  if (isDirectFixpipeStore(op, input))
+    return TransposeOwner::FixpipeGM;
+
+  Type element = input.getElementType();
+  if (!element.isF16() && !element.isBF16())
+    return fallback;
+
+  bool lhs = false, rhs = false;
+  for (OpOperand &use : op->getResult(0).getUses()) {
+    Operation *dot = use.getOwner();
+    if (dot->getName().getStringRef() != "tt.dot" ||
+        dot->getNumOperands() != 3 || use.getOperandNumber() > 1 ||
+        !isDirectOrLoopInvariant(op, dot))
+      return fallback;
+    if (use.getOperandNumber() == 0) {
+      auto b = dyn_cast<RankedTensorType>(dot->getOperand(1).getType());
+      auto acc = dyn_cast<RankedTensorType>(dot->getOperand(2).getType());
+      if (input.getEncoding() || !b || b.getEncoding() || !b.hasStaticShape() ||
+          b.getRank() != 2 || b.getElementType() != element || !acc ||
+          !acc.getElementType().isF32())
+        return fallback;
+      lhs = true;
+    } else {
+      rhs = true;
+    }
+  }
+  if (lhs)
+    return rhs ? TransposeOwner::DotBoth : TransposeOwner::DotLhs;
+  return rhs ? TransposeOwner::DotRhs : fallback;
 }
 
 static void accumulateOneOperation(
@@ -1315,8 +1441,9 @@ static void accumulateOneOperation(
           identity &= (dim == static_cast<int32_t>(indexed.index()));
         }
       }
-      // Identity permutations ([0], [0,1], [0,1,2], ...) perform no exchange.
-      if (identity)
+      if (identity ||
+          (validPermutation &&
+           movesOnlySingletonAxes(operation, input, orderAttr.asArrayRef())))
         return;
 
       TransposeWorkload transpose;
@@ -1339,8 +1466,8 @@ static void accumulateOneOperation(
         if (transpose.hasStaticGeometry &&
             (!disallowedCubeTransposes ||
              !disallowedCubeTransposes->contains(operation)))
-          transpose.directSimdCubeDotRhsOnly = isDirectSimdCubeDotRhsTranspose(
-              operation, input, transpose.order);
+          transpose.owner =
+              classifyCubeTranspose(operation, input, transpose.order);
       } else {
         // Dynamic shapes or unrecognized permutations retain logical element
         // fallback counts without inflating by an unknown innermost extent.
@@ -4358,15 +4485,15 @@ StagePartitioner::partition(ModuleOp module, const SimtAnchorPlan &anchorPlan,
     return std::move(error);
 
   // Guard cross-stage Mixed routes per transpose: a SIMD transpose stays
-  // Cube-absorbed only if every consuming `tt.dot` either lives in the same
-  // Stage or lives in a SIMD-legal Stage that cannot be materialized locally
+  // Cube-absorbed only if every partner lives in the same stage
+  // or in another SIMD-legal stage that cannot be materialized locally
   // as SIMT. Re-evaluating only affected stages keeps `workload`,
   // `reductionExternalWorkload`, and `reductionContributions` synchronized.
   auto hasAbsorbedTranspose = [](const LogicalStage &stage) {
     auto anyIn = [](const StageWorkload &work) {
       return llvm::any_of(work.transposeWorkloads,
                           [](const TransposeWorkload &tw) {
-                            return tw.directSimdCubeDotRhsOnly;
+                            return tw.owner != TransposeOwner::Materialized;
                           });
     };
     return anyIn(stage.workload) ||
@@ -4402,19 +4529,21 @@ StagePartitioner::partition(ModuleOp module, const SimtAnchorPlan &anchorPlan,
             return;
           auto input = dyn_cast<RankedTensorType>(op->getOperand(0).getType());
           auto orderAttr = op->getAttrOfType<DenseI32ArrayAttr>("order");
-          if (!input || !orderAttr ||
-              !isDirectSimdCubeDotRhsTranspose(op, input,
-                                               orderAttr.asArrayRef()))
+          if (!input || !orderAttr)
             return;
-          for (OpOperand &use : op->getResult(0).getUses()) {
-            const LogicalStage *consumerStage = lookupStage(use.getOwner());
-            if (!consumerStage || (consumerStage != &stage &&
-                                   (!consumerStage->simdLegal ||
-                                    consumerStage->localSimtMaterializable))) {
-              disallowedCubeTransposes.insert(op);
-              return;
-            }
-          }
+          auto owner = classifyCubeTranspose(op, input, orderAttr.asArrayRef());
+          if (owner == TransposeOwner::Materialized)
+            return;
+          auto safePartner = [&](Operation *partner) {
+            const LogicalStage *other = lookupStage(partner);
+            return other &&
+                   (other == &stage ||
+                    (other->simdLegal && !other->localSimtMaterializable));
+          };
+          if (!llvm::all_of(op->getResult(0).getUsers(), safePartner) ||
+              (owner == TransposeOwner::FixpipeGM &&
+               !safePartner(op->getOperand(0).getDefiningOp())))
+            disallowedCubeTransposes.insert(op);
         });
       }
       if (!disallowedCubeTransposes.empty()) {

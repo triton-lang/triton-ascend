@@ -93,6 +93,7 @@ class CcuContext:
 
     _INSTANCES: dict[int, "CcuContext"] = {}
     _PROG_COUNTER: int = 0
+    _NEXT_CTX_UID: int = 0
     # Inline SQE scalar-arg fast path threshold (keeps per-kernel XN register usage
     # well under the 256-register CCU limit; larger groups automatically stage
     # per-peer descriptors in NPU GM with O(1) CCU registers).
@@ -169,6 +170,8 @@ class CcuContext:
         # querying the raw stream drains torch_npu's async host OpCommand ring buffer
         # (EmptyTaskQueue) before returning the aclrtStream handle (unlike NoWait).
         self._flush_host_task_queue = getattr(torch_npu._C, "_npu_getCurrentRawStream", None)
+        CcuContext._NEXT_CTX_UID += 1
+        self._ctx_uid = CcuContext._NEXT_CTX_UID
         self._cache_generation = 0
         self.ext = load_ccu_ext()
         self._has_c_record_event = bool(getattr(self.ext, "has_record_event", lambda: False)())
@@ -402,13 +405,20 @@ class CcuContext:
             self._flush_host_task_queue(self.device_index)
         self.ext.launch(self.thread_handle, int(kernel_handle), args)
 
+    def _context_cache_key(self) -> int:
+        uid = getattr(self, "_ctx_uid", None)
+        return int(uid) if uid is not None else id(self)
+
     def tensor_ptr_and_token(self, tensor: torch.Tensor) -> tuple[int, int]:
         if not tensor.is_npu:
             raise TypeError("CCU requires NPU tensors")
         ptr = int(tensor.data_ptr())
-        cached_tok = getattr(tensor, "_ccu_local_tok", None)
-        if cached_tok is not None and cached_tok[0] == ptr and cached_tok[1] == self._cache_generation:
-            return ptr, cached_tok[2]
+        ctx_key = self._context_cache_key()
+        tok_map = getattr(tensor, "_ccu_ctx_local_tok", None)
+        if isinstance(tok_map, dict):
+            cached_tok = tok_map.get(ctx_key)
+            if cached_tok is not None and cached_tok[0] == ptr and cached_tok[1] == self._cache_generation:
+                return ptr, cached_tok[2]
         storage = tensor.untyped_storage()
         base_ptr = int(storage.data_ptr())
         total_bytes = int(storage.nbytes())
@@ -416,7 +426,10 @@ class CcuContext:
             return ptr, 0
         tok = int(self.ext.get_mem_token(base_ptr, total_bytes, True))
         try:
-            setattr(tensor, "_ccu_local_tok", (ptr, self._cache_generation, tok))
+            if not isinstance(tok_map, dict):
+                tok_map = {}
+                setattr(tensor, "_ccu_ctx_local_tok", tok_map)
+            tok_map[ctx_key] = (ptr, self._cache_generation, tok)
         except AttributeError:
             pass
         return ptr, tok
@@ -427,33 +440,42 @@ class CcuContext:
         cache: bool = True,
         *,
         collective_register: bool = False,
+        force_exchange: bool = False,
     ) -> list[tuple[int, int]]:
         """Exchange ``(data_ptr, mem_token)`` across all ranks in ``parent_group``.
 
-        To prevent an asymmetric single-rank cache hit from skipping ``all_gather_object``
-        while another rank replaces its output buffer, zero-communication cache hits are
-        enabled ONLY for buffers that were **collectively registered** across all ranks
-        via :meth:`register_buffer` (or internal collective :meth:`get_workspace` buffers).
-        Unregistered ad-hoc user tensors always exchange ``(ptr, tok)`` collectively across
-        ranks in lockstep.
+        Zero-communication cache hits are scoped **per** :class:`CcuContext` and enabled ONLY
+        for buffers collectively registered on *this* context via :meth:`register_buffer` (or
+        internal collective :meth:`get_workspace` allocations). Explicit :meth:`register_buffer`
+        calls always force a collective exchange so replacing a buffer on one rank and
+        re-registering across all ranks never causes asymmetric cache hits or deadlocks, and
+        registering a shared tensor on a subgroup never perturbs the ``WORLD`` cache.
         """
-        is_collective_buf = collective_register or bool(getattr(tensor, "_ccu_is_collective_buf", False))
-        if cache and is_collective_buf:
-            attached = getattr(tensor, "_ccu_peer_handles", None)
-            if (attached is not None and len(attached) == 5 and attached[2] == id(self)
-                    and attached[3] == self._cache_generation):
+        ctx_key = self._context_cache_key()
+        col_ctxs = getattr(tensor, "_ccu_collective_ctxs", None)
+        is_collective_buf = collective_register or (isinstance(col_ctxs, set) and ctx_key in col_ctxs)
+        ctx_handles = getattr(tensor, "_ccu_ctx_peer_handles", None)
+        if cache and is_collective_buf and not force_exchange and isinstance(ctx_handles, dict):
+            attached = ctx_handles.get(ctx_key)
+            if attached is not None and len(attached) == 4 and attached[2] == self._cache_generation:
                 ptr = int(tensor.data_ptr())
                 nbytes = int(tensor.numel() * tensor.element_size())
                 if attached[0] == ptr and attached[1] == nbytes:
-                    return attached[4]
+                    return attached[3]
         ptr, tok = self.tensor_ptr_and_token(tensor)
         nbytes = int(tensor.numel() * tensor.element_size())
         gathered: list[tuple[int, int]] = [(0, 0)] * self.world_size
         dist.all_gather_object(gathered, (ptr, tok), group=self.parent_group)
         if cache and is_collective_buf:
             try:
-                setattr(tensor, "_ccu_is_collective_buf", True)
-                setattr(tensor, "_ccu_peer_handles", (ptr, nbytes, id(self), self._cache_generation, gathered))
+                if not isinstance(col_ctxs, set):
+                    col_ctxs = set()
+                    setattr(tensor, "_ccu_collective_ctxs", col_ctxs)
+                col_ctxs.add(ctx_key)
+                if not isinstance(ctx_handles, dict):
+                    ctx_handles = {}
+                    setattr(tensor, "_ccu_ctx_peer_handles", ctx_handles)
+                ctx_handles[ctx_key] = (ptr, nbytes, self._cache_generation, gathered)
             except AttributeError:
                 pass
         return gathered
@@ -462,10 +484,10 @@ class CcuContext:
         """Collectively pre-register a persistent destination buffer across all ranks in ``parent_group``.
 
         All ranks in the group MUST call ``register_buffer`` together (and call it again
-        together whenever any rank replaces that buffer). Once registered, passing ``tensor``
-        to destination-passing CCU collectives takes the zero-host-communication fast path.
+        together whenever any rank replaces that buffer). Explicit registration always
+        performs a fresh collective handle exchange before updating this context's cache.
         """
-        handles = self.exchange_tensor_handles(tensor, cache=True, collective_register=True)
+        handles = self.exchange_tensor_handles(tensor, cache=True, collective_register=True, force_exchange=True)
         self._named_buffers[name] = (tensor, handles)
         return handles
 
@@ -482,7 +504,7 @@ class CcuContext:
         buf = self._workspaces.get(key)
         if buf is None:
             buf = torch.empty(shape, dtype=dtype, device=self.device)
-            setattr(buf, "_ccu_is_collective_buf", True)
+            setattr(buf, "_ccu_collective_ctxs", {self._context_cache_key()})
             setattr(buf, "_ccu_ws_event", torch.npu.Event())
             setattr(buf, "_ccu_ws_last_stream", 0)
             self._workspaces[key] = buf

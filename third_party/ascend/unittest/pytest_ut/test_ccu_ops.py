@@ -212,6 +212,7 @@ assert not ({'torch', 'torch_npu', 'acl', 'mindspore'} & sys.modules.keys())
             "CcuContext",
             "CcuPipelinedMailbox",
             "CcuProgramBuilder",
+            "READY_ERROR_SENTINEL",
             "READY_STRIDE",
             "MAX_CCU_WRITE_BYTES",
             "plan_chunk_bytes",
@@ -252,9 +253,12 @@ def test_ccu_program_builder_and_mailbox_layout():
         assert rbw >= 8 + slices * 4
         assert (rbw * 8) % 64 == 0
 
-    # Tail chunk size validation (#10): 512 MiB with 2 chunks & 128 MiB step leaves 384 MiB tail (> 256 MiB)
+    # Tail chunk size validation (#10) + small dynamic transfer planning:
     mib = 1024 * 1024
     assert ccu.plan_chunk_bytes(512 * mib, 2, 256 * mib) == (256 * mib, 256 * mib)
+    assert ccu.plan_chunk_bytes(16, 7) == (2, 4)
+    assert ccu.plan_chunk_bytes(5, 8) == (0, 5)
+    assert ccu.plan_chunk_bytes(0, 4, 128) == (0, 0)
     with pytest.raises(ValueError):
         ccu.plan_chunk_bytes(512 * mib, 2, 128 * mib)
     with pytest.raises(ValueError):
@@ -264,14 +268,51 @@ def test_ccu_program_builder_and_mailbox_layout():
     step_big, n_big = ccu.plan_chunk_rows(131072, 6144, 64, 4)
     assert n_big == 4 and step_big * 6144 <= ccu.MAX_CCU_WRITE_BYTES
 
-    # Chunked mailbox event-bit scaling across 17, 18, and 65 ranks (#16)
-    for ws in (17, 18, 65):
+    # Chunked mailbox event-bit scaling & dynamic ready_base_word across 17, 18, 65, 66 ranks
+    for ws in (17, 18, 65, 66):
         mctx = _MockMailboxCtx(world_size=ws, max_events_per_wave=4)
         kh = ccu.CcuPipelinedMailbox._register_chunked_kernel(mctx, 2, True, False, 1, 128)
         assert kh == 777
-        # Timeout branch stores STATUS_TIMEOUT (2) and guards descriptor loads on v_spin_flag == 1 (#15)
         if_labels = [op[4] for op in mctx.ext.ops if op[0] == "if_begin"]
         assert "chk_tmo_st" in if_labels and "chk_ld_0" in if_labels
+        one_word_loads = [idx for idx, op in enumerate(mctx.ext.ops) if op[0] == "load_gm" and op[3] == 1]
+        epoch_load_idx = one_word_loads[1]
+        off_op, add_op, ld_op = mctx.ext.ops[epoch_load_idx - 2:epoch_load_idx + 1]
+        assert (off_op[0], add_op[0]) == ("assign_imm", "add")
+        assert (off_op[1], add_op[1]) == (add_op[3], ld_op[1])
+        assert off_op[2] // 8 == ccu.compute_ready_base_word(ws - 1)
+
+    # Final allowed poll (spin_timeout_iters=1) must not overwrite a valid wakeup
+    def _replay_first_spin(ops: list[tuple], flag_val: int) -> int:
+        regs: dict[int, int] = {}
+        labels = {op[-1]: i for i, op in enumerate(ops) if op[0] in ("if_end", "dowhile_begin")}
+        pc = 0
+        for _ in range(1000):
+            code, *a = ops[pc]
+            if code == "assign_imm":
+                regs[a[0]] = a[1]
+            elif code == "add":
+                regs[a[0]] = regs[a[1]] + regs[a[2]]
+            elif code == "load_gm":
+                regs[a[1]] = flag_val
+            elif code in ("if_begin", "dowhile_end"):
+                eq = regs[a[0]] == a[1]
+                cond = eq if a[2] == ccu.CCU_COND_EQ else (not eq)
+                if code == "dowhile_end" and not cond:
+                    return regs[a[0]]
+                if cond == (code == "dowhile_end"):
+                    pc = labels[a[3]]
+            pc += 1
+        raise AssertionError("spin loop did not terminate")
+
+    for chunks_probe in (1, 2):
+        pctx = _MockMailboxCtx(world_size=2)
+        if chunks_probe == 1:
+            ccu.CcuPipelinedMailbox._register_sidecar_kernel(pctx, 1, 72, 136, False, True, 1, True, 1, False, False, 1)
+        else:
+            ccu.CcuPipelinedMailbox._register_chunked_kernel(pctx, 2, True, True, 1, 1)
+        assert _replay_first_spin(pctx.ext.ops, 0) == 2
+        assert _replay_first_spin(pctx.ext.ops, 1) == 1
 
     # Multi-wave event recycling (#20): max_events_per_wave=1 with 17 slices AND default 4 events with 65 slices
     for max_evs, slots in ((1, 17), (4, 65)):
@@ -330,6 +371,108 @@ def test_ccu_program_builder_and_mailbox_layout():
         fake_mb.prelaunch(7)
     with pytest.raises(ValueError):
         fake_mb.prelaunch(-1)
+
+    # Retained CcuWork status isolation across stage-ring wraparound (host mock)
+    class _MockHeader:
+
+        def __init__(self):
+            self.words = [0] * 8
+
+        def cpu(self):
+            return self
+
+        def __getitem__(self, key):
+            if isinstance(key[0], slice):
+                return self
+            from types import SimpleNamespace
+
+            return SimpleNamespace(item=lambda: self.words[key[1]])
+
+        def __setitem__(self, key, val):
+            self.words[key[1]] = val
+
+    class _SyncFakeEvent(_FakeEvent):
+
+        def synchronize(self) -> None:
+            return None
+
+    fake_ctx._free_events = [(_SyncFakeEvent(601), 601), (_SyncFakeEvent(602), 602)]
+    wrap_mb = ccu.CcuPipelinedMailbox.__new__(ccu.CcuPipelinedMailbox)
+    wrap_mb.ctx = fake_ctx
+    wrap_mb.num_stages = 2
+    wrap_mb.stages_per_launch = 1
+    wrap_mb.spin_timeout_iters = 10
+    wrap_mb._stage_args = [(0, ), (1, )]
+    wrap_mb._kernel_handle = 777
+    wrap_mb.ctrl_tensor = _MockHeader()
+    first_w = wrap_mb.prelaunch(0)
+    second_w = wrap_mb.prelaunch(2)
+    wrap_mb.ctrl_tensor.words[5] = 2  # STATUS_TIMEOUT on second launch
+    assert first_w is not None and second_w is not None
+    first_w.synchronize()  # must NOT consume or clear second_w's timeout
+    with pytest.raises(TimeoutError):
+        second_w.synchronize()
+    with pytest.raises(TimeoutError):
+        second_w.synchronize()  # idempotent on repeated synchronize()
+
+    # Mocked collective buffer re-registration & per-context cache isolation
+    from unittest.mock import patch
+
+    class _MockBuf:
+
+        def data_ptr(self) -> int:
+            return id(self)
+
+        def numel(self) -> int:
+            return 8
+
+        def element_size(self) -> int:
+            return 2
+
+    def _mock_ctx(r: int, ws: int):
+        c = ccu.CcuContext.__new__(ccu.CcuContext)
+        c._ctx_uid = 10_000 + ws * 100 + r
+        c.rank = r
+        c.world_size = ws
+        c.parent_group = (r, ws)
+        c._cache_generation = 0
+        c._named_buffers = {}
+        c.tensor_ptr_and_token = lambda t: (t.data_ptr(), 321)
+        return c
+
+    callers: list[int] = []
+    world_ctxs = [_mock_ctx(i, 4) for i in range(4)]
+    sub_ctxs = [_mock_ctx(i, 2) for i in range(2)]
+    bufs = [_MockBuf() for _ in range(4)]
+
+    def _fake_gather(out, handle, group=None):
+        callers.append(group[0])
+        out[:] = [(b.data_ptr(), 321) for b in bufs[:len(out)]]
+
+    with patch.object(dist, "all_gather_object", side_effect=_fake_gather):
+        for c, b in zip(world_ctxs, bufs):
+            c.register_buffer("dst", b)
+        assert callers == [0, 1, 2, 3]
+        callers.clear()
+        bufs[1] = _MockBuf()  # replace buffer on rank 1 only, then re-register collectively
+        for c, b in zip(world_ctxs, bufs):
+            c.register_buffer("dst", b)
+        assert callers == [0, 1, 2, 3], "all ranks must exchange handles during re-registration"
+        # Registering the same tensors in a subgroup must NOT invalidate WORLD cache
+        for c, b in zip(sub_ctxs, bufs[:2]):
+            c.register_buffer("subdst", b)
+        callers.clear()
+        for c, b in zip(world_ctxs, bufs):
+            c.exchange_tensor_handles(b)
+        assert callers == [], "WORLD cache must remain intact after subgroup registration"
+        # Conversely, a buffer registered ONLY on subgroup must NOT cause partial cache hits on WORLD
+        sub_only_bufs = [_MockBuf() for _ in range(4)]
+        for c, b in zip(sub_ctxs, sub_only_bufs[:2]):
+            c.register_buffer("sub_only", b)
+        callers.clear()
+        for c, b in zip(world_ctxs, sub_only_bufs):
+            c.exchange_tensor_handles(b)
+        assert callers == [0, 1, 2, 3], "subgroup-only registration must not partially cache in WORLD"
 
 
 def test_ccu_torch_custom_ops_meta_shapes():
@@ -461,6 +604,76 @@ def _ut_invalid_self_put_kernel(ctrl_ptr, RANK: tl.constexpr, WORLD_SIZE: tl.con
 
 
 @triton.jit(do_not_specialize=["epoch"])
+def _ut_bool_put_kernel(
+    ctrl_ptr,
+    dst_ptr,
+    src_ptr,
+    epoch,
+    RANK: tl.constexpr,
+    WORLD_SIZE: tl.constexpr,
+    N_ELEMS: tl.constexpr,
+):
+    """Transfer byte-addressed torch.bool slices across peers via typed ccu.put."""
+    for step in tl.static_range(1, WORLD_SIZE):
+        pe = (RANK + step) % WORLD_SIZE
+        ccu.put(
+            ctrl_ptr,
+            dst_ptr + RANK * N_ELEMS,
+            dst_ptr,
+            src_ptr,
+            src_ptr,
+            N_ELEMS,
+            pe,
+            RANK=RANK,
+            WORLD_SIZE=WORLD_SIZE,
+            SLOT=0,
+        )
+    ccu.commit(ctrl_ptr, epoch)
+
+
+@triton.jit(do_not_specialize=["epoch"])
+def _ut_wait_ready_probe_kernel(
+    ready_ptr,
+    out_rdy_ptr,
+    epoch,
+    NUM_LINES: tl.constexpr,
+    SKIP_LINE: tl.constexpr = -1,
+):
+    """Poll ccu_wait_slot_ready across lines and record observed ready / error-sentinel values."""
+    for line in tl.static_range(0, NUM_LINES):
+        if line != SKIP_LINE:
+            rdy = ccu.ccu_wait_slot_ready(ready_ptr, line, 0, epoch, 1)
+            tl.store(out_rdy_ptr + line, rdy)
+
+
+@triton.jit(do_not_specialize=["epoch"])
+def _ut_chunked_put_producer_kernel(
+    ctrl_ptr,
+    dst_ptr,
+    src_ptr,
+    epoch,
+    RANK: tl.constexpr,
+    WORLD_SIZE: tl.constexpr,
+    N_ELEMS: tl.constexpr,
+):
+    for step in tl.static_range(1, WORLD_SIZE):
+        pe = (RANK + step) % WORLD_SIZE
+        ccu.put(
+            ctrl_ptr,
+            dst_ptr + RANK * N_ELEMS,
+            dst_ptr,
+            src_ptr,
+            src_ptr,
+            N_ELEMS,
+            pe,
+            RANK=RANK,
+            WORLD_SIZE=WORLD_SIZE,
+            SLOT=0,
+        )
+    ccu.commit(ctrl_ptr, epoch)
+
+
+@triton.jit(do_not_specialize=["epoch"])
 def _ut_multistage_direct_kernel(
     src_ptr,
     ctrl_ptr,
@@ -529,13 +742,19 @@ def run_distributed_ccu_verification() -> None:
         torch.npu.synchronize()
         assert torch.equal(dst_b, ag_ref * 2), "asymmetric dst replacement failed"
 
-        # Explicit collective registration fast path (#5)
+        # Explicit collective registration fast path + single-rank replacement re-registration (#5 / P1-1)
         ctx = ccu.CcuContext.get()
         reg_dst = torch.zeros_like(ag_ref)
         ctx.register_buffer("ut_reg_dst", reg_dst)
         ccu.ccu_all_gather_into_tensor(reg_dst, shard)
         torch.npu.synchronize()
         assert torch.equal(reg_dst, ag_ref), "registered persistent dst buffer mismatch"
+        if rank == 1:
+            reg_dst = torch.zeros_like(ag_ref)
+        ctx.register_buffer("ut_reg_dst", reg_dst)
+        ccu.ccu_all_gather_into_tensor(reg_dst, shard2)
+        torch.npu.synchronize()
+        assert torch.equal(reg_dst, ag_ref * 2), "re-registered single-rank replaced dst buffer mismatch"
 
         # Pairwise split mismatch must raise ValueError consistently on EVERY rank (#2)
         bad_in = [4] * world_size
@@ -592,6 +811,23 @@ def run_distributed_ccu_verification() -> None:
         torch.npu.synchronize()
         assert torch.equal(func_v, ref_v), "functional ccu.all_to_all_v_gm (with non-zero self-shard) mismatch"
 
+        # Overlapping / in-place all_to_all_v_gm & OOB self-descriptor bounds guard (P2-4)
+        cap_rows = max(sum(my_in), sum(my_out)) + 8
+        alias_buf = torch.zeros((cap_rows, row_elems), dtype=torch.bfloat16, device=device)
+        alias_buf[:sum(my_in)].copy_(send_buf)
+        ccu.ccu_all_to_all_v_gm(alias_buf[:sum(my_out)], alias_buf[:sum(my_in)], gm_desc)
+        torch.npu.synchronize()
+        assert torch.equal(alias_buf[:sum(my_out)], ref_v), "in-place overlapping ccu_all_to_all_v_gm mismatch"
+
+        oob_desc = torch.zeros((3, world_size), dtype=torch.int64, device=device)
+        oob_desc[0, rank] = 0
+        oob_desc[1, rank] = 0
+        oob_desc[2, rank] = (cap_rows + 64) * row_bytes  # exceeds output capacity -> self-copy must skip safely
+        canary = torch.full((cap_rows + 4, row_elems), -9.0, dtype=torch.bfloat16, device=device)
+        ccu.ccu_all_to_all_v_gm(canary[:cap_rows], send_buf, oob_desc)
+        torch.npu.synchronize()
+        assert float((canary.float() + 9.0).abs().max().item()) == 0.0, "OOB local descriptor overwrote output"
+
         torch.manual_seed(77 + rank)
         peer_contribs = torch.randn((world_size, 32, 256), dtype=torch.float16, device=device) * 0.25
         comb_out = ccu.all_to_all_reduce(peer_contribs)
@@ -645,9 +881,11 @@ def run_distributed_ccu_verification() -> None:
             assert float((res_a[r_i * 128:(r_i + 1) * 128].float() - (r_i + 1)).abs().max().item()) == 0.0
             assert float((res_b[r_i * 128:(r_i + 1) * 128].float() - (r_i + 10)).abs().max().item()) == 0.0
 
-        # 4. Sub-ProcessGroup execution where only subset ranks {0, 1} enter CCU (#3)
+        # 4. Sub-ProcessGroup execution where only subset ranks {0, 1} enter CCU (#3) + shared buffer cache isolation
         if world_size >= 3 and sub_pg is not None:
             if rank in (0, 1):
+                sub_ctx = ccu.CcuContext.get(sub_pg)
+                sub_ctx.register_buffer("shared_with_world", reg_dst[:128])
                 sub_in = torch.full((32, 64), float(rank + 5), dtype=torch.float16, device=device)
                 sub_ag = ccu.all_gather(sub_in, group=sub_pg)
                 sub_ar = ccu.all_reduce(sub_in, group=sub_pg)
@@ -663,6 +901,10 @@ def run_distributed_ccu_verification() -> None:
                 torch.npu.synchronize()
                 assert float(local_tmp[0, 0].item()) == 64.0
             dist.barrier()
+            # Reusing reg_dst on WORLD right after subgroup registration must agree across all 4 ranks
+            ccu.ccu_all_gather_into_tensor(reg_dst, shard)
+            torch.npu.synchronize()
+            assert torch.equal(reg_dst, ag_ref)
 
         # 5. Delayed CcuWork lifetime across >64 launches (#4) & 16-slot GM peer-arg ring burst (#7)
         held_work = ctx.launch_barrier()
@@ -796,7 +1038,8 @@ def run_distributed_ccu_verification() -> None:
         # 6c. Invalid self-target pe == RANK guard (#11) & consistent L2 wakeup timeout (#15)
         err_src = torch.ones((64, ), dtype=torch.bfloat16, device=device)
         err_dst = torch.zeros((world_size * 64, ), dtype=torch.bfloat16, device=device)
-        mb_err = ccu.CcuPipelinedMailbox(ctx, err_src, err_dst, num_local_slots=1, num_stages=2, spin_timeout_iters=256)
+        mb_err = ccu.CcuPipelinedMailbox(ctx, err_src, err_dst, num_local_slots=1, num_stages=2,
+                                         spin_timeout_iters=200_000)
         dummy_err = mb_err.stage_ctrl(0).clone()
         _ut_invalid_self_put_kernel[(1, )](dummy_err, RANK=rank, WORLD_SIZE=world_size)
         torch.npu.synchronize()
@@ -820,6 +1063,116 @@ def run_distributed_ccu_verification() -> None:
         with pytest.raises(TimeoutError, match="stage 1"):
             w_tmo.synchronize()
         assert float((err_dst.float() - 7.0).abs().max().item()) == 0.0, "timed-out stage must not issue WriteMem"
+        dist.barrier()
+
+        # 6c-2. Byte-addressed torch.bool transfer via typed ccu.put (P2-1)
+        bool_n = 64
+        bool_src = (torch.arange(bool_n, device=device) % (rank + 2)) == 0
+        bool_dst = torch.zeros((world_size * bool_n, ), dtype=torch.bool, device=device)
+        mb_bool = ccu.CcuPipelinedMailbox(ctx, bool_src, bool_dst, num_local_slots=1, num_stages=2)
+        _ut_bool_put_kernel[(1, )](mb_bool.stage_ctrl(0).clone(), bool_dst, bool_src, 1, RANK=rank,
+                                   WORLD_SIZE=world_size, N_ELEMS=bool_n)
+        bool_dst.zero_()
+        torch.npu.synchronize()
+        dist.barrier()
+        w_bool = mb_bool.prelaunch(0)
+        _ut_bool_put_kernel[(1, )](mb_bool.stage_ctrl(0), bool_dst, bool_src, 1, RANK=rank, WORLD_SIZE=world_size,
+                                   N_ELEMS=bool_n)
+        assert w_bool is not None
+        w_bool.synchronize()
+        for peer in ctx.ordered_peers:
+            exp_bool = (torch.arange(bool_n, device=device) % (peer + 2)) == 0
+            assert torch.equal(bool_dst[peer * bool_n:(peer + 1) * bool_n], exp_bool), "torch.bool ccu.put mismatch"
+
+        # 6c-3. Asymmetric single-rank timeout on ordinary AND chunked mailboxes with live device consumers (P1-3)
+        asym_n = 128
+        asym_src = torch.full((asym_n, ), float(rank + 1), dtype=torch.bfloat16, device=device)
+        asym_dst = torch.zeros((world_size * asym_n, ), dtype=torch.bfloat16, device=device)
+        mb_asym = ccu.CcuPipelinedMailbox(ctx, asym_src, asym_dst, num_local_slots=1, num_stages=2,
+                                          spin_timeout_iters=200_000)
+        rdy_obs = torch.zeros((world_size, ), dtype=torch.int64, device=device)
+        # Pre-warm consumer probe kernel with already-satisfied ready lines so JIT never runs during CCU spin
+        warm_rdy = torch.ones((world_size, 1, 8), dtype=torch.int64, device=device)
+        _ut_wait_ready_probe_kernel[(1, )](warm_rdy, rdy_obs, 1, NUM_LINES=world_size, SKIP_LINE=rank)
+        _ut_chunked_put_producer_kernel[(1, )](mb_asym.stage_ctrl(0).clone(), asym_dst, asym_src, 1, RANK=rank,
+                                               WORLD_SIZE=world_size, N_ELEMS=asym_n)
+        rdy_obs.zero_()
+        torch.npu.synchronize()
+        dist.barrier()
+
+        # Only rank 0 omits its producer; ranks > 0 run producer + live device consumer waiting on rank 0
+        cons_stream = torch.npu.Stream(device=device)
+        w_asym = mb_asym.prelaunch(0)
+        if rank != 0:
+            _ut_chunked_put_producer_kernel[(1, )](mb_asym.stage_ctrl(0), asym_dst, asym_src, 1, RANK=rank,
+                                                   WORLD_SIZE=world_size, N_ELEMS=asym_n)
+            with torch.npu.stream(cons_stream):
+                _ut_wait_ready_probe_kernel[(1, )](mb_asym.stage_ready(0), rdy_obs, 1, NUM_LINES=world_size,
+                                                   SKIP_LINE=rank)
+        assert w_asym is not None
+        with pytest.raises(TimeoutError, match="stage 0"):
+            w_asym.synchronize()
+        cons_stream.synchronize()
+        if rank != 0:
+            assert int(
+                rdy_obs[0].item()) == ccu.READY_ERROR_SENTINEL, "consumer did not receive terminal error sentinel"
+        dist.barrier()
+
+        # Chunked mailbox asymmetric timeout: rank 0 omits producer; ranks > 0 must NOT see positive chunk ready epoch
+        chk_mb = ccu.CcuPipelinedMailbox(ctx, asym_src, asym_dst, num_local_slots=1, num_stages=2, num_chunks=2,
+                                         spin_timeout_iters=200_000)
+        chk_obs = torch.zeros((2, ), dtype=torch.int64, device=device)
+        warm_chk_rdy = torch.ones((2, 1, 8), dtype=torch.int64, device=device)
+        _ut_wait_ready_probe_kernel[(1, )](warm_chk_rdy, chk_obs, 1, NUM_LINES=2, SKIP_LINE=-1)
+        _ut_chunked_put_producer_kernel[(1, )](chk_mb.stage_ctrl(0).clone(), asym_dst, asym_src, 1, RANK=rank,
+                                               WORLD_SIZE=world_size, N_ELEMS=asym_n)
+        chk_obs.zero_()
+        torch.npu.synchronize()
+        dist.barrier()
+
+        w_chk_asym = chk_mb.prelaunch(0)
+        if rank != 0:
+            _ut_chunked_put_producer_kernel[(1, )](chk_mb.stage_ctrl(0), asym_dst, asym_src, 1, RANK=rank,
+                                                   WORLD_SIZE=world_size, N_ELEMS=asym_n)
+            with torch.npu.stream(cons_stream):
+                _ut_wait_ready_probe_kernel[(1, )](chk_mb.stage_ready(0), chk_obs, 1, NUM_LINES=2, SKIP_LINE=-1)
+        assert w_chk_asym is not None
+        with pytest.raises(TimeoutError, match="stage 0"):
+            w_chk_asym.synchronize()
+        cons_stream.synchronize()
+        if rank != 0:
+            assert int(chk_obs[0].item()) == ccu.READY_ERROR_SENTINEL
+            assert int(chk_obs[1].item()) == ccu.READY_ERROR_SENTINEL
+        dist.barrier()
+
+        # 6c-4. Retained CcuWork across stage-ring wraparound on real hardware + post-timeout stage recovery (P1-4)
+        w_wrap0 = mb_asym.prelaunch(0)
+        _ut_chunked_put_producer_kernel[(1, )](mb_asym.stage_ctrl(0), asym_dst, asym_src, 2, RANK=rank,
+                                               WORLD_SIZE=world_size, N_ELEMS=asym_n)
+        w_wrap1 = mb_asym.prelaunch(1)
+        _ut_chunked_put_producer_kernel[(1, )](mb_asym.stage_ctrl(1), asym_dst, asym_src, 3, RANK=rank,
+                                               WORLD_SIZE=world_size, N_ELEMS=asym_n)
+        torch.npu.synchronize()
+        dist.barrier()
+        # Reuse stage 0 (stage=2 -> 0) and intentionally fail via producer omission while w_wrap0 is still retained!
+        w_wrap2_fail = mb_asym.prelaunch(2)
+        torch.npu.synchronize()
+        assert w_wrap0 is not None and w_wrap1 is not None and w_wrap2_fail is not None
+        w_wrap0.synchronize()  # must succeed despite later stage-0 failure!
+        w_wrap1.synchronize()
+        with pytest.raises(TimeoutError, match="stage 0"):
+            w_wrap2_fail.synchronize()
+        # Verify stage 0 recovers cleanly on the very next valid launch
+        asym_dst.zero_()
+        torch.npu.synchronize()
+        dist.barrier()
+        w_recover = mb_asym.prelaunch(0)
+        _ut_chunked_put_producer_kernel[(1, )](mb_asym.stage_ctrl(0), asym_dst, asym_src, 4, RANK=rank,
+                                               WORLD_SIZE=world_size, N_ELEMS=asym_n)
+        assert w_recover is not None
+        w_recover.synchronize()
+        for peer in ctx.ordered_peers:
+            assert float((asym_dst[peer * asym_n:(peer + 1) * asym_n].float() - (peer + 1)).abs().max().item()) == 0.0
         dist.barrier()
 
         # 6d. Fused multi-substage double-buffered CCU DMA (stages_per_launch=2, publish_ready=False)

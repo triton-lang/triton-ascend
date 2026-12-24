@@ -42,16 +42,22 @@ def _gm_a2av_self_copy_kernel(
     out_u8_ptr,
     in_u8_ptr,
     desc_ptr,
+    out_cap_bytes,
+    in_cap_bytes,
     SAME_BUF: tl.constexpr,
     RANK: tl.constexpr,
     WORLD_SIZE: tl.constexpr,
     BLOCK_BYTES: tl.constexpr = 4096,
 ):
-    """Copy local ``RANK`` self-shard described by ``gm_descriptor[:, RANK]`` without any D2H sync."""
+    """Bounds-checked on-device copy of local ``RANK`` self-shard from ``gm_descriptor[:, RANK]``."""
     src_off = tl.load(desc_ptr + RANK)
     dst_off = tl.load(desc_ptr + WORLD_SIZE + RANK)
     nbytes = tl.load(desc_ptr + 2 * WORLD_SIZE + RANK)
     if nbytes <= 0:
+        return
+    if (src_off < 0) | (dst_off < 0) | (nbytes > in_cap_bytes) | (nbytes > out_cap_bytes):
+        return
+    if (src_off > in_cap_bytes - nbytes) | (dst_off > out_cap_bytes - nbytes):
         return
     if SAME_BUF and src_off == dst_off:
         return
@@ -200,18 +206,32 @@ def ccu_all_to_all_v_gm(
         raise ValueError(f"gm_descriptor must be int64 with >= {3 * w} elements")
 
     out_handles = ctx.exchange_tensor_handles(output, cache=cache_handles)
-    in_ptr, in_tok = ctx.tensor_ptr_and_token(input)
-    desc_ptr, _ = ctx.tensor_ptr_and_token(gm_descriptor)
+    out_ptr = int(output.data_ptr())
+    out_nbytes = int(output.numel() * output.element_size())
+    raw_in_ptr = int(input.data_ptr())
+    in_nbytes = int(input.numel() * input.element_size())
 
     caller_stream = torch.npu.current_stream()
-    if include_self and output.numel() > 0 and input.numel() > 0:
+    src_tensor = input
+    if in_nbytes > 0 and out_nbytes > 0 and raw_in_ptr < out_ptr + out_nbytes and out_ptr < raw_in_ptr + in_nbytes:
+        # Snapshot overlapping input before self-copy or remote RDMA writes into output so neither
+        # shifted self-overlaps nor outgoing peer shards can be corrupted in-place.
+        src_tensor = input.clone()
+        src_tensor.record_stream(ctx.ccu_stream)
+
+    in_ptr, in_tok = ctx.tensor_ptr_and_token(src_tensor)
+    desc_ptr, _ = ctx.tensor_ptr_and_token(gm_descriptor)
+
+    if include_self and out_nbytes > 0 and in_nbytes > 0:
         out_u8 = output.view(-1).view(torch.uint8)
-        in_u8 = input.view(-1).view(torch.uint8)
+        in_u8 = src_tensor.view(-1).view(torch.uint8)
         same_buf = int(out_u8.data_ptr()) == int(in_u8.data_ptr())
         _gm_a2av_self_copy_kernel[(8, )](
             out_u8,
             in_u8,
             gm_descriptor.view(-1),
+            out_nbytes,
+            in_nbytes,
             SAME_BUF=same_buf,
             RANK=ctx.rank,
             WORLD_SIZE=w,

@@ -42,6 +42,7 @@ _SUBMODULE_EXPORTS = {
     "CcuWork": ".context",
     "CcuPipelinedMailbox": ".mailbox",
     "MAX_CCU_WRITE_BYTES": ".mailbox",
+    "READY_ERROR_SENTINEL": ".mailbox",
     "READY_STRIDE": ".mailbox",
     "ccu_publish_ready_value": ".mailbox",
     "ccu_publish_slice_desc": ".mailbox",

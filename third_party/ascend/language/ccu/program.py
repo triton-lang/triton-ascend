@@ -234,8 +234,9 @@ class CcuProgramBuilder:
         self._ext.dowhile_begin(spin_lbl)
         self.load_gm(flag_ptr_var, v_flag, 1)
         self.add(v_cnt, v_one, dst_var=v_cnt)
-        with self.if_block(v_cnt, int(timeout_iters), CCU_COND_EQ, label=tmo_lbl):
-            self.assign_imm(v_flag, 2)
+        with self.if_block(v_flag, 0, CCU_COND_EQ, label=self._next_label("l2chk")):
+            with self.if_block(v_cnt, int(timeout_iters), CCU_COND_EQ, label=tmo_lbl):
+                self.assign_imm(v_flag, 2)
         self._ext.dowhile_end(v_flag, 0, CCU_COND_EQ, spin_lbl)
 
         if reset_to_zero:

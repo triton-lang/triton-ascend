@@ -81,14 +81,36 @@ static_assert(HcommCcuAbiLayout::kChannelDescRemoteP2pOffset +
               "ChannelDesc notify_num must follow remote P2pLinkInfo");
 
 #if defined(TA_CCU_HCOMM_ABI_HEADER)
+#include <cstddef>
 #include TA_CCU_HCOMM_ABI_HEADER
-static_assert(sizeof(HcclRankLinkInfo) == HcommCcuAbiLayout::kRawLinkBytes,
-              "HcclRankLinkInfo size mismatch");
-static_assert(offsetof(HcclRankLinkInfo, protocol) ==
+static_assert(sizeof(CommLink) == HcommCcuAbiLayout::kRawLinkBytes,
+              "CommLink size mismatch");
+static_assert(offsetof(CommLink, srcEndpointDesc) ==
+                  HcommCcuAbiLayout::kRawLinkLocalP2pOffset,
+              "CommLink::srcEndpointDesc offset mismatch");
+static_assert(offsetof(CommLink, dstEndpointDesc) ==
+                  HcommCcuAbiLayout::kRawLinkRemoteP2pOffset,
+              "CommLink::dstEndpointDesc offset mismatch");
+static_assert(offsetof(CommLink, linkAttr.linkProtocol) ==
                   HcommCcuAbiLayout::kRawLinkProtocolOffset,
-              "HcclRankLinkInfo::protocol offset mismatch");
+              "CommLink::linkAttr.linkProtocol offset mismatch");
 static_assert(sizeof(HcclChannelDesc) == HcommCcuAbiLayout::kChannelDescBytes,
               "HcclChannelDesc size mismatch");
+static_assert(offsetof(HcclChannelDesc, remoteRank) ==
+                  HcommCcuAbiLayout::kChannelDescPeerOffset,
+              "HcclChannelDesc::remoteRank offset mismatch");
+static_assert(offsetof(HcclChannelDesc, channelProtocol) ==
+                  HcommCcuAbiLayout::kChannelDescProtocolOffset,
+              "HcclChannelDesc::channelProtocol offset mismatch");
+static_assert(offsetof(HcclChannelDesc, localEndpoint) ==
+                  HcommCcuAbiLayout::kChannelDescLocalP2pOffset,
+              "HcclChannelDesc::localEndpoint offset mismatch");
+static_assert(offsetof(HcclChannelDesc, remoteEndpoint) ==
+                  HcommCcuAbiLayout::kChannelDescRemoteP2pOffset,
+              "HcclChannelDesc::remoteEndpoint offset mismatch");
+static_assert(offsetof(HcclChannelDesc, notifyNum) ==
+                  HcommCcuAbiLayout::kChannelDescNotifyNumOffset,
+              "HcclChannelDesc::notifyNum offset mismatch");
 #endif
 
 constexpr size_t kRawLinkBytes = HcommCcuAbiLayout::kRawLinkBytes;

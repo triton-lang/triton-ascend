@@ -30,6 +30,8 @@ msptiResult activityDisable(msptiActivityKind kind);
 
 template <bool CheckSuccess> msptiResult activityFlushAll(uint32_t flag);
 
+template <bool CheckSuccess> msptiResult getTimestamp(uint64_t *timestamp);
+
 template <bool CheckSuccess>
 msptiResult activityGetNextRecord(uint8_t *buffer, size_t validBufferSizeBytes,
                                   msptiActivity **record);

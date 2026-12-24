@@ -54,6 +54,9 @@ class NpuAllocator:
         self.instrumentation_hook = instrumentation_hook
 
     def __call__(self, size: int, alignment: int, stream: Optional[int]):
+        self.instrumentation_hook.buffer = None
+        if not size:
+            return None
         if alignment != self.instrumentation_hook.profile_buffer_alignment:
             raise RuntimeError(
                 f"Alignment mismatch: {alignment} != {self.instrumentation_hook.profile_buffer_alignment}")
@@ -65,8 +68,10 @@ class NpuAllocator:
             import torch_npu  # noqa: F401
         except ImportError as e:
             raise RuntimeError("torch_npu is required to allocate the NPU profiling buffer") from e
+        # The NPU launcher clears exactly size bytes on the launch stream.
+        # Exclude any allocator padding from the trace parser's block count.
         buffer = torch.empty((aligned_size, ), dtype=torch.uint8, device="npu")
-        self.instrumentation_hook.buffer = buffer
+        self.instrumentation_hook.buffer = buffer[:size] if size < aligned_size else buffer
         return buffer
 
 
@@ -174,9 +179,10 @@ class InstrumentationHook(Hook):
     profile_buffer_size: int = 1
     profile_buffer_alignment: int = 128
 
-    def __init__(self, mode_obj: Union[None, str, mode.InstrumentationMode]):
+    def __init__(self, mode_obj: Union[None, str, mode.InstrumentationMode], *, data: str = "tree"):
         # Mapping of function objects to their scope ID pairs
         self.mode: mode.InstrumentationMode = _interpret_mode(mode_obj)
+        self._is_trace = data.lower() == "trace"
 
         backend_name = _get_backend_name()
         self.allocator = NpuAllocator(self) if backend_name == "ascend" else CudaAllocator(self)
@@ -341,6 +347,7 @@ class InstrumentationHook(Hook):
         if not function:
             return
         self.metadata_path.pop(function, None)
+        self._warmup_remaining.pop(function, None)
         libproton.destroy_function_metadata(function)
 
     def _data_ptr(self) -> int:
@@ -349,6 +356,11 @@ class InstrumentationHook(Hook):
     def enter(self, metadata: LazyDict) -> None:
         func = metadata.data.get("function")
         collection = getattr(metadata, "_proton_collection", None)
+        if InstrumentationHook.enable_host_buffer:
+            InstrumentationHook.host_buffer = None
+        if collection == "none" or collection in _PERF_MONITOR_COLLECTIONS:
+            # A5 does not use a scratch allocation, even for scoped kernels.
+            self.buffer = None
         if collection == "none":
             return
         if collection in _PERF_MONITOR_COLLECTIONS:
@@ -375,13 +387,12 @@ class InstrumentationHook(Hook):
         stream = metadata.data.get("stream")
         alloc_size = 0 if self.buffer is None else self.buffer.element_size() * self.buffer.numel()
         libproton.enter_instrumented_op(stream, func, self._data_ptr(), alloc_size)
-        if InstrumentationHook.enable_host_buffer:
-            InstrumentationHook.host_buffer = None
 
     def exit(self, metadata: LazyDict) -> None:
         func = metadata.data.get("function")
         collection = getattr(metadata, "_proton_collection", None)
         if collection == "none":
+            self.buffer = None
             return
         if collection in _PERF_MONITOR_COLLECTIONS:
             if self._skipping_warmup:
@@ -390,16 +401,20 @@ class InstrumentationHook(Hook):
                 self._skipping_warmup = False
                 return
             records = self._perf_monitor.stop()
+            # Trace events carry their own channel clocks, while tree metrics
+            # aggregate raw cycle counts and require a common clock.
+            if not self._is_trace and len({record[5] for record in records}) > 1:
+                raise RuntimeError("Mixed AIC/AIV clock domains require data='trace'")
             libproton.record_instrumentation_events(func, records)
             return
         stream = metadata.data.get("stream")
         alloc_size = 0 if self.buffer is None else self.buffer.element_size() * self.buffer.numel()
-        libproton.exit_instrumented_op(stream, func, self._data_ptr(), alloc_size)
-
-        if InstrumentationHook.enable_host_buffer:
-            self._populate_host_buffer(func)
-
-        self.buffer = None
+        try:
+            libproton.exit_instrumented_op(stream, func, self._data_ptr(), alloc_size)
+            if InstrumentationHook.enable_host_buffer:
+                self._populate_host_buffer(func)
+        finally:
+            self.buffer = None
 
     def _populate_host_buffer(self, function: Any) -> None:
         if function and self.metadata_path[function]:
@@ -426,7 +441,7 @@ class InstrumentationHook(Hook):
 
             device_type = encode_target(data["target"])
             scratch_mem_size = data["profile_scratch_size"]
-            total_unit = data["num_warps"]
+            total_unit = data.get("profile_num_units", data["num_warps"])
             uid_num = total_unit if self.mode.sampling_strategy == triton_proton.SAMPLING_STRATEGY.NONE else len(
                 sampled_warps)
             block_num = alloc_size // scratch_mem_size if scratch_mem_size else 0

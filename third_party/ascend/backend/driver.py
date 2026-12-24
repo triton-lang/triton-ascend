@@ -108,6 +108,13 @@ class NPUUtils(object):
     def load_binary(self, name, kernel, shared, device, mix_mode):
         return self._load_mod().load_kernel_binary(name, kernel, shared, device, mix_mode)
 
+    @staticmethod
+    def unload_module(module):
+        # CompiledKernel.__del__ has already notified the Proton unload hooks.
+        # CANN registrations outlive Python kernels: queued launches can still
+        # reference their handles. Reclamation stays with context teardown.
+        return None
+
     def _get_npu_device_limit_form_env(self) -> tuple[int, int]:
         """Read and validate the NPU_DEVICE_LIMIT env var, return the capped AICore and AIVector counts.
 
@@ -264,6 +271,9 @@ class NPULauncher(object):
             cache_manager = get_cache_manager(args[5]['hash'])
             print("[INFO]: skip running kernel")
             print(f"[INFO]: The compiled kernel cache is in {cache_manager.cache_dir}")
+            return
+        # A zero grid submits no task for either MSPTI or the A5 monitor.
+        if args[6] is not None and 0 in args[:3]:
             return
         # A cached kernel can outlive the Proton hook that saw it load.
         if self._proton_collection is not None and args[6] is not None:

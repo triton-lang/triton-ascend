@@ -104,6 +104,10 @@ if(PROTON_ROCPROFILER_SDK_HAS_CODEOBJ_ADDRESS_TRANSLATE)
 else()
   message(STATUS "Proton ROCProfiler-SDK code object source locations: disabled")
 endif()
+else()
+  set(PROTON_ROCPROFILER_SDK_HAS_HIP_GRAPH OFF)
+  set(PROTON_ROCPROFILER_SDK_HAS_PC_SAMPLING OFF)
+  set(PROTON_ROCPROFILER_SDK_HAS_CODEOBJ_ADDRESS_TRANSLATE OFF)
 endif() # PROTON_BUILD_HIP
 
 # ============ Dependencies =============
@@ -171,6 +175,7 @@ function(add_proton_library name)
   if(PROTON_BUILD_HIP)
   # If HIP is AMD-based
   target_compile_definitions(${name} PRIVATE __HIP_PLATFORM_AMD__)
+  endif() # PROTON_BUILD_HIP
   if(PROTON_ROCPROFILER_SDK_HAS_HIP_GRAPH)
     target_compile_definitions(${name} PRIVATE
       PROTON_ROCPROFILER_SDK_HAS_HIP_GRAPH=1)
@@ -192,7 +197,6 @@ function(add_proton_library name)
     target_compile_definitions(${name} PRIVATE
       PROTON_ROCPROFILER_SDK_HAS_CODEOBJ_ADDRESS_TRANSLATE=0)
   endif()
-  endif() # PROTON_BUILD_HIP
 
   # Append this library name to the GLOBAL property "PROTON_LIBS"
   set_property(GLOBAL APPEND PROPERTY PROTON_LIBS ${name})

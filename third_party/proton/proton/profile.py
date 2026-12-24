@@ -136,7 +136,7 @@ def start(
     elif hook is not None:
         raise ValueError(f"Unsupported hook: {hook!r}")
     if backend == "instrumentation":
-        HookManager.register(InstrumentationHook(mode), session)
+        HookManager.register(InstrumentationHook(mode, data=data), session)
 
     return session
 

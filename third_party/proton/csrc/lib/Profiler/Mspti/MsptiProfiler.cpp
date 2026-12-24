@@ -1,17 +1,27 @@
 #include "Profiler/Mspti/MsptiProfiler.h"
 #include "Context/Context.h"
+#include "Context/Python.h"
 #include "Data/Metric.h"
 #include "Device.h"
 #include "Driver/GPU/MsptiApi.h"
+#include "Profiler/Instrumentation/AscendRuntime.h"
+#include "Utility/Env.h"
+#include "Utility/Errors.h"
+#include "Utility/String.h"
 
-#include <atomic>
+#include <Python.h>
+
+#include <algorithm>
 #include <cstdlib>
 #include <deque>
+#include <iostream>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -21,19 +31,21 @@ template <>
 thread_local GPUProfiler<MsptiProfiler>::ThreadState
     GPUProfiler<MsptiProfiler>::threadState(MsptiProfiler::instance());
 
-template <>
-thread_local std::deque<size_t>
-    GPUProfiler<MsptiProfiler>::Correlation::externIdQueue{};
-
 namespace {
 
-thread_local std::vector<bool> callbackOwnsOp;
-thread_local bool callbackCreatingOp = false;
+thread_local std::vector<bool> callbackHasExternalId;
 // Triton launch hooks and MSPTI runtime callbacks can run on different
 // threads. Preserve launch order so callbacks can reuse hook-created ops.
 std::deque<uint64_t> pendingExternalIds;
 std::mutex pendingExternalIdsMutex;
-std::atomic<size_t> pendingKernelActivities{0};
+// A kernel and its external correlation can arrive in either order, even in
+// separate MSPTI buffers. Own the name beyond the lifetime of its record.
+struct PendingKernel {
+  msptiActivityKernel activity;
+  std::string name;
+};
+std::unordered_map<uint64_t, PendingKernel> pendingKernels;
+std::mutex activityMutex;
 std::mutex activeStatesMutex;
 std::map<std::thread::id, Context> activeStates;
 
@@ -71,6 +83,25 @@ private:
   bool installedState{false};
 };
 
+// A runtime worker must not wait for the GIL while Python waits for it.
+// Keep the propagated state, including the normal metadata scope expansion.
+struct StateOnlyContext : ContextSource {
+  size_t getDepth() override { return 0; }
+  std::vector<Context> getContextsImpl() override { return {}; }
+};
+
+DataEntry captureEntry(Data *data, ContextSource *source) {
+  if (dynamic_cast<PythonContextSource *>(source)) {
+#ifndef Py_LIMITED_API
+    if (PyGILState_Check())
+      return data->addOp();
+#endif
+    return data->addOp(data->getPhaseInfo().current, Data::kRootEntryId,
+                       StateOnlyContext{}.getContexts());
+  }
+  return data->addOp();
+}
+
 std::unique_ptr<Metric>
 convertActivityToMetric(const msptiActivityKernel *kernel) {
   if (kernel->start == 0 && kernel->end == 0)
@@ -84,22 +115,26 @@ convertActivityToMetric(const msptiActivityKernel *kernel) {
       static_cast<uint64_t>(kernel->ds.streamId));
 }
 
-void processActivityKernel(CorrIdToExternIdMap &corrIdToExternId,
-                           ExternIdToStateMap &externIdToState,
+void processActivityKernel(GPUCorrelation &correlation,
                            const msptiActivityKernel *kernel,
                            const std::string &activityKernelName) {
   auto corrId = kernel->correlationId;
   size_t externId = 0;
-  if (!corrIdToExternId.withRead(
+  if (!correlation.corrIdToExternId.withRead(
           corrId, [&](size_t value) { externId = value; })) {
+    if (correlation.externIdToState.size() != 0)
+      pendingKernels.try_emplace(corrId,
+                                 PendingKernel{*kernel, activityKernelName});
     return;
   }
+  correlation.corrIdToExternId.erase(corrId);
   bool isMissingName = false;
   DataToEntryMap dataToEntry;
-  if (!externIdToState.withRead(externId, [&](const ExternIdState &state) {
-        isMissingName = state.isMissingName;
-        dataToEntry = state.dataToEntry;
-      })) {
+  if (!correlation.externIdToState.withRead(
+          externId, [&](const ExternIdState &state) {
+            isMissingName = state.isMissingName;
+            dataToEntry = state.dataToEntry;
+          })) {
     return;
   }
   const std::string apiKernelName =
@@ -116,13 +151,8 @@ void processActivityKernel(CorrIdToExternIdMap &corrIdToExternId,
       entry.upsertMetric(std::move(metric));
     }
   }
-  externIdToState.erase(externId);
-  corrIdToExternId.erase(corrId);
-
-  auto pending = pendingKernelActivities.load(std::memory_order_relaxed);
-  while (pending != 0 && !pendingKernelActivities.compare_exchange_weak(
-                             pending, pending - 1, std::memory_order_relaxed)) {
-  }
+  correlation.externIdToState.erase(externId);
+  correlation.complete(1, externId);
 }
 
 bool isDriverAPILaunch(msptiCallbackId cbId) {
@@ -183,31 +213,35 @@ void MsptiProfiler::MsptiProfilerPimpl::allocBuffer(uint8_t **buffer,
 void MsptiProfiler::MsptiProfilerPimpl::completeBuffer(uint8_t *buffer,
                                                        size_t /*size*/,
                                                        size_t validSize) {
-  MsptiProfiler &profiler = threadState.profiler;
-  if (validSize == 0 || buffer == nullptr) {
-    std::free(buffer);
+  std::unique_ptr<uint8_t, decltype(&std::free)> owner(buffer, std::free);
+  if (validSize == 0 || buffer == nullptr)
     return;
-  }
 
+  auto &correlation = threadState.profiler.correlation;
+  // Serialize matching and writes to the same DataEntry across buffers.
+  std::lock_guard<std::mutex> lock(activityMutex);
   msptiActivity *record = nullptr;
-  std::vector<msptiActivityKernel> kernelRecords;
-  std::vector<std::string> kernelNames;
   do {
     auto status =
         mspti::activityGetNextRecord<false>(buffer, validSize, &record);
     if (status == MSPTI_SUCCESS) {
       if (record->kind == MSPTI_ACTIVITY_KIND_KERNEL) {
         auto *kernel = reinterpret_cast<const msptiActivityKernel *>(record);
-        kernelRecords.push_back(*kernel);
-        // The name pointer is only stable while MSPTI owns the current record.
-        kernelNames.emplace_back(kernel->name == nullptr ? "" : kernel->name);
+        processActivityKernel(correlation, kernel,
+                              kernel->name ? kernel->name : "");
       } else if (record->kind == MSPTI_ACTIVITY_KIND_EXTERNAL_CORRELATION) {
         auto *external =
             reinterpret_cast<const msptiActivityExternalCorrelation *>(record);
-        if (external->externalKind == MSPTI_EXTERNAL_CORRELATION_KIND_CUSTOM0) {
-          profiler.correlation.corrIdToExternId.insert(
-              external->correlationId,
-              static_cast<size_t>(external->externalId));
+        if (external->externalKind == MSPTI_EXTERNAL_CORRELATION_KIND_CUSTOM0 &&
+            correlation.externIdToState.contains(external->externalId)) {
+          const auto id = external->correlationId;
+          correlation.corrIdToExternId.insert(id, external->externalId);
+          auto pending = pendingKernels.find(id);
+          if (pending != pendingKernels.end()) {
+            processActivityKernel(correlation, &pending->second.activity,
+                                  pending->second.name);
+            pendingKernels.erase(pending);
+          }
         }
       }
     } else if (status == MSPTI_ERROR_MAX_LIMIT_REACHED) {
@@ -216,16 +250,6 @@ void MsptiProfiler::MsptiProfilerPimpl::completeBuffer(uint8_t *buffer,
       throw std::runtime_error("mspti::activityGetNextRecord failed");
     }
   } while (true);
-
-  // MSPTI does not guarantee that external-correlation records precede kernel
-  // records in a completed buffer. Build all mappings before consuming kernels.
-  for (size_t index = 0; index < kernelRecords.size(); ++index) {
-    processActivityKernel(profiler.correlation.corrIdToExternId,
-                          profiler.correlation.externIdToState,
-                          &kernelRecords[index], kernelNames[index]);
-  }
-
-  std::free(buffer);
 }
 
 void MsptiProfiler::MsptiProfilerPimpl::callbackFn(
@@ -236,69 +260,112 @@ void MsptiProfiler::MsptiProfilerPimpl::callbackFn(
   if (!isDriverAPILaunch(cbId))
     return;
 
+  auto &profiler = threadState.profiler;
   if (cbData->callbackSite == MSPTI_API_ENTER) {
     uint64_t externalId = Scope::DummyScopeId;
-    bool hasHookOp = false;
     {
       std::lock_guard<std::mutex> lock(pendingExternalIdsMutex);
-      if (!pendingExternalIds.empty()) {
-        externalId = pendingExternalIds.front();
-        pendingExternalIds.pop_front();
-        hasHookOp = true;
+      // Prefer the same-thread hook when concurrent streams launch in a
+      // different order. Only a task-queue worker needs the FIFO fallback.
+      auto launch = pendingExternalIds.begin();
+      if (!threadState.scopeStack.empty())
+        launch = std::find(launch, pendingExternalIds.end(),
+                           threadState.scopeStack.back().scopeId);
+      if (launch != pendingExternalIds.end()) {
+        externalId = *launch;
+        pendingExternalIds.erase(launch);
       }
     }
 
-    bool ownsOp = false;
-    if (!hasHookOp) {
+    if (externalId == Scope::DummyScopeId) {
+      // Non-Triton launches have no hook. Snapshot the active sessions
+      // here and attach the kernel name when the activity arrives.
+      std::lock_guard<std::mutex> lock(profiler.sessionsMutex);
       ScopedCallbackState callbackState;
-      callbackCreatingOp = true;
-      threadState.enterOp(Scope(""));
-      callbackCreatingOp = false;
-      externalId = threadState.scopeStack.back().scopeId;
-      ownsOp = true;
+      DataToEntryMap entries;
+      for (const auto &[data, source] : profiler.sessions)
+        if (source)
+          entries.emplace(data, captureEntry(data, source));
+      if (entries.empty()) {
+        callbackHasExternalId.push_back(false);
+        return;
+      }
+      externalId = Scope::getNewScopeId();
+      profiler.correlation.externIdToState.upsert(
+          externalId, [&](ExternIdState &state) {
+            state.dataToEntry = std::move(entries);
+            state.isMissingName = true;
+          });
+      profiler.correlation.submit(1, externalId);
     }
     mspti::activityPushExternalCorrelationId<true>(
         MSPTI_EXTERNAL_CORRELATION_KIND_CUSTOM0, externalId);
-    callbackOwnsOp.push_back(ownsOp);
-    pendingKernelActivities.fetch_add(1, std::memory_order_relaxed);
-  } else if (cbData->callbackSite == MSPTI_API_EXIT) {
-    if (!callbackOwnsOp.empty()) {
+    callbackHasExternalId.push_back(true);
+  } else if (cbData->callbackSite == MSPTI_API_EXIT &&
+             !callbackHasExternalId.empty()) {
+    if (callbackHasExternalId.back()) {
       uint64_t externalId = 0;
       mspti::activityPopExternalCorrelationId<true>(
           MSPTI_EXTERNAL_CORRELATION_KIND_CUSTOM0, &externalId);
-      if (callbackOwnsOp.back())
-        threadState.exitOp();
-      callbackOwnsOp.pop_back();
     }
+    callbackHasExternalId.pop_back();
   }
 }
 
 void MsptiProfiler::MsptiProfilerPimpl::doStart() {
-  {
-    std::lock_guard<std::mutex> lock(pendingExternalIdsMutex);
-    pendingExternalIds.clear();
-  }
-  profiler.correlation.corrIdToExternId.clear();
-  profiler.correlation.externIdToState.clear();
-  pendingKernelActivities.store(0, std::memory_order_relaxed);
+  profiler.correlation.clear();
   mspti::subscribe<true>(&subscriber, callbackFn, nullptr);
-  mspti::activityRegisterCallbacks<true>(allocBuffer, completeBuffer);
-  mspti::activityEnable<true>(MSPTI_ACTIVITY_KIND_KERNEL);
-  mspti::activityEnable<true>(MSPTI_ACTIVITY_KIND_EXTERNAL_CORRELATION);
-  setRuntimeCallbacks(subscriber, /*enable=*/true);
+  try {
+    mspti::activityRegisterCallbacks<true>(allocBuffer, completeBuffer);
+    mspti::activityEnable<true>(MSPTI_ACTIVITY_KIND_KERNEL);
+    mspti::activityEnable<true>(MSPTI_ACTIVITY_KIND_EXTERNAL_CORRELATION);
+    setRuntimeCallbacks(subscriber, /*enable=*/true);
+    // Exclude lazy symbol resolution and clock setup from calibration.
+    uint64_t timestamp;
+    mspti::getTimestamp<true>(&timestamp);
+    profiler.timestampOffsetNs =
+        detail::computeTimestampOffsetNs(mspti::getTimestamp<true>);
+  } catch (...) {
+    mspti::activityDisable<false>(MSPTI_ACTIVITY_KIND_EXTERNAL_CORRELATION);
+    mspti::activityDisable<false>(MSPTI_ACTIVITY_KIND_KERNEL);
+    mspti::unsubscribe<false>(subscriber);
+    subscriber = nullptr;
+    throw;
+  }
 }
 
 void MsptiProfiler::MsptiProfilerPimpl::doFlush() {
-  mspti::activityFlushAll<true>(/*flag=*/0);
-  if (pendingKernelActivities.load(std::memory_order_relaxed) != 0) {
-    // MSPTI 26.1 flushes its host ActivityBuffer but does not flush the
-    // device profiling channel. Cycling only KERNEL forces those SOC records
-    // through KernelParser while the Proton Data objects are still registered.
-    mspti::activityDisable<true>(MSPTI_ACTIVITY_KIND_KERNEL);
+  unsigned attempt = 0;
+  profiler.correlation.flush(/*maxRetries=*/100, /*sleepUs=*/10, [&]() {
+    if (attempt++ == 1) {
+      // MSPTI 26.1 may only drain the host activity buffer. On the first
+      // retry, cycle KERNEL once to drain the device channel as well.
+      mspti::activityDisable<true>(MSPTI_ACTIVITY_KIND_KERNEL);
+      mspti::activityFlushAll<true>(/*flag=*/0);
+      mspti::activityEnable<true>(MSPTI_ACTIVITY_KIND_KERNEL);
+      return;
+    }
     mspti::activityFlushAll<true>(/*flag=*/0);
-    mspti::activityEnable<true>(MSPTI_ACTIVITY_KIND_KERNEL);
-  }
+  });
   mspti::activityFlushAll<true>(/*flag=*/1);
+
+  {
+    // The forced flush is the end of this batch. Never retain references to
+    // DataEntries past a clear/finalize, even if MSPTI dropped a record.
+    std::scoped_lock lock(activityMutex, pendingExternalIdsMutex);
+    if (const auto missing = profiler.correlation.externIdToState.size())
+      std::cerr << "[PROTON] MSPTI did not return " << missing
+                << " kernel activity record(s) after forced flush\n";
+    profiler.correlation.clear();
+    pendingExternalIds.clear();
+    pendingKernels.clear();
+  }
+  if (profiler.periodicFlushingEnabled) {
+    DataPhases phases;
+    for (auto *data : profiler.dataSet)
+      detail::updateDataPhases(phases, data, data->getPhaseInfo().current);
+    profiler.flushDataPhases(phases, nullptr);
+  }
 }
 
 void MsptiProfiler::MsptiProfilerPimpl::doStop() {
@@ -311,38 +378,62 @@ void MsptiProfiler::MsptiProfilerPimpl::doStop() {
     std::lock_guard<std::mutex> lock(activeStatesMutex);
     activeStates.clear();
   }
-  profiler.correlation.corrIdToExternId.clear();
-  profiler.correlation.externIdToState.clear();
-  pendingKernelActivities.store(0, std::memory_order_relaxed);
-  std::lock_guard<std::mutex> lock(pendingExternalIdsMutex);
+  std::scoped_lock lock(activityMutex, pendingExternalIdsMutex);
+  profiler.correlation.clear();
   pendingExternalIds.clear();
+  pendingKernels.clear();
 }
 
 MsptiProfiler::MsptiProfiler() {
+  metricBuffer = std::make_unique<MetricBuffer>(
+      getIntEnv("TRITON_PROFILE_METRIC_BUFFER_SIZE", 64 * 1024 * 1024),
+      &AscendRuntime::instance(), /*mappedHostBuffer=*/false);
   pImpl = std::make_unique<MsptiProfilerPimpl>(*this);
 }
 
 MsptiProfiler::~MsptiProfiler() = default;
 
+void MsptiProfiler::setSessionContext(Data *data, ContextSource *source) {
+  std::lock_guard<std::mutex> lock(sessionsMutex);
+  sessions[data] = source;
+}
+
+bool MsptiProfiler::releaseSession(Data *data) {
+  std::lock_guard<std::mutex> lock(sessionsMutex);
+  sessions.erase(data);
+  return sessions.empty();
+}
+
 void MsptiProfiler::setState(std::optional<Context> state) {
   std::lock_guard<std::mutex> lock(activeStatesMutex);
   const auto threadId = std::this_thread::get_id();
+  activeStates.erase(threadId);
   if (state)
-    activeStates[threadId] = std::move(*state);
-  else
-    activeStates.erase(threadId);
+    activeStates.try_emplace(threadId, state->name, true);
 }
 
 void MsptiProfiler::startOp(const Scope &scope) {
+  // Finish older phases before submitting the first launch of the next one.
+  // Serializing from the MSPTI worker can block on Python device queries.
+  if (periodicFlushingEnabled) {
+    for (auto *data : dataSet) {
+      const auto phase = data->getPhaseInfo();
+      if (phase.current && !phase.isComplete(phase.current - 1)) {
+        flush();
+        break;
+      }
+    }
+  }
   GPUProfiler<MsptiProfiler>::startOp(scope);
   correlation.externIdToState.upsert(scope.scopeId, [&](ExternIdState &state) {
     state.numNodes = 1;
     state.dataToEntry = threadState.dataToEntry;
-    state.isMissingName = callbackCreatingOp;
+    state.isMissingName = false;
   });
-  if (callbackCreatingOp)
-    return;
   std::lock_guard<std::mutex> lock(pendingExternalIdsMutex);
+  // Account for work waiting in the host task queue too. The activity's
+  // correlation ID is assigned later, so pair submit/complete by external ID.
+  correlation.submit(1, scope.scopeId);
   pendingExternalIds.push_back(static_cast<uint64_t>(scope.scopeId));
 }
 
@@ -351,11 +442,15 @@ void MsptiProfiler::stopOp(const Scope &scope) {
 }
 
 void MsptiProfiler::doSetMode(const std::vector<std::string> &modeAndOptions) {
-  auto mode = modeAndOptions[0];
-  if (!mode.empty()) {
-    throw std::invalid_argument("[PROTON] MsptiProfiler: unsupported mode: " +
-                                mode);
-  }
+  const auto mode = toLower(modeAndOptions.front());
+  periodicFlushingEnabled = false;
+  periodicFlushingFormat.clear();
+  if (mode == "periodic_flushing")
+    detail::setPeriodicFlushingMode(periodicFlushingEnabled,
+                                    periodicFlushingFormat, modeAndOptions,
+                                    "MsptiProfiler");
+  else if (!mode.empty())
+    throw makeInvalidArgument("MsptiProfiler: unsupported mode: " + mode);
 }
 
 } // namespace proton

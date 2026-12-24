@@ -1,7 +1,6 @@
 #include "TraceDataIO/TraceWriter.h"
 #include <algorithm>
 #include <cmath>
-#include <stdexcept>
 #include <iostream>
 #include <limits>
 #include <sstream>
@@ -244,10 +243,18 @@ void writeProfileEvents(json &object, const BlockTrace &blockTrace,
         element["ts"] = 0;
       }
       json args;
-      args["Init Time (ns)"] = blockTrace.initTime;
-      args["Post Final Time (ns)"] = blockTrace.postFinalTime;
-      args["Finalization Time (ns)"] =
-          blockTrace.postFinalTime - blockTrace.preFinalTime;
+      if (!metadata.channelTrace) {
+        const auto toNs = [freq](uint64_t ticks) -> uint64_t {
+          if (freq == 1000.0)
+            return ticks;
+          return static_cast<uint64_t>(ticks * (1000.0L / freq));
+        };
+        args["Init Time (ns)"] = toNs(blockTrace.initTime);
+        args["Post Final Time (ns)"] = toNs(blockTrace.postFinalTime);
+        if (blockTrace.postFinalTime >= blockTrace.preFinalTime)
+          args["Finalization Time (ns)"] =
+              toNs(blockTrace.postFinalTime - blockTrace.preFinalTime);
+      }
       args["Frequency (MHz)"] = freq;
       element["args"] = args;
       element["args"]["call_stack"] = callStack;

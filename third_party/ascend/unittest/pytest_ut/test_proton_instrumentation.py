@@ -3,6 +3,7 @@ import json
 import math
 import struct
 from collections import Counter
+from types import SimpleNamespace
 from unittest.mock import Mock, call
 
 import pytest
@@ -10,8 +11,6 @@ import torch
 
 pytest.importorskip("torch_npu")
 pytest.importorskip("triton._C.libproton")
-pytest.skip("1221 sync leftover: Proton temporarily disabled; MSPTI profiler is not registered",
-            allow_module_level=True)
 import triton
 import triton.language as tl
 import triton.profiler as proton
@@ -97,10 +96,15 @@ def _check_instrumentation(tmp_path, n):
         assert compiled.metadata.profile_num_units == 1
         assert counts["kernel"] == 2 * grid[0]
         assert all(e["ph"] == "X" and math.isfinite(e["dur"]) and e["dur"] >= 0 for e in events)
+        for e in events:
+            args = e["args"]
+            assert args["Post Final Time (ns)"] >= args["Init Time (ns)"]
+            assert args["Finalization Time (ns)"] >= 0
         return
     assert (compiled.metadata.profile_scratch_size, compiled.metadata.profile_scratch_align) == (0, 1)
     for e in events:
         args = e["args"]
+        assert "Init Time (ns)" not in args and "Post Final Time (ns)" not in args
         assert args["coverage"] == "sampled_hardware_channels"
         assert args["all_logical_blocks"] is False and args["channel_id_is_core_id"] is False
         freq = args["Frequency (MHz)"]
@@ -207,10 +211,74 @@ def test_kernel_without_records(tmp_path, data, suffix):
         assert not hasattr(compiled.metadata, "proton_metadata")
     path = base.with_suffix(suffix)
     if data == "trace":
-        assert path.read_bytes() == b""
+        assert json.loads(path.read_text())["traceEvents"] == []
     else:
         root = json.loads(path.read_text())[0]
         assert root["frame"]["name"] == "ROOT" and root["children"] == []
+
+
+def test_software_buffer_trace_replay(tmp_path):
+    # Replay the ProtonToHIVM software ABI via a real device allocation. This
+    # also checks its 50 MHz timestamps on hosts with only A5 hardware.
+    from triton._C.libproton import proton as native
+
+    base = tmp_path / "software"
+    metadata = tmp_path / "metadata.json"
+    metadata.write_text(json.dumps({"profile_scratch_size": 64, "profile_num_units": 1}))
+    # 40-byte header, one word count, two tagged 64-bit records, alignment.
+    raw = struct.pack("<IIIIQQQIIIII4x", 0xDEADBEEF, 0, 0, 16, 100, 165, 170, 4, 0, 110, 0x80000000, 150)
+    buffer = torch.tensor(list(raw), dtype=torch.uint8, device="npu")
+    torch.npu.synchronize()
+    function = 0xCA75
+    session = proton.start(str(base), backend="instrumentation", data="trace")
+    try:
+        native.init_function_metadata(function, "old", [(0, "stale")], [], str(metadata))
+        native.destroy_function_metadata(function)
+        native.init_function_metadata(function, "new", [(0, "scoped")], [], str(metadata))
+        native.enter_instrumented_op(0, function, buffer.data_ptr(), len(raw))
+        native.exit_instrumented_op(0, function, buffer.data_ptr(), len(raw))
+    finally:
+        native.destroy_function_metadata(function)
+        proton.finalize(session)
+    event, = json.loads(base.with_suffix(".chrome_trace").read_text())["traceEvents"]
+    assert event["name"] == "scoped"
+    assert event["dur"] == pytest.approx(0.8)
+    assert event["args"]["Init Time (ns)"] == 2000
+    assert event["args"]["Post Final Time (ns)"] == 3400
+    assert event["args"]["Finalization Time (ns)"] == 100
+
+
+def test_scratch_and_unload(monkeypatch):
+    from triton.profiler.hooks import instrumentation as instrument
+
+    hook = instrument.InstrumentationHook(None)
+    hook.profile_buffer_alignment = 64
+    scratch = hook.allocator(65, 64, None)
+    assert hook.buffer.data_ptr() == scratch.data_ptr()
+    assert hook.buffer.numel() == 65 and scratch.numel() == 128
+    assert hook.allocator(0, 64, None) is None
+    assert hook.buffer is None
+
+    native = Mock()
+    monkeypatch.setattr(instrument, "libproton", native)
+    hook.buffer = scratch
+    empty = SimpleNamespace(data={"function": 1}, _proton_collection="none")
+    hook.exit(empty)
+    assert hook.buffer is None
+    native.exit_instrumented_op.assert_not_called()
+
+    hook.buffer = scratch
+    native.exit_instrumented_op.side_effect = RuntimeError("failed to read scratch")
+    with pytest.raises(RuntimeError, match="failed to read scratch"):
+        hook.exit(SimpleNamespace(data={"function": 2, "stream": 0}))
+    assert hook.buffer is None
+
+    hook.metadata_path.update({1: "first.json", 2: "second.json"})
+    hook._warmup_remaining.update({1: 2, 2: 1})
+    hook.destroy_handle(None, 1, "first", {}, "hash")
+    native.destroy_function_metadata.assert_called_once_with(1)
+    assert hook.metadata_path == {2: "second.json"}
+    assert hook._warmup_remaining == {2: 1}
 
 
 def _scopes(node, name):
@@ -231,6 +299,8 @@ def test_cached_kernel_hook_routing(tmp_path, monkeypatch):
         base = tmp_path / f"cached_{i}"
         session = proton.start(str(base), backend="instrumentation")
         try:
+            # No hardware monitor command or stale record for a zero grid.
+            restart_add[(0, )](x, x, out, BLOCK=256, block_batching_factor=1)
             for _ in range(launches):
                 handles.append(restart_add[(1, )](x, x, out, BLOCK=256, block_batching_factor=1).function)
             torch.npu.synchronize()

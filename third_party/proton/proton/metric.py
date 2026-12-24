@@ -47,6 +47,10 @@ def _get_kernel(kernel_fn, *args):
 
 
 def set_metric_kernels():
+    # MSPTI collects eager metrics on the host. GPU queue helpers require
+    # uint64 atomics and a GPU launch ABI that the NPU runtime does not use.
+    if driver.active.get_current_target().backend == "npu":
+        return
     mock_ptr = MockTensor(tl.uint64)
     mock_seq_id = 0
     mock_size = 1
@@ -146,7 +150,15 @@ def transform_tensor_metrics(metrics: dict[str, Any]) -> tuple[dict[str, Any], d
     scalar_metrics: dict[str, Any] = {}
     for key, value in metrics.items():
         if hasattr(value, "data_ptr"):  # tensor
-            if value.device.type == "cpu":
+            if value.device.type == "npu":
+                # Synchronize the framework stream before inspecting the value;
+                # converting to double on device is not supported on all NPUs.
+                host = value.detach().cpu()
+                if not host.numel():
+                    raise ValueError("Proton metrics must contain at least one element")
+                metric = host.item() if host.numel() == 1 else host.reshape(-1).tolist()
+                scalar_metrics[key] = _scalar_metric_value(key, metric)
+            elif value.device.type == "cpu":
                 scalar_metrics[key] = _scalar_metric_value(key, value)
             else:  # device tensor
                 value, metric_index = _tensor_metric_value_and_index(key, value)

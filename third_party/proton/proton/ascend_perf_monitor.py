@@ -235,6 +235,4 @@ class PerfMonitorCollector:
         if incomplete or not records:
             raise RuntimeError(
                 f"Incomplete/empty performance monitor capture: {self.size} bytes, {incomplete} unmatched words/scopes")
-        if len({r[5] for r in records}) != 1:
-            raise RuntimeError("Mixed AIC/AIV clock domains")
         return records

@@ -2,20 +2,30 @@
 import ctypes
 import json
 import math
+import sys
 import threading
+import time
 
 import pytest
 import torch
 
 pytest.importorskip("torch_npu")
 pytest.importorskip("triton._C.libproton")
-pytest.skip("1221 sync leftover: Proton temporarily disabled; MSPTI profiler is not registered",
-            allow_module_level=True)
 import triton
 import triton.language as tl
 import triton.profiler as proton
 
 from proton_mspti_test_utils import run_mspti, run_mspti_cases
+
+
+def test_mspti_cli(monkeypatch):
+    from triton.profiler import proton as cli
+
+    assert cli._select_backend() == "mspti"
+    assert {"mspti", "instrumentation"} <= set(cli.libproton.get_available_profilers())
+    monkeypatch.setattr(sys, "argv", ["proton", "-b", "mspti", "-m", "periodic_flushing", "profile.py"])
+    args, command = cli.parse_arguments()
+    assert (args.backend, args.mode, command) == ("mspti", "periodic_flushing", ["profile.py"])
 
 
 @pytest.mark.proton_live_mspti
@@ -53,12 +63,15 @@ def launch(x, y, count, synchronize=True):
         torch.npu.synchronize()
 
 
-def kernel_count(path):
-    profile = json.loads(path.read_text(encoding="utf-8"))
+def profile_kernel_count(profile):
     return sum(
         node.get("metrics", {}).get("count", 0)
         for node in walk_profile(profile)
         if node.get("frame", {}).get("name") == "lifecycle_add_kernel")
+
+
+def kernel_count(path):
+    return profile_kernel_count(json.loads(path.read_text(encoding="utf-8")))
 
 
 @pytest.fixture(scope="module")
@@ -99,7 +112,9 @@ def case_multiple_sessions(tmp_path, npu_tensors):
     try:
         with proton.scope("both_sessions"):
             launch(x, y, 2)
-        proton.deactivate(session0)
+        proton.finalize(session0)
+        # Ending one session twice must not stop the shared MSPTI subscriber.
+        proton.finalize(session0)
         with proton.scope("second_session_only"):
             launch(x, y, 3)
     finally:
@@ -108,6 +123,130 @@ def case_multiple_sessions(tmp_path, npu_tensors):
 
     assert kernel_count(path0) == 2
     assert kernel_count(path1) == 5
+
+
+def case_flush_read_clear(tmp_path, npu_tensors):
+    import msgpack
+
+    x, y = npu_tensors
+    session = proton.start(str(tmp_path / "read"), backend="mspti", hook="triton")
+    try:
+        with proton.scope("before"):
+            launch(x, y, 2)
+        phase = proton.data.advance_phase(session)
+        assert phase == 1
+        with proton.scope("after"):
+            launch(x, y, 3)
+        proton.deactivate(session, flushing=True)
+        assert proton.data.is_phase_complete(session, 0)
+        assert not proton.data.is_phase_complete(session, phase)
+        for index, expected in enumerate((2, 3)):
+            profile = proton.data.get(session, phase=index)
+            assert profile_kernel_count(profile) == expected
+            packed = proton.data.get_msgpack(session, phase=index)
+            assert msgpack.loads(packed, raw=False, strict_map_key=False) == profile
+        proton.data.clear(session, phase=phase, clear_up_to_phase=True)
+        assert proton.data.get(session, phase=phase)[0]["children"] == []
+        proton.activate(session)
+        with proton.scope("fresh"):
+            launch(x, y, 1)
+        proton.deactivate(session, flushing=True)
+        fresh = proton.data.get(session, phase=phase)
+        assert profile_kernel_count(fresh) == 1
+        assert [child["frame"]["name"] for child in fresh[0]["children"]] == ["fresh"]
+    finally:
+        proton.finalize(session)
+
+
+@pytest.mark.parametrize("fmt", ["hatchet", "hatchet_msgpack", "chrome_trace"])
+def case_periodic_flushing(tmp_path, npu_tensors, fmt):
+    x, y = npu_tensors
+    data = "trace" if fmt == "chrome_trace" else "tree"
+    base = tmp_path / "steps"
+    mode = "periodic_flushing" if fmt == "hatchet" else f"periodic_flushing:format={fmt}"
+    session = proton.start(str(base), backend="mspti", hook="triton", data=data, mode=mode)
+    try:
+        with proton.scope("first"):
+            launch(x, y, 1)
+        proton.data.advance_phase(session)
+        with proton.scope("second"):
+            launch(x, y, 2)
+        # A new launch must export the previous phase without deactivating.
+        assert proton.data.is_phase_complete(session, 0)
+        assert (tmp_path / f"steps.part_0.{fmt}").stat().st_size > 0
+        proton.deactivate(session, flushing=True)
+    finally:
+        proton.finalize(session, output_format=fmt)
+    assert len(list(tmp_path.glob(f"steps*.{fmt}"))) == 2
+    for phase, name in enumerate(("first", "second")):
+        path = tmp_path / f"steps.part_{phase}.{fmt}"
+        if fmt == "hatchet_msgpack":
+            import msgpack
+            profile = msgpack.loads(path.read_bytes(), raw=False, strict_map_key=False)
+        else:
+            profile = json.loads(path.read_text())
+        if data == "trace":
+            kernels = [e for e in profile["traceEvents"] if e.get("cat") == "kernel"]
+            assert len(kernels) == phase + 1
+            assert all(name in e["args"]["call_stack"] for e in kernels)
+        else:
+            assert profile_kernel_count(profile) == phase + 1
+            assert [child["frame"]["name"] for child in profile[0]["children"]] == [name]
+
+
+def case_exception_and_restart(tmp_path, npu_tensors):
+    x, y = npu_tensors
+    first = proton.start(str(tmp_path / "aborted"), backend="mspti", hook="triton")
+    try:
+        with pytest.raises(ValueError, match="interrupted"):
+            with proton.scope("exception"):
+                launch(x, y, 1)
+                raise ValueError("interrupted")
+    finally:
+        proton.finalize(first)
+    assert kernel_count(tmp_path / "aborted.hatchet") == 1
+    second = proton.start(str(tmp_path / "resumed"), backend="mspti", hook="triton")
+    try:
+        with proton.scope("resumed"):
+            launch(x, y, 2)
+    finally:
+        proton.finalize(second)
+    profile = json.loads((tmp_path / "resumed.hatchet").read_text())
+    assert profile_kernel_count(profile) == 2
+    assert [child["frame"]["name"] for child in profile[0]["children"]] == ["resumed"]
+
+
+def case_vector_metrics(tmp_path, npu_tensors):
+    x, y = npu_tensors
+    metrics = {
+        "bytes": torch.tensor([64, 32], device="npu"),
+        "flops32": [16, 8],
+        "samples": torch.tensor(2, device="npu"),
+    }
+    session = proton.start(str(tmp_path / "metrics"), backend="mspti")
+    try:
+        with proton.scope("work", metrics=metrics):
+            launch(x, y, 1)
+        proton.deactivate(session, flushing=True)
+        profile = proton.data.get(session)
+    finally:
+        proton.finalize(session)
+    work = next(child for child in profile[0]["children"] if child["frame"]["name"] == "work")
+    assert work["metrics"]["bytes"] == [64, 32]
+    assert work["metrics"]["flops32"] == [16.0, 8.0]
+    assert work["metrics"]["samples"] == 2
+    assert profile_kernel_count([work]) == 1
+
+
+def case_do_bench_proton(npu_tensors):
+    from triton.testing import do_bench_proton
+
+    x, y = npu_tensors
+    # Two launches in one iteration must contribute to the same sample.
+    samples = do_bench_proton(lambda: launch(x, y, 2, synchronize=False), warmup=0, rep=0, return_mode="all")
+    assert samples and all(math.isfinite(t) and t > 0 for t in samples)
+    if hasattr(ctypes.CDLL(None), "protonTestReplayLaunch"):
+        assert all(t == pytest.approx(250 / 1e6) for t in samples)
 
 
 def case_restart_after_finalize(tmp_path, npu_tensors):
@@ -149,6 +288,27 @@ def case_state_without_hook(tmp_path, npu_tensors):
         assert kernels[0].get("metrics", {}).get("count") == 1
 
 
+def case_python_context_on_worker(tmp_path):
+    # PyDLL holds the GIL while the caller waits for the runtime callback.
+    launch_worker = getattr(ctypes.PyDLL(None), "protonTestWorkerLaunch", None)
+    if launch_worker is None:
+        pytest.skip("requires the MSPTI replay library")
+    launch_worker.argtypes = [ctypes.c_uint32]
+    launch_worker.restype = None
+    session = proton.start(str(tmp_path / "worker"), backend="mspti", context="python")
+    try:
+        with proton.state("queued"):
+            launch_worker(torch.npu.current_device())
+    finally:
+        proton.finalize(session)
+    root = json.loads((tmp_path / "worker.hatchet").read_text())[0]
+    state, = root["children"]
+    kernel, = state["children"]
+    assert state["frame"]["name"] == "queued"
+    assert kernel["frame"]["name"] == "worker"
+    assert kernel["metrics"]["count"] == 1
+
+
 def case_multiple_streams(tmp_path, npu_tensors):
     x, _ = npu_tensors
     path = tmp_path / "streams.hatchet"
@@ -156,14 +316,18 @@ def case_multiple_streams(tmp_path, npu_tensors):
     try:
         streams = [torch.npu.Stream(), torch.npu.Stream()]
         outputs = [torch.empty_like(x), torch.empty_like(x)]
-        for stream, output in zip(streams, outputs):
-            with torch.npu.stream(stream):
-                launch(x, output, 4, synchronize=False)
+        for i, (stream, output) in enumerate(zip(streams, outputs)):
+            with torch.npu.stream(stream), proton.scope(f"stream_{i}"):
+                launch(x, output, 3 + 2 * i, synchronize=False)
         torch.npu.synchronize()
     finally:
         proton.finalize(session)
 
-    assert kernel_count(path) == 8
+    profile = json.loads(path.read_text())
+    assert profile_kernel_count(profile) == 8
+    assert {node["frame"]["name"]: profile_kernel_count([node]) for node in profile[0]["children"]} == {
+        "stream_0": 3, "stream_1": 5
+    }
 
 
 def case_multiple_threads(tmp_path, npu_tensors):
@@ -207,13 +371,26 @@ def case_chrome_trace(tmp_path, npu_tensors):
         hook="triton",
     )
     try:
-        with proton.scope("trace_scope"):
+        with proton.scope("trace_scope") as scope:
             launch(x, y, 2)
     finally:
         proton.finalize(session)
 
     trace = json.loads(path.read_text(encoding="utf-8"))
-    assert sum(event.get("name") == "lifecycle_add_kernel" for event in trace["traceEvents"]) == 2
+    assert abs(time.time_ns() - trace["baseTimeNanoseconds"]) < 60 * 1_000_000_000
+    events = trace["traceEvents"]
+    cpu, = [e for e in events if e.get("cat") == "scope" and e["name"] == "trace_scope"]
+    assert cpu["args"]["scope_id"] == scope.id
+    kernels = [e for e in events if e.get("cat") == "kernel" and e["name"] == "lifecycle_add_kernel"]
+    assert len(kernels) == 2
+    for kernel in kernels:
+        assert kernel["dur"] > 0 and "trace_scope" in kernel["args"]["call_stack"]
+        assert cpu["ts"] <= kernel["ts"] <= cpu["ts"] + cpu["dur"]
+    flows = [e for e in events if e.get("cat") == "flow"]
+    starts = [e["id"] for e in flows if e["ph"] == "s"]
+    ends = [e for e in flows if e["ph"] == "f"]
+    assert len(set(starts)) == 2 and sorted(starts) == sorted(e["id"] for e in ends)
+    assert sorted(e["ts"] for e in ends) == sorted(e["ts"] for e in kernels)
 
 
 def case_smoke(tmp_path, npu_tensors):
@@ -250,6 +427,60 @@ def metadata_add(x, y, z, n: tl.constexpr, BLOCK: tl.constexpr):
     offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     tl.store(z + offsets,
              tl.load(x + offsets, offsets < n, other=0) + tl.load(y + offsets, offsets < n, other=0), offsets < n)
+
+
+def case_resume_after_other_session_ends(tmp_path, npu_tensors):
+    x, y = npu_tensors
+    first = proton.start(str(tmp_path / "first"), backend="mspti")
+    second = proton.start(str(tmp_path / "second"), backend="mspti", hook="triton")
+    try:
+        proton.deactivate(second, flushing=True)
+        launch(x, y, 1)
+        proton.finalize(first)
+        subscribed = getattr(ctypes.CDLL(None), "protonTestSubscribed", None)
+        if subscribed:
+            assert subscribed()
+        proton.activate(second)
+        metadata_add[(4, )](x, x, y, 1024, BLOCK=256)
+        torch.npu.synchronize()
+    finally:
+        proton.finalize(first)
+        proton.finalize(second)
+    if subscribed:
+        assert not subscribed()
+    assert kernel_count(tmp_path / "first.hatchet") == 1
+    profile = json.loads((tmp_path / "second.hatchet").read_text())
+    named, = [node for node in walk_profile(profile) if node.get("frame", {}).get("name") == "named_add"]
+    assert named["metrics"]["flops32"] == 1024
+    assert profile_kernel_count(profile) == 0
+
+
+def case_metadata_filter(tmp_path, npu_tensors):
+    from triton.profiler.hooks.launch import LaunchHook
+
+    x, y = npu_tensors
+    metadata_add[(4, )](x, x, y, 1024, BLOCK=256)
+    torch.npu.synchronize()
+    hook = LaunchHook()
+    session = proton.start(str(tmp_path / "filtered"), backend="mspti", hook=hook)
+    try:
+        hook.configure(exclude="metadata_add")
+        with proton.scope("excluded"):
+            metadata_add[(4, )](x, x, y, 1024, BLOCK=256)
+            torch.npu.synchronize()
+        hook.configure()
+        with proton.scope("included"):
+            metadata_add[(4, )](x, x, y, 1024, BLOCK=256)
+            torch.npu.synchronize()
+    finally:
+        hook.configure()
+        proton.finalize(session)
+    profile = json.loads((tmp_path / "filtered.hatchet").read_text())
+    named, = [node for node in walk_profile(profile) if node.get("frame", {}).get("name") == "named_add"]
+    assert named["metrics"]["count"] == 1
+    assert named["metrics"]["flops32"] == 1024
+    included = next(child for child in profile[0]["children"] if child["frame"]["name"] == "included")
+    assert named in included["children"]
 
 
 @pytest.mark.parametrize("hook", [None, "triton"])

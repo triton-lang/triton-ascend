@@ -23,7 +23,10 @@ struct ExternLibMspti : public ExternLibBase {
   static void *lib;
 };
 
-void *ExternLibMspti::lib = nullptr;
+// MSPTI registers its runtime hooks at process startup. Prefer the preloaded
+// instance (including a user-selected version) over a different build-time
+// CANN path. Two copies would split subscription and activity delivery.
+void *ExternLibMspti::lib = dlopen("libmspti.so", RTLD_NOLOAD | RTLD_LAZY);
 
 DEFINE_DISPATCH(ExternLibMspti, subscribe, msptiSubscribe,
                 msptiSubscriberHandle *, msptiCallbackFunc, void *)
@@ -46,6 +49,8 @@ DEFINE_DISPATCH(ExternLibMspti, activityDisable, msptiActivityDisable,
 
 DEFINE_DISPATCH(ExternLibMspti, activityFlushAll, msptiActivityFlushAll,
                 uint32_t)
+
+DEFINE_DISPATCH(ExternLibMspti, getTimestamp, msptiGetTimestamp, uint64_t *)
 
 DEFINE_DISPATCH(ExternLibMspti, activityGetNextRecord,
                 msptiActivityGetNextRecord, uint8_t *, size_t, msptiActivity **)

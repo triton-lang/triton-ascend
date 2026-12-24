@@ -71,8 +71,9 @@ def run_mspti_cases(test_file):
             _install_launch_replay(library, monkeypatch)
         sys.exit(
             pytest.main([
-                test_file, "--noconftest", "-o", "python_functions=case_*", "-o", "addopts=", "--basetemp",
-                str(Path(sys.argv[2]) / "mspti"), "-v"
+                test_file, "--noconftest", "-o", "python_functions=case_*", "-o", "addopts=", "-o",
+                "markers=proton_live_mspti: live MSPTI capture", "--basetemp",
+                str(Path(sys.argv[2]) / "mspti"), "-v", "-s", "--tb=short"
             ]))
 
 
@@ -92,10 +93,13 @@ _REPLAY_SOURCE = r"""
 // Test-only MSPTI activity source. The subscriber and buffer consumer are TA's.
 #include <mspti.h>
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <mutex>
 #include <new>
 #include <string>
+#include <thread>
 #include <vector>
 
 struct msptiSubscriber_st {
@@ -112,7 +116,7 @@ thread_local std::vector<uint64_t> externalIds;
 std::atomic<uint64_t> nextId{1};
 
 struct Launch {
-  uint64_t id, externalId;
+  uint64_t id, externalId, start;
   uint32_t device, stream;
   std::string name;
 };
@@ -122,8 +126,17 @@ std::vector<Launch> pending;
 struct Packet {
   msptiActivityKernel kernel{};
   msptiActivityExternalCorrelation external{};
+  bool kernelOnly{}, externalOnly{};
 };
 } // namespace
+
+msptiResult msptiGetTimestamp(uint64_t *timestamp) {
+  // Keep activities in the same, deliberately non-wall-clock, domain as
+  // msptiGetTimestamp. The profiler must calibrate before emitting a trace.
+  using namespace std::chrono;
+  *timestamp = duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count();
+  return MSPTI_SUCCESS;
+}
 
 extern "C" void protonTestReplayLaunch(const char *name, uint32_t device,
                                        uint32_t stream) {
@@ -137,13 +150,22 @@ extern "C" void protonTestReplayLaunch(const char *name, uint32_t device,
   subscriber.callback(subscriber.user, MSPTI_CB_DOMAIN_RUNTIME,
                       MSPTI_CBID_RUNTIME_AIV_LAUNCH, &data);
   if (!externalIds.empty()) {
+    uint64_t start;
+    msptiGetTimestamp(&start);
     std::lock_guard<std::mutex> lock(queueMutex);
     pending.push_back(
-        {data.correlationId, externalIds.back(), device, stream, name});
+        {data.correlationId, externalIds.back(), start, device, stream, name});
   }
   data.callbackSite = MSPTI_API_EXIT;
   subscriber.callback(subscriber.user, MSPTI_CB_DOMAIN_RUNTIME,
                       MSPTI_CBID_RUNTIME_AIV_LAUNCH, &data);
+}
+
+extern "C" int protonTestSubscribed() { return subscriber.callback != nullptr; }
+
+extern "C" void protonTestWorkerLaunch(uint32_t device) {
+  std::thread worker(protonTestReplayLaunch, "worker", device, 1);
+  worker.join();
 }
 
 msptiResult msptiSubscribe(msptiSubscriberHandle *handle, msptiCallbackFunc cb,
@@ -208,6 +230,8 @@ msptiResult msptiActivityFlushAll(uint32_t) {
     std::lock_guard<std::mutex> lock(queueMutex);
     launches.swap(pending);
   }
+  // A later stream can finish first. Attribution must use the correlation ID.
+  std::reverse(launches.begin(), launches.end());
   for (const auto &l : launches) {
     uint8_t *buf = nullptr;
     size_t size = 0, maxRecords = 0;
@@ -222,11 +246,26 @@ msptiResult msptiActivityFlushAll(uint32_t) {
     p->kernel.ds.deviceId = l.device;
     p->kernel.ds.streamId = l.stream;
     p->kernel.correlationId = p->external.correlationId = l.id;
-    p->kernel.start = l.id * 1000;
+    p->kernel.start = l.start;
     p->kernel.end = p->kernel.start + 125;
     p->external.kind = MSPTI_ACTIVITY_KIND_EXTERNAL_CORRELATION;
     p->external.externalKind = MSPTI_EXTERNAL_CORRELATION_KIND_CUSTOM0;
     p->external.externalId = l.externalId;
+    // Split alternate launches across callbacks. complete() releases the
+    // original buffer, so the consumer must retain its own activity copy.
+    if (l.id % 2) {
+      const auto external = p->external;
+      p->kernelOnly = true;
+      complete(buf, size, sizeof(Packet));
+      request(&buf, &size, &maxRecords);
+      if (!buf || size < sizeof(Packet)) {
+        complete(buf, size, 0);
+        return MSPTI_ERROR_INVALID_PARAMETER;
+      }
+      p = new (buf) Packet{};
+      p->external = external;
+      p->externalOnly = true;
+    }
     complete(buf, size, sizeof(Packet));
   }
   return MSPTI_SUCCESS;
@@ -239,9 +278,9 @@ msptiResult msptiActivityGetNextRecord(uint8_t *buf, size_t size,
   auto *p = reinterpret_cast<Packet *>(buf);
   auto *kernel = reinterpret_cast<msptiActivity *>(&p->kernel);
   // Deliberately deliver KERNEL before its EXTERNAL_CORRELATION mapping.
-  if (!*record)
+  if (!*record && !p->externalOnly)
     *record = kernel;
-  else if (*record == kernel)
+  else if (!p->kernelOnly && (!*record || *record == kernel))
     *record = reinterpret_cast<msptiActivity *>(&p->external);
   else
     return MSPTI_ERROR_MAX_LIMIT_REACHED;

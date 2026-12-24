@@ -58,6 +58,10 @@ class MsptiCorrelationHook(Hook):
         pass
 
     def enter(self, metadata: LazyDict) -> None:
+        # A concurrent metadata session already opens the op with its resolved name.
+        from .launch import LaunchHook
+        if any(isinstance(hook, LaunchHook) for hook in HookManager.active_hooks):
+            return
         kernel_name = metadata.data.get("name")
         if not kernel_name:
             return
@@ -132,7 +136,7 @@ class HookManager:
 
         # Check if any other sessions rely on this hook
         for hook in deactivated_hooks:
-            if not any(session_hooks[hook] for session_hooks in HookManager.session_hooks.values()):
+            if not any(session_hooks.get(hook, False) for session_hooks in HookManager.session_hooks.values()):
                 hook.deactivate()
                 HookManager.active_hooks.remove(hook)
 
@@ -167,11 +171,11 @@ class HookManager:
             for hook, active in popped_hooks.items():
                 if not active:
                     continue
-                if not any(session_hooks[hook] for session_hooks in HookManager.session_hooks.values()):
+                if not any(session_hooks.get(hook, False) for session_hooks in HookManager.session_hooks.values()):
                     hook.deactivate()
                     HookManager.active_hooks.remove(hook)
         # Unregister the heads
-        if not HookManager.active_hooks:
+        if not any(HookManager.session_hooks.values()):
             knobs.runtime.kernel_load_end_hook.remove(HookManager.init_handle)
             knobs.runtime.kernel_unload_hook.remove(HookManager.destroy_handle)
             knobs.runtime.launch_enter_hook.remove(HookManager.enter)

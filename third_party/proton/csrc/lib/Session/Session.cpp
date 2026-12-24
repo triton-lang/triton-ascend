@@ -77,9 +77,13 @@ void throwIfSessionNotInitialized(
 void Session::activate() {
   profiler->start();
   profiler->registerData(data.get());
+  if (auto *state = dynamic_cast<StateInterface *>(profiler))
+    state->setSessionContext(data.get(), contextSource.get());
 }
 
 void Session::deactivate(bool flushing) {
+  if (auto *state = dynamic_cast<StateInterface *>(profiler))
+    state->setSessionContext(data.get(), nullptr);
   if (flushing)
     profiler->flush();
   profiler->unregisterData(data.get());
@@ -87,7 +91,9 @@ void Session::deactivate(bool flushing) {
 
 void Session::finalize(const std::string &outputFormat) {
   profiler->flush();
-  profiler->stop();
+  auto *state = dynamic_cast<StateInterface *>(profiler);
+  if (!state || state->releaseSession(data.get()))
+    profiler->stop();
   data->dump(outputFormat);
 }
 

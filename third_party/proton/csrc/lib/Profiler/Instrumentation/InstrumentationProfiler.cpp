@@ -15,6 +15,7 @@
 #include <limits>
 #include <map>
 #include <numeric>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -45,7 +46,9 @@ void InstrumentationProfiler::recordInstrumentationEvents(
     }
   }
   const auto &name = functionNames.at(functionId);
-  enterOp(Scope(name));
+  std::optional<Scope> scope;
+  if (!isOpInProgress())
+    enterOp(scope.emplace(name));
   void *device = runtime->getDevice();
   for (const auto &record : records) {
     auto duration = record[4] - record[3];
@@ -64,7 +67,8 @@ void InstrumentationProfiler::recordInstrumentationEvents(
           /*channelTrace=*/true));
     }
   }
-  exitOp(Scope(name));
+  if (scope)
+    exitOp(*scope);
 #endif
 }
 
@@ -258,6 +262,8 @@ void InstrumentationProfiler::enterInstrumentedOp(uint64_t streamId,
                                                   uint64_t functionId,
                                                   uint8_t *buffer,
                                                   size_t size) {
+  if (!buffer || !size)
+    return;
   if (!hostBuffer) {
     runtime->allocateHostBuffer(&hostBuffer, DEFAULT_HOST_BUFFER_SIZE);
   }
@@ -266,7 +272,7 @@ void InstrumentationProfiler::enterInstrumentedOp(uint64_t streamId,
 void InstrumentationProfiler::exitInstrumentedOp(uint64_t streamId,
                                                  uint64_t functionId,
                                                  uint8_t *buffer, size_t size) {
-  if (!buffer || !hostBuffer)
+  if (!buffer || !size || !hostBuffer)
     return;
 
   void *device = runtime->getDevice();
@@ -286,7 +292,9 @@ void InstrumentationProfiler::exitInstrumentedOp(uint64_t streamId,
   }
 
   const auto &functionName = functionNames[functionId];
-  enterOp(Scope(functionName));
+  std::optional<Scope> scope;
+  if (!isOpInProgress())
+    enterOp(scope.emplace(functionName));
 
   auto config = getParserConfig(functionId, size);
   auto circularLayoutConfig =
@@ -361,7 +369,8 @@ void InstrumentationProfiler::exitInstrumentedOp(uint64_t streamId,
         }
       });
 
-  exitOp(Scope(functionName));
+  if (scope)
+    exitOp(*scope);
 }
 
 void InstrumentationProfiler::addMetrics(

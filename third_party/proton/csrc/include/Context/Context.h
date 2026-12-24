@@ -98,7 +98,10 @@ public:
   static std::optional<Context> getThreadState() { return state; }
 
   static void setThreadState(std::optional<Context> newState) {
-    state = std::move(newState);
+    if (newState)
+      state.emplace(*newState);
+    else
+      state.reset();
   }
 
   virtual size_t getDepth() = 0;
@@ -108,12 +111,17 @@ protected:
   static thread_local std::optional<Context> state;
 };
 
+class Data;
+
 /// Optional notifications for profilers whose callbacks need launch-thread
 /// state.
 class StateInterface {
 public:
   virtual ~StateInterface() = default;
   virtual void setState(std::optional<Context> state) = 0;
+  virtual void setSessionContext(Data *data, ContextSource *source) = 0;
+  // Return true when no session, including paused ones, needs the profiler.
+  virtual bool releaseSession(Data *data) = 0;
 };
 
 /// A scope is a context with a unique identifier.

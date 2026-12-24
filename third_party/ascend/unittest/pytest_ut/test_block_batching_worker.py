@@ -4,12 +4,14 @@ from hashlib import sha256
 import json
 from pathlib import Path
 import subprocess
+import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
 from block_batching_test_utils import assign_npu  # noqa: F401
+from triton import knobs
 from triton.backends.ascend import block_batching as batch
 from triton.compiler import compiler
 from triton.runtime import cache
@@ -84,6 +86,42 @@ def build(tmp_path, monkeypatch):
         return batch._resolve(SimpleNamespace(hash=identity), request, None, {}, b"ttir", force)
 
     return SimpleNamespace(run=attempt, submit=mock, load=load, chosen=chosen, dirs=submitted)
+
+
+def test_worker_restores_python_overrides_without_changing_environment(build, tmp_path, monkeypatch):
+    monkeypatch.setattr(knobs, "propagate_env", False)
+    monkeypatch.setenv("TRITON_KERNEL_DUMP", "0")
+    monkeypatch.setitem(vars(knobs.compilation), "dump_ir", True)
+    monkeypatch.setitem(vars(knobs.compilation), "instrumentation_mode", "test")
+    monkeypatch.setitem(vars(knobs.compilation), "listener", Mock())
+    monkeypatch.setitem(vars(knobs.ascend), "print_ub_bits", True)
+    monkeypatch.setitem(vars(knobs.autotuning), "cache", True)
+    monkeypatch.setitem(vars(knobs.cache), "dir", str(tmp_path / "cache"))
+    monkeypatch.setitem(vars(knobs.cache), "dump_dir", str(tmp_path / "dump"))
+    build.run(force=True, knobs=batch._compile_knobs())
+    request = build.submit.call_args.args[1]
+    (tmp_path / "compile.json").write_text(json.dumps(request))
+    probe = """
+import os
+from triton import knobs
+from triton.backends.ascend import block_batching as batch
+
+def check(path, request):
+    assert knobs.compilation.dump_ir and knobs.compilation.always_compile
+    assert knobs.compilation.instrumentation_mode == "test"
+    assert knobs.ascend.print_ub_bits and knobs.autotuning.cache
+    assert not knobs.propagate_env and os.environ["TRITON_KERNEL_DUMP"] == "0"
+    assert knobs.cache.dir == str(path / "cache") and knobs.cache.dump_dir == str(path / "dump")
+    return {}
+
+batch._compile_job = check
+batch._worker()
+"""
+    subprocess.run([sys.executable, "-c", probe, str(tmp_path.resolve())], check=True)
+    monkeypatch.setitem(vars(knobs.compilation), "instrumentation_mode", "")
+    build.run(knobs=batch._compile_knobs())
+    assert build.submit.call_count == 2
+    assert batch._candidate_source_hash(request) != batch._candidate_source_hash(build.submit.call_args.args[1])
 
 
 def test_worker_cache_revalidates_the_binary_on_every_cold_hit(build, tmp_path):
@@ -193,10 +231,13 @@ def test_public_compile_returns_launchable_baseline_for_static_exclusion(monkeyp
     assert batch.compile_bundle(backend, object(), dict(block_batching_factor=2), lambda _: baseline) is baseline
 
 
-def test_jit_and_public_auto_requests_share_the_same_decision_key(monkeypatch):
+@pytest.mark.parametrize("folded", [(1, ), 1, "folded"])
+def test_jit_and_public_auto_requests_share_the_same_decision_key(monkeypatch, folded):
     from triton._C.libtriton import ascend
     source = Mock(spec=compiler.ASTSource)
-    source.signature = {"x": "*fp32", "BLOCK": "constexpr", "data": "i32", "limit": "i32"}
+    source.signature = {"folded": "i32", "x": "*fp32", "BLOCK": "constexpr", "data": "i32", "limit": "i32"}
+    source.fn = SimpleNamespace(arg_names=["omitted", *source.signature])
+    source.constants = {(0, ): 8, folded: 32}
     source.name = "kernel"
     target = SimpleNamespace(arch="Ascend950", backend="npu", warp_size=0)
     metadata = SimpleNamespace(target=target, hash="F1", _asdict=dict)
@@ -209,16 +250,19 @@ def test_jit_and_public_auto_requests_share_the_same_decision_key(monkeypatch):
     monkeypatch.setattr(ascend, "block_data_only_arguments", lambda mod, count: [1])
     resolve = Mock(return_value=(dict(reason="unmerged"), None))
     monkeypatch.setattr(batch, "_resolve", resolve)
-    bound = dict(x=None, BLOCK=512, data=128, limit=99)
+    bound = dict(folded=32, x=None, BLOCK=512, data=128, limit=99)
     spec = [(ty, None) for ty in source.signature.values()]
     options = batch._prepare_launch("auto", (256, 1, 1), bound, spec, False)
     public = dict(options, block_auto_contract=json.dumps(options["block_auto_contract"]))
     for extra in (options, public):
         plan = batch.prepare(backend, base, ordinary, extra, {})
-        assert plan.positions == (0, 2, 3)
+        assert plan.positions == (1, 3, 4)
         request, prepared = resolve.call_args.args[1], resolve.call_args.args[3]
         assert request["scalars"] == [None, None, 99]
-        assert json.loads(prepared["block_auto_contract"])["arguments"]["data"] == {"kind": "scalar"}
+        contract = json.loads(prepared["block_auto_contract"])
+        assert contract["argument_order"] == ["x", "data", "limit"]
+        assert "folded" not in contract["arguments"]
+        assert contract["arguments"]["data"] == {"kind": "scalar"}
     assert resolve.call_args_list[0].args[1] == resolve.call_args_list[1].args[1]
 
     # Invalid device options must fail before materializing another IR module.
@@ -234,9 +278,10 @@ def test_jit_and_public_auto_requests_share_the_same_decision_key(monkeypatch):
 def test_candidate_initialization_cannot_hide_baseline_or_unknown_errors(monkeypatch, outcome):
     from triton._C.libtriton import ascend
     from triton.runtime.errors import OutOfResources
-    from triton import knobs
     source = Mock(spec=compiler.ASTSource)
-    source.signature = {"input": "*fp32", "BLOCK": "constexpr"}
+    source.signature = {"folded": "i32", "input": "*fp32", "BLOCK": "constexpr"}
+    source.fn = SimpleNamespace(arg_names=list(source.signature))
+    source.constants = {(0, ): 8}
     source.name = "kernel"
     source.make_ir.return_value = "ttir"
     ordinary = SimpleNamespace(is_pure_simt=False, ir_override=None)
@@ -282,7 +327,9 @@ def test_candidate_initialization_cannot_hide_baseline_or_unknown_errors(monkeyp
         h = compile_plan()
         assert h.baseline is base
         assert h.candidate is (candidate if outcome == "success" else None)
-        assert h.positions == (0, )
+        assert h.positions == (1, )
+        if outcome == "success":
+            assert batch.RuntimeGuard.call_args.args[2] == ["*fp32"]
 
 
 @pytest.mark.parametrize("rc,need,extra,refused", [(1, 4096, b"", True), (1, 128, b"", False),

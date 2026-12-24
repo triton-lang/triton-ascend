@@ -259,6 +259,7 @@ def _row_relative_vector(X, Y, O, P, N, SX, SY, SO, SCALE, SINGLETON: tl.constex
 
 
 class TestVV:
+
     @pytest.fixture(autouse=True)
     def batching_target(self, monkeypatch):
         require_batching_target(monkeypatch, include_legacy=True)

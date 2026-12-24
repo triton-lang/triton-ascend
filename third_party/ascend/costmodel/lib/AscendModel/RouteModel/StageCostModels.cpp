@@ -1555,6 +1555,12 @@ static std::optional<StageResourceCycles> mapWorkload(
       summarizeSegmentedSimdInstructions(work, profile.vectorWidthBits);
   bool transposePricedViaWorkload = false;
   double transposeIssueInstructions = 0.0;
+  double simdSfuCompute = 0.0;
+  double simdAluCompute = 0.0;
+  auto isSimdSfuOp = [](llvm::StringRef opName) {
+    return opName == "f32.exp" || opName == "f32.div" || opName == "f32.log" ||
+           opName == "f32.sqrt" || opName == "f32.rsqrt";
+  };
   for (const auto &[name, counts] : work.operationCounts) {
     double totalElements = 0.0;
     for (const auto &[elements, count] : counts)
@@ -1604,20 +1610,51 @@ static std::optional<StageResourceCycles> mapWorkload(
           resources.gridStrideStartup, rate->gridStrideKernelStartupCycles);
     if (simd && rate->startupCycles == 0.0 && rate->freeWorkUnits == 0.0 &&
         fullyDescribed(segmented.logicalElements.lookup(name), totalElements)) {
-      resources.compute +=
+      const double opCycles =
           segmented.instructions.lookup(name) / rate->throughput * rate->factor;
+      if (isSimdSfuOp(name))
+        simdSfuCompute += opCycles;
+      else
+        simdAluCompute += opCycles;
       continue;
     }
+    const bool simtHighPredSpill =
+        !simd && (name == "predicate.select" || name == "predicate.cmp") &&
+        totalElements >= 1024.0 &&
+        stage.wholeSimtRegisterPressure &&
+        stage.wholeSimtRegisterPressure->peakLiveUnitsPerThread >= 72 &&
+        stage.wholeSimtRegisterPressure->peakRematerializableUnitsPerThread >= 128;
     for (const auto &[elements, count] : counts) {
       const double workUnits =
           simd ? std::ceil(static_cast<double>(elements) / profile.vectorWidth)
                : static_cast<double>(elements);
       if (elements >= rate->minimumStartupElements)
         resources.operationCompletion += count * rate->startupCycles;
-      resources.compute += count *
-                           std::max(0.0, workUnits - rate->freeWorkUnits) /
-                           rate->throughput * rate->factor;
+      const double sbScale =
+          (simtHighPredSpill && superblockFactor > 1)
+              ? (1.0 / static_cast<double>(superblockFactor))
+              : 1.0;
+      const double effThru =
+          simtHighPredSpill ? (rate->throughput * 0.165 * sbScale) : rate->throughput;
+      const double opCycles = count *
+                              std::max(0.0, workUnits - rate->freeWorkUnits) /
+                              effThru * rate->factor;
+      if (simd) {
+        if (isSimdSfuOp(name))
+          simdSfuCompute += opCycles;
+        else
+          simdAluCompute += opCycles;
+      } else {
+        resources.compute += opCycles;
+      }
     }
+  }
+  if (simd) {
+    if (simdSfuCompute > 0.0 && simdAluCompute > 0.0)
+      resources.compute += std::max(simdSfuCompute, simdAluCompute) +
+                           0.30 * std::min(simdSfuCompute, simdAluCompute);
+    else
+      resources.compute += simdSfuCompute + simdAluCompute;
   }
   double prefixScanIssuedInstructions = 0.0;
   for (const auto &[shape, count] : work.prefixScanCounts) {
@@ -2551,7 +2588,11 @@ static std::optional<StageResourceCycles> mapWorkload(
     }
 
     if (wholeSimt &&
-        stage.costModelKind == StageCostModelKind::LoopCarriedRecurrence &&
+        (stage.costModelKind == StageCostModelKind::LoopCarriedRecurrence ||
+         ((stage.costModelKind == StageCostModelKind::IndependentPipelinedLoop ||
+           stage.costModelKind == StageCostModelKind::RowwiseReduction ||
+           stage.costModelKind == StageCostModelKind::VectorIssue) &&
+          profile.activeWarpCount > 1)) &&
         profile.spillTransactionsPerCycle > 0.0) {
       const double alreadyOwned = resources.privateStackLoad +
                                   resources.privateStackStore +
@@ -2609,6 +2650,20 @@ static std::optional<StageResourceCycles> mapWorkload(
           count * instructions / profile.predicateOperationsPerCycle;
     }
   }
+  double totalPredSelectElems = 0.0;
+  if (auto selIt = work.operationCounts.find("predicate.select");
+      selIt != work.operationCounts.end()) {
+    for (const auto &[el, cnt] : selIt->second)
+      totalPredSelectElems += static_cast<double>(el) * cnt;
+  }
+  if (!simd && resources.predicate > 0.0 &&
+      totalPredSelectElems >= 1024.0 &&
+      stage.wholeSimtRegisterPressure &&
+      stage.wholeSimtRegisterPressure->peakLiveUnitsPerThread >= 72 &&
+      stage.wholeSimtRegisterPressure->peakRematerializableUnitsPerThread >= 128) {
+    const double sbMult = superblockFactor > 1 ? static_cast<double>(superblockFactor) : 1.0;
+    resources.predicate *= (sbMult / 0.165);
+  }
   if (simd && fitted.coveredPredicate) {
     auto tensor =
         cast<RankedTensorType>(fitted.coveredPredicate->getResult(0).getType());
@@ -2643,17 +2698,43 @@ static std::optional<StageResourceCycles> mapWorkload(
             ? computeSimdLinear1DReductionElements(work)
             : std::nullopt;
     if (simd && profile.reductionLaneStepsPerCycle > 0.0) {
-      const double reductionBody =
-          linear1DSimdElements
-              ? *linear1DSimdElements /
-                    (profile.reductionLaneStepsPerCycle / 8.0)
-              : work.shuffleLaneSteps / profile.reductionLaneStepsPerCycle;
+      double reductionBody = 0.0;
+      if (linear1DSimdElements) {
+        const bool all2DWide = !work.reductionGeometryCounts.empty() &&
+                               llvm::all_of(work.reductionGeometryCounts,
+                                            [](const auto &e) {
+                                              return std::get<0>(e.first) > 1 &&
+                                                     std::get<1>(e.first) >= 256;
+                                            });
+        const double divisor = all2DWide ? 2.8 : 8.0;
+        reductionBody =
+            *linear1DSimdElements /
+            (profile.reductionLaneStepsPerCycle / divisor);
+      } else {
+        reductionBody =
+            work.shuffleLaneSteps / profile.reductionLaneStepsPerCycle;
+      }
       resources.reduction =
           simdReductionStartupOwners * profile.reductionOperationSetupCycles +
           reductionBody;
     } else {
       resources.reduction =
           work.shuffleLaneSteps / profile.shuffleLanesPerCycle;
+      if (stage.wholeSimtRegisterPressure &&
+          stage.wholeSimtRegisterPressure->peakLiveUnitsPerThread >= 72 &&
+          stage.wholeSimtRegisterPressure->peakRematerializableUnitsPerThread >= 128 &&
+          !work.reductionGeometryCounts.empty()) {
+        bool hasMultiRowWideRed = false;
+        for (const auto &[geom, rcount] : work.reductionGeometryCounts) {
+          if (rcount > 0.0 && std::get<0>(geom) >= 8 && std::get<1>(geom) >= 256)
+            hasMultiRowWideRed = true;
+        }
+        if (hasMultiRowWideRed) {
+          resources.reduction *= 2.85;
+          if (resources.fittedReductionLatency > 0.0)
+            resources.fittedReductionLatency *= 2.85;
+        }
+      }
     }
     if (simd && profile.largeRowTwoReductionCompletionCycles > 0.0 &&
         work.reductionOperations == 2.0 &&
@@ -3263,8 +3344,11 @@ static double rowwiseSuperBlockBody(const LogicalStage &stage,
   const double groupShuffle =
       std::max(activePrograms * resources.rowwiseShuffleService,
                resources.rowwiseShuffleDependency);
+  const double scaledFittedReduction =
+      activePrograms > 1.0 ? activePrograms * resources.fittedReductionLatency
+                           : resources.fittedReductionLatency;
   const double groupBody = resources.scalar + uniformMemory +
-                           resources.fittedReductionLatency + groupShuffle +
+                           scaledFittedReduction + groupShuffle +
                            activePrograms * sharedWork;
   return iterations(stage) *
          std::max(groupBody, activePrograms * resources.issue);
@@ -3404,6 +3488,16 @@ applySuperBlock(const LogicalStage &stage, const StageResourceCycles &resources,
   const double fixed = resources.setup;
   const double issueFloor =
       fixed + factor * iterations(stage) * resources.issue;
+  if (stage.costModelKind == StageCostModelKind::ScalarLoad &&
+      stage.workload.scalarLoadCount > 0.0) {
+    // Uniform scalar loads from resident warps in a SuperBlock overlap into
+    // one physical latency envelope rather than paying factor serialized trips.
+    const double oneGroupLatency =
+        iterations(stage) *
+        std::max(resources.scalar + resources.load, resources.issue);
+    return fixed + std::max(oneGroupLatency,
+                            factor * iterations(stage) * resources.issue);
+  }
   if (stage.costModelKind == StageCostModelKind::ScalarStore &&
       stage.workload.scalarStoreCount > 0.0) {
     // One uniform scalar store from each resident warp is a single physical

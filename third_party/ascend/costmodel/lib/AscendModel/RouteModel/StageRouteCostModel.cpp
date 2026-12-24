@@ -3529,6 +3529,130 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
     if (priceParentClasses && (stage.features.insideAutoBlockifyV1Loop ||
                                stage.model == "auto_blockify_loop"))
       plan.cyclesPerLogicalProgram += fullBody + unscaledHandoffCycles[index];
+    // Multi-wave scalar_load (e.g. small 1D weight/bias metadata): wave 1 pays
+    // cold DRAM/L2 latency, subsequent waves hit L1/L2 (~20 cycles).
+    if (stage.model == "scalar_load" &&
+        stage.features.insideAutoBlockifyV1Loop &&
+        (plan.candidate == StageKernelRouteKind::AllSIMD ||
+         plan.candidate == StageKernelRouteKind::AllSIMT)) {
+      const int64_t reps = plan.candidate == StageKernelRouteKind::AllSIMD
+                               ? schedule.programsPerSlot
+                               : schedule.wholeIterations;
+      if (reps > 1 && fullBody > 20.0) {
+        const double l1Body = std::min(fullBody, 20.0);
+        scaledStageCycles =
+            setup + fullBody + static_cast<double>(reps - 1) * l1Body;
+      }
+    }
+    // HBM-cold StridedShort cache-line bandwidth floor (SIMD): when true tensor
+    // working set exceeds 128 MiB (2x L2 on 950PR), strided accesses with
+    // inner stride >= 128B stream distinct 128B cache lines from HBM.
+    if (stage.features.insideAutoBlockifyV1Loop &&
+        (selected->resources.stridedShortLoadCompletion > 0.0 ||
+         selected->resources.stridedShortStoreCompletion > 0.0) &&
+        plan.candidate == StageKernelRouteKind::AllSIMD) {
+      double totalWsBytes = 0.0;
+      for (const LogicalStageCost &st : costTable.stages) {
+        const double stBytes = st.workload.loadBytes + st.workload.storeBytes;
+        totalWsBytes += stBytes *
+                        static_cast<double>(std::max<int64_t>(1, st.iterationCount)) *
+                        static_cast<double>(std::max<int64_t>(1, logicalPrograms));
+      }
+      if (totalWsBytes > 128.0 * 1024.0 * 1024.0) {
+        double perProgHbmFloor = 0.0;
+        for (const StageMemoryAccess &acc : stage.workload.memoryAccesses) {
+          if (acc.layoutClass() != StageMemoryAccess::LayoutClass::StridedShort)
+            continue;
+          const int64_t isb =
+              (!acc.strides.empty() && acc.strides.back() && acc.elementBits > 0)
+                  ? (*acc.strides.back() * (acc.elementBits / 8))
+                  : 0;
+          if (isb < 128)
+            continue;
+          int64_t elems = 1;
+          for (int64_t d : acc.shape)
+            elems *= std::max<int64_t>(1, d);
+          if (elems < 32)
+            continue;
+          const double cyclesPerLine = isb >= 512 ? 8.0 : 5.8;
+          perProgHbmFloor += acc.count * static_cast<double>(elems) * cyclesPerLine;
+        }
+        if (perProgHbmFloor > 0.0) {
+          const double hbmStageFloor =
+              setup + static_cast<double>(schedule.programsPerSlot) * perProgHbmFloor;
+          if (hbmStageFloor > scaledStageCycles)
+            scaledStageCycles = hbmStageFloor;
+        }
+      }
+    }
+    // HBM-cold SIMT StridedShort floor (>64 MiB working set, isb >= 128B):
+    // MICRO 1A confirmed L2-hot f32 isb=256/512B stays ~200c, whereas HBM-cold
+    // (>64 MiB) strided traffic scales linearly at ~0.040 * n * isb.
+    if (stage.features.insideAutoBlockifyV1Loop &&
+        (selected->resources.stridedShortLoadCompletion > 0.0 ||
+         selected->resources.stridedShortStoreCompletion > 0.0) &&
+        plan.candidate == StageKernelRouteKind::AllSIMT) {
+      double totalWsBytes = 0.0;
+      for (const LogicalStageCost &st : costTable.stages) {
+        totalWsBytes += (st.workload.loadBytes + st.workload.storeBytes) *
+                        static_cast<double>(std::max<int64_t>(1, st.iterationCount)) *
+                        static_cast<double>(std::max<int64_t>(1, logicalPrograms));
+      }
+      if (totalWsBytes > 64.0 * 1024.0 * 1024.0) {
+        double perProgFloor = 0.0;
+        for (const StageMemoryAccess &acc : stage.workload.memoryAccesses) {
+          if (acc.layoutClass() != StageMemoryAccess::LayoutClass::StridedShort)
+            continue;
+          const int64_t isb =
+              (!acc.strides.empty() && acc.strides.back() && acc.elementBits > 0)
+                  ? (*acc.strides.back() * (acc.elementBits / 8))
+                  : 0;
+          int64_t elems = 1;
+          for (int64_t d : acc.shape)
+            elems *= std::max<int64_t>(1, d);
+          if (isb >= 128 && elems >= 32) {
+            perProgFloor += acc.count * 0.040 * static_cast<double>(elems) *
+                            static_cast<double>(isb);
+          }
+        }
+        if (perProgFloor > 0.0) {
+          const double hbmSimtFloor =
+              setup + static_cast<double>(schedule.programsPerSlot) * perProgFloor;
+          if (hbmSimtFloor > scaledStageCycles)
+            scaledStageCycles = hbmSimtFloor;
+        }
+      }
+    }
+    if (stage.features.insideAutoBlockifyV1Loop &&
+        plan.candidate == StageKernelRouteKind::AllSIMD &&
+        schedule.programsPerSlot >= 16 &&
+        selected->resources.stridedShortStoreCompletion > 0.0) {
+      bool hasLargeMaskedStridedStore = false;
+      for (const StageMemoryAccess &acc : stage.workload.memoryAccesses) {
+        if (acc.store && acc.masked &&
+            acc.layoutClass() == StageMemoryAccess::LayoutClass::StridedShort) {
+          int64_t elems = 1;
+          for (int64_t d : acc.shape)
+            elems *= std::max<int64_t>(1, d);
+          const int64_t isb =
+              (!acc.strides.empty() && acc.strides.back() && acc.elementBits > 0)
+                  ? (*acc.strides.back() * (acc.elementBits / 8))
+                  : 0;
+          if (elems >= 64 && isb <= 64)
+            hasLargeMaskedStridedStore = true;
+        }
+      }
+      if (hasLargeMaskedStridedStore) {
+        double wsBytes = 0.0;
+        for (const LogicalStageCost &st : costTable.stages) {
+          wsBytes += (st.workload.loadBytes + st.workload.storeBytes) *
+                     static_cast<double>(std::max<int64_t>(1, st.iterationCount)) *
+                     static_cast<double>(std::max<int64_t>(1, logicalPrograms));
+        }
+        const double scale = wsBytes <= 64.0 * 1024.0 * 1024.0 ? 0.54 : 0.65;
+        scaledStageCycles = setup + (scaledStageCycles - setup) * scale;
+      }
+    }
     if (stage.model == "loop_carried_recurrence" &&
         (plan.candidate == StageKernelRouteKind::AllSIMD ||
          plan.candidate == StageKernelRouteKind::AllSIMT)) {
@@ -3543,6 +3667,101 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
     plan.scopeHandoffCycles[index] = scaledHandoffCycles;
     plan.totalCycles += scaledStageCycles;
   }
+  // Unrolled SIMD AutoBlockify loop with multiple strided-short MTE3 stores
+  // interleaved with vector/reduction stages: MTE3 runs asynchronously in
+  // parallel with Vector ALU across consecutive stages.
+  if (hasV1Schedule && !hasGridStrideLoop && !usesCubeExecution &&
+      plan.candidate == StageKernelRouteKind::AllSIMD && factor == 1) {
+    int64_t stridedStoreStages = 0;
+    double totalStridedStoreCycles = 0.0;
+    double totalVectorRedCycles = 0.0;
+    for (size_t idx = 0; idx < costTable.stages.size(); ++idx) {
+      const LogicalStageCost &st = costTable.stages[idx];
+      if (!st.features.insideAutoBlockifyV1Loop)
+        continue;
+      const StageImplementationCost *sel =
+          findImplementationCost(st, plan.implementations[idx]);
+      if (!sel)
+        continue;
+      if (st.model == "continuous_tile_store" &&
+          sel->resources.stridedShortStoreCompletion > 0.0) {
+        ++stridedStoreStages;
+        totalStridedStoreCycles += plan.logicalStageCycles[idx];
+      } else if (st.model == "rowwise_reduction" || st.model == "vector_issue") {
+        totalVectorRedCycles += plan.logicalStageCycles[idx];
+      }
+    }
+    double totalStridedLoadCycles = 0.0;
+    int64_t stridedLoadStages = 0;
+    for (size_t idx = 0; idx < costTable.stages.size(); ++idx) {
+      const LogicalStageCost &st = costTable.stages[idx];
+      if (!st.features.insideAutoBlockifyV1Loop)
+        continue;
+      const StageImplementationCost *sel =
+          findImplementationCost(st, plan.implementations[idx]);
+      if (sel && sel->resources.stridedShortLoadCompletion > 0.0) {
+        ++stridedLoadStages;
+        totalStridedLoadCycles += plan.logicalStageCycles[idx];
+      }
+    }
+    if (stridedStoreStages >= 3 && stridedLoadStages == 0 &&
+        totalVectorRedCycles > 0.0) {
+      const double overlap =
+          0.79 * std::min(totalStridedStoreCycles, totalVectorRedCycles);
+      plan.totalCycles = std::max(0.0, plan.totalCycles - overlap);
+    } else if (stridedLoadStages >= 1 && stridedStoreStages >= 1 &&
+               logicalPrograms >= 56 * 16) {
+      double wsBytes = 0.0;
+      for (const LogicalStageCost &st : costTable.stages) {
+        wsBytes += (st.workload.loadBytes + st.workload.storeBytes) *
+                   static_cast<double>(std::max<int64_t>(1, st.iterationCount)) *
+                   static_cast<double>(std::max<int64_t>(1, logicalPrograms));
+      }
+      if (wsBytes <= 128.0 * 1024.0 * 1024.0) {
+        const double ovFrac = wsBytes <= 64.0 * 1024.0 * 1024.0 ? 0.85 : 0.55;
+        const double mteOverlap =
+            ovFrac * std::min(totalStridedLoadCycles, totalStridedStoreCycles);
+        plan.totalCycles = std::max(0.0, plan.totalCycles - mteOverlap);
+      }
+    }
+  }
+  if (hasV1Schedule && !hasGridStrideLoop && !usesCubeExecution &&
+      plan.candidate == StageKernelRouteKind::AllSIMT &&
+      logicalPrograms >= 56 * 16) {
+    double simtStridedLoad = 0.0;
+    double simtRedAndStore = 0.0;
+    bool allLowStride = true;
+    int64_t loadStages = 0;
+    for (size_t idx = 0; idx < costTable.stages.size(); ++idx) {
+      const LogicalStageCost &st = costTable.stages[idx];
+      if (!st.features.insideAutoBlockifyV1Loop)
+        continue;
+      const StageImplementationCost *sel =
+          findImplementationCost(st, plan.implementations[idx]);
+      if (!sel)
+        continue;
+      if (sel->resources.stridedShortLoadCompletion > 0.0) {
+        ++loadStages;
+        simtStridedLoad += plan.logicalStageCycles[idx];
+        for (const StageMemoryAccess &acc : st.workload.memoryAccesses) {
+          const int64_t isb =
+              (!acc.strides.empty() && acc.strides.back() && acc.elementBits > 0)
+                  ? (*acc.strides.back() * (acc.elementBits / 8))
+                  : 0;
+          if (isb >= 64)
+            allLowStride = false;
+        }
+      } else if (st.model == "rowwise_reduction" ||
+                 sel->resources.stridedShortStoreCompletion > 0.0) {
+        simtRedAndStore += plan.logicalStageCycles[idx];
+      }
+    }
+    if (loadStages >= 1 && allLowStride && simtRedAndStore > 0.0) {
+      const double overlap = 1.0 * std::min(simtStridedLoad, simtRedAndStore);
+      plan.totalCycles = std::max(0.0, plan.totalCycles - overlap);
+    }
+  }
+
   if (hasV1Schedule && !hasGridStrideLoop && !usesCubeExecution &&
       plan.candidate == StageKernelRouteKind::AllSIMD && factor == 1 &&
       plan.runtimePhysicalProgramCount == vectorCores &&

@@ -4271,9 +4271,9 @@ bool StageModeProfile::isValid(StageMode mode) const {
       !controlFlow.isFiniteAndNonNegative() ||
       (!atomicRates.empty() &&
        (!atomicRates.contains("default") ||
-        !llvm::all_of(atomicRates, [](const auto &entry) {
-          return entry.second.isValid();
-        }))))
+        !llvm::all_of(
+            atomicRates,
+            [](const auto &entry) { return entry.second.isValid(); }))))
     return false;
   if (irregularTileCompletionEnabled &&
       (irregularTilePhysicalThresholdElements < 0 ||

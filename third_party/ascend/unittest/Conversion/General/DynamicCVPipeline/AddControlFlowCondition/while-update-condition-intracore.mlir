@@ -13,7 +13,7 @@
 // CHECK: ^bb0
 
 // Producer if=5: skip cross memref.load/slt, then intra control_var < 1.
-// CHECK: memref.load %{{.*}}[] : memref<i32, #hivm.address_space<ssbuf>>
+// CHECK: llvm.load volatile %{{.*}} : !llvm.ptr<11> -> i32
 // CHECK: arith.cmpi slt, %{{.*}}, %{{.*}} : i32
 // CHECK: %[[LIM:.*]] = arith.constant 2 : i32
 // CHECK: %[[SLT:.*]] = arith.cmpi slt, %{{.*}}, %[[LIM]] : i32

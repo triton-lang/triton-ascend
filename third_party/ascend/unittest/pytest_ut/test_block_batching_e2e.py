@@ -259,10 +259,6 @@ def _row_relative_vector(X, Y, O, P, N, SX, SY, SO, SCALE, SINGLETON: tl.constex
 
 
 class TestVV:
-    pytestmark = pytest.mark.skip(
-        reason=
-        "1221 sync leftover: VV e2e hangs on block_batching_worker._cache_lock flock during baseline artifact publish")
-
     @pytest.fixture(autouse=True)
     def batching_target(self, monkeypatch):
         require_batching_target(monkeypatch, include_legacy=True)
@@ -694,9 +690,6 @@ class TestCV:
     def batching_target(self, monkeypatch):
         require_batching_target(monkeypatch)
 
-    @pytest.mark.skip(
-        reason=
-        "1221 sync leftover: CV e2e hangs on block_batching_worker._cache_lock flock during baseline artifact publish")
     @pytest.mark.parametrize('axis', [0, 1, 2])
     @pytest.mark.parametrize('factor', [2, 4])
     @pytest.mark.parametrize('batch_mma', [None, False])
@@ -744,10 +737,6 @@ class TestCV:
         assert (out[1022:] == -12345).all()
         assert (storage[:64] == -12345).all() and (storage[-64:] == -12345).all()
 
-    @pytest.mark.skip(
-        reason=
-        "1221 sync leftover: A5 auto batch hangs on flock without TRITON_DEBUG; with TRITON_DEBUG cost model rejects tt.assert and unmerged candidate has no blocks"
-    )
     def test_auto_batch_reselects_large_and_small_grids(self, monkeypatch):
         from triton.backends.ascend import block_batching
         if not triton.runtime.driver.active.get_current_target().arch.startswith('Ascend950'):
@@ -793,10 +782,6 @@ class TestCV:
             handles[groups] = kernel
         assert handles[512] is not handles[4]
 
-    @pytest.mark.skip(
-        reason=
-        "1221 sync leftover: A5 tile 64 hangs on flock; tile 128 hangs without TRITON_DEBUG and with TRITON_DEBUG reason is TTIR_BASELINE_MODEL_UNSUPPORTED"
-    )
     @pytest.mark.parametrize('tile', [64, 128])
     def test_auto_batch_tile_limit_preserves_warmup_and_explicit_merging(self, monkeypatch, tile):
         batched_dot_grid.device_caches.clear()
@@ -846,10 +831,6 @@ class TestCV:
             assert_applied(kernel, 2)
         torch.testing.assert_close(out[:4].cpu(), product[:4] * 4, rtol=0, atol=0)
 
-    @pytest.mark.skip(
-        reason=
-        "1221 sync leftover: A5 auto batch hangs on flock without TRITON_DEBUG; with TRITON_DEBUG grouped_dot selection stays at selected_factor 1 because cost model rejects tt.assert"
-    )
     def test_auto_batch_handle_keeps_capture_and_alias_fallbacks(self):
         groups = 2 * triton.runtime.driver.active.utils.get_aivector_core_num()
         cpu_a = torch.arange(groups * 32 * 32).reshape(groups, 32, 32).remainder(7).half()
@@ -881,9 +862,6 @@ class TestCV:
         assert bundle.last_launch['reason'] == 'WRITE_ALIAS'
         torch.testing.assert_close(a.cpu(), expected, rtol=0, atol=0)
 
-    @pytest.mark.skip(
-        reason=
-        "1221 sync leftover: CV e2e hangs on block_batching_worker._cache_lock flock during baseline artifact publish")
     @pytest.mark.parametrize('mode,loop,integer,k', [(0, False, False, 32), (1, False, False, 32),
                                                      (2, False, False, 32), (0, True, False, 63), (1, True, False, 63),
                                                      (2, True, False, 64), (2, True, False, 63), (2, False, False, 31),
@@ -942,10 +920,6 @@ class TestMemoryViews:
     def batching_target(self, monkeypatch):
         require_batching_target(monkeypatch)
 
-    @pytest.mark.skip(
-        reason=
-        "1221 sync leftover: memory-view e2e hangs on block_batching_worker._cache_lock flock during baseline artifact publish"
-    )
     @pytest.mark.parametrize('rows,columns,padding', [(128, 512, 0), (129, 511, 7)])
     @pytest.mark.parametrize('dtype', [torch.float32, torch.bfloat16])
     def test_independent_rows_preserve_packed_views_and_both_tails(self, rows, columns, padding, dtype):
@@ -1085,10 +1059,6 @@ class TestMemoryViews:
                 # Includes the tail and all unwritten storage, not only valid values.
                 torch.testing.assert_close(output.cpu(), expected, rtol=0, atol=0)
 
-    @pytest.mark.skip(
-        reason=
-        "1221 sync leftover: memory-view e2e hangs on block_batching_worker._cache_lock flock during baseline artifact publish"
-    )
     def test_dependent_row_reductions_and_shared_weight_still_apply(self):
         from triton.runtime import driver
         rows = 2 * driver.active.utils.get_aivector_core_num() + 1
@@ -1110,10 +1080,6 @@ class TestMemoryViews:
         for output in outputs:
             torch.testing.assert_close(output.cpu(), expected, rtol=3e-4, atol=3e-5)
 
-    @pytest.mark.skip(
-        reason=
-        "1221 sync leftover: memory-view e2e hangs on block_batching_worker._cache_lock flock during baseline artifact publish"
-    )
     @pytest.mark.parametrize('collapse', [False, True])
     @pytest.mark.parametrize('factor', [2, 3])
     def test_row_reduction_recurrence_retains_or_rejects_its_domain(self, collapse, factor):
@@ -1158,10 +1124,6 @@ class TestMemoryViews:
             for output in outputs:
                 torch.testing.assert_close(output.cpu(), expected, rtol=0, atol=0)
 
-    @pytest.mark.skip(
-        reason=
-        "1221 sync leftover: memory-view e2e hangs on block_batching_worker._cache_lock flock during baseline artifact publish"
-    )
     @pytest.mark.parametrize('factor', [2, 3, 8])
     @pytest.mark.parametrize('axis', [-1, 1])
     @pytest.mark.parametrize('dtype', [torch.float32, torch.bfloat16])

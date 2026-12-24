@@ -418,7 +418,8 @@ class _CandidateStages:
         token = _active_attempt.set(self)
         try:
             vars(knobs.cache)['dir'] = str(self.index_root)
-            return compile_single(self.source, target, options, _env_vars=env_vars)
+            with ExitStack() as build_stack:
+                return compile_single(self.source, target, options, _env_vars=env_vars, build_stack=build_stack)
         except MLIRCompilationError as error:
             if error.__cause__ is self.stop and self.decline is not None:
                 return self.decline

@@ -2,6 +2,7 @@
 
 #include "AscendModel/RouteModel/StageRouteCostModel.h"
 #include "AscendModel/RouteModel/Models/ContiguousMemoryCostModel.h"
+#include "AscendModel/RouteModel/Models/LoopCarriedRecurrenceCostModel.h"
 #include "llvm/Support/MathExtras.h"
 
 #include "llvm/ADT/STLExtras.h"
@@ -823,6 +824,8 @@ llvm::json::Object StageMemoryAccess::toJSON() const {
       {"store", store},
       {"masked", masked},
       {"address_depends_on_loaded_index", addressDependsOnLoadedIndex},
+      {"address_varies_across_loop", addressVariesAcrossLoop},
+      {"address_depends_on_loop_carried_data", addressDependsOnLoopCarriedData},
       {"address_has_non_affine_tensor_computation",
        addressHasNonAffineTensorComputation},
       {"address_has_tensor_control_flow_selection",
@@ -928,6 +931,9 @@ llvm::json::Object AddressPatternSummary::toJSON() const {
 }
 
 void StageWorkload::recomputeIssueElements() {
+  // Route-independent logical element count summary; mode-specific issue
+  // instruction counts (including legacy fallback weights or absorbed
+  // transposes) are computed later during stage cost mapping.
   double elements = scalarOperations + scalarLoadCount + scalarStoreCount;
   for (const auto &[size, count] : predicateCounts)
     elements += static_cast<double>(size) * count;
@@ -956,6 +962,7 @@ void StageWorkload::scale(double factor) {
   }
   scaleCounts(indirectLoadCounts, factor);
   scaleCounts(segmentedIndirectLoadCounts, factor);
+  scaleCounts(transposedSegmentedIndirectLoadCounts, factor);
   scaleCounts(indirectStoreCounts, factor);
   scaleCounts(segmentedIndirectStoreCounts, factor);
   scaleCounts(continuousLoadCounts, factor);
@@ -978,6 +985,8 @@ void StageWorkload::scale(double factor) {
     tensor.logicalElements *= factor;
     tensor.segmentCount *= factor;
   }
+  for (TransposeWorkload &transpose : transposeWorkloads)
+    transpose.count *= factor;
   recomputeIssueElements();
 }
 
@@ -990,6 +999,8 @@ void StageWorkload::merge(StageWorkload from) {
   llvm::append_range(atomicWorkloads, std::move(from.atomicWorkloads));
   mergeCounts(indirectLoadCounts, from.indirectLoadCounts);
   mergeCounts(segmentedIndirectLoadCounts, from.segmentedIndirectLoadCounts);
+  mergeCounts(transposedSegmentedIndirectLoadCounts,
+              from.transposedSegmentedIndirectLoadCounts);
   mergeCounts(indirectStoreCounts, from.indirectStoreCounts);
   mergeCounts(segmentedIndirectStoreCounts, from.segmentedIndirectStoreCounts);
   mergeCounts(continuousLoadCounts, from.continuousLoadCounts);
@@ -1041,6 +1052,17 @@ void StageWorkload::merge(StageWorkload from) {
     }
     destination->logicalElements += source.logicalElements;
     destination->segmentCount += source.segmentCount;
+  }
+  for (TransposeWorkload &source : from.transposeWorkloads) {
+    auto destination =
+        llvm::find_if(transposeWorkloads, [&](const TransposeWorkload &item) {
+          return item.canMergeWith(source);
+        });
+    if (destination == transposeWorkloads.end()) {
+      transposeWorkloads.push_back(std::move(source));
+      continue;
+    }
+    destination->count += source.count;
   }
   recomputeIssueElements();
 }
@@ -1157,11 +1179,17 @@ bool StageWorkload::isFiniteAndNonNegative() const {
       llvm::all_of(atomicWorkloads, [](const AtomicWorkload &atomic) {
         return atomic.isFiniteAndNonNegative();
       });
+  const bool validTransposeWorkloads =
+      llvm::all_of(transposeWorkloads, [](const TransposeWorkload &transpose) {
+        return transpose.isValid();
+      });
   return validAccesses && validDotPaths && validDotShapes &&
          validTensorOperations && validAtomicWorkloads &&
-         validCounts(predicateCounts) && validCounts(dotFlopCounts) &&
-         validPrefixScans && validMemoryCounts(indirectLoadCounts) &&
+         validTransposeWorkloads && validCounts(predicateCounts) &&
+         validCounts(dotFlopCounts) && validPrefixScans &&
+         validMemoryCounts(indirectLoadCounts) &&
          validSegmentedIndirect(segmentedIndirectLoadCounts) &&
+         validSegmentedIndirect(transposedSegmentedIndirectLoadCounts) &&
          validMemoryCounts(indirectStoreCounts) &&
          validSegmentedIndirect(segmentedIndirectStoreCounts) &&
          validNamedCounts(reductionCombineClassCounts) &&
@@ -1283,6 +1311,7 @@ llvm::json::Object StageWorkload::toJSON() const {
   result["operation_instances_per_iteration"] = std::move(instances);
   result["tensor_operation_workloads"] =
       objectsToJSON(tensorOperationWorkloads);
+  result["transpose_workloads"] = objectsToJSON(transposeWorkloads);
   result["scalar_operations_per_iteration"] = scalarOperations;
   result["load_bytes_per_iteration"] = loadBytes;
   result["complementary_load_bytes_credit_per_iteration"] =
@@ -1338,6 +1367,8 @@ llvm::json::Object StageWorkload::toJSON() const {
       memoryShapesToJSON(indirectLoadCounts, "warp_instructions_per_operation");
   result["segmented_indirect_load_shapes"] =
       segmentedMemoryShapesToJSON(segmentedIndirectLoadCounts);
+  result["transposed_segmented_indirect_load_shapes"] =
+      segmentedMemoryShapesToJSON(transposedSegmentedIndirectLoadCounts);
   result["indirect_store_shapes"] =
       memoryShapesToJSON(indirectStoreCounts, "segments_per_operation");
   result["segmented_indirect_store_shapes"] =
@@ -1474,7 +1505,7 @@ llvm::json::Object StageModelFeatures::toJSON() const {
   return result;
 }
 
-std::array<std::pair<llvm::StringRef, double>, 64>
+std::array<std::pair<llvm::StringRef, double>, 65>
 StageResourceCycles::keyedValues() const {
   return {
       {{"setup", setup},
@@ -1502,6 +1533,7 @@ StageResourceCycles::keyedValues() const {
        {"single_physical_program_atomic_per_iteration",
         singlePhysicalProgramAtomic},
        {"compute_per_iteration", compute},
+       {"t_transpose_per_iteration", transpose},
        {"operation_completion_per_iteration", operationCompletion},
        {"predicate_per_iteration", predicate},
        {"reduction_per_iteration", reduction},
@@ -1973,22 +2005,31 @@ void StageRouteDiagnostics::appendTo(llvm::json::Object &result) const {
                entry.second);
 }
 
-llvm::json::Object StageRoutePlan::toJSON() const {
+// Keep the runtime schedule and both scores used by backend F reselection.
+static llvm::json::Object routeSummary(const StageRoutePlan &plan) {
   llvm::json::Object result;
-  result["candidate"] = stringifyStageKernelRoute(candidate);
-  result["legal"] = legal;
-  result["diagnostic_cost_available"] = diagnosticCostAvailable;
-  if (!ineligibilityReason.empty())
-    result["ineligibility_reason"] = ineligibilityReason;
-  result["total_system_cycles"] = totalCycles;
-  result["route_superblock_factor"] = routeSuperblockFactor;
-  result["runtime_physical_program_count"] = runtimePhysicalProgramCount;
-  result["runtime_scheduling_slot_count"] = runtimeSchedulingSlotCount;
+  result["candidate"] = stringifyStageKernelRoute(plan.candidate);
+  result["legal"] = plan.legal;
+  result["diagnostic_cost_available"] = plan.diagnosticCostAvailable;
+  if (!plan.ineligibilityReason.empty())
+    result["ineligibility_reason"] = plan.ineligibilityReason;
+  result["total_system_cycles"] = plan.totalCycles;
+  result["route_superblock_factor"] = plan.routeSuperblockFactor;
+  result["runtime_physical_program_count"] = plan.runtimePhysicalProgramCount;
+  result["runtime_scheduling_slot_count"] = plan.runtimeSchedulingSlotCount;
   result["runtime_logical_programs_per_scheduling_slot"] =
-      runtimeLogicalProgramsPerSchedulingSlot;
-  result["runtime_full_group_count"] = runtimeFullGroupCount;
-  result["runtime_tail_program_count"] = runtimeTailProgramCount;
-  result["runtime_loop_iteration_count"] = runtimeLoopIterationCount;
+      plan.runtimeLogicalProgramsPerSchedulingSlot;
+  result["runtime_full_group_count"] = plan.runtimeFullGroupCount;
+  result["runtime_tail_program_count"] = plan.runtimeTailProgramCount;
+  result["runtime_loop_iteration_count"] = plan.runtimeLoopIterationCount;
+  if (plan.routeDiagnostics.values.count("complete_kernel_system_cycles"))
+    result["complete_kernel_system_cycles"] =
+        plan.diagnostic<double>("complete_kernel_system_cycles");
+  return result;
+}
+
+llvm::json::Object StageRoutePlan::toJSON() const {
+  auto result = routeSummary(*this);
   routeDiagnostics.appendTo(result);
   if (!parentClassCosts.empty()) {
     llvm::json::Array classes;
@@ -2131,13 +2172,19 @@ StageCostModelSummary::toJSON(bool includeDiagnosticImplementations) const {
   result["operation_ownership_complete"] = operationOwnershipComplete;
   result["modeled_operation_count"] = modeledOperationCount;
   result["profile_version"] = profileVersion;
+  llvm::json::Object simtFactors;
+  for (const auto &[factor, plan] : allSimtFactorPlans)
+    simtFactors[std::to_string(factor)] =
+        includeDiagnosticImplementations ? plan.toJSON() : routeSummary(plan);
+  result["all_simt_factor_routes"] = std::move(simtFactors);
+  if (!includeDiagnosticImplementations)
+    return result;
   llvm::json::Array stageArray;
   for (const LogicalStageCost &stage : stages)
     stageArray.push_back(stage.toJSON(includeDiagnosticImplementations));
   result["logical_stages"] = std::move(stageArray);
   result["scope_handoff_cost"] = scopeHandoff.toJSON();
-  if (includeDiagnosticImplementations)
-    result["simt_cost_calibration"] = simtCalibrationToJSON(*this);
+  result["simt_cost_calibration"] = simtCalibrationToJSON(*this);
   llvm::json::Array dependencyArray;
   for (const StageDependency &dependency : dependencies)
     dependencyArray.push_back(dependency.toJSON());
@@ -2147,10 +2194,6 @@ StageCostModelSummary::toJSON(bool includeDiagnosticImplementations) const {
   routes["all_simt_only"] = allSimt.toJSON();
   routes["mixed_simd_simt"] = mixed.toJSON();
   result["routes"] = std::move(routes);
-  llvm::json::Object simtFactors;
-  for (const auto &[factor, plan] : allSimtFactorPlans)
-    simtFactors[std::to_string(factor)] = plan.toJSON();
-  result["all_simt_factor_routes"] = std::move(simtFactors);
   llvm::json::Array mixedFactors;
   for (const StageRoutePlan &plan : mixedFactorPlans)
     mixedFactors.push_back(plan.toJSON());
@@ -3442,6 +3485,8 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
           scaledStageCycles =
               std::max(setup, scaledStageCycles -
                                   genericPredicatedDotTailCredit(
+                                      stage, *selected, schedule.tailPrograms) -
+                                  computePredicatedRecurrenceTailCredit(
                                       stage, *selected, schedule.tailPrograms));
         scaledHandoffCycles *= repetitions;
       }
@@ -3469,6 +3514,8 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
           scaledStageCycles =
               std::max(setup, scaledStageCycles -
                                   genericPredicatedDotTailCredit(
+                                      stage, *selected, schedule.tailPrograms) -
+                                  computePredicatedRecurrenceTailCredit(
                                       stage, *selected, schedule.tailPrograms));
         }
         scaledHandoffCycles *= schedule.wholeIterations;
@@ -3505,6 +3552,15 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
     if (priceParentClasses && (stage.features.insideAutoBlockifyV1Loop ||
                                stage.model == "auto_blockify_loop"))
       plan.cyclesPerLogicalProgram += fullBody + unscaledHandoffCycles[index];
+    if (stage.model == "loop_carried_recurrence" &&
+        (plan.candidate == StageKernelRouteKind::AllSIMD ||
+         plan.candidate == StageKernelRouteKind::AllSIMT)) {
+      const int64_t llcReps = plan.candidate == StageKernelRouteKind::AllSIMD
+                                  ? schedule.programsPerSlot
+                                  : schedule.wholeIterations;
+      scaledStageCycles += computeRecurrenceLlcMissPenalty(
+          costTable, stage, *selected, schedule.slots, llcReps);
+    }
     scaledStageCycles += scaledHandoffCycles;
     plan.logicalStageCycles[index] = scaledStageCycles;
     plan.scopeHandoffCycles[index] = scaledHandoffCycles;

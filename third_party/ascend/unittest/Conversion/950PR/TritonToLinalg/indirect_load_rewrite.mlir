@@ -29,7 +29,7 @@
 // covered at the Graph compatibility boundary.
 // SLS-INSPECT: IR Dump After {{.*}}LayoutMemoryCompatibilityPass{{.*}}
 // SLS-INSPECT: tt.func public @addptr_stride4_masked_single_tile
-// SLS-INSPECT: ascend.unstructured_load {{.*}} {RewrittenByStridedLoadStoreRewrite, cache = 1 : i32, evict = 1 : i32, isVolatile = false}
+// SLS-INSPECT: ascend.unstructured_load {{.*}} {RewrittenByStridedLoadStoreRewrite, isVolatile = false{{.*}}unstructuredDims = array<i64:
 // SLS-INSPECT: IR Dump After TritonToLinalg
 // SLS-INSPECT: func.func @addptr_stride4_masked_single_tile
 // SLS-INSPECT: call @triton_indirect_load
@@ -59,7 +59,7 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
 // -----
 // V1 rank-1 hit (AddPtr, static power-of-two stride 4, masked single tile):
 // The structured strided-copy route would create a dynamic boundary size that
-// can become zero for over-launched programs. Route to indirect_load instead.
+// can become zero for over-launched programs. Route to unstructured_load instead.
 // CHECK-LABEL: func.func @addptr_stride4_masked_single_tile
 // CHECK-SAME: parallel_mode = "mix_simd_simt"
 // CHECK: call @triton_indirect_load(%{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}) {isVolatile = false} : (memref<?xf16>, tensor<1024xi64>, tensor<1024xi1>, tensor<1024xf16>) -> tensor<1024xf16>
@@ -771,7 +771,9 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
 
 // -----
 // CHECK-LABEL: func.func @indirect_load_unknown_root_int_to_ptr
-// CHECK: call @triton_indirect_load(%{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}) {isVolatile = true} : (memref<1xi32, strided<[1]>>, tensor<128xi64>, tensor<128xi1>, tensor<128xi32>) -> tensor<128xi32>
+// CHECK: %[[ADDRESS:.*]] = arith.constant 1024 : i64
+// CHECK: %[[BASE:.*]] = hivm.hir.pointer_cast(%[[ADDRESS]]) [%{{.*}}] : memref<?xi32>
+// CHECK: call @triton_indirect_load(%[[BASE]], %{{.*}}, %{{.*}}, %{{.*}}) {isVolatile = true} : (memref<?xi32>, tensor<128xi64>, tensor<128xi1>, tensor<128xi32>) -> tensor<128xi32>
 module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
   tt.func public @indirect_load_unknown_root_int_to_ptr(%arg0: !tt.ptr<i32>) {
     %base_i64 = arith.constant 1024 : i64

@@ -43,7 +43,7 @@ tt.func public @triton_indirect_load_kernel(%arg0: !tt.ptr<f32>, %arg1: !tt.ptr<
 
 // -----
 
-// Block-pointer load with mayDiscretememaccess must not use SIMT indirect_load.
+// Block-pointer load with mayDiscretememaccess must not use SIMT unstructured_load.
 tt.func public @block_ptr_load_skip_indirect(%arg0: !tt.ptr<f32>) -> tensor<32x32xf32> attributes {noinline = false} {
   %c32_i64 = arith.constant 32 : i64
   %c1_i64 = arith.constant 1 : i64

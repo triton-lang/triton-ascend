@@ -46,7 +46,14 @@ llvm::Expected<ReductionCostProfile>
 parseReductionParameters(const llvm::json::Object &parameters);
 class ReductionProfile {
 public:
-  static llvm::Expected<ReductionProfile> loadFromFile(llvm::StringRef path);
+  enum Axis : unsigned {
+    Tail = 1,
+    First = 2,
+    Middle = 4,
+    All = Tail | First | Middle
+  };
+  static llvm::Expected<ReductionProfile> loadFromFile(llvm::StringRef path,
+                                                       unsigned axes = All);
   const ReductionCostProfile &getModeProfile(ReductionMode mode) const;
   llvm::Expected<const ReductionFunction *>
   findFirstAxis(ReductionMode mode, llvm::StringRef op,

@@ -8,6 +8,7 @@
 #define ASCENDMODEL_ROUTEMODEL_STAGEROUTECOSTMODEL_H
 
 #include "AscendModel/RouteModel/Reduction/ReductionWorkload.h"
+#include "AscendModel/RouteModel/Transpose/TransposeWorkload.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/Error.h"
@@ -253,6 +254,13 @@ struct StageMemoryAccess {
   bool masked = false;
   /// True when at least one address component is produced by a memory load.
   bool addressDependsOnLoadedIndex = false;
+  /// True when the pointer depends on an enclosing non-AutoBlockify loop IV or
+  /// loop-updated pointer/address argument (streaming across iterations rather
+  /// than re-reading the same cache footprint each iteration).
+  bool addressVariesAcrossLoop = false;
+  /// True when the pointer depends on a loop-carried data value (e.g. a
+  /// previous iteration's reduction result), preventing load prefetch overlap.
+  bool addressDependsOnLoopCarriedData = false;
   bool addressHasNonAffineTensorComputation = false;
   /// True when a tensor address is selected by scalar control flow (currently
   /// an scf.if result).
@@ -392,6 +400,8 @@ struct StageWorkload {
   // Keep operation boundaries until mode-specific lane rounding is applied.
   llvm::StringMap<std::map<int64_t, double>> operationCounts;
   std::vector<TensorOperationWorkload> tensorOperationWorkloads;
+  /// Mode-independent logical transpose geometry extracted from TTIR.
+  std::vector<TransposeWorkload> transposeWorkloads;
   /// Per-op address summaries, not multiplied by loop trips.
   std::vector<AddressPatternSummary> addressPatterns;
   double scalarOperations = 0.0;
@@ -448,6 +458,10 @@ struct StageWorkload {
   std::map<std::pair<int64_t, int64_t>, double> indirectLoadCounts;
   std::map<std::tuple<int64_t, int64_t, int64_t>, double>
       segmentedIndirectLoadCounts;
+  /// Subset of segmentedIndirectLoadCounts whose unit-stride axis is not the
+  /// innermost axis (e.g. a [d, n] gather consumed as a dot RHS).
+  std::map<std::tuple<int64_t, int64_t, int64_t>, double>
+      transposedSegmentedIndirectLoadCounts;
   std::map<std::pair<int64_t, int64_t>, double> indirectStoreCounts;
   std::map<std::tuple<int64_t, int64_t, int64_t>, double>
       segmentedIndirectStoreCounts;
@@ -549,6 +563,12 @@ struct StageResourceCycles {
   double singlePhysicalProgramAtomic = 0.0;
   bool hasSinglePhysicalProgramAtomicRate = false;
   double compute = 0.0;
+  /// Diagnostic attribution only: transpose compute sub-component already
+  /// included in `compute` (not additive).
+  double transpose = 0.0;
+  bool hasLegacyTransposeFallback = false;
+  bool hasAbsorbedCubeDotTranspose = false;
+  bool hasUnprofiledTranspose = false;
   /// Serialized backend completion paid once per semantic tensor-operation
   /// instance.
   double operationCompletion = 0.0;
@@ -613,6 +633,8 @@ struct StageResourceCycles {
   double recurrenceGroupCriticalPath = 0.0;
   /// One-time intercept of the matching physical-group recurrence sweep.
   double recurrenceGroupStartup = 0.0;
+  /// Shared per-group uniform scalar load latency (not multiplied by F).
+  double uniformLoadLatency = 0.0;
   /// Candidate-specific measured incremental memory cost for one physical
   /// group.
   double continuousLoadGroup = 0.0;
@@ -648,7 +670,7 @@ struct StageResourceCycles {
   double criticalPath = 0.0;
   bool indirectMemoryAnalyticalFallback = false;
 
-  std::array<std::pair<llvm::StringRef, double>, 64> keyedValues() const;
+  std::array<std::pair<llvm::StringRef, double>, 65> keyedValues() const;
   bool isFiniteAndNonNegative() const;
   llvm::json::Object toJSON() const;
   /// Preserve every non-zero resource while omitting default-valued
@@ -948,6 +970,12 @@ struct StageCostTable {
   std::string simdGridStrideIndirectDotCompositionEvidence;
   int64_t simdIrregularTileLargeWorkingSetFullPhysicalMinimumBytes = 0;
   std::string simdIrregularTileCompletionEvidence;
+  int64_t simdRecurrenceLlcCapacityBytes = 0;
+  double simdRecurrenceColdHbmMissLatencyCycles = 0.0;
+  double simdRecurrenceColdHbmLatencyAmortizationBytes = 0.0;
+  int64_t simtRecurrenceLlcCapacityBytes = 0;
+  double simtRecurrenceColdHbmReadBytesPerCycle = 0.0;
+  double simtRecurrenceColdHbmMissLatencyCycles = 0.0;
   std::map<int64_t, std::map<int64_t, std::map<int64_t, double>>>
       simtGridStrideIndirectDotCompositionBodyResidualByFactorAndGeometry;
   std::map<int64_t, std::map<int64_t, std::map<int64_t, double>>>

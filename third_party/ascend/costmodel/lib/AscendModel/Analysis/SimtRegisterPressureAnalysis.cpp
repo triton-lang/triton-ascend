@@ -36,7 +36,145 @@ static Value storageRoot(Value value) {
   return value;
 }
 
+// True when `offset` is a provably static/affine lane offset (built only from
+// uniform scalars, constants, tt.make_range, pure views, and affine integer
+// ops), excluding dynamic data-dependent offsets such as tt.load / gather.
+static bool isAffineContiguousOffset(Value offset, unsigned depth = 0) {
+  if (!offset || depth > 16)
+    return false;
+  if (!isa<ShapedType>(offset.getType()))
+    return true;
+  Operation *op = offset.getDefiningOp();
+  if (!op)
+    return false;
+  StringRef name = op->getName().getStringRef();
+  if (name == "tt.make_range" || name == "arith.constant" || name == "tt.splat")
+    return true;
+  if (name == "tt.broadcast" || name == "tt.expand_dims" ||
+      name == "tt.reshape")
+    return op->getNumOperands() >= 1 &&
+           isAffineContiguousOffset(op->getOperand(0), depth + 1);
+  if (name == "arith.addi" || name == "arith.subi" || name == "arith.muli" ||
+      name == "arith.extsi" || name == "arith.extui" ||
+      name == "arith.trunci" || name == "arith.index_cast" ||
+      name == "arith.shli") {
+    return llvm::all_of(op->getOperands(), [&](Value operand) {
+      return isAffineContiguousOffset(operand, depth + 1);
+    });
+  }
+  return false;
+}
+
+// True when `step` is uniform across all elements of a tensor pointer step
+// (scalar, splat constant, tt.splat, or affine ops of uniform steps).
+static bool isUniformPointerStep(Value step, unsigned depth = 0) {
+  if (!step || depth > 16)
+    return false;
+  if (!isa<ShapedType>(step.getType()))
+    return true;
+  Operation *op = step.getDefiningOp();
+  if (!op)
+    return false;
+  StringRef name = op->getName().getStringRef();
+  if (name == "tt.splat")
+    return true;
+  if (name == "arith.constant") {
+    if (auto dense = dyn_cast_or_null<DenseElementsAttr>(op->getAttr("value")))
+      return dense.isSplat();
+    return false;
+  }
+  if (name == "tt.broadcast" || name == "tt.expand_dims" ||
+      name == "tt.reshape")
+    return op->getNumOperands() >= 1 &&
+           isUniformPointerStep(op->getOperand(0), depth + 1);
+  if (name == "arith.addi" || name == "arith.subi" || name == "arith.muli" ||
+      name == "arith.extsi" || name == "arith.extui" ||
+      name == "arith.trunci" || name == "arith.index_cast" ||
+      name == "arith.shli") {
+    return llvm::all_of(op->getOperands(), [&](Value operand) {
+      return isUniformPointerStep(operand, depth + 1);
+    });
+  }
+  return false;
+}
+
+// A contiguous 1D pointer induction variable (init = addptr(splat(base),
+// affine_offset), and each loop iteration advances it solely by uniform steps
+// via tt.addptr) lowers to one 64-bit base pointer per thread with immediate
+// offsets in SIMT LDG/STG rather than one 64-bit pointer per element.
+static bool isContiguous1DPointerInductionArg(Value value) {
+  auto arg = dyn_cast<BlockArgument>(value);
+  if (!arg)
+    return false;
+  auto loop = dyn_cast_or_null<scf::ForOp>(arg.getOwner()->getParentOp());
+  if (!loop || arg.getArgNumber() == 0)
+    return false;
+  auto shaped = dyn_cast<RankedTensorType>(value.getType());
+  if (!shaped || shaped.getRank() != 1 ||
+      !isa<triton::PointerType>(shaped.getElementType()))
+    return false;
+  const unsigned initIdx = arg.getArgNumber() - 1;
+  if (initIdx >= loop.getInitArgs().size())
+    return false;
+  Operation *initOp = loop.getInitArgs()[initIdx].getDefiningOp();
+  if (!initOp || initOp->getName().getStringRef() != "tt.addptr" ||
+      initOp->getNumOperands() < 2)
+    return false;
+  Operation *baseOp = initOp->getOperand(0).getDefiningOp();
+  if (!baseOp || baseOp->getName().getStringRef() != "tt.splat" ||
+      !isAffineContiguousOffset(initOp->getOperand(1)))
+    return false;
+  // Verify the loop backedge preserves the uniform-step pointer induction.
+  Operation *terminator = loop.getBody()->getTerminator();
+  if (!terminator || terminator->getName().getStringRef() != "scf.yield" ||
+      initIdx >= terminator->getNumOperands())
+    return false;
+  Value cur = terminator->getOperand(initIdx);
+  for (unsigned steps = 0; steps < 8 && cur != value; ++steps) {
+    Operation *stepOp = cur.getDefiningOp();
+    if (!stepOp || stepOp->getName().getStringRef() != "tt.addptr" ||
+        stepOp->getNumOperands() < 2 ||
+        !isUniformPointerStep(stepOp->getOperand(1)))
+      return false;
+    cur = stepOp->getOperand(0);
+  }
+  return cur == value;
+}
+
+static bool isSplatBaseTensorAddPtr(Value value) {
+  auto shaped = dyn_cast<RankedTensorType>(value.getType());
+  if (!shaped || !isa<triton::PointerType>(shaped.getElementType()))
+    return false;
+  Operation *op = value.getDefiningOp();
+  if (!op || op->getName().getStringRef() != "tt.addptr" ||
+      op->getNumOperands() < 2)
+    return false;
+  Operation *baseOp = op->getOperand(0).getDefiningOp();
+  return baseOp && baseOp->getName().getStringRef() == "tt.splat" &&
+         isAffineContiguousOffset(op->getOperand(1));
+}
+
+static bool isPackedHalfLoadResult(Value value) {
+  Operation *defOp = value.getDefiningOp();
+  if (!defOp || defOp->getName().getStringRef() != "tt.load" ||
+      value.use_empty())
+    return false;
+  // Ascend SIMT has no native fp16 ALU (HADD); direct fp16 arithmetic users
+  // widen via F2F to 32-bit fp32 GPRs. Only pack when all users keep the load
+  // packed (explicit arith.extf, tt.store, or pure shape views).
+  for (Operation *user : value.getUsers()) {
+    StringRef u = user->getName().getStringRef();
+    if (u != "arith.extf" && u != "tt.store" && u != "tt.broadcast" &&
+        u != "tt.expand_dims" && u != "tt.reshape" && u != "tt.trans")
+      return false;
+  }
+  return true;
+}
+
 static std::optional<int64_t> valueUnits(Value value, int64_t threads) {
+  if (isContiguous1DPointerInductionArg(value) ||
+      isSplatBaseTensorAddPtr(value))
+    return 2;
   Type type = value.getType();
   int64_t elements = 1;
   bool tensor = false;
@@ -54,9 +192,13 @@ static std::optional<int64_t> valueUnits(Value value, int64_t threads) {
     bits = 64;
   else
     return std::nullopt;
-  // Do not assume f16/bool packing, or divide a scalar by the lane count.
+  // Pack 16-bit tensor elements loaded via tt.load two per 32-bit GPR when a
+  // thread holds >= 2 elements (matching hardware LDG.C.NMFV.b32 packing on
+  // Ascend SIMT; fp16 arithmetic ops lower via F2F to fp32 GPRs).
   const int64_t perThread =
       tensor ? elements / threads + (elements % threads != 0) : 1;
+  if (tensor && bits == 16 && perThread >= 2 && isPackedHalfLoadResult(value))
+    return (perThread + 1) / 2;
   const int64_t words = (bits + 31) / 32;
   if (words <= 0 || perThread > std::numeric_limits<int64_t>::max() / words)
     return std::nullopt;
@@ -93,8 +235,34 @@ static bool crossesIntoLoop(Value value, Operation *user) {
 
 static bool rematerializable(Value value) {
   Operation *op = value.getDefiningOp();
-  return op && (op->getName().getStringRef() == "arith.constant" ||
-                op->getName().getStringRef() == "tt.make_range");
+  if (!op)
+    return false;
+  StringRef name = op->getName().getStringRef();
+  // Pure shape/broadcast views do not allocate a fresh full-tensor register
+  // file copy in SIMT; their source operand is already tracked in liveness.
+  if (name == "arith.constant" || name == "tt.make_range" ||
+      name == "tt.broadcast" || name == "tt.expand_dims" ||
+      name == "tt.splat" || name == "tt.reshape")
+    return true;
+  // A single-use fp multiply feeding an add/sub (FFMA) or tt.reduce (fused
+  // multiply-accumulate reduction) is fused element-by-element in SIMT rather
+  // than materializing a separate full-tensor GPR copy.
+  if (name == "arith.mulf" && value.hasOneUse()) {
+    Operation *user = *value.getUsers().begin();
+    StringRef userName = user->getName().getStringRef();
+    if (userName == "arith.addf" || userName == "arith.subf" ||
+        userName == "tt.reduce")
+      return true;
+  }
+  // A single-use fp subtract feeding math.exp lowers to FADD + in-place
+  // MUFU.EXP.fp32 on Ascend SIMT without materializing a separate full-tensor
+  // GPR copy when consumed directly by exp.
+  if (name == "arith.subf" && value.hasOneUse()) {
+    Operation *user = *value.getUsers().begin();
+    if (user->getName().getStringRef() == "math.exp")
+      return true;
+  }
+  return false;
 }
 
 enum class PredicateClass { IntegerEquality, IntegerOrdered, Shape, Other };
@@ -231,6 +399,8 @@ llvm::Error SimtRegisterPressureAnalysis::analyze(ModuleOp module,
     }
   });
   Liveness liveness(module);
+  // All operations in a region see the same values live across its parent.
+  llvm::DenseMap<Operation *, SmallVector<Value>> liveAcrossParent;
   llvm::DenseMap<Operation *, int64_t> dotPredecessorCount;
   llvm::DenseMap<Operation *, int64_t> dotSuccessorCount;
   llvm::DenseMap<Operation *, int64_t> dotDepth;
@@ -429,15 +599,19 @@ llvm::Error SimtRegisterPressureAnalysis::analyze(ModuleOp module,
             live.insert(loop.getStep());
             live.insert(loop.getInductionVar());
           }
-          const auto *outer = liveness.getLiveness(parent->getBlock());
-          if (!outer)
-            continue;
-          for (Value value : outer->currentlyLiveValues(parent)) {
-            // Parent results do not exist yet while its region is executing.
-            if (value.getDefiningOp() != parent &&
-                !liveness.isDeadAfter(value, parent))
-              live.insert(value);
+          auto [it, inserted] = liveAcrossParent.try_emplace(parent);
+          if (inserted) {
+            const auto *outer = liveness.getLiveness(parent->getBlock());
+            if (!outer)
+              continue;
+            for (Value value : outer->currentlyLiveValues(parent)) {
+              // Parent results do not exist yet while its region is executing.
+              if (value.getDefiningOp() != parent &&
+                  !liveness.isDeadAfter(value, parent))
+                it->second.push_back(value);
+            }
           }
+          live.insert(it->second.begin(), it->second.end());
         }
         llvm::DenseSet<Value> counted;
         int64_t tensor = 0, scalar = 0, cross = 0, carried = 0, remat = 0;
@@ -456,8 +630,10 @@ llvm::Error SimtRegisterPressureAnalysis::analyze(ModuleOp module,
             remat += *units;
             continue;
           }
-          if (auto units = predicateUnits(value, baseWarpCount * 32))
-            predicates += *units;
+          if (auto pUnits = predicateUnits(value, baseWarpCount * 32)) {
+            predicates += *pUnits;
+            continue;
+          }
           (isa<ShapedType>(value.getType()) ? tensor : scalar) += *units;
           Type element = value.getType();
           if (auto shaped = dyn_cast<ShapedType>(element))

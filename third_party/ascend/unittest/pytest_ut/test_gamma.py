@@ -18,6 +18,8 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 # THE SOFTWARE.
 
+import math
+
 import triton
 import triton.language as tl
 import torch
@@ -25,6 +27,7 @@ import torch_npu
 import pytest
 import test_common
 import triton.language.extra.cann.libdevice as libdevice
+from triton.backends.ascend.utils import AscendArchGen, arch_generation
 import numpy as np
 from scipy.special import gamma
 
@@ -83,3 +86,30 @@ def test_auto_blockify(param_list):
     y_cal = torch.zeros(shape, dtype=eval('torch.' + dtype)).npu()
     triton_gamma[ncore, 1, 1](x, y_cal, x.numel(), xblock, xblock_sub, auto_blockify_size=ncore)
     test_common.validate_cmp(dtype, y_cal, y_ref)
+
+
+@pytest.mark.skipif(
+    arch_generation(triton.runtime.driver.active.get_current_target().arch) != AscendArchGen.GEN5,
+    reason="A5 FP32 libdevice regression",
+)
+def test_gamma_issue_3319():
+    inputs = (
+        20.0,
+        30.0,
+        35.040096282958984,
+        35.04010009765625,
+        -34.5,
+        -35.5,
+        -38.5,
+        -40.5,
+    )
+    x_cpu = torch.tensor(inputs, dtype=torch.float32)
+    expected = torch.tensor([math.gamma(v) for v in x_cpu.tolist()], dtype=torch.float64).float()
+    x = x_cpu.npu()
+    y = torch.empty_like(x)
+    triton_gamma[(1, )](x, y, x.numel(), x.numel(), x.numel())
+
+    # A default absolute tolerance would hide small outputs flushed to zero.
+    actual = y.cpu()
+    torch.testing.assert_close(actual.double(), expected.double(), rtol=1e-5, atol=0)
+    assert torch.equal(torch.signbit(actual), torch.signbit(expected))

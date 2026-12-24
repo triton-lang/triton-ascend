@@ -34,7 +34,7 @@ tt.func public @simd_simt_gather(%src: !tt.ptr<f32>, %indices: !tt.ptr<i64>, %ou
 
 // The row axis (8 gathered indices) is genuinely unstructured, but the
 // column axis is a 32xf32 = 128-byte contiguous run (a "long axis", >= 64
-// bytes). It must NOT be routed through the ascend.unstructured_load ->
+// bytes). It must NOT be routed through the ascend.indirect_load ->
 // hfusion.gather_load indirect path: that path is burst-aware but still
 // loses to a plain structured copy per row on this target. It should fall
 // back to the legacy per-row loop, which the backend can still execute as a

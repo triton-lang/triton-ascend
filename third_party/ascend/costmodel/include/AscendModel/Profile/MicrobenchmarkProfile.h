@@ -66,6 +66,9 @@ public:
                       llvm::StringRef destinationFrequencyKey) const;
 
 private:
+  static llvm::Expected<MicrobenchmarkProfile>
+  parseMeasurements(const llvm::json::Value &json);
+
   std::string profileVersion;
   std::string target;
   std::string contentSha256;

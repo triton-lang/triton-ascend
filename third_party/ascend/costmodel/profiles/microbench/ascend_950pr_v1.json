@@ -3474,6 +3474,46 @@
       "source_kind": "isolated_microbenchmark",
       "source": "Triton kernel slope fit: grid=1, 4 independent chains, chain=1 vs chain=8 work points, healthy card; see data_provider/arithmetic/measured_20261027.json",
       "confidence": "medium"
+    },
+    "simd.segmented_indirect_load.fp32.segments_64.contiguous_64.factor_1.incremental_cost": {
+      "description": "Incremental SIMD service of one FP32 segmented loaded-index load with 64 independently indexed contiguous 64-element segments, row-major result (unit stride on the innermost axis).",
+      "value": 41449.0,
+      "scope": "one_physical_program_num_warps_4_fp32_segmented_loaded_index_rows_64_contiguous_64_factor_1_row_major",
+      "unit": "system_cycle",
+      "cycle_domain": "SYS_CNT",
+      "source_kind": "isolated_microbenchmark",
+      "confidence": "medium",
+      "source": "sparse_gqa isolated gather+dot microbenchmark 20261201; incremental gather service = (indirect gather + dot) - (contiguous load + dot), 32 physical programs x 2 iterations"
+    },
+    "simd.segmented_indirect_load_transposed.fp32.segments_64.contiguous_64.factor_1.incremental_cost": {
+      "description": "Incremental SIMD service of one FP32 segmented loaded-index load with 64 independently indexed contiguous 64-element segments, transposed result (unit stride on axis 0, consumed as a dot RHS).",
+      "value": 77790.0,
+      "scope": "one_physical_program_num_warps_4_fp32_segmented_loaded_index_rows_64_contiguous_64_factor_1_transposed",
+      "unit": "system_cycle",
+      "cycle_domain": "SYS_CNT",
+      "source_kind": "isolated_microbenchmark",
+      "confidence": "medium",
+      "source": "sparse_gqa isolated gather+dot microbenchmark 20261201; incremental gather service = (indirect gather + dot) - (contiguous load + dot), 32 physical programs x 2 iterations"
+    },
+    "simd.segmented_indirect_load.fp16.segments_64.contiguous_64.factor_1.incremental_cost": {
+      "description": "Incremental SIMD service of one FP16 segmented loaded-index load with 64 independently indexed contiguous 64-element segments, row-major result (unit stride on the innermost axis).",
+      "value": 38357.0,
+      "scope": "one_physical_program_num_warps_4_fp16_segmented_loaded_index_rows_64_contiguous_64_factor_1_row_major",
+      "unit": "system_cycle",
+      "cycle_domain": "SYS_CNT",
+      "source_kind": "isolated_microbenchmark",
+      "confidence": "medium",
+      "source": "sparse_gqa isolated gather+dot microbenchmark 20261201; incremental gather service = (indirect gather + dot) - (contiguous load + dot), 32 physical programs x 2 iterations"
+    },
+    "simd.segmented_indirect_load_transposed.fp16.segments_64.contiguous_64.factor_1.incremental_cost": {
+      "description": "Incremental SIMD service of one FP16 segmented loaded-index load with 64 independently indexed contiguous 64-element segments, transposed result (unit stride on axis 0, consumed as a dot RHS).",
+      "value": 66068.0,
+      "scope": "one_physical_program_num_warps_4_fp16_segmented_loaded_index_rows_64_contiguous_64_factor_1_transposed",
+      "unit": "system_cycle",
+      "cycle_domain": "SYS_CNT",
+      "source_kind": "isolated_microbenchmark",
+      "confidence": "medium",
+      "source": "sparse_gqa isolated gather+dot microbenchmark 20261201; incremental gather service = (indirect gather + dot) - (contiguous load + dot), 32 physical programs x 2 iterations"
     }
   }
 }

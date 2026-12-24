@@ -141,6 +141,7 @@ struct StageOperationRate {
 /// Applied independently to each scan geometry and occurrence.
 struct CalibratedPrefixScanProfile {
   bool enabled = false;
+  /// Common formula storage for arithmetic and OR/AND/XOR scans.
   std::vector<PrefixScanFormula> formulas;
   double prefixScanDependencyFactor = 1.0;
   double prefixScanDependencyFactor1d = 1.0;
@@ -549,6 +550,11 @@ struct StageModeProfile {
   /// FP32 counterpart of the segmented loaded-index surface.
   std::map<int64_t, std::map<int64_t, std::map<int64_t, double>>>
       segmentedIndirectLoadFp32GroupCyclesByFactorSegmentsAndContiguousElements;
+  /// Transposed counterpart: the unit-stride axis is not the innermost axis.
+  std::map<int64_t, std::map<int64_t, std::map<int64_t, double>>>
+      segmentedIndirectLoadTransposedGroupCyclesByFactorSegmentsAndContiguousElements;
+  std::map<int64_t, std::map<int64_t, std::map<int64_t, double>>>
+      segmentedIndirectLoadTransposedFp32GroupCyclesByFactorSegmentsAndContiguousElements;
   /// Dynamic grid-stride loops serialize successive source-loop bodies on one
   /// resident program.
   std::map<int64_t, double> gridStrideIndirectLoadCyclesByWarpInstructions;
@@ -579,6 +585,19 @@ struct StageModeProfile {
   /// One-time startup of the same measured recurrence group.
   std::map<int64_t, std::map<int64_t, double>>
       recurrenceReductionGroupStartupCyclesByFactorAndLaneSteps;
+  /// Measured 3x BAR.THREAD_BLOCK + STS/LDS cross-warp reduction sync cost
+  /// indexed by participating warp count.
+  std::map<int64_t, double> crossWarpReductionBarrierCyclesByWarps;
+  /// Measured private-stack spill throughput (excess regs / sys_cnt) indexed by
+  /// active warp count (8-warp fze_default + 16/32-warp recurrence sweeps).
+  std::map<int64_t, double> spillTransactionsPerCycleByWarps;
+  /// Usable shared L2/LLC capacity and cold-HBM read parameters for
+  /// analytical LoopCarriedRecurrence stages whose active-wave read footprint
+  /// exceeds LLC.
+  int64_t recurrenceLlcCapacityBytes = 0;
+  double recurrenceColdHbmReadBytesPerCycle = 0.0;
+  double recurrenceColdHbmMissLatencyCycles = 0.0;
+  double recurrenceColdHbmLatencyAmortizationBytes = 0.0;
   bool singleResultRowReductionRecurrenceCompletionEnabled = false;
   int64_t singleResultRowReductionRecurrenceMinimumExtent = 0;
   int64_t singleResultRowReductionRecurrenceMaximumExtent = 0;
@@ -657,6 +676,10 @@ struct HardwareProfile {
   int64_t superblockUsefulFactorLimit = 1;
   int64_t superblockPersistentStatePressureFreeFactor = 1;
   double superblockPersistentStateBytesPerCycle = 1.0;
+  /// Per-invocation flag set from the concrete actual device target. Defaults
+  /// to false on cached profiles so missing or unverified targets
+  /// conservatively keep legacy transpose pricing.
+  bool simdCubeDotRhsTransposeAbsorptionVerified = false;
   StageModeProfile simd;
   StageModeProfile simt;
   ScopeHandoffCost scopeHandoff;

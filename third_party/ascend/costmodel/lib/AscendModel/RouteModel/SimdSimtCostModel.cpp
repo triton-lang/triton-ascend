@@ -16,8 +16,10 @@
 #include "AscendModel/RouteModel/NormalSegmentsStoreCandidate.h"
 #include "AscendModel/RouteModel/SimtSegmentsCandidate.h"
 #include "AscendModel/RouteModel/StageCostModels.h"
+#include "AscendModel/RouteModel/Transpose/TransposeCostModel.h"
 #include "ascend/include/Utils/SuperBlockFactor.h"
 
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Operation.h"
@@ -659,8 +661,32 @@ struct KernelTimingProfile {
   }
 };
 
+// Stage layouts are known only after partitioning. Share a successful load
+// across kernels using the same cached profile and its dependency stamps.
+struct DeferredIndirectParameters {
+  explicit DeferredIndirectParameters(std::string path)
+      : path(std::move(path)) {}
+
+  llvm::Expected<std::shared_ptr<const IndirectMemoryParameters>> get() {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (!parameters) {
+      auto loaded = IndirectMemoryParameters::load(path);
+      if (!loaded)
+        return loaded.takeError();
+      parameters = std::move(*loaded);
+    }
+    return parameters;
+  }
+
+private:
+  std::string path;
+  std::mutex mutex;
+  std::shared_ptr<const IndirectMemoryParameters> parameters;
+};
+
 struct CandidateProfile {
   HardwareProfile hardware;
+  std::shared_ptr<DeferredIndirectParameters> deferredIndirect;
   std::vector<std::string> compatibleTargets;
   std::string scoreUnit;
   std::string contentSha256;
@@ -1843,7 +1869,7 @@ static void readStageResources(ProfileJSONReader &reader,
   if (const auto *scan = resources->getObject("calibrated_prefix_scan")) {
     auto &calibration = profile.calibratedPrefixScan;
     calibration.enabled = true;
-    if (const auto *formulas = scan->getArray("formulas")) {
+    if (const auto *formulas = scan->get("formulas")) {
       auto parsed = parsePrefixScanFormulas(*formulas);
       if (!parsed)
         reader.setError(llvm::toString(parsed.takeError()));
@@ -2101,6 +2127,42 @@ static void readStageResources(ProfileJSONReader &reader,
           &profile.recurrenceReductionGroupCyclesByFactorAndLaneSteps},
          {"reduction_group_startup_system_cycle_measurements",
           &profile.recurrenceReductionGroupStartupCyclesByFactorAndLaneSteps}});
+    if (const auto *barriers = recurrence->getObject(
+            "cross_warp_reduction_barrier_system_cycles_by_warps")) {
+      for (const auto &entry : *barriers) {
+        int64_t warps = 0;
+        if (!entry.first.str().empty() &&
+            !llvm::StringRef(entry.first).getAsInteger(10, warps) &&
+            warps > 0) {
+          if (auto val = entry.second.getAsNumber())
+            profile.crossWarpReductionBarrierCyclesByWarps[warps] = *val;
+        }
+      }
+    }
+    if (const auto *spillRates = recurrence->getObject(
+            "spill_transactions_per_system_cycle_by_warps")) {
+      for (const auto &entry : *spillRates) {
+        int64_t warps = 0;
+        if (!entry.first.str().empty() &&
+            !llvm::StringRef(entry.first).getAsInteger(10, warps) &&
+            warps > 0) {
+          if (auto val = entry.second.getAsNumber())
+            profile.spillTransactionsPerCycleByWarps[warps] = *val;
+        }
+      }
+    }
+    if (auto llcBytes = recurrence->getInteger("llc_capacity_bytes"))
+      if (*llcBytes > 0)
+        profile.recurrenceLlcCapacityBytes = *llcBytes;
+    profile.recurrenceColdHbmReadBytesPerCycle = reader.optionalNumber(
+        *recurrence, "cold_hbm_read_bytes_per_system_cycle",
+        profile.recurrenceColdHbmReadBytesPerCycle);
+    profile.recurrenceColdHbmMissLatencyCycles = reader.optionalNumber(
+        *recurrence, "cold_hbm_miss_latency_system_cycles",
+        profile.recurrenceColdHbmMissLatencyCycles);
+    profile.recurrenceColdHbmLatencyAmortizationBytes = reader.optionalNumber(
+        *recurrence, "cold_hbm_latency_amortization_bytes",
+        profile.recurrenceColdHbmLatencyAmortizationBytes);
     if (const auto *completion =
             recurrence->getObject("single_result_row_reduction_completion")) {
       const std::string path =
@@ -2324,7 +2386,13 @@ static void readStageResources(ProfileJSONReader &reader,
                .segmentedIndirectLoadGroupCyclesByFactorSegmentsAndContiguousElements},
          {"segmented_load_fp32_group_system_cycle_measurements",
           &profile
-               .segmentedIndirectLoadFp32GroupCyclesByFactorSegmentsAndContiguousElements}});
+               .segmentedIndirectLoadFp32GroupCyclesByFactorSegmentsAndContiguousElements},
+         {"segmented_load_transposed_group_system_cycle_measurements",
+          &profile
+               .segmentedIndirectLoadTransposedGroupCyclesByFactorSegmentsAndContiguousElements},
+         {"segmented_load_transposed_fp32_group_system_cycle_measurements",
+          &profile
+               .segmentedIndirectLoadTransposedFp32GroupCyclesByFactorSegmentsAndContiguousElements}});
     readPositiveIntegerMeasurementCurves(
         *indirect, "system_cycle", microbench, reader, path,
         {{"grid_stride_load_system_cycle_measurements",
@@ -2482,8 +2550,42 @@ static void readSetupCycleCurve(ProfileJSONReader &reader,
   }
 }
 
+// Each cached profile is immutable. A module with a different set of
+// operations must not reuse a profile missing one of its calibrations.
+enum ProfileSection : unsigned {
+  Reduction = ReductionProfile::All,
+  PrefixScan = 8,
+  BitwiseScan = 16,
+  Diagnostics = 32,
+  FullProfile = Reduction | PrefixScan | BitwiseScan | Diagnostics
+};
+
+static unsigned requiredReductionProfile(triton::ReduceOp reduce) {
+  auto type = dyn_cast<RankedTensorType>(reduce->getOperand(0).getType());
+  const int64_t axis = reduce.getAxis();
+  if (!type || axis < 0 || axis >= type.getRank())
+    return Reduction;
+  // Match estimateReductionCycles, including a rank-one reduction on axis 0.
+  if (axis + 1 == type.getRank())
+    return ReductionProfile::Tail;
+  return axis == 0 ? ReductionProfile::First : ReductionProfile::Middle;
+}
+
+static unsigned requiredScanProfile(Operation *scan) {
+  if (scan->getNumRegions() != 1 || !llvm::hasSingleElement(scan->getRegion(0)))
+    return PrefixScan | BitwiseScan;
+  auto *yield = scan->getRegion(0).front().getTerminator();
+  if (!yield || yield->getNumOperands() != 1)
+    return PrefixScan | BitwiseScan;
+  auto *combine = yield->getOperand(0).getDefiningOp();
+  if (!combine)
+    return PrefixScan | BitwiseScan;
+  return isa<arith::OrIOp, arith::AndIOp, arith::XOrIOp>(combine) ? BitwiseScan
+                                                                  : PrefixScan;
+}
+
 static llvm::Expected<CandidateProfile>
-loadCandidateProfileUncached(llvm::StringRef pathRef,
+loadCandidateProfileUncached(llvm::StringRef pathRef, unsigned sections,
                              std::vector<std::string> *dependencies) {
   std::string path = pathRef.str();
   auto buffer = llvm::MemoryBuffer::getFile(path);
@@ -2501,7 +2603,8 @@ loadCandidateProfileUncached(llvm::StringRef pathRef,
   if (!root)
     return llvm::createStringError(std::errc::invalid_argument,
                                    "SIMD/SIMT profile root must be an object");
-  if (auto reference = root->getString("prefixscan_profile")) {
+  if (auto reference = root->getString("prefixscan_profile");
+      reference && (sections & PrefixScan)) {
     const std::string resolved = resolveProfileReference(path, *reference);
     if (dependencies)
       dependencies->push_back(resolved);
@@ -2576,12 +2679,18 @@ loadCandidateProfileUncached(llvm::StringRef pathRef,
   hardware.target = reader.string(*root, "target", "profile");
   if (auto reference = root->getString("indirect_memory_profile")) {
     std::string resolved = resolveProfileReference(path, *reference);
-    auto parameters = IndirectMemoryParameters::load(resolved);
-    if (!parameters)
-      return parameters.takeError();
-    hardware.indirectMemoryParameters = std::move(*parameters);
     if (dependencies)
       dependencies->push_back(resolved);
+    if (sections & Diagnostics) {
+      // The full report includes the indirect asset in the profile digest.
+      auto parameters = IndirectMemoryParameters::load(resolved);
+      if (!parameters)
+        return parameters.takeError();
+      hardware.indirectMemoryParameters = std::move(*parameters);
+    } else {
+      profile.deferredIndirect =
+          std::make_shared<DeferredIndirectParameters>(std::move(resolved));
+    }
   } else if (root->get("simt_indirect_load_model") ||
              root->get("simd_indirect_load_model") ||
              root->get("simt_indirect_store_model") ||
@@ -2631,7 +2740,8 @@ loadCandidateProfileUncached(llvm::StringRef pathRef,
         hardware.simdIndirectStoreModel != "simd_mask_envelope_20261019")
       reader.setError("unsupported simd_indirect_store_model");
   }
-  if (const auto *value = root->get("reduction_profile")) {
+  if (const auto *value = root->get("reduction_profile");
+      value && (sections & Reduction)) {
     auto reference = value->getAsString();
     if (!reference || reference->empty())
       return llvm::createStringError(
@@ -2640,7 +2750,8 @@ loadCandidateProfileUncached(llvm::StringRef pathRef,
     const std::string resolved = resolveProfileReference(path, *reference);
     if (dependencies)
       dependencies->push_back(resolved);
-    auto loaded = ReductionProfile::loadFromFile(resolved);
+    auto loaded =
+        ReductionProfile::loadFromFile(resolved, sections & Reduction);
     if (!loaded)
       return loaded.takeError();
     if (loaded->getTarget() != hardware.target)
@@ -3581,10 +3692,63 @@ loadCandidateProfileUncached(llvm::StringRef pathRef,
     return llvm::createStringError(std::errc::invalid_argument,
                                    "SIMD/SIMT profile must reference "
                                    "microbenchmark_profile");
+  // Load OR/AND/XOR fits into the common prefixscan calibration container.
+  if (auto reference = root->getString("bitwise_scan_profile");
+      reference && (sections & BitwiseScan)) {
+    const std::string resolved = resolveProfileReference(path, *reference);
+    if (dependencies)
+      dependencies->push_back(resolved);
+    auto bytes = llvm::MemoryBuffer::getFile(resolved);
+    if (!bytes)
+      return llvm::createStringError(bytes.getError(),
+                                     "failed to read bitwise scan profile '%s'",
+                                     resolved.c_str());
+    auto document = llvm::json::parse(bytes.get()->getBuffer());
+    if (!document)
+      return document.takeError();
+    auto *object = document->getAsObject();
+    if (!object)
+      return llvm::createStringError(std::errc::invalid_argument,
+                                     "bitwise scan profile must be an object");
+    auto formulas = parsePrefixScanFormulas(*document);
+    if (!formulas)
+      return formulas.takeError();
+    // S1 is SIMD and T1/T2 are SIMT, as validated by the common reader.
+    for (bool simd : {true, false}) {
+      auto &target =
+          (simd ? hardware.simd : hardware.simt).calibratedPrefixScan.formulas;
+      std::set<std::string> ids;
+      for (const auto &formula : target)
+        ids.insert(formula.id);
+      const auto matches = [simd](const auto &domain) {
+        return (domain.branch == "S1") == simd;
+      };
+      for (auto &formula : *formulas) {
+        if (llvm::none_of(formula.domains, matches))
+          continue;
+        if (!ids.insert(formula.id).second)
+          return llvm::createStringError(std::errc::invalid_argument,
+                                         "duplicate prefixscan formula ID");
+        // Only formulas shared by S1 and T1/T2 need a second copy.
+        if (llvm::all_of(formula.domains, matches)) {
+          target.push_back(std::move(formula));
+          continue;
+        }
+        target.push_back(formula);
+        llvm::erase_if(target.back().domains,
+                       [&](const auto &domain) { return !matches(domain); });
+        llvm::erase_if(formula.domains, matches);
+      }
+    }
+  }
   if (!hardware.isValid())
     return llvm::createStringError(
         std::errc::invalid_argument,
         "SIMD/SIMT profile contains invalid hardware rates");
+  // These hashes describe the entire merged selection profile. A partial
+  // profile cannot provide them. The compiler cache hashes assets separately.
+  if (!(sections & Diagnostics))
+    return profile;
   std::string canonicalProfile;
   llvm::raw_string_ostream canonicalStream(canonicalProfile);
   emitPythonCanonicalJSON(*parsed, canonicalStream);
@@ -3645,7 +3809,7 @@ struct CachedCandidateProfile {
 };
 
 static llvm::Expected<std::shared_ptr<const CandidateProfile>>
-loadCandidateProfile(llvm::StringRef requestedPath) {
+loadCandidateProfile(llvm::StringRef requestedPath, unsigned sections) {
   std::string path = requestedPath.empty() ? getDefaultSimdSimtProfilePath()
                                            : requestedPath.str();
   if (path.empty())
@@ -3655,10 +3819,12 @@ loadCandidateProfile(llvm::StringRef requestedPath) {
 
   const auto selectionStamp = profileFileStamp(path);
   static std::mutex cacheMutex;
-  static std::map<std::string, CachedCandidateProfile> cache;
+  using CacheKey = std::pair<std::string, unsigned>;
+  static std::map<CacheKey, CachedCandidateProfile> cache;
+  const CacheKey key{path, sections};
   std::lock_guard<std::mutex> lock(cacheMutex);
   if (selectionStamp) {
-    auto cached = cache.find(path);
+    auto cached = cache.find(key);
     if (cached != cache.end() &&
         cached->second.selectionStamp == *selectionStamp) {
       if (llvm::all_of(cached->second.dependencies, [](const auto &dependency) {
@@ -3669,7 +3835,7 @@ loadCandidateProfile(llvm::StringRef requestedPath) {
   }
 
   std::vector<std::string> dependencies;
-  auto loaded = loadCandidateProfileUncached(path, &dependencies);
+  auto loaded = loadCandidateProfileUncached(path, sections, &dependencies);
   if (!loaded)
     return loaded.takeError();
   auto profile = std::make_shared<const CandidateProfile>(std::move(*loaded));
@@ -3683,7 +3849,7 @@ loadCandidateProfile(llvm::StringRef requestedPath) {
   }
   if (selectionStamp) {
     entry.selectionStamp = *selectionStamp;
-    cache[path] = std::move(entry);
+    cache[key] = std::move(entry);
   }
   return profile;
 }
@@ -4404,8 +4570,21 @@ static llvm::Expected<StageCostModelSummary> evaluateStageModel(
     subwarpIndirectCompositeOwner.reset();
 
   HardwareProfile hardwareProfile = profile.hardware;
+  if (profile.deferredIndirect &&
+      llvm::any_of(partition->stages,
+                   IndirectGatherMemoryCostModel::matchesLayout)) {
+    auto parameters = profile.deferredIndirect->get();
+    if (!parameters)
+      return parameters.takeError();
+    hardwareProfile.indirectMemoryParameters = std::move(*parameters);
+  }
   if (hardwareProfile.simd.dotPhysicalResourceTarget != options.actualTarget)
     hardwareProfile.simd.dotPhysicalResourceFormula.reset();
+  // Non-empty targets were already validated against
+  // `profile.compatibleTargets` in `estimateSimdSimtCandidatesImpl`; empty or
+  // unverified targets remain conservatively disabled.
+  hardwareProfile.simdCubeDotRhsTransposeAbsorptionVerified =
+      isVerifiedSimdCubeDotRhsTarget(options.actualTarget);
   hardwareProfile.baseSimtWarpCount = std::max<int64_t>(1, numWarps);
   hardwareProfile.logicalProgramCountHint = logicalProgramCountHint;
   hardwareProfile.physicalCoreCountHint = physicalCoreCountHint;
@@ -5621,8 +5800,10 @@ llvm::json::Object SimdSimtCostReport::toJSON() const {
   result["profile_version"] = profileVersion;
   result["profile_target"] = profileTarget;
   result["actual_target"] = actualTarget;
-  result["profile_content_sha256"] = profileContentSha256;
-  result["selection_profile_content_sha256"] = selectionProfileContentSha256;
+  if (!profileContentSha256.empty()) {
+    result["profile_content_sha256"] = profileContentSha256;
+    result["selection_profile_content_sha256"] = selectionProfileContentSha256;
+  }
   llvm::json::Object sharedEvidence;
   sharedEvidence["profile_version"] = microbenchmarkProfileVersion;
   sharedEvidence["target"] = microbenchmarkProfileTarget;
@@ -5726,7 +5907,23 @@ estimateSimdSimtCandidatesImpl(const SimdSimtFeatureSummary &features,
                                const SimdSimtCostModelOptions &options,
                                ModuleOp module,
                                const SimtAnchorPlan *anchorPlan) {
-  auto profileOrError = loadCandidateProfile(options.profilePath);
+  // Reuse the argument-count walk. Report mode validates all dependencies.
+  unsigned sections =
+      options.includeDiagnosticStageDetailsInJSON ? FullProfile : 0;
+  SimdSimtCostReport report;
+  module.walk([&](Operation *operation) {
+    if (auto reduce = dyn_cast<triton::ReduceOp>(operation))
+      sections |= requiredReductionProfile(reduce);
+    else if (isa<triton::ScanOp>(operation))
+      sections |= requiredScanProfile(operation);
+    if (operation->getName().getStringRef() != "tt.func" ||
+        operation->getNumRegions() == 0 || operation->getRegion(0).empty())
+      return;
+    report.kernelArgumentCount =
+        std::max<int64_t>(report.kernelArgumentCount,
+                          operation->getRegion(0).front().getNumArguments());
+  });
+  auto profileOrError = loadCandidateProfile(options.profilePath, sections);
   if (!profileOrError)
     return profileOrError.takeError();
   const CandidateProfile &profile = **profileOrError;
@@ -5740,7 +5937,6 @@ estimateSimdSimtCandidatesImpl(const SimdSimtFeatureSummary &features,
                                    profile.hardware.target.c_str(),
                                    options.actualTarget.c_str());
 
-  SimdSimtCostReport report;
   report.profileVersion = profile.hardware.profileVersion;
   report.profileTarget = profile.hardware.target;
   report.actualTarget = options.actualTarget;
@@ -5756,14 +5952,6 @@ estimateSimdSimtCandidatesImpl(const SimdSimtFeatureSummary &features,
       options.sourceLogicalProgramCountHint > 0
           ? options.sourceLogicalProgramCountHint
           : options.logicalProgramCountHint;
-  module.walk([&](Operation *operation) {
-    if (operation->getName().getStringRef() != "tt.func" ||
-        operation->getNumRegions() == 0 || operation->getRegion(0).empty())
-      return;
-    report.kernelArgumentCount =
-        std::max<int64_t>(report.kernelArgumentCount,
-                          operation->getRegion(0).front().getNumArguments());
-  });
   report.features = features;
   report.allSimdCandidateLegal =
       features.simtAnchors.kernelLowerability.allSimd;

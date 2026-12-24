@@ -38,6 +38,7 @@
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/Diagnostics.h"
@@ -1745,12 +1746,28 @@ Value UpdateConditionInfoPass::loadCounter(
                                   builder.getInsertionPoint());
   }
 
-  auto loadOp = loadBuilder.create<memref::LoadOp>(loc, memref, ValueRange{});
-  auto markOp = loadBuilder.create<annotation::MarkOp>(loc, loadOp);
-  markOp->setAttr(kMemrefExtVolatile, loadBuilder.getUnitAttr());
-  counterLoadTail = markOp;
-  loadedCounters[memref] = loadOp.getResult();
-  return loadOp.getResult();
+  Value loadedVal;
+  if (auto ptrCastOp = memref.getDefiningOp<hivm::PointerCastOp>();
+      ptrCastOp && !ptrCastOp.getAddrs().empty()) {
+    constexpr unsigned kSSBufAddrSpace = 11;
+    auto llvmPtrType =
+        LLVM::LLVMPointerType::get(loadBuilder.getContext(), kSSBufAddrSpace);
+    Value rawPtr = loadBuilder.create<LLVM::IntToPtrOp>(
+        loc, llvmPtrType, ptrCastOp.getAddrs().front());
+    auto loadOp = loadBuilder.create<LLVM::LoadOp>(
+        loc, loadBuilder.getI32Type(), rawPtr, /*alignment=*/0,
+        /*isVolatile=*/true);
+    counterLoadTail = loadOp;
+    loadedVal = loadOp.getResult();
+  } else {
+    auto loadOp = loadBuilder.create<memref::LoadOp>(loc, memref, ValueRange{});
+    auto markOp = loadBuilder.create<annotation::MarkOp>(loc, loadOp);
+    markOp->setAttr(kMemrefExtVolatile, loadBuilder.getUnitAttr());
+    counterLoadTail = markOp;
+    loadedVal = loadOp.getResult();
+  }
+  loadedCounters[memref] = loadedVal;
+  return loadedVal;
 }
 
 // Increment the counter owned by `ifOp` at the end of its then block.

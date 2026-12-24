@@ -285,6 +285,13 @@ struct StageMemoryAccess {
   /// Element type classification for SIMT dtype multipliers.
   bool isFloatElement = true;
   bool isBf16Element = false;
+  /// True when every use feeds a tt.dot/tt.dot_scaled operand input
+  /// (lhs/rhs slot) in the same block, either directly or through a chain
+  /// of tt.trans ops (an ND2NZ fractal descriptor performs the layout
+  /// transform in hardware).  Cube ND2NZ candidates are detected from this
+  /// flag plus shape/dtype; unlike dotConsumerPaths it does not claim a
+  /// composite profile slot.
+  bool consumedByDotOperand = false;
 
   int64_t effectiveRank() const;
   int64_t contiguousAxisBytes() const;

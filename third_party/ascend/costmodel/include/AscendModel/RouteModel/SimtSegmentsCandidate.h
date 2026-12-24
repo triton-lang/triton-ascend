@@ -421,14 +421,13 @@ inline std::optional<Geometry> match(Operation *op, bool fullGroupStore = false,
                                         fullGroupF4, fullGroupStore);
   if (!rowMatch)
     return std::nullopt;
-  auto [indexLeaf, pitch] = *rowMatch;
   auto makeGeometry = [&](int64_t h, int64_t k, bool rowDiscrete = false) {
     return Geometry{
         h,
         k,
         bool(load),
         F2StoreShape{r, c, h, k, bytes, element.isSignlessInteger(8)},
-        pitch,
+        rowMatch->second,
         rowDiscrete};
   };
   if (!mask)
@@ -438,7 +437,7 @@ inline std::optional<Geometry> match(Operation *op, bool fullGroupStore = false,
       return makeGeometry(*h, c);
     if (auto k = prefixBound(mask, c, 0))
       return makeGeometry(r, *k);
-    if (auto rd = matchRowDiscreteMask(mask, r, c, indexLeaf))
+    if (auto rd = matchRowDiscreteMask(mask, r, c, rowMatch->first))
       return makeGeometry(rd->first, rd->second, true);
     if (allowTritonForms && isGridRowBoundaryMask(mask, r))
       return makeGeometry(r, c);

@@ -1,6 +1,7 @@
 //===- StageCostModels.cpp - Per-stage analytical models -----------------===//
 
 #include "AscendModel/RouteModel/StageCostModels.h"
+#include "AscendModel/Analysis/StageMemoryPatternAnalysis.h"
 #include "AscendModel/RouteModel/Models/ContiguousMemoryCostModel.h"
 #include "AscendModel/RouteModel/Models/IndirectGatherMemoryCostModel.h"
 #include "AscendModel/RouteModel/Models/LoopCarriedRecurrenceCostModel.h"
@@ -3413,6 +3414,22 @@ static bool hasIndependentScalarReadBatch(const LogicalStage &stage,
   return loads == work.addressPatterns.size();
 }
 
+static bool canReuseSimdScalarLoadFill(const LogicalStage &stage,
+                                       const HardwareProfile &profile) {
+  if (!stage.features.insideGridStrideLoopBody ||
+      stage.features.hasAtomicMemory ||
+      !hasIndependentScalarReadBatch(stage, 2) ||
+      profile.target != "Ascend950PR/dav-c310")
+    return false;
+
+  // Limit the estimate to the measured 950PR range for two adjacent i32
+  // columns. These bounds describe the probes, not a hardware cache size.
+  const auto table =
+      matchSharedScalarTable(stage.operations, profile.logicalProgramCountHint);
+  return table && table->programsPerRow >= 16 && table->programsPerRow <= 64 &&
+         table->rows >= 8 && table->rows <= 112;
+}
+
 static double scalarReadGroupBody(const StageResourceCycles &resources,
                                   double activePrograms) {
   const double readWait = resources.uniformScalarLoad;
@@ -5294,6 +5311,21 @@ StageCostEvaluator::evaluate(const StagePartition &partition,
       cost.totalCycles = applySuperBlock(
           executionStage, *resources, implementation, profile,
           &cost.predicatedTailBodyCycles, &cost.formulaEvidence);
+      if (implementation.mode == StageMode::SIMD &&
+          !implementation.localScope && implementation.aivSubblocks == 1 &&
+          !fitted.densityRange && modeProfile.mainScalarLoadFillCycles > 0.0 &&
+          resources->uniformScalarLoad >=
+              modeProfile.mainScalarLoadFillCycles &&
+          canReuseSimdScalarLoadFill(executionStage, profile)) {
+        // Only the exposed part of the first batch's wait can be saved.
+        // Re-evaluate the same issue and compute bounds for subsequent reads.
+        auto repeated = *resources;
+        repeated.load -= modeProfile.mainScalarLoadFillCycles;
+        repeated.uniformScalarLoad -= modeProfile.mainScalarLoadFillCycles;
+        cost.simdScalarLoadRepeatCredit = std::max(
+            0.0, cost.totalCycles - estimateStage(executionStage, profile,
+                                                  StageMode::SIMD, repeated));
+      }
       if (fitted.nativeSimdEnvelope)
         cost.formulaEvidence += "+native_simd_target_loop_completion";
       if (fitted.densityRange) {

@@ -717,6 +717,8 @@ struct StageImplementationCost {
   /// Per-AIV work before SuperBlock replication. LogicalStageCost::workload
   /// remains the original, mode-independent logical-program workload.
   std::optional<StageWorkload> perAivWorkload;
+  /// Exposed fill latency saved after the first SIMD program on each core.
+  double simdScalarLoadRepeatCredit = 0.0;
   /// Predicated body cycles, indexed by active programs minus one.
   /// Empty when no predicated-tail formula is available.
   std::vector<double> predicatedTailBodyCycles;

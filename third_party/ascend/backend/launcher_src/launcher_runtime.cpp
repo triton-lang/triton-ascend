@@ -84,7 +84,8 @@ struct Invocation {
     }
   }
   uint64_t workspaceBlocks() const {
-    return plan->spec.flags & TRITON_NPU_L1_PAIRS ? grid.physicalBlocks : grid.logicalBlocks;
+    return plan->spec.flags & TRITON_NPU_L1_PAIRS ? grid.physicalBlocks
+                                                  : grid.logicalBlocks;
   }
   char *data() { return large.empty() ? small.data() : large.data(); }
   template <typename T> void put(size_t offset, const T &value) {
@@ -291,15 +292,17 @@ struct TritonNpuLaunchPlan {
 using namespace triton::ascend;
 
 static TritonNpuLaunchPlan *createPlan(const TritonNpuLaunchSpecV1 *spec,
-                                       const TritonNpuArgTypeV1 *types, size_t count,
-                                       char *error, size_t errorSize, bool guarded) {
+                                       const TritonNpuArgTypeV1 *types,
+                                       size_t count, char *error,
+                                       size_t errorSize, bool guarded) {
   setError(error, errorSize, "");
   try {
     if (!spec)
       throw std::invalid_argument("missing launcher spec");
     validateSpec(*spec);
     if (bool(spec->flags & TRITON_NPU_L1_PAIRS) != guarded)
-      throw std::invalid_argument("L1 staging requires a per-kernel guarded export");
+      throw std::invalid_argument(
+          "L1 staging requires a per-kernel guarded export");
 #ifndef TRITON_LAUNCHER_DEVICE_PRINT
     if (spec->flags & TRITON_NPU_DEVICE_PRINT)
       throw std::invalid_argument(
@@ -322,7 +325,8 @@ triton_npu_create_plan_v1(const TritonNpuLaunchSpecV1 *spec,
   return createPlan(spec, types, count, error, errorSize, false);
 }
 
-// This entry belongs to the per-kernel adapter which validates every submission.
+// This entry belongs to the per-kernel adapter which validates every
+// submission.
 extern "C" TritonNpuLaunchPlan *
 triton_npu_create_guarded_l1_plan(const TritonNpuLaunchSpecV1 *spec,
                                   const TritonNpuArgTypeV1 *types, size_t count,

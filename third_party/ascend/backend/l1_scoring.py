@@ -41,42 +41,47 @@ def _validate_expr(e, seen=None):
         if op in ('grid', 'pid'):
             _require(0 <= e[2] < 3, 'axis')
     else:
-        _require(op in ('cast', 'add', 'sub', 'mul', 'min', 'max') and
-                 len(e) == (3 if op == 'cast' else 4), 'integer operation')
+        _require(op in ('cast', 'add', 'sub', 'mul', 'min', 'max') and len(e) == (3 if op == 'cast' else 4),
+                 'integer operation')
         for child in e[2:]:
             _validate_expr(child, seen)
 
 
 def validate_candidate_score(c):
-    required = {'version', 'mode', 'threshold', 'work_reason', 'allocated_bytes',
-                'geometry_reason', 'geometry', 'bf16_policy'}
-    _require(isinstance(c, dict) and required <= c.keys() and
-             set(c) <= required | {'work', 'reduction_score', 'conditional_bf16_work', 'conditional_bf16_reason', 'static_gm_l1_bytes_per_tile', 'static_transfer_score'}, 'fields')
-    _require(c['version'] in (1, 2) and type(c['version']) is int and
-             c['mode'] == 'advisory' and c['threshold'] == 40, 'version/policy')
+    required = {
+        'version', 'mode', 'threshold', 'work_reason', 'allocated_bytes', 'geometry_reason', 'geometry', 'bf16_policy'
+    }
+    _require(
+        isinstance(c, dict) and required <= c.keys() and set(c) <= required | {
+            'work', 'reduction_score', 'conditional_bf16_work', 'conditional_bf16_reason',
+            'static_gm_l1_bytes_per_tile', 'static_transfer_score'
+        }, 'fields')
+    _require(c['version'] in (1, 2) and type(c['version']) is int and c['mode'] == 'advisory' and c['threshold'] == 40,
+             'version/policy')
     _require(c['bf16_policy'] == 'explicit_lowering_only', 'BF16 policy')
-    _require(all(isinstance(c[k], str) for k in ('work_reason', 'geometry_reason')),
-             'reasons')
+    _require(all(isinstance(c[k], str) for k in ('work_reason', 'geometry_reason')), 'reasons')
     _require(_number(c['allocated_bytes']), 'allocation bytes')
     _require(('work' in c) == ('reduction_score' in c), 'work/score presence')
     if 'work' in c:
-        _require(_number(c['work']) and _number(c['reduction_score']) and
-                 c['allocated_bytes'] > 0, 'work')
-        _require(math.isclose(c['reduction_score'], c['work'] * 1024 / c['allocated_bytes'],
-                             rel_tol=1e-12, abs_tol=1e-12), 'work normalization')
+        _require(_number(c['work']) and _number(c['reduction_score']) and c['allocated_bytes'] > 0, 'work')
+        _require(
+            math.isclose(c['reduction_score'], c['work'] * 1024 / c['allocated_bytes'], rel_tol=1e-12, abs_tol=1e-12),
+            'work normalization')
     _require(('conditional_bf16_work' in c) == ('conditional_bf16_reason' in c), 'conditional BF16 fields')
     if 'conditional_bf16_work' in c:
-        _require('work' not in c and _number(c['conditional_bf16_work']) and
-                 c['conditional_bf16_reason'] == 'requires_verified_fp32_promotion_lowering', 'conditional BF16 evidence')
+        _require(
+            'work' not in c and _number(c['conditional_bf16_work'])
+            and c['conditional_bf16_reason'] == 'requires_verified_fp32_promotion_lowering',
+            'conditional BF16 evidence')
     if 'static_gm_l1_bytes_per_tile' in c:
-        _require(type(c['static_gm_l1_bytes_per_tile']) is int and
-                 0 < c['static_gm_l1_bytes_per_tile'] <= I64_MAX, 'static transfer bytes')
+        _require(
+            type(c['static_gm_l1_bytes_per_tile']) is int and 0 < c['static_gm_l1_bytes_per_tile'] <= I64_MAX,
+            'static transfer bytes')
     if 'static_transfer_score' in c:
-        _require('work' in c and 'static_gm_l1_bytes_per_tile' in c and
-                 _number(c['static_transfer_score']) and
-                 math.isclose(c['static_transfer_score'], c['work'] * 1024 /
-                              c['static_gm_l1_bytes_per_tile'], rel_tol=1e-12, abs_tol=1e-12),
-                 'static transfer score')
+        _require(
+            'work' in c and 'static_gm_l1_bytes_per_tile' in c and _number(c['static_transfer_score'])
+            and math.isclose(c['static_transfer_score'], c['work'] * 1024 / c['static_gm_l1_bytes_per_tile'],
+                             rel_tol=1e-12, abs_tol=1e-12), 'static transfer score')
     g = c['geometry']
     _require(isinstance(g, dict), 'geometry')
     if not g:
@@ -84,19 +89,19 @@ def validate_candidate_score(c):
         _require(c['geometry_reason'] not in ('launch_partition', 'program_extent_expressions'),
                  'missing proved geometry')
         return
-    _require({'kind', 'contract'} <= g.keys() and
-             set(g) <= {'kind', 'contract', 'inputs', 'nodes', 'fixed_work_domain'}, 'geometry fields')
+    _require({'kind', 'contract'} <= g.keys()
+             and set(g) <= {'kind', 'contract', 'inputs', 'nodes', 'fixed_work_domain'}, 'geometry fields')
     # Reuse the established launch-contract validator at the decode boundary.
     from .l1_launch_contract import POINTER_BITS, validate_runtime_contract
     validate_runtime_contract(g['contract'])
     _require(g['kind'] == g['contract']['guard']['kind'], 'geometry kind')
     if 'fixed_work_domain' in g:
         domain = g['fixed_work_domain']
-        _require(g['kind'] == 'fixed_programs' and isinstance(domain, dict) and
-                 set(domain) == {'persistent_steps', 'row_tasks', 'stride'} and
-                 all(type(v) is int and 0 < v <= (1 << 31) - 1 for v in domain.values()) and
-                 domain['stride'] % g['contract']['guard']['tile']['cols'] == 0,
-                 'fixed work domain')
+        _require(
+            g['kind'] == 'fixed_programs' and isinstance(domain, dict)
+            and set(domain) == {'persistent_steps', 'row_tasks', 'stride'}
+            and all(type(v) is int and 0 < v <= (1 << 31) - 1 for v in domain.values())
+            and domain['stride'] % g['contract']['guard']['tile']['cols'] == 0, 'fixed work domain')
     if c['geometry_reason'] == 'launch_partition':
         _require(g['kind'] in ('flat_tiles', 'tiles_2d'), 'partition kind')
     if c['geometry_reason'] == 'program_extent_expressions':
@@ -105,29 +110,28 @@ def validate_candidate_score(c):
     if 'inputs' in g:
         _require(isinstance(g['inputs'], list), 'inputs')
         for inp in g['inputs']:
-            _require(isinstance(inp, dict) and set(inp) == {
-                'rows', 'cols', 'row_limit', 'col_limit', 'element_bits'}, 'input fields')
+            _require(
+                isinstance(inp, dict) and set(inp) == {'rows', 'cols', 'row_limit', 'col_limit', 'element_bits'},
+                'input fields')
             for key in ('row_limit', 'col_limit'):
                 _require(type(inp[key]) is int and 0 < inp[key] <= I64_MAX, 'tile bound')
-            _require(type(inp['element_bits']) is int and
-                     inp['element_bits'] in (8, 16, 32, 64), 'element width')
+            _require(type(inp['element_bits']) is int and inp['element_bits'] in (8, 16, 32, 64), 'element width')
             _validate_expr(inp['rows'])
             _validate_expr(inp['cols'])
         if c['geometry_reason'] == 'program_extent_expressions':
-            _require(len(g['inputs']) == len(g['contract']['guard']['roles']['inputs']) > 0,
-                     'input census')
+            _require(len(g['inputs']) == len(g['contract']['guard']['roles']['inputs']) > 0, 'input census')
             for inp, role in zip(g['inputs'], g['contract']['guard']['roles']['inputs']):
                 _require(inp['element_bits'] == POINTER_BITS[role['type']], 'input element width')
 
     if 'static_gm_l1_bytes_per_tile' in c or 'static_transfer_score' in c:
-        _require(c['geometry_reason'] == 'program_extent_expressions' and
-                 g['kind'] == 'program_tiles' and bool(g.get('inputs')), 'static geometry')
+        _require(
+            c['geometry_reason'] == 'program_extent_expressions' and g['kind'] == 'program_tiles'
+            and bool(g.get('inputs')), 'static geometry')
         total = 0
         for inp in g['inputs']:
             for dim, limit in (('rows', 'row_limit'), ('cols', 'col_limit')):
                 e = inp[dim]
-                _require(e[0] == 'const' and 0 < e[2] <= inp[limit] and
-                         e[2] < 1 << (e[1] - 1), 'static extent')
+                _require(e[0] == 'const' and 0 < e[2] <= inp[limit] and e[2] < 1 << (e[1] - 1), 'static extent')
             total += inp['rows'][2] * ((inp['cols'][2] * (inp['element_bits'] // 8) + 31) // 32 * 32)
         _require(total <= I64_MAX and total == c['static_gm_l1_bytes_per_tile'], 'static geometry byte total')
 
@@ -136,9 +140,10 @@ def static_one_tile(candidate):
     """Prove depth without assuming a launch grid or inventing argument ranges."""
     g = candidate.get('geometry', {})
     if g.get('kind') == 'fixed_programs' and 'fixed_work_domain' in g:
-        d = g['fixed_work_domain']; n = g['contract']['launch']['logical_programs']
-        maximum = min(d['persistent_steps'], ((d['row_tasks'] + n - 1) // n) *
-                      (d['stride'] // g['contract']['guard']['tile']['cols']))
+        d = g['fixed_work_domain']
+        n = g['contract']['launch']['logical_programs']
+        maximum = min(d['persistent_steps'],
+                      ((d['row_tasks'] + n - 1) // n) * (d['stride'] // g['contract']['guard']['tile']['cols']))
         return maximum <= 1
     return False
 
@@ -159,8 +164,8 @@ def _decode_geometry(c):
         if op in leaves:
             value = node
         else:
-            _require(op in ('cast', 'add', 'sub', 'mul', 'min', 'max') and
-                     len(node) == (3 if op == 'cast' else 4), 'extent node operation')
+            _require(op in ('cast', 'add', 'sub', 'mul', 'min', 'max') and len(node) == (3 if op == 'cast' else 4),
+                     'extent node operation')
             _require(all(type(i) is int and 0 <= i < len(decoded) for i in node[2:]),
                      'extent operand must precede user')
             value = node[:2] + [decoded[i] for i in node[2:]]
@@ -169,8 +174,9 @@ def _decode_geometry(c):
         decoded.append(value)
     inputs = []
     for inp in g['inputs']:
-        _require(isinstance(inp, dict) and all(type(inp.get(k)) is int and
-                 0 <= inp[k] < len(decoded) for k in ('rows', 'cols')), 'extent root')
+        _require(
+            isinstance(inp, dict)
+            and all(type(inp.get(k)) is int and 0 <= inp[k] < len(decoded) for k in ('rows', 'cols')), 'extent root')
         inputs.append(dict(inp, rows=decoded[inp['rows']], cols=decoded[inp['cols']]))
     return dict(g, inputs=inputs)
 
@@ -290,8 +296,7 @@ def _sum(e, element_bytes=None):
         if element_bytes is None:
             total += a * (lo + hi - 1) * n // 2 + b * n
         else:
-            total += 32 * _floor_sum(n, 32, a * element_bytes,
-                                    (a * lo + b) * element_bytes + 31)
+            total += 32 * _floor_sum(n, 32, a * element_bytes, (a * lo + b) * element_bytes + 31)
     return total
 
 
@@ -339,9 +344,11 @@ def evaluate_candidate_score(candidate, arguments=None, logical_grid=None):
     """
     validate_candidate_score(candidate)
     candidate = dict(candidate, geometry=_decode_geometry(candidate))
-    result = {'version': 1, 'mode': 'advisory', 'reduction_score': candidate.get('reduction_score'),
-              'transfer_score': None, 'decision': 'unknown', 'reason': candidate['geometry_reason'],
-              'useful_tiles': None, 'tiles_per_aiv_max': None, 'one_tile_decision': 'unknown'}
+    result = {
+        'version': 1, 'mode': 'advisory', 'reduction_score': candidate.get('reduction_score'), 'transfer_score': None,
+        'decision': 'unknown', 'reason': candidate['geometry_reason'], 'useful_tiles': None, 'tiles_per_aiv_max': None,
+        'one_tile_decision': 'unknown'
+    }
     try:
         if candidate['geometry_reason'] not in ('launch_partition', 'program_extent_expressions'):
             return result
@@ -350,16 +357,22 @@ def evaluate_candidate_score(candidate, arguments=None, logical_grid=None):
             # Constant Program input extents have a constant average even before
             # launch. Using one point is valid only when no PID/grid occurs.
             g = candidate['geometry']
-            if g['kind'] != 'program_tiles' or any(_runtime_expression(inp[key]) for inp in g['inputs'] for key in ('rows', 'cols')):
+            if g['kind'] != 'program_tiles' or any(
+                    _runtime_expression(inp[key]) for inp in g['inputs'] for key in ('rows', 'cols')):
                 raise UnknownScore('launch_dimensions_required')
             grid = [1, 1, 1]
         else:
             grid = list(logical_grid) + [1] * (3 - len(logical_grid))
             if len(grid) != 3 or any(type(x) is not int or x <= 0 or x > (1 << 31) - 1 for x in grid):
                 raise UnknownScore('invalid_logical_grid')
-        geometry = candidate['geometry']; contract = geometry['contract']
-        kind = geometry['kind']; guard = contract['guard']; tile = guard['tile']; roles = guard['roles']
-        count = len(roles['inputs']); size = tile['element_bits'] // 8
+        geometry = candidate['geometry']
+        contract = geometry['contract']
+        kind = geometry['kind']
+        guard = contract['guard']
+        tile = guard['tile']
+        roles = guard['roles']
+        count = len(roles['inputs'])
+        size = tile['element_bits'] // 8
         if kind != 'program_tiles' and grid[1:] != [1, 1]:
             raise UnknownScore('non_program_grid_must_be_1d')
         if not contract['launch']['allow_odd_grid'] and grid[0] % 2:
@@ -368,20 +381,22 @@ def evaluate_candidate_score(candidate, arguments=None, logical_grid=None):
             tiles = math.prod(grid)
             total = sum(_input_total(inp, args, grid) for inp in geometry['inputs'])
         elif kind == 'flat_tiles':
-            n = _role(roles['size'], args, grid); tiles = _ceil(n, tile['cols'])
+            n = _role(roles['size'], args, grid)
+            tiles = _ceil(n, tile['cols'])
             if math.prod(grid) != tiles:
                 raise UnknownScore('flat_grid_mismatch')
             total = count * _partition_bytes(n, tile['cols'], size)
         elif kind == 'tiles_2d':
-            rows = _role(roles['rows'], args, grid); cols = _role(roles['cols'], args, grid)
+            rows = _role(roles['rows'], args, grid)
+            cols = _role(roles['cols'], args, grid)
             tiles = _ceil(rows, tile['rows']) * _ceil(cols, tile['cols'])
             total = count * rows * _partition_bytes(cols, tile['cols'], size)
         else:
             raise UnknownScore('unsupported_payload_domain')
         if not 0 < total <= I64_MAX or not 0 < tiles <= I64_MAX:
             raise UnknownScore('transfer_total_overflow')
-        result.update(programmed_gm_l1_bytes=total, useful_tiles=tiles,
-                      average_gm_l1_bytes=total / tiles, reason=candidate['work_reason'])
+        result.update(programmed_gm_l1_bytes=total, useful_tiles=tiles, average_gm_l1_bytes=total / tiles,
+                      reason=candidate['work_reason'])
         if 'conditional_bf16_work' in candidate:
             result['conditional_bf16_transfer_score'] = candidate['conditional_bf16_work'] * tiles * 1024 / total
             result['conditional_bf16_reason'] = candidate['conditional_bf16_reason']

@@ -1140,12 +1140,16 @@ def test_native_grid_rejects_invalid_iat64(native_grid_probe, flags):
     assert result.returncode != 0
     assert "IAT64 requires standalone IAT" in result.stderr
 
+
 @pytest.mark.parametrize("adaptive", [False, True])
 def test_native_l1_grid_preserves_logical_shape(native_grid_probe, adaptive):
     flags = launcher.L1_PAIRS | (launcher.L1_ADAPTIVE if adaptive else 0)
     for dims in [(1, 1, 1), (3, 3, 1), (8, 2, 2), (11, 3, 1), (128, 3, 7)]:
         work = dims[0] * dims[1] * dims[2]
-        values = list(map(int, subprocess.check_output(
-            [str(native_grid_probe), str(flags), "32", *map(str, dims), "1", "-1"], text=True).split()))
+        values = list(
+            map(
+                int,
+                subprocess.check_output(
+                    [str(native_grid_probe), str(flags), "32", *map(str, dims), "1", "-1"], text=True).split()))
         blocks = work if adaptive and work <= 32 else min((work + 1) // 2, 32)
         assert values[:5] == [*dims, work, blocks]

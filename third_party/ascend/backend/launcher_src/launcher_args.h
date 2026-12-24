@@ -191,10 +191,13 @@ inline void validateSpec(const TritonNpuLaunchSpecV1 &spec) {
     throw std::invalid_argument("unsupported launcher spec ABI");
   if (spec.flags & ~uint64_t(32767))
     throw std::invalid_argument("unknown launcher flags");
-  if ((spec.flags & TRITON_NPU_L1_ADAPTIVE) && !(spec.flags & TRITON_NPU_L1_PAIRS))
-    throw std::invalid_argument("adaptive placement requires an L1 pair mapping");
+  if ((spec.flags & TRITON_NPU_L1_ADAPTIVE) &&
+      !(spec.flags & TRITON_NPU_L1_PAIRS))
+    throw std::invalid_argument(
+        "adaptive placement requires an L1 pair mapping");
   if ((spec.flags & TRITON_NPU_L1_PAIRS) &&
-      (!spec.physical_blocks || spec.coalesce_factor != 1 || spec.coalesce_axis != -1 ||
+      (!spec.physical_blocks || spec.coalesce_factor != 1 ||
+       spec.coalesce_axis != -1 ||
        (spec.flags & (TRITON_NPU_AUTO_MAP | TRITON_NPU_IAT | TRITON_NPU_PTSM |
                       TRITON_NPU_DOT_ROW | TRITON_NPU_ATOMIC_REMOVE))))
     throw std::invalid_argument("invalid L1 staging physical mapping");
@@ -241,7 +244,8 @@ inline LaunchSpec decodeSpecV2(const TritonNpuLaunchSpecV2 &spec) {
     throw std::invalid_argument("invalid V2 block batching launch contract");
   validateSpec(spec.base);
   if (spec.base.flags & (TRITON_NPU_IAT | TRITON_NPU_PTSM | TRITON_NPU_DOT_ROW |
-                         TRITON_NPU_COALESCE_CEIL | TRITON_NPU_PURE_SIMT | TRITON_NPU_L1_PAIRS) ||
+                         TRITON_NPU_COALESCE_CEIL | TRITON_NPU_PURE_SIMT |
+                         TRITON_NPU_L1_PAIRS) ||
       spec.base.coalesce_factor != 1 || spec.base.coalesce_axis != -1)
     throw std::invalid_argument(
         "block batching conflicts with another mapping or SIMT");
@@ -311,12 +315,16 @@ inline LaunchGrid prepareGrid(const LaunchSpec &spec, const int32_t *input) {
   result.logicalBlocks = blocks;
   if (spec.flags & TRITON_NPU_L1_PAIRS) {
     // The validated launch domain fits signed i32. Physical placement changes
-    // BLOCKDIM and workspace/lock multiplicity, never the kernel's logical grid.
+    // BLOCKDIM and workspace/lock multiplicity, never the kernel's logical
+    // grid.
     if (blocks > INT32_MAX)
       throw std::overflow_error("L1 staging logical program count exceeds i32");
-    const auto pairs = std::min((blocks + 1) / 2, uint64_t{spec.physical_blocks});
-    result.physicalBlocks = (spec.flags & TRITON_NPU_L1_ADAPTIVE) && blocks <= spec.physical_blocks
-                                ? blocks : pairs;
+    const auto pairs =
+        std::min((blocks + 1) / 2, uint64_t{spec.physical_blocks});
+    result.physicalBlocks =
+        (spec.flags & TRITON_NPU_L1_ADAPTIVE) && blocks <= spec.physical_blocks
+            ? blocks
+            : pairs;
     return result;
   }
   // physicalBlocks is the value handed to CANN as block_dim and stays 32-bit.

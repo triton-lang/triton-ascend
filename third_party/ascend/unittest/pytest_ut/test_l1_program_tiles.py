@@ -22,23 +22,29 @@ def assign_npu():
 def contract():
     arg = lambda index, ty: {"arg": index, "type": ty}
     return {
-        "launch": {"distribution": "resident_pairs", "resident_stride": 28,
-                   "allow_odd_grid": True, "logical_grid": "xyz"},
-        "guard": {"kind": "program_tiles", "tile_mode": "partial",
-                  "tile": {"rows": 256, "cols": 128, "element_bits": 16},
-                  "roles": {"inputs": [arg(2, "*bf16"), arg(3, "*bf16")],
-                            "output": arg(4, "*fp32"),
-                            "input_strides": [arg(5, "i32"), arg(6, "i32")]}}}
+        "launch":
+        {"distribution": "resident_pairs", "resident_stride": 28, "allow_odd_grid": True, "logical_grid":
+         "xyz"}, "guard": {
+             "kind": "program_tiles", "tile_mode": "partial", "tile": {"rows": 256, "cols": 128, "element_bits": 16},
+             "roles": {
+                 "inputs": [arg(2, "*bf16"), arg(3, "*bf16")], "output": arg(4, "*fp32"), "input_strides":
+                 [arg(5, "i32"), arg(6, "i32")]
+             }
+         }
+    }
 
 
 @pytest.mark.parametrize("distribution,stride,device_limit", [
-    ("resident_pairs", 28, 28), ("resident_adaptive", 5, 11), ("resident_adaptive", 11, 5),
+    ("resident_pairs", 28, 28),
+    ("resident_adaptive", 5, 11),
+    ("resident_adaptive", 11, 5),
 ])
 def test_program_grid_and_stride_predicate(tmp_path, distribution, stride, device_limit):
     c = contract()
     c["launch"].update(distribution=distribution, resident_stride=stride)
-    definition, _, _ = contract_module.emit_runtime_guards(
-        c, {}, {0: "*bf16", 1: "*bf16", 2: "*fp32", 3: "i32", 4: "i32"}, device_limit)
+    definition, _, _ = contract_module.emit_runtime_guards(c, {},
+                                                           {0: "*bf16", 1: "*bf16", 2: "*fp32", 3: "i32", 4: "i32"},
+                                                           device_limit)
     src, shared = tmp_path / "guard.cpp", tmp_path / "guard.so"
     src.write_text('#include <cstdint>\n#include <algorithm>\n' + definition +
                    '\nextern "C" bool valid(int x,int y,int z,int64_t a,int64_t b) {'
@@ -57,8 +63,7 @@ def test_program_grid_and_stride_predicate(tmp_path, distribution, stride, devic
             groups = programs
         assert valid(*grid, 128, 131) == (groups <= device_limit)
         assert library.blocks(*grid) == groups
-    for grid in ((0, 1, 1), (1, -1, 1), (1, 1, 0), (1 << 30, 2, 1),
-                 (1 << 30, 1, 2), ((1 << 31) - 1, (1 << 31) - 1, 2)):
+    for grid in ((0, 1, 1), (1, -1, 1), (1, 1, 0), (1 << 30, 2, 1), (1 << 30, 1, 2), ((1 << 31) - 1, (1 << 31) - 1, 2)):
         assert not valid(*grid, 128, 128)
     # Source rows retain their exact live width, which may be narrower than
     # the allocated tile. Overlapping readonly source rows also retain their

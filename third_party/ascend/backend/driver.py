@@ -249,7 +249,8 @@ class NPULauncher(object):
             self._validate_split_submission = wrap_handle_tensordesc(module.validate_submission, self.signature)
             if getattr(metadata, "l1_dispatch", None) is not None:
                 from .l1_dispatch import L1Dispatch
-                self._l1_dispatch = L1Dispatch(src, metadata, self._submit, module.validate_submission, self.compile_only)
+                self._l1_dispatch = L1Dispatch(src, metadata, self._submit, module.validate_submission,
+                                               self.compile_only)
         elif self.launch_spec.grid_contract_version:
             capability = getattr(runtime, "capabilities", lambda: {})()
             if capability.get("program_grid_contract", 0) < 3 or capability.get("launch_spec", 0) < 2:

@@ -110,9 +110,14 @@ PyMODINIT_FUNC PyInit___triton_launcher() {
     }
 #ifdef TRITON_L1_GUARDED_EXPORT
     static PyMethodDef entries[] = {
-        {"launch", reinterpret_cast<PyCFunction>(split_python<true, true>), METH_FASTCALL, nullptr},
-        {"validate_launch", reinterpret_cast<PyCFunction>(split_python<false, false>), METH_FASTCALL, nullptr},
-        {"validate_submission", reinterpret_cast<PyCFunction>(split_python<false, true>), METH_FASTCALL, nullptr},
+        {"launch", reinterpret_cast<PyCFunction>(split_python<true, true>),
+         METH_FASTCALL, nullptr},
+        {"validate_launch",
+         reinterpret_cast<PyCFunction>(split_python<false, false>),
+         METH_FASTCALL, nullptr},
+        {"validate_submission",
+         reinterpret_cast<PyCFunction>(split_python<false, true>),
+         METH_FASTCALL, nullptr},
     };
     for (auto &entry : entries) {
       PyObject *method = PyCFunction_New(&entry, native);

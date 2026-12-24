@@ -1,5 +1,5 @@
-#include "mlir/Bytecode/BytecodeWriter.h"
 #include "ascend/include/L1SoftwarePrefetchPasses/Passes.h"
+#include "mlir/Bytecode/BytecodeWriter.h"
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
@@ -408,12 +408,12 @@ void init_triton_ascend_passes_ttir(py::module &&m) {
       py::arg("compile_on_910_95") = false);
 
   // AscendNPU-IR uses this no-alias promise when recognizing eligible kernels.
-  m.def("add_l1_prefetch_attach_noalias", [](mlir::PassManager &pm,
-                                         unsigned onlyArgumentCount) {
-    L1PrefetchAttachNoaliasOptions options;
-    options.onlyArgumentCount = onlyArgumentCount;
-    pm.addPass(mlir::triton::createL1PrefetchAttachNoaliasPass(options));
-  });
+  m.def("add_l1_prefetch_attach_noalias",
+        [](mlir::PassManager &pm, unsigned onlyArgumentCount) {
+          L1PrefetchAttachNoaliasOptions options;
+          options.onlyArgumentCount = onlyArgumentCount;
+          pm.addPass(mlir::triton::createL1PrefetchAttachNoaliasPass(options));
+        });
 
   m.def("set_buffer_count", [](mlir::ModuleOp &module, const std::string &type,
                                int count) {

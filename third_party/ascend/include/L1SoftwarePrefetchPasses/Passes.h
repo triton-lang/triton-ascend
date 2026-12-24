@@ -32,7 +32,8 @@ namespace {
 class L1PrefetchAttachNoaliasPass
     : public ::impl::L1PrefetchAttachNoaliasBase<L1PrefetchAttachNoaliasPass> {
 public:
-  explicit L1PrefetchAttachNoaliasPass(const L1PrefetchAttachNoaliasOptions &options);
+  explicit L1PrefetchAttachNoaliasPass(
+      const L1PrefetchAttachNoaliasOptions &options);
   void runOnOperation() override;
 };
 

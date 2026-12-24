@@ -6,7 +6,6 @@ no roles. This module never selects an alternative kernel or changes its work.
 """
 import os
 
-
 INT32_MAX = (1 << 31) - 1
 INT64_MAX = (1 << 63) - 1
 SCHEMA_VERSION = 2
@@ -16,13 +15,12 @@ REQUIRED_ROLES = {
     "fixed_programs": (),
     "persistent_tiles": ("logical_programs", "persistent_steps", "row_tasks", "stride"),
     "tiles_2d": ("rows", "cols", "stride"),
-    "flat_tiles": ("size",),
-    "program_tiles": ("input_strides",),
-    "program_loop_tiles": ("input_strides",),
+    "flat_tiles": ("size", ),
+    "program_tiles": ("input_strides", ),
+    "program_loop_tiles": ("input_strides", ),
     "metadata_bounded_tiles": ("input_stride", "stride", "matrix_stride", "offsets"),
 }
-POINTER_BITS = {"*fp16": 16, "*bf16": 16, "*fp32": 32, "*fp64": 64,
-                "*i8": 8, "*i16": 16, "*i32": 32, "*i64": 64}
+POINTER_BITS = {"*fp16": 16, "*bf16": 16, "*fp32": 32, "*fp64": 64, "*i8": 8, "*i16": 16, "*i32": 32, "*i64": 64}
 
 
 def _require(condition, message="invalid runtime program-split contract"):
@@ -47,8 +45,7 @@ def validate_runtime_contract(contract):
     tile = guard["tile"]
     _require(isinstance(tile, dict) and set(tile) == {"rows", "cols", "element_bits"})
     # Bounds protect the C arithmetic generated below, not DMA/L1 policy.
-    _require(all(type(tile[k]) is int and 0 < tile[k] <= INT32_MAX
-                 for k in ("rows", "cols", "element_bits")))
+    _require(all(type(tile[k]) is int and 0 < tile[k] <= INT32_MAX for k in ("rows", "cols", "element_bits")))
     _require(tile["element_bits"] in POINTER_BITS.values())
     input_tiles = None
     if "input_tiles" in guard:
@@ -58,18 +55,18 @@ def validate_runtime_contract(contract):
         _require(isinstance(input_tiles, list) and input_tiles)
         _require(tile == input_tiles[0])
         for entry in input_tiles:
-            _require(isinstance(entry, dict) and
-                     set(entry) == {"rows", "cols", "element_bits"})
-            _require(all(type(entry[k]) is int and 0 < entry[k] <= INT32_MAX
-                           for k in ("rows", "cols", "element_bits")))
+            _require(isinstance(entry, dict) and set(entry) == {"rows", "cols", "element_bits"})
+            _require(all(type(entry[k]) is int and 0 < entry[k] <= INT32_MAX for k in ("rows", "cols", "element_bits")))
             _require(entry["element_bits"] in POINTER_BITS.values())
     mode = launch.get("distribution")
     # Each distribution is bound to code in the accepted binary.
-    loop_fields = {"ordinary_vector_stride", "paired_domains", "ancestor_domain"} if kind == "program_loop_tiles" else set()
-    extra = {"fixed": {"logical_programs"}, "half_grid": set(),
-             "resident_pairs": {"resident_stride"},
-             "adjacent": {"logical_programs"} if kind == "fixed_programs" else set(),
-             "resident_adjacent": {"resident_stride"} | loop_fields}
+    loop_fields = {"ordinary_vector_stride", "paired_domains", "ancestor_domain"
+                   } if kind == "program_loop_tiles" else set()
+    extra = {
+        "fixed": {"logical_programs"}, "half_grid": set(), "resident_pairs": {"resident_stride"}, "adjacent":
+        {"logical_programs"} if kind == "fixed_programs" else set(), "resident_adjacent":
+        {"resident_stride"} | loop_fields
+    }
     extra["adaptive"] = extra["adjacent"]
     extra["resident_adaptive"] = extra["resident_adjacent"]
     _require(isinstance(mode, str) and mode in extra)
@@ -88,16 +85,15 @@ def validate_runtime_contract(contract):
         _require(type(launch["paired_domains"]) is bool)
         _require(type(launch["ancestor_domain"]) is bool)
         _require(not (launch["paired_domains"] and launch["ancestor_domain"]))
-        _require(type(launch["ordinary_vector_stride"]) is int and
-                 launch["ordinary_vector_stride"] == 2 * launch["resident_stride"])
-    historical = ("resident_adjacent" if kind == "program_loop_tiles" else
-                  "fixed" if kind == "fixed_programs" else
+        _require(
+            type(launch["ordinary_vector_stride"]) is int
+            and launch["ordinary_vector_stride"] == 2 * launch["resident_stride"])
+    historical = ("resident_adjacent" if kind == "program_loop_tiles" else "fixed" if kind == "fixed_programs" else
                   "half_grid" if kind in ("tiles_2d", "persistent_tiles") else "resident_pairs")
-    adjacent = ("adjacent" if kind in ("fixed_programs", "tiles_2d", "persistent_tiles")
-                else "resident_adjacent")
+    adjacent = ("adjacent" if kind in ("fixed_programs", "tiles_2d", "persistent_tiles") else "resident_adjacent")
     adaptive = "adaptive" if adjacent == "adjacent" else "resident_adaptive"
-    _require(mode in (historical, adjacent, adaptive) and
-             launch["allow_odd_grid"] == (kind in ("flat_tiles", "program_tiles")))
+    _require(mode in (historical, adjacent, adaptive)
+             and launch["allow_odd_grid"] == (kind in ("flat_tiles", "program_tiles")))
     if kind == "persistent_tiles":
         _require(guard["tile_mode"] == "full")
     if kind == "flat_tiles":
@@ -108,16 +104,16 @@ def validate_runtime_contract(contract):
     _require(isinstance(roles, dict) and set(roles) == {"inputs", "output"} | set(REQUIRED_ROLES[kind]))
     _require(isinstance(roles["inputs"], list) and bool(roles["inputs"]))
     if kind in ("program_tiles", "program_loop_tiles"):
-        _require(guard["tile_mode"] == "partial" and
-                 isinstance(roles["input_strides"], list) and
-                 len(roles["input_strides"]) == len(roles["inputs"]))
+        _require(guard["tile_mode"] == "partial" and isinstance(roles["input_strides"], list)
+                 and len(roles["input_strides"]) == len(roles["inputs"]))
     named = _named_roles(roles)
     pointers = []
     for name, role in named:
         _require(isinstance(role, dict))
         # Exactly one source; never give arg/const precedence.
-        _require(set(role) in ({"arg", "type"}, {"const", "type"}) or
-                 kind == "persistent_tiles" and set(role) == {"grid", "type"})
+        _require(
+            set(role) in ({"arg", "type"}, {"const", "type"})
+            or kind == "persistent_tiles" and set(role) == {"grid", "type"})
         pointer = name in ("input", "output", "offsets")
         if pointer:
             _require("arg" in role and isinstance(role["type"], str) and role["type"] in POINTER_BITS)
@@ -132,8 +128,7 @@ def validate_runtime_contract(contract):
             _require(type(role["const"]) is int and -(1 << 31) <= role["const"] <= INT32_MAX)
     if kind == "persistent_tiles":
         stride = roles["stride"]
-        _require(set(stride) == {"const", "type"} and stride["const"] > 0
-                 and stride["const"] % tile["cols"] == 0)
+        _require(set(stride) == {"const", "type"} and stride["const"] > 0 and stride["const"] % tile["cols"] == 0)
     _require(len(set(pointers)) == len(pointers), "overlapping program-split pointer roles")
     if input_tiles is not None:
         _require(len(input_tiles) == len(roles["inputs"]))
@@ -142,13 +137,14 @@ def validate_runtime_contract(contract):
         _require(all(POINTER_BITS[r["type"]] == entry["element_bits"]
                      for r, entry in zip(roles["inputs"], input_tiles)))
     else:
-        _require(len({r["type"] for r in payloads}) == 1 and
-                 all(POINTER_BITS[r["type"]] == tile["element_bits"] for r in payloads))
+        _require(
+            len({r["type"]
+                 for r in payloads}) == 1 and all(POINTER_BITS[r["type"]] == tile["element_bits"] for r in payloads))
 
 
 def _named_roles(roles):
-    return ([("input", r) for r in roles["inputs"]] +
-            [(f"input_stride_{i}", r) for i, r in enumerate(roles.get("input_strides", []))] +
+    return ([("input", r) for r in roles["inputs"]] + [(f"input_stride_{i}", r)
+                                                       for i, r in enumerate(roles.get("input_strides", []))] +
             [(k, v) for k, v in roles.items() if k not in ("inputs", "input_strides")])
 
 
@@ -164,27 +160,25 @@ def validate_profitability(facts):
     required = {"version", "threshold", "decision", "reason", "inputs", "compute_score"}
     if version == 3:
         required.add("model")
-    _require(set(facts) - {"candidate"} == required,
-             "missing or invalid L1 staging profitability facts; rebuild compiler")
+    _require(
+        set(facts) - {"candidate"} == required, "missing or invalid L1 staging profitability facts; rebuild compiler")
     if "candidate" in facts:
         from .l1_scoring import validate_candidate_score
         validate_candidate_score(facts["candidate"])
     score = facts["compute_score"]
-    _require(type(version) is int and version in (2, 3)
-             and type(facts["threshold"]) is int and facts["threshold"] == 40
-             and type(facts["inputs"]) is int and facts["inputs"] >= 0
-             and isinstance(facts["reason"], str)
-             and (score is None or type(score) in (int, float)
-                  and math.isfinite(score) and score >= 0),
-             "invalid L1 staging profitability facts")
+    _require(
+        type(version) is int and version in (2, 3) and type(facts["threshold"]) is int and facts["threshold"] == 40
+        and type(facts["inputs"]) is int and facts["inputs"] >= 0 and isinstance(facts["reason"], str)
+        and (score is None or type(score) in (int, float) and math.isfinite(score) and score >= 0),
+        "invalid L1 staging profitability facts")
     if version == 3:
         _require(facts["model"] in ("selected_allocation_v2", "programmed_gm_l1_v1"),
                  "unsupported L1 staging score model")
         if facts["model"] == "programmed_gm_l1_v1":
             candidate = facts.get("candidate", {})
-            _require(score is not None and "static_transfer_score" in candidate and
-                     score == candidate["static_transfer_score"],
-                     "static transfer decision lacks exact compiler facts")
+            _require(
+                score is not None and "static_transfer_score" in candidate
+                and score == candidate["static_transfer_score"], "static transfer decision lacks exact compiler facts")
     decision = "unknown" if score is None else "filtered" if score < 40 else "passed"
     if facts["reason"] == "at_most_one_work_tile_per_aiv":
         from .l1_scoring import static_one_tile
@@ -204,27 +198,29 @@ def validate_compile_result(result, metadata):
         result = {k: v for k, v in result.items() if k != "runtime_dispatch"}
     if "profitability" in result:
         validate_profitability(result["profitability"])
-        _require(result.get("kind") != SPLIT_KIND or result["profitability"]["decision"] != "filtered",
-                 "filtered L1 staging candidate produced a split binary")
+        _require(
+            result.get("kind") != SPLIT_KIND or result["profitability"]["decision"] != "filtered",
+            "filtered L1 staging candidate produced a split binary")
         result = {k: v for k, v in result.items() if k != "profitability"}
     if "compile_options" in result:
         options = result["compile_options"]
         flags = {"enable_vf_fusion", "disable_vf_reachable_check", "enable_auto_multi_buffer"}
-        _require(isinstance(options, dict) and set(options) == flags | {"hfusion_max_buffer_count_tuning"}
-                 and all(type(options[k]) is bool for k in flags)
-                 and type(options["hfusion_max_buffer_count_tuning"]) is int,
-                 "invalid program-split compile options")
+        _require(
+            isinstance(options, dict) and set(options) == flags | {"hfusion_max_buffer_count_tuning"}
+            and all(type(options[k]) is bool for k in flags)
+            and type(options["hfusion_max_buffer_count_tuning"]) is int, "invalid program-split compile options")
         result = {k: v for k, v in result.items() if k != "compile_options"}
     if result.get("kind") == "ordinary":
         _require(set(result) == {"schema_version", "kind", "reason"} and isinstance(result["reason"], str))
         return
     _require(set(result) == {"schema_version", "kind", "target", "launch", "guard"})
-    _require(result["kind"] == SPLIT_KIND and result["target"] == metadata["target"].arch
-             and metadata["mix_mode"] == "aiv" and metadata.get("coalesce_factor", 1) == 1,
-             "program-split result does not match the compiled kernel")
-    _require(not metadata.get("program_grid_mapping_applied") and metadata.get("program_grid_transforms") is None
-             and metadata.get("block_batching") is None,
-             "accepted L1 staging split and block batching or program-grid transforms require different launch contracts")
+    _require(
+        result["kind"] == SPLIT_KIND and result["target"] == metadata["target"].arch and metadata["mix_mode"] == "aiv"
+        and metadata.get("coalesce_factor", 1) == 1, "program-split result does not match the compiled kernel")
+    _require(
+        not metadata.get("program_grid_mapping_applied") and metadata.get("program_grid_transforms") is None
+        and metadata.get("block_batching") is None,
+        "accepted L1 staging split and block batching or program-grid transforms require different launch contracts")
     validate_runtime_contract({k: result[k] for k in ("launch", "guard")})
 
 
@@ -233,16 +229,19 @@ def validate_launch_metadata(metadata, coalesce_factor):
     _require(kind in ("ordinary", SPLIT_KIND), "invalid program-split launch kind")
     schema = getattr(metadata, "l1_program_split_schema", None)
     if schema is not None or kind == SPLIT_KIND:
-        _require(type(schema) is int and schema == SCHEMA_VERSION,
-                 "incompatible cached program-split metadata; recompile kernel")
+        _require(
+            type(schema) is int and schema == SCHEMA_VERSION,
+            "incompatible cached program-split metadata; recompile kernel")
     contract = getattr(metadata, "l1_program_split_runtime_contract", None)
     if kind == "ordinary":
         _require(contract is None, "runtime contract without accepted MIX binary")
         return
     _require(coalesce_factor == 1, "program-split cannot coalesce logical blocks")
-    _require(not any(getattr(metadata, "l1_program_split_" + k, None) is not None for k in
-                     ("logical_programs", "physical_programs", "persistent_steps", "row_tasks")),
-             "conflicting program-split launch metadata")
+    _require(
+        not any(
+            getattr(metadata, "l1_program_split_" + k, None) is not None
+            for k in ("logical_programs", "physical_programs", "persistent_steps", "row_tasks")),
+        "conflicting program-split launch metadata")
     validate_runtime_contract(contract)
 
 
@@ -313,8 +312,9 @@ def physical_block_count(contract, max_physical_blocks=None):
         if "resident_stride" in launch:
             adjacent = f"std::min<int64_t>({adjacent}, {launch['resident_stride']})"
     if mode in ("adaptive", "resident_adaptive"):
-        _require(type(max_physical_blocks) is int and 0 < max_physical_blocks <= INT32_MAX,
-                 "invalid physical MIX core limit")
+        _require(
+            type(max_physical_blocks) is int and 0 < max_physical_blocks <= INT32_MAX,
+            "invalid physical MIX core limit")
         spread_limit = min(max_physical_blocks, launch.get("resident_stride", max_physical_blocks))
         # In the emitted kernel BLOCKDIM == logical programs selects sub0-only
         # payloads. The usual adjacent launch guard still bounds the other arm.
@@ -328,8 +328,9 @@ def _bind_roles(contract, constants, signature):
     # the driver's exported-C kernel_args array uses this same compact order.
     # ASTSource uses tuple paths for constexpr keys. The flattened
     # launcher signature explicitly labels those arguments as constexpr.
-    args = [(i, ty) for i, ty in signature.items()
-            if ty != "constexpr" and i not in constants and (i,) not in constants]
+    args = [(i, ty)
+            for i, ty in signature.items()
+            if ty != "constexpr" and i not in constants and (i, ) not in constants]
     roles = contract["guard"]["roles"]
     values, indices = {}, {}
     for name, role in _named_roles(roles):
@@ -345,9 +346,9 @@ def _bind_roles(contract, constants, signature):
         # (was_bool_to_int8 preserves their logical conversion on AIV). Match
         # that established storage ABI only; equal-width unrelated dtypes do
         # not become interchangeable pointer roles.
-        storage_type = "*i8" if index < len(args) and args[index][1] in ("*i1", "*u1") else (args[index][1] if index < len(args) else None)
-        _require(index < len(args) and storage_type == role["type"],
-                 "program-split role does not match signature")
+        storage_type = "*i8" if index < len(args) and args[index][1] in ("*i1", "*u1") else (
+            args[index][1] if index < len(args) else None)
+        _require(index < len(args) and storage_type == role["type"], "program-split role does not match signature")
         if not role["type"].startswith("*"):
             indices[name] = index
             values[name] = f"_arg{args[index][0]}"
@@ -357,15 +358,18 @@ def _bind_roles(contract, constants, signature):
 def _emit_checks(predicate, function, names, args, values, indices, message):
     call = ', '.join(["gridX", "gridY", "gridZ"] + [values[n] for n in names])
     python = f'if (!{function}({call})) {{\n    PyErr_SetString(PyExc_ValueError, "{message}");\n    return NULL;\n  }}'
-    checks = ''.join(f" || !kernel_args[{i}] || arg_sizes[{i}] != sizeof(int32_t)" for i in sorted(set(indices.values())))
+    checks = ''.join(
+        f" || !kernel_args[{i}] || arg_sizes[{i}] != sizeof(int32_t)" for i in sorted(set(indices.values())))
     init = []
     for name in names:
         if name in indices:
-            init.append(f"int32_t split_{name} = 0; memcpy(&split_{name}, kernel_args[{indices[name]}], sizeof(split_{name}));")
+            init.append(
+                f"int32_t split_{name} = 0; memcpy(&split_{name}, kernel_args[{indices[name]}], sizeof(split_{name}));")
         else:
             init.append(f"int32_t split_{name} = {values[name]};")
     call = ', '.join(["gridX", "gridY", "gridZ"] + ["split_" + n for n in names])
-    c_api = f'if (num_args != {len(args)} || !kernel_args || !arg_sizes{checks}) {{\n    fprintf(stderr, "Error: invalid split MIX arguments\\n");\n    return;\n  }}\n  ' + '\n  '.join(init)
+    c_api = f'if (num_args != {len(args)} || !kernel_args || !arg_sizes{checks}) {{\n    fprintf(stderr, "Error: invalid split MIX arguments\\n");\n    return;\n  }}\n  ' + '\n  '.join(
+        init)
     c_api += f'\n  if (!{function}({call})) {{\n    fprintf(stderr, "Error: {message}\\n");\n    return;\n  }}'
     return predicate, python, c_api
 
@@ -379,7 +383,8 @@ def emit_launch_guards(metadata, constants, signature, max_physical_blocks):
 
 def emit_runtime_guards(contract, constants, signature, max_physical_blocks):
     validate_runtime_contract(contract)
-    _require(type(max_physical_blocks) is int and 0 < max_physical_blocks <= INT32_MAX, "invalid physical MIX core limit")
+    _require(
+        type(max_physical_blocks) is int and 0 < max_physical_blocks <= INT32_MAX, "invalid physical MIX core limit")
     args, values, indices = _bind_roles(contract, constants, signature)
     guard, launch = contract["guard"], contract["launch"]
     kind = guard["kind"]
@@ -406,9 +411,8 @@ static bool valid_program_loop_tiles(int gridX, int gridY, int gridZ{params}) {{
   return std::min<int64_t>(pairs, {stride}) <= {max_physical_blocks};
 }}
 '''
-            return _emit_checks(
-                predicate, "valid_program_loop_tiles", names, args, values, indices,
-                "split MIX Program-loop grid/transfer stride violates the runtime contract")
+            return _emit_checks(predicate, "valid_program_loop_tiles", names, args, values, indices,
+                                "split MIX Program-loop grid/transfer stride violates the runtime contract")
         predicate = f'''
 static bool valid_program_tiles(int gridX, int gridY, int gridZ{params}) {{
   if (gridX <= 0 || gridY <= 0 || gridZ <= 0) return false;
@@ -457,12 +461,13 @@ static bool valid_persistent_tiles(int gridX, int gridY, int gridZ,
   return last_row <= ({INT64_MAX // (bits // 8)}LL - tail) / stride;
 }}
 '''
-        predicate, py, c = _emit_checks(
-            predicate, "valid_persistent_tiles", names, args, values, indices,
-            "persistent_launch_domain_violation")
+        predicate, py, c = _emit_checks(predicate, "valid_persistent_tiles", names, args, values, indices,
+                                        "persistent_launch_domain_violation")
+
         def diagnostic(n):
             return (f'(gridX != {n} ? "persistent_grid_count_mismatch" : '
                     '"persistent_launch_domain_violation")')
+
         py = py.replace('"persistent_launch_domain_violation"', diagnostic(values["logical_programs"]))
         c = c.replace('fprintf(stderr, "Error: persistent_launch_domain_violation\\n");',
                       'fprintf(stderr, "Error: %s\\n", ' + diagnostic("split_logical_programs") + ');')
@@ -514,8 +519,8 @@ static bool valid_persistent_tiles(int gridX, int gridY, int gridZ,
       return steps > 0 && steps < {INT32_MAX}LL;
     }}
     '''
-        return _emit_checks(predicate, "valid_jagged_program_split", ("input_stride", "stride", "matrix_stride"), args, values, indices,
-                            "split MIX jagged shape/grid/stride violates the runtime contract")
+        return _emit_checks(predicate, "valid_jagged_program_split", ("input_stride", "stride", "matrix_stride"), args,
+                            values, indices, "split MIX jagged shape/grid/stride violates the runtime contract")
     width, stride = bn, launch["resident_stride"]
     predicate = f'''
 static bool valid_flat_program_split(int gridX, int gridY, int gridZ, int64_t size) {{
@@ -526,7 +531,7 @@ static bool valid_flat_program_split(int gridX, int gridY, int gridZ, int64_t si
   return (pairs < {stride} ? pairs : {stride}) <= {max_physical_blocks};
 }}
 '''
-    return _emit_checks(predicate, "valid_flat_program_split", ("size",), args, values, indices,
+    return _emit_checks(predicate, "valid_flat_program_split", ("size", ), args, values, indices,
                         "split MIX flat-tile shape/grid violates the runtime contract")
 
 
@@ -538,8 +543,8 @@ def export_guard_source(metadata, constants, signature, capacity):
     contract = metadata.l1_program_split_runtime_contract
     # Roles refer to compact TTAdapter arguments. The C exporter and dispatcher
     # can represent a flat public signature, including specialized constants.
-    if getattr(metadata, "l1_dispatch", None) is not None and any(
-            not isinstance(ty, str) or ty.startswith("tensordesc") for ty in signature.values()):
+    if getattr(metadata, "l1_dispatch", None) is not None and any(not isinstance(ty, str) or ty.startswith("tensordesc")
+                                                                  for ty in signature.values()):
         raise RuntimeError("L1 staging dispatch requires a flat public argument ABI")
     signature = dict(enumerate(expanded_argument_types(signature, constants)))
     definition, python_guard, c_guard = emit_launch_guards(metadata, (), signature, capacity)
@@ -548,12 +553,14 @@ def export_guard_source(metadata, constants, signature, capacity):
     if contract["launch"]["distribution"] in ("adaptive", "resident_adaptive"):
         binding, python_binding, c_binding = bind_adaptive_capacity(capacity)
     role_slots = sorted({public[index][0] for index in indices.values()})
-    reads = "".join(f"int _arg{slot}; if (!read_i32(args[{slot + 9}], _arg{slot})) return nullptr;\n"
-                    for slot in role_slots)
+    reads = "".join(
+        f"int _arg{slot}; if (!read_i32(args[{slot + 9}], _arg{slot})) return nullptr;\n" for slot in role_slots)
     c_check = c_binding + c_guard
+
     def public_type(ty):
         # ArgLayout::pack consumes the encoded device value for half types.
         return "uint16_t" if ty in ("fp16", "bf16") else ty_to_cpp(ty)
+
     dual = emit(metadata, (), signature, c_check, public_type)
     return f"""
 #include <Python.h>

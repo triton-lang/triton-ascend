@@ -30,25 +30,30 @@ def binary(op, a, b, bits=64):
 
 
 def candidate(rows=None, cols=None, bits=32, work=2048):
-    inputs = [{'rows': rows or const(8), 'cols': cols or const(2048),
-               'row_limit': 8, 'col_limit': 2048, 'element_bits': bits}]
-    contract = {'launch': {'distribution': 'resident_pairs', 'allow_odd_grid': True,
-                            'logical_grid': 'xyz', 'resident_stride': 28},
-                'guard': {'kind': 'program_tiles', 'tile_mode': 'partial',
-                          'tile': {'rows': 8, 'cols': 2048, 'element_bits': bits},
-                          'roles': {'inputs': [{'arg': 2, 'type': '*fp32'}],
-                                    'output': {'arg': 3, 'type': '*fp32'},
-                                    'input_strides': [{'const': 2048, 'type': 'i32'}]}}}
+    inputs = [{
+        'rows': rows or const(8), 'cols': cols or const(2048), 'row_limit': 8, 'col_limit': 2048, 'element_bits': bits
+    }]
+    contract = {
+        'launch':
+        {'distribution': 'resident_pairs', 'allow_odd_grid': True, 'logical_grid': 'xyz', 'resident_stride':
+         28}, 'guard': {
+             'kind': 'program_tiles', 'tile_mode': 'partial', 'tile': {'rows': 8, 'cols': 2048, 'element_bits': bits},
+             'roles': {
+                 'inputs': [{'arg': 2, 'type': '*fp32'}], 'output': {'arg': 3, 'type': '*fp32'}, 'input_strides':
+                 [{'const': 2048, 'type': 'i32'}]
+             }
+         }
+    }
     if bits == 16:
         contract['guard']['roles']['inputs'][0]['type'] = '*bf16'
         contract['guard']['roles']['output']['type'] = '*bf16'
     allocated = 8 * 2048 * bits // 8
-    return {'version': 1, 'mode': 'advisory', 'threshold': 40,
-            'work': work, 'work_reason': 'supported_issue_work',
-            'reduction_score': work * 1024 / allocated, 'allocated_bytes': allocated,
-            'geometry_reason': 'program_extent_expressions',
-            'geometry': {'kind': 'program_tiles', 'contract': contract, 'inputs': inputs},
-            'bf16_policy': 'explicit_lowering_only'}
+    return {
+        'version': 1, 'mode': 'advisory', 'threshold': 40, 'work': work, 'work_reason': 'supported_issue_work',
+        'reduction_score': work * 1024 / allocated, 'allocated_bytes': allocated, 'geometry_reason':
+        'program_extent_expressions', 'geometry': {'kind': 'program_tiles', 'contract': contract, 'inputs':
+                                                   inputs}, 'bf16_policy': 'explicit_lowering_only'
+    }
 
 
 def test_constant_score_without_launch():
@@ -99,10 +104,10 @@ def test_threshold_equality():
 @pytest.mark.parametrize('n,m,a,b', [(1000000000, 32, 7, 13), (17, 32, -3, 90)])
 def test_floor_sum(n, m, a, b):
     if n < 100:
-        assert scoring._floor_sum(n,m,a,b) == sum((a*i+b)//m for i in range(n))
+        assert scoring._floor_sum(n, m, a, b) == sum((a * i + b) // m for i in range(n))
     else:
         # A billion programs takes a logarithmic calculation, not enumeration.
-        assert scoring._floor_sum(n,m,a,b) >= 0
+        assert scoring._floor_sum(n, m, a, b) >= 0
 
 
 def test_exact_aggregation_against_brute_force_small_domains():
@@ -111,11 +116,12 @@ def test_exact_aggregation_against_brute_force_small_domains():
         grid = [rng.randrange(1, 20), 1, 1]
         total = (grid[0] - 1) * 8 + rng.randrange(1, 9)
         pid = ['pid', 32, 0]
-        row = binary('max', binary('min', binary('sub', const(total), binary('mul', pid, const(8))), const(8)), const(0))
-        c = candidate(rows=row, cols=const(rng.randrange(1,2049)))
+        row = binary('max', binary('min', binary('sub', const(total), binary('mul', pid, const(8))), const(8)),
+                     const(0))
+        c = candidate(rows=row, cols=const(rng.randrange(1, 2049)))
         r = scoring.evaluate_candidate_score(c, {}, grid)
         cols = c['geometry']['inputs'][0]['cols'][2]
-        expected = sum(max(0,min(total-i*8,8))*((cols*4+31)//32)*32 for i in range(grid[0]))
+        expected = sum(max(0, min(total - i * 8, 8)) * ((cols * 4 + 31) // 32) * 32 for i in range(grid[0]))
         assert r['programmed_gm_l1_bytes'] == expected
 
 
@@ -128,38 +134,47 @@ def test_overflow_before_clamp_is_unknown():
 @pytest.mark.parametrize('change,reason', [
     (lambda c: c['geometry']['inputs'][0].update(rows=const(0)), 'empty_program_payload_domain'),
     (lambda c: c['geometry']['inputs'][0].update(cols=const(2049)), 'extent_exceeds_allocation'),
-    (lambda c: c['geometry']['inputs'][0].update(cols=['arg',32,99]), 'missing_integer_launch_argument'),
+    (lambda c: c['geometry']['inputs'][0].update(cols=['arg', 32, 99]), 'missing_integer_launch_argument'),
 ])
-def test_unknown_domains(change,reason):
-    c = candidate(); change(c)
+def test_unknown_domains(change, reason):
+    c = candidate()
+    change(c)
     r = scoring.evaluate_candidate_score(c, {}, [2])
     assert r['decision'] == 'unknown' and r['reason'] == reason
 
 
 def test_missing_work_never_becomes_zero():
-    c = candidate(); del c['work']; del c['reduction_score']
+    c = candidate()
+    del c['work']
+    del c['reduction_score']
     c['work_reason'] = 'unknown_operation_cost'
     r = scoring.evaluate_candidate_score(c, {}, [2])
     assert r['transfer_score'] is None and r['reason'] == 'unknown_operation_cost'
 
 
 def test_native_bf16_not_priced_by_dtype_alone():
-    c = candidate(bits=16); del c['work']; del c['reduction_score']
+    c = candidate(bits=16)
+    del c['work']
+    del c['reduction_score']
     c['work_reason'] = 'unsupported_reduction_cost_or_geometry'
     assert scoring.evaluate_candidate_score(c)['decision'] == 'unknown'
 
 
 def test_malformed_nonfirst_input_rejected():
-    c = candidate(); c['geometry']['inputs'].append(copy.deepcopy(c['geometry']['inputs'][0]))
-    c['geometry']['inputs'][1]['cols'] = ['div',64,const(1),const(0)]
-    with pytest.raises(RuntimeError): scoring.validate_candidate_score(c)
+    c = candidate()
+    c['geometry']['inputs'].append(copy.deepcopy(c['geometry']['inputs'][0]))
+    c['geometry']['inputs'][1]['cols'] = ['div', 64, const(1), const(0)]
+    with pytest.raises(RuntimeError):
+        scoring.validate_candidate_score(c)
 
 
 def test_production_decision_not_overwritten():
     from importlib import import_module
     contract = import_module(PACKAGE + '.l1_launch_contract')
-    facts = {'version':2,'threshold':40,'inputs':1,'compute_score':None,
-             'decision':'unknown','reason':'unknown_operation_cost','candidate':candidate()}
+    facts = {
+        'version': 2, 'threshold': 40, 'inputs': 1, 'compute_score': None, 'decision': 'unknown', 'reason':
+        'unknown_operation_cost', 'candidate': candidate()
+    }
     contract.validate_profitability(facts)
     assert scoring.evaluate_candidate_score(facts['candidate'])['decision'] == 'filtered'
     assert facts['decision'] == 'unknown'
@@ -167,9 +182,9 @@ def test_production_decision_not_overwritten():
 
 def test_conditional_bf16_stays_separate_from_admission():
     c = candidate(bits=16)
-    del c['work']; del c['reduction_score']
-    c.update(work_reason='unsupported_reduction_cost_or_geometry',
-             conditional_bf16_work=1024,
+    del c['work']
+    del c['reduction_score']
+    c.update(work_reason='unsupported_reduction_cost_or_geometry', conditional_bf16_work=1024,
              conditional_bf16_reason='requires_verified_fp32_promotion_lowering')
     r = scoring.evaluate_candidate_score(c, {}, [4])
     assert r['conditional_bf16_transfer_score'] == 32
@@ -186,22 +201,22 @@ def test_static_compiler_score_agrees_with_host():
 
 
 def test_two_axes_aggregate_without_grid_enumeration():
-    c = candidate(rows=binary('sub', const(8), ['pid',32,0]),
-                  cols=binary('sub', const(2048), ['pid',32,1]))
-    r = scoring.evaluate_candidate_score(c, {}, [3,5])
+    c = candidate(rows=binary('sub', const(8), ['pid', 32, 0]), cols=binary('sub', const(2048), ['pid', 32, 1]))
+    r = scoring.evaluate_candidate_score(c, {}, [3, 5])
     # Round each DMA row before multiplying by the row count.
-    expected = sum((8-i)*(((2048-j)*4+31)//32)*32 for i in range(3) for j in range(5))
+    expected = sum((8 - i) * (((2048 - j) * 4 + 31) // 32) * 32 for i in range(3) for j in range(5))
     assert r['programmed_gm_l1_bytes'] == expected
 
 
 def test_no_score_for_device_loaded_or_unproved_domain():
-    c = candidate(); c['geometry_reason'] = 'unsupported_selected_copy_domain'
+    c = candidate()
+    c['geometry_reason'] = 'unsupported_selected_copy_domain'
     r = scoring.evaluate_candidate_score(c, {}, [10])
     assert r['decision'] == 'unknown' and r['transfer_score'] is None
 
 
 def test_cast_truncation_cannot_manufacture_an_extent():
-    c = candidate(rows=['cast',8,const(257)])
+    c = candidate(rows=['cast', 8, const(257)])
     assert scoring.evaluate_candidate_score(c)['reason'] == 'extent_integer_overflow'
 
 
@@ -215,9 +230,9 @@ def test_programmed_bytes_not_allocation_or_second_hop_bytes():
 
 
 def test_scalar_expression_axes_and_products_fail_closed():
-    rows = binary('add', ['pid',32,0], ['pid',32,1])
-    assert scoring.evaluate_candidate_score(candidate(rows=rows), {}, [2,2])['reason'] == 'nonseparable_extent_axes'
-    rows = binary('mul', ['pid',32,0], ['pid',32,0])
+    rows = binary('add', ['pid', 32, 0], ['pid', 32, 1])
+    assert scoring.evaluate_candidate_score(candidate(rows=rows), {}, [2, 2])['reason'] == 'nonseparable_extent_axes'
+    rows = binary('mul', ['pid', 32, 0], ['pid', 32, 0])
     assert scoring.evaluate_candidate_score(candidate(rows=rows), {}, [2])['reason'] == 'nonlinear_extent_product'
 
 
@@ -229,18 +244,20 @@ def test_grid_size_does_not_make_evaluation_linear():
 
 def test_flat_partition_counts_only_the_actual_tail():
     from l1_contract_fixtures import FLAT_CONTRACT
-    c = candidate(); contract = copy.deepcopy(FLAT_CONTRACT)
+    c = candidate()
+    contract = copy.deepcopy(FLAT_CONTRACT)
     c['geometry'] = {'kind': 'flat_tiles', 'contract': contract}
     c['geometry_reason'] = 'launch_partition'
     r = scoring.evaluate_candidate_score(c, {5: 32769}, [2])
     assert r['programmed_gm_l1_bytes'] == 2 * (65536 + 32)
     assert r['useful_tiles'] == 2
-    assert scoring.evaluate_candidate_score(c, {5:32769}, [3])['reason'] == 'flat_grid_mismatch'
+    assert scoring.evaluate_candidate_score(c, {5: 32769}, [3])['reason'] == 'flat_grid_mismatch'
 
 
 def test_rectangular_depth_distributes_rows_then_columns():
     from l1_contract_fixtures import CONTRACT
-    c = candidate(); contract = copy.deepcopy(CONTRACT)
+    c = candidate()
+    contract = copy.deepcopy(CONTRACT)
     contract['guard']['tile_mode'] = 'partial'
     c['geometry'] = {'kind': 'tiles_2d', 'contract': contract}
     c['geometry_reason'] = 'launch_partition'
@@ -257,7 +274,8 @@ def test_rectangular_depth_distributes_rows_then_columns():
     lambda c: c.update(geometry_reason='launch_partition'),
 ])
 def test_inconsistent_proved_geometry_rejected(change):
-    c = candidate(); change(c)
+    c = candidate()
+    change(c)
     with pytest.raises(RuntimeError):
         scoring.validate_candidate_score(c)
 
@@ -265,53 +283,45 @@ def test_inconsistent_proved_geometry_rejected(change):
 def test_partition_requires_its_proved_grid_domain():
     from l1_contract_fixtures import CONTRACT
     c = candidate()
-    c['geometry'] = {'kind':'tiles_2d','contract':copy.deepcopy(CONTRACT)}
+    c['geometry'] = {'kind': 'tiles_2d', 'contract': copy.deepcopy(CONTRACT)}
     c['geometry_reason'] = 'launch_partition'
-    assert scoring.evaluate_candidate_score(c, {4:64,5:2048}, [1])['reason'] == 'paired_grid_must_be_even'
-    assert scoring.evaluate_candidate_score(c, {4:64,5:2048}, [2,2])['reason'] == 'non_program_grid_must_be_1d'
+    assert scoring.evaluate_candidate_score(c, {4: 64, 5: 2048}, [1])['reason'] == 'paired_grid_must_be_even'
+    assert scoring.evaluate_candidate_score(c, {4: 64, 5: 2048}, [2, 2])['reason'] == 'non_program_grid_must_be_1d'
 
 
-def test_candidate_module_changes_the_existing_compilation_cache_key(tmp_path, monkeypatch):
-    """Run the real key function with tiny file fixtures and no runtime import."""
-    import ast
-    import hashlib
-    import io
-    import os
-    import pkgutil
+def test_candidate_module_changes_the_existing_compilation_cache_key(tmp_path):
+    """Exercise real package discovery without importing an installed backend."""
+    import shutil
+    import subprocess
+    import sysconfig
 
-    cache = ROOT.parents[2] / 'python/triton/runtime/cache.py'
-    tree = ast.parse(cache.read_text())
-    node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == 'triton_key')
-    node.decorator_list = []  # Fresh-process semantics, without the in-process memo.
-    runtime = tmp_path / 'triton/runtime'; runtime.mkdir(parents=True)
-    cache_fixture = runtime / 'cache.py'; cache_fixture.write_text(cache.read_text())
-    native = tmp_path / 'triton/_C'; native.mkdir()
-    (native / 'libtriton.so').write_bytes(b'unchanged-host-fixture')
-    real_open = open
-    changed = False
-    inspected = []
+    package = tmp_path / 'triton'
+    for name in ('runtime', 'compiler', 'backends/ascend', 'language', '_C'):
+        directory = package / name
+        directory.mkdir(parents=True)
+        (directory / '__init__.py').touch()
+    (package / '__init__.py').write_text("__version__ = 'host-test'\nknobs = None\n")
+    (package / 'backends/__init__.py').touch()
+    shutil.copyfile(ROOT.parents[2] / 'python/triton/runtime/cache.py', package / 'runtime/cache.py')
+    extension = sysconfig.get_config_var('EXT_SUFFIX').split('.')[-1]
+    (package / '_C' / f'libtriton.{extension}').write_bytes(b'unchanged-host-fixture')
+    scoring = package / 'backends/ascend/l1_scoring.py'
+    shutil.copyfile(ROOT / 'l1_scoring.py', scoring)
 
-    def read_source(file, mode='r', *args, **kwargs):
-        if Path(file) == ROOT / 'l1_scoring.py' and mode == 'rb':
-            inspected.append(str(file))
-            data = Path(file).read_bytes()
-            return io.BytesIO(data + (b'\n# candidate model update\n' if changed else b''))
-        return real_open(file, mode, *args, **kwargs)
+    def cache_key():
+        # A fresh interpreter also resets triton_key's process-local memo.
+        return subprocess.check_output(
+            [
+                sys.executable, '-E', '-S', '-B', '-c',
+                'from triton.runtime.cache import triton_key; print(triton_key())'
+            ],
+            cwd=tmp_path,
+        )
 
-    # Use actual module discovery for the changed backend, without importing any
-    # installed backend, accelerator driver, language package or native extension.
-    def modules(paths, prefix):
-        return pkgutil.iter_modules([str(ROOT)], prefix='triton.backends.ascend.') if paths[0].endswith('/backends') else iter(())
-
-    monkeypatch.setattr(pkgutil, 'walk_packages', modules)
-    scope = {'__file__':str(cache_fixture),'__version__':'host-test','os':os,
-             'hashlib':hashlib,'sysconfig':types.SimpleNamespace(get_config_var=lambda _:'.so'),
-             'open':read_source}
-    exec(compile(ast.Module(body=[node],type_ignores=[]),str(cache),'exec'),scope)
-    before = scope['triton_key']()
-    changed = True
-    after = scope['triton_key']()
-    assert inspected and before != after
+    before = cache_key()
+    with scoring.open('ab') as stream:
+        stream.write(b'\n# candidate model update\n')
+    assert cache_key() != before
 
 
 def test_active_static_filter_requires_exact_compiler_score():
@@ -319,8 +329,10 @@ def test_active_static_filter_requires_exact_compiler_score():
     contract = import_module(PACKAGE + '.l1_launch_contract')
     c = candidate()
     c.update(static_gm_l1_bytes_per_tile=65536, static_transfer_score=32)
-    facts = {'version':3,'model':'programmed_gm_l1_v1','threshold':40,'inputs':1,
-             'compute_score':32,'decision':'filtered','reason':'compute_score_below_40','candidate':c}
+    facts = {
+        'version': 3, 'model': 'programmed_gm_l1_v1', 'threshold': 40, 'inputs': 1, 'compute_score': 32, 'decision':
+        'filtered', 'reason': 'compute_score_below_40', 'candidate': c
+    }
     contract.validate_profitability(facts)
     facts['compute_score'] = 31
     with pytest.raises(RuntimeError, match='static transfer decision'):
@@ -330,36 +342,44 @@ def test_active_static_filter_requires_exact_compiler_score():
 def test_dynamic_candidate_cannot_masquerade_as_an_active_static_filter():
     from importlib import import_module
     contract = import_module(PACKAGE + '.l1_launch_contract')
-    c = candidate(cols=['arg',32,5])
-    facts = {'version':3,'model':'programmed_gm_l1_v1','threshold':40,'inputs':1,
-             'compute_score':32,'decision':'filtered','reason':'compute_score_below_40','candidate':c}
+    c = candidate(cols=['arg', 32, 5])
+    facts = {
+        'version': 3, 'model': 'programmed_gm_l1_v1', 'threshold': 40, 'inputs': 1, 'compute_score': 32, 'decision':
+        'filtered', 'reason': 'compute_score_below_40', 'candidate': c
+    }
     with pytest.raises(RuntimeError, match='static transfer decision'):
         contract.validate_profitability(facts)
-    facts.update(model='selected_allocation_v2',compute_score=None,decision='unknown',reason='unknown_operation_cost')
+    facts.update(model='selected_allocation_v2', compute_score=None, decision='unknown',
+                 reason='unknown_operation_cost')
     contract.validate_profitability(facts)
-    assert scoring.evaluate_candidate_score(c, {5:2048}, [8])['decision'] == 'filtered'
+    assert scoring.evaluate_candidate_score(c, {5: 2048}, [8])['decision'] == 'filtered'
     assert facts['decision'] == 'unknown'
 
 
-@pytest.mark.parametrize('score,decision', [(39.999,'filtered'),(40,'passed'),(40.001,'passed')])
+@pytest.mark.parametrize('score,decision', [(39.999, 'filtered'), (40, 'passed'), (40.001, 'passed')])
 def test_active_static_policy_boundary(score, decision):
     from importlib import import_module
     contract = import_module(PACKAGE + '.l1_launch_contract')
-    c = candidate(work=score*64)
-    c.update(static_gm_l1_bytes_per_tile=65536,static_transfer_score=score)
-    facts = {'version':3,'model':'programmed_gm_l1_v1','threshold':40,'inputs':1,
-             'compute_score':score,'decision':decision,'reason':'test','candidate':c}
+    c = candidate(work=score * 64)
+    c.update(static_gm_l1_bytes_per_tile=65536, static_transfer_score=score)
+    facts = {
+        'version': 3, 'model': 'programmed_gm_l1_v1', 'threshold': 40, 'inputs': 1, 'compute_score': score, 'decision':
+        decision, 'reason': 'test', 'candidate': c
+    }
     contract.validate_profitability(facts)
 
 
 def test_conditional_bf16_cannot_be_an_active_static_score():
     from importlib import import_module
     contract = import_module(PACKAGE + '.l1_launch_contract')
-    c = candidate(bits=16);del c['work'];del c['reduction_score']
-    c.update(conditional_bf16_work=1024,
-             conditional_bf16_reason='requires_verified_fp32_promotion_lowering')
-    facts = {'version':3,'model':'programmed_gm_l1_v1','threshold':40,'inputs':1,
-             'compute_score':32,'decision':'filtered','reason':'compute_score_below_40','candidate':c}
+    c = candidate(bits=16)
+    del c['work']
+    del c['reduction_score']
+    c.update(conditional_bf16_work=1024, conditional_bf16_reason='requires_verified_fp32_promotion_lowering')
+    facts = {
+        'version': 3, 'model': 'programmed_gm_l1_v1', 'threshold': 40, 'inputs': 1, 'compute_score': 32, 'decision':
+        'filtered', 'reason': 'compute_score_below_40', 'candidate': c
+    }
     with pytest.raises(RuntimeError, match='static transfer decision'):
         contract.validate_profitability(facts)
 
@@ -386,7 +406,8 @@ def test_static_claim_requires_actual_constant_geometry(mutation):
     c.update(static_gm_l1_bytes_per_tile=65536, static_transfer_score=32)
     scoring.validate_candidate_score(c)
     if mutation == 'missing':
-        c['geometry'] = {}; c['geometry_reason'] = 'missing_contract'
+        c['geometry'] = {}
+        c['geometry_reason'] = 'missing_contract'
     elif mutation == 'dynamic':
         c['geometry']['inputs'][0]['rows'] = ['arg', 32, 4]
     elif mutation == 'bytes':

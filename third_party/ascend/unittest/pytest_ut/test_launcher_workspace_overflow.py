@@ -77,7 +77,7 @@ def test_logical_blocks_stay_wide_while_physical_blocks_stay_32bit():
 def test_workspace_multiplier_uses_the_full_logical_count():
     """workspace sizing must multiply by logicalBlocks, not by the block_dim."""
     header = _source(HEADER)
-    runtime = _source(RUNTIME)
+    runtime = " ".join(_source(RUNTIME).split())
     # The 32-bit check applies only to the value handed to CANN.
     assert "physical > std::numeric_limits<uint32_t>::max()" in header, \
         "missing 32-bit check on the physical block count"

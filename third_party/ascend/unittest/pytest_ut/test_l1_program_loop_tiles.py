@@ -21,28 +21,30 @@ def assign_npu():
 def contract():
     arg = lambda index, ty: {"arg": index, "type": ty}
     return {
-        "launch": {"distribution": "resident_adjacent", "resident_stride": 28, "ordinary_vector_stride": 56, "paired_domains": False, "ancestor_domain": False,
-                   "allow_odd_grid": False, "logical_grid": "xyz"},
-        "guard": {"kind": "program_loop_tiles", "tile_mode": "partial",
-                  "tile": {"rows": 1, "cols": 1024, "element_bits": 32},
-                  "roles": {"inputs": [arg(2, "*fp32"), arg(3, "*fp32")],
-                            "output": arg(4, "*fp32"),
-                            "input_strides": [arg(5, "i32"), arg(6, "i32")]}}}
+        "launch": {
+            "distribution": "resident_adjacent", "resident_stride": 28, "ordinary_vector_stride": 56, "paired_domains":
+            False, "ancestor_domain": False, "allow_odd_grid": False, "logical_grid": "xyz"
+        }, "guard": {
+            "kind": "program_loop_tiles", "tile_mode": "partial", "tile": {"rows": 1, "cols": 1024, "element_bits": 32},
+            "roles": {
+                "inputs": [arg(2, "*fp32"), arg(3, "*fp32")], "output": arg(4, "*fp32"), "input_strides":
+                [arg(5, "i32"), arg(6, "i32")]
+            }
+        }
+    }
 
 
 def test_program_loop_requires_even_resident_pairs(tmp_path):
     c = contract()
-    definition, _, _ = contract_module.emit_runtime_guards(
-        c, {}, {0: "*fp32", 1: "*fp32", 2: "*fp32", 3: "i32", 4: "i32"}, 28)
+    definition, _, _ = contract_module.emit_runtime_guards(c, {},
+                                                           {0: "*fp32", 1: "*fp32", 2: "*fp32", 3: "i32", 4: "i32"}, 28)
     src, shared = tmp_path / "guard.cpp", tmp_path / "guard.so"
-    src.write_text(
-        '#include <cstdint>\n#include <algorithm>\n' + definition +
-        '\nextern "C" bool valid(int x,int y,int z,int64_t a,int64_t b) {'
-        'return valid_program_loop_tiles(x,y,z,a,b);}\n'
-        'extern "C" int blocks(int gridX,int gridY,int gridZ) { return ' +
-        contract_module.physical_block_count(c) + ';}\n')
-    subprocess.run(["c++", "-shared", "-fPIC", str(src), "-o", str(shared)],
-                   check=True)
+    src.write_text('#include <cstdint>\n#include <algorithm>\n' + definition +
+                   '\nextern "C" bool valid(int x,int y,int z,int64_t a,int64_t b) {'
+                   'return valid_program_loop_tiles(x,y,z,a,b);}\n'
+                   'extern "C" int blocks(int gridX,int gridY,int gridZ) { return ' +
+                   contract_module.physical_block_count(c) + ';}\n')
+    subprocess.run(["c++", "-shared", "-fPIC", str(src), "-o", str(shared)], check=True)
     library = ctypes.CDLL(str(shared))
     valid = library.valid
     valid.argtypes = [ctypes.c_int] * 3 + [ctypes.c_int64] * 2
@@ -51,8 +53,7 @@ def test_program_loop_requires_even_resident_pairs(tmp_path):
     for grid in ((56, 1, 1), (4, 7, 2), (2, 2, 2), (512, 1, 1), (58, 1, 1)):
         assert valid(*grid, 1024, 1024)
         assert library.blocks(*grid) == min(28, grid[0] * grid[1] * grid[2] // 2)
-    for grid in ((1, 1, 1), (3, 1, 1), (57, 1, 1),
-                 (1 << 30, 4, 1)):
+    for grid in ((1, 1, 1), (3, 1, 1), (57, 1, 1), (1 << 30, 4, 1)):
         assert not valid(*grid, 1024, 1024)
     assert valid(56, 1, 1, 1, 1024)
     assert not valid(56, 1, 1, 0, 1024)
@@ -94,7 +95,8 @@ def test_static_stride_cannot_narrow_in_exported_c(literal):
         contract_module.emit_runtime_guards(c, {}, {0: '*fp32', 1: '*fp32', 2: '*fp32', 3: 'i32', 4: 'i32'}, 28)
 
 
-@pytest.mark.parametrize("logical, accepted", [("*u1", True), ("*i1", True), ("*i8", True), ("*i16", False), ("*fp16", False), ("*fp32", False)])
+@pytest.mark.parametrize("logical, accepted", [("*u1", True), ("*i1", True), ("*i8", True), ("*i16", False),
+                                               ("*fp16", False), ("*fp32", False)])
 def test_bool_pointer_uses_only_established_byte_storage(logical, accepted):
     c = contract()
     c["guard"]["tile"]["element_bits"] = 8

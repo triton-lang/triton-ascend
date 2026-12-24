@@ -6,8 +6,11 @@ import sysconfig
 
 import pytest
 from triton.backends.ascend.l1_launch_contract import (
-    emit_runtime_guards, validate_runtime_contract, physical_block_count,
+    emit_runtime_guards,
+    validate_runtime_contract,
+    physical_block_count,
 )
+
 
 @pytest.fixture(scope="session", autouse=True)
 def assign_npu():
@@ -15,15 +18,16 @@ def assign_npu():
 
 
 def contract():
-    return {"launch": {"distribution": "half_grid", "allow_odd_grid": False},
-            "guard": {"kind": "persistent_tiles", "tile_mode": "full",
-                      "tile": {"rows": 16, "cols": 2048, "element_bits": 32},
-                      "roles": {"inputs": [{"arg": 2, "type": "*fp32"}],
-                                "output": {"arg": 3, "type": "*fp32"},
-                                "logical_programs": {"arg": 4, "type": "i32"},
-                                "persistent_steps": {"arg": 5, "type": "i32"},
-                                "row_tasks": {"arg": 6, "type": "i32"},
-                                "stride": {"const": 8192, "type": "i32"}}}}
+    return {
+        "launch": {"distribution": "half_grid", "allow_odd_grid": False}, "guard": {
+            "kind": "persistent_tiles", "tile_mode": "full", "tile": {"rows": 16, "cols": 2048, "element_bits": 32},
+            "roles": {
+                "inputs": [{"arg": 2, "type": "*fp32"}], "output": {"arg": 3, "type": "*fp32"}, "logical_programs":
+                {"arg": 4, "type": "i32"}, "persistent_steps": {"arg": 5, "type": "i32"}, "row_tasks":
+                {"arg": 6, "type": "i32"}, "stride": {"const": 8192, "type": "i32"}
+            }
+        }
+    }
 
 
 @pytest.mark.parametrize("grid_source", [False, True])
@@ -37,24 +41,25 @@ def test_both_compiled_apis(tmp_path, capfd, grid_source):
     assert physical_block_count(c) == "gridX / 2"
     assert "persistent_grid_count_mismatch" in py and "persistent_grid_count_mismatch" in exported
     source = tmp_path / "guard.cpp"
-    source.write_text('#include <Python.h>\n#include <cstdint>\n#include <cstdio>\n#include <cstring>\n' + definition +
-                     '\nextern "C" PyObject* py(int gridX, int gridY, int gridZ, int32_t _arg3, int32_t _arg4, int32_t _arg5) {\n' + py + '\nPy_RETURN_TRUE; }\n' +
-                     'extern "C" int check(int gridX, int gridY, int gridZ, int num_args, const void** kernel_args, const size_t* arg_sizes) {\nint dispatched = 0; auto launch = [&]() {\n' + exported + '\ndispatched = 1; }; launch(); return dispatched; }\n')
+    source.write_text(
+        '#include <Python.h>\n#include <cstdint>\n#include <cstdio>\n#include <cstring>\n' + definition +
+        '\nextern "C" PyObject* py(int gridX, int gridY, int gridZ, int32_t _arg3, int32_t _arg4, int32_t _arg5) {\n' +
+        py + '\nPy_RETURN_TRUE; }\n' +
+        'extern "C" int check(int gridX, int gridY, int gridZ, int num_args, const void** kernel_args, const size_t* arg_sizes) {\nint dispatched = 0; auto launch = [&]() {\n'
+        + exported + '\ndispatched = 1; }; launch(); return dispatched; }\n')
     so = tmp_path / "guard.so"
-    subprocess.run(["c++", "-shared", "-fPIC", "-I" + sysconfig.get_path("include"), str(source), "-o", str(so)], check=True)
+    subprocess.run(
+        ["c++", "-shared", "-fPIC", "-I" + sysconfig.get_path("include"),
+         str(source), "-o", str(so)], check=True)
     lib = ctypes.PyDLL(str(so))
     lib.py.argtypes, lib.py.restype = [ctypes.c_int] * 6, ctypes.py_object
     lib.check.argtypes = [ctypes.c_int] * 4 + [ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_size_t)]
     lib.check.restype = ctypes.c_int
-    cases = [(4, 1, 1, 4, 8, 6, True), (4, 1, 1, 4, 1, 100, True),
-             (4, 1, 1, 4, 7, 6, True), (4, 1, 1, 4, 9, 1, True),
-             (3, 1, 1, 3, 8, 6, False), (0, 1, 1, 0, 8, 6, False),
-             (66, 1, 1, 66, 8, 6, False), (4, 2, 1, 4, 8, 6, False),
-             (4, 1, 1, 4, 0, 6, False), (4, 1, 1, 4, 8, -1, False),
-             (4, 1, 1, 4, 2147483647, 1, True),
-             (6, 1, 1, 6, 2147483647, 1, False),
-             (4, 1, 1, 4, 134217728, 134217728, True),
-             (4, 1, 1, 4, 134217732, 134217729, False)]
+    cases = [(4, 1, 1, 4, 8, 6, True), (4, 1, 1, 4, 1, 100, True), (4, 1, 1, 4, 7, 6, True), (4, 1, 1, 4, 9, 1, True),
+             (3, 1, 1, 3, 8, 6, False), (0, 1, 1, 0, 8, 6, False), (66, 1, 1, 66, 8, 6, False),
+             (4, 2, 1, 4, 8, 6, False), (4, 1, 1, 4, 0, 6, False), (4, 1, 1, 4, 8, -1, False),
+             (4, 1, 1, 4, 2147483647, 1, True), (6, 1, 1, 6, 2147483647, 1, False),
+             (4, 1, 1, 4, 134217728, 134217728, True), (4, 1, 1, 4, 134217732, 134217729, False)]
     if not grid_source:
         cases.append((4, 1, 1, 6, 8, 6, False))
     for gx, gy, gz, n, steps, tasks, valid in cases:

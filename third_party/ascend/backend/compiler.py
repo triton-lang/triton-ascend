@@ -122,8 +122,7 @@ def _read_program_split_result(path: Path, metadata: dict) -> None:
     if result["kind"] == "ordinary":
         metadata["l1_program_split_reason"] = result["reason"]
     else:
-        metadata["l1_program_split_runtime_contract"] = deepcopy(
-            {k: result[k] for k in ("launch", "guard")})
+        metadata["l1_program_split_runtime_contract"] = deepcopy({k: result[k] for k in ("launch", "guard")})
 
 
 def _attach_program_split_failure(e):
@@ -141,8 +140,8 @@ def _attach_program_split_failure(e):
             pass  # Malformed evidence must not hide the compiler error.
         else:
             e.l1_program_split_profitability = facts
-            e.l1_program_split_filtered = (facts["decision"] == "filtered" and
-                "[program-split] filtered: compute_score_below_40" in lines)
+            e.l1_program_split_filtered = (facts["decision"] == "filtered"
+                                           and "[program-split] filtered: compute_score_below_40" in lines)
 
 
 # TODO: materialize the concrete min shape

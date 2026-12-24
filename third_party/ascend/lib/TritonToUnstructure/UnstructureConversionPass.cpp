@@ -971,8 +971,10 @@ LogicalResult UnstructuredMemAccessConverter<MemAccOpTy>::matchAndRewrite(
       discreteSize *= resultShape[i];
   }
 
-  // Force scalarize if memory is not aligned
-  if (continuousSize % 32 != 0) {
+  // Legacy (A2/A3) targets still rely on full-axis scalarization when the
+  // contiguous segment is not 32-byte aligned. Register-based targets (A5/A6)
+  // keep the structured axes and let NPUIR alignStorage/Copy2D decide.
+  if (!compileOn91095Flag && continuousSize % 32 != 0) {
     llvm::fill(structuredAxes, false);
   }
 

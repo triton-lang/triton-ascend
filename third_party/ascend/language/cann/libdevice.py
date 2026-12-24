@@ -2562,23 +2562,17 @@ def acosh(arg0: core.tensor, _semantic=None):
     else:
         original_dtype = arg0.dtype
         x = _semantic.cast(arg0, core.float32) if original_dtype != core.float32 else arg0
-        one = _semantic.full(x.shape, 1.0, core.float32)
-        large_thresh = _semantic.full(x.shape, 16384.0, core.float32)
+        half = _semantic.full(x.shape, 0.5, core.float32)
         ln2 = _semantic.full(x.shape, 0.6931471805599453, core.float32)
-        is_large = _semantic.greater_than(x, large_thresh)
-        # For x > 2^14, acosh(x) = ln(x) + ln(2) to full fp32 precision without x*x overflow.
-        safe_x = _semantic.where(is_large, one, x)
-        diff = _semantic.sub(safe_x, one, True)
-        summ = _semantic.add(safe_x, one, True)
-        prod = _semantic.mul(diff, summ, True)
-        sqrt_res = core.tensor(_semantic.builder.create_sqrt(prod.handle), prod.type)
-        normal_sum = _semantic.add(safe_x, sqrt_res, True)
-        normal_res = core.tensor(_semantic.builder.create_log(normal_sum.handle), normal_sum.type)
-        large_res = _semantic.add(core.tensor(_semantic.builder.create_log(x.handle), x.type), ln2, True)
-        res = _semantic.where(is_large, large_res, normal_res)
-        is_invalid = _semantic.less_than(x, one)
-        nan_val = _semantic.full(x.shape, float("nan"), core.float32)
-        res = _semantic.where(is_invalid, nan_val, res)
+        # Branchless formulation avoids x*x overflow up to FLT_MAX and maps x < 1 to NaN via sqrt(h - 0.5).
+        h = _semantic.mul(x, half, True)
+        diff = _semantic.sub(h, half, True)
+        summ = _semantic.add(h, half, True)
+        sqrt_lo = core.tensor(_semantic.builder.create_sqrt(diff.handle), diff.type)
+        sqrt_hi = core.tensor(_semantic.builder.create_sqrt(summ.handle), summ.type)
+        prod = _semantic.mul(sqrt_lo, sqrt_hi, True)
+        sum_res = _semantic.add(h, prod, True)
+        res = _semantic.add(core.tensor(_semantic.builder.create_log(sum_res.handle), sum_res.type), ln2, True)
         if original_dtype != core.float32:
             res = _semantic.cast(res, original_dtype)
         return res
@@ -2614,10 +2608,9 @@ def asinh(arg0: core.tensor, _semantic=None):
         is_small = _semantic.less_than(abs_x, small_thresh)
         # Use odd symmetry on |x| to prevent catastrophic cancellation for negative inputs
         # and ln(|x|) + ln(2) for |x| > 2^14 to avoid x*x overflow.
-        safe_abs = _semantic.where(is_large, one, abs_x)
-        tmp = _semantic.add(_semantic.mul(safe_abs, safe_abs, True), one, True)
+        tmp = _semantic.add(_semantic.mul(abs_x, abs_x, True), one, True)
         sqrt_res = core.tensor(_semantic.builder.create_sqrt(tmp.handle), tmp.type)
-        normal_sum = _semantic.add(safe_abs, sqrt_res, True)
+        normal_sum = _semantic.add(abs_x, sqrt_res, True)
         normal_mag = core.tensor(_semantic.builder.create_log(normal_sum.handle), normal_sum.type)
         large_mag = _semantic.add(core.tensor(_semantic.builder.create_log(abs_x.handle), abs_x.type), ln2, True)
         mag = _semantic.where(is_large, large_mag, normal_mag)

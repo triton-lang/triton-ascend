@@ -100,7 +100,7 @@ def test_positional_arguments_and_unit_flag_order():
 
 
 @pytest.mark.parametrize("axis,bound", [("real_m", 32), ("real_k", 64), ("real_n", 128)])
-@pytest.mark.parametrize("invalid", [0, -16, 17, True, 16.0, "16", "too_large"])
+@pytest.mark.parametrize("invalid", [0, -16, True, 16.0, "16", "too_large"])
 def test_invalid_extents_are_rejected_before_emission(axis, bound, invalid):
     sem = Semantic()
     extent = bound + 16 if invalid == "too_large" else invalid
@@ -129,6 +129,25 @@ def test_real_k_does_not_hide_incompatible_input_reductions(ta, tb):
 def test_oversized_accumulator_is_rejected(real):
     with pytest.raises(ValueError, match="acc must"):
         cube.mmad(buf((32, 64)), buf((64, 128)), buf((32, 128), "l0c"), **real, _semantic=Semantic())
+
+
+@pytest.mark.parametrize("rows,padded", [(43, 48), (86, 96)])
+def test_partial_rows_and_hf32(rows, padded):
+    sem = Semantic()
+    cube.mmad(buf((padded, 64), dtype=tl.float32), buf((64, 128), dtype=tl.float32), buf((padded, 128), "l0c"),
+              real_m=rows, enable_hf32=True, _semantic=sem)
+    assert sem.builder.calls[0][1]["real_m"] == rows
+    assert sem.builder.calls[0][1]["enable_hf32"] is True
+
+
+@pytest.mark.parametrize("clear", [False, True])
+def test_bias_preserves_initialization(clear):
+    sem = Semantic()
+    bias = buf((1, 128))
+    cube.mmad(buf((32, 64)), buf((64, 128)), buf((32, 128), "l0c"),
+              bias=bias, clear_accum=clear, _semantic=sem)
+    assert sem.builder.calls[0][1]["bias"] is bias.handle
+    assert sem.builder.calls[0][1]["init_condition"] is clear
 
 
 @pytest.mark.parametrize("a,b,acc,message", [

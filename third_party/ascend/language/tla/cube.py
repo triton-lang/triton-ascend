@@ -128,7 +128,7 @@ def _logical_shape(shape):
 @experimental(when=lambda a, b, *args, **kwargs: _is_fp8_buffer(a) or _is_fp8_buffer(b), feature="FP8")
 @builtin
 def mmad(a, b, acc, transpose_a=False, transpose_b=False, clear_accum=False, unit_flag_ctrl=None, *,
-         unit_flag_group_id=None, real_m=None, real_k=None, real_n=None, _semantic=None):
+         unit_flag_group_id=None, real_m=None, real_k=None, real_n=None, enable_hf32=False, bias=None, _semantic=None):
     """Multiplies L1 matrices into L0C using ``hivm.hir.mmadL1``.
 
     Computes ``acc = a @ b`` when ``clear_accum=True`` and adds the product to
@@ -169,8 +169,8 @@ def mmad(a, b, acc, transpose_a=False, transpose_b=False, clear_accum=False, uni
         valid hardware IDs are backend-dependent.
     :type unit_flag_group_id: int or None
     :param real_m: Actual M extent to compute, or ``None`` (default) for the
-        full ``M``. Must be a positive compile-time multiple of 16 that does
-        not exceed ``M``.
+        full ``M``. Must be a positive compile-time integer not exceeding
+        ``M``. The accumulator may pad this extent up to 16 rows.
     :type real_m: int or None
     :param real_k: Actual K extent to compute, or ``None`` (default) for the
         full ``K``. Must be a positive compile-time multiple of 16 that does
@@ -180,6 +180,11 @@ def mmad(a, b, acc, transpose_a=False, transpose_b=False, clear_accum=False, uni
         full ``N``. Must be a positive compile-time multiple of 16 that does
         not exceed ``N``.
     :type real_n: int or None
+    :param enable_hf32: Compile-time bool enabling the native HF32 mode for
+        FP32 input matrices and an FP32 accumulator. Defaults to False.
+    :param bias: Optional L1 per-channel buffer with logical shape ``(N,)``
+        or ``(1, N)`` and the input or accumulator element type. Passed to
+        native MMAD without changing clear_accum or decomposing the bias add.
     :return: None. The result is stored in ``acc``.
     :rtype: None
 
@@ -188,10 +193,10 @@ def mmad(a, b, acc, transpose_a=False, transpose_b=False, clear_accum=False, uni
         a logical 2-D shape or a physical 4-D NZ shape. A 4-D buffer has logical
         shape ``(shape[1] * shape[2], shape[0] * shape[3])``. After the
         transposes are applied the dimensions must satisfy ``a=(M,K)``,
-        ``b=(K,N)`` and ``acc=(real_m, real_n)``. Explicit ``real_m``,
+        ``b=(K,N)``. Explicit ``real_m``,
         ``real_k`` and ``real_n`` restrict the multiplication to a leading
-        submatrix, and ``acc`` is a packed L0C accumulator that must match
-        those actual extents exactly. Dtypes, block sizes and alignment are
+        submatrix. ``acc`` must match actual N; its row extent must equal
+        actual M or actual M rounded up to 16. Dtypes, block sizes and alignment are
         checked by the backend.
 
         To preserve a manually configured UnitFlag protocol, launch with
@@ -224,17 +229,37 @@ def mmad(a, b, acc, transpose_a=False, transpose_b=False, clear_accum=False, uni
         extent = _unwrap_if_constexpr(extent)
         if extent is None:
             extent = bound
-        elif type(extent) is not int or extent <= 0 or extent > bound or extent % 16:
-            raise ValueError(f"tla.mmad {name} must be a positive multiple of 16 within {bound}")
+        elif (type(extent) is not int or extent <= 0 or extent > bound
+              or (name != "real_m" and extent % 16)):
+            alignment = "integer" if name == "real_m" else "multiple of 16"
+            raise ValueError(f"tla.mmad {name} must be a positive {alignment} within {bound}")
         actual.append(extent)
     m, k, n = actual
-    if _logical_shape(acc.shape) != (m, n):
-        raise ValueError("tla.mmad acc must have the actual (real_m, real_n) shape")
+    acc_m, acc_n = _logical_shape(acc.shape)
+    if acc_n != n or acc_m not in (m, ((m + 15) // 16) * 16):
+        raise ValueError("tla.mmad acc must match real_n and real_m, optionally padded to 16 rows")
+    enable_hf32 = _boolean(enable_hf32, "enable_hf32")
+    if enable_hf32 and (a.dtype != float32 or acc.dtype != float32):
+        raise ValueError("tla.mmad enable_hf32 requires FP32 inputs and accumulator")
+    bias = _unwrap_if_constexpr(bias)
+    if bias is not None:
+        if not isinstance(bias, buffer) or bias.space != "l1":
+            raise ValueError("tla.mmad bias must be an L1 buffer")
+        if bias.dtype not in (a.dtype, acc.dtype):
+            raise ValueError("tla.mmad bias must have the input or accumulator element type")
+        bias_shape = (1, bias.shape[0]) if len(bias.shape) == 1 else _logical_shape(bias.shape)
+        if bias_shape != (1, n):
+            raise ValueError("tla.mmad bias must have logical shape (N,) or (1, N)")
     unit_flag_ctrl, unit_flag_group_id = _unit_flag_args(unit_flag_ctrl, unit_flag_group_id)
+    extra = {}
+    if enable_hf32:
+        extra["enable_hf32"] = True
+    if bias is not None:
+        extra["bias"] = bias.handle
     _semantic.builder.create_hivm_mmadl1(a.handle, b.handle, acc.handle,
                                          init_condition=bool(_unwrap_if_constexpr(clear_accum)), real_m=m, real_k=k,
                                          real_n=n, transpose_b=transpose_b, unit_flag_ctrl=unit_flag_ctrl,
-                                         unit_flag_group_id=unit_flag_group_id, transpose_a=transpose_a)
+                                         unit_flag_group_id=unit_flag_group_id, transpose_a=transpose_a, **extra)
 
 
 def _check_mmad_l0_buffer(value, name, space, dtype, shape, capacity, alignment):

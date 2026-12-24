@@ -120,22 +120,38 @@ bool triton::isMte3ToFixForwardChain(mlir::Value transferredValue,
   }
   mlir::Operation *addfOp = addfUsers.front();
 
-  // addf: one or two mulf users, all in the consumer block.
+  // Two chain shapes are accepted:
+  // 1. addf -> (mulf -> extract_slice -> materialize_in_destination)*
   auto mulfUsers =
       chainUsers<arith::MulFOp>(addfOp->getResult(0), consumerBlockId);
-  if (mulfUsers.empty()) {
+  if (!mulfUsers.empty()) {
+    for (mlir::Operation *mulfOp : mulfUsers) {
+      // Each mulf: exactly one extract_slice user.
+      auto sliceUsers = chainUsers<tensor::ExtractSliceOp>(mulfOp->getResult(0),
+                                                           consumerBlockId);
+      if (sliceUsers.size() != 1) {
+        return false;
+      }
+      // Each extract_slice: exactly one materialize_in_destination user.
+      auto storeUsers = chainUsers<bufferization::MaterializeInDestinationOp>(
+          sliceUsers.front()->getResult(0), consumerBlockId);
+      if (storeUsers.size() != 1) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // 2. addf -> (subf -> materialize_in_destination)*
+  auto subfUsers =
+      chainUsers<arith::SubFOp>(addfOp->getResult(0), consumerBlockId);
+  if (subfUsers.empty()) {
     return false;
   }
-  for (mlir::Operation *mulfOp : mulfUsers) {
-    // Each mulf: exactly one extract_slice user.
-    auto sliceUsers = chainUsers<tensor::ExtractSliceOp>(mulfOp->getResult(0),
-                                                         consumerBlockId);
-    if (sliceUsers.size() != 1) {
-      return false;
-    }
-    // Each extract_slice: exactly one materialize_in_destination user.
+  for (mlir::Operation *subfOp : subfUsers) {
+    // Each subf: exactly one materialize_in_destination user.
     auto storeUsers = chainUsers<bufferization::MaterializeInDestinationOp>(
-        sliceUsers.front()->getResult(0), consumerBlockId);
+        subfOp->getResult(0), consumerBlockId);
     if (storeUsers.size() != 1) {
       return false;
     }

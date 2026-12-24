@@ -908,7 +908,27 @@ static std::string getAtomicEnumName(Operation *operation,
   return names[value.getInt()].str();
 }
 
-static AtomicWorkload getAtomicWorkload(Operation *operation) {
+static bool valueDependsOnMemoryLoad(Value value,
+                                     llvm::DenseSet<Value> &visited,
+                                     unsigned depth = 0) {
+  if (!value || depth > 8 || !visited.insert(value).second)
+    return false;
+  Operation *def = value.getDefiningOp();
+  if (!def)
+    return false;
+  const llvm::StringRef name = def->getName().getStringRef();
+  if (name == "tt.load" || name == "tt.gather")
+    return true;
+  for (Value operand : def->getOperands()) {
+    if (valueDependsOnMemoryLoad(operand, visited, depth + 1))
+      return true;
+  }
+  return false;
+}
+
+static AtomicWorkload
+getAtomicWorkload(Operation *operation,
+                  const StageMemoryPatternAnalysis *memoryPatterns) {
   static const llvm::StringRef rmwNames[] = {"",     "and",  "or",  "xor",
                                              "add",  "fadd", "max", "min",
                                              "umax", "umin", "exch"};
@@ -933,12 +953,65 @@ static AtomicWorkload getAtomicWorkload(Operation *operation) {
   atomic.resultUsed =
       operation->getNumResults() > 0 && !operation->getResult(0).use_empty();
   atomic.addressDependsOnLoadedIndex =
-      isLoadedIndexDependentMemoryOp(operation);
+      isIndirectMemoryOperation(operation, memoryPatterns);
   if (operation->getNumOperands() > 0 && value) {
+    Value pointerOperand = operation->getOperand(0);
+    while (Operation *def = pointerOperand.getDefiningOp()) {
+      if (def->getName().getStringRef() != "tt.bitcast" ||
+          def->getNumOperands() != 1)
+        break;
+      pointerOperand = def->getOperand(0);
+    }
     const StageMemoryAccess access = describeMemoryAccess(
-        operation, operation->getOperand(0), value.getType(), /*store=*/true);
+        operation, pointerOperand, value.getType(), /*store=*/true);
+    bool tailAxisNonUnitStride = false;
+    int64_t innerKnownStride = 0;
+    int64_t unitStrideExtent = 0;
+    if (access.shape.size() == access.strides.size()) {
+      for (int axis = static_cast<int>(access.shape.size()) - 1; axis >= 0;
+           --axis) {
+        if (access.shape[axis] > 1) {
+          if (innerKnownStride == 0 && access.strides[axis].has_value() &&
+              *access.strides[axis] > 0) {
+            innerKnownStride = *access.strides[axis];
+            tailAxisNonUnitStride = (innerKnownStride != 1);
+          }
+          if (unitStrideExtent == 0 && access.strides[axis].has_value() &&
+              *access.strides[axis] == 1) {
+            unitStrideExtent = access.shape[axis];
+          }
+        }
+      }
+    }
     atomic.provenContiguousRunWidth =
-        static_cast<double>(access.provenContiguousElements());
+        tailAxisNonUnitStride
+            ? 1.0
+            : static_cast<double>(access.provenContiguousElements());
+    atomic.activeElementRatio = access.activeElementRatio;
+    if (!atomic.addressDependsOnLoadedIndex &&
+        atomic.provenContiguousRunWidth <= 1.0 && elementType &&
+        elementType.isIntOrFloat() && atomic.logicalElements > 1.0) {
+      const int64_t elemBytes =
+          std::max<int64_t>(1, elementType.getIntOrFloatBitWidth() / 8);
+      const int64_t totalElems =
+          static_cast<int64_t>(std::llround(atomic.logicalElements));
+      if (unitStrideExtent > 1) {
+        const int64_t linesPerSeg =
+            std::max<int64_t>(1, (unitStrideExtent * elemBytes + 127) / 128);
+        const int64_t outerSegs =
+            std::max<int64_t>(1, totalElems / unitStrideExtent);
+        atomic.estimatedCacheLines128 = outerSegs * linesPerSeg;
+      } else if (innerKnownStride > 1) {
+        const int64_t spanBytes = totalElems * innerKnownStride * elemBytes;
+        atomic.estimatedCacheLines128 =
+            std::min<int64_t>(totalElems, (spanBytes + 127) / 128);
+      }
+    }
+  }
+  if (name == "tt.atomic_rmw" && operation->getNumOperands() > 2) {
+    llvm::DenseSet<Value> visited;
+    atomic.hasDiscreteMask =
+        valueDependsOnMemoryLoad(operation->getOperand(2), visited);
   }
   atomic.contentionUnknown = true;
   return atomic;
@@ -1257,7 +1330,8 @@ static void accumulateOneOperation(
     return;
   }
   if (name.starts_with("tt.atomic")) {
-    work.atomicWorkloads.push_back(getAtomicWorkload(operation));
+    work.atomicWorkloads.push_back(
+        getAtomicWorkload(operation, memoryPatterns));
     return;
   }
   if (isDotOperationName(name)) {
@@ -4867,6 +4941,9 @@ static llvm::Error analyzeStageWorkload(
         fallbackLoopTripCount, stage.features, logicalProgramCountHint, {},
         false, &stage.reductionContributions, memoryPatterns, &fullLoads,
         disallowedCubeTransposes);
+  for (auto &atomicWorkload : work.atomicWorkloads)
+    atomicWorkload.physicalProgramCount =
+        std::max<int64_t>(0, logicalProgramCountHint);
   StageWorkload external;
   external.paysKernelSetup = work.paysKernelSetup;
   // Ordinary fitted reductions remove only pure combine work; their external
@@ -4910,6 +4987,64 @@ analyzeStageWorkloads(PartitionLoops &loops, StagePartition &partition,
     if (llvm::Error error = analyzeStageWorkload(
             loops, stage, logicalProgramCountHint, memoryPatterns))
       return error;
+
+  // Triton lowers float atomic_max -> (max, umin) and atomic_min -> (min, umax)
+  // with complementary sign-bit masks; StagePartitioner typically places the
+  // two atomic anchors in separate LogicalStages. Fold complementary pairs
+  // across stages in the same loop nest into a single float AtomicWorkload so
+  // the cost model does not double-count them (IR and anchor ownership remain
+  // untouched).
+  auto isSignedMinMax = [](const std::string &kind) {
+    return kind == "max" || kind == "min";
+  };
+  auto isComplementaryFloatMinMaxPair = [](const AtomicWorkload &a,
+                                           const AtomicWorkload &b) {
+    if (a.dataType != b.dataType ||
+        (a.dataType != "i32" && a.dataType != "i64") ||
+        a.logicalElements != b.logicalElements ||
+        a.addressDependsOnLoadedIndex != b.addressDependsOnLoadedIndex ||
+        a.provenContiguousRunWidth != b.provenContiguousRunWidth)
+      return false;
+    const bool maxPair = (a.kind == "max" && b.kind == "umin") ||
+                         (a.kind == "umin" && b.kind == "max");
+    const bool minPair = (a.kind == "min" && b.kind == "umax") ||
+                         (a.kind == "umax" && b.kind == "min");
+    return maxPair || minPair;
+  };
+  std::vector<bool> foldedStage(partition.stages.size(), false);
+  for (size_t i = 0; i < partition.stages.size(); ++i) {
+    if (foldedStage[i] ||
+        partition.stages[i].workload.atomicWorkloads.size() != 1)
+      continue;
+    for (size_t j = i + 1; j < partition.stages.size(); ++j) {
+      if (foldedStage[j] ||
+          partition.stages[j].workload.atomicWorkloads.size() != 1)
+        continue;
+      if (partition.stages[i].enclosingLoopStages !=
+              partition.stages[j].enclosingLoopStages ||
+          partition.stages[i].iterationCount !=
+              partition.stages[j].iterationCount)
+        continue;
+      const AtomicWorkload &a = partition.stages[i].workload.atomicWorkloads[0];
+      const AtomicWorkload &b = partition.stages[j].workload.atomicWorkloads[0];
+      if (!isComplementaryFloatMinMaxPair(a, b))
+        continue;
+      const size_t keepIdx = isSignedMinMax(a.kind) ? i : j;
+      const size_t dropIdx = keepIdx == i ? j : i;
+      AtomicWorkload &kept =
+          partition.stages[keepIdx].workload.atomicWorkloads[0];
+      const AtomicWorkload &dropped =
+          partition.stages[dropIdx].workload.atomicWorkloads[0];
+      kept.dataType = kept.dataType == "i64" ? "f64" : "f32";
+      kept.resultUsed = kept.resultUsed || dropped.resultUsed;
+      partition.stages[dropIdx].workload.atomicWorkloads.clear();
+      partition.stages[dropIdx].features.hasAtomicMemory = false;
+      partition.stages[dropIdx].workload.recomputeIssueElements();
+      foldedStage[i] = true;
+      foldedStage[j] = true;
+      break;
+    }
+  }
   return llvm::Error::success();
 }
 

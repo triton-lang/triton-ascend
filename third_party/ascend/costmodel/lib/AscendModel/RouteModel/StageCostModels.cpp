@@ -1,6 +1,7 @@
 //===- StageCostModels.cpp - Per-stage analytical models -----------------===//
 
 #include "AscendModel/RouteModel/StageCostModels.h"
+#include "AscendModel/RouteModel/AtomicMemoryCostModel.h"
 #include "AscendModel/RouteModel/Models/ContiguousMemoryCostModel.h"
 #include "AscendModel/RouteModel/Models/IndirectGatherMemoryCostModel.h"
 #include "AscendModel/RouteModel/Models/LoopCarriedRecurrenceCostModel.h"
@@ -1541,46 +1542,10 @@ static std::optional<StageResourceCycles> mapWorkload(
         simd ? mte3ScalarStoreCycles(profile) : simtUniformStoreCycles(profile);
     resources.store += resources.uniformScalarStore;
   }
-  for (const AtomicWorkload &atomic : work.atomicWorkloads) {
-    const llvm::StringRef addressClass =
-        atomic.addressDependsOnLoadedIndex
-            ? "loaded_index"
-            : (atomic.provenContiguousRunWidth > 1.0 ? "contiguous"
-                                                     : "unknown_address");
-    auto rate = profile.atomicRates.find(atomic.profileKey() + "." +
-                                         addressClass.str());
-    if (rate == profile.atomicRates.end())
-      rate = profile.atomicRates.find(addressClass);
-    if (rate == profile.atomicRates.end())
-      rate = profile.atomicRates.find(atomic.profileKey());
-    if (rate == profile.atomicRates.end())
-      rate = profile.atomicRates.find("default");
-    if (rate == profile.atomicRates.end())
-      continue;
-    const StageAtomicRate &atomicRate = rate->second;
-    const double base =
-        atomic.logicalOperationInstances * atomicRate.operationStartupCycles +
-        atomic.logicalElements / atomicRate.logicalElementsPerCycle;
-    const double singleProgramRate =
-        atomicRate.singlePhysicalProgramLogicalElementsPerCycle > 0.0
-            ? atomicRate.singlePhysicalProgramLogicalElementsPerCycle
-            : atomicRate.logicalElementsPerCycle;
-    const double singleProgramBase =
-        atomic.logicalOperationInstances * atomicRate.operationStartupCycles +
-        atomic.logicalElements / singleProgramRate;
-    const double contention =
-        atomic.contentionUnknown ? atomicRate.unknownContentionMultiplier : 1.0;
-    resources.atomic += base * contention;
-    resources.singlePhysicalProgramAtomic += singleProgramBase * contention;
-    resources.hasSinglePhysicalProgramAtomicRate |=
-        atomicRate.singlePhysicalProgramLogicalElementsPerCycle > 0.0;
-    if (atomic.resultUsed) {
-      resources.atomic +=
-          atomic.logicalOperationInstances * atomicRate.resultDependencyCycles;
-      resources.singlePhysicalProgramAtomic +=
-          atomic.logicalOperationInstances * atomicRate.resultDependencyCycles;
-    }
-  }
+  accumulateAtomicWorkloads(
+      resources, work.atomicWorkloads, profile, mode,
+      hardwareProfile ? hardwareProfile->indirectAtomicParameters.get()
+                      : nullptr);
   const SegmentedSimdInstructionSummary segmented =
       summarizeSegmentedSimdInstructions(work, profile.vectorWidthBits);
   bool transposePricedViaWorkload = false;
@@ -3914,7 +3879,11 @@ bool StageAtomicRate::isValid() const {
          std::isfinite(resultDependencyCycles) &&
          resultDependencyCycles >= 0.0 &&
          std::isfinite(unknownContentionMultiplier) &&
-         unknownContentionMultiplier >= 1.0;
+         unknownContentionMultiplier >= 1.0 &&
+         llvm::all_of(bodySystemCyclesByLogicalElements, [](const auto &entry) {
+           return entry.first > 0 && std::isfinite(entry.second) &&
+                  entry.second > 0.0;
+         });
 }
 
 bool StraightLinePrefixScanCost::isValid() const {

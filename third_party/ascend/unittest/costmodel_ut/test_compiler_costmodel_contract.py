@@ -176,6 +176,18 @@ class CompilerCostmodelContractTest(unittest.TestCase):
             coefficients.unlink()
             self.assertNotEqual(first, cmplr._auto_simt_asset_hash(str(profile), "unused"))
 
+    def test_atomic_indirect_parameters_participate_in_asset_hash(self):
+        cmplr, _dump_mgr, _GPUTarget = self._load_compiler_module()
+        with tempfile.TemporaryDirectory() as temporary:
+            profile, atomic = Path(temporary) / "profile.json", Path(temporary) / "atomic_indirect.json"
+            profile.write_text('{"atomic_indirect_profile": "atomic_indirect.json"}')
+            atomic.write_text('{"schema_version": 1, "parameters": {"per_elem_ind": {}}}')
+            first = cmplr._auto_simt_asset_hash(str(profile), "unused")
+            atomic.write_text('{"schema_version": 1, "parameters": {"per_elem_ind": {"add": {}}}}')
+            self.assertNotEqual(first, cmplr._auto_simt_asset_hash(str(profile), "unused"))
+            atomic.unlink()
+            self.assertNotEqual(first, cmplr._auto_simt_asset_hash(str(profile), "unused"))
+
     def test_costmodel_profiles_find_native_package_assets(self):
         cmplr, _dump_mgr, _GPUTarget = self._load_compiler_module()
 

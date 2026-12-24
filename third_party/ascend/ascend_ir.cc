@@ -192,6 +192,62 @@ if not hasattr(_triton_ir.context, '__enter__'):
   PyGILState_Release(gil);
 }
 
+// One device call runs one logical program. The caller supplies the grid
+// extents followed by the coordinates, in X, Y, Z order for each group.
+unsigned bindProgramContext(triton::FuncOp entry) {
+  if (!entry.isPublic() || entry.isExternal() ||
+      entry.getFunctionType().getNumResults() != 0)
+    throw py::value_error("expected a public void program");
+  // A helper that still reads the grid would need its own calling convention.
+  auto mod = entry->getParentOfType<ModuleOp>();
+  auto unbound = mod.walk([&](Operation *op) {
+    if (isa<triton::GetProgramIdOp, triton::GetNumProgramsOp>(op) &&
+        op->getParentOfType<triton::FuncOp>() != entry)
+      return WalkResult::interrupt();
+    return WalkResult::advance();
+  });
+  if (unbound.wasInterrupted())
+    throw py::value_error(
+        "program export requires inlined grid-reading helpers");
+
+  OpBuilder rewriter(entry.getContext());
+  rewriter.setInsertionPointToStart(&entry.getBody().front());
+  // DeviceObject uses scalar GM addresses. Preserve the typed body.
+  for (auto arg : entry.getArguments()) {
+    auto ptr = dyn_cast<triton::PointerType>(arg.getType());
+    if (!ptr)
+      continue;
+    if (ptr.getAddressSpace() != 1 ||
+        isa<ShapedType, triton::PointerType>(ptr.getPointeeType()))
+      throw py::value_error("expected a scalar GM pointer");
+    arg.setType(rewriter.getI64Type());
+    auto typed = rewriter.create<triton::IntToPtrOp>(arg.getLoc(), ptr, arg);
+    arg.replaceAllUsesExcept(typed.getResult(), typed);
+  }
+  const unsigned base = entry.getNumArguments();
+  entry.setFunctionType(
+      rewriter.getFunctionType(entry.getBody().front().getArgumentTypes(), {}));
+  for (StringRef name :
+       {"grid_x", "grid_y", "grid_z", "pid_x", "pid_y", "pid_z"}) {
+    auto loc = NameLoc::get(rewriter.getStringAttr(name), entry.getLoc());
+    if (failed(entry.insertArgument(entry.getNumArguments(),
+                                    rewriter.getI32Type(),
+                                    rewriter.getDictionaryAttr({}), loc)))
+      throw py::value_error("failed to append program context");
+  }
+  entry.walk([&](triton::GetNumProgramsOp op) {
+    const unsigned axis = static_cast<unsigned>(op.getAxis());
+    op.getResult().replaceAllUsesWith(entry.getArgument(base + axis));
+    op.erase();
+  });
+  entry.walk([&](triton::GetProgramIdOp op) {
+    const unsigned axis = static_cast<unsigned>(op.getAxis());
+    op.getResult().replaceAllUsesWith(entry.getArgument(base + 3 + axis));
+    op.erase();
+  });
+  return entry.getNumArguments();
+}
+
 } // namespace
 
 void init_ascend_ir(py::module &&m) {
@@ -609,6 +665,7 @@ void init_ascend_ir(py::module &&m) {
     }
     return py::cast(ret.getInt());
   });
+  m.def("bind_program_context", &bindProgramContext);
   m.def("get_kernel_profile_metadata", [](ModuleOp mod) {
     py::dict attrs;
     for (auto func : mod.getOps<func::FuncOp>()) {

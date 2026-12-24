@@ -207,16 +207,24 @@ def check_ttadapter(module):
     if len(entries) != 1:
         raise ValueError("expected exactly one public func.func kernel entry")
     entry = entries[0]
+    name = entry.get_str_attr("sym_name")
+    header = next((line for line in str(module).splitlines()
+                   if re.match(r"\s*func\.func (?:public )?@" + re.escape(name) + r"\(", line)), "")
+    exported = bool(re.search(r"(?:\{|, )export_device(?=[,}])", header.partition(" attributes ")[2]))
     parallel_mode = "mix_simd_simt" if _has_simt_scope(module, operations) else "simd"
-    for key, value in (("global_kernel", "local"), ("parallel_mode", parallel_mode)):
+    expected = [("parallel_mode", parallel_mode)]
+    if not exported:
+        expected.append(("global_kernel", "local"))
+    for key, value in expected:
         if entry.get_str_attr(key) != value:
             raise ValueError(f"kernel entry must have {key} = {value!r}")
     mix = entry.get_str_attr("mix_mode")
     if mix not in ("aiv", "mix"):
         raise ValueError(f"kernel entry mix_mode must be 'aiv' or 'mix', got {mix!r}")
-    name = entry.get_str_attr("sym_name")
-    header = next((line for line in str(module).splitlines()
-                   if re.match(r"\s*func\.func (?:public )?@" + re.escape(name) + r"\(", line)), "")
+    if exported:
+        if "SyncBlockLockArgIdx" in header or "WorkspaceArgIdx" in header:
+            raise ValueError("device function exports cannot take hidden launch arguments")
+        return
     for key, index in (("SyncBlockLockArgIdx", 0), ("WorkspaceArgIdx", 1)):
         if not re.search(r"\b" + key + r" = " + str(index) + r" : i64\b", header):
             raise ValueError(f"kernel entry must have {key} = {index} : i64")

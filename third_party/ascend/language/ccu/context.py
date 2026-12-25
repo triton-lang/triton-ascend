@@ -480,15 +480,75 @@ class CcuContext:
                 pass
         return gathered
 
+    def _refresh_named_buffer_cache_safety(self) -> None:
+        """Invalidate anonymous tensor-only cache hits on any named buffers whose peer tuples conflict.
+
+        Because every rank receives the full ``[(ptr_0, tok_0), ..., (ptr_{W-1}, tok_{W-1})]`` tuple
+        from ``all_gather_object`` during :meth:`register_buffer`, detecting that two active named
+        registrations ``A`` and ``B`` share a pointer on *any* rank ``r`` while ``handles_A != handles_B``
+        is completely symmetric common knowledge across all ``W`` ranks (requiring zero extra
+        communication). Marking conflicting named registrations as ambiguous forces subsequent
+        anonymous :meth:`exchange_tensor_handles` calls on all ranks to exchange handles in lockstep
+        rather than silently selecting the wrong peer buffer.
+        """
+        ctx_key = self._context_cache_key()
+        items = list(self._named_buffers.items())
+        ambiguous_names: set[str] = set()
+        for i in range(len(items)):
+            name_i, (_, h_i) = items[i]
+            for j in range(i + 1, len(items)):
+                name_j, (_, h_j) = items[j]
+                if h_i == h_j:
+                    continue
+                if any(h_i[r][0] == h_j[r][0] for r in range(min(len(h_i), len(h_j)))):
+                    ambiguous_names.add(name_i)
+                    ambiguous_names.add(name_j)
+
+        for name, (buf, handles) in items:
+            col_ctxs = getattr(buf, "_ccu_collective_ctxs", None)
+            ctx_handles = getattr(buf, "_ccu_ctx_peer_handles", None)
+            if name in ambiguous_names:
+                if isinstance(col_ctxs, set):
+                    col_ctxs.discard(ctx_key)
+                if isinstance(ctx_handles, dict):
+                    ctx_handles.pop(ctx_key, None)
+            else:
+                try:
+                    ptr = int(buf.data_ptr())
+                    nbytes = int(buf.numel() * buf.element_size())
+                    if not isinstance(col_ctxs, set):
+                        col_ctxs = set()
+                        setattr(buf, "_ccu_collective_ctxs", col_ctxs)
+                    col_ctxs.add(ctx_key)
+                    if not isinstance(ctx_handles, dict):
+                        ctx_handles = {}
+                        setattr(buf, "_ccu_ctx_peer_handles", ctx_handles)
+                    ctx_handles[ctx_key] = (ptr, nbytes, self._cache_generation, handles)
+                except AttributeError:
+                    pass
+
     def register_buffer(self, name: str, tensor: torch.Tensor) -> list[tuple[int, int]]:
         """Collectively pre-register a persistent destination buffer across all ranks in ``parent_group``.
 
         All ranks in the group MUST call ``register_buffer`` together (and call it again
         together whenever any rank replaces that buffer). Explicit registration always
-        performs a fresh collective handle exchange before updating this context's cache.
+        performs a fresh collective handle exchange before updating this context's cache,
+        and automatically disables anonymous tensor-only cache shortcuts if two distinct
+        named registrations share a local tensor on one rank while differing on another.
         """
+        prev = self._named_buffers.get(name)
+        if prev is not None and prev[0] is not tensor:
+            ctx_key = self._context_cache_key()
+            old_buf = prev[0]
+            old_ctxs = getattr(old_buf, "_ccu_collective_ctxs", None)
+            if isinstance(old_ctxs, set):
+                old_ctxs.discard(ctx_key)
+            old_handles = getattr(old_buf, "_ccu_ctx_peer_handles", None)
+            if isinstance(old_handles, dict):
+                old_handles.pop(ctx_key, None)
         handles = self.exchange_tensor_handles(tensor, cache=True, collective_register=True, force_exchange=True)
         self._named_buffers[name] = (tensor, handles)
+        self._refresh_named_buffer_cache_safety()
         return handles
 
     def get_workspace(

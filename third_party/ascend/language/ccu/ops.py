@@ -48,12 +48,20 @@ _DEFAULT_AG_MM_OVERLAP_WORK_THRESHOLD = 50_000_000_000
 def _cached_row_slice(buf: torch.Tensor, r0: int, r1: int) -> torch.Tensor:
     """Return a persistent contiguous row-slice view cached on ``buf`` so collective peer handles stay warm."""
     ptr = int(buf.data_ptr())
+    col_ctxs = getattr(buf, "_ccu_collective_ctxs", None)
     cached = getattr(buf, "_ccu_row_slice", None)
     if cached is not None and cached[0] == ptr and cached[1] == r0 and cached[2] == r1:
-        return cached[3]
+        view = cached[3]
+        if isinstance(col_ctxs, set):
+            view_ctxs = getattr(view, "_ccu_collective_ctxs", None)
+            if not isinstance(view_ctxs, set):
+                setattr(view, "_ccu_collective_ctxs", set(col_ctxs))
+            else:
+                view_ctxs.update(col_ctxs)
+        return view
     view = buf[r0:r1]
-    if getattr(buf, "_ccu_is_collective_buf", False):
-        setattr(view, "_ccu_is_collective_buf", True)
+    if isinstance(col_ctxs, set):
+        setattr(view, "_ccu_collective_ctxs", set(col_ctxs))
     setattr(buf, "_ccu_row_slice", (ptr, r0, r1, view))
     return view
 

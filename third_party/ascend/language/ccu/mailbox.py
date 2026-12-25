@@ -54,6 +54,7 @@ _DESC_BASE_WORD = 8
 _DESC_STRIDE_WORDS = 4
 _READY_STRIDE_WORDS = 8  # 64 bytes per ready slot
 _ERR_RING_SLOTS = 64
+_ERR_GEN_BYTE_OFF = _ERR_RING_SLOTS * _READY_STRIDE_WORDS * 8
 _LAUNCH_STATUS_POOL_CAP = 256
 _READY_ERR_U64 = (1 << 64) - 1
 
@@ -299,23 +300,24 @@ def ccu_wait_slot_ready(
     expected_epoch,
     NUM_LOCAL_SLOTS: tl.constexpr,
 ):
-    """Spin-poll a 64B-aligned ready cacheline until ``>= expected_epoch`` or negative error sentinel.
+    """Spin-poll a 64B-aligned ready cacheline until ``>= expected_epoch`` or ``<= -expected_epoch``.
 
-    Returns the observed ``int64`` ready word (``>= expected_epoch`` on normal wakeup, or
-    ``READY_ERROR_SENTINEL = -1`` when a producer or peer rank aborted/timed out so device
-    waiters terminate promptly instead of spinning forever or consuming incomplete payloads).
+    Returns the observed ``int64`` ready word (``>= expected_epoch`` on normal wakeup, or a
+    generation-matched negative error sentinel ``<= -expected_epoch`` when the current or a newer
+    launch aborted/timed out). Stale negative error sentinels from earlier failed generations
+    (``-expected_epoch < cur < 0``) are ignored so reused stages wait cleanly for ``expected_epoch``.
     """
     lanes = tl.arange(0, 8)
     slot_base = (owner_rank * NUM_LOCAL_SLOTS + local_slot_idx) * 8
     cur = tl.sum(tl.where(lanes == 0, tl.load(stage_ready_ptr + slot_base + lanes), 0), axis=0)
-    while (cur >= 0) & (cur < expected_epoch):
+    while (cur > -expected_epoch) & (cur < expected_epoch):
         tl.debug_barrier()
         cur = tl.sum(tl.where(lanes == 0, tl.load(stage_ready_ptr + slot_base + lanes), 0), axis=0)
     return cur
 
 
 class _LaunchStatusRecord:
-    """Launch-owned status tracker isolating retained ``CcuWork`` instances across ring wraparound."""
+    """Ref-counted launch status tracker shared between ``_stage_status_owners`` and ``CcuWork``."""
 
     def __init__(
         self,
@@ -331,6 +333,7 @@ class _LaunchStatusRecord:
         self.spin_timeout_iters = spin_timeout_iters
         self.status_tensor = status_tensor
         self.pool_slot = pool_slot
+        self.refs = 1
         self.codes: list[int] | None = None
 
     def freeze_from_ctrl(self, mailbox: "CcuPipelinedMailbox", reset: bool = True) -> list[int]:
@@ -426,8 +429,8 @@ class CcuPipelinedMailbox:
 
         if num_chunks > 1 and int(num_local_slots) != 1:
             raise ValueError("chunked mode uses one logical put per peer, set num_local_slots=1")
-        if type(stages_per_launch) is not int or stages_per_launch < 1:
-            raise ValueError("stages_per_launch must be a positive integer")
+        if type(stages_per_launch) is not int or not 1 <= stages_per_launch <= 8:
+            raise ValueError("stages_per_launch must be an integer in [1, 8]")
         if num_chunks > 1 and stages_per_launch != 1:
             raise ValueError("stages_per_launch > 1 is only supported when num_chunks == 1")
         if int(spin_timeout_iters) < 1:
@@ -474,10 +477,11 @@ class CcuPipelinedMailbox:
             dtype=torch.int64,
             device=ctx.device,
         )
-        # Per-launch peer error propagation ring (64 x 64B cacheline slots) + per-CcuWork owned status pool
+        # Per-launch peer error propagation ring (64 x 64B cachelines + row 64 monotonic generation counter)
         self._err_ring_slots = _ERR_RING_SLOTS
-        self._peer_err_ring = torch.zeros((self._err_ring_slots, _READY_STRIDE_WORDS), dtype=torch.int64,
+        self._peer_err_ring = torch.zeros((self._err_ring_slots + 1, _READY_STRIDE_WORDS), dtype=torch.int64,
                                           device=ctx.device)
+        self._peer_err_ring[self._err_ring_slots, 0] = READY_ERROR_SENTINEL
         self._launch_status_pool = torch.zeros((_LAUNCH_STATUS_POOL_CAP, self.stages_per_launch), dtype=torch.int64,
                                                device=ctx.device)
         self._launch_status_base_ptr, _ = ctx.tensor_ptr_and_token(self._launch_status_pool)
@@ -594,25 +598,37 @@ class CcuPipelinedMailbox:
         rec = _LaunchStatusRecord(s0, self.stages_per_launch, tmo)
         rec.check_and_raise(self, reset_ctrl=reset)
 
-    def _acquire_launch_status_record(self, base_stage: int) -> tuple[_LaunchStatusRecord, int]:
+    def _decref_status_record(self, rec: _LaunchStatusRecord) -> None:
+        rec.refs -= 1
+        if rec.refs <= 0 and rec.pool_slot is not None:
+            slot, rec.pool_slot = rec.pool_slot, None
+            self._free_status_slots.append(slot)
+
+    def _acquire_launch_status_record(self, base_stage: int, *, add_work_ref: bool) -> tuple[_LaunchStatusRecord, int]:
         pool = getattr(self, "_launch_status_pool", None)
         tmo = getattr(self, "spin_timeout_iters", 50_000_000)
         owners = getattr(self, "_stage_status_owners", None)
         if owners is None:
             owners = {}
             self._stage_status_owners = owners
+        prev = owners.get(base_stage)
         if pool is None:
-            prev = owners.get(base_stage)
             if prev is not None and prev.codes is None:
                 prev.freeze_from_ctrl(self, reset=True)
             rec = _LaunchStatusRecord(base_stage, self.stages_per_launch, tmo)
+            if add_work_ref:
+                rec.refs += 1
             owners[base_stage] = rec
             return rec, 0
 
+        if prev is not None:
+            self._decref_status_record(prev)
+
+        # Do NOT reset `row` on caller_stream here: CCU unconditionally writes every substage word
+        # of `status_out_ptr` on `ccu_stream`, avoiding any asynchronous caller-stream zeroing race.
         if self._free_status_slots:
             slot = self._free_status_slots.pop()
             row = pool[slot]
-            row.zero_()
             ptr = self._launch_status_base_ptr + slot * self.stages_per_launch * 8
             rec = _LaunchStatusRecord(
                 base_stage,
@@ -633,13 +649,10 @@ class CcuPipelinedMailbox:
                 status_tensor=extra,
                 pool_slot=None,
             )
+        if add_work_ref:
+            rec.refs += 1
         owners[base_stage] = rec
         return rec, ptr
-
-    def _release_launch_status_record(self, rec: _LaunchStatusRecord) -> None:
-        if rec.pool_slot is not None:
-            slot, rec.pool_slot = rec.pool_slot, None
-            self._free_status_slots.append(slot)
 
     def _launch_args(self, s: int) -> tuple[int, ...]:
         stage_ctrl_ptr = self.ctrl_base_ptr + s * self.ctrl_stage_words * 8
@@ -676,7 +689,7 @@ class CcuPipelinedMailbox:
                              f"{self.stages_per_launch} exceeds num_stages={self.num_stages}; "
                              f"require (stage % num_stages) + stages_per_launch <= num_stages")
 
-        rec, status_out_ptr = self._acquire_launch_status_record(s)
+        rec, status_out_ptr = self._acquire_launch_status_record(s, add_work_ref=bool(record_event))
         if hasattr(self, "_err_meta_ptr"):
             seq = self._launch_seq
             self._launch_seq = seq + 1
@@ -704,14 +717,13 @@ class CcuPipelinedMailbox:
             def _rel() -> None:
                 if orig_rel is not None:
                     orig_rel()
-                self._release_launch_status_record(rec)
+                self._decref_status_record(rec)
 
             work._release_cb = _rel
             return work
 
         self.ctx.launch(self._kernel_handle, stage_args, flush_host_queue=flush_host_queue)
         if not record_event:
-            self._release_launch_status_record(rec)
             return None
         ev, ptr = self.ctx._acquire_event_pair()
         ev.record(self.ctx.ccu_stream)
@@ -721,7 +733,7 @@ class CcuPipelinedMailbox:
         def _rel2() -> None:
             if orig_rel2 is not None:
                 orig_rel2()
-            self._release_launch_status_record(rec)
+            self._decref_status_record(rec)
 
         work._release_cb = _rel2
         return work
@@ -810,8 +822,12 @@ class CcuPipelinedMailbox:
             v_eptr = b.var(0)
             v_tmp = b.var(0)
             v_zero = b.var(0)
+            zeros2 = b.block_vars(2)
+            for z_v in zeros2:
+                b.assign_imm(z_v, 0)
             v_two = b.var(STATUS_TIMEOUT)
             v_neg_one = b.var(_READY_ERR_U64)
+            v_err_sent = b.var(_READY_ERR_U64)
             v_spin_flag = b.var(0)
             v_spin_cnt = b.var(0)
             v_spin_one = b.var(1)
@@ -824,8 +840,19 @@ class CcuPipelinedMailbox:
                           (stages_per_launch > 1 and publish_ready) else 0)
 
             if track_peer_status:
-                b.add(my_err_base, clr_err_off, dst_var=v_tmp)
-                b.store_gm(v_tmp, v_zero, 1)
+                for sub_c in range(stages_per_launch):
+                    b.assign_imm(v_off, sub_c * 8)
+                    b.add(clr_err_off, v_off, dst_var=v_tmp)
+                    b.add(my_err_base, v_tmp, dst_var=v_tmp)
+                    b.store_gm(v_tmp, v_zero, 1)
+                # Monotonic negative generation counter (-1, -2, -3, ...) in row 64 so reused stages ignore old errors
+                b.assign_imm(v_off, _ERR_GEN_BYTE_OFF)
+                b.add(my_err_base, v_off, dst_var=v_tmp)
+                b.load_gm(v_tmp, v_dptr, 1)
+                with b.if_block(v_dptr, 0, CCU_COND_NE, label="mb_ld_gen"):
+                    b.assign_var(v_err_sent, v_dptr)
+                    b.add(v_dptr, v_neg_one, dst_var=v_dptr)
+                    b.store_gm(v_tmp, v_dptr, 1)
 
             def _spin_wait_reused(ptr_var: int, sub_idx: int, tag: str):
                 b.assign_imm(v_spin_flag, 0)
@@ -862,9 +889,18 @@ class CcuPipelinedMailbox:
                         b.add(ptr_var, v_off, dst_var=v_tmp)
                         b.store_gm(v_tmp, v_two, 1)
 
+                # Scrub all staged descriptor lengths on local failure so reusing this stage cannot replay cancelled puts
+                with b.if_block(v_sub_ok, 0, CCU_COND_EQ, label=f"mb_dsc_{tag}"):
+                    for slice_id in range(num_slices):
+                        b.assign_imm(v_off, (_DESC_BASE_WORD + slice_id * _DESC_STRIDE_WORDS + 2) * 8)
+                        b.add(ptr_var, v_off, dst_var=v_dptr)
+                        b.store_gm(v_dptr, zeros2[0], 2)
+
                 if track_peer_status and n_peers > 0:
                     with b.if_block(v_sub_ok, 0, CCU_COND_EQ, label=f"mb_perr_{tag}"):
-                        b.add(my_err_base, cur_err_off, dst_var=v_tmp)
+                        b.assign_imm(v_off, sub_idx * 8)
+                        b.add(cur_err_off, v_off, dst_var=v_eptr)
+                        b.add(my_err_base, v_eptr, dst_var=v_tmp)
                         b.store_gm(v_tmp, v_sub_errs[sub_idx], 1)
                         b.set_addr(la_err, v_tmp)
                         for w_start in range(0, n_peers, sig_wave_cap):
@@ -877,7 +913,7 @@ class CcuPipelinedMailbox:
                                 b.assign_imm(v_off, pi * 16)
                                 b.add(err_meta_ptr, v_off, dst_var=v_dptr)
                                 b.load_gm(v_dptr, err_meta_blk[0], 2)
-                                b.add(err_meta_blk[0], cur_err_off, dst_var=v_dptr)
+                                b.add(err_meta_blk[0], v_eptr, dst_var=v_dptr)
                                 b.set_addr(ra_err, v_dptr, err_meta_blk[1])
                                 err_masks[gi] |= b.write_mem(chs0[pi], ra_err, la_err, v_eight, evs_err[gi], bit)
                             for gi, mask in enumerate(err_masks):
@@ -966,13 +1002,13 @@ class CcuPipelinedMailbox:
 
                     if publish_ready and n_peers > 0:
                         cur_sigs = evs_sig_pair[sub & 1] if stages_per_launch > 1 else evs_sig_pair[0]
-                        # On local failure/timeout, overwrite local ready cachelines with READY_ERROR_SENTINEL (-1)
-                        # so remote @triton.jit waiters observe a terminal error instead of spinning forever.
+                        # On local failure/timeout, overwrite local ready cachelines with generation-tracked negative
+                        # error sentinel so remote @triton.jit waiters exit promptly without poisoning reused stages.
                         with b.if_block(v_sub_ok, 0, CCU_COND_EQ, label=f"mb_sigerr_{sub}"):
                             for slot_i in range(num_slots):
                                 b.assign_imm(v_off, (ready_base_word + slot_i * _READY_STRIDE_WORDS) * 8)
                                 b.add(a_ctrl_ptr, v_off, dst_var=v_tmp)
-                                b.store_gm(v_tmp, v_neg_one, 1)
+                                b.store_gm(v_tmp, v_err_sent, 1)
 
                         b.assign_imm(v_off, ready_base_word * 8)
                         b.add(a_ctrl_ptr, v_off, dst_var=v_eptr)
@@ -1002,15 +1038,16 @@ class CcuPipelinedMailbox:
                 for ev_h, msk in prev_sig_saved:
                     b.wait_event(ev_h, msk)
 
-            if sync_on_complete:
+            if sync_on_complete or (track_peer_status and n_peers > 0):
                 b.barrier_all(chs0, slot=CCU_NOTIFY_DONE)
 
             if track_peer_status:
                 v_peer_err = b.var(0)
-                b.add(my_err_base, cur_err_off, dst_var=v_tmp)
-                b.load_gm(v_tmp, v_peer_err, 1)
                 for sub in range(stages_per_launch):
                     b.assign_imm(v_off, sub * 8)
+                    b.add(cur_err_off, v_off, dst_var=v_tmp)
+                    b.add(my_err_base, v_tmp, dst_var=v_tmp)
+                    b.load_gm(v_tmp, v_peer_err, 1)
                     b.add(status_out_ptr, v_off, dst_var=v_dptr)
                     with b.if_block(v_sub_errs[sub], 0, CCU_COND_NE, label=f"mb_st_loc_{sub}"):
                         b.store_gm(v_dptr, v_sub_errs[sub], 1)
@@ -1055,6 +1092,7 @@ class CcuPipelinedMailbox:
             offset, ptr, epoch = b.var(0), b.var(0), b.var(0)
             v_two = b.var(STATUS_TIMEOUT)
             v_neg_one = b.var(_READY_ERR_U64)
+            v_err_sent = b.var(_READY_ERR_U64)
             v_local_ok = b.var(1)
             v_local_err = b.var(0)
             v_any_err = b.var(0)
@@ -1072,6 +1110,16 @@ class CcuPipelinedMailbox:
             b.assign_imm(offset, ready_base_word * 8)
             b.add(ctrl, offset, dst_var=ptr)
             b.load_gm(ptr, epoch)
+
+            if track_peer_status:
+                b.assign_imm(offset, _ERR_GEN_BYTE_OFF)
+                b.add(my_err_base, offset, dst_var=ptr)
+                b.load_gm(ptr, v_any_err, 1)
+                with b.if_block(v_any_err, 0, CCU_COND_NE, label="chk_ld_gen"):
+                    b.assign_var(v_err_sent, v_any_err)
+                    b.add(v_any_err, v_neg_one, dst_var=v_any_err)
+                    b.store_gm(ptr, v_any_err, 1)
+                b.assign_imm(v_any_err, 0)
 
             b.assign_imm(offset, _STATUS_WORD * 8)
             b.add(ctrl, offset, dst_var=ptr)
@@ -1131,6 +1179,10 @@ class CcuPipelinedMailbox:
                     b.assign_imm(offset, 16)
                     b.add(ptr, offset, dst_var=ptr)
                     b.store_gm(ptr, zeros[0], 2)
+                with b.if_block(v_local_ok, 0, CCU_COND_EQ, label=f"chk_clr_{i}"):
+                    b.assign_imm(offset, (_DESC_BASE_WORD + i * _DESC_STRIDE_WORDS + 2) * 8)
+                    b.add(ctrl, offset, dst_var=ptr)
+                    b.store_gm(ptr, zeros[0], 2)
                 routes.append((b.local_addr(src_token), b.remote_addr(dst_token), sp, dp, step, tail))
 
             def _publish_chunk_ready(chunk: int) -> None:
@@ -1143,7 +1195,7 @@ class CcuPipelinedMailbox:
                     with b.if_block(v_any_err, 0, CCU_COND_EQ, label=f"chunk_rdy_{chunk}"):
                         b.store_gm(ptr, epoch, 1)
                     with b.if_block(v_any_err, 0, CCU_COND_NE, label=f"chunk_err_{chunk}"):
-                        b.store_gm(ptr, v_neg_one, 1)
+                        b.store_gm(ptr, v_err_sent, 1)
                 else:
                     with b.if_block(v_local_ok, 1, CCU_COND_EQ, label=f"chunk_rdy_{chunk}"):
                         b.assign_imm(offset, chunk * _READY_STRIDE_WORDS * 8)

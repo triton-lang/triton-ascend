@@ -253,6 +253,7 @@ class LoadGM2L1Mode(Enum):
     """Supported GM-to-L1 transfer modes."""
 
     ENABLE_ND2NZ = "enable_nd2nz"
+    ENABLE_DN2NZ = "enable_dn2nz"
 
 
 @dataclass(frozen=True)
@@ -261,7 +262,8 @@ class LoadGM2L1Params:
 
     :param l2_cache_ctrl: Compile-time MTE2 cache mode from 0 to 4. ``None`` omits the attribute, selecting mode 0.
     :type l2_cache_ctrl: int or None
-    :param mode: Compile-time GM-to-L1 transfer mode. Only ND-to-NZ is supported.
+    :param mode: Select ``ENABLE_ND2NZ`` (default) or ``ENABLE_DN2NZ`` for NCHW input.
+        DN2NZ requires ``l2_cache_ctrl=None`` (fixed cache mode 0).
     :type mode: LoadGM2L1Mode
     """
     l2_cache_ctrl: int = None
@@ -548,10 +550,32 @@ def store_ub_to_gm(src, dst, params=None, _semantic=None):
     _semantic.builder.create_tla_store(src.handle, dst.handle, None if policy is None else policy.value)
 
 
+def _check_dn2nz(src, dst):
+    if src.dtype != dst.dtype or src.dtype not in (float16, bfloat16, float32):
+        raise TypeError("DN2NZ requires matching float16, bfloat16 or float32 types")
+    if len(src.shape) != 4 or len(dst.shape) != 5:
+        raise ValueError("DN2NZ requires a rank-4 NCHW source and a rank-5 NC1HWC0 destination")
+    for view in (src, dst):
+        if None in view.shape or view.strides != _row_major_strides(view.shape):
+            raise ValueError("DN2NZ requires static contiguous NCHW and NC1HWC0 views")
+    n, c, h, w = src.shape
+    c0 = 256 // src.dtype.primitive_bitwidth
+    c1 = (c + c0 - 1) // c0
+    _compatible_shape(dst.shape, (n, c1, h, w, c0), "DN2NZ")
+    if n > 4095 or h * w > 16384 or c1 * h * w > 65535:
+        raise ValueError("DN2NZ tile exceeds the hardware matrix count, spatial size or destination stride limit")
+
+
 @experimental(when=lambda src, dst, *args, **kwargs: _is_fp8_buffer(src) or _is_fp8_buffer(dst), feature="FP8")
 @builtin
 def load_gm_to_l1(src, dst, params=None, _semantic=None):
-    """Loads GM data into L1 with ND-to-NZ conversion using ``hivm.hir.nd2nz``.
+    """Loads GM data into L1 with ND-to-NZ (default) or DN-to-NZ conversion.
+
+    With ``mode=tla.LoadGM2L1Mode.ENABLE_DN2NZ``, use static contiguous
+    NCHW and NC1HWC0 views with matching float16, bfloat16 or float32 types.
+    For ``(N, C, H, W)`` the destination is ``(N, ceil(C/C0), H, W, C0)``,
+    where C0 occupies 32 bytes. One group is used and tail channels are
+    zero-filled. GM offsets are allowed. The layouts below describe ND2NZ.
 
     :param src: GM source in ND layout with a contiguous last dimension.
         On Ascend950, source and destination use matching float16,
@@ -576,15 +600,19 @@ def load_gm_to_l1(src, dst, params=None, _semantic=None):
         backend checks dtype and layout alignment.
     """
     _route(src, dst, (("gm", "l1"), ))
-    if (_is_fp8_buffer(src) or _is_fp8_buffer(dst)) and (len(dst.shape) != 4 or dst.shape[-1] != 32):
-        raise ValueError("tla.load_gm_to_l1 FP8 requires a 4-D NZ destination with last dimension 32")
     p = _params(params, LoadGM2L1Params)
     mode = _unwrap_if_constexpr(p.mode)
     if not isinstance(mode, LoadGM2L1Mode):
         raise TypeError("mode must be a compile-time LoadGM2L1Mode")
-    if mode is not LoadGM2L1Mode.ENABLE_ND2NZ:
-        raise ValueError("unsupported GM-to-L1 transfer mode")
     cache = _unwrap_if_constexpr(p.l2_cache_ctrl)
+    if mode is LoadGM2L1Mode.ENABLE_DN2NZ:
+        if cache is not None:
+            raise ValueError("DN2NZ does not support l2_cache_ctrl")
+        _check_dn2nz(src, dst)
+        _semantic.builder.create_tla_dn2nz(src.handle, dst.handle)
+        return
+    if (_is_fp8_buffer(src) or _is_fp8_buffer(dst)) and (len(dst.shape) != 4 or dst.shape[-1] != 32):
+        raise ValueError("tla.load_gm_to_l1 FP8 requires a 4-D NZ destination with last dimension 32")
     attrs = {}
     if cache is not None:
         if type(cache) is not int:

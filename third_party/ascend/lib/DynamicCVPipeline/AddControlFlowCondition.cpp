@@ -398,6 +398,7 @@ void AddControlFlowConditionPass::runOnOperation() {
       "_swa_bwd_dq_kernel",
       "chunk_oja_bwd_kernel_dhu_blockdim64",
       "chunk_oja2_bwd_kernel_kkt",
+      "parallel_nsa_compression_bwd_kernel_dkv",
       "chunk_oja_fwd_kernel_h_blockdim64"};
   // The normal preload scheme is enabled for every kernel that is not
   // blacklisted. The cross core pattern is still analyzed and reported, but

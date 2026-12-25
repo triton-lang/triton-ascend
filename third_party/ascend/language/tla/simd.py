@@ -31,6 +31,7 @@ API                           AVE op
 ``pld`` / ``pst``              i1 load/store with explicit predicate density
 ``vgather`` / ``vld``          ``ave.hir.vgather`` (16/32-bit elements)
 ``vunpack``                   ``ave.hir.vextui`` / ``ave.hir.vextsi``
+``vcvt`` (int narrowing)      ``ave.hir.vtrunci``
 ``vextf``                     ``ave.hir.vextf``
 ``vintlv``                    ``ave.hir.vintlv``
 ``vbitcast``                  ``vector.bitcast``
@@ -45,6 +46,7 @@ API                           AVE op
 ``vabsdif`` / ``vexpdif``     ``ave.hir.vabs_diff`` / ``ave.hir.vexpdif``
 ``vdup`` / ``vdups``          ``ave.hir.broadcast`` (masked ``vdups``)
 ``vdupv``                     ``ave.hir.vector_broadcast`` (lowest/highest lane)
+``vci``                       ``ave.hir.vci`` (ascending or reversed indices)
 ``ppack`` / ``punpack``        ``ave.hir.preg.pack`` / ``ave.hir.preg.unpack``
 ``pintlv`` / ``pdintlv``       ``ave.hir.preg.interleave`` / ``ave.hir.preg.deinterleave``
 ``vselr``                     ``ave.hir.vselr`` (bitwise register gather)
@@ -97,7 +99,7 @@ import enum
 
 import triton.language as tl
 from .core import buffer, buffer_access, vector, vector_type
-from triton.language.core import builtin, tensor, _unwrap_if_constexpr
+from triton.language.core import builtin, int32, tensor, _unwrap_if_constexpr
 
 from . import simd_semantic as ss
 
@@ -404,6 +406,12 @@ _POS_HIGHEST_ALIASES = ("POS_HIGHEST", "HIGHEST")
 # MLIR element types are signless, so the frontend must select the unsigned AVE
 # op / cast attribute itself.
 _OP_ELEM_SUPPORT = {
+    "vci": {
+        "float": ("f16", "f32"),
+        "signed": ("i8", "i16", "i32"),
+        "unsigned": (),
+        "hint": "i8/i16/i32/f16/f32",
+    },
     # VFDivOp: f16/f32 lower to the VdivSX intrinsic.  HIVMAVEToStandard
     # forces 16/32-bit integer VFDivOp to the library wrappers
     # _mlir_ciface_vdiv_{int,uint}{16,32}_t (not to VdivS/VdivU intrinsics),
@@ -2796,27 +2804,46 @@ def pset(elem_width: tl.constexpr, dist: tl.constexpr = PAT.ALL, _semantic=None)
     return vector(handle, ty)
 
 
+def _check_integer_conversion_part(op, src_tag, out_tag, part, pp):
+    if pp not in ("pp0", "pp1", "pp2", "pp3"):
+        raise ValueError(f"{op} pp must be pp0/pp1/pp2/pp3")
+    if {src_tag, out_tag} == {"i8", "i32"}:
+        if part != PART.EVEN:
+            raise ValueError(f"{op} between 8 and 32 bits selects lanes with pp only")
+    elif pp != "pp0":
+        raise ValueError(f"{op} pp is only available between 8 and 32 bits")
+    elif "i64" in (src_tag, out_tag) and part != PART.EVEN:
+        raise ValueError(f"{op} between 32 and 64 bits requires PART.EVEN")
+
+
+def _zero_inactive(value, mask, _semantic):
+    zero = vxor(value, value, _semantic=_semantic)
+    return vsel(mask, value, zero, _semantic=_semantic)
+
+
 @builtin
 def vunpack(src: vector, target_dtype, mask=None, part=PART.EVEN, pp="pp0", signed=False, mode=MODE.ZEROING,
             _semantic=None) -> vector:
     """Widen selected integer lanes to a full register through AVE extension.
 
-    Supports 8->16, 16->32 and 8->32 bit registers. For factor-two widening,
+    For 8->16 and 16->32 bit registers,
     EVEN/ODD selects src[0::2]/src[1::2]. For 8->32, ppN selects src[N::4]
-    and part must remain EVEN. Contiguous LOWER/HIGHER halves and 32->64
-    widening are not supported. ``signed`` chooses sign or zero extension
+    and part must remain EVEN. 32->64 widens all 64 lanes into two registers
+    and requires the default EVEN and pp0. ``signed`` chooses sign or zero extension
     independently of the source and result integer dtype signedness.
 
     The mask describes output lanes. Both modes produce zero inactive
     results; preserve an old destination with an explicit vsel. Extension
-    uses an all-true source predicate, followed by a select only when an
-    output mask is supplied.
+    uses an all-true source predicate. With a mask, select on the 32-bit
+    input for 32->64 and on the result for all other conversions.
     """
     _require_vector(src, "src")
     target_dtype = _unwrap_if_constexpr(target_dtype)
+    if not isinstance(target_dtype, tl.dtype):
+        raise TypeError("vunpack target_dtype must be a tl.dtype")
     src_tag, out_tag = _elem_tag(src.dtype), _elem_tag(target_dtype)
-    if (src_tag, out_tag) not in (("i8", "i16"), ("i16", "i32"), ("i8", "i32")):
-        raise ValueError("vunpack supports integer 8->16, 16->32 and 8->32 conversions")
+    if (src_tag, out_tag) not in (("i8", "i16"), ("i16", "i32"), ("i8", "i32"), ("i32", "i64")):
+        raise ValueError("vunpack supports integer 8->16, 16->32, 8->32 and 32->64 conversions")
     if src.type.lanes != _lanes_for(src_tag):
         raise ValueError("vunpack requires a full source register")
     signed = _unwrap_if_constexpr(signed)
@@ -2824,29 +2851,63 @@ def vunpack(src: vector, target_dtype, mask=None, part=PART.EVEN, pp="pp0", sign
         raise ValueError("vunpack signed must be a compile-time bool")
     part = ss.check_part(_unwrap_if_constexpr(part))
     pp = _unwrap_if_constexpr(pp)
-    if pp not in ("pp0", "pp1", "pp2", "pp3"):
-        raise ValueError("vunpack pp must be pp0/pp1/pp2/pp3")
-    if out_tag == "i32" and src_tag == "i8":
-        if part != PART.EVEN:
-            raise ValueError("8->32 vunpack selects lanes with pp, not part")
-    elif pp != "pp0":
-        raise ValueError("factor-two vunpack selects lanes with part, not pp")
+    _check_integer_conversion_part("vunpack", src_tag, out_tag, part, pp)
     _check_mode(mode)
     lanes = _lanes_for(out_tag)
     mask = _unwrap_if_constexpr(mask)
     if mask is not None:
         _check_mask(mask, lanes)
+        if out_tag == "i64":
+            # Both sides have 64 lanes. The library cast ignores its predicate.
+            src = _zero_inactive(src, mask, _semantic)
     handle = _semantic.builder.create_simd_vunpack(src.handle, out_tag, part, pp, signed)
     result = vector(handle, vector_type(lanes, target_dtype))
-    if mask is not None:
-        zero = vxor(result, result, _semantic=_semantic)
-        result = vsel(mask, result, zero, _semantic=_semantic)
+    if mask is not None and out_tag != "i64":
+        result = _zero_inactive(result, mask, _semantic)
+    return result
+
+
+def _narrow_integer(src, target_dtype, mask, part, pp, sat, rounding, _semantic):
+    src_tag, out_tag = _elem_tag(src.dtype), _elem_tag(target_dtype)
+    if (src_tag, out_tag) not in (("i16", "i8"), ("i32", "i8"), ("i32", "i16"), ("i64", "i32")):
+        raise ValueError("integer vcvt supports 16->8, 32->8, 32->16 and 64->32; use vunpack for widening")
+    if src.type.lanes != _lanes_for(src_tag):
+        raise ValueError("integer vcvt requires a full source register")
+    if rounding != ROUND.R:
+        raise ValueError("integer vcvt has no rounding mode; leave round at ROUND.R")
+    if type(sat) is not bool:
+        raise ValueError("integer vcvt sat must be a compile-time bool")
+    _check_integer_conversion_part("vcvt", src_tag, out_tag, part, pp)
+    predicate = _resolve_mask(mask, src.type.lanes, _semantic)
+    src_unsigned = _is_unsigned(src.dtype)
+    dst_unsigned = _is_unsigned(target_dtype)
+    if sat and target_dtype == tl.int8:
+        # VCVTII has only u8 destinations. Clamp in the source domain, then
+        # keep the low byte so that negative values retain their sign bit.
+        if not src_unsigned:
+            src = vmaxs(src, -128, _semantic=_semantic)
+        src = vmins(src, 127, _semantic=_semantic)
+    if src_tag != "i64" and (not sat or (target_dtype == tl.int8 and not src_unsigned)):
+        # CTRL[60] can force saturation even for sat=False. Present the low
+        # bits as a value in the unsigned destination range without modifying
+        # kernel-wide control state. The 64->32 library already extracts them.
+        low = vdup((1 << _ELEM_SPECS[out_tag]) - 1, src.dtype, _semantic=_semantic)
+        src = vand(src, low, _semantic=_semantic)
+        if out_tag == "i16":
+            dst_unsigned = True
+    uni = ("ui" if src_unsigned else "si") + "2" + ("ui" if dst_unsigned else "si")
+    handle = _semantic.builder.create_simd_vtrunci(src.handle, predicate.handle, out_tag, part, pp, sat, uni)
+    result = vector(handle, vector_type(_lanes_for(out_tag), target_dtype))
+    if src_tag == "i64" and mask is not None:
+        # The 64->32 library cast can discard its mask, but preserves lane order.
+        result = _zero_inactive(result, mask, _semantic)
     return result
 
 
 @builtin
 def vcvt(src: vector, target_dtype, mask: vector = None, round: tl.constexpr = ROUND.R, sat: tl.constexpr = True,
-         part: tl.constexpr = PART.EVEN, mode: tl.constexpr = MODE.ZEROING, _semantic=None) -> vector:
+         part: tl.constexpr = PART.EVEN, mode: tl.constexpr = MODE.ZEROING, pp: tl.constexpr = "pp0",
+         _semantic=None) -> vector:
     """
     Elementwise dtype conversion selected by the source/target dtypes:
 
@@ -2857,7 +2918,12 @@ def vcvt(src: vector, target_dtype, mask: vector = None, round: tl.constexpr = R
     * fp -> int: ``ave.hir.vcastf``-family (``f2s``/``f2u`` by signedness,
       with ``round`` and ``sat``)
 
-    The lane count always follows ``total_bits / out_bits``.  The predicate
+    * integer narrowing: ``ave.hir.vtrunci``. For 16->8 and 32->16 write
+      lane ``2*i + part`` (EVEN=0, ODD=1). For 32->8 write ``4*i + pp``.
+      For 64->32 convert all 64 lanes in order, with the default selectors.
+      Unselected and masked lanes are zero. Integer inputs must fill a register.
+
+    Floating-point conversions follow ``total_bits / out_bits``. The predicate
     granularity follows the **source** element in both directions (measured on
     Ascend950PR): ``f16 -> f32`` takes the f16 register's 128-lane ``b16``
     mask and gates the source lane each output reads, while ``f32 -> f16``
@@ -2868,15 +2934,17 @@ def vcvt(src: vector, target_dtype, mask: vector = None, round: tl.constexpr = R
 
     :param src: source vector register
     :param target_dtype: destination element dtype
-    :param mask: predicate register over the narrower element's lanes;
+    :param mask: predicate register over the source lanes;
         defaults to an all-true mask
-    :param round: :class:`ROUND` rounding mode (fp -> int and narrowing)
-    :param sat: saturate on fp -> int conversion
+    :param round: :class:`ROUND` rounding mode. Integer narrowing requires ``ROUND.R``.
+    :param sat: for integer narrowing, clamp to the target range if True,
+        keep the low bits otherwise. Also applies to fp -> int.
+    :param pp: for integer 32->8, pp0/pp1/pp2/pp3 with part EVEN
     :param part: :class:`PART` sub-register selector for width changes
     :param mode: only ``MODE.ZEROING`` is supported.  The result dtype
         differs from every operand, so no merge source exists and
-        ``MODE.MERGING`` raises; compose ``vsel(mask, vcvt(...), keep)``
-        explicitly instead.
+        ``MODE.MERGING`` raises. To preserve other lanes, use an explicit
+        ``vsel`` with a predicate matching the output layout.
     """
     _require_vector(src, "src")
     src_tag = _elem_tag(src.dtype)
@@ -2888,7 +2956,16 @@ def vcvt(src: vector, target_dtype, mask: vector = None, round: tl.constexpr = R
     if round_s not in _ROUND_MODES:
         raise ValueError(f"unknown round mode {round!r}; expected one of {sorted(_ROUND_MODES)}")
     part_s = ss.check_part(_unwrap_if_constexpr(part))
-    sat_b = bool(_unwrap_if_constexpr(sat))
+    pp = _unwrap_if_constexpr(pp)
+    sat = _unwrap_if_constexpr(sat)
+    if src_tag not in _FLOAT_TAGS and out_tag not in _FLOAT_TAGS:
+        target_dtype = _unwrap_if_constexpr(target_dtype)
+        if not isinstance(target_dtype, tl.dtype):
+            raise TypeError("integer vcvt target_dtype must be a tl.dtype")
+        return _narrow_integer(src, target_dtype, _unwrap_if_constexpr(mask), part_s, pp, sat, round_s, _semantic)
+    if pp != "pp0":
+        raise ValueError("vcvt pp is only available for integer 32->8")
+    sat_b = bool(sat)
     src_bits = _ELEM_SPECS[src_tag]
     out_bits = _ELEM_SPECS[out_tag]
     out_lanes = src.shape[0] * src_bits // out_bits
@@ -2902,10 +2979,8 @@ def vcvt(src: vector, target_dtype, mask: vector = None, round: tl.constexpr = R
         kind = "truncf" if out_bits < src_bits else "extf"
     elif not src_float and out_float:
         kind = "u2f" if _is_unsigned(src.dtype) else "s2f"
-    elif src_float and not out_float:
-        kind = "f2u" if out_unsigned else "f2s"
     else:
-        raise ValueError("vcvt between two integer dtypes is not supported; use vbitcast")
+        kind = "f2u" if out_unsigned else "f2s"
     lanes = src.type.lanes
     mask = _resolve_mask(mask, lanes, _semantic)
     handle = _semantic.builder.create_simd_vcvt(kind, src.handle, mask.handle, out_tag, part_s, round_s, sat_b,
@@ -3015,11 +3090,24 @@ def vsstb(src, dst, stride, mask=None, update=False, _semantic=None):
 
 
 @builtin
-def vmod(lhs, rhs, _semantic=None) -> vector:
+def vmod(lhs, rhs, mask=None, _semantic=None) -> vector:
     """
-    Elementwise integer modulo (``ave.hir.vmod``) under an all-true mask.
+    Compute signed integer remainders (``ave.hir.vmod``).
+
+    The quotient is truncated toward zero, so the remainder of -10
+    divided by 3 is -1. Inactive lanes return zero.
+
+    :param lhs: Dividend vector with 128 int16, 64 int32 or 64 int64 lanes.
+    :param rhs: Divisor vector with the same dtype and lane count as
+        ``lhs``. Active divisors must be nonzero.
+    :param mask: Optional predicate with one ``i1`` per lane. By default
+        all lanes are active.
+    :return: Remainder vector with the same type as ``lhs``.
     """
-    return _binary("mod", lhs, rhs, _semantic)
+    _require_vector(lhs, "lhs")
+    if lhs.dtype not in (tl.int16, tl.int32, tl.int64) or lhs.type.lanes != _lanes_for(_elem_tag(lhs.dtype)):
+        raise ValueError("vmod requires 128 int16, 64 int32 or 64 int64 lanes")
+    return _binary("mod", lhs, rhs, _semantic, mask=_unwrap_if_constexpr(mask))
 
 
 @builtin
@@ -3417,29 +3505,38 @@ def vreduce_min(regs, _semantic=None) -> vector:
 
 
 @builtin
-def vci(base, _semantic=None) -> vector:
+def vci(base, dtype=int32, reverse=False, _semantic=None) -> vector:
     """
-    Lane-index register: lane ``i`` holds ``base + i`` (``ave.hir.vci``).
+    Generate one full register of consecutive values with ``ave.hir.vci``.
+    For ``N = 2048 // dtype.primitive_bitwidth``, lane ``i`` holds
+    ``base + i`` or, with ``reverse=True``, ``base + (N - 1 - i)``.
+    Integer results wrap on overflow. Floating-point results are rounded
+    to the selected format and can repeat.
 
-    The AVE VCI lowering supports i8/i16/i32/f16/f32 element widths; this
-    interface fixes the element type to i32 with 64 lanes (2048 bits).  The
-    ``base`` is either a Python int / constexpr (lowered to an ``arith.constant
-    i32``) or a scalar i32 tensor (e.g. ``tl.program_id(0) * 64``).
-
-    :param base: starting index for lane 0
+    :param base: compile-time number or a scalar tensor of exactly ``dtype``.
+        Integer registers require an in-range integer base.
+    :param dtype: ``tl.int8``, ``tl.int16``, ``tl.int32`` (default),
+        ``tl.float16`` or ``tl.float32``.
+    :param reverse: compile-time bool selecting the reversed sequence.
     """
+    dtype = _unwrap_if_constexpr(dtype)
+    if not isinstance(dtype, tl.dtype):
+        raise ValueError("vci dtype must be a tl.dtype")
+    tag = _elem_tag(dtype)
+    _require_elem_support("vci", tag, _is_unsigned(dtype))
+    reverse = _unwrap_if_constexpr(reverse)
+    if type(reverse) is not bool:
+        raise TypeError("vci reverse must be a compile-time bool")
     base = _unwrap_if_constexpr(base)
     if isinstance(base, tensor):
-        if base.type.is_block() or base.dtype != tl.int32:
-            raise TypeError("vci base must be a scalar int32")
-        base_handle = base.handle
-    else:
-        if type(base) is not int or not -(2**31) <= base < 2**31:
-            raise ValueError("vci base must be a compile-time int32 or scalar int32 tensor")
-        base_handle = _semantic.builder.create_simd_scalar("i32", float(base))
-    lanes = _lanes_for("i32")
-    handle = _semantic.builder.create_simd_vci(base_handle, "i32", lanes, False)
-    return vector(handle, vector_type(lanes, tl.int32))
+        if base.type.is_block() or base.dtype != dtype:
+            raise TypeError(f"vci base must be a scalar {dtype}")
+    elif type(base) is not int and not (dtype.is_floating() and type(base) is float):
+        raise ValueError(f"vci base must be a compile-time {dtype} or scalar {dtype} tensor")
+    base_handle = _make_scalar(base, dtype, tag, "vci", _semantic)
+    lanes = _lanes_for(tag)
+    handle = _semantic.builder.create_simd_vci(base_handle, tag, lanes, reverse)
+    return vector(handle, vector_type(lanes, dtype))
 
 
 @builtin

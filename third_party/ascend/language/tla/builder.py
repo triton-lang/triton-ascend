@@ -133,6 +133,7 @@ def setup_unified_builder(main_builder, ascend_builder):
         'create_simd_vsplat',
         'create_simd_vdup',
         'create_simd_vcvt',
+        'create_simd_vtrunci',
         'create_simd_vpack',
         'create_simd_pred_pack',
         'create_simd_pred_interleave',

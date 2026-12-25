@@ -179,6 +179,9 @@ class _Recorder:
     def create_simd_vunpack(self, *args):
         return self._record("vunpack", *args)
 
+    def create_simd_vci(self, index, elem_tag, lanes, reverse):
+        return self._record("vci", index, elem_tag, lanes, reverse)
+
 
 class _Semantic:
 
@@ -631,6 +634,44 @@ def test_phase1_extended_ops_use_expected_builder_calls():
             call(_Semantic())
 
 
+def test_vci_default_and_float_literal():
+    sem = _Semantic()
+    result = simd.vci(0, _semantic=sem)
+    assert result.dtype == tl.int32 and _last(sem)[1][1:] == ("i32", 64, False)
+    result = simd.vci(1, dtype=tl.float16, reverse=True, _semantic=sem)
+    assert sem.builder.calls[-2] == ("scalar", ("f16", 1.0))
+    assert result.dtype == tl.float16 and _last(sem)[1][1:] == ("f16", 128, True)
+
+
+@pytest.mark.parametrize("dtype", [tl.uint8, tl.uint16, tl.uint32, tl.int64, tl.bfloat16, tl.float64, tl.int1, "i8"])
+def test_vci_rejects_unsupported_dtypes(dtype):
+    with pytest.raises(ValueError, match="vci|unsupported simd element dtype"):
+        simd.vci(0, dtype=dtype, _semantic=_Semantic())
+
+
+@pytest.mark.parametrize("dtype,limit", [(tl.int8, 2**7), (tl.int16, 2**15), (tl.int32, 2**31)])
+def test_vci_rejects_invalid_bases(dtype, limit):
+    for value in (-limit - 1, limit, True, 1.0):
+        with pytest.raises(ValueError, match="vci"):
+            simd.vci(value, dtype=dtype, _semantic=_Semantic())
+
+
+@pytest.mark.parametrize("dtype", [tl.int8, tl.int16, tl.int32, tl.float16, tl.float32])
+def test_vci_requires_matching_scalar(dtype):
+    with pytest.raises(ValueError, match="vci base"):
+        simd.vci(False, dtype=dtype, _semantic=_Semantic())
+    other = tl.int32 if dtype != tl.int32 else tl.int16
+    for ty in (other, tl.block_type(dtype, [1])):
+        with pytest.raises(TypeError, match="vci base"):
+            simd.vci(tl.tensor(_Handle(ty), ty), dtype=dtype, _semantic=_Semantic())
+
+
+def test_vci_requires_constant_boolean_reverse():
+    for reverse in (0, 1, "false", tl.tensor(_Handle(tl.int1), tl.int1)):
+        with pytest.raises(TypeError, match="vci reverse"):
+            simd.vci(0, reverse=reverse, _semantic=_Semantic())
+
+
 def test_vdup_uses_masked_broadcast_with_tla_lane_convention():
     sem = _Semantic()
     simd.vdup(1.0, tl.float32, _semantic=sem)
@@ -991,13 +1032,29 @@ def test_vdiv_exact_uses_vdivfhp_and_forwards_mask():
         simd.vdiv(_vec(64, tl.float32), _vec(64, tl.float32), precision="FTZ_FALSE", _semantic=_Semantic())
 
 
-def test_all_eight_apis_forward_the_exact_custom_mask_handle():
+@pytest.mark.parametrize("lanes,dtype", [(128, tl.uint16), (64, tl.uint32), (64, tl.uint64), (256, tl.int8),
+                                         (64, tl.float32), (32, tl.int32), (32, tl.int64)])
+def test_vmod_rejects_unsupported_vectors(lanes, dtype):
+    value = _vec(lanes, dtype)
+    with pytest.raises(ValueError, match="vmod requires"):
+        simd.vmod(value, value, mask=_mask(lanes), _semantic=_NoBuilder())
+
+
+def test_vmod_explicit_none_uses_all_lanes():
+    sem = _Semantic()
+    value = _vec(128, tl.int16)
+    simd.vmod(value, value, mask=tl.constexpr(None), _semantic=sem)
+    assert sem.builder.calls[0] == ("pge", ("ALL", 128))
+
+
+def test_apis_forward_the_exact_custom_mask_handle():
     """A caller-supplied mask must reach every builder call unchanged."""
     mask = _mask(64)
     a = _vec(64, tl.float32)
     b = _vec(64, tl.float32)
     cases = (
         (simd.vdiv, (a, b), 3),
+        (simd.vmod, (_vec(64, tl.int64), _vec(64, tl.int64)), 3),
         (simd.vmax, (a, b), 3),
         (simd.vmin, (a, b), 3),
         (simd.vmaxs, (a, 1.0), 3),
@@ -1023,6 +1080,8 @@ def test_mask_validation_and_custom_mask():
     # no default pge was emitted when a mask is supplied
     assert all(c[0] != "pge" for c in sem.builder.calls)
 
+    with pytest.raises(ValueError, match="mask must be vector<64xint1>"):
+        simd.vmod(_vec(64, tl.int64), _vec(64, tl.int64), mask=_mask(32), _semantic=_Semantic())
     with pytest.raises(ValueError, match="mask must be vector"):
         simd.vmax(_vec(64, tl.float32), _vec(64, tl.float32), mask=_mask(32), _semantic=_Semantic())
     with pytest.raises(ValueError, match="mask must be vector"):
@@ -1539,10 +1598,38 @@ def test_vunpack_rejects_invalid_controls(kwargs):
 
 
 @pytest.mark.parametrize("src,dst", [(tl.float16, tl.int32), (tl.int8, tl.float16), (tl.int16, tl.int8),
-                                     (tl.int32, tl.int64)])
+                                     (tl.int16, tl.int64)])
 def test_vunpack_rejects_unsupported_widths(src, dst):
     with pytest.raises(ValueError, match="supports integer"):
         simd.vunpack(_vec(64, src), dst, _semantic=_Semantic())
+
+
+@pytest.mark.parametrize("kwargs", [dict(part=simd.PART.ODD), dict(pp="pp1"), dict(mask=_mask(32))])
+def test_vunpack_double_register_requires_one_to_one_lanes(kwargs):
+    with pytest.raises(ValueError):
+        simd.vunpack(_vec(64, tl.int32), tl.int64, _semantic=_Semantic(), **kwargs)
+
+
+@pytest.mark.parametrize("src,dst,kwargs,reason", [
+    (_vec(64, tl.int32), tl.int64, {}, "use vunpack"),
+    (_vec(64, tl.int64), tl.int8, {}, "supports"),
+    (_vec(64, tl.int32), tl.uint32, {}, "supports"),
+    (_vec(32, tl.int64), tl.int32, {}, "full source"),
+    (_vec(64, tl.int32), tl.int8, dict(mask=_mask(256)), "mask"),
+    (_vec(64, tl.int32), tl.uint8, dict(part=simd.PART.ODD), "pp only"),
+    (_vec(64, tl.int32), tl.int8, dict(pp="pp4"), "pp0"),
+    (_vec(128, tl.int16), tl.int8, dict(pp="pp1"), "pp is only"),
+    (_vec(64, tl.int64), tl.int32, dict(part=simd.PART.ODD), "PART.EVEN"),
+    (_vec(64, tl.int32), tl.int16, dict(sat=1), "compile-time bool"),
+    (_vec(64, tl.int32), tl.int16, dict(round=simd.ROUND.Z), "no rounding"),
+    (_vec(64, tl.int32), tl.int16, dict(mode=simd.MODE.MERGING), "MERGING"),
+    (_vec(64, tl.float32), tl.float16, dict(pp="pp2"), "pp is only"),
+])
+def test_vcvt_rejects_unsupported_integer_pairs_and_controls(src, dst, kwargs, reason):
+    sem = _Semantic()
+    with pytest.raises(ValueError, match=reason):
+        simd.vcvt(src, dst, _semantic=sem, **kwargs)
+    assert not sem.builder.calls
 
 
 @pytest.mark.parametrize("dtype", (tl.int8, tl.uint8, tl.float8e4nv, tl.float8e5))

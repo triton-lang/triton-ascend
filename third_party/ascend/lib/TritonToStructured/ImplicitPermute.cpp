@@ -221,8 +221,6 @@ AtomicRMWConverter::matchAndRewrite(triton::AtomicRMWOp op,
     return success();
   }
 
-  Value newMask = tf.createNewMask(oldMask, loc, rewriter);
-
   if (!tf.ptrState.isPermuted) {
     return success();
   }
@@ -230,6 +228,7 @@ AtomicRMWConverter::matchAndRewrite(triton::AtomicRMWOp op,
     emitWarning(loc) << "PtrAnalysis: failed to analyze atomic_rmw pointer.";
     return failure();
   }
+  Value newMask = tf.createNewMask(oldMask, loc, rewriter);
   if (oldMask && !newMask) {
     emitWarning(loc) << "MaskAnalysis: failed to analyze atomic_rmw mask.";
     return failure();

@@ -1134,6 +1134,7 @@ PtrAnalysis::visitOperandBroadcast(triton::BroadcastOp broadcastOp,
         if (info.dimIndex != i)
           continue;
         info.shape = builder.getIndexAttr(dstShape[i]);
+        info.stride = builder.getIndexAttr(0);
       }
     } else {
       LLVM_DEBUG({

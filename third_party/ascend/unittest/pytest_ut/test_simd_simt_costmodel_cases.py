@@ -294,7 +294,7 @@ def test_costmodel_topk_index_merge_end_to_end(
         atol=0,
     )
     report = _load_route_report(report_path, expected_route)
-    assert report["logical_program_count_hint"] == logical_programs
+    assert report["logical_program_count"] == logical_programs
 
 
 @triton.jit
@@ -686,13 +686,13 @@ def test_costmodel_fbgemm_rowwise_quant(tmp_path):
     expected_route = "all_simd" if layout_merge_disabled else "all_simt_only"
     report = _load_route_report(report_path, expected_route)
     capability = report["route_transform_capability"]
-    assert capability["source_logical_program_count_hint"] == valid
+    assert capability["source_logical_program_count"] == valid
     if layout_merge_disabled:
         assert not capability["layout_coalescing_applied"]
-        assert capability["logical_program_count_hint"] == valid
+        assert capability["logical_program_count"] == valid
     else:
         assert capability["layout_coalescing_factor"] == 2
-        assert capability["logical_program_count_hint"] == valid // 2
+        assert capability["logical_program_count"] == valid // 2
     documented_us = 20.578 if layout_merge_disabled else 8.904
     _assert_performance(
         "fbgemm_rowwise_quant",

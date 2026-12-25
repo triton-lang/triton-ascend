@@ -2235,49 +2235,27 @@ TEST(SimdSimtCostModelTest, GridWorkloadSurvivesBlockifyRemapping) {
   options.logicalProgramCount = options.sourceLogicalProgramCount = 32;
   options.logicalProgramGrid = {8, 4, 1};
   options.compileOn91095 = true;
-  auto report = mlir::ascend::analyzeSimdSimtCandidates(*prepared, options);
-  if (!report)
-    FAIL() << llvm::toString(report.takeError());
-  ASSERT_EQ(report->loopWorkloadExpressions.size(), 1u);
-  EXPECT_EQ(report->loopWorkloadCorrelation.getString("status"), "matched");
-  EXPECT_TRUE(llvm::any_of(report->stageModel.stages, [](const auto &stage) {
-    return stage.iterationCount == 5;
-  }));
-}
 
-TEST(SimdSimtCostModelTest, GridStrideWorkloadUsesGridAfterBoundaryAnalysis) {
-  mlir::MLIRContext context;
-  context.getOrLoadDialect<mlir::arith::ArithDialect>();
-  context.getOrLoadDialect<mlir::scf::SCFDialect>();
-  context.getOrLoadDialect<mlir::triton::TritonDialect>();
-  auto module = mlir::parseSourceString<mlir::ModuleOp>(R"mlir(
-    module {
-      tt.func public @kernel() {
-        %pid = tt.get_program_id x : i32
-        %step = tt.get_num_programs x : i32
-        %end = arith.constant 17 : i32
-        scf.for %i = %pid to %end step %step : i32 {
-          %next = arith.addi %i, %step : i32
-        }
-        tt.return
-      }
-    }
-  )mlir",
-                                                        &context);
-  ASSERT_TRUE(module);
-
-  StagePartitionerOptions options;
-  const int64_t grid[] = {8, 1, 1};
-  options.logicalProgramGrid = grid;
-  auto partition = StagePartitioner().partition(*module, {}, options);
+  StagePartitionerOptions partitionOptions;
+  partitionOptions.logicalProgramGrid = options.logicalProgramGrid;
+  auto partition = StagePartitioner().partition(*source, {}, partitionOptions);
   if (!partition)
     FAIL() << llvm::toString(partition.takeError());
   auto loop = llvm::find_if(partition->stages, [](const LogicalStage &stage) {
     return stage.features.hasLoop;
   });
   ASSERT_NE(loop, partition->stages.end());
-  EXPECT_EQ(loop->iterationCount, 3);
+  ASSERT_EQ(loop->iterationCount, 5);
   EXPECT_EQ(loop->features.unknownTripCountLoopCount, 0);
+
+  auto report = mlir::ascend::analyzeSimdSimtCandidates(*prepared, options);
+  if (!report)
+    FAIL() << llvm::toString(report.takeError());
+  ASSERT_EQ(report->loopWorkloadExpressions.size(), 1u);
+  EXPECT_EQ(report->loopWorkloadCorrelation.getString("status"), "matched");
+  EXPECT_TRUE(llvm::any_of(report->stageModel.stages, [&](const auto &stage) {
+    return stage.iterationCount == loop->iterationCount;
+  }));
 }
 
 TEST(SimdSimtCostModelTest, LaunchBoundLoopTripCountMatchesStageWorkload) {

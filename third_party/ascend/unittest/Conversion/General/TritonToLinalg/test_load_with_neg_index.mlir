@@ -1,14 +1,15 @@
 // RUN: triton-opt --triton-to-linalg="global-kernel=false named-ops=true" --split-input-file %s | FileCheck %s
 
-// CHECK-LABEL: func.func @neg_index_from_arg
-// CHECK-DAG: %[[CNEG24:.*]] = arith.constant -24 : index
-// CHECK: %[[BASE:.*]] = memref.extract_aligned_pointer_as_index %[[ARG:[^ ]+]] : memref<?xf32> -> index
-// CHECK: %[[ADVANCED:.*]] = arith.addi %[[BASE]], %[[CNEG24]] : index
-// CHECK: %[[ADDR:.*]] = arith.index_cast %[[ADVANCED]] : index to i64
-// CHECK: %[[PTR:.*]] = hivm.hir.pointer_cast(%{{.*}}) {{.*}}: memref<?xf32>
-// CHECK: memref.reinterpret_cast %[[PTR]] to offset: [0], sizes: [12], strides: [1]
-// CHECK-NOT: memref.reinterpret_cast {{.*}} offset: [-{{[0-9]+}}]
-// CHECK: memref.subview {{.*}}[6] [6] [1]
+// CHECK-LABEL: func.func @neg_index_from_arg(
+// CHECK-SAME: %[[BASE:[^ ,]+]]: memref<?xf32>
+// CHECK: %[[NEG:.*]] = arith.constant -6 : index
+// CHECK: %[[VIEW:.*]] = memref.reinterpret_cast %[[BASE]] to offset: [%[[NEG]]], sizes: [12], strides: [1]
+// CHECK-SAME: to memref<12xf32, strided<[1], offset: ?>>
+// CHECK: %[[ALLOC:.*]] = memref.alloc() : memref<12xf32>
+// CHECK: linalg.fill {{.*}} outs(%[[ALLOC]] : memref<12xf32>)
+// CHECK: %[[SRC:.*]] = memref.subview %[[VIEW]][6] [6] [1]
+// CHECK: %[[DST:.*]] = memref.subview %[[ALLOC]][6] [6] [1]
+// CHECK: memref.copy %[[SRC]], %[[DST]]
 module {
   tt.func public @neg_index_from_arg(
       %in_ptr: !tt.ptr<f32> {tt.divisibility = 16 : i32},
@@ -31,14 +32,18 @@ module {
 
 // -----
 
-// CHECK-LABEL: func.func @neg_index_from_int_to_ptr
-// CHECK-DAG: %[[CNEG24:.*]] = arith.constant -24 : i64
-// CHECK: %[[ADVANCED:.*]] = arith.addi %[[ADDR:[^ ]+]], %[[CNEG24]] : i64
-// CHECK: %[[PTR:.*]] = hivm.hir.pointer_cast(%{{.*}}) {{.*}}: memref<?xf32>
-// CHECK: memref.reinterpret_cast %[[PTR]] to offset: [0], sizes: [12], strides: [1]
+// CHECK-LABEL: func.func @neg_index_from_int_to_ptr(
+// CHECK-SAME: %[[BASE:[^ ,]+]]: i64
+// CHECK: %[[NEG:.*]] = arith.constant -6 : index
 // CHECK-NOT: memref.extract_aligned_pointer_as_index
-// CHECK-NOT: memref.reinterpret_cast {{.*}} offset: [-{{[0-9]+}}]
-// CHECK: memref.subview {{.*}}[6] [6] [1]
+// CHECK: %[[PTR:.*]] = hivm.hir.pointer_cast(%[[BASE]]) {{.*}} : memref<?xf32>
+// CHECK: %[[VIEW:.*]] = memref.reinterpret_cast %[[PTR]] to offset: [%[[NEG]]], sizes: [12], strides: [1]
+// CHECK-SAME: to memref<12xf32, strided<[1], offset: ?>>
+// CHECK: %[[ALLOC:.*]] = memref.alloc() : memref<12xf32>
+// CHECK: linalg.fill {{.*}} outs(%[[ALLOC]] : memref<12xf32>)
+// CHECK: %[[SRC:.*]] = memref.subview %[[VIEW]][6] [6] [1]
+// CHECK: %[[DST:.*]] = memref.subview %[[ALLOC]][6] [6] [1]
+// CHECK: memref.copy %[[SRC]], %[[DST]]
 module {
   tt.func public @neg_index_from_int_to_ptr(
       %addr: i64,
@@ -62,8 +67,11 @@ module {
 
 // -----
 
-// CHECK-LABEL: func.func @neg_index_zero_offset
-// CHECK: memref.reinterpret_cast %[[IN:[^ ]+]] to offset: [0], sizes: [12], strides: [1] {{.*}} memref<?xf32> to memref<12xf32
+// CHECK-LABEL: func.func @neg_index_zero_offset(
+// CHECK-SAME: %[[BASE:[^ ,]+]]: memref<?xf32>
+// CHECK-NOT: memref.extract_aligned_pointer_as_index
+// CHECK: %[[VIEW:.*]] = memref.reinterpret_cast %[[BASE]] to offset: [0], sizes: [12], strides: [1]
+// CHECK: memref.copy %[[VIEW]],
 // CHECK-NOT: memref.extract_aligned_pointer_as_index
 module {
   tt.func public @neg_index_zero_offset(

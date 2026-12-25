@@ -28,8 +28,8 @@ module {
       %alloc = memref.alloc() : memref<32x64xf16>
       scf.for %arg1 = %c0 to %c32 step %c1 {
         %subview = memref.subview %alloc[%arg1, 0] [1, 64] [1, 1] : memref<32x64xf16> to memref<1x64xf16, strided<[64, 1], offset: ?>>
-        %reinterpret_cast = memref.reinterpret_cast %arg0 to offset: [0], sizes: [1, 64], strides: [64, 1] : memref<?xf16> to memref<1x64xf16, strided<[64, 1], offset: ?>>
-        memref.copy %reinterpret_cast, %subview : memref<1x64xf16, strided<[64, 1], offset: ?>> to memref<1x64xf16, strided<[64, 1], offset: ?>>
+        %reinterpret_cast = memref.reinterpret_cast %arg0 to offset: [0], sizes: [1, 64], strides: [64, 1] : memref<?xf16> to memref<1x64xf16, strided<[64, 1], offset: 0>>
+        memref.copy %reinterpret_cast, %subview : memref<1x64xf16, strided<[64, 1], offset: 0>> to memref<1x64xf16, strided<[64, 1], offset: ?>>
       } {ExtractedLoadOrStore}
       %to_tensor = bufferization.to_tensor %alloc restrict writable : memref<32x64xf16> to tensor<32x64xf16>
       scope.return %to_tensor : tensor<32x64xf16>

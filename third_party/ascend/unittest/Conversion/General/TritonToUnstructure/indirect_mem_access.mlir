@@ -1,6 +1,6 @@
 // RUN: triton-opt %s --triton-to-unstructure | FileCheck %s
-// RUN: triton-opt %s '--triton-to-unstructure=force-scalarize-mode=True' | FileCheck %s
-// RUN: triton-opt %s '--triton-to-unstructure=compile-on-910-95=True' | FileCheck %s
+// RUN: triton-opt %s '--triton-to-unstructure=force-scalarize-mode=true' | FileCheck %s
+// RUN: triton-opt %s '--triton-to-unstructure=compile-on-910-95=true' | FileCheck %s
 // RUN: triton-opt %s '--triton-to-unstructure=compile-mode=simd_simt_template' | FileCheck %s
 
 

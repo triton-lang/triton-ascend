@@ -48,7 +48,7 @@ tt.func @store_pointer_reshape(%base: !tt.ptr<i32>, %offsets: tensor<2x4xi32>, %
 tt.func @reshape_attributes_and_other_use(%base: !tt.ptr<f32>, %offsets: tensor<8xi32>) -> (tensor<2x4xf32>, tensor<2x4x!tt.ptr<f32>>, tensor<8x!tt.ptr<f32>>) {
   %bases = tt.splat %base : !tt.ptr<f32> -> tensor<8x!tt.ptr<f32>>
   %ptrs = tt.addptr %bases, %offsets : tensor<8x!tt.ptr<f32>>, tensor<8xi32>
-  %reshaped = tt.reshape %ptrs allow_reorder efficient_layout : tensor<8x!tt.ptr<f32>> -> tensor<2x4x!tt.ptr<f32>>
+  %reshaped = tt.reshape %ptrs efficient_layout : tensor<8x!tt.ptr<f32>> -> tensor<2x4x!tt.ptr<f32>>
   %loaded = tt.load %reshaped : tensor<2x4x!tt.ptr<f32>>
   tt.return %loaded, %reshaped, %ptrs : tensor<2x4xf32>, tensor<2x4x!tt.ptr<f32>>, tensor<8x!tt.ptr<f32>>
 }

@@ -1,5 +1,5 @@
-// RUN: triton-opt -allow-unregistered-dialect --triton-to-linalg="named-ops=True" --split-input-file %s | FileCheck %s
-// RUN: triton-opt --triton-to-unstructure --triton-to-linalg="named-ops=True" %s | FileCheck %s
+// RUN: triton-opt -allow-unregistered-dialect --triton-to-linalg="named-ops=true" --split-input-file %s | FileCheck %s
+// RUN: triton-opt --triton-to-unstructure --triton-to-linalg="named-ops=true" %s | FileCheck %s
 // RUN: sed 's/Ascend910B2/Ascend910_9382/' %s | triton-opt --triton-to-unstructure --triton-to-linalg='named-ops=true' | FileCheck %s
 // RUN: sed 's/Ascend910B2/Ascend950PR_9579/' %s | triton-opt --triton-to-unstructure='compile-on-910-95=true' --triton-to-linalg='named-ops=true compile-on-910-95=true' | FileCheck %s
 // RUN: sed 's/Ascend910B2/Ascend960DT_9691/' %s | triton-opt --triton-to-unstructure='compile-on-910-95=true' --triton-to-linalg='named-ops=true compile-on-910-95=true' | FileCheck %s

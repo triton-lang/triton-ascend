@@ -1,4 +1,4 @@
-// RUN: triton-opt -split-input-file --analyze-cube-control-flow-input-chain -verify-diagnostics -debug %s 2>&1 | FileCheck %s
+// RUN: triton-opt -split-input-file --analyze-cube-control-flow-input-chain -verify-diagnostics -debug-only=analyze-cube-control-flow-input-chain %s 2>&1 | FileCheck %s
 
 // ============================================================================
 // Scenario 1: Fallback case for linalg.reduce (Vector Only Op)

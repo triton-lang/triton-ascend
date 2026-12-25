@@ -75,8 +75,9 @@ module attributes {hacc.target = #hacc.target<"Ascend910B2">} {
 // CHECK:       %[[REAL_ADDRESS:.*]] = arith.addi %[[ADDRESS]], %[[BYTE_OFFSET]] : i64
 // CHECK:       %[[REBASED_POINTER:.*]] = hivm.hir.pointer_cast(%[[REAL_ADDRESS]]) [%[[DYNAMIC_CAPACITY:[A-Za-z0-9_]+]]] : memref<?xf32>
 // CHECK:       %[[VIEW:.*]] = memref.reinterpret_cast %[[REBASED_POINTER]] to offset: [0], sizes: [1, 8], strides: [8, 1]
-// CHECK-SAME:  to memref<1x8xf32, strided<[8, 1], offset: ?>>
-// CHECK:       %[[RANK_REDUCED:.*]] = memref.subview %[[VIEW]][0, 0] [1, %[[DYNAMIC_SIZE]]] [1, 1]
+// CHECK-SAME:  to memref<1x8xf32, strided<[8, 1]>>
+// CHECK:       %[[DYNAMIC_VIEW:.*]] = memref.cast %[[VIEW]] : memref<1x8xf32, strided<[8, 1]>> to memref<1x8xf32, strided<[8, 1], offset: ?>>
+// CHECK:       %[[RANK_REDUCED:.*]] = memref.subview %[[DYNAMIC_VIEW]][0, 0] [1, %[[DYNAMIC_SIZE]]] [1, 1]
 // CHECK-SAME:  to memref<?xf32, strided<[1], offset: ?>>
 // CHECK:       %[[SUBVIEW:.*]] = memref.subview %[[RANK_REDUCED]][0] [%[[DYNAMIC_SIZE]]] [1]
 // CHECK-SAME:  to memref<?xf32, strided<[1], offset: ?>>

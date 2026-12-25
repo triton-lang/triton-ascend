@@ -401,6 +401,8 @@ LogicalResult MaskState::parse(Value operand, const Location &loc,
           [&](auto op) { return this->parseSplat(op, loc, builder); })
       .Case<triton::ExpandDimsOp>(
           [&](auto op) { return this->parseExpandDims(op, loc, builder); })
+      .Case<triton::ReshapeOp>(
+          [&](auto op) { return this->parseReshape(op, loc, builder); })
       .Case<arith::ExtSIOp>(
           [&](auto op) { return this->parse(op.getIn(), loc, builder); })
       .Case<arith::DivSIOp>(
@@ -1206,6 +1208,44 @@ LogicalResult MaskState::parseExpandDims(triton::ExpandDimsOp expandDimsOp,
   this->dims.insert(this->dims.begin() + axis, builder.getIndexAttr(1));
   this->offsets.insert(this->offsets.begin() + axis, builder.getIndexAttr(0));
 
+  return success();
+}
+
+/// Expand shape by inserting size-1 singleton dimensions only.
+/// The order of original axes must be preserved.
+///
+/// Valid cases:
+///   [16]    -> [16, 1]      offsets [o] -> [o, 0], sizes [n] -> [n, 1]
+///   [32]    -> [1, 32, 1]   offsets [o] -> [0, o, 0], sizes [n] -> [1, n, 1]
+///   [16,32] -> [16, 32]     unchanged
+///
+/// Invalid / unsupported:
+///   - Squeeze:        [16, 1] -> [16]
+///   - Split dims:     [32]    -> [4, 8]
+LogicalResult MaskState::parseReshape(triton::ReshapeOp reshapeOp,
+                                      const Location &loc, OpBuilder &builder) {
+  assert(isEmpty());
+  auto src = reshapeOp.getSrc();
+  auto srcShape = cast<RankedTensorType>(src.getType()).getShape();
+  auto dstShape = reshapeOp.getType().getShape();
+
+  SmallVector<unsigned> insertedAxes;
+  unsigned srcAxis = 0;
+  for (auto [axis, extent] : llvm::enumerate(dstShape)) {
+    if (srcAxis < srcShape.size() && srcShape[srcAxis] == extent)
+      ++srcAxis;
+    else if (extent == 1)
+      insertedAxes.push_back(axis);
+    else
+      return failure();
+  }
+  if (srcAxis != srcShape.size() || failed(parse(src, loc, builder)))
+    return failure();
+
+  for (unsigned axis : insertedAxes) {
+    dims.insert(dims.begin() + axis, builder.getIndexAttr(1));
+    offsets.insert(offsets.begin() + axis, builder.getIndexAttr(0));
+  }
   return success();
 }
 

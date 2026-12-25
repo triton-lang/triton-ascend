@@ -222,8 +222,8 @@ tt.func @reject_i1_element(%base: !tt.ptr<i1>) {
 // CHECK-LABEL: tt.func @reject_different_cache(
 // CHECK-NOT: tensor.empty
 // CHECK-NOT: tensor.insert_slice
-// CHECK: tt.store {{.*}}, {{.*}} cacheModifier = ca : tensor<4x!tt.ptr<i32>>
-// CHECK: tt.store {{.*}}, {{.*}} cacheModifier = cg : tensor<4x!tt.ptr<i32>>
+// CHECK: tt.store {{.*}}, {{.*}} {cache = 2 : i32} : tensor<4x!tt.ptr<i32>>
+// CHECK: tt.store {{.*}}, {{.*}} {cache = 3 : i32} : tensor<4x!tt.ptr<i32>>
 tt.func @reject_different_cache(%base: !tt.ptr<i32>) {
   %first_range = tt.make_range {end = 4 : i32, start = 0 : i32} : tensor<4xi32>
   %second_range = tt.make_range {end = 8 : i32, start = 4 : i32} : tensor<4xi32>
@@ -232,16 +232,16 @@ tt.func @reject_different_cache(%base: !tt.ptr<i32>) {
   %second_addresses = tt.addptr %base_splat, %second_range : tensor<4x!tt.ptr<i32>>, tensor<4xi32>
   %first_value = arith.constant dense<1> : tensor<4xi32>
   %second_value = arith.constant dense<2> : tensor<4xi32>
-  tt.store %first_addresses, %first_value cacheModifier = ca : tensor<4x!tt.ptr<i32>>
-  tt.store %second_addresses, %second_value cacheModifier = cg : tensor<4x!tt.ptr<i32>>
+  tt.store %first_addresses, %first_value {cache = 2 : i32} : tensor<4x!tt.ptr<i32>>
+  tt.store %second_addresses, %second_value {cache = 3 : i32} : tensor<4x!tt.ptr<i32>>
   tt.return
 }
 
 // CHECK-LABEL: tt.func @reject_different_evict(
 // CHECK-NOT: tensor.empty
 // CHECK-NOT: tensor.insert_slice
-// CHECK: tt.store {{.*}}, {{.*}} evictionPolicy = evict_first : tensor<4x!tt.ptr<i32>>
-// CHECK: tt.store {{.*}}, {{.*}} evictionPolicy = evict_last : tensor<4x!tt.ptr<i32>>
+// CHECK: tt.store {{.*}}, {{.*}} {evict = 2 : i32} : tensor<4x!tt.ptr<i32>>
+// CHECK: tt.store {{.*}}, {{.*}} {evict = 3 : i32} : tensor<4x!tt.ptr<i32>>
 tt.func @reject_different_evict(%base: !tt.ptr<i32>) {
   %first_range = tt.make_range {end = 4 : i32, start = 0 : i32} : tensor<4xi32>
   %second_range = tt.make_range {end = 8 : i32, start = 4 : i32} : tensor<4xi32>
@@ -250,8 +250,8 @@ tt.func @reject_different_evict(%base: !tt.ptr<i32>) {
   %second_addresses = tt.addptr %base_splat, %second_range : tensor<4x!tt.ptr<i32>>, tensor<4xi32>
   %first_value = arith.constant dense<1> : tensor<4xi32>
   %second_value = arith.constant dense<2> : tensor<4xi32>
-  tt.store %first_addresses, %first_value evictionPolicy = evict_first : tensor<4x!tt.ptr<i32>>
-  tt.store %second_addresses, %second_value evictionPolicy = evict_last : tensor<4x!tt.ptr<i32>>
+  tt.store %first_addresses, %first_value {evict = 2 : i32} : tensor<4x!tt.ptr<i32>>
+  tt.store %second_addresses, %second_value {evict = 3 : i32} : tensor<4x!tt.ptr<i32>>
   tt.return
 }
 
@@ -311,7 +311,7 @@ tt.func @pack_suffix_load_between_stores(%base: !tt.ptr<i32>) {
 // remains an intervening effect instead of joining the planned-store bucket.
 // CHECK-LABEL: tt.func @pack_reverse_program_order_with_suffix_side_store(
 // CHECK-NOT: tt.store
-// CHECK: tt.store {{.*}}, {{.*}} cacheModifier = ca : tensor<4x!tt.ptr<i32>>
+// CHECK: tt.store {{.*}}, {{.*}} {cache = 2 : i32} : tensor<4x!tt.ptr<i32>>
 // CHECK-NOT: tt.store
 // CHECK: tensor.empty() : tensor<8xi32>
 // CHECK: tt.store {{.*}}, {{.*}} : tensor<8x!tt.ptr<i32>>
@@ -326,7 +326,7 @@ tt.func @pack_reverse_program_order_with_suffix_side_store(%base: !tt.ptr<i32>) 
   %high_value = arith.constant dense<2> : tensor<4xi32>
   %side_value = arith.constant dense<3> : tensor<4xi32>
   tt.store %high_addresses, %high_value : tensor<4x!tt.ptr<i32>>
-  tt.store %low_addresses, %side_value cacheModifier = ca : tensor<4x!tt.ptr<i32>>
+  tt.store %low_addresses, %side_value {cache = 2 : i32} : tensor<4x!tt.ptr<i32>>
   tt.store %low_addresses, %low_value : tensor<4x!tt.ptr<i32>>
   tt.return
 }
@@ -337,7 +337,7 @@ tt.func @pack_reverse_program_order_with_suffix_side_store(%base: !tt.ptr<i32>) 
 // CHECK-NOT: tensor.empty
 // CHECK-NOT: tensor.insert_slice
 // CHECK: tt.store {{.*}}, {{.*}} : tensor<4x!tt.ptr<i32>>
-// CHECK: tt.store {{.*}}, {{.*}} cacheModifier = ca : tensor<4x!tt.ptr<i32>>
+// CHECK: tt.store {{.*}}, {{.*}} {cache = 2 : i32} : tensor<4x!tt.ptr<i32>>
 // CHECK: tt.store {{.*}}, {{.*}} : tensor<4x!tt.ptr<i32>>
 tt.func @reject_prefix_overlapping_side_store(%base: !tt.ptr<i32>) {
   %first_range = tt.make_range {end = 4 : i32, start = 0 : i32} : tensor<4xi32>
@@ -349,7 +349,7 @@ tt.func @reject_prefix_overlapping_side_store(%base: !tt.ptr<i32>) {
   %second_value = arith.constant dense<2> : tensor<4xi32>
   %side_value = arith.constant dense<3> : tensor<4xi32>
   tt.store %first_addresses, %first_value : tensor<4x!tt.ptr<i32>>
-  tt.store %first_addresses, %side_value cacheModifier = ca : tensor<4x!tt.ptr<i32>>
+  tt.store %first_addresses, %side_value {cache = 2 : i32} : tensor<4x!tt.ptr<i32>>
   tt.store %second_addresses, %second_value : tensor<4x!tt.ptr<i32>>
   tt.return
 }

@@ -28,7 +28,8 @@ and registers ``torch.ops.triton_ccu.*`` custom ops with ``FakeTensor`` shape in
 
 from __future__ import annotations
 
-from typing import Callable
+from typing import Any, Callable
+import weakref
 import torch
 import torch.distributed as dist
 
@@ -46,19 +47,29 @@ _DEFAULT_AG_MM_OVERLAP_WORK_THRESHOLD = 50_000_000_000
 
 
 def _cached_row_slice(buf: torch.Tensor, r0: int, r1: int) -> torch.Tensor:
-    """Return a persistent contiguous row-slice view cached by storage pointer, shape, and stride."""
+    """Return a persistent contiguous row-slice view cached by storage pointer, shape, and canonical stride."""
     ptr = int(buf.data_ptr())
     raw_shape = getattr(buf, "shape", None)
     shape = tuple(int(s) for s in raw_shape) if raw_shape is not None else None
     stride_fn = getattr(buf, "stride", None)
-    strides = tuple(int(s) for s in stride_fn()) if callable(stride_fn) else None
+    raw_strides = tuple(int(s) for s in stride_fn()) if callable(stride_fn) else None
+    if shape is not None and raw_strides is not None and len(shape) == len(raw_strides):
+        strides: tuple[int, ...] | None = tuple(0 if shape[d] <= 1 else raw_strides[d] for d in range(len(shape)))
+    else:
+        strides = raw_strides
     dtype = getattr(buf, "dtype", None)
     elem_size = int(buf.element_size()) if hasattr(buf, "element_size") else 0
     parent_nbytes = int(buf.numel()) * elem_size if hasattr(buf, "numel") else 0
     r0_i, r1_i = int(r0), int(r1)
     layout = (ptr, shape, strides, dtype, elem_size)
     bounds_key = (r0_i, r1_i)
-    parent_meta = (ptr, parent_nbytes, shape, strides, r0_i, r1_i)
+    try:
+        parent_ref: Any = weakref.ref(buf)
+        is_weak = True
+    except TypeError:
+        parent_ref = buf
+        is_weak = False
+    parent_meta = (is_weak, parent_ref, ptr, parent_nbytes, r0_i, r1_i)
     cached_state = getattr(buf, "_ccu_row_slices", None)
     if (isinstance(cached_state, tuple) and len(cached_state) == 2 and cached_state[0] == layout
             and isinstance(cached_state[1], dict) and bounds_key in cached_state[1]):

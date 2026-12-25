@@ -575,6 +575,35 @@ def test_ccu_program_builder_and_mailbox_layout():
         _exch_pair(ws_pair, rsz_a, "A")
         assert _cached_row_slice(rsz_a[0], 0, rows_s // 2).shape == (rows_s // 2, cols_s)
 
+    # R5 cache agreement:
+    #   5) Registering top/bottom sub-slices separately must never misroute or deadlock anonymous parent slices
+    #   6) Singleton-dimension stride variations ((4, 1) with stride (1, 1) vs (1, 4)) must agree symmetrically
+    ws_pair[0].clear_caches()
+    ws_pair[1].clear_caches()
+    halves_g = [_ShapedBuf(1024, 4, 64), _ShapedBuf(2048, 4, 64)]
+    assert _exch_pair(ws_pair, [t[0:2] for t in halves_g], "top") == [0, 1]
+    one_half_inboxes = [_cached_row_slice(t, 2 * r, 2 * r + 2) for r, t in enumerate(halves_g)]
+    assert _exch_pair(ws_pair, one_half_inboxes) == [0, 1]
+    assert _exch_pair(ws_pair, [t[2:4] for t in halves_g], "bottom") == [0, 1]
+    both_half_inboxes = [_cached_row_slice(t, 2 * r, 2 * r + 2) for r, t in enumerate(halves_g)]
+    exp_inboxes = [(t.data_ptr(), 321) for t in both_half_inboxes]
+    with patch.object(dist, "all_gather_object",
+                      side_effect=lambda out, h, group=None: out.__setitem__(slice(None), exp_inboxes)):
+        got_half_h = [c_i.exchange_tensor_handles(t_i) for c_i, t_i in zip(ws_pair, both_half_inboxes)]
+    assert [got_half_h[0][1][0], got_half_h[1][0][0]] == [exp_inboxes[1][0], exp_inboxes[0][0]]
+
+    ws_pair[0].clear_caches()
+    ws_pair[1].clear_caches()
+    sing_a = [_ShapedBuf(1024, 4, 1), _ShapedBuf(2048, 4, 1)]
+    for t_sg in sing_a:
+        t_sg.stride = lambda: (1, 1)  # type: ignore[attr-defined]
+    sing_b = [sing_a[0], _ShapedBuf(2048, 4, 1)]
+    sing_b[1].stride = lambda: (1, 4)  # type: ignore[attr-defined]
+    assert _exch_pair(ws_pair, sing_a, "A") == [0, 1]
+    assert _exch_pair(ws_pair, sing_b, "B") == [0, 1]
+    assert _exch_pair(ws_pair, [_cached_row_slice(t, 2 * r, 2 * r + 2) for r, t in enumerate(sing_a)]) == [0, 1]
+    assert _exch_pair(ws_pair, [_cached_row_slice(t, 2 * r, 2 * r + 2) for r, t in enumerate(sing_b)]) == []
+
     # Subgroup communicator reuse must reach collective agreement across ranks when query_ccu_ins fails on one rank
     sg_ctx_mod = import_module(".context", ccu.__name__)
 
@@ -762,7 +791,7 @@ def test_ccu_program_builder_and_mailbox_layout():
         lbls = {op[-1]: idx for idx, op in enumerate(ops_list) if op[0] in ("if_end", "dowhile_begin")}
         pc_i = 0
         dma_w: list[tuple[int, int, int]] = []
-        for _ in range(200_000):
+        for _ in range(1_000_000):
             if pc_i == len(ops_list):
                 return dma_w
             op_code, *op_a = ops_list[pc_i]
@@ -845,6 +874,75 @@ def test_ccu_program_builder_and_mailbox_layout():
     w_race_dma = _run_ccu_ops(rp_ord.ext.ops, k_race, m_race, late_overwrite_ctrl=100_000)
     assert m_race[700_000] == 2 and mb_mod._u64_to_i64(m_race[400_000]) == -1
     assert not any(300_000 <= d < 301_000 for _, d, _ in w_race_dma)
+
+    # R5 mailbox invariants:
+    #   - Large-epoch low-level producer without -epoch hint (epoch=16386) publishes exact -16386 (no -2^62 cap)
+    #   - Large-gap late commit (timeout 1 -> success 16386 -> timeout 16387 -> late 1) is rejected without cap
+    #   - Explicit expected_epoch preserves stage expiration history and stays stage-local (does not clobber stage 1)
+    #   - Delayed slot-0 commit (epoch=1) followed by valid slot-1 commit (epoch=2) before poll skips slot 0 via desc_epoch
+    #   - Stale ctrl[5] invalid-peer status written right before timeout is scrubbed on timeout
+    for chk_r5 in (1, 2):
+        r5_mctx = _MockMailboxCtx(world_size=2)
+        if chk_r5 == 1:
+            ccu.CcuPipelinedMailbox._register_sidecar_kernel(r5_mctx, 1, 72, 136, False, True, 1, True, 1, False, False,
+                                                             2, track_peer_status=True)
+        else:
+            ccu.CcuPipelinedMailbox._register_chunked_kernel(r5_mctx, 2, True, True, 1, 2, track_peer_status=True)
+        m_nh = {500_000 + mb_mod._ERR_GEN_BYTE_OFF: (-1) & mask64, 600_000: 800_000, 600_008: 7}
+        m_nh[100_000 + 5 * 8] = 3
+        m_nh[100_000 + 72 * 8] = 16386
+        m_nh[100_000] = 1  # hint=0 (README low-level wakeup without ctrl[2] hint)
+        ka_nh = ([100_000, 200_000, 1, 2, 300_000, 3, 400_000, 4]
+                 if chk_r5 == 1 else [100_000, 200_000, 1, 400_000, 300_000, 3])
+        ka_nh += [500_000, 5, 600_000, 0, 32 * 64, 700_000]
+        _run_ccu_ops(r5_mctx.ext.ops, ka_nh, m_nh)
+        assert m_nh[700_000] == 3 and mb_mod._u64_to_i64(m_nh[400_000]) == -16386
+
+        m_gap = {500_000 + mb_mod._ERR_GEN_BYTE_OFF: (-1) & mask64, 600_000: 800_000, 600_008: 7}
+        _run_ccu_ops(r5_mctx.ext.ops, ka_nh[:-3] + [0, 32 * 64, 700_000], m_gap)
+        assert mb_mod._u64_to_i64(m_gap[400_000]) == -1
+        m_gap[100_000 + 10 * 8] = 16
+        m_gap[100_000 + 11 * 8] = 16 if chk_r5 > 1 else 0
+        m_gap[100_000 + 72 * 8] = 16386
+        m_gap[100_000 + 2 * 8] = (-16386) & mask64
+        m_gap[100_000] = 1
+        _run_ccu_ops(r5_mctx.ext.ops, ka_nh[:-3] + [64, 33 * 64, 700_000], m_gap)
+        assert mb_mod._u64_to_i64(m_gap[400_000]) == 16386
+        _run_ccu_ops(r5_mctx.ext.ops, ka_nh[:-3] + [128, 34 * 64, 700_000], m_gap)
+        assert mb_mod._u64_to_i64(m_gap[400_000]) == -16387
+        m_gap[100_000 + 10 * 8] = 16
+        m_gap[100_000 + 11 * 8] = 16 if chk_r5 > 1 else 0
+        m_gap[100_000 + 72 * 8] = 1
+        m_gap[100_000 + 2 * 8] = (-1) & mask64
+        m_gap[100_000] = 1
+        w_gap = _run_ccu_ops(r5_mctx.ext.ops, ka_nh[:-3] + [192, 35 * 64, 700_000], m_gap)
+        assert m_gap[700_000] == 2 and mb_mod._u64_to_i64(m_gap[400_000]) == -16388
+        assert not any(300_000 <= d < 301_000 for _, d, _ in w_gap)
+
+    # Generation-stamped multi-slot descriptors: delayed slot-0 (epoch=1) + valid slot-1 (epoch=2) before poll
+    ms2_ctx = _MockMailboxCtx(world_size=2)
+    ccu.CcuPipelinedMailbox._register_sidecar_kernel(ms2_ctx, 2, 72, 136, True, True, 1, True, 1, False, False, 2,
+                                                     track_peer_status=True)
+    m_ms2 = {500_000 + mb_mod._ERR_GEN_BYTE_OFF: (-1) & mask64, 600_000: 800_000, 600_008: 7}
+    ka_ms2 = [100_000, 200_000, 1, 2, 300_000, 3, 400_000, 4, 500_000, 5, 600_000, 0, 32 * 64, 700_000]
+    _run_ccu_ops(ms2_ctx.ext.ops, ka_ms2, m_ms2)
+    assert m_ms2[700_000] == 2
+    for ep_s, sl_s, sz_s in ((1, 0, 16), (2, 1, 24)):
+        d_off = 100_000 + (8 + 4 * sl_s) * 8
+        m_ms2[d_off] = m_ms2[d_off + 8] = sl_s * 64
+        m_ms2[d_off + 16] = sz_s
+        m_ms2[d_off + 24] = ep_s  # generation-stamped by commit(ctrl, epoch) / put(..., epoch=epoch)
+        m_ms2[100_000 + 72 * 8] = m_ms2[100_000 + 80 * 8] = ep_s
+        m_ms2[100_000 + 2 * 8] = (-ep_s) & mask64
+        m_ms2[100_000] = 1
+    w_ms2 = _run_ccu_ops(ms2_ctx.ext.ops, ka_ms2[:-3] + [64, 33 * 64, 700_000], m_ms2)
+    got_pay_ms2 = [(d - 300_000, n) for _, d, n in w_ms2 if 300_000 <= d < 301_000]
+    assert (m_ms2[700_000], m_ms2[400_000], got_pay_ms2) == (0, 2, [(64, 24)])
+
+    # Stale ctrl[5] status written before timeout must be cleared by timeout handler
+    m_st5 = {500_000 + mb_mod._ERR_GEN_BYTE_OFF: (-1) & mask64, 600_000: 800_000, 600_008: 7, 100_000 + 5 * 8: 4}
+    _run_ccu_ops(rp_ord.ext.ops, k_race, m_st5)
+    assert m_st5[700_000] == 2 and m_st5[100_000 + 5 * 8] == 0
 
 
 def test_ccu_torch_custom_ops_meta_shapes():
@@ -984,13 +1082,16 @@ def _ut_partial_cancel_put_kernel(
     WORLD_SIZE: tl.constexpr,
     SLOT_BYTES: tl.constexpr,
 ):
-    """mode==0: stage valid slot-0 put + invalid self-put in slot 1; mode==1: stage ONLY valid slot-1 put."""
+    """mode==0: valid slot 0 + invalid self-put slot 1; mode==1: ONLY valid slot 1; mode==2: ONLY valid slot 0."""
     peer = (RANK + 1) % WORLD_SIZE
     if mode == 0:
         ccu.putmem_nbi(ctrl_ptr, (RANK * 2 + 0) * SLOT_BYTES, 0, SLOT_BYTES, peer, RANK=RANK, WORLD_SIZE=WORLD_SIZE,
                        SLOT=0)
         ccu.putmem_nbi(ctrl_ptr, (RANK * 2 + 1) * SLOT_BYTES, SLOT_BYTES, SLOT_BYTES, RANK, RANK=RANK,
                        WORLD_SIZE=WORLD_SIZE, SLOT=1)
+    elif mode == 2:
+        ccu.putmem_nbi(ctrl_ptr, (RANK * 2 + 0) * SLOT_BYTES, 0, SLOT_BYTES, peer, RANK=RANK, WORLD_SIZE=WORLD_SIZE,
+                       SLOT=0)
     else:
         ccu.putmem_nbi(ctrl_ptr, (RANK * 2 + 1) * SLOT_BYTES, SLOT_BYTES, SLOT_BYTES, peer, RANK=RANK,
                        WORLD_SIZE=WORLD_SIZE, SLOT=1)
@@ -1163,6 +1264,24 @@ def run_distributed_ccu_verification() -> None:
         assert torch.equal(amb_a, ag_ref), "ambiguous shared-buffer registration wrote to wrong peer buffer"
         if rank != 0:
             assert float((amb_b.float() + 5.0).abs().max().item()) == 0.0, "amb_b was corrupted during amb_a collective"
+
+        # Registering sub-slices ("top" / "bottom") of an unregistered parent gemm_buffer must neither deadlock
+        # (when only one half is registered) nor misroute matmul_reduce_scatter inboxes across halves (R5 P1-1)
+        half_m = world_size * 16
+        half_g = torch.zeros((half_m, 64), dtype=torch.float16, device=device)
+        x_half = (torch.arange(half_m * 64, device=device, dtype=torch.float32) * 0.01 + rank).to(
+            torch.float16).reshape(half_m, 64)
+        w_half = (torch.arange(64 * 64, device=device, dtype=torch.float32) * 0.01).to(torch.float16).reshape(64, 64)
+        ctx.register_buffer("ut_half_top", half_g[:half_m // 2])
+        mm_rs_one_half = ccu.matmul_reduce_scatter(x_half, w_half, gemm_buffer=half_g, num_chunks=1)
+        ctx.register_buffer("ut_half_bot", half_g[half_m // 2:])
+        mm_rs_two_halves = ccu.matmul_reduce_scatter(x_half, w_half, gemm_buffer=half_g, num_chunks=1)
+        mm_full_ref = torch.matmul(x_half, w_half)
+        rs_half_ref = torch.empty((16, 64), dtype=torch.float16, device=device)
+        dist.reduce_scatter_tensor(rs_half_ref, mm_full_ref)
+        torch.npu.synchronize()
+        assert torch.allclose(mm_rs_one_half.float(), rs_half_ref.float(), atol=1e-1, rtol=1e-2)
+        assert torch.allclose(mm_rs_two_halves.float(), rs_half_ref.float(), atol=1e-1, rtol=1e-2)
 
         # Pairwise split mismatch must raise ValueError consistently on EVERY rank (#2)
         bad_in = [4] * world_size
@@ -1669,6 +1788,29 @@ def run_distributed_ccu_verification() -> None:
             w_can4.synchronize()
         if rank == 1 % world_size:
             assert float(can_dst[0 * 2 + 1].float().abs().max().item()) == 0.0, "late post-timeout commit replayed DMA!"
+        dist.barrier()
+
+        # Launch 4b (R5 P1-5): delayed slot-0 commit (epoch=4) followed IMMEDIATELY by valid slot-1 commit (epoch=5)
+        # BEFORE CCU starts polling -> generation-stamped descriptors must skip stale slot 0 and transfer ONLY slot 1!
+        can_dst.zero_()
+        torch.npu.synchronize()
+        dist.barrier()
+        if rank == 0:
+            _ut_partial_cancel_put_kernel[(1, )](mb_can.stage_ctrl(0), 2, 4, RANK=rank, WORLD_SIZE=world_size,
+                                                 SLOT_BYTES=slot_bytes_c)
+            _ut_partial_cancel_put_kernel[(1, )](mb_can.stage_ctrl(0), 1, 5, RANK=rank, WORLD_SIZE=world_size,
+                                                 SLOT_BYTES=slot_bytes_c)
+        else:
+            _ut_partial_cancel_put_kernel[(1, )](mb_can.stage_ctrl(0), 1, 5, RANK=rank, WORLD_SIZE=world_size,
+                                                 SLOT_BYTES=slot_bytes_c)
+        torch.npu.synchronize()
+        dist.barrier()
+        w_can5 = mb_can.prelaunch(0)
+        assert w_can5 is not None
+        w_can5.synchronize()
+        if rank == 1 % world_size:
+            assert float(can_dst[0 * 2 + 0].float().abs().max().item()) == 0.0, "stale slot-0 descriptor replayed!"
+            assert float((can_dst[0 * 2 + 1].float() - 51.0).abs().max().item()) == 0.0, "valid slot-1 transfer missed!"
         dist.barrier()
 
         # Launch 5 (R3/R4): epoch >= 512 (epoch=512) asymmetric timeout publishes exact -512 sentinel (not -2^62),

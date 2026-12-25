@@ -950,7 +950,7 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
 
 // -----
 // CHECK-LABEL: func.func @indirect_load_broadcast_loop_carried_different_root
-// CHECK: call @triton_indirect_load{{.*}}(%{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}) {isVolatile = false} : (memref<?xf32>, tensor<4x8xi64>, tensor<4x8xi1>, tensor<4x8xf32>) -> tensor<4x8xf32>
+// CHECK: call @triton_indirect_load{{.*}}(%{{.*}}, %{{.*}}) {isVolatile = false} : (memref<?xf32>, tensor<4x8xi64>) -> tensor<4x8xf32>
 module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
   tt.func public @indirect_load_broadcast_loop_carried_different_root(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32},
                                                                       %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32},

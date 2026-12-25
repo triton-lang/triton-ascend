@@ -85,7 +85,7 @@ module {
   }
 
   tt.func @scalar_fp8_to_fp32_rtne(%arg0: f8E4M3FN) -> f32 {
-    %0 = tt.fp_to_fp %arg0, rounding = rtne : f8E4M3FN -> f32
+    %0 = tt.fp_to_fp %arg0 : f8E4M3FN -> f32
     tt.return %0 : f32
   }
 

@@ -1,7 +1,7 @@
-// RUN: triton-opt --triton-to-unstructure --triton-to-linalg="named-ops=True" --split-input-file %s | FileCheck %s
+// RUN: triton-opt --triton-to-unstructure --triton-to-linalg="named-ops=true" --split-input-file %s | FileCheck %s
 // RUN: triton-opt --triton-to-unstructure --split-input-file %s | FileCheck %s --check-prefix=UNSTRUCTURE
-// RUN: triton-opt '--triton-to-unstructure=compile-on-910-95=True compile-mode=simd_simt_template' --split-input-file %s | FileCheck %s --check-prefix=UNSTRUCTURE
-// RUN: triton-opt '--triton-to-unstructure=compile-on-910-95=True compile-mode=simd_simt_template' '--triton-to-linalg=compile-on-910-95=True compile-mode=simd_simt_template' --split-input-file %s | FileCheck %s --check-prefix=SIMT-LINALG
+// RUN: triton-opt '--triton-to-unstructure=compile-on-910-95=true compile-mode=simd_simt_template' --split-input-file %s | FileCheck %s --check-prefix=UNSTRUCTURE
+// RUN: triton-opt '--triton-to-unstructure=compile-on-910-95=true compile-mode=simd_simt_template' '--triton-to-linalg=compile-on-910-95=true compile-mode=simd_simt_template' --split-input-file %s | FileCheck %s --check-prefix=SIMT-LINALG
 
 // The scalar byte offset 1 and lane offsets 63 + 4*i address i32 elements 16+i.
 // CHECK-LABEL: func.func @widen_tensor_offset

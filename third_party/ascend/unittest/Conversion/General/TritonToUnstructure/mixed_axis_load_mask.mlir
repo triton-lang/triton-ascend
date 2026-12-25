@@ -118,9 +118,7 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
   // EMPTY-LABEL: tt.func public @bounded_row_load_mask(
   // EMPTY-SAME: %[[OTHER:[a-zA-Z0-9_]+]]: tensor<3x32xf32>
   // EMPTY-NOT: tt.load
-  // EMPTY: %[[EMPTY_RESULT:.*]] = arith.select %{{.*}}, %{{.*}}, %[[OTHER]] {DiscreteMemAccess} : tensor<3x32xi1>, tensor<3x32xf32>
-  // EMPTY-NOT: tt.load
-  // EMPTY: tt.return %[[EMPTY_RESULT]] : tensor<3x32xf32>
+  // EMPTY: tt.return %[[OTHER]] : tensor<3x32xf32>
   tt.func public @bounded_row_load_mask(%input: !tt.ptr<f32>, %rows: i32, %other: tensor<3x32xf32>) -> tensor<3x32xf32> {
     %x = tt.make_range {start = 0 : i32, end = 3 : i32} : tensor<3xi32>
     %c = tt.make_range {start = 0 : i32, end = 32 : i32} : tensor<32xi32>

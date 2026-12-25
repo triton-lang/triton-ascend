@@ -1,7 +1,7 @@
-// RUN: triton-opt %s '--add_dynamic_cv_pipeline=compile-on-910-95=True' -verify-each | FileCheck %s --implicit-check-not=triton_ascend.dynamic_cv_pipeline.rc --implicit-check-not=ssbuffer.legacy_load_pipeline
-// RUN: sed 's/@tcb_pool_eligible(/@parallel_nsa_compression_bwd_kernel_dkv(/' %s | triton-opt '--add_dynamic_cv_pipeline=compile-on-910-95=True' -verify-each | FileCheck %s --implicit-check-not=triton_ascend.dynamic_cv_pipeline.rc --implicit-check-not=ssbuffer.legacy_load_pipeline
-// RUN: triton-opt %s '--add_dynamic_cv_pipeline=compile-on-910-95=True' --debug-only=pack-memref,unify-alloc-block,move-load-into-user -o /dev/null 2>&1 | FileCheck %s --check-prefix=PACKED-PATH --implicit-check-not='[unify-alloc-block]' --implicit-check-not='[move-load-into-user]'
-// RUN: sed 's/@tcb_pool_eligible(/@parallel_nsa_compression_bwd_kernel_dkv(/' %s | triton-opt '--add_dynamic_cv_pipeline=compile-on-910-95=True' --debug-only=pack-memref,unify-alloc-block,move-load-into-user -o /dev/null 2>&1 | FileCheck %s --check-prefix=LEGACY-PATH --implicit-check-not='[pack-memref]'
+// RUN: triton-opt %s '--add_dynamic_cv_pipeline=compile-on-910-95=true' -verify-each | FileCheck %s --implicit-check-not=triton_ascend.dynamic_cv_pipeline.rc --implicit-check-not=ssbuffer.legacy_load_pipeline
+// RUN: sed 's/@tcb_pool_eligible(/@parallel_nsa_compression_bwd_kernel_dkv(/' %s | triton-opt '--add_dynamic_cv_pipeline=compile-on-910-95=true' -verify-each | FileCheck %s --implicit-check-not=triton_ascend.dynamic_cv_pipeline.rc --implicit-check-not=ssbuffer.legacy_load_pipeline
+// RUN: triton-opt %s '--add_dynamic_cv_pipeline=compile-on-910-95=true' --debug-only=pack-memref,unify-alloc-block,move-load-into-user -o /dev/null 2>&1 | FileCheck %s --check-prefix=PACKED-PATH --implicit-check-not='[unify-alloc-block]' --implicit-check-not='[move-load-into-user]'
+// RUN: sed 's/@tcb_pool_eligible(/@parallel_nsa_compression_bwd_kernel_dkv(/' %s | triton-opt '--add_dynamic_cv_pipeline=compile-on-910-95=true' --debug-only=pack-memref,unify-alloc-block,move-load-into-user -o /dev/null 2>&1 | FileCheck %s --check-prefix=LEGACY-PATH --implicit-check-not='[pack-memref]'
 
 // Renaming the entry symbol selects the legacy load pipeline.
 // PACKED-PATH: [pack-memref] packed load unit of

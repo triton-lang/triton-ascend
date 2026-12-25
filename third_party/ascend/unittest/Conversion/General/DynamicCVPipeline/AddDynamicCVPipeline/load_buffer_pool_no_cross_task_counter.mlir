@@ -1,4 +1,4 @@
-// RUN: triton-opt %s --split-input-file '--add_dynamic_cv_pipeline=compile-on-910-95=True' -verify-each | FileCheck %s
+// RUN: triton-opt %s --split-input-file '--add_dynamic_cv_pipeline=compile-on-910-95=true' -verify-each | FileCheck %s
 
 // The runtime bias puts the startup check in the Vector scope. Neither Cube
 // matmul guard tests the other task's counter, so only dynamic_plan applies.

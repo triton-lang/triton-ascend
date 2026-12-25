@@ -1,4 +1,4 @@
-// RUN: triton-opt '--discrete-mask-access-conversion=compile-on-910-95=True compile-mode=simd_simt_template' --split-input-file %s | FileCheck %s
+// RUN: triton-opt '--discrete-mask-access-conversion=compile-on-910-95=true compile-mode=simd_simt_template' --split-input-file %s | FileCheck %s
 
 // CHECK-LABEL: tt.func @structured_disc_mask_atomic_add_2d
 // CHECK: arith.select {{.*}} : tensor<4x4xi1>, tensor<4x4xi32>

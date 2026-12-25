@@ -1,5 +1,5 @@
-// RUN: triton-opt --triton-to-linalg="named-ops=True" --split-input-file %s | FileCheck %s
-// RUN: triton-opt --triton-to-linalg="named-ops=True compile-on-910-95=True" --split-input-file %s | FileCheck %s
+// RUN: triton-opt --triton-to-linalg="named-ops=true" --split-input-file %s | FileCheck %s
+// RUN: triton-opt --triton-to-linalg="named-ops=true compile-on-910-95=true" --split-input-file %s | FileCheck %s
 
 // The original failure stores only the i8 value. Both accumulators must still
 // be initialized before NPU IR drops the unused index result.

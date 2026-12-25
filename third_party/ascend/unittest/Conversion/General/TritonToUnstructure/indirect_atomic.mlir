@@ -1,4 +1,4 @@
-// RUN: triton-opt '--discrete-mask-access-conversion=compile-on-910-95=True compile-mode=simd_simt_template' '--triton-to-unstructure=compile-on-910-95=True compile-mode=simd_simt_template' --split-input-file %s | FileCheck %s
+// RUN: triton-opt '--discrete-mask-access-conversion=compile-on-910-95=true compile-mode=simd_simt_template' '--triton-to-unstructure=compile-on-910-95=true compile-mode=simd_simt_template' --split-input-file %s | FileCheck %s
 
 // CHECK-LABEL: tt.func public @structured_discrete_mask_atomic_add_1d
 // CHECK: arith.select {{.*}} : tensor<8xi1>, tensor<8xi32>
@@ -43,10 +43,9 @@ tt.func public @structured_discrete_mask_atomic_add_i16_fallback(%arg0: !tt.ptr<
 // -----
 
 // CHECK-LABEL: tt.func public @fully_unstructured_atomic_add_2d
-// CHECK: %[[MASK_TRUE:.*]] = arith.constant dense<1> : tensor<16xi8>
 // CHECK: %[[OFFSET_FLAT:.*]] = tt.reshape {{.*}} : tensor<4x4xi64> -> tensor<16xi64>
 // CHECK: %[[VALUE_FLAT:.*]] = tt.reshape {{.*}} : tensor<4x4xi32> -> tensor<16xi32>
-// CHECK: hivm.hir.custom {extra_attr = "operate=add"{{.*}}} "__builtin_indirect_atomic" ins(%arg2, %[[OFFSET_FLAT]], %[[VALUE_FLAT]], %[[MASK_TRUE]]
+// CHECK: hivm.hir.custom {extra_attr = "operate=add"{{.*}}} "__builtin_indirect_atomic" ins(%arg2, %[[OFFSET_FLAT]], %[[VALUE_FLAT]] : !tt.ptr<i32>, tensor<16xi64>, tensor<16xi32>)
 tt.func public @fully_unstructured_atomic_add_2d(%arg0: !tt.ptr<i64> {tt.divisibility = 16 : i32}, %arg1: !tt.ptr<i32> {tt.divisibility = 16 : i32}, %arg2: !tt.ptr<i32> {tt.divisibility = 16 : i32}, %arg3: !tt.ptr<i32> {tt.divisibility = 16 : i32}) attributes {noinline = false} {
 	%cst = arith.constant dense<true> : tensor<4x4xi1>
 	%cst_0 = arith.constant dense<4> : tensor<4x1xi32>

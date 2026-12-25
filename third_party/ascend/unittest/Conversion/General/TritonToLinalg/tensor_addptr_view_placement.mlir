@@ -159,17 +159,20 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
 
 // -----
 
-// The source AddPtr is early, but its negative offset is materialized as an
-// index SSA value only at the tensor load. That actual operand does not
-// dominate the producer anchor, so the view must remain after the observer.
-// Cleanup can hoist the constant itself; the check intentionally observes the
-// view versus the read instead of relying on the final constant position.
+// The AddPtr is early, but negative offsets rebase the address at the load.
+// The rebased pointer and its view must stay after the observer. The resulting
+// view starts at offset zero relative to the adjusted byte address.
 // CHECK-LABEL: func.func @negative_origin_waits_for_operand(
 // CHECK-SAME: %[[SRC:[^ ,]+]]: memref<?xf32>
 // CHECK-SAME: %[[OBSERVER:[^ ,]+]]: memref<?xf32>
-// CHECK-NOT: memref.reinterpret_cast %[[SRC]]
+// CHECK-NOT: memref.extract_aligned_pointer_as_index %[[SRC]]
+// CHECK-NOT: memref.reinterpret_cast
 // CHECK: %[[OBSERVED:.*]] = memref.load %[[OBSERVER]]
-// CHECK: %[[VIEW:.*]] = memref.reinterpret_cast %[[SRC]] to offset: [{{[^]]+}}], sizes: [8], strides: [1]
+// CHECK: %[[BASE:.*]] = memref.extract_aligned_pointer_as_index %[[SRC]]
+// CHECK: %[[BYTE_ADDRESS:.*]] = arith.addi %[[BASE]], %{{.*}} : index
+// CHECK: %[[ADDRESS:.*]] = arith.index_cast %[[BYTE_ADDRESS]] : index to i64
+// CHECK: %[[PTR:.*]] = hivm.hir.pointer_cast(%[[ADDRESS]])
+// CHECK: %[[VIEW:.*]] = memref.reinterpret_cast %[[PTR]] to offset: [0], sizes: [8], strides: [1]
 // CHECK: memref.copy %[[VIEW]],
 // CHECK: return %[[OBSERVED]] : f32
 module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {

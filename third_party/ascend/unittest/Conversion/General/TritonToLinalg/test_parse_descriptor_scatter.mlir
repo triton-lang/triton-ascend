@@ -30,8 +30,8 @@ module attributes {hacc.target = #hacc.target<"Ascend910B2">} {
     %data_10 = tt.broadcast %data_8 : tensor<1x32xi32> -> tensor<32x32xi32>
     %data_11 = tt.addptr %data_9, %data_10 : tensor<32x32x!tt.ptr<f32>>, tensor<32x32xi32>
     %data_12 = tt.load %data_11 : tensor<32x32x!tt.ptr<f32>>
-    %desc_13 = tt.make_tensor_descriptor %out_ptr, [%c128_i32, %c128_i32], [%desc_0, %desc] : <f32>, <tensor<1x32xf32>>
-    tt.descriptor_scatter %desc_13[%idx_3, %y], %data_12 : !tt.tensordesc<tensor<1x32xf32>>, tensor<32xi32>, i32, tensor<32x32xf32>
+    %desc_13 = tt.make_tensor_descriptor %out_ptr, [%c128_i32, %c128_i32], [%desc_0, %desc] : <f32>, <1x32xf32>
+    tt.descriptor_scatter %desc_13[%idx_3, %y], %data_12 : !tt.tensordesc<1x32xf32>, tensor<32xi32>, i32, tensor<32x32xf32>
     tt.return
   }
 }

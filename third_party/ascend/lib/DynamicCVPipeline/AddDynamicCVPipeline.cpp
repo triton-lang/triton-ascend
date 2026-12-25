@@ -68,6 +68,22 @@ namespace triton {
 } // namespace triton
 } // namespace mlir
 
+static constexpr llvm::StringLiteral kTADynamicCVWhitelist[] = {
+    "_sdpa_infer_kernel",
+};
+
+static bool isInTADynamicCVWhitelist(ModuleOp moduleOp) {
+  bool matched = false;
+  moduleOp.walk([&](func::FuncOp funcOp) -> WalkResult {
+    if (llvm::is_contained(kTADynamicCVWhitelist, funcOp.getSymName())) {
+      matched = true;
+      return WalkResult::interrupt();
+    }
+    return WalkResult::advance();
+  });
+  return matched;
+}
+
 static std::optional<int64_t> getErrorCode(ModuleOp moduleOp) {
   auto errCodeAttr =
       moduleOp->getAttrOfType<IntegerAttr>(CVPipeline::ERRCODE_ATTR);
@@ -117,6 +133,15 @@ void AddDynamicCVPipelinePass::runOnOperation() {
 
   if (!compileOn91095Flag) {
     llvm::errs() << "Add-dynamic-cv-pipeline is only supported on 91095 now.\n";
+    return;
+  }
+
+  if (!isInTADynamicCVWhitelist(moduleOp)) {
+    moduleOp->removeAttr(CVPipeline::kInsertionOptimization);
+    CVPipeline::setFallbackAttr(moduleOp,
+                                CVPipeline::ERRCODE_USE_LOWERED_DYNAMIC);
+    LDBG("Kernel not in TA DynamicCV whitelist; deferring to NPUIR dynamic "
+         "CV pipeline.");
     return;
   }
 

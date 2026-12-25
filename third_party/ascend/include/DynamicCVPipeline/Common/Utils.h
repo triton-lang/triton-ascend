@@ -102,6 +102,7 @@ inline constexpr const char *ERRCODE_ATTR =
 static constexpr const int ERRCODE_FAILED = 1;
 static constexpr const int ERRCODE_IGNORED = 2;
 static constexpr const int ERRCODE_TUPLE_PRELOAD_FAILED = 3;
+static constexpr const int ERRCODE_USE_LOWERED_DYNAMIC = 4;
 constexpr int WHILE_LOOP_LIMIT = 100000;
 constexpr int64_t CACHE_TABLE_BUFFER_SIZE = 4096;
 constexpr int64_t BYTE_SIZE = 8;

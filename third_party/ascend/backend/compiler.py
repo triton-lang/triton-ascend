@@ -275,6 +275,15 @@ def _adjust_metadata_by_module_result(mod, metadata, opt, **kwargs):
     if rc == 3:
         metadata["disable_vf_operand_substitution"] = True
         return
+    if rc == 4:
+        # Kernel is not in the TA DynamicCV whitelist: revert TA-specific
+        # overrides and keep enable_dynamic_cv_pipeline=True to route to NPUIR.
+        metadata["enable_mixed_cv"] = kwargs["enable_mixed_cv"]
+        metadata["disable_auto_inject_block_sync"] = kwargs["disable_auto_inject_block_sync"]
+        metadata["set_workspace_multibuffer"] = kwargs["set_workspace_multibuffer"]
+        if opt.debug:
+            print("SSBUFFER return code=4, will route to NPUIR dynamic CV pipeline")
+        return
     if rc != -1 and rc > 0:
         # When the option dynamic_cv_pipeline is set to False,
         # these options should also reverted.
@@ -1120,9 +1129,20 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
 
         enable_dynamic_cv_pipeline = metadata["enable_dynamic_cv_pipeline"]
         if (enable_dynamic_cv_pipeline == True
-                and _is_a5_target_arch(metadata.get("target_arch", metadata.get("arch", "")))
-                and not metadata.get("disable_vf_operand_substitution", False)):
-            _compile_option_list += [f"--enable-vf-operand-substitution=True"]
+                and _is_a5_target_arch(metadata.get("target_arch", metadata.get("arch", "")))):
+            if not metadata.get("disable_vf_operand_substitution", False):
+                _compile_option_list += [f"--enable-vf-operand-substitution=True"]
+            if not (metadata.get("disable_auto_inject_block_sync") is True
+                    and metadata.get("set_workspace_multibuffer") == 0):
+                _compile_option_list += ["--enable-dynamic=true"]
+                if metadata.get("buf_slot_num_of_veccore") is not None:
+                    _compile_option_list += [f"--buf-slot-num-of-veccore={metadata['buf_slot_num_of_veccore']}"]
+                if metadata.get("buf_slot_num_of_crosscore") is not None:
+                    _compile_option_list += [f"--buf-slot-num-of-crosscore={metadata['buf_slot_num_of_crosscore']}"]
+                if metadata.get("buf_slot_num_of_gm") is not None:
+                    _compile_option_list += [f"--buf-slot-num-of-gm={metadata['buf_slot_num_of_gm']}"]
+                if metadata.get("enable_outer_main_loop", False):
+                    _compile_option_list += ["--enable-outer-main-loop=true"]
 
         enable_flatten = metadata["enable_flatten"]
         if enable_flatten is not None:

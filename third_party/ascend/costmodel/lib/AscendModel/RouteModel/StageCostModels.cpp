@@ -719,6 +719,94 @@ static void mapContiguousMemoryCompletion(
   if (outContiguousOps)
     *outContiguousOps = std::move(claimedContig);
 }
+
+struct IndirectContiguousCoverage {
+  double loadBytes = 0.0;
+  double loadOperations = 0.0;
+  double loadWarpInstructions = 0.0;
+  double inactiveRowLoadWarpCredit = 0.0;
+  double storeBytes = 0.0;
+  double storeOperations = 0.0;
+  double storeWarpInstructions = 0.0;
+};
+
+static IndirectContiguousCoverage mapIndirectStageContiguousAccesses(
+    const LogicalStage &stage, const StageWorkload &work,
+    const StageModeProfile &profile, StageMode mode, int64_t superblockFactor,
+    const HardwareProfile *hardwareProfile, StageResourceCycles &resources) {
+  IndirectContiguousCoverage cov;
+  if (!hardwareProfile || !hardwareProfile->contiguousMemoryParameters ||
+      stage.features.hasDot || stage.features.hasAtomicMemory ||
+      stage.features.hasPrefixScan || stage.features.synchronizationCount != 0)
+    return cov;
+
+  std::vector<ContiguousOpDesc> contigLoads;
+  std::vector<ContiguousOpDesc> contigStores;
+  for (const StageMemoryAccess &access : work.memoryAccesses) {
+    if (!ContiguousMemoryCostModel::isAccessEligible(access, profile))
+      continue;
+    const auto shape = accessShape(access);
+    if (!shape)
+      continue;
+    const double normalizedWarps = llvm::divideCeil(shape->second, int64_t(32));
+    if (access.store) {
+      contigStores.push_back(ContiguousMemoryCostModel::describeOp(access));
+      cov.storeBytes += access.count * shape->first;
+      cov.storeOperations += access.count;
+      cov.storeWarpInstructions += access.count * normalizedWarps;
+    } else {
+      contigLoads.push_back(ContiguousMemoryCostModel::describeOp(access));
+      cov.loadBytes += access.count * shape->first;
+      cov.loadOperations += access.count;
+      cov.loadWarpInstructions += access.count * normalizedWarps;
+      if (access.masked && access.effectiveRank() == 2 &&
+          access.activeElementRatio < 1.0 - 1.0e-9 && !access.shape.empty() &&
+          access.shape.back() >= 32 && access.shape.back() % 32 == 0) {
+        cov.inactiveRowLoadWarpCredit +=
+            access.count * normalizedWarps *
+            std::clamp(1.0 - access.activeElementRatio, 0.0, 1.0);
+      }
+    }
+  }
+  if (contigLoads.empty() && contigStores.empty())
+    return cov;
+
+  const int64_t logicalPrograms =
+      std::max<int64_t>(1, hardwareProfile->logicalProgramCountHint);
+  const int64_t physicalCores = hardwareProfile->physicalCoreCountHint > 0
+                                    ? hardwareProfile->physicalCoreCountHint
+                                    : 56;
+  const int64_t iters = std::max<int64_t>(1, stage.iterationCount);
+  const bool isLoop = stage.features.hasLoop && iters > 1;
+  const int64_t wsBytes = static_cast<int64_t>(std::min(
+      1e15, (work.loadBytes + work.storeBytes) * static_cast<double>(iters) *
+                static_cast<double>(logicalPrograms)));
+  const bool isCold = ContiguousMemoryCostModel::inferIsCold(wsBytes);
+  const double simtDivisor =
+      (mode == StageMode::SIMT)
+          ? static_cast<double>(std::max<int64_t>(1, superblockFactor))
+          : 1.0;
+  const double iterDivisor = isLoop ? static_cast<double>(iters) : 1.0;
+  const double perProgramIterDivisor = simtDivisor * iterDivisor;
+
+  if (!contigLoads.empty()) {
+    auto eval = ContiguousMemoryCostModel::evaluateStageOps(
+        *hardwareProfile->contiguousMemoryParameters, mode, contigLoads,
+        logicalPrograms, physicalCores, hardwareProfile->baseSimtWarpCount,
+        superblockFactor, iters, isLoop, stage.features.hasReduction, isCold,
+        /*productionAutoBlockify=*/true);
+    resources.load += eval.waveWindowCycles / perProgramIterDivisor;
+  }
+  if (!contigStores.empty()) {
+    auto eval = ContiguousMemoryCostModel::evaluateStageOps(
+        *hardwareProfile->contiguousMemoryParameters, mode, contigStores,
+        logicalPrograms, physicalCores, hardwareProfile->baseSimtWarpCount,
+        superblockFactor, iters, isLoop, stage.features.hasReduction, isCold,
+        /*productionAutoBlockify=*/true);
+    resources.store += eval.waveWindowCycles / perProgramIterDivisor;
+  }
+  return cov;
+}
 /// The single string form of a slot: the profile JSON key.
 
 } // namespace
@@ -2056,6 +2144,11 @@ static std::optional<StageResourceCycles> mapWorkload(
                    count);
     }
 
+    const IndirectContiguousCoverage contigCov =
+        mapIndirectStageContiguousAccesses(stage, work, profile, mode,
+                                           superblockFactor, hardwareProfile,
+                                           resources);
+
     // Exact dtype/shape curves are stronger evidence, but they are not an
     // admission policy.
     constexpr double coverageTolerance = 1.0e-9;
@@ -2068,21 +2161,26 @@ static std::optional<StageResourceCycles> mapWorkload(
     const double loadWarpCredit =
         genericLoadService ? work.complementaryLoadWarpServiceCredit : 0.0;
     const double uncoveredLoadBytes =
-        std::max(0.0, work.loadBytes - curvedLoadBytes - loadBytesCredit);
+        std::max(0.0, work.loadBytes - curvedLoadBytes - contigCov.loadBytes -
+                          loadBytesCredit);
     const double uncoveredLoadOperations =
-        std::max(0.0, work.loadOperations - curvedLoadOperations);
+        std::max(0.0, work.loadOperations - curvedLoadOperations -
+                          contigCov.loadOperations);
     const double uncoveredLoadWarpInstructions =
-        std::max(0.0, loads - curvedLoadWarpInstructions - loadWarpCredit);
+        std::max(0.0, loads - curvedLoadWarpInstructions -
+                          contigCov.loadWarpInstructions - loadWarpCredit);
     const bool hasFallbackLoad =
         uncoveredLoadBytes > coverageTolerance ||
         uncoveredLoadOperations > coverageTolerance ||
         uncoveredLoadWarpInstructions > coverageTolerance;
-    const double uncoveredStoreBytes =
-        std::max(0.0, work.storeBytes - curvedStoreBytes);
+    const double uncoveredStoreBytes = std::max(
+        0.0, work.storeBytes - curvedStoreBytes - contigCov.storeBytes);
     const double uncoveredStoreOperations =
-        std::max(0.0, work.storeOperations - curvedStoreOperations);
+        std::max(0.0, work.storeOperations - curvedStoreOperations -
+                          contigCov.storeOperations);
     const double uncoveredStoreWarpInstructions =
-        std::max(0.0, stores - curvedStoreWarpInstructions);
+        std::max(0.0, stores - curvedStoreWarpInstructions -
+                          contigCov.storeWarpInstructions);
     const bool hasFallbackStore =
         uncoveredStoreWarpInstructions > coverageTolerance ||
         uncoveredStoreBytes > coverageTolerance ||
@@ -2131,7 +2229,10 @@ static std::optional<StageResourceCycles> mapWorkload(
           uncoveredStoreBytes / profile.storeBytesPerCycle;
     } else {
       const double rowCredit =
-          genericLoadService ? inactiveRowLoadWarpCredit : 0.0;
+          genericLoadService
+              ? std::max(0.0, inactiveRowLoadWarpCredit -
+                                  contigCov.inactiveRowLoadWarpCredit)
+              : 0.0;
       resources.genericGmLoadWarpInstructions =
           std::max(0.0, uncoveredLoadWarpInstructions - rowCredit);
       resources.load += resources.genericGmLoadWarpInstructions /

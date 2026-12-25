@@ -130,12 +130,7 @@ IndirectGatherMemoryCostModel::nativeChainCost(const StagePartition &partition,
         return std::nullopt;
       memory.insert(op);
       if (stage.costModelKind == StageCostModelKind::IndirectGatherMemory) {
-        if (target || stage.workload.addressPatterns.size() != 1 ||
-            stage.workload.addressPatterns[0].axes.empty() ||
-            !llvm::all_of(stage.workload.addressPatterns[0].axes,
-                          [](const AddressAxisSummary &a) {
-                            return a.offsetAxisInfo == "unstructured";
-                          }))
+        if (target || !matchesLayout(stage))
           return std::nullopt;
         target = op;
       }

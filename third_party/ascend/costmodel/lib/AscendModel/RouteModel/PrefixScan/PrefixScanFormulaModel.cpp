@@ -1,5 +1,6 @@
 #include "AscendModel/RouteModel/PrefixScan/PrefixScanFormulaModel.h"
 #include "AscendModel/RouteModel/StageCostModels.h"
+#include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringSet.h"
 #include <algorithm>
@@ -646,6 +647,7 @@ mlir::ascend::parsePrefixScanFormulas(const llvm::json::Value &profile) {
   if (!formulas)
     return invalid();
   std::vector<PrefixScanFormula> result;
+  result.reserve(formulas->size());
   std::map<std::string, size_t> ids;
   for (const auto &entry : *formulas) {
     const auto *object = entry.getAsObject();
@@ -681,54 +683,52 @@ mlir::ascend::parsePrefixScanFormulas(const llvm::json::Value &profile) {
     if (root && formula.terms["scan_instruction_work"] <= 0)
       return invalid();
     if (!root) {
-      // Expand compact alternatives once at load time; matching stays scalar.
-      llvm::json::Array expanded;
+      // Borrow each alternative while building the final domains. Preserve
+      // operation/type/warp order for formulas with overlapping matches.
+      const auto alternatives = [](const llvm::json::Value *value)
+          -> llvm::ArrayRef<llvm::json::Value> {
+        if (!value)
+          return {};
+        if (const auto *array = value->getAsArray())
+          return {array->data(), array->size()};
+        return {value, 1};
+      };
+      formula.domains.reserve(domains->size());
       for (const auto &value : *domains) {
         const auto *domain = value.getAsObject();
         if (!domain)
           return invalid();
-        llvm::json::Array alternatives;
-        alternatives.push_back(llvm::json::Object(*domain));
-        for (const char *field : {"operation", "data_type", "warps"}) {
-          const auto *values = domain->getArray(field);
-          if (!values)
-            continue;
-          if (values->empty())
-            return invalid();
-          llvm::json::Array next;
-          for (const auto &alternative : alternatives)
-            for (const auto &item : *values) {
-              llvm::json::Object copy(*alternative.getAsObject());
-              copy[field] = item;
-              next.push_back(std::move(copy));
-            }
-          alternatives = std::move(next);
-        }
-        for (auto &alternative : alternatives)
-          expanded.push_back(std::move(alternative));
-      }
-      for (const auto &value : expanded) {
-        auto *domain = value.getAsObject();
-        if (!domain)
-          return invalid();
-        auto op = domain->getString("operation");
-        auto type = domain->getString("data_type");
+        auto operations = alternatives(domain->get("operation"));
+        auto types = alternatives(domain->get("data_type"));
+        auto warpCounts = alternatives(domain->get("warps"));
         auto branch = domain->getString("branch");
-        auto rank = domain->getInteger("rank"),
-             axis = domain->getInteger("axis");
-        auto warps = domain->getInteger("warps");
-        if (!op || !type || !branch || !rank || !axis || !warps || *rank < 1 ||
-            *axis < 0 || *axis >= *rank || *warps < 0 || *warps > 64 ||
-            !branches.count(branch->str()) ||
+        auto rank = domain->getInteger("rank");
+        auto axis = domain->getInteger("axis");
+        if (operations.empty() || types.empty() || warpCounts.empty() ||
+            !branch || !rank || !axis || *rank < 1 || *axis < 0 ||
+            *axis >= *rank || !branches.count(branch->str()) ||
             (branch->starts_with("layout_") &&
-             formula.projection != "row_major") ||
-            (*op != "cumprod" && *op != "cummax" && *op != "cummin") ||
-            (*type != "f16" && *type != "f32" && *type != "i32" &&
-             *type != "u32" && *type != "i64" && *type != "u64" &&
-             *type != "integer32" && *type != "integer64"))
+             formula.projection != "row_major"))
           return invalid();
-        formula.domains.push_back(
-            {op->str(), type->str(), branch->str(), *rank, *axis, *warps});
+        for (const auto &operation : operations) {
+          auto op = operation.getAsString();
+          if (!op || (*op != "cumprod" && *op != "cummax" && *op != "cummin"))
+            return invalid();
+          for (const auto &dataType : types) {
+            auto type = dataType.getAsString();
+            if (!type || (*type != "f16" && *type != "f32" && *type != "i32" &&
+                          *type != "u32" && *type != "i64" && *type != "u64" &&
+                          *type != "integer32" && *type != "integer64"))
+              return invalid();
+            for (const auto &warpCount : warpCounts) {
+              auto warps = warpCount.getAsInteger();
+              if (!warps || *warps < 0 || *warps > 64)
+                return invalid();
+              formula.domains.push_back({op->str(), type->str(), branch->str(),
+                                         *rank, *axis, *warps});
+            }
+          }
+        }
       }
     }
     ids[formula.id] = result.size();

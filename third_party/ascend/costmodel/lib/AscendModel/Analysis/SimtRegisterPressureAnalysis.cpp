@@ -399,6 +399,8 @@ llvm::Error SimtRegisterPressureAnalysis::analyze(ModuleOp module,
     }
   });
   Liveness liveness(module);
+  // All operations in a region see the same values live across its parent.
+  llvm::DenseMap<Operation *, SmallVector<Value>> liveAcrossParent;
   llvm::DenseMap<Operation *, int64_t> dotPredecessorCount;
   llvm::DenseMap<Operation *, int64_t> dotSuccessorCount;
   llvm::DenseMap<Operation *, int64_t> dotDepth;
@@ -597,15 +599,19 @@ llvm::Error SimtRegisterPressureAnalysis::analyze(ModuleOp module,
             live.insert(loop.getStep());
             live.insert(loop.getInductionVar());
           }
-          const auto *outer = liveness.getLiveness(parent->getBlock());
-          if (!outer)
-            continue;
-          for (Value value : outer->currentlyLiveValues(parent)) {
-            // Parent results do not exist yet while its region is executing.
-            if (value.getDefiningOp() != parent &&
-                !liveness.isDeadAfter(value, parent))
-              live.insert(value);
+          auto [it, inserted] = liveAcrossParent.try_emplace(parent);
+          if (inserted) {
+            const auto *outer = liveness.getLiveness(parent->getBlock());
+            if (!outer)
+              continue;
+            for (Value value : outer->currentlyLiveValues(parent)) {
+              // Parent results do not exist yet while its region is executing.
+              if (value.getDefiningOp() != parent &&
+                  !liveness.isDeadAfter(value, parent))
+                it->second.push_back(value);
+            }
           }
+          live.insert(it->second.begin(), it->second.end());
         }
         llvm::DenseSet<Value> counted;
         int64_t tensor = 0, scalar = 0, cross = 0, carried = 0, remat = 0;

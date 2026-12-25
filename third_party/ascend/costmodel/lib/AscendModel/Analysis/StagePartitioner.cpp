@@ -25,7 +25,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <limits>
+#include <numeric>
 #include <optional>
 #include <system_error>
 #include <utility>
@@ -66,7 +68,38 @@ static bool isPointerLikeType(Type type) {
 
 static std::optional<unsigned> getMemoryMaskOperandIndex(Operation *operation);
 static bool isMemoryMaskOnlyValue(Value value);
-static bool shouldSplitLoopBodyIntoStages(Operation *operation);
+/// Shared only while partitioning one immutable TTIR module.
+class PartitionLoops {
+public:
+  struct TripFacts {
+    int64_t workloadTripCount;
+    bool workloadUsesUpperBound;
+    bool workloadUsesFallback;
+    bool knownAtMostOne;
+  };
+
+  TripFacts tripFacts(Operation *loop, int64_t logicalProgramCountHint) {
+    auto key = std::make_pair(loop, logicalProgramCountHint);
+    auto it = tripCounts.find(key);
+    if (it != tripCounts.end())
+      return it->second;
+
+    // Keep the caller-specific fallback and estimate counters out of the cache.
+    const auto info = analyzeLoopTripCount(loop, logicalProgramCountHint);
+    const auto exact = info.constantTripCount ? info.constantTripCount
+                                              : info.launchBoundTripCount;
+    TripFacts facts{info.workloadTripCount, info.workloadUsesUpperBound,
+                    info.workloadUsesFallback, exact && *exact <= 1};
+    tripCounts.try_emplace(key, facts);
+    return facts;
+  }
+
+  bool shouldSplitLoopBodyIntoStages(Operation *operation);
+
+private:
+  llvm::DenseMap<std::pair<Operation *, int64_t>, TripFacts> tripCounts;
+  llvm::DenseMap<Operation *, bool> splitDecisions;
+};
 static bool isGridStrideLoop(Operation *operation);
 
 static bool isAddressOnlyLoopValue(Value root) {
@@ -819,10 +852,11 @@ static void accumulateReductionWorkload(Operation *operation,
   }
 }
 
+class SimtAxisInfoAnalyzer;
 static bool blockPointerCanUseFlatMemoryCurve(Value pointer, Type valueType);
-static StageMemoryAccess describeMemoryAccess(Operation *operation,
-                                              Value pointer, Type valueType,
-                                              bool store);
+static StageMemoryAccess
+describeMemoryAccess(Operation *operation, Value pointer, Type valueType,
+                     bool store, SimtAxisInfoAnalyzer *axisAnalyzer = nullptr);
 
 static double getNonNegativeNumericAttr(Operation *operation,
                                         llvm::ArrayRef<llvm::StringRef> names) {
@@ -1071,7 +1105,8 @@ static void accumulateOneOperation(
     Operation *operation, StageWorkload &work,
     RankedTensorType mappedTensor = {},
     const StageMemoryPatternAnalysis *memoryPatterns = nullptr,
-    const llvm::DenseSet<Operation *> *disallowedCubeTransposes = nullptr) {
+    const llvm::DenseSet<Operation *> *disallowedCubeTransposes = nullptr,
+    SimtAxisInfoAnalyzer *axisAnalyzer = nullptr) {
   if (!operation || operation->hasTrait<OpTrait::IsTerminator>())
     return;
   const llvm::StringRef name = operation->getName().getStringRef();
@@ -1138,7 +1173,7 @@ static void accumulateOneOperation(
     }
     work.memoryAccesses.push_back(
         describeMemoryAccess(operation, operation->getOperand(0),
-                             result.getType(), /*store=*/false));
+                             result.getType(), /*store=*/false, axisAnalyzer));
     // Credit a load only if all consumers use a supported dot operand path
     // in the same dynamic region. An escape or non-dot use retains GM cost.
     auto &paths = work.memoryAccesses.back().dotConsumerPaths;
@@ -1200,8 +1235,9 @@ static void accumulateOneOperation(
       work.indirectStoreBytes += getValueBytes(value);
       work.indirectStoreTransactions += logicalMemoryGroups;
     }
-    work.memoryAccesses.push_back(describeMemoryAccess(
-        operation, operation->getOperand(0), value.getType(), /*store=*/true));
+    work.memoryAccesses.push_back(
+        describeMemoryAccess(operation, operation->getOperand(0),
+                             value.getType(), /*store=*/true, axisAnalyzer));
     const bool indirect = isLoadedIndexDependentMemoryOp(operation);
     work.memoryAccesses.back().addressDependsOnLoadedIndex = indirect;
     const int64_t contiguousElements =
@@ -1384,33 +1420,39 @@ static std::optional<int64_t> getSplatConstantInteger(Value value) {
 
 using TensorAffineStrides = llvm::SmallVector<std::optional<int64_t>, 4>;
 
+static TensorAffineStrides
+makeUnknownTensorStrides(RankedTensorType outputType) {
+  TensorAffineStrides result;
+  result.reserve(outputType.getRank());
+  for (int64_t extent : outputType.getShape())
+    result.push_back(extent == 1 ? std::optional<int64_t>(int64_t(0))
+                                 : std::nullopt);
+  return result;
+}
+
 /// Infer the coefficient of each tensor index in a tensor-of-pointer offset.
 static std::optional<TensorAffineStrides>
 inferTensorAffineStrides(Value value, unsigned depth = 0) {
   auto outputType = dyn_cast<RankedTensorType>(value.getType());
-  if (!outputType || !outputType.hasStaticShape() || depth >= 32)
+  if (!outputType || !outputType.hasStaticShape())
     return std::nullopt;
+  if (depth >= 32)
+    return makeUnknownTensorStrides(outputType);
   const int64_t rank = outputType.getRank();
   Operation *definition = value.getDefiningOp();
   if (!definition)
-    return std::nullopt;
+    return makeUnknownTensorStrides(outputType);
   const llvm::StringRef name = definition->getName().getStringRef();
 
   if (name == "tt.make_range") {
     if (rank != 1)
-      return std::nullopt;
+      return makeUnknownTensorStrides(outputType);
     return TensorAffineStrides{int64_t(1)};
   }
   if (name == "tt.splat" || name == "arith.constant")
     return TensorAffineStrides(rank, int64_t(0));
-  if (name == "tt.load" || name == "tt.gather") {
-    TensorAffineStrides result;
-    result.reserve(rank);
-    for (int64_t extent : outputType.getShape())
-      result.push_back(extent == 1 ? std::optional<int64_t>(int64_t(0))
-                                   : std::nullopt);
-    return result;
-  }
+  if (name == "tt.load" || name == "tt.gather")
+    return makeUnknownTensorStrides(outputType);
 
   const bool shapePreservingCast =
       name == "arith.extsi" || name == "arith.extui" ||
@@ -1422,7 +1464,7 @@ inferTensorAffineStrides(Value value, unsigned depth = 0) {
     auto input =
         dyn_cast<RankedTensorType>(definition->getOperand(0).getType());
     if (!input || input.getShape() != outputType.getShape())
-      return std::nullopt;
+      return makeUnknownTensorStrides(outputType);
     return inferTensorAffineStrides(definition->getOperand(0), depth + 1);
   }
 
@@ -1431,7 +1473,7 @@ inferTensorAffineStrides(Value value, unsigned depth = 0) {
     auto input = inferTensorAffineStrides(definition->getOperand(0), depth + 1);
     if (!axis || !input || static_cast<int64_t>(input->size()) + 1 != rank ||
         axis.getInt() < 0 || axis.getInt() >= rank)
-      return std::nullopt;
+      return makeUnknownTensorStrides(outputType);
     input->insert(input->begin() + axis.getInt(), int64_t(0));
     return input;
   }
@@ -1442,14 +1484,14 @@ inferTensorAffineStrides(Value value, unsigned depth = 0) {
     auto input = inferTensorAffineStrides(definition->getOperand(0), depth + 1);
     if (!inputType || !inputType.hasStaticShape() || !input ||
         inputType.getRank() != rank)
-      return std::nullopt;
+      return makeUnknownTensorStrides(outputType);
     for (int64_t axis = 0; axis < rank; ++axis) {
       const int64_t from = inputType.getDimSize(axis);
       const int64_t to = outputType.getDimSize(axis);
       if (from == to)
         continue;
       if (from != 1 || to <= 0)
-        return std::nullopt;
+        return makeUnknownTensorStrides(outputType);
       (*input)[axis] = int64_t(0);
     }
     return input;
@@ -1457,12 +1499,12 @@ inferTensorAffineStrides(Value value, unsigned depth = 0) {
 
   auto combine = [&](bool subtract) -> std::optional<TensorAffineStrides> {
     if (definition->getNumOperands() != 2)
-      return std::nullopt;
+      return makeUnknownTensorStrides(outputType);
     auto lhs = inferTensorAffineStrides(definition->getOperand(0), depth + 1);
     auto rhs = inferTensorAffineStrides(definition->getOperand(1), depth + 1);
     if (!lhs || !rhs || lhs->size() != rhs->size() ||
         static_cast<int64_t>(lhs->size()) != rank)
-      return std::nullopt;
+      return makeUnknownTensorStrides(outputType);
     TensorAffineStrides result;
     result.reserve(rank);
     for (int64_t axis = 0; axis < rank; ++axis) {
@@ -1522,8 +1564,17 @@ inferTensorAffineStrides(Value value, unsigned depth = 0) {
       varyingCoefficients = &*rhs;
     else if (isUniform(rhs) && lhs && static_cast<int64_t>(lhs->size()) == rank)
       varyingCoefficients = &*lhs;
-    if (!varyingCoefficients)
-      return std::nullopt;
+    if (!varyingCoefficients) {
+      TensorAffineStrides result = makeUnknownTensorStrides(outputType);
+      if (lhs && rhs && static_cast<int64_t>(lhs->size()) == rank &&
+          static_cast<int64_t>(rhs->size()) == rank) {
+        for (int64_t axis = 0; axis < rank; ++axis)
+          if ((*lhs)[axis] && *(*lhs)[axis] == 0 && (*rhs)[axis] &&
+              *(*rhs)[axis] == 0)
+            result[axis] = int64_t(0);
+      }
+      return result;
+    }
     TensorAffineStrides result;
     result.reserve(rank);
     for (const auto &coefficient : *varyingCoefficients)
@@ -1532,7 +1583,36 @@ inferTensorAffineStrides(Value value, unsigned depth = 0) {
                            : std::nullopt);
     return result;
   }
-  return std::nullopt;
+
+  // Elementwise ops preserve axis invariance (stride 0) when every same-shape
+  // tensor operand is invariant along that axis; any other tensor op still
+  // retains rank and size-1 axes so unknown outer offsets do not erase proven
+  // inner-axis contiguity.
+  if (definition->getNumRegions() == 0 &&
+      (definition->hasTrait<OpTrait::Elementwise>() ||
+       name == "arith.select")) {
+    TensorAffineStrides result(rank, int64_t(0));
+    bool sawTensorOperand = false;
+    for (Value operand : definition->getOperands()) {
+      auto operandType = dyn_cast<RankedTensorType>(operand.getType());
+      if (!operandType)
+        continue;
+      sawTensorOperand = true;
+      if (!operandType.hasStaticShape() ||
+          operandType.getShape() != outputType.getShape())
+        return makeUnknownTensorStrides(outputType);
+      auto operandStrides = inferTensorAffineStrides(operand, depth + 1);
+      if (!operandStrides ||
+          static_cast<int64_t>(operandStrides->size()) != rank)
+        return makeUnknownTensorStrides(outputType);
+      for (int64_t axis = 0; axis < rank; ++axis)
+        if (outputType.getDimSize(axis) != 1 &&
+            (!(*operandStrides)[axis] || *(*operandStrides)[axis] != 0))
+          result[axis] = std::nullopt;
+    }
+    return sawTensorOperand ? result : makeUnknownTensorStrides(outputType);
+  }
+  return makeUnknownTensorStrides(outputType);
 }
 
 /// Detect address expressions that the SIMD backend currently expands into a
@@ -1976,15 +2056,765 @@ static void analyzeLoopAddressDependence(Operation *memOp, Value pointer,
   }
 }
 
-static StageMemoryAccess describeMemoryAccess(Operation *operation,
-                                              Value pointer, Type valueType,
-                                              bool store) {
+struct SimtAxisSummary {
+  llvm::SmallVector<int64_t, 4> contiguity;
+  llvm::SmallVector<int64_t, 4> divisibility;
+  llvm::SmallVector<int64_t, 4> constancy;
+  std::optional<int64_t> constantValue;
+
+  static constexpr int64_t kMaxDiv = 1LL << 30;
+
+  static SimtAxisSummary pessimistic(int64_t rank, int64_t defaultDiv = 1) {
+    SimtAxisSummary s;
+    const int64_t r = std::max<int64_t>(1, rank);
+    s.contiguity.assign(r, 1);
+    s.divisibility.assign(r, std::max<int64_t>(1, defaultDiv));
+    s.constancy.assign(r, 1);
+    return s;
+  }
+
+  static int64_t highestPow2(int64_t v) {
+    if (v == 0)
+      return kMaxDiv;
+    const uint64_t u = static_cast<uint64_t>(v);
+    const uint64_t p = u & (~u + 1ULL);
+    return static_cast<int64_t>(
+        std::min<uint64_t>(p, static_cast<uint64_t>(kMaxDiv)));
+  }
+
+  static int64_t gcdPos(int64_t a, int64_t b) {
+    const int64_t aa = std::max<int64_t>(1, a);
+    const int64_t bb = std::max<int64_t>(1, b);
+    return std::gcd(aa, bb);
+  }
+
+  static int64_t mulDiv(int64_t a, int64_t b) {
+    const int64_t aa = std::max<int64_t>(1, a);
+    const int64_t bb = std::max<int64_t>(1, b);
+    if (aa >= kMaxDiv || bb >= kMaxDiv || aa > kMaxDiv / bb)
+      return kMaxDiv;
+    return aa * bb;
+  }
+};
+
+class SimtAxisInfoAnalyzer {
+public:
+  explicit SimtAxisInfoAnalyzer(FunctionOpInterface func)
+      : hasJitDivisibilityMetadata_(detectJitDivisibilityMetadata(func)) {}
+
+  std::pair<int64_t, int64_t>
+  inferAlignmentBytes(Operation *operation, Value origPointer,
+                      int64_t elementBits,
+                      llvm::ArrayRef<int64_t> accessShape) {
+    const int64_t elemBytes = std::max<int64_t>(1, (elementBits + 7) / 8);
+    constexpr int64_t kMaxVecBytes = 16;
+    const int64_t maxVecElems = std::max<int64_t>(1, kMaxVecBytes / elemBytes);
+    if (elemBytes >= 8)
+      return {kMaxVecBytes, kMaxVecBytes};
+
+    int64_t ptrVecBytes = kMaxVecBytes;
+    int64_t maskVecBytes = kMaxVecBytes;
+
+    auto [curPtr, advanceInnerDivElems] =
+        unwrapBlockPointerAdvance(origPointer, accessShape, elemBytes);
+    Operation *ptrDef = curPtr ? curPtr.getDefiningOp() : nullptr;
+
+    const int64_t rank =
+        std::max<int64_t>(1, static_cast<int64_t>(accessShape.size()));
+    const int64_t innerDim = rank - 1;
+    const int64_t innerExtent =
+        accessShape.empty() ? 1 : std::max<int64_t>(1, accessShape.back());
+
+    if (ptrDef && ptrDef->getName().getStringRef() == "tt.make_tensor_ptr" &&
+        ptrDef->getNumOperands() == 1 + 3 * rank) {
+      auto baseInfo = evalAxis(ptrDef->getOperand(0), 0, elemBytes);
+      int64_t ptrDivBytes = baseInfo.divisibility[0];
+      auto offInfo =
+          evalAxis(ptrDef->getOperand(1 + 2 * rank + innerDim), 0, elemBytes);
+      const int64_t offDivElems = SimtAxisSummary::gcdPos(
+          offInfo.divisibility[0], advanceInnerDivElems);
+      ptrDivBytes = SimtAxisSummary::gcdPos(
+          ptrDivBytes, SimtAxisSummary::mulDiv(offDivElems, elemBytes));
+      for (int64_t d = 0; d < innerDim; ++d) {
+        if (accessShape[d] > 1) {
+          auto strideInfo =
+              evalAxis(ptrDef->getOperand(1 + rank + d), 0, elemBytes);
+          ptrDivBytes = SimtAxisSummary::gcdPos(
+              ptrDivBytes,
+              SimtAxisSummary::mulDiv(strideInfo.divisibility[0], elemBytes));
+        }
+      }
+      const int64_t maxMultiple = std::max<int64_t>(1, ptrDivBytes / elemBytes);
+      const int64_t vecElems =
+          std::min({maxVecElems, maxMultiple,
+                    SimtAxisSummary::highestPow2(innerExtent)});
+      ptrVecBytes =
+          std::clamp<int64_t>(vecElems * elemBytes, elemBytes, kMaxVecBytes);
+
+      bool innerChecked = false;
+      for (llvm::StringRef attrName : {"boundaryCheck", "boundary_check"}) {
+        if (auto bc = operation->getAttrOfType<DenseI32ArrayAttr>(attrName)) {
+          for (int32_t dim : bc.asArrayRef())
+            if (dim == innerDim)
+              innerChecked = true;
+        }
+      }
+      if (innerChecked) {
+        auto shapeInfo =
+            evalAxis(ptrDef->getOperand(1 + innerDim), 0, elemBytes);
+        const int64_t maskConstElems = SimtAxisSummary::gcdPos(
+            SimtAxisSummary::highestPow2(innerExtent),
+            SimtAxisSummary::gcdPos(shapeInfo.divisibility[0], offDivElems));
+        const int64_t maskElems = std::min(maxVecElems, maskConstElems);
+        maskVecBytes =
+            std::clamp<int64_t>(maskElems * elemBytes, elemBytes, kMaxVecBytes);
+      }
+    } else if (curPtr && isa<RankedTensorType>(curPtr.getType())) {
+      auto ptrInfo = evalAxis(curPtr, 0, elemBytes);
+      const int64_t dim = std::max<int64_t>(
+          0, static_cast<int64_t>(ptrInfo.divisibility.size()) - 1);
+      const int64_t ptrDivBytes = ptrInfo.divisibility[dim];
+      const int64_t ptrContig = std::max<int64_t>(1, ptrInfo.contiguity[dim]);
+      const int64_t maxMultiple = std::max<int64_t>(1, ptrDivBytes / elemBytes);
+      const int64_t vecElems = std::min({maxVecElems, maxMultiple, ptrContig});
+      ptrVecBytes =
+          std::clamp<int64_t>(vecElems * elemBytes, elemBytes, kMaxVecBytes);
+
+      if (auto maskIdx = getMemoryMaskOperandIndex(operation);
+          maskIdx && *maskIdx < operation->getNumOperands() &&
+          isPredicateType(operation->getOperand(*maskIdx).getType())) {
+        Value maskVal = operation->getOperand(*maskIdx);
+        if (isa<RankedTensorType>(maskVal.getType())) {
+          auto maskInfo = evalAxis(maskVal, 0, elemBytes);
+          const int64_t mDim = std::max<int64_t>(
+              0, static_cast<int64_t>(maskInfo.constancy.size()) - 1);
+          const int64_t maskConstElems =
+              std::max<int64_t>(1, maskInfo.constancy[mDim]);
+          const int64_t maskElems = std::min(maxVecElems, maskConstElems);
+          maskVecBytes = std::clamp<int64_t>(maskElems * elemBytes, elemBytes,
+                                             kMaxVecBytes);
+        }
+      }
+    }
+
+    return {ptrVecBytes, maskVecBytes};
+  }
+
+private:
+  bool hasJitDivisibilityMetadata_ = false;
+  llvm::DenseMap<Value, SimtAxisSummary> cache_;
+  llvm::SmallPtrSet<Value, 32> visiting_;
+
+  static bool detectJitDivisibilityMetadata(FunctionOpInterface func) {
+    // All Triton JIT functions emit `noinline` and/or `tt.divisibility` arg
+    // attrs. Synthetic handwritten MLIR UTs omit both, so their unannotated
+    // function arguments default to aligned (16).
+    if (!func)
+      return false;
+    if (func->hasAttr("noinline"))
+      return true;
+    for (unsigned i = 0; i < func.getNumArguments(); ++i)
+      if (func.getArgAttr(i, "tt.divisibility"))
+        return true;
+    return false;
+  }
+
+  static int64_t getValueRank(Value v) {
+    if (auto rTy = dyn_cast<RankedTensorType>(v.getType()))
+      return std::max<int64_t>(1, rTy.getRank());
+    return 1;
+  }
+
+  static void applyOpHints(Operation *op, SimtAxisSummary &s) {
+    auto applyHint = [&](llvm::StringRef attrName,
+                         llvm::SmallVector<int64_t, 4> &dst) {
+      Attribute attr = op->getDiscardableAttr(attrName);
+      if (!attr)
+        return;
+      if (auto intAttr = dyn_cast<IntegerAttr>(attr)) {
+        const int64_t val =
+            std::max<int64_t>(1, intAttr.getValue().getZExtValue());
+        dst.assign(dst.size(), val);
+      } else if (auto denseAttr = dyn_cast<DenseElementsAttr>(attr)) {
+        if (denseAttr.getElementType().isIntOrIndex()) {
+          llvm::SmallVector<int64_t, 4> vals;
+          for (const APInt &ap : denseAttr.getValues<APInt>())
+            vals.push_back(std::max<int64_t>(1, ap.getZExtValue()));
+          if (vals.size() == dst.size())
+            dst = std::move(vals);
+        }
+      }
+    };
+    applyHint("tt.contiguity", s.contiguity);
+    applyHint("tt.divisibility", s.divisibility);
+    applyHint("tt.constancy", s.constancy);
+  }
+
+  // Unwrap tt.advance chains (both straight-line and scf.for iter_args) back
+  // to tt.make_tensor_ptr while accumulating the GCD of inner-dim advance
+  // offsets. Bounded by kMaxAdvanceDepth + seenPtrs to prevent cycles.
+  std::pair<Value, int64_t>
+  unwrapBlockPointerAdvance(Value origPointer,
+                            llvm::ArrayRef<int64_t> accessShape,
+                            int64_t elemBytes) {
+    constexpr unsigned kMaxAdvanceDepth = 32;
+    const int64_t shapeRank = static_cast<int64_t>(accessShape.size());
+    int64_t advanceInnerDivElems = SimtAxisSummary::kMaxDiv;
+    llvm::SmallPtrSet<Value, 16> seenPtrs;
+
+    auto recordAdvanceOp = [&](Operation *advOp) {
+      if (shapeRank > 0 && advOp->getNumOperands() == 1 + shapeRank) {
+        auto advInfo = evalAxis(advOp->getOperand(shapeRank), 0, elemBytes);
+        advanceInnerDivElems = SimtAxisSummary::gcdPos(advanceInnerDivElems,
+                                                       advInfo.divisibility[0]);
+      }
+    };
+
+    Value curPtr = origPointer;
+    for (unsigned step = 0; step < kMaxAdvanceDepth && curPtr; ++step) {
+      if (!seenPtrs.insert(curPtr).second)
+        break;
+      if (Operation *ptrDef = curPtr.getDefiningOp()) {
+        if (ptrDef->getName().getStringRef() == "tt.advance" &&
+            ptrDef->getNumOperands() >= 1) {
+          recordAdvanceOp(ptrDef);
+          curPtr = ptrDef->getOperand(0);
+          continue;
+        }
+        break;
+      }
+      auto arg = dyn_cast<BlockArgument>(curPtr);
+      if (!arg || !arg.getOwner())
+        break;
+      auto forOp = dyn_cast_or_null<scf::ForOp>(arg.getOwner()->getParentOp());
+      if (!forOp || arg == forOp.getInductionVar())
+        break;
+      OpOperand *initOp = forOp.getTiedLoopInit(arg);
+      if (!initOp)
+        break;
+      // Track any loop-carried tt.advance chain feeding this iter_arg's yield.
+      if (auto yieldOp =
+              dyn_cast<scf::YieldOp>(forOp.getBody()->getTerminator())) {
+        const unsigned iterIdx = arg.getArgNumber() - 1;
+        if (iterIdx < yieldOp.getNumOperands()) {
+          Value yPtr = yieldOp.getOperand(iterIdx);
+          llvm::SmallPtrSet<Value, 8> seenYield;
+          for (unsigned yStep = 0;
+               yStep < kMaxAdvanceDepth && yPtr && yPtr != curPtr; ++yStep) {
+            if (!seenYield.insert(yPtr).second)
+              break;
+            Operation *yDef = yPtr.getDefiningOp();
+            if (!yDef || yDef->getName().getStringRef() != "tt.advance" ||
+                yDef->getNumOperands() < 1)
+              break;
+            recordAdvanceOp(yDef);
+            yPtr = yDef->getOperand(0);
+          }
+        }
+      }
+      curPtr = initOp->get();
+    }
+    return {curPtr, advanceInnerDivElems};
+  }
+
+  SimtAxisSummary evalBlockArgument(BlockArgument arg, int64_t rank, int depth,
+                                    int64_t fallbackElemBytes) {
+    Operation *parent =
+        arg.getOwner() ? arg.getOwner()->getParentOp() : nullptr;
+    if (auto func = dyn_cast_or_null<FunctionOpInterface>(parent)) {
+      const int64_t defaultDiv = hasJitDivisibilityMetadata_ ? 1 : 16;
+      auto res = SimtAxisSummary::pessimistic(rank, defaultDiv);
+      const unsigned idx = arg.getArgNumber();
+      if (auto attr =
+              func.getArgAttrOfType<IntegerAttr>(idx, "tt.divisibility"))
+        res.divisibility.assign(
+            rank, std::max<int64_t>(1, attr.getValue().getZExtValue()));
+      if (auto attr = func.getArgAttrOfType<IntegerAttr>(idx, "tt.contiguity"))
+        res.contiguity.assign(
+            rank, std::max<int64_t>(1, attr.getValue().getZExtValue()));
+      if (auto attr = func.getArgAttrOfType<IntegerAttr>(idx, "tt.constancy"))
+        res.constancy.assign(
+            rank, std::max<int64_t>(1, attr.getValue().getZExtValue()));
+      return res;
+    }
+    if (auto forOp = dyn_cast_or_null<scf::ForOp>(parent)) {
+      if (arg == forOp.getInductionVar()) {
+        auto lb = evalAxis(forOp.getLowerBound(), depth + 1, fallbackElemBytes);
+        auto step = evalAxis(forOp.getStep(), depth + 1, fallbackElemBytes);
+        auto res = SimtAxisSummary::pessimistic(1);
+        res.divisibility[0] =
+            SimtAxisSummary::gcdPos(lb.divisibility[0], step.divisibility[0]);
+        return res;
+      }
+      if (auto *initOp = forOp.getTiedLoopInit(arg)) {
+        auto initInfo = evalAxis(initOp->get(), depth + 1, fallbackElemBytes);
+        if (auto yieldOp =
+                dyn_cast<scf::YieldOp>(forOp.getBody()->getTerminator())) {
+          const unsigned iterIdx = arg.getArgNumber() - 1;
+          if (iterIdx < yieldOp.getNumOperands()) {
+            Value yVal = yieldOp.getOperand(iterIdx);
+            if (Operation *yDef = yVal.getDefiningOp()) {
+              const llvm::StringRef yName = yDef->getName().getStringRef();
+              if ((yName == "tt.addptr" || yName == "arith.addi" ||
+                   yName == "arith.subi") &&
+                  yDef->getNumOperands() >= 2 && yDef->getOperand(0) == arg) {
+                auto stepInfo =
+                    evalAxis(yDef->getOperand(1), depth + 1, fallbackElemBytes);
+                int64_t stepScale = 1;
+                if (yName == "tt.addptr") {
+                  Type pTy = yDef->getOperand(0).getType();
+                  if (auto rTy = dyn_cast<RankedTensorType>(pTy))
+                    pTy = rTy.getElementType();
+                  if (auto ptrTy = dyn_cast<triton::PointerType>(pTy))
+                    stepScale = std::max<int64_t>(
+                        1, (getElementBits(ptrTy.getPointeeType()) + 7) / 8);
+                  else
+                    stepScale = fallbackElemBytes;
+                }
+                for (int64_t d = 0;
+                     d < rank &&
+                     d < static_cast<int64_t>(stepInfo.divisibility.size());
+                     ++d) {
+                  const int64_t sDiv = SimtAxisSummary::mulDiv(
+                      stepInfo.divisibility[d], stepScale);
+                  initInfo.divisibility[d] =
+                      SimtAxisSummary::gcdPos(initInfo.divisibility[d], sDiv);
+                }
+              }
+            }
+          }
+        }
+        return initInfo;
+      }
+    }
+    return SimtAxisSummary::pessimistic(rank);
+  }
+
+  std::optional<SimtAxisSummary> evalConstantOrRange(Operation *def, Value v,
+                                                     int64_t rank) {
+    const llvm::StringRef name = def->getName().getStringRef();
+    if (auto constOp = dyn_cast<arith::ConstantOp>(def)) {
+      SimtAxisSummary res = SimtAxisSummary::pessimistic(rank);
+      Attribute valAttr = constOp.getValue();
+      if (auto intAttr = dyn_cast<IntegerAttr>(valAttr)) {
+        const int64_t cv = intAttr.getValue().getSExtValue();
+        res.divisibility[0] = SimtAxisSummary::highestPow2(cv);
+        res.constantValue = cv;
+      } else if (auto splat = dyn_cast<SplatElementsAttr>(valAttr)) {
+        if (auto intAttr =
+                dyn_cast<IntegerAttr>(splat.getSplatValue<Attribute>())) {
+          const int64_t cv = intAttr.getValue().getSExtValue();
+          auto rTy = dyn_cast<RankedTensorType>(v.getType());
+          res.contiguity.assign(rank, 1);
+          res.divisibility.assign(rank, SimtAxisSummary::highestPow2(cv));
+          res.constancy.clear();
+          for (int64_t d = 0; d < rank; ++d)
+            res.constancy.push_back(
+                (rTy && rTy.hasStaticShape())
+                    ? std::max<int64_t>(1, rTy.getDimSize(d))
+                    : 1);
+          res.constantValue = cv;
+        }
+      }
+      return res;
+    }
+    if (name == "tt.make_range") {
+      SimtAxisSummary res = SimtAxisSummary::pessimistic(rank);
+      auto startAttr = def->getAttrOfType<IntegerAttr>("start");
+      auto endAttr = def->getAttrOfType<IntegerAttr>("end");
+      if (startAttr && endAttr) {
+        const int64_t start = startAttr.getInt();
+        const int64_t end = endAttr.getInt();
+        res.contiguity[0] = std::max<int64_t>(1, end - start);
+        res.divisibility[0] = SimtAxisSummary::highestPow2(start);
+        res.constancy[0] = 1;
+      }
+      return res;
+    }
+    return std::nullopt;
+  }
+
+  std::optional<SimtAxisSummary> evalShapeTransform(Operation *def, Value v,
+                                                    int64_t rank, int depth,
+                                                    int64_t fallbackElemBytes) {
+    const llvm::StringRef name = def->getName().getStringRef();
+    if (name == "tt.splat" && def->getNumOperands() >= 1) {
+      SimtAxisSummary res = SimtAxisSummary::pessimistic(rank);
+      auto opInfo = evalAxis(def->getOperand(0), depth + 1, fallbackElemBytes);
+      auto rTy = dyn_cast<RankedTensorType>(v.getType());
+      res.contiguity.assign(rank, 1);
+      res.divisibility.assign(rank, opInfo.divisibility[0]);
+      res.constancy.clear();
+      for (int64_t d = 0; d < rank; ++d)
+        res.constancy.push_back((rTy && rTy.hasStaticShape())
+                                    ? std::max<int64_t>(1, rTy.getDimSize(d))
+                                    : 1);
+      res.constantValue = opInfo.constantValue;
+      return res;
+    }
+    if (name == "tt.expand_dims" && def->getNumOperands() >= 1) {
+      SimtAxisSummary res = SimtAxisSummary::pessimistic(rank);
+      auto opInfo = evalAxis(def->getOperand(0), depth + 1, fallbackElemBytes);
+      auto axisAttr = def->getAttrOfType<IntegerAttr>("axis");
+      const int64_t axis = axisAttr ? axisAttr.getInt() : 0;
+      int64_t newDiv = 1;
+      if (opInfo.constantValue.has_value()) {
+        newDiv = SimtAxisSummary::highestPow2(*opInfo.constantValue);
+      } else if (!opInfo.divisibility.empty()) {
+        newDiv = opInfo.contiguity[0] > 1 ? 1 : opInfo.divisibility[0];
+        for (size_t d = 1; d < opInfo.divisibility.size(); ++d)
+          newDiv = SimtAxisSummary::gcdPos(
+              newDiv, opInfo.contiguity[d] > 1 ? 1 : opInfo.divisibility[d]);
+      }
+      res.contiguity = opInfo.contiguity;
+      res.divisibility = opInfo.divisibility;
+      res.constancy = opInfo.constancy;
+      const int64_t pos = std::clamp<int64_t>(
+          axis, 0, static_cast<int64_t>(res.divisibility.size()));
+      res.contiguity.insert(res.contiguity.begin() + pos, 1);
+      res.divisibility.insert(res.divisibility.begin() + pos, newDiv);
+      res.constancy.insert(res.constancy.begin() + pos, 1);
+      res.constantValue = opInfo.constantValue;
+      return res;
+    }
+    if (name == "tt.broadcast" && def->getNumOperands() >= 1) {
+      SimtAxisSummary res = SimtAxisSummary::pessimistic(rank);
+      auto opInfo = evalAxis(def->getOperand(0), depth + 1, fallbackElemBytes);
+      auto retTy = dyn_cast<RankedTensorType>(v.getType());
+      auto opTy = dyn_cast<RankedTensorType>(def->getOperand(0).getType());
+      if (retTy && opTy && retTy.hasStaticShape() && opTy.hasStaticShape() &&
+          retTy.getRank() == opTy.getRank()) {
+        res.contiguity.clear();
+        res.divisibility.clear();
+        res.constancy.clear();
+        for (int64_t d = 0; d < rank; ++d) {
+          const bool bcastDim = opTy.getDimSize(d) == 1;
+          res.contiguity.push_back(bcastDim ? 1 : opInfo.contiguity[d]);
+          res.divisibility.push_back(opInfo.divisibility[d]);
+          res.constancy.push_back(
+              bcastDim ? std::max<int64_t>(1, retTy.getDimSize(d))
+                       : opInfo.constancy[d]);
+        }
+        res.constantValue = opInfo.constantValue;
+      }
+      return res;
+    }
+    if ((name == "arith.extsi" || name == "arith.extui" ||
+         name == "arith.trunci" || name == "arith.index_cast" ||
+         name == "tt.bitcast" || name == "unrealized_conversion_cast") &&
+        def->getNumOperands() >= 1) {
+      return evalAxis(def->getOperand(0), depth + 1, fallbackElemBytes);
+    }
+    return std::nullopt;
+  }
+
+  std::optional<SimtAxisSummary> evalArithmetic(Operation *def, Value v,
+                                                int64_t rank, int depth,
+                                                int64_t fallbackElemBytes) {
+    const llvm::StringRef name = def->getName().getStringRef();
+    if ((name == "arith.addi" || name == "arith.subi" || name == "tt.addptr") &&
+        def->getNumOperands() >= 2) {
+      SimtAxisSummary res = SimtAxisSummary::pessimistic(rank);
+      auto lhs = evalAxis(def->getOperand(0), depth + 1, fallbackElemBytes);
+      auto rhs = evalAxis(def->getOperand(1), depth + 1, fallbackElemBytes);
+      int64_t rhsScale = 1;
+      if (name == "tt.addptr") {
+        Type pTy = def->getOperand(0).getType();
+        if (auto rTy = dyn_cast<RankedTensorType>(pTy))
+          pTy = rTy.getElementType();
+        if (auto ptrTy = dyn_cast<triton::PointerType>(pTy))
+          rhsScale = std::max<int64_t>(
+              1, (getElementBits(ptrTy.getPointeeType()) + 7) / 8);
+        else
+          rhsScale = fallbackElemBytes;
+      }
+      for (int64_t d = 0; d < rank; ++d) {
+        const int64_t ld =
+            d < static_cast<int64_t>(lhs.divisibility.size()) ? d : 0;
+        const int64_t rd =
+            d < static_cast<int64_t>(rhs.divisibility.size()) ? d : 0;
+        const int64_t rDiv =
+            SimtAxisSummary::mulDiv(rhs.divisibility[rd], rhsScale);
+        res.divisibility[d] =
+            SimtAxisSummary::gcdPos(lhs.divisibility[ld], rDiv);
+        res.constancy[d] =
+            SimtAxisSummary::gcdPos(lhs.constancy[ld], rhs.constancy[rd]);
+        if (name == "arith.subi") {
+          res.contiguity[d] =
+              SimtAxisSummary::gcdPos(lhs.contiguity[ld], rhs.constancy[rd]);
+        } else {
+          res.contiguity[d] = std::max(
+              SimtAxisSummary::gcdPos(lhs.constancy[ld], rhs.contiguity[rd]),
+              SimtAxisSummary::gcdPos(lhs.contiguity[ld], rhs.constancy[rd]));
+        }
+      }
+      if (lhs.constantValue && rhs.constantValue) {
+        if (name == "arith.addi")
+          res.constantValue = *lhs.constantValue + *rhs.constantValue;
+        else if (name == "arith.subi")
+          res.constantValue = *lhs.constantValue - *rhs.constantValue;
+        else
+          res.constantValue =
+              *lhs.constantValue + (*rhs.constantValue) * rhsScale;
+      }
+      return res;
+    }
+    if (name == "arith.muli" && def->getNumOperands() >= 2) {
+      SimtAxisSummary res = SimtAxisSummary::pessimistic(rank);
+      auto lhs = evalAxis(def->getOperand(0), depth + 1, fallbackElemBytes);
+      auto rhs = evalAxis(def->getOperand(1), depth + 1, fallbackElemBytes);
+      for (int64_t d = 0; d < rank; ++d) {
+        const int64_t ld =
+            d < static_cast<int64_t>(lhs.divisibility.size()) ? d : 0;
+        const int64_t rd =
+            d < static_cast<int64_t>(rhs.divisibility.size()) ? d : 0;
+        const bool rhsIs1 = rhs.constantValue && *rhs.constantValue == 1;
+        const bool lhsIs1 = lhs.constantValue && *lhs.constantValue == 1;
+        const int64_t lDiv =
+            (lhs.contiguity[ld] > 1 && !rhsIs1) ? 1 : lhs.divisibility[ld];
+        const int64_t rDiv =
+            (rhs.contiguity[rd] > 1 && !lhsIs1) ? 1 : rhs.divisibility[rd];
+        res.divisibility[d] = SimtAxisSummary::mulDiv(lDiv, rDiv);
+        res.constancy[d] =
+            SimtAxisSummary::gcdPos(lhs.constancy[ld], rhs.constancy[rd]);
+        res.contiguity[d] = std::max(rhsIs1 ? lhs.contiguity[ld] : 1,
+                                     lhsIs1 ? rhs.contiguity[rd] : 1);
+      }
+      if (lhs.constantValue && rhs.constantValue)
+        res.constantValue = (*lhs.constantValue) * (*rhs.constantValue);
+      return res;
+    }
+    if (name == "arith.shli" && def->getNumOperands() >= 2) {
+      SimtAxisSummary res = SimtAxisSummary::pessimistic(rank);
+      auto lhs = evalAxis(def->getOperand(0), depth + 1, fallbackElemBytes);
+      auto rhs = evalAxis(def->getOperand(1), depth + 1, fallbackElemBytes);
+      const int64_t shift = (rhs.constantValue && *rhs.constantValue >= 0 &&
+                             *rhs.constantValue < 30)
+                                ? *rhs.constantValue
+                                : 0;
+      for (int64_t d = 0; d < rank; ++d) {
+        const int64_t ld =
+            d < static_cast<int64_t>(lhs.divisibility.size()) ? d : 0;
+        const int64_t lDiv =
+            (lhs.contiguity[ld] > 1 && shift > 0) ? 1 : lhs.divisibility[ld];
+        res.divisibility[d] = SimtAxisSummary::mulDiv(lDiv, 1LL << shift);
+        res.contiguity[d] = (shift == 0) ? lhs.contiguity[ld] : 1;
+        res.constancy[d] =
+            SimtAxisSummary::gcdPos(lhs.constancy[ld], rhs.constancy[0]);
+      }
+      return res;
+    }
+    if ((name == "arith.divsi" || name == "arith.divui" ||
+         name == "arith.shrsi" || name == "arith.shrui") &&
+        def->getNumOperands() >= 2) {
+      SimtAxisSummary res = SimtAxisSummary::pessimistic(rank);
+      auto lhs = evalAxis(def->getOperand(0), depth + 1, fallbackElemBytes);
+      auto rhs = evalAxis(def->getOperand(1), depth + 1, fallbackElemBytes);
+      auto rTy = dyn_cast<RankedTensorType>(v.getType());
+      int64_t pow2Div = 0;
+      if (rhs.constantValue) {
+        if (name == "arith.shrsi" || name == "arith.shrui") {
+          if (*rhs.constantValue >= 0 && *rhs.constantValue < 30)
+            pow2Div = 1LL << *rhs.constantValue;
+        } else if (*rhs.constantValue > 0 &&
+                   llvm::isPowerOf2_64(
+                       static_cast<uint64_t>(*rhs.constantValue))) {
+          pow2Div = *rhs.constantValue;
+        }
+      }
+      for (int64_t d = 0; d < rank; ++d) {
+        const int64_t ld =
+            d < static_cast<int64_t>(lhs.divisibility.size()) ? d : 0;
+        const int64_t rd =
+            d < static_cast<int64_t>(rhs.divisibility.size()) ? d : 0;
+        const int64_t dimSize =
+            (rTy && rTy.hasStaticShape()) ? rTy.getDimSize(d) : 1;
+        if (pow2Div > 0 && lhs.contiguity[ld] == 1)
+          res.divisibility[d] =
+              std::max<int64_t>(1, lhs.divisibility[ld] / pow2Div);
+        int64_t cHint =
+            SimtAxisSummary::gcdPos(lhs.constancy[ld], rhs.constancy[rd]);
+        if (lhs.contiguity[ld] == dimSize && rhs.constancy[rd] == dimSize) {
+          const int64_t rDivEff =
+              (name == "arith.shrsi" || name == "arith.shrui")
+                  ? std::max<int64_t>(1, pow2Div)
+                  : rhs.divisibility[rd];
+          cHint = std::max(cHint, SimtAxisSummary::gcdPos(
+                                      lhs.contiguity[ld],
+                                      SimtAxisSummary::gcdPos(
+                                          lhs.divisibility[ld], rDivEff)));
+        }
+        res.constancy[d] = cHint;
+      }
+      return res;
+    }
+    if ((name == "arith.remsi" || name == "arith.remui") &&
+        def->getNumOperands() >= 2) {
+      SimtAxisSummary res = SimtAxisSummary::pessimistic(rank);
+      auto lhs = evalAxis(def->getOperand(0), depth + 1, fallbackElemBytes);
+      auto rhs = evalAxis(def->getOperand(1), depth + 1, fallbackElemBytes);
+      auto rTy = dyn_cast<RankedTensorType>(v.getType());
+      for (int64_t d = 0; d < rank; ++d) {
+        const int64_t ld =
+            d < static_cast<int64_t>(lhs.divisibility.size()) ? d : 0;
+        const int64_t rd =
+            d < static_cast<int64_t>(rhs.divisibility.size()) ? d : 0;
+        const int64_t dimSize =
+            (rTy && rTy.hasStaticShape()) ? rTy.getDimSize(d) : 1;
+        if (rhs.constancy[rd] > 1)
+          res.divisibility[d] = SimtAxisSummary::gcdPos(lhs.divisibility[ld],
+                                                        rhs.divisibility[rd]);
+        if (lhs.contiguity[ld] == dimSize && rhs.constancy[rd] == dimSize)
+          res.contiguity[d] = SimtAxisSummary::gcdPos(
+              lhs.contiguity[ld],
+              SimtAxisSummary::gcdPos(lhs.divisibility[ld],
+                                      rhs.divisibility[rd]));
+        res.constancy[d] =
+            SimtAxisSummary::gcdPos(lhs.constancy[ld], rhs.constancy[rd]);
+      }
+      return res;
+    }
+    return std::nullopt;
+  }
+
+  std::optional<SimtAxisSummary>
+  evalBitwiseOrPredicate(Operation *def, Value v, int64_t rank, int depth,
+                         int64_t fallbackElemBytes) {
+    const llvm::StringRef name = def->getName().getStringRef();
+    if (auto cmpOp = dyn_cast<arith::CmpIOp>(def)) {
+      SimtAxisSummary res = SimtAxisSummary::pessimistic(rank);
+      auto lhs = evalAxis(cmpOp.getLhs(), depth + 1, fallbackElemBytes);
+      auto rhs = evalAxis(cmpOp.getRhs(), depth + 1, fallbackElemBytes);
+      auto rTy = dyn_cast<RankedTensorType>(v.getType());
+      const auto pred = cmpOp.getPredicate();
+      const bool isLtOrGe = pred == arith::CmpIPredicate::slt ||
+                            pred == arith::CmpIPredicate::ult ||
+                            pred == arith::CmpIPredicate::sge ||
+                            pred == arith::CmpIPredicate::uge;
+      const bool isGtOrLe = pred == arith::CmpIPredicate::sgt ||
+                            pred == arith::CmpIPredicate::ugt ||
+                            pred == arith::CmpIPredicate::sle ||
+                            pred == arith::CmpIPredicate::ule;
+      for (int64_t d = 0; d < rank; ++d) {
+        const int64_t ld =
+            d < static_cast<int64_t>(lhs.constancy.size()) ? d : 0;
+        const int64_t rd =
+            d < static_cast<int64_t>(rhs.constancy.size()) ? d : 0;
+        const int64_t dimSize =
+            (rTy && rTy.hasStaticShape()) ? rTy.getDimSize(d) : 1;
+        int64_t cHint =
+            SimtAxisSummary::gcdPos(lhs.constancy[ld], rhs.constancy[rd]);
+        if (isLtOrGe && lhs.contiguity[ld] == dimSize &&
+            rhs.constancy[rd] == dimSize) {
+          cHint = std::max(cHint,
+                           SimtAxisSummary::gcdPos(
+                               lhs.contiguity[ld],
+                               SimtAxisSummary::gcdPos(lhs.divisibility[ld],
+                                                       rhs.divisibility[rd])));
+        } else if (isGtOrLe && lhs.constancy[ld] == dimSize &&
+                   rhs.contiguity[rd] == dimSize) {
+          cHint = std::max(cHint,
+                           SimtAxisSummary::gcdPos(
+                               rhs.contiguity[rd],
+                               SimtAxisSummary::gcdPos(lhs.divisibility[ld],
+                                                       rhs.divisibility[rd])));
+        }
+        res.constancy[d] = cHint;
+      }
+      return res;
+    }
+    if ((name == "arith.andi" || name == "arith.ori" || name == "arith.xori") &&
+        def->getNumOperands() >= 2) {
+      SimtAxisSummary res = SimtAxisSummary::pessimistic(rank);
+      auto lhs = evalAxis(def->getOperand(0), depth + 1, fallbackElemBytes);
+      auto rhs = evalAxis(def->getOperand(1), depth + 1, fallbackElemBytes);
+      for (int64_t d = 0; d < rank; ++d) {
+        const int64_t ld =
+            d < static_cast<int64_t>(lhs.constancy.size()) ? d : 0;
+        const int64_t rd =
+            d < static_cast<int64_t>(rhs.constancy.size()) ? d : 0;
+        res.constancy[d] =
+            SimtAxisSummary::gcdPos(lhs.constancy[ld], rhs.constancy[rd]);
+      }
+      return res;
+    }
+    if (name == "arith.select" && def->getNumOperands() >= 3) {
+      SimtAxisSummary res = SimtAxisSummary::pessimistic(rank);
+      auto cond = evalAxis(def->getOperand(0), depth + 1, fallbackElemBytes);
+      auto lhs = evalAxis(def->getOperand(1), depth + 1, fallbackElemBytes);
+      auto rhs = evalAxis(def->getOperand(2), depth + 1, fallbackElemBytes);
+      const bool i1Cond = isa<IntegerType>(def->getOperand(0).getType());
+      for (int64_t d = 0; d < rank; ++d) {
+        const int64_t ld =
+            d < static_cast<int64_t>(lhs.constancy.size()) ? d : 0;
+        const int64_t rd =
+            d < static_cast<int64_t>(rhs.constancy.size()) ? d : 0;
+        const int64_t cd =
+            d < static_cast<int64_t>(cond.constancy.size()) ? d : 0;
+        res.constancy[d] =
+            i1Cond
+                ? SimtAxisSummary::gcdPos(lhs.constancy[ld], rhs.constancy[rd])
+                : SimtAxisSummary::gcdPos(
+                      cond.constancy[cd],
+                      SimtAxisSummary::gcdPos(lhs.constancy[ld],
+                                              rhs.constancy[rd]));
+        res.divisibility[d] =
+            SimtAxisSummary::gcdPos(lhs.divisibility[ld], rhs.divisibility[rd]);
+      }
+      return res;
+    }
+    return std::nullopt;
+  }
+
+  SimtAxisSummary evalAxis(Value v, int depth, int64_t fallbackElemBytes) {
+    if (!v || depth > 64)
+      return SimtAxisSummary::pessimistic(v ? getValueRank(v) : 1);
+    if (auto it = cache_.find(v); it != cache_.end())
+      return it->second;
+    const int64_t rank = getValueRank(v);
+    if (!visiting_.insert(v).second)
+      return SimtAxisSummary::pessimistic(rank);
+
+    auto finish = [&](SimtAxisSummary res) -> SimtAxisSummary {
+      visiting_.erase(v);
+      cache_[v] = res;
+      return res;
+    };
+
+    if (auto arg = dyn_cast<BlockArgument>(v))
+      return finish(evalBlockArgument(arg, rank, depth, fallbackElemBytes));
+
+    Operation *def = v.getDefiningOp();
+    if (!def)
+      return finish(SimtAxisSummary::pessimistic(rank));
+
+    SimtAxisSummary res = SimtAxisSummary::pessimistic(rank);
+    if (auto r = evalConstantOrRange(def, v, rank))
+      res = std::move(*r);
+    else if (auto r =
+                 evalShapeTransform(def, v, rank, depth, fallbackElemBytes))
+      res = std::move(*r);
+    else if (auto r = evalArithmetic(def, v, rank, depth, fallbackElemBytes))
+      res = std::move(*r);
+    else if (auto r =
+                 evalBitwiseOrPredicate(def, v, rank, depth, fallbackElemBytes))
+      res = std::move(*r);
+
+    applyOpHints(def, res);
+    return finish(res);
+  }
+};
+
+static StageMemoryAccess
+describeMemoryAccess(Operation *operation, Value pointer, Type valueType,
+                     bool store, SimtAxisInfoAnalyzer *axisAnalyzer) {
   StageMemoryAccess access;
   access.store = store;
   analyzeLoopAddressDependence(operation, pointer,
                                access.addressVariesAcrossLoop,
                                access.addressDependsOnLoopCarriedData);
   access.basePointerId = computeBasePointerId(pointer);
+  const Value origPointer = pointer;
   if (store && operation->getNumOperands() > 1)
     access.storeDependsOnLoad = valueDependsOnAnyLoad(operation->getOperand(1));
   else
@@ -2070,6 +2900,16 @@ static StageMemoryAccess describeMemoryAccess(Operation *operation,
   } else if (access.masked) {
     access.isDynamicMask = true;
   }
+  std::optional<SimtAxisInfoAnalyzer> fallbackAnalyzer;
+  SimtAxisInfoAnalyzer *analyzer = axisAnalyzer;
+  if (!analyzer) {
+    fallbackAnalyzer.emplace(operation->getParentOfType<FunctionOpInterface>());
+    analyzer = &*fallbackAnalyzer;
+  }
+  auto [ptrVecBytes, maskVecBytes] = analyzer->inferAlignmentBytes(
+      operation, origPointer, access.elementBits, access.shape);
+  access.simtPtrVecBytes = ptrVecBytes;
+  access.simtMaskVecBytes = maskVecBytes;
   return access;
 }
 
@@ -2153,15 +2993,14 @@ static bool blockPointerCanUseFlatMemoryCurve(Value pointer, Type valueType) {
   return true;
 }
 
-static int64_t getLoopTripCount(Operation *operation,
+static int64_t getLoopTripCount(PartitionLoops &loops, Operation *operation,
                                 int64_t stageIterationCount,
                                 StageModelFeatures *estimates = nullptr,
                                 int64_t logicalProgramCountHint = 0) {
   const llvm::StringRef name = operation->getName().getStringRef();
   if (name != "scf.for" && name != "scf.while")
     return 1;
-  const LoopTripCountInfo solution =
-      analyzeLoopTripCount(operation, logicalProgramCountHint);
+  const auto solution = loops.tripFacts(operation, logicalProgramCountHint);
   if (estimates && solution.workloadUsesUpperBound)
     ++estimates->upperBoundLoopCount;
   if (estimates && solution.workloadUsesFallback)
@@ -2171,13 +3010,9 @@ static int64_t getLoopTripCount(Operation *operation,
              : solution.workloadTripCount;
 }
 
-static bool hasKnownAtMostOneIteration(Operation *operation) {
-  if (!operation)
-    return false;
-  const LoopTripCountInfo solution = analyzeLoopTripCount(operation);
-  const auto exact = solution.constantTripCount ? solution.constantTripCount
-                                                : solution.launchBoundTripCount;
-  return exact && *exact <= 1;
+static bool hasKnownAtMostOneIteration(Operation *operation,
+                                       PartitionLoops &loops) {
+  return operation && loops.tripFacts(operation, 0).knownAtMostOne;
 }
 
 /// Only row-uniform masks qualify: a full contiguous row contains complete
@@ -2255,7 +3090,8 @@ struct ComplementaryLoadContext {
   SmallVector<Pending> pending;
 
   void record(Operation *op, StageWorkload &work, double multiplicity,
-              const StageMemoryPatternAnalysis *memoryPatterns) {
+              const StageMemoryPatternAnalysis *memoryPatterns,
+              SimtAxisInfoAnalyzer *axisAnalyzer = nullptr) {
     if (op->getName().getStringRef() != "tt.load" || op->getNumResults() != 1)
       return;
     auto type = dyn_cast<RankedTensorType>(op->getResult(0).getType());
@@ -2267,8 +3103,8 @@ struct ComplementaryLoadContext {
     Value rowMask = getRowMask(op->getOperand(*maskIndex), type.getShape()[0]);
     if (!rowMask)
       return;
-    StageMemoryAccess access =
-        describeMemoryAccess(op, op->getOperand(0), type, /*store=*/false);
+    StageMemoryAccess access = describeMemoryAccess(
+        op, op->getOperand(0), type, /*store=*/false, axisAnalyzer);
     const auto tile = getPartialContinuousTile(op, memoryPatterns);
     const bool contiguousRows =
         access.provenContiguousElements() >= type.getShape()[1] ||
@@ -2304,16 +3140,23 @@ struct ComplementaryLoadContext {
 
 /// Accumulate dynamic work, not merely the number of syntactic TTIR ops.
 static void accumulateDynamicOperationTree(
-    Operation *operation, StageWorkload &work, double multiplicity,
-    int64_t fallbackLoopTripCount, StageModelFeatures &estimates,
-    int64_t logicalProgramCountHint, RankedTensorType mappedTensor = {},
-    bool skipReductionBodies = false,
+    PartitionLoops &loops, Operation *operation, StageWorkload &work,
+    double multiplicity, int64_t fallbackLoopTripCount,
+    StageModelFeatures &estimates, int64_t logicalProgramCountHint,
+    RankedTensorType mappedTensor = {}, bool skipReductionBodies = false,
     std::vector<StageWorkload> *reductions = nullptr,
     const StageMemoryPatternAnalysis *memoryPatterns = nullptr,
     ComplementaryLoadContext *complementaryLoads = nullptr,
-    const llvm::DenseSet<Operation *> *disallowedCubeTransposes = nullptr) {
+    const llvm::DenseSet<Operation *> *disallowedCubeTransposes = nullptr,
+    SimtAxisInfoAnalyzer *axisAnalyzer = nullptr) {
   if (!operation)
     return;
+  std::optional<SimtAxisInfoAnalyzer> localAxisAnalyzer;
+  if (!axisAnalyzer) {
+    localAxisAnalyzer.emplace(
+        operation->getParentOfType<FunctionOpInterface>());
+    axisAnalyzer = &*localAxisAnalyzer;
+  }
   const auto operationName = operation->getName().getStringRef();
   if (operationName == "tt.reduce") {
     if (skipReductionBodies)
@@ -2322,24 +3165,25 @@ static void accumulateDynamicOperationTree(
       StageWorkload contribution;
       auto ignored = estimates;
       accumulateDynamicOperationTree(
-          operation, contribution, multiplicity, fallbackLoopTripCount, ignored,
-          logicalProgramCountHint, mappedTensor, false, nullptr, memoryPatterns,
-          nullptr, disallowedCubeTransposes);
+          loops, operation, contribution, multiplicity, fallbackLoopTripCount,
+          ignored, logicalProgramCountHint, mappedTensor, false, nullptr,
+          memoryPatterns, nullptr, disallowedCubeTransposes, axisAnalyzer);
       reductions->push_back(std::move(contribution));
     }
   }
   if (complementaryLoads)
-    complementaryLoads->record(operation, work, multiplicity, memoryPatterns);
+    complementaryLoads->record(operation, work, multiplicity, memoryPatterns,
+                               axisAnalyzer);
   StageWorkload local;
   accumulateOneOperation(operation, local, mappedTensor, memoryPatterns,
-                         disallowedCubeTransposes);
+                         disallowedCubeTransposes, axisAnalyzer);
   const llvm::StringRef name = operation->getName().getStringRef();
   const bool schedulingLoop = operation->hasAttr("ta.auto_blockify_v1.loop");
   const double trips = schedulingLoop
                            ? 1.0
                            : static_cast<double>(getLoopTripCount(
-                                 operation, fallbackLoopTripCount, &estimates,
-                                 logicalProgramCountHint));
+                                 loops, operation, fallbackLoopTripCount,
+                                 &estimates, logicalProgramCountHint));
   if (name == "scf.for" || name == "scf.while")
     local.loopBackedges = trips;
   if (name == "scf.if" || name == "cf.cond_br")
@@ -2356,9 +3200,10 @@ static void accumulateDynamicOperationTree(
       for (Block &block : region)
         for (Operation &nested : block.getOperations())
           accumulateDynamicOperationTree(
-              &nested, regionWork, 1.0, fallbackLoopTripCount, estimates,
+              loops, &nested, regionWork, 1.0, fallbackLoopTripCount, estimates,
               logicalProgramCountHint, mappedTensor, skipReductionBodies,
-              nullptr, memoryPatterns, nullptr, disallowedCubeTransposes);
+              nullptr, memoryPatterns, nullptr, disallowedCubeTransposes,
+              axisAnalyzer);
     local.prefixScanCombineWorkloads.emplace(
         local.prefixScanCounts.begin()->first, std::move(regionWork));
   }
@@ -2370,7 +3215,7 @@ static void accumulateDynamicOperationTree(
     return;
   // A split loop shell owns only control and carried-state overhead; its body
   // operations are separate roots and must not be double-counted.
-  if (shouldSplitLoopBodyIntoStages(operation))
+  if (loops.shouldSplitLoopBodyIntoStages(operation))
     return;
   if (trips == 0)
     return;
@@ -2382,10 +3227,10 @@ static void accumulateDynamicOperationTree(
     for (Block &block : region)
       for (Operation &nested : block.getOperations())
         accumulateDynamicOperationTree(
-            &nested, work, childMultiplicity, fallbackLoopTripCount, estimates,
-            logicalProgramCountHint, childMappedTensor, skipReductionBodies,
-            reductions, memoryPatterns, complementaryLoads,
-            disallowedCubeTransposes);
+            loops, &nested, work, childMultiplicity, fallbackLoopTripCount,
+            estimates, logicalProgramCountHint, childMappedTensor,
+            skipReductionBodies, reductions, memoryPatterns, complementaryLoads,
+            disallowedCubeTransposes, axisAnalyzer);
 }
 
 static int64_t countAlgorithmLoops(const LogicalStage &stage) {
@@ -2410,14 +3255,15 @@ static void makePerIteration(LogicalStage &stage) {
 }
 
 static Operation *getTopLevelSemanticRoot(Operation *operation);
-static Operation *getPartitionSemanticRoot(Operation *operation);
+static Operation *getPartitionSemanticRoot(PartitionLoops &loops,
+                                           Operation *operation);
 
-static bool stageOwnsAnchor(const LogicalStage &stage,
+static bool stageOwnsAnchor(PartitionLoops &loops, const LogicalStage &stage,
                             const SimtAnchorDescriptor &anchor) {
   if (!anchor.materializable || !stage.localSimtMaterializable)
     return false;
   auto owns = [&](Operation *operation) {
-    Operation *root = getPartitionSemanticRoot(operation);
+    Operation *root = getPartitionSemanticRoot(loops, operation);
     return root && llvm::is_contained(stage.operations, root);
   };
   if (anchor.scopeOperations.empty())
@@ -2425,7 +3271,8 @@ static bool stageOwnsAnchor(const LogicalStage &stage,
   return llvm::all_of(anchor.scopeOperations, owns);
 }
 
-static void attachExactAnchorOwnership(StagePartition &partition,
+static void attachExactAnchorOwnership(PartitionLoops &loops,
+                                       StagePartition &partition,
                                        const SimtAnchorPlan &anchorPlan) {
   for (LogicalStage &stage : partition.stages) {
     if (!stage.localSimtMaterializable)
@@ -2435,7 +3282,7 @@ static void attachExactAnchorOwnership(StagePartition &partition,
     bool allAnchorsDirectlyOwnedByV1Loop = true;
     for (auto indexedAnchor : llvm::enumerate(anchorPlan.anchors)) {
       const SimtAnchorDescriptor &anchor = indexedAnchor.value();
-      if (anchor.materializable && stageOwnsAnchor(stage, anchor)) {
+      if (anchor.materializable && stageOwnsAnchor(loops, stage, anchor)) {
         stage.simtAnchorIndices.push_back(
             static_cast<unsigned>(indexedAnchor.index()));
         Operation *insertionPoint = anchor.scopeOperations.size() > 1
@@ -2574,6 +3421,10 @@ static bool isMixedAxisMemory(Operation *op,
   const auto *p = patterns ? patterns->lookupSummary(op) : nullptr;
   if (!p || p->axes.empty())
     return false;
+  const llvm::StringRef innerAxis = p->axes.back().offsetAxisInfo;
+  if (innerAxis != "structured" && innerAxis != "scalar" &&
+      innerAxis != "scalarlike")
+    return false;
   bool structured = false, unstructured = false;
   for (const auto &axis : p->axes) {
     if (axis.offsetAxisInfo == "structured" ||
@@ -2609,13 +3460,14 @@ static bool operationTreeHasOnlyPartialContinuousMemory(
   return hasPartial && !hasOtherIndirect;
 }
 
-static bool loopHasTrueCarriedDataDependency(Operation *operation) {
+static bool loopHasTrueCarriedDataDependency(PartitionLoops &loops,
+                                             Operation *operation) {
   if (!operation || operation->hasAttr("ta.auto_blockify_v1.loop"))
     return false;
   const llvm::StringRef name = operation->getName().getStringRef();
   if ((name != "scf.for" && name != "scf.while") ||
       operation->getNumRegions() == 0 || operation->getRegion(0).empty() ||
-      hasKnownAtMostOneIteration(operation))
+      hasKnownAtMostOneIteration(operation, loops))
     return false;
   Block &body = operation->getRegion(0).front();
   const unsigned firstCarriedArgument = name == "scf.for" ? 1 : 0;
@@ -2629,11 +3481,12 @@ static bool loopHasTrueCarriedDataDependency(Operation *operation) {
   return false;
 }
 
-static bool operationTreeHasTrueLoopCarriedDependency(Operation *root) {
+static bool operationTreeHasTrueLoopCarriedDependency(PartitionLoops &loops,
+                                                      Operation *root) {
   bool found = false;
   if (root)
     root->walk([&](Operation *operation) {
-      found |= loopHasTrueCarriedDataDependency(operation);
+      found |= loopHasTrueCarriedDataDependency(loops, operation);
     });
   return found;
 }
@@ -2723,14 +3576,15 @@ static bool isMemoryMaskOnlyValue(Value value) {
 }
 
 /// A structured algorithmic loop with no true loop-carried dependency.
-static bool isIndependentStructuredLoop(Operation *operation) {
+static bool isIndependentStructuredLoop(PartitionLoops &loops,
+                                        Operation *operation) {
   if (!operation || operation->hasAttr("ta.auto_blockify_v1.loop"))
     return false;
   const llvm::StringRef name = operation->getName().getStringRef();
   if ((name != "scf.for" && name != "scf.while") ||
       operation->getNumRegions() == 0 || operation->getRegion(0).empty())
     return false;
-  return !operationTreeHasTrueLoopCarriedDependency(operation);
+  return !operationTreeHasTrueLoopCarriedDependency(loops, operation);
 }
 
 /// Follow scalar cast/shape helpers to a Triton launch builtin.
@@ -2818,23 +3672,35 @@ static bool loopRequiresDominantStructureSplit(Operation *operation) {
 /// otherwise fail StageKindClassifier with `requires_split`.  This is a
 /// structural, conservative split: cross-iteration overlap remains a later
 /// schedule-model concern.
-static bool shouldSplitLoopBodyIntoStages(Operation *operation) {
-  return loopRequiresDominantStructureSplit(operation) ||
-         (isIndependentStructuredLoop(operation) &&
-          hasSimtAnchorInBody(operation));
+bool PartitionLoops::shouldSplitLoopBodyIntoStages(Operation *operation) {
+  if (!operation)
+    return false;
+  const auto name = operation->getName().getStringRef();
+  if (name != "scf.for" && name != "scf.while")
+    return false;
+  auto it = splitDecisions.find(operation);
+  if (it != splitDecisions.end())
+    return it->second;
+  const bool split = loopRequiresDominantStructureSplit(operation) ||
+                     (isIndependentStructuredLoop(*this, operation) &&
+                      hasSimtAnchorInBody(operation));
+  splitDecisions.try_emplace(operation, split);
+  return split;
 }
 
-static Operation *getEnclosingSplitLoop(Operation *operation) {
+static Operation *getEnclosingSplitLoop(PartitionLoops &loops,
+                                        Operation *operation) {
   if (!operation)
     return nullptr;
   for (Operation *parent = operation->getParentOp(); parent;
        parent = parent->getParentOp())
-    if (shouldSplitLoopBodyIntoStages(parent))
+    if (loops.shouldSplitLoopBodyIntoStages(parent))
       return parent;
   return nullptr;
 }
 
-static Operation *getPartitionSemanticRoot(Operation *operation) {
+static Operation *getPartitionSemanticRoot(PartitionLoops &loops,
+                                           Operation *operation) {
   Operation *topLevelRoot = getTopLevelSemanticRoot(operation);
   if (!topLevelRoot)
     return topLevelRoot;
@@ -2842,16 +3708,17 @@ static Operation *getPartitionSemanticRoot(Operation *operation) {
   Operation *root = operation;
   while (root != topLevelRoot) {
     Operation *parent = root->getParentOp();
-    if (shouldSplitLoopBodyIntoStages(parent))
+    if (loops.shouldSplitLoopBodyIntoStages(parent))
       return root;
     root = parent;
   }
   return topLevelRoot;
 }
 
-static void appendSplitLoopBodyRoots(Operation *operation,
+static void appendSplitLoopBodyRoots(PartitionLoops &loops,
+                                     Operation *operation,
                                      std::vector<Operation *> &roots) {
-  if (!shouldSplitLoopBodyIntoStages(operation) ||
+  if (!loops.shouldSplitLoopBodyIntoStages(operation) ||
       operation->hasAttr("ta.auto_blockify_v1.loop"))
     return;
 
@@ -2861,18 +3728,19 @@ static void appendSplitLoopBodyRoots(Operation *operation,
         if (nested.hasTrait<OpTrait::IsTerminator>())
           continue;
         roots.push_back(&nested);
-        appendSplitLoopBodyRoots(&nested, roots);
+        appendSplitLoopBodyRoots(loops, &nested, roots);
       }
     }
   }
 }
 
-static std::vector<Operation *> collectPartitionSemanticRoots(ModuleOp module) {
+static std::vector<Operation *>
+collectPartitionSemanticRoots(PartitionLoops &loops, ModuleOp module) {
   std::vector<Operation *> roots = collectTopLevelSemanticRoots(module);
   std::vector<Operation *> expandedRoots;
   for (Operation *root : roots) {
     expandedRoots.push_back(root);
-    appendSplitLoopBodyRoots(root, expandedRoots);
+    appendSplitLoopBodyRoots(loops, root, expandedRoots);
   }
   return expandedRoots;
 }
@@ -2888,24 +3756,26 @@ static int64_t multiplyTripCounts(int64_t left, int64_t right) {
   return left * right;
 }
 
-static int64_t enclosingSplitLoopTripCount(Operation *root,
+static int64_t enclosingSplitLoopTripCount(PartitionLoops &loops,
+                                           Operation *root,
                                            int64_t logicalProgramCountHint) {
   int64_t trips = 1;
   if (!root)
     return trips;
   for (Operation *parent = root->getParentOp(); parent;
        parent = parent->getParentOp()) {
-    if (!shouldSplitLoopBodyIntoStages(parent))
+    if (!loops.shouldSplitLoopBodyIntoStages(parent))
       continue;
     const int64_t factor =
-        getLoopTripCount(parent, 1, nullptr, logicalProgramCountHint);
+        getLoopTripCount(loops, parent, 1, nullptr, logicalProgramCountHint);
     trips = multiplyTripCounts(trips, factor);
   }
   return trips;
 }
 
 /// Entry multiplicity for one root when accumulating dynamic Stage work.
-static double semanticRootEntryMultiplicity(Operation *root,
+static double semanticRootEntryMultiplicity(PartitionLoops &loops,
+                                            Operation *root,
                                             int64_t logicalProgramCountHint) {
   if (!root)
     return 1.0;
@@ -2913,18 +3783,18 @@ static double semanticRootEntryMultiplicity(Operation *root,
   // backedges are already counted by accumulateDynamicOperationTree; adding
   // its trip count here would charge a t-trip shell t² times.
   return static_cast<double>(
-      enclosingSplitLoopTripCount(root, logicalProgramCountHint));
+      enclosingSplitLoopTripCount(loops, root, logicalProgramCountHint));
 }
 
 /// Classify one transitive semantic ownership unit.
 static StageCostModelKind
-classifySemanticRoot(Operation *root,
+classifySemanticRoot(PartitionLoops &loops, Operation *root,
                      const StageMemoryPatternAnalysis *memoryPatterns) {
   if (root->hasAttr("ta.auto_blockify_v1.loop"))
     return StageCostModelKind::AutoBlockifyLoop;
   if (root->hasAttr("ta.auto_blockify_v1.schedule"))
     return StageCostModelKind::AutoBlockifyDispatch;
-  if (operationTreeHasTrueLoopCarriedDependency(root))
+  if (operationTreeHasTrueLoopCarriedDependency(loops, root))
     return StageCostModelKind::LoopCarriedRecurrence;
   if (operationTreeHasAnyName(root, {"tt.scan"}))
     return StageCostModelKind::PrefixScan;
@@ -2986,23 +3856,24 @@ static StageScheduleKind scheduleForSemanticRoot(Operation *root,
   return StageScheduleKind::StraightLine;
 }
 
-static int64_t semanticRootIterationCount(Operation *root,
+static int64_t semanticRootIterationCount(PartitionLoops &loops,
+                                          Operation *root,
                                           int64_t logicalProgramCountHint = 0) {
   if (!root || root->hasAttr("ta.auto_blockify_v1.loop"))
     return 1;
   const int64_t enclosingIterations =
-      enclosingSplitLoopTripCount(root, logicalProgramCountHint);
-  if (shouldSplitLoopBodyIntoStages(root))
+      enclosingSplitLoopTripCount(loops, root, logicalProgramCountHint);
+  if (loops.shouldSplitLoopBodyIntoStages(root))
     return multiplyTripCounts(
         enclosingIterations,
-        getLoopTripCount(root, 1, nullptr, logicalProgramCountHint));
+        getLoopTripCount(loops, root, 1, nullptr, logicalProgramCountHint));
   if (enclosingIterations == 0)
     return 0;
   int64_t iterations = 1;
   root->walk([&](Operation *operation) {
     if (!operation->hasAttr("ta.auto_blockify_v1.loop"))
       iterations =
-          std::max(iterations, getLoopTripCount(operation, 1, nullptr,
+          std::max(iterations, getLoopTripCount(loops, operation, 1, nullptr,
                                                 logicalProgramCountHint));
   });
   // Exposed body roots inherit their enclosing split loops' trip counts.
@@ -3027,7 +3898,7 @@ static std::string makeStageId(size_t ordinal, StageCostModelKind kind) {
       .str();
 }
 
-static void collectOwnedOperationTree(Operation *root,
+static void collectOwnedOperationTree(PartitionLoops &loops, Operation *root,
                                       llvm::DenseSet<Operation *> &owned) {
   if (!root)
     return;
@@ -3035,7 +3906,7 @@ static void collectOwnedOperationTree(Operation *root,
   // The AutoBlockify loop is intentionally split into a scheduling shell and
   // direct semantic body roots.
   if (root->hasAttr("ta.auto_blockify_v1.loop") ||
-      shouldSplitLoopBodyIntoStages(root))
+      loops.shouldSplitLoopBodyIntoStages(root))
     return;
   root->walk([&](Operation *nested) {
     if (nested != root)
@@ -3081,11 +3952,12 @@ static int64_t staticTensorBytes(llvm::ArrayRef<Value> values) {
 }
 
 /// Derive the exact SSA contract of every Stage from operation ownership.
-static void deriveStageLiveValues(StagePartition &partition) {
+static void deriveStageLiveValues(PartitionLoops &loops,
+                                  StagePartition &partition) {
   for (LogicalStage &stage : partition.stages) {
     llvm::DenseSet<Operation *> owned;
     for (Operation *root : stage.operations)
-      collectOwnedOperationTree(root, owned);
+      collectOwnedOperationTree(loops, root, owned);
 
     llvm::SetVector<Value> liveIns;
     llvm::SetVector<Value> liveOuts;
@@ -3183,15 +4055,15 @@ static void deriveLocalSimtScopeTraffic(StagePartition &partition,
 
 } // namespace
 
-llvm::Expected<ProgramStructure>
-ProgramStructureAnalysis::analyze(ModuleOp module,
-                                  const SimtAnchorPlan &anchorPlan) const {
+static llvm::Expected<ProgramStructure>
+analyzeProgramStructure(PartitionLoops &loops, ModuleOp module,
+                        const SimtAnchorPlan &anchorPlan) {
   if (!module)
     return llvm::createStringError(
         std::errc::invalid_argument,
         "ProgramStructureAnalysis requires ModuleOp");
   ProgramStructure structure;
-  structure.rootOperations = collectPartitionSemanticRoots(module);
+  structure.rootOperations = collectPartitionSemanticRoots(loops, module);
   if (structure.rootOperations.empty())
     return llvm::createStringError(
         std::errc::invalid_argument,
@@ -3205,13 +4077,13 @@ ProgramStructureAnalysis::analyze(ModuleOp module,
 
     llvm::SmallVector<Operation *, 8> scopeRoots;
     for (Operation *operation : anchor.scopeOperations) {
-      Operation *root = getPartitionSemanticRoot(operation);
+      Operation *root = getPartitionSemanticRoot(loops, operation);
       if (root && llvm::is_contained(structure.rootOperations, root) &&
           !llvm::is_contained(scopeRoots, root))
         scopeRoots.push_back(root);
     }
     Operation *insertionRoot =
-        getPartitionSemanticRoot(anchor.scopeInsertionPoint);
+        getPartitionSemanticRoot(loops, anchor.scopeInsertionPoint);
     auto insertionIt = llvm::find(structure.rootOperations, insertionRoot);
     if (scopeRoots.empty() || insertionIt == structure.rootOperations.end())
       return llvm::createStringError(
@@ -3236,6 +4108,13 @@ ProgramStructureAnalysis::analyze(ModuleOp module,
   }
 
   return structure;
+}
+
+llvm::Expected<ProgramStructure>
+ProgramStructureAnalysis::analyze(ModuleOp module,
+                                  const SimtAnchorPlan &anchorPlan) const {
+  PartitionLoops loops;
+  return analyzeProgramStructure(loops, module, anchorPlan);
 }
 
 static int semanticKindPriority(StageCostModelKind kind) {
@@ -3296,7 +4175,8 @@ static bool isSupportingSemanticKind(StageCostModelKind kind) {
   }
 }
 
-static bool hasDataDependencyOnStage(ArrayRef<Operation *> stageOperations,
+static bool hasDataDependencyOnStage(PartitionLoops &loops,
+                                     ArrayRef<Operation *> stageOperations,
                                      Operation *candidate) {
   if (!candidate)
     return false;
@@ -3305,7 +4185,7 @@ static bool hasDataDependencyOnStage(ArrayRef<Operation *> stageOperations,
     if (!producer)
       return false;
     return llvm::is_contained(stageOperations,
-                              getPartitionSemanticRoot(producer));
+                              getPartitionSemanticRoot(loops, producer));
   });
 }
 
@@ -3337,11 +4217,12 @@ static std::string printDependencySourceLocation(Location location) {
   return result;
 }
 
-static llvm::Error deriveStageLoopMembership(StagePartition &partition) {
+static llvm::Error deriveStageLoopMembership(PartitionLoops &loops,
+                                             StagePartition &partition) {
   llvm::DenseMap<Operation *, std::string> loopStages;
   for (const LogicalStage &stage : partition.stages)
     for (Operation *root : stage.operations)
-      if (shouldSplitLoopBodyIntoStages(root))
+      if (loops.shouldSplitLoopBodyIntoStages(root))
         loopStages.try_emplace(root, stage.id);
 
   for (LogicalStage &stage : partition.stages) {
@@ -3381,13 +4262,14 @@ static std::string innermostCommonLoop(const LogicalStage &source,
 /// Convert inter-Stage SSA uses and scf.for iter-arg/yield semantics into
 /// explicit same-iteration and distance-one edges. Pointer-only induction
 /// remains a scheduling/address concern and is deliberately excluded.
-static llvm::Error deriveStageDependencies(StagePartition &partition) {
+static llvm::Error deriveStageDependencies(PartitionLoops &loops,
+                                           StagePartition &partition) {
   partition.dependencies.clear();
   llvm::DenseMap<Operation *, size_t> operationOwners;
   for (auto indexedStage : llvm::enumerate(partition.stages)) {
     llvm::DenseSet<Operation *> owned;
     for (Operation *root : indexedStage.value().operations)
-      collectOwnedOperationTree(root, owned);
+      collectOwnedOperationTree(loops, root, owned);
     for (Operation *operation : owned) {
       auto inserted =
           operationOwners.try_emplace(operation, indexedStage.index());
@@ -3402,7 +4284,7 @@ static llvm::Error deriveStageDependencies(StagePartition &partition) {
   for (auto indexedStage : llvm::enumerate(partition.stages)) {
     llvm::DenseSet<Operation *> owned;
     for (Operation *root : indexedStage.value().operations)
-      collectOwnedOperationTree(root, owned);
+      collectOwnedOperationTree(loops, root, owned);
     for (Operation *consumer : owned) {
       for (OpOperand &operand : consumer->getOpOperands()) {
         Value value = operand.get();
@@ -3438,9 +4320,9 @@ static llvm::Error deriveStageDependencies(StagePartition &partition) {
   for (auto indexedStage : llvm::enumerate(partition.stages)) {
     const LogicalStage &loopShell = indexedStage.value();
     for (Operation *root : loopShell.operations) {
-      if (!shouldSplitLoopBodyIntoStages(root) ||
+      if (!loops.shouldSplitLoopBodyIntoStages(root) ||
           root->getName().getStringRef() != "scf.for" ||
-          !loopHasTrueCarriedDataDependency(root) ||
+          !loopHasTrueCarriedDataDependency(loops, root) ||
           root->getNumRegions() == 0 || root->getRegion(0).empty())
         continue;
 
@@ -3518,7 +4400,7 @@ static llvm::Error deriveStageDependencies(StagePartition &partition) {
 }
 
 static llvm::Expected<std::vector<int64_t>>
-buildAnchorGroups(const ProgramStructure &structure,
+buildAnchorGroups(PartitionLoops &loops, const ProgramStructure &structure,
                   const SimtAnchorPlan &anchorPlan) {
   std::vector<int64_t> groups(structure.rootOperations.size(), -1);
   int64_t nextGroup = 0;
@@ -3527,7 +4409,7 @@ buildAnchorGroups(const ProgramStructure &structure,
       continue;
     llvm::SmallVector<size_t, 8> positions;
     auto addPosition = [&](Operation *operation) {
-      Operation *root = getPartitionSemanticRoot(operation);
+      Operation *root = getPartitionSemanticRoot(loops, operation);
       auto iterator = llvm::find(structure.rootOperations, root);
       if (iterator == structure.rootOperations.end())
         return;
@@ -3570,14 +4452,15 @@ buildAnchorGroups(const ProgramStructure &structure,
   return groups;
 }
 
-llvm::Expected<StagePartition> StageBoundaryAnalysis::analyze(
-    const ProgramStructure &structure, const SimtAnchorPlan &anchorPlan,
-    const StageMemoryPatternAnalysis *memoryPatterns) const {
+static llvm::Expected<StagePartition>
+analyzeStageBoundaries(PartitionLoops &loops, const ProgramStructure &structure,
+                       const SimtAnchorPlan &anchorPlan,
+                       const StageMemoryPatternAnalysis *memoryPatterns) {
   if (structure.rootOperations.empty())
     return llvm::createStringError(
         std::errc::invalid_argument,
         "StageBoundaryAnalysis requires ordered semantic roots");
-  auto anchorGroups = buildAnchorGroups(structure, anchorPlan);
+  auto anchorGroups = buildAnchorGroups(loops, structure, anchorPlan);
   if (!anchorGroups)
     return anchorGroups.takeError();
 
@@ -3591,19 +4474,19 @@ llvm::Expected<StagePartition> StageBoundaryAnalysis::analyze(
           "StageBoundaryAnalysis received duplicate or null semantic root");
 
     const int64_t anchorGroup = (*anchorGroups)[index];
-    StageCostModelKind kind = classifySemanticRoot(root, memoryPatterns);
+    StageCostModelKind kind = classifySemanticRoot(loops, root, memoryPatterns);
     // A split loop's shell owns only control and carried-state semantics;
     // classification must not reach into the body it no longer owns.  Keep a
     // real recurrence on the shell, while independent PR #2112 loops retain
     // their pipelined-loop kind.
-    if (shouldSplitLoopBodyIntoStages(root))
-      kind = loopHasTrueCarriedDataDependency(root)
+    if (loops.shouldSplitLoopBodyIntoStages(root))
+      kind = loopHasTrueCarriedDataDependency(loops, root)
                  ? StageCostModelKind::LoopCarriedRecurrence
                  : StageCostModelKind::IndependentPipelinedLoop;
     StageScheduleKind schedule = scheduleForSemanticRoot(root, kind);
     LogicalStage stage;
     stage.operations.push_back(root);
-    stage.iterationCount = semanticRootIterationCount(root);
+    stage.iterationCount = semanticRootIterationCount(loops, root);
     stage.localSimtMaterializable = anchorGroup >= 0;
     if (stage.localSimtMaterializable)
       stage.localSimtFactors = {1};
@@ -3613,7 +4496,7 @@ llvm::Expected<StagePartition> StageBoundaryAnalysis::analyze(
       Operation *candidate = structure.rootOperations[next];
       const int64_t candidateAnchorGroup = (*anchorGroups)[next];
       const StageCostModelKind candidateKind =
-          classifySemanticRoot(candidate, memoryPatterns);
+          classifySemanticRoot(loops, candidate, memoryPatterns);
       const StageScheduleKind candidateSchedule =
           scheduleForSemanticRoot(candidate, candidateKind);
       const bool sameCompoundAnchor =
@@ -3626,10 +4509,10 @@ llvm::Expected<StagePartition> StageBoundaryAnalysis::analyze(
            isSupportingSemanticKind(candidateKind)) &&
           schedule == StageScheduleKind::StraightLine &&
           candidateSchedule == StageScheduleKind::StraightLine &&
-          hasDataDependencyOnStage(stage.operations, candidate);
+          hasDataDependencyOnStage(loops, stage.operations, candidate);
       const bool sameSplitLoopRegion =
-          getEnclosingSplitLoop(stage.operations.back()) ==
-          getEnclosingSplitLoop(candidate);
+          getEnclosingSplitLoop(loops, stage.operations.back()) ==
+          getEnclosingSplitLoop(loops, candidate);
       const bool mergePlainStage =
           anchorGroup < 0 && candidateAnchorGroup < 0 && sameSplitLoopRegion &&
           ((candidateKind == kind && candidateSchedule == schedule) ||
@@ -3643,8 +4526,8 @@ llvm::Expected<StagePartition> StageBoundaryAnalysis::analyze(
             std::errc::invalid_argument,
             "StageBoundaryAnalysis overlaps semantic root ownership");
       stage.operations.push_back(candidate);
-      stage.iterationCount =
-          std::max(stage.iterationCount, semanticRootIterationCount(candidate));
+      stage.iterationCount = std::max(
+          stage.iterationCount, semanticRootIterationCount(loops, candidate));
       if (semanticKindPriority(candidateKind) > semanticKindPriority(kind)) {
         kind = candidateKind;
         schedule = candidateSchedule;
@@ -3663,15 +4546,22 @@ llvm::Expected<StagePartition> StageBoundaryAnalysis::analyze(
   if (!partition.stages.empty())
     partition.stages.front().workload.paysKernelSetup = true;
 
-  attachExactAnchorOwnership(partition, anchorPlan);
-  deriveStageLiveValues(partition);
+  attachExactAnchorOwnership(loops, partition, anchorPlan);
+  deriveStageLiveValues(loops, partition);
   deriveLocalSimtScopeTraffic(partition, anchorPlan);
   return partition;
 }
 
-llvm::Error StageFeatureAnalysis::analyze(
-    StagePartition &partition,
+llvm::Expected<StagePartition> StageBoundaryAnalysis::analyze(
+    const ProgramStructure &structure, const SimtAnchorPlan &anchorPlan,
     const StageMemoryPatternAnalysis *memoryPatterns) const {
+  PartitionLoops loops;
+  return analyzeStageBoundaries(loops, structure, anchorPlan, memoryPatterns);
+}
+
+static llvm::Error
+analyzeStageFeatures(PartitionLoops &loops, StagePartition &partition,
+                     const StageMemoryPatternAnalysis *memoryPatterns) {
   for (LogicalStage &stage : partition.stages) {
     StageModelFeatures &facts = stage.features;
     const double activeLaneRatio = facts.activeLaneRatio;
@@ -3683,7 +4573,7 @@ llvm::Error StageFeatureAnalysis::analyze(
     facts.unknownTripCountLoopCount = unknownTripCountLoopCount;
     llvm::DenseSet<Operation *> owned;
     for (Operation *root : stage.operations)
-      collectOwnedOperationTree(root, owned);
+      collectOwnedOperationTree(loops, root, owned);
     bool hasMemory = false;
     bool hasContiguousMemory = false;
     bool hasPartialContinuousMemory = false;
@@ -3701,7 +4591,7 @@ llvm::Error StageFeatureAnalysis::analyze(
         if (!operation->hasAttr("ta.auto_blockify_v1.loop") &&
             operation->getNumRegions() > 0 &&
             !operation->getRegion(0).empty() &&
-            !hasKnownAtMostOneIteration(operation)) {
+            !hasKnownAtMostOneIteration(operation, loops)) {
           Block &body = operation->getRegion(0).front();
           const unsigned firstCarriedArgument = name == "scf.for" ? 1 : 0;
           for (unsigned argumentIndex = firstCarriedArgument;
@@ -3771,6 +4661,13 @@ llvm::Error StageFeatureAnalysis::analyze(
                                      stage.id.c_str());
   }
   return llvm::Error::success();
+}
+
+llvm::Error StageFeatureAnalysis::analyze(
+    StagePartition &partition,
+    const StageMemoryPatternAnalysis *memoryPatterns) const {
+  PartitionLoops loops;
+  return analyzeStageFeatures(loops, partition, memoryPatterns);
 }
 
 llvm::Error StageKindClassifier::analyze(StagePartition &partition,
@@ -3873,6 +4770,8 @@ llvm::Error StageKindClassifier::analyze(StagePartition &partition,
         return StageCostModelKind::PartialContinuousTileMemory;
       if (hasAllDAddressPattern(stage.workload))
         return StageCostModelKind::IndirectGatherMemory;
+      if (facts.hasIndirectMemory)
+        return StageCostModelKind::IndirectScalarMemory;
       if (facts.hasConversionPack)
         return StageCostModelKind::ConversionPack;
       if (stage.workload.scalarLoadCount > 0.0 && !facts.hasContiguousMemory)
@@ -3930,7 +4829,7 @@ llvm::Error StageKindClassifier::analyze(StagePartition &partition,
 }
 
 static llvm::Error analyzeStageWorkload(
-    LogicalStage &stage, int64_t logicalProgramCountHint,
+    PartitionLoops &loops, LogicalStage &stage, int64_t logicalProgramCountHint,
     const StageMemoryPatternAnalysis *memoryPatterns,
     const llvm::DenseSet<Operation *> *disallowedCubeTransposes = nullptr) {
   stage.reductionContributions.clear();
@@ -3952,9 +4851,9 @@ static llvm::Error analyzeStageWorkload(
   // itself belongs to another stage. The launch hint is available here.
   if (stage.iterationCount > 0 && logicalProgramCountHint > 0)
     for (Operation *root : stage.operations)
-      stage.iterationCount =
-          std::max(stage.iterationCount,
-                   semanticRootIterationCount(root, logicalProgramCountHint));
+      stage.iterationCount = std::max(
+          stage.iterationCount,
+          semanticRootIterationCount(loops, root, logicalProgramCountHint));
   const int64_t loopCount = countAlgorithmLoops(stage);
   const int64_t fallbackLoopTripCount =
       loopCount > 0 ? std::max<int64_t>(1, stage.iterationCount / loopCount)
@@ -3963,8 +4862,8 @@ static llvm::Error analyzeStageWorkload(
   stage.features.unknownTripCountLoopCount = 0;
   for (Operation *root : stage.operations)
     accumulateDynamicOperationTree(
-        root, work,
-        semanticRootEntryMultiplicity(root, logicalProgramCountHint),
+        loops, root, work,
+        semanticRootEntryMultiplicity(loops, root, logicalProgramCountHint),
         fallbackLoopTripCount, stage.features, logicalProgramCountHint, {},
         false, &stage.reductionContributions, memoryPatterns, &fullLoads,
         disallowedCubeTransposes);
@@ -3976,8 +4875,8 @@ static llvm::Error analyzeStageWorkload(
   auto ignoredFeatures = stage.features;
   for (Operation *root : stage.operations)
     accumulateDynamicOperationTree(
-        root, external,
-        semanticRootEntryMultiplicity(root, logicalProgramCountHint),
+        loops, root, external,
+        semanticRootEntryMultiplicity(loops, root, logicalProgramCountHint),
         fallbackLoopTripCount, ignoredFeatures, logicalProgramCountHint, {},
         true, nullptr, memoryPatterns, &externalLoads,
         disallowedCubeTransposes);
@@ -3999,18 +4898,27 @@ static llvm::Error analyzeStageWorkload(
   return llvm::Error::success();
 }
 
-llvm::Error StageWorkloadAnalysis::analyze(
-    StagePartition &partition, int64_t logicalProgramCountHint,
-    const StageMemoryPatternAnalysis *memoryPatterns) const {
+static llvm::Error
+analyzeStageWorkloads(PartitionLoops &loops, StagePartition &partition,
+                      int64_t logicalProgramCountHint,
+                      const StageMemoryPatternAnalysis *memoryPatterns) {
   if (!partition.operationOwnershipComplete)
     return llvm::createStringError(
         std::errc::invalid_argument,
         "StageWorkloadAnalysis requires complete operation ownership");
   for (LogicalStage &stage : partition.stages)
-    if (llvm::Error error = analyzeStageWorkload(stage, logicalProgramCountHint,
-                                                 memoryPatterns))
+    if (llvm::Error error = analyzeStageWorkload(
+            loops, stage, logicalProgramCountHint, memoryPatterns))
       return error;
   return llvm::Error::success();
+}
+
+llvm::Error StageWorkloadAnalysis::analyze(
+    StagePartition &partition, int64_t logicalProgramCountHint,
+    const StageMemoryPatternAnalysis *memoryPatterns) const {
+  PartitionLoops loops;
+  return analyzeStageWorkloads(loops, partition, logicalProgramCountHint,
+                               memoryPatterns);
 }
 
 llvm::Error
@@ -4246,27 +5154,26 @@ llvm::Error StageResourceLegalityAnalysis::applySimtUbCapacity(
 llvm::Expected<StagePartition>
 StagePartitioner::partition(ModuleOp module, const SimtAnchorPlan &anchorPlan,
                             const StagePartitionerOptions &options) const {
-  auto structure = ProgramStructureAnalysis().analyze(module, anchorPlan);
+  PartitionLoops loops;
+  auto structure = analyzeProgramStructure(loops, module, anchorPlan);
   if (!structure)
     return structure.takeError();
   StageMemoryPatternAnalysis memoryPatterns(module);
   auto result =
-      StageBoundaryAnalysis().analyze(*structure, anchorPlan, &memoryPatterns);
+      analyzeStageBoundaries(loops, *structure, anchorPlan, &memoryPatterns);
   if (!result)
     return result.takeError();
-  StageWorkloadAnalysis workloadAnalysis;
-  if (llvm::Error error = workloadAnalysis.analyze(
-          *result, options.logicalProgramCountHint, &memoryPatterns))
+  if (llvm::Error error = analyzeStageWorkloads(
+          loops, *result, options.logicalProgramCountHint, &memoryPatterns))
     return std::move(error);
-  StageFeatureAnalysis featureAnalysis;
-  if (llvm::Error error = featureAnalysis.analyze(*result, &memoryPatterns))
+  if (llvm::Error error = analyzeStageFeatures(loops, *result, &memoryPatterns))
     return std::move(error);
   if (llvm::Error error =
           StageKindClassifier().analyze(*result, options.tinyDotFlopsMax))
     return std::move(error);
-  if (llvm::Error error = deriveStageLoopMembership(*result))
+  if (llvm::Error error = deriveStageLoopMembership(loops, *result))
     return std::move(error);
-  if (llvm::Error error = deriveStageDependencies(*result))
+  if (llvm::Error error = deriveStageDependencies(loops, *result))
     return std::move(error);
   StageModeLegalityAnalysis legalityAnalysis;
   if (llvm::Error error =
@@ -4337,7 +5244,7 @@ StagePartitioner::partition(ModuleOp module, const SimtAnchorPlan &anchorPlan,
       }
       if (!disallowedCubeTransposes.empty()) {
         if (llvm::Error error = analyzeStageWorkload(
-                stage, options.logicalProgramCountHint, &memoryPatterns,
+                loops, stage, options.logicalProgramCountHint, &memoryPatterns,
                 &disallowedCubeTransposes))
           return std::move(error);
       }

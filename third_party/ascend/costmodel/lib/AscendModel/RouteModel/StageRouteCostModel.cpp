@@ -105,6 +105,12 @@ template <typename Map> static void mergeCounts(Map &into, const Map &from) {
     into[key] += count;
 }
 
+static double mixedLocalScopeLoopMultiplicity(const LogicalStageCost &stage) {
+  return !stage.enclosingLoopStages.empty() && stage.iterationCount > 1
+             ? static_cast<double>(stage.iterationCount)
+             : 1.0;
+}
+
 static double mixedEquivalentStageCost(const LogicalStageCost &stage,
                                        const StageImplementationCost &selected,
                                        const ScopeHandoffCost &scopeHandoff) {
@@ -112,18 +118,22 @@ static double mixedEquivalentStageCost(const LogicalStageCost &stage,
       !selected.implementation.localScope || !stage.localSimtMaterializable)
     return selected.totalCycles;
   // All anchors owned by a Stage are merged into one compound scope before this
-  // candidate becomes legal.
-  const double boundaryData = scopeHandoff.estimateScopeBoundaryData(
-      llvm::divideCeil(stage.scopeInputTensorBytes,
-                       selected.implementation.aivSubblocks),
-      llvm::divideCeil(stage.scopeOutputTensorBytes,
-                       selected.implementation.aivSubblocks),
-      selected.implementation.superblockFactor);
+  // candidate becomes legal. When the Stage sits inside an enclosing split
+  // loop, each iteration enters and exits the local SIMT scope.
+  const double loopMultiplicity = mixedLocalScopeLoopMultiplicity(stage);
+  const double boundaryData =
+      loopMultiplicity *
+      scopeHandoff.estimateScopeBoundaryData(
+          llvm::divideCeil(stage.scopeInputTensorBytes,
+                           selected.implementation.aivSubblocks),
+          llvm::divideCeil(stage.scopeOutputTensorBytes,
+                           selected.implementation.aivSubblocks),
+          selected.implementation.superblockFactor);
   return selected.totalCycles + boundaryData +
          (selected.localScopeCompletionInclusive
               ? 0.0
-              : scopeHandoff.fixedCyclesForAivSubblocks(
-                    selected.implementation.aivSubblocks));
+              : loopMultiplicity * scopeHandoff.fixedCyclesForAivSubblocks(
+                                       selected.implementation.aivSubblocks));
 }
 
 static double mixedExecutionMultiplicity(const LogicalStageCost &stage,
@@ -152,12 +162,13 @@ static double mixedBodyStageCost(const LogicalStageCost &stage,
   double body = mixedBaseStageCost(stage, cost, factor);
   if (cost.implementation.mode == StageMode::SIMT &&
       cost.implementation.localScope && stage.localSimtMaterializable)
-    body += scopeHandoff.estimateScopeBoundaryData(
-        llvm::divideCeil(stage.scopeInputTensorBytes,
-                         cost.implementation.aivSubblocks),
-        llvm::divideCeil(stage.scopeOutputTensorBytes,
-                         cost.implementation.aivSubblocks),
-        factor);
+    body += mixedLocalScopeLoopMultiplicity(stage) *
+            scopeHandoff.estimateScopeBoundaryData(
+                llvm::divideCeil(stage.scopeInputTensorBytes,
+                                 cost.implementation.aivSubblocks),
+                llvm::divideCeil(stage.scopeOutputTensorBytes,
+                                 cost.implementation.aivSubblocks),
+                factor);
   return body;
 }
 
@@ -1994,22 +2005,31 @@ void StageRouteDiagnostics::appendTo(llvm::json::Object &result) const {
                entry.second);
 }
 
-llvm::json::Object StageRoutePlan::toJSON() const {
+// Keep the runtime schedule and both scores used by backend F reselection.
+static llvm::json::Object routeSummary(const StageRoutePlan &plan) {
   llvm::json::Object result;
-  result["candidate"] = stringifyStageKernelRoute(candidate);
-  result["legal"] = legal;
-  result["diagnostic_cost_available"] = diagnosticCostAvailable;
-  if (!ineligibilityReason.empty())
-    result["ineligibility_reason"] = ineligibilityReason;
-  result["total_system_cycles"] = totalCycles;
-  result["route_superblock_factor"] = routeSuperblockFactor;
-  result["runtime_physical_program_count"] = runtimePhysicalProgramCount;
-  result["runtime_scheduling_slot_count"] = runtimeSchedulingSlotCount;
+  result["candidate"] = stringifyStageKernelRoute(plan.candidate);
+  result["legal"] = plan.legal;
+  result["diagnostic_cost_available"] = plan.diagnosticCostAvailable;
+  if (!plan.ineligibilityReason.empty())
+    result["ineligibility_reason"] = plan.ineligibilityReason;
+  result["total_system_cycles"] = plan.totalCycles;
+  result["route_superblock_factor"] = plan.routeSuperblockFactor;
+  result["runtime_physical_program_count"] = plan.runtimePhysicalProgramCount;
+  result["runtime_scheduling_slot_count"] = plan.runtimeSchedulingSlotCount;
   result["runtime_logical_programs_per_scheduling_slot"] =
-      runtimeLogicalProgramsPerSchedulingSlot;
-  result["runtime_full_group_count"] = runtimeFullGroupCount;
-  result["runtime_tail_program_count"] = runtimeTailProgramCount;
-  result["runtime_loop_iteration_count"] = runtimeLoopIterationCount;
+      plan.runtimeLogicalProgramsPerSchedulingSlot;
+  result["runtime_full_group_count"] = plan.runtimeFullGroupCount;
+  result["runtime_tail_program_count"] = plan.runtimeTailProgramCount;
+  result["runtime_loop_iteration_count"] = plan.runtimeLoopIterationCount;
+  if (plan.routeDiagnostics.values.count("complete_kernel_system_cycles"))
+    result["complete_kernel_system_cycles"] =
+        plan.diagnostic<double>("complete_kernel_system_cycles");
+  return result;
+}
+
+llvm::json::Object StageRoutePlan::toJSON() const {
+  auto result = routeSummary(*this);
   routeDiagnostics.appendTo(result);
   if (!parentClassCosts.empty()) {
     llvm::json::Array classes;
@@ -2152,13 +2172,19 @@ StageCostModelSummary::toJSON(bool includeDiagnosticImplementations) const {
   result["operation_ownership_complete"] = operationOwnershipComplete;
   result["modeled_operation_count"] = modeledOperationCount;
   result["profile_version"] = profileVersion;
+  llvm::json::Object simtFactors;
+  for (const auto &[factor, plan] : allSimtFactorPlans)
+    simtFactors[std::to_string(factor)] =
+        includeDiagnosticImplementations ? plan.toJSON() : routeSummary(plan);
+  result["all_simt_factor_routes"] = std::move(simtFactors);
+  if (!includeDiagnosticImplementations)
+    return result;
   llvm::json::Array stageArray;
   for (const LogicalStageCost &stage : stages)
     stageArray.push_back(stage.toJSON(includeDiagnosticImplementations));
   result["logical_stages"] = std::move(stageArray);
   result["scope_handoff_cost"] = scopeHandoff.toJSON();
-  if (includeDiagnosticImplementations)
-    result["simt_cost_calibration"] = simtCalibrationToJSON(*this);
+  result["simt_cost_calibration"] = simtCalibrationToJSON(*this);
   llvm::json::Array dependencyArray;
   for (const StageDependency &dependency : dependencies)
     dependencyArray.push_back(dependency.toJSON());
@@ -2168,10 +2194,6 @@ StageCostModelSummary::toJSON(bool includeDiagnosticImplementations) const {
   routes["all_simt_only"] = allSimt.toJSON();
   routes["mixed_simd_simt"] = mixed.toJSON();
   result["routes"] = std::move(routes);
-  llvm::json::Object simtFactors;
-  for (const auto &[factor, plan] : allSimtFactorPlans)
-    simtFactors[std::to_string(factor)] = plan.toJSON();
-  result["all_simt_factor_routes"] = std::move(simtFactors);
   llvm::json::Array mixedFactors;
   for (const StageRoutePlan &plan : mixedFactorPlans)
     mixedFactors.push_back(plan.toJSON());
@@ -2847,8 +2869,10 @@ deductOverlappingContiguousSetupStages(StageRoutePlan &plan,
                !st.features.hasReduction && !st.features.hasPrefixScan &&
                !st.features.hasAtomicMemory && !st.features.hasIndirectMemory &&
                (sel->resources.compute <= 1.0e-12 ||
-                (!seenGlobalMemoryStage && sel->resources.predicate > 1.0e-12 &&
-                 plan.logicalStageCycles[idx] <= contigTotalCycles)) &&
+                (!seenGlobalMemoryStage &&
+                 (sel->resources.compute <= 200.0 ||
+                  (sel->resources.predicate > 1.0e-12 &&
+                   plan.logicalStageCycles[idx] <= contigTotalCycles)))) &&
                (sel->resources.predicate <= 1.0e-12 ||
                 !seenGlobalMemoryStage) &&
                sel->resources.reduction <= 1.0e-12 &&
@@ -3257,6 +3281,7 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
         return stage.model == "auto_blockify_dispatch" ||
                stage.model == "auto_blockify_loop";
       });
+
   const bool hasGridStrideLoop =
       llvm::any_of(costTable.stages, [](const LogicalStageCost &stage) {
         return stage.features.isGridStrideLoopShell;
@@ -4982,10 +5007,12 @@ mlir::ascend::solveStageRoutes(const StageCostTable &costTable,
   };
   const bool hasUnlowerableSimdMaskedLoadedIndexVector =
       llvm::any_of(costTable.stages, [](const LogicalStageCost &stage) {
-        // All-D GM stages support masked scalar-loop SIMD lowering. Keep the
-        // historical row-coalescing protection for other stage kinds: model
-        // applicability (and density knowledge) is not backend legality.
-        if (stage.model == "indirect_gather_memory")
+        // All-D GM stages support masked scalar-loop SIMD lowering, and
+        // partial-continuous tile stages lower via contiguous row DMA loops.
+        // Keep the historical row-coalescing protection for other stage kinds:
+        // model applicability (and density knowledge) is not backend legality.
+        if (stage.model == "indirect_gather_memory" ||
+            stage.model == "partial_continuous_tile_memory")
           return false;
         return llvm::any_of(
             stage.workload.memoryAccesses, [](const StageMemoryAccess &access) {

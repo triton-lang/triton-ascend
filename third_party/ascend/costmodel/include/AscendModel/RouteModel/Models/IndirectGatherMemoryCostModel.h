@@ -23,6 +23,9 @@ public:
 /// Owns the new indirect load/store formulas and applicability guards only.
 class IndirectGatherMemoryCostModel final : public StageCostModel {
 public:
+  /// Both the per-stage fit and the native chain require this layout.
+  static bool matchesLayout(const LogicalStage &stage);
+
   StageMemoryCost
   cost(const LogicalStage &stage, const HardwareProfile &profile,
        const StageImplementation &implementation) const override;

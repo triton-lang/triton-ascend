@@ -185,6 +185,54 @@
       "store_mult": 1.4,
       "hbm_bw_eff": 0.58
     },
+    "align_param": {
+      "mask_store_c": [
+        0.985,
+        1.084,
+        0.086
+      ],
+      "mask_store_1b_dyn_c": 1.15,
+      "mask_load_c": [
+        0.185,
+        0.063,
+        0.062
+      ],
+      "ptr_store_c": [
+        5.25,
+        5.95,
+        0.0
+      ],
+      "ptr_load_c": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "ptr_load_latency_hot_ns": 108.0,
+      "ptr_load_latency_cold_ns": 350.0,
+      "ptr_load_hide_c": [
+        5.2,
+        6.0,
+        2.5
+      ],
+      "ptr_load_cl32_scale": 0.5,
+      "ptr_load_cl64_scale": 0.66,
+      "loop_sb_log2f_slope": 0.0,
+      "low_warp_w1_scale": 0.77,
+      "low_warp_w2_scale": 0.84,
+      "mask_load_w1_c": [
+        1.2,
+        1.25,
+        0.5
+      ],
+      "mask_load_w2_c": [
+        0.4,
+        0.25,
+        0.25
+      ],
+      "mask_load_w4_4b_c": 0.14,
+      "store_loop_floor_overlap_ns": 32.0,
+      "store_loop_floor_max_bytes": 1024.0
+    },
     "multi": {
       "load_alpha_low_i": 0.13,
       "load_alpha_high_i": 0.39,
@@ -230,7 +278,11 @@
       "multi_ld_slope_w64": 1.051,
       "multi_ld4_mult_w64": 8.854,
       "spill_slope_midW": 1.35,
-      "spill_slope_hiW": 0.55
+      "spill_slope_hiW": 0.55,
+      "small_copy_sub4b_base": 0.35,
+      "small_copy_sub4b_slope": 0.52,
+      "low_w_high_i_copy_fp32_ns_per_i": 44.5,
+      "low_w_high_i_copy_fp16_ns_per_i": 54.0
     }
   },
   "roofline": {

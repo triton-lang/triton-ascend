@@ -15,18 +15,22 @@
 
 namespace mlir::ascend {
 
+class IndirectAtomicParameters;
+
 /// Accumulates one atomic workload into `resources`. Returns false when no
 /// profile rate entry applies.
-bool accumulateAtomicWorkload(StageResourceCycles &resources,
-                              const AtomicWorkload &atomic,
-                              const StageModeProfile &profile, StageMode mode);
+bool accumulateAtomicWorkload(
+    StageResourceCycles &resources, const AtomicWorkload &atomic,
+    const StageModeProfile &profile, StageMode mode,
+    const IndirectAtomicParameters *indirectAtomicParameters = nullptr);
 
 /// Accumulates all atomic workloads of a stage, folding complementary float
 /// min/max pairs (`max+umin` / `min+umax`) into a single float atomic so
 /// Triton's sign-bit split is not double-counted.
-void accumulateAtomicWorkloads(StageResourceCycles &resources,
-                               llvm::ArrayRef<AtomicWorkload> atomics,
-                               const StageModeProfile &profile, StageMode mode);
+void accumulateAtomicWorkloads(
+    StageResourceCycles &resources, llvm::ArrayRef<AtomicWorkload> atomics,
+    const StageModeProfile &profile, StageMode mode,
+    const IndirectAtomicParameters *indirectAtomicParameters = nullptr);
 
 } // namespace mlir::ascend
 

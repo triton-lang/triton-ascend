@@ -1367,7 +1367,10 @@ mapWorkload(const LogicalStage &stage, const StageModeProfile &profile,
         simd ? mte3ScalarStoreCycles(profile) : simtUniformStoreCycles(profile);
     resources.store += resources.uniformScalarStore;
   }
-  accumulateAtomicWorkloads(resources, work.atomicWorkloads, profile, mode);
+  accumulateAtomicWorkloads(
+      resources, work.atomicWorkloads, profile, mode,
+      hardwareProfile ? hardwareProfile->indirectAtomicParameters.get()
+                      : nullptr);
   const SegmentedSimdInstructionSummary segmented =
       summarizeSegmentedSimdInstructions(work, profile.vectorWidthBits);
   bool transposePricedViaWorkload = false;

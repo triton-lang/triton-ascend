@@ -654,7 +654,9 @@ def _auto_simt_asset_hash(path: str, default_name: str) -> str:
     for key, label in [("microbenchmark_profile", b"shared-microbenchmark"),
                        ("indirect_memory_profile", b"indirect-memory"),
                        ("contiguous_memory_profile", b"contiguous-memory"),
-                       ("strided_memory_profile", b"strided-memory"), ("reduction_profile", b"reduction-profile"),
+                       ("strided_memory_profile", b"strided-memory"),
+                       ("atomic_indirect_profile", b"atomic-indirect"),
+                       ("reduction_profile", b"reduction-profile"),
                        ("prefixscan_profile", b"prefixscan-profile"),
                        ("bitwise_scan_profile", b"bitwise-scan-profile")]:
         reference = profile.get(key) if isinstance(profile, dict) else None

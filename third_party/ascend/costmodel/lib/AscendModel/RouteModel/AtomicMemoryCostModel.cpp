@@ -2,6 +2,8 @@
 
 #include "AscendModel/RouteModel/AtomicMemoryCostModel.h"
 
+#include "AscendModel/RouteModel/Models/IndirectAtomicCostModel.h"
+
 #include "llvm/ADT/StringRef.h"
 
 #include <algorithm>
@@ -36,9 +38,21 @@ double interpolateAtomicBody(const std::map<int64_t, double> &curve,
 
 } // namespace
 
-bool accumulateAtomicWorkload(StageResourceCycles &resources,
-                              const AtomicWorkload &atomic,
-                              const StageModeProfile &profile, StageMode mode) {
+bool accumulateAtomicWorkload(
+    StageResourceCycles &resources, const AtomicWorkload &atomic,
+    const StageModeProfile &profile, StageMode mode,
+    const IndirectAtomicParameters *indirectAtomicParameters) {
+  if (atomic.addressDependsOnLoadedIndex && indirectAtomicParameters) {
+    if (auto indirect = IndirectAtomicCostModel::cost(
+            atomic, mode, *indirectAtomicParameters)) {
+      resources.atomic += indirect->atomicCycles;
+      resources.singlePhysicalProgramAtomic +=
+          indirect->singlePhysicalProgramAtomicCycles;
+      resources.hasSinglePhysicalProgramAtomicRate |=
+          indirect->hasSinglePhysicalProgramRate;
+      return true;
+    }
+  }
   const llvm::StringRef addressClass =
       atomic.addressDependsOnLoadedIndex
           ? "loaded_index"
@@ -138,10 +152,10 @@ bool accumulateAtomicWorkload(StageResourceCycles &resources,
   return true;
 }
 
-void accumulateAtomicWorkloads(StageResourceCycles &resources,
-                               llvm::ArrayRef<AtomicWorkload> atomics,
-                               const StageModeProfile &profile,
-                               StageMode mode) {
+void accumulateAtomicWorkloads(
+    StageResourceCycles &resources, llvm::ArrayRef<AtomicWorkload> atomics,
+    const StageModeProfile &profile, StageMode mode,
+    const IndirectAtomicParameters *indirectAtomicParameters) {
   const size_t count = atomics.size();
   std::vector<bool> consumed(count, false);
   auto sameTarget = [](const AtomicWorkload &a, const AtomicWorkload &b) {
@@ -174,7 +188,8 @@ void accumulateAtomicWorkloads(StageResourceCycles &resources,
       }
     }
     if (partner == count) {
-      accumulateAtomicWorkload(resources, a, profile, mode);
+      accumulateAtomicWorkload(resources, a, profile, mode,
+                               indirectAtomicParameters);
       consumed[i] = true;
       continue;
     }
@@ -182,7 +197,8 @@ void accumulateAtomicWorkloads(StageResourceCycles &resources,
     fused.kind = isSigned(a.kind) ? a.kind : atomics[partner].kind;
     fused.dataType = a.dataType == "i64" ? "f64" : "f32";
     fused.resultUsed = a.resultUsed || atomics[partner].resultUsed;
-    accumulateAtomicWorkload(resources, fused, profile, mode);
+    accumulateAtomicWorkload(resources, fused, profile, mode,
+                             indirectAtomicParameters);
     consumed[i] = true;
     consumed[partner] = true;
   }

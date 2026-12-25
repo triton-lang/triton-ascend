@@ -11,6 +11,7 @@
 #include "AscendModel/Analysis/StagePartitioner.h"
 #include "AscendModel/Profile/MicrobenchmarkProfile.h"
 #include "AscendModel/RouteModel/Models/ContiguousMemoryCostModel.h"
+#include "AscendModel/RouteModel/Models/IndirectAtomicCostModel.h"
 #include "AscendModel/RouteModel/Models/IndirectGatherMemoryCostModel.h"
 #include "AscendModel/RouteModel/Models/StridedMemoryCostModel.h"
 #include "AscendModel/RouteModel/NormalSegmentsLoadCandidate.h"
@@ -2541,6 +2542,20 @@ loadCandidateProfileUncached(llvm::StringRef pathRef, unsigned sections,
     if (!parameters)
       return parameters.takeError();
     hardware.stridedMemoryParameters = std::move(*parameters);
+    if (dependencies)
+      dependencies->push_back(resolved);
+  }
+  if (const auto *value = root->get("atomic_indirect_profile")) {
+    auto reference = value->getAsString();
+    if (!reference || reference->empty())
+      return llvm::createStringError(
+          std::errc::invalid_argument,
+          "atomic_indirect_profile must be a nonempty path");
+    std::string resolved = resolveProfileReference(path, *reference);
+    auto parameters = IndirectAtomicParameters::load(resolved);
+    if (!parameters)
+      return parameters.takeError();
+    hardware.indirectAtomicParameters = std::move(*parameters);
     if (dependencies)
       dependencies->push_back(resolved);
   }

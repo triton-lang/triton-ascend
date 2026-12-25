@@ -602,11 +602,13 @@ struct StageModeProfile {
   bool isValid(StageMode mode) const;
 };
 
+class IndirectAtomicParameters;
 class IndirectMemoryParameters;
 class ContiguousMemoryParameters;
 class StridedMemoryParameters;
 
 struct HardwareProfile {
+  std::shared_ptr<const IndirectAtomicParameters> indirectAtomicParameters;
   std::shared_ptr<const IndirectMemoryParameters> indirectMemoryParameters;
   std::shared_ptr<const ContiguousMemoryParameters> contiguousMemoryParameters;
   std::shared_ptr<const StridedMemoryParameters> stridedMemoryParameters;

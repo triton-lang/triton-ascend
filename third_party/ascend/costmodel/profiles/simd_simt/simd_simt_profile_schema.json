@@ -4547,6 +4547,11 @@
       "minLength": 1,
       "description": "Relative path to validated unified 6-layer strided-memory model parameters."
     },
+    "atomic_indirect_profile": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Relative path to validated indirect-atomic model parameters."
+    },
     "microbenchmark_profile": {
       "type": "string",
       "minLength": 1,

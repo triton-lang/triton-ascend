@@ -142,19 +142,18 @@ def analyze(tmp_path, source, programs=224, capability=True, factor2=True, basel
     report = tmp_path / "report.jsonl"
     factors = [1, 2, 4] if factor2 else [1, 4]
     caps = {
-        "source_logical_program_grid_hint": [programs, 1, 1],
-        "source_logical_program_count_hint": programs,
-        "logical_program_count_hint": programs,
         "physical_vector_core_count_hint": 56,
         "layout_coalescing_factor": 1,
         "layout_merge_applied": False,
         "auto_blockify_v1_materializable": True,
         "whole_kernel_superblock_factors": factors,
     }
+    if not capability:
+        caps = {}
+    caps["logical_program_grid"] = [programs, 1, 1]
     pm = ir.pass_manager(context)
     ascend.passes.ttir.add_select_simd_simt_costmodel(pm, "report", str(profile), "Ascend950PR_9579", warps, True, True,
-                                                      True, 4, 4, programs, "",
-                                                      json.dumps(caps) if capability else "{}", str(report))
+                                                      True, 4, 4, "", json.dumps(caps), str(report))
     pm.run(module, "calibrated_memory")
     lines = report.read_text().splitlines()
     assert lines, f"空的分析报告 {report}"

@@ -1337,8 +1337,9 @@ def _publish_route_transform_capability(metadata, opt) -> str:
         except Exception:
             physical_vector_cores = 0
     source_grid = getattr(opt, "logical_program_grid", ())
+    source_logical_program_count = math.prod(source_grid) if source_grid else 0
+    transformed_logical_program_count = source_logical_program_count
     if source_grid:
-        source_logical_program_count = math.prod(source_grid)
         # Match launcher_args.h: round the coalesced axis before multiplying.
         logical_grid = list(source_grid)
         if coalesce_factor > 1:
@@ -1346,9 +1347,6 @@ def _publish_route_transform_capability(metadata, opt) -> str:
                 raise ValueError("coalesced program grid requires an axis")
             logical_grid[coalesce_axis] = (logical_grid[coalesce_axis] + coalesce_factor - 1) // coalesce_factor
         transformed_logical_program_count = math.prod(logical_grid)
-    else:
-        source_logical_program_count = max(0, int(getattr(opt, "logical_program_count_hint", 0) or 0))
-        transformed_logical_program_count = (source_logical_program_count + coalesce_factor - 1) // coalesce_factor
     capability = {
         "schema_version":
         2,
@@ -1379,6 +1377,11 @@ def _publish_route_transform_capability(metadata, opt) -> str:
         whole_kernel_superblock_factors,
         "scope_superblock_factors":
         superblock_factors,
+        "source_logical_program_count":
+        source_logical_program_count,
+        "logical_program_count":
+        transformed_logical_program_count,
+        # Compatibility aliases for existing report readers.
         "source_logical_program_count_hint":
         source_logical_program_count,
         "logical_program_count_hint":
@@ -1464,7 +1467,6 @@ def _run_cpp_simd_simt_costmodel(mod, metadata, opt, analysis_ttir_code: str = "
             scope_superblock_materializable,
             max(whole_kernel_factors, default=1),
             max(scope_factors, default=1),
-            int(capability.get("logical_program_count_hint", 0)),
             analysis_path,
             capability_json,
             str(getattr(opt, "auto_simt_scope_dump", "")),
@@ -2968,10 +2970,8 @@ class NPUOptions:
     # analysis. Exposed primarily for controlled compiler ablation; normal
     # compilation should retain the default.
     enable_ttir_layout_merge: bool = True
-    # Source launch dimensions before layout transforms. Offline compilations
-    # without a grid may still supply a total program count for scheduling.
+    # Source dimensions before layout transforms. Empty means unknown.
     logical_program_grid: Tuple[int, ...] = ()
-    logical_program_count_hint: int = 0
     physical_vector_core_count_hint: int = 0
     physical_aicore_count_hint: int = 0
     # Concrete non-constexpr integer arguments used only by the native route

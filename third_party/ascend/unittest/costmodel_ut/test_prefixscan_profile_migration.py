@@ -36,10 +36,11 @@ def evaluate(tmp_path, shape, axis=0, copies=1, warps=4, profile=PROFILE, module
     module_path.write_text(module_text or scan_module(shape, axis, copies))
     module = ir.parse_mlir_module(str(module_path), context)
     pm = ir.pass_manager(context)
-    capability = json.dumps({'whole_kernel_superblock_factors': list(factors)})
+    capability = json.dumps(
+        {'whole_kernel_superblock_factors': list(factors), 'logical_program_grid': [max(factors), 1, 1]})
     ascend.passes.ttir.add_select_simd_simt_costmodel(pm, 'report', str(profile), 'Ascend950PR_9579', warps, True,
-                                                      max(factors) > 1, False, max(factors), 1, max(factors), '',
-                                                      capability, str(report))
+                                                      max(factors) > 1, False, max(factors), 1, '', capability,
+                                                      str(report))
     pm.run(module, "prefixscan_migration")
     assert report.is_file()
     return json.loads(report.read_text().splitlines()[-1])

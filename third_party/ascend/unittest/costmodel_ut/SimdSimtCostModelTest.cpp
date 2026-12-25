@@ -635,7 +635,7 @@ TEST(SimdSimtCostModelTest, GridStrideScanCompletionIsSharedByActivePrograms) {
       EXPECT_DOUBLE_EQ(group.predicatedTailBodyCycles[2],
                        completion + 3 * curve);
       table->physicalCoreCountHint = 56;
-      table->logicalProgramCountHint = 7 * 56;
+      table->logicalProgramCount = 7 * 56;
       auto routes = solveStageRoutes(*table, ScopeHandoffCost{});
       if (!routes)
         FAIL() << llvm::toString(routes.takeError());
@@ -833,7 +833,7 @@ TEST(SimdSimtCostModelTest, DependencyDistanceSetsLoopInitiationInterval) {
   const auto buildTable = [](bool loopCarried) {
     StageCostTable table;
     table.profileVersion = "unit-test-profile-v1";
-    table.logicalProgramCountHint = 1;
+    table.logicalProgramCount = 1;
     table.physicalCoreCountHint = 1;
     table.physicalAiCoreCountHint = 1;
     table.stageDependencyScheduleEnabled = true;
@@ -929,7 +929,7 @@ TEST(SimdSimtCostModelTest,
      DependencyScheduleFallsBackForUnsupportedRecurrences) {
   StageCostTable table;
   table.profileVersion = "unit-test-profile-v1";
-  table.logicalProgramCountHint = 1;
+  table.logicalProgramCount = 1;
   table.physicalCoreCountHint = 1;
   table.physicalAiCoreCountHint = 1;
   table.stageDependencyScheduleEnabled = true;
@@ -1366,7 +1366,7 @@ TEST(SimdSimtCostModelTest, AllSimdPreservesSetupOnConditionalSchedule) {
     for (int64_t programs : {1, 5}) {
       StageCostTable table;
       table.profileVersion = "unit-test-profile-v1";
-      table.logicalProgramCountHint = programs;
+      table.logicalProgramCount = programs;
       table.physicalCoreCountHint = 2;
       auto makeCost = [](StageMode mode, double total, double setup) {
         mlir::ascend::StageImplementationCost cost;
@@ -1416,7 +1416,7 @@ TEST(SimdSimtCostModelTest,
     for (int64_t programs : {56, 112}) {
       StageCostTable table;
       table.profileVersion = "unit-test-profile-v1";
-      table.logicalProgramCountHint = programs;
+      table.logicalProgramCount = programs;
       table.physicalCoreCountHint = 56;
 
       auto makeCost = [](double cycles) {
@@ -1517,7 +1517,7 @@ TEST(SimdSimtCostModelTest, SuperBlockLatencyHidingStopsAtUsefulFactorLimit) {
   auto table = evaluateOneStage(stage, cappedProfile);
   if (!table)
     FAIL() << llvm::toString(table.takeError());
-  table->logicalProgramCountHint = 64;
+  table->logicalProgramCount = 64;
   table->physicalCoreCountHint = 32;
   auto routes = solveStageRoutes(*table, cappedProfile.scopeHandoff);
   if (!routes)
@@ -1562,7 +1562,7 @@ TEST(SimdSimtCostModelTest,
      PureSimtSuperBlockKeepsThePhysicalParentLaunchCount) {
   StageCostTable table;
   table.profileVersion = "unit-test-profile-v1";
-  table.logicalProgramCountHint = 128;
+  table.logicalProgramCount = 128;
   table.physicalCoreCountHint = 32;
 
   mlir::ascend::LogicalStageCost stage;
@@ -1588,7 +1588,7 @@ TEST(SimdSimtCostModelTest,
 TEST(SimdSimtCostModelTest, PureSimtRejectsTailOnlySuperBlockFactor) {
   StageCostTable table;
   table.profileVersion = "unit-test-profile-v1";
-  table.logicalProgramCountHint = 32;
+  table.logicalProgramCount = 32;
   table.physicalCoreCountHint = 32;
   mlir::ascend::LogicalStageCost stage;
   stage.id = "simt_payload";
@@ -1612,7 +1612,7 @@ TEST(SimdSimtCostModelTest,
      OverlappingMaskedRowsUseTheirActiveWorkingSetFootprint) {
   StageCostTable table;
   table.profileVersion = "unit-test-profile-v1";
-  table.logicalProgramCountHint = 56;
+  table.logicalProgramCount = 56;
   table.physicalCoreCountHint = 56;
   table.simdIrregularTileLargeWorkingSetFullPhysicalMinimumBytes =
       128 * 1024 * 1024;
@@ -2170,7 +2170,7 @@ TEST(SimdSimtCostModelTest, GridBoundsUseAxisAndScale) {
   )mlir",
                                                         &context);
   ASSERT_TRUE(module);
-  auto loops = analyzeLoopTripCountInfos(*module, 32, {8, 4, 1});
+  auto loops = analyzeLoopTripCountInfos(*module, {8, 4, 1});
   ASSERT_EQ(loops.size(), 5u);
   EXPECT_EQ(loops[0].gridStrideTripCount, 8);
   EXPECT_EQ(loops[1].gridStrideTripCount, 5);
@@ -2178,11 +2178,13 @@ TEST(SimdSimtCostModelTest, GridBoundsUseAxisAndScale) {
   EXPECT_TRUE(loops[3].workloadUsesFallback); // Correlated PID bounds.
   EXPECT_EQ(loops[4].workloadTripCount, 1);
   EXPECT_FALSE(loops[4].workloadUsesUpperBound);
-  auto swapped = analyzeLoopTripCountInfos(*module, 32, {4, 8, 1});
+  auto swapped = analyzeLoopTripCountInfos(*module, {4, 8, 1});
   EXPECT_EQ(swapped[0].gridStrideTripCount, 16);
   EXPECT_EQ(swapped[1].gridStrideTripCount, 3);
-  EXPECT_TRUE(analyzeLoopTripCountInfos(*module, 32)[1].workloadUsesFallback);
-  EXPECT_TRUE(analyzeLoopTripCountInfos(*module, 0, {1LL << 28, 1, 1})[0]
+  auto unknown = analyzeLoopTripCountInfos(*module);
+  EXPECT_TRUE(unknown[0].workloadUsesFallback);
+  EXPECT_TRUE(unknown[1].workloadUsesFallback);
+  EXPECT_TRUE(analyzeLoopTripCountInfos(*module, {1LL << 28, 1, 1})[0]
                   .workloadUsesFallback);
 }
 
@@ -2230,7 +2232,7 @@ TEST(SimdSimtCostModelTest, GridWorkloadSurvivesBlockifyRemapping) {
   ASSERT_TRUE(prepared);
   mlir::ascend::SimdSimtCostModelOptions options;
   options.loopWorkloadModule = *source;
-  options.logicalProgramCountHint = options.sourceLogicalProgramCountHint = 32;
+  options.logicalProgramCount = options.sourceLogicalProgramCount = 32;
   options.logicalProgramGrid = {8, 4, 1};
   options.compileOn91095 = true;
   auto report = mlir::ascend::analyzeSimdSimtCandidates(*prepared, options);
@@ -2243,7 +2245,7 @@ TEST(SimdSimtCostModelTest, GridWorkloadSurvivesBlockifyRemapping) {
   }));
 }
 
-TEST(SimdSimtCostModelTest, GridStrideWorkloadUsesHintAfterBoundaryAnalysis) {
+TEST(SimdSimtCostModelTest, GridStrideWorkloadUsesGridAfterBoundaryAnalysis) {
   mlir::MLIRContext context;
   context.getOrLoadDialect<mlir::arith::ArithDialect>();
   context.getOrLoadDialect<mlir::scf::SCFDialect>();
@@ -2264,9 +2266,9 @@ TEST(SimdSimtCostModelTest, GridStrideWorkloadUsesHintAfterBoundaryAnalysis) {
                                                         &context);
   ASSERT_TRUE(module);
 
-  // Boundary analysis sees no hint. Workload analysis must still infer 3 trips.
   StagePartitionerOptions options;
-  options.logicalProgramCountHint = 8;
+  const int64_t grid[] = {8, 1, 1};
+  options.logicalProgramGrid = grid;
   auto partition = StagePartitioner().partition(*module, {}, options);
   if (!partition)
     FAIL() << llvm::toString(partition.takeError());
@@ -3203,7 +3205,11 @@ TEST(SimdSimtCostModelTest, ReductionExternalSnapshotPreservesMemoryPatterns) {
   });
   partition.stages.push_back(std::move(stage));
   mlir::ascend::StageMemoryPatternAnalysis patterns(*module);
-  if (auto error = StageWorkloadAnalysis().analyze(partition, 8, &patterns))
+  StagePartitionerOptions options;
+  const int64_t grid[] = {8, 1, 1};
+  options.logicalProgramGrid = grid;
+  if (auto error =
+          StageWorkloadAnalysis().analyze(partition, options, &patterns))
     FAIL() << llvm::toString(std::move(error));
   bool found = false;
   for (const auto &stage : partition.stages) {
@@ -3256,7 +3262,7 @@ mlir::OwningOpRef<mlir::ModuleOp> parseArithTriton(mlir::MLIRContext &ctx,
 }
 
 StagePartition analyzeSingleStageOps(mlir::ModuleOp module, llvm::StringRef id,
-                                     bool withPatterns, int64_t lpHint = 8) {
+                                     bool withPatterns, int64_t gridX = 8) {
   StagePartition partition;
   partition.operationOwnershipComplete = true;
   auto stage =
@@ -3269,8 +3275,11 @@ StagePartition analyzeSingleStageOps(mlir::ModuleOp module, llvm::StringRef id,
   partition.stages.push_back(std::move(stage));
   if (withPatterns) {
     mlir::ascend::StageMemoryPatternAnalysis patterns(module);
+    StagePartitionerOptions options;
+    const int64_t grid[] = {gridX, 1, 1};
+    options.logicalProgramGrid = grid;
     if (auto err =
-            StageWorkloadAnalysis().analyze(partition, lpHint, &patterns))
+            StageWorkloadAnalysis().analyze(partition, options, &patterns))
       ADD_FAILURE() << llvm::toString(std::move(err));
   } else if (auto err = StageWorkloadAnalysis().analyze(partition)) {
     ADD_FAILURE() << llvm::toString(std::move(err));
@@ -3503,7 +3512,7 @@ TEST(SimdSimtCostModelTest,
 TEST(SimdSimtCostModelTest, GridStrideUsesAutoBlockifyGroupSchedule) {
   StageCostTable table;
   table.profileVersion = "unit-test-profile-v1";
-  table.logicalProgramCountHint = 168;
+  table.logicalProgramCount = 168;
   table.physicalCoreCountHint = 56;
   auto cost = [](int64_t factor, double total, double setup) {
     StageImplementationCost value;
@@ -3593,7 +3602,7 @@ TEST(SimdSimtCostModelTest, RowwisePredicatedTailUsesActivePrograms) {
 
   table->physicalCoreCountHint = 56;
   for (int64_t programsPerSlot : {2, 4, 6}) {
-    table->logicalProgramCountHint = programsPerSlot * 56;
+    table->logicalProgramCount = programsPerSlot * 56;
     auto routes = solveStageRoutes(*table, ScopeHandoffCost{});
     if (!routes)
       FAIL() << llvm::toString(routes.takeError());
@@ -3786,8 +3795,8 @@ mlir::ascend::SimdSimtCostModelOptions ascend950Options(int64_t grid) {
   mlir::ascend::SimdSimtCostModelOptions opts;
   opts.actualTarget = "Ascend950PR_9579";
   opts.compileOn91095 = true;
-  opts.logicalProgramCountHint = grid;
-  opts.sourceLogicalProgramCountHint = grid;
+  opts.logicalProgramCount = grid;
+  opts.sourceLogicalProgramCount = grid;
   opts.physicalVectorCoreCountHint = 56;
   return opts;
 }
@@ -3919,7 +3928,7 @@ runSimtSegments(const StagePartition &partition, int64_t grid, unsigned warps,
   EXPECT_TRUE(bool(table)) << llvm::toString(table.takeError());
   if (!table)
     return {};
-  table->logicalProgramCountHint = table->sourceLogicalProgramCountHint = grid;
+  table->logicalProgramCount = table->sourceLogicalProgramCount = grid;
   table->physicalCoreCountHint = 56;
   if (setAiCores)
     table->physicalAiCoreCountHint = 56;
@@ -4023,7 +4032,7 @@ TEST(SimdSimtCostModelTest,
   auto hw = ascend950Profile();
   auto table = StageCostEvaluator().evaluate(partition, hw);
   ASSERT_TRUE(bool(table)) << llvm::toString(table.takeError());
-  table->logicalProgramCountHint = table->sourceLogicalProgramCountHint = 1;
+  table->logicalProgramCount = table->sourceLogicalProgramCount = 1;
   table->physicalCoreCountHint = 56;
   for (auto &impl : table->stages[1].implementations)
     if (impl.implementation.mode == StageMode::SIMD)
@@ -4281,7 +4290,7 @@ TEST(SimdSimtCostModelTest,
     return c;
   };
   StageCostTable table;
-  table.logicalProgramCountHint = table.sourceLogicalProgramCountHint = 1;
+  table.logicalProgramCount = table.sourceLogicalProgramCount = 1;
   table.physicalCoreCountHint = 56;
   table.physicalAiCoreCountHint = 28;
   LogicalStageCost anchor, body;

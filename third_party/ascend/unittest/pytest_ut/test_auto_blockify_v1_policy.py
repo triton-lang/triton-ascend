@@ -92,6 +92,8 @@ def test_route_transform_coalesces_grid_axis_before_counting_programs():
     capability = json.loads(_publish_route_transform_capability(metadata, opt))
     assert capability["source_logical_program_grid"] == [8, 5, 2]
     assert capability["logical_program_grid"] == [8, 2, 2]
+    assert capability["source_logical_program_count"] == 80
+    assert capability["logical_program_count"] == 32
     assert capability["source_logical_program_count_hint"] == 80
     assert capability["logical_program_count_hint"] == 32
 
@@ -105,7 +107,7 @@ def test_route_transform_capability_is_single_resolved_fact():
         "auto_blockify_v1_enabled": True,
         "auto_blockify_v1_disable_reasons": [],
     }
-    opt = SimpleNamespace(compile_on_910_95=True, num_warps=4, logical_program_count_hint=9)
+    opt = SimpleNamespace(compile_on_910_95=True, num_warps=4, logical_program_grid=(9, 1, 1))
     capability = __import__("json").loads(_publish_route_transform_capability(metadata, opt))
     assert capability["layout_coalescing_applied"]
     assert capability["layout_coalescing_factor"] == 8
@@ -145,9 +147,10 @@ def test_route_transform_capability_respects_warp_limit(num_warps, expected):
     opt = SimpleNamespace(
         compile_on_910_95=True,
         num_warps=num_warps,
-        logical_program_count_hint=0,
     )
     capability = __import__("json").loads(_publish_route_transform_capability(metadata, opt))
+    assert "logical_program_grid" not in capability
+    assert capability["logical_program_count"] == 0
     assert capability["whole_kernel_superblock_factors"] == expected
     assert capability["scope_superblock_factors"] == [factor for factor in expected if factor <= 4]
 
@@ -312,10 +315,14 @@ def test_v1_wave_uses_last_full_parent_start(tmp_path, programs, critical_offset
     transform.run(module, "auto_blockify_v1")
     profile = _costmodel_profiles_dir() / "simd_simt" / "ascend_950pr_simd_simt_v1.json"
     report = tmp_path / "report.jsonl"
-    caps = json.dumps({"physical_vector_core_count_hint": 56, "physical_aicore_count_hint": 28})
+    caps = json.dumps({
+        "logical_program_grid": [programs, 1, 1],
+        "physical_vector_core_count_hint": 56,
+        "physical_aicore_count_hint": 28,
+    })
     pm = ir.pass_manager(context)
     ascend.passes.ttir.add_select_simd_simt_costmodel(pm, "report", str(profile), "Ascend950PR_9579", 4, True, False,
-                                                      False, 1, 1, programs, "", caps, str(report))
+                                                      False, 1, 1, "", caps, str(report))
     pm.run(module, "critical_parent")
     route = json.loads(report.read_text().splitlines()[-1])["stage_model"]["routes"]["all_simd"]
 

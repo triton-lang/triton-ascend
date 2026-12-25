@@ -939,9 +939,9 @@ struct StageCostTable {
   bool operationOwnershipComplete = false;
   int64_t modeledOperationCount = 0;
   std::string profileVersion;
-  int64_t logicalProgramCountHint = 0;
+  int64_t logicalProgramCount = 0;
   /// Launch count before backend row coalescing.
-  int64_t sourceLogicalProgramCountHint = 0;
+  int64_t sourceLogicalProgramCount = 0;
   /// AIV/Vector-core count used by pure-AIV routes.
   int64_t physicalCoreCountHint = 0;
   /// AIC core count used by Cube-bearing routes.

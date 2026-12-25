@@ -287,7 +287,6 @@ def main() -> None:
             compile_mode="simd_simt",
             num_warps=4,
             superblock_factor=args.factor,
-            logical_program_count_hint=args.logical_programs,
             physical_vector_core_count_hint=vector_cores,
             auto_simt_scope_mode="auto",
             auto_simt_scope_dump=str(route_report),

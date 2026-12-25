@@ -699,7 +699,7 @@ static void mapContiguousMemoryCompletion(
   resources.contiguousMemoryClaimedOps =
       static_cast<int64_t>(claimedContig.size());
   const int64_t logicalPrograms =
-      std::max<int64_t>(1, hardwareProfile->logicalProgramCountHint);
+      std::max<int64_t>(1, hardwareProfile->logicalProgramCount);
   const int64_t physicalCores = hardwareProfile->physicalCoreCountHint > 0
                                     ? hardwareProfile->physicalCoreCountHint
                                     : 56;

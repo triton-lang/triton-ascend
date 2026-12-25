@@ -34,15 +34,13 @@ struct LoopTripCountInfo {
 /// The single authoritative parser for exact, bounded, launch-derived and
 /// symbolic trip-count facts of one algorithm loop.
 LoopTripCountInfo analyzeLoopTripCount(Operation *loop,
-                                       int64_t logicalProgramCountHint = 0,
                                        llvm::StringRef loopId = {},
                                        ArrayRef<int64_t> grid = {});
 
 /// Loop IDs match StagePartitioner's function-local preorder, excluding
 /// generated blockify shells (but including algorithm loops inside them).
 std::vector<LoopTripCountInfo>
-analyzeLoopTripCountInfos(ModuleOp module, int64_t logicalProgramCountHint = 0,
-                          ArrayRef<int64_t> grid = {});
+analyzeLoopTripCountInfos(ModuleOp module, ArrayRef<int64_t> grid = {});
 
 } // namespace mlir::ascend
 #endif

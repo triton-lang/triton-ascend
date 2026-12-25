@@ -417,9 +417,9 @@ private:
 
 } // namespace
 
-LoopTripCountInfo mlir::ascend::analyzeLoopTripCount(
-    Operation *loop, int64_t logicalProgramCountHint, llvm::StringRef loopId,
-    ArrayRef<int64_t> grid) {
+LoopTripCountInfo mlir::ascend::analyzeLoopTripCount(Operation *loop,
+                                                     llvm::StringRef loopId,
+                                                     ArrayRef<int64_t> grid) {
   LoopTripCountInfo info;
   info.loopId = loopId.str();
   info.operation = loop;
@@ -447,11 +447,9 @@ LoopTripCountInfo mlir::ascend::analyzeLoopTripCount(
     if (lowerConstant && upperConstant && stepConstant)
       info.constantTripCount =
           tripCountFromBounds(*lowerConstant, *upperConstant, *stepConstant);
-    // Legacy scalar hints describe only a one-dimensional launch.
     if (!info.constantTripCount && !loop->hasAttr("ta.auto_blockify_v1.loop") &&
-        (!grid.empty() || logicalProgramCountHint > 0)) {
-      GridBounds bounds{
-          grid.empty() ? ArrayRef<int64_t>(&logicalProgramCountHint, 1) : grid};
+        !grid.empty()) {
+      GridBounds bounds{grid};
       auto lb = bounds.evaluate(lower);
       auto ub = bounds.evaluate(upper);
       auto stride = bounds.evaluate(step);
@@ -505,7 +503,7 @@ LoopTripCountInfo mlir::ascend::analyzeLoopTripCount(
     workloadKind = "proven_upper_bound";
   } else if (info.gridStrideTripCount) {
     info.workloadTripCount = *info.gridStrideTripCount;
-    workloadKind = grid.empty() ? "grid_stride_hint" : "logical_grid_max";
+    workloadKind = "logical_grid_max";
   } else {
     info.workloadUsesFallback = true;
   }
@@ -560,8 +558,9 @@ LoopTripCountInfo mlir::ascend::analyzeLoopTripCount(
   return info;
 }
 
-std::vector<LoopTripCountInfo> mlir::ascend::analyzeLoopTripCountInfos(
-    ModuleOp module, int64_t logicalProgramCountHint, ArrayRef<int64_t> grid) {
+std::vector<LoopTripCountInfo>
+mlir::ascend::analyzeLoopTripCountInfos(ModuleOp module,
+                                        ArrayRef<int64_t> grid) {
   std::vector<LoopTripCountInfo> result;
   module.walk<WalkOrder::PreOrder>([&](Operation *function) {
     auto functionName = function->getName().getStringRef();
@@ -579,8 +578,7 @@ std::vector<LoopTripCountInfo> mlir::ascend::analyzeLoopTripCountInfos(
       const std::string loopId =
           (llvm::Twine(symbol.getValue()) + "/loop" + llvm::Twine(index++))
               .str();
-      result.push_back(
-          analyzeLoopTripCount(loop, logicalProgramCountHint, loopId, grid));
+      result.push_back(analyzeLoopTripCount(loop, loopId, grid));
     });
   });
   return result;

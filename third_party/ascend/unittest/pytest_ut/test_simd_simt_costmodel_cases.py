@@ -40,13 +40,12 @@ def _load_route_report(path, expected):
     return report
 
 
-def _launch_options(report_path, logical_programs):
+def _launch_options(report_path):
     options = {
         "num_warps": 4,
         "compile_mode": "simd_simt",
         "auto_simt_scope_mode": "auto",
         "auto_simt_scope_dump": str(report_path),
-        "logical_program_count_hint": logical_programs,
         "physical_vector_core_count_hint": _vector_core_count(),
         "physical_aicore_count_hint": _aicore_count(),
     }
@@ -280,7 +279,7 @@ def test_costmodel_topk_index_merge_end_to_end(
         final_indices.stride(1),
         final_indices.stride(2),
         num_topk_chunks,
-        **_launch_options(report_path, logical_programs),
+        **_launch_options(report_path),
     )
     torch.npu.synchronize()
 
@@ -360,7 +359,7 @@ def test_costmodel_gather_dot_min(tmp_path):
             BLOCK_M=block,
             BLOCK_N=block,
             BLOCK_K=block,
-            **_launch_options(report_path, logical_programs),
+            **_launch_options(report_path),
         )
 
     launch()
@@ -534,7 +533,7 @@ def test_costmodel_solve_tril(batch, sequence_length, heads, block, documented_u
             BT=block,
             USE_TMA=False,
             DOT_PRECISION="ieee",
-            **_launch_options(report_path, logical_programs),
+            **_launch_options(report_path),
         )
 
     launch()
@@ -657,7 +656,7 @@ def test_costmodel_fbgemm_rowwise_quant(tmp_path):
             EPS=1.0e-12,
             CLAMP_MAX=False,
             BLOCK_D=width,
-            **_launch_options(report_path, valid),
+            **_launch_options(report_path),
         )
 
     launch()

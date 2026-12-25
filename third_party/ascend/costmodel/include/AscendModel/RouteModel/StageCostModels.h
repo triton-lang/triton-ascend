@@ -647,7 +647,7 @@ struct HardwareProfile {
   std::shared_ptr<const IndirectMemoryParameters> indirectMemoryParameters;
   std::shared_ptr<const ContiguousMemoryParameters> contiguousMemoryParameters;
   std::optional<ReductionProfile> reductionProfile;
-  int64_t logicalProgramCountHint = 0;
+  int64_t logicalProgramCount = 0;
   int64_t physicalCoreCountHint = 0;
   std::string profileVersion;
   std::string target;

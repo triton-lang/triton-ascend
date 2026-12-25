@@ -4183,7 +4183,7 @@ static void foldStaticSimdReductionAddressing(StageRoutePlan &plan,
 static llvm::Expected<StageCostModelSummary> evaluateStageModel(
     const SimdSimtFeatureSummary &features, const CandidateProfile &profile,
     unsigned numWarps, bool wholeKernelSuperblockMaterializable,
-    bool scopeSuperblockMaterializable, int64_t logicalProgramCountHint,
+    bool scopeSuperblockMaterializable, int64_t logicalProgramCount,
     int64_t physicalCoreCountHint, int64_t physicalAiCoreCountHint,
     int64_t kernelArgumentCount, ModuleOp module,
     const SimtAnchorPlan *anchorPlan, const SimdSimtCostModelOptions &options,
@@ -4220,8 +4220,8 @@ static llvm::Expected<StageCostModelSummary> evaluateStageModel(
       64 / std::max<int64_t>(1, static_cast<int64_t>(numWarps)));
   partitionerOptions.maximumSuperblockFactor =
       std::min(partitionerOptions.maximumSuperblockFactor, warpLimitedMaximum);
-  if (logicalProgramCountHint > 0) {
-    const int64_t runtimeMaximum = floorPowerOfTwo(logicalProgramCountHint);
+  if (logicalProgramCount > 0) {
+    const int64_t runtimeMaximum = floorPowerOfTwo(logicalProgramCount);
     partitionerOptions.maximumSuperblockFactor =
         std::min(partitionerOptions.maximumSuperblockFactor, runtimeMaximum);
   }
@@ -4229,7 +4229,6 @@ static llvm::Expected<StageCostModelSummary> evaluateStageModel(
       std::min(scopeMaximum, partitionerOptions.maximumSuperblockFactor);
   partitionerOptions.scopeSuperblockMaterializable =
       scopeSuperblockMaterializable;
-  partitionerOptions.logicalProgramCountHint = logicalProgramCountHint;
   StagePartitioner partitioner;
   if (!module || !anchorPlan)
     return llvm::createStringError(std::errc::invalid_argument,
@@ -4392,9 +4391,9 @@ static llvm::Expected<StageCostModelSummary> evaluateStageModel(
   const auto &rank2ScanFit =
       profile.kernelTiming.rank2InterleavedPrefixScanCompletion;
   if (rank2ScanFit.enabled) {
-    const int64_t sourcePrograms = options.sourceLogicalProgramCountHint > 0
-                                       ? options.sourceLogicalProgramCountHint
-                                       : logicalProgramCountHint;
+    const int64_t sourcePrograms = options.sourceLogicalProgramCount > 0
+                                       ? options.sourceLogicalProgramCount
+                                       : logicalProgramCount;
     bool exactStructure =
         sourcePrograms >= rank2ScanFit.minimumSourcePrograms &&
         sourcePrograms <= rank2ScanFit.maximumSourcePrograms;
@@ -4588,7 +4587,7 @@ static llvm::Expected<StageCostModelSummary> evaluateStageModel(
   hardwareProfile.simdCubeDotRhsTransposeAbsorptionVerified =
       isVerifiedSimdCubeDotRhsTarget(options.actualTarget);
   hardwareProfile.baseSimtWarpCount = std::max<int64_t>(1, numWarps);
-  hardwareProfile.logicalProgramCountHint = logicalProgramCountHint;
+  hardwareProfile.logicalProgramCount = logicalProgramCount;
   hardwareProfile.physicalCoreCountHint = physicalCoreCountHint;
   hardwareProfile.maximumSimtEstimationFactor =
       partitionerOptions.maximumSuperblockFactor;
@@ -4603,9 +4602,8 @@ static llvm::Expected<StageCostModelSummary> evaluateStageModel(
                                       options.collectCalibrationEstimates);
   if (!costTable)
     return costTable.takeError();
-  costTable->logicalProgramCountHint = logicalProgramCountHint;
-  costTable->sourceLogicalProgramCountHint =
-      options.sourceLogicalProgramCountHint;
+  costTable->logicalProgramCount = logicalProgramCount;
+  costTable->sourceLogicalProgramCount = options.sourceLogicalProgramCount;
   costTable->physicalCoreCountHint = physicalCoreCountHint;
   costTable->physicalAiCoreCountHint = physicalAiCoreCountHint;
   costTable->routeCompletions = profile.kernelTiming.routeCompletions;
@@ -4621,9 +4619,9 @@ static llvm::Expected<StageCostModelSummary> evaluateStageModel(
             argumentCount, operation->getRegion(0).front().getNumArguments());
     });
     const int64_t physicalPrograms =
-        logicalProgramCountHint > 0 && physicalCoreCountHint > 0
-            ? std::min(logicalProgramCountHint, physicalCoreCountHint)
-            : logicalProgramCountHint;
+        logicalProgramCount > 0 && physicalCoreCountHint > 0
+            ? std::min(logicalProgramCount, physicalCoreCountHint)
+            : logicalProgramCount;
     multiResultScan.fixedBoundaryCycles =
         profile.kernelTiming.boundarySystemCycles(kAllSimd, 1, physicalPrograms,
                                                   kAivLaunchDomain) +
@@ -4645,17 +4643,16 @@ static llvm::Expected<StageCostModelSummary> evaluateStageModel(
   if (factor2 != routes->allSimtFactorPlans.end() &&
       profile.kernelTiming.launchCostByExecutionDomain.count(
           kAivLaunchDomain.str()))
-    priceF2PredicatedTailParents(factor2->second, *routes,
-                                 logicalProgramCountHint,
+    priceF2PredicatedTailParents(factor2->second, *routes, logicalProgramCount,
                                  profile.kernelTiming.simtF2PredicatedTail);
   if (factor2 != routes->allSimtFactorPlans.end() &&
       factor2->second.runtimePhysicalProgramCount == physicalCoreCountHint) {
     StageRoutePlan &plan = factor2->second;
     auto body = nonAffine.factor2FullGridBodyByIterationCount.find(
         plan.runtimeLoopIterationCount);
-    const int64_t sourcePrograms = options.sourceLogicalProgramCountHint > 0
-                                       ? options.sourceLogicalProgramCountHint
-                                       : logicalProgramCountHint;
+    const int64_t sourcePrograms = options.sourceLogicalProgramCount > 0
+                                       ? options.sourceLogicalProgramCount
+                                       : logicalProgramCount;
     auto conversion =
         llvm::find_if(routes->stages, [](const LogicalStageCost &stage) {
           return stage.model == "conversion_pack";
@@ -5382,9 +5379,9 @@ completeCandidateCosts(const SimdSimtCostReport &report,
   }
   if (auto adjustment = simtNonAffineRank1MemoryAdjustment(
           report.stageModel, report.stageModel.allSimt,
-          report.sourceLogicalProgramCountHint > 0
-              ? report.sourceLogicalProgramCountHint
-              : report.logicalProgramCountHint,
+          report.sourceLogicalProgramCount > 0
+              ? report.sourceLogicalProgramCount
+              : report.logicalProgramCount,
           profile.kernelTiming.simtNonAffineRank1MemoryCompletion))
     scores.allSimtOnly = std::max(0.0, scores.allSimtOnly + *adjustment);
   scores.mixedSimdSimt +=
@@ -5470,9 +5467,9 @@ static void populateSelectedRouteElapsedPrediction(
     }
     if (auto adjustment = simtNonAffineRank1MemoryAdjustment(
             report.stageModel, *plan,
-            report.sourceLogicalProgramCountHint > 0
-                ? report.sourceLogicalProgramCountHint
-                : report.logicalProgramCountHint,
+            report.sourceLogicalProgramCount > 0
+                ? report.sourceLogicalProgramCount
+                : report.logicalProgramCount,
             profile.kernelTiming.simtNonAffineRank1MemoryCompletion)) {
       prediction.reason = "simt_non_affine_rank1_memory_completion";
       prediction.calibrationName = "simt_non_affine_rank1_memory_completion_v1";
@@ -5822,8 +5819,11 @@ llvm::json::Object SimdSimtCostReport::toJSON() const {
   result["shared_microbenchmark_profile"] = std::move(sharedEvidence);
   result["unit"] = scoreUnit;
   result["kernel_argument_count"] = kernelArgumentCount;
-  result["logical_program_count_hint"] = logicalProgramCountHint;
-  result["source_logical_program_count_hint"] = sourceLogicalProgramCountHint;
+  result["logical_program_count"] = logicalProgramCount;
+  result["source_logical_program_count"] = sourceLogicalProgramCount;
+  // Retain the original JSON keys for existing report readers.
+  result["logical_program_count_hint"] = logicalProgramCount;
+  result["source_logical_program_count_hint"] = sourceLogicalProgramCount;
   result["candidate_costs"] = candidateCosts.toJSON();
   result["candidate_elapsed_costs"] = candidateElapsedCosts.toJSON();
   result["selected_route_elapsed_prediction"] = selectedRouteElapsed.toJSON();
@@ -5958,11 +5958,10 @@ estimateSimdSimtCandidatesImpl(const SimdSimtFeatureSummary &features,
   report.microbenchmarkProfileContentSha256 =
       profile.microbenchmarkContentSha256;
   report.scoreUnit = profile.scoreUnit;
-  report.logicalProgramCountHint = options.logicalProgramCountHint;
-  report.sourceLogicalProgramCountHint =
-      options.sourceLogicalProgramCountHint > 0
-          ? options.sourceLogicalProgramCountHint
-          : options.logicalProgramCountHint;
+  report.logicalProgramCount = options.logicalProgramCount;
+  report.sourceLogicalProgramCount = options.sourceLogicalProgramCount > 0
+                                         ? options.sourceLogicalProgramCount
+                                         : options.logicalProgramCount;
   report.features = features;
   report.allSimdCandidateLegal =
       features.simtAnchors.kernelLowerability.allSimd;
@@ -5982,16 +5981,11 @@ estimateSimdSimtCandidatesImpl(const SimdSimtFeatureSummary &features,
   ModuleOp expressionModule =
       options.loopWorkloadModule ? options.loopWorkloadModule : module;
   const bool separateSource = expressionModule != module;
-  const int64_t sourceProgramCount = separateSource
-                                         ? options.sourceLogicalProgramCountHint
-                                         : options.logicalProgramCountHint;
-  auto expressions = analyzeLoopTripCountInfos(
-      expressionModule, sourceProgramCount, options.logicalProgramGrid);
+  auto expressions =
+      analyzeLoopTripCountInfos(expressionModule, options.logicalProgramGrid);
   llvm::DenseMap<Operation *, int64_t> gridTripCounts;
-  auto preparedExpressions =
-      separateSource
-          ? analyzeLoopTripCountInfos(module, options.logicalProgramCountHint)
-          : std::vector<LoopTripCountInfo>{};
+  auto preparedExpressions = separateSource ? analyzeLoopTripCountInfos(module)
+                                            : std::vector<LoopTripCountInfo>{};
   report.loopWorkloadCorrelation["source"] =
       separateSource ? "route_neutral_module" : "analysis_module";
   report.loopWorkloadCorrelation["status"] = "identity";
@@ -6023,7 +6017,7 @@ estimateSimdSimtCandidatesImpl(const SimdSimtFeatureSummary &features,
   auto stageModel = evaluateStageModel(
       features, profile, static_cast<unsigned>(numWarps),
       options.wholeKernelSuperblockMaterializable,
-      options.scopeSuperblockMaterializable, options.logicalProgramCountHint,
+      options.scopeSuperblockMaterializable, options.logicalProgramCount,
       options.physicalVectorCoreCountHint, options.physicalAiCoreCountHint,
       report.kernelArgumentCount, module, anchorPlan, options, gridTripCounts);
   if (!stageModel)

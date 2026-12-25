@@ -13,8 +13,8 @@ inline bool tryApplyLoadCandidate(ModuleOp module,
                                   const SimdSimtCostModelOptions &options,
                                   double profileMHz, unsigned warps,
                                   StageCostModelSummary &routes) {
-  if (!eligibleNormalSimdF1Entry(partition, hardware, analysis, options,
-                                 profileMHz, warps, routes))
+  if (!eligibleNormalSimdF1Entry(partition, hardware, options, profileMHz,
+                                 warps, routes))
     return false;
   Operation *target = nullptr;
   for (const auto &s : partition.stages)

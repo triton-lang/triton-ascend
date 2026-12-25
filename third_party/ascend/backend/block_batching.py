@@ -18,11 +18,16 @@ import threading
 from types import SimpleNamespace
 
 IMPLEMENTATION_VERSION = 56  # Native rewrite ABI
-VALIDATION_POLICY = "jit-entry-v2"
-CV_MASKED_BATCH_LOWERINGS = {"rank3_masked_batch_v1"}
-CV_AUTO_BLOCKIFY_LOWERINGS = CV_MASKED_BATCH_LOWERINGS | {
-    "m_concat_matmul", "n_concat_matmul", "m_concat_matmul_uniform_control", "n_concat_matmul_uniform_control",
-    "batched_matmul", "static_integer_lanes_v1", "static_uniform_control_lanes_v1"
+VALIDATION_POLICY = "jit-entry-v3"
+CV_MASKED_BATCH_LOWERINGS = {"rank3_masked_batch_v1", "rank3_uniform_control_batch_v1"}
+_CV_CONTROL_LOWERINGS = {
+    "static_uniform_control_lanes_v1": ("original_program_clone", 2),
+    "m_concat_matmul_uniform_control": ("spatial_concatenation", 2),
+    "n_concat_matmul_uniform_control": ("spatial_concatenation", 2),
+    "rank3_uniform_control_batch_v1": ("independent_batch", 3),
+}
+CV_AUTO_BLOCKIFY_LOWERINGS = CV_MASKED_BATCH_LOWERINGS | _CV_CONTROL_LOWERINGS.keys() | {
+    "m_concat_matmul", "n_concat_matmul", "batched_matmul", "static_integer_lanes_v1"
 }
 _MAX_GRID = 2**31 - 1
 _OPTIONS = frozenset(("block_batching_factor", "block_batching_axis", "block_batching_layout", "block_batching_grid",
@@ -600,7 +605,7 @@ class _Domain:
         return pointer + lo, pointer + hi + width, access["write"]
 
 
-def _bind_guard(g, factor):
+def _bind_guard(g, factor, cv_lowering):
     accesses = g["accesses"]
     proofs = g["obligations"]
     require(
@@ -613,11 +618,13 @@ def _bind_guard(g, factor):
         all(type(g.get(k, False)) is bool for k in ("require_full_masks", "require_same_fractal_bounds"))
         and bool(g.get("cv_mask_contract")) == g.get("require_same_fractal_bounds", False), "INVALID_CV_MASK")
     control = g.get("cv_control_flow_contract")
-    if control is not None:
+    expected = _CV_CONTROL_LOWERINGS.get(cv_lowering)
+    if expected or control is not None:
         require(
-            control["version"] == 1 and control["uniform_bounds"] is True and control["dot_rank"] == 2
-            and all(type(control[k]) is int and control[k] >= 0 for k in ("if_count", "for_count")),
-            "INVALID_CV_CONTROL")
+            isinstance(control, dict) and control.get("version") == 1 and control.get("uniform_bounds") is True
+            and (control.get("lane_semantics"), control.get("dot_rank")) == expected
+            and all(type(control.get(k)) is int and control[k] >= 0 for k in ("if_count", "for_count"))
+            and control["if_count"] + control["for_count"] > 0, "INVALID_CV_CONTROL")
     writes = [i for i, a in enumerate(accesses) if a["write"]]
     device = [i for i, a in enumerate(accesses) if a["device_address"]]
     terminal = g["terminal_read_ids"]
@@ -764,9 +771,9 @@ def _simplify(expr, dependencies):
             expr[:] = ["const", value, expr[1]]
 
 
-def _prepare_guard(guard, factor):
+def _prepare_guard(guard, factor, cv_lowering):
     spec = deepcopy(guard)
-    intervals, reduction = _bind_guard(spec, factor)
+    intervals, reduction = _bind_guard(spec, factor, cv_lowering)
     dependencies = set()
     layouts = spec.get("layout_checks", ())
     # Only byte-domain accesses, layout checks and a grouped loop read live scalars.
@@ -786,10 +793,10 @@ def _prepare_guard(guard, factor):
     return spec, (intervals, reduction), dependencies
 
 
-def static_refusal(guard, factor):
+def static_refusal(guard, factor, cv_lowering=None):
     """Reject a provably impossible transform before auto ranks its siblings."""
     try:
-        _prepare_guard(guard, factor)
+        _prepare_guard(guard, factor, cv_lowering)
     except GuardFailure as error:
         if str(error) not in ("INDEX_OVERFLOW", "NON_POSITIVE_LAYOUT_STRIDE", "CV_MASK_NOT_FULL"):
             raise
@@ -884,11 +891,11 @@ def _check_integer(kind, value, low, high, divisor):
 class RuntimeGuard:
     """Bind a check once. Only complex plans allocate a proof cache."""
 
-    def __init__(self, guard, factor, signature=None, *, checks=()):
+    def __init__(self, guard, factor, signature=None, *, checks=(), cv_lowering=None):
         self.failure = self.direct = None
         self.reads = ()
         try:
-            spec, plan, dependencies = _prepare_guard(guard, factor)
+            spec, plan, dependencies = _prepare_guard(guard, factor, cv_lowering)
             self.axis, self.factor = spec["axis"], factor
             roots = {a["root"] for a in spec["accesses"]}
             for (kind, k), low, high, divisor in checks:
@@ -974,7 +981,7 @@ def check_guard(guard, args, grid, factor):
 class BatchKernel:
     """Both executables are immutable. The last successful submission is thread-local."""
 
-    def __init__(self, base, candidate, factor, report, positions, selection=None):
+    def __init__(self, base, candidate, factor, report, positions, selection=None, *, types=None):
         self.baseline, self.candidate = base, candidate
         self.block_batching = report
         self.reason = report.get("reason")
@@ -987,10 +994,9 @@ class BatchKernel:
         if selection is not None:
             self.block_auto_selection = selection
         if candidate is not None:
-            signature = getattr(getattr(base, "src", None), "signature", None)
-            types = tuple(t for t in signature.values() if t != "constexpr") if isinstance(signature, dict) else None
             checks = ((("grid", self.axis), 1, _MAX_GRID, factor), ) if self.cv else ()
-            self.guard = RuntimeGuard(report["guard"], factor, types, checks=checks)
+            self.guard = RuntimeGuard(report["guard"], factor, types, checks=checks,
+                                      cv_lowering=report.get("cv_lowering"))
             if self.guard.failure:
                 raise BatchCompileError(self.guard.failure)
 
@@ -1252,7 +1258,7 @@ def validate_compilation_result(meta, *, loading=False):
     if meta["mix_mode"] not in (("mix", "aic") if cv else ("aiv", )):
         return BatchDecline("UNSUPPORTED_EXECUTION_MODE", "npubin")
     # On load the parent binds and simplifies the plan once, in RuntimeGuard.
-    if not loading and (reason := static_refusal(r["guard"], r["lane_width"])):
+    if not loading and (reason := static_refusal(r["guard"], r["lane_width"], r["cv_lowering"])):
         return BatchDecline(reason, "npubin")
 
 
@@ -1291,6 +1297,22 @@ def _ir_context(backend):
     return context
 
 
+def _compile_knobs():
+    from triton import knobs
+    # The worker inherits the environment. Only send Python overrides, never hooks.
+    overrides = {}
+    for name in ("compilation", "ascend", "autotuning"):
+        group = getattr(knobs, name)
+        overrides[name] = {k: vars(group)[k] for k in group.knob_descriptors if k in vars(group)}
+    overrides["compilation"]["instrumentation_mode"] = knobs.compilation.instrumentation_mode
+    overrides["compilation"].pop("always_compile", None)
+    return overrides
+
+
+def _candidate_source_hash(request):
+    return digest([request["bytecode"], request["knobs"]])
+
+
 def _compile_job(directory, request):
     from triton._C.libtriton import ir
     from triton.backends.compiler import GPUTarget
@@ -1308,7 +1330,7 @@ def _compile_job(directory, request):
     class Input(ASTSource):
 
         def hash(self):
-            return request["bytecode"]
+            return _candidate_source_hash(request)
 
         def make_ir(self, target, options, codegen_fns, module_map, context):
             module = ir.parse_mlir_module(str(file), context)
@@ -1334,7 +1356,7 @@ def _compile_job(directory, request):
                 return None, dict(reason=result.reason, stage=result.stage)
             report = metadata.get("block_batching", {})
             if width > 1:
-                reason = static_refusal(report["guard"], width)
+                reason = static_refusal(report["guard"], width, report["cv_lowering"])
                 if reason:
                     return None, dict(reason=reason, stage="ttir")
             return module, report
@@ -1359,8 +1381,15 @@ def _compile_job(directory, request):
 
 
 def _worker():
+    from triton import knobs
     path = Path(sys.argv[1])
     request = json.loads((path / "compile.json").read_text())
+    # Restore the Python view without descriptor setters changing the inherited environment.
+    knobs.propagate_env = request["propagate_env"]
+    for name, values in request["knobs"].items():
+        vars(getattr(knobs, name)).update(values)
+    vars(knobs.compilation).update(always_compile=request["force"])
+    vars(knobs.cache).update(request["cache"])
     result = _compile_job(path, request)
     (path / "result.json").write_text(json.dumps(result))
 
@@ -1405,7 +1434,7 @@ def _load(base, request, backend, options, answer):
         raise BatchCompileError("candidate selection mismatch")
     resolved = dict(options, block_batching_factor=factor, block_batching_axis=axis)
     resolved.pop("block_auto_contract", None)
-    identity = _variant_hash(SimpleNamespace(hash=lambda: request["bytecode"]), backend,
+    identity = _variant_hash(SimpleNamespace(hash=lambda: _candidate_source_hash(request)), backend,
                              backend.parse_options(resolved), request["env"])
     if identity != answer["hash"]:
         raise BatchCompileError("candidate key mismatch")
@@ -1427,6 +1456,7 @@ def _load(base, request, backend, options, answer):
 
 def _resolve(base, request, backend, options, payload, force):
     """Cache only verified binaries and deterministic frontend decisions."""
+    from triton import knobs
     from triton.runtime.cache import get_cache_manager
     key = digest([VALIDATION_POLICY, base.hash, request])
     cache = get_cache_manager(key)
@@ -1445,7 +1475,9 @@ def _resolve(base, request, backend, options, payload, force):
     with tempfile.TemporaryDirectory(prefix="ta-compile-") as path:
         directory = Path(path)
         (directory / "source.mlirbc").write_bytes(payload)
-        result = _submit(directory, request)
+        # Cache locations and forced compilation do not change the generated binary.
+        paths = dict(dir=str(Path(knobs.cache.dir).resolve()), dump_dir=str(Path(knobs.cache.dump_dir).resolve()))
+        result = _submit(directory, dict(request, cache=paths, force=force, propagate_env=knobs.propagate_env))
     candidate = _load(base, request, backend, options, result) if "hash" in result else None
     if candidate is not None or result.get("stage") == "ttir" or (result.get("selection")
                                                                   or {}).get("selected_factor") == 1:
@@ -1460,7 +1492,8 @@ def prepare(backend, base, ordinary, extra, cache):
     from triton.runtime.errors import OutOfResources
     from .reuse.snapshot import encode, SourceNotSerializable
     src = base.src
-    if knobs.compilation.override or knobs.cache.manager_class is not None or getattr(backend, "instrumentation", None):
+    if (knobs.compilation.override or knobs.cache.manager_class is not None
+            or knobs.cache.remote_manager_class is not None or getattr(backend, "instrumentation", None)):
         return base  # Temporary context restrictions must not pin a manual request to F1.
     if not isinstance(src, ASTSource) or ordinary.is_pure_simt or ordinary.ir_override:
         return _F1_ONLY
@@ -1474,13 +1507,19 @@ def prepare(backend, base, ordinary, extra, cache):
     if isinstance(contract, dict):
         values["block_auto_contract"] = None  # Hardware validation only needs the other options.
     options = backend.prepare_block_compile_options(values, cache=cache)
-    positions, names = [], []
-    for i, (name, ty) in enumerate(src.signature.items()):
+    # TTIR omits folded values. The launcher still receives every signature slot,
+    # while ASTSource.constants indexes the full function (including omitted constexprs).
+    slots = {name: i for i, name in enumerate(src.signature)}
+    positions, names, types = [], [], []
+    for i, name in enumerate(src.fn.arg_names):
+        ty = src.signature.get(name)
+        if ty == "constexpr" or (i, ) in src.constants or i in src.constants or name in src.constants:
+            continue
         if type(ty) is not str:
             return _F1_ONLY
-        if ty != "constexpr":
-            positions.append(i)
-            names.append(name)
+        positions.append(slots[name])
+        names.append(name)
+        types.append(ty)
     context = _ir_context(backend)
     mod = src.make_ir(backend.target, ordinary, backend.get_codegen_implementation(ordinary), backend.get_module_map(),
                       context)
@@ -1490,7 +1529,8 @@ def prepare(backend, base, ordinary, extra, cache):
         # JIT arguments stay structured until data-only scalars have been generalized.
         if isinstance(contract, str):  # Public compile API.
             contract = json.loads(contract)
-        args = contract["arguments"]
+        args = {name: contract["arguments"][name] for name in names if name in contract["arguments"]}
+        contract = dict(contract, arguments=args, argument_order=names)
         data = ascend.block_data_only_arguments(mod, len(positions))
         _generalize_data_arguments(args, (names[i] for i in data))
         scalars = [args.get(name, {}).get("value") for name in names]
@@ -1500,7 +1540,7 @@ def prepare(backend, base, ordinary, extra, cache):
     except SourceNotSerializable:
         return _F1_ONLY
     request = dict(name=src.name, bytecode=sha256(payload).hexdigest(), env=env, options=inputs, scalars=scalars,
-                   target=vars(backend.target), cv=has_dot(mod))
+                   target=vars(backend.target), cv=has_dot(mod), knobs=_compile_knobs())
     result, candidate = _resolve(base, request, backend, options, payload, knobs.compilation.always_compile)
     choice = result.get("selection")
     factor = result.get("factor", extra["block_batching_factor"])
@@ -1529,7 +1569,7 @@ def prepare(backend, base, ordinary, extra, cache):
     else:
         report = deepcopy(candidate.metadata.block_batching)
         report.update(requested_factor=factor, applied_factor=factor, compile_status="APPLIED")
-    return BatchKernel(base, candidate, factor, report, positions, choice)
+    return BatchKernel(base, candidate, factor, report, positions, choice, types=types)
 
 
 def compile_bundle(backend, src, options, compile_variant, *, env_vars=None):

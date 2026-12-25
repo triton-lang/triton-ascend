@@ -88,7 +88,7 @@ def arith_kernel(x, out, ITERS, MODE: tl.constexpr, BLOCK: tl.constexpr, ILP: tl
         tl.store(out + offs0 + 7 * BLOCK, x7)
 
 
-def _opts(mode: str, grid: int):
+def _opts(mode: str):
     if mode == "simd":
         return {
             "num_warps": 1,
@@ -96,7 +96,6 @@ def _opts(mode: str, grid: int):
             "auto_simt_scope_mode": "off",
             "enable_auto_blockify": False,
             "superblock_factor": 1,
-            "logical_program_count_hint": grid,
         }
     if mode == "simt_only":
         return {
@@ -105,7 +104,6 @@ def _opts(mode: str, grid: int):
             "auto_simt_scope_mode": "off",
             "enable_auto_blockify": True,
             "superblock_factor": 1,
-            "logical_program_count_hint": grid,
         }
     raise ValueError(mode)
 
@@ -137,7 +135,7 @@ def _tensor_for_kernel(grid: int, block: int, ilp: int):
 def measure(mode, op, ops, grid, block, reps):
     ilp = DEFAULT_ILP[mode]
     x, out = _tensor_for_kernel(grid, block, ilp)
-    opts = _opts(mode, grid)
+    opts = _opts(mode)
 
     def launch():
         arith_kernel[(grid, )](x, out, ITERS=ops, MODE=op, BLOCK=block, ILP=ilp, **opts)

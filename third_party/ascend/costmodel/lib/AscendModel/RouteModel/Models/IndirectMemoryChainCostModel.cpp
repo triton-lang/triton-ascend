@@ -254,8 +254,8 @@ IndirectGatherMemoryCostModel::nativeChainCost(const StagePartition &partition,
       llvm::consumeError(costs.takeError());
       return std::nullopt;
     }
-    costs->logicalProgramCountHint = costs->sourceLogicalProgramCountHint = f;
-    costs->physicalCoreCountHint = 1;
+    costs->logicalProgramCount = costs->sourceLogicalProgramCount = f;
+    costs->physicalVectorCoreCount = 1;
     auto routes = solveStageRoutes(*costs, profile.scopeHandoff);
     if (!routes) {
       llvm::consumeError(routes.takeError());

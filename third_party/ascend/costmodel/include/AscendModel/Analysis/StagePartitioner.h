@@ -6,6 +6,7 @@
 #include "AscendModel/RouteModel/SimdSimtCostModel.h"
 #include "AscendModel/RouteModel/StageCostModels.h"
 
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/Support/Error.h"
 
 #include <cstdint>
@@ -20,8 +21,11 @@ struct StagePartitionerOptions {
   int64_t tinyDotFlopsMax = 16384;
   int64_t maximumSuperblockFactor = 1;
   int64_t maximumScopeSuperblockFactor = 4;
-  int64_t logicalProgramCountHint = 0;
+  ArrayRef<int64_t> logicalProgramGrid;
   bool scopeSuperblockMaterializable = false;
+  /// Counts keyed by algorithm loops in the prepared module. When supplied,
+  /// use only correlated counts from the logical view.
+  const llvm::DenseMap<Operation *, int64_t> *gridTripCounts = nullptr;
 };
 
 /// Ordered post-transform TTIR semantic roots.
@@ -62,7 +66,8 @@ public:
 class StageWorkloadAnalysis {
 public:
   llvm::Error
-  analyze(StagePartition &partition, int64_t logicalProgramCountHint = 0,
+  analyze(StagePartition &partition,
+          const StagePartitionerOptions &options = {},
           const StageMemoryPatternAnalysis *memoryPatterns = nullptr) const;
 };
 

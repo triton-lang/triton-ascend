@@ -699,9 +699,9 @@ static void mapContiguousMemoryCompletion(
   resources.contiguousMemoryClaimedOps =
       static_cast<int64_t>(claimedContig.size());
   const int64_t logicalPrograms =
-      std::max<int64_t>(1, hardwareProfile->logicalProgramCountHint);
-  const int64_t physicalCores = hardwareProfile->physicalCoreCountHint > 0
-                                    ? hardwareProfile->physicalCoreCountHint
+      std::max<int64_t>(1, hardwareProfile->logicalProgramCount);
+  const int64_t physicalCores = hardwareProfile->physicalVectorCoreCount > 0
+                                    ? hardwareProfile->physicalVectorCoreCount
                                     : 56;
   const bool isLoop = stage.features.hasLoop && stage.iterationCount > 1;
   const int64_t wsBytes = static_cast<int64_t>(std::min(

@@ -2318,11 +2318,11 @@ findDotCompletionRegion(const StageRoutePlan &plan, const StageCostTable &table,
       plan.runtimeSchedulingSlotCount *
       (mode == StageMode::SIMT ? plan.routeSuperblockFactor : 1);
   double lastWaveFraction = 1.0;
-  if (table.logicalProgramCountHint > 0 && programsPerWave > 0) {
+  if (table.logicalProgramCount > 0 && programsPerWave > 0) {
     const int64_t programsBeforeLastWave =
         (plan.runtimeLoopIterationCount - 1) * programsPerWave;
     lastWaveFraction =
-        std::clamp(static_cast<double>(table.logicalProgramCountHint -
+        std::clamp(static_cast<double>(table.logicalProgramCount -
                                        programsBeforeLastWave) /
                        static_cast<double>(programsPerWave),
                    1.0 / static_cast<double>(programsPerWave), 1.0);
@@ -2694,9 +2694,9 @@ static void applySingleResultReductionCompletion(
     StageRoutePlan &plan, const StageCostTable &table, StageMode mode,
     const StageCostTable::SingleResultReductionCompletion &fit,
     llvm::StringRef prefix) {
-  const int64_t programs = table.sourceLogicalProgramCountHint > 0
-                               ? table.sourceLogicalProgramCountHint
-                               : table.logicalProgramCountHint;
+  const int64_t programs = table.sourceLogicalProgramCount > 0
+                               ? table.sourceLogicalProgramCount
+                               : table.logicalProgramCount;
   if (programs < fit.minimumPrograms || programs > fit.maximumPrograms)
     return;
 
@@ -3220,14 +3220,14 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
        ++index)
     usesCubeExecution |= costTable.stages[index].features.hasDot &&
                          plan.implementations[index].mode == StageMode::SIMD;
-  const int64_t vectorCores = costTable.physicalCoreCountHint;
-  const int64_t aiCores = costTable.physicalAiCoreCountHint > 0
-                              ? costTable.physicalAiCoreCountHint
+  const int64_t vectorCores = costTable.physicalVectorCoreCount;
+  const int64_t aiCores = costTable.physicalAiCoreCount > 0
+                              ? costTable.physicalAiCoreCount
                               : vectorCores;
   const bool usesAiSchedule = usesCubeExecution;
   const int64_t schedulingSlots = usesAiSchedule ? aiCores : vectorCores;
   const int64_t launchCores = usesCubeExecution ? aiCores : vectorCores;
-  if (costTable.logicalProgramCountHint <= 0 || schedulingSlots <= 0 ||
+  if (costTable.logicalProgramCount <= 0 || schedulingSlots <= 0 ||
       launchCores <= 0)
     return true;
   if (plan.logicalStageCycles.size() != costTable.stages.size() ||
@@ -3237,7 +3237,7 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
 
   plan.runtimeStages.assign(costTable.stages.size(), {});
 
-  const int64_t logicalPrograms = costTable.logicalProgramCountHint;
+  const int64_t logicalPrograms = costTable.logicalProgramCount;
   const int64_t factor = std::max<int64_t>(1, plan.routeSuperblockFactor);
   const RuntimeSchedule parentSchedule =
       makeRuntimeSchedule(logicalPrograms, schedulingSlots, factor);
@@ -3354,13 +3354,13 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
             selected->resources.irregularPhysicalMaterialization + 1.0e-9 &&
         costTable.simdIrregularTileLargeWorkingSetFullPhysicalMinimumBytes >
             0 &&
-        costTable.logicalProgramCountHint > 0) {
+        costTable.logicalProgramCount > 0) {
       const double bytesPerIteration =
           workingSetBytesPerIteration(stage.workload);
       const double workingSetBytes =
           bytesPerIteration *
           static_cast<double>(std::max<int64_t>(1, stage.iterationCount)) *
-          static_cast<double>(costTable.logicalProgramCountHint);
+          static_cast<double>(costTable.logicalProgramCount);
       if (workingSetBytes >=
           static_cast<double>(
               costTable
@@ -3912,7 +3912,7 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
   // resident.
   if (plan.candidate == StageKernelRouteKind::AllSIMD &&
       plan.runtimePhysicalProgramCount > 0 &&
-      plan.runtimePhysicalProgramCount < costTable.physicalCoreCountHint &&
+      plan.runtimePhysicalProgramCount < costTable.physicalVectorCoreCount &&
       costTable.simdIndependentLoadGroupKernelStartupCycles > 0.0) {
     for (size_t index = 0; index < costTable.stages.size(); ++index) {
       const LogicalStageCost &stage = costTable.stages[index];
@@ -4163,9 +4163,9 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
                                          "simt");
   if (plan.candidate == StageKernelRouteKind::AllSIMD && factor == 1 &&
       costTable.routeCompletions.multiResultPrefixScan.enabled) {
-    const int64_t sourcePrograms = costTable.sourceLogicalProgramCountHint > 0
-                                       ? costTable.sourceLogicalProgramCountHint
-                                       : costTable.logicalProgramCountHint;
+    const int64_t sourcePrograms = costTable.sourceLogicalProgramCount > 0
+                                       ? costTable.sourceLogicalProgramCount
+                                       : costTable.logicalProgramCount;
     bool exactStructure =
         sourcePrograms >=
             costTable.routeCompletions.multiResultPrefixScan.minimumPrograms &&
@@ -4307,7 +4307,7 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
   // helper.
   if (plan.candidate == StageKernelRouteKind::AllSIMT && factor == 1 &&
       plan.runtimePhysicalProgramCount == 1 &&
-      costTable.logicalProgramCountHint == 1 &&
+      costTable.logicalProgramCount == 1 &&
       costTable.routeCompletions.pairwiseSelectionNetwork.enabled) {
     bool exactStructure = true;
     int64_t totalTensorMemoryAccesses = 0;
@@ -4402,7 +4402,7 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
   }
   if (plan.candidate == StageKernelRouteKind::AllSIMD && factor == 1 &&
       plan.runtimePhysicalProgramCount == 1 &&
-      costTable.logicalProgramCountHint == 1 &&
+      costTable.logicalProgramCount == 1 &&
       costTable.routeCompletions.largeSequenceMinmaxScan.enabled) {
     const auto facts = minmaxScanFacts(costTable);
     const auto &fit = costTable.routeCompletions.largeSequenceMinmaxScan;
@@ -4430,7 +4430,7 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
   // helper.
   if (plan.candidate == StageKernelRouteKind::AllSIMT && factor == 1 &&
       plan.runtimePhysicalProgramCount == 1 &&
-      costTable.logicalProgramCountHint == 1 &&
+      costTable.logicalProgramCount == 1 &&
       costTable.routeCompletions.multiSequenceMinmaxScan.enabled) {
     const auto facts = minmaxScanFacts(costTable);
     const auto &fit = costTable.routeCompletions.multiSequenceMinmaxScan;
@@ -4537,7 +4537,7 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
     exactStructure &= matchingReductions == 1 && stores == 1;
     const bool baseDomain =
         plan.runtimePhysicalProgramCount == 1 &&
-        costTable.logicalProgramCountHint == 1 && loads == 1 &&
+        costTable.logicalProgramCount == 1 && loads == 1 &&
         rows >= fit.minimumRows && rows <= fit.maximumRows &&
         extent >= fit.minimumExtent && extent <= fit.maximumExtent;
     const bool largeDomain =
@@ -4564,10 +4564,10 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
   }
   if (plan.candidate == StageKernelRouteKind::AllSIMD && factor == 1 &&
       costTable.routeCompletions.twoLoopSingleReduction.enabled &&
-      costTable.sourceLogicalProgramCountHint >=
+      costTable.sourceLogicalProgramCount >=
           costTable.routeCompletions.twoLoopSingleReduction
               .minimumSourcePrograms &&
-      costTable.sourceLogicalProgramCountHint <=
+      costTable.sourceLogicalProgramCount <=
           costTable.routeCompletions.twoLoopSingleReduction
               .maximumSourcePrograms &&
       plan.runtimeLoopIterationCount >=
@@ -5131,8 +5131,8 @@ mlir::ascend::solveStageRoutes(const StageCostTable &costTable,
           // Rank with the SAME parent Q for SIMD and local SIMT. CV1:2 has
           // already partitioned the SIMT payload; it must not divide Q again.
           const bool haveRuntimeSchedule =
-              costTable.logicalProgramCountHint > 0 &&
-              costTable.physicalCoreCountHint > 0;
+              costTable.logicalProgramCount > 0 &&
+              costTable.physicalVectorCoreCount > 0;
           if (haveRuntimeSchedule && candidateLegal)
             candidateTotal =
                 applyRuntimeSchedule(trial, costTable, scopeHandoff)
@@ -5280,11 +5280,11 @@ mlir::ascend::solveStageRoutes(const StageCostTable &costTable,
   const bool cubeContext =
       llvm::any_of(costTable.stages,
                    [](const auto &stage) { return stage.features.hasDot; });
-  result.calibrationLogicalPrograms = costTable.logicalProgramCountHint;
+  result.calibrationLogicalPrograms = costTable.logicalProgramCount;
   result.calibrationSchedulingSlots =
-      cubeContext && costTable.physicalAiCoreCountHint > 0
-          ? costTable.physicalAiCoreCountHint
-          : costTable.physicalCoreCountHint;
+      cubeContext && costTable.physicalAiCoreCount > 0
+          ? costTable.physicalAiCoreCount
+          : costTable.physicalVectorCoreCount;
   result.calibrationAivPartitions = cubeContext ? costTable.cvAivSubblocks : 1;
   removeAutoBlockifyCostFromAllSIMD(result.allSimd, costTable);
   if (result.allSimd.diagnostic<bool>(

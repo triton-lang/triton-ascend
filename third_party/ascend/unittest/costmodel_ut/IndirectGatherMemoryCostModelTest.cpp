@@ -157,11 +157,11 @@ TEST(IndirectGatherMemoryCostModelTest, NativeChainOwnsFixedBudgetOnce) {
   SimdSimtCostModelOptions options;
   options.numWarps = 4;
   options.compileOn91095 = options.wholeKernelSuperblockMaterializable = true;
-  options.physicalVectorCoreCountHint = 1;
+  options.physicalVectorCoreCount = 1;
   options.backendForcedDecision = SimdSimtCandidateKind::AllSIMTOnly;
   for (int f : {1, 2, 4}) {
     options.wholeKernelSuperblockFactors = {f};
-    options.logicalProgramCountHint = options.sourceLogicalProgramCountHint = f;
+    options.logicalProgramCount = options.sourceLogicalProgramCount = f;
     auto result = analyzeSimdSimtCandidates(*module, options);
     ASSERT_TRUE(bool(result));
     EXPECT_EQ(result->selectedRouteElapsed.calibrationName,
@@ -172,8 +172,8 @@ TEST(IndirectGatherMemoryCostModelTest, NativeChainOwnsFixedBudgetOnce) {
                 1e-9);
   }
   options.wholeKernelSuperblockFactors = {1};
-  options.logicalProgramCountHint = options.sourceLogicalProgramCountHint = 4;
-  options.physicalVectorCoreCountHint = 4;
+  options.logicalProgramCount = options.sourceLogicalProgramCount = 4;
+  options.physicalVectorCoreCount = 4;
   auto result = analyzeSimdSimtCandidates(*module, options);
   ASSERT_TRUE(bool(result));
   EXPECT_NE(result->selectedRouteElapsed.calibrationName,

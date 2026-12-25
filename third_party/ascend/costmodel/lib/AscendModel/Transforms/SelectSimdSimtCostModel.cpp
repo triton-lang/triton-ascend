@@ -45,6 +45,23 @@ namespace ascend {
 
 namespace {
 
+static bool readProgramGrid(const llvm::json::Value &value,
+                            std::vector<int64_t> &grid, int64_t &count) {
+  const auto *axes = value.getAsArray();
+  if (!axes || axes->size() != 3)
+    return false;
+  count = 1;
+  for (const auto &axis : *axes) {
+    auto extent = axis.getAsInteger();
+    if (!extent || *extent <= 0 || *extent > INT32_MAX ||
+        count > INT64_MAX / *extent)
+      return false;
+    grid.push_back(*extent);
+    count *= *extent;
+  }
+  return true;
+}
+
 using namespace simt_selection;
 
 static std::optional<bool> hasShortTail(Type type) {
@@ -341,11 +358,27 @@ struct SelectSimdSimtCostModelPass
         std::max<int64_t>(1, maximumWholeKernelSuperblockFactor.getValue());
     options.maximumScopeSuperblockFactor =
         std::max<int64_t>(1, maximumScopeSuperblockFactor.getValue());
-    options.logicalProgramCountHint =
-        std::max<int64_t>(0, logicalProgramCountHint.getValue());
     if (auto capability =
             llvm::json::parse(routeTransformCapabilityJSON.getValue()))
       if (auto *object = capability->getAsObject()) {
+        if (auto *grid = object->get("logical_program_grid")) {
+          if (!readProgramGrid(*grid, options.logicalProgramGrid,
+                               options.logicalProgramCount)) {
+            module.emitError("invalid logical program grid");
+            signalPassFailure();
+            return;
+          }
+          options.sourceLogicalProgramCount = options.logicalProgramCount;
+        }
+        if (auto *source = object->get("source_logical_program_grid")) {
+          std::vector<int64_t> sourceGrid;
+          if (!readProgramGrid(*source, sourceGrid,
+                               options.sourceLogicalProgramCount)) {
+            module.emitError("invalid source logical program grid");
+            signalPassFailure();
+            return;
+          }
+        }
         if (auto requested =
                 object->getBoolean("dynamic_cv_pipeline_requested"))
           options.dynamicCVPipelineRequested = *requested;
@@ -361,13 +394,19 @@ struct SelectSimdSimtCostModelPass
           signalPassFailure();
           return;
         }
-        if (auto count =
-                object->getInteger("source_logical_program_count_hint"))
-          options.sourceLogicalProgramCountHint = std::max<int64_t>(0, *count);
-        if (auto count = object->getInteger("physical_vector_core_count_hint"))
-          options.physicalVectorCoreCountHint = std::max<int64_t>(0, *count);
-        if (auto count = object->getInteger("physical_aicore_count_hint"))
-          options.physicalAiCoreCountHint = std::max<int64_t>(0, *count);
+        if (object->get("physical_vector_core_count") ||
+            object->get("physical_aicore_count")) {
+          auto aiv = object->getInteger("physical_vector_core_count");
+          auto aic = object->getInteger("physical_aicore_count");
+          if (!aiv || !aic || *aiv < 0 || *aic < 0 || *aiv > INT32_MAX ||
+              *aic > INT32_MAX || (*aiv == 0) != (*aic == 0)) {
+            module.emitError("invalid physical AIC/AIV core counts");
+            signalPassFailure();
+            return;
+          }
+          options.physicalVectorCoreCount = *aiv;
+          options.physicalAiCoreCount = *aic;
+        }
         if (auto count = object->getInteger("cv_aiv_subblock_count")) {
           if (*count != 1 && *count != 2) {
             module.emitError("invalid CV AIV subblock count");
@@ -550,9 +589,6 @@ struct SelectSimdSimtCostModelPass
     reportJSON["materialized_simt_anchor_count"] =
         static_cast<int64_t>(mixedAnchors.size());
     reportJSON["selected_superblock_factor"] = selectedSuperblockFactor;
-    reportJSON["logical_program_count_hint"] = options.logicalProgramCountHint;
-    reportJSON["source_logical_program_count_hint"] =
-        options.sourceLogicalProgramCountHint;
     const StageRoutePlan *selectedRuntimePlan =
         recommended == kAllSimd       ? &report.stageModel.allSimd
         : recommended == kAllSimtOnly ? &report.stageModel.allSimt

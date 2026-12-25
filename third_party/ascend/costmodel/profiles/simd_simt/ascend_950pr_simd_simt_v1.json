@@ -14,6 +14,40 @@
   "prefixscan_profile": "../prefixscan/ascend_950pr_prefixscan.json",
   "bitwise_scan_profile": "../prefixscan/ascend_950pr_bitwise_scan.json",
   "microbenchmark_profile": "../microbench/ascend_950pr_v1.json",
+  "physical_core_counts": {
+    "Ascend950PR_950z": {
+      "aic": 4,
+      "aiv": 8
+    },
+    "Ascend950PR_9579": {
+      "aic": 28,
+      "aiv": 56
+    },
+    "Ascend950PR_957b": {
+      "aic": 28,
+      "aiv": 56
+    },
+    "Ascend950PR_957c": {
+      "aic": 28,
+      "aiv": 56
+    },
+    "Ascend950PR_957d": {
+      "aic": 28,
+      "aiv": 56
+    },
+    "Ascend950PR_9589": {
+      "aic": 32,
+      "aiv": 64
+    },
+    "Ascend950PR_958b": {
+      "aic": 32,
+      "aiv": 64
+    },
+    "Ascend950PR_9599": {
+      "aic": 36,
+      "aiv": 72
+    }
+  },
   "compatible_targets": [
     "Ascend950PR_*",
     "Ascend910_95*",

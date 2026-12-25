@@ -67,6 +67,7 @@ struct SimdSimtCostModelOptions {
   /// Optional route-neutral module for logical loop-bound expressions.
   /// Candidate costs still use the prepared module passed to analysis.
   mlir::ModuleOp loopWorkloadModule;
+  std::vector<int64_t> logicalProgramGrid;
   /// Selects the provisional off/on completion formula. The backend must
   /// confirm that a requested DynamicCV transformation actually completed.
   bool dynamicCVPipelineRequested = false;
@@ -89,11 +90,11 @@ struct SimdSimtCostModelOptions {
   /// Largest factor accepted by the outlined local-scope backend contract.
   int64_t maximumScopeSuperblockFactor = 4;
   /// Optional runtime launch count.
-  int64_t logicalProgramCountHint = 0;
+  int64_t logicalProgramCount = 0;
   /// Launch count before AutoBlockify V1 row coalescing.
-  int64_t sourceLogicalProgramCountHint = 0;
-  int64_t physicalVectorCoreCountHint = 0;
-  int64_t physicalAiCoreCountHint = 0;
+  int64_t sourceLogicalProgramCount = 0;
+  int64_t physicalVectorCoreCount = 0;
+  int64_t physicalAiCoreCount = 0;
   /// Backend CV payload partition capability; one when binding is disabled.
   int64_t cvAivSubblocks = 1;
   /// Backend capability sets, intersected with structural/resource legality.
@@ -117,8 +118,10 @@ struct SimdSimtCostReport {
   std::string microbenchmarkProfileContentSha256;
   std::string scoreUnit;
   int64_t kernelArgumentCount = 0;
-  int64_t logicalProgramCountHint = 0;
-  int64_t sourceLogicalProgramCountHint = 0;
+  int64_t physicalVectorCoreCount = 0;
+  int64_t physicalAiCoreCount = 0;
+  int64_t logicalProgramCount = 0;
+  int64_t sourceLogicalProgramCount = 0;
   /// Compiler-derived Stage resources before the one-time route envelope.
   SimdSimtCandidateScores candidateCosts;
   SimdSimtCandidateScores candidateElapsedCosts;

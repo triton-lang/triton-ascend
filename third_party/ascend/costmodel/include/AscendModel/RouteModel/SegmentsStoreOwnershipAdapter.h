@@ -258,8 +258,8 @@ inline llvm::Error
 analyzeFilteredPartition(StagePartition &part,
                          const StagePartitionerOptions &options,
                          const StageMemoryPatternAnalysis *memoryPatterns) {
-  if (auto error = StageWorkloadAnalysis().analyze(
-          part, options.logicalProgramCountHint, memoryPatterns))
+  if (auto error =
+          StageWorkloadAnalysis().analyze(part, options, memoryPatterns))
     return error;
   if (auto error = StageFeatureAnalysis().analyze(part, memoryPatterns))
     return error;

@@ -23,7 +23,6 @@ import torch
 import torch_npu
 import triton
 import triton.language as tl
-from triton.runtime import driver
 
 
 @triton.jit
@@ -266,7 +265,6 @@ def main() -> None:
         (args.logical_programs, args.recurrence_groups, 16, 16), device="npu", dtype=torch.float32) * 0.01
     output = torch.zeros_like(seed)
     route_report = args.output_dir / "route.json"
-    vector_cores = int(driver.active.utils.get_device_properties(torch.npu.current_device())["num_vectorcore"])
 
     def launch():
         return cv_dot_transition_probe[(args.logical_programs, )](
@@ -287,8 +285,6 @@ def main() -> None:
             compile_mode="simd_simt",
             num_warps=4,
             superblock_factor=args.factor,
-            logical_program_count_hint=args.logical_programs,
-            physical_vector_core_count_hint=vector_cores,
             auto_simt_scope_mode="auto",
             auto_simt_scope_dump=str(route_report),
             auto_simt_model_profile=str(args.profile) if args.profile else "",

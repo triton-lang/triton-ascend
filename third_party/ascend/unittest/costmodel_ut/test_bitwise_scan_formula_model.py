@@ -242,7 +242,8 @@ def test_fitted_scan_uses_base_warps_for_every_factor(tmp_path):
     report = tmp_path / 'factor.jsonl'
     manager = ir.pass_manager(context)
     ascend.passes.ttir.add_select_simd_simt_costmodel(manager, 'report', str(PROFILE), 'Ascend950PR_9579', 4, True,
-                                                      True, False, 4, 1, 1024, '', '{}', str(report))
+                                                      True, False, 4, 1, '', '{"logical_program_grid": [1024, 1, 1]}',
+                                                      str(report))
     manager.run(module, 'bitwise_factor_invariance')
     output = json.loads(report.read_text().splitlines()[-1])
     candidates = [i for i in scan_implementations(output) if i['implementation']['mode'] == 'simt']

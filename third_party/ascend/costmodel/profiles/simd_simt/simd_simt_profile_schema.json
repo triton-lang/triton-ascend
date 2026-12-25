@@ -4782,6 +4782,30 @@
       "type": "string",
       "description": "Relative path to this JSON Schema; used by editors and offline validators, not by Route Model scoring."
     },
+    "physical_core_counts": {
+      "description": "Offline counts by exact SoC version, from CANN 9.0.0-beta.2 platform_config/<SoC>.ini [SoCInfo] cube_core_cnt and vector_core_cnt. Effective device counts take precedence.",
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "aic",
+          "aiv"
+        ],
+        "properties": {
+          "aic": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2147483647
+          },
+          "aiv": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2147483647
+          }
+        }
+      }
+    },
     "compatible_targets": {
       "type": "array",
       "minItems": 1,

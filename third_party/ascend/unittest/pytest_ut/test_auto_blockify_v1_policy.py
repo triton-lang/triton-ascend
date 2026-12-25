@@ -25,6 +25,8 @@ from unittest.mock import patch
 import pytest
 
 from triton.backends.ascend.compiler import (
+    NPUOptions,
+    _compile_device_limit,
     _append_pure_simt_auto_blockify_options,
     _build_costmodel_analysis_ttir,
     _can_materialize_scope_superblock,
@@ -85,33 +87,44 @@ def test_cache_modifier_does_not_disable_auto_blockify_v1():
     assert not metadata["has_auto_blockify_blacklist_op"]
 
 
-def test_route_transform_capability_is_single_resolved_fact():
+def test_device_limits_override_profile_for_analysis_and_compilation(monkeypatch):
+    monkeypatch.delenv("TRITON_ASCEND_COMPILE_MODE", raising=False)
+    monkeypatch.setenv("NPU_DEVICE_LIMIT", "8,16")
+    torch = SimpleNamespace(npu=SimpleNamespace(is_available=lambda: True))
+    with patch.dict("sys.modules", torch=torch), patch("triton.backends.ascend.compiler.NPUUtils") as utils:
+        utils.return_value.get_device_properties.return_value = {"num_aicore": 8, "num_vectorcore": 16}
+        opt = NPUOptions(arch="Ascend950PR_9579", compile_mode="simd_simt", auto_simt_scope_mode="auto")
+        capability = json.loads(_publish_route_transform_capability({}, opt))
+        assert capability["physical_aicore_count"] == 8
+        assert capability["physical_vector_core_count"] == 16
+        assert _compile_device_limit(opt) == (True, 8, 16)
+
+
+def test_route_transform_groups_programs_after_axis_coalescing():
     metadata = {
         "ttir_layout_merge_applied": True,
-        "ttir_layout_coalesce_factor": 8,
-        "ttir_layout_coalesce_axis": 0,
+        "ttir_layout_coalesce_factor": 4,
+        "ttir_layout_coalesce_axis": 1,
+        "ttir_layout_coalesce_grid_ceil_div": True,
         "auto_blockify_v1_requested": True,
         "auto_blockify_v1_enabled": True,
         "auto_blockify_v1_disable_reasons": [],
     }
-    opt = SimpleNamespace(compile_on_910_95=True, num_warps=4, logical_program_count_hint=9)
-    capability = __import__("json").loads(_publish_route_transform_capability(metadata, opt))
+    opt = SimpleNamespace(compile_on_910_95=True, num_warps=4, logical_program_grid=(3, 5, 1))
+    capability = json.loads(_publish_route_transform_capability(metadata, opt))
     assert capability["layout_coalescing_applied"]
-    assert capability["layout_coalescing_factor"] == 8
+    assert capability["layout_coalescing_factor"] == 4
     assert capability["auto_blockify_v1_materializable"]
     assert capability["modeled_superblock_factors"] == [1, 2, 4, 8, 16, 32, 64]
     assert capability["whole_kernel_superblock_factors"] == [1, 2, 4, 8, 16]
     assert capability["scope_superblock_factors"] == [1, 2, 4]
-    assert capability["source_logical_program_count_hint"] == 9
-    assert capability["logical_program_count_hint"] == 2
-    assert capability["superblock_runtime_groups"]["4"] == {
-        "full_group_count": 0,
-        "tail_count": 2,
-    }
-    assert capability["superblock_runtime_groups"]["16"] == {
-        "full_group_count": 0,
-        "tail_count": 2,
-    }
+    assert capability["source_logical_program_grid"] == [3, 5, 1]
+    assert capability["logical_program_grid"] == [3, 2, 1]
+    assert capability["source_logical_program_count"] == 15
+    assert capability["logical_program_count"] == 6
+    groups = capability["superblock_runtime_groups"]
+    assert groups["4"] == {"full_group_count": 1, "tail_count": 2}
+    assert groups["16"] == {"full_group_count": 0, "tail_count": 6}
 
 
 @pytest.mark.parametrize(
@@ -134,9 +147,10 @@ def test_route_transform_capability_respects_warp_limit(num_warps, expected):
     opt = SimpleNamespace(
         compile_on_910_95=True,
         num_warps=num_warps,
-        logical_program_count_hint=0,
     )
     capability = __import__("json").loads(_publish_route_transform_capability(metadata, opt))
+    assert "logical_program_grid" not in capability
+    assert capability["logical_program_count"] == 0
     assert capability["whole_kernel_superblock_factors"] == expected
     assert capability["scope_superblock_factors"] == [factor for factor in expected if factor <= 4]
 
@@ -270,9 +284,9 @@ def test_backend_reranking_refreshes_elapsed_breakdown():
 
 
 @pytest.mark.parametrize("programs,critical_offset,working_parents", [(97, 235, 49), (112, 275, 56)])
-def test_v1_wave_uses_last_full_parent_start(tmp_path, programs, critical_offset, working_parents):
+def test_v1_wave_uses_last_full_parent_start(tmp_path, programs, critical_offset, working_parents, monkeypatch):
     from triton._C.libtriton import ascend, ir
-    from triton.backends.ascend.compiler import _costmodel_profiles_dir
+    from triton.backends.ascend.compiler import _costmodel_profiles_dir, _run_ta_auto_blockify_v1
 
     source = tmp_path / "input.ttir"
     source.write_text("""module {
@@ -296,15 +310,20 @@ def test_v1_wave_uses_last_full_parent_start(tmp_path, programs, critical_offset
     ir.load_dialects(context)
     ascend.load_dialects(context)
     module = ir.parse_mlir_module(str(source), context)
-    transform = ir.pass_manager(context)
-    ascend.passes.ttir.add_auto_blockify_v1(transform, 56, 1)
-    transform.run(module, "auto_blockify_v1")
+    module.context = context
     profile = _costmodel_profiles_dir() / "simd_simt" / "ascend_950pr_simd_simt_v1.json"
+    monkeypatch.delenv("TRITON_ASCEND_COMPILE_MODE", raising=False)
+    with patch.dict("sys.modules", torch=SimpleNamespace()):
+        opt = NPUOptions(arch="Ascend950PR_9579", compile_mode="simd_simt", auto_simt_scope_mode="report",
+                         auto_simt_model_profile=str(profile))
+    metadata = {}
+    assert _run_ta_auto_blockify_v1(module, metadata, opt, super_block_factor=1)
+    assert metadata["ta_auto_blockify_v1_physical_core_count"] == 56
     report = tmp_path / "report.jsonl"
-    caps = json.dumps({"physical_vector_core_count_hint": 56, "physical_aicore_count_hint": 28})
+    caps = json.dumps({"logical_program_grid": [programs, 1, 1]})
     pm = ir.pass_manager(context)
     ascend.passes.ttir.add_select_simd_simt_costmodel(pm, "report", str(profile), "Ascend950PR_9579", 4, True, False,
-                                                      False, 1, 1, programs, "", caps, str(report))
+                                                      False, 1, 1, "", caps, str(report))
     pm.run(module, "critical_parent")
     route = json.loads(report.read_text().splitlines()[-1])["stage_model"]["routes"]["all_simd"]
 

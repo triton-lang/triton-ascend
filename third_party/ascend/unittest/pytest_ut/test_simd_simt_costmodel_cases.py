@@ -40,15 +40,12 @@ def _load_route_report(path, expected):
     return report
 
 
-def _launch_options(report_path, logical_programs):
+def _launch_options(report_path):
     options = {
         "num_warps": 4,
         "compile_mode": "simd_simt",
         "auto_simt_scope_mode": "auto",
         "auto_simt_scope_dump": str(report_path),
-        "logical_program_count_hint": logical_programs,
-        "physical_vector_core_count_hint": _vector_core_count(),
-        "physical_aicore_count_hint": _aicore_count(),
     }
     if os.getenv("TRITON_TEST_DISABLE_TTIR_LAYOUT_MERGE") == "1":
         options["enable_ttir_layout_merge"] = False
@@ -280,7 +277,7 @@ def test_costmodel_topk_index_merge_end_to_end(
         final_indices.stride(1),
         final_indices.stride(2),
         num_topk_chunks,
-        **_launch_options(report_path, logical_programs),
+        **_launch_options(report_path),
     )
     torch.npu.synchronize()
 
@@ -295,7 +292,7 @@ def test_costmodel_topk_index_merge_end_to_end(
         atol=0,
     )
     report = _load_route_report(report_path, expected_route)
-    assert report["logical_program_count_hint"] == logical_programs
+    assert report["logical_program_count"] == logical_programs
 
 
 @triton.jit
@@ -360,7 +357,7 @@ def test_costmodel_gather_dot_min(tmp_path):
             BLOCK_M=block,
             BLOCK_N=block,
             BLOCK_K=block,
-            **_launch_options(report_path, logical_programs),
+            **_launch_options(report_path),
         )
 
     launch()
@@ -534,7 +531,7 @@ def test_costmodel_solve_tril(batch, sequence_length, heads, block, documented_u
             BT=block,
             USE_TMA=False,
             DOT_PRECISION="ieee",
-            **_launch_options(report_path, logical_programs),
+            **_launch_options(report_path),
         )
 
     launch()
@@ -657,7 +654,7 @@ def test_costmodel_fbgemm_rowwise_quant(tmp_path):
             EPS=1.0e-12,
             CLAMP_MAX=False,
             BLOCK_D=width,
-            **_launch_options(report_path, valid),
+            **_launch_options(report_path),
         )
 
     launch()
@@ -687,13 +684,13 @@ def test_costmodel_fbgemm_rowwise_quant(tmp_path):
     expected_route = "all_simd" if layout_merge_disabled else "all_simt_only"
     report = _load_route_report(report_path, expected_route)
     capability = report["route_transform_capability"]
-    assert capability["source_logical_program_count_hint"] == valid
+    assert capability["source_logical_program_count"] == valid
     if layout_merge_disabled:
         assert not capability["layout_coalescing_applied"]
-        assert capability["logical_program_count_hint"] == valid
+        assert capability["logical_program_count"] == valid
     else:
         assert capability["layout_coalescing_factor"] == 2
-        assert capability["logical_program_count_hint"] == valid // 2
+        assert capability["logical_program_count"] == valid // 2
     documented_us = 20.578 if layout_merge_disabled else 8.904
     _assert_performance(
         "fbgemm_rowwise_quant",

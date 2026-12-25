@@ -455,7 +455,7 @@ double computeRecurrenceLlcMissPenalty(const StageCostTable &costTable,
   if (llcBytes <= 0)
     return 0.0;
   const int64_t concurrentPrograms =
-      std::min<int64_t>(std::max<int64_t>(1, costTable.logicalProgramCountHint),
+      std::min<int64_t>(std::max<int64_t>(1, costTable.logicalProgramCount),
                         std::max<int64_t>(1, schedulingSlots));
   const int64_t iters = std::max<int64_t>(1, stage.iterationCount);
   // Estimate the actual distinct address footprint per program: loads whose

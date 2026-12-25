@@ -49,7 +49,7 @@ def tile_kernel(x_ptr, out_ptr, ITERS, MODE: tl.constexpr, BM: tl.constexpr, BN:
     tl.store(out_ptr + offs_m[:, None] * BN + offs_n[None, :], x)
 
 
-def _opts(mode: str, grid: int):
+def _opts(mode: str):
     if mode == "simd":
         return {
             "num_warps": 1,
@@ -57,7 +57,6 @@ def _opts(mode: str, grid: int):
             "auto_simt_scope_mode": "off",
             "enable_auto_blockify": False,
             "superblock_factor": 1,
-            "logical_program_count_hint": grid,
         }
     if mode == "simt_only":
         return {
@@ -66,7 +65,6 @@ def _opts(mode: str, grid: int):
             "auto_simt_scope_mode": "off",
             "enable_auto_blockify": True,
             "superblock_factor": 1,
-            "logical_program_count_hint": grid,
         }
     raise ValueError(mode)
 
@@ -97,7 +95,7 @@ def _tensor_for_kernel(grid: int, bm: int, bn: int):
 
 def measure(mode, op, ops, grid, bm, bn, reps):
     x, out = _tensor_for_kernel(grid, bm, bn)
-    opts = _opts(mode, grid)
+    opts = _opts(mode)
 
     def launch():
         tile_kernel[(grid, )](x, out, ITERS=ops, MODE=op, BM=bm, BN=bn, **opts)

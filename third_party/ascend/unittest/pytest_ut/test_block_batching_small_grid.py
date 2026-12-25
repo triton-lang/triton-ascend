@@ -52,6 +52,7 @@ def host(monkeypatch, jit_source):
         return result
 
     module(package, __path__=[str(Path(__file__).resolve().parents[2] / "backend")])
+    module(package + ".compiler", _normalize_auto_simt_scope_mode=lambda mode: mode or "off")
     module(package + ".reuse", __path__=[])
     module(package + ".reuse.config", enabled=lambda: False)
     module("triton", knobs=knobs, __path__=[])
@@ -151,6 +152,19 @@ def test_small_and_large_grids_keep_separate_cached_executables(host, grids):
     assert host.run((56, ), block_batching_factor="auto") is kernels[False]
     expected_compiles = 1 if grids[0] > 56 else 2
     assert len([e for e in host.events if isinstance(e, tuple) and e[0] == "compile"]) == expected_compiles
+
+
+def test_costmodel_cache_distinguishes_grid_axes_and_device_limits(host, monkeypatch):
+    monkeypatch.delenv("TRITON_ASCEND_COMPILE_MODE", raising=False)
+    options = dict(compile_mode="simd_simt", auto_simt_scope_mode="auto")
+    grid = (8, 4)
+    callback = Mock(return_value=grid)
+    first = host.run(callback, **options)
+    callback.assert_called_once()
+    assert host.run(grid, **options) is first
+    assert host.run(grid[::-1], **options) is not first
+    monkeypatch.setenv("NPU_DEVICE_LIMIT", "8,16")
+    assert host.run(grid, **options) is not first
 
 
 def test_auto_warm_launch_keeps_plain_capture_cache_ready(host, monkeypatch):

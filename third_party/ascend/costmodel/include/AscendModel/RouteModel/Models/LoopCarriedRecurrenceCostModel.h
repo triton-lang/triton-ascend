@@ -7,7 +7,7 @@
 //      reduction with cross-warp BAR+SMEM sync).
 //   2. Stage-level execution envelopes (estimateRecurrenceStageBaseCycles with
 //      SIMD MTE2/V overlap, estimateRecurrenceSuperBlockCycles with shared
-//      uniform scalar load latency L + F*(T - L)).
+//      uniform load and fitted reduction latency).
 //   3. Route-level adjustments (predicated tail-wave credit floored at F=1,
 //      active-wave >LLC cold-HBM miss penalty).
 //
@@ -68,8 +68,8 @@ double estimateRecurrenceStageBaseCycles(const LogicalStage &stage,
                                          double serialBodyCycles);
 
 /// Estimate SuperBlock group cycles for a SIMT LoopCarriedRecurrence stage,
-/// paying shared uniform scalar load latency L once per group while scaling
-/// remaining execution throughput by F.
+/// charging uniform load and fitted reduction latencies once per group
+/// while scaling remaining execution work by F.
 double estimateRecurrenceSuperBlockCycles(const LogicalStage &stage,
                                           const StageResourceCycles &resources,
                                           double fixedCycles, double factor,

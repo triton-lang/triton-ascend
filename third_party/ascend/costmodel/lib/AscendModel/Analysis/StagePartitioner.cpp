@@ -10,6 +10,7 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypes.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/Interfaces/FunctionInterfaces.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "llvm/ADT/DenseMap.h"
@@ -263,11 +264,30 @@ static bool isSaturatedComputeFallback(Operation *operation) {
   return hasNumericResult;
 }
 
+// A constant power of two lowers to shifts, masks and sign correction.
+// Only single-vector i32 remainders in the measured range share this rate.
+static bool isCalibratedPow2Remainder(arith::RemSIOp rem) {
+  auto type = dyn_cast<RankedTensorType>(rem.getType());
+  if (!type || type.getRank() != 1 || !type.getElementType().isInteger(32))
+    return false;
+  const int64_t length = type.getDimSize(0);
+  if (length < 8 || length > 64 || !llvm::isPowerOf2_64(length))
+    return false;
+
+  Value divisor = rem.getRhs();
+  if (auto splat = divisor.getDefiningOp<triton::SplatOp>())
+    divisor = splat.getSrc();
+  APInt value;
+  return matchPattern(divisor, m_ConstantInt(&value)) && value.isPowerOf2() &&
+         value.uge(2) && value.ule(256);
+}
+
 static std::string getProfileOperationName(Operation *operation) {
   const llvm::StringRef name = operation->getName().getStringRef();
-  // Tensor remainder keeps one rate per signedness across widths.
-  if (name == "arith.remsi" || name == "arith.remui")
-    return name == "arith.remsi" ? "srem" : "urem";
+  if (auto rem = dyn_cast<arith::RemSIOp>(operation))
+    return isCalibratedPow2Remainder(rem) ? "srem.pow2" : "srem";
+  if (name == "arith.remui")
+    return "urem";
   if (name == "tt.histogram") {
     for (Type type : operation->getResultTypes())
       if (getScalarBitWidth(type) == 32)
@@ -3083,15 +3103,14 @@ struct ComplementaryLoadContext {
   struct Pending {
     Type type;
     Value rowMask;
-    StageMemoryAccess access;
+    size_t accessIndex;
     double multiplicity;
     int64_t activeRows;
   };
   SmallVector<Pending> pending;
 
   void record(Operation *op, StageWorkload &work, double multiplicity,
-              const StageMemoryPatternAnalysis *memoryPatterns,
-              SimtAxisInfoAnalyzer *axisAnalyzer = nullptr) {
+              const StageMemoryPatternAnalysis *memoryPatterns) {
     if (op->getName().getStringRef() != "tt.load" || op->getNumResults() != 1)
       return;
     auto type = dyn_cast<RankedTensorType>(op->getResult(0).getType());
@@ -3103,8 +3122,7 @@ struct ComplementaryLoadContext {
     Value rowMask = getRowMask(op->getOperand(*maskIndex), type.getShape()[0]);
     if (!rowMask)
       return;
-    StageMemoryAccess access = describeMemoryAccess(
-        op, op->getOperand(0), type, /*store=*/false, axisAnalyzer);
+    auto &access = work.memoryAccesses.back();
     const auto tile = getPartialContinuousTile(op, memoryPatterns);
     const bool contiguousRows =
         access.provenContiguousElements() >= type.getShape()[1] ||
@@ -3117,12 +3135,15 @@ struct ComplementaryLoadContext {
     const double rowWork = (type.getShape()[1] / 32) * multiplicity;
     for (auto it = pending.begin(); it != pending.end(); ++it) {
       if (it->type != type ||
-          it->access.layoutClass() != access.layoutClass() ||
+          work.memoryAccesses[it->accessIndex].layoutClass() !=
+              access.layoutClass() ||
           it->multiplicity != multiplicity)
         continue;
       auto unionBound = disjointRowMaskUnionBound(it->rowMask, rowMask, rows);
       if (!unionBound)
         continue;
+      work.memoryAccesses[it->accessIndex].hasComplementaryRowMask = true;
+      access.hasComplementaryRowMask = true;
       work.complementaryLoadBytesCredit +=
           getValueBytes(op->getResult(0)) * multiplicity;
       work.complementaryLoadWarpServiceCredit += rows * rowWork;
@@ -3133,8 +3154,12 @@ struct ComplementaryLoadContext {
       pending.erase(it);
       return;
     }
-    work.inactiveRowLoadWarpServiceCredit += (rows - activeRows) * rowWork;
-    pending.push_back({type, rowMask, access, multiplicity, activeRows});
+    access.inactiveRowWarpInstructions =
+        (rows - activeRows) * (type.getShape()[1] / 32);
+    work.inactiveRowLoadWarpServiceCredit +=
+        access.inactiveRowWarpInstructions * multiplicity;
+    pending.push_back({type, rowMask, work.memoryAccesses.size() - 1,
+                       multiplicity, activeRows});
   }
 };
 
@@ -3171,9 +3196,6 @@ static void accumulateDynamicOperationTree(
       reductions->push_back(std::move(contribution));
     }
   }
-  if (complementaryLoads)
-    complementaryLoads->record(operation, work, multiplicity, memoryPatterns,
-                               axisAnalyzer);
   StageWorkload local;
   accumulateOneOperation(operation, local, mappedTensor, memoryPatterns,
                          disallowedCubeTransposes, axisAnalyzer);
@@ -3208,7 +3230,11 @@ static void accumulateDynamicOperationTree(
         local.prefixScanCounts.begin()->first, std::move(regionWork));
   }
   local.scale(multiplicity);
+  const bool recordLoad =
+      complementaryLoads && name == "tt.load" && !local.memoryAccesses.empty();
   work.merge(std::move(local));
+  if (recordLoad)
+    complementaryLoads->record(operation, work, multiplicity, memoryPatterns);
 
   // Retain the region separately until a candidate's fitted cost is known.
   if (schedulingLoop || hasScanRegion)

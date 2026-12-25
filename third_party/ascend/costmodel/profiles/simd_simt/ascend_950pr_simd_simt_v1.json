@@ -121,6 +121,10 @@
         "description": "Measured SIMD signed tensor remainder throughput (i32, reused across widths).",
         "throughput_measurement": "simd.srem.throughput"
       },
+      "srem.pow2": {
+        "description": "Single-vector i32 remainder with a constant power-of-two divisor.",
+        "throughput_measurement": "simd.srem.pow2.throughput"
+      },
       "urem": {
         "description": "Measured SIMD unsigned tensor remainder throughput (i32, reused across widths).",
         "throughput_measurement": "simd.urem.throughput"

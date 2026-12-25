@@ -1652,7 +1652,10 @@ llvm::json::Object StageResourceCycles::toCompactJSON() const {
 
 bool StageImplementationCost::isValid() const {
   return implementation.isValid() && std::isfinite(totalCycles) &&
-         totalCycles >= 0.0 && std::isfinite(cvPartitionIdealTotalCycles) &&
+         std::isfinite(simdScalarLoadRepeatCredit) &&
+         simdScalarLoadRepeatCredit >= 0.0 &&
+         simdScalarLoadRepeatCredit <= totalCycles && totalCycles >= 0.0 &&
+         std::isfinite(cvPartitionIdealTotalCycles) &&
          cvPartitionIdealTotalCycles >= 0.0 &&
          std::isfinite(cvPartitionPayloadEfficiency) &&
          cvPartitionPayloadEfficiency >= 0.0 &&
@@ -1687,6 +1690,9 @@ llvm::json::Object StageImplementationCost::toJSON() const {
          return entries;
        }()},
       {"resource_system_cycles", resources.toJSON()}};
+  if (simdScalarLoadRepeatCredit > 0.0)
+    result["simd_scalar_load_repeat_credit_system_cycles"] =
+        simdScalarLoadRepeatCredit;
   if (perAivWorkload)
     result["per_aiv_workload_before_superblock"] = perAivWorkload->toJSON();
   if (implementation.aivSubblocks > 1) {
@@ -3504,6 +3510,10 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
     } else if (stage.features.insideAutoBlockifyV1Loop) {
       if (plan.candidate == StageKernelRouteKind::AllSIMD) {
         scaledStageCycles = setup + schedule.programsPerSlot * fullBody;
+        // The compact-table probes cover 10 to 32 programs per core.
+        if (schedule.programsPerSlot >= 10 && schedule.programsPerSlot <= 32)
+          scaledStageCycles -= (schedule.programsPerSlot - 1) *
+                               selected->simdScalarLoadRepeatCredit;
         scaledHandoffCycles *= schedule.programsPerSlot;
       } else if (plan.candidate == StageKernelRouteKind::AllSIMT) {
         const auto &tailBodies = selected->predicatedTailBodyCycles;

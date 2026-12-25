@@ -813,6 +813,70 @@ matchTiledRange2DAccess(Operation *operation) {
   return matchTiledRange2DImpl(operation);
 }
 
+std::optional<SharedScalarTable>
+matchSharedScalarTable(llvm::ArrayRef<Operation *> operations,
+                       int64_t logicalPrograms) {
+  llvm::SmallVector<triton::AddPtrOp, 2> addresses;
+  scf::ForOp loop;
+  for (Operation *op : operations) {
+    auto load = dyn_cast<triton::LoadOp>(op);
+    if (!load)
+      continue;
+    auto address = load.getPtr().getDefiningOp<triton::AddPtrOp>();
+    auto parent = dyn_cast<scf::ForOp>(load->getParentOp());
+    if (!address || load.getIsVolatile() || !parent || (loop && parent != loop))
+      return std::nullopt;
+    loop = parent;
+    addresses.push_back(address);
+  }
+  if (addresses.size() != 2 ||
+      addresses[0].getOffset() != addresses[1].getOffset())
+    return std::nullopt;
+
+  // Both columns must use the same unit-stride row index and an invariant base.
+  Value base = addresses[0].getPtr(), second = addresses[1].getPtr();
+  if (!isa<BlockArgument>(base))
+    std::swap(base, second);
+  auto arg = dyn_cast<BlockArgument>(base);
+  auto column = second.getDefiningOp<triton::AddPtrOp>();
+  auto row = addresses[0].getOffset().getDefiningOp<arith::DivSIOp>();
+  if (!arg || !isa<triton::FuncOp>(arg.getOwner()->getParentOp()) || !column ||
+      column.getPtr() != base || !row || row.getLhs() != loop.getInductionVar())
+    return std::nullopt;
+
+  // The V1 shell maps its linear program to pid.x with a remainder. Require
+  // the canonical x stride and the same upper bound as the launch hint.
+  auto outer = dyn_cast<scf::ForOp>(loop->getParentOp());
+  auto pid = loop.getLowerBound().getDefiningOp<arith::RemUIOp>();
+  auto step = loop.getStep().getDefiningOp<triton::GetNumProgramsOp>();
+  if (!outer || !outer->hasAttr("ta.auto_blockify_v1.loop") || !pid ||
+      pid.getLhs() != outer.getInductionVar() || !step ||
+      step.getAxis() != triton::ProgramIDDim::X)
+    return std::nullopt;
+  auto grid = pid.getRhs().getDefiningOp<triton::GetNumProgramsOp>();
+  if (!grid || grid.getAxis() != step.getAxis() || logicalPrograms <= 0 ||
+      getRuntimeOrConstantInt(loop.getUpperBound()) != logicalPrograms)
+    return std::nullopt;
+
+  const auto rows = getRuntimeOrConstantInt(column.getOffset());
+  const auto sharing = getRuntimeOrConstantInt(row.getRhs());
+  if (!rows || !sharing || *sharing <= 0 || logicalPrograms % *sharing != 0 ||
+      *rows != logicalPrograms / *sharing)
+    return std::nullopt;
+
+  // A store or an escaping pointer can invalidate reuse across programs.
+  llvm::SmallVector<Value, 4> pointers{base};
+  while (!pointers.empty()) {
+    for (Operation *user : pointers.pop_back_val().getUsers()) {
+      if (auto add = dyn_cast<triton::AddPtrOp>(user))
+        pointers.push_back(add.getResult());
+      else if (!isa<triton::LoadOp>(user))
+        return std::nullopt;
+    }
+  }
+  return SharedScalarTable{*rows, *sharing};
+}
+
 llvm::SmallVector<Operation *> collectUnstructuredMemoryOps(Operation *root) {
   llvm::SmallVector<Operation *> result;
   if (!root || !root->getContext()->getLoadedDialect<triton::TritonDialect>())

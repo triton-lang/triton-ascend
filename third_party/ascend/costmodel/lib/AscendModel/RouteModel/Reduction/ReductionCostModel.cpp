@@ -1,6 +1,7 @@
 #include "AscendModel/RouteModel/Reduction/ReductionCostModel.h"
 #include "AscendModel/RouteModel/Reduction/ReductionLayoutModel.h"
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/Twine.h"
 #include <algorithm>
 #include <array>
@@ -368,9 +369,11 @@ mlir::ascend::estimateFirstAxisReductionCycles(const ReductionWorkload &work,
   if (!found)
     return found.takeError();
   const auto *function = *found;
-  if (!function || std::find(function->supportedWarps.begin(),
-                             function->supportedWarps.end(),
-                             warps) == function->supportedWarps.end())
+  if (!function)
+    return std::nullopt;
+  // SIMD reduction formulas are independent of the SIMT warp count.
+  if (mode == ReductionMode::SIMT &&
+      !llvm::is_contained(function->supportedWarps, warps))
     return std::nullopt;
   if (work.shape[0] == 1)
     return 0.0;
@@ -423,9 +426,11 @@ mlir::ascend::estimateMiddleAxisReductionCycles(const ReductionWorkload &work,
   if (!found)
     return found.takeError();
   const auto *fn = *found;
-  if (!fn || fn->layoutPolicy != "row_major_128bit_v1" ||
-      std::find(fn->supportedWarps.begin(), fn->supportedWarps.end(), warps) ==
-          fn->supportedWarps.end())
+  if (!fn || fn->layoutPolicy != "row_major_128bit_v1")
+    return std::nullopt;
+  // SIMD reduction formulas are independent of the SIMT warp count.
+  if (mode == ReductionMode::SIMT &&
+      !llvm::is_contained(fn->supportedWarps, warps))
     return std::nullopt;
   if (g->reduction == 1)
     return 0.0;

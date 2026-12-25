@@ -55,6 +55,10 @@ _DESC_STRIDE_WORDS = 4
 _READY_STRIDE_WORDS = 8  # 64 bytes per ready slot
 _ERR_RING_SLOTS = 64
 _ERR_GEN_BYTE_OFF = _ERR_RING_SLOTS * _READY_STRIDE_WORDS * 8
+_ERR_EXP_BYTE_OFF = (_ERR_RING_SLOTS + 1) * _READY_STRIDE_WORDS * 8
+_ERR_EXP_HISTORY = 4
+_NEG_EPOCH_EXACT_LIMIT = 512
+_NEG_EPOCH_CAP_U64 = (1 << 64) - (1 << 62)
 _LAUNCH_STATUS_POOL_CAP = 256
 _READY_ERR_U64 = (1 << 64) - 1
 
@@ -397,6 +401,7 @@ class CcuPipelinedMailbox:
         publish_ready: bool = True,
         stages_per_launch: int = 1,
         spin_timeout_iters: int = 50_000_000,
+        initial_epoch: int = 1,
     ):
         import torch
 
@@ -435,6 +440,8 @@ class CcuPipelinedMailbox:
             raise ValueError("stages_per_launch > 1 is only supported when num_chunks == 1")
         if int(spin_timeout_iters) < 1:
             raise ValueError(f"spin_timeout_iters must be >= 1, got {spin_timeout_iters}")
+        if int(initial_epoch) < 1:
+            raise ValueError(f"initial_epoch must be >= 1, got {initial_epoch}")
 
         self.num_chunks = num_chunks
         self.chunk_bytes = chunk_bytes
@@ -477,11 +484,12 @@ class CcuPipelinedMailbox:
             dtype=torch.int64,
             device=ctx.device,
         )
-        # Per-launch peer error propagation ring (64 x 64B cachelines + row 64 monotonic generation counter)
+        # Per-launch peer error ring (rows 0..63), monotonic negative generation counter (row 64),
+        # and recent timed-out epoch filter (row 65) rejecting late post-timeout producer commits.
         self._err_ring_slots = _ERR_RING_SLOTS
-        self._peer_err_ring = torch.zeros((self._err_ring_slots + 1, _READY_STRIDE_WORDS), dtype=torch.int64,
+        self._peer_err_ring = torch.zeros((self._err_ring_slots + 2, _READY_STRIDE_WORDS), dtype=torch.int64,
                                           device=ctx.device)
-        self._peer_err_ring[self._err_ring_slots, 0] = READY_ERROR_SENTINEL
+        self._peer_err_ring[self._err_ring_slots, 0] = -int(initial_epoch)
         self._launch_status_pool = torch.zeros((_LAUNCH_STATUS_POOL_CAP, self.stages_per_launch), dtype=torch.int64,
                                                device=ctx.device)
         self._launch_status_base_ptr, _ = ctx.tensor_ptr_and_token(self._launch_status_pool)
@@ -640,7 +648,9 @@ class CcuPipelinedMailbox:
         else:
             import torch
 
-            extra = torch.zeros((self.stages_per_launch, ), dtype=torch.int64, device=self.ctx.device)
+            extra = torch.empty((self.stages_per_launch, ), dtype=torch.int64, device=self.ctx.device)
+            if hasattr(extra, "record_stream"):
+                extra.record_stream(self.ctx.ccu_stream)
             ptr, _ = self.ctx.tensor_ptr_and_token(extra)
             rec = _LaunchStatusRecord(
                 base_stage,
@@ -678,7 +688,14 @@ class CcuPipelinedMailbox:
             args.extend((*self.peer_dst_handles[peer], rp + stage_ready_byte_off, rt))
         return tuple(args)
 
-    def prelaunch(self, stage: int, flush_host_queue: bool = False, record_event: bool = True) -> CcuWork | None:
+    def prelaunch(
+        self,
+        stage: int,
+        flush_host_queue: bool = False,
+        record_event: bool = True,
+        *,
+        expected_epoch: int | None = None,
+    ) -> CcuWork | None:
         """Launch the spinning IO-Die CCU sidecar on ``ctx.ccu_stream`` and optionally return a ``CcuWork`` handle."""
         stage_i = int(stage)
         if stage_i < 0:
@@ -688,6 +705,22 @@ class CcuPipelinedMailbox:
             raise ValueError(f"Multi-stage prelaunch(stage={stage_i} -> {s}) with stages_per_launch="
                              f"{self.stages_per_launch} exceeds num_stages={self.num_stages}; "
                              f"require (stage % num_stages) + stages_per_launch <= num_stages")
+        if expected_epoch is not None:
+            ep_i = int(expected_epoch)
+            if ep_i < 1:
+                raise ValueError(f"expected_epoch must be >= 1, got {ep_i}")
+            ring = getattr(self, "_peer_err_ring", None)
+            if ring is not None and hasattr(ring, "__setitem__"):
+                import torch
+
+                if hasattr(torch, "npu") and hasattr(torch.npu, "stream"):
+                    with torch.npu.stream(self.ctx.ccu_stream):
+                        ring[self._err_ring_slots, 0] = -ep_i
+                    flush_fn = getattr(self.ctx, "_flush_host_task_queue", None)
+                    if flush_fn is not None:
+                        flush_fn(self.ctx.device_index)
+                else:
+                    ring[self._err_ring_slots, 0] = -ep_i
 
         rec, status_out_ptr = self._acquire_launch_status_record(s, add_work_ref=bool(record_event))
         if hasattr(self, "_err_meta_ptr"):
@@ -833,6 +866,11 @@ class CcuPipelinedMailbox:
             v_spin_one = b.var(1)
             v_sub_ok = b.var(1)
             v_prod_st = b.var(0)
+            v_cand_ep = b.var(0)
+            v_exp_neg = b.var(0)
+            v_rem_ep = b.var(0)
+            v_neg_ep = b.var(0)
+            v_neg_cnt = b.var(0)
             v_sub_errs = [b.var(0) for _ in range(max(1, stages_per_launch))]
             blk = b.block_vars(3)
             v_ctrl_step = b.var(ctrl_stage_words * 8) if stages_per_launch > 1 else 0
@@ -845,20 +883,75 @@ class CcuPipelinedMailbox:
                     b.add(clr_err_off, v_off, dst_var=v_tmp)
                     b.add(my_err_base, v_tmp, dst_var=v_tmp)
                     b.store_gm(v_tmp, v_zero, 1)
-                # Monotonic negative generation counter (-1, -2, -3, ...) in row 64 so reused stages ignore old errors
-                b.assign_imm(v_off, _ERR_GEN_BYTE_OFF)
-                b.add(my_err_base, v_off, dst_var=v_tmp)
-                b.load_gm(v_tmp, v_dptr, 1)
-                with b.if_block(v_dptr, 0, CCU_COND_NE, label="mb_ld_gen"):
-                    b.assign_var(v_err_sent, v_dptr)
-                    b.add(v_dptr, v_neg_one, dst_var=v_dptr)
-                    b.store_gm(v_tmp, v_dptr, 1)
+
+            def _bind_committed_error_epoch(ep_var: int, tag: str) -> None:
+                """Negate a committed positive producer ``epoch`` into ``v_err_sent <= -epoch``."""
+                with b.if_block(ep_var, 0, CCU_COND_NE, label=f"mb_nep_{tag}"):
+                    b.assign_var(v_rem_ep, ep_var)
+                    b.assign_imm(v_neg_ep, 0)
+                    b.assign_imm(v_neg_cnt, 0)
+                    b._ext.dowhile_begin(f"mb_nlp_{tag}")
+                    b.add(v_rem_ep, v_neg_one, dst_var=v_rem_ep)
+                    b.add(v_neg_ep, v_neg_one, dst_var=v_neg_ep)
+                    b.add(v_neg_cnt, v_spin_one, dst_var=v_neg_cnt)
+                    with b.if_block(v_neg_cnt, _NEG_EPOCH_EXACT_LIMIT, CCU_COND_EQ, label=f"mb_ncp_{tag}"):
+                        b.assign_imm(v_neg_ep, _NEG_EPOCH_CAP_U64)
+                        b.assign_imm(v_rem_ep, 0)
+                    b._ext.dowhile_end(v_rem_ep, 0, CCU_COND_NE, f"mb_nlp_{tag}")
+                    b.assign_var(v_err_sent, v_neg_ep)
+                    if track_peer_status:
+                        with b.if_block(v_neg_cnt, _NEG_EPOCH_EXACT_LIMIT, CCU_COND_NE, label=f"mb_ngu_{tag}"):
+                            b.add(v_neg_ep, v_neg_one, dst_var=v_neg_ep)
+                            b.assign_imm(v_off, _ERR_GEN_BYTE_OFF)
+                            b.add(my_err_base, v_off, dst_var=v_tmp)
+                            b.store_gm(v_tmp, v_neg_ep, 1)
 
             def _spin_wait_reused(ptr_var: int, sub_idx: int, tag: str):
+                b.assign_imm(v_err_sent, _READY_ERR_U64)
+                if track_peer_status:
+                    # Step monotonic negative generation per substage so substage timeouts match expected epochs
+                    b.assign_imm(v_off, _ERR_GEN_BYTE_OFF)
+                    b.add(my_err_base, v_off, dst_var=v_tmp)
+                    b.load_gm(v_tmp, v_dptr, 1)
+                    with b.if_block(v_dptr, 0, CCU_COND_NE, label=f"mb_gen_{tag}"):
+                        b.assign_var(v_err_sent, v_dptr)
+                        b.add(v_dptr, v_neg_one, dst_var=v_dptr)
+                        b.store_gm(v_tmp, v_dptr, 1)
+
                 b.assign_imm(v_spin_flag, 0)
                 b.assign_imm(v_spin_cnt, 0)
                 b._ext.dowhile_begin(f"l2s_{tag}")
                 b.load_gm(ptr_var, v_spin_flag, 1)
+                if track_peer_status:
+                    with b.if_block(v_spin_flag, 1, CCU_COND_EQ, label=f"l2lt_{tag}"):
+                        b.assign_imm(v_off, ready_base_word * 8)
+                        b.add(ptr_var, v_off, dst_var=v_tmp)
+                        b.load_gm(v_tmp, v_cand_ep, 1)
+                        with b.if_block(v_cand_ep, 0, CCU_COND_NE, label=f"l2enz_{tag}"):
+                            for k_exp in range(_ERR_EXP_HISTORY):
+                                b.assign_imm(v_off, _ERR_EXP_BYTE_OFF + k_exp * 8)
+                                b.add(my_err_base, v_off, dst_var=v_tmp)
+                                b.load_gm(v_tmp, v_exp_neg, 1)
+                                with b.if_block(v_exp_neg, 0, CCU_COND_NE, label=f"l2ex_{tag}_{k_exp}"):
+                                    b.add(v_cand_ep, v_exp_neg, dst_var=v_tmp)
+                                    with b.if_block(v_tmp, 0, CCU_COND_EQ, label=f"l2eh_{tag}_{k_exp}"):
+                                        b.store_gm(ptr_var, v_zero, 1)
+                                        b.assign_imm(v_off, _STATUS_WORD * 8)
+                                        b.add(ptr_var, v_off, dst_var=v_dptr)
+                                        b.store_gm(v_dptr, v_zero, 1)
+                                        for s_id in range(num_slices):
+                                            b.assign_imm(v_off, (_DESC_BASE_WORD + s_id * _DESC_STRIDE_WORDS + 2) * 8)
+                                            b.add(ptr_var, v_off, dst_var=v_dptr)
+                                            b.store_gm(v_dptr, zeros2[0], 2)
+                                        for sl_i in range(num_slots):
+                                            b.assign_imm(v_off, (ready_base_word + sl_i * _READY_STRIDE_WORDS) * 8)
+                                            b.add(ptr_var, v_off, dst_var=v_dptr)
+                                            b.store_gm(v_dptr, v_zero, 1)
+                                        b.assign_imm(v_off, _ERR_EXP_BYTE_OFF + k_exp * 8)
+                                        b.add(my_err_base, v_off, dst_var=v_dptr)
+                                        b.store_gm(v_dptr, v_zero, 1)
+                                        b.assign_imm(v_spin_flag, 0)
+
                 b.add(v_spin_cnt, v_spin_one, dst_var=v_spin_cnt)
                 with b.if_block(v_spin_flag, 0, CCU_COND_EQ, label=f"l2c_{tag}"):
                     with b.if_block(v_spin_cnt, int(spin_timeout_iters), CCU_COND_EQ, label=f"l2t_{tag}"):
@@ -869,6 +962,11 @@ class CcuPipelinedMailbox:
                 b.assign_imm(v_sub_errs[sub_idx], 0)
                 with b.if_block(v_spin_flag, 1, CCU_COND_EQ, label=f"l2ok_{tag}"):
                     b.store_gm(ptr_var, v_zero, 1)
+                    if publish_ready:
+                        b.assign_imm(v_off, ready_base_word * 8)
+                        b.add(ptr_var, v_off, dst_var=v_tmp)
+                        b.load_gm(v_tmp, v_cand_ep, 1)
+                        _bind_committed_error_epoch(v_cand_ep, tag)
                     b.assign_imm(v_off, _STATUS_WORD * 8)
                     b.add(ptr_var, v_off, dst_var=v_tmp)
                     b.load_gm(v_tmp, v_prod_st, 1)
@@ -883,6 +981,16 @@ class CcuPipelinedMailbox:
                     b.assign_imm(v_sub_errs[sub_idx], STATUS_TIMEOUT)
                     if track_peer_status:
                         b.store_gm(ptr_var, v_zero, 1)
+                        for k_sh in range(_ERR_EXP_HISTORY - 1, 0, -1):
+                            b.assign_imm(v_off, _ERR_EXP_BYTE_OFF + (k_sh - 1) * 8)
+                            b.add(my_err_base, v_off, dst_var=v_tmp)
+                            b.load_gm(v_tmp, v_exp_neg, 1)
+                            b.assign_imm(v_off, _ERR_EXP_BYTE_OFF + k_sh * 8)
+                            b.add(my_err_base, v_off, dst_var=v_dptr)
+                            b.store_gm(v_dptr, v_exp_neg, 1)
+                        b.assign_imm(v_off, _ERR_EXP_BYTE_OFF)
+                        b.add(my_err_base, v_off, dst_var=v_dptr)
+                        b.store_gm(v_dptr, v_err_sent, 1)
                     else:
                         b.store_gm(ptr_var, v_two, 1)
                         b.assign_imm(v_off, _STATUS_WORD * 8)
@@ -1104,14 +1212,36 @@ class CcuPipelinedMailbox:
                 b.add(my_err_base, clr_err_off, dst_var=ptr)
                 b.store_gm(ptr, zeros[0], 1)
 
-            v_spin_flag = b.spin_wait_l2_flag(ctrl, timeout_iters=int(spin_timeout_iters))
+            v_one_c = b.var(1)
+            v_cand_ep_c = b.var(0)
+            v_exp_neg_c = b.var(0)
+            v_rem_ep_c = b.var(0)
+            v_neg_ep_c = b.var(0)
+            v_neg_cnt_c = b.var(0)
 
-            # Load producer ready epoch from dynamic ready_base_word (>= 80 for >= 18 ranks).
-            b.assign_imm(offset, ready_base_word * 8)
-            b.add(ctrl, offset, dst_var=ptr)
-            b.load_gm(ptr, epoch)
+            def _bind_chunked_error_epoch(ep_var: int, tag: str) -> None:
+                with b.if_block(ep_var, 0, CCU_COND_NE, label=f"chk_nep_{tag}"):
+                    b.assign_var(v_rem_ep_c, ep_var)
+                    b.assign_imm(v_neg_ep_c, 0)
+                    b.assign_imm(v_neg_cnt_c, 0)
+                    b._ext.dowhile_begin(f"chk_nlp_{tag}")
+                    b.add(v_rem_ep_c, v_neg_one, dst_var=v_rem_ep_c)
+                    b.add(v_neg_ep_c, v_neg_one, dst_var=v_neg_ep_c)
+                    b.add(v_neg_cnt_c, v_one_c, dst_var=v_neg_cnt_c)
+                    with b.if_block(v_neg_cnt_c, _NEG_EPOCH_EXACT_LIMIT, CCU_COND_EQ, label=f"chk_ncp_{tag}"):
+                        b.assign_imm(v_neg_ep_c, _NEG_EPOCH_CAP_U64)
+                        b.assign_imm(v_rem_ep_c, 0)
+                    b._ext.dowhile_end(v_rem_ep_c, 0, CCU_COND_NE, f"chk_nlp_{tag}")
+                    b.assign_var(v_err_sent, v_neg_ep_c)
+                    if track_peer_status:
+                        b.add(v_neg_ep_c, v_neg_one, dst_var=v_neg_ep_c)
+                        b.assign_imm(offset, _ERR_GEN_BYTE_OFF)
+                        b.add(my_err_base, offset, dst_var=ptr)
+                        b.store_gm(ptr, v_neg_ep_c, 1)
 
-            if track_peer_status:
+            if not track_peer_status:
+                v_spin_flag = b.spin_wait_l2_flag(ctrl, timeout_iters=int(spin_timeout_iters))
+            else:
                 b.assign_imm(offset, _ERR_GEN_BYTE_OFF)
                 b.add(my_err_base, offset, dst_var=ptr)
                 b.load_gm(ptr, v_any_err, 1)
@@ -1120,6 +1250,53 @@ class CcuPipelinedMailbox:
                     b.add(v_any_err, v_neg_one, dst_var=v_any_err)
                     b.store_gm(ptr, v_any_err, 1)
                 b.assign_imm(v_any_err, 0)
+
+                v_spin_flag = b.var(0)
+                v_spin_cnt_c = b.var(0)
+                b._ext.dowhile_begin("chk_l2s")
+                b.load_gm(ctrl, v_spin_flag, 1)
+                with b.if_block(v_spin_flag, 1, CCU_COND_EQ, label="chk_l2lt"):
+                    b.assign_imm(offset, ready_base_word * 8)
+                    b.add(ctrl, offset, dst_var=ptr)
+                    b.load_gm(ptr, v_cand_ep_c, 1)
+                    with b.if_block(v_cand_ep_c, 0, CCU_COND_NE, label="chk_l2enz"):
+                        for k_exp in range(_ERR_EXP_HISTORY):
+                            b.assign_imm(offset, _ERR_EXP_BYTE_OFF + k_exp * 8)
+                            b.add(my_err_base, offset, dst_var=ptr)
+                            b.load_gm(ptr, v_exp_neg_c, 1)
+                            with b.if_block(v_exp_neg_c, 0, CCU_COND_NE, label=f"chk_l2ex_{k_exp}"):
+                                b.add(v_cand_ep_c, v_exp_neg_c, dst_var=ptr)
+                                with b.if_block(ptr, 0, CCU_COND_EQ, label=f"chk_l2eh_{k_exp}"):
+                                    b.store_gm(ctrl, zeros[0], 1)
+                                    b.assign_imm(offset, _STATUS_WORD * 8)
+                                    b.add(ctrl, offset, dst_var=ptr)
+                                    b.store_gm(ptr, zeros[0], 1)
+                                    for p_i in range(n_peers):
+                                        b.assign_imm(offset, (_DESC_BASE_WORD + p_i * _DESC_STRIDE_WORDS + 2) * 8)
+                                        b.add(ctrl, offset, dst_var=ptr)
+                                        b.store_gm(ptr, zeros[0], 2)
+                                    b.assign_imm(offset, ready_base_word * 8)
+                                    b.add(ctrl, offset, dst_var=ptr)
+                                    b.store_gm(ptr, zeros[0], 1)
+                                    b.assign_imm(offset, _ERR_EXP_BYTE_OFF + k_exp * 8)
+                                    b.add(my_err_base, offset, dst_var=ptr)
+                                    b.store_gm(ptr, zeros[0], 1)
+                                    b.assign_imm(v_spin_flag, 0)
+                b.add(v_spin_cnt_c, v_one_c, dst_var=v_spin_cnt_c)
+                with b.if_block(v_spin_flag, 0, CCU_COND_EQ, label="chk_l2c"):
+                    with b.if_block(v_spin_cnt_c, int(spin_timeout_iters), CCU_COND_EQ, label="chk_l2t"):
+                        b.assign_imm(v_spin_flag, STATUS_TIMEOUT)
+                b._ext.dowhile_end(v_spin_flag, 0, CCU_COND_EQ, "chk_l2s")
+                with b.if_block(v_spin_flag, 1, CCU_COND_EQ, label="chk_l2ok"):
+                    b.store_gm(ctrl, zeros[0], 1)
+
+            # Load producer ready epoch from dynamic ready_base_word (>= 80 for >= 18 ranks).
+            b.assign_imm(offset, ready_base_word * 8)
+            b.add(ctrl, offset, dst_var=ptr)
+            b.load_gm(ptr, epoch)
+            if track_peer_status:
+                with b.if_block(v_spin_flag, 1, CCU_COND_EQ, label="chk_bep_loc"):
+                    _bind_chunked_error_epoch(epoch, "loc")
 
             b.assign_imm(offset, _STATUS_WORD * 8)
             b.add(ctrl, offset, dst_var=ptr)
@@ -1134,6 +1311,16 @@ class CcuPipelinedMailbox:
                 b.assign_imm(v_local_err, STATUS_TIMEOUT)
                 if track_peer_status:
                     b.store_gm(ctrl, zeros[0], 1)
+                    for k_sh in range(_ERR_EXP_HISTORY - 1, 0, -1):
+                        b.assign_imm(offset, _ERR_EXP_BYTE_OFF + (k_sh - 1) * 8)
+                        b.add(my_err_base, offset, dst_var=ptr)
+                        b.load_gm(ptr, v_exp_neg_c, 1)
+                        b.assign_imm(offset, _ERR_EXP_BYTE_OFF + k_sh * 8)
+                        b.add(my_err_base, offset, dst_var=ptr)
+                        b.store_gm(ptr, v_exp_neg_c, 1)
+                    b.assign_imm(offset, _ERR_EXP_BYTE_OFF)
+                    b.add(my_err_base, offset, dst_var=ptr)
+                    b.store_gm(ptr, v_err_sent, 1)
                 else:
                     b.assign_imm(offset, _STATUS_WORD * 8)
                     b.add(ctrl, offset, dst_var=ptr)
@@ -1190,6 +1377,9 @@ class CcuPipelinedMailbox:
                     if chunk == 0:
                         b.add(my_err_base, cur_err_off, dst_var=ptr)
                         b.load_gm(ptr, v_any_err, 1)
+                        with b.if_block(v_any_err, 0, CCU_COND_NE, label="chk_bep_pr"):
+                            with b.if_block(v_local_ok, 1, CCU_COND_EQ, label="chk_bep_lok"):
+                                _bind_chunked_error_epoch(epoch, "peer")
                     b.assign_imm(offset, chunk * _READY_STRIDE_WORDS * 8)
                     b.add(ready, offset, dst_var=ptr)
                     with b.if_block(v_any_err, 0, CCU_COND_EQ, label=f"chunk_rdy_{chunk}"):

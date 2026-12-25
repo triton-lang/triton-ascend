@@ -480,6 +480,20 @@ class CcuContext:
                 pass
         return gathered
 
+    def _invalidate_derived_views(self, buf: Any, *, drop_collective: bool) -> None:
+        """Invalidate cached peer handles on any derived views (e.g. ``_cached_row_slice``) of ``buf``."""
+        ctx_key = self._context_cache_key()
+        slices = getattr(buf, "_ccu_row_slices", None)
+        if isinstance(slices, dict):
+            for view in slices.values():
+                v_handles = getattr(view, "_ccu_ctx_peer_handles", None)
+                if isinstance(v_handles, dict):
+                    v_handles.pop(ctx_key, None)
+                if drop_collective:
+                    v_ctxs = getattr(view, "_ccu_collective_ctxs", None)
+                    if isinstance(v_ctxs, set):
+                        v_ctxs.discard(ctx_key)
+
     def _refresh_named_buffer_cache_safety(self) -> None:
         """Invalidate anonymous tensor-only cache hits on any named buffers whose peer tuples conflict.
 
@@ -512,6 +526,7 @@ class CcuContext:
                     col_ctxs.discard(ctx_key)
                 if isinstance(ctx_handles, dict):
                     ctx_handles.pop(ctx_key, None)
+                self._invalidate_derived_views(buf, drop_collective=True)
             else:
                 try:
                     ptr = int(buf.data_ptr())
@@ -533,19 +548,23 @@ class CcuContext:
         All ranks in the group MUST call ``register_buffer`` together (and call it again
         together whenever any rank replaces that buffer). Explicit registration always
         performs a fresh collective handle exchange before updating this context's cache,
-        and automatically disables anonymous tensor-only cache shortcuts if two distinct
-        named registrations share a local tensor on one rank while differing on another.
+        invalidates any derived slice-view caches symmetrically across all ranks, and
+        disables anonymous tensor-only cache shortcuts if two distinct named registrations
+        share a local tensor on one rank while differing on another.
         """
+        ctx_key = self._context_cache_key()
         prev = self._named_buffers.get(name)
-        if prev is not None and prev[0] is not tensor:
-            ctx_key = self._context_cache_key()
+        if prev is not None:
             old_buf = prev[0]
-            old_ctxs = getattr(old_buf, "_ccu_collective_ctxs", None)
-            if isinstance(old_ctxs, set):
-                old_ctxs.discard(ctx_key)
-            old_handles = getattr(old_buf, "_ccu_ctx_peer_handles", None)
-            if isinstance(old_handles, dict):
-                old_handles.pop(ctx_key, None)
+            self._invalidate_derived_views(old_buf, drop_collective=(old_buf is not tensor))
+            if old_buf is not tensor:
+                old_ctxs = getattr(old_buf, "_ccu_collective_ctxs", None)
+                if isinstance(old_ctxs, set):
+                    old_ctxs.discard(ctx_key)
+                old_handles = getattr(old_buf, "_ccu_ctx_peer_handles", None)
+                if isinstance(old_handles, dict):
+                    old_handles.pop(ctx_key, None)
+        self._invalidate_derived_views(tensor, drop_collective=False)
         handles = self.exchange_tensor_handles(tensor, cache=True, collective_register=True, force_exchange=True)
         self._named_buffers[name] = (tensor, handles)
         self._refresh_named_buffer_cache_safety()

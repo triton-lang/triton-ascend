@@ -494,8 +494,9 @@ def test_ccu_program_builder_and_mailbox_layout():
     assert agreed_a[0][1][0] == set_a[1].data_ptr()
 
     # _cached_row_slice must inherit _ccu_collective_ctxs from get_workspace so handles exchange only once
+    from importlib import import_module
     from types import SimpleNamespace
-    from ccu.ops import _cached_row_slice
+    _cached_row_slice = import_module(".ops", ccu.__name__)._cached_row_slice
 
     class _MockWs(_MockBuf):
 
@@ -590,6 +591,56 @@ def test_ccu_program_builder_and_mailbox_layout():
     ccu.CcuPipelinedMailbox._register_sidecar_kernel(ns_ctx, 1, 72, 136, False, False, 1, True, 1, False, False, 2,
                                                      track_peer_status=True)
     assert any(op[0] == "notify_wait" for op in ns_ctx.ext.ops)
+
+    # Derived _cached_row_slice views must invalidate symmetrically on collective re-registration (R3)
+    class _SliceableBuf(_MockBuf):
+
+        def __getitem__(self, item):
+            return _MockBuf()
+
+    r3_ctxs = [_mock_ctx(0, 2), _mock_ctx(1, 2)]
+    r3_bases = [_SliceableBuf(), _SliceableBuf()]
+    r3_callers: list[int] = []
+    r3_active: list = []
+
+    def _r3_gather(out, handle, group=None):
+        r3_callers.append(group[0])
+        out[:] = [(t.data_ptr(), 321) for t in r3_active]
+
+    with patch.object(dist, "all_gather_object", side_effect=_r3_gather):
+        for step in (1, 2):
+            if step == 2:
+                r3_bases[1] = _SliceableBuf()
+            r3_callers.clear()
+            r3_active = r3_bases
+            for c, b in zip(r3_ctxs, r3_bases):
+                c.register_buffer("gemm_buf", b)
+            assert r3_callers == [0, 1]
+            r3_callers.clear()
+            r3_active = [_cached_row_slice(b, r, r + 1) for r, b in enumerate(r3_bases)]
+            r3_handles = [c.exchange_tensor_handles(v) for c, v in zip(r3_ctxs, r3_active)]
+            assert r3_callers == [0, 1]
+            for h_res in r3_handles:
+                assert h_res == [(t.data_ptr(), 321) for t in r3_active]
+
+    # Status pool overflow (> 256 held CcuWork handles) must use torch.empty + record_stream without zeroing race (R3)
+    ov_pend: list = []
+    ov_extra = _PendingRow(ov_pend)
+    ov_rec_streams: list = []
+    ov_extra.record_stream = lambda s: ov_rec_streams.append(s)  # type: ignore[attr-defined]
+    ev_box._stage_status_owners = {}
+    ev_box._free_status_slots = []
+    ev_ctx.device = "npu:0"
+    ev_ctx.tensor_ptr_and_token = lambda t: (id(t), 1)
+    ev_ctx._free_events = [(_SyncFakeEvent(799), 799)]
+    with patch.object(torch, "empty", side_effect=lambda *a, **k: ov_extra), patch.object(
+            torch, "zeros", side_effect=lambda *a, **k: (ov_extra.zero_(), ov_extra)[1]):
+        w_ov = ev_box.prelaunch(0)
+        ov_extra.val = 2
+        assert w_ov is not None
+        with pytest.raises(TimeoutError):
+            w_ov.synchronize()
+    assert ov_rec_streams == [ev_ctx.ccu_stream]
 
 
 def test_ccu_torch_custom_ops_meta_shapes():
@@ -1018,6 +1069,21 @@ def run_distributed_ccu_verification() -> None:
                 assert torch.allclose(out_mm_rs, ref_mm_rs, rtol=tol,
                                       atol=tol), (f"ccu.matmul_reduce_scatter {dt} (chunks={n_chunks}) mismatch")
 
+        # Registered gemm_buffer re-registration after single-rank replacement with num_chunks=1 (R3)
+        reg_gemm = torch.empty((world_size * 64, 512), dtype=torch.float16, device=device)
+        x_r3 = torch.full((world_size * 64, 512), float(rank + 1), dtype=torch.float16, device=device)
+        w_r3 = torch.eye(512, dtype=torch.float16, device=device)
+        ctx.register_buffer("ut_mm_rs_gemm", reg_gemm)
+        out_r3_1 = ccu.matmul_reduce_scatter(x_r3, w_r3, gemm_buffer=reg_gemm, num_chunks=1)
+        if rank == 1:
+            reg_gemm = torch.empty((world_size * 64, 512), dtype=torch.float16, device=device)
+        ctx.register_buffer("ut_mm_rs_gemm", reg_gemm)
+        out_r3_2 = ccu.matmul_reduce_scatter(x_r3 * 2, w_r3, gemm_buffer=reg_gemm, num_chunks=1)
+        torch.npu.synchronize()
+        exp_r3 = float(world_size * (world_size + 1) // 2)
+        assert float((out_r3_1.float() - exp_r3).abs().max().item()) == 0.0
+        assert float((out_r3_2.float() - exp_r3 * 2).abs().max().item()) == 0.0
+
         # Concurrent multi-stream workspace reuse (#6)
         s_a = torch.npu.Stream(device=device)
         s_b = torch.npu.Stream(device=device)
@@ -1376,6 +1442,47 @@ def run_distributed_ccu_verification() -> None:
         assert w_can3 is not None
         with pytest.raises(TimeoutError, match="stage 0"):
             w_can3.synchronize()
+        dist.barrier()
+
+        # Launch 4 (R3): delayed producer from timed-out Launch 3 (epoch=3) arrives BEFORE Launch 4's own producer ->
+        # CCU must discard the stale epoch=3 commit without replaying its payload and time out cleanly on Launch 4!
+        can_dst.zero_()
+        torch.npu.synchronize()
+        dist.barrier()
+        if rank == 0:
+            # Simulate rank 0's late Launch-3 producer committing epoch=3 after Launch 3 already timed out
+            _ut_partial_cancel_put_kernel[(1, )](mb_can.stage_ctrl(0), 1, 3, RANK=rank, WORLD_SIZE=world_size,
+                                                 SLOT_BYTES=slot_bytes_c)
+        torch.npu.synchronize()
+        dist.barrier()
+        w_can4 = mb_can.prelaunch(0)  # no new producer on rank 0 -> stale epoch=3 must be rejected!
+        if rank != 0:
+            _ut_partial_cancel_put_kernel[(1, )](mb_can.stage_ctrl(0), 1, 4, RANK=rank, WORLD_SIZE=world_size,
+                                                 SLOT_BYTES=slot_bytes_c)
+        assert w_can4 is not None
+        with pytest.raises(TimeoutError, match="stage 0"):
+            w_can4.synchronize()
+        if rank == 1 % world_size:
+            assert float(can_dst[0 * 2 + 1].float().abs().max().item()) == 0.0, "late post-timeout commit replayed DMA!"
+        dist.barrier()
+
+        # Launch 5 (R3): arbitrary non-1 epoch=42 timeout (via expected_epoch=42) wakes consumer waiting on 42
+        rdy_obs42 = torch.zeros((world_size, ), dtype=torch.int64, device=device)
+        torch.npu.synchronize()
+        dist.barrier()
+        w_ep42 = mb_asym.prelaunch(0, expected_epoch=42)
+        if rank != 0:
+            _ut_chunked_put_producer_kernel[(1, )](mb_asym.stage_ctrl(0), asym_dst, asym_src, 42, RANK=rank,
+                                                   WORLD_SIZE=world_size, N_ELEMS=asym_n)
+            with torch.npu.stream(cons_stream):
+                _ut_wait_ready_probe_kernel[(1, )](mb_asym.stage_ready(0), rdy_obs42, 42, NUM_LINES=world_size,
+                                                   SKIP_LINE=rank)
+        assert w_ep42 is not None
+        with pytest.raises(TimeoutError, match="stage 0"):
+            w_ep42.synchronize()
+        cons_stream.synchronize()
+        if rank != 0:
+            assert int(rdy_obs42[0].item()) <= -42, f"expected <= -42 sentinel, got {int(rdy_obs42[0].item())}"
         dist.barrier()
 
         # 6d. Fused multi-substage double-buffered CCU DMA (stages_per_launch=2, publish_ready=False)

@@ -566,19 +566,14 @@ def _load_nd2nz(src, dst, cache, builder):
 def _load_dn2nz(src, dst, cache, builder):
     if cache is not None:
         raise ValueError("DN2NZ does not support l2_cache_ctrl")
-    if src.dtype != dst.dtype or src.dtype not in (float16, bfloat16, float32):
-        raise TypeError("DN2NZ requires matching float16, bfloat16 or float32 types")
-    if len(src.shape) != 4 or len(dst.shape) != 5:
-        raise ValueError("DN2NZ requires a rank-4 NCHW source and a rank-5 NC1HWC0 destination")
     for view in (src, dst):
         if None in view.shape or view.strides != _row_major_strides(view.shape):
             raise ValueError("DN2NZ requires static contiguous NCHW and NC1HWC0 views")
-    n, c, h, w = src.shape
-    c0 = 256 // src.dtype.primitive_bitwidth
-    c1 = (c + c0 - 1) // c0
-    _compatible_shape(dst.shape, (n, c1, h, w, c0), "DN2NZ")
-    if n > 4095 or h * w > 16384 or c1 * h * w > 65535:
-        raise ValueError("DN2NZ tile exceeds the hardware matrix count, spatial size or destination stride limit")
+    # HIVM verifies ranks, shapes and dtypes. Check the MTE2 field limits here.
+    if len(dst.shape) == 5:
+        n, c1, h, w, _ = dst.shape
+        if n > 4095 or h * w > 16384 or c1 * h * w > 65535:
+            raise ValueError("DN2NZ requires N <= 4095, H*W <= 16384 and C1*H*W <= 65535")
     builder.create_tla_dn2nz(src.handle, dst.handle)
 
 

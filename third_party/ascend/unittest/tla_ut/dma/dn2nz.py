@@ -58,9 +58,10 @@ def test_run(case):
     torch.testing.assert_close(y.cpu(), torch.nn.functional.pad(expected.flatten(), (16, 16), value=-1), rtol=0, atol=0)
 
 
-def test_fp8_rejected_by_dn2nz():
-    with pytest.raises(Exception, match="DN2NZ requires matching float16, bfloat16 or float32"):
+def test_fp8_rejected_by_dn2nz(capfd):
+    with pytest.raises(RuntimeError, match="verification failed"):
         compile_offline(dn2nz, {"X": "*fp8e4nv", "Y": "*fp8e4nv"}, {"C": 32, "W": 16, "C0": 32})
+    assert "hivm.hir.nchw2nc1hwc0" in capfd.readouterr().err
 
 
 @tla.jit
@@ -74,11 +75,15 @@ def invalid(X, SRC: tl.constexpr, DST: tl.constexpr, STRIDES: tl.constexpr, CACH
 @pytest.mark.parametrize("src,dst,strides,cache,message", [
     ((1, 127, 1, 128), (1, 8, 1, 128, 16), (32512, 256, 128, 1), None, "contiguous"),
     ((1, 64, 1, 128), (1, 4, 1, 128, 16), (65536, 1024, 128, 1), None, "contiguous"),
-    ((16, 16), (1, 1, 1, 16, 16), None, None, "rank-4"),
-    ((1, 17, 1, 16), (1, 1, 1, 16, 16), None, None, "destination shape"),
-    ((1, 16, 1, 16), (1, 1, 1, 16, 8), None, None, "destination shape"),
+    ((16, 16), (1, 1, 1, 16, 16), None, None, "rank-4 NCHW source"),
+    ((1, 17, 1, 16), (1, 1, 1, 16, 16), None, None, "destination C1 dimension"),
+    ((1, 16, 1, 16), (1, 1, 1, 16, 8), None, None, "destination C0 dimension"),
+    ((4096, 16, 1, 1), (4096, 1, 1, 1, 16), None, None, "N <= 4095"),
+    ((1, 16, 1, 16385), (1, 1, 1, 16385, 16), None, None, "H*W <= 16384"),
+    ((1, 64, 1, 16384), (1, 4, 1, 16384, 16), None, None, "C1*H*W <= 65535"),
     ((1, 16, 1, 16), (1, 1, 1, 16, 16), None, 1, "l2_cache_ctrl"),
 ])
-def test_invalid(src, dst, strides, cache, message):
-    with pytest.raises(Exception, match=message):
+def test_invalid(src, dst, strides, cache, message, capfd):
+    with pytest.raises(Exception) as exc:
         compile_offline(invalid, {"X": "*fp16"}, {"SRC": src, "DST": dst, "STRIDES": strides, "CACHE": cache})
+    assert message in str(exc.value) or message in capfd.readouterr().err

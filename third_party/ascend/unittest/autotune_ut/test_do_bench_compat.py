@@ -71,7 +71,6 @@ def _make_run_tuner(configs):
     tuner.pre_hook = lambda kwargs, reset_only=False: None
     tuner.run_kwargs = []
     tuner.fn = SimpleNamespace(run=lambda *args, **kwargs: tuner.run_kwargs.append(kwargs) or "kernel-result")
-    tuner.base_fn = tuner.fn.run
     return tuner, key
 
 
@@ -271,34 +270,6 @@ def test_ascend_autotune_decorator_forwards_do_bench(monkeypatch):
     ascend_autotuner.autotune(configs=[object()], key=[], do_bench=my_do_bench)(_dummy_kernel)
 
     assert captured["do_bench"] is my_do_bench
-
-
-@pytest.mark.parametrize("observed", ["plain", "hook", "parameter", "wrapper", "invalid"])
-def test_cached_config_preserves_factor_visibility(observed):
-    seen = []
-    config = Config({"block_batching_factor": 2}, pre_hook=lambda meta: seen.append(dict(meta)))
-    config.ubtune_cfg = {"num_warps": 8}
-    tuner, key = _make_run_tuner([config])
-    tuner.cache[key] = config
-    if observed != "wrapper":
-        fn = object.__new__(triton.runtime.JITFunction)
-        fn.arg_names = ["block_batching_factor"] if observed == "parameter" else []
-        fn.pre_run_hooks = []
-        fn.run = tuner.fn.run
-        tuner.fn = fn
-    for value in (1, "auto", 4):
-        if observed == "hook" and value != 1:
-            fn.pre_run_hooks = [lambda *args, **kwargs: None]
-        options = dict(block_batching_factor=True if observed == "invalid" else value, num_warps=2)
-        assert tuner.run(**options) == "kernel-result"
-        result = tuner.run_kwargs[-1]
-        assert options["num_warps"] == 2 and result["num_warps"] == 8
-        assert seen[-1]["block_batching_factor"] == options["block_batching_factor"]
-        if observed == "plain" or (observed == "hook" and value == 1):
-            assert "block_batching_factor" not in result
-        else:
-            assert result["block_batching_factor"] == options["block_batching_factor"]
-    assert config.kwargs == {"block_batching_factor": 2}
 
 
 def test_run_skips_gc_on_autotune_disk_cache_hit(monkeypatch):

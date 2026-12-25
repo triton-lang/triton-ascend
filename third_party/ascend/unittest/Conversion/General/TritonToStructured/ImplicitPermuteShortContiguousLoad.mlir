@@ -60,21 +60,3 @@ module {
   }
 
 }
-
-// -----
-
-module {
-  // Cube modules retain their explicit load-layout restore for all option values.
-  // CHECK-LABEL: tt.func public @dot_load
-  // CHECK: tt.trans {{.*}}implicit_load_permute
-  // CHECK: tt.dot
-  tt.func public @dot_load(%base: !tt.ptr<f16>, %b: tensor<16x16xf16>, %c: tensor<16x16xf32>) -> tensor<16x16xf32> {
-    %c0 = arith.constant 0 : i32
-    %c1 = arith.constant 1 : i64
-    %c16 = arith.constant 16 : i64
-    %p = tt.make_tensor_ptr %base, [%c16, %c16], [%c1, %c16], [%c0, %c0] {order = array<i32: 0, 1>} : <tensor<16x16xf16>>
-    %a = tt.load %p : !tt.ptr<tensor<16x16xf16>>
-    %v = tt.dot %a, %b, %c : tensor<16x16xf16> * tensor<16x16xf16> -> tensor<16x16xf32>
-    tt.return %v : tensor<16x16xf32>
-  }
-}

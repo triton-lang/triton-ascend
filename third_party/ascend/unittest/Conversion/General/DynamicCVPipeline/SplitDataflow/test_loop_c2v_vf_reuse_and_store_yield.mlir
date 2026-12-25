@@ -29,16 +29,16 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
       %empty = tensor.empty() {ssbuffer.block_id = 3 : i32, ssbuffer.core_type = "CUBE"} : tensor<256x256xf32>
       %alloc = memref.alloc() {ssbuffer.block_id = 3 : i32, ssbuffer.core_type = "CUBE"} : memref<256x256xf16>
       %t0 = bufferization.to_tensor %alloc {ssbuffer.block_id = 3 : i32, ssbuffer.core_type = "CUBE"} : memref<256x256xf16> to tensor<256x256xf16>
-      %cst = arith.constant {ssbuffer.block_id = 3 : i32, ssbuffer.core_type = "CUBE"} 0.000000e+00 : f16
-      %init = linalg.fill {ssbuffer.block_id = 3 : i32, ssbuffer.core_type = "CUBE"} ins(%cst : f16) outs(%empty : tensor<256x256xf32>) -> tensor<256x256xf32>
+      %cst = arith.constant {ssbuffer.block_id = 3 : i32, ssbuffer.core_type = "CUBE"} 0.000000e+00 : f32
+      %init = linalg.fill {ssbuffer.block_id = 3 : i32, ssbuffer.core_type = "CUBE"} ins(%cst : f32) outs(%empty : tensor<256x256xf32>) -> tensor<256x256xf32>
       %mat = linalg.matmul {input_precision = "ieee", ssbuffer.block_id = 3 : i32, ssbuffer.core_type = "CUBE"} ins(%t0, %t0 : tensor<256x256xf16>, tensor<256x256xf16>) outs(%init : tensor<256x256xf32>) -> tensor<256x256xf32>
 
-      %reinterpret_cast = memref.reinterpret_cast %arg1 to offset: [0], sizes: [256, 256], strides: [256, 1] {ssbuffer.block_id = 11 : i32, ssbuffer.core_type = "VECTOR"} : memref<256x256xf32> to memref<256x256xf32, strided<[256, 1], offset: ?>>
-      %subview = memref.subview %reinterpret_cast[0, 0] [256, 256] [1, 1] {ssbuffer.block_id = 11 : i32, ssbuffer.core_type = "VECTOR"} : memref<256x256xf32, strided<[256, 1], offset: ?>> to memref<256x256xf32, strided<[256, 1], offset: ?>>
+      %reinterpret_cast = memref.reinterpret_cast %arg1 to offset: [0], sizes: [256, 256], strides: [256, 1] {ssbuffer.block_id = 11 : i32, ssbuffer.core_type = "VECTOR"} : memref<256x256xf32> to memref<256x256xf32, strided<[256, 1], offset: 0>>
+      %subview = memref.subview %reinterpret_cast[0, 0] [256, 256] [1, 1] {ssbuffer.block_id = 11 : i32, ssbuffer.core_type = "VECTOR"} : memref<256x256xf32, strided<[256, 1], offset: 0>> to memref<256x256xf32, strided<[256, 1], offset: 0>>
       %add_a = arith.addf %mat, %acc_a {ssbuffer.block_id = 11 : i32, ssbuffer.core_type = "VECTOR"} : tensor<256x256xf32>
       %mul_a = arith.mulf %add_a, %scale {ssbuffer.block_id = 11 : i32, ssbuffer.core_type = "VECTOR"} : tensor<256x256xf32>
       %slice_a = tensor.extract_slice %mul_a[0, 0] [256, 256] [1, 1] {ssbuffer.block_id = 11 : i32, ssbuffer.core_type = "VECTOR"} : tensor<256x256xf32> to tensor<256x256xf32>
-      bufferization.materialize_in_destination %slice_a in writable %subview {ssbuffer.block_id = 11 : i32, ssbuffer.core_type = "VECTOR"} : (tensor<256x256xf32>, memref<256x256xf32, strided<[256, 1], offset: ?>>) -> ()
+      bufferization.materialize_in_destination %slice_a in writable %subview {ssbuffer.block_id = 11 : i32, ssbuffer.core_type = "VECTOR"} : (tensor<256x256xf32>, memref<256x256xf32, strided<[256, 1], offset: 0>>) -> ()
       scf.yield %add_a : tensor<256x256xf32>
     }
 
@@ -60,21 +60,21 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
       %empty_b = tensor.empty() {ssbuffer.block_id = 23 : i32, ssbuffer.core_type = "CUBE"} : tensor<256x256xf32>
       %alloc_b = memref.alloc() {ssbuffer.block_id = 23 : i32, ssbuffer.core_type = "CUBE"} : memref<256x256xf16>
       %t0_b = bufferization.to_tensor %alloc_b {ssbuffer.block_id = 23 : i32, ssbuffer.core_type = "CUBE"} : memref<256x256xf16> to tensor<256x256xf16>
-      %cst_b = arith.constant {ssbuffer.block_id = 23 : i32, ssbuffer.core_type = "CUBE"} 0.000000e+00 : f16
-      %init_b = linalg.fill {ssbuffer.block_id = 23 : i32, ssbuffer.core_type = "CUBE"} ins(%cst_b : f16) outs(%empty_b : tensor<256x256xf32>) -> tensor<256x256xf32>
+      %cst_b = arith.constant {ssbuffer.block_id = 23 : i32, ssbuffer.core_type = "CUBE"} 0.000000e+00 : f32
+      %init_b = linalg.fill {ssbuffer.block_id = 23 : i32, ssbuffer.core_type = "CUBE"} ins(%cst_b : f32) outs(%empty_b : tensor<256x256xf32>) -> tensor<256x256xf32>
       %mat_b = linalg.matmul {input_precision = "ieee", ssbuffer.block_id = 23 : i32, ssbuffer.core_type = "CUBE"} ins(%t0_b, %t0_b : tensor<256x256xf16>, tensor<256x256xf16>) outs(%init_b : tensor<256x256xf32>) -> tensor<256x256xf32>
 
-      %reinterpret_1 = memref.reinterpret_cast %arg1 to offset: [0], sizes: [256, 256], strides: [256, 1] {ssbuffer.block_id = 21 : i32, ssbuffer.core_type = "VECTOR"} : memref<256x256xf32> to memref<256x256xf32, strided<[256, 1], offset: ?>>
-      %subview_1 = memref.subview %reinterpret_1[0, 0] [256, 256] [1, 1] {ssbuffer.block_id = 21 : i32, ssbuffer.core_type = "VECTOR"} : memref<256x256xf32, strided<[256, 1], offset: ?>> to memref<256x256xf32, strided<[256, 1], offset: ?>>
-      %reinterpret_2 = memref.reinterpret_cast %arg2 to offset: [0], sizes: [256, 256], strides: [256, 1] {ssbuffer.block_id = 21 : i32, ssbuffer.core_type = "VECTOR"} : memref<256x256xf32> to memref<256x256xf32, strided<[256, 1], offset: ?>>
-      %subview_2 = memref.subview %reinterpret_2[0, 0] [256, 256] [1, 1] {ssbuffer.block_id = 21 : i32, ssbuffer.core_type = "VECTOR"} : memref<256x256xf32, strided<[256, 1], offset: ?>> to memref<256x256xf32, strided<[256, 1], offset: ?>>
+      %reinterpret_1 = memref.reinterpret_cast %arg1 to offset: [0], sizes: [256, 256], strides: [256, 1] {ssbuffer.block_id = 21 : i32, ssbuffer.core_type = "VECTOR"} : memref<256x256xf32> to memref<256x256xf32, strided<[256, 1], offset: 0>>
+      %subview_1 = memref.subview %reinterpret_1[0, 0] [256, 256] [1, 1] {ssbuffer.block_id = 21 : i32, ssbuffer.core_type = "VECTOR"} : memref<256x256xf32, strided<[256, 1], offset: 0>> to memref<256x256xf32, strided<[256, 1], offset: 0>>
+      %reinterpret_2 = memref.reinterpret_cast %arg2 to offset: [0], sizes: [256, 256], strides: [256, 1] {ssbuffer.block_id = 21 : i32, ssbuffer.core_type = "VECTOR"} : memref<256x256xf32> to memref<256x256xf32, strided<[256, 1], offset: 0>>
+      %subview_2 = memref.subview %reinterpret_2[0, 0] [256, 256] [1, 1] {ssbuffer.block_id = 21 : i32, ssbuffer.core_type = "VECTOR"} : memref<256x256xf32, strided<[256, 1], offset: 0>> to memref<256x256xf32, strided<[256, 1], offset: 0>>
       %add_b = arith.addf %mat_b, %acc_b {ssbuffer.block_id = 21 : i32, ssbuffer.core_type = "VECTOR"} : tensor<256x256xf32>
       %mul1 = arith.mulf %add_b, %scale1 {ssbuffer.block_id = 21 : i32, ssbuffer.core_type = "VECTOR"} : tensor<256x256xf32>
       %slice1 = tensor.extract_slice %mul1[0, 0] [256, 256] [1, 1] {ssbuffer.block_id = 21 : i32, ssbuffer.core_type = "VECTOR"} : tensor<256x256xf32> to tensor<256x256xf32>
-      bufferization.materialize_in_destination %slice1 in writable %subview_1 {ssbuffer.block_id = 21 : i32, ssbuffer.core_type = "VECTOR"} : (tensor<256x256xf32>, memref<256x256xf32, strided<[256, 1], offset: ?>>) -> ()
+      bufferization.materialize_in_destination %slice1 in writable %subview_1 {ssbuffer.block_id = 21 : i32, ssbuffer.core_type = "VECTOR"} : (tensor<256x256xf32>, memref<256x256xf32, strided<[256, 1], offset: 0>>) -> ()
       %mul2 = arith.mulf %add_b, %scale2 {ssbuffer.block_id = 21 : i32, ssbuffer.core_type = "VECTOR"} : tensor<256x256xf32>
       %slice2 = tensor.extract_slice %mul2[0, 0] [256, 256] [1, 1] {ssbuffer.block_id = 21 : i32, ssbuffer.core_type = "VECTOR"} : tensor<256x256xf32> to tensor<256x256xf32>
-      bufferization.materialize_in_destination %slice2 in writable %subview_2 {ssbuffer.block_id = 21 : i32, ssbuffer.core_type = "VECTOR"} : (tensor<256x256xf32>, memref<256x256xf32, strided<[256, 1], offset: ?>>) -> ()
+      bufferization.materialize_in_destination %slice2 in writable %subview_2 {ssbuffer.block_id = 21 : i32, ssbuffer.core_type = "VECTOR"} : (tensor<256x256xf32>, memref<256x256xf32, strided<[256, 1], offset: 0>>) -> ()
       scf.yield %add_b : tensor<256x256xf32>
     }
     return

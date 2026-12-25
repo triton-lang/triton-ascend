@@ -1,4 +1,4 @@
-// RUN: triton-opt --triton-to-linalg="named-ops=True" --split-input-file %s | FileCheck %s
+// RUN: triton-opt --triton-to-linalg="named-ops=true" --split-input-file %s | FileCheck %s
 
 // Folding sum(logits * one_hot) into the max_with_index value is only valid
 // when argmax cannot pick a masked lane and the comparison index is a unique

@@ -241,7 +241,7 @@ tt.func @atomic_add_cont_disc_i32(%arg0: !tt.ptr<i32>, %arg1: i32) {
 // CHECK: %[[VALUE:.*]] = tt.load %[[VALUE_PTRS]] : tensor<1x1x1x1x!tt.ptr<f32>>
 // CHECK-NOT: tt.addptr %arg1
 // CHECK: %[[OUTPUT_PTRS:.*]] = tt.splat %arg1 : !tt.ptr<f32> -> tensor<1x1x1x1x!tt.ptr<f32>>
-// CHECK: tt.atomic_rmw min, acq_rel, gpu, %[[OUTPUT_PTRS]], %[[VALUE]], %{{.*}} : (tensor<1x1x1x1x!tt.ptr<f32>>, tensor<1x1x1x1xf32>, tensor<1x1x1x1xi1>) -> tensor<1x1x1x1xf32>
+// CHECK: tt.atomic_rmw min, acq_rel, gpu, %[[OUTPUT_PTRS]], %[[VALUE]] : (tensor<1x1x1x1x!tt.ptr<f32>>, tensor<1x1x1x1xf32>) -> tensor<1x1x1x1xf32>
 // CHECK-NOT: tt.atomic_rmw umax
 tt.func @atomic_min_f32_splat_bitcast(%arg0: !tt.ptr<f32>, %arg1: !tt.ptr<f32>) {
   %c0_i32 = arith.constant 0 : i32
@@ -266,7 +266,7 @@ tt.func @atomic_min_f32_splat_bitcast(%arg0: !tt.ptr<f32>, %arg1: !tt.ptr<f32>) 
 // -----
 
 // CHECK-LABEL: tt.func @atomic_max_f32_scalar
-// CHECK: tt.atomic_rmw max, acq_rel, gpu, %arg1, %arg0, %{{.*}} : (!tt.ptr<f32>, f32, i1) -> f32
+// CHECK: tt.atomic_rmw max, acq_rel, gpu, %arg1, %arg0 : (!tt.ptr<f32>, f32) -> f32
 // CHECK-NOT: tt.atomic_rmw umin
 tt.func @atomic_max_f32_scalar(%arg0: f32, %arg1: !tt.ptr<f32>) {
   %c31_i32 = arith.constant 31 : i32

@@ -1,5 +1,5 @@
-// RUN: triton-opt --triton-to-linalg="named-ops=True compile-on-910-95=true" --split-input-file %s | FileCheck %s
-// RUN: triton-opt --triton-to-linalg="named-ops=True compile-on-910-95=false" --split-input-file %s | FileCheck %s
+// RUN: triton-opt --triton-to-linalg="named-ops=true compile-on-910-95=true" --split-input-file %s | FileCheck %s
+// RUN: triton-opt --triton-to-linalg="named-ops=true compile-on-910-95=false" --split-input-file %s | FileCheck %s
 
 // Without an FP16 input, decode FP8 to BF16 before expanding its E8M0 scale.
 // CHECK-LABEL: func.func @fp8_bf16

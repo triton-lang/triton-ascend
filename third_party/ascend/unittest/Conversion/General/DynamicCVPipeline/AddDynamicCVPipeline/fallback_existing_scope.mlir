@@ -1,4 +1,4 @@
-// RUN: triton-opt '--add_dynamic_cv_pipeline=compile-on-910-95=True' %s | FileCheck %s
+// RUN: triton-opt '--add_dynamic_cv_pipeline=compile-on-910-95=true' %s | FileCheck %s
 
 // CHECK-LABEL: module attributes {triton_ascend.dynamic_cv_pipeline.rc = 2 : i32}
 module {

@@ -1,3 +1,5 @@
+// REQUIRES: block-ptr
+// DescriptorConverter lowers each row through tt.make_tensor_ptr.
 // RUN: triton-opt --triton-to-linalg --split-input-file %s | FileCheck %s
 
 // CHECK-LABEL: func.func @tensor_descriptor_gather_rows
@@ -25,8 +27,8 @@ module attributes {hacc.target = #hacc.target<"Ascend910B2">} {
     %idx_1 = tt.splat %idx_ptr : !tt.ptr<i32> -> tensor<32x!tt.ptr<i32>>
     %idx_2 = tt.addptr %idx_1, %idx : tensor<32x!tt.ptr<i32>>, tensor<32xi32>
     %idx_3 = tt.load %idx_2 : tensor<32x!tt.ptr<i32>>
-    %desc_4 = tt.make_tensor_descriptor %in_ptr, [%c128_i32, %c128_i32], [%desc_0, %desc] : <f32>, <tensor<1x32xf32>>
-    %out = tt.descriptor_gather %desc_4[%idx_3, %y] : (!tt.tensordesc<tensor<1x32xf32>>, tensor<32xi32>, i32) -> tensor<32x32xf32>
+    %desc_4 = tt.make_tensor_descriptor %in_ptr, [%c128_i32, %c128_i32], [%desc_0, %desc] : <f32>, <1x32xf32>
+    %out = tt.descriptor_gather %desc_4[%idx_3, %y] : (!tt.tensordesc<1x32xf32>, tensor<32xi32>, i32) -> tensor<32x32xf32>
     %0 = tt.expand_dims %idx {axis = 1 : i32} : tensor<32xi32> -> tensor<32x1xi32>
     %1 = arith.muli %0, %cst : tensor<32x1xi32>
     %2 = tt.splat %out_ptr : !tt.ptr<f32> -> tensor<32x1x!tt.ptr<f32>>

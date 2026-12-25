@@ -1,4 +1,4 @@
-// RUN: triton-opt --triton-to-linalg="named-ops=True" --split-input-file %s | FileCheck %s
+// RUN: triton-opt --triton-to-linalg="named-ops=true" --split-input-file %s | FileCheck %s
 
 // Packed FP4 has two logical K elements per byte. M and N intentionally differ.
 // CHECK-LABEL: func.func @fp4_missing_lhs

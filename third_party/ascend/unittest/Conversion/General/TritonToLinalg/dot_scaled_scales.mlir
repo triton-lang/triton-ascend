@@ -1,5 +1,5 @@
-// RUN: triton-opt --triton-to-linalg="named-ops=True compile-on-910-95=true" --split-input-file %s | FileCheck %s
-// RUN: triton-opt --triton-to-linalg="named-ops=True compile-on-910-95=false" --split-input-file %s | FileCheck %s
+// RUN: triton-opt --triton-to-linalg="named-ops=true compile-on-910-95=true" --split-input-file %s | FileCheck %s
+// RUN: triton-opt --triton-to-linalg="named-ops=true compile-on-910-95=false" --split-input-file %s | FileCheck %s
 
 // CHECK-LABEL: func.func @e8m0_boundaries
 // E8M0 code 0 is the BF16 subnormal 2^-127 (bits 64).

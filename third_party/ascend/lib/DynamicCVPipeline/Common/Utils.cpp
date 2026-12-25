@@ -36,8 +36,6 @@
 #include "ascend/include/DynamicCVPipeline/Common/Utils.h"
 #include "ascend/include/DynamicCVPipeline/PlanComputeBlock/Common.h"
 
-#include "bishengir/Dialect/Annotation/IR/Annotation.h"
-#include "bishengir/Dialect/HACC/Utils/Utils.h"
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
 #include "bishengir/Dialect/Scope/IR/Scope.h"
 
@@ -116,14 +114,6 @@ void setFallbackAttr(ModuleOp module, int errorCode) {
   OpBuilder builder(module.getContext());
   module->setAttr(CVPipeline::ERRCODE_ATTR,
                   builder.getI32IntegerAttr(errorCode));
-}
-
-bool usesLegacyLoadPipeline(Operation *op) {
-  auto module = dyn_cast<ModuleOp>(op);
-  if (!module) {
-    module = op->getParentOfType<ModuleOp>();
-  }
-  return module && module->hasAttr(kLegacyLoadPipeline);
 }
 
 bool hasFallbackAttr(ModuleOp module) {
@@ -295,12 +285,9 @@ static CoreType getCoreTypeOfSimpleOpOrCfImpl(Operation *op) {
   CoreType coreType = CoreType::UNDETERMINED;
   Operation *failingOp = nullptr;
 
-  const bool legacy = usesLegacyLoadPipeline(op);
-  // Recurse through control flow, but keep packed scopes atomic: they do
-  // implement RegionBranchOpInterface, yet only their shell is classified.
+  // we need to skip sub-op of non-cf ops with regions, hence preorder here
   op->walk<WalkOrder::PreOrder>([&](Operation *subOp) -> WalkResult {
-    if ((llvm::isa<RegionBranchOpInterface>(subOp) &&
-         (legacy || !llvm::isa<scope::ScopeOp>(subOp))) ||
+    if (llvm::isa<RegionBranchOpInterface>(subOp) ||
         subOp->hasTrait<OpTrait::IsTerminator>()) {
       return WalkResult::advance();
     }

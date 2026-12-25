@@ -87,8 +87,6 @@ def triton_kernel(in_ptr0, in_ptr1, out_ptr0, out_ptr1, x0_numel, r1_numel: tl.c
             tl.store(out_ptr1 + r1, tmp5[None, :], None)
 
 
-@pytest.mark.skipif(triton.runtime.driver.active.get_current_target().arch.startswith(('Ascend950', 'Ascend910_95')),
-                    reason="1221 sync leftover: A5 hfusion.reduce_with_index only supports a rank-1 source")
 @pytest.mark.parametrize('param_list', [
     ['float32', (16, 65), 1, 16, 65, 16],
 ])

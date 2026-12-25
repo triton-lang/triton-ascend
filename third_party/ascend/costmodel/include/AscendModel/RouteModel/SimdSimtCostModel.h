@@ -67,6 +67,7 @@ struct SimdSimtCostModelOptions {
   /// Optional route-neutral module for logical loop-bound expressions.
   /// Candidate costs still use the prepared module passed to analysis.
   mlir::ModuleOp loopWorkloadModule;
+  std::vector<int64_t> logicalProgramGrid;
   /// Selects the provisional off/on completion formula. The backend must
   /// confirm that a requested DynamicCV transformation actually completed.
   bool dynamicCVPipelineRequested = false;

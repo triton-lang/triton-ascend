@@ -97,65 +97,91 @@ static std::optional<int64_t> signedUpperBound(Value value,
   return left ? left : right;
 }
 
-static Operation *stripIntegerCastDefinition(Value value) {
-  Operation *definition = value.getDefiningOp();
-  for (unsigned depth = 0; definition && depth < 8; ++depth) {
-    const llvm::StringRef name = definition->getName().getStringRef();
-    if ((name == "arith.index_cast" || name == "arith.extsi" ||
-         name == "arith.extui" || name == "arith.trunci") &&
-        definition->getNumOperands() == 1) {
-      definition = definition->getOperand(0).getDefiningOp();
-      continue;
+// Endpoints are attainable because each varying PID axis occurs at most
+// once across the three bounds. Reject correlated terms instead of combining
+// incompatible extrema. Arithmetic must fit the original signed SSA width.
+struct GridRange {
+  int64_t lo, hi;
+};
+
+struct GridBounds {
+  ArrayRef<int64_t> grid;
+  unsigned varyingAxes = 0;
+  bool usesGrid = false;
+
+  std::optional<GridRange> evaluate(const Json &expr) {
+    auto *obj = expr.getAsObject();
+    if (!obj)
+      return std::nullopt;
+    auto op = obj->getString("op");
+    if (auto c = constantValue(expr))
+      return GridRange{*c, *c};
+    if (op == "pid" || op == "num_programs") {
+      auto axis = obj->getInteger("axis");
+      if (!axis || *axis < 0 || static_cast<size_t>(*axis) >= grid.size())
+        return std::nullopt;
+      int64_t n = grid[*axis];
+      if (n <= 0 || n > INT32_MAX)
+        return std::nullopt;
+      usesGrid = true;
+      if (op == "num_programs")
+        return GridRange{n, n};
+      unsigned mask = 1u << *axis;
+      if (varyingAxes & mask)
+        return std::nullopt;
+      if (n > 1)
+        varyingAxes |= mask;
+      return GridRange{0, n - 1};
     }
-    break;
+    auto *args = obj->getArray("args");
+    if (!args || args->empty() || args->size() > 2)
+      return std::nullopt;
+    auto a = evaluate((*args)[0]);
+    if (!a)
+      return std::nullopt;
+    auto checked = [&](__int128 lo, __int128 hi) -> std::optional<GridRange> {
+      auto width = obj->getInteger("bits").value_or(0);
+      if (width < 1 || width > 64)
+        return std::nullopt;
+      __int128 limit = __int128{1} << (width - 1);
+      if (lo < -limit || hi >= limit)
+        return std::nullopt;
+      return GridRange{static_cast<int64_t>(lo), static_cast<int64_t>(hi)};
+    };
+    if (args->size() == 1) {
+      if (op == "arith.extsi" || op == "arith.index_cast" ||
+          op == "arith.trunci" ||
+          (a->lo >= 0 && (op == "arith.extui" || op == "arith.index_castui")))
+        return checked(a->lo, a->hi);
+      return std::nullopt;
+    }
+    auto b = evaluate((*args)[1]);
+    if (!b)
+      return std::nullopt;
+    const __int128 lo = a->lo, hi = a->hi;
+    if (op == "arith.addi")
+      return checked(lo + b->lo, hi + b->hi);
+    if (op == "arith.subi")
+      return checked(lo - b->hi, hi - b->lo);
+    if (op == "arith.muli") {
+      auto bounds =
+          std::minmax({lo * b->lo, lo * b->hi, hi * b->lo, hi * b->hi});
+      return checked(bounds.first, bounds.second);
+    }
+    if (op == "arith.minsi")
+      return GridRange{std::min(a->lo, b->lo), std::min(a->hi, b->hi)};
+    if (op == "arith.maxsi")
+      return GridRange{std::max(a->lo, b->lo), std::max(a->hi, b->hi)};
+    if (b->lo != b->hi || b->lo <= 0)
+      return std::nullopt;
+    if (op == "arith.divsi" || (op == "arith.divui" && lo >= 0))
+      return checked(lo / b->lo, hi / b->lo);
+    if (op == "arith.ceildivsi" || (op == "arith.ceildivui" && lo >= 0))
+      return checked(lo / b->lo + (lo % b->lo > 0),
+                     hi / b->lo + (hi % b->lo > 0));
+    return std::nullopt;
   }
-  return definition;
-}
-
-static bool dependsOnProgramQuery(Value value, llvm::StringRef query,
-                                  unsigned depth = 0) {
-  if (auto argument = dyn_cast<BlockArgument>(value)) {
-    Operation *parent = argument.getOwner()->getParentOp();
-    if (parent && parent->getName().getStringRef() == "scf.for" &&
-        argument.getArgNumber() == 0 && parent->getNumOperands() >= 1 &&
-        depth < 8)
-      return dependsOnProgramQuery(parent->getOperand(0), query, depth + 1);
-    return false;
-  }
-  Operation *definition = stripIntegerCastDefinition(value);
-  if (!definition || depth >= 8)
-    return false;
-  if (definition->getName().getStringRef() == query)
-    return true;
-  const llvm::StringRef name = definition->getName().getStringRef();
-  if (name != "arith.remsi" && name != "arith.remui" && name != "arith.addi" &&
-      name != "arith.subi" && name != "arith.muli" && name != "arith.divsi" &&
-      name != "arith.divui" && name != "arith.ceildivsi" &&
-      name != "arith.ceildivui" && name != "arith.minsi" &&
-      name != "arith.minui" && name != "arith.maxsi" && name != "arith.maxui")
-    return false;
-  return llvm::any_of(definition->getOperands(), [&](Value operand) {
-    return dependsOnProgramQuery(operand, query, depth + 1);
-  });
-}
-
-static std::optional<int64_t>
-gridStrideTripCount(Operation *loop, int64_t logicalProgramCountHint) {
-  if (!loop || loop->getName().getStringRef() != "scf.for" ||
-      loop->getNumOperands() < 3 || logicalProgramCountHint <= 0)
-    return std::nullopt;
-  const auto upper = integerConstant(loop->getOperand(1));
-  if (!upper)
-    return std::nullopt;
-  if (*upper <= 0)
-    return int64_t{0};
-  if (!dependsOnProgramQuery(loop->getOperand(0), "tt.get_program_id") ||
-      !dependsOnProgramQuery(loop->getOperand(2), "tt.get_num_programs"))
-    return std::nullopt;
-  const uint64_t extent = static_cast<uint64_t>(*upper);
-  const uint64_t programs = static_cast<uint64_t>(logicalProgramCountHint);
-  return static_cast<int64_t>(extent / programs + (extent % programs != 0));
-}
+};
 
 static std::optional<int64_t> tripCountFromBounds(int64_t lower, int64_t upper,
                                                   int64_t step) {
@@ -284,12 +310,14 @@ private:
         return constant(attr.getValue().getSExtValue(), width);
       return unknown("unsupported constant", width);
     }
-    if (name == "tt.get_program_id") {
-      auto axis = op->getAttrOfType<IntegerAttr>("axis");
-      if (axis && axis.getInt() >= 0 && axis.getInt() <= 2)
-        return Object{{"op", "pid"}, {"bits", width}, {"axis", axis.getInt()}};
-      return unknown("unsupported program-id axis", width);
-    }
+    if (auto pid = dyn_cast<triton::GetProgramIdOp>(op))
+      return Object{{"op", "pid"},
+                    {"bits", width},
+                    {"axis", static_cast<int64_t>(pid.getAxis())}};
+    if (auto num = dyn_cast<triton::GetNumProgramsOp>(op))
+      return Object{{"op", "num_programs"},
+                    {"bits", width},
+                    {"axis", static_cast<int64_t>(num.getAxis())}};
     if (auto flags = op->getAttr("overflowFlags")) {
       std::string text;
       llvm::raw_string_ostream os(text);
@@ -390,7 +418,8 @@ private:
 } // namespace
 
 LoopTripCountInfo mlir::ascend::analyzeLoopTripCount(
-    Operation *loop, int64_t logicalProgramCountHint, llvm::StringRef loopId) {
+    Operation *loop, int64_t logicalProgramCountHint, llvm::StringRef loopId,
+    ArrayRef<int64_t> grid) {
   LoopTripCountInfo info;
   info.loopId = loopId.str();
   info.operation = loop;
@@ -418,14 +447,24 @@ LoopTripCountInfo mlir::ascend::analyzeLoopTripCount(
     if (lowerConstant && upperConstant && stepConstant)
       info.constantTripCount =
           tripCountFromBounds(*lowerConstant, *upperConstant, *stepConstant);
-    if (!info.constantTripCount) {
+    // Legacy scalar hints describe only a one-dimensional launch.
+    if (!info.constantTripCount && !loop->hasAttr("ta.auto_blockify_v1.loop") &&
+        (!grid.empty() || logicalProgramCountHint > 0)) {
+      GridBounds bounds{
+          grid.empty() ? ArrayRef<int64_t>(&logicalProgramCountHint, 1) : grid};
+      auto lb = bounds.evaluate(lower);
+      auto ub = bounds.evaluate(upper);
+      auto stride = bounds.evaluate(step);
+      if (lb && ub && stride && bounds.usesGrid)
+        info.gridStrideTripCount =
+            tripCountFromBounds(lb->lo, ub->hi, stride->lo);
+    }
+    if (!info.constantTripCount && !info.gridStrideTripCount) {
       const auto upperBound = signedUpperBound(loop->getOperand(1));
       if (lowerConstant && upperBound && stepConstant)
         info.upperBoundTripCount =
             tripCountFromBounds(*lowerConstant, *upperBound, *stepConstant);
     }
-    info.gridStrideTripCount =
-        gridStrideTripCount(loop, logicalProgramCountHint);
     trip = node("trip_count", 64, Array{lower, upper, step});
     if (stepConstant && *stepConstant <= 0)
       trip = extractor.unknown("non-positive loop step", 64);
@@ -466,7 +505,7 @@ LoopTripCountInfo mlir::ascend::analyzeLoopTripCount(
     workloadKind = "proven_upper_bound";
   } else if (info.gridStrideTripCount) {
     info.workloadTripCount = *info.gridStrideTripCount;
-    workloadKind = "grid_stride_hint";
+    workloadKind = grid.empty() ? "grid_stride_hint" : "logical_grid_max";
   } else {
     info.workloadUsesFallback = true;
   }
@@ -521,9 +560,8 @@ LoopTripCountInfo mlir::ascend::analyzeLoopTripCount(
   return info;
 }
 
-std::vector<LoopTripCountInfo>
-mlir::ascend::analyzeLoopTripCountInfos(ModuleOp module,
-                                        int64_t logicalProgramCountHint) {
+std::vector<LoopTripCountInfo> mlir::ascend::analyzeLoopTripCountInfos(
+    ModuleOp module, int64_t logicalProgramCountHint, ArrayRef<int64_t> grid) {
   std::vector<LoopTripCountInfo> result;
   module.walk<WalkOrder::PreOrder>([&](Operation *function) {
     auto functionName = function->getName().getStringRef();
@@ -542,7 +580,7 @@ mlir::ascend::analyzeLoopTripCountInfos(ModuleOp module,
           (llvm::Twine(symbol.getValue()) + "/loop" + llvm::Twine(index++))
               .str();
       result.push_back(
-          analyzeLoopTripCount(loop, logicalProgramCountHint, loopId));
+          analyzeLoopTripCount(loop, logicalProgramCountHint, loopId, grid));
     });
   });
   return result;

@@ -90,9 +90,9 @@ struct SimdSimtCostModelOptions {
   /// Largest factor accepted by the outlined local-scope backend contract.
   int64_t maximumScopeSuperblockFactor = 4;
   /// Optional runtime launch count.
-  int64_t logicalProgramCountHint = 0;
+  int64_t logicalProgramCount = 0;
   /// Launch count before AutoBlockify V1 row coalescing.
-  int64_t sourceLogicalProgramCountHint = 0;
+  int64_t sourceLogicalProgramCount = 0;
   int64_t physicalVectorCoreCountHint = 0;
   int64_t physicalAiCoreCountHint = 0;
   /// Backend CV payload partition capability; one when binding is disabled.
@@ -118,8 +118,8 @@ struct SimdSimtCostReport {
   std::string microbenchmarkProfileContentSha256;
   std::string scoreUnit;
   int64_t kernelArgumentCount = 0;
-  int64_t logicalProgramCountHint = 0;
-  int64_t sourceLogicalProgramCountHint = 0;
+  int64_t logicalProgramCount = 0;
+  int64_t sourceLogicalProgramCount = 0;
   /// Compiler-derived Stage resources before the one-time route envelope.
   SimdSimtCandidateScores candidateCosts;
   SimdSimtCandidateScores candidateElapsedCosts;

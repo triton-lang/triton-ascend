@@ -54,7 +54,6 @@ struct CycleDfs {
     const MemoryDependenceGraph &memGraph;
     ComputeBlockIdManager &bm;
     Block *block;
-    void clear() { visited.clear(); }
     bool operator()(Operation *cur);
     bool dfs(Operation *cur) { return (*this)(cur); };
     CycleDfs(Block *block, const MemoryDependenceGraph &memGraph, llvm::DenseSet<mlir::Operation *> &okSet,
@@ -128,7 +127,9 @@ bool willCreateCycle(llvm::ArrayRef<Operation *> opsToUnify, const MemoryDepende
         bm.updateBlockId(op, targetBlockId);
     }
 
-    // Initialize DFS detector
+    // The graph, block ids and okSet stay fixed for this reachability query.
+    // Keep visited across roots so shared dependency subgraphs are walked once.
+    // A new detector is constructed for each willCreateCycle invocation.
     CycleDfs dfs(block, memGraph, okSet, bm);
     bool hasCycle = false;
 
@@ -147,7 +148,6 @@ bool willCreateCycle(llvm::ArrayRef<Operation *> opsToUnify, const MemoryDepende
             }
             int userBlockId = bm.getBlockIdByOp(userInBlock);
             if (userBlockId == -1) {
-                dfs.clear();
                 if (dfs(userInBlock)) {
                     hasCycle = true;
                     break;
@@ -156,7 +156,6 @@ bool willCreateCycle(llvm::ArrayRef<Operation *> opsToUnify, const MemoryDepende
                 LOG_DEBUG("userInBlock: " << *userInBlock);
                 LOG_DEBUG("okOp: " << *okOp);
                 for (auto *userOp : bm.getOpsByBlockId(userBlockId)) {
-                    dfs.clear();
                     LOG_DEBUG("userOp: " << *userOp);
                     if (dfs(userOp)) {
                         hasCycle = true;

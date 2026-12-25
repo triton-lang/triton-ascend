@@ -1165,6 +1165,155 @@ def test_ccu_program_builder_and_mailbox_layout():
                     ccu.ccu_reduce_scatter_tensor(out_s, b_s)
         assert r7_who in ([], [0, 1]) and r7_dsts == [ord_slices[1].data_ptr(), ord_slices[0].data_ptr()]
 
+    # (h) Round-8 mailbox handshake, non-destructive expired rejection, direct chunked pending desc & cyclic epochs
+    from importlib import import_module
+
+    coll_mod = import_module(".collectives", ccu.__name__)
+    sing_view = torch.arange(4, dtype=torch.float16)[::4]
+    assert sing_view.is_contiguous() and sing_view.stride() == (4, )
+    sing_u8 = coll_mod._flat_u8_view(sing_view)
+    assert sing_u8.dtype == torch.uint8 and sing_u8.shape == (2, ) and sing_u8.data_ptr() == sing_view.data_ptr()
+
+    # CPU-only (Gloo) parent subgroup must skip NPU all_reduce probe and fall through to HCCL new_group fallback
+    class _FallbackBranch(Exception):
+        pass
+
+    gloo_ar_called = False
+
+    def _forbid_ar(*_a, **_kw):
+        nonlocal gloo_ar_called
+        gloo_ar_called = True
+
+    def _expect_hccl_ng(ranks=None, backend=None, pg_options=None, use_local_synchronization=False):
+        assert backend == "hccl" and use_local_synchronization is True
+        raise _FallbackBranch("hccl_fallback_reached")
+
+    class _CpuOnlyPg:
+
+        def _get_backend(self, dev):
+            raise RuntimeError(f"No backend type associated with device type {dev}")
+
+    with patch.object(dist, "is_initialized", return_value=True), patch.object(
+            dist, "get_rank", return_value=0), patch.object(dist, "get_world_size", return_value=2), patch.object(
+                dist, "get_process_group_ranks",
+                return_value=[0, 1]), patch.object(dist, "all_reduce", side_effect=_forbid_ar), patch.object(
+                    dist, "new_group", side_effect=_expect_hccl_ng), patch.object(torch.npu, "current_device",
+                                                                                  return_value=0):
+        with pytest.raises(_FallbackBranch, match="hccl_fallback_reached"):
+            ccu.CcuContext(_CpuOnlyPg())
+    assert not gloo_ar_called
+
+    class _R8Sched(list):
+
+        def __init__(self, seq):
+            super().__init__(seq)
+            self.trigger = None
+            self.action = None
+
+        def __getitem__(self, pc):
+            op = super().__getitem__(pc)
+            if self.action is not None and (op[0], op[-1]) == self.trigger:
+                fn, self.action = self.action, None
+                fn()
+            return op
+
+    for chk_r8 in (1, 2):
+        r8_ctx = _MockMailboxCtx(world_size=2)
+        if chk_r8 == 1:
+            ccu.CcuPipelinedMailbox._register_sidecar_kernel(r8_ctx, 1, 72, 136, True, True, 1, True, 1, False, False,
+                                                             2, track_peer_status=True)
+            r8_pfx = [100_000, 200_000, 1, 2, 300_000, 3, 400_000, 4]
+        else:
+            ccu.CcuPipelinedMailbox._register_chunked_kernel(r8_ctx, 2, True, True, 1, 2, track_peer_status=True)
+            r8_pfx = [100_000, 200_000, 1, 400_000, 300_000, 3]
+        r8_ops = _R8Sched(r8_ctx.ext.ops)
+        r8_sz = 16 * chk_r8
+
+        def _r8_new_mem() -> dict[int, int]:
+            return {
+                500_000 + mb_mod._ERR_GEN_BYTE_OFF: mask64,
+                600_000: 800_000,
+                600_008: 7,
+                100_000 + 4 * 8: (1 << 32) | 72,
+                100_000 + 6 * 8: chk_r8 if chk_r8 > 1 else 0,
+            }
+
+        def _r8_pub_direct(m: dict[int, int], off_b: int, sz_b: int) -> None:
+            if chk_r8 == 1:
+                m[100_000 + 8 * 8] = off_b
+                m[100_000 + 9 * 8] = off_b
+                m[100_000 + 10 * 8] = sz_b
+                m[100_000 + 11 * 8] = (-2) & mask64
+            else:
+                m[100_000 + 8 * 8] = (-1 - off_b) & mask64
+                m[100_000 + 9 * 8] = off_b
+                m[100_000 + 10 * 8] = sz_b // 2
+                m[100_000 + 11 * 8] = sz_b - sz_b // 2
+
+        def _r8_wake(m: dict[int, int], ep_v: int) -> None:
+            m[100_000 + 72 * 8] = ep_v
+            if chk_r8 == 1:
+                if mb_mod._u64_to_i64(m.get(100_000 + 11 * 8, 0)) == -2:
+                    m[100_000 + 11 * 8] = ep_v
+            else:
+                p_src = mb_mod._u64_to_i64(m.get(100_000 + 8 * 8, 0))
+                if p_src < 0:
+                    m[100_000 + 8 * 8] = (-1 - p_src) & mask64
+                    m[100_000 + 80 * 8] = ep_v
+            m[100_000] = 1
+            m[100_000 + 1 * 8] = ep_v
+            m[100_000 + 2 * 8] = (-ep_v) & mask64
+
+        def _r8_run(m: dict[int, int], seq_i: int, exp_i: int | None = None) -> tuple[int, int, int]:
+            if exp_i is not None:
+                m[100_000 + 135 * 8] = (-exp_i) & mask64
+            ka = r8_pfx + [500_000, 5, 600_000, seq_i * 64, (seq_i + 32) * 64, 700_000]
+            ws_r8 = _run_ccu_ops(r8_ops, ka, m)
+            assert r8_ops.action is None
+            pay_r8 = sum(n for _, d, n in ws_r8 if 300_000 <= d < 300_512)
+            return m[700_000], mb_mod._u64_to_i64(m.get(400_000, 0)), pay_r8
+
+        # Concurrent producer committing during expired wakeup/descriptor rejection must not lose wakeup or payload
+        for trig_lbl in (("l2rj_s_0", "l2rjz_s_0") if chk_r8 == 1 else ("chk_l2rj", "chk_l2rjz")):
+            m_c = _r8_new_mem()
+            assert _r8_run(m_c, 0, 1) == (2, -1, 0)
+            _r8_pub_direct(m_c, 128, r8_sz)
+            _r8_wake(m_c, 1)
+            r8_ops.trigger = ("if_begin", trig_lbl)
+            r8_ops.action = lambda m=m_c, sz=r8_sz: (_r8_pub_direct(m, 0, sz), _r8_wake(m, 2))
+            assert _r8_run(m_c, 1, 2) == (0, 2, r8_sz)
+
+        # README ready-before-descriptor ordering while old wakeup flag remains set
+        m_rm = _r8_new_mem()
+        assert _r8_run(m_rm, 0, 1) == (2, -1, 0)
+        _r8_pub_direct(m_rm, 128, r8_sz)
+        _r8_wake(m_rm, 1)
+        m_rm[100_000 + 72 * 8] = 2
+        r8_ops.trigger = ("dowhile_end", "l2s_s_0" if chk_r8 == 1 else "chk_l2s")
+        r8_ops.action = lambda m=m_rm, sz=r8_sz: (_r8_pub_direct(m, 0, sz), _r8_wake(m, 2))
+        assert _r8_run(m_rm, 1, 2) == (0, 2, r8_sz)
+
+        # Direct chunked/ordinary pending descriptor after late commit + explicit expected_epoch + cyclic global epochs
+        m_dc = _r8_new_mem()
+        assert _r8_run(m_dc, 0, 1) == (2, -1, 0)
+        _r8_pub_direct(m_dc, 128, r8_sz)
+        _r8_wake(m_dc, 1)
+        _r8_pub_direct(m_dc, 0, r8_sz)
+        _r8_wake(m_dc, 2)
+        assert _r8_run(m_dc, 1, 2) == (0, 2, r8_sz)
+        _r8_pub_direct(m_dc, 0, r8_sz)
+        _r8_wake(m_dc, 3)
+        assert _r8_run(m_dc, 2, 5) == (2, -5, 0)
+
+        m_cy = _r8_new_mem()
+        _r8_pub_direct(m_cy, 0, r8_sz)
+        _r8_wake(m_cy, 1)
+        assert _r8_run(m_cy, 0) == (0, 1, r8_sz)
+        assert _r8_run(m_cy, 2) == (2, -3, 0)
+        _r8_pub_direct(m_cy, 128, r8_sz)
+        _r8_wake(m_cy, 3)
+        assert _r8_run(m_cy, 4, 5) == (2, -5, 0)
+
 
 def test_ccu_torch_custom_ops_meta_shapes():
     """Verify torch.ops.triton_ccu custom op meta/FakeTensor shape & world_size validation."""
@@ -1354,12 +1503,30 @@ def _ut_wait_ready_probe_kernel(
     epoch,
     NUM_LINES: tl.constexpr,
     SKIP_LINE: tl.constexpr = -1,
+    AS_UINT32: tl.constexpr = False,
 ):
-    """Poll ccu_wait_slot_ready across lines and record observed ready / error-sentinel values."""
+    """Poll ccu_wait_slot_ready across lines (optionally via unsigned tl.uint32 epoch) and record ready values."""
+    ep_arg = (epoch + tl.zeros((), dtype=tl.int64)).to(tl.uint32) if AS_UINT32 else epoch
     for line in tl.static_range(0, NUM_LINES):
         if line != SKIP_LINE:
-            rdy = ccu.ccu_wait_slot_ready(ready_ptr, line, 0, epoch, 1)
+            rdy = ccu.ccu_wait_slot_ready(ready_ptr, line, 0, ep_arg, 1)
             tl.store(out_rdy_ptr + line, rdy)
+
+
+@triton.jit(do_not_specialize=["epoch", "src_byte_off", "dst_byte_off", "nbytes"])
+def _ut_readme_direct_producer_kernel(
+    ctrl_ptr,
+    epoch,
+    src_byte_off,
+    dst_byte_off,
+    nbytes,
+    N_PEERS: tl.constexpr,
+):
+    """Publish ready BEFORE direct ccu_publish_slice_desc and wake via ccu_wakeup_stage (README pattern)."""
+    ccu.ccu_publish_ready_value(ctrl_ptr, 0, epoch)
+    for pi in tl.static_range(0, N_PEERS):
+        ccu.ccu_publish_slice_desc(ctrl_ptr, pi, src_byte_off, dst_byte_off, nbytes)
+    ccu.ccu_wakeup_stage(ctrl_ptr)
 
 
 @triton.jit(do_not_specialize=["epoch"])
@@ -1583,6 +1750,18 @@ def run_distributed_ccu_verification() -> None:
         ccu.ccu_all_to_all_v_gm(canary[:cap_rows], send_buf, oob_desc)
         torch.npu.synchronize()
         assert float((canary.float() + 9.0).abs().max().item()) == 0.0, "OOB local descriptor overwrote output"
+
+        # Strided singleton contiguous view (`shape=(1,), stride=(4,)`) in ccu_all_to_all_v_gm self-copy (R8 P2-6)
+        sing_src_base = torch.full((4, ), float(rank + 17), dtype=torch.float16, device=device)
+        sing_dst_base = torch.zeros((4, ), dtype=torch.float16, device=device)
+        sing_src_v = sing_src_base[::4]
+        sing_dst_v = sing_dst_base[::4]
+        assert sing_src_v.is_contiguous() and sing_src_v.stride() == (4, )
+        sing_desc = torch.zeros((3, world_size), dtype=torch.int64, device=device)
+        sing_desc[2, rank] = 2
+        ccu.ccu_all_to_all_v_gm(sing_dst_v, sing_src_v, sing_desc)
+        torch.npu.synchronize()
+        assert float(sing_dst_v[0].item()) == float(rank + 17), "strided singleton self-copy mismatch"
 
         torch.manual_seed(77 + rank)
         peer_contribs = torch.randn((world_size, 32, 256), dtype=torch.float16, device=device) * 0.25
@@ -1940,24 +2119,26 @@ def run_distributed_ccu_verification() -> None:
         w_wrap1.synchronize()
         with pytest.raises(TimeoutError, match="stage 0"):
             w_wrap2_fail.synchronize()
-        # Verify stage 0 holds per-stage generation -3 sentinel from its 3rd pass (untouched by stage 1's launch!),
-        # then recovers cleanly on its 4th pass at epoch=4
+        # Verify stage 0 holds global launch-4 generation -4 sentinel on its 4th launch (after launches 1, 2, 3),
+        # then recovers cleanly on its 5th launch at epoch=5 (including unsigned tl.uint32 ccu_wait_slot_ready!)
         if rank != 0:
-            assert int(mb_asym.stage_ready(0)[0, 0, 0].item()) == -3
+            assert int(mb_asym.stage_ready(0)[0, 0, 0].item()) == -4
+        _ut_wait_ready_probe_kernel[(1, )](warm_rdy, rdy_obs, 1, NUM_LINES=world_size, SKIP_LINE=rank, AS_UINT32=True)
         asym_dst.zero_()
         rdy_obs.zero_()
         torch.npu.synchronize()
         dist.barrier()
         w_recover = mb_asym.prelaunch(0)
         with torch.npu.stream(cons_stream):
-            _ut_wait_ready_probe_kernel[(1, )](mb_asym.stage_ready(0), rdy_obs, 4, NUM_LINES=world_size, SKIP_LINE=rank)
-        _ut_chunked_put_producer_kernel[(1, )](mb_asym.stage_ctrl(0), asym_dst, asym_src, 4, RANK=rank,
+            _ut_wait_ready_probe_kernel[(1, )](mb_asym.stage_ready(0), rdy_obs, 5, NUM_LINES=world_size, SKIP_LINE=rank,
+                                               AS_UINT32=True)
+        _ut_chunked_put_producer_kernel[(1, )](mb_asym.stage_ctrl(0), asym_dst, asym_src, 5, RANK=rank,
                                                WORLD_SIZE=world_size, N_ELEMS=asym_n)
         assert w_recover is not None
         w_recover.synchronize()
         cons_stream.synchronize()
         for peer in ctx.ordered_peers:
-            assert int(rdy_obs[peer].item()) == 4, "consumer failed to cross prior negative error sentinel"
+            assert int(rdy_obs[peer].item()) == 5, "uint32 consumer failed to wait or cross prior negative sentinel"
             assert float((asym_dst[peer * asym_n:(peer + 1) * asym_n].float() - (peer + 1)).abs().max().item()) == 0.0
         dist.barrier()
 
@@ -2256,6 +2437,65 @@ def run_distributed_ccu_verification() -> None:
         for peer in ctx.ordered_peers:
             assert float((asym_dst[peer * asym_n:(peer + 1) * asym_n].float() - (peer + 1)).abs().max().item()) == 0.0
         dist.barrier()
+
+        # R8 silicon checks:
+        #   1. Direct README chunked producer (`ccu_publish_ready_value` -> `ccu_publish_slice_desc` -> `ccu_wakeup_stage`)
+        #      after a late direct commit on the same peer refreshes chunked generation and transfers full payload.
+        #   2. Explicit `prelaunch(..., expected_epoch=E)` rejects a smaller stale commit (`E - 2`) and publishes `-E`.
+        #   3. CPU-only Gloo subgroup passed to `CcuContext(gloo_pg)` falls back cleanly to a working HCCL subgroup.
+        rm_slot_b = asym_n * 2
+        rm_src = torch.full((asym_n * 2, ), float(rank + 31), dtype=torch.bfloat16, device=device)
+        rm_dst = torch.zeros((world_size * 2 * asym_n, ), dtype=torch.bfloat16, device=device)
+        rm_chk_mb = ccu.CcuPipelinedMailbox(ctx, rm_src, rm_dst, num_local_slots=1, num_stages=2, num_chunks=2,
+                                            spin_timeout_iters=200_000)
+        _ut_readme_direct_producer_kernel[(1, )](rm_chk_mb.stage_ctrl(0).clone(), 1, 0, 0, rm_slot_b,
+                                                 N_PEERS=ctx.n_peers)
+        torch.npu.synchronize()
+        dist.barrier()
+        w_rm_tmo = rm_chk_mb.prelaunch(0, expected_epoch=1)
+        assert w_rm_tmo is not None
+        with pytest.raises(TimeoutError):
+            w_rm_tmo.synchronize()
+        dist.barrier()
+        # Late epoch-1 direct chunked commit at second slot followed by valid epoch-2 direct commit at first slot
+        _ut_readme_direct_producer_kernel[(1, )](rm_chk_mb.stage_ctrl(0), 1, rm_slot_b, (world_size + rank) * rm_slot_b,
+                                                 rm_slot_b, N_PEERS=ctx.n_peers)
+        _ut_readme_direct_producer_kernel[(1, )](rm_chk_mb.stage_ctrl(0), 2, 0, rank * rm_slot_b, rm_slot_b,
+                                                 N_PEERS=ctx.n_peers)
+        torch.npu.synchronize()
+        dist.barrier()
+        w_rm_ok = rm_chk_mb.prelaunch(0, expected_epoch=2)
+        assert w_rm_ok is not None
+        w_rm_ok.synchronize()
+        assert int(rm_chk_mb.stage_ready(0)[0, 0, 0].item()) == 2
+        assert int(rm_chk_mb.stage_ready(0)[1, 0, 0].item()) == 2
+        for peer in ctx.ordered_peers:
+            got_rm = rm_dst[peer * asym_n:(peer + 1) * asym_n].float()
+            assert float((got_rm - float(peer + 31)).abs().max().item()) == 0.0
+        assert float(rm_dst[world_size * asym_n:].float().abs().max().item()) == 0.0
+        # Explicit expected_epoch=5 must reject stale epoch=3 commit and report -5
+        _ut_readme_direct_producer_kernel[(1, )](rm_chk_mb.stage_ctrl(0), 3, 0, rank * rm_slot_b, rm_slot_b,
+                                                 N_PEERS=ctx.n_peers)
+        torch.npu.synchronize()
+        dist.barrier()
+        w_rm_exp5 = rm_chk_mb.prelaunch(0, expected_epoch=5)
+        assert w_rm_exp5 is not None
+        with pytest.raises(TimeoutError):
+            w_rm_exp5.synchronize()
+        assert int(rm_chk_mb.stage_ready(0)[0, 0, 0].item()) == -5
+        dist.barrier()
+
+        if getattr(dist, "is_gloo_available", lambda: False)():
+            gloo_pg = dist.new_group(ranks=[0, 1], backend="gloo")
+            if rank in (0, 1):
+                gloo_ccu_ctx = ccu.CcuContext.get(gloo_pg)
+                g_in = torch.full((16, ), float(rank + 3), dtype=torch.float32, device=device)
+                g_out = torch.empty_like(g_in)
+                ccu.ccu_all_reduce(g_out, g_in, group=gloo_pg)
+                torch.npu.synchronize()
+                assert float((g_out - 7.0).abs().max().item()) == 0.0
+                assert gloo_ccu_ctx.world_size == 2
+            dist.barrier()
 
         if rank == 0:
             print(f"ALL_TRITON_ASCEND_CCU_OPS_TESTS_PASSED (world_size={world_size})", flush=True)

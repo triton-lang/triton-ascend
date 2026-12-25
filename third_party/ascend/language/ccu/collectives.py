@@ -37,6 +37,14 @@ def data_ptr_neq(out: torch.Tensor, inp: torch.Tensor, out_row: int, in_row: int
     return not (int(out.data_ptr()) == int(inp.data_ptr()) and out_row == in_row)
 
 
+def _flat_u8_view(tensor: torch.Tensor) -> torch.Tensor:
+    """Return a 1-D ``torch.uint8`` view of a contiguous non-empty tensor, canonicalizing singleton strides."""
+    flat = tensor.view(-1)
+    if flat.stride(-1) != 1:
+        flat = flat.as_strided((flat.numel(), ), (1, ))
+    return flat.view(torch.uint8)
+
+
 @triton.jit
 def _gm_a2av_self_copy_kernel(
     out_u8_ptr,
@@ -223,8 +231,8 @@ def ccu_all_to_all_v_gm(
     desc_ptr, _ = ctx.tensor_ptr_and_token(gm_descriptor)
 
     if include_self and out_nbytes > 0 and in_nbytes > 0:
-        out_u8 = output.view(-1).view(torch.uint8)
-        in_u8 = src_tensor.view(-1).view(torch.uint8)
+        out_u8 = _flat_u8_view(output)
+        in_u8 = _flat_u8_view(src_tensor)
         same_buf = int(out_u8.data_ptr()) == int(in_u8.data_ptr())
         _gm_a2av_self_copy_kernel[(8, )](
             out_u8,

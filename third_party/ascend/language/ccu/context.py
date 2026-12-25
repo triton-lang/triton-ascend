@@ -179,33 +179,43 @@ class CcuContext:
         is_sub_group = group is not None and group is not dist.group.WORLD
         reused_existing_pg = False
         if is_sub_group:
-            # First try reusing `group` directly using strictly intra-group synchronization
-            # so non-member world ranks never block in a world-wide `dist.new_group`.
-            # All subgroup ranks must collectively agree before reusing `group` so a
-            # device-local `query_ccu_ins` failure never splits communicator creation.
-            dummy = torch.zeros(1, dtype=torch.int32, device=self.device)
-            dist.all_reduce(dummy, group=group)
-            torch.npu.synchronize()
-            cand_comm = 0
-            cand_ins = 0
-            local_ok = False
-            try:
-                cand_comm = int(group._get_backend(torch.device("npu")).get_hccl_comm(self.rank))
-                cand_ins = int(self.ext.query_ccu_ins(cand_comm))
-                local_ok = True
-            except Exception:
+            # First check whether `group` exposes an NPU HCCL backend before issuing any NPU collective
+            # on `group`, so CPU-only (`gloo`) parent subgroups fall through cleanly to HCCL creation.
+            has_npu_hccl_backend = False
+            if hasattr(group, "_get_backend"):
+                try:
+                    cand_backend = group._get_backend(torch.device("npu"))
+                    has_npu_hccl_backend = hasattr(cand_backend, "get_hccl_comm")
+                except Exception:
+                    has_npu_hccl_backend = False
+            if has_npu_hccl_backend:
+                # Try reusing `group` directly using strictly intra-group synchronization so non-member
+                # world ranks never block in a world-wide `dist.new_group`. All subgroup ranks must
+                # collectively agree before reusing `group` so a device-local `query_ccu_ins` failure
+                # never splits communicator creation.
+                dummy = torch.zeros(1, dtype=torch.int32, device=self.device)
+                dist.all_reduce(dummy, group=group)
+                torch.npu.synchronize()
+                cand_comm = 0
+                cand_ins = 0
                 local_ok = False
-            agree = torch.zeros(1, dtype=torch.int32, device=self.device)
-            if local_ok and hasattr(agree, "fill_"):
-                agree.fill_(1)
-            dist.all_reduce(agree, group=group)
-            torch.npu.synchronize()
-            agreed_count = int(agree.item()) if hasattr(agree, "item") else int(agree)
-            if local_ok and agreed_count == self.world_size:
-                self.ccu_pg = group
-                self.hccl_comm = cand_comm
-                self.ins_handle = cand_ins
-                reused_existing_pg = True
+                try:
+                    cand_comm = int(group._get_backend(torch.device("npu")).get_hccl_comm(self.rank))
+                    cand_ins = int(self.ext.query_ccu_ins(cand_comm))
+                    local_ok = True
+                except Exception:
+                    local_ok = False
+                agree = torch.zeros(1, dtype=torch.int32, device=self.device)
+                if local_ok and hasattr(agree, "fill_"):
+                    agree.fill_(1)
+                dist.all_reduce(agree, group=group)
+                torch.npu.synchronize()
+                agreed_count = int(agree.item()) if hasattr(agree, "item") else int(agree)
+                if local_ok and agreed_count == self.world_size:
+                    self.ccu_pg = group
+                    self.hccl_comm = cand_comm
+                    self.ins_handle = cand_ins
+                    reused_existing_pg = True
 
         if not reused_existing_pg:
             pg_opts = torch_npu._C._distributed_c10d.ProcessGroupHCCL.Options()
@@ -216,7 +226,9 @@ class CcuContext:
             else:
                 ranks = dist.get_process_group_ranks(group)
                 ng_params = inspect.signature(dist.new_group).parameters
-                if "use_local_synchronization" in ng_params:
+                supports_local_sync = ("use_local_synchronization" in ng_params
+                                       or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in ng_params.values()))
+                if supports_local_sync:
                     self.ccu_pg = dist.new_group(
                         ranks=ranks,
                         backend="hccl",

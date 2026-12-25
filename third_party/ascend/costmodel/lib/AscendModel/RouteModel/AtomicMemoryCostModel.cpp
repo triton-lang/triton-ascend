@@ -61,6 +61,16 @@ bool accumulateAtomicWorkload(StageResourceCycles &resources,
   };
 
   auto rate = lookupKey(atomic.profileKey() + "." + addressClass.str());
+  if (rate == profile.atomicRates.end() && addressClass == "unknown_address") {
+    const bool isNonHwAtomic =
+        atomic.kind == "cas" || atomic.kind == "exch" ||
+        atomic.kind == "xchg" || atomic.kind == "and" || atomic.kind == "or" ||
+        atomic.kind == "xor" || atomic.dataType == "i64" ||
+        (mode == StageMode::SIMD &&
+         (atomic.kind == "umax" || atomic.kind == "umin"));
+    if (isNonHwAtomic)
+      rate = lookupKey(atomic.profileKey() + ".contiguous");
+  }
   if (rate == profile.atomicRates.end())
     rate = profile.atomicRates.find(addressClass);
   if (rate == profile.atomicRates.end())
@@ -72,9 +82,21 @@ bool accumulateAtomicWorkload(StageResourceCycles &resources,
 
   const StageAtomicRate &atomicRate = rate->second;
   const double elements = atomic.logicalElements * atomic.activeElementRatio;
-  const double linearBase =
+  double linearBase =
       atomic.logicalOperationInstances * atomicRate.operationStartupCycles +
       elements / atomicRate.logicalElementsPerCycle;
+  if (addressClass == "unknown_address" && mode == StageMode::SIMT &&
+      atomic.estimatedCacheLines128 > 0 && rate->first() == "unknown_address") {
+    linearBase = atomic.logicalOperationInstances * 1150.0 + elements * 0.25 +
+                 static_cast<double>(atomic.estimatedCacheLines128) * 2.5;
+  }
+  if (mode == StageMode::SIMD && atomic.simdRowUnaligned32B &&
+      addressClass == "contiguous" &&
+      atomicRate.operationStartupCycles < 5000.0) {
+    linearBase = std::max(linearBase,
+                          atomic.logicalOperationInstances * 600.0 +
+                              elements * 32.0);
+  }
   const double base = interpolateAtomicBody(
       atomicRate.bodySystemCyclesByLogicalElements, elements, linearBase);
   const double singleProgramRate =
@@ -85,9 +107,15 @@ bool accumulateAtomicWorkload(StageResourceCycles &resources,
       atomicRate.singlePhysicalProgramOperationStartupCycles >= 0.0
           ? atomicRate.singlePhysicalProgramOperationStartupCycles
           : atomicRate.operationStartupCycles;
-  const double singleProgramBase =
+  double singleProgramBase =
       atomic.logicalOperationInstances * singleProgramStartup +
       elements / singleProgramRate;
+  if (mode == StageMode::SIMD && atomic.simdRowUnaligned32B &&
+      addressClass == "contiguous" && singleProgramStartup < 5000.0) {
+    singleProgramBase = std::max(singleProgramBase,
+                                 atomic.logicalOperationInstances * 600.0 +
+                                     elements * 32.0);
+  }
   const double contention =
       atomic.contentionUnknown ? atomicRate.unknownContentionMultiplier : 1.0;
   // Cross-program atomic serialization: extra traffic per additional physical

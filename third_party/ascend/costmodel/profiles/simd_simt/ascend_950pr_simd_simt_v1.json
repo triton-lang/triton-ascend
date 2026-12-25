@@ -273,6 +273,14 @@
           "unknown_contention_multiplier": 1
         },
         "operations": {
+          "unknown_address": {
+            "logical_elements_per_system_cycle": 0.28,
+            "operation_startup_system_cycles": 1800.0,
+            "result_dependency_system_cycles": 300,
+            "unknown_contention_multiplier": 1,
+            "source": "1D static strided (S=2..16, B=512..2048, 3.07..10.45us) and 0D scalar (1.71us) atomic sweep on Ascend950PR (P=56).",
+            "confidence": "medium"
+          },
           "add.i32.contiguous.result_used": {
             "logical_elements_per_system_cycle": 0.63716,
             "operation_startup_system_cycles": 71125.0,
@@ -1094,6 +1102,14 @@
           "unknown_contention_multiplier": 1
         },
         "operations": {
+          "unknown_address": {
+            "logical_elements_per_system_cycle": 0.5,
+            "operation_startup_system_cycles": 1000.0,
+            "result_dependency_system_cycles": 470,
+            "unknown_contention_multiplier": 1,
+            "source": "1D static strided (S=2..16, B=512..2048, 2.85..7.16us) and 0D scalar (1.83us) atomic sweep on Ascend950PR (P=56).",
+            "confidence": "medium"
+          },
           "add.i32.contiguous.result_used": {
             "logical_elements_per_system_cycle": 0.03194,
             "operation_startup_system_cycles": 0.0,

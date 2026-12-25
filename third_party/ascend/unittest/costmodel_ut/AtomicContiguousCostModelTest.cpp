@@ -99,5 +99,41 @@ TEST(AtomicContiguousCostModelTest, AppliesCrossProgramSerializationAndResultUse
   EXPECT_NEAR(u1.atomic - u0.atomic, 1024.0 / 0.03194, 1e-6);
 }
 
+TEST(AtomicContiguousCostModelTest, ModelsL128StridedAndUnaligned32BCliff) {
+  StageModeProfile simdProfile, simtProfile;
+  StageAtomicRate hwRate;
+  hwRate.logicalElementsPerCycle = 88.2;
+  hwRate.operationStartupCycles = 600.0;
+  simdProfile.atomicRates["fadd.f32.contiguous"] = hwRate;
+
+  StageAtomicRate unkSimt;
+  unkSimt.logicalElementsPerCycle = 0.5;
+  unkSimt.operationStartupCycles = 1000.0;
+  simtProfile.atomicRates["unknown_address"] = unkSimt;
+
+  // 1. 2D non-32B-aligned row width degrades SIMD into scalar loop.
+  AtomicWorkload aligned = makeContiguousAtomic("fadd", "f32", 256.0, 56);
+  AtomicWorkload unaligned = aligned;
+  unaligned.simdRowUnaligned32B = true;
+  StageResourceCycles aRes, uRes;
+  ASSERT_TRUE(
+      accumulateAtomicWorkload(aRes, aligned, simdProfile, StageMode::SIMD));
+  ASSERT_TRUE(
+      accumulateAtomicWorkload(uRes, unaligned, simdProfile, StageMode::SIMD));
+  EXPECT_LT(aRes.atomic, 1000.0);
+  EXPECT_GT(uRes.atomic, 8000.0);
+
+  // 2. 1D strided / implicit transpose scales linearly with L128 cache lines.
+  AtomicWorkload s4 = makeContiguousAtomic("fadd", "f32", 1024.0, 56);
+  s4.provenContiguousRunWidth = 1.0;
+  s4.estimatedCacheLines128 = 128;
+  AtomicWorkload s32 = s4;
+  s32.estimatedCacheLines128 = 1024;
+  StageResourceCycles r4, r32;
+  ASSERT_TRUE(accumulateAtomicWorkload(r4, s4, simtProfile, StageMode::SIMT));
+  ASSERT_TRUE(accumulateAtomicWorkload(r32, s32, simtProfile, StageMode::SIMT));
+  EXPECT_NEAR(r32.atomic - r4.atomic, (1024.0 - 128.0) * 3.6, 1e-6);
+}
+
 } // namespace
 } // namespace mlir::ascend

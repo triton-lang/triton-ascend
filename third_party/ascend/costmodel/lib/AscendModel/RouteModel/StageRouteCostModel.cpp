@@ -878,6 +878,8 @@ llvm::json::Object AtomicWorkload::toJSON() const {
   result["result_used"] = resultUsed;
   result["address_depends_on_loaded_index"] = addressDependsOnLoadedIndex;
   result["active_element_ratio"] = activeElementRatio;
+  result["estimated_cache_lines_128"] = estimatedCacheLines128;
+  result["simd_row_unaligned_32b"] = simdRowUnaligned32B;
   result["contention"] = contentionUnknown ? "runtime_unknown" : "proven";
   return result;
 }

@@ -62,7 +62,8 @@ static constexpr llvm::StringLiteral interceptrFunc[]{
     "parallel_parallax_fwd_accum_kernel_npu",
     "parallel_parallax_bwd_kernel_dkv_npu",
     "parallel_wall_attn_bwd_kernel_dkv",
-    "chunk_kda_bwd_kernel_wy_dw_part_npu"};
+    "chunk_kda_bwd_kernel_wy_dw_part_npu",
+    "chunk_kda_bwd_kernel_intra_npu"};
 
 static constexpr llvm::StringLiteral interceptrFuncPrefixes[] = {
     "triton_tem_fused_flex_attention_backward_bwd_dkdv_"};

@@ -54,9 +54,6 @@ static constexpr llvm::StringLiteral interceptrFunc[]{
     "chunk_gdn2_bwd_kernel_wy_dA_finalize_npu",
     "chunk_gdn2_bwd_kernel_intra",
     "parallel_deltaformer_bwd_kernel_qk",
-    "chunk_kda_bwd_kernel_wy_dA_finalize_npu",
-    "chunk_kda_bwd_kernel_wy_k_part_npu",
-    "chunk_kda_bwd_kernel_dAv_npu",
     "chunk_gated_delta_rule_fwd_kernel_wy_npu",
     "parallel_parallax_fwd_kernel_npu",
     "parallel_parallax_fwd_accum_kernel_npu",
@@ -64,7 +61,8 @@ static constexpr llvm::StringLiteral interceptrFunc[]{
     "parallel_wall_attn_bwd_kernel_dkv"};
 
 static constexpr llvm::StringLiteral interceptrFuncPrefixes[] = {
-    "triton_tem_fused_flex_attention_backward_bwd_dkdv_"};
+    "triton_tem_fused_flex_attention_backward_bwd_dkdv_",
+    "chunk_kda"};
 
 static bool isInterceptedFunc(llvm::StringRef funcName) {
   return llvm::is_contained(interceptrFunc, funcName) ||

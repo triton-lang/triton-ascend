@@ -7,10 +7,10 @@ from pathlib import Path
 import pytest
 from copy import deepcopy
 from triton._C.libtriton import ascend, ir
-from triton.backends.ascend.block_batching_report import vv_computation_refusal
-from block_batching_test_utils import parse, pointwise, tiled_scan_ir, reduction_ir, report_module as reports, assign_npu  # noqa: F401 - pytest fixtures
+from triton.backends.ascend.block_batching import vv_computation_refusal
+from block_batching_test_utils import parse, pointwise, tiled_scan_ir, reduction_ir, batching as reports, assign_npu  # noqa: F401 - pytest fixtures
 from types import SimpleNamespace
-from triton.backends.ascend import block_batching_report as lowering_reports
+from triton.backends.ascend import block_batching as lowering_reports
 
 pytestmark = pytest.mark.backend('native')
 
@@ -86,7 +86,7 @@ def test_default_batch_mma_keeps_control_flow_on_existing_lowering(tmp_path):
 
 def test_prepared_batch_mma_resolves_default_only_after_target_proof():
     from triton.backends.ascend.compiler import _masked_batch_compile_options
-    from triton.backends.ascend.block_batching_worker import BatchDecline
+    from triton.backends.ascend.block_batching import BatchDecline
 
     report = dict(cv_lowering='rank3_masked_batch_v1', guard=dict(require_same_fractal_bounds=True))
     metadata = dict(target=SimpleNamespace(arch='Ascend950'), block_batching=report, enable_hivm_batch_matmul=None)

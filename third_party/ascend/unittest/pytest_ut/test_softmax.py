@@ -106,7 +106,6 @@ shapes = [
 map_for_64_t = {37: 31}
 
 
-@pytest.mark.skip(reason="randomly failed")
 @pytest.mark.parametrize('dtype, sigtype', types)
 @pytest.mark.parametrize('M, N', shapes)
 def test_softmax(dtype, sigtype, M, N):
@@ -144,6 +143,7 @@ dim_keep_dims_cases = [
     (1, True),
     (-1, True),
     (-2, False),
+    (1, False),
 ]
 
 
@@ -160,15 +160,3 @@ def test_softmax_dim_keep_dims(dtype, sigtype, dim, keep_dims):
 
     y_torch = torch.softmax(x, dim=dim)
     test_common.validate_cmp(sigtype, y_triton, y_torch)
-
-
-@pytest.mark.skip(reason="tl.softmax keep_dims is ignored upstream (78e68216cb, #11430); "
-                  "dim=1 with keep_dims=False now compiles instead of raising CompilationError")
-def test_softmax_dim1_without_keep_dims_broadcast_fails():
-    torch_npu.npu.utils.set_device(0)
-    M, N = 32, 128
-    x = torch.randn(M, N, dtype=torch.float32, device='npu')
-    y = torch.empty_like(x)
-
-    with pytest.raises(CompilationError):
-        softmax_dim_kernel[(1, )](x, y, M, N, 1, False)

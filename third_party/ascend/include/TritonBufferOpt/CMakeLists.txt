@@ -1,3 +1,3 @@
 set(LLVM_TARGET_DEFINITIONS Passes.td)
 mlir_tablegen(Passes.h.inc -gen-pass-decls --name TritonBufferOpt)
-add_public_tablegen_target(TritonBufferOptConversionPassIncGen)
+add_public_tablegen_target(TritonBufferOptPassIncGen)

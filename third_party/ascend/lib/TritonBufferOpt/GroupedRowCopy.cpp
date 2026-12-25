@@ -24,15 +24,21 @@
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Interfaces/DataLayoutInterfaces.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
+#include "mlir/Interfaces/ViewLikeInterface.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/Support/MathExtras.h"
 
-#include <limits>
+#include <algorithm>
+#include <optional>
 
 using namespace mlir;
 
@@ -55,27 +61,25 @@ Value stripRowPrefix(Value value, OpFoldResult &columns) {
   return value;
 }
 
-struct RowGroup {
-  int64_t width;
-  int64_t stride;
-  Value lane;
-};
-
-// Strip the views that only re-describe a memref, so that two operands can be
-// compared by the buffer they ultimately address.
 Value stripMemRefViews(Value value) {
-  while (true) {
-    if (auto view = value.getDefiningOp<memref::SubViewOp>())
-      value = view.getSource();
-    else if (auto cast = value.getDefiningOp<memref::CastOp>())
-      value = cast.getSource();
-    else if (auto view = value.getDefiningOp<memref::ViewOp>())
-      value = view.getSource();
-    else if (auto reinterpret = value.getDefiningOp<memref::ReinterpretCastOp>())
-      value = reinterpret.getSource();
-    else
-      return value;
-  }
+  while (auto view = value.getDefiningOp<ViewLikeOpInterface>())
+    value = view.getViewSource();
+  return value;
+}
+
+bool hasDistinctBuffers(scf::ForOp loop, Value source, Value target) {
+  if (!loop.isDefinedOutsideOfLoop(source) ||
+      !loop.isDefinedOutsideOfLoop(target))
+    return false;
+  Value tile = stripMemRefViews(target);
+  Value base = stripMemRefViews(source);
+  if (!tile.getDefiningOp<memref::AllocOp>() || base == tile)
+    return false;
+  if (auto argument = dyn_cast<BlockArgument>(base))
+    return argument.getOwner()->isEntryBlock() &&
+           isa<func::FuncOp>(argument.getOwner()->getParentOp());
+  return isa_and_nonnull<memref::AllocOp, memref::AllocaOp,
+                         memref::GetGlobalOp>(base.getDefiningOp());
 }
 
 // The induction variable itself or the induction variable plus a loop
@@ -93,71 +97,62 @@ bool isRowOrShiftedRow(Value offset, Value row, scf::ForOp loop) {
   return false;
 }
 
-// A value computed inside the loop is still row independent when its whole
-// backward slice avoids the induction variable and the region arguments.
-bool isRowIndependent(Value value, scf::ForOp loop) {
-  llvm::SmallDenseSet<Value> visited;
-  SmallVector<Value> worklist{value};
-  while (!worklist.empty()) {
-    Value current = worklist.pop_back_val();
-    if (!visited.insert(current).second)
-      continue;
-    if (loop.isDefinedOutsideOfLoop(current))
-      continue;
-    if (isa<BlockArgument>(current))
-      return false;
-    Operation *defining = current.getDefiningOp();
-    if (!loop->isAncestor(defining))
-      continue;
-    worklist.append(defining->getOperands().begin(),
-                    defining->getOperands().end());
+struct UniformValues {
+  scf::ForOp loop;
+  llvm::SmallDenseSet<Value> values;
+
+  UniformValues(scf::ForOp loop, Value key = {}) : loop(loop) {
+    if (key)
+      values.insert(key);
+    for (Operation &op : loop.getBody()->without_terminator())
+      if (llvm::all_of(op.getOperands(),
+                       [&](Value operand) { return contains(operand); }))
+        values.insert(op.getResults().begin(), op.getResults().end());
   }
-  return true;
-}
+
+  bool contains(Value value) {
+    return loop.isDefinedOutsideOfLoop(value) || values.contains(value);
+  }
+};
 
 int64_t signedMaximum(Type type, unsigned indexBits) {
   unsigned bits =
       type.isIndex() ? indexBits : cast<IntegerType>(type).getWidth();
-  return bits >= 64 ? std::numeric_limits<int64_t>::max()
-                    : (int64_t{1} << (bits - 1)) - 1;
+  return llvm::maxIntN(std::min(bits, 64u));
+}
+
+struct RowRamp {
+  arith::AddIOp add;
+  Value base;
+  int64_t stride;
+};
+
+struct RowGroup {
+  Operation *split;
+  int64_t width;
+  std::optional<RowRamp> ramp;
+
+  bool isPeriodic() const { return isa<arith::RemUIOp, arith::RemSIOp>(split); }
+};
+
+Value stripLaneCasts(Value value, unsigned indexBits, int64_t &limit) {
+  while (true) {
+    limit = std::min(limit, signedMaximum(value.getType(), indexBits));
+    Operation *op = value.getDefiningOp();
+    if (!isa_and_nonnull<arith::ExtSIOp, arith::ExtUIOp, arith::IndexCastOp>(
+            op))
+      return value;
+    value = op->getOperand(0);
+  }
 }
 
 // Match base(key[row / width]) + (row % width) * stride. The base may
 // include arbitrary group-invariant arithmetic and an outer tile offset.
-std::optional<RowGroup> matchAddress(scf::ForOp loop, Value offset,
-                                     int64_t tileRows, unsigned indexBits) {
-  Value row = loop.getInductionVar();
-  Value groupIndex, divisor;
-  for (auto extract : loop.getBody()->getOps<tensor::ExtractOp>()) {
-    if (extract.getIndices().size() != 1 ||
-        !loop.isDefinedOutsideOfLoop(extract.getTensor()))
-      continue;
-    Value index = extract.getIndices()[0];
-    Operation *div = index.getDefiningOp();
-    // The row is non-negative (the loop starts at zero), so a signed division
-    // groups the rows the same way the unsigned one does.
-    if (div && isa<arith::DivUIOp, arith::DivSIOp>(div) &&
-        div->getOperand(0) == row) {
-      groupIndex = index;
-      divisor = div->getOperand(1);
-      break;
-    }
-  }
-  if (!groupIndex)
-    return std::nullopt;
-  auto width = getConstantIntValue(divisor);
-  if (!width || *width <= 1 || *width > tileRows ||
-      tileRows > signedMaximum(row.getType(), indexBits) - (*width - 1))
-    return std::nullopt;
-
-  llvm::SmallDenseSet<Value> uniform{groupIndex};
-  auto isUniform = [&](Value v) {
-    return loop.isDefinedOutsideOfLoop(v) || uniform.contains(v);
-  };
-  for (Operation &op : loop.getBody()->without_terminator())
-    if (llvm::all_of(op.getOperands(), isUniform))
-      uniform.insert(op.getResults().begin(), op.getResults().end());
-
+std::optional<RowRamp> matchRamp(Value offset, Value row, int64_t width,
+                                 int64_t tileRows, unsigned indexBits,
+                                 UniformValues &uniform) {
+  arith::AddIOp laneAdd;
+  Value base;
   // Dropping invariant addends is valid in address-width arithmetic. A
   // narrower addition followed by sign extension could wrap inside a group.
   while (true) {
@@ -170,17 +165,22 @@ std::optional<RowGroup> matchAddress(scf::ForOp loop, Value offset,
     if (!add ||
         !(offset.getType().isIndex() || offset.getType().isInteger(indexBits)))
       break;
-    if (isUniform(add.getLhs()))
+    laneAdd = add;
+    if (uniform.contains(add.getLhs())) {
+      base = add.getLhs();
       offset = add.getRhs();
-    else if (isUniform(add.getRhs()))
+    } else if (uniform.contains(add.getRhs())) {
+      base = add.getRhs();
       offset = add.getLhs();
-    else
+    } else {
       return std::nullopt;
+    }
   }
-  if (auto ext = offset.getDefiningOp<arith::ExtSIOp>())
-    offset = ext.getIn();
-  else if (auto ext = offset.getDefiningOp<arith::ExtUIOp>())
-    offset = ext.getIn();
+  if (!laneAdd)
+    return std::nullopt;
+
+  int64_t limit = signedMaximum(row.getType(), indexBits);
+  offset = stripLaneCasts(offset, indexBits, limit);
   int64_t stride = 1;
   if (auto mul = offset.getDefiningOp<arith::MulIOp>()) {
     auto factor = getConstantIntValue(mul.getRhs());
@@ -189,15 +189,16 @@ std::optional<RowGroup> matchAddress(scf::ForOp loop, Value offset,
       factor = getConstantIntValue(mul.getLhs());
       lane = mul.getRhs();
     }
-    if (!factor || *factor <= 0 ||
-        *factor > signedMaximum(offset.getType(), indexBits) / (*width - 1))
+    if (!factor || *factor <= 0 || *factor > limit / (width - 1))
       return std::nullopt;
     stride = *factor;
-    offset = lane;
+    offset = stripLaneCasts(lane, indexBits, limit);
   }
+
   Operation *rem = offset.getDefiningOp();
-  if (!isa_and_nonnull<arith::RemSIOp, arith::RemUIOp>(rem) ||
-      !isConstantIntValue(rem->getOperand(1), *width))
+  if (width - 1 > limit ||
+      !isa_and_nonnull<arith::RemSIOp, arith::RemUIOp>(rem) ||
+      !isConstantIntValue(rem->getOperand(1), width))
     return std::nullopt;
   Value dividend = rem->getOperand(0);
   if (tileRows - 1 > signedMaximum(dividend.getType(), indexBits))
@@ -206,7 +207,97 @@ std::optional<RowGroup> matchAddress(scf::ForOp loop, Value offset,
     dividend = castOp.getIn();
   if (dividend != row)
     return std::nullopt;
-  return RowGroup{*width, stride, offset};
+  return RowRamp{laneAdd, base, stride};
+}
+
+std::optional<RowGroup> matchRowGroup(scf::ForOp loop, Value offset,
+                                      int64_t tileRows, unsigned indexBits) {
+  Value row = loop.getInductionVar();
+  int64_t maxIndex = signedMaximum(row.getType(), indexBits);
+  if (tileRows <= 0 || tileRows > maxIndex)
+    return std::nullopt;
+  for (Operation &op : loop.getBody()->without_terminator()) {
+    bool division = isa<arith::DivUIOp, arith::DivSIOp>(op);
+    if ((!division && !isa<arith::RemUIOp, arith::RemSIOp>(op)) ||
+        op.getOperand(0) != row)
+      continue;
+    auto width = getConstantIntValue(op.getOperand(1));
+    if (!width || *width <= 1 || *width > tileRows ||
+        (division && tileRows > maxIndex - (*width - 1)))
+      continue;
+    UniformValues uniform(loop, op.getResult(0));
+    if (uniform.contains(offset) && (division || *width < tileRows))
+      return RowGroup{&op, *width, std::nullopt};
+    if (division) {
+      if (auto ramp =
+              matchRamp(offset, row, *width, tileRows, indexBits, uniform))
+        return RowGroup{&op, *width, ramp};
+    }
+  }
+  return std::nullopt;
+}
+
+void guardDynamicColumns(scf::ForOp loop, Value columns, int64_t maxColumns,
+                         IRRewriter &rewriter) {
+  Location loc = loop.getLoc();
+  rewriter.setInsertionPoint(loop);
+  Value limit = rewriter.create<arith::ConstantIndexOp>(loc, maxColumns);
+  Value fits = rewriter.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ule,
+                                              columns, limit);
+  auto branch = rewriter.create<scf::IfOp>(loc, fits, true);
+  rewriter.setInsertionPointToStart(branch.elseBlock());
+  rewriter.clone(*loop);
+  rewriter.moveOpBefore(loop, branch.thenBlock()->getTerminator());
+}
+
+bool preservesSubBlockTiling(scf::ForOp loop, const RowGroup &group,
+                             Value rowOffset, int64_t tileRows) {
+  auto func = loop->getParentOfType<func::FuncOp>();
+  auto mode = func ? func->getAttrOfType<StringAttr>("mix_mode") : StringAttr{};
+  if (!mode || mode.getValue() != "mix")
+    return true;
+  constexpr int64_t subBlocks = 2;
+  return group.ramp && rowOffset == loop.getInductionVar() &&
+         tileRows % subBlocks == 0 && (tileRows / subBlocks) % group.width == 0;
+}
+
+void broadcastRemainingRows(memref::CopyOp copy, memref::SubViewOp dst,
+                            OpFoldResult columns, Value count, Value one,
+                            Value rowStride, IRRewriter &rewriter) {
+  Location loc = copy.getLoc();
+  rewriter.setInsertionPointAfter(copy);
+  Value hasMore = rewriter.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ugt,
+                                                 count, one);
+  auto branch = rewriter.create<scf::IfOp>(loc, hasMore, false);
+  rewriter.setInsertionPointToStart(branch.thenBlock());
+  Value tile = dst.getSource();
+  auto tileType = dst.getSourceType();
+  Value row = cast<Value>(dst.getMixedOffsets().front());
+  Value pitch = rewriter.createOrFold<memref::DimOp>(loc, tile, 1);
+  Value offset = rewriter.createOrFold<arith::MulIOp>(loc, row, pitch);
+  auto layout =
+      StridedLayoutAttr::get(rewriter.getContext(), ShapedType::kDynamic, {1});
+  auto vectorType = MemRefType::get(
+      {getConstantIntValue(columns).value_or(ShapedType::kDynamic)},
+      tileType.getElementType(), layout, tileType.getMemorySpace());
+  Value firstRow = rewriter.create<memref::ReinterpretCastOp>(
+      loc, vectorType, tile, offset, ArrayRef<OpFoldResult>{columns},
+      ArrayRef<OpFoldResult>{rewriter.getIndexAttr(1)});
+  Value next = rewriter.create<arith::AddIOp>(loc, row, rowStride);
+  Value rest = rewriter.create<arith::SubIOp>(loc, count, one);
+  auto tail = rewriter.create<memref::SubViewOp>(
+      loc, tile, SmallVector<OpFoldResult>{next, rewriter.getIndexAttr(0)},
+      SmallVector<OpFoldResult>{rest, columns},
+      SmallVector<OpFoldResult>{getAsOpFoldResult(rowStride),
+                                rewriter.getIndexAttr(1)});
+  rewriter.create<linalg::BroadcastOp>(loc, firstRow, tail,
+                                       ArrayRef<int64_t>{0});
+}
+
+bool supportsRowBroadcast(Type element) {
+  return element.isF16() || element.isBF16() || element.isF32() ||
+         element.isInteger(8) || element.isInteger(16) ||
+         element.isInteger(32) || element.isInteger(64);
 }
 
 void coalesceRowLoop(scf::ForOp loop, IRRewriter &rewriter,
@@ -214,7 +305,7 @@ void coalesceRowLoop(scf::ForOp loop, IRRewriter &rewriter,
   Value row = loop.getInductionVar();
   if (!loop->hasAttr("ExtractedLoadOrStore") ||
       !loop->hasAttr("hivm.parallel_loop") || loop.getNumResults() ||
-      !row.getType().isIndex() ||
+      loop.getUnsignedCmp() || !row.getType().isIndex() ||
       !isConstantIntValue(loop.getLowerBound(), 0) ||
       !isConstantIntValue(loop.getStep(), 1))
     return;
@@ -225,7 +316,7 @@ void coalesceRowLoop(scf::ForOp loop, IRRewriter &rewriter,
       if (copy || !op.getAttrs().empty())
         return;
       copy = candidate;
-    } else if (!isa<arith::ArithDialect>(op.getDialect()) &&
+    } else if (!isa_and_nonnull<arith::ArithDialect>(op.getDialect()) &&
                !isa<tensor::ExtractOp, memref::ReinterpretCastOp,
                     memref::SubViewOp>(op)) {
       return;
@@ -239,10 +330,8 @@ void coalesceRowLoop(scf::ForOp loop, IRRewriter &rewriter,
                  .getDefiningOp<memref::ReinterpretCastOp>();
   auto dst = stripRowPrefix(copy.getTarget(), writeColumns)
                  .getDefiningOp<memref::SubViewOp>();
-  // The read side is one row of the gathered buffer. Its columns may be
-  // strided, and the buffer it describes may be a view of a bigger one.
   if (!src || !dst || src.getType().getRank() != 2 ||
-      dst.getType().getRank() != 2 ||
+      dst.getType().getRank() != 2 || dst.getSourceType().getRank() != 2 ||
       !isa<MemRefType>(src.getSource().getType()) ||
       src.getSource().getType().getRank() != 1 ||
       !isConstantIntValue(src.getMixedSizes()[0], 1))
@@ -250,101 +339,99 @@ void coalesceRowLoop(scf::ForOp loop, IRRewriter &rewriter,
   auto columnStride = getConstantIntValue(src.getMixedStrides()[1]);
   if (!columnStride || *columnStride <= 0)
     return;
-  // The write side is one row of an identity-layout tile. The row may carry a
-  // group-invariant offset when the tile starts at a runtime row.
   Value rowOffset = dyn_cast<Value>(dst.getMixedOffsets()[0]);
-  if (dst.getSourceType().getRank() != 2 ||
-      !dst.getSourceType().getLayout().isIdentity() ||
+  if (!dst.getSourceType().getLayout().isIdentity() ||
       !isConstantIntValue(dst.getMixedSizes()[0], 1) ||
       !isConstantIntValue(dst.getMixedOffsets()[1], 0) ||
-      dst.getStaticStrides() != ArrayRef<int64_t>{1, 1} ||
-      !rowOffset || !isRowOrShiftedRow(rowOffset, row, loop))
+      dst.getStaticStrides() != ArrayRef<int64_t>{1, 1} || !rowOffset ||
+      !isRowOrShiftedRow(rowOffset, row, loop) ||
+      !hasDistinctBuffers(loop, src.getSource(), dst.getSource()))
     return;
 
-  // The tile is a local buffer, so it cannot alias the gathered rows.
-  Value tile = stripMemRefViews(dst.getSource());
-  Value readBase = stripMemRefViews(src.getSource());
-  if (!isa_and_nonnull<memref::AllocOp>(tile.getDefiningOp()) ||
-      !loop.isDefinedOutsideOfLoop(tile) ||
-      !loop.isDefinedOutsideOfLoop(readBase) || readBase == tile)
-    return;
   if (!readColumns)
     readColumns = src.getMixedSizes()[1];
   if (!writeColumns)
     writeColumns = dst.getMixedSizes()[1];
-  if (readColumns != writeColumns ||
-      (isa<Value>(readColumns) &&
-       !isRowIndependent(cast<Value>(readColumns), loop)))
-    return;
   auto offset = dyn_cast<Value>(src.getMixedOffsets()[0]);
-  if (!offset)
+  if (!offset || readColumns != writeColumns)
+    return;
+  UniformValues invariants(loop);
+  if (invariants.contains(offset) ||
+      (isa<Value>(readColumns) &&
+       !invariants.contains(cast<Value>(readColumns))))
     return;
   int64_t tileRows = dst.getSourceType().getDimSize(0);
-  auto group = matchAddress(loop, offset, tileRows, indexBits);
-  if (!group || !group->lane.hasOneUse())
+  auto group = matchRowGroup(loop, offset, tileRows, indexBits);
+  if (!group || !preservesSubBlockTiling(loop, *group, rowOffset, tileRows))
     return;
 
-  // Rows of the merged copy read `readColumns * columnStride` elements each,
-  // starting `group->stride` elements apart, so they may not overlap.
   auto staticColumns = getConstantIntValue(readColumns);
-  if (staticColumns && *staticColumns * *columnStride > group->stride)
-    return;
   if (staticColumns)
     readColumns = rewriter.getIndexAttr(*staticColumns);
-  int64_t tileColumns = dst.getSourceType().getDimSize(1);
-  bool columnsFit = !ShapedType::isDynamic(tileColumns) &&
-                    tileColumns * *columnStride <= group->stride;
-  // The runtime overlap check runs before the loop, so it needs a column count
-  // that is already available there.
-  if (!staticColumns && !columnsFit &&
-      !loop.isDefinedOutsideOfLoop(cast<Value>(readColumns)))
+  if (group->ramp) {
+    int64_t maxColumns = group->ramp->stride / *columnStride;
+    int64_t tileColumns = dst.getSourceType().getDimSize(1);
+    if (staticColumns) {
+      if (*staticColumns > maxColumns)
+        return;
+    } else if (ShapedType::isDynamic(tileColumns) || tileColumns > maxColumns) {
+      Value columns = cast<Value>(readColumns);
+      if (!loop.isDefinedOutsideOfLoop(columns))
+        return;
+      guardDynamicColumns(loop, columns, maxColumns, rewriter);
+    }
+  } else if (!supportsRowBroadcast(dst.getType().getElementType())) {
     return;
-  Location loc = copy.getLoc();
-  rewriter.setInsertionPoint(loop);
-  Value step = rewriter.create<arith::ConstantIndexOp>(loc, group->width);
-  if (!staticColumns && !columnsFit) {
-    // Keep the individual copies when adjacent source rows would overlap.
-    Value extent = cast<Value>(readColumns);
-    if (*columnStride != 1)
-      extent = rewriter.create<arith::MulIOp>(
-          loc, extent,
-          rewriter.create<arith::ConstantIndexOp>(loc, *columnStride));
-    Value stride = rewriter.create<arith::ConstantIndexOp>(loc, group->stride);
-    Value fits = rewriter.create<arith::CmpIOp>(
-        loc, arith::CmpIPredicate::ule, extent, stride);
-    auto branch =
-        rewriter.create<scf::IfOp>(loc, fits, /*withElseRegion=*/true);
-    rewriter.setInsertionPointToStart(branch.elseBlock());
-    rewriter.clone(*loop);
-    loop->moveBefore(branch.thenBlock()->getTerminator());
   }
 
-  loop.getStepMutable().assign(step);
-  rewriter.setInsertionPoint(group->lane.getDefiningOp());
-  rewriter.replaceOpWithNewOp<arith::ConstantOp>(
-      group->lane.getDefiningOp(),
-      rewriter.getIntegerAttr(group->lane.getType(), 0));
+  Location loc = copy.getLoc();
+  Value upper = loop.getUpperBound();
+  Value unitStep = loop.getStep();
+  rewriter.setInsertionPoint(loop);
+  Value width = group->split->getOperand(1);
+  if (!loop.isDefinedOutsideOfLoop(width))
+    width = rewriter.create<arith::ConstantIndexOp>(loc, group->width);
+  if (group->isPeriodic()) {
+    loop.getUpperBoundMutable().assign(
+        rewriter.create<arith::MinSIOp>(loc, upper, width));
+    rewriter.replaceAllUsesWith(group->split->getResult(0), row);
+  } else {
+    loop.getStepMutable().assign(width);
+    if (group->ramp)
+      rewriter.replaceOp(group->ramp->add, group->ramp->base);
+  }
   rewriter.setInsertionPoint(copy);
-  Value left = rewriter.create<arith::SubIOp>(loc, loop.getUpperBound(), row);
-  Value count = rewriter.create<arith::MinSIOp>(loc, left, step);
-  SmallVector<OpFoldResult> sizes{count, readColumns};
-  auto one = rewriter.getIndexAttr(1);
-  auto layout = StridedLayoutAttr::get(
-      rewriter.getContext(), ShapedType::kDynamic,
-      {group->stride, *columnStride});
-  auto type = MemRefType::get(
-      {ShapedType::kDynamic, staticColumns.value_or(ShapedType::kDynamic)},
-      src.getType().getElementType(), layout, src.getType().getMemorySpace());
-  auto source = rewriter.create<memref::ReinterpretCastOp>(
-      loc, type, src.getSource(), src.getMixedOffsets()[0], sizes,
-      SmallVector<OpFoldResult>{
-          rewriter.getIndexAttr(group->stride),
-          rewriter.getIndexAttr(*columnStride)});
-  auto target = rewriter.create<memref::SubViewOp>(
-      loc, dst.getSource(),
-      SmallVector<OpFoldResult>{rowOffset, rewriter.getIndexAttr(0)}, sizes,
-      SmallVector<OpFoldResult>{one, one});
-  rewriter.replaceOpWithNewOp<memref::CopyOp>(copy, source, target);
+  Value left = rewriter.create<arith::SubIOp>(loc, upper, row);
+  Value count;
+  if (group->isPeriodic())
+    count = rewriter.create<arith::CeilDivUIOp>(loc, left, width);
+  else
+    count = rewriter.create<arith::MinSIOp>(loc, left, width);
+  if (!group->ramp) {
+    broadcastRemainingRows(copy, dst, readColumns, count, unitStep,
+                           group->isPeriodic() ? width : unitStep, rewriter);
+  } else {
+    int64_t stride = group->ramp->stride;
+    SmallVector<OpFoldResult> sizes{count, readColumns};
+    auto one = rewriter.getIndexAttr(1);
+    auto layout = StridedLayoutAttr::get(
+        rewriter.getContext(), ShapedType::kDynamic, {stride, *columnStride});
+    auto type = MemRefType::get(
+        {ShapedType::kDynamic, staticColumns.value_or(ShapedType::kDynamic)},
+        src.getType().getElementType(), layout, src.getType().getMemorySpace());
+    auto source = rewriter.create<memref::ReinterpretCastOp>(
+        loc, type, src.getSource(), src.getMixedOffsets()[0], sizes,
+        SmallVector<OpFoldResult>{rewriter.getIndexAttr(stride),
+                                  rewriter.getIndexAttr(*columnStride)});
+    auto target = rewriter.create<memref::SubViewOp>(
+        loc, dst.getSource(), dst.getMixedOffsets(), sizes,
+        SmallVector<OpFoldResult>{one, one});
+    rewriter.replaceOpWithNewOp<memref::CopyOp>(copy, source, target);
+  }
+  for (Operation &op :
+       llvm::make_early_inc_range(llvm::reverse(*loop.getBody())))
+    if (isOpTriviallyDead(&op))
+      rewriter.eraseOp(&op);
 }
 
 } // namespace

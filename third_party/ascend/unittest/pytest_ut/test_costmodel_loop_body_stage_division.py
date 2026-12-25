@@ -51,7 +51,6 @@ def _launch_options(report_path):
         "compile_mode": "simd_simt",
         "auto_simt_scope_mode": "auto",
         "auto_simt_scope_dump": str(report_path),
-        "physical_vector_core_count_hint": _vector_core_count(),
     }
 
 

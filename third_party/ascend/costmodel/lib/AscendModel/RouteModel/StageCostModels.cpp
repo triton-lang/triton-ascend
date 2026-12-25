@@ -320,8 +320,8 @@ static void mapContiguousMemoryCompletion(
       static_cast<int64_t>(claimedContig.size());
   const int64_t logicalPrograms =
       std::max<int64_t>(1, hardwareProfile->logicalProgramCount);
-  const int64_t physicalCores = hardwareProfile->physicalCoreCountHint > 0
-                                    ? hardwareProfile->physicalCoreCountHint
+  const int64_t physicalCores = hardwareProfile->physicalVectorCoreCount > 0
+                                    ? hardwareProfile->physicalVectorCoreCount
                                     : 56;
   const bool isLoop = stage.features.hasLoop && stage.iterationCount > 1;
   const int64_t wsBytes = static_cast<int64_t>(std::min(
@@ -393,8 +393,8 @@ static IndirectContiguousCoverage mapIndirectStageContiguousAccesses(
 
   const int64_t logicalPrograms =
       std::max<int64_t>(1, hardwareProfile->logicalProgramCount);
-  const int64_t physicalCores = hardwareProfile->physicalCoreCountHint > 0
-                                    ? hardwareProfile->physicalCoreCountHint
+  const int64_t physicalCores = hardwareProfile->physicalVectorCoreCount > 0
+                                    ? hardwareProfile->physicalVectorCoreCount
                                     : 56;
   const int64_t iters = std::max<int64_t>(1, stage.iterationCount);
   const bool isLoop = stage.features.hasLoop && iters > 1;
@@ -494,8 +494,8 @@ static void mapStridedMemoryCompletion(
       return;
     const int64_t logicalPrograms =
         std::max<int64_t>(1, hardwareProfile->logicalProgramCount);
-    const int64_t physicalCores = hardwareProfile->physicalCoreCountHint > 0
-                                      ? hardwareProfile->physicalCoreCountHint
+    const int64_t physicalCores = hardwareProfile->physicalVectorCoreCount > 0
+                                      ? hardwareProfile->physicalVectorCoreCount
                                       : 56;
     const int64_t kIters = std::max<int64_t>(1, stage.iterationCount);
     const bool isLoop = stage.features.hasLoop && kIters > 1;
@@ -586,8 +586,8 @@ static void mapStridedMemoryCompletion(
   }
   const int64_t logicalPrograms =
       std::max<int64_t>(1, hardwareProfile->logicalProgramCount);
-  const int64_t physicalCores = hardwareProfile->physicalCoreCountHint > 0
-                                    ? hardwareProfile->physicalCoreCountHint
+  const int64_t physicalCores = hardwareProfile->physicalVectorCoreCount > 0
+                                    ? hardwareProfile->physicalVectorCoreCount
                                     : 56;
   const bool isLoop = stage.features.hasLoop && stage.iterationCount > 1;
   double footprintPerIter = work.loadBytes + work.storeBytes;

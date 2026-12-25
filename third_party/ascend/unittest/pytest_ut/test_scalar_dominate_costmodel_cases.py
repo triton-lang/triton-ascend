@@ -26,7 +26,6 @@ import torch
 import torch_npu
 import triton
 import triton.language as tl
-import triton.runtime.driver as driver
 from triton.backends.ascend.utils import is_compile_on_910_95
 
 simd_simt_910_95_only = pytest.mark.xfail(
@@ -39,11 +38,6 @@ _BLOCK_X = 64
 # The same shape family used by the original scalar-dominated Megablocks tests.
 _SL, _HS, _NE, _TOP_K = 1024, 1536, 128, 4
 _EXPERT_CAPACITY = (_SL * _TOP_K) // _NE
-
-
-def _vector_core_count():
-    properties = driver.active.utils.get_device_properties(torch.npu.current_device())
-    return int(properties["num_vectorcore"])
 
 
 def _load_route_report(path, expected):
@@ -60,7 +54,6 @@ def _launch_options(report_path):
         "auto_simt_scope_mode": "auto",
         "auto_simt_scope_dump": str(report_path),
         "enable_auto_blockify": True,
-        "physical_vector_core_count_hint": _vector_core_count(),
     }
     if os.getenv("TRITON_TEST_DISABLE_TTIR_LAYOUT_MERGE") == "1":
         options["enable_ttir_layout_merge"] = False

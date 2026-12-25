@@ -93,8 +93,8 @@ struct SimdSimtCostModelOptions {
   int64_t logicalProgramCount = 0;
   /// Launch count before AutoBlockify V1 row coalescing.
   int64_t sourceLogicalProgramCount = 0;
-  int64_t physicalVectorCoreCountHint = 0;
-  int64_t physicalAiCoreCountHint = 0;
+  int64_t physicalVectorCoreCount = 0;
+  int64_t physicalAiCoreCount = 0;
   /// Backend CV payload partition capability; one when binding is disabled.
   int64_t cvAivSubblocks = 1;
   /// Backend capability sets, intersected with structural/resource legality.
@@ -118,6 +118,8 @@ struct SimdSimtCostReport {
   std::string microbenchmarkProfileContentSha256;
   std::string scoreUnit;
   int64_t kernelArgumentCount = 0;
+  int64_t physicalVectorCoreCount = 0;
+  int64_t physicalAiCoreCount = 0;
   int64_t logicalProgramCount = 0;
   int64_t sourceLogicalProgramCount = 0;
   /// Compiler-derived Stage resources before the one-time route envelope.

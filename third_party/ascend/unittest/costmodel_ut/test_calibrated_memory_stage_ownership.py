@@ -142,7 +142,6 @@ def analyze(tmp_path, source, programs=224, capability=True, factor2=True, basel
     report = tmp_path / "report.jsonl"
     factors = [1, 2, 4] if factor2 else [1, 4]
     caps = {
-        "physical_vector_core_count_hint": 56,
         "layout_coalescing_factor": 1,
         "layout_merge_applied": False,
         "auto_blockify_v1_materializable": True,

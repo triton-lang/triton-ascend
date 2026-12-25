@@ -42,6 +42,77 @@ def _is_a6_target(_semantic) -> bool:
     return isinstance(arch, str) and arch.startswith(("Ascend910_96", "Ascend960"))
 
 
+def _ldexp_fp32_a5_simd(arg0, arg1, _semantic):
+    # __hmf_ldexp_fp32 is not exact on A5 SIMD (wrong rounding, overflow and
+    # subnormal results). Apply the exponent change directly to the IEEE-754
+    # fp32 bits so normal, subnormal, overflow and rounding cases stay exact.
+    c_zero_i32 = _semantic.cast(_semantic.to_tensor(0), core.int32)
+    c_one_i32 = _semantic.cast(_semantic.to_tensor(1), core.int32)
+    xi = _semantic.bitcast(arg0, core.int32)
+    sign = _semantic.and_(xi, -2147483648)
+    ax = _semantic.and_(xi, 0x7FFFFFFF)
+    exp_f = _semantic.and_(_semantic.lshr(ax, 23), 0xFF)
+    mant = _semantic.and_(ax, 0x7FFFFF)
+
+    # Normalize subnormal mantissas: p = floor(log2(mant)), shift = 23 - p.
+    p = c_zero_i32
+    v = mant
+    for k in (16, 8, 4, 2, 1):
+        cond = _semantic.greater_than(v, (1 << k) - 1)
+        p = _semantic.where(cond, _semantic.add(p, k, True), p)
+        v = _semantic.where(cond, _semantic.lshr(v, k), v)
+    norm_shift = _semantic.sub(23, p, True)
+    norm_sig = _semantic.shl(mant, norm_shift)
+    norm_exp = _semantic.sub(1, norm_shift, True)
+
+    is_sub = _semantic.equal(exp_f, 0)
+    sig = _semantic.where(is_sub, norm_sig, _semantic.or_(mant, 0x800000))
+    base_exp = _semantic.where(is_sub, norm_exp, exp_f)
+
+    n = _semantic.to_tensor(arg1)
+    if n.dtype != core.dtype("int32"):
+        n = _semantic.cast(n, core.int32)
+    n = _semantic.where(_semantic.greater_than(n, 1024), 1024, n)
+    n = _semantic.where(_semantic.less_than(n, -1024), -1024, n)
+    ne = _semantic.add(base_exp, n, True)
+
+    ne_norm = _semantic.where(_semantic.greater_than(ne, 254), 254, ne)
+    ne_norm = _semantic.where(_semantic.less_than(ne_norm, 1), 1, ne_norm)
+    normal_bits = _semantic.or_(
+        sign,
+        _semantic.or_(_semantic.shl(ne_norm, 23), _semantic.and_(sig, 0x7FFFFF)),
+    )
+    normal_bits = _semantic.where(
+        _semantic.greater_than(ne, 254),
+        _semantic.or_(sign, 0x7F800000),
+        normal_bits,
+    )
+
+    shift = _semantic.where(_semantic.less_than(ne, 1), _semantic.sub(1, ne, True), 1)
+    shift = _semantic.where(_semantic.greater_than(shift, 25), 25, shift)
+    mask = _semantic.sub(_semantic.shl(c_one_i32, shift), 1, True)
+    half = _semantic.shl(c_one_i32, _semantic.sub(shift, 1, True))
+    floor = _semantic.lshr(sig, shift)
+    rem = _semantic.and_(sig, mask)
+    round_up = _semantic.logical_or(
+        _semantic.greater_than(rem, half),
+        _semantic.logical_and(
+            _semantic.equal(rem, half),
+            _semantic.equal(_semantic.and_(floor, 1), 1),
+        ),
+    )
+    m = _semantic.add(floor, _semantic.where(round_up, 1, 0), True)
+    sub_bits = _semantic.or_(sign, m)
+    bits = _semantic.where(_semantic.greater_than(ne, 0), normal_bits, sub_bits)
+
+    special = _semantic.logical_or(
+        _semantic.equal(ax, 0),
+        _semantic.greater_than(ax, 0x7F7FFFFF),
+    )
+    bits = _semantic.where(special, xi, bits)
+    return _semantic.bitcast(bits, core.float32)
+
+
 # A2/A3 CCE workspace ABI tuples contain:
 # (row count, storage dtype, operation-sized rows[, minimum row size]).
 # Sizes are element counts. Fixed rows contain 64 lanes; operation-sized
@@ -438,6 +509,9 @@ def ldexp(arg0, arg1, _semantic=None):
     :rtype: ``float32``
     """
     arg0 = _semantic.to_tensor(arg0)
+    if (_is_a5_target(_semantic) and _semantic.builder.options.compile_mode != "simt_only"
+            and arg0.dtype == core.dtype("fp32")):
+        return _ldexp_fp32_a5_simd(arg0, arg1, _semantic)
     if ((_is_a5_target(_semantic) or _is_a3_target(_semantic) or _is_a6_target(_semantic))
             and arg0.dtype == core.dtype("fp32")):
         return core.extern_elementwise("", "", [arg0, arg1], {

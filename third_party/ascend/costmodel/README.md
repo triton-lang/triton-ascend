@@ -36,6 +36,38 @@ the native passes and locates installed assets. `python/setup.py` copies
 Python package. That installed directory is generated runtime data, not a
 source-of-truth Cost Model directory.
 
+## SIMD/SIMT route eligibility
+
+Classification is enabled by default. Set
+`TRITON_ASCEND_COSTMODEL_ENABLE_CLASSIFICATION=0` or pass
+`costmodel_enable_classification=False` to bypass rules 01, 02 and 05.
+This restores unrestricted route evaluation and the original post-layout
+warp heuristic. An explicit kernel option takes precedence over the environment.
+The switch applies to `auto` and `report` only. Scope `off` still disables routing.
+
+With classification enabled and `compile_mode="simd_simt"`, both `auto` and `report` first inspect the
+optimized TTIR before layout merging. Any one of these conditions admits the
+kernel to route selection.
+
+- **01** A supported compute operation has a short tensor input. Skip the
+  predicate of `arith.select`, address-only or memory-mask-only arithmetic,
+  and `tt.histogram` itself.
+- **02** TA's `ptr::PtrAnalysis` and the axis test shared with
+  `TritonToUnstructure` identify an unstructured load, store, atomic RMW or
+  CAS. A fixed stride, a gather opcode or a loaded index alone cannot qualify
+  an access. The analysis runs on a disposable clone.
+- **05** A reduce or scan has a short tensor input. At 256 bytes or more,
+  only a reduce that directly returns AND, OR or a product of the corresponding
+  pair of region arguments qualifies.
+
+A short input has a static last dimension greater than one and a last-dimension
+size strictly below 2048 bits. The reduction axis does not affect this test.
+Eligible kernels use four warps unless the caller supplied a warp count.
+On a miss, the compiler keeps the original warp count, records the effective
+scope mode as `off`, and skips layout merging, candidate construction and
+route scoring. Explicit `off` always takes precedence. These checks only
+control the SIMD/SIMT route model.
+
 ## Coverage boundary
 
 Coverage is checked before candidate scoring.  An unknown `scf.for` trip count

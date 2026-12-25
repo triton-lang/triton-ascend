@@ -406,9 +406,40 @@ private:
     return false;
   }
 
+  /// Two transfers from one producer block to the same consumer block can be
+  /// issued in either order, so a wait retained for one does not order the
+  /// other; the block-level graph cannot tell which transfer is later. When
+  /// any VectorToCube pair has multiple dependencies, redundant-edge marking
+  /// stops before changing any edge.
+  bool hasMultipleDependenciesToTarget(const llvm::SmallVectorImpl<Edge> &edges,
+                                       int target) const {
+    bool found = false;
+    for (const Edge &edge : edges) {
+      if (edge.target != target || !edge.dependency)
+        continue;
+      if (found)
+        return true;
+      found = true;
+    }
+    return false;
+  }
+
   /// Computes reachability using topological sorting and marks explicit
   /// dependencies with alternative paths as redundant.
   void analyzeRedundantEdges() {
+    for (const auto &entry : graph_) {
+      for (const Edge &edge : entry.second) {
+        if (edge.dependency &&
+            edge.dependency->type == DependencyType::VectorToCube &&
+            hasMultipleDependenciesToTarget(entry.second, edge.target)) {
+          LOG_DEBUG("Multiple V->C dependencies from block "
+                    << entry.first << " to block " << edge.target
+                    << "; skip redundant-edge marking.\n");
+          return;
+        }
+      }
+    }
+
     llvm::SmallVector<int> topologicalOrder;
     if (!getTopologicalOrder(topologicalOrder)) {
       LOG_DEBUG("Dependency graph contains a cycle; skip redundant-edge "

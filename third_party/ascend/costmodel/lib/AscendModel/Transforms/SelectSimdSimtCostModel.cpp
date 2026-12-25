@@ -394,10 +394,19 @@ struct SelectSimdSimtCostModelPass
           signalPassFailure();
           return;
         }
-        if (auto count = object->getInteger("physical_vector_core_count_hint"))
-          options.physicalVectorCoreCountHint = std::max<int64_t>(0, *count);
-        if (auto count = object->getInteger("physical_aicore_count_hint"))
-          options.physicalAiCoreCountHint = std::max<int64_t>(0, *count);
+        if (object->get("physical_vector_core_count") ||
+            object->get("physical_aicore_count")) {
+          auto aiv = object->getInteger("physical_vector_core_count");
+          auto aic = object->getInteger("physical_aicore_count");
+          if (!aiv || !aic || *aiv < 0 || *aic < 0 || *aiv > INT32_MAX ||
+              *aic > INT32_MAX || (*aiv == 0) != (*aic == 0)) {
+            module.emitError("invalid physical AIC/AIV core counts");
+            signalPassFailure();
+            return;
+          }
+          options.physicalVectorCoreCount = *aiv;
+          options.physicalAiCoreCount = *aic;
+        }
         if (auto count = object->getInteger("cv_aiv_subblock_count")) {
           if (*count != 1 && *count != 2) {
             module.emitError("invalid CV AIV subblock count");

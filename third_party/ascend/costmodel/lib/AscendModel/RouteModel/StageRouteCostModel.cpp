@@ -3220,9 +3220,9 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
        ++index)
     usesCubeExecution |= costTable.stages[index].features.hasDot &&
                          plan.implementations[index].mode == StageMode::SIMD;
-  const int64_t vectorCores = costTable.physicalCoreCountHint;
-  const int64_t aiCores = costTable.physicalAiCoreCountHint > 0
-                              ? costTable.physicalAiCoreCountHint
+  const int64_t vectorCores = costTable.physicalVectorCoreCount;
+  const int64_t aiCores = costTable.physicalAiCoreCount > 0
+                              ? costTable.physicalAiCoreCount
                               : vectorCores;
   const bool usesAiSchedule = usesCubeExecution;
   const int64_t schedulingSlots = usesAiSchedule ? aiCores : vectorCores;
@@ -3912,7 +3912,7 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
   // resident.
   if (plan.candidate == StageKernelRouteKind::AllSIMD &&
       plan.runtimePhysicalProgramCount > 0 &&
-      plan.runtimePhysicalProgramCount < costTable.physicalCoreCountHint &&
+      plan.runtimePhysicalProgramCount < costTable.physicalVectorCoreCount &&
       costTable.simdIndependentLoadGroupKernelStartupCycles > 0.0) {
     for (size_t index = 0; index < costTable.stages.size(); ++index) {
       const LogicalStageCost &stage = costTable.stages[index];
@@ -5130,8 +5130,9 @@ mlir::ascend::solveStageRoutes(const StageCostTable &costTable,
               subblocks == (hasCube(trial) ? costTable.cvAivSubblocks : 1);
           // Rank with the SAME parent Q for SIMD and local SIMT. CV1:2 has
           // already partitioned the SIMT payload; it must not divide Q again.
-          const bool haveRuntimeSchedule = costTable.logicalProgramCount > 0 &&
-                                           costTable.physicalCoreCountHint > 0;
+          const bool haveRuntimeSchedule =
+              costTable.logicalProgramCount > 0 &&
+              costTable.physicalVectorCoreCount > 0;
           if (haveRuntimeSchedule && candidateLegal)
             candidateTotal =
                 applyRuntimeSchedule(trial, costTable, scopeHandoff)
@@ -5281,9 +5282,9 @@ mlir::ascend::solveStageRoutes(const StageCostTable &costTable,
                    [](const auto &stage) { return stage.features.hasDot; });
   result.calibrationLogicalPrograms = costTable.logicalProgramCount;
   result.calibrationSchedulingSlots =
-      cubeContext && costTable.physicalAiCoreCountHint > 0
-          ? costTable.physicalAiCoreCountHint
-          : costTable.physicalCoreCountHint;
+      cubeContext && costTable.physicalAiCoreCount > 0
+          ? costTable.physicalAiCoreCount
+          : costTable.physicalVectorCoreCount;
   result.calibrationAivPartitions = cubeContext ? costTable.cvAivSubblocks : 1;
   removeAutoBlockifyCostFromAllSIMD(result.allSimd, costTable);
   if (result.allSimd.diagnostic<bool>(

@@ -688,6 +688,11 @@ struct CandidateProfile {
   HardwareProfile hardware;
   std::shared_ptr<DeferredIndirectParameters> deferredIndirect;
   std::vector<std::string> compatibleTargets;
+  struct CoreCounts {
+    int64_t aic;
+    int64_t aiv;
+  };
+  std::map<std::string, CoreCounts> physicalCoreCounts;
   std::string scoreUnit;
   std::string contentSha256;
   std::string selectionContentSha256;
@@ -2760,6 +2765,29 @@ loadCandidateProfileUncached(llvm::StringRef pathRef, unsigned sections,
     hardware.reductionProfile = std::move(*loaded);
   }
 
+  if (const auto *value = root->get("physical_core_counts")) {
+    const auto *counts = value->getAsObject();
+    if (!counts)
+      reader.setError("profile.physical_core_counts must be an object");
+    else
+      for (const auto &entry : *counts) {
+        const auto *cores = entry.second.getAsObject();
+        const llvm::StringRef sku = entry.first;
+        if (!cores || sku.empty()) {
+          reader.setError("expected a named SKU with AIC and AIV counts");
+          break;
+        }
+        const auto path = ("profile.physical_core_counts." + sku).str();
+        const auto aic = reader.integer(*cores, "aic", path);
+        const auto aiv = reader.integer(*cores, "aiv", path);
+        if (aic <= 0 || aiv <= 0 || aic > INT32_MAX || aiv > INT32_MAX)
+          reader.setError(path + " requires positive i32 core counts");
+        if (!profile.physicalCoreCounts
+                 .emplace(sku.lower(), CandidateProfile::CoreCounts{aic, aiv})
+                 .second)
+          reader.setError(path + " duplicates a target SKU");
+      }
+  }
   if (const auto *targets = root->getArray("compatible_targets")) {
     for (const llvm::json::Value &target : *targets) {
       auto pattern = target.getAsString();
@@ -4184,7 +4212,7 @@ static llvm::Expected<StageCostModelSummary> evaluateStageModel(
     const SimdSimtFeatureSummary &features, const CandidateProfile &profile,
     unsigned numWarps, bool wholeKernelSuperblockMaterializable,
     bool scopeSuperblockMaterializable, int64_t logicalProgramCount,
-    int64_t physicalCoreCountHint, int64_t physicalAiCoreCountHint,
+    int64_t physicalVectorCoreCount, int64_t physicalAiCoreCount,
     int64_t kernelArgumentCount, ModuleOp module,
     const SimtAnchorPlan *anchorPlan, const SimdSimtCostModelOptions &options,
     const llvm::DenseMap<Operation *, int64_t> &gridTripCounts) {
@@ -4588,13 +4616,13 @@ static llvm::Expected<StageCostModelSummary> evaluateStageModel(
       isVerifiedSimdCubeDotRhsTarget(options.actualTarget);
   hardwareProfile.baseSimtWarpCount = std::max<int64_t>(1, numWarps);
   hardwareProfile.logicalProgramCount = logicalProgramCount;
-  hardwareProfile.physicalCoreCountHint = physicalCoreCountHint;
+  hardwareProfile.physicalVectorCoreCount = physicalVectorCoreCount;
   hardwareProfile.maximumSimtEstimationFactor =
       partitionerOptions.maximumSuperblockFactor;
   hardwareProfile.cvAivSubblocks =
-      options.cvAivSubblocks == 2 && physicalAiCoreCountHint > 0 &&
-              physicalCoreCountHint / physicalAiCoreCountHint == 2 &&
-              physicalCoreCountHint % physicalAiCoreCountHint == 0
+      options.cvAivSubblocks == 2 && physicalAiCoreCount > 0 &&
+              physicalVectorCoreCount / physicalAiCoreCount == 2 &&
+              physicalVectorCoreCount % physicalAiCoreCount == 0
           ? 2
           : 1;
   StageCostEvaluator evaluator;
@@ -4604,8 +4632,8 @@ static llvm::Expected<StageCostModelSummary> evaluateStageModel(
     return costTable.takeError();
   costTable->logicalProgramCount = logicalProgramCount;
   costTable->sourceLogicalProgramCount = options.sourceLogicalProgramCount;
-  costTable->physicalCoreCountHint = physicalCoreCountHint;
-  costTable->physicalAiCoreCountHint = physicalAiCoreCountHint;
+  costTable->physicalVectorCoreCount = physicalVectorCoreCount;
+  costTable->physicalAiCoreCount = physicalAiCoreCount;
   costTable->routeCompletions = profile.kernelTiming.routeCompletions;
   costTable->stageDependencyScheduleEnabled =
       profile.kernelTiming.stageDependencyCompletion.enabled;
@@ -4619,8 +4647,8 @@ static llvm::Expected<StageCostModelSummary> evaluateStageModel(
             argumentCount, operation->getRegion(0).front().getNumArguments());
     });
     const int64_t physicalPrograms =
-        logicalProgramCount > 0 && physicalCoreCountHint > 0
-            ? std::min(logicalProgramCount, physicalCoreCountHint)
+        logicalProgramCount > 0 && physicalVectorCoreCount > 0
+            ? std::min(logicalProgramCount, physicalVectorCoreCount)
             : logicalProgramCount;
     multiResultScan.fixedBoundaryCycles =
         profile.kernelTiming.boundarySystemCycles(kAllSimd, 1, physicalPrograms,
@@ -4646,7 +4674,7 @@ static llvm::Expected<StageCostModelSummary> evaluateStageModel(
     priceF2PredicatedTailParents(factor2->second, *routes, logicalProgramCount,
                                  profile.kernelTiming.simtF2PredicatedTail);
   if (factor2 != routes->allSimtFactorPlans.end() &&
-      factor2->second.runtimePhysicalProgramCount == physicalCoreCountHint) {
+      factor2->second.runtimePhysicalProgramCount == physicalVectorCoreCount) {
     StageRoutePlan &plan = factor2->second;
     auto body = nonAffine.factor2FullGridBodyByIterationCount.find(
         plan.runtimeLoopIterationCount);
@@ -5819,6 +5847,8 @@ llvm::json::Object SimdSimtCostReport::toJSON() const {
   result["shared_microbenchmark_profile"] = std::move(sharedEvidence);
   result["unit"] = scoreUnit;
   result["kernel_argument_count"] = kernelArgumentCount;
+  result["physical_vector_core_count"] = physicalVectorCoreCount;
+  result["physical_aicore_count"] = physicalAiCoreCount;
   result["logical_program_count"] = logicalProgramCount;
   result["source_logical_program_count"] = sourceLogicalProgramCount;
   // Retain the original JSON keys for existing report readers.
@@ -5913,11 +5943,9 @@ mlir::ascend::analyzeSimdSimtFeatures(ModuleOp module,
   return features;
 }
 
-static llvm::Expected<SimdSimtCostReport>
-estimateSimdSimtCandidatesImpl(const SimdSimtFeatureSummary &features,
-                               const SimdSimtCostModelOptions &options,
-                               ModuleOp module,
-                               const SimtAnchorPlan *anchorPlan) {
+static llvm::Expected<SimdSimtCostReport> estimateSimdSimtCandidatesImpl(
+    const SimdSimtFeatureSummary &features, SimdSimtCostModelOptions options,
+    ModuleOp module, const SimtAnchorPlan *anchorPlan) {
   // Reuse the argument-count walk. Report mode validates all dependencies.
   unsigned sections =
       options.includeDiagnosticStageDetailsInJSON ? FullProfile : 0;
@@ -5948,6 +5976,18 @@ estimateSimdSimtCandidatesImpl(const SimdSimtFeatureSummary &features,
                                    profile.hardware.target.c_str(),
                                    options.actualTarget.c_str());
 
+  // Device limits apply as a pair. Never combine an observed count with
+  // nominal capacity or infer a SKU from a compatible target family.
+  if (!options.physicalVectorCoreCount && !options.physicalAiCoreCount) {
+    auto it = profile.physicalCoreCounts.find(
+        llvm::StringRef(options.actualTarget).lower());
+    if (it != profile.physicalCoreCounts.end()) {
+      options.physicalVectorCoreCount = it->second.aiv;
+      options.physicalAiCoreCount = it->second.aic;
+    }
+  }
+  report.physicalVectorCoreCount = options.physicalVectorCoreCount;
+  report.physicalAiCoreCount = options.physicalAiCoreCount;
   report.profileVersion = profile.hardware.profileVersion;
   report.profileTarget = profile.hardware.target;
   report.actualTarget = options.actualTarget;
@@ -6018,7 +6058,7 @@ estimateSimdSimtCandidatesImpl(const SimdSimtFeatureSummary &features,
       features, profile, static_cast<unsigned>(numWarps),
       options.wholeKernelSuperblockMaterializable,
       options.scopeSuperblockMaterializable, options.logicalProgramCount,
-      options.physicalVectorCoreCountHint, options.physicalAiCoreCountHint,
+      options.physicalVectorCoreCount, options.physicalAiCoreCount,
       report.kernelArgumentCount, module, anchorPlan, options, gridTripCounts);
   if (!stageModel)
     return stageModel.takeError();

@@ -943,9 +943,9 @@ struct StageCostTable {
   /// Launch count before backend row coalescing.
   int64_t sourceLogicalProgramCount = 0;
   /// AIV/Vector-core count used by pure-AIV routes.
-  int64_t physicalCoreCountHint = 0;
+  int64_t physicalVectorCoreCount = 0;
   /// AIC core count used by Cube-bearing routes.
-  int64_t physicalAiCoreCountHint = 0;
+  int64_t physicalAiCoreCount = 0;
   int64_t cvAivSubblocks = 1;
   int64_t baseSimtWarpCount = 1;
   /// Per-transfer MTE2 program establishment cost from the SIMD hardware

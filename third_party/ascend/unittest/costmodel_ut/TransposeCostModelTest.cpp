@@ -966,8 +966,6 @@ TEST(TransposeCostModelTest,
     opts.numWarps = 4;
     opts.compileOn91095 = true;
     opts.logicalProgramCount = 128;
-    opts.physicalVectorCoreCountHint = 56;
-    opts.physicalAiCoreCountHint = 28;
     return opts;
   };
 

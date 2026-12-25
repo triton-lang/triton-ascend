@@ -483,7 +483,7 @@ inline bool priceCompatibleSchedule(const StageRoutePlan &plan, int64_t factor,
     return plan.runtimeFullGroupCount == 1 && plan.runtimeTailProgramCount == 0;
   return options.compileOn91095 &&
          options.wholeKernelSuperblockMaterializable &&
-         options.physicalVectorCoreCountHint == 56 &&
+         options.physicalVectorCoreCount == 56 &&
          plan.runtimeFullGroupCount == 0 && plan.runtimeTailProgramCount == 1;
 }
 

@@ -270,6 +270,12 @@ class _BatchLaunchHandler:
 
             mode = kwargs.get("auto_simt_scope_mode") or os.environ.get("TRITON_ASCEND_AUTO_SIMT_SCOPE")
             if _normalize_auto_simt_scope_mode(mode) != "off":
+                # The JIT memory cache is checked before NPUOptions is built.
+                limit = os.getenv("NPU_DEVICE_LIMIT")
+                if limit and "costmodel_device_limit" not in fn.arg_names:
+                    kwargs = {**kwargs, "costmodel_device_limit": limit}
+                    if binding:
+                        binding["options"]["costmodel_device_limit"] = limit
                 # Automatic batching may already have resolved the callback.
                 # Pass the same grid to the launcher and both JIT cache paths.
                 if callable(grid) and not warmup:

@@ -33,11 +33,13 @@
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
+#include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/SymbolTable.h"
 #include "llvm/ADT/SmallString.h"
 
 #include <algorithm>
 #include <iterator>
+#include <optional>
 #include <string>
 
 namespace TritonAscendOpConverters {
@@ -799,18 +801,6 @@ LogicalResult IndexSelectSimdConverter::matchAndRewrite(
     ConversionPatternRewriter &rewriter) const {
   auto loc = op.getLoc();
 
-  // Get converted operands
-  Value src = adaptor.getSrc();
-  {
-    OpBuilder::InsertionGuard guard(rewriter);
-    rewriter.setInsertionPoint(op);
-    auto pointer =
-        materializeMemoryPointer(op.getSrc(), src, pointerInfos, rewriter);
-    if (failed(pointer))
-      return rewriter.notifyMatchFailure(op,
-                                         "cannot materialize memory address");
-    src = *pointer;
-  }
   Value indexTensor = adaptor.getIndex();
   auto srcShapeVals = adaptor.getSrcShape();
   auto srcOffsetVals = adaptor.getSrcOffset();
@@ -826,11 +816,6 @@ LogicalResult IndexSelectSimdConverter::matchAndRewrite(
   auto elemType = resultTensorType.getElementType();
   auto resultShape = resultTensorType.getShape();
 
-  // Convert src (tt.ptr -> memref) to the correct memref shape
-  // src is now memref<?xT> after type conversion, need to reinterpret to full
-  // shape
-  auto srcMemRefType = cast<MemRefType>(src.getType());
-
   // DenseI32ArrayAttr can be implicitly converted to ArrayRef<int32_t>
   ArrayRef<int32_t> readShape = readShapeAttr;
 
@@ -842,6 +827,85 @@ LogicalResult IndexSelectSimdConverter::matchAndRewrite(
     }
     return val;
   };
+
+  // Extract a compile-time integer constant, peeking through index_cast ops
+  // emitted by the Python frontend for constexpr operands.
+  auto getConstantIndex = [](Value val) -> std::optional<int64_t> {
+    if (auto cst = getConstantIntValue(val))
+      return cst;
+    if (auto castOp = val.getDefiningOp<arith::IndexCastOp>()) {
+      if (auto cstOp = castOp.getIn().getDefiningOp<arith::ConstantOp>()) {
+        if (auto intAttr = dyn_cast<IntegerAttr>(cstOp.getValue())) {
+          const llvm::APInt &apVal = intAttr.getValue();
+          if (apVal.getBitWidth() <= 64)
+            return apVal.getSExtValue();
+        }
+      }
+    } else if (auto castOp = val.getDefiningOp<arith::IndexCastUIOp>()) {
+      if (auto cstOp = castOp.getIn().getDefiningOp<arith::ConstantOp>()) {
+        if (auto intAttr = dyn_cast<IntegerAttr>(cstOp.getValue())) {
+          const llvm::APInt &apVal = intAttr.getValue();
+          if (apVal.getBitWidth() < 64 ||
+              (apVal.getBitWidth() == 64 && !apVal.isSignBitSet()))
+            return static_cast<int64_t>(apVal.getZExtValue());
+        }
+      }
+    }
+    return std::nullopt;
+  };
+
+  // Pre-scan static bounds across all non-selected axes to detect statically
+  // empty reads before emitting any pointer or arithmetic IR.
+  SmallVector<std::optional<int64_t>> constSrcShapes(srcShapeVals.size());
+  SmallVector<std::optional<int64_t>> constSrcOffsets(srcOffsetVals.size());
+  bool isStaticallyEmpty = false;
+  for (size_t i = 0; i < srcShapeVals.size(); ++i) {
+    constSrcShapes[i] = getConstantIndex(srcShapeVals[i]);
+    if (i == static_cast<size_t>(dim))
+      continue;
+    constSrcOffsets[i] = getConstantIndex(srcOffsetVals[i]);
+    int64_t readSize = static_cast<int64_t>(readShape[i]);
+    if (readSize <= 0 ||
+        (constSrcShapes[i].has_value() && *constSrcShapes[i] <= 0)) {
+      isStaticallyEmpty = true;
+    } else if (constSrcShapes[i].has_value() &&
+               constSrcOffsets[i].has_value()) {
+      int64_t clampedOff = std::max<int64_t>(0, *constSrcOffsets[i]);
+      if (clampedOff >= *constSrcShapes[i])
+        isStaticallyEmpty = true;
+    }
+  }
+
+  // Allocate output buffer
+  auto resultMemRefType = MemRefType::get(resultShape, elemType);
+  auto outputBuffer = rewriter.create<memref::AllocOp>(loc, resultMemRefType);
+
+  if (isStaticallyEmpty) {
+    Value zeroVal =
+        rewriter.create<arith::ConstantOp>(loc, rewriter.getZeroAttr(elemType));
+    rewriter.create<linalg::FillOp>(loc, ValueRange{zeroVal},
+                                    ValueRange{outputBuffer});
+    auto resultTensor = rewriter.create<bufferization::ToTensorOp>(
+        loc, resultTensorType, outputBuffer, true, true);
+    if (wasBoolToInt8)
+      resultTensor->setAttr(wasBoolToInt8AttrName, rewriter.getBoolAttr(true));
+    resultTensor->setAttr("index_select_simd", rewriter.getUnitAttr());
+    rewriter.replaceOp(op, resultTensor);
+    return success();
+  }
+
+  // Convert src (tt.ptr -> memref) to the correct memref shape
+  Value src = adaptor.getSrc();
+  {
+    OpBuilder::InsertionGuard guard(rewriter);
+    rewriter.setInsertionPoint(op);
+    auto pointer =
+        materializeMemoryPointer(op.getSrc(), src, pointerInfos, rewriter);
+    if (failed(pointer))
+      return rewriter.notifyMatchFailure(op,
+                                         "cannot materialize memory address");
+    src = *pointer;
+  }
 
   // Build multi-dimensional memref type and determine static sizes
   // Merge two passes: build fullSrcShape and staticSizes in one loop
@@ -858,10 +922,9 @@ LogicalResult IndexSelectSimdConverter::matchAndRewrite(
       staticSize = ShapedType::kDynamic;
       fullSrcShape.push_back(ShapedType::kDynamic);
       sizes.push_back(toIndexValue(srcShapeVals[i]));
-    } else if (auto constOp =
-                   srcShapeVals[i].getDefiningOp<arith::ConstantIndexOp>()) {
+    } else if (constSrcShapes[i].has_value() && *constSrcShapes[i] > 0) {
       // Static dimension: use constant value
-      staticSize = constOp.value();
+      staticSize = *constSrcShapes[i];
       fullSrcShape.push_back(staticSize);
     } else {
       // Runtime value: must use dynamic
@@ -916,109 +979,205 @@ LogicalResult IndexSelectSimdConverter::matchAndRewrite(
       loc, fullSrcMemRefType, src, offsets, sizes, strides, staticOffsets,
       staticSizes, staticStrides);
 
-  // Allocate output buffer
-  auto resultMemRefType = MemRefType::get(resultShape, elemType);
-  auto outputBuffer = rewriter.create<memref::AllocOp>(loc, resultMemRefType);
+  // Precompute loop-invariant clamped offsets and copy sizes for every
+  // non-selected dimension so reads never cross the logical src_shape boundary:
+  //   clampedOff  = max(0, src_offset[i])
+  //   copySize[i] = min(read_shape[i], max(0, src_shape[i] - clampedOff))
+  auto zeroIdx = rewriter.create<arith::ConstantIndexOp>(loc, 0);
+  SmallVector<OpFoldResult> clampedSrcOffsets(srcOffsetVals.size());
+  SmallVector<OpFoldResult> clampedCopySizes(srcOffsetVals.size());
+  bool isStaticallyTruncated = false;
+  Value dynamicNeedsFill;
+  Value dynamicHasValid;
+
+  for (size_t i = 0; i < srcOffsetVals.size(); ++i) {
+    if (i == static_cast<size_t>(dim))
+      continue;
+
+    int64_t readSize = static_cast<int64_t>(readShape[i]);
+    if (constSrcShapes[i].has_value() && constSrcOffsets[i].has_value()) {
+      int64_t clampedOff = std::max<int64_t>(0, *constSrcOffsets[i]);
+      int64_t remaining = *constSrcShapes[i] - clampedOff;
+      int64_t copySize = std::min<int64_t>(readSize, remaining);
+      clampedSrcOffsets[i] = rewriter.getIndexAttr(clampedOff);
+      clampedCopySizes[i] = rewriter.getIndexAttr(copySize);
+      if (copySize < readSize)
+        isStaticallyTruncated = true;
+      continue;
+    }
+
+    Value shapeVal =
+        constSrcShapes[i].has_value()
+            ? rewriter.create<arith::ConstantIndexOp>(loc, *constSrcShapes[i])
+                  .getResult()
+            : toIndexValue(srcShapeVals[i]);
+    Value readSizeVal = rewriter.create<arith::ConstantIndexOp>(loc, readSize);
+
+    Value clampedOffVal;
+    if (constSrcOffsets[i].has_value()) {
+      int64_t cOff = std::max<int64_t>(0, *constSrcOffsets[i]);
+      clampedSrcOffsets[i] = rewriter.getIndexAttr(cOff);
+      if (cOff > 0)
+        clampedOffVal = rewriter.create<arith::ConstantIndexOp>(loc, cOff);
+    } else {
+      clampedOffVal = rewriter.create<arith::MaxSIOp>(
+          loc, toIndexValue(srcOffsetVals[i]), zeroIdx);
+      clampedSrcOffsets[i] = clampedOffVal;
+    }
+
+    Value diff =
+        clampedOffVal
+            ? rewriter.create<arith::SubIOp>(loc, shapeVal, clampedOffVal)
+                  .getResult()
+            : shapeVal;
+    Value remaining = rewriter.create<arith::MaxSIOp>(loc, diff, zeroIdx);
+    Value copySizeVal =
+        rewriter.create<arith::MinSIOp>(loc, remaining, readSizeVal);
+    clampedCopySizes[i] = copySizeVal;
+
+    if (!isStaticallyTruncated) {
+      Value axisTruncated = rewriter.create<arith::CmpIOp>(
+          loc, arith::CmpIPredicate::slt, copySizeVal, readSizeVal);
+      dynamicNeedsFill =
+          dynamicNeedsFill
+              ? rewriter
+                    .create<arith::OrIOp>(loc, dynamicNeedsFill, axisTruncated)
+                    .getResult()
+              : axisTruncated;
+    }
+
+    Value axisNonEmpty = rewriter.create<arith::CmpIOp>(
+        loc, arith::CmpIPredicate::sgt, copySizeVal, zeroIdx);
+    dynamicHasValid =
+        dynamicHasValid
+            ? rewriter.create<arith::AndIOp>(loc, dynamicHasValid, axisNonEmpty)
+                  .getResult()
+            : axisNonEmpty;
+  }
+
+  // Zero-initialize outputBuffer before the loop whenever truncation can leave
+  // trailing lanes unwritten. Define zeroVal outside any scf.if so downstream
+  // HIVM load pad_value extraction stays dominated across the loop.
+  if (isStaticallyTruncated) {
+    Value zeroVal =
+        rewriter.create<arith::ConstantOp>(loc, rewriter.getZeroAttr(elemType));
+    rewriter.create<linalg::FillOp>(loc, ValueRange{zeroVal},
+                                    ValueRange{outputBuffer});
+  } else if (dynamicNeedsFill) {
+    Value zeroVal =
+        rewriter.create<arith::ConstantOp>(loc, rewriter.getZeroAttr(elemType));
+    auto fillIfOp = rewriter.create<scf::IfOp>(loc, dynamicNeedsFill);
+    {
+      OpBuilder::InsertionGuard guard(rewriter);
+      rewriter.setInsertionPointToStart(&fillIfOp.getThenRegion().front());
+      rewriter.create<linalg::FillOp>(loc, ValueRange{zeroVal},
+                                      ValueRange{outputBuffer});
+    }
+    fillIfOp->setAttr(rewriter.getStringAttr("hivm.unlikely_condition"),
+                      UnitAttr::get(rewriter.getContext()));
+  }
 
   // Get indices tensor type for extracting
   auto indicesTensorType = cast<RankedTensorType>(indexTensor.getType());
   int64_t numIndices = indicesTensorType.getShape()[0];
-
-  // Create for loop
-  auto zeroIdx = rewriter.create<arith::ConstantIndexOp>(loc, 0);
   auto numIndicesVal = rewriter.create<arith::ConstantIndexOp>(loc, numIndices);
   auto stepOne = rewriter.create<arith::ConstantIndexOp>(loc, 1);
-  auto forOp =
-      rewriter.create<scf::ForOp>(loc, zeroIdx, numIndicesVal, stepOne);
 
-  // Mark as parallel loop
-  forOp->setAttr("hivm.parallel_loop", rewriter.getUnitAttr());
+  auto emitCopyLoop = [&]() {
+    auto forOp =
+        rewriter.create<scf::ForOp>(loc, zeroIdx, numIndicesVal, stepOne);
 
-  // Build loop body
-  Block *loopBody = forOp.getBody();
-  auto savedInsertionPoint = rewriter.saveInsertionPoint();
-  rewriter.setInsertionPointToStart(loopBody);
+    // Mark as parallel loop
+    forOp->setAttr("hivm.parallel_loop", rewriter.getUnitAttr());
 
-  // Remove the terminator temporarily
-  Operation *terminator = &loopBody->back();
-  rewriter.setInsertionPoint(terminator);
+    // Build loop body
+    Block *loopBody = forOp.getBody();
+    OpBuilder::InsertionGuard loopGuard(rewriter);
+    rewriter.setInsertionPoint(loopBody->getTerminator());
 
-  Value iv = forOp.getInductionVar();
+    Value iv = forOp.getInductionVar();
 
-  // Extract index from indices tensor
-  Value selectedIdx =
-      rewriter.create<tensor::ExtractOp>(loc, indexTensor, ValueRange{iv});
-  Value selectedIdxAsIndex = rewriter.create<arith::IndexCastOp>(
-      loc, rewriter.getIndexType(), selectedIdx);
+    // Extract index from indices tensor
+    Value selectedIdx =
+        rewriter.create<tensor::ExtractOp>(loc, indexTensor, ValueRange{iv});
+    Value selectedIdxAsIndex = rewriter.create<arith::IndexCastOp>(
+        loc, rewriter.getIndexType(), selectedIdx);
 
-  // Build source subview offsets/sizes/strides
-  SmallVector<OpFoldResult> srcSubviewOffsets, srcSubviewSizes,
-      srcSubviewStrides;
+    // Build source subview offsets/sizes/strides
+    SmallVector<OpFoldResult> srcSubviewOffsets, srcSubviewSizes,
+        srcSubviewStrides;
 
-  for (size_t i = 0; i < srcOffsetVals.size(); ++i) {
-    if (i == static_cast<size_t>(dim)) {
-      // Use the selected index for this dimension
-      srcSubviewOffsets.push_back(selectedIdxAsIndex);
-      srcSubviewSizes.push_back(rewriter.getIndexAttr(1));
-    } else {
-      // Use provided offset and read size for other dimensions
-      Value offsetVal = srcOffsetVals[i];
-      if (!offsetVal.getType().isIndex()) {
-        offsetVal = rewriter.create<arith::IndexCastOp>(
-            loc, rewriter.getIndexType(), offsetVal);
+    for (size_t i = 0; i < srcOffsetVals.size(); ++i) {
+      if (i == static_cast<size_t>(dim)) {
+        // Use the selected index for this dimension
+        srcSubviewOffsets.push_back(selectedIdxAsIndex);
+        srcSubviewSizes.push_back(rewriter.getIndexAttr(1));
+      } else {
+        srcSubviewOffsets.push_back(clampedSrcOffsets[i]);
+        srcSubviewSizes.push_back(clampedCopySizes[i]);
       }
-      srcSubviewOffsets.push_back(offsetVal);
-      srcSubviewSizes.push_back(rewriter.getIndexAttr(readShape[i]));
+      srcSubviewStrides.push_back(rewriter.getIndexAttr(1));
     }
-    srcSubviewStrides.push_back(rewriter.getIndexAttr(1));
-  }
 
-  auto srcSubview = rewriter.create<memref::SubViewOp>(
-      loc, srcMemRef, srcSubviewOffsets, srcSubviewSizes, srcSubviewStrides);
+    auto srcSubview = rewriter.create<memref::SubViewOp>(
+        loc, srcMemRef, srcSubviewOffsets, srcSubviewSizes, srcSubviewStrides);
 
-  // Build destination subview
-  SmallVector<OpFoldResult> dstSubviewOffsets, dstSubviewSizes,
-      dstSubviewStrides;
-  for (size_t i = 0; i < resultShape.size(); ++i) {
-    if (i == static_cast<size_t>(dim)) {
-      dstSubviewOffsets.push_back(iv);
-      dstSubviewSizes.push_back(rewriter.getIndexAttr(1));
+    // Build destination subview
+    SmallVector<OpFoldResult> dstSubviewOffsets, dstSubviewSizes,
+        dstSubviewStrides;
+    for (size_t i = 0; i < resultShape.size(); ++i) {
+      if (i == static_cast<size_t>(dim)) {
+        dstSubviewOffsets.push_back(iv);
+        dstSubviewSizes.push_back(rewriter.getIndexAttr(1));
+      } else {
+        dstSubviewOffsets.push_back(rewriter.getIndexAttr(0));
+        dstSubviewSizes.push_back(clampedCopySizes[i]);
+      }
+      dstSubviewStrides.push_back(rewriter.getIndexAttr(1));
+    }
+
+    auto dstSubview =
+        rewriter.create<memref::SubViewOp>(loc, outputBuffer, dstSubviewOffsets,
+                                           dstSubviewSizes, dstSubviewStrides);
+
+    // Check if index_select is on the trailing axis (last dimension)
+    if (static_cast<size_t>(dim) == fullSrcShape.size() - 1) {
+      // For index_select on the trailing axis, mark as discrete memory access
+      // This degrades to scalar read/write handling to avoid alignment issues
+      auto copyOp =
+          rewriter.create<memref::CopyOp>(loc, srcSubview, dstSubview);
+      if (wasBoolToInt8)
+        copyOp->setAttr(wasBoolToInt8AttrName, rewriter.getBoolAttr(true));
+      copyOp->setAttr(ConverterUtils::discreteAttrName, rewriter.getUnitAttr());
     } else {
-      dstSubviewOffsets.push_back(rewriter.getIndexAttr(0));
-      dstSubviewSizes.push_back(rewriter.getIndexAttr(readShape[i]));
+      // For index_select on non-trailing axes, add stride alignment annotation
+      // This tells the backend to handle address alignment for DMA operations
+      auto dstMarkOp = rewriter.create<annotation::MarkOp>(loc, dstSubview);
+      dstMarkOp->setAttr(
+          "hfusion.stride_align_dims",
+          rewriter.getDenseI32ArrayAttr({static_cast<int32_t>(dim)}));
+      dstMarkOp->setAttr("hfusion.stride_align_value_in_byte",
+                         rewriter.getDenseI32ArrayAttr({32}));
+
+      // Copy from source to destination
+      auto copyOp =
+          rewriter.create<memref::CopyOp>(loc, srcSubview, dstSubview);
+      if (wasBoolToInt8)
+        copyOp->setAttr(wasBoolToInt8AttrName, rewriter.getBoolAttr(true));
     }
-    dstSubviewStrides.push_back(rewriter.getIndexAttr(1));
-  }
+  };
 
-  auto dstSubview = rewriter.create<memref::SubViewOp>(
-      loc, outputBuffer, dstSubviewOffsets, dstSubviewSizes, dstSubviewStrides);
-
-  // Check if index_select is on the trailing axis (last dimension)
-  if (static_cast<size_t>(dim) == fullSrcShape.size() - 1) {
-    // For index_select on the trailing axis, mark as discrete memory access
-    // This degrades to scalar read/write handling to avoid alignment issues
-    auto copyOp = rewriter.create<memref::CopyOp>(loc, srcSubview, dstSubview);
-    if (wasBoolToInt8)
-      copyOp->setAttr(wasBoolToInt8AttrName, rewriter.getBoolAttr(true));
-    copyOp->setAttr(ConverterUtils::discreteAttrName, rewriter.getUnitAttr());
+  // Guard the whole parallel loop externally when dynamic clamping can yield a
+  // zero-length slice so subview/copy stay direct children of the parallel loop
+  // and out-of-range offsets are never materialized into GM subviews.
+  if (dynamicHasValid) {
+    auto copyIfOp = rewriter.create<scf::IfOp>(loc, dynamicHasValid);
+    OpBuilder::InsertionGuard guard(rewriter);
+    rewriter.setInsertionPointToStart(&copyIfOp.getThenRegion().front());
+    emitCopyLoop();
   } else {
-    // For index_select on non-trailing axes, add stride alignment annotation
-    // This tells the backend to handle address alignment for DMA operations
-    auto dstMarkOp = rewriter.create<annotation::MarkOp>(loc, dstSubview);
-    dstMarkOp->setAttr(
-        "hfusion.stride_align_dims",
-        rewriter.getDenseI32ArrayAttr({static_cast<int32_t>(dim)}));
-    dstMarkOp->setAttr("hfusion.stride_align_value_in_byte",
-                       rewriter.getDenseI32ArrayAttr({32}));
-
-    // Copy from source to destination
-    auto copyOp = rewriter.create<memref::CopyOp>(loc, srcSubview, dstSubview);
-    if (wasBoolToInt8)
-      copyOp->setAttr(wasBoolToInt8AttrName, rewriter.getBoolAttr(true));
+    emitCopyLoop();
   }
-
-  // Restore insertion point
-  rewriter.restoreInsertionPoint(savedInsertionPoint);
 
   // Convert memref to tensor
   auto resultTensor = rewriter.create<bufferization::ToTensorOp>(

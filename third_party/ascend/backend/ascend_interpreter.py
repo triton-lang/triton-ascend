@@ -480,25 +480,37 @@ class AscendInterpreterBuilder(InterpreterBuilder):
         src_strides = _compute_strides(src_shape_vals)
         base_addr = int(src_ptr.data.item())
 
-        # Create result tensor
-        result = np.empty(result_shape_vals, dtype=dtype_np)
+        # Create zero-initialized result tensor so truncated boundary lanes are zero-filled
+        result = np.zeros(result_shape_vals, dtype=dtype_np)
+
+        # Compute clamped per-axis offsets and copy sizes for non-selected dimensions
+        tile_shape = []
+        axis_ranges = []
+        is_empty = False
+        for d in range(len(src_shape_vals)):
+            if d == dim:
+                tile_shape.append(1)
+                axis_ranges.append(None)
+            else:
+                offset = src_offset_vals[d] if src_offset_vals[d] != -1 else 0
+                read_size = read_shape_vals[d] if read_shape_vals[d] != -1 else src_shape_vals[d]
+                offset = max(0, offset)
+                remaining = max(0, src_shape_vals[d] - offset)
+                copy_size = max(0, min(read_size, remaining))
+                if copy_size == 0:
+                    is_empty = True
+                tile_shape.append(copy_size)
+                axis_ranges.append(list(range(offset, offset + copy_size)))
+
+        if is_empty:
+            return TensorHandle(result, dtype_tt)
 
         # Perform index_select: for each index, read the specified data
+        from itertools import product
         for out_idx, in_idx in enumerate(indices):
             in_idx = int(in_idx)
             # Generate all coordinates in the tile
-            ranges = []
-            for d in range(len(src_shape_vals)):
-                if d == dim:
-                    ranges.append([in_idx])
-                else:
-                    offset = src_offset_vals[d] if src_offset_vals[d] != -1 else 0
-                    read_size = read_shape_vals[d] if read_shape_vals[d] != -1 else src_shape_vals[d]
-                    # Clamp to valid range
-                    offset = max(0, min(offset, src_shape_vals[d] - 1))
-                    read_size = min(read_size, src_shape_vals[d] - offset)
-                    ranges.append(list(range(offset, offset + read_size)))
-            from itertools import product
+            ranges = [[in_idx] if d == dim else axis_ranges[d] for d in range(len(src_shape_vals))]
             coords = list(product(*ranges))
 
             # Compute address for each element in the tile
@@ -512,26 +524,15 @@ class AscendInterpreterBuilder(InterpreterBuilder):
             mask_array = np.ones_like(addr_array, dtype=bool)
             other_array = np.zeros_like(addr_array, dtype=dtype_np)
             tile_data = _interpreter.load(addr_array, mask_array, other_array, dtype_np)
-            # Reshape tile_data to match read_shape with dim=1 at dim
-            tile_shape = []
-            for d in range(len(src_shape_vals)):
-                if d == dim:
-                    tile_shape.append(1)
-                else:
-                    offset = src_offset_vals[d]
-                    read_size = read_shape_vals[d]
-                    offset = max(0, min(offset, src_shape_vals[d] - 1))
-                    read_size = min(read_size, src_shape_vals[d] - offset)
-                    tile_shape.append(read_size)
             tile_data = tile_data.reshape(tile_shape)
 
-            # Build result slice
+            # Build result slice matching the clamped tile extents
             result_slices = []
             for d in range(len(result_shape_vals)):
                 if d == dim:
                     result_slices.append(slice(out_idx, out_idx + 1))
                 else:
-                    result_slices.append(slice(None))
+                    result_slices.append(slice(0, tile_shape[d]))
             result[tuple(result_slices)] = tile_data
 
         return TensorHandle(result, dtype_tt)

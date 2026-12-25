@@ -137,10 +137,15 @@ computeSimdLinear1DReductionElements(const StageWorkload &work) {
     if (count <= 0.0)
       continue;
     // Hardware disassembly on Ascend 950PR confirms that 1D (rows == 1) SIMD
-    // reductions lower to a linear VLOOP fold + O(1) VCMAX/VCADD tail across
-    // all extents (32..16384), with no O(N log2 N) tree reduction. 2D
-    // (rows > 1) reductions remain on the rowwise / scalarized path.
-    if (std::get<0>(geom) != 1)
+    // reductions, as well as single-result 2D wide-row reductions (extent >=
+    // 256, no multi-result scalarization), lower to linear VLOOP + VCADD/VCMAX
+    // folds without O(N log2 N) tree shuffles.
+    const int64_t rows = std::get<0>(geom);
+    const int64_t extent = std::get<1>(geom);
+    const bool wideSingleResult2D =
+        rows > 1 && extent >= 256 &&
+        work.scalarizedMultiResultReductionCounts.empty();
+    if (rows != 1 && !wideSingleResult2D)
       return std::nullopt;
     totalElements += count * static_cast<double>(std::get<0>(geom)) *
                      static_cast<double>(std::get<1>(geom));

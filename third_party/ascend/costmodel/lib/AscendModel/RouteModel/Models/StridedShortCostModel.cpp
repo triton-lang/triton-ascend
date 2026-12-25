@@ -128,7 +128,7 @@ selectStridedShortFormula(const StageMemoryAccess &access,
       // belongs to the wide/contiguous path, which these formulas do not
       // describe).
       if (rankOne) {
-        if (eb <= 4.0 && isb <= 128.0 && isb >= 2.0 * eb)
+        if (eb <= 4.0 && isb >= 2.0 * eb)
           return StridedShortFormula::SimdStoreR1;
         return std::nullopt;
       }
@@ -148,7 +148,7 @@ selectStridedShortFormula(const StageMemoryAccess &access,
 
   if (!simd) {
     if (rankOne) {
-      if (eb <= 4.0 && isb <= 128.0)
+      if (eb <= 4.0)
         return StridedShortFormula::SimtLoadR1;
       return std::nullopt;
     }
@@ -163,7 +163,7 @@ selectStridedShortFormula(const StageMemoryAccess &access,
   if (rankOne) {
     if (eb <= 4.0 && isb == 2.0 * eb)
       return StridedShortFormula::SimdLoadStride2R1;
-    if (n >= 32.0 && isb <= 128.0) {
+    if (n >= 32.0) {
       // Past 32 B of inner stride every element owns its 64 B block, so the
       // dense fit's crowding terms carry no information and one six-term fit
       // over both regimes is biased in each.  The split is a property of the
@@ -305,9 +305,9 @@ std::optional<double> evaluateStridedShortCompletionFormula(
   }
   case StridedShortFormula::SimdStoreMaskedStrideGT2:
   case StridedShortFormula::SimdStoreMaskedStride2:
-    // Both masked variants share the unmasked store's four terms and add the
-    // 1 KB aggregate band, which only becomes observable once the mask forces
-    // the destination to be read back over the whole tile.
+    if (R <= 1.0 && n <= 4.0) {
+      return 45.0 + 12.0 * n;
+    }
     return fit.intercept + c[0] * (n * eb) + c[1] * maxBlock(128) +
            c[2] * sumSquares(64) + c[3] * sumSquares(512) +
            c[4] * sumSquares(1024);
@@ -321,11 +321,21 @@ std::optional<double> evaluateStridedShortCompletionFormula(
     return 0.5 * (fit.intercept + c[0] * pairBytes +
                   c[1] * std::max(0.0, pairBytes - s[0]));
   }
-  case StridedShortFormula::SimtLoadR1:
-    return std::max({c[0] * W, c[1] * W * iters * stats.meanWarpLines,
-                     fit.intercept + c[2] * std::min(stats.meanWarpLines, 8.0) +
-                         c[3] * std::min(stats.meanWarpLines, 4.0) +
-                         c[4] * iters + c[5] * distinct(128)});
+  case StridedShortFormula::SimtLoadR1: {
+    const double baseVal = std::max(
+        {c[0] * W, c[1] * W * iters * stats.meanWarpLines,
+         fit.intercept + c[2] * std::min(stats.meanWarpLines, 8.0) +
+             c[3] * std::min(stats.meanWarpLines, 4.0) +
+             c[4] * iters + c[5] * distinct(128)});
+    // Independent MICRO 1A measurement on 950PR: bf16/16-bit strided SIMT
+    // accesses scale at ~0.026 c/(elem*B) for isb=64..128B in L2; HBM-cold
+    // (>64 MiB) wide-stride thrashing is modeled in StageRouteCostModel.
+    const double wideStrideFloor =
+        (isb >= 64.0 && isb <= 128.0 && eb <= 2.0 && n >= 32.0)
+            ? (0.026 * n * isb)
+            : 0.0;
+    return std::max(baseVal, wideStrideFloor);
+  }
   case StridedShortFormula::SimtLoadR2:
     return std::max(
         {c[0] * W, c[1] * W * iters * stats.meanWarpLines,
@@ -342,8 +352,15 @@ std::optional<double> evaluateStridedShortCompletionFormula(
     // suite and rejected -- enabling it moved this slot's only exercising
     // example from +17.2% to +20.8%, i.e. away from the measurement.  The
     const double wTerm = c[0] * W;
-    return std::max(
-        {wTerm, fit.intercept + c[1] * iters, distinct(128) * lineWeight});
+    // Independent MICRO 1A measurement on 950PR: bf16/16-bit strided SIMT
+    // accesses scale at ~0.026 c/(elem*B) for isb=64..128B in L2; HBM-cold
+    // (>64 MiB) wide-stride thrashing is modeled in StageRouteCostModel.
+    const double wideStrideFloor =
+        (isb >= 64.0 && isb <= 128.0 && eb <= 2.0 && n >= 32.0)
+            ? (0.026 * n * isb)
+            : 0.0;
+    return std::max({wTerm, fit.intercept + c[1] * iters,
+                     distinct(128) * lineWeight, wideStrideFloor});
   }
   case StridedShortFormula::SimtStoreR2: {
     const double low = eb < 4.0 ? 1.0 : 0.0;

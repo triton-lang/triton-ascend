@@ -160,7 +160,8 @@ evalSimdRow2DBodyUs(const StridedMemoryParameters::SimdParams &sd,
   // 3D+ non-innermost unit-stride SIMD Load lowers to ND_DMA_OUT_TO_UB with
   // UB-padded scattered inner elements (cal_s8: 7.50 ns * (D0*D1), cold==hot).
   if (!isSt && op.ndDmaNonInnerLoadOuterCount > 0) {
-    out.tIterUs = 0.0075 * static_cast<double>(op.ndDmaNonInnerLoadOuterCount);
+    out.tIterUs = sd.ndDmaNonInnerLoadUsPerSlice *
+                  static_cast<double>(op.ndDmaNonInnerLoadOuterCount);
     out.l128 = l128;
     return out;
   }
@@ -417,17 +418,18 @@ evalSimt1DBodyUs(const StridedMemoryParameters::SimtParams &st,
                           ? op.l128Override
                           : StridedMemoryCostModel::exactLines1D(N, isb);
   if (op.isStore) {
+    // Calibrated discrete-mask 1D store scaling: narrow (eb<=2B) incurs extra
+    // masked STG overhead (1.18x), while wide (eb>=4B) drops inactive lines
+    // faster (0.72x).
+    const double discScale =
+        op.isDiscreteMask ? ((eb <= 2) ? 1.18 : 0.72) : 1.0;
     if (!isCold) {
       const auto &ph = st.storeHot;
       const double cL = (eb <= 2) ? ph.c1DL128EbLe2Ns : ph.c1DL128EbGe4Ns;
-      const double discScale =
-          op.isDiscreteMask ? ((eb <= 2) ? 1.18 : 0.72) : 1.0;
       out.tIterUs = std::max(0.025, cL * 1e-3 * l128 * discScale);
       out.hotCongAt56 = ph.congAt56;
     } else {
       const auto &p = (eb <= 2) ? st.store1DEbLe2 : st.store1DEbGe4;
-      const double discScale =
-          op.isDiscreteMask ? ((eb <= 2) ? 1.18 : 0.72) : 1.0;
       out.tIterUs = std::max(p.cIterUs + p.cIssueNs * 1e-3 * N / W,
                              p.cL128Ns * 1e-3 * l128) *
                     discScale;
@@ -854,6 +856,9 @@ StridedMemoryParameters::load(llvm::StringRef path) {
       d.scalar2DColdLockUs =
           readNumberOr(*o, "scalar_2d_cold_lock_us", d.scalar2DColdLockUs);
     }
+    res->simd.ndDmaNonInnerLoadUsPerSlice =
+        readNumberOr(*simd, "nd_dma_non_inner_load_us_per_slice",
+                     res->simd.ndDmaNonInnerLoadUsPerSlice);
   }
 
   if (const auto *simt = root->getObject("simt")) {
@@ -1065,6 +1070,7 @@ bool StridedMemoryParameters::isValid() const {
       simd.scalar2DStore.tIterUs,
       simd.discreteRmwStore.tLatUs,
       simd.discreteRmwStore.hotContigLatUs,
+      simd.ndDmaNonInnerLoadUsPerSlice,
       simt.wfRegSpillSlope,
       simt.discreteLoadHot.floorUs,
       simt.discreteLoadHot.baseUs,
@@ -1116,9 +1122,10 @@ double StridedMemoryCostModel::exactLines2D(int64_t R, int64_t runBytes,
   // Cap by total bounding cache-line span ONLY when pitchBytes < lineBytes so
   // multiple short rows sharing one 128B line are never double-counted.
   if (pitchBytes < lineBytes) {
-    const double spanLines =
-        std::ceil(static_cast<double>((R - 1) * pitchBytes + runBytes) /
-                  static_cast<double>(lineBytes));
+    const double spanLines = std::ceil(
+        (static_cast<double>(R - 1) * static_cast<double>(pitchBytes) +
+         static_cast<double>(runBytes)) /
+        static_cast<double>(lineBytes));
     return std::min(static_cast<double>(R) * avgPerRow, spanLines);
   }
   return static_cast<double>(R) * avgPerRow;
@@ -1444,8 +1451,8 @@ StridedMemoryCostModel::EvalResult StridedMemoryCostModel::evaluateStageOps(
       const auto &a = expanded[i].desc;
       const bool aMaskOk = !a.masked || !a.maskDependsOnInnerAxis;
       if (a.isStore && a.kind == StridedOpKind::ElemStrided1D && aMaskOk &&
-          a.S == 2 && a.staticInnerStride && a.basePointerId != 0 &&
-          a.l128Override <= 0.0) {
+          !a.isDiscreteMask && a.S == 2 && a.staticInnerStride &&
+          a.basePointerId != 0 && a.l128Override <= 0.0) {
         size_t matchIdx = expanded.size();
         for (size_t j = i + 1; j < expanded.size(); ++j) {
           if (consumed[j])
@@ -1453,9 +1460,10 @@ StridedMemoryCostModel::EvalResult StridedMemoryCostModel::evaluateStageOps(
           const auto &b = expanded[j].desc;
           const bool bMaskOk = !b.masked || !b.maskDependsOnInnerAxis;
           if (b.isStore && b.kind == StridedOpKind::ElemStrided1D && bMaskOk &&
-              b.masked == a.masked && b.S == 2 && b.staticInnerStride &&
-              b.basePointerId == a.basePointerId && b.N == a.N &&
-              b.elementBits == a.elementBits) {
+              !b.isDiscreteMask && b.masked == a.masked && b.S == 2 &&
+              b.staticInnerStride && b.basePointerId == a.basePointerId &&
+              b.N == a.N && b.elementBits == a.elementBits &&
+              b.l128Override <= 0.0) {
             if (!a.baseOffsetMod2 || !b.baseOffsetMod2 ||
                 *a.baseOffsetMod2 != *b.baseOffsetMod2) {
               matchIdx = j;
@@ -1582,6 +1590,11 @@ StridedMemoryCostModel::EvalResult StridedMemoryCostModel::evaluateStageOps(
     return mx + extraW * (sm - mx);
   };
 
+  // Dependent load->store copies serialize STG behind LDG completion
+  // (mirroring ContiguousMemoryCostModel depStoreWeight).
+  const double simtRwW = hasM1StSerial ? 0.85
+                                       : (hasDepCopy ? (has1DSt ? 1.00 : 0.80)
+                                                     : ov.simtRwMinWeight);
   double tLd1 = 0.0, tSt1 = 0.0, tRw1 = 0.0;
   if (mode == StageMode::SIMD) {
     tLd1 = combineGroup(ldTimes, ov.simdMultiLoadExtraWeight);
@@ -1614,12 +1627,7 @@ StridedMemoryCostModel::EvalResult StridedMemoryCostModel::evaluateStageOps(
     const double stW =
         hasSamePtrMultiStore ? 0.65 : ov.simtMultiStoreExtraWeight;
     tSt1 = combineGroup(stTimes, stW);
-    // Dependent load->store copies serialize STG behind LDG completion
-    // (mirroring ContiguousMemoryCostModel depStoreWeight).
-    const double rwW = hasM1StSerial ? 0.85
-                                     : (hasDepCopy ? (has1DSt ? 1.00 : 0.80)
-                                                   : ov.simtRwMinWeight);
-    tRw1 = std::max(tLd1, tSt1) + rwW * std::min(tLd1, tSt1);
+    tRw1 = std::max(tLd1, tSt1) + simtRwW * std::min(tLd1, tSt1);
   }
 
   double tCore1Iter = tRw1;
@@ -1644,10 +1652,8 @@ StridedMemoryCostModel::EvalResult StridedMemoryCostModel::evaluateStageOps(
           tStLat +
           fD * tStQ * (1.0 + sys.simtSbStoreCongestionPerLog2F * std::log2(fD));
     }
-    const double rwW = hasM1StSerial ? 0.85
-                                     : (hasDepCopy ? (has1DSt ? 1.00 : 0.80)
-                                                   : ov.simtRwMinWeight);
-    tCore1Iter = std::max(tLdCore, tStCore) + rwW * std::min(tLdCore, tStCore);
+    tCore1Iter =
+        std::max(tLdCore, tStCore) + simtRwW * std::min(tLdCore, tStCore);
     l128LdCore = fD * l128Ld1;
     l128StCore = fD * l128St1;
   }

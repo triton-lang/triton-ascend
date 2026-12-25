@@ -137,6 +137,7 @@ public:
     ColMajorTransposeParams colMajorTranspose;
     MaskOtherDeltaParams maskOtherDelta;
     DiscreteRmwStoreParams discreteRmwStore;
+    double ndDmaNonInnerLoadUsPerSlice = 0.0075;
   };
 
   struct SimtStore1DParams {

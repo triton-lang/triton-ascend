@@ -120,7 +120,8 @@
       "scalar_2d_hot_lo_ns": 50.0,
       "scalar_2d_hot_hi_ns": 73.0,
       "scalar_2d_cold_lock_us": 0.635
-    }
+    },
+    "nd_dma_non_inner_load_us_per_slice": 0.0075
   },
   "simt": {
     "store_1d_cold_eb_le2": {

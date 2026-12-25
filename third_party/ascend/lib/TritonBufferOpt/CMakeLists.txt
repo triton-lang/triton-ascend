@@ -1,12 +1,14 @@
 add_triton_library(TritonBufferOpt
         TritonBufferOptPass.cpp
+        FoldIndexBroadcast.cpp
         GroupedRowCopy.cpp
 
   DEPENDS
-  TritonBufferOptConversionPassIncGen
+  TritonBufferOptPassIncGen
 
   LINK_LIBS PUBLIC
   MLIRArithDialect
+  MLIRDataLayoutInterfaces
   MLIRDialectUtils
   MLIRFuncDialect
   MLIRIR
@@ -14,6 +16,7 @@ add_triton_library(TritonBufferOpt
   MLIRMemRefDialect
   MLIRPass
   MLIRSCFDialect
+  MLIRSideEffectInterfaces
   MLIRSupport
   MLIRTensorDialect
 )

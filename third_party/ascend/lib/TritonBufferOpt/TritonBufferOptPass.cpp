@@ -20,14 +20,13 @@ struct TritonBufferOptPass
   void getDependentDialects(DialectRegistry &registry) const override {
     registry.insert<arith::ArithDialect, func::FuncDialect,
                     linalg::LinalgDialect, memref::MemRefDialect,
-                    scf::SCFDialect,
-                    tensor::TensorDialect>();
+                    scf::SCFDialect, tensor::TensorDialect>();
   }
 
   void runOnOperation() override {
-    // The remaining buffer optimizations keep their current interfaces for
-    // now. They will be moved into this pass one at a time.
-    bufferopt::coalesceGroupedRowCopies(getOperation());
+    ModuleOp module = getOperation();
+    bufferopt::foldIndexBroadcast(module);
+    bufferopt::coalesceGroupedRowCopies(module);
   }
 };
 

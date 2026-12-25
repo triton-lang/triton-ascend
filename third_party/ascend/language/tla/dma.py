@@ -260,10 +260,10 @@ class LoadGM2L1Mode(Enum):
 class LoadGM2L1Params:
     """Configuration for :func:`load_gm_to_l1`.
 
-    :param l2_cache_ctrl: Compile-time MTE2 cache mode from 0 to 4. ``None`` omits the attribute, selecting mode 0.
+    :param l2_cache_ctrl: For ND2NZ, a compile-time MTE2 cache mode from 0 to 4. DN2NZ only accepts
+        ``None``. Both modes default to cache mode 0 when this parameter is omitted.
     :type l2_cache_ctrl: int or None
     :param mode: Select ``ENABLE_ND2NZ`` (default) or ``ENABLE_DN2NZ`` for NCHW input.
-        DN2NZ requires ``l2_cache_ctrl=None`` (fixed cache mode 0).
     :type mode: LoadGM2L1Mode
     """
     l2_cache_ctrl: int = None
@@ -550,7 +550,22 @@ def store_ub_to_gm(src, dst, params=None, _semantic=None):
     _semantic.builder.create_tla_store(src.handle, dst.handle, None if policy is None else policy.value)
 
 
-def _check_dn2nz(src, dst):
+def _load_nd2nz(src, dst, cache, builder):
+    if (_is_fp8_buffer(src) or _is_fp8_buffer(dst)) and (len(dst.shape) != 4 or dst.shape[-1] != 32):
+        raise ValueError("tla.load_gm_to_l1 FP8 requires a 4-D NZ destination with last dimension 32")
+    attrs = {}
+    if cache is not None:
+        if type(cache) is not int:
+            raise TypeError("l2_cache_ctrl must be a compile-time integer or None")
+        if not 0 <= cache <= 4:
+            raise ValueError("l2_cache_ctrl must be between 0 and 4")
+        attrs["l2_cache_mode"] = builder.get_int32_attr(cache)
+    builder.create_tla_nd2nz(src.handle, dst.handle, attrs)
+
+
+def _load_dn2nz(src, dst, cache, builder):
+    if cache is not None:
+        raise ValueError("DN2NZ does not support l2_cache_ctrl")
     if src.dtype != dst.dtype or src.dtype not in (float16, bfloat16, float32):
         raise TypeError("DN2NZ requires matching float16, bfloat16 or float32 types")
     if len(src.shape) != 4 or len(dst.shape) != 5:
@@ -564,6 +579,7 @@ def _check_dn2nz(src, dst):
     _compatible_shape(dst.shape, (n, c1, h, w, c0), "DN2NZ")
     if n > 4095 or h * w > 16384 or c1 * h * w > 65535:
         raise ValueError("DN2NZ tile exceeds the hardware matrix count, spatial size or destination stride limit")
+    builder.create_tla_dn2nz(src.handle, dst.handle)
 
 
 @experimental(when=lambda src, dst, *args, **kwargs: _is_fp8_buffer(src) or _is_fp8_buffer(dst), feature="FP8")
@@ -575,16 +591,16 @@ def load_gm_to_l1(src, dst, params=None, _semantic=None):
     NCHW and NC1HWC0 views with matching float16, bfloat16 or float32 types.
     For ``(N, C, H, W)`` the destination is ``(N, ceil(C/C0), H, W, C0)``,
     where C0 occupies 32 bytes. One group is used and tail channels are
-    zero-filled. GM offsets are allowed. The layouts below describe ND2NZ.
+    zero-filled. GM offsets are allowed.
 
-    :param src: GM source in ND layout with a contiguous last dimension.
-        On Ascend950, source and destination use matching float16,
+    :param src: GM source in NCHW for DN2NZ or ND with a contiguous last dimension for ND2NZ.
+        For ND2NZ on Ascend950, source and destination use matching float16,
         bfloat16, float32, or experimental FP8 (E4M3FN or E5M2). For float32,
         effective addresses, source row stride and transfer width must be
         32-byte aligned.
     :type src: tla.buffer
-    :param dst: L1 destination with ``space="l1"`` in NZ layout. For
-        a logical source shape ``(M, N)``, the physical shape is
+    :param dst: L1 destination with ``space="l1"`` in NC1HWC0 for DN2NZ or NZ for ND2NZ.
+        ND2NZ maps a logical shape ``(M, N)`` to the physical shape
         ``(N // C, M // 16, 16, C)`` with C=8 for float32 and C=16 for
         float16 and bfloat16, or C=32 for FP8.
     :type dst: tla.buffer
@@ -602,25 +618,13 @@ def load_gm_to_l1(src, dst, params=None, _semantic=None):
     _route(src, dst, (("gm", "l1"), ))
     p = _params(params, LoadGM2L1Params)
     mode = _unwrap_if_constexpr(p.mode)
-    if not isinstance(mode, LoadGM2L1Mode):
-        raise TypeError("mode must be a compile-time LoadGM2L1Mode")
     cache = _unwrap_if_constexpr(p.l2_cache_ctrl)
-    if mode is LoadGM2L1Mode.ENABLE_DN2NZ:
-        if cache is not None:
-            raise ValueError("DN2NZ does not support l2_cache_ctrl")
-        _check_dn2nz(src, dst)
-        _semantic.builder.create_tla_dn2nz(src.handle, dst.handle)
-        return
-    if (_is_fp8_buffer(src) or _is_fp8_buffer(dst)) and (len(dst.shape) != 4 or dst.shape[-1] != 32):
-        raise ValueError("tla.load_gm_to_l1 FP8 requires a 4-D NZ destination with last dimension 32")
-    attrs = {}
-    if cache is not None:
-        if type(cache) is not int:
-            raise TypeError("l2_cache_ctrl must be a compile-time integer or None")
-        if not 0 <= cache <= 4:
-            raise ValueError("l2_cache_ctrl must be between 0 and 4")
-        attrs["l2_cache_mode"] = _semantic.builder.get_int32_attr(cache)
-    _semantic.builder.create_tla_nd2nz(src.handle, dst.handle, attrs)
+    if mode is LoadGM2L1Mode.ENABLE_ND2NZ:
+        _load_nd2nz(src, dst, cache, _semantic.builder)
+    elif mode is LoadGM2L1Mode.ENABLE_DN2NZ:
+        _load_dn2nz(src, dst, cache, _semantic.builder)
+    else:
+        raise TypeError("mode must be a compile-time LoadGM2L1Mode")
 
 
 @builtin

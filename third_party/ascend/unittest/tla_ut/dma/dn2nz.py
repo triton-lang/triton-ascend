@@ -58,6 +58,11 @@ def test_run(case):
     torch.testing.assert_close(y.cpu(), torch.nn.functional.pad(expected.flatten(), (16, 16), value=-1), rtol=0, atol=0)
 
 
+def test_fp8_rejected_by_dn2nz():
+    with pytest.raises(Exception, match="DN2NZ requires matching float16, bfloat16 or float32"):
+        compile_offline(dn2nz, {"X": "*fp8e4nv", "Y": "*fp8e4nv"}, {"C": 32, "W": 16, "C0": 32})
+
+
 @tla.jit
 def invalid(X, SRC: tl.constexpr, DST: tl.constexpr, STRIDES: tl.constexpr, CACHE: tl.constexpr):
     with tla.scope.cube():

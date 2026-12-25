@@ -1909,7 +1909,21 @@ index 97a7e0b95..5f6167091 100644
          return ret
  
      def descriptor_load(self, desc: tl.tensor_descriptor_base, offsets, cache_policy) -> TensorTy:
-@@ -1627,6 +1741,10 @@ class TritonSemantic(Generic[TensorTy]):
+@@ -1589,10 +1589,12 @@ class TritonSemantic(Generic[TensorTy]):
+     def dot(self, lhs: TensorTy, rhs: TensorTy, acc: TensorTy, input_precision: Optional[str],
+             max_num_imprecise_acc: int, out_dtype: tl.dtype | None) -> TensorTy:
+         assert lhs.type.is_block() and rhs.type.is_block(), "dot operands must be block tensors (not scalars)"
+ 
+-        if lhs.dtype.is_fp8() and rhs.dtype.is_fp8():
++        if (lhs.dtype.is_fp8() and rhs.dtype.is_fp8()) or \
++                (lhs.dtype.is_hif8() and rhs.dtype.is_hif8()):
+             # All combinations of supported fp8 x fp8 are permitted
++            # HiFloat8 x HiFloat8 is validated against the accumulator below
+             pass
+         else:
+             assert lhs.dtype in (tl.int8, tl.uint8, tl.float16, tl.bfloat16, tl.float32,
+                                  tl.float64), f"Unsupported lhs dtype {lhs.dtype}"
+@@ -1627,6 +1743,10 @@ class TritonSemantic(Generic[TensorTy]):
          if out_dtype is None:
              out_dtype = tl.float32 if acc is None else acc.type.element_ty
  
@@ -1920,7 +1934,7 @@ index 97a7e0b95..5f6167091 100644
          input_precision = self._str_to_dot_input_precision(input_precision)
  
          lhs_rank = len(lhs.shape)
-@@ -2014,12 +2132,17 @@ class TritonSemantic(Generic[TensorTy]):
+@@ -2014,12 +2134,17 @@ class TritonSemantic(Generic[TensorTy]):
          is_signed = [arg.dtype.is_int_signed() for arg in args]
          return self.make_tensor(self.builder.create_print(prefix, hex, new_args, is_signed), tl.void)
  

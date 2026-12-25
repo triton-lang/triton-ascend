@@ -28,8 +28,7 @@ and registers ``torch.ops.triton_ccu.*`` custom ops with ``FakeTensor`` shape in
 
 from __future__ import annotations
 
-from typing import Any, Callable
-import weakref
+from typing import Callable
 import torch
 import torch.distributed as dist
 
@@ -63,13 +62,7 @@ def _cached_row_slice(buf: torch.Tensor, r0: int, r1: int) -> torch.Tensor:
     r0_i, r1_i = int(r0), int(r1)
     layout = (ptr, shape, strides, dtype, elem_size)
     bounds_key = (r0_i, r1_i)
-    try:
-        parent_ref: Any = weakref.ref(buf)
-        is_weak = True
-    except TypeError:
-        parent_ref = buf
-        is_weak = False
-    parent_meta = (is_weak, parent_ref, ptr, parent_nbytes, r0_i, r1_i)
+    parent_meta = (ptr, parent_nbytes, r0_i, r1_i)
     cached_state = getattr(buf, "_ccu_row_slices", None)
     if (isinstance(cached_state, tuple) and len(cached_state) == 2 and cached_state[0] == layout
             and isinstance(cached_state[1], dict) and bounds_key in cached_state[1]):

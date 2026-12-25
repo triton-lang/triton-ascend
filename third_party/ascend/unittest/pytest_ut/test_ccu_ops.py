@@ -944,6 +944,128 @@ def test_ccu_program_builder_and_mailbox_layout():
     _run_ccu_ops(rp_ord.ext.ops, k_race, m_st5)
     assert m_st5[700_000] == 2 and m_st5[100_000 + 5 * 8] == 0
 
+    # R6 cache agreement & mailbox concurrency/recovery invariants:
+    #   1. Rank 0 using registered A vs Rank 1 using persistent/inline A.view_as(A) agrees on derived-slice cache hits
+    #   2. Staged epoch-2 put survives expired epoch-1 wakeup rejection on first poll
+    #   3. Atomic pre-barrier snapshot prevents late producer at sync_on_start from overwriting active DMA descriptors
+    #   4. Large matching epoch (2**40) after timeout completes in O(1) without unbounded comparison spin
+    #   5. Stale invalid-peer ctrl[5] from expired launch does not poison valid recovery commit
+    #   6. Overflow (>256) status storage is allocated on ccu_stream so pending caller-stream writes never clobber status
+    r6_ctxs = [_mock_ctx(0, 2), _mock_ctx(1, 2)]
+    r6_parents = [_ShapedBuf(1024), _ShapedBuf(2048)]
+    r6_calls: list[int] = []
+    r6_cur: list = r6_parents
+
+    def _r6_gather(out, handle, group):
+        r6_calls.append(group[0])
+        out[:] = [(t.data_ptr(), 321) for t in r6_cur]
+
+    with patch.object(dist, "all_gather_object", side_effect=_r6_gather):
+        for c_i, b_i in zip(r6_ctxs, r6_parents):
+            c_i.register_buffer("A", b_i)
+        assert r6_calls == [0, 1]
+        r6_views_parent = [r6_parents[0], r6_parents[1][0:4]]
+        for it_r6, expected_calls in ((1, [0, 1]), (2, [])):
+            r6_cur = [_cached_row_slice(t, 2 * r_i, 2 * r_i + 2) for r_i, t in enumerate(r6_views_parent)]
+            r6_calls.clear()
+            for c_i, v_i in zip(r6_ctxs, r6_views_parent):
+                assert c_i.exchange_tensor_handles(v_i) == [(1024, 321), (2048, 321)]
+            assert r6_calls == [], "full-span A and A.view_as(A) must both hit registration cache"
+            for c_i, inb_i in zip(r6_ctxs, r6_cur):
+                c_i.exchange_tensor_handles(inb_i)
+            assert r6_calls == expected_calls, f"R6 slice cache iteration {it_r6}: {r6_calls}"
+
+    class _HookedOps(list):
+
+        def __init__(self, seq):
+            super().__init__(seq)
+            self.poll_hook = None
+            self.barrier_hook = None
+            self.cmp_iters = 0
+
+        def __getitem__(self, idx):
+            op = super().__getitem__(idx)
+            if op[0] == "notify_wait" and self.barrier_hook is not None:
+                fn, self.barrier_hook = self.barrier_hook, None
+                fn()
+            if op[0] == "dowhile_end":
+                if op[-1] in ("l2cm_s_0", "chk_l2cm"):
+                    self.cmp_iters += 1
+                if self.poll_hook is not None and op[-1] in ("l2s_s_0", "chk_l2s"):
+                    fn, self.poll_hook = self.poll_hook, None
+                    fn()
+            return op
+
+    for chk_r6 in (1, 2):
+        r6_mctx = _MockMailboxCtx(world_size=2)
+        if chk_r6 == 1:
+            ccu.CcuPipelinedMailbox._register_sidecar_kernel(r6_mctx, 1, 72, 136, True, True, 1, True, 1, False, False,
+                                                             2, track_peer_status=True)
+        else:
+            ccu.CcuPipelinedMailbox._register_chunked_kernel(r6_mctx, 2, True, True, 1, 2, track_peer_status=True)
+        r6_ops = _HookedOps(r6_mctx.ext.ops)
+
+        def _r6_put(mem_d: dict[int, int], ep_v: int, off_v: int = 0) -> None:
+            mem_d[100_000 + 8 * 8] = mem_d[100_000 + 9 * 8] = off_v
+            mem_d[100_000 + 10 * 8] = 16
+            if chk_r6 == 1:
+                mem_d[100_000 + 11 * 8] = ep_v
+            else:
+                mem_d[100_000 + 11 * 8] = 16
+                mem_d[100_000 + 80 * 8] = ep_v
+
+        def _r6_commit(mem_d: dict[int, int], ep_v: int) -> None:
+            mem_d[100_000 + 72 * 8] = ep_v
+            mem_d[100_000 + 2 * 8] = (-ep_v) & mask64
+            mem_d[100_000] = 1
+
+        def _r6_launch(mem_d: dict[int, int], exp_v: int, seq_v: int):
+            mem_d[100_000 + 135 * 8] = (-exp_v) & mask64
+            ka = ([100_000, 200_000, 1, 2, 300_000, 3, 400_000, 4]
+                  if chk_r6 == 1 else [100_000, 200_000, 1, 400_000, 300_000, 3])
+            ka += [500_000, 5, 600_000, seq_v * 64, (seq_v + 32) * 64, 700_000]
+            r6_ops.cmp_iters = 0
+            ws_out = _run_ccu_ops(r6_ops, ka, mem_d)
+            dests = [d - 300_000 for _, d, _ in ws_out if 300_000 <= d < 300_512]
+            pay_b = sum(sz for _, d, sz in ws_out if 300_000 <= d < 300_512)
+            return (mem_d[700_000], mb_mod._u64_to_i64(mem_d[400_000]), pay_b), dests
+
+        # (a) Next put staged before expired wakeup rejection must survive and transfer 16 * chk_r6 bytes
+        m_surv = {500_000 + mb_mod._ERR_GEN_BYTE_OFF: mask64, 600_000: 800_000, 600_008: 7}
+        assert _r6_launch(m_surv, 1, 0)[0] == (2, -1, 0)
+        _r6_put(m_surv, 1, 128)
+        _r6_commit(m_surv, 1)
+        _r6_put(m_surv, 2, 0)
+        r6_ops.poll_hook = lambda m=m_surv: _r6_commit(m, 2)
+        assert _r6_launch(m_surv, 2, 1)[0] == (0, 2, 16 * chk_r6)
+
+        # (b) Late invalid-peer error from timed-out epoch 1 must not poison valid epoch 2 recovery
+        m_inv = {500_000 + mb_mod._ERR_GEN_BYTE_OFF: mask64, 600_000: 800_000, 600_008: 7}
+        assert _r6_launch(m_inv, 1, 0)[0] == (2, -1, 0)
+        m_inv[100_000 + 5 * 8] = 4
+        _r6_commit(m_inv, 1)
+        _r6_put(m_inv, 2, 0)
+        _r6_commit(m_inv, 2)
+        assert _r6_launch(m_inv, 2, 1)[0] == (0, 2, 16 * chk_r6)
+
+        # (c) Late producer writing epoch 1 at sync_on_start barrier must never corrupt snapshotted epoch 2 DMA
+        m_bar = {500_000 + mb_mod._ERR_GEN_BYTE_OFF: mask64, 600_000: 800_000, 600_008: 7}
+        assert _r6_launch(m_bar, 1, 0)[0] == (2, -1, 0)
+        _r6_put(m_bar, 2, 0)
+        _r6_commit(m_bar, 2)
+        r6_ops.barrier_hook = lambda m=m_bar: (_r6_put(m, 1, 128), _r6_commit(m, 1))
+        res_bar, dests_bar = _r6_launch(m_bar, 2, 1)
+        assert 128 not in dests_bar and res_bar == (0, 2, 16 * chk_r6)
+
+        # (d) Large matching epoch (1 << 40) after timeout completes in 0 loop iterations
+        m_big = {500_000 + mb_mod._ERR_GEN_BYTE_OFF: mask64, 600_000: 800_000, 600_008: 7}
+        assert _r6_launch(m_big, 1, 0)[0] == (2, -1, 0)
+        ep_big = 1 << 40
+        _r6_put(m_big, ep_big, 0)
+        _r6_commit(m_big, ep_big)
+        assert _r6_launch(m_big, ep_big, 1)[0] == (0, ep_big, 16 * chk_r6)
+        assert r6_ops.cmp_iters == 0
+
 
 def test_ccu_torch_custom_ops_meta_shapes():
     """Verify torch.ops.triton_ccu custom op meta/FakeTensor shape & world_size validation."""
@@ -1406,6 +1528,13 @@ def run_distributed_ccu_verification() -> None:
         exp_r3 = float(world_size * (world_size + 1) // 2)
         assert float((out_r3_1.float() - exp_r3).abs().max().item()) == 0.0
         assert float((out_r3_2.float() - exp_r3 * 2).abs().max().item()) == 0.0
+        # Asymmetric view wrapper agreement: rank 0 passes `reg_gemm`, ranks > 0 pass `reg_gemm.view_as(reg_gemm)` (R6)
+        gemm_view_r6 = reg_gemm if rank == 0 else reg_gemm.view_as(reg_gemm)
+        out_r6_1 = ccu.matmul_reduce_scatter(x_r3, w_r3, gemm_buffer=gemm_view_r6, num_chunks=1)
+        out_r6_2 = ccu.matmul_reduce_scatter(x_r3 * 3, w_r3, gemm_buffer=gemm_view_r6, num_chunks=1)
+        torch.npu.synchronize()
+        assert float((out_r6_1.float() - exp_r3).abs().max().item()) == 0.0
+        assert float((out_r6_2.float() - exp_r3 * 3).abs().max().item()) == 0.0
 
         # Concurrent multi-stream workspace reuse (#6)
         s_a = torch.npu.Stream(device=device)
@@ -1946,6 +2075,35 @@ def run_distributed_ccu_verification() -> None:
                                                RANK=rank, WORLD_SIZE=world_size, N_ELEMS=chunk_elems)
         assert w_ms_rec is not None
         w_ms_rec.synchronize()
+        dist.barrier()
+
+        # Large-epoch (1 << 40, i64 specialization: pre-warm once before prelaunch!) hardware recovery after timeouts (R6)
+        big_ep = 1 << 40
+        _ut_chunked_put_producer_kernel[(1, )](mb_asym.stage_ctrl(0).clone(), asym_dst, asym_src, big_ep, RANK=rank,
+                                               WORLD_SIZE=world_size, N_ELEMS=asym_n)
+        _ut_chunked_put_producer_kernel[(1, )](chk_mb.stage_ctrl(0).clone(), asym_dst, asym_src, big_ep, RANK=rank,
+                                               WORLD_SIZE=world_size, N_ELEMS=asym_n)
+        asym_dst.zero_()
+        torch.npu.synchronize()
+        dist.barrier()
+        w_big_ord = mb_asym.prelaunch(0, expected_epoch=big_ep)
+        _ut_chunked_put_producer_kernel[(1, )](mb_asym.stage_ctrl(0), asym_dst, asym_src, big_ep, RANK=rank,
+                                               WORLD_SIZE=world_size, N_ELEMS=asym_n)
+        assert w_big_ord is not None
+        w_big_ord.synchronize()
+        for peer in ctx.ordered_peers:
+            assert int(mb_asym.stage_ready(0)[peer, 0, 0].item()) == big_ep
+
+        asym_dst.zero_()
+        torch.npu.synchronize()
+        dist.barrier()
+        w_big_chk = chk_mb.prelaunch(0, expected_epoch=big_ep)
+        _ut_chunked_put_producer_kernel[(1, )](chk_mb.stage_ctrl(0), asym_dst, asym_src, big_ep, RANK=rank,
+                                               WORLD_SIZE=world_size, N_ELEMS=asym_n)
+        assert w_big_chk is not None
+        w_big_chk.synchronize()
+        assert int(chk_mb.stage_ready(0)[0, 0, 0].item()) == big_ep
+        assert int(chk_mb.stage_ready(0)[1, 0, 0].item()) == big_ep
         dist.barrier()
 
         if rank == 0:

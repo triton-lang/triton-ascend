@@ -515,17 +515,21 @@ public:
 private:
   // Promote a single scalar op to tensor-level and record the result in
   // valueMap.  Returns the tensor result values (one per op result).
+  // guardCond: the tensor<i1> condition an enclosing scf.if branch executes
+  // under (null outside any branch); only tt.assert needs it.
   SmallVector<Value> promoteOp(Operation *op,
                                llvm::DenseMap<Value, Value> &valueMap,
                                OpBuilder &builder, Location loc,
-                               ArrayRef<int64_t> tensorShape) const;
+                               ArrayRef<int64_t> tensorShape,
+                               Value guardCond) const;
 
   // Promote ops in a region body (excluding terminator), return the yielded
   // tensor values from the terminator.
   SmallVector<Value> promoteRegionBody(Region &region,
                                        llvm::DenseMap<Value, Value> &valueMap,
                                        OpBuilder &builder, Location loc,
-                                       ArrayRef<int64_t> tensorShape) const;
+                                       ArrayRef<int64_t> tensorShape,
+                                       Value guardCond) const;
 };
 
 class ExternElementwiseClOpConverter

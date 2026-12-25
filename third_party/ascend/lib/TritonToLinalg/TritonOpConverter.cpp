@@ -3409,7 +3409,7 @@ HistogramConverter::matchAndRewrite(triton::HistogramOp op, OpAdaptor adaptor,
 // values after recording them in valueMap.
 SmallVector<Value> MapElementwiseDecomposeConverter::promoteOp(
     Operation *op, llvm::DenseMap<Value, Value> &valueMap, OpBuilder &builder,
-    Location loc, ArrayRef<int64_t> tensorShape) const {
+    Location loc, ArrayRef<int64_t> tensorShape, Value guardCond) const {
 
   // ---- helpers ----
   auto getTensorType = [&](Type scalarTy) -> RankedTensorType {
@@ -3438,6 +3438,14 @@ SmallVector<Value> MapElementwiseDecomposeConverter::promoteOp(
   auto record = [&](Value oldVal, Value newVal) -> SmallVector<Value> {
     valueMap[oldVal] = newVal;
     return {newVal};
+  };
+
+  // Splat of a bool constant (tensor.empty + linalg.fill, like the others).
+  auto getBoolSplat = [&](bool value) -> Value {
+    Value cst =
+        builder.create<arith::ConstantOp>(loc, builder.getBoolAttr(value));
+    Value init = createInit(builder.getI1Type());
+    return builder.create<linalg::FillOp>(loc, cst, init).getResult(0);
   };
 
   // ---- binary arith: Op(lhs, rhs) → tensor Op(lhs, rhs) ----
@@ -3551,14 +3559,45 @@ SmallVector<Value> MapElementwiseDecomposeConverter::promoteOp(
   PROMOTE_MATH(math::AbsIOp)
 #undef PROMOTE_MATH
 
+  // ---- tt.assert: promote the condition like any other op.  Both branches
+  // of a flattened scf.if are evaluated for every element, so weaken an
+  // assert inside a branch with the branch guard:
+  // assert(guard -> cond) == assert(!guard || cond). ----
+  if (auto a = dyn_cast<triton::AssertOp>(op)) {
+    Value tensorCond = getOperand(a.getCondition());
+    if (guardCond) {
+      Value notGuard = builder.create<arith::XOrIOp>(a.getLoc(), guardCond,
+                                                     getBoolSplat(true));
+      tensorCond =
+          builder.create<arith::OrIOp>(a.getLoc(), notGuard, tensorCond)
+              .getResult();
+    }
+    auto newAssert = builder.create<triton::AssertOp>(a.getLoc(), tensorCond,
+                                                      a.getMessageAttr());
+    if (auto attr = a->getAttr("tt.auto_overflow_assert"))
+      newAssert->setAttr("tt.auto_overflow_assert", attr);
+    return {};
+  }
+
   // ---- scf.if → arith.select ----
   if (auto a = dyn_cast<scf::IfOp>(op)) {
     Value cond = getOperand(a.getCondition());
+    // Branch guards for tt.assert inside each region (see above).
+    Value notCond =
+        builder.create<arith::XOrIOp>(loc, cond, getBoolSplat(true));
+    Value thenGuard =
+        guardCond
+            ? builder.create<arith::AndIOp>(loc, guardCond, cond).getResult()
+            : cond;
+    Value elseGuard =
+        guardCond
+            ? builder.create<arith::AndIOp>(loc, guardCond, notCond).getResult()
+            : notCond;
     // Process then/else regions with inherited valueMap
     SmallVector<Value> thenResults = promoteRegionBody(
-        a.getThenRegion(), valueMap, builder, loc, tensorShape);
+        a.getThenRegion(), valueMap, builder, loc, tensorShape, thenGuard);
     SmallVector<Value> elseResults = promoteRegionBody(
-        a.getElseRegion(), valueMap, builder, loc, tensorShape);
+        a.getElseRegion(), valueMap, builder, loc, tensorShape, elseGuard);
     for (unsigned i = 0; i < thenResults.size(); i++) {
       auto sel = builder.create<arith::SelectOp>(loc, cond, thenResults[i],
                                                  elseResults[i]);
@@ -3583,8 +3622,8 @@ SmallVector<Value> MapElementwiseDecomposeConverter::promoteOp(
           for (auto [oldArg, newArg] :
                llvm::zip(a.getRegionIterArgs(), iterArgs))
             loopMap[oldArg] = newArg;
-          SmallVector<Value> yielded =
-              promoteRegionBody(a.getRegion(), loopMap, b, l, tensorShape);
+          SmallVector<Value> yielded = promoteRegionBody(
+              a.getRegion(), loopMap, b, l, tensorShape, guardCond);
           b.create<scf::YieldOp>(l, yielded);
         });
     for (auto [oldR, newR] : llvm::zip(a.getResults(), newFor.getResults()))
@@ -3608,11 +3647,11 @@ SmallVector<Value> MapElementwiseDecomposeConverter::promoteOp(
 
 SmallVector<Value> MapElementwiseDecomposeConverter::promoteRegionBody(
     Region &region, llvm::DenseMap<Value, Value> &valueMap, OpBuilder &builder,
-    Location loc, ArrayRef<int64_t> tensorShape) const {
+    Location loc, ArrayRef<int64_t> tensorShape, Value guardCond) const {
   llvm::DenseMap<Value, Value> localMap = valueMap;
   Block &block = region.front();
   for (Operation &op : block.without_terminator())
-    promoteOp(&op, localMap, builder, loc, tensorShape);
+    promoteOp(&op, localMap, builder, loc, tensorShape, guardCond);
 
   // Helper to get-or-create a tensor version of any value (external
   // constants are promoted on first use).
@@ -3668,7 +3707,7 @@ LogicalResult MapElementwiseDecomposeConverter::matchAndRewrite(
 
   // Promote all non-terminator ops
   for (Operation &innerOp : body.without_terminator())
-    promoteOp(&innerOp, valueMap, rewriter, loc, shape);
+    promoteOp(&innerOp, valueMap, rewriter, loc, shape, /*guardCond=*/Value());
 
   // Terminator → results
   Operation *terminator = body.getTerminator();

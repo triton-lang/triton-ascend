@@ -43,9 +43,25 @@ using namespace triton;
 namespace {
 
 static constexpr llvm::StringLiteral interceptrFunc[]{
-    "_sparse_decode_kernel",       "fused_chunk_fwd_kernel",
-    "parallel_nsa_fwd_kernel",     "fused_chunk_bwd_kernel",
-    "parallel_nsa_bwd_kernel_dkv", "triton_flex_attention_bwd_dkdv_mask_out"};
+    "_sparse_decode_kernel",
+    "fused_chunk_fwd_kernel",
+    "parallel_nsa_fwd_kernel",
+    "fused_chunk_bwd_kernel",
+    "parallel_nsa_bwd_kernel_dkv",
+    "triton_flex_attention_bwd_dkdv_mask_out",
+    "chunk_dv_local_bwd_kernel_full",
+    "chunk_dqkwg_bwd_kernel_full",
+    "chunk_gdn2_bwd_kernel_wy_dA_finalize_npu",
+    "chunk_gdn2_bwd_kernel_intra",
+    "parallel_deltaformer_bwd_kernel_qk",
+    "chunk_kda_bwd_kernel_wy_dA_finalize_npu",
+    "chunk_kda_bwd_kernel_wy_k_part_npu",
+    "chunk_kda_bwd_kernel_dAv_npu",
+    "chunk_gated_delta_rule_fwd_kernel_wy_npu",
+    "parallel_parallax_fwd_kernel_npu",
+    "parallel_parallax_fwd_accum_kernel_npu",
+    "parallel_parallax_bwd_kernel_dkv_npu",
+    "parallel_wall_attn_bwd_kernel_dkv"};
 
 static constexpr llvm::StringLiteral interceptrFuncPrefixes[] = {
     "triton_tem_fused_flex_attention_backward_bwd_dkdv_"};

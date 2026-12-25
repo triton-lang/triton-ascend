@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import inspect
 from typing import Any, Callable
+import uuid
 import torch
 import torch.distributed as dist
 
@@ -200,7 +201,7 @@ class CcuContext:
                 cand_ins = 0
                 local_ok = False
                 try:
-                    cand_comm = int(group._get_backend(torch.device("npu")).get_hccl_comm(self.rank))
+                    cand_comm = int(group._get_backend(torch.device("npu")).get_hccl_comm(self.device_index))
                     cand_ins = int(self.ext.query_ccu_ins(cand_comm))
                     local_ok = True
                 except Exception:
@@ -229,12 +230,45 @@ class CcuContext:
                 supports_local_sync = ("use_local_synchronization" in ng_params
                                        or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in ng_params.values()))
                 if supports_local_sync:
-                    self.ccu_pg = dist.new_group(
-                        ranks=ranks,
-                        backend="hccl",
-                        pg_options=pg_opts,
-                        use_local_synchronization=True,
-                    )
+                    c10d = getattr(dist, "distributed_c10d", None)
+                    pg_cls = getattr(dist, "ProcessGroup", None)
+                    orig_pg_name_fn = getattr(c10d, "_process_group_name", None) if c10d is not None else None
+                    agreed_pg_name: str | None = None
+                    if (isinstance(pg_cls, type) and isinstance(group, pg_cls) and callable(orig_pg_name_fn)
+                            and callable(getattr(dist, "all_gather_object", None))):
+                        # PyTorch <= 2.7 salts `use_local_synchronization=True` subgroup names with
+                        # `len(_world.pg_names)`, which diverges across ranks after an earlier asymmetric
+                        # subgroup (e.g. `[0, 2]` followed by `[0, 1]`). Agree on one shared name across `group`.
+                        cand_name = (f"ccu_sub_{'_'.join(map(str, ranks))}_{uuid.uuid4().hex}"
+                                     if self.rank == 0 else None)
+                        gathered_names: list[str | None] = [None] * self.world_size
+                        dist.all_gather_object(gathered_names, cand_name, group=group)
+                        agreed_pg_name = gathered_names[0]
+                    if agreed_pg_name is not None and c10d is not None and callable(orig_pg_name_fn):
+                        world_obj = getattr(c10d, "_world", None)
+
+                        def _agreed_process_group_name(*_args, **_kwargs):
+                            if world_obj is not None and hasattr(world_obj, "group_count"):
+                                world_obj.group_count += 1
+                            return agreed_pg_name
+
+                        c10d._process_group_name = _agreed_process_group_name
+                        try:
+                            self.ccu_pg = dist.new_group(
+                                ranks=ranks,
+                                backend="hccl",
+                                pg_options=pg_opts,
+                                use_local_synchronization=True,
+                            )
+                        finally:
+                            c10d._process_group_name = orig_pg_name_fn
+                    else:
+                        self.ccu_pg = dist.new_group(
+                            ranks=ranks,
+                            backend="hccl",
+                            pg_options=pg_opts,
+                            use_local_synchronization=True,
+                        )
                 else:
                     raise RuntimeError(
                         "Subgroup passed to CcuContext does not have hccl_op_expansion_mode=6 enabled "
@@ -244,7 +278,7 @@ class CcuContext:
             dummy = torch.zeros(1, dtype=torch.int32, device=self.device)
             dist.all_reduce(dummy, group=self.ccu_pg)
             torch.npu.synchronize()
-            self.hccl_comm = int(self.ccu_pg._get_backend(torch.device("npu")).get_hccl_comm(self.rank))
+            self.hccl_comm = int(self.ccu_pg._get_backend(torch.device("npu")).get_hccl_comm(self.device_index))
             self.ins_handle = int(self.ext.query_ccu_ins(self.hccl_comm))
 
         self.ccu_stream = torch.npu.Stream(device=self.device)
@@ -502,6 +536,19 @@ class CcuContext:
         handles = self.exchange_tensor_handles(tensor, cache=False, collective_register=True, force_exchange=True)
         self._named_buffers[name] = (tensor, list(handles))
         return handles
+
+    def validate_collective_args(self, local_err: str | None) -> None:
+        """Synchronize argument validation across ``parent_group`` so asymmetric invalid inputs never hang peers."""
+        if dist.is_initialized():
+            errs: list[str | None] = [None] * self.world_size
+            dist.all_gather_object(errs, local_err, group=self.parent_group)
+            if local_err is not None:
+                raise ValueError(local_err)
+            for peer_r, peer_err in enumerate(errs):
+                if peer_err is not None:
+                    raise ValueError(f"Peer rank {peer_r} failed collective validation: {peer_err}")
+        elif local_err is not None:
+            raise ValueError(local_err)
 
     def get_workspace(
         self,

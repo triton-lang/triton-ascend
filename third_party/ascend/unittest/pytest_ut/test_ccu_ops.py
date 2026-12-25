@@ -1314,6 +1314,160 @@ def test_ccu_program_builder_and_mailbox_layout():
         _r8_wake(m_cy, 3)
         assert _r8_run(m_cy, 4, 5) == (2, -5, 0)
 
+        # Round-9 replay: delayed uncommitted put before snapshot, first-visit stage 1, 64-stage wrap, per-stage,
+        # pre-DMA peer-timeout cancellation, and zero inner `l2ct`/`chk_l2ct` loops on small stale-epoch deltas
+        def _r9_put_stg(m: dict[int, int], stg_i: int, ep_opt: int | None, off_b: int) -> None:
+            cb = 100_000 + stg_i * 136 * 8
+            pend = ep_opt is None
+            src_w = (-1 - off_b) if (chk_r8 == 2 and pend) else off_b
+            gen_w = mb_mod._DESC_PENDING_GEN if pend else int(ep_opt)
+            m[cb + 64] = src_w & mask64
+            m[cb + 72] = off_b
+            m[cb + 80] = 16
+            m[cb + 88] = 16 if chk_r8 == 2 else (gen_w & mask64)
+            if chk_r8 == 2 and not pend:
+                m[cb + 80 * 8] = int(ep_opt)
+
+        def _r9_run_stg(
+            m: dict[int, int],
+            stg_i: int,
+            seq_i: int,
+            prod_ep: int | None = None,
+            exp_ep: int | None = None,
+            ops_seq=r8_ops,
+        ) -> tuple[int, int, list[tuple[int, int, int]]]:
+            cb = 100_000 + stg_i * 136 * 8
+            rb = 400_000 + stg_i * 128
+            if prod_ep is not None:
+                _r9_put_stg(m, stg_i, prod_ep, 0)
+                m[cb] = 1
+                m[cb + 8] = prod_ep
+                m[cb + 16] = (-prod_ep) & mask64
+                m[cb + 72 * 8] = prod_ep
+            if exp_ep is not None:
+                m[cb + 135 * 8] = (-exp_ep) & mask64
+            pfx9 = [cb, 200_000, 1, 2, 300_000, 3, rb, 4] if chk_r8 == 1 else [cb, 200_000, 1, rb, 300_000, 3]
+            ka9 = pfx9 + [500_000, 5, 600_000, (seq_i % 64) * 64, ((seq_i + 32) % 64) * 64, 700_000]
+            ws9 = _run_ccu_ops(ops_seq, ka9, m)
+            pay9 = [(s - 200_000, d - 300_000, n) for s, d, n in ws9 if 300_000 <= d < 400_000]
+            return m[700_000], mb_mod._u64_to_i64(m.get(rb, 0)), pay9
+
+        m_torn = _r8_new_mem()
+        assert _r9_run_stg(m_torn, 0, 0, exp_ep=1)[:2] == (2, -1)
+        r8_ops.trigger = ("if_begin", "l2okc_s_0" if chk_r8 == 1 else "chk_l2okc")
+        r8_ops.action = lambda m=m_torn: _r9_put_stg(m, 0, None, 128)
+        assert _r9_run_stg(m_torn, 0, 1, prod_ep=2, exp_ep=2) == (2, -2, [])
+        assert r8_ops.action is None
+
+        m_s1 = _r8_new_mem()
+        assert _r9_run_stg(m_s1, 0, 0, prod_ep=1)[:2] == (0, 1)
+        assert _r9_run_stg(m_s1, 0, 1, prod_ep=2)[:2] == (0, 2)
+        assert _r9_run_stg(m_s1, 1, 2) == (2, -3, [])
+        assert _r9_run_stg(m_s1, 1, 3, prod_ep=3) == (2, -4, [])
+
+        m_64 = _r8_new_mem()
+        for seq64 in range(64):
+            assert _r9_run_stg(m_64, seq64, seq64, prod_ep=seq64 + 1)[:2] == (0, seq64 + 1)
+        assert _r9_run_stg(m_64, 0, 64) == (2, -65, [])
+
+        m_ps = _r8_new_mem()
+        assert _r9_run_stg(m_ps, 0, 0, prod_ep=1)[:2] == (0, 1)
+        assert _r9_run_stg(m_ps, 1, 1, prod_ep=1)[:2] == (0, 1)
+        assert _r9_run_stg(m_ps, 0, 2) == (2, -2, [])
+        assert _r9_run_stg(m_ps, 1, 3, prod_ep=2)[:2] == (0, 2)
+        res_ps = _r9_run_stg(m_ps, 0, 4, prod_ep=3)
+        assert res_ps[:2] == (0, 3) and sum(n for _, _, n in res_ps[2]) == r8_sz
+
+        m_pe = _r8_new_mem()
+        m_pe[500_000] = mb_mod.STATUS_TIMEOUT
+        assert _r9_run_stg(m_pe, 0, 0, prod_ep=1) == (2, -1, [])
+
+        loop_hist: dict[str, int] = {}
+
+        class _CountLoopOps(list):
+
+            def __getitem__(self, idx_op):
+                op_item = super().__getitem__(idx_op)
+                if op_item[0] == "dowhile_end":
+                    loop_hist[op_item[-1]] = loop_hist.get(op_item[-1], 0) + 1
+                loop_hist["total"] = loop_hist.get("total", 0) + 1
+                return op_item
+
+        m_lc = _r8_new_mem()
+        assert _r9_run_stg(m_lc, 0, 0, prod_ep=1, exp_ep=3, ops_seq=_CountLoopOps(r8_ops)) == (2, -3, [])
+        assert loop_hist.get("l2ct_s_0", 0) == 0 and loop_hist.get("chk_l2ct", 0) == 0
+        assert loop_hist["total"] < 500
+
+    # Round-9 chunked 65/66-rank XN budget (< 400 A5 blockXnReq), non-prefix subgroup [0, 2] device_index lookup,
+    # and collective world_size validation across asymmetric callers
+    for ws_chk in (17, 18, 65, 66):
+        c_chk_scale = _MockMailboxCtx(ws_chk)
+        mb_mod.CcuPipelinedMailbox._register_chunked_kernel(c_chk_scale, 2, True, True, spin_timeout_iters=2,
+                                                            track_peer_status=True)
+        cnt_chk = {}
+        for op_s in c_chk_scale.ext.ops:
+            cnt_chk[op_s[0]] = cnt_chk.get(op_s[0], 0) + 1
+        xn_vars_chk = cnt_chk.get("var", 0) + cnt_chk.get("bvar", 0)
+        xn_tot_chk = (xn_vars_chk + cnt_chk.get("la_tok", 0) + 2 * cnt_chk.get("la_ptr", 0) + cnt_chk.get("ra_tok", 0) +
+                      2 * cnt_chk.get("ra_ptr", 0) + 1)
+        assert xn_tot_chk < 250, f"chunked world_size={ws_chk} exceeded A5 XN budget: {xn_tot_chk}"
+        if ws_chk >= 65:
+            assert xn_vars_chk < 100, f"expected GM-staged chunked XN vars < 100 at ws={ws_chk}, got {xn_vars_chk}"
+
+    import unittest.mock as _umock
+
+    ctx_mod = import_module(".context", ccu.__name__)
+    ops_mod = import_module(".ops", ccu.__name__)
+
+    class _StopSubgroupStream(Exception):
+        pass
+
+    comm_lookup_args: list[int] = []
+    fake_be = type("_FakeBe", (),
+                   {"get_hccl_comm": staticmethod(lambda dev_arg: comm_lookup_args.append(dev_arg) or 321)})()
+    fake_pg = type("_FakePg", (), {"_get_backend": staticmethod(lambda _dev: fake_be)})()
+    with _umock.patch.object(ctx_mod, "load_ccu_ext",
+                             return_value=type("_E", (), {"query_ccu_ins": staticmethod(lambda _c: 99)})()), \
+         _umock.patch.object(ctx_mod.dist, "is_initialized", return_value=True), \
+         _umock.patch.object(ctx_mod.dist, "get_rank", return_value=1), \
+         _umock.patch.object(ctx_mod.dist, "get_world_size", return_value=2), \
+         _umock.patch.object(ctx_mod.dist, "get_process_group_ranks", return_value=[0, 2]), \
+         _umock.patch.object(ctx_mod.dist, "new_group", return_value=fake_pg), \
+         _umock.patch.object(ctx_mod.dist, "all_reduce", side_effect=lambda *_a, **_k: None), \
+         _umock.patch.object(ctx_mod.torch, "zeros",
+                             side_effect=lambda *_a, **_k: type("_Z", (), {"fill_": lambda self, _v: None, "item": lambda self: 2})()), \
+         _umock.patch.object(ctx_mod.torch, "npu",
+                             type("_Npu", (), {"current_device": staticmethod(lambda: 2), "synchronize": staticmethod(lambda: None), "Stream": staticmethod(lambda **_k: (_ for _ in ()).throw(_StopSubgroupStream()))})(),
+                             create=True):
+        for parent_cand in (fake_pg, object()):
+            comm_lookup_args.clear()
+            with pytest.raises(_StopSubgroupStream):
+                ctx_mod.CcuContext(parent_cand)
+            assert comm_lookup_args == [
+                2
+            ], f"expected get_hccl_comm([2]) for subgroup [0, 2] on npu:2, got {comm_lookup_args}"
+
+    ws_collective_log: list[tuple[int, str | None]] = []
+    for sim_rank, sim_ws in enumerate((3, 2)):
+        fake_ctx_ws = type(
+            "_FakeWsCtx",
+            (),
+            {
+                "rank":
+                sim_rank,
+                "world_size":
+                2,
+                "validate_collective_args":
+                staticmethod(lambda err, r=sim_rank: (
+                    ws_collective_log.append((r, err)),
+                    (_ for _ in ()).throw(ValueError(err or "Peer rank 0 failed collective validation")),
+                )),
+            },
+        )()
+        with pytest.raises(ValueError):
+            ops_mod._validate_custom_op_world_size(sim_ws, fake_ctx_ws)
+    assert [r for r, _ in ws_collective_log] == [0, 1]
+
 
 def test_ccu_torch_custom_ops_meta_shapes():
     """Verify torch.ops.triton_ccu custom op meta/FakeTensor shape & world_size validation."""
@@ -1599,10 +1753,11 @@ def run_distributed_ccu_verification() -> None:
     device = torch.device(f"npu:{local_rank}")
 
     try:
-        # Pre-create a 2-rank CCU subgroup at unified initialization (#3)
+        # Pre-create 2-rank CCU subgroups (prefix [0, 1] and non-prefix [0, 2]) at unified initialization (#3, R9)
         sub_pg = ccu.CcuContext.create_subgroup([0, 1]) if world_size >= 2 else None
+        sub_pg_02 = ccu.CcuContext.create_subgroup([0, 2]) if world_size >= 3 else None
 
-        # 1. Native functional collectives + custom_op world_size check (#17) + asymmetric dst swap (#5) + split check (#2)
+        # 1. Native functional collectives + custom_op world_size check (#17, R9) + asymmetric dst swap (#5) + split check (#2)
         shard = torch.full((64, 256), float(rank + 1), dtype=torch.float16, device=device)
         ag_out = ccu.all_gather(shard)
         ag_ref = torch.empty((world_size * 64, 256), dtype=torch.float16, device=device)
@@ -1615,6 +1770,11 @@ def run_distributed_ccu_verification() -> None:
                 torch.ops.triton_ccu.all_gather(shard, world_size + 1)
             with pytest.raises(ValueError):
                 torch.ops.triton_ccu.reduce_scatter(ag_ref, world_size + 1)
+            # Asymmetric world_size mismatch (rank 0 passes world_size + 1, peers pass world_size) must raise on ALL ranks!
+            asym_ws_arg = (world_size + 1) if rank == 0 else world_size
+            with pytest.raises(ValueError):
+                torch.ops.triton_ccu.all_gather(shard, asym_ws_arg)
+            dist.barrier()
 
         # Asymmetric dst replacement (#5): rank 0 reuses dst0, rank > 0 swaps in a brand-new dst tensor
         dst_a = torch.zeros_like(ag_ref)
@@ -1863,6 +2023,21 @@ def run_distributed_ccu_verification() -> None:
             torch.npu.synchronize()
             assert torch.equal(reg_dst, ag_ref)
 
+        # Non-prefix subgroup [0, 2]: global rank 2 runs on npu:2 (device_index=2) with subgroup rank 1 (R9 P1-3)
+        if world_size >= 3 and sub_pg_02 is not None:
+            if rank in (0, 2):
+                sub02_ctx = ccu.CcuContext.get(sub_pg_02)
+                assert sub02_ctx.device_index == local_rank
+                sub02_in = torch.full((32, 64), float(rank + 10), dtype=torch.float16, device=device)
+                sub02_ag = ccu.all_gather(sub02_in, group=sub_pg_02)
+                sub02_ar = ccu.all_reduce(sub02_in, group=sub_pg_02)
+                torch.npu.synchronize()
+                assert sub02_ag.shape == (64, 64)
+                assert float((sub02_ag[:32].float() - 10.0).abs().max().item()) == 0.0
+                assert float((sub02_ag[32:].float() - 12.0).abs().max().item()) == 0.0
+                assert float((sub02_ar.float() - 22.0).abs().max().item()) == 0.0
+            dist.barrier()
+
         # 5. Delayed CcuWork lifetime across >64 launches (#4) & 16-slot GM peer-arg ring burst (#7)
         held_work = ctx.launch_barrier()
         held_ev_id = id(held_work.event)
@@ -2070,6 +2245,7 @@ def run_distributed_ccu_verification() -> None:
         with pytest.raises(TimeoutError, match="stage 0"):
             w_asym.synchronize()
         cons_stream.synchronize()
+        assert float(asym_dst.float().abs().max().item()) == 0.0, "peer timeout must cancel ordinary payload DMA"
         if rank != 0:
             assert int(
                 rdy_obs[0].item()) == ccu.READY_ERROR_SENTINEL, "consumer did not receive terminal error sentinel"
@@ -2084,6 +2260,7 @@ def run_distributed_ccu_verification() -> None:
         _ut_chunked_put_producer_kernel[(1, )](chk_mb.stage_ctrl(0).clone(), asym_dst, asym_src, 1, RANK=rank,
                                                WORLD_SIZE=world_size, N_ELEMS=asym_n)
         chk_obs.zero_()
+        asym_dst.zero_()
         torch.npu.synchronize()
         dist.barrier()
 
@@ -2097,6 +2274,7 @@ def run_distributed_ccu_verification() -> None:
         with pytest.raises(TimeoutError, match="stage 0"):
             w_chk_asym.synchronize()
         cons_stream.synchronize()
+        assert float(asym_dst.float().abs().max().item()) == 0.0, "peer timeout must cancel chunked payload DMA"
         if rank != 0:
             assert int(chk_obs[0].item()) == ccu.READY_ERROR_SENTINEL
             assert int(chk_obs[1].item()) == ccu.READY_ERROR_SENTINEL
@@ -2496,6 +2674,53 @@ def run_distributed_ccu_verification() -> None:
                 assert float((g_out - 7.0).abs().max().item()) == 0.0
                 assert gloo_ccu_ctx.world_size == 2
             dist.barrier()
+
+        # R9 silicon checks:
+        #   1. Stage 0 succeeds twice (1, 2), then first visit to Stage 1 times out -> publishes exact -3 (not -2).
+        #   2. Alternating stages with per-stage epochs (`Stage 0 -> 1`, `Stage 1 -> 1`, `Stage 0` timeout -> `-2`,
+        #      then `Stage 1 -> 2` and `Stage 0 -> 3` recovery).
+        r9_dst = torch.zeros((world_size * asym_n, ), dtype=torch.bfloat16, device=device)
+        mb_r9_gl = ccu.CcuPipelinedMailbox(ctx, asym_src, r9_dst, num_local_slots=1, num_stages=2,
+                                           spin_timeout_iters=200_000)
+        for ep_gl in (1, 2):
+            w_gl = mb_r9_gl.prelaunch(0)
+            _ut_chunked_put_producer_kernel[(1, )](mb_r9_gl.stage_ctrl(0), r9_dst, asym_src, ep_gl, RANK=rank,
+                                                   WORLD_SIZE=world_size, N_ELEMS=asym_n)
+            assert w_gl is not None
+            w_gl.synchronize()
+        w_gl_s1 = mb_r9_gl.prelaunch(1)
+        assert w_gl_s1 is not None
+        with pytest.raises(TimeoutError, match="stage 1"):
+            w_gl_s1.synchronize()
+        for peer in ctx.ordered_peers:
+            assert int(mb_r9_gl.stage_ready(1)[peer, 0, 0].item()) == -3
+        dist.barrier()
+
+        mb_r9_ps = ccu.CcuPipelinedMailbox(ctx, asym_src, r9_dst, num_local_slots=1, num_stages=2,
+                                           spin_timeout_iters=200_000, epoch_mode="per_stage")
+        for stg_ps in (0, 1):
+            w_ps = mb_r9_ps.prelaunch(stg_ps)
+            _ut_chunked_put_producer_kernel[(1, )](mb_r9_ps.stage_ctrl(stg_ps), r9_dst, asym_src, 1, RANK=rank,
+                                                   WORLD_SIZE=world_size, N_ELEMS=asym_n)
+            assert w_ps is not None
+            w_ps.synchronize()
+        w_ps_tmo = mb_r9_ps.prelaunch(0)
+        assert w_ps_tmo is not None
+        with pytest.raises(TimeoutError, match="stage 0"):
+            w_ps_tmo.synchronize()
+        for peer in ctx.ordered_peers:
+            assert int(mb_r9_ps.stage_ready(0)[peer, 0, 0].item()) == -2
+        r9_dst.zero_()
+        torch.npu.synchronize()
+        dist.barrier()
+        w_ps_rec = mb_r9_ps.prelaunch(0)
+        _ut_chunked_put_producer_kernel[(1, )](mb_r9_ps.stage_ctrl(0), r9_dst, asym_src, 3, RANK=rank,
+                                               WORLD_SIZE=world_size, N_ELEMS=asym_n)
+        assert w_ps_rec is not None
+        w_ps_rec.synchronize()
+        for peer in ctx.ordered_peers:
+            assert int(mb_r9_ps.stage_ready(0)[peer, 0, 0].item()) == 3
+        dist.barrier()
 
         if rank == 0:
             print(f"ALL_TRITON_ASCEND_CCU_OPS_TESTS_PASSED (world_size={world_size})", flush=True)

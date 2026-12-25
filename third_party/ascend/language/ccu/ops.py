@@ -83,13 +83,47 @@ def _is_default_world_group(group: dist.ProcessGroup | None) -> bool:
     return group is None or (dist.is_initialized() and group is dist.group.WORLD)
 
 
-def _validate_custom_op_world_size(world_size: int, ctx: CcuContext | None = None) -> int:
-    w = int(world_size)
-    if w < 2:
-        raise ValueError(f"world_size must be >= 2, got {w}")
-    if ctx is not None and w != ctx.world_size:
-        raise ValueError(f"torch.ops.triton_ccu world_size argument ({w}) does not match active "
+def _validate_custom_op_world_size(
+    world_size: int,
+    ctx: CcuContext | None = None,
+    *,
+    extra_err: str | None = None,
+    sync_tensor: torch.Tensor | None = None,
+) -> int:
+    try:
+        w = int(world_size)
+        local_err: str | None = None
+    except Exception as exc:
+        w = -1
+        local_err = str(exc)
+    if local_err is None:
+        if w < 2:
+            local_err = f"world_size must be >= 2, got {w}"
+        elif ctx is not None and w != ctx.world_size:
+            local_err = (f"torch.ops.triton_ccu world_size argument ({w}) does not match active "
                          f"ProcessGroup world_size ({ctx.world_size})")
+        elif extra_err is not None:
+            local_err = extra_err
+    if ctx is not None:
+        validate_fn = getattr(ctx, "validate_collective_args", None)
+        if callable(validate_fn):
+            validate_fn(local_err)
+            return w
+        g_dist = globals().get("dist")
+        if g_dist is not None and getattr(g_dist, "is_initialized", lambda: False)():
+            errs: list[str | None] = [None] * ctx.world_size
+            g_dist.all_gather_object(errs, local_err, group=getattr(ctx, "parent_group", None))
+            if local_err is not None:
+                raise ValueError(local_err)
+            for peer_r, peer_err in enumerate(errs):
+                if peer_err is not None:
+                    raise ValueError(f"Peer rank {peer_r} failed collective validation: {peer_err}")
+            return w
+        exchange_fn = getattr(ctx, "exchange_tensor_handles", None)
+        if local_err is not None and sync_tensor is not None and callable(exchange_fn):
+            exchange_fn(sync_tensor, allow_cache=False)
+    if local_err is not None:
+        raise ValueError(local_err)
     return w
 
 
@@ -101,11 +135,22 @@ def _all_gather_impl(input: torch.Tensor, group: dist.ProcessGroup | None = None
     return out
 
 
-def _reduce_scatter_impl(input: torch.Tensor, group: dist.ProcessGroup | None = None) -> torch.Tensor:
+def _reduce_scatter_impl(
+    input: torch.Tensor,
+    group: dist.ProcessGroup | None = None,
+    *,
+    _prevalidated: bool = False,
+) -> torch.Tensor:
     x = input if input.is_contiguous() else input.contiguous()
     ctx = CcuContext.get(group)
-    if x.shape[0] % ctx.world_size != 0:
-        raise ValueError(f"input.shape[0] ({x.shape[0]}) must be divisible by world_size ({ctx.world_size})")
+    if not _prevalidated:
+        shape_err = (f"input.shape[0] ({x.shape[0]}) must be divisible by world_size ({ctx.world_size})" if x.shape[0] %
+                     ctx.world_size != 0 else None)
+        validate_fn = getattr(ctx, "validate_collective_args", None)
+        if callable(validate_fn):
+            validate_fn(shape_err)
+        elif shape_err is not None:
+            raise ValueError(shape_err)
     out = torch.empty((x.shape[0] // ctx.world_size, *x.shape[1:]), dtype=x.dtype, device=x.device)
     ccu_reduce_scatter_tensor(out, x, group=group, async_op=False)
     return out
@@ -215,6 +260,8 @@ def _matmul_reduce_scatter_impl(
     rs_output: torch.Tensor | None = None,
     num_chunks: int | None = None,
     group: dist.ProcessGroup | None = None,
+    *,
+    _prevalidated: bool = False,
 ) -> torch.Tensor:
     x_c = x if x.is_contiguous() else x.contiguous()
     ctx = CcuContext.get(group)
@@ -222,8 +269,13 @@ def _matmul_reduce_scatter_impl(
     rank = ctx.rank
     m_total, k = x_c.shape
     _, n = weight.shape
-    if m_total % w != 0:
-        raise ValueError(f"x.shape[0] ({m_total}) must be divisible by world_size ({w})")
+    if not _prevalidated:
+        shape_err = (f"x.shape[0] ({m_total}) must be divisible by world_size ({w})" if m_total % w != 0 else None)
+        validate_fn = getattr(ctx, "validate_collective_args", None)
+        if callable(validate_fn):
+            validate_fn(shape_err)
+        elif shape_err is not None:
+            raise ValueError(shape_err)
     m_shard = m_total // w
     caller_stream = torch.npu.current_stream()
 
@@ -336,7 +388,7 @@ if _HAS_TORCH_CUSTOM_OP:
     @torch.library.custom_op("triton_ccu::all_gather", mutates_args=())
     def _torch_op_all_gather(x: torch.Tensor, world_size: int) -> torch.Tensor:
         ctx = CcuContext.get(None)
-        _validate_custom_op_world_size(world_size, ctx)
+        _validate_custom_op_world_size(world_size, ctx, sync_tensor=x)
         return _all_gather_impl(x, group=None)
 
     @_torch_op_all_gather.register_fake
@@ -347,8 +399,10 @@ if _HAS_TORCH_CUSTOM_OP:
     @torch.library.custom_op("triton_ccu::reduce_scatter", mutates_args=())
     def _torch_op_reduce_scatter(x: torch.Tensor, world_size: int) -> torch.Tensor:
         ctx = CcuContext.get(None)
-        _validate_custom_op_world_size(world_size, ctx)
-        return _reduce_scatter_impl(x, group=None)
+        shape_err = (f"input.shape[0] ({x.shape[0]}) must be divisible by world_size ({ctx.world_size})" if x.shape[0] %
+                     ctx.world_size != 0 else None)
+        _validate_custom_op_world_size(world_size, ctx, extra_err=shape_err, sync_tensor=x)
+        return _reduce_scatter_impl(x, group=None, _prevalidated=True)
 
     @_torch_op_reduce_scatter.register_fake
     def _(x: torch.Tensor, world_size: int) -> torch.Tensor:
@@ -368,7 +422,9 @@ if _HAS_TORCH_CUSTOM_OP:
     @torch.library.custom_op("triton_ccu::all_to_all", mutates_args=())
     def _torch_op_all_to_all(x: torch.Tensor, world_size: int) -> torch.Tensor:
         ctx = CcuContext.get(None)
-        _validate_custom_op_world_size(world_size, ctx)
+        shape_err = (f"input.shape[0] ({x.shape[0]}) must be divisible by world_size ({ctx.world_size})" if x.shape[0] %
+                     ctx.world_size != 0 else None)
+        _validate_custom_op_world_size(world_size, ctx, extra_err=shape_err, sync_tensor=x)
         return _all_to_all_impl(x, group=None)
 
     @_torch_op_all_to_all.register_fake
@@ -381,7 +437,7 @@ if _HAS_TORCH_CUSTOM_OP:
     @torch.library.custom_op("triton_ccu::allgather_matmul", mutates_args=())
     def _torch_op_allgather_matmul(x_local: torch.Tensor, weight: torch.Tensor, world_size: int) -> torch.Tensor:
         ctx = CcuContext.get(None)
-        _validate_custom_op_world_size(world_size, ctx)
+        _validate_custom_op_world_size(world_size, ctx, sync_tensor=x_local)
         return _allgather_matmul_impl(x_local, weight, group=None)
 
     @_torch_op_allgather_matmul.register_fake
@@ -397,8 +453,16 @@ if _HAS_TORCH_CUSTOM_OP:
         num_chunks: int = 0,
     ) -> torch.Tensor:
         ctx = CcuContext.get(None)
-        _validate_custom_op_world_size(world_size, ctx)
-        return _matmul_reduce_scatter_impl(x, weight, num_chunks=(None if num_chunks <= 0 else num_chunks), group=None)
+        shape_err = (f"x.shape[0] ({x.shape[0]}) must be divisible by world_size ({ctx.world_size})" if x.shape[0] %
+                     ctx.world_size != 0 else None)
+        _validate_custom_op_world_size(world_size, ctx, extra_err=shape_err, sync_tensor=x)
+        return _matmul_reduce_scatter_impl(
+            x,
+            weight,
+            num_chunks=(None if num_chunks <= 0 else num_chunks),
+            group=None,
+            _prevalidated=True,
+        )
 
     @_torch_op_matmul_reduce_scatter.register_fake
     def _(

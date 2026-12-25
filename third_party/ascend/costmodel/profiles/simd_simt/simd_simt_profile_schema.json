@@ -4788,10 +4788,21 @@
       "additionalProperties": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["aic", "aiv"],
+        "required": [
+          "aic",
+          "aiv"
+        ],
         "properties": {
-          "aic": {"type": "integer", "minimum": 1, "maximum": 2147483647},
-          "aiv": {"type": "integer", "minimum": 1, "maximum": 2147483647}
+          "aic": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2147483647
+          },
+          "aiv": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2147483647
+          }
         }
       }
     },

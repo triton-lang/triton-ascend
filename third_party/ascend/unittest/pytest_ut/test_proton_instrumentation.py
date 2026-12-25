@@ -188,6 +188,26 @@ def restart_add(x, y, out, BLOCK: tl.constexpr):
         plain_add(x, y, out, BLOCK)
 
 
+def test_unmatched_boundaries(tmp_path, monkeypatch):
+    if not _is_a5():
+        pytest.skip("Requires the A5 performance monitor hook")
+    words = [(1, 0xC00), (1, 0x400), (3, 0xC00), (1, 0x400), (7, 0x400), (5, 0xC00), (1, 0x400)]
+    _replay_aiv_channel(monkeypatch, words)
+    x = torch.arange(256, device="npu", dtype=torch.float32)
+    out = torch.empty_like(x)
+    base = tmp_path / "unmatched"
+    session = proton.start(str(base), backend="instrumentation")
+    try:
+        for _ in range(2):
+            restart_add[(1, )](x, x, out, BLOCK=256)
+    finally:
+        with pytest.warns(RuntimeWarning, match="6 unmatched scope boundaries") as summary:
+            proton.finalize(session)
+    assert len(summary) == 1
+    scope, = _scopes(json.loads(base.with_suffix(".hatchet").read_text())[0], "iks_add")
+    assert scope["metrics"]["cycles"] == scope["metrics"]["normalized_cycles"] == 2 * (3 + 5)
+
+
 @pytest.mark.parametrize(("data", "suffix"), [("tree", ".hatchet"), ("trace", ".chrome_trace")])
 def test_kernel_without_records(tmp_path, data, suffix):
     x = torch.arange(256, device="npu", dtype=torch.float32)

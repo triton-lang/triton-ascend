@@ -54,7 +54,7 @@ Total configuration count: `2 × 2 × 2 × 2 × 2 = 32` configurations.
 
 > Note: `kernel_type="mixcv"` supports many parameters. Parameters not explicitly provided will use default values for expansion. If you want a specific parameter to not participate in expansion, you can fix its value in the base `Config`'s `kwargs`.
 >
-> Note: A `triton.Config` defaults to `num_stages=3` when `num_stages` is not set. If `num_stages` is also absent from `tuning_params`, `max_autotune` validates against the base configuration's `3` and raises an error. Set `num_stages=2` explicitly in the base configuration, or provide `num_stages=[1, 2]` in `tuning_params`.
+> In this example, omitting `num_stages` from the base configurations gives them the `triton.Config` default of `3`, which is outside the range accepted by `max_autotune`. Set `num_stages=2` as shown, or pass `num_stages=[1, 2]` to the decorator to override the base value.
 
 ### 2. Relationship between `max_autotune` and `@triton.autotune`
 
@@ -81,6 +81,7 @@ from triton.backends.ascend.runtime import max_autotune
 | Parameter | cube | mixcv | vector | Default Value | Valid Values | Description |
 |------|:----:|:---:|:------:|--------|--------|------|
 | `num_stages` | ✅ | ✅ | ✅ | `[2]` | `[1, 2]` | Automatic multi-buffer switch (1 disables, 2 enables) |
+| `multibuffer_mode` | ✅ | ✅ | ✅ | Unset | List of dictionaries, e.g. `[{"gm": 4, "l1": 2, "l0c": 1, "ub": 2}]` | Sets the buffer count per memory level. To tune this option, set `num_stages=None` in each base `Config` and omit `num_stages` from the decorator. |
 | `unit_flag` | ✅ | ✅ | ❌ | `[False]` | Boolean list | Cube related synchronization optimization |
 | `limit_auto_multi_buffer_of_local_buffer` | ✅ | ✅ | ❌ | `["no-l0c"]` | `["no-limit", "no-l0c"]` | Configure the scope of automatic multi-buffer for local buffer |
 | `limit_auto_multi_buffer_only_for_local_buffer` | ❌ | ✅ | ❌ | `[False]` | Boolean list | Limit automatic multi-buffer to only apply to local buffer |

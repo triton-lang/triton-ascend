@@ -5,8 +5,7 @@ name: Docs RTD Preview
 #   3. Posting a GitHub Commit Status (docs/readthedocs) so the preview link
 #      appears in the PR checks list.
 #
-# NOTE: Using `pull_request_target` so fork PRs can access RTD_TOKEN.
-# The workflow only runs trusted inline JavaScript — no PR code is executed.
+# The base workflow uses RTD_TOKEN to query webhook builds for fork PRs.
 
 on:
   pull_request_target:
@@ -19,7 +18,6 @@ on:
       - '.readthedocs.yaml'
 
 permissions:
-  contents: read
   statuses: write
 
 concurrency:
@@ -46,6 +44,7 @@ jobs:
             const token      = process.env.RTD_TOKEN;
             const maxWaitMin = parseInt(process.env.MAX_WAIT_MIN, 10);
             const pollSec    = parseInt(process.env.POLL_INTERVAL_SEC, 10);
+            const sleep      = ms => new Promise(resolve => setTimeout(resolve, ms));
 
             const prNumber = context.payload.pull_request.number;
             const sha      = context.payload.pull_request.head.sha;
@@ -119,7 +118,6 @@ jobs:
 
             const buildsUrl = `${apiBase}/projects/${project}/builds/?commit=${sha}`;
             const deadline  = Date.now() + maxWaitMin * 60 * 1000;
-            const sleep     = ms => new Promise(r => setTimeout(r, ms));
 
             let lastReportedState = 'pending';
 

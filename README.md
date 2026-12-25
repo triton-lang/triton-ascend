@@ -22,7 +22,8 @@ Triton Ascend
 
 ## 🔥 Latest News
 
-- [2026.10.29] Triton Ascend 3.6.0.post2 official releases are now available
+- [2026.12.15] Triton Ascend 3.6.0.post3 official release is now available
+- [2026.10.29] Triton Ascend 3.6.0.post2 official release is now available
 - [2026.10.15] Triton Ascend 3.2.2.post2 and 3.6.0 official releases are now available
 - [2026.07.31] Triton Ascend 3.2.2 official release is now available
 - [2026.04.30] Triton Ascend 3.2.1 official release is now available
@@ -32,12 +33,12 @@ Triton Ascend
 <details>
 <summary>More latest news</summary>
 
-- [2025.11.14] Triton Ascend 3.2.0rc4 pre-release is now available:<br>- [Extended the tt.fp_to_fp interface to add FP8 type conversion support](https://gitcode.com/Ascend/triton-ascend/pull/891) <br>- [Added the scatter_ub_to_out interface to support efficient data scatter operations from UB to GM](https://gitcode.com/Ascend/triton-ascend/pull/864)
-- [2025.09.30] Improved Scan/Sort Triton Python APIs, supporting non-contiguous memory access, and completed adaptation of key Triton operators in vLLM and SGLang open-source repositories
-- [2025.09.19] Supported Triton Ascend [nightly package](https://test.pypi.org/project/triton-ascend/#history) extraction
-- [2025.08.15] Improved Atomic-class Triton Python API support, completed adaptation of key Triton operators in the FlagGems open-source repository, and provided reference examples for high-performance implementations of simple operators such as Matmul
-- [2025.06.30] Supported 85% of Triton Python APIs, supporting contiguous memory access, covering basic usage scenarios
-- [2025.05.20] Triton Ascend is open-sourced, Gitcode repository is alive.
+- [2025.11.14] Triton Ascend 3.2.0rc4 pre-release is now available:<br>- [Extended the tt.fp_to_fp interface to add FP8 type conversion support](https://gitcode.com/Ascend/triton-ascend/pull/891) <br>- [Added the scatter_ub_to_out interface to support efficient data scatter operations from UB to GM](https://gitcode.com/Ascend/triton-ascend/pull/864).
+- [2025.09.30] Improved Scan/Sort Triton Python APIs, supporting non-contiguous memory access, and completed adaptation of key Triton operators in vLLM and SGLang open-source repositories.
+- [2025.09.19] Supported Triton Ascend [nightly package](https://test.pypi.org/project/triton-ascend/#history) extraction.
+- [2025.08.15] Improved Atomic-class Triton Python API support, completed adaptation of key Triton operators in the FlagGems open-source repository, and provided reference examples for high-performance implementations of simple operators such as Matmul.
+- [2025.06.30] Supported 85% of Triton Python APIs, supporting contiguous memory access, covering basic usage scenarios.
+- [2025.05.20] Triton Ascend is open-sourced, GitCode repository is alive.
 
 </details>
 </div>
@@ -64,11 +65,11 @@ Minimum hardware configuration: single card with 32GB memory (recommended)
 
 Determine and install the Python, CANN, and TorchNPU software versions. This step must be completed before both package installation and source code compilation installation.
 
-- Python version selection: 3.11 recommended, 3.10-3.13 supported (see the [Release Notes](./docs/en/release_note.md#version-compatibility-matrix)).
+- Python version selection: 3.11 recommended, 3.10-3.14 supported (see the [Release Notes](./docs/en/release_note.md#version-compatibility-matrix)).
 
-- CANN version selection: You can visit the Huawei Ascend community website and follow the <a href="https://www.hiascend.com/cann/download" style="text-decoration: none; color: #0066cc;">community software installation guide</a> to complete the CANN installation and configuration. It is recommended to download and install version 9.2.0.
+- CANN version selection: You can visit the Huawei Ascend community website and follow the <a href="https://www.hiascend.com/cann/download" style="text-decoration: none; color: #0066cc;">community software installation guide</a> to complete the CANN installation and configuration. It is recommended to download and install version 9.3.0.
 
-- TorchNPU version selection: The currently bundled TorchNPU version is 2.10.0.post7.
+- TorchNPU version selection: The currently bundled TorchNPU version is 2.10.0.post8.
 
 ### Accessing Huawei Ascend NPU
 
@@ -77,8 +78,8 @@ If you need to access Huawei Ascend NPU computing resources for development or t
 ### Quick Installation
 
 ```bash
-# Taking the installation of triton-ascend 3.6.0 as an example
-pip install triton-ascend --extra-index-url=https://mirrors.huaweicloud.com/ascend/repos/pypi
+# Taking the installation of triton-ascend 3.6.0.post3 as an example
+pip install triton-ascend
 ```
 
 ### Nightly Build Installation
@@ -199,7 +200,7 @@ Triton Ascend is installed successfully.
 ```bash
 git clone https://github.com/triton-lang/triton-ascend.git && cd triton-ascend
 docker build \
---build-arg CANN_BASE_IMAGE=quay.io/ascend/cann:9.1.0-a3-ubuntu22.04-py3.12 \
+--build-arg CANN_BASE_IMAGE=quay.io/ascend/cann:9.2.1-a3-ubuntu22.04-py3.12 \
 -t triton-ascend-image:latest -f ./docker/Dockerfile .
 ```
 

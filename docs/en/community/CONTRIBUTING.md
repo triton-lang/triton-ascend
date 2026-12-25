@@ -29,7 +29,7 @@ Please follow the coding guidelines below to keep Triton Ascend easy to develop,
 
 - Unit Testing Guidelines
 
-  Please use the unified unit testing style of the Triton Ascend community. The recommended Python unit testing style is [pytest](https://www.pytest.org/en/latest/), and the recommended C++ unit testing style is the [Googletest Primer](https://github.com/google/googletest/blob/main/docs/primer.md). The design intent of a test case should be reflected by its comment name. For test case design, refer to the [gather test case](https://github.com/triton-lang/triton-ascend/blob/main/third_party/ascend/unittest/pytest_ut/test_gather.py) and the [layer_norm test case](https://github.com/triton-lang/triton-ascend/blob/main/third_party/ascend/tutorials/05-layer-norm.py).
+  Please use the unified unit testing style of the Triton Ascend community. The recommended Python unit testing style is [pytest](https://www.pytest.org/en/latest/), and the recommended C++ unit testing style is the [Googletest Primer](https://github.com/google/googletest/blob/main/docs/primer.md). The design intent of a test case should be reflected by its comment name. For test case design, refer to the [gather test case](https://github.com/triton-lang/triton-ascend/blob/main/third_party/ascend/unittest/pytest_ut/test_gather.py) and the [layer_norm test case](https://github.com/triton-lang/triton-ascend/blob/main/third_party/ascend/tutorials/05-layer-norm.py). For compiler/MLIR conversion (C++ backend) test cases, refer to the examples under the [lit MLIR test directory](https://github.com/triton-lang/triton-ascend/tree/main/third_party/ascend/unittest/Conversion).
 
 - Refactoring Guidelines
 
@@ -45,7 +45,7 @@ Please follow the coding guidelines below to keep Triton Ascend easy to develop,
 
    Use git to clone your forked Triton Ascend project and add the upstream repository:
 
-   ```shell
+   ```bash
    git clone https://github.com/{your_forked_repo}/triton-ascend.git && cd triton-ascend && git submodule update --init --depth 1
    git remote add upstream https://github.com/triton-lang/triton-ascend.git
    ```
@@ -56,7 +56,7 @@ Please follow the coding guidelines below to keep Triton Ascend easy to develop,
 
    To avoid inconsistency between branches, create a new local development branch for new feature development:
 
-   ```shell
+   ```bash
    git checkout -b {new_branch_name} origin/main
    git fetch upstream       # Fetch the latest code from the upstream repository
    git rebase upstream/main # Rebase onto the latest upstream trunk
@@ -74,7 +74,7 @@ Please follow the coding guidelines below to keep Triton Ascend easy to develop,
 
    After the code is updated and tested, push your commit to your remote repository.
 
-   ```shell
+   ```bash
    # pip install pre-commit
    pre-commit run --files {file1} {file2}
    git add xxx

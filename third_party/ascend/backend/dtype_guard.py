@@ -115,7 +115,7 @@ DTYPE_DISPLAY_NAMES = {
     "fp8e5m2": "float8e5m2",
     "hif8": "hifloat8",
     "bool": "bool",
-    "int1": "int1",
+    "int1": "bool",
     "fp8e4nv": "float8e4m3fn",
     "fp8e4b8": "float8e4m3fnuz",
     "fp8e4b15": "float8e4m3b11us",

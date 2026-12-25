@@ -32,21 +32,21 @@ Tags follow the following format: <br/>
 | os version            | ubuntu24.04, openeuler24.03 |
 | python version        | py3.11                      |
 
-## Triton Ascend Images
+### Triton Ascend Images
 
-### Release 3.6.0
+#### Release 3.6.0
 
-#### Key Image Components
+##### Key Image Components (Release 3.6.0)
 
-| 组件              | 版本           |
+| Components      | Version |
 |-----------------|--------------|
 | Triton Ascend   | 3.6.0        |
 | CANN            | 9.2.0        |
 | Torch-NPU       | 2.10.0.post7 |
 
-#### Image List
+##### Image List (Release 3.6.0)
 
-| 镜像标签                                                         | 镜像下载命令                                                                                        |
+| Tag                                                             | Docker Pull Command                                                                           |
 |-----------------------------------------------------------------|-----------------------------------------------------------------------------------------------|
 | 3.6.0-cann9.2.0-torch_npu2.10.0.post7-910b-debian12-py3.11       | docker pull quay.io/ascend/triton:3.6.0-cann9.2.0-torch_npu2.10.0.post7-910b-debian12-py3.11   |
 | 3.6.0-cann9.2.0-torch_npu2.10.0.post7-910b-ubuntu24.04-py3.11    | docker pull quay.io/ascend/triton:3.6.0-cann9.2.0-torch_npu2.10.0.post7-910b-ubuntu24.04-py3.11 |
@@ -58,9 +58,9 @@ Tags follow the following format: <br/>
 | 3.6.0-cann9.2.0-torch_npu2.10.0.post7-950-ubuntu24.04-py3.11     | docker pull quay.io/ascend/triton:3.6.0-cann9.2.0-torch_npu2.10.0.post7-950-ubuntu24.04-py3.11 |
 | 3.6.0-cann9.2.0-torch_npu2.10.0.post7-950-openeuler24.03-py3.11  | docker pull quay.io/ascend/triton:3.6.0-cann9.2.0-torch_npu2.10.0.post7-950-openeuler24.03-py3.11 |
 
-### Release 3.2.2
+#### Release 3.2.2
 
-#### Key Image Components
+##### Key Image Components (Release 3.2.2)
 
 | Components      | Version     |
 |-----------------|-------------|
@@ -68,7 +68,7 @@ Tags follow the following format: <br/>
 | CANN            | 9.1.0       |
 | Torch-NPU       | 2.7.1.post8 |
 
-#### Image List
+##### Image List (Release 3.2.2)
 
 | Tag                                                             | Dockerfile                                                                               | Docker Pull Command                                                |
 |-----------------------------------------------------------------|------------------------------------------------------------------------------------------|--------------------------------------------------------------------|
@@ -82,9 +82,9 @@ Tags follow the following format: <br/>
 | 3.2.2-cann9.1.0-torch_npu2.7.1.post8-950-ubuntu24.04-py3.11     | [Dockerfile](3.2.2-cann9.1.0-torch_npu2.7.1.post8-950-ubuntu24.04-py3.11/Dockerfile)     | docker pull quay.io/ascend/triton:3.2.2-cann9.1.0-torch_npu2.7.1.post8-950-ubuntu24.04-py3.11     |
 | 3.2.2-cann9.1.0-torch_npu2.7.1.post8-950-openeuler24.03-py3.11  | [Dockerfile](3.2.2-cann9.1.0-torch_npu2.7.1.post8-950-openeuler24.03-py3.11/Dockerfile)  | docker pull quay.io/ascend/triton:3.2.2-cann9.1.0-torch_npu2.7.1.post8-950-openeuler24.03-py3.11  |
 
-### Release 3.2.1
+#### Release 3.2.1
 
-#### Key Image Components
+##### Key Image Components (Release 3.2.1)
 
 | Components      | Version     |
 |-----------------|-------------|
@@ -92,7 +92,7 @@ Tags follow the following format: <br/>
 | CANN            | 9.0.0       |
 | Torch-NPU       | 2.7.1.post4 |
 
-#### Image List
+##### Image List (Release 3.2.1)
 
 | Tag                                                             | Dockerfile                                                                               | Docker Pull Command                                                                               |
 |-----------------------------------------------------------------|------------------------------------------------------------------------------------------|---------------------------------------------------------------------------------------------------|
@@ -131,7 +131,7 @@ quay.io/ascend/triton:3.6.0-cann9.2.0-torch_npu2.10.0.post7-a3-ubuntu24.04-py3.1
 
 ### How to Build Locally?
 
-**arm64**
+#### arm64
 
 ```bash
 docker build \
@@ -143,7 +143,7 @@ docker build \
 -f triton_ascend-cann-torch_npu.Dockerfile .
 ```
 
-**amd64**
+#### amd64
 
 ```bash
 docker build \

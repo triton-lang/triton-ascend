@@ -21,15 +21,15 @@ git commit -s -m "your commit message"
 
 ### 代码风格
 
-请遵循以下编码风格，以使得Triton Ascend易于开发、维护和审查：
+请遵循以下编码指南，以使得Triton Ascend易于开发、维护和审查：
 
 - 编码指南
 
-  请使用Triton Ascend社区统一的编码风格，Python建议的编码风格是[PEP 8编码样式](https://pep8.org/)，C++编码所建议的风格是[LLVM编码规范](https://llvm.org/docs/CodingStandards.html)。可以使用[clang-tidy](https://github.com/llvm/llvm-project/blob/main/.clang-tidy)、[CppLint](https://github.com/cpplint/cpplint)、[CppCheck](http://cppcheck.sourceforge.net/)、[CMakeLint](https://github.com/cmake-lint/cmake-lint)、[CodeSpell](https://github.com/codespell-project/codespell)、[ShellCheck](https://github.com/koalaman/shellcheck)和[pylint](https://pylint.org/)检查代码的格式，建议在你的IDE中安装这些插件。
+  请使用Triton Ascend社区统一的编码风格，Python建议的编码风格是[PEP 8编码风格](https://pep8.org/)，C++编码所建议的风格是[LLVM编码规范](https://llvm.org/docs/CodingStandards.html)。可以使用[clang-tidy](https://github.com/llvm/llvm-project/blob/main/.clang-tidy)、[CppLint](https://github.com/cpplint/cpplint)、[CppCheck](http://cppcheck.sourceforge.net/)、[CMakeLint](https://github.com/cmake-lint/cmake-lint)、[CodeSpell](https://github.com/codespell-project/codespell)、[ShellCheck](https://github.com/koalaman/shellcheck)和[pylint](https://pylint.org/)检查代码的格式，建议在你的IDE中安装这些插件。
 
 - 单元测试指南
 
-  请使用Triton Ascend社区统一的单元测试风格，Python建议的单元测试风格是[pytest](https://www.pytest.org/en/latest/)，C++建议的单元测试风格是[Googletest Primer](https://github.com/google/googletest/blob/main/docs/primer.md)。测试用例的设计意图应该通过它的注释名称来反映。Python侧测试用例设计可参考[gather测试用例](https://github.com/triton-lang/triton-ascend/blob/main/third_party/ascend/unittest/pytest_ut/test_gather.py)、[layer_norm测试用例](https://github.com/triton-lang/triton-ascend/blob/main/third_party/ascend/tutorials/05-layer-norm.py)；编译器/MLIR转换（C++ 后端）的测试用例可参考[lit MLIR测试目录](https://github.com/triton-lang/triton-ascend/tree/main/third_party/ascend/unittest/Conversion)下的示例。
+  请使用Triton Ascend社区统一的单元测试风格，Python建议的单元测试风格是[pytest](https://www.pytest.org/en/latest/)，C++建议的单元测试风格是[Googletest Primer](https://github.com/google/googletest/blob/main/docs/primer.md)。测试用例的设计意图应该通过它的注释名称来反映。Python侧测试用例设计可参考[gather测试用例](https://github.com/triton-lang/triton-ascend/blob/main/third_party/ascend/unittest/pytest_ut/test_gather.py)、[layer_norm测试用例](https://github.com/triton-lang/triton-ascend/blob/main/third_party/ascend/tutorials/05-layer-norm.py)；编译器/MLIR转换（C++后端）的测试用例可参考[lit MLIR测试目录](https://github.com/triton-lang/triton-ascend/tree/main/third_party/ascend/unittest/Conversion)下的示例。
 
 - 重构指南
 
@@ -82,7 +82,7 @@ git commit -s -m "your commit message"
     git push origin {your_new_branch_name}
     ```
 
-6. 向Triton Ascend主仓创建Pull Request
+6. 在Triton Ascend主仓创建Pull Request
 
     代码推送至你的远程仓库后，你需要在你的新分支和Triton Ascend main分支之间新建Pull Request。完成新建Pull Request后，“GitHub Actions CI”将自动为你运行构建流水线测试。你的Pull Request请尽快合并到上游main分支，以降低合并风险。
 
@@ -104,7 +104,7 @@ git commit -s -m "your commit message"
 
 ### Issue规范
 
-在报告问题时，请参考以下格式：
+在报告Issue时，请参考以下格式：
 
 - 你环境里使用的软件版本（Triton Ascend、Python、OS等）？
 - 这是一个错误报告还是功能请求？
@@ -113,7 +113,7 @@ git commit -s -m "your commit message"
 - 你预计会发生什么？
 - 如何重现它？（尽可能精确）
 
-你也可以选择其中一个预定义的[issue填写模板](https://github.com/triton-lang/triton-ascend/issues/new/choose)。
+你也可以选择其中一个预定义的[Issue填写模板](https://github.com/triton-lang/triton-ascend/issues/new/choose)。
 
 问题咨询：
 

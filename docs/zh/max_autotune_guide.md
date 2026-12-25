@@ -52,13 +52,13 @@ def kernel(
 - 用户提供的调优参数：`enable_hivm_auto_cv_balance`（2种）、`tile_mix_vector_loop`（2种）；
 - 使用默认值的参数：`set_workspace_multibuffer`（2种）、`tile_mix_cube_loop`（2种）、其他参数各1种。
 
-总配置数量：`2 × 2 × 2 × 2 × 2 = 32`个配置。
+总配置数量：2 × 2 × 2 × 2 × 2 = 32个配置。
 
 > 注：`kernel_type="mixcv"`支持的参数较多，未显式提供的参数会使用默认值参与展开。如果希望某个参数不参与展开，可在基础`Config`的`kwargs`中固定其值。
 >
-> 注意：`triton.Config`未显式设置`num_stages`时其值为`3`；如果`num_stages`也不在`tuning_params`中，`max_autotune`会用基础配置的`3`去校验并报错。因此基础配置应显式写`num_stages=2`，或在`tuning_params`中提供`num_stages=[1, 2]`。
+> 注意：在上例中，如果基础配置省略`num_stages`，`triton.Config`会使用默认值`3`，超出`max_autotune`允许的范围。可以像上例一样设置`num_stages=2`，也可以在装饰器中传入`num_stages=[1, 2]`覆盖基础配置。
 
-### 2. `max_autotune`与`@triton.autotune`的关系
+### 2. max_autotune与@triton.autotune的关系
 
 `max_autotune`本质上是先调用`get_max_configs`对基础配置进行展开，然后将展开后的配置列表传递给标准的`@triton.autotune`。因此：
 
@@ -83,6 +83,7 @@ from triton.backends.ascend.runtime import max_autotune
 | 参数 | cube | mixcv | vector | 默认值 | 有效值 | 说明 |
 |------|:----:|:---:|:------:|--------|--------|------|
 | `num_stages` | ✅ | ✅ | ✅ | `[2]` | `[1, 2]` | 自动多缓冲开关（1关闭，2开启） |
+| `multibuffer_mode` | ✅ | ✅ | ✅ | 未设置 | 字典列表，如`[{"gm": 4, "l1": 2, "l0c": 1, "ub": 2}]` | 分别指定各存储层级的缓冲区数量。调优此参数时，基础`Config`设置`num_stages=None`，装饰器中省略`num_stages`。 |
 | `unit_flag` | ✅ | ✅ | ❌ | `[False]` | 布尔列表 | Cube搬出相关同步优化项 |
 | `limit_auto_multi_buffer_of_local_buffer` | ✅ | ✅ | ❌ | `["no-l0c"]` | `["no-limit", "no-l0c"]` | 配置local buffer自动multi-buffer的scope |
 | `limit_auto_multi_buffer_only_for_local_buffer` | ❌ | ✅ | ❌ | `[False]` | 布尔列表 | 限制自动multi-buffer只作用于local buffer |
@@ -96,8 +97,8 @@ from triton.backends.ascend.runtime import max_autotune
 
 ### Kernel类型说明
 
-- **cube**：纯cube（矩阵乘法类）算子，支持`num_stages`、`unit_flag`和`limit_auto_multi_buffer_of_local_buffer`；
-- **vector**：纯向量算子，仅支持`num_stages`和`enable_ubuf_saving`；
+- **cube**：纯cube（矩阵乘法类）算子，支持`num_stages`、`multibuffer_mode`、`unit_flag`和`limit_auto_multi_buffer_of_local_buffer`；
+- **vector**：纯向量算子，支持`num_stages`、`multibuffer_mode`和`enable_ubuf_saving`；
 - **mixcv**：混合cube+vector算子（默认类型），支持最完整的调优参数集合。
 
 ## 参数值优先级与展开逻辑
@@ -128,7 +129,7 @@ def kernel(...):
 
 展开过程：
 
-1. `kernel_type="vector"`支持的参数为`num_stages`和`enable_ubuf_saving`；
+1. 本例使用`kernel_type="vector"`支持的`num_stages`和`enable_ubuf_saving`；
 2. `num_stages`在`tuning_params`中提供`[1, 2]`，优先级最高；
 3. `enable_ubuf_saving`未提供，使用默认值`[True]`；
 4. 笛卡尔积展开后得到2个配置。
@@ -201,7 +202,7 @@ enable_hivm_auto_cv_balance=True  # Validation fails.
 
 过多的配置会增加首次调优时间，建议根据实际需要合理控制参数空间。
 
-### 4. 与`configs=[]`的区别
+### 4. 与configs=[]的区别
 
 `max_autotune`与`@triton.autotune(configs=[], ...)`是两种不同的自动调优策略：
 
@@ -241,7 +242,7 @@ def mixed_kernel(...):
 - 用户提供的参数：`num_stages`（2）、`enable_hivm_auto_cv_balance`（2）、`tile_mix_vector_loop`（3）、`tile_mix_cube_loop`（2）
 - 使用默认值的参数：`set_workspace_multibuffer`（默认`[2, 4]` → 2）、其他参数各1
 
-总配置数量：`2 × 2 × 2 × 2 × 3 × 2 = 96`个配置。
+总配置数量：2 × 2 × 2 × 2 × 3 × 2 = 96个配置。
 
 ### 2. 针对cube类型算子的调优
 

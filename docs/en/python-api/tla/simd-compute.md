@@ -144,7 +144,7 @@ This release merges inactive lanes with zero.
 
 `tla.simd.vdup(scalar, dtype, mask=None, mode=tla.simd.MODE.ZEROING)`
 
-Broadcasts `scalar` to a full register of the specified `dtype`. `scalar` can be a compile-time number or a rank-zero Triton scalar. Integer constants must fit the target type. Pass a compile-time Triton dtype. The spec covers int8/16/32, uint8/16/32, float8e4nv, float16, bfloat16, and float32. The `mask` matches the output register width. The spec calls this operation `vdups`. The release list uses `vdup`. For example, `ones = tla.simd.vdup(1.0, tl.float32)`.
+Broadcasts `scalar` to a full register of the specified `dtype`. `scalar` can be a compile-time number or a rank-zero Triton scalar. Integer constants must fit the target type. Pass a compile-time Triton dtype. The spec covers int8/16/32, uint8/16/32, float8e4nv, float16, bfloat16, and float32. The `mask` matches the output register width. For example, `ones = tla.simd.vdup(1.0, tl.float32)`.
 
 **IR**. `ave.hir.broadcast`.
 
@@ -305,4 +305,4 @@ Keep the default for arguments that have no effect for a type pair. The exact la
 
 ### Current implementation of `tla.simd.vcvt`
 
-This release accepts only `MODE.ZEROING`. The type-pair and rounding tables define the supported spec combinations. See [SIMD-023](https://github.com/patchliu/tla-spec/blob/842a14b79462253dc5eea0af8b55176c60787960/tracking/simd.md#simd-023) for target validation and diagnostics.
+This release accepts only `MODE.ZEROING`. The type-pair and rounding tables list the supported combinations.

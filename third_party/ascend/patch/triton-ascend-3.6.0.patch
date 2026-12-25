@@ -1007,7 +1007,7 @@ index d4872a4..c75fff2 100644
      def __init__(self, src, metadata_group, hash):
          from collections import namedtuple
          metadata_path = next((Path(p) for c, p in metadata_group.items() if c.endswith(".json")))
-@@ -432,8 +510,33 @@ class CompiledKernel:
+@@ -432,8 +510,38 @@ class CompiledKernel:
          self.module = None
          self.function = None
          self._run = None
@@ -1017,6 +1017,11 @@ index d4872a4..c75fff2 100644
 +        self._load_hook_started = False
  
      def _init_handles(self):
++        # Fast path: an already initialized kernel needs no lock. A failed
++        # initialization keeps _initialization_complete False and still takes
++        # the locked path below, where the error is raised on every call.
++        if self._initialization_complete:
++            return
 +        if self._initialization_lock is None:
 +            with self._initialization_lock_guard:
 +                self._initialization_lock = threading.RLock()
@@ -1041,7 +1046,7 @@ index d4872a4..c75fff2 100644
          if self.module is not None:
              return
  
-@@ -459,20 +562,19 @@ class CompiledKernel:
+@@ -459,20 +567,19 @@ class CompiledKernel:
              max_tmem_size = 512  # tmem size in number of columns
              if self.metadata.tmem_size > max_tmem_size:
                  raise_(OutOfResources(self.metadata.tmem_size, max_tmem_size, "tensor memory"))

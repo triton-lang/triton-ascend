@@ -1173,6 +1173,9 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
                 "--enable-hfusion-compile=true",
                 "--enable-triton-kernel-compile=true",
             ]
+            if metadata.get("parallel_mode") == "mix_simd_simt":
+                num_warps = metadata.get("num_warps") or opt.num_warps
+                _compile_option_list += [f"--num-warps={num_warps}"]
             if getattr(opt, "enable_tla_mode", False):
                 _compile_option_list += ["--enable-tla-mode=true"]
             _compile_option_list += _full_row_copy_compile_options(metadata, npu_compiler_path)
@@ -1962,6 +1965,8 @@ class AscendBackend(BaseBackend):
         # legacy selectors affect alignment specialization and the cache key.
         normalized = _remove_deprecated_npu_options(options, in_place=True)
         return normalized.get("compile_mode", NPUOptions.compile_mode) == "simt_only"
+
+    _warm_binding_policy = use_alignment_specialization
 
     def __init__(self, target: GPUTarget) -> None:
         super().__init__(target)

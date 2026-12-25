@@ -23,6 +23,8 @@ GPU kernels often use a large logical grid and rely on the runtime and hardware 
 - If the logical grid is much larger than the physical core count, the backend automatically folds eligible independent logical programs onto the available physical cores. For kernels with ordering dependencies or kernels rejected by IR safety analysis, let each program process multiple tiles in an inner loop.
 - `coreDim` cannot exceed `UINT16_MAX` (65535). For large shapes, control grid size through BLOCK_SIZE or tiling.
 
+The logical grid, the physical core count, and the `Block Dim` in msprof op can therefore all differ. `Block Dim` reflects the number of blocks actually delivered and the cores occupied after folding, not the Triton grid. For the relationship between the two, see [Triton Grid vs. Block Dim in msprof op](../debug_guide/profiling.md#grid-vs-block-dim).
+
 | Dimension | Core Structure | Operator Type |
 |-----------|----------------|---------------|
 | Ascend NPU | Multiple AI Cores, categorized into Cube Cores for matrix multiplication and Vector Cores for vector computation | Vector-only operators -> concurrent task count = Vector Core count; operators containing `tl.dot` -> concurrent task count = AI Core count |
@@ -102,6 +104,14 @@ print(
 )
 ```
 
+Save the code above as `test_vector_add.py` and run `python3 test_vector_add.py`. The expected output is as follows:
+
+```text
+tensor([0.8329, 1.0024, 1.3639,  ..., 1.0796, 1.0406, 1.5811], device='npu:0')
+tensor([0.8329, 1.0024, 1.3639,  ..., 1.0796, 1.0406, 1.5811], device='npu:0')
+The maximum difference between torch and triton is 0.0
+```
+
 ### Example 2: Device Replacement and Single-Program Data Transfer
 
 The following example replaces CUDA tensors with NPU tensors and verifies correctness for a single-program data transfer case.
@@ -134,6 +144,15 @@ def test_npu_1d(shape, dtype):
     output = torch.randint(-1000, 1000, (YS, XS), dtype=dtype, device='npu')
     fn_broadcast_1d[(1,)](output, x, XS, YS)
     assert torch.allclose(std, output)
+```
+
+Save the code above as `test_migrate_from_gpu.py` and run `pytest -sv test_migrate_from_gpu.py`. The expected output is as follows:
+
+```text
+test_migrate_from_gpu.py::test_npu_1d[dtype0-shape0] PASSED
+test_migrate_from_gpu.py::test_npu_1d[dtype0-shape1] PASSED
+test_migrate_from_gpu.py::test_npu_1d[dtype0-shape2] PASSED
+======================== 3 passed, 3 warnings in 18.44s ========================
 ```
 
 ## FAQ

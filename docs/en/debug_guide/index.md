@@ -5,7 +5,8 @@ Overview: This document introduces debugging methods and performance profiling t
 ## Document Organization
 
 - [Debugging Guide](./debugging.md) — Methods for debugging Triton Ascend operators
-- [Performance Profiling](./profiling.md) — Using profiling tools to identify performance bottlenecks
+- [Performance Analysis](./profiling.md) — Collecting performance data with msprof and locating bottlenecks
+- [Performance Tuning Guide](../programming_guide/performance.md) — Choosing core, tiling, pipeline, and memory optimizations based on profiling results
 - [Precision Analysis](./precision.md) — Analyzing and resolving operator precision issues
 - [Proton User Guide](./proton_guide.md) — Measuring kernel execution time on the NPU and execution cycles within a kernel
 - [msDebug User Guide](./triton_msdebug_user_guide.md) — Debugging Triton kernels with msDebug
@@ -19,6 +20,7 @@ Overview: This document introduces debugging methods and performance profiling t
 
 debugging.md
 profiling.md
+../programming_guide/performance.md
 precision.md
 proton_guide.md
 triton_msdebug_user_guide.md

@@ -8,12 +8,12 @@ import pytest
 from test_block_batching_small_grid import host, jit_source, assign_npu  # noqa: F401
 
 
-@pytest.fixture
-def declined(host, monkeypatch):
+@pytest.fixture(params=["UNSUPPORTED_ADDRESS_EXPRESSION", "UNSUPPORTED_BATCH_OP"])
+def declined(host, monkeypatch, request):
     selection = dict(
-        selected_factor=1, candidates={"unmerged": dict(cv=False)}, compile_rejections=[], candidate_plan=dict(
-            candidates=[dict(axis=-1, factor=f) for f in (2, 4)],
-            declines=[dict(axis=-1, factor=f, stage="ttir", reason="UNSUPPORTED_ADDRESS_EXPRESSION") for f in (2, 4)]))
+        selected_factor=1, candidates={"unmerged": dict(cv=False)}, compile_rejections=[],
+        candidate_plan=dict(candidates=[dict(axis=-1, factor=f) for f in (2, 4)],
+                            declines=[dict(axis=-1, factor=f, stage="ttir", reason=request.param) for f in (2, 4)]))
     compile_kernel = host.fn._do_compile
 
     def compile_bundle(*args):

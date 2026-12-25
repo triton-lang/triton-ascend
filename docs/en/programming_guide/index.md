@@ -1,6 +1,6 @@
 # Triton Operator Development Guide
 
-This document focuses on the issues that need to be paid attention to during Triton operator development on NPUs, which are divided into three aspects: multi-core task parallelism, single-core data transfer, and single-core data computation. First, section "Multi-Core Task Parallelism" describes the basis for setting the maximum number of hardware cores and the specific implementation. Then, section "Single-Core Data Transfer" describes how to set the proper data block size in a loop, introduces the common optimization methods, and describes how to handle the UB overflow problem that may occur. Finally, section "Single-Core Data Computation" focuses on how to develop Triton operators and highlights the key points.
+This document focuses on the issues that need to be paid attention to during Triton operator development on NPUs, which are divided into four topics: multi-core task parallelism, single-core data transfer, single-core data computation, and multidimensional tensor tiling. First, section ["Multi-Core Task Parallelism"](#common-multi-core-task-parallelism) describes how to set the launch grid. Then, section ["Single-Core Data Transfer"](#common-single-core-data-transfer) describes how to set the proper data block size in a loop, introduces the common optimization methods, and describes how to handle the UB overflow problem that may occur. Section ["Single-Core Data Computation"](#common-single-core-data-computation) focuses on how to develop Triton operators and highlights the key points. Finally, section ["Multi-Dimensional Tensor Tiling"](#general-multi-dimensional-tensor-tiling) describes how to tile 2D and 3D tensors with matrix multiplication examples.
 
 ## Documentation Structure
 
@@ -13,18 +13,20 @@ This guide separates common development rules and operator-specific development 
 
 For simple operators, refer to this repository's [docs/en/examples/](https://github.com/triton-lang/triton-ascend/tree/main/docs/en/examples) and [third_party/ascend/tutorials/](https://github.com/triton-lang/triton-ascend/tree/main/third_party/ascend/tutorials). For complex operators, refer to complete optimization cases in `tutorial/best_practice/` of [Ascend/triton-ascend-ops](https://github.com/Ascend/triton-ascend-ops).
 
+<a id="common-multi-core-task-parallelism"></a>
+
 ## Common Multi-Core Task Parallelism
 
-### Setting the Maximum Number of Hardware Cores
+### Setting the Launch Grid
 
-In a Triton operator, the grid is usually used for core allocation. For GPUs, it contains dozens or hundreds of core SMs. However, for the Ascend NPU platform, it contains dozens of AI Cores for computation.\
-Although the runtime interface allows a maximum of 65,535 concurrent tasks to be delivered, the tasks that exceed the number of physical cores are delivered in a new round. If the Triton operator on the GPU is directly executed on the Ascend platform, a large number of tasks will introduce considerable overhead during core startup and initialization, affecting the operator performance.\
-Therefore, the core allocation logic needs to be modified based on the Ascend platform features. The most recommended method is to **fix the number of cores to the number of physical cores of the hardware** and perform more detailed data block division within the cores. For kernels whose logical programs are independent and pass the IR safety analysis, the backend enables AutoBlockify by default and can fold a GPU-style logical grid onto physical cores with an inner loop (subject to the op blacklist, row coalescing, and similar conditions); fixing the physical core count remains the more controllable persistent-kernel form, and kernels that fail the safety analysis do not get this folding.
+The launch grid specifies the number of logical programs. On Ascend, programs can run in several rounds when their number exceeds the available cores. When the logical programs are independent and the kernel passes the backend’s safety checks, AutoBlockify can fold multiple programs into a loop on each participating core.
 
-* For pure vector operators, the number of cores is equal to the **number of Vector Cores**.
-* For CV fusion operators, the number of cores is equal to the **number of Cube Cores** (usually half of the number of vector cores). During operator execution, vector cores are called at a ratio of 1:2.
+For a persistent kernel, choose the number of programs in the grid using the core counts reported by the current device.
 
-Generally, on an NPU card, a computing core (AI Core) consists of one cube core, with each cube core paired with two vector cores. So you can obtain the **number of vector cores(vectorcore_num)** and **number of cube cores(aicore_num)** through the following interfaces:
+- For a pure vector operator, use `num_vectorcore`, the number of available Vector Cores.
+- For a fused Cube and Vector operator, use `num_aicore`, the number of available Cube Cores.
+
+The following code reads both properties.
 
 ```python
 import torch
@@ -38,51 +40,32 @@ aicore_num = properties["num_aicore"]
 
 ```
 
-According to the sample code, fix the number of cores, and then process task blocks in batches through an internal loop.
+The [fused attention example](../examples/04_fused_attention_example.md) sets its persistent grid size to the number of available Cube Cores.
 
 ```python
-NUM_CORE = vectorcore_num
-grid = (NUM_CORE ,)
-_attn_fwd[grid](Q, K, V, M, Out, acc, scale, ...)
-
-@triton.jit
-def _attn_fwd(Q, K, V, M, Out, acc, scale,
-              ...,
-              stride_qz, stride_qh,
-              Z: tl.constexpr, H: tl.constexpr,
-              N_CTX: tl.constexpr,
-              HEAD_DIM: tl.constexpr,
-              BLOCK_M: tl.constexpr,
-              BLOCK_N: tl.constexpr,
-              STAGE: tl.constexpr
-              ):
-    # Calculate the total number of tasks and flatten the three-dimensional tasks (Z, H, M) into a one-dimensional total number of tasks.
-    NUM_BLOCKS_M = N_CTX // BLOCK_M
-    NUM_BLOCKS = NUM_BLOCKS_M * Z * H
-
-    # Each core selects the task to be processed based on its own identifier.
-    pid = tl.program_id(0)  # Unique ID of the current core.
-    NUM_CORE = tl.num_programs(0)  # Obtain the total number of cores that are started.
-    # Loop rule: range(pid, NUM_BLOCKS, NUM_CORE) implements step-based task allocation.
-    # - Start value (pid): Each core obtains tasks from its own ID to avoid task overlapping.
-    # - Step length (NUM_CORE): The step is based on the total number of cores to ensure that tasks are evenly allocated to each core.
-    for block_idx in range(pid, NUM_BLOCKS, NUM_CORE):
-        # Calculate the data offset of each task.
-        # [Core: Reverse restoration of one-dimensional task index to original multi-dimensional index.]
-        # block_idx is the one-dimensional task index after flattening. The original dimensions are restored through integer division and remainder.
-        # 1. Split the Z+H combined axis and M block axis.
-        #   - Exact division by NUM_BLOCKS_M: Extract the index (task_hz_idx) of the Z+H combined axis.
-        #   - Remainder of NUM_BLOCKS_M: Extract the block index (task_m_idx) of the M dimension.
-        task_hz_idx = block_idx // NUM_BLOCKS_M
-        task_m_idx = block_idx % NUM_BLOCKS_M
-        # 2. Split the Z+H combined axis into the original Z axis and H axis.
-        #   - Exact division by H: Restore the Z axis index (off_z).
-        #   - Remainder of H: Restore the H axis index (off_h).
-        off_z = task_hz_idx // H
-        off_h = task_hz_idx % H
-        # 3. Calculate the data offset: Locate the start position of the corresponding data in the Q/K/V tensor based on the restored Z/H index.
-        qvk_offset = off_z.to(tl.int64) * stride_qz + off_h.to(tl.int64) * stride_qh
+grid = (aicore_num,)
+_attn_fwd[grid](Q, K, V, M, Out, acc, sm_scale, ...)
 ```
+
+Inside the kernel, each program starts at its logical ID and advances by the number of programs in the grid. This excerpt assumes that `N_CTX` is divisible by `BLOCK_M`.
+
+```python
+# Flatten the (Z, H, M) task grid.
+num_blocks_m = N_CTX // BLOCK_M
+num_blocks = Z * H * num_blocks_m
+pid = tl.program_id(0)
+num_programs = tl.num_programs(0)
+
+for block_idx in range(pid, num_blocks, num_programs):
+    # Recover the batch, head, and M tile for this task.
+    task_hz_idx = block_idx // num_blocks_m
+    task_m_idx = block_idx % num_blocks_m
+    off_z = task_hz_idx // H
+    off_h = task_hz_idx % H
+    qvk_offset = off_z.to(tl.int64) * stride_qz + off_h.to(tl.int64) * stride_qh
+```
+
+<a id="common-single-core-data-transfer"></a>
 
 ## Common Single-Core Data Transfer
 
@@ -128,14 +111,14 @@ def add_kernel(x_ptr,
 | CV operators (Cube-Vector, Cube core and Vector core fusion computation operators) | Cube Core + Vector Core | Tail axis size must be divisible by 512B |
 
 [Description] Various operations on tensors with shapes (2048,3) and (2048,1) in the model suffer noticeable performance degradation due to automatic padding. In this case, consider transposing the alignment axis to a lower dimension, and transpose it back to the original state only when storing, thereby avoiding automatic padding and improving computation speed.
-Since the transpose operation itself is also affected by the automatic padding rule, special techniques are needed to avoid padding. The following lists a "borrowing axis for transpose" tip, applicable to the scenario where **tensor.numel() % 256Byte == 0**:
+The following transpose example uses a tensor whose size in bytes is a multiple of 256. For a PyTorch tensor, check `(tensor.numel() * tensor.element_size()) % 256 == 0`.
 
 - Note: VV operators indicate that only Vector Core is used during operator computation. CV operators indicate that both Cube Core and Vector Core are used during operator computation.
 - Example
 
 ```python
 # conv_state = tensor([2048, 3], bfloat16)
-conv_state = tl.load(conv_state_ptr + conv_batch_offs * conv_batch_stride + doffs * 3 + tl.arange(0, 2048 * 3)) # It is considered as the 1D tensor load. In this case, numel is aligned and no padding is performed.
+conv_state = tl.load(conv_state_ptr + conv_batch_offs * conv_batch_stride + doffs * 3 + tl.arange(0, 2048 * 3)) # Load the contiguous BF16 elements as a 1D tile.
 conv_state_T = conv_state.reshape(128, 16 * 3).trans().reshape(16, 3 * 128).trans().reshape(3 * 2048,) # The long axis (2048) is split into an aligned axis (16) and lent to the short axis (3) to align the two axes.
 ```
 
@@ -190,6 +173,8 @@ Description of each metric:
 According to the data in the table, the values of aiv_mte2_time(μs) and aiv_mte2_ratio before and after optimization differ significantly. The optimization solution first transfers most of the data to the UB, reducing the number of times small batches of data are transferred from the L2 to the UB, thereby reducing the total time of transferring data from the L2 to the UB.
 
 > Note: The aiv_mte2_time after optimization is actually higher. This is because the optimized approach bulk-loads a large amount of data to the UB at once (increasing MTE2 time), but eliminates the inefficient path of scattered L2-to-UB transfers, resulting in better overall performance.
+
+<a id="parallel-storage-and-computation"></a>
 
 ### Parallel Storage and Computation
 
@@ -247,47 +232,48 @@ In tiling block optimization, the values of block parameters such as **BLOCK_SIZ
 
 For the recommended Triton Ascend usage of `configs=[]`, the scope of automatic tiling, see the [Triton Ascend Autotune Guide](./../autotune_guide.md).
 
-- Core functions
-Automatic exploration of the parameter space: Test different values of constexpr block parameters such as **BLOCK_SIZE** and **BLOCK_SIZE_SUB** in batches.
-Benchmark-based comparison: Select the optimal parameters for the current hardware based on execution time.
-Caching of tuning results: Cache the best configuration after tuning so that later calls can reuse it without tuning again.
+#### Core Functions
 
-- Simple example
+- Automatic exploration of the parameter space: Test different values of constexpr block parameters such as **BLOCK_SIZE** and **BLOCK_SIZE_SUB** in batches.
+- Benchmark-based comparison: Select the optimal parameters for the current hardware based on execution time.
+- Caching of tuning results: Cache the best configuration after tuning so that later calls can reuse it without tuning again.
 
-    ```python
-    import triton
-    import triton.language as tl
+#### Simple Example
 
-    @triton.autotune(
-    configs=[ # List of parameter configurations to be tested. The candidate parameter values must be powers of 2.
-            triton.Config({'BLOCK_SIZE': 128}),
-            triton.Config({'BLOCK_SIZE': 256}),
-            triton.Config({'BLOCK_SIZE': 512}),
-        ],
-        key=['n_elements'], # Tune dimension: input dimension on which the parameter value depends.
-    )
-    @triton.jit
-    def add_kernel(x_ptr, y_ptr, output_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
-        pid = tl.program_id(axis=0)
-        block_start = pid * BLOCK_SIZE
-        offsets = block_start + tl.arange(0, BLOCK_SIZE)
-        mask = offsets < n_elements
+```python
+import triton
+import triton.language as tl
 
-        x = tl.load(x_ptr + offsets, mask=mask)
-        y = tl.load(y_ptr + offsets, mask=mask)
-        output = x + y
-        tl.store(output_ptr + offsets, output, mask=mask)
-    ```
+@triton.autotune(
+configs=[ # List of parameter configurations to be tested. The candidate parameter values must be powers of 2.
+        triton.Config({'BLOCK_SIZE': 128}),
+        triton.Config({'BLOCK_SIZE': 256}),
+        triton.Config({'BLOCK_SIZE': 512}),
+    ],
+    key=['n_elements'], # Tune dimension: input dimension on which the parameter value depends.
+)
+@triton.jit
+def add_kernel(x_ptr, y_ptr, output_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
+    pid = tl.program_id(axis=0)
+    block_start = pid * BLOCK_SIZE
+    offsets = block_start + tl.arange(0, BLOCK_SIZE)
+    mask = offsets < n_elements
 
-- Note: You can set the following environment variables to print the optimal parameter information.
+    x = tl.load(x_ptr + offsets, mask=mask)
+    y = tl.load(y_ptr + offsets, mask=mask)
+    output = x + y
+    tl.store(output_ptr + offsets, output, mask=mask)
+```
 
-    ```bash
-    export TRITON_PRINT_AUTOTUNING=1
-    ```
+Note: You can set the following environment variables to print the optimal parameter information.
+
+```bash
+export TRITON_PRINT_AUTOTUNING=1
+```
 
 ### Advanced: Using max_autotune for Autotuning
 
-For Ascend NPU operators, achieving optimal performance requires tuning not only BLOCK_SIZE but also multiple hardware-related parameters such as num_stages, enable_hivm_auto_cv_balance, and tile_mix_vector_loop. Using @triton.autotune to manually enumerate all combinations would lead to an explosive growth in the configuration list, making the code difficult to maintain.
+For Ascend NPU operators, achieving optimal performance requires tuning not only BLOCK_SIZE but also multiple hardware-related parameters such as num_stages, enable_hivm_auto_cv_balance, and tile_mix_vector_loop; for the purpose, values, and architecture limits of each parameter, see [Environment Variables and Compiler Options Reference](../environment_variable_and_compiler_options_reference.md). Using @triton.autotune to manually enumerate all combinations would lead to an explosive growth in the configuration list, making the code difficult to maintain.
 
 max_autotune is an extension decorator designed specifically for Ascend NPU (located in triton.backends.ascend.runtime), allowing users to provide only base configurations while passing other tuning parameters as lists. The decorator automatically generates a complete Config list of all combinations.
 
@@ -330,7 +316,7 @@ Developers only need to provide a few base configurations (such as BLOCK_SIZE), 
 
 The following is the Triton compilation failure log echoed by pytest: the `E` at the beginning of each line is a pytest error output prefix (indicating that the line comes from pytest-captured error output) and is not part of the log content itself.
 
-```text
+```output
 E triton.compiler.errors.MLIRCompilationError:
 E ///--------------------- [ERROR][Triton][BEG]-------------------------
 E [ConvertLinalgIRToBinary] encounters error:
@@ -427,7 +413,7 @@ Process in the following order; recompile and verify after each step; stop once 
     add_kernel[grid](x, y, out, n_elements, BLOCK_SIZE=1024, multibuffer=False)
     ```
 
-    Disabling multi-buffer reduces the pipeline overlap between data transfer and computation and may affect performance. It is recommended only when UB is tight, and you should prioritize using autotune to compare and trade off between multiple configurations (see the "Parallel Storage and Computation" section of this document).
+    Disabling multi-buffer reduces the pipeline overlap between data transfer and computation and may affect performance. It is recommended only when UB is tight, and you should prioritize using autotune to compare and trade off between multiple configurations (see the ["Parallel Storage and Computation"](#parallel-storage-and-computation) section of this document).
 
 4. **Recompile and verify.** Rerun the kernel compilation or test cases and confirm that `ub overflow` and `MLIRCompilationError` errors no longer appear in the log. The kernel compiles successfully and the output results are consistent with expectations, which means the issue is resolved. If overflow still occurs after all the above steps, continue reducing the block parameters by comparing the `requires` and `available` values in the log, and verify the UB specifications of the target product (see the specification table at the end of this section).
 
@@ -436,8 +422,8 @@ Process in the following order; recompile and verify after each step; stop once 
 | Preventive Measure | Description |
 | --- | --- |
 | Estimate UB usage before coding | The UB usage (bit) of a single tile ≈ number of tile elements × bytes per element × number of buffer copies × 8; in practice, additional intermediate tensors and alignment overhead must be added, so leave sufficient margin. It is recommended to start with BLOCK_SIZE_SUB from 1024 to 4096 and verify with autotune |
-| Prioritize autotune | Use `triton.autotune` to enumerate multiple BLOCK_SIZE configurations (including the `multibuffer` switch), and let the runtime automatically select the combination that does not overflow and has the best performance, avoiding manual trial and error (see [Triton Autotune](#triton-autotune)) |
-| Pay attention to multi-buffer impact | The compiler enables parallel storage and computation by default (`multiBuffer=True`), and multi-buffering increases UB usage proportionally with the number of buffer copies; when UB is tight, set `multibuffer=False` in the Config kwargs dictionary (see the "Parallel Storage and Computation" section of this document) |
+| Prioritize autotune | Use `triton.autotune` to enumerate multiple BLOCK_SIZE configurations (including the `multibuffer` switch), and let the runtime automatically select the combination that does not overflow and has the best performance, avoiding manual trial and error (see the ["triton.autotune Automatic Tuning"](#triton-autotune) section of this document) |
+| Pay attention to multi-buffer impact | The compiler enables parallel storage and computation by default (`multiBuffer=True`), and multi-buffering increases UB usage proportionally with the number of buffer copies; when UB is tight, set `multibuffer=False` in the Config kwargs dictionary (see the ["Parallel Storage and Computation"](#parallel-storage-and-computation) section of this document) |
 | Batch processing for long sequences | When the sequence length causes the estimated usage of a single tile to approach or exceed the UB limit, use a for loop within the kernel to load/compute/store in blocks along the sequence dimension, avoiding transferring the entire segment at once |
 
 UB usage estimation example: With 65,536 float32 elements (4 bytes) and double buffering (2 copies), a single tensor requires 65,536 × 4 × 2 × 8 = 4,194,304 bits, which already exceeds the Atlas A2 products available 1,572,864 bits; based on the Atlas A2 products 1,572,864 bits limit, the theoretical upper limit for a single float16 tensor with double buffering is approximately 49,152 elements (1,572,864 ÷ 8 ÷ 2 ÷ 2 = 49,152).
@@ -449,6 +435,8 @@ UB usage estimation example: With 65,536 float32 elements (4 bytes) and double b
 | Atlas A2 products | 192KB | 512KB |
 | Atlas A3 products | 192KB | 512KB |
 | Ascend 950PR&950DT products | 248KB | 512KB |
+
+<a id="common-single-core-data-computation"></a>
 
 ## Common Single-Core Data Computation
 
@@ -625,20 +613,26 @@ When processing multi-dimensional tensors in Triton operators, the core idea is 
 
 ### Two-Dimensional Tensor Tiling: A Matrix Multiplication (GEMM) Example
 
-For two-dimensional matrix multiplication, two-dimensional tiling is typically performed along the height (M) and width (N) dimensions, with iterative looping along the depth (K) dimension.
+For two-dimensional matrix multiplication, tile the output along M and N and accumulate over K. The example uses a shape with a partial tile on all three axes and checks the result against PyTorch.
 
 ```python
+import torch
+import torch_npu
+import triton
+import triton.language as tl
+
+
 @triton.jit
 def matmul_kernel(a_ptr, b_ptr, c_ptr, M, N, K,
                   stride_am, stride_ak,
                   stride_bk, stride_bn,
                   stride_cm, stride_cn,
                   BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr):
-    # 1. Task division: compute the coordinates of the current Block in the M and N dimensions.
+    # Find this tile's coordinates along M and N.
     pid_m = tl.program_id(0)
     pid_n = tl.program_id(1)
 
-    # 2. Define Block Pointers to handle multi-dimensional strides.
+    # Compute the offsets for A and B using their strides.
     offs_am = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     offs_bn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     offs_k = tl.arange(0, BLOCK_K)
@@ -646,8 +640,8 @@ def matmul_kernel(a_ptr, b_ptr, c_ptr, M, N, K,
     a_ptrs = a_ptr + offs_am[:, None] * stride_am + offs_k[None, :] * stride_ak
     b_ptrs = b_ptr + offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn
 
-    # 3. Loop over the K dimension to perform accumulation.
-    accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float16)
+    # Accumulate over tiles of the K dimension.
+    accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
     for k in range(0, K, BLOCK_K):
         a = tl.load(a_ptrs, mask=(offs_am[:, None] < M) & (offs_k[None, :] + k < K), other=0.0)
         b = tl.load(b_ptrs, mask=(offs_k[:, None] + k < K) & (offs_bn[None, :] < N), other=0.0)
@@ -656,7 +650,20 @@ def matmul_kernel(a_ptr, b_ptr, c_ptr, M, N, K,
         a_ptrs += BLOCK_K * stride_ak
         b_ptrs += BLOCK_K * stride_bk
 
-    tl.store(c_ptr + offs_am[:, None] * stride_cm + offs_bn[None, :] * stride_cn, accumulator)
+    tl.store(c_ptr + offs_am[:, None] * stride_cm + offs_bn[None, :] * stride_cn, accumulator,
+             mask=(offs_am[:, None] < M) & (offs_bn[None, :] < N))
+
+
+if __name__ == "__main__":
+    M, N, K = 83, 81, 47
+    a_cpu = torch.randint(-3, 4, (M, K)).to(torch.float16)
+    b_cpu = torch.randint(-3, 4, (K, N)).to(torch.float16)
+    a, b = a_cpu.to("npu"), b_cpu.to("npu")
+    c = torch.empty((M, N), device="npu", dtype=torch.float32)
+    grid = (triton.cdiv(M, 64), triton.cdiv(N, 64))
+    matmul_kernel[grid](a, b, c, M, N, K, *a.stride(), *b.stride(), *c.stride(),
+                        BLOCK_M=64, BLOCK_N=64, BLOCK_K=32)
+    torch.testing.assert_close(c.cpu(), a_cpu.float() @ b_cpu.float(), rtol=0, atol=0)
 ```
 
 **Key Points**:

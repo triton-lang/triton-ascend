@@ -29,7 +29,6 @@
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
-#include "llvm/ADT/ArrayRef.h"
 
 #include <optional>
 #include <utility>
@@ -51,6 +50,27 @@ public:
   SmallVector<OpFoldResult> dims;
   SmallVector<OpFoldResult> offsets;
   OpFoldResult scalar;
+  // Records the quotient relation `trunc(numerator / divisor) + postScalar`.
+  // `divisor == 1` means the state has not gone through division, and
+  // `start`/`end` are the bounds of the value itself. Otherwise `start`/`end`
+  // are the bounds of the numerator, so parseCmp converts a bound on the
+  // quotient back to numerator bounds. The conversion is piecewise because
+  // `arith.divsi` truncates towards zero.
+  struct DivisionInfo {
+    // Divisor d in `trunc(numerator / d) + postScalar`.
+    int64_t divisor = 1;
+    // Scalar C added to the quotient after `numerator // divisor` is computed:
+    // the state represents `q + postScalar`, so this is an offset on the
+    // quotient q, not on the numerator v. It cannot be folded into
+    // `start`/`end` because truncation is not shift-invariant across zero.
+    // parseCmp subtracts it from the comparison bound (`q + postScalar < B` is
+    // `q < B - postScalar`) before converting that bound back to numerator
+    // bounds. Empty means zero.
+    OpFoldResult postScalar;
+
+    bool hasDivision() const { return divisor != 1; }
+  };
+  DivisionInfo division;
 
   int64_t getRank() const {
     assert(dims.size() == offsets.size() && "dims and offsets rank mismatch!");
@@ -60,6 +80,14 @@ public:
   MaskPosition getMaskPosition(llvm::ArrayRef<int64_t> &tensorShape) {
     if (getRank() != tensorShape.size()) {
       return MaskPosition::Unknown;
+    }
+
+    // An empty interval can have an offset equal to the tensor extent, which
+    // is not a valid tensor.extract_slice offset even when its size is zero.
+    // Leave such selects to the elementwise lowering.
+    for (auto dim : dims) {
+      if (mlir::isConstantIntValue(dim, 0))
+        return MaskPosition::Unknown;
     }
 
     bool isHead = true;
@@ -160,6 +188,13 @@ private:
   LogicalResult subStates(const MaskState &lhsState, const MaskState &rhsState,
                           const Location &loc, OpBuilder &builder);
 
+  // Accumulate a scalar applied to the division result into
+  // `DivisionInfo::postScalar`, leaving the numerator bounds in start/end
+  // unchanged. Requires an active division.
+  LogicalResult accumulatePostScalar(const OpFoldResult &scalar,
+                                     bool isSubtract, const Location &loc,
+                                     OpBuilder &builder);
+
   LogicalResult divStateScalar(const MaskState &state,
                                const OpFoldResult scalar, const Location &loc,
                                OpBuilder &builder);
@@ -242,13 +277,6 @@ struct MaskDecomposition {
 MaskDecomposition decomposeAndMask(Operation *op, Value mask,
                                    const Location &loc,
                                    PatternRewriter &rewriter);
-
-// Conservative axis check: unknown producers count as varying.
-bool isInvariantAlongAxis(Value expr, int64_t axis);
-
-// Axis-discrete mask: discrete part constant along some axis.
-bool isAxisDiscreteMaskAccess(Operation *op, Value ptr, Value mask,
-                              PatternRewriter &rewriter);
 
 std::optional<MaskState> runMaskAnalysis(Operation *op, OpBuilder &builder);
 

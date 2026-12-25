@@ -10,7 +10,9 @@
 #
 # 触发方式（仅目标分支为 main 的 PR）：
 #   - PR 自动触发：opened / reopened（push 新 commit 不自动检测，如需检测请评论手动触发）
-#   - 评论手动触发：/doc-review 或 @doc-review（目标分支非 main 时取消本次运行，状态为 Cancelled）
+#   - 评论手动触发：/doc-review 或 @doc-review（目标分支非 main 时跳过评审）
+#   - 运行结束后在触发评论下方发布简洁结果通知：
+#     success → 发现问题数量；failure → 失败原因；skip → 跳过原因
 #
 # LLM credentials (shared with schedule_doc_translate.yaml):
 #   secret    TRANSLATION_ASCEND       default LLM API key (Volcengine deepseek-v4-flash)
@@ -65,9 +67,8 @@ on:
     types: [created]
 
 permissions:
-  contents: write
+  contents: write  # Required by OpenCodeReview to resolve outdated threads.
   pull-requests: write
-  actions: write
 
 jobs:
   doc-review:
@@ -106,25 +107,15 @@ jobs:
             core.setOutput('base_ref', pullRequest.base.ref);
             core.setOutput('head_sha', pullRequest.head.sha);
             core.setOutput('base_ok', pullRequest.base.ref === 'main' ? 'true' : 'false');
-
-      - name: Skip non-main PR
-        if: github.event_name == 'issue_comment' && steps.pr-context.outputs.base_ok != 'true'
-        uses: actions/github-script@v7
-        with:
-          script: |
-            core.notice('Cancelled: doc review only runs on PRs targeting main.');
-            await github.rest.actions.cancelWorkflowRun({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              run_id: context.runId
-            });
-            await new Promise(resolve => setTimeout(resolve, 60000));
+            if (pullRequest.base.ref !== 'main') {
+              core.notice('Skipping doc review because the PR targets a branch other than main.');
+            }
 
       - name: Checkout repo
         if: github.event_name == 'pull_request_target' || steps.pr-context.outputs.base_ok == 'true'
         uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          persist-credentials: false
 
       - name: Clone doc-quality and generate rule JSON
         id: rule
@@ -179,11 +170,13 @@ jobs:
           echo "model=${MODEL}" >> "$GITHUB_OUTPUT"
 
       - name: Run Doc Quality Review
-        uses: alibaba/open-code-review@main
+        id: doc-review
+        uses: alibaba/open-code-review@90457245bcd4a0af3ad32856c8a4f03051c43e5f # v1.14.9
         if: github.event_name == 'pull_request_target' || steps.pr-context.outputs.base_ok == 'true'
         timeout-minutes: 60
         continue-on-error: true
         with:
+          ocr_version: '1.14.9'
           llm_url: ${{ steps.llm.outputs.url }}
           llm_auth_token: ${{ steps.llm.outputs.token }}
           llm_model: ${{ steps.llm.outputs.model }}
@@ -197,6 +190,78 @@ jobs:
           resolve_outdated: 'true'
           base_ref: ${{ steps.pr-context.outputs.base_ref }}
           head_sha: ${{ steps.pr-context.outputs.head_sha }}
+
+      - name: Post run summary
+        if: ${{ !cancelled() && github.event_name == 'issue_comment' }}
+        uses: actions/github-script@v7
+        env:
+          BASE_OK: ${{ steps.pr-context.outputs.base_ok }}
+          PR_CONTEXT_OUTCOME: ${{ steps.pr-context.outcome }}
+          LLM_OUTCOME: ${{ steps.llm.outcome }}
+          RULE_OUTCOME: ${{ steps.rule.outcome }}
+          REVIEW_OUTCOME: ${{ steps.doc-review.outcome }}
+          COMMENTS_TOTAL: ${{ steps.doc-review.outputs.comments_total }}
+          RUN_STARTED_AT: ${{ github.run_started_at }}
+        with:
+          script: |
+            const prNumber = context.issue.number;
+            const baseOk       = process.env.BASE_OK;
+            const prCtxOutcome = process.env.PR_CONTEXT_OUTCOME;
+            const llmOutcome   = process.env.LLM_OUTCOME;
+            const ruleOutcome  = process.env.RULE_OUTCOME;
+            const reviewOutcome= process.env.REVIEW_OUTCOME;
+            const commentsTotal= process.env.COMMENTS_TOTAL;
+
+            let msg;
+
+            if (prCtxOutcome === 'failure') {
+              msg = '❌ Doc Quality Review failed: unable to retrieve PR context. Please retry later.';
+            } else if (baseOk !== 'true') {
+              msg = '⏭️ Doc Quality Review skipped: the target branch is not main. Doc review only runs on PRs targeting main.';
+            } else if (llmOutcome === 'failure') {
+              msg = '❌ Doc Quality Review failed: LLM credentials are missing or invalid. Please check the secrets configuration.';
+            } else if (reviewOutcome === 'skipped') {
+              msg = '❌ Doc Quality Review failed: a prior step errored so the review did not run. Please check the run logs.';
+            } else if (reviewOutcome === 'failure') {
+              msg = '❌ Doc Quality Review failed: the review Action encountered an error. Please check the run logs.';
+            } else if (reviewOutcome === 'success') {
+              let count = -1;
+              if (commentsTotal !== undefined && commentsTotal !== '') {
+                count = parseInt(commentsTotal, 10);
+                if (isNaN(count)) count = -1;
+              } else {
+                try {
+                  const comments = await github.paginate(
+                    github.rest.pulls.listReviewComments,
+                    { owner: context.repo.owner, repo: context.repo.repo, pull_number: prNumber, per_page: 100 }
+                  );
+                  const since = new Date(process.env.RUN_STARTED_AT);
+                  count = comments.filter(c =>
+                    (c.user.login === 'github-actions[bot]' || c.user.login === 'github-actions') &&
+                    new Date(c.created_at) > since
+                  ).length;
+                } catch (e) { /* keep -1 */ }
+              }
+              if (count < 0) {
+                msg = '✅ Doc Quality Review completed successfully, but the issue count could not be determined.';
+              } else if (count === 0) {
+                msg = '✅ Doc Quality Review completed successfully: no valid issues found in this run.';
+              } else {
+                msg = `✅ Doc Quality Review completed successfully: ${count} valid issue(s) found, see details above.`;
+              }
+              if (ruleOutcome === 'failure') {
+                msg += '\n⚠️ Rule file generation failed; this run used the default rules.';
+              }
+            } else {
+              msg = `❓ Doc Quality Review status unknown (review: ${reviewOutcome || 'N/A'}).`;
+            }
+
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: prNumber,
+              body: msg
+            });
 
       - name: Finalize
         if: always()

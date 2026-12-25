@@ -155,6 +155,7 @@ def _sparse_mla(
         with tla.scope.vector():
             sub = tla.sub_block_id()
             tla.load_gm_to_ub(tla.view(IDS + token * TOPK, (BN, )), ids_view0)
+            # Indices are read-only during this launch; keep scalar gather loads cached.
             gather_start = 0
             for chunk in tla.range(BN // (4 * GR)):
                 for stage in tla.static_range(2):
@@ -165,7 +166,8 @@ def _sparse_mla(
                     position = sub * (BN // 2) + (chunk * 2 + stage) * GR
                     for pair in tla.static_range(GR // 2):
                         idx2 = tla.load_scalar(
-                            tla.view(IDS64 + (token * TOPK + gather_start + position) // 2 + pair, (1, )))
+                            tla.view(IDS64 + (token * TOPK + gather_start + position) // 2 + pair, (1, )),
+                            bypass_dcache=False)
                         # Wrap addresses safely; softmax masks invalid indices using the original int32 values.
                         safe0 = (idx2 & 0xFFFFFFFF).to(tla.int32) & (L - 1)
                         safe1 = (idx2 >> 32).to(tla.int32) & (L - 1)
@@ -285,7 +287,8 @@ def _sparse_mla(
                             position = sub * (BN // 2) + step * GR
                             for pair in tla.static_range(GR // 2):
                                 idx2 = tla.load_scalar(
-                                    tla.view(IDS64 + (token * TOPK + gather_start + position) // 2 + pair, (1, )))
+                                    tla.view(IDS64 + (token * TOPK + gather_start + position) // 2 + pair, (1, )),
+                                    bypass_dcache=False)
                                 safe0 = (idx2 & 0xFFFFFFFF).to(tla.int32) & (L - 1)
                                 safe1 = (idx2 >> 32).to(tla.int32) & (L - 1)
                                 row = pair * 2

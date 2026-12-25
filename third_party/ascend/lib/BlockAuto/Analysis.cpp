@@ -253,9 +253,12 @@ O planCV(const O &request) {
 O rankTtir(const O &request) {
   const O &contract = sub(request, "contract");
   const A &candidates = array(request, "candidates");
+  bool conservativeA3 =
+      request.getString("arch").value_or("").starts_with("Ascend910_93");
   O records;
   std::vector<const O *> ready;
   bool baselineReady = false;
+  double maxMergeScore = 0;
   bool batchTileLimited = false;
   for (const V &value : candidates) {
     const O &candidate = object(value);
@@ -265,6 +268,9 @@ O rankTtir(const O &request) {
       continue;
     int64_t factor = integer(candidate, "factor");
     baselineReady |= factor == 1;
+    if (factor == 1)
+      maxMergeScore =
+          number(candidate, "score") * (conservativeA3 ? 0.5 : 0.95);
     // Temporarily keep large independent matmuls out of automatic BH merging.
     // Apply this before ranking, short-batch overrides and recovery ordering.
     if (flag(candidate, "cv") && factor > 1 &&
@@ -288,6 +294,14 @@ O rankTtir(const O &request) {
     }
     ready.push_back(&candidate);
   }
+  // A3 requires over 50% lower cost; other targets retain the 5% threshold.
+  // Filter before ranking and short-batch overrides.
+  if (baselineReady)
+    llvm::erase_if(ready, [&](const O *candidate) {
+      return integer(*candidate, "factor") > 1 &&
+             (conservativeA3 ? number(*candidate, "score") >= maxMergeScore
+                             : number(*candidate, "score") > maxMergeScore);
+    });
   std::sort(ready.begin(), ready.end(), [](const O *a, const O *b) {
     return std::make_tuple(number(*a, "score"), integer(*a, "factor"),
                            integer(*a, "axis")) <
@@ -528,6 +542,11 @@ static double lastLoopIssue(scf::ForOp loop, double entry, double trips,
   return last;
 }
 
+struct UnsupportedCostOperation : std::runtime_error {
+  explicit UnsupportedCostOperation(StringRef name)
+      : std::runtime_error("unsupported TTIR cost operation: " + name.str()) {}
+};
+
 static TtirWork ttirWork(ModuleOp module, const Profile &profile, const A &grid,
                          bool cv) {
   TtirWork work;
@@ -571,8 +590,7 @@ static TtirWork ttirWork(ModuleOp module, const Profile &profile, const A &grid,
     if (op->hasTrait<OpTrait::IsTerminator>())
       return WalkResult::skip();
     if (name == "tt.call" || name == "tt.dot_scaled" || name == "scf.while")
-      throw std::runtime_error("unsupported TTIR cost operation: " +
-                               name.str());
+      throw UnsupportedCostOperation(name);
     double iterations = ttirIterations(op, solver, work.boundedLoops);
     auto record = [&](double throughput, double latency) {
       double begin = 0;
@@ -769,7 +787,8 @@ static TtirWork ttirWork(ModuleOp module, const Profile &profile, const A &grid,
     else if (name == "math.fma")
       instructions = {"vmul", "vadd"};
     else {
-      check(!opcode.empty(), "unsupported TTIR cost operation: " + name.str());
+      if (opcode.empty())
+        throw UnsupportedCostOperation(name);
       instructions.push_back(opcode);
     }
     double throughput = 0, latency = 0;
@@ -914,6 +933,10 @@ std::string scoreBlockTtir(ModuleOp module, llvm::StringRef request) {
                      {"bytes_per_program", work.readBytes + work.writeBytes},
                      {"live_bytes_known", live.known},
                      {"estimated_live_bytes", int64_t(live.peakLiveBytes)}});
+  } catch (const UnsupportedCostOperation &error) {
+    update(output, O{{"status", "TTIR_MODEL_UNSUPPORTED"},
+                     {"model_limit", "UNSUPPORTED_OPERATION"},
+                     {"error", std::string(error.what())}});
   } catch (const std::exception &error) {
     update(output, O{{"status", "TTIR_MODEL_UNSUPPORTED"},
                      {"error", std::string(error.what())}});

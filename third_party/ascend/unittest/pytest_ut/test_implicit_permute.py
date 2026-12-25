@@ -24,11 +24,6 @@ import triton
 import triton.language as tl
 import test_common
 
-pytestmark = pytest.mark.skip(
-    reason=
-    "1221 sync leftover: A5 hangs on block_batching_worker._cache_lock flock during artifact publish when TRITON_DEBUG is off"
-)
-
 types_all = [
     (torch.float32, 'float32'),
 ]

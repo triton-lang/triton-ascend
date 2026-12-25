@@ -824,7 +824,7 @@ def test_worker_private_group_and_stage_outcome(tmp_path, monkeypatch, compile_e
                               is_pure_simt=pipeline == 'simt', compile_on_910_95=True)
     events = []
 
-    def compile_single(src, compiled_target, opts, *, _env_vars):
+    def compile_single(src, compiled_target, opts, *, _env_vars, build_stack):
         assert src is source and compiled_target is target and _env_vars is env
         index = Path(knobs.cache.dir) / 'compiler-key'
         index.mkdir()

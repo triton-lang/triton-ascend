@@ -1609,6 +1609,35 @@ TEST(SimdSimtCostModelTest, PureSimtRejectsTailOnlySuperBlockFactor) {
 }
 
 TEST(SimdSimtCostModelTest,
+     StridedMemoryExportsTailFactorPlansWhileAutoSelectsFactorOne) {
+  StageCostTable table;
+  table.profileVersion = "unit-test-profile-v1";
+  table.logicalProgramCountHint = 56;
+  table.physicalCoreCountHint = 56;
+  mlir::ascend::LogicalStageCost stage;
+  stage.id = "strided_payload";
+  for (int64_t factor : {1, 2, 4}) {
+    mlir::ascend::StageImplementationCost cost;
+    cost.implementation = {StageMode::SIMT, factor};
+    cost.totalCycles = factor == 1 ? 8.0 : 1.0;
+    cost.resources.stridedMemoryClaimed = true;
+    stage.implementations.push_back(cost);
+  }
+  table.stages = {stage};
+
+  auto routes = solveStageRoutes(table, ScopeHandoffCost{});
+  if (!routes)
+    FAIL() << llvm::toString(routes.takeError());
+  EXPECT_TRUE(routes->allSimtFactorPlans.at(1).legal);
+  ASSERT_EQ(routes->allSimtFactorPlans.count(2), 1u);
+  EXPECT_TRUE(routes->allSimtFactorPlans.at(2).legal);
+  ASSERT_EQ(routes->allSimtFactorPlans.count(4), 1u);
+  EXPECT_TRUE(routes->allSimtFactorPlans.at(4).legal);
+  // Auto route selection still honors #3085 by excluding fullGroups == 0.
+  EXPECT_EQ(routes->allSimt.routeSuperblockFactor, 1);
+}
+
+TEST(SimdSimtCostModelTest,
      OverlappingMaskedRowsUseTheirActiveWorkingSetFootprint) {
   StageCostTable table;
   table.profileVersion = "unit-test-profile-v1";
@@ -3116,30 +3145,6 @@ TEST(SimdSimtCostModelTest, ReductionExternalSnapshotPreservesMemoryPatterns) {
     EXPECT_DOUBLE_EQ(stage.reductionExternalWorkload->reductionOperations, 0);
   }
   EXPECT_TRUE(found);
-}
-
-TEST(SimdSimtCostModelTest, ReductionRemappingPreservesStridedShortCompletion) {
-  auto profile = tailMigrationProfile();
-  auto stage = ordinaryTailStage();
-  stage.workload.memoryAccesses.front().strides = {2};
-  stage.workload.loadBytes = 256;
-  stage.workload.continuousLoadCounts[{256, 32}] = 1;
-  stage.reductionExternalWorkload = stage.workload;
-  mlir::ascend::StridedShortCompletionFit fit;
-  fit.intercept = 123;
-  fit.evidence = "unit-test";
-  profile.simd.stridedShortCompletionFits["simd_load_stride2_r1"] = fit;
-  auto fitted = evaluateOneStage(stage, profile);
-  profile.reductionProfile.reset();
-  auto baseline = evaluateOneStage(stage, profile);
-  ASSERT_TRUE(static_cast<bool>(fitted));
-  ASSERT_TRUE(static_cast<bool>(baseline));
-  const auto &cost = fitted->stages.front().implementations.front();
-  const auto &old = baseline->stages.front().implementations.front();
-  ASSERT_EQ(cost.implementation.mode, StageMode::SIMD);
-  EXPECT_TRUE(cost.calibratedTailReduction);
-  EXPECT_GT(cost.resources.load, 0);
-  EXPECT_DOUBLE_EQ(cost.resources.load, old.resources.load);
 }
 
 namespace {

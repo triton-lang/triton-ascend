@@ -12,6 +12,7 @@
 #include "AscendModel/Profile/MicrobenchmarkProfile.h"
 #include "AscendModel/RouteModel/Models/ContiguousMemoryCostModel.h"
 #include "AscendModel/RouteModel/Models/IndirectGatherMemoryCostModel.h"
+#include "AscendModel/RouteModel/Models/StridedMemoryCostModel.h"
 #include "AscendModel/RouteModel/NormalSegmentsLoadCandidate.h"
 #include "AscendModel/RouteModel/NormalSegmentsStoreCandidate.h"
 #include "AscendModel/RouteModel/SimtSegmentsCandidate.h"
@@ -311,35 +312,6 @@ struct KernelTimingProfile {
     }
   };
 
-  struct Rank2StridedDirectLoadCompletion {
-    int64_t minimumElements = 0;
-    int64_t maximumElements = 0;
-    double startupCycles = 0.0;
-    double perElementCycles = 0.0;
-    double maximumCycles = 0.0;
-    std::string evidence;
-
-    bool isPresent() const {
-      return minimumElements != 0 || maximumElements != 0 ||
-             startupCycles != 0.0 || perElementCycles != 0.0 ||
-             maximumCycles != 0.0 || !evidence.empty();
-    }
-
-    bool isValid() const {
-      return !isPresent() ||
-             (minimumElements > 0 && maximumElements >= minimumElements &&
-              finiteNonNegative({startupCycles, perElementCycles}) &&
-              finitePositive({maximumCycles}) && !evidence.empty());
-    }
-
-    double cycles(int64_t elements) const {
-      if (elements < minimumElements || elements > maximumElements)
-        return 0.0;
-      return std::min(maximumCycles,
-                      startupCycles + perElementCycles * elements);
-    }
-  };
-
   struct Rank2InterleavedPrefixScanCompletion {
     bool enabled = false;
     int64_t minimumSourcePrograms = 0;
@@ -446,8 +418,6 @@ struct KernelTimingProfile {
   std::map<int64_t, double>
       scalarizedRank2IndirectLoadResidualByPhysicalProgramCount;
   std::string scalarizedRank2IndirectLoadEvidence;
-  Rank2StridedDirectLoadCompletion simdRank2StridedDirectLoad;
-  Rank2StridedDirectLoadCompletion simtRank2StridedDirectLoad;
   /// Signed completion adjustment for the whole-SIMT lowering of a tiny rank-2
   /// loaded-index tile.
   int64_t simtRank2IndirectLoadMaximumElements = 0;
@@ -546,8 +516,6 @@ struct KernelTimingProfile {
     return validLaunchCosts && validCurve && validRouteCurves &&
            validGlobalLoadResiduals && validArgumentSetup &&
            validNativeIndirectStore && validScalarizedRank2Residual &&
-           simdRank2StridedDirectLoad.isValid() &&
-           simtRank2StridedDirectLoad.isValid() &&
            validSubwarpIndirectComposite && validSimtRank2Residual &&
            routeCompletions.isValid() &&
            tinyStraightLineSimtMemoryCompletion.isValid() &&
@@ -1279,39 +1247,6 @@ resolveOpProfile(const llvm::json::Object &ops, llvm::StringRef opName,
   return result;
 }
 
-static void readMaskedStridedCopyCompletion(
-    const llvm::json::Object &memory, llvm::StringRef field,
-    llvm::StringRef context, ProfileJSONReader &reader,
-    std::map<int64_t, MaskedStridedCopyCompletionCost> &result) {
-  const auto *curves = memory.getObject(field);
-  if (!curves)
-    return;
-  for (const auto &entry : *curves) {
-    int64_t strideBytes = 0;
-    const llvm::StringRef strideKey = entry.first;
-    const std::string path =
-        context.str() + "." + field.str() + "." + entry.first.str();
-    const auto *curve = entry.second.getAsObject();
-    if (strideKey.getAsInteger(10, strideBytes) || strideBytes <= 0 || !curve) {
-      reader.setError(path + " requires a positive byte stride and object");
-      continue;
-    }
-    MaskedStridedCopyCompletionCost cost;
-    cost.baseSystemCycles = reader.number(*curve, "base_system_cycles", path);
-    cost.additionalRowSystemCycles =
-        reader.number(*curve, "additional_row_system_cycles", path);
-    cost.minimumRows = reader.integer(*curve, "minimum_rows", path);
-    cost.maximumRows = reader.integer(*curve, "maximum_rows", path);
-    cost.minimumIterations = reader.integer(*curve, "minimum_iterations", path);
-    cost.maximumIterations = reader.integer(*curve, "maximum_iterations", path);
-    cost.evidence = reader.string(*curve, "evidence", path);
-    if (!cost.isValid())
-      reader.setError(path + " contains an invalid completion fit");
-    else
-      result[strideBytes] = std::move(cost);
-  }
-}
-
 /// Match Python's json.dumps(value, sort_keys=True) representation.
 static void emitPythonCanonicalJSON(const llvm::json::Value &value,
                                     llvm::raw_ostream &os) {
@@ -1357,120 +1292,6 @@ static std::string resolveProfileReference(llvm::StringRef ownerPath,
   llvm::sys::path::append(resolved, reference);
   llvm::sys::path::remove_dots(resolved, true);
   return resolved.str().str();
-}
-
-static void readStridedShortCompletionFits(
-    ProfileJSONReader &reader, const llvm::json::Object &memory,
-    llvm::StringRef context,
-    std::map<std::string, StridedShortCompletionFit> &out) {
-  const auto *object = memory.getObject("strided_short_completion");
-  if (!object)
-    return;
-  for (const auto &entry : *object) {
-    const llvm::StringRef slot = entry.first;
-    if (slot == "description")
-      continue;
-    const std::string path =
-        (context + ".strided_short_completion." + slot).str();
-    const auto *value = entry.second.getAsObject();
-    if (!value) {
-      reader.setError(path + " must be an object");
-      continue;
-    }
-    StridedShortCompletionFit fit;
-    fit.intercept = value->getNumber("intercept_system_cycles").value_or(0.0);
-    if (const auto *coefficients =
-            value->getArray("coefficient_system_cycles")) {
-      for (size_t index = 0;
-           index < coefficients->size() && index < fit.coefficient.size();
-           ++index)
-        fit.coefficient[index] =
-            (*coefficients)[index].getAsNumber().value_or(0.0);
-    }
-    if (const auto *structural = value->getArray("structural_constants"))
-      for (size_t index = 0;
-           index < structural->size() && index < fit.structural.size(); ++index)
-        fit.structural[index] =
-            (*structural)[index].getAsNumber().value_or(0.0);
-    fit.evidence = reader.string(*value, "evidence", path);
-    if (!fit.isValid()) {
-      reader.setError(path + " requires finite coefficients and evidence");
-      continue;
-    }
-    out[slot.str()] = fit;
-  }
-}
-
-static void readSwideCompletionFits(
-    ProfileJSONReader &reader, const llvm::json::Object &memory,
-    llvm::StringRef context, std::map<std::string, SwideCompletionFit> &out) {
-  const auto *object = memory.getObject("strided_wide_completion");
-  if (!object)
-    return;
-  std::map<std::string, std::array<double, 2>> factorScales;
-  if (const auto *scaleObject = object->getObject("factor_scale")) {
-    for (const auto &entry : *scaleObject) {
-      const auto *values = entry.second.getAsArray();
-      if (!values)
-        continue;
-      std::array<double, 2> coefficients{};
-      for (size_t index = 0; index < values->size() && index < 2; ++index)
-        coefficients[index] = (*values)[index].getAsNumber().value_or(0.0);
-      factorScales[entry.first.str()] = coefficients;
-    }
-  }
-  for (const auto &entry : *object) {
-    const llvm::StringRef slot = entry.first;
-    if (slot == "description" || slot == "evidence" || slot == "factor_scale")
-      continue;
-    const std::string path =
-        (context + ".strided_wide_completion." + slot).str();
-    const auto *value = entry.second.getAsObject();
-    if (!value) {
-      reader.setError(path + " must be an object");
-      continue;
-    }
-    SwideCompletionFit fit;
-    fit.intercept = value->getNumber("intercept_system_cycles").value_or(0.0);
-    if (const auto *coefficients =
-            value->getArray("coefficient_system_cycles")) {
-      if (coefficients->size() > fit.coefficient.size()) {
-        reader.setError(path + " has more coefficients than the formula holds");
-        continue;
-      }
-      for (size_t index = 0; index < coefficients->size(); ++index)
-        fit.coefficient[index] =
-            (*coefficients)[index].getAsNumber().value_or(0.0);
-    }
-    // Optional SIMT factor correction: [a, b] for 1/(1+a*x+b*x^2),
-    // x = 1/F - 1.  Absent means the slot is factor-independent (SIMD slots).
-    if (const auto *scale = value->getArray("factor_scale_coefficients")) {
-      if (scale->size() > fit.factorScaleCoefficient.size()) {
-        reader.setError(
-            path + " has more factor coefficients than the correction holds");
-        continue;
-      }
-      for (size_t index = 0; index < scale->size(); ++index)
-        fit.factorScaleCoefficient[index] =
-            (*scale)[index].getAsNumber().value_or(0.0);
-    }
-    for (llvm::StringRef group :
-         {llvm::StringRef("rows2"), llvm::StringRef("rows8"),
-          llvm::StringRef("rows16"), llvm::StringRef("rows64")}) {
-      if (!slot.contains(group))
-        continue;
-      if (auto scale = factorScales.find(group.str());
-          scale != factorScales.end())
-        fit.factorScaleCoefficient = scale->second;
-      break;
-    }
-    fit.evidence = reader.string(*value, "evidence", path);
-    if (!fit.isValid()) {
-      reader.setError(path + " requires finite coefficients and evidence");
-      continue;
-    }
-    out[slot.str()] = fit;
-  }
 }
 
 static void
@@ -2706,6 +2527,15 @@ loadCandidateProfileUncached(llvm::StringRef pathRef, unsigned sections,
     if (dependencies)
       dependencies->push_back(resolved);
   }
+  if (auto reference = root->getString("strided_memory_profile")) {
+    std::string resolved = resolveProfileReference(path, *reference);
+    auto parameters = StridedMemoryParameters::load(resolved);
+    if (!parameters)
+      return parameters.takeError();
+    hardware.stridedMemoryParameters = std::move(*parameters);
+    if (dependencies)
+      dependencies->push_back(resolved);
+  }
   if (root->get("simt_indirect_load_model")) {
     hardware.simtIndirectLoadModel =
         reader.string(*root, "simt_indirect_load_model", "profile");
@@ -2901,34 +2731,6 @@ loadCandidateProfileUncached(llvm::StringRef pathRef, unsigned sections,
           timing.scalarizedRank2IndirectLoadResidualByPhysicalProgramCount);
       timing.scalarizedRank2IndirectLoadEvidence =
           reader.string(*scalarizedRank2, "evidence", path);
-    }
-    if (const auto *rank2Direct = kernelTiming->getObject(
-            "simd_rank2_strided_direct_load_completion")) {
-      const std::string path =
-          "profile.kernel_timing.simd_rank2_strided_direct_load_completion";
-      auto &result = timing.simdRank2StridedDirectLoad;
-      readIntegers(reader, *rank2Direct, path,
-                   {{"minimum_elements", &result.minimumElements},
-                    {"maximum_elements", &result.maximumElements}});
-      readNumbers(reader, *rank2Direct, path,
-                  {{"startup_system_cycles", &result.startupCycles},
-                   {"per_element_system_cycles", &result.perElementCycles},
-                   {"maximum_residual_system_cycles", &result.maximumCycles}});
-      result.evidence = reader.string(*rank2Direct, "evidence", path);
-    }
-    if (const auto *rank2Direct = kernelTiming->getObject(
-            "simt_rank2_strided_direct_load_completion")) {
-      const std::string path =
-          "profile.kernel_timing.simt_rank2_strided_direct_load_completion";
-      auto &result = timing.simtRank2StridedDirectLoad;
-      readIntegers(reader, *rank2Direct, path,
-                   {{"minimum_elements", &result.minimumElements},
-                    {"maximum_elements", &result.maximumElements}});
-      readNumbers(reader, *rank2Direct, path,
-                  {{"startup_system_cycles", &result.startupCycles},
-                   {"per_element_system_cycles", &result.perElementCycles},
-                   {"maximum_target_system_cycles", &result.maximumCycles}});
-      result.evidence = reader.string(*rank2Direct, "evidence", path);
     }
     if (const auto *simtRank2 =
             kernelTiming->getObject("simt_rank2_indirect_load_completion")) {
@@ -3387,54 +3189,6 @@ loadCandidateProfileUncached(llvm::StringRef pathRef, unsigned sections,
         simdProfile.irregularTileCompletionEvidence =
             reader.string(*completion, "evidence", path);
       }
-      if (const auto *groups =
-              memory->getObject("pipelined_strided_short_store_groups")) {
-        for (const auto &entry : *groups) {
-          int64_t rowStrideBytes = 0;
-          const llvm::StringRef strideKey = entry.first;
-          const std::string path =
-              "simd.memory.pipelined_strided_short_store_groups." +
-              entry.first.str();
-          const auto *group = entry.second.getAsObject();
-          if (strideKey.getAsInteger(10, rowStrideBytes) ||
-              rowStrideBytes <= 0 || !group) {
-            reader.setError(path + " requires a positive stride and object");
-            continue;
-          }
-          PipelinedStridedStoreGroupCost cost;
-          cost.kernelStartupCycles = resolveNumberOrMeasurement(
-              *group, "kernel_startup_system_cycles",
-              "kernel_startup_measurement", "system_cycle", microbench, reader,
-              path);
-          cost.firstStoreCycles = resolveNumberOrMeasurement(
-              *group, "first_store_system_cycles", "first_store_measurement",
-              "system_cycle", microbench, reader, path);
-          cost.incrementalStoreCycles = resolveNumberOrMeasurement(
-              *group, "incremental_store_system_cycles",
-              "incremental_store_measurement", "system_cycle", microbench,
-              reader, path);
-          cost.extraLaneCycles = resolveNumberOrMeasurement(
-              *group, "extra_lane_system_cycles", "extra_lane_measurement",
-              "system_cycle/lane", microbench, reader, path);
-          cost.minimumRows = reader.integer(*group, "minimum_rows", path);
-          cost.maximumRows = reader.integer(*group, "maximum_rows", path);
-          cost.minimumStores = reader.integer(*group, "minimum_stores", path);
-          cost.maximumStores = reader.integer(*group, "maximum_stores", path);
-          cost.evidence = reader.string(*group, "evidence", path);
-          if (!cost.isValid())
-            reader.setError(path + " contains an invalid store-group fit");
-          else
-            simdProfile
-                .pipelinedStridedStoreGroupsByRowStrideBytes[rowStrideBytes] =
-                std::move(cost);
-        }
-      }
-      readMaskedStridedCopyCompletion(
-          *memory, "masked_strided_load_copy_completion", "simd.memory", reader,
-          simdProfile.maskedStridedLoadCopyCompletionByStrideBytes);
-      readMaskedStridedCopyCompletion(
-          *memory, "masked_strided_store_copy_completion", "simd.memory",
-          reader, simdProfile.maskedStridedStoreCopyCompletionByStrideBytes);
     }
     if (const auto *dot = reader.object(*simd, "dot", "simd")) {
       simdProfile.dotSetupCycles = resolveNumberOrMeasurement(
@@ -3493,12 +3247,6 @@ loadCandidateProfileUncached(llvm::StringRef pathRef, unsigned sections,
           reader.setError(context + " requires a valid formula");
       }
     }
-    if (const auto *simdMemory = simd->getObject("memory"))
-      readStridedShortCompletionFits(reader, *simdMemory, "simd.memory",
-                                     simdProfile.stridedShortCompletionFits);
-    if (const auto *simdMemory = simd->getObject("memory"))
-      readSwideCompletionFits(reader, *simdMemory, "simd.memory",
-                              simdProfile.swideCompletionFits);
     readStageResources(reader, *simd, "simd", microbench, simdProfile);
     const auto predicate = simdProfile.operationRates.lookup("predicate.cmp");
     simdProfile.predicateOperationsPerCycle =
@@ -3641,19 +3389,6 @@ loadCandidateProfileUncached(llvm::StringRef pathRef, unsigned sections,
             &simtProfile.loadWarpInstructionsPerCycleByWarpCount},
            {"store_throughput_measurements",
             &simtProfile.storeWarpInstructionsPerCycleByWarpCount}});
-      readMaskedStridedCopyCompletion(
-          *memory, "masked_strided_load_copy_completion", "simt.memory", reader,
-          simtProfile.maskedStridedLoadCopyCompletionByStrideBytes);
-      readMaskedStridedCopyCompletion(
-          *memory, "masked_strided_store_copy_completion", "simt.memory",
-          reader, simtProfile.maskedStridedStoreCopyCompletionByStrideBytes);
-      if (auto startup = memory->getNumber(
-              "masked_strided_store_kernel_startup_system_cycles"))
-        simtProfile.maskedStridedStoreKernelStartupCycles = *startup;
-      readStridedShortCompletionFits(reader, *memory, "simt.memory",
-                                     simtProfile.stridedShortCompletionFits);
-      readSwideCompletionFits(reader, *memory, "simt.memory",
-                              simtProfile.swideCompletionFits);
     }
     readStageResources(reader, *simt, "simt", microbench, simtProfile);
     if (const auto *resources = simt->getObject("stage_resources")) {
@@ -4317,73 +4052,6 @@ static llvm::Expected<StageCostModelSummary> evaluateStageModel(
     }
   }
 
-  std::optional<size_t> simdRank2StridedDirectOwner;
-  int64_t simdRank2StridedDirectElements = 0;
-  const auto &simdRank2Direct = profile.kernelTiming.simdRank2StridedDirectLoad;
-  const auto &simtRank2Direct = profile.kernelTiming.simtRank2StridedDirectLoad;
-  const int64_t simdRank2StridedDirectMaximum = simdRank2Direct.maximumElements;
-  if (simdRank2StridedDirectMaximum > 0) {
-    bool exactStructure = true;
-    int64_t matchingLoads = 0;
-    int64_t matchingStores = 0;
-    for (size_t stageIndex = 0; stageIndex < partition->stages.size();
-         ++stageIndex) {
-      const LogicalStage &stage = partition->stages[stageIndex];
-      if (stage.features.hasLoop || stage.features.hasDot ||
-          stage.features.hasAtomicMemory || stage.features.hasPrefixScan ||
-          stage.features.hasReduction || stage.iterationCount != 1)
-        exactStructure = false;
-      for (const StageMemoryAccess &access : stage.workload.memoryAccesses) {
-        if (access.addressDependsOnLoadedIndex ||
-            access.addressHasNonAffineTensorComputation ||
-            access.addressHasTensorControlFlowSelection || access.masked ||
-            access.shape.size() != 2 || access.effectiveRank() != 2 ||
-            access.count != 1.0) {
-          exactStructure = false;
-          continue;
-        }
-        int64_t elements = 1;
-        bool validShape = true;
-        for (int64_t extent : access.shape) {
-          if (extent <= 0 ||
-              elements > simdRank2StridedDirectMaximum / extent) {
-            validShape = false;
-            break;
-          }
-          elements *= extent;
-        }
-        if (!validShape || elements < simdRank2Direct.minimumElements ||
-            elements > simdRank2StridedDirectMaximum) {
-          exactStructure = false;
-          continue;
-        }
-        if (access.store) {
-          if (!access.hasUnitInnerStride()) {
-            exactStructure = false;
-            continue;
-          }
-          ++matchingStores;
-          continue;
-        }
-        const bool innerStrideIsNotProvenUnit =
-            access.strides.size() == 2 &&
-            (!access.strides[1] || *access.strides[1] != 1);
-        if (access.provenContiguousElements() != 1 ||
-            !innerStrideIsNotProvenUnit) {
-          exactStructure = false;
-          continue;
-        }
-        ++matchingLoads;
-        simdRank2StridedDirectOwner = stageIndex;
-        simdRank2StridedDirectElements = elements;
-      }
-    }
-    if (!exactStructure || matchingLoads != 1 || matchingStores != 1) {
-      simdRank2StridedDirectOwner.reset();
-      simdRank2StridedDirectElements = 0;
-    }
-  }
-
   std::optional<size_t> rank2InterleavedPrefixScanOwner;
   int64_t rank2InterleavedPrefixScanExtent = 0;
   int64_t rank2InterleavedPrefixScanSequences = 0;
@@ -4748,49 +4416,6 @@ static llvm::Expected<StageCostModelSummary> evaluateStageModel(
     if (residual > 0.0)
       addRouteResidual(routes->allSimd, *scalarizedRank2IndirectOwner,
                        residual);
-  }
-  if (simdRank2StridedDirectOwner && simdRank2StridedDirectElements > 0 &&
-      routes->allSimd.legal && !hasCalibratedMemoryStage(routes->allSimd) &&
-      routes->allSimd.runtimePhysicalProgramCount == 1) {
-    const double residual =
-        simdRank2Direct.cycles(simdRank2StridedDirectElements);
-    if (residual > 0.0) {
-      addRouteResidual(routes->allSimd, *simdRank2StridedDirectOwner, residual);
-      routes->allSimd.diagnostic<bool>(
-          "simd_rank2_strided_direct_load_completion_applied") = true;
-      routes->allSimd.diagnostic<int64_t>(
-          "simd_rank2_strided_direct_load_elements") =
-          simdRank2StridedDirectElements;
-      routes->allSimd.diagnostic<double>(
-          "simd_rank2_strided_direct_load_adjustment_system_cycles") = residual;
-      routes->allSimd.diagnostic<std::string>(
-          "simd_rank2_strided_direct_load_evidence") = simdRank2Direct.evidence;
-    }
-  }
-  if (simdRank2StridedDirectOwner && simdRank2StridedDirectElements > 0) {
-    const double target =
-        simtRank2Direct.cycles(simdRank2StridedDirectElements);
-    auto applyTarget = [&](StageRoutePlan &plan) {
-      if (!plan.legal || plan.runtimePhysicalProgramCount != 1 ||
-          target <= plan.totalCycles)
-        return;
-      const double adjustment =
-          setRouteTotal(plan, *simdRank2StridedDirectOwner, target);
-      plan.diagnostic<bool>(
-          "simt_rank2_strided_direct_load_completion_applied") = true;
-      plan.diagnostic<int64_t>("simt_rank2_strided_direct_load_elements") =
-          simdRank2StridedDirectElements;
-      plan.diagnostic<double>(
-          "simt_rank2_strided_direct_load_target_system_cycles") = target;
-      plan.diagnostic<double>(
-          "simt_rank2_strided_direct_load_adjustment_system_cycles") =
-          adjustment;
-      plan.diagnostic<std::string>("simt_rank2_strided_direct_load_evidence") =
-          simtRank2Direct.evidence;
-    };
-    for (auto &[factor, plan] : routes->allSimtFactorPlans)
-      applyTarget(plan);
-    refreshBestAllSimt();
   }
   if (!hardwareProfile.contiguousMemoryParameters &&
       simtStaticLoopDirectMemoryOwner &&
@@ -5324,16 +4949,20 @@ static RouteFixedCost routeFixedCost(const CandidateProfile &profile,
           cost.criticalParentStartOffset - cost.parentStartOffset;
     }
   }
-  const bool contiguousMemoryOwnsBoundary =
-      plan.diagnostic<bool>("contiguous_memory_v2_owns_boundary");
-  if (contiguousMemoryOwnsBoundary) {
-    // ContiguousMemoryCostModel was calibrated against the physical-parent
-    // boundary curve (without global_load_boundary_residual) and owns
-    // multi-parent memory pressure. Keep launch phase fields intact for
-    // diagnostics, and raise effectiveLaunch so (effectiveLaunch +
-    // bodyPressure) reaches at least max(legacyBoundary, minLaunch).
+  const bool memoryOwnsBoundary =
+      plan.diagnostic<bool>("contiguous_memory_v2_owns_boundary") ||
+      plan.diagnostic<bool>("strided_memory_v1_owns_boundary");
+  if (memoryOwnsBoundary) {
+    // ContiguousMemoryCostModel and StridedMemoryCostModel were calibrated
+    // against the physical-parent boundary curve (without
+    // global_load_boundary_residual) and own multi-parent memory pressure.
+    // Keep launch phase fields intact for diagnostics, and raise
+    // effectiveLaunch so (effectiveLaunch + bodyPressure) reaches at least
+    // max(legacyBoundary, minLaunch).
     const bool hotLaunch =
-        !plan.diagnostic<bool>("contiguous_memory_v2_is_cold");
+        plan.diagnostic<bool>("contiguous_memory_v2_owns_boundary")
+            ? !plan.diagnostic<bool>("contiguous_memory_v2_is_cold")
+            : !plan.diagnostic<bool>("strided_memory_v1_is_cold");
     const double minLaunch = (route == kAllSimtOnly)
                                  ? (hotLaunch ? 850.0 : 1050.0)
                                  : (hotLaunch ? 780.0 : 820.0);
@@ -5345,8 +4974,7 @@ static RouteFixedCost routeFixedCost(const CandidateProfile &profile,
                  std::max(minLaunch, targetFixed - cost.bodyPressure));
   }
   cost.fixed = cost.effectiveLaunch + cost.bodyPressure;
-  if (!contiguousMemoryOwnsBoundary &&
-      requiresGlobalLoadCompletion(stageModel, plan))
+  if (!memoryOwnsBoundary && requiresGlobalLoadCompletion(stageModel, plan))
     cost.globalLoadCompletion = routeGlobalLoadCompletionSystemCycles(
         profile.kernelTiming, route, plan.routeSuperblockFactor, parents,
         launchDomain, cost.fixed, stageModel);
@@ -5372,7 +5000,9 @@ completeCandidateCosts(const SimdSimtCostReport &report,
                      report.stageModel.allSimt, kernelArgumentCount)
           .fixed;
   if (!report.stageModel.allSimt.diagnostic<bool>(
-          "contiguous_memory_v2_applied")) {
+          "contiguous_memory_v2_applied") &&
+      !report.stageModel.allSimt.diagnostic<bool>(
+          "strided_memory_v1_applied")) {
     if (auto adjustment = tinyStraightLineSimtMemoryAdjustment(
             report.stageModel, report.stageModel.allSimt,
             profile.kernelTiming.tinyStraightLineSimtMemoryCompletion))
@@ -5454,7 +5084,8 @@ static void populateSelectedRouteElapsedPrediction(
   prediction.runtimeArgumentSetupSystemCycles = cost.argumentSetup;
   prediction.fixedSystemCycles = cost.fixed;
   if (report.decision == SimdSimtCandidateKind::AllSIMTOnly) {
-    if (!plan->diagnostic<bool>("contiguous_memory_v2_applied")) {
+    if (!plan->diagnostic<bool>("contiguous_memory_v2_applied") &&
+        !plan->diagnostic<bool>("strided_memory_v1_applied")) {
       if (auto adjustment = tinyStraightLineSimtMemoryAdjustment(
               report.stageModel, *plan,
               profile.kernelTiming.tinyStraightLineSimtMemoryCompletion)) {

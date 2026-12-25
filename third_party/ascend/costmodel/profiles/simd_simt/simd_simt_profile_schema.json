@@ -815,84 +815,6 @@
           },
           "additionalProperties": false
         },
-        "simd_rank2_strided_direct_load_completion": {
-          "type": "object",
-          "description": "Bounded whole-SIMD completion residual for one-program direct rank-2 loads whose inner stride is not proven contiguous.",
-          "required": [
-            "minimum_elements",
-            "maximum_elements",
-            "startup_system_cycles",
-            "per_element_system_cycles",
-            "maximum_residual_system_cycles",
-            "evidence"
-          ],
-          "properties": {
-            "minimum_elements": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "maximum_elements": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "startup_system_cycles": {
-              "type": "number",
-              "minimum": 0
-            },
-            "per_element_system_cycles": {
-              "type": "number",
-              "minimum": 0
-            },
-            "maximum_residual_system_cycles": {
-              "type": "number",
-              "exclusiveMinimum": 0
-            },
-            "evidence": {
-              "type": "string",
-              "minLength": 1
-            }
-          },
-          "additionalProperties": false
-        },
-        "simt_rank2_strided_direct_load_completion": {
-          "type": "object",
-          "description": "Bounded whole-SIMT route-resource target for one-program direct rank-2 loads whose inner stride is not proven contiguous.",
-          "required": [
-            "minimum_elements",
-            "maximum_elements",
-            "startup_system_cycles",
-            "per_element_system_cycles",
-            "maximum_target_system_cycles",
-            "evidence"
-          ],
-          "properties": {
-            "minimum_elements": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "maximum_elements": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "startup_system_cycles": {
-              "type": "number",
-              "minimum": 0
-            },
-            "per_element_system_cycles": {
-              "type": "number",
-              "minimum": 0
-            },
-            "maximum_target_system_cycles": {
-              "type": "number",
-              "exclusiveMinimum": 0
-            },
-            "evidence": {
-              "type": "string",
-              "minLength": 1
-            }
-          },
-          "additionalProperties": false
-        },
         "rank2_interleaved_prefix_scan_completion": {
           "type": "object",
           "description": "Bounded complete-route target for one direct rank-2 load/add-prefix-scan/store chain with row-major interleaved independent sequences.",
@@ -1838,56 +1760,6 @@
       },
       "additionalProperties": false
     },
-    "masked_strided_copy_completion_map": {
-      "type": "object",
-      "description": "Bounded completion floors keyed by the byte stride of the rank-one strided side of a masked FP32 copy.",
-      "patternProperties": {
-        "^[1-9][0-9]*$": {
-          "type": "object",
-          "required": [
-            "base_system_cycles",
-            "additional_row_system_cycles",
-            "minimum_rows",
-            "maximum_rows",
-            "minimum_iterations",
-            "maximum_iterations",
-            "evidence"
-          ],
-          "properties": {
-            "base_system_cycles": {
-              "type": "number",
-              "exclusiveMinimum": 0
-            },
-            "additional_row_system_cycles": {
-              "type": "number",
-              "minimum": 0
-            },
-            "minimum_rows": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "maximum_rows": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "minimum_iterations": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "maximum_iterations": {
-              "type": "integer",
-              "minimum": 1
-            },
-            "evidence": {
-              "type": "string",
-              "minLength": 1
-            }
-          },
-          "additionalProperties": false
-        }
-      },
-      "additionalProperties": false
-    },
     "op_profiles": {
       "type": "object",
       "minProperties": 1,
@@ -2060,9 +1932,6 @@
         "store_startup_measurement": {
           "type": "string",
           "minLength": 1
-        },
-        "strided_short_completion": {
-          "$ref": "#/definitions/strided_short_completion"
         },
         "independent_loop_load_group": {
           "type": "object",
@@ -2269,71 +2138,6 @@
             }
           },
           "additionalProperties": false
-        },
-        "pipelined_strided_short_store_groups": {
-          "type": "object",
-          "patternProperties": {
-            "^[1-9][0-9]*$": {
-              "type": "object",
-              "required": [
-                "kernel_startup_system_cycles",
-                "first_store_system_cycles",
-                "incremental_store_system_cycles",
-                "extra_lane_system_cycles",
-                "minimum_rows",
-                "maximum_rows",
-                "minimum_stores",
-                "maximum_stores",
-                "evidence"
-              ],
-              "properties": {
-                "kernel_startup_system_cycles": {
-                  "type": "number",
-                  "minimum": 0
-                },
-                "first_store_system_cycles": {
-                  "type": "number",
-                  "exclusiveMinimum": 0
-                },
-                "incremental_store_system_cycles": {
-                  "type": "number",
-                  "exclusiveMinimum": 0
-                },
-                "extra_lane_system_cycles": {
-                  "type": "number",
-                  "minimum": 0
-                },
-                "minimum_rows": {
-                  "type": "integer",
-                  "minimum": 1
-                },
-                "maximum_rows": {
-                  "type": "integer",
-                  "minimum": 1
-                },
-                "minimum_stores": {
-                  "type": "integer",
-                  "minimum": 1
-                },
-                "maximum_stores": {
-                  "type": "integer",
-                  "minimum": 1
-                },
-                "evidence": {
-                  "type": "string",
-                  "minLength": 1
-                }
-              },
-              "additionalProperties": false
-            }
-          },
-          "additionalProperties": false
-        },
-        "masked_strided_load_copy_completion": {
-          "$ref": "#/definitions/masked_strided_copy_completion_map"
-        },
-        "masked_strided_store_copy_completion": {
-          "$ref": "#/definitions/masked_strided_copy_completion_map"
         }
       },
       "additionalProperties": false
@@ -2644,70 +2448,6 @@
             }
           },
           "additionalProperties": false
-        },
-        "strided_short_completion": {
-          "$ref": "#/definitions/strided_short_completion"
-        },
-        "masked_strided_load_copy_completion": {
-          "$ref": "#/definitions/masked_strided_copy_completion_map"
-        },
-        "masked_strided_store_copy_completion": {
-          "$ref": "#/definitions/masked_strided_copy_completion_map"
-        },
-        "masked_strided_store_kernel_startup_system_cycles": {
-          "type": "number",
-          "minimum": 0,
-          "description": "One-time MTE3 establishment for a matched SIMT masked strided-store loop; per-row service stays in the completion curve."
-        }
-      },
-      "additionalProperties": false
-    },
-    "strided_short_completion": {
-      "type": "object",
-      "required": [
-        "description"
-      ],
-      "properties": {
-        "description": {
-          "type": "string",
-          "minLength": 1
-        }
-      },
-      "patternProperties": {
-        "^(simd|simt)_(load|store)_[a-z0-9_]+$": {
-          "$ref": "#/definitions/strided_short_slot"
-        }
-      },
-      "additionalProperties": false
-    },
-    "strided_short_slot": {
-      "type": "object",
-      "required": [
-        "intercept_system_cycles",
-        "coefficient_system_cycles",
-        "structural_constants",
-        "evidence"
-      ],
-      "properties": {
-        "intercept_system_cycles": {
-          "type": "number",
-          "minimum": 0
-        },
-        "coefficient_system_cycles": {
-          "type": "array",
-          "items": {
-            "type": "number"
-          }
-        },
-        "structural_constants": {
-          "type": "array",
-          "items": {
-            "type": "number"
-          }
-        },
-        "evidence": {
-          "type": "string",
-          "minLength": 1
         }
       },
       "additionalProperties": false
@@ -4713,36 +4453,6 @@
         "atomic_memory"
       ],
       "type": "object"
-    },
-    "strided_short_completion_fit": {
-      "type": "object",
-      "properties": {
-        "intercept_system_cycles": {
-          "type": "number"
-        },
-        "coefficient_system_cycles": {
-          "type": "array",
-          "items": {
-            "type": "number"
-          },
-          "maxItems": 8
-        },
-        "structural_constants": {
-          "type": "array",
-          "items": {
-            "type": "number"
-          },
-          "maxItems": 2
-        },
-        "evidence": {
-          "type": "string",
-          "minLength": 1
-        }
-      },
-      "required": [
-        "evidence"
-      ],
-      "additionalProperties": false
     }
   },
   "description": "Target-specific hardware resource profile consumed by the online Stage Cost Model. Stage partitions and workloads are derived from transformed TTIR.",
@@ -4809,6 +4519,11 @@
       "type": "string",
       "minLength": 1,
       "description": "Relative path to validated contiguous-memory model parameters."
+    },
+    "strided_memory_profile": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Relative path to validated unified 6-layer strided-memory model parameters."
     },
     "microbenchmark_profile": {
       "type": "string",

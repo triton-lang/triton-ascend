@@ -52,6 +52,7 @@ def host(monkeypatch, jit_source):
         return result
 
     module(package, __path__=[str(Path(__file__).resolve().parents[2] / "backend")])
+    module(package + ".compiler", _normalize_auto_simt_scope_mode=lambda mode: mode or "off")
     module(package + ".reuse", __path__=[])
     module(package + ".reuse.config", enabled=lambda: False)
     module("triton", knobs=knobs, __path__=[])
@@ -151,6 +152,33 @@ def test_small_and_large_grids_keep_separate_cached_executables(host, grids):
     assert host.run((56, ), block_batching_factor="auto") is kernels[False]
     expected_compiles = 1 if grids[0] > 56 else 2
     assert len([e for e in host.events if isinstance(e, tuple) and e[0] == "compile"]) == expected_compiles
+
+
+@pytest.mark.parametrize("factor", [None, 1, 2])
+@pytest.mark.parametrize("grid", [(8, 4), (16, 8)])
+def test_costmodel_grid_participates_in_cache_key(host, monkeypatch, factor, grid):
+    monkeypatch.delenv("TRITON_ASCEND_COMPILE_MODE", raising=False)
+    options = dict(compile_mode="simd_simt", auto_simt_scope_mode="auto")
+    if factor is not None:
+        options["block_batching_factor"] = factor
+    host.fn._do_compile = Mock(wraps=host.fn._do_compile)
+    callback = Mock(return_value=grid)
+    first = host.run(callback, **options)
+    callback.assert_called_once()
+    assert host.fn._do_compile.call_args.args[4]["logical_program_grid"] == (*grid, 1)
+    assert host.run(grid, **options) is first
+    assert host.run(grid[::-1], **options) is not first
+    assert host.fn._do_compile.call_count == 2
+
+
+def test_costmodel_grid_does_not_force_warmup_callback(host, monkeypatch):
+    monkeypatch.setenv("TRITON_ASCEND_COMPILE_MODE", "simd_simt")
+    monkeypatch.setenv("TRITON_ASCEND_AUTO_SIMT_SCOPE", "report")
+    callback = Mock(return_value=(8, ))
+    host.run(callback, warmup=True, block_batching_factor=1)
+    callback.assert_not_called()
+    host.run(callback, block_batching_factor=1)
+    callback.assert_called_once()
 
 
 def test_auto_warm_launch_keeps_plain_capture_cache_ready(host, monkeypatch):

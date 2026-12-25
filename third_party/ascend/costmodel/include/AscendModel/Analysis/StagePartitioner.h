@@ -6,6 +6,7 @@
 #include "AscendModel/RouteModel/SimdSimtCostModel.h"
 #include "AscendModel/RouteModel/StageCostModels.h"
 
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/Support/Error.h"
 
 #include <cstdint>
@@ -22,6 +23,9 @@ struct StagePartitionerOptions {
   int64_t maximumScopeSuperblockFactor = 4;
   int64_t logicalProgramCountHint = 0;
   bool scopeSuperblockMaterializable = false;
+  /// Counts keyed by algorithm loops in the prepared module. When supplied,
+  /// never reinterpret a flattened launch count as the X extent.
+  const llvm::DenseMap<Operation *, int64_t> *gridTripCounts = nullptr;
 };
 
 /// Ordered post-transform TTIR semantic roots.

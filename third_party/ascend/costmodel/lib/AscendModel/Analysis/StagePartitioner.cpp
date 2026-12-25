@@ -71,6 +71,10 @@ static bool isMemoryMaskOnlyValue(Value value);
 /// Shared only while partitioning one immutable TTIR module.
 class PartitionLoops {
 public:
+  explicit PartitionLoops(
+      const llvm::DenseMap<Operation *, int64_t> *counts = nullptr)
+      : gridTripCounts(counts) {}
+
   struct TripFacts {
     int64_t workloadTripCount;
     bool workloadUsesUpperBound;
@@ -79,6 +83,12 @@ public:
   };
 
   TripFacts tripFacts(Operation *loop, int64_t logicalProgramCountHint) {
+    if (gridTripCounts && logicalProgramCountHint > 0) {
+      auto count = gridTripCounts->find(loop);
+      if (count != gridTripCounts->end())
+        return {count->second, false, false, false};
+      logicalProgramCountHint = 0;
+    }
     auto key = std::make_pair(loop, logicalProgramCountHint);
     auto it = tripCounts.find(key);
     if (it != tripCounts.end())
@@ -97,6 +107,7 @@ public:
   bool shouldSplitLoopBodyIntoStages(Operation *operation);
 
 private:
+  const llvm::DenseMap<Operation *, int64_t> *gridTripCounts;
   llvm::DenseMap<std::pair<Operation *, int64_t>, TripFacts> tripCounts;
   llvm::DenseMap<Operation *, bool> splitDecisions;
 };
@@ -5154,7 +5165,7 @@ llvm::Error StageResourceLegalityAnalysis::applySimtUbCapacity(
 llvm::Expected<StagePartition>
 StagePartitioner::partition(ModuleOp module, const SimtAnchorPlan &anchorPlan,
                             const StagePartitionerOptions &options) const {
-  PartitionLoops loops;
+  PartitionLoops loops(options.gridTripCounts);
   auto structure = analyzeProgramStructure(loops, module, anchorPlan);
   if (!structure)
     return structure.takeError();

@@ -85,6 +85,17 @@ def test_cache_modifier_does_not_disable_auto_blockify_v1():
     assert not metadata["has_auto_blockify_blacklist_op"]
 
 
+def test_route_transform_coalesces_grid_axis_before_counting_programs():
+    metadata = dict(ttir_layout_coalesce_axis=1, ttir_layout_coalesce_factor=4, ttir_layout_coalesce_grid_ceil_div=True)
+    opt = SimpleNamespace(logical_program_grid=(8, 5, 2), physical_vector_core_count_hint=64,
+                          physical_aicore_count_hint=32)
+    capability = json.loads(_publish_route_transform_capability(metadata, opt))
+    assert capability["source_logical_program_grid"] == [8, 5, 2]
+    assert capability["logical_program_grid"] == [8, 2, 2]
+    assert capability["source_logical_program_count_hint"] == 80
+    assert capability["logical_program_count_hint"] == 32
+
+
 def test_route_transform_capability_is_single_resolved_fact():
     metadata = {
         "ttir_layout_merge_applied": True,

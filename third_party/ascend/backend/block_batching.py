@@ -128,6 +128,13 @@ def _available_vector_cores(fn, device):
     return saved[1]
 
 
+def _launch_extents(grid):
+    if not isinstance(grid, (tuple, list)) or not 1 <= len(grid) <= 3 or any(
+            type(n) is not int or not 0 < n <= 2147483647 for n in grid):
+        return None
+    return tuple(grid) + (1, ) * (3 - len(grid))
+
+
 def _prepare_launch(fn, args, kwargs, grid, warmup, device, backend, binding=None):
     """Resolve the automatic launch contract before the ordinary JIT lookup.
 
@@ -164,10 +171,9 @@ def _prepare_launch(fn, args, kwargs, grid, warmup, device, backend, binding=Non
         binding.update(bound=bound, specialization=specialization, options=raw_options)
     if callable(grid):
         grid = grid(bound)
-    if not isinstance(grid, (tuple, list)) or not 1 <= len(grid) <= 3 or any(
-            type(n) is not int or not 0 < n <= 2147483647 for n in grid):
+    extents = _launch_extents(grid)
+    if extents is None:
         return baseline()
-    extents = tuple(grid) + (1, ) * (3 - len(grid))
     axis = kwargs.get("block_batching_axis", -1)
     if max(extents) == 1 or type(axis) is int and 0 <= axis < 3 and extents[axis] == 1:
         # No two programs can share a group. Keep the ordinary JIT cache key,
@@ -253,8 +259,26 @@ class _BatchLaunchHandler:
     """Block-batching policy behind the existing backend JIT continuation."""
 
     def run(self, fn, args, kwargs, grid, warmup, device, stream, backend, jit_tail):
+        from .reuse.config import enabled
+
         binding = {}
         kwargs, grid, family = _prepare_launch(fn, args, kwargs, grid, warmup, device, backend, binding=binding)
+        compile_mode = os.environ.get("TRITON_ASCEND_COMPILE_MODE") or kwargs.get("compile_mode")
+        if (getattr(compile_mode, "value", compile_mode) == "simd_simt" and not enabled()
+                and "logical_program_grid" not in fn.arg_names):
+            from .compiler import _normalize_auto_simt_scope_mode
+
+            mode = kwargs.get("auto_simt_scope_mode") or os.environ.get("TRITON_ASCEND_AUTO_SIMT_SCOPE")
+            if _normalize_auto_simt_scope_mode(mode) != "off":
+                # Automatic batching may already have resolved the callback.
+                # Pass the same grid to the launcher and both JIT cache paths.
+                if callable(grid) and not warmup:
+                    grid = grid(fn.device_caches[device][4](*args, **kwargs)[0])
+                extents = _launch_extents(grid)
+                if extents is not None:
+                    kwargs = {**kwargs, "logical_program_grid": extents}
+                    if binding:
+                        binding["options"]["logical_program_grid"] = extents
         if binding and kwargs.get("block_batching_factor", 1) == 1:
             return jit_tail(args, kwargs, grid, warmup, device, stream, bound=binding["bound"],
                             specialization=binding["specialization"], raw_options=_baseline_options(binding["options"]))
@@ -266,8 +290,6 @@ class _BatchLaunchHandler:
         # lifetime; executable handles remain in the native kernel cache.
         if "block_batching_factor" not in fn.arg_names and kwargs.get("block_batching_factor", 1) != 1:
             kwargs = backend.prepare_block_compile_options(kwargs, cache=fn.device_caches[device][1])
-        from .reuse.config import enabled
-
         if enabled():
             from .reuse.bridge import get_handler
 

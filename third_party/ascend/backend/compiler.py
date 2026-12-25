@@ -1336,9 +1336,19 @@ def _publish_route_transform_capability(metadata, opt) -> str:
             physical_vector_cores = int(NPUUtils().get_aivector_core_num())
         except Exception:
             physical_vector_cores = 0
-    source_logical_program_count = max(0, int(getattr(opt, "logical_program_count_hint", 0) or 0))
-    transformed_logical_program_count = ((source_logical_program_count + coalesce_factor - 1) //
-                                         coalesce_factor if source_logical_program_count else 0)
+    source_grid = getattr(opt, "logical_program_grid", ())
+    if source_grid:
+        source_logical_program_count = math.prod(source_grid)
+        # Match launcher_args.h: round the coalesced axis before multiplying.
+        logical_grid = list(source_grid)
+        if coalesce_factor > 1:
+            if coalesce_axis not in (0, 1, 2):
+                raise ValueError("coalesced program grid requires an axis")
+            logical_grid[coalesce_axis] = (logical_grid[coalesce_axis] + coalesce_factor - 1) // coalesce_factor
+        transformed_logical_program_count = math.prod(logical_grid)
+    else:
+        source_logical_program_count = max(0, int(getattr(opt, "logical_program_count_hint", 0) or 0))
+        transformed_logical_program_count = (source_logical_program_count + coalesce_factor - 1) // coalesce_factor
     capability = {
         "schema_version":
         2,
@@ -1397,6 +1407,9 @@ def _publish_route_transform_capability(metadata, opt) -> str:
                                   and getattr(opt, "enable_auto_bind_sub_block", None) is not False
                                   and getattr(opt, "auto_tile_and_bind_subblock", True) else 1),
     }
+    if source_grid:
+        capability["source_logical_program_grid"] = source_grid
+        capability["logical_program_grid"] = logical_grid
     capability["dynamic_cv_pipeline_requested"] = bool(getattr(opt, "enable_dynamic_cv_pipeline", False))
     forced_candidate = metadata.get("backend_forced_route_candidate")
     if forced_candidate in ("all_simd", "all_simt_only", "mixed_simd_simt"):
@@ -2955,8 +2968,9 @@ class NPUOptions:
     # analysis. Exposed primarily for controlled compiler ablation; normal
     # compilation should retain the default.
     enable_ttir_layout_merge: bool = True
-    # Optional runtime launch facts used by SuperBlock costing. Zero means the
-    # frontend cannot provide a stable value for this compile.
+    # Source launch dimensions before layout transforms. Offline compilations
+    # without a grid may still supply a total program count for scheduling.
+    logical_program_grid: Tuple[int, ...] = ()
     logical_program_count_hint: int = 0
     physical_vector_core_count_hint: int = 0
     physical_aicore_count_hint: int = 0
@@ -3100,6 +3114,11 @@ class NPUOptions:
         # Normalize the native Route Model options. The default empty mode
         # resolves to "off", so the route model is opt-in and the profile digest
         # stays out of the compile cache key until a profile is actually used.
+        if self.logical_program_grid:
+            grid = tuple(self.logical_program_grid)
+            if len(grid) != 3 or any(type(n) is not int or not 0 < n <= 2147483647 for n in grid):
+                raise ValueError("logical_program_grid requires three positive i32 extents")
+            object.__setattr__(self, "logical_program_grid", grid)
         mode = self.auto_simt_scope_mode or os.environ.get("TRITON_ASCEND_AUTO_SIMT_SCOPE", "")
         object.__setattr__(self, "auto_simt_scope_mode", _normalize_auto_simt_scope_mode(mode))
         dump = self.auto_simt_scope_dump or os.environ.get("TRITON_ASCEND_AUTO_SIMT_SCOPE_DUMP", "")

@@ -346,6 +346,20 @@ struct SelectSimdSimtCostModelPass
     if (auto capability =
             llvm::json::parse(routeTransformCapabilityJSON.getValue()))
       if (auto *object = capability->getAsObject()) {
+        if (auto *grid = object->getArray("logical_program_grid")) {
+          for (const auto &axis : *grid) {
+            auto extent = axis.getAsInteger();
+            if (!extent || *extent <= 0 || *extent > INT32_MAX)
+              break;
+            options.logicalProgramGrid.push_back(*extent);
+          }
+          if (grid->size() != 3 || options.logicalProgramGrid.size() != 3) {
+            module.emitError(
+                "expected three positive i32 logical grid extents");
+            signalPassFailure();
+            return;
+          }
+        }
         if (auto requested =
                 object->getBoolean("dynamic_cv_pipeline_requested"))
           options.dynamicCVPipelineRequested = *requested;

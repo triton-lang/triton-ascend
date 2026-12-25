@@ -2139,6 +2139,110 @@ TEST(SimdSimtCostModelTest, ClippedDynamicLoopUsesStaticTripCountCap) {
   }
 }
 
+TEST(SimdSimtCostModelTest, GridBoundsUseAxisAndScale) {
+  mlir::MLIRContext context;
+  context.getOrLoadDialect<mlir::arith::ArithDialect>();
+  context.getOrLoadDialect<mlir::scf::SCFDialect>();
+  context.getOrLoadDialect<mlir::triton::TritonDialect>();
+  auto module = mlir::parseSourceString<mlir::ModuleOp>(R"mlir(
+    module {
+      tt.func public @kernel() {
+        %x = tt.get_program_id x : i32
+        %nx = tt.get_num_programs x : i32
+        %y = tt.get_program_id y : i32
+        %ny = tt.get_num_programs y : i32
+        %tile = arith.constant 16 : i32
+        %end = arith.constant 1024 : i32
+        %tail = arith.constant 17 : i32
+        %lb = arith.muli %x, %tile : i32
+        %stride = arith.muli %nx, %tile : i32
+        scf.for %i = %lb to %end step %stride : i32 {}
+        scf.for %i = %y to %tail step %ny : i32 {}
+        %offset = arith.addi %lb, %tile : i32
+        scf.for %i = %offset to %tile step %stride : i32 {}
+        scf.for %i = %x to %lb step %nx : i32 {}
+        %zero = arith.constant 0 : i32
+        %limit = arith.minsi %ny, %end : i32
+        scf.for %i = %zero to %limit step %tile : i32 {}
+        tt.return
+      }
+    }
+  )mlir",
+                                                        &context);
+  ASSERT_TRUE(module);
+  auto loops = analyzeLoopTripCountInfos(*module, 32, {8, 4, 1});
+  ASSERT_EQ(loops.size(), 5u);
+  EXPECT_EQ(loops[0].gridStrideTripCount, 8);
+  EXPECT_EQ(loops[1].gridStrideTripCount, 5);
+  EXPECT_EQ(loops[2].gridStrideTripCount, 0);
+  EXPECT_TRUE(loops[3].workloadUsesFallback); // Correlated PID bounds.
+  EXPECT_EQ(loops[4].workloadTripCount, 1);
+  EXPECT_FALSE(loops[4].workloadUsesUpperBound);
+  auto swapped = analyzeLoopTripCountInfos(*module, 32, {4, 8, 1});
+  EXPECT_EQ(swapped[0].gridStrideTripCount, 16);
+  EXPECT_EQ(swapped[1].gridStrideTripCount, 3);
+  EXPECT_TRUE(analyzeLoopTripCountInfos(*module, 32)[1].workloadUsesFallback);
+  EXPECT_TRUE(analyzeLoopTripCountInfos(*module, 0, {1LL << 28, 1, 1})[0]
+                  .workloadUsesFallback);
+}
+
+TEST(SimdSimtCostModelTest, GridWorkloadSurvivesBlockifyRemapping) {
+  mlir::MLIRContext context;
+  context.getOrLoadDialect<mlir::arith::ArithDialect>();
+  context.getOrLoadDialect<mlir::scf::SCFDialect>();
+  context.getOrLoadDialect<mlir::triton::TritonDialect>();
+  auto source = mlir::parseSourceString<mlir::ModuleOp>(R"mlir(
+    module {
+      tt.func public @kernel() {
+        %y = tt.get_program_id y : i32
+        %ny = tt.get_num_programs y : i32
+        %end = arith.constant 17 : i32
+        scf.for %i = %y to %end step %ny : i32 {
+          %next = arith.addi %i, %ny : i32
+        } loc("algorithm")
+        tt.return
+      }
+    }
+  )mlir",
+                                                        &context);
+  auto prepared = mlir::parseSourceString<mlir::ModuleOp>(R"mlir(
+    module {
+      tt.func public @kernel() {
+        %block = tt.get_program_id x : i32
+        %nx = tt.get_num_programs x : i32
+        %ny = tt.get_num_programs y : i32
+        %end = arith.constant 17 : i32
+        %one = arith.constant 1 : i32
+        %total = arith.muli %nx, %ny : i32
+        scf.for %linear = %block to %total step %one : i32 {
+          %div = arith.divui %linear, %nx : i32
+          %y = arith.remui %div, %ny : i32
+          scf.for %i = %y to %end step %ny : i32 {
+            %next = arith.addi %i, %ny : i32
+          } loc("algorithm")
+        } {ta.auto_blockify_v1.loop}
+        tt.return
+      }
+    }
+  )mlir",
+                                                          &context);
+  ASSERT_TRUE(source);
+  ASSERT_TRUE(prepared);
+  mlir::ascend::SimdSimtCostModelOptions options;
+  options.loopWorkloadModule = *source;
+  options.logicalProgramCountHint = options.sourceLogicalProgramCountHint = 32;
+  options.logicalProgramGrid = {8, 4, 1};
+  options.compileOn91095 = true;
+  auto report = mlir::ascend::analyzeSimdSimtCandidates(*prepared, options);
+  if (!report)
+    FAIL() << llvm::toString(report.takeError());
+  ASSERT_EQ(report->loopWorkloadExpressions.size(), 1u);
+  EXPECT_EQ(report->loopWorkloadCorrelation.getString("status"), "matched");
+  EXPECT_TRUE(llvm::any_of(report->stageModel.stages, [](const auto &stage) {
+    return stage.iterationCount == 5;
+  }));
+}
+
 TEST(SimdSimtCostModelTest, GridStrideWorkloadUsesHintAfterBoundaryAnalysis) {
   mlir::MLIRContext context;
   context.getOrLoadDialect<mlir::arith::ArithDialect>();

@@ -4186,8 +4186,10 @@ static llvm::Expected<StageCostModelSummary> evaluateStageModel(
     bool scopeSuperblockMaterializable, int64_t logicalProgramCountHint,
     int64_t physicalCoreCountHint, int64_t physicalAiCoreCountHint,
     int64_t kernelArgumentCount, ModuleOp module,
-    const SimtAnchorPlan *anchorPlan, const SimdSimtCostModelOptions &options) {
+    const SimtAnchorPlan *anchorPlan, const SimdSimtCostModelOptions &options,
+    const llvm::DenseMap<Operation *, int64_t> &gridTripCounts) {
   StagePartitionerOptions partitionerOptions;
+  partitionerOptions.gridTripCounts = &gridTripCounts;
   partitionerOptions.tinyDotFlopsMax = profile.structural.tinyDotFlopsMax;
   const auto largestFactor = [](llvm::ArrayRef<int64_t> factors,
                                 int64_t maximum) {
@@ -5977,12 +5979,53 @@ estimateSimdSimtCandidatesImpl(const SimdSimtFeatureSummary &features,
 
   const int64_t numWarps =
       std::max<int64_t>(1, static_cast<int64_t>(options.numWarps));
+  ModuleOp expressionModule =
+      options.loopWorkloadModule ? options.loopWorkloadModule : module;
+  const bool separateSource = expressionModule != module;
+  const int64_t sourceProgramCount = separateSource
+                                         ? options.sourceLogicalProgramCountHint
+                                         : options.logicalProgramCountHint;
+  auto expressions = analyzeLoopTripCountInfos(
+      expressionModule, sourceProgramCount, options.logicalProgramGrid);
+  llvm::DenseMap<Operation *, int64_t> gridTripCounts;
+  auto preparedExpressions =
+      separateSource
+          ? analyzeLoopTripCountInfos(module, options.logicalProgramCountHint)
+          : std::vector<LoopTripCountInfo>{};
+  report.loopWorkloadCorrelation["source"] =
+      separateSource ? "route_neutral_module" : "analysis_module";
+  report.loopWorkloadCorrelation["status"] = "identity";
+  std::string correlationFailure;
+  if (separateSource) {
+    correlationFailure =
+        correlateLoopTripCountInfos(expressions, preparedExpressions);
+    report.loopWorkloadCorrelation["status"] =
+        correlationFailure.empty() ? "matched" : "mismatch";
+    report.loopWorkloadCorrelation["checked_identity"] =
+        "loop_id_kind_location_and_algorithm_nesting";
+    if (!correlationFailure.empty()) {
+      report.loopWorkloadCorrelation["reason"] = correlationFailure;
+      report.unsupported.push_back("loop workload correlation: " +
+                                   correlationFailure);
+    }
+  }
+  // Bind before pricing. The V1 shell uses a physical block ID, whereas
+  // the original expression refers to a logical PID. Only transfer counts
+  // across a verified one-to-one mapping of algorithm loops.
+  if (correlationFailure.empty()) {
+    for (size_t i = 0; i < expressions.size(); ++i)
+      if (auto count = expressions[i].gridStrideTripCount)
+        gridTripCounts.try_emplace(separateSource
+                                       ? preparedExpressions[i].operation
+                                       : expressions[i].operation,
+                                   *count);
+  }
   auto stageModel = evaluateStageModel(
       features, profile, static_cast<unsigned>(numWarps),
       options.wholeKernelSuperblockMaterializable,
       options.scopeSuperblockMaterializable, options.logicalProgramCountHint,
       options.physicalVectorCoreCountHint, options.physicalAiCoreCountHint,
-      report.kernelArgumentCount, module, anchorPlan, options);
+      report.kernelArgumentCount, module, anchorPlan, options, gridTripCounts);
   if (!stageModel)
     return stageModel.takeError();
   report.stageModel = std::move(*stageModel);
@@ -6021,35 +6064,6 @@ estimateSimdSimtCandidatesImpl(const SimdSimtFeatureSummary &features,
   }
   populateSelectedRouteElapsedPrediction(report, profile,
                                          report.kernelArgumentCount, numWarps);
-  ModuleOp expressionModule =
-      options.loopWorkloadModule ? options.loopWorkloadModule : module;
-  const bool separateSource = expressionModule != module;
-  const int64_t sourceProgramCount = separateSource
-                                         ? options.sourceLogicalProgramCountHint
-                                         : options.logicalProgramCountHint;
-  auto expressions =
-      analyzeLoopTripCountInfos(expressionModule, sourceProgramCount);
-  auto preparedExpressions =
-      separateSource
-          ? analyzeLoopTripCountInfos(module, options.logicalProgramCountHint)
-          : expressions;
-  report.loopWorkloadCorrelation["source"] =
-      separateSource ? "route_neutral_module" : "analysis_module";
-  report.loopWorkloadCorrelation["status"] = "identity";
-  std::string correlationFailure;
-  if (separateSource) {
-    correlationFailure =
-        correlateLoopTripCountInfos(expressions, preparedExpressions);
-    report.loopWorkloadCorrelation["status"] =
-        correlationFailure.empty() ? "matched" : "mismatch";
-    report.loopWorkloadCorrelation["checked_identity"] =
-        "loop_id_kind_location_and_algorithm_nesting";
-    if (!correlationFailure.empty()) {
-      report.loopWorkloadCorrelation["reason"] = correlationFailure;
-      report.unsupported.push_back("loop workload correlation: " +
-                                   correlationFailure);
-    }
-  }
   for (const auto &expression : expressions)
     report.loopWorkloadExpressions.push_back(
         llvm::json::Object(expression.description));

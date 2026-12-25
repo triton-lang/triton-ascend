@@ -181,18 +181,31 @@ class CcuContext:
         if is_sub_group:
             # First try reusing `group` directly using strictly intra-group synchronization
             # so non-member world ranks never block in a world-wide `dist.new_group`.
+            # All subgroup ranks must collectively agree before reusing `group` so a
+            # device-local `query_ccu_ins` failure never splits communicator creation.
             dummy = torch.zeros(1, dtype=torch.int32, device=self.device)
             dist.all_reduce(dummy, group=group)
             torch.npu.synchronize()
+            cand_comm = 0
+            cand_ins = 0
+            local_ok = False
             try:
                 cand_comm = int(group._get_backend(torch.device("npu")).get_hccl_comm(self.rank))
                 cand_ins = int(self.ext.query_ccu_ins(cand_comm))
+                local_ok = True
+            except Exception:
+                local_ok = False
+            agree = torch.zeros(1, dtype=torch.int32, device=self.device)
+            if local_ok and hasattr(agree, "fill_"):
+                agree.fill_(1)
+            dist.all_reduce(agree, group=group)
+            torch.npu.synchronize()
+            agreed_count = int(agree.item()) if hasattr(agree, "item") else int(agree)
+            if local_ok and agreed_count == self.world_size:
                 self.ccu_pg = group
                 self.hccl_comm = cand_comm
                 self.ins_handle = cand_ins
                 reused_existing_pg = True
-            except Exception:
-                reused_existing_pg = False
 
         if not reused_existing_pg:
             pg_opts = torch_npu._C._distributed_c10d.ProcessGroupHCCL.Options()
@@ -434,6 +447,17 @@ class CcuContext:
             pass
         return ptr, tok
 
+    def _ensure_handle_caches(
+        self,
+    ) -> tuple[dict[tuple[int, int], list[tuple[int, int]]], dict[tuple, tuple[list[tuple[int, int]], list[tuple[
+            int, int]]]]]:
+        gen = int(getattr(self, "_cache_generation", 0))
+        if getattr(self, "_handle_cache_gen", None) != gen:
+            self._verified_handle_cache: dict[tuple[int, int], list[tuple[int, int]]] = {}
+            self._slice_handle_cache: dict[tuple, tuple[list[tuple[int, int]], list[tuple[int, int]]]] = {}
+            self._handle_cache_gen = gen
+        return self._verified_handle_cache, self._slice_handle_cache
+
     def exchange_tensor_handles(
         self,
         tensor: torch.Tensor,
@@ -444,68 +468,54 @@ class CcuContext:
     ) -> list[tuple[int, int]]:
         """Exchange ``(data_ptr, mem_token)`` across all ranks in ``parent_group``.
 
-        Zero-communication cache hits are scoped **per** :class:`CcuContext` and enabled ONLY
-        for buffers collectively registered on *this* context via :meth:`register_buffer` (or
-        internal collective :meth:`get_workspace` allocations). Explicit :meth:`register_buffer`
-        calls always force a collective exchange so replacing a buffer on one rank and
-        re-registering across all ranks never causes asymmetric cache hits or deadlocks, and
-        registering a shared tensor on a subgroup never perturbs the ``WORLD`` cache.
+        Zero-communication cache hits are scoped **per** :class:`CcuContext`, tied to the
+        active ``_cache_generation``, and keyed by value ``(data_ptr, nbytes)`` strictly for
+        unambiguous buffers collectively registered on *this* context via :meth:`register_buffer`
+        (and their derived ``_cached_row_slice`` views, independent of Python view identity).
+        Rank-local :meth:`get_workspace` allocations and post-:meth:`clear_caches` tensors never
+        retain unilateral cache eligibility, preventing asymmetric collective deadlocks.
         """
-        ctx_key = self._context_cache_key()
-        col_ctxs = getattr(tensor, "_ccu_collective_ctxs", None)
-        is_collective_buf = collective_register or (isinstance(col_ctxs, set) and ctx_key in col_ctxs)
-        ctx_handles = getattr(tensor, "_ccu_ctx_peer_handles", None)
-        if cache and is_collective_buf and not force_exchange and isinstance(ctx_handles, dict):
-            attached = ctx_handles.get(ctx_key)
-            if attached is not None and len(attached) == 4 and attached[2] == self._cache_generation:
-                ptr = int(tensor.data_ptr())
-                nbytes = int(tensor.numel() * tensor.element_size())
-                if attached[0] == ptr and attached[1] == nbytes:
-                    return attached[3]
-        ptr, tok = self.tensor_ptr_and_token(tensor)
+        verified_cache, slice_cache = self._ensure_handle_caches()
+        ptr = int(tensor.data_ptr())
         nbytes = int(tensor.numel() * tensor.element_size())
+        base_key = (ptr, nbytes)
+        slice_parent = getattr(tensor, "_ccu_slice_parent", None)
+        parent_handles: list[tuple[int, int]] | None = None
+        slice_key: tuple | None = None
+        if isinstance(slice_parent, tuple) and len(slice_parent) == 6:
+            p_ptr, p_nbytes, p_shape, p_strides, r0_i, r1_i = slice_parent
+            parent_handles = verified_cache.get((p_ptr, p_nbytes))
+            if parent_handles is not None:
+                slice_key = (p_ptr, p_nbytes, p_shape, p_strides, r0_i, r1_i, ptr, nbytes)
+
+        if cache and not force_exchange:
+            cached_base = verified_cache.get(base_key)
+            if cached_base is not None:
+                return cached_base
+            if slice_key is not None and parent_handles is not None:
+                cached_slice = slice_cache.get(slice_key)
+                if cached_slice is not None and cached_slice[0] == parent_handles:
+                    return cached_slice[1]
+
+        ptr, tok = self.tensor_ptr_and_token(tensor)
         gathered: list[tuple[int, int]] = [(0, 0)] * self.world_size
         dist.all_gather_object(gathered, (ptr, tok), group=self.parent_group)
-        if cache and is_collective_buf:
-            try:
-                if not isinstance(col_ctxs, set):
-                    col_ctxs = set()
-                    setattr(tensor, "_ccu_collective_ctxs", col_ctxs)
-                col_ctxs.add(ctx_key)
-                if not isinstance(ctx_handles, dict):
-                    ctx_handles = {}
-                    setattr(tensor, "_ccu_ctx_peer_handles", ctx_handles)
-                ctx_handles[ctx_key] = (ptr, nbytes, self._cache_generation, gathered)
-            except AttributeError:
-                pass
+        if cache and not collective_register and slice_key is not None and parent_handles is not None:
+            slice_cache[slice_key] = (parent_handles, gathered)
         return gathered
 
-    def _invalidate_derived_views(self, buf: Any, *, drop_collective: bool) -> None:
-        """Invalidate cached peer handles on any derived views (e.g. ``_cached_row_slice``) of ``buf``."""
-        ctx_key = self._context_cache_key()
-        slices = getattr(buf, "_ccu_row_slices", None)
-        if isinstance(slices, dict):
-            for view in slices.values():
-                v_handles = getattr(view, "_ccu_ctx_peer_handles", None)
-                if isinstance(v_handles, dict):
-                    v_handles.pop(ctx_key, None)
-                if drop_collective:
-                    v_ctxs = getattr(view, "_ccu_collective_ctxs", None)
-                    if isinstance(v_ctxs, set):
-                        v_ctxs.discard(ctx_key)
-
     def _refresh_named_buffer_cache_safety(self) -> None:
-        """Invalidate anonymous tensor-only cache hits on any named buffers whose peer tuples conflict.
+        """Rebuild generation-scoped handle caches and purge ambiguous or stale derived slice entries.
 
         Because every rank receives the full ``[(ptr_0, tok_0), ..., (ptr_{W-1}, tok_{W-1})]`` tuple
         from ``all_gather_object`` during :meth:`register_buffer`, detecting that two active named
         registrations ``A`` and ``B`` share a pointer on *any* rank ``r`` while ``handles_A != handles_B``
         is completely symmetric common knowledge across all ``W`` ranks (requiring zero extra
-        communication). Marking conflicting named registrations as ambiguous forces subsequent
-        anonymous :meth:`exchange_tensor_handles` calls on all ranks to exchange handles in lockstep
-        rather than silently selecting the wrong peer buffer.
+        communication). Keying unambiguous registrations and derived slice caches on the context by
+        ``(ptr, nbytes)`` also ensures distinct Python view objects (``B = A.view_as(A)``) share
+        identical cache eligibility across ranks.
         """
-        ctx_key = self._context_cache_key()
+        verified_cache, slice_cache = self._ensure_handle_caches()
         items = list(self._named_buffers.items())
         ambiguous_names: set[str] = set()
         for i in range(len(items)):
@@ -518,53 +528,44 @@ class CcuContext:
                     ambiguous_names.add(name_i)
                     ambiguous_names.add(name_j)
 
+        verified_cache.clear()
+        ambiguous_local_keys: set[tuple[int, int]] = set()
         for name, (buf, handles) in items:
-            col_ctxs = getattr(buf, "_ccu_collective_ctxs", None)
-            ctx_handles = getattr(buf, "_ccu_ctx_peer_handles", None)
+            key = (int(buf.data_ptr()), int(buf.numel() * buf.element_size()))
             if name in ambiguous_names:
-                if isinstance(col_ctxs, set):
-                    col_ctxs.discard(ctx_key)
-                if isinstance(ctx_handles, dict):
-                    ctx_handles.pop(ctx_key, None)
-                self._invalidate_derived_views(buf, drop_collective=True)
+                ambiguous_local_keys.add(key)
             else:
-                try:
-                    ptr = int(buf.data_ptr())
-                    nbytes = int(buf.numel() * buf.element_size())
-                    if not isinstance(col_ctxs, set):
-                        col_ctxs = set()
-                        setattr(buf, "_ccu_collective_ctxs", col_ctxs)
-                    col_ctxs.add(ctx_key)
-                    if not isinstance(ctx_handles, dict):
-                        ctx_handles = {}
-                        setattr(buf, "_ccu_ctx_peer_handles", ctx_handles)
-                    ctx_handles[ctx_key] = (ptr, nbytes, self._cache_generation, handles)
-                except AttributeError:
-                    pass
+                verified_cache[key] = handles
+        for key in ambiguous_local_keys:
+            verified_cache.pop(key, None)
+
+        if slice_cache:
+            for k in list(slice_cache.keys()):
+                cur_parent = verified_cache.get((k[0], k[1]))
+                if cur_parent is None or slice_cache[k][0] != cur_parent:
+                    slice_cache.pop(k, None)
 
     def register_buffer(self, name: str, tensor: torch.Tensor) -> list[tuple[int, int]]:
         """Collectively pre-register a persistent destination buffer across all ranks in ``parent_group``.
 
         All ranks in the group MUST call ``register_buffer`` together (and call it again
-        together whenever any rank replaces that buffer). Explicit registration always
-        performs a fresh collective handle exchange before updating this context's cache,
-        invalidates any derived slice-view caches symmetrically across all ranks, and
-        disables anonymous tensor-only cache shortcuts if two distinct named registrations
+        together whenever any rank replaces or resizes that buffer). Explicit registration
+        always performs a fresh collective handle exchange before updating this context's
+        cache, invalidates any derived slice-view caches for the named slot across all ranks,
+        and disables anonymous tensor-only cache shortcuts if two distinct named registrations
         share a local tensor on one rank while differing on another.
         """
-        ctx_key = self._context_cache_key()
+        _, slice_cache = self._ensure_handle_caches()
+        evict_ptrs: set[int] = {int(tensor.data_ptr())}
         prev = self._named_buffers.get(name)
         if prev is not None:
-            old_buf = prev[0]
-            self._invalidate_derived_views(old_buf, drop_collective=(old_buf is not tensor))
-            if old_buf is not tensor:
-                old_ctxs = getattr(old_buf, "_ccu_collective_ctxs", None)
-                if isinstance(old_ctxs, set):
-                    old_ctxs.discard(ctx_key)
-                old_handles = getattr(old_buf, "_ccu_ctx_peer_handles", None)
-                if isinstance(old_handles, dict):
-                    old_handles.pop(ctx_key, None)
-        self._invalidate_derived_views(tensor, drop_collective=False)
+            old_buf, old_handles = prev
+            evict_ptrs.add(int(old_buf.data_ptr()))
+            if 0 <= self.rank < len(old_handles):
+                evict_ptrs.add(int(old_handles[self.rank][0]))
+        if slice_cache:
+            for k in [k for k in slice_cache if k[0] in evict_ptrs]:
+                slice_cache.pop(k, None)
         handles = self.exchange_tensor_handles(tensor, cache=True, collective_register=True, force_exchange=True)
         self._named_buffers[name] = (tensor, handles)
         self._refresh_named_buffer_cache_safety()
@@ -576,14 +577,13 @@ class CcuContext:
         shape: tuple[int, ...],
         dtype: torch.dtype,
     ) -> torch.Tensor:
-        """Return a persistent collective workspace tensor guarded against cross-stream read/write races."""
+        """Return a persistent local workspace tensor guarded against cross-stream read/write races."""
         key = (tag, tuple(int(s) for s in shape), dtype, self.device_index)
         caller_stream = torch.npu.current_stream()
         caller_ptr = int(caller_stream.npu_stream)
         buf = self._workspaces.get(key)
         if buf is None:
             buf = torch.empty(shape, dtype=dtype, device=self.device)
-            setattr(buf, "_ccu_collective_ctxs", {self._context_cache_key()})
             setattr(buf, "_ccu_ws_event", torch.npu.Event())
             setattr(buf, "_ccu_ws_last_stream", 0)
             self._workspaces[key] = buf
@@ -622,6 +622,12 @@ class CcuContext:
         self._cache_generation += 1
         self._named_buffers.clear()
         self._workspaces.clear()
+        verified_cache = getattr(self, "_verified_handle_cache", None)
+        if isinstance(verified_cache, dict):
+            verified_cache.clear()
+        slice_cache = getattr(self, "_slice_handle_cache", None)
+        if isinstance(slice_cache, dict):
+            slice_cache.clear()
         self.ext.clear_token_cache()
 
     def _stage_gm_peer_args(self, flat_words: list[int]) -> int:

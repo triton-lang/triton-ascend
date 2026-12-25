@@ -46,23 +46,43 @@ _DEFAULT_AG_MM_OVERLAP_WORK_THRESHOLD = 50_000_000_000
 
 
 def _cached_row_slice(buf: torch.Tensor, r0: int, r1: int) -> torch.Tensor:
-    """Return a persistent contiguous row-slice view cached on ``buf`` so collective peer handles stay warm."""
+    """Return a persistent contiguous row-slice view cached by storage pointer, shape, and stride."""
     ptr = int(buf.data_ptr())
-    col_ctxs = getattr(buf, "_ccu_collective_ctxs", None)
-    slices = getattr(buf, "_ccu_row_slices", None)
-    key = (ptr, int(r0), int(r1))
-    if isinstance(slices, dict) and key in slices:
-        view = slices[key]
-        if isinstance(col_ctxs, set):
-            setattr(view, "_ccu_collective_ctxs", set(col_ctxs))
+    raw_shape = getattr(buf, "shape", None)
+    shape = tuple(int(s) for s in raw_shape) if raw_shape is not None else None
+    stride_fn = getattr(buf, "stride", None)
+    strides = tuple(int(s) for s in stride_fn()) if callable(stride_fn) else None
+    dtype = getattr(buf, "dtype", None)
+    elem_size = int(buf.element_size()) if hasattr(buf, "element_size") else 0
+    parent_nbytes = int(buf.numel()) * elem_size if hasattr(buf, "numel") else 0
+    r0_i, r1_i = int(r0), int(r1)
+    layout = (ptr, shape, strides, dtype, elem_size)
+    bounds_key = (r0_i, r1_i)
+    parent_meta = (ptr, parent_nbytes, shape, strides, r0_i, r1_i)
+    cached_state = getattr(buf, "_ccu_row_slices", None)
+    if (isinstance(cached_state, tuple) and len(cached_state) == 2 and cached_state[0] == layout
+            and isinstance(cached_state[1], dict) and bounds_key in cached_state[1]):
+        view = cached_state[1][bounds_key]
+        try:
+            setattr(view, "_ccu_slice_parent", parent_meta)
+        except AttributeError:
+            pass
         return view
-    view = buf[r0:r1]
-    if isinstance(col_ctxs, set):
-        setattr(view, "_ccu_collective_ctxs", set(col_ctxs))
-    if not isinstance(slices, dict):
+    view = buf[r0_i:r1_i]
+    try:
+        setattr(view, "_ccu_slice_parent", parent_meta)
+    except AttributeError:
+        pass
+    if isinstance(cached_state, tuple) and len(cached_state) == 2 and cached_state[0] == layout and isinstance(
+            cached_state[1], dict):
+        slices = cached_state[1]
+    else:
         slices = {}
-        setattr(buf, "_ccu_row_slices", slices)
-    slices[key] = view
+        try:
+            setattr(buf, "_ccu_row_slices", (layout, slices))
+        except AttributeError:
+            return view
+    slices[bounds_key] = view
     return view
 
 

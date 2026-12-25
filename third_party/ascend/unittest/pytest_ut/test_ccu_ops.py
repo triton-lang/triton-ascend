@@ -493,34 +493,144 @@ def test_ccu_program_builder_and_mailbox_layout():
         agreed_a = [c.exchange_tensor_handles(loc) for c, loc in zip(amb_ctxs, set_a)]
     assert agreed_a[0][1][0] == set_a[1].data_ptr()
 
-    # _cached_row_slice must inherit _ccu_collective_ctxs from get_workspace so handles exchange only once
+    # Collective cache invariants (R4):
+    #   1) Asymmetric rank-local `get_workspace` on rank 0 + unregistered tensor on rank 1 must never deadlock
+    #   2) `clear_caches()` must strip registration eligibility across cache generations
+    #   3) Equal handles with distinct Python view objects (`B=A` vs `B=A.view_as(A)`) must hit slice cache in lockstep
+    #   4) Resizing storage `(4, 64) -> (8, 32) -> (4, 32)` on the same pointer must not return stale `(2, 64)` views
     from importlib import import_module
     from types import SimpleNamespace
     _cached_row_slice = import_module(".ops", ccu.__name__)._cached_row_slice
 
-    class _MockWs(_MockBuf):
+    class _ShapedBuf:
 
-        def __getitem__(self, item):
-            return _MockBuf()
+        def __init__(self, ptr: int, rows: int = 4, cols: int = 64):
+            self._ptr = ptr
+            self.shape = (rows, cols)
+
+        def data_ptr(self) -> int:
+            return self._ptr
+
+        def numel(self) -> int:
+            return self.shape[0] * self.shape[1]
+
+        def element_size(self) -> int:
+            return 2
+
+        def __getitem__(self, sel):
+            return _ShapedBuf(self._ptr + sel.start * self.shape[1] * 2, sel.stop - sel.start, self.shape[1])
 
         def record_stream(self, s) -> None:
             return None
 
-    ws_ctx = _mock_ctx(0, 2)
-    ws_ctx.device_index = 0
-    ws_ctx.device = "npu:0"
-    ws_ctx._workspaces = {}
-    ws_calls: list = []
-    with patch.object(torch, "empty", side_effect=lambda *a, **k: _MockWs()), patch.object(
-            torch.npu, "current_stream", return_value=SimpleNamespace(npu_stream=17)), patch.object(
-                torch.npu, "Event",
-                side_effect=object), patch.object(dist, "all_gather_object",
-                                                  side_effect=lambda out, h, group=None: ws_calls.append(1)):
-        for _ in range(3):
-            ws_b = ws_ctx.get_workspace("mm_rs_full", (4, 2), torch.float16)
-            ws_v = _cached_row_slice(ws_b, 0, 2)
-            ws_ctx.exchange_tensor_handles(ws_v)
-    assert len(ws_calls) == 1
+    def _exch_pair(ctxs_pair, bufs_pair, reg_name=None):
+        who: list[int] = []
+
+        def _g(out, h, group=None):
+            who.append(group[0])
+            out[:] = [(v.data_ptr(), 321) for v in bufs_pair]
+
+        with patch.object(dist, "all_gather_object", side_effect=_g):
+            for c_i, t_i in zip(ctxs_pair, bufs_pair):
+                if reg_name is not None:
+                    c_i.register_buffer(reg_name, t_i)
+                else:
+                    c_i.exchange_tensor_handles(t_i)
+        return who
+
+    ws_pair = [_mock_ctx(0, 2), _mock_ctx(1, 2)]
+    for idx_r, c_ws in enumerate(ws_pair):
+        c_ws.device_index = idx_r
+        c_ws.device = f"npu:{idx_r}"
+        c_ws._workspaces = {}
+        c_ws.ext = SimpleNamespace(clear_token_cache=lambda: None)
+    with patch.object(torch, "empty", side_effect=lambda *a, **k: _ShapedBuf(1024)), patch.object(
+            torch.npu, "current_stream",
+            return_value=SimpleNamespace(npu_stream=17)), patch.object(torch.npu, "Event", side_effect=object):
+        asym_ws_dsts = [ws_pair[0].get_workspace("ag_mm_buf", (4, 64), torch.bfloat16), _ShapedBuf(2048)]
+        assert _exch_pair(ws_pair, asym_ws_dsts) == [0, 1]
+        assert _exch_pair(ws_pair, asym_ws_dsts) == [0, 1]
+
+    clr_a = [_ShapedBuf(1024), _ShapedBuf(2048)]
+    assert _exch_pair(ws_pair, clr_a, "A") == [0, 1]
+    for c_ws in ws_pair:
+        c_ws.clear_caches()
+    clr_dsts = [clr_a[0], _ShapedBuf(4096)]
+    assert _exch_pair(ws_pair, clr_dsts) == [0, 1]
+    assert _exch_pair(ws_pair, clr_dsts) == [0, 1]
+
+    vw_a = [_ShapedBuf(1024), _ShapedBuf(2048)]
+    vw_b = [vw_a[0], _ShapedBuf(2048)]
+    assert _exch_pair(ws_pair, vw_a, "A") == [0, 1]
+    assert _exch_pair(ws_pair, vw_b, "B") == [0, 1]
+    v_slices_a = [_cached_row_slice(t, r * 2, (r + 1) * 2) for r, t in enumerate(vw_a)]
+    v_slices_b = [_cached_row_slice(t, r * 2, (r + 1) * 2) for r, t in enumerate(vw_b)]
+    assert _exch_pair(ws_pair, v_slices_a) == [0, 1]
+    assert _exch_pair(ws_pair, v_slices_b) == []
+
+    rsz_a = [_ShapedBuf(1024), _ShapedBuf(2048)]
+    for rows_s, cols_s in ((4, 64), (8, 32), (4, 32)):
+        for t_s in rsz_a:
+            t_s.shape = (rows_s, cols_s)
+        _exch_pair(ws_pair, rsz_a, "A")
+        assert _cached_row_slice(rsz_a[0], 0, rows_s // 2).shape == (rows_s // 2, cols_s)
+
+    # Subgroup communicator reuse must reach collective agreement across ranks when query_ccu_ins fails on one rank
+    sg_ctx_mod = import_module(".context", ccu.__name__)
+
+    class _SgChoice(Exception):
+        pass
+
+    class _FakeAgree:
+
+        def __init__(self, shared_box):
+            self._box = shared_box
+            self._val = 0
+
+        def fill_(self, v: int):
+            self._val = int(v)
+            return self
+
+        def item(self) -> int:
+            return self._box[0]
+
+    sg_choices: list[str] = []
+    for fail_rank1 in (True, False):
+        sg_choices.clear()
+        shared_sum = [1 if fail_rank1 else 2]
+        for r_sg in (0, 1):
+
+            def _q_ins(_comm, _r=r_sg, _fail=fail_rank1):
+                if _fail and _r == 1:
+                    raise RuntimeError("CCU unavailable on rank 1")
+                return 456
+
+            def _fake_new_group(ranks=None, backend=None, pg_options=None, use_local_synchronization=False):
+                raise _SgChoice("new")
+
+            def _fake_stream(**_kw):
+                raise _SgChoice("reuse")
+
+            fake_pg = SimpleNamespace(_get_backend=lambda _d: SimpleNamespace(get_hccl_comm=lambda _rk: 123))
+            with patch.object(dist, "is_initialized",
+                              return_value=True), patch.object(dist, "get_rank", return_value=r_sg), patch.object(
+                                  dist, "get_world_size",
+                                  return_value=2), patch.object(dist, "get_process_group_ranks", return_value=[
+                                      0, 1
+                                  ]), patch.object(dist, "all_reduce", side_effect=lambda *a, **k: None), patch.object(
+                                      dist, "new_group", new=_fake_new_group), patch.object(
+                                          torch.npu, "current_device", return_value=0), patch.object(
+                                              torch.npu,
+                                              "synchronize", return_value=None), patch.object(
+                                                  torch.npu, "Stream", new=_fake_stream), patch.object(
+                                                      torch, "zeros",
+                                                      side_effect=lambda *a, **k: _FakeAgree(shared_sum)), patch.object(
+                                                          sg_ctx_mod, "load_ccu_ext",
+                                                          return_value=SimpleNamespace(query_ccu_ins=_q_ins)):
+                with pytest.raises(_SgChoice) as exc_info:
+                    ccu.CcuContext(fake_pg)
+                sg_choices.append(str(exc_info.value))
+        assert sg_choices == (["new", "new"] if fail_rank1 else ["reuse", "reuse"])
 
     # Eventless prelaunch(record_event=False) status slots + no caller-stream zero_() race + bytecode failure replay
     class _PendingRow:
@@ -641,6 +751,100 @@ def test_ccu_program_builder_and_mailbox_layout():
         with pytest.raises(TimeoutError):
             w_ov.synchronize()
     assert ov_rec_streams == [ev_ctx.ccu_stream]
+
+    # Bytecode replay for R4 mailbox invariants: epoch >= 512 exact sentinels, separate CCU-owned error signal buffer,
+    # publish_ready=False late-commit filtering, 5+ stage timeouts (both multi-stage and same-stage), & fused recovery
+    mb_mod = import_module(".mailbox", ccu.__name__)
+    mask64 = (1 << 64) - 1
+
+    def _run_ccu_ops(ops_list, k_args, mem_dict, late_overwrite_ctrl: int | None = None):
+        reg_f: dict[int, int] = {}
+        lbls = {op[-1]: idx for idx, op in enumerate(ops_list) if op[0] in ("if_end", "dowhile_begin")}
+        pc_i = 0
+        dma_w: list[tuple[int, int, int]] = []
+        for _ in range(200_000):
+            if pc_i == len(ops_list):
+                return dma_w
+            op_code, *op_a = ops_list[pc_i]
+            if op_code == "assign_imm":
+                reg_f[op_a[0]] = op_a[1] & mask64
+            elif op_code == "load_arg":
+                reg_f[op_a[0]] = k_args[op_a[1]] & mask64
+            elif op_code in ("assign_var", "addr_assign"):
+                reg_f[op_a[0]] = reg_f[op_a[1]]
+            elif op_code == "add":
+                reg_f[op_a[0]] = (reg_f[op_a[1]] + reg_f[op_a[2]]) & mask64
+            elif op_code == "load_gm":
+                for off_i in range(op_a[2]):
+                    reg_f[op_a[1] + off_i] = mem_dict.get(reg_f[op_a[0]] + off_i * 8, 0) & mask64
+            elif op_code == "store_gm":
+                for off_i in range(op_a[2]):
+                    mem_dict[reg_f[op_a[0]] + off_i * 8] = reg_f[op_a[1] + off_i] & mask64
+            elif op_code == "write_mem":
+                s_a, t_a, sz_a = reg_f[op_a[2] + 1], reg_f[op_a[1] + 1], reg_f[op_a[3]]
+                if late_overwrite_ctrl is not None and t_a == 400_000:
+                    # Concurrent delayed producer writes +1 into ctrl right before CCU copies error signal
+                    mem_dict[late_overwrite_ctrl + 10 * 8] = 16
+                    mem_dict[late_overwrite_ctrl + 72 * 8] = 1
+                    mem_dict[late_overwrite_ctrl] = 1
+                dma_w.append((s_a, t_a, sz_a))
+                for off_b in range(0, sz_a, 8):
+                    mem_dict[t_a + off_b] = mem_dict.get(s_a + off_b, 0)
+            elif op_code in ("if_begin", "dowhile_end"):
+                c_ok = (reg_f[op_a[0]] == (op_a[1] & mask64)) == (op_a[2] == ccu.CCU_COND_EQ)
+                if c_ok == (op_code == "dowhile_end"):
+                    pc_i = lbls[op_a[3]]
+            pc_i += 1
+        raise RuntimeError("replay budget exceeded")
+
+    for chk_n in (1, 2):
+        rp_ctx = _MockMailboxCtx(world_size=2)
+        if chk_n == 1:
+            ccu.CcuPipelinedMailbox._register_sidecar_kernel(rp_ctx, 1, 72, 136, False, True, 1, True, 1, False, False,
+                                                             2, track_peer_status=True)
+        else:
+            ccu.CcuPipelinedMailbox._register_chunked_kernel(rp_ctx, 2, True, True, 1, 2, track_peer_status=True)
+        for ep_test in (511, 512, 100_000):
+            m_ep = {500_000 + mb_mod._ERR_GEN_BYTE_OFF: (-1) & mask64, 600_000: 800_000, 600_008: 7}
+            m_ep[100_000 + 2 * 8] = (-ep_test) & mask64  # commit() -epoch hint
+            m_ep[100_000 + 5 * 8] = 4
+            m_ep[100_000 + 72 * 8] = ep_test
+            m_ep[100_000] = 1
+            k_a = ([100_000, 200_000, 1, 2, 300_000, 3, 400_000, 4]
+                   if chk_n == 1 else [100_000, 200_000, 1, 400_000, 300_000, 3])
+            k_a += [500_000, 5, 600_000, 0, 32 * 64, 700_000]
+            _run_ccu_ops(rp_ctx.ext.ops, k_a, m_ep)
+            assert m_ep[700_000] == 4
+            assert mb_mod._u64_to_i64(m_ep[400_000]) == -ep_test
+
+        # 6 timeouts on distinct stages AND 6 consecutive timeouts on stage 0 must still reject late epoch 1
+        m_st = {500_000 + mb_mod._ERR_GEN_BYTE_OFF: (-1) & mask64, 600_000: 800_000, 600_008: 7}
+        for st_i in [0, 1, 2, 3, 4, 5, 0, 0, 0, 0, 0]:
+            c_p = 100_000 + st_i * 136 * 8
+            r_p = 400_000 + st_i * 128
+            k_a = ([c_p, 200_000, 1, 2, 300_000, 3, r_p, 4] if chk_n == 1 else [c_p, 200_000, 1, r_p, 300_000, 3])
+            k_a += [500_000, 5, 600_000, 0, 32 * 64, 700_000]
+            _run_ccu_ops(rp_ctx.ext.ops, k_a, m_st)
+            assert m_st[700_000] == 2
+        m_st[100_000 + 10 * 8] = 16
+        m_st[100_000 + 11 * 8] = 16 if chk_n > 1 else 0
+        m_st[100_000 + 72 * 8] = 1
+        m_st[100_000] = 1
+        k_a0 = ([100_000, 200_000, 1, 2, 300_000, 3, 400_000, 4]
+                if chk_n == 1 else [100_000, 200_000, 1, 400_000, 300_000, 3])
+        k_a0 += [500_000, 5, 600_000, 64, 33 * 64, 700_000]
+        w_late = _run_ccu_ops(rp_ctx.ext.ops, k_a0, m_st)
+        assert m_st[700_000] == 2 and not any(300_000 <= d < 301_000 for _, d, _ in w_late)
+
+    # Late producer overwriting ctrl[72] right before error DMA must not corrupt remote ready sentinel (-1)
+    rp_ord = _MockMailboxCtx(world_size=2)
+    ccu.CcuPipelinedMailbox._register_sidecar_kernel(rp_ord, 1, 72, 136, False, True, 1, True, 1, False, False, 2,
+                                                     track_peer_status=True)
+    m_race = {500_000 + mb_mod._ERR_GEN_BYTE_OFF: (-1) & mask64, 600_000: 800_000, 600_008: 7}
+    k_race = [100_000, 200_000, 1, 2, 300_000, 3, 400_000, 4, 500_000, 5, 600_000, 0, 32 * 64, 700_000]
+    w_race_dma = _run_ccu_ops(rp_ord.ext.ops, k_race, m_race, late_overwrite_ctrl=100_000)
+    assert m_race[700_000] == 2 and mb_mod._u64_to_i64(m_race[400_000]) == -1
+    assert not any(300_000 <= d < 301_000 for _, d, _ in w_race_dma)
 
 
 def test_ccu_torch_custom_ops_meta_shapes():
@@ -1381,23 +1585,24 @@ def run_distributed_ccu_verification() -> None:
         w_wrap1.synchronize()
         with pytest.raises(TimeoutError, match="stage 0"):
             w_wrap2_fail.synchronize()
-        # Verify stage 0 holds generation -4 sentinel from launch #4, then recovers cleanly at launch #5 (epoch=5)
+        # Verify stage 0 holds per-stage generation -3 sentinel from its 3rd pass (untouched by stage 1's launch!),
+        # then recovers cleanly on its 4th pass at epoch=4
         if rank != 0:
-            assert int(mb_asym.stage_ready(0)[0, 0, 0].item()) == -4
+            assert int(mb_asym.stage_ready(0)[0, 0, 0].item()) == -3
         asym_dst.zero_()
         rdy_obs.zero_()
         torch.npu.synchronize()
         dist.barrier()
         w_recover = mb_asym.prelaunch(0)
         with torch.npu.stream(cons_stream):
-            _ut_wait_ready_probe_kernel[(1, )](mb_asym.stage_ready(0), rdy_obs, 5, NUM_LINES=world_size, SKIP_LINE=rank)
-        _ut_chunked_put_producer_kernel[(1, )](mb_asym.stage_ctrl(0), asym_dst, asym_src, 5, RANK=rank,
+            _ut_wait_ready_probe_kernel[(1, )](mb_asym.stage_ready(0), rdy_obs, 4, NUM_LINES=world_size, SKIP_LINE=rank)
+        _ut_chunked_put_producer_kernel[(1, )](mb_asym.stage_ctrl(0), asym_dst, asym_src, 4, RANK=rank,
                                                WORLD_SIZE=world_size, N_ELEMS=asym_n)
         assert w_recover is not None
         w_recover.synchronize()
         cons_stream.synchronize()
         for peer in ctx.ordered_peers:
-            assert int(rdy_obs[peer].item()) == 5, "consumer failed to cross prior negative error sentinel"
+            assert int(rdy_obs[peer].item()) == 4, "consumer failed to cross prior negative error sentinel"
             assert float((asym_dst[peer * asym_n:(peer + 1) * asym_n].float() - (peer + 1)).abs().max().item()) == 0.0
         dist.barrier()
 
@@ -1466,23 +1671,39 @@ def run_distributed_ccu_verification() -> None:
             assert float(can_dst[0 * 2 + 1].float().abs().max().item()) == 0.0, "late post-timeout commit replayed DMA!"
         dist.barrier()
 
-        # Launch 5 (R3): arbitrary non-1 epoch=42 timeout (via expected_epoch=42) wakes consumer waiting on 42
-        rdy_obs42 = torch.zeros((world_size, ), dtype=torch.int64, device=device)
+        # Launch 5 (R3/R4): epoch >= 512 (epoch=512) asymmetric timeout publishes exact -512 sentinel (not -2^62),
+        # so subsequent epoch=513 consumer waits cleanly for +513 instead of returning stale failure!
+        rdy_obs512 = torch.zeros((world_size, ), dtype=torch.int64, device=device)
         torch.npu.synchronize()
         dist.barrier()
-        w_ep42 = mb_asym.prelaunch(0, expected_epoch=42)
+        w_ep512 = mb_asym.prelaunch(0, expected_epoch=512)
         if rank != 0:
-            _ut_chunked_put_producer_kernel[(1, )](mb_asym.stage_ctrl(0), asym_dst, asym_src, 42, RANK=rank,
+            _ut_chunked_put_producer_kernel[(1, )](mb_asym.stage_ctrl(0), asym_dst, asym_src, 512, RANK=rank,
                                                    WORLD_SIZE=world_size, N_ELEMS=asym_n)
             with torch.npu.stream(cons_stream):
-                _ut_wait_ready_probe_kernel[(1, )](mb_asym.stage_ready(0), rdy_obs42, 42, NUM_LINES=world_size,
+                _ut_wait_ready_probe_kernel[(1, )](mb_asym.stage_ready(0), rdy_obs512, 512, NUM_LINES=world_size,
                                                    SKIP_LINE=rank)
-        assert w_ep42 is not None
+        assert w_ep512 is not None
         with pytest.raises(TimeoutError, match="stage 0"):
-            w_ep42.synchronize()
+            w_ep512.synchronize()
         cons_stream.synchronize()
         if rank != 0:
-            assert int(rdy_obs42[0].item()) <= -42, f"expected <= -42 sentinel, got {int(rdy_obs42[0].item())}"
+            assert int(rdy_obs512[0].item()) == -512, f"expected exact -512 sentinel, got {int(rdy_obs512[0].item())}"
+        asym_dst.zero_()
+        rdy_obs512.zero_()
+        torch.npu.synchronize()
+        dist.barrier()
+        w_ep513 = mb_asym.prelaunch(0)
+        with torch.npu.stream(cons_stream):
+            _ut_wait_ready_probe_kernel[(1, )](mb_asym.stage_ready(0), rdy_obs512, 513, NUM_LINES=world_size,
+                                               SKIP_LINE=rank)
+        _ut_chunked_put_producer_kernel[(1, )](mb_asym.stage_ctrl(0), asym_dst, asym_src, 513, RANK=rank,
+                                               WORLD_SIZE=world_size, N_ELEMS=asym_n)
+        assert w_ep513 is not None
+        w_ep513.synchronize()
+        cons_stream.synchronize()
+        for peer in ctx.ordered_peers:
+            assert int(rdy_obs512[peer].item()) == 513, "epoch 513 consumer returned stale epoch 512 error sentinel"
         dist.barrier()
 
         # 6d. Fused multi-substage double-buffered CCU DMA (stages_per_launch=2, publish_ready=False)
@@ -1571,6 +1792,18 @@ def run_distributed_ccu_verification() -> None:
         assert w_ms_tmo is not None
         with pytest.raises(TimeoutError, match="stage 1"):
             w_ms_tmo.synchronize()
+        dist.barrier()
+        # Fused multi-substage recovery at epoch=2 across both substages (R4: per-stage expiry must not reject epoch=2)
+        ms_dst.zero_()
+        torch.npu.synchronize()
+        dist.barrier()
+        w_ms_rec = ms_tmo_mb.prelaunch(0)
+        _ut_chunked_put_producer_kernel[(1, )](ms_tmo_mb.stage_ctrl(0), ms_dst, ms_src.view(-1)[:chunk_elems], 2,
+                                               RANK=rank, WORLD_SIZE=world_size, N_ELEMS=chunk_elems)
+        _ut_chunked_put_producer_kernel[(1, )](ms_tmo_mb.stage_ctrl(1), ms_dst, ms_src.view(-1)[:chunk_elems], 2,
+                                               RANK=rank, WORLD_SIZE=world_size, N_ELEMS=chunk_elems)
+        assert w_ms_rec is not None
+        w_ms_rec.synchronize()
         dist.barrier()
 
         if rank == 0:

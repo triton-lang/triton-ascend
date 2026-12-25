@@ -875,7 +875,10 @@ void init_tla_builder(py::module &&m) {
       .def(
           "create_simd_vlds",
           [](TLABuilder &self, Value &ptr, std::vector<Value> &indices,
-             py::object elem_tag, int32_t lanes, std::string &dist) -> Value {
+             py::object elem_tag, int32_t lanes, std::string &dist,
+             bool unaligned) -> Value {
+            if (unaligned && !self.is_910_95())
+              throw std::invalid_argument("unaligned vlds requires Ascend950");
             auto &builder = self.getBuilder();
             auto *ctx = builder.getContext();
             auto loc = self.getLastLoc();
@@ -889,10 +892,13 @@ void init_tla_builder(py::module &&m) {
             auto indicesIdx = toIndexValues(self, indices);
             auto op = builder.create<hivmave::VFLoadOp>(
                 loc, vecTy, distAttr, ptr, ValueRange(indicesIdx));
+            if (unaligned)
+              op->setAttr(hivmave::UnalignedAttr::name,
+                          hivmave::UnalignedAttr::get(ctx));
             return op.getResult(0);
           },
           py::arg("ptr"), py::arg("indices"), py::arg("elem_tag"),
-          py::arg("lanes"), py::arg("dist"))
+          py::arg("lanes"), py::arg("dist"), py::arg("unaligned") = false)
       .def("create_simd_vld2",
            [](TLABuilder &self, Value ptr, std::vector<Value> indices,
               py::object elem, int32_t lanes, const std::string &dist) {
@@ -915,7 +921,8 @@ void init_tla_builder(py::module &&m) {
       .def(
           "create_simd_vsts",
           [](TLABuilder &self, Value &ptr, std::vector<Value> &indices,
-             Value &val, Value &mask, std::string &dist) -> void {
+             Value &val, std::optional<Value> mask, std::string &dist,
+             std::optional<int32_t> unalignedCount) -> void {
             auto &builder = self.getBuilder();
             auto *ctx = builder.getContext();
             auto loc = self.getLastLoc();
@@ -923,13 +930,31 @@ void init_tla_builder(py::module &&m) {
             if (!distEnum) {
               throw std::invalid_argument("unknown store dist: " + dist);
             }
+            if (mask.has_value() == unalignedCount.has_value())
+              throw std::invalid_argument("expected a mask or an unaligned count");
+            if (unalignedCount) {
+              if (!self.is_910_95())
+                throw std::invalid_argument("unaligned vsts requires Ascend950");
+              auto vecTy = cast<VectorType>(val.getType());
+              if (*unalignedCount <= 0 || *unalignedCount > vecTy.getNumElements())
+                throw std::invalid_argument("invalid unaligned store prefix");
+              // AVE derives the unaligned store length from the PLT operand.
+              Value length = self.create<arith::ConstantIndexOp>(*unalignedCount);
+              auto maskTy = VectorType::get(vecTy.getShape(), builder.getI1Type());
+              mask = self.create<hivmave::VFPltOp>(maskTy, builder.getIndexType(),
+                                                  length)
+                         .getRes();
+            }
             auto distAttr = hivmave::StoreDistAttr::get(ctx, *distEnum);
             auto indicesIdx = toIndexValues(self, indices);
-            builder.create<hivmave::VFMaskedStoreOp>(
-                loc, distAttr, ptr, ValueRange(indicesIdx), mask, val);
+            auto op = builder.create<hivmave::VFMaskedStoreOp>(
+                loc, distAttr, ptr, ValueRange(indicesIdx), *mask, val);
+            if (unalignedCount)
+              op->setAttr(hivmave::UnalignedAttr::name,
+                          hivmave::UnalignedAttr::get(ctx));
           },
           py::arg("ptr"), py::arg("indices"), py::arg("val"), py::arg("mask"),
-          py::arg("dist"))
+          py::arg("dist"), py::arg("unaligned_count") = std::nullopt)
       .def(
           "create_simd_binary",
           [](TLABuilder &self, std::string &kind, Value &lhs, Value &rhs,

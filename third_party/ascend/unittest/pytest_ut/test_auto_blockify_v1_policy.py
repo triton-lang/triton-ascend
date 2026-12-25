@@ -85,46 +85,32 @@ def test_cache_modifier_does_not_disable_auto_blockify_v1():
     assert not metadata["has_auto_blockify_blacklist_op"]
 
 
-def test_route_transform_coalesces_grid_axis_before_counting_programs():
-    metadata = dict(ttir_layout_coalesce_axis=1, ttir_layout_coalesce_factor=4, ttir_layout_coalesce_grid_ceil_div=True)
-    opt = SimpleNamespace(logical_program_grid=(8, 5, 2), physical_vector_core_count_hint=64,
-                          physical_aicore_count_hint=32)
-    capability = json.loads(_publish_route_transform_capability(metadata, opt))
-    assert capability["source_logical_program_grid"] == [8, 5, 2]
-    assert capability["logical_program_grid"] == [8, 2, 2]
-    assert capability["source_logical_program_count"] == 80
-    assert capability["logical_program_count"] == 32
-    assert capability["source_logical_program_count_hint"] == 80
-    assert capability["logical_program_count_hint"] == 32
-
-
-def test_route_transform_capability_is_single_resolved_fact():
+def test_route_transform_groups_programs_after_axis_coalescing():
     metadata = {
         "ttir_layout_merge_applied": True,
-        "ttir_layout_coalesce_factor": 8,
-        "ttir_layout_coalesce_axis": 0,
+        "ttir_layout_coalesce_factor": 4,
+        "ttir_layout_coalesce_axis": 1,
+        "ttir_layout_coalesce_grid_ceil_div": True,
         "auto_blockify_v1_requested": True,
         "auto_blockify_v1_enabled": True,
         "auto_blockify_v1_disable_reasons": [],
     }
-    opt = SimpleNamespace(compile_on_910_95=True, num_warps=4, logical_program_grid=(9, 1, 1))
-    capability = __import__("json").loads(_publish_route_transform_capability(metadata, opt))
+    opt = SimpleNamespace(compile_on_910_95=True, num_warps=4, logical_program_grid=(3, 5, 1),
+                          physical_vector_core_count_hint=64, physical_aicore_count_hint=32)
+    capability = json.loads(_publish_route_transform_capability(metadata, opt))
     assert capability["layout_coalescing_applied"]
-    assert capability["layout_coalescing_factor"] == 8
+    assert capability["layout_coalescing_factor"] == 4
     assert capability["auto_blockify_v1_materializable"]
     assert capability["modeled_superblock_factors"] == [1, 2, 4, 8, 16, 32, 64]
     assert capability["whole_kernel_superblock_factors"] == [1, 2, 4, 8, 16]
     assert capability["scope_superblock_factors"] == [1, 2, 4]
-    assert capability["source_logical_program_count_hint"] == 9
-    assert capability["logical_program_count_hint"] == 2
-    assert capability["superblock_runtime_groups"]["4"] == {
-        "full_group_count": 0,
-        "tail_count": 2,
-    }
-    assert capability["superblock_runtime_groups"]["16"] == {
-        "full_group_count": 0,
-        "tail_count": 2,
-    }
+    assert capability["source_logical_program_grid"] == [3, 5, 1]
+    assert capability["logical_program_grid"] == [3, 2, 1]
+    assert capability["source_logical_program_count"] == 15
+    assert capability["logical_program_count"] == 6
+    groups = capability["superblock_runtime_groups"]
+    assert groups["4"] == {"full_group_count": 1, "tail_count": 2}
+    assert groups["16"] == {"full_group_count": 0, "tail_count": 6}
 
 
 @pytest.mark.parametrize(

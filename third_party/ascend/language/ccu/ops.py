@@ -58,25 +58,14 @@ def _cached_row_slice(buf: torch.Tensor, r0: int, r1: int) -> torch.Tensor:
         strides = raw_strides
     dtype = getattr(buf, "dtype", None)
     elem_size = int(buf.element_size()) if hasattr(buf, "element_size") else 0
-    parent_nbytes = int(buf.numel()) * elem_size if hasattr(buf, "numel") else 0
     r0_i, r1_i = int(r0), int(r1)
     layout = (ptr, shape, strides, dtype, elem_size)
     bounds_key = (r0_i, r1_i)
-    parent_meta = (ptr, parent_nbytes, r0_i, r1_i)
     cached_state = getattr(buf, "_ccu_row_slices", None)
     if (isinstance(cached_state, tuple) and len(cached_state) == 2 and cached_state[0] == layout
             and isinstance(cached_state[1], dict) and bounds_key in cached_state[1]):
-        view = cached_state[1][bounds_key]
-        try:
-            setattr(view, "_ccu_slice_parent", parent_meta)
-        except AttributeError:
-            pass
-        return view
+        return cached_state[1][bounds_key]
     view = buf[r0_i:r1_i]
-    try:
-        setattr(view, "_ccu_slice_parent", parent_meta)
-    except AttributeError:
-        pass
     if isinstance(cached_state, tuple) and len(cached_state) == 2 and cached_state[0] == layout and isinstance(
             cached_state[1], dict):
         slices = cached_state[1]

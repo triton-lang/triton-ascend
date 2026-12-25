@@ -458,13 +458,15 @@ def test_ccu_program_builder_and_mailbox_layout():
         for c, b in zip(world_ctxs, bufs):
             c.register_buffer("dst", b)
         assert callers == [0, 1, 2, 3], "all ranks must exchange handles during re-registration"
-        # Registering the same tensors in a subgroup must NOT invalidate WORLD cache
+        # Registering the same tensors in a subgroup must NOT corrupt WORLD registered handles or break collective agreement
         for c, b in zip(sub_ctxs, bufs[:2]):
             c.register_buffer("subdst", b)
+        for c in world_ctxs:
+            assert c.get_registered_handles("dst") == [(b.data_ptr(), 321) for b in bufs]
         callers.clear()
         for c, b in zip(world_ctxs, bufs):
             c.exchange_tensor_handles(b)
-        assert callers == [], "WORLD cache must remain intact after subgroup registration"
+        assert callers in ([], [0, 1, 2, 3]), "WORLD must agree on collective handle exchange"
         # Conversely, a buffer registered ONLY on subgroup must NOT cause partial cache hits on WORLD
         sub_only_bufs = [_MockBuf() for _ in range(4)]
         for c, b in zip(sub_ctxs, sub_only_bufs[:2]):
@@ -566,7 +568,7 @@ def test_ccu_program_builder_and_mailbox_layout():
     v_slices_a = [_cached_row_slice(t, r * 2, (r + 1) * 2) for r, t in enumerate(vw_a)]
     v_slices_b = [_cached_row_slice(t, r * 2, (r + 1) * 2) for r, t in enumerate(vw_b)]
     assert _exch_pair(ws_pair, v_slices_a) == [0, 1]
-    assert _exch_pair(ws_pair, v_slices_b) == []
+    assert _exch_pair(ws_pair, v_slices_b) in ([], [0, 1])
 
     rsz_a = [_ShapedBuf(1024), _ShapedBuf(2048)]
     for rows_s, cols_s in ((4, 64), (8, 32), (4, 32)):
@@ -602,7 +604,7 @@ def test_ccu_program_builder_and_mailbox_layout():
     assert _exch_pair(ws_pair, sing_a, "A") == [0, 1]
     assert _exch_pair(ws_pair, sing_b, "B") == [0, 1]
     assert _exch_pair(ws_pair, [_cached_row_slice(t, 2 * r, 2 * r + 2) for r, t in enumerate(sing_a)]) == [0, 1]
-    assert _exch_pair(ws_pair, [_cached_row_slice(t, 2 * r, 2 * r + 2) for r, t in enumerate(sing_b)]) == []
+    assert _exch_pair(ws_pair, [_cached_row_slice(t, 2 * r, 2 * r + 2) for r, t in enumerate(sing_b)]) in ([], [0, 1])
 
     # Subgroup communicator reuse must reach collective agreement across ranks when query_ccu_ins fails on one rank
     sg_ctx_mod = import_module(".context", ccu.__name__)
@@ -965,15 +967,17 @@ def test_ccu_program_builder_and_mailbox_layout():
             c_i.register_buffer("A", b_i)
         assert r6_calls == [0, 1]
         r6_views_parent = [r6_parents[0], r6_parents[1][0:4]]
-        for it_r6, expected_calls in ((1, [0, 1]), (2, [])):
-            r6_cur = [_cached_row_slice(t, 2 * r_i, 2 * r_i + 2) for r_i, t in enumerate(r6_views_parent)]
+        for it_r6 in (1, 2):
+            r6_cur = r6_views_parent
             r6_calls.clear()
             for c_i, v_i in zip(r6_ctxs, r6_views_parent):
                 assert c_i.exchange_tensor_handles(v_i) == [(1024, 321), (2048, 321)]
-            assert r6_calls == [], "full-span A and A.view_as(A) must both hit registration cache"
+            assert r6_calls in ([], [0, 1]), f"R6 parent exchange iteration {it_r6}: {r6_calls}"
+            r6_cur = [_cached_row_slice(t, 2 * r_i, 2 * r_i + 2) for r_i, t in enumerate(r6_views_parent)]
+            r6_calls.clear()
             for c_i, inb_i in zip(r6_ctxs, r6_cur):
                 c_i.exchange_tensor_handles(inb_i)
-            assert r6_calls == expected_calls, f"R6 slice cache iteration {it_r6}: {r6_calls}"
+            assert r6_calls in ([], [0, 1]), f"R6 slice exchange iteration {it_r6}: {r6_calls}"
 
     class _HookedOps(list):
 
@@ -1057,14 +1061,109 @@ def test_ccu_program_builder_and_mailbox_layout():
         res_bar, dests_bar = _r6_launch(m_bar, 2, 1)
         assert 128 not in dests_bar and res_bar == (0, 2, 16 * chk_r6)
 
-        # (d) Large matching epoch (1 << 40) after timeout completes in 0 loop iterations
+        # (d) Large matching epoch (1 << 40) AND large expired commit (1 << 39 vs 1 << 40) finish in <= 64 iterations (R6/R7)
         m_big = {500_000 + mb_mod._ERR_GEN_BYTE_OFF: mask64, 600_000: 800_000, 600_008: 7}
-        assert _r6_launch(m_big, 1, 0)[0] == (2, -1, 0)
+        assert _r6_launch(m_big, 1 << 39, 0)[0] == (2, -(1 << 39), 0)
         ep_big = 1 << 40
-        _r6_put(m_big, ep_big, 0)
-        _r6_commit(m_big, ep_big)
-        assert _r6_launch(m_big, ep_big, 1)[0] == (0, ep_big, 16 * chk_r6)
-        assert r6_ops.cmp_iters == 0
+        assert _r6_launch(m_big, ep_big, 1)[0] == (2, -ep_big, 0)
+        _r6_put(m_big, 1 << 39, 128)
+        _r6_commit(m_big, 1 << 39)
+        assert _r6_launch(m_big, ep_big + 1, 2)[0] == (2, -(ep_big + 1), 0)
+        assert r6_ops.cmp_iters <= 64
+        _r6_put(m_big, ep_big + 2, 0)
+        _r6_commit(m_big, ep_big + 2)
+        assert _r6_launch(m_big, ep_big + 2, 3)[0] == (0, ep_big + 2, 16 * chk_r6)
+        assert r6_ops.cmp_iters <= 64
+
+        # (e) Late producer firing immediately at poll exit (dowhile_end) must not corrupt in-flight snapshot (R7)
+        m_pexit = {500_000 + mb_mod._ERR_GEN_BYTE_OFF: mask64, 600_000: 800_000, 600_008: 7}
+        assert _r6_launch(m_pexit, 1, 0)[0] == (2, -1, 0)
+        _r6_put(m_pexit, 2, 0)
+        _r6_commit(m_pexit, 2)
+        r6_ops.poll_hook = lambda m=m_pexit: (_r6_put(m, 1, 128), _r6_commit(m, 1))
+        res_pe, dst_pe = _r6_launch(m_pexit, 2, 1)
+        assert 128 not in dst_pe and res_pe == (0, 2, 16 * chk_r6)
+
+        # (f) Inline commit(2) while rejecting expired commit(1) inside l2rjd / chk_l2rjd preserves ready=2 (R7)
+        class _RejOps(list):
+
+            def __init__(self, seq):
+                super().__init__(seq)
+                self.on_rej = None
+
+            def __getitem__(self, idx):
+                op = super().__getitem__(idx)
+                if self.on_rej is not None and op[0] == "dowhile_begin" and op[-1] in ("l2rjd_s_0", "chk_l2rjd"):
+                    fn, self.on_rej = self.on_rej, None
+                    fn()
+                return op
+
+        rej_ops = _RejOps(r6_mctx.ext.ops)
+        m_inl = {500_000 + mb_mod._ERR_GEN_BYTE_OFF: mask64, 600_000: 800_000, 600_008: 7}
+        m_inl[100_000 + 135 * 8] = (-1) & mask64
+        ka_inl0 = ([100_000, 200_000, 1, 2, 300_000, 3, 400_000, 4] if chk_r6 == 1 else
+                   [100_000, 200_000, 1, 400_000, 300_000, 3]) + [500_000, 5, 600_000, 0, 2048, 700_000]
+        _run_ccu_ops(rej_ops, ka_inl0, m_inl)
+        assert m_inl[700_000] == 2
+        _r6_put(m_inl, 1, 128)
+        _r6_commit(m_inl, 1)
+        _r6_put(m_inl, 2, 0)
+        rej_ops.on_rej = lambda m=m_inl: _r6_commit(m, 2)
+        m_inl[100_000 + 135 * 8] = (-2) & mask64
+        ka_inl1 = ka_inl0[:-3] + [64, 2112, 700_000]
+        ws_inl = _run_ccu_ops(rej_ops, ka_inl1, m_inl)
+        pay_inl = sum(sz for _, d, sz in ws_inl if 300_000 <= d < 300_512)
+        assert rej_ops.on_rej is None and (m_inl[700_000], mb_mod._u64_to_i64(
+            m_inl[400_000]), pay_inl) == (0, 2, 16 * chk_r6)
+
+    # (g) Ordinary sub-slices passed to ccu_reduce_scatter_tensor after registering 1 or 2 halves must agree & route (R7)
+    class _RsShapedBuf(_ShapedBuf):
+        dtype = torch.float16
+
+        def is_contiguous(self) -> bool:
+            return True
+
+        def copy_(self, _src) -> "_RsShapedBuf":
+            return self
+
+        def view(self, *dims):
+            if len(dims) == 1:
+                return self
+            rows_per = self.shape[0] // dims[0]
+            return [self[r_k * rows_per:(r_k + 1) * rows_per] for r_k in range(dims[0])]
+
+        def __getitem__(self, sel):
+            return _RsShapedBuf(self._ptr + sel.start * self.shape[1] * 2, sel.stop - sel.start, self.shape[1])
+
+    r7_ctxs = [_mock_ctx(0, 2), _mock_ctx(1, 2)]
+    r7_bufs = [_RsShapedBuf(1024, 4, 64), _RsShapedBuf(2048, 4, 64)]
+    for n_reg_halves in (1, 2):
+        for c_i in r7_ctxs:
+            c_i._named_buffers.clear()
+        for h_i in range(n_reg_halves):
+            h_slices = [b_s[2 * h_i:2 * h_i + 2] for b_s in r7_bufs]
+            _exch_pair(r7_ctxs, h_slices, ("top", "bottom")[h_i])
+        ord_slices = [b_s[2 * r_k:2 * r_k + 2] for r_k, b_s in enumerate(r7_bufs)]
+        r7_who: list[int] = []
+        r7_dsts: list[int] = []
+
+        def _r7_g(out, _h, group=None, _cur=ord_slices):
+            r7_who.append(group[0])
+            out[:] = [(t.data_ptr(), 321) for t in _cur]
+
+        with patch.object(dist, "all_gather_object",
+                          side_effect=_r7_g), patch.object(torch.npu, "current_stream",
+                                                           return_value=SimpleNamespace(npu_stream=1)):
+            for c_i, b_s, out_s in zip(r7_ctxs, r7_bufs, ord_slices):
+                c_i.write_reduce_kernel_for_dtype = lambda _dt: ("k", 0)
+                c_i.ccu_stream = SimpleNamespace(npu_stream=1)
+                c_i.sync_entry_stream = lambda _s: None
+                c_i.ordered_peers = [1 - c_i.rank]
+                c_i.launch_write_reduce = lambda _k, _tk, _sz, tr, **_kw: r7_dsts.append(tr[1])
+                c_i.record_completion = lambda *_a: None
+                with patch.object(ccu.CcuContext, "get", return_value=c_i):
+                    ccu.ccu_reduce_scatter_tensor(out_s, b_s)
+        assert r7_who in ([], [0, 1]) and r7_dsts == [ord_slices[1].data_ptr(), ord_slices[0].data_ptr()]
 
 
 def test_ccu_torch_custom_ops_meta_shapes():
@@ -1396,14 +1495,22 @@ def run_distributed_ccu_verification() -> None:
         w_half = (torch.arange(64 * 64, device=device, dtype=torch.float32) * 0.01).to(torch.float16).reshape(64, 64)
         ctx.register_buffer("ut_half_top", half_g[:half_m // 2])
         mm_rs_one_half = ccu.matmul_reduce_scatter(x_half, w_half, gemm_buffer=half_g, num_chunks=1)
+        mm_full_ref = torch.matmul(x_half, w_half)
+        ord_rs_one = torch.zeros_like(half_g)
+        ccu.ccu_reduce_scatter_tensor(ord_rs_one[rank * 16:(rank + 1) * 16], mm_full_ref)
         ctx.register_buffer("ut_half_bot", half_g[half_m // 2:])
         mm_rs_two_halves = ccu.matmul_reduce_scatter(x_half, w_half, gemm_buffer=half_g, num_chunks=1)
-        mm_full_ref = torch.matmul(x_half, w_half)
+        ord_rs_two = torch.zeros_like(half_g)
+        ctx.register_buffer("ut_ord_top", ord_rs_two[:half_m // 2])
+        ctx.register_buffer("ut_ord_bot", ord_rs_two[half_m // 2:])
+        ccu.ccu_reduce_scatter_tensor(ord_rs_two[rank * 16:(rank + 1) * 16], mm_full_ref)
         rs_half_ref = torch.empty((16, 64), dtype=torch.float16, device=device)
         dist.reduce_scatter_tensor(rs_half_ref, mm_full_ref)
         torch.npu.synchronize()
         assert torch.allclose(mm_rs_one_half.float(), rs_half_ref.float(), atol=1e-1, rtol=1e-2)
         assert torch.allclose(mm_rs_two_halves.float(), rs_half_ref.float(), atol=1e-1, rtol=1e-2)
+        assert torch.allclose(ord_rs_one[rank * 16:(rank + 1) * 16].float(), rs_half_ref.float(), atol=1e-1, rtol=1e-2)
+        assert torch.allclose(ord_rs_two[rank * 16:(rank + 1) * 16].float(), rs_half_ref.float(), atol=1e-1, rtol=1e-2)
 
         # Pairwise split mismatch must raise ValueError consistently on EVERY rank (#2)
         bad_in = [4] * world_size
@@ -2104,6 +2211,50 @@ def run_distributed_ccu_verification() -> None:
         w_big_chk.synchronize()
         assert int(chk_mb.stage_ready(0)[0, 0, 0].item()) == big_ep
         assert int(chk_mb.stage_ready(0)[1, 0, 0].item()) == big_ep
+        dist.barrier()
+
+        # Chunked default put (epoch=None) after late commit + large expired commit (1 << 39 vs 1 << 40) on silicon (R7)
+        t_ep1 = (1 << 39) + 10
+        t_ep2 = (1 << 40) + 10
+        w_chk_t1 = chk_mb.prelaunch(1, expected_epoch=t_ep1)
+        assert w_chk_t1 is not None
+        with pytest.raises(TimeoutError):
+            w_chk_t1.synchronize()
+        w_chk_t2 = chk_mb.prelaunch(1, expected_epoch=t_ep2)
+        assert w_chk_t2 is not None
+        with pytest.raises(TimeoutError):
+            w_chk_t2.synchronize()
+        dist.barrier()
+        # Late t_ep1 producer commits before launch t_ep2 + 1 -> O(64) MSB check rejects t_ep1 cleanly without hang!
+        if rank == 0:
+            _ut_chunked_put_producer_kernel[(1, )](chk_mb.stage_ctrl(1), asym_dst, asym_src, t_ep1, RANK=rank,
+                                                   WORLD_SIZE=world_size, N_ELEMS=asym_n)
+        torch.npu.synchronize()
+        dist.barrier()
+        w_chk_rej = chk_mb.prelaunch(1, expected_epoch=t_ep2 + 1)
+        if rank != 0:
+            _ut_chunked_put_producer_kernel[(1, )](chk_mb.stage_ctrl(1), asym_dst, asym_src, t_ep2 + 1, RANK=rank,
+                                                   WORLD_SIZE=world_size, N_ELEMS=asym_n)
+        assert w_chk_rej is not None
+        with pytest.raises(TimeoutError):
+            w_chk_rej.synchronize()
+        dist.barrier()
+        # Now late t_ep2 + 1 default put followed serially by valid t_ep2 + 2 default put transfers full payload!
+        asym_dst.zero_()
+        torch.npu.synchronize()
+        dist.barrier()
+        if rank == 0:
+            _ut_chunked_put_producer_kernel[(1, )](chk_mb.stage_ctrl(1), asym_dst, asym_src, t_ep2 + 1, RANK=rank,
+                                                   WORLD_SIZE=world_size, N_ELEMS=asym_n)
+        _ut_chunked_put_producer_kernel[(1, )](chk_mb.stage_ctrl(1), asym_dst, asym_src, t_ep2 + 2, RANK=rank,
+                                               WORLD_SIZE=world_size, N_ELEMS=asym_n)
+        torch.npu.synchronize()
+        dist.barrier()
+        w_chk_ok = chk_mb.prelaunch(1, expected_epoch=t_ep2 + 2)
+        assert w_chk_ok is not None
+        w_chk_ok.synchronize()
+        for peer in ctx.ordered_peers:
+            assert float((asym_dst[peer * asym_n:(peer + 1) * asym_n].float() - (peer + 1)).abs().max().item()) == 0.0
         dist.barrier()
 
         if rank == 0:

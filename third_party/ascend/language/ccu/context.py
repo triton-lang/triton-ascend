@@ -447,22 +447,6 @@ class CcuContext:
             pass
         return ptr, tok
 
-    def _ensure_handle_caches(
-        self,
-    ) -> tuple[
-            dict[int, list[tuple[int, int]]],
-            dict[tuple[int, int], tuple[int, Any]],
-            dict[tuple, list[tuple[int, int]]],
-    ]:
-        gen = int(getattr(self, "_cache_generation", 0))
-        if getattr(self, "_handle_cache_gen", None) != gen:
-            self._equiv_handles: dict[int, list[tuple[int, int]]] = {}
-            self._span_to_equiv: dict[tuple[int, int], tuple[int, Any]] = {}
-            self._slice_handle_cache: dict[tuple, list[tuple[int, int]]] = {}
-            self._reg_seq = 0
-            self._handle_cache_gen = gen
-        return self._equiv_handles, self._span_to_equiv, self._slice_handle_cache
-
     def exchange_tensor_handles(
         self,
         tensor: torch.Tensor,
@@ -471,147 +455,40 @@ class CcuContext:
         collective_register: bool = False,
         force_exchange: bool = False,
     ) -> list[tuple[int, int]]:
-        """Exchange ``(data_ptr, mem_token)`` across all ranks in ``parent_group``.
+        """Exchange ``(data_ptr, mem_token)`` collectively across all ranks in ``parent_group``.
 
-        Zero-communication cache hits require an active **shared collective registration
-        identity** ``equiv_id`` established by :meth:`register_buffer` for the exact
-        unambiguous registered byte span ``(data_ptr, nbytes)`` (or inherited from that
-        registered parent span via ``_cached_row_slice``). Derived row slices resolve
-        strictly through their parent span—never matching an unrelated sub-slice
-        registration at the same base address—while equivalent full-span views such as
-        ``A`` and ``A.view_as(A)`` resolve symmetrically across all ranks.
+        Local NPU memory tokens (``HcommCcuGetMemToken``) are cached per tensor across calls via
+        :meth:`tensor_ptr_and_token`, while peer addresses/tokens are always exchanged collectively
+        via ``dist.all_gather_object`` because an anonymous ``tensor`` argument carries no shared
+        cross-rank registration identity (eliminating asymmetric cache deadlocks and cross-slice
+        misrouting across arbitrary views, slices, and re-allocations). Callers with an explicit
+        collectively agreed buffer name may retrieve pre-registered handles with zero communication
+        via :meth:`get_registered_handles`.
         """
-        equiv_handles, span_to_equiv, slice_cache = self._ensure_handle_caches()
-        ptr = int(tensor.data_ptr())
-        nbytes = int(tensor.numel() * tensor.element_size())
-
-        def _match_registered_span(span_ptr: int, span_nbytes: int) -> int | None:
-            entry = span_to_equiv.get((span_ptr, span_nbytes))
-            if entry is None:
-                return None
-            eq_id, reg_buf = entry
-            if eq_id not in equiv_handles:
-                return None
-            if (int(reg_buf.data_ptr()) != span_ptr or int(reg_buf.numel() * reg_buf.element_size()) != span_nbytes):
-                return None
-            return eq_id
-
-        slice_key: tuple | None = None
-        slice_parent = getattr(tensor, "_ccu_slice_parent", None)
-        if isinstance(slice_parent, tuple) and len(slice_parent) in (4, 6):
-            p_ptr, p_nbytes, r0_i, r1_i = slice_parent[-4:]
-            p_eq = _match_registered_span(int(p_ptr), int(p_nbytes))
-            if p_eq is not None:
-                slice_key = (p_eq, int(p_nbytes), int(r0_i), int(r1_i), ptr, nbytes)
-                if cache and not force_exchange and slice_key in slice_cache:
-                    return slice_cache[slice_key]
-        elif cache and not force_exchange:
-            eq_id = _match_registered_span(ptr, nbytes)
-            if eq_id is not None:
-                return equiv_handles[eq_id]
-
+        _ = (cache, collective_register, force_exchange)
         ptr, tok = self.tensor_ptr_and_token(tensor)
         gathered: list[tuple[int, int]] = [(0, 0)] * self.world_size
         dist.all_gather_object(gathered, (ptr, tok), group=self.parent_group)
-        if cache and not collective_register and slice_key is not None:
-            slice_cache[slice_key] = gathered
         return gathered
 
-    def _refresh_named_buffer_cache_safety(self) -> None:
-        """Assign symmetric equivalence IDs to active unambiguous registrations and purge stale slices.
-
-        Every rank calls :meth:`register_buffer` in the same collective order, so ``(reg_id, handles)``
-        for each active registration is identical common knowledge across all ``W`` ranks. Any two
-        registrations whose peer handle tuples differ while sharing a pointer on any rank are disabled
-        together; unambiguous registrations with identical peer handle tuples share the canonical
-        ``equiv_id = min(reg_ids)`` so distinct Python view wrappers (``B = A.view_as(A)``) share
-        identical handle and derived-slice cache hits without matching unregistered parent buffers.
-        """
-        equiv_handles, span_to_equiv, slice_cache = self._ensure_handle_caches()
-        ctx_key = self._context_cache_key()
-        gen = int(getattr(self, "_cache_generation", 0))
-        norm_items: list[tuple[str, int, Any, list[tuple[int, int]]]] = []
-        for idx, (name, entry) in enumerate(self._named_buffers.items(), start=1):
-            if len(entry) == 3:
-                reg_id, buf, handles = entry
-            else:
-                buf, handles = entry
-                reg_id = idx
-            norm_items.append((name, int(reg_id), buf, handles))
-
-        ambiguous_names: set[str] = set()
-        for i in range(len(norm_items)):
-            name_i, _, _, h_i = norm_items[i]
-            for j in range(i + 1, len(norm_items)):
-                name_j, _, _, h_j = norm_items[j]
-                if h_i == h_j:
-                    continue
-                if any(h_i[r][0] == h_j[r][0] for r in range(min(len(h_i), len(h_j)))):
-                    ambiguous_names.add(name_i)
-                    ambiguous_names.add(name_j)
-
-        handle_to_equiv: dict[tuple[tuple[int, int], ...], int] = {}
-        for name, reg_id, _, handles in norm_items:
-            if name in ambiguous_names:
-                continue
-            h_tuple = tuple(handles)
-            prev_eq = handle_to_equiv.get(h_tuple)
-            if prev_eq is None or reg_id < prev_eq:
-                handle_to_equiv[h_tuple] = reg_id
-
-        equiv_handles.clear()
-        for h_tuple, eq_id in handle_to_equiv.items():
-            equiv_handles[eq_id] = list(h_tuple)
-
-        span_to_equiv.clear()
-        for name, _, buf, _ in norm_items:
-            if name in ambiguous_names:
-                tags = getattr(buf, "_ccu_reg_tags", None)
-                if isinstance(tags, dict):
-                    tags.pop(ctx_key, None)
-
-        for name, _, buf, handles in norm_items:
-            if name in ambiguous_names:
-                continue
-            eq_id = handle_to_equiv[tuple(handles)]
-            ptr = int(buf.data_ptr())
-            nbytes = int(buf.numel() * buf.element_size())
-            span_to_equiv[(ptr, nbytes)] = (eq_id, buf)
-            try:
-                tags = getattr(buf, "_ccu_reg_tags", None)
-                if not isinstance(tags, dict):
-                    tags = {}
-                    setattr(buf, "_ccu_reg_tags", tags)
-                tags[ctx_key] = (gen, eq_id, ptr, nbytes)
-            except AttributeError:
-                pass
-
-        if slice_cache:
-            for k in [k for k in slice_cache if k[0] not in equiv_handles]:
-                slice_cache.pop(k, None)
+    def get_registered_handles(self, name: str) -> list[tuple[int, int]]:
+        """Return peer ``(data_ptr, mem_token)`` handles for collectively registered buffer ``name``."""
+        entry = self._named_buffers.get(name)
+        if entry is None:
+            raise KeyError(f"Buffer {name!r} is not registered on this CcuContext")
+        handles = entry[-1]
+        return list(handles)
 
     def register_buffer(self, name: str, tensor: torch.Tensor) -> list[tuple[int, int]]:
         """Collectively pre-register a persistent destination buffer across all ranks in ``parent_group``.
 
         All ranks in the group MUST call ``register_buffer`` together (and call it again
         together whenever any rank replaces or resizes that buffer). Explicit registration
-        always performs a fresh collective handle exchange, assigns a shared collective
-        registration identity, invalidates replaced derived-slice caches across all ranks,
-        and disables cache shortcuts if distinct named registrations conflict on any rank.
+        always performs a fresh collective handle exchange and records the agreed handle tuple
+        under ``name`` for :meth:`get_registered_handles`.
         """
-        self._ensure_handle_caches()
-        ctx_key = self._context_cache_key()
-        prev = self._named_buffers.get(name)
-        if prev is not None:
-            old_buf = prev[1] if len(prev) == 3 else prev[0]
-            old_tags = getattr(old_buf, "_ccu_reg_tags", None)
-            if isinstance(old_tags, dict):
-                old_tags.pop(ctx_key, None)
-        self._reg_seq = int(getattr(self, "_reg_seq", 0)) + 1
-        reg_id = self._reg_seq
         handles = self.exchange_tensor_handles(tensor, cache=False, collective_register=True, force_exchange=True)
-        self._named_buffers[name] = (reg_id, tensor, handles)
-        self._refresh_named_buffer_cache_safety()
+        self._named_buffers[name] = (tensor, list(handles))
         return handles
 
     def get_workspace(

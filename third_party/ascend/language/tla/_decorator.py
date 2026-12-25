@@ -19,32 +19,60 @@
 # THE SOFTWARE.
 """Decorators for TLA builtins."""
 
+import sys
 import warnings
 from functools import partial, wraps
 from inspect import Parameter, signature
+from threading import Lock
+
+_warned = set()
+_warn_lock = Lock()
+
+
+def _warning_action(message, module, lineno):
+    # Context-local policies are invisible to warnings.filters. Let Python handle them.
+    if getattr(sys.flags, "context_aware_warnings", False):
+        return None
+    for action, text, category, mod, line in warnings.filters:
+        if not issubclass(UserWarning, category) or line not in (0, lineno):
+            continue
+        if (text is None or text.match(message)) and (mod is None or mod.match(module)):
+            return action
+    return "default"
+
+
+def _warn_experimental(message, generator):
+    module = generator.jit_fn.__module__ or ""
+    lineno = generator.begin_line + generator.cur_node.lineno
+    action = _warning_action(message, module, lineno)
+
+    # CodeGenerator.visit changes filters at every AST node, invalidating
+    # Python's registries. Only cache policies that suppress repeats.
+    if action in ("default", "once", "module"):
+        key = (message, module if action == "module" else None)
+        with _warn_lock:
+            if key in _warned:
+                return
+            _warned.add(key)
+
+    warnings.warn_explicit(message, UserWarning, generator.file_name, lineno, module=module, registry={})
 
 
 def experimental(fn=None, *, when=None, feature=None):
-    """Warn at the kernel call site, optionally only for selected builtin arguments."""
+    """By default, warn once per API and feature at the first matching kernel call site."""
     if fn is None:
         return partial(experimental, when=when, feature=feature)
 
     sig = signature(fn)
     takes_generator = "_generator" in sig.parameters
     subject = fn.__name__ if feature is None else f"{fn.__name__} {feature}"
+    message = f"TLA API {subject} is experimental and may change without notice."
 
     @wraps(fn)
     def wrapper(*args, **kwargs):
         generator = kwargs.get("_generator") if takes_generator else kwargs.pop("_generator", None)
         if generator is not None and (when is None or when(*args, **kwargs)):
-            warnings.warn_explicit(
-                f"TLA API {subject} is experimental and may change without notice.",
-                category=UserWarning,
-                filename=generator.file_name,
-                lineno=generator.begin_line + generator.cur_node.lineno,
-                module=generator.jit_fn.__module__,
-                registry=generator.jit_fn.__globals__.setdefault("__warningregistry__", {}),
-            )
+            _warn_experimental(message, generator)
         return fn(*args, **kwargs)
 
     if not takes_generator:

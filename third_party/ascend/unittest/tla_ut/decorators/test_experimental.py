@@ -19,6 +19,7 @@
 # THE SOFTWARE.
 
 import linecache
+import sys
 import warnings
 
 import pytest
@@ -95,3 +96,28 @@ def test_tla_jit_source_warns_in_nested_helper():
     assert warning.filename == __file__
     assert "return _experimental_cdiv(x, 2)" in linecache.getline(warning.filename, warning.lineno)
     assert module.verify()
+
+
+@pytest.mark.parametrize("action", ["default", "once", "module"])
+def test_experimental_warns_once_across_calls_and_compilations(action):
+    op = experimental(tla.abs, feature=action)
+
+    @tla.jit
+    def repeated(out, x):
+        y = op(x)
+        tl.store(out, op(y))
+
+    signature = {"out": "*i32", "x": "i32"}
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("ignore", UserWarning)
+        compile_offline(repeated, signature, {})
+        assert not caught
+
+        warnings.simplefilter(action, UserWarning)
+        compile_offline(repeated, signature, {})
+        compile_offline(repeated, signature, {})
+
+    if not getattr(sys.flags, "context_aware_warnings", False):
+        assert len(caught) == 1
+    assert caught[0].filename == __file__
+    assert "y = op(x)" in linecache.getline(__file__, caught[0].lineno)

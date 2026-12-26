@@ -19,9 +19,9 @@
 // core, and the conditions of the blocks read the counters of the ssbuf
 // address space.
 // CHECK: scf.while
-// CHECK: memref.load {{.*}} : memref<i32, #hivm.address_space<ssbuf>>
+// CHECK: llvm.load volatile {{.*}} : !llvm.ptr<11> -> i32
 // CHECK: scf.while
-// CHECK: memref.load {{.*}} : memref<i32, #hivm.address_space<ssbuf>>
+// CHECK: llvm.load volatile {{.*}} : !llvm.ptr<11> -> i32
 
 module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
   func.func @fwd_kernel(%arg0: memref<?xi8>, %arg1: memref<?xi8>, %arg2: memref<?xf16> {tt.divisibility = 16 : i32, tt.tensor_kind = 0 : i32}, %arg3: memref<?xf16> {tt.divisibility = 16 : i32, tt.tensor_kind = 0 : i32}, %arg4: memref<?xf16> {tt.divisibility = 16 : i32, tt.tensor_kind = 1 : i32}, %arg5: i32 {tt.divisibility = 16 : i32}, %arg6: i32 {tt.divisibility = 16 : i32}, %arg7: i32 {tt.divisibility = 16 : i32}, %arg8: i32, %arg9: i32, %arg10: i32, %arg11: i32, %arg12: i32, %arg13: i32) attributes {SyncBlockLockArgIdx = 0 : i64, WorkspaceArgIdx = 1 : i64, global_kernel = "local", mix_mode = "mix", parallel_mode = "simd", ssbuffer.inter_core_buf_count = 2 : i32, ssbuffer.intra_buf_count = 3 : i32} {

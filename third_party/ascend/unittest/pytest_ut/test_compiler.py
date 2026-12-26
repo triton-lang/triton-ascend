@@ -603,3 +603,35 @@ def test_failing_dlclose_warns_without_failing_the_compilation(monkeypatch):
         _load_metadata_by_callback("/nonexistent/libkernel.so", metadata)
 
     assert metadata == {"kernel_name": "triton_add", **_CALLBACK_METADATA}
+
+
+@pytest.mark.parametrize(
+    "arch, compile_mode, expected",
+    [
+        ("Ascend960DT_968B7", None, 352256),
+        ("Ascend960", None, 352256),
+        ("Ascend910_9691", None, 352256),
+        ("Ascend910_9581", None, 221184),
+        ("Ascend950PR_9579", None, 221184),
+        ("Ascend910B1", None, 221184),
+        ("Ascend960DT_968B7", "simt_only", 122880),
+        ("Ascend910_9581", "simt_only", 122880),
+    ],
+)
+def test_shared_mem_dynamic_size_default_depends_on_arch_and_mode(arch, compile_mode, expected):
+    backend = compiler.AscendBackend(GPUTarget("npu", arch, 32))
+    raw = {} if compile_mode is None else {"compile_mode": compile_mode}
+
+    options = backend.parse_options(raw)
+
+    assert options.shared_mem_dynamic_size == expected
+
+
+@pytest.mark.parametrize("arch", ["Ascend960DT_968B7", "Ascend910_9581"])
+@pytest.mark.parametrize("compile_mode", ["simd_simt_template", "simt_only"])
+def test_shared_mem_dynamic_size_explicit_value_is_preserved(arch, compile_mode):
+    backend = compiler.AscendBackend(GPUTarget("npu", arch, 32))
+
+    options = backend.parse_options({"compile_mode": compile_mode, "shared_mem_dynamic_size": 4096})
+
+    assert options.shared_mem_dynamic_size == 4096

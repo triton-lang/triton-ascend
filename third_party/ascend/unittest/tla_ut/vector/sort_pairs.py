@@ -3,8 +3,8 @@ from collections import Counter
 import sys
 from pathlib import Path
 import numpy as np
+import pytest
 import torch
-import torch_npu
 import triton
 import triton.language as tl
 import triton.language.extra.tla as tla
@@ -12,7 +12,9 @@ import triton.language.extra.tla as tla
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from utils.tla_test_utils import compile_offline, lower_offline, get_stages, check_kernel_binary
 
-SIZES = (32, 64, 128, 256, 512, 1024, 2048, 4096)
+# 96 needs a three-way merge. At 160 and 544 a lone 32-pair run must
+# survive one and two rounds, respectively. 1152 and 1280 are TopK widths.
+SIZES = (32, 64, 96, 128, 160, 256, 512, 544, 1024, 1152, 1280, 2048, 4064, 4096)
 PATTERNS = ('random', 'ascending', 'descending', 'equal', 'duplicates', 'negative', 'extremes', 'infinity',
             'signed_zero')
 
@@ -65,10 +67,10 @@ def check_pairs(scores, payload, actual):
     assert Counter(map(tuple, pairs.tolist())) == expected, 'score/index bits changed'
 
 
-def launch(n, pattern, seed, compile_only=False):
-    scores = scores_for(n, pattern, seed)
-    # Alternating high bits and distinct opaque payloads; never compare as keys.
-    ids = (np.arange(n, dtype=np.uint32) * np.uint32(2654435761) + np.uint32(seed)).view(np.int32)
+def launch(scores, ids, compile_only=False):
+    import torch_npu  # noqa: F401 - register the NPU backend for device stages
+
+    n = len(scores)
     s_dev = torch.from_numpy(scores.copy()).npu()
     i_dev = torch.from_numpy(ids.copy()).npu()
     out = torch.empty(2 * n, dtype=torch.float32).npu()
@@ -88,6 +90,7 @@ def launch(n, pattern, seed, compile_only=False):
     np.testing.assert_array_equal(i_after.cpu().numpy(), ids)
     np.testing.assert_array_equal(s_dev.cpu().numpy().view(np.int32), scores.view(np.int32))
     np.testing.assert_array_equal(i_dev.cpu().numpy(), ids)
+    return actual
 
 
 @tla.jit
@@ -124,6 +127,7 @@ def sort_kernel_twice(S, I, O, S2, I2, O2, N: tl.constexpr):
 
 
 def _ids_for(n, seed):
+    # Distinct opaque payloads exercise the high bit independently of the scores.
     return (np.arange(n, dtype=np.uint32) * np.uint32(2654435761) + np.uint32(seed)).view(np.int32)
 
 
@@ -131,7 +135,7 @@ def _check_one_row(scores, ids, actual):
     check_pairs(scores, ids, actual)
 
 
-def test_run_multi():
+def _run_multi():
     """grid > 1: every block sorts its own row and must not disturb the others."""
     n, rows = 256, 4
     patterns = ('random', 'equal', 'extremes', 'signed_zero')
@@ -149,7 +153,7 @@ def test_run_multi():
     print('RUN PASS: sort_pairs grid=%d rows, %s' % (rows, ','.join(patterns)))
 
 
-def test_run_twice():
+def _run_twice():
     """Two sorts in one kernel reusing the same UB dst/scratch."""
     n = 512
     a_scores, b_scores = scores_for(n, 'random', 7), scores_for(n, 'extremes', 8)
@@ -199,6 +203,37 @@ def test_scope_rejections():
     print('VALIDATION PASS: sort_pairs scope restrictions')
 
 
+def test_validation():
+
+    def ub(n, dtype, offset=0, handle=None):
+        ty = tla.buffer_type((n, ), dtype, "ub", offset=offset)
+        return tla.buffer(object() if handle is None else handle, ty)
+
+    check = tla.sort._check_sort_pairs
+    for n in range(32, 4097, 32):
+        assert check(ub(n, tl.float32), ub(n, tl.uint32), ub(2 * n, tl.float32), ub(2 * n, tl.uint32)) == n
+    for n in (None, 16, 31, 33, 48, 4095, 4128):
+        words = None if n is None else 2 * n
+        with pytest.raises(ValueError, match="multiple of 32"):
+            check(ub(n, tl.float32), ub(n, tl.uint32), ub(words, tl.float32), ub(words, tl.uint32))
+
+    scores, ids = ub(96, tl.float32), ub(96, tl.uint32)
+    dst, scratch = ub(192, tl.float32), ub(192, tl.uint32)
+    with pytest.raises(TypeError, match="uint32"):
+        check(scores, ub(96, tl.int32), dst, scratch)
+    with pytest.raises(ValueError, match="indices requires 96"):
+        check(scores, ub(95, tl.uint32), dst, scratch)
+    with pytest.raises(ValueError, match="dst requires 192"):
+        check(scores, ids, ub(191, tl.float32), scratch)
+    with pytest.raises(ValueError, match="scratch requires 192"):
+        check(scores, ids, dst, ub(191, tl.uint32))
+    with pytest.raises(ValueError, match="non-overlapping"):
+        check(scores, ids, dst, ub(192, tl.uint32, handle=dst.handle))
+    for offset in (None, -8, 1):
+        with pytest.raises(ValueError, match="32-byte-aligned"):
+            check(ub(96, tl.float32, offset), ids, dst, scratch)
+
+
 def test_ir():
     signature = {'S': '*fp32', 'I': '*u32', 'O': '*fp32', 'W': '*u32', 'SO': '*fp32', 'IO': '*u32'}
     for n in SIZES:
@@ -206,27 +241,59 @@ def test_ir():
         text = str(mod)
         assert 'hivm.hir.vsort_pairs' in text
         assert 'hivm.vector_function' not in text
-        lower_offline(mod, ctx)
-    print('IR PASS: sort_pairs 8 sizes at offset 0')
+        lowered = str(lower_offline(mod, ctx))
+        ops = [line for line in lowered.splitlines() if 'hivm.hir.vsort_pairs' in line]
+        assert len(ops) == 1 and f'memref<{n}xf32' in ops[0], ops
+    print('IR PASS: sort_pairs', len(SIZES), 'sizes at offset 0')
+
+
+def test_compile():
+    for n in SIZES:
+        check_kernel_binary(launch(scores_for(n, 'random', 0), _ids_for(n, 0), compile_only=True))
+        print('COMPILE PASS:', n)
+
+
+def _run_topk_candidates():
+    # Replay the sort inputs for one TopK column. The external operator's
+    # filter and exact reselection are outside the scope of this kernel.
+    k = 1024
+    column = np.random.default_rng(23).permutation(8192).astype(np.float32)
+    expected = np.argsort(column)[::-1][:k]
+    for live, width in ((1151, 1152), (1152, 1152), (1153, 1280), (1280, 1280), (1281, 1152)):
+        candidates = np.flatnonzero(column >= len(column) - live)
+        if live > 1280:
+            # Capacity overflow supplies the exact K candidates to the short sort.
+            candidates = np.argpartition(column, -k)[-k:]
+        scores = np.full(width, -np.inf, dtype=np.float32)
+        ids = np.full(width, -1, dtype=np.int32)
+        scores[:len(candidates)] = column[candidates]
+        ids[:len(candidates)] = candidates
+        actual = launch(scores, ids)
+        np.testing.assert_array_equal(actual[:2 * k:2], column[expected])
+        np.testing.assert_array_equal(actual.view(np.int32)[1:2 * k:2], expected)
+
+
+def test_run():
+    for n in SIZES:
+        # Reuse each specialization with changing data, including repeated random launches.
+        for seed, pattern in enumerate(PATTERNS + ('random', )):
+            launch(scores_for(n, pattern, seed), _ids_for(n, seed))
+        print('RUN PASS: sort_pairs', n, 'offset 0, 10 inputs, exact pairs')
+    _run_topk_candidates()
+    _run_multi()
+    _run_twice()
 
 
 def main():
     ir, compile_, run = get_stages()
     if ir:
+        test_validation()
         test_ir()
         test_scope_rejections()
-    for n in SIZES:
-        if compile_:
-            check_kernel_binary(launch(n, 'random', 0, True))
-            print('COMPILE PASS:', n)
-        if run:
-            # Reuse each specialization with changing data, including repeated random launches.
-            for seed, pattern in enumerate(PATTERNS + ('random', )):
-                launch(n, pattern, seed)
-            print('RUN PASS: sort_pairs', n, 'offset 0, 10 inputs, exact pairs')
+    if compile_:
+        test_compile()
     if run:
-        test_run_multi()
-        test_run_twice()
+        test_run()
     print('ALL PASS: sort_pairs')
 
 

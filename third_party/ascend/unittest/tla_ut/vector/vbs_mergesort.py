@@ -8,8 +8,9 @@ Coverage
     four-way merge (run size 32) that leaves two sorted 128-pair runs;
   * N=64: one ``vbs32`` plus one two-way merge (run size 32), and the same
     ``vbs32`` without any merge, which leaves two sorted 32-pair blocks;
-  * N=96: ``vbs32`` alone, proving the primitive accepts non-power-of-two score
-    counts that ``sort_pairs`` rejects;
+  * N=96: ``vbs32`` alone leaves three sorted 32-pair blocks. A single
+    ``merge_sort`` needs two or a multiple of four runs. ``sort_pairs``
+    handles this three-run tail internally;
   * frontend validation errors: score/index/destination dtypes, rank,
     destination size, score-count range and modulus, merge buffer length,
     the 8192-word limit, run-size type, range, modulus and divisibility, and
@@ -178,9 +179,11 @@ def test_validation():
             "multiple of 32 in [32, words // 4]")
     _expect_error(lambda: compile_offline(bad_merge_sort, NEG_SIGNATURE, {"WORDS": 512, "RUN": "bad", "MODE": "ok"}),
                   "compile-time int")
-    # 384 words / (2 * 32) = 6 runs, which is neither two-way nor a four-way multiple.
-    _expect_error(lambda: compile_offline(bad_merge_sort, NEG_SIGNATURE, {"WORDS": 384, "RUN": 32, "MODE": "ok"}),
-                  "complete two-way or four-way merge groups")
+    # Unlike sort_pairs, a single merge stage cannot handle three or six runs.
+    for words in (192, 384):
+        _expect_error(
+            lambda w=words: compile_offline(bad_merge_sort, NEG_SIGNATURE, {"WORDS": w, "RUN": 32, "MODE": "ok"}),
+            "complete two-way or four-way merge groups")
     print("VALIDATION PASS: vbs32/merge_sort dtype, shape, range, run-size and group errors")
 
 

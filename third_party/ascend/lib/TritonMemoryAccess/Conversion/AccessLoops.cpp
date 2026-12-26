@@ -245,6 +245,19 @@ FailureOr<Value> emitLane(Op op, typename Op::Adaptor adaptor, LaneAddress addr,
   }
 }
 
+Value makeTransferSubview(Value buffer, ArrayRef<int64_t> shape,
+                          ArrayRef<OpFoldResult> offsets,
+                          ArrayRef<OpFoldResult> sizes, Location loc,
+                          ConversionPatternRewriter &rewriter) {
+  auto bufferType = cast<MemRefType>(buffer.getType());
+  SmallVector<OpFoldResult> strides(bufferType.getRank(),
+                                    rewriter.getIndexAttr(1));
+  auto type = cast<MemRefType>(memref::SubViewOp::inferRankReducedResultType(
+      shape, bufferType, offsets, sizes, strides));
+  return rewriter.create<memref::SubViewOp>(loc, type, buffer, offsets, sizes,
+                                            strides);
+}
+
 OpFoldResult remapBound(OpFoldResult bound,
                         ConversionPatternRewriter &rewriter) {
   if (auto v = dyn_cast<Value>(bound))
@@ -434,8 +447,7 @@ emitSlices(Op op, typename Op::Adaptor adaptor, const AccessFacts &facts,
       return failure();
     }
     SmallVector<OpFoldResult> offsets(indices.begin(), indices.end());
-    SmallVector<OpFoldResult> sizes(tile.getRank(), one),
-        strides(tile.getRank(), one);
+    SmallVector<OpFoldResult> sizes(tile.getRank(), one);
     sizes[copyAxis] = count;
     // ND2NZ changes a matrix destination from rank two to rank four.
     // Keep the source row and its destination slice at the same logical
@@ -466,11 +478,8 @@ emitSlices(Op op, typename Op::Adaptor adaptor, const AccessFacts &facts,
       gm = accessView(*addr, {count}, {stride}, loc, rewriter);
     }
     auto shape = cast<MemRefType>(gm.getType()).getShape();
-    auto rowType =
-        cast<MemRefType>(memref::SubViewOp::inferRankReducedResultType(
-            shape, bufType, offsets, sizes, strides));
-    Value row = rewriter.create<memref::SubViewOp>(loc, rowType, local, offsets,
-                                                   sizes, strides);
+    Value row =
+        makeTransferSubview(local, shape, offsets, sizes, loc, rewriter);
     if constexpr (std::is_same_v<Op, LoadOp>)
       rewriter.create<memref::CopyOp>(loc, gm, row);
     else

@@ -345,6 +345,123 @@ replaceMaskedLoadWithTensorOther(triton::LoadOp op, Value alloc,
   return success();
 }
 
+static Value copyTileToTensor(Value source, RankedTensorType tile, Location loc,
+                              ConversionPatternRewriter &rw) {
+  Value buffer = rw.create<memref::AllocOp>(
+      loc, MemRefType::get(tile.getShape(), tile.getElementType()));
+  rw.create<memref::CopyOp>(loc, source, buffer);
+  return rw.create<bufferization::ToTensorOp>(loc, tile, buffer, true, true);
+}
+
+static Value extractInterleavedSlice(Value wide, IndexMode mode, Location loc,
+                                     ConversionPatternRewriter &rw,
+                                     RankedTensorType resultType = {}) {
+  auto type = cast<RankedTensorType>(wide.getType());
+  SmallVector<OpFoldResult> offsets(type.getRank(), rw.getIndexAttr(0));
+  SmallVector<OpFoldResult> strides(type.getRank(), rw.getIndexAttr(1));
+  auto sizes = getAsIndexOpFoldResult(rw.getContext(), type.getShape());
+  offsets.back() = rw.getIndexAttr(static_cast<int64_t>(mode));
+  strides.back() = rw.getIndexAttr(2);
+  sizes.back() = rw.getIndexAttr(type.getShape().back() / 2);
+  if (!resultType)
+    return rw.create<tensor::ExtractSliceOp>(loc, wide, offsets, sizes,
+                                             strides);
+  return rw.create<tensor::ExtractSliceOp>(loc, resultType, wide, offsets,
+                                           sizes, strides);
+}
+
+// The expanded buffer inherits the original scalar fill. Keep the fill in
+// its existing conditional and copy only the active rows of the wide tile.
+static Value copyMaskedInterleavedTile(memref::ReinterpretCastOp view,
+                                       Value local, const MaskState &mask,
+                                       linalg::FillOp fill,
+                                       RankedTensorType tile, Location loc,
+                                       ConversionPatternRewriter &rw) {
+  auto type = view.getType();
+  auto saved = rw.saveInsertionPoint();
+  rw.setInsertionPointAfterValue(local);
+  auto buffer = rw.create<memref::AllocOp>(
+      loc, MemRefType::get(type.getShape(), type.getElementType()));
+  rw.restoreInsertionPoint(saved);
+  if (fill) {
+    auto ifOp = cast<scf::IfOp>(fill->getParentOp());
+    auto replacement = ifOp.getThenBodyBuilder().create<linalg::FillOp>(
+        fill.getLoc(), fill.getInputs(), ValueRange{buffer});
+    rw.replaceOp(fill, replacement);
+  }
+
+  SmallVector<OpFoldResult> strides(type.getRank(), rw.getIndexAttr(1));
+  auto offsets = mask.offsets;
+  auto sizes = mask.dims;
+  sizes.back() = rw.getIndexAttr(*getConstantIntValue(sizes.back()) * 2);
+  auto srcType =
+      memref::SubViewOp::inferResultType(type, offsets, sizes, strides);
+  auto dstType = memref::SubViewOp::inferResultType(buffer.getType(), offsets,
+                                                    sizes, strides);
+  auto src = rw.create<memref::SubViewOp>(loc, cast<MemRefType>(srcType), view,
+                                          offsets, sizes, strides);
+  auto dst = rw.create<memref::SubViewOp>(loc, cast<MemRefType>(dstType),
+                                          buffer, offsets, sizes, strides);
+  rw.create<memref::CopyOp>(loc, src, dst);
+  return rw.create<bufferization::ToTensorOp>(loc, tile, buffer, true, true);
+}
+
+// Check the destination and fill before emitting the expanded view. A failed
+// optimization must leave the ordinary copy path available.
+static LogicalResult tryDeinterleaveLoad(LoadOp op, Value ptr, Value local,
+                                         Value writebackDest,
+                                         const MaskState *mask,
+                                         ConversionPatternRewriter &rw) {
+  if (writebackDest) {
+    auto dest = dyn_cast<MemRefType>(writebackDest.getType());
+    auto result = dyn_cast<RankedTensorType>(op.getType());
+    if (!dest || !result || !dest.hasStaticShape() ||
+        !result.hasStaticShape() || dest.getShape() != result.getShape() ||
+        dest.getElementType() != result.getElementType())
+      return failure();
+  }
+  linalg::FillOp fill;
+  if (mask) {
+    if (op.getOther()) {
+      if (!local.hasOneUse())
+        return failure();
+      fill = dyn_cast<linalg::FillOp>(*local.getUsers().begin());
+      if (!fill || !isa<scf::IfOp>(fill->getParentOp()))
+        return failure();
+    }
+    if (mask->dims.empty() || !getConstantIntValue(mask->dims.back()))
+      return failure();
+  }
+
+  Location loc = op.getLoc();
+  auto expanded = expandInterleavedLoadView(ptr, loc, rw);
+  if (failed(expanded))
+    return failure();
+
+  auto type = expanded->view.getType();
+  auto tile = RankedTensorType::get(type.getShape(), type.getElementType());
+  Value wide = mask ? copyMaskedInterleavedTile(expanded->view, local, *mask,
+                                                fill, tile, loc, rw)
+                    : copyTileToTensor(expanded->view, tile, loc, rw);
+  Value slice = extractInterleavedSlice(wide, expanded->indexMode, loc, rw);
+  if (writebackDest) {
+    auto write = rw.create<bufferization::MaterializeInDestinationOp>(
+        loc, slice, writebackDest);
+    write.setWritable(true);
+    if (!op.getIsVolatile())
+      write->setAttr("triton.discrete_deinterleave", rw.getUnitAttr());
+    // Reusing the wide temporary requires a backward V-to-MTE2 dependency.
+    // The parallel hint would suppress that synchronization.
+    for (Operation *loop = op->getParentOp();
+         loop && loop->hasAttr("ExtractedLoadOrStore");
+         loop = loop->getParentOp()) {
+      rw.modifyOpInPlace(loop, [&] { loop->removeAttr("hivm.parallel_loop"); });
+    }
+  }
+  rw.replaceOp(op, slice);
+  return success();
+}
+
 LogicalResult
 emitLoadFromView(triton::LoadOp op, triton::LoadOp::Adaptor adaptor, Value ptr,
                  const MaskState *rectangle, const MemoryBoundary *boundary,
@@ -560,9 +677,8 @@ emitLoadFromView(triton::LoadOp op, triton::LoadOp::Adaptor adaptor, Value ptr,
       auto [ptrStrides, ptrOffsets] = memRefType.getStridesAndOffset();
       if (ptrStrides.back() == 2 && memRefShape.back() % 2 == 0 &&
           tryDeinterleave &&
-          mlir::triton::DeinterleaveStatusOptimization(op, ptr, rewriter,
-                                                       writebackDest)
-              .succeeded()) {
+          succeeded(tryDeinterleaveLoad(op, ptr, allocOp, writebackDest,
+                                        nullptr, rewriter))) {
         return success();
       }
       auto copyOp = rewriter.create<memref::CopyOp>(loc, ptr, allocOp);
@@ -620,8 +736,8 @@ emitLoadFromView(triton::LoadOp op, triton::LoadOp::Adaptor adaptor, Value ptr,
   // The basis is that last dimension range comparison would generate
   // unaccepted discontinuous mask.
   if (!tensorOtherBase && mayDeinterleave &&
-      succeeded(DeinterleaveStatusWithMaskOptimization(
-          op, ptr, rewriter, mstate, allocOp, writebackDest)))
+      succeeded(tryDeinterleaveLoad(op, ptr, allocOp, writebackDest, &mstate,
+                                    rewriter)))
     return success();
 
   if (auto unrealizedCastOp = ptr.getDefiningOp<UnrealizedConversionCastOp>()) {
@@ -714,12 +830,8 @@ LogicalResult emitAdjacentLoads(LoadOp first, LoadOp second,
                                         /*onVectorCore=*/true, parallelRows);
       auto unit = rw.getIndexAttr(1);
       SmallVector<OpFoldResult> offsets{indices.front(), rw.getIndexAttr(0)};
-      SmallVector<OpFoldResult> sizes{unit, width}, strides{unit, unit};
-      auto view =
-          cast<MemRefType>(memref::SubViewOp::inferRankReducedResultType(
-              {shape.back()}, bufferType, offsets, sizes, strides));
-      dest = rw.create<memref::SubViewOp>(loc, view, buffer, offsets, sizes,
-                                          strides);
+      dest = makeTransferSubview(buffer, {shape.back()}, offsets, {unit, width},
+                                 loc, rw);
     }
     auto addr = getLaneAddress(access.info, facts, indices, loc, rw);
     if (failed(addr))
@@ -729,15 +841,10 @@ LogicalResult emitAdjacentLoads(LoadOp first, LoadOp second,
   }
   Value both = rw.create<bufferization::ToTensorOp>(loc, tile.clone(shape),
                                                     buffer, true, true);
-  SmallVector<OpFoldResult> starts(tile.getRank(), rw.getIndexAttr(0));
-  SmallVector<OpFoldResult> steps(tile.getRank(), rw.getIndexAttr(1));
-  steps.back() = rw.getIndexAttr(2);
-  auto sizes = getAsIndexOpFoldResult(rw.getContext(), tile.getShape());
-  rw.replaceOpWithNewOp<tensor::ExtractSliceOp>(first, tile, both, starts,
-                                                sizes, steps);
-  starts.back() = rw.getIndexAttr(1);
-  rw.replaceOpWithNewOp<tensor::ExtractSliceOp>(second, tile, both, starts,
-                                                sizes, steps);
+  rw.replaceOp(first, extractInterleavedSlice(both, IndexMode::EVEN_MODE,
+                                              first.getLoc(), rw, tile));
+  rw.replaceOp(second, extractInterleavedSlice(both, IndexMode::ODD_MODE,
+                                               second.getLoc(), rw, tile));
   return success();
 }
 
@@ -801,12 +908,7 @@ static FailureOr<Value> copyTile(LoadOp op, LoadOp::Adaptor adaptor,
                                        facts.pointers, rw);
   if (failed(view))
     return failure();
-  Location loc = op.getLoc();
-  Value buffer = rw.create<memref::AllocOp>(
-      loc, MemRefType::get(tile.getShape(), tile.getElementType()));
-  rw.create<memref::CopyOp>(loc, *view, buffer);
-  return rw.create<bufferization::ToTensorOp>(loc, tile, buffer, true, true)
-      .getResult();
+  return copyTileToTensor(*view, tile, op.getLoc(), rw);
 }
 
 // On buffer-based targets a direct matrix operand can be transferred on
@@ -868,6 +970,35 @@ FailureOr<Value> emitMatrixLoad(LoadOp op, LoadOp::Adaptor adaptor,
 
 // Only positive strides use a DMA view. A zero stride reads one address
 // once, and negative strides use the original lane addresses.
+// A uniform load and the zero/negative arm of a dynamic stride both start
+// with an exact one-element read. Only a negative stride needs more lanes.
+static FailureOr<Value> loadAndSplat(LoadOp op, LoadOp::Adaptor adaptor,
+                                     const AccessFacts &facts,
+                                     const Access &access, Value zero,
+                                     bool templates,
+                                     ConversionPatternRewriter &rw) {
+  SmallVector<Value> origin(access.tile.getRank(), zero);
+  auto addr = getLaneAddress(access.info, facts, origin, op.getLoc(), rw);
+  if (failed(addr))
+    return failure();
+  auto scalar = emitLane(op, adaptor, *addr, origin, {}, templates, rw);
+  if (failed(scalar))
+    return failure();
+  return rw.create<triton::SplatOp>(op.getLoc(), access.tile, *scalar)
+      .getResult();
+}
+
+LogicalResult emitUniformLoad(LoadOp op, LoadOp::Adaptor adaptor,
+                              const AccessFacts &facts, const Access &access,
+                              bool templates, ConversionPatternRewriter &rw) {
+  Value zero = rw.create<arith::ConstantIndexOp>(op.getLoc(), 0);
+  auto result = loadAndSplat(op, adaptor, facts, access, zero, templates, rw);
+  if (failed(result))
+    return failure();
+  rw.replaceOp(op, *result);
+  return success();
+}
+
 LogicalResult emitDynamicStrideLoad(LoadOp op, LoadOp::Adaptor adaptor,
                                     const AccessFacts &facts,
                                     const Access &access,
@@ -894,17 +1025,13 @@ LogicalResult emitDynamicStrideLoad(LoadOp op, LoadOp::Adaptor adaptor,
     rw.create<scf::YieldOp>(loc, *copied);
 
     rw.setInsertionPointToStart(choice.elseBlock());
-    auto firstAddr = getLaneAddress(access.info, facts, zero, loc, rw);
-    if (failed(firstAddr))
+    auto initial = loadAndSplat(op, adaptor, facts, access, zero, false, rw);
+    if (failed(initial))
       return failure();
-    auto first = emitLane(op, adaptor, *firstAddr, zero, {}, false, rw);
-    if (failed(first))
-      return failure();
-    Value initial = rw.create<triton::SplatOp>(loc, tile, *first);
     Value uniform =
         rw.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, stride, zero);
     Value end = rw.create<arith::SelectOp>(loc, uniform, one, size);
-    auto loop = rw.create<scf::ForOp>(loc, one, end, one, ValueRange{initial});
+    auto loop = rw.create<scf::ForOp>(loc, one, end, one, ValueRange{*initial});
     rw.setInsertionPointToStart(loop.getBody());
     Value iv = loop.getInductionVar();
     auto addr = getLaneAddress(access.info, facts, iv, loc, rw);

@@ -49,6 +49,12 @@ Value accessView(LaneAddress addr, ArrayRef<OpFoldResult> sizes,
                  ArrayRef<int64_t> strides, Location loc,
                  ConversionPatternRewriter &rewriter);
 
+// Drop only the unit dimensions outside the logical transfer shape.
+Value makeTransferSubview(Value buffer, ArrayRef<int64_t> shape,
+                          ArrayRef<OpFoldResult> offsets,
+                          ArrayRef<OpFoldResult> sizes, Location loc,
+                          ConversionPatternRewriter &rewriter);
+
 OpFoldResult remapBound(OpFoldResult bound,
                         ConversionPatternRewriter &rewriter);
 

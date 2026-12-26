@@ -328,20 +328,8 @@ private:
       if (tile && tile.hasStaticShape() && tile.getNumElements() > 1 &&
           !op.getMask() && !op.getIsVolatile() &&
           op.getBoundaryCheck().empty() && info.hasScalarBase() &&
-          info.offsets.isUniform()) {
-        Location loc = op.getLoc();
-        Value zero = rewriter.create<arith::ConstantIndexOp>(loc, 0);
-        SmallVector<Value> origin(tile.getRank(), zero);
-        auto addr = getLaneAddress(access.info, facts, origin, loc, rewriter);
-        if (failed(addr))
-          return failure();
-        auto scalar =
-            emitLane(op, adaptor, *addr, origin, {}, templates, rewriter);
-        if (failed(scalar))
-          return failure();
-        rewriter.replaceOpWithNewOp<triton::SplatOp>(op, tile, *scalar);
-        return success();
-      }
+          info.offsets.isUniform())
+        return emitUniformLoad(op, adaptor, facts, access, templates, rewriter);
       if (access.isStructured() && tile && tile.getRank() == 1 &&
           tile.getDimSize(0) > 1 && !tile.getElementType().isInteger(1) &&
           !op.getMask() && op.getBoundaryCheck().empty() &&

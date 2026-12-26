@@ -2684,6 +2684,8 @@ LogicalResult InterCoreTransferAndSyncPass::processDependencies(
     DenseMap<int, int> remapResult =
         flagIdReuseManager.reuseInterCoreTransferFlagIds(analyzeFlagIdOps);
     remapInterCoreTransferFlagIds(remapResult);
+    // Rescan before any later acquireId() call
+    flagManager.resetAndRescan();
   }
 
   // Remove VECTOR pseudo-ops before inserting the direct-store sync.

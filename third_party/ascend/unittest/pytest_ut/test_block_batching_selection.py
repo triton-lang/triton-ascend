@@ -544,8 +544,8 @@ class TestHostIntegration(unittest.TestCase):
                                                                       ("constexpr", 512)], kwargs
 
     def request(self, options, grid=(256, )):
-        from triton.runtime.autotuner import _autotuning_kernel
-        return self.batching._request(options, True, _autotuning_kernel.get() is self.fn.fn, grid, self.fn.arg_names)
+        from triton.runtime.autotuner import _in_autotune
+        return self.batching._request(options, True, _in_autotune.get(), grid, self.fn.arg_names)
 
     def test_auto_contract_uses_bound_values_and_excludes_constexpr(self):
         args = (Tensor(), 131072)
@@ -581,7 +581,7 @@ class TestHostIntegration(unittest.TestCase):
             return 1.0
 
         def hook(*args, **kwargs):
-            self.assertIsNone(autotuner._autotuning_kernel.get())
+            self.assertIsNone(self.request(self.kwargs)[1])
 
         self.fn.run = self.fn.warmup = launch
         for source, factor in (("default", None), ("call", "auto"), ("config", "auto"), ("call", 2), ("config", 2),
@@ -606,7 +606,7 @@ class TestHostIntegration(unittest.TestCase):
                 if factor is None:
                     self.assertEqual(self.calls, [])
                     self.capture.assert_not_called()
-                self.assertIsNone(autotuner._autotuning_kernel.get())
+                self.assertFalse(autotuner._in_autotune.get())
                 launch(Tensor(), 131072, grid=(256, ), BLOCK=512)
                 self.assertEqual(seen[-1], "auto")
 
@@ -615,7 +615,7 @@ class TestHostIntegration(unittest.TestCase):
         from triton.runtime import autotuner
 
         def fail(*args, **kwargs):
-            self.assertIs(autotuner._autotuning_kernel.get(), self.fn.fn)
+            self.assertTrue(autotuner._in_autotune.get())
             raise RuntimeError("kernel failed")
 
         self.fn.run = self.fn.warmup = fail
@@ -626,23 +626,46 @@ class TestHostIntegration(unittest.TestCase):
             for invoke in (lambda: tuned._bench(config=config), tuned.run, tuned.warmup):
                 with self.assertRaisesRegex(RuntimeError, "kernel failed"):
                     invoke()
-                self.assertIsNone(autotuner._autotuning_kernel.get())
+                self.assertFalse(autotuner._in_autotune.get())
 
-    def test_generic_autotune_scope_is_kernel_and_thread_local(self):
+    def test_generic_autotune_scope_covers_nested_launches_and_restores_context(self):
         from concurrent.futures import ThreadPoolExecutor
         from triton.runtime import autotuner
 
         self.kwargs.pop("block_batching_factor")
-        other = lambda: None
-        with ThreadPoolExecutor(max_workers=1) as pool, autotuner._autotune_scope(self.fn.fn):
-            self.assertIsNone(pool.submit(autotuner._autotuning_kernel.get).result())
-            with autotuner._autotune_scope(other):
-                self.assertEqual(self.request(self.kwargs)[1], "auto")
-            self.assertIs(autotuner._autotuning_kernel.get(), self.fn.fn)
+
+        @autotuner._autotune_scope
+        def inner():
+            self.assertIsNone(self.request(self.kwargs)[1])
+            raise RuntimeError("inner failed")
+
+        @autotuner._autotune_scope
+        def outer(pool):
+            self.assertEqual(pool.submit(self.request, self.kwargs).result()[1], "auto")
+            with self.assertRaisesRegex(RuntimeError, "inner failed"):
+                inner()
             self.assertIsNone(self.request(self.kwargs)[1])
             self.fn.arg_names.append("block_batching_factor")
             self.assertIs(self.request(self.kwargs)[0], self.kwargs)
-        self.assertIsNone(autotuner._autotuning_kernel.get())
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            outer(pool)
+        self.assertFalse(autotuner._in_autotune.get())
+
+    def test_ubtuner_disables_batching_without_an_outer_autotuner(self):
+        from triton.backends.ascend.runtime.ubtuner import UBConfig, UBTuner
+
+        tuned = UBTuner(self.fn)
+        self.fn.run = lambda **options: self.request(options)[1]
+        self.assertIsNone(tuned.run(block_batching_factor=2))
+
+        def find(**options):
+            self.assertIsNone(self.request(self.kwargs)[1])
+            return UBConfig()
+
+        with patch.object(tuned, "_find_best_config", find):
+            tuned.get_best_config()
+        self.assertEqual(self.request({})[1], "auto")
 
     def test_incomplete_tensor_metadata_does_not_break_default_launch(self):
         self.assertEqual(self.batching._argument(object()), {"kind": "unsupported"})

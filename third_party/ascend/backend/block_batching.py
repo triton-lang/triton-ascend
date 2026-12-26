@@ -140,18 +140,28 @@ def _prepare_launch(key, grid, bound, spec, warmup):
     return result
 
 
+class _KernelCache(dict):
+    """Clear unpublished async work along with the executable entries."""
+
+    def __init__(self):
+        super().__init__()
+        self.pending = {}
+        self.lock = threading.RLock()
+
+    def clear(self):
+        with self.lock:
+            self.pending.clear()
+            super().clear()
+
+
 class _BatchLaunchCache(dict):
     """Coordinate cold misses and cache device limits. Kernels own their plans."""
 
     def __init__(self):
         super().__init__()
-        self.pending = {}
+        self.kernel_cache = _KernelCache()
         self.resource = (None, None)
         self.has_auto = False  # Clearing key strings alone can leave live kernels with plans.
-
-    def clear(self):
-        self.pending.clear()
-        super().clear()
 
 
 def _once(table, slot, build, *, publish):
@@ -206,31 +216,51 @@ def _attach(backend, cache, key, options, ordinary, policy, base):
     return _once(table, slot, build, publish=True)
 
 
-def _defer(pending, kernels, key, prepare):
-    """Publish the asynchronous F1 only while this cache entry still owns it."""
+def _defer(pending, kernels, key, prepare, cache, task):
+    """Keep FutureKernel private until Triton publishes the completed F1."""
     # AsyncCompileMode can return the same future after a cache clear.
     # Only wrap Triton's original publisher, never a superseded plan callback.
     finalize = getattr(pending.finalize_compile, "_ordinary_finalize", pending.finalize_compile)
-    lock = threading.RLock()
+    table = cache.pending
+
+    def owns_slot():
+        return table.get(key) is pending and pending.finalize_compile is finish
 
     def finish(kernel):
-        with lock:
-            if kernels.get(key) is not pending or pending.finalize_compile is not finish:
+        with cache.lock:
+            if not owns_slot():
                 return
-            finalize(kernel)
+            try:
+                if key in kernels:
+                    return
+                finalize(kernel)
+            finally:
+                if owns_slot():
+                    del table[key]
         if prepare is not None and kernels.get(key) is kernel and _capture_state() is False:
             prepare(kernel)
 
     def failed(future):
-        if ((future.cancelled() or future.exception() is not None) and kernels.get(key) is pending
-                and pending.finalize_compile is finish):
-            kernels.pop(key, None)
+        if future.cancelled() or future.exception() is not None:
+            with cache.lock:
+                if owns_slot():
+                    del table[key]
 
     finish._ordinary_finalize = finalize
-    pending.finalize_compile = finish
-    kernels[key] = pending
-    if hasattr(pending, "future"):
-        pending.future.add_done_callback(failed)
+    with cache.lock:
+        if table.get(key) is not task:
+            # A clear raced with submission. Guard the original callback unless
+            # a later request has already claimed this same FutureKernel.
+            if pending.finalize_compile is finalize:
+                pending.finalize_compile = finish
+            return
+        if pending.kernel is not None:
+            # result() on an already consumed future skips finalize_compile.
+            kernels.setdefault(key, pending.kernel)
+            return
+        pending.finalize_compile = finish
+        table[key] = pending
+    pending.future.add_done_callback(failed)
 
 
 class _Entry:
@@ -245,7 +275,7 @@ class _Entry:
     @staticmethod
     def bind(fn, backend, tail, cache):
         from triton import knobs
-        from triton.runtime.autotuner import _autotuning_kernel
+        from triton.runtime.autotuner import _in_autotune
         from triton.runtime.jit import compute_cache_key
         from .reuse.config import enabled
         reuse = enabled()
@@ -261,7 +291,7 @@ class _Entry:
             """Only the F1 creator gets options for a new auto plan."""
             ordinary = None
 
-            def compile_first(_task):
+            def compile_first(task):
                 nonlocal ordinary
                 cached = kernels.get(key)
                 if cached is not None:
@@ -273,10 +303,10 @@ class _Entry:
                     if warmup and request and (dims := _grid(grid, cache, device)) and _capture_state() is False:
                         options = _prepare_launch(request, dims, bound, spec, True)
                         prepare = partial(_attach, backend, cache, request, options, ordinary, cache.resource)
-                    _defer(result, kernels, key, prepare)
+                    _defer(result, kernels, key, prepare, cache.kernel_cache, task)
                 return result
 
-            base = _once(cache.pending, key, compile_first, publish=False)
+            base = _once(cache.kernel_cache.pending, key, compile_first, publish=False)
             return base, ordinary
 
         def run(args, kwargs, grid, warmup, device, stream):
@@ -294,14 +324,14 @@ class _Entry:
                     plain = kwargs.copy()
                     factor = plain.pop("block_batching_factor")
                     _validate_factor(factor)
-                if factor == 1 or callable(grid) or _autotuning_kernel.get() is fn.fn:
+                if factor == 1 or callable(grid) or _in_autotune.get():
                     request = None
                 elif factor == "auto" and (not automatic or axis == -1 and layout == "auto"):
                     request = auto_default
                 else:
                     request = (factor, axis, layout)
             else:
-                plain, request = _request(kwargs, automatic, _autotuning_kernel.get() is fn.fn, grid, names)
+                plain, request = _request(kwargs, automatic, _in_autotune.get(), grid, names)
             if reuse:
                 from .reuse.bridge import get_handler
                 return get_handler().run(fn, args, plain, grid, warmup, device, stream, backend, tail)
@@ -1056,11 +1086,16 @@ class BatchKernel:
             self.record(dims, self.baseline, "EMPTY_GRID")
             return
         from triton.runtime import driver
-        cores = driver.active.utils.get_aivector_core_num() if self.candidate is not None else None
-        if self.candidate is not None and (type(cores) is not int or cores <= 0 or math.prod(dims) <= cores):
-            choice, why = self.baseline, "SMALL_GRID"
+        from triton.runtime.autotuner import _in_autotune
+        # Cached handles (e.g. libentry) bypass the JIT policy check.
+        if _in_autotune.get():
+            choice, why = self.baseline, "AUTOTUNE"
         else:
-            choice, why = self.select(dims, args, cores, _resources()[1])
+            cores = driver.active.utils.get_aivector_core_num() if self.candidate is not None else None
+            if self.candidate is not None and (type(cores) is not int or cores <= 0 or math.prod(dims) <= cores):
+                choice, why = self.baseline, "SMALL_GRID"
+            else:
+                choice, why = self.select(dims, args, cores, _resources()[1])
         meta = choice.launch_metadata(dims, stream, *args)
         result = choice.run(*dims, stream, choice.function, choice.packed_metadata, meta, enter, exit_hook, *args)
         self.record(dims, choice, why)
@@ -1080,11 +1115,22 @@ class BatchKernel:
         return launch
 
 
-# Compiler admission. Only a classified decline may become a usable F1 result.
+# Candidate compilation is optional. F1 compilation and device submission are not retried.
 class BatchCompileError(RuntimeError):
 
     def __init__(self, message, *, stage="bind"):
+        self.stage = stage
         super().__init__(f"{stage}: {message}")
+
+
+def _compile_failure(error, stage):
+    """Return a bounded, serializable diagnostic without retaining a traceback."""
+    try:
+        diagnostic = str(error)[-2400:]
+    except Exception:
+        diagnostic = type(error).__name__
+    return dict(reason="CANDIDATE_COMPILATION_FAILED", stage=stage, analysis=dict(failure_kind=type(error).__name__,
+                                                                                  diagnostic=diagnostic))
 
 
 @dataclass
@@ -1263,16 +1309,17 @@ def validate_compilation_result(meta, *, loading=False):
 
 
 def vendor_decline(error, report, cv_resources):
-    """Never turn a compiler crash or an unrelated diagnostic into a successful F1."""
+    """Classify resource errors for reporting. Other compiler failures fall back at the candidate boundary."""
     diagnostic = (error.stdout or b"") + b" " + (error.stderr or b"")
     diagnostic = diagnostic.decode(errors="replace").lower()
     if error.returncode != 1 or any(t in diagnostic
                                     for t in ("llvm error", "segmentation fault", "assertion", "internal error",
                                               "verifier failed", "unexpected", "fatal error")):
         return
-    overflow = re.search(r"\b(?:ub|l1|l0[abc]) overflow,\s*requires (\d+) bits while (\d+) bits available", diagnostic)
+    cv = cv_resources and report.get("cv_mode") in ("spatial_concat_v1", "independent_batch_v1")
+    buffers = r"ub|l1|l0[abc]" + (r"|cbuf|c[abc]" if cv else "")
+    overflow = re.search(rf"\b(?:{buffers}) overflow,\s*requires (\d+) bits while (\d+) bits available\b", diagnostic)
     if overflow and int(overflow[1]) > int(overflow[2]):
-        cv = cv_resources and report.get("cv_mode") != "disabled"
         return BatchDecline("CV_TARGET_RESOURCE_REJECTED" if cv else "RESOURCE_LIMIT", "npubin")
 
 
@@ -1373,10 +1420,12 @@ def _compile_job(directory, request):
     try:
         kernel = _compile(src, backend.target, options, env)
     except Exception as error:
-        if not isinstance(error.__cause__, _Rejected):
-            raise
-        decline = error.__cause__.args[0]
-        return dict(selection=selection, reason=decline.reason, stage=decline.stage, analysis=decline.analysis)
+        if isinstance(error.__cause__, _Rejected):
+            decline = error.__cause__.args[0]
+            result = dict(reason=decline.reason, stage=decline.stage, analysis=decline.analysis)
+        else:
+            result = _compile_failure(error, getattr(error, "stage_name", None) or "compile")
+        return dict(result, selection=selection, factor=factor)
     return dict(selection=selection, hash=kernel.hash, factor=factor, axis=options["block_batching_axis"])
 
 
@@ -1408,8 +1457,8 @@ def _submit(directory, request):
     except OSError as error:
         raise BatchCompileError(str(error), stage="spawn") from error
     if result.returncode:
-        raise BatchCompileError(
-            result.stderr.decode(errors="replace")[-2400:] or f"exit {result.returncode}", stage="candidate")
+        detail = result.stderr.decode(errors="replace")[-2200:]
+        raise BatchCompileError(f"worker exit {result.returncode}: {detail}", stage="candidate")
     try:
         reply = json.loads((directory / "result.json").read_text())
     except (OSError, ValueError) as error:
@@ -1479,8 +1528,8 @@ def _resolve(base, request, backend, options, payload, force):
         paths = dict(dir=str(Path(knobs.cache.dir).resolve()), dump_dir=str(Path(knobs.cache.dump_dir).resolve()))
         result = _submit(directory, dict(request, cache=paths, force=force, propagate_env=knobs.propagate_env))
     candidate = _load(base, request, backend, options, result) if "hash" in result else None
-    if candidate is not None or result.get("stage") == "ttir" or (result.get("selection")
-                                                                  or {}).get("selected_factor") == 1:
+    static = result.get("stage") == "ttir" or (result.get("selection") or {}).get("selected_factor") == 1
+    if candidate is not None or (static and result.get("reason") != "CANDIDATE_COMPILATION_FAILED"):
         cache.put(json.dumps(dict(result=result, digest=digest([key, result]))), name, binary=False)
     return result, candidate
 
@@ -1520,28 +1569,33 @@ def prepare(backend, base, ordinary, extra, cache):
         positions.append(slots[name])
         names.append(name)
         types.append(ty)
-    context = _ir_context(backend)
-    mod = src.make_ir(backend.target, ordinary, backend.get_codegen_implementation(ordinary), backend.get_module_map(),
-                      context)
-    payload = ascend.serialize_block_input(mod)
-    scalars = []
-    if extra["block_batching_factor"] == "auto":
-        # JIT arguments stay structured until data-only scalars have been generalized.
-        if isinstance(contract, str):  # Public compile API.
-            contract = json.loads(contract)
-        args = {name: contract["arguments"][name] for name in names if name in contract["arguments"]}
-        contract = dict(contract, arguments=args, argument_order=names)
-        data = ascend.block_data_only_arguments(mod, len(positions))
-        _generalize_data_arguments(args, (names[i] for i in data))
-        scalars = [args.get(name, {}).get("value") for name in names]
-        options["block_auto_contract"] = json.dumps(contract)
+    if isinstance(contract, str) and extra["block_batching_factor"] == "auto":
+        contract = json.loads(contract)  # Validate a public compile request before attempting an optimization.
+    # F1 is already compiled and its identity and the request have been checked. Only the
+    # optional compilation is recoverable, including a crash in the isolated compiler.
     try:
+        context = _ir_context(backend)
+        mod = src.make_ir(backend.target, ordinary, backend.get_codegen_implementation(ordinary),
+                          backend.get_module_map(), context)
+        payload = ascend.serialize_block_input(mod)
+        scalars = []
+        if extra["block_batching_factor"] == "auto":
+            # JIT arguments stay structured until data-only scalars have been generalized.
+            args = {name: contract["arguments"][name] for name in names if name in contract["arguments"]}
+            contract = dict(contract, arguments=args, argument_order=names)
+            data = ascend.block_data_only_arguments(mod, len(positions))
+            _generalize_data_arguments(args, (names[i] for i in data))
+            scalars = [args.get(name, {}).get("value") for name in names]
+            options["block_auto_contract"] = json.dumps(contract)
         inputs = encode(options)
+        request = dict(name=src.name, bytecode=sha256(payload).hexdigest(), env=env, options=inputs, scalars=scalars,
+                       target=vars(backend.target), cv=has_dot(mod), knobs=_compile_knobs())
+        result, candidate = _resolve(base, request, backend, options, payload, knobs.compilation.always_compile)
     except SourceNotSerializable:
         return _F1_ONLY
-    request = dict(name=src.name, bytecode=sha256(payload).hexdigest(), env=env, options=inputs, scalars=scalars,
-                   target=vars(backend.target), cv=has_dot(mod), knobs=_compile_knobs())
-    result, candidate = _resolve(base, request, backend, options, payload, knobs.compilation.always_compile)
+    except Exception as error:
+        stage = error.stage if isinstance(error, BatchCompileError) else "candidate"
+        result, candidate = _compile_failure(error, stage), None
     choice = result.get("selection")
     factor = result.get("factor", extra["block_batching_factor"])
     if factor == "auto":
@@ -1566,6 +1620,8 @@ def prepare(backend, base, ordinary, extra, cache):
         report = dict(
             result.get("analysis") or {}, compile_status="REJECTED", reason=reason, requested_factor=factor,
             applied_factor=1, owner="none")
+        if result.get("stage") is not None:
+            report["stage"] = result["stage"]
     else:
         report = deepcopy(candidate.metadata.block_batching)
         report.update(requested_factor=factor, applied_factor=factor, compile_status="APPLIED")
@@ -1577,8 +1633,10 @@ def compile_bundle(backend, src, options, compile_variant, *, env_vars=None):
     ordinary = {k: v for k, v in options.items() if k not in _OPTIONS}
     cfg = backend.parse_options(dict(options))
     factor = cfg.block_batching_factor
+    from triton.runtime.autotuner import _in_autotune
     base = compile_variant(ordinary)
-    if factor == 1 or factor == "auto" and (not cfg.block_auto_contract or not is_a5_target(backend.target.arch)):
+    if factor == 1 or _in_autotune.get() or (factor == "auto" and
+                                             (not cfg.block_auto_contract or not is_a5_target(backend.target.arch))):
         return base
     extra = {k: v for k, v in options.items() if k in _OPTIONS}
     plan = prepare(backend, base, backend.parse_options(ordinary), extra, None)

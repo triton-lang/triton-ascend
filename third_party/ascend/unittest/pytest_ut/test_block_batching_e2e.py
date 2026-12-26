@@ -460,7 +460,7 @@ class TestVV:
 
     def test_one_binding_across_launch_policies(self, monkeypatch):
         from triton.backends.ascend import block_batching
-        from triton.runtime.autotuner import _autotuning_kernel
+        from triton.runtime.autotuner import _in_autotune
         lookup = _track_keys(pointwise, monkeypatch)
         x = torch.arange(131072, device="npu", dtype=torch.float32)
         out = torch.empty_like(x)
@@ -479,11 +479,15 @@ class TestVV:
 
         monkeypatch.setattr(block_batching, "_prepare_launch", forbidden)
         monkeypatch.setattr(block_batching, "_wait", forbidden)
-        token = _autotuning_kernel.set(pointwise.fn)
+        token = _in_autotune.set(True)
         try:
             assert launch(*args, block_batching_factor=2) is base
+            out.fill_(-123)
+            manual[(256, )](*args)
+            assert manual.last_launch["applied_factor"] == 1
+            torch.testing.assert_close(out, x * 2 + 1, rtol=0, atol=0)
         finally:
-            _autotuning_kernel.reset(token)
+            _in_autotune.reset(token)
         for bad in (True, 0, "2"):
             with pytest.raises(ValueError):
                 launch(*args, block_batching_factor=bad)

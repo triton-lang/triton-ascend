@@ -44,7 +44,7 @@ from torch import Tensor
 import triton
 from triton import knobs
 from triton._C.libtriton import get_cache_invalidating_env_vars
-from triton.runtime.autotuner import Autotuner, Config, _autotune_scope
+from triton.runtime.autotuner import Autotuner, Config, _autotune_scope, _in_autotune
 from triton.runtime.jit import MockTensor, compute_cache_key
 from triton.backends.ascend.utils import (_InternalNPUOptionInt, _remove_deprecated_npu_options,
                                           _RESERVED_NPU_OPTION_NAMES, _multibuffer_mode_to_tuple,
@@ -2228,6 +2228,7 @@ class AutoTilingTuner(Autotuner):
     def run(self, *args, **kwargs):
         configs = getattr(self, "_expanded_user_configs", getattr(self, "user_configs", []))
         self._user_config_diagnostics = _UserConfigDiagnostics(configs) if knobs.autotuning.print and configs else None
+        token = _in_autotune.set(True)
         try:
             return self._run_autotune(args, kwargs)
         except Exception as exc:
@@ -2235,6 +2236,7 @@ class AutoTilingTuner(Autotuner):
                 self._user_config_diagnostics.abort(exc)
             raise
         finally:
+            _in_autotune.reset(token)
             if self._user_config_diagnostics is not None:
                 self._user_config_diagnostics.report()
             self._user_config_diagnostics = None
@@ -2323,8 +2325,7 @@ class AutoTilingTuner(Autotuner):
                 factor = final_kwargs["block_batching_factor"]
                 if factor == "auto" or type(factor) is int and factor > 0:
                     del final_kwargs["block_batching_factor"]
-            with _autotune_scope(self.base_fn):
-                ret = self.fn.run(*args, **final_kwargs)
+            ret = self.fn.run(*args, **final_kwargs)
             if single_config_cache_pending:
                 self.cache[key] = config
                 self._record_user_config(config, "selected", "Only one config remains; executed without benchmarking.")
@@ -2348,8 +2349,7 @@ class AutoTilingTuner(Autotuner):
             # Extract compile options from the current config and forward them
             # to ubtuner as the search starting point.
             compile_opts = config.all_kwargs()
-            with _autotune_scope(self.base_fn):
-                ub_cfg = self.ubtuner.get_best_config(*args, compile_opts=compile_opts, **kwargs)
+            ub_cfg = self.ubtuner.get_best_config(*args, compile_opts=compile_opts, **kwargs)
             if knobs.autotuning.print:
                 print(f"ub_cfg {ub_cfg}")
             if ub_cfg:
@@ -2506,6 +2506,7 @@ class AutoTilingTuner(Autotuner):
         self._cached_compile_failed_configs = cached_configs
         return active_configs, compile_keys
 
+    @_autotune_scope
     def _batch_bench(self, *args, configs, **kwargs):
         from triton.compiler.errors import CompileTimeAssertionFailure, MLIRCompilationError
         from triton.runtime.errors import OutOfResources
@@ -2690,6 +2691,7 @@ class AutoTilingTuner(Autotuner):
             current.update(ub_cfg)
         full_nargs = {**self.nargs, **current}
 
+        @_autotune_scope
         def kernel_call(warmup):
             if config.pre_hook:
                 config.pre_hook(full_nargs)
@@ -2698,7 +2700,7 @@ class AutoTilingTuner(Autotuner):
                 from triton.backends.ascend.reuse.context import exact_request_scope
 
                 current.update({"warmup": warmup})
-                with _autotune_scope(self.base_fn), exact_request_scope():
+                with exact_request_scope():
                     res = self.fn.run(
                         *args,
                         **current,
@@ -2722,6 +2724,7 @@ class AutoTilingTuner(Autotuner):
         kernel_call.target_kernel_name = None
         return kernel_call
 
+    @_autotune_scope
     def warmup(self, *args, **kwargs):
         # refer to triton.runtime.jit.KernelInterface.warmup, and wrap args with MockTensor.wrap_dtype
         args = tuple(map(MockTensor.wrap_dtype, args))
@@ -2735,7 +2738,7 @@ class AutoTilingTuner(Autotuner):
             from triton.backends.ascend.reuse.context import exact_request_scope
 
             compile_options = dict(config.all_kwargs(), **kwargs)
-            with _autotune_scope(self.base_fn), exact_request_scope():
+            with exact_request_scope():
                 return self.fn.warmup(*args, **compile_options)
 
         if self.compile_parallel:

@@ -39,10 +39,12 @@
 #include "mlir/IR/Block.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypes.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/IR/Region.h"
 #include "mlir/IR/Types.h"
 #include "mlir/Support/LLVM.h"
 #include "llvm/ADT/StringMap.h"
+#include "llvm/Support/MathExtras.h"
 
 #include <optional>
 #include <utility>
@@ -371,6 +373,34 @@ void createBufferSync(TLABuilder &self, const py::object &buf_id,
   self.create<Op>(getSyncPipe(builder, pipe),
                   getSyncId(self, buf_id, kMaxBufferId, "bufid"),
                   builder.getBoolAttr(nonblocking));
+}
+
+// Only low bits matter for power-of-two alignment. Bound the walk over
+// shared expressions and conservatively reject unknown producers.
+bool hasLowZeroBits(Value index, unsigned bits, unsigned depth = 6) {
+  if (!bits)
+    return true;
+  // Look through one widening cast per node without spending an
+  // arithmetic step on the extension used for address calculation.
+  if (auto *op = index.getDefiningOp();
+      isa_and_nonnull<arith::ExtUIOp, arith::ExtSIOp>(op))
+    index = op->getOperand(0);
+  llvm::APInt constant;
+  if (matchPattern(index, m_ConstantInt(&constant)))
+    return constant.isZero() || constant.countr_zero() >= bits;
+  if (!depth)
+    return false;
+
+  auto aligned = [&](Value v) { return hasLowZeroBits(v, bits, depth - 1); };
+  if (auto mul = index.getDefiningOp<arith::MulIOp>())
+    return aligned(mul.getLhs()) || aligned(mul.getRhs());
+  if (auto add = index.getDefiningOp<arith::AddIOp>())
+    return aligned(add.getLhs()) && aligned(add.getRhs());
+  if (auto shift = index.getDefiningOp<arith::ShLIOp>())
+    return matchPattern(shift.getRhs(), m_ConstantInt(&constant)) &&
+           constant.uge(bits) &&
+           constant.ult(index.getType().getIntOrFloatBitWidth());
+  return false;
 }
 
 // vload/masked_store indices must be index-typed.
@@ -872,6 +902,14 @@ void init_tla_builder(py::module &&m) {
           },
           py::arg("ptr"), py::arg("indices"), py::arg("lanes"), py::arg("dist"),
           py::arg("pb"))
+      .def(
+          "is_index_aligned",
+          [](TLABuilder &, Value index, unsigned alignment) {
+            return isa<IntegerType>(index.getType()) &&
+                   llvm::isPowerOf2_32(alignment) &&
+                   hasLowZeroBits(index, llvm::Log2_32(alignment));
+          },
+          py::arg("index"), py::arg("alignment"))
       .def(
           "create_simd_vlds",
           [](TLABuilder &self, Value &ptr, std::vector<Value> &indices,

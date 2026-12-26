@@ -101,6 +101,7 @@ def setup_unified_builder(main_builder, ascend_builder):
         # TLA-only helpers; the cann extension does not mount parse_attr.
         'get_scope_entry_block',
         'parse_attr',
+        'is_index_aligned',
         'create_simd_vlds',
         'create_simd_vld2',
         'create_simd_pld',

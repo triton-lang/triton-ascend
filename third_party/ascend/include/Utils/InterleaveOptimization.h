@@ -22,7 +22,7 @@
 
 #pragma once
 
-#include "TritonMemoryAccess/LoadStoreMaskAnalysis.h"
+#include "TritonMemoryAccess/Analysis/MaskAnalysis.h"
 #include "ascend/include/Utils/Utils.h"
 
 #include "triton/Dialect/Triton/IR/Dialect.h"
@@ -69,14 +69,14 @@ enum class IndexMode : int { EVEN_MODE = 0, ODD_MODE = 1 };
 // Gather complete interleaved tiles before extracting their even/odd lanes.
 void optimizeDiscreteDeinterleavedLoads(ModuleOp moduleOp);
 
-LogicalResult
-DeinterleaveStatusOptimization(triton::LoadOp op, Value ptr,
-                               ConversionPatternRewriter &rewriter,
-                               Value writebackDest);
+struct InterleavedLoadView {
+  memref::ReinterpretCastOp view;
+  IndexMode indexMode;
+};
 
-LogicalResult DeinterleaveStatusWithMaskOptimization(
-    triton::LoadOp op, Value ptr, ConversionPatternRewriter &rewriter,
-    MaskState &mstate, Value localMem, Value writebackDest);
+// The caller decides when a widened read is legal.
+FailureOr<InterleavedLoadView>
+expandInterleavedLoadView(Value ptr, Location loc, OpBuilder &builder);
 
 LogicalResult
 InterleaveStatusOptimization(SmallVector<Operation *> materializeVec);

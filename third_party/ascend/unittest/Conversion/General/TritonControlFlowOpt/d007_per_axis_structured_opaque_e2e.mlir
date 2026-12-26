@@ -1,5 +1,5 @@
-// RUN: triton-opt --triton-control-flow-opt %s -verify-each | FileCheck %s --check-prefix=CFO
-// RUN: triton-opt --triton-control-flow-opt --triton-to-unstructure --triton-to-linalg %s -verify-each | FileCheck %s --check-prefix=E2E --implicit-check-not='!tt.ptr' --implicit-check-not=unrealized_conversion_cast --implicit-check-not=PointerDescriptorBoundary --implicit-check-not=PointerDescriptorRebuild --implicit-check-not=PointerDescriptorOffsetForm --implicit-check-not=PointerDescriptorStructuredAxes
+// RUN: triton-opt --triton-control-flow-opt --triton-decompose-pointers %s -verify-each | FileCheck %s --check-prefix=CFO
+// RUN: triton-opt --triton-control-flow-opt --triton-decompose-pointers --triton-memory-access --triton-to-linalg %s -verify-each | FileCheck %s --check-prefix=E2E --implicit-check-not='!tt.ptr' --implicit-check-not=unrealized_conversion_cast --implicit-check-not=PointerDescriptorBoundary --implicit-check-not=PointerDescriptorRebuild --implicit-check-not=PointerDescriptorOffsetForm --implicit-check-not=PointerDescriptorStructuredAxes
 
 module attributes {hacc.target = #hacc.target<"Ascend910B2">} {
   // A rank-1 affine range plus a uniform scalar offset remains one
@@ -114,43 +114,70 @@ module attributes {hacc.target = #hacc.target<"Ascend910B2">} {
 }
 
 // CFO-LABEL: tt.func public @d007_rank1_structured
-// CFO: PointerDescriptorStructuredAxes = array<i32: 1>
-// CFO: PointerDescriptorOffsetForm = "strided_1d"
+// CFO: %[[CHOICE:.*]] = scf.if {{.*}} -> (tensor<4xi64>)
+// CFO: tt.addptr %{{.*}}, %[[CHOICE]]
 // CFO-LABEL: tt.func public @d007_rank1_opaque
-// CFO: PointerDescriptorStructuredAxes = array<i32: 0>
+// CFO: %[[CHOICE:.*]] = scf.if {{.*}} -> (tensor<4xi64>)
+// CFO: arith.extsi %arg3 : tensor<4xi32> to tensor<4xi64>
+// CFO: arith.extsi %arg4 : tensor<4xi32> to tensor<4xi64>
+// CFO: tt.addptr %{{.*}}, %[[CHOICE]]
 // CFO-LABEL: tt.func public @d007_rank2_mixed
-// CFO: PointerDescriptorStructuredAxes = array<i32: 1, 0>
+// CFO: %[[CHOICE:.*]] = scf.if {{.*}} -> (tensor<2x4xi64>)
+// CFO: tt.addptr %{{.*}}, %[[CHOICE]]
 // CFO-LABEL: tt.func public @d007_rank2_mixed_uniform_loop
-// CFO: scf.for
-// CFO-SAME: i32
-// CFO-NOT: scf.yield {{.*}}tensor<2x4xi32>
-// CFO: PointerDescriptorStructuredAxes = array<i32: 1, 0>
+// CFO: scf.for {{.*}} -> (index)
+// CFO: scf.yield {{.*}} : index
+// CFO: arith.addi {{.*}} : tensor<2x4xi64>
 
-// The structured stride enables a contiguous copy followed by extraction of
-// the four even lanes; no scalar loads are needed.
+// One strided copy reads exactly the four requested lanes.
 // E2E-LABEL: func.func @d007_rank1_structured
 // E2E-NOT: memref.load
-// E2E: %[[SOURCE_VIEW:.*]] = memref.reinterpret_cast %{{.*}} to offset: [%{{.*}}], sizes: [8], strides: [1]
-// E2E-SAME: to memref<8xf32, strided<[1], offset: ?>>
-// E2E: %[[COPY_BUFFER:.*]] = memref.alloc() : memref<8xf32>
-// E2E: memref.copy %[[SOURCE_VIEW]], %[[COPY_BUFFER]] : memref<8xf32, strided<[1], offset: ?>> to memref<8xf32>
-// E2E: %[[SOURCE_TENSOR:.*]] = bufferization.to_tensor %[[COPY_BUFFER]]
-// E2E: %[[EVEN_LANES:.*]] = tensor.extract_slice %[[SOURCE_TENSOR]][0] [4] [2] : tensor<8xf32> to tensor<4xf32>
+// E2E: %[[SOURCE_VIEW:.*]] = memref.reinterpret_cast %{{.*}} to offset: [%{{.*}}], sizes: [4], strides: [2]
+// E2E-SAME: to memref<4xf32, strided<[2], offset: ?>>
+// E2E: %[[COPY_BUFFER:.*]] = memref.alloc() : memref<4xf32>
+// E2E: memref.copy %[[SOURCE_VIEW]], %[[COPY_BUFFER]]
+// E2E: %[[LANES:.*]] = bufferization.to_tensor %[[COPY_BUFFER]]
 // E2E-NOT: memref.load
-// E2E: bufferization.materialize_in_destination %[[EVEN_LANES]]
+// E2E: bufferization.materialize_in_destination %[[LANES]]
 // E2E-NOT: memref.load
 // E2E: return
 // E2E-LABEL: func.func @d007_rank1_opaque
 // E2E: memref.load
 // E2E: bufferization.materialize_in_destination
 // E2E: return
-// E2E-LABEL: func.func @d007_rank2_mixed
-// E2E: memref.load
-// E2E: bufferization.materialize_in_destination
-// E2E: return
-// E2E-LABEL: func.func @d007_rank2_mixed_uniform_loop
+// E2E-LABEL: func.func @d007_rank2_mixed(
+// E2E: scf.if %arg4 -> (tensor<2x4xi64>)
+// E2E: scf.yield {{.*}} : tensor<2x4xi64>
+// E2E: } else {
+// E2E: scf.yield {{.*}} : tensor<2x4xi64>
 // E2E: scf.for
-// E2E-SAME: iter_args(%{{.*}} = %{{.*}}) -> (i32)
-// E2E: memref.load
-// E2E: bufferization.materialize_in_destination
+// E2E: scf.for
+// E2E: %[[SRC:.*]] = memref.reinterpret_cast %arg2
+// E2E: %[[V:.*]] = memref.load %[[SRC]]
+// E2E: memref.store %[[V]], %[[TMP:[a-zA-Z0-9_]+]][
+// E2E: %[[DATA:.*]] = bufferization.to_tensor %[[TMP]]
+// E2E: scf.for %[[I:[^ ]+]] =
+// E2E: scf.for %[[J:[^ ]+]] =
+// E2E: %[[VAL:.*]] = tensor.extract %[[DATA]][%[[I]], %[[J]]]
+// E2E: %[[DST:.*]] = memref.reinterpret_cast %arg3
+// E2E: memref.store %[[VAL]], %[[STAGING:[a-zA-Z0-9_]+]][
+// E2E-NEXT: memref.copy %[[STAGING]], %[[DST]]
+// E2E: return
+// E2E-LABEL: func.func @d007_rank2_mixed_uniform_loop(
+// E2E: %[[STEP:.*]] = arith.constant 32 : index
+// E2E: %[[LOOP:.*]] = scf.for {{.*}} iter_args(%[[OFF:[^ ]+]] = {{[^)]+}}) -> (index)
+// E2E: %[[NEXT:.*]] = arith.addi %[[OFF]], %[[STEP]] : index
+// E2E: scf.yield %[[NEXT]] : index
+// E2E: %[[WIDE:.*]] = arith.index_cast %[[LOOP]] : index to i64
+// E2E: linalg.fill ins(%[[WIDE]] : i64)
+// E2E: %[[SRC:.*]] = memref.reinterpret_cast %arg2
+// E2E: %[[V:.*]] = memref.load %[[SRC]]
+// E2E: memref.store %[[V]], %[[TMP:[a-zA-Z0-9_]+]][
+// E2E: %[[DATA:.*]] = bufferization.to_tensor %[[TMP]]
+// E2E: scf.for %[[I:[^ ]+]] =
+// E2E: scf.for %[[J:[^ ]+]] =
+// E2E: %[[VAL:.*]] = tensor.extract %[[DATA]][%[[I]], %[[J]]]
+// E2E: %[[DST:.*]] = memref.reinterpret_cast %arg3
+// E2E: memref.store %[[VAL]], %[[STAGING:[a-zA-Z0-9_]+]][
+// E2E-NEXT: memref.copy %[[STAGING]], %[[DST]]
 // E2E: return

@@ -1,6 +1,4 @@
-// RUN: triton-opt %s --triton-to-unstructure='compile-on-910-95=true compile-mode=simd_simt_template' \
-// RUN:                --triton-to-linalg='compile-on-910-95=true compile-mode=simd_simt_template' --split-input-file \
-// RUN: | FileCheck %s
+// RUN: triton-opt %s '--triton-memory-access=compile-on-910-95=true compile-mode=simd_simt_template' --triton-to-linalg=compile-on-910-95=true --split-input-file | FileCheck %s
 
 // -----
 // The `pid % S` strided block-pointer shape is owned by StridedAxisCoalescing,
@@ -302,6 +300,40 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
     %dst1_base = tt.addptr %arg3, %head : !tt.ptr<f32>, i32
     %dst1 = tt.make_tensor_ptr %dst1_base, [%c8_i64], [%c4_i64], [%c0_i32] {order = array<i32: 0>} : <tensor<8xf32>>
     tt.store %dst1, %value1 : !tt.ptr<tensor<8xf32>>
+    tt.return
+  }
+}
+
+// -----
+
+// A head-dependent advance cannot be shared by all columns of a 2D tile.
+// CHECK-LABEL: module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
+// CHECK-LABEL: func.func @head_dependent_advance
+// CHECK: arith.remsi
+// CHECK-NOT: sizes: [16, 4]
+// CHECK: memref.copy
+module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
+  tt.func public @head_dependent_advance(%src: !tt.ptr<f32>, %dst: !tt.ptr<f32>, %n: index) {
+    %zero = arith.constant 0 : i32
+    %one = arith.constant 1 : i32
+    %four = arith.constant 4 : i32
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %size = arith.constant 128 : i64
+    %stride = arith.constant 4 : i64
+    %pid = tt.get_program_id x : i32
+    %h = arith.remsi %pid, %four : i32
+    %a = tt.addptr %src, %h : !tt.ptr<f32>, i32
+    %p = tt.make_tensor_ptr %a, [%size], [%stride], [%zero] {order = array<i32: 0>} : <tensor<16xf32>>
+    %q = scf.for %i = %c0 to %n step %c1 iter_args(%x = %p) -> !tt.ptr<tensor<16xf32>> {
+      %next = tt.advance %x, [%one] : <tensor<16xf32>>
+      scf.yield %next : !tt.ptr<tensor<16xf32>>
+    }
+    %r = tt.advance %q, [%h] : <tensor<16xf32>>
+    %v = tt.load %r : !tt.ptr<tensor<16xf32>>
+    %b = tt.addptr %dst, %h : !tt.ptr<f32>, i32
+    %out = tt.make_tensor_ptr %b, [%size], [%stride], [%zero] {order = array<i32: 0>} : <tensor<16xf32>>
+    tt.store %out, %v : !tt.ptr<tensor<16xf32>>
     tt.return
   }
 }

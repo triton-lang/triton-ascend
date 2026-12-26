@@ -1,4 +1,4 @@
-// RUN: triton-opt --triton-to-linalg --verify-each --split-input-file %s | FileCheck %s
+// RUN: triton-opt --triton-memory-access --triton-to-linalg --verify-each --split-input-file %s | FileCheck %s
 
 // An i32 parent and coordinate can be subtracted safely in index64. Both
 // accesses must reuse the GM view's clamped origin and agree on tile padding.

@@ -24,11 +24,13 @@
 #include "ascend/include/DynamicCVPipeline/Common/Utils.h"
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
 #include "bishengir/Dialect/Scope/IR/Scope.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "llvm/ADT/DenseMap.h"
-#include "llvm/ADT/DenseSet.h"
 #include "llvm/Support/Debug.h"
 
 static constexpr const char *DEBUG_TYPE = "analyze-scope";
@@ -135,80 +137,112 @@ static bool checkVecScopeMainLoop(ModuleOp module) {
   return hasMainLoop && allMainLoopsSatisfy;
 }
 
-static bool isFixpipeToUB(Operation *op) {
-  auto fixpipeOp = dyn_cast<hivm::FixpipeOp>(op);
-  if (!fixpipeOp)
+// A row copy or scalarized GM store stages a matmul result in UB solely
+// for addressing. Only recognize the direct, single-use writeback chain.
+static bool isStoreOnly(memref::MemorySpaceCastOp view) {
+  if (!view->hasOneUse())
     return false;
-  auto dstType = dyn_cast<MemRefType>(fixpipeOp.getDst().getType());
-  if (!dstType)
+  Operation *user = *view->user_begin();
+  if (auto row = dyn_cast<memref::SubViewOp>(user)) {
+    if (!row->hasOneUse())
+      return false;
+    auto copy = dyn_cast<memref::CopyOp>(*row->user_begin());
+    return copy && copy.getSource() == row &&
+           isa<BlockArgument>(traceMemDef(copy.getTarget()));
+  }
+  auto tensor = dyn_cast<bufferization::ToTensorOp>(user);
+  if (!tensor || !tensor->hasOneUse())
     return false;
-  auto addrSpaceAttr =
-      dyn_cast_or_null<hivm::AddressSpaceAttr>(dstType.getMemorySpace());
-  if (!addrSpaceAttr)
+  auto lane = dyn_cast<tensor::ExtractOp>(*tensor->user_begin());
+  if (!lane || !lane->hasOneUse())
     return false;
-
-  return addrSpaceAttr.getAddressSpace() == hivm::AddressSpace::UB;
+  Value value = lane.getResult();
+  if (auto cast = dyn_cast<arith::TruncFOp>(*value.user_begin())) {
+    if (!cast->hasOneUse())
+      return false;
+    value = cast.getResult();
+  }
+  auto store = dyn_cast<memref::StoreOp>(*value.user_begin());
+  if (!store || store.getValue() != value)
+    return false;
+  Value dst = store.getMemRef();
+  if (isa<BlockArgument>(traceMemDef(dst)))
+    return true;
+  // Lane stores can stage a single element in UB before the GM copy.
+  // A second consumer of that buffer would be a real vector dependency.
+  auto staging = dst.getDefiningOp<memref::AllocOp>();
+  if (!staging || !staging.getType().hasStaticShape() ||
+      staging.getType().getNumElements() != 1 || !dst.hasNUses(2))
+    return false;
+  for (auto *user : dst.getUsers()) {
+    auto copy = dyn_cast<memref::CopyOp>(user);
+    if (copy && copy.getSource() == dst &&
+        copy->getBlock() == store->getBlock() && store->isBeforeInBlock(copy) &&
+        isa<BlockArgument>(traceMemDef(copy.getTarget())))
+      return true;
+  }
+  return false;
 }
 
-// For every main_loop id, gather all for/while ops sharing that id and count
-// the hivm.hir.copy ops and the hivm.hir.fixpipe ops writing to UB within
-// them. Only when ALL main_loop ids have either count equal to zero (every id
-// has only copy or only fixpipe, none has both), the dynamic CV pipeline
-// cannot be applied and we fall back to the original workflow.
-//   - hivm::CopyOp    typically appears in VECTOR scope main_loops
-//   - hivm::FixpipeOp typically appears in CUBE scope main_loops
-// Nested regions inside the main_loop op are also walked, and scf.yield
-// terminators are skipped.
+// Keep the existing pipeline for matmuls reusing a cube result from an
+// enclosing loop. Their cross-loop dependency survives store lowering.
+static bool reusesOuterMatmul(hivm::FixpipeOp fixpipe, Operation *loop) {
+  auto matmul = fixpipe.getSrc().getDefiningOp<linalg::MatmulOp>();
+  if (!matmul)
+    return false;
+  return llvm::any_of(matmul.getDpsInputs(), [&](Value input) {
+    Operation *producer = getSourceThroughCIntermediateOps(input);
+    return isa_and_nonnull<linalg::MatmulOp>(producer) &&
+           !loop->isAncestor(producer);
+  });
+}
+
+static bool isFixpipeToUB(hivm::FixpipeOp fixpipe) {
+  auto dst = dyn_cast<MemRefType>(fixpipe.getDst().getType());
+  if (!dst)
+    return false;
+  auto space =
+      dyn_cast_if_present<hivm::AddressSpaceAttr>(dst.getMemorySpace());
+  return space && space.getAddressSpace() == hivm::AddressSpace::UB;
+}
+
+// The VECTOR and CUBE scopes have separate loops with matching IDs. A
+// pipeline needs at least one such pair with traffic in both directions.
 static bool isMainLoopOnlyCopyOrFixpipe(ModuleOp module) {
-  // main_loop id -> (countCopy, countFixpipe)
-  llvm::DenseMap<int, std::pair<int, int>> idToCounts;
-
-  module.walk([&](Operation *op) -> WalkResult {
-    if (!isa<scf::ForOp, scf::WhileOp>(op)) {
-      return WalkResult::advance();
-    }
-    auto mainLoopAttr = op->getAttrOfType<IntegerAttr>(CVPipeline::kMainLoop);
-    if (!mainLoopAttr) {
-      return WalkResult::advance();
-    }
-
-    int id = mainLoopAttr.getInt();
-    auto &counts = idToCounts[id];
-
-    op->walk([&](mlir::Operation *innerOp) -> WalkResult {
-      // Skip the loop op itself (the walk visits it first)
-      if (innerOp == op) {
-        return WalkResult::advance();
-      }
-      // Skip yield terminators (they are not real ops)
-      if (isa<scf::YieldOp>(innerOp)) {
-        return WalkResult::advance();
-      }
-      if (isa<hivm::CopyOp>(innerOp)) {
-        ++counts.first;
-      } else if (isFixpipeToUB(innerOp)) {
-        ++counts.second;
-      }
-      return WalkResult::advance();
-    });
-
-    return WalkResult::advance();
+  llvm::DenseMap<Attribute, bool> storeOnly;
+  module.walk([&](memref::MemorySpaceCastOp view) {
+    if (auto id = view->getAttr(CVPipeline::kTransferId))
+      storeOnly.try_emplace(id, true).first->second &= isStoreOnly(view);
   });
 
-  // Only trigger fallback when EVERY main_loop id has only copy or only
-  // fixpipe (one count is zero). If at least one id has both copy and
-  // fixpipe ops, the dynamic CV pipeline still be applicable.
-  if (idToCounts.empty()) {
-    return false;
-  }
-
-  for (const auto &entry : idToCounts) {
-    if (entry.second.first != 0 && entry.second.second != 0) {
-      return false;
-    }
-  }
-
-  return true;
+  struct Traffic {
+    bool toCube = false;
+    bool toVector = false;
+  };
+  llvm::DenseMap<IntegerAttr, Traffic> loops;
+  module.walk([&](Operation *loop) {
+    if (!isa<scf::ForOp, scf::WhileOp>(loop))
+      return;
+    auto id = loop->getAttrOfType<IntegerAttr>(CVPipeline::kMainLoop);
+    if (!id)
+      return;
+    auto &traffic = loops[id];
+    loop->walk([&](Operation *op) {
+      if (isa<hivm::CopyOp>(op)) {
+        traffic.toCube = true;
+        return;
+      }
+      auto fixpipe = dyn_cast<hivm::FixpipeOp>(op);
+      if (!fixpipe || !isFixpipeToUB(fixpipe))
+        return;
+      if (!storeOnly.lookup(op->getAttr(CVPipeline::kTransferId)) ||
+          reusesOuterMatmul(fixpipe, loop))
+        traffic.toVector = true;
+    });
+  });
+  return !loops.empty() && llvm::none_of(loops, [](const auto &entry) {
+    return entry.second.toCube && entry.second.toVector;
+  });
 }
 
 static LogicalResult verifyMainLoop(ModuleOp module) {

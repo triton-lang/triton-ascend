@@ -1,4 +1,4 @@
-// RUN: triton-opt --triton-to-linalg --split-input-file %s | FileCheck %s
+// RUN: triton-opt --triton-memory-access --triton-to-linalg --split-input-file %s | FileCheck %s
 
 // CHECK-LABEL: func.func @tensor_descriptor_gather_rows
 // CHECK-NOT: tt.descriptor_gather

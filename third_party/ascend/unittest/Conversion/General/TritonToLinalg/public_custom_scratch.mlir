@@ -1,4 +1,4 @@
-// RUN: triton-opt %s --triton-to-linalg --verify-each | FileCheck %s
+// RUN: triton-opt %s --triton-memory-access --triton-to-linalg --verify-each | FileCheck %s
 
 // The scratch buffer is an address consumer even though it is neither an
 // input nor an output. Its addptr stays pure until the custom op converts.

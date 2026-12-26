@@ -1,8 +1,8 @@
-// RUN: triton-opt -allow-unregistered-dialect --triton-to-linalg="named-ops=True" --split-input-file %s | FileCheck %s
-// RUN: triton-opt --triton-to-unstructure --triton-to-linalg="named-ops=True" %s | FileCheck %s
-// RUN: sed 's/Ascend910B2/Ascend910_9382/' %s | triton-opt --triton-to-unstructure --triton-to-linalg='named-ops=true' | FileCheck %s
-// RUN: sed 's/Ascend910B2/Ascend950PR_9579/' %s | triton-opt --triton-to-unstructure='compile-on-910-95=true' --triton-to-linalg='named-ops=true compile-on-910-95=true' | FileCheck %s
-// RUN: sed 's/Ascend910B2/Ascend960DT_9691/' %s | triton-opt --triton-to-unstructure='compile-on-910-95=true' --triton-to-linalg='named-ops=true compile-on-910-95=true' | FileCheck %s
+// RUN: triton-opt -allow-unregistered-dialect --triton-memory-access --triton-to-linalg=named-ops=True --split-input-file %s | FileCheck %s --check-prefixes=CHECK,LOCK
+// RUN: triton-opt --triton-memory-access --triton-to-linalg=named-ops=True %s | FileCheck %s --check-prefixes=CHECK,LOCK
+// RUN: sed 's/Ascend910B2/Ascend910_9382/' %s | triton-opt --triton-memory-access --triton-to-linalg=named-ops=true | FileCheck %s --check-prefixes=CHECK,LOCK
+// RUN: sed 's/Ascend910B2/Ascend950PR_9579/' %s | triton-opt '--triton-memory-access=compile-on-910-95=true' '--triton-to-linalg=named-ops=true compile-on-910-95=true' | FileCheck %s --check-prefixes=CHECK,REGBASE
+// RUN: sed 's/Ascend910B2/Ascend960DT_9691/' %s | triton-opt '--triton-memory-access=compile-on-910-95=true' '--triton-to-linalg=named-ops=true compile-on-910-95=true' | FileCheck %s --check-prefixes=CHECK,REGBASE
 
 // Unstructured lowering makes the final store an indirect-memory consumer
 // of the shared mask. The two loads and atomic must still use its dynamic
@@ -51,12 +51,13 @@ module attributes {hacc.target = #hacc.target<"Ascend910B2">} {
 
 // CHECK: %[[MASK:.*]] = arith.cmpi slt
 // CHECK: %[[MASK_SIZE:.*]] = arith.index_castui %[[MASK]] : i1 to index
-// CHECK: %[[ATOMIC_PTR:.*]] = memref.reinterpret_cast %{{.*}} to offset: [%{{.*}}], sizes: [1], strides: [1] : memref<?xi32> to memref<1xi32, strided<[1], offset: ?>>
-// CHECK: %[[ATOMIC_VIEW:.*]] = memref.subview %[[ATOMIC_PTR]][0] [%[[MASK_SIZE]]] [1] : memref<1xi32, strided<[1], offset: ?>> to memref<?xi32, strided<[1], offset: ?>>
-// CHECK: %[[ATOMIC_VALUE:.*]] = tensor.extract_slice %{{.*}}[0] [%[[MASK_SIZE]]] [1] : tensor<1xi32> to tensor<?xi32>
-// CHECK: %[[RESULT_VIEW:.*]] = memref.subview %{{.*}}[0] [%[[MASK_SIZE]]] [1] : memref<1xi32> to memref<?xi32, strided<[1]>>
-// CHECK: %[[LOCK:.*]] = hivm.hir.create_sync_block_lock {hivm.sync_block_lock_unordered} : memref<1xi64>
-// CHECK: hivm.hir.sync_block_lock {hivm.sync_block_lock_unordered} lock_var(%[[LOCK]] : memref<1xi64>)
-// CHECK: memref.copy %[[ATOMIC_VIEW]], %[[RESULT_VIEW]] :
-// CHECK: hivm.hir.store ins(%[[ATOMIC_VALUE]] : tensor<?xi32>) outs(%[[ATOMIC_VIEW]] : memref<?xi32, strided<[1], offset: ?>>) {already_sync} atomic = <add>
-// CHECK: hivm.hir.sync_block_unlock {hivm.sync_block_lock_unordered} lock_var(%[[LOCK]] : memref<1xi64>)
+// LOCK: %[[ATOMIC_VALUE:.*]] = tensor.extract_slice %{{.*}}[0] [%[[MASK_SIZE]]] [1] : tensor<1xi32> to tensor<?xi32>
+// LOCK: %[[RESULT_VIEW:.*]] = memref.subview %{{.*}}[0] [%[[MASK_SIZE]]] [1] : memref<1xi32> to memref<?xi32, strided<[1]>>
+// LOCK: %[[LOCK:.*]] = hivm.hir.create_sync_block_lock {hivm.sync_block_lock_unordered} : memref<1xi64>
+// LOCK: hivm.hir.sync_block_lock {hivm.sync_block_lock_unordered} lock_var(%[[LOCK]] : memref<1xi64>)
+// LOCK: memref.copy %[[ATOMIC_VIEW:.*]], %[[RESULT_VIEW]] :
+// LOCK: hivm.hir.store ins(%[[ATOMIC_VALUE]] : tensor<?xi32>) outs(%[[ATOMIC_VIEW]] : memref<?xi32, strided<[1], offset: ?>>) {already_sync} atomic = <add>
+// LOCK: hivm.hir.sync_block_unlock {hivm.sync_block_lock_unordered} lock_var(%[[LOCK]] : memref<1xi64>)
+// REGBASE: %[[MASK8:.*]] = arith.extui %{{.*}} : tensor<1xi1> to tensor<1xi8>
+// REGBASE: %[[OLD:.*]] = hivm.hir.custom {extra_attr = "operate=add", {{.*}}symbol = "__builtin_indirect_atomic"} "__builtin_indirect_atomic" ins(%arg5, %{{[^,]+}}, %{{[^,]+}}, %[[MASK8]] : memref<?xi32>, tensor<1xi64>, tensor<1xi32>, tensor<1xi8>)
+// REGBASE: arith.addi %[[OLD]], %{{.*}} : tensor<1xi32>

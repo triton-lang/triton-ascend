@@ -66,6 +66,18 @@ def block_ptr_if_descriptor_kernel(a, b, out, choose_ptr, descriptor_ptr, BLOCK:
 
 
 @triton.jit
+def checked_stride_pointer_kernel(x, out, choose_ptr, BLOCK: tl.constexpr):
+    p = tl.make_block_ptr(x + 16, (BLOCK, ), (3, ), (0, ), (BLOCK, ), (0, ))
+    if tl.load(choose_ptr) != 0:
+        p = tl.advance(p, (-1, ))
+    else:
+        p = tl.advance(p, (1, ))
+    value = tl.load(p, boundary_check=(0, ), padding_option="zero")
+    tl.store(out + tl.arange(0, BLOCK), value)
+    tl.store(p, value + 1, boundary_check=(0, ))
+
+
+@triton.jit
 def block_ptr_for_descriptor_kernel(a, b, out, scalar_out, steps_ptr, descriptor_ptr, BLOCK: tl.constexpr):
     steps = tl.load(steps_ptr)
     size_a = tl.load(descriptor_ptr)
@@ -279,6 +291,21 @@ def test_block_ptr_if_carries_complete_dynamic_descriptor(choose):
     _assert_output(out, expected)
 
 
+@pytest.mark.parametrize("offset", [-1, 1])
+def test_checked_stride_pointer(offset):
+    # Guard both ends of the descriptor. Compare the padding and all memory
+    # outside the valid lanes, including the holes between strided elements.
+    source = torch.arange(16 + 3 * BLOCK + 16, dtype=torch.float32)
+    x = source.npu()
+    out = torch.empty(BLOCK, dtype=source.dtype, device="npu")
+    checked_stride_pointer_kernel[(1, )](x, out, _device_i32(int(offset < 0)), BLOCK=BLOCK)
+
+    _assert_output(out, _slice(source, 16, BLOCK, 3, offset))
+    start, stop = max(offset, 0), min(offset + BLOCK, BLOCK)
+    source[16 + 3 * start:16 + 3 * stop:3] += 1
+    _assert_output(x, source)
+
+
 @pytest.mark.parametrize("steps", [0, 2, 5])
 def test_block_ptr_for_carries_changing_descriptor_and_ordinary_result(steps):
     a_cpu, b_cpu, a, b = _inputs()
@@ -386,11 +413,11 @@ def test_broadcasted_pointer_rank2_loop(steps):
     expected = source_cpu[rows * row_stride + cols + steps]
     _assert_output(out, expected)
 
-    # Before descriptor propagation, the pointer broadcast becomes an opaque
-    # tensor<8x16xi32> loop carrier even though both axes are affine.
+    # Both axes stay outside the loop. Only the index delta crosses the
+    # backedge, regardless of the source increment width.
     adapter = compiled.asm["ttadapter"]
-    assert not re.search(r"scf\.for[^\n]*-> \(tensor<8x16xi32>\)", adapter)
-    assert re.search(r"scf\.for[^\n]*-> \(i32\)", adapter)
+    assert not re.search(r"scf\.for[^\n]*-> \([^)]*tensor<8x16x", adapter)
+    assert re.search(r"scf\.for[^\n]*-> \(index\)", adapter)
 
 
 @pytest.mark.parametrize("steps", [0, 2, 4])
@@ -426,3 +453,55 @@ def test_scope_tensor_pointer_result(delta):
     scope_tensor_ptr_kernel[(1, )](a, out, _device_i32(delta), n=N, BLOCK=BLOCK)
 
     _assert_output(out, _slice(a_cpu, 0, N, 1, delta))
+
+
+@triton.jit
+def reverse_block_advance_kernel(src, out, offsets_ptr, BLOCK: tl.constexpr):
+    start = tl.load(offsets_ptr)
+    step = tl.load(offsets_ptr + 1)
+    count = tl.load(offsets_ptr + 2)
+    back = tl.load(offsets_ptr + 3)
+    p = tl.make_block_ptr(src, (BLOCK, ), (1, ), (start, ), (BLOCK, ), (0, ))
+    for _ in tl.range(0, count):
+        p = tl.advance(p, (step, ))
+    p = tl.advance(p, (back, ))
+    data = tl.load(p, boundary_check=(0, ), padding_option="zero")
+    tl.store(out + tl.arange(0, BLOCK), data)
+
+
+@pytest.mark.parametrize("start,step,count,back", [
+    (2147483647, 1, 1, -2147483648),
+    (-2147483648, -1, 1, 2147483647),
+    (0, 32, 2, -63),
+    (0, -32, 2, 63),
+])
+def test_reverse_block_advance(start, step, count, back):
+    # The intermediate tile lies outside the parent. Its clipped bounds
+    # cannot serve as the parent bounds for the next advance.
+    source = torch.arange(1, BLOCK + 1, dtype=torch.float32)
+    offsets_ptr = torch.tensor([start, step, count, back], dtype=torch.int32, device="npu")
+    out = torch.empty(BLOCK, dtype=source.dtype, device="npu")
+    reverse_block_advance_kernel[(1, )](source.npu(), out, offsets_ptr, BLOCK=BLOCK)
+    _assert_output(out, _slice(source, 0, BLOCK, 1, start + step * count + back))
+
+
+@triton.jit
+def dynamic_stride_origin_kernel(x, out, origin_ptr, BLOCK: tl.constexpr):
+    origin = tl.load(origin_ptr)
+    p = tl.make_block_ptr(x + 16, (BLOCK, ), (3, ), (origin, ), (BLOCK, ), (0, ))
+    value = tl.load(p, boundary_check=(0, ), padding_option="zero")
+    tl.store(out + tl.arange(0, BLOCK), value)
+    tl.store(p, value + 1, boundary_check=(0, ))
+
+
+@pytest.mark.parametrize("offset", [-1, 1])
+def test_dynamic_stride_origin(offset):
+    source = torch.arange(16 + 3 * BLOCK + 16, dtype=torch.float32)
+    x = source.npu()
+    out = torch.empty(BLOCK, dtype=source.dtype, device="npu")
+    dynamic_stride_origin_kernel[(1, )](x, out, _device_i32(offset), BLOCK=BLOCK)
+
+    _assert_output(out, _slice(source, 16, BLOCK, 3, offset))
+    start, stop = max(offset, 0), min(offset + BLOCK, BLOCK)
+    source[16 + 3 * start:16 + 3 * stop:3] += 1
+    _assert_output(x, source)

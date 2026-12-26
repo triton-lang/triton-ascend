@@ -1,0 +1,180 @@
+/*
+ * Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+ * THE SOFTWARE.
+ */
+
+#include "AccessLoops.h"
+#include "AccessLowering.h"
+#include "MemoryView.h"
+#include "Utils/DebugUtils.h"
+#include "bishengir/Dialect/HACC/Utils/Utils.h"
+#include "mlir/Dialect/Bufferization/IR/Bufferization.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
+
+#include "Utils/Utils.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Arith/Utils/Utils.h"
+#include "mlir/Dialect/Utils/StaticValueUtils.h"
+
+#define DEBUG_TYPE "triton-memory-store"
+
+namespace mlir::triton::memory_access {
+
+// getMemoryBoundary clips each checked axis to the tile. A unit axis thus
+// contains either no element or its complete element at offset zero. Guard the
+// store itself so the backend sees static storage, rather than deriving a
+// buffer capacity from a dynamic 0/1 slice on Ascend950.
+static LogicalResult
+storeWithUnitBoundaryGuard(triton::StoreOp op, Value value, Value pointer,
+                           ArrayRef<OpFoldResult> offsets,
+                           ArrayRef<OpFoldResult> sizes,
+                           ConversionPatternRewriter &rewriter) {
+  if (!hacc::utils::isAscend910_95(op->getParentOfType<ModuleOp>()))
+    return failure();
+  auto type = dyn_cast<RankedTensorType>(value.getType());
+  if (!type || !type.hasStaticShape())
+    return failure();
+
+  SmallVector<OpFoldResult> guardedSizes;
+  for (auto [dim, extent] : llvm::enumerate(type.getShape())) {
+    if (isConstantIntValue(offsets[dim], 0) &&
+        isConstantIntValue(sizes[dim], extent))
+      continue;
+    if (extent != 1)
+      return failure();
+    guardedSizes.push_back(sizes[dim]);
+  }
+  if (guardedSizes.empty())
+    return failure();
+
+  Location loc = op.getLoc();
+  Value one = rewriter.create<arith::ConstantIndexOp>(loc, 1);
+  Value active;
+  for (OpFoldResult size : guardedSizes) {
+    Value length = getValueOrCreateConstantIndexOp(rewriter, loc, size);
+    Value full = rewriter.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq,
+                                                length, one);
+    if (active)
+      full = rewriter.create<arith::AndIOp>(loc, active, full);
+    active = full;
+  }
+  auto guard = rewriter.create<scf::IfOp>(loc, active);
+  {
+    OpBuilder::InsertionGuard insertionGuard(rewriter);
+    rewriter.setInsertionPointToStart(guard.thenBlock());
+    auto store = rewriter.create<bufferization::MaterializeInDestinationOp>(
+        loc, value, pointer);
+    store.setWritable(true);
+  }
+  rewriter.eraseOp(op);
+  return success();
+}
+
+LogicalResult emitBlockStore(triton::StoreOp op,
+                             triton::StoreOp::Adaptor adaptor,
+                             const MemoryPointerInfos &pointerInfos,
+                             const MaskState *rectangle,
+                             ConversionPatternRewriter &rewriter) {
+
+  auto mask = op.getMask();
+  auto loc = op.getLoc();
+  insertDebugNopForMask(mask, rewriter);
+  auto ptr = adaptor.getPtr();
+  auto val = adaptor.getValue();
+
+  auto boundaryCheck = op.getBoundaryCheck();
+  auto resolved = materializeBoundaryCheckedMemoryPointer(
+      op.getPtr(), ptr, boundaryCheck, pointerInfos, rewriter);
+  if (failed(resolved))
+    return rewriter.notifyMatchFailure(
+        op, "unable to materialize the store pointer as a memref");
+  ptr = resolved->view;
+  // 1. boundary size check
+  if (!boundaryCheck.empty()) {
+    auto boundary =
+        getMemoryBoundary(op.getPtr(), boundaryCheck, resolved->clampedAxes,
+                          pointerInfos, rewriter);
+    if (failed(boundary))
+      return rewriter.notifyMatchFailure(op, "missing block boundary facts");
+    if (succeeded(storeWithUnitBoundaryGuard(op, val, ptr, boundary->tileStarts,
+                                             boundary->sizes, rewriter)))
+      return success();
+    auto srcSlice = mlir::ConverterUtils::makeExtractSliceOp(
+        val, boundary->tileStarts, boundary->sizes, loc, rewriter);
+    auto dstSubview = mlir::ConverterUtils::makeSubViewOp(
+        ptr, boundary->gmStarts, boundary->sizes, loc, rewriter);
+    auto storeOp = rewriter.create<bufferization::MaterializeInDestinationOp>(
+        loc, srcSlice, dstSubview);
+    storeOp.setWritable(true);
+    rewriter.eraseOp(op);
+    return success();
+  }
+
+  // 2. Unmasked store
+  if (!mask) {
+    auto storeOp = rewriter.create<bufferization::MaterializeInDestinationOp>(
+        loc, val, ptr);
+    storeOp.setWritable(true);
+    rewriter.eraseOp(op);
+    return success();
+  }
+
+  // 3. Use the already analyzed rectangular mask to bound the store.
+  MaskState mstate;
+  auto isContMask = getAccessRectangle(rectangle, rewriter, mstate);
+
+  if (isContMask.failed()) {
+    return failure();
+  }
+  LLVM_DEBUG({ llvm::dbgs() << *getModuleOpFromOperation(op) << "\n"; });
+  auto srcSlice = mstate.getExtractSlice(val, loc, rewriter);
+  auto dstSubview = mstate.getSubview(ptr, loc, rewriter);
+  auto storeOp = rewriter.create<bufferization::MaterializeInDestinationOp>(
+      loc, srcSlice, dstSubview);
+  storeOp.setWritable(true);
+  rewriter.eraseOp(op);
+  return success();
+}
+
+// On buffer-based targets a short row may start between UB transfer
+// units. Keep the two-dimensional store when its rows are disjoint so
+// the backend sees the full layout instead of separate unaligned rows.
+LogicalResult emitPitchedStore(StoreOp op, StoreOp::Adaptor adaptor,
+                               const AccessFacts &facts, const Access &access,
+                               ConversionPatternRewriter &rw) {
+  Location loc = op.getLoc();
+  int64_t width = access.tile.getDimSize(1);
+  Value stride = getValueOrCreateConstantIndexOp(
+      rw, loc, remapBound(access.info.offsets.axes[0].stride, rw));
+  Value limit = rw.create<arith::ConstantIndexOp>(loc, width);
+  Value disjoint =
+      rw.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sge, stride, limit);
+  auto choice = rw.create<scf::IfOp>(loc, disjoint, true);
+  OpBuilder::InsertionGuard guard(rw);
+  rw.setInsertionPointToStart(choice.elseBlock());
+  if (failed(emitSlices(op, adaptor, facts, access, 1, width, 1,
+                        SliceKind::Vector, rw)))
+    return failure();
+  rw.setInsertionPointToStart(choice.thenBlock());
+  return emitBlockStore(op, adaptor, facts.pointers, access.bounds, rw);
+}
+
+} // namespace mlir::triton::memory_access

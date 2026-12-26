@@ -26,6 +26,76 @@ import triton.language as tl
 
 
 @triton.jit
+def _dot_dynamic_pitch(a, b, out, origin, pitch, TRANSFORM: tl.constexpr):
+    i = tl.arange(0, 32)
+    offsets = i[:, None] * pitch + i[None, :]
+    lhs = tl.load(a + origin + offsets)
+    rhs = tl.load(b + i[:, None] * 32 + i[None, :])
+    if TRANSFORM:
+        lhs = lhs + tl.full((32, 32), 1.0, tl.float16)
+    tl.store(out + i[:, None] * 32 + i[None, :], tl.dot(lhs, rhs))
+
+
+@pytest.mark.parametrize("pitch", [48, 32, 16, 0, -32])
+@pytest.mark.parametrize("transform", [False, True])
+def test_dot_dynamic_pitch(pitch, transform):
+    # Identity multiplication exposes each individual address read by the
+    # matrix load, including overlapping, broadcast and reversed rows.
+    origin = 32 + max(0, -31 * pitch)
+    source = torch.arange(32 * 50, dtype=torch.float16)
+    i = torch.arange(32)
+    expected = source[origin + i[:, None] * pitch + i[None, :]]
+    out = torch.empty((32, 32), dtype=torch.float32, device="npu")
+    if transform:
+        expected = expected + 1
+    _dot_dynamic_pitch[(1, )](source.npu(), torch.eye(32, dtype=torch.float16).npu(), out, origin, pitch, transform)
+    torch.testing.assert_close(out.cpu(), expected.float(), rtol=0, atol=0)
+
+
+@triton.jit
+def _dot_partial_axes(a, b, out, m, n, k, stride):
+    i = tl.arange(0, 16)
+    lhs = tl.load(a + (i[:, None] % m) * 64 + 16 + i[None, :] * stride, i[None, :] < k, other=0.0)
+    rhs = tl.load(b + i[:, None] * n + i[None, :] % n, i[:, None] < k, other=0.0)
+    tl.store(out + i[:, None] * 16 + i[None, :], tl.dot(lhs, rhs))
+
+
+@pytest.mark.parametrize("stride,k", [(1, 11), (2, 16), (-1, 7), (0, 5), (1, 0)])
+def test_dot_partial_axes(stride, k):
+    # M and N wrap within the tile. The K tail must contribute zero on
+    # both inputs regardless of the runtime K stride.
+    m, n = 5, 7
+    a = (torch.arange(m * 64) % 7 - 3).half().reshape(m, 64)
+    b = (torch.arange(16 * n) % 11 - 5).half().reshape(16, n)
+    i = torch.arange(16)
+    lhs = a[i[:, None] % m, 16 + torch.arange(k)[None, :] * stride]
+    rhs = b[:k, i % n]
+    out = torch.empty((16, 16), dtype=torch.float32, device="npu")
+    _dot_partial_axes[(1, )](a.npu(), b.npu(), out, m, n, k, stride)
+    torch.testing.assert_close(out.cpu(), lhs.float() @ rhs.float(), rtol=0, atol=0)
+
+
+@triton.jit
+def _short_row_store(out, origin, pitch, cols):
+    row = tl.arange(0, 16)[:, None]
+    col = tl.arange(0, 4)[None, :]
+    tl.store(out + origin + row * pitch + col, row * 4 + col, col < cols)
+
+
+@pytest.mark.parametrize("pitch,cols", [(8, 3), (4, 4), (2, 2), (-8, 3), (0, 0)])
+def test_short_row_store(pitch, cols):
+    # A short pitch can still leave the active part of every row disjoint.
+    origin = 16 + max(0, -15 * pitch)
+    expected = torch.full((160, ), -1, dtype=torch.int32)
+    out = expected.npu()
+    row = torch.arange(16)[:, None]
+    col = torch.arange(cols)[None, :]
+    expected[origin + row * pitch + col] = (row * 4 + col).int()
+    _short_row_store[(1, )](out, origin, pitch, cols)
+    torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
+
+@triton.jit
 def _mixed_axis_bounds(input_ptr, output_ptr, rows, lower, upper, TENSOR_OTHER: tl.constexpr):
     x = tl.arange(0, 3)[:, None]
     r = tl.arange(0, 32)[None, :]
@@ -93,6 +163,29 @@ def test_mixed_axis_reduction_tail(rnumel):
     _mixed_axis_variance[(triton.cdiv(16, 3), )](source.npu(), output, 16, rnumel, 8, 3, 32, multibuffer=False)
     torch.npu.synchronize()
     torch.testing.assert_close(output.cpu(), expected, rtol=1e-5, atol=1e-5)
+
+
+@triton.jit
+def _small_indirect_store(indices_ptr, output_ptr, count, BLOCK: tl.constexpr):
+    lane = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    active = lane < count
+    index = tl.load(indices_ptr + lane, active, other=0)
+    tl.store(output_ptr + index, lane + 1, active)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32, torch.int32, torch.uint8])
+def test_small_indirect_store_shared_cache_line(dtype):
+    # Six programs update adjacent lanes in one cache line. Runtime indices
+    # force the exact lane path; the final program has two inactive lanes.
+    count = 16
+    indices = torch.arange(count, dtype=torch.int32, device="npu")
+    expected = torch.full((32, ), 255, dtype=dtype)
+    expected[:count] = torch.arange(1, count + 1).to(dtype)
+    for _ in range(3):
+        output = torch.full((32, ), 255, dtype=dtype, device="npu")
+        _small_indirect_store[(triton.cdiv(count, 3), )](indices, output, count, BLOCK=3)
+        torch.npu.synchronize()
+        torch.testing.assert_close(output.cpu(), expected, rtol=0, atol=0)
 
 
 @triton.jit

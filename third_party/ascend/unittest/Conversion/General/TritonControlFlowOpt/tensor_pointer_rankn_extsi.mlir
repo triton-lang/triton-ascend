@@ -1,4 +1,4 @@
-// RUN: triton-opt --triton-control-flow-opt %s -verify-each | FileCheck %s --check-prefix=CFO
+// RUN: triton-opt --triton-control-flow-opt --triton-decompose-pointers %s -verify-each | FileCheck %s --check-prefix=CFO
 
 module attributes {hacc.target = #hacc.target<"Ascend910B2">} {
   tt.func public @tensor_pointer_rankn_extsi(
@@ -29,5 +29,11 @@ module attributes {hacc.target = #hacc.target<"Ascend910B2">} {
 }
 
 // CFO-LABEL: tt.func public @tensor_pointer_rankn_extsi
-// CFO:       scf.for {{.*}}iter_args({{.*}}) -> (i64)
-// CFO:       PointerDescriptorStructuredAxes = array<i32: 1, 1>
+// CFO:       %[[WIDE:.*]] = arith.extsi {{.*}} : tensor<1x4xi32> to tensor<1x4xi64>
+// CFO:       %[[INITIAL:.*]] = tt.broadcast %[[WIDE]]
+// CFO:       %[[LOOP:.*]] = scf.for {{.*}}iter_args({{.*}}) -> (index)
+// CFO:       scf.yield {{.*}} : index
+// CFO:       %[[D:.*]] = arith.index_cast %[[LOOP]] : index to i64
+// CFO:       %[[INC:.*]] = tt.splat %[[D]]
+// CFO:       %[[ALL:.*]] = arith.addi %[[INITIAL]], %[[INC]]
+// CFO:       tt.addptr %{{.*}}, %[[ALL]]

@@ -1,7 +1,9 @@
-// RUN: triton-opt %s --triton-to-unstructure --bubble-up-operation --triton-to-linalg --canonicalize --cse --verify-each | FileCheck %s --implicit-check-not='!tt.ptr' --implicit-check-not=unrealized_conversion_cast
+// RUN: triton-opt %s --triton-memory-access --bubble-up-operation --triton-to-linalg --canonicalize --cse --verify-each | FileCheck %s --check-prefixes=CHECK,BUFFER,SIMD --implicit-check-not='!tt.ptr' --implicit-check-not=unrealized_conversion_cast
+// RUN: triton-opt %s '--triton-memory-access=compile-on-910-95=true compile-mode=simd' --bubble-up-operation --triton-to-linalg=compile-on-910-95=true --canonicalize --cse --verify-each | FileCheck %s --check-prefixes=CHECK,REGBASE,SIMD
+// RUN: triton-opt %s '--triton-memory-access=compile-on-910-95=true compile-mode=simd_simt_template' --bubble-up-operation --triton-to-linalg=compile-on-910-95=true --canonicalize --cse --verify-each | FileCheck %s --check-prefixes=CHECK,REGBASE,TEMPLATE
 
 // Both load paths must use the memref materialized from public pointer facts.
-// A stride-2 source becomes a contiguous wide load followed by lane extraction.
+// Adjacent complementary reads cover the entire widened transfer.
 // CHECK-LABEL: func.func @unmasked_pair
 // CHECK: memref.reinterpret_cast {{.*}} to offset: [64], sizes: [32], strides: [1]
 // CHECK: tensor.extract_slice {{.*}}[0] [16] [2]
@@ -29,10 +31,43 @@ module {
     tt.return
   }
 
+  // The shifted pair still covers 32 contiguous elements. The two
+  // outputs select alternating lanes of that one transfer.
+  // CHECK-LABEL: func.func @shifted_pair
+  // CHECK-NOT: scf.for
+  // CHECK: %[[PAIR:.*]] = memref.reinterpret_cast {{.*}} sizes: [32], strides: [1]
+  // CHECK: memref.copy %[[PAIR]], %[[BUF:[a-zA-Z0-9_]+]]
+  // CHECK: %[[BOTH:.*]] = bufferization.to_tensor %[[BUF]]
+  // CHECK: tensor.extract_slice %[[BOTH]][0] [16] [2]
+  // CHECK: tensor.extract_slice %[[BOTH]][1] [16] [2]
+  // CHECK-NOT: scf.for
+  // CHECK: return
+  tt.func public @shifted_pair(%src: !tt.ptr<f32>, %dst: !tt.ptr<f32>, %origin: i32) {
+    %r = tt.make_range {start = 0 : i32, end = 16 : i32} : tensor<16xi32>
+    %two = arith.constant dense<2> : tensor<16xi32>
+    %one = arith.constant dense<1> : tensor<16xi32>
+    %half = arith.constant dense<16> : tensor<16xi32>
+    %base = tt.splat %origin : i32 -> tensor<16xi32>
+    %i = arith.addi %base, %r : tensor<16xi32>
+    %step = arith.muli %i, %two : tensor<16xi32>
+    %s = tt.splat %src : !tt.ptr<f32> -> tensor<16x!tt.ptr<f32>>
+    %d = tt.splat %dst : !tt.ptr<f32> -> tensor<16x!tt.ptr<f32>>
+    %even = tt.addptr %s, %step : tensor<16x!tt.ptr<f32>>, tensor<16xi32>
+    %odd = tt.addptr %even, %one : tensor<16x!tt.ptr<f32>>, tensor<16xi32>
+    %x = tt.load %even : tensor<16x!tt.ptr<f32>>
+    %y = tt.load %odd : tensor<16x!tt.ptr<f32>>
+    %out0 = tt.addptr %d, %i : tensor<16x!tt.ptr<f32>>, tensor<16xi32>
+    %out1 = tt.addptr %out0, %half : tensor<16x!tt.ptr<f32>>, tensor<16xi32>
+    tt.store %out0, %x : tensor<16x!tt.ptr<f32>>
+    tt.store %out1, %y : tensor<16x!tt.ptr<f32>>
+    tt.return
+  }
+
   // The mask limits rows while covering the entire interleaved last axis.
   // CHECK-LABEL: func.func @masked_odd_rows
-  // CHECK: memref.reinterpret_cast {{.*}} to offset: [0], sizes: [4, 16], strides: [16, 1]
-  // CHECK: tensor.extract_slice {{.*}}[0, 1] [4, 8] [1, 2]
+  // CHECK: %[[ODD:.*]] = memref.reinterpret_cast {{.*}} to offset: [1], sizes: [4, 8], strides: [16, 2]
+  // CHECK: %[[SRC:.*]] = memref.subview %[[ODD]][0, 0] [%{{.*}}, 8]
+  // CHECK: memref.copy %[[SRC]]
   // CHECK: return
   tt.func public @masked_odd_rows(%src: !tt.ptr<f32>, %dst: !tt.ptr<f32>, %n: i32) {
     %r = tt.make_range {start = 0 : i32, end = 4 : i32} : tensor<4xi32>
@@ -62,17 +97,27 @@ module {
     tt.return
   }
 
-  // Gathered rows still need buffer writeback. Complementary loads should
-  // share one gathered wide tile and extract their lanes after the row loop.
+  // A data-dependent row base still allows one contiguous read per row
+  // when both complementary loads are present.
   // CHECK-LABEL: func.func @discrete_pair
-  // CHECK: scf.for
-  // CHECK: ExtractedLoadOrStore
-  // CHECK-NOT: ExtractedLoadOrStore
-  // CHECK: tensor.extract_slice {{.*}}[0, 0] [4, 8] [1, 2]
-  // CHECK-NOT: ExtractedLoadOrStore
-  // CHECK: tensor.extract_slice {{.*}}[0, 1] [4, 8] [1, 2]
-  // CHECK-NOT: ExtractedLoadOrStore
-  // CHECK: return
+  // CHECK: %[[IDS:.*]] = bufferization.to_tensor {{.*}} : memref<4xi32>
+  // CHECK: %[[TILE:.*]] = memref.alloc() : memref<4x16xf32>
+  // CHECK: scf.for %[[R:.*]] = %c0 to %c4 step %c1
+  // CHECK: %[[ROW_DST:.*]] = memref.subview %[[TILE]][%[[R]], 0] [1, 16]
+  // CHECK: %[[ROW:.*]] = tensor.extract %[[IDS]][%[[R]]]
+  // CHECK: %[[ROWOFF:.*]] = arith.muli %[[ROW]], %c24_i32 : i32
+  // CHECK: %[[OFF:.*]] = arith.index_cast %[[ROWOFF]] : i32 to index
+  // CHECK: %[[SRC:.*]] = memref.reinterpret_cast %arg3 to offset: [%[[OFF]]], sizes: [16], strides: [1]
+  // CHECK: memref.copy %[[SRC]], %[[ROW_DST]]
+  // BUFFER-NEXT: } {ExtractedLoadOrStore}
+  // REGBASE-NEXT: } {ExtractedLoadOrStore, hivm.parallel_loop}
+  // CHECK: %[[BOTH:.*]] = bufferization.to_tensor %[[TILE]]
+  // CHECK: %[[EVEN_TILE:.*]] = tensor.extract_slice %[[BOTH]][0, 0] [4, 8] [1, 2]
+  // CHECK: %[[ODD_TILE:.*]] = tensor.extract_slice %[[BOTH]][0, 1] [4, 8] [1, 2]
+  // CHECK: %[[EVEN_DST:.*]] = memref.reinterpret_cast %arg4 to offset: [0], sizes: [4, 8], strides: [16, 1]
+  // CHECK: %[[ODD_DST:.*]] = memref.reinterpret_cast %arg4 to offset: [8], sizes: [4, 8], strides: [16, 1]
+  // CHECK: bufferization.materialize_in_destination %[[EVEN_TILE]] in writable %[[EVEN_DST]]
+  // CHECK: bufferization.materialize_in_destination %[[ODD_TILE]] in writable %[[ODD_DST]]
   tt.func public @discrete_pair(%indices: !tt.ptr<i32>, %src: !tt.ptr<f32>, %dst: !tt.ptr<f32>) {
     %r = tt.make_range {start = 0 : i32, end = 4 : i32} : tensor<4xi32>
     %c = tt.make_range {start = 0 : i32, end = 8 : i32} : tensor<8xi32>
@@ -108,5 +153,31 @@ module {
     tt.store %out0, %x : tensor<4x8x!tt.ptr<f32>>
     tt.store %out1, %y : tensor<4x8x!tt.ptr<f32>>
     tt.return
+  }
+
+  // The two loads cover only 16 bytes per row. Keep the indirect reads
+  // when the widened destination rows would share a UB block.
+  // CHECK-LABEL: func.func @short_pair
+  // SIMD: } {ExtractedLoadOrStore}
+  // TEMPLATE-NOT: scf.for
+  // TEMPLATE-COUNT-2: call @triton_indirect_load
+  // CHECK-NOT: hivm.parallel_loop
+  // CHECK: return
+  tt.func public @short_pair(%src: !tt.ptr<f32>, %idx: tensor<4xi32>) -> (tensor<4x2xf32>, tensor<4x2xf32>) {
+    %c = tt.make_range {start = 0 : i32, end = 2 : i32} : tensor<2xi32>
+    %two = arith.constant dense<2> : tensor<2xi32>
+    %col = arith.muli %c, %two : tensor<2xi32>
+    %cols = tt.expand_dims %col {axis = 0 : i32} : tensor<2xi32> -> tensor<1x2xi32>
+    %one = arith.constant dense<1> : tensor<4x2xi32>
+    %r = tt.expand_dims %idx {axis = 1 : i32} : tensor<4xi32> -> tensor<4x1xi32>
+    %rows = tt.broadcast %r : tensor<4x1xi32> -> tensor<4x2xi32>
+    %steps = tt.broadcast %cols : tensor<1x2xi32> -> tensor<4x2xi32>
+    %offset = arith.addi %rows, %steps : tensor<4x2xi32>
+    %base = tt.splat %src : !tt.ptr<f32> -> tensor<4x2x!tt.ptr<f32>>
+    %even = tt.addptr %base, %offset : tensor<4x2x!tt.ptr<f32>>, tensor<4x2xi32>
+    %odd = tt.addptr %even, %one : tensor<4x2x!tt.ptr<f32>>, tensor<4x2xi32>
+    %x = tt.load %even : tensor<4x2x!tt.ptr<f32>>
+    %y = tt.load %odd : tensor<4x2x!tt.ptr<f32>>
+    tt.return %x, %y : tensor<4x2xf32>, tensor<4x2xf32>
   }
 }

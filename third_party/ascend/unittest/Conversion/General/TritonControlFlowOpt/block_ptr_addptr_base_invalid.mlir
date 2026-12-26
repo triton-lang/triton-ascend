@@ -1,4 +1,4 @@
-// RUN: triton-opt --triton-control-flow-opt %s | FileCheck %s
+// RUN: triton-opt --triton-control-flow-opt --triton-decompose-pointers %s | FileCheck %s
 
 module {
   tt.func public @direct_addptr_base(%base: !tt.ptr<f32>) {

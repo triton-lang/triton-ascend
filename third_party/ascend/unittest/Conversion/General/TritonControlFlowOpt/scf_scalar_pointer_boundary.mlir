@@ -1,4 +1,4 @@
-// RUN: triton-opt --triton-control-flow-opt --split-input-file %s | FileCheck %s
+// RUN: triton-opt --triton-control-flow-opt --triton-decompose-pointers --split-input-file %s | FileCheck %s
 
 module {
   tt.func public @scalar_pointer_scf_iter_arg_not_decoupled(%base: !tt.ptr<f32>) -> !tt.ptr<f32> {

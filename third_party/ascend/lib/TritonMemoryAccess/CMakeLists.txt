@@ -1,5 +1,5 @@
 add_triton_library(TritonMemoryAccessCore
-  OpFoldResultUtils.cpp
+  Utils/OpFoldResultUtils.cpp
 
   LINK_LIBS PUBLIC
   MLIRArithDialect
@@ -9,7 +9,8 @@ add_triton_library(TritonMemoryAccessCore
 )
 
 add_triton_library(TritonMemoryAccessAnalysis
-  MaskAnalysis.cpp
+  Analysis/MaskAnalysis.cpp
+  Analysis/AccessLayout.cpp
 
   LINK_LIBS PUBLIC
   MLIRArithDialect
@@ -22,16 +23,20 @@ add_triton_library(TritonMemoryAccessAnalysis
   MLIRTransforms
   TritonIR
   TritonMemoryAccessCore
+  TritonPtrAnalysis
 )
 
 # Consumer-independent numerical analysis for all Triton pointer forms.
 add_triton_library(TritonPtrAnalysis
-  PtrAnalysis.cpp
-  PtrAnalysisInfo.cpp
-  Utils.cpp
+  Analysis/PtrAnalysis.cpp
+  Analysis/PtrAnalysisChanges.cpp
+  Analysis/PtrAnalysisInfo.cpp
+  Utils/PtrAnalysisUtils.cpp
 
   LINK_LIBS PUBLIC
   LLVMCore
+  TritonAscendIR
+  BiShengIRScopeDialect
   MLIRArithDialect
   MLIRIR
   MLIRSCFDialect
@@ -40,4 +45,59 @@ add_triton_library(TritonPtrAnalysis
   MLIRSupport
   TritonIR
   TritonMemoryAccessCore
+)
+
+# Shared by memory lowering, DevicePrint and legacy TLA.
+add_triton_library(TritonMemoryAccessViews
+  Utils/PointerAddress.cpp
+
+  LINK_LIBS PUBLIC
+  TritonPtrAnalysis
+  MLIRTritonNPUUtils
+  BiShengIRHACCUtils
+  BiShengIRHIVMDialect
+)
+
+add_triton_library(TritonMemoryAccess
+  TritonMemoryAccessPass.cpp
+  Preparation/BlockPtrDecompose.cpp
+  Preparation/CanonicalizeExpressions.cpp
+  Preparation/ControlFlowAnalysis.cpp
+  Preparation/ControlFlowRewrite.cpp
+  Preparation/ExpandDescriptors.cpp
+  Preparation/ImplicitPermute.cpp
+  Preparation/MemoryPreparation.cpp
+  Preparation/MemoryShape.cpp
+  Preparation/NormalizeMemoryOps.cpp
+  Preparation/SCFAddressRewrite.cpp
+  Preparation/SimplifyTensorIterArgs.cpp
+  Preparation/TensorPtrDecompose.cpp
+  Conversion/AccessFacts.cpp
+  Conversion/AccessLoops.cpp
+  Conversion/AccessLowering.cpp
+  Conversion/AscendMemoryOpConversion.cpp
+  Conversion/AtomicLowering.cpp
+  Conversion/IndirectAccess.cpp
+  Conversion/LoadLowering.cpp
+  Conversion/MemoryConversion.cpp
+  Conversion/MemoryView.cpp
+  Conversion/PointerConversion.cpp
+  Conversion/StoreLowering.cpp
+  Postprocessing/FinalizeMemoryViews.cpp
+  Postprocessing/OptimizeMemoryCopies.cpp
+
+  DEPENDS
+  TritonMemoryAccessPassIncGen
+  TritonToLinalgConversionPassIncGen
+
+  LINK_LIBS PUBLIC
+  TritonAdapterConversionPatterns
+  TritonControlFlowOpt
+  MLIRLinalgDialect
+  BiShengIRScopeDialect
+  TritonToGraph
+  TritonMemoryAccessViews
+  TritonPtrAnalysis
+  TritonMemoryAccessAnalysis
+  MLIRTritonNPUUtils
 )

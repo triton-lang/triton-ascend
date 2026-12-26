@@ -23,10 +23,10 @@
 #ifndef TRITON_ADAPTER_CONVERSION_TRITONTOLINALG_H
 #define TRITON_ADAPTER_CONVERSION_TRITONTOLINALG_H
 
-#include "TritonToLinalg/MemoryPointer.h"
 #include "ascend/include/Utils/Utils.h"
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
@@ -36,19 +36,14 @@
 #define GEN_PASS_CLASSES
 #include "ascend/include/TritonToLinalg/Passes.h.inc"
 
-extern int nd2nzFlag;
-extern bool compileOn91095Flag;
-extern bool existDotFlag;
-extern mlir::triton::ascend::CompileMode compileModeFlag;
-
 namespace mlir {
 namespace triton {
 
 std::unique_ptr<OperationPass<ModuleOp>> createTritonToLinalgPass();
 
 std::unique_ptr<OperationPass<ModuleOp>>
-createTritonToLinalgPass(bool, bool, bool, bool, bool,
-                         const std::string &compileMode = "simd_simt_template");
+createTritonToLinalgPass(bool globalKernel, bool namedOps,
+                         bool enableNd2nzOnVector, bool compileOn91095);
 
 } // namespace triton
 } // namespace mlir
@@ -66,31 +61,13 @@ public:
 
 class TritonToLinalgPass : public TritonToLinalgBase<TritonToLinalgPass> {
 
-  static auto constexpr LAUNCH_GRID_RANK = getMaxEnumValForProgramIDDim() + 1;
-  static unsigned int constexpr TRITON_PROGRAM_INFO_ARG_COUNT =
-      LAUNCH_GRID_RANK * 2;
-
 private:
-  triton::MemoryPointerInfos pointerInfos;
-
-  // Stage helpers follow the execution order in runOnOperation.
-  LogicalResult initializeTargetOptions();
-  void normalizeMemoryAccessForms(ModuleOp moduleOp);
-  LogicalResult prepareMemoryConversion(ModuleOp moduleOp);
-  LogicalResult convertMemoryAndPointers(ModuleOp moduleOp);
   LogicalResult convertRemainingComputations(ModuleOp moduleOp);
   LogicalResult finalizeLoweredModule(ModuleOp moduleOp, bool hasCubeOps,
                                       bool hasSimtOps);
 
-  LogicalResult finalizePointerCasts(ModuleOp moduleOp);
-  void optimizeInterleavedStores(ModuleOp moduleOp);
-  void addRuntimeWorkspaceArguments(ModuleOp moduleOp);
+  LogicalResult addRuntimeWorkspaceArguments(ModuleOp module);
   void repairUnknownLocations(ModuleOp moduleOp);
-
-  // grid构造 num_programs 3维, program_id 3维
-  // remember 'xxxOp' is usually a Pointer, so that we can change target memory
-  // without giving a reference argument
-  void addProgramInfo(triton::FuncOp func, bool globalKernel);
 
   void convertTTFunc(triton::FuncOp func, const bool existDot,
                      const bool existSIMTOp);
@@ -103,31 +80,19 @@ private:
   void addDynamicLegal(ConversionTarget &target,
                        TritonTypeConverter &tritonTypeConverter);
 
-  void
-  populateTritonToLinalgCanonicalizationPatterns(RewritePatternSet &patterns);
-
   void populateTritonToLinalgConversionPatterns(TypeConverter &typeConverter,
-                                                RewritePatternSet &patterns,
-                                                unsigned int launchGridRank);
-
-  LogicalResult processDescriptorOperations(ModuleOp moduleOp);
-  LogicalResult processPtrBroadcastOperations(ModuleOp moduleOp);
-  LogicalResult processStridedLoadStoreRewriteOperations(ModuleOp moduleOp);
-  LogicalResult processLegalStrideOperations(ModuleOp moduleOp);
+                                                RewritePatternSet &patterns);
 
 public:
   TritonToLinalgPass() = default;
 
   TritonToLinalgPass(bool globalKernel, bool namedOps, bool enableNd2nzOnVector,
-                     bool enableSelectAnalysis, bool compileOn91095,
-                     const std::string &compileMode = "simd_simt_template") {
+                     bool compileOn91095) {
     this->globalKernel = globalKernel;
     this->namedOps = namedOps;
     this->enableNd2nzOnVector = enableNd2nzOnVector;
-    this->enableSelectAnalysis = enableSelectAnalysis;
     this->compileOn91095 = compileOn91095;
-    this->compileMode = compileMode;
-  };
+  }
 
   void getDependentDialects(DialectRegistry &registry) const override;
 

@@ -50,6 +50,41 @@ using namespace hivm;
 using MemDepGraph = std::unique_ptr<CVPipeline::MemoryDependenceGraph>;
 using MemDepGraphT = CVPipeline::MemoryDependenceGraph;
 
+static bool isL1CbufMemRef(Value value) {
+  auto memref = dyn_cast<MemRefType>(value.getType());
+  if (!memref) {
+    return false;
+  }
+  auto space =
+      dyn_cast_or_null<hivm::AddressSpaceAttr>(memref.getMemorySpace());
+  return space && space.getAddressSpace() == hivm::AddressSpace::L1;
+}
+
+static bool hasL1CbufSourceMemSpaceCast(Operation *op) {
+  auto castOp = dyn_cast<memref::MemorySpaceCastOp>(op);
+  return castOp && isL1CbufMemRef(castOp.getSource());
+}
+
+static bool hasCrossCoreCbufMemSpaceCast(Operation *op) {
+  WalkResult result = op->walk([&](Operation *inner) {
+    return hasL1CbufSourceMemSpaceCast(inner) ? WalkResult::interrupt()
+                                              : WalkResult::advance();
+  });
+  return result.wasInterrupted();
+}
+
+static bool hasUnsyncedClonedCrossCoreAccess(ModuleOp module) {
+  WalkResult result = module.walk([&](Operation *op) {
+    if (!op->hasAttr(CVPipeline::kClone) ||
+        !op->hasAttr(CVPipeline::kCrossCoreDeps)) {
+      return WalkResult::advance();
+    }
+    return hasCrossCoreCbufMemSpaceCast(op) ? WalkResult::interrupt()
+                                            : WalkResult::advance();
+  });
+  return result.wasInterrupted();
+}
+
 // Updates uses inside each block to that block's cloned values.
 static LogicalResult
 updateCloneMapping(Operation *op, llvm::DenseMap<Value, Value> &valueMap) {
@@ -612,6 +647,15 @@ void CloneOpsPass::runOnOperation() {
   }
 
   LDBG("after cloneOps:\n" << module);
+
+  // A cloned cross-core buffer access kept no sync handshake, so the clone
+  // would run without the producer/consumer order its original block had.
+  if (hasUnsyncedClonedCrossCoreAccess(module)) {
+    LDBG("Fallback: cloned op keeps a cross-core buffer access without its "
+         "sync handshake.");
+    CVPipeline::setFallbackAttr(module, CVPipeline::ERRCODE_IGNORED);
+    return;
+  }
 
   // Validate no cloned tensor ops remaining in VECTOR main_loop op
   if (failed(validateClonedOpsInVector(module))) {

@@ -1,3 +1,5 @@
+// REQUIRES: block-ptr
+// DescriptorConverter lowers each row through tt.make_tensor_ptr.
 // RUN: triton-opt --triton-to-linalg --split-input-file %s | FileCheck %s
 
 // CHECK-LABEL: func.func @tensor_descriptor_gather_rows

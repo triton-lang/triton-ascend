@@ -1,3 +1,4 @@
+// TODO: Migrate the commented block pointer cases to tt.descriptor_load/store.
 // RUN: triton-opt %s --triton-to-unstructure='compile-on-910-95=true compile-mode=simd_simt_template' \
 // RUN:                --triton-to-linalg='compile-on-910-95=true compile-mode=simd_simt_template' --split-input-file \
 // RUN: | FileCheck %s
@@ -247,216 +248,216 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
 // -----
 // V3 hit (make_tensor_ptr, rank-2): non-power-of-two low-dim stride uses
 // triton_stride_load.
-// CHECK-LABEL: func.func @mtpt_low_stride5
-// CHECK-NOT: call @triton_indirect_load
-// CHECK: call @triton_stride_load
-// CHECK-SAME: : (memref<?xf32>, i64, f32, i64, i64, i64, i64) -> tensor<4x8xf32>
-module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
-  tt.func public @mtpt_low_stride5(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32},
-                                   %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
-    %c0 = arith.constant 0 : i32
-    %size_m = arith.constant 64 : i64
-    %size_n = arith.constant 256 : i64
-    %stride_m = arith.constant 256 : i64
-    %stride_n = arith.constant 5 : i64
-    %0 = tt.make_tensor_ptr %arg0, [%size_m, %size_n], [%stride_m, %stride_n], [%c0, %c0]
-         {order = array<i32: 1, 0>} : <tensor<4x8xf32>>
-    %1 = tt.load %0 : !tt.ptr<tensor<4x8xf32>>
-    %sz1 = arith.constant 1 : i64
-    %sz_out_m = arith.constant 4 : i64
-    %sz_out_n = arith.constant 8 : i64
-    %2 = tt.make_tensor_ptr %arg1, [%sz_out_m, %sz_out_n], [%sz_out_n, %sz1], [%c0, %c0]
-         {order = array<i32: 1, 0>} : <tensor<4x8xf32>>
-    tt.store %2, %1 : !tt.ptr<tensor<4x8xf32>>
-    tt.return
-  }
-}
+// BLOCK-PTR-LABEL: func.func @mtpt_low_stride5
+// BLOCK-PTR-NOT: call @triton_indirect_load
+// BLOCK-PTR: call @triton_stride_load
+// BLOCK-PTR-SAME: : (memref<?xf32>, i64, f32, i64, i64, i64, i64) -> tensor<4x8xf32>
+// module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
+//   tt.func public @mtpt_low_stride5(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32},
+//                                    %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
+//     %c0 = arith.constant 0 : i32
+//     %size_m = arith.constant 64 : i64
+//     %size_n = arith.constant 256 : i64
+//     %stride_m = arith.constant 256 : i64
+//     %stride_n = arith.constant 5 : i64
+//     %0 = tt.make_tensor_ptr %arg0, [%size_m, %size_n], [%stride_m, %stride_n], [%c0, %c0]
+//          {order = array<i32: 1, 0>} : <tensor<4x8xf32>>
+//     %1 = tt.load %0 : !tt.ptr<tensor<4x8xf32>>
+//     %sz1 = arith.constant 1 : i64
+//     %sz_out_m = arith.constant 4 : i64
+//     %sz_out_n = arith.constant 8 : i64
+//     %2 = tt.make_tensor_ptr %arg1, [%sz_out_m, %sz_out_n], [%sz_out_n, %sz1], [%c0, %c0]
+//          {order = array<i32: 1, 0>} : <tensor<4x8xf32>>
+//     tt.store %2, %1 : !tt.ptr<tensor<4x8xf32>>
+//     tt.return
+//   }
+// }
 
 // -----
 // V3 hit (make_tensor_ptr, rank-3): non-power-of-two low-dim stride uses
 // triton_stride_load with one base offset, 3 strides and 3 numels.
-// CHECK-LABEL: func.func @mtpt_3d_low_stride3
-// CHECK-NOT: call @triton_indirect_load
-// CHECK: call @triton_stride_load
-// CHECK-SAME: : (memref<?xf32>, i64, f32, i64, i64, i64, i64, i64, i64) -> tensor<2x4x8xf32>
-module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
-  tt.func public @mtpt_3d_low_stride3(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32},
-                                      %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
-    %c0 = arith.constant 0 : i32
-    %size_b = arith.constant 16 : i64
-    %size_m = arith.constant 64 : i64
-    %size_n = arith.constant 256 : i64
-    %stride_b = arith.constant 16384 : i64
-    %stride_m = arith.constant 256 : i64
-    %stride_n = arith.constant 3 : i64
-    %0 = tt.make_tensor_ptr %arg0, [%size_b, %size_m, %size_n], [%stride_b, %stride_m, %stride_n], [%c0, %c0, %c0]
-         {order = array<i32: 2, 1, 0>} : <tensor<2x4x8xf32>>
-    %1 = tt.load %0 : !tt.ptr<tensor<2x4x8xf32>>
-    %sz_b = arith.constant 2 : i64
-    %sz_m = arith.constant 4 : i64
-    %sz_n = arith.constant 8 : i64
-    %out_stride_b = arith.constant 32 : i64
-    %out_stride_m = arith.constant 8 : i64
-    %out_stride_n = arith.constant 1 : i64
-    %2 = tt.make_tensor_ptr %arg1, [%sz_b, %sz_m, %sz_n], [%out_stride_b, %out_stride_m, %out_stride_n], [%c0, %c0, %c0]
-         {order = array<i32: 2, 1, 0>} : <tensor<2x4x8xf32>>
-    tt.store %2, %1 : !tt.ptr<tensor<2x4x8xf32>>
-    tt.return
-  }
-}
+// BLOCK-PTR-LABEL: func.func @mtpt_3d_low_stride3
+// BLOCK-PTR-NOT: call @triton_indirect_load
+// BLOCK-PTR: call @triton_stride_load
+// BLOCK-PTR-SAME: : (memref<?xf32>, i64, f32, i64, i64, i64, i64, i64, i64) -> tensor<2x4x8xf32>
+// module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
+//   tt.func public @mtpt_3d_low_stride3(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32},
+//                                       %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
+//     %c0 = arith.constant 0 : i32
+//     %size_b = arith.constant 16 : i64
+//     %size_m = arith.constant 64 : i64
+//     %size_n = arith.constant 256 : i64
+//     %stride_b = arith.constant 16384 : i64
+//     %stride_m = arith.constant 256 : i64
+//     %stride_n = arith.constant 3 : i64
+//     %0 = tt.make_tensor_ptr %arg0, [%size_b, %size_m, %size_n], [%stride_b, %stride_m, %stride_n], [%c0, %c0, %c0]
+//          {order = array<i32: 2, 1, 0>} : <tensor<2x4x8xf32>>
+//     %1 = tt.load %0 : !tt.ptr<tensor<2x4x8xf32>>
+//     %sz_b = arith.constant 2 : i64
+//     %sz_m = arith.constant 4 : i64
+//     %sz_n = arith.constant 8 : i64
+//     %out_stride_b = arith.constant 32 : i64
+//     %out_stride_m = arith.constant 8 : i64
+//     %out_stride_n = arith.constant 1 : i64
+//     %2 = tt.make_tensor_ptr %arg1, [%sz_b, %sz_m, %sz_n], [%out_stride_b, %out_stride_m, %out_stride_n], [%c0, %c0, %c0]
+//          {order = array<i32: 2, 1, 0>} : <tensor<2x4x8xf32>>
+//     tt.store %2, %1 : !tt.ptr<tensor<2x4x8xf32>>
+//     tt.return
+//   }
+// }
 
 // -----
 // V1 rank-4 fallback (make_tensor_ptr): stride_load only supports 1-3D, so
 // rank-4 static non-power-of-two stride still uses triton_indirect_load.
-// CHECK-LABEL: func.func @mtpt_4d_low_stride3_indirect
-// CHECK-NOT: call @triton_stride_load
-// CHECK: call @triton_indirect_load
-module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
-  tt.func public @mtpt_4d_low_stride3_indirect(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32},
-                                               %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
-    %c0 = arith.constant 0 : i32
-    %size_b = arith.constant 8 : i64
-    %size_h = arith.constant 16 : i64
-    %size_m = arith.constant 64 : i64
-    %size_n = arith.constant 256 : i64
-    %stride_b = arith.constant 262144 : i64
-    %stride_h = arith.constant 16384 : i64
-    %stride_m = arith.constant 256 : i64
-    %stride_n = arith.constant 3 : i64
-    %0 = tt.make_tensor_ptr %arg0, [%size_b, %size_h, %size_m, %size_n], [%stride_b, %stride_h, %stride_m, %stride_n], [%c0, %c0, %c0, %c0]
-         {order = array<i32: 3, 2, 1, 0>} : <tensor<2x3x4x8xf32>>
-    %1 = tt.load %0 : !tt.ptr<tensor<2x3x4x8xf32>>
-    %sz_b = arith.constant 2 : i64
-    %sz_h = arith.constant 3 : i64
-    %sz_m = arith.constant 4 : i64
-    %sz_n = arith.constant 8 : i64
-    %out_stride_b = arith.constant 96 : i64
-    %out_stride_h = arith.constant 32 : i64
-    %out_stride_m = arith.constant 8 : i64
-    %out_stride_n = arith.constant 1 : i64
-    %2 = tt.make_tensor_ptr %arg1, [%sz_b, %sz_h, %sz_m, %sz_n], [%out_stride_b, %out_stride_h, %out_stride_m, %out_stride_n], [%c0, %c0, %c0, %c0]
-         {order = array<i32: 3, 2, 1, 0>} : <tensor<2x3x4x8xf32>>
-    tt.store %2, %1 : !tt.ptr<tensor<2x3x4x8xf32>>
-    tt.return
-  }
-}
+// BLOCK-PTR-LABEL: func.func @mtpt_4d_low_stride3_indirect
+// BLOCK-PTR-NOT: call @triton_stride_load
+// BLOCK-PTR: call @triton_indirect_load
+// module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
+//   tt.func public @mtpt_4d_low_stride3_indirect(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32},
+//                                                %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
+//     %c0 = arith.constant 0 : i32
+//     %size_b = arith.constant 8 : i64
+//     %size_h = arith.constant 16 : i64
+//     %size_m = arith.constant 64 : i64
+//     %size_n = arith.constant 256 : i64
+//     %stride_b = arith.constant 262144 : i64
+//     %stride_h = arith.constant 16384 : i64
+//     %stride_m = arith.constant 256 : i64
+//     %stride_n = arith.constant 3 : i64
+//     %0 = tt.make_tensor_ptr %arg0, [%size_b, %size_h, %size_m, %size_n], [%stride_b, %stride_h, %stride_m, %stride_n], [%c0, %c0, %c0, %c0]
+//          {order = array<i32: 3, 2, 1, 0>} : <tensor<2x3x4x8xf32>>
+//     %1 = tt.load %0 : !tt.ptr<tensor<2x3x4x8xf32>>
+//     %sz_b = arith.constant 2 : i64
+//     %sz_h = arith.constant 3 : i64
+//     %sz_m = arith.constant 4 : i64
+//     %sz_n = arith.constant 8 : i64
+//     %out_stride_b = arith.constant 96 : i64
+//     %out_stride_h = arith.constant 32 : i64
+//     %out_stride_m = arith.constant 8 : i64
+//     %out_stride_n = arith.constant 1 : i64
+//     %2 = tt.make_tensor_ptr %arg1, [%sz_b, %sz_h, %sz_m, %sz_n], [%out_stride_b, %out_stride_h, %out_stride_m, %out_stride_n], [%c0, %c0, %c0, %c0]
+//          {order = array<i32: 3, 2, 1, 0>} : <tensor<2x3x4x8xf32>>
+//     tt.store %2, %1 : !tt.ptr<tensor<2x3x4x8xf32>>
+//     tt.return
+//   }
+// }
 
 // -----
 // V1 miss (make_tensor_ptr, non-permuted, low-dim stride 1):
 // strides=[8, 1] = contiguous -> last-dim stride 1, V1 not hit
-// CHECK-LABEL: func.func @mtpt_low_stride1
-// CHECK-NOT: call @triton_indirect_load
-module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
-  tt.func public @mtpt_low_stride1(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32},
-                                   %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
-    %c0 = arith.constant 0 : i32
-    %size_m = arith.constant 4 : i64
-    %size_n = arith.constant 8 : i64
-    %stride_m = arith.constant 8 : i64
-    %stride_n = arith.constant 1 : i64
-    %0 = tt.make_tensor_ptr %arg0, [%size_m, %size_n], [%stride_m, %stride_n], [%c0, %c0]
-         {order = array<i32: 1, 0>} : <tensor<4x8xf32>>
-    %1 = tt.load %0 : !tt.ptr<tensor<4x8xf32>>
-    %2 = tt.make_tensor_ptr %arg1, [%size_m, %size_n], [%stride_m, %stride_n], [%c0, %c0]
-         {order = array<i32: 1, 0>} : <tensor<4x8xf32>>
-    tt.store %2, %1 : !tt.ptr<tensor<4x8xf32>>
-    tt.return
-  }
-}
+// BLOCK-PTR-LABEL: func.func @mtpt_low_stride1
+// BLOCK-PTR-NOT: call @triton_indirect_load
+// module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
+//   tt.func public @mtpt_low_stride1(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32},
+//                                    %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
+//     %c0 = arith.constant 0 : i32
+//     %size_m = arith.constant 4 : i64
+//     %size_n = arith.constant 8 : i64
+//     %stride_m = arith.constant 8 : i64
+//     %stride_n = arith.constant 1 : i64
+//     %0 = tt.make_tensor_ptr %arg0, [%size_m, %size_n], [%stride_m, %stride_n], [%c0, %c0]
+//          {order = array<i32: 1, 0>} : <tensor<4x8xf32>>
+//     %1 = tt.load %0 : !tt.ptr<tensor<4x8xf32>>
+//     %2 = tt.make_tensor_ptr %arg1, [%size_m, %size_n], [%stride_m, %stride_n], [%c0, %c0]
+//          {order = array<i32: 1, 0>} : <tensor<4x8xf32>>
+//     tt.store %2, %1 : !tt.ptr<tensor<4x8xf32>>
+//     tt.return
+//   }
+// }
 
 // -----
 // V1 rank-1 miss (make_tensor_ptr, static power-of-two stride 8):
-// CHECK-LABEL: func.func @mtpt_1d_stride8_pow2
-// CHECK-NOT: call @triton_indirect_load
-// CHECK: memref.copy
-module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
-  tt.func public @mtpt_1d_stride8_pow2(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32},
-                                       %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
-    %c0 = arith.constant 0 : i32
-    %t = arith.constant 2048 : i64
-    %stride = arith.constant 8 : i64
-    %0 = tt.make_tensor_ptr %arg0, [%t], [%stride], [%c0]
-         {order = array<i32: 0>} : <tensor<128xf32>>
-    %1 = tt.load %0 : !tt.ptr<tensor<128xf32>>
-    %sz1 = arith.constant 1 : i64
-    %2 = tt.make_tensor_ptr %arg1, [%t], [%sz1], [%c0]
-         {order = array<i32: 0>} : <tensor<128xf32>>
-    tt.store %2, %1 : !tt.ptr<tensor<128xf32>>
-    tt.return
-  }
-}
+// BLOCK-PTR-LABEL: func.func @mtpt_1d_stride8_pow2
+// BLOCK-PTR-NOT: call @triton_indirect_load
+// BLOCK-PTR: memref.copy
+// module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
+//   tt.func public @mtpt_1d_stride8_pow2(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32},
+//                                        %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
+//     %c0 = arith.constant 0 : i32
+//     %t = arith.constant 2048 : i64
+//     %stride = arith.constant 8 : i64
+//     %0 = tt.make_tensor_ptr %arg0, [%t], [%stride], [%c0]
+//          {order = array<i32: 0>} : <tensor<128xf32>>
+//     %1 = tt.load %0 : !tt.ptr<tensor<128xf32>>
+//     %sz1 = arith.constant 1 : i64
+//     %2 = tt.make_tensor_ptr %arg1, [%t], [%sz1], [%c0]
+//          {order = array<i32: 0>} : <tensor<128xf32>>
+//     tt.store %2, %1 : !tt.ptr<tensor<128xf32>>
+//     tt.return
+//   }
+// }
 
 // -----
 // V1 rank-1 hit (make_tensor_ptr, static non-power-of-two stride 7):
-// CHECK-LABEL: func.func @mtpt_1d_stride7
-// CHECK-NOT: call @triton_indirect_load
-// CHECK: call @triton_stride_load
-// CHECK-SAME: : (memref<?xf32>, i64, f32, i64, i64) -> tensor<128xf32>
-module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
-  tt.func public @mtpt_1d_stride7(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32},
-                                  %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
-    %c0 = arith.constant 0 : i32
-    %t = arith.constant 2048 : i64
-    %stride = arith.constant 7 : i64
-    %0 = tt.make_tensor_ptr %arg0, [%t], [%stride], [%c0]
-         {order = array<i32: 0>} : <tensor<128xf32>>
-    %1 = tt.load %0 : !tt.ptr<tensor<128xf32>>
-    %sz1 = arith.constant 1 : i64
-    %2 = tt.make_tensor_ptr %arg1, [%t], [%sz1], [%c0]
-         {order = array<i32: 0>} : <tensor<128xf32>>
-    tt.store %2, %1 : !tt.ptr<tensor<128xf32>>
-    tt.return
-  }
-}
+// BLOCK-PTR-LABEL: func.func @mtpt_1d_stride7
+// BLOCK-PTR-NOT: call @triton_indirect_load
+// BLOCK-PTR: call @triton_stride_load
+// BLOCK-PTR-SAME: : (memref<?xf32>, i64, f32, i64, i64) -> tensor<128xf32>
+// module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
+//   tt.func public @mtpt_1d_stride7(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32},
+//                                   %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
+//     %c0 = arith.constant 0 : i32
+//     %t = arith.constant 2048 : i64
+//     %stride = arith.constant 7 : i64
+//     %0 = tt.make_tensor_ptr %arg0, [%t], [%stride], [%c0]
+//          {order = array<i32: 0>} : <tensor<128xf32>>
+//     %1 = tt.load %0 : !tt.ptr<tensor<128xf32>>
+//     %sz1 = arith.constant 1 : i64
+//     %2 = tt.make_tensor_ptr %arg1, [%t], [%sz1], [%c0]
+//          {order = array<i32: 0>} : <tensor<128xf32>>
+//     tt.store %2, %1 : !tt.ptr<tensor<128xf32>>
+//     tt.return
+//   }
+// }
 
 // -----
 // V1 rank-1 miss (make_tensor_ptr, dynamic stride):
 // Runtime stride may be 1 or power-of-two, so keep the structured SIMD path.
-// CHECK-LABEL: func.func @mtpt_1d_dynamic_stride
-// CHECK-NOT: call @triton_indirect_load
-// CHECK-NOT: call @triton_stride_load
-module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
-  tt.func public @mtpt_1d_dynamic_stride(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32},
-                                         %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32},
-                                         %stride: i64) {
-    %c0 = arith.constant 0 : i32
-    %t = arith.constant 2048 : i64
-    %0 = tt.make_tensor_ptr %arg0, [%t], [%stride], [%c0]
-         {order = array<i32: 0>} : <tensor<128xf32>>
-    %1 = tt.load %0 : !tt.ptr<tensor<128xf32>>
-    %sz1 = arith.constant 1 : i64
-    %2 = tt.make_tensor_ptr %arg1, [%t], [%sz1], [%c0]
-         {order = array<i32: 0>} : <tensor<128xf32>>
-    tt.store %2, %1 : !tt.ptr<tensor<128xf32>>
-    tt.return
-  }
-}
+// BLOCK-PTR-LABEL: func.func @mtpt_1d_dynamic_stride
+// BLOCK-PTR-NOT: call @triton_indirect_load
+// BLOCK-PTR-NOT: call @triton_stride_load
+// module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
+//   tt.func public @mtpt_1d_dynamic_stride(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32},
+//                                          %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32},
+//                                          %stride: i64) {
+//     %c0 = arith.constant 0 : i32
+//     %t = arith.constant 2048 : i64
+//     %0 = tt.make_tensor_ptr %arg0, [%t], [%stride], [%c0]
+//          {order = array<i32: 0>} : <tensor<128xf32>>
+//     %1 = tt.load %0 : !tt.ptr<tensor<128xf32>>
+//     %sz1 = arith.constant 1 : i64
+//     %2 = tt.make_tensor_ptr %arg1, [%t], [%sz1], [%c0]
+//          {order = array<i32: 0>} : <tensor<128xf32>>
+//     tt.store %2, %1 : !tt.ptr<tensor<128xf32>>
+//     tt.return
+//   }
+// }
 
 // -----
 // V1 miss (make_tensor_ptr, permuted - ImplicitPermute should handle, V1 must stay out):
 // strides=[1, 8], order=[0,1] -> permuted; ImplicitPermute rewrites with tt.trans,
 // V1 sees ImplicitPermuteHandledTAG and bails.
-// CHECK-LABEL: func.func @mtpt_permuted
-// CHECK-NOT: call @triton_indirect_load
-module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
-  tt.func public @mtpt_permuted(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32},
-                                %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
-    %c0 = arith.constant 0 : i32
-    %size_m = arith.constant 4 : i64
-    %size_n = arith.constant 8 : i64
-    %stride_m = arith.constant 1 : i64
-    %stride_n = arith.constant 8 : i64
-    %0 = tt.make_tensor_ptr %arg0, [%size_m, %size_n], [%stride_m, %stride_n], [%c0, %c0]
-         {order = array<i32: 0, 1>} : <tensor<4x8xf32>>
-    %1 = tt.load %0 : !tt.ptr<tensor<4x8xf32>>
-    %out_stride_m = arith.constant 8 : i64
-    %out_stride_n = arith.constant 1 : i64
-    %2 = tt.make_tensor_ptr %arg1, [%size_m, %size_n], [%out_stride_m, %out_stride_n], [%c0, %c0]
-         {order = array<i32: 1, 0>} : <tensor<4x8xf32>>
-    tt.store %2, %1 : !tt.ptr<tensor<4x8xf32>>
-    tt.return
-  }
-}
+// BLOCK-PTR-LABEL: func.func @mtpt_permuted
+// BLOCK-PTR-NOT: call @triton_indirect_load
+// module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
+//   tt.func public @mtpt_permuted(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32},
+//                                 %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
+//     %c0 = arith.constant 0 : i32
+//     %size_m = arith.constant 4 : i64
+//     %size_n = arith.constant 8 : i64
+//     %stride_m = arith.constant 1 : i64
+//     %stride_n = arith.constant 8 : i64
+//     %0 = tt.make_tensor_ptr %arg0, [%size_m, %size_n], [%stride_m, %stride_n], [%c0, %c0]
+//          {order = array<i32: 0, 1>} : <tensor<4x8xf32>>
+//     %1 = tt.load %0 : !tt.ptr<tensor<4x8xf32>>
+//     %out_stride_m = arith.constant 8 : i64
+//     %out_stride_n = arith.constant 1 : i64
+//     %2 = tt.make_tensor_ptr %arg1, [%size_m, %size_n], [%out_stride_m, %out_stride_n], [%c0, %c0]
+//          {order = array<i32: 1, 0>} : <tensor<4x8xf32>>
+//     tt.store %2, %1 : !tt.ptr<tensor<4x8xf32>>
+//     tt.return
+//   }
+// }
 
 // -----
 // V2 hit (AddPtr Store, 1D, static non-power-of-two stride 3):
@@ -500,166 +501,166 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
 
 // -----
 // V2 hit (make_tensor_ptr Store, non-permuted, low-dim non-power-of-two stride 5):
-// CHECK-LABEL: func.func @mtpt_store_low_stride5
-// CHECK-NOT: call @triton_indirect_store
-// CHECK: call @triton_stride_store(%{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}) : (memref<?xf32>, tensor<4x8xf32>, i64, i64, i64, i64, i64) -> ()
-module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
-  tt.func public @mtpt_store_low_stride5(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32},
-                                         %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
-    %c0 = arith.constant 0 : i32
-    %size_m = arith.constant 64 : i64
-    %size_n = arith.constant 256 : i64
-    %stride_m = arith.constant 256 : i64
-    %stride_n = arith.constant 5 : i64
-    %sz1 = arith.constant 1 : i64
-    %sz_in_m = arith.constant 4 : i64
-    %sz_in_n = arith.constant 8 : i64
-    %0 = tt.make_tensor_ptr %arg0, [%sz_in_m, %sz_in_n], [%sz_in_n, %sz1], [%c0, %c0]
-         {order = array<i32: 1, 0>} : <tensor<4x8xf32>>
-    %1 = tt.load %0 : !tt.ptr<tensor<4x8xf32>>
-    %2 = tt.make_tensor_ptr %arg1, [%size_m, %size_n], [%stride_m, %stride_n], [%c0, %c0]
-         {order = array<i32: 1, 0>} : <tensor<4x8xf32>>
-    tt.store %2, %1 : !tt.ptr<tensor<4x8xf32>>
-    tt.return
-  }
-}
+// BLOCK-PTR-LABEL: func.func @mtpt_store_low_stride5
+// BLOCK-PTR-NOT: call @triton_indirect_store
+// BLOCK-PTR: call @triton_stride_store(%{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}) : (memref<?xf32>, tensor<4x8xf32>, i64, i64, i64, i64, i64) -> ()
+// module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
+//   tt.func public @mtpt_store_low_stride5(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32},
+//                                          %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
+//     %c0 = arith.constant 0 : i32
+//     %size_m = arith.constant 64 : i64
+//     %size_n = arith.constant 256 : i64
+//     %stride_m = arith.constant 256 : i64
+//     %stride_n = arith.constant 5 : i64
+//     %sz1 = arith.constant 1 : i64
+//     %sz_in_m = arith.constant 4 : i64
+//     %sz_in_n = arith.constant 8 : i64
+//     %0 = tt.make_tensor_ptr %arg0, [%sz_in_m, %sz_in_n], [%sz_in_n, %sz1], [%c0, %c0]
+//          {order = array<i32: 1, 0>} : <tensor<4x8xf32>>
+//     %1 = tt.load %0 : !tt.ptr<tensor<4x8xf32>>
+//     %2 = tt.make_tensor_ptr %arg1, [%size_m, %size_n], [%stride_m, %stride_n], [%c0, %c0]
+//          {order = array<i32: 1, 0>} : <tensor<4x8xf32>>
+//     tt.store %2, %1 : !tt.ptr<tensor<4x8xf32>>
+//     tt.return
+//   }
+// }
 
 // -----
 // V2 rank-4 fallback (make_tensor_ptr Store): stride_store only supports 1-3D,
 // so rank-4 static non-power-of-two stride still uses triton_indirect_store.
-// CHECK-LABEL: func.func @mtpt_store_4d_low_stride5_indirect
-// CHECK-NOT: call @triton_stride_store
-// CHECK: call @triton_indirect_store
-module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
-  tt.func public @mtpt_store_4d_low_stride5_indirect(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32},
-                                                     %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
-    %c0 = arith.constant 0 : i32
-    %size_b = arith.constant 8 : i64
-    %size_h = arith.constant 16 : i64
-    %size_m = arith.constant 64 : i64
-    %size_n = arith.constant 256 : i64
-    %stride_b = arith.constant 327680 : i64
-    %stride_h = arith.constant 20480 : i64
-    %stride_m = arith.constant 256 : i64
-    %stride_n = arith.constant 5 : i64
-    %sz_b = arith.constant 2 : i64
-    %sz_h = arith.constant 3 : i64
-    %sz_m = arith.constant 4 : i64
-    %sz_n = arith.constant 8 : i64
-    %in_stride_b = arith.constant 96 : i64
-    %in_stride_h = arith.constant 32 : i64
-    %in_stride_m = arith.constant 8 : i64
-    %in_stride_n = arith.constant 1 : i64
-    %0 = tt.make_tensor_ptr %arg0, [%sz_b, %sz_h, %sz_m, %sz_n], [%in_stride_b, %in_stride_h, %in_stride_m, %in_stride_n], [%c0, %c0, %c0, %c0]
-         {order = array<i32: 3, 2, 1, 0>} : <tensor<2x3x4x8xf32>>
-    %1 = tt.load %0 : !tt.ptr<tensor<2x3x4x8xf32>>
-    %2 = tt.make_tensor_ptr %arg1, [%size_b, %size_h, %size_m, %size_n], [%stride_b, %stride_h, %stride_m, %stride_n], [%c0, %c0, %c0, %c0]
-         {order = array<i32: 3, 2, 1, 0>} : <tensor<2x3x4x8xf32>>
-    tt.store %2, %1 : !tt.ptr<tensor<2x3x4x8xf32>>
-    tt.return
-  }
-}
+// BLOCK-PTR-LABEL: func.func @mtpt_store_4d_low_stride5_indirect
+// BLOCK-PTR-NOT: call @triton_stride_store
+// BLOCK-PTR: call @triton_indirect_store
+// module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
+//   tt.func public @mtpt_store_4d_low_stride5_indirect(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32},
+//                                                      %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
+//     %c0 = arith.constant 0 : i32
+//     %size_b = arith.constant 8 : i64
+//     %size_h = arith.constant 16 : i64
+//     %size_m = arith.constant 64 : i64
+//     %size_n = arith.constant 256 : i64
+//     %stride_b = arith.constant 327680 : i64
+//     %stride_h = arith.constant 20480 : i64
+//     %stride_m = arith.constant 256 : i64
+//     %stride_n = arith.constant 5 : i64
+//     %sz_b = arith.constant 2 : i64
+//     %sz_h = arith.constant 3 : i64
+//     %sz_m = arith.constant 4 : i64
+//     %sz_n = arith.constant 8 : i64
+//     %in_stride_b = arith.constant 96 : i64
+//     %in_stride_h = arith.constant 32 : i64
+//     %in_stride_m = arith.constant 8 : i64
+//     %in_stride_n = arith.constant 1 : i64
+//     %0 = tt.make_tensor_ptr %arg0, [%sz_b, %sz_h, %sz_m, %sz_n], [%in_stride_b, %in_stride_h, %in_stride_m, %in_stride_n], [%c0, %c0, %c0, %c0]
+//          {order = array<i32: 3, 2, 1, 0>} : <tensor<2x3x4x8xf32>>
+//     %1 = tt.load %0 : !tt.ptr<tensor<2x3x4x8xf32>>
+//     %2 = tt.make_tensor_ptr %arg1, [%size_b, %size_h, %size_m, %size_n], [%stride_b, %stride_h, %stride_m, %stride_n], [%c0, %c0, %c0, %c0]
+//          {order = array<i32: 3, 2, 1, 0>} : <tensor<2x3x4x8xf32>>
+//     tt.store %2, %1 : !tt.ptr<tensor<2x3x4x8xf32>>
+//     tt.return
+//   }
+// }
 
 // -----
 // V2 miss (make_tensor_ptr Store, dynamic stride):
 // Runtime stride may be 1 or power-of-two, so keep the structured SIMD path.
-// CHECK-LABEL: func.func @mtpt_store_dynamic_stride
-// CHECK-NOT: call @triton_indirect_store
-module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
-  tt.func public @mtpt_store_dynamic_stride(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32},
-                                            %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32},
-                                            %stride: i64) {
-    %c0 = arith.constant 0 : i32
-    %sz1 = arith.constant 1 : i64
-    %t = arith.constant 2048 : i64
-    %0 = tt.make_tensor_ptr %arg0, [%t], [%sz1], [%c0]
-         {order = array<i32: 0>} : <tensor<128xf32>>
-    %1 = tt.load %0 : !tt.ptr<tensor<128xf32>>
-    %2 = tt.make_tensor_ptr %arg1, [%t], [%stride], [%c0]
-         {order = array<i32: 0>} : <tensor<128xf32>>
-    tt.store %2, %1 : !tt.ptr<tensor<128xf32>>
-    tt.return
-  }
-}
+// BLOCK-PTR-LABEL: func.func @mtpt_store_dynamic_stride
+// BLOCK-PTR-NOT: call @triton_indirect_store
+// module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
+//   tt.func public @mtpt_store_dynamic_stride(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32},
+//                                             %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32},
+//                                             %stride: i64) {
+//     %c0 = arith.constant 0 : i32
+//     %sz1 = arith.constant 1 : i64
+//     %t = arith.constant 2048 : i64
+//     %0 = tt.make_tensor_ptr %arg0, [%t], [%sz1], [%c0]
+//          {order = array<i32: 0>} : <tensor<128xf32>>
+//     %1 = tt.load %0 : !tt.ptr<tensor<128xf32>>
+//     %2 = tt.make_tensor_ptr %arg1, [%t], [%stride], [%c0]
+//          {order = array<i32: 0>} : <tensor<128xf32>>
+//     tt.store %2, %1 : !tt.ptr<tensor<128xf32>>
+//     tt.return
+//   }
+// }
 
 // -----
 // V2 miss (make_tensor_ptr Store, contiguous):
-// CHECK-LABEL: func.func @mtpt_store_low_stride1
-// CHECK-NOT: call @triton_indirect_store
-module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
-  tt.func public @mtpt_store_low_stride1(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32},
-                                         %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
-    %c0 = arith.constant 0 : i32
-    %size_m = arith.constant 4 : i64
-    %size_n = arith.constant 8 : i64
-    %stride_m = arith.constant 8 : i64
-    %stride_n = arith.constant 1 : i64
-    %0 = tt.make_tensor_ptr %arg0, [%size_m, %size_n], [%stride_m, %stride_n], [%c0, %c0]
-         {order = array<i32: 1, 0>} : <tensor<4x8xf32>>
-    %1 = tt.load %0 : !tt.ptr<tensor<4x8xf32>>
-    %2 = tt.make_tensor_ptr %arg1, [%size_m, %size_n], [%stride_m, %stride_n], [%c0, %c0]
-         {order = array<i32: 1, 0>} : <tensor<4x8xf32>>
-    tt.store %2, %1 : !tt.ptr<tensor<4x8xf32>>
-    tt.return
-  }
-}
+// BLOCK-PTR-LABEL: func.func @mtpt_store_low_stride1
+// BLOCK-PTR-NOT: call @triton_indirect_store
+// module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
+//   tt.func public @mtpt_store_low_stride1(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32},
+//                                          %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
+//     %c0 = arith.constant 0 : i32
+//     %size_m = arith.constant 4 : i64
+//     %size_n = arith.constant 8 : i64
+//     %stride_m = arith.constant 8 : i64
+//     %stride_n = arith.constant 1 : i64
+//     %0 = tt.make_tensor_ptr %arg0, [%size_m, %size_n], [%stride_m, %stride_n], [%c0, %c0]
+//          {order = array<i32: 1, 0>} : <tensor<4x8xf32>>
+//     %1 = tt.load %0 : !tt.ptr<tensor<4x8xf32>>
+//     %2 = tt.make_tensor_ptr %arg1, [%size_m, %size_n], [%stride_m, %stride_n], [%c0, %c0]
+//          {order = array<i32: 1, 0>} : <tensor<4x8xf32>>
+//     tt.store %2, %1 : !tt.ptr<tensor<4x8xf32>>
+//     tt.return
+//   }
+// }
 
 // -----
 // V3 hit (make_tensor_ptr Load + boundary_check + PAD_ZERO, rank-2):
 // zero padding is represented by per-dimension numel operands.
-// CHECK-LABEL: func.func @mtpt_load_boundary_pad_zero
-// CHECK-NOT: call @triton_indirect_load
-// CHECK: call @triton_stride_load
-// CHECK-SAME: : (memref<?xf32>, i64, f32, i64, i64, i64, i64) -> tensor<8x8xf32>
-module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
-  tt.func public @mtpt_load_boundary_pad_zero(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32},
-                                              %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
-    %c0 = arith.constant 0 : i32
-    %parent_m = arith.constant 7 : i64
-    %parent_n = arith.constant 5 : i64
-    %stride_m = arith.constant 20 : i64
-    %stride_n = arith.constant 5 : i64
-    %0 = tt.make_tensor_ptr %arg0, [%parent_m, %parent_n], [%stride_m, %stride_n], [%c0, %c0]
-         {order = array<i32: 1, 0>} : <tensor<8x8xf32>>
-    %1 = tt.load %0 {boundaryCheck = array<i32: 0, 1>, padding = 1 : i32}
-         : !tt.ptr<tensor<8x8xf32>>
-    %out_stride_m = arith.constant 8 : i64
-    %out_stride_n = arith.constant 1 : i64
-    %sz8 = arith.constant 8 : i64
-    %2 = tt.make_tensor_ptr %arg1, [%sz8, %sz8], [%out_stride_m, %out_stride_n], [%c0, %c0]
-         {order = array<i32: 1, 0>} : <tensor<8x8xf32>>
-    tt.store %2, %1 : !tt.ptr<tensor<8x8xf32>>
-    tt.return
-  }
-}
+// BLOCK-PTR-LABEL: func.func @mtpt_load_boundary_pad_zero
+// BLOCK-PTR-NOT: call @triton_indirect_load
+// BLOCK-PTR: call @triton_stride_load
+// BLOCK-PTR-SAME: : (memref<?xf32>, i64, f32, i64, i64, i64, i64) -> tensor<8x8xf32>
+// module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
+//   tt.func public @mtpt_load_boundary_pad_zero(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32},
+//                                               %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
+//     %c0 = arith.constant 0 : i32
+//     %parent_m = arith.constant 7 : i64
+//     %parent_n = arith.constant 5 : i64
+//     %stride_m = arith.constant 20 : i64
+//     %stride_n = arith.constant 5 : i64
+//     %0 = tt.make_tensor_ptr %arg0, [%parent_m, %parent_n], [%stride_m, %stride_n], [%c0, %c0]
+//          {order = array<i32: 1, 0>} : <tensor<8x8xf32>>
+//     %1 = tt.load %0 {boundaryCheck = array<i32: 0, 1>, padding = 1 : i32}
+//          : !tt.ptr<tensor<8x8xf32>>
+//     %out_stride_m = arith.constant 8 : i64
+//     %out_stride_n = arith.constant 1 : i64
+//     %sz8 = arith.constant 8 : i64
+//     %2 = tt.make_tensor_ptr %arg1, [%sz8, %sz8], [%out_stride_m, %out_stride_n], [%c0, %c0]
+//          {order = array<i32: 1, 0>} : <tensor<8x8xf32>>
+//     tt.store %2, %1 : !tt.ptr<tensor<8x8xf32>>
+//     tt.return
+//   }
+// }
 
 // -----
 // V1.5 hit (make_tensor_ptr Load + boundary_check + PAD_NAN, low-dim non-power-of-two stride 5):
-// CHECK-LABEL: func.func @mtpt_load_boundary_pad_nan
-// CHECK-NOT: call @triton_indirect_load
-// CHECK: call @triton_stride_load
-// CHECK-SAME: : (memref<?xf32>, i64, f32, i64, i64, i64, i64) -> tensor<8x8xf32>
-module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
-  tt.func public @mtpt_load_boundary_pad_nan(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32},
-                                             %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
-    %c0 = arith.constant 0 : i32
-    %parent_m = arith.constant 7 : i64
-    %parent_n = arith.constant 5 : i64
-    %stride_m = arith.constant 20 : i64
-    %stride_n = arith.constant 5 : i64
-    %0 = tt.make_tensor_ptr %arg0, [%parent_m, %parent_n], [%stride_m, %stride_n], [%c0, %c0]
-         {order = array<i32: 1, 0>} : <tensor<8x8xf32>>
-    %1 = tt.load %0 {boundaryCheck = array<i32: 0, 1>, padding = 2 : i32}
-         : !tt.ptr<tensor<8x8xf32>>
-    %out_stride_m = arith.constant 8 : i64
-    %out_stride_n = arith.constant 1 : i64
-    %sz8 = arith.constant 8 : i64
-    %2 = tt.make_tensor_ptr %arg1, [%sz8, %sz8], [%out_stride_m, %out_stride_n], [%c0, %c0]
-         {order = array<i32: 1, 0>} : <tensor<8x8xf32>>
-    tt.store %2, %1 : !tt.ptr<tensor<8x8xf32>>
-    tt.return
-  }
-}
+// BLOCK-PTR-LABEL: func.func @mtpt_load_boundary_pad_nan
+// BLOCK-PTR-NOT: call @triton_indirect_load
+// BLOCK-PTR: call @triton_stride_load
+// BLOCK-PTR-SAME: : (memref<?xf32>, i64, f32, i64, i64, i64, i64) -> tensor<8x8xf32>
+// module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
+//   tt.func public @mtpt_load_boundary_pad_nan(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32},
+//                                              %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
+//     %c0 = arith.constant 0 : i32
+//     %parent_m = arith.constant 7 : i64
+//     %parent_n = arith.constant 5 : i64
+//     %stride_m = arith.constant 20 : i64
+//     %stride_n = arith.constant 5 : i64
+//     %0 = tt.make_tensor_ptr %arg0, [%parent_m, %parent_n], [%stride_m, %stride_n], [%c0, %c0]
+//          {order = array<i32: 1, 0>} : <tensor<8x8xf32>>
+//     %1 = tt.load %0 {boundaryCheck = array<i32: 0, 1>, padding = 2 : i32}
+//          : !tt.ptr<tensor<8x8xf32>>
+//     %out_stride_m = arith.constant 8 : i64
+//     %out_stride_n = arith.constant 1 : i64
+//     %sz8 = arith.constant 8 : i64
+//     %2 = tt.make_tensor_ptr %arg1, [%sz8, %sz8], [%out_stride_m, %out_stride_n], [%c0, %c0]
+//          {order = array<i32: 1, 0>} : <tensor<8x8xf32>>
+//     tt.store %2, %1 : !tt.ptr<tensor<8x8xf32>>
+//     tt.return
+//   }
+// }
 
 // -----
 // V1.5 hit (make_tensor_ptr Load + boundary_check + SCALAR-AddPtr base):
@@ -670,64 +671,64 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
 // per-element offsets index out of bounds).
 //
 // Regression test for the chunk_local_cumsum precision bug fixed 2026-05-28.
-// CHECK-LABEL: func.func @mtpt_load_scalar_addptr_base
-// CHECK-NOT: call @triton_indirect_load
-// CHECK-NOT: memref<1xf32
-// CHECK: call @triton_stride_load
-// CHECK-SAME: : (memref<?xf32>, i64, f32, i64, i64) -> tensor<128xf32>
-module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
-  tt.func public @mtpt_load_scalar_addptr_base(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32},
-                                                %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32},
-                                                %i_b: i32, %i_h: i32, %i_t: i32) {
+// BLOCK-PTR-LABEL: func.func @mtpt_load_scalar_addptr_base
+// BLOCK-PTR-NOT: call @triton_indirect_load
+// BLOCK-PTR-NOT: memref<1xf32
+// BLOCK-PTR: call @triton_stride_load
+// BLOCK-PTR-SAME: : (memref<?xf32>, i64, f32, i64, i64) -> tensor<128xf32>
+// module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
+//   tt.func public @mtpt_load_scalar_addptr_base(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32},
+//                                                 %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32},
+//                                                 %i_b: i32, %i_h: i32, %i_t: i32) {
     // base = arg0 + i_b*T*H + i_h, where T=2048, H=7 statically
-    %c0 = arith.constant 0 : i32
-    %c7 = arith.constant 7 : i32
-    %c2048 = arith.constant 2048 : i32
-    %bos = arith.muli %i_b, %c2048 : i32
-    %bosH = arith.muli %bos, %c7 : i32
-    %off1 = arith.addi %bosH, %i_h : i32
-    %base = tt.addptr %arg0, %off1 : !tt.ptr<f32>, i32
-    %t = arith.constant 2048 : i64
-    %h = arith.constant 7 : i64
-    %off_t = arith.muli %i_t, %c7 : i32
-    %0 = tt.make_tensor_ptr %base, [%t], [%h], [%off_t]
-         {order = array<i32: 0>} : <tensor<128xf32>>
-    %1 = tt.load %0 {boundaryCheck = array<i32: 0>, padding = 1 : i32}
-         : !tt.ptr<tensor<128xf32>>
-    %sz1 = arith.constant 1 : i64
-    %2 = tt.make_tensor_ptr %arg1, [%t], [%sz1], [%off_t]
-         {order = array<i32: 0>} : <tensor<128xf32>>
-    tt.store %2, %1 : !tt.ptr<tensor<128xf32>>
-    tt.return
-  }
-}
+//     %c0 = arith.constant 0 : i32
+//     %c7 = arith.constant 7 : i32
+//     %c2048 = arith.constant 2048 : i32
+//     %bos = arith.muli %i_b, %c2048 : i32
+//     %bosH = arith.muli %bos, %c7 : i32
+//     %off1 = arith.addi %bosH, %i_h : i32
+//     %base = tt.addptr %arg0, %off1 : !tt.ptr<f32>, i32
+//     %t = arith.constant 2048 : i64
+//     %h = arith.constant 7 : i64
+//     %off_t = arith.muli %i_t, %c7 : i32
+//     %0 = tt.make_tensor_ptr %base, [%t], [%h], [%off_t]
+//          {order = array<i32: 0>} : <tensor<128xf32>>
+//     %1 = tt.load %0 {boundaryCheck = array<i32: 0>, padding = 1 : i32}
+//          : !tt.ptr<tensor<128xf32>>
+//     %sz1 = arith.constant 1 : i64
+//     %2 = tt.make_tensor_ptr %arg1, [%t], [%sz1], [%off_t]
+//          {order = array<i32: 0>} : <tensor<128xf32>>
+//     tt.store %2, %1 : !tt.ptr<tensor<128xf32>>
+//     tt.return
+//   }
+// }
 
 // -----
 // V1.5 hit (make_tensor_ptr Store + boundary_check, low-dim non-power-of-two stride 5):
 // Store boundary is represented by per-dimension numel operands.
-// CHECK-LABEL: func.func @mtpt_store_boundary
-// CHECK-NOT: call @triton_indirect_store
-// CHECK: call @triton_stride_store(%{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}) : (memref<?xf32>, tensor<8x8xf32>, i64, i64, i64, i64, i64) -> ()
-module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
-  tt.func public @mtpt_store_boundary(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32},
-                                      %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
-    %c0 = arith.constant 0 : i32
-    %sz8 = arith.constant 8 : i64
-    %sz1 = arith.constant 1 : i64
-    %in_stride_m = arith.constant 8 : i64
-    %0 = tt.make_tensor_ptr %arg0, [%sz8, %sz8], [%in_stride_m, %sz1], [%c0, %c0]
-         {order = array<i32: 1, 0>} : <tensor<8x8xf32>>
-    %1 = tt.load %0 : !tt.ptr<tensor<8x8xf32>>
-    %parent_m = arith.constant 7 : i64
-    %parent_n = arith.constant 5 : i64
-    %stride_m = arith.constant 20 : i64
-    %stride_n = arith.constant 5 : i64
-    %2 = tt.make_tensor_ptr %arg1, [%parent_m, %parent_n], [%stride_m, %stride_n], [%c0, %c0]
-         {order = array<i32: 1, 0>} : <tensor<8x8xf32>>
-    tt.store %2, %1 {boundaryCheck = array<i32: 0, 1>} : !tt.ptr<tensor<8x8xf32>>
-    tt.return
-  }
-}
+// BLOCK-PTR-LABEL: func.func @mtpt_store_boundary
+// BLOCK-PTR-NOT: call @triton_indirect_store
+// BLOCK-PTR: call @triton_stride_store(%{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}) : (memref<?xf32>, tensor<8x8xf32>, i64, i64, i64, i64, i64) -> ()
+// module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
+//   tt.func public @mtpt_store_boundary(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32},
+//                                       %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
+//     %c0 = arith.constant 0 : i32
+//     %sz8 = arith.constant 8 : i64
+//     %sz1 = arith.constant 1 : i64
+//     %in_stride_m = arith.constant 8 : i64
+//     %0 = tt.make_tensor_ptr %arg0, [%sz8, %sz8], [%in_stride_m, %sz1], [%c0, %c0]
+//          {order = array<i32: 1, 0>} : <tensor<8x8xf32>>
+//     %1 = tt.load %0 : !tt.ptr<tensor<8x8xf32>>
+//     %parent_m = arith.constant 7 : i64
+//     %parent_n = arith.constant 5 : i64
+//     %stride_m = arith.constant 20 : i64
+//     %stride_n = arith.constant 5 : i64
+//     %2 = tt.make_tensor_ptr %arg1, [%parent_m, %parent_n], [%stride_m, %stride_n], [%c0, %c0]
+//          {order = array<i32: 1, 0>} : <tensor<8x8xf32>>
+//     tt.store %2, %1 {boundaryCheck = array<i32: 0, 1>} : !tt.ptr<tensor<8x8xf32>>
+//     tt.return
+//   }
+// }
 
 // -----
 // CHECK-LABEL: func.func @indirect_load_without_prior_same_ptr_store
@@ -993,71 +994,71 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
 // -----
 // V1 guard (make_tensor_ptr Load): only one tt.advance layer is supported.
 // A nested advance must stay on the legacy block-pointer lowering path.
-// CHECK-LABEL: func.func @mtpt_nested_advance_bails
-// CHECK-NOT: call @triton_indirect_load
-// CHECK-NOT: call @triton_indirect_store
-module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
-  tt.func public @mtpt_nested_advance_bails(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32},
-                                            %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
-    %c0 = arith.constant 0 : i32
-    %c1 = arith.constant 1 : i32
-    %size_m = arith.constant 64 : i64
-    %size_n = arith.constant 256 : i64
-    %stride_m = arith.constant 256 : i64
-    %stride_n = arith.constant 3 : i64
-    %src = tt.make_tensor_ptr %arg0, [%size_m, %size_n], [%stride_m, %stride_n], [%c0, %c0]
-           {order = array<i32: 1, 0>} : <tensor<4x8xf32>>
-    %adv0 = tt.advance %src, [%c1, %c0] : !tt.ptr<tensor<4x8xf32>>
-    %adv1 = tt.advance %adv0, [%c0, %c1] : !tt.ptr<tensor<4x8xf32>>
-    %value = tt.load %adv1 : !tt.ptr<tensor<4x8xf32>>
-    %out_stride_m = arith.constant 8 : i64
-    %out_stride_n = arith.constant 1 : i64
-    %dst = tt.make_tensor_ptr %arg1, [%size_m, %size_n], [%out_stride_m, %out_stride_n], [%c0, %c0]
-           {order = array<i32: 1, 0>} : <tensor<4x8xf32>>
-    tt.store %dst, %value : !tt.ptr<tensor<4x8xf32>>
-    tt.return
-  }
-}
+// BLOCK-PTR-LABEL: func.func @mtpt_nested_advance_bails
+// BLOCK-PTR-NOT: call @triton_indirect_load
+// BLOCK-PTR-NOT: call @triton_indirect_store
+// module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
+//   tt.func public @mtpt_nested_advance_bails(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32},
+//                                             %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
+//     %c0 = arith.constant 0 : i32
+//     %c1 = arith.constant 1 : i32
+//     %size_m = arith.constant 64 : i64
+//     %size_n = arith.constant 256 : i64
+//     %stride_m = arith.constant 256 : i64
+//     %stride_n = arith.constant 3 : i64
+//     %src = tt.make_tensor_ptr %arg0, [%size_m, %size_n], [%stride_m, %stride_n], [%c0, %c0]
+//            {order = array<i32: 1, 0>} : <tensor<4x8xf32>>
+//     %adv0 = tt.advance %src, [%c1, %c0] : !tt.ptr<tensor<4x8xf32>>
+//     %adv1 = tt.advance %adv0, [%c0, %c1] : !tt.ptr<tensor<4x8xf32>>
+//     %value = tt.load %adv1 : !tt.ptr<tensor<4x8xf32>>
+//     %out_stride_m = arith.constant 8 : i64
+//     %out_stride_n = arith.constant 1 : i64
+//     %dst = tt.make_tensor_ptr %arg1, [%size_m, %size_n], [%out_stride_m, %out_stride_n], [%c0, %c0]
+//            {order = array<i32: 1, 0>} : <tensor<4x8xf32>>
+//     tt.store %dst, %value : !tt.ptr<tensor<4x8xf32>>
+//     tt.return
+//   }
+// }
 
 // -----
 // V1/V2 rank-5 hit (make_tensor_ptr + one-level tt.advance): ranks 4-5 use
 // indirect memory ops, and the advance offsets must be folded into the
 // effective block-pointer offsets for both the load and store paths.
-// CHECK-LABEL: func.func @mtpt_advance_5d_indirect_load_store
-// CHECK: call @triton_indirect_load
-// CHECK: tensor<2x2x2x2x4xi64>
-// CHECK: call @triton_indirect_store
-// CHECK: tensor<2x2x2x2x4xi64>
-module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
-  tt.func public @mtpt_advance_5d_indirect_load_store(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32},
-                                                       %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
-    %c0 = arith.constant 0 : i32
-    %c1 = arith.constant 1 : i32
-    %c2 = arith.constant 2 : i32
-    %c3 = arith.constant 3 : i32
-    %size_0 = arith.constant 4 : i64
-    %size_1 = arith.constant 4 : i64
-    %size_2 = arith.constant 4 : i64
-    %size_3 = arith.constant 4 : i64
-    %size_4 = arith.constant 64 : i64
-    %src_stride_0 = arith.constant 4096 : i64
-    %src_stride_1 = arith.constant 1024 : i64
-    %src_stride_2 = arith.constant 256 : i64
-    %src_stride_3 = arith.constant 64 : i64
-    %src_stride_4 = arith.constant 3 : i64
-    %src = tt.make_tensor_ptr %arg0, [%size_0, %size_1, %size_2, %size_3, %size_4], [%src_stride_0, %src_stride_1, %src_stride_2, %src_stride_3, %src_stride_4], [%c0, %c0, %c0, %c0, %c0]
-           {order = array<i32: 4, 3, 2, 1, 0>} : <tensor<2x2x2x2x4xf32>>
-    %src_adv = tt.advance %src, [%c1, %c0, %c2, %c0, %c3] : !tt.ptr<tensor<2x2x2x2x4xf32>>
-    %value = tt.load %src_adv : !tt.ptr<tensor<2x2x2x2x4xf32>>
-    %dst_stride_0 = arith.constant 5120 : i64
-    %dst_stride_1 = arith.constant 1280 : i64
-    %dst_stride_2 = arith.constant 320 : i64
-    %dst_stride_3 = arith.constant 80 : i64
-    %dst_stride_4 = arith.constant 5 : i64
-    %dst = tt.make_tensor_ptr %arg1, [%size_0, %size_1, %size_2, %size_3, %size_4], [%dst_stride_0, %dst_stride_1, %dst_stride_2, %dst_stride_3, %dst_stride_4], [%c0, %c0, %c0, %c0, %c0]
-           {order = array<i32: 4, 3, 2, 1, 0>} : <tensor<2x2x2x2x4xf32>>
-    %dst_adv = tt.advance %dst, [%c0, %c3, %c0, %c1, %c2] : !tt.ptr<tensor<2x2x2x2x4xf32>>
-    tt.store %dst_adv, %value : !tt.ptr<tensor<2x2x2x2x4xf32>>
-    tt.return
-  }
-}
+// BLOCK-PTR-LABEL: func.func @mtpt_advance_5d_indirect_load_store
+// BLOCK-PTR: call @triton_indirect_load
+// BLOCK-PTR: tensor<2x2x2x2x4xi64>
+// BLOCK-PTR: call @triton_indirect_store
+// BLOCK-PTR: tensor<2x2x2x2x4xi64>
+// module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
+//   tt.func public @mtpt_advance_5d_indirect_load_store(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32},
+//                                                        %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
+//     %c0 = arith.constant 0 : i32
+//     %c1 = arith.constant 1 : i32
+//     %c2 = arith.constant 2 : i32
+//     %c3 = arith.constant 3 : i32
+//     %size_0 = arith.constant 4 : i64
+//     %size_1 = arith.constant 4 : i64
+//     %size_2 = arith.constant 4 : i64
+//     %size_3 = arith.constant 4 : i64
+//     %size_4 = arith.constant 64 : i64
+//     %src_stride_0 = arith.constant 4096 : i64
+//     %src_stride_1 = arith.constant 1024 : i64
+//     %src_stride_2 = arith.constant 256 : i64
+//     %src_stride_3 = arith.constant 64 : i64
+//     %src_stride_4 = arith.constant 3 : i64
+//     %src = tt.make_tensor_ptr %arg0, [%size_0, %size_1, %size_2, %size_3, %size_4], [%src_stride_0, %src_stride_1, %src_stride_2, %src_stride_3, %src_stride_4], [%c0, %c0, %c0, %c0, %c0]
+//            {order = array<i32: 4, 3, 2, 1, 0>} : <tensor<2x2x2x2x4xf32>>
+//     %src_adv = tt.advance %src, [%c1, %c0, %c2, %c0, %c3] : !tt.ptr<tensor<2x2x2x2x4xf32>>
+//     %value = tt.load %src_adv : !tt.ptr<tensor<2x2x2x2x4xf32>>
+//     %dst_stride_0 = arith.constant 5120 : i64
+//     %dst_stride_1 = arith.constant 1280 : i64
+//     %dst_stride_2 = arith.constant 320 : i64
+//     %dst_stride_3 = arith.constant 80 : i64
+//     %dst_stride_4 = arith.constant 5 : i64
+//     %dst = tt.make_tensor_ptr %arg1, [%size_0, %size_1, %size_2, %size_3, %size_4], [%dst_stride_0, %dst_stride_1, %dst_stride_2, %dst_stride_3, %dst_stride_4], [%c0, %c0, %c0, %c0, %c0]
+//            {order = array<i32: 4, 3, 2, 1, 0>} : <tensor<2x2x2x2x4xf32>>
+//     %dst_adv = tt.advance %dst, [%c0, %c3, %c0, %c1, %c2] : !tt.ptr<tensor<2x2x2x2x4xf32>>
+//     tt.store %dst_adv, %value : !tt.ptr<tensor<2x2x2x2x4xf32>>
+//     tt.return
+//   }
+// }

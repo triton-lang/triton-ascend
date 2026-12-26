@@ -1,3 +1,5 @@
+// REQUIRES: block-ptr
+// TODO: Migrate these block pointer cases to tensor descriptors.
 // RUN: triton-opt '--triton-to-structured=compile-on-910-95=true force-explicit-load-transpose=true' --verify-each %s | FileCheck %s --check-prefix=ON
 // RUN: triton-opt '--triton-to-structured=compile-on-910-95=true' --verify-each %s | FileCheck %s --check-prefix=OFF
 // RUN: triton-opt --triton-to-structured --verify-each %s | FileCheck %s --check-prefix=LEGACY

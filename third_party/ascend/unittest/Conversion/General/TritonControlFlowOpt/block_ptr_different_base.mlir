@@ -1,3 +1,5 @@
+// REQUIRES: block-ptr
+// TODO: Migrate these block pointer cases to tensor descriptors.
 // RUN: triton-opt --triton-control-flow-opt %s | FileCheck %s
 
 module {

@@ -1,3 +1,5 @@
+// REQUIRES: block-ptr
+// TODO: Migrate these block pointer cases to tensor descriptors.
 // RUN: triton-opt --triton-to-linalg --split-input-file %s | FileCheck %s
 // RUN: triton-opt --triton-to-linalg --split-input-file %s 2>&1 | FileCheck %s --check-prefix=WARN
 

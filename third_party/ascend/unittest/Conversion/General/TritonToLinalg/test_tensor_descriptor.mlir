@@ -9,6 +9,8 @@
 // CHECK-NOT: tt.descriptor_load
 // CHECK-NOT: tt.descriptor_store
 // CHECK-NOT: !tt.tensordesc
+// CHECK-DAG: tt.reshape {{.*}} : tensor<16xi64> -> tensor<16x1xi64>
+// CHECK-DAG: tt.reshape {{.*}} : tensor<32xi64> -> tensor<1x32xi64>
 // CHECK: tt.load {{.*}}, {{.*}}, {{.*}} : tensor<16x32x!tt.ptr<f32>>
 // CHECK: tt.store
 //

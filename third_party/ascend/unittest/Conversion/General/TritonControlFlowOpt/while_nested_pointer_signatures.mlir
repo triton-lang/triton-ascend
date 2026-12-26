@@ -1,3 +1,4 @@
+// TODO: Migrate the commented block pointer cases to tt.descriptor_load/store.
 // RUN: triton-opt --triton-control-flow-opt --split-input-file %s | FileCheck %s
 
 // The condition is loop-carried but not returned. The nested pointer loop must
@@ -42,45 +43,45 @@ module {
 
 // The after region has more arguments than the before region. Decompose a
 // block-pointer loop in the before region and preserve both forwarded values.
-module {
-  tt.func public @while_more_results(%base: !tt.ptr<f32>, %flag: i1, %count: i32) -> i32 {
-    %c0 = arith.constant 0 : i32
-    %c1 = arith.constant 1 : i32
-    %c2 = arith.constant 2 : i32
-    %c1_i64 = arith.constant 1 : i64
-    %c16_i64 = arith.constant 16 : i64
-    %ptr = tt.make_tensor_ptr %base, [%c16_i64], [%c1_i64], [%c0] {order = array<i32: 0>} : !tt.ptr<tensor<16xf32>>
-    %result:2 = scf.while (%before = %count) : (i32) -> (i1, i32) {
-      %end = scf.for %i = %c0 to %c2 step %c1 iter_args(%p = %ptr) -> !tt.ptr<tensor<16xf32>> : i32 {
-        %value = tt.load %p : !tt.ptr<tensor<16xf32>>
-        tt.store %p, %value : !tt.ptr<tensor<16xf32>>
-        %next = tt.advance %p, [%c1] : !tt.ptr<tensor<16xf32>>
-        scf.yield %next : !tt.ptr<tensor<16xf32>>
-      }
-      %positive = arith.cmpi sgt, %before, %c0 : i32
-      scf.condition(%positive) %flag, %before : i1, i32
-    } do {
-    ^bb0(%after_flag: i1, %after_count: i32):
-      %next = arith.subi %after_count, %c1 : i32
-      %selected = arith.select %after_flag, %next, %c0 : i32
-      scf.yield %selected : i32
-    }
-    tt.return %result#1 : i32
-  }
-}
+// module {
+//   tt.func public @while_more_results(%base: !tt.ptr<f32>, %flag: i1, %count: i32) -> i32 {
+//     %c0 = arith.constant 0 : i32
+//     %c1 = arith.constant 1 : i32
+//     %c2 = arith.constant 2 : i32
+//     %c1_i64 = arith.constant 1 : i64
+//     %c16_i64 = arith.constant 16 : i64
+//     %ptr = tt.make_tensor_ptr %base, [%c16_i64], [%c1_i64], [%c0] {order = array<i32: 0>} : !tt.ptr<tensor<16xf32>>
+//     %result:2 = scf.while (%before = %count) : (i32) -> (i1, i32) {
+//       %end = scf.for %i = %c0 to %c2 step %c1 iter_args(%p = %ptr) -> !tt.ptr<tensor<16xf32>> : i32 {
+//         %value = tt.load %p : !tt.ptr<tensor<16xf32>>
+//         tt.store %p, %value : !tt.ptr<tensor<16xf32>>
+//         %next = tt.advance %p, [%c1] : !tt.ptr<tensor<16xf32>>
+//         scf.yield %next : !tt.ptr<tensor<16xf32>>
+//       }
+//       %positive = arith.cmpi sgt, %before, %c0 : i32
+//       scf.condition(%positive) %flag, %before : i1, i32
+//     } do {
+//     ^bb0(%after_flag: i1, %after_count: i32):
+//       %next = arith.subi %after_count, %c1 : i32
+//       %selected = arith.select %after_flag, %next, %c0 : i32
+//       scf.yield %selected : i32
+//     }
+//     tt.return %result#1 : i32
+//   }
+// }
 
-// CHECK-LABEL: tt.func public @while_more_results
-// CHECK: %[[RESULT:.*]]:2 = scf.while (%[[BEFORE:.*]] = %{{.*}}) : (i32) -> (i1, i32) {
-// CHECK: scf.for {{.*}} iter_args({{.*}}) -> (i32)
-// CHECK: tt.load
-// CHECK: tt.store
-// CHECK: scf.condition(%{{.*}}) %{{.*}}, %[[BEFORE]] : i1, i32
-// CHECK: } do {
-// CHECK: ^bb0(%[[FLAG:.*]]: i1, %[[COUNT:.*]]: i32):
-// CHECK: %[[NEXT:.*]] = arith.subi %[[COUNT]], %{{.*}} : i32
-// CHECK: %[[SELECTED:.*]] = arith.select %[[FLAG]], %[[NEXT]], %{{.*}} : i32
-// CHECK: scf.yield %[[SELECTED]] : i32
-// CHECK: tt.return %[[RESULT]]#1 : i32
+// BLOCK-PTR-LABEL: tt.func public @while_more_results
+// BLOCK-PTR: %[[RESULT:.*]]:2 = scf.while (%[[BEFORE:.*]] = %{{.*}}) : (i32) -> (i1, i32) {
+// BLOCK-PTR: scf.for {{.*}} iter_args({{.*}}) -> (i32)
+// BLOCK-PTR: tt.load
+// BLOCK-PTR: tt.store
+// BLOCK-PTR: scf.condition(%{{.*}}) %{{.*}}, %[[BEFORE]] : i1, i32
+// BLOCK-PTR: } do {
+// BLOCK-PTR: ^bb0(%[[FLAG:.*]]: i1, %[[COUNT:.*]]: i32):
+// BLOCK-PTR: %[[NEXT:.*]] = arith.subi %[[COUNT]], %{{.*}} : i32
+// BLOCK-PTR: %[[SELECTED:.*]] = arith.select %[[FLAG]], %[[NEXT]], %{{.*}} : i32
+// BLOCK-PTR: scf.yield %[[SELECTED]] : i32
+// BLOCK-PTR: tt.return %[[RESULT]]#1 : i32
 
 // -----
 

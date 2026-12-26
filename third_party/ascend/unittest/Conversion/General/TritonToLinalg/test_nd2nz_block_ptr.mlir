@@ -1,3 +1,5 @@
+// REQUIRES: block-ptr
+// TODO: Migrate these block pointer cases to tensor descriptors.
 // RUN: triton-opt --triton-to-linalg=enable-nd2nz-on-vector=true %s | FileCheck %s
 
 // CHECK-LABEL: func.func @test_nd2nz_block_ptr

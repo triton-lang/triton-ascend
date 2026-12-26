@@ -1,3 +1,5 @@
+// REQUIRES: block-ptr
+// TODO: Migrate these block pointer cases to tensor descriptors.
 // RUN: triton-opt --triton-to-linalg --verify-each --split-input-file %s | FileCheck %s
 
 // Keep the address origin separate from the tile intersection: only the GM

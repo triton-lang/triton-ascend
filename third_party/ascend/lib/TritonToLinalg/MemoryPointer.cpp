@@ -296,41 +296,9 @@ materializeMemoryPointer(const ptr::PtrInfo &info, Value base,
   int64_t staticOffset =
       getConstantIntValue(offset).value_or(ShapedType::kDynamic);
   if (staticOffset < 0 && !ShapedType::isDynamic(staticOffset)) {
-    Type elementType = baseType.getElementType();
-    int64_t byteOffset;
-    if (!info.block && elementType.isIntOrFloat() &&
-        elementType.getIntOrFloatBitWidth() % 8 == 0 &&
-        !llvm::MulOverflow(
-            staticOffset,
-            static_cast<int64_t>(elementType.getIntOrFloatBitWidth() / 8),
-            byteOffset)) {
-      // Absorb the negative element offset into the underlying byte address
-      // so the buffer presented to the backend has a zero descriptor offset.
-      Value address;
-      if (auto cast = base.getDefiningOp<hivm::PointerCastOp>()) {
-        Value source = cast.getAddrs()[0];
-        Value delta = rewriter.create<arith::ConstantOp>(
-            loc, rewriter.getIntegerAttr(source.getType(), byteOffset));
-        address = rewriter.create<arith::AddIOp>(loc, source, delta);
-      } else {
-        Value source =
-            rewriter.create<memref::ExtractAlignedPointerAsIndexOp>(loc, base);
-        Value delta = rewriter.create<arith::ConstantIndexOp>(loc, byteOffset);
-        Value adjusted = rewriter.create<arith::AddIOp>(loc, source, delta);
-        address = rewriter.create<arith::IndexCastOp>(
-            loc, rewriter.getI64Type(), adjusted);
-      }
-      auto rebasedType = MemRefType::get({ShapedType::kDynamic}, elementType,
-                                         MemRefLayoutAttrInterface(),
-                                         baseType.getMemorySpace());
-      base = createScalarPointerCast(rewriter, loc, rebasedType, address);
-      staticOffset = 0;
-      offset = rewriter.getIndexAttr(0);
-    } else {
-      offset = rewriter.create<arith::ConstantIndexOp>(loc, staticOffset)
-                   .getResult();
-      staticOffset = ShapedType::kDynamic;
-    }
+    offset =
+        rewriter.create<arith::ConstantIndexOp>(loc, staticOffset).getResult();
+    staticOffset = ShapedType::kDynamic;
   }
   auto layout = StridedLayoutAttr::get(rewriter.getContext(), staticOffset,
                                        staticStrides);

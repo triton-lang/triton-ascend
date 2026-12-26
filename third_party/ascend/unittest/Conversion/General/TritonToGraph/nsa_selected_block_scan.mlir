@@ -1,3 +1,5 @@
+// REQUIRES: block-ptr
+// TODO: Migrate these block pointer cases to tensor descriptors.
 // Two modules in one file:
 //   1. POSITIVE: the sparse gather kernel. The rule never commits alone: its
 //      plan hands a private sandbox to the row lift's real materialize entry

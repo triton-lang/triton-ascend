@@ -904,21 +904,10 @@ index 46a08a5f5..b35fba57b 100644
    }
    return success();
 diff --git a/lib/Dialect/Triton/IR/Types.cpp b/lib/Dialect/Triton/IR/Types.cpp
-index d923eb01b..3eb8815e0 100644
+index d923eb01b..d1d9d4356 100644
 --- a/lib/Dialect/Triton/IR/Types.cpp
 +++ b/lib/Dialect/Triton/IR/Types.cpp
-@@ -118,3 +118,9 @@ LogicalResult PointerType::verify(function_ref<InFlightDiagnostic()> emitError,
-                                   Type pointeeType, PtrAddrSpace addressSpace) {
--  if (!pointeeType.isIntOrFloat() && !isa<PackedFloat4E2M1Type>(pointeeType))
-+  // Ascend still uses legacy block pointer IR until descriptor migration is
-+  // complete. Permit a ranked tensor pointee with a supported scalar element.
-+  Type elementType = pointeeType;
-+  if (auto tensor = dyn_cast<RankedTensorType>(pointeeType))
-+    elementType = tensor.getElementType();
-+  if (!elementType.isIntOrFloat() &&
-+      !isa<PackedFloat4E2M1Type>(elementType))
-     return emitError()
-@@ -186,6 +192,23 @@
+@@ -186,6 +186,23 @@ PtrAddrSpace getAddressSpace(Type type) {
    return PtrAddrSpace::Global;
  }
  
@@ -2452,19 +2441,3 @@ index 53a4434e9..6605e2e2c 100644
    }
    // clang-format on
    llvm_unreachable("unknown rounding mode");
-diff --git a/lib/Dialect/Triton/Transforms/RewriteTensorDescriptorToPointer.cpp b/lib/Dialect/Triton/Transforms/RewriteTensorDescriptorToPointer.cpp
-index 434d9dc26..44c7132a0 100644
---- a/lib/Dialect/Triton/Transforms/RewriteTensorDescriptorToPointer.cpp
-+++ b/lib/Dialect/Triton/Transforms/RewriteTensorDescriptorToPointer.cpp
-@@ -84,5 +84,8 @@ Value expandOffsets(OpBuilder &builder, Location loc,
-                     ArrayRef<int64_t> blockShape, Value offsets, unsigned dim) {
--  SmallVector<int64_t> shape(blockShape.size(), 1);
--  shape[dim] = blockShape[dim];
--  return triton::ReshapeOp::create(builder, loc, shape, offsets);
-+  // Preserve axis insertion explicitly for Ascend pointer and mask analysis.
-+  for (unsigned axis = 0; axis < blockShape.size(); ++axis) {
-+    if (axis != dim)
-+      offsets = triton::ExpandDimsOp::create(builder, loc, offsets, axis);
-+  }
-+  return offsets;
- }

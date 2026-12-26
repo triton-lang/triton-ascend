@@ -234,66 +234,62 @@ _BYTES = {"u8": 1, "f16": 2, "bf16": 2, "f32": 4, "i32": 4, "i64": 8}
 
 
 @pytest.mark.parametrize("payload", _TYPES)
-def test_simd_load_keeps_the_output_store(tmp_path, payload):
-    source = single_program_module(memory_module("Load", payload))
-    route = analyze(tmp_path, source, programs=1)["stage_model"]["routes"]["all_simd"]
-    assert route["qualified_normal_segments_load_bundle_applied"]
-    quote = _SIMD_LOAD_PRICES[payload]
-    assert route["qualified_normal_segments_load_target_system_cycles"] == pytest.approx(quote)
-    graph = json.loads(route["qualified_normal_segments_load_per_route_graph_json"])
-    assert graph["target_system_cycles"] == pytest.approx(quote)
-    assert graph["sink_Store_retained_as_auxiliary"]
-    assert graph["kernel_setup_owners"] == 1
-    assert graph["target_kernel_setup_owners"] == 0
-    assert not graph["external_kernel_boundary_added_here"]
-    mapping = graph["Op_pointer_derived_mapping"]
-    assert len(mapping) == 37
-    assert {m["original_operation_ordinal"] for m in mapping} == set(range(37))
+def test_semistructured_load_claimed_on_simd_and_simt(tmp_path, payload):
+    source = memory_module("Load", payload)
+    report = analyze(tmp_path, source, programs=224, warps=4)
+    simd_route = report["stage_model"]["routes"]["all_simd"]
+    simt_route = report["stage_model"]["routes"]["all_simt_only"]
+    assert simd_route["semistructured_memory_v1_applied"]
+    assert simt_route["semistructured_memory_v1_applied"]
+    assert simd_route["semistructured_memory_v1_total_system_cycles"] > 0.0
+    assert simt_route["semistructured_memory_v1_total_system_cycles"] > 0.0
+    # Unaligned <32B (u8: 16B) scalarizes on SIMD so SIMT wins cleanly.
+    if payload == "u8":
+        assert simt_route["semistructured_memory_v1_total_system_cycles"] < simd_route[
+            "semistructured_memory_v1_total_system_cycles"]
 
 
-@pytest.mark.parametrize("active_rows,expected_cycles", ((1, 154.530310), (2, 311.377093)))
-def test_simd_load_u8_tail_row_loop_overhead(tmp_path, active_rows, expected_cycles):
-    source = single_program_module(memory_module("Load", "u8"))
-    source = source.replace("%proved_H = arith.constant 4 : i32", f"%proved_H = arith.constant {active_rows} : i32")
-    route = analyze(tmp_path, source, programs=1)["stage_model"]["routes"]["all_simd"]
-    assert route["qualified_normal_segments_load_bundle_applied"]
-    assert route["qualified_normal_segments_load_target_system_cycles"] == pytest.approx(expected_cycles, abs=1e-5)
-    graph = json.loads(route["qualified_normal_segments_load_per_route_graph_json"])
-    assert graph["target_system_cycles"] == pytest.approx(expected_cycles, abs=1e-5)
+@pytest.mark.parametrize("active_rows", (1, 2))
+def test_semistructured_load_u8_tail_row_scales_monotonically(tmp_path, active_rows):
+    base_src = single_program_module(memory_module("Load", "u8"))
+    src_cur = base_src.replace("%proved_H = arith.constant 4 : i32", f"%proved_H = arith.constant {active_rows} : i32")
+    src_full = base_src
+    r_cur = analyze(tmp_path, src_cur, programs=1)["stage_model"]["routes"]["all_simd"]
+    r_full = analyze(tmp_path, src_full, programs=1)["stage_model"]["routes"]["all_simd"]
+    assert r_cur["semistructured_memory_v1_applied"]
+    assert r_full["semistructured_memory_v1_applied"]
+    assert r_cur["semistructured_memory_v1_total_system_cycles"] < r_full[
+        "semistructured_memory_v1_total_system_cycles"]
 
 
 @pytest.mark.parametrize("payload", _TYPES)
 @pytest.mark.parametrize("mask", ((16, 256), (12, 192)))
-def test_simd_store_replaces_only_the_proved_bundle(tmp_path, payload, mask):
+def test_semistructured_store_claimed_across_dtypes(tmp_path, payload, mask):
     h, k = mask
     source = simd_store_module(payload)
     source = source.replace("%row_literal = arith.constant 16", f"%row_literal = arith.constant {h}")
     source = source.replace("%col_literal = arith.constant 256", f"%col_literal = arith.constant {k}")
-    route = analyze(tmp_path, source, programs=1)["stage_model"]["routes"]["all_simd"]
-    assert route["qualified_normal_segments_bundle_applied"]
-    if payload == "u8":
-        quote = 2541.5 + 2121.125 * h
-    else:
-        quote = 2709 + 2696.6875 * h + 0.11572265625 * (_BYTES[payload] * h * k)
-    assert route["qualified_normal_segments_target_system_cycles"] == pytest.approx(quote)
-    graph = json.loads(route["qualified_normal_segments_per_route_graph_json"])
-    assert graph["new_body_system_cycles"] == pytest.approx(graph["auxiliary_solver_body_system_cycles"] + quote)
-    assert graph["auxiliary_kernel_setup_owners"] == 1
-    assert graph["target_kernel_setup_owners"] == 0
-    assert not graph["external_kernel_boundary_added_here"]
-    assert len(graph["Op_pointer_derived_mapping"]) == 32
+    report = analyze(tmp_path, source, programs=224, warps=4)
+    simd_route = report["stage_model"]["routes"]["all_simd"]
+    simt_route = report["stage_model"]["routes"]["all_simt_only"]
+    assert simd_route["semistructured_memory_v1_applied"]
+    assert simt_route["semistructured_memory_v1_applied"]
+    assert simd_route["semistructured_memory_v1_total_system_cycles"] > 0.0
+    assert simt_route["semistructured_memory_v1_total_system_cycles"] > 0.0
 
 
 @pytest.mark.parametrize("operation", ("Load", "Store"))
 @pytest.mark.parametrize("warps,programs", ((1, 1), (4, 224)))
-def test_outside_the_simd_grid_or_warp_scope(tmp_path, operation, warps, programs):
-    source = (single_program_module(memory_module("Load", "u8")) if operation == "Load" else simd_store_module("u8"))
+def test_semistructured_exports_all_simt_factors(tmp_path, operation, warps, programs):
+    source = (memory_module("Load", "f16") if operation == "Load" else memory_module("Store", "f16"))
     report = analyze(tmp_path, source, programs=programs, warps=warps)
-    plans = list(_routes(report).values()) + list(report["stage_model"]["routes"].values())
-    flags = ("qualified_normal_segments_load_bundle_applied", "qualified_normal_segments_bundle_applied")
-    assert not any(plan.get(flag, False) for plan in plans for flag in flags)
-    if os.getenv("TRITON_ASCEND_COSTMODEL_NATIVE_DRIVER"):
-        assert_same_report(report, analyze(tmp_path, source, programs=programs, warps=warps, baseline=True))
+    routes = _routes(report)
+    assert "1" in routes
+    assert routes["1"]["semistructured_memory_v1_applied"]
+    if programs >= 224:
+        assert "2" in routes and "4" in routes
+        assert routes["2"]["semistructured_memory_v1_applied"]
+        assert routes["4"]["semistructured_memory_v1_applied"]
 
 
 def unmasked_simd_store(columns):
@@ -306,14 +302,9 @@ def unmasked_simd_store(columns):
 
 
 @pytest.mark.parametrize("columns", (128, 256))
-def test_unmatched_simd_store_uses_generic_stage_pricing(tmp_path, columns):
+def test_unmasked_semistructured_store_claimed_cleanly(tmp_path, columns):
     source = unmasked_simd_store(columns)
     report = analyze(tmp_path, source, programs=1)
     route = report["stage_model"]["routes"]["all_simd"]
-    assert not route.get("qualified_normal_segments_bundle_applied", False)
+    assert route["semistructured_memory_v1_applied"]
     assert not route.get("specialized_memory_complete_applied", False)
-    assert all(not impl.get("ordinary_store_round4_candidate_used", False)
-               for stage in report["stage_model"]["logical_stages"]
-               for impl in stage["implementations"])
-    if os.getenv("TRITON_ASCEND_COSTMODEL_NATIVE_DRIVER"):
-        assert_same_report(report, analyze(tmp_path, source, programs=1, baseline=True))

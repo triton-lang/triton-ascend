@@ -3,6 +3,7 @@
 #include "AscendModel/RouteModel/StageRouteCostModel.h"
 #include "AscendModel/RouteModel/Models/ContiguousMemoryCostModel.h"
 #include "AscendModel/RouteModel/Models/LoopCarriedRecurrenceCostModel.h"
+#include "AscendModel/RouteModel/Models/SemiStructuredMemoryCostModel.h"
 #include "AscendModel/RouteModel/Models/StridedMemoryCostModel.h"
 #include "llvm/Support/MathExtras.h"
 
@@ -1506,7 +1507,7 @@ llvm::json::Object StageModelFeatures::toJSON() const {
   return result;
 }
 
-std::array<std::pair<llvm::StringRef, double>, 62>
+std::array<std::pair<llvm::StringRef, double>, 63>
 StageResourceCycles::keyedValues() const {
   return {
       {{"setup", setup},
@@ -1585,6 +1586,7 @@ StageResourceCycles::keyedValues() const {
        {"store_layout_service_per_iteration", storeLayoutService},
        {"contiguous_memory_total_cycles", contiguousMemoryTotal},
        {"strided_memory_total_cycles", stridedMemoryTotal},
+       {"semi_structured_memory_total_cycles", semiStructuredMemoryTotal},
        {"critical_path_per_iteration", criticalPath}}};
 }
 
@@ -3262,6 +3264,110 @@ static void applyStridedMemorySchedule(StageRoutePlan &plan,
        {"strided_memory_v1_total_system_cycles", stridedTotalCycles}});
 }
 
+/// Apply route-level semi-structured memory pricing across all claimed stages
+/// for SIMD, whole-kernel SIMT (F=1/2/4), and mixed localScope SIMT.
+static void applySemiStructuredMemorySchedule(StageRoutePlan &plan,
+                                              const StageCostTable &costTable,
+                                              int64_t logicalPrograms,
+                                              int64_t schedulingSlots) {
+  if (!costTable.semiStructuredMemoryParameters)
+    return;
+
+  const auto &ssParams = *costTable.semiStructuredMemoryParameters;
+  const int64_t gLogical = std::max<int64_t>(1, logicalPrograms);
+  const int64_t pCores = std::max<int64_t>(1, schedulingSlots);
+  const int64_t baseWarps = std::max<int64_t>(1, costTable.baseSimtWarpCount);
+
+  // Unknown indirect table working set defaults to coldHbmRatio = 1.0.
+  const double coldRatio = SemiStructuredMemoryCostModel::computeColdHbmRatio(
+      ssParams, /*workingSetBytes=*/0);
+  const bool isCold = coldRatio >= 0.5;
+
+  int64_t semiStages = 0;
+  double semiTotalCycles = 0.0;
+
+  for (size_t idx = 0; idx < costTable.stages.size(); ++idx) {
+    const LogicalStageCost &st = costTable.stages[idx];
+    const StageImplementationCost *sel =
+        findImplementationCost(st, plan.implementations[idx]);
+    if (!sel || !sel->resources.semiStructuredMemoryClaimed ||
+        sel->semiStructuredOps.empty())
+      continue;
+    if (plan.logicalStageCycles[idx] <= 1.0e-12)
+      continue;
+
+    const StageImplementation &impl = plan.implementations[idx];
+    const int64_t stFactor = (impl.mode == StageMode::SIMT)
+                                 ? std::max<int64_t>(1, impl.superblockFactor)
+                                 : 1;
+    const bool isLocalScope = (impl.mode == StageMode::SIMT && impl.localScope);
+    int64_t stageIters = std::max<int64_t>(1, st.iterationCount);
+    int64_t stageLogical = gLogical;
+    if (st.features.insideGridStrideLoopBody && st.iterationCount == 1 &&
+        plan.runtimeStages[idx].loopIterationCount > 1) {
+      stageIters = plan.runtimeStages[idx].loopIterationCount;
+      stageLogical = std::min(gLogical, pCores);
+    }
+    auto eval = SemiStructuredMemoryCostModel::evaluateStageOps(
+        ssParams, impl.mode, isLocalScope, sel->semiStructuredOps, stageLogical,
+        pCores, baseWarps, stFactor, stageIters, coldRatio);
+
+    const double oldStage = plan.logicalStageCycles[idx];
+    const double reps = static_cast<double>(
+        std::max<int64_t>(1, plan.runtimeStages[idx].loopIterationCount));
+    const double fullBody =
+        std::max(0.0, sel->totalCycles - sel->resources.setup);
+    const double computePerWave =
+        static_cast<double>(std::max<int64_t>(1, st.iterationCount)) *
+        (sel->resources.compute + sel->resources.dot +
+         sel->resources.reduction + sel->resources.shuffle);
+    const double nonSemiWave =
+        (fullBody > sel->semiStructuredMemoryStageCycles + 1.0e-6 &&
+         computePerWave > sel->semiStructuredMemoryStageCycles * 0.5)
+            ? fullBody
+            : 0.0;
+    // Calibrated localScope SMEM bridge tax is already included in eval.
+    if (isLocalScope)
+      plan.scopeHandoffCycles[idx] = 0.0;
+    const double handoff = plan.scopeHandoffCycles[idx];
+    const double newStage =
+        handoff + std::max(eval.totalCycles, reps * nonSemiWave);
+    plan.logicalStageCycles[idx] = newStage;
+    plan.totalCycles = std::max(0.0, plan.totalCycles - oldStage + newStage);
+    ++semiStages;
+    semiTotalCycles += eval.totalCycles;
+  }
+
+  if (semiStages == 0)
+    return;
+
+  deductOverlappingContiguousSetupStages(plan, costTable, semiTotalCycles);
+
+  bool hasUnclaimedGlobalMemoryStage = false;
+  for (size_t idx = 0; idx < costTable.stages.size(); ++idx) {
+    const LogicalStageCost &st = costTable.stages[idx];
+    const StageImplementationCost *sel =
+        findImplementationCost(st, plan.implementations[idx]);
+    if (!sel || plan.logicalStageCycles[idx] <= 1.0e-12)
+      continue;
+    if (!sel->resources.semiStructuredMemoryClaimed &&
+        !sel->resources.stridedMemoryClaimed &&
+        !sel->resources.contiguousMemoryClaimed &&
+        (st.workload.loadBytes > 0.0 || st.workload.storeBytes > 0.0 ||
+         st.model == "scalar_store" || st.model == "scalar_load")) {
+      hasUnclaimedGlobalMemoryStage = true;
+      break;
+    }
+  }
+  setDiagnostics(plan, {{"semistructured_memory_v1_applied", true},
+                        {"semistructured_memory_v1_owns_boundary",
+                         !hasUnclaimedGlobalMemoryStage},
+                        {"semistructured_memory_v1_is_cold", isCold},
+                        {"semistructured_memory_v1_stages", semiStages},
+                        {"semistructured_memory_v1_total_system_cycles",
+                         semiTotalCycles}});
+}
+
 /// Compose one-group Stage costs according to the schedule that the backend
 /// actually materializes on the most-loaded scheduling slot.
 ///
@@ -3371,7 +3477,8 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
     const StageImplementationCost *sel = findImplementationCost(
         costTable.stages[idx], plan.implementations[idx]);
     if (sel && (sel->resources.stridedMemoryClaimed ||
-                sel->resources.contiguousMemoryClaimed)) {
+                sel->resources.contiguousMemoryClaimed ||
+                sel->resources.semiStructuredMemoryClaimed)) {
       hasClaimedDirectMemory = true;
       break;
     }
@@ -4695,6 +4802,8 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
   applyContiguousMemorySchedule(plan, costTable, logicalPrograms,
                                 schedulingSlots);
   applyStridedMemorySchedule(plan, costTable, logicalPrograms, schedulingSlots);
+  applySemiStructuredMemorySchedule(plan, costTable, logicalPrograms,
+                                    schedulingSlots);
   return true;
 }
 

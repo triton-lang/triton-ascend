@@ -12,10 +12,8 @@
 #include "AscendModel/Profile/MicrobenchmarkProfile.h"
 #include "AscendModel/RouteModel/Models/ContiguousMemoryCostModel.h"
 #include "AscendModel/RouteModel/Models/IndirectGatherMemoryCostModel.h"
+#include "AscendModel/RouteModel/Models/SemiStructuredMemoryCostModel.h"
 #include "AscendModel/RouteModel/Models/StridedMemoryCostModel.h"
-#include "AscendModel/RouteModel/NormalSegmentsLoadCandidate.h"
-#include "AscendModel/RouteModel/NormalSegmentsStoreCandidate.h"
-#include "AscendModel/RouteModel/SimtSegmentsCandidate.h"
 #include "AscendModel/RouteModel/StageCostModels.h"
 #include "AscendModel/RouteModel/Transpose/TransposeCostModel.h"
 #include "ascend/include/Utils/SuperBlockFactor.h"
@@ -54,10 +52,7 @@ using namespace mlir;
 using namespace mlir::ascend;
 
 static bool hasCalibratedMemoryStage(const StageRoutePlan &plan) {
-  return plan.diagnostic<bool>(
-             "qualified_normal_segments_load_bundle_applied") ||
-         plan.diagnostic<bool>("qualified_normal_segments_bundle_applied") ||
-         simt_segments::usesCalibratedSegments(plan);
+  return plan.diagnostic<bool>("semistructured_memory_v1_applied");
 }
 
 static bool finiteValues(std::initializer_list<double> values) {
@@ -2536,6 +2531,15 @@ loadCandidateProfileUncached(llvm::StringRef pathRef, unsigned sections,
     if (dependencies)
       dependencies->push_back(resolved);
   }
+  if (auto reference = root->getString("semistructured_memory_profile")) {
+    std::string resolved = resolveProfileReference(path, *reference);
+    auto parameters = SemiStructuredMemoryParameters::load(resolved);
+    if (!parameters)
+      return parameters.takeError();
+    hardware.semiStructuredMemoryParameters = std::move(*parameters);
+    if (dependencies)
+      dependencies->push_back(resolved);
+  }
   if (root->get("simt_indirect_load_model")) {
     hardware.simtIndirectLoadModel =
         reader.string(*root, "simt_indirect_load_model", "profile");
@@ -4396,15 +4400,6 @@ static llvm::Expected<StageCostModelSummary> evaluateStageModel(
                  cost.indirectLoadPricing != "generic_resource_model";
         });
   };
-  qualified_normal_segments::tryApplyStoreCandidate(
-      module, *partition, hardwareProfile, *costTable, partitionerOptions,
-      options, profile.kernelTiming.systemCounterFrequencyMHz, numWarps,
-      *routes);
-  qualified_normal_segments::tryApplyLoadCandidate(
-      module, *partition, hardwareProfile, *costTable, partitionerOptions,
-      options, profile.kernelTiming.systemCounterFrequencyMHz, numWarps,
-      *routes);
-
   // Rank-2 residuals calibrate the generic model, not the fitted fragment.
   // Test the selected implementation independently for each route/factor.
   if (scalarizedRank2IndirectOwner && routes->allSimd.legal &&
@@ -4552,6 +4547,8 @@ static llvm::Expected<StageCostModelSummary> evaluateStageModel(
       nativeIndirectStoreElements += static_cast<double>(shape.second) * count;
   }
   for (auto &[factor, plan] : routes->allSimtFactorPlans) {
+    if (plan.diagnostic<bool>("semistructured_memory_v1_applied"))
+      continue;
     // Frozen native labels use profiler microseconds * 1000.
     if (profile.kernelTiming.systemCounterFrequencyMHz != 1000)
       continue;
@@ -4579,10 +4576,7 @@ static llvm::Expected<StageCostModelSummary> evaluateStageModel(
       nativeChain = true;
     }
   }
-  const bool calibratedSimtSegments = simt_segments::apply(
-      *partition, *costTable, hardwareProfile, options,
-      profile.kernelTiming.systemCounterFrequencyMHz, numWarps, *routes);
-  if (nativeChain || calibratedSimtSegments) {
+  if (nativeChain) {
     // Compare complete elapsed costs for factors; the native envelope already
     // includes fixed/setup/helper costs and supersedes old route residuals.
     const StageRoutePlan *best = nullptr;
@@ -4951,18 +4945,22 @@ static RouteFixedCost routeFixedCost(const CandidateProfile &profile,
   }
   const bool memoryOwnsBoundary =
       plan.diagnostic<bool>("contiguous_memory_v2_owns_boundary") ||
-      plan.diagnostic<bool>("strided_memory_v1_owns_boundary");
+      plan.diagnostic<bool>("strided_memory_v1_owns_boundary") ||
+      plan.diagnostic<bool>("semistructured_memory_v1_owns_boundary");
   if (memoryOwnsBoundary) {
-    // ContiguousMemoryCostModel and StridedMemoryCostModel were calibrated
-    // against the physical-parent boundary curve (without
-    // global_load_boundary_residual) and own multi-parent memory pressure.
-    // Keep launch phase fields intact for diagnostics, and raise
-    // effectiveLaunch so (effectiveLaunch + bodyPressure) reaches at least
-    // max(legacyBoundary, minLaunch).
+    // Contiguous, Strided, and SemiStructured models were calibrated against
+    // the physical-parent boundary curve (without
+    // global_load_boundary_residual) and own multi-parent memory pressure. Keep
+    // launch phase fields intact for diagnostics, and raise effectiveLaunch so
+    // (effectiveLaunch + bodyPressure) reaches at least max(legacyBoundary,
+    // minLaunch).
     const bool hotLaunch =
         plan.diagnostic<bool>("contiguous_memory_v2_owns_boundary")
             ? !plan.diagnostic<bool>("contiguous_memory_v2_is_cold")
-            : !plan.diagnostic<bool>("strided_memory_v1_is_cold");
+            : (plan.diagnostic<bool>("strided_memory_v1_owns_boundary")
+                   ? !plan.diagnostic<bool>("strided_memory_v1_is_cold")
+                   : !plan.diagnostic<bool>(
+                         "semistructured_memory_v1_is_cold"));
     const double minLaunch = (route == kAllSimtOnly)
                                  ? (hotLaunch ? 850.0 : 1050.0)
                                  : (hotLaunch ? 780.0 : 820.0);
@@ -5002,7 +5000,9 @@ completeCandidateCosts(const SimdSimtCostReport &report,
   if (!report.stageModel.allSimt.diagnostic<bool>(
           "contiguous_memory_v2_applied") &&
       !report.stageModel.allSimt.diagnostic<bool>(
-          "strided_memory_v1_applied")) {
+          "strided_memory_v1_applied") &&
+      !report.stageModel.allSimt.diagnostic<bool>(
+          "semistructured_memory_v1_applied")) {
     if (auto adjustment = tinyStraightLineSimtMemoryAdjustment(
             report.stageModel, report.stageModel.allSimt,
             profile.kernelTiming.tinyStraightLineSimtMemoryCompletion))
@@ -5085,7 +5085,8 @@ static void populateSelectedRouteElapsedPrediction(
   prediction.fixedSystemCycles = cost.fixed;
   if (report.decision == SimdSimtCandidateKind::AllSIMTOnly) {
     if (!plan->diagnostic<bool>("contiguous_memory_v2_applied") &&
-        !plan->diagnostic<bool>("strided_memory_v1_applied")) {
+        !plan->diagnostic<bool>("strided_memory_v1_applied") &&
+        !plan->diagnostic<bool>("semistructured_memory_v1_applied")) {
       if (auto adjustment = tinyStraightLineSimtMemoryAdjustment(
               report.stageModel, *plan,
               profile.kernelTiming.tinyStraightLineSimtMemoryCompletion)) {

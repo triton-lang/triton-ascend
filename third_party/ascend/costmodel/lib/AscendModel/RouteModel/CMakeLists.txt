@@ -33,6 +33,7 @@ add_mlir_library(AscendModelRouteModel
   StageCostModels.cpp
   Models/ContiguousMemoryCostModel.cpp
   Models/StridedMemoryCostModel.cpp
+  Models/SemiStructuredMemoryCostModel.cpp
   Models/IndirectGatherMemoryCostModel.cpp
   Models/IndirectMemoryChainCostModel.cpp
   Models/LoopCarriedRecurrenceCostModel.cpp

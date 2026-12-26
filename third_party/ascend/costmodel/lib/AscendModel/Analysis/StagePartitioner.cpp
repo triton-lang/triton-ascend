@@ -1191,6 +1191,16 @@ static void accumulateOneOperation(
     const bool indirect =
         name == "tt.gather" || isLoadedIndexDependentMemoryOp(operation);
     work.memoryAccesses.back().addressDependsOnLoadedIndex = indirect;
+    if (memoryPatterns) {
+      if (const auto *sum = memoryPatterns->lookupSummary(operation)) {
+        uint32_t umask = 0;
+        for (size_t ax = 0; ax < sum->axes.size() && ax < 32; ++ax) {
+          if (sum->axes[ax].offsetAxisInfo == "unstructured")
+            umask |= (uint32_t(1) << ax);
+        }
+        work.memoryAccesses.back().unstructuredAxisMask = umask;
+      }
+    }
     const int64_t contiguousElements =
         work.memoryAccesses.back().provenContiguousElements();
     if (indirect && contiguousElements > 1) {
@@ -1241,6 +1251,16 @@ static void accumulateOneOperation(
                              value.getType(), /*store=*/true, axisAnalyzer));
     const bool indirect = isLoadedIndexDependentMemoryOp(operation);
     work.memoryAccesses.back().addressDependsOnLoadedIndex = indirect;
+    if (memoryPatterns) {
+      if (const auto *sum = memoryPatterns->lookupSummary(operation)) {
+        uint32_t umask = 0;
+        for (size_t ax = 0; ax < sum->axes.size() && ax < 32; ++ax) {
+          if (sum->axes[ax].offsetAxisInfo == "unstructured")
+            umask |= (uint32_t(1) << ax);
+        }
+        work.memoryAccesses.back().unstructuredAxisMask = umask;
+      }
+    }
     const int64_t contiguousElements =
         work.memoryAccesses.back().provenContiguousElements();
     const int64_t bytes =
@@ -3079,6 +3099,11 @@ describeMemoryAccess(Operation *operation, Value pointer, Type valueType,
         llvm::StringRef nm = def->getName().getStringRef();
         if (nm == "tt.splat")
           return false;
+        if (nm == "tt.load" && def->getNumResults() > 0 &&
+            isa<RankedTensorType>(def->getResult(0).getType())) {
+          access.isLoadedDiscreteMask = true;
+          return true;
+        }
         if (nm == "arith.remsi" || nm == "arith.remui")
           return true;
         if (nm == "arith.andi") {
@@ -3166,6 +3191,158 @@ describeMemoryAccess(Operation *operation, Value pointer, Type valueType,
       operation, origPointer, access.elementBits, access.shape);
   access.simtPtrVecBytes = ptrVecBytes;
   access.simtMaskVecBytes = maskVecBytes;
+  // Extract static multiplier P on any loaded-index indirect axis (e.g.
+  // `idx * P` or `idx << s`), and static row/col interval bounds when present.
+  {
+    auto dependsOnVectorLoad = [&](Value root) -> bool {
+      llvm::SmallPtrSet<Operation *, 32> vis;
+      std::function<bool(Value, unsigned)> dfs = [&](Value v,
+                                                     unsigned depth) -> bool {
+        if (!v || depth > 12)
+          return false;
+        Operation *d = v.getDefiningOp();
+        if (!d || !vis.insert(d).second)
+          return false;
+        llvm::StringRef nm = d->getName().getStringRef();
+        if (nm == "tt.splat")
+          return false;
+        if (nm == "tt.load" && d->getNumResults() > 0 &&
+            isa<RankedTensorType>(d->getResult(0).getType()))
+          return true;
+        for (Value opnd : d->getOperands())
+          if (dfs(opnd, depth + 1))
+            return true;
+        return false;
+      };
+      return dfs(root, 0);
+    };
+    llvm::SmallPtrSet<Operation *, 32> pitchVisited;
+    std::function<std::optional<int64_t>(Value, unsigned)> findIndirectPitch =
+        [&](Value v, unsigned depth) -> std::optional<int64_t> {
+      if (!v || depth > 14)
+        return std::nullopt;
+      Operation *def = v.getDefiningOp();
+      if (!def || !pitchVisited.insert(def).second)
+        return std::nullopt;
+      llvm::StringRef nm = def->getName().getStringRef();
+      if (nm == "arith.muli" && def->getNumOperands() == 2) {
+        for (int i = 0; i < 2; ++i) {
+          auto c = getSplatConstantInteger(def->getOperand(1 - i));
+          if (c && *c > 0 && dependsOnVectorLoad(def->getOperand(i)))
+            return *c;
+        }
+      } else if (nm == "arith.shli" && def->getNumOperands() == 2) {
+        auto sh = getSplatConstantInteger(def->getOperand(1));
+        if (sh && *sh >= 0 && *sh < 62 &&
+            dependsOnVectorLoad(def->getOperand(0)))
+          return int64_t(1) << *sh;
+      }
+      for (Value opnd : def->getOperands()) {
+        if (auto p = findIndirectPitch(opnd, depth + 1))
+          return p;
+      }
+      return std::nullopt;
+    };
+    if (isLoadedIndexDependentMemoryOp(operation))
+      access.indirectAxisPitchElements = findIndirectPitch(origPointer, 0);
+  }
+  if (auto maskIdx = getMemoryMaskOperandIndex(operation);
+      maskIdx && *maskIdx < operation->getNumOperands() &&
+      isPredicateType(operation->getOperand(*maskIdx).getType()) &&
+      access.shape.size() >= 2 && !access.isDiscreteMask) {
+    Value mv = operation->getOperand(*maskIdx);
+    const int64_t rows = access.shape.front();
+    const int64_t cols = access.shape.back();
+    std::function<void(Value, unsigned, std::optional<bool>)> extractBounds =
+        [&](Value v, unsigned depth, std::optional<bool> isInnerAxis) {
+          if (!v || depth > 10)
+            return;
+          Operation *def = v.getDefiningOp();
+          if (!def)
+            return;
+          llvm::StringRef nm = def->getName().getStringRef();
+          if (nm == "arith.andi" && def->getNumOperands() == 2) {
+            extractBounds(def->getOperand(0), depth + 1, isInnerAxis);
+            extractBounds(def->getOperand(1), depth + 1, isInnerAxis);
+            return;
+          }
+          if (nm == "tt.broadcast" && def->getNumOperands() == 1) {
+            extractBounds(def->getOperand(0), depth + 1, isInnerAxis);
+            return;
+          }
+          if (nm == "tt.expand_dims" && def->getNumOperands() == 1) {
+            auto ty = dyn_cast<RankedTensorType>(v.getType());
+            std::optional<bool> nextInner = isInnerAxis;
+            if (ty && !nextInner) {
+              if (auto ax = def->getAttrOfType<IntegerAttr>("axis")) {
+                if (ax.getInt() == static_cast<int64_t>(ty.getRank()) - 1)
+                  nextInner = false;
+                else if (ax.getInt() == 0 && ty.getRank() == 2)
+                  nextInner = true;
+              }
+            }
+            extractBounds(def->getOperand(0), depth + 1, nextInner);
+            return;
+          }
+          if (auto cmp = dyn_cast<arith::CmpIOp>(def)) {
+            auto pred = cmp.getPredicate();
+            if (pred == arith::CmpIPredicate::slt ||
+                pred == arith::CmpIPredicate::ult ||
+                pred == arith::CmpIPredicate::sle ||
+                pred == arith::CmpIPredicate::ule) {
+              Value lhs = cmp.getLhs();
+              std::optional<bool> curInner = isInnerAxis;
+              while (Operation *ld = lhs.getDefiningOp()) {
+                llvm::StringRef lnm = ld->getName().getStringRef();
+                if (lnm == "tt.expand_dims" && ld->getNumOperands() == 1) {
+                  auto lty = dyn_cast<RankedTensorType>(lhs.getType());
+                  if (lty && !curInner) {
+                    if (auto ax = ld->getAttrOfType<IntegerAttr>("axis")) {
+                      if (ax.getInt() ==
+                          static_cast<int64_t>(lty.getRank()) - 1)
+                        curInner = false;
+                      else if (ax.getInt() == 0 && lty.getRank() == 2)
+                        curInner = true;
+                    }
+                  }
+                  lhs = ld->getOperand(0);
+                } else if ((lnm == "tt.broadcast" || lnm == "arith.extsi" ||
+                            lnm == "arith.extui") &&
+                           ld->getNumOperands() == 1) {
+                  lhs = ld->getOperand(0);
+                } else {
+                  break;
+                }
+              }
+              if (Operation *rng = lhs.getDefiningOp();
+                  rng && rng->getName().getStringRef() == "tt.make_range") {
+                if (auto bound = getSplatConstantInteger(cmp.getRhs())) {
+                  int64_t active = (pred == arith::CmpIPredicate::sle ||
+                                    pred == arith::CmpIPredicate::ule)
+                                       ? (*bound + 1)
+                                       : *bound;
+                  auto rTy =
+                      dyn_cast<RankedTensorType>(rng->getResult(0).getType());
+                  if (rTy && rTy.getRank() == 1 && active > 0 && curInner) {
+                    int64_t ext = rTy.getDimSize(0);
+                    if (*curInner && ext == cols && active <= cols)
+                      access.staticMaskColBound =
+                          access.staticMaskColBound
+                              ? std::min(*access.staticMaskColBound, active)
+                              : active;
+                    else if (!*curInner && ext == rows && active <= rows)
+                      access.staticMaskRowBound =
+                          access.staticMaskRowBound
+                              ? std::min(*access.staticMaskRowBound, active)
+                              : active;
+                  }
+                }
+              }
+            }
+          }
+        };
+    extractBounds(mv, 0, std::nullopt);
+  }
   return access;
 }
 
@@ -3343,7 +3520,7 @@ struct ComplementaryLoadContext {
     double multiplicity;
     int64_t activeRows;
   };
-  SmallVector<Pending> pending;
+  SmallVector<Pending, 4> pending;
 
   void record(Operation *op, StageWorkload &work, double multiplicity,
               const StageMemoryPatternAnalysis *memoryPatterns,

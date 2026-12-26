@@ -4525,6 +4525,11 @@
       "minLength": 1,
       "description": "Relative path to validated unified 6-layer strided-memory model parameters."
     },
+    "semistructured_memory_profile": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Relative path to validated unified semi-structured indirect-memory model parameters."
+    },
     "microbenchmark_profile": {
       "type": "string",
       "minLength": 1,

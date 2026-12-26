@@ -597,11 +597,14 @@ struct StageModeProfile {
 class IndirectMemoryParameters;
 class ContiguousMemoryParameters;
 class StridedMemoryParameters;
+class SemiStructuredMemoryParameters;
 
 struct HardwareProfile {
   std::shared_ptr<const IndirectMemoryParameters> indirectMemoryParameters;
   std::shared_ptr<const ContiguousMemoryParameters> contiguousMemoryParameters;
   std::shared_ptr<const StridedMemoryParameters> stridedMemoryParameters;
+  std::shared_ptr<const SemiStructuredMemoryParameters>
+      semiStructuredMemoryParameters;
   std::optional<ReductionProfile> reductionProfile;
   int64_t logicalProgramCountHint = 0;
   int64_t physicalCoreCountHint = 0;

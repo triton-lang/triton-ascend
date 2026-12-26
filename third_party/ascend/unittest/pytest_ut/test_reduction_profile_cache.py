@@ -14,7 +14,8 @@ def test_reduction_profile_changes_in_one_process(tmp_path):
     selection = json.loads(source.read_text())
     reduction = json.loads((source.parent / selection["reduction_profile"]).read_text())
     for key in ("microbenchmark_profile", "indirect_memory_profile", "contiguous_memory_profile",
-                "strided_memory_profile", "prefixscan_profile", "bitwise_scan_profile"):
+                "strided_memory_profile", "semistructured_memory_profile", "prefixscan_profile",
+                "bitwise_scan_profile"):
         if key in selection:
             selection[key] = str((source.parent / selection[key]).resolve())
     dependency = tmp_path / "reduction.json"

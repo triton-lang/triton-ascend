@@ -4,6 +4,7 @@
 #include "AscendModel/RouteModel/Models/ContiguousMemoryCostModel.h"
 #include "AscendModel/RouteModel/Models/IndirectGatherMemoryCostModel.h"
 #include "AscendModel/RouteModel/Models/LoopCarriedRecurrenceCostModel.h"
+#include "AscendModel/RouteModel/Models/SemiStructuredMemoryCostModel.h"
 #include "AscendModel/RouteModel/Models/StridedMemoryCostModel.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
@@ -522,6 +523,58 @@ static void mapStridedMemoryCompletion(
   resources.stridedMemoryTotal = eval.waveWindowCycles;
   if (outStridedOps)
     *outStridedOps = std::move(claimedStrided);
+  if (outHasLoopAccum)
+    *outHasLoopAccum = hasLoopAccum;
+}
+
+static void mapSemiStructuredMemoryCompletion(
+    const LogicalStage &stage, const StageWorkload &work, StageMode mode,
+    int64_t superblockFactor, bool localScope,
+    const HardwareProfile *hardwareProfile, bool allowSemiStructuredModel,
+    StageResourceCycles &resources,
+    std::vector<SemiStructuredOpDesc> *outSemiOps = nullptr,
+    bool *outHasLoopAccum = nullptr) {
+  if (!allowSemiStructuredModel || !hardwareProfile ||
+      !hardwareProfile->semiStructuredMemoryParameters)
+    return;
+  // Explicit software grid-stride loops on SIMT already have a dedicated
+  // calibrated grid_stride_loop envelope (startup + incremental service +
+  // boundary ownership) in the route profile; defer those loop-body loads so
+  // small grid-stride microkernels keep their exact calibrated envelope.
+  if (stage.features.insideGridStrideLoopBody && mode == StageMode::SIMT &&
+      !localScope && work.indirectStoreTransactions <= 0.0 &&
+      !hardwareProfile->simt.gridStrideIndirectLoadCyclesByWarpInstructions
+           .empty())
+    return;
+  std::vector<SemiStructuredOpDesc> claimed;
+  bool hasLoopAccum = true;
+  if (!SemiStructuredMemoryCostModel::tryClaimStage(stage, claimed,
+                                                    hasLoopAccum))
+    return;
+  resources.semiStructuredMemoryClaimed = true;
+  resources.semiStructuredMemoryClaimedOps =
+      static_cast<int64_t>(claimed.size());
+  if (!stage.features.hasReduction) {
+    resources.irregularPhysicalMaterialization = 0.0;
+    resources.irregularFullPhysicalMaterialization = 0.0;
+    resources.irregularTailMaterialization = 0.0;
+    resources.irregularMaskedTileFloor = 0.0;
+  }
+  const int64_t logicalPrograms =
+      std::max<int64_t>(1, hardwareProfile->logicalProgramCountHint);
+  const int64_t physicalCores = hardwareProfile->physicalCoreCountHint > 0
+                                    ? hardwareProfile->physicalCoreCountHint
+                                    : 56;
+  const double coldRatio = SemiStructuredMemoryCostModel::computeColdHbmRatio(
+      *hardwareProfile->semiStructuredMemoryParameters, /*workingSetBytes=*/0);
+  auto eval = SemiStructuredMemoryCostModel::evaluateStageOps(
+      *hardwareProfile->semiStructuredMemoryParameters, mode, localScope,
+      claimed, logicalPrograms, physicalCores,
+      hardwareProfile->baseSimtWarpCount, superblockFactor,
+      std::max<int64_t>(1, stage.iterationCount), coldRatio);
+  resources.semiStructuredMemoryTotal = eval.singleWaveCycles;
+  if (outSemiOps)
+    *outSemiOps = std::move(claimed);
   if (outHasLoopAccum)
     *outHasLoopAccum = hasLoopAccum;
 }
@@ -1234,7 +1287,10 @@ mapWorkload(const LogicalStage &stage, const StageModeProfile &profile,
             bool allowContiguousModel = true,
             std::vector<StridedOpDesc> *outStridedOps = nullptr,
             bool *outStridedHasLoopAccum = nullptr,
-            bool allowStridedModel = true) {
+            bool allowStridedModel = true,
+            std::vector<SemiStructuredOpDesc> *outSemiOps = nullptr,
+            bool *outSemiHasLoopAccum = nullptr,
+            bool allowSemiStructuredModel = true, bool localScope = false) {
   StageResourceCycles resources;
   resources.fittedReductionLatency = calibratedReduction.value_or(0.0);
   // Accesses priced by the closed-form strided-direct mechanism.  The masked
@@ -1543,298 +1599,121 @@ mapWorkload(const LogicalStage &stage, const StageModeProfile &profile,
       stage.costModelKind == StageCostModelKind::PartialContinuousTileMemory ||
       work.indirectLoadTransactions > 0.0 ||
       work.indirectStoreTransactions > 0.0) {
-    const double loads = work.loadWarpInstructions;
-    const double stores = work.storeWarpInstructions;
-    double curvedLoadBytes = 0.0;
-    double curvedLoadOperations = 0.0;
-    double curvedLoadWarpInstructions = 0.0;
-    double curvedStoreBytes = 0.0;
-    double curvedStoreOperations = 0.0;
-    double curvedStoreWarpInstructions = 0.0;
-    double loadStartup = 0.0;
-    // Fits are target A/B increments, not whole-stage envelopes. Cover the
-    // target once and leave unrelated memory and helper resources untouched.
-    if (fitted.load) {
-      resources.load += *fitted.load;
-      curvedLoadBytes = work.indirectLoadBytes;
-      curvedLoadOperations = 1.0;
-      curvedLoadWarpInstructions = work.indirectLoadTransactions;
-    }
-    if (fitted.store) {
-      resources.store += *fitted.store;
-      curvedStoreBytes = work.indirectStoreBytes;
-      curvedStoreOperations = 1.0;
-      curvedStoreWarpInstructions = work.indirectStoreTransactions;
-    }
-    std::map<std::tuple<int64_t, int64_t, int64_t>, double>
-        coveredSegmentedLoadCounts;
-    const auto factorLoad =
-        profile.indirectLoadGroupCyclesByFactorAndWarpInstructions.find(
-            superblockFactor);
-    const auto factorStartup =
-        profile.indirectLoadGroupStartupCyclesByFactorAndWarpInstructions.find(
-            superblockFactor);
-    const bool hasGridStrideLoadCurve =
-        !profile.gridStrideIndirectLoadCyclesByWarpInstructions.empty() ||
-        !profile.gridStrideIndirectLoadCyclesByFactorAndWarpInstructions
-             .empty();
-    const bool dynamicGridStride = stage.features.insideGridStrideLoopBody &&
-                                   (!simd || hasGridStrideLoadCurve);
-    const auto factorGridStrideLoad =
-        profile.gridStrideIndirectLoadCyclesByFactorAndWarpInstructions.find(
-            superblockFactor);
-    const auto factorGridStrideStartup =
-        profile.gridStrideIndirectLoadStartupCyclesByFactorAndWarpInstructions
-            .find(superblockFactor);
-    const bool useFactorGridStrideLoad =
-        dynamicGridStride &&
-        factorGridStrideLoad !=
-            profile.gridStrideIndirectLoadCyclesByFactorAndWarpInstructions
-                .end();
-    const bool usePerProgramGridStrideLoad =
-        dynamicGridStride && !useFactorGridStrideLoad &&
-        !profile.gridStrideIndirectLoadCyclesByWarpInstructions.empty();
-    const std::map<int64_t, double> &baseLoadCurve =
-        useFactorGridStrideLoad ? factorGridStrideLoad->second
-        : usePerProgramGridStrideLoad
-            ? profile.gridStrideIndirectLoadCyclesByWarpInstructions
-        : factorLoad !=
-                profile.indirectLoadGroupCyclesByFactorAndWarpInstructions.end()
-            ? factorLoad->second
-            : profile.indirectLoadSystemCyclesByWarpInstructions;
-    const std::map<int64_t, double> &startupCurve =
-        dynamicGridStride &&
-                factorGridStrideStartup !=
-                    profile
-                        .gridStrideIndirectLoadStartupCyclesByFactorAndWarpInstructions
-                        .end()
-            ? factorGridStrideStartup->second
-        : dynamicGridStride &&
-                !profile.gridStrideIndirectLoadStartupCyclesByWarpInstructions
-                     .empty()
-            ? profile.gridStrideIndirectLoadStartupCyclesByWarpInstructions
-        : factorStartup !=
-                profile
-                    .indirectLoadGroupStartupCyclesByFactorAndWarpInstructions
-                    .end()
-            ? factorStartup->second
-            : profile.indirectLoadStartupSystemCyclesByWarpInstructions;
-    std::map<std::tuple<int64_t, int64_t, int64_t>, double>
-        coveredRowSegmentedLoadCounts;
-    std::map<std::tuple<int64_t, int64_t, int64_t>, double>
-        coveredTransposedSegmentedLoadCounts;
-    std::vector<std::pair<std::tuple<int64_t, int64_t, int64_t>, double>>
-        uncoveredSimdTransposedLoads;
-    for (const auto &[shape, count] : work.segmentedIndirectLoadCounts) {
-      if (fitted.load)
-        break;
-      const int64_t bytes = std::get<0>(shape);
-      const int64_t elements = std::get<1>(shape);
-      const int64_t contiguousElements = std::get<2>(shape);
-      if (elements <= 0 || contiguousElements <= 0)
-        continue;
-      const auto *segmentedSurfaces =
-          bytes == elements * 2
-              ? &profile
-                     .segmentedIndirectLoadGroupCyclesByFactorSegmentsAndContiguousElements
-          : bytes == elements * 4
-              ? &profile
-                     .segmentedIndirectLoadFp32GroupCyclesByFactorSegmentsAndContiguousElements
-              : nullptr;
-      const auto *transposedSurfaces =
-          bytes == elements * 2
-              ? &profile
-                     .segmentedIndirectLoadTransposedGroupCyclesByFactorSegmentsAndContiguousElements
-          : bytes == elements * 4
-              ? &profile
-                     .segmentedIndirectLoadTransposedFp32GroupCyclesByFactorSegmentsAndContiguousElements
-              : nullptr;
-      const int64_t segments = llvm::divideCeil(elements, contiguousElements);
-      const auto transposedIt =
-          work.transposedSegmentedIndirectLoadCounts.find(shape);
-      const double transposedCount =
-          transposedIt == work.transposedSegmentedIndirectLoadCounts.end()
-              ? 0.0
-              : transposedIt->second;
-      const double rowCount = std::max(0.0, count - transposedCount);
-      double pricedRowCount = 0.0;
-      double pricedTransposedCount = 0.0;
-      if (segmentedSurfaces && rowCount > 0.0) {
-        const auto segmentedFactor = segmentedSurfaces->find(superblockFactor);
-        if (segmentedFactor != segmentedSurfaces->end()) {
-          auto body = interpolateBoundedRowExtentSurface(
-              segmentedFactor->second, segments, contiguousElements);
-          if (body) {
-            resources.indirectLoadGroup += rowCount * *body;
-            pricedRowCount = rowCount;
-            coveredRowSegmentedLoadCounts[shape] += rowCount;
-          }
-        }
+    mapSemiStructuredMemoryCompletion(
+        stage, work, mode, superblockFactor, localScope, hardwareProfile,
+        allowSemiStructuredModel, resources, outSemiOps, outSemiHasLoopAccum);
+    if (resources.semiStructuredMemoryClaimed) {
+      // Claimed by the unified SemiStructuredMemoryCostModel (Layers 0-5).
+      // All indirect + companion contiguous ops in this stage are priced
+      // directly from profiles/semistructured_memory/ascend_950pr_v1.json.
+    } else {
+      const double loads = work.loadWarpInstructions;
+      const double stores = work.storeWarpInstructions;
+      double curvedLoadBytes = 0.0;
+      double curvedLoadOperations = 0.0;
+      double curvedLoadWarpInstructions = 0.0;
+      double curvedStoreBytes = 0.0;
+      double curvedStoreOperations = 0.0;
+      double curvedStoreWarpInstructions = 0.0;
+      double loadStartup = 0.0;
+      // Fits are target A/B increments, not whole-stage envelopes. Cover the
+      // target once and leave unrelated memory and helper resources untouched.
+      if (fitted.load) {
+        resources.load += *fitted.load;
+        curvedLoadBytes = work.indirectLoadBytes;
+        curvedLoadOperations = 1.0;
+        curvedLoadWarpInstructions = work.indirectLoadTransactions;
       }
-      if (simd && rowCount > pricedRowCount && superblockFactor == 1 &&
-          (bytes == elements * 2 || bytes == elements * 4) &&
-          contiguousElements >= 32) {
-        // Uncovered SIMD row-contiguous segmented indirect loads lower to
-        // per-segment ExtractedLoadOrStore DMA copies on Ascend950PR.
-        // Frozen OLS fit on 16 TRAIN points (independent 14-point DEV across
-        // fp16/bf16/fp32, S in [16,64], C in [64,256]: DEV MAPE = 4.90%).
-        constexpr double kSimdRowSegmentedLoadInterceptCycles = 105.839752;
-        constexpr double kSimdRowSegmentedLoadPerSegmentCycles = 16.920359;
-        const double uncoveredRow = rowCount - pricedRowCount;
-        const double bodyCycles = kSimdRowSegmentedLoadInterceptCycles +
-                                  kSimdRowSegmentedLoadPerSegmentCycles *
-                                      static_cast<double>(segments);
-        resources.indirectLoadGroup += uncoveredRow * bodyCycles;
-        pricedRowCount = rowCount;
-        coveredRowSegmentedLoadCounts[shape] += uncoveredRow;
+      if (fitted.store) {
+        resources.store += *fitted.store;
+        curvedStoreBytes = work.indirectStoreBytes;
+        curvedStoreOperations = 1.0;
+        curvedStoreWarpInstructions = work.indirectStoreTransactions;
       }
-      if (transposedSurfaces && transposedCount > 0.0) {
-        const auto transposedFactor =
-            transposedSurfaces->find(superblockFactor);
-        if (transposedFactor != transposedSurfaces->end()) {
-          auto body = interpolateBoundedRowExtentSurface(
-              transposedFactor->second, segments, contiguousElements);
-          if (body) {
-            resources.indirectLoadGroup += transposedCount * *body;
-            pricedTransposedCount = transposedCount;
-            coveredTransposedSegmentedLoadCounts[shape] += transposedCount;
-          }
-        }
-      }
-      if (simd && transposedCount > pricedTransposedCount) {
-        // When the unit-stride axis is not innermost (e.g. strides=[1, ?]),
-        // SIMD cannot coalesce rows into contiguous DMA segments. If no
-        // measured transposed surface covers this shape, fall back to discrete
-        // indirect load pricing rather than row-major segment pricing.
-        uncoveredSimdTransposedLoads.emplace_back(
-            shape, transposedCount - pricedTransposedCount);
-      }
-      const double pricedCount = pricedRowCount + pricedTransposedCount;
-      if (pricedCount <= 0.0)
-        continue;
-      curvedLoadBytes += pricedCount * bytes;
-      curvedLoadOperations += pricedCount;
-      curvedLoadWarpInstructions +=
-          pricedCount * llvm::divideCeil(elements, int64_t(32));
-      coveredSegmentedLoadCounts[shape] += pricedCount;
-    }
-    auto priceDiscreteIndirectLoad = [&](int64_t bytes, int64_t elements,
-                                         double count) -> bool {
-      const int64_t warpInstructions = llvm::divideCeil(elements, int64_t(32));
-      // SIMD lowers a non-uniform loaded-index tensor to discrete element
-      // accesses.
-      const bool useElementLoadCurve =
-          !dynamicGridStride &&
-          !profile.indirectLoadSystemCyclesByElements.empty() &&
-          (simd || bytes == elements * 4);
-      const std::map<int64_t, double> &loadCurve =
-          useElementLoadCurve ? profile.indirectLoadSystemCyclesByElements
-                              : baseLoadCurve;
-      const bool supportedElementWidth =
-          bytes == elements * 2 ||
-          (useElementLoadCurve && bytes == elements * 4);
-      if (!supportedElementWidth || loadCurve.empty() || startupCurve.empty())
-        return false;
-      const int64_t loadCurveWork =
-          useElementLoadCurve ? elements : warpInstructions;
-      const double loadCycles =
-          count * interpolateOperationCost(loadCurve, loadCurveWork);
-      resources.indirectLoadGroup += loadCycles;
-      if (!simd && usePerProgramGridStrideLoad)
-        resources.gridStrideIndirectLoadPerProgram += loadCycles;
-      loadStartup = std::max(
-          loadStartup, interpolateEnvelopeCost(startupCurve, warpInstructions));
-      curvedLoadBytes += count * bytes;
-      curvedLoadOperations += count;
-      curvedLoadWarpInstructions += count * warpInstructions;
-      return true;
-    };
-    for (const auto &[shape, count] : work.indirectLoadCounts) {
-      if (fitted.load)
-        break;
-      priceDiscreteIndirectLoad(shape.first, shape.second, count);
-    }
-    for (const auto &[shape, count] : uncoveredSimdTransposedLoads) {
-      if (fitted.load)
-        break;
-      if (priceDiscreteIndirectLoad(std::get<0>(shape), std::get<1>(shape),
-                                    count)) {
-        coveredSegmentedLoadCounts[shape] += count;
-        coveredTransposedSegmentedLoadCounts[shape] += count;
-      }
-    }
-    if (curvedLoadOperations > 0.0) {
-      if (dynamicGridStride) {
-        resources.gridStrideStartup = loadStartup;
-        if (useFactorGridStrideLoad)
-          resources.gridStrideFactorSpecificResourceBody = true;
-      } else
-        resources.indirectLoadGroupStartup = loadStartup;
-    }
-    // Loaded-index stores are indexed by distinct destination segments.
-    if (!fitted.store && !profile.indirectStoreSystemCyclesBySegments.empty()) {
-      auto priceStore = [&](int64_t bytes, int64_t elements,
-                            int64_t contiguousElements, double count) {
-        if (bytes != elements * 4 || elements <= 0 || contiguousElements <= 0)
-          return;
-        const int64_t segments = llvm::divideCeil(elements, contiguousElements);
-        resources.store +=
-            count * interpolateOperationCost(
-                        profile.indirectStoreSystemCyclesBySegments, segments);
-        curvedStoreBytes += count * bytes;
-        curvedStoreOperations += count;
-        curvedStoreWarpInstructions +=
-            count * llvm::divideCeil(elements, int64_t(32));
-      };
-      for (const auto &[shape, count] : work.indirectStoreCounts)
-        priceStore(shape.first, shape.second, 1, count);
-      for (const auto &[shape, count] : work.segmentedIndirectStoreCounts)
-        priceStore(std::get<0>(shape), std::get<1>(shape), std::get<2>(shape),
-                   count);
-    }
-
-    // Exact dtype/shape curves are stronger evidence, but they are not an
-    // admission policy.
-    constexpr double coverageTolerance = 1.0e-9;
-    // A measured curve owns complete transfers and must not receive a second
-    // discount. For generic service, complementary row masks bound the union
-    // by one tile; the two issued operations/startups are still paid below.
-    const bool genericLoadService = curvedLoadBytes == 0.0 && !fitted.load;
-    const double loadBytesCredit =
-        genericLoadService ? work.complementaryLoadBytesCredit : 0.0;
-    const double loadWarpCredit =
-        genericLoadService ? work.complementaryLoadWarpServiceCredit : 0.0;
-    const double uncoveredLoadBytes =
-        std::max(0.0, work.loadBytes - curvedLoadBytes - loadBytesCredit);
-    const double uncoveredLoadOperations =
-        std::max(0.0, work.loadOperations - curvedLoadOperations);
-    const double uncoveredLoadWarpInstructions =
-        std::max(0.0, loads - curvedLoadWarpInstructions - loadWarpCredit);
-    const bool hasFallbackLoad =
-        uncoveredLoadBytes > coverageTolerance ||
-        uncoveredLoadOperations > coverageTolerance ||
-        uncoveredLoadWarpInstructions > coverageTolerance;
-    const double uncoveredStoreBytes =
-        std::max(0.0, work.storeBytes - curvedStoreBytes);
-    const double uncoveredStoreOperations =
-        std::max(0.0, work.storeOperations - curvedStoreOperations);
-    const double uncoveredStoreWarpInstructions =
-        std::max(0.0, stores - curvedStoreWarpInstructions);
-    const bool hasFallbackStore =
-        uncoveredStoreWarpInstructions > coverageTolerance ||
-        uncoveredStoreBytes > coverageTolerance ||
-        uncoveredStoreOperations > coverageTolerance;
-    resources.indirectMemoryAnalyticalFallback =
-        hasFallbackLoad || hasFallbackStore;
-    if (simd) {
-      resources.load +=
-          uncoveredLoadOperations * profile.loadOperationSetupCycles +
-          uncoveredLoadBytes / profile.loadBytesPerCycle;
+      std::map<std::tuple<int64_t, int64_t, int64_t>, double>
+          coveredSegmentedLoadCounts;
+      const auto factorLoad =
+          profile.indirectLoadGroupCyclesByFactorAndWarpInstructions.find(
+              superblockFactor);
+      const auto factorStartup =
+          profile.indirectLoadGroupStartupCyclesByFactorAndWarpInstructions
+              .find(superblockFactor);
+      const bool hasGridStrideLoadCurve =
+          !profile.gridStrideIndirectLoadCyclesByWarpInstructions.empty() ||
+          !profile.gridStrideIndirectLoadCyclesByFactorAndWarpInstructions
+               .empty();
+      const bool dynamicGridStride = stage.features.insideGridStrideLoopBody &&
+                                     (!simd || hasGridStrideLoadCurve);
+      const auto factorGridStrideLoad =
+          profile.gridStrideIndirectLoadCyclesByFactorAndWarpInstructions.find(
+              superblockFactor);
+      const auto factorGridStrideStartup =
+          profile.gridStrideIndirectLoadStartupCyclesByFactorAndWarpInstructions
+              .find(superblockFactor);
+      const bool useFactorGridStrideLoad =
+          dynamicGridStride &&
+          factorGridStrideLoad !=
+              profile.gridStrideIndirectLoadCyclesByFactorAndWarpInstructions
+                  .end();
+      const bool usePerProgramGridStrideLoad =
+          dynamicGridStride && !useFactorGridStrideLoad &&
+          !profile.gridStrideIndirectLoadCyclesByWarpInstructions.empty();
+      const std::map<int64_t, double> &baseLoadCurve =
+          useFactorGridStrideLoad ? factorGridStrideLoad->second
+          : usePerProgramGridStrideLoad
+              ? profile.gridStrideIndirectLoadCyclesByWarpInstructions
+          : factorLoad !=
+                  profile.indirectLoadGroupCyclesByFactorAndWarpInstructions
+                      .end()
+              ? factorLoad->second
+              : profile.indirectLoadSystemCyclesByWarpInstructions;
+      const std::map<int64_t, double> &startupCurve =
+          dynamicGridStride &&
+                  factorGridStrideStartup !=
+                      profile
+                          .gridStrideIndirectLoadStartupCyclesByFactorAndWarpInstructions
+                          .end()
+              ? factorGridStrideStartup->second
+          : dynamicGridStride &&
+                  !profile.gridStrideIndirectLoadStartupCyclesByWarpInstructions
+                       .empty()
+              ? profile.gridStrideIndirectLoadStartupCyclesByWarpInstructions
+          : factorStartup !=
+                  profile
+                      .indirectLoadGroupStartupCyclesByFactorAndWarpInstructions
+                      .end()
+              ? factorStartup->second
+              : profile.indirectLoadStartupSystemCyclesByWarpInstructions;
+      std::map<std::tuple<int64_t, int64_t, int64_t>, double>
+          coveredRowSegmentedLoadCounts;
+      std::map<std::tuple<int64_t, int64_t, int64_t>, double>
+          coveredTransposedSegmentedLoadCounts;
+      std::vector<std::pair<std::tuple<int64_t, int64_t, int64_t>, double>>
+          uncoveredSimdTransposedLoads;
       for (const auto &[shape, count] : work.segmentedIndirectLoadCounts) {
         if (fitted.load)
           break;
+        const int64_t bytes = std::get<0>(shape);
         const int64_t elements = std::get<1>(shape);
         const int64_t contiguousElements = std::get<2>(shape);
+        if (elements <= 0 || contiguousElements <= 0)
+          continue;
+        const auto *segmentedSurfaces =
+            bytes == elements * 2
+                ? &profile
+                       .segmentedIndirectLoadGroupCyclesByFactorSegmentsAndContiguousElements
+            : bytes == elements * 4
+                ? &profile
+                       .segmentedIndirectLoadFp32GroupCyclesByFactorSegmentsAndContiguousElements
+                : nullptr;
+        const auto *transposedSurfaces =
+            bytes == elements * 2
+                ? &profile
+                       .segmentedIndirectLoadTransposedGroupCyclesByFactorSegmentsAndContiguousElements
+            : bytes == elements * 4
+                ? &profile
+                       .segmentedIndirectLoadTransposedFp32GroupCyclesByFactorSegmentsAndContiguousElements
+                : nullptr;
         const int64_t segments = llvm::divideCeil(elements, contiguousElements);
         const auto transposedIt =
             work.transposedSegmentedIndirectLoadCounts.find(shape);
@@ -1843,38 +1722,233 @@ mapWorkload(const LogicalStage &stage, const StageModeProfile &profile,
                 ? 0.0
                 : transposedIt->second;
         const double rowCount = std::max(0.0, count - transposedCount);
-        const auto coveredRowIt = coveredRowSegmentedLoadCounts.find(shape);
-        const double coveredRow =
-            coveredRowIt == coveredRowSegmentedLoadCounts.end()
-                ? 0.0
-                : coveredRowIt->second;
-        const auto coveredTransposedIt =
-            coveredTransposedSegmentedLoadCounts.find(shape);
-        const double coveredTransposed =
-            coveredTransposedIt == coveredTransposedSegmentedLoadCounts.end()
-                ? 0.0
-                : coveredTransposedIt->second;
-        const double uncoveredRow = std::max(0.0, rowCount - coveredRow);
-        const double uncoveredTransposed =
-            std::max(0.0, transposedCount - coveredTransposed);
-        resources.load += uncoveredRow * std::max<int64_t>(0, segments - 1) *
-                          profile.loadOperationSetupCycles;
-        resources.load += uncoveredTransposed *
-                          std::max<int64_t>(0, elements - 1) *
-                          profile.loadOperationSetupCycles;
+        double pricedRowCount = 0.0;
+        double pricedTransposedCount = 0.0;
+        if (segmentedSurfaces && rowCount > 0.0) {
+          const auto segmentedFactor =
+              segmentedSurfaces->find(superblockFactor);
+          if (segmentedFactor != segmentedSurfaces->end()) {
+            auto body = interpolateBoundedRowExtentSurface(
+                segmentedFactor->second, segments, contiguousElements);
+            if (body) {
+              resources.indirectLoadGroup += rowCount * *body;
+              pricedRowCount = rowCount;
+              coveredRowSegmentedLoadCounts[shape] += rowCount;
+            }
+          }
+        }
+        if (simd && rowCount > pricedRowCount && superblockFactor == 1 &&
+            (bytes == elements * 2 || bytes == elements * 4) &&
+            contiguousElements >= 32) {
+          // Uncovered SIMD row-contiguous segmented indirect loads lower to
+          // per-segment ExtractedLoadOrStore DMA copies on Ascend950PR.
+          // Frozen OLS fit on 16 TRAIN points (independent 14-point DEV across
+          // fp16/bf16/fp32, S in [16,64], C in [64,256]: DEV MAPE = 4.90%).
+          constexpr double kSimdRowSegmentedLoadInterceptCycles = 105.839752;
+          constexpr double kSimdRowSegmentedLoadPerSegmentCycles = 16.920359;
+          const double uncoveredRow = rowCount - pricedRowCount;
+          const double bodyCycles = kSimdRowSegmentedLoadInterceptCycles +
+                                    kSimdRowSegmentedLoadPerSegmentCycles *
+                                        static_cast<double>(segments);
+          resources.indirectLoadGroup += uncoveredRow * bodyCycles;
+          pricedRowCount = rowCount;
+          coveredRowSegmentedLoadCounts[shape] += uncoveredRow;
+        }
+        if (transposedSurfaces && transposedCount > 0.0) {
+          const auto transposedFactor =
+              transposedSurfaces->find(superblockFactor);
+          if (transposedFactor != transposedSurfaces->end()) {
+            auto body = interpolateBoundedRowExtentSurface(
+                transposedFactor->second, segments, contiguousElements);
+            if (body) {
+              resources.indirectLoadGroup += transposedCount * *body;
+              pricedTransposedCount = transposedCount;
+              coveredTransposedSegmentedLoadCounts[shape] += transposedCount;
+            }
+          }
+        }
+        if (simd && transposedCount > pricedTransposedCount) {
+          // When the unit-stride axis is not innermost (e.g. strides=[1, ?]),
+          // SIMD cannot coalesce rows into contiguous DMA segments. If no
+          // measured transposed surface covers this shape, fall back to
+          // discrete indirect load pricing rather than row-major segment
+          // pricing.
+          uncoveredSimdTransposedLoads.emplace_back(
+              shape, transposedCount - pricedTransposedCount);
+        }
+        const double pricedCount = pricedRowCount + pricedTransposedCount;
+        if (pricedCount <= 0.0)
+          continue;
+        curvedLoadBytes += pricedCount * bytes;
+        curvedLoadOperations += pricedCount;
+        curvedLoadWarpInstructions +=
+            pricedCount * llvm::divideCeil(elements, int64_t(32));
+        coveredSegmentedLoadCounts[shape] += pricedCount;
       }
-      resources.store +=
-          uncoveredStoreOperations * profile.storeOperationSetupCycles +
-          uncoveredStoreBytes / profile.storeBytesPerCycle;
-    } else {
-      const double rowCredit =
-          genericLoadService ? inactiveRowLoadWarpCredit : 0.0;
-      resources.genericGmLoadWarpInstructions =
-          std::max(0.0, uncoveredLoadWarpInstructions - rowCredit);
-      resources.load += resources.genericGmLoadWarpInstructions /
-                        profile.loadWarpInstructionsPerCycle;
-      resources.store += uncoveredStoreWarpInstructions /
-                         profile.storeWarpInstructionsPerCycle;
+      auto priceDiscreteIndirectLoad = [&](int64_t bytes, int64_t elements,
+                                           double count) -> bool {
+        const int64_t warpInstructions =
+            llvm::divideCeil(elements, int64_t(32));
+        // SIMD lowers a non-uniform loaded-index tensor to discrete element
+        // accesses.
+        const bool useElementLoadCurve =
+            !dynamicGridStride &&
+            !profile.indirectLoadSystemCyclesByElements.empty() &&
+            (simd || bytes == elements * 4);
+        const std::map<int64_t, double> &loadCurve =
+            useElementLoadCurve ? profile.indirectLoadSystemCyclesByElements
+                                : baseLoadCurve;
+        const bool supportedElementWidth =
+            bytes == elements * 2 ||
+            (useElementLoadCurve && bytes == elements * 4);
+        if (!supportedElementWidth || loadCurve.empty() || startupCurve.empty())
+          return false;
+        const int64_t loadCurveWork =
+            useElementLoadCurve ? elements : warpInstructions;
+        const double loadCycles =
+            count * interpolateOperationCost(loadCurve, loadCurveWork);
+        resources.indirectLoadGroup += loadCycles;
+        if (!simd && usePerProgramGridStrideLoad)
+          resources.gridStrideIndirectLoadPerProgram += loadCycles;
+        loadStartup =
+            std::max(loadStartup,
+                     interpolateEnvelopeCost(startupCurve, warpInstructions));
+        curvedLoadBytes += count * bytes;
+        curvedLoadOperations += count;
+        curvedLoadWarpInstructions += count * warpInstructions;
+        return true;
+      };
+      for (const auto &[shape, count] : work.indirectLoadCounts) {
+        if (fitted.load)
+          break;
+        priceDiscreteIndirectLoad(shape.first, shape.second, count);
+      }
+      for (const auto &[shape, count] : uncoveredSimdTransposedLoads) {
+        if (fitted.load)
+          break;
+        if (priceDiscreteIndirectLoad(std::get<0>(shape), std::get<1>(shape),
+                                      count)) {
+          coveredSegmentedLoadCounts[shape] += count;
+          coveredTransposedSegmentedLoadCounts[shape] += count;
+        }
+      }
+      if (curvedLoadOperations > 0.0) {
+        if (dynamicGridStride) {
+          resources.gridStrideStartup = loadStartup;
+          if (useFactorGridStrideLoad)
+            resources.gridStrideFactorSpecificResourceBody = true;
+        } else
+          resources.indirectLoadGroupStartup = loadStartup;
+      }
+      // Loaded-index stores are indexed by distinct destination segments.
+      if (!fitted.store &&
+          !profile.indirectStoreSystemCyclesBySegments.empty()) {
+        auto priceStore = [&](int64_t bytes, int64_t elements,
+                              int64_t contiguousElements, double count) {
+          if (bytes != elements * 4 || elements <= 0 || contiguousElements <= 0)
+            return;
+          const int64_t segments =
+              llvm::divideCeil(elements, contiguousElements);
+          resources.store +=
+              count *
+              interpolateOperationCost(
+                  profile.indirectStoreSystemCyclesBySegments, segments);
+          curvedStoreBytes += count * bytes;
+          curvedStoreOperations += count;
+          curvedStoreWarpInstructions +=
+              count * llvm::divideCeil(elements, int64_t(32));
+        };
+        for (const auto &[shape, count] : work.indirectStoreCounts)
+          priceStore(shape.first, shape.second, 1, count);
+        for (const auto &[shape, count] : work.segmentedIndirectStoreCounts)
+          priceStore(std::get<0>(shape), std::get<1>(shape), std::get<2>(shape),
+                     count);
+      }
+
+      // Exact dtype/shape curves are stronger evidence, but they are not an
+      // admission policy.
+      constexpr double coverageTolerance = 1.0e-9;
+      // A measured curve owns complete transfers and must not receive a second
+      // discount. For generic service, complementary row masks bound the union
+      // by one tile; the two issued operations/startups are still paid below.
+      const bool genericLoadService = curvedLoadBytes == 0.0 && !fitted.load;
+      const double loadBytesCredit =
+          genericLoadService ? work.complementaryLoadBytesCredit : 0.0;
+      const double loadWarpCredit =
+          genericLoadService ? work.complementaryLoadWarpServiceCredit : 0.0;
+      const double uncoveredLoadBytes =
+          std::max(0.0, work.loadBytes - curvedLoadBytes - loadBytesCredit);
+      const double uncoveredLoadOperations =
+          std::max(0.0, work.loadOperations - curvedLoadOperations);
+      const double uncoveredLoadWarpInstructions =
+          std::max(0.0, loads - curvedLoadWarpInstructions - loadWarpCredit);
+      const bool hasFallbackLoad =
+          uncoveredLoadBytes > coverageTolerance ||
+          uncoveredLoadOperations > coverageTolerance ||
+          uncoveredLoadWarpInstructions > coverageTolerance;
+      const double uncoveredStoreBytes =
+          std::max(0.0, work.storeBytes - curvedStoreBytes);
+      const double uncoveredStoreOperations =
+          std::max(0.0, work.storeOperations - curvedStoreOperations);
+      const double uncoveredStoreWarpInstructions =
+          std::max(0.0, stores - curvedStoreWarpInstructions);
+      const bool hasFallbackStore =
+          uncoveredStoreWarpInstructions > coverageTolerance ||
+          uncoveredStoreBytes > coverageTolerance ||
+          uncoveredStoreOperations > coverageTolerance;
+      resources.indirectMemoryAnalyticalFallback =
+          hasFallbackLoad || hasFallbackStore;
+      if (simd) {
+        resources.load +=
+            uncoveredLoadOperations * profile.loadOperationSetupCycles +
+            uncoveredLoadBytes / profile.loadBytesPerCycle;
+        for (const auto &[shape, count] : work.segmentedIndirectLoadCounts) {
+          if (fitted.load)
+            break;
+          const int64_t elements = std::get<1>(shape);
+          const int64_t contiguousElements = std::get<2>(shape);
+          const int64_t segments =
+              llvm::divideCeil(elements, contiguousElements);
+          const auto transposedIt =
+              work.transposedSegmentedIndirectLoadCounts.find(shape);
+          const double transposedCount =
+              transposedIt == work.transposedSegmentedIndirectLoadCounts.end()
+                  ? 0.0
+                  : transposedIt->second;
+          const double rowCount = std::max(0.0, count - transposedCount);
+          const auto coveredRowIt = coveredRowSegmentedLoadCounts.find(shape);
+          const double coveredRow =
+              coveredRowIt == coveredRowSegmentedLoadCounts.end()
+                  ? 0.0
+                  : coveredRowIt->second;
+          const auto coveredTransposedIt =
+              coveredTransposedSegmentedLoadCounts.find(shape);
+          const double coveredTransposed =
+              coveredTransposedIt == coveredTransposedSegmentedLoadCounts.end()
+                  ? 0.0
+                  : coveredTransposedIt->second;
+          const double uncoveredRow = std::max(0.0, rowCount - coveredRow);
+          const double uncoveredTransposed =
+              std::max(0.0, transposedCount - coveredTransposed);
+          resources.load += uncoveredRow * std::max<int64_t>(0, segments - 1) *
+                            profile.loadOperationSetupCycles;
+          resources.load += uncoveredTransposed *
+                            std::max<int64_t>(0, elements - 1) *
+                            profile.loadOperationSetupCycles;
+        }
+        resources.store +=
+            uncoveredStoreOperations * profile.storeOperationSetupCycles +
+            uncoveredStoreBytes / profile.storeBytesPerCycle;
+      } else {
+        const double rowCredit =
+            genericLoadService ? inactiveRowLoadWarpCredit : 0.0;
+        resources.genericGmLoadWarpInstructions =
+            std::max(0.0, uncoveredLoadWarpInstructions - rowCredit);
+        resources.load += resources.genericGmLoadWarpInstructions /
+                          profile.loadWarpInstructionsPerCycle;
+        resources.store += uncoveredStoreWarpInstructions /
+                           profile.storeWarpInstructionsPerCycle;
+      }
     }
   } else {
     LayoutCoverage layout;
@@ -3149,8 +3223,10 @@ applySuperBlock(const LogicalStage &stage, const StageResourceCycles &resources,
   const double factor = static_cast<double>(implementation.superblockFactor);
   if ((resources.contiguousMemoryClaimed &&
        resources.contiguousMemoryTotal > 0.0) ||
-      (resources.stridedMemoryClaimed && resources.stridedMemoryTotal > 0.0)) {
-    // ContiguousMemoryCostModel and StridedMemoryCostModel already evaluate all
+      (resources.stridedMemoryClaimed && resources.stridedMemoryTotal > 0.0) ||
+      (resources.semiStructuredMemoryClaimed &&
+       resources.semiStructuredMemoryTotal > 0.0)) {
+    // Contiguous, Strided, and SemiStructured models already evaluate all
     // F programs on one core; only replicate residual non-memory terms.
     auto grouped = resources;
     for (double *term :
@@ -3253,6 +3329,21 @@ static double estimateStageBase(const LogicalStage &stage,
   const double count = iterations(stage);
   if (count == 0.0)
     return 0.0;
+  if (r.semiStructuredMemoryClaimed && r.semiStructuredMemoryTotal > 0.0) {
+    const double memTotal =
+        r.semiStructuredMemoryTotal +
+        count * (r.load + r.store + r.continuousLoadGroup +
+                 r.continuousStoreGroup + r.indirectLoadGroup + r.sharedLayout);
+    if (mode == StageMode::SIMD) {
+      const double compTotal = count * (r.scalar + r.predicate + r.compute +
+                                        r.dot + r.reduction + r.shuffle);
+      return r.setup + std::max({memTotal, compTotal, count * r.issue});
+    }
+    const double compTotal =
+        count * (r.scalar + r.compute + r.predicate + r.reduction + r.shuffle +
+                 r.dot + r.atomic);
+    return r.setup + std::max({memTotal, compTotal, count * r.issue});
+  }
   if (r.stridedMemoryClaimed && r.stridedMemoryTotal > 0.0) {
     // stridedMemoryTotal already spans all `count` iterations of one wave.
     const double memTotal =
@@ -3481,7 +3572,8 @@ static double estimateStage(const LogicalStage &stage,
   base.spill = 0.0;
   const double extraSpill =
       (((r.contiguousMemoryClaimed && r.contiguousMemoryTotal > 0.0) ||
-        (r.stridedMemoryClaimed && r.stridedMemoryTotal > 0.0)) &&
+        (r.stridedMemoryClaimed && r.stridedMemoryTotal > 0.0) ||
+        (r.semiStructuredMemoryClaimed && r.semiStructuredMemoryTotal > 0.0)) &&
        mode == StageMode::SIMT)
           ? 0.0
           : r.spill;
@@ -4444,6 +4536,7 @@ StageCostEvaluator::evaluate(const StagePartition &partition,
       profile.simd.mixedParentMemoryCompletionEvidence;
   table.contiguousMemoryParameters = profile.contiguousMemoryParameters;
   table.stridedMemoryParameters = profile.stridedMemoryParameters;
+  table.semiStructuredMemoryParameters = profile.semiStructuredMemoryParameters;
   const bool kernelHasSpecializedNonContigStage =
       llvm::any_of(partition.stages, [](const LogicalStage &st) {
         if (st.features.hasIndirectMemory || st.features.hasDot ||
@@ -4573,6 +4666,8 @@ StageCostEvaluator::evaluate(const StagePartition &partition,
       std::vector<ContiguousOpDesc> claimedContiguousOps;
       std::vector<StridedOpDesc> claimedStridedOps;
       bool stridedHasLoopAccum = true;
+      std::vector<SemiStructuredOpDesc> claimedSemiOps;
+      bool semiHasLoopAccum = true;
       const bool allowContiguousForStage =
           !(kernelHasSpecializedNonContigStage && !stage.features.hasLoop &&
             stage.iterationCount <= 1 &&
@@ -4586,7 +4681,9 @@ StageCostEvaluator::evaluate(const StagePartition &partition,
           implementation.mode == StageMode::SIMT && !implementation.localScope,
           std::nullopt, fitted, &profile, &claimedContiguousOps,
           allowContiguousForStage, &claimedStridedOps, &stridedHasLoopAccum,
-          allowStridedForStage);
+          allowStridedForStage, &claimedSemiOps, &semiHasLoopAccum,
+          /*allowSemiStructuredModel=*/true,
+          implementation.mode == StageMode::SIMT && implementation.localScope);
       if (!resources)
         continue;
       auto mapping =
@@ -4604,6 +4701,10 @@ StageCostEvaluator::evaluate(const StagePartition &partition,
       cost.stridedOps = std::move(claimedStridedOps);
       cost.stridedMemoryStageCycles = resources->stridedMemoryTotal;
       cost.stridedHasLoopAccum = stridedHasLoopAccum;
+      cost.semiStructuredOps = std::move(claimedSemiOps);
+      cost.semiStructuredMemoryStageCycles =
+          resources->semiStructuredMemoryTotal;
+      cost.semiStructuredHasLoopAccum = semiHasLoopAccum;
       const int64_t factor = implementation.superblockFactor;
       if (implementation.mode == StageMode::SIMT &&
           !implementation.localScope && implementation.aivSubblocks == 1 &&
@@ -4712,6 +4813,8 @@ StageCostEvaluator::evaluate(const StagePartition &partition,
         cost.formulaEvidence += "+contiguous_memory_v2";
       if (resources->stridedMemoryClaimed)
         cost.formulaEvidence += "+strided_memory_v1";
+      if (resources->semiStructuredMemoryClaimed)
+        cost.formulaEvidence += "+semistructured_memory_v1";
       if (!stage.workload.segmentedIndirectLoadCounts.empty())
         cost.formulaEvidence +=
             resources->indirectMemoryAnalyticalFallback

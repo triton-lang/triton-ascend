@@ -59,6 +59,36 @@ struct TLABuilder : public AscendNPUIROpBuilder {
 
 namespace {
 
+// A VLD2 index is in elements. Only its low 3 (B32) or 4 (B16) bits
+// matter, even if scalar arithmetic wraps. Bound the walk over shared DAGs.
+bool isVld2IndexAligned(Value index, unsigned bits, unsigned depth = 6) {
+  if (bits != 16 && bits != 32)
+    return false;
+  auto constant = [](Value v) -> std::optional<uint64_t> {
+    if (auto op = v.getDefiningOp<arith::ConstantOp>())
+      if (auto attr = dyn_cast<IntegerAttr>(op.getValue()))
+        return attr.getValue().getZExtValue();
+    return std::nullopt;
+  };
+  if (auto value = constant(index))
+    return *value % (256 / bits) == 0;
+  if (!depth)
+    return false;
+  auto aligned = [&](Value v) {
+    return isVld2IndexAligned(v, bits, depth - 1);
+  };
+  if (auto mul = index.getDefiningOp<arith::MulIOp>())
+    return aligned(mul.getLhs()) || aligned(mul.getRhs());
+  if (auto add = index.getDefiningOp<arith::AddIOp>())
+    return aligned(add.getLhs()) && aligned(add.getRhs());
+  if (auto shift = index.getDefiningOp<arith::ShLIOp>()) {
+    auto amount = constant(shift.getRhs());
+    return amount && *amount >= (bits == 16 ? 4u : 3u) &&
+           *amount < index.getType().getIntOrFloatBitWidth();
+  }
+  return false;
+}
+
 // Resolve the element type of an AVE vector register from the precise tag
 // passed by the SIMD frontend (extension/simd.py::_elem_tag).  Each tag maps to
 // exactly one MLIR type, keeping the frontend's declared dtype identical to the
@@ -893,6 +923,10 @@ void init_tla_builder(py::module &&m) {
           },
           py::arg("ptr"), py::arg("indices"), py::arg("elem_tag"),
           py::arg("lanes"), py::arg("dist"))
+      .def("is_vld2_index_aligned",
+           [](TLABuilder &, Value index, unsigned bits) {
+             return isVld2IndexAligned(index, bits);
+           })
       .def("create_simd_vld2",
            [](TLABuilder &self, Value ptr, std::vector<Value> indices,
               py::object elem, int32_t lanes, const std::string &dist) {

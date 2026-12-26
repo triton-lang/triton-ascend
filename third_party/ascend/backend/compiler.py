@@ -36,6 +36,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any, Dict, Optional, Tuple, Union
 from .debug_line_rewriter import rewrite_debug_line
+from .knobs import BOOL_I1_ENABLED
 
 from triton import knobs
 from triton._C.libtriton import ir, passes, ascend, buffer_ir
@@ -2169,6 +2170,8 @@ class AscendBackend(BaseBackend):
     def hash(self):
         # TODO fetch compiler version
         version_key = (self.target, _get_libdevice_compile_state())
+        if BOOL_I1_ENABLED:
+            version_key += ("bool_i1", )
         return str(version_key)
 
     def get_module_map(self) -> Dict[str, ModuleType]:

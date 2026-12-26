@@ -1,11 +1,11 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Bridge zero-offset contiguous UB Buffers to standard Triton pointers inside SIMT VFs."""
+"""APIs for use inside TLA SIMT scopes."""
 
 from triton.language import core as tl
 
 from .core import buffer
 
-__all__ = ["to_ptr"]
+__all__ = ["to_ptr", "task_id"]
 
 
 @tl.builtin
@@ -32,3 +32,17 @@ def to_ptr(src, _semantic=None):
         raise ValueError("tla.simt.to_ptr requires a Buffer with known logical offset zero")
     ptr_ty = tl.pointer_type(src.dtype, address_space=6)
     return tl.tensor(_semantic.builder.create_tla_simt_pointer(src.handle, ptr_ty.to_ir(_semantic.builder)), ptr_ty)
+
+
+@tl.builtin
+def task_id(_semantic=None):
+    """Return the logical task index within the current SIMT VF invocation.
+
+    The i32 result is in ``[0, super_block_factor)`` and is zero when the factor
+    is one. Use the task index for work assignment, tail masking and indexing
+    disjoint regions of explicit UB Buffers.
+    """
+    context = getattr(_semantic.builder, "_tla_context", None)
+    if context is None or context.vf_mode != "simt":
+        raise ValueError("tla.simt.task_id must be called inside SIMT VF")
+    return tl.tensor(_semantic.builder.create_tla_simt_task_id(), tl.int32)

@@ -63,13 +63,35 @@ def handle_scope_with(generator, node):
     if tasks is None and task is not None and task.stage is not None:
         raise ValueError("task stage requires an enclosing tla.pipeline loop")
 
+    attrs = scope_kind.mlir_attrs(generator.builder)
+    if scope_kind.vf_mode == "simt":
+        if context_expr.args:
+            raise TypeError("tla.scope.simt accepts keyword arguments only")
+        kwargs = {}
+        for keyword in context_expr.keywords:
+            if keyword.arg not in ("num_warps", "super_block_factor"):
+                raise TypeError("tla.scope.simt only accepts num_warps and super_block_factor")
+            kwargs[keyword.arg] = _unwrap_if_constexpr(generator.visit(keyword.value))
+        super_block_factor = kwargs.get("super_block_factor", 1)
+        if (type(super_block_factor) is not int or not 1 <= super_block_factor <= 64
+                or super_block_factor & (super_block_factor - 1)):
+            raise ValueError("tla.scope.simt super_block_factor must be a compile-time power of two in [1, 64]")
+        if "num_warps" in kwargs or super_block_factor > 1:
+            num_warps = kwargs.get("num_warps", 1)
+            if (type(num_warps) is not int or not 1 <= num_warps <= 64 or num_warps & (num_warps - 1)):
+                raise ValueError("tla.scope.simt num_warps must be a compile-time power of two in [1, 64]")
+            if super_block_factor > 1 and num_warps != 1:
+                raise ValueError("tla.scope.simt super_block_factor > 1 requires num_warps=1")
+            attrs["num-warps"] = generator.builder.get_int32_attr(num_warps)
+        if super_block_factor > 1:
+            attrs["super-block-factor"] = generator.builder.get_int32_attr(super_block_factor)
+
     previous_context = generator.caller_context
     previous_tla_context = getattr(generator.builder, "_tla_context", None)
     generator.caller_context = _TLACallerContext(scope_kind.core_mode, scope_kind.vf_mode)
     generator.builder._tla_context = generator.caller_context
     try:
         with enter_sub_region(generator):
-            attrs = scope_kind.mlir_attrs(generator.builder)
             scope_op = generator.builder.create_scope_op(attrs, [])
             if tasks is not None:
                 tasks.add_scope(node, task, scope_op, generator.builder.get_insertion_block().id())

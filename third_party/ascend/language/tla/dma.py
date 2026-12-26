@@ -473,9 +473,9 @@ def copy_ub_to_ub(src, dst, *, _semantic=None):
     Both operands must have matching rank, logical shape and element type.
     Strided subviews and nonzero/runtime offsets are passed through unchanged.
     Dynamic extents must agree at runtime; no runtime checks are inserted.
-    Call in a Vector scope outside a SIMD VF. Accesses must remain in bounds
-    and satisfy backend alignment constraints. Overlapping copies do not have
-    memmove semantics; use disjoint source/destination regions.
+    Call in a Vector scope outside SIMD and SIMT VFs. Accesses must remain
+    in bounds and satisfy backend alignment constraints. Overlapping copies
+    do not have memmove semantics; use disjoint source/destination regions.
     """
     from .scope import _check_not_in_vf
 

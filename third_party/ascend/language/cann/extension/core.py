@@ -876,6 +876,7 @@ def conv2d(input: tl.tensor, weight: tl.tensor, bias: tl.tensor = None, stride=N
     dilation_h, dilation_w = (dilation, dilation) if isinstance(dilation, int) else dilation
 
     is_batched = len(input.shape) == 4
+    # Unwrap dimensions before computing "same" padding so it stays a tuple of Python ints.
     H_in_val = _unwrap_if_constexpr(input.shape[-2])
     W_in_val = _unwrap_if_constexpr(input.shape[-1])
     kH_val = _unwrap_if_constexpr(weight.shape[2])
@@ -911,8 +912,8 @@ def conv2d(input: tl.tensor, weight: tl.tensor, bias: tl.tensor = None, stride=N
             if stride_h != 1 or stride_w != 1:
                 raise ValueError("padding='same' is only supported when stride=1")
             # Total padding needed per dimension; extra element goes to bottom/right
-            pad_h_total = dilation_h * (kH_val - 1)
-            pad_w_total = dilation_w * (kW_val - 1)
+            pad_h_total = (H_in_val - 1) * stride_h + dilation_h * (kH_val - 1) + 1 - H_in_val
+            pad_w_total = (W_in_val - 1) * stride_w + dilation_w * (kW_val - 1) + 1 - W_in_val
             padding_int = (pad_h_total // 2, pad_h_total - pad_h_total // 2, pad_w_total // 2,
                            pad_w_total - pad_w_total // 2)
     else:

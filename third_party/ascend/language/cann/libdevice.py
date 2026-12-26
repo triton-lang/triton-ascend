@@ -1,4 +1,4 @@
-﻿# Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
+# Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
 #
 # Permission is hereby granted, free of charge, to any person obtaining a copy
 # of this software and associated documentation files (the "Software"), to deal
@@ -492,9 +492,12 @@ def pow(arg0, arg1, _semantic=None):
         return _libdevice_elementwise("", "", [arg0, arg1], {
             (core.dtype("fp32"), core.dtype("fp32")): ("__hmf_pow_fp32", core.dtype("fp32")),
         }, is_pure=True, workspace=(5, core.float32, True), _semantic=_semantic, max_workspace_row_size=4096)
-    return core.extern_elementwise("", "", [arg0, arg1], {
-        (core.dtype("fp32"), core.dtype("fp32")): ("__hmf_powf", core.dtype("fp32")),
-    }, is_pure=True, _semantic=_semantic)
+    return core.extern_elementwise(
+        "", "", [arg0, arg1], {
+            (core.dtype("fp32"), core.dtype("fp32")): ("__hmf_powf", core.dtype("fp32")),
+            (core.dtype("fp16"), core.dtype("fp16")): ("__hmf_powDh", core.dtype("fp16")),
+            (core.dtype("bf16"), core.dtype("bf16")): ("__hmf_powDb", core.dtype("bf16")),
+        }, is_pure=True, _semantic=_semantic)
 
 
 @core._tensor_member_fn
@@ -870,9 +873,9 @@ def add_rn(arg0, arg1, _semantic=None):
     if not (_is_a5_target(_semantic) or _is_a3_target(_semantic)):
         core.static_print("libdevice.add_rn for simd is unsupported for now.")
         core.static_assert(False)
-    return core.extern_elementwise("", "", [arg0, arg1], {
+    return _libdevice_elementwise("", "", [arg0, arg1], {
         (core.dtype("fp32"), core.dtype("fp32")): ("__hmf_add_rn_fp32", core.dtype("fp32")),
-    }, is_pure=True, _semantic=_semantic)
+    }, is_pure=True, workspace=(64, core.float32, True, 128), _semantic=_semantic, max_workspace_row_size=128)
 
 
 @core.extern
@@ -890,9 +893,9 @@ def add_rz(arg0, arg1, _semantic=None):
     if not (_is_a5_target(_semantic) or _is_a3_target(_semantic)):
         core.static_print("libdevice.add_rz for simd is unsupported for now.")
         core.static_assert(False)
-    return core.extern_elementwise("", "", [arg0, arg1], {
+    return _libdevice_elementwise("", "", [arg0, arg1], {
         (core.dtype("fp32"), core.dtype("fp32")): ("__hmf_add_rz_fp32", core.dtype("fp32")),
-    }, is_pure=True, _semantic=_semantic)
+    }, is_pure=True, workspace=(64, core.float32, True, 128), _semantic=_semantic, max_workspace_row_size=128)
 
 
 @core.extern
@@ -910,9 +913,9 @@ def add_rd(arg0, arg1, _semantic=None):
     if not (_is_a5_target(_semantic) or _is_a3_target(_semantic)):
         core.static_print("libdevice.add_rd for simd is unsupported for now.")
         core.static_assert(False)
-    return core.extern_elementwise("", "", [arg0, arg1], {
+    return _libdevice_elementwise("", "", [arg0, arg1], {
         (core.dtype("fp32"), core.dtype("fp32")): ("__hmf_add_rd_fp32", core.dtype("fp32")),
-    }, is_pure=True, _semantic=_semantic)
+    }, is_pure=True, workspace=(64, core.float32, True, 128), _semantic=_semantic, max_workspace_row_size=128)
 
 
 @core.extern
@@ -930,9 +933,9 @@ def add_ru(arg0, arg1, _semantic=None):
     if not (_is_a5_target(_semantic) or _is_a3_target(_semantic)):
         core.static_print("libdevice.add_ru for simd is unsupported for now.")
         core.static_assert(False)
-    return core.extern_elementwise("", "", [arg0, arg1], {
+    return _libdevice_elementwise("", "", [arg0, arg1], {
         (core.dtype("fp32"), core.dtype("fp32")): ("__hmf_add_ru_fp32", core.dtype("fp32")),
-    }, is_pure=True, _semantic=_semantic)
+    }, is_pure=True, workspace=(64, core.float32, True, 128), _semantic=_semantic, max_workspace_row_size=128)
 
 
 @core.extern
@@ -950,9 +953,9 @@ def sub_rn(arg0, arg1, _semantic=None):
     if not (_is_a5_target(_semantic) or _is_a3_target(_semantic)):
         core.static_print("libdevice.sub_rn for simd is unsupported for now.")
         core.static_assert(False)
-    return core.extern_elementwise("", "", [arg0, arg1], {
+    return _libdevice_elementwise("", "", [arg0, arg1], {
         (core.dtype("fp32"), core.dtype("fp32")): ("__hmf_sub_rn_fp32", core.dtype("fp32")),
-    }, is_pure=True, _semantic=_semantic)
+    }, is_pure=True, workspace=(64, core.float32, True, 128), _semantic=_semantic, max_workspace_row_size=128)
 
 
 @core.extern
@@ -970,9 +973,9 @@ def sub_rz(arg0, arg1, _semantic=None):
     if not (_is_a5_target(_semantic) or _is_a3_target(_semantic)):
         core.static_print("libdevice.sub_rz for simd is unsupported for now.")
         core.static_assert(False)
-    return core.extern_elementwise("", "", [arg0, arg1], {
+    return _libdevice_elementwise("", "", [arg0, arg1], {
         (core.dtype("fp32"), core.dtype("fp32")): ("__hmf_sub_rz_fp32", core.dtype("fp32")),
-    }, is_pure=True, _semantic=_semantic)
+    }, is_pure=True, workspace=(64, core.float32, True, 128), _semantic=_semantic, max_workspace_row_size=128)
 
 
 @core.extern
@@ -990,9 +993,9 @@ def sub_rd(arg0, arg1, _semantic=None):
     if not (_is_a5_target(_semantic) or _is_a3_target(_semantic)):
         core.static_print("libdevice.sub_rd for simd is unsupported for now.")
         core.static_assert(False)
-    return core.extern_elementwise("", "", [arg0, arg1], {
+    return _libdevice_elementwise("", "", [arg0, arg1], {
         (core.dtype("fp32"), core.dtype("fp32")): ("__hmf_sub_rd_fp32", core.dtype("fp32")),
-    }, is_pure=True, _semantic=_semantic)
+    }, is_pure=True, workspace=(64, core.float32, True, 128), _semantic=_semantic, max_workspace_row_size=128)
 
 
 @core.extern
@@ -1010,9 +1013,9 @@ def sub_ru(arg0, arg1, _semantic=None):
     if not (_is_a5_target(_semantic) or _is_a3_target(_semantic)):
         core.static_print("libdevice.sub_ru for simd is unsupported for now.")
         core.static_assert(False)
-    return core.extern_elementwise("", "", [arg0, arg1], {
+    return _libdevice_elementwise("", "", [arg0, arg1], {
         (core.dtype("fp32"), core.dtype("fp32")): ("__hmf_sub_ru_fp32", core.dtype("fp32")),
-    }, is_pure=True, _semantic=_semantic)
+    }, is_pure=True, workspace=(64, core.float32, True, 128), _semantic=_semantic, max_workspace_row_size=128)
 
 
 @core.extern
@@ -1030,9 +1033,9 @@ def mul_rn(arg0, arg1, _semantic=None):
     if not (_is_a5_target(_semantic) or _is_a3_target(_semantic)):
         core.static_print("libdevice.mul_rn for simd is unsupported for now.")
         core.static_assert(False)
-    return core.extern_elementwise("", "", [arg0, arg1], {
+    return _libdevice_elementwise("", "", [arg0, arg1], {
         (core.dtype("fp32"), core.dtype("fp32")): ("__hmf_mul_rn_fp32", core.dtype("fp32")),
-    }, is_pure=True, _semantic=_semantic)
+    }, is_pure=True, workspace=(64, core.float32, True, 128), _semantic=_semantic, max_workspace_row_size=128)
 
 
 @core.extern
@@ -1050,9 +1053,9 @@ def mul_rz(arg0, arg1, _semantic=None):
     if not (_is_a5_target(_semantic) or _is_a3_target(_semantic)):
         core.static_print("libdevice.mul_rz for simd is unsupported for now.")
         core.static_assert(False)
-    return core.extern_elementwise("", "", [arg0, arg1], {
+    return _libdevice_elementwise("", "", [arg0, arg1], {
         (core.dtype("fp32"), core.dtype("fp32")): ("__hmf_mul_rz_fp32", core.dtype("fp32")),
-    }, is_pure=True, _semantic=_semantic)
+    }, is_pure=True, workspace=(64, core.float32, True, 128), _semantic=_semantic, max_workspace_row_size=128)
 
 
 @core.extern
@@ -1070,9 +1073,9 @@ def mul_ru(arg0, arg1, _semantic=None):
     if not (_is_a5_target(_semantic) or _is_a3_target(_semantic)):
         core.static_print("libdevice.mul_ru for simd is unsupported for now.")
         core.static_assert(False)
-    return core.extern_elementwise("", "", [arg0, arg1], {
+    return _libdevice_elementwise("", "", [arg0, arg1], {
         (core.dtype("fp32"), core.dtype("fp32")): ("__hmf_mul_ru_fp32", core.dtype("fp32")),
-    }, is_pure=True, _semantic=_semantic)
+    }, is_pure=True, workspace=(64, core.float32, True, 128), _semantic=_semantic, max_workspace_row_size=128)
 
 
 @core.extern
@@ -1090,9 +1093,9 @@ def mul_rd(arg0, arg1, _semantic=None):
     if not (_is_a5_target(_semantic) or _is_a3_target(_semantic)):
         core.static_print("libdevice.mul_rd for simd is unsupported for now.")
         core.static_assert(False)
-    return core.extern_elementwise("", "", [arg0, arg1], {
+    return _libdevice_elementwise("", "", [arg0, arg1], {
         (core.dtype("fp32"), core.dtype("fp32")): ("__hmf_mul_rd_fp32", core.dtype("fp32")),
-    }, is_pure=True, _semantic=_semantic)
+    }, is_pure=True, workspace=(64, core.float32, True, 128), _semantic=_semantic, max_workspace_row_size=128)
 
 
 @core.extern
@@ -1338,9 +1341,9 @@ def fma_rn(arg0, arg1, arg2, _semantic=None):
     if not (_is_a5_target(_semantic) or _is_a3_target(_semantic)):
         core.static_print("libdevice.fma_rn for simd is unsupported for now.")
         core.static_assert(False)
-    return core.extern_elementwise("", "", [arg0, arg1, arg2], {
+    return _libdevice_elementwise("", "", [arg0, arg1, arg2], {
         (core.dtype("fp32"), core.dtype("fp32"), core.dtype("fp32")): ("__hmf_fma_rn_fp32", core.dtype("fp32")),
-    }, is_pure=True, _semantic=_semantic)
+    }, is_pure=True, workspace=(64, core.float32, True, 128), _semantic=_semantic, max_workspace_row_size=128)
 
 
 @core.extern
@@ -1360,9 +1363,9 @@ def fma_rz(arg0, arg1, arg2, _semantic=None):
     if not (_is_a5_target(_semantic) or _is_a3_target(_semantic)):
         core.static_print("libdevice.fma_rz for simd is unsupported for now.")
         core.static_assert(False)
-    return core.extern_elementwise("", "", [arg0, arg1, arg2], {
+    return _libdevice_elementwise("", "", [arg0, arg1, arg2], {
         (core.dtype("fp32"), core.dtype("fp32"), core.dtype("fp32")): ("__hmf_fma_rz_fp32", core.dtype("fp32")),
-    }, is_pure=True, _semantic=_semantic)
+    }, is_pure=True, workspace=(64, core.float32, True, 128), _semantic=_semantic, max_workspace_row_size=128)
 
 
 @core.extern
@@ -1382,9 +1385,9 @@ def fma_rd(arg0, arg1, arg2, _semantic=None):
     if not (_is_a5_target(_semantic) or _is_a3_target(_semantic)):
         core.static_print("libdevice.fma_rd for simd is unsupported for now.")
         core.static_assert(False)
-    return core.extern_elementwise("", "", [arg0, arg1, arg2], {
+    return _libdevice_elementwise("", "", [arg0, arg1, arg2], {
         (core.dtype("fp32"), core.dtype("fp32"), core.dtype("fp32")): ("__hmf_fma_rd_fp32", core.dtype("fp32")),
-    }, is_pure=True, _semantic=_semantic)
+    }, is_pure=True, workspace=(64, core.float32, True, 128), _semantic=_semantic, max_workspace_row_size=128)
 
 
 @core.extern
@@ -1404,9 +1407,9 @@ def fma_ru(arg0, arg1, arg2, _semantic=None):
     if not (_is_a5_target(_semantic) or _is_a3_target(_semantic)):
         core.static_print("libdevice.fma_ru for simd is unsupported for now.")
         core.static_assert(False)
-    return core.extern_elementwise("", "", [arg0, arg1, arg2], {
+    return _libdevice_elementwise("", "", [arg0, arg1, arg2], {
         (core.dtype("fp32"), core.dtype("fp32"), core.dtype("fp32")): ("__hmf_fma_ru_fp32", core.dtype("fp32")),
-    }, is_pure=True, _semantic=_semantic)
+    }, is_pure=True, workspace=(64, core.float32, True, 128), _semantic=_semantic, max_workspace_row_size=128)
 
 
 @core.builtin
@@ -4050,9 +4053,9 @@ def fma(arg0, arg1, arg2, _semantic=None):
     arg2 = _semantic.to_tensor(arg2)
     if ((_is_a5_target(_semantic) or _is_a3_target(_semantic)) and arg0.dtype == core.dtype("fp32")
             and arg1.dtype == core.dtype("fp32") and arg2.dtype == core.dtype("fp32")):
-        return core.extern_elementwise("", "", [arg0, arg1, arg2], {
+        return _libdevice_elementwise("", "", [arg0, arg1, arg2], {
             (core.dtype("fp32"), core.dtype("fp32"), core.dtype("fp32")): ("__hmf_fma_fp32", core.dtype("fp32")),
-        }, is_pure=True, _semantic=_semantic)
+        }, is_pure=True, workspace=(64, core.float32, True, 128), _semantic=_semantic, max_workspace_row_size=128)
     arg0 = _semantic.to_tensor(arg0)
     arg1 = _semantic.to_tensor(arg1)
     arg2 = _semantic.to_tensor(arg2)

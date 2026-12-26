@@ -39,10 +39,12 @@
 #include "mlir/IR/Block.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypes.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/IR/Region.h"
 #include "mlir/IR/Types.h"
 #include "mlir/Support/LLVM.h"
 #include "llvm/ADT/StringMap.h"
+#include "llvm/Support/MathExtras.h"
 
 #include <optional>
 #include <utility>
@@ -58,36 +60,6 @@ struct TLABuilder : public AscendNPUIROpBuilder {
 };
 
 namespace {
-
-// A VLD2 index is in elements. Only its low 3 (B32) or 4 (B16) bits
-// matter, even if scalar arithmetic wraps. Bound the walk over shared DAGs.
-bool isVld2IndexAligned(Value index, unsigned bits, unsigned depth = 6) {
-  if (bits != 16 && bits != 32)
-    return false;
-  auto constant = [](Value v) -> std::optional<uint64_t> {
-    if (auto op = v.getDefiningOp<arith::ConstantOp>())
-      if (auto attr = dyn_cast<IntegerAttr>(op.getValue()))
-        return attr.getValue().getZExtValue();
-    return std::nullopt;
-  };
-  if (auto value = constant(index))
-    return *value % (256 / bits) == 0;
-  if (!depth)
-    return false;
-  auto aligned = [&](Value v) {
-    return isVld2IndexAligned(v, bits, depth - 1);
-  };
-  if (auto mul = index.getDefiningOp<arith::MulIOp>())
-    return aligned(mul.getLhs()) || aligned(mul.getRhs());
-  if (auto add = index.getDefiningOp<arith::AddIOp>())
-    return aligned(add.getLhs()) && aligned(add.getRhs());
-  if (auto shift = index.getDefiningOp<arith::ShLIOp>()) {
-    auto amount = constant(shift.getRhs());
-    return amount && *amount >= (bits == 16 ? 4u : 3u) &&
-           *amount < index.getType().getIntOrFloatBitWidth();
-  }
-  return false;
-}
 
 // Resolve the element type of an AVE vector register from the precise tag
 // passed by the SIMD frontend (extension/simd.py::_elem_tag).  Each tag maps to
@@ -401,6 +373,31 @@ void createBufferSync(TLABuilder &self, const py::object &buf_id,
   self.create<Op>(getSyncPipe(builder, pipe),
                   getSyncId(self, buf_id, kMaxBufferId, "bufid"),
                   builder.getBoolAttr(nonblocking));
+}
+
+// Only low bits matter for power-of-two alignment. Bound the walk over
+// shared expressions and conservatively reject unknown producers.
+bool hasLowZeroBits(Value index, unsigned bits, unsigned depth = 6) {
+  llvm::APInt constant;
+  if (matchPattern(index, m_ConstantInt(&constant)))
+    return constant.isZero() || constant.countr_zero() >= bits;
+  if (!depth)
+    return false;
+
+  auto aligned = [&](Value v) { return hasLowZeroBits(v, bits, depth - 1); };
+  if (auto mul = index.getDefiningOp<arith::MulIOp>())
+    return aligned(mul.getLhs()) || aligned(mul.getRhs());
+  if (auto add = index.getDefiningOp<arith::AddIOp>())
+    return aligned(add.getLhs()) && aligned(add.getRhs());
+  if (auto shift = index.getDefiningOp<arith::ShLIOp>())
+    return matchPattern(shift.getRhs(), m_ConstantInt(&constant)) &&
+           constant.uge(bits) &&
+           constant.ult(index.getType().getIntOrFloatBitWidth());
+  if (auto ext = index.getDefiningOp<arith::ExtUIOp>())
+    return aligned(ext.getIn());
+  if (auto ext = index.getDefiningOp<arith::ExtSIOp>())
+    return aligned(ext.getIn());
+  return false;
 }
 
 // vload/masked_store indices must be index-typed.
@@ -903,6 +900,14 @@ void init_tla_builder(py::module &&m) {
           py::arg("ptr"), py::arg("indices"), py::arg("lanes"), py::arg("dist"),
           py::arg("pb"))
       .def(
+          "is_index_aligned",
+          [](TLABuilder &, Value index, unsigned alignment) {
+            return isa<IntegerType>(index.getType()) &&
+                   llvm::isPowerOf2_32(alignment) &&
+                   hasLowZeroBits(index, llvm::Log2_32(alignment));
+          },
+          py::arg("index"), py::arg("alignment"))
+      .def(
           "create_simd_vlds",
           [](TLABuilder &self, Value &ptr, std::vector<Value> &indices,
              py::object elem_tag, int32_t lanes, std::string &dist) -> Value {
@@ -923,10 +928,6 @@ void init_tla_builder(py::module &&m) {
           },
           py::arg("ptr"), py::arg("indices"), py::arg("elem_tag"),
           py::arg("lanes"), py::arg("dist"))
-      .def("is_vld2_index_aligned",
-           [](TLABuilder &, Value index, unsigned bits) {
-             return isVld2IndexAligned(index, bits);
-           })
       .def("create_simd_vld2",
            [](TLABuilder &self, Value ptr, std::vector<Value> indices,
               py::object elem, int32_t lanes, const std::string &dist) {

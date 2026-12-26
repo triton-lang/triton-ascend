@@ -716,6 +716,16 @@ def _resolve_base_and_indices(ptr_or_buffer, offsets, _semantic):
     return base, indices
 
 
+def _is_ub_address_aligned(view_offset, offset, elem_bits, _semantic):
+    """Prove 32-byte alignment for a contiguous UB access in element units."""
+    if type(view_offset) is not int:
+        return False
+    block = ss.elements_per_block(elem_bits)
+    if type(offset) is int:
+        return (view_offset + offset) % block == 0
+    return view_offset % block == 0 and _semantic.builder.is_index_aligned(offset.handle, block)
+
+
 def _all_mask(lanes, _semantic):
     ty = vector_type(lanes, tl.int1)
     handle = _semantic.builder.create_simd_pge("ALL", lanes)
@@ -1114,13 +1124,7 @@ def vld2(src, dist=LOAD_DIST.DINTLV_B16, off=None, _semantic=None) -> tuple[vect
         raise ValueError("vld2 range is outside the buffer")
     ptr, indices = _resolve_base_and_indices(src, [offset], _semantic)
     handles = _semantic.builder.create_simd_vld2(ptr, indices, _elem_tag(src.dtype), lanes, dist)
-    aligned = False
-    if type(src.offset) is int:
-        if type(offset) is int:
-            aligned = (src.offset + offset) * (bits // 8) % 32 == 0
-        elif src.offset * (bits // 8) % 32 == 0:
-            aligned = _semantic.builder.is_vld2_index_aligned(indices[0], bits)
-    if not aligned:
+    if not _is_ub_address_aligned(src.offset, offset, bits, _semantic):
         handles[0].set_attr("ave.unaligned_ub_access", _semantic.builder.parse_attr("#ave.unaligned_ub_access"))
     ty = vector_type(lanes, src.dtype)
     return tuple(vector(handle, ty) for handle in handles)

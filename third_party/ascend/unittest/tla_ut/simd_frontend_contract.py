@@ -167,7 +167,7 @@ class _Recorder:
     def create_simd_vgather(self, *args):
         return self._record("vgather", *args)
 
-    def is_vld2_index_aligned(self, index, bits):
+    def is_index_aligned(self, index, alignment):
         return False
 
     def create_simd_vld2(self, *args):
@@ -1558,7 +1558,7 @@ def test_byte_gather_is_explicitly_unsupported(dtype, mask):
 @pytest.mark.parametrize("dtype,bits", [(tl.float16, 16), (tl.bfloat16, 16), (tl.int16, 16), (tl.uint16, 16),
                                         (tl.float32, 32), (tl.int32, 32), (tl.uint32, 32)])
 @pytest.mark.parametrize("view_offset,base,extra,unaligned", [(0, 0, 0, False), (0, 16, 16, False), (0, 0, 1, True),
-                                                              (1, 0, 0, True), (None, 0, 0, True)])
+                                                              (1, 0, 0, True), (1, 15, 0, False), (None, 0, 0, True)])
 def test_vld2_types_and_effective_alignment(dtype, bits, view_offset, base, extra, unaligned):
     sem = _Semantic()
     lanes = 2048 // bits

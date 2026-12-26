@@ -22,13 +22,16 @@ python scripts/ci/coverage/run.py --workers 2 --output /tmp/ascend-coverage-001 
 ```
 
 Set `--workers` to at most the available NPU count (default 1).
-Use a new output directory for each local run. CI publishes two separate
+Use a new output directory for each local run. CI publishes the following
 artifacts on the Actions run summary page.
 
 - `ascend-coverage-raw-a3-py3.11` contains `outputs.tar.gz`. Extract the ZIP
   and run `tar -tzf outputs.tar.gz` to list the original files.
 - `ascend-coverage-a3-py3.11` contains the reports and per-file pytest logs. Extract the ZIP and open
   `html/index.html` alongside its assets.
+- `ascend-precision-baseline` contains `test_case_map.json` and the matching
+  `outputs/covstub/` source snapshot. After coverage succeeds, the CPU job
+  builds the map and reports how many test files map to backend lines and functions.
 
 The XML, JSON and text reports cover Python files under
 `third_party/ascend/backend`, including modules that were never loaded.

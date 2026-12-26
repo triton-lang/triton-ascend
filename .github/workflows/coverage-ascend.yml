@@ -27,3 +27,50 @@ jobs:
       matrix: >-
         [{"runs_on":["linux-aarch64-a3-800i-4","cn12-001"],
           "chip_type":"a3","cann_version":"8.5.0","os":"ubuntu22.04","python_version":"3.11"}]
+
+  build-map:
+    name: Build precision test map
+    needs: coverage
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download A3 coverage data
+        uses: actions/download-artifact@v4
+        with:
+          name: ascend-coverage-raw-a3-py3.11
+
+      - name: Extract coverage databases and backend sources
+        id: extract
+        shell: bash
+        run: |
+          python3 -m tarfile --extract outputs.tar.gz . --filter data
+          shopt -s nullglob
+          roots=(outputs/triton-ascend@*/)
+          if [[ ${#roots[@]} != 1 || ! -d outputs/covstub/backend ]]; then
+            echo "::error::Expected one coverage run and its backend source snapshot"
+            exit 1
+          fi
+          echo "coverage_dir=$GITHUB_WORKSPACE/${roots[0]}" >> "$GITHUB_OUTPUT"
+
+      - name: Build test case map
+        uses: lb-actions/precision-test@v1.1.8
+        with:
+          repo: triton-ascend
+          build-map: 'true'
+          coverage-dir: ${{ steps.extract.outputs.coverage_dir }}
+          source-dir: ${{ github.workspace }}/outputs/covstub
+          map-file: ${{ github.workspace }}/test_case_map.json
+
+      - name: Verify mapped coverage
+        run: |
+          jq -er 'del(.__meta__) | map(select(.line_count > 0 and (.functions | length) > 0))
+            | length | select(. > 0) | "Mapped \(.) test file(s) to backend lines and functions."' \
+            test_case_map.json >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload precision test baseline
+        uses: actions/upload-artifact@v4
+        with:
+          name: ascend-precision-baseline
+          path: |
+            test_case_map.json
+            outputs/covstub/
+          if-no-files-found: error

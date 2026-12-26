@@ -722,7 +722,8 @@ def _run_make_ttir_with_recorded_graph_options(compiler, monkeypatch, options):
         compiler,
         "ascend",
         SimpleNamespace(passes=SimpleNamespace(ttir=SimpleNamespace(
-            add_graph_optimize=lambda _pm, **kwargs: (events.append("graph_optimize"), graph_calls.append(kwargs))))),
+            mark_refresh_loads=lambda _module: None, add_graph_optimize=lambda _pm, **kwargs:
+            (events.append("graph_optimize"), graph_calls.append(kwargs))))),
     )
 
     assert compiler.make_ttir(module, {}, options) is module

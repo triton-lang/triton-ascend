@@ -31,6 +31,11 @@ def _is_a5_target(_semantic) -> bool:
     return isinstance(arch, str) and arch.startswith(("Ascend910_95", "Ascend950"))
 
 
+def _is_a5_simd_target(_semantic) -> bool:
+    options = _semantic.builder.options
+    return _is_a5_target(_semantic) and options.compile_mode != "simt_only"
+
+
 def _is_a3_target(_semantic) -> bool:
     # A2 and A3 share the memory-vector libdevice ABI.
     arch = _semantic.builder.options.arch
@@ -303,6 +308,12 @@ def tan(arg0, _semantic=None):
     :rtype: ``float32``
     """
     arg0 = _semantic.to_tensor(arg0)
+    if _is_a5_simd_target(_semantic) and arg0.dtype == core.dtype("fp32"):
+        # The A5 intrinsic loses its argument reduction for large inputs.
+        # The math.sin/cos lowering retains full-range reduction.
+        sine = core.tensor(_semantic.builder.create_sin(arg0.handle), arg0.type)
+        cosine = core.tensor(_semantic.builder.create_cos(arg0.handle), arg0.type)
+        return _semantic.truediv(sine, cosine)
     if ((_is_a5_target(_semantic) or _is_a3_target(_semantic) or _is_a6_target(_semantic))
             and arg0.dtype == core.dtype("fp32")):
         return _libdevice_elementwise("", "", [arg0], {
@@ -3910,6 +3921,8 @@ def cos(arg0, _semantic=None):
     :rtype: ``float32``
     """
     arg0 = _semantic.to_tensor(arg0)
+    if _is_a5_simd_target(_semantic) and arg0.dtype == core.dtype("fp32"):
+        return core.tensor(_semantic.builder.create_cos(arg0.handle), arg0.type)
     if (_is_a5_target(_semantic) or _is_a3_target(_semantic)) and arg0.dtype == core.dtype("fp32"):
         return _libdevice_elementwise("", "", [arg0], {
             (core.dtype("fp32"), ): ("__hmf_cos_fp32", core.dtype("fp32")),
@@ -4213,6 +4226,8 @@ def sin(arg0, _semantic=None):
     :rtype: ``float32``
     """
     arg0 = _semantic.to_tensor(arg0)
+    if _is_a5_simd_target(_semantic) and arg0.dtype == core.dtype("fp32"):
+        return core.tensor(_semantic.builder.create_sin(arg0.handle), arg0.type)
     if arg0.dtype == core.dtype("fp32") and (_is_a5_target(_semantic) or _is_a3_target(_semantic)):
         return _libdevice_elementwise("", "", [arg0], {
             (core.dtype("fp32"), ): ("__hmf_sin_fp32", core.dtype("fp32")),

@@ -20,6 +20,8 @@
 
 import triton
 import triton.language as tl
+from triton.backends.ascend.utils import AscendArchGen, arch_generation
+from triton.language.extra.cann import libdevice
 import numpy as np
 import torch
 import pytest
@@ -61,3 +63,19 @@ def test_case(param_list):
     y_cal = torch.zeros(shape, dtype=eval('torch.' + dtype)).npu()
     triton_div[ncore, 1, 1](x0, x1, y_cal, xblock, xblock_sub)
     test_common.validate_cmp(dtype, y_cal, y_ref)
+
+
+@triton.jit
+def _div_rd_kernel(x_ptr, y_ptr, out_ptr):
+    i = tl.arange(0, 1)
+    tl.store(out_ptr + i, libdevice.div_rd(tl.load(x_ptr + i), tl.load(y_ptr + i)))
+
+
+@pytest.mark.skipif(arch_generation() != AscendArchGen.GEN5, reason="Requires the A5 libdevice bitcode")
+def test_libdevice_div_rd_rounding():
+    # Issue #3962. Rounding 1/3 toward negative infinity gives the lower FP32 neighbor.
+    x = torch.tensor([1.0], dtype=torch.float32, device="npu")
+    y = torch.tensor([3.0], dtype=torch.float32, device="npu")
+    out = torch.empty_like(x)
+    _div_rd_kernel[(1, )](x, y, out)
+    assert out.cpu().view(torch.int32).item() == 0x3EAAAAAA

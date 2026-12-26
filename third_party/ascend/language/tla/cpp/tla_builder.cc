@@ -877,8 +877,6 @@ void init_tla_builder(py::module &&m) {
           [](TLABuilder &self, Value &ptr, std::vector<Value> &indices,
              py::object elem_tag, int32_t lanes, std::string &dist,
              bool unaligned) -> Value {
-            if (unaligned && !self.is_910_95())
-              throw std::invalid_argument("unaligned vlds requires Ascend950");
             auto &builder = self.getBuilder();
             auto *ctx = builder.getContext();
             auto loc = self.getLastLoc();
@@ -933,8 +931,6 @@ void init_tla_builder(py::module &&m) {
             if (mask.has_value() == unalignedCount.has_value())
               throw std::invalid_argument("expected a mask or an unaligned count");
             if (unalignedCount) {
-              if (!self.is_910_95())
-                throw std::invalid_argument("unaligned vsts requires Ascend950");
               auto vecTy = cast<VectorType>(val.getType());
               if (*unalignedCount <= 0 || *unalignedCount > vecTy.getNumElements())
                 throw std::invalid_argument("invalid unaligned store prefix");

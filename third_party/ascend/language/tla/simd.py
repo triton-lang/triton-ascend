@@ -1185,30 +1185,29 @@ def _unaligned_address(ptr, offsets, dtype, count, name, _semantic):
         raise ValueError(f"unaligned {name} requires one offset per buffer dimension")
     if ptr.strides[-1] != 1:
         raise ValueError(f"unaligned {name} requires unit inner stride")
-    offsets = [_unwrap_if_constexpr(i) for i in offsets]
-    for i, size in zip(offsets, ptr.shape):
-        if type(i) is int and (i < 0 or (size is not None and i >= size)):
+    indices = []
+    for off, size in zip(offsets, ptr.shape):
+        off = _unwrap_if_constexpr(off)
+        if type(off) is int and (off < 0 or (size is not None and off >= size)):
             raise ValueError(f"unaligned {name} offset is outside the buffer")
+        # The native index cast sign-extends narrow integers.
+        if isinstance(off, tensor) and off.dtype.is_int_unsigned():
+            off = _semantic.cast(off, tl.int64)
+        indices.append(off)
 
-    # A transfer may cross packed rows, but must stay inside the contiguous
-    # part of this view. Dynamic indices contribute a lower bound of zero.
-    span, start = 1, 0
-    for size, stride, i in zip(reversed(ptr.shape), reversed(ptr.strides), reversed(offsets)):
+    # A transfer may span packed rows. Only static offsets contribute to the lower bound.
+    span, required = 1, count
+    for size, stride, off in zip(ptr.shape[::-1], ptr.strides[::-1], indices[::-1]):
         if stride != span:
             break
         if size is None:
-            span = None
-            break
-        if type(i) is int:
-            start += i * stride
+            return _resolve_base_and_indices(ptr, indices, _semantic)
+        if type(off) is int:
+            required += off * stride
         span *= size
-    if span is not None and start + count > span:
+    if required > span:
         raise ValueError(f"unaligned {name} range is outside the contiguous buffer region")
-    # The native index cast sign-extends narrow signless integers.
-    for dim, i in enumerate(offsets):
-        if isinstance(i, tensor) and i.dtype.is_int_unsigned():
-            offsets[dim] = _semantic.cast(i, tl.int64)
-    return _resolve_base_and_indices(ptr, offsets, _semantic)
+    return _resolve_base_and_indices(ptr, indices, _semantic)
 
 
 @builtin

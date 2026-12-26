@@ -95,19 +95,21 @@ struct TableFact {
 };
 
 // ---------------------------------------------------------------------------
-// [Fact] The additive (bwd dq) tile address: everything the rewriter needs to
-// re-emit one masked `addptr` tile load at a different token start.
+// [Fact] The addptr-spelled tile address (bwd dq additive, fwd online softmax):
+// everything the rewriter needs to re-emit one masked `addptr` tile load at a
+// different token start.
 // ---------------------------------------------------------------------------
 struct AddPtrTile {
   Value base;               // scalar pointer, loop-invariant and load-free
   Value freeVec;            // [F] integer vector, loop-invariant
-  Value freeBoundRhs;       // [F,1] tensor the free-axis mask compares against
+  Value freeBoundRhs;       // free-axis mask operand: [F,1] or [1,F] tensor
   Value tokenBound;         // scalar bound of the "tokens < T" mask
   Value blockStart;         // idx*BS: the value the causal mask also uses
   unsigned tokenWidth = 32; // width of the token arithmetic: 32 or 64
   int64_t tokenStride = 0;  // stride of one token along the address
   int64_t freeExtent = 0;   // F, the tile's free-axis extent
   int64_t blockSize = 0;    // BS, the tile's token extent
+  unsigned tokenAxis = 1;   // 1 for [F, BS], 0 for [BS, F]
 };
 
 // ---------------------------------------------------------------------------
@@ -182,7 +184,8 @@ struct MptrTiles {
   Value dynamicBoundInput;  // null together with dynamicBoundResult
 };
 
-// Two nested tt.addptr's plus an explicit mask and other = 0.
+// Two nested tt.addptr's plus an explicit mask and other = 0. Both tiles may
+// carry the token axis on either dimension (fwd K is [BK, BN], V is [BN, BV]).
 struct AddPtrTiles {
   triton::LoadOp kLoad;
   triton::LoadOp vLoad;

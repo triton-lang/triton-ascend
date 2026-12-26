@@ -5,13 +5,13 @@ from contextvars import ContextVar
 import importlib
 from functools import partial
 from pathlib import Path
-import shutil
-import subprocess
 import sys
 from types import MethodType, ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+
+from block_batching_test_utils import packaged_source
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -21,29 +21,25 @@ def assign_npu():
 
 @pytest.fixture(scope="module")
 def jit_source(tmp_path_factory):
-    root = Path(__file__).resolve().parents[4]
     staging = tmp_path_factory.mktemp("small-grid-jit")
-    relative = "python/triton/runtime/jit.py"
-    path = staging / relative
-    path.parent.mkdir(parents=True)
-    shutil.copyfile(root / relative, path)
-    if "def _run_jit_tail(" not in path.read_text():
-        subprocess.run(
-            ["git", "apply", "--include=" + relative,
-             str(root / "third_party/ascend/patch/triton-ascend-3.9.0.patch")], cwd=staging, check=True)
+    path = packaged_source(staging, "python/triton/runtime/jit.py", "def _run_jit_tail(")
     tree = ast.parse(path.read_text())
-    key = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "compute_cache_key")
+    key_helpers = [
+        n for n in tree.body
+        if isinstance(n, ast.FunctionDef) and n.name in ("_replace_jit_callables", "compute_cache_key")
+    ]
     cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "JITFunction")
     methods = [
         n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in ("create_binder", "run", "_run_jit_tail")
     ]
-    return ast.Module(body=[key, *methods], type_ignores=[])
+    return ast.Module(body=[*key_helpers, *methods], type_ignores=[])
 
 
 @pytest.fixture
 def host(monkeypatch, jit_source):
-    knobs = SimpleNamespace(ascend=SimpleNamespace(compile_only=False),
-                            runtime=SimpleNamespace(launch_enter_hook=None, launch_exit_hook=None))
+    knobs = SimpleNamespace(
+        ascend=SimpleNamespace(compile_only=False),
+        runtime=SimpleNamespace(launch_enter_hook=None, launch_exit_hook=None, add_stages_inspection_hook=None))
     namespace = dict(knobs=knobs, is_namedtuple=lambda value: False, JITCallable=type("JITCallable", (), {}),
                      partial=partial, __package__="triton.runtime")
     exec(compile(jit_source, "packaged-jit.py", "exec"), namespace)
@@ -77,11 +73,14 @@ def host(monkeypatch, jit_source):
         events.append("bind")
         return dict(x=x, n=n), [("*fp32", None), ("i32", None)], options
 
+    def pack_args(backend, kwargs, bound, spec, options=None):
+        # The older binder passes the parsed options separately.
+        return (kwargs if options is None else options), {}, {}, {}
+
     fn = SimpleNamespace(
-        fn=lambda: None, arg_names=["x", "n"], cache_key="source", used_global_vals={},
+        fn=lambda: None, arg_names=["x", "n"], cache_key="source", used_global_vals={}, _pack_args=pack_args,
         device_caches={d: [{}, batching.get_launch_handler().create_key_cache(), None, backend, bind]
                        for d in (0, 1)})
-    fn._pack_args = lambda backend, kwargs, bound, spec, options: (options, {}, {}, {})
 
     def compile_kernel(key, signature, device, constexprs, options, attrs, warmup):
         automatic = options.get("block_batching_factor") == "auto"
@@ -121,10 +120,6 @@ def host(monkeypatch, jit_source):
 @pytest.mark.parametrize("grid_kind", ["tuple", "list", "callable"])
 @pytest.mark.parametrize("warmup", [False, True])
 @pytest.mark.parametrize("mode", ["aiv", "aic", "mix"])
-@pytest.mark.skip(
-    reason=
-    "1221 sync leftover: packaged JIT fixture does not inject add_stages_inspection_hook/_replace_jit_callables from current jit.py"
-)
 def test_a3_auto_uses_plain_launch_without_batching_work(host, monkeypatch, explicit_auto, grid_kind, warmup, mode):
     host.backend.target.arch = "Ascend910_9391"
     host.state.mode = mode
@@ -149,10 +144,6 @@ def test_a3_auto_uses_plain_launch_without_batching_work(host, monkeypatch, expl
     forbidden.assert_not_called()
 
 
-@pytest.mark.skip(
-    reason=
-    "1221 sync leftover: packaged JIT fixture does not inject add_stages_inspection_hook/_replace_jit_callables from current jit.py"
-)
 def test_a3_explicit_auto_reuses_default_cache_and_discards_old_contract(host):
     host.backend.target.arch = "Ascend910_9391"
     baseline = host.run((256, ))
@@ -161,10 +152,6 @@ def test_a3_explicit_auto_reuses_default_cache_and_discards_old_contract(host):
 
 
 @pytest.mark.parametrize("factor", [1, 2, 4, 64])
-@pytest.mark.skip(
-    reason=
-    "1221 sync leftover: packaged JIT fixture does not inject add_stages_inspection_hook/_replace_jit_callables from current jit.py"
-)
 def test_a3_manual_factors_keep_existing_dispatch(host, factor):
     host.backend.target.arch = "Ascend910_9391"
     host.run((4096, ), block_batching_factor=factor)
@@ -190,10 +177,6 @@ def test_a3_unbound_auto_keeps_grid_lazy_without_analysis(host, monkeypatch):
 
 
 @pytest.mark.parametrize("arch", ["Ascend910B1", "Ascend910B4", "Ascend950PR_9579", "Ascend910_9589"])
-@pytest.mark.skip(
-    reason=
-    "1221 sync leftover: packaged JIT fixture does not inject add_stages_inspection_hook/_replace_jit_callables from current jit.py"
-)
 def test_other_supported_targets_still_select_auto(host, arch):
     host.backend.target.arch = arch
     assert host.run((256, )).function is True
@@ -211,10 +194,6 @@ def test_other_supported_targets_still_select_auto(host, arch):
     ((2, 29), True),
 ])
 @pytest.mark.parametrize("explicit_auto", [False, True])
-@pytest.mark.skip(
-    reason=
-    "1221 sync leftover: packaged JIT fixture does not inject add_stages_inspection_hook/_replace_jit_callables from current jit.py"
-)
 def test_vector_core_boundary_is_independent_of_mode(host, monkeypatch, mode, grid, automatic, explicit_auto):
     host.state.mode = mode
     options = dict(block_batching_factor="auto") if explicit_auto else {}
@@ -237,10 +216,6 @@ def test_vector_core_boundary_is_independent_of_mode(host, monkeypatch, mode, gr
 
 
 @pytest.mark.parametrize("grids", [(16, 256, 56, 256, 16), (256, 56, 16, 256, 56)])
-@pytest.mark.skip(
-    reason=
-    "1221 sync leftover: packaged JIT fixture does not inject add_stages_inspection_hook/_replace_jit_callables from current jit.py"
-)
 def test_small_and_large_grids_reuse_first_specialization(host, grids):
     kernels = {}
     automatic = grids[0] > 56
@@ -258,10 +233,6 @@ def test_small_and_large_grids_reuse_first_specialization(host, grids):
 
 @pytest.mark.parametrize("grid_kind", ["tuple", "list", "callable"])
 @pytest.mark.parametrize("explicit_auto", [False, True])
-@pytest.mark.skip(
-    reason=
-    "1221 sync leftover: packaged JIT fixture does not inject add_stages_inspection_hook/_replace_jit_callables from current jit.py"
-)
 def test_primed_baseline_reuses_dynamic_grids_without_auto_preparation(host, monkeypatch, grid_kind, explicit_auto):
     options = dict(block_batching_factor="auto") if explicit_auto else {}
     baseline = host.run((1, ), **options)
@@ -284,10 +255,6 @@ def test_primed_baseline_reuses_dynamic_grids_without_auto_preparation(host, mon
 
 
 @pytest.mark.parametrize("deferred", [False, True])
-@pytest.mark.skip(
-    reason=
-    "1221 sync leftover: packaged JIT fixture does not inject add_stages_inspection_hook/_replace_jit_callables from current jit.py"
-)
 def test_plain_warmup_is_reused_after_grid_growth(host, monkeypatch, deferred):
     host.state.deferred = deferred
     warmed = host.run((1, ), warmup=True)
@@ -296,10 +263,6 @@ def test_plain_warmup_is_reused_after_grid_growth(host, monkeypatch, deferred):
     assert host.run((256, )) is baseline
 
 
-@pytest.mark.skip(
-    reason=
-    "1221 sync leftover: packaged JIT fixture does not inject add_stages_inspection_hook/_replace_jit_callables from current jit.py"
-)
 def test_primed_baseline_does_not_hide_new_specializations_options_or_manual_factors(host):
     baseline = host.run((1, ))
     assert host.run((256, ), enable_hivm_batch_matmul=True).function is True
@@ -318,20 +281,12 @@ def test_primed_baseline_does_not_hide_new_specializations_options_or_manual_fac
     assert host.run((256, )) is baseline
 
 
-@pytest.mark.skip(
-    reason=
-    "1221 sync leftover: packaged JIT fixture does not inject add_stages_inspection_hook/_replace_jit_callables from current jit.py"
-)
 def test_clearing_executables_allows_automatic_selection_again(host):
     host.run((1, ))
     host.fn.device_caches[0][0].clear()
     assert host.run((256, )).function is True
 
 
-@pytest.mark.skip(
-    reason=
-    "1221 sync leftover: packaged JIT fixture does not inject add_stages_inspection_hook/_replace_jit_callables from current jit.py"
-)
 def test_existing_cv_bundle_keeps_grid_dependent_selection(host):
     automatic = host.run((256, ))
     assert host.run((1, )) is automatic.baseline
@@ -346,10 +301,6 @@ def test_existing_cv_bundle_keeps_grid_dependent_selection(host):
 
 @pytest.mark.parametrize("grid", [(28, ), (56, ), (2, 7, 4), [28], [2, 7, 4]])
 @pytest.mark.parametrize("explicit_auto", [False, True])
-@pytest.mark.skip(
-    reason=
-    "1221 sync leftover: packaged JIT fixture does not inject add_stages_inspection_hook/_replace_jit_callables from current jit.py"
-)
 def test_warm_static_small_grid_skips_auto_preparation(host, monkeypatch, grid, explicit_auto):
     options = dict(block_batching_factor="auto") if explicit_auto else {}
     baseline = host.run(grid, **options)
@@ -364,10 +315,6 @@ def test_warm_static_small_grid_skips_auto_preparation(host, monkeypatch, grid, 
     assert forbidden.call_count == 0
 
 
-@pytest.mark.skip(
-    reason=
-    "1221 sync leftover: packaged JIT fixture does not inject add_stages_inspection_hook/_replace_jit_callables from current jit.py"
-)
 def test_single_block_needs_no_device_snapshot(host, monkeypatch):
     forbidden = Mock(side_effect=AssertionError("single block entered automatic preparation"))
     monkeypatch.setattr(host.batching, "_prepare_launch", forbidden)
@@ -393,10 +340,6 @@ def test_warm_small_grid_keeps_dynamic_reuse_owner(host, monkeypatch, arch):
 
 @pytest.mark.parametrize("factor", [1, 2, 4, "auto"])
 @pytest.mark.parametrize("arch", ["Ascend950", "Ascend910_9391"])
-@pytest.mark.skip(
-    reason=
-    "1221 sync leftover: packaged JIT fixture does not inject add_stages_inspection_hook/_replace_jit_callables from current jit.py"
-)
 def test_fast_path_preserves_explicit_factors_and_kernel_arguments(host, monkeypatch, factor, arch):
     host.backend.target.arch = arch
     if factor == "auto":
@@ -411,10 +354,6 @@ def test_fast_path_preserves_explicit_factors_and_kernel_arguments(host, monkeyp
         prepare.assert_called_once()
 
 
-@pytest.mark.skip(
-    reason=
-    "1221 sync leftover: packaged JIT fixture does not inject add_stages_inspection_hook/_replace_jit_callables from current jit.py"
-)
 def test_auto_warm_launch_keeps_plain_capture_cache_ready(host, monkeypatch):
     automatic = host.run((256, ))
     host.events.clear()
@@ -424,10 +363,6 @@ def test_auto_warm_launch_keeps_plain_capture_cache_ready(host, monkeypatch):
     assert host.events == ["bind", ("launch", False, (256, 1, 1))]
 
 
-@pytest.mark.skip(
-    reason=
-    "1221 sync leftover: packaged JIT fixture does not inject add_stages_inspection_hook/_replace_jit_callables from current jit.py"
-)
 def test_async_auto_warmup_registers_its_baseline_without_recompiling(host, monkeypatch):
     host.state.deferred = True
     pending = host.run((256, ), warmup=True)
@@ -439,10 +374,6 @@ def test_async_auto_warmup_registers_its_baseline_without_recompiling(host, monk
 
 
 @pytest.mark.parametrize("warmup", [False, True])
-@pytest.mark.skip(
-    reason=
-    "1221 sync leftover: packaged JIT fixture does not inject add_stages_inspection_hook/_replace_jit_callables from current jit.py"
-)
 def test_callable_grid_and_compile_hook_warmup_are_preserved(host, warmup):
     grid = Mock(return_value=(56, ))
     kernel = host.run(grid, warmup=warmup)
@@ -454,20 +385,12 @@ def test_callable_grid_and_compile_hook_warmup_are_preserved(host, warmup):
     assert host.run((56, )) is kernel
 
 
-@pytest.mark.skip(
-    reason=
-    "1221 sync leftover: packaged JIT fixture does not inject add_stages_inspection_hook/_replace_jit_callables from current jit.py"
-)
 def test_consumed_compile_request_does_not_retry_or_launch(host):
     host.state.abort = True
     assert host.run((56, )) is None
     assert host.events == ["bind", ("compile", False, False)]
 
 
-@pytest.mark.skip(
-    reason=
-    "1221 sync leftover: packaged JIT fixture does not inject add_stages_inspection_hook/_replace_jit_callables from current jit.py"
-)
 def test_device_limit_snapshot_and_cache_lifetime(host, monkeypatch):
     for grid in (16, 28, 56):
         host.run((grid, ))
@@ -491,10 +414,6 @@ def test_device_limit_snapshot_and_cache_lifetime(host, monkeypatch):
 
 
 @pytest.mark.parametrize("explicit_auto", [False, True])
-@pytest.mark.skip(
-    reason=
-    "1221 sync leftover: packaged JIT fixture does not inject add_stages_inspection_hook/_replace_jit_callables from current jit.py"
-)
 def test_cached_small_grid_does_not_read_or_revalidate_policy(host, monkeypatch, explicit_auto):
     options = dict(block_batching_factor="auto") if explicit_auto else {}
     baseline = host.run((2, 7, 4), **options)
@@ -510,10 +429,6 @@ def test_cached_small_grid_does_not_read_or_revalidate_policy(host, monkeypatch,
     forbidden.assert_not_called()
 
 
-@pytest.mark.skip(
-    reason=
-    "1221 sync leftover: packaged JIT fixture does not inject add_stages_inspection_hook/_replace_jit_callables from current jit.py"
-)
 def test_cached_small_grid_does_not_retry_a_failed_launch(host):
     kernel = host.run((28, ))
     kernel.run = Mock(side_effect=TypeError("launch failed"))
@@ -522,10 +437,6 @@ def test_cached_small_grid_does_not_retry_a_failed_launch(host):
     kernel.run.assert_called_once()
 
 
-@pytest.mark.skip(
-    reason=
-    "1221 sync leftover: packaged JIT fixture does not inject add_stages_inspection_hook/_replace_jit_callables from current jit.py"
-)
 def test_cached_grid_preserves_changed_options_and_list_mutation(host):
     baseline = host.run((28, ))
     assert host.run((28, ), enable_hivm_batch_matmul=True) is not baseline
@@ -537,10 +448,6 @@ def test_cached_grid_preserves_changed_options_and_list_mutation(host):
 
 
 @pytest.mark.parametrize("bind_handler", [False, True])
-@pytest.mark.skip(
-    reason=
-    "1221 sync leftover: packaged JIT fixture does not inject add_stages_inspection_hook/_replace_jit_callables from current jit.py"
-)
 def test_packaged_jit_prepares_backend_runner_once(host, monkeypatch, bind_handler):
     fn, namespace, backend = host.fn, host.namespace, host.backend
     handler = host.batching.get_launch_handler()
@@ -559,7 +466,7 @@ def test_packaged_jit_prepares_backend_runner_once(host, monkeypatch, bind_handl
                 ASTSource=SimpleNamespace(frontend_kind="triton"), make_backend=lambda target: backend)
     fn.signature, fn.params, fn.debug, fn.pre_run_hooks = None, [], False, []
     namespace["knobs"].runtime.debug = False
-    namespace["knobs"].compilation = SimpleNamespace(instrumentation_mode=None)
+    namespace["knobs"].compilation = SimpleNamespace(instrumentation_mode=None, fpsan_homomorphic_casts=False)
     fn._run_jit_tail = MethodType(namespace["_run_jit_tail"], fn)
     fn.device_caches[0] = namespace["create_binder"](fn)
     assert callable(backend.jit_run)
@@ -581,10 +488,6 @@ def test_packaged_jit_prepares_backend_runner_once(host, monkeypatch, bind_handl
     assert len([event for event in host.events if isinstance(event, tuple) and event[0] == "launch"]) == 3
 
 
-@pytest.mark.skip(
-    reason=
-    "1221 sync leftover: packaged JIT fixture does not inject add_stages_inspection_hook/_replace_jit_callables from current jit.py"
-)
 def test_explicit_factors_and_autotune_do_not_query_new_policy(host):
     for factor in (1, 2, 4):
         host.run((16, ), block_batching_factor=factor)

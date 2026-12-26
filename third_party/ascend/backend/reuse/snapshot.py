@@ -131,8 +131,9 @@ def bundle(fn):
         functions.append({
             "source": current.src, "parameters": parameters, "captures": captures, "name": current.__name__, "qualname":
             current.__qualname__, "module": current.__module__, "fn_name": current._fn_name, "starting_line":
-            current.starting_line_number, "cache_key": current.cache_key, "noinline": current.noinline, "debug":
-            current.debug, "version": encode(current.version), "reuse_identity":
+            current.starting_line_number, "file_name": current.file_name, "def_file_line": current.def_file_line_number,
+            "def_file_col": current.def_file_col_number, "cache_key": current.cache_key, "noinline": current.noinline,
+            "debug": current.debug, "version": encode(current.version), "reuse_identity":
             getattr(current, "reuse_identity", None)
         })
         active.remove(id(current))
@@ -167,6 +168,9 @@ def rebuild(source_bundle):
         obj._src = record["source"]
         obj.raw_src = obj.src.splitlines(keepends=True)
         obj.starting_line_number = record["starting_line"]
+        obj.file_name = record["file_name"]
+        obj.def_file_line_number = record["def_file_line"]
+        obj.def_file_col_number = record["def_file_col"]
         obj._fn_name = record["fn_name"]
         obj.__name__ = name
         obj.__qualname__ = record["qualname"]

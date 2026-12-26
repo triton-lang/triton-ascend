@@ -17,6 +17,7 @@ import pytest
 import triton
 import triton.language as tl
 from triton import knobs
+from triton.backends.compiler import BaseBackend
 from triton.backends.ascend.reuse import analysis, bridge, config, context, protocol, service, transport, worker
 from triton.backends.ascend.reuse.binding import ArgumentBinder
 from triton.backends.ascend.reuse.bridge import ReuseHandler, requires_original
@@ -103,7 +104,6 @@ def analyze(fn, *arguments, allow_tile_reuse=True):
     return analysis.analyze(fn, dict(zip(fn.arg_names, arguments)), fn.cache_key, allow_tile_reuse=allow_tile_reuse)
 
 
-@pytest.mark.skip(reason="1221 sync leftover: reuse FrozenJITFunction/_pack_args not adapted to Triton 3.9 JIT API")
 def test_dynamic_transform_preserves_static_control_and_original():
     original = (scalar_store.src, scalar_store.signature, scalar_store.params, scalar_store.device_caches, scale.src)
     profile = analyze(scalar_store, Pointer(), 7, 3, True)
@@ -139,7 +139,6 @@ def test_dot_and_block_pointer_shapes_remain_static():
     assert profile.recipe is None
 
 
-@pytest.mark.skip(reason="1221 sync leftover: reuse FrozenJITFunction/_pack_args not adapted to Triton 3.9 JIT API")
 def test_analysis_cache_relaxes_only_proven_values(monkeypatch):
     handler = ReuseHandler()
     handler.registry = VariantRegistry()
@@ -168,11 +167,11 @@ def test_analysis_cache_relaxes_only_proven_values(monkeypatch):
     assert lookup(scalar_store, (Pointer(), 19.0, 5, True), allow_tile_reuse=True) is not controlled
 
 
-@pytest.mark.skip(reason="1221 sync leftover: reuse FrozenJITFunction/_pack_args not adapted to Triton 3.9 JIT API")
 def test_frozen_request_round_trip_and_live_source_invalidation(monkeypatch):
     profile = analyze(scalar_store, Pointer(), 7, 3, True)
     owner = FrozenJITFunction.from_plan(profile.plan)
-    source = ReuseASTSource(owner, {"out": "*fp32", "N": "i32", "SCALE": "i32", "MODE": "constexpr"}, {(3, ): True})
+    source = ReuseASTSource(owner, {"out": "*fp32", "N": "i32", "SCALE": "i32", "MODE": "constexpr"}, {(3, ): True},
+                            {(0, ): [], (1, ): [], (2, ): [], (3, ): []})
     stamp = source_stamp(scalar_store)
     spec = BuildSpec(owner, source, "memory", "variant", ("family", ), SimpleNamespace(compile_mode="simd"), (),
                      stamp.weak_guard())
@@ -282,14 +281,16 @@ def dispatch_case(runtime, tensors):
     signature = {"src": "*fp32", "dst": "*fp32", "N": "i32", "TILE": "constexpr"}
 
     def binder(*args, **kwargs):
-        return dict(zip(owner.arg_names, args)), [(ty, value if ty == "constexpr" else None)
+        return dict(zip(owner.arg_names, args)), [(ty, value if ty == "constexpr" else "")
                                                   for ty, value in zip(signature.values(), args)], kwargs
 
     owner.device_caches[0] = ({}, {}, None, None, binder)
     options = SimpleNamespace(compile_mode="simd")
+    attrs = {(i, ): [] for i in range(len(signature))}
+    backend = SimpleNamespace(parse_attr=BaseBackend.parse_attr)
 
     def make_spec(tile):
-        source = ReuseASTSource(owner, signature.copy(), {(3, ): tile})
+        source = ReuseASTSource(owner, signature.copy(), {(3, ): tile}, attrs.copy())
         family = family_key(profile, source, options, "npu", {}, options_hash="options")
         return BuildSpec(owner, source, str(tile), source.hash(), family, options, ())
 
@@ -300,15 +301,15 @@ def dispatch_case(runtime, tensors):
         return result
 
     return SimpleNamespace(args=args, profile=profile, registry=VariantRegistry(), context=(os.getpid(), 0),
-                           desired=make_spec(64), old=make_spec(32), make_spec=make_spec, kernel=kernel)
+                           backend=backend, desired=make_spec(64), old=make_spec(32), make_spec=make_spec,
+                           kernel=kernel)
 
 
 def dispatch(case, **kwargs):
     return resolve_dispatch(case.registry, case.desired, case.profile, case.args, kwargs.pop("grid", (2, )),
-                            case.context, None, **kwargs)
+                            case.context, case.backend, **kwargs)
 
 
-@pytest.mark.skip(reason="1221 sync leftover: reuse FrozenJITFunction/_pack_args not adapted to Triton 3.9 JIT API")
 def test_dispatch_cold_family_native_cache_and_exact_priority(dispatch_case):
     case = dispatch_case
     assert isinstance(dispatch(case), JitTailRequest)
@@ -338,7 +339,6 @@ def test_dispatch_cold_family_native_cache_and_exact_priority(dispatch_case):
     assert case.registry.lookup_exact_ready(case.desired.variant_key, (case.context[0], 1)) is None
 
 
-@pytest.mark.skip(reason="1221 sync leftover: reuse FrozenJITFunction/_pack_args not adapted to Triton 3.9 JIT API")
 @pytest.mark.parametrize("hazard", ["overlap", "out_of_bounds", "overflow", "abi_mismatch"])
 def test_unsafe_tile_candidate_returns_to_jit(dispatch_case, hazard):
     case = dispatch_case
@@ -354,7 +354,6 @@ def test_unsafe_tile_candidate_returns_to_jit(dispatch_case, hazard):
     assert isinstance(dispatch(case), JitTailRequest)
 
 
-@pytest.mark.skip(reason="1221 sync leftover: reuse FrozenJITFunction/_pack_args not adapted to Triton 3.9 JIT API")
 def test_registry_publishes_only_successful_initialization(dispatch_case):
     case = dispatch_case
     kernel = case.kernel(case.desired, _initialization_complete=False)
@@ -419,7 +418,6 @@ def drain(instance):
     instance.compiler_executor.submit(lambda: None).result(timeout=5)
 
 
-@pytest.mark.skip(reason="1221 sync leftover: reuse FrozenJITFunction/_pack_args not adapted to Triton 3.9 JIT API")
 def test_background_deduplicates_and_only_hands_off_to_native_jit(background, monkeypatch):
     bg = background
     case, instance = bg.case, bg.service
@@ -441,7 +439,6 @@ def test_background_deduplicates_and_only_hands_off_to_native_jit(background, mo
     assert not instance.completed
 
 
-@pytest.mark.skip(reason="1221 sync leftover: reuse FrozenJITFunction/_pack_args not adapted to Triton 3.9 JIT API")
 def test_background_failure_is_contained_and_backs_off(background, monkeypatch):
     bg = background
 
@@ -467,7 +464,6 @@ class FalseyHook:
         pytest.fail("inactive callback invoked")
 
 
-@pytest.mark.skip(reason="1221 sync leftover: reuse FrozenJITFunction/_pack_args not adapted to Triton 3.9 JIT API")
 @pytest.mark.parametrize("name,value,blocked", [
     ("jit_cache_hook", lambda *a: None, True),
     ("jit_cache_hook", FalseyHook(), False),
@@ -490,7 +486,8 @@ def frontend(runtime, tensors, monkeypatch):
     """Run the real frontend; only the native binder/compiler/launcher are doubles."""
     handler = ReuseHandler()
     target = SimpleNamespace(backend="npu", arch="Ascend950", warp_size=32)
-    backend = SimpleNamespace(target=target, parse_options=lambda kw: HostOptions(), hash=lambda: "host-backend")
+    backend = SimpleNamespace(target=target, parse_options=lambda kw: HostOptions(), hash=lambda: "host-backend",
+                              parse_attr=BaseBackend.parse_attr)
     calls, compiled = [], []
 
     def create_binder(owner):
@@ -499,7 +496,7 @@ def frontend(runtime, tensors, monkeypatch):
         def specialize(*args, **kwargs):
             bound, options = bind(*args, **kwargs)
             signature = [("constexpr", value) if p.is_constexpr else
-                         ("*fp32" if hasattr(value, "data_ptr") else "i32", None)
+                         ("*fp32" if hasattr(value, "data_ptr") else "i32", "")
                          for p, value in zip(owner.params, bound.values())]
             return bound, signature, options
 
@@ -561,7 +558,6 @@ def frontend(runtime, tensors, monkeypatch):
                 executor.shutdown(wait=True, cancel_futures=True)
 
 
-@pytest.mark.skip(reason="1221 sync leftover: reuse FrozenJITFunction/_pack_args not adapted to Triton 3.9 JIT API")
 def test_frontend_cold_reuse_background_and_exact_handoff(frontend, monkeypatch, capsys):
     f = frontend
     monkeypatch.setattr(knobs.runtime, "debug", True)
@@ -586,7 +582,6 @@ def test_frontend_cold_reuse_background_and_exact_handoff(frontend, monkeypatch,
     assert "schedule-reused=[TILE: 64 -> 32]" in capsys.readouterr().err
 
 
-@pytest.mark.skip(reason="1221 sync leftover: reuse FrozenJITFunction/_pack_args not adapted to Triton 3.9 JIT API")
 @pytest.mark.parametrize("phase", [None, "launch", "load", "listener"])
 def test_frontend_fallback_does_not_replay_observed_effects(frontend, phase):
     from triton.runtime.errors import OutOfResources
@@ -620,7 +615,6 @@ def test_frontend_fallback_does_not_replay_observed_effects(frontend, phase):
         assert f.handler.registry.snapshot()["circuit_open"] == 1
 
 
-@pytest.mark.skip(reason="1221 sync leftover: reuse FrozenJITFunction/_pack_args not adapted to Triton 3.9 JIT API")
 def test_frontend_exact_scope_and_argument_errors_precede_reuse(frontend):
     f = frontend
     with pytest.raises(TypeError):
@@ -793,7 +787,6 @@ with os.fdopen(int(sys.argv[1]), "w", buffering=1) as replies:
         compiler.compile({"action": "ok"})
 
 
-@pytest.mark.skip(reason="1221 sync leftover: reuse FrozenJITFunction/_pack_args not adapted to Triton 3.9 JIT API")
 def test_worker_compile_validates_frozen_context_and_replies(dispatch_case, monkeypatch, tmp_path):
     from triton.runtime import driver
 
@@ -807,7 +800,8 @@ def test_worker_compile_validates_frozen_context_and_replies(dispatch_case, monk
     monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace())
     monkeypatch.setattr(worker.compile_request, "cache_root", str(tmp_path), raising=False)
     options = HostOptions()
-    backend = SimpleNamespace(parse_options=lambda values: options, hash=lambda: "host-backend")
+    backend = SimpleNamespace(parse_options=lambda values: options, hash=lambda: "host-backend",
+                              parse_attr=BaseBackend.parse_attr)
     # compile_request imports these names from the public compiler module.
     import triton.compiler
     from triton._C.libtriton import get_cache_invalidating_env_vars

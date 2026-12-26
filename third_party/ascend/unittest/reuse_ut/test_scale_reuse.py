@@ -50,7 +50,6 @@ The kernel, launch helper and the ``reuse_mode`` fixture are defined here; the
 fixture itself is shared via ``reuse_common.py``.
 """
 
-import pytest
 import torch
 import torch_npu
 
@@ -85,8 +84,6 @@ def launch_scale(scale_value, x, out, tile=64):
 
 def test_scale_constexpr_changes_and_recompilation(reuse_mode):
     mode, loads = reuse_mode
-    if mode in (1, 2):
-        pytest.skip("1221 sync leftover: reuse FrozenJITFunction/_pack_args not adapted to Triton 3.9 JIT API")
     n, tile = 1024, 64
     x = torch.randn(n, dtype=torch.float32, device="npu")
     out = torch.empty_like(x)

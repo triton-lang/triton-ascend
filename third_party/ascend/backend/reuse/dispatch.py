@@ -56,7 +56,7 @@ def resolve_dispatch(registry, spec, profile, arguments, grid, load_context, bac
             path: get_iterable_path(actual, path)
             for path in find_paths_if(types, lambda _, value: value == "constexpr")
         }
-        attributes = [item[1] for item in specialization]
+        attributes = ['' if item[0] == "constexpr" else item[1] for item in specialization]
         attrs = {
             path: backend.parse_attr(get_iterable_path(attributes, path))
             for path in find_paths_if(attributes, lambda _, value: isinstance(value, str))

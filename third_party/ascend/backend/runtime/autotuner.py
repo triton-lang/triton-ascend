@@ -44,7 +44,7 @@ from torch import Tensor
 import triton
 from triton import knobs
 from triton._C.libtriton import get_cache_invalidating_env_vars
-from triton.runtime.autotuner import Autotuner, Config, _autotune_scope
+from triton.runtime.autotuner import Autotuner, Config
 from triton.runtime.jit import MockTensor, compute_cache_key
 from triton.backends.ascend.utils import (_InternalNPUOptionInt, _remove_deprecated_npu_options,
                                           _RESERVED_NPU_OPTION_NAMES, _multibuffer_mode_to_tuple,
@@ -2229,7 +2229,7 @@ class AutoTilingTuner(Autotuner):
         configs = getattr(self, "_expanded_user_configs", getattr(self, "user_configs", []))
         self._user_config_diagnostics = _UserConfigDiagnostics(configs) if knobs.autotuning.print and configs else None
         try:
-            return self._run_autotune(args, kwargs)
+            return self._run_autotune(*args, **kwargs)
         except Exception as exc:
             if self._user_config_diagnostics is not None:
                 self._user_config_diagnostics.abort(exc)
@@ -2239,9 +2239,14 @@ class AutoTilingTuner(Autotuner):
                 self._user_config_diagnostics.report()
             self._user_config_diagnostics = None
 
-    def _run_autotune(self, args, kwargs):
-        # run() owns the keyword dict. Keep one copy through config selection.
-        _remove_deprecated_npu_options(kwargs, in_place=True)
+    def _default_block_batching(self, options):
+        # Apply after Config/caller options are combined, preserving explicit
+        # factors and kernels with a same-named argument.
+        if "block_batching_factor" not in getattr(self, "arg_names", ()):
+            options.setdefault("block_batching_factor", 1)
+
+    def _run_autotune(self, *args, **kwargs):
+        kwargs = _remove_deprecated_npu_options(kwargs)
         self._inject_grid_num_tiles(kwargs)
         key = self.generate_key_and_configs(*args, **kwargs)
         cache_miss = key not in self.cache
@@ -2308,23 +2313,19 @@ class AutoTilingTuner(Autotuner):
 
         if did_benchmark and self.auto_profile_dir is not None:
             self._profile(*args, config=self.best_config, **kwargs)
-        final_kwargs = {**config.all_kwargs(), **kwargs}
-        if ub_cfg := getattr(config, "ubtune_cfg", None):
-            final_kwargs.update(ub_cfg)
+        ub_cfg = dict(getattr(config, "ubtune_cfg", {}))
+        final_kwargs = dict(config.all_kwargs(), **kwargs)
+        final_kwargs.update(ub_cfg)
+        self._default_block_batching(final_kwargs)
         if single_config_cache_pending:
             self._record_user_config(config, "running", "Single-config execution did not complete.")
         if config.pre_hook is not None:
             config.pre_hook({**self.nargs, **final_kwargs})
         try:
-            # Tuning always uses F1. Keep the option visible to callbacks,
-            # wrappers and kernels that declare it as a parameter.
-            if ("block_batching_factor" in final_kwargs and type(self.fn) is triton.runtime.JITFunction
-                    and not self.fn.pre_run_hooks and "block_batching_factor" not in self.fn.arg_names):
-                factor = final_kwargs["block_batching_factor"]
-                if factor == "auto" or type(factor) is int and factor > 0:
-                    del final_kwargs["block_batching_factor"]
-            with _autotune_scope(self.base_fn):
-                ret = self.fn.run(*args, **final_kwargs)
+            ret = self.fn.run(
+                *args,
+                **final_kwargs,
+            )
             if single_config_cache_pending:
                 self.cache[key] = config
                 self._record_user_config(config, "selected", "Only one config remains; executed without benchmarking.")
@@ -2348,8 +2349,9 @@ class AutoTilingTuner(Autotuner):
             # Extract compile options from the current config and forward them
             # to ubtuner as the search starting point.
             compile_opts = config.all_kwargs()
-            with _autotune_scope(self.base_fn):
-                ub_cfg = self.ubtuner.get_best_config(*args, compile_opts=compile_opts, **kwargs)
+            if "block_batching_factor" not in kwargs:
+                self._default_block_batching(compile_opts)
+            ub_cfg = self.ubtuner.get_best_config(*args, compile_opts=compile_opts, **kwargs)
             if knobs.autotuning.print:
                 print(f"ub_cfg {ub_cfg}")
             if ub_cfg:
@@ -2413,6 +2415,7 @@ class AutoTilingTuner(Autotuner):
             ub_cfg = dict(getattr(config, "ubtune_cfg", {}))
             if ub_cfg:
                 current.update(ub_cfg)
+            self._default_block_batching(current)
 
             # Match the first call made by _batch_bench. Heuristics.run sees
             # grid and warmup before forwarding the remaining arguments to
@@ -2435,9 +2438,10 @@ class AutoTilingTuner(Autotuner):
                 return None
             if getattr(jit_fn, "pre_run_hooks", None):
                 return None
-            # Normalize after heuristics, just like the actual backend entry.
-            from ..block_batching import _request
-            current, _ = _request(current, False, True, None, jit_fn.arg_names)
+            # Explicit automatic selection adds a concrete launch contract in
+            # the backend handler, beyond the binder's ordinary cache key.
+            if current.get("block_batching_factor") == "auto":
+                return None
 
             # These two arguments are consumed by JITFunction.run and are not
             # passed to the generated binder.
@@ -2688,6 +2692,7 @@ class AutoTilingTuner(Autotuner):
         ub_cfg = dict(getattr(config, "ubtune_cfg", {}))
         if ub_cfg:
             current.update(ub_cfg)
+        self._default_block_batching(current)
         full_nargs = {**self.nargs, **current}
 
         def kernel_call(warmup):
@@ -2698,7 +2703,7 @@ class AutoTilingTuner(Autotuner):
                 from triton.backends.ascend.reuse.context import exact_request_scope
 
                 current.update({"warmup": warmup})
-                with _autotune_scope(self.base_fn), exact_request_scope():
+                with exact_request_scope():
                     res = self.fn.run(
                         *args,
                         **current,
@@ -2735,7 +2740,8 @@ class AutoTilingTuner(Autotuner):
             from triton.backends.ascend.reuse.context import exact_request_scope
 
             compile_options = dict(config.all_kwargs(), **kwargs)
-            with _autotune_scope(self.base_fn), exact_request_scope():
+            self._default_block_batching(compile_options)
+            with exact_request_scope():
                 return self.fn.warmup(*args, **compile_options)
 
         if self.compile_parallel:

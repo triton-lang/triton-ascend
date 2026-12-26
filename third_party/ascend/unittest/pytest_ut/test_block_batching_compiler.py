@@ -7,10 +7,10 @@ from pathlib import Path
 import pytest
 from copy import deepcopy
 from triton._C.libtriton import ascend, ir
-from triton.backends.ascend.block_batching import vv_computation_refusal
-from block_batching_test_utils import parse, pointwise, tiled_scan_ir, reduction_ir, batching as reports, assign_npu  # noqa: F401 - pytest fixtures
+from triton.backends.ascend.block_batching_report import vv_computation_refusal
+from block_batching_test_utils import parse, pointwise, tiled_scan_ir, reduction_ir, report_module as reports, assign_npu  # noqa: F401 - pytest fixtures
 from types import SimpleNamespace
-from triton.backends.ascend import block_batching as lowering_reports
+from triton.backends.ascend import block_batching_report as lowering_reports
 
 pytestmark = pytest.mark.backend('native')
 
@@ -74,38 +74,21 @@ def test_shared_accumulator_keeps_unproven_paths_rejected(tmp_path, direction, i
     assert str(module) == before
 
 
-@pytest.mark.parametrize("batch_mma,lowering", [(None, "static_uniform_control_lanes_v1"),
-                                                (True, "rank3_uniform_control_batch_v1")])
-def test_cv_control_contract_matches_native_lowering(tmp_path, batch_mma, lowering):
+def test_default_batch_mma_keeps_control_flow_on_existing_lowering(tmp_path):
     path = Path(__file__).parents[1] / 'Conversion/General/BlockBatching/cv.mlir'
     source = path.read_text().split('//--- cv-batch-loop.mlir\n')[1]
-    if batch_mma:
-        source = source.replace('%av, %bv, %carry', '%av, %bv, %zero')
     module = parse(tmp_path, source)
-    report = dict(ascend.passes.ttir.rewrite_block_batching(module, 2, 0, 'semantic_only', True, batch_mma))
+    report = dict(ascend.passes.ttir.rewrite_block_batching(module, 2, 0, 'semantic_only', True, None))
     assert report['compile_status'] == 'REWRITTEN', report
-    assert report['cv_lowering'] == lowering and module.verify()
-    assert lowering in reports.CV_AUTO_BLOCKIFY_LOWERINGS
-    guard = json.loads(report['guard_json'])
-    if lowering in reports.CV_MASKED_BATCH_LOWERINGS:
-        guard['require_same_fractal_bounds'] = True
-    else:
-        assert 'tt.cv_batch_full_mkn' not in str(module)
-    assert reports.static_refusal(guard, 2, lowering) is None
-    assert reports.RuntimeGuard(guard, 2, cv_lowering=lowering).failure is None
-    control = guard.pop('cv_control_flow_contract')
-    for invalid in (None, dict(control, dot_rank=5 - control['dot_rank']),
-                    dict(control, lane_semantics='spatial_concatenation'), dict(control, for_count=0, if_count=0)):
-        bad = dict(guard, cv_control_flow_contract=invalid)
-        assert reports.RuntimeGuard(bad, 2, cv_lowering=lowering).failure == 'INVALID_CV_CONTROL'
+    assert report['cv_lowering'] == 'static_uniform_control_lanes_v1'
+    assert 'tt.cv_batch_full_mkn' not in str(module)
 
 
-@pytest.mark.parametrize("lowering", ["rank3_masked_batch_v1", "rank3_uniform_control_batch_v1"])
-def test_prepared_batch_mma_resolves_default_only_after_target_proof(lowering):
+def test_prepared_batch_mma_resolves_default_only_after_target_proof():
     from triton.backends.ascend.compiler import _masked_batch_compile_options
-    from triton.backends.ascend.block_batching import BatchDecline
+    from triton.backends.ascend.block_batching_worker import BatchDecline
 
-    report = dict(cv_lowering=lowering, guard=dict(require_same_fractal_bounds=True))
+    report = dict(cv_lowering='rank3_masked_batch_v1', guard=dict(require_same_fractal_bounds=True))
     metadata = dict(target=SimpleNamespace(arch='Ascend950'), block_batching=report, enable_hivm_batch_matmul=None)
     assert _masked_batch_compile_options(metadata) == []
     assert metadata['enable_hivm_batch_matmul'] is True

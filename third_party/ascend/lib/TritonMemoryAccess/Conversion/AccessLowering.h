@@ -71,6 +71,9 @@ FailureOr<Value> emitMatrixLoad(LoadOp op, LoadOp::Adaptor adaptor,
                                 const AccessFacts &facts, const Access &access,
                                 MatrixLoad plan, int64_t run, bool regBase,
                                 ConversionPatternRewriter &rw);
+LogicalResult emitUniformLoad(LoadOp op, LoadOp::Adaptor adaptor,
+                              const AccessFacts &facts, const Access &access,
+                              bool templates, ConversionPatternRewriter &rw);
 LogicalResult emitDynamicStrideLoad(LoadOp op, LoadOp::Adaptor adaptor,
                                     const AccessFacts &facts,
                                     const Access &access,

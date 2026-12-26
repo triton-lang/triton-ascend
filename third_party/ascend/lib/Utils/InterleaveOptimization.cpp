@@ -226,246 +226,29 @@ materializeDeinterleaveBaseOffset(const DeinterleaveOffsetInfo &offsetInfo,
   return base;
 }
 
-// Discrete loads replace the loop-carried insert_slice with a buffer write.
-// Validate that destination before creating IR so unsupported cases can use
-// the ordinary load lowering without leaving a partially applied optimization.
-static bool isValidDeinterleaveDestination(triton::LoadOp op, Value dest) {
-  if (!dest)
-    return true;
-  auto destType = dyn_cast<MemRefType>(dest.getType());
-  auto resultType = dyn_cast<RankedTensorType>(op.getType());
-  return destType && resultType && destType.hasStaticShape() &&
-         resultType.hasStaticShape() &&
-         destType.getShape() == resultType.getShape() &&
-         destType.getElementType() == resultType.getElementType();
-}
-
-static LogicalResult
-finishDeinterleavedLoad(triton::LoadOp op, Value slice, Value writebackDest,
-                        ConversionPatternRewriter &rewriter) {
-  if (writebackDest) {
-    auto write = rewriter.create<bufferization::MaterializeInDestinationOp>(
-        op.getLoc(), slice, writebackDest);
-    write.setWritable(true);
-    if (!op.getIsVolatile())
-      write->setAttr("triton.discrete_deinterleave", rewriter.getUnitAttr());
-    // The wide-load temporary is reused across iterations after bufferization.
-    // Unlike direct copies into disjoint result rows, it requires a backward
-    // V-to-MTE2 dependency. The parallel hint suppresses that synchronization.
-    for (Operation *loop = op->getParentOp();
-         loop && loop->hasAttr("ExtractedLoadOrStore");
-         loop = loop->getParentOp()) {
-      rewriter.modifyOpInPlace(loop,
-                               [&] { loop->removeAttr("hivm.parallel_loop"); });
-    }
-  }
-  rewriter.replaceOp(op, slice);
-  return success();
-}
-
-LogicalResult
-DeinterleaveStatusOptimization(triton::LoadOp op, Value ptr,
-                               ConversionPatternRewriter &rewriter,
-                               Value writebackDest) {
-  if (!isValidDeinterleaveDestination(op, writebackDest))
-    return failure();
-  if (auto reinterpretCast = ptr.getDefiningOp<memref::ReinterpretCastOp>()) {
-    auto loc = op.getLoc();
-
-    // 1. Normalize the original view offset, then create the expanded cast.
-    auto originCastOffset = reinterpretCast.getConstifiedMixedOffset();
-    auto castSize = reinterpretCast.getConstifiedMixedSizes();
-    auto castStride = reinterpretCast.getConstifiedMixedStrides();
-    // Actually, `castSize` is always constant value as `MemRefType` result
-    if (auto lastDimSize = getConstantIntValue(castSize.back())) {
-      castSize.back() = rewriter.getIndexAttr(lastDimSize.value() * 2);
-    } else {
-      return failure();
-    }
-    // Last element of castStride is also constant value as prerequisite
-    // is that last dimension stride of casted memref type is always 2.
-    castStride.back() = rewriter.getIndexAttr(1);
-    auto offsetInfo = normalizeDeinterleaveOffset(originCastOffset);
-    if (failed(offsetInfo))
-      return failure();
-    OpFoldResult castOffset =
-        materializeDeinterleaveBaseOffset(*offsetInfo, rewriter, loc);
-    auto srcType =
-        expandInterleaveMemRefType(reinterpretCast.getType(), castOffset);
-    auto newCastOp = rewriter.create<memref::ReinterpretCastOp>(
-        loc, srcType, reinterpretCast.getViewSource(), castOffset, castSize,
-        castStride);
-
-    // 3. Create new memref allocOp
-    auto newAllocOp = rewriter.create<memref::AllocOp>(
-        loc, MemRefType::get(srcType.getShape(), srcType.getElementType()));
-
-    // 4. Implement memref copy and bufferization back to tensor
-    rewriter.create<memref::CopyOp>(loc, newCastOp.getResult(), newAllocOp);
-    Value newTensor = rewriter.create<bufferization::ToTensorOp>(
-        loc,
-        RankedTensorType::get(srcType.getShape(), srcType.getElementType()),
-        newAllocOp, true /* restrict */, true /* writable */);
-
-    // 5. Implement tensor extract_slice to represent deinterleave
-    // Here use `castOffset` to determine whether even index deinterleave or
-    // odd index.
-    SmallVector<OpFoldResult> extractOffsets(srcType.getRank(),
-                                             rewriter.getIndexAttr(0));
-    SmallVector<OpFoldResult> extractStrides(srcType.getRank(),
-                                             rewriter.getIndexAttr(1));
-    SmallVector<OpFoldResult> extractSizes = llvm::to_vector(
-        llvm::map_range(srcType.getShape(), [&](int64_t dim) -> OpFoldResult {
-          return rewriter.getIndexAttr(dim);
-        }));
-
-    // Adjust extract_slice shape
-    switch (offsetInfo->indexMode) {
-    case IndexMode::EVEN_MODE:
-      extractOffsets.back() = rewriter.getIndexAttr(0);
-      break;
-    case IndexMode::ODD_MODE:
-      extractOffsets.back() = rewriter.getIndexAttr(1);
-      break;
-    }
-    extractStrides.back() = rewriter.getIndexAttr(2);
-    extractSizes.back() = rewriter.getIndexAttr(srcType.getShape().back() / 2);
-
-    Value deinterleaveSlice = rewriter.create<tensor::ExtractSliceOp>(
-        loc, newTensor, extractOffsets, extractSizes, extractStrides);
-
-    return finishDeinterleavedLoad(op, deinterleaveSlice, writebackDest,
-                                   rewriter);
-  }
-
-  return failure();
-}
-
-LogicalResult DeinterleaveStatusWithMaskOptimization(
-    triton::LoadOp op, Value ptr, ConversionPatternRewriter &rewriter,
-    MaskState &mstate, Value localMem, Value writebackDest) {
-  if (!isValidDeinterleaveDestination(op, writebackDest))
+FailureOr<InterleavedLoadView>
+expandInterleavedLoadView(Value ptr, Location loc, OpBuilder &builder) {
+  auto cast = ptr.getDefiningOp<memref::ReinterpretCastOp>();
+  if (!cast)
     return failure();
 
-  // Inspect the existing fill before introducing any destination uses or IR.
-  linalg::FillOp originFillOp;
-  if (op.getOther()) {
-    if (!localMem.hasOneUse())
-      return failure();
-    originFillOp = dyn_cast<linalg::FillOp>(*localMem.getUsers().begin());
-    if (!originFillOp || !isa<scf::IfOp>(originFillOp->getParentOp()))
-      return failure();
-  }
-  if (mstate.dims.empty() || !getConstantIntValue(mstate.dims.back()))
+  auto offset = cast.getConstifiedMixedOffset();
+  auto sizes = cast.getConstifiedMixedSizes();
+  auto strides = cast.getConstifiedMixedStrides();
+  auto width = getConstantIntValue(sizes.back());
+  if (!width)
     return failure();
-  if (auto reinterpretCast = ptr.getDefiningOp<memref::ReinterpretCastOp>()) {
-    auto loc = op.getLoc();
+  sizes.back() = builder.getIndexAttr(*width * 2);
+  strides.back() = builder.getIndexAttr(1);
 
-    // 1. Normalize the original view offset, then create the expanded cast.
-    auto originCastOffset = reinterpretCast.getConstifiedMixedOffset();
-    auto castSize = reinterpretCast.getConstifiedMixedSizes();
-    auto castStride = reinterpretCast.getConstifiedMixedStrides();
-
-    if (auto lastDimSize = getConstantIntValue(castSize.back())) {
-      castSize.back() = rewriter.getIndexAttr(lastDimSize.value() * 2);
-    } else {
-      return failure();
-    }
-    castStride.back() = rewriter.getIndexAttr(1);
-    auto offsetInfo = normalizeDeinterleaveOffset(originCastOffset);
-    if (failed(offsetInfo))
-      return failure();
-    OpFoldResult castOffset =
-        materializeDeinterleaveBaseOffset(*offsetInfo, rewriter, loc);
-    auto srcType =
-        expandInterleaveMemRefType(reinterpretCast.getType(), castOffset);
-
-    auto newCastOp = rewriter.create<memref::ReinterpretCastOp>(
-        loc, srcType, reinterpretCast.getViewSource(), castOffset, castSize,
-        castStride);
-
-    // 3. Create new memref allocOp
-    // To reuse existing linalg::fill, here need to change insertion point
-    auto savedInsertPoint = rewriter.saveInsertionPoint();
-    rewriter.setInsertionPointAfterValue(localMem);
-    auto newAllocOp = rewriter.create<memref::AllocOp>(
-        loc, MemRefType::get(srcType.getShape(), srcType.getElementType()));
-    rewriter.restoreInsertionPoint(savedInsertPoint);
-
-    // 4. Broadcast other value by linalg.fill if necessary
-    // While deinterleave optimization will just adjust last dimension info
-    // and origin mask state wouldn't involve last dimension. Therefore in
-    // current `scf.if + linalg.fill` combination, condition of `if` could be
-    // kept and just replace linalg.fill'
-    if (originFillOp) {
-      auto ifOp = cast<scf::IfOp>(originFillOp->getParentOp());
-
-      auto newFillOp = ifOp.getThenBodyBuilder().create<linalg::FillOp>(
-          originFillOp.getLoc(), originFillOp.getInputs(),
-          ValueRange{newAllocOp});
-      rewriter.replaceOp(originFillOp, newFillOp);
-    }
-
-    // 5. Implement new subview, memref copy and bufferization back to tensor
-    SmallVector<OpFoldResult> subviewStrides(srcType.getRank(),
-                                             rewriter.getIndexAttr(1));
-    SmallVector<OpFoldResult> subviewOffsets = mstate.offsets;
-    SmallVector<OpFoldResult> subviewSizes = mstate.dims;
-    // Just adjust last dimension size to double
-    std::optional<int64_t> originSubviewLastDim =
-        getConstantIntValue(subviewSizes.back());
-    assert(originSubviewLastDim.has_value());
-    subviewSizes.back() =
-        rewriter.getIndexAttr(originSubviewLastDim.value() * 2);
-
-    auto argSubviewType = memref::SubViewOp::inferResultType(
-        srcType, subviewOffsets, subviewSizes, subviewStrides);
-    // alloca subview type doesn't carry layout attribute
-    auto allocSubviewType = memref::SubViewOp::inferResultType(
-        newAllocOp.getType(), subviewOffsets, subviewSizes, subviewStrides);
-
-    memref::SubViewOp srcSubview = rewriter.create<memref::SubViewOp>(
-        loc, llvm::cast<MemRefType>(argSubviewType), newCastOp, subviewOffsets,
-        subviewSizes, subviewStrides);
-    memref::SubViewOp dstSubview = rewriter.create<memref::SubViewOp>(
-        loc, llvm::cast<MemRefType>(allocSubviewType), newAllocOp,
-        subviewOffsets, subviewSizes, subviewStrides);
-    rewriter.create<memref::CopyOp>(loc, srcSubview, dstSubview);
-    Value newTensor = rewriter.create<bufferization::ToTensorOp>(
-        loc,
-        RankedTensorType::get(srcType.getShape(), srcType.getElementType()),
-        newAllocOp, true /* restrict */, true /* writable */);
-
-    // 6. Implement tensor extract_slice to represent deinterleave
-    // Here use `castOffset` to determine whether even index deinterleave or
-    // odd index.
-    SmallVector<OpFoldResult> extractOffsets(srcType.getRank(),
-                                             rewriter.getIndexAttr(0));
-    SmallVector<OpFoldResult> extractStrides(srcType.getRank(),
-                                             rewriter.getIndexAttr(1));
-    SmallVector<OpFoldResult> extractSizes = llvm::to_vector(
-        llvm::map_range(srcType.getShape(), [&](int64_t dim) -> OpFoldResult {
-          return rewriter.getIndexAttr(dim);
-        }));
-
-    switch (offsetInfo->indexMode) {
-    case IndexMode::EVEN_MODE:
-      extractOffsets.back() = rewriter.getIndexAttr(0);
-      break;
-    case IndexMode::ODD_MODE:
-      extractOffsets.back() = rewriter.getIndexAttr(1);
-      break;
-    }
-    extractStrides.back() = rewriter.getIndexAttr(2);
-    extractSizes.back() = rewriter.getIndexAttr(srcType.getShape().back() / 2);
-
-    Value deinterleaveSlice = rewriter.create<tensor::ExtractSliceOp>(
-        loc, newTensor, extractOffsets, extractSizes, extractStrides);
-
-    return finishDeinterleavedLoad(op, deinterleaveSlice, writebackDest,
-                                   rewriter);
-  }
-  return failure();
+  auto info = normalizeDeinterleaveOffset(offset);
+  if (failed(info))
+    return failure();
+  auto base = materializeDeinterleaveBaseOffset(*info, builder, loc);
+  auto type = expandInterleaveMemRefType(cast.getType(), base);
+  auto view = builder.create<memref::ReinterpretCastOp>(
+      loc, type, cast.getViewSource(), base, sizes, strides);
+  return InterleavedLoadView{view, info->indexMode};
 }
 
 namespace {

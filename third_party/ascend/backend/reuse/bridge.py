@@ -275,7 +275,7 @@ class ReuseHandler:
             spec = self._cached(spec_key)
             if spec is None:
                 opts, signature, constants, attrs = owner._pack_args(actual_backend, kwargs, actual_bound,
-                                                                     specialization, raw_options)
+                                                                     specialization)
                 source = owner.ASTSource(owner, signature, constants, attrs)
                 options_hash_key = ("options-hash", option_token)
                 options_hash = self._cached(options_hash_key)

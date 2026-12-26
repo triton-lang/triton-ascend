@@ -37,7 +37,6 @@ argument, not a constexpr, so the constexpr-reuse feature (mode 1/2) does not
 dynamicize it: all three modes must observe the same load count.
 """
 
-import pytest
 import torch
 import torch_npu
 
@@ -76,8 +75,6 @@ def _specialize_key(value, align):
 
 def test_scalar_divisible_by_16_specialization(reuse_mode):
     mode, loads = reuse_mode
-    if mode == 2:
-        pytest.skip("1221 sync leftover: reuse FrozenJITFunction/_pack_args not adapted to Triton 3.9 JIT API")
     values = [16, 17, 32, 33, 48, 64]  # cross the 16-byte boundary repeatedly
     n, tile = 1024, 64
     x = torch.arange(n, dtype=torch.int32, device="npu")

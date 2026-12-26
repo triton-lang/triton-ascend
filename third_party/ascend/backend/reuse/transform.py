@@ -86,6 +86,9 @@ class FrozenJITFunction(JITFunction):
         obj.fn.__signature__ = obj.signature
         obj.raw_src = src.splitlines(keepends=True)
         obj.starting_line_number = original.starting_line_number
+        obj.file_name = original.file_name
+        obj.def_file_line_number = original.def_file_line_number
+        obj.def_file_col_number = original.def_file_col_number
         obj._fn_name = original._fn_name
         obj._src = src
         obj.hash = None

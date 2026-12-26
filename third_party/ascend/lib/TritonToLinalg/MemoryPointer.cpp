@@ -37,6 +37,7 @@
 #include <algorithm>
 #include <iterator>
 #include <limits>
+#include <optional>
 #include <tuple>
 
 using namespace mlir;
@@ -59,18 +60,43 @@ hivm::PointerCastOp createScalarPointerCast(OpBuilder &builder, Location loc,
 FailureOr<Value>
 materializePointerAddress(Value value, Location loc,
                           ConversionPatternRewriter &rewriter) {
-  while (auto cast = value.getDefiningOp<UnrealizedConversionCastOp>()) {
-    if (cast.getInputs().size() != 1 ||
-        !isa<MemRefType>(cast.getInputs()[0].getType()))
-      break;
-    value = cast.getInputs()[0];
-  }
+  auto stripMemRefCasts = [](Value v) {
+    while (auto cast = v.getDefiningOp<UnrealizedConversionCastOp>()) {
+      if (cast.getInputs().size() != 1 ||
+          !isa<MemRefType>(cast.getInputs()[0].getType()))
+        break;
+      v = cast.getInputs()[0];
+    }
+    return v;
+  };
+  value = stripMemRefCasts(value);
   auto memrefType = dyn_cast<MemRefType>(value.getType());
   if (!memrefType)
     return failure();
   Type elementType = memrefType.getElementType();
   if (!elementType.isIntOrFloat())
     return failure();
+
+  // ReinterpretCast preserves the aligned pointer and records the absolute
+  // element offset directly. Unwrapping it avoids leaving a dead view alive or
+  // emitting extract_strided_metadata to recover a known offset.
+  Value baseValue = value;
+  std::optional<OpFoldResult> explicitOffset;
+  if (auto cast = value.getDefiningOp<memref::ReinterpretCastOp>()) {
+    explicitOffset = cast.getConstifiedMixedOffset();
+    baseValue = stripMemRefCasts(cast.getSource());
+    while (auto prev = baseValue.getDefiningOp<memref::ReinterpretCastOp>())
+      baseValue = stripMemRefCasts(prev.getSource());
+  }
+
+  int64_t staticOffset = 0;
+  if (!explicitOffset) {
+    SmallVector<int64_t> strides;
+    if (failed(memrefType.getStridesAndOffset(strides, staticOffset)))
+      return failure();
+  }
+  bool hasZeroOffset = explicitOffset ? isConstantIntValue(*explicitOffset, 0)
+                                      : staticOffset == 0;
 
   // A canonical scalar PointerCast already stores the complete byte address
   // that IntToPtr received. Extracting its aligned pointer immediately and
@@ -79,27 +105,46 @@ materializePointerAddress(Value value, Location loc,
   // redundant region-local form out of the backend. Only fold the canonical
   // one-dimensional carrier; descriptors with a non-zero offset or a non-unit
   // stride still require the general address materialization below.
-  if (auto pointerCast = value.getDefiningOp<hivm::PointerCastOp>();
+  Value address;
+  if (auto pointerCast = baseValue.getDefiningOp<hivm::PointerCastOp>();
       pointerCast && pointerCast->hasAttr(kScalarPointerCarrierAttr)) {
-    auto [strides, offset] = memrefType.getStridesAndOffset();
-    if (pointerCast.getAddrs().size() == 1 && memrefType.getRank() == 1 &&
-        offset == 0 && strides.size() == 1 && strides.front() == 1) {
-      Value address = pointerCast.getAddrs().front();
-      if (address.getType().isInteger(64))
-        return address;
-      if (address.getType().isIndex())
-        return rewriter
-            .create<arith::IndexCastOp>(loc, rewriter.getI64Type(), address)
-            .getResult();
+    if (auto baseMemRefType = dyn_cast<MemRefType>(baseValue.getType())) {
+      SmallVector<int64_t> strides;
+      int64_t offset = 0;
+      if (succeeded(baseMemRefType.getStridesAndOffset(strides, offset)) &&
+          pointerCast.getAddrs().size() == 1 && baseMemRefType.getRank() == 1 &&
+          offset == 0 && strides.size() == 1 && strides.front() == 1) {
+        Value rawAddress = pointerCast.getAddrs().front();
+        if (hasZeroOffset) {
+          if (rawAddress.getType().isInteger(64))
+            return rawAddress;
+          if (rawAddress.getType().isIndex())
+            return rewriter
+                .create<arith::IndexCastOp>(loc, rewriter.getI64Type(),
+                                            rawAddress)
+                .getResult();
+        } else if (rawAddress.getType().isIndex()) {
+          address = rawAddress;
+        } else if (rawAddress.getType().isInteger(64)) {
+          address = rewriter
+                        .create<arith::IndexCastOp>(
+                            loc, rewriter.getIndexType(), rawAddress)
+                        .getResult();
+        }
+      }
     }
   }
 
-  Value address =
-      rewriter.create<memref::ExtractAlignedPointerAsIndexOp>(loc, value);
-  int64_t staticOffset = memrefType.getStridesAndOffset().second;
-  if (staticOffset != 0) {
+  if (!address)
+    address =
+        rewriter.create<memref::ExtractAlignedPointerAsIndexOp>(loc, baseValue);
+
+  if (!hasZeroOffset) {
     Value elementOffset;
-    if (ShapedType::isDynamic(staticOffset)) {
+    if (explicitOffset) {
+      elementOffset =
+          getValueOrCreateConstantIndexOp(rewriter, loc, *explicitOffset);
+    } else if (ShapedType::isDynamic(staticOffset)) {
       elementOffset =
           rewriter.create<memref::ExtractStridedMetadataOp>(loc, value)
               .getOffset();

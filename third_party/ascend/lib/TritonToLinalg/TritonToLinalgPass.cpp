@@ -426,14 +426,53 @@ public:
         type = tensor.getElementType();
       return isa<triton::PointerType>(type);
     };
+    auto isScalarPointer = [](Type type) {
+      auto pointer = dyn_cast<triton::PointerType>(type);
+      return pointer && !isa<ShapedType>(pointer.getPointeeType());
+    };
+    bool hasScalarPointerResult =
+        llvm::any_of(op->getResultTypes(), isScalarPointer);
+    auto convertPointerOperand =
+        [&](Value original, Value converted,
+            bool rebaseScalarPointer) -> FailureOr<Value> {
+      auto value =
+          materializeMemoryPointer(original, converted, pointerInfos, rewriter);
+      if (failed(value))
+        return failure();
+      if (!rebaseScalarPointer || !isScalarPointer(original.getType()))
+        return *value;
+      auto memrefType = dyn_cast<MemRefType>(value->getType());
+      SmallVector<int64_t> strides;
+      int64_t staticOffset = 0;
+      if (!memrefType ||
+          failed(memrefType.getStridesAndOffset(strides, staticOffset)) ||
+          staticOffset == 0)
+        return *value;
+      // Scalar pointer results lower to identity-layout `memref<?xT>` whose
+      // static offset is zero, while wrappers such as `aclshmem_consume_token`
+      // copy `aligned` and `offset` separately without folding `offset` into
+      // `aligned`. Fold any non-zero offset into a zero-offset `memref<?xT>`
+      // carrier so the effective address survives the custom op and matches
+      // the result layout invariant.
+      auto address = materializePointerAddress(*value, op.getLoc(), rewriter);
+      if (failed(address))
+        return failure();
+      auto carrierType = MemRefType::get(
+          {ShapedType::kDynamic}, memrefType.getElementType(),
+          MemRefLayoutAttrInterface{}, memrefType.getMemorySpace());
+      return createScalarPointerCast(rewriter, op.getLoc(), carrierType,
+                                     *address)
+          .getResult();
+    };
     auto convertOperands = [&](ValueRange originalValues,
                                ValueRange convertedValues,
-                               SmallVectorImpl<Value> &results) {
+                               SmallVectorImpl<Value> &results,
+                               bool rebaseScalarPointer) {
       for (auto [original, converted] :
            llvm::zip_equal(originalValues, convertedValues)) {
         if (isPointer(original.getType())) {
-          auto value = materializeMemoryPointer(original, converted,
-                                                pointerInfos, rewriter);
+          auto value =
+              convertPointerOperand(original, converted, rebaseScalarPointer);
           if (failed(value))
             return failure();
           results.push_back(*value);
@@ -444,9 +483,10 @@ public:
       return success();
     };
     SmallVector<Value> tempBuffers;
-    if (failed(convertOperands(op.getInputs(), adaptor.getInputs(), inputs)) ||
+    if (failed(convertOperands(op.getInputs(), adaptor.getInputs(), inputs,
+                               hasScalarPointerResult)) ||
         failed(convertOperands(op.getTempBuffers(), adaptor.getTempBuffers(),
-                               tempBuffers)))
+                               tempBuffers, /*rebaseScalarPointer=*/false)))
       return failure();
     bool distributed = isDistributedTypeCustomOp(op);
     for (auto [original, converted] :
@@ -456,8 +496,8 @@ public:
           isa<triton::PointerType>(tensor.getElementType()))
         continue;
       if (isPointer(original.getType())) {
-        auto value = materializeMemoryPointer(original, converted, pointerInfos,
-                                              rewriter);
+        auto value =
+            convertPointerOperand(original, converted, hasScalarPointerResult);
         if (failed(value))
           return failure();
         outputs.push_back(*value);

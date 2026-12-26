@@ -24,9 +24,8 @@
 #include "MemoryPreparation.h"
 #include "../MemoryStages.h"
 #include "../PointerBoundary.h"
+#include "BlockPtrDecompose.h"
 #include "SCFAddressRewrite.h"
-#include "TritonControlFlowOpt/BlockPtrDecompose.h"
-#include "TritonControlFlowOpt/ControlFlowRewrite.h"
 #include "TritonMemoryAccess/Utils/OpFoldResultUtils.h"
 #include "TritonMemoryAccess/Utils/PointerAddress.h"
 #include "TritonMemoryAccess/Utils/PtrAnalysisUtils.h"
@@ -56,190 +55,7 @@
 
 namespace mlir::triton::memory_access {
 
-// Validates every structural value represented by one dynamic descriptor slot.
-// The result type is the slot contract; init values, region arguments and
-// terminator operands must all agree with it exactly.
-static LogicalResult validatePointerDescriptorBoundarySlot(Operation *loop,
-                                                           int32_t slot) {
-  if (!isa<scf::ForOp, scf::WhileOp>(loop) || slot < 0 ||
-      static_cast<unsigned>(slot) >= loop->getNumResults())
-    return failure();
-
-  Type expectedType = loop->getResult(slot).getType();
-  if (containsTritonPointer(expectedType))
-    return failure();
-
-  auto validateSlot = [&](auto values) {
-    return static_cast<unsigned>(slot) < values.size() &&
-           values[slot].getType() == expectedType;
-  };
-
-  if (auto forOp = dyn_cast<scf::ForOp>(loop)) {
-    return success(validateSlot(forOp.getInitArgs()) &&
-                   validateSlot(forOp.getRegionIterArgs()) &&
-                   validateSlot(forOp.getYieldedValues()));
-  }
-
-  auto whileOp = cast<scf::WhileOp>(loop);
-  return success(validateSlot(whileOp.getInits()) &&
-                 validateSlot(whileOp.getBeforeArguments()) &&
-                 validateSlot(whileOp.getConditionOp().getArgs()) &&
-                 validateSlot(whileOp.getAfterArguments()) &&
-                 validateSlot(whileOp.getYieldOp().getOperands()));
-}
-
-// Validates one CFO-owned loop boundary without changing the IR. An empty
-// DenseI32ArrayAttr is valid and means every descriptor component is invariant
-// and therefore absent from the loop signature.
-static LogicalResult
-validatePointerDescriptorBoundary(Operation *loop, bool requirePointerFree) {
-  if (!isa<scf::ForOp, scf::WhileOp>(loop))
-    return failure();
-
-  Attribute marker = loop->getAttr(controlflow::kPointerDescriptorBoundaryAttr);
-  if (!marker)
-    return failure();
-  auto descriptorSlots = dyn_cast<DenseI32ArrayAttr>(marker);
-  if (!descriptorSlots ||
-      (requirePointerFree &&
-       !hasPointerFreeControlFlowBoundary(cast<LoopLikeOpInterface>(loop))))
-    return failure();
-
-  llvm::SmallDenseSet<int32_t> seenSlots;
-  for (int32_t slot : descriptorSlots.asArrayRef()) {
-    if (!seenSlots.insert(slot).second ||
-        failed(validatePointerDescriptorBoundarySlot(loop, slot)))
-      return failure();
-  }
-  return success();
-}
-
-// Validates a complete descriptor reconstruction root without changing the
-// IR. Rebuild roots need operands even when the corresponding loop marker is
-// empty because those operands preserve the invariant descriptor components.
-static LogicalResult validatePointerDescriptorRebuild(Operation *op) {
-  Attribute marker = op->getAttr(controlflow::kPointerDescriptorRebuildAttr);
-  if (!marker || !isa<UnitAttr>(marker) || op->getNumOperands() == 0 ||
-      !llvm::any_of(op->getResultTypes(), containsTritonPointer))
-    return failure();
-
-  Attribute offsetForm =
-      op->getAttr(controlflow::kPointerDescriptorOffsetFormAttr);
-  if (!offsetForm)
-    return success();
-  auto form = dyn_cast<StringAttr>(offsetForm);
-  auto addPtr = dyn_cast<triton::AddPtrOp>(op);
-  if (!form || form.getValue() != controlflow::kStrided1DOffsetForm || !addPtr)
-    return failure();
-
-  auto resultType = dyn_cast<RankedTensorType>(addPtr.getType());
-  auto offsetType = dyn_cast<RankedTensorType>(addPtr.getOffset().getType());
-  auto offsetElementType =
-      offsetType ? dyn_cast<IntegerType>(offsetType.getElementType())
-                 : IntegerType();
-  auto baseSplat = addPtr.getPtr().getDefiningOp<triton::SplatOp>();
-  return success(resultType && resultType.getRank() == 1 && offsetType &&
-                 isa<triton::PointerType>(resultType.getElementType()) &&
-                 offsetElementType && offsetElementType.getWidth() <= 64 &&
-                 resultType.getShape() == offsetType.getShape() &&
-                 resultType.getEncoding() == offsetType.getEncoding() &&
-                 baseSplat &&
-                 isa<triton::PointerType>(baseSplat.getSrc().getType()));
-}
-
-// Checks the complete CFO-to-memory-conversion handoff before any rewrite can
-// fold away a malformed marker. This function is deliberately read-only so it
-// can run at pass entry, before memory conversion consumes the handoff.
-static LogicalResult
-validatePointerDescriptorHandoffMetadata(ModuleOp moduleOp,
-                                         bool requirePointerFree = true) {
-  bool valid = true;
-  moduleOp.walk([&](Operation *op) {
-    if (op->hasAttr(controlflow::kPointerDescriptorBoundaryAttr) &&
-        failed(validatePointerDescriptorBoundary(op, requirePointerFree)))
-      valid = false;
-    if (op->hasAttr(controlflow::kPointerDescriptorRebuildAttr) &&
-        failed(validatePointerDescriptorRebuild(op)))
-      valid = false;
-    if (op->hasAttr(controlflow::kPointerDescriptorOffsetFormAttr) &&
-        !op->hasAttr(controlflow::kPointerDescriptorRebuildAttr))
-      valid = false;
-  });
-  return success(valid);
-}
-
-// The generic canonicalizer may remove forwarded scf.for/scf.while iter-args,
-// which changes a marker loop's positional signature without updating its
-// external descriptor-slot metadata. Marker-bearing modules therefore use this
-// narrow pre-clean: CSE remains enabled, and only constant scf.if regions are
-// inlined so memory conversion does not visit unreachable branches.
 namespace {
-class FoldConstantIfBeforeMemoryConversion final
-    : public OpRewritePattern<scf::IfOp> {
-public:
-  using OpRewritePattern::OpRewritePattern;
-
-  LogicalResult matchAndRewrite(scf::IfOp ifOp,
-                                PatternRewriter &rewriter) const override {
-    auto condition = ifOp.getCondition().getDefiningOp<arith::ConstantOp>();
-    if (!condition)
-      return failure();
-    auto conditionValue = dyn_cast<IntegerAttr>(condition.getValue());
-    if (!conditionValue || !conditionValue.getType().isInteger(1))
-      return failure();
-
-    Block *selectedBlock =
-        conditionValue.getValue().isOne() ? ifOp.thenBlock() : ifOp.elseBlock();
-    if (!selectedBlock) {
-      if (ifOp.getNumResults() != 0)
-        return failure();
-      rewriter.eraseOp(ifOp);
-      return success();
-    }
-
-    auto yield = cast<scf::YieldOp>(selectedBlock->getTerminator());
-    SmallVector<Value> replacements(yield.getOperands());
-    rewriter.inlineBlockBefore(selectedBlock, ifOp->getBlock(),
-                               ifOp->getIterator());
-    rewriter.eraseOp(yield);
-    rewriter.replaceOp(ifOp, replacements);
-    return success();
-  }
-};
-
-// Inspect Operation directly so discovery cannot silently miss an SCF marker
-// or an if-only rebuild root. Any surviving handoff attribute disables generic
-// pre-clean canonicalization because its validated slot positions and rebuild
-// operands must remain stable until memory conversion.
-static bool containsPointerDescriptorHandoff(Operation *root) {
-  bool found = false;
-  root->walk([&](Operation *op) {
-    if (op->hasAttr(controlflow::kPointerDescriptorBoundaryAttr) ||
-        op->hasAttr(controlflow::kPointerDescriptorRebuildAttr) ||
-        op->hasAttr(controlflow::kPointerDescriptorOffsetFormAttr))
-      found = true;
-  });
-  return found;
-}
-
-static LogicalResult preCleanBeforeMemoryConversion(ModuleOp moduleOp,
-                                                    RunPipeline run) {
-  bool hasPointerDescriptorHandoff = containsPointerDescriptorHandoff(moduleOp);
-
-  OpPassManager csePipeline(moduleOp.getOperationName());
-  csePipeline.addPass(createCSEPass());
-  if (!hasPointerDescriptorHandoff)
-    csePipeline.addPass(createCanonicalizerPass());
-  if (failed(run(csePipeline, moduleOp)))
-    return failure();
-
-  if (!hasPointerDescriptorHandoff)
-    return success();
-  RewritePatternSet patterns(moduleOp.getContext());
-  patterns.add<FoldConstantIfBeforeMemoryConversion>(moduleOp.getContext());
-  return applyPatternsGreedily(moduleOp, std::move(patterns));
-}
-
 static LogicalResult processStridedLoadStoreRewriteOperations(ModuleOp moduleOp,
                                                               RunPipeline run) {
   auto runLayoutMemoryPhase =
@@ -288,17 +104,21 @@ static FailureOr<Value> physicalPointerSlots(Value ptr,
           .create<triton::AdvanceOp>(loc, type, *base, advance.getOffsets())
           .getResult();
     }
-    auto make = ptr.getDefiningOp<triton::MakeTensorPtrOp>();
-    if (!make)
-      return failure();
-    auto base = physicalPointerSlots(make.getBase(), addresses, builder);
-    if (failed(base))
-      return failure();
-    return builder
-        .create<triton::MakeTensorPtrOp>(loc, type, *base, make.getShape(),
-                                         make.getStrides(), make.getOffsets(),
-                                         make.getOrder())
-        .getResult();
+    auto rebuild = [&](auto make) -> FailureOr<Value> {
+      auto base = physicalPointerSlots(make.getBase(), addresses, builder);
+      if (failed(base))
+        return failure();
+      return builder
+          .create<decltype(make)>(loc, type, *base, make.getShape(),
+                                  make.getStrides(), make.getOffsets(),
+                                  make.getOrderAttr())
+          .getResult();
+    };
+    if (auto make = ptr.getDefiningOp<triton::MakeTensorPtrOp>())
+      return rebuild(make);
+    if (auto make = ptr.getDefiningOp<ascend::MakeBlockPtrOp>())
+      return rebuild(make);
+    return failure();
   }
   auto address = addresses.get(ptr);
   if (failed(address))
@@ -407,23 +227,8 @@ LogicalResult prepareAccesses(ModuleOp moduleOp,
                               const TritonMemoryAccessOptions &options,
                               triton::ascend::CompileMode mode,
                               RunPipeline run) {
-  if (failed(validatePointerDescriptorHandoffMetadata(
-          moduleOp, /*requirePointerFree=*/false)))
-    return moduleOp.emitError("invalid pointer descriptor handoff metadata");
   if (failed(FunctionConverter::inlineDeviceCalls(moduleOp)))
     return failure();
-  // Forwarded loop slots already have an exact descriptor at the init SSA.
-  // Remove them before decomposing raw block pointers: rebuilding an invariant
-  // chain of tt.advance as one i32 make_tensor_ptr offset can truncate it.
-  // CFO-owned signatures must remain intact until their metadata is consumed.
-  for (auto func : moduleOp.getOps<triton::FuncOp>()) {
-    if (containsPointerDescriptorHandoff(func))
-      continue;
-    RewritePatternSet loops(moduleOp.getContext());
-    scf::ForOp::getCanonicalizationPatterns(loops, moduleOp.getContext());
-    if (failed(applyPatternsGreedily(func, std::move(loops))))
-      return failure();
-  }
   // The default pipeline already decomposed these boundaries. Standalone
   // callers with raw block pointers use the same descriptor rewrite.
   bool hasBlockBoundary =
@@ -457,7 +262,7 @@ LogicalResult prepareAccesses(ModuleOp moduleOp,
   });
   RewritePatternSet atomicForms(moduleOp.getContext());
   populateAtomicMaxMinPatterns(atomicForms);
-  // Recover the frontend expansion without folding CFO loop signatures.
+  // Recover the frontend expansion before folding loop signatures.
   GreedyRewriteConfig atomicConfig;
   atomicConfig.enableFolding(false).setRegionSimplificationLevel(
       GreedySimplifyRegionLevel::Disabled);
@@ -480,11 +285,7 @@ LogicalResult prepareAccesses(ModuleOp moduleOp,
                                  : WalkResult::advance();
                     })
                     .wasInterrupted();
-  // A CFO loop's slot metadata belongs to that precise region signature.
-  // Keep its structural rewrites in rewriteSCFOffsetTensors, which consumes it.
   for (auto func : moduleOp.getOps<triton::FuncOp>()) {
-    if (containsPointerDescriptorHandoff(func))
-      continue;
     RewritePatternSet layouts(moduleOp.getContext());
     populateMemoryShapePatterns(layouts);
     populateMemoryCanonicalizationPatterns(layouts);
@@ -497,8 +298,6 @@ LogicalResult prepareAccesses(ModuleOp moduleOp,
     // a rewritten access is already in its selected memory order.
     walkAndApplyPatterns(func, std::move(permute));
   }
-  // CFO owns the marked descriptor slots. Scalar pointer slots in the same
-  // loop still need their normal address conversion.
   for (auto func : moduleOp.getOps<triton::FuncOp>())
     if (failed(rewriteSCFPointerValues(func)))
       return failure();
@@ -518,11 +317,6 @@ LogicalResult prepareAccesses(ModuleOp moduleOp,
 
   RewritePatternSet canonicalizerPatterns(moduleOp.getContext());
   // Canonicalize load/store related patterns.
-  // The currently registered patterns rewrite pointer consumers but do not
-  // replace tt.make_tensor_ptr/tt.addptr descriptor rebuild roots. A future
-  // pattern that rewrites those producers must atomically transfer
-  // PointerDescriptorRebuild to its replacement; entry validation alone
-  // cannot preserve metadata across a producer rewrite.
   populateMemoryOpPreparationPatterns(canonicalizerPatterns);
   if (failed(
           applyPatternsGreedily(moduleOp, std::move(canonicalizerPatterns)))) {
@@ -530,24 +324,13 @@ LogicalResult prepareAccesses(ModuleOp moduleOp,
     return failure();
   }
 
-  // Canonicalization may legitimately delete an unused, already validated
-  // boundary. Revalidate every surviving handoff so later phases never consume
-  // a marker whose structural edges changed without updating its slot contract.
-  if (failed(validatePointerDescriptorHandoffMetadata(moduleOp))) {
-    moduleOp->emitError("invalid pointer descriptor handoff metadata");
+  // Numeric SCF fields are ordinary SSA. Let canonicalization remove
+  // forwarded and dead components before analyzing the remaining recurrences.
+  OpPassManager cleanup(moduleOp.getOperationName());
+  cleanup.addPass(createCSEPass());
+  cleanup.addPass(createCanonicalizerPass());
+  if (failed(run(cleanup, moduleOp)))
     return failure();
-  }
-
-  // Pre-clean genuinely dead TTIR. Descriptor handoff attributes require
-  // stable loop positions and rebuild operands, so marked modules use a
-  // restricted cleanup until the memory stage has consumed that contract.
-  // This remains ordinary side-effect-aware DCE; it does not infer liveness
-  // backwards from stores or discard memory reads on its own.
-  if (failed(preCleanBeforeMemoryConversion(moduleOp, run))) {
-    moduleOp->emitError(
-        "failed to pre-clean dead control-flow before memory conversion");
-    return failure();
-  }
 
   return rewriteSCFOffsetTensors(moduleOp);
 }

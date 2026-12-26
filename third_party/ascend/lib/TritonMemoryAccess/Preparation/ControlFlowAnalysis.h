@@ -20,8 +20,8 @@
  * THE SOFTWARE.
  */
 
-#ifndef TRITON_ASCEND_TRITON_CONTROL_FLOW_OPT_CONTROL_FLOW_ANALYSIS_H
-#define TRITON_ASCEND_TRITON_CONTROL_FLOW_OPT_CONTROL_FLOW_ANALYSIS_H
+#ifndef TRITON_ASCEND_MEMORY_ACCESS_PREPARATION_CONTROL_FLOW_ANALYSIS_H
+#define TRITON_ASCEND_MEMORY_ACCESS_PREPARATION_CONTROL_FLOW_ANALYSIS_H
 
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/Operation.h"
@@ -32,11 +32,6 @@
 #include "llvm/ADT/SmallVector.h"
 
 namespace mlir::triton::controlflow {
-
-/// Classification used by the signature planner. Recomputed components are
-/// intentionally not modeled yet; they can be added when IV extraction becomes
-/// part of the analysis rather than the existing block-pointer rewrite helper.
-enum class ComponentTransferKind { Invariant, Transferred };
 
 /// Symbolic identity of a component during read-only analysis.
 ///
@@ -84,11 +79,8 @@ struct AnalyzedValue {
 /// replacement operand/result is required.
 struct ControlFlowSlotAnalysis {
   unsigned oldIndex = 0;
-  SmallVector<ComponentTransferKind> componentKinds;
   SmallVector<unsigned> componentIndices;
   SmallVector<Type> componentTypes;
-  /// Policy metadata after all incoming paths have been joined.
-  SmallVector<Attribute> resultAttributes;
 };
 
 /// Cached decision for one structured control-flow operation.
@@ -124,51 +116,21 @@ public:
 
   virtual bool matches(Type type) const = 0;
 
-  /// Returns whether a value belongs to this decomposition stage. Pointer
-  /// policies use the type-based default. A future StructuredOffsets policy
-  /// can override this with the result of a backward address-demand analysis.
-  virtual bool isDecompositionTarget(Value value) const {
+  bool isDecompositionTarget(Value value) const {
     return matches(value.getType());
   }
 
   virtual FailureOr<AnalyzedValue>
   analyzeValue(Value value, ControlFlowAnalysisContext &context) const = 0;
 
-  /// Components which may legally be carried by a loop. Other components must
-  /// remain symbolically identical across the backedge.
+  /// Non-candidates must remain invariant across every incoming edge.
   virtual FailureOr<SmallVector<unsigned>>
-  getLoopCandidateComponents(const AnalyzedValue &value) const = 0;
+  getCandidateComponents(const AnalyzedValue &value) const = 0;
 
-  /// Components which may cross a scope.scope result boundary. Scope has no
-  /// region arguments or backedge, so the first implementation returns every
-  /// component that the policy already permits a loop to carry. A policy may
-  /// override this hook when its Scope schema differs from its loop schema.
-  virtual FailureOr<SmallVector<unsigned>>
-  getScopeCandidateComponents(const AnalyzedValue &value) const {
-    return getLoopCandidateComponents(value);
-  }
-
-  virtual FailureOr<SmallVector<unsigned>>
-  getLoopTransferredComponents(const AnalyzedValue &initial,
-                               const AnalyzedValue &regionArgument,
-                               const AnalyzedValue &next) const = 0;
-
-  virtual FailureOr<SmallVector<unsigned>>
-  getIfTransferredComponents(const AnalyzedValue &thenValue,
-                             const AnalyzedValue &elseValue) const = 0;
-
-  /// Selects the component type used in the replacement SCF signature.
-  virtual FailureOr<Type> joinComponentTypes(Type lhs, Type rhs) const = 0;
-
-  /// Joins policy-owned metadata across one control-flow boundary. The
-  /// default requires exact equality, which preserves BlockPtr behavior.
-  virtual FailureOr<SmallVector<Attribute>>
-  mergeControlFlowAttributes(const AnalyzedValue &lhs,
-                             const AnalyzedValue &rhs) const {
-    if (lhs.attributes != rhs.attributes)
-      return failure();
-    return lhs.attributes;
-  }
+  FailureOr<SmallVector<unsigned>>
+  getTransferredComponents(const AnalyzedValue &initial,
+                           const AnalyzedValue &argument,
+                           const AnalyzedValue &next) const;
 };
 
 /// Stage-scoped transient cache used while computing a rewrite plan. One
@@ -196,9 +158,6 @@ private:
 
   void bindRegionArgument(Value argument, const AnalyzedValue &initial,
                           ArrayRef<unsigned> componentIndices);
-  FailureOr<SmallVector<Type>>
-  getTransferredTypes(const AnalyzedValue &lhs, const AnalyzedValue &rhs,
-                      ArrayRef<unsigned> componentIndices) const;
 
   const ControlFlowAnalysisPolicy &policy;
   llvm::DenseMap<Value, AnalyzedValue> analyzedValues;
@@ -216,4 +175,4 @@ analyzeControlFlow(ModuleOp module, const ControlFlowAnalysisPolicy &policy);
 
 } // namespace mlir::triton::controlflow
 
-#endif // TRITON_ASCEND_TRITON_CONTROL_FLOW_OPT_CONTROL_FLOW_ANALYSIS_H
+#endif // TRITON_ASCEND_MEMORY_ACCESS_PREPARATION_CONTROL_FLOW_ANALYSIS_H

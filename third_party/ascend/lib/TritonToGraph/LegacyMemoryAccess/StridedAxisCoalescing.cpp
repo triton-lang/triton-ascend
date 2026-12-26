@@ -22,6 +22,7 @@
 
 #include "TritonToGraph/LegacyMemoryAccess/StridedAxisCoalescing.h"
 
+#include "TritonMemoryAccess/Utils/BlockPointer.h"
 #include "TritonToGraph/GraphOptimization.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Math/IR/Math.h"
@@ -126,23 +127,34 @@ static Value findIhRem(Value base, int64_t S) {
   return Value();
 }
 
-static Value build2DBlockPtr(IRRewriter &rw, triton::MakeTensorPtrOp m1d,
+static Value build2DBlockPtr(IRRewriter &rw,
+                             const triton::ptr::BlockPointerOperands &m1d,
                              int64_t S, int64_t BT) {
-  triton::AddPtrOp ih = findIhAddPtr(m1d.getBase(), S);
+  triton::AddPtrOp ih = findIhAddPtr(m1d.base, S);
   if (!ih)
     return Value();
-  auto loc = m1d.getLoc();
-  rw.setInsertionPoint(m1d);
+  auto loc = m1d.make->getLoc();
+  rw.setInsertionPoint(m1d.make);
   Value newBase = ih.getPtr();
   Value cH = rw.create<arith::ConstantOp>(loc, rw.getI64IntegerAttr(S));
   Value c1 = rw.create<arith::ConstantOp>(loc, rw.getI64IntegerAttr(1));
-  Value c0 = rw.create<arith::ConstantOp>(loc, rw.getI32IntegerAttr(0));
-  SmallVector<Value, 2> shape{m1d.getShape()[0], cH};
-  SmallVector<Value, 2> strides{m1d.getStrides()[0], c1};
-  SmallVector<Value, 2> offsets{m1d.getOffsets()[0], c0};
+  SmallVector<Value, 2> shape{m1d.shape[0], cH};
+  SmallVector<Value, 2> strides{m1d.strides[0], c1};
+  Value row = m1d.offsets[0];
+  Value c0 =
+      rw.create<arith::ConstantOp>(loc, rw.getIntegerAttr(row.getType(), 0));
+  SmallVector<Value, 2> offsets{row, c0};
+  SmallVector<int32_t, 2> order{1, 0};
+  if (isa<triton::ascend::MakeBlockPtrOp>(m1d.make)) {
+    auto baseType = cast<triton::PointerType>(newBase.getType());
+    auto tile = RankedTensorType::get({BT, S}, baseType.getPointeeType());
+    auto ptrType = triton::PointerType::get(tile, baseType.getAddressSpace());
+    return rw.create<triton::ascend::MakeBlockPtrOp>(
+        loc, ptrType, newBase, shape, strides, offsets,
+        rw.getDenseI32ArrayAttr(order));
+  }
   SmallVector<int32_t, 2> blockShape{static_cast<int32_t>(BT),
                                      static_cast<int32_t>(S)};
-  SmallVector<int32_t, 2> order{1, 0};
   auto p = rw.create<triton::MakeTensorPtrOp>(loc, newBase, shape, strides,
                                               offsets, blockShape, order);
   return p.getResult();
@@ -193,15 +205,16 @@ void rewriteStridedAxisCoalesce(ModuleOp moduleOp) {
   // Collect the strided ih-base 1D loads (seeds). All must share one stride S
   // (the folded H axis); BT is the per-chunk tile length.
   SmallVector<triton::LoadOp> seeds;
+  Value firstBase;
   int64_t S = 0, BT = 0;
   moduleOp.walk([&](triton::LoadOp l) {
-    auto m = l.getPtr().getDefiningOp<triton::MakeTensorPtrOp>();
+    auto m = triton::ptr::BlockPointerOperands::get(l.getPtr());
     if (!m)
       return;
     auto rt = dyn_cast<RankedTensorType>(l.getResult().getType());
     if (!rt || rt.getRank() != 1)
       return;
-    auto strides = m.getStrides();
+    auto strides = m->strides;
     if (strides.empty())
       return;
     APInt sC;
@@ -210,9 +223,10 @@ void rewriteStridedAxisCoalesce(ModuleOp moduleOp) {
     int64_t s = std::abs(sC.getSExtValue());
     if (s <= 1)
       return;
-    if (!findIhAddPtr(m.getBase(), s))
+    if (!findIhAddPtr(m->base, s))
       return;
     if (S == 0) {
+      firstBase = m->base;
       S = s;
       BT = rt.getShape()[0];
     }
@@ -224,9 +238,7 @@ void rewriteStridedAxisCoalesce(ModuleOp moduleOp) {
     return;
 
   // The grid axis the launcher will divide by S (the pid feeding `pid % S`).
-  int32_t coalesceAxis = -1;
-  if (auto m0 = seeds.front().getPtr().getDefiningOp<triton::MakeTensorPtrOp>())
-    coalesceAxis = findIhAxis(m0.getBase(), S);
+  int32_t coalesceAxis = findIhAxis(firstBase, S);
   if (coalesceAxis < 0)
     return; // cannot identify the axis -> do not coalesce
 
@@ -250,36 +262,33 @@ void rewriteStridedAxisCoalesce(ModuleOp moduleOp) {
   // chain on top of it (exp/neg/...) is lifted to [S] by get2D, and the splat
   // that feeds it into the tile becomes an [S]->[BT,S] broadcast. Bail only if
   // i_h reaches something we cannot lane-expand: a scalar load feeding an
-  // address (indirect gather), or a tensor load not via make_tensor_ptr.
+  // address (indirect gather), or a tensor load without a block descriptor.
   SmallVector<triton::LoadOp> headLoads;
-  if (auto m0 =
-          seeds.front().getPtr().getDefiningOp<triton::MakeTensorPtrOp>()) {
-    if (Value ihRem = findIhRem(m0.getBase(), S)) {
-      SmallVector<Operation *> wl2(ihRem.getUsers().begin(),
-                                   ihRem.getUsers().end());
-      DenseSet<Operation *> seen2;
-      while (!wl2.empty()) {
-        Operation *u = wl2.pop_back_val();
-        if (!seen2.insert(u).second)
-          continue;
-        if (isa<triton::MakeTensorPtrOp>(u))
-          continue; // block-ptr path: fine
-        if (auto ld = dyn_cast<triton::LoadOp>(u)) {
-          // per-head scalar load: must be scalar and must not itself feed
-          // an address (indirect gather). Then it is liftable to [S].
-          if (isa<RankedTensorType>(ld.getResult().getType()))
-            return;
-          for (Operation *ru : ld.getResult().getUsers())
-            if (isa<triton::AddPtrOp>(ru))
-              return; // indirect -> bail
-          headLoads.push_back(ld);
-          continue;
-        }
-        if (isa<triton::AddPtrOp, arith::ExtSIOp, arith::TruncIOp,
-                arith::RemSIOp, arith::AddIOp, arith::MulIOp>(u))
-          for (Operation *uu : u->getResult(0).getUsers())
-            wl2.push_back(uu);
+  if (Value ihRem = findIhRem(firstBase, S)) {
+    SmallVector<Operation *> wl2(ihRem.getUsers().begin(),
+                                 ihRem.getUsers().end());
+    DenseSet<Operation *> seen2;
+    while (!wl2.empty()) {
+      Operation *u = wl2.pop_back_val();
+      if (!seen2.insert(u).second)
+        continue;
+      if (isa<triton::MakeTensorPtrOp, triton::ascend::MakeBlockPtrOp>(u))
+        continue; // block-ptr path: fine
+      if (auto ld = dyn_cast<triton::LoadOp>(u)) {
+        // per-head scalar load: must be scalar and must not itself feed
+        // an address (indirect gather). Then it is liftable to [S].
+        if (isa<RankedTensorType>(ld.getResult().getType()))
+          return;
+        for (Operation *ru : ld.getResult().getUsers())
+          if (isa<triton::AddPtrOp>(ru))
+            return; // indirect -> bail
+        headLoads.push_back(ld);
+        continue;
       }
+      if (isa<triton::AddPtrOp, arith::ExtSIOp, arith::TruncIOp, arith::RemSIOp,
+              arith::AddIOp, arith::MulIOp>(u))
+        for (Operation *uu : u->getResult(0).getUsers())
+          wl2.push_back(uu);
     }
   }
 
@@ -315,10 +324,10 @@ void rewriteStridedAxisCoalesce(ModuleOp moduleOp) {
 
   // Every sink store must also be a matching 1D stride-S ih-base block ptr.
   for (auto st : sinks) {
-    auto m = st.getPtr().getDefiningOp<triton::MakeTensorPtrOp>();
-    if (!m || !findIhAddPtr(m.getBase(), S))
+    auto m = triton::ptr::BlockPointerOperands::get(st.getPtr());
+    if (!m || !findIhAddPtr(m->base, S))
       return;
-    auto os = m.getStrides();
+    auto os = m->strides;
     if (os.empty())
       return;
     APInt soC;
@@ -420,8 +429,8 @@ void rewriteStridedAxisCoalesce(ModuleOp moduleOp) {
 
   // Build 2D loads for the seeds.
   for (auto l : seeds) {
-    auto m = l.getPtr().getDefiningOp<triton::MakeTensorPtrOp>();
-    Value p2 = build2DBlockPtr(rw, m, S, BT);
+    Value p2 = build2DBlockPtr(
+        rw, *triton::ptr::BlockPointerOperands::get(l.getPtr()), S, BT);
     if (!p2)
       return;
     rw.setInsertionPoint(l);
@@ -526,8 +535,8 @@ void rewriteStridedAxisCoalesce(ModuleOp moduleOp) {
     Value val = get2D(st.getValue());
     if (!val)
       return;
-    auto m = st.getPtr().getDefiningOp<triton::MakeTensorPtrOp>();
-    Value p2 = build2DBlockPtr(rw, m, S, BT);
+    Value p2 = build2DBlockPtr(
+        rw, *triton::ptr::BlockPointerOperands::get(st.getPtr()), S, BT);
     if (!p2)
       return;
     rw.setInsertionPoint(st);
@@ -538,34 +547,31 @@ void rewriteStridedAxisCoalesce(ModuleOp moduleOp) {
   // i_b = divsi(get_program_id, S): with the H axis folded into the inner
   // tile the per-instance i_b becomes the raw program id. Redirect it (this
   // also fixes the new 2D block ptr bases, which reuse i_b).
-  if (auto m0 =
-          seeds.front().getPtr().getDefiningOp<triton::MakeTensorPtrOp>()) {
-    if (triton::AddPtrOp ihA = findIhAddPtr(m0.getBase(), S)) {
-      if (auto rem = ihA.getOffset().getDefiningOp<arith::RemSIOp>()) {
-        Value lhs = rem.getLhs();
-        while (true) {
-          if (auto e = lhs.getDefiningOp<arith::ExtSIOp>()) {
-            lhs = e.getIn();
-            continue;
-          }
-          if (auto t = lhs.getDefiningOp<arith::TruncIOp>()) {
-            lhs = t.getIn();
-            continue;
-          }
-          break;
+  if (triton::AddPtrOp ihA = findIhAddPtr(firstBase, S)) {
+    if (auto rem = ihA.getOffset().getDefiningOp<arith::RemSIOp>()) {
+      Value lhs = rem.getLhs();
+      while (true) {
+        if (auto e = lhs.getDefiningOp<arith::ExtSIOp>()) {
+          lhs = e.getIn();
+          continue;
         }
-        SmallVector<arith::DivSIOp, 2> divs;
-        for (Operation *u : lhs.getUsers())
-          if (auto dv = dyn_cast<arith::DivSIOp>(u)) {
-            APInt dC;
-            if (dv.getLhs() == lhs &&
-                matchPattern(dv.getRhs(), m_ConstantInt(&dC)) &&
-                std::abs(dC.getSExtValue()) == S)
-              divs.push_back(dv);
-          }
-        for (auto dv : divs)
-          rw.replaceAllUsesWith(dv.getResult(), lhs);
+        if (auto t = lhs.getDefiningOp<arith::TruncIOp>()) {
+          lhs = t.getIn();
+          continue;
+        }
+        break;
       }
+      SmallVector<arith::DivSIOp, 2> divs;
+      for (Operation *u : lhs.getUsers())
+        if (auto dv = dyn_cast<arith::DivSIOp>(u)) {
+          APInt dC;
+          if (dv.getLhs() == lhs &&
+              matchPattern(dv.getRhs(), m_ConstantInt(&dC)) &&
+              std::abs(dC.getSExtValue()) == S)
+            divs.push_back(dv);
+        }
+      for (auto dv : divs)
+        rw.replaceAllUsesWith(dv.getResult(), lhs);
     }
   }
 

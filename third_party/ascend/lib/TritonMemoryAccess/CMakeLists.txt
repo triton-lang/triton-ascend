@@ -35,6 +35,8 @@ add_triton_library(TritonPtrAnalysis
 
   LINK_LIBS PUBLIC
   LLVMCore
+  TritonAscendIR
+  BiShengIRScopeDialect
   MLIRArithDialect
   MLIRIR
   MLIRSCFDialect
@@ -58,7 +60,10 @@ add_triton_library(TritonMemoryAccessViews
 
 add_triton_library(TritonMemoryAccess
   TritonMemoryAccessPass.cpp
+  Preparation/BlockPtrDecompose.cpp
   Preparation/CanonicalizeExpressions.cpp
+  Preparation/ControlFlowAnalysis.cpp
+  Preparation/ControlFlowRewrite.cpp
   Preparation/ExpandDescriptors.cpp
   Preparation/ImplicitPermute.cpp
   Preparation/MemoryPreparation.cpp
@@ -66,6 +71,7 @@ add_triton_library(TritonMemoryAccess
   Preparation/NormalizeMemoryOps.cpp
   Preparation/SCFAddressRewrite.cpp
   Preparation/SimplifyTensorIterArgs.cpp
+  Preparation/TensorPtrDecompose.cpp
   Conversion/AccessFacts.cpp
   Conversion/AccessLoops.cpp
   Conversion/AccessLowering.cpp
@@ -87,7 +93,7 @@ add_triton_library(TritonMemoryAccess
   LINK_LIBS PUBLIC
   TritonAdapterConversionPatterns
   MLIRLinalgDialect
-  TritonControlFlowOpt
+  BiShengIRScopeDialect
   TritonToGraph
   TritonMemoryAccessViews
   TritonPtrAnalysis

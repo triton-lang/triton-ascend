@@ -20,20 +20,22 @@
  * THE SOFTWARE.
  */
 
-#ifndef TRITON_ASCEND_TRITON_CONTROL_FLOW_OPT_TENSOR_PTR_DECOMPOSE_H
-#define TRITON_ASCEND_TRITON_CONTROL_FLOW_OPT_TENSOR_PTR_DECOMPOSE_H
+#ifndef TRITON_ASCEND_MEMORY_ACCESS_PREPARATION_BLOCK_PTR_DECOMPOSE_H
+#define TRITON_ASCEND_MEMORY_ACCESS_PREPARATION_BLOCK_PTR_DECOMPOSE_H
 
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/Support/LogicalResult.h"
 
 namespace mlir::triton::controlflow {
 
-/// Internal decomposition entry point used by TritonControlFlowOpt.
-/// Replaces common-base tensor-of-pointers control-flow slots with complete
-/// offsets. The common base remains outside the rewritten control-flow
-/// signature and is used only to rebuild the original pointer value.
-LogicalResult runTensorPtrDecompose(ModuleOp module);
+/// Decomposes block-pointer control-flow slots into descriptor components.
+LogicalResult runBlockPtrDecompose(ModuleOp module);
+
+/// Apply a type-preserving operation on a block pointer's scalar base.
+/// Operand zero and the single result are the pointer; trailing operands
+/// (e.g. a dependency token) are forwarded at the original operation site.
+LogicalResult rewriteBlockPtrBaseOps(ModuleOp module, StringRef opName);
 
 } // namespace mlir::triton::controlflow
 
-#endif // TRITON_ASCEND_TRITON_CONTROL_FLOW_OPT_TENSOR_PTR_DECOMPOSE_H
+#endif // TRITON_ASCEND_MEMORY_ACCESS_PREPARATION_BLOCK_PTR_DECOMPOSE_H

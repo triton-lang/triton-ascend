@@ -21,7 +21,6 @@
  */
 
 #include "MemoryPreparation.h"
-#include "TritonControlFlowOpt/ControlFlowRewrite.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/BuiltinAttributes.h"
@@ -57,15 +56,12 @@ static OpFoldResult getPrefixBound(Value mask, Value range) {
 // (lane < bound) & (lane < limit) == lane < min(bound, limit).
 // Carry the exact scalar boundary instead of a tensor<i1>. This retains the
 // history even when limits grow again, and lets the existing range lowering
-// keep using subview/copy. Do not change CFO-owned descriptor signatures.
+// keep using subview/copy.
 struct CanonicalizeLoopPrefixMask : OpRewritePattern<scf::ForOp> {
   using OpRewritePattern<scf::ForOp>::OpRewritePattern;
 
   LogicalResult matchAndRewrite(scf::ForOp loop,
                                 PatternRewriter &rewriter) const override {
-    if (loop->hasAttr(triton::controlflow::kPointerDescriptorBoundaryAttr))
-      return failure();
-
     std::optional<unsigned> maskSlot;
     for (auto [slot, init] : llvm::enumerate(loop.getInitArgs())) {
       auto type = dyn_cast<RankedTensorType>(init.getType());

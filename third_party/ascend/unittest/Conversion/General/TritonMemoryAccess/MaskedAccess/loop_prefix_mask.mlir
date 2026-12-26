@@ -1,4 +1,4 @@
-// RUN: triton-opt --triton-control-flow-opt --triton-memory-access --triton-to-linalg --split-input-file --verify-each %s | FileCheck %s --check-prefix=LINALG --implicit-check-not=unrealized_conversion_cast --implicit-check-not=indirect_load
+// RUN: triton-opt --triton-control-flow-opt --triton-decompose-pointers --triton-memory-access --triton-to-linalg --split-input-file --verify-each %s | FileCheck %s --check-prefix=LINALG --implicit-check-not=unrealized_conversion_cast --implicit-check-not=indirect_load
 
 // Growing limits must not reopen lanes closed by a preceding iteration.
 // LINALG-LABEL: func.func @prefix_history

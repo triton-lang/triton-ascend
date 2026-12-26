@@ -20,6 +20,23 @@ using namespace mlir::triton;
 
 namespace mlir::triton::ascend {
 
+LogicalResult MakeBlockPtrOp::verify() {
+  auto blockType = cast<RankedTensorType>(
+      cast<triton::PointerType>(getType()).getPointeeType());
+  auto rank = blockType.getRank();
+  if (getShape().size() != rank || getOrder().size() != rank)
+    return emitOpError(
+        "expected one shape, stride, coordinate and order entry per axis");
+  SmallVector<bool> seen(rank);
+  for (int32_t axis : getOrder()) {
+    if (axis < 0 || axis >= rank || seen[axis])
+      return emitOpError(
+          "expected order to be a permutation of the block axes");
+    seen[axis] = true;
+  }
+  return success();
+}
+
 void GatherOutToUbOp::getEffects(
     SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
         &effects) {

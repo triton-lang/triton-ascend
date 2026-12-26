@@ -21,6 +21,7 @@
  */
 
 #include "TritonMemoryAccess/Analysis/PtrAnalysisInfo.h"
+#include "TritonMemoryAccess/Utils/BlockPointer.h"
 #include "TritonMemoryAccess/Utils/PtrAnalysisUtils.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
@@ -777,28 +778,30 @@ FailureOr<PtrInfo> insertPtrOffsets(
 }
 
 // Block descriptor construction and coordinate updates.
-FailureOr<PtrInfo> makeBlockInfo(triton::MakeTensorPtrOp op,
+FailureOr<PtrInfo> makeBlockInfo(const BlockPointerOperands &op,
                                  const PtrInfo &base,
                                  ArrayRef<OpFoldResult> coordinates,
                                  OpBuilder &builder) {
   // Preserve the analyzed base and its existing element offset.
   PtrInfo ptr = base;
-  auto baseOffset = materializeOffsetAt(base.offsets, {}, builder, op.getLoc());
+  auto baseOffset =
+      materializeOffsetAt(base.offsets, {}, builder, op.make->getLoc());
   if (failed(baseOffset))
     return failure();
   // Build block axes from the result shape and index-converted strides.
   auto tensorType = cast<RankedTensorType>(
-      cast<triton::PointerType>(op.getType()).getPointeeType());
+      cast<triton::PointerType>(op.make->getResult(0).getType())
+          .getPointeeType());
   auto &offsets = ptr.offsets;
   offsets.valueType = RankedTensorType::get(
       tensorType.getShape(), builder.getIndexType(), tensorType.getEncoding());
   offsets.fullOffsets = {};
   offsets.axes.clear();
-  for (Value stride : op.getStrides()) {
+  for (Value stride : op.strides) {
     auto constant = detail::getIntegerConstant(stride, 64);
-    auto indexStride =
-        foldOrCreateCast(stride, builder.getIndexType(),
-                         IntegerExtensionKind::Signed, builder, op.getLoc());
+    auto indexStride = foldOrCreateCast(stride, builder.getIndexType(),
+                                        IntegerExtensionKind::Signed, builder,
+                                        op.make->getLoc());
     if (failed(indexStride))
       return failure();
     offsets.axes.emplace_back(succeeded(constant) && constant->isZero()
@@ -807,27 +810,27 @@ FailureOr<PtrInfo> makeBlockInfo(triton::MakeTensorPtrOp op,
                               *indexStride);
   }
   // Add each starting coordinate contribution to the base offset.
-  auto origin =
-      addScaledCoordinates(*baseOffset, coordinates,
-                           detail::axisStrides(offsets), builder, op.getLoc());
+  auto origin = addScaledCoordinates(*baseOffset, coordinates,
+                                     detail::axisStrides(offsets), builder,
+                                     op.make->getLoc());
   if (failed(origin))
     return failure();
   offsets.scalarOffset = *origin;
   // Keep the parent shape, coordinates and order for block boundary checks.
   ptr.block.emplace();
-  ptr.block->descriptorBase = op.getBase();
-  for (Value shape : op.getShape()) {
-    auto indexShape =
-        foldOrCreateCast(shape, builder.getIndexType(),
-                         IntegerExtensionKind::Signed, builder, op.getLoc());
+  ptr.block->descriptorBase = op.base;
+  for (Value shape : op.shape) {
+    auto indexShape = foldOrCreateCast(shape, builder.getIndexType(),
+                                       IntegerExtensionKind::Signed, builder,
+                                       op.make->getLoc());
     if (failed(indexShape))
       return failure();
     ptr.block->parentShape.push_back(*indexShape);
   }
   ptr.block->coordinateOffsets.assign(coordinates.begin(), coordinates.end());
-  ptr.block->order = llvm::to_vector(op.getOrderAttr().asArrayRef());
+  ptr.block->order = llvm::to_vector(op.order.asArrayRef());
   // Validate the completed descriptor against the operation result.
-  if (!detail::validPtrBinding(op.getResult(), ptr))
+  if (!detail::validPtrBinding(op.make->getResult(0), ptr))
     return failure();
   return PtrInfo(std::move(ptr));
 }

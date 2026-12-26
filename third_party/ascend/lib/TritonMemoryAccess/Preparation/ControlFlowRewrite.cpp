@@ -20,8 +20,9 @@
  * THE SOFTWARE.
  */
 
-#include "TritonControlFlowOpt/ControlFlowRewrite.h"
+#include "ControlFlowRewrite.h"
 #include "Utils/Utils.h"
+#include "triton/Dialect/Triton/IR/Dialect.h"
 
 #include "bishengir/Dialect/Scope/IR/Scope.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -46,10 +47,77 @@ using mlir::triton::controlflow::ControlFlowRewritePlan;
 using mlir::triton::controlflow::ControlFlowRewritePolicy;
 using mlir::triton::controlflow::ControlFlowSlotAnalysis;
 using mlir::triton::controlflow::DecomposedValue;
-using mlir::triton::controlflow::kPointerDescriptorBoundaryAttr;
-using mlir::triton::controlflow::kPointerDescriptorRebuildAttr;
 
 namespace mlir::triton::controlflow {
+
+// Materializes the integer form of a make_tensor_ptr base at a point dominated
+// by the base itself, rather than unconditionally inside the make_tensor_ptr's
+// block. This matters when two scf.if branches build equivalent descriptors
+// from one outer base: analysis classifies the base as invariant, so the
+// concrete address reused after the if must also dominate that use.
+//
+// Example:
+//   %base is a function argument
+//   scf.if ... {
+//     %a = tt.make_tensor_ptr %base, ...
+//   } else {
+//     %b = tt.make_tensor_ptr %base, ...
+//   }
+//
+// The shared tt.ptr_to_int is materialized among the leading conversions of a
+// block-argument owner, or immediately after the base's defining operation.
+// Both positions dominate later branches and the pointer rebuilt after them.
+// Keeping the explicit tt.ptr_to_int even for a base produced by tt.int_to_ptr
+// preserves the native pointer provenance used during invariant-base
+// recomposition.
+FailureOr<Value> materializeBaseAddress(Value base, Location loc,
+                                        OpBuilder &builder) {
+  OpBuilder::InsertionGuard guard(builder);
+  if (auto blockArgument = dyn_cast<BlockArgument>(base)) {
+    Block *owner = blockArgument.getOwner();
+    Operation *lastLeadingAddress = nullptr;
+    for (Operation &operation : *owner) {
+      auto existing = dyn_cast<triton::PtrToIntOp>(&operation);
+      if (!existing)
+        break;
+      if (existing.getSrc() == base &&
+          existing.getResult().getType().isInteger(64))
+        return existing.getResult();
+      lastLeadingAddress = &operation;
+    }
+    if (lastLeadingAddress)
+      builder.setInsertionPointAfter(lastLeadingAddress);
+    else
+      builder.setInsertionPointToStart(owner);
+  } else if (Operation *definingOp = base.getDefiningOp()) {
+    if (Operation *next = definingOp->getNextNode()) {
+      if (auto existing = dyn_cast<triton::PtrToIntOp>(next);
+          existing && existing.getSrc() == base &&
+          existing.getResult().getType().isInteger(64))
+        return existing.getResult();
+    }
+    builder.setInsertionPointAfter(definingOp);
+  } else {
+    return failure();
+  }
+  return builder.create<triton::PtrToIntOp>(loc, builder.getI64Type(), base)
+      .getResult();
+}
+
+// Recovers the original pointer when a concrete descriptor still holds the
+// exact address produced for that pointer. An invariant base keeps the direct
+//
+//   %address = tt.ptr_to_int %base
+//
+// result as component zero while offsets cross an SCF boundary. A changing
+// base instead replaces component zero with an SCF result or region argument,
+// so this lookup intentionally fails and recomposition must use tt.int_to_ptr.
+Value recoverNativeBase(Value baseAddress, triton::PointerType expectedType) {
+  auto ptrToInt = baseAddress.getDefiningOp<triton::PtrToIntOp>();
+  if (!ptrToInt || ptrToInt.getSrc().getType() != expectedType)
+    return nullptr;
+  return ptrToInt.getSrc();
+}
 
 Value ControlFlowRewriteContext::remap(Value value) const {
   if (Value mapped = valueMapping.lookupOrNull(value))
@@ -193,8 +261,7 @@ struct RewriteEnv {
     // than the original value. Cache the same descriptor under that SSA value
     // so chained pointer producers reuse the existing decomposition when the
     // active policy says that the rebuilt representation is downstream-safe.
-    if (policy.shouldCacheRebuiltDecomposition(info))
-      decomposedValues[rebuiltValue] = info;
+    decomposedValues[rebuiltValue] = info;
     valueMapping.map(oldValue, rebuiltValue);
   }
 
@@ -221,8 +288,6 @@ struct LoopPointerInfo {
   // Ordered schema decided by ControlFlowSlotAnalysis.
   SmallVector<unsigned> componentIndices;
   SmallVector<Type> componentTypes;
-  // Policy metadata after all loop incoming paths have been normalized.
-  SmallVector<Attribute> resultAttributes;
   // Positions occupied by those components in the replacement operation.
   SmallVector<unsigned> newIndices;
 };
@@ -231,7 +296,6 @@ struct IfPointerInfo {
   unsigned oldIndex = 0;
   SmallVector<unsigned> componentIndices;
   SmallVector<Type> componentTypes;
-  SmallVector<Attribute> resultAttributes;
   std::optional<DecomposedValue> thenInfo;
 };
 
@@ -239,7 +303,6 @@ struct ScopePointerInfo {
   unsigned oldIndex = 0;
   SmallVector<unsigned> componentIndices;
   SmallVector<Type> componentTypes;
-  SmallVector<Attribute> resultAttributes;
   std::optional<DecomposedValue> returnedInfo;
 };
 
@@ -267,80 +330,6 @@ getSupportedScopeReturn(scope::ScopeOp scopeOp) {
       return failure();
   }
   return returnOp;
-}
-
-// Updates the downstream descriptor marker after a loop signature expansion.
-// Existing slots are remapped through oldToNewStart before slots introduced by
-// the active policy are merged. The array is always expressed in the
-// replacement loop's iter-argument/result coordinate space.
-//
-// Example:
-//   old slots = [1], oldToNewStart = [0, 1, 3]
-//   the active policy expands old slot 2 into new slots [3, 4]
-//   result = [1, 3, 4]
-static LogicalResult updatePointerDescriptorBoundaryMarker(
-    Operation *loop, ArrayRef<LoopPointerInfo> pointerInfos,
-    ArrayRef<unsigned> oldToNewStart, const ControlFlowRewritePolicy &policy) {
-  SmallVector<int32_t> descriptorSlots;
-  bool ownsPointerBoundary = false;
-  llvm::SmallDenseSet<unsigned> seenSlots;
-  auto appendSlot = [&](unsigned slot) -> LogicalResult {
-    if (slot > static_cast<unsigned>(std::numeric_limits<int32_t>::max()))
-      return failure();
-    if (!seenSlots.insert(slot).second)
-      return failure();
-    descriptorSlots.push_back(static_cast<int32_t>(slot));
-    return success();
-  };
-
-  if (Attribute oldMarker = loop->getAttr(kPointerDescriptorBoundaryAttr)) {
-    ownsPointerBoundary = true;
-    auto oldSlots = dyn_cast<DenseI32ArrayAttr>(oldMarker);
-    if (!oldSlots)
-      return failure();
-    for (int32_t oldSlot : oldSlots.asArrayRef()) {
-      if (oldSlot < 0 ||
-          static_cast<unsigned>(oldSlot) >= oldToNewStart.size() ||
-          failed(appendSlot(oldToNewStart[oldSlot])))
-        return failure();
-    }
-  }
-
-  if (policy.requiresPointerDescriptorBoundaryMarker()) {
-    ownsPointerBoundary |= !pointerInfos.empty();
-    for (const LoopPointerInfo &pointerInfo : pointerInfos) {
-      for (unsigned newSlot : pointerInfo.newIndices) {
-        if (failed(appendSlot(newSlot)))
-          return failure();
-      }
-    }
-  }
-
-  if (!ownsPointerBoundary) {
-    loop->removeAttr(kPointerDescriptorBoundaryAttr);
-    return success();
-  }
-  llvm::sort(descriptorSlots);
-  loop->setAttr(kPointerDescriptorBoundaryAttr,
-                DenseI32ArrayAttr::get(loop->getContext(), descriptorSlots));
-  return success();
-}
-
-// Marks policy-created pointer descriptor reconstructions. Their defining
-// operation consumes the complete descriptor, including invariant components
-// omitted from a replacement SCF signature. TritonToLinalg uses these operands
-// as precise preservation roots and removes the marker after conversion.
-static LogicalResult
-markPointerDescriptorRebuild(Value rebuiltPointer, const DecomposedValue &value,
-                             const ControlFlowRewritePolicy &policy) {
-  if (!policy.requiresPointerDescriptorBoundaryMarker())
-    return success();
-  Operation *definingOp = rebuiltPointer.getDefiningOp();
-  if (!definingOp)
-    return failure();
-  definingOp->setAttr(kPointerDescriptorRebuildAttr,
-                      UnitAttr::get(definingOp->getContext()));
-  return policy.annotatePointerDescriptorRebuild(definingOp, value);
 }
 
 // Copies the values selected by indices into a new owning vector while
@@ -389,20 +378,21 @@ withReplacedComponents(DecomposedValue decomposition,
   return decomposition;
 }
 
-static LogicalResult castPlannedComponents(DecomposedValue &value,
-                                           ArrayRef<unsigned> componentIndices,
-                                           ArrayRef<Type> componentTypes,
-                                           OpBuilder &builder, Location loc) {
+// A source make_tensor_ptr may still provide i32 coordinates. Widen them
+// at the edge where they first enter a carried index slot.
+static LogicalResult materializeFields(DecomposedValue &value,
+                                       ArrayRef<unsigned> componentIndices,
+                                       ArrayRef<Type> componentTypes,
+                                       OpBuilder &builder, Location loc) {
   if (componentIndices.size() != componentTypes.size())
     return failure();
   for (auto [index, type] : llvm::zip(componentIndices, componentTypes)) {
     if (index >= value.components.size())
       return failure();
-    FailureOr<Value> component =
-        castIntegerLike(builder, loc, value.components[index], type);
-    if (failed(component))
+    auto field = castIntegerLike(builder, loc, value.components[index], type);
+    if (failed(field))
       return failure();
-    value.components[index] = *component;
+    value.components[index] = *field;
   }
   return success();
 }
@@ -474,15 +464,12 @@ static LogicalResult bindLoopCarriedPointer(Value oldRegionArgument,
   FailureOr<DecomposedValue> argumentInfo =
       withReplacedComponents(pointerInfo.initInfo, pointerInfo.componentIndices,
                              *carriedComponentValues);
-  if (failed(argumentInfo) || failed(regionEnv.policy.normalizeLoopCarriedValue(
-                                  *argumentInfo, pointerInfo.componentIndices,
-                                  pointerInfo.resultAttributes, builder, loc)))
+  if (failed(argumentInfo))
     return failure();
 
   Value rebuiltPointer =
       regionEnv.policy.recompose(*argumentInfo, builder, loc);
-  if (!rebuiltPointer || failed(markPointerDescriptorRebuild(
-                             rebuiltPointer, *argumentInfo, regionEnv.policy)))
+  if (!rebuiltPointer)
     return failure();
 
   regionEnv.recordDecomposition(oldRegionArgument, *argumentInfo,
@@ -587,12 +574,8 @@ static LogicalResult rewriteLoopTerminatorOperands(
     FailureOr<DecomposedValue> nextInfo =
         regionEnv.decomposeValue(oldOperand, builder, loc);
     if (failed(nextInfo) ||
-        failed(castPlannedComponents(*nextInfo, pointerInfo->componentIndices,
-                                     pointerInfo->componentTypes, builder,
-                                     loc)) ||
-        failed(regionEnv.policy.normalizeLoopCarriedValue(
-            *nextInfo, pointerInfo->componentIndices,
-            pointerInfo->resultAttributes, builder, loc))) {
+        failed(materializeFields(*nextInfo, pointerInfo->componentIndices,
+                                 pointerInfo->componentTypes, builder, loc))) {
       allOperandsValid = false;
       appendFallbackComponents(*pointerInfo);
       continue;
@@ -657,16 +640,12 @@ rebuildAndMapLoopResults(ValueRange oldResults, ValueRange newResults,
     FailureOr<DecomposedValue> resultInfo = withReplacedComponents(
         pointerInfo->initInfo, pointerInfo->componentIndices,
         *resultComponentValues);
-    if (failed(resultInfo) ||
-        failed(env.policy.normalizeLoopCarriedValue(
-            *resultInfo, pointerInfo->componentIndices,
-            pointerInfo->resultAttributes, builder, oldResult.getLoc())))
+    if (failed(resultInfo))
       return failure();
 
     Value rebuiltPointer =
         env.policy.recompose(*resultInfo, builder, oldResult.getLoc());
-    if (!rebuiltPointer || failed(markPointerDescriptorRebuild(
-                               rebuiltPointer, *resultInfo, env.policy)))
+    if (!rebuiltPointer)
       return failure();
 
     env.recordDecomposition(oldResult, *resultInfo, rebuiltPointer);
@@ -706,9 +685,7 @@ static LogicalResult materializePointerResult(Operation &originalOp,
     Value rebuilt = env.policy.recompose(*info, builder, oldResult.getLoc());
     if (!rebuilt)
       return failure();
-    if (env.policy.shouldMarkOperationRecomposition(&originalOp) &&
-        failed(markPointerDescriptorRebuild(rebuilt, *info, env.policy)))
-      return failure();
+
     env.recordDecomposition(oldResult, *info, rebuilt);
   }
 
@@ -767,19 +744,11 @@ static LogicalResult rewriteForOp(scf::ForOp forOp, OpBuilder &builder,
     FailureOr<DecomposedValue> initInfo =
         env.decomposeValue(forOp.getInitArgs()[idx], builder, forOp.getLoc());
     if (failed(initInfo) ||
-        failed(env.policy.normalizeLoopCarriedValue(
-            *initInfo, slot.componentIndices, slot.resultAttributes, builder,
-            forOp.getLoc())) ||
-        failed(castPlannedComponents(*initInfo, slot.componentIndices,
-                                     slot.componentTypes, builder,
-                                     forOp.getLoc())))
+        failed(materializeFields(*initInfo, slot.componentIndices,
+                                 slot.componentTypes, builder, forOp.getLoc())))
       return failure();
-    pointerInfos.push_back(LoopPointerInfo{idx,
-                                           *initInfo,
-                                           slot.componentIndices,
-                                           slot.componentTypes,
-                                           slot.resultAttributes,
-                                           {}});
+    pointerInfos.push_back(LoopPointerInfo{
+        idx, *initInfo, slot.componentIndices, slot.componentTypes, {}});
   }
 
   SmallVector<Value> newInitArgs;
@@ -829,12 +798,6 @@ static LogicalResult rewriteForOp(scf::ForOp forOp, OpBuilder &builder,
         bodyBuilder.create<scf::YieldOp>(yieldOp.getLoc(), newYieldOperands);
       });
   newForOp->setAttrs(forOp->getAttrs());
-  if (analysis->rewritesOwnSignature() &&
-      failed(updatePointerDescriptorBoundaryMarker(
-          newForOp, pointerInfos, oldToNewStart, env.policy))) {
-    newForOp.erase();
-    return failure();
-  }
 
   if (!bodyOk) {
     newForOp.erase();
@@ -878,53 +841,36 @@ static LogicalResult rewriteWhileOp(scf::WhileOp whileOp, OpBuilder &builder,
     FailureOr<DecomposedValue> initInfo =
         env.decomposeValue(whileOp.getInits()[idx], builder, whileOp.getLoc());
     if (failed(initInfo) ||
-        failed(env.policy.normalizeLoopCarriedValue(
-            *initInfo, slot.componentIndices, slot.resultAttributes, builder,
-            whileOp.getLoc())) ||
-        failed(castPlannedComponents(*initInfo, slot.componentIndices,
-                                     slot.componentTypes, builder,
-                                     whileOp.getLoc())))
+        failed(materializeFields(*initInfo, slot.componentIndices,
+                                 slot.componentTypes, builder,
+                                 whileOp.getLoc())))
       return failure();
-    pointerInfos.push_back(LoopPointerInfo{idx,
-                                           *initInfo,
-                                           slot.componentIndices,
-                                           slot.componentTypes,
-                                           slot.resultAttributes,
-                                           {}});
+    pointerInfos.push_back(LoopPointerInfo{
+        idx, *initInfo, slot.componentIndices, slot.componentTypes, {}});
   }
 
-  // Expand inits and result types in lockstep. oldToNewStart keeps untouched
-  // positions addressable even when earlier pointer slots expand by rank.
+  // The condition determines the result signature. Only the expanded
+  // pointer slots are common to both edges. Ordinary slots can differ in
+  // type or be present on just one edge.
   SmallVector<Value> newInits;
   SmallVector<Type> newResultTypes;
-  SmallVector<unsigned> oldToNewStart(whileOp.getInits().size(), 0);
-  for (auto [idx, initArg] : llvm::enumerate(whileOp.getInits())) {
-    oldToNewStart[idx] = newInits.size();
-    if (LoopPointerInfo *info = findPointerInfoByOldIndex(pointerInfos, idx)) {
-      FailureOr<SmallVector<Value>> initComponents =
-          gatherValues(info->initInfo.components, info->componentIndices);
-      if (failed(initComponents))
-        return failure();
-      for (Value component : *initComponents) {
+  SmallVector<unsigned> oldToNewStart(
+      std::max(whileOp.getInits().size(), size_t(whileOp.getNumResults())));
+  for (auto [i, start] : llvm::enumerate(oldToNewStart)) {
+    start = std::max(newInits.size(), newResultTypes.size());
+    if (auto *info = findPointerInfoByOldIndex(pointerInfos, i)) {
+      for (unsigned field : info->componentIndices) {
+        Value component = info->initInfo.components[field];
         info->newIndices.push_back(newInits.size());
         newInits.push_back(component);
         newResultTypes.push_back(component.getType());
       }
       continue;
     }
-    newInits.push_back(env.remap(initArg));
-    if (analysis->rewritesOwnSignature())
-      newResultTypes.push_back(whileOp.getResult(idx).getType());
-  }
-
-  if (!analysis->rewritesOwnSignature()) {
-    // Preserve both boundary signatures; no slot expansion needs remapping.
-    newResultTypes.assign(whileOp.getResultTypes().begin(),
-                          whileOp.getResultTypes().end());
-    if (oldToNewStart.size() < whileOp.getNumResults())
-      oldToNewStart.resize(whileOp.getNumResults());
-    for (auto [index, start] : llvm::enumerate(oldToNewStart))
-      start = index;
+    if (i < whileOp.getInits().size())
+      newInits.push_back(env.remap(whileOp.getInits()[i]));
+    if (i < whileOp.getNumResults())
+      newResultTypes.push_back(whileOp.getResult(i).getType());
   }
 
   bool bodyOk = true;
@@ -975,12 +921,6 @@ static LogicalResult rewriteWhileOp(scf::WhileOp whileOp, OpBuilder &builder,
         bodyBuilder.create<scf::YieldOp>(yieldOp.getLoc(), newYieldOperands);
       });
   newWhileOp->setAttrs(whileOp->getAttrs());
-  if (analysis->rewritesOwnSignature() &&
-      failed(updatePointerDescriptorBoundaryMarker(
-          newWhileOp, pointerInfos, oldToNewStart, env.policy))) {
-    newWhileOp.erase();
-    return failure();
-  }
 
   if (!bodyOk) {
     newWhileOp.erase();
@@ -1020,8 +960,7 @@ static LogicalResult rewriteIfOp(scf::IfOp ifOp, OpBuilder &builder,
         slot.componentIndices.size() != slot.componentTypes.size())
       return failure();
     pointerInfos.push_back(IfPointerInfo{slot.oldIndex, slot.componentIndices,
-                                         slot.componentTypes,
-                                         slot.resultAttributes, std::nullopt});
+                                         slot.componentTypes, std::nullopt});
   }
 
   // Expand only result positions selected by analysis. An if with no pointer
@@ -1054,12 +993,9 @@ static LogicalResult rewriteIfOp(scf::IfOp ifOp, OpBuilder &builder,
         FailureOr<DecomposedValue> branchInfo = branchEnv.decomposeValue(
             oldOperand, branchBuilder, oldYield.getLoc());
         if (failed(branchInfo) ||
-            failed(castPlannedComponents(*branchInfo, info->componentIndices,
-                                         info->componentTypes, branchBuilder,
-                                         oldYield.getLoc())) ||
-            failed(branchEnv.policy.normalizeControlFlowValue(
-                *branchInfo, info->resultAttributes, branchBuilder,
-                oldYield.getLoc())))
+            failed(materializeFields(*branchInfo, info->componentIndices,
+                                     info->componentTypes, branchBuilder,
+                                     oldYield.getLoc())))
           return failure();
         if (isThen)
           info->thenInfo = *branchInfo;
@@ -1127,16 +1063,13 @@ static LogicalResult rewriteIfOp(scf::IfOp ifOp, OpBuilder &builder,
         componentValues.push_back(newIfOp.getResult(newResultIndex++));
       FailureOr<DecomposedValue> resultInfo = withReplacedComponents(
           *info->thenInfo, info->componentIndices, componentValues);
-      if (failed(resultInfo) || failed(env.policy.normalizeControlFlowValue(
-                                    *resultInfo, info->resultAttributes,
-                                    builder, oldResult.getLoc()))) {
+      if (failed(resultInfo)) {
         newIfOp.erase();
         return failure();
       }
       Value rebuilt =
           env.policy.recompose(*resultInfo, builder, oldResult.getLoc());
-      if (!rebuilt || failed(markPointerDescriptorRebuild(rebuilt, *resultInfo,
-                                                          env.policy))) {
+      if (!rebuilt) {
         newIfOp.erase();
         return failure();
       }
@@ -1185,9 +1118,9 @@ static LogicalResult rewriteScopeOp(scope::ScopeOp scopeOp, OpBuilder &builder,
         !claimedResultIndices.insert(slot.oldIndex).second ||
         !env.policy.isDecompositionTarget(scopeOp.getResult(slot.oldIndex)))
       return failure();
-    pointerInfos.push_back(ScopePointerInfo{
-        slot.oldIndex, slot.componentIndices, slot.componentTypes,
-        slot.resultAttributes, std::nullopt});
+    pointerInfos.push_back(ScopePointerInfo{slot.oldIndex,
+                                            slot.componentIndices,
+                                            slot.componentTypes, std::nullopt});
   }
 
   SmallVector<Type> newResultTypes;
@@ -1204,9 +1137,6 @@ static LogicalResult rewriteScopeOp(scope::ScopeOp scopeOp, OpBuilder &builder,
   auto newScope =
       builder.create<scope::ScopeOp>(scopeOp.getLoc(), newResultTypes);
   newScope->setAttrs(scopeOp->getAttrs());
-  // PointerDescriptorBoundary describes loop-carried slot positions and has no
-  // meaning for an operand-free Scope result boundary.
-  newScope->removeAttr(kPointerDescriptorBoundaryAttr);
   newScope.getBodyRegion().emplaceBlock();
 
   bool bodyOk = true;
@@ -1232,12 +1162,9 @@ static LogicalResult rewriteScopeOp(scope::ScopeOp scopeOp, OpBuilder &builder,
         FailureOr<DecomposedValue> returnedInfo =
             scopeEnv.decomposeValue(oldOperand, builder, oldReturn->getLoc());
         if (failed(returnedInfo) ||
-            failed(castPlannedComponents(
+            failed(materializeFields(
                 *returnedInfo, pointerInfo->componentIndices,
-                pointerInfo->componentTypes, builder, oldReturn->getLoc())) ||
-            failed(scopeEnv.policy.normalizeControlFlowValue(
-                *returnedInfo, pointerInfo->resultAttributes, builder,
-                oldReturn->getLoc()))) {
+                pointerInfo->componentTypes, builder, oldReturn->getLoc()))) {
           bodyOk = false;
           break;
         }
@@ -1263,10 +1190,6 @@ static LogicalResult rewriteScopeOp(scope::ScopeOp scopeOp, OpBuilder &builder,
     return failure();
   }
 
-  // Pointer values are reconstructed immediately outside Scope. Scope itself
-  // returns only policy-selected components and deliberately does not receive
-  // PointerDescriptorBoundary; the reconstruction operation remains the
-  // precise downstream ownership marker.
   builder.setInsertionPointAfter(newScope);
   unsigned newResultIndex = 0;
   for (auto [oldIndex, oldResult] : llvm::enumerate(scopeOp.getResults())) {
@@ -1297,17 +1220,14 @@ static LogicalResult rewriteScopeOp(scope::ScopeOp scopeOp, OpBuilder &builder,
     FailureOr<DecomposedValue> resultInfo =
         withReplacedComponents(*pointerInfo->returnedInfo,
                                pointerInfo->componentIndices, componentValues);
-    if (failed(resultInfo) || failed(env.policy.normalizeControlFlowValue(
-                                  *resultInfo, pointerInfo->resultAttributes,
-                                  builder, oldResult.getLoc()))) {
+    if (failed(resultInfo)) {
       eraseScopeReplacement(newScope, scopeOp);
       return failure();
     }
 
     Value rebuilt =
         env.policy.recompose(*resultInfo, builder, oldResult.getLoc());
-    if (!rebuilt || failed(markPointerDescriptorRebuild(rebuilt, *resultInfo,
-                                                        env.policy))) {
+    if (!rebuilt) {
       eraseScopeReplacement(newScope, scopeOp);
       return failure();
     }
@@ -1354,16 +1274,13 @@ collectReplacements(Operation *op, const RewriteEnv &env) {
 }
 
 static LogicalResult
-tryDecoupleControlFlowOp(Operation *op, IRRewriter &rewriter,
-                         const ControlFlowRewritePolicy &policy,
-                         const ControlFlowRewritePlan &plan) {
+tryDecoupleControlFlowOp(Operation *op, IRRewriter &rewriter, RewriteEnv &env) {
   // Build a replacement beside the original operation. The original operation
   // itself remains until every result has a valid mapped value, after which the
   // standard rewriter performs the externally visible replacement.
   // TODO: Track and erase policy materializations created outside the new SCF
   // operation if an unexpected rewrite-time validation fails. Read-only
   // analysis makes that path exceptional, but failure should still be atomic.
-  RewriteEnv env(policy, plan);
   rewriter.setInsertionPoint(op);
   if (failed(rewriteControlFlowOp(op, rewriter, env)))
     return failure();
@@ -1371,6 +1288,11 @@ tryDecoupleControlFlowOp(Operation *op, IRRewriter &rewriter,
   FailureOr<SmallVector<Value>> replacements = collectReplacements(op, env);
   if (failed(replacements))
     return failure();
+  // Later roots see the rebuilt SSA through RAUW. Keep its exact fields
+  // across roots, but never retain a key into an erased operation.
+  for (Value old : op->getResults())
+    env.decomposedValues.erase(old);
+  env.valueMapping.clear();
   rewriter.replaceOp(op, *replacements);
   return success();
 }
@@ -1386,6 +1308,7 @@ LogicalResult applyControlFlowRewritePlan(
   // Analysis and application are consecutive and no IR mutation occurs in
   // between, so rediscover the roots from the module instead of duplicating
   // traversal state in the immutable operation plan.
+  RewriteEnv env(policy, plan);
   for (Operation *root : collectOutermostControlFlowOps(module)) {
     const ControlFlowOpAnalysis *rootAnalysis = plan.lookup(root);
     if (!rootAnalysis) {
@@ -1395,7 +1318,7 @@ LogicalResult applyControlFlowRewritePlan(
     }
     if (!rootAnalysis->needsRewrite())
       continue;
-    if (failed(tryDecoupleControlFlowOp(root, rewriter, policy, plan))) {
+    if (failed(tryDecoupleControlFlowOp(root, rewriter, env))) {
       if (emitDiagnostics)
         root->emitError("failed to apply analyzed pointer decomposition");
       return failure();

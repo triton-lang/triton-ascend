@@ -1,4 +1,5 @@
 // RUN: triton-opt %s --triton-memory-access --verify-each --split-input-file | FileCheck %s
+// RUN: triton-opt %s --triton-control-flow-opt --triton-decompose-pointers --triton-memory-access --verify-each --split-input-file | FileCheck %s
 
 // Equal addresses do not allow an unconditional load when all lanes can be
 // masked. Keep the extracted predicate on the actual scalar access.

@@ -230,6 +230,10 @@ void init_triton_ascend_passes_ttir(py::module &&m) {
     pm.addPass(mlir::triton::createTritonControlFlowOptPass());
   });
 
+  m.def("add_triton_decompose_pointers", [](mlir::PassManager &pm) {
+    pm.addPass(mlir::triton::createTritonDecomposePointersPass());
+  });
+
   m.def("add_triton_to_annotation", [](mlir::PassManager &pm) {
     pm.addPass(mlir::triton::createTritonToAnnotationPass());
   });
@@ -245,7 +249,8 @@ void init_triton_ascend_passes_ttir(py::module &&m) {
           options.forceExplicitLoadTranspose = forceExplicitLoadTranspose;
           options.compileOn91095 = compileOn91095;
           options.compileMode = compileMode;
-          pm.addPass(mlir::triton::createTritonMemoryAccessPass(options));
+          pm.addPass(mlir::triton::createTritonOptimizeMemoryAccessPass(options));
+          pm.addPass(mlir::triton::createTritonConvertMemoryAccessPass(options));
         });
 
   m.def(

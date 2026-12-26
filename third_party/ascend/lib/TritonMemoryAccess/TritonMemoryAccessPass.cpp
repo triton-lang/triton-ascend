@@ -23,7 +23,10 @@
 
 #include "Conversion/AccessFacts.h"
 #include "MemoryStages.h"
+#include "Preparation/BlockPtrDecompose.h"
+#include "Preparation/TensorPtrDecompose.h"
 #include "ascend/include/Dialect/TritonAscend/IR/TritonAscendDialect.h"
+#include "ascend/include/TritonToLinalg/FunctionConverter.h"
 #include "bishengir/Dialect/Annotation/IR/Annotation.h"
 #include "bishengir/Dialect/HFusion/IR/HFusion.h"
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
@@ -41,38 +44,38 @@
 #include "mlir/Dialect/UB/IR/UBOps.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 
-namespace mlir::triton::memory_access {
-
-static LogicalResult convertMemory(ModuleOp module,
-                                   const TritonMemoryAccessOptions &options,
-                                   RunPipeline run) {
-  auto mode = triton::ascend::parseCompileMode(options.compileMode);
-  if (!mode)
-    return module.emitError()
-           << "unknown memory compile-mode: " << options.compileMode;
-  compileOn91095Flag = options.compileOn91095;
-  if (failed(prepareAccesses(module, options, *mode, run)))
-    return failure();
-
-  AccessFacts facts;
-  if (failed(analyzeMemoryAccesses(module, facts)) ||
-      failed(
-          applyMemoryConversion(module, facts, options.compileOn91095, *mode)))
-    return failure();
-  return finishMemoryConversion(module, run);
-}
-
-} // namespace mlir::triton::memory_access
-
 namespace mlir::triton {
+#define GEN_PASS_DEF_TRITONDECOMPOSEPOINTERS
+#define GEN_PASS_DEF_TRITONOPTIMIZEMEMORYACCESS
+#define GEN_PASS_DEF_TRITONCONVERTMEMORYACCESS
 #define GEN_PASS_DEF_TRITONMEMORYACCESS
 #include "ascend/include/TritonMemoryAccess/Passes.h.inc"
 
 namespace {
-class TritonMemoryAccessPass final
-    : public impl::TritonMemoryAccessBase<TritonMemoryAccessPass> {
+class DecomposePointers final
+    : public impl::TritonDecomposePointersBase<DecomposePointers> {
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<arith::ArithDialect, scf::SCFDialect, tensor::TensorDialect,
+                    scope::ScopeDialect, triton::TritonDialect,
+                    triton::ascend::TritonAscendDialect>();
+  }
+  void runOnOperation() override {
+    ModuleOp module = getOperation();
+    if (failed(controlflow::runBlockPtrDecompose(module)) ||
+        failed(controlflow::runTensorPtrDecompose(module)))
+      signalPassFailure();
+  }
+};
+
+template <typename Base> class MemoryPass : public Base {
 public:
-  using Base::Base;
+  MemoryPass() = default;
+  explicit MemoryPass(const TritonMemoryAccessOptions &options) {
+    this->compileOn91095 = options.compileOn91095;
+    this->forceExplicitLoadTranspose = options.forceExplicitLoadTranspose;
+    this->compileMode = options.compileMode;
+  }
+
   void getDependentDialects(DialectRegistry &registry) const override {
     registry.insert<func::FuncDialect, arith::ArithDialect, math::MathDialect,
                     linalg::LinalgDialect, affine::AffineDialect,
@@ -83,19 +86,97 @@ public:
                     LLVM::LLVMDialect, triton::ascend::TritonAscendDialect,
                     scope::ScopeDialect>();
   }
-  void runOnOperation() override {
+
+  void runOnOperation() final {
     TritonMemoryAccessOptions options;
-    options.forceExplicitLoadTranspose = forceExplicitLoadTranspose;
-    options.compileOn91095 = compileOn91095;
-    options.compileMode = compileMode;
+    options.forceExplicitLoadTranspose = this->forceExplicitLoadTranspose;
+    options.compileOn91095 = this->compileOn91095;
+    options.compileMode = this->compileMode;
+    auto mode = ascend::parseCompileMode(options.compileMode);
+    if (!mode) {
+      this->getOperation().emitError()
+          << "unknown memory compile-mode: " << options.compileMode;
+      return this->signalPassFailure();
+    }
+    compileOn91095Flag = options.compileOn91095;
     auto run = [&](OpPassManager &pipeline, Operation *root) {
-      return runPipeline(pipeline, root);
+      return this->runPipeline(pipeline, root);
     };
-    if (failed(memory_access::convertMemory(getOperation(), options, run)))
-      signalPassFailure();
+    if (failed(runStage(this->getOperation(), options, *mode, run)))
+      this->signalPassFailure();
+  }
+
+  virtual LogicalResult runStage(ModuleOp, const TritonMemoryAccessOptions &,
+                                 ascend::CompileMode,
+                                 memory_access::RunPipeline) = 0;
+};
+
+class OptimizeMemoryAccess final
+    : public MemoryPass<
+          impl::TritonOptimizeMemoryAccessBase<OptimizeMemoryAccess>> {
+public:
+  using MemoryPass::MemoryPass;
+
+  LogicalResult runStage(ModuleOp module,
+                         const TritonMemoryAccessOptions &options,
+                         ascend::CompileMode mode,
+                         memory_access::RunPipeline run) override {
+    return memory_access::prepareAccesses(module, options, mode, run);
+  }
+};
+
+class ConvertMemoryAccess final
+    : public MemoryPass<
+          impl::TritonConvertMemoryAccessBase<ConvertMemoryAccess>> {
+public:
+  using MemoryPass::MemoryPass;
+
+  LogicalResult runStage(ModuleOp module,
+                         const TritonMemoryAccessOptions &options,
+                         ascend::CompileMode mode,
+                         memory_access::RunPipeline run) override {
+    // Reconstruct target state even when replaying prepared IR in triton-opt.
+    existDotFlag = FunctionConverter::requiresCube(module);
+    memory_access::AccessFacts facts;
+    if (failed(analyzeMemoryAccesses(module, facts)) ||
+        failed(
+            applyMemoryConversion(module, facts, options.compileOn91095, mode)))
+      return failure();
+    return memory_access::finishMemoryConversion(module, run);
+  }
+};
+
+// Keep the standalone entry point for callers that already supply TTIR.
+class TritonMemoryAccessPass final
+    : public MemoryPass<impl::TritonMemoryAccessBase<TritonMemoryAccessPass>> {
+public:
+  using MemoryPass::MemoryPass;
+
+  LogicalResult runStage(ModuleOp module,
+                         const TritonMemoryAccessOptions &options,
+                         ascend::CompileMode,
+                         memory_access::RunPipeline run) override {
+    OpPassManager pipeline(module.getOperationName());
+    pipeline.addPass(createTritonOptimizeMemoryAccessPass(options));
+    pipeline.addPass(createTritonConvertMemoryAccessPass(options));
+    return run(pipeline, module);
   }
 };
 } // namespace
+
+std::unique_ptr<OperationPass<ModuleOp>> createTritonDecomposePointersPass() {
+  return std::make_unique<DecomposePointers>();
+}
+
+std::unique_ptr<OperationPass<ModuleOp>>
+createTritonOptimizeMemoryAccessPass(const TritonMemoryAccessOptions &options) {
+  return std::make_unique<OptimizeMemoryAccess>(options);
+}
+
+std::unique_ptr<OperationPass<ModuleOp>>
+createTritonConvertMemoryAccessPass(const TritonMemoryAccessOptions &options) {
+  return std::make_unique<ConvertMemoryAccess>(options);
+}
 
 std::unique_ptr<OperationPass<ModuleOp>>
 createTritonMemoryAccessPass(const TritonMemoryAccessOptions &options) {

@@ -1,4 +1,4 @@
-// RUN: triton-opt --triton-control-flow-opt --split-input-file %s | FileCheck %s
+// RUN: triton-opt --triton-control-flow-opt --triton-decompose-pointers --split-input-file %s | FileCheck %s
 
 // The condition is loop-carried but not returned. The nested pointer loop must
 // still be decomposed without inventing a result for the outer while.
@@ -28,13 +28,24 @@ module {
 }
 
 // CHECK-LABEL: tt.func public @while_without_results
+// CHECK-SAME: (%[[BASE:[^ ,]+]]: !tt.ptr<f32>
+// CHECK-DAG: %[[ZERO:.*]] = arith.constant 0 : index
+// CHECK-DAG: %[[RANGE:.*]] = tt.make_range {end = 16 : i32, start = 0 : i32} : tensor<16xi32>
+// CHECK: %[[WIDE:.*]] = arith.extsi %[[RANGE]] : tensor<16xi32> to tensor<16xi64>
 // CHECK: scf.while (%[[COND:.*]] = %{{.*}}) : (i1) -> () {
 // CHECK: scf.condition(%[[COND]])
 // CHECK: } do {
-// CHECK: scf.for {{.*}} iter_args({{.*}}) -> (i32)
-// CHECK: tt.load
-// CHECK: tt.store
-// CHECK: scf.yield {{.*}} : i32
+// CHECK: scf.for {{.*}} iter_args(%[[DELTA:[^ ]+]] = %[[ZERO]]) -> (index)
+// CHECK: %[[BASES:.*]] = tt.splat %[[BASE]] : !tt.ptr<f32> -> tensor<16x!tt.ptr<f32>>
+// CHECK: %[[SHIFT:.*]] = arith.index_cast %[[DELTA]] : index to i64
+// CHECK: %[[SPLAT:.*]] = tt.splat %[[SHIFT]] : i64 -> tensor<16xi64>
+// CHECK: %[[OFFSETS:.*]] = arith.addi %[[WIDE]], %[[SPLAT]] : tensor<16xi64>
+// CHECK: %[[PTR:.*]] = tt.addptr %[[BASES]], %[[OFFSETS]] : tensor<16x!tt.ptr<f32>>, tensor<16xi64>
+// CHECK: %[[VALUE:.*]] = tt.load %[[PTR]]
+// CHECK: tt.store %[[PTR]], %[[VALUE]]
+// CHECK: %[[STEP:.*]] = arith.constant 16 : index
+// CHECK: %[[ADVANCED:.*]] = arith.addi %[[DELTA]], %[[STEP]] : index
+// CHECK: scf.yield %[[ADVANCED]] : index
 // CHECK: scf.yield {{.*}} : i1
 // CHECK: tt.return
 
@@ -70,15 +81,25 @@ module {
 }
 
 // CHECK-LABEL: tt.func public @while_more_results
-// CHECK: %[[RESULT:.*]]:2 = scf.while (%[[BEFORE:.*]] = %{{.*}}) : (i32) -> (i1, i32) {
-// CHECK: scf.for {{.*}} iter_args({{.*}}) -> (i32)
-// CHECK: tt.load
-// CHECK: tt.store
-// CHECK: scf.condition(%{{.*}}) %{{.*}}, %[[BEFORE]] : i1, i32
+// CHECK-SAME: (%[[BASE:[^ ,]+]]: !tt.ptr<f32>, %[[INPUT:[^ ,]+]]: i1, %[[COUNT_IN:[^ ,]+]]: i32)
+// CHECK-DAG: %[[ZERO:.*]] = arith.constant 0 : i32
+// CHECK-DAG: %[[ONE:.*]] = arith.constant 1 : i32
+// CHECK-DAG: %[[SIZE:.*]] = arith.constant 16 : i64
+// CHECK-DAG: %[[STRIDE:.*]] = arith.constant 1 : i64
+// CHECK: %[[RESULT:.*]]:2 = scf.while (%[[BEFORE:.*]] = %[[COUNT_IN]]) : (i32) -> (i1, i32) {
+// CHECK: %[[START:.*]] = arith.index_cast %[[ZERO]] : i32 to index
+// CHECK: scf.for {{.*}} iter_args(%[[POS:[^ ]+]] = %[[START]]) -> (index)
+// CHECK: %[[PTR:.*]] = ascend.make_block_ptr %[[BASE]], [%[[SIZE]]], [%[[STRIDE]]], [%[[POS]]]
+// CHECK: %[[VALUE:.*]] = tt.load %[[PTR]]
+// CHECK: tt.store %[[PTR]], %[[VALUE]]
+// CHECK: %[[STEP:.*]] = arith.index_cast %[[ONE]] : i32 to index
+// CHECK: %[[ADVANCED:.*]] = arith.addi %[[POS]], %[[STEP]] : index
+// CHECK: scf.yield %[[ADVANCED]] : index
+// CHECK: scf.condition(%{{.*}}) %[[INPUT]], %[[BEFORE]] : i1, i32
 // CHECK: } do {
 // CHECK: ^bb0(%[[FLAG:.*]]: i1, %[[COUNT:.*]]: i32):
-// CHECK: %[[NEXT:.*]] = arith.subi %[[COUNT]], %{{.*}} : i32
-// CHECK: %[[SELECTED:.*]] = arith.select %[[FLAG]], %[[NEXT]], %{{.*}} : i32
+// CHECK: %[[NEXT:.*]] = arith.subi %[[COUNT]], %[[ONE]] : i32
+// CHECK: %[[SELECTED:.*]] = arith.select %[[FLAG]], %[[NEXT]], %[[ZERO]] : i32
 // CHECK: scf.yield %[[SELECTED]] : i32
 // CHECK: tt.return %[[RESULT]]#1 : i32
 
@@ -116,14 +137,26 @@ module {
 }
 
 // CHECK-LABEL: tt.func public @while_different_types
+// CHECK-SAME: (%[[BASE:[^ ,]+]]: !tt.ptr<f32>
+// CHECK-DAG: %[[ZERO:.*]] = arith.constant 0 : index
+// CHECK-DAG: %[[RANGE:.*]] = tt.make_range {end = 16 : i32, start = 0 : i32} : tensor<16xi32>
+// CHECK: %[[WIDE:.*]] = arith.extsi %[[RANGE]] : tensor<16xi32> to tensor<16xi64>
 // CHECK: %[[RESULT:.*]] = scf.while (%[[BEFORE:.*]] = %{{.*}}) : (i32) -> f32 {
 // CHECK: %[[FORWARDED:.*]] = arith.sitofp %[[BEFORE]] : i32 to f32
 // CHECK: scf.condition(%{{.*}}) %[[FORWARDED]] : f32
 // CHECK: } do {
 // CHECK: ^bb0(%[[AFTER:.*]]: f32):
-// CHECK: scf.for {{.*}} iter_args({{.*}}) -> (i32)
-// CHECK: tt.load
-// CHECK: tt.store
+// CHECK: scf.for {{.*}} iter_args(%[[DELTA:[^ ]+]] = %[[ZERO]]) -> (index)
+// CHECK: %[[BASES:.*]] = tt.splat %[[BASE]] : !tt.ptr<f32> -> tensor<16x!tt.ptr<f32>>
+// CHECK: %[[SHIFT:.*]] = arith.index_cast %[[DELTA]] : index to i64
+// CHECK: %[[SPLAT:.*]] = tt.splat %[[SHIFT]] : i64 -> tensor<16xi64>
+// CHECK: %[[OFFSETS:.*]] = arith.addi %[[WIDE]], %[[SPLAT]] : tensor<16xi64>
+// CHECK: %[[PTR:.*]] = tt.addptr %[[BASES]], %[[OFFSETS]] : tensor<16x!tt.ptr<f32>>, tensor<16xi64>
+// CHECK: %[[VALUE:.*]] = tt.load %[[PTR]]
+// CHECK: tt.store %[[PTR]], %[[VALUE]]
+// CHECK: %[[STEP:.*]] = arith.constant 16 : index
+// CHECK: %[[ADVANCED:.*]] = arith.addi %[[DELTA]], %[[STEP]] : index
+// CHECK: scf.yield %[[ADVANCED]] : index
 // CHECK: %[[INTEGER:.*]] = arith.fptosi %[[AFTER]] : f32 to i32
 // CHECK: %[[NEXT:.*]] = arith.subi %[[INTEGER]], %{{.*}} : i32
 // CHECK: scf.yield %[[NEXT]] : i32

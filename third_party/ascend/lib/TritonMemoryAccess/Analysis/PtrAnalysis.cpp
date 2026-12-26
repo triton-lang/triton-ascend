@@ -21,7 +21,9 @@
  */
 
 #include "TritonMemoryAccess/Analysis/PtrAnalysis.h"
+#include "TritonMemoryAccess/Utils/BlockPointer.h"
 #include "TritonMemoryAccess/Utils/PtrAnalysisUtils.h"
+#include "bishengir/Dialect/Scope/IR/Scope.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
@@ -295,8 +297,8 @@ FailureOr<PtrInfo> PtrAnalysis::parseOperation(Value value) {
   }
   // Block pointers derive coordinates and strides from their descriptors.
   if (block) {
-    if (auto op = value.getDefiningOp<triton::MakeTensorPtrOp>())
-      return parseMakeTensorPtr(op);
+    if (auto make = BlockPointerOperands::get(value))
+      return parseMakeTensorPtr(*make);
     if (auto op = value.getDefiningOp<triton::AdvanceOp>())
       return parseAdvance(op);
     return failure();
@@ -670,10 +672,27 @@ FailureOr<PtrInfo> PtrAnalysis::parseTensorCast(tensor::CastOp op) {
   return PtrInfo(std::move(info));
 }
 
+namespace {
+bool isNumericCarrier(Value value);
+SmallVector<AxisInfo> analyzeAxes(Value value, PtrAnalysis &analysis);
+bool joinAxes(SmallVectorImpl<AxisInfo> &current, ArrayRef<AxisInfo> incoming);
+PtrInfo carrierInfo(Value value, ArrayRef<AxisInfo> axes, OpBuilder &builder);
+} // namespace
+
 FailureOr<PtrInfo> PtrAnalysis::parseSelect(arith::SelectOp op) {
   // A scalar pointer selection can serve directly as the resulting base.
   if (isa<triton::PointerType>(op.getType()))
     return buildPointerInfo(op.getResult(), builder);
+
+  // A scalar predicate selects a whole tensor, just like scf.if. Keep
+  // shared constant strides and sample only axes proved on both paths.
+  if (op.getTrueValue() != op.getFalseValue() &&
+      op.getCondition().getType().isInteger(1) &&
+      isNumericCarrier(op.getResult())) {
+    auto axes = analyzeAxes(op.getTrueValue(), *this);
+    joinAxes(axes, analyzeAxes(op.getFalseValue(), *this));
+    return carrierInfo(op.getResult(), axes, builder);
+  }
 
   // Obtain both branch results before combining their offset facts.
   auto lhsInfo = analyze(op.getTrueValue());
@@ -1094,9 +1113,10 @@ FailureOr<PtrInfo> PtrAnalysis::parseBitcast(triton::BitcastOp op) {
 }
 
 // Block pointer rules.
-FailureOr<PtrInfo> PtrAnalysis::parseMakeTensorPtr(triton::MakeTensorPtrOp op) {
+FailureOr<PtrInfo>
+PtrAnalysis::parseMakeTensorPtr(const BlockPointerOperands &op) {
   // Start from an ordinary scalar pointer with an index-typed base offset.
-  auto baseInfo = analyze(op.getBase());
+  auto baseInfo = analyze(op.base);
   if (failed(baseInfo))
     return failure();
   if (baseInfo->block || !baseInfo->offsets.valueType.isIndex())
@@ -1104,7 +1124,7 @@ FailureOr<PtrInfo> PtrAnalysis::parseMakeTensorPtr(triton::MakeTensorPtrOp op) {
 
   // Resolve each starting coordinate to its uniform index origin.
   SmallVector<OpFoldResult> coordinates;
-  for (Value coordinate : op.getOffsets()) {
+  for (Value coordinate : op.offsets) {
     auto sourceInfo = analyze(coordinate);
     if (failed(sourceInfo))
       return failure();
@@ -1114,7 +1134,7 @@ FailureOr<PtrInfo> PtrAnalysis::parseMakeTensorPtr(triton::MakeTensorPtrOp op) {
   }
 
   // Combine the base, coordinates and strides into the block descriptor.
-  builder.setInsertionPoint(op);
+  builder.setInsertionPoint(op.make);
   return makeBlockInfo(op, *baseInfo, coordinates, builder);
 }
 
@@ -1363,7 +1383,8 @@ bool PtrAnalysis::isControlFlowValue(Value value) {
     return false;
   if (auto arg = dyn_cast<BlockArgument>(value))
     return isa<scf::ForOp, scf::WhileOp>(arg.getOwner()->getParentOp());
-  return isa<scf::ForOp, scf::WhileOp, scf::IfOp>(value.getDefiningOp());
+  return isa<scf::ForOp, scf::WhileOp, scf::IfOp, scope::ScopeOp>(
+      value.getDefiningOp());
 }
 
 FailureOr<PtrInfo> PtrAnalysis::parseControlFlow(Value value) {
@@ -1374,6 +1395,23 @@ FailureOr<PtrInfo> PtrAnalysis::parseControlFlow(Value value) {
     return parseFor(value, loop);
   if (auto loop = dyn_cast<scf::WhileOp>(op))
     return parseWhile(value, loop);
+  if (auto scopeOp = dyn_cast<scope::ScopeOp>(op)) {
+    Region &region = scopeOp.getBodyRegion();
+    if (!region.hasOneBlock())
+      return failure();
+    auto ret = dyn_cast<scope::ReturnOp>(region.front().getTerminator());
+    unsigned index = cast<OpResult>(value).getResultNumber();
+    if (!ret || index >= ret.getNumOperands())
+      return failure();
+    // A scope exports the axis classification. Keep its numerical stride
+    // on the scope result, as for a carried descriptor field. Do not turn
+    // a masked lane access into a wider transfer across a core boundary.
+    auto axes = analyzeAxes(ret.getOperand(index), *this);
+    for (auto &axis : axes)
+      if (axis.kind == AxisKind::Structured)
+        axis.stride = {};
+    return carrierInfo(value, axes, builder);
+  }
   return parseIf(cast<OpResult>(value), cast<scf::IfOp>(op));
 }
 

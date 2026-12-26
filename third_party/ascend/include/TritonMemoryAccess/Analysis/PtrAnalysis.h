@@ -135,7 +135,7 @@ private:
 
   FailureOr<PtrInfo> parseAddPtr(triton::AddPtrOp op);
   FailureOr<PtrInfo> parseBitcast(triton::BitcastOp op);
-  FailureOr<PtrInfo> parseMakeTensorPtr(triton::MakeTensorPtrOp op);
+  FailureOr<PtrInfo> parseMakeTensorPtr(const BlockPointerOperands &op);
   FailureOr<PtrInfo> parseAdvance(triton::AdvanceOp op);
 
   OpBuilder &builder;

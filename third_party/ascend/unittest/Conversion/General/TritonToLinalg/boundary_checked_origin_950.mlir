@@ -264,12 +264,10 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
 
 // -----
 
-// Model the completed CFO handoff: a selected scalar coordinate feeds a
-// marked descriptor rebuild. The marker keeps this SCF-derived view on the
-// original path even though its immediate producer is MakeTensorPtr.
+// A pointer selected by control flow retains its effective coordinate.
+// The checked tile uses the same leading displacement in GM and UB.
 // CHECK-LABEL: func.func @scf_descriptor_rebuild_fallback
-// CHECK: %[[COORD:.*]] = {{arith.select|scf.if}}
-// CHECK: %[[ORIGIN:.*]] = arith.index_cast %[[COORD]] : i32 to index
+// CHECK: %[[ORIGIN:.*]] = {{arith.select|scf.if}}
 // CHECK: %[[VIEW:.*]] = memref.reinterpret_cast {{.*}} to offset: [%[[ORIGIN]]], sizes: [8], strides: [1]
 // CHECK: %[[GM:.*]] = memref.subview %[[VIEW]][%[[START:.*]]] [%[[COUNT:.*]]] [1]
 // CHECK: %[[UB:.*]] = memref.subview %{{.*}}[%[[START]]] [%[[COUNT]]] [1]
@@ -279,12 +277,13 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
     %zero = arith.constant 0 : i32
     %one = arith.constant 1 : i64
     %eight = arith.constant 8 : i64
-    %row = scf.if %cond -> (i32) {
-      scf.yield %left : i32
+    %p = scf.if %cond -> !tt.ptr<tensor<8xf32>> {
+      %a = tt.make_tensor_ptr %src, [%rows], [%one], [%left] {order = array<i32: 0>} : <tensor<8xf32>>
+      scf.yield %a : !tt.ptr<tensor<8xf32>>
     } else {
-      scf.yield %right : i32
+      %b = tt.make_tensor_ptr %src, [%rows], [%one], [%right] {order = array<i32: 0>} : <tensor<8xf32>>
+      scf.yield %b : !tt.ptr<tensor<8xf32>>
     }
-    %p = tt.make_tensor_ptr %src, [%rows], [%one], [%row] {order = array<i32: 0>, PointerDescriptorRebuild} : <tensor<8xf32>>
     %q = tt.make_tensor_ptr %dst, [%eight], [%one], [%zero] {order = array<i32: 0>} : <tensor<8xf32>>
     %v = tt.load %p {boundaryCheck = array<i32: 0>, padding = 1 : i32} : !tt.ptr<tensor<8xf32>>
     tt.store %q, %v : !tt.ptr<tensor<8xf32>>

@@ -682,10 +682,10 @@ TEST(PtrAnalysis, IntegerSelectKeepsExactValuesAndSimpleUniformFacts) {
     ASSERT_TRUE(succeeded(result));
     auto &state = result->offsets;
     EXPECT_EQ(cast<Value>(state.fullOffsets), selects[k].getResult());
-    EXPECT_EQ(state.axes[0].kind, k == 1   ? AxisKind::Structured
+    EXPECT_EQ(state.axes[0].kind, k <= 1   ? AxisKind::Structured
                                   : k == 3 ? AxisKind::Invariant
                                            : AxisKind::Unknown);
-    if (k == 0 || k == 2) {
+    if (k == 2) {
       EXPECT_FALSE(state.scalarOffset);
       EXPECT_TRUE(state.axes[0].subAxes.empty());
     }
@@ -702,7 +702,7 @@ TEST(PtrAnalysis, IntegerSelectKeepsExactValuesAndSimpleUniformFacts) {
                            : k == 2 ? (lane % 2 ? lane : 3 - lane)
                                     : (condition ? 3 : 7);
         EXPECT_EQ((*actual)[lane], llvm::APInt(64, expected));
-        if (k == 1 || k == 3) {
+        if (k != 2) {
           auto c = evaluate(state.scalarOffset, env),
                s = evaluate(state.axes[0].stride, env);
           ASSERT_TRUE(c);

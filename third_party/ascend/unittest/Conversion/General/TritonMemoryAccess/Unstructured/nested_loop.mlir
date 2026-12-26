@@ -1,8 +1,8 @@
-// RUN: triton-opt --triton-control-flow-opt --triton-memory-access --split-input-file %s | FileCheck %s --implicit-check-not='scf.{{(for|while|condition|yield).*}}!tt.ptr'
+// RUN: triton-opt --triton-control-flow-opt --triton-decompose-pointers --triton-memory-access --split-input-file %s | FileCheck %s --implicit-check-not='scf.{{(for|while|condition|yield).*}}!tt.ptr'
 
 // CHECK-LABEL: tt.func public @test_kernel(
-// CHECK: scf.for {{.*}} -> (tensor<128xi32>, i32, tensor<128xi32>)
-// CHECK: scf.for {{.*}} -> (i32, tensor<128xi32>, index)
+// CHECK: scf.for {{.*}} -> (tensor<128xi32>, index, index)
+// CHECK: scf.for {{.*}} -> (index, index, index)
 // CHECK: %[[MASK:.*]] = arith.cmpi {{.*}} : tensor<128xi32>
 // CHECK: scf.for
 // CHECK: %[[P:.*]] = tensor.extract %[[MASK]]
@@ -13,8 +13,8 @@
 // CHECK: memref.load
 // CHECK: %[[SUM:.*]] = arith.addi {{.*}} : tensor<128xi32>
 // CHECK: {{(memref.store|bufferization.materialize_in_destination)}}
-// CHECK: scf.yield {{.*}} : i32, tensor<128xi32>, index
-// CHECK: scf.yield {{.*}} : tensor<128xi32>, i32, tensor<128xi32>
+// CHECK: scf.yield {{.*}} : index, index, index
+// CHECK: scf.yield {{.*}} : tensor<128xi32>, index, index
 // CHECK: tt.return
 tt.func public @test_kernel(%arg0: !tt.ptr<i32> {tt.divisibility = 16 : i32}, %arg1: !tt.ptr<i32> {tt.divisibility = 16 : i32}, %arg2: !tt.ptr<i32> {tt.divisibility = 16 : i32}, %arg3: !tt.ptr<i32> {tt.divisibility = 16 : i32}) attributes {noinline = false} {
   %c3_i32 = arith.constant 3 : i32

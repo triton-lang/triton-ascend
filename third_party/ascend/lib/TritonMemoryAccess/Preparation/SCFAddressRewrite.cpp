@@ -21,7 +21,6 @@
  */
 
 #include "SCFAddressRewrite.h"
-#include "TritonControlFlowOpt/ControlFlowRewrite.h"
 #include "TritonMemoryAccess/Analysis/PtrAnalysis.h"
 #include "TritonMemoryAccess/Utils/PtrAnalysisUtils.h"
 #include "Utils/Utils.h"
@@ -93,13 +92,9 @@ void carryScalarPointerOffsets(LoopLikeOpInterface loop, IRRewriter &rewriter) {
   if (whileOp &&
       !llvm::equal(whileOp.getOperandTypes(), whileOp.getResultTypes()))
     return;
-  auto owned = loop->getAttrOfType<DenseI32ArrayAttr>(
-      controlflow::kPointerDescriptorBoundaryAttr);
   for (unsigned i = 0; i < loop.getInits().size(); ++i) {
     Value initial = loop.getInits()[i];
-    if (!isScalarPointer(initial.getType()) ||
-        (owned &&
-         llvm::is_contained(owned.asArrayRef(), static_cast<int32_t>(i))))
+    if (!isScalarPointer(initial.getType()))
       continue;
     BlockArgument before = loop.getRegionIterArgs()[i];
     BlockArgument after = whileOp ? whileOp.getAfterArguments()[i] : before;
@@ -195,7 +190,7 @@ struct PointerSlot {
 // Prove that the remaining descriptor fields are invariant before retaining
 // that compact representation. Block coordinates can exceed i32 after advance;
 // only a completely invariant block descriptor can reuse its original value.
-// Changing block descriptors are decomposed by the preceding CFO pass.
+// Changing block descriptors are decomposed during pointer preparation.
 bool preservesLayout(const ptr::ChangeInfo &changes, bool block) {
   if (changes.base)
     return false;
@@ -525,15 +520,6 @@ void rebuildAddressLoop(LoopLikeOpInterface loop, ArrayRef<Slot> slots,
         });
   }
   replacement->setAttrs(loop->getAttrs());
-  if (auto marker = loop->getAttrOfType<DenseI32ArrayAttr>(
-          controlflow::kPointerDescriptorBoundaryAttr)) {
-    SmallVector<int32_t> mapped;
-    for (int32_t index : marker.asArrayRef())
-      if (indices[index] >= 0)
-        mapped.push_back(indices[index]);
-    replacement->setAttr(controlflow::kPointerDescriptorBoundaryAttr,
-                         rewriter.getDenseI32ArrayAttr(mapped));
-  }
   rewriter.setInsertionPointAfter(replacement);
   SmallVector<Value> results(loop->getNumResults());
   for (auto [index, mapped] : llvm::enumerate(indices))
@@ -612,8 +598,8 @@ LogicalResult rewritePointerLoop(LoopLikeOpInterface loop, IRRewriter &rewriter,
       auto yielded = analysis.analyze(loop.getYieldedValues()[slot.index]);
       if (failed(yielded) || !yielded->hasScalarBase() || yielded->block ||
           yielded->base != slot.layout.base)
-        return loop.emitError(
-            "pointer backedge requires CFO descriptor decomposition");
+        return loop.emitError("pointer backedge requires pointer decomposition "
+                              "before memory optimization");
       rewriter.setInsertionPoint(whileOp ? whileOp.getYieldOp().getOperation()
                                          : forOp.getBody()->getTerminator());
       slot.yielded = pointerFields(*yielded, rewriter, loop.getLoc());
@@ -622,8 +608,8 @@ LogicalResult rewritePointerLoop(LoopLikeOpInterface loop, IRRewriter &rewriter,
             analysis.analyze(whileOp.getConditionOp().getArgs()[slot.index]);
         if (failed(condition) || !condition->hasScalarBase() ||
             condition->block || condition->base != slot.layout.base)
-          return loop.emitError(
-              "pointer condition requires CFO descriptor decomposition");
+          return loop.emitError("pointer condition requires pointer "
+                                "decomposition before memory optimization");
         rewriter.setInsertionPoint(whileOp.getConditionOp());
         slot.condition = pointerFields(*condition, rewriter, loop.getLoc());
       }
@@ -648,15 +634,11 @@ LogicalResult rewriteOffsetLoop(LoopLikeOpInterface loop,
   SmallVector<OffsetSlot, 0> slots;
   {
     ptr::PtrAnalysis analysis(rewriter);
-    auto owned = loop->getAttrOfType<DenseI32ArrayAttr>(
-        controlflow::kPointerDescriptorBoundaryAttr);
     for (auto [index, init] : llvm::enumerate(loop.getInits())) {
       auto type = dyn_cast<RankedTensorType>(init.getType());
       if (!type || !type.hasStaticShape() ||
           !isa<IntegerType>(type.getElementType()) ||
-          type.getElementType().isInteger(1) ||
-          (owned &&
-           llvm::is_contained(owned.asArrayRef(), static_cast<int32_t>(index))))
+          type.getElementType().isInteger(1))
         continue;
       if (!isLoopCarriedValueUsedWithCondition(loop, index, [](OpOperand *use) {
             auto *user = use->getOwner();

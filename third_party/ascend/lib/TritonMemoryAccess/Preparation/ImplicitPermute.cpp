@@ -28,6 +28,7 @@
 #include "TritonMemoryAccess/Utils/PtrAnalysisUtils.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Arith/Utils/Utils.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/PatternMatch.h"
@@ -393,6 +394,32 @@ static SmallVector<int32_t> permuteBoundary(ArrayRef<int32_t> checks,
   return result;
 }
 
+// A loop-carried origin advances an invariant tile in its original layout.
+// Keep this recurrence intact. Permuting it can introduce a transpose and
+// short, unaligned row copies on every iteration.
+static bool hasLoopCarriedOrigin(Value pointer) {
+  auto add = pointer.getDefiningOp<AddPtrOp>();
+  if (!add)
+    return false;
+  auto sum = add.getOffset().getDefiningOp<arith::AddIOp>();
+  if (!sum)
+    return false;
+  return llvm::any_of(sum.getOperands(), [](Value component) {
+    auto splat = component.getDefiningOp<SplatOp>();
+    if (!splat)
+      return false;
+    auto cast = splat.getSrc().getDefiningOp<arith::IndexCastOp>();
+    if (!cast)
+      return false;
+    auto arg = dyn_cast<BlockArgument>(cast.getIn());
+    if (!arg || !arg.getType().isIndex())
+      return false;
+    Operation *owner = arg.getOwner()->getParentOp();
+    return isa<scf::WhileOp>(owner) ||
+           (isa<scf::ForOp>(owner) && arg.getArgNumber() != 0);
+  });
+}
+
 template <typename Op>
 LogicalResult permuteAccess(Op op, PatternRewriter &rw,
                             bool compileOn91095 = false, bool hasDot = false,
@@ -404,6 +431,8 @@ LogicalResult permuteAccess(Op op, PatternRewriter &rw,
     if (!canPermuteAtomicPointer(op.getPtr()))
       return failure();
   Value source = op.getPtr();
+  if (hasLoopCarriedOrigin(source))
+    return failure();
   auto advance = source.template getDefiningOp<AdvanceOp>();
   if (advance) {
     source = advance.getPtr();

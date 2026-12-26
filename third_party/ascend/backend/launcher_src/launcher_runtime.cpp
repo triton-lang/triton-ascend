@@ -83,6 +83,10 @@ struct Invocation {
                       sizeof(uint32_t));
     }
   }
+  uint64_t workspaceBlocks() const {
+    return plan->spec.flags & TRITON_NPU_L1_PAIRS ? grid.physicalBlocks
+                                                  : grid.logicalBlocks;
+  }
   char *data() { return large.empty() ? small.data() : large.data(); }
   template <typename T> void put(size_t offset, const T &value) {
     if (offset != ArgLayout::absent)
@@ -154,7 +158,7 @@ static cann_error execute(Invocation &call) {
   // A framework retry needs fresh allocations on the same stream.
   if (spec.workspace_size && !workspace.owner)
     workspace =
-        allocate(checkedMultiply(spec.workspace_size, call.grid.logicalBlocks),
+        allocate(checkedMultiply(spec.workspace_size, call.workspaceBlocks()),
                  call.stream);
   if ((spec.flags & TRITON_NPU_GRID_WARNING) &&
       call.grid.logicalBlocks > spec.physical_blocks &&
@@ -234,7 +238,7 @@ static int enqueue(std::shared_ptr<Invocation> call) {
   // Allocate on the submitting thread while its graph capture pool is active.
   if (spec.workspace_size)
     call->workspace =
-        allocate(checkedMultiply(spec.workspace_size, call->grid.logicalBlocks),
+        allocate(checkedMultiply(spec.workspace_size, call->workspaceBlocks()),
                  call->stream);
   if (spec.ordered_locks || spec.unordered_locks)
     call->lock = allocate(prepareLocks(spec, call->grid.physicalBlocks).bytes,
@@ -287,15 +291,18 @@ struct TritonNpuLaunchPlan {
 
 using namespace triton::ascend;
 
-extern "C" TritonNpuLaunchPlan *
-triton_npu_create_plan_v1(const TritonNpuLaunchSpecV1 *spec,
-                          const TritonNpuArgTypeV1 *types, size_t count,
-                          char *error, size_t errorSize) {
+static TritonNpuLaunchPlan *createPlan(const TritonNpuLaunchSpecV1 *spec,
+                                       const TritonNpuArgTypeV1 *types,
+                                       size_t count, char *error,
+                                       size_t errorSize, bool guarded) {
   setError(error, errorSize, "");
   try {
     if (!spec)
       throw std::invalid_argument("missing launcher spec");
     validateSpec(*spec);
+    if (bool(spec->flags & TRITON_NPU_L1_PAIRS) != guarded)
+      throw std::invalid_argument(
+          "L1 staging requires a per-kernel guarded export");
 #ifndef TRITON_LAUNCHER_DEVICE_PRINT
     if (spec->flags & TRITON_NPU_DEVICE_PRINT)
       throw std::invalid_argument(
@@ -309,6 +316,22 @@ triton_npu_create_plan_v1(const TritonNpuLaunchSpecV1 *spec,
     setError(error, errorSize, "unknown launcher plan creation error");
   }
   return nullptr;
+}
+
+extern "C" TritonNpuLaunchPlan *
+triton_npu_create_plan_v1(const TritonNpuLaunchSpecV1 *spec,
+                          const TritonNpuArgTypeV1 *types, size_t count,
+                          char *error, size_t errorSize) {
+  return createPlan(spec, types, count, error, errorSize, false);
+}
+
+// This entry belongs to the per-kernel adapter which validates every
+// submission.
+extern "C" TritonNpuLaunchPlan *
+triton_npu_create_guarded_l1_plan(const TritonNpuLaunchSpecV1 *spec,
+                                  const TritonNpuArgTypeV1 *types, size_t count,
+                                  char *error, size_t errorSize) {
+  return createPlan(spec, types, count, error, errorSize, true);
 }
 
 extern "C" uint32_t triton_npu_program_grid_contract_version(void) { return 3; }

@@ -140,6 +140,7 @@ add_triton_plugin(TritonAscend
   MLIRBytecodeWriter
   MLIRParser
   TritonToGraph
+  L1SoftwarePrefetchCommon
   TritonToLinalg
   BiShengIRScopeDialect
   BiShengIRHIVMDialect

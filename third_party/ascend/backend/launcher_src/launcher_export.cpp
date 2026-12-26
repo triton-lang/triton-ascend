@@ -25,6 +25,9 @@
 #include "launcher_export_config.h"
 #include <Python.h>
 #include <cstdio>
+#ifdef TRITON_L1_GUARDED_EXPORT
+#include "launcher_l1.h"
+#endif
 
 namespace {
 struct Adapter {
@@ -34,8 +37,13 @@ struct Adapter {
   TritonNpuLaunchPlan *plan;
   Adapter() {
     void *runtime = triton::ascend::openRuntime(TRITON_EXPORT_RUNTIME_PATH);
+#ifdef TRITON_L1_GUARDED_EXPORT
+    constexpr auto createName = "triton_npu_create_guarded_l1_plan";
+#else
+    constexpr auto createName = "triton_npu_create_plan_v1";
+#endif
     auto create = triton::ascend::resolve<decltype(&triton_npu_create_plan_v1)>(
-        runtime, "triton_npu_create_plan_v1");
+        runtime, createName);
     launch = triton::ascend::resolve<decltype(launch)>(runtime,
                                                        "triton_npu_launch_v1");
     destroy = triton::ascend::resolve<decltype(destroy)>(
@@ -61,6 +69,10 @@ extern "C" void triton_launch_kernel(const char *name, void *function,
                                      const int *kinds, const void *const *args,
                                      const size_t *sizes, int num_args) {
   try {
+#ifdef TRITON_L1_GUARDED_EXPORT
+    if (!split_c(gridX, gridY, gridZ, args, sizes, num_args))
+      return;
+#endif
     auto &adapter = getAdapter();
     if (num_args < 0)
       throw std::invalid_argument("negative kernel argument count");
@@ -96,11 +108,34 @@ PyMODINIT_FUNC PyInit___triton_launcher() {
       Py_DECREF(native);
       return nullptr;
     }
+#ifdef TRITON_L1_GUARDED_EXPORT
+    static PyMethodDef entries[] = {
+        {"launch", reinterpret_cast<PyCFunction>(split_python<true, true>),
+         METH_FASTCALL, nullptr},
+        {"validate_launch",
+         reinterpret_cast<PyCFunction>(split_python<false, false>),
+         METH_FASTCALL, nullptr},
+        {"validate_submission",
+         reinterpret_cast<PyCFunction>(split_python<false, true>),
+         METH_FASTCALL, nullptr},
+    };
+    for (auto &entry : entries) {
+      PyObject *method = PyCFunction_New(&entry, native);
+      if (!method || PyModule_AddObject(module, entry.ml_name, method) < 0) {
+        Py_XDECREF(method);
+        Py_DECREF(native);
+        Py_DECREF(module);
+        return nullptr;
+      }
+    }
+    Py_DECREF(native);
+#else
     if (PyModule_AddObject(module, "launch", native) < 0) {
       Py_DECREF(native);
       Py_DECREF(module);
       return nullptr;
     }
+#endif
     return module;
   } catch (const std::exception &error) {
     PyErr_SetString(PyExc_RuntimeError, error.what());

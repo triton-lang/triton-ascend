@@ -552,7 +552,7 @@ def _publish_artifacts(cache, stage, group, manifest=None):
     from triton.runtime.cache import FileCacheManager
     directory = Path(cache.cache_dir).resolve()
     flat = {name: str(directory / name) for name in group}
-    metadata_name, = (name for name in group if name.endswith('.json'))
+    metadata_name, = (name for name in group if name.endswith('.json') and not name.startswith('__aux_'))
     writer = FileCacheManager(str(stage))
     writer.put_group(metadata_name, flat)
     if manifest is not None:

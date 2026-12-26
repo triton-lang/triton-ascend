@@ -100,6 +100,50 @@ from triton.backends.compiler import (
 from triton.runtime.cache import get_dump_manager
 
 
+def _read_program_split_result(path: Path, metadata: dict) -> None:
+    """Accept only the result belonging to the binary just produced."""
+    try:
+        result = json.loads(path.read_text())
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"missing or invalid program-split result: {path}") from exc
+    from copy import deepcopy
+    from triton.backends.ascend.l1_launch_contract import SCHEMA_VERSION, validate_compile_result, validate_profitability
+    validate_compile_result(result, metadata)
+    validate_profitability(result.get("profitability"))
+    # Install only validated facts; a failure must leave metadata untouched.
+    for key in list(metadata):
+        if key.startswith("l1_program_split_"):
+            del metadata[key]
+    if "runtime_dispatch" in result:
+        metadata["l1_program_split_dispatch_request"] = deepcopy(result["runtime_dispatch"])
+    metadata["l1_program_split_profitability"] = deepcopy(result["profitability"])
+    metadata["l1_program_split_schema"] = SCHEMA_VERSION
+    metadata["l1_program_split_kind"] = result["kind"]
+    if result["kind"] == "ordinary":
+        metadata["l1_program_split_reason"] = result["reason"]
+    else:
+        metadata["l1_program_split_runtime_contract"] = deepcopy({k: result[k] for k in ("launch", "guard")})
+
+
+def _attach_program_split_failure(e):
+    """Preserve compiler facts on a failed attempt without inventing a binary."""
+    from triton.backends.ascend.l1_launch_contract import validate_profitability
+    lines = (e.stderr or b"").decode(errors="replace").splitlines()
+    prefix = "[program-split-profitability] "
+    records = [line[len(prefix):] for line in lines if line.startswith(prefix)]
+    if len(records) == 1:
+        try:
+            facts = json.loads(records[0])
+            facts.pop("function", None)
+            validate_profitability(facts)
+        except (ValueError, RuntimeError, AttributeError, TypeError):
+            pass  # Malformed evidence must not hide the compiler error.
+        else:
+            e.l1_program_split_profitability = facts
+            e.l1_program_split_filtered = (facts["decision"] == "filtered"
+                                           and "[program-split] filtered: compute_score_below_40" in lines)
+
+
 # TODO: materialize the concrete min shape
 def min_dot_size(target: GPUTarget):
     return lambda lhsType, rhsType: (1, 1, 1)
@@ -306,7 +350,10 @@ def _with_debug_line(npubin_stage, options, jit_fn=None):
         artifact = npubin_stage(src, metadata)
         if isinstance(artifact, BatchDecline):
             return artifact
-        return rewrite_debug_line(artifact, metadata=metadata, options=options, jit_fn=jit_fn)
+        artifact = rewrite_debug_line(artifact, metadata=metadata, options=options, jit_fn=jit_fn)
+        if "l1_dispatch" in metadata:
+            metadata["l1_dispatch"]["l1_binary_sha256"] = hashlib.sha256(artifact).hexdigest()
+        return artifact
 
     return stage
 
@@ -644,6 +691,9 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=True):
         if _load_val is not None:
             ascend.passes.ttir.set_buffer_count(mod, "LOAD", _load_val)
 
+        if opt.enable_l1_staging and _is_a5_target_arch(opt.target_arch):
+            ascend.passes.ttir.add_l1_prefetch_attach_noalias(pm, 0)
+
         enable_outer_main_loop = metadata.get("enable_outer_main_loop", False)
         if enable_outer_main_loop:
             ascend.passes.ttir.set_enable_outer_main_loop(mod)
@@ -855,7 +905,8 @@ def _parse_ttir_metadata(ttir: str, metadata: dict):
 
 def get_common_bishengir_compile_options(metadata):
     bishengir_target = metadata['target'].arch
-    if _is_a5_target_arch(bishengir_target):
+    # The split sidecar binds its launch contract to the exact compiler target.
+    if _is_a5_target_arch(bishengir_target) and not metadata.get("enable_l1_staging"):
         bishengir_target = "Ascend950"
     bishengir_target_opt = f"--target={bishengir_target}"
     return [bishengir_target_opt]
@@ -936,6 +987,8 @@ def _run_vendor_npubin(cmd, env, opt, metadata, tmpdir, bin_path, *, cv_resource
     except subprocess.CalledProcessError as error:
         if opt.debug:
             _save_npuir_debug_output(error.stdout, error.stderr, tmpdir, metadata["hash"])
+        if getattr(opt, "enable_l1_staging", False) and _is_a5_target_arch(opt.target_arch):
+            _attach_program_split_failure(error)
         if report is not None:
             decline = classify_vendor_failure(error, report, opt, cv_resources=cv_resources)
             if decline is not None:
@@ -1015,6 +1068,9 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
         bin_path = os.path.join(tmpdir, bin_file_with_ext)
         callback_path = os.path.join(tmpdir, "libkernel.so")
         _compile_option_list = get_common_bishengir_compile_options(metadata)
+        staging = opt.enable_l1_staging and _is_a5_target_arch(opt.target_arch)
+        if staging:
+            _compile_option_list.append("--enable-program-split-mix=true")
         proton_metadata_path = None
         if metadata.get("proton_collection") == "perf_monitor":
             proton_metadata_path = Path(tmpdir) / "proton_metadata.json"
@@ -1228,6 +1284,10 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
         if isinstance(ret, BatchDecline):
             return ret
 
+        if staging:
+            ordinary_metadata = dict(metadata)
+            _read_program_split_result(Path(bin_file + ".program_split.json"), metadata)
+
         if proton_metadata_path is not None:
             metadata["proton_metadata"] = json.loads(proton_metadata_path.read_text(encoding="utf-8"))
 
@@ -1249,7 +1309,18 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
         if Path(callback_path).is_file():
             __load_metadata_by_callback(callback_path, metadata)
 
-        return _finish_batch_compilation(metadata, opt, npu_compiler_path, bin_path)
+        binary = _finish_batch_compilation(metadata, opt, npu_compiler_path, bin_path)
+        dispatch_request = metadata.pop("l1_program_split_dispatch_request", None)
+        if dispatch_request is not None and not isinstance(binary, BatchDecline):
+            ordinary_path = Path(tmpdir) / dispatch_request["ordinary_binary"]
+            if not ordinary_path.is_file():
+                raise RuntimeError("compiler promised a missing ordinary companion")
+            callback = ordinary_path.with_name("libkernel.so")
+            if callback.is_file():
+                __load_metadata_by_callback(str(callback), ordinary_metadata)
+            from .l1_dispatch import prepare_companion
+            prepare_companion(metadata, ordinary_metadata, ordinary_path.read_bytes(), binary)
+        return binary
 
 
 def linalg_to_bin_enable_npu_compile_A2_A3(linalg: str, metadata, opt):
@@ -1699,7 +1770,18 @@ class NPUOptions:
     stream: Optional[int] = field(default=None, init=False)
     use_bytecode: bool = field(default=False, init=False)
 
+    enable_l1_staging: bool = False
+    l1_pointer_args_noalias: Optional[bool] = None
+    enable_l1_program_split: Optional[bool] = None
+    enable_l1_prefetch: Optional[bool] = None
+
     def __post_init__(self, arch, rule_mask):
+        if self.enable_l1_program_split is not None:
+            raise ValueError("enable_l1_program_split was renamed to enable_l1_staging; use enable_l1_staging")
+        if self.enable_l1_prefetch is not None or os.getenv("TRITON_L1_CACHE_PASS") == "1":
+            raise ValueError("enable_l1_prefetch was removed; use enable_l1_staging")
+        if self.enable_l1_staging:
+            object.__setattr__(self, "l1_pointer_args_noalias", True)
         BatchRequest(1 if self.block_batching_factor == "auto" else self.block_batching_factor,
                      self.block_batching_axis)
         if self.block_batching_grid is not None:
@@ -1793,6 +1875,8 @@ class NPUOptions:
     def hash(self):
         key = "_".join([f"{name}-{val}" for name, val in self.__dict__.items()])
         key = "_".join([key, get_cann_version_file_hash()])
+        if self.enable_l1_staging:
+            key += hashlib.sha256(Path(__file__).with_name("l1_score_runtime.h").read_bytes()).hexdigest()
         return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
 

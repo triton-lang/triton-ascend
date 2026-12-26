@@ -25,9 +25,10 @@
 #include "TritonMemoryAccess/Analysis/MaskAnalysis.h"
 #include "TritonMemoryAccess/Analysis/PtrAnalysis.h"
 #include "TritonMemoryAccess/Utils/MemoryAccessTags.h"
+#include "TritonMemoryAccess/Utils/PtrAnalysisUtils.h"
 #include "Utils/Utils.h"
 
-#include "Dialect/TritonAscend/IR/TritonAscendDialect.h"
+#include "TritonMemoryAccess/Utils/BlockPointer.h"
 #include "TritonToGraph/GraphOptimization.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -533,9 +534,25 @@ getAddPtrStrideNumels(Operation *op, Value mask, RankedTensorType resultType,
   return numels;
 }
 
+// A reconstructed index coordinate can include negative advances. The
+// prefix template cannot skip leading lanes. Keep native make_tensor_ptr
+// dispatch unchanged, including its dynamic scalar-base stride path.
+// Higher ranks already use a full predicate instead of a prefix.
+static bool supportsRebuiltOrigin(ArrayRef<int32_t> checks, ValueRange offsets,
+                                  ValueRange advances) {
+  if (offsets.size() > 3 || offsets.empty() ||
+      !offsets.front().getType().isIndex())
+    return true;
+  return llvm::all_of(checks, [&](int32_t axis) {
+    return triton::ptr::detail::isKnownNonNegative(offsets[axis]) &&
+           (advances.empty() ||
+            triton::ptr::detail::isKnownNonNegative(advances[axis]));
+  });
+}
+
 static FailureOr<SmallVector<Value>> getBlockPtrStrideNumels(
     Operation *op, Value mask, ArrayRef<int32_t> boundaryCheck,
-    triton::MakeTensorPtrOp mtpt, RankedTensorType resultType,
+    ValueRange parentShape, RankedTensorType resultType,
     ArrayRef<Value> logicalOffsets, PatternRewriter &rewriter) {
   auto loc = op->getLoc();
   Value zero =
@@ -567,7 +584,7 @@ static FailureOr<SmallVector<Value>> getBlockPtrStrideNumels(
       }
     }
     if (hasBoundaryCheck) {
-      Value parentSize = ensureI64Scalar(mtpt.getShape()[d], loc, rewriter);
+      Value parentSize = ensureI64Scalar(parentShape[d], loc, rewriter);
       if (!parentSize)
         return failure();
       Value remaining =
@@ -613,7 +630,7 @@ static Value expandAndBroadcastForAxis(Value v, int axis,
 static Value buildBoundaryMask(Location loc, PatternRewriter &rewriter,
                                ArrayRef<int64_t> blockShape,
                                ArrayRef<int32_t> boundaryCheck,
-                               ArrayRef<Value> effectiveOffsetsI32,
+                               ArrayRef<Value> effectiveOffsets,
                                ValueRange parentShape) {
   if (boundaryCheck.empty())
     return Value();
@@ -632,10 +649,11 @@ static Value buildBoundaryMask(Location loc, PatternRewriter &rewriter,
 
     Value arange = rewriter.create<triton::MakeRangeOp>(
         loc, rangeTy32, /*start=*/0, /*end=*/static_cast<int32_t>(blockD));
-    Value offSplat = rewriter.create<triton::SplatOp>(
-        loc, rangeTy32, effectiveOffsetsI32[axis]);
-    Value idx32 = rewriter.create<arith::AddIOp>(loc, arange, offSplat);
-    Value idx64 = rewriter.create<arith::ExtSIOp>(loc, rangeTy64, idx32);
+    // Boundary predicates use the same wide coordinates as the address.
+    Value lanes = rewriter.create<arith::ExtSIOp>(loc, rangeTy64, arange);
+    Value offSplat = rewriter.create<triton::SplatOp>(loc, rangeTy64,
+                                                      effectiveOffsets[axis]);
+    Value idx64 = rewriter.create<arith::AddIOp>(loc, lanes, offSplat);
 
     Value shapeSplat =
         rewriter.create<triton::SplatOp>(loc, rangeTy64, parentShape[axis]);
@@ -813,16 +831,13 @@ static LogicalResult tryRewriteAddPtrLoad(triton::LoadOp op,
   return success();
 }
 
-// Block-ptr path: tt.load(tt.make_tensor_ptr ...) or tt.load(tt.advance ...).
-// Unlike the AddPtr path this does NOT use PtrAnalysis -- strides come
-// directly from mtpt.getStrides() / order from mtpt.getOrder() -- so we
-// can decide everything before touching IR and just return failure() if
-// we don't want to rewrite.
-static LogicalResult tryRewriteBlockPtrLoad(triton::LoadOp op,
-                                            triton::MakeTensorPtrOp mtpt,
-                                            triton::AdvanceOp advance,
-                                            RankedTensorType resultType,
-                                            PatternRewriter &rewriter) {
+// The block descriptor supplies strides and order directly, so the load
+// can be matched before creating any IR.
+static LogicalResult
+tryRewriteBlockPtrLoad(triton::LoadOp op,
+                       const triton::ptr::BlockPointerOperands &block,
+                       triton::AdvanceOp advance, RankedTensorType resultType,
+                       PatternRewriter &rewriter) {
   auto loc = op.getLoc();
   auto i64Ty = rewriter.getIntegerType(64);
   ArrayRef<int64_t> shape = resultType.getShape();
@@ -832,7 +847,7 @@ static LogicalResult tryRewriteBlockPtrLoad(triton::LoadOp op,
   //      i.e. innermost (fastest-changing) is the last dim of the tensor.
   //      ImplicitPermute handles permuted layouts via tt.trans, so we
   //      leave anything non-canonical alone.
-  auto order = mtpt.getOrder();
+  auto order = block.order.asArrayRef();
   if (static_cast<int64_t>(order.size()) != rank)
     return failure();
   for (int64_t i = 0; i < rank; ++i) {
@@ -842,7 +857,7 @@ static LogicalResult tryRewriteBlockPtrLoad(triton::LoadOp op,
   }
 
   // ---- stride check ----
-  auto strides = mtpt.getStrides();
+  auto strides = block.strides;
   if (strides.empty() || static_cast<int64_t>(strides.size()) != rank)
     return failure();
   // Stride dispatch: strided DMA on the MTE engine only supports power-of-two
@@ -865,11 +880,13 @@ static LogicalResult tryRewriteBlockPtrLoad(triton::LoadOp op,
 
   // ---- Compute per-axis effective base offsets: mtpt.offsets[d] +
   // (advance.offsets[d] if present)
-  ValueRange mtptOffsets = mtpt.getOffsets();
+  ValueRange mtptOffsets = block.offsets;
   ValueRange advOffsets = advance ? advance.getOffsets() : ValueRange{};
   if (static_cast<int64_t>(mtptOffsets.size()) != rank)
     return failure();
   if (advance && static_cast<int64_t>(advOffsets.size()) != rank)
+    return failure();
+  if (!supportsRebuiltOrigin(op.getBoundaryCheck(), mtptOffsets, advOffsets))
     return failure();
 
   // ---- All checks passed: from here on IR mutation is committed. ----
@@ -881,12 +898,12 @@ static LogicalResult tryRewriteBlockPtrLoad(triton::LoadOp op,
   // walking the scalar AddPtr chain here we (a) fold its scalar offsets into
   // `scalarBaseAdj` and (b) recover the original underlying `!tt.ptr<T>` to
   // use as our src.
-  Value src = mtpt.getBase();
+  Value src = block.base;
   Value scalarBaseAdj =
       rewriter.create<arith::ConstantOp>(loc, rewriter.getI64IntegerAttr(0));
   while (auto addptr = src.getDefiningOp<triton::AddPtrOp>()) {
     // Only unwrap scalar AddPtr chains -- tensor-of-ptrs AddPtrs are not
-    // expected here (mtpt.getBase() is always a scalar ptr).
+    // expected here (block.base is always a scalar ptr).
     if (isa<RankedTensorType>(addptr.getPtr().getType()))
       break;
     Value off = addptr.getOffset();
@@ -929,7 +946,7 @@ static LogicalResult tryRewriteBlockPtrLoad(triton::LoadOp op,
   if (resultType.getRank() >= 1 && resultType.getRank() <= 3 &&
       resultType.hasStaticShape()) {
     FailureOr<SmallVector<Value>> numels = getBlockPtrStrideNumels(
-        op.getOperation(), op.getMask(), op.getBoundaryCheck(), mtpt,
+        op.getOperation(), op.getMask(), op.getBoundaryCheck(), block.shape,
         resultType, logicalOffsets, rewriter);
     if (succeeded(numels)) {
       Value other = getStrideLoadOtherScalar(op, resultType, rewriter);
@@ -976,17 +993,8 @@ static LogicalResult tryRewriteBlockPtrLoad(triton::LoadOp op,
   Value other = op.getOther();
   auto boundaryCheck = op.getBoundaryCheck();
   if (!boundaryCheck.empty()) {
-    // Effective offset per axis = mtpt.offsets[d] + (advance.offsets[d] if any)
-    SmallVector<Value> effOffsets;
-    for (int64_t d = 0; d < rank; ++d) {
-      Value off = mtptOffsets[d];
-      if (advance) {
-        off = rewriter.create<arith::AddIOp>(loc, off, advOffsets[d]);
-      }
-      effOffsets.push_back(off);
-    }
     Value boundaryMask = buildBoundaryMask(loc, rewriter, shape, boundaryCheck,
-                                           effOffsets, mtpt.getShape());
+                                           logicalOffsets, block.shape);
     mask = mask ? rewriter.create<arith::AndIOp>(loc, mask, boundaryMask)
                       .getResult()
                 : boundaryMask;
@@ -1136,17 +1144,17 @@ static LogicalResult tryRewriteAddPtrStore(triton::StoreOp op,
 }
 
 // Block-ptr path for tt.store. Mirrors tryRewriteBlockPtrLoad.
-static LogicalResult tryRewriteBlockPtrStore(triton::StoreOp op,
-                                             triton::MakeTensorPtrOp mtpt,
-                                             triton::AdvanceOp advance,
-                                             RankedTensorType valueType,
-                                             PatternRewriter &rewriter) {
+static LogicalResult
+tryRewriteBlockPtrStore(triton::StoreOp op,
+                        const triton::ptr::BlockPointerOperands &block,
+                        triton::AdvanceOp advance, RankedTensorType valueType,
+                        PatternRewriter &rewriter) {
   auto loc = op.getLoc();
   auto i64Ty = rewriter.getIntegerType(64);
   ArrayRef<int64_t> shape = valueType.getShape();
   int64_t rank = static_cast<int64_t>(shape.size());
 
-  auto order = mtpt.getOrder();
+  auto order = block.order.asArrayRef();
   if (static_cast<int64_t>(order.size()) != rank)
     return failure();
   for (int64_t i = 0; i < rank; ++i) {
@@ -1154,7 +1162,7 @@ static LogicalResult tryRewriteBlockPtrStore(triton::StoreOp op,
       return failure();
   }
 
-  auto strides = mtpt.getStrides();
+  auto strides = block.strides;
   if (strides.empty() || static_cast<int64_t>(strides.size()) != rank)
     return failure();
   // Stride dispatch (mirrors tryRewriteBlockPtrLoad): dynamic strides stay on
@@ -1171,11 +1179,13 @@ static LogicalResult tryRewriteBlockPtrStore(triton::StoreOp op,
   if ((lastStride & (lastStride - 1)) == 0)
     return failure(); // power-of-two >= 4 -> strided DMA
 
-  ValueRange mtptOffsets = mtpt.getOffsets();
+  ValueRange mtptOffsets = block.offsets;
   ValueRange advOffsets = advance ? advance.getOffsets() : ValueRange{};
   if (static_cast<int64_t>(mtptOffsets.size()) != rank)
     return failure();
   if (advance && static_cast<int64_t>(advOffsets.size()) != rank)
+    return failure();
+  if (!supportsRebuiltOrigin(op.getBoundaryCheck(), mtptOffsets, advOffsets))
     return failure();
 
   // ---- All checks passed: from here on IR mutation is committed. ----
@@ -1183,7 +1193,7 @@ static LogicalResult tryRewriteBlockPtrStore(triton::StoreOp op,
   // Unwrap scalar AddPtr chain on the base (see comment in
   // tryRewriteBlockPtrLoad for why this is required to avoid lowering to a
   // size-1 reinterpret_cast view).
-  Value src = mtpt.getBase();
+  Value src = block.base;
   Value scalarBaseAdj =
       rewriter.create<arith::ConstantOp>(loc, rewriter.getI64IntegerAttr(0));
   while (auto addptr = src.getDefiningOp<triton::AddPtrOp>()) {
@@ -1224,9 +1234,9 @@ static LogicalResult tryRewriteBlockPtrStore(triton::StoreOp op,
   auto boundaryCheck = op.getBoundaryCheck();
   if (valueType.getRank() >= 1 && valueType.getRank() <= 3 &&
       valueType.hasStaticShape()) {
-    FailureOr<SmallVector<Value>> numels =
-        getBlockPtrStrideNumels(op.getOperation(), op.getMask(), boundaryCheck,
-                                mtpt, valueType, logicalOffsets, rewriter);
+    FailureOr<SmallVector<Value>> numels = getBlockPtrStrideNumels(
+        op.getOperation(), op.getMask(), boundaryCheck, block.shape, valueType,
+        logicalOffsets, rewriter);
     if (succeeded(numels)) {
       Operation *strideStore =
           createStrideStoreOp(loc, valueType, src, op.getValue(), scalarBase,
@@ -1268,16 +1278,8 @@ static LogicalResult tryRewriteBlockPtrStore(triton::StoreOp op,
   // ---- boundary_check: build OOB mask (store has no "other") ----
   Value mask = op.getMask();
   if (!boundaryCheck.empty()) {
-    SmallVector<Value> effOffsets;
-    for (int64_t d = 0; d < rank; ++d) {
-      Value off = mtptOffsets[d];
-      if (advance) {
-        off = rewriter.create<arith::AddIOp>(loc, off, advOffsets[d]);
-      }
-      effOffsets.push_back(off);
-    }
     Value boundaryMask = buildBoundaryMask(loc, rewriter, shape, boundaryCheck,
-                                           effOffsets, mtpt.getShape());
+                                           logicalOffsets, block.shape);
     mask = mask ? rewriter.create<arith::AndIOp>(loc, mask, boundaryMask)
                       .getResult()
                 : boundaryMask;
@@ -1333,19 +1335,10 @@ LogicalResult LoadConverter::matchAndRewrite(triton::LoadOp op,
       return failure(); // defensive
     return tryRewriteAddPtrLoad(op, addPtrOp, resultType, rewriter);
   }
-  if (auto mtptOp = ptr.getDefiningOp<triton::MakeTensorPtrOp>()) {
-    return tryRewriteBlockPtrLoad(op, mtptOp, /*advance=*/nullptr, resultType,
-                                  rewriter);
-  }
-  if (auto advOp = ptr.getDefiningOp<triton::AdvanceOp>()) {
-    // V1: one-level advance only. Nested advance / scf.for iter-arg block
-    // ptr falls through to the legacy strided memref.copy path.
-    if (auto baseMtpt =
-            advOp.getPtr().getDefiningOp<triton::MakeTensorPtrOp>()) {
-      return tryRewriteBlockPtrLoad(op, baseMtpt, advOp, resultType, rewriter);
-    }
-    return failure();
-  }
+  auto advance = ptr.getDefiningOp<triton::AdvanceOp>();
+  if (auto block = triton::ptr::BlockPointerOperands::get(
+          advance ? advance.getPtr() : ptr))
+    return tryRewriteBlockPtrLoad(op, *block, advance, resultType, rewriter);
   return failure();
 }
 
@@ -1376,17 +1369,10 @@ LogicalResult StoreConverter::matchAndRewrite(triton::StoreOp op,
       return failure(); // defensive
     return tryRewriteAddPtrStore(op, addPtrOp, valueType, rewriter);
   }
-  if (auto mtptOp = ptr.getDefiningOp<triton::MakeTensorPtrOp>()) {
-    return tryRewriteBlockPtrStore(op, mtptOp, /*advance=*/nullptr, valueType,
-                                   rewriter);
-  }
-  if (auto advOp = ptr.getDefiningOp<triton::AdvanceOp>()) {
-    if (auto baseMtpt =
-            advOp.getPtr().getDefiningOp<triton::MakeTensorPtrOp>()) {
-      return tryRewriteBlockPtrStore(op, baseMtpt, advOp, valueType, rewriter);
-    }
-    return failure();
-  }
+  auto advance = ptr.getDefiningOp<triton::AdvanceOp>();
+  if (auto block = triton::ptr::BlockPointerOperands::get(
+          advance ? advance.getPtr() : ptr))
+    return tryRewriteBlockPtrStore(op, *block, advance, valueType, rewriter);
   return failure();
 }
 

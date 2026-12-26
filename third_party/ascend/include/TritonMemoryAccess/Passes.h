@@ -28,8 +28,14 @@
 
 namespace mlir::triton {
 
-#define GEN_PASS_DECL_TRITONMEMORYACCESS
+#define GEN_PASS_DECL
 #include "ascend/include/TritonMemoryAccess/Passes.h.inc"
+
+std::unique_ptr<OperationPass<ModuleOp>> createTritonDecomposePointersPass();
+std::unique_ptr<OperationPass<ModuleOp>> createTritonOptimizeMemoryAccessPass(
+    const TritonMemoryAccessOptions &options = {});
+std::unique_ptr<OperationPass<ModuleOp>> createTritonConvertMemoryAccessPass(
+    const TritonMemoryAccessOptions &options = {});
 
 /// Lower Triton memory operations and pointer transports. Numerical tensors
 /// stay in SSA for subsequent target and computation passes.

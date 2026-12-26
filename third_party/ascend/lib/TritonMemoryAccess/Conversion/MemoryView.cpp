@@ -21,7 +21,6 @@
  */
 
 #include "MemoryView.h"
-#include "TritonControlFlowOpt/ControlFlowRewrite.h"
 #include "TritonMemoryAccess/Analysis/PtrAnalysis.h"
 #include "TritonMemoryAccess/Utils/PointerAddress.h"
 #include "TritonMemoryAccess/Utils/PtrAnalysisUtils.h"
@@ -258,13 +257,14 @@ FailureOr<BoundaryCheckedPointer> materializeBoundaryCheckedMemoryPointer(
       return failure();
     return BoundaryCheckedPointer{*view, {}};
   };
+  // Only a source tt.make_tensor_ptr has i32 coordinates. Rebuilt blocks
+  // retain their effective index coordinates and original GM/UB subviews.
   // Ascend950 memory planning is sensitive to equivalent descriptor
   // expressions. Retain the legacy nonnegative coordinates for checked axes
   // while getMemoryBoundary keeps the original tile padding and lengths.
   auto make = pointer.getDefiningOp<triton::MakeTensorPtrOp>();
   if (checks.empty() || !make ||
-      !hacc::utils::isAscend910_95(make->getParentOfType<ModuleOp>()) ||
-      make->hasAttr(controlflow::kPointerDescriptorRebuildAttr))
+      !hacc::utils::isAscend910_95(make->getParentOfType<ModuleOp>()))
     return unchanged();
 
   auto found = infos.find(pointer);

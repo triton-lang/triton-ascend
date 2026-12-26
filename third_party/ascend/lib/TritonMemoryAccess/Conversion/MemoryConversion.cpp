@@ -25,7 +25,6 @@
 #include "../PointerBoundary.h"
 #include "AccessLowering.h"
 #include "PointerConversion.h"
-#include "TritonControlFlowOpt/ControlFlowRewrite.h"
 #include "ascend/include/Dialect/TritonAscend/IR/TritonAscendDialect.h"
 #include "ascend/include/TritonToLinalg/FunctionConverter.h"
 #include "bishengir/Dialect/Annotation/IR/Annotation.h"
@@ -163,9 +162,6 @@ static void addMemoryConversionLegalities(ConversionTarget &target,
       if (auto parentIf = dyn_cast<scf::IfOp>(parent))
         return llvm::equal(op->getOperandTypes(), parentIf.getResultTypes());
     }
-    if (parent && parent->hasAttr(controlflow::kPointerDescriptorBoundaryAttr))
-      return hasPointerFreeControlFlowBoundary(
-          cast<LoopLikeOpInterface>(parent));
     return hasPointerFreeTypes(op->getOperandTypes());
   };
   target.addDynamicallyLegalOp<scf::YieldOp, scf::ConditionOp>(
@@ -176,7 +172,8 @@ static void addMemoryConversionLegalities(ConversionTarget &target,
   });
   target.addLegalOp<triton::AddPtrOp, triton::SplatOp, triton::BroadcastOp,
                     triton::ExpandDimsOp, triton::MakeTensorPtrOp,
-                    triton::AdvanceOp, triton::ReshapeOp, triton::TransOp>();
+                    ascend::MakeBlockPtrOp, triton::AdvanceOp,
+                    triton::ReshapeOp, triton::TransOp>();
   target.addDynamicallyLegalOp<triton::BitcastOp>([](triton::BitcastOp op) {
     return !isa<triton::PointerType>(op.getType());
   });
@@ -189,15 +186,8 @@ static void addMemoryConversionLegalities(ConversionTarget &target,
 } // namespace
 
 static void removePointerConversionHandoffAttrs(ModuleOp moduleOp) {
-  moduleOp.walk([](LoopLikeOpInterface loopOp) {
-    loopOp->removeAttr(controlflow::kPointerDescriptorBoundaryAttr);
-  });
-  moduleOp.walk([](Operation *op) {
-    op->removeAttr(controlflow::kPointerDescriptorRebuildAttr);
-    op->removeAttr(controlflow::kPointerDescriptorOffsetFormAttr);
-    op->removeAttr(controlflow::kPointerDescriptorStructuredAxesAttr);
-    op->removeAttr(kScalarPointerCarrierBoundaryAttr);
-  });
+  moduleOp.walk(
+      [](Operation *op) { op->removeAttr(kScalarPointerCarrierBoundaryAttr); });
 }
 
 // Establish the structural boundary required by numerical conversion.

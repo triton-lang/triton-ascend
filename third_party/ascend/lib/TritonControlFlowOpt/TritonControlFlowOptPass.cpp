@@ -22,46 +22,23 @@
 
 #include "TritonControlFlowOpt/TritonControlFlowOptPass.h"
 
-#include "TritonControlFlowOpt/BlockPtrDecompose.h"
 #include "TritonControlFlowOpt/CFGStructuring.h"
-#include "TritonControlFlowOpt/TensorPtrDecompose.h"
-
-#include "bishengir/Dialect/Scope/IR/Scope.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
-#include "mlir/IR/Verifier.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 
 namespace mlir::triton {
 
 void TritonControlFlowOptPass::getDependentDialects(
     DialectRegistry &registry) const {
-  // CFG structuring creates SCF operations, while pointer decomposition
-  // materializes arith and Triton pointer operations.
-  registry
-      .insert<arith::ArithDialect, cf::ControlFlowDialect, func::FuncDialect,
-              scf::SCFDialect, scope::ScopeDialect, triton::TritonDialect>();
+  registry.insert<arith::ArithDialect, cf::ControlFlowDialect,
+                  func::FuncDialect, scf::SCFDialect, triton::TritonDialect>();
 }
 
 void TritonControlFlowOptPass::runOnOperation() {
-  ModuleOp module = getOperation();
-
-  // Apply the control-flow preprocessing pipeline in dependency order:
-  //   1. normalize supported cf graphs to scf;
-  //   2. decompose block-pointer descriptors across supported boundaries;
-  //   3. replace common-base tensor pointers at those boundaries with offsets.
-  // TODO: Extend stage 3 to carry both the base and complete offsets, then add
-  // StructuredOffsetsDecompose to further split structured offsets into a
-  // base offset and per-dimension strides.
-  // Keep these calls explicit so each transformation has one owner, can be
-  // tested independently and can be implemented without changing pass
-  // registration.
-  if (failed(controlflow::structureCFG(module)) ||
-      failed(controlflow::runBlockPtrDecompose(module)) ||
-      failed(controlflow::runTensorPtrDecompose(module)) ||
-      failed(verify(module)))
+  if (failed(controlflow::structureCFG(getOperation())))
     signalPassFailure();
 }
 

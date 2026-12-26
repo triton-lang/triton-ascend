@@ -3,9 +3,12 @@
 
 include "mlir/Pass/PassBase.td"
 
-def TritonMemoryAccess : Pass<"triton-memory-access", "mlir::ModuleOp"> {
-  let summary = "Lower Triton memory operations and pointer transports";
-  let constructor = "mlir::triton::createTritonMemoryAccessPass()";
+def TritonDecomposePointers : Pass<"triton-decompose-pointers", "mlir::ModuleOp"> {
+  let summary = "Expose block and tensor pointer components across control flow";
+  let constructor = "mlir::triton::createTritonDecomposePointersPass()";
+}
+
+class MemoryAccessPass<string name> : Pass<name, "mlir::ModuleOp"> {
   let options = [
         Option<"compileOn91095", "compile-on-910-95",
             "bool", /*default*/"false",
@@ -18,5 +21,19 @@ def TritonMemoryAccess : Pass<"triton-memory-access", "mlir::ModuleOp"> {
   ];
 }
 
+def TritonOptimizeMemoryAccess : MemoryAccessPass<"triton-optimize-memory-access"> {
+  let summary = "Normalize source accesses and optimize address layouts";
+  let constructor = "mlir::triton::createTritonOptimizeMemoryAccessPass()";
+}
+
+def TritonConvertMemoryAccess : MemoryAccessPass<"triton-convert-memory-access"> {
+  let summary = "Analyze prepared accesses and lower them to views and transfers";
+  let constructor = "mlir::triton::createTritonConvertMemoryAccessPass()";
+}
+
+def TritonMemoryAccess : MemoryAccessPass<"triton-memory-access"> {
+  let summary = "Optimize and lower Triton memory operations and pointer transports";
+  let constructor = "mlir::triton::createTritonMemoryAccessPass()";
+}
 
 #endif

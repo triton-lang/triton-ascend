@@ -21,7 +21,6 @@
  */
 
 #include "BlockPtrAnalysis.h"
-#include "ascend/include/TritonControlFlowOpt/ControlFlowRewrite.h"
 #include "ascend/include/Utils/DebugUtils.h"
 #include "ascend/include/Utils/Utils.h"
 
@@ -3001,7 +3000,6 @@ BlockDataParser::rewriteLoopOp(LoopLikeOpInterface op,
     }
   }
   SmallVector<Value> newResults;
-  SmallVector<int64_t> markerSlotMap;
   if (auto forOp = dyn_cast<scf::ForOp>(op.getOperation())) {
     SmallVector<bool> usedForRegionArgs;
     for (auto newInitArg : newInitArgs) {
@@ -3041,7 +3039,6 @@ BlockDataParser::rewriteLoopOp(LoopLikeOpInterface op,
         newResults.push_back(newRes);
       }
     }
-    markerSlotMap = iterArgIdxMap;
   } else if (auto whileOp = dyn_cast<scf::WhileOp>(op.getOperation())) {
     SmallVector<Type> resultTypes;
     SmallVector<bool> usedForBeforeRegionArgs;
@@ -3129,7 +3126,6 @@ BlockDataParser::rewriteLoopOp(LoopLikeOpInterface op,
     if (failed(rewriteTerminator(conditionOp, rewriter, blockArgIdxSetForAfter,
                                  iterArgIdxMapForAfter, known)))
       return failure();
-    markerSlotMap = iterArgIdxMapForAfter;
   }
 
   if (!newOp || newResults.size() != op->getNumResults())
@@ -3138,31 +3134,6 @@ BlockDataParser::rewriteLoopOp(LoopLikeOpInterface op,
 
   // Copy all attributes from op to newOp
   newOp->setAttrs(op->getAttrs());
-  if (!onlyIndexTensorSlots.empty()) {
-    if (Attribute marker =
-            op->getAttr(controlflow::kPointerDescriptorBoundaryAttr)) {
-      auto descriptorSlots = dyn_cast<DenseI32ArrayAttr>(marker);
-      if (!descriptorSlots) {
-        rewriter.eraseOp(newOp.getOperation());
-        return op->emitError("invalid pointer descriptor boundary marker");
-      }
-
-      SmallVector<int32_t> remappedSlots;
-      remappedSlots.reserve(descriptorSlots.size());
-      for (int32_t slot : descriptorSlots.asArrayRef()) {
-        if (slot < 0 || static_cast<size_t>(slot) >= markerSlotMap.size() ||
-            markerSlotMap[slot] < 0 ||
-            markerSlotMap[slot] > std::numeric_limits<int32_t>::max()) {
-          rewriter.eraseOp(newOp.getOperation());
-          return op->emitError(
-              "pointer descriptor slot cannot be remapped after range rewrite");
-        }
-        remappedSlots.push_back(static_cast<int32_t>(markerSlotMap[slot]));
-      }
-      newOp->setAttr(controlflow::kPointerDescriptorBoundaryAttr,
-                     DenseI32ArrayAttr::get(op->getContext(), remappedSlots));
-    }
-  }
   rewriter.replaceOp(op, newResults);
 
   // Update the loop body. Manually invoke the rewrite logic on addptr and yield

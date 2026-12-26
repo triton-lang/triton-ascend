@@ -22,7 +22,6 @@
 
 #include "AccessFacts.h"
 #include "../PointerBoundary.h"
-#include "TritonControlFlowOpt/ControlFlowRewrite.h"
 #include "TritonMemoryAccess/Analysis/PtrAnalysis.h"
 #include "TritonMemoryAccess/Utils/PointerAddress.h"
 #include "TritonMemoryAccess/Utils/PtrAnalysisUtils.h"
@@ -71,82 +70,12 @@ collectReturnedAddresses(ModuleOp module, DenseMap<OpOperand *, Value> &out) {
   return failure(walk.wasInterrupted());
 }
 
-// CFO owns these qualitative proofs. Import them at the consumer boundary;
-// obtain numerical origins/strides from the current complete offset SSA.
-// The public analysis remains independent of conversion-pass attributes.
-static LogicalResult importPointerDescriptorFacts(Operation *root,
-                                                  ptr::PtrAnalysis &analysis) {
-  SmallVector<triton::AddPtrOp> rebuilds;
-  root->walk([&](triton::AddPtrOp op) {
-    if (op->hasAttr(controlflow::kPointerDescriptorStructuredAxesAttr))
-      rebuilds.push_back(op);
-  });
-  SmallVector<std::pair<Value, ptr::PtrInfo>, 0> known;
+// Distributed custom operations expose source pointers outside the ordinary
+// TTIR address graph. All other facts follow directly from the numeric SSA.
+static LogicalResult bindCustomPointerSources(Operation *root,
+                                              ptr::PtrAnalysis &analysis) {
   OpBuilder &builder = analysis.getBuilder();
   OpBuilder::InsertionGuard guard(builder);
-  for (auto rebuild : rebuilds) {
-    auto axes = rebuild->getAttrOfType<DenseI32ArrayAttr>(
-        controlflow::kPointerDescriptorStructuredAxesAttr);
-    auto type = dyn_cast<RankedTensorType>(rebuild.getOffset().getType());
-    // These proofs describe the offset independently of the pointer base.
-    // CFO also rebuilds pointers with a different base in each lane.
-    if (!rebuild->hasAttr(controlflow::kPointerDescriptorRebuildAttr) ||
-        !axes || !type || !type.hasStaticShape() ||
-        axes.size() != type.getRank() ||
-        llvm::any_of(axes.asArrayRef(),
-                     [](int32_t axis) { return axis != 0 && axis != 1; }))
-      return rebuild.emitError("invalid pointer descriptor axis handoff");
-    if (auto form =
-            rebuild->getAttr(controlflow::kPointerDescriptorOffsetFormAttr)) {
-      auto name = dyn_cast<StringAttr>(form);
-      if (!name || name.getValue() != controlflow::kStrided1DOffsetForm ||
-          type.getRank() != 1 || axes[0] != 1)
-        return rebuild.emitError("invalid pointer descriptor offset form");
-    }
-    auto info = analysis.analyze(rebuild.getOffset());
-    if (failed(info))
-      return failure();
-    bool needsProof =
-        llvm::any_of(llvm::enumerate(axes.asArrayRef()), [&](auto axis) {
-          return axis.value() == 1 && info->offsets.axes[axis.index()].kind ==
-                                          ptr::AxisKind::Unknown;
-        });
-    if (!needsProof)
-      continue;
-    // The imported key can have users before this rebuild or in sibling
-    // regions. Its sampled fields must be available to all of those users.
-    builder.setInsertionPointAfterValue(rebuild.getOffset());
-    SmallVector<Value> indices(
-        type.getRank(),
-        builder.create<arith::ConstantIndexOp>(rebuild.getLoc(), 0));
-    auto sample = [&]() -> Value {
-      Value value = builder.create<tensor::ExtractOp>(
-          rebuild.getLoc(), rebuild.getOffset(), indices);
-      return *castIntegerLike(builder, rebuild.getLoc(), value,
-                              builder.getIndexType());
-    };
-    Value origin = sample();
-    info->offsets.scalarOffset = origin;
-    for (auto [dim, proved] : llvm::enumerate(axes.asArrayRef())) {
-      if (!proved || info->offsets.axes[dim].kind != ptr::AxisKind::Unknown)
-        continue;
-      if (type.getDimSize(dim) == 1) {
-        info->offsets.axes[dim] = {ptr::AxisKind::Invariant,
-                                   builder.getIndexAttr(0)};
-        continue;
-      }
-      Value zero = indices[dim];
-      indices[dim] =
-          builder.create<arith::ConstantIndexOp>(rebuild.getLoc(), 1);
-      Value stride =
-          builder.create<arith::SubIOp>(rebuild.getLoc(), sample(), origin);
-      indices[dim] = zero;
-      info->offsets.axes[dim] = {ptr::AxisKind::Structured, stride};
-    }
-    known.emplace_back(rebuild.getOffset(), *info);
-  }
-  if (failed(analysis.reset(known)))
-    return failure();
   SmallVector<Operation *> customOps;
   root->walk([&](Operation *op) {
     if (isDistributedTypeCustomOp(op))
@@ -209,7 +138,7 @@ static LogicalResult collectMemoryPointerInfos(ModuleOp module,
   });
   OpBuilder builder(module.getContext());
   ptr::PtrAnalysis analysis(builder);
-  if (failed(importPointerDescriptorFacts(module, analysis)))
+  if (failed(bindCustomPointerSources(module, analysis)))
     return failure();
   for (unsigned i = 0; i < values.size(); ++i) {
     Value value = values[i];

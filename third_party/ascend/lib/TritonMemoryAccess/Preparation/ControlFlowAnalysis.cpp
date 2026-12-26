@@ -20,7 +20,7 @@
  * THE SOFTWARE.
  */
 
-#include "TritonControlFlowOpt/ControlFlowAnalysis.h"
+#include "ControlFlowAnalysis.h"
 
 #include "bishengir/Dialect/Scope/IR/Scope.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -94,22 +94,14 @@ static void setResultIdentity(AnalyzedValue &value, Value result,
         ComponentIdentity::fromValue(result, index);
 }
 
-static ControlFlowSlotAnalysis
-makeSlotAnalysis(unsigned oldIndex, unsigned componentCount,
-                 ArrayRef<unsigned> componentIndices,
-                 SmallVector<Type> componentTypes,
-                 SmallVector<Attribute> resultAttributes) {
-  // Preserve the full classification for future Recomputed support while also
-  // storing a compact ordered list used by the current signature rewrite.
+static ControlFlowSlotAnalysis makeSlotAnalysis(unsigned index,
+                                                const AnalyzedValue &state,
+                                                ArrayRef<unsigned> components) {
   ControlFlowSlotAnalysis slot;
-  slot.oldIndex = oldIndex;
-  slot.componentKinds.assign(componentCount, ComponentTransferKind::Invariant);
-  for (unsigned index : componentIndices)
-    slot.componentKinds[index] = ComponentTransferKind::Transferred;
-  slot.componentIndices.append(componentIndices.begin(),
-                               componentIndices.end());
-  slot.componentTypes = std::move(componentTypes);
-  slot.resultAttributes = std::move(resultAttributes);
+  slot.oldIndex = index;
+  slot.componentIndices.append(components.begin(), components.end());
+  for (unsigned field : components)
+    slot.componentTypes.push_back(state.components[field].type);
   return slot;
 }
 
@@ -175,23 +167,38 @@ void ControlFlowAnalysisContext::bindRegionArgument(
   analyzedValues[argument] = std::move(argumentState);
 }
 
-FailureOr<SmallVector<Type>> ControlFlowAnalysisContext::getTransferredTypes(
-    const AnalyzedValue &lhs, const AnalyzedValue &rhs,
-    ArrayRef<unsigned> componentIndices) const {
-  // Type joining is policy-owned because tensor offsets may widen i32 to i64,
-  // whereas block-pointer descriptor fields currently require exact equality.
-  SmallVector<Type> types;
-  types.reserve(componentIndices.size());
-  for (unsigned index : componentIndices) {
-    if (index >= lhs.components.size() || index >= rhs.components.size())
+// Each decomposition chooses its field types once, before traversing SCF.
+// The same comparison works for both kinds of pointers. An if compares its
+// two yields using the first yield as the initial and current state.
+FailureOr<SmallVector<unsigned>>
+ControlFlowAnalysisPolicy::getTransferredComponents(
+    const AnalyzedValue &initial, const AnalyzedValue &argument,
+    const AnalyzedValue &next) const {
+  auto compatible = [&](const AnalyzedValue &value) {
+    return initial.originalType == value.originalType &&
+           initial.attributes == value.attributes &&
+           initial.components.size() == value.components.size();
+  };
+  if (!compatible(argument) || !compatible(next))
+    return failure();
+  auto candidates = getCandidateComponents(initial);
+  if (failed(candidates))
+    return failure();
+  SmallVector<unsigned> transferred;
+  for (auto [i, start] : llvm::enumerate(initial.components)) {
+    const auto &current = argument.components[i];
+    const auto &incoming = next.components[i];
+    if (start.type != current.type || start.type != incoming.type)
       return failure();
-    FailureOr<Type> type = policy.joinComponentTypes(
-        lhs.components[index].type, rhs.components[index].type);
-    if (failed(type))
+    if (incoming.identity == current.identity ||
+        incoming.identity == start.identity)
+      continue;
+    // In particular a lane-dependent base must be the same SSA value.
+    if (!llvm::is_contained(*candidates, i))
       return failure();
-    types.push_back(*type);
+    transferred.push_back(i);
   }
-  return types;
+  return transferred;
 }
 
 LogicalResult
@@ -250,7 +257,7 @@ ControlFlowAnalysisContext::analyzeFor(Operation *operation) {
     if (failed(initial))
       return failure();
     FailureOr<SmallVector<unsigned>> candidates =
-        policy.getLoopCandidateComponents(*initial);
+        policy.getCandidateComponents(*initial);
     if (failed(candidates))
       return failure();
     initialStates[index] = *initial;
@@ -271,30 +278,13 @@ ControlFlowAnalysisContext::analyzeFor(Operation *operation) {
     if (failed(next) || !argument)
       return failure();
     FailureOr<SmallVector<unsigned>> transferred =
-        policy.getLoopTransferredComponents(*initialStates[index], *argument,
-                                            *next);
+        policy.getTransferredComponents(*initialStates[index], *argument,
+                                        *next);
     if (failed(transferred))
       return failure();
 
     AnalyzedValue resultState = *initialStates[index];
-    // A decomposition-target slot remains in the plan even when every
-    // component is invariant. An empty component list means remove the old
-    // pointer slot and rebuild it from the initial descriptor without adding
-    // replacement loop operands/results.
-    FailureOr<SmallVector<Type>> types =
-        getTransferredTypes(*initialStates[index], *next, *transferred);
-    if (failed(types))
-      return failure();
-    FailureOr<SmallVector<Attribute>> resultAttributes =
-        policy.mergeControlFlowAttributes(*initialStates[index], *next);
-    if (failed(resultAttributes))
-      return failure();
-    resultState.attributes = *resultAttributes;
-    for (auto [component, type] : llvm::zip(*transferred, *types))
-      resultState.components[component].type = type;
-    result.slots.push_back(
-        makeSlotAnalysis(index, resultState.components.size(), *transferred,
-                         std::move(*types), std::move(*resultAttributes)));
+    result.slots.push_back(makeSlotAnalysis(index, resultState, *transferred));
     setResultIdentity(resultState, forOp.getResult(index), *transferred);
     analyzedValues[forOp.getResult(index)] = std::move(resultState);
   }
@@ -332,6 +322,19 @@ ControlFlowAnalysisContext::analyzeWhile(Operation *operation) {
     return result;
   }
 
+  // The descriptor rewrite shares one expansion per pointer slot. Leave
+  // asymmetric boundaries to the separate before/after signature rewrite.
+  for (auto [i, arg] : llvm::enumerate(whileOp.getBeforeArguments()))
+    if (isTarget(arg) &&
+        (i >= whileOp.getAfterArguments().size() ||
+         arg.getType() != whileOp.getAfterArguments()[i].getType()))
+      return failure();
+  for (auto [i, arg] : llvm::enumerate(whileOp.getAfterArguments()))
+    if (isTarget(arg) &&
+        (i >= whileOp.getBeforeArguments().size() ||
+         arg.getType() != whileOp.getBeforeArguments()[i].getType()))
+      return failure();
+
   SmallVector<std::optional<AnalyzedValue>> initialStates(
       whileOp.getInits().size());
   SmallVector<SmallVector<unsigned>> candidateIndices(
@@ -347,7 +350,7 @@ ControlFlowAnalysisContext::analyzeWhile(Operation *operation) {
     if (failed(initial))
       return failure();
     FailureOr<SmallVector<unsigned>> candidates =
-        policy.getLoopCandidateComponents(*initial);
+        policy.getCandidateComponents(*initial);
     if (failed(candidates))
       return failure();
     initialStates[index] = *initial;
@@ -366,7 +369,7 @@ ControlFlowAnalysisContext::analyzeWhile(Operation *operation) {
   SmallVector<std::optional<AnalyzedValue>> conditionStates(
       conditionOp.getArgs().size());
   for (auto [index, afterArg] : llvm::enumerate(whileOp.getAfterArguments())) {
-    if (!initialStates[index])
+    if (!isTarget(afterArg))
       continue;
     FailureOr<AnalyzedValue> condition =
         analyzeValue(conditionOp.getArgs()[index]);
@@ -394,15 +397,15 @@ ControlFlowAnalysisContext::analyzeWhile(Operation *operation) {
     // signature. Re-running the union would not remove a transferred bit, so
     // this is the fixed point for the current two-state domain.
     FailureOr<SmallVector<unsigned>> fromCondition =
-        policy.getLoopTransferredComponents(*initialStates[index], *argument,
-                                            *conditionStates[index]);
+        policy.getTransferredComponents(*initialStates[index], *argument,
+                                        *conditionStates[index]);
     const AnalyzedValue *afterArgument =
         lookupValue(whileOp.getAfterArguments()[index]);
     if (!afterArgument || failed(fromCondition))
       return failure();
     FailureOr<SmallVector<unsigned>> fromBackedge =
-        policy.getLoopTransferredComponents(*conditionStates[index],
-                                            *afterArgument, *next);
+        policy.getTransferredComponents(*conditionStates[index], *afterArgument,
+                                        *next);
     if (failed(fromBackedge))
       return failure();
 
@@ -414,36 +417,7 @@ ControlFlowAnalysisContext::analyzeWhile(Operation *operation) {
     llvm::sort(transferred);
 
     AnalyzedValue resultState = *initialStates[index];
-    FailureOr<SmallVector<Type>> types = getTransferredTypes(
-        *initialStates[index], *conditionStates[index], transferred);
-    if (failed(types))
-      return failure();
-    FailureOr<SmallVector<Attribute>> resultAttributes =
-        policy.mergeControlFlowAttributes(*initialStates[index],
-                                          *conditionStates[index]);
-    if (failed(resultAttributes))
-      return failure();
-    for (auto [component, type] : llvm::zip(transferred, *types)) {
-      FailureOr<Type> joined =
-          policy.joinComponentTypes(type, next->components[component].type);
-      if (failed(joined))
-        return failure();
-      type = *joined;
-      resultState.components[component].type = type;
-    }
-    // The initial/condition schema is already the fixed point for the common
-    // analyzer. TensorPtr policy metadata is monotone and is joined again
-    // against the yielded state below.
-    AnalyzedValue conditionMergedState = resultState;
-    conditionMergedState.attributes = *resultAttributes;
-    FailureOr<SmallVector<Attribute>> finalAttributes =
-        policy.mergeControlFlowAttributes(conditionMergedState, *next);
-    if (failed(finalAttributes))
-      return failure();
-    resultState.attributes = *finalAttributes;
-    result.slots.push_back(
-        makeSlotAnalysis(index, resultState.components.size(), transferred,
-                         std::move(*types), std::move(*finalAttributes)));
+    result.slots.push_back(makeSlotAnalysis(index, resultState, transferred));
     setResultIdentity(resultState, whileOp.getResult(index), transferred);
     analyzedValues[whileOp.getResult(index)] = std::move(resultState);
   }
@@ -491,25 +465,12 @@ ControlFlowAnalysisContext::analyzeIf(Operation *operation) {
     if (failed(thenState) || failed(elseState))
       return failure();
     FailureOr<SmallVector<unsigned>> transferred =
-        policy.getIfTransferredComponents(*thenState, *elseState);
+        policy.getTransferredComponents(*thenState, *thenState, *elseState);
     if (failed(transferred))
       return failure();
 
     AnalyzedValue resultState = *thenState;
-    FailureOr<SmallVector<Type>> types =
-        getTransferredTypes(*thenState, *elseState, *transferred);
-    if (failed(types))
-      return failure();
-    FailureOr<SmallVector<Attribute>> resultAttributes =
-        policy.mergeControlFlowAttributes(*thenState, *elseState);
-    if (failed(resultAttributes))
-      return failure();
-    resultState.attributes = *resultAttributes;
-    for (auto [component, type] : llvm::zip(*transferred, *types))
-      resultState.components[component].type = type;
-    result.slots.push_back(
-        makeSlotAnalysis(index, resultState.components.size(), *transferred,
-                         std::move(*types), std::move(*resultAttributes)));
+    result.slots.push_back(makeSlotAnalysis(index, resultState, *transferred));
     setResultIdentity(resultState, opResult, *transferred);
     analyzedValues[opResult] = std::move(resultState);
   }
@@ -546,7 +507,7 @@ ControlFlowAnalysisContext::analyzeScope(Operation *operation) {
     if (failed(returned) || returned->originalType != scopeResult.getType())
       return failure();
     FailureOr<SmallVector<unsigned>> candidates =
-        policy.getScopeCandidateComponents(*returned);
+        policy.getCandidateComponents(*returned);
     if (failed(candidates))
       return failure();
 
@@ -569,15 +530,8 @@ ControlFlowAnalysisContext::analyzeScope(Operation *operation) {
         return failure();
     }
 
-    SmallVector<Type> componentTypes;
-    componentTypes.reserve(candidates->size());
-    for (unsigned componentIndex : *candidates)
-      componentTypes.push_back(returned->components[componentIndex].type);
-
     AnalyzedValue resultState = *returned;
-    result.slots.push_back(
-        makeSlotAnalysis(index, resultState.components.size(), *candidates,
-                         std::move(componentTypes), resultState.attributes));
+    result.slots.push_back(makeSlotAnalysis(index, resultState, *candidates));
     setResultIdentity(resultState, scopeResult, *candidates);
     analyzedValues[scopeResult] = std::move(resultState);
   }

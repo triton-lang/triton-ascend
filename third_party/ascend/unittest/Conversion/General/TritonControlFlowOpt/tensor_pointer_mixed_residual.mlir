@@ -1,9 +1,9 @@
-// RUN: triton-opt --triton-control-flow-opt %s -verify-each | FileCheck %s
+// RUN: triton-opt --triton-control-flow-opt --triton-decompose-pointers %s -verify-each | FileCheck %s
 
 module attributes {hacc.target = #hacc.target<"Ascend910B2">} {
   // A nonzero range start and an explicit extension may update the scalar
   // fields without computing (rows + columns) - columns. The loop still
-  // transfers only its i64 uniform offset.
+  // transfers only its index uniform offset.
   tt.func public @mixed_extended_range(
       %base: !tt.ptr<f32>, %rows: tensor<2xi64>, %upper: index)
       -> tensor<2x32x!tt.ptr<f32>> {
@@ -79,7 +79,7 @@ module attributes {hacc.target = #hacc.target<"Ascend910B2">} {
     tt.return %final : tensor<2x32x!tt.ptr<f32>>
   }
 
-  // A range on an opaque axis belongs in the residual, even though the range
+  // A range on an opaque axis belongs in the full offsets, even though the range
   // itself has no opaque contribution and does not change the axis kinds.
   tt.func public @mixed_opaque_axis_update(
       %base: !tt.ptr<f32>, %rows: tensor<2xi64>, %upper: index)
@@ -107,27 +107,33 @@ module attributes {hacc.target = #hacc.target<"Ascend910B2">} {
 // CHECK-LABEL: tt.func public @mixed_extended_range
 // CHECK: %[[ROWS:.*]] = tt.broadcast {{.*}} : tensor<2x1xi64> -> tensor<2x32xi64>
 // CHECK-NOT: arith.subi
-// CHECK: scf.for {{.*}} iter_args(%[[OFFSET:.*]] = %{{.*}}) -> (i64)
-// CHECK: %[[NEXT:.*]] = arith.addi %[[OFFSET]], %{{.*}} : i64
-// CHECK: scf.yield %[[NEXT]] : i64
-// CHECK: arith.addi %{{.*}}, %[[ROWS]] : tensor<2x32xi64>
+// CHECK: %[[INIT:.*]] = arith.addi %[[ROWS]], %{{.*}} : tensor<2x32xi64>
+// CHECK: scf.for {{.*}} iter_args(%[[OFFSET:.*]] = %{{.*}}) -> (index)
+// CHECK: %[[NEXT:.*]] = arith.addi %[[OFFSET]], %{{.*}} : index
+// CHECK: scf.yield %[[NEXT]] : index
+// CHECK: arith.addi %[[INIT]], %{{.*}} : tensor<2x32xi64>
 // CHECK: tt.return
 
 // CHECK-LABEL: tt.func public @mixed_narrow_add
 // CHECK: %[[NARROW:.*]] = arith.addi {{.*}} : tensor<2x32xi32>
 // CHECK: arith.extsi %[[NARROW]] : tensor<2x32xi32> to tensor<2x32xi64>
-// CHECK: arith.subi {{.*}} : tensor<2x32xi64>
+// CHECK-NOT: arith.subi
+// CHECK: arith.addi {{.*}} : tensor<2x32xi64>
+// CHECK-NOT: arith.subi
 // CHECK: tt.return
 
 // CHECK-LABEL: tt.func public @mixed_narrow_descriptor
 // CHECK: arith.addi {{.*}} : tensor<2x32xi32>
 // CHECK: arith.extsi {{.*}} : tensor<2x32xi32> to tensor<2x32xi64>
-// CHECK: arith.subi {{.*}} : tensor<2x32xi64>
+// CHECK-NOT: arith.subi
+// CHECK: arith.addi {{.*}} : tensor<2x32xi64>
+// CHECK-NOT: arith.subi
 // CHECK: tt.return
 
 // CHECK-LABEL: tt.func public @mixed_opaque_axis_update
 // CHECK: %[[ROWS:.*]] = tt.broadcast {{.*}} : tensor<2x1xi64> -> tensor<2x32xi64>
 // CHECK: %[[DELTA:.*]] = arith.extsi {{.*}} : tensor<2x32xi32> to tensor<2x32xi64>
 // CHECK: arith.addi %[[ROWS]], %[[DELTA]] : tensor<2x32xi64>
-// CHECK: PointerDescriptorStructuredAxes = array<i32: 0, 1>
+// CHECK-NOT: arith.subi
+// CHECK: scf.for {{.*}} -> (index)
 // CHECK: tt.return

@@ -67,8 +67,8 @@ module {
 // CHECK: %[[FINAL:.*]] = scf.for {{.*}} iter_args(%[[OFF:[^ ]+]] = {{.*}})
 // CHECK: %[[NEXT:.*]] = arith.addi %[[OFF]],
 // CHECK: scf.yield %[[NEXT]]
-// CHECK: %[[IDX:.*]] = arith.index_cast %[[FINAL]]
-// CHECK: %[[VIEW:.*]] = memref.reinterpret_cast %[[BASE]] to offset: [%[[IDX]]], sizes: [32], strides: [1]
+// CHECK-NOT: arith.index_cast %[[FINAL]]
+// CHECK: %[[VIEW:.*]] = memref.reinterpret_cast %[[BASE]] to offset: [%[[FINAL]]], sizes: [32], strides: [1]
 // CHECK: %[[PTR:.*]] = memref.cast %[[VIEW]] : {{.*}} to memref<32xf16, strided<[?], offset: ?>>
 // CHECK: tt.return %[[PTR]] : memref<32xf16, strided<[?], offset: ?>>
 

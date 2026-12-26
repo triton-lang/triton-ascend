@@ -1,4 +1,4 @@
-// RUN: triton-opt --triton-control-flow-opt %s -verify-each | FileCheck %s
+// RUN: triton-opt --triton-control-flow-opt --triton-decompose-pointers %s -verify-each | FileCheck %s
 
 module attributes {hacc.target = #hacc.target<"Ascend910B2">} {
   // The original left-associated expression broadcasts pointers after adding
@@ -74,10 +74,11 @@ module attributes {hacc.target = #hacc.target<"Ascend910B2">} {
 // CHECK-LABEL: tt.func public @mixed_pointer_broadcast_loop
 // CHECK: tt.broadcast {{.*}} : tensor<2x1xi64> -> tensor<2x32xi64>
 // CHECK-NOT: arith.subi
-// CHECK: scf.for {{.*}} iter_args(%[[OFFSET:.*]] = %{{.*}}) -> (i64)
-// CHECK: %[[NEXT:.*]] = arith.addi %[[OFFSET]], %{{.*}} : i64
-// CHECK: scf.yield %[[NEXT]] : i64
-// CHECK: PointerDescriptorStructuredAxes = array<i32: 0, 1>
+// CHECK: scf.for {{.*}} iter_args(%[[OFFSET:.*]] = %{{.*}}) -> (index)
+// CHECK: %[[NEXT:.*]] = arith.addi %[[OFFSET]], %{{.*}} : index
+// CHECK: scf.yield %[[NEXT]] : index
+// CHECK: %[[ALL:.*]] = arith.addi {{.*}} : tensor<2x32xi64>
+// CHECK: tt.addptr %{{.*}}, %[[ALL]]
 // CHECK: tt.return
 
 // CHECK-LABEL: tt.func public @mixed_pointer_broadcast_if
@@ -87,11 +88,15 @@ module attributes {hacc.target = #hacc.target<"Ascend910B2">} {
 // CHECK: } else {
 // CHECK: tt.broadcast {{.*}} : tensor<2x1xi64> -> tensor<2x32xi64>
 // CHECK: scf.yield {{.*}} : tensor<2x32xi64>
-// CHECK: tt.addptr %{{.*}}, %[[SELECTED]] {PointerDescriptorRebuild, PointerDescriptorStructuredAxes = array<i32: 0, 1>}
+// CHECK: tt.addptr %{{.*}}, %[[SELECTED]] : tensor<2x32x!tt.ptr<f32>>, tensor<2x32xi64>
 // CHECK: tt.return
 
 // CHECK-LABEL: tt.func public @unknown_pointer_broadcast
-// CHECK: tt.broadcast {{.*}} : tensor<2x1x!tt.ptr<f32>> -> tensor<2x32x!tt.ptr<f32>>
-// CHECK: scf.for {{.*}} -> (tensor<2x32xi32>)
-// CHECK: PointerDescriptorStructuredAxes = array<i32: 0, 0>
+// CHECK: %[[BASE:.*]] = tt.broadcast {{.*}} : tensor<2x1x!tt.ptr<f32>> -> tensor<2x32x!tt.ptr<f32>>
+// CHECK: %[[FINAL:.*]] = scf.for {{.*}} iter_args(%[[OFF:[^ ]+]] = {{.*}}) -> (index)
+// CHECK: %[[NEXT:.*]] = arith.addi %[[OFF]], %{{.*}} : index
+// CHECK: scf.yield %[[NEXT]] : index
+// CHECK: %[[EXT:.*]] = arith.index_cast %[[FINAL]] : index to i64
+// CHECK: %[[D:.*]] = tt.splat %[[EXT]]
+// CHECK: tt.addptr %[[BASE]], %[[D]]
 // CHECK: tt.return

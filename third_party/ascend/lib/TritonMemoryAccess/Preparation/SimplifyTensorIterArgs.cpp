@@ -102,22 +102,18 @@ private:
   bool
   isSafeToRewriteLanesByResultUses(scf::ForOp forOp,
                                    ArrayRef<CandidateInfo> candidates) const;
-  FailureOr<scf::ForOp> rewriteForWithLocalCandidates(
-      scf::ForOp forOp, ArrayRef<CandidateInfo> candidates,
-      const IRMapping *outerCaptureMap, PatternRewriter &rewriter) const;
+  FailureOr<scf::ForOp> rewriteLoopBody(scf::ForOp forOp,
+                                        ArrayRef<CandidateInfo> candidates,
+                                        const IRMapping *outerCaptureMap,
+                                        PatternRewriter &rewriter) const;
   LogicalResult precheckRelayCandidates(scf::ForOp innerFor,
                                         ArrayRef<CandidateInfo> relayCandidates,
                                         scf::ForOp &outerForOut) const;
-  FailureOr<scf::ForOp> rewriteInnerForWithRelayCandidates(
-      scf::ForOp innerFor, ArrayRef<CandidateInfo> relayCandidates,
-      const IRMapping *outerCaptureMap, PatternRewriter &rewriter) const;
-  FailureOr<scf::ForOp> rewriteOuterForWithRelayCandidates(
-      scf::ForOp innerFor, scf::ForOp oldInnerFor, scf::ForOp outerFor,
-      ArrayRef<CandidateInfo> relayCandidates, PatternRewriter &rewriter) const;
-  LogicalResult
-  rewriteForWithRelayCandidates(scf::ForOp newfor, scf::ForOp oldFor,
-                                ArrayRef<CandidateInfo> relayCandidates,
-                                PatternRewriter &rewriter) const;
+  FailureOr<scf::ForOp>
+  rewriteOuterForWithRelayCandidates(scf::ForOp innerFor, scf::ForOp outerFor,
+                                     ArrayRef<CandidateInfo> localCandidates,
+                                     ArrayRef<CandidateInfo> relayCandidates,
+                                     PatternRewriter &rewriter) const;
 };
 
 void SimplifyTensorIterArgsPattern::ShapeChainInfo::dump() const {
@@ -598,32 +594,25 @@ LogicalResult SimplifyTensorIterArgsPattern::matchAndRewrite(
   SmallVector<CandidateInfo> relayCandidates;
   splitCandidatesByRelay(candidates, localCandidates, relayCandidates);
 
-  FailureOr<scf::ForOp> newForRes = rewriteForWithLocalCandidates(
-      forOp, localCandidates, /*outerCaptureMap=*/nullptr, rewriter);
-  if (failed(newForRes)) {
-    return failure();
-  }
-  auto newFor = *newForRes;
-
-  // case A: has relay -> continue relay pipeline
-  // If there are relay candidates, we need to rewrite the innerFor and outerFor
-  // together to maintain the relay relationship. The innerFor needs to be
-  // rewritten because the iterArg shape is changed after peeling, and the
-  // outerFor needs to be rewritten together to maintain the relay relationship
-  // between inner and outer iter args.
+  // Candidates refer to operations in the original body. Rebuild local and
+  // relayed lanes together so neither set refers to a superseded clone.
   if (!relayCandidates.empty()) {
-    LLVM_DEBUG({
-      llvm::dbgs() << "Nested For-loop args need to be rewritten to maintain "
-                      "relay relationship\n";
-    });
-    scf::ForOp oldFor = forOp;
-    if (failed(rewriteForWithRelayCandidates(newFor, oldFor, relayCandidates,
-                                             rewriter))) {
-      rewriter.eraseOp(newFor);
+    scf::ForOp outerFor;
+    if (failed(precheckRelayCandidates(forOp, relayCandidates, outerFor)))
       return failure();
-    }
+    auto rewritten = rewriteOuterForWithRelayCandidates(
+        forOp, outerFor, localCandidates, relayCandidates, rewriter);
+    if (failed(rewritten))
+      return failure();
+    rewriter.replaceOp(outerFor, rewritten->getResults());
     return success();
   }
+
+  auto newForRes = rewriteLoopBody(forOp, localCandidates,
+                                   /*outerCaptureMap=*/nullptr, rewriter);
+  if (failed(newForRes))
+    return failure();
+  auto newFor = *newForRes;
 
   LLVM_DEBUG({
     llvm::dbgs() << "Only local candidates found, committing local rewrite\n";
@@ -712,8 +701,7 @@ Value SimplifyTensorIterArgsPattern::createSameBinaryArithOp(
   return Value();
 }
 
-FailureOr<scf::ForOp>
-SimplifyTensorIterArgsPattern::rewriteForWithLocalCandidates(
+FailureOr<scf::ForOp> SimplifyTensorIterArgsPattern::rewriteLoopBody(
     scf::ForOp forOp,
     ArrayRef<SimplifyTensorIterArgsPattern::CandidateInfo> candidates,
     const IRMapping *outerCaptureMap, PatternRewriter &rewriter) const {
@@ -750,26 +738,20 @@ SimplifyTensorIterArgsPattern::rewriteForWithLocalCandidates(
     }
   }
 
-  // Build new init args (candidate iter arg uses base)
+  // Bounds, yields and nested regions may all capture an outer loop value.
+  IRMapping mapping = outerCaptureMap ? *outerCaptureMap : IRMapping{};
   SmallVector<Value> newInitArgs;
   newInitArgs.reserve(initArgs.size());
-  for (unsigned i = 0; i < initArgs.size(); ++i) {
-    if (auto it = candMap.find(i); it != candMap.end()) {
-      newInitArgs.push_back(it->second->shapeInfo.base);
-      continue;
-    }
-    Value v = initArgs[i];
-    if (outerCaptureMap) {
-      if (Value mapped = outerCaptureMap->lookupOrNull(v)) {
-        v = mapped;
-      }
-    }
-    newInitArgs.push_back(v);
+  for (auto [i, init] : llvm::enumerate(initArgs)) {
+    auto it = candMap.find(i);
+    Value base = it == candMap.end() ? init : it->second->shapeInfo.base;
+    newInitArgs.push_back(mapping.lookupOrDefault(base));
   }
 
   auto newFor = rewriter.create<scf::ForOp>(
-      forOp.getLoc(), forOp.getLowerBound(), forOp.getUpperBound(),
-      forOp.getStep(), newInitArgs);
+      forOp.getLoc(), mapping.lookupOrDefault(forOp.getLowerBound()),
+      mapping.lookupOrDefault(forOp.getUpperBound()),
+      mapping.lookupOrDefault(forOp.getStep()), newInitArgs);
   newFor->setAttr(kIncompleteAttr, rewriter.getUnitAttr());
 
   auto failAfterCreate = [&]() -> LogicalResult {
@@ -777,7 +759,6 @@ SimplifyTensorIterArgsPattern::rewriteForWithLocalCandidates(
     return failure();
   };
 
-  IRMapping mapping;
   mapping.map(forOp.getInductionVar(), newFor.getInductionVar());
 
   // map region args
@@ -843,8 +824,9 @@ SimplifyTensorIterArgsPattern::rewriteForWithLocalCandidates(
         return failAfterCreate();
       }
 
-      Value newRes = createSameBinaryArithOp(&op, op.getLoc(), baseCur,
-                                             baseConst, rewriter);
+      Value newRes = createSameBinaryArithOp(
+          &op, op.getLoc(), lhsIsCst ? baseConst : baseCur,
+          lhsIsCst ? baseCur : baseConst, rewriter);
       if (!newRes) {
         return failAfterCreate();
       }
@@ -854,17 +836,6 @@ SimplifyTensorIterArgsPattern::rewriteForWithLocalCandidates(
       continue;
     }
 
-    // Non-candidate op: clone as-is with mapping.
-    if (outerCaptureMap) {
-      for (Value operand : op.getOperands()) {
-        if (mapping.lookupOrNull(operand)) {
-          continue; // already mapped (iv/iterArg/local rebuilt values)
-        }
-        if (Value mappedOuter = outerCaptureMap->lookupOrNull(operand)) {
-          mapping.map(operand, mappedOuter);
-        }
-      }
-    }
     rewriter.clone(op, mapping);
   }
 
@@ -1036,24 +1007,9 @@ LogicalResult SimplifyTensorIterArgsPattern::precheckRelayCandidates(
 }
 
 FailureOr<scf::ForOp>
-SimplifyTensorIterArgsPattern::rewriteInnerForWithRelayCandidates(
-    scf::ForOp innerFor,
-    ArrayRef<SimplifyTensorIterArgsPattern::CandidateInfo> relayCandidates,
-    const IRMapping *outerCaptureMap, PatternRewriter &rewriter) const {
-  if (!innerFor || relayCandidates.empty()) {
-    return failure();
-  }
-
-  // Reuse local-like rebuild on the already-correct inner init args.
-  // IMPORTANT: For relay mode, caller must ensure innerFor init args on relay
-  // lanes are already wired to new outer iter args.
-  return rewriteForWithLocalCandidates(innerFor, relayCandidates,
-                                       outerCaptureMap, rewriter);
-}
-
-FailureOr<scf::ForOp>
 SimplifyTensorIterArgsPattern::rewriteOuterForWithRelayCandidates(
-    scf::ForOp innerFor, scf::ForOp oldInnerFor, scf::ForOp outerFor,
+    scf::ForOp innerFor, scf::ForOp outerFor,
+    ArrayRef<CandidateInfo> localCandidates,
     ArrayRef<SimplifyTensorIterArgsPattern::CandidateInfo> relayCandidates,
     PatternRewriter &rewriter) const {
   if (!outerFor || !innerFor || relayCandidates.empty()) {
@@ -1109,65 +1065,22 @@ SimplifyTensorIterArgsPattern::rewriteOuterForWithRelayCandidates(
   for (Operation &op : oldOuterBody.without_terminator()) {
     // Fast path: not the anchor inner op we want to rebuild.
     if (&op != innerFor.getOperation()) {
-      if (&op == oldInnerFor.getOperation()) {
-        // Drop old inner only when it is different from anchor inner.
-        continue;
-      }
       rewriter.clone(op, outerMap);
       continue;
     }
 
-    // Build relay-wired inner init args:
-    // relay lane: inner init <- new outer iterArg[outerInitIdx]
-    // non-relay lane: mapped old inner init
-    SmallVector<Value> relayWiredInnerInitArgs;
-    relayWiredInnerInitArgs.reserve(innerFor.getInitArgs().size());
-
-    DenseMap<unsigned, unsigned> innerIdxToOuterInitIdx;
-    for (const auto &c : relayCandidates) {
-      const auto &m = *c.relayMap;
-      innerIdxToOuterInitIdx[m.innerIdx] = m.outerInitIdx;
-    }
-
-    for (unsigned i = 0; i < innerFor.getInitArgs().size(); ++i) {
-      auto it = innerIdxToOuterInitIdx.find(i);
-      if (it != innerIdxToOuterInitIdx.end()) {
-        unsigned outerInitIdx = it->second;
-        if (outerInitIdx >= newOuterFor.getRegionIterArgs().size()) {
-          return failAfterCreate();
-        }
-        relayWiredInnerInitArgs.push_back(
-            newOuterFor.getRegionIterArgs()[outerInitIdx]);
-      } else {
-        relayWiredInnerInitArgs.push_back(
-            outerMap.lookupOrDefault(innerFor.getInitArgs()[i]));
-      }
-    }
-
-    // Build inner relay candidates whose base comes from new outer iter args.
-    SmallVector<CandidateInfo> relayCandidatesForInner;
-    relayCandidatesForInner.reserve(relayCandidates.size());
-    for (const auto &c : relayCandidates) {
-      CandidateInfo cc = c; // copy
-
-      if (!cc.relayMap.has_value()) {
-        return failAfterCreate();
-      }
-      unsigned outerInitIdx = cc.relayMap->outerInitIdx;
-      if (outerInitIdx >= newOuterFor.getRegionIterArgs().size()) {
-        return failAfterCreate();
-      }
-
-      // relay semantics: inner base is new outer iter arg on mapped lane
-      cc.shapeInfo.base = newOuterFor.getRegionIterArgs()[outerInitIdx];
-      relayCandidatesForInner.push_back(std::move(cc));
+    SmallVector<CandidateInfo> innerCandidates(localCandidates);
+    for (auto candidate : relayCandidates) {
+      unsigned outerIdx = candidate.relayMap->outerInitIdx;
+      candidate.shapeInfo.base = newOuterFor.getRegionIterArgs()[outerIdx];
+      innerCandidates.push_back(std::move(candidate));
     }
 
     FailureOr<scf::ForOp> rewrittenInnerRes = failure();
     {
       PatternRewriter::InsertionGuard guard(rewriter);
-      rewrittenInnerRes = rewriteInnerForWithRelayCandidates(
-          innerFor, relayCandidatesForInner, &outerMap, rewriter);
+      rewrittenInnerRes =
+          rewriteLoopBody(innerFor, innerCandidates, &outerMap, rewriter);
     }
     if (failed(rewrittenInnerRes)) {
       return failAfterCreate();
@@ -1220,34 +1133,6 @@ SimplifyTensorIterArgsPattern::rewriteOuterForWithRelayCandidates(
   }
   newOuterFor->setAttr(kSimplifiedAttr, rewriter.getUnitAttr());
   return newOuterFor;
-}
-
-LogicalResult SimplifyTensorIterArgsPattern::rewriteForWithRelayCandidates(
-    scf::ForOp newfor, scf::ForOp oldFor,
-    ArrayRef<CandidateInfo> relayCandidates, PatternRewriter &rewriter) const {
-  // forOp is innerFor (already local-rewritten or to-be-relay-rewritten)
-  scf::ForOp innerFor = newfor;
-  scf::ForOp outerFor;
-  if (failed(precheckRelayCandidates(innerFor, relayCandidates, outerFor))) {
-    return failure();
-  }
-
-  FailureOr<scf::ForOp> newOuterRes = rewriteOuterForWithRelayCandidates(
-      innerFor, oldFor, outerFor, relayCandidates, rewriter);
-  if (failed(newOuterRes)) {
-    return failure();
-  }
-
-  scf::ForOp newOuterFor = *newOuterRes;
-  LLVM_DEBUG({
-    llvm::dbgs() << "Successfully rewrote outer ForOp to: \n";
-    newOuterFor.dump();
-  });
-
-  // Only replace outer; old inner is nested under old outer and will be removed
-  // together.
-  rewriter.replaceOp(outerFor, newOuterFor.getResults());
-  return success();
 }
 
 } // namespace

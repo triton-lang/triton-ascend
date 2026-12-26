@@ -20,9 +20,10 @@
  * THE SOFTWARE.
  */
 
-#include "TritonControlFlowOpt/BlockPtrDecompose.h"
+#include "BlockPtrDecompose.h"
+#include "TritonMemoryAccess/Utils/BlockPointer.h"
 
-#include "TritonControlFlowOpt/ControlFlowRewrite.h"
+#include "ControlFlowRewrite.h"
 #include "Utils/Utils.h"
 
 #include "triton/Dialect/Triton/IR/Dialect.h"
@@ -85,76 +86,6 @@ static FailureOr<triton::PointerType> getBasePointerType(Type originalType) {
                                   pointerType.getAddressSpace());
 }
 
-// Materializes the integer form of a make_tensor_ptr base at a point dominated
-// by the base itself, rather than unconditionally inside the make_tensor_ptr's
-// block. This matters when two scf.if branches build equivalent descriptors
-// from one outer base: analysis classifies the base as invariant, so the
-// concrete address reused after the if must also dominate that use.
-//
-// Example:
-//   %base is a function argument
-//   scf.if ... {
-//     %a = tt.make_tensor_ptr %base, ...
-//   } else {
-//     %b = tt.make_tensor_ptr %base, ...
-//   }
-//
-// The shared tt.ptr_to_int is materialized among the leading conversions of a
-// block-argument owner, or immediately after the base's defining operation.
-// Both positions dominate later branches and the pointer rebuilt after them.
-// Keeping the explicit tt.ptr_to_int even for a base produced by tt.int_to_ptr
-// preserves the native pointer provenance used during invariant-base
-// recomposition.
-static FailureOr<Value> materializeBaseAddress(Value base, Location loc,
-                                               OpBuilder &builder) {
-  OpBuilder::InsertionGuard guard(builder);
-  if (auto blockArgument = dyn_cast<BlockArgument>(base)) {
-    Block *owner = blockArgument.getOwner();
-    Operation *lastLeadingAddress = nullptr;
-    for (Operation &operation : *owner) {
-      auto existing = dyn_cast<triton::PtrToIntOp>(&operation);
-      if (!existing)
-        break;
-      if (existing.getSrc() == base &&
-          existing.getResult().getType().isInteger(64))
-        return existing.getResult();
-      lastLeadingAddress = &operation;
-    }
-    if (lastLeadingAddress)
-      builder.setInsertionPointAfter(lastLeadingAddress);
-    else
-      builder.setInsertionPointToStart(owner);
-  } else if (Operation *definingOp = base.getDefiningOp()) {
-    if (Operation *next = definingOp->getNextNode()) {
-      if (auto existing = dyn_cast<triton::PtrToIntOp>(next);
-          existing && existing.getSrc() == base &&
-          existing.getResult().getType().isInteger(64))
-        return existing.getResult();
-    }
-    builder.setInsertionPointAfter(definingOp);
-  } else {
-    return failure();
-  }
-  return builder.create<triton::PtrToIntOp>(loc, builder.getI64Type(), base)
-      .getResult();
-}
-
-// Recovers the original pointer when a concrete descriptor still holds the
-// exact address produced for that pointer. An invariant base keeps the direct
-//
-//   %address = tt.ptr_to_int %base
-//
-// result as component zero while offsets cross an SCF boundary. A changing
-// base instead replaces component zero with an SCF result or region argument,
-// so this lookup intentionally fails and recomposition must use tt.int_to_ptr.
-static Value recoverNativeBase(Value baseAddress,
-                               triton::PointerType expectedType) {
-  auto ptrToInt = baseAddress.getDefiningOp<triton::PtrToIntOp>();
-  if (!ptrToInt || ptrToInt.getSrc().getType() != expectedType)
-    return nullptr;
-  return ptrToInt.getSrc();
-}
-
 // Analysis and rewrite must agree on which advance dimensions change the
 // descriptor. Only a literal integer zero is ignored; values that merely fold
 // to zero after another rewrite remain conservative transfer candidates.
@@ -213,12 +144,12 @@ public:
       return *known;
     }
 
-    if (auto makePtr = value.getDefiningOp<triton::MakeTensorPtrOp>()) {
+    if (auto makePtr = triton::ptr::BlockPointerOperands::get(value)) {
       // make_tensor_ptr exposes the complete descriptor directly. Record only
       // types and symbolic identities here; this phase must not create IR.
       AnalyzedValue result;
       result.originalType = value.getType();
-      Value base = makePtr.getBase();
+      Value base = makePtr->base;
       result.components.push_back(
           {IntegerType::get(value.getContext(), 64),
            ComponentIdentity::fromValue(base, kBaseComponent)});
@@ -230,10 +161,15 @@ public:
                ComponentIdentity::fromValue(component, componentIndex++)});
         }
       };
-      appendComponents(makePtr.getShape());
-      appendComponents(makePtr.getStrides());
-      appendComponents(makePtr.getOffsets());
-      result.attributes.push_back(makePtr.getOrderAttr());
+      appendComponents(makePtr->shape);
+      appendComponents(makePtr->strides);
+      // Each tt.advance operand is i32, but the effective coordinate is
+      // an index. Widen every transferred slot, including nested boundaries.
+      for (Value offset : makePtr->offsets)
+        result.components.push_back(
+            {IndexType::get(value.getContext()),
+             ComponentIdentity::fromValue(offset, componentIndex++)});
+      result.attributes.push_back(makePtr->order);
       if (!hasValidLayout(result))
         return failure();
       return result;
@@ -272,7 +208,7 @@ public:
   }
 
   FailureOr<SmallVector<unsigned>>
-  getLoopCandidateComponents(const AnalyzedValue &value) const override {
+  getCandidateComponents(const AnalyzedValue &value) const override {
     if (!hasValidLayout(value))
       return failure();
     // Analyze the complete descriptor so changes to base, shape, stride, or
@@ -281,71 +217,11 @@ public:
     return getAllComponentIndices(value);
   }
 
-  FailureOr<SmallVector<unsigned>>
-  getLoopTransferredComponents(const AnalyzedValue &initial,
-                               const AnalyzedValue &regionArgument,
-                               const AnalyzedValue &next) const override {
-    if (!hasValidLayout(initial) || !hasValidLayout(regionArgument) ||
-        !hasValidLayout(next) ||
-        initial.originalType != regionArgument.originalType ||
-        initial.originalType != next.originalType ||
-        initial.attributes != regionArgument.attributes ||
-        initial.attributes != next.attributes)
-      return failure();
-
-    SmallVector<unsigned> transferred;
-    for (unsigned index = 0; index < initial.components.size(); ++index) {
-      if (failed(joinComponentTypes(initial.components[index].type,
-                                    regionArgument.components[index].type)) ||
-          failed(joinComponentTypes(initial.components[index].type,
-                                    next.components[index].type)))
-        return failure();
-      const ComponentIdentity &nextIdentity = next.components[index].identity;
-      bool forwardsCurrent =
-          nextIdentity == regionArgument.components[index].identity;
-      bool restoresInitial = nextIdentity == initial.components[index].identity;
-      if (!forwardsCurrent && !restoresInitial)
-        transferred.push_back(index);
-    }
-    return transferred;
-  }
-
-  FailureOr<SmallVector<unsigned>>
-  getIfTransferredComponents(const AnalyzedValue &thenValue,
-                             const AnalyzedValue &elseValue) const override {
-    if (!hasValidLayout(thenValue) || !hasValidLayout(elseValue) ||
-        thenValue.originalType != elseValue.originalType ||
-        thenValue.attributes != elseValue.attributes)
-      return failure();
-
-    SmallVector<unsigned> transferred;
-    for (unsigned index = 0; index < thenValue.components.size(); ++index) {
-      if (failed(joinComponentTypes(thenValue.components[index].type,
-                                    elseValue.components[index].type)))
-        return failure();
-      if (thenValue.components[index].identity !=
-          elseValue.components[index].identity)
-        transferred.push_back(index);
-    }
-    return transferred;
-  }
-
-  FailureOr<Type> joinComponentTypes(Type lhs, Type rhs) const override {
-    // Block-pointer descriptor operands must have identical types on all
-    // incoming paths. Tensor-pointer offsets use a more permissive integer
-    // width join in their own policy.
-    if (lhs != rhs)
-      return failure();
-    return lhs;
-  }
-
   bool shouldDecomposeOperation(Operation *op) const override {
     // Recording each cloned advance lets downstream advances reuse its
     // flattened descriptor rather than walking through the rebuilt pointer.
     return isa<triton::AdvanceOp>(op) || isTargetOp(op);
   }
-
-  bool requiresPointerDescriptorBoundaryMarker() const override { return true; }
 
   FailureOr<DecomposedValue> decompose(Value value,
                                        const ControlFlowRewriteContext &context,
@@ -360,22 +236,21 @@ public:
     }
 
     value = context.remap(value);
-    if (auto makePtr = value.getDefiningOp<triton::MakeTensorPtrOp>()) {
+    if (auto makePtr = triton::ptr::BlockPointerOperands::get(value)) {
       // Materialize the concrete counterpart of analyzeValue's descriptor.
       DecomposedValue result;
       result.originalType = value.getType();
-      FailureOr<Value> baseAddress =
-          materializeBaseAddress(makePtr.getBase(), makePtr.getLoc(), builder);
+      FailureOr<Value> baseAddress = materializeBaseAddress(
+          makePtr->base, makePtr->make->getLoc(), builder);
       if (failed(baseAddress))
         return failure();
       result.components.push_back(*baseAddress);
-      result.components.append(makePtr.getShape().begin(),
-                               makePtr.getShape().end());
-      result.components.append(makePtr.getStrides().begin(),
-                               makePtr.getStrides().end());
-      result.components.append(makePtr.getOffsets().begin(),
-                               makePtr.getOffsets().end());
-      result.attributes.push_back(makePtr.getOrderAttr());
+      result.components.append(makePtr->shape.begin(), makePtr->shape.end());
+      result.components.append(makePtr->strides.begin(),
+                               makePtr->strides.end());
+      result.components.append(makePtr->offsets.begin(),
+                               makePtr->offsets.end());
+      result.attributes.push_back(makePtr->order);
       if (!hasValidLayout(result))
         return failure();
       return result;
@@ -429,7 +304,7 @@ public:
         return failure();
       Value offset = dyn_cast<Value>(
           addOpFoldResult(currentOffset, remappedDelta, advance.getLoc(),
-                          builder, currentOffset.getType()));
+                          builder, builder.getIndexType()));
       if (!offset)
         return failure();
       result->components[component] = offset;
@@ -456,11 +331,16 @@ public:
     if (!base)
       base = builder.create<triton::IntToPtrOp>(
           loc, *basePointerType, value.components[kBaseComponent]);
-    return builder.create<triton::MakeTensorPtrOp>(
-        loc, value.originalType, base,
-        ValueRange(value.components).slice(getShapeStart(), rank),
-        ValueRange(value.components).slice(getStrideStart(rank), rank),
-        ValueRange(value.components).slice(getOffsetStart(rank), rank), order);
+    ValueRange fields(value.components);
+    auto shape = fields.slice(getShapeStart(), rank);
+    auto strides = fields.slice(getStrideStart(rank), rank);
+    auto offsets = fields.slice(getOffsetStart(rank), rank);
+    SmallVector<Value> coordinates;
+    for (Value v : offsets)
+      coordinates.push_back(
+          *castIntegerLike(builder, loc, v, builder.getIndexType()));
+    return builder.create<ascend::MakeBlockPtrOp>(
+        loc, value.originalType, base, shape, strides, coordinates, order);
   }
 };
 

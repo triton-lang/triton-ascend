@@ -1,3 +1,5 @@
+// REQUIRES: block-ptr
+// TODO: Migrate these block pointer cases to tensor descriptors.
 // RUN: triton-opt %s --triton-to-unstructure='compile-on-910-95=true compile-mode=simd_simt_template' \
 // RUN:                --triton-to-linalg='compile-on-910-95=true compile-mode=simd_simt_template' --split-input-file \
 // RUN: | FileCheck %s

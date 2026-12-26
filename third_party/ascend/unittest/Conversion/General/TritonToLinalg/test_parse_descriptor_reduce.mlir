@@ -31,8 +31,8 @@ module {
     %val_12 = tt.addptr %val, %idx_11 : tensor<2x16x!tt.ptr<i32>>, tensor<2x16xi32>
     %val_13 = tt.load %val_12 : tensor<2x16x!tt.ptr<i32>>
     %desc_14 = arith.extsi %N : i32 to i64
-    %desc_15 = tt.make_tensor_descriptor %out_ptr, [%M, %N], [%desc_14, %desc] : <i32>, <tensor<2x16xsi32>>
-    tt.descriptor_reduce add, %desc_15[%moffset_0, %noffset_1], %val_13 : !tt.tensordesc<tensor<2x16xsi32>>, tensor<2x16xi32>
+    %desc_15 = tt.make_tensor_descriptor %out_ptr, [%M, %N], [%desc_14, %desc] : <i32>, <2x16xsi32>
+    tt.descriptor_reduce add, %desc_15[%moffset_0, %noffset_1], %val_13 : !tt.tensordesc<2x16xsi32>, tensor<2x16xi32>
     tt.return
   }
 }

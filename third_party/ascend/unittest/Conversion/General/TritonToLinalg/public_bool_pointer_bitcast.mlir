@@ -34,7 +34,7 @@ module {
   // CHECK-LABEL: func.func @bool_index_select
   // CHECK: %[[CAPACITY:.*]] = arith.constant 8192 : index
   // CHECK: %[[BASE:.*]] = hivm.hir.pointer_cast({{.*}}) [%[[CAPACITY]]] : memref<?xi8>
-  // CHECK: %[[VIEW:.*]] = memref.reinterpret_cast %[[BASE]] to offset: [0], sizes: [%{{.*}}, 128], strides: [128, 1]
+  // CHECK: %[[VIEW:.*]] = memref.reinterpret_cast %[[BASE]] to offset: [0], sizes: [64, 128], strides: [128, 1]
   // CHECK: memref.subview %[[VIEW]]
   // CHECK: memref.copy {{.*}} {was_bool_to_int8 = true}
   // CHECK: bufferization.materialize_in_destination

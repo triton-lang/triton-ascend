@@ -1,5 +1,5 @@
-// RUN: triton-opt --triton-to-linalg="named-ops=True compile-on-910-95=true" --split-input-file %s | FileCheck %s
-// RUN: triton-opt --triton-to-linalg="named-ops=True compile-on-910-95=false" --split-input-file %s | FileCheck %s
+// RUN: triton-opt --triton-to-linalg="named-ops=true compile-on-910-95=true" --split-input-file %s | FileCheck %s
+// RUN: triton-opt --triton-to-linalg="named-ops=true compile-on-910-95=false" --split-input-file %s | FileCheck %s
 
 // M/N packing doubles the non-K axes. Missing scales are identities.
 // CHECK-LABEL: func.func @fp4_non_k_packed

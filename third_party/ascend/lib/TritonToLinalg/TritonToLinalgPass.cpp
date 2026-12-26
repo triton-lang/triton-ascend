@@ -2499,23 +2499,23 @@ LogicalResult TritonToLinalgPass::finalizePointerCasts(ModuleOp moduleOp) {
 
         auto oldResultType =
             cast<MemRefType>(reinterpretCastOp.getResult().getType());
-        MemRefType newResultType = oldResultType;
-        if (auto stridedLayout =
-                dyn_cast<StridedLayoutAttr>(oldResultType.getLayout())) {
-          if (!ShapedType::isDynamic(stridedLayout.getOffset())) {
-            auto newLayout =
-                StridedLayoutAttr::get(rewriter.getContext(), /*offset=*/0,
-                                       stridedLayout.getStrides());
-            newResultType = MemRefType::get(
-                oldResultType.getShape(), oldResultType.getElementType(),
-                newLayout, oldResultType.getMemorySpace());
-          }
-        }
-        rewriter.replaceOpWithNewOp<memref::ReinterpretCastOp>(
-            reinterpretCastOp, newResultType, newCastOp, ValueRange({}),
+        auto layout =
+            StridedLayoutAttr::get(rewriter.getContext(), /*offset=*/0,
+                                   oldResultType.getStridesAndOffset().first);
+        auto newResultType = MemRefType::get(
+            oldResultType.getShape(), oldResultType.getElementType(), layout,
+            oldResultType.getMemorySpace());
+        Value rebased = rewriter.create<memref::ReinterpretCastOp>(
+            loc, newResultType, newCastOp, ValueRange{},
             reinterpretCastOp.getSizes(), reinterpretCastOp.getStrides(),
-            SmallVector<int64_t>({0}), reinterpretCastOp.getStaticSizes(),
+            ArrayRef<int64_t>{0}, reinterpretCastOp.getStaticSizes(),
             reinterpretCastOp.getStaticStrides());
+        // The offset is now part of the base address. Keep the type of
+        // existing users of a dynamic-offset view through a compatible cast.
+        if (ShapedType::isDynamic(oldResultType.getStridesAndOffset().second))
+          rebased =
+              rewriter.create<memref::CastOp>(loc, oldResultType, rebased);
+        rewriter.replaceOp(reinterpretCastOp, rebased);
         continue;
       }
 

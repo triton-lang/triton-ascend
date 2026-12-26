@@ -1,4 +1,4 @@
-// RUN: triton-opt %s '--triton-to-unstructure=compile-on-910-95=True compile-mode=simd_simt_template' --mlir-print-op-generic | FileCheck %s
+// RUN: triton-opt %s '--triton-to-unstructure=compile-on-910-95=true compile-mode=simd_simt_template' --mlir-print-op-generic | FileCheck %s
 
 // An explicit volatile load must retain that property in indirect lowering.
 // CHECK-LABEL: sym_name = "volatile_indirect_load"

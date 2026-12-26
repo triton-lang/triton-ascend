@@ -1,3 +1,5 @@
+// REQUIRES: block-ptr
+// TODO: Migrate these block pointer cases to tensor descriptors.
 // Two modules in one file:
 //   1. POSITIVE: the sparse gather kernel from `fla/ops/nsa/nsa_fwd.py`
 //      (`parallel_nsa_fwd_kernel`), spelled with pointer-tensor loads/stores

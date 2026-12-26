@@ -1,5 +1,5 @@
 // RUN: triton-opt --triton-rewrite-tensor-descriptor-to-pointer --split-input-file %s | FileCheck %s --check-prefix=CHECK
-// RUN: triton-opt --triton-rewrite-tensor-descriptor-to-pointer --canonicalize "--triton-to-linalg=global-kernel=false named-ops=True" --split-input-file %s | FileCheck %s --check-prefix=CHECK-LINALG
+// RUN: triton-opt --triton-rewrite-tensor-descriptor-to-pointer --canonicalize "--triton-to-linalg=global-kernel=false named-ops=true" --split-input-file %s | FileCheck %s --check-prefix=CHECK-LINALG
 
 // -----
 
@@ -9,6 +9,8 @@
 // CHECK-NOT: tt.descriptor_load
 // CHECK-NOT: tt.descriptor_store
 // CHECK-NOT: !tt.tensordesc
+// CHECK-DAG: tt.reshape {{.*}} : tensor<16xi64> -> tensor<16x1xi64>
+// CHECK-DAG: tt.reshape {{.*}} : tensor<32xi64> -> tensor<1x32xi64>
 // CHECK: tt.load {{.*}}, {{.*}}, {{.*}} : tensor<16x32x!tt.ptr<f32>>
 // CHECK: tt.store
 //
@@ -25,10 +27,10 @@ module attributes {hacc.target = #hacc.target<"Ascend910B4">} {
     %c1 = arith.constant 1 : i64
     %c0 = arith.constant 0 : i32
     %Ns = arith.extsi %N : i32 to i64
-    %in_desc = tt.make_tensor_descriptor %in_ptr, [%M, %N], [%Ns, %c1] : <f32>, <tensor<16x32xf32>>
-    %out_desc = tt.make_tensor_descriptor %out_ptr, [%M, %N], [%Ns, %c1] : <f32>, <tensor<16x32xf32>>
-    %tile = tt.descriptor_load %in_desc[%c0, %c0] : !tt.tensordesc<tensor<16x32xf32>> -> tensor<16x32xf32>
-    tt.descriptor_store %out_desc[%c0, %c0], %tile : !tt.tensordesc<tensor<16x32xf32>>, tensor<16x32xf32>
+    %in_desc = tt.make_tensor_descriptor %in_ptr, [%M, %N], [%Ns, %c1] : <f32>, <16x32xf32>
+    %out_desc = tt.make_tensor_descriptor %out_ptr, [%M, %N], [%Ns, %c1] : <f32>, <16x32xf32>
+    %tile = tt.descriptor_load %in_desc[%c0, %c0] : !tt.tensordesc<16x32xf32> -> tensor<16x32xf32>
+    tt.descriptor_store %out_desc[%c0, %c0], %tile : !tt.tensordesc<16x32xf32>, tensor<16x32xf32>
     tt.return
   }
 }

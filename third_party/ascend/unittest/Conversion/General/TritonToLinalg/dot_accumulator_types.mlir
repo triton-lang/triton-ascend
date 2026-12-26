@@ -1,4 +1,4 @@
-// RUN: triton-opt --triton-to-linalg="named-ops=True" --split-input-file %s | FileCheck %s
+// RUN: triton-opt --triton-to-linalg="named-ops=true" --split-input-file %s | FileCheck %s
 
 // FP64 accumulation must retain its precision without FP32 casts.
 // CHECK-LABEL: func.func @dot_f64

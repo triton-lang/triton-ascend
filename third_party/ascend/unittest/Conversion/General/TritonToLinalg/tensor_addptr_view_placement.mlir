@@ -1,3 +1,4 @@
+// TODO: Migrate the commented block pointer cases to tt.descriptor_load/store.
 // RUN: triton-opt --triton-to-linalg --verify-each --split-input-file %s | FileCheck %s
 // RUN: sed 's/Ascend950PR_9579/Ascend910B2/g' %s | triton-opt --triton-to-linalg --verify-each --split-input-file | FileCheck %s
 
@@ -63,36 +64,36 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
 // Block-pointer producers retain use-site materialization. A dynamic advance
 // prevents the second pointer from folding to its MakeTensorPtr input; neither
 // descriptor may move across the observer merely because it is structured.
-// CHECK-LABEL: func.func @block_pointers_stay_at_use(
-// CHECK-SAME: %[[DIRECT:[^ ,]+]]: memref<?xf32>
-// CHECK-SAME: %[[ADVANCED:[^ ,]+]]: memref<?xf32>
-// CHECK-SAME: %[[OBSERVER:[^ ,]+]]: memref<?xf32>
-// CHECK-NOT: memref.reinterpret_cast %[[DIRECT]]
-// CHECK-NOT: memref.reinterpret_cast %[[ADVANCED]]
-// CHECK: %[[OBSERVED:.*]] = memref.load %[[OBSERVER]]
-// CHECK: %[[DIRECT_VIEW:.*]] = memref.reinterpret_cast %[[DIRECT]] to offset: [{{[^]]+}}], sizes: [8], strides: [1]
-// CHECK: memref.copy %[[DIRECT_VIEW]],
-// CHECK: %[[ADVANCED_VIEW:.*]] = memref.reinterpret_cast %[[ADVANCED]] to offset: [{{[^]]+}}], sizes: [8], strides: [1]
-// CHECK: memref.copy %[[ADVANCED_VIEW]],
-// CHECK: return %[[OBSERVED]] : f32
-module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
-  tt.func public @block_pointers_stay_at_use(%direct: !tt.ptr<f32>, %advanced: !tt.ptr<f32>, %observer: !tt.ptr<f32>, %out_direct: !tt.ptr<f32>, %out_advanced: !tt.ptr<f32>, %row: i32, %step: i32) -> f32 {
-    %parent = arith.constant 64 : i64
-    %one = arith.constant 1 : i64
-    %zero = arith.constant 0 : i32
-    %p = tt.make_tensor_ptr %direct, [%parent], [%one], [%row] {order = array<i32: 0>} : <tensor<8xf32>>
-    %q = tt.make_tensor_ptr %advanced, [%parent], [%one], [%row] {order = array<i32: 0>} : <tensor<8xf32>>
-    %next = tt.advance %q, [%step] : <tensor<8xf32>>
-    %observed = tt.load %observer : !tt.ptr<f32>
-    %a = tt.load %p : !tt.ptr<tensor<8xf32>>
-    %b = tt.load %next : !tt.ptr<tensor<8xf32>>
-    %out_p = tt.make_tensor_ptr %out_direct, [%parent], [%one], [%zero] {order = array<i32: 0>} : <tensor<8xf32>>
-    %out_q = tt.make_tensor_ptr %out_advanced, [%parent], [%one], [%zero] {order = array<i32: 0>} : <tensor<8xf32>>
-    tt.store %out_p, %a : !tt.ptr<tensor<8xf32>>
-    tt.store %out_q, %b : !tt.ptr<tensor<8xf32>>
-    tt.return %observed : f32
-  }
-}
+// BLOCK-PTR-LABEL: func.func @block_pointers_stay_at_use(
+// BLOCK-PTR-SAME: %[[DIRECT:[^ ,]+]]: memref<?xf32>
+// BLOCK-PTR-SAME: %[[ADVANCED:[^ ,]+]]: memref<?xf32>
+// BLOCK-PTR-SAME: %[[OBSERVER:[^ ,]+]]: memref<?xf32>
+// BLOCK-PTR-NOT: memref.reinterpret_cast %[[DIRECT]]
+// BLOCK-PTR-NOT: memref.reinterpret_cast %[[ADVANCED]]
+// BLOCK-PTR: %[[OBSERVED:.*]] = memref.load %[[OBSERVER]]
+// BLOCK-PTR: %[[DIRECT_VIEW:.*]] = memref.reinterpret_cast %[[DIRECT]] to offset: [{{[^]]+}}], sizes: [8], strides: [1]
+// BLOCK-PTR: memref.copy %[[DIRECT_VIEW]],
+// BLOCK-PTR: %[[ADVANCED_VIEW:.*]] = memref.reinterpret_cast %[[ADVANCED]] to offset: [{{[^]]+}}], sizes: [8], strides: [1]
+// BLOCK-PTR: memref.copy %[[ADVANCED_VIEW]],
+// BLOCK-PTR: return %[[OBSERVED]] : f32
+// module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
+//   tt.func public @block_pointers_stay_at_use(%direct: !tt.ptr<f32>, %advanced: !tt.ptr<f32>, %observer: !tt.ptr<f32>, %out_direct: !tt.ptr<f32>, %out_advanced: !tt.ptr<f32>, %row: i32, %step: i32) -> f32 {
+//     %parent = arith.constant 64 : i64
+//     %one = arith.constant 1 : i64
+//     %zero = arith.constant 0 : i32
+//     %p = tt.make_tensor_ptr %direct, [%parent], [%one], [%row] {order = array<i32: 0>} : <tensor<8xf32>>
+//     %q = tt.make_tensor_ptr %advanced, [%parent], [%one], [%row] {order = array<i32: 0>} : <tensor<8xf32>>
+//     %next = tt.advance %q, [%step] : <tensor<8xf32>>
+//     %observed = tt.load %observer : !tt.ptr<f32>
+//     %a = tt.load %p : !tt.ptr<tensor<8xf32>>
+//     %b = tt.load %next : !tt.ptr<tensor<8xf32>>
+//     %out_p = tt.make_tensor_ptr %out_direct, [%parent], [%one], [%zero] {order = array<i32: 0>} : <tensor<8xf32>>
+//     %out_q = tt.make_tensor_ptr %out_advanced, [%parent], [%one], [%zero] {order = array<i32: 0>} : <tensor<8xf32>>
+//     tt.store %out_p, %a : !tt.ptr<tensor<8xf32>>
+//     tt.store %out_q, %b : !tt.ptr<tensor<8xf32>>
+//     tt.return %observed : f32
+//   }
+// }
 
 // -----
 
@@ -167,9 +168,10 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
 // CHECK-LABEL: func.func @negative_origin_waits_for_operand(
 // CHECK-SAME: %[[SRC:[^ ,]+]]: memref<?xf32>
 // CHECK-SAME: %[[OBSERVER:[^ ,]+]]: memref<?xf32>
+// CHECK: %[[NEG:.*]] = arith.constant -2 : index
 // CHECK-NOT: memref.reinterpret_cast %[[SRC]]
 // CHECK: %[[OBSERVED:.*]] = memref.load %[[OBSERVER]]
-// CHECK: %[[VIEW:.*]] = memref.reinterpret_cast %[[SRC]] to offset: [{{[^]]+}}], sizes: [8], strides: [1]
+// CHECK: %[[VIEW:.*]] = memref.reinterpret_cast %[[SRC]] to offset: [%[[NEG]]], sizes: [8], strides: [1]
 // CHECK: memref.copy %[[VIEW]],
 // CHECK: return %[[OBSERVED]] : f32
 module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {

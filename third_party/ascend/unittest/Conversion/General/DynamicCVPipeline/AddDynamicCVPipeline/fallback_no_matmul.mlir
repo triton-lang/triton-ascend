@@ -1,4 +1,4 @@
-// RUN: triton-opt '--add_dynamic_cv_pipeline=compile-on-910-95=True' --debug-only=add-dynamic-cv-pipeline %s 2>&1 | FileCheck %s --implicit-check-not='note: see current operation:'
+// RUN: triton-opt '--add_dynamic_cv_pipeline=compile-on-910-95=true' --debug-only=add-dynamic-cv-pipeline %s 2>&1 | FileCheck %s --implicit-check-not='note: see current operation:'
 
 // Test: Module with no linalg.matmul. PreCheckMatmul sets ERRCODE_IGNORED,
 // AddDynamicCVPipeline falls back with a "Kernel not applicable..." warning

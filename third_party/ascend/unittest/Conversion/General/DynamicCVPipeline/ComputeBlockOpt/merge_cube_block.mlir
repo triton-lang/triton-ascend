@@ -229,7 +229,7 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
       %cube_alloc3 = memref.alloc() {ssbuffer.block_id = 19 : i32, ssbuffer.core_type = "CUBE"} : memref<128x128xf32>
       %cube_cond3 = arith.constant 1 : i1
       scf.if %cube_cond3 {
-        linalg.fill {ssbuffer.block_id = 19 : i32, ssbuffer.core_type = "CUBE"} ins(%cst : bf16) outs(%cube_alloc3 : memref<128x128xf32>)
+        linalg.fill {ssbuffer.block_id = 19 : i32, ssbuffer.core_type = "CUBE"} ins(%cst_f32 : f32) outs(%cube_alloc3 : memref<128x128xf32>)
       } {hivm.unlikely_condition, ssbuffer.block_id = 19 : i32}
       %cube_tensor3 = bufferization.to_tensor %cube_alloc3 restrict writable {ssbuffer.block_id = 19 : i32, ssbuffer.core_type = "CUBE"} : memref<128x128xf32> to tensor<128x128xf32>
       %cube_out3 = tensor.empty() {ssbuffer.block_id = 19 : i32, ssbuffer.core_type = "CUBE"} : tensor<128x128xf32>

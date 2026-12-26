@@ -21,6 +21,7 @@
  */
 
 #include "BlockPtrDecompose.h"
+#include "TritonControlFlowOpt/BlockPtrDecompose.h"
 #include "TritonMemoryAccess/Utils/BlockPointer.h"
 
 #include "ControlFlowRewrite.h"

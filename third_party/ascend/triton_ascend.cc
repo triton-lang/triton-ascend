@@ -242,16 +242,17 @@ void init_triton_ascend_passes_ttir(py::module &&m) {
     pm.addPass(mlir::triton::createMarkRedundantReduceIndexPass());
   });
 
-  m.def("add_triton_memory_access",
-        [](mlir::PassManager &pm, bool compileOn91095,
-           const std::string &compileMode, bool forceExplicitLoadTranspose) {
-          mlir::triton::TritonMemoryAccessOptions options;
-          options.forceExplicitLoadTranspose = forceExplicitLoadTranspose;
-          options.compileOn91095 = compileOn91095;
-          options.compileMode = compileMode;
-          pm.addPass(mlir::triton::createTritonOptimizeMemoryAccessPass(options));
-          pm.addPass(mlir::triton::createTritonConvertMemoryAccessPass(options));
-        });
+  m.def("add_triton_memory_access", [](mlir::PassManager &pm,
+                                       bool compileOn91095,
+                                       const std::string &compileMode,
+                                       bool forceExplicitLoadTranspose) {
+    mlir::triton::TritonMemoryAccessOptions options;
+    options.forceExplicitLoadTranspose = forceExplicitLoadTranspose;
+    options.compileOn91095 = compileOn91095;
+    options.compileMode = compileMode;
+    pm.addPass(mlir::triton::createTritonOptimizeMemoryAccessPass(options));
+    pm.addPass(mlir::triton::createTritonConvertMemoryAccessPass(options));
+  });
 
   m.def(
       "add_triton_to_linalg",

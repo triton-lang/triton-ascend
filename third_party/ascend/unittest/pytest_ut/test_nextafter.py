@@ -22,6 +22,7 @@ import pytest
 
 import triton
 import triton.language as tl
+from triton.backends.ascend.utils import AscendArchGen, arch_generation
 import triton.language.extra.cann.libdevice as libdevice
 import test_common
 
@@ -61,3 +62,16 @@ def test_nextafter(param_list):
     y_cal = torch.zeros(shape, dtype=eval('torch.' + dtype)).npu()
     triton_nextafter[ncore, 1, 1](x0, x1, y_cal, xblock, xblock_sub)
     test_common.validate_cmp(dtype, y_cal, y_ref)
+
+
+@pytest.mark.skipif(arch_generation() != AscendArchGen.GEN5, reason="Requires the A5 libdevice bitcode")
+@pytest.mark.parametrize("mode", ["default", "simt_only"])
+def test_libdevice_nextafter_neighbor(mode):
+    # Issue #3953: moving toward zero across a power of two changes the ULP size.
+    x = torch.tensor([-2, -1, 1, 2, 1e-40, float("inf"), 1, 1], dtype=torch.float32)
+    y = torch.tensor([-1, 0, 0, 0.5, 0, 0, 1, 2], dtype=torch.float32)
+    out = torch.empty_like(x, device="npu")
+    opts = {} if mode == "default" else {"compile_mode": mode}
+    triton_nextafter[(1, )](x.npu(), y.npu(), out, x.numel(), x.numel(), **opts)
+    expected = torch.nextafter(x, y)
+    torch.testing.assert_close(out.cpu().view(torch.int32), expected.view(torch.int32), rtol=0, atol=0)

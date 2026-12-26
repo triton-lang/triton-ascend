@@ -1,10 +1,12 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Exercise the small-grid policy with the packaged JIT continuation, without NPU."""
 import ast
+from concurrent.futures import Future
 from contextvars import ContextVar
 import importlib
 from functools import partial
 from pathlib import Path
+from runpy import run_path
 import shutil
 import subprocess
 import sys
@@ -37,7 +39,8 @@ def jit_source(tmp_path_factory):
     methods = [
         n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in ("create_binder", "run", "_run_jit_tail")
     ]
-    return ast.Module(body=[key, *methods], type_ignores=[])
+    future_kernel = run_path(str(root / "python/triton/runtime/_async_compile.py"))["FutureKernel"]
+    return ast.Module(body=[key, *methods], type_ignores=[]), future_kernel
 
 
 @pytest.fixture
@@ -46,7 +49,8 @@ def host(monkeypatch, jit_source):
                             runtime=SimpleNamespace(launch_enter_hook=None, launch_exit_hook=None))
     namespace = dict(knobs=knobs, is_namedtuple=lambda value: False, JITCallable=type("JITCallable", (), {}),
                      partial=partial, __package__="triton.runtime")
-    exec(compile(jit_source, "packaged-jit.py", "exec"), namespace)
+    source, future_kernel = jit_source
+    exec(compile(source, "packaged-jit.py", "exec"), namespace)
     package = "_small_grid_test"
 
     def module(name, **values):
@@ -68,7 +72,7 @@ def host(monkeypatch, jit_source):
     batching = importlib.import_module(package + ".block_batching")
     monkeypatch.setattr(batching, "_capture_state", lambda: False)
     monkeypatch.delenv("NPU_DEVICE_LIMIT", raising=False)
-    backend = SimpleNamespace(target=SimpleNamespace(arch="Ascend950"),
+    backend = SimpleNamespace(target=SimpleNamespace(arch="Ascend950"), parse_options=dict,
                               prepare_block_compile_options=Mock(side_effect=lambda options, **_: options))
     events = []
     state = SimpleNamespace(mode="aiv", abort=False, deferred=False)
@@ -77,27 +81,44 @@ def host(monkeypatch, jit_source):
         events.append("bind")
         return dict(x=x, n=n), [("*fp32", None), ("i32", None)], options
 
-    fn = SimpleNamespace(
-        fn=lambda: None, arg_names=["x", "n"], cache_key="source", used_global_vals={},
-        device_caches={d: [{}, batching.get_launch_handler().create_key_cache(), None, backend, bind]
-                       for d in (0, 1)})
+    def device_cache():
+        keys = batching.get_launch_handler().create_key_cache()
+        return [keys.kernel_cache, keys, None, backend, bind]
+
+    fn = SimpleNamespace(fn=lambda: None, arg_names=["x", "n"], cache_key="source", used_global_vals={},
+                         device_caches={d: device_cache()
+                                        for d in (0, 1)})
     fn._pack_args = lambda backend, kwargs, bound, spec, options: (options, {}, {}, {})
 
+    def executable(automatic):
+        return SimpleNamespace(metadata=SimpleNamespace(mix_mode=state.mode), function=automatic, packed_metadata=(),
+                               launch_metadata=lambda *args: None, _init_handles=lambda: None,
+                               run=lambda *args: events.append(("launch", automatic, args[:3])))
+
+    def prepare(baseline, ordinary, options, cache):
+        backend.prepare_block_compile_options(options, cache=cache)
+        events.append(("prepare", options["block_batching_factor"]))
+        plan = executable(options["block_batching_factor"] == "auto")
+        plan.baseline = baseline
+        return plan
+
+    backend.prepare_block_candidate = prepare
+
     def compile_kernel(key, signature, device, constexprs, options, attrs, warmup):
-        automatic = options.get("block_batching_factor") == "auto"
-        events.append(("compile", automatic, warmup))
+        assert "block_batching_factor" not in options or "block_batching_factor" in fn.arg_names
+        events.append(("compile", False, warmup))
         if state.abort:
             return None
-        kernel = SimpleNamespace(metadata=SimpleNamespace(mix_mode=state.mode), function=automatic, packed_metadata=(),
-                                 launch_metadata=lambda *args: None, _init_handles=lambda: None,
-                                 run=lambda *args: events.append(("launch", automatic, args[:3])))
-        if automatic:
-            kernel.baseline = SimpleNamespace(metadata=SimpleNamespace(mix_mode=state.mode), function=False,
-                                              packed_metadata=(), launch_metadata=lambda *args: None,
-                                              run=lambda *args: events.append(("launch", False, args[:3])))
-        result = SimpleNamespace(result=lambda: kernel) if state.deferred else kernel
-        fn.device_caches[device][0][key] = result
-        return result
+        kernel = executable(False)
+        kernels = fn.device_caches[device][0]
+        if state.deferred:
+            future = state.deferred
+            if future is True:
+                future = Future()
+                future.set_result(kernel)
+            return future_kernel(lambda value: kernels.__setitem__(key, value), future)
+        kernels[key] = kernel
+        return kernel
 
     fn._do_compile = compile_kernel
     tensor = SimpleNamespace(dtype="float32", shape=(4096, ), stride=lambda: (1, ), storage_offset=lambda: 0)
@@ -125,7 +146,7 @@ def test_a3_auto_uses_plain_launch_without_batching_work(host, monkeypatch, expl
     host.backend.target.arch = "Ascend910_9391"
     host.state.mode = mode
     forbidden = Mock(side_effect=AssertionError("A3 auto entered batching preparation"))
-    for name in ("_prepare_launch", "_capture_state", "_available_vector_cores", "_argument", "initialize_auto_kernel"):
+    for name in ("_prepare_launch", "_capture_state", "_available_vector_cores", "_argument"):
         monkeypatch.setattr(host.batching, name, forbidden)
     monkeypatch.setattr(host.batching.json, "dumps", forbidden)
     host.backend.prepare_block_compile_options = forbidden
@@ -165,22 +186,12 @@ def test_a3_manual_factors_keep_existing_dispatch(host, factor):
         assert "block_auto_contract" not in options
 
 
-def test_a3_unbound_auto_keeps_grid_lazy_without_analysis(host, monkeypatch):
-    host.backend.target.arch = "Ascend910_9391"
-    forbidden = Mock(side_effect=AssertionError("A3 fallback inspected launch inputs"))
-    monkeypatch.setattr(host.batching, "_capture_state", forbidden)
-    host.fn.device_caches[0][4] = forbidden
-    options, grid = host.batching.prepare_launch(host.fn, (host.tensor, 4096),
-                                                 dict(block_batching_factor="auto", block_auto_contract="old contract"),
-                                                 forbidden, False, 0, host.backend)
-    assert options == {} and grid is forbidden
-    forbidden.assert_not_called()
-
-
-@pytest.mark.parametrize("arch", ["Ascend910B1", "Ascend910B4", "Ascend950PR_9579", "Ascend910_9589"])
-def test_other_supported_targets_still_select_auto(host, arch):
+@pytest.mark.parametrize("arch,automatic", [("Ascend910B1", False), ("Ascend910B4", False), ("Ascend950PR_9579", True),
+                                            ("Ascend910_9589", True)])
+@pytest.mark.parametrize("options", [{}, {"block_batching_factor": "auto"}])
+def test_automatic_selection_is_a5_only(host, arch, automatic, options):
     host.backend.target.arch = arch
-    assert host.run((256, )).function is True
+    assert host.run((256, ), **options).function is automatic
 
 
 @pytest.mark.parametrize("mode", ["aiv", "aic", "mix"])
@@ -202,7 +213,6 @@ def test_vector_core_boundary_is_independent_of_mode(host, monkeypatch, mode, gr
         forbidden = Mock(side_effect=AssertionError("small grid entered automatic batching"))
         monkeypatch.setattr(host.batching, "_argument", forbidden)
         monkeypatch.setattr(host.batching.json, "dumps", forbidden)
-        monkeypatch.setattr(host.batching, "initialize_auto_kernel", forbidden)
         host.backend.prepare_block_compile_options = forbidden
     first = host.run(grid, **options)
     before = len([e for e in host.events if isinstance(e, tuple) and e[0] == "compile"])
@@ -288,16 +298,14 @@ def test_clearing_executables_allows_automatic_selection_again(host):
     assert host.run((256, )).function is True
 
 
-def test_existing_cv_bundle_keeps_grid_dependent_selection(host):
+def test_cv_plan_survives_grid_changes(host):
+    host.state.mode = "mix"
     automatic = host.run((256, ))
     assert host.run((1, )) is automatic.baseline
-    kernels, cache = host.fn.device_caches[0][:2]
-    auto_key = next(key for key, kernel in kernels.items() if kernel is automatic)
-    cache[("block_auto_cache_grid", auto_key)] = (256, 1, 1)
-    changed = host.run((512, ))
-    assert changed is not automatic and changed.function is True
-    assert host.run((512, )) is changed
+    assert host.run((512, )) is automatic
     assert host.run((256, )) is automatic
+    assert host.events.count(("prepare", "auto")) == 1
+    assert len(host.fn.device_caches[0][0]) == 1
 
 
 @pytest.mark.parametrize("grid", [(28, ), (56, ), (2, 7, 4), [28], [2, 7, 4]])
@@ -337,6 +345,11 @@ def test_warm_small_grid_keeps_dynamic_reuse_owner(host, monkeypatch, arch):
     monkeypatch.setitem(sys.modules, bridge.__name__, bridge)
     assert host.run((28, )) == "reused"
     handler.run.assert_called_once()
+    grid = Mock(return_value=(256, ))
+    assert host.run(grid, block_batching_factor=1) == "reused"
+    assert handler.run.call_args.args[2] == {}
+    assert handler.run.call_args.args[3] is grid
+    grid.assert_not_called()
 
 
 @pytest.mark.parametrize("factor", [1, 2, 4, "auto"])
@@ -349,36 +362,66 @@ def test_fast_path_preserves_explicit_factors_and_kernel_arguments(host, monkeyp
     prepare = Mock(wraps=host.batching._prepare_launch)
     monkeypatch.setattr(host.batching, "_prepare_launch", prepare)
     host.run((28, ), block_batching_factor=factor)
-    if factor == 1:
-        prepare.assert_not_called()
-    else:
-        prepare.assert_called_once()
+    prepare.assert_not_called()
+    host.backend.prepare_block_compile_options.assert_not_called()
 
 
-def test_auto_warm_launch_keeps_plain_capture_cache_ready(host, monkeypatch):
+def test_capture_cannot_prepare_a_new_manual_candidate(host, monkeypatch):
     automatic = host.run((256, ))
     host.events.clear()
     monkeypatch.setattr(host.batching, "_capture_state", lambda: True)
-    plain = host.run((256, ))
+    plain = host.run((256, ), block_batching_factor=2)
     assert plain is automatic.baseline
     assert host.events == ["bind", ("launch", False, (256, 1, 1))]
 
 
-def test_async_auto_warmup_registers_its_baseline_without_recompiling(host, monkeypatch):
+def test_async_warmup_publishes_only_consumed_kernels(host):
+    host.state.deferred = True
+    kernels = host.fn.device_caches[0][0]
+    tasks = [host.run((1, ), warmup=True, num_warps=n) for n in (1, 2, 4, 8)]
+    assert not kernels
+    assert host.run((1, ), warmup=True, num_warps=1) is tasks[0]
+    assert host.events.count(("compile", False, True)) == 4
+    first = host.run((1, ), num_warps=1)
+    assert list(kernels.values()) == [first]
+    assert first is tasks[0].result()
+    for task in tasks[1:]:
+        task.result()
+    assert len(kernels) == 4
+    assert not kernels.pending
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_async_compile_failure_allows_retry(host, cancel):
+    future = host.state.deferred = Future()
+    host.run((256, ), warmup=True)
+    if cancel:
+        future.cancel()
+    else:
+        future.set_exception(RuntimeError("compile failed"))
+    host.state.deferred = False
+    assert host.run((1, )).function is False
+    assert host.events.count(("compile", False, False)) == 1
+
+
+def test_async_auto_warmup_registers_its_baseline_without_recompiling(host):
     host.state.deferred = True
     pending = host.run((256, ), warmup=True)
-    automatic = pending.result()
+    assert not host.fn.device_caches[0][0]
+    assert host.events == ["bind", ("compile", False, True)]
+    baseline = pending.result()
+    assert host.events[-1] == ("prepare", "auto")
     host.events.clear()
-    monkeypatch.setattr(host.batching, "_capture_state", lambda: True)
-    assert host.run((256, )) is automatic.baseline
-    assert host.events == ["bind", ("launch", False, (256, 1, 1))]
+    assert host.run((256, )).baseline is baseline
+    assert host.run((1, )) is baseline
+    assert host.events == ["bind", ("launch", True, (256, 1, 1)), "bind", ("launch", False, (1, 1, 1))]
 
 
 @pytest.mark.parametrize("warmup", [False, True])
 def test_callable_grid_and_compile_hook_warmup_are_preserved(host, warmup):
     grid = Mock(return_value=(56, ))
     kernel = host.run(grid, warmup=warmup)
-    grid.assert_called_once()
+    assert grid.call_count == (0 if warmup else 1)
     assert host.events.count("bind") == 1
     assert ("compile", False, warmup) in host.events
     launches = [e for e in host.events if isinstance(e, tuple) and e[0] == "launch"]
@@ -408,10 +451,14 @@ def test_device_limit_snapshot_and_cache_lifetime(host, monkeypatch):
     assert host.run((16, )).function is False
     # A smaller effective limit does not invalidate an already compiled F1.
     assert host.run((17, )).function is False
+    assert host.properties.call_count == 2
+    # Only a new executable needs to query the current device again.
+    host.fn.device_caches[0][0].clear()
+    assert host.run((16, )).function is False
     assert host.properties.call_count == 3
-    host.fn.device_caches[0][1].clear()
-    host.run((16, ))
-    assert host.properties.call_count == 4
+    host.fn.device_caches[0][0].clear()
+    assert host.run((17, )).function is True
+    assert host.properties.call_count == 3
 
 
 @pytest.mark.parametrize("explicit_auto", [False, True])
@@ -484,20 +531,82 @@ def test_packaged_jit_prepares_backend_runner_once(host, monkeypatch, bind_handl
         create_cache.assert_called_once_with()
         bind_runner.assert_called_once_with(fn, backend, fn._run_jit_tail, fn.device_caches[0][1])
         assert isinstance(fn.device_caches[0][1], host.batching._BatchLaunchCache)
-        assert callable(fn.device_caches[0][1].reset_launch)
+        assert fn.device_caches[0][0] is fn.device_caches[0][1].kernel_cache
+        assert not fn.device_caches[0][0].pending
     assert host.events.count("bind") == 3
     assert len([event for event in host.events if isinstance(event, tuple) and event[0] == "launch"]) == 3
 
 
-def test_explicit_factors_and_autotune_do_not_query_new_policy(host):
-    for factor in (1, 2, 4):
-        host.run((16, ), block_batching_factor=factor)
+def test_explicit_f1_and_autotune_do_not_query_new_policy(host):
+    host.run((16, ), block_batching_factor=1)
     token = host.scope.set(host.fn.fn)
     try:
-        host.run((16, ))
+        for factor in (1, 2, 4, "auto"):
+            host.run((4096, ), block_batching_factor=factor)
     finally:
         host.scope.reset(token)
     host.properties.assert_not_called()
+    host.backend.prepare_block_compile_options.assert_not_called()
+
+
+def test_explicit_f1_callable_grid_reuses_ordinary_entry_during_autotune(host, monkeypatch):
+    base = host.run((1, ))
+    grid = Mock(return_value=(256, ))
+    forbidden = Mock(side_effect=AssertionError("explicit F1 entered batching policy"))
+    monkeypatch.setattr(host.batching, "_request", forbidden)
+    monkeypatch.setattr(host.fn, "_do_compile", forbidden)
+    token = host.scope.set(host.fn.fn)
+    host.events.clear()
+    try:
+        assert host.run(grid, warmup=True, block_batching_factor=1) is base
+        grid.assert_not_called()
+        assert host.run(grid, block_batching_factor=1) is base
+    finally:
+        host.scope.reset(token)
+    grid.assert_called_once_with(dict(x=host.tensor, n=4096))
+    assert host.events == ["bind", "bind", ("launch", False, (256, 1, 1))]
+
+
+@pytest.mark.parametrize("factor", ["auto", 1, 2, 4])
+def test_tuned_callback_reuses_f1_without_changing_caller_options(host, monkeypatch, factor):
+    base = host.run((1, ))
+    opts = {"block_batching_factor": factor, "num_warps": 4}
+    run = host.fn.device_caches[0][3].jit_run
+    grid = Mock(return_value=(256, ))
+    forbidden = Mock(side_effect=AssertionError("tuned callback requested a batching plan"))
+    monkeypatch.setattr(host.batching, "_grid", forbidden)
+    token = host.scope.set(host.fn.fn)
+    try:
+        warm = run((host.tensor, 4096), opts, grid, True, 0, 42)
+        grid.assert_not_called()
+        assert warm is not base
+        assert run((host.tensor, 4096), opts, grid, False, 0, 42) is warm
+    finally:
+        host.scope.reset(token)
+    assert opts == {"block_batching_factor": factor, "num_warps": 4}
+    grid.assert_called_once_with(dict(x=host.tensor, n=4096))
+
+
+def test_explicit_f1_preserves_same_named_argument(host):
+    host.fn.arg_names.append("block_batching_factor")
+    binder = Mock(wraps=host.fn.device_caches[0][4])
+    host.fn.device_caches[0][4] = binder
+    host.run(lambda _: (256, ), block_batching_factor=1)
+    assert binder.call_args.kwargs == dict(block_batching_factor=1)
+
+
+@pytest.mark.parametrize("options", [
+    dict(block_batching_factor=True),
+    dict(block_batching_factor=1.0),
+    dict(block_batching_factor=1, block_batching_axis=3),
+    dict(block_batching_factor=1, block_batching_layout="invalid"),
+])
+def test_callable_grid_preserves_explicit_option_validation(host, options):
+    grid = Mock(return_value=(256, ))
+    with pytest.raises(ValueError):
+        host.run(grid, **options)
+    grid.assert_not_called()
+    assert not host.events
 
 
 def test_core_properties_are_cached_per_current_device(monkeypatch):
@@ -521,3 +630,281 @@ def test_core_properties_are_cached_per_current_device(monkeypatch):
     current.return_value = 0
     assert utils.get_device_core() == (28, 56)
     assert query.call_count == 2
+
+
+def test_plan_lookup_follows_the_current_grid(host, monkeypatch):
+    plan = host.run((256, ))
+    base = plan.baseline
+    reads = []
+
+    class Entry(SimpleNamespace):
+
+        def __getattribute__(self, name):
+            if name in ("_auto_plan", "_manual_plans"):
+                reads.append(name)
+            return super().__getattribute__(name)
+
+    kernels = host.fn.device_caches[0][0]
+    entry = Entry(**vars(base))
+    kernels[next(iter(kernels))] = entry
+    monkeypatch.setattr(host.batching, "_wait", Mock(side_effect=AssertionError("waited on a ready plan")))
+    for grid in ((0, 256), (1, ), (55, ), (2, 7, 4)):
+        assert host.run(grid) is entry
+        assert host.run(grid, block_batching_factor=2) is entry
+    assert host.run((256, ), block_batching_factor=1) is entry
+    assert not reads
+    assert host.run((57, )) is plan
+    assert host.run([256], block_batching_factor="auto") is plan
+    assert reads == ["_auto_plan", "_auto_plan"]
+
+
+def test_static_manual_f1_is_reused_but_context_fallback_retries(host, monkeypatch):
+    base = host.run((1, ))
+    backend = host.fn.device_caches[0][3]
+    prepare = Mock(side_effect=[base, host.batching._F1_ONLY, SimpleNamespace(**vars(base))])
+    monkeypatch.setattr(backend, "prepare_block_candidate", prepare)
+    for grid in (128, 256, 512):
+        assert host.run((grid, ), block_batching_factor=2) is base
+    assert prepare.call_count == 2
+    assert host.run((128, ), block_batching_factor=4) is not base
+    assert prepare.call_count == 3
+
+
+@pytest.mark.parametrize("second", [1, "auto", 2])
+def test_concurrent_cold_call_has_one_ordinary_creator(host, monkeypatch, second):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    entered, joined, release = Event(), Event(), Event()
+    # Bind the device runner first, then start with an empty executable cache.
+    host.run((1, ))
+    host.fn.device_caches[0][0].clear()
+    compile_kernel = host.fn._do_compile
+    wait = host.batching._wait
+
+    def blocked(*args):
+        entered.set()
+        assert release.wait(5)
+        return compile_kernel(*args)
+
+    def waiting(task):
+        joined.set()
+        return wait(task)
+
+    monkeypatch.setattr(host.batching, "_wait", waiting)
+    compile_count = Mock(side_effect=blocked)
+    monkeypatch.setattr(host.fn, "_do_compile", compile_count)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        try:
+            first = pool.submit(host.run, (256, ))
+            assert entered.wait(3)
+            caller = pool.submit(host.run, (256, ), block_batching_factor=second)
+            assert joined.wait(3)
+        finally:
+            release.set()
+        result, other = first.result(), caller.result()
+    assert getattr(other, "baseline", other) is result.baseline
+    assert compile_count.call_count == 1
+
+
+def test_policy_change_invalidates_plans_and_preserves_the_base(host, monkeypatch):
+    plan = host.run((256, ))
+    manual = host.run((256, ), block_batching_factor=2)
+    monkeypatch.setenv("NPU_DEVICE_LIMIT", "8,16")
+    host.properties.return_value = dict(num_aicore=8, num_vectorcore=16)
+    assert host.run((16, )) is plan.baseline
+    assert host.fn.device_caches[0][1]["block_auto_vector_cores"] == 16
+    assert host.run((17, )) is plan.baseline
+    assert host.run((17, ), block_batching_factor=2) is not manual
+    assert host.events.count(("prepare", "auto")) == 1
+    assert host.events.count(("compile", False, False)) == 1
+
+
+@pytest.mark.parametrize(
+    "options",
+    [{}, {"block_batching_factor": 2}, {"block_batching_factor": 4, "block_batching_layout": "semantic_only"}])
+def test_small_grid_defers_scoring_until_large_grid(host, monkeypatch, options):
+    plan = host.run((256, ), **options)
+    monkeypatch.setenv("TA_BLOCK_BATCHING_CORE_FLOOR", "8")
+    with monkeypatch.context() as checks:
+        forbidden = Mock(side_effect=AssertionError("read scoring policy for a small grid"))
+        checks.setattr(host.batching, "_resources", forbidden)
+        assert host.run((56, ), **options) is plan.baseline
+        assert host.run((8, ), warmup=True, **options) is plan.baseline
+    updated = host.run((256, ), **options)
+    if options:
+        assert updated is not plan and updated.baseline is plan.baseline
+    else:
+        assert updated is plan.baseline
+    host.properties.assert_called_once_with(0)
+
+
+def test_manual_grid_tracks_device_limit_changes(host, monkeypatch):
+    options = dict(block_batching_factor=2)
+    base = host.run((28, ), **options)
+    monkeypatch.setenv("NPU_DEVICE_LIMIT", "8,16")
+    host.properties.return_value = dict(num_vectorcore=16)
+    assert host.run((28, ), **options).baseline is base
+    monkeypatch.delenv("NPU_DEVICE_LIMIT")
+    host.properties.return_value = dict(num_vectorcore=56)
+    assert host.run((28, ), **options) is base
+    assert host.properties.call_count == 3
+
+
+def test_concurrent_manual_preparation_does_not_block_f1(host, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    entered, release = Event(), Event()
+    base = host.run((1, ))
+    backend = host.fn.device_caches[0][3]
+    prepare = backend.prepare_block_candidate
+
+    def slow_prepare(*args):
+        entered.set()
+        assert release.wait(5)
+        return prepare(*args)
+
+    monkeypatch.setattr(backend, "prepare_block_candidate", slow_prepare)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        try:
+            first = pool.submit(host.run, (256, ), block_batching_factor=2)
+            assert entered.wait(5)
+            other = pool.submit(host.run, (512, ), block_batching_factor=2)
+            assert pool.submit(host.run, (1, )).result(timeout=2) is base
+            assert pool.submit(host.run, (512, ), block_batching_factor=1).result(timeout=2) is base
+        finally:
+            release.set()
+        assert first.result() is other.result()
+    assert host.events.count(("prepare", 2)) == 1
+
+
+def test_clear_during_preparation_keeps_new_entry_plain(host, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    entered, release = Event(), Event()
+    prepare = host.backend.prepare_block_candidate
+
+    def block(*args):
+        entered.set()
+        assert release.wait(5)
+        return prepare(*args)
+
+    monkeypatch.setattr(host.backend, "prepare_block_candidate", block)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            first = pool.submit(host.run, (256, ))
+            assert entered.wait(5)
+            host.fn.device_caches[0][0].clear()
+            new = host.run((1, ))
+        finally:
+            release.set()
+        assert first.result().baseline is not new
+    assert host.run((512, )) is new
+    assert host.events.count(("prepare", "auto")) == 1
+
+
+def test_candidate_launch_failure_is_never_replayed(host):
+    first = host.run((256, ))
+    first.run = Mock(side_effect=RuntimeError("submission failed"))
+    host.events.clear()
+    with pytest.raises(RuntimeError, match="submission failed"):
+        host.run((512, ))
+    first.run.assert_called_once()
+    assert host.events == ["bind"]
+
+
+@pytest.mark.parametrize("warmup", [False, True])
+def test_changed_global_still_fails_on_cache_hit(host, warmup):
+    host.run((256, ))
+    host.fn.used_global_vals[("N", 1)] = (32, {"N": 64})
+    host.events.clear()
+    with pytest.raises(RuntimeError, match="Global variable N has changed"):
+        host.run((256, ), warmup=warmup)
+    assert host.events == ["bind"]
+
+
+def test_async_warmup_has_one_publisher_and_cannot_replace_a_new_entry(host):
+    host.state.deferred = True
+    old = host.run((256, ), warmup=True)
+    assert host.run((256, ), warmup=True) is old
+    assert host.events.count(("compile", False, True)) == 1
+    host.fn.device_caches[0][0].clear()
+    host.state.deferred = False
+    current = host.run((1, ))
+    old.finalize_compile(SimpleNamespace())
+    assert host.run((256, )) is current
+    assert ("prepare", "auto") not in host.events
+
+
+def test_consumed_future_can_be_reused_after_clear(host, monkeypatch):
+    host.state.deferred = True
+    pending = host.run((1, ), warmup=True)
+    baseline = pending.result()
+    kernels = host.fn.device_caches[0][0]
+    kernels.clear()
+    monkeypatch.setattr(host.fn, "_do_compile", Mock(return_value=pending))
+    assert host.run((1, )) is baseline
+    assert list(kernels.values()) == [baseline]
+    assert not kernels.pending
+
+
+@pytest.mark.parametrize("during_submit", [False, True])
+def test_cleared_async_warmup_cannot_repopulate_empty_cache(host, monkeypatch, during_submit):
+    host.state.deferred = True
+    kernels = host.fn.device_caches[0][0]
+    compile_kernel = host.fn._do_compile
+
+    def submit(*args):
+        pending = compile_kernel(*args)
+        kernels.clear()
+        return pending
+
+    if during_submit:
+        monkeypatch.setattr(host.fn, "_do_compile", submit)
+    pending = host.run((256, ), warmup=True)
+    if not during_submit:
+        kernels.clear()
+    pending.result()
+    assert not kernels
+    assert ("prepare", "auto") not in host.events
+
+
+def test_error_wakes_waiter_and_next_request_can_retry(host, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    joined = Event()
+    base = host.run((1, ))
+    backend = host.fn.device_caches[0][3]
+    wait = host.batching._wait
+
+    def fail(*args):
+        assert joined.wait(5)
+        raise RuntimeError("candidate failed")
+
+    def waiting(task):
+        joined.set()
+        return wait(task)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(backend, "prepare_block_candidate", fail)
+        patch.setattr(host.batching, "_wait", waiting)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            calls = [pool.submit(host.run, (256, ), block_batching_factor=2) for _ in range(2)]
+            for call in calls:
+                with pytest.raises(RuntimeError, match="candidate failed"):
+                    call.result(timeout=6)
+    assert host.run((256, ), block_batching_factor=2).baseline is base
+
+
+def test_reissuing_pending_compile_after_clear_does_not_resume_old_auto(host, monkeypatch):
+    host.state.deferred = True
+    pending = host.run((256, ), warmup=True)
+    stale = pending.finalize_compile
+    kernels = host.fn.device_caches[0][0]
+    kernels.clear()
+    monkeypatch.setattr(host.fn, "_do_compile", Mock(return_value=pending))
+    assert host.run((1, ), warmup=True) is pending
+    stale(object())
+    assert not kernels
+    base = pending.result()
+    assert host.run((256, )) is base
+    assert ("prepare", "auto") not in host.events

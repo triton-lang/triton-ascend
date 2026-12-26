@@ -73,17 +73,15 @@ from triton.backends.ascend.utils import (
     is_cann_version_at_least,
 )
 from triton.backends.ascend.driver import (NPUUtils)
-from triton.backends.ascend.block_batching import BatchRequest, IMPLEMENTATION_VERSION
-from triton.backends.ascend.block_batching_worker import BatchCompileError, BatchDecline, _active_attempt
-from triton.backends.ascend.block_batching_report import memory_compile_options as batching_memory_compile_options
-from triton.backends.ascend.block_batching_report import vv_layout_refusal as batching_vv_layout_refusal
-from triton.backends.ascend.block_batching_report import vv_computation_refusal as batching_vv_computation_refusal
-from triton.backends.ascend.block_batching_report import vv_memory_lowering_refusal as batching_vv_memory_lowering_refusal
-from triton.backends.ascend.block_batching_report import (
+from triton.backends.ascend import block_batching as batching
+from triton.backends.ascend.block_batching import (
+    IMPLEMENTATION_VERSION,
     VALIDATION_POLICY,
+    BatchDecline,
+    BatchCompileError,
     CV_AUTO_BLOCKIFY_LOWERINGS,
     CV_MASKED_BATCH_LOWERINGS,
-    validate_compilation_result,
+    is_a5_target as _is_a5_target_arch,
 )
 from triton.backends.ascend.program_grid import (
     DEFAULT_GRAPH_OPTIMIZATION_RULE_MASK,
@@ -435,8 +433,7 @@ def make_ttir(mod, metadata, opt):
             _extents = ", ".join(f"{extent} : i32" for extent in opt.block_batching_grid)
             mod.set_attr("hacc.block_batching_grid", _builder.parse_attr(f"[{_extents}]"))
         batch_source = str(mod)
-        from .block_batching_report import _has_dot
-        cv = _has_dot(mod)
+        cv = batching.has_dot(mod)
         layout_policy = "semantic_only" if cv else opt.block_batching_layout
         batch_matmul = opt.enable_hivm_batch_matmul
         if batch_matmul is None and not opt.target_arch.startswith("Ascend950"):
@@ -468,20 +465,18 @@ def make_ttir(mod, metadata, opt):
         report["guard"]["axis"] = report["selected_axis"]
         if report.get("cv_lowering") in CV_MASKED_BATCH_LOWERINGS:
             report["guard"]["require_same_fractal_bounds"] = True
-            from .block_batching_guard import static_cv_mask_refusal
-            reason = static_cv_mask_refusal(report["guard"])
+            reason = batching.mask_refusal(report["guard"])
             if reason:
                 return BatchDecline(reason, "ttir")
-        from .block_batching_guard import bind_plan
-        bind_plan(report["guard"], batch_source)
+        report["guard"]["source_fingerprint"] = hashlib.sha256(batch_source.encode()).hexdigest()
         report["owner"] = "block_batching"
-        refusal = batching_vv_computation_refusal(report)
+        refusal = batching.vv_computation_refusal(report)
         if refusal:
             return BatchDecline(
                 refusal, "ttir",
                 analysis={"stage": "source", "computation": report["computation"], "operations": report["operations"]})
         report["admission"] = {"version": 1, "source": "proven", "layout": "pending", "memory_lowering": "pending"}
-        refusal = batching_vv_layout_refusal(report)
+        refusal = batching.vv_layout_refusal(report)
         if refusal:
             return BatchDecline(
                 refusal, "ttir",
@@ -702,7 +697,7 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=True):
 
         if "block_batching" in metadata:
             report = metadata["block_batching"]
-            refusal = batching_vv_memory_lowering_refusal(report)
+            refusal = batching.vv_memory_lowering_refusal(report)
             if refusal:
                 analysis = {
                     key: report[key]
@@ -929,7 +924,6 @@ def _save_npuir_debug_output(stdout_bytes: bytes, stderr_bytes: bytes, tmpdir: s
 
 
 def _run_vendor_npubin(cmd, env, opt, metadata, tmpdir, bin_path, *, cv_resources):
-    from .block_batching_vendor import classify_vendor_failure, require_candidate_binary
     report = metadata.get("block_batching")
     try:
         result = subprocess.run(cmd, env=env, capture_output=True, check=True)
@@ -937,14 +931,15 @@ def _run_vendor_npubin(cmd, env, opt, metadata, tmpdir, bin_path, *, cv_resource
         if opt.debug:
             _save_npuir_debug_output(error.stdout, error.stderr, tmpdir, metadata["hash"])
         if report is not None:
-            decline = classify_vendor_failure(error, report, opt, cv_resources=cv_resources)
+            decline = batching.vendor_decline(error, report, cv_resources)
             if decline is not None:
                 return decline
         raise
     if opt.debug:
         _save_npuir_debug_output(result.stdout, result.stderr, tmpdir, metadata["hash"])
     if report is not None:
-        require_candidate_binary(bin_path, result)
+        if not Path(bin_path).is_file() or not Path(bin_path).stat().st_size:
+            raise BatchCompileError("missing candidate binary", stage="npubin")
     return result
 
 
@@ -958,11 +953,11 @@ def _finish_batch_compilation(metadata, opt, npu_compiler_path, bin_path):
     if "block_batching" in metadata:
         if _batching_backend_revision(npu_compiler_path) != opt.block_batching_backend_revision:
             raise BatchCompileError("BACKEND_CHANGED_DURING_COMPILE", stage="npubin")
-        decline = validate_compilation_result(metadata)
+        decline = batching.validate_compilation_result(metadata)
         if decline is not None:
             return decline
         metadata["block_batching_binary_sha256"] = hashlib.sha256(Path(bin_path).read_bytes()).hexdigest()
-        metadata["block_batching_plan_sha256"] = metadata["block_batching"]["guard"]["plan_fingerprint"]
+        metadata["block_batching_plan_sha256"] = batching.digest(metadata["block_batching"])
     return Path(bin_path).read_bytes()
 
 
@@ -1180,7 +1175,7 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
                 _compile_option_list += ["--enable-tla-mode=true"]
             _compile_option_list += _full_row_copy_compile_options(metadata, npu_compiler_path)
             if "block_batching" in metadata:
-                for option in batching_memory_compile_options(metadata, npu_compiler_path,
+                for option in batching.memory_compile_options(metadata, npu_compiler_path,
                                                               _supports_full_row_copy_inlining):
                     if option not in _compile_option_list:
                         _compile_option_list.append(option)
@@ -1487,10 +1482,6 @@ def _is_register_based_target_arch(arch: str) -> bool:
     return is_register_based_arch(arch)
 
 
-def _is_a5_target_arch(arch: str) -> bool:
-    return isinstance(arch, str) and arch.startswith(("Ascend910_95", "Ascend950"))
-
-
 def _get_libdevice_compile_state() -> bool:
     return bool(os.getenv("TRITON_ENABLE_LIBDEVICE", False))
 
@@ -1561,13 +1552,10 @@ class NPUOptions:
     # Parent-resolved (architecture, graph core count, effective core limit,
     # SIMT stack bytes). Included in the normal option hash and worker request.
     block_compile_context: Optional[Tuple] = None
-    # JIT launches inject "auto" when omitted. This internal default also
-    # serves direct compilation without a launch contract, which uses F1.
+    # Ordinary compilation always uses F1. Only candidate compilation changes it.
     block_batching_factor: Union[int, str] = 1
     block_batching_axis: int = -1
-    # Original launch extents, including resolved callable grids for automatic
-    # axis selection. This compile option distinguishes cached axis choices when
-    # runtime grid dimensions change. VV permits partial final groups.
+    # First concrete grid for candidate axis selection. The launcher uses the live grid.
     block_batching_grid: Tuple[int] = None
     block_batching_layout: str = "auto"
     block_batching_implementation: int = field(default=IMPLEMENTATION_VERSION, init=False)
@@ -1700,15 +1688,12 @@ class NPUOptions:
     use_bytecode: bool = field(default=False, init=False)
 
     def __post_init__(self, arch, rule_mask):
-        BatchRequest(1 if self.block_batching_factor == "auto" else self.block_batching_factor,
-                     self.block_batching_axis)
+        batching.validate(self.block_batching_factor, self.block_batching_axis, self.block_batching_layout)
         if self.block_batching_grid is not None:
             grid = tuple(self.block_batching_grid)
             if len(grid) != 3 or any(type(x) is not int or x < 1 for x in grid):
                 raise ValueError("block_batching_grid must be three positive integers")
             object.__setattr__(self, "block_batching_grid", grid)
-        if self.block_batching_layout not in ("auto", "semantic_only"):
-            raise ValueError("block_batching_layout must be auto or semantic_only")
         if self.block_batching_factor == 1:
             object.__setattr__(self, "block_batching_layout", "semantic_only")
         if self.block_batching_factor == "auto" or self.block_batching_factor > 1:
@@ -1941,13 +1926,7 @@ class AscendBackend(BaseBackend):
     # Set by proton's InstrumentationHook; mirrors CUDABackend.instrumentation.
     instrumentation = None
 
-    @staticmethod
-    def get_jit_reuse_handler():
-        # Reuse the existing backend continuation; batching owns its launch
-        # hints and leaves the common JIT and reuse implementation unchanged.
-        from .block_batching import get_launch_handler
-
-        return get_launch_handler()
+    get_jit_reuse_handler = staticmethod(batching.get_launch_handler)
 
     @staticmethod
     def get_exact_request_scope():
@@ -1965,8 +1944,6 @@ class AscendBackend(BaseBackend):
         # legacy selectors affect alignment specialization and the cache key.
         normalized = _remove_deprecated_npu_options(options, in_place=True)
         return normalized.get("compile_mode", NPUOptions.compile_mode) == "simt_only"
-
-    _warm_binding_policy = use_alignment_specialization
 
     def __init__(self, target: GPUTarget) -> None:
         super().__init__(target)
@@ -2058,38 +2035,12 @@ class AscendBackend(BaseBackend):
         if AscendBackend.instrumentation:
             AscendBackend.instrumentation.load_dialects(ctx)
 
-    def compilation_cache_scope(self, src, key):
-        from triton.runtime.cache import get_cache_manager
-        if hasattr(src, "block_batching_source_hash") and _active_attempt.get() is None:
-            from .block_batching_worker import flat_cache
-            return flat_cache(key)
-        return nullcontext(get_cache_manager(key))
-
     def make_compilation_writer(self, src, options, cache, override_enabled):
-        # The backend instance belongs to this compilation. Keep the source
-        # available to the debug stage without serializing its path in metadata.
         self._debug_jit_fn = getattr(src, "fn", None)
-        if not hasattr(src, "block_batching_source_hash"):
-            return nullcontext(cache)
-        if options.block_batching_factor > 1 and (override_enabled or options.ir_override):
-            raise BatchCompileError("unisolated candidate override reached stage writer", stage="config")
-        from triton.runtime.cache import FileCacheManager
-        if type(cache) is not FileCacheManager:
-            raise BatchCompileError("custom cache reached frozen source writer", stage="config")
-        attempt = _active_attempt.get()
-        if attempt is not None:
-            return nullcontext(attempt.bind_writer(src, cache, options))
-        from .block_batching_worker import baseline_writer
-        return baseline_writer(cache)
+        return nullcontext(cache)
 
-    def compile_bundle(self, src, options, compile_variant, *, env_vars=None):
-        if options.get("block_batching_factor", 1) != 1:
-            options = self.prepare_block_compile_options(options)
-        if options.get("block_batching_factor") == "auto":
-            from .block_auto import compile_auto_bundle
-            return compile_auto_bundle(self, src, options, compile_variant, env_vars=env_vars)
-        from .block_batching_worker import compile_bundle
-        return compile_bundle(self, src, options, compile_variant)
+    prepare_block_candidate = batching.prepare
+    compile_bundle = batching.compile_bundle
 
     def prepare_block_compile_options(self, values, *, cache=None):
         """Resolve hardware inputs in the caller, before any candidate/cache lookup."""
@@ -2160,10 +2111,9 @@ class AscendBackend(BaseBackend):
         else:
             raise NotImplementedError(f"Backend '{self.target.backend}' is not supported. "
                                       "Please ensure the target backend is set to 'npu'.")
-        attempt = _active_attempt.get()
-        if attempt is not None:
-            for ext, stage in stages.items():
-                stages[ext] = attempt.wrap(ext, stage)
+        if options.block_batching_factor > 1:
+            for name, lower in stages.items():
+                stages[name] = batching.checked_stage(lower)
 
     @functools.lru_cache()
     def hash(self):

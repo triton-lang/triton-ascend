@@ -14,26 +14,35 @@ def declined(host, monkeypatch, request):
         selected_factor=1, candidates={"unmerged": dict(cv=False)}, compile_rejections=[],
         candidate_plan=dict(candidates=[dict(axis=-1, factor=f) for f in (2, 4)],
                             declines=[dict(axis=-1, factor=f, stage="ttir", reason=request.param) for f in (2, 4)]))
-    compile_kernel = host.fn._do_compile
 
-    def compile_bundle(*args):
-        base = compile_kernel(*args)
-        if not hasattr(base, "baseline"):
-            return base
-        base = base.baseline
+    def compile_bundle(base, ordinary, options, cache):
         base.metadata = namedtuple("Metadata", ["mix_mode"])("aiv")
-        base.hash = args[0]
+        base.hash = "ordinary"
         base._init_handles = lambda: None
         base.run = lambda *a: host.events.append(("launch", False, a[:3], a[7:9]))
         report = dict(compile_status="DISABLED", requested_factor=1, applied_factor=1, reason="LOWEST_TTIR_SCORE")
-        kernel = host.batching.BatchKernel(base, None, host.batching.BatchRequest(), report, [], publish_manifest=False)
+        kernel = host.batching.BatchKernel(base, None, 1, report, [])
         kernel.block_auto_selection = deepcopy(selection)
-        host.fn.device_caches[args[2]][0][args[0]] = kernel
         return kernel
 
-    monkeypatch.setattr(host.fn, "_do_compile", compile_bundle)
+    monkeypatch.setattr(host.backend, "prepare_block_candidate", compile_bundle)
     host.selection = selection
     return host
+
+
+def test_auto_and_manual_declines_keep_separate_launch_records(declined, monkeypatch):
+    # Each request returns its own diagnostic handle and shares the same F1.
+    auto = declined.run((128, ))
+    manual = declined.run((256, ), block_batching_factor=2)
+    assert manual is not auto and manual.baseline is auto.baseline
+    monkeypatch.setattr(declined.batching.BatchKernel, "select", Mock(side_effect=AssertionError("selected candidate")))
+    assert declined.run((512, ), block_batching_factor=2, warmup=True) is auto.baseline
+    assert declined.run((512, ), block_batching_factor="auto") is auto
+    assert auto.last_launch["original_grid"] == (512, 1, 1)
+    assert manual.last_launch["original_grid"] == (256, 1, 1)
+    assert declined.run((1024, ), block_batching_factor=2) is manual
+    assert manual.last_launch["original_grid"] == (1024, 1, 1)
+    assert auto.last_launch["original_grid"] == (512, 1, 1)
 
 
 @pytest.mark.parametrize("explicit_auto", [False, True])
@@ -51,7 +60,7 @@ def test_declined_bundle_reuses_binding_and_preserves_launch_interface(declined,
     env.tensor.shape = (32768, )
     for grid in ((256, ), [256], Mock(return_value=(256, ))):
         env.events.clear()
-        assert env.run(grid, **options) is first
+        assert env.run(grid, **options) is (first.baseline if callable(grid) else first)
         assert env.events.count("bind") == 1
         assert ("launch", False, (256, 1, 1), (knobs.launch_enter_hook, knobs.launch_exit_hook)) in env.events
         assert first.last_launch["applied_factor"] == 1
@@ -63,7 +72,7 @@ def test_declined_bundle_reuses_binding_and_preserves_launch_interface(declined,
 
 
 @pytest.mark.parametrize("change", ["partial", "score", "resource", "failure", "cv", "empty", "compile"])
-def test_other_f1_decisions_still_prepare_contract(declined, monkeypatch, change):
+def test_all_f1_decisions_skip_repeated_preparation(declined, monkeypatch, change):
     selection = declined.selection
     plan = selection["candidate_plan"]
     if change == "partial":
@@ -81,11 +90,10 @@ def test_other_f1_decisions_still_prepare_contract(declined, monkeypatch, change
     else:
         selection["compile_rejections"] = [dict(reason="OutOfResources")]
     first = declined.run((128, ))
-    assert not first._block_auto_static_decline
     inspect = Mock(wraps=declined.batching._argument)
     monkeypatch.setattr(declined.batching, "_argument", inspect)
     assert declined.run((128, )) is first
-    assert inspect.call_count > 0
+    inspect.assert_not_called()
 
 
 def test_specializations_devices_and_cleared_caches_analyze_again(declined, monkeypatch):
@@ -116,13 +124,14 @@ def test_specializations_devices_and_cleared_caches_analyze_again(declined, monk
 
 def test_warmup_and_capture_keep_existing_lifecycle(declined, monkeypatch):
     env = declined
-    first = env.run((128, ), warmup=True)
-    assert first.last_launch["runtime_status"] == "NOT_LAUNCHED"
-    assert not getattr(first, "_block_auto_static_decline", False)
-    assert env.run((128, )) is first
-    assert first._block_auto_static_decline
+    baseline = env.run((128, ), warmup=True)
+    assert not hasattr(baseline, "candidate")
+    assert not any(isinstance(e, tuple) and e[0] == "launch" for e in env.events)
+    first = env.run((128, ))
+    assert first.baseline is baseline
     env.events.clear()
-    assert env.run((128, ), warmup=True) is first
+    assert env.run((128, ), warmup=True) is baseline
     assert not any(isinstance(e, tuple) and e[0] == "launch" for e in env.events)
     monkeypatch.setattr(env.batching, "_capture_state", lambda: True)
-    assert env.run((128, )) is first.baseline
+    assert env.run((128, )) is first
+    assert first.last_launch["applied_factor"] == 1

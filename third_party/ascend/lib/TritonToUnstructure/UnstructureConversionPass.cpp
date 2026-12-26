@@ -398,9 +398,9 @@ static bool canUseIndirectFastPath(Value srcPtr, Value ptrOffset) {
 // A row-wise access
 //     tt.load(A + idx[:, None] * ROW + cols[None, :], mask=m[:, None])
 //     tt.store(A + idx[:, None] * ROW + cols[None, :], v, mask=m[:, None])
-// whose rows are contiguous and at least 128B becomes ascend.embedding_gather
-// / ascend.scatter_ub_to_out, which bishengir lowers to the embedding_gather /
-// scatter_ub_to_out templates (MTE on dav-920r1). A row mask has to be uniform
+// whose rows are contiguous and at least 128B becomes ascend.gather_out_to_ub
+// / ascend.scatter_ub_to_out, which bishengir lowers to the gather / scatter
+// templates (MTE on dav-920r1). A row mask has to be uniform
 // along the row. Recognition walks the tt.addptr offset expression directly,
 // so it does not depend on the pointer-analysis state.
 // ======================================================================================
@@ -545,8 +545,7 @@ static bool matchRowWiseAccess(Value ptr, ArrayRef<int64_t> shape, Type elemTy,
   return rowStride > 0 && rowStride >= cols;
 }
 
-// Element types the simd_embedding_gather / simd_scatter_ub_to_out templates
-// are instantiated for.
+// Element types the simd gather / scatter templates are instantiated for.
 static bool isGatherScatterElemTy(Type elemTy) {
   return elemTy.isF32() || elemTy.isF16() || elemTy.isBF16() ||
          (elemTy.isInteger(32) || elemTy.isInteger(16) ||
@@ -699,7 +698,7 @@ tryRewriteEmbeddingGather(triton::LoadOp op, PatternRewriter &rewriter) {
                                                  op.getOther());
   else
     rewriter.replaceOp(op, gather.getResult());
-  LLVM_DEBUG(llvm::dbgs() << "Rewriting tt.load to ascend.embedding_gather\n";);
+  LLVM_DEBUG(llvm::dbgs() << "Rewriting tt.load to ascend.gather_out_to_ub\n";);
   return success();
 }
 

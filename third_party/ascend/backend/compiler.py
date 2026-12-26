@@ -597,8 +597,8 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=True):
         # Purely discrete gather masks are faster on the SIMT template path
         # unless bishengir metaop optimization is on (--enable-optimized-metaop).
         keep_pure_discrete_gather_on_simt = not is_cann_version_at_least(9, 2, 0)
-        # Row-wise gathers / scatters go through the embedding_gather /
-        # scatter_ub_to_out templates, which bishengir lowers to MTE
+        # Row-wise gathers / scatters go through the gather_out_to_ub /
+        # scatter_ub_to_out ops, which bishengir lowers to MTE
         # (simd_ prefixed templates) on A6 only.
         # TRITON_ASCEND_ENABLE_EMBEDDING_GATHER=0 / TRITON_ASCEND_ENABLE_ROW_SCATTER=0
         # restore the plain load / store path.

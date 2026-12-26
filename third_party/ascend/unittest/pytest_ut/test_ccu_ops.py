@@ -1411,8 +1411,34 @@ def test_ccu_program_builder_and_mailbox_layout():
         xn_tot_chk = (xn_vars_chk + cnt_chk.get("la_tok", 0) + 2 * cnt_chk.get("la_ptr", 0) + cnt_chk.get("ra_tok", 0) +
                       2 * cnt_chk.get("ra_ptr", 0) + 1)
         assert xn_tot_chk < 250, f"chunked world_size={ws_chk} exceeded A5 XN budget: {xn_tot_chk}"
+        xn91_chk = (xn_vars_chk + cnt_chk.get("la_h", 0) + cnt_chk.get("ra_h", 0) + cnt_chk.get("if_begin", 0) +
+                    cnt_chk.get("dowhile_begin", 0))
+        assert xn91_chk < 400, f"chunked world_size={ws_chk} exceeded CANN 9.1 400-XN budget: {xn91_chk}"
         if ws_chk >= 65:
             assert xn_vars_chk < 100, f"expected GM-staged chunked XN vars < 100 at ws={ws_chk}, got {xn_vars_chk}"
+
+    for ws_o, slots_o, spl_o, pub_o in ((4, 22, 1, True), (2, 65, 1, True), (4, 1, 2, False), (4, 1, 2, True)):
+        c_ord_scale = _MockMailboxCtx(ws_o)
+        r_ord = mb_mod.compute_ready_base_word(slots_o * c_ord_scale.n_peers)
+        mb_mod.CcuPipelinedMailbox._register_sidecar_kernel(
+            c_ord_scale,
+            slots_o,
+            r_ord,
+            r_ord + 64,
+            False,
+            True,
+            publish_ready=pub_o,
+            stages_per_launch=spl_o,
+            use_gm_peers=False,
+            multi_src=False,
+            track_peer_status=True,
+        )
+        cnt_o: dict[str, int] = {}
+        for op_o in c_ord_scale.ext.ops:
+            cnt_o[op_o[0]] = cnt_o.get(op_o[0], 0) + 1
+        xn91_o = (cnt_o.get("var", 0) + cnt_o.get("bvar", 0) + cnt_o.get("la_h", 0) + cnt_o.get("ra_h", 0) +
+                  cnt_o.get("if_begin", 0) + cnt_o.get("dowhile_begin", 0))
+        assert xn91_o < 400, f"ordinary (ws={ws_o}, slots={slots_o}, spl={spl_o}) exceeded CANN 9.1 XN budget: {xn91_o}"
 
     import unittest.mock as _umock
 

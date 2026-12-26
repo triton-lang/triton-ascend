@@ -75,6 +75,20 @@ def test_zero_stride_pointer_broadcast_store():
 
 
 @triton.jit
+def zero_stride_splat_store_kernel(src, dst, BLOCK: tl.constexpr):
+    value = tl.load(src + tl.full((1, ), 0, tl.int32))
+    tl.store(dst + tl.full((BLOCK, ), 0, tl.int32), value)
+
+
+def test_zero_stride_splat_store():
+    src = torch.tensor([13], dtype=torch.int32, device="npu")
+    dst = torch.full((1, ), -1, dtype=torch.int32, device="npu")
+    zero_stride_splat_store_kernel[(1, )](src, dst, BLOCK=8)
+    torch.npu.synchronize()
+    assert dst.item() == 13
+
+
+@triton.jit
 def kernel_store_diff_axis_broadcast(
     X_ptr,
     Out_ptr,

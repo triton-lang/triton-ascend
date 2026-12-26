@@ -21,7 +21,10 @@
 
 from __future__ import annotations
 
-from typing import Any
+import hashlib
+import inspect
+from typing import Any, Callable
+import uuid
 import torch
 import torch.distributed as dist
 
@@ -42,11 +45,25 @@ from .program import (
 
 
 class CcuWork:
-    """Stream-ordered work handle for asynchronous IO-Die CCU operations."""
+    """Stream-ordered work handle for asynchronous IO-Die CCU operations.
 
-    def __init__(self, ccu_stream: Any, event: Any):
+    Owns its underlying ``torch.npu.Event`` for the full lifetime of the ``CcuWork``
+    instance so holding a work handle across ``> 64`` subsequent submissions can
+    never observe a recycled event.
+    """
+
+    def __init__(
+        self,
+        ccu_stream: Any,
+        event: Any,
+        *,
+        release_cb: Callable[[], None] | None = None,
+        status_check_cb: Callable[[], None] | None = None,
+    ):
         self.ccu_stream = ccu_stream
         self.event = event
+        self._release_cb = release_cb
+        self._status_check_cb = status_check_cb
 
     def wait(self, stream: Any = None) -> None:
         """Make ``stream`` (default: current NPU stream) wait for CCU completion without CPU blocking."""
@@ -54,8 +71,18 @@ class CcuWork:
         target.wait_event(self.event)
 
     def synchronize(self) -> None:
-        """Block host CPU until this CCU operation completes."""
+        """Block host CPU until this CCU operation completes and surface any device-side mailbox error."""
         self.event.synchronize()
+        if self._status_check_cb is not None:
+            self._status_check_cb()
+
+    def __del__(self) -> None:
+        cb, self._release_cb = self._release_cb, None
+        if cb is not None:
+            try:
+                cb()
+            except Exception:
+                pass
 
 
 class CcuContext:
@@ -68,6 +95,7 @@ class CcuContext:
 
     _INSTANCES: dict[int, "CcuContext"] = {}
     _PROG_COUNTER: int = 0
+    _NEXT_CTX_UID: int = 0
     # Inline SQE scalar-arg fast path threshold (keeps per-kernel XN register usage
     # well under the 256-register CCU limit; larger groups automatically stage
     # per-peer descriptors in NPU GM with O(1) CCU registers).
@@ -75,6 +103,81 @@ class CcuContext:
     # Up to 4 x 16-bit CcuEvent handles = 64 concurrent in-flight UB DMAs per wave
     # (saturating all 18 x4 physical UB 2.0 ports while bounding CKE usage to <= 4).
     _MAX_EVENTS_PER_WAVE: int = 4
+
+    @staticmethod
+    def create_subgroup(
+        ranks: list[int] | tuple[int, ...],
+        *,
+        use_local_synchronization: bool = False,
+    ) -> dist.ProcessGroup | None:
+        """Create an HCCL sub-ProcessGroup pre-configured with ``hccl_op_expansion_mode=6`` (IO-Die CCU).
+
+        When ``use_local_synchronization=False`` (default), call collectively across all ranks
+        in ``dist.group.WORLD`` during setup; thereafter, subset member ranks may call CCU ops
+        with ``group=sub_pg`` independently without non-member ranks participating. When
+        ``use_local_synchronization=True`` and supported by PyTorch, only ranks in ``ranks``
+        need to call ``create_subgroup``.
+        """
+        import torch_npu
+
+        if not dist.is_initialized():
+            raise RuntimeError("torch.distributed must be initialized before creating a CCU subgroup")
+        rank_list = [int(r) for r in ranks]
+        ng_params = inspect.signature(dist.new_group).parameters
+        supports_sort_ranks = ("sort_ranks" in ng_params
+                               or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in ng_params.values()))
+        is_reordered = rank_list != sorted(rank_list)
+        if is_reordered and not supports_sort_ranks:
+            raise ValueError(
+                "Non-ascending subgroup rank order requires PyTorch dist.new_group(..., sort_ranks=False) support")
+        pg_opts = torch_npu._C._distributed_c10d.ProcessGroupHCCL.Options()
+        pg_opts.hccl_config = {"hccl_op_expansion_mode": 6}
+        kwargs: dict[str, Any] = {
+            "ranks": rank_list,
+            "backend": "hccl",
+            "pg_options": pg_opts,
+        }
+        if is_reordered:
+            kwargs["sort_ranks"] = False
+        if use_local_synchronization and ("use_local_synchronization" in ng_params
+                                          or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in ng_params.values())):
+            kwargs["use_local_synchronization"] = True
+        c10d = getattr(dist, "distributed_c10d", None) if kwargs.get("use_local_synchronization") else None
+        orig_pg_name_fn = getattr(c10d, "_process_group_name", None) if c10d is not None else None
+        if c10d is not None and callable(orig_pg_name_fn):
+            world_obj = getattr(c10d, "_world", None)
+            saved_gc = getattr(world_obj, "group_count", None) if world_obj is not None else None
+            ranks_key = tuple(rank_list) if is_reordered else tuple(sorted(rank_list))
+
+            def _local_subgroup_name(*_args, **_kwargs):
+                counts = getattr(world_obj, "_ccu_local_pg_counts", None) if world_obj is not None else None
+                if counts is None:
+                    counts = {}
+                    if world_obj is not None:
+                        try:
+                            setattr(world_obj, "_ccu_local_pg_counts", counts)
+                        except AttributeError:
+                            pass
+                seq = counts.get(ranks_key, 0)
+                counts[ranks_key] = seq + 1
+                tag = f"ccu_local_sub_{'_'.join(map(str, ranks_key))}_{seq}"
+                return hashlib.sha1(tag.encode("utf-8")).hexdigest()
+
+            c10d._process_group_name = _local_subgroup_name
+            try:
+                pg = dist.new_group(**kwargs)
+            finally:
+                c10d._process_group_name = orig_pg_name_fn
+                if world_obj is not None and saved_gc is not None:
+                    world_obj.group_count = saved_gc
+        else:
+            pg = dist.new_group(**kwargs)
+        if pg is not None and pg is not dist.GroupMember.NON_GROUP_MEMBER:
+            try:
+                setattr(pg, "_ccu_expansion_configured", True)
+            except AttributeError:
+                pass
+        return pg
 
     def __init__(
         self,
@@ -102,57 +205,185 @@ class CcuContext:
             raise ValueError(f"max_events_per_wave must be in [1, 16], got {self._max_events_per_wave}")
         self._use_gm_peer_args = self.n_peers > self._max_inline_peers
         self.ordered_peers = [(self.rank + d) % self.world_size for d in range(1, self.world_size)]
+        self._hccl_rank = self.rank
+        self._hccl_ordered_peers = list(self.ordered_peers)
         self.device_index = int(torch.npu.current_device())
         self.device = torch.device(f"npu:{self.device_index}")
         # In torch_npu (THNPModule_getCurrentRawStream -> c10_npu::getCurrentNPUStream),
         # querying the raw stream drains torch_npu's async host OpCommand ring buffer
         # (EmptyTaskQueue) before returning the aclrtStream handle (unlike NoWait).
         self._flush_host_task_queue = getattr(torch_npu._C, "_npu_getCurrentRawStream", None)
+        CcuContext._NEXT_CTX_UID += 1
+        self._ctx_uid = CcuContext._NEXT_CTX_UID
         self._cache_generation = 0
         self.ext = load_ccu_ext()
+        self._has_c_record_event = bool(getattr(self.ext, "has_record_event", lambda: False)())
 
-        # Create an HCCL subgroup configured for IO-Die CCU_SCHED (hccl_op_expansion_mode = 6)
-        pg_opts = torch_npu._C._distributed_c10d.ProcessGroupHCCL.Options()
-        pg_opts.hccl_config = {"hccl_op_expansion_mode": 6}
-        if group is None or group is dist.group.WORLD:
-            ranks = list(range(self.world_size))
-        else:
-            ranks = dist.get_process_group_ranks(group)
-        self.ccu_pg = dist.new_group(ranks=ranks, backend="hccl", pg_options=pg_opts)
+        is_sub_group = group is not None and group is not dist.group.WORLD
+        reused_existing_pg = False
+        if is_sub_group:
+            # First check whether `group` exposes an NPU HCCL backend before issuing any NPU collective
+            # on `group`, so CPU-only (`gloo`) parent subgroups fall through cleanly to HCCL creation.
+            has_npu_hccl_backend = False
+            if hasattr(group, "_get_backend"):
+                try:
+                    cand_backend = group._get_backend(torch.device("npu"))
+                    has_npu_hccl_backend = hasattr(cand_backend, "get_hccl_comm")
+                except Exception:
+                    has_npu_hccl_backend = False
+            if has_npu_hccl_backend:
+                # Try reusing `group` directly using strictly intra-group synchronization so non-member
+                # world ranks never block in a world-wide `dist.new_group`. All subgroup ranks must
+                # collectively agree before reusing `group` so a device-local `query_ccu_ins` failure
+                # never splits communicator creation.
+                dummy = torch.zeros(1, dtype=torch.int32, device=self.device)
+                dist.all_reduce(dummy, group=group)
+                torch.npu.synchronize()
+                cand_comm = 0
+                cand_ins = 0
+                local_ok = False
+                try:
+                    cand_comm = int(group._get_backend(torch.device("npu")).get_hccl_comm(self.device_index))
+                    cand_ins = int(self.ext.query_ccu_ins(cand_comm))
+                    local_ok = True
+                except Exception:
+                    local_ok = False
+                agree = torch.zeros(1, dtype=torch.int32, device=self.device)
+                if local_ok and hasattr(agree, "fill_"):
+                    agree.fill_(1)
+                dist.all_reduce(agree, group=group)
+                torch.npu.synchronize()
+                agreed_count = int(agree.item()) if hasattr(agree, "item") else int(agree)
+                if local_ok and agreed_count == self.world_size:
+                    self.ccu_pg = group
+                    self.hccl_comm = cand_comm
+                    self.ins_handle = cand_ins
+                    reused_existing_pg = True
 
-        # Materialize lazy HcclComm on all ranks
-        dummy = torch.zeros(1, dtype=torch.int32, device=self.device)
-        dist.all_reduce(dummy, group=self.ccu_pg)
-        torch.npu.synchronize()
+        if not reused_existing_pg:
+            pg_opts = torch_npu._C._distributed_c10d.ProcessGroupHCCL.Options()
+            pg_opts.hccl_config = {"hccl_op_expansion_mode": 6}
+            if not is_sub_group:
+                ranks = list(range(self.world_size))
+                self.ccu_pg = dist.new_group(ranks=ranks, backend="hccl", pg_options=pg_opts)
+            else:
+                ranks = [int(r) for r in dist.get_process_group_ranks(group)]
+                is_reordered = ranks != sorted(ranks)
+                ng_params = inspect.signature(dist.new_group).parameters
+                supports_local_sync = ("use_local_synchronization" in ng_params
+                                       or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in ng_params.values()))
+                supports_sort_ranks = ("sort_ranks" in ng_params
+                                       or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in ng_params.values()))
+                ng_extra_kwargs: dict[str, Any] = {"use_local_synchronization": True}
+                if is_reordered and supports_sort_ranks:
+                    ng_extra_kwargs["sort_ranks"] = False
+                if supports_local_sync:
+                    c10d = getattr(dist, "distributed_c10d", None)
+                    pg_cls = getattr(dist, "ProcessGroup", None)
+                    orig_pg_name_fn = getattr(c10d, "_process_group_name", None) if c10d is not None else None
+                    agreed_pg_name: str | None = None
+                    if (isinstance(pg_cls, type) and isinstance(group, pg_cls) and callable(orig_pg_name_fn)
+                            and callable(getattr(dist, "all_gather_object", None))):
+                        # PyTorch <= 2.7 salts `use_local_synchronization=True` subgroup names with
+                        # `len(_world.pg_names)`, which diverges across ranks after an earlier asymmetric
+                        # subgroup (e.g. `[0, 2]` followed by `[0, 1]`). Agree on one shared name across `group`.
+                        cand_name = (f"ccu_sub_{'_'.join(map(str, ranks))}_{uuid.uuid4().hex}"
+                                     if self.rank == 0 else None)
+                        gathered_names: list[str | None] = [None] * self.world_size
+                        dist.all_gather_object(gathered_names, cand_name, group=group)
+                        agreed_pg_name = gathered_names[0]
+                    if agreed_pg_name is not None and c10d is not None and callable(orig_pg_name_fn):
+                        world_obj = getattr(c10d, "_world", None)
+                        saved_gc = getattr(world_obj, "group_count", None) if world_obj is not None else None
 
-        self.hccl_comm = int(self.ccu_pg._get_backend(torch.device("npu")).get_hccl_comm(self.rank))
-        self.ins_handle = int(self.ext.query_ccu_ins(self.hccl_comm))
+                        def _agreed_process_group_name(*_args, **_kwargs):
+                            return agreed_pg_name
+
+                        c10d._process_group_name = _agreed_process_group_name
+                        try:
+                            self.ccu_pg = dist.new_group(
+                                ranks=ranks,
+                                backend="hccl",
+                                pg_options=pg_opts,
+                                **ng_extra_kwargs,
+                            )
+                        finally:
+                            c10d._process_group_name = orig_pg_name_fn
+                            if world_obj is not None and saved_gc is not None:
+                                world_obj.group_count = saved_gc
+                    else:
+                        world_obj = getattr(c10d, "_world", None) if c10d is not None else None
+                        saved_gc = getattr(world_obj, "group_count", None) if world_obj is not None else None
+                        try:
+                            self.ccu_pg = dist.new_group(
+                                ranks=ranks,
+                                backend="hccl",
+                                pg_options=pg_opts,
+                                **ng_extra_kwargs,
+                            )
+                        finally:
+                            if world_obj is not None and saved_gc is not None:
+                                world_obj.group_count = saved_gc
+                    # Preserve parent group rank ordering even on PyTorch <= 2.7 where `dist.new_group`
+                    # always sorts `ranks` inside `self.ccu_pg` / `self.hccl_comm`.
+                    ccu_ranks: list[int] | None = None
+                    if self.ccu_pg is not None and callable(getattr(dist, "get_process_group_ranks", None)):
+                        try:
+                            cand_ccu_ranks = [int(r) for r in dist.get_process_group_ranks(self.ccu_pg)]
+                            if len(cand_ccu_ranks) == self.world_size and set(cand_ccu_ranks) == set(ranks):
+                                ccu_ranks = cand_ccu_ranks
+                        except Exception:
+                            ccu_ranks = None
+                    if ccu_ranks is None:
+                        ccu_ranks = list(ranks) if (is_reordered and supports_sort_ranks) else sorted(ranks)
+                    if ccu_ranks != ranks:
+                        rank_map = [ccu_ranks.index(g_r) for g_r in ranks]
+                        self._hccl_rank = rank_map[self.rank]
+                        self._hccl_ordered_peers = [rank_map[p] for p in self.ordered_peers]
+                else:
+                    raise RuntimeError(
+                        "Subgroup passed to CcuContext does not have hccl_op_expansion_mode=6 enabled "
+                        "and PyTorch dist.new_group lacks use_local_synchronization; create the subgroup "
+                        "collectively at setup time via CcuContext.create_subgroup(ranks).")
+
+            dummy = torch.zeros(1, dtype=torch.int32, device=self.device)
+            dist.all_reduce(dummy, group=self.ccu_pg)
+            torch.npu.synchronize()
+            self.hccl_comm = int(self.ccu_pg._get_backend(torch.device("npu")).get_hccl_comm(self.device_index))
+            self.ins_handle = int(self.ext.query_ccu_ins(self.hccl_comm))
 
         self.ccu_stream = torch.npu.Stream(device=self.device)
         self._ccu_stream_ptr = int(self.ccu_stream.npu_stream)
         self._entry_event = torch.npu.Event()
         self._sync_done_event = torch.npu.Event()
-        self._async_event_pool = [torch.npu.Event() for _ in range(64)]
-        for _ev in self._async_event_pool:
+
+        # Lifetime-managed completion event pool: events stay exclusively owned by
+        # their CcuWork until the CcuWork is garbage-collected AND hardware finishes.
+        init_events = [torch.npu.Event() for _ in range(64)]
+        for _ev in init_events:
             _ev.record(self.ccu_stream)
         self.ccu_stream.synchronize()
-        self._async_event_ptrs = [int(_ev.npu_event) for _ev in self._async_event_pool]
-        self._async_event_idx = 0
+        self._free_events: list[tuple[Any, int]] = [(_ev, int(_ev.npu_event)) for _ev in init_events]
+        self._pending_event_recycle: list[tuple[Any, int]] = []
+        self._events_since_flush = 0
+
         self.thread_handle = int(self.ext.acquire_thread(self.hccl_comm, self._ccu_stream_ptr, int(notify_slots)))
         self.channels = tuple(
-            int(c)
-            for c in self.ext.acquire_ubc_channels(self.hccl_comm, self.rank, self.ordered_peers, int(notify_slots), 0))
+            int(c) for c in self.ext.acquire_ubc_channels(self.hccl_comm, self._hccl_rank, self._hccl_ordered_peers,
+                                                          int(notify_slots), 0))
         self._notify_slots = int(notify_slots)
         self._channel_lanes: list[tuple[int, ...]] = [self.channels]
 
-        self._named_buffers: dict[str, tuple[torch.Tensor, list[tuple[int, int]]]] = {}
+        self._named_buffers: dict[str, Any] = {}
         self._workspaces: dict[tuple, torch.Tensor] = {}
         # Ring of pinned-host + GM peer-argument staging buffers used when n_peers > _max_inline_peers
-        # (so async stream-ordered H2D copies never block the host CPU or overwrite in-flight tables).
+        # (guarded by per-slot copy-completion events so CPU never overwrites an unread slot).
         self._gm_arg_ring_size = 16
         self._gm_arg_ring_idx = 0
         self._gm_peer_arg_buf: torch.Tensor | None = None
         self._host_peer_arg_buf: torch.Tensor | None = None
+        self._gm_arg_copy_events: list[Any] = []
+        self._gm_arg_slot_busy: list[bool] = []
         if self._use_gm_peer_args:
             self._gm_peer_arg_buf = torch.empty(
                 (self._gm_arg_ring_size, self.n_peers * 4),
@@ -164,6 +395,8 @@ class CcuContext:
                 dtype=torch.int64,
                 pin_memory=True,
             )
+            self._gm_arg_copy_events = [torch.npu.Event() for _ in range(self._gm_arg_ring_size)]
+            self._gm_arg_slot_busy = [False] * self._gm_arg_ring_size
 
         # Pre-register standard multi-port pipelined kernels
         self._k_p2p_multi = self._build_p2p_multi_kernel()
@@ -199,14 +432,48 @@ class CcuContext:
 
         return self.register_program("barrier_only", _build)
 
+    def _reclaim_completed_events(self) -> None:
+        if not self._pending_event_recycle:
+            return
+        still_busy: list[tuple[Any, int]] = []
+        for ev, ptr in self._pending_event_recycle:
+            p = ptr or int(getattr(ev, "npu_event", 0) or 0)
+            if ev.query():
+                self._free_events.append((ev, p))
+            else:
+                still_busy.append((ev, p))
+        self._pending_event_recycle = still_busy
+
+    def _acquire_event_pair(self) -> tuple[Any, int]:
+        if self._free_events:
+            return self._free_events.pop()
+        self._reclaim_completed_events()
+        if self._free_events:
+            return self._free_events.pop()
+        ev = torch.npu.Event()
+        return ev, int(getattr(ev, "npu_event", 0) or 0)
+
+    def _make_work(self, ev: Any, ev_ptr: int = 0, status_check_cb: Callable[[], None] | None = None) -> CcuWork:
+
+        def _release() -> None:
+            p = ev_ptr or int(getattr(ev, "npu_event", 0) or 0)
+            self._pending_event_recycle.append((ev, p))
+
+        return CcuWork(self.ccu_stream, ev, release_cb=_release, status_check_cb=status_check_cb)
+
+    def next_async_event(self) -> Any:
+        ev, ptr = self._acquire_event_pair()
+        self._pending_event_recycle.append((ev, ptr))
+        return ev
+
     def launch_barrier(self, flush_host_queue: bool = False) -> CcuWork:
         """Enqueue a lightweight inter-rank CCU notify barrier on ``ccu_stream`` and return ``CcuWork``."""
         if not flush_host_queue:
             return self.launch_and_record(self._k_barrier, ())
         self.launch(self._k_barrier, (), flush_host_queue=True)
-        ev = self.next_async_event()
+        ev, ptr = self._acquire_event_pair()
         ev.record(self.ccu_stream)
-        return CcuWork(self.ccu_stream, ev)
+        return self._make_work(ev, ptr)
 
     def register_program(self, base_name: str, build_fn) -> int:
         return register_ccu_program(self.ins_handle, self._unique_prog_name(base_name), build_fn, ext=self.ext)
@@ -216,33 +483,39 @@ class CcuContext:
         while len(self._channel_lanes) < int(num_lanes):
             lane_idx = len(self._channel_lanes)
             if self.n_peers > 0:
+                hccl_rk = getattr(self, "_hccl_rank", self.rank)
+                hccl_peers = getattr(self, "_hccl_ordered_peers", self.ordered_peers)
                 chs = tuple(
-                    int(c) for c in self.ext.acquire_ubc_channels(self.hccl_comm, self.rank, self.ordered_peers,
+                    int(c) for c in self.ext.acquire_ubc_channels(self.hccl_comm, hccl_rk, hccl_peers,
                                                                   self._notify_slots, lane_idx))
             else:
                 chs = ()
             self._channel_lanes.append(chs)
         return tuple(self._channel_lanes[:int(num_lanes)])
 
-    def next_async_event(self) -> Any:
-        ev = self._async_event_pool[self._async_event_idx]
-        self._async_event_idx = (self._async_event_idx + 1) & 63
-        return ev
-
-    def launch_and_record(self, kernel_handle: int, args: list[int] | tuple[int, ...]) -> CcuWork:
-        """Launch a CCU kernel and record completion directly on ``ccu_stream`` in C++ (zero EmptyTaskQueue stall)."""
-        idx = self._async_event_idx
-        if idx == 0 and self._flush_host_task_queue is not None:
+    def launch_and_record(
+        self,
+        kernel_handle: int,
+        args: list[int] | tuple[int, ...],
+        *,
+        status_check_cb: Callable[[], None] | None = None,
+    ) -> CcuWork:
+        """Launch a CCU kernel and record completion on ``ccu_stream`` (falling back cleanly if C++ record unavailable)."""
+        self._events_since_flush = (self._events_since_flush + 1) & 63
+        if self._events_since_flush == 0 and self._flush_host_task_queue is not None:
             self._flush_host_task_queue(self.device_index)
-        ev = self._async_event_pool[idx]
-        ev_ptr = self._async_event_ptrs[idx]
-        self._async_event_idx = (idx + 1) & 63
-        if ev_ptr:
-            self.ext.launch(self.thread_handle, int(kernel_handle), args, ev_ptr, self._ccu_stream_ptr)
+        ev, ev_ptr = self._acquire_event_pair()
+        has_rec = bool(getattr(self.ext, "has_record_event", lambda: self._has_c_record_event)())
+        if ev_ptr and has_rec:
+            recorded = bool(self.ext.launch(self.thread_handle, int(kernel_handle), args, ev_ptr, self._ccu_stream_ptr))
+            if not recorded:
+                if self._flush_host_task_queue is not None:
+                    self._flush_host_task_queue(self.device_index)
+                ev.record(self.ccu_stream)
         else:
             self.launch(kernel_handle, args, flush_host_queue=True)
             ev.record(self.ccu_stream)
-        return CcuWork(self.ccu_stream, ev)
+        return self._make_work(ev, ev_ptr, status_check_cb=status_check_cb)
 
     def sync_entry_stream(self, caller_stream: Any) -> None:
         if caller_stream.npu_stream != self.ccu_stream.npu_stream:
@@ -251,31 +524,33 @@ class CcuContext:
 
     def record_completion(self, caller_stream: Any, async_op: bool) -> CcuWork | None:
         if async_op:
-            ev = self.next_async_event()
+            ev, ptr = self._acquire_event_pair()
             ev.record(self.ccu_stream)
-            return CcuWork(self.ccu_stream, ev)
+            return self._make_work(ev, ptr)
         if caller_stream.npu_stream != self.ccu_stream.npu_stream:
             self._sync_done_event.record(self.ccu_stream)
             caller_stream.wait_event(self._sync_done_event)
         return None
 
     def launch(self, kernel_handle: int, args: list[int] | tuple[int, ...], flush_host_queue: bool = True) -> None:
-        # Drain torch_npu's async host OpCommand ring buffer via THNPModule_getCurrentRawStream
-        # (c10_npu::getCurrentNPUStream -> NPUQueue::EmptyTaskQueue, without stalling NPU device
-        # execution) so preceding ATen ops (copy_, Event.record, Stream.wait_event) reach CANN
-        # before main-thread HcommCcuKernelLaunch.
         if flush_host_queue and self._flush_host_task_queue is not None:
             self._flush_host_task_queue(self.device_index)
         self.ext.launch(self.thread_handle, int(kernel_handle), args)
+
+    def _context_cache_key(self) -> int:
+        uid = getattr(self, "_ctx_uid", None)
+        return int(uid) if uid is not None else id(self)
 
     def tensor_ptr_and_token(self, tensor: torch.Tensor) -> tuple[int, int]:
         if not tensor.is_npu:
             raise TypeError("CCU requires NPU tensors")
         ptr = int(tensor.data_ptr())
-        cached_tok = getattr(tensor, "_ccu_local_tok", None)
-        if cached_tok is not None and cached_tok[0] == ptr and cached_tok[1] == self._cache_generation:
-            return ptr, cached_tok[2]
-        # Obtain token for underlying storage allocation so views/slices work seamlessly
+        ctx_key = self._context_cache_key()
+        tok_map = getattr(tensor, "_ccu_ctx_local_tok", None)
+        if isinstance(tok_map, dict):
+            cached_tok = tok_map.get(ctx_key)
+            if cached_tok is not None and cached_tok[0] == ptr and cached_tok[1] == self._cache_generation:
+                return ptr, cached_tok[2]
         storage = tensor.untyped_storage()
         base_ptr = int(storage.data_ptr())
         total_bytes = int(storage.nbytes())
@@ -283,47 +558,93 @@ class CcuContext:
             return ptr, 0
         tok = int(self.ext.get_mem_token(base_ptr, total_bytes, True))
         try:
-            setattr(tensor, "_ccu_local_tok", (ptr, self._cache_generation, tok))
+            if not isinstance(tok_map, dict):
+                tok_map = {}
+                setattr(tensor, "_ccu_ctx_local_tok", tok_map)
+            tok_map[ctx_key] = (ptr, self._cache_generation, tok)
         except AttributeError:
             pass
         return ptr, tok
 
     def exchange_tensor_handles(
         self,
-        tensor: torch.Tensor,
+        tensor: torch.Tensor | None,
         cache: bool = True,
+        *,
+        collective_register: bool = False,
+        force_exchange: bool = False,
+        local_err: str | None = None,
+        err_cls: type[Exception] = ValueError,
     ) -> list[tuple[int, int]]:
-        """Exchange ``(data_ptr, mem_token)`` across all ranks in ``parent_group``.
+        """Exchange ``(data_ptr, mem_token)`` collectively across all ranks in ``parent_group``.
 
-        Caches handles directly on the live ``torch.Tensor`` Python object (never in a
-        raw-pointer table) so ``NPUCachingAllocator`` address reuse across temporary
-        tensors can never cause a stale peer-pointer hit, while persistent tensors
-        reused across iterations incur zero host communication after the first call.
+        Local NPU memory tokens (``HcommCcuGetMemToken``) are cached per tensor across calls via
+        :meth:`tensor_ptr_and_token`, while peer addresses/tokens are always exchanged collectively
+        via ``dist.all_gather_object`` because an anonymous ``tensor`` argument carries no shared
+        cross-rank registration identity (eliminating asymmetric cache deadlocks and cross-slice
+        misrouting across arbitrary views, slices, and re-allocations). Any rank-local argument
+        error may be piggybacked via ``local_err`` so valid peers never hang in ``all_gather_object``
+        and mixing functional / destination-passing APIs uses a single unified collective exchange.
         """
-        if cache:
-            attached = getattr(tensor, "_ccu_peer_handles", None)
-            if (attached is not None and len(attached) == 5 and attached[2] == id(self)
-                    and attached[3] == self._cache_generation):
-                ptr = int(tensor.data_ptr())
-                nbytes = int(tensor.numel() * tensor.element_size())
-                if attached[0] == ptr and attached[1] == nbytes:
-                    return attached[4]
-        ptr, tok = self.tensor_ptr_and_token(tensor)
-        nbytes = int(tensor.numel() * tensor.element_size())
-        gathered: list[tuple[int, int]] = [(0, 0)] * self.world_size
-        dist.all_gather_object(gathered, (ptr, tok), group=self.parent_group)
-        if cache:
+        _ = (cache, collective_register, force_exchange)
+        local_exc: Exception | None = None
+        payload: object
+        if local_err is not None:
+            local_exc = err_cls(local_err)
+            payload = ("__ccu_err__", err_cls.__name__, str(local_err))
+        else:
             try:
-                setattr(tensor, "_ccu_peer_handles", (ptr, nbytes, id(self), self._cache_generation, gathered))
-            except AttributeError:
-                pass
+                assert tensor is not None, "tensor must not be None when local_err is None"
+                ptr, tok = self.tensor_ptr_and_token(tensor)
+                payload = (ptr, tok)
+            except Exception as exc:
+                if not (dist.is_initialized() and callable(getattr(dist, "all_gather_object", None))):
+                    raise
+                local_exc = exc
+                payload = ("__ccu_err__", type(exc).__name__, str(exc))
+        gathered: list[object] = [(0, 0)] * self.world_size
+        dist.all_gather_object(gathered, payload, group=self.parent_group)
+        if local_exc is not None:
+            raise local_exc
+        for peer_r, item in enumerate(gathered):
+            if isinstance(item, tuple) and len(item) == 3 and item[0] == "__ccu_err__":
+                _, cls_name, msg = item
+                peer_cls = TypeError if cls_name == "TypeError" else ValueError
+                raise peer_cls(f"Peer rank {peer_r} failed collective validation: {msg}")
         return gathered
 
+    def get_registered_handles(self, name: str) -> list[tuple[int, int]]:
+        """Return peer ``(data_ptr, mem_token)`` handles for collectively registered buffer ``name``."""
+        entry = self._named_buffers.get(name)
+        if entry is None:
+            raise KeyError(f"Buffer {name!r} is not registered on this CcuContext")
+        handles = entry[-1]
+        return list(handles)
+
     def register_buffer(self, name: str, tensor: torch.Tensor) -> list[tuple[int, int]]:
-        """Explicitly pre-register a persistent workspace buffer across ranks."""
-        handles = self.exchange_tensor_handles(tensor, cache=True)
-        self._named_buffers[name] = (tensor, handles)
+        """Collectively pre-register a persistent destination buffer across all ranks in ``parent_group``.
+
+        All ranks in the group MUST call ``register_buffer`` together (and call it again
+        together whenever any rank replaces or resizes that buffer). Explicit registration
+        always performs a fresh collective handle exchange and records the agreed handle tuple
+        under ``name`` for :meth:`get_registered_handles`.
+        """
+        handles = self.exchange_tensor_handles(tensor, cache=False, collective_register=True, force_exchange=True)
+        self._named_buffers[name] = (tensor, list(handles))
         return handles
+
+    def validate_collective_args(self, local_err: str | None) -> None:
+        """Synchronize argument validation across ``parent_group`` so asymmetric invalid inputs never hang peers."""
+        if dist.is_initialized():
+            errs: list[str | None] = [None] * self.world_size
+            dist.all_gather_object(errs, local_err, group=self.parent_group)
+            if local_err is not None:
+                raise ValueError(local_err)
+            for peer_r, peer_err in enumerate(errs):
+                if peer_err is not None:
+                    raise ValueError(f"Peer rank {peer_r} failed collective validation: {peer_err}")
+        elif local_err is not None:
+            raise ValueError(local_err)
 
     def get_workspace(
         self,
@@ -331,13 +652,36 @@ class CcuContext:
         shape: tuple[int, ...],
         dtype: torch.dtype,
     ) -> torch.Tensor:
-        """Return a persistent cached workspace tensor on ``self.device`` (zero alloc / zero handle re-exchange)."""
+        """Return a persistent local workspace tensor guarded against cross-stream read/write races."""
         key = (tag, tuple(int(s) for s in shape), dtype, self.device_index)
+        caller_stream = torch.npu.current_stream()
+        caller_ptr = int(caller_stream.npu_stream)
         buf = self._workspaces.get(key)
         if buf is None:
             buf = torch.empty(shape, dtype=dtype, device=self.device)
+            setattr(buf, "_ccu_ws_event", torch.npu.Event())
+            setattr(buf, "_ccu_ws_last_stream", 0)
             self._workspaces[key] = buf
+        else:
+            last_stream = int(getattr(buf, "_ccu_ws_last_stream", 0) or 0)
+            ws_ev = getattr(buf, "_ccu_ws_event", None)
+            if ws_ev is not None and last_stream != 0 and last_stream != caller_ptr:
+                # Wait for the prior compute stream's consumer kernel (e.g. GEMM reading ag_mm_buf)
+                # before either caller_stream or ccu_stream overwrites this workspace.
+                caller_stream.wait_event(ws_ev)
+                self.ccu_stream.wait_event(ws_ev)
+        buf.record_stream(caller_stream)
         return buf
+
+    def mark_workspace_used(self, buf: torch.Tensor, stream: Any = None) -> None:
+        """Record the last consumer stream reading/writing ``buf`` so concurrent streams wait before reuse."""
+        ws_ev = getattr(buf, "_ccu_ws_event", None)
+        if ws_ev is None:
+            return
+        s = torch.npu.current_stream() if stream is None else stream
+        ws_ev.record(s)
+        setattr(buf, "_ccu_ws_last_stream", int(s.npu_stream))
+        buf.record_stream(s)
 
     def write_reduce_kernel_for_dtype(self, dtype: torch.dtype) -> tuple[int, int]:
         if dtype == torch.float16:
@@ -353,20 +697,36 @@ class CcuContext:
         self._cache_generation += 1
         self._named_buffers.clear()
         self._workspaces.clear()
+        equiv_cache = getattr(self, "_equiv_handles", None)
+        if isinstance(equiv_cache, dict):
+            equiv_cache.clear()
+        span_cache = getattr(self, "_span_to_equiv", None)
+        if isinstance(span_cache, dict):
+            span_cache.clear()
+        slice_cache = getattr(self, "_slice_handle_cache", None)
+        if isinstance(slice_cache, dict):
+            slice_cache.clear()
         self.ext.clear_token_cache()
 
     def _stage_gm_peer_args(self, flat_words: list[int]) -> int:
-        """Stage per-peer uint64 words asynchronously onto ``ccu_stream`` without host CPU blocking."""
+        """Stage per-peer uint64 words asynchronously onto ``ccu_stream`` without premature CPU slot reuse."""
         assert self._gm_peer_arg_buf is not None and self._host_peer_arg_buf is not None
         slot = self._gm_arg_ring_idx
         self._gm_arg_ring_idx = (slot + 1) % self._gm_arg_ring_size
+        if self._gm_arg_slot_busy[slot]:
+            # Ensure ccu_stream finished reading pinned host_slice[slot] before CPU overwrites it.
+            self._gm_arg_copy_events[slot].synchronize()
         signed_words = [w - (1 << 64) if w >= (1 << 63) else w for w in flat_words]
         n = len(signed_words)
         host_slice = self._host_peer_arg_buf[slot, :n]
         host_slice.copy_(torch.tensor(signed_words, dtype=torch.int64), non_blocking=False)
         dst_slice = self._gm_peer_arg_buf[slot, :n]
+        if self._flush_host_task_queue is not None:
+            self._flush_host_task_queue(self.device_index)
         with torch.npu.stream(self.ccu_stream):
             dst_slice.copy_(host_slice, non_blocking=True)
+            self._gm_arg_copy_events[slot].record(self.ccu_stream)
+        self._gm_arg_slot_busy[slot] = True
         return int(dst_slice.data_ptr())
 
     def launch_p2p_multi(
@@ -587,7 +947,6 @@ class CcuContext:
             la = b.local_addr(src_tok)
             ra = b.remote_addr()
 
-            # Pre-barrier guarantees every rank has initialized its destination accumulation buffer
             b.barrier_all(chs, slot=CCU_NOTIFY_REDUCE_READY)
 
             for w_start in range(0, n_peers, wave_cap):

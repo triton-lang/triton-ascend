@@ -39,10 +39,82 @@ namespace {
 
 constexpr int kCommEngineCcu = 5;
 constexpr int32_t kCommProtocolUbcCtp = 4;
+constexpr int32_t kCommProtocolMaxKnown = 16;
 constexpr uint32_t kHcclChannelVersion = 1;
 constexpr uint32_t kHcclChannelMagicWord = 0x0F0F0F0FU;
-constexpr size_t kRawLinkBytes = 464;
-constexpr size_t kChannelDescBytes = 496;
+
+// Explicit HCOMM ABI layout constants for CANN 9.1.x / 9.2.x P2P link & channel
+// descriptors. When built with -DTA_CCU_HCOMM_ABI_HEADER=<path>, static_asserts
+// below verify exact sizeof/offsetof against the corresponding CANN header.
+struct HcommCcuAbiLayout {
+  static constexpr size_t kRawLinkBytes = 464;
+  static constexpr size_t kRawLinkLocalP2pOffset = 16;
+  static constexpr size_t kRawLinkRemoteP2pOffset = 176;
+  static constexpr size_t kP2pLinkInfoBytes = 160;
+  static constexpr size_t kRawLinkProtocolOffset = 336;
+  static constexpr size_t kChannelDescBytes = 496;
+  static constexpr size_t kChannelDescVersionOffset = 0;
+  static constexpr size_t kChannelDescMagicOffset = 4;
+  static constexpr size_t kChannelDescSizeOffset = 8;
+  static constexpr size_t kChannelDescPeerOffset = 16;
+  static constexpr size_t kChannelDescProtocolOffset = 20;
+  static constexpr size_t kChannelDescLocalP2pOffset = 24;
+  static constexpr size_t kChannelDescRemoteP2pOffset = 184;
+  static constexpr size_t kChannelDescNotifyNumOffset = 344;
+};
+
+static_assert(HcommCcuAbiLayout::kRawLinkLocalP2pOffset +
+                      HcommCcuAbiLayout::kP2pLinkInfoBytes ==
+                  HcommCcuAbiLayout::kRawLinkRemoteP2pOffset,
+              "P2pLinkInfo slices in raw link must be contiguous");
+static_assert(HcommCcuAbiLayout::kRawLinkRemoteP2pOffset +
+                      HcommCcuAbiLayout::kP2pLinkInfoBytes ==
+                  HcommCcuAbiLayout::kRawLinkProtocolOffset,
+              "Protocol field must immediately follow remote P2pLinkInfo");
+static_assert(HcommCcuAbiLayout::kChannelDescLocalP2pOffset +
+                      HcommCcuAbiLayout::kP2pLinkInfoBytes ==
+                  HcommCcuAbiLayout::kChannelDescRemoteP2pOffset,
+              "ChannelDesc P2pLinkInfo slices must be contiguous");
+static_assert(HcommCcuAbiLayout::kChannelDescRemoteP2pOffset +
+                      HcommCcuAbiLayout::kP2pLinkInfoBytes ==
+                  HcommCcuAbiLayout::kChannelDescNotifyNumOffset,
+              "ChannelDesc notify_num must follow remote P2pLinkInfo");
+
+#if defined(TA_CCU_HCOMM_ABI_HEADER)
+#include <cstddef>
+#include TA_CCU_HCOMM_ABI_HEADER
+static_assert(sizeof(CommLink) == HcommCcuAbiLayout::kRawLinkBytes,
+              "CommLink size mismatch");
+static_assert(offsetof(CommLink, srcEndpointDesc) ==
+                  HcommCcuAbiLayout::kRawLinkLocalP2pOffset,
+              "CommLink::srcEndpointDesc offset mismatch");
+static_assert(offsetof(CommLink, dstEndpointDesc) ==
+                  HcommCcuAbiLayout::kRawLinkRemoteP2pOffset,
+              "CommLink::dstEndpointDesc offset mismatch");
+static_assert(offsetof(CommLink, linkAttr.linkProtocol) ==
+                  HcommCcuAbiLayout::kRawLinkProtocolOffset,
+              "CommLink::linkAttr.linkProtocol offset mismatch");
+static_assert(sizeof(HcclChannelDesc) == HcommCcuAbiLayout::kChannelDescBytes,
+              "HcclChannelDesc size mismatch");
+static_assert(offsetof(HcclChannelDesc, remoteRank) ==
+                  HcommCcuAbiLayout::kChannelDescPeerOffset,
+              "HcclChannelDesc::remoteRank offset mismatch");
+static_assert(offsetof(HcclChannelDesc, channelProtocol) ==
+                  HcommCcuAbiLayout::kChannelDescProtocolOffset,
+              "HcclChannelDesc::channelProtocol offset mismatch");
+static_assert(offsetof(HcclChannelDesc, localEndpoint) ==
+                  HcommCcuAbiLayout::kChannelDescLocalP2pOffset,
+              "HcclChannelDesc::localEndpoint offset mismatch");
+static_assert(offsetof(HcclChannelDesc, remoteEndpoint) ==
+                  HcommCcuAbiLayout::kChannelDescRemoteP2pOffset,
+              "HcclChannelDesc::remoteEndpoint offset mismatch");
+static_assert(offsetof(HcclChannelDesc, notifyNum) ==
+                  HcommCcuAbiLayout::kChannelDescNotifyNumOffset,
+              "HcclChannelDesc::notifyNum offset mismatch");
+#endif
+
+constexpr size_t kRawLinkBytes = HcommCcuAbiLayout::kRawLinkBytes;
+constexpr size_t kChannelDescBytes = HcommCcuAbiLayout::kChannelDescBytes;
 
 struct HcommCcuApi {
   bool loaded = false;
@@ -190,6 +262,33 @@ static PyObject *py_has_hcomm_symbols(PyObject *, PyObject *) {
   Py_RETURN_FALSE;
 }
 
+static PyObject *py_has_record_event(PyObject *, PyObject *) {
+  resolve_api(false);
+  if (g_api.aclrtRecordEvent != nullptr) {
+    Py_RETURN_TRUE;
+  }
+  Py_RETURN_FALSE;
+}
+
+static PyObject *py_abi_layout_info(PyObject *, PyObject *) {
+  return Py_BuildValue(
+      "{s:n,s:n,s:n,s:n,s:n,s:n,s:n,s:i}", "raw_link_bytes",
+      static_cast<Py_ssize_t>(HcommCcuAbiLayout::kRawLinkBytes),
+      "raw_link_local_p2p_offset",
+      static_cast<Py_ssize_t>(HcommCcuAbiLayout::kRawLinkLocalP2pOffset),
+      "raw_link_remote_p2p_offset",
+      static_cast<Py_ssize_t>(HcommCcuAbiLayout::kRawLinkRemoteP2pOffset),
+      "p2p_link_info_bytes",
+      static_cast<Py_ssize_t>(HcommCcuAbiLayout::kP2pLinkInfoBytes),
+      "raw_link_protocol_offset",
+      static_cast<Py_ssize_t>(HcommCcuAbiLayout::kRawLinkProtocolOffset),
+      "channel_desc_bytes",
+      static_cast<Py_ssize_t>(HcommCcuAbiLayout::kChannelDescBytes),
+      "channel_desc_notify_num_offset",
+      static_cast<Py_ssize_t>(HcommCcuAbiLayout::kChannelDescNotifyNumOffset),
+      "ubc_ctp_protocol", static_cast<int>(kCommProtocolUbcCtp));
+}
+
 static bool chk_rc(int rc, const char *op) {
   if (rc != 0) {
     PyErr_Format(PyExc_RuntimeError, "%s failed with rc=%d", op, rc);
@@ -204,15 +303,23 @@ static void build_channel_desc(uint8_t *out, uint32_t peer,
   const uint32_t size_u32 = static_cast<uint32_t>(kChannelDescBytes);
   const uint32_t zero_u32 = 0;
   const uint64_t zero_u64 = 0;
-  std::memcpy(out + 0, &kHcclChannelVersion, 4);
-  std::memcpy(out + 4, &kHcclChannelMagicWord, 4);
-  std::memcpy(out + 8, &size_u32, 4);
+  std::memcpy(out + HcommCcuAbiLayout::kChannelDescVersionOffset,
+              &kHcclChannelVersion, 4);
+  std::memcpy(out + HcommCcuAbiLayout::kChannelDescMagicOffset,
+              &kHcclChannelMagicWord, 4);
+  std::memcpy(out + HcommCcuAbiLayout::kChannelDescSizeOffset, &size_u32, 4);
   std::memcpy(out + 12, &zero_u32, 4);
-  std::memcpy(out + 16, &peer, 4);
-  std::memcpy(out + 20, raw_link + 336, 4);
-  std::memcpy(out + 24, raw_link + 16, 160);
-  std::memcpy(out + 184, raw_link + 176, 160);
-  std::memcpy(out + 344, &notify_num, 4);
+  std::memcpy(out + HcommCcuAbiLayout::kChannelDescPeerOffset, &peer, 4);
+  std::memcpy(out + HcommCcuAbiLayout::kChannelDescProtocolOffset,
+              raw_link + HcommCcuAbiLayout::kRawLinkProtocolOffset, 4);
+  std::memcpy(out + HcommCcuAbiLayout::kChannelDescLocalP2pOffset,
+              raw_link + HcommCcuAbiLayout::kRawLinkLocalP2pOffset,
+              HcommCcuAbiLayout::kP2pLinkInfoBytes);
+  std::memcpy(out + HcommCcuAbiLayout::kChannelDescRemoteP2pOffset,
+              raw_link + HcommCcuAbiLayout::kRawLinkRemoteP2pOffset,
+              HcommCcuAbiLayout::kP2pLinkInfoBytes);
+  std::memcpy(out + HcommCcuAbiLayout::kChannelDescNotifyNumOffset, &notify_num,
+              4);
   std::memcpy(out + 352, &zero_u64, 8);
   std::memcpy(out + 360, &zero_u32, 4);
 }
@@ -324,7 +431,16 @@ static PyObject *py_acquire_ubc_channels(PyObject *, PyObject *args) {
     for (uint32_t li = 0; li < link_num; ++li) {
       const uint8_t *raw = base + static_cast<size_t>(li) * kRawLinkBytes;
       int32_t proto = 0;
-      std::memcpy(&proto, raw + 336, 4);
+      std::memcpy(&proto, raw + HcommCcuAbiLayout::kRawLinkProtocolOffset, 4);
+      if (proto < 0 || proto > kCommProtocolMaxKnown) {
+        Py_DECREF(fast);
+        return PyErr_Format(
+            PyExc_RuntimeError,
+            "Unexpected HCOMM link protocol=%d at offset %zu (rank %u -> peer "
+            "%u); libhcomm.so struct ABI layout may differ from CANN 9.1/9.2",
+            static_cast<int>(proto), HcommCcuAbiLayout::kRawLinkProtocolOffset,
+            my_rank, peer);
+      }
       if (proto == kCommProtocolUbcCtp) {
         ubc_links.push_back(raw);
       }
@@ -480,8 +596,9 @@ static PyObject *py_launch(PyObject *, PyObject *args) {
                                        reinterpret_cast<void *>(stream_u));
     if (!chk_rc(rc_ev, "aclrtRecordEvent"))
       return nullptr;
+    Py_RETURN_TRUE;
   }
-  Py_RETURN_NONE;
+  Py_RETURN_FALSE;
 }
 
 // --- Low-level CCU Instruction Builders ---
@@ -742,6 +859,11 @@ static PyObject *py_dowhile_end(PyObject *, PyObject *args) {
 static PyMethodDef kMethods[] = {
     {"has_hcomm_symbols", py_has_hcomm_symbols, METH_NOARGS,
      "Return True if libhcomm.so provides Ascend A5 IO-Die CCU symbols."},
+    {"has_record_event", py_has_record_event, METH_NOARGS,
+     "Return True if aclrtRecordEvent was resolved for atomic launch "
+     "recording."},
+    {"abi_layout_info", py_abi_layout_info, METH_NOARGS,
+     "Return HCOMM struct ABI offsets and sizes expected by this build."},
     {"query_ccu_ins", py_query_ccu_ins, METH_VARARGS,
      "Query IO-Die CCU instance handle from HcclComm."},
     {"acquire_thread", py_acquire_thread, METH_VARARGS,

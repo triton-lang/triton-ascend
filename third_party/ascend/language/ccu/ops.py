@@ -28,6 +28,7 @@ and registers ``torch.ops.triton_ccu.*`` custom ops with ``FakeTensor`` shape in
 
 from __future__ import annotations
 
+import inspect
 from typing import Callable
 import torch
 import torch.distributed as dist
@@ -111,11 +112,11 @@ def _validate_custom_op_world_size(
         if ctx is not None:
             exchange_fn = getattr(ctx, "exchange_tensor_handles", None)
             if callable(exchange_fn):
-                try:
+                ex_params = inspect.signature(exchange_fn).parameters
+                if "local_err" in ex_params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in ex_params.values()):
                     exchange_fn(sync_tensor, cache=False, local_err=local_err)
-                except TypeError:
-                    if sync_tensor is not None:
-                        exchange_fn(sync_tensor, allow_cache=False)
+                elif sync_tensor is not None:
+                    exchange_fn(sync_tensor, allow_cache=False)
         raise ValueError(local_err)
     if ctx is not None:
         validate_fn = getattr(ctx, "validate_collective_args", None)

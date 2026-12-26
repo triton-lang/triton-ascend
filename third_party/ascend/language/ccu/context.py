@@ -435,6 +435,11 @@ class CcuContext:
     def _reclaim_completed_events(self) -> None:
         if not self._pending_event_recycle:
             return
+        # Drain pending host-queued `aclrtStreamWaitEvent` tasks in `torch_npu`'s async OpCommand
+        # queue before recycling any event handle for synchronous C++ `aclrtRecordEvent` reuse.
+        if self._flush_host_task_queue is not None:
+            self._flush_host_task_queue(self.device_index)
+        self._events_since_flush = 0
         still_busy: list[tuple[Any, int]] = []
         for ev, ptr in self._pending_event_recycle:
             p = ptr or int(getattr(ev, "npu_event", 0) or 0)

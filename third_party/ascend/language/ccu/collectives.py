@@ -25,6 +25,8 @@ with zero ``aclshmem`` / ``UB_MEM`` dependency and zero compute-core carving.
 
 from __future__ import annotations
 
+import inspect
+import math
 import torch
 import torch.distributed as dist
 import triton
@@ -108,6 +110,9 @@ def ccu_all_to_all_single(
         elif input.dtype != output.dtype:
             local_err = f"dtype mismatch: {input.dtype} vs {output.dtype}"
             err_cls = TypeError
+        elif input.ndim != output.ndim or tuple(input.shape[1:]) != tuple(output.shape[1:]):
+            local_err = (f"ccu_all_to_all_single requires matching trailing dimensions, got "
+                         f"{tuple(input.shape)} vs {tuple(output.shape)}")
     if local_err and not dist.is_initialized():
         raise err_cls(local_err)
 
@@ -115,7 +120,7 @@ def ccu_all_to_all_single(
     w = ctx.world_size
     rank = ctx.rank
     elem_bytes = input.element_size()
-    row_elems = input.numel() // input.shape[0] if input.ndim > 0 and input.shape[0] > 0 else 1
+    row_elems = math.prod(input.shape[1:]) if input.ndim > 1 else 1
     row_bytes = row_elems * elem_bytes
     in_splits = [0] * w
     out_splits = [0] * w
@@ -188,9 +193,9 @@ def ccu_all_to_all_single(
 
     did_aten_copy = False
     local_rows = in_splits[rank]
-    if (include_self and local_rows > 0
-            and data_ptr_neq(output, input, local_out_row_off, in_byte_offs[rank] // row_bytes)):
-        in_row_start = in_byte_offs[rank] // row_bytes
+    in_row_start = sum(in_splits[:rank])
+    if include_self and local_rows > 0 and row_bytes > 0 and data_ptr_neq(output, input, local_out_row_off,
+                                                                          in_row_start):
         output[local_out_row_off:local_out_row_off + local_rows].copy_(input[in_row_start:in_row_start + local_rows])
         did_aten_copy = True
 
@@ -311,10 +316,11 @@ def ccu_all_gather_into_tensor(
     if local_err is None and output.numel() != input.numel() * w:
         local_err = (f"output.numel() ({output.numel()}) must equal input.numel() * world_size ({input.numel() * w})")
 
-    try:
+    ex_params = inspect.signature(ctx.exchange_tensor_handles).parameters
+    if "local_err" in ex_params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in ex_params.values()):
         out_handles = ctx.exchange_tensor_handles(output if local_err is None else None, cache=cache_handles,
                                                   local_err=local_err, err_cls=err_cls)
-    except TypeError:
+    else:
         if local_err is not None:
             raise err_cls(local_err)
         out_handles = ctx.exchange_tensor_handles(output, cache=cache_handles)
@@ -373,10 +379,11 @@ def ccu_reduce_scatter_tensor(
         raise err_cls(local_err)
 
     shard_bytes = output.numel() * output.element_size()
-    try:
+    ex_params = inspect.signature(ctx.exchange_tensor_handles).parameters
+    if "local_err" in ex_params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in ex_params.values()):
         out_handles = ctx.exchange_tensor_handles(output if local_err is None else None, cache=cache_handles,
                                                   local_err=local_err, err_cls=err_cls)
-    except TypeError:
+    else:
         if local_err is not None:
             raise err_cls(local_err)
         out_handles = ctx.exchange_tensor_handles(output, cache=cache_handles)

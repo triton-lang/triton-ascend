@@ -1066,6 +1066,23 @@ def vld(ptr, index, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
     return vgather(ptr, index, mask=mask, mode=mode, _semantic=_semantic)
 
 
+def _vld2_offset_add(lhs, rhs, _semantic):
+    lhs, rhs = _unwrap_if_constexpr(lhs), _unwrap_if_constexpr(rhs)
+    for value in (lhs, rhs):
+        if isinstance(value, tensor):
+            if value.type.is_block() or not value.dtype.is_int():
+                raise TypeError("vld2 offsets must be scalar integers")
+        elif type(value) is not int:
+            raise TypeError("vld2 offsets must be scalar integers")
+    if type(lhs) is int and lhs == 0:
+        return rhs
+    if type(rhs) is int and rhs == 0:
+        return lhs
+    if type(lhs) is int and type(rhs) is int:
+        return lhs + rhs
+    return _semantic.add(_semantic.to_tensor(lhs), _semantic.to_tensor(rhs), False)
+
+
 @builtin
 def vld2(src, dist=LOAD_DIST.DINTLV_B16, off=None, _semantic=None) -> tuple[vector, vector]:
     """Load two contiguous registers and return their even/odd lanes.
@@ -1076,6 +1093,8 @@ def vld2(src, dist=LOAD_DIST.DINTLV_B16, off=None, _semantic=None) -> tuple[vect
     contiguous one-dimensional UB buffer.
     ``off`` is an additional element offset. The complete two-register
     range must be readable; this load has no mask or address update.
+    Dynamic offsets and offsets without 32-byte alignment use two unaligned
+    loads followed by deinterleaving in the backend.
     """
     base = 0
     if isinstance(src, buffer_access):
@@ -1089,15 +1108,16 @@ def vld2(src, dist=LOAD_DIST.DINTLV_B16, off=None, _semantic=None) -> tuple[vect
     dist = _resolve_load_dist(dist)
     if bits not in (16, 32) or dist != f"DINTLV_B{bits}":
         raise ValueError("vld2 distribution must match 16/32-bit data")
-    if off is not None:
-        base = base + off
+    offset = _vld2_offset_add(base, 0 if off is None else off, _semantic)
     lanes = 2048 // bits
-    offset = _unwrap_if_constexpr(base)
-    if type(offset) is int and not 0 <= offset <= src.shape[0] - 2 * lanes:
+    if type(offset) is int and (offset < 0 or (src.shape[0] is not None and offset + 2 * lanes > src.shape[0])):
         raise ValueError("vld2 range is outside the buffer")
-    a = vlds(src, [base], _semantic=_semantic)
-    b = vlds(src, [base + lanes], _semantic=_semantic)
-    return vdintlv(a, b, _semantic=_semantic)
+    ptr, indices = _resolve_base_and_indices(src, [offset], _semantic)
+    handles = _semantic.builder.create_simd_vld2(ptr, indices, _elem_tag(src.dtype), lanes, dist)
+    if type(offset) is not int or src.offset is None or (src.offset + offset) * (bits // 8) % 32:
+        handles[0].set_attr("ave.unaligned_ub_access", _semantic.builder.parse_attr("#ave.unaligned_ub_access"))
+    ty = vector_type(lanes, src.dtype)
+    return tuple(vector(handle, ty) for handle in handles)
 
 
 @builtin
@@ -1136,7 +1156,10 @@ def _indexed_memory_base(ptr, op):
 
 @builtin
 def vscatter(src, dst, index, mask=None, _semantic=None):
-    """Scatter a 32-bit register to UB using uint32 element indices.
+    """Scatter 16/32-bit integer or floating-point data to UB.
+
+    Indices are unsigned integers of the same width as the data. Floating-point
+    values retain their original bits, including NaN payloads and signed zeros.
 
     Active indices must be in bounds and distinct. Inactive lanes do not
     write. Use membar("VST_VLD") before a dependent vector load.
@@ -1144,11 +1167,13 @@ def vscatter(src, dst, index, mask=None, _semantic=None):
     ptr, offsets = _indexed_memory_base(dst, "vscatter")
     _require_vector(src, "src")
     _require_vector(index, "index")
-    if _elem_tag(ptr.dtype) not in ("i32", "f32") or src.type != vector_type(64, ptr.dtype):
-        raise ValueError("vscatter requires a full 32-bit register matching the buffer dtype")
-    if index.type != vector_type(64, tl.uint32):
-        raise ValueError("vscatter requires 64 uint32 element indices")
-    mask = _mask_for(mask, 64, _semantic)
+    tag = _elem_tag(ptr.dtype)
+    lanes, index_dtype = (128, tl.uint16) if tag in ("i16", "f16", "bf16") else (64, tl.uint32)
+    if tag not in ("i16", "f16", "bf16", "i32", "f32") or src.type != vector_type(lanes, ptr.dtype):
+        raise ValueError("vscatter requires a full 16/32-bit integer or floating-point register matching the buffer")
+    if index.type != vector_type(lanes, index_dtype):
+        raise ValueError(f"vscatter requires {lanes} {index_dtype} element indices")
+    mask = _mask_for(mask, lanes, _semantic)
     base, indices = _resolve_base_and_indices(ptr, offsets, _semantic)
     _semantic.builder.create_simd_vscatter(base, indices, index.handle, mask.handle, src.handle)
 
@@ -1177,6 +1202,8 @@ def vlds(ptr, offsets=None, *, dist=LOAD_DIST.NORM, elem=None, _semantic=None) -
         raise TypeError("simd.vlds expects a tla.buffer")
     elem_ty = ptr.dtype if elem is None else elem
     dist = _resolve_load_dist(dist)
+    if dist in ("DINTLV_B16", "DINTLV_B32"):
+        raise ValueError("use vld2 for a deinterleaving load")
     elem_tag = _elem_tag(elem_ty)
     lanes = _lanes_for(elem_tag)
     base, indices = _resolve_base_and_indices(ptr, offsets, _semantic)
@@ -1757,6 +1784,79 @@ def vsubcs(src0: vector, src1: vector, borrow: vector, mask: vector = None, _sem
     Inactive lanes return a zero difference and a false borrow-out.
     """
     return _ave_carry("vsubcs", src0, src1, borrow, mask, "vsubcs", _semantic)
+
+
+def _histv2_bin(bin):
+    """Normalize and validate the histogram bin window selector (0 or 1)."""
+    bin = _unwrap_if_constexpr(bin)
+    if type(bin) is not int:
+        raise TypeError(f"histogram bin must be a compile-time integer 0 or 1, got {bin!r}")
+    if bin not in (0, 1):
+        raise ValueError(f"histogram bin must be 0 or 1, got {bin}")
+    return bin
+
+
+def _histv2(kind, acc, src, mask, bin, _semantic):
+    """Shared body of ``dhistv2``/``chistv2``.
+
+    ``acc`` holds the 128 current bin counters and is read, not modified: the
+    updated counters are returned, following the same value semantics as
+    :func:`vmula`. ``bin`` selects the 128-value window: 0 covers [0, 127],
+    1 covers [128, 255].
+    """
+    _require_vector(acc, "acc")
+    _require_vector(src, "src")
+    if _elem_tag(acc.dtype) != "i16":
+        raise TypeError(f"{kind}: acc must be a 16-bit integer vector, got {acc.dtype}")
+    if _elem_tag(src.dtype) != "i8":
+        raise TypeError(f"{kind}: src must be an 8-bit integer vector, got {src.dtype}")
+    if acc.type.lanes != 128:
+        raise ValueError(f"{kind}: acc must be a full 128-lane register")
+    if src.type.lanes != 256:
+        raise ValueError(f"{kind}: src must be a full 256-lane register")
+    mask = _mask_for(mask, 256, _semantic)
+    handle = _semantic.builder.create_simd_ave_histv2(kind, acc.handle, src.handle, mask.handle, _histv2_bin(bin))
+    return vector(handle, acc.type)
+
+
+@builtin
+def dhistv2(acc: vector, src: vector, mask: vector = None, bin: tl.constexpr = 0, _semantic=None) -> vector:
+    """Vector frequency histogram (``ave.hir.dhistv2``).
+
+    Returns the accumulator updated with the frequencies of one full register of
+    uint8 values: lane ``j`` becomes ``acc[j] + count(active src == 128 * bin + j)``.
+    Like the other accumulate ops the operand ``acc`` is only read, so chain the
+    result: ``acc = tla.simd.dhistv2(acc, src, mask, bin=0)``.
+
+    :param acc: uint16 accumulator register with 128 bin counters
+    :param src: uint8 full register (256 lanes)
+    :param mask: optional predicate with one lane per source element; defaults
+        to an all-true mask
+    :param bin: ``0`` histograms values in [0,127], ``1`` in [128,255]
+    :return: the updated accumulator
+    :rtype: tla.vector
+    """
+    return _histv2("dhistv2", acc, src, mask, bin, _semantic)
+
+
+@builtin
+def chistv2(acc: vector, src: vector, mask: vector = None, bin: tl.constexpr = 0, _semantic=None) -> vector:
+    """Vector cumulative histogram (``ave.hir.chistv2``).
+
+    Same operand contract as :func:`dhistv2`; lane ``j`` becomes
+    ``acc[j] + count(active src <= 128 * bin + j)``. The comparison is not
+    restricted to the selected window, so with ``bin = 1`` every source value
+    below 128 is counted in each of the 128 counters.
+
+    :param acc: uint16 accumulator register with 128 bin counters
+    :param src: uint8 full register (256 lanes)
+    :param mask: optional predicate with one lane per source element; defaults
+        to an all-true mask
+    :param bin: ``0`` uses thresholds in [0,127], ``1`` in [128,255]
+    :return: the updated accumulator
+    :rtype: tla.vector
+    """
+    return _histv2("chistv2", acc, src, mask, bin, _semantic)
 
 
 @builtin
@@ -2751,6 +2851,7 @@ def vcvt(src: vector, target_dtype, mask: vector = None, round: tl.constexpr = R
     Elementwise dtype conversion selected by the source/target dtypes:
 
     * fp -> narrower fp: ``ave.hir.vtruncf`` (lane count grows)
+    * fp16 -> bf16: 128 lanes on Ascend950, ROUND.R and PART.EVEN only
     * fp -> wider fp: ``ave.hir.vextf`` (lane count shrinks)
     * int -> fp: ``ave.hir.vcasti``-family (``s2f``/``u2f`` by signedness)
     * fp -> int: ``ave.hir.vcastf``-family (``f2s``/``f2u`` by signedness,
@@ -2796,6 +2897,8 @@ def vcvt(src: vector, target_dtype, mask: vector = None, round: tl.constexpr = R
     out_name = str(_unwrap_if_constexpr(target_dtype))
     out_unsigned = out_name in _UNSIGNED_SPELLINGS
     if src_float and out_float:
+        if src_tag == "f16" and out_tag == "bf16" and (round_s != ROUND.R or part_s != PART.EVEN):
+            raise ValueError("FP16 to BF16 vcvt requires ROUND.R and PART.EVEN")
         kind = "truncf" if out_bits < src_bits else "extf"
     elif not src_float and out_float:
         kind = "u2f" if _is_unsigned(src.dtype) else "s2f"

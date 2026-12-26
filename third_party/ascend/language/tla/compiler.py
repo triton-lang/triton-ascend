@@ -60,10 +60,11 @@ def lower_for_backend(module, options):
 
 
 def lower_ttir(module, context, output_dir=None):
-    """Lower an inlined TLA TTIR module in place and return it."""
+    """Lower inlined TLA TTIR, preserving explicit SIMT VFs for the backend."""
     from triton._C.libtriton import ir
     from triton._C.libtriton import passes
     from triton._C.libtriton import ascend as ascend_binding
+    from triton._C import libtriton
 
     if output_dir is not None:
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -83,6 +84,9 @@ def lower_ttir(module, context, output_dir=None):
                          "cross the ttadapter boundary")
     pm = ir.pass_manager(context)
     pm.enable_debug()
+    distributed = getattr(libtriton, "distributed", None)
+    if distributed is not None:
+        distributed.ascend_passes.ttgpuir.add_convert_triton_distributed_to_hivm(pm)
     ascend_binding.passes.ttir.add_tla_to_linalg(pm)
     passes.common.add_canonicalizer(pm)
     pm.run(module, "module")
@@ -113,7 +117,7 @@ def _kernel_entries(module):
 
 
 def infer_func_core_type(module):
-    """Infer AIC/AIV/MIX from scopes in a single-kernel module.
+    """Infer AIC/AIV/MIX from core annotations in a single-kernel module.
 
     The scope classes stamp ``#hivm.tcore_type<...>`` on the emitted
     ``scope.scope`` ops (see :meth:`tla.scope.mlir_attrs`); the binding
@@ -121,6 +125,8 @@ def infer_func_core_type(module):
     VECTOR -> AIV, CUBE -> AIC.
     """
     text = str(module)
+    if "#hivm.tcore_type<CUBE_AND_VECTOR>" in text:
+        return "MIX"
     core_types = set()
     if "#hivm.tcore_type<CUBE>" in text:
         core_types.add("AIC")
@@ -135,8 +141,16 @@ def infer_func_core_type(module):
     return None
 
 
+def _has_simt_scope(module, operations):
+    scopes = [op for op in operations if op.get_name() == "scope.scope"]
+    if any(op.get_str_attr("vector_mode") == "simt" for op in scopes):
+        return True
+    # The generic Python operation binding cannot read dialect attributes.
+    return bool(scopes) and re.search(r"\bhivm\.vf_mode\s*=\s*#hivm\.vf_mode<SIMT>", str(module)) is not None
+
+
 def _infer_tla_kernel_mode(module, context):
-    """Stamp the entry core type, launch mode and VF mode on the kernel entry."""
+    """Stamp the entry core type and mix mode on the kernel entry."""
     from triton._C.libtriton.ascend import ir as ascend_ir
 
     entries = _kernel_entries(module)
@@ -150,14 +164,6 @@ def _infer_tla_kernel_mode(module, context):
     builder.set_op_attr(entry, "hivm.func_core_type", builder.parse_attr(f"#hivm.func_core_type<{core_type}>"))
     builder.set_op_attr(entry, "mix_mode", builder.get_string_attr("aiv" if core_type == "AIV" else "mix"))
     module.set_attr("hivm.module_core_type", builder.parse_attr(f"#hivm.module_core_type<{core_type}>"))
-    # MIX only when a SIMT scope exists; the binding can't read dialect-typed
-    # vf_mode, so match it on the printed scope too.
-    scopes = []
-    module.walk(scopes.append)
-    has_simt = any(op.get_name() == "scope.scope" and (
-        op.get_str_attr("vector_mode") == "simt" or "#hivm.vf_mode<SIMT>" in str(op)) for op in scopes)
-    if has_simt:
-        builder.set_op_attr(entry, "hivm.vf_mode", builder.parse_attr("#hivm.vf_mode<MIX>"))
 
 
 def check_ttadapter(module):
@@ -171,13 +177,28 @@ def check_ttadapter(module):
         raise ValueError("invalid ttadapter module")
     operations = []
     module.walk(operations.append)
-    # Check the entry ABI and operations owned by the adapter, not the whole
-    # Triton dialect. This does not enable SIMT scopes or a Tile lowering path.
+    # Preserve TTIR only within explicitly marked SIMT VFs. Main-module
+    # legality remains scoped to operations owned by this adapter.
+    simt_regions = {
+        op.get_region(0).id()
+        for op in operations
+        if op.get_name() == "scope.scope" and op.get_str_attr("vector_mode") == "simt"
+    }
+
+    def within_simt_scope(op):
+        block = op.get_block()
+        region = block.get_parent() if block is not None else None
+        while region is not None:
+            if region.id() in simt_regions:
+                return True
+            region = region.get_parent_region()
+        return False
+
     converted_ops = {
         "tt.func", "tt.call", "tt.return", "tt.addptr", "tt.ptr_to_int", "tt.get_program_id", "tt.get_num_programs",
         "tt.assert", "tt.load", "tt.store", "tt.clampf"
     }
-    forbidden = [op.get_name() for op in operations if op.get_name() in converted_ops]
+    forbidden = [op.get_name() for op in operations if op.get_name() in converted_ops and not within_simt_scope(op)]
     if forbidden:
         raise ValueError(f"unconverted TLA adapter operations: {forbidden}")
     if any(op.get_name() == "hivm.hir.sync_block" for op in operations):
@@ -186,7 +207,8 @@ def check_ttadapter(module):
     if len(entries) != 1:
         raise ValueError("expected exactly one public func.func kernel entry")
     entry = entries[0]
-    for key, value in (("global_kernel", "local"), ("parallel_mode", "simd")):
+    parallel_mode = "mix_simd_simt" if _has_simt_scope(module, operations) else "simd"
+    for key, value in (("global_kernel", "local"), ("parallel_mode", parallel_mode)):
         if entry.get_str_attr(key) != value:
             raise ValueError(f"kernel entry must have {key} = {value!r}")
     mix = entry.get_str_attr("mix_mode")
@@ -208,6 +230,7 @@ def ast_to_ttir(fn, signature, constexprs, context, options, module=None, *, att
     Only top-level constexpr parameters are supported by this offline entry.
     """
     from triton._C.libtriton.ascend import ir as ascend_ir
+    ascend_ir.load_tla_dialects(context)
     types, constants = [], {}
     for index, name in enumerate(fn.arg_names):
         if name in constexprs:
@@ -225,12 +248,6 @@ def ast_to_ttir(fn, signature, constexprs, context, options, module=None, *, att
                                  jit_fn=fn, is_kernel=True, file_name=file_name, begin_line=begin_line, options=options,
                                  codegen_fns={}, module_map={}, module=module, is_gluon=False)
     arch = getattr(options, "arch", None)
-    # Mount the TLA builder on the code generator before visiting the AST.
-    from triton.language.extra.tla.builder import setup_unified_builder
-
-    tla_builder = ascend_ir.tla_builder(context, arch or "")
-    tla_builder.set_loc(file_name, begin_line, 0)
-    setup_unified_builder(generator.builder, tla_builder)
     generator.visit(fn.parse())
     module = generator.module
     module.context = context

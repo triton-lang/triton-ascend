@@ -1,8 +1,11 @@
 """Raw UB-to-GM cache control is opt-in."""
-import os
 import sys
+from pathlib import Path
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# Do not let this category's copy.py shadow Python's standard library.
+_CASE_DIR = Path(__file__).resolve().parent
+sys.path[:] = [p for p in sys.path if Path(p or ".").resolve() != _CASE_DIR]
+sys.path.insert(0, str(_CASE_DIR.parent))
 import pytest
 from triton.compiler.errors import CompilationError
 import triton.language as tl
@@ -15,7 +18,7 @@ def store_cache(X, Y, CACHE: tl.constexpr, ATOMIC: tl.constexpr, EXTENT: tl.cons
     with tla.scope.vector():
         tile = tla.alloc((4, 128), tl.float16)
         tla.load_gm_to_ub(tla.view(X, (4, 128)), tile)
-        params: tl.constexpr = tla.StoreUB2GMParams(atomic_kind=ATOMIC, l2_cache_ctrl=CACHE, valid_extent=EXTENT)
+        params: tl.constexpr = tla.StoreUB2GMParams(atomic_kind=ATOMIC, l2_cache_mode=CACHE, valid_extent=EXTENT)
         tla.store_ub_to_gm(tile, tla.view(Y, (4, 128)), params)
 
 
@@ -39,7 +42,7 @@ def test_ir(cache, atomic):
 
 @pytest.mark.parametrize("cache", (-1, 3, 5, 6, 7, 8, 13))
 def test_invalid(cache):
-    with pytest.raises(CompilationError, match="must be 0, 1, 2, 4 or 12"):
+    with pytest.raises(CompilationError, match="invalid l2_cache_mode for StoreL2CachePolicy"):
         compile_offline(store_cache, dict(X="*fp16", Y="*fp16"), dict(CACHE=cache, ATOMIC=None, EXTENT=None))
 
 

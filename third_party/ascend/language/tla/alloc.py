@@ -19,7 +19,8 @@
 # THE SOFTWARE.
 """Explicit on-chip TLA memref allocation."""
 from triton.language.core import builtin, _unwrap_if_constexpr
-from .core import buffer, buffer_type, _normalize_space
+from .core import buffer, buffer_type, _normalize_space, _row_major_strides
+from .scope import _check_not_in_vf
 
 
 @builtin
@@ -43,9 +44,11 @@ def alloc(shape, dtype, space=None, _semantic=None):
         explicit sharing of a logical buffer.
 
         GM memory must be supplied as a kernel argument and wrapped with
-        ``tla.view``. Current backend allocation support covers UB, L1 and L0C.
-        L0A/L0B and SSBUF have native type mappings, but explicit allocations
-        require additional backend memory-planning support. BT/FB allocation
+        ``tla.view``. SSBUF allocations start on 32-byte boundaries and share
+        a 1 KiB budget per kernel (3 KiB for 1:2 MIX). Synchronize accesses
+        between Cube and Vector explicitly.
+        L0A/L0B explicit allocations require additional backend memory
+        planning support. BT/FB allocation
         is likewise backend-dependent. L0A_SF/L0B_SF have no native mapping
         and raise ``NotImplementedError`` before emitting an allocation.
         Allocate Cube-local buffers inside ``tla.scope.cube()``.
@@ -63,4 +66,30 @@ def alloc(shape, dtype, space=None, _semantic=None):
     if space == "gm":
         raise ValueError("GM buffers must be supplied as kernel arguments")
     ty = buffer_type(shape, dtype, space)
+    if space == "ssbuf":
+        _check_not_in_vf("tla.alloc", _semantic)
+        _check_ssbuf_dtype(ty.element_ty)
     return buffer(_semantic.builder.create_tla_alloc(ty.to_ir(_semantic.builder)), ty)
+
+
+def _check_ssbuf_dtype(dtype):
+    if not dtype.is_int() or dtype.primitive_bitwidth not in (32, 64):
+        raise TypeError("SSBUF requires 32/64-bit integer elements")
+
+
+@builtin
+def reinterpret(src, dtype, _semantic=None):
+    """Alias a whole SSBUF allocation, preserving the byte width of each row."""
+    _check_not_in_vf("tla.reinterpret", _semantic)
+    if not isinstance(src, buffer) or src.space != "ssbuf":
+        raise TypeError("reinterpret requires an SSBUF allocation")
+    if any(dim is None for dim in src.shape) or src.offset != 0 or src.strides != _row_major_strides(src.shape):
+        raise ValueError("reinterpret requires a static contiguous SSBUF allocation")
+    dtype = _unwrap_if_constexpr(dtype)
+    _check_ssbuf_dtype(dtype)
+    width, remainder = divmod(src.shape[-1] * src.dtype.primitive_bitwidth, dtype.primitive_bitwidth)
+    if remainder:
+        raise ValueError("SSBUF row must contain a whole number of target elements")
+    ty = buffer_type((*src.shape[:-1], width), dtype, src.space)
+    builder = _semantic.builder
+    return buffer(builder.create_tla_reinterpret(src.handle, ty.to_ir(builder)), ty)

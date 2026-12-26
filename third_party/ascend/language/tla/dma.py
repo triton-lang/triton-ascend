@@ -7,7 +7,6 @@ Shape, dtype and hardware restrictions are checked by the backend verifier.
 """
 from dataclasses import dataclass
 from enum import Enum, IntEnum
-from typing import Union
 
 from triton.language.core import (builtin, dtype as triton_dtype, float32, float16, bfloat16, int8, int16, int32,
                                   float8e4nv, float8e5, _unwrap_if_constexpr)
@@ -19,18 +18,41 @@ def _is_fp8_buffer(value):
     return isinstance(value, buffer) and value.dtype in (float8e4nv, float8e5)
 
 
-class L2CachePolicy(Enum):
-    """L2 eviction hint for GM loads.
+class LoadL2CachePolicy(Enum):
+    """L2 cache control for GM loads (MTE2 descriptor cache field).
 
-    - ``NORMAL_FV``: mark the data as likely to be evicted first.
-    - ``NORMAL_LV``: mark the data as likely to be evicted last.
+    - ``NORMAL_FV``: L2 enabled, first-victim (evict first).
+    - ``NORMAL_LV``: L2 enabled, last-victim (evict last / keep).
+    - ``NORMAL_PERSISTENT``: L2 enabled, persistent lines.
+    - ``NOTALLOC_KEEP``: bypass L2, keep existing cache lines.
+    - ``NOTALLOC_CLEAN``: bypass L2, keep existing lines marked clean.
+    - ``NOTALLOC_DROP``: bypass L2, drop existing lines for the address.
 
-    The hint does not change correctness; the backend decides whether a
-    target honors it.
+    The policy does not change correctness; the backend decides whether a
+    target honors it. Values follow the AscendC load cache-mode field; 3 is
+    not a valid policy.
     """
 
-    NORMAL_FV = "EvictFirst"
-    NORMAL_LV = "EvictLast"
+    NORMAL_FV = 0
+    NORMAL_LV = 1
+    NORMAL_PERSISTENT = 2
+    NOTALLOC_KEEP = 4
+    NOTALLOC_CLEAN = 5
+    NOTALLOC_DROP = 6
+
+
+class StoreL2CachePolicy(Enum):
+    """L2 cache control for UB-to-GM DMA (MTE3 descriptor cache field).
+
+    Store encodings are independent of :class:`LoadL2CachePolicy`:
+    ``NOTALLOC_CLEAN`` is 4 on stores and 5 on loads.
+    """
+
+    NORMAL_FV = 0
+    NORMAL_LV = 1
+    NORMAL_PERSISTENT = 2
+    NOTALLOC_CLEAN = 4
+    WT_SHARE_FIRST_VICTIM = 12
 
 
 class PadMode(Enum):
@@ -228,39 +250,35 @@ def _unit_flag_args(control, group_id):
 class LoadGM2UBParams:
     """GM-to-UB settings for named policy, raw cache mode and partial copies.
 
-    l2_cache_ctrl accepts L2CachePolicy (default NORMAL_FV) or an Ascend950
-    MTE2 cache mode (0, 1, 2, 4, 5 or 6). valid_extent=(axis, length) selects an
-    unpadded prefix, preserving pitch. Runtime lengths must fit both views.
-    Padding counts must be nonnegative. Explicit right padding requires
-    Ascend960. On Ascend950 the DMA template determines the right padding.
+    ``l2_cache_ctrl`` takes a ``LoadL2CachePolicy`` and defaults to ``NORMAL_FV``.
+    ``l2_cache_mode`` alternatively takes the raw Ascend950 MTE2 encoding.
+    ``valid_extent=(axis, length)`` copies an unpadded prefix with the original
+    strides. Runtime lengths must fit both views. Padding counts must be
+    nonnegative. Explicit right padding requires Ascend960.
     """
-
-    l2_cache_ctrl: Union[L2CachePolicy, int] = None
+    l2_cache_ctrl: LoadL2CachePolicy = None
     pad_mode: PadMode = None
     pad_value: object = None
     left_padding_num: object = None
     right_padding_num: object = None
     valid_extent: tuple = None
+    l2_cache_mode: int = None
 
 
 @dataclass(frozen=True)
 class StoreUB2GMParams:
     """Configuration for :func:`store_ub_to_gm`.
 
-    :param atomic_kind: Compile-time atomic operation. Defaults to ``None``,
-        which omits the attribute. ``ADD``, ``MAX`` and ``MIN`` are the native
-        StoreOp atomic operations documented by the backend. Other enum
-        members do not imply support for this route, dtype or target.
-    :type atomic_kind: tla.AtomicKind or None
-    :param valid_extent: Optional ``(axis, length)`` prefix, as for
-        :class:`LoadGM2UBParams`. Applies to non-atomic DMA.
-    :param l2_cache_ctrl: Raw compile-time MTE3 cache field (0, 1, 2, 4 or 12)
-        for Ascend950 stores, including atomic stores and split bursts.
-        ``None`` uses the default store path.
+    ``l2_cache_ctrl`` takes a ``StoreL2CachePolicy``. ``l2_cache_mode``
+    alternatively takes the raw Ascend950 MTE3 encoding. When both are
+    omitted the backend uses its default store policy.
+    ``atomic_kind`` selects ADD, MAX or MIN for this store. ``valid_extent``
+    selects an unpadded prefix and requires a non-atomic store.
     """
+    l2_cache_ctrl: StoreL2CachePolicy = None
     atomic_kind: AtomicKind = None
     valid_extent: tuple = None
-    l2_cache_ctrl: int = None
+    l2_cache_mode: int = None
 
 
 class LoadGM2L1Mode(Enum):
@@ -466,6 +484,22 @@ def _route(src, dst, spaces):
         raise ValueError(f"DMA interface expects {spaces}, got {(src.space, dst.space)}")
 
 
+def _dma_cache_mode(params, policy_type, default=None):
+    policy = _unwrap_if_constexpr(params.l2_cache_ctrl)
+    mode = _unwrap_if_constexpr(params.l2_cache_mode)
+    if policy is not None:
+        if not isinstance(policy, policy_type):
+            raise TypeError(f"l2_cache_ctrl must be a tla.{policy_type.__name__} or None")
+        if mode is not None:
+            raise ValueError("l2_cache_ctrl and l2_cache_mode are mutually exclusive")
+        return policy.value
+    if mode is None:
+        return default
+    if type(mode) is not int or mode not in {member.value for member in policy_type}:
+        raise ValueError(f"invalid l2_cache_mode for {policy_type.__name__}: {mode!r}")
+    return mode
+
+
 def _dma_prefix_handles(src, dst, extent, semantic):
     extent = _unwrap_if_constexpr(extent)
     if extent is None:
@@ -485,6 +519,45 @@ def _dma_prefix_handles(src, dst, extent, semantic):
         raise TypeError("valid_extent length must be an integer scalar")
     prefix = semantic.builder.create_tla_dma_prefix
     return prefix(src.handle, axis, length), prefix(dst.handle, axis, length)
+
+
+def _ub_pair(src, dst, name):
+    _route(src, dst, (("ub", "ub"), ))
+    if src.dtype != dst.dtype:
+        raise TypeError(f"{name} requires matching element types")
+    if src.dtype.name not in {
+            "int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "uint64", "fp16", "bf16", "fp32", "fp8e4nv",
+            "fp8e5"
+    }:
+        raise TypeError(f"{name} requires a supported byte-addressable integer or floating-point type")
+    if len(src.shape) != len(dst.shape):
+        raise ValueError(f"{name} requires matching ranks")
+
+
+def _compatible_shape(shape, expected, name):
+    if any(actual is not None and wanted is not None and actual != wanted for actual, wanted in zip(shape, expected)):
+        raise ValueError(f"{name} destination shape must match {expected}")
+
+
+@experimental
+@builtin
+def copy_ub_to_ub(src, dst, *, _semantic=None):
+    """Copy a UB buffer into another UB buffer without changing element order.
+
+    Emits one ``hivm.hir.copy``; returns None and updates ``dst`` in place.
+    Both operands must have matching rank, logical shape and element type.
+    Strided subviews and nonzero/runtime offsets are passed through unchanged.
+    Dynamic extents must agree at runtime; no runtime checks are inserted.
+    Call in a Vector scope outside a SIMD VF. Accesses must remain in bounds
+    and satisfy backend alignment constraints. Overlapping copies do not have
+    memmove semantics; use disjoint source/destination regions.
+    """
+    from .scope import _check_not_in_vf
+
+    _check_not_in_vf("tla.copy_ub_to_ub", _semantic)
+    _ub_pair(src, dst, "tla.copy_ub_to_ub")
+    _compatible_shape(dst.shape, src.shape, "tla.copy_ub_to_ub")
+    _semantic.builder.create_tla_copy(src.handle, dst.handle, {})
 
 
 @builtin
@@ -513,15 +586,7 @@ def load_gm_to_ub(src, dst, params=None, _semantic=None):
     """
     _route(src, dst, (("gm", "ub"), ))
     p = _params(params, LoadGM2UBParams)
-    control = _unwrap_if_constexpr(p.l2_cache_ctrl)
-    if type(control) is int:
-        if control not in (0, 1, 2, 4, 5, 6):
-            raise ValueError("GM-to-UB l2_cache_ctrl must be 0, 1, 2, 4, 5 or 6")
-        attrs = {"l2_cache_mode": _semantic.builder.get_int32_attr(control)}
-    else:
-        if control is None:
-            control = L2CachePolicy.NORMAL_FV
-        attrs = {"eviction_policy": _enum_attr(control, L2CachePolicy, "eviction_policy", _semantic)}
+    mode = _dma_cache_mode(p, LoadL2CachePolicy, LoadL2CachePolicy.NORMAL_FV.value)
     if _unwrap_if_constexpr(p.valid_extent) is not None and any(
             _unwrap_if_constexpr(value) is not None
             for value in (p.pad_mode, p.pad_value, p.left_padding_num, p.right_padding_num)):
@@ -538,8 +603,8 @@ def load_gm_to_ub(src, dst, params=None, _semantic=None):
         if not _is_a6_target(_semantic):
             raise ValueError("explicit right_padding_num requires Ascend960")
     src_handle, dst_handle = _dma_prefix_handles(src, dst, p.valid_extent, _semantic)
-    _semantic.builder.create_tla_load(src_handle, dst_handle, attrs,
-                                      _enum_attr(p.pad_mode, PadMode, "padmode", _semantic),
+    _semantic.builder.create_tla_load(src_handle, dst_handle, mode, _enum_attr(p.pad_mode, PadMode, "padmode",
+                                                                               _semantic),
                                       _scalar(p.pad_value, _semantic, src.dtype), _scalar(left, _semantic),
                                       _scalar(right, _semantic))
 
@@ -554,6 +619,7 @@ def store_ub_to_gm(src, dst, params=None, _semantic=None):
         ``tla.view``. Its element type must match ``src``.
     :type dst: tla.buffer
     :param params: Optional StoreUB2GMParams for atomic, prefix or cache controls.
+    :type params: tla.StoreUB2GMParams or None
     :return: None. The destination buffer is updated in place.
     :rtype: None
 
@@ -565,20 +631,15 @@ def store_ub_to_gm(src, dst, params=None, _semantic=None):
     """
     _route(src, dst, (("ub", "gm"), ))
     p = _params(params, StoreUB2GMParams)
-    mode = _unwrap_if_constexpr(p.l2_cache_ctrl)
+    mode = _dma_cache_mode(p, StoreL2CachePolicy)
     atomic = _unwrap_if_constexpr(p.atomic_kind)
     if atomic is AtomicKind.NONE:
         atomic = None
     if _unwrap_if_constexpr(p.valid_extent) is not None and atomic is not None:
         raise ValueError("valid_extent requires a non-atomic UB-to-GM copy")
-    attrs = {"atomic_kind": _enum_attr(atomic, AtomicKind, "atomic_kind", _semantic)}
-    if mode is not None:
-        mode = _integer(mode, "l2_cache_ctrl", bits=32)
-        if mode not in (0, 1, 2, 4, 12):
-            raise ValueError("UB-to-GM l2_cache_ctrl must be 0, 1, 2, 4 or 12")
-        attrs["l2_cache_mode"] = _semantic.builder.get_int32_attr(mode)
     src_handle, dst_handle = _dma_prefix_handles(src, dst, p.valid_extent, _semantic)
-    _semantic.builder.create_tla_store(src_handle, dst_handle, attrs)
+    _semantic.builder.create_tla_store(src_handle, dst_handle, mode,
+                                       _enum_attr(atomic, AtomicKind, "atomic_kind", _semantic))
 
 
 @experimental(when=lambda src, dst, *args, **kwargs: _is_fp8_buffer(src) or _is_fp8_buffer(dst), feature="FP8")
@@ -778,12 +839,14 @@ def copy_l1_to_l0(src, dst, params=None, _semantic=None):
     Logical L0A is ``[M,K]`` and L0B is ``[K,N]``. Physical L0A/L0B is
     ``[K/C0,MN/16,16,C0]``. Both physical endpoints must have inner dimensions
     ``(16, C0)``, where ``C0=32/sizeof(dtype)``: 16 for float16/bfloat16 and
-    8 for float32. Partial or oversized inner fractals are rejected,
+    8 for float32 and 32 for int8. Partial or oversized inner fractals are rejected,
     including when ``is_transpose=True``.
-    Both endpoints must have the same float16, bfloat16 or float32 dtype.
-    K and effective M/N must be multiples of 16. No rounding or zero fill
-    is performed. NPUIR interprets source transpose and layout hints, checks
-    matrix compatibility and performs any required layout conversion.
+    Both endpoints must have the same float16, bfloat16, float32 or int8 dtype.
+    On Ascend950, int8 uses one complete 32-aligned K tile. Transposed copies
+    to L0A require M aligned to 32. Non-transposed copies to L0B require N
+    aligned to 32. No rounding or zero fill is performed. NPUIR interprets
+    source transpose and layout hints, checks matrix compatibility and performs
+    any required layout conversion.
 
     .. note::
         Emit in ``tla.scope.cube()``. Use ``tla.subview`` for matrix origins
@@ -802,8 +865,8 @@ def copy_l1_to_l0(src, dst, params=None, _semantic=None):
     _route(src, dst, (("l1", "l0a"), ("l1", "l0b")))
     p = _params(params, CopyL1ToL0Params)
     transpose = _boolean(p.is_transpose, "is_transpose")
-    if src.dtype != dst.dtype or src.dtype not in (float16, bfloat16, float32):
-        raise TypeError("copy_l1_to_l0 requires matching float16, bfloat16 or float32 types")
+    if src.dtype != dst.dtype or src.dtype not in (float16, bfloat16, float32, int8):
+        raise TypeError("copy_l1_to_l0 requires matching float16, bfloat16, float32 or int8 types")
     c0 = 256 // src.dtype.primitive_bitwidth
     for view in (src, dst):
         if len(view.shape) not in (2, 4):
@@ -943,6 +1006,22 @@ def copy_l0c_to_l1(src, dst, params=None, _semantic=None):
     """
     _route(src, dst, (("l0c", "l1"), ))
     _fixpipe(src, dst, _params(params, FixpipeL0C2L1Params), _semantic)
+
+
+@builtin
+def dcci(buf, *, entire=False, _semantic=None):
+    """Clean and invalidate the scalar DCache for a GM or UB buffer.
+
+    By default this affects the line containing the buffer's first element;
+    ``entire=True`` affects all lines of that cache. This performs no pipe or
+    cross-core synchronization. Order producers and consumers explicitly.
+    """
+    from .scope import _check_not_in_vf
+    _check_not_in_vf("tla.dcci", _semantic)
+    buf = _unwrap_if_constexpr(buf)
+    if not isinstance(buf, buffer) or buf.space not in ("gm", "ub"):
+        raise TypeError("dcci expects a GM or UB buffer")
+    _semantic.builder.create_tla_dcci(buf.handle, _boolean(entire, "entire"))
 
 
 @builtin

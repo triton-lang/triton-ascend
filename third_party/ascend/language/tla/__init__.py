@@ -26,9 +26,11 @@ from the TLA repo's SIMD VF additions.  It does **not** reuse the existing
 
 Exports: ``alloc`` (on-chip buffer),
 ``fill`` (scalar fill of a contiguous UB buffer),
+``vbs32``, ``merge_sort`` and ``sort_pairs`` (UB pair sorting),
 explicit DMA routes, ``view`` (GM view), ``scope`` (core-mode scopes:
-``tla.scope.simd()`` / ``tla.scope.cube()``),
-``simd`` (vector-register ops), ``where`` (eager scalar/SIMD select),
+``tla.scope.simd()`` / ``tla.scope.simt()`` / ``tla.scope.cube()``),
+``simd`` (vector-register ops), ``simt`` (UB Buffer pointer conversion),
+``where`` (eager scalar/SIMD select),
 ``annotate_multi_buffer``, and scalar dtypes.
 
 Scalar types share Triton's dtype protocol, so ``tla.float32`` can be passed
@@ -73,12 +75,15 @@ from triton.language.core import constexpr, program_id, range, static_assert, st
 from ._decorator import experimental
 from .core import AddressSpace, buffer, buffer_type, vector, vector_type
 from .scope import pipeline, scope
-from .alloc import alloc
+from . import simt
+from .alloc import alloc, reinterpret
+from .atomic import atomic_cas, atomic_xchg, atomic_add, atomic_max, atomic_min
 from .fill import fill
+from .sort import vbs32, merge_sort, sort_pairs
 from .dma import (
-    L2CachePolicy,
+    LoadL2CachePolicy,
+    StoreL2CachePolicy,
     PadMode,
-    StoreUB2GMParams,
     AtomicKind,
     UnitFlagMode,
     FixpipeDMAMode,
@@ -87,6 +92,7 @@ from .dma import (
     FixpipePreQuantMode,
     FixpipePreReluMode,
     LoadGM2UBParams,
+    StoreUB2GMParams,
     LoadGM2L1Mode,
     LoadGM2L1Params,
     CopyL12BTParams,
@@ -99,6 +105,7 @@ from .dma import (
     store_ub_to_gm,
     load_gm_to_l1,
     load_gm_to_l1_mx_scale,
+    copy_ub_to_ub,
     copy_ub_to_l1,
     copy_l1_to_ub,
     copy_l1_to_bt,
@@ -108,10 +115,12 @@ from .dma import (
     copy_l0c_to_ub,
     copy_l0c_to_l1,
     set_ctrl,
+    dcci,
     set_atomic,
 )
 
 from .view import view, subview, reshape
+from .shape import collapse_shape, expand_shape
 from .scalar import load_scalar, store_scalar, select, abs, maximum, minimum, cast, max_value, cdiv, infinity, clamp
 from .aux_ops import annotate_multi_buffer, assume
 
@@ -150,6 +159,11 @@ def jit(fn=None, **kwargs):
 
 
 __all__ = [
+    "atomic_cas",
+    "atomic_xchg",
+    "atomic_add",
+    "atomic_max",
+    "atomic_min",
     # scalar dtypes (shared with triton.language)
     "bfloat16",
     "dtype",
@@ -169,9 +183,9 @@ __all__ = [
     "static_assert",
     "static_range",
     "AddressSpace",
-    "L2CachePolicy",
+    "LoadL2CachePolicy",
+    "StoreL2CachePolicy",
     "PadMode",
-    "StoreUB2GMParams",
     "AtomicKind",
     "UnitFlagMode",
     "FixpipeDMAMode",
@@ -180,6 +194,7 @@ __all__ = [
     "FixpipePreQuantMode",
     "FixpipePreReluMode",
     "LoadGM2UBParams",
+    "StoreUB2GMParams",
     "LoadGM2L1Mode",
     "LoadGM2L1Params",
     "CopyL12BTParams",
@@ -192,6 +207,7 @@ __all__ = [
     "store_ub_to_gm",
     "load_gm_to_l1",
     "load_gm_to_l1_mx_scale",
+    "copy_ub_to_ub",
     "copy_ub_to_l1",
     "copy_l1_to_ub",
     "copy_l1_to_bt",
@@ -201,6 +217,7 @@ __all__ = [
     "copy_l0c_to_ub",
     "copy_l0c_to_l1",
     "set_ctrl",
+    "dcci",
     "set_atomic",
     "buffer",
     "buffer_type",
@@ -209,10 +226,16 @@ __all__ = [
 
     # buffer alloc / view
     "alloc",
+    "reinterpret",
     "fill",
+    "vbs32",
+    "merge_sort",
+    "sort_pairs",
     "view",
     "subview",
     "reshape",
+    "collapse_shape",
+    "expand_shape",
 
     # scalar expressions
     "load_scalar",
@@ -227,7 +250,7 @@ __all__ = [
     "infinity",
     "clamp",
 
-    # core-mode scopes (scope.simd / scope.cube)
+    # core and vector-function scopes
     "scope",
     "pipeline",
 
@@ -243,8 +266,9 @@ __all__ = [
     "annotate_multi_buffer",
     "assume",
 
-    # simd ops
+    # vector-function operations
     "simd",
+    "simt",
 
     # cube ops
     "cube",

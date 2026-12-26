@@ -1,9 +1,12 @@
 """DMA prefixes, padded loads and atomic writeback."""
-import os
 import re
 import sys
+from pathlib import Path
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# Do not let this category's copy.py shadow Python's standard library.
+_CASE_DIR = Path(__file__).resolve().parent
+sys.path[:] = [p for p in sys.path if Path(p or ".").resolve() != _CASE_DIR]
+sys.path.insert(0, str(_CASE_DIR.parent))
 import pytest
 import torch
 from triton.compiler.errors import CompilationError

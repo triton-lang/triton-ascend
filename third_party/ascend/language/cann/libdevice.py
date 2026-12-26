@@ -31,6 +31,11 @@ def _is_a5_target(_semantic) -> bool:
     return isinstance(arch, str) and arch.startswith(("Ascend910_95", "Ascend950"))
 
 
+def _is_a5_simd_target(_semantic) -> bool:
+    options = _semantic.builder.options
+    return _is_a5_target(_semantic) and options.compile_mode != "simt_only"
+
+
 def _is_a3_target(_semantic) -> bool:
     # A2 and A3 share the memory-vector libdevice ABI.
     arch = _semantic.builder.options.arch
@@ -3218,6 +3223,24 @@ def erfc(arg0, _semantic=None):
     :return: The complementary error function of the input parameter.
     :rtype: ``float32``
     """
+    arg0 = _semantic.to_tensor(arg0)
+    if _is_a5_simd_target(_semantic) and arg0.dtype == core.dtype("fp32"):
+        # __hmf_erfc_fp32 cancels to 0 for x >= ~3.95, whereas exp(-x^2) * erfcx(x) stays accurate across the tail.
+        # Clamp x > 10.5 (including +inf, where FP32 erfc underflows) to 0.0.
+        base = _libdevice_elementwise("", "", [arg0], {
+            (core.dtype("fp32"), ): ("__hmf_erfc_fp32", core.dtype("fp32")),
+        }, is_pure=True, workspace=(4, core.float32, True), _semantic=_semantic)
+        scaled = _libdevice_elementwise("", "", [arg0], {
+            (core.dtype("fp32"), ): ("__hmf_erfcx_fp32", core.dtype("fp32")),
+        }, is_pure=True, workspace=(5, core.float32, True), _semantic=_semantic)
+        neg_x2 = _semantic.minus(_semantic.mul(arg0, arg0, True))
+        exp_neg_x2 = core.tensor(_semantic.builder.create_exp(neg_x2.handle), neg_x2.type)
+        tail = _semantic.mul(exp_neg_x2, scaled, True)
+        zero = _semantic.cast(_semantic.to_tensor(0.0), core.float32)
+        one = _semantic.cast(_semantic.to_tensor(1.0), core.float32)
+        cutoff = _semantic.cast(_semantic.to_tensor(10.5), core.float32)
+        tail = _semantic.where(_semantic.greater_than(arg0, cutoff), zero, tail)
+        return _semantic.where(_semantic.greater_equal(arg0, one), tail, base)
     if not (_is_a5_target(_semantic) or _is_a3_target(_semantic)):
         core.static_print("libdevice.erfc for simd is unsupported for now.")
         core.static_assert(False)

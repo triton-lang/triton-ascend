@@ -140,18 +140,28 @@ def _prepare_launch(key, grid, bound, spec, warmup):
     return result
 
 
+class _KernelCache(dict):
+    """Clear unpublished async work along with the executable entries."""
+
+    def __init__(self):
+        super().__init__()
+        self.pending = {}
+        self.lock = threading.RLock()
+
+    def clear(self):
+        with self.lock:
+            self.pending.clear()
+            super().clear()
+
+
 class _BatchLaunchCache(dict):
     """Coordinate cold misses and cache device limits. Kernels own their plans."""
 
     def __init__(self):
         super().__init__()
-        self.pending = {}
+        self.kernel_cache = _KernelCache()
         self.resource = (None, None)
         self.has_auto = False  # Clearing key strings alone can leave live kernels with plans.
-
-    def clear(self):
-        self.pending.clear()
-        super().clear()
 
 
 def _once(table, slot, build, *, publish):
@@ -206,31 +216,51 @@ def _attach(backend, cache, key, options, ordinary, policy, base):
     return _once(table, slot, build, publish=True)
 
 
-def _defer(pending, kernels, key, prepare):
-    """Publish the asynchronous F1 only while this cache entry still owns it."""
+def _defer(pending, kernels, key, prepare, cache, task):
+    """Keep FutureKernel private until Triton publishes the completed F1."""
     # AsyncCompileMode can return the same future after a cache clear.
     # Only wrap Triton's original publisher, never a superseded plan callback.
     finalize = getattr(pending.finalize_compile, "_ordinary_finalize", pending.finalize_compile)
-    lock = threading.RLock()
+    table = cache.pending
+
+    def owns_slot():
+        return table.get(key) is pending and pending.finalize_compile is finish
 
     def finish(kernel):
-        with lock:
-            if kernels.get(key) is not pending or pending.finalize_compile is not finish:
+        with cache.lock:
+            if not owns_slot():
                 return
-            finalize(kernel)
+            try:
+                if key in kernels:
+                    return
+                finalize(kernel)
+            finally:
+                if owns_slot():
+                    del table[key]
         if prepare is not None and kernels.get(key) is kernel and _capture_state() is False:
             prepare(kernel)
 
     def failed(future):
-        if ((future.cancelled() or future.exception() is not None) and kernels.get(key) is pending
-                and pending.finalize_compile is finish):
-            kernels.pop(key, None)
+        if future.cancelled() or future.exception() is not None:
+            with cache.lock:
+                if owns_slot():
+                    del table[key]
 
     finish._ordinary_finalize = finalize
-    pending.finalize_compile = finish
-    kernels[key] = pending
-    if hasattr(pending, "future"):
-        pending.future.add_done_callback(failed)
+    with cache.lock:
+        if table.get(key) is not task:
+            # A clear raced with submission. Guard the original callback unless
+            # a later request has already claimed this same FutureKernel.
+            if pending.finalize_compile is finalize:
+                pending.finalize_compile = finish
+            return
+        if pending.kernel is not None:
+            # result() on an already consumed future skips finalize_compile.
+            kernels.setdefault(key, pending.kernel)
+            return
+        pending.finalize_compile = finish
+        table[key] = pending
+    pending.future.add_done_callback(failed)
 
 
 class _Entry:
@@ -261,7 +291,7 @@ class _Entry:
             """Only the F1 creator gets options for a new auto plan."""
             ordinary = None
 
-            def compile_first(_task):
+            def compile_first(task):
                 nonlocal ordinary
                 cached = kernels.get(key)
                 if cached is not None:
@@ -273,10 +303,10 @@ class _Entry:
                     if warmup and request and (dims := _grid(grid, cache, device)) and _capture_state() is False:
                         options = _prepare_launch(request, dims, bound, spec, True)
                         prepare = partial(_attach, backend, cache, request, options, ordinary, cache.resource)
-                    _defer(result, kernels, key, prepare)
+                    _defer(result, kernels, key, prepare, cache.kernel_cache, task)
                 return result
 
-            base = _once(cache.pending, key, compile_first, publish=False)
+            base = _once(cache.kernel_cache.pending, key, compile_first, publish=False)
             return base, ordinary
 
         def run(args, kwargs, grid, warmup, device, stream):

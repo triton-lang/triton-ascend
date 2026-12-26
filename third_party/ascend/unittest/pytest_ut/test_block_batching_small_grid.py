@@ -1,10 +1,12 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Exercise the small-grid policy with the packaged JIT continuation, without NPU."""
 import ast
+from concurrent.futures import Future
 from contextvars import ContextVar
 import importlib
 from functools import partial
 from pathlib import Path
+from runpy import run_path
 import shutil
 import subprocess
 import sys
@@ -37,7 +39,8 @@ def jit_source(tmp_path_factory):
     methods = [
         n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in ("create_binder", "run", "_run_jit_tail")
     ]
-    return ast.Module(body=[key, *methods], type_ignores=[])
+    future_kernel = run_path(str(root / "python/triton/runtime/_async_compile.py"))["FutureKernel"]
+    return ast.Module(body=[key, *methods], type_ignores=[]), future_kernel
 
 
 @pytest.fixture
@@ -46,7 +49,8 @@ def host(monkeypatch, jit_source):
                             runtime=SimpleNamespace(launch_enter_hook=None, launch_exit_hook=None))
     namespace = dict(knobs=knobs, is_namedtuple=lambda value: False, JITCallable=type("JITCallable", (), {}),
                      partial=partial, __package__="triton.runtime")
-    exec(compile(jit_source, "packaged-jit.py", "exec"), namespace)
+    source, future_kernel = jit_source
+    exec(compile(source, "packaged-jit.py", "exec"), namespace)
     package = "_small_grid_test"
 
     def module(name, **values):
@@ -77,10 +81,13 @@ def host(monkeypatch, jit_source):
         events.append("bind")
         return dict(x=x, n=n), [("*fp32", None), ("i32", None)], options
 
-    fn = SimpleNamespace(
-        fn=lambda: None, arg_names=["x", "n"], cache_key="source", used_global_vals={},
-        device_caches={d: [{}, batching.get_launch_handler().create_key_cache(), None, backend, bind]
-                       for d in (0, 1)})
+    def device_cache():
+        keys = batching.get_launch_handler().create_key_cache()
+        return [keys.kernel_cache, keys, None, backend, bind]
+
+    fn = SimpleNamespace(fn=lambda: None, arg_names=["x", "n"], cache_key="source", used_global_vals={},
+                         device_caches={d: device_cache()
+                                        for d in (0, 1)})
     fn._pack_args = lambda backend, kwargs, bound, spec, options: (options, {}, {}, {})
 
     def executable(automatic):
@@ -105,16 +112,11 @@ def host(monkeypatch, jit_source):
         kernel = executable(False)
         kernels = fn.device_caches[device][0]
         if state.deferred:
-            pending = SimpleNamespace(finalize_compile=lambda value: kernels.__setitem__(key, value))
-
-            def resolve():
-                if kernels.get(key) is pending:
-                    pending.finalize_compile(kernel)
-                return kernel
-
-            pending.result = resolve
-            kernels[key] = pending
-            return pending
+            future = state.deferred
+            if future is True:
+                future = Future()
+                future.set_result(kernel)
+            return future_kernel(lambda value: kernels.__setitem__(key, value), future)
         kernels[key] = kernel
         return kernel
 
@@ -373,9 +375,39 @@ def test_capture_cannot_prepare_a_new_manual_candidate(host, monkeypatch):
     assert host.events == ["bind", ("launch", False, (256, 1, 1))]
 
 
+def test_async_warmup_publishes_only_consumed_kernels(host):
+    host.state.deferred = True
+    kernels = host.fn.device_caches[0][0]
+    tasks = [host.run((1, ), warmup=True, num_warps=n) for n in (1, 2, 4, 8)]
+    assert not kernels
+    assert host.run((1, ), warmup=True, num_warps=1) is tasks[0]
+    assert host.events.count(("compile", False, True)) == 4
+    first = host.run((1, ), num_warps=1)
+    assert list(kernels.values()) == [first]
+    assert first is tasks[0].result()
+    for task in tasks[1:]:
+        task.result()
+    assert len(kernels) == 4
+    assert not kernels.pending
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_async_compile_failure_allows_retry(host, cancel):
+    future = host.state.deferred = Future()
+    host.run((256, ), warmup=True)
+    if cancel:
+        future.cancel()
+    else:
+        future.set_exception(RuntimeError("compile failed"))
+    host.state.deferred = False
+    assert host.run((1, )).function is False
+    assert host.events.count(("compile", False, False)) == 1
+
+
 def test_async_auto_warmup_registers_its_baseline_without_recompiling(host):
     host.state.deferred = True
     pending = host.run((256, ), warmup=True)
+    assert not host.fn.device_caches[0][0]
     assert host.events == ["bind", ("compile", False, True)]
     baseline = pending.result()
     assert host.events[-1] == ("prepare", "auto")
@@ -499,7 +531,8 @@ def test_packaged_jit_prepares_backend_runner_once(host, monkeypatch, bind_handl
         create_cache.assert_called_once_with()
         bind_runner.assert_called_once_with(fn, backend, fn._run_jit_tail, fn.device_caches[0][1])
         assert isinstance(fn.device_caches[0][1], host.batching._BatchLaunchCache)
-        assert not fn.device_caches[0][1].pending
+        assert fn.device_caches[0][0] is fn.device_caches[0][1].kernel_cache
+        assert not fn.device_caches[0][0].pending
     assert host.events.count("bind") == 3
     assert len([event for event in host.events if isinstance(event, tuple) and event[0] == "launch"]) == 3
 
@@ -802,6 +835,39 @@ def test_async_warmup_has_one_publisher_and_cannot_replace_a_new_entry(host):
     assert ("prepare", "auto") not in host.events
 
 
+def test_consumed_future_can_be_reused_after_clear(host, monkeypatch):
+    host.state.deferred = True
+    pending = host.run((1, ), warmup=True)
+    baseline = pending.result()
+    kernels = host.fn.device_caches[0][0]
+    kernels.clear()
+    monkeypatch.setattr(host.fn, "_do_compile", Mock(return_value=pending))
+    assert host.run((1, )) is baseline
+    assert list(kernels.values()) == [baseline]
+    assert not kernels.pending
+
+
+@pytest.mark.parametrize("during_submit", [False, True])
+def test_cleared_async_warmup_cannot_repopulate_empty_cache(host, monkeypatch, during_submit):
+    host.state.deferred = True
+    kernels = host.fn.device_caches[0][0]
+    compile_kernel = host.fn._do_compile
+
+    def submit(*args):
+        pending = compile_kernel(*args)
+        kernels.clear()
+        return pending
+
+    if during_submit:
+        monkeypatch.setattr(host.fn, "_do_compile", submit)
+    pending = host.run((256, ), warmup=True)
+    if not during_submit:
+        kernels.clear()
+    pending.result()
+    assert not kernels
+    assert ("prepare", "auto") not in host.events
+
+
 def test_error_wakes_waiter_and_next_request_can_retry(host, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
@@ -838,7 +904,7 @@ def test_reissuing_pending_compile_after_clear_does_not_resume_old_auto(host, mo
     monkeypatch.setattr(host.fn, "_do_compile", Mock(return_value=pending))
     assert host.run((1, ), warmup=True) is pending
     stale(object())
-    assert list(kernels.values()) == [pending]
+    assert not kernels
     base = pending.result()
     assert host.run((256, )) is base
     assert ("prepare", "auto") not in host.events

@@ -254,8 +254,9 @@ def conv2d_same_kernel(X, W, Y, KH: tl.constexpr, KW: tl.constexpr):
 @pytest.mark.parametrize("kh, kw", [(3, 3), (2, 3), (3, 2)])
 def test_conv2d_same_padding(kh, kw):
     generator = torch.Generator().manual_seed(3906)
-    x = torch.randn((4, 8, 8), generator=generator)
-    weight = torch.randn((8, 4, kh, kw), generator=generator)
+    # Use values representable in both FP32 and HF32 to isolate padding from input rounding.
+    x = torch.randint(-8, 9, (4, 8, 8), dtype=torch.float32, generator=generator) / 8
+    weight = torch.randint(-8, 9, (8, 4, kh, kw), dtype=torch.float32, generator=generator) / 8
     expected = torch.nn.functional.conv2d(x, weight, padding="same")
     actual = torch.empty_like(expected, device="npu")
     conv2d_same_kernel[(1, )](x.npu(), weight.npu(), actual, kh, kw)

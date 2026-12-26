@@ -17,6 +17,7 @@
 #endif
 #include "ascend/include/Dialect/TritonAscend/IR/TritonAscendDialect.h"
 #include "ascend/include/DiscreteMaskAccessConversion/Passes.h"
+#include "ascend/include/TritonBufferOpt/Passes.h"
 #include "ascend/include/TritonControlFlowOpt/Passes.h"
 #include "ascend/include/TritonToAnnotation/Passes.h"
 #include "ascend/include/TritonToGraph/BlockBatching/BatchOpRegistry.h"
@@ -260,6 +261,10 @@ void init_triton_ascend_passes_ttir(py::module &&m) {
 
   m.def("add_tla_to_linalg", [](mlir::PassManager &pm) {
     pm.addPass(mlir::triton::createTLAToLinalgPass());
+  });
+
+  m.def("add_triton_buffer_opt", [](mlir::PassManager &pm) {
+    pm.addPass(mlir::triton::createTritonBufferOptPass());
   });
 
   m.def("add_merge_concat_load_buffer", [](mlir::PassManager &pm) {

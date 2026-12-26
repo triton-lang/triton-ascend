@@ -283,6 +283,89 @@ def test_index_select_auto(src_shape, dim, indice_shape, dtype):
     test_common.validate_cmp(dtype, triton_cal, torch_ref)
 
 
+@triton.jit
+def index_select_simd_bounds_static_kernel(src_ptr, idx_ptr, out_ptr, SRC_COLS: tl.constexpr, OFF_COL: tl.constexpr,
+                                           READ_COLS: tl.constexpr):
+    idx = tl.load(idx_ptr + tl.arange(0, 4))
+    y = extension.index_select_simd(src_ptr, 0, idx, [8, SRC_COLS], [-1, OFF_COL], [-1, READ_COLS])
+    o0 = tl.arange(0, 4)[:, None]
+    o1 = tl.arange(0, READ_COLS)[None, :]
+    tl.store(out_ptr + o0 * READ_COLS + o1, y)
+
+
+@triton.jit
+def index_select_simd_bounds_dynamic_kernel(src_ptr, idx_ptr, out_ptr, src_cols, off_col, READ_COLS: tl.constexpr):
+    idx = tl.load(idx_ptr + tl.arange(0, 4))
+    y = extension.index_select_simd(src_ptr, 0, idx, [8, src_cols], [-1, off_col], [-1, READ_COLS])
+    o0 = tl.arange(0, 4)[:, None]
+    o1 = tl.arange(0, READ_COLS)[None, :]
+    tl.store(out_ptr + o0 * READ_COLS + o1, y)
+
+
+@triton.jit
+def index_select_simd_bounds_3d_kernel(src_ptr, idx_ptr, out_ptr):
+    idx = tl.load(idx_ptr + tl.arange(0, 2))
+    # src logical shape [4, 6, 16], offset [-1, 4, 10], read [-1, 4, 8] -> valid [2, 2, 6]
+    y = extension.index_select_simd(src_ptr, 0, idx, [4, 6, 16], [-1, 4, 10], [-1, 4, 8])
+    o0 = tl.arange(0, 2)[:, None, None]
+    o1 = tl.arange(0, 4)[None, :, None]
+    o2 = tl.arange(0, 8)[None, None, :]
+    tl.store(out_ptr + o0 * 32 + o1 * 8 + o2, y)
+
+
+@pytest.mark.parametrize("off_col, read_cols", [(8, 16), (16, 16), (8, 8)])
+def test_index_select_simd_boundary_truncation_static(off_col, read_cols):
+    """Oversized read_shape truncates at src_shape boundary and zero-fills tail lanes."""
+    # Allocate 16 trailing guard elements after logical [8, 16] to detect over-reads safely.
+    storage = torch.arange(1, 145, dtype=torch.float32)
+    src = storage.npu()
+    idx = torch.tensor([7, 0, 3, 5], dtype=torch.int32).npu()
+    out = torch.full((4, read_cols), -999.0, dtype=torch.float32).npu()
+
+    index_select_simd_bounds_static_kernel[(1, )](src, idx, out, SRC_COLS=16, OFF_COL=off_col, READ_COLS=read_cols)
+
+    expected = torch.zeros((4, read_cols), dtype=torch.float32)
+    valid = max(0, min(read_cols, 16 - off_col))
+    if valid > 0:
+        logical = storage[:128].reshape(8, 16)
+        expected[:, :valid] = logical[idx.cpu().long(), off_col:off_col + valid]
+    test_common.validate_cmp("float32", out, expected.npu())
+
+
+@pytest.mark.parametrize("off_col", [8, 16, 0])
+def test_index_select_simd_boundary_truncation_dynamic(off_col):
+    """Dynamic src_shape/src_offset truncates at src_shape boundary and zero-fills tail lanes."""
+    storage = torch.arange(1, 145, dtype=torch.float32)
+    src = storage.npu()
+    idx = torch.tensor([7, 0, 3, 5], dtype=torch.int32).npu()
+    read_cols = 16
+    out = torch.full((4, read_cols), -999.0, dtype=torch.float32).npu()
+
+    index_select_simd_bounds_dynamic_kernel[(1, )](src, idx, out, 16, off_col, READ_COLS=read_cols)
+
+    expected = torch.zeros((4, read_cols), dtype=torch.float32)
+    valid = max(0, min(read_cols, 16 - off_col))
+    if valid > 0:
+        logical = storage[:128].reshape(8, 16)
+        expected[:, :valid] = logical[idx.cpu().long(), off_col:off_col + valid]
+    test_common.validate_cmp("float32", out, expected.npu())
+
+
+def test_index_select_simd_boundary_truncation_3d():
+    """Multi-dimensional oversized read_shape truncates along every non-selected axis."""
+    storage = torch.arange(1, 4 * 6 * 16 + 64 + 1, dtype=torch.float32)
+    src = storage.npu()
+    idx = torch.tensor([3, 1], dtype=torch.int32).npu()
+    out = torch.full((2, 4, 8), -999.0, dtype=torch.float32).npu()
+
+    index_select_simd_bounds_3d_kernel[(1, )](src, idx, out)
+
+    expected = torch.zeros((2, 4, 8), dtype=torch.float32)
+    logical = storage[:4 * 6 * 16].reshape(4, 6, 16)
+    expected[:, :2, :6] = logical[idx.cpu().long(), 4:6, 10:16]
+    test_common.validate_cmp("float32", out, expected.npu())
+
+
 # Quick smoke test
 if __name__ == "__main__":
     test_index_select_extension((500000, 37), 0, (324344, ), "float32")

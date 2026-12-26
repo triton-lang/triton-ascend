@@ -153,14 +153,14 @@ jobs:
     name: Docs examples test (${{ matrix.config.name }}, py${{ matrix.config.python_version }})
     runs-on: ${{ matrix.config.runs_on }}
     container:
-      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/triton:${{ matrix.config.cann_version }}-${{ matrix.config.chip_type }}-${{ matrix.config.os }}-py${{ matrix.config.python_version }}-latest
+      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/triton:${{ matrix.config.cann_version }}-${{ matrix.config.chip_type }}-${{ matrix.config.os }}-py${{ matrix.config.python_version }}-clang20-v1
     timeout-minutes: 300
     strategy:
       fail-fast: false
       matrix:
         config:
-          - {name: a3, runs_on: ["linux-aarch64-a3-800i-4", "cn12-001"], cann_version: '8.5.0', chip_type: a3, os: ubuntu22.04, python_version: '3.11'}
-          - {name: a5, runs_on: linux-amd64-a5-2, cann_version: '9.1.0', chip_type: '950', os: ubuntu22.04, python_version: '3.12'}
+          - {name: a3, runs_on: ["linux-aarch64-a3-800i-4", "cn12-001"], cann_version: '9.2.2', chip_type: a3, os: ubuntu22.04, python_version: '3.11'}
+          - {name: a5, runs_on: linux-amd64-a5-2, cann_version: '9.2.2', chip_type: '950', os: ubuntu22.04, python_version: '3.11'}
     env:
       PYTHON: "python${{ matrix.config.python_version }}"
       PIP_EXTRA_INDEX_URL: "https://repo.huaweicloud.com/ascend/repos/pypi"
@@ -243,7 +243,7 @@ jobs:
           CCACHE_COMPRESS: "true"
           TRITON_BUILD_WITH_O1: true
           TRITON_BUILD_TD: OFF
-          TRITON_BUILD_PROTON: OFF
+          TRITON_BUILD_PROTON: ON
           TRITON_WHEEL_NAME: triton-ascend
           TRITON_APPEND_CMAKE_ARGS: "-DTRITON_BUILD_UT=ON"
         run: |

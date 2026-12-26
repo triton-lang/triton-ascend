@@ -1,5 +1,5 @@
 diff --git a/third_party/proton/CMakeLists.txt b/third_party/proton/CMakeLists.txt
-index 95842b563..96e603a38 100644
+index 95842b563..43bcee72e 100644
 --- a/third_party/proton/CMakeLists.txt
 +++ b/third_party/proton/CMakeLists.txt
 @@ -6,16 +6,41 @@ include(CheckCXXSourceCompiles)
@@ -24,12 +24,12 @@ index 95842b563..96e603a38 100644
 +
 +if(PROTON_BUILD_CUDA)
 +  proton_require_header(CUPTI_INCLUDE_DIR cupti.h PROTON_BUILD_CUDA)
-+endif()
-+if(PROTON_BUILD_HIP)
-+  proton_require_header(ROCM_INCLUDE_DIR hip/hip_runtime_api.h PROTON_BUILD_HIP)
  endif()
 -if(NOT ROCM_INCLUDE_DIR)
 -  message(FATAL_ERROR "ROCM include directory not defined")
++if(PROTON_BUILD_HIP)
++  proton_require_header(ROCM_INCLUDE_DIR hip/hip_runtime_api.h PROTON_BUILD_HIP)
+ endif()
 +if(PROTON_BUILD_MSPTI)
 +  if(NOT PROTON_BUILD_CANN)
 +    message(FATAL_ERROR "PROTON_BUILD_MSPTI requires PROTON_BUILD_CANN")
@@ -38,7 +38,7 @@ index 95842b563..96e603a38 100644
 +endif()
 +if(PROTON_BUILD_CANN)
 +  proton_require_header(CANN_INCLUDE_DIR acl/acl.h PROTON_BUILD_CANN)
- endif()
++endif()
 +message(STATUS "Proton backends: CUDA=${PROTON_BUILD_CUDA}; HIP=${PROTON_BUILD_HIP}; MSPTI=${PROTON_BUILD_MSPTI}; CANN=${PROTON_BUILD_CANN}")
 +
 +# ============ Check for includes =============
@@ -49,15 +49,19 @@ index 95842b563..96e603a38 100644
  if(NOT ROCPROFILER_SDK_INCLUDE_DIR)
    set(ROCPROFILER_SDK_INCLUDE_DIR "${ROCM_INCLUDE_DIR}")
  endif()
-@@ -79,6 +104,7 @@ if(PROTON_ROCPROFILER_SDK_HAS_CODEOBJ_ADDRESS_TRANSLATE)
+@@ -79,6 +104,11 @@ if(PROTON_ROCPROFILER_SDK_HAS_CODEOBJ_ADDRESS_TRANSLATE)
  else()
    message(STATUS "Proton ROCProfiler-SDK code object source locations: disabled")
  endif()
++else()
++  set(PROTON_ROCPROFILER_SDK_HAS_HIP_GRAPH OFF)
++  set(PROTON_ROCPROFILER_SDK_HAS_PC_SAMPLING OFF)
++  set(PROTON_ROCPROFILER_SDK_HAS_CODEOBJ_ADDRESS_TRANSLATE OFF)
 +endif() # PROTON_BUILD_HIP
  
  # ============ Dependencies =============
  find_package(Python3 REQUIRED Interpreter Development.Module)
-@@ -106,25 +132,43 @@ function(add_proton_library name)
+@@ -106,27 +136,46 @@ function(add_proton_library name)
  
    target_link_libraries(${name} PRIVATE Python3::Module nanobind-static)
  
@@ -108,16 +112,11 @@ index 95842b563..96e603a38 100644
 +  if(PROTON_BUILD_HIP)
    # If HIP is AMD-based
    target_compile_definitions(${name} PRIVATE __HIP_PLATFORM_AMD__)
-   if(PROTON_ROCPROFILER_SDK_HAS_HIP_GRAPH)
-@@ -148,6 +192,7 @@ function(add_proton_library name)
-     target_compile_definitions(${name} PRIVATE
-       PROTON_ROCPROFILER_SDK_HAS_CODEOBJ_ADDRESS_TRANSLATE=0)
-   endif()
 +  endif() # PROTON_BUILD_HIP
- 
-   # Append this library name to the GLOBAL property "PROTON_LIBS"
-   set_property(GLOBAL APPEND PROPERTY PROTON_LIBS ${name})
-@@ -164,6 +209,9 @@ add_subdirectory(test)
+   if(PROTON_ROCPROFILER_SDK_HAS_HIP_GRAPH)
+     target_compile_definitions(${name} PRIVATE
+       PROTON_ROCPROFILER_SDK_HAS_HIP_GRAPH=1)
+@@ -164,6 +213,9 @@ add_subdirectory(test)
  discover_proton_backends()
  
  # ============ Codegen the templates allowing for Proton backend registration ============
@@ -127,7 +126,7 @@ index 95842b563..96e603a38 100644
  codegen_proton_backend_templates()
  
  # ============ Possibly handle macOS specifics ============
-@@ -189,7 +237,10 @@ endforeach()
+@@ -189,7 +241,10 @@ endforeach()
  add_library(proton SHARED ${_proton_obj_sources})
  
  target_link_libraries(proton PRIVATE Python3::Module nanobind-static)
@@ -174,30 +173,22 @@ index 7ec2e6414..c0d6b1d99 100644
  
  using KernelTrace = std::pair<std::shared_ptr<CircularLayoutParserResult>,
 diff --git a/third_party/proton/common/lib/TraceDataIO/CircularLayoutParser.cpp b/third_party/proton/common/lib/TraceDataIO/CircularLayoutParser.cpp
-index 4b0a34a25..4f9121efb 100644
+index 4b0a34a25..74549493f 100644
 --- a/third_party/proton/common/lib/TraceDataIO/CircularLayoutParser.cpp
 +++ b/third_party/proton/common/lib/TraceDataIO/CircularLayoutParser.cpp
-@@ -243,6 +243,10 @@ Device decodeDevice(const uint32_t dev) {
+@@ -243,6 +243,12 @@ Device decodeDevice(const uint32_t dev) {
      device.type = DeviceType::HIP;
      device.arch = "";
      break;
++#ifdef PROTON_BUILD_CANN
 +  case 3:
 +    device.type = DeviceType::NPU;
 +    device.arch = "";
 +    break;
++#endif
    default:
      break;
    }
-@@ -329,6 +333,9 @@ uint64_t proton::getTimeShiftCost(const CircularLayoutParserConfig &config) {
-     return 7;
-   else if (config.device.type == DeviceType::HIP)
-     return 36;
-+  else if (config.device.type == DeviceType::NPU)
-+    // GetSysCntOp + PipeBarrier overhead on the in-order AICore pipeline.
-+    return 12;
- 
-   return 0;
- }
 diff --git a/third_party/proton/common/lib/TraceDataIO/Parser.cpp b/third_party/proton/common/lib/TraceDataIO/Parser.cpp
 index 5d47b72c0..b74a91ef8 100644
 --- a/third_party/proton/common/lib/TraceDataIO/Parser.cpp
@@ -213,18 +204,17 @@ index 5d47b72c0..b74a91ef8 100644
  
    throw e;
 diff --git a/third_party/proton/common/lib/TraceDataIO/TraceWriter.cpp b/third_party/proton/common/lib/TraceDataIO/TraceWriter.cpp
-index 28107d947..6976838d7 100644
+index 28107d947..2ff17b138 100644
 --- a/third_party/proton/common/lib/TraceDataIO/TraceWriter.cpp
 +++ b/third_party/proton/common/lib/TraceDataIO/TraceWriter.cpp
-@@ -1,5 +1,7 @@
+@@ -1,5 +1,6 @@
  #include "TraceDataIO/TraceWriter.h"
  #include <algorithm>
 +#include <cmath>
-+#include <stdexcept>
  #include <iostream>
  #include <limits>
  #include <sstream>
-@@ -197,7 +199,9 @@ void writeProfileEvents(json &object, const BlockTrace &blockTrace,
+@@ -197,7 +198,9 @@ void writeProfileEvents(json &object, const BlockTrace &blockTrace,
                          const EventLineIds &eventLineIds,
                          ScopeColors &scopeColor, int &curColorIndex,
                          const std::vector<std::string> &colors) {
@@ -235,7 +225,7 @@ index 28107d947..6976838d7 100644
    for (const auto &trace : blockTrace.traces) {
      int warpId = trace.uid;
      for (const auto &event : trace.profileEvents) {
-@@ -213,6 +217,13 @@ void writeProfileEvents(json &object, const BlockTrace &blockTrace,
+@@ -213,6 +216,13 @@ void writeProfileEvents(json &object, const BlockTrace &blockTrace,
                               : metadata.scopeName.at(scopeId);
        std::string tid = "warp " + std::to_string(warpId) + " (line " +
                          std::to_string(lineId) + ")";
@@ -249,7 +239,7 @@ index 28107d947..6976838d7 100644
        int64_t ts = static_cast<int64_t>(event.first->cycle) + cycleAdjust;
        int64_t dur =
            static_cast<int64_t>(event.second->cycle) - event.first->cycle;
-@@ -222,10 +233,16 @@ void writeProfileEvents(json &object, const BlockTrace &blockTrace,
+@@ -222,18 +232,44 @@ void writeProfileEvents(json &object, const BlockTrace &blockTrace,
        element["name"] = name;
        element["cat"] = metadata.kernelName;
        element["ph"] = "X";
@@ -267,9 +257,22 @@ index 28107d947..6976838d7 100644
 +        element["ts"] = 0;
 +      }
        json args;
-       args["Init Time (ns)"] = blockTrace.initTime;
-       args["Post Final Time (ns)"] = blockTrace.postFinalTime;
-@@ -234,6 +251,18 @@ void writeProfileEvents(json &object, const BlockTrace &blockTrace,
+-      args["Init Time (ns)"] = blockTrace.initTime;
+-      args["Post Final Time (ns)"] = blockTrace.postFinalTime;
+-      args["Finalization Time (ns)"] =
+-          blockTrace.postFinalTime - blockTrace.preFinalTime;
++      if (!metadata.channelTrace) {
++        const auto toNs = [freq](uint64_t ticks) -> uint64_t {
++          if (freq == 1000.0)
++            return ticks;
++          return static_cast<uint64_t>(ticks * (1000.0L / freq));
++        };
++        args["Init Time (ns)"] = toNs(blockTrace.initTime);
++        args["Post Final Time (ns)"] = toNs(blockTrace.postFinalTime);
++        if (blockTrace.postFinalTime >= blockTrace.preFinalTime)
++          args["Finalization Time (ns)"] =
++              toNs(blockTrace.postFinalTime - blockTrace.preFinalTime);
++      }
        args["Frequency (MHz)"] = freq;
        element["args"] = args;
        element["args"]["call_stack"] = callStack;
@@ -288,7 +291,7 @@ index 28107d947..6976838d7 100644
  
        object["traceEvents"].push_back(std::move(element));
      }
-@@ -314,6 +343,12 @@ void StreamChromeTraceWriter::writeKernel(json &object,
+@@ -314,6 +350,12 @@ void StreamChromeTraceWriter::writeKernel(json &object,
                                            uint64_t &nextFlowId) {
    auto result = kernelTrace.first;
    auto metadata = kernelTrace.second;
@@ -343,32 +346,40 @@ index 69337a655..1007cab73 100644
  
    m.def("exit_state",
 diff --git a/third_party/proton/csrc/include/Context/Context.h b/third_party/proton/csrc/include/Context/Context.h
-index 2055b8a5f..faeac8c15 100644
+index 2055b8a5f..5a4703f61 100644
 --- a/third_party/proton/csrc/include/Context/Context.h
 +++ b/third_party/proton/csrc/include/Context/Context.h
-@@ -95,6 +95,12 @@ public:
+@@ -95,6 +95,15 @@ public:
  
    virtual void clear() { ContextSource::state = std::nullopt; }
  
 +  static std::optional<Context> getThreadState() { return state; }
 +
 +  static void setThreadState(std::optional<Context> newState) {
-+    state = std::move(newState);
++    if (newState)
++      state.emplace(*newState);
++    else
++      state.reset();
 +  }
 +
    virtual size_t getDepth() = 0;
  
  protected:
-@@ -102,6 +108,14 @@ protected:
+@@ -102,6 +111,19 @@ protected:
    static thread_local std::optional<Context> state;
  };
  
++class Data;
++
 +/// Optional notifications for profilers whose callbacks need launch-thread
 +/// state.
 +class StateInterface {
 +public:
 +  virtual ~StateInterface() = default;
 +  virtual void setState(std::optional<Context> state) = 0;
++  virtual void setSessionContext(Data *data, ContextSource *source) = 0;
++  // Return true when no session, including paused ones, needs the profiler.
++  virtual bool releaseSession(Data *data) = 0;
 +};
 +
  /// A scope is a context with a unique identifier.
@@ -435,10 +446,10 @@ index 000000000..5b3fdde05
 +#endif // PROTON_DRIVER_GPU_CANN_H_
 diff --git a/third_party/proton/csrc/include/Driver/GPU/MsptiApi.h b/third_party/proton/csrc/include/Driver/GPU/MsptiApi.h
 new file mode 100644
-index 000000000..e4f205b1a
+index 000000000..60ae3f442
 --- /dev/null
 +++ b/third_party/proton/csrc/include/Driver/GPU/MsptiApi.h
-@@ -0,0 +1,49 @@
+@@ -0,0 +1,51 @@
 +#ifndef PROTON_DRIVER_GPU_MSPTI_H_
 +#define PROTON_DRIVER_GPU_MSPTI_H_
 +
@@ -470,6 +481,8 @@ index 000000000..e4f205b1a
 +msptiResult activityDisable(msptiActivityKind kind);
 +
 +template <bool CheckSuccess> msptiResult activityFlushAll(uint32_t flag);
++
++template <bool CheckSuccess> msptiResult getTimestamp(uint64_t *timestamp);
 +
 +template <bool CheckSuccess>
 +msptiResult activityGetNextRecord(uint8_t *buffer, size_t validBufferSizeBytes,
@@ -614,14 +627,16 @@ index 42b40d8d3..f2167b256 100644
        functionScopeIdContexts;
 diff --git a/third_party/proton/csrc/include/Profiler/Mspti/MsptiProfiler.h b/third_party/proton/csrc/include/Profiler/Mspti/MsptiProfiler.h
 new file mode 100644
-index 000000000..650d62e9b
+index 000000000..1217c550d
 --- /dev/null
 +++ b/third_party/proton/csrc/include/Profiler/Mspti/MsptiProfiler.h
-@@ -0,0 +1,27 @@
+@@ -0,0 +1,35 @@
 +#ifndef PROTON_PROFILER_MSPTI_PROFILER_H_
 +#define PROTON_PROFILER_MSPTI_PROFILER_H_
 +
 +#include "Profiler/GPUProfiler.h"
++#include <map>
++#include <mutex>
 +
 +namespace proton {
 +
@@ -631,12 +646,18 @@ index 000000000..650d62e9b
 +  virtual ~MsptiProfiler();
 +
 +  void setState(std::optional<Context> state) override;
++  void setSessionContext(Data *data, ContextSource *source) override;
++  bool releaseSession(Data *data) override;
 +
 +protected:
 +  void startOp(const Scope &scope) override;
 +  void stopOp(const Scope &scope) override;
 +
 +private:
++  // A paused session retains its subscription but receives no callbacks.
++  std::map<Data *, ContextSource *> sessions;
++  std::mutex sessionsMutex;
++
 +  struct MsptiProfilerPimpl;
 +  virtual void
 +  doSetMode(const std::vector<std::string> &modeAndOptions) override;
@@ -866,10 +887,10 @@ index 000000000..62109964c
 +} // namespace proton::cann
 diff --git a/third_party/proton/csrc/lib/Driver/GPU/MsptiApi.cpp b/third_party/proton/csrc/lib/Driver/GPU/MsptiApi.cpp
 new file mode 100644
-index 000000000..d90df0531
+index 000000000..7d962582e
 --- /dev/null
 +++ b/third_party/proton/csrc/lib/Driver/GPU/MsptiApi.cpp
-@@ -0,0 +1,63 @@
+@@ -0,0 +1,68 @@
 +#include "Driver/GPU/MsptiApi.h"
 +#include "Device.h"
 +#include "Driver/Dispatch.h"
@@ -895,7 +916,10 @@ index 000000000..d90df0531
 +  static void *lib;
 +};
 +
-+void *ExternLibMspti::lib = nullptr;
++// MSPTI registers its runtime hooks at process startup. Prefer the preloaded
++// instance (including a user-selected version) over a different build-time
++// CANN path. Two copies would split subscription and activity delivery.
++void *ExternLibMspti::lib = dlopen("libmspti.so", RTLD_NOLOAD | RTLD_LAZY);
 +
 +DEFINE_DISPATCH(ExternLibMspti, subscribe, msptiSubscribe,
 +                msptiSubscriberHandle *, msptiCallbackFunc, void *)
@@ -918,6 +942,8 @@ index 000000000..d90df0531
 +
 +DEFINE_DISPATCH(ExternLibMspti, activityFlushAll, msptiActivityFlushAll,
 +                uint32_t)
++
++DEFINE_DISPATCH(ExternLibMspti, getTimestamp, msptiGetTimestamp, uint64_t *)
 +
 +DEFINE_DISPATCH(ExternLibMspti, activityGetNextRecord,
 +                msptiActivityGetNextRecord, uint8_t *, size_t, msptiActivity **)
@@ -1149,10 +1175,18 @@ index 000000000..5ff106b87
 +
 +} // namespace proton
 diff --git a/third_party/proton/csrc/lib/Profiler/Instrumentation/InstrumentationProfiler.cpp b/third_party/proton/csrc/lib/Profiler/Instrumentation/InstrumentationProfiler.cpp
-index 38b518abc..c1574c0db 100644
+index 38b518abc..8e1b43fb1 100644
 --- a/third_party/proton/csrc/lib/Profiler/Instrumentation/InstrumentationProfiler.cpp
 +++ b/third_party/proton/csrc/lib/Profiler/Instrumentation/InstrumentationProfiler.cpp
-@@ -26,6 +26,48 @@ constexpr size_t MAX_HOST_BUFFER_SIZE = 4LL * 1024LL * 1024LL * 1024LL; // 4GB
+@@ -15,6 +15,7 @@
+ #include <limits>
+ #include <map>
+ #include <numeric>
++#include <optional>
+ #include <stdexcept>
+ #include <string>
+ #include <utility>
+@@ -26,6 +27,51 @@ constexpr size_t MAX_HOST_BUFFER_SIZE = 4LL * 1024LL * 1024LL * 1024LL; // 4GB
  
  InstrumentationProfiler::~InstrumentationProfiler() {}
  
@@ -1175,7 +1209,9 @@ index 38b518abc..c1574c0db 100644
 +    }
 +  }
 +  const auto &name = functionNames.at(functionId);
-+  enterOp(Scope(name));
++  std::optional<Scope> scope;
++  if (!isOpInProgress())
++    enterOp(scope.emplace(name));
 +  void *device = runtime->getDevice();
 +  for (const auto &record : records) {
 +    auto duration = record[4] - record[3];
@@ -1194,14 +1230,15 @@ index 38b518abc..c1574c0db 100644
 +          /*channelTrace=*/true));
 +    }
 +  }
-+  exitOp(Scope(name));
++  if (scope)
++    exitOp(*scope);
 +#endif
 +}
 +
  void InstrumentationProfiler::doStart() {
    // Start the instrumentation profiler.
  }
-@@ -116,13 +158,14 @@ InstrumentationProfiler::getParserConfig(uint64_t functionId,
+@@ -116,13 +162,14 @@ InstrumentationProfiler::getParserConfig(uint64_t functionId,
    // Only support circular layout parser for now, but we will extend the support
    // to other parsers in the future
    auto config = std::make_shared<CircularLayoutParserConfig>();
@@ -1217,7 +1254,7 @@ index 38b518abc..c1574c0db 100644
    config->numBlocks = bufferSize / config->scratchMemSize;
    config->uidVec = getUnitIdVector(modeOptions, config->totalUnits);
  
-@@ -147,6 +190,18 @@ void InstrumentationProfiler::initFunctionMetadata(
+@@ -147,6 +194,18 @@ void InstrumentationProfiler::initFunctionMetadata(
      const std::vector<std::pair<size_t, size_t>> &scopeIdParentPairs,
      const std::string &metadataPath) {
    if (functionScopeIdNames.contains(functionId)) {
@@ -1236,7 +1273,7 @@ index 38b518abc..c1574c0db 100644
      throw makeInvalidArgument(
          "Duplicate function id: " + std::to_string(functionId) +
          " for function " + functionName);
-@@ -169,6 +224,7 @@ void InstrumentationProfiler::initFunctionMetadata(
+@@ -169,6 +228,7 @@ void InstrumentationProfiler::initFunctionMetadata(
      auto parentId = pair.second;
      scopeIdParentMap[scopeId] = parentId;
    }
@@ -1244,7 +1281,7 @@ index 38b518abc..c1574c0db 100644
    for (auto &[scopeId, name] : functionScopeIdNames[functionId]) {
      std::vector<Context> reversedContexts;
      reversedContexts.emplace_back(name);
-@@ -192,6 +248,7 @@ void InstrumentationProfiler::initFunctionMetadata(
+@@ -192,6 +252,7 @@ void InstrumentationProfiler::initFunctionMetadata(
  
  void InstrumentationProfiler::destroyFunctionMetadata(uint64_t functionId) {
    functionScopeIdNames.erase(functionId);
@@ -1252,7 +1289,36 @@ index 38b518abc..c1574c0db 100644
    functionScopeIdContexts.erase(functionId);
    functionNames.erase(functionId);
    functionMetadata.erase(functionId);
-@@ -239,7 +296,9 @@ void InstrumentationProfiler::exitInstrumentedOp(uint64_t streamId,
+@@ -201,6 +262,8 @@ void InstrumentationProfiler::enterInstrumentedOp(uint64_t streamId,
+                                                   uint64_t functionId,
+                                                   uint8_t *buffer,
+                                                   size_t size) {
++  if (!buffer || !size)
++    return;
+   if (!hostBuffer) {
+     runtime->allocateHostBuffer(&hostBuffer, DEFAULT_HOST_BUFFER_SIZE);
+   }
+@@ -209,7 +272,7 @@ void InstrumentationProfiler::enterInstrumentedOp(uint64_t streamId,
+ void InstrumentationProfiler::exitInstrumentedOp(uint64_t streamId,
+                                                  uint64_t functionId,
+                                                  uint8_t *buffer, size_t size) {
+-  if (!buffer || !hostBuffer)
++  if (!buffer || !size || !hostBuffer)
+     return;
+
+   void *device = runtime->getDevice();
+@@ -229,7 +292,9 @@ void InstrumentationProfiler::exitInstrumentedOp(uint64_t streamId,
+   }
+
+   const auto &functionName = functionNames[functionId];
+-  enterOp(Scope(functionName));
++  std::optional<Scope> scope;
++  if (!isOpInProgress())
++    enterOp(scope.emplace(functionName));
+
+   auto config = getParserConfig(functionId, size);
+   auto circularLayoutConfig =
+@@ -239,7 +304,9 @@ void InstrumentationProfiler::exitInstrumentedOp(uint64_t streamId,
    }
  
    int64_t timeShiftCost = 0;
@@ -1263,7 +1329,7 @@ index 38b518abc..c1574c0db 100644
      auto optimizations = proton::split(modeOptions.at("optimizations"), ",");
      if (std::find(optimizations.begin(), optimizations.end(), "time_shift") !=
          optimizations.end())
-@@ -272,7 +331,8 @@ void InstrumentationProfiler::exitInstrumentedOp(uint64_t streamId,
+@@ -272,7 +339,8 @@ void InstrumentationProfiler::exitInstrumentedOp(uint64_t streamId,
                      static_cast<uint64_t>(reinterpret_cast<uintptr_t>(device)),
                      static_cast<uint64_t>(runtime->getDeviceType()),
                      timeShiftCost, blockTrace.initTime, blockTrace.preFinalTime,
@@ -1273,7 +1339,7 @@ index 38b518abc..c1574c0db 100644
                }
              }
            }
-@@ -294,7 +354,8 @@ void InstrumentationProfiler::exitInstrumentedOp(uint64_t streamId,
+@@ -294,13 +362,15 @@ void InstrumentationProfiler::exitInstrumentedOp(uint64_t streamId,
                    static_cast<uint64_t>(reinterpret_cast<uintptr_t>(device)),
                    static_cast<uint64_t>(runtime->getDeviceType()),
                    timeShiftCost, blockTrace.initTime, blockTrace.preFinalTime,
@@ -1283,6 +1349,14 @@ index 38b518abc..c1574c0db 100644
              }
            }
          }
+       });
+
+-  exitOp(Scope(functionName));
++  if (scope)
++    exitOp(*scope);
+ }
+
+ void InstrumentationProfiler::addMetrics(
 diff --git a/third_party/proton/csrc/lib/Profiler/Instrumentation/Metadata.cpp b/third_party/proton/csrc/lib/Profiler/Instrumentation/Metadata.cpp
 index e61553741..48b3f1b81 100644
 --- a/third_party/proton/csrc/lib/Profiler/Instrumentation/Metadata.cpp
@@ -1301,24 +1375,34 @@ index e61553741..48b3f1b81 100644
  } // namespace proton
 diff --git a/third_party/proton/csrc/lib/Profiler/Mspti/MsptiProfiler.cpp b/third_party/proton/csrc/lib/Profiler/Mspti/MsptiProfiler.cpp
 new file mode 100644
-index 000000000..1861beeb6
+index 000000000..4146e335c
 --- /dev/null
 +++ b/third_party/proton/csrc/lib/Profiler/Mspti/MsptiProfiler.cpp
-@@ -0,0 +1,361 @@
+@@ -0,0 +1,456 @@
 +#include "Profiler/Mspti/MsptiProfiler.h"
 +#include "Context/Context.h"
++#include "Context/Python.h"
 +#include "Data/Metric.h"
 +#include "Device.h"
 +#include "Driver/GPU/MsptiApi.h"
++#include "Profiler/Instrumentation/AscendRuntime.h"
++#include "Utility/Env.h"
++#include "Utility/Errors.h"
++#include "Utility/String.h"
 +
-+#include <atomic>
++#include <Python.h>
++
++#include <algorithm>
 +#include <cstdlib>
 +#include <deque>
++#include <iostream>
++#include <map>
 +#include <memory>
 +#include <mutex>
 +#include <stdexcept>
 +#include <string>
 +#include <thread>
++#include <unordered_map>
 +#include <utility>
 +#include <vector>
 +
@@ -1328,19 +1412,21 @@ index 000000000..1861beeb6
 +thread_local GPUProfiler<MsptiProfiler>::ThreadState
 +    GPUProfiler<MsptiProfiler>::threadState(MsptiProfiler::instance());
 +
-+template <>
-+thread_local std::deque<size_t>
-+    GPUProfiler<MsptiProfiler>::Correlation::externIdQueue{};
-+
 +namespace {
 +
-+thread_local std::vector<bool> callbackOwnsOp;
-+thread_local bool callbackCreatingOp = false;
++thread_local std::vector<bool> callbackHasExternalId;
 +// Triton launch hooks and MSPTI runtime callbacks can run on different
 +// threads. Preserve launch order so callbacks can reuse hook-created ops.
 +std::deque<uint64_t> pendingExternalIds;
 +std::mutex pendingExternalIdsMutex;
-+std::atomic<size_t> pendingKernelActivities{0};
++// A kernel and its external correlation can arrive in either order, even in
++// separate MSPTI buffers. Own the name beyond the lifetime of its record.
++struct PendingKernel {
++  msptiActivityKernel activity;
++  std::string name;
++};
++std::unordered_map<uint64_t, PendingKernel> pendingKernels;
++std::mutex activityMutex;
 +std::mutex activeStatesMutex;
 +std::map<std::thread::id, Context> activeStates;
 +
@@ -1378,6 +1464,25 @@ index 000000000..1861beeb6
 +  bool installedState{false};
 +};
 +
++// A runtime worker must not wait for the GIL while Python waits for it.
++// Keep the propagated state, including the normal metadata scope expansion.
++struct StateOnlyContext : ContextSource {
++  size_t getDepth() override { return 0; }
++  std::vector<Context> getContextsImpl() override { return {}; }
++};
++
++DataEntry captureEntry(Data *data, ContextSource *source) {
++  if (dynamic_cast<PythonContextSource *>(source)) {
++#ifndef Py_LIMITED_API
++    if (PyGILState_Check())
++      return data->addOp();
++#endif
++    return data->addOp(data->getPhaseInfo().current, Data::kRootEntryId,
++                       StateOnlyContext{}.getContexts());
++  }
++  return data->addOp();
++}
++
 +std::unique_ptr<Metric>
 +convertActivityToMetric(const msptiActivityKernel *kernel) {
 +  if (kernel->start == 0 && kernel->end == 0)
@@ -1391,22 +1496,26 @@ index 000000000..1861beeb6
 +      static_cast<uint64_t>(kernel->ds.streamId));
 +}
 +
-+void processActivityKernel(CorrIdToExternIdMap &corrIdToExternId,
-+                           ExternIdToStateMap &externIdToState,
++void processActivityKernel(GPUCorrelation &correlation,
 +                           const msptiActivityKernel *kernel,
 +                           const std::string &activityKernelName) {
 +  auto corrId = kernel->correlationId;
 +  size_t externId = 0;
-+  if (!corrIdToExternId.withRead(
++  if (!correlation.corrIdToExternId.withRead(
 +          corrId, [&](size_t value) { externId = value; })) {
++    if (correlation.externIdToState.size() != 0)
++      pendingKernels.try_emplace(corrId,
++                                 PendingKernel{*kernel, activityKernelName});
 +    return;
 +  }
++  correlation.corrIdToExternId.erase(corrId);
 +  bool isMissingName = false;
 +  DataToEntryMap dataToEntry;
-+  if (!externIdToState.withRead(externId, [&](const ExternIdState &state) {
-+        isMissingName = state.isMissingName;
-+        dataToEntry = state.dataToEntry;
-+      })) {
++  if (!correlation.externIdToState.withRead(
++          externId, [&](const ExternIdState &state) {
++            isMissingName = state.isMissingName;
++            dataToEntry = state.dataToEntry;
++          })) {
 +    return;
 +  }
 +  const std::string apiKernelName =
@@ -1423,13 +1532,8 @@ index 000000000..1861beeb6
 +      entry.upsertMetric(std::move(metric));
 +    }
 +  }
-+  externIdToState.erase(externId);
-+  corrIdToExternId.erase(corrId);
-+
-+  auto pending = pendingKernelActivities.load(std::memory_order_relaxed);
-+  while (pending != 0 && !pendingKernelActivities.compare_exchange_weak(
-+                             pending, pending - 1, std::memory_order_relaxed)) {
-+  }
++  correlation.externIdToState.erase(externId);
++  correlation.complete(1, externId);
 +}
 +
 +bool isDriverAPILaunch(msptiCallbackId cbId) {
@@ -1490,31 +1594,35 @@ index 000000000..1861beeb6
 +void MsptiProfiler::MsptiProfilerPimpl::completeBuffer(uint8_t *buffer,
 +                                                       size_t /*size*/,
 +                                                       size_t validSize) {
-+  MsptiProfiler &profiler = threadState.profiler;
-+  if (validSize == 0 || buffer == nullptr) {
-+    std::free(buffer);
++  std::unique_ptr<uint8_t, decltype(&std::free)> owner(buffer, std::free);
++  if (validSize == 0 || buffer == nullptr)
 +    return;
-+  }
 +
++  auto &correlation = threadState.profiler.correlation;
++  // Serialize matching and writes to the same DataEntry across buffers.
++  std::lock_guard<std::mutex> lock(activityMutex);
 +  msptiActivity *record = nullptr;
-+  std::vector<msptiActivityKernel> kernelRecords;
-+  std::vector<std::string> kernelNames;
 +  do {
 +    auto status =
 +        mspti::activityGetNextRecord<false>(buffer, validSize, &record);
 +    if (status == MSPTI_SUCCESS) {
 +      if (record->kind == MSPTI_ACTIVITY_KIND_KERNEL) {
 +        auto *kernel = reinterpret_cast<const msptiActivityKernel *>(record);
-+        kernelRecords.push_back(*kernel);
-+        // The name pointer is only stable while MSPTI owns the current record.
-+        kernelNames.emplace_back(kernel->name == nullptr ? "" : kernel->name);
++        processActivityKernel(correlation, kernel,
++                              kernel->name ? kernel->name : "");
 +      } else if (record->kind == MSPTI_ACTIVITY_KIND_EXTERNAL_CORRELATION) {
 +        auto *external =
 +            reinterpret_cast<const msptiActivityExternalCorrelation *>(record);
-+        if (external->externalKind == MSPTI_EXTERNAL_CORRELATION_KIND_CUSTOM0) {
-+          profiler.correlation.corrIdToExternId.insert(
-+              external->correlationId,
-+              static_cast<size_t>(external->externalId));
++        if (external->externalKind == MSPTI_EXTERNAL_CORRELATION_KIND_CUSTOM0 &&
++            correlation.externIdToState.contains(external->externalId)) {
++          const auto id = external->correlationId;
++          correlation.corrIdToExternId.insert(id, external->externalId);
++          auto pending = pendingKernels.find(id);
++          if (pending != pendingKernels.end()) {
++            processActivityKernel(correlation, &pending->second.activity,
++                                  pending->second.name);
++            pendingKernels.erase(pending);
++          }
 +        }
 +      }
 +    } else if (status == MSPTI_ERROR_MAX_LIMIT_REACHED) {
@@ -1523,16 +1631,6 @@ index 000000000..1861beeb6
 +      throw std::runtime_error("mspti::activityGetNextRecord failed");
 +    }
 +  } while (true);
-+
-+  // MSPTI does not guarantee that external-correlation records precede kernel
-+  // records in a completed buffer. Build all mappings before consuming kernels.
-+  for (size_t index = 0; index < kernelRecords.size(); ++index) {
-+    processActivityKernel(profiler.correlation.corrIdToExternId,
-+                          profiler.correlation.externIdToState,
-+                          &kernelRecords[index], kernelNames[index]);
-+  }
-+
-+  std::free(buffer);
 +}
 +
 +void MsptiProfiler::MsptiProfilerPimpl::callbackFn(
@@ -1543,69 +1641,112 @@ index 000000000..1861beeb6
 +  if (!isDriverAPILaunch(cbId))
 +    return;
 +
++  auto &profiler = threadState.profiler;
 +  if (cbData->callbackSite == MSPTI_API_ENTER) {
 +    uint64_t externalId = Scope::DummyScopeId;
-+    bool hasHookOp = false;
 +    {
 +      std::lock_guard<std::mutex> lock(pendingExternalIdsMutex);
-+      if (!pendingExternalIds.empty()) {
-+        externalId = pendingExternalIds.front();
-+        pendingExternalIds.pop_front();
-+        hasHookOp = true;
++      // Prefer the same-thread hook when concurrent streams launch in a
++      // different order. Only a task-queue worker needs the FIFO fallback.
++      auto launch = pendingExternalIds.begin();
++      if (!threadState.scopeStack.empty())
++        launch = std::find(launch, pendingExternalIds.end(),
++                           threadState.scopeStack.back().scopeId);
++      if (launch != pendingExternalIds.end()) {
++        externalId = *launch;
++        pendingExternalIds.erase(launch);
 +      }
 +    }
 +
-+    bool ownsOp = false;
-+    if (!hasHookOp) {
++    if (externalId == Scope::DummyScopeId) {
++      // Non-Triton launches have no hook. Snapshot the active sessions
++      // here and attach the kernel name when the activity arrives.
++      std::lock_guard<std::mutex> lock(profiler.sessionsMutex);
 +      ScopedCallbackState callbackState;
-+      callbackCreatingOp = true;
-+      threadState.enterOp(Scope(""));
-+      callbackCreatingOp = false;
-+      externalId = threadState.scopeStack.back().scopeId;
-+      ownsOp = true;
++      DataToEntryMap entries;
++      for (const auto &[data, source] : profiler.sessions)
++        if (source)
++          entries.emplace(data, captureEntry(data, source));
++      if (entries.empty()) {
++        callbackHasExternalId.push_back(false);
++        return;
++      }
++      externalId = Scope::getNewScopeId();
++      profiler.correlation.externIdToState.upsert(
++          externalId, [&](ExternIdState &state) {
++            state.dataToEntry = std::move(entries);
++            state.isMissingName = true;
++          });
++      profiler.correlation.submit(1, externalId);
 +    }
 +    mspti::activityPushExternalCorrelationId<true>(
 +        MSPTI_EXTERNAL_CORRELATION_KIND_CUSTOM0, externalId);
-+    callbackOwnsOp.push_back(ownsOp);
-+    pendingKernelActivities.fetch_add(1, std::memory_order_relaxed);
-+  } else if (cbData->callbackSite == MSPTI_API_EXIT) {
-+    if (!callbackOwnsOp.empty()) {
++    callbackHasExternalId.push_back(true);
++  } else if (cbData->callbackSite == MSPTI_API_EXIT &&
++             !callbackHasExternalId.empty()) {
++    if (callbackHasExternalId.back()) {
 +      uint64_t externalId = 0;
 +      mspti::activityPopExternalCorrelationId<true>(
 +          MSPTI_EXTERNAL_CORRELATION_KIND_CUSTOM0, &externalId);
-+      if (callbackOwnsOp.back())
-+        threadState.exitOp();
-+      callbackOwnsOp.pop_back();
 +    }
++    callbackHasExternalId.pop_back();
 +  }
 +}
 +
 +void MsptiProfiler::MsptiProfilerPimpl::doStart() {
-+  {
-+    std::lock_guard<std::mutex> lock(pendingExternalIdsMutex);
-+    pendingExternalIds.clear();
-+  }
-+  profiler.correlation.corrIdToExternId.clear();
-+  profiler.correlation.externIdToState.clear();
-+  pendingKernelActivities.store(0, std::memory_order_relaxed);
++  profiler.correlation.clear();
 +  mspti::subscribe<true>(&subscriber, callbackFn, nullptr);
-+  mspti::activityRegisterCallbacks<true>(allocBuffer, completeBuffer);
-+  mspti::activityEnable<true>(MSPTI_ACTIVITY_KIND_KERNEL);
-+  mspti::activityEnable<true>(MSPTI_ACTIVITY_KIND_EXTERNAL_CORRELATION);
-+  setRuntimeCallbacks(subscriber, /*enable=*/true);
++  try {
++    mspti::activityRegisterCallbacks<true>(allocBuffer, completeBuffer);
++    mspti::activityEnable<true>(MSPTI_ACTIVITY_KIND_KERNEL);
++    mspti::activityEnable<true>(MSPTI_ACTIVITY_KIND_EXTERNAL_CORRELATION);
++    setRuntimeCallbacks(subscriber, /*enable=*/true);
++    // Exclude lazy symbol resolution and clock setup from calibration.
++    uint64_t timestamp;
++    mspti::getTimestamp<true>(&timestamp);
++    profiler.timestampOffsetNs =
++        detail::computeTimestampOffsetNs(mspti::getTimestamp<true>);
++  } catch (...) {
++    mspti::activityDisable<false>(MSPTI_ACTIVITY_KIND_EXTERNAL_CORRELATION);
++    mspti::activityDisable<false>(MSPTI_ACTIVITY_KIND_KERNEL);
++    mspti::unsubscribe<false>(subscriber);
++    subscriber = nullptr;
++    throw;
++  }
 +}
 +
 +void MsptiProfiler::MsptiProfilerPimpl::doFlush() {
-+  mspti::activityFlushAll<true>(/*flag=*/0);
-+  if (pendingKernelActivities.load(std::memory_order_relaxed) != 0) {
-+    // MSPTI 26.1 flushes its host ActivityBuffer but does not flush the
-+    // device profiling channel. Cycling only KERNEL forces those SOC records
-+    // through KernelParser while the Proton Data objects are still registered.
-+    mspti::activityDisable<true>(MSPTI_ACTIVITY_KIND_KERNEL);
++  unsigned attempt = 0;
++  profiler.correlation.flush(/*maxRetries=*/100, /*sleepUs=*/10, [&]() {
++    if (attempt++ == 1) {
++      // MSPTI 26.1 may only drain the host activity buffer. On the first
++      // retry, cycle KERNEL once to drain the device channel as well.
++      mspti::activityDisable<true>(MSPTI_ACTIVITY_KIND_KERNEL);
++      mspti::activityFlushAll<true>(/*flag=*/0);
++      mspti::activityEnable<true>(MSPTI_ACTIVITY_KIND_KERNEL);
++      return;
++    }
 +    mspti::activityFlushAll<true>(/*flag=*/0);
-+    mspti::activityEnable<true>(MSPTI_ACTIVITY_KIND_KERNEL);
-+  }
++  });
 +  mspti::activityFlushAll<true>(/*flag=*/1);
++
++  {
++    // The forced flush is the end of this batch. Never retain references to
++    // DataEntries past a clear/finalize, even if MSPTI dropped a record.
++    std::scoped_lock lock(activityMutex, pendingExternalIdsMutex);
++    if (const auto missing = profiler.correlation.externIdToState.size())
++      std::cerr << "[PROTON] MSPTI did not return " << missing
++                << " kernel activity record(s) after forced flush\n";
++    profiler.correlation.clear();
++    pendingExternalIds.clear();
++    pendingKernels.clear();
++  }
++  if (profiler.periodicFlushingEnabled) {
++    DataPhases phases;
++    for (auto *data : profiler.dataSet)
++      detail::updateDataPhases(phases, data, data->getPhaseInfo().current);
++    profiler.flushDataPhases(phases, nullptr);
++  }
 +}
 +
 +void MsptiProfiler::MsptiProfilerPimpl::doStop() {
@@ -1618,38 +1759,62 @@ index 000000000..1861beeb6
 +    std::lock_guard<std::mutex> lock(activeStatesMutex);
 +    activeStates.clear();
 +  }
-+  profiler.correlation.corrIdToExternId.clear();
-+  profiler.correlation.externIdToState.clear();
-+  pendingKernelActivities.store(0, std::memory_order_relaxed);
-+  std::lock_guard<std::mutex> lock(pendingExternalIdsMutex);
++  std::scoped_lock lock(activityMutex, pendingExternalIdsMutex);
++  profiler.correlation.clear();
 +  pendingExternalIds.clear();
++  pendingKernels.clear();
 +}
 +
 +MsptiProfiler::MsptiProfiler() {
++  metricBuffer = std::make_unique<MetricBuffer>(
++      getIntEnv("TRITON_PROFILE_METRIC_BUFFER_SIZE", 64 * 1024 * 1024),
++      &AscendRuntime::instance(), /*mappedHostBuffer=*/false);
 +  pImpl = std::make_unique<MsptiProfilerPimpl>(*this);
 +}
 +
 +MsptiProfiler::~MsptiProfiler() = default;
 +
++void MsptiProfiler::setSessionContext(Data *data, ContextSource *source) {
++  std::lock_guard<std::mutex> lock(sessionsMutex);
++  sessions[data] = source;
++}
++
++bool MsptiProfiler::releaseSession(Data *data) {
++  std::lock_guard<std::mutex> lock(sessionsMutex);
++  sessions.erase(data);
++  return sessions.empty();
++}
++
 +void MsptiProfiler::setState(std::optional<Context> state) {
 +  std::lock_guard<std::mutex> lock(activeStatesMutex);
 +  const auto threadId = std::this_thread::get_id();
++  activeStates.erase(threadId);
 +  if (state)
-+    activeStates[threadId] = std::move(*state);
-+  else
-+    activeStates.erase(threadId);
++    activeStates.try_emplace(threadId, state->name, true);
 +}
 +
 +void MsptiProfiler::startOp(const Scope &scope) {
++  // Finish older phases before submitting the first launch of the next one.
++  // Serializing from the MSPTI worker can block on Python device queries.
++  if (periodicFlushingEnabled) {
++    for (auto *data : dataSet) {
++      const auto phase = data->getPhaseInfo();
++      if (phase.current && !phase.isComplete(phase.current - 1)) {
++        flush();
++        break;
++      }
++    }
++  }
 +  GPUProfiler<MsptiProfiler>::startOp(scope);
 +  correlation.externIdToState.upsert(scope.scopeId, [&](ExternIdState &state) {
 +    state.numNodes = 1;
 +    state.dataToEntry = threadState.dataToEntry;
-+    state.isMissingName = callbackCreatingOp;
++    state.isMissingName = false;
 +  });
-+  if (callbackCreatingOp)
-+    return;
 +  std::lock_guard<std::mutex> lock(pendingExternalIdsMutex);
++  // Account for work waiting in the host task queue too. The activity's
++  // correlation ID is assigned later, so pair submit/complete by external ID.
++  correlation.submit(1, scope.scopeId);
 +  pendingExternalIds.push_back(static_cast<uint64_t>(scope.scopeId));
 +}
 +
@@ -1658,11 +1823,15 @@ index 000000000..1861beeb6
 +}
 +
 +void MsptiProfiler::doSetMode(const std::vector<std::string> &modeAndOptions) {
-+  auto mode = modeAndOptions[0];
-+  if (!mode.empty()) {
-+    throw std::invalid_argument("[PROTON] MsptiProfiler: unsupported mode: " +
-+                                mode);
-+  }
++  const auto mode = toLower(modeAndOptions.front());
++  periodicFlushingEnabled = false;
++  periodicFlushingFormat.clear();
++  if (mode == "periodic_flushing")
++    detail::setPeriodicFlushingMode(periodicFlushingEnabled,
++                                    periodicFlushingFormat, modeAndOptions,
++                                    "MsptiProfiler");
++  else if (!mode.empty())
++    throw makeInvalidArgument("MsptiProfiler: unsupported mode: " + mode);
 +}
 +
 +} // namespace proton
@@ -1686,10 +1855,35 @@ index 8c8e93e35..a6cd9e66e 100644
 +  add_proton_library(ProtonRuntime ${_proton_runtime_sources})
 +endif()
 diff --git a/third_party/proton/csrc/lib/Session/Session.cpp b/third_party/proton/csrc/lib/Session/Session.cpp
-index 4ff36a251..0cbe64050 100644
+index 4ff36a251..b27bba3e4 100644
 --- a/third_party/proton/csrc/lib/Session/Session.cpp
 +++ b/third_party/proton/csrc/lib/Session/Session.cpp
-@@ -160,6 +160,9 @@ void SessionManager::activateSessionImpl(size_t sessionId) {
+@@ -77,9 +77,13 @@ void throwIfSessionNotInitialized(
+ void Session::activate() {
+   profiler->start();
+   profiler->registerData(data.get());
++  if (auto *state = dynamic_cast<StateInterface *>(profiler))
++    state->setSessionContext(data.get(), contextSource.get());
+ }
+
+ void Session::deactivate(bool flushing) {
++  if (auto *state = dynamic_cast<StateInterface *>(profiler))
++    state->setSessionContext(data.get(), nullptr);
+   if (flushing)
+     profiler->flush();
+   profiler->unregisterData(data.get());
+@@ -87,7 +91,9 @@ void Session::deactivate(bool flushing) {
+
+ void Session::finalize(const std::string &outputFormat) {
+   profiler->flush();
+-  profiler->stop();
++  auto *state = dynamic_cast<StateInterface *>(profiler);
++  if (!state || state->releaseSession(data.get()))
++    profiler->stop();
+   data->dump(outputFormat);
+ }
+
+@@ -160,6 +166,9 @@ void SessionManager::activateSessionImpl(size_t sessionId) {
                                                instrumentationInterfaceCounts);
    registerInterface<ContextSource>(sessionId, contextSourceCounts);
    registerInterface<MetricInterface>(sessionId, metricInterfaceCounts);
@@ -1699,7 +1893,7 @@ index 4ff36a251..0cbe64050 100644
  }
  
  void SessionManager::deactivateSessionImpl(size_t sessionId, bool flushing) {
-@@ -175,6 +178,7 @@ void SessionManager::deactivateSessionImpl(size_t sessionId, bool flushing) {
+@@ -175,6 +184,7 @@ void SessionManager::deactivateSessionImpl(size_t sessionId, bool flushing) {
                                                  instrumentationInterfaceCounts);
    unregisterInterface<ContextSource>(sessionId, contextSourceCounts);
    unregisterInterface<MetricInterface>(sessionId, metricInterfaceCounts);
@@ -1707,7 +1901,7 @@ index 4ff36a251..0cbe64050 100644
  }
  
  void SessionManager::removeSession(size_t sessionId) {
-@@ -338,6 +342,8 @@ void SessionManager::setState(std::optional<Context> context) {
+@@ -338,6 +348,8 @@ void SessionManager::setState(std::optional<Context> context) {
        contextSource->setState(context);
      }
    }
@@ -1718,10 +1912,10 @@ index 4ff36a251..0cbe64050 100644
  size_t SessionManager::getContextDepth(size_t sessionId) {
 diff --git a/third_party/proton/proton/ascend_perf_monitor.py b/third_party/proton/proton/ascend_perf_monitor.py
 new file mode 100644
-index 000000000..613b235fe
+index 000000000..3c07fa2c4
 --- /dev/null
 +++ b/third_party/proton/proton/ascend_perf_monitor.py
-@@ -0,0 +1,240 @@
+@@ -0,0 +1,238 @@
 +"""Serialized Hardware sampling. The device ABI is supplied by CANN and the driver."""
 +import ctypes as C
 +import json
@@ -1959,8 +2153,6 @@ index 000000000..613b235fe
 +        if incomplete or not records:
 +            raise RuntimeError(
 +                f"Incomplete/empty performance monitor capture: {self.size} bytes, {incomplete} unmatched words/scopes")
-+        if len({r[5] for r in records}) != 1:
-+            raise RuntimeError("Mixed AIC/AIV clock domains")
 +        return records
 diff --git a/third_party/proton/proton/hooks/__init__.py b/third_party/proton/proton/hooks/__init__.py
 index 5ba3ff539..830c71e20 100644
@@ -1973,7 +2165,7 @@ index 5ba3ff539..830c71e20 100644
  from .instrumentation import InstrumentationHook
  from .launch import LaunchHook
 diff --git a/third_party/proton/proton/hooks/hook.py b/third_party/proton/proton/hooks/hook.py
-index 757569f78..a6d633abc 100644
+index 757569f78..7cb043b8d 100644
 --- a/third_party/proton/proton/hooks/hook.py
 +++ b/third_party/proton/proton/hooks/hook.py
 @@ -1,8 +1,12 @@
@@ -1989,7 +2181,7 @@ index 757569f78..a6d633abc 100644
  
  
  class Hook:
-@@ -33,6 +37,42 @@ class Hook:
+@@ -33,6 +37,46 @@ class Hook:
          raise NotImplementedError
  
  
@@ -2014,6 +2206,10 @@ index 757569f78..a6d633abc 100644
 +        pass
 +
 +    def enter(self, metadata: LazyDict) -> None:
++        # A concurrent metadata session already opens the op with its resolved name.
++        from .launch import LaunchHook
++        if any(isinstance(hook, LaunchHook) for hook in HookManager.active_hooks):
++            return
 +        kernel_name = metadata.data.get("name")
 +        if not kernel_name:
 +            return
@@ -2032,11 +2228,34 @@ index 757569f78..a6d633abc 100644
  class HookManager:
      # active hooks
      active_hooks: list[Hook] = []
+@@ -92,7 +136,7 @@ class HookManager:
+
+         # Check if any other sessions rely on this hook
+         for hook in deactivated_hooks:
+-            if not any(session_hooks[hook] for session_hooks in HookManager.session_hooks.values()):
++            if not any(session_hooks.get(hook, False) for session_hooks in HookManager.session_hooks.values()):
+                 hook.deactivate()
+                 HookManager.active_hooks.remove(hook)
+
+@@ -127,11 +171,11 @@ class HookManager:
+             for hook, active in popped_hooks.items():
+                 if not active:
+                     continue
+-                if not any(session_hooks[hook] for session_hooks in HookManager.session_hooks.values()):
++                if not any(session_hooks.get(hook, False) for session_hooks in HookManager.session_hooks.values()):
+                     hook.deactivate()
+                     HookManager.active_hooks.remove(hook)
+         # Unregister the heads
+-        if not HookManager.active_hooks:
++        if not any(HookManager.session_hooks.values()):
+             knobs.runtime.kernel_load_end_hook.remove(HookManager.init_handle)
+             knobs.runtime.kernel_unload_hook.remove(HookManager.destroy_handle)
+             knobs.runtime.launch_enter_hook.remove(HookManager.enter)
 diff --git a/third_party/proton/proton/hooks/instrumentation.py b/third_party/proton/proton/hooks/instrumentation.py
-index 6ff501872..9f78f2940 100644
+index 6ff501872..03a3483da 100644
 --- a/third_party/proton/proton/hooks/instrumentation.py
 +++ b/third_party/proton/proton/hooks/instrumentation.py
-@@ -44,6 +44,60 @@ class CudaAllocator:
+@@ -44,6 +44,65 @@ class CudaAllocator:
          return buffer
  
  
@@ -2050,6 +2269,9 @@ index 6ff501872..9f78f2940 100644
 +        self.instrumentation_hook = instrumentation_hook
 +
 +    def __call__(self, size: int, alignment: int, stream: Optional[int]):
++        self.instrumentation_hook.buffer = None
++        if not size:
++            return None
 +        if alignment != self.instrumentation_hook.profile_buffer_alignment:
 +            raise RuntimeError(
 +                f"Alignment mismatch: {alignment} != {self.instrumentation_hook.profile_buffer_alignment}")
@@ -2061,8 +2283,10 @@ index 6ff501872..9f78f2940 100644
 +            import torch_npu  # noqa: F401
 +        except ImportError as e:
 +            raise RuntimeError("torch_npu is required to allocate the NPU profiling buffer") from e
++        # The NPU launcher clears exactly size bytes on the launch stream.
++        # Exclude any allocator padding from the trace parser's block count.
 +        buffer = torch.empty((aligned_size, ), dtype=torch.uint8, device="npu")
-+        self.instrumentation_hook.buffer = buffer
++        self.instrumentation_hook.buffer = buffer[:size] if size < aligned_size else buffer
 +        return buffer
 +
 +
@@ -2097,7 +2321,7 @@ index 6ff501872..9f78f2940 100644
  def _interpret_mode(mode_obj: Union[str, mode.InstrumentationMode]) -> mode.InstrumentationMode:
      if isinstance(mode_obj, mode.InstrumentationMode):
          return mode_obj
-@@ -104,6 +158,8 @@ def _get_backend_name() -> str:
+@@ -104,6 +163,8 @@ def _get_backend_name() -> str:
          return "nvidia"
      elif backend == "hip":
          return "amd"
@@ -2106,9 +2330,15 @@ index 6ff501872..9f78f2940 100644
      else:
          raise RuntimeError(f"Unsupported backend: {backend}")
  
-@@ -122,18 +178,27 @@ class InstrumentationHook(Hook):
+@@ -118,22 +179,32 @@ class InstrumentationHook(Hook):
+     profile_buffer_size: int = 1
+     profile_buffer_alignment: int = 128
+
+-    def __init__(self, mode_obj: Union[None, str, mode.InstrumentationMode]):
++    def __init__(self, mode_obj: Union[None, str, mode.InstrumentationMode], *, data: str = "tree"):
          # Mapping of function objects to their scope ID pairs
          self.mode: mode.InstrumentationMode = _interpret_mode(mode_obj)
++        self._is_trace = data.lower() == "trace"
  
 -        self.allocator = CudaAllocator(self)
 +        backend_name = _get_backend_name()
@@ -2136,7 +2366,7 @@ index 6ff501872..9f78f2940 100644
  
          def to_llvmir_passes(pm):
              is_long_clk = False if mode.Optimize.CLOCK32 in self.mode.optimizations else True
-@@ -160,9 +225,21 @@ class InstrumentationHook(Hook):
+@@ -160,9 +231,21 @@ class InstrumentationHook(Hook):
                  arch = triton.runtime.driver.active.utils.get_device_properties(device)["arch"].split(":")[0]
                  triton_proton.add_convert_proton_amd_gpu_to_llvm(pm, arch)
  
@@ -2161,7 +2391,7 @@ index 6ff501872..9f78f2940 100644
          self._instrumentation_backend = backend_name
  
          InstrumentationHook.active_count += 1
-@@ -180,12 +257,18 @@ class InstrumentationHook(Hook):
+@@ -180,12 +263,18 @@ class InstrumentationHook(Hook):
  
          InstrumentationHook.active_count -= 1
  
@@ -2182,7 +2412,7 @@ index 6ff501872..9f78f2940 100644
  
          # No runtime instrumentation hook is active anymore
          flags.instrumentation_on = False
-@@ -206,19 +289,44 @@ class InstrumentationHook(Hook):
+@@ -206,19 +295,44 @@ class InstrumentationHook(Hook):
          if not function:
              return
  
@@ -2230,11 +2460,24 @@ index 6ff501872..9f78f2940 100644
              triton_proton.load_dialects(context)
              module = triton_ir.parse_mlir_module(ir_path, context)
              module.context = context
-@@ -240,6 +348,30 @@ class InstrumentationHook(Hook):
+@@ -233,6 +347,7 @@ class InstrumentationHook(Hook):
+         if not function:
+             return
+         self.metadata_path.pop(function, None)
++        self._warmup_remaining.pop(function, None)
+         libproton.destroy_function_metadata(function)
+
+     def _data_ptr(self) -> int:
+@@ -240,22 +355,66 @@ class InstrumentationHook(Hook):
  
      def enter(self, metadata: LazyDict) -> None:
          func = metadata.data.get("function")
 +        collection = getattr(metadata, "_proton_collection", None)
++        if InstrumentationHook.enable_host_buffer:
++            InstrumentationHook.host_buffer = None
++        if collection == "none" or collection in _PERF_MONITOR_COLLECTIONS:
++            # A5 does not use a scratch allocation, even for scoped kernels.
++            self.buffer = None
 +        if collection == "none":
 +            return
 +        if collection in _PERF_MONITOR_COLLECTIONS:
@@ -2261,12 +2504,14 @@ index 6ff501872..9f78f2940 100644
          stream = metadata.data.get("stream")
          alloc_size = 0 if self.buffer is None else self.buffer.element_size() * self.buffer.numel()
          libproton.enter_instrumented_op(stream, func, self._data_ptr(), alloc_size)
-@@ -248,6 +380,18 @@ class InstrumentationHook(Hook):
+-        if InstrumentationHook.enable_host_buffer:
+-            InstrumentationHook.host_buffer = None
  
      def exit(self, metadata: LazyDict) -> None:
          func = metadata.data.get("function")
 +        collection = getattr(metadata, "_proton_collection", None)
 +        if collection == "none":
++            self.buffer = None
 +            return
 +        if collection in _PERF_MONITOR_COLLECTIONS:
 +            if self._skipping_warmup:
@@ -2275,12 +2520,30 @@ index 6ff501872..9f78f2940 100644
 +                self._skipping_warmup = False
 +                return
 +            records = self._perf_monitor.stop()
++            # Trace events carry their own channel clocks, while tree metrics
++            # aggregate raw cycle counts and require a common clock.
++            if not self._is_trace and len({record[5] for record in records}) > 1:
++                raise RuntimeError("Mixed AIC/AIV clock domains require data='trace'")
 +            libproton.record_instrumentation_events(func, records)
 +            return
          stream = metadata.data.get("stream")
          alloc_size = 0 if self.buffer is None else self.buffer.element_size() * self.buffer.numel()
-         libproton.exit_instrumented_op(stream, func, self._data_ptr(), alloc_size)
-@@ -269,6 +413,9 @@ class InstrumentationHook(Hook):
+-        libproton.exit_instrumented_op(stream, func, self._data_ptr(), alloc_size)
+-
+-        if InstrumentationHook.enable_host_buffer:
+-            self._populate_host_buffer(func)
+-
+-        self.buffer = None
++        try:
++            libproton.exit_instrumented_op(stream, func, self._data_ptr(), alloc_size)
++            if InstrumentationHook.enable_host_buffer:
++                self._populate_host_buffer(func)
++        finally:
++            self.buffer = None
+
+     def _populate_host_buffer(self, function: Any) -> None:
+         if function and self.metadata_path[function]:
+@@ -269,6 +428,9 @@ class InstrumentationHook(Hook):
                      return 1
                  elif target["backend"] == "hip":
                      return 2
@@ -2290,8 +2553,49 @@ index 6ff501872..9f78f2940 100644
                  return 0
  
              alloc_size = 0 if self.buffer is None else self.buffer.element_size() * self.buffer.numel()
+@@ -279,7 +441,7 @@ class InstrumentationHook(Hook):
+
+             device_type = encode_target(data["target"])
+             scratch_mem_size = data["profile_scratch_size"]
+-            total_unit = data["num_warps"]
++            total_unit = data.get("profile_num_units", data["num_warps"])
+             uid_num = total_unit if self.mode.sampling_strategy == triton_proton.SAMPLING_STRATEGY.NONE else len(
+                 sampled_warps)
+             block_num = alloc_size // scratch_mem_size if scratch_mem_size else 0
+diff --git a/third_party/proton/proton/metric.py b/third_party/proton/proton/metric.py
+index 9bbd4d658..4703b37e7 100644
+--- a/third_party/proton/proton/metric.py
++++ b/third_party/proton/proton/metric.py
+@@ -47,6 +47,10 @@ def _get_kernel(kernel_fn, *args):
+
+
+ def set_metric_kernels():
++    # MSPTI collects eager metrics on the host. GPU queue helpers require
++    # uint64 atomics and a GPU launch ABI that the NPU runtime does not use.
++    if driver.active.get_current_target().backend == "npu":
++        return
+     mock_ptr = MockTensor(tl.uint64)
+     mock_seq_id = 0
+     mock_size = 1
+@@ -146,7 +150,15 @@ def transform_tensor_metrics(metrics: dict[str, Any]) -> tuple[dict[str, Any], d
+     scalar_metrics: dict[str, Any] = {}
+     for key, value in metrics.items():
+         if hasattr(value, "data_ptr"):  # tensor
+-            if value.device.type == "cpu":
++            if value.device.type == "npu":
++                # Synchronize the framework stream before inspecting the value;
++                # converting to double on device is not supported on all NPUs.
++                host = value.detach().cpu()
++                if not host.numel():
++                    raise ValueError("Proton metrics must contain at least one element")
++                metric = host.item() if host.numel() == 1 else host.reshape(-1).tolist()
++                scalar_metrics[key] = _scalar_metric_value(key, metric)
++            elif value.device.type == "cpu":
+                 scalar_metrics[key] = _scalar_metric_value(key, value)
+             else:  # device tensor
+                 value, metric_index = _tensor_metric_value_and_index(key, value)
 diff --git a/third_party/proton/proton/profile.py b/third_party/proton/proton/profile.py
-index bd8ecba17..e0379a94a 100644
+index bd8ecba17..9733d37bc 100644
 --- a/third_party/proton/proton/profile.py
 +++ b/third_party/proton/proton/profile.py
 @@ -4,7 +4,7 @@ import triton
@@ -2324,7 +2628,7 @@ index bd8ecba17..e0379a94a 100644
                                                 For "instrumentation", available options are [None].
                                                 Each mode has a set of control knobs following with the mode name.
                                                 For example, "periodic_flushing" mode has a knob:
-@@ -116,12 +119,20 @@ def start(
+@@ -116,16 +119,24 @@ def start(
  
      _check_env(backend)
  
@@ -2346,6 +2650,11 @@ index bd8ecba17..e0379a94a 100644
      elif hook is not None:
          raise ValueError(f"Unsupported hook: {hook!r}")
      if backend == "instrumentation":
+-        HookManager.register(InstrumentationHook(mode), session)
++        HookManager.register(InstrumentationHook(mode, data=data), session)
+
+     return session
+
 diff --git a/third_party/proton/proton/specs.py b/third_party/proton/proton/specs.py
 index b30c3416d..c29f5d6ea 100644
 --- a/third_party/proton/proton/specs.py

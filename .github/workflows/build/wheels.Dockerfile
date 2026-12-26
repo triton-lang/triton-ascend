@@ -42,7 +42,7 @@ RUN export PIP_INDEX_URL=http://cache-service.nginx-pypi-cache.svc.cluster.local
 # TD stays off on this upgrade branch. Proton follows triton-ascend main.
 # ASCEND_TOOLKIT_HOME is the CANN root Proton's CANN backend searches.
 ENV TRITON_BUILD_WITH_CLANG_LLD=true \
-    TRITON_BUILD_PROTON=OFF \
+    TRITON_BUILD_PROTON=ON \
     TRITON_BUILD_TD=OFF \
     TRITON_WHEEL_NAME=triton-ascend \
     TRITON_APPEND_CMAKE_ARGS="-DTRITON_BUILD_UT=OFF" \

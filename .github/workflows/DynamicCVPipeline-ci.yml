@@ -28,7 +28,7 @@ jobs:
       github.event_name == 'workflow_dispatch'
     runs-on: linux-amd64-cpu-16
     container:
-      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/triton:8.5.0-910b-ubuntu22.04-py3.11-latest
+      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/triton:9.2.2-950-ubuntu22.04-py3.11-clang20-v1
     timeout-minutes: 120
     permissions:
       contents: read
@@ -44,8 +44,8 @@ jobs:
             ~/.triton/json
             ~/.triton/nvidia
             ${{ github.workspace }}/.ccache
-          key: ${{ runner.os }}-${{ runner.arch }}-cann8.5.0-ubuntu22.04-910b-py3.11-dcv-${{ hashFiles('cmake/llvm-info.json', 'cmake/json-version.txt', 'cmake/nvidia-toolchain-version.json', 'third_party/ascend/llvm_patch/*.patch') }}
-          restore-keys: ${{ runner.os }}-${{ runner.arch }}-cann8.5.0-ubuntu22.04-910b-py3.11-dcv
+          key: ${{ runner.os }}-${{ runner.arch }}-cann9.2.2-ubuntu22.04-950-py3.11-dcv-${{ hashFiles('cmake/llvm-info.json', 'cmake/json-version.txt', 'cmake/nvidia-toolchain-version.json', 'third_party/ascend/llvm_patch/*.patch') }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-cann9.2.2-ubuntu22.04-950-py3.11-dcv
 
       - name: Checkout base
         uses: actions/checkout@v4
@@ -105,7 +105,7 @@ jobs:
           CCACHE_COMPRESS: "true"
           CCACHE_DIR: ${{ github.workspace }}/.ccache
           TRITON_BUILD_WITH_O1: true
-          TRITON_BUILD_PROTON: OFF
+          TRITON_BUILD_PROTON: ON
           TRITON_WHEEL_NAME: triton-ascend
           TRITON_APPEND_CMAKE_ARGS: "-DTRITON_BUILD_UT=OFF"
         run: |
@@ -152,7 +152,7 @@ jobs:
     # and does not launch kernels, so it does not need an NPU runner.
     runs-on: linux-amd64-cpu-16
     container:
-      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/triton:9.1.0-950-ubuntu22.04-py3.12-latest
+      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/triton:9.2.2-950-ubuntu22.04-py3.11-clang20-v1
     timeout-minutes: 180
     permissions:
       contents: read
@@ -187,7 +187,7 @@ jobs:
             | tee "$GITHUB_WORKSPACE/result/mojo_ttadapter/source_revision.txt"
           git -C "$GITHUB_WORKSPACE/pr" rev-parse HEAD \
             > "$GITHUB_WORKSPACE/result/mojo_ttadapter/pr_revision.txt"
-          python3.12 pr/third_party/ascend/unittest/Conversion/General/DynamicCVPipeline/ttadapter/compile_ttadapter.py \
+          python3.11 pr/third_party/ascend/unittest/Conversion/General/DynamicCVPipeline/ttadapter/compile_ttadapter.py \
             --batch pr/third_party/ascend/unittest/Conversion/General/DynamicCVPipeline/ttadapter/dynamic_cv_cases_github_master.txt \
             --root "$GITHUB_WORKSPACE/mojo_opset" \
             --validate-sources --cube-cores 40 \
@@ -201,8 +201,8 @@ jobs:
           set -euo pipefail
           # This Mojo commit has no packaging metadata. Import it via PYTHONPATH.
           # Pytest is used by Mojo's import hook; no pytest tests are executed.
-          python3.12 -m pip install pytest==8.3.5 einops==0.8.1
-          python3.12 -c 'import torch, torch_npu, numpy, packaging; print("Mojo import dependencies are available")'
+          python3.11 -m pip install pytest==8.3.5 einops==0.8.1
+          python3.11 -c 'import torch, torch_npu, numpy, packaging; print("Mojo import dependencies are available")'
 
       - name: Cache Mojo build dependencies
         uses: actions/cache@v4
@@ -212,7 +212,7 @@ jobs:
             ~/.triton/json
             ~/.triton/nvidia
             ${{ github.workspace }}/.ccache
-          key: ${{ runner.os }}-${{ runner.arch }}-cann9.1.0-ubuntu22.04-950-py3.12-dcv-mojo-${{ hashFiles('pr/cmake/llvm-info.json', 'pr/cmake/json-version.txt', 'pr/cmake/nvidia-toolchain-version.json', 'pr/third_party/ascend/patch/llvm_patch_*.patch') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-cann9.2.2-ubuntu22.04-950-py3.11-dcv-mojo-${{ hashFiles('pr/cmake/llvm-info.json', 'pr/cmake/json-version.txt', 'pr/cmake/nvidia-toolchain-version.json', 'pr/third_party/ascend/patch/llvm_patch_*.patch') }}
 
       - name: Install Bisheng compiler
         shell: bash
@@ -262,7 +262,7 @@ jobs:
           CCACHE_COMPRESS: 'true'
           CCACHE_DIR: ${{ github.workspace }}/.ccache
           TRITON_BUILD_WITH_O1: 'true'
-          TRITON_BUILD_PROTON: 'OFF'
+          TRITON_BUILD_PROTON: 'ON'
           TRITON_BUILD_TD: 'OFF'
           TRITON_WHEEL_NAME: triton-ascend
           TRITON_APPEND_CMAKE_ARGS: '-DTRITON_BUILD_UT=OFF'
@@ -285,14 +285,14 @@ jobs:
           fi
           jobs=$(( $(nproc) / 3 ))
           if [ "$jobs" -lt 1 ]; then jobs=1; fi
-          MAX_JOBS="$jobs" python3.12 "$setup_py" bdist_wheel --dist-dir="$GITHUB_WORKSPACE/pr/wheelhouse"
+          MAX_JOBS="$jobs" python3.11 "$setup_py" bdist_wheel --dist-dir="$GITHUB_WORKSPACE/pr/wheelhouse"
           shopt -s nullglob
           wheels=("$GITHUB_WORKSPACE"/pr/wheelhouse/*.whl)
           if [ "${#wheels[@]}" -ne 1 ]; then
             echo "ERROR: expected one PR wheel, found ${#wheels[@]}" >&2
             exit 1
           fi
-          python3.12 -m pip install --force-reinstall --no-deps "${wheels[0]}"
+          python3.11 -m pip install --force-reinstall --no-deps "${wheels[0]}"
 
       - name: Compile Mojo kernels and check DynamicCVPipeline
         shell: bash
@@ -304,12 +304,12 @@ jobs:
           source /usr/local/Ascend/cann/set_env.sh
           set -euo pipefail
           export PATH="/usr/local/bisheng/tools/bishengir/bin:$PATH"
-          python3.12 -m pip freeze > "$GITHUB_WORKSPACE/result/mojo_ttadapter/environment.txt"
-          python3.12 -c 'import triton; print("triton:", triton.__file__)' \
+          python3.11 -m pip freeze > "$GITHUB_WORKSPACE/result/mojo_ttadapter/environment.txt"
+          python3.11 -c 'import triton; print("triton:", triton.__file__)' \
             | tee "$GITHUB_WORKSPACE/result/mojo_ttadapter/compiler.txt"
           echo 'target: Ascend950PR_9579 (explicit compile target)' \
             | tee -a "$GITHUB_WORKSPACE/result/mojo_ttadapter/compiler.txt"
-          python3.12 pr/third_party/ascend/unittest/Conversion/General/DynamicCVPipeline/ttadapter/compile_ttadapter.py \
+          python3.11 pr/third_party/ascend/unittest/Conversion/General/DynamicCVPipeline/ttadapter/compile_ttadapter.py \
             --batch pr/third_party/ascend/unittest/Conversion/General/DynamicCVPipeline/ttadapter/dynamic_cv_cases_github_master.txt \
             --root "$GITHUB_WORKSPACE/mojo_opset" \
             --arch Ascend950PR_9579 \
@@ -321,7 +321,7 @@ jobs:
         if: always()
         shell: bash
         run: |
-          python3.12 - <<'PY'
+          python3.11 - <<'PY'
           import csv
           import os
           from pathlib import Path

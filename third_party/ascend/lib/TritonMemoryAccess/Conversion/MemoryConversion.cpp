@@ -172,8 +172,7 @@ static void addMemoryConversionLegalities(ConversionTarget &target,
   });
   target.addLegalOp<triton::AddPtrOp, triton::SplatOp, triton::BroadcastOp,
                     triton::ExpandDimsOp, triton::MakeTensorPtrOp,
-                    ascend::MakeBlockPtrOp, triton::AdvanceOp,
-                    triton::ReshapeOp, triton::TransOp>();
+                    triton::AdvanceOp, triton::ReshapeOp, triton::TransOp>();
   target.addDynamicallyLegalOp<triton::BitcastOp>([](triton::BitcastOp op) {
     return !isa<triton::PointerType>(op.getType());
   });

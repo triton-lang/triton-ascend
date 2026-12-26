@@ -41,5 +41,11 @@ module {
 // CHECK:         scf.yield %[[BASE1_ADDR]], %[[ELSE]] : i64, index
 // CHECK:       }
 // CHECK:       %[[SELECTED_BASE:.*]] = tt.int_to_ptr %[[SELECTED]]#0
-// CHECK:       %[[REBUILT:.*]] = ascend.make_block_ptr %[[SELECTED_BASE]], [%[[SIZE]]], [%[[STRIDE]]], [%[[SELECTED]]#1]
+// CHECK: %[[LO:.*]] = arith.maxsi %[[SELECTED]]#1,
+// CHECK: %[[R:.*]] = arith.minsi %[[LO]],
+// CHECK: %[[LOCAL:.*]] = arith.index_cast %[[R]] : index to i32
+// CHECK: %[[SHIFT:.*]] = arith.subi %[[SELECTED]]#1, %[[R]] : index
+// CHECK: %[[D:.*]] = arith.index_cast %[[SHIFT]] : index to i64
+// CHECK: %[[ADJUSTED:.*]] = tt.addptr %[[SELECTED_BASE]], %[[D]] :
+// CHECK: %[[REBUILT:.*]] = tt.make_tensor_ptr %[[ADJUSTED]], [%{{.*}}], [%[[STRIDE]]], [%[[LOCAL]]]
 // CHECK:       tt.return %[[REBUILT]] : !tt.ptr<tensor<16xf32>>

@@ -3,6 +3,11 @@
 
 // NO-ADVANCE: module
 // NO-ADVANCE-NOT: tt.advance
+// NO-ADVANCE-LABEL: tt.func public @for_block_ptr_invariant_delta_carried
+// NO-ADVANCE-NOT: tt.advance
+// NO-ADVANCE-NOT: tt.int_to_ptr
+// NO-ADVANCE: tt.return
+// NO-ADVANCE-NOT: tt.advance
 
 module {
   tt.func public @for_block_ptr_dynamic_step(%base: !tt.ptr<f16>, %ub: index) -> !tt.ptr<tensor<32xf16>> {
@@ -28,16 +33,47 @@ module {
 // CHECK:       %[[SIZE:[^ ,:]+]] = arith.constant 32 : i64
 // CHECK:       %[[LB:[^ ,:]+]] = arith.constant 0 : index
 // CHECK:       %[[STEP:[^ ,:]+]] = arith.constant 1 : index
+// CHECK:       %[[INITIAL_PTR:[^ ,:]+]] = tt.make_tensor_ptr %[[BASE]], [%[[SIZE]]], [%[[STRIDE]]], [%[[C0]]] {order = array<i32: 0>} : <tensor<32xf16>>
 // CHECK:       %[[INIT:[^ ,:]+]] = arith.index_cast %[[C0]] : i32 to index
 // CHECK:       %[[FOR:[^ ,:]+]] = scf.for %[[IV:[^ ,:]+]] = %[[LB]] to %[[UB]] step %[[STEP]] iter_args(%[[OFF:[^ ,:]+]] = %[[INIT]]) -> (index) {
 // CHECK-NOT:     arith.muli
-// CHECK:         %[[CURRENT:[^ ,:]+]] = ascend.make_block_ptr %[[BASE]], [%[[SIZE]]], [%[[STRIDE]]], [%[[OFF]]] {order = array<i32: 0>} : <tensor<32xf16>>
+// CHECK:         %[[CUR_ZERO:[^ ,:]+]] = arith.constant 0 : index
+// CHECK:         %[[CUR_LOW:[^ ,:]+]] = arith.constant -32 : index
+// CHECK:         %[[CUR_CLAMP:[^ ,:]+]] = arith.maxsi %[[OFF]], %[[CUR_LOW]] : index
+// CHECK:         %[[CUR_R:[^ ,:]+]] = arith.minsi %[[CUR_CLAMP]], %[[CUR_ZERO]] : index
+// CHECK:         %[[CUR_OFFSET:[^ ,:]+]] = arith.index_cast %[[CUR_R]] : index to i32
+// CHECK:         %[[CUR_SHIFT:[^ ,:]+]] = arith.subi %[[OFF]], %[[CUR_R]] : index
+// CHECK:         %[[CUR_DISP:[^ ,:]+]] = arith.index_cast %[[CUR_SHIFT]] : index to i64
+// CHECK:         %[[CUR_POS:[^ ,:]+]] = arith.maxsi %[[OFF]], %[[CUR_ZERO]] : index
+// CHECK:         %[[CUR_EXTENT:[^ ,:]+]] = arith.constant 32 : index
+// CHECK:         %[[CUR_LEFT:[^ ,:]+]] = arith.subi %[[CUR_EXTENT]], %[[CUR_POS]] : index
+// CHECK:         %[[CUR_NONNEG:[^ ,:]+]] = arith.maxsi %[[CUR_LEFT]], %[[CUR_ZERO]] : index
+// CHECK:         %[[CUR_BLOCK:[^ ,:]+]] = arith.constant 32 : index
+// CHECK:         %[[CUR_REMAINING:[^ ,:]+]] = arith.minsi %[[CUR_NONNEG]], %[[CUR_BLOCK]] : index
+// CHECK:         %[[CUR_SHAPE:[^ ,:]+]] = arith.index_cast %[[CUR_REMAINING]] : index to i64
+// CHECK:         %[[CUR_ADJUSTED:[^ ,:]+]] = tt.addptr %[[BASE]], %[[CUR_DISP]] : !tt.ptr<f16>, i64
+// CHECK:         %[[CURRENT:[^ ,:]+]] = tt.make_tensor_ptr %[[CUR_ADJUSTED]], [%[[CUR_SHAPE]]], [%[[STRIDE]]], [%[[CUR_OFFSET]]] {order = array<i32: 0>} : <tensor<32xf16>>
 // CHECK:         %[[IV32:[^ ,:]+]] = arith.index_cast %[[IV]] : index to i32
 // CHECK:         %[[WIDE:[^ ,:]+]] = arith.index_cast %[[IV32]] : i32 to index
 // CHECK:         %[[NEXT:[^ ,:]+]] = arith.addi %[[OFF]], %[[WIDE]] : index
 // CHECK:         scf.yield %[[NEXT]] : index
 // CHECK:       }
-// CHECK:       %[[PTR:[^ ,:]+]] = ascend.make_block_ptr %[[BASE]], [%[[SIZE]]], [%[[STRIDE]]], [%[[FOR]]] {order = array<i32: 0>} : <tensor<32xf16>>
+// CHECK:       %[[ZERO:[^ ,:]+]] = arith.constant 0 : index
+// CHECK:       %[[LOW:[^ ,:]+]] = arith.constant -32 : index
+// CHECK:       %[[CLAMP:[^ ,:]+]] = arith.maxsi %[[FOR]], %[[LOW]] : index
+// CHECK:       %[[R:[^ ,:]+]] = arith.minsi %[[CLAMP]], %[[ZERO]] : index
+// CHECK:       %[[OFFSET:[^ ,:]+]] = arith.index_cast %[[R]] : index to i32
+// CHECK:       %[[SHIFT:[^ ,:]+]] = arith.subi %[[FOR]], %[[R]] : index
+// CHECK:       %[[DISP:[^ ,:]+]] = arith.index_cast %[[SHIFT]] : index to i64
+// CHECK:       %[[POS:[^ ,:]+]] = arith.maxsi %[[FOR]], %[[ZERO]] : index
+// CHECK:       %[[EXTENT:[^ ,:]+]] = arith.constant 32 : index
+// CHECK:       %[[LEFT:[^ ,:]+]] = arith.subi %[[EXTENT]], %[[POS]] : index
+// CHECK:       %[[NONNEG:[^ ,:]+]] = arith.maxsi %[[LEFT]], %[[ZERO]] : index
+// CHECK:       %[[BLOCK:[^ ,:]+]] = arith.constant 32 : index
+// CHECK:       %[[REMAINING:[^ ,:]+]] = arith.minsi %[[NONNEG]], %[[BLOCK]] : index
+// CHECK:       %[[SHAPE:[^ ,:]+]] = arith.index_cast %[[REMAINING]] : index to i64
+// CHECK:       %[[ADJUSTED:[^ ,:]+]] = tt.addptr %[[BASE]], %[[DISP]] : !tt.ptr<f16>, i64
+// CHECK:       %[[PTR:[^ ,:]+]] = tt.make_tensor_ptr %[[ADJUSTED]], [%[[SHAPE]]], [%[[STRIDE]]], [%[[OFFSET]]] {order = array<i32: 0>} : <tensor<32xf16>>
 // CHECK:       tt.return %[[PTR]] : !tt.ptr<tensor<32xf16>>
 
 // -----
@@ -70,16 +106,33 @@ module {
 // CHECK:       %[[LB:[^ ,:]+]] = arith.constant 0 : index
 // CHECK:       %[[STEP:[^ ,:]+]] = arith.constant 1 : index
 // CHECK:       %[[EMPTY:[^ ,:]+]] = arith.sitofp %{{.*}} : tensor<32xi32> to tensor<32xf16>
+// CHECK:       %[[INITIAL_PTR:[^ ,:]+]] = tt.make_tensor_ptr %[[BASE]], [%[[SIZE]]], [%[[STRIDE]]], [%[[C0]]] {order = array<i32: 0>} : <tensor<32xf16>>
 // CHECK:       %[[INIT:[^ ,:]+]] = arith.index_cast %[[C0]] : i32 to index
 // CHECK:       %[[FOR:[^ ,:]+]]:2 = scf.for %[[IV:[^ ,:]+]] = %[[LB]] to %[[UB]] step %[[STEP]] iter_args(%[[OFF:[^ ,:]+]] = %[[INIT]], %[[ACC:[^ ,:]+]] = %[[EMPTY]]) -> (index, tensor<32xf16>) {
+// CHECK-NOT:     arith.muli
+// CHECK:         %[[CURRENT:[^ ,:]+]] = tt.make_tensor_ptr %{{[^ ,:]+}}, [%{{[^ ,:]+}}], [%[[STRIDE]]], [%{{[^ ,:]+}}] {order = array<i32: 0>} : <tensor<32xf16>>
 // CHECK-NOT:     arith.muli
 // CHECK-NOT:     arith.index_cast
 // CHECK:         %[[WIDE:[^ ,:]+]] = arith.index_cast %[[DELTA]] : i32 to index
 // CHECK-NOT:     arith.index_cast
 // CHECK-NOT:     arith.muli
 // CHECK:         %[[NEXT:[^ ,:]+]] = arith.addi %[[OFF]], %[[WIDE]] : index
-// CHECK-NOT:     tt.int_to_ptr %[[BASE_ADDRESS]]
-// CHECK:         %[[LOAD_PTR:[^ ,:]+]] = ascend.make_block_ptr %[[BASE]], [%[[SIZE]]], [%[[STRIDE]]], [%[[NEXT]]] {order = array<i32: 0>} : <tensor<32xf16>>
+// CHECK:         %[[ZERO:[^ ,:]+]] = arith.constant 0 : index
+// CHECK:         %[[LOW:[^ ,:]+]] = arith.constant -32 : index
+// CHECK:         %[[CLAMP:[^ ,:]+]] = arith.maxsi %[[NEXT]], %[[LOW]] : index
+// CHECK:         %[[R:[^ ,:]+]] = arith.minsi %[[CLAMP]], %[[ZERO]] : index
+// CHECK:         %[[OFFSET:[^ ,:]+]] = arith.index_cast %[[R]] : index to i32
+// CHECK:         %[[SHIFT:[^ ,:]+]] = arith.subi %[[NEXT]], %[[R]] : index
+// CHECK:         %[[DISP:[^ ,:]+]] = arith.index_cast %[[SHIFT]] : index to i64
+// CHECK:         %[[POS:[^ ,:]+]] = arith.maxsi %[[NEXT]], %[[ZERO]] : index
+// CHECK:         %[[EXTENT:[^ ,:]+]] = arith.constant 32 : index
+// CHECK:         %[[LEFT:[^ ,:]+]] = arith.subi %[[EXTENT]], %[[POS]] : index
+// CHECK:         %[[NONNEG:[^ ,:]+]] = arith.maxsi %[[LEFT]], %[[ZERO]] : index
+// CHECK:         %[[BLOCK:[^ ,:]+]] = arith.constant 32 : index
+// CHECK:         %[[REMAINING:[^ ,:]+]] = arith.minsi %[[NONNEG]], %[[BLOCK]] : index
+// CHECK:         %[[SHAPE:[^ ,:]+]] = arith.index_cast %[[REMAINING]] : index to i64
+// CHECK:         %[[ADJUSTED:[^ ,:]+]] = tt.addptr %[[BASE]], %[[DISP]] : !tt.ptr<f16>, i64
+// CHECK:         %[[LOAD_PTR:[^ ,:]+]] = tt.make_tensor_ptr %[[ADJUSTED]], [%[[SHAPE]]], [%[[STRIDE]]], [%[[OFFSET]]] {order = array<i32: 0>} : <tensor<32xf16>>
 // CHECK:         %[[LOADED:[^ ,:]+]] = tt.load %[[LOAD_PTR]] : !tt.ptr<tensor<32xf16>>
 // CHECK:         scf.yield %[[NEXT]], %[[LOADED]] : index, tensor<32xf16>
 // CHECK:       }
@@ -106,6 +159,7 @@ module {
 // CHECK:       %[[C0:[^ ,:]+]] = arith.constant 0 : i32
 // CHECK:       %[[STRIDE:[^ ,:]+]] = arith.constant 1 : i64
 // CHECK:       %[[SIZE:[^ ,:]+]] = arith.constant 32 : i64
+// CHECK:       %[[INITIAL_PTR:[^ ,:]+]] = tt.make_tensor_ptr %[[BASE]], [%[[SIZE]]], [%[[STRIDE]]], [%[[C0]]] {order = array<i32: 0>} : <tensor<32xf16>>
 // CHECK:       %[[INIT:[^ ,:]+]] = arith.index_cast %[[C0]] : i32 to index
 // CHECK:       %[[FOR:[^ ,:]+]] = scf.for %[[IV:[^ ,:]+]] = %[[LB]] to %[[UB]] step %[[STEP]] iter_args(%[[OFF:[^ ,:]+]] = %[[INIT]]) -> (index) {
 // CHECK-NOT:     arith.muli
@@ -113,7 +167,14 @@ module {
 // CHECK:         %[[NEXT:[^ ,:]+]] = arith.addi %[[OFF]], %[[WIDE]] : index
 // CHECK:         scf.yield %[[NEXT]] : index
 // CHECK:       }
-// CHECK:       %[[PTR:[^ ,:]+]] = ascend.make_block_ptr %[[BASE]], [%[[SIZE]]], [%[[STRIDE]]], [%[[FOR]]] {order = array<i32: 0>} : <tensor<32xf16>>
+// CHECK:       %[[CLAMP:[^ ,:]+]] = arith.maxsi %[[FOR]], %{{[^ ,:]+}} : index
+// CHECK:       %[[R:[^ ,:]+]] = arith.minsi %[[CLAMP]], %{{[^ ,:]+}} : index
+// CHECK:       %[[OFFSET:[^ ,:]+]] = arith.index_cast %[[R]] : index to i32
+// CHECK:       %[[SHIFT:[^ ,:]+]] = arith.subi %[[FOR]], %[[R]] : index
+// CHECK:       %[[DISP:[^ ,:]+]] = arith.index_cast %[[SHIFT]] : index to i64
+// CHECK:       %[[SHAPE:[^ ,:]+]] = arith.index_cast %{{[^ ,:]+}} : index to i64
+// CHECK:       %[[ADJUSTED:[^ ,:]+]] = tt.addptr %[[BASE]], %[[DISP]] : !tt.ptr<f16>, i64
+// CHECK:       %[[PTR:[^ ,:]+]] = tt.make_tensor_ptr %[[ADJUSTED]], [%[[SHAPE]]], [%[[STRIDE]]], [%[[OFFSET]]] {order = array<i32: 0>} : <tensor<32xf16>>
 // CHECK:       tt.return %[[PTR]] : !tt.ptr<tensor<32xf16>>
 
 // -----
@@ -144,6 +205,7 @@ module {
 // CHECK:       %[[SIZE:[^ ,:]+]] = arith.constant 32 : i64
 // CHECK:       %[[LB:[^ ,:]+]] = arith.constant 0 : index
 // CHECK:       %[[STEP:[^ ,:]+]] = arith.constant 1 : index
+// CHECK:       %[[INITIAL_PTR:[^ ,:]+]] = tt.make_tensor_ptr %[[BASE]], [%[[SIZE]]], [%[[STRIDE]]], [%[[C0]]] {order = array<i32: 0>} : <tensor<32xf16>>
 // CHECK:       %[[INIT:[^ ,:]+]] = arith.index_cast %[[C0]] : i32 to index
 // CHECK:       %[[FOR:[^ ,:]+]]:2 = scf.for %[[IV:[^ ,:]+]] = %[[LB]] to %[[UB]] step %[[STEP]] iter_args(%[[OFF:[^ ,:]+]] = %[[INIT]], %[[DELTA:[^ ,:]+]] = %[[C1]]) -> (index, i32) {
 // CHECK:         %[[WIDE:[^ ,:]+]] = arith.index_cast %[[DELTA]] : i32 to index
@@ -151,7 +213,14 @@ module {
 // CHECK:         %[[NEXT_DELTA:[^ ,:]+]] = arith.addi %[[DELTA]], %[[C1]] : i32
 // CHECK:         scf.yield %[[NEXT]], %[[NEXT_DELTA]] : index, i32
 // CHECK:       }
-// CHECK:       %[[PTR:[^ ,:]+]] = ascend.make_block_ptr %[[BASE]], [%[[SIZE]]], [%[[STRIDE]]], [%[[FOR]]#0] {order = array<i32: 0>} : <tensor<32xf16>>
+// CHECK:       %[[CLAMP:[^ ,:]+]] = arith.maxsi %[[FOR]]#0, %{{[^ ,:]+}} : index
+// CHECK:       %[[R:[^ ,:]+]] = arith.minsi %[[CLAMP]], %{{[^ ,:]+}} : index
+// CHECK:       %[[OFFSET:[^ ,:]+]] = arith.index_cast %[[R]] : index to i32
+// CHECK:       %[[SHIFT:[^ ,:]+]] = arith.subi %[[FOR]]#0, %[[R]] : index
+// CHECK:       %[[DISP:[^ ,:]+]] = arith.index_cast %[[SHIFT]] : index to i64
+// CHECK:       %[[SHAPE:[^ ,:]+]] = arith.index_cast %{{[^ ,:]+}} : index to i64
+// CHECK:       %[[ADJUSTED:[^ ,:]+]] = tt.addptr %[[BASE]], %[[DISP]] : !tt.ptr<f16>, i64
+// CHECK:       %[[PTR:[^ ,:]+]] = tt.make_tensor_ptr %[[ADJUSTED]], [%[[SHAPE]]], [%[[STRIDE]]], [%[[OFFSET]]] {order = array<i32: 0>} : <tensor<32xf16>>
 // CHECK:       tt.return %[[PTR]] : !tt.ptr<tensor<32xf16>>
 
 // -----
@@ -188,6 +257,7 @@ module {
 // CHECK:       %[[LB:[^ ,:]+]] = arith.constant 0 : index
 // CHECK:       %[[UB:[^ ,:]+]] = arith.constant 4 : index
 // CHECK:       %[[STEP:[^ ,:]+]] = arith.constant 1 : index
+// CHECK:       %[[INITIAL_PTR:[^ ,:]+]] = tt.make_tensor_ptr %[[BASE]], [%[[ROWS]], %[[COLS]]], [%[[COLS]], %[[STRIDE]]], [%[[C2]], %[[C3]]] {order = array<i32: 1, 0>} : <tensor<16x32xf16>>
 // CHECK:       %[[ROW:[^ ,:]+]] = arith.index_cast %[[C2]] : i32 to index
 // CHECK:       %[[COL:[^ ,:]+]] = arith.index_cast %[[C3]] : i32 to index
 // CHECK:       %[[FOR:[^ ,:]+]]:2 = scf.for %[[IV:[^ ,:]+]] = %[[LB]] to %[[UB]] step %[[STEP]] iter_args(%[[OFF:[^ ,:]+]] = %[[ROW]], %[[OFF1:[^ ,:]+]] = %[[COL]]) -> (index, index) {
@@ -197,7 +267,38 @@ module {
 // CHECK:         %[[NEXT1:[^ ,:]+]] = arith.addi %[[OFF1]], %[[NEXT1_DELTA]] : index
 // CHECK:         scf.yield %[[NEXT0]], %[[NEXT1]] : index, index
 // CHECK:       }
-// CHECK:       %[[PTR:[^ ,:]+]] = ascend.make_block_ptr %[[BASE]], [%[[ROWS]], %[[COLS]]], [%[[COLS]], %[[STRIDE]]], [%[[FOR]]#0, %[[FOR]]#1] {order = array<i32: 1, 0>} : <tensor<16x32xf16>>
+// CHECK:       %[[ROW_ZERO:[^ ,:]+]] = arith.constant 0 : index
+// CHECK:       %[[ROW_LOW:[^ ,:]+]] = arith.constant -16 : index
+// CHECK:       %[[ROW_CLAMP:[^ ,:]+]] = arith.maxsi %[[FOR]]#0, %[[ROW_LOW]] : index
+// CHECK:       %[[ROW_R:[^ ,:]+]] = arith.minsi %[[ROW_CLAMP]], %[[ROW_ZERO]] : index
+// CHECK:       %[[ROW_OFFSET:[^ ,:]+]] = arith.index_cast %[[ROW_R]] : index to i32
+// CHECK:       %[[ROW_SHIFT:[^ ,:]+]] = arith.subi %[[FOR]]#0, %[[ROW_R]] : index
+// CHECK:       %[[ROW_DISP:[^ ,:]+]] = arith.index_cast %[[ROW_SHIFT]] : index to i64
+// CHECK:       %[[ROW_ELEMENTS:[^ ,:]+]] = arith.muli %[[ROW_DISP]], %[[COLS]] : i64
+// CHECK:       %[[ROW_POS:[^ ,:]+]] = arith.maxsi %[[FOR]]#0, %[[ROW_ZERO]] : index
+// CHECK:       %[[ROW_EXTENT:[^ ,:]+]] = arith.constant 16 : index
+// CHECK:       %[[ROW_LEFT:[^ ,:]+]] = arith.subi %[[ROW_EXTENT]], %[[ROW_POS]] : index
+// CHECK:       %[[ROW_NONNEG:[^ ,:]+]] = arith.maxsi %[[ROW_LEFT]], %[[ROW_ZERO]] : index
+// CHECK:       %[[ROW_BLOCK:[^ ,:]+]] = arith.constant 16 : index
+// CHECK:       %[[ROW_REMAINING:[^ ,:]+]] = arith.minsi %[[ROW_NONNEG]], %[[ROW_BLOCK]] : index
+// CHECK:       %[[ROW_SHAPE:[^ ,:]+]] = arith.index_cast %[[ROW_REMAINING]] : index to i64
+// CHECK:       %[[COL_ZERO:[^ ,:]+]] = arith.constant 0 : index
+// CHECK:       %[[COL_LOW:[^ ,:]+]] = arith.constant -32 : index
+// CHECK:       %[[COL_CLAMP:[^ ,:]+]] = arith.maxsi %[[FOR]]#1, %[[COL_LOW]] : index
+// CHECK:       %[[COL_R:[^ ,:]+]] = arith.minsi %[[COL_CLAMP]], %[[COL_ZERO]] : index
+// CHECK:       %[[COL_OFFSET:[^ ,:]+]] = arith.index_cast %[[COL_R]] : index to i32
+// CHECK:       %[[COL_SHIFT:[^ ,:]+]] = arith.subi %[[FOR]]#1, %[[COL_R]] : index
+// CHECK:       %[[COL_DISP:[^ ,:]+]] = arith.index_cast %[[COL_SHIFT]] : index to i64
+// CHECK:       %[[DISP:[^ ,:]+]] = arith.addi %[[ROW_ELEMENTS]], %[[COL_DISP]] : i64
+// CHECK:       %[[COL_POS:[^ ,:]+]] = arith.maxsi %[[FOR]]#1, %[[COL_ZERO]] : index
+// CHECK:       %[[COL_EXTENT:[^ ,:]+]] = arith.constant 32 : index
+// CHECK:       %[[COL_LEFT:[^ ,:]+]] = arith.subi %[[COL_EXTENT]], %[[COL_POS]] : index
+// CHECK:       %[[COL_NONNEG:[^ ,:]+]] = arith.maxsi %[[COL_LEFT]], %[[COL_ZERO]] : index
+// CHECK:       %[[COL_BLOCK:[^ ,:]+]] = arith.constant 32 : index
+// CHECK:       %[[COL_REMAINING:[^ ,:]+]] = arith.minsi %[[COL_NONNEG]], %[[COL_BLOCK]] : index
+// CHECK:       %[[COL_SHAPE:[^ ,:]+]] = arith.index_cast %[[COL_REMAINING]] : index to i64
+// CHECK:       %[[ADJUSTED:[^ ,:]+]] = tt.addptr %[[BASE]], %[[DISP]] : !tt.ptr<f16>, i64
+// CHECK:       %[[PTR:[^ ,:]+]] = tt.make_tensor_ptr %[[ADJUSTED]], [%[[ROW_SHAPE]], %[[COL_SHAPE]]], [%[[COLS]], %[[STRIDE]]], [%[[ROW_OFFSET]], %[[COL_OFFSET]]] {order = array<i32: 1, 0>} : <tensor<16x32xf16>>
 // CHECK:       tt.return %[[PTR]] : !tt.ptr<tensor<16x32xf16>>
 
 // -----
@@ -229,13 +330,21 @@ module {
 // CHECK:       %[[LB:[^ ,:]+]] = arith.constant 0 : index
 // CHECK:       %[[UB:[^ ,:]+]] = arith.constant 4 : index
 // CHECK:       %[[STEP:[^ ,:]+]] = arith.constant 1 : index
+// CHECK:       %[[INITIAL_PTR:[^ ,:]+]] = tt.make_tensor_ptr %[[BASE]], [%[[SIZE]]], [%[[STRIDE]]], [%[[C0]]] {order = array<i32: 0>} : <tensor<32xf16>>
 // CHECK:       %[[INIT:[^ ,:]+]] = arith.index_cast %[[C0]] : i32 to index
 // CHECK:       %[[FOR:[^ ,:]+]] = scf.for %[[IV:[^ ,:]+]] = %[[UB]] to %[[LB]] step %[[STEP]] iter_args(%[[OFF:[^ ,:]+]] = %[[INIT]]) -> (index) {
 // CHECK:         %[[WIDE:[^ ,:]+]] = arith.index_cast %[[C1]] : i32 to index
 // CHECK:         %[[NEXT:[^ ,:]+]] = arith.addi %[[OFF]], %[[WIDE]] : index
 // CHECK:         scf.yield %[[NEXT]] : index
 // CHECK:       }
-// CHECK:       %[[PTR:[^ ,:]+]] = ascend.make_block_ptr %[[BASE]], [%[[SIZE]]], [%[[STRIDE]]], [%[[FOR]]] {order = array<i32: 0>} : <tensor<32xf16>>
+// CHECK:       %[[CLAMP:[^ ,:]+]] = arith.maxsi %[[FOR]], %{{[^ ,:]+}} : index
+// CHECK:       %[[R:[^ ,:]+]] = arith.minsi %[[CLAMP]], %{{[^ ,:]+}} : index
+// CHECK:       %[[OFFSET:[^ ,:]+]] = arith.index_cast %[[R]] : index to i32
+// CHECK:       %[[SHIFT:[^ ,:]+]] = arith.subi %[[FOR]], %[[R]] : index
+// CHECK:       %[[DISP:[^ ,:]+]] = arith.index_cast %[[SHIFT]] : index to i64
+// CHECK:       %[[SHAPE:[^ ,:]+]] = arith.index_cast %{{[^ ,:]+}} : index to i64
+// CHECK:       %[[ADJUSTED:[^ ,:]+]] = tt.addptr %[[BASE]], %[[DISP]] : !tt.ptr<f16>, i64
+// CHECK:       %[[PTR:[^ ,:]+]] = tt.make_tensor_ptr %[[ADJUSTED]], [%[[SHAPE]]], [%[[STRIDE]]], [%[[OFFSET]]] {order = array<i32: 0>} : <tensor<32xf16>>
 // CHECK:       tt.return %[[PTR]] : !tt.ptr<tensor<32xf16>>
 
 // -----
@@ -266,6 +375,7 @@ module {
 // CHECK:       %[[C1:[^ ,:]+]] = arith.constant 1 : i32
 // CHECK:       %[[STRIDE:[^ ,:]+]] = arith.constant 1 : i64
 // CHECK:       %[[SIZE:[^ ,:]+]] = arith.constant 32 : i64
+// CHECK:       %[[INITIAL_PTR:[^ ,:]+]] = tt.make_tensor_ptr %[[BASE]], [%[[SIZE]]], [%[[STRIDE]]], [%[[C0]]] {order = array<i32: 0>} : <tensor<32xf16>>
 // CHECK:       %[[INIT:[^ ,:]+]] = arith.index_cast %[[C0]] : i32 to index
 // CHECK:       %[[WHILE:[^ ,:]+]]:2 = scf.while (%[[I:[^ ,:]+]] = %[[C0]], %[[BEFORE:[^ ,:]+]] = %[[INIT]]) : (i32, index) -> (i32, index) {
 // CHECK:         %[[TEST:[^ ,:]+]] = arith.cmpi slt, %[[I]], %[[N]] : i32
@@ -275,10 +385,24 @@ module {
 // CHECK:         %[[NEXT_I:[^ ,:]+]] = arith.addi %[[ITER]], %[[C1]] : i32
 // CHECK:         %[[NEXT_DELTA:[^ ,:]+]] = arith.index_cast %[[C1]] : i32 to index
 // CHECK:         %[[NEXT:[^ ,:]+]] = arith.addi %[[OFF]], %[[NEXT_DELTA]] : index
-// CHECK:         %[[CURRENT:[^ ,:]+]] = ascend.make_block_ptr %[[BASE]], [%[[SIZE]]], [%[[STRIDE]]], [%[[NEXT]]] {order = array<i32: 0>} : <tensor<32xf16>>
+// CHECK:         %[[CUR_CLAMP:[^ ,:]+]] = arith.maxsi %[[NEXT]], %{{[^ ,:]+}} : index
+// CHECK:         %[[CUR_R:[^ ,:]+]] = arith.minsi %[[CUR_CLAMP]], %{{[^ ,:]+}} : index
+// CHECK:         %[[CUR_OFFSET:[^ ,:]+]] = arith.index_cast %[[CUR_R]] : index to i32
+// CHECK:         %[[CUR_SHIFT:[^ ,:]+]] = arith.subi %[[NEXT]], %[[CUR_R]] : index
+// CHECK:         %[[CUR_DISP:[^ ,:]+]] = arith.index_cast %[[CUR_SHIFT]] : index to i64
+// CHECK:         %[[CUR_SHAPE:[^ ,:]+]] = arith.index_cast %{{[^ ,:]+}} : index to i64
+// CHECK:         %[[CUR_ADJUSTED:[^ ,:]+]] = tt.addptr %[[BASE]], %[[CUR_DISP]] : !tt.ptr<f16>, i64
+// CHECK:         %[[CURRENT:[^ ,:]+]] = tt.make_tensor_ptr %[[CUR_ADJUSTED]], [%[[CUR_SHAPE]]], [%[[STRIDE]]], [%[[CUR_OFFSET]]] {order = array<i32: 0>} : <tensor<32xf16>>
 // CHECK:         scf.yield %[[NEXT_I]], %[[NEXT]] : i32, index
 // CHECK:       }
-// CHECK:       %[[PTR:[^ ,:]+]] = ascend.make_block_ptr %[[BASE]], [%[[SIZE]]], [%[[STRIDE]]], [%[[WHILE]]#1] {order = array<i32: 0>} : <tensor<32xf16>>
+// CHECK:       %[[CLAMP:[^ ,:]+]] = arith.maxsi %[[WHILE]]#1, %{{[^ ,:]+}} : index
+// CHECK:       %[[R:[^ ,:]+]] = arith.minsi %[[CLAMP]], %{{[^ ,:]+}} : index
+// CHECK:       %[[OFFSET:[^ ,:]+]] = arith.index_cast %[[R]] : index to i32
+// CHECK:       %[[SHIFT:[^ ,:]+]] = arith.subi %[[WHILE]]#1, %[[R]] : index
+// CHECK:       %[[DISP:[^ ,:]+]] = arith.index_cast %[[SHIFT]] : index to i64
+// CHECK:       %[[SHAPE:[^ ,:]+]] = arith.index_cast %{{[^ ,:]+}} : index to i64
+// CHECK:       %[[ADJUSTED:[^ ,:]+]] = tt.addptr %[[BASE]], %[[DISP]] : !tt.ptr<f16>, i64
+// CHECK:       %[[PTR:[^ ,:]+]] = tt.make_tensor_ptr %[[ADJUSTED]], [%[[SHAPE]]], [%[[STRIDE]]], [%[[OFFSET]]] {order = array<i32: 0>} : <tensor<32xf16>>
 // CHECK:       tt.return %[[PTR]] : !tt.ptr<tensor<32xf16>>
 
 // -----
@@ -309,6 +433,7 @@ module {
 // CHECK:       %[[C2:[^ ,:]+]] = arith.constant 2 : i32
 // CHECK:       %[[STRIDE:[^ ,:]+]] = arith.constant 1 : i64
 // CHECK:       %[[SIZE:[^ ,:]+]] = arith.constant 32 : i64
+// CHECK:       %[[INITIAL_PTR:[^ ,:]+]] = tt.make_tensor_ptr %[[BASE]], [%[[SIZE]]], [%[[STRIDE]]], [%[[C0]]] {order = array<i32: 0>} : <tensor<32xf16>>
 // CHECK:       %[[SELECTED:[^ ,:]+]] = scf.if %[[COND]] -> (index) {
 // CHECK:         %[[THEN_INIT:[^ ,:]+]] = arith.index_cast %[[C0]] : i32 to index
 // CHECK:         %[[THEN_DELTA:[^ ,:]+]] = arith.index_cast %[[C1]] : i32 to index
@@ -320,7 +445,14 @@ module {
 // CHECK:         %[[ELSE:[^ ,:]+]] = arith.addi %[[ELSE_INIT]], %[[ELSE_DELTA]] : index
 // CHECK:         scf.yield %[[ELSE]] : index
 // CHECK:       }
-// CHECK:       %[[PTR:[^ ,:]+]] = ascend.make_block_ptr %[[BASE]], [%[[SIZE]]], [%[[STRIDE]]], [%[[SELECTED]]] {order = array<i32: 0>} : <tensor<32xf16>>
+// CHECK:       %[[CLAMP:[^ ,:]+]] = arith.maxsi %[[SELECTED]], %{{[^ ,:]+}} : index
+// CHECK:       %[[R:[^ ,:]+]] = arith.minsi %[[CLAMP]], %{{[^ ,:]+}} : index
+// CHECK:       %[[OFFSET:[^ ,:]+]] = arith.index_cast %[[R]] : index to i32
+// CHECK:       %[[SHIFT:[^ ,:]+]] = arith.subi %[[SELECTED]], %[[R]] : index
+// CHECK:       %[[DISP:[^ ,:]+]] = arith.index_cast %[[SHIFT]] : index to i64
+// CHECK:       %[[SHAPE:[^ ,:]+]] = arith.index_cast %{{[^ ,:]+}} : index to i64
+// CHECK:       %[[ADJUSTED:[^ ,:]+]] = tt.addptr %[[BASE]], %[[DISP]] : !tt.ptr<f16>, i64
+// CHECK:       %[[PTR:[^ ,:]+]] = tt.make_tensor_ptr %[[ADJUSTED]], [%[[SHAPE]]], [%[[STRIDE]]], [%[[OFFSET]]] {order = array<i32: 0>} : <tensor<32xf16>>
 // CHECK:       tt.return %[[PTR]] : !tt.ptr<tensor<32xf16>>
 
 // -----
@@ -440,6 +572,7 @@ module {
 // CHECK:       %[[C37:[^ ,:]+]] = arith.constant 37 : i32
 // CHECK:       %[[STRIDE:[^ ,:]+]] = arith.constant 1 : i64
 // CHECK:       %[[SIZE:[^ ,:]+]] = arith.constant 128 : i64
+// CHECK:       %[[INITIAL_PTR:[^ ,:]+]] = tt.make_tensor_ptr %[[BASE]], [%[[SIZE]]], [%[[STRIDE]]], [%[[C0]]] {order = array<i32: 0>} : <tensor<32xf16>>
 // CHECK:       %[[INIT:[^ ,:]+]] = arith.index_cast %[[C0]] : i32 to index
 // CHECK:       %[[WHILE:[^ ,:]+]]:2 = scf.while (%[[I:[^ ,:]+]] = %[[C0]], %[[BEFORE:[^ ,:]+]] = %[[INIT]]) : (i32, index) -> (i32, index) {
 // CHECK:         %[[TEST:[^ ,:]+]] = arith.cmpi slt, %[[I]], %[[N]] : i32
@@ -449,10 +582,40 @@ module {
 // CHECK:         %[[NEXT_I:[^ ,:]+]] = arith.addi %[[ITER]], %[[C1]] : i32
 // CHECK:         %[[NEXT_DELTA:[^ ,:]+]] = arith.index_cast %[[C37]] : i32 to index
 // CHECK:         %[[NEXT:[^ ,:]+]] = arith.addi %[[OFF]], %[[NEXT_DELTA]] : index
-// CHECK:         %[[CURRENT:[^ ,:]+]] = ascend.make_block_ptr %[[BASE]], [%[[SIZE]]], [%[[STRIDE]]], [%[[NEXT]]] {order = array<i32: 0>} : <tensor<32xf16>>
+// CHECK:         %[[CUR_ZERO:[^ ,:]+]] = arith.constant 0 : index
+// CHECK:         %[[CUR_LOW:[^ ,:]+]] = arith.constant -32 : index
+// CHECK:         %[[CUR_CLAMP:[^ ,:]+]] = arith.maxsi %[[NEXT]], %[[CUR_LOW]] : index
+// CHECK:         %[[CUR_R:[^ ,:]+]] = arith.minsi %[[CUR_CLAMP]], %[[CUR_ZERO]] : index
+// CHECK:         %[[CUR_OFFSET:[^ ,:]+]] = arith.index_cast %[[CUR_R]] : index to i32
+// CHECK:         %[[CUR_SHIFT:[^ ,:]+]] = arith.subi %[[NEXT]], %[[CUR_R]] : index
+// CHECK:         %[[CUR_DISP:[^ ,:]+]] = arith.index_cast %[[CUR_SHIFT]] : index to i64
+// CHECK:         %[[CUR_POS:[^ ,:]+]] = arith.maxsi %[[NEXT]], %[[CUR_ZERO]] : index
+// CHECK:         %[[CUR_EXTENT:[^ ,:]+]] = arith.constant 128 : index
+// CHECK:         %[[CUR_LEFT:[^ ,:]+]] = arith.subi %[[CUR_EXTENT]], %[[CUR_POS]] : index
+// CHECK:         %[[CUR_NONNEG:[^ ,:]+]] = arith.maxsi %[[CUR_LEFT]], %[[CUR_ZERO]] : index
+// CHECK:         %[[CUR_BLOCK:[^ ,:]+]] = arith.constant 32 : index
+// CHECK:         %[[CUR_REMAINING:[^ ,:]+]] = arith.minsi %[[CUR_NONNEG]], %[[CUR_BLOCK]] : index
+// CHECK:         %[[CUR_SHAPE:[^ ,:]+]] = arith.index_cast %[[CUR_REMAINING]] : index to i64
+// CHECK:         %[[CUR_ADJUSTED:[^ ,:]+]] = tt.addptr %[[BASE]], %[[CUR_DISP]] : !tt.ptr<f16>, i64
+// CHECK:         %[[CURRENT:[^ ,:]+]] = tt.make_tensor_ptr %[[CUR_ADJUSTED]], [%[[CUR_SHAPE]]], [%[[STRIDE]]], [%[[CUR_OFFSET]]] {order = array<i32: 0>} : <tensor<32xf16>>
 // CHECK:         scf.yield %[[NEXT_I]], %[[NEXT]] : i32, index
 // CHECK:       }
-// CHECK:       %[[PTR:[^ ,:]+]] = ascend.make_block_ptr %[[BASE]], [%[[SIZE]]], [%[[STRIDE]]], [%[[WHILE]]#1] {order = array<i32: 0>} : <tensor<32xf16>>
+// CHECK:       %[[ZERO:[^ ,:]+]] = arith.constant 0 : index
+// CHECK:       %[[LOW:[^ ,:]+]] = arith.constant -32 : index
+// CHECK:       %[[CLAMP:[^ ,:]+]] = arith.maxsi %[[WHILE]]#1, %[[LOW]] : index
+// CHECK:       %[[R:[^ ,:]+]] = arith.minsi %[[CLAMP]], %[[ZERO]] : index
+// CHECK:       %[[OFFSET:[^ ,:]+]] = arith.index_cast %[[R]] : index to i32
+// CHECK:       %[[SHIFT:[^ ,:]+]] = arith.subi %[[WHILE]]#1, %[[R]] : index
+// CHECK:       %[[DISP:[^ ,:]+]] = arith.index_cast %[[SHIFT]] : index to i64
+// CHECK:       %[[POS:[^ ,:]+]] = arith.maxsi %[[WHILE]]#1, %[[ZERO]] : index
+// CHECK:       %[[EXTENT:[^ ,:]+]] = arith.constant 128 : index
+// CHECK:       %[[LEFT:[^ ,:]+]] = arith.subi %[[EXTENT]], %[[POS]] : index
+// CHECK:       %[[NONNEG:[^ ,:]+]] = arith.maxsi %[[LEFT]], %[[ZERO]] : index
+// CHECK:       %[[BLOCK:[^ ,:]+]] = arith.constant 32 : index
+// CHECK:       %[[REMAINING:[^ ,:]+]] = arith.minsi %[[NONNEG]], %[[BLOCK]] : index
+// CHECK:       %[[SHAPE:[^ ,:]+]] = arith.index_cast %[[REMAINING]] : index to i64
+// CHECK:       %[[ADJUSTED:[^ ,:]+]] = tt.addptr %[[BASE]], %[[DISP]] : !tt.ptr<f16>, i64
+// CHECK:       %[[PTR:[^ ,:]+]] = tt.make_tensor_ptr %[[ADJUSTED]], [%[[SHAPE]]], [%[[STRIDE]]], [%[[OFFSET]]] {order = array<i32: 0>} : <tensor<32xf16>>
 // CHECK:       tt.return %[[PTR]] : !tt.ptr<tensor<32xf16>>
 
 // -----
@@ -578,6 +741,7 @@ module {
 // CHECK:       %[[LB:[^ ,:]+]] = arith.constant 0 : index
 // CHECK:       %[[UB:[^ ,:]+]] = arith.constant 4 : index
 // CHECK:       %[[STEP:[^ ,:]+]] = arith.constant 1 : index
+// CHECK:       %[[INITIAL_PTR:[^ ,:]+]] = tt.make_tensor_ptr %[[BASE]], [%[[SIZE]]], [%[[STRIDE]]], [%[[C0]]] {order = array<i32: 0>} : <tensor<32xf16>>
 // CHECK:       %[[INIT:[^ ,:]+]] = arith.index_cast %[[C0]] : i32 to index
 // CHECK:       %[[FOR:[^ ,:]+]] = scf.for %[[IV:[^ ,:]+]] = %[[LB]] to %[[UB]] step %[[STEP]] iter_args(%[[OFF:[^ ,:]+]] = %[[INIT]]) -> (index) {
 // CHECK:         %[[SELECTED:[^ ,:]+]] = scf.if %[[COND]] -> (index) {
@@ -593,7 +757,14 @@ module {
 // CHECK:         %[[NEXT:[^ ,:]+]] = arith.addi %[[SELECTED]], %[[NEXT_DELTA]] : index
 // CHECK:         scf.yield %[[NEXT]] : index
 // CHECK:       }
-// CHECK:       %[[PTR:[^ ,:]+]] = ascend.make_block_ptr %[[BASE]], [%[[SIZE]]], [%[[STRIDE]]], [%[[FOR]]] {order = array<i32: 0>} : <tensor<32xf16>>
+// CHECK:       %[[CLAMP:[^ ,:]+]] = arith.maxsi %[[FOR]], %{{[^ ,:]+}} : index
+// CHECK:       %[[R:[^ ,:]+]] = arith.minsi %[[CLAMP]], %{{[^ ,:]+}} : index
+// CHECK:       %[[OFFSET:[^ ,:]+]] = arith.index_cast %[[R]] : index to i32
+// CHECK:       %[[SHIFT:[^ ,:]+]] = arith.subi %[[FOR]], %[[R]] : index
+// CHECK:       %[[DISP:[^ ,:]+]] = arith.index_cast %[[SHIFT]] : index to i64
+// CHECK:       %[[SHAPE:[^ ,:]+]] = arith.index_cast %{{[^ ,:]+}} : index to i64
+// CHECK:       %[[ADJUSTED:[^ ,:]+]] = tt.addptr %[[BASE]], %[[DISP]] : !tt.ptr<f16>, i64
+// CHECK:       %[[PTR:[^ ,:]+]] = tt.make_tensor_ptr %[[ADJUSTED]], [%[[SHAPE]]], [%[[STRIDE]]], [%[[OFFSET]]] {order = array<i32: 0>} : <tensor<32xf16>>
 // CHECK:       tt.return %[[PTR]] : !tt.ptr<tensor<32xf16>>
 
 // -----
@@ -636,6 +807,7 @@ module {
 // CHECK:       %[[C3:[^ ,:]+]] = arith.constant 3 : i32
 // CHECK:       %[[STRIDE:[^ ,:]+]] = arith.constant 1 : i64
 // CHECK:       %[[SIZE:[^ ,:]+]] = arith.constant 32 : i64
+// CHECK:       %[[INITIAL_PTR:[^ ,:]+]] = tt.make_tensor_ptr %[[BASE]], [%[[SIZE]]], [%[[STRIDE]]], [%[[C0]]] {order = array<i32: 0>} : <tensor<32xf16>>
 // CHECK:       %[[INIT:[^ ,:]+]] = arith.index_cast %[[C0]] : i32 to index
 // CHECK:       %[[WHILE:[^ ,:]+]]:2 = scf.while (%[[I:[^ ,:]+]] = %[[C0]], %[[BEFORE:[^ ,:]+]] = %[[INIT]]) : (i32, index) -> (i32, index) {
 // CHECK:         %[[TEST:[^ ,:]+]] = arith.cmpi slt, %[[I]], %[[N]] : i32
@@ -654,11 +826,25 @@ module {
 // CHECK:         }
 // CHECK:         %[[NEXT_DELTA:[^ ,:]+]] = arith.index_cast %[[C2]] : i32 to index
 // CHECK:         %[[NEXT:[^ ,:]+]] = arith.addi %[[SELECTED]], %[[NEXT_DELTA]] : index
-// CHECK:         %[[CURRENT:[^ ,:]+]] = ascend.make_block_ptr %[[BASE]], [%[[SIZE]]], [%[[STRIDE]]], [%[[NEXT]]] {order = array<i32: 0>} : <tensor<32xf16>>
+// CHECK:         %[[CUR_CLAMP:[^ ,:]+]] = arith.maxsi %[[NEXT]], %{{[^ ,:]+}} : index
+// CHECK:         %[[CUR_R:[^ ,:]+]] = arith.minsi %[[CUR_CLAMP]], %{{[^ ,:]+}} : index
+// CHECK:         %[[CUR_OFFSET:[^ ,:]+]] = arith.index_cast %[[CUR_R]] : index to i32
+// CHECK:         %[[CUR_SHIFT:[^ ,:]+]] = arith.subi %[[NEXT]], %[[CUR_R]] : index
+// CHECK:         %[[CUR_DISP:[^ ,:]+]] = arith.index_cast %[[CUR_SHIFT]] : index to i64
+// CHECK:         %[[CUR_SHAPE:[^ ,:]+]] = arith.index_cast %{{[^ ,:]+}} : index to i64
+// CHECK:         %[[CUR_ADJUSTED:[^ ,:]+]] = tt.addptr %[[BASE]], %[[CUR_DISP]] : !tt.ptr<f16>, i64
+// CHECK:         %[[CURRENT:[^ ,:]+]] = tt.make_tensor_ptr %[[CUR_ADJUSTED]], [%[[CUR_SHAPE]]], [%[[STRIDE]]], [%[[CUR_OFFSET]]] {order = array<i32: 0>} : <tensor<32xf16>>
 // CHECK:         %[[NEXT_I:[^ ,:]+]] = arith.addi %[[ITER]], %[[C1]] : i32
 // CHECK:         scf.yield %[[NEXT_I]], %[[NEXT]] : i32, index
 // CHECK:       }
-// CHECK:       %[[PTR:[^ ,:]+]] = ascend.make_block_ptr %[[BASE]], [%[[SIZE]]], [%[[STRIDE]]], [%[[WHILE]]#1] {order = array<i32: 0>} : <tensor<32xf16>>
+// CHECK:       %[[CLAMP:[^ ,:]+]] = arith.maxsi %[[WHILE]]#1, %{{[^ ,:]+}} : index
+// CHECK:       %[[R:[^ ,:]+]] = arith.minsi %[[CLAMP]], %{{[^ ,:]+}} : index
+// CHECK:       %[[OFFSET:[^ ,:]+]] = arith.index_cast %[[R]] : index to i32
+// CHECK:       %[[SHIFT:[^ ,:]+]] = arith.subi %[[WHILE]]#1, %[[R]] : index
+// CHECK:       %[[DISP:[^ ,:]+]] = arith.index_cast %[[SHIFT]] : index to i64
+// CHECK:       %[[SHAPE:[^ ,:]+]] = arith.index_cast %{{[^ ,:]+}} : index to i64
+// CHECK:       %[[ADJUSTED:[^ ,:]+]] = tt.addptr %[[BASE]], %[[DISP]] : !tt.ptr<f16>, i64
+// CHECK:       %[[PTR:[^ ,:]+]] = tt.make_tensor_ptr %[[ADJUSTED]], [%[[SHAPE]]], [%[[STRIDE]]], [%[[OFFSET]]] {order = array<i32: 0>} : <tensor<32xf16>>
 // CHECK:       tt.return %[[PTR]] : !tt.ptr<tensor<32xf16>>
 
 // -----
@@ -763,6 +949,7 @@ module {
 // CHECK:       %[[LB:[^ ,:]+]] = arith.constant 0 : index
 // CHECK:       %[[UB:[^ ,:]+]] = arith.constant 4 : index
 // CHECK:       %[[STEP:[^ ,:]+]] = arith.constant 1 : index
+// CHECK:       %[[INITIAL_PTR:[^ ,:]+]] = tt.make_tensor_ptr %[[BASE]], [%[[SIZE]]], [%[[STRIDE]]], [%[[C0]]] {order = array<i32: 0>} : <tensor<32xf16>>
 // CHECK:       %[[INIT:[^ ,:]+]] = arith.index_cast %[[C0]] : i32 to index
 // CHECK:       %[[FOR:[^ ,:]+]]:2 = scf.for %[[IV:[^ ,:]+]] = %[[LB]] to %[[UB]] step %[[STEP]] iter_args(%[[OFF:[^ ,:]+]] = %[[INIT]], %[[ACC:[^ ,:]+]] = %{{.*}}) -> (index, tensor<32xf16>) {
 // CHECK:         %[[SELECTED:[^ ,:]+]] = scf.if %[[COND]] -> (index) {
@@ -776,7 +963,14 @@ module {
 // CHECK:         }
 // CHECK:         %[[NEXT_DELTA:[^ ,:]+]] = arith.index_cast %[[C2]] : i32 to index
 // CHECK:         %[[NEXT:[^ ,:]+]] = arith.addi %[[SELECTED]], %[[NEXT_DELTA]] : index
-// CHECK:         %[[LOAD_PTR:[^ ,:]+]] = ascend.make_block_ptr %[[BASE]], [%[[SIZE]]], [%[[STRIDE]]], [%[[NEXT]]] {order = array<i32: 0>} : <tensor<32xf16>>
+// CHECK:         %[[CLAMP:[^ ,:]+]] = arith.maxsi %[[NEXT]], %{{[^ ,:]+}} : index
+// CHECK:         %[[R:[^ ,:]+]] = arith.minsi %[[CLAMP]], %{{[^ ,:]+}} : index
+// CHECK:         %[[OFFSET:[^ ,:]+]] = arith.index_cast %[[R]] : index to i32
+// CHECK:         %[[SHIFT:[^ ,:]+]] = arith.subi %[[NEXT]], %[[R]] : index
+// CHECK:         %[[DISP:[^ ,:]+]] = arith.index_cast %[[SHIFT]] : index to i64
+// CHECK:         %[[SHAPE:[^ ,:]+]] = arith.index_cast %{{[^ ,:]+}} : index to i64
+// CHECK:         %[[ADJUSTED:[^ ,:]+]] = tt.addptr %[[BASE]], %[[DISP]] : !tt.ptr<f16>, i64
+// CHECK:         %[[LOAD_PTR:[^ ,:]+]] = tt.make_tensor_ptr %[[ADJUSTED]], [%[[SHAPE]]], [%[[STRIDE]]], [%[[OFFSET]]] {order = array<i32: 0>} : <tensor<32xf16>>
 // CHECK:         %[[LOADED:[^ ,:]+]] = tt.load %[[LOAD_PTR]] : !tt.ptr<tensor<32xf16>>
 // CHECK:         scf.yield %[[NEXT]], %[[LOADED]] : index, tensor<32xf16>
 // CHECK:       }
@@ -841,6 +1035,7 @@ module {
 // CHECK:       %[[LB:[^ ,:]+]] = arith.constant 0 : index
 // CHECK:       %[[UB:[^ ,:]+]] = arith.constant 4 : index
 // CHECK:       %[[STEP:[^ ,:]+]] = arith.constant 1 : index
+// CHECK:       %[[INITIAL_PTR:[^ ,:]+]] = tt.make_tensor_ptr %[[BASE]], [%[[SIZE]]], [%[[STRIDE]]], [%[[C0]]] {order = array<i32: 0>} : <tensor<16xf32>>
 // CHECK:       %[[INIT:[^ ,:]+]] = arith.index_cast %[[C0]] : i32 to index
 // CHECK:       %[[FOR:[^ ,:]+]]:2 = scf.for %[[IV:[^ ,:]+]] = %[[LB]] to %[[UB]] step %[[STEP]] iter_args(%[[OFF:[^ ,:]+]] = %[[INIT]], %[[ACC:[^ ,:]+]] = %{{.*}}) -> (index, tensor<16xf32>) {
 // CHECK:         %[[SELECTED:[^ ,:]+]] = scf.if %[[COND]] -> (index) {
@@ -872,7 +1067,14 @@ module {
 // CHECK:         }
 // CHECK:         %[[NEXT_DELTA:[^ ,:]+]] = arith.index_cast %[[C1]] : i32 to index
 // CHECK:         %[[NEXT:[^ ,:]+]] = arith.addi %[[SELECTED]], %[[NEXT_DELTA]] : index
-// CHECK:         %[[LOAD_PTR:[^ ,:]+]] = ascend.make_block_ptr %[[BASE]], [%[[SIZE]]], [%[[STRIDE]]], [%[[NEXT]]] {order = array<i32: 0>} : <tensor<16xf32>>
+// CHECK:         %[[CLAMP:[^ ,:]+]] = arith.maxsi %[[NEXT]], %{{[^ ,:]+}} : index
+// CHECK:         %[[R:[^ ,:]+]] = arith.minsi %[[CLAMP]], %{{[^ ,:]+}} : index
+// CHECK:         %[[OFFSET:[^ ,:]+]] = arith.index_cast %[[R]] : index to i32
+// CHECK:         %[[SHIFT:[^ ,:]+]] = arith.subi %[[NEXT]], %[[R]] : index
+// CHECK:         %[[DISP:[^ ,:]+]] = arith.index_cast %[[SHIFT]] : index to i64
+// CHECK:         %[[SHAPE:[^ ,:]+]] = arith.index_cast %{{[^ ,:]+}} : index to i64
+// CHECK:         %[[ADJUSTED:[^ ,:]+]] = tt.addptr %[[BASE]], %[[DISP]] : !tt.ptr<f32>, i64
+// CHECK:         %[[LOAD_PTR:[^ ,:]+]] = tt.make_tensor_ptr %[[ADJUSTED]], [%[[SHAPE]]], [%[[STRIDE]]], [%[[OFFSET]]] {order = array<i32: 0>} : <tensor<16xf32>>
 // CHECK:         %[[LOADED:[^ ,:]+]] = tt.load %[[LOAD_PTR]] : !tt.ptr<tensor<16xf32>>
 // CHECK:         scf.yield %[[NEXT]], %[[LOADED]] : index, tensor<16xf32>
 // CHECK:       }
@@ -1007,14 +1209,14 @@ module {
 // CHECK:       %[[C0:[^ ,:]+]] = arith.constant 0 : i32
 // CHECK:       %[[STRIDE:[^ ,:]+]] = arith.constant 1 : i64
 // CHECK:       %[[SHAPE:[^ ,:]+]] = scf.if %[[COND]] -> (i64) {
+// CHECK:         %[[THEN_PTR:[^ ,:]+]] = tt.make_tensor_ptr %[[BASE]], [%[[THEN_SHAPE]]], [%[[STRIDE]]], [%[[C0]]] {order = array<i32: 0>} : <tensor<16xf32>>
 // CHECK:         scf.yield %[[THEN_SHAPE]] : i64
 // CHECK:       } else {
+// CHECK:         %[[ELSE_PTR:[^ ,:]+]] = tt.make_tensor_ptr %[[BASE]], [%[[ELSE_SHAPE]]], [%[[STRIDE]]], [%[[C0]]] {order = array<i32: 0>} : <tensor<16xf32>>
 // CHECK:         scf.yield %[[ELSE_SHAPE]] : i64
 // CHECK:       }
 // CHECK-NOT:   tt.int_to_ptr %[[BASE_ADDRESS]]
-// CHECK:       %[[OFF:[^ ,:]+]] = arith.index_cast %[[C0]] : i32 to index
-// CHECK-NOT:   tt.int_to_ptr %[[BASE_ADDRESS]]
-// CHECK:       %[[PTR:[^ ,:]+]] = ascend.make_block_ptr %[[BASE]], [%[[SHAPE]]], [%[[STRIDE]]], [%[[OFF]]] {order = array<i32: 0>} : <tensor<16xf32>>
+// CHECK:       %[[PTR:[^ ,:]+]] = tt.make_tensor_ptr %[[BASE]], [%[[SHAPE]]], [%[[STRIDE]]], [%[[C0]]] {order = array<i32: 0>} : <tensor<16xf32>>
 // CHECK:       tt.return %[[PTR]] : !tt.ptr<tensor<16xf32>>
 
 // -----
@@ -1050,6 +1252,7 @@ module {
 // CHECK:       %[[C2:[^ ,:]+]] = arith.constant 2 : i32
 // CHECK:       %[[STRIDE:[^ ,:]+]] = arith.constant 1 : i64
 // CHECK:       %[[SIZE:[^ ,:]+]] = arith.constant 16 : i64
+// CHECK:       %[[INITIAL_PTR:[^ ,:]+]] = tt.make_tensor_ptr %[[BASE]], [%[[SIZE]]], [%[[STRIDE]]], [%[[C0]]] {order = array<i32: 0>} : <tensor<16xf32>>
 // CHECK:       %[[SELECTED:[^ ,:]+]] = scf.if %[[COND]] -> (index) {
 // CHECK:         %[[THEN_INIT:[^ ,:]+]] = arith.index_cast %[[C0]] : i32 to index
 // CHECK:         %[[THEN_DELTA:[^ ,:]+]] = arith.index_cast %[[C1]] : i32 to index
@@ -1064,7 +1267,14 @@ module {
 // CHECK:       scf.if %[[OUTER]] {
 // CHECK-NEXT:  } else {
 // CHECK-NEXT:  }
-// CHECK:       %[[PTR:[^ ,:]+]] = ascend.make_block_ptr %[[BASE]], [%[[SIZE]]], [%[[STRIDE]]], [%[[SELECTED]]] {order = array<i32: 0>} : <tensor<16xf32>>
+// CHECK:       %[[CLAMP:[^ ,:]+]] = arith.maxsi %[[SELECTED]], %{{[^ ,:]+}} : index
+// CHECK:       %[[R:[^ ,:]+]] = arith.minsi %[[CLAMP]], %{{[^ ,:]+}} : index
+// CHECK:       %[[OFFSET:[^ ,:]+]] = arith.index_cast %[[R]] : index to i32
+// CHECK:       %[[SHIFT:[^ ,:]+]] = arith.subi %[[SELECTED]], %[[R]] : index
+// CHECK:       %[[DISP:[^ ,:]+]] = arith.index_cast %[[SHIFT]] : index to i64
+// CHECK:       %[[SHAPE:[^ ,:]+]] = arith.index_cast %{{[^ ,:]+}} : index to i64
+// CHECK:       %[[ADJUSTED:[^ ,:]+]] = tt.addptr %[[BASE]], %[[DISP]] : !tt.ptr<f32>, i64
+// CHECK:       %[[PTR:[^ ,:]+]] = tt.make_tensor_ptr %[[ADJUSTED]], [%[[SHAPE]]], [%[[STRIDE]]], [%[[OFFSET]]] {order = array<i32: 0>} : <tensor<16xf32>>
 // CHECK:       tt.return %[[PTR]] : !tt.ptr<tensor<16xf32>>
 
 // -----
@@ -1100,6 +1310,7 @@ module {
 // CHECK:       %[[C2:[^ ,:]+]] = arith.constant 2 : i32
 // CHECK:       %[[STRIDE:[^ ,:]+]] = arith.constant 1 : i64
 // CHECK:       %[[SIZE:[^ ,:]+]] = arith.constant 16 : i64
+// CHECK:       %[[INITIAL_PTR:[^ ,:]+]] = tt.make_tensor_ptr %[[BASE]], [%[[SIZE]]], [%[[STRIDE]]], [%[[C0]]] {order = array<i32: 0>} : <tensor<16xf16>>
 // CHECK:       %[[IF:[^ ,:]+]]:2 = scf.if %[[COND]] -> (index, index) {
 // CHECK:         %[[THEN_ZERO:[^ ,:]+]] = arith.index_cast %[[C0]] : i32 to index
 // CHECK:         %[[THEN_BLOCK_DELTA:[^ ,:]+]] = arith.index_cast %[[C1]] : i32 to index
@@ -1117,7 +1328,14 @@ module {
 // CHECK:       %[[TENSOR_WIDE:[^ ,:]+]] = arith.index_cast %[[IF]]#1 : index to i64
 // CHECK:       %[[TENSOR_SPLAT:[^ ,:]+]] = tt.splat %[[TENSOR_WIDE]] : i64 -> tensor<4xi64>
 // CHECK:       %[[TENSOR:[^ ,:]+]] = tt.addptr %[[TENSOR_BASE]], %[[TENSOR_SPLAT]] : tensor<4x!tt.ptr<f32>>, tensor<4xi64>
-// CHECK:       %[[BLOCK:[^ ,:]+]] = ascend.make_block_ptr %[[BASE]], [%[[SIZE]]], [%[[STRIDE]]], [%[[IF]]#0] {order = array<i32: 0>} : <tensor<16xf16>>
+// CHECK:       %[[CLAMP:[^ ,:]+]] = arith.maxsi %[[IF]]#0, %{{[^ ,:]+}} : index
+// CHECK:       %[[R:[^ ,:]+]] = arith.minsi %[[CLAMP]], %{{[^ ,:]+}} : index
+// CHECK:       %[[OFFSET:[^ ,:]+]] = arith.index_cast %[[R]] : index to i32
+// CHECK:       %[[SHIFT:[^ ,:]+]] = arith.subi %[[IF]]#0, %[[R]] : index
+// CHECK:       %[[DISP:[^ ,:]+]] = arith.index_cast %[[SHIFT]] : index to i64
+// CHECK:       %[[SHAPE:[^ ,:]+]] = arith.index_cast %{{[^ ,:]+}} : index to i64
+// CHECK:       %[[ADJUSTED:[^ ,:]+]] = tt.addptr %[[BASE]], %[[DISP]] : !tt.ptr<f16>, i64
+// CHECK:       %[[BLOCK:[^ ,:]+]] = tt.make_tensor_ptr %[[ADJUSTED]], [%[[SHAPE]]], [%[[STRIDE]]], [%[[OFFSET]]] {order = array<i32: 0>} : <tensor<16xf16>>
 // CHECK:       tt.return %[[BLOCK]], %[[TENSOR]] : !tt.ptr<tensor<16xf16>>, tensor<4x!tt.ptr<f32>>
 
 // -----
@@ -1153,6 +1371,7 @@ module {
 // CHECK:       %[[LB:[^ ,:]+]] = arith.constant 0 : index
 // CHECK:       %[[UB:[^ ,:]+]] = arith.constant 4 : index
 // CHECK:       %[[STEP:[^ ,:]+]] = arith.constant 1 : index
+// CHECK:       %[[INITIAL_PTR:[^ ,:]+]] = tt.make_tensor_ptr %[[BASE]], [%[[SIZE]]], [%[[STRIDE]]], [%[[C0]]] {order = array<i32: 0>} : <tensor<16xf16>>
 // CHECK:       scf.if %[[COND]] {
 // CHECK:         %[[INIT:[^ ,:]+]] = arith.index_cast %[[C0]] : i32 to index
 // CHECK:         %[[FOR:[^ ,:]+]] = scf.for %[[IV:[^ ,:]+]] = %[[LB]] to %[[UB]] step %[[STEP]] iter_args(%[[OFF:[^ ,:]+]] = %[[INIT]]) -> (index) {
@@ -1160,7 +1379,14 @@ module {
 // CHECK:           %[[NEXT:[^ ,:]+]] = arith.addi %[[OFF]], %[[NEXT_DELTA]] : index
 // CHECK:           scf.yield %[[NEXT]] : index
 // CHECK:         }
-// CHECK:         %[[PTR:[^ ,:]+]] = ascend.make_block_ptr %[[BASE]], [%[[SIZE]]], [%[[STRIDE]]], [%[[FOR]]] {order = array<i32: 0>} : <tensor<16xf16>>
+// CHECK:         %[[CLAMP:[^ ,:]+]] = arith.maxsi %[[FOR]], %{{[^ ,:]+}} : index
+// CHECK:         %[[R:[^ ,:]+]] = arith.minsi %[[CLAMP]], %{{[^ ,:]+}} : index
+// CHECK:         %[[OFFSET:[^ ,:]+]] = arith.index_cast %[[R]] : index to i32
+// CHECK:         %[[SHIFT:[^ ,:]+]] = arith.subi %[[FOR]], %[[R]] : index
+// CHECK:         %[[DISP:[^ ,:]+]] = arith.index_cast %[[SHIFT]] : index to i64
+// CHECK:         %[[SHAPE:[^ ,:]+]] = arith.index_cast %{{[^ ,:]+}} : index to i64
+// CHECK:         %[[ADJUSTED:[^ ,:]+]] = tt.addptr %[[BASE]], %[[DISP]] : !tt.ptr<f16>, i64
+// CHECK:         %[[PTR:[^ ,:]+]] = tt.make_tensor_ptr %[[ADJUSTED]], [%[[SHAPE]]], [%[[STRIDE]]], [%[[OFFSET]]] {order = array<i32: 0>} : <tensor<16xf16>>
 // CHECK:         tt.load %[[PTR]] : !tt.ptr<tensor<16xf16>>
 // CHECK:       }
 

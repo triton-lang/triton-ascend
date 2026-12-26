@@ -22,7 +22,11 @@
 
 #include "BlockPtrDecompose.h"
 #include "TritonControlFlowOpt/BlockPtrDecompose.h"
-#include "TritonMemoryAccess/Utils/BlockPointer.h"
+#include "TritonControlFlowOpt/CFGStructuring.h"
+#include "ascend/include/TritonToLinalg/FunctionConverter.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "llvm/ADT/SmallBitVector.h"
+#include "llvm/Support/MathExtras.h"
 
 #include "ControlFlowRewrite.h"
 #include "Utils/Utils.h"
@@ -116,12 +120,74 @@ getAllComponentIndices(const AnalyzedValue &value) {
   return indices;
 }
 
+// The native op accepts i32, but the sum of advances need not fit.
+// Keep just the leading padding in the tile coordinate r in [-B, 0].
+// Moving x-r into the base preserves every lane address. For 0 <= j < B,
+// 0 <= r+j < remaining iff 0 <= x+j < parent, even for empty tiles.
+// Only the native view is clipped. Subsequent advances use the full fields.
+static Value materializeCoordinate(Value x, int64_t extent, Value stride,
+                                   Value &shape, Value &displacement,
+                                   OpBuilder &builder, Location loc) {
+  if (x.getType().isInteger(32))
+    return x;
+  if (auto cast = x.getDefiningOp<arith::IndexCastOp>();
+      cast && cast.getIn().getType().isInteger(32))
+    return cast.getIn();
+  if (auto c = getConstantIntValue(x); c && llvm::isInt<32>(*c))
+    return builder.create<arith::ConstantIntOp>(loc, *c, 32);
+  if (extent <= 0 || !llvm::isInt<32>(extent))
+    return nullptr;
+
+  auto index = [&](int64_t n) -> Value {
+    return builder.create<arith::ConstantIndexOp>(loc, n);
+  };
+  auto asI64 = [&](Value v) {
+    return builder.createOrFold<arith::IndexCastOp>(loc, builder.getI64Type(),
+                                                    v);
+  };
+  Value zero = index(0);
+  Value r = builder.createOrFold<arith::MaxSIOp>(loc, x, index(-extent));
+  r = builder.createOrFold<arith::MinSIOp>(loc, r, zero);
+  Value coordinate =
+      builder.createOrFold<arith::IndexCastOp>(loc, builder.getI32Type(), r);
+  Value shift = builder.createOrFold<arith::SubIOp>(loc, x, r);
+  Value term = builder.createOrFold<arith::MulIOp>(loc, asI64(shift), stride);
+  displacement =
+      displacement
+          ? builder.createOrFold<arith::AddIOp>(loc, displacement, term)
+          : term;
+
+  Value start = builder.createOrFold<arith::MaxSIOp>(loc, x, zero);
+  Value parent = builder.createOrFold<arith::IndexCastOp>(
+      loc, builder.getIndexType(), shape);
+  Value remaining = builder.createOrFold<arith::SubIOp>(loc, parent, start);
+  remaining = builder.createOrFold<arith::MaxSIOp>(loc, remaining, zero);
+  remaining =
+      builder.createOrFold<arith::MinSIOp>(loc, remaining, index(extent));
+  shape = asI64(remaining);
+  return coordinate;
+}
+
 class BlockPtrPolicy final : public ControlFlowRewritePolicy {
   StringRef targetOpName;
+  // All incoming values of an SCF slot need the same field types. Only axes
+  // subject to advance can outgrow their original signed i32 coordinates.
+  DenseMap<std::pair<Operation *, Type>, llvm::SmallBitVector> advancedAxes;
+  DenseMap<Value, DecomposedValue> &wideDescriptors;
 
 public:
-  explicit BlockPtrPolicy(StringRef targetOpName = {})
-      : targetOpName(targetOpName) {}
+  BlockPtrPolicy(ModuleOp module, StringRef targetOpName,
+                 DenseMap<Value, DecomposedValue> &wideDescriptors)
+      : targetOpName(targetOpName), wideDescriptors(wideDescriptors) {
+    module.walk([&](triton::AdvanceOp advance) {
+      auto &axes = advancedAxes[{advance->getParentOfType<triton::FuncOp>(),
+                                 advance.getType()}];
+      axes.resize(advance.getOffsets().size());
+      for (auto [axis, delta] : llvm::enumerate(advance.getOffsets()))
+        if (!isConstantZeroInteger(delta))
+          axes.set(axis);
+    });
+  }
 
   bool isTargetOp(Operation *op) const {
     return op && op->getName().getStringRef() == targetOpName;
@@ -145,12 +211,12 @@ public:
       return *known;
     }
 
-    if (auto makePtr = triton::ptr::BlockPointerOperands::get(value)) {
+    if (auto makePtr = value.getDefiningOp<triton::MakeTensorPtrOp>()) {
       // make_tensor_ptr exposes the complete descriptor directly. Record only
       // types and symbolic identities here; this phase must not create IR.
       AnalyzedValue result;
       result.originalType = value.getType();
-      Value base = makePtr->base;
+      Value base = makePtr.getBase();
       result.components.push_back(
           {IntegerType::get(value.getContext(), 64),
            ComponentIdentity::fromValue(base, kBaseComponent)});
@@ -162,15 +228,18 @@ public:
                ComponentIdentity::fromValue(component, componentIndex++)});
         }
       };
-      appendComponents(makePtr->shape);
-      appendComponents(makePtr->strides);
-      // Each tt.advance operand is i32, but the effective coordinate is
-      // an index. Widen every transferred slot, including nested boundaries.
-      for (Value offset : makePtr->offsets)
+      appendComponents(makePtr.getShape());
+      appendComponents(makePtr.getStrides());
+      auto axes = advancedAxes.find(
+          {makePtr->getParentOfType<triton::FuncOp>(), value.getType()});
+      for (auto [axis, offset] : llvm::enumerate(makePtr.getOffsets())) {
+        Type type = offset.getType();
+        if (axes != advancedAxes.end() && axes->second.test(axis))
+          type = IndexType::get(value.getContext());
         result.components.push_back(
-            {IndexType::get(value.getContext()),
-             ComponentIdentity::fromValue(offset, componentIndex++)});
-      result.attributes.push_back(makePtr->order);
+            {type, ComponentIdentity::fromValue(offset, componentIndex++)});
+      }
+      result.attributes.push_back(makePtr.getOrderAttr());
       if (!hasValidLayout(result))
         return failure();
       return result;
@@ -237,21 +306,22 @@ public:
     }
 
     value = context.remap(value);
-    if (auto makePtr = triton::ptr::BlockPointerOperands::get(value)) {
+    if (auto makePtr = value.getDefiningOp<triton::MakeTensorPtrOp>()) {
       // Materialize the concrete counterpart of analyzeValue's descriptor.
       DecomposedValue result;
       result.originalType = value.getType();
-      FailureOr<Value> baseAddress = materializeBaseAddress(
-          makePtr->base, makePtr->make->getLoc(), builder);
+      FailureOr<Value> baseAddress =
+          materializeBaseAddress(makePtr.getBase(), makePtr.getLoc(), builder);
       if (failed(baseAddress))
         return failure();
       result.components.push_back(*baseAddress);
-      result.components.append(makePtr->shape.begin(), makePtr->shape.end());
-      result.components.append(makePtr->strides.begin(),
-                               makePtr->strides.end());
-      result.components.append(makePtr->offsets.begin(),
-                               makePtr->offsets.end());
-      result.attributes.push_back(makePtr->order);
+      result.components.append(makePtr.getShape().begin(),
+                               makePtr.getShape().end());
+      result.components.append(makePtr.getStrides().begin(),
+                               makePtr.getStrides().end());
+      result.components.append(makePtr.getOffsets().begin(),
+                               makePtr.getOffsets().end());
+      result.attributes.push_back(makePtr.getOrderAttr());
       if (!hasValidLayout(result))
         return failure();
       return result;
@@ -333,15 +403,29 @@ public:
       base = builder.create<triton::IntToPtrOp>(
           loc, *basePointerType, value.components[kBaseComponent]);
     ValueRange fields(value.components);
-    auto shape = fields.slice(getShapeStart(), rank);
+    SmallVector<Value> shape(fields.slice(getShapeStart(), rank));
     auto strides = fields.slice(getStrideStart(rank), rank);
     auto offsets = fields.slice(getOffsetStart(rank), rank);
+    auto tile = cast<RankedTensorType>(
+        cast<triton::PointerType>(value.originalType).getPointeeType());
     SmallVector<Value> coordinates;
-    for (Value v : offsets)
-      coordinates.push_back(
-          *castIntegerLike(builder, loc, v, builder.getIndexType()));
-    return builder.create<ascend::MakeBlockPtrOp>(
+    Value displacement;
+    for (auto [axis, x] : llvm::enumerate(offsets)) {
+      Value coordinate =
+          materializeCoordinate(x, tile.getDimSize(axis), strides[axis],
+                                shape[axis], displacement, builder, loc);
+      if (!coordinate)
+        return nullptr;
+      coordinates.push_back(coordinate);
+    }
+    if (displacement)
+      base = builder.create<triton::AddPtrOp>(loc, base.getType(), base,
+                                              displacement);
+    Value pointer = builder.create<triton::MakeTensorPtrOp>(
         loc, value.originalType, base, shape, strides, coordinates, order);
+    if (displacement)
+      wideDescriptors.try_emplace(pointer, value);
+    return pointer;
   }
 };
 
@@ -349,30 +433,45 @@ public:
 
 namespace mlir::triton::controlflow {
 
-LogicalResult runBlockPtrDecompose(ModuleOp module) {
-  // Analyze the complete ordered descriptor for every BlockPtr that crosses a
-  // supported SCF boundary, carry only changing components, and rebuild the
-  // pointer at each use site.
-  BlockPtrPolicy policy;
-  return rewriteControlFlow(module, policy);
-}
+static LogicalResult rewriteBlockPointers(ModuleOp module, StringRef opName) {
+  // The distributed plugin can run before CFO. Expose all subsequent
+  // advances through CFG edges and device calls before projecting a tile.
+  bool hasBlockBranch = false, hasBlockCall = false;
+  auto isBlock = [](Type type) { return succeeded(getRank(type)); };
+  module.walk([&](Operation *op) {
+    if (op->getNumSuccessors() && llvm::any_of(op->getOperandTypes(), isBlock))
+      hasBlockBranch = true;
+    if (isa<triton::CallOp>(op) &&
+        (llvm::any_of(op->getOperandTypes(), isBlock) ||
+         llvm::any_of(op->getResultTypes(), isBlock)))
+      hasBlockCall = true;
+  });
+  if (hasBlockBranch && failed(structureCFG(module)))
+    return failure();
+  if (hasBlockCall && failed(FunctionConverter::inlineDeviceCalls(module)))
+    return failure();
 
-LogicalResult rewriteBlockPtrBaseOps(ModuleOp module, StringRef opName) {
-  BlockPtrPolicy policy(opName);
+  DenseMap<Value, DecomposedValue> wideDescriptors;
+  BlockPtrPolicy policy(module, opName, wideDescriptors);
   if (failed(rewriteControlFlow(module, policy)))
     return failure();
 
-  // Control-flow boundaries now expose their current descriptors. Rewrite
-  // remaining straight-line users in definition order, including advances.
+  // Straight-line advances after a rewritten region still refer to the
+  // original parent, even when the previous tile was entirely out of bounds.
+  if (wideDescriptors.empty() && opName.empty())
+    return success();
   SmallVector<Operation *> ops;
   module.walk<WalkOrder::PreOrder>([&](Operation *op) {
-    if (policy.isTargetOp(op) && policy.matches(op->getResult(0).getType()))
+    if (isa<triton::AdvanceOp>(op) ||
+        (policy.isTargetOp(op) && policy.matches(op->getResult(0).getType())))
       ops.push_back(op);
   });
   IRMapping mapping;
-  llvm::DenseMap<Value, DecomposedValue> values;
-  ControlFlowRewriteContext context(mapping, values);
+  ControlFlowRewriteContext context(mapping, wideDescriptors);
   for (Operation *op : ops) {
+    if (auto advance = dyn_cast<triton::AdvanceOp>(op);
+        advance && !wideDescriptors.contains(advance.getPtr()))
+      continue;
     OpBuilder builder(op);
     auto descriptor =
         policy.decompose(op->getResult(0), context, builder, op->getLoc());
@@ -385,6 +484,14 @@ LogicalResult rewriteBlockPtrBaseOps(ModuleOp module, StringRef opName) {
     op->erase();
   }
   return success();
+}
+
+LogicalResult runBlockPtrDecompose(ModuleOp module) {
+  return rewriteBlockPointers(module, {});
+}
+
+LogicalResult rewriteBlockPtrBaseOps(ModuleOp module, StringRef opName) {
+  return rewriteBlockPointers(module, opName);
 }
 
 } // namespace mlir::triton::controlflow

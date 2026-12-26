@@ -267,7 +267,8 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
 // A pointer selected by control flow retains its effective coordinate.
 // The checked tile uses the same leading displacement in GM and UB.
 // CHECK-LABEL: func.func @scf_descriptor_rebuild_fallback
-// CHECK: %[[ORIGIN:.*]] = {{arith.select|scf.if}}
+// CHECK: %[[SELECTED:.*]] = arith.select %arg4, %arg5, %arg6 : i32
+// CHECK: %[[ORIGIN:.*]] = arith.index_cast %[[SELECTED]] : i32 to index
 // CHECK: %[[VIEW:.*]] = memref.reinterpret_cast {{.*}} to offset: [%[[ORIGIN]]], sizes: [8], strides: [1]
 // CHECK: %[[GM:.*]] = memref.subview %[[VIEW]][%[[START:.*]]] [%[[COUNT:.*]]] [1]
 // CHECK: %[[UB:.*]] = memref.subview %{{.*}}[%[[START]]] [%[[COUNT]]] [1]

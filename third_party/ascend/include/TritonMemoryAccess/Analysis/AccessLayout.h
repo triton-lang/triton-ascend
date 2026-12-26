@@ -26,6 +26,9 @@
 #include "TritonMemoryAccess/Analysis/PtrAnalysisInfo.h"
 
 namespace mlir::triton::memory_access {
+/// Prove that distinct lanes of a structured access cannot alias.
+bool hasDisjointLanes(const ptr::OffsetInfo &offsets);
+
 /// Choose a profitable, rank-preserving axis permutation from shared facts.
 /// The result maps new axes to original axes; empty means keep the layout.
 /// This is layout policy only: it neither analyzes SSA nor materializes IR.

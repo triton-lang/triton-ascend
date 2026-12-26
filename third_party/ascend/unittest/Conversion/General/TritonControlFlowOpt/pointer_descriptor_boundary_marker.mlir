@@ -21,7 +21,14 @@ module {
 // CHECK:       %[[FINAL:.*]] = scf.for {{.*}} iter_args(%[[OFF:[^ ]+]] = {{.*}}) -> (index)
 // CHECK:       %[[NEXT:.*]] = arith.addi %[[OFF]], %{{.*}} : index
 // CHECK:       scf.yield %[[NEXT]] : index
-// CHECK:       ascend.make_block_ptr {{.*}}, [%[[FINAL]]]
+// CHECK: %[[LO:.*]] = arith.maxsi %[[FINAL]],
+// CHECK: %[[R:.*]] = arith.minsi %[[LO]],
+// CHECK: %[[LOCAL:.*]] = arith.index_cast %[[R]] : index to i32
+// CHECK: %[[SHIFT:.*]] = arith.subi %[[FINAL]], %[[R]] : index
+// CHECK: %[[D:.*]] = arith.index_cast %[[SHIFT]] : index to i64
+// CHECK: %[[ADJUSTED:.*]] = tt.addptr %arg0, %[[D]] :
+// CHECK: %[[FINAL_PTR:.*]] = tt.make_tensor_ptr %[[ADJUSTED]], [%{{.*}}], [%{{.*}}], [%[[LOCAL]]]
+// CHECK: tt.return %[[FINAL_PTR]]
 
 // -----
 
@@ -101,7 +108,23 @@ tt.func public @sibling_resets_increment(%base: !tt.ptr<f32>, %idx: tensor<4xi32
 // CHECK: %[[NEXT:.*]] = arith.addi %[[AFTER]], %{{.*}} : index
 // CHECK: scf.yield %[[NEXT]], %{{.*}} : index, i1
 // CHECK-NOT: arith.trunci
-// CHECK: ascend.make_block_ptr %arg0, [%{{.*}}], [%{{.*}}], [%[[RESULT]]]
+// CHECK: %[[ZERO:.*]] = arith.constant 0 : index
+// CHECK: %[[NEG:.*]] = arith.constant -8 : index
+// CHECK: %[[LO:.*]] = arith.maxsi %[[RESULT]], %[[NEG]] : index
+// CHECK: %[[R:.*]] = arith.minsi %[[LO]], %[[ZERO]] : index
+// CHECK: %[[LOCAL:.*]] = arith.index_cast %[[R]] : index to i32
+// CHECK: %[[SHIFT:.*]] = arith.subi %[[RESULT]], %[[R]] : index
+// CHECK: %[[D:.*]] = arith.index_cast %[[SHIFT]] : index to i64
+// CHECK: %[[START:.*]] = arith.maxsi %[[RESULT]], %[[ZERO]] : index
+// CHECK: %[[PARENT:.*]] = arith.constant 2147483664 : index
+// CHECK: %[[REMAIN:.*]] = arith.subi %[[PARENT]], %[[START]] : index
+// CHECK: %[[POS:.*]] = arith.maxsi %[[REMAIN]], %[[ZERO]] : index
+// CHECK: %[[B:.*]] = arith.constant 8 : index
+// CHECK: %[[LEN:.*]] = arith.minsi %[[POS]], %[[B]] : index
+// CHECK: %[[SIZE:.*]] = arith.index_cast %[[LEN]] : index to i64
+// CHECK: %[[BASE:.*]] = tt.addptr %arg0, %[[D]] : !tt.ptr<f32>, i64
+// CHECK: %[[BLOCK:.*]] = tt.make_tensor_ptr %[[BASE]], [%[[SIZE]]], [%{{.*}}], [%[[LOCAL]]]
+// CHECK: tt.return %[[BLOCK]]
 tt.func public @wide_while(%base: !tt.ptr<f32>, %cond: i1) -> !tt.ptr<tensor<8xf32>> {
   %n = arith.constant 2147483664 : i64
   %s = arith.constant 1 : i64

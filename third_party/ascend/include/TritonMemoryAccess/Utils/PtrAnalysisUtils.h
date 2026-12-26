@@ -56,6 +56,9 @@ namespace detail {
 // Integer types, constants, and source-width arithmetic.
 enum class BinaryKind { Add, Subtract, Multiply };
 
+/// Whether a scalar expression depends on a control-flow merge or recurrence.
+bool isControlFlowDependent(Value value);
+
 /// Storage width supported by element-unit bitcasts, or zero for opaque
 /// pointees.
 unsigned getPointeeStorageWidth(Type pointer);

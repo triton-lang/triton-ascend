@@ -89,7 +89,13 @@ module {
 // CHECK: %[[RESULT:.*]]:2 = scf.while (%[[BEFORE:.*]] = %[[COUNT_IN]]) : (i32) -> (i1, i32) {
 // CHECK: %[[START:.*]] = arith.index_cast %[[ZERO]] : i32 to index
 // CHECK: scf.for {{.*}} iter_args(%[[POS:[^ ]+]] = %[[START]]) -> (index)
-// CHECK: %[[PTR:.*]] = ascend.make_block_ptr %[[BASE]], [%[[SIZE]]], [%[[STRIDE]]], [%[[POS]]]
+// CHECK: %[[LO:.*]] = arith.maxsi %[[POS]],
+// CHECK: %[[R:.*]] = arith.minsi %[[LO]],
+// CHECK: %[[LOCAL:.*]] = arith.index_cast %[[R]] : index to i32
+// CHECK: %[[SHIFT:.*]] = arith.subi %[[POS]], %[[R]] : index
+// CHECK: %[[D:.*]] = arith.index_cast %[[SHIFT]] : index to i64
+// CHECK: %[[ADJUSTED:.*]] = tt.addptr %[[BASE]], %[[D]] :
+// CHECK: %[[PTR:.*]] = tt.make_tensor_ptr %[[ADJUSTED]], [%{{.*}}], [%[[STRIDE]]], [%[[LOCAL]]]
 // CHECK: %[[VALUE:.*]] = tt.load %[[PTR]]
 // CHECK: tt.store %[[PTR]], %[[VALUE]]
 // CHECK: %[[STEP:.*]] = arith.index_cast %[[ONE]] : i32 to index

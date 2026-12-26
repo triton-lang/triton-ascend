@@ -41,21 +41,6 @@ class TT_Ascend_Op<string mnemonic, list<Trait> traits = []> :
 def GlobalMemory : Resource<"::mlir::triton::GlobalMemory">;
 
 
-// A source make_tensor_ptr and each tt.advance accept i32 operands, but
-// their sum need not fit in i32. Keep effective coordinates across SCF.
-def MakeBlockPtrOp : TT_Ascend_Op<"make_block_ptr", [
-    Pure, SameVariadicOperandSize,
-    TypesMatchWith<"base points to the block element type", "result", "base",
-        "getPointerType(getElementTypeOfTensorPointerType($_self), getAddressSpace($_self))">]> {
-  let summary = "Rebuild a block pointer with effective index coordinates";
-  let arguments = (ins TT_Ptr:$base, Variadic<I64>:$shape,
-                       Variadic<I64>:$strides, Variadic<Index>:$offsets,
-                       DenseI32ArrayAttr:$order);
-  let results = (outs TT_TensorPtr:$result);
-  let assemblyFormat = "$base `,` `[` $shape `]` `,` `[` $strides `]` `,` `[` $offsets `]` attr-dict `:` type($result)";
-  let hasVerifier = 1;
-}
-
 //
 // Annotation Op
 //

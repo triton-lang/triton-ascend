@@ -198,7 +198,6 @@ def test_dot_hifloat8(B, C, D):
 
     if arch_bucket(triton.runtime.driver.active.get_current_target().arch) != "a5":
         pytest.skip("HiFloat8 dot requires Ascend 950")
-    pytest.skip("1221 sync leftover: tl.dot rejects hif8 in TritonSemantic.dot before A5 lowering")
 
     encodings = torch.tensor([0x00, 0x08, 0x88, 0x0C], dtype=torch.uint8)
     values = torch.tensor([0.0, 1.0, -1.0, 1.5], dtype=torch.float32)
@@ -288,6 +287,15 @@ class TestDotAscendPatch:
             assert mock_original.call_args[0][4] == "hf32"
         finally:
             cell.cell_contents = saved
+
+    # ---- HiFloat8 ----
+
+    def test_hif8_fp32_inputs_reach_create_dot(self, semantic):
+        """hif8 x hif8 + fp32 accumulate passes the frontend dtype gate."""
+        lhs = _mock_tensor(tl.hifloat8)
+        rhs = _mock_tensor(tl.hifloat8)
+        TritonSemantic.dot(semantic, lhs, rhs, None, "ieee", None, tl.float32)
+        assert semantic.builder.create_dot.call_count == 1
 
     # ---- max_num_imprecise_acc ----
 

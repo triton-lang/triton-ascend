@@ -572,16 +572,26 @@ static void buildOnlineSoftmaxBody(IRRewriter &rewriter, Location loc,
 
 // ---- [4] The additive (bwd dq) scan body ----
 
-// One additive-form tile read at the scan tile's token start: the baseline's
+// One addptr-spelled tile read at the scan tile's token start: the baseline's
 // own two-level chain, with the mask rebuilt from the captured bound. BN is
 // passed in rather than read back from the vector's type, so the width has one
-// source.
+// source. Either tile orientation is accepted: the token axis is dim 1 for
+// [F, BN] tiles and dim 0 for [BN, F] tiles.
 static Value buildAddPtrTileLoad(IRRewriter &rewriter, Location loc,
                                  const AddPtrTile &tile,
                                  triton::LoadOp original, Value tokensI32,
                                  int64_t BN) {
   SmallVector<int64_t, 1> tokenShape{BN};
   const int64_t F = tile.freeExtent;
+  const unsigned tokenAxis = tile.tokenAxis;
+  const unsigned freeAxis = 1 - tokenAxis;
+  SmallVector<int64_t, 2> oneShape{1, 1};
+  oneShape[freeAxis] = F;
+  SmallVector<int64_t, 2> blockShape{1, 1};
+  blockShape[tokenAxis] = BN;
+  blockShape[freeAxis] = F;
+  SmallVector<int64_t, 2> tokenOneShape{1, 1};
+  tokenOneShape[tokenAxis] = BN;
   Type intType = rewriter.getIntegerType(tile.tokenWidth);
   Type freeElem =
       cast<RankedTensorType>(tile.freeVec.getType()).getElementType();
@@ -597,31 +607,31 @@ static Value buildAddPtrTileLoad(IRRewriter &rewriter, Location loc,
   if (tokens.getType() != tokenTensor)
     tokens = rewriter.create<arith::ExtSIOp>(loc, tokenTensor, tokensI32);
 
-  // base + free[:, None], broadcast over the tokens.
-  Type freeOne = tensorTy({F, 1}, freeElem);
-  Type ptrOne = tensorTy({F, 1}, baseType);
-  Type ptrType = tensorTy({F, BN}, baseType);
-  auto intOne = tensorTy({1, BN}, intType);
-  Value freeOff =
-      rewriter.create<triton::ExpandDimsOp>(loc, freeOne, tile.freeVec, 1);
+  // base + free along the free axis, broadcast over the tokens.
+  Type freeOne = tensorTy(oneShape, freeElem);
+  Type ptrOne = tensorTy(oneShape, baseType);
+  Type ptrType = tensorTy(blockShape, baseType);
+  auto intOne = tensorTy(tokenOneShape, intType);
+  auto intBlock = tensorTy(blockShape, intType);
+  Value freeOff = rewriter.create<triton::ExpandDimsOp>(
+      loc, freeOne, tile.freeVec, tokenAxis);
   Value innerPtr = rewriter.create<triton::AddPtrOp>(
       loc, ptrOne, rewriter.create<triton::SplatOp>(loc, ptrOne, tile.base),
       freeOff);
   Value tokenOff = rewriter.create<arith::MulIOp>(
-      loc, rewriter.create<triton::ExpandDimsOp>(loc, intOne, tokens, 0),
+      loc, rewriter.create<triton::ExpandDimsOp>(loc, intOne, tokens, freeAxis),
       rewriter.create<arith::ConstantOp>(
           loc, DenseElementsAttr::get(intOne, rewriter.getIntegerAttr(
                                                   intType, tile.tokenStride))));
   Value tilePtr = rewriter.create<triton::AddPtrOp>(
       loc, ptrType,
       rewriter.create<triton::BroadcastOp>(loc, ptrType, innerPtr),
-      rewriter.create<triton::BroadcastOp>(loc, tensorTy({F, BN}, intType),
-                                           tokenOff));
+      rewriter.create<triton::BroadcastOp>(loc, intBlock, tokenOff));
 
   // mask = (free < F) & (tokens < T), with the bound captured by the
   // matcher: the token term is the baseline's own range guard, not a
   // boundary check the scan form could synthesize.
-  Type maskType = tensorTy({F, BN}, i1);
+  Type maskType = tensorTy(blockShape, i1);
   Value freeBound = rewriter.create<arith::CmpIOp>(
       loc, arith::CmpIPredicate::slt, freeOff, tile.freeBoundRhs);
   Value tokenMask = rewriter.create<arith::CmpIOp>(
@@ -629,7 +639,7 @@ static Value buildAddPtrTileLoad(IRRewriter &rewriter, Location loc,
       rewriter.create<triton::SplatOp>(loc, tokenTensor, tile.tokenBound));
   Value mask = rewriter.create<arith::AndIOp>(
       loc, rewriter.create<triton::BroadcastOp>(loc, maskType, freeBound),
-      broadcastRow(rewriter, loc, tokenMask, maskType, 0));
+      broadcastRow(rewriter, loc, tokenMask, maskType, freeAxis));
   // other = 0, the baseline's padding value for masked-off elements. Pick the
   // attribute kind first: getFloatAttr() on an integer element type is a hard
   // error in MLIR, so it must not be evaluated speculatively.
@@ -638,7 +648,7 @@ static Value buildAddPtrTileLoad(IRRewriter &rewriter, Location loc,
     zero = rewriter.getIntegerAttr(elemType, 0);
   else
     zero = rewriter.getFloatAttr(elemType, 0.0);
-  Value other = splatConstant(rewriter, loc, {F, BN}, zero);
+  Value other = splatConstant(rewriter, loc, blockShape, zero);
   return rewriter.create<triton::LoadOp>(
       loc, tilePtr, mask, other, original.getCache(), original.getEvict(),
       original.getIsVolatile());
@@ -783,22 +793,22 @@ bool buildSelectedBlockScan(IRRewriter &rewriter, ScanCandidate &candidate) {
   Value bK, bV;
   MptrTiles *mptr = std::get_if<MptrTiles>(&candidate.tiles);
   if (mptr) {
-    // The online-softmax form always reads through make_tensor_ptr; the
-    // additive form does too when the baseline spelled the tiles that way
-    // (production nsa_bwd_dq), and only the addptr spelling needs the rebuilt
-    // two-level chain below.
+    // The legacy make_tensor_ptr spelling, kept for baselines that still use
+    // block pointers. The pointer-tensor (addptr) spelling is rebuilt below.
     buildMakeTensorPtrTile(rewriter, loc, *mptr, BN, tokenStart, prologue, bK,
                            bV);
   }
 
-  ScanWeights weights = buildScanWeights(
-      rewriter, loc, iv, tokenStart, mptr ? mptr->dynamicBoundInput : Value(),
-      prologue, candidate);
+  Value tileTokenBound = mptr ? mptr->dynamicBoundInput : Value();
+  if (!mptr && !additive)
+    tileTokenBound = std::get<AddPtrTiles>(candidate.tiles).kTile.tokenBound;
+  ScanWeights weights = buildScanWeights(rewriter, loc, iv, tokenStart,
+                                         tileTokenBound, prologue, candidate);
   Value tokens = weights.tokens;
 
   if (const AddPtrTiles *addptr = std::get_if<AddPtrTiles>(&candidate.tiles)) {
-    // Additive tiles, addptr spelling: the baseline's own two-level addptr at
-    // the scan tile's token start, with the token-range mask preserved.
+    // Pointer-tensor tiles: the baseline's own two-level addptr at the scan
+    // tile's token start, with the token-range mask preserved.
     bK = buildAddPtrTileLoad(rewriter, loc, addptr->kTile, addptr->kLoad,
                              tokens, BN);
     bV = buildAddPtrTileLoad(rewriter, loc, addptr->vTile, addptr->vLoad,

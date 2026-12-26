@@ -1332,11 +1332,12 @@ static Value matchUpperBound(arith::CmpIOp cmp, Value pivot) {
   return Value();
 }
 
-// One additive-form tile, decoded from the two vectors the baseline built both
-// halves from:
+// One addptr-spelled tile, decoded from the two vectors the baseline built both
+// halves from. With the token axis written as T (for fwd this is dim 1 for K
+// and dim 0 for V) and the free axis as F = 1 - T:
 //
-//   address  addptr(broadcast(addptr(splat(base), expand_dims(free, 1))),
-//                   broadcast(expand_dims(tokens, 0) * stride))
+//   address  addptr(broadcast(addptr(splat(base), expand_dims(free, T))),
+//                   broadcast(expand_dims(tokens, F) * stride))
 //   mask     (free < F) & (tokens < T), one broadcast row each
 //
 // The token-range term of the mask is the only guard that keeps the read inside
@@ -1373,8 +1374,15 @@ static bool parseAddPtrTile(triton::LoadOp load, Value rawIndex,
   if (!stride || *stride <= 0)
     return false;
   auto tokenExpanded = tokenTerm.getDefiningOp<triton::ExpandDimsOp>();
-  if (!tokenExpanded || tokenExpanded.getAxis() != 0)
+  if (!tokenExpanded)
     return false;
+  unsigned tokenExpandAxis = static_cast<unsigned>(tokenExpanded.getAxis());
+  if (tokenExpandAxis > 1)
+    return false;
+  // expand_dims inserts the size-1 dimension at its axis, so the token vector
+  // lands on the other dimension.
+  unsigned tokenAxis = 1 - tokenExpandAxis;
+  unsigned freeAxis = 1 - tokenAxis;
   Value tokens = tokenExpanded.getSrc();
   auto tokenVector = dyn_cast<RankedTensorType>(tokens.getType());
   if (!tokenVector || tokenVector.getRank() != 1)
@@ -1388,25 +1396,26 @@ static bool parseAddPtrTile(triton::LoadOp load, Value rawIndex,
   std::optional<int64_t> factor =
       range ? matchIdxTimesBS(range->start, rawIndex) : std::nullopt;
   if (!factor || *factor <= 0 || *factor != range->extent ||
-      block.getShape()[1] != *factor)
+      block.getShape()[tokenAxis] != *factor)
     return false;
   tile.blockStart = range->start;
   tile.blockSize = *factor;
-  // Free term: addptr(splat(base), expand_dims(free, 1)).
+  tile.tokenAxis = tokenAxis;
+  // Free term: addptr(splat(base), expand_dims(free, tokenAxis)).
   auto inner = ptrBroadcast.getSrc().getDefiningOp<triton::AddPtrOp>();
   auto freeExpanded =
       inner ? inner.getOffset().getDefiningOp<triton::ExpandDimsOp>()
             : triton::ExpandDimsOp();
   auto baseSplat = inner ? inner.getPtr().getDefiningOp<triton::SplatOp>()
                          : triton::SplatOp();
-  if (!freeExpanded || freeExpanded.getAxis() != 1 || !baseSplat ||
+  if (!freeExpanded || freeExpanded.getAxis() != tokenAxis || !baseSplat ||
       !isa<triton::PointerType>(baseSplat.getSrc().getType()) ||
       !isLoopInvariantValue(baseSplat.getSrc(), loop) ||
       !isLoopInvariantValue(freeExpanded.getSrc(), loop))
     return false;
   tile.base = baseSplat.getSrc();
   tile.freeVec = freeExpanded.getSrc();
-  tile.freeExtent = block.getShape()[0];
+  tile.freeExtent = block.getShape()[freeAxis];
   tile.tokenStride = *stride;
   tile.tokenWidth = tokenInt.getWidth();
 
@@ -1430,7 +1439,7 @@ static bool parseAddPtrTile(triton::LoadOp load, Value rawIndex,
   auto tokenLift = tokenRow.getDefiningOp<triton::ExpandDimsOp>();
   auto tokenCmp = tokenLift ? tokenLift.getSrc().getDefiningOp<arith::CmpIOp>()
                             : arith::CmpIOp();
-  if (!tokenLift || tokenLift.getAxis() != 0 || !tokenCmp)
+  if (!tokenLift || tokenLift.getAxis() != freeAxis || !tokenCmp)
     return false;
   Value tokenBound = matchUpperBound(tokenCmp, tokens);
   auto boundSplat = tokenBound ? tokenBound.getDefiningOp<triton::SplatOp>()
@@ -1457,6 +1466,8 @@ static std::optional<TilesMatch> parseAddPtrTiles(scf::ForOp loop,
   if (!parseAddPtrTile(kLoad, rawIndex, loop, fact.kTile) ||
       !parseAddPtrTile(vLoad, rawIndex, loop, fact.vTile))
     return std::nullopt;
+  if (fact.kTile.blockSize != fact.vTile.blockSize)
+    return std::nullopt;
   fact.blockSize = fact.kTile.blockSize;
   return TilesMatch{fact, fact.kTile.blockStart, fact.vTile.blockStart};
 }
@@ -1477,21 +1488,22 @@ static std::optional<TilesMatch> parseTiles(const LoopFact &loop,
   if (kLoad->getParentRegion() != &branch.getThenRegion() ||
       vLoad->getParentRegion() != &branch.getThenRegion())
     return std::nullopt;
-  std::optional<TilesMatch> tiles;
-  if (additive)
-    tiles = parseAddPtrTiles(forOp, row.rawIndex, kLoad, vLoad);
+  std::optional<TilesMatch> tiles =
+      parseAddPtrTiles(forOp, row.rawIndex, kLoad, vLoad);
   if (!tiles)
     tiles = parseMptrTiles(forOp, row.rawIndex, kLoad, vLoad);
   if (!tiles)
     return std::nullopt;
-  // The online-softmax template widens the tile to BN = max(64, BS) and reads
-  // it unconditionally, so every lane past the baseline's BS-wide window exists
-  // only because the view masks it. The additive template keeps BN == BS and
-  // re-reads the baseline's own addresses, so only the widened form needs this.
+  // The online-softmax template widens the tile to BN = max(64, BS). An mptr
+  // spelling is read unconditionally, so every lane past the baseline's BS-wide
+  // window exists only because the zero-padded view masks it. The addptr
+  // spelling instead carries an explicit mask with other = 0 (checked by
+  // parseAddPtrTile), so its padding lanes are zeroed as well.
   if (!additive) {
-    MptrTiles *mptr = std::get_if<MptrTiles>(&tiles->fact);
-    if (!mptr || !isZeroPaddedTokenBoundary(*mptr))
-      return std::nullopt;
+    if (MptrTiles *mptr = std::get_if<MptrTiles>(&tiles->fact)) {
+      if (!isZeroPaddedTokenBoundary(*mptr))
+        return std::nullopt;
+    }
   }
   // The tile width contract: BS must be a power of two so a block number owns
   // BS consecutive tokens, and BN = max(64, BS) then divides BS by construction

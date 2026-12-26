@@ -1454,6 +1454,11 @@ def linalg_to_bin_enable_npu_compile_A2_A3(linalg: str, metadata, opt):
         return _finish_batch_compilation(metadata, opt, npu_compiler_path, bin_path)
 
 
+def _is_a3_high_precision_enabled() -> bool:
+    value = os.getenv("TRITON_A3_HIGH_PRECISION", "")
+    return value.strip().lower() in ("1", "true", "yes", "on")
+
+
 def get_libdevice(arch: str):
     if not isinstance(arch, str):
         raise ValueError(f"unsupported Ascend architecture for libdevice: {arch!r}")
@@ -1463,7 +1468,7 @@ def get_libdevice(arch: str):
     elif arch.startswith(("Ascend910_95", "Ascend950")):
         filename = "libdevice.10.bc"
     elif arch.startswith(("Ascend910B", "Ascend910_93")):
-        filename = "libdevice.220.bc"
+        filename = "libdevice_hp.220.bc" if _is_a3_high_precision_enabled() else "libdevice.220.bc"
     else:
         raise ValueError(f"unsupported Ascend architecture for libdevice: {arch!r}")
 
@@ -1482,8 +1487,8 @@ def _is_register_based_target_arch(arch: str) -> bool:
     return is_register_based_arch(arch)
 
 
-def _get_libdevice_compile_state() -> bool:
-    return bool(os.getenv("TRITON_ENABLE_LIBDEVICE", False))
+def _get_libdevice_compile_state():
+    return (bool(os.getenv("TRITON_ENABLE_LIBDEVICE", False)), _is_a3_high_precision_enabled())
 
 
 _CANONICAL_COMPILE_MODES = ("simd", "simd_simt_template", "simt_only")

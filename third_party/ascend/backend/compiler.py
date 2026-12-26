@@ -399,6 +399,8 @@ def make_tla_ttir(mod, metadata, opt):
 def make_ttir(mod, metadata, opt):
     if "hash" not in metadata:
         metadata["hash"] = hashlib.sha256(f"{mod}-{metadata}".encode()).hexdigest()
+    # The first CSE runs before TritonToLinalg sees the loads.
+    ascend.passes.ttir.mark_refresh_loads(mod)
     # the same optimize pass for triton-ir as all other backends
     pm = ir.pass_manager(mod.context)
     pm.enable_debug()

@@ -2027,6 +2027,16 @@ TritonToLinalgPass::processLegalStrideOperations(ModuleOp moduleOp) {
   return success();
 }
 
+void mlir::triton::markRefreshLoads(ModuleOp module) {
+  module.walk([](triton::LoadOp load) {
+    if (load.getCache() != triton::CacheModifier::CV ||
+        load->hasAttr("ascend.read_id"))
+      return;
+    load->setAttr("ascend.read_id",
+                  DistinctAttr::create(UnitAttr::get(load.getContext())));
+  });
+}
+
 void TritonToLinalgPass::runOnOperation() {
   if (failed(initializeTargetOptions())) {
     signalPassFailure();
@@ -2034,6 +2044,8 @@ void TritonToLinalgPass::runOnOperation() {
   }
 
   auto moduleOp = getOperation();
+  // Standalone conversion can run without the Python TTIR pipeline.
+  markRefreshLoads(moduleOp);
 
   // Remember whether the input carries concrete source locations before
   // conversion creates helper operations with synthetic NameLocs. If Triton

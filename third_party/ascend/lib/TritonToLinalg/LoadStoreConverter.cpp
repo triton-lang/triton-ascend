@@ -532,6 +532,18 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
     auto createScalarLoad = [&]() -> Value {
       auto load = rewriter.create<memref::LoadOp>(loc, resTy, scalarMemref,
                                                   idxZero.getResult());
+      auto cache = op.getCache();
+      if (cache == CacheModifier::CA || cache == CacheModifier::CG ||
+          cache == CacheModifier::CV)
+        load->setAttr("cache_modifier",
+                      rewriter.getStringAttr(stringifyCacheModifier(cache)));
+      if (op.getIsVolatile())
+        load->setAttr("isVolatile", rewriter.getBoolAttr(true));
+      // A scalar refresh read keeps a distinct id so that post-lowering CSE
+      // does not merge two identical CV/volatile memref.load operations.
+      if (op.getIsVolatile() || cache == CacheModifier::CV)
+        load->setAttr("ascend.read_id",
+                      DistinctAttr::create(rewriter.getUnitAttr()));
       propagateWasBoolToInt8Attr(op.getOperation(), load.getOperation(),
                                  rewriter);
       return load.getResult();
@@ -690,6 +702,8 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
         cache == CacheModifier::CV)
       copy->setAttr("cache_modifier",
                     rewriter.getStringAttr(stringifyCacheModifier(cache)));
+    if (op.getIsVolatile())
+      copy->setAttr("isVolatile", rewriter.getBoolAttr(true));
   };
 
   // boundary check

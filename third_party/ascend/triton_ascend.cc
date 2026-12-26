@@ -109,6 +109,7 @@ void init_triton_ascend_passes_ttir(py::module &&m) {
     }
     return result;
   });
+  m.def("mark_refresh_loads", &mlir::triton::markRefreshLoads);
   m.def("block_batching_has_dynamic_contiguous_copy",
         &mlir::triton::cfg::hasBatchDynamicContiguousCopy);
   m.def("lower_block_batching_scans", &mlir::triton::cfg::lowerBatchLaneScans);

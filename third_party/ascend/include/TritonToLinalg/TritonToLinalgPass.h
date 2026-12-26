@@ -44,6 +44,10 @@ extern mlir::triton::ascend::CompileMode compileModeFlag;
 namespace mlir {
 namespace triton {
 
+/// Give CV loads a distinct read id before TTIR common subexpression
+/// elimination so repeated refresh reads are not merged.
+void markRefreshLoads(ModuleOp module);
+
 std::unique_ptr<OperationPass<ModuleOp>> createTritonToLinalgPass();
 
 std::unique_ptr<OperationPass<ModuleOp>>

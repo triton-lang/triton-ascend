@@ -121,10 +121,10 @@ index cab58801f..6a4ef1ce6 100644
  add_subdirectory(test)
  
 diff --git a/bin/CMakeLists.txt b/bin/CMakeLists.txt
-index cc0b4fa15..82f52f87e 100644
+index cc0b4fa15..3b6c2521b 100644
 --- a/bin/CMakeLists.txt
 +++ b/bin/CMakeLists.txt
-@@ -1,11 +1,38 @@
+@@ -1,11 +1,39 @@
  get_property(triton_libs GLOBAL PROPERTY TRITON_LIBS)
  
 +include_directories(
@@ -152,6 +152,7 @@ index cc0b4fa15..82f52f87e 100644
 +  TritonToUnstructure
 +  # BiShengIR dialects
 +  BiShengIRAnnotationDialect
++  BiShengIRArithExtDialect
 +  BiShengIRHACCDialect
 +  BiShengIRHFusionDialect
 +  BiShengIRHIVMDialect
@@ -163,7 +164,7 @@ index cc0b4fa15..82f52f87e 100644
    # tests
    TritonTestAnalysis
    TritonTestDialect
-@@ -27,6 +54,25 @@ mlir_check_all_link_libraries(triton-reduce)
+@@ -27,6 +55,26 @@ mlir_check_all_link_libraries(triton-reduce)
  llvm_update_compile_flags(triton-reduce)
  target_link_libraries(triton-reduce PRIVATE
    ${triton_libs}
@@ -178,6 +179,7 @@ index cc0b4fa15..82f52f87e 100644
 +  TritonToUnstructure
 +  # BiShengIR dialects
 +  BiShengIRAnnotationDialect
++  BiShengIRArithExtDialect
 +  BiShengIRHACCDialect
 +  BiShengIRHFusionDialect
 +  BiShengIRHIVMDialect
@@ -189,7 +191,7 @@ index cc0b4fa15..82f52f87e 100644
    # tests
    TritonTestAnalysis
    TritonTestDialect
-@@ -47,6 +93,25 @@ add_llvm_executable(triton-lsp triton-lsp.cpp PARTIAL_SOURCES_INTENDED)
+@@ -47,6 +95,26 @@ add_llvm_executable(triton-lsp triton-lsp.cpp PARTIAL_SOURCES_INTENDED)
  llvm_update_compile_flags(triton-lsp)
  target_link_libraries(triton-lsp PRIVATE
    ${triton_libs}
@@ -204,6 +206,7 @@ index cc0b4fa15..82f52f87e 100644
 +  TritonToUnstructure
 +  # BiShengIR dialects
 +  BiShengIRAnnotationDialect
++  BiShengIRArithExtDialect
 +  BiShengIRHACCDialect
 +  BiShengIRHFusionDialect
 +  BiShengIRHIVMDialect
@@ -215,7 +218,7 @@ index cc0b4fa15..82f52f87e 100644
    # tests
    TritonTestAnalysis
    TritonTestDialect
-@@ -86,6 +151,26 @@ export_executable_symbols_for_plugins(triton-llvm-opt)
+@@ -86,6 +154,27 @@ export_executable_symbols_for_plugins(triton-llvm-opt)
  add_llvm_executable(triton-tensor-layout triton-tensor-layout.cpp PARTIAL_SOURCES_INTENDED)
  target_link_libraries(triton-tensor-layout PRIVATE
    ${triton_libs}
@@ -230,6 +233,7 @@ index cc0b4fa15..82f52f87e 100644
 +  TritonToUnstructure
 +  # BiShengIR dialects
 +  BiShengIRAnnotationDialect
++  BiShengIRArithExtDialect
 +  BiShengIRHACCDialect
 +  BiShengIRHFusionDialect
 +  BiShengIRHIVMDialect
@@ -243,10 +247,10 @@ index cc0b4fa15..82f52f87e 100644
    TritonTestDialect
    TritonTestProton
 diff --git a/bin/RegisterTritonDialects.h b/bin/RegisterTritonDialects.h
-index 48049f026..78eabc5f9 100644
+index 48049f026..fbd523736 100644
 --- a/bin/RegisterTritonDialects.h
 +++ b/bin/RegisterTritonDialects.h
-@@ -1,6 +1,36 @@
+@@ -1,6 +1,38 @@
  #pragma once
 +#include "ascend/include/AutoBlockify/Passes.h"
 +#include "ascend/include/DiscreteMaskAccessConversion/Passes.h"
@@ -272,9 +276,11 @@ index 48049f026..78eabc5f9 100644
 +#include "ascend/include/TritonToUnstructure/Passes.h"
 +
 +#include "bishengir/Dialect/Annotation/IR/Annotation.h"
++#include "bishengir/Dialect/ArithExt/IR/ArithExt.h"
 +#include "bishengir/Dialect/HACC/IR/HACC.h"
 +#include "bishengir/Dialect/HFusion/IR/HFusion.h"
 +#include "bishengir/Dialect/HIVM/IR/HIVM.h"
++#include "bishengir/Dialect/MathExt/IR/MathExt.h"
 +#include "bishengir/Dialect/Scope/IR/Scope.h"
 +
  #include "amd/include/Dialect/TritonAMDGPU/IR/Dialect.h"
@@ -283,7 +289,7 @@ index 48049f026..78eabc5f9 100644
  #include "nvidia/include/Dialect/NVGPU/IR/Dialect.h"
  #include "nvidia/include/Dialect/NVWS/IR/Dialect.h"
  #include "proton/Dialect/include/Conversion/ProtonGPUToLLVM/Passes.h"
-@@ -85,6 +115,19 @@ inline void registerTritonDialects(mlir::DialectRegistry &registry) {
+@@ -85,6 +117,19 @@ inline void registerTritonDialects(mlir::DialectRegistry &registry) {
    mlir::triton::registerConvertTritonGPUToLLVMPass();
    mlir::triton::registerConvertNVGPUToLLVMPass();
    mlir::triton::registerAllocateSharedMemoryNvPass();
@@ -303,7 +309,7 @@ index 48049f026..78eabc5f9 100644
    mlir::registerLLVMDIScope();
    mlir::LLVM::registerInlinerInterface(registry);
    mlir::NVVM::registerInlinerInterface(registry);
-@@ -136,16 +179,39 @@ inline void registerTritonDialects(mlir::DialectRegistry &registry) {
+@@ -136,16 +181,40 @@ inline void registerTritonDialects(mlir::DialectRegistry &registry) {
    mlir::triton::proton::gpu::registerScheduleBufferStorePass();
    mlir::triton::proton::gpu::registerAddSchedBarriersPass();
  
@@ -341,6 +347,7 @@ index 48049f026..78eabc5f9 100644
 +      mlir::triton::ascend::TritonAscendDialect, mlir::hivm::HIVMDialect,
 +      mlir::scope::ScopeDialect, mlir::hacc::HACCDialect,
 +      mlir::annotation::AnnotationDialect, mlir::hfusion::HFusionDialect,
++      mlir::arithExt::ArithExtDialect, mlir::mathExt::MathExtDialect,
 +      mlir::tensor::TensorDialect, mlir::linalg::LinalgDialect,
 +      mlir::memref::MemRefDialect, mlir::bufferization::BufferizationDialect,
 +      mlir::func::FuncDialect>();

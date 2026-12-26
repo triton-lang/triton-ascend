@@ -600,18 +600,18 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=True):
         # Row-wise gathers / scatters go through the gather_out_to_ub /
         # scatter_ub_to_out ops, which bishengir lowers to MTE
         # (simd_ prefixed templates) on A6 only.
-        # TRITON_ASCEND_ENABLE_EMBEDDING_GATHER=0 / TRITON_ASCEND_ENABLE_ROW_SCATTER=0
+        # TRITON_ASCEND_ENABLE_ROW_GATHER=0 / TRITON_ASCEND_ENABLE_ROW_SCATTER=0
         # restore the plain load / store path.
         target_arch = metadata.get("target_arch", metadata.get("arch", ""))
-        enable_embedding_gather = (
+        enable_row_gather = (
             _is_a6_target_arch(target_arch)
-            and os.environ.get("TRITON_ASCEND_ENABLE_EMBEDDING_GATHER", "1") != "0")
+            and os.environ.get("TRITON_ASCEND_ENABLE_ROW_GATHER", "1") != "0")
         enable_row_scatter = (
             _is_a6_target_arch(target_arch)
             and os.environ.get("TRITON_ASCEND_ENABLE_ROW_SCATTER", "1") != "0")
         ascend.passes.ttir.add_triton_to_unstructure(pm, compile_on_910_95, compile_mode,
                                                      keep_pure_discrete_gather_on_simt,
-                                                     enable_embedding_gather,
+                                                     enable_row_gather,
                                                      enable_row_scatter)
         ascend.passes.ttir.add_triton_to_hivm(pm)
         ascend.passes.ttir.add_triton_to_hfusion(pm, compile_on_910_95)

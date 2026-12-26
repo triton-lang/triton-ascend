@@ -269,12 +269,12 @@ void init_triton_ascend_passes_ttir(py::module &&m) {
   m.def("add_triton_to_unstructure",
         [](mlir::PassManager &pm, bool compileOn91095,
            const std::string &compileMode, bool keepPureDiscreteGatherOnSimt,
-           bool enableEmbeddingGather, bool enableRowScatter) {
+           bool enableRowGather, bool enableRowScatter) {
           TritonToUnstructureOptions opts;
           opts.compileOn91095 = compileOn91095;
           opts.compileMode = compileMode;
           opts.keepPureDiscreteGatherOnSimt = keepPureDiscreteGatherOnSimt;
-          opts.enableEmbeddingGather = enableEmbeddingGather;
+          opts.enableRowGather = enableRowGather;
           opts.enableRowScatter = enableRowScatter;
           pm.addPass(mlir::triton::createTritonToUnstructurePass(opts));
         });

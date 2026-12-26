@@ -18,7 +18,7 @@ def TritonToUnstructure : Pass<"triton-to-unstructure", "mlir::ModuleOp"> {
         Option<"keepPureDiscreteGatherOnSimt", "keep-pure-discrete-gather-on-simt",
             "bool", /*default*/"false",
             "Keep AxisDiscreteMask gather loads with a purely discrete mask on the SIMT template path instead of the SIMD rewrite.">,
-        Option<"enableEmbeddingGather", "enable-embedding-gather",
+        Option<"enableRowGather", "enable-row-gather",
             "bool", /*default*/"false",
             "Rewrite row-wise loads (base + index[:, None] * ROW + columns[None, :]) of at least 128B per row, optionally with a row-uniform mask, into ascend.gather_out_to_ub.">,
         Option<"enableRowScatter", "enable-row-scatter",

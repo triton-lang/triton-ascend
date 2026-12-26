@@ -59,7 +59,7 @@ static triton::ascend::CompileMode unstructureCompileMode =
 
 static bool keepPureDiscreteGatherOnSimtFlag = false;
 
-static bool enableEmbeddingGatherFlag = false;
+static bool enableRowGatherFlag = false;
 static bool enableRowScatterFlag = false;
 
 namespace {
@@ -393,7 +393,7 @@ static bool canUseIndirectFastPath(Value srcPtr, Value ptrOffset) {
 }
 
 // ======================================================================================
-// MTE gather / scatter fast paths (opt-in, enable-embedding-gather and
+// MTE gather / scatter fast paths (opt-in, enable-row-gather and
 // enable-row-scatter).
 // A row-wise access
 //     tt.load(A + idx[:, None] * ROW + cols[None, :], mask=m[:, None])
@@ -406,7 +406,7 @@ static bool canUseIndirectFastPath(Value srcPtr, Value ptrOffset) {
 // ======================================================================================
 
 // Minimum bytes per row for the rewrites.
-static constexpr int64_t kEmbeddingGatherMinRowBytes = 128;
+static constexpr int64_t kRowGatherMinRowBytes = 128;
 
 static Value stripBroadcastOp(Value v) {
   while (auto broadcast = v.getDefiningOp<triton::BroadcastOp>())
@@ -598,11 +598,11 @@ static Value makeSkippableRowIndex(PatternRewriter &rewriter, Location loc,
 }
 
 static LogicalResult
-tryRewriteEmbeddingGather(triton::LoadOp op, PatternRewriter &rewriter) {
+tryRewriteRowGather(triton::LoadOp op, PatternRewriter &rewriter) {
   Location loc = op.getLoc();
   auto fail = [&](StringRef why) {
     LLVM_DEBUG(llvm::dbgs()
-               << "embedding_gather rewrite skipped: " << why << "\n";);
+               << "row_gather rewrite skipped: " << why << "\n";);
     return failure();
   };
   // `other` is applied with a select after the gather; cache hints have no
@@ -618,7 +618,7 @@ tryRewriteEmbeddingGather(triton::LoadOp op, PatternRewriter &rewriter) {
     return fail("element type outside the template set");
   int64_t rows = resTy.getShape()[0];
   int64_t cols = resTy.getShape()[1];
-  if (cols * elemTy.getIntOrFloatBitWidth() / 8 < kEmbeddingGatherMinRowBytes)
+  if (cols * elemTy.getIntOrFloatBitWidth() / 8 < kRowGatherMinRowBytes)
     return fail("row narrower than 128B");
 
   Value base;
@@ -718,7 +718,7 @@ tryRewriteRowScatter(triton::StoreOp op, PatternRewriter &rewriter) {
     return fail("element type outside the template set");
   int64_t rows = valueTy.getShape()[0];
   int64_t cols = valueTy.getShape()[1];
-  if (cols * elemTy.getIntOrFloatBitWidth() / 8 < kEmbeddingGatherMinRowBytes)
+  if (cols * elemTy.getIntOrFloatBitWidth() / 8 < kRowGatherMinRowBytes)
     return fail("row narrower than 128B");
 
   Value base;
@@ -1165,8 +1165,8 @@ LogicalResult UnstructuredMemAccessConverter<MemAccOpTy>::matchAndRewrite(
 
   auto ptr = op.getPtr();
   if constexpr (std::is_same_v<MemAccOpTy, triton::LoadOp>) {
-    if (enableEmbeddingGatherFlag &&
-        succeeded(tryRewriteEmbeddingGather(op, rewriter)))
+    if (enableRowGatherFlag &&
+        succeeded(tryRewriteRowGather(op, rewriter)))
       return success();
   } else if constexpr (std::is_same_v<MemAccOpTy, triton::StoreOp>) {
     if (enableRowScatterFlag &&
@@ -1818,7 +1818,7 @@ TritonToUnstructurePass::TritonToUnstructurePass(
 void TritonToUnstructurePass::runOnOperation() {
   compileOn91095Flag = this->compileOn91095;
   keepPureDiscreteGatherOnSimtFlag = this->keepPureDiscreteGatherOnSimt;
-  enableEmbeddingGatherFlag = this->enableEmbeddingGather;
+  enableRowGatherFlag = this->enableRowGather;
   enableRowScatterFlag = this->enableRowScatter;
   auto compileMode = triton::ascend::parseCompileMode(this->compileMode);
   if (!compileMode) {
@@ -1837,7 +1837,7 @@ void TritonToUnstructurePass::runOnOperation() {
     os << "  compileMode: " << this->compileMode << "\n";
     os << "  keepPureDiscreteGatherOnSimt: " << keepPureDiscreteGatherOnSimtFlag
        << "\n";
-    os << "  enableEmbeddingGather: " << enableEmbeddingGatherFlag << "\n";
+    os << "  enableRowGather: " << enableRowGatherFlag << "\n";
     os << "  enableRowScatter: " << enableRowScatterFlag << "\n";
   });
 

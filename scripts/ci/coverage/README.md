@@ -32,6 +32,8 @@ artifacts on the Actions run summary page.
 - `ascend-precision-baseline` contains `test_case_map.json` and the matching
   `outputs/covstub/` source snapshot. After coverage succeeds, the CPU job
   builds the map and reports how many test files map to backend lines and functions.
+  Files for which pytest collected no tests carry a `NO_TESTS` marker in the raw
+  archive and are excluded from the map.
 
 The XML, JSON and text reports cover Python files under
 `third_party/ascend/backend`, including modules that were never loaded.

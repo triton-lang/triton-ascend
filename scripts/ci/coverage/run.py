@@ -92,6 +92,7 @@ def main():
                 )
             # Directory discovery includes helpers such as test_common.py.
             if result.returncode == 5:
+                (folder / "NO_TESTS").touch()
                 print(f"NO TESTS {test}", flush=True)
                 return "empty"
             if result.returncode or not any(folder.glob("coverage.*")):

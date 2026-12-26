@@ -49,6 +49,11 @@ jobs:
             echo "::error::Expected one coverage run and its backend source snapshot"
             exit 1
           fi
+          # Importing a helper can produce coverage even when pytest collects no tests.
+          mkdir uncollected
+          for marker in "${roots[0]}"*/NO_TESTS; do
+            mv -- "${marker%/NO_TESTS}" uncollected/
+          done
           echo "coverage_dir=$GITHUB_WORKSPACE/${roots[0]}" >> "$GITHUB_OUTPUT"
 
       - name: Build test case map

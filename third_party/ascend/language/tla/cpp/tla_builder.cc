@@ -378,6 +378,13 @@ void createBufferSync(TLABuilder &self, const py::object &buf_id,
 // Only low bits matter for power-of-two alignment. Bound the walk over
 // shared expressions and conservatively reject unknown producers.
 bool hasLowZeroBits(Value index, unsigned bits, unsigned depth = 6) {
+  if (!bits)
+    return true;
+  // Look through one widening cast per node without spending an
+  // arithmetic step on the extension used for address calculation.
+  if (auto *op = index.getDefiningOp();
+      isa_and_nonnull<arith::ExtUIOp, arith::ExtSIOp>(op))
+    index = op->getOperand(0);
   llvm::APInt constant;
   if (matchPattern(index, m_ConstantInt(&constant)))
     return constant.isZero() || constant.countr_zero() >= bits;
@@ -393,10 +400,6 @@ bool hasLowZeroBits(Value index, unsigned bits, unsigned depth = 6) {
     return matchPattern(shift.getRhs(), m_ConstantInt(&constant)) &&
            constant.uge(bits) &&
            constant.ult(index.getType().getIntOrFloatBitWidth());
-  if (auto ext = index.getDefiningOp<arith::ExtUIOp>())
-    return aligned(ext.getIn());
-  if (auto ext = index.getDefiningOp<arith::ExtSIOp>())
-    return aligned(ext.getIn());
   return false;
 }
 

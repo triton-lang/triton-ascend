@@ -1084,13 +1084,19 @@ def _vld2_offset_add(lhs, rhs, _semantic):
                 raise TypeError("vld2 offsets must be scalar integers")
         elif type(value) is not int:
             raise TypeError("vld2 offsets must be scalar integers")
-    if type(lhs) is int and lhs == 0:
-        return rhs
-    if type(rhs) is int and rhs == 0:
-        return lhs
     if type(lhs) is int and type(rhs) is int:
         return lhs + rhs
-    return _semantic.add(_semantic.to_tensor(lhs), _semantic.to_tensor(rhs), False)
+    if type(lhs) is int and lhs == 0:
+        lhs, rhs = rhs, lhs
+    if type(rhs) is int and rhs == 0:
+        # The builder's index cast sign-extends narrow integers.
+        if lhs.dtype.is_int_unsigned() and lhs.dtype.int_bitwidth < 64:
+            return _semantic.cast(lhs, tl.int64)
+        return lhs
+    # Add element offsets at address width so the sum cannot wrap at i8/i16.
+    lhs = _semantic.cast(_semantic.to_tensor(lhs), tl.int64)
+    rhs = _semantic.cast(_semantic.to_tensor(rhs), tl.int64)
+    return _semantic.add(lhs, rhs, False)
 
 
 @builtin

@@ -26,7 +26,7 @@ import pytest
 from triton.compiler.errors import CompilationError
 import triton.language as tl
 import triton.language.extra.tla as tla
-from utils.tla_test_utils import compile_offline
+from utils.tla_test_utils import compile_offline, get_stages, lower_offline
 
 
 @tla.jit
@@ -112,3 +112,46 @@ def test_dynamic_packet_alignment(dtype, step, extra, shift, aligned):
     loads = [line for line in str(module).splitlines() if "ave.hir.vload <DINTLV_" in line]
     assert len(loads) == 1
     assert ("ave.unaligned_ub_access" not in loads[0]) == aligned
+
+
+@tla.jit
+def load_u8_packet(X, Out, Packet, ADD_OFFSET: tl.constexpr):
+    with tla.scope.vector():
+        source = tla.alloc((512, ), tl.float32)
+        result = tla.alloc((128, ), tl.float32)
+        tla.load_gm_to_ub(tla.view(X, source.shape), source)
+        with tla.scope.simd():
+            base = Packet.to(tl.uint8) * 16
+            if ADD_OFFSET:
+                even, odd = tla.simd.vld2(source[base], dist="DINTLV_B32", off=tl.full((), 128, tl.uint8))
+            else:
+                even, odd = tla.simd.vld2(source[base], dist="DINTLV_B32")
+            tla.simd.vsts(result[0], even)
+            tla.simd.vsts(result[64], odd)
+        tla.store_ub_to_gm(result, tla.view(Out, result.shape))
+
+
+@pytest.mark.parametrize("add_offset", [False, True])
+def test_u8_packet_ir(add_offset):
+    module, ctx = compile_offline(load_u8_packet, dict(X="*fp32", Out="*fp32", Packet="i32"),
+                                  dict(ADD_OFFSET=add_offset))
+    text = str(lower_offline(module, ctx))
+    assert "ave.hir.vload <DINTLV_B32>" in text
+    assert "ave.unaligned_ub_access" not in text
+    assert "arith.extui" in text and "i8 to i64" in text
+    if add_offset:
+        assert "arith.addi" in text and "128 : i64" in text
+
+
+@pytest.mark.parametrize("packet,add_offset,start", [(8, False, 128), (9, True, 272)])
+def test_run_u8_packet(packet, add_offset, start):
+    if not get_stages()[2]:
+        pytest.skip("NPU execution not requested")
+    import torch
+    import torch_npu
+
+    x = torch.arange(512, device="npu", dtype=torch.float32)
+    out = torch.empty(128, device="npu", dtype=x.dtype)
+    load_u8_packet[(1, )](x, out, packet, add_offset, enable_auto_bind_sub_block=False)
+    expected = torch.cat((x[start:start + 128:2], x[start + 1:start + 128:2]))
+    assert torch.equal(out, expected)

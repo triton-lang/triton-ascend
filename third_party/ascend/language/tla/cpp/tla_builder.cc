@@ -1958,6 +1958,12 @@ void init_tla_builder(py::module &&m) {
             setDmaAttrs(op, attrs);
           },
           py::arg("src"), py::arg("dst"), py::arg("attrs"))
+      .def("create_tla_dn2nz",
+           [](TLABuilder &self, Value src, Value dst) {
+             checkDmaBuffers(src, dst);
+             self.create<hivm::NCHW2NC1HWC0Op>(
+                 src, dst, /*groups=*/1, /*pre_alloc=*/nullptr);
+           })
       .def(
           "create_tla_copy",
           [](TLABuilder &self, Value src, Value dst, const py::dict &attrs,

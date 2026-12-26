@@ -1093,8 +1093,8 @@ def vld2(src, dist=LOAD_DIST.DINTLV_B16, off=None, _semantic=None) -> tuple[vect
     contiguous one-dimensional UB buffer.
     ``off`` is an additional element offset. The complete two-register
     range must be readable; this load has no mask or address update.
-    Dynamic offsets and offsets without 32-byte alignment use two unaligned
-    loads followed by deinterleaving in the backend.
+    Unless the effective address is provably 32-byte aligned, the backend
+    uses two unaligned loads followed by deinterleaving.
     """
     base = 0
     if isinstance(src, buffer_access):
@@ -1114,7 +1114,13 @@ def vld2(src, dist=LOAD_DIST.DINTLV_B16, off=None, _semantic=None) -> tuple[vect
         raise ValueError("vld2 range is outside the buffer")
     ptr, indices = _resolve_base_and_indices(src, [offset], _semantic)
     handles = _semantic.builder.create_simd_vld2(ptr, indices, _elem_tag(src.dtype), lanes, dist)
-    if type(offset) is not int or src.offset is None or (src.offset + offset) * (bits // 8) % 32:
+    aligned = False
+    if type(src.offset) is int:
+        if type(offset) is int:
+            aligned = (src.offset + offset) * (bits // 8) % 32 == 0
+        elif src.offset * (bits // 8) % 32 == 0:
+            aligned = _semantic.builder.is_vld2_index_aligned(indices[0], bits)
+    if not aligned:
         handles[0].set_attr("ave.unaligned_ub_access", _semantic.builder.parse_attr("#ave.unaligned_ub_access"))
     ty = vector_type(lanes, src.dtype)
     return tuple(vector(handle, ty) for handle in handles)

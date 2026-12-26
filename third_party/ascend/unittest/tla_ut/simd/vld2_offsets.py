@@ -80,3 +80,35 @@ def test_view_alignment(view_offset, offset):
     assert len(loads) == 1
     # TLA subviews expose an unknown offset, including static subviews.
     assert "ave.unaligned_ub_access" in loads[0]
+
+
+@tla.jit
+def load_packet(X, Packet, STEP: tl.constexpr, EXTRA: tl.constexpr, SHIFT: tl.constexpr):
+    source = tla.alloc((1024, ), X.dtype.element_ty)
+    tla.load_gm_to_ub(tla.view(X, source.shape), source)
+    with tla.scope.simd():
+        if SHIFT:
+            offset = Packet << STEP
+        else:
+            offset = Packet * STEP
+        if X.dtype.element_ty == tl.float32:
+            even, odd = tla.simd.vld2(source[offset], dist="DINTLV_B32", off=EXTRA)
+        else:
+            even, odd = tla.simd.vld2(source[offset], off=EXTRA)
+
+
+@pytest.mark.parametrize("dtype,step,extra,shift,aligned", [
+    ("fp32", 128, 0, False, True),
+    ("fp32", 128, 8, False, True),
+    ("fp32", 128, 1, False, False),
+    ("fp32", 3, 0, True, True),
+    ("fp16", 16, 0, False, True),
+    ("fp16", 8, 0, False, False),
+    ("fp16", 3, 0, True, False),
+])
+def test_dynamic_packet_alignment(dtype, step, extra, shift, aligned):
+    module, _ = compile_offline(load_packet, dict(X="*" + dtype, Packet="i32"),
+                                dict(STEP=step, EXTRA=extra, SHIFT=shift))
+    loads = [line for line in str(module).splitlines() if "ave.hir.vload <DINTLV_" in line]
+    assert len(loads) == 1
+    assert ("ave.unaligned_ub_access" not in loads[0]) == aligned

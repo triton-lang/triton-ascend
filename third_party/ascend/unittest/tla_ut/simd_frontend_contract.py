@@ -167,6 +167,9 @@ class _Recorder:
     def create_simd_vgather(self, *args):
         return self._record("vgather", *args)
 
+    def is_vld2_index_aligned(self, index, bits):
+        return False
+
     def create_simd_vld2(self, *args):
         return self._record("vld2", *args), _Handle("vld2-second")
 

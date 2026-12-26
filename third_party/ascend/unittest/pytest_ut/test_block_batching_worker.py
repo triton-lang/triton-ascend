@@ -625,10 +625,10 @@ def test_concurrent_publishers_preserve_flat_group_identity(tmp_path):
 
 
 @pytest.mark.parametrize('committed', [True, False])
-@pytest.mark.skip(reason="1221 sync leftover: published __grp__kernel.json child_paths is a list, test expects a dict")
 def test_publication_interruption_preserves_a_complete_flat_group(tmp_path, monkeypatch, committed):
     import json
-    cache = SimpleNamespace(cache_dir=str(tmp_path / 'standard-key'))
+    from triton.runtime.cache import FileCacheManager
+    cache = FileCacheManager(str(tmp_path / 'standard-key'))
     previous, group, manifest = _stage_group(cache, 'variant', 'old')
     worker._publish_artifacts(cache, previous, group, manifest)
     stage, group, manifest = _stage_group(cache, 'variant', 'new')
@@ -654,7 +654,9 @@ def test_publication_interruption_preserves_a_complete_flat_group(tmp_path, monk
         assert json.loads(Path(group['kernel.json']).read_text())['generation'] == ('new' if committed else 'old')
         if committed:
             assert Path(group['kernel.npubin']).stat().st_ino == inode
-        assert json.loads((directory / '__grp__kernel.json').read_text())['child_paths'] == group
+        # Both the path-map and relative-name index formats must resolve the
+        # complete group at its final location after an interrupted rename.
+        assert cache.get_group('kernel.json') == group
 
 
 def test_directory_recovery_after_writer_disappears(tmp_path):
@@ -670,9 +672,7 @@ def test_directory_recovery_after_writer_disappears(tmp_path):
         assert not previous.exists()
 
 
-@pytest.mark.skip(reason="1221 sync leftover: published __grp__kernel.json child_paths is a list, test expects a dict")
 def test_flat_candidate_cache_hit_force_compile_and_corruption(decline_compiler, monkeypatch):
-    import json
     from contextlib import ExitStack
     from triton import knobs
     compiler, _ = decline_compiler
@@ -698,7 +698,7 @@ def test_flat_candidate_cache_hit_force_compile_and_corruption(decline_compiler,
             if record is not None:
                 group = worker._publish_artifacts(cache, record['stage'], group, record['manifest'])
             assert all(Path(p).parent == Path(cache.cache_dir) for p in group.values())
-            assert json.loads(Path(cache.get_file('__grp__kernel.json')).read_text())['child_paths'] == group
+            assert cache.get_group('kernel.json') == group
     assert len(calls) == 2
     knobs.compilation.always_compile = False
     with ExitStack() as pending:

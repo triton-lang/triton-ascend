@@ -1618,7 +1618,188 @@ def test_ccu_program_builder_and_mailbox_layout():
             ctx_mod.CcuContext.get = orig_ctx_get
             if orig_npu is not None:
                 torch.npu = orig_npu
-        assert disp_sends == [[None, (1, 11)], [None, (2, 12)]]
+        assert disp_sends == [[(1, 11)], [(2, 12)]]
+
+    # Round-11 unit checks:
+    #   1. Store order in ccu_publish_slice_desc invalidates _WAKE_EPOCH_CONFIG (-1) before chunked generation store.
+    #   2. Non-unit initial_epoch=10 explicit launch (10) advances automatic recovery counter to -11 (while preserving
+    #      untouched stage seed -100 when overriding stage 0 to 1 < 100).
+    #   3. Unversioned wakeups (ready=0) are rejected whenever an explicit/floor epoch is active, and pending
+    #      descriptors (-2 / negative chunked src) are always rejected independently of candidate epoch.
+    #   4. Mixing functional and destination-passing collectives, uniform vs explicit [1, 1] all_to_all splits,
+    #      matmul_reduce_scatter num_chunks=1 vs 2 panel agreement, and reordered [2, 0] Gloo subgroup fallback.
+    mb_body_pub = (Path(
+        mb_mod.__file__).read_text().split("def ccu_publish_slice_desc(")[1].split("def ccu_publish_ready_value(")[0])
+    assert mb_body_pub.index("tl.store(stage_ctrl_ptr + _WAKE_EPOCH_CONFIG") < mb_body_pub.index(
+        "tl.store(stage_ctrl_ptr + rbw + 8 + slice_idx")
+
+    for chk_r11 in (1, 2):
+        c_r11 = _MockMailboxCtx(2)
+        if chk_r11 == 1:
+            mb_mod.CcuPipelinedMailbox._register_sidecar_kernel(c_r11, 1, 72, 136, False, True, spin_timeout_iters=2,
+                                                                track_peer_status=True)
+        else:
+            mb_mod.CcuPipelinedMailbox._register_chunked_kernel(c_r11, 2, True, True, spin_timeout_iters=2,
+                                                                track_peer_status=True)
+        ops_r11 = c_r11.ext.ops
+
+        def _r11_run(mem_d: dict[int, int], seq_n: int, exp_e: int | None = None) -> tuple[int, int, int]:
+            if exp_e is not None:
+                mem_d[100_000 + 135 * 8] = (-exp_e) & mask64
+            ka = ([100_000, 200_000, 1, 2, 300_000, 3, 400_000, 4]
+                  if chk_r11 == 1 else [100_000, 200_000, 1, 400_000, 300_000, 3])
+            ka.extend([500_000, 5, 600_000, (seq_n % 64) * 64, ((seq_n + 32) % 64) * 64, 700_000])
+            w_d = _run_ccu_ops(ops_r11, ka, mem_d)
+            pay_b = sum(nb for _, dst_a, nb in w_d if 300_000 <= dst_a < 400_000)
+            return mem_d[700_000], mb_mod._u64_to_i64(mem_d.get(400_000, 0)), pay_b
+
+        m_seed10 = {
+            100_000 + 4 * 8: (1 << 32) | 72,
+            100_000 + 6 * 8: 2 if chk_r11 == 2 else 0,
+            500_000 + mb_mod._ERR_GEN_BYTE_OFF: (-10) & mask64,
+            500_000 + mb_mod._ERR_INIT_SEED_BYTE_OFF: (-10) & mask64,
+            500_000 + mb_mod._ERR_EPOCH_MODE_BYTE_OFF: mb_mod._EPOCH_MODE_AUTO,
+            600_000: 800_000,
+            600_008: 7,
+        }
+        m_seed10.update({
+            100_000: 1,
+            100_000 + 8: 10,
+            100_000 + 16: (-10) & mask64,
+            100_000 + 72 * 8: 10,
+            100_000 + 8 * 8: 0,
+            100_000 + 9 * 8: 0,
+            100_000 + 10 * 8: 16 if chk_r11 == 2 else 32,
+            100_000 + 11 * 8: 16 if chk_r11 == 2 else 10,
+        })
+        if chk_r11 == 2:
+            m_seed10[100_000 + 80 * 8] = 10
+        assert _r11_run(m_seed10, 0, exp_e=10) == (0, 10, 32)
+        assert _r11_run(m_seed10, 1, exp_e=None) == (2, -11, 0)
+
+        if chk_r11 == 2:
+            m_dgen = {
+                100_000 + 4 * 8: (1 << 32) | 72,
+                100_000 + 6 * 8: 2,
+                500_000 + mb_mod._ERR_GEN_BYTE_OFF: (-1) & mask64,
+                500_000 + mb_mod._ERR_INIT_SEED_BYTE_OFF: (-1) & mask64,
+                500_000 + mb_mod._ERR_EPOCH_MODE_BYTE_OFF: mb_mod._EPOCH_MODE_AUTO,
+                600_000: 800_000,
+                600_008: 7,
+            }
+            assert _r11_run(m_dgen, 0, exp_e=1) == (2, -1, 0)
+            m_dgen.update({
+                100_000: 1,
+                100_000 + 8: (-1) & mask64,
+                100_000 + 16: (-2) & mask64,
+                100_000 + 72 * 8: 2,
+                100_000 + 8 * 8: 0,
+                100_000 + 9 * 8: 0,
+                100_000 + 10 * 8: 16,
+                100_000 + 11 * 8: 16,
+                100_000 + 80 * 8: 1,
+            })
+            assert _r11_run(m_dgen, 1, exp_e=2) == (2, -2, 0)
+
+        for exp_unv in (5, 1, None):
+            m_unv = {
+                100_000 + 4 * 8: (1 << 32) | 72,
+                100_000 + 6 * 8: 2 if chk_r11 == 2 else 0,
+                500_000 + mb_mod._ERR_GEN_BYTE_OFF: (-1) & mask64,
+                500_000 + mb_mod._ERR_INIT_SEED_BYTE_OFF: (-1) & mask64,
+                500_000 + mb_mod._ERR_EPOCH_MODE_BYTE_OFF: mb_mod._EPOCH_MODE_AUTO,
+                600_000: 800_000,
+                600_008: 7,
+                100_000: 1,
+                100_000 + 8: 0,
+                100_000 + 16: 0,
+                100_000 + 72 * 8: 0,
+                100_000 + 9 * 8: 0,
+            }
+            if chk_r11 == 2:
+                m_unv.update({100_000 + 8 * 8: (-1) & mask64, 100_000 + 10 * 8: 16, 100_000 + 11 * 8: 16})
+            else:
+                m_unv.update(
+                    {100_000 + 8 * 8: 0, 100_000 + 10 * 8: 32, 100_000 + 11 * 8: mb_mod._DESC_PENDING_GEN & mask64})
+            exp_neg_unv = -(exp_unv if exp_unv is not None else 1)
+            assert _r11_run(m_unv, 0, exp_e=exp_unv) == (2, exp_neg_unv, 0)
+
+    def _run_r11_pair(fn_r0, fn_r1):
+        r11_sends: list[list[object]] = [[], []]
+        r11_rs_bytes: list[list[int]] = [[], []]
+        r11_bar = threading.Barrier(2, timeout=3)
+        orig_is_i = ops_mod.dist.is_initialized
+        orig_gws = ops_mod.dist.get_world_size
+        orig_ago_op = ops_mod.dist.all_gather_object
+        orig_cget = ctx_mod.CcuContext.get
+        orig_npu_m = getattr(torch, "npu", None)
+        tls_p = threading.local()
+
+        def _ago_p(out_l, val_o, group=None):
+            rk_p = tls_p.rk
+            idx_p = len(r11_sends[rk_p])
+            r11_sends[rk_p].append(val_o)
+            r11_bar.wait()
+            out_l[:] = [lg[idx_p] for lg in r11_sends]
+
+        def _mk_pctx(rk_p: int):
+            fc = object.__new__(ctx_mod.CcuContext)
+            fc.rank, fc.world_size, fc.parent_group = rk_p, 2, None
+            fc._cache_generation = 0
+            fc.ordered_peers = [1 - rk_p]
+            fc.ccu_stream = type("_S", (), {"npu_stream": 2})()
+            fc.get_workspace = lambda _n, sh, dt: torch.zeros(sh, dtype=dt)
+            fc.mark_workspace_used = lambda *_a: None
+            fc.tensor_ptr_and_token = lambda _t: (rk_p + 10, rk_p + 20)
+            fc.sync_entry_stream = lambda *_a: None
+            fc.write_reduce_kernel_for_dtype = lambda _dt: (1, 0)
+            fc.launch_p2p_multi = lambda *_a, **_k: None
+            fc.launch_write_reduce = lambda _k, _tk, nb, _tr, **_kw: r11_rs_bytes[rk_p].append(nb)
+            fc.record_completion = lambda *_a: type("_W", (), {"wait": lambda self, *_x: None})()
+            return fc
+
+        p_ctxs = [_mk_pctx(0), _mk_pctx(1)]
+        try:
+            ops_mod.dist.is_initialized = lambda: True
+            ops_mod.dist.get_world_size = lambda *_a, **_k: 2
+            ops_mod.dist.all_gather_object = _ago_p
+            ctx_mod.CcuContext.get = classmethod(lambda _cls, _g=None: p_ctxs[tls_p.rk])
+            torch.npu = type("_NpuS", (),
+                             {"current_stream": staticmethod(lambda: type("_CS", (), {"npu_stream": 1})())})()
+
+            def _wrk(rk_p: int):
+                tls_p.rk = rk_p
+                return fn_r0() if rk_p == 0 else fn_r1()
+
+            with ThreadPoolExecutor(max_workers=2) as ex_p:
+                res_p = list(ex_p.map(_wrk, (0, 1)))
+        finally:
+            ops_mod.dist.is_initialized = orig_is_i
+            ops_mod.dist.get_world_size = orig_gws
+            ops_mod.dist.all_gather_object = orig_ago_op
+            ctx_mod.CcuContext.get = orig_cget
+            if orig_npu_m is not None:
+                torch.npu = orig_npu_m
+        return r11_sends, r11_rs_bytes, res_p
+
+    s_mix_ag, _, _ = _run_r11_pair(
+        lambda: ops_mod.all_gather(torch.ones((2, 4), dtype=torch.float16)),
+        lambda: coll_mod.ccu_all_gather_into_tensor(torch.empty(
+            (4, 4), dtype=torch.float16), torch.ones((2, 4), dtype=torch.float16)),
+    )
+    assert s_mix_ag == [[(10, 20)], [(11, 21)]]
+
+    _run_r11_pair(
+        lambda: ops_mod.all_to_all(torch.ones((2, 4), dtype=torch.float16)),
+        lambda: ops_mod.all_to_all(torch.ones((2, 4), dtype=torch.float16), [1, 1], [1, 1]),
+    )
+    _, rs_b_mm, _ = _run_r11_pair(
+        lambda: ops_mod.matmul_reduce_scatter(torch.ones(
+            (4, 32), dtype=torch.float16), torch.ones((32, 256), dtype=torch.float16), num_chunks=1),
+        lambda: ops_mod.matmul_reduce_scatter(torch.ones(
+            (4, 32), dtype=torch.float16), torch.ones((32, 256), dtype=torch.float16), num_chunks=2),
+    )
+    assert rs_b_mm == [[1024], [1024]]
 
 
 def test_ccu_torch_custom_ops_meta_shapes():
@@ -2941,6 +3122,56 @@ def run_distributed_ccu_verification() -> None:
         w_ps_rec.synchronize()
         for peer in ctx.ordered_peers:
             assert int(mb_r9_ps.stage_ready(0)[peer, 0, 0].item()) == 3
+        dist.barrier()
+
+        # Round-11 silicon checks:
+        #   1. Non-unit `initial_epoch=10` explicit launch (`expected_epoch=10`) followed by automatic timeout -> `-11`.
+        #   2. Mixed functional (`ccu.all_gather`) vs destination-passing (`ccu.ccu_all_gather_into_tensor`),
+        #      uniform `ccu.all_to_all` vs explicit `[1, ...]` splits, and `matmul_reduce_scatter` `num_chunks=1` vs `2`.
+        r11_dst = torch.zeros((world_size * asym_n, ), dtype=torch.bfloat16, device=device)
+        mb_r11 = ccu.CcuPipelinedMailbox(ctx, asym_src, r11_dst, num_local_slots=1, num_stages=2, initial_epoch=10,
+                                         spin_timeout_iters=200_000)
+        w_r11_ok = mb_r11.prelaunch(0, expected_epoch=10)
+        _ut_chunked_put_producer_kernel[(1, )](mb_r11.stage_ctrl(0), r11_dst, asym_src, 10, RANK=rank,
+                                               WORLD_SIZE=world_size, N_ELEMS=asym_n)
+        assert w_r11_ok is not None
+        w_r11_ok.synchronize()
+        for peer in ctx.ordered_peers:
+            assert int(mb_r11.stage_ready(0)[peer, 0, 0].item()) == 10
+        w_r11_tmo = mb_r11.prelaunch(0)
+        assert w_r11_tmo is not None
+        with pytest.raises(TimeoutError):
+            w_r11_tmo.synchronize()
+        for peer in ctx.ordered_peers:
+            assert int(mb_r11.stage_ready(0)[peer, 0, 0].item()) == -11
+        dist.barrier()
+
+        r11_ag_in = torch.full((4, 16), float(rank + 1), dtype=torch.float16, device=device)
+        if rank == 0:
+            r11_ag_out = ccu.all_gather(r11_ag_in)
+        else:
+            r11_ag_out = torch.empty((4 * world_size, 16), dtype=torch.float16, device=device)
+            ccu.ccu_all_gather_into_tensor(r11_ag_out, r11_ag_in)
+        for r_k in range(world_size):
+            assert float((r11_ag_out[r_k * 4:(r_k + 1) * 4].float() - (r_k + 1)).abs().max().item()) == 0.0
+
+        r11_a2a_in = (torch.arange(world_size * 2, device=device, dtype=torch.float16).unsqueeze(1).expand(-1, 8) +
+                      rank * 100).contiguous()
+        if rank == 0:
+            r11_a2a_out = ccu.all_to_all(r11_a2a_in)
+        else:
+            r11_a2a_out = ccu.all_to_all(r11_a2a_in, [2] * world_size, [2] * world_size)
+        r11_a2a_ref = torch.empty_like(r11_a2a_in)
+        dist.all_to_all_single(r11_a2a_ref, r11_a2a_in)
+        assert torch.equal(r11_a2a_out, r11_a2a_ref)
+
+        r11_mm_x = torch.full((world_size * 8, 32), float(rank + 1), dtype=torch.float16, device=device)
+        r11_mm_w = torch.ones((32, 256), dtype=torch.float16, device=device) * 0.25
+        r11_mm_out = ccu.matmul_reduce_scatter(r11_mm_x, r11_mm_w, num_chunks=(1 if rank == 0 else 2))
+        r11_mm_ref = torch.empty((8, 256), dtype=torch.float16, device=device)
+        dist.reduce_scatter_tensor(r11_mm_ref, torch.matmul(r11_mm_x, r11_mm_w))
+        torch.npu.synchronize()
+        assert float((r11_mm_out.float() - r11_mm_ref.float()).abs().max().item()) == 0.0
         dist.barrier()
 
         if rank == 0:

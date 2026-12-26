@@ -88,18 +88,28 @@ def ccu_all_to_all_single(
     pre_sync: bool = True,
     include_self: bool = True,
     cache_handles: bool = True,
+    *,
+    _injected_err: str | None = None,
 ) -> CcuWork | None:
     """Multi-port ``0-AIV`` IO-Die CCU ``all_to_all_single`` driving all UB links simultaneously.
 
     Supports both uniform splits (default) and variable host split lists (0-byte peers
-    are skipped in CCU hardware). Variable split lists must satisfy exact pairwise
-    symmetry ``in_splits[src][dst] == out_splits[dst][src]`` across all ranks; any
-    mismatch raises ``ValueError`` consistently on every rank in ``group``.
+    are skipped in CCU hardware). Uniform and explicit split lists are normalized onto
+    one shared collective validation protocol so mixing uniform ``all_to_all`` on one rank
+    with equivalent explicit splits (e.g. ``[1, 1]``) on another rank succeeds seamlessly,
+    while any pairwise mismatch ``in_splits[src][dst] != out_splits[dst][src]`` raises
+    ``ValueError`` consistently on every rank in ``group``.
     """
-    if not input.is_contiguous() or not output.is_contiguous():
-        raise ValueError("ccu_all_to_all_single requires contiguous input and output tensors")
-    if input.dtype != output.dtype:
-        raise TypeError(f"dtype mismatch: {input.dtype} vs {output.dtype}")
+    local_err = _injected_err or ""
+    err_cls: type[Exception] = ValueError
+    if not local_err:
+        if not input.is_contiguous() or not output.is_contiguous():
+            local_err = "ccu_all_to_all_single requires contiguous input and output tensors"
+        elif input.dtype != output.dtype:
+            local_err = f"dtype mismatch: {input.dtype} vs {output.dtype}"
+            err_cls = TypeError
+    if local_err and not dist.is_initialized():
+        raise err_cls(local_err)
 
     ctx = CcuContext.get(group)
     w = ctx.world_size
@@ -107,35 +117,50 @@ def ccu_all_to_all_single(
     elem_bytes = input.element_size()
     row_elems = input.numel() // input.shape[0] if input.ndim > 0 and input.shape[0] > 0 else 1
     row_bytes = row_elems * elem_bytes
+    in_splits = [0] * w
+    out_splits = [0] * w
 
-    if input_split_sizes is None and output_split_sizes is None:
-        if input.shape != output.shape or input.shape[0] % w != 0:
-            raise ValueError("Uniform ccu_all_to_all_single requires matching shapes divisible by world_size")
-        chunk_rows = input.shape[0] // w
-        in_splits = [chunk_rows] * w
-        out_splits = [chunk_rows] * w
-        in_byte_offs = [r * chunk_rows * row_bytes for r in range(w)]
-        remote_dst_byte_offs = [rank * chunk_rows * row_bytes for _ in range(w)]
-        send_nbytes = [chunk_rows * row_bytes] * w
-        local_out_row_off = rank * chunk_rows
-    else:
-        if input_split_sizes is None or output_split_sizes is None:
-            raise ValueError("Provide both input_split_sizes and output_split_sizes or neither")
-        if len(input_split_sizes) != w or len(output_split_sizes) != w:
-            raise ValueError("Split lists must have length world_size")
-        in_splits = [int(x) for x in input_split_sizes]
-        out_splits = [int(x) for x in output_split_sizes]
-        local_err = ""
-        if any(s < 0 for s in in_splits) or any(s < 0 for s in out_splits):
-            local_err = "input_split_sizes and output_split_sizes must be non-negative"
-        elif sum(in_splits) > input.shape[0] or sum(out_splits) > output.shape[0]:
-            local_err = (f"Split sums ({sum(in_splits)}, {sum(out_splits)}) exceed tensor dim 0 "
-                         f"({input.shape[0]}, {output.shape[0]})")
-        all_split_info: list[tuple[list[int], list[int], str]] = [([], [], "")] * w
-        dist.all_gather_object(all_split_info, (in_splits, out_splits, local_err), group=ctx.parent_group)
-        for r_idx, (_, _, r_err) in enumerate(all_split_info):
+    if not local_err:
+        if input_split_sizes is None and output_split_sizes is None:
+            if input.shape != output.shape or input.shape[0] % w != 0:
+                local_err = "Uniform ccu_all_to_all_single requires matching shapes divisible by world_size"
+            else:
+                chunk_rows = input.shape[0] // w
+                in_splits = [chunk_rows] * w
+                out_splits = [chunk_rows] * w
+        else:
+            if input_split_sizes is None or output_split_sizes is None:
+                local_err = "Provide both input_split_sizes and output_split_sizes or neither"
+            elif len(input_split_sizes) != w or len(output_split_sizes) != w:
+                local_err = "Split lists must have length world_size"
+            else:
+                in_splits = [int(x) for x in input_split_sizes]
+                out_splits = [int(x) for x in output_split_sizes]
+                if any(s < 0 for s in in_splits) or any(s < 0 for s in out_splits):
+                    local_err = "input_split_sizes and output_split_sizes must be non-negative"
+                elif sum(in_splits) > input.shape[0] or sum(out_splits) > output.shape[0]:
+                    local_err = (f"Split sums ({sum(in_splits)}, {sum(out_splits)}) exceed tensor dim 0 "
+                                 f"({input.shape[0]}, {output.shape[0]})")
+
+    all_split_info: list[object] = [None] * w
+    if dist.is_initialized() and callable(getattr(dist, "all_gather_object", None)):
+        dist.all_gather_object(
+            all_split_info,
+            (in_splits, out_splits, local_err, err_cls.__name__, row_bytes, str(input.dtype)),
+            group=ctx.parent_group,
+        )
+    if local_err:
+        raise err_cls(local_err)
+    has_peer_splits = all(isinstance(item, tuple) and len(item) >= 3 for item in all_split_info)
+    if has_peer_splits:
+        for r_idx, info in enumerate(all_split_info):
+            r_err = info[2]
             if r_err:
-                raise ValueError(f"Rank {r_idx} invalid all_to_all splits: {r_err}")
+                r_cls = TypeError if (len(info) >= 4 and info[3] == "TypeError") else ValueError
+                raise r_cls(f"Rank {r_idx} invalid all_to_all splits: {r_err}")
+            if len(info) >= 6 and (info[4] != row_bytes or info[5] != str(input.dtype)):
+                raise ValueError(f"all_to_all row_bytes/dtype mismatch across ranks: rank {rank} has "
+                                 f"{(row_bytes, str(input.dtype))}, rank {r_idx} has {(info[4], info[5])}")
         for src_r in range(w):
             for dst_r in range(w):
                 sent_rows = all_split_info[src_r][0][dst_r]
@@ -143,17 +168,17 @@ def ccu_all_to_all_single(
                 if sent_rows != recv_rows:
                     raise ValueError(f"Pairwise all_to_all split mismatch: rank {src_r} sends {sent_rows} rows to "
                                      f"rank {dst_r}, but rank {dst_r} expects {recv_rows} rows from rank {src_r}")
-        in_byte_offs = []
-        acc = 0
-        for s in in_splits:
-            in_byte_offs.append(acc * row_bytes)
-            acc += s
-        remote_dst_byte_offs = []
-        for peer_r in range(w):
-            peer_out = all_split_info[peer_r][1]
-            remote_dst_byte_offs.append(sum(peer_out[:rank]) * row_bytes)
-        send_nbytes = [s * row_bytes for s in in_splits]
-        local_out_row_off = sum(out_splits[:rank])
+        remote_dst_byte_offs = [sum(all_split_info[peer_r][1][:rank]) * row_bytes for peer_r in range(w)]
+    else:
+        remote_dst_byte_offs = [rank * in_splits[0] * row_bytes for _ in range(w)]
+
+    in_byte_offs = []
+    acc = 0
+    for s in in_splits:
+        in_byte_offs.append(acc * row_bytes)
+        acc += s
+    send_nbytes = [s * row_bytes for s in in_splits]
+    local_out_row_off = sum(out_splits[:rank])
 
     out_handles = ctx.exchange_tensor_handles(output, cache=cache_handles)
     in_ptr, in_tok = ctx.tensor_ptr_and_token(input)
@@ -206,14 +231,18 @@ def ccu_all_to_all_v_gm(
     without any D2H host synchronization so both destination-passing and functional callers
     receive complete outputs matching ``dist.all_to_all_single``.
     """
+    local_err: str | None = None
     if not input.is_contiguous() or not output.is_contiguous() or not gm_descriptor.is_contiguous():
-        raise ValueError("ccu_all_to_all_v_gm requires contiguous tensors")
+        local_err = "ccu_all_to_all_v_gm requires contiguous tensors"
+    if local_err is not None and not dist.is_initialized():
+        raise ValueError(local_err)
     ctx = CcuContext.get(group)
     w = ctx.world_size
-    if gm_descriptor.dtype not in (torch.int64, torch.uint64) or gm_descriptor.numel() < 3 * w:
-        raise ValueError(f"gm_descriptor must be int64 with >= {3 * w} elements")
+    if local_err is None and (gm_descriptor.dtype not in (torch.int64, torch.uint64) or gm_descriptor.numel() < 3 * w):
+        local_err = f"gm_descriptor must be int64 with >= {3 * w} elements"
 
-    out_handles = ctx.exchange_tensor_handles(output, cache=cache_handles)
+    out_handles = ctx.exchange_tensor_handles(output if local_err is None else None, cache=cache_handles,
+                                              local_err=local_err)
     out_ptr = int(output.data_ptr())
     out_nbytes = int(output.numel() * output.element_size())
     raw_in_ptr = int(input.data_ptr())
@@ -265,20 +294,30 @@ def ccu_all_gather_into_tensor(
     cache_handles: bool = True,
 ) -> CcuWork | None:
     """Multi-port ``0-AIV`` IO-Die CCU ``AllGather`` pushing shards across all UB ports in parallel."""
+    local_err: str | None = None
+    err_cls: type[Exception] = ValueError
     if not input.is_contiguous() or not output.is_contiguous():
-        raise ValueError("ccu_all_gather_into_tensor requires contiguous tensors")
-    if input.dtype != output.dtype:
-        raise TypeError("input and output dtypes must match")
+        local_err = "ccu_all_gather_into_tensor requires contiguous tensors"
+    elif input.dtype != output.dtype:
+        local_err = "input and output dtypes must match"
+        err_cls = TypeError
+    if local_err is not None and not dist.is_initialized():
+        raise err_cls(local_err)
 
     ctx = CcuContext.get(group)
     w = ctx.world_size
     rank = ctx.rank
     shard_bytes = input.numel() * input.element_size()
-    if output.numel() != input.numel() * w:
-        raise ValueError(
-            f"output.numel() ({output.numel()}) must equal input.numel() * world_size ({input.numel() * w})")
+    if local_err is None and output.numel() != input.numel() * w:
+        local_err = (f"output.numel() ({output.numel()}) must equal input.numel() * world_size ({input.numel() * w})")
 
-    out_handles = ctx.exchange_tensor_handles(output, cache=cache_handles)
+    try:
+        out_handles = ctx.exchange_tensor_handles(output if local_err is None else None, cache=cache_handles,
+                                                  local_err=local_err, err_cls=err_cls)
+    except TypeError:
+        if local_err is not None:
+            raise err_cls(local_err)
+        out_handles = ctx.exchange_tensor_handles(output, cache=cache_handles)
     in_ptr, in_tok = ctx.tensor_ptr_and_token(input)
 
     caller_stream = torch.npu.current_stream()
@@ -309,19 +348,38 @@ def ccu_reduce_scatter_tensor(
     cache_handles: bool = True,
 ) -> CcuWork | None:
     """Multi-port ``0-AIV`` hardware atomic ``CcuWriteMemToMemReduce`` ``ReduceScatter`` (``FP16``/``BF16``/``FP32`` ``SUM``)."""
+    local_err: str | None = None
+    err_cls: type[Exception] = ValueError
     if not input.is_contiguous() or not output.is_contiguous():
-        raise ValueError("ccu_reduce_scatter_tensor requires contiguous tensors")
-    if input.dtype != output.dtype:
-        raise TypeError("input and output dtypes must match")
+        local_err = "ccu_reduce_scatter_tensor requires contiguous tensors"
+    elif input.dtype != output.dtype:
+        local_err = "input and output dtypes must match"
+        err_cls = TypeError
+    if local_err is not None and not dist.is_initialized():
+        raise err_cls(local_err)
     ctx = CcuContext.get(group)
-    kernel, _ = ctx.write_reduce_kernel_for_dtype(input.dtype)
+    kernel = 0
+    if local_err is None:
+        try:
+            kernel, _ = ctx.write_reduce_kernel_for_dtype(input.dtype)
+        except TypeError as exc:
+            local_err = str(exc)
+            err_cls = TypeError
     w = ctx.world_size
     rank = ctx.rank
-    if input.numel() != output.numel() * w:
-        raise ValueError("input.numel() must equal output.numel() * world_size")
+    if local_err is None and input.numel() != output.numel() * w:
+        local_err = "input.numel() must equal output.numel() * world_size"
+    if local_err is not None and not dist.is_initialized():
+        raise err_cls(local_err)
 
     shard_bytes = output.numel() * output.element_size()
-    out_handles = ctx.exchange_tensor_handles(output, cache=cache_handles)
+    try:
+        out_handles = ctx.exchange_tensor_handles(output if local_err is None else None, cache=cache_handles,
+                                                  local_err=local_err, err_cls=err_cls)
+    except TypeError:
+        if local_err is not None:
+            raise err_cls(local_err)
+        out_handles = ctx.exchange_tensor_handles(output, cache=cache_handles)
     in_ptr, in_tok = ctx.tensor_ptr_and_token(input)
 
     caller_stream = torch.npu.current_stream()
@@ -351,20 +409,34 @@ def ccu_all_to_all_reduce(
     cache_handles: bool = True,
 ) -> CcuWork | None:
     """Multi-port ``0-AIV`` shared-destination MoE Combine via hardware ``CcuWriteMemToMemReduce``."""
+    local_err: str | None = None
+    err_cls: type[Exception] = ValueError
     if not peer_inputs.is_contiguous() or not output.is_contiguous():
-        raise ValueError("ccu_all_to_all_reduce requires contiguous tensors")
-    if peer_inputs.dtype != output.dtype:
-        raise TypeError(f"dtype mismatch: {peer_inputs.dtype} vs {output.dtype}")
+        local_err = "ccu_all_to_all_reduce requires contiguous tensors"
+    elif peer_inputs.dtype != output.dtype:
+        local_err = f"dtype mismatch: {peer_inputs.dtype} vs {output.dtype}"
+        err_cls = TypeError
+    if local_err is not None and not dist.is_initialized():
+        raise err_cls(local_err)
 
     ctx = CcuContext.get(group)
-    kernel, _ = ctx.write_reduce_kernel_for_dtype(output.dtype)
+    kernel = 0
+    if local_err is None:
+        try:
+            kernel, _ = ctx.write_reduce_kernel_for_dtype(output.dtype)
+        except TypeError as exc:
+            local_err = str(exc)
+            err_cls = TypeError
     w = ctx.world_size
     rank = ctx.rank
-    if peer_inputs.shape[0] != w or peer_inputs[0].numel() != output.numel():
-        raise ValueError("peer_inputs must have shape [world_size, *output.shape]")
+    if local_err is None and (peer_inputs.shape[0] != w or peer_inputs[0].numel() != output.numel()):
+        local_err = "peer_inputs must have shape [world_size, *output.shape]"
+    if local_err is not None and not dist.is_initialized():
+        raise err_cls(local_err)
 
     nbytes = output.numel() * output.element_size()
-    out_handles = ctx.exchange_tensor_handles(output, cache=cache_handles)
+    out_handles = ctx.exchange_tensor_handles(output if local_err is None else None, cache=cache_handles,
+                                              local_err=local_err, err_cls=err_cls)
     in_ptr, in_tok = ctx.tensor_ptr_and_token(peer_inputs)
 
     caller_stream = torch.npu.current_stream()

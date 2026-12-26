@@ -123,6 +123,13 @@ class CcuContext:
         if not dist.is_initialized():
             raise RuntimeError("torch.distributed must be initialized before creating a CCU subgroup")
         rank_list = [int(r) for r in ranks]
+        ng_params = inspect.signature(dist.new_group).parameters
+        supports_sort_ranks = ("sort_ranks" in ng_params
+                               or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in ng_params.values()))
+        is_reordered = rank_list != sorted(rank_list)
+        if is_reordered and not supports_sort_ranks:
+            raise ValueError(
+                "Non-ascending subgroup rank order requires PyTorch dist.new_group(..., sort_ranks=False) support")
         pg_opts = torch_npu._C._distributed_c10d.ProcessGroupHCCL.Options()
         pg_opts.hccl_config = {"hccl_op_expansion_mode": 6}
         kwargs: dict[str, Any] = {
@@ -130,14 +137,17 @@ class CcuContext:
             "backend": "hccl",
             "pg_options": pg_opts,
         }
-        if use_local_synchronization and "use_local_synchronization" in inspect.signature(dist.new_group).parameters:
+        if is_reordered:
+            kwargs["sort_ranks"] = False
+        if use_local_synchronization and ("use_local_synchronization" in ng_params
+                                          or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in ng_params.values())):
             kwargs["use_local_synchronization"] = True
         c10d = getattr(dist, "distributed_c10d", None) if kwargs.get("use_local_synchronization") else None
         orig_pg_name_fn = getattr(c10d, "_process_group_name", None) if c10d is not None else None
         if c10d is not None and callable(orig_pg_name_fn):
             world_obj = getattr(c10d, "_world", None)
             saved_gc = getattr(world_obj, "group_count", None) if world_obj is not None else None
-            ranks_key = tuple(sorted(rank_list))
+            ranks_key = tuple(rank_list) if is_reordered else tuple(sorted(rank_list))
 
             def _local_subgroup_name(*_args, **_kwargs):
                 counts = getattr(world_obj, "_ccu_local_pg_counts", None) if world_obj is not None else None
@@ -195,6 +205,8 @@ class CcuContext:
             raise ValueError(f"max_events_per_wave must be in [1, 16], got {self._max_events_per_wave}")
         self._use_gm_peer_args = self.n_peers > self._max_inline_peers
         self.ordered_peers = [(self.rank + d) % self.world_size for d in range(1, self.world_size)]
+        self._hccl_rank = self.rank
+        self._hccl_ordered_peers = list(self.ordered_peers)
         self.device_index = int(torch.npu.current_device())
         self.device = torch.device(f"npu:{self.device_index}")
         # In torch_npu (THNPModule_getCurrentRawStream -> c10_npu::getCurrentNPUStream),
@@ -255,10 +267,16 @@ class CcuContext:
                 ranks = list(range(self.world_size))
                 self.ccu_pg = dist.new_group(ranks=ranks, backend="hccl", pg_options=pg_opts)
             else:
-                ranks = dist.get_process_group_ranks(group)
+                ranks = [int(r) for r in dist.get_process_group_ranks(group)]
+                is_reordered = ranks != sorted(ranks)
                 ng_params = inspect.signature(dist.new_group).parameters
                 supports_local_sync = ("use_local_synchronization" in ng_params
                                        or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in ng_params.values()))
+                supports_sort_ranks = ("sort_ranks" in ng_params
+                                       or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in ng_params.values()))
+                ng_extra_kwargs: dict[str, Any] = {"use_local_synchronization": True}
+                if is_reordered and supports_sort_ranks:
+                    ng_extra_kwargs["sort_ranks"] = False
                 if supports_local_sync:
                     c10d = getattr(dist, "distributed_c10d", None)
                     pg_cls = getattr(dist, "ProcessGroup", None)
@@ -287,7 +305,7 @@ class CcuContext:
                                 ranks=ranks,
                                 backend="hccl",
                                 pg_options=pg_opts,
-                                use_local_synchronization=True,
+                                **ng_extra_kwargs,
                             )
                         finally:
                             c10d._process_group_name = orig_pg_name_fn
@@ -301,11 +319,27 @@ class CcuContext:
                                 ranks=ranks,
                                 backend="hccl",
                                 pg_options=pg_opts,
-                                use_local_synchronization=True,
+                                **ng_extra_kwargs,
                             )
                         finally:
                             if world_obj is not None and saved_gc is not None:
                                 world_obj.group_count = saved_gc
+                    # Preserve parent group rank ordering even on PyTorch <= 2.7 where `dist.new_group`
+                    # always sorts `ranks` inside `self.ccu_pg` / `self.hccl_comm`.
+                    ccu_ranks: list[int] | None = None
+                    if self.ccu_pg is not None and callable(getattr(dist, "get_process_group_ranks", None)):
+                        try:
+                            cand_ccu_ranks = [int(r) for r in dist.get_process_group_ranks(self.ccu_pg)]
+                            if len(cand_ccu_ranks) == self.world_size and set(cand_ccu_ranks) == set(ranks):
+                                ccu_ranks = cand_ccu_ranks
+                        except Exception:
+                            ccu_ranks = None
+                    if ccu_ranks is None:
+                        ccu_ranks = list(ranks) if (is_reordered and supports_sort_ranks) else sorted(ranks)
+                    if ccu_ranks != ranks:
+                        rank_map = [ccu_ranks.index(g_r) for g_r in ranks]
+                        self._hccl_rank = rank_map[self.rank]
+                        self._hccl_ordered_peers = [rank_map[p] for p in self.ordered_peers]
                 else:
                     raise RuntimeError(
                         "Subgroup passed to CcuContext does not have hccl_op_expansion_mode=6 enabled "
@@ -335,8 +369,8 @@ class CcuContext:
 
         self.thread_handle = int(self.ext.acquire_thread(self.hccl_comm, self._ccu_stream_ptr, int(notify_slots)))
         self.channels = tuple(
-            int(c)
-            for c in self.ext.acquire_ubc_channels(self.hccl_comm, self.rank, self.ordered_peers, int(notify_slots), 0))
+            int(c) for c in self.ext.acquire_ubc_channels(self.hccl_comm, self._hccl_rank, self._hccl_ordered_peers,
+                                                          int(notify_slots), 0))
         self._notify_slots = int(notify_slots)
         self._channel_lanes: list[tuple[int, ...]] = [self.channels]
 
@@ -449,8 +483,10 @@ class CcuContext:
         while len(self._channel_lanes) < int(num_lanes):
             lane_idx = len(self._channel_lanes)
             if self.n_peers > 0:
+                hccl_rk = getattr(self, "_hccl_rank", self.rank)
+                hccl_peers = getattr(self, "_hccl_ordered_peers", self.ordered_peers)
                 chs = tuple(
-                    int(c) for c in self.ext.acquire_ubc_channels(self.hccl_comm, self.rank, self.ordered_peers,
+                    int(c) for c in self.ext.acquire_ubc_channels(self.hccl_comm, hccl_rk, hccl_peers,
                                                                   self._notify_slots, lane_idx))
             else:
                 chs = ()
@@ -532,11 +568,13 @@ class CcuContext:
 
     def exchange_tensor_handles(
         self,
-        tensor: torch.Tensor,
+        tensor: torch.Tensor | None,
         cache: bool = True,
         *,
         collective_register: bool = False,
         force_exchange: bool = False,
+        local_err: str | None = None,
+        err_cls: type[Exception] = ValueError,
     ) -> list[tuple[int, int]]:
         """Exchange ``(data_ptr, mem_token)`` collectively across all ranks in ``parent_group``.
 
@@ -544,14 +582,35 @@ class CcuContext:
         :meth:`tensor_ptr_and_token`, while peer addresses/tokens are always exchanged collectively
         via ``dist.all_gather_object`` because an anonymous ``tensor`` argument carries no shared
         cross-rank registration identity (eliminating asymmetric cache deadlocks and cross-slice
-        misrouting across arbitrary views, slices, and re-allocations). Callers with an explicit
-        collectively agreed buffer name may retrieve pre-registered handles with zero communication
-        via :meth:`get_registered_handles`.
+        misrouting across arbitrary views, slices, and re-allocations). Any rank-local argument
+        error may be piggybacked via ``local_err`` so valid peers never hang in ``all_gather_object``
+        and mixing functional / destination-passing APIs uses a single unified collective exchange.
         """
         _ = (cache, collective_register, force_exchange)
-        ptr, tok = self.tensor_ptr_and_token(tensor)
-        gathered: list[tuple[int, int]] = [(0, 0)] * self.world_size
-        dist.all_gather_object(gathered, (ptr, tok), group=self.parent_group)
+        local_exc: Exception | None = None
+        payload: object
+        if local_err is not None:
+            local_exc = err_cls(local_err)
+            payload = ("__ccu_err__", err_cls.__name__, str(local_err))
+        else:
+            try:
+                assert tensor is not None, "tensor must not be None when local_err is None"
+                ptr, tok = self.tensor_ptr_and_token(tensor)
+                payload = (ptr, tok)
+            except Exception as exc:
+                if not (dist.is_initialized() and callable(getattr(dist, "all_gather_object", None))):
+                    raise
+                local_exc = exc
+                payload = ("__ccu_err__", type(exc).__name__, str(exc))
+        gathered: list[object] = [(0, 0)] * self.world_size
+        dist.all_gather_object(gathered, payload, group=self.parent_group)
+        if local_exc is not None:
+            raise local_exc
+        for peer_r, item in enumerate(gathered):
+            if isinstance(item, tuple) and len(item) == 3 and item[0] == "__ccu_err__":
+                _, cls_name, msg = item
+                peer_cls = TypeError if cls_name == "TypeError" else ValueError
+                raise peer_cls(f"Peer rank {peer_r} failed collective validation: {msg}")
         return gathered
 
     def get_registered_handles(self, name: str) -> list[tuple[int, int]]:

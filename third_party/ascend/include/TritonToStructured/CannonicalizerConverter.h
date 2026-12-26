@@ -378,6 +378,35 @@ private:
                                 ArrayRef<CandidateInfo> relayCandidates,
                                 PatternRewriter &rewriter) const;
 };
+
+// Folds Euclidean index reconstruction back to the dividend:
+//   (x % c) + (x / c) * c -> x
+// Handles signed/unsigned div/rem, commuted operands, optional matching
+// integer widening (extsi/extui), and one-level additive reassociation
+// (e.g. (base + (x % c)) + (x / c) * c -> base + x).
+class DivRemAddSimplifyPattern : public OpRewritePattern<arith::AddIOp> {
+public:
+  explicit DivRemAddSimplifyPattern(MLIRContext *context)
+      : OpRewritePattern<arith::AddIOp>(context) {}
+
+  LogicalResult matchAndRewrite(arith::AddIOp op,
+                                PatternRewriter &rewriter) const override;
+};
+
+// Folds Euclidean index reconstruction split across chained tt.addptr ops:
+//   tt.addptr(tt.addptr(base, x % c), (x / c) * c) -> tt.addptr(base, x)
+// Sound unconditionally for signed divsi/remsi (and subi(x, divsi(x, c) * c))
+// at any integer width; restricted for unsigned divui/remui to >=64-bit
+// operands or extui-widened >=64-bit offsets because tt.addptr sign-extends
+// sub-64-bit offsets.
+class AddPtrDivRemSimplifyPattern : public OpRewritePattern<triton::AddPtrOp> {
+public:
+  explicit AddPtrDivRemSimplifyPattern(MLIRContext *context)
+      : OpRewritePattern<triton::AddPtrOp>(context) {}
+
+  LogicalResult matchAndRewrite(triton::AddPtrOp op,
+                                PatternRewriter &rewriter) const override;
+};
 } // namespace CannonicalizerConverter
 
 #endif

@@ -254,6 +254,12 @@ void TritonToStructuredPass::populateTritonToStructuredCanonicalizationPatterns(
       patterns.getContext());
   // Rewrite the frontend bit-reversal `tl.flip` idiom into `ascend.flip`.
   patterns.add<BitReversalFlipToAscendFlipPattern>(patterns.getContext());
+  // Simplify Euclidean div/rem index reconstruction `(x % c) + (x / c) * c ->
+  // x` before structured pointer analysis and unstructured fallback.
+  patterns.add<CannonicalizerConverter::DivRemAddSimplifyPattern>(
+      patterns.getContext());
+  patterns.add<CannonicalizerConverter::AddPtrDivRemSimplifyPattern>(
+      patterns.getContext());
 }
 
 void TritonToStructuredPass::populateTritonToStructuredPatterns(

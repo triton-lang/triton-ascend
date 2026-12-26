@@ -11,7 +11,7 @@ from enum import Enum, IntEnum
 from triton.language.core import (builtin, dtype as triton_dtype, float32, float16, bfloat16, int8, int16, int32,
                                   float8e4nv, float8e5, _unwrap_if_constexpr)
 from ._decorator import experimental
-from .core import buffer, _row_major_strides
+from .core import buffer
 
 
 def _is_fp8_buffer(value):
@@ -563,17 +563,37 @@ def _load_nd2nz(src, dst, cache, builder):
     builder.create_tla_nd2nz(src.handle, dst.handle, attrs)
 
 
+def _check_dn2nz_layout(view, block):
+    # MTE2 flattens H and W. Only the distance between channel planes
+    # is programmable. A singleton H or N never uses its own stride.
+    n, channels, h, w = view.shape[:4]
+    batch, pitch, row, column = view.strides[:4]
+    if column != block or (h > 1 and row != w * block):
+        raise ValueError("DN2NZ requires contiguous spatial dimensions")
+    if pitch < h * w * block or pitch % block:
+        raise ValueError("DN2NZ requires non-overlapping channel planes with a whole-block pitch")
+    if n > 1 and batch != channels * pitch:
+        raise ValueError("DN2NZ requires the batch stride to equal the channel count times the pitch")
+
+
 def _load_dn2nz(src, dst, cache, builder):
     if cache is not None:
         raise ValueError("DN2NZ does not support l2_cache_ctrl")
     for view in (src, dst):
-        if None in view.shape or view.strides != _row_major_strides(view.shape):
-            raise ValueError("DN2NZ requires static contiguous NCHW and NC1HWC0 views")
-    # HIVM verifies ranks, shapes and dtypes. Check the MTE2 field limits here.
+        if None in view.shape or None in view.strides:
+            raise ValueError("DN2NZ requires static shapes and strides")
+    # HIVM verifies ranks, shape relationships and element types.
+    if len(src.shape) == 4:
+        _check_dn2nz_layout(src, 1)
     if len(dst.shape) == 5:
-        n, c1, h, w, _ = dst.shape
-        if n > 4095 or h * w > 16384 or c1 * h * w > 65535:
-            raise ValueError("DN2NZ requires N <= 4095, H*W <= 16384 and C1*H*W <= 65535")
+        n, c1, h, w, c0 = dst.shape
+        if dst.strides[4] != 1:
+            raise ValueError("DN2NZ requires contiguous C0 elements")
+        _check_dn2nz_layout(dst, c0)
+        # The C1 and matrix strides in MTE2_NZ_PARA count 32-byte blocks.
+        pitch = dst.strides[1] // c0
+        if n > 4095 or h * w > 16384 or pitch > 16384 or c1 * pitch > 65535:
+            raise ValueError("DN2NZ requires N <= 4095, H*W <= 16384, C1 pitch <= 16384 and C1*pitch <= 65535")
     builder.create_tla_dn2nz(src.handle, dst.handle)
 
 
@@ -582,11 +602,17 @@ def _load_dn2nz(src, dst, cache, builder):
 def load_gm_to_l1(src, dst, params=None, _semantic=None):
     """Loads GM data into L1 with ND-to-NZ (default) or DN-to-NZ conversion.
 
-    With ``mode=tla.LoadGM2L1Mode.ENABLE_DN2NZ``, use static contiguous
+    With ``mode=tla.LoadGM2L1Mode.ENABLE_DN2NZ``, use statically strided
     NCHW and NC1HWC0 views with matching float16, bfloat16 or float32 types.
     For ``(N, C, H, W)`` the destination is ``(N, ceil(C/C0), H, W, C0)``,
     where C0 occupies 32 bytes. One group is used and tail channels are
     zero-filled. GM offsets are allowed.
+
+    Each spatial plane must be dense. The GM channel pitch may exceed H*W
+    elements, for example to select one head from interleaved heads.
+    The L1 C1 pitch may exceed H*W whole C0 blocks, as in a tail subview
+    of a wider tile. For multiple batches, the N stride must equal the
+    number of channel planes times their pitch in each view.
 
     :param src: GM source in NCHW for DN2NZ or ND with a contiguous last dimension for ND2NZ.
         For ND2NZ on Ascend950, source and destination use matching float16,

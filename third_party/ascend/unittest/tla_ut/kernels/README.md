@@ -23,3 +23,6 @@ IR/compile-stage collection does not import the operator implementation.
 
 [Paged MLA](mla/README.md) follows the same layout under `kernels/mla/`.
 Its test module covers IR, device accuracy and opt-in serial profiling.
+
+[Sparse MLA and MiniMax-M3](sparse_mla/README.md) cover token and page
+selection, ragged decode and prefill, and AscendC comparisons.

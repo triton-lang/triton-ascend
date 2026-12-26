@@ -21,6 +21,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 from typing import Any, Callable
 import uuid
@@ -131,7 +132,36 @@ class CcuContext:
         }
         if use_local_synchronization and "use_local_synchronization" in inspect.signature(dist.new_group).parameters:
             kwargs["use_local_synchronization"] = True
-        pg = dist.new_group(**kwargs)
+        c10d = getattr(dist, "distributed_c10d", None) if kwargs.get("use_local_synchronization") else None
+        orig_pg_name_fn = getattr(c10d, "_process_group_name", None) if c10d is not None else None
+        if c10d is not None and callable(orig_pg_name_fn):
+            world_obj = getattr(c10d, "_world", None)
+            saved_gc = getattr(world_obj, "group_count", None) if world_obj is not None else None
+            ranks_key = tuple(sorted(rank_list))
+
+            def _local_subgroup_name(*_args, **_kwargs):
+                counts = getattr(world_obj, "_ccu_local_pg_counts", None) if world_obj is not None else None
+                if counts is None:
+                    counts = {}
+                    if world_obj is not None:
+                        try:
+                            setattr(world_obj, "_ccu_local_pg_counts", counts)
+                        except AttributeError:
+                            pass
+                seq = counts.get(ranks_key, 0)
+                counts[ranks_key] = seq + 1
+                tag = f"ccu_local_sub_{'_'.join(map(str, ranks_key))}_{seq}"
+                return hashlib.sha1(tag.encode("utf-8")).hexdigest()
+
+            c10d._process_group_name = _local_subgroup_name
+            try:
+                pg = dist.new_group(**kwargs)
+            finally:
+                c10d._process_group_name = orig_pg_name_fn
+                if world_obj is not None and saved_gc is not None:
+                    world_obj.group_count = saved_gc
+        else:
+            pg = dist.new_group(**kwargs)
         if pg is not None and pg is not dist.GroupMember.NON_GROUP_MEMBER:
             try:
                 setattr(pg, "_ccu_expansion_configured", True)
@@ -246,10 +276,9 @@ class CcuContext:
                         agreed_pg_name = gathered_names[0]
                     if agreed_pg_name is not None and c10d is not None and callable(orig_pg_name_fn):
                         world_obj = getattr(c10d, "_world", None)
+                        saved_gc = getattr(world_obj, "group_count", None) if world_obj is not None else None
 
                         def _agreed_process_group_name(*_args, **_kwargs):
-                            if world_obj is not None and hasattr(world_obj, "group_count"):
-                                world_obj.group_count += 1
                             return agreed_pg_name
 
                         c10d._process_group_name = _agreed_process_group_name
@@ -262,13 +291,21 @@ class CcuContext:
                             )
                         finally:
                             c10d._process_group_name = orig_pg_name_fn
+                            if world_obj is not None and saved_gc is not None:
+                                world_obj.group_count = saved_gc
                     else:
-                        self.ccu_pg = dist.new_group(
-                            ranks=ranks,
-                            backend="hccl",
-                            pg_options=pg_opts,
-                            use_local_synchronization=True,
-                        )
+                        world_obj = getattr(c10d, "_world", None) if c10d is not None else None
+                        saved_gc = getattr(world_obj, "group_count", None) if world_obj is not None else None
+                        try:
+                            self.ccu_pg = dist.new_group(
+                                ranks=ranks,
+                                backend="hccl",
+                                pg_options=pg_opts,
+                                use_local_synchronization=True,
+                            )
+                        finally:
+                            if world_obj is not None and saved_gc is not None:
+                                world_obj.group_count = saved_gc
                 else:
                     raise RuntimeError(
                         "Subgroup passed to CcuContext does not have hccl_op_expansion_mode=6 enabled "

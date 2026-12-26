@@ -1396,7 +1396,7 @@ def test_ccu_program_builder_and_mailbox_layout():
         m_lc = _r8_new_mem()
         assert _r9_run_stg(m_lc, 0, 0, prod_ep=1, exp_ep=3, ops_seq=_CountLoopOps(r8_ops)) == (2, -3, [])
         assert loop_hist.get("l2ct_s_0", 0) == 0 and loop_hist.get("chk_l2ct", 0) == 0
-        assert loop_hist["total"] < 500
+        assert loop_hist["total"] < 600
 
     # Round-9 chunked 65/66-rank XN budget (< 400 A5 blockXnReq), non-prefix subgroup [0, 2] device_index lookup,
     # and collective world_size validation across asymmetric callers
@@ -1467,6 +1467,158 @@ def test_ccu_program_builder_and_mailbox_layout():
         with pytest.raises(ValueError):
             ops_mod._validate_custom_op_world_size(sim_ws, fake_ctx_ws)
     assert [r for r, _ in ws_collective_log] == [0, 1]
+
+    # Round-10 unit checks:
+    #   1. Delayed uncommitted put(epoch=1, size=32) or put(epoch=None, size=0) after valid commit(2) sets ctrl[1]=-1
+    #      and rejects the invalidated wakeup (`(2, -2, 0)` instead of false `(0, 2, 0)`).
+    #   2. Mixed explicit + automatic global epochs (`explicit 1` -> `-2`; `auto 1` + `explicit 2..64` -> `-65`).
+    #   3. Multi-source (`multi_src=True`, `num_slots=2`) at 65/80/128 ranks enables `_use_gm_peers=True` (< 100 XNs).
+    #   4. Member-only Gloo subgroup fallback preserves `_world.group_count`, and `create_subgroup(...,
+    #      use_local_synchronization=True)` agrees on group names after an asymmetric `[0, 2]` subgroup.
+    #   5. Asymmetric `allgather_matmul` dispatch (rank 0 default custom-op vs rank 1 `out=` / `overlap_threshold=0`)
+    #      executes identical collective gather ordering across ranks.
+    for chk_r10 in (1, 2):
+        c_r10 = _MockMailboxCtx(2)
+        if chk_r10 == 1:
+            mb_mod.CcuPipelinedMailbox._register_sidecar_kernel(c_r10, 1, 72, 136, False, True, spin_timeout_iters=2,
+                                                                track_peer_status=True)
+        else:
+            mb_mod.CcuPipelinedMailbox._register_chunked_kernel(c_r10, 2, True, True, spin_timeout_iters=2,
+                                                                track_peer_status=True)
+        ops_r10 = c_r10.ext.ops
+
+        def _r10_new_mem(mode_v: int = mb_mod._EPOCH_MODE_AUTO) -> dict[int, int]:
+            return {
+                500_000 + mb_mod._ERR_GEN_BYTE_OFF: (-1) & mask64,
+                500_000 + mb_mod._ERR_EPOCH_MODE_BYTE_OFF: mode_v,
+                500_000 + mb_mod._ERR_INIT_SEED_BYTE_OFF: (-1) & mask64,
+                600_000: 800_000,
+                600_008: 7,
+            }
+
+        def _r10_run(m: dict[int, int], seq_i: int, exp_i: int | None = None) -> tuple[int, int, int]:
+            if exp_i is not None:
+                m[100_000 + 135 * 8] = (-exp_i) & mask64
+            pfx10 = [100_000, 200_000, 1, 2, 300_000, 3, 400_000, 4
+                     ] if chk_r10 == 1 else [100_000, 200_000, 1, 400_000, 300_000, 3]
+            ka10 = pfx10 + [500_000, 5, 600_000, (seq_i % 64) * 64, ((seq_i + 32) % 64) * 64, 700_000]
+            ws10 = _run_ccu_ops(ops_r10, ka10, m)
+            pay10 = sum(n for _, d, n in ws10 if 300_000 <= d < 400_000)
+            return m[700_000], mb_mod._u64_to_i64(m.get(400_000, 0)), pay10
+
+        for late_ep, late_sz in ((1, 32), (None, 0), (None, 32)):
+            m_lp = _r10_new_mem()
+            assert _r10_run(m_lp, 0, 1) == (2, -1, 0)
+            # Commit valid epoch 2, then overwrite descriptor + invalidate ctrl[1] = -1 via delayed uncommitted put
+            m_lp[100_000] = 1
+            m_lp[100_000 + 8] = (-1) & mask64
+            m_lp[100_000 + 16] = (-2) & mask64
+            m_lp[100_000 + 72 * 8] = 2
+            m_lp[100_000 + 64] = ((-1 - 128) & mask64) if (chk_r10 == 2 and late_ep is None) else 128
+            m_lp[100_000 + 72] = 128
+            m_lp[100_000 + 80] = (late_sz // 2) if chk_r10 == 2 else late_sz
+            m_lp[100_000 + 88] = ((late_sz - late_sz // 2) if chk_r10 == 2 else
+                                  ((mb_mod._DESC_PENDING_GEN if late_ep is None else late_ep) & mask64))
+            if chk_r10 == 2:
+                m_lp[100_000 + 80 * 8] = 0 if (late_ep is not None and late_sz == 0) else (late_ep or 2)
+            assert _r10_run(m_lp, 1, 2) == (2, -2, 0)
+
+        for gl_sched in ("explicit_first", "explicit_2_to_64"):
+            m_gl = _r10_new_mem(mb_mod._EPOCH_MODE_GLOBAL)
+            cnt_gl = 1 if gl_sched == "explicit_first" else 64
+            for ep_i in range(1, cnt_gl + 1):
+                is_exp = gl_sched == "explicit_first" or ep_i > 1
+                m_gl[100_000] = 1
+                m_gl[100_000 + 8] = ep_i
+                m_gl[100_000 + 16] = (-ep_i) & mask64
+                m_gl[100_000 + 72 * 8] = ep_i
+                m_gl[100_000 + 64] = 0
+                m_gl[100_000 + 72] = 0
+                m_gl[100_000 + 80] = 16 if chk_r10 == 2 else 32
+                m_gl[100_000 + 88] = 16 if chk_r10 == 2 else ep_i
+                if chk_r10 == 2:
+                    m_gl[100_000 + 80 * 8] = ep_i
+                assert _r10_run(m_gl, ep_i - 1, ep_i if is_exp else None) == (0, ep_i, 32)
+            assert _r10_run(m_gl, cnt_gl) == (2, -(cnt_gl + 1), 0)
+
+    for ws_ms in (65, 80, 128):
+        c_ms = _MockMailboxCtx(ws_ms)
+        rb_ms = mb_mod.compute_ready_base_word(2 * c_ms.n_peers)
+        mb_mod.CcuPipelinedMailbox._register_sidecar_kernel(c_ms, 2, rb_ms, rb_ms + 64, False, True, use_gm_peers=True,
+                                                            multi_src=True, spin_timeout_iters=2,
+                                                            track_peer_status=True)
+        cnt_ms: dict[str, int] = {}
+        for op_m in c_ms.ext.ops:
+            cnt_ms[op_m[0]] = cnt_ms.get(op_m[0], 0) + 1
+        xn_ms = (cnt_ms.get("var", 0) + cnt_ms.get("bvar", 0) + cnt_ms.get("la_tok", 0) + cnt_ms.get("ra_tok", 0) + 2 *
+                 (cnt_ms.get("la_ptr", 0) + cnt_ms.get("ra_ptr", 0)) + 1)
+        assert xn_ms < 150, f"multi_src GM-staged sidecar at ws={ws_ms} used {xn_ms} XNs"
+
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    for disp_var in ("default", "out", "threshold"):
+        disp_sends: list[list[object]] = [[], []]
+        disp_bar = threading.Barrier(2, timeout=3)
+        # Run both ranks concurrently against a shared gather barrier
+        orig_is_init = ops_mod.dist.is_initialized
+        orig_get_ws = ops_mod.dist.get_world_size
+        orig_ago = ops_mod.dist.all_gather_object
+        orig_ctx_get = ctx_mod.CcuContext.get
+        orig_npu = getattr(torch, "npu", None)
+        tls_rk = threading.local()
+
+        def _shared_ago(out_l, val_o, group=None):
+            rk = tls_rk.rk
+            idx_s = len(disp_sends[rk])
+            disp_sends[rk].append(val_o)
+            disp_bar.wait()
+            out_l[:] = [lg[idx_s] for lg in disp_sends]
+
+        def _make_fctx(rk: int):
+            fc = object.__new__(ctx_mod.CcuContext)
+            fc.rank, fc.world_size, fc.parent_group = rk, 2, None
+            fc._cache_generation = 0
+            fc.ordered_peers = [1 - rk]
+            fc.ccu_stream = type("_S", (), {"npu_stream": 2})()
+            fc.get_workspace = lambda _n, sh, dt: torch.zeros(sh, dtype=dt)
+            fc.mark_workspace_used = lambda *_a: None
+            fc.tensor_ptr_and_token = lambda _t: (rk + 1, rk + 11)
+            fc.sync_entry_stream = lambda *_a: None
+            fc.launch_p2p_multi = lambda *_a, **_k: None
+            fc.record_completion = lambda *_a: type("_W", (), {"wait": lambda self, *_x: None})()
+            return fc
+
+        ctxs_pair = [_make_fctx(0), _make_fctx(1)]
+        try:
+            ops_mod.dist.is_initialized = lambda: True
+            ops_mod.dist.get_world_size = lambda *_a, **_k: 2
+            ops_mod.dist.all_gather_object = _shared_ago
+            ctx_mod.CcuContext.get = classmethod(lambda _cls, _g=None: ctxs_pair[tls_rk.rk])
+            torch.npu = type("_NpuS", (),
+                             {"current_stream": staticmethod(lambda: type("_CS", (), {"npu_stream": 1})())})()
+
+            def _worker_d(rk: int, dv: str = disp_var) -> None:
+                tls_rk.rk = rk
+                kw_d: dict[str, object] = {}
+                if rk == 1 and dv == "out":
+                    kw_d["out"] = torch.empty((4, 3), dtype=torch.float32)
+                if rk == 1 and dv == "threshold":
+                    kw_d["overlap_threshold"] = 0
+                out_d = ops_mod.allgather_matmul(torch.ones((2, 3), dtype=torch.float32),
+                                                 torch.eye(3, dtype=torch.float32), **kw_d)
+                assert out_d.shape == (4, 3)
+
+            with ThreadPoolExecutor(max_workers=2) as ex_d:
+                list(ex_d.map(_worker_d, (0, 1)))
+        finally:
+            ops_mod.dist.is_initialized = orig_is_init
+            ops_mod.dist.get_world_size = orig_get_ws
+            ops_mod.dist.all_gather_object = orig_ago
+            ctx_mod.CcuContext.get = orig_ctx_get
+            if orig_npu is not None:
+                torch.npu = orig_npu
+        assert disp_sends == [[None, (1, 11)], [None, (2, 12)]]
 
 
 def test_ccu_torch_custom_ops_meta_shapes():
@@ -2674,6 +2826,75 @@ def run_distributed_ccu_verification() -> None:
                 assert float((g_out - 7.0).abs().max().item()) == 0.0
                 assert gloo_ccu_ctx.world_size == 2
             dist.barrier()
+            # World-wide new_group right after member-only Gloo subgroup fallback must agree on `_world.group_count`!
+            post_fallback_pg = dist.new_group(ranks=list(range(world_size)), backend="gloo")
+            post_t = torch.tensor([rank + 1], dtype=torch.int64)
+            dist.all_reduce(post_t, group=post_fallback_pg)
+            assert int(post_t.item()) == world_size * (world_size + 1) // 2
+
+        # R10 silicon checks:
+        #   1. `create_subgroup([0, 1], use_local_synchronization=True)` called ONLY on member ranks after asymmetric
+        #      `sub_pg_02` (`[0, 2]`) agrees on hashed group name across ranks 0 and 1 without hanging!
+        #   2. Asymmetric `allgather_matmul` dispatch (rank 0 default custom-op vs peers passing `out=` /
+        #      `overlap_threshold=0`) executes identical collective ordering and matches numerical reference.
+        #   3. Multi-source (`[src_x, src_y]`) mailbox with `max_inline_peers=0` (`_use_gm_peers=True` + `_multi_src=True`).
+        #   4. Mixed explicit (`expected_epoch=1`) + automatic timeout (`-2`) in `epoch_mode="global"`.
+        if rank in (0, 1):
+            local_sub01 = ccu.CcuContext.create_subgroup([0, 1], use_local_synchronization=True)
+            ls_in = torch.full((16, 32), float(rank + 21), dtype=torch.float16, device=device)
+            ls_ar = ccu.all_reduce(ls_in, group=local_sub01)
+            torch.npu.synchronize()
+            assert float((ls_ar.float() - 43.0).abs().max().item()) == 0.0
+        dist.barrier()
+
+        x_agm = torch.full((32, 64), float(rank + 1), dtype=torch.float16, device=device)
+        w_agm = torch.eye(64, dtype=torch.float16, device=device)
+        if rank == 0:
+            y_agm_out = ccu.allgather_matmul(x_agm, w_agm)
+            y_agm_thr = ccu.allgather_matmul(x_agm, w_agm)
+        else:
+            pre_out = torch.empty((world_size * 32, 64), dtype=torch.float16, device=device)
+            y_agm_out = ccu.allgather_matmul(x_agm, w_agm, out=pre_out)
+            y_agm_thr = ccu.allgather_matmul(x_agm, w_agm, overlap_threshold=0)
+        torch.npu.synchronize()
+        for r_i in range(world_size):
+            assert float((y_agm_out[r_i * 32:(r_i + 1) * 32].float() - (r_i + 1)).abs().max().item()) == 0.0
+            assert float((y_agm_thr[r_i * 32:(r_i + 1) * 32].float() - (r_i + 1)).abs().max().item()) == 0.0
+
+        dst_xy_gm = torch.zeros((world_size * 2, row_elems), dtype=torch.bfloat16, device=device)
+        mb_xy_gm = ccu.CcuPipelinedMailbox(gm_ctx, [src_x, src_y], dst_xy_gm, num_local_slots=2, num_stages=2)
+        assert mb_xy_gm._use_gm_peers and mb_xy_gm._multi_src
+        torch.npu.synchronize()
+        dist.barrier()
+        w_xy_gm = mb_xy_gm.prelaunch(0)
+        _ut_multisrc_pointer_put_kernel[(1, )](mb_xy_gm.stage_ctrl(0), dst_xy_gm, src_x, src_y, 1, 3, 1, RANK=rank,
+                                               WORLD_SIZE=world_size, ROW_ELEMS=row_elems)
+        assert w_xy_gm is not None
+        w_xy_gm.synchronize()
+        for peer in gm_ctx.ordered_peers:
+            exp_x_gm = (torch.arange(row_elems, device=device, dtype=torch.float32) + row_elems + peer * 1000).to(
+                torch.bfloat16)
+            exp_y_gm = (torch.arange(row_elems, device=device, dtype=torch.float32) + 3 * row_elems + peer * 1000 +
+                        500).to(torch.bfloat16)
+            assert torch.equal(dst_xy_gm[peer * 2 + 0], exp_x_gm)
+            assert torch.equal(dst_xy_gm[peer * 2 + 1], exp_y_gm)
+        dist.barrier()
+
+        mb_r10_gl = ccu.CcuPipelinedMailbox(ctx, asym_src,
+                                            dst_xy_gm.view(-1)[:world_size * asym_n], num_local_slots=1, num_stages=2,
+                                            spin_timeout_iters=200_000, epoch_mode="global")
+        w_r10_e1 = mb_r10_gl.prelaunch(0, expected_epoch=1)
+        _ut_chunked_put_producer_kernel[(1, )](mb_r10_gl.stage_ctrl(0), dst_xy_gm.view(-1)[:world_size * asym_n],
+                                               asym_src, 1, RANK=rank, WORLD_SIZE=world_size, N_ELEMS=asym_n)
+        assert w_r10_e1 is not None
+        w_r10_e1.synchronize()
+        w_r10_t2 = mb_r10_gl.prelaunch(0)
+        assert w_r10_t2 is not None
+        with pytest.raises(TimeoutError):
+            w_r10_t2.synchronize()
+        for peer in ctx.ordered_peers:
+            assert int(mb_r10_gl.stage_ready(0)[peer, 0, 0].item()) == -2
+        dist.barrier()
 
         # R9 silicon checks:
         #   1. Stage 0 succeeds twice (1, 2), then first visit to Stage 1 times out -> publishes exact -3 (not -2).

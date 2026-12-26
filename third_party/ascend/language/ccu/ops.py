@@ -127,9 +127,16 @@ def _validate_custom_op_world_size(
     return w
 
 
-def _all_gather_impl(input: torch.Tensor, group: dist.ProcessGroup | None = None) -> torch.Tensor:
+def _all_gather_impl(
+    input: torch.Tensor,
+    group: dist.ProcessGroup | None = None,
+    *,
+    _prevalidated: bool = False,
+) -> torch.Tensor:
     x = input if input.is_contiguous() else input.contiguous()
     ctx = CcuContext.get(group)
+    if not _prevalidated:
+        _validate_custom_op_world_size(ctx.world_size, ctx, sync_tensor=x)
     out = torch.empty((ctx.world_size * x.shape[0], *x.shape[1:]), dtype=x.dtype, device=x.device)
     ccu_all_gather_into_tensor(out, x, group=group, async_op=False)
     return out
@@ -168,8 +175,16 @@ def _all_to_all_impl(
     output_split_sizes: list[int] | None = None,
     input_split_sizes: list[int] | None = None,
     group: dist.ProcessGroup | None = None,
+    *,
+    _prevalidated: bool = False,
 ) -> torch.Tensor:
     x = input if input.is_contiguous() else input.contiguous()
+    if not _prevalidated:
+        ctx = CcuContext.get(group)
+        shape_err = None
+        if output_split_sizes is None and input_split_sizes is None and x.shape[0] % ctx.world_size != 0:
+            shape_err = f"input.shape[0] ({x.shape[0]}) must be divisible by world_size ({ctx.world_size})"
+        _validate_custom_op_world_size(ctx.world_size, ctx, extra_err=shape_err, sync_tensor=x)
     out_rows = x.shape[0] if output_split_sizes is None else sum(int(s) for s in output_split_sizes)
     out = torch.empty((out_rows, *x.shape[1:]), dtype=x.dtype, device=x.device)
     ccu_all_to_all_single(
@@ -203,10 +218,13 @@ def _allgather_matmul_impl(
     group: dist.ProcessGroup | None = None,
     *,
     overlap_threshold: int = _DEFAULT_AG_MM_OVERLAP_WORK_THRESHOLD,
+    _prevalidated: bool = False,
 ) -> torch.Tensor:
     x = x_local if x_local.is_contiguous() else x_local.contiguous()
     ctx = CcuContext.get(group)
     w = ctx.world_size
+    if not _prevalidated:
+        _validate_custom_op_world_size(w, ctx, sync_tensor=x)
     rank = ctx.rank
     m_local, k = x.shape
     _, n = weight.shape
@@ -389,7 +407,7 @@ if _HAS_TORCH_CUSTOM_OP:
     def _torch_op_all_gather(x: torch.Tensor, world_size: int) -> torch.Tensor:
         ctx = CcuContext.get(None)
         _validate_custom_op_world_size(world_size, ctx, sync_tensor=x)
-        return _all_gather_impl(x, group=None)
+        return _all_gather_impl(x, group=None, _prevalidated=True)
 
     @_torch_op_all_gather.register_fake
     def _(x: torch.Tensor, world_size: int) -> torch.Tensor:
@@ -425,7 +443,7 @@ if _HAS_TORCH_CUSTOM_OP:
         shape_err = (f"input.shape[0] ({x.shape[0]}) must be divisible by world_size ({ctx.world_size})" if x.shape[0] %
                      ctx.world_size != 0 else None)
         _validate_custom_op_world_size(world_size, ctx, extra_err=shape_err, sync_tensor=x)
-        return _all_to_all_impl(x, group=None)
+        return _all_to_all_impl(x, group=None, _prevalidated=True)
 
     @_torch_op_all_to_all.register_fake
     def _(x: torch.Tensor, world_size: int) -> torch.Tensor:
@@ -438,7 +456,7 @@ if _HAS_TORCH_CUSTOM_OP:
     def _torch_op_allgather_matmul(x_local: torch.Tensor, weight: torch.Tensor, world_size: int) -> torch.Tensor:
         ctx = CcuContext.get(None)
         _validate_custom_op_world_size(world_size, ctx, sync_tensor=x_local)
-        return _allgather_matmul_impl(x_local, weight, group=None)
+        return _allgather_matmul_impl(x_local, weight, group=None, _prevalidated=True)
 
     @_torch_op_allgather_matmul.register_fake
     def _(x_local: torch.Tensor, weight: torch.Tensor, world_size: int) -> torch.Tensor:

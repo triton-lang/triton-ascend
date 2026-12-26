@@ -141,14 +141,6 @@ def infer_func_core_type(module):
     return None
 
 
-def _has_simt_scope(module, operations):
-    scopes = [op for op in operations if op.get_name() == "scope.scope"]
-    if any(op.get_str_attr("vector_mode") == "simt" for op in scopes):
-        return True
-    # The generic Python operation binding cannot read dialect attributes.
-    return bool(scopes) and re.search(r"\bhivm\.vf_mode\s*=\s*#hivm\.vf_mode<SIMT>", str(module)) is not None
-
-
 def _infer_tla_kernel_mode(module, context):
     """Stamp the entry core type and mix mode on the kernel entry."""
     from triton._C.libtriton.ascend import ir as ascend_ir
@@ -207,10 +199,13 @@ def check_ttadapter(module):
     if len(entries) != 1:
         raise ValueError("expected exactly one public func.func kernel entry")
     entry = entries[0]
-    parallel_mode = "mix_simd_simt" if _has_simt_scope(module, operations) else "simd"
-    for key, value in (("global_kernel", "local"), ("parallel_mode", parallel_mode)):
-        if entry.get_str_attr(key) != value:
-            raise ValueError(f"kernel entry must have {key} = {value!r}")
+    if entry.get_str_attr("global_kernel") != "local":
+        raise ValueError("kernel entry must have global_kernel = 'local'")
+    parallel = entry.get_str_attr("parallel_mode")
+    if parallel not in ("simd", "mix_simd_simt"):
+        raise ValueError(f"unsupported kernel entry parallel_mode {parallel!r}")
+    if simt_regions and parallel != "mix_simd_simt":
+        raise ValueError("SIMT scopes require parallel_mode = 'mix_simd_simt'")
     mix = entry.get_str_attr("mix_mode")
     if mix not in ("aiv", "mix"):
         raise ValueError(f"kernel entry mix_mode must be 'aiv' or 'mix', got {mix!r}")

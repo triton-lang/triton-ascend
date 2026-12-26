@@ -74,6 +74,7 @@ def setup_unified_builder(main_builder, ascend_builder):
         'create_tla_load',
         'create_tla_store',
         'create_tla_nd2nz',
+        'create_tla_dn2nz',
         'create_tla_copy',
         'create_tla_l12ub',
         'create_tla_l12bt',

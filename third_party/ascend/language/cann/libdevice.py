@@ -2464,16 +2464,18 @@ def acos(arg0, _semantic=None):
     """
     Computes the inverse cosine (arccos) of the input parameter.
 
-    :param arg0: ``x``. Supported dtype(s): ``float32``.
+    :param arg0: ``x``. Supported dtype(s): ``float16``, ``bfloat16``, ``float32``.
     :type arg0: scalar or tl.tensor
     :return: The inverse cosine of the input parameter, in the range [0, π] radians.
-    :rtype: ``float32``
+    :rtype: Same dtype as the input.
     """
-    if arg0.dtype == core.dtype("fp32") and (_is_a5_target(_semantic) or _is_a3_target(_semantic)
-                                             or _is_a6_target(_semantic)):
-        return _libdevice_elementwise("", "", [arg0], {
+    arg0 = _semantic.to_tensor(arg0)
+    if _is_a5_target(_semantic) or _is_a3_target(_semantic) or _is_a6_target(_semantic):
+        x = _semantic.cast(arg0, core.float32)
+        result = _libdevice_elementwise("", "", [x], {
             (core.dtype("fp32"), ): ("__hmf_acos_fp32", core.dtype("fp32")),
         }, is_pure=True, workspace=(5, core.float32, True), _semantic=_semantic)
+        return _semantic.cast(result, arg0.dtype)
     else:
         pi = 3.1415926536
         pi_half = 1.5707963268
@@ -2481,9 +2483,7 @@ def acos(arg0, _semantic=None):
         eps = 1e-8
 
         # |x| < 0.5, acos(x) = pi/2 - [x + x*x²*(0.1666667 + x²*(0.075 + x²*(0.0446429 + 0.0303810*x²))]
-        arg0 = _semantic.to_tensor(arg0)
         abs_x = math.abs(arg0, _semantic=_semantic)
-        dtype = arg0.dtype
         arg0_2 = _semantic.mul(arg0, arg0, True)
         arg0_4 = _semantic.mul(arg0_2, arg0_2, True)
         arg0_6 = _semantic.mul(arg0_4, arg0_2, True)
@@ -2519,7 +2519,7 @@ def acos(arg0, _semantic=None):
 
         is_center = _semantic.less_than(abs_x, 0.6)
         res_mid_boundary = _semantic.where(is_center, acos_center, acos_mid_signed)
-        return res_mid_boundary
+        return _semantic.cast(res_mid_boundary, arg0.dtype)
 
 
 @core.builtin
@@ -2732,12 +2732,12 @@ def hypot(arg0, arg1, _semantic=None):
     """
     Computes the Euclidean distance between x and y.
 
-    :param arg0: ``x``. Supported dtype(s): ``float32``.
+    :param arg0: ``x``. Supported dtype(s): ``float16``, ``bfloat16``, ``float32``.
     :type arg0: scalar or tl.tensor
-    :param arg1: ``y``. Supported dtype(s): ``float32``.
+    :param arg1: ``y``. Supported dtype(s): ``float16``, ``bfloat16``, ``float32``.
     :type arg1: scalar or tl.tensor
     :return: The Euclidean distance between x and y.
-    :rtype: ``float32``
+    :rtype: Same dtype as the inputs when both have the same dtype.
     """
     arg0 = _semantic.to_tensor(arg0)
     arg1 = _semantic.to_tensor(arg1)
@@ -2746,13 +2746,29 @@ def hypot(arg0, arg1, _semantic=None):
         return _libdevice_elementwise("", "", [arg0, arg1], {
             (core.dtype("fp32"), core.dtype("fp32")): ("__hmf_hypot_fp32", core.dtype("fp32")),
         }, is_pure=True, workspace=(1, core.float32, True, 128), _semantic=_semantic)
-    else:
-        arg0 = _semantic.to_tensor(arg0)
-        arg1 = _semantic.to_tensor(arg1)
-        x2 = _semantic.mul(arg0, arg0, True)
-        y2 = _semantic.mul(arg1, arg1, True)
-        sum_res = _semantic.add(x2, y2, True)
-        return core.tensor(_semantic.builder.create_sqrt(sum_res.handle), sum_res.type)
+
+    dtype = arg0.dtype
+    half = dtype == arg1.dtype and dtype in (core.float16, core.bfloat16)
+    if half:
+        arg0 = _semantic.cast(arg0, core.float32)
+        arg1 = _semantic.cast(arg1, core.float32)
+    if half and dtype == core.bfloat16:
+        # BF16 spans the FP32 exponent range. Scale extreme values by exact powers
+        # of two so that squaring the larger magnitude stays in the normal range.
+        magnitude = _semantic.maximum(math.abs(arg0, _semantic=_semantic), math.abs(arg1, _semantic=_semantic),
+                                      core.PropagateNan.NONE)
+        large = _semantic.greater_than(magnitude, 2.0**63)
+        small = _semantic.less_than(magnitude, 2.0**-63)
+        scale = _semantic.where(large, 2.0**-72, _semantic.where(small, 2.0**72, 1.0))
+        arg0 = _semantic.mul(arg0, scale, True)
+        arg1 = _semantic.mul(arg1, scale, True)
+    x2 = _semantic.mul(arg0, arg0, True)
+    y2 = _semantic.mul(arg1, arg1, True)
+    sum_res = _semantic.add(x2, y2, True)
+    result = core.tensor(_semantic.builder.create_sqrt(sum_res.handle), sum_res.type)
+    if half and dtype == core.bfloat16:
+        result = _semantic.truediv(result, scale)
+    return _semantic.cast(result, dtype) if half else result
 
 
 @core.extern

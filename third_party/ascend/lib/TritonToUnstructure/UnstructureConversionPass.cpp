@@ -959,9 +959,12 @@ LogicalResult UnstructuredMemAccessConverter<MemAccOpTy>::matchAndRewrite(
   int64_t sizeInByte = getTypeSizeInByte(resultElementType);
 
   int64_t continuousSize = sizeInByte;
+  unsigned innerStructuredBegin = 0;
   for (int i = rank - 1; i >= 0; i--) {
-    if (!structuredAxes[i])
+    if (!structuredAxes[i]) {
+      innerStructuredBegin = i + 1;
       break;
+    }
     continuousSize *= resultShape[i];
   }
 
@@ -971,11 +974,11 @@ LogicalResult UnstructuredMemAccessConverter<MemAccOpTy>::matchAndRewrite(
       discreteSize *= resultShape[i];
   }
 
-  // Legacy (A2/A3) targets still rely on full-axis scalarization when the
-  // contiguous segment is not 32-byte aligned. Register-based targets (A5/A6)
-  // keep the structured axes and let NPUIR alignStorage/Copy2D decide.
-  if (!compileOn91095Flag && continuousSize % 32 != 0) {
-    llvm::fill(structuredAxes, false);
+  // Keep only the trailing structured segment when continuousSize is not a
+  // multiple of 32 bytes.
+  if (continuousSize % 32 != 0) {
+    std::fill(structuredAxes.begin(),
+              structuredAxes.begin() + innerStructuredBegin, false);
   }
 
   LLVM_DEBUG({

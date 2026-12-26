@@ -6,7 +6,8 @@
 // OPT: tt.load {{.*}}boundaryCheck
 // OPT: tt.store {{.*}}boundaryCheck
 // MEM-LABEL: tt.func public @checked_origin
-// MEM: %[[ORIGIN:.*]] = arith.select {{.*}} : index
+// MEM: %[[SELECTED:.*]] = arith.select {{.*}} : i32
+// MEM: %[[ORIGIN:.*]] = arith.index_cast %[[SELECTED]] : i32 to index
 // MEM: %[[OFF:.*]] = arith.muli %[[ORIGIN]], %{{.*}} : index
 // MEM: %[[SRC:.*]] = memref.reinterpret_cast %arg0 to offset: [%[[OFF]]], sizes: [8], strides: [3]
 // MEM: %[[SKIP:.*]] = arith.subi %{{.*}}, %[[ORIGIN]] : index

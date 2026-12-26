@@ -25,8 +25,15 @@ module attributes {hacc.target = #hacc.target<"Ascend910B2">} {
 // E2E: %[[BASE:.*]] = arith.index_cast %[[RAW]] : index to i64
 // E2E: %[[DESC:.*]]:3 = scope.scope : () -> (i64, i64, index)
 // E2E: scope.return %[[BASE]], %[[ONE]], %[[START]] : i64, i64, index
-// E2E-DAG: %[[STRIDE:.*]] = arith.index_cast %[[DESC]]#1 : i64 to index
-// E2E: %[[OFF:.*]] = arith.muli %[[DESC]]#2, %[[STRIDE]] : index
+// E2E: %[[CLAMP:.*]] = arith.maxsi %[[DESC]]#2,
+// E2E: %[[LOCAL:.*]] = arith.minsi %[[CLAMP]],
+// E2E: %[[SHIFT:.*]] = arith.subi %[[DESC]]#2, %[[LOCAL]] : index
+// E2E: %[[I64:.*]] = arith.index_cast %[[SHIFT]] : index to i64
+// E2E: %[[MOVE:.*]] = arith.muli %[[I64]], %[[DESC]]#1 : i64
+// E2E: %[[DISP:.*]] = arith.index_cast %[[MOVE]] : i64 to index
+// E2E: %[[STRIDE:.*]] = arith.index_cast %[[DESC]]#1 : i64 to index
+// E2E: %[[TILE:.*]] = arith.muli %[[LOCAL]], %[[STRIDE]] : index
+// E2E: %[[OFF:.*]] = arith.addi %[[DISP]], %[[TILE]] : index
 // E2E: %[[TMP:.*]] = memref.alloc() : memref<16xf32>
 // E2E: scf.for %[[LANE:[^ ]+]] =
 // E2E: %[[DELTA:.*]] = arith.muli %[[LANE]], %[[STRIDE]] : index

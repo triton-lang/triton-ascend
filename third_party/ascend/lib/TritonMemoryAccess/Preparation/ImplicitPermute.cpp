@@ -30,6 +30,7 @@
 #include "mlir/Dialect/Arith/Utils/Utils.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
+#include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Support/LogicalResult.h"
@@ -213,31 +214,29 @@ static Value coordinateRange(int64_t size, Location loc, PatternRewriter &rw) {
   return rw.create<arith::ExtSIOp>(loc, type.clone(rw.getI64Type()), range);
 }
 
-static FailureOr<Value> permutePointer(const ptr::PtrInfo &info,
+static FailureOr<Value> permutePointer(Value source, const ptr::PtrInfo &info,
                                        ArrayRef<int32_t> order, Location loc,
                                        PatternRewriter &rw) {
   auto shape = info.offsets.getShape();
   auto targetShape = permutedShape(shape, order);
   if (info.block) {
-    // Descriptor coordinates and base retain boundary-check semantics. The
-    // linear address origin already includes them and must not be added here.
-    const auto &block = *info.block;
+    // Permute the original descriptor operands directly. An optional
+    // advance is permuted separately, so its contribution is counted once.
+    auto make = source.getDefiningOp<MakeTensorPtrOp>();
+    if (!make)
+      return failure();
     SmallVector<Value> parentShape, strides, coordinates;
     SmallVector<int32_t> tileShape, canonicalOrder;
     for (int32_t axis : order) {
-      parentShape.push_back(
-          integerValue(block.parentShape[axis], rw.getI64Type(), loc, rw));
-      strides.push_back(integerValue(info.offsets.axes[axis].stride,
-                                     rw.getI64Type(), loc, rw));
-      coordinates.push_back(integerValue(block.coordinateOffsets[axis],
-                                         rw.getI32Type(), loc, rw));
+      parentShape.push_back(make.getShape()[axis]);
+      strides.push_back(make.getStrides()[axis]);
+      coordinates.push_back(make.getOffsets()[axis]);
       tileShape.push_back(shape[axis]);
       canonicalOrder.push_back(order.size() - 1 - canonicalOrder.size());
     }
     return rw
-        .create<MakeTensorPtrOp>(loc, block.descriptorBase, parentShape,
-                                 strides, coordinates, tileShape,
-                                 canonicalOrder)
+        .create<MakeTensorPtrOp>(loc, make.getBase(), parentShape, strides,
+                                 coordinates, tileShape, canonicalOrder)
         .getResult();
   }
 
@@ -449,6 +448,20 @@ LogicalResult permuteAccess(Op op, PatternRewriter &rw,
   }();
   if (failed(info))
     return failure();
+  // Keep the original iteration order when a merged block descriptor
+  // can alias. Direct dynamic-pitch descriptors retain their row path.
+  if constexpr (std::is_same_v<Op, StoreOp>) {
+    if (info->block && !hasDisjointLanes(info->offsets)) {
+      auto make = source.template getDefiningOp<MakeTensorPtrOp>();
+      if (!make ||
+          llvm::any_of(make->getOperands(),
+                       ptr::detail::isControlFlowDependent) ||
+          llvm::all_of(make.getStrides(), [](Value stride) {
+            return getConstantIntValue(stride).has_value();
+          }))
+        return failure();
+    }
+  }
   auto order = getMemoryAccessPermutation(*info);
   if (order.empty())
     return failure();
@@ -497,7 +510,7 @@ LogicalResult permuteAccess(Op op, PatternRewriter &rw,
     if (op.getMask())
       mask = transpose(op.getMask(), order, false, loc, rw);
   }
-  auto pointer = permutePointer(*info, order, loc, rw);
+  auto pointer = permutePointer(source, *info, order, loc, rw);
   if (failed(pointer))
     return failure();
   Value newPointer = *pointer;

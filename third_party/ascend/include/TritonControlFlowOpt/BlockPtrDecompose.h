@@ -28,8 +28,11 @@
 
 namespace mlir::triton::controlflow {
 
-// Triton-distributed-ascend includes this header to lower consume_token.
-// The implementation lives in TritonMemoryAccess.
+// Compatibility only: the pinned Triton-distributed-ascend still includes
+// this path in TritonDistributedToHIVM to lower distributed.consume_token.
+// TritonMemoryAccess owns the implementation.
+// TODO: Remove this header and its includes once the plugin migrates off
+// this path.
 /// Apply a type-preserving operation on a block pointer's scalar base.
 /// Operand zero and the single result are the pointer; trailing operands
 /// (e.g. a dependency token) are forwarded at the original operation site.

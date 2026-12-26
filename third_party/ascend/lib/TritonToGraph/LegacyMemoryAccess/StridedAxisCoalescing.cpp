@@ -22,7 +22,6 @@
 
 #include "TritonToGraph/LegacyMemoryAccess/StridedAxisCoalescing.h"
 
-#include "TritonMemoryAccess/Utils/BlockPointer.h"
 #include "TritonToGraph/GraphOptimization.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Math/IR/Math.h"
@@ -41,120 +40,88 @@ namespace StridedAxisCoalescing {
 using namespace mlir;
 using namespace triton;
 
-// Detects the FLA per-head strided base `base + (pid % S)` produced by
-// splitting the H axis (the contiguous axis folded onto the grid). Returns the
-// matching AddPtrOp, or a null AddPtrOp if `base` is not such an ih-split ptr.
+// The folded head is the scalar displacement pid % S. Select the same
+// addptr for eligibility, grid adjustment and 2D descriptor construction.
+static triton::GetProgramIdOp getHeadPid(Value offset, int64_t S) {
+  auto rem = offset.getDefiningOp<arith::RemSIOp>();
+  APInt divisor;
+  if (!rem || !matchPattern(rem.getRhs(), m_ConstantInt(&divisor)) ||
+      std::abs(divisor.getSExtValue()) != S)
+    return {};
+  Value pid = rem.getLhs();
+  while (isa_and_nonnull<arith::ExtSIOp, arith::TruncIOp>(pid.getDefiningOp()))
+    pid = pid.getDefiningOp()->getOperand(0);
+  return pid.getDefiningOp<triton::GetProgramIdOp>();
+}
+
 static triton::AddPtrOp findIhAddPtr(Value base, int64_t S) {
-  Value src = base;
-  while (auto addptr = src.getDefiningOp<triton::AddPtrOp>()) {
-    if (isa<RankedTensorType>(addptr.getPtr().getType()))
+  while (auto add = base.getDefiningOp<triton::AddPtrOp>()) {
+    if (isa<RankedTensorType>(add.getPtr().getType()))
       break;
-    if (auto rem = addptr.getOffset().getDefiningOp<arith::RemSIOp>()) {
-      APInt cC;
-      if (matchPattern(rem.getRhs(), m_ConstantInt(&cC)) &&
-          std::abs(cC.getSExtValue()) == S) {
-        Value lhs = rem.getLhs();
-        while (true) {
-          if (auto e = lhs.getDefiningOp<arith::ExtSIOp>()) {
-            lhs = e.getIn();
-            continue;
-          }
-          if (auto t = lhs.getDefiningOp<arith::TruncIOp>()) {
-            lhs = t.getIn();
-            continue;
-          }
-          break;
-        }
-        if (lhs.getDefiningOp<triton::GetProgramIdOp>())
-          return addptr;
-      }
-    }
-    src = addptr.getPtr();
+    if (getHeadPid(add.getOffset(), S))
+      return add;
+    base = add.getPtr();
   }
-  return triton::AddPtrOp();
+  return {};
 }
 
-// Mirror of findIhAddPtr that returns the program_id axis driving the ih split
-// (i.e. the grid dim the host launcher must divide by S), or -1 if `base` is
-// not such an ih-split ptr. Whenever findIhAddPtr succeeds this does too.
-static int32_t findIhAxis(Value base, int64_t S) {
-  Value src = base;
-  while (auto addptr = src.getDefiningOp<triton::AddPtrOp>()) {
-    if (isa<RankedTensorType>(addptr.getPtr().getType()))
-      break;
-    if (auto rem = addptr.getOffset().getDefiningOp<arith::RemSIOp>()) {
-      APInt cC;
-      if (matchPattern(rem.getRhs(), m_ConstantInt(&cC)) &&
-          std::abs(cC.getSExtValue()) == S) {
-        Value lhs = rem.getLhs();
-        while (true) {
-          if (auto e = lhs.getDefiningOp<arith::ExtSIOp>()) {
-            lhs = e.getIn();
-            continue;
-          }
-          if (auto t = lhs.getDefiningOp<arith::TruncIOp>()) {
-            lhs = t.getIn();
-            continue;
-          }
-          break;
-        }
-        if (auto pid = lhs.getDefiningOp<triton::GetProgramIdOp>())
-          return pid.getAxisAsInt();
-      }
+// The 2D descriptor shares all fields except the folded head across its
+// columns. A second use of the head, e.g. in an advance, cannot be shared.
+static bool hasUniformHeadFields(triton::MakeTensorPtrOp make, int64_t S,
+                                 int32_t axis) {
+  auto head = findIhAddPtr(make.getBase(), S);
+  if (!head || getHeadPid(head.getOffset(), S).getAxisAsInt() != axis)
+    return false;
+  SmallVector<Value> worklist(make.getOperands());
+  DenseSet<Value> visited;
+  while (!worklist.empty()) {
+    Value value = worklist.pop_back_val();
+    if (!visited.insert(value).second)
+      continue;
+    if (value == head.getResult()) {
+      worklist.push_back(head.getPtr());
+      continue;
     }
-    src = addptr.getPtr();
+    if (auto pid = getHeadPid(value, S); pid && pid.getAxisAsInt() == axis)
+      return false;
+    if (auto *def = value.getDefiningOp()) {
+      llvm::append_range(worklist, def->getOperands());
+      for (Region &region : def->getRegions())
+        for (Block &block : region)
+          llvm::append_range(worklist, block.getTerminator()->getOperands());
+    }
   }
-  return -1;
+  return true;
 }
 
-// Returns the i_h value `pid % S` (the per-head index feeding the ih split), or
-// null. Mirror of findIhAddPtr but yields the RemSIOp result itself, used to
-// check whether i_h also feeds a per-head scalar load (which coalescing cannot
-// lane-expand -- see the correctness guard in rewriteStridedAxisCoalesce).
-static Value findIhRem(Value base, int64_t S) {
-  Value src = base;
-  while (auto addptr = src.getDefiningOp<triton::AddPtrOp>()) {
-    if (isa<RankedTensorType>(addptr.getPtr().getType()))
-      break;
-    if (auto rem = addptr.getOffset().getDefiningOp<arith::RemSIOp>()) {
-      APInt cC;
-      if (matchPattern(rem.getRhs(), m_ConstantInt(&cC)) &&
-          std::abs(cC.getSExtValue()) == S)
-        return rem.getResult();
-    }
-    src = addptr.getPtr();
-  }
-  return Value();
-}
-
-static Value build2DBlockPtr(IRRewriter &rw,
-                             const triton::ptr::BlockPointerOperands &m1d,
+static Value build2DBlockPtr(IRRewriter &rw, triton::MakeTensorPtrOp m1d,
                              int64_t S, int64_t BT) {
-  triton::AddPtrOp ih = findIhAddPtr(m1d.base, S);
+  triton::AddPtrOp ih = findIhAddPtr(m1d.getBase(), S);
   if (!ih)
     return Value();
-  auto loc = m1d.make->getLoc();
-  rw.setInsertionPoint(m1d.make);
+  auto loc = m1d.getLoc();
+  rw.setInsertionPoint(m1d);
+  // Drop only the head index. Outer scalar displacements (including a
+  // wide block origin) still belong to the coalesced address.
+  SmallVector<triton::AddPtrOp> outer;
+  for (Value base = m1d.getBase(); base != ih.getResult();) {
+    auto add = base.getDefiningOp<triton::AddPtrOp>();
+    outer.push_back(add);
+    base = add.getPtr();
+  }
   Value newBase = ih.getPtr();
+  for (auto add : llvm::reverse(outer))
+    newBase = rw.create<triton::AddPtrOp>(add.getLoc(), add.getType(), newBase,
+                                          add.getOffset());
   Value cH = rw.create<arith::ConstantOp>(loc, rw.getI64IntegerAttr(S));
   Value c1 = rw.create<arith::ConstantOp>(loc, rw.getI64IntegerAttr(1));
-  SmallVector<Value, 2> shape{m1d.shape[0], cH};
-  SmallVector<Value, 2> strides{m1d.strides[0], c1};
-  Value row = m1d.offsets[0];
-  Value c0 =
-      rw.create<arith::ConstantOp>(loc, rw.getIntegerAttr(row.getType(), 0));
-  SmallVector<Value, 2> offsets{row, c0};
-  SmallVector<int32_t, 2> order{1, 0};
-  if (isa<triton::ascend::MakeBlockPtrOp>(m1d.make)) {
-    auto baseType = cast<triton::PointerType>(newBase.getType());
-    auto tile = RankedTensorType::get({BT, S}, baseType.getPointeeType());
-    auto ptrType = triton::PointerType::get(tile, baseType.getAddressSpace());
-    return rw.create<triton::ascend::MakeBlockPtrOp>(
-        loc, ptrType, newBase, shape, strides, offsets,
-        rw.getDenseI32ArrayAttr(order));
-  }
+  Value c0 = rw.create<arith::ConstantOp>(loc, rw.getI32IntegerAttr(0));
+  SmallVector<Value, 2> shape{m1d.getShape()[0], cH};
+  SmallVector<Value, 2> strides{m1d.getStrides()[0], c1};
+  SmallVector<Value, 2> offsets{m1d.getOffsets()[0], c0};
   SmallVector<int32_t, 2> blockShape{static_cast<int32_t>(BT),
                                      static_cast<int32_t>(S)};
+  SmallVector<int32_t, 2> order{1, 0};
   auto p = rw.create<triton::MakeTensorPtrOp>(loc, newBase, shape, strides,
                                               offsets, blockShape, order);
   return p.getResult();
@@ -205,16 +172,15 @@ void rewriteStridedAxisCoalesce(ModuleOp moduleOp) {
   // Collect the strided ih-base 1D loads (seeds). All must share one stride S
   // (the folded H axis); BT is the per-chunk tile length.
   SmallVector<triton::LoadOp> seeds;
-  Value firstBase;
   int64_t S = 0, BT = 0;
   moduleOp.walk([&](triton::LoadOp l) {
-    auto m = triton::ptr::BlockPointerOperands::get(l.getPtr());
+    auto m = l.getPtr().getDefiningOp<triton::MakeTensorPtrOp>();
     if (!m)
       return;
     auto rt = dyn_cast<RankedTensorType>(l.getResult().getType());
     if (!rt || rt.getRank() != 1)
       return;
-    auto strides = m->strides;
+    auto strides = m.getStrides();
     if (strides.empty())
       return;
     APInt sC;
@@ -223,10 +189,9 @@ void rewriteStridedAxisCoalesce(ModuleOp moduleOp) {
     int64_t s = std::abs(sC.getSExtValue());
     if (s <= 1)
       return;
-    if (!findIhAddPtr(m->base, s))
+    if (!findIhAddPtr(m.getBase(), s))
       return;
     if (S == 0) {
-      firstBase = m->base;
       S = s;
       BT = rt.getShape()[0];
     }
@@ -238,9 +203,15 @@ void rewriteStridedAxisCoalesce(ModuleOp moduleOp) {
     return;
 
   // The grid axis the launcher will divide by S (the pid feeding `pid % S`).
-  int32_t coalesceAxis = findIhAxis(firstBase, S);
-  if (coalesceAxis < 0)
-    return; // cannot identify the axis -> do not coalesce
+  auto first = seeds.front().getPtr().getDefiningOp<triton::MakeTensorPtrOp>();
+  Value ihRem = findIhAddPtr(first.getBase(), S).getOffset();
+  auto pid = getHeadPid(ihRem, S);
+  int32_t coalesceAxis = pid.getAxisAsInt();
+  for (auto load : seeds)
+    if (!hasUniformHeadFields(
+            load.getPtr().getDefiningOp<triton::MakeTensorPtrOp>(), S,
+            coalesceAxis))
+      return;
 
   // Full TA path: the launcher divides grid[coalesceAxis] by S, so the
   // kernel-visible num_programs(coalesceAxis) becomes grid/S. If the kernel
@@ -262,9 +233,9 @@ void rewriteStridedAxisCoalesce(ModuleOp moduleOp) {
   // chain on top of it (exp/neg/...) is lifted to [S] by get2D, and the splat
   // that feeds it into the tile becomes an [S]->[BT,S] broadcast. Bail only if
   // i_h reaches something we cannot lane-expand: a scalar load feeding an
-  // address (indirect gather), or a tensor load without a block descriptor.
+  // address (indirect gather), or a tensor load not via make_tensor_ptr.
   SmallVector<triton::LoadOp> headLoads;
-  if (Value ihRem = findIhRem(firstBase, S)) {
+  {
     SmallVector<Operation *> wl2(ihRem.getUsers().begin(),
                                  ihRem.getUsers().end());
     DenseSet<Operation *> seen2;
@@ -272,7 +243,7 @@ void rewriteStridedAxisCoalesce(ModuleOp moduleOp) {
       Operation *u = wl2.pop_back_val();
       if (!seen2.insert(u).second)
         continue;
-      if (isa<triton::MakeTensorPtrOp, triton::ascend::MakeBlockPtrOp>(u))
+      if (isa<triton::MakeTensorPtrOp>(u))
         continue; // block-ptr path: fine
       if (auto ld = dyn_cast<triton::LoadOp>(u)) {
         // per-head scalar load: must be scalar and must not itself feed
@@ -324,10 +295,10 @@ void rewriteStridedAxisCoalesce(ModuleOp moduleOp) {
 
   // Every sink store must also be a matching 1D stride-S ih-base block ptr.
   for (auto st : sinks) {
-    auto m = triton::ptr::BlockPointerOperands::get(st.getPtr());
-    if (!m || !findIhAddPtr(m->base, S))
+    auto m = st.getPtr().getDefiningOp<triton::MakeTensorPtrOp>();
+    if (!m || !hasUniformHeadFields(m, S, coalesceAxis))
       return;
-    auto os = m->strides;
+    auto os = m.getStrides();
     if (os.empty())
       return;
     APInt soC;
@@ -429,8 +400,8 @@ void rewriteStridedAxisCoalesce(ModuleOp moduleOp) {
 
   // Build 2D loads for the seeds.
   for (auto l : seeds) {
-    Value p2 = build2DBlockPtr(
-        rw, *triton::ptr::BlockPointerOperands::get(l.getPtr()), S, BT);
+    auto m = l.getPtr().getDefiningOp<triton::MakeTensorPtrOp>();
+    Value p2 = build2DBlockPtr(rw, m, S, BT);
     if (!p2)
       return;
     rw.setInsertionPoint(l);
@@ -535,8 +506,8 @@ void rewriteStridedAxisCoalesce(ModuleOp moduleOp) {
     Value val = get2D(st.getValue());
     if (!val)
       return;
-    Value p2 = build2DBlockPtr(
-        rw, *triton::ptr::BlockPointerOperands::get(st.getPtr()), S, BT);
+    auto m = st.getPtr().getDefiningOp<triton::MakeTensorPtrOp>();
+    Value p2 = build2DBlockPtr(rw, m, S, BT);
     if (!p2)
       return;
     rw.setInsertionPoint(st);
@@ -547,33 +518,17 @@ void rewriteStridedAxisCoalesce(ModuleOp moduleOp) {
   // i_b = divsi(get_program_id, S): with the H axis folded into the inner
   // tile the per-instance i_b becomes the raw program id. Redirect it (this
   // also fixes the new 2D block ptr bases, which reuse i_b).
-  if (triton::AddPtrOp ihA = findIhAddPtr(firstBase, S)) {
-    if (auto rem = ihA.getOffset().getDefiningOp<arith::RemSIOp>()) {
-      Value lhs = rem.getLhs();
-      while (true) {
-        if (auto e = lhs.getDefiningOp<arith::ExtSIOp>()) {
-          lhs = e.getIn();
-          continue;
-        }
-        if (auto t = lhs.getDefiningOp<arith::TruncIOp>()) {
-          lhs = t.getIn();
-          continue;
-        }
-        break;
-      }
-      SmallVector<arith::DivSIOp, 2> divs;
-      for (Operation *u : lhs.getUsers())
-        if (auto dv = dyn_cast<arith::DivSIOp>(u)) {
-          APInt dC;
-          if (dv.getLhs() == lhs &&
-              matchPattern(dv.getRhs(), m_ConstantInt(&dC)) &&
-              std::abs(dC.getSExtValue()) == S)
-            divs.push_back(dv);
-        }
-      for (auto dv : divs)
-        rw.replaceAllUsesWith(dv.getResult(), lhs);
-    }
+  SmallVector<arith::DivSIOp, 2> divs;
+  for (Operation *user : pid->getUsers()) {
+    auto div = dyn_cast<arith::DivSIOp>(user);
+    APInt divisor;
+    if (div && div.getLhs() == pid.getResult() &&
+        matchPattern(div.getRhs(), m_ConstantInt(&divisor)) &&
+        std::abs(divisor.getSExtValue()) == S)
+      divs.push_back(div);
   }
+  for (auto div : divs)
+    rw.replaceAllUsesWith(div.getResult(), pid.getResult());
 
   LLVM_DEBUG(
       llvm::dbgs() << "[" DEBUG_TYPE "] matched graph optimization rule "

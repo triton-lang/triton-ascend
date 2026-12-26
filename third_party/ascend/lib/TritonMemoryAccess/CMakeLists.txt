@@ -92,6 +92,7 @@ add_triton_library(TritonMemoryAccess
 
   LINK_LIBS PUBLIC
   TritonAdapterConversionPatterns
+  TritonControlFlowOpt
   MLIRLinalgDialect
   BiShengIRScopeDialect
   TritonToGraph

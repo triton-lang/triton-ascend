@@ -257,8 +257,6 @@ FailureOr<BoundaryCheckedPointer> materializeBoundaryCheckedMemoryPointer(
       return failure();
     return BoundaryCheckedPointer{*view, {}};
   };
-  // Only a source tt.make_tensor_ptr has i32 coordinates. Rebuilt blocks
-  // retain their effective index coordinates and original GM/UB subviews.
   // Ascend950 memory planning is sensitive to equivalent descriptor
   // expressions. Retain the legacy nonnegative coordinates for checked axes
   // while getMemoryBoundary keeps the original tile padding and lengths.
@@ -297,7 +295,10 @@ FailureOr<BoundaryCheckedPointer> materializeBoundaryCheckedMemoryPointer(
   SmallVector<Value> checkedCoordinates;
   for (int32_t axis : checks) {
     Value coordinate = rewriter.getRemappedValue(make.getOffsets()[axis]);
-    if (!coordinate || !coordinate.getType().isInteger(32))
+    // Keep GM and UB starts coupled for selected and loop-carried
+    // coordinates. The original block may be detached during conversion.
+    if (!coordinate || !coordinate.getType().isInteger(32) ||
+        ptr::detail::isControlFlowDependent(coordinate))
       return unchanged();
     checkedCoordinates.push_back(coordinate);
   }

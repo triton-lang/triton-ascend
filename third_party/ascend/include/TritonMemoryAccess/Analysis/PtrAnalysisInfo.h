@@ -35,13 +35,11 @@ namespace mlir::arith {
 class SelectOp;
 }
 namespace mlir::triton {
-
+class MakeTensorPtrOp;
 class AdvanceOp;
 } // namespace mlir::triton
 
 namespace mlir::triton::ptr {
-
-struct BlockPointerOperands;
 
 enum class AxisKind { Invariant, Structured, Unknown };
 
@@ -223,7 +221,7 @@ FailureOr<PtrInfo> insertPtrOffsets(
     llvm::function_ref<Value(Value, Value)> insert, OpBuilder &builder);
 
 // Block descriptor construction and coordinate updates.
-FailureOr<PtrInfo> makeBlockInfo(const BlockPointerOperands &op,
+FailureOr<PtrInfo> makeBlockInfo(triton::MakeTensorPtrOp op,
                                  const PtrInfo &base,
                                  ArrayRef<OpFoldResult> coordinates,
                                  OpBuilder &builder);

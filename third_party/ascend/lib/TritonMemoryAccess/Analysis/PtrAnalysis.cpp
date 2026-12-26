@@ -21,7 +21,6 @@
  */
 
 #include "TritonMemoryAccess/Analysis/PtrAnalysis.h"
-#include "TritonMemoryAccess/Utils/BlockPointer.h"
 #include "TritonMemoryAccess/Utils/PtrAnalysisUtils.h"
 #include "bishengir/Dialect/Scope/IR/Scope.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -297,8 +296,8 @@ FailureOr<PtrInfo> PtrAnalysis::parseOperation(Value value) {
   }
   // Block pointers derive coordinates and strides from their descriptors.
   if (block) {
-    if (auto make = BlockPointerOperands::get(value))
-      return parseMakeTensorPtr(*make);
+    if (auto make = value.getDefiningOp<triton::MakeTensorPtrOp>())
+      return parseMakeTensorPtr(make);
     if (auto op = value.getDefiningOp<triton::AdvanceOp>())
       return parseAdvance(op);
     return failure();
@@ -1113,10 +1112,9 @@ FailureOr<PtrInfo> PtrAnalysis::parseBitcast(triton::BitcastOp op) {
 }
 
 // Block pointer rules.
-FailureOr<PtrInfo>
-PtrAnalysis::parseMakeTensorPtr(const BlockPointerOperands &op) {
+FailureOr<PtrInfo> PtrAnalysis::parseMakeTensorPtr(triton::MakeTensorPtrOp op) {
   // Start from an ordinary scalar pointer with an index-typed base offset.
-  auto baseInfo = analyze(op.base);
+  auto baseInfo = analyze(op.getBase());
   if (failed(baseInfo))
     return failure();
   if (baseInfo->block || !baseInfo->offsets.valueType.isIndex())
@@ -1124,7 +1122,7 @@ PtrAnalysis::parseMakeTensorPtr(const BlockPointerOperands &op) {
 
   // Resolve each starting coordinate to its uniform index origin.
   SmallVector<OpFoldResult> coordinates;
-  for (Value coordinate : op.offsets) {
+  for (Value coordinate : op.getOffsets()) {
     auto sourceInfo = analyze(coordinate);
     if (failed(sourceInfo))
       return failure();
@@ -1134,7 +1132,7 @@ PtrAnalysis::parseMakeTensorPtr(const BlockPointerOperands &op) {
   }
 
   // Combine the base, coordinates and strides into the block descriptor.
-  builder.setInsertionPoint(op.make);
+  builder.setInsertionPoint(op);
   return makeBlockInfo(op, *baseInfo, coordinates, builder);
 }
 

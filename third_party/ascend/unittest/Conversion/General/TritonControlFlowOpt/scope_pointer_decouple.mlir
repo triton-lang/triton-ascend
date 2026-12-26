@@ -27,7 +27,16 @@ module {
 // CFO:         scope.return %[[ADDR]], %[[SIZE]], %[[STRIDE]], %[[NEXT]] : i64, i64, i64, index
 // CFO:       } {hivm.disable_auto_sync = true, hivm.tcore_type = #hivm.tcore_type<VECTOR>, noinline, scope_test_attr = "kept"}
 // CFO:       %[[PTR:.*]] = tt.int_to_ptr %[[SCOPE]]#0
-// CFO:       %[[BLOCK:.*]] = ascend.make_block_ptr %[[PTR]], [%[[SCOPE]]#1], [%[[SCOPE]]#2], [%[[SCOPE]]#3]
+// CFO: %[[LO:.*]] = arith.maxsi %[[SCOPE]]#3,
+// CFO: %[[R:.*]] = arith.minsi %[[LO]],
+// CFO: %[[LOCAL:.*]] = arith.index_cast %[[R]] : index to i32
+// CFO: %[[SHIFT:.*]] = arith.subi %[[SCOPE]]#3, %[[R]] : index
+// CFO: %[[D:.*]] = arith.index_cast %[[SHIFT]] : index to i64
+// CFO: %[[D64:.*]] = arith.muli %[[D]], %[[SCOPE]]#2 : i64
+// CFO: %[[PARENT:.*]] = arith.index_cast %[[SCOPE]]#1 : i64 to index
+// CFO: %[[REMAIN:.*]] = arith.subi %[[PARENT]],
+// CFO: %[[ADJUSTED:.*]] = tt.addptr %[[PTR]], %[[D64]] :
+// CFO: %[[BLOCK:.*]] = tt.make_tensor_ptr %[[ADJUSTED]], [%{{.*}}], [%[[SCOPE]]#2], [%[[LOCAL]]]
 // CFO:       tt.return %[[BLOCK]] : !tt.ptr<tensor<32xf16>>
 
 // -----
@@ -53,14 +62,14 @@ module {
 // CFO-DAG:   %[[SIZE:.*]] = arith.constant 16 : i64
 // CFO-DAG:   %[[STRIDE:.*]] = arith.constant 1 : i64
 // CFO-DAG:   %[[ZERO:.*]] = arith.constant 0 : i32
-// CFO:       %[[SCOPE:.*]]:6 = scope.scope : () -> (i32, i64, i64, i64, index, tensor<4xi32>) {
+// CFO:       %[[SCOPE:.*]]:6 = scope.scope : () -> (i32, i64, i64, i64, i32, tensor<4xi32>) {
 // CFO:         %[[ORDINARY:.*]] = arith.constant 7 : i32
 // CFO:         %[[TENSOR:.*]] = arith.constant dense<9> : tensor<4xi32>
-// CFO:         %[[START:.*]] = arith.index_cast %[[ZERO]] : i32 to index
-// CFO:         scope.return %[[ORDINARY]], %[[ADDR]], %[[SIZE]], %[[STRIDE]], %[[START]], %[[TENSOR]] : i32, i64, i64, i64, index, tensor<4xi32>
+// CFO-NOT: arith.index_cast
+// CFO:         scope.return %[[ORDINARY]], %[[ADDR]], %[[SIZE]], %[[STRIDE]], %[[ZERO]], %[[TENSOR]] : i32, i64, i64, i64, i32, tensor<4xi32>
 // CFO:       }
 // CFO:       %[[PTR:.*]] = tt.int_to_ptr %[[SCOPE]]#1
-// CFO:       %[[BLOCK:.*]] = ascend.make_block_ptr %[[PTR]], [%[[SCOPE]]#2], [%[[SCOPE]]#3], [%[[SCOPE]]#4]
+// CFO:       %[[BLOCK:.*]] = tt.make_tensor_ptr %[[PTR]], [%[[SCOPE]]#2], [%[[SCOPE]]#3], [%[[SCOPE]]#4]
 // CFO:       tt.return %[[BLOCK]] : !tt.ptr<tensor<16xf16>>
 
 // -----
@@ -157,7 +166,13 @@ module {
 // CFO:       %[[SCOPE:.*]]:4 = scope.scope : () -> (i64, i64, i64, index) {
 // CFO:         %[[START:.*]] = arith.index_cast %[[ZERO]] : i32 to index
 // CFO:         %[[FINAL:.*]] = scf.for {{.*}} iter_args(%[[POS:[^ ]+]] = %[[START]]) -> (index) {
-// CFO:           ascend.make_block_ptr %[[BASE]], [%[[SIZE]]], [%[[STRIDE]]], [%[[POS]]]
+// CFO: %[[IN_LO:.*]] = arith.maxsi %[[POS]],
+// CFO: %[[IN_R:.*]] = arith.minsi %[[IN_LO]],
+// CFO: %[[IN_LOCAL:.*]] = arith.index_cast %[[IN_R]] : index to i32
+// CFO: %[[IN_SHIFT:.*]] = arith.subi %[[POS]], %[[IN_R]] : index
+// CFO: %[[IN_D:.*]] = arith.index_cast %[[IN_SHIFT]] : index to i64
+// CFO: %[[IN_ADJUSTED:.*]] = tt.addptr %[[BASE]], %[[IN_D]] :
+// CFO: %[[CURRENT:.*]] = tt.make_tensor_ptr %[[IN_ADJUSTED]], [%{{.*}}], [%[[STRIDE]]], [%[[IN_LOCAL]]]
 // CFO:           %[[STEP:.*]] = arith.index_cast %[[ONE]] : i32 to index
 // CFO:           %[[NEXT:.*]] = arith.addi %[[POS]], %[[STEP]] : index
 // CFO:           scf.yield %[[NEXT]] : index
@@ -165,7 +180,16 @@ module {
 // CFO:         scope.return %[[ADDR]], %[[SIZE]], %[[STRIDE]], %[[FINAL]] : i64, i64, i64, index
 // CFO:       } {scope_test_attr = "outer"}
 // CFO:       %[[PTR:.*]] = tt.int_to_ptr %[[SCOPE]]#0
-// CFO:       %[[BLOCK:.*]] = ascend.make_block_ptr %[[PTR]], [%[[SCOPE]]#1], [%[[SCOPE]]#2], [%[[SCOPE]]#3]
+// CFO: %[[LO:.*]] = arith.maxsi %[[SCOPE]]#3,
+// CFO: %[[R:.*]] = arith.minsi %[[LO]],
+// CFO: %[[LOCAL:.*]] = arith.index_cast %[[R]] : index to i32
+// CFO: %[[SHIFT:.*]] = arith.subi %[[SCOPE]]#3, %[[R]] : index
+// CFO: %[[D:.*]] = arith.index_cast %[[SHIFT]] : index to i64
+// CFO: %[[D64:.*]] = arith.muli %[[D]], %[[SCOPE]]#2 : i64
+// CFO: %[[PARENT:.*]] = arith.index_cast %[[SCOPE]]#1 : i64 to index
+// CFO: %[[REMAIN:.*]] = arith.subi %[[PARENT]],
+// CFO: %[[ADJUSTED:.*]] = tt.addptr %[[PTR]], %[[D64]] :
+// CFO: %[[BLOCK:.*]] = tt.make_tensor_ptr %[[ADJUSTED]], [%{{.*}}], [%[[SCOPE]]#2], [%[[LOCAL]]]
 // CFO:       tt.return %[[BLOCK]] : !tt.ptr<tensor<16xf16>>
 
 // -----
@@ -205,7 +229,16 @@ module {
 // CFO:         scope.return %[[INNER]]#0, %[[INNER]]#1, %[[INNER]]#2, %[[NEXT]] : i64, i64, i64, index
 // CFO:       } {scope_test_attr = "outer"}
 // CFO:       %[[PTR:.*]] = tt.int_to_ptr %[[SCOPE]]#0
-// CFO:       %[[BLOCK:.*]] = ascend.make_block_ptr %[[PTR]], [%[[SCOPE]]#1], [%[[SCOPE]]#2], [%[[SCOPE]]#3]
+// CFO: %[[LO:.*]] = arith.maxsi %[[SCOPE]]#3,
+// CFO: %[[R:.*]] = arith.minsi %[[LO]],
+// CFO: %[[LOCAL:.*]] = arith.index_cast %[[R]] : index to i32
+// CFO: %[[SHIFT:.*]] = arith.subi %[[SCOPE]]#3, %[[R]] : index
+// CFO: %[[D:.*]] = arith.index_cast %[[SHIFT]] : index to i64
+// CFO: %[[D64:.*]] = arith.muli %[[D]], %[[SCOPE]]#2 : i64
+// CFO: %[[PARENT:.*]] = arith.index_cast %[[SCOPE]]#1 : i64 to index
+// CFO: %[[REMAIN:.*]] = arith.subi %[[PARENT]],
+// CFO: %[[ADJUSTED:.*]] = tt.addptr %[[PTR]], %[[D64]] :
+// CFO: %[[BLOCK:.*]] = tt.make_tensor_ptr %[[ADJUSTED]], [%{{.*}}], [%[[SCOPE]]#2], [%[[LOCAL]]]
 // CFO:       tt.return %[[BLOCK]] : !tt.ptr<tensor<16xf16>>
 
 // -----
@@ -252,7 +285,13 @@ module {
 // CFO:           %[[ELSE:.*]] = arith.addi %[[START1]], %[[STEP1]] : index
 // CFO:           scf.yield %[[ELSE]] : index
 // CFO:         }
-// CFO:         %[[BLOCK:.*]] = ascend.make_block_ptr %[[BASE]], [%[[SIZE]]], [%[[STRIDE]]], [%[[SELECTED]]]
+// CFO: %[[IN_LO:.*]] = arith.maxsi %[[SELECTED]],
+// CFO: %[[IN_R:.*]] = arith.minsi %[[IN_LO]],
+// CFO: %[[IN_LOCAL:.*]] = arith.index_cast %[[IN_R]] : index to i32
+// CFO: %[[IN_SHIFT:.*]] = arith.subi %[[SELECTED]], %[[IN_R]] : index
+// CFO: %[[IN_D:.*]] = arith.index_cast %[[IN_SHIFT]] : index to i64
+// CFO: %[[IN_ADJUSTED:.*]] = tt.addptr %[[BASE]], %[[IN_D]] :
+// CFO: %[[BLOCK:.*]] = tt.make_tensor_ptr %[[IN_ADJUSTED]], [%{{.*}}], [%[[STRIDE]]], [%[[IN_LOCAL]]]
 // CFO:         tt.load %[[BLOCK]]
 // CFO:         scope.return
 // CFO:       } {scope_test_attr = "resultless"}
@@ -278,10 +317,10 @@ module {
 // CFO-DAG:   %[[SIZE:.*]] = arith.constant 16 : i64
 // CFO-DAG:   %[[STRIDE:.*]] = arith.constant 1 : i64
 // CFO-DAG:   %[[ZERO:.*]] = arith.constant 0 : i32
-// CFO:       %[[SCOPE:.*]]:4 = scope.scope : () -> (i64, i64, i64, index) {
-// CFO:         %[[START:.*]] = arith.index_cast %[[ZERO]] : i32 to index
-// CFO:         scope.return %[[ADDR]], %[[SIZE]], %[[STRIDE]], %[[START]] : i64, i64, i64, index
+// CFO:       %[[SCOPE:.*]]:4 = scope.scope : () -> (i64, i64, i64, i32) {
+// CFO-NOT: arith.index_cast
+// CFO:         scope.return %[[ADDR]], %[[SIZE]], %[[STRIDE]], %[[ZERO]] : i64, i64, i64, i32
 // CFO:       } {hivm.disable_auto_sync = true, hivm.tcore_type = #hivm.tcore_type<VECTOR>, noinline, scope_test_attr = "all-preserved"}
 // CFO:       %[[PTR:.*]] = tt.int_to_ptr %[[SCOPE]]#0
-// CFO:       %[[BLOCK:.*]] = ascend.make_block_ptr %[[PTR]], [%[[SCOPE]]#1], [%[[SCOPE]]#2], [%[[SCOPE]]#3]
+// CFO:       %[[BLOCK:.*]] = tt.make_tensor_ptr %[[PTR]], [%[[SCOPE]]#1], [%[[SCOPE]]#2], [%[[SCOPE]]#3]
 // CFO:       tt.return %[[BLOCK]] : !tt.ptr<tensor<16xf16>>

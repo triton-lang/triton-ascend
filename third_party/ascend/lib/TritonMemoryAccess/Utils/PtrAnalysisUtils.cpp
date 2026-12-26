@@ -22,6 +22,7 @@
 
 #include "TritonMemoryAccess/Utils/PtrAnalysisUtils.h"
 #include "TritonMemoryAccess/Analysis/PtrAnalysis.h"
+#include "bishengir/Dialect/Scope/IR/Scope.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
@@ -364,6 +365,31 @@ bool hasNonWrappingAccessOffsets(OpFoldResult offsets) {
     llvm::append_range(worklist, def->getOperands());
   }
   return true;
+}
+
+bool isControlFlowDependent(Value value) {
+  SmallVector<Value> worklist{value};
+  llvm::DenseSet<Value> visited;
+  while (!worklist.empty()) {
+    Value current = worklist.pop_back_val();
+    if (!visited.insert(current).second)
+      continue;
+    if (auto arg = dyn_cast<BlockArgument>(current)) {
+      if (isa_and_nonnull<scf::WhileOp, scf::ForOp>(
+              arg.getOwner()->getParentOp()))
+        return true;
+      continue;
+    }
+    Operation *def = current.getDefiningOp();
+    if (isa<arith::SelectOp, scf::IfOp, scf::ForOp, scf::WhileOp,
+            scope::ScopeOp>(def))
+      return true;
+    if (isa<triton::IntToPtrOp, triton::AddPtrOp>(def) ||
+        def->getName().getDialectNamespace() ==
+            arith::ArithDialect::getDialectNamespace())
+      llvm::append_range(worklist, def->getOperands());
+  }
+  return false;
 }
 
 bool isKnownNonNegative(OpFoldResult operand, unsigned depth) {

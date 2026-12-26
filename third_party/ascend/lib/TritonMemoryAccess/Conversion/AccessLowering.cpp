@@ -23,6 +23,7 @@
 #include "AccessLowering.h"
 #include "AccessLoops.h"
 #include "IndirectAccess.h"
+#include "TritonMemoryAccess/Analysis/AccessLayout.h"
 #include "TritonMemoryAccess/Utils/MemoryAccessTags.h"
 #include "Utils/Utils.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -31,33 +32,6 @@
 #include "llvm/Support/MathExtras.h"
 
 namespace mlir::triton::memory_access {
-
-// A block store must cover distinct addresses. Sort strides so permutations
-// are accepted too. The occupied span includes gaps and can exceed numel.
-static bool hasDisjointLanes(const ptr::OffsetInfo &offsets) {
-  SmallVector<std::pair<int64_t, int64_t>> axes;
-  for (auto [axis, size] : llvm::zip_equal(offsets.axes, offsets.getShape())) {
-    if (size == 1)
-      continue;
-    if (!axis.stride)
-      return false;
-    auto stride = getConstantIntValue(axis.stride);
-    if (!stride || *stride == 0 ||
-        *stride == std::numeric_limits<int64_t>::min() ||
-        ShapedType::isDynamic(size))
-      return false;
-    axes.emplace_back(std::abs(*stride), size);
-  }
-  llvm::sort(axes);
-  int64_t span = 1;
-  for (auto [stride, size] : axes) {
-    int64_t delta;
-    if (stride < span || llvm::MulOverflow(stride, size - 1, delta) ||
-        llvm::AddOverflow(span, delta, span))
-      return false;
-  }
-  return true;
-}
 
 bool Access::canUseBlock() const {
   return isStructured() &&

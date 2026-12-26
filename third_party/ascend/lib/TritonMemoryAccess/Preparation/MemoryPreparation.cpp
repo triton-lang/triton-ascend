@@ -35,6 +35,7 @@
 #include "ascend/include/TritonToLinalg/FunctionConverter.h"
 #include "ascend/include/TritonToLinalg/MarkTensorKindPass.h"
 #include "bishengir/Dialect/Annotation/IR/Annotation.h"
+#include "bishengir/Dialect/Scope/IR/Scope.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/Builders.h"
@@ -104,21 +105,17 @@ static FailureOr<Value> physicalPointerSlots(Value ptr,
           .create<triton::AdvanceOp>(loc, type, *base, advance.getOffsets())
           .getResult();
     }
-    auto rebuild = [&](auto make) -> FailureOr<Value> {
-      auto base = physicalPointerSlots(make.getBase(), addresses, builder);
-      if (failed(base))
-        return failure();
-      return builder
-          .create<decltype(make)>(loc, type, *base, make.getShape(),
-                                  make.getStrides(), make.getOffsets(),
-                                  make.getOrderAttr())
-          .getResult();
-    };
-    if (auto make = ptr.getDefiningOp<triton::MakeTensorPtrOp>())
-      return rebuild(make);
-    if (auto make = ptr.getDefiningOp<ascend::MakeBlockPtrOp>())
-      return rebuild(make);
-    return failure();
+    auto make = ptr.getDefiningOp<triton::MakeTensorPtrOp>();
+    if (!make)
+      return failure();
+    auto base = physicalPointerSlots(make.getBase(), addresses, builder);
+    if (failed(base))
+      return failure();
+    return builder
+        .create<triton::MakeTensorPtrOp>(loc, type, *base, make.getShape(),
+                                         make.getStrides(), make.getOffsets(),
+                                         make.getOrderAttr())
+        .getResult();
   }
   auto address = addresses.get(ptr);
   if (failed(address))
@@ -238,7 +235,8 @@ LogicalResult prepareAccesses(ModuleOp moduleOp,
               auto ptr = dyn_cast<PointerType>(type);
               return ptr && isa<RankedTensorType>(ptr.getPointeeType());
             };
-            return isa<scf::ForOp, scf::WhileOp, scf::IfOp>(op) &&
+            return isa<scf::ForOp, scf::WhileOp, scf::IfOp, scope::ScopeOp>(
+                       op) &&
                            (llvm::any_of(op->getOperandTypes(), isBlock) ||
                             llvm::any_of(op->getResultTypes(), isBlock))
                        ? WalkResult::interrupt()

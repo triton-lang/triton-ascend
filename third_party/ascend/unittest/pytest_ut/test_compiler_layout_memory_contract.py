@@ -1050,6 +1050,7 @@ def test_ttir_to_linalg_merge_concat_load_buffer_is_a5_only(
         add_bubble_up_operation=noop,
         add_mark_redundant_reduce_index=noop,
         add_triton_to_linalg=noop,
+        add_triton_buffer_opt=noop,
         add_merge_concat_load_buffer=lambda _pm: merge_calls.append(arch),
     )
     monkeypatch.setattr(
@@ -1122,6 +1123,7 @@ def test_ttir_to_linalg_dynamic_cv_pipeline_is_a5_only(
         add_bubble_up_operation=noop,
         add_mark_redundant_reduce_index=noop,
         add_triton_to_linalg=noop,
+        add_triton_buffer_opt=noop,
         add_merge_concat_load_buffer=noop,
         set_enable_buffer_insert_optimization=noop,
         add_dynamic_cv_pipeline=lambda _pm, _compile_on_910_95: dynamic_cv_calls.append(arch),

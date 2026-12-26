@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       npuir_archive:
-        description: "NPUIR archive directory (npu-ir-latest or stable_YYYYMMDDhhmmss)"
+        description: "##NPUIR archive directory (npu-ir-latest or stable_YYYYMMDDhhmmss)"
         type: string
         default: npu-ir-latest
   push:

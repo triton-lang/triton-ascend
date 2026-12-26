@@ -1178,8 +1178,40 @@ def vscatter(src, dst, index, mask=None, _semantic=None):
     _semantic.builder.create_simd_vscatter(base, indices, index.handle, mask.handle, src.handle)
 
 
+def _unaligned_address(ptr, offsets, dtype, count, name, _semantic):
+    if ptr.space != "ub" or dtype != ptr.dtype or dtype not in (tl.float16, tl.bfloat16, tl.float32):
+        raise ValueError(f"unaligned {name} requires matching FP16, BF16 or FP32 UB types")
+    if len(offsets) != len(ptr.shape):
+        raise ValueError(f"unaligned {name} requires one offset per buffer dimension")
+    if ptr.strides[-1] != 1:
+        raise ValueError(f"unaligned {name} requires unit inner stride")
+    indices = []
+    for off, size in zip(offsets, ptr.shape):
+        off = _unwrap_if_constexpr(off)
+        if type(off) is int and (off < 0 or (size is not None and off >= size)):
+            raise ValueError(f"unaligned {name} offset is outside the buffer")
+        # The native index cast sign-extends narrow integers.
+        if isinstance(off, tensor) and off.dtype.is_int_unsigned():
+            off = _semantic.cast(off, tl.int64)
+        indices.append(off)
+
+    # A transfer may span packed rows. Only static offsets contribute to the lower bound.
+    span, required = 1, count
+    for size, stride, off in zip(ptr.shape[::-1], ptr.strides[::-1], indices[::-1]):
+        if stride != span:
+            break
+        if size is None:
+            return _resolve_base_and_indices(ptr, indices, _semantic)
+        if type(off) is int:
+            required += off * stride
+        span *= size
+    if required > span:
+        raise ValueError(f"unaligned {name} range is outside the contiguous buffer region")
+    return _resolve_base_and_indices(ptr, indices, _semantic)
+
+
 @builtin
-def vlds(ptr, offsets=None, *, dist=LOAD_DIST.NORM, elem=None, _semantic=None) -> vector:
+def vlds(ptr, offsets=None, *, dist=LOAD_DIST.NORM, elem=None, unaligned=False, _semantic=None) -> vector:
     """
     Vector-register load from UB (``ave.hir.vload``).
 
@@ -1192,6 +1224,9 @@ def vlds(ptr, offsets=None, *, dist=LOAD_DIST.NORM, elem=None, _semantic=None) -
         accepted
     :param elem: result element dtype; defaults to the buffer element type.
         Use ``tl.float8e4nv`` (E4M3FN) for the packed FP8 profile.
+    :param unaligned: compile-time bool. On Ascend950, allow element-aligned
+        NORM reads of matching FP16, BF16 or FP32 data. The caller must
+        ensure all 256 bytes are readable, including at runtime offsets.
     :return: full vector register (2048 bits, or 4096 bits for i64/u64)
     """
     if isinstance(ptr, buffer_access):
@@ -1206,13 +1241,22 @@ def vlds(ptr, offsets=None, *, dist=LOAD_DIST.NORM, elem=None, _semantic=None) -
         raise ValueError("use vld2 for a deinterleaving load")
     elem_tag = _elem_tag(elem_ty)
     lanes = _lanes_for(elem_tag)
-    base, indices = _resolve_base_and_indices(ptr, offsets, _semantic)
-    handle = _semantic.builder.create_simd_vlds(base, indices, elem_tag, lanes, dist)
+    unaligned = _unwrap_if_constexpr(unaligned)
+    if type(unaligned) is not bool:
+        raise TypeError("vlds unaligned must be a compile-time bool")
+    if unaligned:
+        if dist != "NORM":
+            raise ValueError("unaligned vlds requires NORM")
+        base, indices = _unaligned_address(ptr, offsets, _unwrap_if_constexpr(elem_ty), lanes, "vlds", _semantic)
+        handle = _semantic.builder.create_simd_vlds(base, indices, elem_tag, lanes, dist, True)
+    else:
+        base, indices = _resolve_base_and_indices(ptr, offsets, _semantic)
+        handle = _semantic.builder.create_simd_vlds(base, indices, elem_tag, lanes, dist)
     return vector(handle, vector_type(lanes, elem_ty))
 
 
 @builtin
-def vsts(ptr, offsets_or_val, val=None, *, dist=None, mask=None, _semantic=None):
+def vsts(ptr, offsets_or_val, val=None, *, dist=None, mask=None, unaligned_count=None, _semantic=None):
     """
     Vector-register masked store to UB (``ave.hir.masked_store``).
 
@@ -1224,6 +1268,10 @@ def vsts(ptr, offsets_or_val, val=None, *, dist=None, mask=None, _semantic=None)
     :param val: vector register to store
     :param dist: store distribution; defaults to ``NORM_B32``
     :param mask: predicate vector; defaults to an all-true ``pge <ALL>`` mask
+    :param unaligned_count: compile-time number of leading elements to store
+        at an element-aligned UB address on Ascend950. Use 1..128 with
+        FP16/BF16 and NORM_B16 or 1..64 with FP32 and NORM_B32. Omit
+        ``mask``. The prefix must fit in the view even at runtime offsets.
     """
     if isinstance(ptr, buffer_access):
         ptr, offsets = ptr.buffer, list(ptr.indices)
@@ -1240,9 +1288,20 @@ def vsts(ptr, offsets_or_val, val=None, *, dist=None, mask=None, _semantic=None)
     if dist is None:
         dist = "NORM_B32"
     ss.check_dist(dist, ss.STORE_DISTS, "vsts")
-    if mask is None:
-        mask = _all_mask(val_lanes, _semantic)
-    _check_mask(mask, val_lanes)
+    unaligned_count = _unwrap_if_constexpr(unaligned_count)
+    if unaligned_count is not None:
+        if _unwrap_if_constexpr(mask) is not None:
+            raise ValueError("vsts unaligned_count and mask are mutually exclusive")
+        if type(unaligned_count) is not int or not 1 <= unaligned_count <= val_lanes:
+            raise ValueError(f"vsts unaligned_count must be a compile-time integer in [1, {val_lanes}]")
+        tag = _elem_tag(val.dtype)
+        expected = f"NORM_B{_ELEM_SPECS[tag]}"
+        if dist != expected or val_lanes != _lanes_for(tag):
+            raise ValueError(f"unaligned vsts requires {expected} and a full register")
+        base, indices = _unaligned_address(ptr, offsets, val.dtype, unaligned_count, "vsts", _semantic)
+        _semantic.builder.create_simd_vsts(base, indices, val.handle, None, dist, unaligned_count)
+        return
+    mask = _resolve_mask(mask, val_lanes, _semantic)
     base, indices = _resolve_base_and_indices(ptr, offsets, _semantic)
     _semantic.builder.create_simd_vsts(base, indices, val.handle, mask.handle, dist)
 

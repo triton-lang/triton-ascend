@@ -50,6 +50,7 @@ python run_kernel.py
 | **运行与调度** | ENABLE_PRINT_UB_BITS | 0 或未设置 | 打开后可以获取当前UB占用量，给inductor使用。 | 0：不启用<br>1：启用 | |
 | **运行与调度** | NPU_DEVICE_LIMIT | 未设置 | 用户设置算子运行时最大aicore和vector_core,格式要求：数字以,分割。比如：14,28。| 无默认值| |
 | **其他** | TRITON_BENCH_METHOD | 未设置 | 使用昇腾NPU时，将`testing.py`中的`do_bench`切换为`do_bench_npu`（需配合`INDUCTOR_ASCEND_AGGRESSIVE_AUTOTUNE = 1`使用）。设为`default`时即使NPU可用，仍调用原`do_bench`函数。 | "npu"：切换为`do_bench_npu` | |
+| **其他** | TRITON_NPU_BENCH_RELIABLE | 0 | 当 `TRITON_BENCH_METHOD=npu` 时，为 NPU 自动调优及直接调用 `do_bench_npu` 启用最小值确认。 | `0` / `1` | |
 | **其他** | TRITON_REMOTE_RUN_CONFIG_PATH | path | 指定远程运行的配置路径。 | 直接给定path | |
 
 ## 编译选项

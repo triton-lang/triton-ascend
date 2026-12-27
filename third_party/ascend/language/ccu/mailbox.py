@@ -269,14 +269,14 @@ def ccu_wakeup_stage(stage_ctrl_ptr, neg_epoch=0, STAMP_PENDING: tl.constexpr = 
                 wake_val = ep_auto
             if neg_val == 0:
                 neg_val = z64 - ep_auto
-            st_cur = tl.sum(tl.where(d_lanes == 5, hdr, z64), axis=0)
-            st_gen = tl.sum(tl.where(d_lanes == 3, hdr, z64), axis=0)
-            if st_cur != 0:
-                if (st_gen == _PENDING_GEN) | (st_gen == ep_auto):
-                    tl.store(stage_ctrl_ptr + _STATUS_EPOCH_CONFIG, ep_auto)
-                elif st_gen != 0:
-                    tl.store(stage_ctrl_ptr + _STATUS_CONFIG, z64)
-                    tl.store(stage_ctrl_ptr + _STATUS_EPOCH_CONFIG, z64)
+        st_cur = tl.sum(tl.where(d_lanes == 5, hdr, z64), axis=0)
+        st_gen = tl.sum(tl.where(d_lanes == 3, hdr, z64), axis=0)
+        if st_cur != 0:
+            if (st_gen == _PENDING_GEN) | (st_gen == ep_stamp):
+                tl.store(stage_ctrl_ptr + _STATUS_EPOCH_CONFIG, ep_stamp)
+            elif (ep_stamp > 0) & (st_gen != 0):
+                tl.store(stage_ctrl_ptr + _STATUS_CONFIG, z64)
+                tl.store(stage_ctrl_ptr + _STATUS_EPOCH_CONFIG, z64)
         if chunks <= 1:
             is_gen_lane = (d_lanes == 3) | (d_lanes == 7)
             for w_off in range(8, rbw, 8):
@@ -294,7 +294,7 @@ def ccu_wakeup_stage(stage_ctrl_ptr, neg_epoch=0, STAMP_PENDING: tl.constexpr = 
                 is_pend_src = p_src < 0
                 if is_pend_src:
                     tl.store(stage_ctrl_ptr + 8 + p_idx * 4 + 0, (z64 - 1) - p_src)
-                if is_pend_src | (p_gen == _PENDING_GEN) | ((ep_auto > 0) & has_bytes & (p_gen == 0)):
+                if is_pend_src | (p_gen == _PENDING_GEN):
                     tl.store(stage_ctrl_ptr + rbw + 8 + p_idx, tl.where(has_bytes, ep_stamp, z64))
     tl.debug_barrier()
     lanes = tl.arange(0, 4)
@@ -325,8 +325,11 @@ def putmem_nbi(
     tl.static_assert(RANK >= 0 and RANK < WORLD_SIZE)
     z64 = tl.zeros((), dtype=tl.int64)
     pe64 = pe + z64
+    meta = tl.load(ctrl + _META_CONFIG)
+    nslots = tl.where(meta > 0, meta >> 32, 0)
     valid_pe = (pe64 >= 0) & (pe64 < WORLD_SIZE) & (pe64 != RANK)
-    if valid_pe:
+    valid_slot = (SLOT >= 0) & ((nslots <= 0) | (SLOT < nslots))
+    if valid_pe & valid_slot:
         peer_idx = (pe64 - RANK + WORLD_SIZE) % WORLD_SIZE - 1
         ccu_publish_slice_desc(ctrl,
                                SLOT * (WORLD_SIZE - 1) + peer_idx, src_byte_off, dst_byte_off, nbytes, epoch=epoch)
@@ -424,7 +427,7 @@ def commit(
             is_pend_src = p_src < 0
             if is_pend_src:
                 tl.store(ctrl + 8 + p_idx * 4 + 0, (z64 - 1) - p_src)
-            if is_pend_src | (p_gen == _PENDING_GEN) | (has_bytes & (p_gen == 0)):
+            if is_pend_src | (p_gen == _PENDING_GEN):
                 tl.store(ctrl + rbw + 8 + p_idx, tl.where(has_bytes, ep64, z64))
     if PUBLISH_READY:
         if READY_BASE_WORD is not None and SLOTS is not None:
@@ -902,11 +905,14 @@ class CcuPipelinedMailbox:
                 if callable(stream_fn) and (stream_cls is None or isinstance(self.ctx.ccu_stream, stream_cls)):
                     with stream_fn(self.ctx.ccu_stream):
                         ctrl_t[s:s + self.stages_per_launch, csw - 1] = -ep_i
+                        flush_fn = getattr(self.ctx, "_flush_host_task_queue", None)
+                        if flush_fn is not None:
+                            flush_fn(self.ctx.device_index)
+                else:
+                    ctrl_t[s:s + self.stages_per_launch, csw - 1] = -ep_i
                     flush_fn = getattr(self.ctx, "_flush_host_task_queue", None)
                     if flush_fn is not None:
                         flush_fn(self.ctx.device_index)
-                else:
-                    ctrl_t[s:s + self.stages_per_launch, csw - 1] = -ep_i
             elif ring is not None and hasattr(ring, "__setitem__"):
                 ring[self._err_ring_slots, 0] = -ep_i
 
@@ -1081,6 +1087,7 @@ class CcuPipelinedMailbox:
             v_rem_zero = b.var(0)
             v_neg_zero = b.var(0)
             v_neg_done = b.var(0)
+            v_auto_gen = b.var(0) if track_peer_status else 0
             v_sub_errs = [b.var(0) for _ in range(max(1, stages_per_launch))]
             blk = b.block_vars(4)
             v_ctrl_step = b.var(ctrl_stage_words * 8) if stages_per_launch > 1 else 0
@@ -1229,6 +1236,7 @@ class CcuPipelinedMailbox:
                 b.assign_imm(v_err_sent, _READY_ERR_U64)
                 b.assign_imm(v_last_rej_neg, 0)
                 if track_peer_status:
+                    b.assign_imm(v_auto_gen, 0)
                     # Resolve expected epoch: compute unwrapped global/per-stage automatic candidate first,
                     # then apply explicit `stage_gen_byte_off` override while advancing the global counter.
                     b.assign_imm(v_floor_neg, 0)
@@ -1340,20 +1348,8 @@ class CcuPipelinedMailbox:
                         b.assign_imm(v_off, _ERR_EPOCH_MODE_BYTE_OFF)
                         b.add(my_err_base, v_off, dst_var=v_dptr)
                         b.load_gm(v_dptr, v_rem_ep, 1)
-                        if stages_per_launch == 1:
-                            with b.if_block(v_rem_ep, _EPOCH_MODE_AUTO, CCU_COND_EQ, label=f"mb_wau_{tag}"):
-                                with b.if_block(v_exp_neg, 0, CCU_COND_EQ, label=f"mb_wax_{tag}"):
-                                    b.assign_imm(v_off, stage_prev_ep_byte_off)
-                                    b.add(ptr_var, v_off, dst_var=v_dptr)
-                                    b.load_gm(v_dptr, v_tmp, 1)
-                                    with b.if_block(v_tmp, 0, CCU_COND_EQ, label=f"mb_wap_{tag}"):
-                                        b.assign_imm(v_off, _ERR_COMMIT_CNT_BYTE_OFF)
-                                        b.add(my_err_base, v_off, dst_var=v_dptr)
-                                        b.load_gm(v_dptr, v_tmp, 1)
-                                        with b.if_block(v_tmp, 1, CCU_COND_EQ, label=f"mb_wac_{tag}"):
-                                            b.assign_imm(v_off, _ERR_INIT_SEED_BYTE_OFF)
-                                            b.add(my_err_base, v_off, dst_var=v_dptr)
-                                            b.load_gm(v_dptr, v_err_sent, 1)
+                        with b.if_block(v_rem_ep, _EPOCH_MODE_GLOBAL, CCU_COND_EQ, label=f"mb_wglf_{tag}"):
+                            b.add(v_err_sent, v_spin_one, dst_var=v_floor_neg)
                         with b.if_block(v_rem_ep, _EPOCH_MODE_PER_STAGE, CCU_COND_EQ, label=f"mb_wps_{tag}"):
                             b.assign_imm(v_off, stage_prev_ep_byte_off)
                             b.add(ptr_var, v_off, dst_var=v_dptr)
@@ -1477,10 +1473,9 @@ class CcuPipelinedMailbox:
                                     with b.if_block(v_tmp, 0, CCU_COND_EQ, label=f"mb_dgpt_{tag}"):
                                         b.assign_imm(v_neg_done, 0)
                                         b.assign_imm(v_sn_torn, 1)
-                                    with b.if_block(blk[3], 0, CCU_COND_NE, label=f"mb_dgg_{tag}"):
-                                        b.add(blk[3], v_rem_ep, dst_var=v_tmp)
-                                        with b.if_block(v_tmp, 0, CCU_COND_NE, label=f"mb_dgm_{tag}"):
-                                            b.assign_imm(v_neg_done, 0)
+                                    b.add(blk[3], v_rem_ep, dst_var=v_tmp)
+                                    with b.if_block(v_tmp, 0, CCU_COND_NE, label=f"mb_dgm_{tag}"):
+                                        b.assign_imm(v_neg_done, 0)
                                 with b.if_block(v_neg_done, 1, CCU_COND_EQ, label=f"mb_dga2_{tag}"):
                                     b.store_gm(v_eptr, blk[0], 4)
                                 with b.if_block(v_neg_done, 0, CCU_COND_EQ, label=f"mb_dgs_{tag}"):
@@ -1580,35 +1575,35 @@ class CcuPipelinedMailbox:
                                         b.assign_imm(v_sub_ok, 0)
                                         b.assign_var(v_sub_errs[sub_idx], v_prod_st)
                                 with b.if_block(v_cand_ep, 0, CCU_COND_NE, label=f"mb_cgen_{tag}"):
+                                    b.assign_var(v_sn_st_gen, v_err_sent)
                                     b.assign_var(v_err_sent, v_cand_neg)
                                     b.assign_imm(v_off, stage_prev_ep_byte_off)
                                     b.add(ptr_var, v_off, dst_var=v_dptr)
                                     b.load_gm(v_dptr, v_eptr, 1)
                                     b.store_gm(v_dptr, v_cand_neg, 1)
-                                    b.assign_imm(v_off, _ERR_COMMIT_CNT_BYTE_OFF)
-                                    b.add(my_err_base, v_off, dst_var=v_dptr)
-                                    b.load_gm(v_dptr, v_tmp, 1)
-                                    b.add(v_tmp, v_spin_one, dst_var=v_tmp)
-                                    b.store_gm(v_dptr, v_tmp, 1)
                                     if stages_per_launch == 1:
                                         with b.if_block(v_is_explicit, 0, CCU_COND_EQ, label=f"mb_cga_{tag}"):
-                                            b.assign_imm(v_off, _ERR_EPOCH_MODE_BYTE_OFF)
-                                            b.add(my_err_base, v_off, dst_var=v_dptr)
-                                            b.load_gm(v_dptr, v_rem_ep, 1)
-                                            with b.if_block(v_rem_ep, _EPOCH_MODE_AUTO, CCU_COND_EQ,
-                                                            label=f"mb_cgm_{tag}"):
-                                                with b.if_block(v_eptr, 0, CCU_COND_EQ, label=f"mb_cgf_{tag}"):
-                                                    b.assign_imm(v_off, _ERR_LAST_ACC_BYTE_OFF)
-                                                    b.add(my_err_base, v_off, dst_var=v_eptr)
-                                                    b.load_gm(v_eptr, v_tmp, 1)
-                                                    with b.if_block(v_tmp, 0, CCU_COND_NE, label=f"mb_cgl_{tag}"):
-                                                        b.add(v_cand_ep, v_tmp, dst_var=v_tmp)
-                                                        with b.if_block(v_tmp, 0, CCU_COND_EQ, label=f"mb_cgp_{tag}"):
-                                                            b.assign_imm(v_rem_ep, _EPOCH_MODE_PER_STAGE)
-                                                            b.store_gm(v_dptr, v_rem_ep, 1)
-                                                        with b.if_block(v_tmp, 0, CCU_COND_NE, label=f"mb_cgn_{tag}"):
-                                                            b.assign_imm(v_rem_ep, _EPOCH_MODE_GLOBAL)
-                                                            b.store_gm(v_dptr, v_rem_ep, 1)
+                                            with b.if_block(v_sub_ok, 1, CCU_COND_EQ, label=f"mb_cgok_{tag}"):
+                                                b.assign_imm(v_off, _ERR_EPOCH_MODE_BYTE_OFF)
+                                                b.add(my_err_base, v_off, dst_var=v_dptr)
+                                                b.load_gm(v_dptr, v_rem_ep, 1)
+                                                with b.if_block(v_rem_ep, _EPOCH_MODE_AUTO, CCU_COND_EQ,
+                                                                label=f"mb_cgm_{tag}"):
+                                                    with b.if_block(v_eptr, 0, CCU_COND_EQ, label=f"mb_cgf_{tag}"):
+                                                        b.assign_imm(v_off, _ERR_LAST_ACC_BYTE_OFF)
+                                                        b.add(my_err_base, v_off, dst_var=v_eptr)
+                                                        b.load_gm(v_eptr, v_tmp, 1)
+                                                        with b.if_block(v_tmp, 0, CCU_COND_NE, label=f"mb_cgl_{tag}"):
+                                                            b.add(v_cand_ep, v_tmp, dst_var=v_tmp)
+                                                            with b.if_block(v_tmp, 0, CCU_COND_EQ,
+                                                                            label=f"mb_cgp_{tag}"):
+                                                                b.assign_var(v_auto_gen, v_sn_st_gen)
+                                                                b.assign_imm(v_rem_ep, _EPOCH_MODE_PER_STAGE)
+                                                                b.store_gm(v_dptr, v_rem_ep, 1)
+                                                            with b.if_block(v_tmp, 0, CCU_COND_NE,
+                                                                            label=f"mb_cgn_{tag}"):
+                                                                b.assign_imm(v_rem_ep, _EPOCH_MODE_GLOBAL)
+                                                                b.store_gm(v_dptr, v_rem_ep, 1)
 
                 b.add(v_spin_cnt, v_spin_one, dst_var=v_spin_cnt)
                 with b.if_block(v_spin_flag, 0, CCU_COND_EQ, label=f"l2c_{tag}"):
@@ -1679,15 +1674,9 @@ class CcuPipelinedMailbox:
                                 with b.if_block(v_tmp, _EPOCH_MODE_AUTO, CCU_COND_EQ, label=f"l2aum_{tag}"):
                                     b.assign_imm(v_off, stage_prev_ep_byte_off)
                                     b.add(ptr_var, v_off, dst_var=v_dptr)
-                                    b.load_gm(v_dptr, v_tmp, 1)
-                                    with b.if_block(v_tmp, 0, CCU_COND_EQ, label=f"l2aup_{tag}"):
-                                        b.assign_imm(v_off, _ERR_COMMIT_CNT_BYTE_OFF)
-                                        b.add(my_err_base, v_off, dst_var=v_tmp)
-                                        b.load_gm(v_tmp, v_tmp, 1)
-                                        with b.if_block(v_tmp, 1, CCU_COND_EQ, label=f"l2auc_{tag}"):
-                                            b.store_gm(v_dptr, v_err_sent, 1)
-                                            b.assign_imm(v_tmp, _EPOCH_MODE_PER_STAGE)
-                                            b.store_gm(v_eptr, v_tmp, 1)
+                                    b.store_gm(v_dptr, v_err_sent, 1)
+                                    b.assign_imm(v_tmp, _EPOCH_MODE_GLOBAL)
+                                    b.store_gm(v_eptr, v_tmp, 1)
                         b.assign_imm(v_off, stage_unver_byte_off)
                         b.add(ptr_var, v_off, dst_var=v_dptr)
                         b.load_gm(v_dptr, v_tmp, 1)
@@ -1843,6 +1832,40 @@ class CcuPipelinedMailbox:
                     with b.if_block(v_sent[wi], 1, CCU_COND_EQ, f"mb_ew_{tag}_{slice_id}"):
                         b.wait_event(ev, 1 << bit)
 
+            def _check_peer_substage_err(sub_idx: int, tag: str) -> None:
+                b.assign_imm(v_off, sub_idx * 8)
+                b.add(cur_err_off, v_off, dst_var=v_tmp)
+                b.add(my_err_base, v_tmp, dst_var=v_tmp)
+                b.load_gm(v_tmp, v_eptr, 1)
+                with b.if_block(v_eptr, 0, CCU_COND_NE, label=f"mb_prchk_{tag}"):
+                    b.assign_imm(v_sub_ok, 0)
+                    if stages_per_launch == 1:
+                        with b.if_block(v_auto_gen, 0, CCU_COND_NE, label=f"mb_prau_{tag}"):
+                            b.assign_var(v_err_sent, v_auto_gen)
+                            b.assign_imm(v_off, stage_prev_ep_byte_off)
+                            b.add(a_ctrl_ptr, v_off, dst_var=v_dptr)
+                            b.store_gm(v_dptr, v_auto_gen, 1)
+                            b.assign_imm(v_off, _ERR_EPOCH_MODE_BYTE_OFF)
+                            b.add(my_err_base, v_off, dst_var=v_dptr)
+                            b.assign_imm(v_tmp, _EPOCH_MODE_GLOBAL)
+                            b.store_gm(v_dptr, v_tmp, 1)
+                            b.assign_imm(v_off, _ERR_HAS_PREV_BYTE_OFF)
+                            b.add(my_err_base, v_off, dst_var=v_dptr)
+                            b.store_gm(v_dptr, v_spin_one, 1)
+                            b.assign_imm(v_off, _ERR_PREV_RING_BYTE_OFF)
+                            b.add(my_err_base, v_off, dst_var=v_dptr)
+                            b.store_gm(v_dptr, cur_err_off, 1)
+                            b.assign_imm(v_off, _ERR_GEN_BYTE_OFF)
+                            b.add(my_err_base, v_off, dst_var=v_dptr)
+                            b.add(v_auto_gen, v_neg_one, dst_var=v_tmp)
+                            b.store_gm(v_dptr, v_tmp, 1)
+                    with b.if_block(v_keep_old_exp, 0, CCU_COND_EQ, label=f"mb_prexp_{tag}"):
+                        b.assign_imm(v_off, stage_exp_byte_off)
+                        b.add(a_ctrl_ptr, v_off, dst_var=v_dptr)
+                        b.store_gm(v_dptr, v_err_sent, 1)
+                    with b.if_block(v_sub_errs[sub_idx], 0, CCU_COND_EQ, label=f"mb_prset_{tag}"):
+                        b.assign_var(v_sub_errs[sub_idx], v_eptr)
+
             if double_pay:
                 for tick in range(stages_per_launch + 1):
                     if tick < stages_per_launch:
@@ -1853,14 +1876,7 @@ class CcuPipelinedMailbox:
                         if (sync_on_start and tick == 0) or (track_peer_status and n_peers > 0):
                             b.barrier_all(chs0, slot=CCU_NOTIFY_P2P_READY)
                         if track_peer_status:
-                            b.assign_imm(v_off, tick * 8)
-                            b.add(cur_err_off, v_off, dst_var=v_tmp)
-                            b.add(my_err_base, v_tmp, dst_var=v_tmp)
-                            b.load_gm(v_tmp, v_eptr, 1)
-                            with b.if_block(v_eptr, 0, CCU_COND_NE, label=f"mb_prchk_nr_{tick}"):
-                                b.assign_imm(v_sub_ok, 0)
-                                with b.if_block(v_sub_errs[tick], 0, CCU_COND_EQ, label=f"mb_prset_nr_{tick}"):
-                                    b.assign_var(v_sub_errs[tick], v_eptr)
+                            _check_peer_substage_err(tick, f"nr_{tick}")
                         _issue_wave_slices(evs_pay_pair[cur], v_sent_pair[cur], 0, num_slices, f"nr_{tick}")
                     if tick > 0:
                         prev = (tick - 1) & 1
@@ -1880,18 +1896,7 @@ class CcuPipelinedMailbox:
                     if (sync_on_start and sub == 0) or (track_peer_status and n_peers > 0):
                         b.barrier_all(chs0, slot=CCU_NOTIFY_P2P_READY)
                     if track_peer_status:
-                        b.assign_imm(v_off, sub * 8)
-                        b.add(cur_err_off, v_off, dst_var=v_tmp)
-                        b.add(my_err_base, v_tmp, dst_var=v_tmp)
-                        b.load_gm(v_tmp, v_eptr, 1)
-                        with b.if_block(v_eptr, 0, CCU_COND_NE, label=f"mb_prchk_{sub}"):
-                            b.assign_imm(v_sub_ok, 0)
-                            with b.if_block(v_keep_old_exp, 0, CCU_COND_EQ, label=f"mb_prexp_{sub}"):
-                                b.assign_imm(v_off, stage_exp_byte_off)
-                                b.add(a_ctrl_ptr, v_off, dst_var=v_dptr)
-                                b.store_gm(v_dptr, v_err_sent, 1)
-                            with b.if_block(v_sub_errs[sub], 0, CCU_COND_EQ, label=f"mb_prset_{sub}"):
-                                b.assign_var(v_sub_errs[sub], v_eptr)
+                        _check_peer_substage_err(sub, str(sub))
 
                     for w_start in range(0, num_slices, pay_wave_cap):
                         w_end = min(num_slices, w_start + pay_wave_cap)
@@ -2057,6 +2062,7 @@ class CcuPipelinedMailbox:
             v_neg_zero_c = b.var(0)
             v_neg_done_c = b.var(0)
             v_dgen_c = b.var(0)
+            v_auto_gen_c = b.var(0) if track_peer_status else 0
             chk_stage_words = compute_chunked_stage_words(n_peers)
             chk_gen_byte_off = (chk_stage_words - 1) * 8
             chk_exp_byte_off = (chk_stage_words - 2) * 8
@@ -2328,6 +2334,7 @@ class CcuPipelinedMailbox:
 
             b.assign_imm(v_floor_neg_c, 0)
             b.assign_imm(v_is_exp_c, 0)
+            b.assign_imm(v_auto_gen_c, 0)
             b.assign_imm(v_last_rej_c, 0)
             b.assign_imm(v_neg_done_c, 0)
             b.assign_imm(offset, _ERR_INIT_SEED_BYTE_OFF)
@@ -2435,19 +2442,8 @@ class CcuPipelinedMailbox:
                 b.assign_imm(offset, _ERR_EPOCH_MODE_BYTE_OFF)
                 b.add(my_err_base, offset, dst_var=v_dptr_c)
                 b.load_gm(v_dptr_c, v_rem_ep_c, 1)
-                with b.if_block(v_rem_ep_c, _EPOCH_MODE_AUTO, CCU_COND_EQ, label="chk_wau"):
-                    with b.if_block(v_exp_neg_c, 0, CCU_COND_EQ, label="chk_wax"):
-                        b.assign_imm(offset, chk_prev_ep_byte_off)
-                        b.add(ctrl, offset, dst_var=v_dptr_c)
-                        b.load_gm(v_dptr_c, ptr, 1)
-                        with b.if_block(ptr, 0, CCU_COND_EQ, label="chk_wap"):
-                            b.assign_imm(offset, _ERR_COMMIT_CNT_BYTE_OFF)
-                            b.add(my_err_base, offset, dst_var=v_dptr_c)
-                            b.load_gm(v_dptr_c, ptr, 1)
-                            with b.if_block(ptr, 1, CCU_COND_EQ, label="chk_wac"):
-                                b.assign_imm(offset, _ERR_INIT_SEED_BYTE_OFF)
-                                b.add(my_err_base, offset, dst_var=v_dptr_c)
-                                b.load_gm(v_dptr_c, v_err_sent, 1)
+                with b.if_block(v_rem_ep_c, _EPOCH_MODE_GLOBAL, CCU_COND_EQ, label="chk_wglf"):
+                    b.add(v_err_sent, v_one_c, dst_var=v_floor_neg_c)
                 with b.if_block(v_rem_ep_c, _EPOCH_MODE_PER_STAGE, CCU_COND_EQ, label="chk_wps"):
                     b.assign_imm(offset, chk_prev_ep_byte_off)
                     b.add(ctrl, offset, dst_var=v_dptr_c)
@@ -2575,10 +2571,9 @@ class CcuPipelinedMailbox:
                                 _test_chunked_msb_u64(blk_c[0], v_sn_torn_c, "chk_spcm", "_sp", fast_small=False)
                                 with b.if_block(v_sn_torn_c, 1, CCU_COND_EQ, label="chk_dgspt"):
                                     b.assign_imm(v_neg_done_c, 0)
-                            with b.if_block(v_dgen_c, 0, CCU_COND_NE, label="chk_dgg"):
-                                b.add(v_dgen_c, v_rem_ep_c, dst_var=ptr)
-                                with b.if_block(ptr, 0, CCU_COND_NE, label="chk_dgm"):
-                                    b.assign_imm(v_neg_done_c, 0)
+                            b.add(v_dgen_c, v_rem_ep_c, dst_var=ptr)
+                            with b.if_block(ptr, 0, CCU_COND_NE, label="chk_dgm"):
+                                b.assign_imm(v_neg_done_c, 0)
                         with b.if_block(v_neg_done_c, 1, CCU_COND_EQ, label="chk_dgst"):
                             b.add(src_base, blk_c[0], dst_var=blk_c[0])
                             b.store_gm(v_it_shd, blk_c[0], 4)
@@ -2665,33 +2660,31 @@ class CcuPipelinedMailbox:
                             with b.if_block(v_local_err, 0, CCU_COND_NE, label="chk_psf"):
                                 b.assign_imm(v_local_ok, 0)
                         with b.if_block(epoch, 0, CCU_COND_NE, label="chk_cgen"):
+                            b.assign_var(v_sn_st_gen_c, v_err_sent)
                             b.assign_var(v_err_sent, v_cand_neg_c)
                             b.assign_imm(offset, chk_prev_ep_byte_off)
                             b.add(ctrl, offset, dst_var=v_dptr_c)
                             b.load_gm(v_dptr_c, v_eptr_c, 1)
                             b.store_gm(v_dptr_c, v_cand_neg_c, 1)
-                            b.assign_imm(offset, _ERR_COMMIT_CNT_BYTE_OFF)
-                            b.add(my_err_base, offset, dst_var=v_dptr_c)
-                            b.load_gm(v_dptr_c, ptr, 1)
-                            b.add(ptr, v_one_c, dst_var=ptr)
-                            b.store_gm(v_dptr_c, ptr, 1)
                             with b.if_block(v_is_exp_c, 0, CCU_COND_EQ, label="chk_cga"):
-                                b.assign_imm(offset, _ERR_EPOCH_MODE_BYTE_OFF)
-                                b.add(my_err_base, offset, dst_var=v_dptr_c)
-                                b.load_gm(v_dptr_c, v_rem_ep_c, 1)
-                                with b.if_block(v_rem_ep_c, _EPOCH_MODE_AUTO, CCU_COND_EQ, label="chk_cgm"):
-                                    with b.if_block(v_eptr_c, 0, CCU_COND_EQ, label="chk_cgf"):
-                                        b.assign_imm(offset, _ERR_LAST_ACC_BYTE_OFF)
-                                        b.add(my_err_base, offset, dst_var=v_eptr_c)
-                                        b.load_gm(v_eptr_c, ptr, 1)
-                                        with b.if_block(ptr, 0, CCU_COND_NE, label="chk_cgl"):
-                                            b.add(epoch, ptr, dst_var=ptr)
-                                            with b.if_block(ptr, 0, CCU_COND_EQ, label="chk_cgp"):
-                                                b.assign_imm(v_rem_ep_c, _EPOCH_MODE_PER_STAGE)
-                                                b.store_gm(v_dptr_c, v_rem_ep_c, 1)
-                                            with b.if_block(ptr, 0, CCU_COND_NE, label="chk_cgn"):
-                                                b.assign_imm(v_rem_ep_c, _EPOCH_MODE_GLOBAL)
-                                                b.store_gm(v_dptr_c, v_rem_ep_c, 1)
+                                with b.if_block(v_local_ok, 1, CCU_COND_EQ, label="chk_cgok"):
+                                    b.assign_imm(offset, _ERR_EPOCH_MODE_BYTE_OFF)
+                                    b.add(my_err_base, offset, dst_var=v_dptr_c)
+                                    b.load_gm(v_dptr_c, v_rem_ep_c, 1)
+                                    with b.if_block(v_rem_ep_c, _EPOCH_MODE_AUTO, CCU_COND_EQ, label="chk_cgm"):
+                                        with b.if_block(v_eptr_c, 0, CCU_COND_EQ, label="chk_cgf"):
+                                            b.assign_imm(offset, _ERR_LAST_ACC_BYTE_OFF)
+                                            b.add(my_err_base, offset, dst_var=v_eptr_c)
+                                            b.load_gm(v_eptr_c, ptr, 1)
+                                            with b.if_block(ptr, 0, CCU_COND_NE, label="chk_cgl"):
+                                                b.add(epoch, ptr, dst_var=ptr)
+                                                with b.if_block(ptr, 0, CCU_COND_EQ, label="chk_cgp"):
+                                                    b.assign_var(v_auto_gen_c, v_sn_st_gen_c)
+                                                    b.assign_imm(v_rem_ep_c, _EPOCH_MODE_PER_STAGE)
+                                                    b.store_gm(v_dptr_c, v_rem_ep_c, 1)
+                                                with b.if_block(ptr, 0, CCU_COND_NE, label="chk_cgn"):
+                                                    b.assign_imm(v_rem_ep_c, _EPOCH_MODE_GLOBAL)
+                                                    b.store_gm(v_dptr_c, v_rem_ep_c, 1)
 
             b.add(v_spin_cnt_c, v_one_c, dst_var=v_spin_cnt_c)
             with b.if_block(v_spin_flag, 0, CCU_COND_EQ, label="chk_l2c"):
@@ -2733,15 +2726,9 @@ class CcuPipelinedMailbox:
                     with b.if_block(ptr, _EPOCH_MODE_AUTO, CCU_COND_EQ, label="chk_aum"):
                         b.assign_imm(offset, chk_prev_ep_byte_off)
                         b.add(ctrl, offset, dst_var=v_dptr_c)
-                        b.load_gm(v_dptr_c, ptr, 1)
-                        with b.if_block(ptr, 0, CCU_COND_EQ, label="chk_aup"):
-                            b.assign_imm(offset, _ERR_COMMIT_CNT_BYTE_OFF)
-                            b.add(my_err_base, offset, dst_var=ptr)
-                            b.load_gm(ptr, ptr, 1)
-                            with b.if_block(ptr, 1, CCU_COND_EQ, label="chk_auc"):
-                                b.store_gm(v_dptr_c, v_err_sent, 1)
-                                b.assign_imm(ptr, _EPOCH_MODE_PER_STAGE)
-                                b.store_gm(v_eptr_c, ptr, 1)
+                        b.store_gm(v_dptr_c, v_err_sent, 1)
+                        b.assign_imm(ptr, _EPOCH_MODE_GLOBAL)
+                        b.store_gm(v_eptr_c, ptr, 1)
                 b.assign_imm(offset, chk_unver_byte_off)
                 b.add(ctrl, offset, dst_var=ptr)
                 b.load_gm(ptr, v_exp_neg_c, 1)
@@ -2845,6 +2832,25 @@ class CcuPipelinedMailbox:
             b.load_gm(ptr, v_any_err, 1)
             with b.if_block(v_any_err, 0, CCU_COND_NE, label="chk_prchk"):
                 b.assign_imm(v_local_ok, 0)
+                with b.if_block(v_auto_gen_c, 0, CCU_COND_NE, label="chk_prau"):
+                    b.assign_var(v_err_sent, v_auto_gen_c)
+                    b.assign_imm(offset, chk_prev_ep_byte_off)
+                    b.add(ctrl, offset, dst_var=v_dptr_c)
+                    b.store_gm(v_dptr_c, v_auto_gen_c, 1)
+                    b.assign_imm(offset, _ERR_EPOCH_MODE_BYTE_OFF)
+                    b.add(my_err_base, offset, dst_var=v_dptr_c)
+                    b.assign_imm(ptr, _EPOCH_MODE_GLOBAL)
+                    b.store_gm(v_dptr_c, ptr, 1)
+                    b.assign_imm(offset, _ERR_HAS_PREV_BYTE_OFF)
+                    b.add(my_err_base, offset, dst_var=v_dptr_c)
+                    b.store_gm(v_dptr_c, v_one_c, 1)
+                    b.assign_imm(offset, _ERR_PREV_RING_BYTE_OFF)
+                    b.add(my_err_base, offset, dst_var=v_dptr_c)
+                    b.store_gm(v_dptr_c, cur_err_off, 1)
+                    b.assign_imm(offset, _ERR_GEN_BYTE_OFF)
+                    b.add(my_err_base, offset, dst_var=v_dptr_c)
+                    b.add(v_auto_gen_c, v_neg_one, dst_var=ptr)
+                    b.store_gm(v_dptr_c, ptr, 1)
                 with b.if_block(v_keep_old_exp_c, 0, CCU_COND_EQ, label="chk_prexp"):
                     b.assign_imm(offset, chk_exp_byte_off)
                     b.add(ctrl, offset, dst_var=ptr)

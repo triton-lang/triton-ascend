@@ -151,7 +151,7 @@ def ccu_all_to_all_single(
     if dist.is_initialized() and callable(getattr(dist, "all_gather_object", None)):
         dist.all_gather_object(
             all_split_info,
-            (in_splits, out_splits, local_err, err_cls.__name__, row_bytes, str(input.dtype)),
+            (in_splits, out_splits, local_err, err_cls.__name__, row_bytes, str(input.dtype), bool(pre_sync)),
             group=ctx.parent_group,
         )
     if local_err:
@@ -166,6 +166,9 @@ def ccu_all_to_all_single(
             if len(info) >= 6 and (info[4] != row_bytes or info[5] != str(input.dtype)):
                 raise ValueError(f"all_to_all row_bytes/dtype mismatch across ranks: rank {rank} has "
                                  f"{(row_bytes, str(input.dtype))}, rank {r_idx} has {(info[4], info[5])}")
+            if len(info) >= 7 and info[6] != bool(pre_sync):
+                raise ValueError(f"all_to_all pre_sync mismatch across ranks: rank {rank} has {bool(pre_sync)}, "
+                                 f"rank {r_idx} has {info[6]}")
         for src_r in range(w):
             for dst_r in range(w):
                 sent_rows = all_split_info[src_r][0][dst_r]
@@ -246,8 +249,16 @@ def ccu_all_to_all_v_gm(
     if local_err is None and (gm_descriptor.dtype not in (torch.int64, torch.uint64) or gm_descriptor.numel() < 3 * w):
         local_err = f"gm_descriptor must be int64 with >= {3 * w} elements"
 
-    out_handles = ctx.exchange_tensor_handles(output if local_err is None else None, cache=cache_handles,
-                                              local_err=local_err)
+    ex_gm_params = inspect.signature(ctx.exchange_tensor_handles).parameters
+    has_var_kw_gm = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in ex_gm_params.values())
+    gm_kw: dict[str, object] = {}
+    if "local_err" in ex_gm_params or has_var_kw_gm:
+        gm_kw["local_err"] = local_err
+    elif local_err is not None:
+        raise ValueError(local_err)
+    if "meta" in ex_gm_params or has_var_kw_gm:
+        gm_kw["meta"] = ("all_to_all_v_gm", str(output.dtype))
+    out_handles = ctx.exchange_tensor_handles(output if local_err is None else None, cache=cache_handles, **gm_kw)
     out_ptr = int(output.data_ptr())
     out_nbytes = int(output.numel() * output.element_size())
     raw_in_ptr = int(input.data_ptr())
@@ -317,9 +328,13 @@ def ccu_all_gather_into_tensor(
         local_err = (f"output.numel() ({output.numel()}) must equal input.numel() * world_size ({input.numel() * w})")
 
     ex_params = inspect.signature(ctx.exchange_tensor_handles).parameters
-    if "local_err" in ex_params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in ex_params.values()):
-        out_handles = ctx.exchange_tensor_handles(output if local_err is None else None, cache=cache_handles,
-                                                  local_err=local_err, err_cls=err_cls)
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in ex_params.values())
+    ag_meta = ("all_gather", int(shard_bytes), str(input.dtype), bool(pre_sync))
+    if "local_err" in ex_params or has_var_kw:
+        ag_kw: dict[str, object] = {"local_err": local_err, "err_cls": err_cls}
+        if "meta" in ex_params or has_var_kw:
+            ag_kw["meta"] = ag_meta
+        out_handles = ctx.exchange_tensor_handles(output if local_err is None else None, cache=cache_handles, **ag_kw)
     else:
         if local_err is not None:
             raise err_cls(local_err)
@@ -380,9 +395,13 @@ def ccu_reduce_scatter_tensor(
 
     shard_bytes = output.numel() * output.element_size()
     ex_params = inspect.signature(ctx.exchange_tensor_handles).parameters
-    if "local_err" in ex_params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in ex_params.values()):
-        out_handles = ctx.exchange_tensor_handles(output if local_err is None else None, cache=cache_handles,
-                                                  local_err=local_err, err_cls=err_cls)
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in ex_params.values())
+    rs_meta = ("reduce_scatter", int(shard_bytes), str(output.dtype))
+    if "local_err" in ex_params or has_var_kw:
+        rs_kw: dict[str, object] = {"local_err": local_err, "err_cls": err_cls}
+        if "meta" in ex_params or has_var_kw:
+            rs_kw["meta"] = rs_meta
+        out_handles = ctx.exchange_tensor_handles(output if local_err is None else None, cache=cache_handles, **rs_kw)
     else:
         if local_err is not None:
             raise err_cls(local_err)
@@ -442,8 +461,17 @@ def ccu_all_to_all_reduce(
         raise err_cls(local_err)
 
     nbytes = output.numel() * output.element_size()
-    out_handles = ctx.exchange_tensor_handles(output if local_err is None else None, cache=cache_handles,
-                                              local_err=local_err, err_cls=err_cls)
+    ex_ar_params = inspect.signature(ctx.exchange_tensor_handles).parameters
+    has_var_kw_ar = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in ex_ar_params.values())
+    ar_kw: dict[str, object] = {}
+    if "local_err" in ex_ar_params or has_var_kw_ar:
+        ar_kw["local_err"] = local_err
+        ar_kw["err_cls"] = err_cls
+    elif local_err is not None:
+        raise err_cls(local_err)
+    if "meta" in ex_ar_params or has_var_kw_ar:
+        ar_kw["meta"] = ("all_to_all_reduce", int(nbytes), str(output.dtype))
+    out_handles = ctx.exchange_tensor_handles(output if local_err is None else None, cache=cache_handles, **ar_kw)
     in_ptr, in_tok = ctx.tensor_ptr_and_token(peer_inputs)
 
     caller_stream = torch.npu.current_stream()

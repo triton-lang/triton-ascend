@@ -64,10 +64,13 @@ class CcuWork:
         self.event = event
         self._release_cb = release_cb
         self._status_check_cb = status_check_cb
+        self._wait_streams: list[Any] = []
 
     def wait(self, stream: Any = None) -> None:
         """Make ``stream`` (default: current NPU stream) wait for CCU completion without CPU blocking."""
         target = torch.npu.current_stream() if stream is None else stream
+        if target is not None and not any(s is target for s in self._wait_streams):
+            self._wait_streams.append(target)
         target.wait_event(self.event)
 
     def synchronize(self) -> None:
@@ -80,7 +83,12 @@ class CcuWork:
         cb, self._release_cb = self._release_cb, None
         if cb is not None:
             try:
-                cb()
+                cb(tuple(self._wait_streams))
+            except TypeError:
+                try:
+                    cb()
+                except Exception:
+                    pass
             except Exception:
                 pass
 
@@ -432,21 +440,66 @@ class CcuContext:
 
         return self.register_program("barrier_only", _build)
 
+    def _drain_stream_host_queue(self, target_stream: Any = None) -> None:
+        flush_fn = getattr(self, "_flush_host_task_queue", None)
+        if flush_fn is None:
+            return
+        if target_stream is None:
+            flush_fn(self.device_index)
+            return
+        npu_mod = getattr(torch, "npu", None)
+        stream_fn = getattr(npu_mod, "stream", None)
+        stream_cls = getattr(npu_mod, "Stream", None)
+        if callable(stream_fn) and (stream_cls is None or isinstance(target_stream, stream_cls)):
+            with stream_fn(target_stream):
+                flush_fn(self.device_index)
+        else:
+            flush_fn(self.device_index)
+
     def _reclaim_completed_events(self) -> None:
         if not self._pending_event_recycle:
             return
-        # Drain pending host-queued `aclrtStreamWaitEvent` tasks in `torch_npu`'s async OpCommand
-        # queue before recycling any event handle for synchronous C++ `aclrtRecordEvent` reuse.
+        # Drain pending host-queued `aclrtStreamWaitEvent` tasks across both the active host queue
+        # and every consumer stream that queued `work.wait(stream)` (supporting `PER_STREAM_QUEUE=1`)
+        # before recycling any event handle for synchronous C++ `aclrtRecordEvent` reuse.
         if self._flush_host_task_queue is not None:
-            self._flush_host_task_queue(self.device_index)
+            seen_streams: set[int] = set()
+            npu_mod = getattr(torch, "npu", None)
+            is_avail_fn = getattr(npu_mod, "is_available", None)
+            npu_ready = True
+            if callable(is_avail_fn):
+                try:
+                    npu_ready = bool(is_avail_fn())
+                except Exception:
+                    npu_ready = False
+            cur_fn = getattr(npu_mod, "current_stream", None) if npu_ready else None
+            try:
+                cur_s = cur_fn() if callable(cur_fn) else None
+            except Exception:
+                cur_s = None
+            self._drain_stream_host_queue(None)
+            if cur_s is not None:
+                seen_streams.add(id(cur_s))
+            ccu_s = getattr(self, "ccu_stream", None)
+            if ccu_s is not None and id(ccu_s) not in seen_streams:
+                seen_streams.add(id(ccu_s))
+                self._drain_stream_host_queue(ccu_s)
+            for item in self._pending_event_recycle:
+                wait_streams = item[2] if len(item) > 2 else ()
+                for ws in wait_streams:
+                    if ws is not None and id(ws) not in seen_streams:
+                        seen_streams.add(id(ws))
+                        self._drain_stream_host_queue(ws)
         self._events_since_flush = 0
-        still_busy: list[tuple[Any, int]] = []
-        for ev, ptr in self._pending_event_recycle:
+        still_busy: list[tuple[Any, ...]] = []
+        for item in self._pending_event_recycle:
+            ev, ptr = item[0], item[1]
+            wait_streams = item[2] if len(item) > 2 else ()
             p = ptr or int(getattr(ev, "npu_event", 0) or 0)
             if ev.query():
                 self._free_events.append((ev, p))
             else:
-                still_busy.append((ev, p))
+                still_busy.append((ev, p, wait_streams))
         self._pending_event_recycle = still_busy
 
     def _acquire_event_pair(self) -> tuple[Any, int]:
@@ -460,9 +513,9 @@ class CcuContext:
 
     def _make_work(self, ev: Any, ev_ptr: int = 0, status_check_cb: Callable[[], None] | None = None) -> CcuWork:
 
-        def _release() -> None:
+        def _release(wait_streams: tuple[Any, ...] = ()) -> None:
             p = ev_ptr or int(getattr(ev, "npu_event", 0) or 0)
-            self._pending_event_recycle.append((ev, p))
+            self._pending_event_recycle.append((ev, p, wait_streams))
 
         return CcuWork(self.ccu_stream, ev, release_cb=_release, status_check_cb=status_check_cb)
 
@@ -580,6 +633,7 @@ class CcuContext:
         force_exchange: bool = False,
         local_err: str | None = None,
         err_cls: type[Exception] = ValueError,
+        meta: object = None,
     ) -> list[tuple[int, int]]:
         """Exchange ``(data_ptr, mem_token)`` collectively across all ranks in ``parent_group``.
 
@@ -588,8 +642,9 @@ class CcuContext:
         via ``dist.all_gather_object`` because an anonymous ``tensor`` argument carries no shared
         cross-rank registration identity (eliminating asymmetric cache deadlocks and cross-slice
         misrouting across arbitrary views, slices, and re-allocations). Any rank-local argument
-        error may be piggybacked via ``local_err`` so valid peers never hang in ``all_gather_object``
-        and mixing functional / destination-passing APIs uses a single unified collective exchange.
+        error may be piggybacked via ``local_err`` and collective contract metadata (such as
+        ``(op_name, shard_bytes, dtype, pre_sync)``) via ``meta`` so valid peers never hang or
+        launch mismatched CCU barrier/DMA plans.
         """
         _ = (cache, collective_register, force_exchange)
         local_exc: Exception | None = None
@@ -601,7 +656,7 @@ class CcuContext:
             try:
                 assert tensor is not None, "tensor must not be None when local_err is None"
                 ptr, tok = self.tensor_ptr_and_token(tensor)
-                payload = (ptr, tok)
+                payload = (ptr, tok) if meta is None else (ptr, tok, meta)
             except Exception as exc:
                 if not (dist.is_initialized() and callable(getattr(dist, "all_gather_object", None))):
                     raise
@@ -616,7 +671,15 @@ class CcuContext:
                 _, cls_name, msg = item
                 peer_cls = TypeError if cls_name == "TypeError" else ValueError
                 raise peer_cls(f"Peer rank {peer_r} failed collective validation: {msg}")
-        return gathered
+        has_any_meta = any(isinstance(it, tuple) and len(it) >= 3 for it in gathered)
+        if has_any_meta:
+            for peer_r, item in enumerate(gathered):
+                peer_meta = item[2] if (isinstance(item, tuple) and len(item) >= 3) else None
+                if peer_meta != meta:
+                    raise ValueError(f"Collective contract mismatch across ranks: rank {self.rank} has {meta!r}, "
+                                     f"rank {peer_r} has {peer_meta!r}")
+            return [(int(it[0]), int(it[1])) for it in gathered]  # type: ignore[index]
+        return gathered  # type: ignore[return-value]
 
     def get_registered_handles(self, name: str) -> list[tuple[int, int]]:
         """Return peer ``(data_ptr, mem_token)`` handles for collectively registered buffer ``name``."""

@@ -34,6 +34,8 @@ import torch
 import torch.distributed as dist
 
 from .collectives import (
+    _tensors_byte_overlap,
+    _validate_writable_dst_tensor,
     ccu_all_gather_into_tensor,
     ccu_all_reduce,
     ccu_all_to_all_reduce,
@@ -149,8 +151,9 @@ def _all_gather_impl(
 ) -> torch.Tensor:
     x = input if input.is_contiguous() else input.contiguous()
     ctx = CcuContext.get(group)
-    if not _prevalidated:
-        _validate_custom_op_world_size(ctx.world_size, ctx, sync_tensor=x, defer_collective=True)
+    dim_err = "all_gather expects a >=1D tensor" if x.ndim < 1 else None
+    if not _prevalidated or dim_err is not None:
+        _validate_custom_op_world_size(ctx.world_size, ctx, extra_err=dim_err, sync_tensor=x, defer_collective=True)
     out = torch.empty((ctx.world_size * x.shape[0], *x.shape[1:]), dtype=x.dtype, device=x.device)
     ccu_all_gather_into_tensor(out, x, group=group, async_op=False)
     return out
@@ -164,9 +167,10 @@ def _reduce_scatter_impl(
 ) -> torch.Tensor:
     x = input if input.is_contiguous() else input.contiguous()
     ctx = CcuContext.get(group)
-    if not _prevalidated:
-        shape_err = (f"input.shape[0] ({x.shape[0]}) must be divisible by world_size ({ctx.world_size})" if x.shape[0] %
-                     ctx.world_size != 0 else None)
+    shape_err = ("reduce_scatter expects a >=1D tensor" if x.ndim < 1 else
+                 (f"input.shape[0] ({x.shape[0]}) must be divisible by world_size ({ctx.world_size})" if x.shape[0] %
+                  ctx.world_size != 0 else None))
+    if not _prevalidated or shape_err is not None:
         _validate_custom_op_world_size(ctx.world_size, ctx, extra_err=shape_err, sync_tensor=x, defer_collective=True)
     out = torch.empty((x.shape[0] // ctx.world_size, *x.shape[1:]), dtype=x.dtype, device=x.device)
     ccu_reduce_scatter_tensor(out, x, group=group, async_op=False)
@@ -191,11 +195,14 @@ def _all_to_all_impl(
 ) -> torch.Tensor:
     x = input if input.is_contiguous() else input.contiguous()
     local_err = _injected_err
+    if local_err is None and x.ndim < 1:
+        local_err = "all_to_all expects a >=1D tensor"
     if not _prevalidated and local_err is None:
         ctx = CcuContext.get(group)
         if output_split_sizes is None and input_split_sizes is None and x.shape[0] % ctx.world_size != 0:
             local_err = f"input.shape[0] ({x.shape[0]}) must be divisible by world_size ({ctx.world_size})"
-    out_rows = x.shape[0] if output_split_sizes is None else max(0, sum(int(s) for s in output_split_sizes))
+    first_dim = int(x.shape[0]) if x.ndim >= 1 else 0
+    out_rows = first_dim if output_split_sizes is None else max(0, sum(int(s) for s in output_split_sizes))
     out = torch.empty((out_rows, *x.shape[1:]), dtype=x.dtype, device=x.device)
     ccu_all_to_all_single(
         out,
@@ -248,6 +255,29 @@ def _allgather_matmul_impl(
         ag_mm_err = f"ag_buffer must have shape {(w * int(x.shape[0]), int(x.shape[1]))} and dtype {x.dtype}"
     elif out is not None and (tuple(out.shape) != (w * int(x.shape[0]), int(weight.shape[1])) or out.dtype != x.dtype):
         ag_mm_err = f"out must have shape {(w * int(x.shape[0]), int(weight.shape[1]))} and dtype {x.dtype}"
+    if ag_mm_err is None and ag_buffer is not None:
+        ag_b_err, ag_b_cls = _validate_writable_dst_tensor(ag_buffer, "allgather_matmul ag_buffer")
+        if ag_b_err is not None:
+            ag_mm_err, ag_mm_cls = ag_b_err, ag_b_cls
+        elif _tensors_byte_overlap(ag_buffer, weight):
+            ag_mm_err, ag_mm_cls = "allgather_matmul ag_buffer must not overlap weight", RuntimeError
+        elif _tensors_byte_overlap(ag_buffer, x):
+            shard_b_ag = int(x.numel() * x.element_size())
+            if int(x.data_ptr()) != int(ag_buffer.data_ptr()) + ctx.rank * shard_b_ag:
+                ag_mm_err, ag_mm_cls = "allgather_matmul ag_buffer partially overlaps x_local", RuntimeError
+    if ag_mm_err is None and out is not None:
+        out_b_err, out_b_cls = _validate_writable_dst_tensor(out, "allgather_matmul out")
+        if out_b_err is not None:
+            ag_mm_err, ag_mm_cls = out_b_err, out_b_cls
+        elif (_tensors_byte_overlap(out, x) or _tensors_byte_overlap(out, weight)
+              or (ag_buffer is not None and _tensors_byte_overlap(out, ag_buffer))):
+            ag_mm_err, ag_mm_cls = "allgather_matmul out must not overlap inputs or ag_buffer", RuntimeError
+    if ag_mm_err is None and torch.is_grad_enabled() and (x.requires_grad or weight.requires_grad or
+                                                          (ag_buffer is not None and ag_buffer.requires_grad) or
+                                                          (out is not None and out.requires_grad)):
+        ag_mm_err = ("allgather_matmul direct out= execution does not support autograd when grad is enabled "
+                     "and an input or output buffer requires_grad")
+        ag_mm_cls = RuntimeError
     tok_fn_ag = getattr(ctx, "tensor_ptr_and_token", None)
     if ag_mm_err is None and callable(tok_fn_ag):
         try:
@@ -258,8 +288,9 @@ def _allgather_matmul_impl(
             if out is not None:
                 tok_fn_ag(out)
         except Exception as exc:
-            ag_mm_err = str(exc)
-            ag_mm_cls = TypeError if isinstance(exc, TypeError) else ValueError
+            ag_mm_err = str(exc) or type(exc).__name__
+            ag_mm_cls = (TypeError if isinstance(exc, TypeError) else
+                         (RuntimeError if isinstance(exc, RuntimeError) else ValueError))
     if ag_mm_err is not None:
         ex_fn_ag = getattr(ctx, "exchange_tensor_handles", None)
         if callable(ex_fn_ag):
@@ -349,6 +380,27 @@ def _matmul_reduce_scatter_impl(
             local_err = f"gemm_buffer must have shape {(m_total, n)} and dtype {x_c.dtype}"
         elif rs_output is not None and (tuple(rs_output.shape) != (m_total // w, n) or rs_output.dtype != x_c.dtype):
             local_err = f"rs_output must have shape {(m_total // w, n)} and dtype {x_c.dtype}"
+        if local_err is None and gemm_buffer is not None:
+            gb_err, gb_cls = _validate_writable_dst_tensor(gemm_buffer, "matmul_reduce_scatter gemm_buffer")
+            if gb_err is not None:
+                local_err, err_cls_mm = gb_err, gb_cls
+            elif _tensors_byte_overlap(gemm_buffer, x_c) or _tensors_byte_overlap(gemm_buffer, weight):
+                local_err, err_cls_mm = "matmul_reduce_scatter gemm_buffer must not overlap GEMM inputs", RuntimeError
+        if local_err is None and rs_output is not None:
+            rs_err, rs_cls = _validate_writable_dst_tensor(rs_output, "matmul_reduce_scatter rs_output")
+            if rs_err is not None:
+                local_err, err_cls_mm = rs_err, rs_cls
+            elif gemm_buffer is not None and _tensors_byte_overlap(rs_output, gemm_buffer):
+                rs_shard_b = (m_total // w) * n * x_c.element_size()
+                if int(rs_output.data_ptr()) != int(gemm_buffer.data_ptr()) + rank * rs_shard_b:
+                    local_err = "matmul_reduce_scatter rs_output partially overlaps gemm_buffer"
+                    err_cls_mm = RuntimeError
+        if local_err is None and torch.is_grad_enabled() and (x_c.requires_grad or weight.requires_grad or
+                                                              (gemm_buffer is not None and gemm_buffer.requires_grad) or
+                                                              (rs_output is not None and rs_output.requires_grad)):
+            local_err = ("matmul_reduce_scatter direct out= execution does not support autograd when grad is enabled "
+                         "and an input or output buffer requires_grad")
+            err_cls_mm = RuntimeError
     tok_fn_mm = getattr(ctx, "tensor_ptr_and_token", None)
     if local_err is None and callable(tok_fn_mm):
         try:
@@ -359,8 +411,9 @@ def _matmul_reduce_scatter_impl(
             if rs_output is not None:
                 tok_fn_mm(rs_output)
         except Exception as exc:
-            local_err = str(exc)
-            err_cls_mm = TypeError if isinstance(exc, TypeError) else ValueError
+            local_err = str(exc) or type(exc).__name__
+            err_cls_mm = (TypeError if isinstance(exc, TypeError) else
+                          (RuntimeError if isinstance(exc, RuntimeError) else ValueError))
 
     if num_chunks is None or num_chunks <= 0:
         total_flops = 2 * m_total * k * n
@@ -397,7 +450,8 @@ def _matmul_reduce_scatter_impl(
         for peer_r, p_item in enumerate(plans):
             if isinstance(p_item, tuple) and len(p_item) == 3 and p_item[0] == "__ccu_err__":
                 _, cls_name, msg = p_item
-                peer_cls = TypeError if cls_name == "TypeError" else ValueError
+                peer_cls = (TypeError if cls_name == "TypeError" else
+                            (RuntimeError if cls_name == "RuntimeError" else ValueError))
                 raise peer_cls(f"Peer rank {peer_r} failed collective validation: {msg}")
         has_real_gather = any(p is not None for p in plans)
         if has_real_gather:
@@ -409,7 +463,8 @@ def _matmul_reduce_scatter_impl(
                 if p_item[5] is not None:
                     p_err_val = p_item[5]
                     if isinstance(p_err_val, tuple) and len(p_err_val) == 2:
-                        p_cls = TypeError if p_err_val[0] == "TypeError" else ValueError
+                        p_cls = (TypeError if p_err_val[0] == "TypeError" else
+                                 (RuntimeError if p_err_val[0] == "RuntimeError" else ValueError))
                         raise p_cls(f"Peer rank {peer_r} failed matmul_reduce_scatter validation: {p_err_val[1]}")
                     raise ValueError(f"Peer rank {peer_r} failed matmul_reduce_scatter validation: {p_err_val}")
             for peer_r, p_item in enumerate(plans):
@@ -500,8 +555,12 @@ def moe_shared_expert_overlap(
     if combine_reduce:
         ctx = CcuContext.get(group)
         expected_shape = (ctx.world_size, *routed_recv.shape)
-        peer_inputs = (routed_send
-                       if tuple(routed_send.shape) == expected_shape else routed_send.reshape(expected_shape))
+        if tuple(routed_send.shape) == expected_shape:
+            peer_inputs = routed_send
+        elif routed_send.is_contiguous() and routed_send.numel() == ctx.world_size * routed_recv.numel():
+            peer_inputs = routed_send.reshape(expected_shape)
+        else:
+            peer_inputs = routed_send
         work = ccu_all_to_all_reduce(routed_recv, peer_inputs, group=group, async_op=True)
     elif gm_descriptor is not None:
         work = ccu_all_to_all_v_gm(routed_recv, routed_send, gm_descriptor, group=group, async_op=True)

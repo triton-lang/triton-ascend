@@ -113,6 +113,18 @@ class CcuProgramBuilder:
     def args(self, count: int) -> tuple[int, ...]:
         return tuple(self.arg(i) for i in range(count))
 
+    def bind_arg_subset(self, total_args: int, used_indices: list[int] | tuple[int, ...]) -> dict[int, int]:
+        """Load ``0 .. total_args - 1`` in ascending order, sharing one sink XN across unused indices."""
+        used_map: dict[int, int] = {int(idx): self._ext.var_alloc() for idx in dict.fromkeys(used_indices)}
+        sink_var: int | None = self._ext.var_alloc() if len(used_map) < int(total_args) else None
+        for idx in range(int(total_args)):
+            dst = used_map.get(idx)
+            if dst is None:
+                assert sink_var is not None
+                dst = sink_var
+            self._ext.load_arg(dst, idx)
+        return used_map
+
     def event(self) -> int:
         return self._ext.event_alloc()
 

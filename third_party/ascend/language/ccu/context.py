@@ -21,6 +21,7 @@
 
 from __future__ import annotations
 
+from functools import cached_property
 import hashlib
 import inspect
 from typing import Any, Callable
@@ -406,13 +407,29 @@ class CcuContext:
             self._gm_arg_copy_events = [torch.npu.Event() for _ in range(self._gm_arg_ring_size)]
             self._gm_arg_slot_busy = [False] * self._gm_arg_ring_size
 
-        # Pre-register standard multi-port pipelined kernels
-        self._k_p2p_multi = self._build_p2p_multi_kernel()
-        self._k_gm_a2av = self._build_gm_desc_a2av_kernel()
-        self._k_reduce_fp16 = self._build_write_reduce_kernel(CCU_DTYPE_FP16, "fp16")
-        self._k_reduce_bf16 = self._build_write_reduce_kernel(CCU_DTYPE_BF16, "bf16")
-        self._k_reduce_fp32 = self._build_write_reduce_kernel(CCU_DTYPE_FP32, "fp32")
-        self._k_barrier = self._build_barrier_kernel()
+    @cached_property
+    def _k_p2p_multi(self) -> int:
+        return self._build_p2p_multi_kernel()
+
+    @cached_property
+    def _k_gm_a2av(self) -> int:
+        return self._build_gm_desc_a2av_kernel()
+
+    @cached_property
+    def _k_reduce_fp16(self) -> int:
+        return self._build_write_reduce_kernel(CCU_DTYPE_FP16, "fp16")
+
+    @cached_property
+    def _k_reduce_bf16(self) -> int:
+        return self._build_write_reduce_kernel(CCU_DTYPE_BF16, "bf16")
+
+    @cached_property
+    def _k_reduce_fp32(self) -> int:
+        return self._build_write_reduce_kernel(CCU_DTYPE_FP32, "fp32")
+
+    @cached_property
+    def _k_barrier(self) -> int:
+        return self._build_barrier_kernel()
 
     @classmethod
     def get(cls, group: dist.ProcessGroup | None = None) -> "CcuContext":
@@ -593,6 +610,11 @@ class CcuContext:
     def launch(self, kernel_handle: int, args: list[int] | tuple[int, ...], flush_host_queue: bool = True) -> None:
         if flush_host_queue and self._flush_host_task_queue is not None:
             self._flush_host_task_queue(self.device_index)
+            npu_mod = getattr(torch, "npu", None)
+            stream_ctx = getattr(npu_mod, "stream", None)
+            if callable(stream_ctx) and getattr(self, "ccu_stream", None) is not None:
+                with stream_ctx(self.ccu_stream):
+                    self._flush_host_task_queue(self.device_index)
         self.ext.launch(self.thread_handle, int(kernel_handle), args)
 
     def _context_cache_key(self) -> int:
@@ -650,8 +672,9 @@ class CcuContext:
         local_exc: Exception | None = None
         payload: object
         if local_err is not None:
-            local_exc = err_cls(local_err)
-            payload = ("__ccu_err__", err_cls.__name__, str(local_err))
+            err_msg = str(local_err) or err_cls.__name__
+            local_exc = err_cls(err_msg)
+            payload = ("__ccu_err__", err_cls.__name__, err_msg)
         else:
             try:
                 assert tensor is not None, "tensor must not be None when local_err is None"
@@ -661,7 +684,7 @@ class CcuContext:
                 if not (dist.is_initialized() and callable(getattr(dist, "all_gather_object", None))):
                     raise
                 local_exc = exc
-                payload = ("__ccu_err__", type(exc).__name__, str(exc))
+                payload = ("__ccu_err__", type(exc).__name__, str(exc) or type(exc).__name__)
         gathered: list[object] = [(0, 0)] * self.world_size
         dist.all_gather_object(gathered, payload, group=self.parent_group)
         if local_exc is not None:
@@ -669,7 +692,8 @@ class CcuContext:
         for peer_r, item in enumerate(gathered):
             if isinstance(item, tuple) and len(item) == 3 and item[0] == "__ccu_err__":
                 _, cls_name, msg = item
-                peer_cls = TypeError if cls_name == "TypeError" else ValueError
+                peer_cls = (TypeError if cls_name == "TypeError" else
+                            (RuntimeError if cls_name == "RuntimeError" else ValueError))
                 raise peer_cls(f"Peer rank {peer_r} failed collective validation: {msg}")
         for peer_r, item in enumerate(gathered):
             if not (isinstance(item, tuple) and len(item) in (2, 3) and isinstance(item[0], int)
@@ -730,8 +754,10 @@ class CcuContext:
         caller_stream = torch.npu.current_stream()
         caller_ptr = int(caller_stream.npu_stream)
         buf = self._workspaces.get(key)
-        if buf is None:
-            buf = torch.empty(shape, dtype=dtype, device=self.device)
+        is_inf_buf = bool(buf is not None and callable(getattr(buf, "is_inference", None)) and buf.is_inference())
+        if buf is None or (is_inf_buf and not torch.is_inference_mode_enabled()):
+            with torch.inference_mode(False):
+                buf = torch.empty(shape, dtype=dtype, device=self.device)
             setattr(buf, "_ccu_ws_event", torch.npu.Event())
             setattr(buf, "_ccu_ws_last_stream", 0)
             self._workspaces[key] = buf
@@ -799,6 +825,8 @@ class CcuContext:
         with torch.npu.stream(self.ccu_stream):
             dst_slice.copy_(host_slice, non_blocking=True)
             self._gm_arg_copy_events[slot].record(self.ccu_stream)
+            if self._flush_host_task_queue is not None:
+                self._flush_host_task_queue(self.device_index)
         self._gm_arg_slot_busy[slot] = True
         return int(dst_slice.data_ptr())
 

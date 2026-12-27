@@ -289,6 +289,32 @@ struct StageMemoryAccess {
   /// TTIR pointer divisibility and mask constancy along the inner dimension.
   int64_t simtPtrVecBytes = 16;
   int64_t simtMaskVecBytes = 16;
+  /// True when the inner stride is a compile-time constant (not injected via
+  /// ascend.costmodel.runtime_value from a runtime scalar argument).
+  bool innerStrideIsCompileTimeConst = true;
+  /// True when a masked load's `other` operand is a scalar/splat constant.
+  bool hasScalarMaskOther = false;
+  /// True when a memory mask is discrete/non-interval (e.g. modulo/bitwise
+  /// parity like `(c % 2) == 0`), triggering SIMD Store RMW.
+  bool isDiscreteMask = false;
+  /// True when a 2D+ memory mask constrains the innermost (column) axis
+  /// (as opposed to outer-only row guards broadcast across the inner axis).
+  bool maskDependsOnInnerAxis = false;
+  /// Constant element offset parity (`offset & 1`) when statically provable,
+  /// used to pair EVEN (`2*i`) and ODD (`2*i+1`) S=2 stores for Interleave.
+  std::optional<int64_t> constantBaseOffsetMod2;
+  /// Bitmask of axes classified as `unstructured` by OffsetAnalysis.
+  uint32_t unstructuredAxisMask = 0;
+  /// Multiplier (in elements) applied to the indirect index axis (e.g. `P` in
+  /// `idx[:, None] * P + c[None, :]`), when statically provable.
+  std::optional<int64_t> indirectAxisPitchElements;
+  /// Static active extent along outer (row) and inner (col) axes from interval
+  /// masks (e.g. `r < H`, `c < K`), when statically provable.
+  std::optional<int64_t> staticMaskRowBound;
+  std::optional<int64_t> staticMaskColBound;
+  /// True when a discrete mask originates from a vector `tt.load` (e.g.
+  /// `valid = tl.load(flag_p + r) > 0`), rather than modulo/bitwise parity.
+  bool isLoadedDiscreteMask = false;
 
   int64_t effectiveRank() const;
   int64_t contiguousAxisBytes() const;
@@ -320,6 +346,7 @@ struct ContiguousOpDesc {
   bool isBf16 = false;
   ContiguousMaskKind maskKind = ContiguousMaskKind::None;
   bool hasMaskOther = false;
+  bool isDiscreteMask = false;
   uint64_t basePointerId = 0;
   bool isStride2D = false;
   bool depOnLoad = true;
@@ -329,6 +356,76 @@ struct ContiguousOpDesc {
 };
 
 class ContiguousMemoryParameters;
+
+enum class StridedOpKind { Contig, ElemStrided1D, Row2D };
+
+struct StridedOpDesc {
+  bool isStore = false;
+  StridedOpKind kind = StridedOpKind::Row2D;
+  int64_t elementBits = 32;
+  int64_t N = 1;
+  int64_t S = 1;
+  bool staticInnerStride = true;
+  bool pairedS2Interleave = false;
+  int64_t R = 1;
+  int64_t cEff = 1;
+  int64_t BN = 1;
+  int64_t RS = 1;
+  int64_t outerDescriptors = 1;
+  int64_t ndDmaNonInnerLoadOuterCount = 0;
+  bool colMajor = false;
+  bool masked = false;
+  bool hasScalarMaskOther = false;
+  bool isDiscreteMask = false;
+  bool maskDependsOnInnerAxis = false;
+  double activeElementRatio = 1.0;
+  int64_t simtPtrVecBytes = 16;
+  int64_t simtMaskVecBytes = 16;
+  uint64_t basePointerId = 0;
+  std::optional<int64_t> baseOffsetMod2;
+  bool depOnLoad = false;
+  double count = 1.0;
+  double l128Override = 0.0;
+  double dual2dMwl = 0.0;
+};
+
+class StridedMemoryParameters;
+
+enum class SemiStructuredAxisLayout {
+  InnermostContig,
+  OuterTransposed,
+  NoUnitStride
+};
+
+enum class SemiStructuredMaskKind { None, Interval, RowDiscrete, ColDiscrete };
+
+struct SemiStructuredOpDesc {
+  bool isStore = false;
+  bool isCompanionContiguous = false;
+  SemiStructuredAxisLayout layout = SemiStructuredAxisLayout::InnermostContig;
+  bool is3DGapped = false;
+  bool is3DCrossChannel = false;
+  int64_t d1Slices = 1;
+  int64_t elementBits = 16;
+  int64_t totalSegments = 1;
+  int64_t activeSegments = 1;
+  int64_t simdLoopSegments = 1;
+  int64_t segmentCols = 1;
+  int64_t activeCols = 1;
+  int64_t simdInnerBytes = 0;
+  int64_t contiguousBytes = 0;
+  int64_t pitchElements = 0;
+  SemiStructuredMaskKind maskKind = SemiStructuredMaskKind::None;
+  double activeMaskRatio = 1.0;
+  int64_t simtPtrVecBytes = 16;
+  int64_t simtMaskVecBytes = 16;
+  bool needsSmemTranspose = false;
+  bool hasLoopAccum = true;
+  uint64_t basePointerId = 0;
+  double count = 1.0;
+};
+
+class SemiStructuredMemoryParameters;
 
 llvm::StringRef
 stringifyStageMemoryLayout(StageMemoryAccess::LayoutClass layout);
@@ -657,26 +754,25 @@ struct StageResourceCycles {
   /// Full-tile store service floor divided by F, like the analytical store
   /// resource. SuperBlock applies F once. Excludes first-round/sync costs.
   double storeLayoutService = 0.0;
-  /// Closed-form strided direct load/store completion claimed by
-  /// mapStridedShortMemoryCompletion.  Already included in load/store as a
-  /// separate receipt-owned term; diagnostic decomposition, not extra terms.
-  double stridedShortLoadCompletion = 0.0;
-  double stridedShortStoreCompletion = 0.0;
-  /// Closed-form StridedWide load/store completion claimed by
-  /// mapStridedWideMemoryCompletion.  Same receipt contract as the
-  /// strided-short fields: already included in load/store, diagnostic
-  /// decomposition only.
-  double swideLoadCompletion = 0.0;
-  double swideStoreCompletion = 0.0;
   /// Unified contiguous load/store completion for all K iterations of one
   /// physical superblock wave (not multiplied by K or F again).
   double contiguousMemoryTotal = 0.0;
   bool contiguousMemoryClaimed = false;
   int64_t contiguousMemoryClaimedOps = 0;
+  /// Unified strided load/store completion for all K iterations of one
+  /// physical superblock wave (not multiplied by K or F again).
+  double stridedMemoryTotal = 0.0;
+  bool stridedMemoryClaimed = false;
+  int64_t stridedMemoryClaimedOps = 0;
+  /// Unified semi-structured indirect load/store completion for all K
+  /// iterations of one physical superblock wave.
+  double semiStructuredMemoryTotal = 0.0;
+  bool semiStructuredMemoryClaimed = false;
+  int64_t semiStructuredMemoryClaimedOps = 0;
   double criticalPath = 0.0;
   bool indirectMemoryAnalyticalFallback = false;
 
-  std::array<std::pair<llvm::StringRef, double>, 65> keyedValues() const;
+  std::array<std::pair<llvm::StringRef, double>, 63> keyedValues() const;
   bool isFiniteAndNonNegative() const;
   llvm::json::Object toJSON() const;
   /// Preserve every non-zero resource while omitting default-valued
@@ -715,6 +811,15 @@ struct StageImplementationCost {
   /// route-level straight-line run coalescing and exact wave/tail roofline.
   std::vector<ContiguousOpDesc> contiguousOps;
   double contiguousMemoryStageCycles = 0.0;
+  /// Claimed strided ops and their single-wave cycle contribution for
+  /// route-level exact wave/tail HBM roofline and cold/hot scheduling.
+  std::vector<StridedOpDesc> stridedOps;
+  double stridedMemoryStageCycles = 0.0;
+  bool stridedHasLoopAccum = true;
+  /// Claimed semi-structured indirect ops and their single-wave contribution.
+  std::vector<SemiStructuredOpDesc> semiStructuredOps;
+  double semiStructuredMemoryStageCycles = 0.0;
+  bool semiStructuredHasLoopAccum = true;
 
   bool isValid() const;
   llvm::json::Object toJSON() const;
@@ -1013,6 +1118,9 @@ struct StageCostTable {
   std::vector<LogicalStageCost> stages;
   std::vector<StageDependency> dependencies;
   std::shared_ptr<const ContiguousMemoryParameters> contiguousMemoryParameters;
+  std::shared_ptr<const StridedMemoryParameters> stridedMemoryParameters;
+  std::shared_ptr<const SemiStructuredMemoryParameters>
+      semiStructuredMemoryParameters;
   /// Apply the generic predecessor/resource schedule to recurrence loops.
   bool stageDependencyScheduleEnabled = false;
 };

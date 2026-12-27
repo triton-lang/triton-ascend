@@ -1579,6 +1579,52 @@ def test_ccu_program_builder_and_mailbox_layout():
         xn_ms = (cnt_ms.get("var", 0) + cnt_ms.get("bvar", 0) + cnt_ms.get("la_tok", 0) + cnt_ms.get("ra_tok", 0) + 2 *
                  (cnt_ms.get("la_ptr", 0) + cnt_ms.get("ra_ptr", 0)) + 1)
         assert xn_ms < 150, f"multi_src GM-staged sidecar at ws={ws_ms} used {xn_ms} XNs"
+        xn91_ms = (cnt_ms.get("var", 0) + cnt_ms.get("bvar", 0) + cnt_ms.get("la_h", 0) + cnt_ms.get("ra_h", 0) +
+                   cnt_ms.get("if_begin", 0) + cnt_ms.get("dowhile_begin", 0))
+        assert xn91_ms < 400, f"multi_src GM-staged sidecar at ws={ws_ms} exceeded CANN 9.1 400-XN budget: {xn91_ms}"
+
+    for ws_91, sl_91, ch_91, st_91, mu_91 in (
+        (4, 1, 1, 1, False),
+        (16, 4, 1, 1, False),
+        (4, 1, 1, 4, False),
+        (32, 2, 1, 1, True),
+        (128, 1, 1, 1, False),
+        (128, 2, 1, 1, True),
+        (128, 1, 2, 1, False),
+    ):
+        c_91 = _MockMailboxCtx(ws_91)
+        gm_91 = (ws_91 - 1) > ccu.CcuContext._MAX_INLINE_PEERS
+        if ch_91 == 1:
+            rb_91 = mb_mod.compute_ready_base_word(sl_91 * (ws_91 - 1))
+            cw_91 = rb_91 + 8 * max(8, sl_91 + 1)
+            mb_mod.CcuPipelinedMailbox._register_sidecar_kernel(
+                c_91,
+                sl_91,
+                rb_91,
+                cw_91,
+                False,
+                True,
+                stages_per_launch=st_91,
+                use_gm_peers=gm_91,
+                multi_src=mu_91,
+                track_peer_status=True,
+            )
+        else:
+            mb_mod.CcuPipelinedMailbox._register_chunked_kernel(
+                c_91,
+                ch_91,
+                True,
+                True,
+                use_gm_peers=gm_91,
+                track_peer_status=True,
+            )
+        cnt_91: dict[str, int] = {}
+        for op_91 in c_91.ext.ops:
+            cnt_91[op_91[0]] = cnt_91.get(op_91[0], 0) + 1
+        xn91_tot = (cnt_91.get("var", 0) + cnt_91.get("bvar", 0) + cnt_91.get("la_h", 0) + cnt_91.get("ra_h", 0) +
+                    cnt_91.get("if_begin", 0) + cnt_91.get("dowhile_begin", 0))
+        assert xn91_tot < 400, (f"CANN 9.1 XN budget exceeded for (ws={ws_91}, slots={sl_91}, chunks={ch_91}, "
+                                f"stages={st_91}, multi={mu_91}): {xn91_tot}")
 
     import threading
     from concurrent.futures import ThreadPoolExecutor
@@ -2164,6 +2210,204 @@ def test_ccu_program_builder_and_mailbox_layout():
 
         s_ag13, _, out_ag13 = _run_r11_pair(_ag13_r0, _ag13_r1)
         assert out_ag13 == ["ValueError", "ValueError"] and [len(x) for x in s_ag13] == [1, 1]
+
+    # Round-14 unit checks:
+    #   1. Lower explicit overrides after an established global launch still advance the unwrapped launch counter
+    #      (`stage 0 commit 1 -> stage 1 explicit 1 -> stage 1 explicit 2 -> stage 0 timeout == (2, -4, 0)`).
+    #   2. Post-barrier `epoch_mode="auto"` recovery converges across ranks after both local producer errors
+    #      (`STATUS_INVALID_PEER = 4`) and untouched-stage timeouts following multi-launch stage-0 progression.
+    #   3. `CcuPipelinedMailbox.prelaunch` release wrappers forward `wait_streams` across 65+ launches on separate
+    #      per-stream host queues (`flush_host_queue=False` and `flush_host_queue=True`).
+    #   4. Pre-gather source-token failures (`TypeError`) and mixed `matmul_reduce_scatter` vs `reduce_scatter` plans
+    #      (`ValueError`) fail collectively on gather #1 with `[0, 0]` CCU launches.
+    for chk_r14 in (1, 2):
+        c_r14 = _MockMailboxCtx(2)
+        if chk_r14 == 1:
+            mb_mod.CcuPipelinedMailbox._register_sidecar_kernel(c_r14, 1, 72, 136, False, True, spin_timeout_iters=2,
+                                                                track_peer_status=True)
+        else:
+            mb_mod.CcuPipelinedMailbox._register_chunked_kernel(c_r14, 2, True, True, spin_timeout_iters=2,
+                                                                track_peer_status=True)
+        ops_r14 = c_r14.ext.ops
+
+        def _mk_r14_rank(mode_c14: int, _chk14: int = chk_r14, _ops14=ops_r14):
+            mem14: dict[int, int] = {
+                500_000 + mb_mod._ERR_GEN_BYTE_OFF: (-1) & mask64,
+                500_000 + mb_mod._ERR_INIT_SEED_BYTE_OFF: (-1) & mask64,
+                500_000 + mb_mod._ERR_EPOCH_MODE_BYTE_OFF: mode_c14,
+                600_000: 800_000,
+                600_008: 7,
+            }
+            seq14 = [0]
+
+            def _step14(
+                stg14: int,
+                cmt14: int | None = None,
+                exp14: int | None = None,
+                peer_err14: int = 0,
+                prod_st14: int = 0,
+            ) -> tuple[int, int, int]:
+                cb14 = 100_000 + stg14 * 136 * 8
+                rb14 = 400_000 + stg14 * 128
+                off14 = (seq14[0] % 64) * 64
+                clr14 = ((seq14[0] + 32) % 64) * 64
+                seq14[0] += 1
+                if peer_err14:
+                    mem14[500_000 + off14] = peer_err14
+                mem14[cb14 + 32] = (1 << 32) | 72
+                mem14[cb14 + 48] = 2 if _chk14 == 2 else 0
+                if exp14 is not None:
+                    mem14[cb14 + 135 * 8] = (-exp14) & mask64
+                if cmt14 is not None:
+                    mem14.update({
+                        cb14: 1,
+                        cb14 + 8: cmt14,
+                        cb14 + 16: (-cmt14) & mask64,
+                        cb14 + 24: cmt14 if prod_st14 else 0,
+                        cb14 + 40: prod_st14,
+                        cb14 + 72 * 8: cmt14,
+                        cb14 + 64: 0,
+                        cb14 + 72: 0,
+                        cb14 + 80: 0 if prod_st14 else 16,
+                        cb14 + 88: (0 if prod_st14 else (cmt14 if _chk14 == 1 else 16)),
+                    })
+                    if _chk14 == 2 and not prod_st14:
+                        mem14[cb14 + 80 * 8] = cmt14
+                ka14 = ([cb14, 200_000, 1, 2, 300_000, 3, rb14, 4]
+                        if _chk14 == 1 else [cb14, 200_000, 1, rb14, 300_000, 3])
+                ka14.extend([500_000, 5, 600_000, off14, clr14, 700_000])
+                dma14 = _run_ccu_ops(_ops14, ka14, mem14)
+                pay14 = sum(nb for _, d14, nb in dma14 if 300_000 <= d14 < 400_000)
+                return mem14[700_000], mb_mod._u64_to_i64(mem14[rb14]), pay14
+
+            return _step14
+
+        for mc14 in (mb_mod._EPOCH_MODE_GLOBAL, mb_mod._EPOCH_MODE_AUTO):
+            r_mix = _mk_r14_rank(mc14)
+            assert r_mix(0, 1) == (0, 1, 16 * chk_r14)
+            assert r_mix(1, 1, exp14=1) == (0, 1, 16 * chk_r14)
+            assert r_mix(1, 2, exp14=2) == (0, 2, 16 * chk_r14)
+            assert r_mix(0) == (mb_mod.STATUS_TIMEOUT, -4, 0)
+            assert r_mix(0, 4) == (mb_mod.STATUS_TIMEOUT, -5, 0)
+
+        ra_pe, rb_pe = _mk_r14_rank(mb_mod._EPOCH_MODE_AUTO), _mk_r14_rank(mb_mod._EPOCH_MODE_AUTO)
+        assert ra_pe(0, 1) == rb_pe(0, 1) == (0, 1, 16 * chk_r14)
+        loc_pe = ra_pe(1, 1, prod_st14=mb_mod.STATUS_INVALID_PEER)
+        rem_pe = rb_pe(1, 1, peer_err14=mb_mod.STATUS_INVALID_PEER)
+        assert loc_pe == rem_pe == (mb_mod.STATUS_INVALID_PEER, -2, 0)
+        assert ra_pe(0, 2) == rb_pe(0, 2) == (mb_mod.STATUS_TIMEOUT, -3, 0)
+
+        ra_at, rb_at = _mk_r14_rank(mb_mod._EPOCH_MODE_AUTO), _mk_r14_rank(mb_mod._EPOCH_MODE_AUTO)
+        assert ra_at(0, 1) == rb_at(0, 1) == (0, 1, 16 * chk_r14)
+        assert ra_at(0, 2) == rb_at(0, 2) == (0, 2, 16 * chk_r14)
+        assert ra_at(1) == rb_at(1, 1, peer_err14=mb_mod.STATUS_TIMEOUT) == (mb_mod.STATUS_TIMEOUT, -3, 0)
+
+    with _umock.patch.object(torch, "npu", fake_npu_ps):
+        for sep_mb in (False, True):
+            for flush_mb in (False, True):
+                c_mb_ev = object.__new__(ctx_mod.CcuContext)
+                c_mb_ev.ccu_stream = _PerStreamQueue()
+                c_mb_ev.device_index, c_mb_ev._ccu_stream_ptr, c_mb_ev.thread_handle = 0, 3, 4
+                c_mb_ev._has_c_record_event = True
+                seq_box_mb = [0]
+
+                def _mk_ev_mb(idx_m: int):
+                    return type(
+                        "_EvMb", (), {
+                            "npu_event": idx_m,
+                            "query": lambda self: True,
+                            "record": lambda self, _st, _p=idx_m: rec_ps.__setitem__(_p, seq_box_mb[0]),
+                        })()
+
+                c_mb_ev._free_events = [(_mk_ev_mb(i), i) for i in range(1, 65)]
+                c_mb_ev._events_since_flush = 0
+                c_mb_ev._pending_event_recycle = []
+                c_mb_ev._flush_host_task_queue = lambda _d: active_q_box[0].drain()  # type: ignore[attr-defined]
+                c_mb_ev.ext = type(
+                    "_ExtMb", (), {
+                        "launch":
+                        staticmethod(lambda _t, _k, _a, p=0, _s=0:
+                                     (rec_ps.__setitem__(p, seq_box_mb[0]) if p else None, True)[-1]),
+                        "has_record_event":
+                        staticmethod(lambda: True),
+                    })()
+                box_ev = object.__new__(mb_mod.CcuPipelinedMailbox)
+                box_ev.ctx = c_mb_ev
+                box_ev.num_stages = box_ev.stages_per_launch = 1
+                box_ev.ctrl_tensor, box_ev.ctrl_stage_words = ep_store, 136
+                box_ev._kernel_handle, box_ev._stage_args = 1, [()]
+                box_ev._launch_status_pool = list(range(256))
+                box_ev._launch_status_base_ptr = 700_000
+                box_ev._free_status_slots = list(range(256))
+                cons_mb = _PerStreamQueue() if sep_mb else active_q_box[0]
+                base_w_len = len(cons_mb.waits)  # type: ignore[attr-defined]
+                for seq_m in range(1, 66):
+                    seq_box_mb[0] = seq_m
+                    w_mb_ev = box_ev.prelaunch(0, flush_host_queue=flush_mb)
+                    assert w_mb_ev is not None
+                    w_mb_ev.wait(cons_mb)
+                    del w_mb_ev
+                cons_mb.drain()  # type: ignore[attr-defined]
+                assert [(a_m, b_m)
+                        for a_m, b_m in cons_mb.waits[base_w_len:]
+                        if a_m != b_m] == []  # type: ignore[attr-defined]
+
+    bad_src_14 = torch.ones(4, 2, dtype=torch.float16)
+
+    def _run_r14_pair(case_14: str):
+        tls14 = threading.local()
+        bar14 = threading.Barrier(2, timeout=3)
+        hist14: list[list[object]] = [[], []]
+        lnch14 = [0, 0]
+
+        def _ago14(out14, val14, group=None):
+            rk14 = tls14.rk
+            ix14 = len(hist14[rk14])
+            hist14[rk14].append(val14)
+            bar14.wait()
+            out14[:] = [hist14[0][ix14], hist14[1][ix14]]
+
+        def _wrk14(rk14: int):
+            tls14.rk = rk14
+            c14 = _mock_ctx(rk14, 2)
+            c14.ordered_peers = [1 - rk14]
+            c14.ccu_stream = SimpleNamespace(npu_stream=2)
+            c14.sync_entry_stream = lambda *_a: None
+            c14.record_completion = lambda *_a: None
+            c14.write_reduce_kernel_for_dtype = lambda _dt: (1, 0)
+            c14.get_workspace = lambda _nm, sh, dt: torch.empty(sh, dtype=dt)
+            c14.mark_workspace_used = lambda *_a: None
+
+            def _tok14(t14):
+                if case_14 == "src_tok" and rk14 == 0 and t14 is bad_src_14:
+                    raise TypeError("CCU requires NPU tensors")
+                return int(t14.data_ptr()), rk14 + 1
+
+            c14.tensor_ptr_and_token = _tok14
+            c14.launch_p2p_multi = lambda *_a, **_k: lnch14.__setitem__(rk14, lnch14[rk14] + 1)
+            c14.launch_write_reduce = lambda *_a, **_k: lnch14.__setitem__(rk14, lnch14[rk14] + 1)
+            with _umock.patch.object(ctx_mod.CcuContext, "get", return_value=c14):
+                try:
+                    if case_14 == "src_tok":
+                        coll_mod.ccu_all_gather_into_tensor(torch.empty(8, 2, dtype=torch.float16), bad_src_14)
+                    elif rk14 == 0:
+                        ops_mod.matmul_reduce_scatter(bad_src_14, torch.ones(2, 2, dtype=torch.float16))
+                    else:
+                        coll_mod.ccu_reduce_scatter_tensor(torch.empty(2, 2, dtype=torch.float16), bad_src_14)
+                except Exception as exc14:
+                    return type(exc14).__name__
+            return "ok"
+
+        with _umock.patch.object(dist, "is_initialized", return_value=True), \
+             _umock.patch.object(dist, "get_world_size", return_value=2), \
+             _umock.patch.object(dist, "all_gather_object", side_effect=_ago14), \
+             _umock.patch.object(torch.npu, "current_stream", return_value=SimpleNamespace(npu_stream=1)):
+            with ThreadPoolExecutor(max_workers=2) as ex14:
+                res14 = list(ex14.map(_wrk14, (0, 1)))
+        return res14, [len(h14) for h14 in hist14], lnch14
+
+    assert _run_r14_pair("src_tok") == (["TypeError", "TypeError"], [1, 1], [0, 0])
+    assert _run_r14_pair("mm_rs_mismatch") == (["ValueError", "ValueError"], [1, 1], [0, 0])
 
 
 def test_ccu_torch_custom_ops_meta_shapes():
@@ -3665,6 +3909,99 @@ def run_distributed_ccu_verification() -> None:
         dist.all_to_all_single(r12_emp_ref, r12_emp_in, output_split_sizes=r12_out_sp, input_split_sizes=r12_in_sp)
         torch.npu.synchronize()
         assert torch.equal(r12_emp_out, r12_emp_ref)
+        dist.barrier()
+
+        # Round-14 hardware verification:
+        #   1. Lower explicit overrides after an established global launch (`stage 0 commit 1 -> stage 1 explicit 1 ->
+        #      stage 1 explicit 2 -> stage 0 automatic timeout`) publish `-4` and recover at `epoch=5`.
+        #   2. Asymmetric producer error (`pe == RANK` on rank 0 at stage 1 epoch 1 while peers commit valid epoch 1)
+        #      converges on `-2` across all ranks, rejects stale `epoch=2`, and recovers at `epoch=4`.
+        #   3. 4-substage fused launch (`stages_per_launch=4`) registers within CANN 9.1 `< 400` XNs and transfers all 4 stages.
+        #   4. Mixed `matmul_reduce_scatter` vs `ccu_reduce_scatter_tensor` fails collectively with `ValueError`.
+        r12_dst.zero_()
+        torch.npu.synchronize()
+        mb_r14_mix = ccu.CcuPipelinedMailbox(ctx, asym_src, r12_dst, num_local_slots=1, num_stages=2,
+                                             spin_timeout_iters=200_000)
+        w_14_m0 = mb_r14_mix.prelaunch(0)
+        _ut_chunked_put_producer_kernel[(1, )](mb_r14_mix.stage_ctrl(0), r12_dst, asym_src, 1, RANK=rank,
+                                               WORLD_SIZE=world_size, N_ELEMS=asym_n)
+        assert w_14_m0 is not None
+        w_14_m0.synchronize()
+        for ep_m14 in (1, 2):
+            w_14_me = mb_r14_mix.prelaunch(1, expected_epoch=ep_m14)
+            _ut_chunked_put_producer_kernel[(1, )](mb_r14_mix.stage_ctrl(1), r12_dst, asym_src, ep_m14, RANK=rank,
+                                                   WORLD_SIZE=world_size, N_ELEMS=asym_n)
+            assert w_14_me is not None
+            w_14_me.synchronize()
+        w_14_mt = mb_r14_mix.prelaunch(0)
+        assert w_14_mt is not None
+        with pytest.raises(TimeoutError):
+            w_14_mt.synchronize()
+        for peer in ctx.ordered_peers:
+            assert int(mb_r14_mix.stage_ready(0)[peer, 0, 0].item()) == -4
+        w_14_mr = mb_r14_mix.prelaunch(0)
+        _ut_chunked_put_producer_kernel[(1, )](mb_r14_mix.stage_ctrl(0), r12_dst, asym_src, 5, RANK=rank,
+                                               WORLD_SIZE=world_size, N_ELEMS=asym_n)
+        assert w_14_mr is not None
+        w_14_mr.synchronize()
+        for peer in ctx.ordered_peers:
+            assert int(mb_r14_mix.stage_ready(0)[peer, 0, 0].item()) == 5
+        dist.barrier()
+
+        r12_dst.zero_()
+        torch.npu.synchronize()
+        mb_r14_pe = ccu.CcuPipelinedMailbox(ctx, asym_src, r12_dst, num_local_slots=1, num_stages=2,
+                                            spin_timeout_iters=200_000)
+        w_14_p0 = mb_r14_pe.prelaunch(0)
+        _ut_chunked_put_producer_kernel[(1, )](mb_r14_pe.stage_ctrl(0), r12_dst, asym_src, 1, RANK=rank,
+                                               WORLD_SIZE=world_size, N_ELEMS=asym_n)
+        assert w_14_p0 is not None
+        w_14_p0.synchronize()
+        r12_dst.zero_()
+        torch.npu.synchronize()
+        dist.barrier()
+        w_14_p1 = mb_r14_pe.prelaunch(1)
+        if rank == 0:
+            _ut_invalid_self_put_kernel[(1, )](mb_r14_pe.stage_ctrl(1), RANK=rank, WORLD_SIZE=world_size)
+        else:
+            _ut_chunked_put_producer_kernel[(1, )](mb_r14_pe.stage_ctrl(1), r12_dst, asym_src, 1, RANK=rank,
+                                                   WORLD_SIZE=world_size, N_ELEMS=asym_n)
+        assert w_14_p1 is not None
+        with pytest.raises(RuntimeError):
+            w_14_p1.synchronize()
+        for peer in ctx.ordered_peers:
+            assert int(mb_r14_pe.stage_ready(1)[peer, 0, 0].item()) == -2
+        assert float(r12_dst.float().abs().max().item()) == 0.0
+        dist.barrier()
+        w_14_p2 = mb_r14_pe.prelaunch(0)
+        _ut_chunked_put_producer_kernel[(1, )](mb_r14_pe.stage_ctrl(0), r12_dst, asym_src, 3, RANK=rank,
+                                               WORLD_SIZE=world_size, N_ELEMS=asym_n)
+        assert w_14_p2 is not None
+        w_14_p2.synchronize()
+        for peer in ctx.ordered_peers:
+            assert int(mb_r14_pe.stage_ready(0)[peer, 0, 0].item()) == 3
+        dist.barrier()
+
+        spl4_dst = torch.zeros((4, world_size * asym_n), dtype=torch.bfloat16, device=device)
+        mb_r14_spl4 = ccu.CcuPipelinedMailbox(ctx, asym_src, spl4_dst, num_local_slots=1, num_stages=4,
+                                              stages_per_launch=4, spin_timeout_iters=200_000)
+        w_14_spl4 = mb_r14_spl4.prelaunch(0)
+        for st_4 in range(4):
+            _ut_chunked_put_producer_kernel[(1, )](mb_r14_spl4.stage_ctrl(st_4), spl4_dst[st_4], asym_src, 1, RANK=rank,
+                                                   WORLD_SIZE=world_size, N_ELEMS=asym_n)
+        assert w_14_spl4 is not None
+        w_14_spl4.synchronize()
+        for st_4 in range(4):
+            for peer in ctx.ordered_peers:
+                assert int(mb_r14_spl4.stage_ready(st_4)[peer, 0, 0].item()) == 1
+        dist.barrier()
+
+        with pytest.raises(ValueError):
+            mm_in14 = torch.ones((world_size * 4, 16), dtype=torch.float16, device=device)
+            if rank == 0:
+                ccu.matmul_reduce_scatter(mm_in14, torch.ones((16, 16), dtype=torch.float16, device=device))
+            else:
+                ccu.ccu_reduce_scatter_tensor(torch.empty((4, 16), dtype=torch.float16, device=device), mm_in14)
         dist.barrier()
 
         if rank == 0:

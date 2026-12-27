@@ -650,9 +650,12 @@ class CcuPipelinedMailbox:
         self._err_ring_slots = _ERR_RING_SLOTS
         err_sig_rows = 2 * self.num_local_slots
         shadow_desc_rows = (self.num_slices * _DESC_STRIDE_WORDS + _READY_STRIDE_WORDS - 1) // _READY_STRIDE_WORDS
+        src_slot_rows = (2 * self.num_local_slots + _READY_STRIDE_WORDS - 1) // _READY_STRIDE_WORDS
         self._peer_err_ring = torch.zeros(
-            (self._err_ring_slots + 2 + err_sig_rows + shadow_desc_rows, _READY_STRIDE_WORDS), dtype=torch.int64,
-            device=ctx.device)
+            (self._err_ring_slots + 2 + err_sig_rows + shadow_desc_rows + src_slot_rows, _READY_STRIDE_WORDS),
+            dtype=torch.int64,
+            device=ctx.device,
+        )
         self._peer_err_ring[self._err_ring_slots, 0] = -int(initial_epoch)
         self._peer_err_ring[self._err_ring_slots,
                             3] = (_EPOCH_MODE_PER_STAGE if epoch_mode == "per_stage" else
@@ -941,9 +944,12 @@ class CcuPipelinedMailbox:
             work = self.ctx.launch_and_record(self._kernel_handle, stage_args, status_check_cb=_check_status)
             orig_rel = work._release_cb
 
-            def _rel() -> None:
+            def _rel(wait_streams: tuple[Any, ...] = ()) -> None:
                 if orig_rel is not None:
-                    orig_rel()
+                    try:
+                        orig_rel(wait_streams)
+                    except TypeError:
+                        orig_rel()
                 self._decref_status_record(rec)
 
             work._release_cb = _rel
@@ -957,9 +963,12 @@ class CcuPipelinedMailbox:
         work = self.ctx._make_work(ev, ptr, status_check_cb=_check_status)
         orig_rel2 = work._release_cb
 
-        def _rel2() -> None:
+        def _rel2(wait_streams: tuple[Any, ...] = ()) -> None:
             if orig_rel2 is not None:
-                orig_rel2()
+                try:
+                    orig_rel2(wait_streams)
+                except TypeError:
+                    orig_rel2()
             self._decref_status_record(rec)
 
         work._release_cb = _rel2
@@ -1037,22 +1046,22 @@ class CcuPipelinedMailbox:
                 ra_err = b.remote_addr()
                 v_eight = b.var(8)
 
-            double_pay = (not publish_ready) and (stages_per_launch > 1) and (num_slices <= pay_wave_cap)
-            evs_pay_pair = (b.events(pay_num_evs), b.events(pay_num_evs) if double_pay else ())
-            evs_sig_pair = ((b.events(sig_num_evs), b.events(sig_num_evs)) if
-                            (publish_ready and stages_per_launch > 1) else (b.events(sig_num_evs) if publish_ready else
-                                                                            (), ()))
+            use_slot_loop = ((num_slots > 1) and (num_channels == 1) and (use_gm_peers or num_slices > 16)
+                             and (not multi_src or track_peer_status))
+            single_ev_pay = use_gm_peers or (track_peer_status and n_peers > 15)
+            slot_num_evs, slot_wave_cap = ((1, 16) if single_ev_pay else ctx._wave_params(max(1, n_peers)))
+            eff_pay_evs = (1 if single_ev_pay else (slot_num_evs if use_slot_loop else pay_num_evs))
+            evs_pay = b.events(eff_pay_evs)
+            evs_sig = b.events(sig_num_evs) if publish_ready else ()
             v_sig_bytes = b.var(num_slots * _READY_STRIDE_WORDS * 8)
 
             la_pay = b.local_addr(None if multi_src else v_src_toks[0])
             ra_pay = b.remote_addr()
             la_sig = b.local_addr(v_ctrl_tok)
             ra_sig = b.remote_addr()
-            cap_slices = min(num_slices, pay_wave_cap)
-            v_sent_pair = (
-                [b.var(0) for _ in range(cap_slices)],
-                [b.var(0) for _ in range(cap_slices)] if double_pay else [],
-            )
+            cap_slices = (0 if single_ev_pay else
+                          (min(n_peers, slot_wave_cap) if use_slot_loop else min(num_slices, pay_wave_cap)))
+            v_sent = [b.var(0) for _ in range(cap_slices)]
 
             v_off = b.var(0)
             v_dptr = b.var(0)
@@ -1088,7 +1097,16 @@ class CcuPipelinedMailbox:
             v_neg_zero = b.var(0)
             v_neg_done = b.var(0)
             v_auto_gen = b.var(0) if track_peer_status else 0
-            v_sub_errs = [b.var(0) for _ in range(max(1, stages_per_launch))]
+            v_res_gen = b.var(0) if track_peer_status else 0
+            v_est_gl = b.var(0) if track_peer_status else 0
+            v_sub_err = b.var(0)
+            v_sub_rem = b.var(0) if stages_per_launch > 1 else 0
+            v_sub_off = b.var(0) if stages_per_launch > 1 else 0
+            v_eight_sub = (v_eight if track_peer_status else b.var(8)) if stages_per_launch > 1 else 0
+            v_slot_desc = b.var(0) if use_slot_loop else 0
+            v_slot_rem = b.var(0) if use_slot_loop else 0
+            v_slot_srcp = b.var(0) if (use_slot_loop and multi_src) else 0
+            src_pair = b.block_vars(2) if (use_slot_loop and multi_src) else ()
             blk = b.block_vars(4)
             v_ctrl_step = b.var(ctrl_stage_words * 8) if stages_per_launch > 1 else 0
             v_rdy_step = (b.var(ctx.world_size * num_slots * _READY_STRIDE_WORDS * 8) if
@@ -1098,6 +1116,14 @@ class CcuPipelinedMailbox:
             stage_unver_byte_off = (ctrl_stage_words - 3) * 8
             stage_prev_ep_byte_off = (ctrl_stage_words - 4) * 8
             shadow_desc_base_off = _ERR_SIG_BYTE_OFF + 2 * num_slots * _READY_STRIDE_WORDS * 8
+            src_table_off = shadow_desc_base_off + num_slices * _DESC_STRIDE_WORDS * 8
+            if use_slot_loop and multi_src:
+                for s_i in range(num_slots):
+                    b.assign_var(src_pair[0], v_src_bases[s_i])
+                    b.assign_var(src_pair[1], v_src_toks[s_i])
+                    b.assign_imm(v_off, src_table_off + s_i * 16)
+                    b.add(my_err_base, v_off, dst_var=v_dptr)
+                    b.store_gm(v_dptr, src_pair[0], 2)
 
             def _fill_strided_gm(
                 base_ptr_var: int,
@@ -1232,7 +1258,7 @@ class CcuPipelinedMailbox:
                         b.add(v_rem_zero, v_neg_fwd, dst_var=v_rem_zero)
                     b._ext.dowhile_end(v_rem_zero, 0, CCU_COND_NE, loop_lbl)
 
-            def _spin_wait_reused(ptr_var: int, sub_idx: int, tag: str):
+            def _spin_wait_reused(ptr_var: int, tag: str):
                 b.assign_imm(v_err_sent, _READY_ERR_U64)
                 b.assign_imm(v_last_rej_neg, 0)
                 if track_peer_status:
@@ -1241,7 +1267,7 @@ class CcuPipelinedMailbox:
                     # then apply explicit `stage_gen_byte_off` override while advancing the global counter.
                     b.assign_imm(v_floor_neg, 0)
                     b.assign_imm(v_is_explicit, 0)
-                    b.assign_imm(v_neg_done, 0)
+                    b.assign_imm(v_est_gl, 0)
                     b.assign_imm(v_off, _ERR_INIT_SEED_BYTE_OFF)
                     b.add(my_err_base, v_off, dst_var=v_eptr)
                     b.load_gm(v_eptr, v_tmp, 1)
@@ -1256,7 +1282,7 @@ class CcuPipelinedMailbox:
                     b.add(my_err_base, v_off, dst_var=v_dptr)
                     b.load_gm(v_dptr, v_rem_ep, 1)
                     with b.if_block(v_rem_ep, _EPOCH_MODE_GLOBAL, CCU_COND_EQ, label=f"mb_mglf_{tag}"):
-                        b.assign_imm(v_neg_done, 1)
+                        b.assign_imm(v_est_gl, 1)
                     with b.if_block(v_rem_ep, _EPOCH_MODE_PER_STAGE, CCU_COND_EQ, label=f"mb_mps_{tag}"):
                         b.assign_imm(v_off, stage_prev_ep_byte_off)
                         b.add(ptr_var, v_off, dst_var=v_dptr)
@@ -1275,7 +1301,7 @@ class CcuPipelinedMailbox:
                         b.add(my_err_base, v_off, dst_var=v_dptr)
                         b.load_gm(v_dptr, v_exp_neg, 1)
                         with b.if_block(v_exp_neg, 0, CCU_COND_NE, label=f"mb_ghp_{tag}"):
-                            b.assign_imm(v_neg_done, 1)
+                            b.assign_imm(v_est_gl, 1)
                             b.assign_imm(v_cand_neg, 0)
                             with b.if_block(cur_err_off, 0, CCU_COND_NE, label=f"mb_cof_{tag}"):
                                 b.assign_var(v_tmp, cur_err_off)
@@ -1304,15 +1330,16 @@ class CcuPipelinedMailbox:
                                     b.add(v_err_sent, v_neg_one, dst_var=v_err_sent)
                                     b.add(v_rem_ep, v_cand_neg, dst_var=v_tmp)
                                     b._ext.dowhile_end(v_tmp, 0, CCU_COND_NE, f"mb_stlp_{tag}")
+                    b.assign_var(v_res_gen, v_err_sent)
                     b.assign_imm(v_sn_torn, 0)
-                    b.assign_imm(v_sub_errs[sub_idx], 0)
+                    b.assign_imm(v_sub_err, 0)
                     b.assign_imm(v_off, stage_gen_byte_off)
                     b.add(ptr_var, v_off, dst_var=v_dptr)
                     b.load_gm(v_dptr, v_cand_ep, 1)
                     with b.if_block(v_cand_ep, 0, CCU_COND_NE, label=f"mb_sgen_{tag}"):
                         b.store_gm(v_dptr, v_zero, 1)
                         b.assign_imm(v_is_explicit, 1)
-                        b.add(v_err_sent, v_spin_one, dst_var=v_tmp)
+                        b.add(v_res_gen, v_spin_one, dst_var=v_tmp)
                         with b.if_block(v_tmp, 0, CCU_COND_NE, label=f"mb_nng_{tag}"):
                             b.assign_imm(v_sn_torn, 1)
                         b.assign_var(v_err_sent, v_cand_ep)
@@ -1328,7 +1355,7 @@ class CcuPipelinedMailbox:
                     # counter progression (`expected >= auto`) and stage expiration checks (`cand > stage_exp`).
                     with b.if_block(v_sn_torn, 1, CCU_COND_EQ, label=f"mb_neg_{tag}"):
                         _negate_epoch_u64(v_err_sent, v_zero, v_cand_neg, f"kpo_{tag}", input_is_neg=True)
-                        b.assign_var(v_sub_errs[sub_idx], v_cand_neg)
+                        b.assign_var(v_sub_err, v_cand_neg)
                         with b.if_block(v_exp_neg, 0, CCU_COND_NE, label=f"mb_fxp_{tag}"):
                             b.add(v_cand_neg, v_exp_neg, dst_var=v_tmp)
                             with b.if_block(v_tmp, 0, CCU_COND_EQ, label=f"mb_keq_{tag}"):
@@ -1348,6 +1375,10 @@ class CcuPipelinedMailbox:
                         b.assign_imm(v_off, _ERR_EPOCH_MODE_BYTE_OFF)
                         b.add(my_err_base, v_off, dst_var=v_dptr)
                         b.load_gm(v_dptr, v_rem_ep, 1)
+                        if stages_per_launch == 1:
+                            with b.if_block(v_rem_ep, _EPOCH_MODE_AUTO, CCU_COND_EQ, label=f"mb_wau_{tag}"):
+                                with b.if_block(v_est_gl, 1, CCU_COND_EQ, label=f"mb_waug_{tag}"):
+                                    b.assign_var(v_auto_gen, v_err_sent)
                         with b.if_block(v_rem_ep, _EPOCH_MODE_GLOBAL, CCU_COND_EQ, label=f"mb_wglf_{tag}"):
                             b.add(v_err_sent, v_spin_one, dst_var=v_floor_neg)
                         with b.if_block(v_rem_ep, _EPOCH_MODE_PER_STAGE, CCU_COND_EQ, label=f"mb_wps_{tag}"):
@@ -1357,7 +1388,7 @@ class CcuPipelinedMailbox:
 
                 b.assign_imm(v_sub_ok, 1)
                 if not track_peer_status:
-                    b.assign_imm(v_sub_errs[sub_idx], 0)
+                    b.assign_imm(v_sub_err, 0)
                 b.assign_imm(v_spin_flag, 0)
                 b.assign_imm(v_spin_cnt, 0)
                 b._ext.dowhile_begin(f"l2s_{tag}")
@@ -1487,7 +1518,7 @@ class CcuPipelinedMailbox:
                                 b.add(v_eptr, v_off, dst_var=v_eptr)
                                 b.add(v_neg_fwd, v_neg_one, dst_var=v_neg_fwd)
                                 b._ext.dowhile_end(v_neg_fwd, 0, CCU_COND_NE, f"mb_dgl_{tag}")
-                            snap_sig_off = _ERR_SIG_BYTE_OFF + (sub_idx & 1) * num_slots * _READY_STRIDE_WORDS * 8
+                            snap_sig_off = _ERR_SIG_BYTE_OFF
                             if publish_ready and n_peers > 0 and num_slots > 1:
                                 b.assign_imm(v_off, (ready_base_word + _READY_STRIDE_WORDS) * 8)
                                 b.add(ptr_var, v_off, dst_var=v_dptr)
@@ -1520,7 +1551,7 @@ class CcuPipelinedMailbox:
                             with b.if_block(v_neg_done, 0, CCU_COND_NE, label=f"l2torn_{tag}"):
                                 b.assign_imm(v_spin_flag, 0)
                             with b.if_block(v_neg_done, 0, CCU_COND_EQ, label=f"l2snap_{tag}"):
-                                b.assign_imm(v_sub_errs[sub_idx], 0)
+                                b.assign_imm(v_sub_err, 0)
                                 b.store_gm(ptr_var, v_zero, 1)
                                 b.assign_imm(v_off, _WAKE_EPOCH_WORD * 8)
                                 b.add(ptr_var, v_off, dst_var=v_dptr)
@@ -1573,7 +1604,7 @@ class CcuPipelinedMailbox:
                                                 b.assign_imm(v_prod_st, 0)
                                     with b.if_block(v_prod_st, 0, CCU_COND_NE, label=f"l2psf_{tag}"):
                                         b.assign_imm(v_sub_ok, 0)
-                                        b.assign_var(v_sub_errs[sub_idx], v_prod_st)
+                                        b.assign_var(v_sub_err, v_prod_st)
                                 with b.if_block(v_cand_ep, 0, CCU_COND_NE, label=f"mb_cgen_{tag}"):
                                     b.assign_var(v_sn_st_gen, v_err_sent)
                                     b.assign_var(v_err_sent, v_cand_neg)
@@ -1629,16 +1660,16 @@ class CcuPipelinedMailbox:
                         b.load_gm(v_tmp, v_prod_st, 1)
                         with b.if_block(v_prod_st, 0, CCU_COND_NE, label=f"l2pst_{tag}"):
                             b.assign_imm(v_sub_ok, 0)
-                            b.assign_var(v_sub_errs[sub_idx], v_prod_st)
+                            b.assign_var(v_sub_err, v_prod_st)
 
-                if track_peer_status and sub_idx == stages_per_launch - 1:
-                    b.assign_var(v_wake_ep, v_sub_errs[sub_idx])
+                if track_peer_status:
+                    b.assign_var(v_wake_ep, v_sub_err)
                     with b.if_block(v_spin_flag, 1, CCU_COND_EQ, label=f"mb_gok_{tag}"):
                         b.assign_var(v_wake_ep, v_cand_ep)
 
                 with b.if_block(v_spin_flag, STATUS_TIMEOUT, CCU_COND_EQ, label=f"l2er_{tag}"):
                     b.assign_imm(v_sub_ok, 0)
-                    b.assign_imm(v_sub_errs[sub_idx], STATUS_TIMEOUT)
+                    b.assign_imm(v_sub_err, STATUS_TIMEOUT)
                     if track_peer_status:
                         b.store_gm(ptr_var, v_zero, 1)
                         b.assign_imm(v_off, _WAKE_EPOCH_WORD * 8)
@@ -1666,17 +1697,6 @@ class CcuPipelinedMailbox:
                             b.assign_imm(v_off, stage_exp_byte_off)
                             b.add(ptr_var, v_off, dst_var=v_dptr)
                             b.store_gm(v_dptr, v_err_sent, 1)
-                        if stages_per_launch == 1:
-                            with b.if_block(v_is_explicit, 0, CCU_COND_EQ, label=f"l2aua_{tag}"):
-                                b.assign_imm(v_off, _ERR_EPOCH_MODE_BYTE_OFF)
-                                b.add(my_err_base, v_off, dst_var=v_eptr)
-                                b.load_gm(v_eptr, v_tmp, 1)
-                                with b.if_block(v_tmp, _EPOCH_MODE_AUTO, CCU_COND_EQ, label=f"l2aum_{tag}"):
-                                    b.assign_imm(v_off, stage_prev_ep_byte_off)
-                                    b.add(ptr_var, v_off, dst_var=v_dptr)
-                                    b.store_gm(v_dptr, v_err_sent, 1)
-                                    b.assign_imm(v_tmp, _EPOCH_MODE_GLOBAL)
-                                    b.store_gm(v_eptr, v_tmp, 1)
                         b.assign_imm(v_off, stage_unver_byte_off)
                         b.add(ptr_var, v_off, dst_var=v_dptr)
                         b.load_gm(v_dptr, v_tmp, 1)
@@ -1688,42 +1708,43 @@ class CcuPipelinedMailbox:
                         b.add(ptr_var, v_off, dst_var=v_tmp)
                         b.store_gm(v_tmp, v_two, 1)
 
-                if track_peer_status and sub_idx == stages_per_launch - 1:
-                    b.assign_imm(v_off, _ERR_EPOCH_MODE_BYTE_OFF)
-                    b.add(my_err_base, v_off, dst_var=v_dptr)
-                    b.load_gm(v_dptr, v_rem_ep, 1)
-                    with b.if_block(v_rem_ep, _EPOCH_MODE_PER_STAGE, CCU_COND_NE, label=f"mb_gup_{tag}"):
-                        b.assign_imm(v_sn_torn, 1)
-                        with b.if_block(v_is_explicit, 1, CCU_COND_EQ, label=f"mb_gex_{tag}"):
-                            b.assign_imm(v_off, _ERR_GEN_BYTE_OFF)
-                            b.add(my_err_base, v_off, dst_var=v_dptr)
-                            b.load_gm(v_dptr, v_tmp, 1)
-                            with b.if_block(v_tmp, 0, CCU_COND_NE, label=f"mb_gn0_{tag}"):
-                                b.add(v_tmp, v_spin_one, dst_var=v_eptr)
+                if track_peer_status:
+                    last_sub_cm = (b.if_block(v_sub_rem, 1, CCU_COND_EQ, label=f"mb_glst_{tag}")
+                                   if stages_per_launch > 1 else nullcontext())
+                    with last_sub_cm:
+                        b.assign_imm(v_off, _ERR_EPOCH_MODE_BYTE_OFF)
+                        b.add(my_err_base, v_off, dst_var=v_dptr)
+                        b.load_gm(v_dptr, v_rem_ep, 1)
+                        with b.if_block(v_rem_ep, _EPOCH_MODE_PER_STAGE, CCU_COND_NE, label=f"mb_gup_{tag}"):
+                            b.assign_imm(v_sn_torn, 1)
+                            b.assign_var(v_sn_st_gen, v_err_sent)
+                            with b.if_block(v_is_explicit, 1, CCU_COND_EQ, label=f"mb_gex_{tag}"):
+                                b.add(v_res_gen, v_spin_one, dst_var=v_eptr)
                                 with b.if_block(v_eptr, 0, CCU_COND_NE, label=f"mb_gn1_{tag}"):
-                                    b.add(v_wake_ep, v_tmp, dst_var=v_tmp)
+                                    b.add(v_wake_ep, v_res_gen, dst_var=v_tmp)
                                     with b.if_block(v_tmp, 0, CCU_COND_NE, label=f"mb_gd0_{tag}"):
                                         b.assign_imm(v_prod_st, 0)
                                         _test_msb_u64(v_tmp, v_prod_st, f"mb_gcm_{tag}", f"cg_{tag}", fast_small=False)
                                         with b.if_block(v_prod_st, 1, CCU_COND_EQ, label=f"mb_gsk_{tag}"):
-                                            b.assign_imm(v_sn_torn, 0)
-                        with b.if_block(v_sn_torn, 1, CCU_COND_EQ, label=f"mb_gwr_{tag}"):
-                            with b.if_block(v_spin_flag, 1, CCU_COND_EQ, label=f"mb_gla_{tag}"):
-                                with b.if_block(v_cand_ep, 0, CCU_COND_NE, label=f"mb_glc_{tag}"):
-                                    b.assign_imm(v_off, _ERR_LAST_ACC_BYTE_OFF)
-                                    b.add(my_err_base, v_off, dst_var=v_dptr)
-                                    b.store_gm(v_dptr, v_err_sent, 1)
-                            b.assign_imm(v_off, _ERR_HAS_PREV_BYTE_OFF)
-                            b.add(my_err_base, v_off, dst_var=v_dptr)
-                            b.store_gm(v_dptr, v_spin_one, 1)
-                            b.assign_imm(v_off, _ERR_PREV_RING_BYTE_OFF)
-                            b.add(my_err_base, v_off, dst_var=v_dptr)
-                            b.store_gm(v_dptr, cur_err_off, 1)
-                            b.assign_imm(v_off, _ERR_GEN_BYTE_OFF)
-                            b.add(my_err_base, v_off, dst_var=v_dptr)
-                            b.add(v_err_sent, v_neg_one, dst_var=v_tmp)
-                            b.store_gm(v_dptr, v_tmp, 1)
-                        b.assign_imm(v_sn_torn, 0)
+                                            b.assign_var(v_sn_torn, v_est_gl)
+                                            b.assign_var(v_sn_st_gen, v_res_gen)
+                            with b.if_block(v_sn_torn, 1, CCU_COND_EQ, label=f"mb_gwr_{tag}"):
+                                with b.if_block(v_spin_flag, 1, CCU_COND_EQ, label=f"mb_gla_{tag}"):
+                                    with b.if_block(v_cand_ep, 0, CCU_COND_NE, label=f"mb_glc_{tag}"):
+                                        b.assign_imm(v_off, _ERR_LAST_ACC_BYTE_OFF)
+                                        b.add(my_err_base, v_off, dst_var=v_dptr)
+                                        b.store_gm(v_dptr, v_err_sent, 1)
+                                b.assign_imm(v_off, _ERR_HAS_PREV_BYTE_OFF)
+                                b.add(my_err_base, v_off, dst_var=v_dptr)
+                                b.store_gm(v_dptr, v_spin_one, 1)
+                                b.assign_imm(v_off, _ERR_PREV_RING_BYTE_OFF)
+                                b.add(my_err_base, v_off, dst_var=v_dptr)
+                                b.store_gm(v_dptr, cur_err_off, 1)
+                                b.assign_imm(v_off, _ERR_GEN_BYTE_OFF)
+                                b.add(my_err_base, v_off, dst_var=v_dptr)
+                                b.add(v_sn_st_gen, v_neg_one, dst_var=v_tmp)
+                                b.store_gm(v_dptr, v_tmp, 1)
+                            b.assign_imm(v_sn_torn, 0)
 
                 # Scrub cancelled staged descriptors on local failure while preserving newer-epoch puts
                 with b.if_block(v_sub_ok, 0, CCU_COND_EQ, label=f"mb_dsc_{tag}"):
@@ -1761,87 +1782,45 @@ class CcuPipelinedMailbox:
                             f"mb_dscl_{tag}",
                         )
 
-                if track_peer_status and n_peers > 0:
+                if track_peer_status:
                     with b.if_block(v_sub_ok, 0, CCU_COND_EQ, label=f"mb_perr_{tag}"):
-                        b.assign_imm(v_off, sub_idx * 8)
-                        b.add(cur_err_off, v_off, dst_var=v_eptr)
-                        b.add(my_err_base, v_eptr, dst_var=v_tmp)
-                        b.store_gm(v_tmp, v_sub_errs[sub_idx], 1)
-                        b.set_addr(la_err, v_tmp)
-                        for w_start in range(0, n_peers, sig_wave_cap):
-                            w_end = min(n_peers, w_start + sig_wave_cap)
-                            err_masks = [0] * sig_num_evs
-                            for pi in range(w_start, w_end):
-                                wi = pi - w_start
-                                gi = wi // 16
-                                bit = wi % 16
-                                b.assign_imm(v_off, pi * 16)
-                                b.add(err_meta_ptr, v_off, dst_var=v_dptr)
-                                b.load_gm(v_dptr, err_meta_blk[0], 2)
-                                b.add(err_meta_blk[0], v_eptr, dst_var=v_dptr)
-                                b.set_addr(ra_err, v_dptr, err_meta_blk[1])
-                                err_masks[gi] |= b.write_mem(chs0[pi], ra_err, la_err, v_eight, evs_err[gi], bit)
-                            for gi, mask in enumerate(err_masks):
-                                b.wait_event(evs_err[gi], mask)
-
-            def _issue_wave_slices(evs_pay, v_sent, w_start: int, w_end: int, tag: str):
-                for slice_id in range(w_start, w_end):
-                    b.assign_imm(v_sent[slice_id - w_start], 0)
-                with b.if_block(v_sub_ok, 1, CCU_COND_EQ, label=f"mb_ok_{tag}_{w_start}"):
-                    for slice_id in range(w_start, w_end):
-                        wi = slice_id - w_start
-                        ev = evs_pay[wi // 16]
-                        bit = wi % 16
-                        slot = slice_id // n_peers
-                        pi = slice_id % n_peers
-                        ch = lanes[slot % num_channels][pi]
-                        if track_peer_status:
-                            b.assign_imm(v_off, shadow_desc_base_off + slice_id * _DESC_STRIDE_WORDS * 8)
-                            b.add(my_err_base, v_off, dst_var=v_dptr)
+                        if stages_per_launch > 1:
+                            b.add(cur_err_off, v_sub_off, dst_var=v_eptr)
                         else:
-                            b.assign_imm(v_off, (_DESC_BASE_WORD + slice_id * _DESC_STRIDE_WORDS) * 8)
-                            b.add(a_ctrl_ptr, v_off, dst_var=v_dptr)
-                        b.load_gm(v_dptr, blk[0], 4)
-                        with b.if_block(blk[2], 0, CCU_COND_NE, f"mb_w_{tag}_{slice_id}"):
-                            b.assign_imm(v_sent[wi], 1)
-                            b.add(v_src_bases[slot], blk[0], dst_var=v_tmp)
-                            if multi_src:
-                                b.set_addr(la_pay, v_tmp, v_src_toks[slot])
-                            else:
-                                b.set_addr(la_pay, v_tmp)
-                            if not use_gm_peers:
-                                d_base, d_tok = v_pdst_base[pi], v_pdst_tok[pi]
-                            else:
-                                b.assign_imm(v_off, pi * 32)
-                                b.add(v_meta_base, v_off, dst_var=v_tmp)
-                                b.load_gm(v_tmp, meta_blk[0], 4)
-                                d_base, d_tok = meta_blk[0], meta_blk[1]
-                            b.add(d_base, blk[1], dst_var=v_tmp)
-                            b.set_addr(ra_pay, v_tmp, d_tok)
-                            b.write_mem(ch, ra_pay, la_pay, blk[2], ev, bit)
-                            if not track_peer_status:
-                                b.assign_imm(v_off, 16)
-                                b.add(v_dptr, v_off, dst_var=v_tmp)
-                                b.store_gm(v_tmp, zeros2[0], 2)
+                            b.assign_var(v_eptr, cur_err_off)
+                        b.add(my_err_base, v_eptr, dst_var=v_tmp)
+                        b.store_gm(v_tmp, v_sub_err, 1)
+                        if n_peers > 0:
+                            b.set_addr(la_err, v_tmp)
+                            for w_start in range(0, n_peers, sig_wave_cap):
+                                w_end = min(n_peers, w_start + sig_wave_cap)
+                                err_masks = [0] * sig_num_evs
+                                for pi in range(w_start, w_end):
+                                    wi = pi - w_start
+                                    gi = wi // 16
+                                    bit = wi % 16
+                                    b.assign_imm(v_off, pi * 16)
+                                    b.add(err_meta_ptr, v_off, dst_var=v_dptr)
+                                    b.load_gm(v_dptr, err_meta_blk[0], 2)
+                                    b.add(err_meta_blk[0], v_eptr, dst_var=v_dptr)
+                                    b.set_addr(ra_err, v_dptr, err_meta_blk[1])
+                                    err_masks[gi] |= b.write_mem(chs0[pi], ra_err, la_err, v_eight, evs_err[gi], bit)
+                                for gi, mask in enumerate(err_masks):
+                                    b.wait_event(evs_err[gi], mask)
 
-            def _wait_wave_slices(evs_pay, v_sent, w_start: int, w_end: int, tag: str):
-                for slice_id in range(w_start, w_end):
-                    wi = slice_id - w_start
-                    ev = evs_pay[wi // 16]
-                    bit = wi % 16
-                    with b.if_block(v_sent[wi], 1, CCU_COND_EQ, f"mb_ew_{tag}_{slice_id}"):
-                        b.wait_event(ev, 1 << bit)
-
-            def _check_peer_substage_err(sub_idx: int, tag: str) -> None:
-                b.assign_imm(v_off, sub_idx * 8)
-                b.add(cur_err_off, v_off, dst_var=v_tmp)
-                b.add(my_err_base, v_tmp, dst_var=v_tmp)
+            def _check_peer_substage_err(tag: str) -> None:
+                if stages_per_launch > 1:
+                    b.add(cur_err_off, v_sub_off, dst_var=v_tmp)
+                    b.add(my_err_base, v_tmp, dst_var=v_tmp)
+                else:
+                    b.add(my_err_base, cur_err_off, dst_var=v_tmp)
                 b.load_gm(v_tmp, v_eptr, 1)
                 with b.if_block(v_eptr, 0, CCU_COND_NE, label=f"mb_prchk_{tag}"):
                     b.assign_imm(v_sub_ok, 0)
                     if stages_per_launch == 1:
                         with b.if_block(v_auto_gen, 0, CCU_COND_NE, label=f"mb_prau_{tag}"):
                             b.assign_var(v_err_sent, v_auto_gen)
+                            b.assign_imm(v_keep_old_exp, 0)
                             b.assign_imm(v_off, stage_prev_ep_byte_off)
                             b.add(a_ctrl_ptr, v_off, dst_var=v_dptr)
                             b.store_gm(v_dptr, v_auto_gen, 1)
@@ -1859,117 +1838,260 @@ class CcuPipelinedMailbox:
                             b.add(my_err_base, v_off, dst_var=v_dptr)
                             b.add(v_auto_gen, v_neg_one, dst_var=v_tmp)
                             b.store_gm(v_dptr, v_tmp, 1)
+                        with b.if_block(v_auto_gen, 0, CCU_COND_EQ, label=f"mb_pra0_{tag}"):
+                            with b.if_block(v_is_explicit, 0, CCU_COND_EQ, label=f"mb_prae_{tag}"):
+                                b.assign_imm(v_off, _ERR_EPOCH_MODE_BYTE_OFF)
+                                b.add(my_err_base, v_off, dst_var=v_dptr)
+                                b.load_gm(v_dptr, v_tmp, 1)
+                                with b.if_block(v_tmp, _EPOCH_MODE_AUTO, CCU_COND_EQ, label=f"mb_pram_{tag}"):
+                                    b.assign_imm(v_off, stage_prev_ep_byte_off)
+                                    b.add(a_ctrl_ptr, v_off, dst_var=v_eptr)
+                                    b.store_gm(v_eptr, v_err_sent, 1)
+                                    b.assign_imm(v_tmp, _EPOCH_MODE_GLOBAL)
+                                    b.store_gm(v_dptr, v_tmp, 1)
+                                    b.add(my_err_base, cur_err_off, dst_var=v_tmp)
+                                    b.load_gm(v_tmp, v_eptr, 1)
                     with b.if_block(v_keep_old_exp, 0, CCU_COND_EQ, label=f"mb_prexp_{tag}"):
                         b.assign_imm(v_off, stage_exp_byte_off)
                         b.add(a_ctrl_ptr, v_off, dst_var=v_dptr)
                         b.store_gm(v_dptr, v_err_sent, 1)
-                    with b.if_block(v_sub_errs[sub_idx], 0, CCU_COND_EQ, label=f"mb_prset_{tag}"):
-                        b.assign_var(v_sub_errs[sub_idx], v_eptr)
+                    with b.if_block(v_sub_err, 0, CCU_COND_EQ, label=f"mb_prset_{tag}"):
+                        b.assign_var(v_sub_err, v_eptr)
 
-            if double_pay:
-                for tick in range(stages_per_launch + 1):
-                    if tick < stages_per_launch:
-                        cur = tick & 1
-                        if tick > 0:
-                            b.add(a_ctrl_ptr, v_ctrl_step, dst_var=a_ctrl_ptr)
-                        _spin_wait_reused(a_ctrl_ptr, tick, f"nr_{tick}")
-                        if (sync_on_start and tick == 0) or (track_peer_status and n_peers > 0):
-                            b.barrier_all(chs0, slot=CCU_NOTIFY_P2P_READY)
-                        if track_peer_status:
-                            _check_peer_substage_err(tick, f"nr_{tick}")
-                        _issue_wave_slices(evs_pay_pair[cur], v_sent_pair[cur], 0, num_slices, f"nr_{tick}")
-                    if tick > 0:
-                        prev = (tick - 1) & 1
-                        _wait_wave_slices(evs_pay_pair[prev], v_sent_pair[prev], 0, num_slices, f"nr_{tick - 1}")
-            else:
-                prev_sig_saved: list[tuple[int, int]] = []
-                for sub in range(stages_per_launch):
-                    if sub > 0:
-                        b.add(a_ctrl_ptr, v_ctrl_step, dst_var=a_ctrl_ptr)
-                        if publish_ready:
-                            if not use_gm_peers:
-                                for pi in range(n_peers):
-                                    b.add(v_prdy_ptr[pi], v_rdy_step, dst_var=v_prdy_ptr[pi])
-                            else:
-                                b.add(a_rdy_off, v_rdy_step, dst_var=a_rdy_off)
-                    _spin_wait_reused(a_ctrl_ptr, sub, f"s_{sub}")
-                    if (sync_on_start and sub == 0) or (track_peer_status and n_peers > 0):
+            if stages_per_launch > 1:
+                b.assign_imm(v_sub_rem, stages_per_launch)
+                b.assign_imm(v_sub_off, 0)
+                b._ext.dowhile_begin("mb_subl")
+
+            _spin_wait_reused(a_ctrl_ptr, "s_0")
+            if track_peer_status and n_peers > 0:
+                b.barrier_all(chs0, slot=CCU_NOTIFY_P2P_READY)
+            elif sync_on_start:
+                if stages_per_launch > 1:
+                    with b.if_block(v_sub_off, 0, CCU_COND_EQ, label="mb_s0bar"):
                         b.barrier_all(chs0, slot=CCU_NOTIFY_P2P_READY)
+                else:
+                    b.barrier_all(chs0, slot=CCU_NOTIFY_P2P_READY)
+            if track_peer_status:
+                _check_peer_substage_err("0")
+
+            with b.if_block(v_sub_ok, 1, CCU_COND_EQ, label="mb_ok_s0_0"):
+                if num_slices > 0 and use_slot_loop:
                     if track_peer_status:
-                        _check_peer_substage_err(sub, str(sub))
-
-                    for w_start in range(0, num_slices, pay_wave_cap):
-                        w_end = min(num_slices, w_start + pay_wave_cap)
-                        _issue_wave_slices(evs_pay_pair[0], v_sent_pair[0], w_start, w_end, f"s{sub}")
-                        if w_start == 0 and prev_sig_saved:
-                            for ev_h, msk in prev_sig_saved:
-                                b.wait_event(ev_h, msk)
-                            prev_sig_saved = []
-                        _wait_wave_slices(evs_pay_pair[0], v_sent_pair[0], w_start, w_end, f"s{sub}")
-
-                    if publish_ready and n_peers > 0:
-                        cur_sigs = evs_sig_pair[sub & 1] if stages_per_launch > 1 else evs_sig_pair[0]
-                        if track_peer_status:
-                            # Source both snapshotted ready epochs (`v_sub_ok == 1`) and error sentinels
-                            # (`v_sub_ok == 0`) from CCU-owned `_peer_err_ring` (never producer-writable `ctrl_tensor`).
-                            err_sig_bank_off = _ERR_SIG_BYTE_OFF + (sub & 1) * num_slots * _READY_STRIDE_WORDS * 8
-                            with b.if_block(v_sub_ok, 0, CCU_COND_EQ, label=f"mb_sigerr_{sub}"):
-                                _fill_strided_gm(
-                                    my_err_base,
-                                    err_sig_bank_off,
-                                    _READY_STRIDE_WORDS * 8,
-                                    num_slots,
-                                    v_err_sent,
-                                    1,
-                                    f"mb_sige_{sub}",
-                                )
-                            b.assign_imm(v_off, err_sig_bank_off)
-                            b.add(my_err_base, v_off, dst_var=v_eptr)
-                            b.set_addr(la_sig, v_eptr, my_err_tok)
+                        b.assign_imm(v_off, shadow_desc_base_off)
+                        b.add(my_err_base, v_off, dst_var=v_slot_desc)
+                    else:
+                        b.assign_imm(v_off, _DESC_BASE_WORD * 8)
+                        b.add(a_ctrl_ptr, v_off, dst_var=v_slot_desc)
+                    if multi_src:
+                        b.assign_imm(v_off, src_table_off)
+                        b.add(my_err_base, v_off, dst_var=v_slot_srcp)
+                    b.assign_imm(v_slot_rem, num_slots)
+                    b._ext.dowhile_begin("mb_sllp")
+                    if multi_src:
+                        b.load_gm(v_slot_srcp, src_pair[0], 2)
+                        cur_sbase, cur_stok = src_pair[0], src_pair[1]
+                    else:
+                        cur_sbase, cur_stok = v_src_bases[0], None
+                    for w_start in range(0, n_peers, slot_wave_cap):
+                        w_end = min(n_peers, w_start + slot_wave_cap)
+                        if single_ev_pay:
+                            for pi in range(w_start, w_end):
+                                b.assign_imm(v_off, pi * _DESC_STRIDE_WORDS * 8)
+                                b.add(v_slot_desc, v_off, dst_var=v_dptr)
+                                b.load_gm(v_dptr, blk[0], 4)
+                                with b.if_block(blk[2], 0, CCU_COND_NE, f"mb_w_sl_{pi}"):
+                                    b.add(cur_sbase, blk[0], dst_var=v_tmp)
+                                    if multi_src:
+                                        b.set_addr(la_pay, v_tmp, cur_stok)
+                                    else:
+                                        b.set_addr(la_pay, v_tmp)
+                                    if not use_gm_peers:
+                                        d_base, d_tok = v_pdst_base[pi], v_pdst_tok[pi]
+                                    else:
+                                        b.assign_imm(v_off, pi * 32)
+                                        b.add(v_meta_base, v_off, dst_var=v_tmp)
+                                        b.load_gm(v_tmp, meta_blk[0], 4)
+                                        d_base, d_tok = meta_blk[0], meta_blk[1]
+                                    b.add(d_base, blk[1], dst_var=v_tmp)
+                                    b.set_addr(ra_pay, v_tmp, d_tok)
+                                    b.write_mem(chs0[pi], ra_pay, la_pay, blk[2], evs_pay[0], 0)
+                                    b.wait_event(evs_pay[0], 1)
+                                    if not track_peer_status:
+                                        b.assign_imm(v_off, 16)
+                                        b.add(v_dptr, v_off, dst_var=v_tmp)
+                                        b.store_gm(v_tmp, zeros2[0], 2)
                         else:
-                            b.assign_imm(v_off, ready_base_word * 8)
-                            b.add(a_ctrl_ptr, v_off, dst_var=v_eptr)
-                            b.set_addr(la_sig, v_eptr)
-                        for w_start in range(0, n_peers, sig_wave_cap):
-                            w_end = min(n_peers, w_start + sig_wave_cap)
-                            sig_masks = [0] * sig_num_evs
                             for pi in range(w_start, w_end):
                                 wi = pi - w_start
-                                gi = wi // 16
+                                ev = evs_pay[wi // 16]
                                 bit = wi % 16
-                                if not use_gm_peers:
-                                    b.set_addr(ra_sig, v_prdy_ptr[pi], v_prdy_tok[pi])
+                                b.assign_imm(v_sent[wi], 0)
+                                b.assign_imm(v_off, pi * _DESC_STRIDE_WORDS * 8)
+                                b.add(v_slot_desc, v_off, dst_var=v_dptr)
+                                b.load_gm(v_dptr, blk[0], 4)
+                                with b.if_block(blk[2], 0, CCU_COND_NE, f"mb_w_sl_{pi}"):
+                                    b.assign_imm(v_sent[wi], 1)
+                                    b.add(cur_sbase, blk[0], dst_var=v_tmp)
+                                    if multi_src:
+                                        b.set_addr(la_pay, v_tmp, cur_stok)
+                                    else:
+                                        b.set_addr(la_pay, v_tmp)
+                                    b.add(v_pdst_base[pi], blk[1], dst_var=v_tmp)
+                                    b.set_addr(ra_pay, v_tmp, v_pdst_tok[pi])
+                                    b.write_mem(chs0[pi], ra_pay, la_pay, blk[2], ev, bit)
+                                    if not track_peer_status:
+                                        b.assign_imm(v_off, 16)
+                                        b.add(v_dptr, v_off, dst_var=v_tmp)
+                                        b.store_gm(v_tmp, zeros2[0], 2)
+                            for pi in range(w_start, w_end):
+                                wi = pi - w_start
+                                ev = evs_pay[wi // 16]
+                                bit = wi % 16
+                                with b.if_block(v_sent[wi], 1, CCU_COND_EQ, f"mb_ew_sl_{pi}"):
+                                    b.wait_event(ev, 1 << bit)
+                    b.assign_imm(v_off, n_peers * _DESC_STRIDE_WORDS * 8)
+                    b.add(v_slot_desc, v_off, dst_var=v_slot_desc)
+                    if multi_src:
+                        b.assign_imm(v_off, 16)
+                        b.add(v_slot_srcp, v_off, dst_var=v_slot_srcp)
+                    b.add(v_slot_rem, v_neg_one, dst_var=v_slot_rem)
+                    b._ext.dowhile_end(v_slot_rem, 0, CCU_COND_NE, "mb_sllp")
+                elif num_slices > 0:
+                    for w_start in range(0, num_slices, pay_wave_cap):
+                        w_end = min(num_slices, w_start + pay_wave_cap)
+                        if single_ev_pay:
+                            for slice_id in range(w_start, w_end):
+                                slot = slice_id // n_peers
+                                pi = slice_id % n_peers
+                                ch = lanes[slot % num_channels][pi]
+                                if track_peer_status:
+                                    b.assign_imm(v_off, shadow_desc_base_off + slice_id * _DESC_STRIDE_WORDS * 8)
+                                    b.add(my_err_base, v_off, dst_var=v_dptr)
                                 else:
-                                    b.assign_imm(v_off, pi * 32)
-                                    b.add(v_meta_base, v_off, dst_var=v_tmp)
-                                    b.load_gm(v_tmp, meta_blk[0], 4)
-                                    b.add(meta_blk[2], a_rdy_off, dst_var=v_tmp)
-                                    b.set_addr(ra_sig, v_tmp, meta_blk[3])
-                                sig_masks[gi] |= b.write_mem(chs0[pi], ra_sig, la_sig, v_sig_bytes, cur_sigs[gi], bit)
-                            if stages_per_launch > 1 and sub + 1 < stages_per_launch and w_end == n_peers:
-                                prev_sig_saved = [(cur_sigs[gi], mask) for gi, mask in enumerate(sig_masks) if mask]
-                            else:
-                                for gi, mask in enumerate(sig_masks):
-                                    b.wait_event(cur_sigs[gi], mask)
+                                    b.assign_imm(v_off, (_DESC_BASE_WORD + slice_id * _DESC_STRIDE_WORDS) * 8)
+                                    b.add(a_ctrl_ptr, v_off, dst_var=v_dptr)
+                                b.load_gm(v_dptr, blk[0], 4)
+                                with b.if_block(blk[2], 0, CCU_COND_NE, f"mb_w_s0_{slice_id}"):
+                                    b.add(v_src_bases[slot], blk[0], dst_var=v_tmp)
+                                    if multi_src:
+                                        b.set_addr(la_pay, v_tmp, v_src_toks[slot])
+                                    else:
+                                        b.set_addr(la_pay, v_tmp)
+                                    if not use_gm_peers:
+                                        d_base, d_tok = v_pdst_base[pi], v_pdst_tok[pi]
+                                    else:
+                                        b.assign_imm(v_off, pi * 32)
+                                        b.add(v_meta_base, v_off, dst_var=v_tmp)
+                                        b.load_gm(v_tmp, meta_blk[0], 4)
+                                        d_base, d_tok = meta_blk[0], meta_blk[1]
+                                    b.add(d_base, blk[1], dst_var=v_tmp)
+                                    b.set_addr(ra_pay, v_tmp, d_tok)
+                                    b.write_mem(ch, ra_pay, la_pay, blk[2], evs_pay[0], 0)
+                                    b.wait_event(evs_pay[0], 1)
+                                    if not track_peer_status:
+                                        b.assign_imm(v_off, 16)
+                                        b.add(v_dptr, v_off, dst_var=v_tmp)
+                                        b.store_gm(v_tmp, zeros2[0], 2)
+                        else:
+                            for slice_id in range(w_start, w_end):
+                                wi = slice_id - w_start
+                                ev = evs_pay[wi // 16]
+                                bit = wi % 16
+                                slot = slice_id // n_peers
+                                pi = slice_id % n_peers
+                                ch = lanes[slot % num_channels][pi]
+                                b.assign_imm(v_sent[wi], 0)
+                                if track_peer_status:
+                                    b.assign_imm(v_off, shadow_desc_base_off + slice_id * _DESC_STRIDE_WORDS * 8)
+                                    b.add(my_err_base, v_off, dst_var=v_dptr)
+                                else:
+                                    b.assign_imm(v_off, (_DESC_BASE_WORD + slice_id * _DESC_STRIDE_WORDS) * 8)
+                                    b.add(a_ctrl_ptr, v_off, dst_var=v_dptr)
+                                b.load_gm(v_dptr, blk[0], 4)
+                                with b.if_block(blk[2], 0, CCU_COND_NE, f"mb_w_s0_{slice_id}"):
+                                    b.assign_imm(v_sent[wi], 1)
+                                    b.add(v_src_bases[slot], blk[0], dst_var=v_tmp)
+                                    if multi_src:
+                                        b.set_addr(la_pay, v_tmp, v_src_toks[slot])
+                                    else:
+                                        b.set_addr(la_pay, v_tmp)
+                                    b.add(v_pdst_base[pi], blk[1], dst_var=v_tmp)
+                                    b.set_addr(ra_pay, v_tmp, v_pdst_tok[pi])
+                                    b.write_mem(ch, ra_pay, la_pay, blk[2], ev, bit)
+                                    if not track_peer_status:
+                                        b.assign_imm(v_off, 16)
+                                        b.add(v_dptr, v_off, dst_var=v_tmp)
+                                        b.store_gm(v_tmp, zeros2[0], 2)
+                            for slice_id in range(w_start, w_end):
+                                wi = slice_id - w_start
+                                ev = evs_pay[wi // 16]
+                                bit = wi % 16
+                                with b.if_block(v_sent[wi], 1, CCU_COND_EQ, f"mb_ew_s0_{slice_id}"):
+                                    b.wait_event(ev, 1 << bit)
 
-                for ev_h, msk in prev_sig_saved:
-                    b.wait_event(ev_h, msk)
+            if publish_ready and n_peers > 0:
+                if track_peer_status:
+                    # Source both snapshotted ready epochs (`v_sub_ok == 1`) and error sentinels
+                    # (`v_sub_ok == 0`) from CCU-owned `_peer_err_ring` (never producer-writable `ctrl_tensor`).
+                    with b.if_block(v_sub_ok, 0, CCU_COND_EQ, label="mb_sigerr_0"):
+                        _fill_strided_gm(
+                            my_err_base,
+                            _ERR_SIG_BYTE_OFF,
+                            _READY_STRIDE_WORDS * 8,
+                            num_slots,
+                            v_err_sent,
+                            1,
+                            "mb_sige_0",
+                        )
+                    b.assign_imm(v_off, _ERR_SIG_BYTE_OFF)
+                    b.add(my_err_base, v_off, dst_var=v_eptr)
+                    b.set_addr(la_sig, v_eptr, my_err_tok)
+                else:
+                    b.assign_imm(v_off, ready_base_word * 8)
+                    b.add(a_ctrl_ptr, v_off, dst_var=v_eptr)
+                    b.set_addr(la_sig, v_eptr)
+                for w_start in range(0, n_peers, sig_wave_cap):
+                    w_end = min(n_peers, w_start + sig_wave_cap)
+                    sig_masks = [0] * sig_num_evs
+                    for pi in range(w_start, w_end):
+                        wi = pi - w_start
+                        gi = wi // 16
+                        bit = wi % 16
+                        if not use_gm_peers:
+                            b.set_addr(ra_sig, v_prdy_ptr[pi], v_prdy_tok[pi])
+                        else:
+                            b.assign_imm(v_off, pi * 32)
+                            b.add(v_meta_base, v_off, dst_var=v_tmp)
+                            b.load_gm(v_tmp, meta_blk[0], 4)
+                            b.add(meta_blk[2], a_rdy_off, dst_var=v_tmp)
+                            b.set_addr(ra_sig, v_tmp, meta_blk[3])
+                        sig_masks[gi] |= b.write_mem(chs0[pi], ra_sig, la_sig, v_sig_bytes, evs_sig[gi], bit)
+                    for gi, mask in enumerate(sig_masks):
+                        b.wait_event(evs_sig[gi], mask)
+
+            if track_peer_status:
+                if stages_per_launch > 1:
+                    b.add(status_out_ptr, v_sub_off, dst_var=v_dptr)
+                    b.store_gm(v_dptr, v_sub_err, 1)
+                else:
+                    b.store_gm(status_out_ptr, v_sub_err, 1)
+
+            if stages_per_launch > 1:
+                b.add(v_sub_rem, v_neg_one, dst_var=v_sub_rem)
+                with b.if_block(v_sub_rem, 0, CCU_COND_NE, label="mb_snxt"):
+                    b.add(a_ctrl_ptr, v_ctrl_step, dst_var=a_ctrl_ptr)
+                    b.add(v_sub_off, v_eight_sub, dst_var=v_sub_off)
+                    if publish_ready:
+                        if not use_gm_peers:
+                            for pi in range(n_peers):
+                                b.add(v_prdy_ptr[pi], v_rdy_step, dst_var=v_prdy_ptr[pi])
+                        else:
+                            b.add(a_rdy_off, v_rdy_step, dst_var=a_rdy_off)
+                b._ext.dowhile_end(v_sub_rem, 0, CCU_COND_NE, "mb_subl")
 
             if sync_on_complete or (track_peer_status and n_peers > 0):
                 b.barrier_all(chs0, slot=CCU_NOTIFY_DONE)
-
-            if track_peer_status:
-                v_peer_err = b.var(0)
-                for sub in range(stages_per_launch):
-                    b.assign_imm(v_off, sub * 8)
-                    b.add(cur_err_off, v_off, dst_var=v_tmp)
-                    b.add(my_err_base, v_tmp, dst_var=v_tmp)
-                    b.load_gm(v_tmp, v_peer_err, 1)
-                    b.add(status_out_ptr, v_off, dst_var=v_dptr)
-                    with b.if_block(v_sub_errs[sub], 0, CCU_COND_NE, label=f"mb_st_loc_{sub}"):
-                        b.store_gm(v_dptr, v_sub_errs[sub], 1)
-                    with b.if_block(v_sub_errs[sub], 0, CCU_COND_EQ, label=f"mb_st_pr_{sub}"):
-                        b.store_gm(v_dptr, v_peer_err, 1)
 
         return ctx.register_program("pipelined_mailbox", _build)
 
@@ -2023,7 +2145,7 @@ class CcuPipelinedMailbox:
                 ra_err = b.remote_addr()
                 v_eight = b.var(8)
 
-            double_buf = n_peers <= pay_wave_cap
+            double_buf = (n_peers <= pay_wave_cap) and (not track_peer_status or n_peers <= 8)
             events_pair = (b.events(pay_num_evs), b.events(pay_num_evs) if double_buf else ())
             offset, ptr, epoch = b.var(0), b.var(0), b.var(0)
             v_two = b.var(STATUS_TIMEOUT)
@@ -2063,6 +2185,8 @@ class CcuPipelinedMailbox:
             v_neg_done_c = b.var(0)
             v_dgen_c = b.var(0)
             v_auto_gen_c = b.var(0) if track_peer_status else 0
+            v_res_gen_c = b.var(0) if track_peer_status else 0
+            v_est_gl_c = b.var(0) if track_peer_status else 0
             chk_stage_words = compute_chunked_stage_words(n_peers)
             chk_gen_byte_off = (chk_stage_words - 1) * 8
             chk_exp_byte_off = (chk_stage_words - 2) * 8
@@ -2326,7 +2450,8 @@ class CcuPipelinedMailbox:
             v_it_shd = b.var(0)
             v_it_cnt = b.var(0)
             v_len_off = b.var(16)
-            cap_peers = min(n_peers, pay_wave_cap)
+            single_ev_chk = (use_gm or n_peers > 15) and not double_buf
+            cap_peers = 0 if single_ev_chk else min(n_peers, pay_wave_cap)
             v_sent_c = (
                 [b.var(0) for _ in range(cap_peers)],
                 [b.var(0) for _ in range(cap_peers)] if double_buf else [],
@@ -2336,7 +2461,7 @@ class CcuPipelinedMailbox:
             b.assign_imm(v_is_exp_c, 0)
             b.assign_imm(v_auto_gen_c, 0)
             b.assign_imm(v_last_rej_c, 0)
-            b.assign_imm(v_neg_done_c, 0)
+            b.assign_imm(v_est_gl_c, 0)
             b.assign_imm(offset, _ERR_INIT_SEED_BYTE_OFF)
             b.add(my_err_base, offset, dst_var=v_eptr_c)
             b.load_gm(v_eptr_c, ptr, 1)
@@ -2351,7 +2476,7 @@ class CcuPipelinedMailbox:
             b.add(my_err_base, offset, dst_var=v_dptr_c)
             b.load_gm(v_dptr_c, v_rem_ep_c, 1)
             with b.if_block(v_rem_ep_c, _EPOCH_MODE_GLOBAL, CCU_COND_EQ, label="chk_mglf"):
-                b.assign_imm(v_neg_done_c, 1)
+                b.assign_imm(v_est_gl_c, 1)
             with b.if_block(v_rem_ep_c, _EPOCH_MODE_PER_STAGE, CCU_COND_EQ, label="chk_mps"):
                 b.assign_imm(offset, chk_prev_ep_byte_off)
                 b.add(ctrl, offset, dst_var=v_dptr_c)
@@ -2370,7 +2495,7 @@ class CcuPipelinedMailbox:
                 b.add(my_err_base, offset, dst_var=v_dptr_c)
                 b.load_gm(v_dptr_c, v_exp_neg_c, 1)
                 with b.if_block(v_exp_neg_c, 0, CCU_COND_NE, label="chk_ghp"):
-                    b.assign_imm(v_neg_done_c, 1)
+                    b.assign_imm(v_est_gl_c, 1)
                     b.assign_imm(v_cand_neg_c, 0)
                     with b.if_block(cur_err_off, 0, CCU_COND_NE, label="chk_cof"):
                         b.assign_var(ptr, cur_err_off)
@@ -2399,6 +2524,7 @@ class CcuPipelinedMailbox:
                             b.add(v_err_sent, v_neg_one, dst_var=v_err_sent)
                             b.add(v_rem_ep_c, v_cand_neg_c, dst_var=ptr)
                             b._ext.dowhile_end(ptr, 0, CCU_COND_NE, "chk_stlp")
+            b.assign_var(v_res_gen_c, v_err_sent)
             b.assign_imm(v_sn_torn_c, 0)
             b.assign_imm(offset, chk_gen_byte_off)
             b.add(ctrl, offset, dst_var=v_dptr_c)
@@ -2406,7 +2532,7 @@ class CcuPipelinedMailbox:
             with b.if_block(v_any_err, 0, CCU_COND_NE, label="chk_sgen"):
                 b.store_gm(v_dptr_c, zeros[0], 1)
                 b.assign_imm(v_is_exp_c, 1)
-                b.add(v_err_sent, v_one_c, dst_var=ptr)
+                b.add(v_res_gen_c, v_one_c, dst_var=ptr)
                 with b.if_block(ptr, 0, CCU_COND_NE, label="chk_nng"):
                     b.assign_imm(v_sn_torn_c, 1)
                 b.assign_var(v_err_sent, v_any_err)
@@ -2442,6 +2568,9 @@ class CcuPipelinedMailbox:
                 b.assign_imm(offset, _ERR_EPOCH_MODE_BYTE_OFF)
                 b.add(my_err_base, offset, dst_var=v_dptr_c)
                 b.load_gm(v_dptr_c, v_rem_ep_c, 1)
+                with b.if_block(v_rem_ep_c, _EPOCH_MODE_AUTO, CCU_COND_EQ, label="chk_wau"):
+                    with b.if_block(v_est_gl_c, 1, CCU_COND_EQ, label="chk_waug"):
+                        b.assign_var(v_auto_gen_c, v_err_sent)
                 with b.if_block(v_rem_ep_c, _EPOCH_MODE_GLOBAL, CCU_COND_EQ, label="chk_wglf"):
                     b.add(v_err_sent, v_one_c, dst_var=v_floor_neg_c)
                 with b.if_block(v_rem_ep_c, _EPOCH_MODE_PER_STAGE, CCU_COND_EQ, label="chk_wps"):
@@ -2719,16 +2848,6 @@ class CcuPipelinedMailbox:
                     b.assign_imm(offset, chk_exp_byte_off)
                     b.add(ctrl, offset, dst_var=ptr)
                     b.store_gm(ptr, v_err_sent, 1)
-                with b.if_block(v_is_exp_c, 0, CCU_COND_EQ, label="chk_aua"):
-                    b.assign_imm(offset, _ERR_EPOCH_MODE_BYTE_OFF)
-                    b.add(my_err_base, offset, dst_var=v_eptr_c)
-                    b.load_gm(v_eptr_c, ptr, 1)
-                    with b.if_block(ptr, _EPOCH_MODE_AUTO, CCU_COND_EQ, label="chk_aum"):
-                        b.assign_imm(offset, chk_prev_ep_byte_off)
-                        b.add(ctrl, offset, dst_var=v_dptr_c)
-                        b.store_gm(v_dptr_c, v_err_sent, 1)
-                        b.assign_imm(ptr, _EPOCH_MODE_GLOBAL)
-                        b.store_gm(v_eptr_c, ptr, 1)
                 b.assign_imm(offset, chk_unver_byte_off)
                 b.add(ctrl, offset, dst_var=ptr)
                 b.load_gm(ptr, v_exp_neg_c, 1)
@@ -2740,19 +2859,17 @@ class CcuPipelinedMailbox:
             b.load_gm(v_dptr_c, v_rem_ep_c, 1)
             with b.if_block(v_rem_ep_c, _EPOCH_MODE_PER_STAGE, CCU_COND_NE, label="chk_gup"):
                 b.assign_imm(v_sn_torn_c, 1)
+                b.assign_var(v_sn_st_gen_c, v_err_sent)
                 with b.if_block(v_is_exp_c, 1, CCU_COND_EQ, label="chk_gex"):
-                    b.assign_imm(offset, _ERR_GEN_BYTE_OFF)
-                    b.add(my_err_base, offset, dst_var=v_dptr_c)
-                    b.load_gm(v_dptr_c, ptr, 1)
-                    with b.if_block(ptr, 0, CCU_COND_NE, label="chk_gn0"):
-                        b.add(ptr, v_one_c, dst_var=v_eptr_c)
-                        with b.if_block(v_eptr_c, 0, CCU_COND_NE, label="chk_gn1"):
-                            b.add(v_wake_c, ptr, dst_var=ptr)
-                            with b.if_block(ptr, 0, CCU_COND_NE, label="chk_gd0"):
-                                b.assign_imm(v_sn_st_c, 0)
-                                _test_chunked_msb_u64(ptr, v_sn_st_c, "chk_gcm", "_cg", fast_small=False)
-                                with b.if_block(v_sn_st_c, 1, CCU_COND_EQ, label="chk_gsk"):
-                                    b.assign_imm(v_sn_torn_c, 0)
+                    b.add(v_res_gen_c, v_one_c, dst_var=v_eptr_c)
+                    with b.if_block(v_eptr_c, 0, CCU_COND_NE, label="chk_gn1"):
+                        b.add(v_wake_c, v_res_gen_c, dst_var=ptr)
+                        with b.if_block(ptr, 0, CCU_COND_NE, label="chk_gd0"):
+                            b.assign_imm(v_sn_st_c, 0)
+                            _test_chunked_msb_u64(ptr, v_sn_st_c, "chk_gcm", "_cg", fast_small=False)
+                            with b.if_block(v_sn_st_c, 1, CCU_COND_EQ, label="chk_gsk"):
+                                b.assign_var(v_sn_torn_c, v_est_gl_c)
+                                b.assign_var(v_sn_st_gen_c, v_res_gen_c)
                 with b.if_block(v_sn_torn_c, 1, CCU_COND_EQ, label="chk_gwr"):
                     with b.if_block(v_spin_flag, 1, CCU_COND_EQ, label="chk_gla"):
                         with b.if_block(epoch, 0, CCU_COND_NE, label="chk_glc"):
@@ -2767,7 +2884,7 @@ class CcuPipelinedMailbox:
                     b.store_gm(v_dptr_c, cur_err_off, 1)
                     b.assign_imm(offset, _ERR_GEN_BYTE_OFF)
                     b.add(my_err_base, offset, dst_var=v_dptr_c)
-                    b.add(v_err_sent, v_neg_one, dst_var=ptr)
+                    b.add(v_sn_st_gen_c, v_neg_one, dst_var=ptr)
                     b.store_gm(v_dptr_c, ptr, 1)
                 b.assign_imm(v_sn_torn_c, 0)
 
@@ -2804,10 +2921,11 @@ class CcuPipelinedMailbox:
                     b.add(v_neg_zero_c, v_neg_one, dst_var=v_neg_zero_c)
                     b._ext.dowhile_end(v_neg_zero_c, 0, CCU_COND_NE, "chk_clrd")
 
-                evs0 = events_pair[0]
-                with b.if_block(v_local_ok, 0, CCU_COND_EQ, label="chk_prop_err"):
-                    b.add(my_err_base, cur_err_off, dst_var=ptr)
-                    b.store_gm(ptr, v_local_err, 1)
+            evs0 = events_pair[0]
+            with b.if_block(v_local_ok, 0, CCU_COND_EQ, label="chk_prop_err"):
+                b.add(my_err_base, cur_err_off, dst_var=ptr)
+                b.store_gm(ptr, v_local_err, 1)
+                if n_peers > 0:
                     b.set_addr(la_err, ptr)
                     for w_start in range(0, n_peers, pay_wave_cap):
                         w_end = min(n_peers, w_start + pay_wave_cap)
@@ -2834,6 +2952,7 @@ class CcuPipelinedMailbox:
                 b.assign_imm(v_local_ok, 0)
                 with b.if_block(v_auto_gen_c, 0, CCU_COND_NE, label="chk_prau"):
                     b.assign_var(v_err_sent, v_auto_gen_c)
+                    b.assign_imm(v_keep_old_exp_c, 0)
                     b.assign_imm(offset, chk_prev_ep_byte_off)
                     b.add(ctrl, offset, dst_var=v_dptr_c)
                     b.store_gm(v_dptr_c, v_auto_gen_c, 1)
@@ -2851,6 +2970,17 @@ class CcuPipelinedMailbox:
                     b.add(my_err_base, offset, dst_var=v_dptr_c)
                     b.add(v_auto_gen_c, v_neg_one, dst_var=ptr)
                     b.store_gm(v_dptr_c, ptr, 1)
+                with b.if_block(v_auto_gen_c, 0, CCU_COND_EQ, label="chk_pra0"):
+                    with b.if_block(v_is_exp_c, 0, CCU_COND_EQ, label="chk_prae"):
+                        b.assign_imm(offset, _ERR_EPOCH_MODE_BYTE_OFF)
+                        b.add(my_err_base, offset, dst_var=v_dptr_c)
+                        b.load_gm(v_dptr_c, ptr, 1)
+                        with b.if_block(ptr, _EPOCH_MODE_AUTO, CCU_COND_EQ, label="chk_pram"):
+                            b.assign_imm(offset, chk_prev_ep_byte_off)
+                            b.add(ctrl, offset, dst_var=v_eptr_c)
+                            b.store_gm(v_eptr_c, v_err_sent, 1)
+                            b.assign_imm(ptr, _EPOCH_MODE_GLOBAL)
+                            b.store_gm(v_dptr_c, ptr, 1)
                 with b.if_block(v_keep_old_exp_c, 0, CCU_COND_EQ, label="chk_prexp"):
                     b.assign_imm(offset, chk_exp_byte_off)
                     b.add(ctrl, offset, dst_var=ptr)
@@ -2919,38 +3049,56 @@ class CcuPipelinedMailbox:
                         b.assign_imm(v_len_off, 24)
                     for w_start in range(0, n_peers, pay_wave_cap):
                         w_end = min(n_peers, w_start + pay_wave_cap)
-                        for i in range(w_start, w_end):
-                            wi = i - w_start
-                            ev = evs0[wi // 16]
-                            bit = wi % 16
-                            b.assign_imm(v_sent0[wi], 0)
-                            b.assign_imm(offset, shadow_desc_base_off + i * _DESC_STRIDE_WORDS * 8)
-                            b.add(my_err_base, offset, dst_var=v_it_shd)
-                            b.load_gm(v_it_shd, blk_c[0], 3)
-                            b.add(v_it_shd, v_len_off, dst_var=ptr)
-                            b.load_gm(ptr, v_it_ctrl, 1)
-                            with b.if_block(v_it_ctrl, 0, CCU_COND_NE, f"chunk_put_{i}"):
-                                b.assign_imm(v_sent0[wi], 1)
-                                b.set_addr(la_pay, blk_c[0])
-                                if not use_gm:
+                        if single_ev_chk:
+                            for i in range(w_start, w_end):
+                                b.assign_imm(offset, shadow_desc_base_off + i * _DESC_STRIDE_WORDS * 8)
+                                b.add(my_err_base, offset, dst_var=v_it_shd)
+                                b.load_gm(v_it_shd, blk_c[0], 3)
+                                b.add(v_it_shd, v_len_off, dst_var=ptr)
+                                b.load_gm(ptr, v_it_ctrl, 1)
+                                with b.if_block(v_it_ctrl, 0, CCU_COND_NE, f"chunk_put_{i}"):
+                                    b.set_addr(la_pay, blk_c[0])
+                                    if not use_gm:
+                                        d_base, d_tok = v_pdst_base[i], v_pdst_tok[i]
+                                    else:
+                                        b.assign_imm(offset, i * 32)
+                                        b.add(v_meta_base, offset, dst_var=ptr)
+                                        b.load_gm(ptr, meta_blk[0], 2)
+                                        d_base, d_tok = meta_blk[0], meta_blk[1]
+                                    b.add(d_base, blk_c[1], dst_var=ptr)
+                                    b.set_addr(ra_pay, ptr, d_tok)
+                                    b.write_mem(chs0[i], ra_pay, la_pay, v_it_ctrl, evs0[0], 0)
+                                    b.wait_event(evs0[0], 1)
+                                    b.add(blk_c[0], blk_c[2], dst_var=blk_c[0])
+                                    b.add(blk_c[1], blk_c[2], dst_var=blk_c[1])
+                                    b.store_gm(v_it_shd, blk_c[0], 2)
+                        else:
+                            for i in range(w_start, w_end):
+                                wi = i - w_start
+                                ev = evs0[wi // 16]
+                                bit = wi % 16
+                                b.assign_imm(v_sent0[wi], 0)
+                                b.assign_imm(offset, shadow_desc_base_off + i * _DESC_STRIDE_WORDS * 8)
+                                b.add(my_err_base, offset, dst_var=v_it_shd)
+                                b.load_gm(v_it_shd, blk_c[0], 3)
+                                b.add(v_it_shd, v_len_off, dst_var=ptr)
+                                b.load_gm(ptr, v_it_ctrl, 1)
+                                with b.if_block(v_it_ctrl, 0, CCU_COND_NE, f"chunk_put_{i}"):
+                                    b.assign_imm(v_sent0[wi], 1)
+                                    b.set_addr(la_pay, blk_c[0])
                                     d_base, d_tok = v_pdst_base[i], v_pdst_tok[i]
-                                else:
-                                    b.assign_imm(offset, i * 32)
-                                    b.add(v_meta_base, offset, dst_var=ptr)
-                                    b.load_gm(ptr, meta_blk[0], 2)
-                                    d_base, d_tok = meta_blk[0], meta_blk[1]
-                                b.add(d_base, blk_c[1], dst_var=ptr)
-                                b.set_addr(ra_pay, ptr, d_tok)
-                                b.write_mem(chs0[i], ra_pay, la_pay, v_it_ctrl, ev, bit)
-                                b.add(blk_c[0], blk_c[2], dst_var=blk_c[0])
-                                b.add(blk_c[1], blk_c[2], dst_var=blk_c[1])
-                                b.store_gm(v_it_shd, blk_c[0], 2)
-                        for i in range(w_start, w_end):
-                            wi = i - w_start
-                            ev = evs0[wi // 16]
-                            bit = wi % 16
-                            with b.if_block(v_sent0[wi], 1, CCU_COND_EQ, f"chunk_ack_{i}"):
-                                b.wait_event(ev, 1 << bit)
+                                    b.add(d_base, blk_c[1], dst_var=ptr)
+                                    b.set_addr(ra_pay, ptr, d_tok)
+                                    b.write_mem(chs0[i], ra_pay, la_pay, v_it_ctrl, ev, bit)
+                                    b.add(blk_c[0], blk_c[2], dst_var=blk_c[0])
+                                    b.add(blk_c[1], blk_c[2], dst_var=blk_c[1])
+                                    b.store_gm(v_it_shd, blk_c[0], 2)
+                            for i in range(w_start, w_end):
+                                wi = i - w_start
+                                ev = evs0[wi // 16]
+                                bit = wi % 16
+                                with b.if_block(v_sent0[wi], 1, CCU_COND_EQ, f"chunk_ack_{i}"):
+                                    b.wait_event(ev, 1 << bit)
                     b.barrier_all(chs0, slot=CCU_NOTIFY_DONE)
                     b.store_gm(v_it_gen, epoch, 1)
                     b.assign_imm(offset, _READY_STRIDE_WORDS * 8)

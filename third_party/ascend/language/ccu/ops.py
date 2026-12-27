@@ -234,6 +234,39 @@ def _allgather_matmul_impl(
     x = x_local if x_local.is_contiguous() else x_local.contiguous()
     ctx = CcuContext.get(group)
     w = ctx.world_size
+    ag_mm_err: str | None = None
+    ag_mm_cls: type[Exception] = ValueError
+    if x.ndim != 2 or weight.ndim != 2:
+        ag_mm_err = f"allgather_matmul expects 2D tensors, got {tuple(x.shape)} and {tuple(weight.shape)}"
+    elif int(x.shape[1]) != int(weight.shape[0]):
+        ag_mm_err = f"Incompatible GEMM inner dimensions: {tuple(x.shape)} vs {tuple(weight.shape)}"
+    elif x.dtype != weight.dtype:
+        ag_mm_err = f"Input and weight dtypes must match: {x.dtype} vs {weight.dtype}"
+        ag_mm_cls = TypeError
+    elif ag_buffer is not None and (tuple(ag_buffer.shape) != (w * int(x.shape[0]), int(x.shape[1]))
+                                    or ag_buffer.dtype != x.dtype):
+        ag_mm_err = f"ag_buffer must have shape {(w * int(x.shape[0]), int(x.shape[1]))} and dtype {x.dtype}"
+    elif out is not None and (tuple(out.shape) != (w * int(x.shape[0]), int(weight.shape[1])) or out.dtype != x.dtype):
+        ag_mm_err = f"out must have shape {(w * int(x.shape[0]), int(weight.shape[1]))} and dtype {x.dtype}"
+    tok_fn_ag = getattr(ctx, "tensor_ptr_and_token", None)
+    if ag_mm_err is None and callable(tok_fn_ag):
+        try:
+            tok_fn_ag(x)
+            tok_fn_ag(weight)
+            if ag_buffer is not None:
+                tok_fn_ag(ag_buffer)
+            if out is not None:
+                tok_fn_ag(out)
+        except Exception as exc:
+            ag_mm_err = str(exc)
+            ag_mm_cls = TypeError if isinstance(exc, TypeError) else ValueError
+    if ag_mm_err is not None:
+        ex_fn_ag = getattr(ctx, "exchange_tensor_handles", None)
+        if callable(ex_fn_ag):
+            ex_p_ag = inspect.signature(ex_fn_ag).parameters
+            if "local_err" in ex_p_ag or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in ex_p_ag.values()):
+                ex_fn_ag(None, cache=False, local_err=ag_mm_err, err_cls=ag_mm_cls)
+        raise ag_mm_cls(ag_mm_err)
     if not _prevalidated:
         _validate_custom_op_world_size(w, ctx, sync_tensor=x, defer_collective=True)
     rank = ctx.rank
@@ -301,6 +334,7 @@ def _matmul_reduce_scatter_impl(
     k = int(x_c.shape[1]) if x_c.ndim >= 2 else 0
     n = int(weight.shape[1]) if weight.ndim >= 2 else 0
     local_err = _injected_err
+    err_cls_mm: type[Exception] = ValueError
     if local_err is None:
         if x_c.ndim != 2 or weight.ndim != 2:
             local_err = f"matmul_reduce_scatter expects 2D tensors, got {tuple(x_c.shape)} and {tuple(weight.shape)}"
@@ -308,12 +342,25 @@ def _matmul_reduce_scatter_impl(
             local_err = f"Incompatible GEMM inner dimensions: {tuple(x_c.shape)} vs {tuple(weight.shape)}"
         elif x_c.dtype != weight.dtype:
             local_err = f"Input and weight dtypes must match: {x_c.dtype} vs {weight.dtype}"
+            err_cls_mm = TypeError
         elif m_total % w != 0:
             local_err = f"x.shape[0] ({m_total}) must be divisible by world_size ({w})"
         elif gemm_buffer is not None and (tuple(gemm_buffer.shape) != (m_total, n) or gemm_buffer.dtype != x_c.dtype):
             local_err = f"gemm_buffer must have shape {(m_total, n)} and dtype {x_c.dtype}"
         elif rs_output is not None and (tuple(rs_output.shape) != (m_total // w, n) or rs_output.dtype != x_c.dtype):
             local_err = f"rs_output must have shape {(m_total // w, n)} and dtype {x_c.dtype}"
+    tok_fn_mm = getattr(ctx, "tensor_ptr_and_token", None)
+    if local_err is None and callable(tok_fn_mm):
+        try:
+            tok_fn_mm(x_c)
+            tok_fn_mm(weight)
+            if gemm_buffer is not None:
+                tok_fn_mm(gemm_buffer)
+            if rs_output is not None:
+                tok_fn_mm(rs_output)
+        except Exception as exc:
+            local_err = str(exc)
+            err_cls_mm = TypeError if isinstance(exc, TypeError) else ValueError
 
     if num_chunks is None or num_chunks <= 0:
         total_flops = 2 * m_total * k * n
@@ -338,25 +385,42 @@ def _matmul_reduce_scatter_impl(
     if g_dist is not None and getattr(g_dist, "is_initialized", lambda: False)() and callable(
             getattr(g_dist, "all_gather_object", None)):
         plans: list[object] = [None] * w
+        err_entry = (err_cls_mm.__name__, local_err) if local_err is not None else None
+        my_plan = ("__ccu_mm_rs__", m_total, n, str(x_c.dtype), chunks, err_entry)
         g_dist.all_gather_object(
             plans,
-            (m_total, n, str(x_c.dtype), chunks, local_err),
+            my_plan,
             group=ctx.parent_group,
         )
         if local_err is not None:
-            raise ValueError(local_err)
-        if all(isinstance(p, tuple) and len(p) == 5 for p in plans):
+            raise err_cls_mm(local_err)
+        for peer_r, p_item in enumerate(plans):
+            if isinstance(p_item, tuple) and len(p_item) == 3 and p_item[0] == "__ccu_err__":
+                _, cls_name, msg = p_item
+                peer_cls = TypeError if cls_name == "TypeError" else ValueError
+                raise peer_cls(f"Peer rank {peer_r} failed collective validation: {msg}")
+        has_real_gather = any(p is not None for p in plans)
+        if has_real_gather:
             for peer_r, p_item in enumerate(plans):
-                if p_item[4] is not None:
-                    raise ValueError(f"Peer rank {peer_r} failed matmul_reduce_scatter validation: {p_item[4]}")
+                if not (isinstance(p_item, tuple) and len(p_item) == 6 and p_item[0] == "__ccu_mm_rs__"):
+                    raise ValueError(
+                        f"Collective operation mismatch across ranks: rank {rank} called matmul_reduce_scatter, "
+                        f"but peer rank {peer_r} sent incompatible plan {p_item!r}")
+                if p_item[5] is not None:
+                    p_err_val = p_item[5]
+                    if isinstance(p_err_val, tuple) and len(p_err_val) == 2:
+                        p_cls = TypeError if p_err_val[0] == "TypeError" else ValueError
+                        raise p_cls(f"Peer rank {peer_r} failed matmul_reduce_scatter validation: {p_err_val[1]}")
+                    raise ValueError(f"Peer rank {peer_r} failed matmul_reduce_scatter validation: {p_err_val}")
             for peer_r, p_item in enumerate(plans):
-                if (p_item[0], p_item[1], p_item[2]) != (m_total, n, str(x_c.dtype)):
+                assert isinstance(p_item, tuple)
+                if (p_item[1], p_item[2], p_item[3]) != (m_total, n, str(x_c.dtype)):
                     raise ValueError(
                         f"matmul_reduce_scatter output shape/dtype mismatch across ranks: rank {rank} has "
-                        f"{(m_total, n, str(x_c.dtype))}, peer rank {peer_r} has {(p_item[0], p_item[1], p_item[2])}")
-            chunks = min(int(p_item[3]) for p_item in plans)
+                        f"{(m_total, n, str(x_c.dtype))}, peer rank {peer_r} has {(p_item[1], p_item[2], p_item[3])}")
+            chunks = min(int(p_item[4]) for p_item in plans)  # type: ignore[index]
     elif local_err is not None:
-        raise ValueError(local_err)
+        raise err_cls_mm(local_err)
 
     m_shard = m_total // w
     caller_stream = torch.npu.current_stream()

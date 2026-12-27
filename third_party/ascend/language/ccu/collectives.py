@@ -147,15 +147,35 @@ def ccu_all_to_all_single(
                     local_err = (f"Split sums ({sum(in_splits)}, {sum(out_splits)}) exceed tensor dim 0 "
                                  f"({input.shape[0]}, {output.shape[0]})")
 
+    in_ptr, in_tok = 0, 0
+    if not local_err:
+        try:
+            in_ptr, in_tok = ctx.tensor_ptr_and_token(input)
+        except Exception as exc:
+            local_err = str(exc)
+            err_cls = TypeError if isinstance(exc, TypeError) else ValueError
+
     all_split_info: list[object] = [None] * w
+    my_split_info = (in_splits, out_splits, local_err, err_cls.__name__, row_bytes, str(input.dtype), bool(pre_sync))
     if dist.is_initialized() and callable(getattr(dist, "all_gather_object", None)):
         dist.all_gather_object(
             all_split_info,
-            (in_splits, out_splits, local_err, err_cls.__name__, row_bytes, str(input.dtype), bool(pre_sync)),
+            my_split_info,
             group=ctx.parent_group,
         )
     if local_err:
         raise err_cls(local_err)
+    for r_idx, info in enumerate(all_split_info):
+        if isinstance(info, tuple) and len(info) == 3 and info[0] == "__ccu_err__":
+            _, cls_name, msg = info
+            r_cls = TypeError if cls_name == "TypeError" else ValueError
+            raise r_cls(f"Peer rank {r_idx} failed collective validation: {msg}")
+    if any(item is not None for item in all_split_info):
+        for r_idx, info in enumerate(all_split_info):
+            if not (isinstance(info, tuple) and len(info) >= 3 and isinstance(info[0], list)
+                    and isinstance(info[1], list)):
+                raise ValueError(f"Collective operation mismatch across ranks: rank {rank} called all_to_all, "
+                                 f"but peer rank {r_idx} sent incompatible payload {info!r}")
     has_peer_splits = all(isinstance(item, tuple) and len(item) >= 3 for item in all_split_info)
     if has_peer_splits:
         for r_idx, info in enumerate(all_split_info):
@@ -188,8 +208,12 @@ def ccu_all_to_all_single(
     send_nbytes = [s * row_bytes for s in in_splits]
     local_out_row_off = sum(out_splits[:rank])
 
-    out_handles = ctx.exchange_tensor_handles(output, cache=cache_handles)
-    in_ptr, in_tok = ctx.tensor_ptr_and_token(input)
+    ex_a2a_params = inspect.signature(ctx.exchange_tensor_handles).parameters
+    has_var_kw_a2a = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in ex_a2a_params.values())
+    a2a_kw: dict[str, object] = {}
+    if "meta" in ex_a2a_params or has_var_kw_a2a:
+        a2a_kw["meta"] = ("all_to_all_single", int(row_bytes), str(input.dtype), bool(pre_sync))
+    out_handles = ctx.exchange_tensor_handles(output, cache=cache_handles, **a2a_kw)
 
     caller_stream = torch.npu.current_stream()
     on_ccu_stream = caller_stream.npu_stream == ctx.ccu_stream.npu_stream
@@ -246,16 +270,27 @@ def ccu_all_to_all_v_gm(
         raise ValueError(local_err)
     ctx = CcuContext.get(group)
     w = ctx.world_size
+    err_cls_gm: type[Exception] = ValueError
     if local_err is None and (gm_descriptor.dtype not in (torch.int64, torch.uint64) or gm_descriptor.numel() < 3 * w):
         local_err = f"gm_descriptor must be int64 with >= {3 * w} elements"
+    pre_in_ptr, pre_in_tok, desc_ptr = 0, 0, 0
+    if local_err is None:
+        try:
+            pre_in_ptr, pre_in_tok = ctx.tensor_ptr_and_token(input)
+            desc_ptr, _ = ctx.tensor_ptr_and_token(gm_descriptor)
+        except Exception as exc:
+            local_err = str(exc)
+            err_cls_gm = TypeError if isinstance(exc, TypeError) else ValueError
 
     ex_gm_params = inspect.signature(ctx.exchange_tensor_handles).parameters
     has_var_kw_gm = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in ex_gm_params.values())
     gm_kw: dict[str, object] = {}
     if "local_err" in ex_gm_params or has_var_kw_gm:
         gm_kw["local_err"] = local_err
+        if "err_cls" in ex_gm_params or has_var_kw_gm:
+            gm_kw["err_cls"] = err_cls_gm
     elif local_err is not None:
-        raise ValueError(local_err)
+        raise err_cls_gm(local_err)
     if "meta" in ex_gm_params or has_var_kw_gm:
         gm_kw["meta"] = ("all_to_all_v_gm", str(output.dtype))
     out_handles = ctx.exchange_tensor_handles(output if local_err is None else None, cache=cache_handles, **gm_kw)
@@ -271,9 +306,9 @@ def ccu_all_to_all_v_gm(
         # shifted self-overlaps nor outgoing peer shards can be corrupted in-place.
         src_tensor = input.clone()
         src_tensor.record_stream(ctx.ccu_stream)
-
-    in_ptr, in_tok = ctx.tensor_ptr_and_token(src_tensor)
-    desc_ptr, _ = ctx.tensor_ptr_and_token(gm_descriptor)
+        in_ptr, in_tok = ctx.tensor_ptr_and_token(src_tensor)
+    else:
+        in_ptr, in_tok = pre_in_ptr, pre_in_tok
 
     if include_self and out_nbytes > 0 and in_nbytes > 0:
         out_u8 = _flat_u8_view(output)
@@ -326,6 +361,13 @@ def ccu_all_gather_into_tensor(
     shard_bytes = input.numel() * input.element_size()
     if local_err is None and output.numel() != input.numel() * w:
         local_err = (f"output.numel() ({output.numel()}) must equal input.numel() * world_size ({input.numel() * w})")
+    in_ptr, in_tok = 0, 0
+    if local_err is None:
+        try:
+            in_ptr, in_tok = ctx.tensor_ptr_and_token(input)
+        except Exception as exc:
+            local_err = str(exc)
+            err_cls = TypeError if isinstance(exc, TypeError) else ValueError
 
     ex_params = inspect.signature(ctx.exchange_tensor_handles).parameters
     has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in ex_params.values())
@@ -339,7 +381,6 @@ def ccu_all_gather_into_tensor(
         if local_err is not None:
             raise err_cls(local_err)
         out_handles = ctx.exchange_tensor_handles(output, cache=cache_handles)
-    in_ptr, in_tok = ctx.tensor_ptr_and_token(input)
 
     caller_stream = torch.npu.current_stream()
     on_ccu_stream = caller_stream.npu_stream == ctx.ccu_stream.npu_stream
@@ -394,6 +435,13 @@ def ccu_reduce_scatter_tensor(
         raise err_cls(local_err)
 
     shard_bytes = output.numel() * output.element_size()
+    in_ptr, in_tok = 0, 0
+    if local_err is None:
+        try:
+            in_ptr, in_tok = ctx.tensor_ptr_and_token(input)
+        except Exception as exc:
+            local_err = str(exc)
+            err_cls = TypeError if isinstance(exc, TypeError) else ValueError
     ex_params = inspect.signature(ctx.exchange_tensor_handles).parameters
     has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in ex_params.values())
     rs_meta = ("reduce_scatter", int(shard_bytes), str(output.dtype))
@@ -406,7 +454,6 @@ def ccu_reduce_scatter_tensor(
         if local_err is not None:
             raise err_cls(local_err)
         out_handles = ctx.exchange_tensor_handles(output, cache=cache_handles)
-    in_ptr, in_tok = ctx.tensor_ptr_and_token(input)
 
     caller_stream = torch.npu.current_stream()
     on_ccu_stream = caller_stream.npu_stream == ctx.ccu_stream.npu_stream
@@ -461,6 +508,13 @@ def ccu_all_to_all_reduce(
         raise err_cls(local_err)
 
     nbytes = output.numel() * output.element_size()
+    in_ptr, in_tok = 0, 0
+    if local_err is None:
+        try:
+            in_ptr, in_tok = ctx.tensor_ptr_and_token(peer_inputs)
+        except Exception as exc:
+            local_err = str(exc)
+            err_cls = TypeError if isinstance(exc, TypeError) else ValueError
     ex_ar_params = inspect.signature(ctx.exchange_tensor_handles).parameters
     has_var_kw_ar = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in ex_ar_params.values())
     ar_kw: dict[str, object] = {}
@@ -472,7 +526,6 @@ def ccu_all_to_all_reduce(
     if "meta" in ex_ar_params or has_var_kw_ar:
         ar_kw["meta"] = ("all_to_all_reduce", int(nbytes), str(output.dtype))
     out_handles = ctx.exchange_tensor_handles(output if local_err is None else None, cache=cache_handles, **ar_kw)
-    in_ptr, in_tok = ctx.tensor_ptr_and_token(peer_inputs)
 
     caller_stream = torch.npu.current_stream()
     on_ccu_stream = caller_stream.npu_stream == ctx.ccu_stream.npu_stream

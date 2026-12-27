@@ -671,6 +671,11 @@ class CcuContext:
                 _, cls_name, msg = item
                 peer_cls = TypeError if cls_name == "TypeError" else ValueError
                 raise peer_cls(f"Peer rank {peer_r} failed collective validation: {msg}")
+        for peer_r, item in enumerate(gathered):
+            if not (isinstance(item, tuple) and len(item) in (2, 3) and isinstance(item[0], int)
+                    and isinstance(item[1], int)):
+                raise ValueError(f"Collective contract mismatch across ranks: rank {self.rank} expected tensor handle, "
+                                 f"rank {peer_r} sent {item!r}")
         has_any_meta = any(isinstance(it, tuple) and len(it) >= 3 for it in gathered)
         if has_any_meta:
             for peer_r, item in enumerate(gathered):

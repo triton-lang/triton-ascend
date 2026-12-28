@@ -4,7 +4,7 @@ import json
 import pytest
 from triton._C.libtriton import ascend
 from block_batching_test_utils import tiled_scan_ir, parse, pointwise, analyze, symbolic_columns_ir, assign_npu  # noqa: F401 - pytest fixtures
-from triton.backends.ascend.block_batching_guard import RuntimeGuard
+from triton.backends.ascend.block_batching import RuntimeGuard
 
 pytestmark = pytest.mark.backend('native')
 
@@ -55,7 +55,7 @@ def test_unproven_lower_bound_does_not_disappear(tmp_path, case):
 
 
 def test_nonnegative_simplification_retains_runtime_overflow_refusal(tmp_path):
-    from triton.backends.ascend.block_batching_guard import check_guard
+    from triton.backends.ascend.block_batching import check_guard
     module = parse(tmp_path, with_lower_bound(pointwise(0)))
     report = ascend.passes.ttir.rewrite_block_batching(module, 2, 0)
     guard = dict(json.loads(report['guard_json']), axis=0)
@@ -103,7 +103,7 @@ def test_selected_axis_quotient_cannot_be_a_shared_origin(tmp_path):
 
 
 def test_shared_program_split_layout_guard_rejects_overflow_and_recovers(tmp_path):
-    from triton.backends.ascend.block_batching_guard import check_guard
+    from triton.backends.ascend.block_batching import check_guard
     text = tiled_scan_ir().replace(
         '%column =', '''%bh = tt.get_program_id z : i32
     %heads = arith.constant 2 : i32

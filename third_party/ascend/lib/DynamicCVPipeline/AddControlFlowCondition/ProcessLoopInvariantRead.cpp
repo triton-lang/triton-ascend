@@ -326,6 +326,16 @@ bool ProcessLoopInvariantReadPass::processCubeScope(
       continue;
     }
 
+    // Anchor the guard at the direct child of the block's then-region
+    // The wait will run exactly once on the first execution
+    Operation *insertAnchor = consumer;
+    while (insertAnchor->getParentOp() != blockIf.getOperation())
+      insertAnchor = insertAnchor->getParentOp();
+    if (insertAnchor->getParentRegion() != &blockIf.getThenRegion()) {
+      LOG_DEBUG("consumer is not in the ssbuffer block's then-region");
+      continue;
+    }
+
     Location loc = wait.getLoc();
     Attribute blockId = wait->getAttr(CVPipeline::kBlockId);
     Value loopIsEmpty = buildLoopIsEmptyCondition(rewriter, loop, blockId);
@@ -352,8 +362,9 @@ bool ProcessLoopInvariantReadPass::processCubeScope(
     rewriter.setInsertionPointToStart(&emptyIf.getThenRegion().front());
     cloneWait(rewriter);
 
-    // 2) First-execution guard in front of the real consumer.
-    rewriter.setInsertionPoint(consumer);
+    // 2) First-execution guard at the top level of the ssbuffer block, in
+    //    front of the (possibly nested) real consumer.
+    rewriter.setInsertionPoint(insertAnchor);
     Value isFirst = rewriter.create<arith::CmpIOp>(
         loc, arith::CmpIPredicate::eq, counter->entry, counter->init);
     tagCubeSide(isFirst.getDefiningOp(), blockId);

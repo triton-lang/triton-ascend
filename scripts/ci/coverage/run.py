@@ -17,19 +17,24 @@ CONFIG = Path(__file__).resolve().with_name("coveragerc")
 ROOT = CONFIG.parents[3]
 SOURCE = Path("third_party/ascend/backend")
 TESTS = Path("third_party/ascend/unittest")
+SUITES = ("pytest_ut", "autotune_ut", "reuse_ut")
+
+
+def in_coverage_suite(path):
+    return any(path.is_relative_to(ROOT / TESTS / suite) for suite in SUITES)
 
 
 def test_files(targets):
     files = set()
     for target in targets:
-        path = (TESTS / target).resolve()
-        if not path.is_relative_to(ROOT / TESTS):
-            sys.exit(f"Target outside {TESTS}: {target}")
+        path = (ROOT / TESTS / target).resolve()
+        if not in_coverage_suite(path):
+            sys.exit(f"Coverage target must be under {', '.join(SUITES)} in {TESTS}: {target}")
         matches = sorted(path.rglob("test_*.py")) if path.is_dir() else [path]
         if not matches:
             sys.exit(f"No tests in {target}")
         for match in matches:
-            if not match.is_file() or not match.match("test_*.py") or not match.resolve().is_relative_to(ROOT / TESTS):
+            if not match.is_file() or not match.match("test_*.py") or not in_coverage_suite(match.resolve()):
                 sys.exit(f"Invalid test file: {match}")
             files.add(match.relative_to(ROOT))
     return sorted(files)
@@ -39,7 +44,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=True, type=Path, help="New report directory")
     parser.add_argument("--workers", type=int, default=1, help="Parallel files, one per visible NPU")
-    parser.add_argument("targets", nargs="+", help=f"Files or directories relative to {TESTS}")
+    parser.add_argument("targets", nargs="+",
+                        help=f"Files or directories under {', '.join(SUITES)}, relative to {TESTS}")
     args = parser.parse_args()
     out = args.output.resolve()
     os.chdir(ROOT)

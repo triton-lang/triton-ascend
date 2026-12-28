@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       targets:
-        description: Space-separated test files or directories relative to third_party/ascend/unittest
+        description: Space-separated test files or directories under pytest_ut, autotune_ut, or reuse_ut (relative to third_party/ascend/unittest)
         type: string
         required: true
         default: pytest_ut autotune_ut reuse_ut

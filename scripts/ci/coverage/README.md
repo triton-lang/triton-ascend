@@ -4,7 +4,8 @@
 Python 3.11 when a pull request opens, reopens, or receives new commits.
 A new run cancels any previous coverage run for the same PR.
 
-For a manual run in GitHub Actions, supply space-separated paths relative to
+For a manual run in GitHub Actions or a local run, choose files or directories
+within those same three suites. Supply space-separated paths relative to
 `third_party/ascend/unittest`, for example
 `pytest_ut/test_01_vector_add.py pytest_ut/test_02_fused_softmax.py`.
 Directories expand recursively to `test_*.py`. CI runs one file per visible NPU

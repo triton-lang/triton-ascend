@@ -61,7 +61,9 @@
 #include "triton/Tools/Sys/GetEnv.hpp"
 
 #include "bishengir/Dialect/Annotation/IR/Annotation.h"
+#include "bishengir/Dialect/ArithExt/IR/ArithExt.h"
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
+#include "bishengir/Dialect/MathExt/IR/MathExt.h"
 #include "bishengir/Dialect/Scope/IR/Scope.h"
 
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
@@ -1084,6 +1086,7 @@ void TritonToLinalgPass::addDynamicLegal(
       cf::ControlFlowDialect, tensor::TensorDialect, LLVM::LLVMDialect,
       bufferization::BufferizationDialect, memref::MemRefDialect,
       annotation::AnnotationDialect, hivm::HIVMDialect, hfusion::HFusionDialect,
+      arithExt::ArithExtDialect, mathExt::MathExtDialect,
       scope::ScopeDialect>();
 
   // add legal dialect on condition
@@ -1883,6 +1886,7 @@ void TritonToLinalgPass::getDependentDialects(DialectRegistry &registry) const {
               linalg::LinalgDialect, affine::AffineDialect, scf::SCFDialect,
               tensor::TensorDialect, bufferization::BufferizationDialect,
               memref::MemRefDialect, hfusion::HFusionDialect, hivm::HIVMDialect,
+              arithExt::ArithExtDialect, mathExt::MathExtDialect,
               annotation::AnnotationDialect, LLVM::LLVMDialect,
               triton::ascend::TritonAscendDialect, scope::ScopeDialect>();
 }

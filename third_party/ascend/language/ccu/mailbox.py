@@ -1704,41 +1704,62 @@ class CcuPipelinedMailbox:
                 raise reg_err_cls(reg_err)
             self.peer_err_handles = ctx.exchange_tensor_handles(self._peer_err_ring, cache=False)
 
-        with torch.inference_mode(False):
-            err_rows: list[list[int]] = []
-            for peer in ctx.ordered_peers:
-                ep, et = self.peer_err_handles[peer]
-                err_rows.append([_u64_to_i64(ep), _u64_to_i64(et)])
-            self._err_meta_tensor = torch.tensor(err_rows or [[0, 0]], dtype=torch.int64,
-                                                 device=ctx.device).contiguous()
-
-            self._use_gm_srcs = _use_gm_src_table(
-                self.num_local_slots,
-                self.n_peers,
-                self._use_gm_peers,
-                self._multi_src,
-            )
-            self._src_meta_tensor: torch.Tensor | None = None
-            self._src_meta_ptr: int = 0
-            if self._use_gm_srcs:
-                src_rows = [[_u64_to_i64(sp), _u64_to_i64(st)] for sp, st in self.slot_src_handles]
-                self._src_meta_tensor = torch.tensor(src_rows, dtype=torch.int64, device=ctx.device).contiguous()
-                self._src_meta_ptr = int(self._src_meta_tensor.data_ptr())
-
-            self._peer_meta_tensor: torch.Tensor | None = None
-            self._peer_meta_ptr: int = 0
-            if self._use_gm_peers:
-                rows: list[list[int]] = []
+        meta_err: str | None = None
+        meta_err_cls: type[Exception] = RuntimeError
+        try:
+            with torch.inference_mode(False), torch.no_grad():
+                err_rows: list[list[int]] = []
                 for peer in ctx.ordered_peers:
-                    dp, dt = self.peer_dst_handles[peer]
-                    rp, rt = self.peer_ready_handles[peer] if num_chunks == 1 else (0, 0)
-                    rows.append([_u64_to_i64(dp), _u64_to_i64(dt), _u64_to_i64(rp), _u64_to_i64(rt)])
-                self._peer_meta_tensor = torch.tensor(rows, dtype=torch.int64, device=ctx.device).contiguous()
-                self._peer_meta_ptr = int(self._peer_meta_tensor.data_ptr())
-        torch.npu.synchronize()
-        self._err_meta_ptr = int(self._err_meta_tensor.data_ptr())
+                    ep, et = self.peer_err_handles[peer]
+                    err_rows.append([_u64_to_i64(ep), _u64_to_i64(et)])
+                self._err_meta_tensor = torch.tensor(err_rows or [[0, 0]], dtype=torch.int64,
+                                                     device=ctx.device).contiguous()
 
-        self._stage_args = [self._launch_args(s) for s in range(self.num_stages)]
+                self._use_gm_srcs = _use_gm_src_table(
+                    self.num_local_slots,
+                    self.n_peers,
+                    self._use_gm_peers,
+                    self._multi_src,
+                )
+                self._src_meta_tensor: torch.Tensor | None = None
+                self._src_meta_ptr: int = 0
+                if self._use_gm_srcs:
+                    src_rows = [[_u64_to_i64(sp), _u64_to_i64(st)] for sp, st in self.slot_src_handles]
+                    self._src_meta_tensor = torch.tensor(src_rows, dtype=torch.int64, device=ctx.device).contiguous()
+                    self._src_meta_ptr = int(self._src_meta_tensor.data_ptr())
+
+                self._peer_meta_tensor: torch.Tensor | None = None
+                self._peer_meta_ptr: int = 0
+                if self._use_gm_peers:
+                    rows: list[list[int]] = []
+                    for peer in ctx.ordered_peers:
+                        dp, dt = self.peer_dst_handles[peer]
+                        rp, rt = self.peer_ready_handles[peer] if self.num_chunks == 1 else (0, 0)
+                        rows.append([_u64_to_i64(dp), _u64_to_i64(dt), _u64_to_i64(rp), _u64_to_i64(rt)])
+                    self._peer_meta_tensor = torch.tensor(rows, dtype=torch.int64, device=ctx.device).contiguous()
+                    self._peer_meta_ptr = int(self._peer_meta_tensor.data_ptr())
+            torch.npu.synchronize()
+            self._err_meta_ptr = int(self._err_meta_tensor.data_ptr())
+            self._stage_args = [self._launch_args(s) for s in range(self.num_stages)]
+        except Exception as exc:
+            meta_err = str(exc) or type(exc).__name__
+            meta_err_cls = (TypeError if isinstance(exc, TypeError) else
+                            (ValueError if isinstance(exc, ValueError) else RuntimeError))
+
+        if can_collective_err and callable(getattr(dist, "all_gather_object", None)):
+            post_meta_status: list[object] = [None] * ctx.world_size
+            my_post_meta = None if meta_err is None else ("__ccu_err__", meta_err_cls.__name__, meta_err)
+            dist.all_gather_object(post_meta_status, my_post_meta, group=getattr(ctx, "parent_group", None))
+            if meta_err is not None:
+                raise meta_err_cls(meta_err)
+            for peer_r, item in enumerate(post_meta_status):
+                if isinstance(item, tuple) and len(item) == 3 and item[0] == "__ccu_err__":
+                    _, cls_nm, msg = item
+                    peer_cls = (TypeError if cls_nm == "TypeError" else
+                                (ValueError if cls_nm == "ValueError" else RuntimeError))
+                    raise peer_cls(f"Peer rank {peer_r} failed mailbox metadata setup: {msg}")
+        elif meta_err is not None:
+            raise meta_err_cls(meta_err)
 
     @property
     def commit_params(self) -> dict[str, int | bool]:
@@ -1955,6 +1976,14 @@ class CcuPipelinedMailbox:
 
         def _check_status() -> None:
             rec.check_and_raise(self)
+
+        dst_t = getattr(self, "dst_tensor", None)
+        has_peers = bool(getattr(self.ctx, "ordered_peers", None)) or int(getattr(self.ctx, "n_peers", 0)) > 0
+        if has_peers and dst_t is not None and callable(getattr(dst_t, "numel", None)) and int(dst_t.numel()) > 0:
+            from .collectives import _finish_mutation_versions, _record_overlapping_versions
+
+            ov_mb = _record_overlapping_versions(dst_t, *getattr(self, "src_tensors", ()))
+            _finish_mutation_versions(dst_t, ov_mb, dst_already_bumped=False)
 
         handles = self._kernel_handle if isinstance(self._kernel_handle, tuple) else (self._kernel_handle, )
         for sub_i, sub_h in enumerate(handles[:-1]):

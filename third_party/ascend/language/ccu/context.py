@@ -763,10 +763,15 @@ class CcuContext:
             setattr(buf, "_ccu_ws_last_stream", 0)
             self._workspaces[key] = buf
         else:
-            if bool(getattr(buf, "requires_grad", False)) and callable(getattr(buf, "detach", None)):
+            has_ws_names = bool(callable(getattr(buf, "has_names", None)) and buf.has_names())
+            if ((bool(getattr(buf, "requires_grad", False)) and callable(getattr(buf, "detach", None)))
+                    or has_ws_names):
                 ws_ev_old = getattr(buf, "_ccu_ws_event", None)
                 last_s_old = int(getattr(buf, "_ccu_ws_last_stream", 0) or 0)
-                buf = buf.detach()
+                if callable(getattr(buf, "detach", None)):
+                    buf = buf.detach()
+                if has_ws_names:
+                    buf = buf.rename(None)
                 setattr(buf, "_ccu_ws_event", ws_ev_old)
                 setattr(buf, "_ccu_ws_last_stream", last_s_old)
                 self._workspaces[key] = buf

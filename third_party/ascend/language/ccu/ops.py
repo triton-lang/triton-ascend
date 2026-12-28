@@ -86,6 +86,38 @@ def _is_default_world_group(group: dist.ProcessGroup | None) -> bool:
     return group is None or (dist.is_initialized() and group is dist.group.WORLD)
 
 
+def _has_tensor_names(tensor: object) -> bool:
+    has_names_fn = getattr(tensor, "has_names", None)
+    return bool(callable(has_names_fn) and has_names_fn())
+
+
+def _prep_functional_input(tensor: torch.Tensor) -> torch.Tensor:
+    if _has_tensor_names(tensor):
+        return tensor
+    return tensor if tensor.is_contiguous() else tensor.contiguous()
+
+
+def _validate_gemm_operand(
+    tensor: torch.Tensor,
+    label: str,
+    *,
+    require_contiguous: bool,
+) -> tuple[str | None, type[Exception]]:
+    is_neg_fn = getattr(tensor, "is_neg", None)
+    if callable(is_neg_fn) and is_neg_fn():
+        return (f"{label} has an unresolved negative view bit; materialize with resolve_neg() or clone() first",
+                RuntimeError)
+    is_conj_fn = getattr(tensor, "is_conj", None)
+    if callable(is_conj_fn) and is_conj_fn():
+        return (f"{label} has an unresolved conjugate view bit; materialize with resolve_conj() or clone() first",
+                RuntimeError)
+    if _has_tensor_names(tensor):
+        return (f"{label} does not support named tensors; drop names with rename(None) first", RuntimeError)
+    if require_contiguous and not tensor.is_contiguous():
+        return (f"{label} must be contiguous", ValueError)
+    return (None, ValueError)
+
+
 def _validate_custom_op_world_size(
     world_size: int,
     ctx: CcuContext | None = None,
@@ -149,7 +181,7 @@ def _all_gather_impl(
     *,
     _prevalidated: bool = False,
 ) -> torch.Tensor:
-    x = input if input.is_contiguous() else input.contiguous()
+    x = _prep_functional_input(input)
     ctx = CcuContext.get(group)
     dim_err = "all_gather expects a >=1D tensor" if x.ndim < 1 else None
     if not _prevalidated or dim_err is not None:
@@ -165,7 +197,7 @@ def _reduce_scatter_impl(
     *,
     _prevalidated: bool = False,
 ) -> torch.Tensor:
-    x = input if input.is_contiguous() else input.contiguous()
+    x = _prep_functional_input(input)
     ctx = CcuContext.get(group)
     shape_err = ("reduce_scatter expects a >=1D tensor" if x.ndim < 1 else
                  (f"input.shape[0] ({x.shape[0]}) must be divisible by world_size ({ctx.world_size})" if x.shape[0] %
@@ -178,8 +210,8 @@ def _reduce_scatter_impl(
 
 
 def _all_reduce_impl(input: torch.Tensor, group: dist.ProcessGroup | None = None) -> torch.Tensor:
-    x = input if input.is_contiguous() else input.contiguous()
-    out = torch.empty_like(x)
+    x = _prep_functional_input(input)
+    out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
     ccu_all_reduce(out, x, group=group, async_op=False)
     return out
 
@@ -193,7 +225,7 @@ def _all_to_all_impl(
     _prevalidated: bool = False,
     _injected_err: str | None = None,
 ) -> torch.Tensor:
-    x = input if input.is_contiguous() else input.contiguous()
+    x = _prep_functional_input(input)
     local_err = _injected_err
     if local_err is None and x.ndim < 1:
         local_err = "all_to_all expects a >=1D tensor"
@@ -238,12 +270,18 @@ def _allgather_matmul_impl(
     overlap_threshold: int = _DEFAULT_AG_MM_OVERLAP_WORK_THRESHOLD,
     _prevalidated: bool = False,
 ) -> torch.Tensor:
-    x = x_local if x_local.is_contiguous() else x_local.contiguous()
+    x = _prep_functional_input(x_local)
     ctx = CcuContext.get(group)
     w = ctx.world_size
     ag_mm_err: str | None = None
     ag_mm_cls: type[Exception] = ValueError
-    if x.ndim != 2 or weight.ndim != 2:
+    x_op_err, x_op_cls = _validate_gemm_operand(x, "allgather_matmul x_local", require_contiguous=True)
+    w_op_err, w_op_cls = _validate_gemm_operand(weight, "allgather_matmul weight", require_contiguous=False)
+    if x_op_err is not None:
+        ag_mm_err, ag_mm_cls = x_op_err, x_op_cls
+    elif w_op_err is not None:
+        ag_mm_err, ag_mm_cls = w_op_err, w_op_cls
+    elif x.ndim != 2 or weight.ndim != 2:
         ag_mm_err = f"allgather_matmul expects 2D tensors, got {tuple(x.shape)} and {tuple(weight.shape)}"
     elif int(x.shape[1]) != int(weight.shape[0]):
         ag_mm_err = f"Incompatible GEMM inner dimensions: {tuple(x.shape)} vs {tuple(weight.shape)}"
@@ -360,7 +398,7 @@ def _matmul_reduce_scatter_impl(
     _prevalidated: bool = False,
     _injected_err: str | None = None,
 ) -> torch.Tensor:
-    x_c = x if x.is_contiguous() else x.contiguous()
+    x_c = _prep_functional_input(x)
     ctx = CcuContext.get(group)
     w = ctx.world_size
     rank = ctx.rank
@@ -370,7 +408,13 @@ def _matmul_reduce_scatter_impl(
     local_err = _injected_err
     err_cls_mm: type[Exception] = ValueError
     if local_err is None:
-        if x_c.ndim != 2 or weight.ndim != 2:
+        x_mm_err, x_mm_cls = _validate_gemm_operand(x_c, "matmul_reduce_scatter x", require_contiguous=True)
+        w_mm_err, w_mm_cls = _validate_gemm_operand(weight, "matmul_reduce_scatter weight", require_contiguous=False)
+        if x_mm_err is not None:
+            local_err, err_cls_mm = x_mm_err, x_mm_cls
+        elif w_mm_err is not None:
+            local_err, err_cls_mm = w_mm_err, w_mm_cls
+        elif x_c.ndim != 2 or weight.ndim != 2:
             local_err = f"matmul_reduce_scatter expects 2D tensors, got {tuple(x_c.shape)} and {tuple(weight.shape)}"
         elif int(x_c.shape[1]) != int(weight.shape[0]):
             local_err = f"Incompatible GEMM inner dimensions: {tuple(x_c.shape)} vs {tuple(weight.shape)}"
@@ -563,7 +607,8 @@ def moe_shared_expert_overlap(
         expected_shape = (ctx.world_size, *routed_recv.shape)
         if tuple(routed_send.shape) == expected_shape:
             peer_inputs = routed_send
-        elif routed_send.is_contiguous() and routed_send.numel() == ctx.world_size * routed_recv.numel():
+        elif (not _has_tensor_names(routed_send) and routed_send.is_contiguous()
+              and routed_send.numel() == ctx.world_size * routed_recv.numel()):
             peer_inputs = routed_send.reshape(expected_shape)
         else:
             peer_inputs = routed_send
@@ -715,21 +760,21 @@ if _HAS_TORCH_CUSTOM_OP:
 
 def all_gather(input: torch.Tensor, group: dist.ProcessGroup | None = None) -> torch.Tensor:
     """Functional ``0-AIV`` IO-Die CCU ``AllGather`` returning ``[world_size * M, ...]``."""
-    if _HAS_TORCH_CUSTOM_OP and _is_default_world_group(group):
+    if _HAS_TORCH_CUSTOM_OP and _is_default_world_group(group) and not _has_tensor_names(input):
         return torch.ops.triton_ccu.all_gather(input, dist.get_world_size())
     return _all_gather_impl(input, group=group)
 
 
 def reduce_scatter(input: torch.Tensor, group: dist.ProcessGroup | None = None) -> torch.Tensor:
     """Functional ``0-AIV`` IO-Die CCU hardware ``WriteReduce`` ``ReduceScatter`` (``FP16``/``BF16``/``FP32``)."""
-    if _HAS_TORCH_CUSTOM_OP and _is_default_world_group(group):
+    if _HAS_TORCH_CUSTOM_OP and _is_default_world_group(group) and not _has_tensor_names(input):
         return torch.ops.triton_ccu.reduce_scatter(input, dist.get_world_size())
     return _reduce_scatter_impl(input, group=group)
 
 
 def all_reduce(input: torch.Tensor, group: dist.ProcessGroup | None = None) -> torch.Tensor:
     """Functional ``0-AIV`` IO-Die CCU ``AllReduce`` (``FP16``/``BF16``/``FP32`` ``SUM``)."""
-    if _HAS_TORCH_CUSTOM_OP and _is_default_world_group(group):
+    if _HAS_TORCH_CUSTOM_OP and _is_default_world_group(group) and not _has_tensor_names(input):
         return torch.ops.triton_ccu.all_reduce(input)
     return _all_reduce_impl(input, group=group)
 
@@ -742,7 +787,7 @@ def all_to_all(
 ) -> torch.Tensor:
     """Functional ``0-AIV`` IO-Die CCU ``AllToAll`` supporting uniform and variable splits."""
     if (_HAS_TORCH_CUSTOM_OP and _is_default_world_group(group) and output_split_sizes is None
-            and input_split_sizes is None):
+            and input_split_sizes is None and not _has_tensor_names(input)):
         return torch.ops.triton_ccu.all_to_all(input, dist.get_world_size())
     return _all_to_all_impl(
         input,
@@ -759,7 +804,7 @@ def all_to_all_v_gm(
     group: dist.ProcessGroup | None = None,
 ) -> torch.Tensor:
     """Functional zero-D2H dynamic MoE ``AllToAll-V`` reading ``[3, world_size]`` byte descriptors from NPU GM."""
-    x = input if input.is_contiguous() else input.contiguous()
+    x = _prep_functional_input(input)
     rows_i = int(output_rows)
     inj_err: str | None = None
     if x.ndim < 1:
@@ -776,7 +821,7 @@ def all_to_all_reduce(
     group: dist.ProcessGroup | None = None,
 ) -> torch.Tensor:
     """Functional ``0-AIV`` MoE Combine via IO-Die hardware ``WriteReduce`` on ``[world_size, *out_shape]``."""
-    x = peer_inputs if peer_inputs.is_contiguous() else peer_inputs.contiguous()
+    x = _prep_functional_input(peer_inputs)
     out = torch.empty(x.shape[1:], dtype=x.dtype, device=x.device)
     ccu_all_to_all_reduce(out, x, group=group, async_op=False)
     return out
@@ -793,7 +838,8 @@ def allgather_matmul(
 ) -> torch.Tensor:
     """Overlap ``0-AIV`` CCU ``AllGather`` of remote shards with full-chip local-shard ``GEMM``."""
     if (_HAS_TORCH_CUSTOM_OP and _is_default_world_group(group) and ag_buffer is None and out is None
-            and overlap_threshold == _DEFAULT_AG_MM_OVERLAP_WORK_THRESHOLD):
+            and overlap_threshold == _DEFAULT_AG_MM_OVERLAP_WORK_THRESHOLD
+            and not (_has_tensor_names(x_local) or _has_tensor_names(weight))):
         return torch.ops.triton_ccu.allgather_matmul(x_local, weight, dist.get_world_size())
     return _allgather_matmul_impl(
         x_local,
@@ -814,7 +860,8 @@ def matmul_reduce_scatter(
     group: dist.ProcessGroup | None = None,
 ) -> torch.Tensor:
     """N-chunked pipeline overlapping full-M ``GEMM`` with all-port ``0-AIV`` ``CCU WriteReduce``."""
-    if _HAS_TORCH_CUSTOM_OP and _is_default_world_group(group) and gemm_buffer is None and rs_output is None:
+    if (_HAS_TORCH_CUSTOM_OP and _is_default_world_group(group) and gemm_buffer is None and rs_output is None
+            and not (_has_tensor_names(x) or _has_tensor_names(weight))):
         return torch.ops.triton_ccu.matmul_reduce_scatter(
             x,
             weight,

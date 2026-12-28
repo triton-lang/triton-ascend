@@ -46,12 +46,50 @@ def _detach_tensor(tensor: torch.Tensor) -> torch.Tensor:
     return detach_fn() if callable(detach_fn) else tensor
 
 
+def _is_inference_tensor(tensor: object) -> bool:
+    is_inf_fn = getattr(tensor, "is_inference", None)
+    return bool(callable(is_inf_fn) and is_inf_fn())
+
+
 def _bump_autograd_version(tensor: torch.Tensor) -> None:
     """Increment ``tensor``'s autograd version counter when raw CCU/Triton DMA mutates storage outside ATen."""
-    if isinstance(tensor, torch.Tensor):
+    if isinstance(tensor, torch.Tensor) and not _is_inference_tensor(tensor):
         inc_fn = getattr(getattr(torch, "_C", None), "_increment_version", None)
         if callable(inc_fn):
             inc_fn([tensor])
+
+
+def _record_overlapping_versions(dst: torch.Tensor, *others: object) -> list[tuple[torch.Tensor, int]]:
+    """Snapshot ``(tensor, _version)`` for inputs overlapping ``dst`` before ``dst``'s storage is mutated."""
+    recorded: list[tuple[torch.Tensor, int]] = []
+    if not isinstance(dst, torch.Tensor) or dst.numel() <= 0:
+        return recorded
+    seen_ids: set[int] = {id(dst)}
+    for other in others:
+        if isinstance(other, torch.Tensor) and id(other) not in seen_ids and not _is_inference_tensor(other):
+            seen_ids.add(id(other))
+            if _tensors_byte_overlap(dst, other):
+                ver = getattr(other, "_version", None)
+                if isinstance(ver, int):
+                    recorded.append((other, int(ver)))
+    return recorded
+
+
+def _finish_mutation_versions(
+    dst: torch.Tensor,
+    overlap_versions: list[tuple[torch.Tensor, int]],
+    *,
+    dst_already_bumped: bool,
+) -> None:
+    """Ensure ``dst`` and any unlinked overlapping alias (e.g. ``torch.from_dlpack``) advance ``_version``."""
+    if not dst_already_bumped:
+        _bump_autograd_version(dst)
+    for other, prev_ver in overlap_versions:
+        if _is_inference_tensor(other):
+            continue
+        cur_ver = getattr(other, "_version", None)
+        if isinstance(cur_ver, int) and int(cur_ver) == prev_ver:
+            _bump_autograd_version(other)
 
 
 def _check_inplace_autograd_copy_safe(tensor: torch.Tensor, label: str) -> str | None:
@@ -265,7 +303,7 @@ def ccu_all_to_all_single(
     if local_err is None:
         try:
             _prewarm_cached_kernel(ctx, "_k_p2p_multi", "_build_p2p_multi_kernel", "launch_p2p_multi")
-            if _tensors_byte_overlap(output, input):
+            if _tensors_byte_overlap(output, input) and sum(in_splits) * row_bytes > 0:
                 src_tensor_a2a = _detach_tensor(input).clone()
                 src_tensor_a2a.record_stream(ctx.ccu_stream)
                 did_src_clone = True
@@ -360,13 +398,15 @@ def ccu_all_to_all_single(
     caller_stream = torch.npu.current_stream()
     on_ccu_stream = caller_stream.npu_stream == ctx.ccu_stream.npu_stream
 
+    ov_a2a = _record_overlapping_versions(output, input)
+    peer_recv_bytes = sum(out_splits[peer] for peer in ctx.ordered_peers) * row_bytes
     did_aten_copy = False
     if need_self_copy:
         output[local_out_row_off:local_out_row_off + local_rows].copy_(
             _detach_tensor(src_tensor_a2a)[in_row_start:in_row_start + local_rows])
         did_aten_copy = True
-    elif output.numel() > 0 and bool(ctx.ordered_peers):
-        _bump_autograd_version(output)
+    if output.numel() > 0 and (did_aten_copy or (peer_recv_bytes > 0 and bool(ctx.ordered_peers))):
+        _finish_mutation_versions(output, ov_a2a, dst_already_bumped=did_aten_copy)
 
     ctx.sync_entry_stream(caller_stream)
 
@@ -489,6 +529,7 @@ def ccu_all_to_all_v_gm(
     in_ptr, in_tok = src_handle_gm
 
     caller_stream = torch.npu.current_stream()
+    ov_gm = _record_overlapping_versions(output, input, gm_descriptor)
 
     if include_self and out_nbytes > 0 and in_nbytes > 0:
         assert out_u8 is not None and in_u8 is not None and desc_flat is not None
@@ -503,8 +544,8 @@ def ccu_all_to_all_v_gm(
             RANK=ctx.rank,
             WORLD_SIZE=w,
         )
-    if out_nbytes > 0:
-        _bump_autograd_version(output)
+    if out_nbytes > 0 and ((include_self and in_nbytes > 0) or bool(ctx.ordered_peers)):
+        _finish_mutation_versions(output, ov_gm, dst_already_bumped=False)
 
     ctx.sync_entry_stream(caller_stream)
 
@@ -587,14 +628,15 @@ def ccu_all_gather_into_tensor(
 
     caller_stream = torch.npu.current_stream()
     on_ccu_stream = caller_stream.npu_stream == ctx.ccu_stream.npu_stream
+    ov_ag = _record_overlapping_versions(output, input)
     did_aten_copy = False
-    if include_self:
+    if include_self and shard_bytes > 0:
         out_view = output.view(w, -1)
         if int(out_view[rank].data_ptr()) != int(input.data_ptr()):
             out_view[rank].copy_(_detach_tensor(input).view(-1))
             did_aten_copy = True
-    if not did_aten_copy and shard_bytes > 0 and bool(ctx.ordered_peers):
-        _bump_autograd_version(output)
+    if shard_bytes > 0 and (did_aten_copy or bool(ctx.ordered_peers)):
+        _finish_mutation_versions(output, ov_ag, dst_already_bumped=did_aten_copy)
 
     ctx.sync_entry_stream(caller_stream)
 
@@ -684,13 +726,14 @@ def ccu_reduce_scatter_tensor(
 
     caller_stream = torch.npu.current_stream()
     on_ccu_stream = caller_stream.npu_stream == ctx.ccu_stream.npu_stream
+    ov_rs = _record_overlapping_versions(output, input)
     in_view = _detach_tensor(input).view(w, -1)
     did_aten_copy = False
-    if int(output.data_ptr()) != int(in_view[rank].data_ptr()):
+    if shard_bytes > 0 and int(output.data_ptr()) != int(in_view[rank].data_ptr()):
         output.view(-1).copy_(in_view[rank])
         did_aten_copy = True
-    elif shard_bytes > 0 and bool(ctx.ordered_peers):
-        _bump_autograd_version(output)
+    if shard_bytes > 0 and (did_aten_copy or bool(ctx.ordered_peers)):
+        _finish_mutation_versions(output, ov_rs, dst_already_bumped=did_aten_copy)
     ctx.sync_entry_stream(caller_stream)
 
     peer_triples: list[int] = []
@@ -777,12 +820,13 @@ def ccu_all_to_all_reduce(
 
     caller_stream = torch.npu.current_stream()
     on_ccu_stream = caller_stream.npu_stream == ctx.ccu_stream.npu_stream
+    ov_a2ar = _record_overlapping_versions(output, peer_inputs)
     did_self_init = False
-    if initialize_from_self and int(output.data_ptr()) != int(peer_inputs[rank].data_ptr()):
+    if nbytes > 0 and initialize_from_self and int(output.data_ptr()) != int(peer_inputs[rank].data_ptr()):
         output.view(-1).copy_(_detach_tensor(peer_inputs)[rank].view(-1))
         did_self_init = True
-    elif nbytes > 0 and bool(ctx.ordered_peers):
-        _bump_autograd_version(output)
+    if nbytes > 0 and (did_self_init or bool(ctx.ordered_peers)):
+        _finish_mutation_versions(output, ov_a2ar, dst_already_bumped=did_self_init)
     ctx.sync_entry_stream(caller_stream)
 
     peer_triples: list[int] = []
@@ -878,12 +922,14 @@ def ccu_all_reduce(
         return None
 
     caller_stream = torch.npu.current_stream()
+    ov_ar = _record_overlapping_versions(output, input)
     in_det = _detach_tensor(input)
     if numel % w == 0:
         shard = ctx.get_workspace("ar_shard", (numel // w, ), input.dtype)
         ccu_reduce_scatter_tensor(shard, in_det.view(-1), group=group, async_op=False, cache_handles=cache_handles)
         work = ccu_all_gather_into_tensor(output.view(-1), shard, group=group, async_op=async_op, include_self=True,
                                           cache_handles=cache_handles)
+        _finish_mutation_versions(output, ov_ar, dst_already_bumped=True)
         ctx.mark_workspace_used(shard, ctx.ccu_stream if async_op else caller_stream)
         return work
 
@@ -897,6 +943,7 @@ def ccu_all_reduce(
     ccu_reduce_scatter_tensor(shard, pad_in, group=group, async_op=False, cache_handles=True)
     ccu_all_gather_into_tensor(pad_out, shard, group=group, async_op=False, include_self=True, cache_handles=True)
     output.view(-1).copy_(_detach_tensor(pad_out)[:numel])
+    _finish_mutation_versions(output, ov_ar, dst_already_bumped=True)
     ctx.mark_workspace_used(pad_in, caller_stream)
     ctx.mark_workspace_used(pad_out, caller_stream)
     ctx.mark_workspace_used(shard, caller_stream)

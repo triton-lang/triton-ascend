@@ -26,11 +26,9 @@ from the TLA repo's SIMD VF additions.  It does **not** reuse the existing
 
 Exports: ``alloc`` (on-chip buffer),
 ``fill`` (scalar fill of a contiguous UB buffer),
-``vbs32``, ``merge_sort`` and ``sort_pairs`` (UB pair sorting),
 explicit DMA routes, ``view`` (GM view), ``scope`` (core-mode scopes:
-``tla.scope.simd()`` / ``tla.scope.simt()`` / ``tla.scope.cube()``),
-``simd`` (vector-register ops), ``simt`` (UB Buffer pointer conversion),
-``where`` (eager scalar/SIMD select),
+``tla.scope.simd()`` / ``tla.scope.cube()``),
+``simd`` (vector-register ops), ``where`` (eager scalar/SIMD select),
 ``annotate_multi_buffer``, and scalar dtypes.
 
 Scalar types share Triton's dtype protocol, so ``tla.float32`` can be passed
@@ -75,11 +73,8 @@ from triton.language.core import constexpr, program_id, range, static_assert, st
 from ._decorator import experimental
 from .core import AddressSpace, buffer, buffer_type, vector, vector_type
 from .scope import pipeline, scope
-from . import simt
-from .alloc import alloc, reinterpret
-from .atomic import atomic_cas, atomic_xchg, atomic_add, atomic_max, atomic_min
+from .alloc import alloc
 from .fill import fill
-from .sort import vbs32, merge_sort, sort_pairs
 from .dma import (
     LoadL2CachePolicy,
     StoreL2CachePolicy,
@@ -114,7 +109,6 @@ from .dma import (
     copy_l0c_to_ub,
     copy_l0c_to_l1,
     set_ctrl,
-    dcci,
     set_atomic,
 )
 
@@ -158,11 +152,6 @@ def jit(fn=None, **kwargs):
 
 
 __all__ = [
-    "atomic_cas",
-    "atomic_xchg",
-    "atomic_add",
-    "atomic_max",
-    "atomic_min",
     # scalar dtypes (shared with triton.language)
     "bfloat16",
     "dtype",
@@ -215,7 +204,6 @@ __all__ = [
     "copy_l0c_to_ub",
     "copy_l0c_to_l1",
     "set_ctrl",
-    "dcci",
     "set_atomic",
     "buffer",
     "buffer_type",
@@ -224,11 +212,7 @@ __all__ = [
 
     # buffer alloc / view
     "alloc",
-    "reinterpret",
     "fill",
-    "vbs32",
-    "merge_sort",
-    "sort_pairs",
     "view",
     "subview",
     "reshape",
@@ -248,7 +232,7 @@ __all__ = [
     "infinity",
     "clamp",
 
-    # core and vector-function scopes
+    # core-mode scopes (scope.simd / scope.cube)
     "scope",
     "pipeline",
 
@@ -264,9 +248,8 @@ __all__ = [
     "annotate_multi_buffer",
     "assume",
 
-    # vector-function operations
+    # simd ops
     "simd",
-    "simt",
 
     # cube ops
     "cube",

@@ -110,6 +110,26 @@ def compiler_argv(request, tmp_path, monkeypatch):
     return calls
 
 
+@pytest.mark.parametrize("shared_size", [None, 163840])
+def test_simt_ub_budget_is_shared_with_launcher(compiler_argv, shared_size):
+    from triton.backends.ascend import launcher
+
+    if not ascend._is_a5_target_arch(driver.active.get_current_target().arch):
+        pytest.skip("TLA SIMT VF dynamic UB is tested on Ascend A5")
+
+    def simt_store(X):
+        with tla.scope.simt():
+            tl.store(X, 1.0)
+
+    options = {} if shared_size is None else {"shared_mem_dynamic_size": shared_size}
+    compiled = tla.jit(simt_store).warmup(MockTensor(tl.float32), grid=(1, ), **options)
+    expected = 221184 if shared_size is None else shared_size
+    assert f"--shared-mem-dynamic-size={expected}" in compiler_argv[-1]
+    npu_utils = SimpleNamespace(get_aivector_core_num=lambda: 48)
+    spec = launcher.make_launch_spec(compiled.metadata, npu_utils)
+    assert spec.shared_mem_dynamic_size == expected
+
+
 def test_extra_options_cache_and_argv(compiler_argv):
     flags = ["--mlir-print-ir-after-all", "--probe=two words"]
     first_jit = tla.jit(_kernel)

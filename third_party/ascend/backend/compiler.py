@@ -249,7 +249,11 @@ def _finalize_program_launch_policy(metadata, opt):
             raise RuntimeError("persistent program-grid transform lacks coverage/ABI verification")
         ptsm_cap_authorized = True
 
-    if opt.is_pure_simt:
+    if getattr(opt, "enable_tla_mode", False):
+        # TLA programs own their program loops; keep the launcher from
+        # capping the grid when the compiler does not run AutoBlockify.
+        auto_blockify_enabled = False
+    elif opt.is_pure_simt:
         auto_blockify_enabled = _is_auto_map_parallel_blocks_enabled() and not row_coalescing_applied
     else:
         auto_blockify_enabled = (_is_auto_map_parallel_blocks_enabled() and not has_auto_blockify_blacklist_op
@@ -1173,6 +1177,8 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
                 _compile_option_list += [f"--num-warps={num_warps}"]
             if getattr(opt, "enable_tla_mode", False):
                 _compile_option_list += ["--enable-tla-mode=true"]
+                if metadata.get("parallel_mode") == "mix_simd_simt":
+                    _compile_option_list.append(f"--shared-mem-dynamic-size={metadata['shared_mem_dynamic_size']}")
             _compile_option_list += _full_row_copy_compile_options(metadata, npu_compiler_path)
             if "block_batching" in metadata:
                 for option in batching.memory_compile_options(metadata, npu_compiler_path,
@@ -1637,7 +1643,7 @@ class NPUOptions:
     parallel_mode: str = field(default="simd", init=False)
     # Internal pure-SIMT state, derived from the effective lowering mode.
     is_pure_simt: bool = field(default=False, init=False)
-    # Only takes effect on the pure-SIMT path.
+    # Used by the path contains simt.
     shared_mem_dynamic_size: int = None
     # Ascend 950 pure-SIMT-only option passed as -simt-optimization-mode
     # to bishengir-compile. Its value grammar belongs to the toolchain.

@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       npuir_archive:
-        description: "NPUIR archive directory (npu-ir-latest or stable_YYYYMMDDhhmmss)"
+        description: "--NPUIR archive directory (npu-ir-latest or stable_YYYYMMDDhhmmss)"
         type: string
         default: npu-ir-latest
   push:
@@ -108,7 +108,7 @@ jobs:
             exit 1
           fi
           base_url="https://ascend-cann-open.obs.cn-north-4.myhuaweicloud.com/Triton_Innersource/npu-ir/version"
-          url="$base_url/$NPUIR_ARCHIVE/ascendnpu-ir_2.0.0_linux-${ARCH}.tar.gz"
+          url="$base_url/$NPUIR_ARCHIVE/ascendnpu-ir_2.1.0_linux-${ARCH}.tar.gz"
           archive="$RUNNER_TEMP/ascendnpu-ir.tar.gz"
           echo "Downloading $url"
           curl -fsSL --retry 5 --retry-all-errors --connect-timeout 30 "$url" -o "$archive"

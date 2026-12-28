@@ -1491,6 +1491,25 @@ def _is_a5_target_arch(arch: str) -> bool:
     return isinstance(arch, str) and arch.startswith(("Ascend910_95", "Ascend950"))
 
 
+def _is_a6_target_arch(arch: str) -> bool:
+    return isinstance(arch, str) and arch.startswith(("Ascend910_96", "Ascend960"))
+
+
+def _default_shared_mem_dynamic_size(arch: str, is_pure_simt: bool) -> int:
+    """Return the runtime dynamic shared-memory size matching the compiler default.
+
+    Pure-SIMT kernels forward ``--shared-mem-dynamic-size`` explicitly to
+    bishengir-compile, so compiler and runtime agree on 122880.  On the other
+    paths the compiler uses its own architecture default (216 KiB on A5/A2 and
+    344 KiB on A6), which the runtime launch config must match.
+    """
+    if is_pure_simt:
+        return 122880
+    if _is_a6_target_arch(arch):
+        return 352256
+    return 221184
+
+
 def _get_libdevice_compile_state() -> bool:
     return bool(os.getenv("TRITON_ENABLE_LIBDEVICE", False))
 
@@ -1765,11 +1784,12 @@ class NPUOptions:
         else:
             object.__setattr__(self, "parallel_mode", "simd")
 
-        if self.is_pure_simt:
-            if self.shared_mem_dynamic_size is None:
-                object.__setattr__(self, "shared_mem_dynamic_size", 122880)
-        else:
-            object.__setattr__(self, "shared_mem_dynamic_size", 221184)
+        if self.shared_mem_dynamic_size is None:
+            object.__setattr__(
+                self,
+                "shared_mem_dynamic_size",
+                _default_shared_mem_dynamic_size(self.target_arch, self.is_pure_simt),
+            )
 
         if self.block_compile_context is not None:
             arch, cores, limit, stack = self.block_compile_context

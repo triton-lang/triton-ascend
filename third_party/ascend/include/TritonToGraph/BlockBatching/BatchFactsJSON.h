@@ -11,7 +11,7 @@
 // This JSON is the compile-time/runtime contract. Eligibility can depend on
 // actual pointers and shapes that are unavailable during compilation, so the
 // compiler passes those conditions to the runtime. backend/compiler.py decodes
-// the JSON; RuntimeGuard in backend/block_batching_guard.py uses launch
+// the JSON; RuntimeGuard in backend/block_batching.py uses launch
 // arguments to evaluate access intervals. Overlap involving a write reports
 // WRITE_ALIAS and selects the unbatched baseline. Preserve this wire format.
 //

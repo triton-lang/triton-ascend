@@ -71,6 +71,7 @@ def _load_autotuner_methods(*method_names):
         "_DEFAULT_COMPILE_MODE": ascend_autotuner._DEFAULT_COMPILE_MODE,
         "_multibuffer_mode_to_tuple": ascend_autotuner._multibuffer_mode_to_tuple,
         "_normalize_config_hints": ascend_autotuner._normalize_config_hints,
+        "_autotune_scope": ascend_autotuner._autotune_scope,
         "knobs": triton.knobs,
     }
     exec(compile(extracted_module, str(AUTOTUNER_PATH), "exec"), namespace)
@@ -1658,7 +1659,7 @@ def test_inject_grid_num_tiles_uses_only_static_grid_and_preserves_internal_valu
 
 
 def test_make_kernel_call_extracts_name_from_jit_run():
-    namespace = _load_autotuner_methods("_make_kernel_call", "_default_block_batching")
+    namespace = _load_autotuner_methods("_make_kernel_call")
     _make_kernel_call = _normalize_loaded_method(namespace["_make_kernel_call"])
 
     @triton.jit
@@ -1673,7 +1674,7 @@ def test_make_kernel_call_extracts_name_from_jit_run():
     fake_self = SimpleNamespace(fn=test_kernel_jit, arg_names=test_kernel_jit.arg_names,
                                 pre_hook=lambda full_nargs: observed.append(dict(full_nargs)),
                                 post_hook=lambda full_nargs, exception=None: None, nargs={})
-    fake_self._default_block_batching = namespace["_default_block_batching"].__get__(fake_self)
+    fake_self.base_fn = test_kernel_jit.fn
     fake_config = SimpleNamespace(kwargs={"BLOCK_SIZE": 32}, all_kwargs=lambda: {"BLOCK_SIZE": 32}, pre_hook=None)
 
     x = torch.zeros(128, dtype=torch.float32, device="npu")
@@ -1681,11 +1682,11 @@ def test_make_kernel_call_extracts_name_from_jit_run():
     kernel_call_closure(warmup=False)
 
     assert kernel_call_closure.target_kernel_name == "test_kernel_jit"
-    assert observed[0]["block_batching_factor"] == 1
+    assert "block_batching_factor" not in observed[0]
 
 
 def test_make_kernel_call_extracts_name_from_libentry_tuple():
-    namespace = _load_autotuner_methods("_make_kernel_call", "_default_block_batching")
+    namespace = _load_autotuner_methods("_make_kernel_call")
     _make_kernel_call = _normalize_loaded_method(namespace["_make_kernel_call"])
 
     from triton.runtime.libentry import libentry
@@ -1703,7 +1704,7 @@ def test_make_kernel_call_extracts_name_from_libentry_tuple():
     fake_self = SimpleNamespace(fn=test_kernel_libentry, arg_names=test_kernel_libentry.fn.arg_names,
                                 pre_hook=lambda full_nargs: observed.append(dict(full_nargs)),
                                 post_hook=lambda full_nargs, exception=None: None, nargs={})
-    fake_self._default_block_batching = namespace["_default_block_batching"].__get__(fake_self)
+    fake_self.base_fn = test_kernel_libentry.fn.fn
     fake_config = SimpleNamespace(kwargs={"BLOCK_SIZE": 32}, all_kwargs=lambda: {"BLOCK_SIZE": 32}, pre_hook=None)
 
     x = torch.zeros(128, dtype=torch.float32, device="npu")
@@ -1711,4 +1712,4 @@ def test_make_kernel_call_extracts_name_from_libentry_tuple():
     kernel_call_closure(warmup=False)
 
     assert kernel_call_closure.target_kernel_name == "test_kernel_libentry"
-    assert observed[0]["block_batching_factor"] == 1
+    assert "block_batching_factor" not in observed[0]

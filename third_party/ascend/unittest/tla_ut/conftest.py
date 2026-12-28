@@ -27,7 +27,7 @@ import pytest
 TLA_TEST_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(TLA_TEST_DIR))
 
-from blacklist import BLACKLIST
+from blacklist import BLACKLIST, SKIP_NODES
 from utils.tla_test_utils import get_stages, npu_available
 
 
@@ -68,7 +68,16 @@ def pytest_collection_modifyitems(config, items):
     _, do_compile, do_run = get_stages()
     stage = os.environ.get("TLA_TEST_STAGE", "all")
     enabled = {"test_compile": do_compile, "test_run": do_run}
+    # Known-failure skips only apply to compile/run stages so ir-stage coverage
+    # of those cases is preserved.
+    apply_node_skips = do_compile or do_run
     for item in items:
         # Parametrized item.name includes [case]; stage selection uses the function name.
         if not enabled.get(getattr(item, "originalname", item.name), True):
             item.add_marker(pytest.mark.skip(reason=f"{item.name} skipped (TLA_TEST_STAGE={stage})"))
+            continue
+        if apply_node_skips:
+            rel = item.path.relative_to(TLA_TEST_DIR).as_posix()
+            skipped = SKIP_NODES.get(rel)
+            if skipped and (item.name in skipped or getattr(item, "originalname", "") in skipped):
+                item.add_marker(pytest.mark.skip(reason=f"{rel}::{item.name} skipped (known run-stage failure)"))

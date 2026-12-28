@@ -22,6 +22,12 @@ on:
       - '.github/workflows/ascend-ci.yml'
       - '.github/workflows/integration-tests-ascend.yml'
       - '.github/workflows/ascend-runner-preparation.yml'
+      - '.github/workflows/ascend-document-api-tests.yml'
+      - 'docs/zh/python-api/_examples/**/*.py'
+      - '!**/*.md'
+      - '!**/*.mdx'
+      - '!**/*.rst'
+      - '!**/*.po'
   merge_group:
     branches: [main, 'release/**', '**-dev']
     types: [checks_requested]
@@ -42,5 +48,13 @@ jobs:
     needs: runner-preparation
     if: needs.runner-preparation.outputs.matrix-ASCEND != ''
     uses: ./.github/workflows/integration-tests-ascend.yml
+    with:
+      matrix: ${{ needs.runner-preparation.outputs.matrix-ASCEND }}
+
+  document-api-tests:
+    name: Document API Tests
+    needs: runner-preparation
+    if: needs.runner-preparation.outputs.matrix-ASCEND != ''
+    uses: ./.github/workflows/ascend-document-api-tests.yml
     with:
       matrix: ${{ needs.runner-preparation.outputs.matrix-ASCEND }}

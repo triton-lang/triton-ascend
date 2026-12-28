@@ -1823,8 +1823,8 @@ def test_ccu_program_builder_and_mailbox_layout():
             if orig_npu is not None:
                 torch.npu = orig_npu
         assert disp_sends == [
-            [(1, 11, ("all_gather", 24, "torch.float32", True))],
-            [(2, 12, ("all_gather", 24, "torch.float32", True))],
+            [(1, 11, ("all_gather", 24, "torch.float32", True, ("allgather_matmul", 2, 3)))],
+            [(2, 12, ("all_gather", 24, "torch.float32", True, ("allgather_matmul", 2, 3)))],
         ]
 
     # Round-11 unit checks:
@@ -2974,6 +2974,7 @@ def test_ccu_program_builder_and_mailbox_layout():
     _check_per_stream_queue_launch_flush()
     _check_round16_regressions()
     _check_round17_regressions()
+    _check_round18_regressions()
     init_get_15 = vars(ctx_mod.CcuContext)["get"]
     alloc_bar_15 = threading.Barrier(2, timeout=3)
     first_alloc_15 = threading.Event()
@@ -5033,6 +5034,89 @@ def run_distributed_ccu_verification() -> None:
             assert int(dl_dst[src_r].item()) == src_r * 1000 + rank, "shifted DLPack alias AllToAllv corrupted shard"
         dist.barrier()
 
+        # Round-18 silicon verification:
+        #   1. In-place `ccu_all_to_all_reduce(x[rank], x)` increments autograd `_version` so a tensor saved
+        #      for backward raises `RuntimeError` instead of silently computing corrupted gradients.
+        #   2. Two-stage `CcuPipelinedMailbox` setup agrees on signed 64-bit bounds, tokens, and `num_channels`
+        #      before acquiring secondary UBC channels (`HcclChannelAcquire`), preventing setup deadlocks.
+        #   3. Overlapping `ccu_all_to_all_single(buf, buf, pre_sync=False)` collectively enables the pre-transfer
+        #      CCU barrier so fast peers cannot overwrite `buf` before asynchronous `clone()` completes.
+        #   4. Unresolved negative view `torch._neg_view` in `ccu_all_to_all_v_gm` fails collectively pre-launch.
+        #   5. `ccu_all_reduce` with `requires_grad=True` followed by `requires_grad=False` keeps reusable
+        #      context workspaces detached across both divisible and padded lengths.
+        with torch.enable_grad():
+            ver_param = torch.nn.Parameter(
+                torch.arange(1, world_size * 4 + 1, dtype=torch.float32, device=device).view(world_size, 4))
+            ver_before = int(ver_param._version)
+            ver_loss = ver_param.square().sum()
+            ccu.ccu_all_to_all_reduce(ver_param[rank], ver_param)
+            torch.npu.synchronize()
+            assert int(ver_param._version) > ver_before, "in-place DMA reduction must bump autograd _version"
+            with pytest.raises(RuntimeError):
+                ver_loss.backward()
+        dist.barrier()
+
+        with pytest.raises(ValueError):
+            ccu.CcuPipelinedMailbox(
+                ctx,
+                [src_x, src_y],
+                dst_xy,
+                num_local_slots=2,
+                num_channels=2,
+                spin_timeout_iters=(1 << 63) if rank == 0 else 50_000_000,
+            )
+        dist.barrier()
+
+        with pytest.raises(ValueError):
+            ccu.CcuPipelinedMailbox(
+                ctx,
+                [src_x, src_y],
+                dst_xy,
+                num_local_slots=2,
+                num_channels=1 if rank == 0 else 2,
+            )
+        dist.barrier()
+
+        ov_ps_base = torch.tensor(
+            [rank + 10 * dst_r for dst_r in range(world_size)],
+            dtype=torch.float32,
+            device=device,
+        )
+        ov_ps_ref = torch.empty_like(ov_ps_base)
+        dist.all_to_all_single(ov_ps_ref, ov_ps_base)
+        ov_ps_buf = ov_ps_base.clone()
+        ccu.ccu_all_to_all_single(ov_ps_buf, ov_ps_buf, pre_sync=False)
+        torch.npu.synchronize()
+        assert torch.equal(ov_ps_buf, ov_ps_ref), "overlapping all_to_all_single(pre_sync=False) corrupted shard"
+        dist.barrier()
+
+        neg_src_base = torch.ones((world_size, ), dtype=torch.float32, device=device)
+        neg_src_arg = torch._neg_view(neg_src_base) if rank == 0 else neg_src_base
+        neg_out_arg = torch.empty_like(neg_src_base)
+        neg_desc = torch.zeros((3, world_size), dtype=torch.int64, device=device)
+        for dst_r in range(world_size):
+            neg_desc[0, dst_r] = dst_r * 4
+            neg_desc[1, dst_r] = rank * 4
+            neg_desc[2, dst_r] = 4
+        with pytest.raises(RuntimeError):
+            ccu.ccu_all_to_all_v_gm(neg_out_arg, neg_src_arg, neg_desc)
+        dist.barrier()
+
+        with torch.enable_grad():
+            for ar_len in (4 * world_size, 4 * world_size + 1):
+                ar_x_g = torch.full((ar_len, ), float(rank + 1), dtype=torch.float32, device=device, requires_grad=True)
+                ar_out_1 = torch.empty((ar_len, ), dtype=torch.float32, device=device)
+                ar_out_2 = torch.empty((ar_len, ), dtype=torch.float32, device=device)
+                ccu.ccu_all_reduce(ar_out_1, ar_x_g)
+                ccu.ccu_all_reduce(ar_out_2, ar_x_g.detach())
+                torch.npu.synchronize()
+                exp_sum = float(world_size * (world_size + 1) // 2)
+                assert torch.allclose(ar_out_1, torch.full_like(ar_out_1, exp_sum))
+                assert torch.allclose(ar_out_2, torch.full_like(ar_out_2, exp_sum))
+                for ws_buf in ctx._workspaces.values():
+                    assert not ws_buf.requires_grad and ws_buf.grad_fn is None
+        dist.barrier()
+
         if rank == 0:
             print(f"ALL_TRITON_ASCEND_CCU_OPS_TESTS_PASSED (world_size={world_size})", flush=True)
     finally:
@@ -5739,15 +5823,15 @@ def _check_round17_regressions() -> None:
             res = list(pool.map(_worker, (0, 1)))
         return res, list(map(len, calls)), list(map(len, launches))
 
-    for err_c, exp_e in (
-        ("setup_src_len", "ValueError"),
-        ("setup_empty_src", "ValueError"),
-        ("setup_mixed_slots_pub", "ValueError"),
-        ("setup_mixed_chunks", "ValueError"),
-        ("setup_reg_fail", "RuntimeError"),
-        ("ag_chunk_view", "RuntimeError"),
+    for err_c, exp_e, exp_g in (
+        ("setup_src_len", "ValueError", [1, 1]),
+        ("setup_empty_src", "ValueError", [1, 1]),
+        ("setup_mixed_slots_pub", "ValueError", [1, 1]),
+        ("setup_mixed_chunks", "ValueError", [1, 1]),
+        ("setup_reg_fail", "RuntimeError", [3, 3]),
+        ("ag_chunk_view", "RuntimeError", [1, 1]),
     ):
-        assert _run_r17_pair(err_c) == ([exp_e, exp_e], [1, 1], [0, 0]), err_c
+        assert _run_r17_pair(err_c) == ([exp_e, exp_e], exp_g, [0, 0]), err_c
     assert _run_r17_pair("setup_mixed_slots_nopub") == (["ok", "ok"], [3, 3], [0, 0])
     assert _run_r17_pair("ag_own_shard") == (["ok", "ok"], [1, 1], [1, 1])
     assert _run_r17_pair("ag_skip_self") == (["ok", "ok"], [1, 1], [1, 1])
@@ -5790,6 +5874,319 @@ def _check_round17_regressions() -> None:
     x_mm_dl = torch.ones(4, 64)
     assert co_m._tensors_byte_overlap(x_mm_dl[:2], torch.from_dlpack(x_mm_dl[1:3]))
     assert not co_m._tensors_byte_overlap(x_mm_dl[:1], torch.from_dlpack(x_mm_dl[1:3]))
+
+
+def _check_round18_regressions() -> None:
+    """Verify Round 18 autograd version bumps, 2-stage mailbox setup before HcclChannelAcquire, overlapping pre_sync=False snapshots, u8/neg/conj/named preflight, and detached reusable workspaces."""
+    import ast
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import nullcontext
+    import ctypes
+    from importlib import import_module
+    import textwrap
+    import threading
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    import warnings
+
+    co_m = import_module(".collectives", ccu.__name__)
+    ctx_m = import_module(".context", ccu.__name__)
+    mb_m = import_module(".mailbox", ccu.__name__)
+    ops_m = import_module(".ops", ccu.__name__)
+
+    src_txt = Path(__file__).read_text()
+    ns_h: dict = {"ccu": ccu, "pytest": pytest, "torch": torch}
+    for nd in ast.walk(ast.parse(src_txt)):
+        if getattr(nd, "name", "") in {"_RecordingMockExt", "_MockMailboxCtx"}:
+            exec(textwrap.dedent(ast.get_source_segment(src_txt, nd)), ns_h)
+    _MockCtxCls = ns_h["_MockMailboxCtx"]
+
+    # 1. In-place DMA writes bypassing ATen copy_ must increment destination `_version` (catching saved-for-backward mutations)
+    s_mock = SimpleNamespace(npu_stream=123)
+    c_ver = object.__new__(ctx_m.CcuContext)
+    c_ver.__dict__.update(
+        world_size=2,
+        rank=0,
+        parent_group=None,
+        ordered_peers=[1],
+        device="cpu",
+        device_index=0,
+        ccu_stream=s_mock,
+        _workspaces={},
+        _k_reduce_fp32=1,
+        _k_p2p_multi=3,
+        _k_gm_a2av=4,
+        tensor_ptr_and_token=lambda t: (int(t.data_ptr()), 1),
+        launch_p2p_multi=lambda *_a, **_kw: None,
+        launch_gm_a2av=lambda *_a, **_kw: None,
+    )
+    with patch.object(torch.npu, "current_stream", return_value=s_mock), \
+         patch.object(torch.npu, "Event", lambda: SimpleNamespace(record=lambda *_a: None, wait=lambda *_a: None)), \
+         patch.object(torch.Tensor, "record_stream", lambda *_a: None), \
+         patch.object(ctx_m.CcuContext, "get", return_value=c_ver), \
+         patch.object(dist, "is_initialized", return_value=True), \
+         patch.object(dist, "all_gather_object", lambda buf, data, group=None: buf.__setitem__(slice(None), [data, data])):
+        x_p = torch.nn.Parameter(torch.tensor([2.0, 3.0]))
+        saved_loss = x_p.square().sum()
+        c_ver.launch_write_reduce = lambda *_a, **_kw: setattr(
+            ctypes.c_float.from_address(int(x_p.data_ptr())),
+            "value",
+            7.0,
+        )
+        v_pre = int(x_p._version)
+        with torch.enable_grad():
+            co_m.ccu_all_to_all_reduce(x_p[0], x_p)
+        assert int(x_p._version) == v_pre + 1
+        with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+            saved_loss.backward()
+
+        for fn_dma in (
+                lambda p: co_m.ccu_reduce_scatter_tensor(p[:1], p),
+                lambda p: co_m.ccu_all_gather_into_tensor(p, p[:1]),
+                lambda p: co_m.ccu_all_to_all_single(p, p),
+        ):
+            p_t = torch.nn.Parameter(torch.tensor([2.0, 3.0]))
+            loss_t = p_t.square().sum()
+            v0_t = int(p_t._version)
+            with torch.enable_grad():
+                fn_dma(p_t)
+            assert int(p_t._version) == v0_t + 1
+            with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+                loss_t.backward()
+
+        # Reusable `ccu_all_reduce` workspaces stay detached across `requires_grad=True` -> `False` (divisible & padded)
+        with torch.enable_grad():
+            for n_ar in (4, 5):
+                for req_g in (True, False):
+                    co_m.ccu_all_reduce(torch.empty(n_ar), torch.ones(n_ar, requires_grad=req_g))
+                    for ws_t in c_ver._workspaces.values():
+                        assert not ws_t.requires_grad and ws_t.grad_fn is None
+
+    # 2. Two-stage mailbox setup: agree on signed 64-bit bounds, tokens, and `eff_req_channels` BEFORE `HcclChannelAcquire`
+    def _run_mb_r18(case_mb: str):
+        g_coll = threading.Barrier(2, timeout=2.0)
+        g_chan = threading.Barrier(2, timeout=1.5)
+        tls_m = threading.local()
+        calls: list[list] = [[], []]
+        chan_acq: list[int] = [0, 0]
+        launches: list[int] = [0, 0]
+
+        def _gather(dst, item, group=None):
+            r = tls_m.rk
+            idx = len(calls[r])
+            calls[r].append(item)
+            g_coll.wait()
+            dst[:] = [s[idx] for s in calls]
+
+        def _worker(r: int):
+            tls_m.rk = r
+            c = _MockCtxCls(2)
+            c.rank, c.ordered_peers, c.device, c.parent_group = r, [1 - r], "cpu", None
+            c.hccl_comm, c._notify_slots = 99, [1, 2, 3]
+            c._channel_lanes = [(10, )]
+            c.get_channel_lanes = ctx_m.CcuContext.get_channel_lanes.__get__(c)
+            c.exchange_tensor_handles = ctx_m.CcuContext.exchange_tensor_handles.__get__(c)
+            c.launch = lambda *_a, **_kw: launches.__setitem__(r, launches[r] + 1)
+
+            def _acq_ubc(_comm, _rk, _peers, _slots, lane_idx):
+                assert lane_idx == 1
+                chan_acq[r] += 1
+                g_chan.wait()
+                return [20]
+
+            c.ext.acquire_ubc_channels = _acq_ubc
+            srcs = [torch.ones(4), torch.ones(4)]
+            dst_t = torch.empty(8)
+
+            def _tok(t):
+                if case_mb == "tok_fail_vs_2ch" and r == 0 and t is srcs[0]:
+                    raise RuntimeError("rank 0 source token failure")
+                return int(t.data_ptr()), 1
+
+            c.tensor_ptr_and_token = _tok
+            if case_mb == "reg_fail_after_2ch" and r == 0:
+
+                def _fail_reg(*_a, **_kw):
+                    raise RuntimeError("rank 0 program registration failure")
+
+                c.register_program = _fail_reg
+
+            kw_mb: dict = {"num_local_slots": 2, "num_channels": 2}
+            if case_mb == "tmo_overflow" and r == 0:
+                kw_mb["spin_timeout_iters"] = 1 << 63
+            elif case_mb == "epoch_overflow" and r == 0:
+                kw_mb["initial_epoch"] = 1 << 63
+            elif case_mb == "chan_mismatch" and r == 0:
+                kw_mb["num_channels"] = 1
+            try:
+                bx = mb_m.CcuPipelinedMailbox(c, srcs, dst_t, **kw_mb)
+                bx.prelaunch(0, record_event=False)
+                return "ok"
+            except Exception as exc:
+                return type(exc).__name__
+
+        with patch.object(dist, "is_initialized", return_value=True), \
+             patch.object(dist, "all_gather_object", _gather), \
+             patch.object(torch.npu, "synchronize", lambda: None), \
+             patch.object(torch.npu, "stream", lambda *_: nullcontext()), \
+             ThreadPoolExecutor(max_workers=2) as pool:
+            out_r = list(pool.map(_worker, (0, 1)))
+        return out_r, list(map(len, calls)), chan_acq, launches
+
+    assert _run_mb_r18("tok_fail_vs_2ch") == (["RuntimeError", "RuntimeError"], [1, 1], [0, 0], [0, 0])
+    assert _run_mb_r18("tmo_overflow") == (["ValueError", "ValueError"], [1, 1], [0, 0], [0, 0])
+    assert _run_mb_r18("epoch_overflow") == (["ValueError", "ValueError"], [1, 1], [0, 0], [0, 0])
+    assert _run_mb_r18("chan_mismatch") == (["ValueError", "ValueError"], [1, 1], [0, 0], [0, 0])
+    assert _run_mb_r18("reg_fail_after_2ch") == (["RuntimeError", "RuntimeError"], [3, 3], [1, 1], [0, 0])
+    assert _run_mb_r18("ok_2ch") == (["ok", "ok"], [3, 3], [1, 1], [1, 1])
+
+    # 3. Overlapping `ccu_all_to_all_single(..., pre_sync=False)` collectively enables `eff_pre_sync=True`
+    for pre_s in (True, False):
+        g_a2a = threading.Barrier(2, timeout=2.0)
+        g_bar = threading.Barrier(2, timeout=2.0)
+        tls_a = threading.local()
+        calls_a: list[list] = [[], []]
+        ptr_map: dict[int, tuple[torch.Tensor, int]] = {}
+        map_lk = threading.Lock()
+        pending_clones: list = [None, None]
+        seen_presync: list[bool] = [False, False]
+
+        def _g_a2a(dst, item, group=None):
+            r = tls_a.rk
+            idx = len(calls_a[r])
+            calls_a[r].append(item)
+            g_a2a.wait()
+            dst[:] = [s[idx] for s in calls_a]
+
+        def _w_a2a(r: int):
+            tls_a.rk = r
+            c = object.__new__(ctx_m.CcuContext)
+            c.rank, c.world_size, c.ordered_peers, c.parent_group = r, 2, [1 - r], None
+            c.ccu_stream = SimpleNamespace(npu_stream=2)
+            c._k_p2p_multi = 1
+            c.exchange_tensor_handles = ctx_m.CcuContext.exchange_tensor_handles.__get__(c)
+            c.record_completion = lambda *_a: None
+
+            def _tok_a(t):
+                p = int(t.data_ptr())
+                with map_lk:
+                    ptr_map[p] = (t, int(t.element_size()))
+                return p, 1
+
+            c.tensor_ptr_and_token = _tok_a
+
+            def _sync_entry(_cs):
+                fn_cl = pending_clones[r]
+                if fn_cl is not None:
+                    fn_cl()
+                    pending_clones[r] = None
+
+            c.sync_entry_stream = _sync_entry
+
+            def _launch_p2p(ps_flag, _itok, quads, **_kw):
+                seen_presync[r] = bool(ps_flag)
+                if ps_flag:
+                    g_bar.wait()
+                for q_i in range(0, len(quads), 4):
+                    sp, dp, _dt, nb = quads[q_i:q_i + 4]
+                    with map_lk:
+                        st = next(t for p, (t, _) in ptr_map.items() if p <= sp < p + t.numel() * t.element_size())
+                        dt = next(t for p, (t, _) in ptr_map.items() if p <= dp < p + t.numel() * t.element_size())
+                    eb = st.element_size()
+                    s_el = (sp - int(st.data_ptr())) // eb
+                    d_el = (dp - int(dt.data_ptr())) // eb
+                    cnt = nb // eb
+                    dt.view(-1)[d_el:d_el + cnt].copy_(st.view(-1)[s_el:s_el + cnt])
+
+            c.launch_p2p_multi = _launch_p2p
+            buf = torch.tensor([10 + r, 20 + r], dtype=torch.int64)
+            orig_clone = torch.Tensor.clone
+
+            def _deferred_clone(self_t, *a, **kw):
+                if self_t.data_ptr() == buf.data_ptr() and r == 0:
+                    snap = torch.empty_like(self_t)
+                    pending_clones[0] = lambda: snap.copy_(self_t)
+                    return snap
+                return orig_clone(self_t, *a, **kw)
+
+            with patch.object(ctx_m.CcuContext, "get", return_value=c), \
+                 patch.object(torch.Tensor, "clone", _deferred_clone):
+                co_m.ccu_all_to_all_single(buf if r == 0 else orig_clone(buf), buf, pre_sync=pre_s)
+            g_a2a.wait()
+            return buf.tolist()
+
+        with patch.object(dist, "is_initialized", return_value=True), \
+             patch.object(dist, "all_gather_object", _g_a2a), \
+             patch.object(torch.Tensor, "record_stream", lambda *_a: None), \
+             patch.object(torch.npu, "current_stream", lambda: SimpleNamespace(npu_stream=1)), \
+             ThreadPoolExecutor(max_workers=2) as pool:
+            r0_out, _ = list(pool.map(_w_a2a, (0, 1)))
+        assert seen_presync == [True, True] and r0_out == [10, 11], (pre_s, seen_presync, r0_out)
+
+    # 4. Unresolved negative / conjugate / named views and `allgather_matmul` shape mismatch fail pre-launch
+    def _run_view_r18(kind: str):
+        gate = threading.Barrier(2, timeout=2.0)
+        tls_v = threading.local()
+        calls_v: list[list] = [[], []]
+        launches_v: list[int] = [0, 0]
+
+        def _gather(dst, item, group=None):
+            r = tls_v.rk
+            idx = len(calls_v[r])
+            calls_v[r].append(item)
+            gate.wait()
+            dst[:] = [s[idx] for s in calls_v]
+
+        def _worker(r: int):
+            tls_v.rk = r
+            c = _MockCtxCls(2)
+            c.rank, c.ordered_peers, c.device, c.parent_group = r, [1 - r], "cpu", None
+            c.ccu_stream = SimpleNamespace(npu_stream=2)
+            c.sync_entry_stream = c.record_completion = lambda *_a: None
+            c.exchange_tensor_handles = ctx_m.CcuContext.exchange_tensor_handles.__get__(c)
+            c.tensor_ptr_and_token = lambda t: (int(t.data_ptr()), 1)
+            c.launch_gm_a2av = lambda *_a, **_kw: launches_v.__setitem__(r, launches_v[r] + 1)
+            c.launch_p2p_multi = lambda *_a, **_kw: launches_v.__setitem__(r, launches_v[r] + 1)
+            try:
+                if kind == "ag_mm_shape":
+                    m_i, k_i = (2, 2) if r == 0 else (1, 4)
+                    x_m = torch.ones((m_i, k_i), dtype=torch.float32)
+                    w_m = torch.ones((k_i, 1), dtype=torch.float32)
+                    ag_b = torch.empty((2 * m_i, k_i), dtype=torch.float32)
+                    with patch.object(ctx_m.CcuContext, "get", return_value=c):
+                        ops_m.allgather_matmul(x_m, w_m, ag_buffer=ag_b)
+                else:
+                    if kind == "conj":
+                        src_v = torch.ones(2, dtype=torch.complex64)
+                        if r == 0:
+                            src_v = src_v.conj()
+                    elif kind == "named":
+                        with warnings.catch_warnings():
+                            warnings.simplefilter("ignore", UserWarning)
+                            src_v = torch.ones(2, names=("X", )) if r == 0 else torch.ones(2)
+                    else:
+                        src_v = torch._neg_view(torch.ones(2)) if r == 0 else torch.ones(2)
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore", UserWarning)
+                        out_v = torch.empty(2, dtype=src_v.dtype)
+                    desc_v = torch.tensor([[0, 4], [r * 4, r * 4], [4, 4]], dtype=torch.int64)
+                    with patch.object(ctx_m.CcuContext, "get", return_value=c):
+                        co_m.ccu_all_to_all_v_gm(out_v, src_v, desc_v)
+                return "ok"
+            except Exception as exc:
+                return type(exc).__name__
+
+        with patch.object(dist, "is_initialized", return_value=True), \
+             patch.object(dist, "all_gather_object", _gather), \
+             patch.object(torch.Tensor, "record_stream", lambda *_a: None), \
+             patch.object(torch.npu, "current_stream", lambda: SimpleNamespace(npu_stream=1)), \
+             ThreadPoolExecutor(max_workers=2) as pool:
+            res_v = list(pool.map(_worker, (0, 1)))
+        return res_v, list(map(len, calls_v)), launches_v
+
+    for k_v in ("neg", "conj", "named"):
+        assert _run_view_r18(k_v) == (["RuntimeError", "RuntimeError"], [1, 1], [0, 0]), k_v
+    assert _run_view_r18("ag_mm_shape") == (["ValueError", "ValueError"], [1, 1], [0, 0])
 
 
 if __name__ == "__main__":

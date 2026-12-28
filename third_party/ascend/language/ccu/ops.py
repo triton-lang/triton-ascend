@@ -310,6 +310,7 @@ def _allgather_matmul_impl(
     if out is None:
         out = torch.empty((w * m_local, n), dtype=x.dtype, device=x.device)
 
+    ag_mm_meta = ("allgather_matmul", int(m_local), int(k))
     caller_stream = torch.npu.current_stream()
     if 2 * m_local * k * n < int(overlap_threshold):
         ccu_all_gather_into_tensor(
@@ -319,6 +320,7 @@ def _allgather_matmul_impl(
             async_op=False,
             include_self=True,
             cache_handles=True,
+            _extra_meta=ag_mm_meta,
         )
         torch.matmul(ag_buffer, weight, out=out)
         if owns_ws:
@@ -332,6 +334,7 @@ def _allgather_matmul_impl(
         async_op=True,
         include_self=False,
         cache_handles=True,
+        _extra_meta=ag_mm_meta,
     )
     torch.matmul(x, weight, out=out[rank * m_local:(rank + 1) * m_local])
     assert work is not None

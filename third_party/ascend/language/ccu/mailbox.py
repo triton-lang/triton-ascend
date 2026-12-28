@@ -1420,7 +1420,49 @@ class CcuPipelinedMailbox:
         ex_mb_params = inspect.signature(ctx.exchange_tensor_handles).parameters
         has_mb_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in ex_mb_params.values())
         can_collective_err = dist.is_initialized() and ("local_err" in ex_mb_params or has_mb_kw)
+        max_i64 = (1 << 63) - 1
+        max_i32 = (1 << 31) - 1
 
+        def _check_mb_tensor(t: Any, lbl: str, *, writable: bool) -> None:
+            if not hasattr(t, "data_ptr"):
+                raise TypeError(f"{lbl} must be a tensor")
+            if writable:
+                is_inf_fn = getattr(t, "is_inference", None)
+                if callable(is_inf_fn) and is_inf_fn() and not torch.is_inference_mode_enabled():
+                    raise RuntimeError(f"{lbl} cannot write to an inference tensor outside InferenceMode")
+            is_neg_fn = getattr(t, "is_neg", None)
+            if callable(is_neg_fn) and is_neg_fn():
+                raise RuntimeError(f"{lbl} has an unresolved negative view bit; materialize before mailbox setup")
+            is_conj_fn = getattr(t, "is_conj", None)
+            if callable(is_conj_fn) and is_conj_fn():
+                raise RuntimeError(f"{lbl} has an unresolved conjugate view bit; materialize before mailbox setup")
+            has_names_fn = getattr(t, "has_names", None)
+            if callable(has_names_fn) and has_names_fn():
+                raise RuntimeError(f"{lbl} does not support named tensors; drop names with rename(None) first")
+
+        setup_err: str | None = None
+        setup_err_cls: type[Exception] = RuntimeError
+        self.num_chunks = 1
+        self.stages_per_launch = 1
+        self.publish_ready = True
+        self.num_local_slots = 1
+        self.num_stages = 1
+        self.dst_tensor = dst_tensor
+        self._launch_status_base_ptr = 0
+        self.slot_src_handles: tuple[tuple[int, int], ...] = ()
+        self.src_ptr, self.src_tok = 0, 0
+        self.ctrl_base_ptr, self.ctrl_tok = 0, 0
+        self.ready_base_ptr = 0
+        self._peer_err_base_ptr, self._peer_err_tok = 0, 0
+        self._kernel_handle: int | tuple[int, ...] = 0
+        eff_sync_start = False
+        eff_sync_done = False
+        eff_req_channels = 1
+
+        # Stage 1: Validate all arguments (including signed 64-bit bounds), allocate/initialize local
+        # control/ready/error-ring/status buffers, and acquire local memory tokens BEFORE acquiring
+        # secondary UBC channels (`HcclChannelAcquire`) so any rank-local config/allocation/token failure
+        # or protocol/channel mismatch fails collectively on the first gather without deadlocking peers.
         try:
             if epoch_mode not in ("auto", "global", "per_stage"):
                 raise ValueError(f"epoch_mode must be 'auto', 'global', or 'per_stage', got {epoch_mode!r}")
@@ -1431,8 +1473,10 @@ class CcuPipelinedMailbox:
                                             or not 1 <= chunk_bytes <= MAX_CCU_WRITE_BYTES):
                 raise ValueError("chunk_bytes requires num_chunks > 1 and a size in [1, 256 MiB]")
             if max_put_bytes is not None:
+                if type(max_put_bytes) is bool:
+                    raise TypeError("max_put_bytes must be an integer")
                 plan_chunk_bytes(int(max_put_bytes), num_chunks, chunk_bytes)
-            if num_channels not in (1, 2):
+            if type(num_channels) is not int or num_channels not in (1, 2):
                 raise ValueError(f"num_channels must be 1 or 2, got {num_channels}")
 
             is_multi_src = isinstance(src_tensor, Sequence) and not isinstance(src_tensor, torch.Tensor)
@@ -1442,7 +1486,7 @@ class CcuPipelinedMailbox:
                     raise ValueError("src_tensor sequence must be non-empty")
                 if num_local_slots is None:
                     num_local_slots = len(src_list)
-                elif int(num_local_slots) != len(src_list):
+                elif type(num_local_slots) is bool or int(num_local_slots) != len(src_list):
                     raise ValueError(
                         f"Per-slot src_tensor sequence length ({len(src_list)}) must equal num_local_slots ({num_local_slots})"
                     )
@@ -1451,16 +1495,20 @@ class CcuPipelinedMailbox:
                 if num_local_slots is None:
                     num_local_slots = 1 if num_chunks > 1 else 4
 
+            if type(num_local_slots) is bool or not (1 <= int(num_local_slots) <= max_i32):
+                raise ValueError(f"num_local_slots must be in [1, {max_i32}], got {num_local_slots}")
             if num_chunks > 1 and int(num_local_slots) != 1:
                 raise ValueError("chunked mode uses one logical put per peer, set num_local_slots=1")
             if type(stages_per_launch) is not int or not 1 <= stages_per_launch <= 8:
                 raise ValueError("stages_per_launch must be an integer in [1, 8]")
             if num_chunks > 1 and stages_per_launch != 1:
                 raise ValueError("stages_per_launch > 1 is only supported when num_chunks == 1")
-            if int(spin_timeout_iters) < 1:
-                raise ValueError(f"spin_timeout_iters must be >= 1, got {spin_timeout_iters}")
-            if int(initial_epoch) < 1:
-                raise ValueError(f"initial_epoch must be >= 1, got {initial_epoch}")
+            if type(spin_timeout_iters) is bool or not (1 <= int(spin_timeout_iters) <= max_i64):
+                raise ValueError(f"spin_timeout_iters must be in [1, {max_i64}], got {spin_timeout_iters}")
+            if type(initial_epoch) is bool or not (1 <= int(initial_epoch) <= max_i64):
+                raise ValueError(f"initial_epoch must be in [1, {max_i64}], got {initial_epoch}")
+            if type(num_stages) is bool or not (1 <= int(num_stages) <= max_i32):
+                raise ValueError(f"num_stages must be in [1, {max_i32}], got {num_stages}")
 
             self.num_chunks = num_chunks
             self.chunk_bytes = chunk_bytes
@@ -1472,99 +1520,86 @@ class CcuPipelinedMailbox:
             self.num_stages = int(num_stages)
             self.sync_on_complete = bool(sync_on_complete)
             self.sync_on_start = num_chunks > 1 if sync_on_start is None else bool(sync_on_start)
-            if self.num_local_slots < 1:
-                raise ValueError(f"num_local_slots must be >= 1, got {self.num_local_slots}")
-            if self.num_stages < 1:
-                raise ValueError(f"num_stages must be >= 1, got {self.num_stages}")
             if self.num_stages % self.stages_per_launch != 0:
                 raise ValueError("num_stages must be divisible by stages_per_launch")
-        except (ValueError, TypeError) as exc:
-            if can_collective_err:
-                cfg_cls: type[Exception] = TypeError if isinstance(exc, TypeError) else ValueError
-                cfg_kw: dict[str, object] = {"local_err": str(exc) or cfg_cls.__name__}
-                if "err_cls" in ex_mb_params or has_mb_kw:
-                    cfg_kw["err_cls"] = cfg_cls
-                ctx.exchange_tensor_handles(None, cache=False, **cfg_kw)
-            raise
 
-        self.src_tensors: tuple[torch.Tensor, ...] = src_list
-        self._multi_src = len(self.src_tensors) > 1
-        self.src_tensor = self.src_tensors[0]
-        self.dst_tensor = dst_tensor
+            for s_idx, s_t in enumerate(src_list):
+                _check_mb_tensor(s_t, f"CcuPipelinedMailbox src_tensor[{s_idx}]", writable=False)
+            _check_mb_tensor(dst_tensor, "CcuPipelinedMailbox dst_tensor", writable=True)
 
-        self.n_peers = ctx.n_peers
-        self.num_slices = self.num_local_slots * self.n_peers
-        self._use_gm_peers = self.n_peers > ctx._max_inline_peers
-        self.ready_base_word = compute_ready_base_word(self.num_slices)
-        if num_chunks > 1:
-            self.ctrl_stage_words = compute_chunked_stage_words(self.n_peers)
-        else:
-            self.ctrl_stage_words = self.ready_base_word + max(8, self.num_local_slots + 1) * _READY_STRIDE_WORDS
+            self.src_tensors: tuple[torch.Tensor, ...] = src_list
+            self._multi_src = len(self.src_tensors) > 1
+            self.src_tensor = self.src_tensors[0]
+            self.dst_tensor = dst_tensor
 
-        with torch.inference_mode(False):
-            self.ctrl_tensor = torch.zeros((self.num_stages, self.ctrl_stage_words), dtype=torch.int64,
-                                           device=ctx.device)
-            packed_meta = (self.num_local_slots << 32) | (self.ready_base_word & 0xFFFFFFFF)
-            self.ctrl_tensor[:, _META_CONFIG_WORD] = packed_meta
+            self.n_peers = ctx.n_peers
+            self.num_slices = self.num_local_slots * self.n_peers
+            self._use_gm_peers = self.n_peers > ctx._max_inline_peers
+            self.ready_base_word = compute_ready_base_word(self.num_slices)
+            if self.ready_base_word > 0xFFFFFFFF or self.num_slices > max_i64:
+                raise ValueError(f"Mailbox slice metadata exceeds packed 32/64-bit bounds ({self.num_slices} slices)")
             if num_chunks > 1:
-                self.ctrl_tensor[:, _CHUNK_CONFIG_WORD] = num_chunks
-                self.ctrl_tensor[:, _STEP_CONFIG_WORD] = chunk_bytes or 0
+                self.ctrl_stage_words = compute_chunked_stage_words(self.n_peers)
+            else:
+                self.ctrl_stage_words = self.ready_base_word + max(8, self.num_local_slots + 1) * _READY_STRIDE_WORDS
 
-            ready_lines = num_chunks if num_chunks > 1 else ctx.world_size
-            self.ready_tensor = torch.zeros(
-                (self.num_stages, ready_lines, self.num_local_slots, _READY_STRIDE_WORDS),
-                dtype=torch.int64,
-                device=ctx.device,
-            )
-            # Per-launch peer error ring (rows 0..63), metadata rows (rows 64..66), fixed-offset
-            # sender-indexed cancellation exchange banks (rows 67+), and CCU-owned outgoing ready/error
-            # signal + shadow descriptor scratch rows so mixed-slot/GM/multi-source peers agree on
-            # exchange bank offsets and delayed producers modifying `ctrl_tensor` never corrupt signals.
-            self._err_ring_slots = _ERR_RING_SLOTS
-            pad_slots = max(4, self.num_local_slots)
-            pad_slices = pad_slots * self.n_peers
-            err_sig_rows = 2 * pad_slots
-            shadow_desc_rows = (pad_slices * _DESC_STRIDE_WORDS + _READY_STRIDE_WORDS - 1) // _READY_STRIDE_WORDS
-            src_slot_rows = (2 * pad_slots + _READY_STRIDE_WORDS - 1) // _READY_STRIDE_WORDS
-            exch_bank_stride = (_ERR_RING_SLOTS * _READY_STRIDE_WORDS *
-                                8 if self.stages_per_launch == 1 else _ERR_RING_SLOTS * 8 * 32)
-            exch_rows = (ctx.world_size * exch_bank_stride + _READY_STRIDE_WORDS * 8 - 1) // (_READY_STRIDE_WORDS * 8)
-            self._peer_err_ring = torch.zeros(
-                (self._err_ring_slots + 3 + exch_rows + err_sig_rows + shadow_desc_rows + src_slot_rows,
-                 _READY_STRIDE_WORDS),
-                dtype=torch.int64,
-                device=ctx.device,
-            )
-            self._peer_err_ring[self._err_ring_slots, 0] = -int(initial_epoch)
-            self._peer_err_ring[self._err_ring_slots,
-                                3] = (_EPOCH_MODE_PER_STAGE if epoch_mode == "per_stage" else
-                                      (_EPOCH_MODE_GLOBAL if epoch_mode == "global" else _EPOCH_MODE_AUTO))
-            self._peer_err_ring[self._err_ring_slots, 5] = -int(initial_epoch)
-            self._peer_err_ring[self._err_ring_slots + 2, 0] = self.spin_timeout_iters
-            self._peer_err_ring[self._err_ring_slots + 2, 1] = self.num_local_slots
-            self._peer_err_ring[self._err_ring_slots + 2, 2] = self.num_slices
-            self._peer_err_ring[self._err_ring_slots + 2, 3] = self.num_local_slots * _READY_STRIDE_WORDS * 8
-            self._launch_status_pool = torch.zeros((_LAUNCH_STATUS_POOL_CAP, self.stages_per_launch), dtype=torch.int64,
-                                                   device=ctx.device)
-        self._free_status_slots: list[int] = list(range(_LAUNCH_STATUS_POOL_CAP - 1, -1, -1))
-        self._launch_seq = 0
-        self._stage_status_owners: dict[int, _LaunchStatusRecord] = {}
-        torch.npu.synchronize()
+            with torch.inference_mode(False), torch.no_grad():
+                self.ctrl_tensor = torch.zeros((self.num_stages, self.ctrl_stage_words), dtype=torch.int64,
+                                               device=ctx.device)
+                packed_meta = (self.num_local_slots << 32) | (self.ready_base_word & 0xFFFFFFFF)
+                self.ctrl_tensor[:, _META_CONFIG_WORD] = packed_meta
+                if num_chunks > 1:
+                    self.ctrl_tensor[:, _CHUNK_CONFIG_WORD] = num_chunks
+                    self.ctrl_tensor[:, _STEP_CONFIG_WORD] = chunk_bytes or 0
 
-        eff_sync_start = bool(self.sync_on_start or ctx.n_peers > 0)
-        eff_sync_done = (bool(self.sync_on_complete)
-                         if num_chunks > 1 else bool(self.sync_on_complete or ctx.n_peers > 0))
-        eff_chk_ch = min(self.num_channels, num_chunks) if num_chunks > 1 else 1
-        setup_err: str | None = None
-        setup_err_cls: type[Exception] = RuntimeError
-        self._launch_status_base_ptr = 0
-        self.slot_src_handles: tuple[tuple[int, int], ...] = ()
-        self.src_ptr, self.src_tok = 0, 0
-        self.ctrl_base_ptr, self.ctrl_tok = 0, 0
-        self.ready_base_ptr = 0
-        self._peer_err_base_ptr, self._peer_err_tok = 0, 0
-        self._kernel_handle: int | tuple[int, ...] = 0
-        try:
+                ready_lines = num_chunks if num_chunks > 1 else ctx.world_size
+                self.ready_tensor = torch.zeros(
+                    (self.num_stages, ready_lines, self.num_local_slots, _READY_STRIDE_WORDS),
+                    dtype=torch.int64,
+                    device=ctx.device,
+                )
+                # Per-launch peer error ring (rows 0..63), metadata rows (rows 64..66), fixed-offset
+                # sender-indexed cancellation exchange banks (rows 67+), and CCU-owned outgoing ready/error
+                # signal + shadow descriptor scratch rows so mixed-slot/GM/multi-source peers agree on
+                # exchange bank offsets and delayed producers modifying `ctrl_tensor` never corrupt signals.
+                self._err_ring_slots = _ERR_RING_SLOTS
+                pad_slots = max(4, self.num_local_slots)
+                pad_slices = pad_slots * self.n_peers
+                err_sig_rows = 2 * pad_slots
+                shadow_desc_rows = (pad_slices * _DESC_STRIDE_WORDS + _READY_STRIDE_WORDS - 1) // _READY_STRIDE_WORDS
+                src_slot_rows = (2 * pad_slots + _READY_STRIDE_WORDS - 1) // _READY_STRIDE_WORDS
+                exch_bank_stride = (_ERR_RING_SLOTS * _READY_STRIDE_WORDS *
+                                    8 if self.stages_per_launch == 1 else _ERR_RING_SLOTS * 8 * 32)
+                exch_rows = ((ctx.world_size * exch_bank_stride + _READY_STRIDE_WORDS * 8 - 1) //
+                             (_READY_STRIDE_WORDS * 8))
+                self._peer_err_ring = torch.zeros(
+                    (self._err_ring_slots + 3 + exch_rows + err_sig_rows + shadow_desc_rows + src_slot_rows,
+                     _READY_STRIDE_WORDS),
+                    dtype=torch.int64,
+                    device=ctx.device,
+                )
+                self._peer_err_ring[self._err_ring_slots, 0] = -int(initial_epoch)
+                self._peer_err_ring[self._err_ring_slots,
+                                    3] = (_EPOCH_MODE_PER_STAGE if epoch_mode == "per_stage" else
+                                          (_EPOCH_MODE_GLOBAL if epoch_mode == "global" else _EPOCH_MODE_AUTO))
+                self._peer_err_ring[self._err_ring_slots, 5] = -int(initial_epoch)
+                self._peer_err_ring[self._err_ring_slots + 2, 0] = self.spin_timeout_iters
+                self._peer_err_ring[self._err_ring_slots + 2, 1] = self.num_local_slots
+                self._peer_err_ring[self._err_ring_slots + 2, 2] = self.num_slices
+                self._peer_err_ring[self._err_ring_slots + 2, 3] = self.num_local_slots * _READY_STRIDE_WORDS * 8
+                self._launch_status_pool = torch.zeros((_LAUNCH_STATUS_POOL_CAP, self.stages_per_launch),
+                                                       dtype=torch.int64, device=ctx.device)
+            self._free_status_slots: list[int] = list(range(_LAUNCH_STATUS_POOL_CAP - 1, -1, -1))
+            self._launch_seq = 0
+            self._stage_status_owners: dict[int, _LaunchStatusRecord] = {}
+            torch.npu.synchronize()
+
+            eff_sync_start = bool(self.sync_on_start or ctx.n_peers > 0)
+            eff_sync_done = (bool(self.sync_on_complete)
+                             if num_chunks > 1 else bool(self.sync_on_complete or ctx.n_peers > 0))
+            eff_req_channels = (min(self.num_channels, num_chunks) if num_chunks > 1 else min(
+                self.num_channels, self.num_local_slots))
+
             self._launch_status_base_ptr, _ = ctx.tensor_ptr_and_token(self._launch_status_pool)
             self.slot_src_handles = tuple(ctx.tensor_ptr_and_token(t) for t in self.src_tensors)
             self.src_ptr, self.src_tok = self.slot_src_handles[0]
@@ -1572,49 +1607,15 @@ class CcuPipelinedMailbox:
             self.ready_base_ptr, _ = ctx.tensor_ptr_and_token(self.ready_tensor)
             self._peer_err_base_ptr, self._peer_err_tok = ctx.tensor_ptr_and_token(self._peer_err_ring)
             ctx.tensor_ptr_and_token(self.dst_tensor)
-            if num_chunks > 1:
-                self._kernel_handle = self._register_chunked_kernel(
-                    ctx,
-                    num_chunks,
-                    eff_sync_start,
-                    self.sync_on_complete,
-                    eff_chk_ch,
-                    0,
-                    track_peer_status=True,
-                    use_gm_peers=self._use_gm_peers,
-                    force_split=_force_split,
-                    split_tile_peers=_split_tile_peers,
-                )
-            else:
-                eff_ord_ch = min(self.num_channels, self.num_local_slots)
-                use_rt_slots = (not self._multi_src and eff_ord_ch == 1 and self.stages_per_launch == 1
-                                and self.publish_ready and not _force_split and self.ready_base_word == 72
-                                and self.ctrl_stage_words == 136 and not self._use_gm_peers and self.n_peers <= 8)
-                self._kernel_handle = self._register_sidecar_kernel(
-                    ctx,
-                    0 if use_rt_slots else self.num_local_slots,
-                    self.ready_base_word,
-                    self.ctrl_stage_words,
-                    eff_sync_start,
-                    eff_sync_done,
-                    eff_ord_ch,
-                    self.publish_ready,
-                    self.stages_per_launch,
-                    self._use_gm_peers,
-                    self._multi_src,
-                    0,
-                    track_peer_status=True,
-                    force_split=_force_split,
-                    split_tile_peers=_split_tile_peers,
-                )
         except Exception as exc:
             setup_err = str(exc) or type(exc).__name__
             setup_err_cls = (TypeError if isinstance(exc, TypeError) else
-                             (RuntimeError if isinstance(exc, RuntimeError) else ValueError))
+                             (ValueError if isinstance(exc, (ValueError, OverflowError)) else RuntimeError))
+            if not can_collective_err:
+                if isinstance(exc, OverflowError):
+                    raise ValueError(setup_err) from exc
+                raise
 
-        # Force collective exchange during setup (propagating any local source/control/program
-        # registration failure and agreeing on protocol + ready-slot layout on the first gather)
-        # so asymmetrically failing or mismatched mailbox configurations never deadlock peers.
         mb_meta = (
             "ccu_mailbox",
             int(self.num_chunks),
@@ -1624,7 +1625,7 @@ class CcuPipelinedMailbox:
             int(self.num_stages) if (self.publish_ready and self.num_chunks == 1) else 0,
             eff_sync_start,
             eff_sync_done,
-            int(eff_chk_ch),
+            int(eff_req_channels),
         )
         if "local_err" in ex_mb_params or has_mb_kw:
             dst_kw: dict[str, object] = {"local_err": setup_err}
@@ -1642,8 +1643,66 @@ class CcuPipelinedMailbox:
                 raise setup_err_cls(setup_err)
             self.peer_dst_handles = ctx.exchange_tensor_handles(self.dst_tensor, cache=False)
         self.peer_ready_handles = (ctx.exchange_tensor_handles(self.ready_tensor, cache=False)
-                                   if num_chunks == 1 else [])
-        self.peer_err_handles = ctx.exchange_tensor_handles(self._peer_err_ring, cache=False)
+                                   if self.num_chunks == 1 else [])
+
+        # Stage 2: All ranks have validated tokens and agreed on `eff_req_channels`, so secondary UBC
+        # channel acquisition (`HcclChannelAcquire`) executes symmetrically across all peers; any channel
+        # or CCU program registration failure is propagated collectively on the final error-ring exchange.
+        reg_err: str | None = None
+        reg_err_cls: type[Exception] = RuntimeError
+        try:
+            if self.num_chunks > 1:
+                self._kernel_handle = self._register_chunked_kernel(
+                    ctx,
+                    self.num_chunks,
+                    eff_sync_start,
+                    self.sync_on_complete,
+                    eff_req_channels,
+                    0,
+                    track_peer_status=True,
+                    use_gm_peers=self._use_gm_peers,
+                    force_split=_force_split,
+                    split_tile_peers=_split_tile_peers,
+                )
+            else:
+                use_rt_slots = (not self._multi_src and eff_req_channels == 1 and self.stages_per_launch == 1
+                                and self.publish_ready and not _force_split and self.ready_base_word == 72
+                                and self.ctrl_stage_words == 136 and not self._use_gm_peers and self.n_peers <= 8)
+                self._kernel_handle = self._register_sidecar_kernel(
+                    ctx,
+                    0 if use_rt_slots else self.num_local_slots,
+                    self.ready_base_word,
+                    self.ctrl_stage_words,
+                    eff_sync_start,
+                    eff_sync_done,
+                    eff_req_channels,
+                    self.publish_ready,
+                    self.stages_per_launch,
+                    self._use_gm_peers,
+                    self._multi_src,
+                    0,
+                    track_peer_status=True,
+                    force_split=_force_split,
+                    split_tile_peers=_split_tile_peers,
+                )
+        except Exception as exc:
+            reg_err = str(exc) or type(exc).__name__
+            reg_err_cls = (TypeError if isinstance(exc, TypeError) else
+                           (ValueError if isinstance(exc, ValueError) else RuntimeError))
+
+        if "local_err" in ex_mb_params or has_mb_kw:
+            err_ring_kw: dict[str, object] = {"local_err": reg_err}
+            if "err_cls" in ex_mb_params or has_mb_kw:
+                err_ring_kw["err_cls"] = reg_err_cls
+            self.peer_err_handles = ctx.exchange_tensor_handles(
+                self._peer_err_ring if reg_err is None else None,
+                cache=False,
+                **err_ring_kw,
+            )
+        else:
+            if reg_err is not None:
+                raise reg_err_cls(reg_err)
+            self.peer_err_handles = ctx.exchange_tensor_handles(self._peer_err_ring, cache=False)
 
         with torch.inference_mode(False):
             err_rows: list[list[int]] = []

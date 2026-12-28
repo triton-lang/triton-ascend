@@ -750,19 +750,26 @@ class CcuContext:
         shape: tuple[int, ...],
         dtype: torch.dtype,
     ) -> torch.Tensor:
-        """Return a persistent local workspace tensor guarded against cross-stream read/write races."""
+        """Return a persistent detached local workspace tensor guarded against cross-stream read/write races."""
         key = (tag, tuple(int(s) for s in shape), dtype, self.device_index)
         caller_stream = torch.npu.current_stream()
         caller_ptr = int(caller_stream.npu_stream)
         buf = self._workspaces.get(key)
         is_inf_buf = bool(buf is not None and callable(getattr(buf, "is_inference", None)) and buf.is_inference())
         if buf is None or (is_inf_buf and not torch.is_inference_mode_enabled()):
-            with torch.inference_mode(False):
+            with torch.inference_mode(False), torch.no_grad():
                 buf = torch.empty(shape, dtype=dtype, device=self.device)
             setattr(buf, "_ccu_ws_event", torch.npu.Event())
             setattr(buf, "_ccu_ws_last_stream", 0)
             self._workspaces[key] = buf
         else:
+            if bool(getattr(buf, "requires_grad", False)) and callable(getattr(buf, "detach", None)):
+                ws_ev_old = getattr(buf, "_ccu_ws_event", None)
+                last_s_old = int(getattr(buf, "_ccu_ws_last_stream", 0) or 0)
+                buf = buf.detach()
+                setattr(buf, "_ccu_ws_event", ws_ev_old)
+                setattr(buf, "_ccu_ws_last_stream", last_s_old)
+                self._workspaces[key] = buf
             last_stream = int(getattr(buf, "_ccu_ws_last_stream", 0) or 0)
             ws_ev = getattr(buf, "_ccu_ws_event", None)
             if ws_ev is not None and last_stream != 0 and last_stream != caller_ptr:

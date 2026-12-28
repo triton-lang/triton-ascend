@@ -394,16 +394,17 @@ class CcuContext:
         self._gm_arg_copy_events: list[Any] = []
         self._gm_arg_slot_busy: list[bool] = []
         if self._use_gm_peer_args:
-            self._gm_peer_arg_buf = torch.empty(
-                (self._gm_arg_ring_size, self.n_peers * 4),
-                dtype=torch.int64,
-                device=self.device,
-            )
-            self._host_peer_arg_buf = torch.empty(
-                (self._gm_arg_ring_size, self.n_peers * 4),
-                dtype=torch.int64,
-                pin_memory=True,
-            )
+            with torch.inference_mode(False):
+                self._gm_peer_arg_buf = torch.empty(
+                    (self._gm_arg_ring_size, self.n_peers * 4),
+                    dtype=torch.int64,
+                    device=self.device,
+                )
+                self._host_peer_arg_buf = torch.empty(
+                    (self._gm_arg_ring_size, self.n_peers * 4),
+                    dtype=torch.int64,
+                    pin_memory=True,
+                )
             self._gm_arg_copy_events = [torch.npu.Event() for _ in range(self._gm_arg_ring_size)]
             self._gm_arg_slot_busy = [False] * self._gm_arg_ring_size
 

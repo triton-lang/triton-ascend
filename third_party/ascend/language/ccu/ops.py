@@ -390,6 +390,9 @@ def _matmul_reduce_scatter_impl(
             rs_err, rs_cls = _validate_writable_dst_tensor(rs_output, "matmul_reduce_scatter rs_output")
             if rs_err is not None:
                 local_err, err_cls_mm = rs_err, rs_cls
+            elif (_tensors_byte_overlap(rs_output, x) or _tensors_byte_overlap(rs_output, x_c)
+                  or _tensors_byte_overlap(rs_output, weight)):
+                local_err, err_cls_mm = "matmul_reduce_scatter rs_output must not overlap GEMM inputs", RuntimeError
             elif gemm_buffer is not None and _tensors_byte_overlap(rs_output, gemm_buffer):
                 rs_shard_b = (m_total // w) * n * x_c.element_size()
                 if int(rs_output.data_ptr()) != int(gemm_buffer.data_ptr()) + rank * rs_shard_b:
@@ -581,25 +584,31 @@ if _HAS_TORCH_CUSTOM_OP:
     @torch.library.custom_op("triton_ccu::all_gather", mutates_args=())
     def _torch_op_all_gather(x: torch.Tensor, world_size: int) -> torch.Tensor:
         ctx = CcuContext.get(None)
-        _validate_custom_op_world_size(world_size, ctx, sync_tensor=x, defer_collective=True)
+        dim_err = "all_gather expects a >=1D tensor" if x.ndim < 1 else None
+        _validate_custom_op_world_size(world_size, ctx, extra_err=dim_err, sync_tensor=x, defer_collective=True)
         return _all_gather_impl(x, group=None, _prevalidated=True)
 
     @_torch_op_all_gather.register_fake
     def _(x: torch.Tensor, world_size: int) -> torch.Tensor:
         w = _validate_custom_op_world_size(world_size)
+        if x.ndim < 1:
+            raise ValueError("all_gather expects a >=1D tensor")
         return x.new_empty((w * x.shape[0], *x.shape[1:]))
 
     @torch.library.custom_op("triton_ccu::reduce_scatter", mutates_args=())
     def _torch_op_reduce_scatter(x: torch.Tensor, world_size: int) -> torch.Tensor:
         ctx = CcuContext.get(None)
-        shape_err = (f"input.shape[0] ({x.shape[0]}) must be divisible by world_size ({ctx.world_size})" if x.shape[0] %
-                     ctx.world_size != 0 else None)
+        shape_err = ("reduce_scatter expects a >=1D tensor" if x.ndim < 1 else (
+            f"input.shape[0] ({x.shape[0]}) must be divisible by world_size ({ctx.world_size})" if x.shape[0] %
+            ctx.world_size != 0 else None))
         _validate_custom_op_world_size(world_size, ctx, extra_err=shape_err, sync_tensor=x, defer_collective=True)
         return _reduce_scatter_impl(x, group=None, _prevalidated=True)
 
     @_torch_op_reduce_scatter.register_fake
     def _(x: torch.Tensor, world_size: int) -> torch.Tensor:
         w = _validate_custom_op_world_size(world_size)
+        if x.ndim < 1:
+            raise ValueError("reduce_scatter expects a >=1D tensor")
         if x.shape[0] % w != 0:
             raise ValueError(f"input.shape[0] ({x.shape[0]}) must be divisible by world_size ({w})")
         return x.new_empty((x.shape[0] // w, *x.shape[1:]))
@@ -627,6 +636,8 @@ if _HAS_TORCH_CUSTOM_OP:
             elif w_arg != ctx.world_size:
                 ws_err = (f"torch.ops.triton_ccu world_size argument ({w_arg}) does not match active "
                           f"ProcessGroup world_size ({ctx.world_size})")
+            elif x.ndim < 1:
+                ws_err = "all_to_all expects a >=1D tensor"
             elif x.shape[0] % ctx.world_size != 0:
                 ws_err = f"input.shape[0] ({x.shape[0]}) must be divisible by world_size ({ctx.world_size})"
         return _all_to_all_impl(x, group=None, _prevalidated=True, _injected_err=ws_err)
@@ -634,6 +645,8 @@ if _HAS_TORCH_CUSTOM_OP:
     @_torch_op_all_to_all.register_fake
     def _(x: torch.Tensor, world_size: int) -> torch.Tensor:
         w = _validate_custom_op_world_size(world_size)
+        if x.ndim < 1:
+            raise ValueError("all_to_all expects a >=1D tensor")
         if x.shape[0] % w != 0:
             raise ValueError(f"input.shape[0] ({x.shape[0]}) must be divisible by world_size ({w})")
         return x.new_empty(x.shape)
@@ -647,6 +660,9 @@ if _HAS_TORCH_CUSTOM_OP:
     @_torch_op_allgather_matmul.register_fake
     def _(x_local: torch.Tensor, weight: torch.Tensor, world_size: int) -> torch.Tensor:
         w = _validate_custom_op_world_size(world_size)
+        if x_local.ndim != 2 or weight.ndim != 2:
+            raise ValueError(
+                f"allgather_matmul expects 2D tensors, got {tuple(x_local.shape)} and {tuple(weight.shape)}")
         return x_local.new_empty((w * x_local.shape[0], weight.shape[1]))
 
     @torch.library.custom_op("triton_ccu::matmul_reduce_scatter", mutates_args=())
@@ -686,6 +702,9 @@ if _HAS_TORCH_CUSTOM_OP:
         num_chunks: int = 0,
     ) -> torch.Tensor:
         w = _validate_custom_op_world_size(world_size)
+        if x.ndim != 2 or weight.ndim != 2:
+            raise ValueError(
+                f"matmul_reduce_scatter expects 2D tensors, got {tuple(x.shape)} and {tuple(weight.shape)}")
         if x.shape[0] % w != 0:
             raise ValueError(f"input.shape[0] ({x.shape[0]}) must be divisible by world_size ({w})")
         return x.new_empty((x.shape[0] // w, weight.shape[1]))
@@ -738,8 +757,14 @@ def all_to_all_v_gm(
 ) -> torch.Tensor:
     """Functional zero-D2H dynamic MoE ``AllToAll-V`` reading ``[3, world_size]`` byte descriptors from NPU GM."""
     x = input if input.is_contiguous() else input.contiguous()
-    out = torch.empty((int(output_rows), *x.shape[1:]), dtype=x.dtype, device=x.device)
-    ccu_all_to_all_v_gm(out, x, gm_descriptor, group=group, async_op=False, include_self=True)
+    rows_i = int(output_rows)
+    inj_err: str | None = None
+    if x.ndim < 1:
+        inj_err = "all_to_all_v_gm expects a >=1D tensor"
+    elif rows_i < 0:
+        inj_err = f"output_rows must be non-negative, got {rows_i}"
+    out = torch.empty((max(0, rows_i), *x.shape[1:]), dtype=x.dtype, device=x.device)
+    ccu_all_to_all_v_gm(out, x, gm_descriptor, group=group, async_op=False, include_self=True, _injected_err=inj_err)
     return out
 
 

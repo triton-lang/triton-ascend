@@ -35,8 +35,38 @@ import triton.language as tl
 from .context import CcuContext, CcuWork
 
 
-def data_ptr_neq(out: torch.Tensor, inp: torch.Tensor, out_row: int, in_row: int) -> bool:
+def data_ptr_neq(out: torch.Tensor, inp: torch.Tensor, out_row: int, in_row: int, row_bytes: int = 0) -> bool:
+    if row_bytes > 0:
+        return int(out.data_ptr()) + out_row * row_bytes != int(inp.data_ptr()) + in_row * row_bytes
     return not (int(out.data_ptr()) == int(inp.data_ptr()) and out_row == in_row)
+
+
+def _check_inplace_autograd_copy_safe(tensor: torch.Tensor, label: str) -> str | None:
+    """Return an error string if an ATen in-place view/tensor ``copy_`` on ``tensor`` would raise under autograd."""
+    if not (torch.is_grad_enabled() and bool(getattr(tensor, "requires_grad", False))):
+        return None
+    is_leaf = bool(getattr(tensor, "is_leaf", False))
+    base = getattr(tensor, "_base", None)
+    base_leaf_grad = bool(base is not None and getattr(base, "is_leaf", False)
+                          and getattr(base, "requires_grad", False))
+    if is_leaf or base_leaf_grad:
+        return f"{label} cannot perform in-place copy into a leaf Variable (or view of a leaf Variable) that requires_grad"
+    return None
+
+
+def _prewarm_cached_kernel(ctx: CcuContext, prop_name: str, builder_name: str, launcher_name: str) -> None:
+    """Eagerly resolve a lazy ``@cached_property`` CCU kernel before collective agreement when backed by ``ctx``."""
+    inst_dict = getattr(ctx, "__dict__", None)
+    if isinstance(inst_dict, dict):
+        if prop_name in inst_dict:
+            return
+        if builder_name in inst_dict:
+            getattr(ctx, prop_name)
+            return
+        if launcher_name in inst_dict:
+            return
+    if hasattr(ctx, builder_name) and (hasattr(ctx, "ext") or hasattr(ctx, "_use_gm_peer_args")):
+        getattr(ctx, prop_name)
 
 
 def _validate_writable_dst_tensor(tensor: torch.Tensor, label: str) -> tuple[str | None, type[Exception]]:
@@ -87,7 +117,8 @@ def _tensors_byte_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
 
 def _flat_u8_view(tensor: torch.Tensor) -> torch.Tensor:
     """Return a 1-D ``torch.uint8`` view of a contiguous non-empty tensor, canonicalizing singleton strides."""
-    flat = tensor.view(-1)
+    base = tensor.detach() if hasattr(tensor, "detach") else tensor
+    flat = base.view(-1)
     if flat.stride(-1) != 1:
         flat = flat.as_strided((flat.numel(), ), (1, ))
     return flat.view(torch.uint8)
@@ -197,13 +228,26 @@ def ccu_all_to_all_single(
                     local_err = (f"Split sums ({sum(in_splits)}, {sum(out_splits)}) exceed tensor dim 0 "
                                  f"({input.shape[0]}, {output.shape[0]})")
 
+    local_rows = in_splits[rank]
+    in_row_start = sum(in_splits[:rank])
+    local_out_row_off = sum(out_splits[:rank])
+    need_self_copy = bool(local_err is None and include_self and local_rows > 0 and row_bytes > 0
+                          and data_ptr_neq(output, input, local_out_row_off, in_row_start, row_bytes))
+    if local_err is None and need_self_copy:
+        ag_copy_err = _check_inplace_autograd_copy_safe(output, "ccu_all_to_all_single output")
+        if ag_copy_err is not None:
+            local_err, err_cls = ag_copy_err, RuntimeError
+
     src_tensor_a2a = input
+    did_src_clone = False
     src_handle: tuple[int, int] | None = None
     if local_err is None:
         try:
+            _prewarm_cached_kernel(ctx, "_k_p2p_multi", "_build_p2p_multi_kernel", "launch_p2p_multi")
             if _tensors_byte_overlap(output, input):
                 src_tensor_a2a = input.clone()
                 src_tensor_a2a.record_stream(ctx.ccu_stream)
+                did_src_clone = True
             src_handle = ctx.tensor_ptr_and_token(src_tensor_a2a)
             ctx.tensor_ptr_and_token(output)
         except Exception as exc:
@@ -265,7 +309,6 @@ def ccu_all_to_all_single(
         in_byte_offs.append(acc * row_bytes)
         acc += s
     send_nbytes = [s * row_bytes for s in in_splits]
-    local_out_row_off = sum(out_splits[:rank])
 
     if src_handle is None:
         raise RuntimeError("ccu_all_to_all_single missing prepared source handle")
@@ -282,10 +325,7 @@ def ccu_all_to_all_single(
     on_ccu_stream = caller_stream.npu_stream == ctx.ccu_stream.npu_stream
 
     did_aten_copy = False
-    local_rows = in_splits[rank]
-    in_row_start = sum(in_splits[:rank])
-    if include_self and local_rows > 0 and row_bytes > 0 and data_ptr_neq(output, src_tensor_a2a, local_out_row_off,
-                                                                          in_row_start):
+    if need_self_copy:
         output[local_out_row_off:local_out_row_off + local_rows].copy_(src_tensor_a2a[in_row_start:in_row_start +
                                                                                       local_rows])
         did_aten_copy = True
@@ -301,7 +341,12 @@ def ccu_all_to_all_single(
             peer_out_tok,
             send_nbytes[peer],
         ))
-    ctx.launch_p2p_multi(bool(pre_sync), in_tok, peer_quads, flush_host_queue=(not on_ccu_stream or did_aten_copy))
+    ctx.launch_p2p_multi(
+        bool(pre_sync),
+        in_tok,
+        peer_quads,
+        flush_host_queue=(not on_ccu_stream or did_aten_copy or did_src_clone),
+    )
     return ctx.record_completion(caller_stream, async_op)
 
 
@@ -314,6 +359,7 @@ def ccu_all_to_all_v_gm(
     cache_handles: bool = True,
     *,
     include_self: bool = True,
+    _injected_err: str | None = None,
 ) -> CcuWork | None:
     """Zero-D2H dynamic MoE ``AllToAllv`` reading byte offsets/lengths directly from NPU GM.
 
@@ -327,13 +373,21 @@ def ccu_all_to_all_v_gm(
     without any D2H host synchronization so both destination-passing and functional callers
     receive complete outputs matching ``dist.all_to_all_single``.
     """
-    local_err: str | None = None
+    local_err: str | None = _injected_err
     err_cls_gm_pre: type[Exception] = ValueError
-    dst_gm_err, dst_gm_cls = _validate_writable_dst_tensor(output, "ccu_all_to_all_v_gm output")
-    if dst_gm_err is not None:
-        local_err, err_cls_gm_pre = dst_gm_err, dst_gm_cls
-    elif not input.is_contiguous() or not gm_descriptor.is_contiguous():
-        local_err = "ccu_all_to_all_v_gm requires contiguous tensors"
+    if local_err is None:
+        dst_gm_err, dst_gm_cls = _validate_writable_dst_tensor(output, "ccu_all_to_all_v_gm output")
+        if dst_gm_err is not None:
+            local_err, err_cls_gm_pre = dst_gm_err, dst_gm_cls
+        elif not input.is_contiguous() or not gm_descriptor.is_contiguous():
+            local_err = "ccu_all_to_all_v_gm requires contiguous tensors"
+        elif input.dtype != output.dtype:
+            local_err = f"dtype mismatch: {input.dtype} vs {output.dtype}"
+            err_cls_gm_pre = TypeError
+        elif input.ndim < 1 or output.ndim < 1 or input.ndim != output.ndim or tuple(input.shape[1:]) != tuple(
+                output.shape[1:]):
+            local_err = (f"ccu_all_to_all_v_gm requires >=1D tensors with matching trailing dimensions, got "
+                         f"{tuple(input.shape)} vs {tuple(output.shape)}")
     if local_err is not None and not dist.is_initialized():
         raise err_cls_gm_pre(local_err)
     ctx = CcuContext.get(group)
@@ -342,23 +396,28 @@ def ccu_all_to_all_v_gm(
     if local_err is None and (gm_descriptor.dtype not in (torch.int64, torch.uint64) or gm_descriptor.numel() < 3 * w):
         local_err = f"gm_descriptor must be int64 with >= {3 * w} elements"
     src_tensor = input
+    desc_tensor = gm_descriptor
     src_handle_gm: tuple[int, int] | None = None
     desc_ptr = 0
     out_nbytes = 0
     in_nbytes = 0
     if local_err is None:
         try:
-            out_ptr = int(output.data_ptr())
+            _prewarm_cached_kernel(ctx, "_k_gm_a2av", "_build_gm_desc_a2av_kernel", "launch_gm_a2av")
             out_nbytes = int(output.numel() * output.element_size())
-            raw_in_ptr = int(input.data_ptr())
             in_nbytes = int(input.numel() * input.element_size())
-            if in_nbytes > 0 and out_nbytes > 0 and raw_in_ptr < out_ptr + out_nbytes and out_ptr < raw_in_ptr + in_nbytes:
+            if _tensors_byte_overlap(output, input):
                 # Snapshot overlapping input and register the actual snapshot before collective agreement
                 # so neither shifted self-overlaps, outgoing peer shards, nor clone-token failures strand peers.
                 src_tensor = input.clone()
                 src_tensor.record_stream(ctx.ccu_stream)
+            if _tensors_byte_overlap(output, gm_descriptor):
+                # Snapshot overlapping GM descriptor before collective agreement so neither the on-device
+                # self-copy kernel nor incoming peer CCU writes into `output` can overwrite `gm_descriptor`.
+                desc_tensor = gm_descriptor.clone()
+                desc_tensor.record_stream(ctx.ccu_stream)
             src_handle_gm = ctx.tensor_ptr_and_token(src_tensor)
-            desc_ptr, _ = ctx.tensor_ptr_and_token(gm_descriptor)
+            desc_ptr, _ = ctx.tensor_ptr_and_token(desc_tensor)
         except Exception as exc:
             local_err = str(exc) or type(exc).__name__
             err_cls_gm = (TypeError if isinstance(exc, TypeError) else
@@ -389,7 +448,7 @@ def ccu_all_to_all_v_gm(
         _gm_a2av_self_copy_kernel[(8, )](
             out_u8,
             in_u8,
-            gm_descriptor.view(-1),
+            desc_tensor.view(-1),
             out_nbytes,
             in_nbytes,
             SAME_BUF=same_buf,
@@ -440,9 +499,15 @@ def ccu_all_gather_into_tensor(
         if int(input.data_ptr()) != int(output.data_ptr()) + rank * shard_bytes:
             local_err = "ccu_all_gather_into_tensor output partially overlaps input outside rank's own shard"
             err_cls = RuntimeError
+    if local_err is None and include_self and shard_bytes > 0 and int(output.data_ptr()) + rank * shard_bytes != int(
+            input.data_ptr()):
+        ag_self_err = _check_inplace_autograd_copy_safe(output, "ccu_all_gather_into_tensor output")
+        if ag_self_err is not None:
+            local_err, err_cls = ag_self_err, RuntimeError
     src_handle_ag: tuple[int, int] | None = None
     if local_err is None:
         try:
+            _prewarm_cached_kernel(ctx, "_k_p2p_multi", "_build_p2p_multi_kernel", "launch_p2p_multi")
             src_handle_ag = ctx.tensor_ptr_and_token(input)
         except Exception as exc:
             local_err = str(exc) or type(exc).__name__
@@ -481,7 +546,12 @@ def ccu_all_gather_into_tensor(
     for peer in ctx.ordered_peers:
         peer_out_ptr, peer_out_tok = out_handles[peer]
         peer_quads.extend((in_ptr, peer_out_ptr + dst_off, peer_out_tok, shard_bytes))
-    ctx.launch_p2p_multi(bool(pre_sync), in_tok, peer_quads, flush_host_queue=(not on_ccu_stream or did_aten_copy))
+    ctx.launch_p2p_multi(
+        bool(pre_sync),
+        in_tok,
+        peer_quads,
+        flush_host_queue=(not on_ccu_stream or did_aten_copy or did_src_clone),
+    )
     return ctx.record_completion(caller_stream, async_op)
 
 
@@ -510,9 +580,10 @@ def ccu_reduce_scatter_tensor(
     if local_err is None:
         try:
             kernel, _ = ctx.write_reduce_kernel_for_dtype(input.dtype)
-        except TypeError as exc:
-            local_err = str(exc)
-            err_cls = TypeError
+        except Exception as exc:
+            local_err = str(exc) or type(exc).__name__
+            err_cls = (TypeError if isinstance(exc, TypeError) else
+                       (RuntimeError if isinstance(exc, RuntimeError) else ValueError))
     w = ctx.world_size
     rank = ctx.rank
     if local_err is None and input.numel() != output.numel() * w:
@@ -525,6 +596,10 @@ def ccu_reduce_scatter_tensor(
         if int(output.data_ptr()) != int(input.data_ptr()) + rank * shard_bytes:
             local_err = "ccu_reduce_scatter_tensor output partially overlaps input outside rank's own shard"
             err_cls = RuntimeError
+    if local_err is None and shard_bytes > 0 and int(output.data_ptr()) != int(input.data_ptr()) + rank * shard_bytes:
+        rs_self_err = _check_inplace_autograd_copy_safe(output, "ccu_reduce_scatter_tensor output")
+        if rs_self_err is not None:
+            local_err, err_cls = rs_self_err, RuntimeError
     src_handle_rs: tuple[int, int] | None = None
     if local_err is None:
         try:
@@ -594,9 +669,10 @@ def ccu_all_to_all_reduce(
     if local_err is None:
         try:
             kernel, _ = ctx.write_reduce_kernel_for_dtype(output.dtype)
-        except TypeError as exc:
-            local_err = str(exc)
-            err_cls = TypeError
+        except Exception as exc:
+            local_err = str(exc) or type(exc).__name__
+            err_cls = (TypeError if isinstance(exc, TypeError) else
+                       (RuntimeError if isinstance(exc, RuntimeError) else ValueError))
     w = ctx.world_size
     rank = ctx.rank
     if local_err is None and (peer_inputs.ndim < 1 or peer_inputs.shape[0] != w
@@ -610,6 +686,11 @@ def ccu_all_to_all_reduce(
         if not initialize_from_self or int(output.data_ptr()) != int(peer_inputs[rank].data_ptr()):
             local_err = "ccu_all_to_all_reduce output overlaps peer_inputs outside rank's own shard"
             err_cls = RuntimeError
+    if local_err is None and initialize_from_self and nbytes > 0 and int(output.data_ptr()) != int(
+            peer_inputs[rank].data_ptr()):
+        a2ar_self_err = _check_inplace_autograd_copy_safe(output, "ccu_all_to_all_reduce output")
+        if a2ar_self_err is not None:
+            local_err, err_cls = a2ar_self_err, RuntimeError
     src_handle_ar: tuple[int, int] | None = None
     if local_err is None:
         try:
@@ -676,10 +757,15 @@ def ccu_all_reduce(
     w = ctx.world_size
     rank = ctx.rank
     numel = int(input.numel())
+    if local_err is None and numel > 0:
+        ar_self_err = _check_inplace_autograd_copy_safe(output, "ccu_all_reduce output")
+        if ar_self_err is not None:
+            local_err, err_cls = ar_self_err, RuntimeError
     if local_err is None:
         try:
             ctx.write_reduce_kernel_for_dtype(input.dtype)
             if numel > 0:
+                _prewarm_cached_kernel(ctx, "_k_p2p_multi", "_build_p2p_multi_kernel", "launch_p2p_multi")
                 if _tensors_byte_overlap(output, input) and int(output.data_ptr()) != int(input.data_ptr()):
                     local_err = "ccu_all_reduce output partially overlaps input"
                     err_cls = RuntimeError

@@ -964,6 +964,7 @@ def test_ccu_program_builder_and_mailbox_layout():
             ccu.CcuPipelinedMailbox._register_chunked_kernel(rp_ctx, 2, True, True, 1, 2, track_peer_status=True)
         for ep_test in (511, 512, 100_000):
             m_ep = {500_000 + mb_mod._ERR_GEN_BYTE_OFF: (-1) & mask64, 600_000: 800_000, 600_008: 7}
+            m_ep[100_000 + 1 * 8] = ep_test
             m_ep[100_000 + 2 * 8] = (-ep_test) & mask64  # commit() -epoch hint
             m_ep[100_000 + 5 * 8] = 4
             m_ep[100_000 + 72 * 8] = ep_test
@@ -985,8 +986,9 @@ def test_ccu_program_builder_and_mailbox_layout():
             _run_ccu_ops(rp_ctx.ext.ops, k_a, m_st)
             assert m_st[700_000] == 2
         m_st[100_000 + 10 * 8] = 16
-        m_st[100_000 + 11 * 8] = 16 if chk_n > 1 else 0
+        m_st[100_000 + 11 * 8] = 16 if chk_n > 1 else 1
         m_st[100_000 + 72 * 8] = 1
+        m_st[100_000 + 1 * 8] = 1
         m_st[100_000] = 1
         k_a0 = ([100_000, 200_000, 1, 2, 300_000, 3, 400_000, 4]
                 if chk_n == 1 else [100_000, 200_000, 1, 400_000, 300_000, 3])
@@ -1018,6 +1020,7 @@ def test_ccu_program_builder_and_mailbox_layout():
         else:
             ccu.CcuPipelinedMailbox._register_chunked_kernel(r5_mctx, 2, True, True, 1, 2, track_peer_status=True)
         m_nh = {500_000 + mb_mod._ERR_GEN_BYTE_OFF: (-1) & mask64, 600_000: 800_000, 600_008: 7}
+        m_nh[100_000 + 1 * 8] = 16386
         m_nh[100_000 + 5 * 8] = 3
         m_nh[100_000 + 72 * 8] = 16386
         m_nh[100_000] = 1  # hint=0 (README low-level wakeup without ctrl[2] hint)
@@ -1031,8 +1034,11 @@ def test_ccu_program_builder_and_mailbox_layout():
         _run_ccu_ops(r5_mctx.ext.ops, ka_nh[:-3] + [0, 32 * 64, 700_000], m_gap)
         assert mb_mod._u64_to_i64(m_gap[400_000]) == -1
         m_gap[100_000 + 10 * 8] = 16
-        m_gap[100_000 + 11 * 8] = 16 if chk_r5 > 1 else 0
+        m_gap[100_000 + 11 * 8] = 16 if chk_r5 > 1 else 16386
+        if chk_r5 > 1:
+            m_gap[100_000 + 80 * 8] = 16386
         m_gap[100_000 + 72 * 8] = 16386
+        m_gap[100_000 + 1 * 8] = 16386
         m_gap[100_000 + 2 * 8] = (-16386) & mask64
         m_gap[100_000] = 1
         _run_ccu_ops(r5_mctx.ext.ops, ka_nh[:-3] + [64, 33 * 64, 700_000], m_gap)
@@ -1040,8 +1046,11 @@ def test_ccu_program_builder_and_mailbox_layout():
         _run_ccu_ops(r5_mctx.ext.ops, ka_nh[:-3] + [128, 34 * 64, 700_000], m_gap)
         assert mb_mod._u64_to_i64(m_gap[400_000]) == -16387
         m_gap[100_000 + 10 * 8] = 16
-        m_gap[100_000 + 11 * 8] = 16 if chk_r5 > 1 else 0
+        m_gap[100_000 + 11 * 8] = 16 if chk_r5 > 1 else 1
+        if chk_r5 > 1:
+            m_gap[100_000 + 80 * 8] = 1
         m_gap[100_000 + 72 * 8] = 1
+        m_gap[100_000 + 1 * 8] = 1
         m_gap[100_000 + 2 * 8] = (-1) & mask64
         m_gap[100_000] = 1
         w_gap = _run_ccu_ops(r5_mctx.ext.ops, ka_nh[:-3] + [192, 35 * 64, 700_000], m_gap)
@@ -1062,6 +1071,7 @@ def test_ccu_program_builder_and_mailbox_layout():
         m_ms2[d_off + 16] = sz_s
         m_ms2[d_off + 24] = ep_s  # generation-stamped by commit(ctrl, epoch) / put(..., epoch=epoch)
         m_ms2[100_000 + 72 * 8] = m_ms2[100_000 + 80 * 8] = ep_s
+        m_ms2[100_000 + 1 * 8] = ep_s
         m_ms2[100_000 + 2 * 8] = (-ep_s) & mask64
         m_ms2[100_000] = 1
     w_ms2 = _run_ccu_ops(ms2_ctx.ext.ops, ka_ms2[:-3] + [64, 33 * 64, 700_000], m_ms2)
@@ -1147,6 +1157,7 @@ def test_ccu_program_builder_and_mailbox_layout():
 
         def _r6_commit(mem_d: dict[int, int], ep_v: int) -> None:
             mem_d[100_000 + 72 * 8] = ep_v
+            mem_d[100_000 + 1 * 8] = ep_v
             mem_d[100_000 + 2 * 8] = (-ep_v) & mask64
             mem_d[100_000] = 1
 
@@ -2961,6 +2972,7 @@ def test_ccu_program_builder_and_mailbox_layout():
         for s_ix in range(sl_rt):
             assert mem_rts0[400_000 + s_ix * 64] == 1
     _check_per_stream_queue_launch_flush()
+    _check_round16_regressions()
     init_get_15 = vars(ctx_mod.CcuContext)["get"]
     alloc_bar_15 = threading.Barrier(2, timeout=3)
     first_alloc_15 = threading.Event()
@@ -3019,6 +3031,13 @@ def test_ccu_torch_custom_ops_meta_shapes():
         torch.ops.triton_ccu.reduce_scatter(torch.empty((1021, 64), dtype=torch.float16, device="meta"), 4)
     with pytest.raises(ValueError):
         torch.ops.triton_ccu.all_gather(x_loc, 1)
+    for scalar_op in (
+            torch.ops.triton_ccu.all_gather,
+            torch.ops.triton_ccu.reduce_scatter,
+            torch.ops.triton_ccu.all_to_all,
+    ):
+        with pytest.raises(ValueError):
+            scalar_op(torch.empty((), dtype=torch.float16, device="meta"), 4)
 
 
 @triton.jit
@@ -4851,6 +4870,74 @@ def run_distributed_ccu_verification() -> None:
                 )
         dist.barrier()
 
+        # Round-16 silicon verification:
+        #   1. In-place `ccu_all_to_all_single(x, x)` with trainable `Parameter` under `enable_grad()` succeeds.
+        #   2. Non-in-place `Parameter` destination under `enable_grad()` rejects collectively across all ranks.
+        #   3. Asymmetric 0-D scalar `reduce_scatter` / `all_to_all` rejects collectively with `ValueError`.
+        #   4. `matmul_reduce_scatter` with `rs_output` aliasing GEMM input `x` rejects collectively with `RuntimeError`.
+        #   5. `ccu_all_to_all_v_gm` with `output` aliasing `gm_descriptor` snapshots `gm_descriptor` before DMA.
+        #   6. `CcuPipelinedMailbox` constructed under `torch.inference_mode()` works under `torch.no_grad()` with `expected_epoch`.
+        a2a_ip_base = (torch.arange(world_size * 4, dtype=torch.float32, device=device) + rank * 100.0).view(
+            world_size, 4)
+        a2a_ip_ref = torch.empty_like(a2a_ip_base)
+        dist.all_to_all_single(a2a_ip_ref, a2a_ip_base)
+        a2a_ip_arg: torch.Tensor = (torch.nn.Parameter(a2a_ip_base.clone()) if rank == 0 else a2a_ip_base.clone())
+        with torch.enable_grad():
+            ccu.ccu_all_to_all_single(a2a_ip_arg, a2a_ip_arg)
+        torch.npu.synchronize()
+        assert torch.equal(a2a_ip_arg.detach(), a2a_ip_ref), "in-place Parameter ccu_all_to_all_single mismatch"
+        dist.barrier()
+
+        ag_p_in = torch.ones((4, ), dtype=torch.float32, device=device)
+        ag_p_out: torch.Tensor = (torch.nn.Parameter(torch.empty(
+            (4 * world_size, ), dtype=torch.float32, device=device)) if rank == 0 else torch.empty(
+                (4 * world_size, ), dtype=torch.float32, device=device))
+        with torch.enable_grad(), pytest.raises(RuntimeError):
+            ccu.ccu_all_gather_into_tensor(ag_p_out, ag_p_in)
+        dist.barrier()
+
+        sc_1d = torch.ones((world_size, ), dtype=torch.float32, device=device)
+        sc_0d = torch.ones((), dtype=torch.float32, device=device)
+        with pytest.raises(ValueError):
+            ccu.reduce_scatter(sc_0d if rank == 0 else sc_1d)
+        with pytest.raises(ValueError):
+            ccu.all_to_all(sc_0d if rank == 0 else sc_1d)
+        dist.barrier()
+
+        mm_al_x = torch.ones((2 * world_size, 256), dtype=torch.float16, device=device)
+        mm_al_w = torch.ones((256, 256), dtype=torch.float16, device=device)
+        mm_al_out = mm_al_x[:2] if rank == 0 else torch.empty((2, 256), dtype=torch.float16, device=device)
+        with pytest.raises(RuntimeError):
+            ccu.matmul_reduce_scatter(mm_al_x, mm_al_w, rs_output=mm_al_out, num_chunks=2)
+        dist.barrier()
+
+        gm_al_buf = torch.zeros((3 * world_size, ), dtype=torch.int64, device=device)
+        gm_al_view = gm_al_buf.view(3, world_size)
+        for dst_r in range(world_size):
+            gm_al_view[0, dst_r] = dst_r * 8
+            gm_al_view[1, dst_r] = rank * 8
+            gm_al_view[2, dst_r] = 8
+        gm_al_in = torch.tensor([rank * 100 + dst_r + 1 for dst_r in range(world_size)], dtype=torch.int64,
+                                device=device)
+        ccu.ccu_all_to_all_v_gm(gm_al_buf, gm_al_in, gm_al_view)
+        torch.npu.synchronize()
+        for src_r in range(world_size):
+            assert int(gm_al_buf[src_r].item()) == src_r * 100 + rank + 1, "aliased gm_descriptor AllToAllv mismatch"
+        dist.barrier()
+
+        inf_mb_dst = torch.zeros((world_size * asym_n, ), dtype=torch.bfloat16, device=device)
+        with torch.inference_mode():
+            mb_inf_hw = ccu.CcuPipelinedMailbox(ctx, asym_src, inf_mb_dst, num_local_slots=1, num_stages=2)
+        with torch.no_grad():
+            w_inf_hw = mb_inf_hw.prelaunch(0, expected_epoch=2)
+            _ut_chunked_put_producer_kernel[(1, )](mb_inf_hw.stage_ctrl(0), inf_mb_dst, asym_src, 2, RANK=rank,
+                                                   WORLD_SIZE=world_size, N_ELEMS=asym_n)
+            assert w_inf_hw is not None
+            w_inf_hw.synchronize()
+        for peer in ctx.ordered_peers:
+            assert int(mb_inf_hw.stage_ready(0)[peer, 0, 0].item()) == 2
+        dist.barrier()
+
         if rank == 0:
             print(f"ALL_TRITON_ASCEND_CCU_OPS_TESTS_PASSED (world_size={world_size})", flush=True)
     finally:
@@ -4887,6 +4974,370 @@ def _check_per_stream_queue_launch_flush() -> None:
     with patch.object(torch.npu, "stream", side_effect=_mock_stream):
         c_psq.launch(99, [1, 2], flush_host_queue=True)
     assert 10 in flushed_streams and 20 in flushed_streams
+
+
+def _check_round16_regressions() -> None:
+    """Verify Round 16 mailbox wakeup/cancellation/fused-auto/setup and collective preflight/alias invariants."""
+    import ast
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import nullcontext
+    from importlib import import_module
+    import textwrap
+    import threading
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    co_m = import_module(".collectives", ccu.__name__)
+    ctx_m = import_module(".context", ccu.__name__)
+    mb_m = import_module(".mailbox", ccu.__name__)
+    ops_m = import_module(".ops", ccu.__name__)
+    mask64 = (1 << 64) - 1
+
+    src_txt = Path(__file__).read_text()
+    ns_h: dict = {"ccu": ccu, "pytest": pytest, "torch": torch}
+    for nd in ast.walk(ast.parse(src_txt)):
+        if getattr(nd, "name", "") in {"_RecordingMockExt", "_MockMailboxCtx"}:
+            exec(textwrap.dedent(ast.get_source_segment(src_txt, nd)), ns_h)
+        elif getattr(nd, "name", "") in {"_run_ccu_ops", "_run_ccu_pair_ops"}:
+            ns_h["mb_mod"] = mb_m
+            ns_h["mask64"] = mask64
+            exec(textwrap.dedent(ast.get_source_segment(src_txt, nd)), ns_h)
+    _MockCtxCls = ns_h["_MockMailboxCtx"]
+    _pair_fn = ns_h["_run_ccu_pair_ops"]
+    _single_fn = ns_h["_run_ccu_ops"]
+
+    CTRL, SRC, DST, READY, ERR, META, TABLE, STATUS = (
+        100_000,
+        200_000,
+        300_000,
+        400_000,
+        500_000,
+        600_000,
+        650_000,
+        700_000,
+    )
+
+    def _mk_rk(rk: int, *, gm: bool = False, multi: bool = False, slots: int = 1, chunks: int = 1, fused: bool = False,
+               mode: int = 0, split: bool = False):
+        c = _MockCtxCls(2)
+        c.rank, c.ordered_peers = rk, [1 - rk]
+        c._max_inline_peers = 0 if gm else 31
+        bx = object.__new__(mb_m.CcuPipelinedMailbox)
+        bx.ctx, bx.num_local_slots, bx.num_chunks = c, slots, chunks
+        bx.ctrl_base_ptr, bx.ctrl_stage_words, bx.ready_base_ptr = CTRL, 136, READY
+        bx._use_gm_peers, bx._multi_src = gm, multi
+        bx._use_gm_srcs = mb_m._use_gm_src_table(slots, 1, gm, multi)
+        bx.src_ptr, bx.src_tok, bx.ctrl_tok = SRC, 1, 2
+        bx.slot_src_handles = tuple((SRC + s * 64, 10 + s) for s in range(slots))
+        bx._src_meta_ptr = TABLE + 1024
+        bx._peer_meta_ptr = TABLE
+        bx.peer_dst_handles, bx.peer_ready_handles = [(DST, 3)] * 2, [(READY, 4)] * 2
+        mem = {
+            ERR + mb_m._ERR_GEN_BYTE_OFF: mask64,
+            ERR + mb_m._ERR_INIT_SEED_BYTE_OFF: mask64,
+            ERR + mb_m._ERR_EPOCH_MODE_BYTE_OFF: mode,
+            META: 800_000,
+            META + 8: 7,
+            TABLE: DST,
+            TABLE + 8: 3,
+            TABLE + 16: READY,
+            TABLE + 24: 4,
+        }
+        for s in range(slots):
+            mem[TABLE + 1024 + s * 16] = SRC + s * 64
+            mem[TABLE + 1024 + s * 16 + 8] = 10 + s
+        for idx_s, val_s in enumerate((2, slots, slots, slots * 64)):
+            mem[ERR + mb_m._ERR_SPIN_ITERS_BYTE_OFF + idx_s * 8] = val_s
+        for st_i in range(4):
+            mem[CTRL + st_i * 136 * 8 + 32] = (slots << 32) | 72
+            mem[CTRL + st_i * 136 * 8 + 48] = chunks if chunks > 1 else 0
+        if chunks == 1:
+            eff_sl = 0 if (not gm and not multi and not fused and not split) else slots
+            hs = bx._register_sidecar_kernel(c, eff_sl, 72, 136, True, True, 1, not fused, 2 if fused else 1, gm, multi,
+                                             0, track_peer_status=True, force_split=split)
+        else:
+            hs = bx._register_chunked_kernel(c, chunks, True, True, 1, 0, track_peer_status=True, use_gm_peers=gm,
+                                             force_split=split)
+        ops_out = []
+        for h_i in (hs if isinstance(hs, tuple) else (hs, )):
+            ops_out.extend(c.ext.programs[h_i - 777])
+            ops_out.append(("registered", ))
+        args = list(bx._launch_args(0)) + [ERR, 5, META, 0, 2048, STATUS]
+        return ops_out, args, mem
+
+    def _pub(st_t, ep_v: int, chunks_v: int = 1, sub_v: int = 0) -> None:
+        p = st_t[1][0] + sub_v * 136 * 8
+        st_t[2].update({
+            p: 1,
+            p + 8: ep_v,
+            p + 16: (-ep_v) & mask64,
+            p + 576: ep_v,
+            p + 64: 16 * sub_v,
+            p + 72: 16 * sub_v,
+            p + 80: 16,
+            p + 88: ep_v if chunks_v == 1 else 16,
+        })
+        if chunks_v > 1:
+            st_t[2][p + 640] = ep_v
+
+    def _adv(st_t, seq_v: int, start_v: int = 0) -> None:
+        st_t[1][0] = CTRL + start_v * 136 * 8
+        st_t[1][-3:-1] = [seq_v * 64, 2048 + seq_v * 64]
+
+    # 1. Mixed GM & mixed single/multi-source cancellation agreement
+    for cfg_l, cfg_r in (
+        ((False, False, 1, False), (True, False, 1, False)),
+        ((False, False, 1, False), (False, True, 2, False)),
+        ((False, False, 1, False), (True, True, 2, True)),
+    ):
+        ra = _mk_rk(0, gm=cfg_l[0], multi=cfg_l[1], slots=cfg_l[2], split=cfg_l[3])
+        rb = _mk_rk(1, gm=cfg_r[0], multi=cfg_r[1], slots=cfg_r[2], split=cfg_r[3])
+        ra[2][CTRL + 135 * 8] = rb[2][CTRL + 135 * 8] = (-2) & mask64
+        _pub(rb, 7)
+        _pair_fn(*ra, *rb)
+        assert mb_m._u64_to_i64(ra[2][READY]) == -7
+        assert mb_m._u64_to_i64(rb[2][READY + cfg_r[2] * 64]) == -7
+        assert mb_m._u64_to_i64(ra[2][CTRL + 134 * 8]) == -7
+        assert mb_m._u64_to_i64(rb[2][CTRL + 134 * 8]) == -7
+
+    # 2. Incomplete versioned producer after delayed unversioned wakeup must never false-complete with 0 bytes
+    for chk_16 in (1, 2):
+        ra, rb = _mk_rk(0, chunks=chk_16), _mk_rk(1, chunks=chk_16)
+        _pub(rb, 1, chk_16)
+        _pair_fn(*ra, *rb)
+        assert ra[2][STATUS] == rb[2][STATUS] == 2
+        _adv(ra, 1)
+        _adv(rb, 1)
+        _pub(ra, 0, chk_16)
+        ra[2][CTRL + 576] = 2
+        _pub(rb, 2, chk_16)
+        da, db = _pair_fn(*ra, *rb)
+        assert [ra[2][STATUS], rb[2][STATUS]] == [2, 2]
+        assert not any(DST <= dst < DST + 1024 for _, dst, _ in (da + db))
+
+    # 3. Fused multi-substage rotating auto-mode & per_stage recovery (monolithic + split)
+    for sp_16 in (False, True):
+        for md_16 in (mb_m._EPOCH_MODE_AUTO, mb_m._EPOCH_MODE_PER_STAGE):
+            ra, rb = _mk_rk(0, fused=True, mode=md_16, split=sp_16), _mk_rk(1, fused=True, mode=md_16, split=sp_16)
+            hist_16 = []
+            da = db = []
+            for sq_16 in range(5):
+                st_0, ep_0 = 2 * (sq_16 % 2), sq_16 // 2 + 1
+                for rk_i, st_obj in enumerate((ra, rb)):
+                    _adv(st_obj, sq_16, st_0)
+                    _pub(st_obj, ep_0)
+                    if rk_i != 0 or sq_16 != 2:
+                        _pub(st_obj, ep_0, sub_v=1)
+                da, db = _pair_fn(*ra, *rb)
+                assert ra[2][STATUS + 8] == rb[2][STATUS + 8]
+                hist_16.append(ra[2][STATUS + 8])
+            assert hist_16 == [0, 0, 2, 0, 0]
+            assert sum(n for _, d, n in da if DST <= d < DST + 1024) == 32
+            assert sum(n for _, d, n in db if DST <= d < DST + 1024) == 32
+
+    # 4. Mailbox construction under `torch.inference_mode()` + collective propagation of 2nd-source token failure
+    for fail_src2 in (False, True):
+        g_mb = threading.Barrier(2, timeout=2.0)
+        c_mb: list[list] = [[], []]
+        l_mb: list[list] = [[], []]
+        tls_mb = threading.local()
+
+        def _g_mb_fn(res, val, group=None):
+            r = tls_mb.rk
+            idx = len(c_mb[r])
+            c_mb[r].append(val)
+            g_mb.wait()
+            res[:] = [s[idx] for s in c_mb]
+
+        def _w_mb(rk: int):
+            tls_mb.rk = rk
+            c = _MockCtxCls(2)
+            c.rank, c.ordered_peers, c.device, c.parent_group = rk, [1 - rk], "cpu", None
+            c.launch = lambda *a, **kw: l_mb[rk].append(a[0])
+            c.exchange_tensor_handles = ctx_m.CcuContext.exchange_tensor_handles.__get__(c)
+            srcs = [torch.ones(8), torch.ones(8)]
+            dst_t = torch.empty(16)
+
+            def _tok_mb(t):
+                if fail_src2 and rk == 0 and t is srcs[1]:
+                    raise RuntimeError("second source registration failure")
+                return int(t.data_ptr()), 1
+
+            c.tensor_ptr_and_token = _tok_mb
+            try:
+                with torch.inference_mode(True):
+                    bx = mb_m.CcuPipelinedMailbox(c, srcs, dst_t, num_local_slots=2)
+                with torch.no_grad():
+                    bx.prelaunch(0, record_event=False, expected_epoch=2)
+                return "ok"
+            except Exception as exc:
+                return type(exc).__name__
+
+        with patch.object(dist, "is_initialized", return_value=True), \
+             patch.object(dist, "all_gather_object", _g_mb_fn), \
+             patch.object(torch.npu, "synchronize", lambda: None), \
+             patch.object(torch.npu, "stream", lambda *_: nullcontext()), \
+             ThreadPoolExecutor(max_workers=2) as pool:
+            res_mb = list(pool.map(_w_mb, (0, 1)))
+        if fail_src2:
+            assert res_mb == ["RuntimeError", "RuntimeError"] and list(map(len, c_mb)) == [1, 1] and l_mb == [[], []]
+        else:
+            assert res_mb == ["ok", "ok"] and list(map(len, c_mb)) == [3, 3] and list(map(len, l_mb)) == [1, 1]
+
+    # 5. Collective preflight: in-place Parameter all_to_all_single, Parameter destinations, scalar inputs,
+    #    lazy @cached_property kernel registration failures, GEMM rs_output aliasing, and gm_descriptor aliasing
+    tls_co = threading.local()
+
+    def _run_co_case(case_nm: str):
+        gate = threading.Barrier(2, timeout=2.0)
+        calls: list[list] = [[], []]
+        launches: list[list] = [[], []]
+
+        def _gather(res, val, group=None):
+            r = tls_co.ctx.rank
+            idx = len(calls[r])
+            calls[r].append(val)
+            gate.wait()
+            res[:] = [s[idx] for s in calls]
+
+        def _worker(rk: int):
+            c = tls_co.ctx = object.__new__(ctx_m.CcuContext)
+            c.rank, c.world_size, c.ordered_peers = rk, 2, [1 - rk]
+            c.parent_group, c._cache_generation, c._use_gm_peer_args = None, 0, False
+            c.tensor_ptr_and_token = lambda t: (int(t.data_ptr()), 1)
+            c.ccu_stream = SimpleNamespace(npu_stream=2)
+            c.sync_entry_stream = c.record_completion = lambda *a: None
+            c.launch = lambda k, *a, **kw: launches[rk].append(k)
+
+            def _reg(*a):
+                if rk == 0 and case_nm.startswith("reg_"):
+                    raise RuntimeError("simulated kernel registration failure")
+                return 17
+
+            c._build_write_reduce_kernel = c._build_p2p_multi_kernel = c._build_gm_desc_a2av_kernel = _reg
+            x = torch.ones(2)
+            try:
+                if case_nm == "inplace_param_a2a":
+                    xp = torch.nn.Parameter(x) if rk == 0 else x
+                    with torch.enable_grad():
+                        co_m.ccu_all_to_all_single(xp if rk == 0 else torch.empty(2), xp)
+                elif case_nm == "param_dst_ag":
+                    out = torch.nn.Parameter(torch.empty(4)) if rk == 0 else torch.empty(4)
+                    with torch.enable_grad():
+                        co_m.ccu_all_gather_into_tensor(out, x)
+                elif case_nm == "param_dst_a2a":
+                    out = torch.nn.Parameter(torch.empty(2)) if rk == 0 else torch.empty(2)
+                    with torch.enable_grad():
+                        co_m.ccu_all_to_all_single(out, x)
+                elif case_nm == "scalar_rs":
+                    ops_m.reduce_scatter(x if rk else torch.ones(()))
+                elif case_nm == "scalar_a2a":
+                    ops_m.all_to_all(x if rk else torch.ones(()))
+                elif case_nm == "reg_reduce":
+                    co_m.ccu_reduce_scatter_tensor(torch.empty(1), x)
+                elif case_nm == "reg_p2p":
+                    co_m.ccu_all_gather_into_tensor(torch.empty(4), x)
+                elif case_nm == "reg_gm_a2av":
+                    desc_t = torch.zeros((3, 2), dtype=torch.int64)
+                    co_m.ccu_all_to_all_v_gm(torch.empty(2), x, desc_t, include_self=False)
+                elif case_nm == "mm_rs_alias":
+                    xm, wm = torch.ones(4, 384), torch.ones(384, 384)
+                    om = xm[:2] if rk == 0 else torch.empty(2, 384)
+                    ops_m._matmul_reduce_scatter_impl(xm, wm, rs_output=om, num_chunks=3)
+            except Exception as exc:
+                return type(exc).__name__
+            return "ok"
+
+        with patch.object(dist, "is_initialized", return_value=True), \
+             patch.object(dist, "get_world_size", return_value=2), \
+             patch.object(dist, "all_gather_object", _gather), \
+             patch.object(torch.Tensor, "record_stream", lambda *a: None), \
+             patch.object(torch.npu, "current_stream", lambda: SimpleNamespace(npu_stream=1)), \
+             patch.object(ctx_m.CcuContext, "get", lambda *a, **kw: tls_co.ctx), \
+             ThreadPoolExecutor(max_workers=2) as pool:
+            res = list(pool.map(_worker, (0, 1)))
+        return res, list(map(len, calls)), launches
+
+    assert _run_co_case("inplace_param_a2a") == (["ok", "ok"], [2, 2], [[17], [17]])
+    for err_case, exp_cls in (
+        ("param_dst_ag", "RuntimeError"),
+        ("param_dst_a2a", "RuntimeError"),
+        ("scalar_rs", "ValueError"),
+        ("scalar_a2a", "ValueError"),
+        ("reg_reduce", "RuntimeError"),
+        ("reg_p2p", "RuntimeError"),
+        ("reg_gm_a2av", "RuntimeError"),
+        ("mm_rs_alias", "RuntimeError"),
+    ):
+        r_out, g_cnt, l_out = _run_co_case(err_case)
+        assert r_out == [exp_cls, exp_cls] and g_cnt[0] == g_cnt[1] and l_out == [[], []], (err_case, r_out, g_cnt)
+
+    # End-to-end `ccu_all_to_all_v_gm` when `output` aliases `gm_descriptor` preserves remote descriptor
+    captured_gm: dict = {}
+    gate_gm = threading.Barrier(2, timeout=2.0)
+    calls_gm: list[list] = [[], []]
+
+    def _gather_gm(res, val, group=None):
+        r = tls_co.ctx.rank
+        idx = len(calls_gm[r])
+        calls_gm[r].append(val)
+        gate_gm.wait()
+        res[:] = [s[idx] for s in calls_gm]
+
+    def _worker_gm(rk: int):
+        c = tls_co.ctx = _MockCtxCls(2)
+        c.rank, c.ordered_peers, c.channels, c._use_gm_peer_args = rk, [1 - rk], [0], False
+        c.parent_group, c._cache_generation = None, 0
+        ptrs: dict[int, torch.Tensor] = {}
+
+        def _tok(t):
+            p = int(t.data_ptr())
+            ptrs[p] = t.detach().clone()
+            return p, 1
+
+        c.tensor_ptr_and_token = _tok
+        c.ccu_stream = SimpleNamespace(npu_stream=2)
+        c.sync_entry_stream = c.record_completion = lambda *a: None
+        c.exchange_tensor_handles = ctx_m.CcuContext.exchange_tensor_handles.__get__(c)
+        ctx_m.CcuContext._build_gm_desc_a2av_kernel(c)
+        c.launch_gm_a2av = lambda dp, ip, it, prs: captured_gm.__setitem__(rk, (ptrs[dp], ptrs[ip]))
+        desc = torch.tensor([[0, 8], [40, 0], [8, 8]], dtype=torch.int64)
+        x = torch.tensor([99, 42], dtype=torch.int64)
+        out = desc.view(-1) if rk == 0 else torch.zeros(6, dtype=torch.int64)
+        co_m.ccu_all_to_all_v_gm(out, x, desc, include_self=True)
+        return out.clone(), c.ext.ops
+
+    def _cpu_self_copy_sub(grid):
+
+        def _exec(out_u8, in_u8, desc_flat, out_cap, in_cap, SAME_BUF, RANK, WORLD_SIZE):
+            _ = grid
+            src_o = int(desc_flat[RANK].item())
+            dst_o = int(desc_flat[WORLD_SIZE + RANK].item())
+            nb_o = int(desc_flat[2 * WORLD_SIZE + RANK].item())
+            if nb_o > 0 and not (SAME_BUF and src_o == dst_o) and src_o + nb_o <= in_cap and dst_o + nb_o <= out_cap:
+                out_u8[dst_o:dst_o + nb_o].copy_(in_u8[src_o:src_o + nb_o])
+
+        return _exec
+
+    class _CpuSelfCopyKernel:
+
+        def __getitem__(self, grid):
+            return _cpu_self_copy_sub(grid)
+
+    with patch.object(dist, "is_initialized", return_value=True), \
+         patch.object(dist, "all_gather_object", _gather_gm), \
+         patch.object(torch.Tensor, "record_stream", lambda *a: None), \
+         patch.object(torch.npu, "current_stream", lambda: SimpleNamespace(npu_stream=1)), \
+         patch.object(ctx_m.CcuContext, "get", lambda *a, **kw: tls_co.ctx), \
+         patch.object(co_m, "_gm_a2av_self_copy_kernel", _CpuSelfCopyKernel()), \
+         ThreadPoolExecutor(max_workers=2) as pool:
+        (out_gm0, ops_gm0), _ = list(pool.map(_worker_gm, (0, 1)))
+    snap_d0, snap_x0 = captured_gm[0]
+    assert int(out_gm0[5].item()) == 99 and int(snap_d0.view(3, 2)[2, 1].item()) == 8
+    mem_gm0 = {CTRL + idx * 8: int(v) for idx, v in enumerate(snap_d0.flatten())}
+    mem_gm0.update({SRC: int(snap_x0[0]), SRC + 8: int(snap_x0[1])})
+    _single_fn(ops_gm0, [CTRL, SRC, 1, DST, 3], mem_gm0)
+    assert mem_gm0.get(DST) == 42
 
 
 if __name__ == "__main__":

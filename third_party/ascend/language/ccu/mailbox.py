@@ -72,7 +72,8 @@ _ERR_LAUNCH_LAST_ACC_BYTE_OFF = _ERR_GEN_BYTE_OFF + 56
 _ERR_SPLIT_STATE_BYTE_OFF = (_ERR_RING_SLOTS + 1) * _READY_STRIDE_WORDS * 8
 _ERR_SPIN_ITERS_BYTE_OFF = (_ERR_RING_SLOTS + 2) * _READY_STRIDE_WORDS * 8
 _ERR_SPLIT_SUB_BYTE_OFF = _ERR_SPIN_ITERS_BYTE_OFF + 32
-_ERR_SIG_BYTE_OFF = (_ERR_RING_SLOTS + 3) * _READY_STRIDE_WORDS * 8
+_ERR_EXCH_BASE_BYTE_OFF = (_ERR_RING_SLOTS + 3) * _READY_STRIDE_WORDS * 8
+_ERR_SIG_BYTE_OFF = _ERR_EXCH_BASE_BYTE_OFF
 _CANN91_MAX_XNS = 400
 _SPLIT_TILE_PEERS = 16
 _EPOCH_MODE_AUTO = 0
@@ -763,21 +764,20 @@ class _TrackedEpochHelper:
                 b.assign_imm(self.v_off, stage_prev_off)
                 b.add(ctrl_ptr, self.v_off, dst_var=self.v_dptr)
                 b.store_gm(self.v_dptr, self.v_ver_neg, 1)
-                if self.stages_per_launch == 1:
-                    with b.if_block(self.v_is_explicit, 0, CCU_COND_EQ, label=f"{pfx}_cga_{tag}"):
-                        with b.if_block(self.v_cur_mode, _EPOCH_MODE_AUTO, CCU_COND_EQ, label=f"{pfx}_cgm_{tag}"):
-                            with b.if_block(self.v_old_prev_neg, 0, CCU_COND_EQ, label=f"{pfx}_cgf_{tag}"):
-                                b.assign_imm(self.v_off, _ERR_LAST_ACC_BYTE_OFF)
-                                b.add(self.my_err_base, self.v_off, dst_var=self.v_eptr)
-                                b.load_gm(self.v_eptr, self.v_tmp, 1)
-                                with b.if_block(self.v_tmp, 0, CCU_COND_NE, label=f"{pfx}_cgl_{tag}"):
-                                    b.add(self.v_ver_pos, self.v_tmp, dst_var=self.v_tmp)
-                                    b.assign_imm(self.v_cur_mode, _EPOCH_MODE_GLOBAL)
-                                    with b.if_block(self.v_tmp, 0, CCU_COND_EQ, label=f"{pfx}_cgp_{tag}"):
-                                        b.assign_imm(self.v_cur_mode, _EPOCH_MODE_PER_STAGE)
-                                    b.assign_imm(self.v_off, _ERR_EPOCH_MODE_BYTE_OFF)
-                                    b.add(self.my_err_base, self.v_off, dst_var=self.v_dptr)
-                                    b.store_gm(self.v_dptr, self.v_cur_mode, 1)
+                with b.if_block(self.v_is_explicit, 0, CCU_COND_EQ, label=f"{pfx}_cga_{tag}"):
+                    with b.if_block(self.v_cur_mode, _EPOCH_MODE_AUTO, CCU_COND_EQ, label=f"{pfx}_cgm_{tag}"):
+                        with b.if_block(self.v_old_prev_neg, 0, CCU_COND_EQ, label=f"{pfx}_cgf_{tag}"):
+                            b.assign_imm(self.v_off, _ERR_LAST_ACC_BYTE_OFF)
+                            b.add(self.my_err_base, self.v_off, dst_var=self.v_eptr)
+                            b.load_gm(self.v_eptr, self.v_tmp, 1)
+                            with b.if_block(self.v_tmp, 0, CCU_COND_NE, label=f"{pfx}_cgl_{tag}"):
+                                b.add(self.v_ver_pos, self.v_tmp, dst_var=self.v_tmp)
+                                b.assign_imm(self.v_cur_mode, _EPOCH_MODE_GLOBAL)
+                                with b.if_block(self.v_tmp, 0, CCU_COND_EQ, label=f"{pfx}_cgp_{tag}"):
+                                    b.assign_imm(self.v_cur_mode, _EPOCH_MODE_PER_STAGE)
+                                b.assign_imm(self.v_off, _ERR_EPOCH_MODE_BYTE_OFF)
+                                b.add(self.my_err_base, self.v_off, dst_var=self.v_dptr)
+                                b.store_gm(self.v_dptr, self.v_cur_mode, 1)
                 b.assign_imm(self.v_launch_has_acc, 1)
                 b.assign_var(self.v_launch_last_acc_neg, self.v_ver_neg)
                 b.assign_var(self.v_loc_cand_pos, self.v_ver_pos)
@@ -877,13 +877,12 @@ class _TrackedEpochHelper:
             b.add(ctrl_ptr, self.v_off, dst_var=self.v_dptr)
             b.store_gm(self.v_dptr, self.v_ver_neg, 1)
 
-            if self.stages_per_launch == 1:
-                with b.if_block(self.v_is_explicit, 0, CCU_COND_EQ, label=f"{pfx}_fau_{tag}"):
-                    with b.if_block(self.v_cur_mode, _EPOCH_MODE_AUTO, CCU_COND_EQ, label=f"{pfx}_faum_{tag}"):
-                        b.assign_imm(self.v_cur_mode, _EPOCH_MODE_GLOBAL)
-                        b.assign_imm(self.v_off, _ERR_EPOCH_MODE_BYTE_OFF)
-                        b.add(self.my_err_base, self.v_off, dst_var=self.v_dptr)
-                        b.store_gm(self.v_dptr, self.v_cur_mode, 1)
+            with b.if_block(self.v_is_explicit, 0, CCU_COND_EQ, label=f"{pfx}_fau_{tag}"):
+                with b.if_block(self.v_cur_mode, _EPOCH_MODE_AUTO, CCU_COND_EQ, label=f"{pfx}_faum_{tag}"):
+                    b.assign_imm(self.v_cur_mode, _EPOCH_MODE_GLOBAL)
+                    b.assign_imm(self.v_off, _ERR_EPOCH_MODE_BYTE_OFF)
+                    b.add(self.my_err_base, self.v_off, dst_var=self.v_dptr)
+                    b.store_gm(self.v_dptr, self.v_cur_mode, 1)
 
             b.assign_imm(self.v_do_track, 1)
 
@@ -1048,6 +1047,8 @@ def ccu_publish_ready_value(
     READY_BASE_WORD: tl.constexpr = 72,
 ):
     """Stage a 64-byte aligned ready-epoch cacheline in ``stage_ctrl_ptr`` via ``PIPE_MTE3``."""
+    tl.store(stage_ctrl_ptr + _WAKE_EPOCH_CONFIG, tl.full((), -1, tl.int64))
+    tl.debug_barrier()
     lanes = tl.arange(0, READY_STRIDE)
     z64 = tl.zeros((), dtype=tl.int64)
     val = tl.where(lanes == 0, epoch_val + z64, z64)
@@ -1439,96 +1440,131 @@ class CcuPipelinedMailbox:
         else:
             self.ctrl_stage_words = self.ready_base_word + max(8, self.num_local_slots + 1) * _READY_STRIDE_WORDS
 
-        self.ctrl_tensor = torch.zeros((self.num_stages, self.ctrl_stage_words), dtype=torch.int64, device=ctx.device)
-        packed_meta = (self.num_local_slots << 32) | (self.ready_base_word & 0xFFFFFFFF)
-        self.ctrl_tensor[:, _META_CONFIG_WORD] = packed_meta
-        if num_chunks > 1:
-            self.ctrl_tensor[:, _CHUNK_CONFIG_WORD] = num_chunks
-            self.ctrl_tensor[:, _STEP_CONFIG_WORD] = chunk_bytes or 0
+        import inspect
 
-        ready_lines = num_chunks if num_chunks > 1 else ctx.world_size
-        self.ready_tensor = torch.zeros(
-            (self.num_stages, ready_lines, self.num_local_slots, _READY_STRIDE_WORDS),
-            dtype=torch.int64,
-            device=ctx.device,
-        )
-        # Per-launch peer error ring (rows 0..63), initial negative generation seed (row 64),
-        # and CCU-owned double-buffered outgoing error-signal cachelines (rows 66+) so a delayed
-        # producer modifying `ctrl_tensor` can never corrupt outgoing remote error signals.
-        self._err_ring_slots = _ERR_RING_SLOTS
-        pad_slots = max(4, self.num_local_slots)
-        pad_slices = pad_slots * self.n_peers
-        err_sig_rows = 2 * pad_slots
-        shadow_desc_rows = (pad_slices * _DESC_STRIDE_WORDS + _READY_STRIDE_WORDS - 1) // _READY_STRIDE_WORDS
-        src_slot_rows = (2 * pad_slots + _READY_STRIDE_WORDS - 1) // _READY_STRIDE_WORDS
-        exch_bank_stride = (_ERR_RING_SLOTS * _READY_STRIDE_WORDS *
-                            8 if self.stages_per_launch == 1 else _ERR_RING_SLOTS * 8 * 32)
-        exch_rows = (ctx.world_size * exch_bank_stride + _READY_STRIDE_WORDS * 8 - 1) // (_READY_STRIDE_WORDS * 8)
-        self._peer_err_ring = torch.zeros(
-            (self._err_ring_slots + 3 + err_sig_rows + shadow_desc_rows + src_slot_rows + exch_rows,
-             _READY_STRIDE_WORDS),
-            dtype=torch.int64,
-            device=ctx.device,
-        )
-        self._peer_err_ring[self._err_ring_slots, 0] = -int(initial_epoch)
-        self._peer_err_ring[self._err_ring_slots,
-                            3] = (_EPOCH_MODE_PER_STAGE if epoch_mode == "per_stage" else
-                                  (_EPOCH_MODE_GLOBAL if epoch_mode == "global" else _EPOCH_MODE_AUTO))
-        self._peer_err_ring[self._err_ring_slots, 5] = -int(initial_epoch)
-        self._peer_err_ring[self._err_ring_slots + 2, 0] = self.spin_timeout_iters
-        self._peer_err_ring[self._err_ring_slots + 2, 1] = self.num_local_slots
-        self._peer_err_ring[self._err_ring_slots + 2, 2] = self.num_slices
-        self._peer_err_ring[self._err_ring_slots + 2, 3] = self.num_local_slots * _READY_STRIDE_WORDS * 8
-        self._launch_status_pool = torch.zeros((_LAUNCH_STATUS_POOL_CAP, self.stages_per_launch), dtype=torch.int64,
-                                               device=ctx.device)
-        self._launch_status_base_ptr, _ = ctx.tensor_ptr_and_token(self._launch_status_pool)
+        with torch.inference_mode(False):
+            self.ctrl_tensor = torch.zeros((self.num_stages, self.ctrl_stage_words), dtype=torch.int64,
+                                           device=ctx.device)
+            packed_meta = (self.num_local_slots << 32) | (self.ready_base_word & 0xFFFFFFFF)
+            self.ctrl_tensor[:, _META_CONFIG_WORD] = packed_meta
+            if num_chunks > 1:
+                self.ctrl_tensor[:, _CHUNK_CONFIG_WORD] = num_chunks
+                self.ctrl_tensor[:, _STEP_CONFIG_WORD] = chunk_bytes or 0
+
+            ready_lines = num_chunks if num_chunks > 1 else ctx.world_size
+            self.ready_tensor = torch.zeros(
+                (self.num_stages, ready_lines, self.num_local_slots, _READY_STRIDE_WORDS),
+                dtype=torch.int64,
+                device=ctx.device,
+            )
+            # Per-launch peer error ring (rows 0..63), metadata rows (rows 64..66), fixed-offset
+            # sender-indexed cancellation exchange banks (rows 67+), and CCU-owned outgoing ready/error
+            # signal + shadow descriptor scratch rows so mixed-slot/GM/multi-source peers agree on
+            # exchange bank offsets and delayed producers modifying `ctrl_tensor` never corrupt signals.
+            self._err_ring_slots = _ERR_RING_SLOTS
+            pad_slots = max(4, self.num_local_slots)
+            pad_slices = pad_slots * self.n_peers
+            err_sig_rows = 2 * pad_slots
+            shadow_desc_rows = (pad_slices * _DESC_STRIDE_WORDS + _READY_STRIDE_WORDS - 1) // _READY_STRIDE_WORDS
+            src_slot_rows = (2 * pad_slots + _READY_STRIDE_WORDS - 1) // _READY_STRIDE_WORDS
+            exch_bank_stride = (_ERR_RING_SLOTS * _READY_STRIDE_WORDS *
+                                8 if self.stages_per_launch == 1 else _ERR_RING_SLOTS * 8 * 32)
+            exch_rows = (ctx.world_size * exch_bank_stride + _READY_STRIDE_WORDS * 8 - 1) // (_READY_STRIDE_WORDS * 8)
+            self._peer_err_ring = torch.zeros(
+                (self._err_ring_slots + 3 + exch_rows + err_sig_rows + shadow_desc_rows + src_slot_rows,
+                 _READY_STRIDE_WORDS),
+                dtype=torch.int64,
+                device=ctx.device,
+            )
+            self._peer_err_ring[self._err_ring_slots, 0] = -int(initial_epoch)
+            self._peer_err_ring[self._err_ring_slots,
+                                3] = (_EPOCH_MODE_PER_STAGE if epoch_mode == "per_stage" else
+                                      (_EPOCH_MODE_GLOBAL if epoch_mode == "global" else _EPOCH_MODE_AUTO))
+            self._peer_err_ring[self._err_ring_slots, 5] = -int(initial_epoch)
+            self._peer_err_ring[self._err_ring_slots + 2, 0] = self.spin_timeout_iters
+            self._peer_err_ring[self._err_ring_slots + 2, 1] = self.num_local_slots
+            self._peer_err_ring[self._err_ring_slots + 2, 2] = self.num_slices
+            self._peer_err_ring[self._err_ring_slots + 2, 3] = self.num_local_slots * _READY_STRIDE_WORDS * 8
+            self._launch_status_pool = torch.zeros((_LAUNCH_STATUS_POOL_CAP, self.stages_per_launch), dtype=torch.int64,
+                                                   device=ctx.device)
         self._free_status_slots: list[int] = list(range(_LAUNCH_STATUS_POOL_CAP - 1, -1, -1))
         self._launch_seq = 0
         self._stage_status_owners: dict[int, _LaunchStatusRecord] = {}
         torch.npu.synchronize()
 
-        self.slot_src_handles: tuple[tuple[int, int],
-                                     ...] = tuple(ctx.tensor_ptr_and_token(t) for t in self.src_tensors)
-        self.src_ptr, self.src_tok = self.slot_src_handles[0]
-        self.ctrl_base_ptr, self.ctrl_tok = ctx.tensor_ptr_and_token(self.ctrl_tensor)
-        self.ready_base_ptr, _ = ctx.tensor_ptr_and_token(self.ready_tensor)
-        self._peer_err_base_ptr, self._peer_err_tok = ctx.tensor_ptr_and_token(self._peer_err_ring)
+        setup_err: str | None = None
+        setup_err_cls: type[Exception] = RuntimeError
+        self._launch_status_base_ptr = 0
+        self.slot_src_handles: tuple[tuple[int, int], ...] = ()
+        self.src_ptr, self.src_tok = 0, 0
+        self.ctrl_base_ptr, self.ctrl_tok = 0, 0
+        self.ready_base_ptr = 0
+        self._peer_err_base_ptr, self._peer_err_tok = 0, 0
+        try:
+            self._launch_status_base_ptr, _ = ctx.tensor_ptr_and_token(self._launch_status_pool)
+            self.slot_src_handles = tuple(ctx.tensor_ptr_and_token(t) for t in self.src_tensors)
+            self.src_ptr, self.src_tok = self.slot_src_handles[0]
+            self.ctrl_base_ptr, self.ctrl_tok = ctx.tensor_ptr_and_token(self.ctrl_tensor)
+            self.ready_base_ptr, _ = ctx.tensor_ptr_and_token(self.ready_tensor)
+            self._peer_err_base_ptr, self._peer_err_tok = ctx.tensor_ptr_and_token(self._peer_err_ring)
+            ctx.tensor_ptr_and_token(self.dst_tensor)
+        except Exception as exc:
+            setup_err = str(exc) or type(exc).__name__
+            setup_err_cls = (TypeError if isinstance(exc, TypeError) else
+                             (RuntimeError if isinstance(exc, RuntimeError) else ValueError))
 
-        # Force collective exchange during setup so asymmetrically replaced buffers never deadlock
-        self.peer_dst_handles = ctx.exchange_tensor_handles(self.dst_tensor, cache=False)
+        # Force collective exchange during setup (propagating any local source/control registration
+        # failure collectively) so asymmetrically failing or replaced buffers never deadlock peers.
+        ex_mb_params = inspect.signature(ctx.exchange_tensor_handles).parameters
+        has_mb_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in ex_mb_params.values())
+        if "local_err" in ex_mb_params or has_mb_kw:
+            dst_kw: dict[str, object] = {"local_err": setup_err}
+            if "err_cls" in ex_mb_params or has_mb_kw:
+                dst_kw["err_cls"] = setup_err_cls
+            self.peer_dst_handles = ctx.exchange_tensor_handles(
+                self.dst_tensor if setup_err is None else None,
+                cache=False,
+                **dst_kw,
+            )
+        else:
+            if setup_err is not None:
+                raise setup_err_cls(setup_err)
+            self.peer_dst_handles = ctx.exchange_tensor_handles(self.dst_tensor, cache=False)
         self.peer_ready_handles = (ctx.exchange_tensor_handles(self.ready_tensor, cache=False)
                                    if num_chunks == 1 else [])
         self.peer_err_handles = ctx.exchange_tensor_handles(self._peer_err_ring, cache=False)
 
-        err_rows: list[list[int]] = []
-        for peer in ctx.ordered_peers:
-            ep, et = self.peer_err_handles[peer]
-            err_rows.append([_u64_to_i64(ep), _u64_to_i64(et)])
-        self._err_meta_tensor = torch.tensor(err_rows or [[0, 0]], dtype=torch.int64, device=ctx.device).contiguous()
-
-        self._use_gm_srcs = _use_gm_src_table(
-            self.num_local_slots,
-            self.n_peers,
-            self._use_gm_peers,
-            self._multi_src,
-        )
-        self._src_meta_tensor: torch.Tensor | None = None
-        self._src_meta_ptr: int = 0
-        if self._use_gm_srcs:
-            src_rows = [[_u64_to_i64(sp), _u64_to_i64(st)] for sp, st in self.slot_src_handles]
-            self._src_meta_tensor = torch.tensor(src_rows, dtype=torch.int64, device=ctx.device).contiguous()
-            self._src_meta_ptr = int(self._src_meta_tensor.data_ptr())
-
-        self._peer_meta_tensor: torch.Tensor | None = None
-        self._peer_meta_ptr: int = 0
-        if self._use_gm_peers:
-            rows: list[list[int]] = []
+        with torch.inference_mode(False):
+            err_rows: list[list[int]] = []
             for peer in ctx.ordered_peers:
-                dp, dt = self.peer_dst_handles[peer]
-                rp, rt = self.peer_ready_handles[peer] if num_chunks == 1 else (0, 0)
-                rows.append([_u64_to_i64(dp), _u64_to_i64(dt), _u64_to_i64(rp), _u64_to_i64(rt)])
-            self._peer_meta_tensor = torch.tensor(rows, dtype=torch.int64, device=ctx.device).contiguous()
-            self._peer_meta_ptr = int(self._peer_meta_tensor.data_ptr())
+                ep, et = self.peer_err_handles[peer]
+                err_rows.append([_u64_to_i64(ep), _u64_to_i64(et)])
+            self._err_meta_tensor = torch.tensor(err_rows or [[0, 0]], dtype=torch.int64,
+                                                 device=ctx.device).contiguous()
+
+            self._use_gm_srcs = _use_gm_src_table(
+                self.num_local_slots,
+                self.n_peers,
+                self._use_gm_peers,
+                self._multi_src,
+            )
+            self._src_meta_tensor: torch.Tensor | None = None
+            self._src_meta_ptr: int = 0
+            if self._use_gm_srcs:
+                src_rows = [[_u64_to_i64(sp), _u64_to_i64(st)] for sp, st in self.slot_src_handles]
+                self._src_meta_tensor = torch.tensor(src_rows, dtype=torch.int64, device=ctx.device).contiguous()
+                self._src_meta_ptr = int(self._src_meta_tensor.data_ptr())
+
+            self._peer_meta_tensor: torch.Tensor | None = None
+            self._peer_meta_ptr: int = 0
+            if self._use_gm_peers:
+                rows: list[list[int]] = []
+                for peer in ctx.ordered_peers:
+                    dp, dt = self.peer_dst_handles[peer]
+                    rp, rt = self.peer_ready_handles[peer] if num_chunks == 1 else (0, 0)
+                    rows.append([_u64_to_i64(dp), _u64_to_i64(dt), _u64_to_i64(rp), _u64_to_i64(rt)])
+                self._peer_meta_tensor = torch.tensor(rows, dtype=torch.int64, device=ctx.device).contiguous()
+                self._peer_meta_ptr = int(self._peer_meta_tensor.data_ptr())
         torch.npu.synchronize()
         self._err_meta_ptr = int(self._err_meta_tensor.data_ptr())
 
@@ -1667,8 +1703,9 @@ class CcuPipelinedMailbox:
             stream_fn = getattr(npu_mod, "stream", None)
             stream_cls = getattr(npu_mod, "Stream", None)
             use_stream = callable(stream_fn) and (stream_cls is None or isinstance(self.ctx.ccu_stream, stream_cls))
-            with stream_fn(self.ctx.ccu_stream) if use_stream else contextlib.nullcontext():
-                extra = torch.empty((self.stages_per_launch, ), dtype=torch.int64, device=self.ctx.device)
+            with torch.inference_mode(False):
+                with stream_fn(self.ctx.ccu_stream) if use_stream else contextlib.nullcontext():
+                    extra = torch.empty((self.stages_per_launch, ), dtype=torch.int64, device=self.ctx.device)
             if hasattr(extra, "record_stream"):
                 extra.record_stream(self.ctx.ccu_stream)
             ptr, _ = self.ctx.tensor_ptr_and_token(extra)
@@ -1887,11 +1924,13 @@ class CcuPipelinedMailbox:
         stage_exp_byte_off = (ctrl_stage_words - 2) * 8
         stage_unver_byte_off = (ctrl_stage_words - 3) * 8
         stage_prev_ep_byte_off = (ctrl_stage_words - 4) * 8
-        shadow_desc_base_off = _ERR_SIG_BYTE_OFF + 2 * pad_slots * _READY_STRIDE_WORDS * 8
+        exch_base_off = _ERR_EXCH_BASE_BYTE_OFF
+        exch_bank_stride = (_ERR_RING_SLOTS * _READY_STRIDE_WORDS * 8 if stages_per_launch == 1 else _ERR_RING_SLOTS *
+                            8 * 32)
+        err_sig_base_off = exch_base_off + ctx.world_size * exch_bank_stride
+        shadow_desc_base_off = err_sig_base_off + 2 * pad_slots * _READY_STRIDE_WORDS * 8
         shadow_desc_rows = (pad_slices * _DESC_STRIDE_WORDS + _READY_STRIDE_WORDS - 1) // _READY_STRIDE_WORDS
         src_table_off = shadow_desc_base_off + shadow_desc_rows * _READY_STRIDE_WORDS * 8
-        src_slot_rows = (2 * pad_slots + _READY_STRIDE_WORDS - 1) // _READY_STRIDE_WORDS
-        exch_base_off = src_table_off + src_slot_rows * _READY_STRIDE_WORDS * 8
 
         def _emit_tracked_poll_and_agree(
             b: CcuProgramBuilder,
@@ -1982,18 +2021,12 @@ class CcuPipelinedMailbox:
                             b.assign_imm(v_reject_late, 3)
                     with b.if_block(v_reject_late, 0, CCU_COND_EQ, label=f"l2nc_{tag}"):
                         helper.negate_u64(v_cand_ep, v_hint_ep, v_cand_neg, tag)
-                        with b.if_block(v_wake_ep, 0, CCU_COND_NE, label=f"l2wk_{tag}"):
-                            b.add(v_wake_ep, v_one, dst_var=v_tmp)
-                            with b.if_block(v_tmp, 0, CCU_COND_EQ, label=f"l2wki_{tag}"):
-                                b.assign_imm(v_reject_late, 1)
-                            b.add(v_wake_ep, v_cand_neg, dst_var=v_tmp)
-                            with b.if_block(v_tmp, 0, CCU_COND_NE, label=f"l2wkm_{tag}"):
-                                b.assign_imm(v_reject_late, 1)
-                        with b.if_block(v_wake_ep, 0, CCU_COND_EQ, label=f"l2w0_{tag}"):
-                            with b.if_block(v_hint_ep, 0, CCU_COND_NE, label=f"l2hn_{tag}"):
-                                b.add(v_cand_ep, v_hint_ep, dst_var=v_tmp)
-                                with b.if_block(v_tmp, 0, CCU_COND_NE, label=f"l2hnm_{tag}"):
-                                    b.assign_imm(v_reject_late, 1)
+                        b.add(v_wake_ep, v_one, dst_var=v_tmp)
+                        with b.if_block(v_tmp, 0, CCU_COND_EQ, label=f"l2wki_{tag}"):
+                            b.assign_imm(v_reject_late, 1)
+                        b.add(v_wake_ep, v_cand_neg, dst_var=v_tmp)
+                        with b.if_block(v_tmp, 0, CCU_COND_NE, label=f"l2wkm_{tag}"):
+                            b.assign_imm(v_reject_late, 1)
                         with b.if_block(v_reject_late, 0, CCU_COND_EQ, label=f"l2fc_{tag}"):
                             with b.if_block(helper.v_poll_floor_neg, 0, CCU_COND_NE, label=f"l2ex_{tag}"):
                                 b.add(v_cand_ep, helper.v_poll_floor_neg, dst_var=v_tmp)
@@ -2077,14 +2110,14 @@ class CcuPipelinedMailbox:
                         if rt_slots:
                             b.assign_imm(v_off, ready_base_word * 8)
                             b.add(ptr_var, v_off, dst_var=v_dptr)
-                            b.assign_imm(v_off, _ERR_SIG_BYTE_OFF)
+                            b.assign_imm(v_off, err_sig_base_off)
                             b.add(helper.my_err_base, v_off, dst_var=v_eptr)
                             b.assign_imm(v_off, _READY_STRIDE_WORDS * 8)
                             b.assign_var(v_it_cnt, v_rt_slots)
                         else:
                             b.assign_imm(v_off, (ready_base_word + _READY_STRIDE_WORDS) * 8)
                             b.add(ptr_var, v_off, dst_var=v_dptr)
-                            b.assign_imm(v_off, _ERR_SIG_BYTE_OFF + _READY_STRIDE_WORDS * 8)
+                            b.assign_imm(v_off, err_sig_base_off + _READY_STRIDE_WORDS * 8)
                             b.add(helper.my_err_base, v_off, dst_var=v_eptr)
                             b.assign_imm(v_off, _READY_STRIDE_WORDS * 8)
                             b.assign_imm(v_it_cnt, num_slots - 1)
@@ -2104,10 +2137,7 @@ class CcuPipelinedMailbox:
                     b.assign_imm(v_off, _WAKE_EPOCH_WORD * 8)
                     b.add(ptr_var, v_off, dst_var=v_dptr)
                     b.load_gm(v_dptr, v_tmp, 1)
-                    b.assign_imm(v_eptr, 0)
-                    with b.if_block(v_wake_ep, 0, CCU_COND_NE, label=f"l2wke_{tag}"):
-                        b.assign_var(v_eptr, v_cand_neg)
-                    b.add(v_tmp, v_eptr, dst_var=v_tmp)
+                    b.add(v_tmp, v_cand_neg, dst_var=v_tmp)
                     with b.if_block(v_tmp, 0, CCU_COND_NE, label=f"l2wkt_{tag}"):
                         b.assign_imm(helper.v_neg_done, 1)
                     with b.if_block(helper.v_neg_done, 0, CCU_COND_NE, label=f"l2torn_{tag}"):
@@ -2141,7 +2171,7 @@ class CcuPipelinedMailbox:
                                 f"l2clrd_{tag}",
                             )
                         if publish_ready and n_peers > 0:
-                            b.assign_imm(v_off, _ERR_SIG_BYTE_OFF)
+                            b.assign_imm(v_off, err_sig_base_off)
                             b.add(helper.my_err_base, v_off, dst_var=v_eptr)
                             b.store_gm(v_eptr, v_cand_ep, 1)
                         if rt_slots:
@@ -2686,7 +2716,7 @@ class CcuPipelinedMailbox:
                     if rt_slots:
                         helper.fill_strided_gm_var(
                             my_err_base,
-                            _ERR_SIG_BYTE_OFF,
+                            err_sig_base_off,
                             _READY_STRIDE_WORDS * 8,
                             v_rt_slots,
                             helper.v_wire_sent,
@@ -2696,14 +2726,14 @@ class CcuPipelinedMailbox:
                     else:
                         helper.fill_strided_gm(
                             my_err_base,
-                            _ERR_SIG_BYTE_OFF,
+                            err_sig_base_off,
                             _READY_STRIDE_WORDS * 8,
                             num_slots,
                             helper.v_wire_sent,
                             1,
                             "mb_sige_0",
                         )
-                b.assign_imm(helper.v_off, _ERR_SIG_BYTE_OFF)
+                b.assign_imm(helper.v_off, err_sig_base_off)
                 b.add(my_err_base, helper.v_off, dst_var=helper.v_eptr)
                 b.set_addr(la_sig, helper.v_eptr)
                 for w_start in range(0, n_peers, sig_wave_cap):
@@ -2961,7 +2991,7 @@ class CcuPipelinedMailbox:
                     la_sig = b.local_addr(my_err_tok)
                     ra_sig = b.remote_addr()
                     with b.if_block(st_blk[0], 0, CCU_COND_EQ, label="mb_sigerr_f"):
-                        b.assign_imm(v_off, _ERR_SIG_BYTE_OFF)
+                        b.assign_imm(v_off, err_sig_base_off)
                         b.add(my_err_base, v_off, dst_var=v_dptr)
                         b.assign_imm(v_off, _READY_STRIDE_WORDS * 8)
                         b.assign_imm(v_eptr, num_slots)
@@ -2970,7 +3000,7 @@ class CcuPipelinedMailbox:
                         b.add(v_dptr, v_off, dst_var=v_dptr)
                         b.add(v_eptr, v_neg_one, dst_var=v_eptr)
                         b._ext.dowhile_end(v_eptr, 0, CCU_COND_NE, "mb_sige_f")
-                    b.assign_imm(v_off, _ERR_SIG_BYTE_OFF)
+                    b.assign_imm(v_off, err_sig_base_off)
                     b.add(my_err_base, v_off, dst_var=v_eptr)
                     b.set_addr(la_sig, v_eptr)
                     if stages_per_launch > 1 and use_gm_peers:
@@ -3053,9 +3083,9 @@ class CcuPipelinedMailbox:
         chk_exp_byte_off = (chk_stage_words - 2) * 8
         chk_unver_byte_off = (chk_stage_words - 3) * 8
         chk_prev_ep_byte_off = (chk_stage_words - 4) * 8
-        shadow_desc_base_off = _ERR_SIG_BYTE_OFF + 2 * _READY_STRIDE_WORDS * 8
-        shadow_desc_rows = (n_peers * _DESC_STRIDE_WORDS + _READY_STRIDE_WORDS - 1) // _READY_STRIDE_WORDS
-        exch_base_off = shadow_desc_base_off + (shadow_desc_rows + 1) * _READY_STRIDE_WORDS * 8
+        exch_base_off = _ERR_EXCH_BASE_BYTE_OFF
+        err_sig_base_off = exch_base_off + ctx.world_size * _ERR_RING_SLOTS * _READY_STRIDE_WORDS * 8
+        shadow_desc_base_off = err_sig_base_off + 2 * _READY_STRIDE_WORDS * 8
 
         def _emit_chk_poll_and_agree(
             b: CcuProgramBuilder,
@@ -3147,18 +3177,12 @@ class CcuPipelinedMailbox:
                             b.assign_imm(v_reject_c, 3)
                     with b.if_block(v_reject_c, 0, CCU_COND_EQ, label="chk_l2nc"):
                         helper.negate_u64(v_cand_ep, v_hint_c, v_cand_neg, "loc")
-                        with b.if_block(v_wake_c, 0, CCU_COND_NE, label="chk_l2wk"):
-                            b.add(v_wake_c, v_one, dst_var=v_tmp)
-                            with b.if_block(v_tmp, 0, CCU_COND_EQ, label="chk_l2wki"):
-                                b.assign_imm(v_reject_c, 1)
-                            b.add(v_wake_c, v_cand_neg, dst_var=v_tmp)
-                            with b.if_block(v_tmp, 0, CCU_COND_NE, label="chk_l2wkm"):
-                                b.assign_imm(v_reject_c, 1)
-                        with b.if_block(v_wake_c, 0, CCU_COND_EQ, label="chk_l2w0"):
-                            with b.if_block(v_hint_c, 0, CCU_COND_NE, label="chk_l2hn"):
-                                b.add(v_cand_ep, v_hint_c, dst_var=v_tmp)
-                                with b.if_block(v_tmp, 0, CCU_COND_NE, label="chk_l2hnm"):
-                                    b.assign_imm(v_reject_c, 1)
+                        b.add(v_wake_c, v_one, dst_var=v_tmp)
+                        with b.if_block(v_tmp, 0, CCU_COND_EQ, label="chk_l2wki"):
+                            b.assign_imm(v_reject_c, 1)
+                        b.add(v_wake_c, v_cand_neg, dst_var=v_tmp)
+                        with b.if_block(v_tmp, 0, CCU_COND_NE, label="chk_l2wkm"):
+                            b.assign_imm(v_reject_c, 1)
                         with b.if_block(v_reject_c, 0, CCU_COND_EQ, label="chk_l2fc"):
                             with b.if_block(helper.v_poll_floor_neg, 0, CCU_COND_NE, label="chk_l2ex"):
                                 b.add(v_cand_ep, helper.v_poll_floor_neg, dst_var=v_tmp)
@@ -3250,10 +3274,7 @@ class CcuPipelinedMailbox:
                     b.assign_imm(v_off, _WAKE_EPOCH_WORD * 8)
                     b.add(ctrl, v_off, dst_var=v_tmp)
                     b.load_gm(v_tmp, v_dgen_c, 1)
-                    b.assign_imm(v_eptr, 0)
-                    with b.if_block(v_wake_c, 0, CCU_COND_NE, label="chk_wke"):
-                        b.assign_var(v_eptr, v_cand_neg)
-                    b.add(v_dgen_c, v_eptr, dst_var=v_dgen_c)
+                    b.add(v_dgen_c, v_cand_neg, dst_var=v_dgen_c)
                     with b.if_block(v_dgen_c, 0, CCU_COND_NE, label="chk_wkt"):
                         b.assign_imm(helper.v_neg_done, 1)
                     with b.if_block(helper.v_neg_done, 0, CCU_COND_NE, label="chk_torn"):

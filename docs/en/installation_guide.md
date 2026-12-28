@@ -162,7 +162,7 @@ If you need to customize the LLVM build process, follow the steps below to compi
 
 4. **(Optional) Triton-distributed-ascend**: If you use the features of [Triton-distributed-ascend](https://gitcode.com/Ascend/Triton-distributed-ascend), you need to build shmem v1.9.0, the shared-memory communication library, from source.
 
-1.1 Obtain the source code:
+4.1 Obtain the source code:
 
 ```bash
     git clone https://gitcode.com/cann/shmem.git
@@ -170,7 +170,7 @@ If you need to customize the LLVM build process, follow the steps below to compi
     git checkout v1.9.0
 ```
 
-1.2 Compile from source:
+4.2 Compile from source:
 
 Refer to the ['Installation' -> 'Method 3: Build from source' section](https://gitcode.com/cann/shmem/blob/master/README_en.md#installation:~:text=Method%203%3A%20Build%20from%20source) of the [shmem project](https://gitcode.com/cann/shmem) README.md.
 

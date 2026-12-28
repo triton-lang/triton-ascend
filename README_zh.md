@@ -22,6 +22,7 @@ Triton Ascend
 
 ## 🔥 最新消息
 
+- [2026.12.28]Triton Ascend 3.6.0.post4正式版本上线
 - [2026.12.15]Triton Ascend 3.6.0.post3正式版本上线
 - [2026.10.29]Triton Ascend 3.6.0.post2正式版本上线
 - [2026.10.15]Triton Ascend 3.2.2.post2及3.6.0正式版本上线
@@ -78,7 +79,7 @@ Triton Ascend
 ### 快速安装
 
 ```bash
-#以安装triton-ascend 3.6.0.post3 为例
+#以安装triton-ascend 3.6.0.post4 为例
 pip install triton-ascend
 ```
 

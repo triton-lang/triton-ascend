@@ -52,6 +52,8 @@ public:
 
   bool checkCurrentId();
 
+  void resetAndRescan();
+
 private:
   // Scan existing Flag IDs
   // Traverse Module to find all existing flag_id to prevent duplicate

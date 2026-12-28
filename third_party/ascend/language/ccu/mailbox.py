@@ -694,6 +694,26 @@ class _TrackedEpochHelper:
             with b.if_block(self.v_neg_done, 0, CCU_COND_EQ, label=f"{pfx}_nbs_{tag}"):
                 b.assign_imm(self.v_launch_non_below, 1)
 
+    def _emit_substage_barrier(
+        self,
+        slot: int,
+        *,
+        sub_off_var: int | None,
+        fixed_sub_idx: int | None,
+        sub_idx_choices: tuple[int, ...] | None,
+        lbl_pfx: str,
+    ) -> None:
+        b = self.b
+        if self.stages_per_launch <= 1 or fixed_sub_idx is not None:
+            idx = 0 if fixed_sub_idx is None else int(fixed_sub_idx)
+            b.barrier_all(self.chs0, slot=slot, mask=1 << idx)
+            return
+        assert sub_off_var is not None
+        choices = sub_idx_choices if sub_idx_choices is not None else tuple(range(self.stages_per_launch))
+        for s_i in choices:
+            with b.if_block(sub_off_var, s_i * 8, CCU_COND_EQ, label=f"{lbl_pfx}_{s_i}"):
+                b.barrier_all(self.chs0, slot=slot, mask=1 << s_i)
+
     def emit_substage_post_poll_and_agree(
         self,
         ctrl_ptr: int,
@@ -704,6 +724,8 @@ class _TrackedEpochHelper:
         stage_prev_off: int,
         scrub_fn: Any,
         tag: str,
+        fixed_sub_idx: int | None = None,
+        sub_idx_choices: tuple[int, ...] | None = None,
     ) -> None:
         """Execute pre-DMA failure agreement, all-ranks sender-indexed epoch exchange, and substage writeback."""
         b = self.b
@@ -748,7 +770,13 @@ class _TrackedEpochHelper:
                         b.wait_event(self.evs_err[gi], mask)
 
         if self.n_peers > 0 or sync_on_start:
-            b.barrier_all(self.chs0, slot=CCU_NOTIFY_P2P_READY)
+            self._emit_substage_barrier(
+                CCU_NOTIFY_P2P_READY,
+                sub_off_var=sub_off_var,
+                fixed_sub_idx=fixed_sub_idx,
+                sub_idx_choices=sub_idx_choices,
+                lbl_pfx=f"{pfx}_bp2p_{tag}",
+            )
 
         if sub_off_var is not None:
             b.add(self.cur_err_off, sub_off_var, dst_var=self.v_tmp)
@@ -775,6 +803,17 @@ class _TrackedEpochHelper:
                                 b.assign_imm(self.v_cur_mode, _EPOCH_MODE_GLOBAL)
                                 with b.if_block(self.v_tmp, 0, CCU_COND_EQ, label=f"{pfx}_cgp_{tag}"):
                                     b.assign_imm(self.v_cur_mode, _EPOCH_MODE_PER_STAGE)
+                                with b.if_block(self.v_tmp, 0, CCU_COND_NE, label=f"{pfx}_cgn_{tag}"):
+                                    b.assign_imm(self.v_neg_done, 0)
+                                    self.test_msb_u64(
+                                        self.v_tmp,
+                                        self.v_neg_done,
+                                        f"{pfx}_cgm2_{tag}",
+                                        f"cg_{tag}",
+                                        fast_small=True,
+                                    )
+                                    with b.if_block(self.v_neg_done, 1, CCU_COND_EQ, label=f"{pfx}_cgs_{tag}"):
+                                        b.assign_imm(self.v_cur_mode, _EPOCH_MODE_PER_STAGE)
                                 b.assign_imm(self.v_off, _ERR_EPOCH_MODE_BYTE_OFF)
                                 b.add(self.my_err_base, self.v_off, dst_var=self.v_dptr)
                                 b.store_gm(self.v_dptr, self.v_cur_mode, 1)
@@ -825,7 +864,13 @@ class _TrackedEpochHelper:
                                                     self.evs_err[gi], bit)
                     for gi, mask in enumerate(ex_masks):
                         b.wait_event(self.evs_err[gi], mask)
-                b.barrier_all(self.chs0, slot=CCU_NOTIFY_REDUCE_READY)
+                self._emit_substage_barrier(
+                    CCU_NOTIFY_REDUCE_READY,
+                    sub_off_var=sub_off_var,
+                    fixed_sub_idx=fixed_sub_idx,
+                    sub_idx_choices=sub_idx_choices,
+                    lbl_pfx=f"{pfx}_bred_{tag}",
+                )
 
             # Bounded CCU loop scanning all `world_size` sender rows (self bank 0 + peer banks 1..n_peers).
             b.assign_imm(self.v_off, self.exch_base_off)
@@ -1368,63 +1413,79 @@ class CcuPipelinedMailbox:
     ):
         import torch
 
+        import inspect
+        import torch.distributed as dist
+
         self.ctx = ctx
-        if epoch_mode not in ("auto", "global", "per_stage"):
-            raise ValueError(f"epoch_mode must be 'auto', 'global', or 'per_stage', got {epoch_mode!r}")
-        self.epoch_mode = epoch_mode
-        if type(num_chunks) is not int or not 1 <= num_chunks <= 8:
-            raise ValueError("num_chunks must be an integer in [1, 8]")
-        if chunk_bytes is not None and (num_chunks == 1 or type(chunk_bytes) is not int
-                                        or not 1 <= chunk_bytes <= MAX_CCU_WRITE_BYTES):
-            raise ValueError("chunk_bytes requires num_chunks > 1 and a size in [1, 256 MiB]")
-        if max_put_bytes is not None:
-            plan_chunk_bytes(int(max_put_bytes), num_chunks, chunk_bytes)
-        if num_channels not in (1, 2):
-            raise ValueError(f"num_channels must be 1 or 2, got {num_channels}")
+        ex_mb_params = inspect.signature(ctx.exchange_tensor_handles).parameters
+        has_mb_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in ex_mb_params.values())
+        can_collective_err = dist.is_initialized() and ("local_err" in ex_mb_params or has_mb_kw)
 
-        is_multi_src = isinstance(src_tensor, Sequence) and not isinstance(src_tensor, torch.Tensor)
-        if is_multi_src:
-            src_list = tuple(src_tensor)
-            if not src_list:
-                raise ValueError("src_tensor sequence must be non-empty")
-            if num_local_slots is None:
-                num_local_slots = len(src_list)
-            elif int(num_local_slots) != len(src_list):
-                raise ValueError(
-                    f"Per-slot src_tensor sequence length ({len(src_list)}) must equal num_local_slots ({num_local_slots})"
-                )
-        else:
-            src_list = (src_tensor, )  # type: ignore[assignment]
-            if num_local_slots is None:
-                num_local_slots = 1 if num_chunks > 1 else 4
+        try:
+            if epoch_mode not in ("auto", "global", "per_stage"):
+                raise ValueError(f"epoch_mode must be 'auto', 'global', or 'per_stage', got {epoch_mode!r}")
+            self.epoch_mode = epoch_mode
+            if type(num_chunks) is not int or not 1 <= num_chunks <= 8:
+                raise ValueError("num_chunks must be an integer in [1, 8]")
+            if chunk_bytes is not None and (num_chunks == 1 or type(chunk_bytes) is not int
+                                            or not 1 <= chunk_bytes <= MAX_CCU_WRITE_BYTES):
+                raise ValueError("chunk_bytes requires num_chunks > 1 and a size in [1, 256 MiB]")
+            if max_put_bytes is not None:
+                plan_chunk_bytes(int(max_put_bytes), num_chunks, chunk_bytes)
+            if num_channels not in (1, 2):
+                raise ValueError(f"num_channels must be 1 or 2, got {num_channels}")
 
-        if num_chunks > 1 and int(num_local_slots) != 1:
-            raise ValueError("chunked mode uses one logical put per peer, set num_local_slots=1")
-        if type(stages_per_launch) is not int or not 1 <= stages_per_launch <= 8:
-            raise ValueError("stages_per_launch must be an integer in [1, 8]")
-        if num_chunks > 1 and stages_per_launch != 1:
-            raise ValueError("stages_per_launch > 1 is only supported when num_chunks == 1")
-        if int(spin_timeout_iters) < 1:
-            raise ValueError(f"spin_timeout_iters must be >= 1, got {spin_timeout_iters}")
-        if int(initial_epoch) < 1:
-            raise ValueError(f"initial_epoch must be >= 1, got {initial_epoch}")
+            is_multi_src = isinstance(src_tensor, Sequence) and not isinstance(src_tensor, torch.Tensor)
+            if is_multi_src:
+                src_list = tuple(src_tensor)
+                if not src_list:
+                    raise ValueError("src_tensor sequence must be non-empty")
+                if num_local_slots is None:
+                    num_local_slots = len(src_list)
+                elif int(num_local_slots) != len(src_list):
+                    raise ValueError(
+                        f"Per-slot src_tensor sequence length ({len(src_list)}) must equal num_local_slots ({num_local_slots})"
+                    )
+            else:
+                src_list = (src_tensor, )  # type: ignore[assignment]
+                if num_local_slots is None:
+                    num_local_slots = 1 if num_chunks > 1 else 4
 
-        self.num_chunks = num_chunks
-        self.chunk_bytes = chunk_bytes
-        self.num_channels = int(num_channels)
-        self.publish_ready = bool(publish_ready)
-        self.stages_per_launch = int(stages_per_launch)
-        self.spin_timeout_iters = int(spin_timeout_iters)
-        self.num_local_slots = int(num_local_slots)
-        self.num_stages = int(num_stages)
-        self.sync_on_complete = bool(sync_on_complete)
-        self.sync_on_start = num_chunks > 1 if sync_on_start is None else bool(sync_on_start)
-        if self.num_local_slots < 1:
-            raise ValueError(f"num_local_slots must be >= 1, got {self.num_local_slots}")
-        if self.num_stages < 1:
-            raise ValueError(f"num_stages must be >= 1, got {self.num_stages}")
-        if self.num_stages % self.stages_per_launch != 0:
-            raise ValueError("num_stages must be divisible by stages_per_launch")
+            if num_chunks > 1 and int(num_local_slots) != 1:
+                raise ValueError("chunked mode uses one logical put per peer, set num_local_slots=1")
+            if type(stages_per_launch) is not int or not 1 <= stages_per_launch <= 8:
+                raise ValueError("stages_per_launch must be an integer in [1, 8]")
+            if num_chunks > 1 and stages_per_launch != 1:
+                raise ValueError("stages_per_launch > 1 is only supported when num_chunks == 1")
+            if int(spin_timeout_iters) < 1:
+                raise ValueError(f"spin_timeout_iters must be >= 1, got {spin_timeout_iters}")
+            if int(initial_epoch) < 1:
+                raise ValueError(f"initial_epoch must be >= 1, got {initial_epoch}")
+
+            self.num_chunks = num_chunks
+            self.chunk_bytes = chunk_bytes
+            self.num_channels = int(num_channels)
+            self.publish_ready = bool(publish_ready)
+            self.stages_per_launch = int(stages_per_launch)
+            self.spin_timeout_iters = int(spin_timeout_iters)
+            self.num_local_slots = int(num_local_slots)
+            self.num_stages = int(num_stages)
+            self.sync_on_complete = bool(sync_on_complete)
+            self.sync_on_start = num_chunks > 1 if sync_on_start is None else bool(sync_on_start)
+            if self.num_local_slots < 1:
+                raise ValueError(f"num_local_slots must be >= 1, got {self.num_local_slots}")
+            if self.num_stages < 1:
+                raise ValueError(f"num_stages must be >= 1, got {self.num_stages}")
+            if self.num_stages % self.stages_per_launch != 0:
+                raise ValueError("num_stages must be divisible by stages_per_launch")
+        except (ValueError, TypeError) as exc:
+            if can_collective_err:
+                cfg_cls: type[Exception] = TypeError if isinstance(exc, TypeError) else ValueError
+                cfg_kw: dict[str, object] = {"local_err": str(exc) or cfg_cls.__name__}
+                if "err_cls" in ex_mb_params or has_mb_kw:
+                    cfg_kw["err_cls"] = cfg_cls
+                ctx.exchange_tensor_handles(None, cache=False, **cfg_kw)
+            raise
 
         self.src_tensors: tuple[torch.Tensor, ...] = src_list
         self._multi_src = len(self.src_tensors) > 1
@@ -1439,8 +1500,6 @@ class CcuPipelinedMailbox:
             self.ctrl_stage_words = compute_chunked_stage_words(self.n_peers)
         else:
             self.ctrl_stage_words = self.ready_base_word + max(8, self.num_local_slots + 1) * _READY_STRIDE_WORDS
-
-        import inspect
 
         with torch.inference_mode(False):
             self.ctrl_tensor = torch.zeros((self.num_stages, self.ctrl_stage_words), dtype=torch.int64,
@@ -1492,6 +1551,10 @@ class CcuPipelinedMailbox:
         self._stage_status_owners: dict[int, _LaunchStatusRecord] = {}
         torch.npu.synchronize()
 
+        eff_sync_start = bool(self.sync_on_start or ctx.n_peers > 0)
+        eff_sync_done = (bool(self.sync_on_complete)
+                         if num_chunks > 1 else bool(self.sync_on_complete or ctx.n_peers > 0))
+        eff_chk_ch = min(self.num_channels, num_chunks) if num_chunks > 1 else 1
         setup_err: str | None = None
         setup_err_cls: type[Exception] = RuntimeError
         self._launch_status_base_ptr = 0
@@ -1500,6 +1563,7 @@ class CcuPipelinedMailbox:
         self.ctrl_base_ptr, self.ctrl_tok = 0, 0
         self.ready_base_ptr = 0
         self._peer_err_base_ptr, self._peer_err_tok = 0, 0
+        self._kernel_handle: int | tuple[int, ...] = 0
         try:
             self._launch_status_base_ptr, _ = ctx.tensor_ptr_and_token(self._launch_status_pool)
             self.slot_src_handles = tuple(ctx.tensor_ptr_and_token(t) for t in self.src_tensors)
@@ -1508,19 +1572,66 @@ class CcuPipelinedMailbox:
             self.ready_base_ptr, _ = ctx.tensor_ptr_and_token(self.ready_tensor)
             self._peer_err_base_ptr, self._peer_err_tok = ctx.tensor_ptr_and_token(self._peer_err_ring)
             ctx.tensor_ptr_and_token(self.dst_tensor)
+            if num_chunks > 1:
+                self._kernel_handle = self._register_chunked_kernel(
+                    ctx,
+                    num_chunks,
+                    eff_sync_start,
+                    self.sync_on_complete,
+                    eff_chk_ch,
+                    0,
+                    track_peer_status=True,
+                    use_gm_peers=self._use_gm_peers,
+                    force_split=_force_split,
+                    split_tile_peers=_split_tile_peers,
+                )
+            else:
+                eff_ord_ch = min(self.num_channels, self.num_local_slots)
+                use_rt_slots = (not self._multi_src and eff_ord_ch == 1 and self.stages_per_launch == 1
+                                and self.publish_ready and not _force_split and self.ready_base_word == 72
+                                and self.ctrl_stage_words == 136 and not self._use_gm_peers and self.n_peers <= 8)
+                self._kernel_handle = self._register_sidecar_kernel(
+                    ctx,
+                    0 if use_rt_slots else self.num_local_slots,
+                    self.ready_base_word,
+                    self.ctrl_stage_words,
+                    eff_sync_start,
+                    eff_sync_done,
+                    eff_ord_ch,
+                    self.publish_ready,
+                    self.stages_per_launch,
+                    self._use_gm_peers,
+                    self._multi_src,
+                    0,
+                    track_peer_status=True,
+                    force_split=_force_split,
+                    split_tile_peers=_split_tile_peers,
+                )
         except Exception as exc:
             setup_err = str(exc) or type(exc).__name__
             setup_err_cls = (TypeError if isinstance(exc, TypeError) else
                              (RuntimeError if isinstance(exc, RuntimeError) else ValueError))
 
-        # Force collective exchange during setup (propagating any local source/control registration
-        # failure collectively) so asymmetrically failing or replaced buffers never deadlock peers.
-        ex_mb_params = inspect.signature(ctx.exchange_tensor_handles).parameters
-        has_mb_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in ex_mb_params.values())
+        # Force collective exchange during setup (propagating any local source/control/program
+        # registration failure and agreeing on protocol + ready-slot layout on the first gather)
+        # so asymmetrically failing or mismatched mailbox configurations never deadlock peers.
+        mb_meta = (
+            "ccu_mailbox",
+            int(self.num_chunks),
+            int(self.stages_per_launch),
+            bool(self.publish_ready),
+            int(self.num_local_slots) if (self.publish_ready and self.num_chunks == 1) else 0,
+            int(self.num_stages) if (self.publish_ready and self.num_chunks == 1) else 0,
+            eff_sync_start,
+            eff_sync_done,
+            int(eff_chk_ch),
+        )
         if "local_err" in ex_mb_params or has_mb_kw:
             dst_kw: dict[str, object] = {"local_err": setup_err}
             if "err_cls" in ex_mb_params or has_mb_kw:
                 dst_kw["err_cls"] = setup_err_cls
+            if "meta" in ex_mb_params or has_mb_kw:
+                dst_kw["meta"] = mb_meta
             self.peer_dst_handles = ctx.exchange_tensor_handles(
                 self.dst_tensor if setup_err is None else None,
                 cache=False,
@@ -1569,44 +1680,6 @@ class CcuPipelinedMailbox:
         self._err_meta_ptr = int(self._err_meta_tensor.data_ptr())
 
         self._stage_args = [self._launch_args(s) for s in range(self.num_stages)]
-        eff_sync_start = bool(self.sync_on_start or ctx.n_peers > 0)
-        if num_chunks > 1:
-            eff_chk_ch = min(self.num_channels, num_chunks)
-            self._kernel_handle = self._register_chunked_kernel(
-                ctx,
-                num_chunks,
-                eff_sync_start,
-                self.sync_on_complete,
-                eff_chk_ch,
-                0,
-                track_peer_status=True,
-                use_gm_peers=self._use_gm_peers,
-                force_split=_force_split,
-                split_tile_peers=_split_tile_peers,
-            )
-        else:
-            eff_sync_done = bool(self.sync_on_complete or ctx.n_peers > 0)
-            eff_ord_ch = min(self.num_channels, self.num_local_slots)
-            use_rt_slots = (not self._multi_src and eff_ord_ch == 1 and self.stages_per_launch == 1
-                            and self.publish_ready and not _force_split and self.ready_base_word == 72
-                            and self.ctrl_stage_words == 136 and not self._use_gm_peers and self.n_peers <= 8)
-            self._kernel_handle = self._register_sidecar_kernel(
-                ctx,
-                0 if use_rt_slots else self.num_local_slots,
-                self.ready_base_word,
-                self.ctrl_stage_words,
-                eff_sync_start,
-                eff_sync_done,
-                eff_ord_ch,
-                self.publish_ready,
-                self.stages_per_launch,
-                self._use_gm_peers,
-                self._multi_src,
-                0,
-                track_peer_status=True,
-                force_split=_force_split,
-                split_tile_peers=_split_tile_peers,
-            )
 
     @property
     def commit_params(self) -> dict[str, int | bool]:
@@ -1941,6 +2014,8 @@ class CcuPipelinedMailbox:
             blk: tuple[int, ...],
             v_rt_slots: int = 0,
             v_rt_slices: int = 0,
+            fixed_sub_idx: int | None = None,
+            sub_idx_choices: tuple[int, ...] | None = None,
         ) -> None:
             v_off = helper.v_off
             v_dptr = helper.v_dptr
@@ -2296,6 +2371,8 @@ class CcuPipelinedMailbox:
                 stage_prev_off=stage_prev_ep_byte_off,
                 scrub_fn=_scrub_ord,
                 tag=tag,
+                fixed_sub_idx=fixed_sub_idx,
+                sub_idx_choices=sub_idx_choices,
             )
 
         def _emit_ord_payload_waves(
@@ -2551,7 +2628,12 @@ class CcuPipelinedMailbox:
                         b._ext.dowhile_end(v_eptr, 0, CCU_COND_NE, "mb_dscl_s_0")
 
                 if sync_on_start:
-                    b.barrier_all(chs0, slot=CCU_NOTIFY_P2P_READY)
+                    if stages_per_launch <= 1:
+                        b.barrier_all(chs0, slot=CCU_NOTIFY_P2P_READY, mask=1)
+                    else:
+                        for s_u in range(stages_per_launch):
+                            with b.if_block(v_sub_rem, stages_per_launch - s_u, CCU_COND_EQ, label=f"mb_ubp_{s_u}"):
+                                b.barrier_all(chs0, slot=CCU_NOTIFY_P2P_READY, mask=1 << s_u)
 
                 with b.if_block(v_sub_ok, 1, CCU_COND_EQ, label="mb_ok_s0_0"):
                     _emit_ord_payload_waves(
@@ -2844,7 +2926,17 @@ class CcuPipelinedMailbox:
                     v_sub_off = b.var(0)
                     b.assign_var(v_sub_off, blk[1])
 
-                _emit_tracked_poll_and_agree(b, helper, a_ctrl_ptr, v_sub_off, sync_on_start, blk)
+                _emit_tracked_poll_and_agree(
+                    b,
+                    helper,
+                    a_ctrl_ptr,
+                    v_sub_off,
+                    sync_on_start,
+                    blk,
+                    fixed_sub_idx=(0 if is_first else (stages_per_launch - 1 if is_last else None)),
+                    sub_idx_choices=(tuple(range(1, stages_per_launch - 1)) if
+                                     (not is_first and not is_last) else None),
+                )
 
                 b.assign_imm(helper.v_off, _ERR_SPLIT_STATE_BYTE_OFF)
                 b.add(my_err_base, helper.v_off, dst_var=helper.v_dptr)
@@ -3464,7 +3556,7 @@ class CcuPipelinedMailbox:
                     b.add(ctrl, offset, dst_var=ptr)
                     b.store_gm(ptr, v_two, 1)
                 if sync_on_start:
-                    b.barrier_all(chs0, slot=CCU_NOTIFY_P2P_READY)
+                    b.barrier_all(chs0, slot=CCU_NOTIFY_P2P_READY, mask=1)
 
                 with b.if_block(v_local_ok, 1, CCU_COND_EQ, label="chk_ld_0"):
                     b.assign_imm(v_rem_u, num_chunks)
@@ -3499,7 +3591,12 @@ class CcuPipelinedMailbox:
                             bit = wi % 16
                             with b.if_block(v_sent_u[wi], 1, CCU_COND_EQ, label=f"chunk_ack_{i}"):
                                 b.wait_event(ev, 1 << bit)
-                    b.barrier_all(chs0, slot=CCU_NOTIFY_DONE)
+                    if num_chunks <= 1:
+                        b.barrier_all(chs0, slot=CCU_NOTIFY_DONE, mask=1)
+                    else:
+                        for ci_u in range(num_chunks):
+                            with b.if_block(v_rem_u, num_chunks - ci_u, CCU_COND_EQ, label=f"chk_ubr_{ci_u}"):
+                                b.barrier_all(chs0, slot=CCU_NOTIFY_DONE, mask=1 << ci_u)
                     b.store_gm(v_rdy_u, epoch, 1)
                     b.assign_imm(offset, _READY_STRIDE_WORDS * 8)
                     b.add(v_rdy_u, offset, dst_var=v_rdy_u)
@@ -3518,7 +3615,7 @@ class CcuPipelinedMailbox:
                     b._ext.dowhile_end(ptr, 0, CCU_COND_NE, "chk_clrd")
 
                 if sync_on_complete:
-                    b.barrier_all(chs0, slot=CCU_NOTIFY_DONE)
+                    b.barrier_all(chs0, slot=CCU_NOTIFY_DONE, mask=1 << num_chunks)
                 return
 
             my_err_base, my_err_tok, err_meta_ptr, cur_err_off, clr_err_off, status_out_ptr = args[base_len:]
@@ -3552,18 +3649,12 @@ class CcuPipelinedMailbox:
                 [b.var(0) for _ in range(cap_peers)] if double_buf else [],
             )
             v_it_shd = b.var(0)
-            v_it_rem = b.var(0)
-            v_it_rdy = b.var(0)
-            v_len_off = b.var(16)
-            v_cur_len = b.var(0)
 
-            def _emit_one_chunk_lane(ln_idx: int, tag_c: str) -> None:
+            def _emit_one_chunk_lane(ln_idx: int, chunk_idx: int) -> None:
                 lane_chs = lanes[ln_idx]
                 evs0 = events_pair[0]
                 v_sent0 = v_sent_c[0]
-                b.assign_imm(v_len_off, 16)
-                with b.if_block(v_it_rem, 1, CCU_COND_EQ, label=f"chk_istl_{tag_c}"):
-                    b.assign_imm(v_len_off, 24)
+                is_tail = chunk_idx == num_chunks - 1
                 for w_start in range(0, n_peers, pay_wave_cap):
                     w_end = min(n_peers, w_start + pay_wave_cap)
                     for i in range(w_start, w_end):
@@ -3573,10 +3664,9 @@ class CcuPipelinedMailbox:
                         b.assign_imm(v_sent0[wi], 0)
                         b.assign_imm(helper.v_off, shadow_desc_base_off + i * _DESC_STRIDE_WORDS * 8)
                         b.add(my_err_base, helper.v_off, dst_var=v_it_shd)
-                        b.load_gm(v_it_shd, blk_c[0], 3)
-                        b.add(v_it_shd, v_len_off, dst_var=helper.v_tmp)
-                        b.load_gm(helper.v_tmp, v_cur_len, 1)
-                        with b.if_block(v_cur_len, 0, CCU_COND_NE, f"chunk_put_{tag_c}_{i}"):
+                        b.load_gm(v_it_shd, blk_c[0], 4)
+                        length = blk_c[3] if is_tail else blk_c[2]
+                        with b.if_block(length, 0, CCU_COND_NE, f"chunk_put_u{chunk_idx}_{i}"):
                             b.assign_imm(v_sent0[wi], 1)
                             b.set_addr(la_pay, blk_c[0])
                             if not use_gm:
@@ -3588,21 +3678,21 @@ class CcuPipelinedMailbox:
                                 d_base, d_tok = meta_blk[0], meta_blk[1]
                             b.add(d_base, blk_c[1], dst_var=helper.v_tmp)
                             b.set_addr(ra_pay, helper.v_tmp, d_tok)
-                            b.write_mem(lane_chs[i], ra_pay, la_pay, v_cur_len, ev, bit)
-                            b.add(blk_c[0], blk_c[2], dst_var=blk_c[0])
-                            b.add(blk_c[1], blk_c[2], dst_var=blk_c[1])
-                            b.store_gm(v_it_shd, blk_c[0], 2)
+                            b.write_mem(lane_chs[i], ra_pay, la_pay, length, ev, bit)
+                            if not is_tail:
+                                b.add(blk_c[0], blk_c[2], dst_var=blk_c[0])
+                                b.add(blk_c[1], blk_c[2], dst_var=blk_c[1])
+                                b.store_gm(v_it_shd, blk_c[0], 2)
                     for i in range(w_start, w_end):
                         wi = i - w_start
                         ev = evs0[wi // 16]
                         bit = wi % 16
-                        with b.if_block(v_sent0[wi], 1, CCU_COND_EQ, f"chunk_ack_{tag_c}_{i}"):
+                        with b.if_block(v_sent0[wi], 1, CCU_COND_EQ, f"chunk_ack_u{chunk_idx}_{i}"):
                             b.wait_event(ev, 1 << bit)
-                b.barrier_all(lane_chs, slot=CCU_NOTIFY_DONE)
-                b.store_gm(v_it_rdy, helper.v_wire_sent, 1)
-                b.assign_imm(helper.v_off, _READY_STRIDE_WORDS * 8)
-                b.add(v_it_rdy, helper.v_off, dst_var=v_it_rdy)
-                b.add(v_it_rem, helper.v_neg_one, dst_var=v_it_rem)
+                b.barrier_all(lane_chs, slot=CCU_NOTIFY_DONE, mask=1 << chunk_idx)
+                b.assign_imm(helper.v_off, chunk_idx * _READY_STRIDE_WORDS * 8)
+                b.add(ready, helper.v_off, dst_var=helper.v_tmp)
+                b.store_gm(helper.v_tmp, helper.v_wire_sent, 1)
 
             with b.if_block(helper.v_sub_ok, 1, CCU_COND_EQ, label="chk_dma_ok"):
                 if double_buf:
@@ -3640,36 +3730,18 @@ class CcuPipelinedMailbox:
                                 bit = i % 16
                                 with b.if_block(v_sent_prev[i], 1, CCU_COND_EQ, f"chunk_ack_{chunk}_{i}"):
                                     b.wait_event(ev, 1 << bit)
-                            b.barrier_all(chunk_chs, slot=CCU_NOTIFY_DONE)
+                            b.barrier_all(chunk_chs, slot=CCU_NOTIFY_DONE, mask=1 << chunk)
                             b.assign_imm(helper.v_off, chunk * _READY_STRIDE_WORDS * 8)
                             b.add(ready, helper.v_off, dst_var=helper.v_tmp)
                             b.store_gm(helper.v_tmp, helper.v_wire_sent, 1)
-                elif num_channels == 1:
-                    b.assign_imm(v_it_rem, num_chunks)
-                    b.assign_var(v_it_rdy, ready)
-                    b._ext.dowhile_begin("chk_loop")
-                    _emit_one_chunk_lane(0, "l0")
-                    b._ext.dowhile_end(v_it_rem, 0, CCU_COND_NE, "chk_loop")
                 else:
-                    b.assign_imm(v_it_rem, num_chunks)
-                    b.assign_var(v_it_rdy, ready)
-                    num_pairs = num_chunks // 2
-                    if num_pairs >= 1:
-                        v_pair_rem = b.var(num_pairs) if num_pairs > 1 else 0
-                        if num_pairs > 1:
-                            b._ext.dowhile_begin("chk_ploop")
-                        _emit_one_chunk_lane(0, "p0")
-                        _emit_one_chunk_lane(1, "p1")
-                        if num_pairs > 1:
-                            b.add(v_pair_rem, helper.v_neg_one, dst_var=v_pair_rem)
-                            b._ext.dowhile_end(v_pair_rem, 0, CCU_COND_NE, "chk_ploop")
-                    if num_chunks % 2 == 1:
-                        _emit_one_chunk_lane(0, "ptl")
+                    for chunk_idx in range(num_chunks):
+                        _emit_one_chunk_lane(chunk_idx % num_channels, chunk_idx)
 
             helper.emit_launch_cursor_writeback()
 
             if sync_on_complete:
-                b.barrier_all(chs0, slot=CCU_NOTIFY_DONE)
+                b.barrier_all(chs0, slot=CCU_NOTIFY_DONE, mask=1 << num_chunks)
 
             b.store_gm(status_out_ptr, helper.v_agreed_err, 1)
 
@@ -3789,7 +3861,7 @@ class CcuPipelinedMailbox:
                                     with b.if_block(v_sent_t[rel_i], 1, CCU_COND_EQ, f"chunk_ack_c{ci}_{pi}"):
                                         b.wait_event(evs_t[0], 1 << rel_i)
                                 if last_t:
-                                    b.barrier_all(lane_chs, slot=CCU_NOTIFY_DONE)
+                                    b.barrier_all(lane_chs, slot=CCU_NOTIFY_DONE, mask=1 << ci)
                                     b.assign_imm(v_off, ci * _READY_STRIDE_WORDS * 8)
                                     b.add(ready, v_off, dst_var=v_tmp)
                                     b.store_gm(v_tmp, st_blk[2], 1)
@@ -3812,7 +3884,7 @@ class CcuPipelinedMailbox:
             b.add(my_err_base, v_off, dst_var=v_tmp)
             b.load_gm(v_tmp, v_err, 1)
             if sync_on_complete:
-                b.barrier_all(chs0, slot=CCU_NOTIFY_DONE)
+                b.barrier_all(chs0, slot=CCU_NOTIFY_DONE, mask=1 << num_chunks)
             b.store_gm(status_out_ptr, v_err, 1)
 
         handles_c.append(_register_checked_program(ctx, "chunked_mailbox_fini", _build_chk_fini))

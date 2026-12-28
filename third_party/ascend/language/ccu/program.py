@@ -209,11 +209,14 @@ class CcuProgramBuilder:
     def notify_wait(self, channel: int, slot: int = CCU_NOTIFY_DONE, val: int = 1) -> None:
         self._ext.notify_wait(channel, int(slot), int(val))
 
-    def barrier_all(self, channels: tuple[int, ...] | list[int], slot: int = CCU_NOTIFY_DONE) -> None:
+    def barrier_all(self, channels: tuple[int, ...] | list[int], slot: int = CCU_NOTIFY_DONE, mask: int = 1) -> None:
+        mask_i = int(mask)
+        if not (1 <= mask_i <= 0xFFFF):
+            raise ValueError(f"CCU notify mask must be in [1, 0xFFFF], got {mask}")
         for ch in channels:
-            self._ext.notify_record(ch, int(slot), 1)
+            self._ext.notify_record(ch, int(slot), mask_i)
         for ch in channels:
-            self._ext.notify_wait(ch, int(slot), 1)
+            self._ext.notify_wait(ch, int(slot), mask_i)
 
     @contextmanager
     def if_block(self, var: int, imm: int, cond: int = CCU_COND_EQ, label: str | None = None):

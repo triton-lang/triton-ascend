@@ -42,15 +42,10 @@ def data_ptr_neq(out: torch.Tensor, inp: torch.Tensor, out_row: int, in_row: int
 
 
 def _check_inplace_autograd_copy_safe(tensor: torch.Tensor, label: str) -> str | None:
-    """Return an error string if an ATen in-place view/tensor ``copy_`` on ``tensor`` would raise under autograd."""
-    if not (torch.is_grad_enabled() and bool(getattr(tensor, "requires_grad", False))):
-        return None
-    is_leaf = bool(getattr(tensor, "is_leaf", False))
-    base = getattr(tensor, "_base", None)
-    base_leaf_grad = bool(base is not None and getattr(base, "is_leaf", False)
-                          and getattr(base, "requires_grad", False))
-    if is_leaf or base_leaf_grad:
-        return f"{label} cannot perform in-place copy into a leaf Variable (or view of a leaf Variable) that requires_grad"
+    """Return an error string if an ATen in-place view/tensor ``copy_`` on ``tensor`` would fail or corrupt autograd."""
+    if torch.is_grad_enabled() and bool(getattr(tensor, "requires_grad", False)):
+        return (f"{label} cannot perform in-place copy into a tensor or view that requires_grad when grad is enabled; "
+                f"pass a detached destination buffer or use the functional ccu.<op> API")
     return None
 
 
@@ -84,34 +79,27 @@ def _validate_writable_dst_tensor(tensor: torch.Tensor, label: str) -> tuple[str
 
 
 def _tensors_byte_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
-    """Return True if ``a`` and ``b`` share overlapping storage bytes."""
+    """Return True if ``a`` and ``b`` share overlapping absolute byte ranges on the same device."""
     if a.numel() <= 0 or b.numel() <= 0:
         return False
-    us_a = getattr(a, "untyped_storage", None)
-    us_b = getattr(b, "untyped_storage", None)
-    st_a = getattr(a, "stride", None)
-    st_b = getattr(b, "stride", None)
-    if not (callable(us_a) and callable(us_b) and callable(st_a) and callable(st_b)):
-        a_lo = int(a.data_ptr())
-        a_hi = a_lo + int(a.numel()) * int(a.element_size())
-        b_lo = int(b.data_ptr())
-        b_hi = b_lo + int(b.numel()) * int(b.element_size())
-        return a_lo < b_hi and b_lo < a_hi
-    sa = us_a()
-    sb = us_b()
-    if int(sa.data_ptr()) != int(sb.data_ptr()):
+    dev_a = getattr(a, "device", None)
+    dev_b = getattr(b, "device", None)
+    if dev_a is not None and dev_b is not None and dev_a != dev_b:
         return False
 
-    def _bounds(t: torch.Tensor) -> tuple[int, int]:
+    def _abs_bounds(t: torch.Tensor) -> tuple[int, int]:
         eb = int(t.element_size())
-        off = int(t.storage_offset())
-        strides = t.stride()
-        lo = off + sum((int(sz) - 1) * int(st) for sz, st in zip(t.shape, strides) if int(sz) > 1 and int(st) < 0)
-        hi = off + sum((int(sz) - 1) * int(st) for sz, st in zip(t.shape, strides) if int(sz) > 1 and int(st) > 0)
-        return lo * eb, (hi + 1) * eb
+        base_ptr = int(t.data_ptr())
+        st_fn = getattr(t, "stride", None)
+        if not callable(st_fn):
+            return base_ptr, base_ptr + int(t.numel()) * eb
+        strides = st_fn()
+        min_off = sum((int(sz) - 1) * int(st) for sz, st in zip(t.shape, strides) if int(sz) > 1 and int(st) < 0)
+        max_off = sum((int(sz) - 1) * int(st) for sz, st in zip(t.shape, strides) if int(sz) > 1 and int(st) > 0)
+        return base_ptr + min_off * eb, base_ptr + (max_off + 1) * eb
 
-    a_lo, a_hi = _bounds(a)
-    b_lo, b_hi = _bounds(b)
+    a_lo, a_hi = _abs_bounds(a)
+    b_lo, b_hi = _abs_bounds(b)
     return a_lo < b_hi and b_lo < a_hi
 
 
@@ -550,7 +538,7 @@ def ccu_all_gather_into_tensor(
         bool(pre_sync),
         in_tok,
         peer_quads,
-        flush_host_queue=(not on_ccu_stream or did_aten_copy or did_src_clone),
+        flush_host_queue=(not on_ccu_stream or did_aten_copy),
     )
     return ctx.record_completion(caller_stream, async_op)
 

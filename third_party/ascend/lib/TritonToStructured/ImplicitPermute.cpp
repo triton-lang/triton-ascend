@@ -21,6 +21,7 @@
  */
 
 #include "TritonToStructured/ImplicitPermute.h"
+#include "TritonMemoryAccess/NativeSimtLoad.h"
 
 #include "TritonMemoryAccess/MemoryAccessTags.h"
 #include "TritonMemoryAccess/OpFoldResultUtils.h"
@@ -41,6 +42,9 @@ using MemOpTransformer = MemOpConverter::MemOpTransformer;
 
 LogicalResult LoadConverter::matchAndRewrite(triton::LoadOp op,
                                              PatternRewriter &rewriter) const {
+  if (mlir::triton::memory_access::isNativeSimtLoad(op))
+    return failure();
+
   auto loc = op.getLoc();
   auto oldPtr = op.getPtr();
   auto oldMask = op.getMask();

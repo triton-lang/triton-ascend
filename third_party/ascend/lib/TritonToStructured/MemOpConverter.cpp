@@ -21,6 +21,7 @@
  */
 
 #include "TritonToStructured/MemOpConverter.h"
+#include "TritonMemoryAccess/NativeSimtLoad.h"
 
 #include <cassert>
 #include <numeric>
@@ -283,6 +284,9 @@ bool shouldDeferScalarPointerBroadcastStore(Value ptr, Value value) {
 
 LogicalResult LoadConverter::matchAndRewrite(triton::LoadOp op,
                                              PatternRewriter &rewriter) const {
+  if (mlir::triton::memory_access::isNativeSimtLoad(op))
+    return failure();
+
   auto loc = op.getLoc();
   auto oldPtr = op.getPtr();
   auto oldMask = op.getMask();

@@ -21,6 +21,7 @@
  */
 
 #include "TritonToStructured/CannonicalizerConverter.h"
+#include "TritonMemoryAccess/NativeSimtLoad.h"
 
 #include <cassert>
 #include <numeric>
@@ -194,6 +195,9 @@ SplatCmpConverter::matchAndRewrite(arith::CmpIOp cmpOp,
 LogicalResult
 AddPtrSplatConverter::matchAndRewrite(triton::AddPtrOp addPtrOp,
                                       PatternRewriter &rewriter) const {
+  if (mlir::ascend::simt_selection::hasEnclosingVectorMode(addPtrOp, "simt"))
+    return failure();
+
   // Match ptr produced by splat
   auto ptr = addPtrOp.getPtr();
   auto ptrSplatOp = ptr.getDefiningOp<triton::SplatOp>();
@@ -272,6 +276,9 @@ AddPtrSplatConverter::matchAndRewrite(triton::AddPtrOp addPtrOp,
 LogicalResult
 LoadBroadcastConverter::matchAndRewrite(triton::LoadOp loadOp,
                                         PatternRewriter &rewriter) const {
+  if (mlir::triton::memory_access::isNativeSimtLoad(loadOp))
+    return failure();
+
   // Match when ptr is defined by BroadcastOp
   Value ptr = loadOp.getPtr();
   auto ptrBroadcast = ptr.getDefiningOp<triton::BroadcastOp>();

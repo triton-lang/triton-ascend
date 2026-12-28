@@ -24,6 +24,7 @@
 #include "ascend/include/DiscreteMaskAccessConversion/Passes.h"
 
 #include "TritonControlFlowOpt/ControlFlowRewrite.h"
+#include "TritonMemoryAccess/NativeSimtLoad.h"
 #include "ascend/include/TritonToLinalg/LoadStoreConverter.h"
 #include "ascend/include/TritonToLinalg/MaskAnalysis.h"
 #include "ascend/include/TritonToStructured/MemOpConverter.h"
@@ -241,7 +242,8 @@ static void markRuntimeLoopMasks(ModuleOp module) {
       mask = store.getMask();
     else if (auto atomic = dyn_cast<triton::AtomicRMWOp>(op))
       mask = atomic.getMask();
-    if (!dependsOnLoopMask(mask))
+    if (!dependsOnLoopMask(mask) ||
+        mlir::triton::memory_access::isNativeSimtLoad(op))
       return;
     OpBuilder builder(op);
     MaskState state;
@@ -519,6 +521,8 @@ struct DiscreteMaskLoadConversion : OpRewritePattern<triton::LoadOp> {
 
   LogicalResult matchAndRewrite(triton::LoadOp op,
                                 PatternRewriter &rewriter) const final {
+    if (mlir::triton::memory_access::isNativeSimtLoad(op))
+      return failure();
     if (op->hasAttr(ConverterUtils::mixCompileDiscreteMaskAttrName) ||
         op->hasAttr(ConverterUtils::simdDiscreteMaskAttrName) ||
         op->hasAttr(ConverterUtils::axisDiscreteMaskAttrName))

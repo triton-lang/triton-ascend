@@ -24,6 +24,7 @@
 #include "AscendModel/Transforms/SimtSelection.h"
 #include "TritonMemoryAccess/LoadStoreMaskAnalysis.h"
 #include "TritonMemoryAccess/MemoryAccessTags.h"
+#include "TritonMemoryAccess/NativeSimtLoad.h"
 #include "TritonToStructured/PtrAnalysis.h"
 #include "Utils/Utils.h"
 
@@ -1311,6 +1312,9 @@ static LogicalResult tryRewriteBlockPtrStore(triton::StoreOp op,
 
 LogicalResult LoadConverter::matchAndRewrite(triton::LoadOp op,
                                              PatternRewriter &rewriter) const {
+  if (mlir::triton::memory_access::isNativeSimtLoad(op))
+    return failure();
+
   auto loc = op.getLoc();
   (void)loc;
 

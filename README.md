@@ -22,6 +22,7 @@ Triton Ascend
 
 ## 🔥 Latest News
 
+- [2026.12.28] Triton Ascend 3.6.0.post4 official release is now available
 - [2026.12.15] Triton Ascend 3.6.0.post3 official release is now available
 - [2026.10.29] Triton Ascend 3.6.0.post2 official release is now available
 - [2026.10.15] Triton Ascend 3.2.2.post2 and 3.6.0 official releases are now available
@@ -78,7 +79,7 @@ If you need to access Huawei Ascend NPU computing resources for development or t
 ### Quick Installation
 
 ```bash
-# Taking the installation of triton-ascend 3.6.0.post3 as an example
+# Taking the installation of triton-ascend 3.6.0.post4 as an example
 pip install triton-ascend
 ```
 

@@ -61,8 +61,7 @@ static constexpr llvm::StringLiteral interceptrFunc[]{
     "parallel_wall_attn_bwd_kernel_dkv"};
 
 static constexpr llvm::StringLiteral interceptrFuncPrefixes[] = {
-    "triton_tem_fused_flex_attention_backward_bwd_dkdv_",
-    "chunk_kda"};
+    "triton_tem_fused_flex_attention_backward_bwd_dkdv_", "chunk_kda"};
 
 static bool isInterceptedFunc(llvm::StringRef funcName) {
   return llvm::is_contained(interceptrFunc, funcName) ||

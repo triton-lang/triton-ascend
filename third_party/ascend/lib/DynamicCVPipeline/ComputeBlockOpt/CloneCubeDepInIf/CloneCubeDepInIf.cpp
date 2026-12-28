@@ -422,9 +422,11 @@ static LogicalResult processSide(Block *block,
 /// effects) is dead w.r.t. the rest of the program. Mirrors
 /// CloneOps::shouldEraseOpForCube's Rule 2/3:
 ///
-/// * Rule 2 — op has SSA results: erase only when no same-block_id user
-///   of any result remains live. (User is "live" iff it is non-cloned
-///   OR it has not been picked for erasure by the cascading cleanup.)
+/// * Rule 2 — op has SSA results: erase only when no live user of any
+///   result remains. A user outside the same block id (e.g. a nested
+///   region op without its own block_id) still keeps the result live.
+///   (User is "live" iff it is non-cloned OR it has not been picked for
+///   erasure by the cascading cleanup.)
 ///
 /// * Rule 3 — op has no results: erase only when no same-block_id
 ///   exec-after consumer remains live, where exec-after is determined
@@ -479,13 +481,12 @@ static void cleanupSide(Block *block, const MemoryDependenceGraph &memGraph) {
     }
 
     // Decide whether to erase this op.
-    auto hasLiveSameBlockIdUser = [&](Operation *op) {
+    // A user outside the same block id still keeps the result live; erasing
+    // it would destroy a value that is still referenced.
+    auto hasLiveUser = [&](Operation *op) {
       for (auto result : op->getResults()) {
         for (Operation *user : result.getUsers()) {
-          if (erasedOps.contains(user)) {
-            continue;
-          }
-          if (sameBlockId(op, user)) {
+          if (!erasedOps.contains(user)) {
             return true;
           }
         }
@@ -508,7 +509,7 @@ static void cleanupSide(Block *block, const MemoryDependenceGraph &memGraph) {
     bool shouldErase = false;
     if (op->getNumResults() > 0) {
       // Rule 2
-      shouldErase = !hasLiveSameBlockIdUser(op);
+      shouldErase = !hasLiveUser(op);
     } else {
       // Rule 3
       shouldErase = !hasLiveSameBlockIdExecAfter(op);

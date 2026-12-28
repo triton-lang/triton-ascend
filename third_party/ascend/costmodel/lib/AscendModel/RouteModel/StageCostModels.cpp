@@ -4561,15 +4561,18 @@ StageCostEvaluator::evaluate(const StagePartition &partition,
                      !a.isFlatContiguous() && !a.isRuntimeRowContiguous();
             });
       });
-  const bool kernelHasSpecializedNonStridedStage =
+  const bool kernelHasHardSpecializedNonStridedStage =
       llvm::any_of(partition.stages, [](const LogicalStage &st) {
         return st.features.hasDot || st.features.hasIndirectMemory ||
                st.features.hasPrefixScan || st.features.hasAtomicMemory ||
-               (st.costModelKind == StageCostModelKind::RowwiseReduction &&
-                !st.features.hasLoop) ||
                (st.costModelKind == StageCostModelKind::LoopCarriedRecurrence &&
                 (st.features.loopBackedgeCount > 1 ||
                  st.workload.loopBackedges > 1.0));
+      });
+  const bool kernelHasStraightLineReduction =
+      llvm::any_of(partition.stages, [](const LogicalStage &st) {
+        return st.costModelKind == StageCostModelKind::RowwiseReduction &&
+               !st.features.hasLoop;
       });
   llvm::StringSet<> stageIds;
   SimtProfileCache simtProfiles;
@@ -4678,9 +4681,26 @@ StageCostEvaluator::evaluate(const StagePartition &partition,
           !(kernelHasSpecializedNonContigStage && !stage.features.hasLoop &&
             stage.iterationCount <= 1 &&
             (stage.workload.loadBytes + stage.workload.storeBytes) <= 4096.0);
-      const bool allowStridedForStage =
-          !(kernelHasSpecializedNonStridedStage && !stage.features.hasLoop &&
-            stage.iterationCount <= 1);
+      const bool stageIsStandaloneStridedShort =
+          stage.costModelKind != StageCostModelKind::RowwiseReduction &&
+          llvm::any_of(
+              stage.workload.memoryAccesses,
+              [](const StageMemoryAccess &a) {
+                return a.hasStaticLayout() &&
+                       StridedMemoryCostModel::isAccessEligible(a) &&
+                       a.layoutClass() ==
+                           StageMemoryAccess::LayoutClass::StridedShort;
+              }) &&
+          llvm::none_of(stage.workload.memoryAccesses,
+                        [](const StageMemoryAccess &a) {
+                          return a.layoutClass() ==
+                                 StageMemoryAccess::LayoutClass::StridedWide;
+                        });
+      const bool blockStridedForStraightLine =
+          !stage.features.hasLoop && stage.iterationCount <= 1 &&
+          (kernelHasHardSpecializedNonStridedStage ||
+           (kernelHasStraightLineReduction && !stageIsStandaloneStridedShort));
+      const bool allowStridedForStage = !blockStridedForStraightLine;
       std::optional<StageResourceCycles> resources = mapWorkload(
           executionStage, modeProfile, implementation.mode,
           implementation.superblockFactor,

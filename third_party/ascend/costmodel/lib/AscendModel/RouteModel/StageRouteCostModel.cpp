@@ -3162,6 +3162,9 @@ static void applyStridedMemorySchedule(StageRoutePlan &plan,
   const int64_t baseWarps = std::max<int64_t>(1, costTable.baseSimtWarpCount);
 
   double kernelWsBytes = 0.0;
+  bool hasCold1DLd = false;
+  bool hasCold1DSt = false;
+  double maxCold1DIsb = 0.0;
   for (size_t idx = 0; idx < costTable.stages.size(); ++idx) {
     const LogicalStageCost &st = costTable.stages[idx];
     double stageFootprint = st.workload.loadBytes + st.workload.storeBytes;
@@ -3170,9 +3173,20 @@ static void applyStridedMemorySchedule(StageRoutePlan &plan,
     if (sel && sel->resources.stridedMemoryClaimed &&
         !sel->stridedOps.empty()) {
       double stridedFootprint = 0.0;
-      for (const auto &op : sel->stridedOps)
+      for (const auto &op : sel->stridedOps) {
         stridedFootprint +=
             StridedMemoryCostModel::estimateOpFootprintBytes(op);
+        if (op.kind == StridedOpKind::ElemStrided1D) {
+          const int64_t eb = std::max<int64_t>(1, (op.elementBits + 7) / 8);
+          const double isb =
+              static_cast<double>(std::max<int64_t>(1, op.S) * eb);
+          if (op.isStore)
+            hasCold1DSt = true;
+          else
+            hasCold1DLd = true;
+          maxCold1DIsb = std::max(maxCold1DIsb, isb);
+        }
+      }
       stageFootprint = std::max(stageFootprint, stridedFootprint);
     }
     kernelWsBytes +=
@@ -3206,6 +3220,24 @@ static void applyStridedMemorySchedule(StageRoutePlan &plan,
         stFactor, std::max<int64_t>(1, st.iterationCount), isLoop, isCold,
         sel->stridedHasLoopAccum);
 
+    double evalTotalCycles = eval.totalCycles;
+    // Calibrated 1650 MHz hardware cliff: multi-op cold 1D strided Read+Write
+    // kernels with isb >= 128B hit L2/MSHR RW contention when active warps per
+    // core reach >= 32 (W * F >= 32, e.g. GDN_7/8/9 at W=4, F=8 or W=8, F=4).
+    if (isCold && impl.mode == StageMode::SIMT && hasCold1DLd && hasCold1DSt &&
+        maxCold1DIsb >= 128.0) {
+      const int64_t totalWarps = baseWarps * stFactor;
+      if (totalWarps >= 32) {
+        const double warpScale = static_cast<double>(totalWarps) / 32.0;
+        const double isbLog2 = std::log2(maxCold1DIsb / 128.0);
+        const double cliffMult =
+            1.0 + (sParams.system.simtCold1DRwWf32BasePenalty +
+                   sParams.system.simtCold1DRwWf32SlopePerLog2Isb * isbLog2) *
+                      warpScale;
+        evalTotalCycles *= cliffMult;
+      }
+    }
+
     const double oldStage = plan.logicalStageCycles[idx];
     const double handoff = plan.scopeHandoffCycles[idx];
     const double reps = static_cast<double>(
@@ -3224,11 +3256,11 @@ static void applyStridedMemorySchedule(StageRoutePlan &plan,
             ? fullBody
             : 0.0;
     const double newStage =
-        handoff + std::max(eval.totalCycles, reps * nonStridedWave);
+        handoff + std::max(evalTotalCycles, reps * nonStridedWave);
     plan.logicalStageCycles[idx] = newStage;
     plan.totalCycles = std::max(0.0, plan.totalCycles - oldStage + newStage);
     ++stridedStages;
-    stridedTotalCycles += eval.totalCycles;
+    stridedTotalCycles += evalTotalCycles;
   }
 
   if (stridedStages == 0)

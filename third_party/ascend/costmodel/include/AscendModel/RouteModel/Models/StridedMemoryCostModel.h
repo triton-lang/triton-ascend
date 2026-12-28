@@ -256,6 +256,7 @@ public:
     double simd1DMulticoreStoreGknee = 8.722;
     double simd1DMulticoreIsbCutoffB = 64.0;
     double simd1DMulticoreIsbFloor = 0.60;
+    double simd1DMulticoreLoadIsb128Floor = 0.30;
     double simd2DMulticoreCongestionAt56 = 0.18;
     double simtMulticoreCongestionAt56 = 0.12;
     double hbmBwSimdLoadGbs = 1600.0;
@@ -265,11 +266,14 @@ public:
     double hbmBwSimtLoadGbs = 1350.0;
     double hbmBwSimtStoreGbs = 800.0;
     double hbmBwSimtSparseStoreGbs = 710.0;
+    double hbmBwSimtSparseStoreIsb128Gbs = 610.0;
     double hbmRwDuplexFactor = 1.00;
     double simtSbLoadLatKeep = 0.495;
     double simtSbLoadL1282DNs = 6.025;
     double simtSbLoadL1281DNs = 2.2;
     double simtSbStoreCongestionPerLog2F = 0.04;
+    double simtCold1DRwWf32BasePenalty = 0.30;
+    double simtCold1DRwWf32SlopePerLog2Isb = 1.05;
     double firstIterFillSimdUs = 0.10;
     double firstIterFillSimtUs = 0.35;
     double waveDispatchUs = 0.22;

@@ -996,6 +996,9 @@ StridedMemoryParameters::load(llvm::StringRef path) {
         *sys, "simd_1d_multicore_isb_cutoff_B", d.simd1DMulticoreIsbCutoffB);
     d.simd1DMulticoreIsbFloor = readNumberOr(
         *sys, "simd_1d_multicore_isb_floor", d.simd1DMulticoreIsbFloor);
+    d.simd1DMulticoreLoadIsb128Floor =
+        readNumberOr(*sys, "simd_1d_multicore_load_isb128_floor",
+                     d.simd1DMulticoreLoadIsb128Floor);
     d.simd2DMulticoreCongestionAt56 =
         readNumberOr(*sys, "simd_2d_multicore_congestion_at56",
                      d.simd2DMulticoreCongestionAt56);
@@ -1015,6 +1018,9 @@ StridedMemoryParameters::load(llvm::StringRef path) {
         readNumberOr(*sys, "hbm_bw_simt_store_gbs", d.hbmBwSimtStoreGbs);
     d.hbmBwSimtSparseStoreGbs = readNumberOr(
         *sys, "hbm_bw_simt_sparse_store_gbs", d.hbmBwSimtSparseStoreGbs);
+    d.hbmBwSimtSparseStoreIsb128Gbs =
+        readNumberOr(*sys, "hbm_bw_simt_sparse_store_isb128_gbs",
+                     d.hbmBwSimtSparseStoreIsb128Gbs);
     d.hbmRwDuplexFactor =
         readNumberOr(*sys, "hbm_rw_duplex_factor", d.hbmRwDuplexFactor);
     d.simtSbLoadLatKeep =
@@ -1026,6 +1032,12 @@ StridedMemoryParameters::load(llvm::StringRef path) {
     d.simtSbStoreCongestionPerLog2F =
         readNumberOr(*sys, "simt_sb_store_congestion_per_log2F",
                      d.simtSbStoreCongestionPerLog2F);
+    d.simtCold1DRwWf32BasePenalty =
+        readNumberOr(*sys, "simt_cold_1d_rw_wf32_base_penalty",
+                     d.simtCold1DRwWf32BasePenalty);
+    d.simtCold1DRwWf32SlopePerLog2Isb =
+        readNumberOr(*sys, "simt_cold_1d_rw_wf32_slope_per_log2_isb",
+                     d.simtCold1DRwWf32SlopePerLog2Isb);
     d.firstIterFillSimdUs =
         readNumberOr(*sys, "first_iter_fill_simd_us", d.firstIterFillSimdUs);
     d.firstIterFillSimtUs =
@@ -1054,7 +1066,8 @@ bool StridedMemoryParameters::isValid() const {
       system.simd1DMulticoreIsbCutoffB, system.hbmBwSimdLoadGbs,
       system.hbmBwSimdStoreGbs,         system.hbmBwSimd1DStoreRfoGbs,
       system.hbmBwSimtLoadGbs,          system.hbmBwSimtStoreGbs,
-      system.hbmBwSimtSparseStoreGbs,   system.hbmRwDuplexFactor,
+      system.hbmBwSimtSparseStoreGbs,   system.hbmBwSimtSparseStoreIsb128Gbs,
+      system.hbmRwDuplexFactor,
   };
   if (!llvm::all_of(positiveFields, isPos))
     return false;
@@ -1085,8 +1098,11 @@ bool StridedMemoryParameters::isValid() const {
       stageOverlap.simtMultiLoadExtraWeight,
       stageOverlap.simtMultiStoreExtraWeight,
       system.simd1DMulticoreIsbFloor,
+      system.simd1DMulticoreLoadIsb128Floor,
       system.simd2DMulticoreCongestionAt56,
       system.simtMulticoreCongestionAt56,
+      system.simtCold1DRwWf32BasePenalty,
+      system.simtCold1DRwWf32SlopePerLog2Isb,
       system.firstIterFillSimdUs,
       system.firstIterFillSimtUs,
       system.waveDispatchUs,
@@ -1381,7 +1397,11 @@ StridedMemoryCostModel::estimateOpFootprintBytes(const StridedOpDesc &op) {
   } else if (op.kind == StridedOpKind::ElemStrided1D) {
     const int64_t N = std::max<int64_t>(1, op.N);
     const int64_t S = std::max<int64_t>(1, op.S);
-    payload = static_cast<double>(N * eb);
+    // Include total address span N * S * eb so large-isb (256B/512B) cold
+    // buffers whose touched 128B lines dip just under 64 MiB (e.g. 63.9 MiB
+    // inside a 256 MiB allocation) still classify as cold HBM.
+    const double span = static_cast<double>(N) * static_cast<double>(S * eb);
+    payload = std::max(static_cast<double>(N * eb), span);
     l128 = (op.l128Override > 0.0) ? op.l128Override : exactLines1D(N, S * eb);
   } else {
     const int64_t R = std::max<int64_t>(1, op.R);
@@ -1508,7 +1528,7 @@ StridedMemoryCostModel::EvalResult StridedMemoryCostModel::evaluateStageOps(
   // for per-thread register cap 1024 / (W * fCompile))
   llvm::SmallVector<double, 8> ldTimes, stTimes;
   double l128Ld1 = 0.0, l128St1 = 0.0, tLdPipe1 = 0.0;
-  double minIsb1D = 0.0, maxRunB = 0.0;
+  double minIsb1D = 0.0, maxSimt1DStIsb = 0.0, maxRunB = 0.0;
   double hotCrossbarLatUs = 0.0, maxSimtHotCong = 0.0;
   bool has1DLd = false, has1DSt = false;
   bool anySimdScalar = false, hasM1StSerial = false, hasDepCopy = false;
@@ -1552,8 +1572,12 @@ StridedMemoryCostModel::EvalResult StridedMemoryCostModel::evaluateStageOps(
             hasNarrowColdSt = true;
         }
       }
-      if (mode == StageMode::SIMT && op.kind == StridedOpKind::ElemStrided1D)
+      if (mode == StageMode::SIMT && op.kind == StridedOpKind::ElemStrided1D) {
         has1DSt = true;
+        const int64_t ebSt = std::max<int64_t>(1, (op.elementBits + 7) / 8);
+        maxSimt1DStIsb =
+            std::max(maxSimt1DStIsb, static_cast<double>(op.S * ebSt));
+      }
       if (ev.simd1DIsb > 0.0) {
         has1DSt = true;
         minIsb1D =
@@ -1694,8 +1718,10 @@ StridedMemoryCostModel::EvalResult StridedMemoryCostModel::evaluateStageOps(
           // 1D element-strided MTE micro-descriptor crossbar contention applies
           // in both cold HBM and L2-hot residency (tiny at g=2, ~2.4x at g=56).
           const bool isStDom = has1DSt && (tSt1 >= tLd1);
-          const double wIsbFloor =
-              isStDom ? sys.simd1DMulticoreIsbFloor : (isCold ? 1.0 : 0.72);
+          const double coldLdFloor =
+              (minIsb1D >= 128.0) ? sys.simd1DMulticoreLoadIsb128Floor : 1.0;
+          const double wIsbFloor = isStDom ? sys.simd1DMulticoreIsbFloor
+                                           : (isCold ? coldLdFloor : 0.72);
           const double isbProgress =
               isStDom
                   ? (minIsb1D / std::max(1.0, sys.simd1DMulticoreIsbCutoffB))
@@ -1734,11 +1760,13 @@ StridedMemoryCostModel::EvalResult StridedMemoryCostModel::evaluateStageOps(
       const double simdLdBw = sys.hbmBwSimdLoadGbs * burstScale;
       const double bwLd =
           (mode == StageMode::SIMD) ? simdLdBw : sys.hbmBwSimtLoadGbs;
+      const double simtSparseStBw = (has1DSt && maxSimt1DStIsb >= 128.0)
+                                        ? sys.hbmBwSimtSparseStoreIsb128Gbs
+                                        : sys.hbmBwSimtSparseStoreGbs;
       const double bwSt =
           (mode == StageMode::SIMD)
               ? (has1DSt ? sys.hbmBwSimd1DStoreRfoGbs : sys.hbmBwSimdStoreGbs)
-              : (hasSparseColdSt ? sys.hbmBwSimtSparseStoreGbs
-                                 : sys.hbmBwSimtStoreGbs);
+              : (hasSparseColdSt ? simtSparseStBw : sys.hbmBwSimtStoreGbs);
       const double tRoofLd = (ac * l128LdCore * 128.0) / (bwLd * 1e3);
       double tRoofSt = (ac * l128StCore * 128.0) / (bwSt * 1e3);
       if (mode == StageMode::SIMT && hasSparseColdSt && hasNarrowColdSt &&
@@ -1750,10 +1778,15 @@ StridedMemoryCostModel::EvalResult StridedMemoryCostModel::evaluateStageOps(
           std::max({tRoofLd, tRoofSt, (tRoofLd + tRoofSt) / duplex});
       tC = std::max(tC, tRoof);
     }
-    return static_cast<double>(kIters) * tC +
-           ((kIters == 1 || mode == StageMode::SIMT)
-                ? fillUs * static_cast<double>(fEff)
-                : 0.0);
+    const bool pureColdSimtStore = (isCold && mode == StageMode::SIMT &&
+                                    ldTimes.empty() && !stTimes.empty());
+    const double waveFill =
+        (kIters == 1 || mode == StageMode::SIMT)
+            ? (pureColdSimtStore
+                   ? 0.0
+                   : (kIters > 1 ? fillUs * static_cast<double>(fEff) : fillUs))
+            : 0.0;
+    return static_cast<double>(kIters) * tC + waveFill;
   };
 
   const int64_t gAct = std::min(gPhys, pCores);
@@ -1761,8 +1794,14 @@ StridedMemoryCostModel::EvalResult StridedMemoryCostModel::evaluateStageOps(
   const int64_t nWaves = fullWaves + (remCores > 0 ? 1 : 0);
   double totalUs = static_cast<double>(fullWaves) * waveBodyUs(pCores) +
                    (remCores > 0 ? waveBodyUs(remCores) : 0.0);
-  if (isCold && nWaves > 1)
-    totalUs += static_cast<double>(nWaves - 1) * sys.waveDispatchUs;
+  if (isCold && nWaves > 1) {
+    // Straight-line auto_blockify multi-wave loops execute back-to-back inside
+    // an on-core loop without paying full host wave-launch latency per wave.
+    const double dispPerWave = (kIters == 1 && nWaves > 8)
+                                   ? (sys.waveDispatchUs * 0.20)
+                                   : sys.waveDispatchUs;
+    totalUs += static_cast<double>(nWaves - 1) * dispPerWave;
+  }
 
   // Convert us -> 1 GHz system counter cycles (1 us = 1000 ns = 1000 cycles)
   result.waveWindowCycles = oneWaveUs * 1000.0;

@@ -83,6 +83,7 @@ from .sort import vbs32, merge_sort, sort_pairs
 from .dma import (
     LoadL2CachePolicy,
     StoreL2CachePolicy,
+    PadMode,
     AtomicKind,
     UnitFlagMode,
     FixpipeDMAMode,
@@ -184,6 +185,7 @@ __all__ = [
     "AddressSpace",
     "LoadL2CachePolicy",
     "StoreL2CachePolicy",
+    "PadMode",
     "AtomicKind",
     "UnitFlagMode",
     "FixpipeDMAMode",

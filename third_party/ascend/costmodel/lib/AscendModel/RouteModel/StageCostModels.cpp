@@ -1620,22 +1620,22 @@ static std::optional<StageResourceCycles> mapWorkload(
     }
     const bool simtHighPredSpill =
         !simd && (name == "predicate.select" || name == "predicate.cmp") &&
-        totalElements >= 1024.0 &&
-        stage.wholeSimtRegisterPressure &&
+        totalElements >= 1024.0 && stage.wholeSimtRegisterPressure &&
         stage.wholeSimtRegisterPressure->peakLiveUnitsPerThread >= 72 &&
-        stage.wholeSimtRegisterPressure->peakRematerializableUnitsPerThread >= 128;
+        stage.wholeSimtRegisterPressure->peakRematerializableUnitsPerThread >=
+            128;
     for (const auto &[elements, count] : counts) {
       const double workUnits =
           simd ? std::ceil(static_cast<double>(elements) / profile.vectorWidth)
                : static_cast<double>(elements);
       if (elements >= rate->minimumStartupElements)
         resources.operationCompletion += count * rate->startupCycles;
-      const double sbScale =
-          (simtHighPredSpill && superblockFactor > 1)
-              ? (1.0 / static_cast<double>(superblockFactor))
-              : 1.0;
-      const double effThru =
-          simtHighPredSpill ? (rate->throughput * 0.165 * sbScale) : rate->throughput;
+      const double sbScale = (simtHighPredSpill && superblockFactor > 1)
+                                 ? (1.0 / static_cast<double>(superblockFactor))
+                                 : 1.0;
+      const double effThru = simtHighPredSpill
+                                 ? (rate->throughput * 0.165 * sbScale)
+                                 : rate->throughput;
       const double opCycles = count *
                               std::max(0.0, workUnits - rate->freeWorkUnits) /
                               effThru * rate->factor;
@@ -2589,7 +2589,8 @@ static std::optional<StageResourceCycles> mapWorkload(
 
     if (wholeSimt &&
         (stage.costModelKind == StageCostModelKind::LoopCarriedRecurrence ||
-         ((stage.costModelKind == StageCostModelKind::IndependentPipelinedLoop ||
+         ((stage.costModelKind ==
+               StageCostModelKind::IndependentPipelinedLoop ||
            stage.costModelKind == StageCostModelKind::RowwiseReduction ||
            stage.costModelKind == StageCostModelKind::VectorIssue) &&
           profile.activeWarpCount > 1)) &&
@@ -2656,12 +2657,13 @@ static std::optional<StageResourceCycles> mapWorkload(
     for (const auto &[el, cnt] : selIt->second)
       totalPredSelectElems += static_cast<double>(el) * cnt;
   }
-  if (!simd && resources.predicate > 0.0 &&
-      totalPredSelectElems >= 1024.0 &&
+  if (!simd && resources.predicate > 0.0 && totalPredSelectElems >= 1024.0 &&
       stage.wholeSimtRegisterPressure &&
       stage.wholeSimtRegisterPressure->peakLiveUnitsPerThread >= 72 &&
-      stage.wholeSimtRegisterPressure->peakRematerializableUnitsPerThread >= 128) {
-    const double sbMult = superblockFactor > 1 ? static_cast<double>(superblockFactor) : 1.0;
+      stage.wholeSimtRegisterPressure->peakRematerializableUnitsPerThread >=
+          128) {
+    const double sbMult =
+        superblockFactor > 1 ? static_cast<double>(superblockFactor) : 1.0;
     resources.predicate *= (sbMult / 0.165);
   }
   if (simd && fitted.coveredPredicate) {
@@ -2700,16 +2702,14 @@ static std::optional<StageResourceCycles> mapWorkload(
     if (simd && profile.reductionLaneStepsPerCycle > 0.0) {
       double reductionBody = 0.0;
       if (linear1DSimdElements) {
-        const bool all2DWide = !work.reductionGeometryCounts.empty() &&
-                               llvm::all_of(work.reductionGeometryCounts,
-                                            [](const auto &e) {
-                                              return std::get<0>(e.first) > 1 &&
-                                                     std::get<1>(e.first) >= 256;
-                                            });
+        const bool all2DWide =
+            !work.reductionGeometryCounts.empty() &&
+            llvm::all_of(work.reductionGeometryCounts, [](const auto &e) {
+              return std::get<0>(e.first) > 1 && std::get<1>(e.first) >= 256;
+            });
         const double divisor = all2DWide ? 2.8 : 8.0;
-        reductionBody =
-            *linear1DSimdElements /
-            (profile.reductionLaneStepsPerCycle / divisor);
+        reductionBody = *linear1DSimdElements /
+                        (profile.reductionLaneStepsPerCycle / divisor);
       } else {
         reductionBody =
             work.shuffleLaneSteps / profile.reductionLaneStepsPerCycle;
@@ -2722,11 +2722,13 @@ static std::optional<StageResourceCycles> mapWorkload(
           work.shuffleLaneSteps / profile.shuffleLanesPerCycle;
       if (stage.wholeSimtRegisterPressure &&
           stage.wholeSimtRegisterPressure->peakLiveUnitsPerThread >= 72 &&
-          stage.wholeSimtRegisterPressure->peakRematerializableUnitsPerThread >= 128 &&
+          stage.wholeSimtRegisterPressure->peakRematerializableUnitsPerThread >=
+              128 &&
           !work.reductionGeometryCounts.empty()) {
         bool hasMultiRowWideRed = false;
         for (const auto &[geom, rcount] : work.reductionGeometryCounts) {
-          if (rcount > 0.0 && std::get<0>(geom) >= 8 && std::get<1>(geom) >= 256)
+          if (rcount > 0.0 && std::get<0>(geom) >= 8 &&
+              std::get<1>(geom) >= 256)
             hasMultiRowWideRed = true;
         }
         if (hasMultiRowWideRed) {

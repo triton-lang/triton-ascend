@@ -3554,9 +3554,10 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
       double totalWsBytes = 0.0;
       for (const LogicalStageCost &st : costTable.stages) {
         const double stBytes = st.workload.loadBytes + st.workload.storeBytes;
-        totalWsBytes += stBytes *
-                        static_cast<double>(std::max<int64_t>(1, st.iterationCount)) *
-                        static_cast<double>(std::max<int64_t>(1, logicalPrograms));
+        totalWsBytes +=
+            stBytes *
+            static_cast<double>(std::max<int64_t>(1, st.iterationCount)) *
+            static_cast<double>(std::max<int64_t>(1, logicalPrograms));
       }
       if (totalWsBytes > 128.0 * 1024.0 * 1024.0) {
         double perProgHbmFloor = 0.0;
@@ -3564,7 +3565,8 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
           if (acc.layoutClass() != StageMemoryAccess::LayoutClass::StridedShort)
             continue;
           const int64_t isb =
-              (!acc.strides.empty() && acc.strides.back() && acc.elementBits > 0)
+              (!acc.strides.empty() && acc.strides.back() &&
+               acc.elementBits > 0)
                   ? (*acc.strides.back() * (acc.elementBits / 8))
                   : 0;
           if (isb < 128)
@@ -3575,11 +3577,13 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
           if (elems < 32)
             continue;
           const double cyclesPerLine = isb >= 512 ? 8.0 : 5.8;
-          perProgHbmFloor += acc.count * static_cast<double>(elems) * cyclesPerLine;
+          perProgHbmFloor +=
+              acc.count * static_cast<double>(elems) * cyclesPerLine;
         }
         if (perProgHbmFloor > 0.0) {
           const double hbmStageFloor =
-              setup + static_cast<double>(schedule.programsPerSlot) * perProgHbmFloor;
+              setup +
+              static_cast<double>(schedule.programsPerSlot) * perProgHbmFloor;
           if (hbmStageFloor > scaledStageCycles)
             scaledStageCycles = hbmStageFloor;
         }
@@ -3594,9 +3598,10 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
         plan.candidate == StageKernelRouteKind::AllSIMT) {
       double totalWsBytes = 0.0;
       for (const LogicalStageCost &st : costTable.stages) {
-        totalWsBytes += (st.workload.loadBytes + st.workload.storeBytes) *
-                        static_cast<double>(std::max<int64_t>(1, st.iterationCount)) *
-                        static_cast<double>(std::max<int64_t>(1, logicalPrograms));
+        totalWsBytes +=
+            (st.workload.loadBytes + st.workload.storeBytes) *
+            static_cast<double>(std::max<int64_t>(1, st.iterationCount)) *
+            static_cast<double>(std::max<int64_t>(1, logicalPrograms));
       }
       if (totalWsBytes > 64.0 * 1024.0 * 1024.0) {
         double perProgFloor = 0.0;
@@ -3604,7 +3609,8 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
           if (acc.layoutClass() != StageMemoryAccess::LayoutClass::StridedShort)
             continue;
           const int64_t isb =
-              (!acc.strides.empty() && acc.strides.back() && acc.elementBits > 0)
+              (!acc.strides.empty() && acc.strides.back() &&
+               acc.elementBits > 0)
                   ? (*acc.strides.back() * (acc.elementBits / 8))
                   : 0;
           int64_t elems = 1;
@@ -3617,7 +3623,8 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
         }
         if (perProgFloor > 0.0) {
           const double hbmSimtFloor =
-              setup + static_cast<double>(schedule.programsPerSlot) * perProgFloor;
+              setup +
+              static_cast<double>(schedule.programsPerSlot) * perProgFloor;
           if (hbmSimtFloor > scaledStageCycles)
             scaledStageCycles = hbmSimtFloor;
         }
@@ -3635,7 +3642,8 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
           for (int64_t d : acc.shape)
             elems *= std::max<int64_t>(1, d);
           const int64_t isb =
-              (!acc.strides.empty() && acc.strides.back() && acc.elementBits > 0)
+              (!acc.strides.empty() && acc.strides.back() &&
+               acc.elementBits > 0)
                   ? (*acc.strides.back() * (acc.elementBits / 8))
                   : 0;
           if (elems >= 64 && isb <= 64)
@@ -3645,9 +3653,10 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
       if (hasLargeMaskedStridedStore) {
         double wsBytes = 0.0;
         for (const LogicalStageCost &st : costTable.stages) {
-          wsBytes += (st.workload.loadBytes + st.workload.storeBytes) *
-                     static_cast<double>(std::max<int64_t>(1, st.iterationCount)) *
-                     static_cast<double>(std::max<int64_t>(1, logicalPrograms));
+          wsBytes +=
+              (st.workload.loadBytes + st.workload.storeBytes) *
+              static_cast<double>(std::max<int64_t>(1, st.iterationCount)) *
+              static_cast<double>(std::max<int64_t>(1, logicalPrograms));
         }
         const double scale = wsBytes <= 64.0 * 1024.0 * 1024.0 ? 0.54 : 0.65;
         scaledStageCycles = setup + (scaledStageCycles - setup) * scale;
@@ -3687,7 +3696,8 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
           sel->resources.stridedShortStoreCompletion > 0.0) {
         ++stridedStoreStages;
         totalStridedStoreCycles += plan.logicalStageCycles[idx];
-      } else if (st.model == "rowwise_reduction" || st.model == "vector_issue") {
+      } else if (st.model == "rowwise_reduction" ||
+                 st.model == "vector_issue") {
         totalVectorRedCycles += plan.logicalStageCycles[idx];
       }
     }
@@ -3713,9 +3723,10 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
                logicalPrograms >= 56 * 16) {
       double wsBytes = 0.0;
       for (const LogicalStageCost &st : costTable.stages) {
-        wsBytes += (st.workload.loadBytes + st.workload.storeBytes) *
-                   static_cast<double>(std::max<int64_t>(1, st.iterationCount)) *
-                   static_cast<double>(std::max<int64_t>(1, logicalPrograms));
+        wsBytes +=
+            (st.workload.loadBytes + st.workload.storeBytes) *
+            static_cast<double>(std::max<int64_t>(1, st.iterationCount)) *
+            static_cast<double>(std::max<int64_t>(1, logicalPrograms));
       }
       if (wsBytes <= 128.0 * 1024.0 * 1024.0) {
         const double ovFrac = wsBytes <= 64.0 * 1024.0 * 1024.0 ? 0.85 : 0.55;
@@ -3745,7 +3756,8 @@ static bool applyRuntimeSchedule(StageRoutePlan &plan,
         simtStridedLoad += plan.logicalStageCycles[idx];
         for (const StageMemoryAccess &acc : st.workload.memoryAccesses) {
           const int64_t isb =
-              (!acc.strides.empty() && acc.strides.back() && acc.elementBits > 0)
+              (!acc.strides.empty() && acc.strides.back() &&
+               acc.elementBits > 0)
                   ? (*acc.strides.back() * (acc.elementBits / 8))
                   : 0;
           if (isb >= 64)

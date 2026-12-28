@@ -322,11 +322,11 @@ std::optional<double> evaluateStridedShortCompletionFormula(
                   c[1] * std::max(0.0, pairBytes - s[0]));
   }
   case StridedShortFormula::SimtLoadR1: {
-    const double baseVal = std::max(
-        {c[0] * W, c[1] * W * iters * stats.meanWarpLines,
-         fit.intercept + c[2] * std::min(stats.meanWarpLines, 8.0) +
-             c[3] * std::min(stats.meanWarpLines, 4.0) +
-             c[4] * iters + c[5] * distinct(128)});
+    const double baseVal =
+        std::max({c[0] * W, c[1] * W * iters * stats.meanWarpLines,
+                  fit.intercept + c[2] * std::min(stats.meanWarpLines, 8.0) +
+                      c[3] * std::min(stats.meanWarpLines, 4.0) + c[4] * iters +
+                      c[5] * distinct(128)});
     // Independent MICRO 1A measurement on 950PR: bf16/16-bit strided SIMT
     // accesses scale at ~0.026 c/(elem*B) for isb=64..128B in L2; HBM-cold
     // (>64 MiB) wide-stride thrashing is modeled in StageRouteCostModel.

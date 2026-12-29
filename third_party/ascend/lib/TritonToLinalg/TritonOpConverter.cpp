@@ -208,7 +208,7 @@ SelectCanonicalizer::matchAndRewrite(arith::SelectOp op,
   // A select can restore per-lane padding after a broadcast load. A
   // parseable bound alone does not capture an erased rank-zero predicate
   // or a range that wraps at the source integer width.
-  if (!isa<ShapedType>(mask.getType()) || !isSliceableSelectMask(mask))
+  if (!isa<ShapedType>(mask.getType()))
     return failure();
 
   // Parsing can materialize bounds before it knows whether the mask is
@@ -217,7 +217,7 @@ SelectCanonicalizer::matchAndRewrite(arith::SelectOp op,
   OpBuilder builder(op.getContext());
   builder.setInsertionPointToEnd(&helpers);
   MaskState mstate;
-  if (failed(mstate.parse(mask, loc, builder)) || !mstate.isMask()) {
+  if (failed(mstate.parseSelectMask(mask, loc, builder)) || !mstate.isMask()) {
     // Drop temporary uses of source values before notifying listeners.
     helpers.clear();
     return rewriter.notifyMatchFailure(

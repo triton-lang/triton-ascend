@@ -701,7 +701,8 @@ LogicalResult MaskState::divStateScalar(const MaskState &state,
   end = state.end;
   dims = state.dims;
   offsets = state.offsets;
-  division.divisor = state.division.divisor * *quotient;
+  if (llvm::MulOverflow(state.division.divisor, *quotient, division.divisor))
+    return failure();
   division.postScalar = OpFoldResult();
   return success();
 }
@@ -1422,6 +1423,38 @@ static bool isNonWrappingQuotientRange(Value value) {
   return span && ptr::detail::isKnownMultiple(base, llvm::PowerOf2Ceil(span));
 }
 
+// A chain of positive truncating divisions is a single division by the
+// product. Reject shifts between divisions and keep the inverse image of
+// any i32 comparison (including an exclusive upper edge) within index.
+static bool isUnitRangeQuotient(Value value) {
+  if (!getElementTypeOrSelf(value.getType()).isInteger(32))
+    return false;
+  int64_t product = 1;
+  while (auto div = value.getDefiningOp<arith::DivSIOp>()) {
+    auto d = ptr::detail::getIntegerConstant(div.getRhs(), 64);
+    if (failed(d) || !d->isStrictlyPositive() ||
+        d->getSExtValue() > INT32_MAX / product)
+      return false;
+    product *= d->getSExtValue();
+    value = div.getLhs();
+  }
+  if (product == 1)
+    return false;
+  if (ptr::detail::isNonWrappingUnitRange(value))
+    return true;
+  auto sub = value.getDefiningOp<arith::SubIOp>();
+  if (!sub)
+    return false;
+  auto range = sub.getLhs().getDefiningOp<MakeRangeOp>();
+  auto bias = ptr::detail::getIntegerConstant(sub.getRhs(), 64);
+  return range && succeeded(bias) &&
+         ptr::detail::isNonWrappingUnitRange(range.getResult()) &&
+         llvm::isInt<32>(range.getStartAttr().getInt() -
+                         bias->getSExtValue()) &&
+         llvm::isInt<32>(range.getEndAttr().getInt() - 1 -
+                         bias->getSExtValue());
+}
+
 bool isSliceableSelectMask(Value mask) {
   if (isExactAccessMask(mask))
     return true;
@@ -1435,10 +1468,130 @@ bool isSliceableSelectMask(Value mask) {
   auto cmp = mask.getDefiningOp<arith::CmpIOp>();
   if (!cmp || !ptr::detail::isUniformInteger(cmp.getRhs()))
     return false;
-  if (cmp.getPredicate() == arith::CmpIPredicate::eq)
-    return ptr::detail::isNonWrappingUnitRange(cmp.getLhs());
-  return cmp.getPredicate() == arith::CmpIPredicate::slt &&
-         isNonWrappingQuotientRange(cmp.getLhs());
+  switch (cmp.getPredicate()) {
+  case arith::CmpIPredicate::eq:
+    if (ptr::detail::isNonWrappingUnitRange(cmp.getLhs()))
+      return true;
+    [[fallthrough]];
+  case arith::CmpIPredicate::slt:
+  case arith::CmpIPredicate::sle:
+  case arith::CmpIPredicate::sge:
+  case arith::CmpIPredicate::sgt:
+    return isUnitRangeQuotient(cmp.getLhs()) ||
+           isNonWrappingQuotientRange(cmp.getLhs());
+  default:
+    return false;
+  }
+}
+
+// Check the numerator separately from the shift. MaskState::parse checks
+// the loop backedge and computes the shift at the current iteration.
+static bool hasShiftedQuotient(Value lhs) {
+  Value quotient;
+  if (auto add = lhs.getDefiningOp<arith::AddIOp>()) {
+    if (ptr::detail::isUniformInteger(add.getLhs()))
+      quotient = add.getRhs();
+    else if (ptr::detail::isUniformInteger(add.getRhs()))
+      quotient = add.getLhs();
+    else
+      return false;
+  } else if (auto sub = lhs.getDefiningOp<arith::SubIOp>()) {
+    Value rhs = sub.getRhs();
+    if (!ptr::detail::isUniformInteger(rhs))
+      return false;
+    if (auto splat = rhs.getDefiningOp<SplatOp>())
+      rhs = splat.getSrc();
+    // Constant folding -INT64_MIN as an index is undefined.
+    auto bias = ptr::detail::getIntegerConstant(getAsOpFoldResult(rhs), 64);
+    if (succeeded(bias) && bias->isMinSignedValue())
+      return false;
+    quotient = sub.getLhs();
+  } else if (auto arg = dyn_cast<BlockArgument>(lhs)) {
+    auto loop = dyn_cast<scf::ForOp>(arg.getOwner()->getParentOp());
+    if (!loop || loop.getUnsignedCmp() ||
+        !loop.getInductionVar().getType().isInteger(32))
+      return false;
+    quotient = loop.getInitArgs()[arg.getArgNumber() - 1];
+  } else {
+    return false;
+  }
+  if (auto ext = quotient.getDefiningOp<arith::ExtSIOp>())
+    quotient = ext.getIn();
+  return isUnitRangeQuotient(quotient);
+}
+
+// For (q + shift) < limit, the predicate changes at limit and at the
+// signed minimum. Consecutive quotients differ by at most one. If both
+// the true and false ranges are at least as long as the tile, at most
+// one transition is possible, even for an arbitrary runtime shift.
+LogicalResult MaskState::parseSelectMask(Value mask, const Location &loc,
+                                         OpBuilder &builder) {
+  if (isSliceableSelectMask(mask))
+    return parse(mask, loc, builder);
+
+  auto cmp = mask.getDefiningOp<arith::CmpIOp>();
+  if (!cmp || cmp.getPredicate() != arith::CmpIPredicate::slt)
+    return failure();
+  Value lhs = cmp.getLhs();
+  auto tile = dyn_cast<RankedTensorType>(lhs.getType());
+  if (!tile || tile.getRank() != 1 || !tile.hasStaticShape() ||
+      tile.getDimSize(0) <= 1 || !llvm::isInt<32>(tile.getDimSize(0)))
+    return failure();
+  Type type = tile.getElementType();
+  if (!type.isInteger(32) && !type.isInteger(64))
+    return failure();
+  int64_t size = tile.getDimSize(0);
+  unsigned width = type.getIntOrFloatBitWidth();
+  auto limit = ptr::detail::getIntegerConstant(cmp.getRhs(), width);
+  auto min = llvm::APInt::getSignedMinValue(width);
+  if (failed(limit) || (*limit - min).ult(size) || (min - *limit).ult(size) ||
+      !hasShiftedQuotient(lhs))
+    return failure();
+
+  MaskState input;
+  if (failed(input.parse(lhs, loc, builder)) || !input.division.postScalar)
+    return failure();
+  auto start = getConstantIntValue(input.start);
+  auto end = getConstantIntValue(input.end);
+  if (!start || !end || *end - *start != size)
+    return failure();
+  int64_t divisor = input.division.divisor;
+  int64_t firstQ = *start / divisor;
+  int64_t span = (*end - 1) / divisor - firstQ + 1;
+  auto constant = [&](int64_t n) -> Value {
+    return builder.create<arith::ConstantIntOp>(loc, n, width);
+  };
+  Value shift = materializeIndexValue(input.division.postScalar, loc, builder);
+  Value base = builder.create<arith::IndexCastOp>(loc, type, shift);
+  Value first = builder.create<arith::AddIOp>(loc, base, constant(firstQ));
+  Value upper = constant(limit->getSExtValue());
+  Value active = builder.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt,
+                                               first, upper);
+  Value edge = builder.create<arith::SelectOp>(loc, active, upper,
+                                               constant(min.getSExtValue()));
+  // Compute the forward distance at source width, then clip to the
+  // quotient span before scaling back to a numerator coordinate.
+  Value distance = builder.create<arith::SubIOp>(loc, edge, first);
+  distance = builder.create<arith::MinUIOp>(loc, distance, constant(span));
+  Value delta =
+      builder.create<arith::IndexCastOp>(loc, builder.getIndexType(), distance);
+  Value bound = builder.create<arith::AddIOp>(
+      loc, delta, builder.create<arith::ConstantIndexOp>(loc, firstQ));
+  auto boundary = quotientBoundToNumeratorBound(
+      bound, divisor, QuotientBoundary::Lower, loc, builder);
+  if (!boundary)
+    return failure();
+  auto clipped = minOpFoldResult(input.end, boundary, loc, builder);
+  Value cut = materializeIndexValue(
+      subOpFoldResult(clipped, input.start, loc, builder), loc, builder);
+  Value zero = builder.create<arith::ConstantIndexOp>(loc, 0);
+  Value extent = builder.create<arith::ConstantIndexOp>(loc, size);
+  Value tail = builder.create<arith::SubIOp>(loc, extent, cut);
+  offsets.push_back(
+      builder.create<arith::SelectOp>(loc, active, zero, cut).getResult());
+  dims.push_back(
+      builder.create<arith::SelectOp>(loc, active, cut, tail).getResult());
+  return success();
 }
 
 std::optional<MaskState> runMaskAnalysis(Operation *op, OpBuilder &builder) {

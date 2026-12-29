@@ -230,6 +230,32 @@ def test_divsiop_post_division_scalar(post, runtime_post):
     _assert_continuous_mask(compiled)
 
 
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("delta", [0, 1, 2, 3])
+def test_shifted_quotient_signed_edge(dtype, delta):
+    # q spans -1..2. Subtracting a scalar close to INT_MIN makes the
+    # selected lanes a suffix instead of the usual prefix. At 3 it is empty.
+    post = torch.tensor([torch.iinfo(dtype).min + delta], dtype=dtype)
+    q = _trunc_div(torch.arange(16, dtype=dtype) - 5, 4)
+    expected = ((q - post) < 2).int()
+    out = torch.full((16, ), -1, dtype=torch.int32, device="npu")
+    compiled = divsiop_post_division_scalar_kernel[(1, )](post.npu(), out, 16, 4, 5, 2, 0, True)
+    assert torch.equal(out.cpu(), expected)
+    _assert_continuous_mask(compiled)
+
+
+def test_shifted_quotient_two_edges():
+    # The mask is true, false at INT_MAX, then true again from INT_MIN.
+    limit = torch.iinfo(torch.int32).max
+    post = torch.tensor([-limit], dtype=torch.int32)
+    q = _trunc_div(torch.arange(16, dtype=torch.int32) - 5, 4)
+    expected = ((q - post) < limit).int()
+    out = torch.full((16, ), -1, dtype=torch.int32, device="npu")
+    compiled = divsiop_post_division_scalar_kernel[(1, )](post.npu(), out, 16, 4, 5, limit, 0, True)
+    assert torch.equal(out.cpu(), expected)
+    _assert_discrete_mask(compiled)
+
+
 @triton.jit
 def divsiop_loop_quotient_kernel(out_ptr, offs_num: tl.constexpr, divnum: tl.constexpr, shift: tl.constexpr,
                                  bound: tl.constexpr, steps: tl.constexpr):

@@ -162,6 +162,10 @@ public:
   // parse value recursively
   LogicalResult parse(Value operand, const Location &loc, OpBuilder &builder);
 
+  /// Selects can also slice a shifted quotient with one predicate transition.
+  LogicalResult parseSelectMask(Value mask, const Location &loc,
+                                OpBuilder &builder);
+
   tensor::ExtractSliceOp getExtractSlice(Value source, const Location &loc,
                                          OpBuilder &builder) const;
 
@@ -294,7 +298,7 @@ MaskDecomposition decomposeMask(Value mask, Location loc,
 /// Whether parsing this predicate proves the exact active rectangle.
 bool isExactAccessMask(Value mask);
 
-/// Selects may also use guarded points and non-wrapping quotient ranges.
+/// Select predicates supported directly by MaskState::parse.
 bool isSliceableSelectMask(Value mask);
 
 std::optional<MaskState> runMaskAnalysis(Operation *op, OpBuilder &builder);

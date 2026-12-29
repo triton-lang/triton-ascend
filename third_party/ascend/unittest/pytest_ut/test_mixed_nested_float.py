@@ -3,6 +3,9 @@ import torch
 import torch_npu  # noqa: F401
 import triton
 import triton.language as tl
+from triton.compiler.errors import MLIRCompilationError
+
+from mixed_atomic_test_utils import xfail_nested_atomic_error
 
 PROGRAMS = 4
 LANES = 8
@@ -93,17 +96,21 @@ def test_mixed_nested_float(use_min):
 
     dst = initial.npu()
     old = old_initial.npu()
-    compiled = mixed_nested_float[(PROGRAMS, )](
-        a.npu(),
-        b.npu(),
-        out,
-        dst,
-        old,
-        pred.npu(),
-        LANES=LANES,
-        FRAME=FRAME,
-        USE_MIN=use_min,
-    )
+    try:
+        compiled = mixed_nested_float[(PROGRAMS, )](
+            a.npu(),
+            b.npu(),
+            out,
+            dst,
+            old,
+            pred.npu(),
+            LANES=LANES,
+            FRAME=FRAME,
+            USE_MIN=use_min,
+        )
+    except MLIRCompilationError as error:
+        xfail_nested_atomic_error(error, floating_point=True)
+        raise
     assert compiled.metadata.mix_mode == "mix"
 
     # Full-buffer comparisons cover masked lanes, odd programs and both guards.

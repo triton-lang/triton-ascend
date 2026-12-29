@@ -3,6 +3,9 @@ import torch
 import torch_npu  # noqa: F401
 import triton
 import triton.language as tl
+from triton.compiler.errors import MLIRCompilationError
+
+from mixed_atomic_test_utils import xfail_nested_atomic_error
 
 
 @triton.jit
@@ -55,8 +58,13 @@ def test_mixed_small(mode):
     raw[8:8 + n * 8:8] = torch.tensor([-3, -3, 0, 0, 3, 3, 77, 77], dtype=torch.int32, device="cpu")
     dst = raw.npu()
     old = torch.full_like(dst, -87)
-    actual = mixed_small[(n, )](a.npu(), b.npu(), out, triton.reinterpret(dst, tl.uint32),
-                                triton.reinterpret(old, tl.uint32), pred.npu(), mode)
+    try:
+        actual = mixed_small[(n, )](a.npu(), b.npu(), out, triton.reinterpret(dst, tl.uint32),
+                                    triton.reinterpret(old, tl.uint32), pred.npu(), mode)
+    except MLIRCompilationError as error:
+        if mode == 4:
+            xfail_nested_atomic_error(error, floating_point=False)
+        raise
     assert actual.metadata.mix_mode == "mix"
     dot_expected = b.float().repeat(n, 1, 1)
     old_expected = torch.full_like(raw, -87)

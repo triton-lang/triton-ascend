@@ -29,6 +29,7 @@
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Matchers.h"
+#include "mlir/IR/TypeUtilities.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
@@ -363,6 +364,13 @@ static void rewriteModule(ModuleOp moduleOp, IRRewriter &rw) {
   for (Operation *op : ordered) {
     if (op->getBlock() != pidBlock)
       return;
+    // Arithmetic inside the group can carry index values. An external
+    // index would need tt.splat or tt.broadcast, which only accept Triton
+    // element types. Check before rewriting the first operation.
+    for (Value input : op->getOperands())
+      if (getElementTypeOrSelf(input).isIndex() &&
+          !region.contains(input.getDefiningOp()))
+        return;
     if (!isa<triton::LoadOp, triton::StoreOp>(op) && op->getNumOperands() == 0)
       return;
     if (auto sel = dyn_cast<arith::SelectOp>(op)) {

@@ -20,6 +20,7 @@
  * THE SOFTWARE.
  */
 
+#include "../Analysis/AnalysisHelpers.h"
 #include "../MemoryStages.h"
 #include "Optimization.h"
 #include "TritonMemoryAccess/Analysis/AccessLayout.h"
@@ -486,9 +487,13 @@ NormalizeAccessLayout<Op>::matchAndRewrite(Op op, PatternRewriter &rw) const {
              !source.template getDefiningOp<MakeTensorPtrOp>()) {
     return failure();
   }
-  // End the analysis session before changing any source operation.
+  // Chunk coalescing follows every use of a program ID. Keep only the
+  // address calculations actually used by the rewritten access.
+  AnalysisHelpers helpers;
   auto info = [&]() {
-    ptr::PtrAnalysis analysis(rw, ptr::PtrAnalysis::Widening::RequireProof);
+    OpBuilder builder(op, &helpers);
+    ptr::PtrAnalysis analysis(builder,
+                              ptr::PtrAnalysis::Widening::RequireProof);
     return analysis.analyze(source);
   }();
   if (failed(info))

@@ -37,6 +37,81 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
 }
 
 // -----
+// The batch offset and tile origin are independent. Unused index arithmetic
+// from layout analysis must not be lifted into the group.
+// CHECK-LABEL: module attributes {hacc.coalesce_axis = 1 : i32, hacc.coalesce_factor = 16 : i32
+// CHECK-LABEL: func.func @chunk_batch
+// CHECK-DAG: %[[ROW:.*]] = arith.muli %arg7, %c512_i32 : i32
+// CHECK-DAG: %[[TILE:.*]] = arith.muli %arg8, %c256_i32 : i32
+// CHECK-DAG: %[[R:.*]] = arith.index_cast %[[ROW]] : i32 to index
+// CHECK-DAG: %[[T:.*]] = arith.index_cast %[[TILE]] : i32 to index
+// CHECK: %[[BASE:.*]] = arith.addi %[[R]], %[[T]] : index
+// CHECK-DAG: %[[SRC:.*]] = memref.reinterpret_cast %arg2 to offset: [%[[BASE]]], sizes: [16, 16], strides: [16, 1]
+// CHECK-DAG: %[[DST:.*]] = memref.reinterpret_cast %arg3 to offset: [%[[BASE]]], sizes: [16, 16], strides: [16, 1]
+// CHECK: %[[READ:.*]] = memref.subview %[[SRC]][0, 0] [%[[SIZE:[a-zA-Z0-9_]+]], %[[SIZE]]]
+// CHECK: memref.copy %[[READ]],
+// CHECK: %[[WRITE:.*]] = memref.subview %[[DST]][0, 0] [%[[SIZE]], %[[SIZE]]]
+// CHECK: bufferization.materialize_in_destination {{.*}} in writable %[[WRITE]]
+module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
+  tt.func public @chunk_batch(%src: !tt.ptr<f32>, %dst: !tt.ptr<f32>) {
+    %x = tt.get_program_id x : i32
+    %y = tt.get_program_id y : i32
+    %c16 = arith.constant 16 : i32
+    %c512 = arith.constant 512 : i32
+    %end = arith.constant dense<512> : tensor<16xi32>
+    %zero = arith.constant dense<0.0> : tensor<16xf32>
+    %tile = arith.muli %y, %c16 : i32
+    %start = tt.splat %tile : i32 -> tensor<16xi32>
+    %lane = tt.make_range {end = 16 : i32, start = 0 : i32} : tensor<16xi32>
+    %offsets = arith.addi %start, %lane : tensor<16xi32>
+    %mask = arith.cmpi slt, %offsets, %end : tensor<16xi32>
+    %row = arith.muli %x, %c512 : i32
+    %a = tt.addptr %src, %row : !tt.ptr<f32>, i32
+    %b = tt.addptr %dst, %row : !tt.ptr<f32>, i32
+    %aa = tt.splat %a : !tt.ptr<f32> -> tensor<16x!tt.ptr<f32>>
+    %bb = tt.splat %b : !tt.ptr<f32> -> tensor<16x!tt.ptr<f32>>
+    %ap = tt.addptr %aa, %offsets : tensor<16x!tt.ptr<f32>>, tensor<16xi32>
+    %bp = tt.addptr %bb, %offsets : tensor<16x!tt.ptr<f32>>, tensor<16xi32>
+    %value = tt.load %ap, %mask, %zero : tensor<16x!tt.ptr<f32>>
+    tt.store %bp, %value, %mask : tensor<16x!tt.ptr<f32>>
+    tt.return
+  }
+}
+
+// -----
+// A live external index cannot be broadcast with Triton operations.
+// CHECK-LABEL: module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">}
+// CHECK-LABEL: func.func @chunk_live_index
+// CHECK: arith.addi {{.*}} : index
+// CHECK: arith.sitofp
+// CHECK: arith.addf
+// CHECK: bufferization.materialize_in_destination
+module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">, hacc.grid_num_tiles = 32 : i32} {
+  tt.func public @chunk_live_index(%src: !tt.ptr<f32>, %dst: !tt.ptr<f32>, %x: i32) {
+    %y = tt.get_program_id y : i32
+    %c16 = arith.constant 16 : i32
+    %tile = arith.muli %y, %c16 : i32
+    %start = tt.splat %tile : i32 -> tensor<16xi32>
+    %lane = tt.make_range {end = 16 : i32, start = 0 : i32} : tensor<16xi32>
+    %offsets = arith.addi %start, %lane : tensor<16xi32>
+    %a = tt.splat %src : !tt.ptr<f32> -> tensor<16x!tt.ptr<f32>>
+    %b = tt.splat %dst : !tt.ptr<f32> -> tensor<16x!tt.ptr<f32>>
+    %ap = tt.addptr %a, %offsets : tensor<16x!tt.ptr<f32>>, tensor<16xi32>
+    %bp = tt.addptr %b, %offsets : tensor<16x!tt.ptr<f32>>, tensor<16xi32>
+    %value = tt.load %ap : tensor<16x!tt.ptr<f32>>
+    %i = arith.index_cast %x : i32 to index
+    %j = arith.index_cast %y : i32 to index
+    %sum = arith.addi %i, %j : index
+    %n = arith.index_cast %sum : index to i32
+    %f = arith.sitofp %n : i32 to f32
+    %bias = tt.splat %f : f32 -> tensor<16xf32>
+    %result = arith.addf %value, %bias : tensor<16xf32>
+    tt.store %bp, %result : tensor<16x!tt.ptr<f32>>
+    tt.return
+  }
+}
+
+// -----
 // Unmasked kernels do not carry a static tile count in the IR. The pass cannot
 // prove runtime grid[axis] is >= H and divisible by H, so it must leave the
 // kernel uncoalesced.

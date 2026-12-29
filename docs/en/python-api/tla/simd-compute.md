@@ -254,31 +254,6 @@ Logically concatenates two same-type registers and returns vectors of their even
 | `src1` | `tla.vector` | First operand. int8/16/32, uint8/16/32, float8e4nv (E4M3FN), float8e5 (E5M2), float16, bfloat16, or float32. Both inputs must match in dtype (including signedness) and lane count. A mismatch raises `ValueError`. | Required |
 | `src2` | `tla.vector` | Second operand. int8/16/32, uint8/16/32, float8e4nv (E4M3FN), float8e5 (E5M2), float16, bfloat16, or float32. Both inputs must match in dtype (including signedness) and lane count. A mismatch raises `ValueError`. | Required |
 
-## `tla.simd.vtrc`
-
-`tla.simd.vtrc(src, mask=None, mode=tla.simd.MODE.ZEROING)`
-
-Rounds each active lane to the nearest integral float32 value. Ties go to even, so `2.5` and `3.5` become `2.0` and `4.0`. The result stays in FP32 even for values outside the int32 range.
-
-**IR**. `ave.hir.vtrc` with `rint` rounding.
-
-| Parameter | Type | Meaning and constraints | Default |
-| --- | --- | --- | --- |
-| `src` | `tla.vector` | One full register of 64 float32 lanes. | Required |
-| `mask` | `tla.vector` or `None` | A 64-lane predicate. | All active |
-| `mode` | `tla.simd.MODE` | `ZEROING` and `MERGING` both produce zero in inactive lanes. | `ZEROING` |
-
-A floating-point GCD loop can use a rounded quotient to form a centered remainder. The example assumes exactly representable integers and nonzero divisors in active lanes.
-
-```python
-with tla.scope.simd():
-    a = tla.simd.vlds(dividend[0])
-    b = tla.simd.vlds(divisor[0])
-    q = tla.simd.vtrc(tla.simd.vdiv(a, b))
-    r = tla.simd.vabs(tla.simd.vsub(a, tla.simd.vmul(q, b)))
-    tla.simd.vsts(remainder[0], r)
-```
-
 ## `tla.simd.vcvt`
 
 `tla.simd.vcvt(src, target_dtype, mask=None, round=tla.simd.ROUND.R, sat=True, part=tla.simd.PART.EVEN, mode=tla.simd.MODE.ZEROING)`

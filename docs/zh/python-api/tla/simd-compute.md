@@ -438,31 +438,6 @@ def vdintlv_kernel(first_ub, second_ub):
         even_values, odd_values = tla.simd.vdintlv(first_values, second_values)
 ```
 
-## `tla.simd.vtrc`
-
-`tla.simd.vtrc(src, mask=None, mode=tla.simd.MODE.ZEROING)`
-
-将每个有效元素舍入到最近的整数值，中点取偶数。例如，`2.5` 和 `3.5` 分别得到 `2.0` 和 `4.0`。返回值保持 FP32 类型，避免经过 INT32 时发生溢出。
-
-编译生成采用 `rint` 舍入模式的 `ave.hir.vtrc`。
-
-| 参数名 | 参数含义 | 参数类型 | 合法参数范围 | 其他约束 | 默认值 |
-| --- | --- | --- | --- | --- | --- |
-| `src` | 源寄存器 | tla.vector | float32 | 满寄存器，64 个元素 | 必填 |
-| `mask` | 谓词掩码 | tla.vector 或 None | 64 个 int1 元素 | 与源寄存器元素数相同 | 全部有效 |
-| `mode` | 掩码模式 | tla.simd.MODE | `ZEROING`、`MERGING` | 两种模式下无效位置均为零 | `ZEROING` |
-
-Gcd 的浮点分支可以用舍入后的商计算中心余数。下例假设输入整数可由 FP32 精确表示，并且有效位置的除数均非零。
-
-```python
-with tla.scope.simd():
-    a = tla.simd.vlds(dividend[0])
-    b = tla.simd.vlds(divisor[0])
-    q = tla.simd.vtrc(tla.simd.vdiv(a, b))
-    r = tla.simd.vabs(tla.simd.vsub(a, tla.simd.vmul(q, b)))
-    tla.simd.vsts(remainder[0], r)
-```
-
 ## `tla.simd.vcvt`
 
 签名：`tla.simd.vcvt(src, target_dtype, mask=None, round=tla.simd.ROUND.R, sat=True, part=tla.simd.PART.EVEN, mode=tla.simd.MODE.ZEROING)`

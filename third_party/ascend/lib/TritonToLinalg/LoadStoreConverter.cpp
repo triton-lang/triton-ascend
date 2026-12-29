@@ -1555,9 +1555,9 @@ StoreConverter::matchAndRewrite(triton::StoreOp op, OpAdaptor adaptor,
                           pointerInfos, rewriter);
     if (failed(boundary))
       return rewriter.notifyMatchFailure(op, "missing block boundary facts");
-    if (succeeded(storeWithUnitBoundaryGuard(
-            op, val, ptr, boundary->tileStarts, boundary->sizes, rewriter,
-            createStore)))
+    if (succeeded(storeWithUnitBoundaryGuard(op, val, ptr, boundary->tileStarts,
+                                             boundary->sizes, rewriter,
+                                             createStore)))
       return success();
     auto srcSlice = mlir::ConverterUtils::makeExtractSliceOp(
         val, boundary->tileStarts, boundary->sizes, loc, rewriter);

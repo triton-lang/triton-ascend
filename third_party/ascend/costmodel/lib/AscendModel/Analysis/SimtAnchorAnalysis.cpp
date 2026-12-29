@@ -477,14 +477,21 @@ analyzeAnchor(Operation *op, bool compileOn91095,
     const std::string inputType = input ? getScalarTypeName(input) : "unknown";
     const std::string resultType =
         result ? getScalarTypeName(result) : "unknown";
+    // Histogram has no SIMD implementation, but the A5 vector histogram
+    // helper is legal inside a whole-kernel SIMT route.  Keeping
+    // allSimtOnly=false made Auto report only the mixed candidate; the Auto
+    // contract deliberately permits whole-kernel SIMD or SIMT and never
+    // materializes mixed scopes, so such kernels then failed with "no
+    // materializable candidate" before lowering.  Preserve the mixed route
+    // for explicit scope selection while allowing Auto to choose pure SIMT.
     descriptor.lowerability.allSimd = false;
-    descriptor.lowerability.allSimtOnly = false;
     bool supported = input && result && input.hasStaticShape() &&
                      result.hasStaticShape() && input.getRank() == 1 &&
                      result.getRank() == 1 &&
                      (inputType == "i8" || inputType == "i16" ||
                       inputType == "i32" || inputType == "i64") &&
                      resultType == "i32" && inputElements > 0 && numBins > 0;
+    descriptor.lowerability.allSimtOnly = supported;
     if (!supported)
       descriptor.lowerability.mixed = false;
   } else if (name == "tt.scan") {
@@ -661,6 +668,42 @@ bool mlir::ascend::hasSimtAnchorInBody(Operation *operation) {
 SimtAnchorPlan mlir::ascend::buildMixedSimtAnchorPlan(ModuleOp module,
                                                       bool compileOn91095) {
   SimtAnchorPlan plan;
+  // Kernel-wide SIMT unsupported-pattern deny list.  Two A5 failure patterns
+  // crash below the anchor plan level, so no anchor-local lowerability check
+  // can exclude them:
+  //  * A loaded-index-dependent tt.store with a rank >= 2 pointer/value tile
+  //    (2-D scatter) fails the BiShengSIMT pipeline with unsupported tensor
+  //    slicing (pytest_index_put: tensor<8x32xf32> vs tensor<32xf32>).
+  //    Whole-kernel SIMT and mixed are illegal; the SIMD pipeline lowers
+  //    this pattern correctly.  1-D scatters are unaffected and keep their
+  //    all_simt_only eligibility (pytest_indirect_store_b8,
+  //    pytest_strided_scatter_f32_s16 both PASS via all_simt_only).
+  //  * A loaded-index gather feeding tt.dot crashes the mixed lowering at
+  //    runtime (A5 device error 507015, gather_dot_f16_k16_p112) while
+  //    whole-kernel SIMT executes the same pattern correctly
+  //    (gather_dot_f16_k16 PASS via all_simt_only).  Only mixed is denied;
+  //    gather-only kernels without dot keep mixed
+  //    (grid_stride_gather_p224 PASS).
+  bool rankTwoLoadedIndexScatter = false;
+  bool loadedIndexLoad = false;
+  bool dotOperation = false;
+  module.walk<WalkOrder::PreOrder>([&](Operation *operation) {
+    llvm::StringRef name = operation->getName().getStringRef();
+    if (isLoadedIndexDependentMemoryOp(operation)) {
+      if (name == "tt.store") {
+        if (auto pointerType = llvm::dyn_cast<RankedTensorType>(
+                operation->getOperand(0).getType()))
+          rankTwoLoadedIndexScatter |= pointerType.getRank() >= 2;
+      } else if (name == "tt.load") {
+        loadedIndexLoad = true;
+      }
+    }
+    dotOperation |= name == "tt.dot";
+  });
+  if (rankTwoLoadedIndexScatter)
+    plan.kernelLowerability.allSimtOnly = false;
+  const bool mixedDeniedByPattern =
+      rankTwoLoadedIndexScatter || (loadedIndexLoad && dotOperation);
   auto memory = collectUnstructuredMemoryOps(module);
   llvm::DenseSet<Operation *> unstructuredMemory(memory.begin(), memory.end());
   llvm::DenseSet<Operation *> operationsInPlannedScope;
@@ -697,6 +740,7 @@ SimtAnchorPlan mlir::ascend::buildMixedSimtAnchorPlan(ModuleOp module,
     anyMixed |= anchor.lowerability.mixed;
     mixedBlocked |= !anchor.lowerability.mixed && !anchor.lowerability.allSimd;
   }
-  plan.kernelLowerability.mixed = anyMixed && !mixedBlocked;
+  plan.kernelLowerability.mixed =
+      anyMixed && !mixedBlocked && !mixedDeniedByPattern;
   return plan;
 }

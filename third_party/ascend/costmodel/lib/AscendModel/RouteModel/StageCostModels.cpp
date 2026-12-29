@@ -4574,6 +4574,11 @@ StageCostEvaluator::evaluate(const StagePartition &partition,
         return st.costModelKind == StageCostModelKind::RowwiseReduction &&
                !st.features.hasLoop;
       });
+  const bool kernelHasUserLoop =
+      llvm::any_of(partition.stages, [](const LogicalStage &st) {
+        return st.costModelKind != StageCostModelKind::AutoBlockifyLoop &&
+               (st.features.hasLoop || st.iterationCount > 1);
+      });
   llvm::StringSet<> stageIds;
   SimtProfileCache simtProfiles;
 
@@ -4682,6 +4687,7 @@ StageCostEvaluator::evaluate(const StagePartition &partition,
             stage.iterationCount <= 1 &&
             (stage.workload.loadBytes + stage.workload.storeBytes) <= 4096.0);
       const bool stageIsStandaloneStridedShort =
+          !kernelHasUserLoop &&
           stage.costModelKind != StageCostModelKind::RowwiseReduction &&
           llvm::any_of(
               stage.workload.memoryAccesses,

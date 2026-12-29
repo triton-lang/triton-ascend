@@ -2978,6 +2978,7 @@ def test_ccu_program_builder_and_mailbox_layout():
     _check_round19_regressions()
     _check_round20_regressions()
     _check_round21_regressions()
+    _check_round22_regressions()
     init_get_15 = vars(ctx_mod.CcuContext)["get"]
     alloc_bar_15 = threading.Barrier(2, timeout=3)
     first_alloc_15 = threading.Event()
@@ -7036,6 +7037,226 @@ def _check_round21_regressions() -> None:
     for nt_op in ("all_reduce", "all_gather", "reduce_scatter", "all_to_all", "allgather_matmul",
                   "matmul_reduce_scatter"):
         assert _run_ws_or_nested_pair(f"nested:{nt_op}") == (["TypeError", "TypeError"], [1, 1], [0, 0]), nt_op
+
+
+def _check_round22_regressions() -> None:
+    """Verify Round 22 GEMM failure collective propagation, workspace stream tracking & work joining on failure, and partial-write range versions."""
+    import ast
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import nullcontext
+    from importlib import import_module
+    import textwrap
+    import threading
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    co_m = import_module(".collectives", ccu.__name__)
+    ctx_m = import_module(".context", ccu.__name__)
+    ops_m = import_module(".ops", ccu.__name__)
+
+    src_txt = Path(__file__).read_text()
+    ns_h: dict = {"ccu": ccu, "pytest": pytest, "torch": torch}
+    for nd in ast.walk(ast.parse(src_txt)):
+        if getattr(nd, "name", "") in {"_RecordingMockExt", "_MockMailboxCtx"}:
+            exec(textwrap.dedent(ast.get_source_segment(src_txt, nd)), ns_h)
+    _MockCtxCls = ns_h["_MockMailboxCtx"]
+    oom_cls = getattr(torch, "OutOfMemoryError", RuntimeError)
+    orig_mm = torch.matmul
+
+    # 1. Partial-write autograd `_version` tracking only bumps aliases overlapping actually written slices/panels
+    s1 = SimpleNamespace(npu_stream=1, wait_event=lambda *_a: None)
+    c22 = object.__new__(ctx_m.CcuContext)
+    c22.__dict__.update(
+        world_size=2,
+        rank=0,
+        ordered_peers=[1],
+        device="cpu",
+        device_index=0,
+        ccu_stream=s1,
+        parent_group=None,
+        _workspaces={},
+        _k_p2p_multi=1,
+        _k_reduce_fp32=1,
+        get_workspace=ctx_m.CcuContext.get_workspace.__get__(c22),
+        mark_workspace_used=ctx_m.CcuContext.mark_workspace_used.__get__(c22),
+        exchange_tensor_handles=ctx_m.CcuContext.exchange_tensor_handles.__get__(c22),
+        validate_collective_args=ctx_m.CcuContext.validate_collective_args.__get__(c22),
+        tensor_ptr_and_token=lambda t: (int(t.data_ptr()), 42),
+        write_reduce_kernel_for_dtype=lambda _dt: (1, 0),
+        sync_entry_stream=lambda *_a, **_kw: None,
+        launch_p2p_multi=lambda *_a, **_kw: None,
+        launch_write_reduce=lambda *_a, **_kw: None,
+        record_completion=lambda _s, async_op: SimpleNamespace(wait=lambda *_a: None) if async_op else None,
+    )
+
+    def _mirror22(out, payload, group=None):
+        out[:] = [payload, payload]
+
+    def _fail_wait(*_a):
+        raise RuntimeError("injected wait failure")
+
+    with patch.object(ctx_m.CcuContext, "get", return_value=c22), \
+         patch.object(dist, "is_initialized", return_value=True), \
+         patch.object(dist, "get_world_size", return_value=2), \
+         patch.object(dist, "all_gather_object", _mirror22), \
+         patch.object(torch.Tensor, "record_stream", lambda *_a: None), \
+         patch.object(torch.npu, "Event", side_effect=lambda: SimpleNamespace(record=lambda *_a: None, query=lambda: True)), \
+         patch.object(torch.npu, "current_stream", lambda: s1):
+        # 1a. `allgather_matmul` partial write (`out[:2]` written before `work.wait()` fails; `out[2:]` unwritten)
+        c22.record_completion = lambda _s, async_op: SimpleNamespace(wait=_fail_wait) if async_op else None
+        for off_ag in (0, 4, 8):
+            c22._workspaces.clear()
+            buf_ag = torch.arange(1.0, 13.0)
+            p_ag = torch.nn.Parameter(torch.from_dlpack(buf_ag[off_ag:]))
+            w_ag = p_ag[-4:].view(2, 2)
+            out_ag = torch.from_dlpack(buf_ag[:8]).view(4, 2)
+            before_ag = p_ag.detach().clone()
+            saved_ag = p_ag.square().sum()
+            with torch.no_grad(), pytest.raises(RuntimeError, match="injected wait failure"):
+                ops_m.allgather_matmul(torch.zeros(2, 2), w_ag, out=out_ag, overlap_threshold=0)
+            assert any(int(getattr(b, "_ccu_ws_last_stream", 0)) == 1 for b in c22._workspaces.values())
+            if off_ag == 0:
+                assert not torch.equal(before_ag, p_ag) and int(p_ag._version) == 1
+                with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+                    saved_ag.backward()
+            else:
+                assert torch.equal(before_ag, p_ag) and int(p_ag._version) == 0
+                saved_ag.backward()
+                assert p_ag.grad is not None and torch.equal(p_ag.grad, 2.0 * before_ag)
+
+        # 1b. `matmul_reduce_scatter` partial write (`dst[:, :128]` written before 2nd panel fails; `dst[:, 128:]` unwritten)
+        c22.record_completion = lambda _s, async_op: SimpleNamespace(wait=lambda *_a: None) if async_op else None
+        orig_rs_fn = ops_m.ccu_reduce_scatter_tensor
+        for off_rs in (0, 128, 256):
+            b_rs = torch.arange(1.0, 513.0)
+            p_rs = torch.nn.Parameter(torch.from_dlpack(b_rs[off_rs:]))
+            w_rs = p_rs[-256:].view(1, 256)
+            dst_rs = torch.from_dlpack(b_rs[:256]).view(1, 256)
+            before_rs = p_rs.detach().clone()
+            saved_rs = p_rs.square().sum()
+            rs_cnt = [0]
+
+            def _rs_fail2(*a, _c=rs_cnt, **kw):
+                _c[0] += 1
+                if _c[0] == 2:
+                    raise RuntimeError("second panel failed")
+                return orig_rs_fn(*a, **kw)
+
+            with torch.no_grad(), patch.object(ops_m, "ccu_reduce_scatter_tensor", _rs_fail2):
+                with pytest.raises(RuntimeError, match="second panel failed"):
+                    ops_m.matmul_reduce_scatter(torch.ones(2, 1), w_rs, rs_output=dst_rs, num_chunks=2)
+            if off_rs == 0:
+                assert not torch.equal(before_rs, p_rs) and int(p_rs._version) == 1
+                with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+                    saved_rs.backward()
+            else:
+                assert torch.equal(before_rs, p_rs) and int(p_rs._version) == 0
+                saved_rs.backward()
+                assert p_rs.grad is not None and torch.equal(p_rs.grad, 2.0 * before_rs)
+
+    # 2. Synchronous GEMM failures (`single_gemm`, `second_gemm`) propagate collectively while tracking workspace streams & joining work
+    tls_g22 = threading.local()
+
+    def _run_gemm_pair(fail_at: str):
+        gate_g = threading.Barrier(2, timeout=2.5)
+        gathers_g: list[list] = [[], []]
+
+        def _gather_g(dst, payload, group=None):
+            rk = tls_g22.rk
+            idx = len(gathers_g[rk])
+            gathers_g[rk].append(payload)
+            gate_g.wait()
+            dst[:] = [g[idx] for g in gathers_g]
+
+        def _mm_hook(*args, **kwargs):
+            rk = getattr(tls_g22, "rk", -1)
+            wr = getattr(tls_g22, "writes", None)
+            if rk == 0 and wr is not None and ((fail_at == "single_gemm" and not wr) or
+                                               (fail_at == "second_gemm" and len(wr) == 1)):
+                raise oom_cls("simulated local GEMM OOM")
+            res = orig_mm(*args, **kwargs)
+            if wr is not None:
+                wr.append(int(res.data_ptr()))
+            return res
+
+        def _wk_g(rk: int):
+            tls_g22.rk = rk
+            waits_r: list[int] = []
+            joined_r: list[int] = []
+            writes_r: list[int] = []
+            tls_g22.writes = writes_r
+            st1 = SimpleNamespace(npu_stream=1, wait_event=lambda _ev: waits_r.append(1))
+            st2 = SimpleNamespace(npu_stream=2, wait_event=lambda _ev: waits_r.append(2))
+            tls_g22.cur_stream = st1
+            c = _MockCtxCls(2)
+            c.rank, c.ordered_peers, c.device, c.parent_group = rk, [1 - rk], "cpu", None
+            c.ccu_stream = st1
+            c.sync_entry_stream = lambda *_a: None
+            c.record_completion = lambda _s, async_op: SimpleNamespace(wait=lambda *_a: joined_r.append(1)
+                                                                       ) if async_op else None
+            c.exchange_tensor_handles = ctx_m.CcuContext.exchange_tensor_handles.__get__(c)
+            c.validate_collective_args = ctx_m.CcuContext.validate_collective_args.__get__(c)
+            c._workspaces = {}
+            real_ws_fn = ctx_m.CcuContext.get_workspace.__get__(c)
+
+            def _ws_fn(tag: str, *a, **kw):
+                if rk == 0 and tag.startswith(fail_at):
+                    raise oom_cls(f"Injected OOM allocating {tag}")
+                return real_ws_fn(tag, *a, **kw)
+
+            c.get_workspace = _ws_fn
+            c.mark_workspace_used = ctx_m.CcuContext.mark_workspace_used.__get__(c)
+            c.tensor_ptr_and_token = lambda t: (int(t.data_ptr()), 1)
+            c.write_reduce_kernel_for_dtype = lambda _dt: (1, 0)
+            c.launch_p2p_multi = c.launch_write_reduce = lambda *_a, **_kw: None
+            tls_g22.ctx = c
+
+            try:
+                ops_m.matmul_reduce_scatter(
+                    torch.ones(4, 2),
+                    torch.ones(2, 256),
+                    num_chunks=(1 if fail_at in ("single_gemm", "mm_rs_full") else 2),
+                )
+                status = "ok"
+            except Exception as exc:
+                status = type(exc).__name__
+
+            markers_r: list[int] = []
+            waits_r.clear()
+            tls_g22.cur_stream = st2
+            for (tag, shape, dtype, _), buf in list(c._workspaces.items()):
+                if int(buf.data_ptr()) in writes_r:
+                    markers_r.append(int(buf._ccu_ws_last_stream))
+                    real_ws_fn(tag, shape, dtype)
+            return (status, len(writes_r), len(joined_r), markers_r, list(waits_r))
+
+        with patch.object(dist, "is_initialized", return_value=True), \
+             patch.object(dist, "get_world_size", return_value=2), \
+             patch.object(dist, "all_gather_object", _gather_g), \
+             patch.object(ctx_m.CcuContext, "get", side_effect=lambda *_a, **_kw: tls_g22.ctx), \
+             patch.object(torch, "matmul", _mm_hook), \
+             patch.object(torch.Tensor, "record_stream", lambda *_a: None), \
+             patch.object(torch.npu, "Event", side_effect=lambda: SimpleNamespace(record=lambda *_a: None, query=lambda: True)), \
+             patch.object(torch.npu, "stream", lambda *_: nullcontext()), \
+             patch.object(torch.npu, "current_stream", side_effect=lambda: tls_g22.cur_stream), \
+             ThreadPoolExecutor(max_workers=2) as pool:
+            out_g = list(pool.map(_wk_g, (0, 1)))
+        return out_g, list(map(len, gathers_g))
+
+    oom_nm = oom_cls.__name__
+    assert _run_gemm_pair("control") == (
+        [("ok", 2, 2, [1, 1], [2, 1, 2, 1]), ("ok", 2, 2, [1, 1], [2, 1, 2, 1])],
+        [3, 3],
+    )
+    for fa_1 in ("mm_rs_full", "mm_rs_gp_", "single_gemm"):
+        assert _run_gemm_pair(fa_1) == (
+            [(oom_nm, 0, 0, [], []), (oom_nm, 1, 0, [1], [2, 1])],
+            [2, 2],
+        ), fa_1
+    assert _run_gemm_pair("second_gemm") == (
+        [(oom_nm, 1, 1, [1], [2, 1]), (oom_nm, 2, 1, [1, 1], [2, 1, 2, 1])],
+        [3, 3],
+    )
 
 
 if __name__ == "__main__":

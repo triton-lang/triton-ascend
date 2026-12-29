@@ -1073,24 +1073,54 @@ def ccu_all_reduce(
     in_det = _detach_tensor(input)
     if numel % w == 0:
         assert shard is not None
-        ccu_reduce_scatter_tensor(shard, in_det.view(-1), group=group, async_op=False, cache_handles=cache_handles)
-        work = ccu_all_gather_into_tensor(output.view(-1), shard, group=group, async_op=async_op, include_self=True,
-                                          cache_handles=cache_handles)
-        _finish_mutation_versions(output, ov_ar, dst_already_bumped=True)
-        ctx.mark_workspace_used(shard, ctx.ccu_stream if async_op else caller_stream)
-        return work
+        shard_used = False
+        ag_done = False
+        try:
+            shard_used = True
+            ccu_reduce_scatter_tensor(shard, in_det.view(-1), group=group, async_op=False, cache_handles=cache_handles)
+            work = ccu_all_gather_into_tensor(output.view(-1), shard, group=group, async_op=async_op, include_self=True,
+                                              cache_handles=cache_handles)
+            ag_done = True
+            _finish_mutation_versions(output, ov_ar, dst_already_bumped=True)
+            return work
+        finally:
+            if shard_used:
+                ctx.mark_workspace_used(shard, ctx.ccu_stream if (async_op and ag_done) else caller_stream)
 
     assert pad_in is not None and pad_out is not None and shard is not None
-    with torch.no_grad():
-        pad_in[:numel].copy_(in_det.view(-1))
-        pad_in[numel:].zero_()
-    ccu_reduce_scatter_tensor(shard, pad_in, group=group, async_op=False, cache_handles=True)
-    ccu_all_gather_into_tensor(pad_out, shard, group=group, async_op=False, include_self=True, cache_handles=True)
-    output.view(-1).copy_(_detach_tensor(pad_out)[:numel])
-    _finish_mutation_versions(output, ov_ar, dst_already_bumped=True)
-    ctx.mark_workspace_used(pad_in, caller_stream)
-    ctx.mark_workspace_used(pad_out, caller_stream)
-    ctx.mark_workspace_used(shard, caller_stream)
+    pad_in_used = False
+    shard_used = False
+    pad_out_used = False
+    try:
+        try:
+            pad_in_used = True
+            with torch.no_grad():
+                pad_in[:numel].copy_(in_det.view(-1))
+                pad_in[numel:].zero_()
+        except Exception as exc:
+            ccu_reduce_scatter_tensor(
+                None,  # type: ignore[arg-type]
+                pad_in,
+                group=group,
+                async_op=False,
+                cache_handles=True,
+                _injected_err=(str(exc) or type(exc).__name__),
+                _injected_err_cls=_err_cls_from_exc(exc),
+            )
+            raise
+        shard_used = True
+        ccu_reduce_scatter_tensor(shard, pad_in, group=group, async_op=False, cache_handles=True)
+        pad_out_used = True
+        ccu_all_gather_into_tensor(pad_out, shard, group=group, async_op=False, include_self=True, cache_handles=True)
+        output.view(-1).copy_(_detach_tensor(pad_out)[:numel])
+        _finish_mutation_versions(output, ov_ar, dst_already_bumped=True)
+    finally:
+        if pad_in_used:
+            ctx.mark_workspace_used(pad_in, caller_stream)
+        if pad_out_used:
+            ctx.mark_workspace_used(pad_out, caller_stream)
+        if shard_used:
+            ctx.mark_workspace_used(shard, caller_stream)
     if async_op:
         ev, ptr = ctx._acquire_event_pair()
         ev.record(caller_stream)

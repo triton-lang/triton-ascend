@@ -109,6 +109,7 @@ from .dma import (
     copy_l0c_to_ub,
     copy_l0c_to_l1,
     set_ctrl,
+    dcci,
     set_atomic,
 )
 
@@ -204,6 +205,7 @@ __all__ = [
     "copy_l0c_to_ub",
     "copy_l0c_to_l1",
     "set_ctrl",
+    "dcci",
     "set_atomic",
     "buffer",
     "buffer_type",

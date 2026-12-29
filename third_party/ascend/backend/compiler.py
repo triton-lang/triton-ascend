@@ -3494,16 +3494,9 @@ class AscendBackend(BaseBackend):
         # The binder runs before parse_options. Normalize its option copy so
         # legacy selectors affect alignment specialization and the cache key.
         normalized = _remove_deprecated_npu_options(options, in_place=True)
-        # Only suppress alignment specialization for pure SIMD mode. simd_simt
-        # is a mixed mode whose per-kernel route (SIMT kernels become
-        # simt_only) is decided later inside the compiler pipeline; gating on
-        # the module-level compile_mode would strip tt.divisibility from those
-        # SIMT kernels and regress their memory access.
-        return normalized.get("compile_mode") in ("simt_only", "simd_simt")
+        return normalized.get("compile_mode", NPUOptions.compile_mode) == "simt_only"
 
-    # main 侧新契约：block_batching 的 bind() 经此别名读取 binding policy
-    # （main 区间引入）。feature 的 use_alignment_specialization 语义
-    # （simd_simt 混合模式同样抑制）保持不变。
+    # main 侧新契约：block_batching 的 bind() 经此别名读取 binding policy。
     _warm_binding_policy = use_alignment_specialization
 
     def __init__(self, target: GPUTarget) -> None:

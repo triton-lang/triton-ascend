@@ -2979,6 +2979,7 @@ def test_ccu_program_builder_and_mailbox_layout():
     _check_round20_regressions()
     _check_round21_regressions()
     _check_round22_regressions()
+    _check_round23_regressions()
     init_get_15 = vars(ctx_mod.CcuContext)["get"]
     alloc_bar_15 = threading.Barrier(2, timeout=3)
     first_alloc_15 = threading.Event()
@@ -7257,6 +7258,193 @@ def _check_round22_regressions() -> None:
         [(oom_nm, 1, 1, [1], [2, 1]), (oom_nm, 2, 1, [1, 1], [2, 1, 2, 1])],
         [3, 3],
     )
+
+
+def _check_round23_regressions() -> None:
+    """Verify Round 23 O(1) chunked MM+RS host bookkeeping, pre-launch DLPack parent versions, and failed-wait CCU-stream workspace recording."""
+    import gc
+    from importlib import import_module
+    import tracemalloc
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    co_m = import_module(".collectives", ccu.__name__)
+    ctx_m = import_module(".context", ccu.__name__)
+    ops_m = import_module(".ops", ccu.__name__)
+
+    def _noop(*_a, **_kw):
+        return None
+
+    def _mirror23(out, payload, group=None):
+        out[:] = [payload, payload]
+
+    def _make_local_ctx(s_obj):
+        c = object.__new__(ctx_m.CcuContext)
+        c.__dict__.update(
+            world_size=2,
+            rank=0,
+            ordered_peers=[1],
+            device="cpu",
+            device_index=0,
+            ccu_stream=s_obj,
+            parent_group=None,
+            _workspaces={},
+            _k_p2p_multi=1,
+            _k_reduce_fp32=1,
+            get_workspace=ctx_m.CcuContext.get_workspace.__get__(c),
+            mark_workspace_used=ctx_m.CcuContext.mark_workspace_used.__get__(c),
+            exchange_tensor_handles=ctx_m.CcuContext.exchange_tensor_handles.__get__(c),
+            validate_collective_args=ctx_m.CcuContext.validate_collective_args.__get__(c),
+            tensor_ptr_and_token=lambda t: (int(t.data_ptr()), 42),
+            write_reduce_kernel_for_dtype=lambda _dt: (1, 0),
+            sync_entry_stream=_noop,
+            launch_p2p_multi=_noop,
+            launch_write_reduce=_noop,
+            record_completion=_noop,
+        )
+        return c
+
+    with patch.object(dist, "is_initialized", return_value=True), \
+         patch.object(dist, "get_world_size", return_value=2), \
+         patch.object(dist, "all_gather_object", _mirror23), \
+         patch.object(torch.npu, "Event", side_effect=lambda: SimpleNamespace(record=_noop, query=lambda: True)), \
+         patch.object(torch.Tensor, "record_stream", _noop):
+        # 1. Pre-launch DLPack parent version bump in single-chunk `matmul_reduce_scatter` and `ccu_all_reduce`
+        s_def = SimpleNamespace(npu_stream=1)
+        for kind in ("MM+RS", "all_reduce"):
+            for inject_fail in (False, True):
+                c_al = _make_local_ctx(s_def)
+                if inject_fail:
+                    if kind == "MM+RS":
+                        c_al.launch_write_reduce = lambda *_a, **_kw: (_ for _ in ()).throw(
+                            RuntimeError("injected launch failure following local copy"))
+                    else:
+                        c_al.launch_p2p_multi = lambda *_a, **_kw: (_ for _ in ()).throw(
+                            RuntimeError("injected launch failure following local copy"))
+                p_al = torch.nn.Parameter(torch.arange(1.0, 9.0))
+                loss_al = p_al.square().sum()
+                dst_al = torch.from_dlpack(p_al.detach()[4:]).view(2, 2)
+                inp_al = p_al[:4].view(2, 2)
+                with patch.object(ctx_m.CcuContext, "get", return_value=c_al), \
+                     patch.object(torch.npu, "current_stream", return_value=s_def), \
+                     torch.no_grad():
+                    if inject_fail:
+                        with pytest.raises(RuntimeError, match="injected launch failure"):
+                            if kind == "MM+RS":
+                                ops_m.matmul_reduce_scatter(torch.zeros(4, 2), inp_al, rs_output=dst_al, num_chunks=1)
+                            else:
+                                co_m.ccu_all_reduce(dst_al, inp_al)
+                    else:
+                        if kind == "MM+RS":
+                            ops_m.matmul_reduce_scatter(torch.zeros(4, 2), inp_al, rs_output=dst_al, num_chunks=1)
+                        else:
+                            co_m.ccu_all_reduce(dst_al, inp_al)
+                assert int(dst_al._version) >= 1 and int(p_al._version) >= 1, (kind, inject_fail)
+                with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+                    loss_al.backward()
+
+        # 2. O(1) Python memory bookkeeping in chunked `matmul_reduce_scatter` (no per-row range tuple allocation)
+        c_tm = _make_local_ctx(s_def)
+        c_tm.record_completion = lambda _s, _a: SimpleNamespace(wait=_noop)
+        x_tm = torch.empty(16384, 2, dtype=torch.float16)
+        w_tm = torch.empty(2, 2048, dtype=torch.float16)
+        with patch.object(ctx_m.CcuContext, "get", return_value=c_tm), \
+             patch.object(torch.npu, "current_stream", return_value=s_def), \
+             patch.object(torch, "matmul", _noop), \
+             patch.object(torch.Tensor, "copy_", _noop):
+            ops_m.matmul_reduce_scatter(x_tm, w_tm, num_chunks=4)
+            gc.collect()
+            tracemalloc.start()
+            ops_m.matmul_reduce_scatter(x_tm, w_tm, num_chunks=4)
+            peak_bytes = tracemalloc.get_traced_memory()[1]
+            tracemalloc.stop()
+            assert peak_bytes < 256 * 1024, f"unexpected Python heap spike in chunked MM+RS: {peak_bytes} B"
+
+        # 2b. Multi-row (`m_shard = 2`) strided partial-write prefix check preserves unwritten right-half DLPack slice
+        c_mr = _make_local_ctx(s_def)
+        c_mr.record_completion = lambda _s, _a: SimpleNamespace(wait=_noop)
+        orig_rs_mr = ops_m.ccu_reduce_scatter_tensor
+        for sl_start, sl_end, expect_mut in ((128, 256, False), (128, 257, True)):
+            b_mr = torch.arange(1.0, 1025.0)
+            p_mr = torch.nn.Parameter(torch.from_dlpack(b_mr[sl_start:sl_end]))
+            w_mr = torch.ones(1, 256)
+            dst_mr = torch.from_dlpack(b_mr[:512]).view(2, 256)
+            gb_mr = p_mr.view(-1)
+            saved_mr = p_mr.square().sum()
+            before_mr = p_mr.detach().clone()
+            cnt_mr = [0]
+
+            def _rs_mr(*a, _c=cnt_mr, **kw):
+                _c[0] += 1
+                if _c[0] == 2:
+                    raise RuntimeError("second panel failed")
+                return orig_rs_mr(*a, **kw)
+
+            with patch.object(ctx_m.CcuContext, "get", return_value=c_mr), \
+                 patch.object(torch.npu, "current_stream", return_value=s_def), \
+                 patch.object(ops_m, "ccu_reduce_scatter_tensor", _rs_mr), \
+                 torch.no_grad():
+                snaps_mr = ops_m._snapshot_candidate_versions(gb_mr)
+                matched_mr = ops_m._filter_col_prefix_snapshots(dst_mr, snaps_mr, 128)
+                assert bool(matched_mr) is expect_mut
+                with pytest.raises(RuntimeError, match="second panel failed"):
+                    ops_m.matmul_reduce_scatter(torch.ones(4, 1), w_mr, rs_output=dst_mr, num_chunks=2)
+            if not expect_mut:
+                assert torch.equal(p_mr, before_mr) and int(p_mr._version) == 0
+                saved_mr.backward()
+
+        # 3. Failed `prev_work.wait()` retains unjoined panel on `ctx.ccu_stream` (`stream 2`) so caller reuse waits
+        for fail_idx in (None, 1, 2):
+            ev_log: list[tuple[str, object]] = []
+
+            class _Ev23:
+
+                def __init__(self):
+                    self.stream = None
+
+                def record(self, s):
+                    self.stream = s.npu_stream
+
+            n_w = [0]
+
+            def _wait_ev(ev, _f=fail_idx, _n=n_w, _lg=ev_log):
+                _n[0] += 1
+                if _n[0] == _f:
+                    _lg.append(("failed", ev.stream))
+                    raise RuntimeError("injected wait failure")
+                _lg.append(("waited", ev.stream))
+
+            cons = SimpleNamespace(npu_stream=1, wait_event=_wait_ev)
+            ccu_s = SimpleNamespace(npu_stream=2, wait_event=_noop)
+            c_wt = _make_local_ctx(ccu_s)
+            c_wt._entry_event = _Ev23()
+            c_wt._acquire_event_pair = lambda: (_Ev23(), 0)
+            c_wt._make_work = lambda e, _ptr: ctx_m.CcuWork(c_wt.ccu_stream, e)
+            c_wt.record_completion = ctx_m.CcuContext.record_completion.__get__(c_wt)
+
+            with patch.object(ctx_m.CcuContext, "get", return_value=c_wt), \
+                 patch.object(torch.npu, "Event", _Ev23), \
+                 patch.object(torch.npu, "current_stream", return_value=cons):
+                if fail_idx is None:
+                    ops_m.matmul_reduce_scatter(torch.ones(4, 2), torch.ones(2, 256), num_chunks=2)
+                    assert ev_log == [("waited", 2), ("waited", 2)]
+                else:
+                    with pytest.raises(RuntimeError, match="injected wait failure"):
+                        ops_m.matmul_reduce_scatter(torch.ones(4, 2), torch.ones(2, 256), num_chunks=2)
+                ev_log.clear()
+                reuse_info = {}
+                for (tag, shp, dt, _), buf in list(c_wt._workspaces.items()):
+                    assert c_wt.get_workspace(tag, shp, dt) is buf
+                    reuse_info[tag] = (int(buf._ccu_ws_last_stream), list(ev_log))
+                    ev_log.clear()
+                if fail_idx is None:
+                    assert reuse_info["mm_rs_gp_0_128"] == (1, []) and reuse_info["mm_rs_gp_1_128"] == (1, [])
+                elif fail_idx == 1:
+                    assert reuse_info["mm_rs_gp_0_128"] == (2, [("waited", 2)])
+                    assert reuse_info["mm_rs_gp_1_128"] == (1, [])
+                else:
+                    assert reuse_info["mm_rs_gp_0_128"] == (1, [])
+                    assert reuse_info["mm_rs_gp_1_128"] == (2, [("waited", 2)])
 
 
 if __name__ == "__main__":

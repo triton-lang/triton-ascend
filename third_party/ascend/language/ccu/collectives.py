@@ -786,6 +786,7 @@ def ccu_reduce_scatter_tensor(
     async_op: bool = False,
     cache_handles: bool = True,
     *,
+    _extra_version_inputs: tuple[object, ...] = (),
     _injected_err: str | None = None,
     _injected_err_cls: type[Exception] = ValueError,
 ) -> CcuWork | None:
@@ -854,7 +855,7 @@ def ccu_reduce_scatter_tensor(
 
     caller_stream = torch.npu.current_stream()
     on_ccu_stream = caller_stream.npu_stream == ctx.ccu_stream.npu_stream
-    ov_rs = _record_overlapping_versions(output, input)
+    ov_rs = _record_overlapping_versions(output, input, *_extra_version_inputs)
     in_view = _detach_tensor(input).view(w, -1)
     did_aten_copy = False
     if shard_bytes > 0 and int(output.data_ptr()) != int(in_view[rank].data_ptr()):
@@ -1078,8 +1079,15 @@ def ccu_all_reduce(
         try:
             shard_used = True
             ccu_reduce_scatter_tensor(shard, in_det.view(-1), group=group, async_op=False, cache_handles=cache_handles)
-            work = ccu_all_gather_into_tensor(output.view(-1), shard, group=group, async_op=async_op, include_self=True,
-                                              cache_handles=cache_handles)
+            work = ccu_all_gather_into_tensor(
+                output.view(-1),
+                shard,
+                group=group,
+                async_op=async_op,
+                include_self=True,
+                cache_handles=cache_handles,
+                _extra_version_inputs=(input, ),
+            )
             ag_done = True
             _finish_mutation_versions(output, ov_ar, dst_already_bumped=True)
             return work

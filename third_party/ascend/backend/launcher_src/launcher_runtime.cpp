@@ -26,6 +26,7 @@
 #include <Python.h>
 #include <cstdio>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <tuple>
 #include <type_traits>
@@ -226,7 +227,8 @@ static cann_error execute(Invocation &call) {
   return ret;
 }
 
-static int enqueue(std::shared_ptr<Invocation> call) {
+static int enqueue(std::shared_ptr<Invocation> call,
+                   [[maybe_unused]] bool fromPython = false) {
   if (!call->grid.logicalBlocks)
     return 0;
   const auto &spec = call->plan->spec;
@@ -256,6 +258,11 @@ static int enqueue(std::shared_ptr<Invocation> call) {
         return static_cast<cann_error>(1);
       }
     };
+#ifndef TRITON_LAUNCHER_MINDSPORE
+    // Let Python callbacks run while TorchNPU waits for queue space.
+    std::unique_ptr<PyThreadState, decltype(&PyEval_RestoreThread)> restoreGil(
+        fromPython ? PyEval_SaveThread() : nullptr, PyEval_RestoreThread);
+#endif
     submit(std::move(handler), call->name.c_str());
     return 0;
   }
@@ -642,7 +649,7 @@ PyObject *launch(PyObject *self, PyObject *const *args, Py_ssize_t count) {
     }
     if (!launchHook(args[7], args[6]))
       return nullptr;
-    int ret = enqueue(std::move(call));
+    int ret = enqueue(std::move(call), /*fromPython=*/true);
     if (ret) {
       PyErr_Format(PyExc_RuntimeError, "CANN launch failed with error 0x%x",
                    ret);

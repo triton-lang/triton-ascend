@@ -35,6 +35,17 @@ import triton.language as tl
 from .context import CcuContext, CcuWork
 
 
+class _CollectiveStageState:
+    """Tracks collective agreement, CCU stream dispatch, and caller-stream join milestones."""
+
+    __slots__ = ("exchanged", "dispatched", "joined")
+
+    def __init__(self) -> None:
+        self.exchanged = False
+        self.dispatched = False
+        self.joined = False
+
+
 def data_ptr_neq(out: torch.Tensor, inp: torch.Tensor, out_row: int, in_row: int, row_bytes: int = 0) -> bool:
     if row_bytes > 0:
         return int(out.data_ptr()) + out_row * row_bytes != int(inp.data_ptr()) + in_row * row_bytes
@@ -681,6 +692,7 @@ def ccu_all_gather_into_tensor(
     *,
     _extra_meta: object = None,
     _extra_version_inputs: tuple[object, ...] = (),
+    _stage_state: _CollectiveStageState | None = None,
     _injected_err: str | None = None,
     _injected_err_cls: type[Exception] = ValueError,
 ) -> CcuWork | None:
@@ -739,6 +751,8 @@ def ccu_all_gather_into_tensor(
         if local_err is not None:
             raise err_cls(local_err)
         out_handles = ctx.exchange_tensor_handles(output, cache=cache_handles)
+    if _stage_state is not None:
+        _stage_state.exchanged = True
     if src_handle_ag is None:
         raise RuntimeError("ccu_all_gather_into_tensor missing prepared source handle")
     in_ptr, in_tok = src_handle_ag
@@ -776,7 +790,12 @@ def ccu_all_gather_into_tensor(
         peer_quads,
         flush_host_queue=(not on_ccu_stream or did_aten_copy),
     )
-    return ctx.record_completion(caller_stream, async_op)
+    if _stage_state is not None:
+        _stage_state.dispatched = True
+    work_ag = ctx.record_completion(caller_stream, async_op)
+    if _stage_state is not None and not async_op:
+        _stage_state.joined = True
+    return work_ag
 
 
 def ccu_reduce_scatter_tensor(
@@ -787,6 +806,7 @@ def ccu_reduce_scatter_tensor(
     cache_handles: bool = True,
     *,
     _extra_version_inputs: tuple[object, ...] = (),
+    _stage_state: _CollectiveStageState | None = None,
     _injected_err: str | None = None,
     _injected_err_cls: type[Exception] = ValueError,
 ) -> CcuWork | None:
@@ -849,6 +869,8 @@ def ccu_reduce_scatter_tensor(
         if local_err is not None:
             raise err_cls(local_err)
         out_handles = ctx.exchange_tensor_handles(output, cache=cache_handles)
+    if _stage_state is not None:
+        _stage_state.exchanged = True
     if src_handle_rs is None:
         raise RuntimeError("ccu_reduce_scatter_tensor missing prepared source handle")
     in_ptr, in_tok = src_handle_rs
@@ -871,7 +893,12 @@ def ccu_reduce_scatter_tensor(
         peer_triples.extend((in_ptr + peer * shard_bytes, peer_out_ptr, peer_out_tok))
     ctx.launch_write_reduce(kernel, in_tok, shard_bytes, peer_triples, flush_host_queue=(not on_ccu_stream
                                                                                          or did_aten_copy))
-    return ctx.record_completion(caller_stream, async_op)
+    if _stage_state is not None:
+        _stage_state.dispatched = True
+    work_rs = ctx.record_completion(caller_stream, async_op)
+    if _stage_state is not None and not async_op:
+        _stage_state.joined = True
+    return work_rs
 
 
 def ccu_all_to_all_reduce(
@@ -1069,36 +1096,110 @@ def ccu_all_reduce(
     if numel == 0:
         return None
 
-    caller_stream = torch.npu.current_stream()
-    ov_ar = _record_overlapping_versions(output, input)
-    in_det = _detach_tensor(input)
+    try:
+        caller_stream = torch.npu.current_stream()
+        ov_ar = _record_overlapping_versions(output, input)
+        in_det = _detach_tensor(input)
+    except Exception as exc:
+        try:
+            ccu_reduce_scatter_tensor(
+                None,  # type: ignore[arg-type]
+                input,
+                group=group,
+                async_op=False,
+                cache_handles=cache_handles,
+                _injected_err=(str(exc) or type(exc).__name__),
+                _injected_err_cls=_err_cls_from_exc(exc),
+            )
+        except Exception:
+            pass
+        raise
+
     if numel % w == 0:
         assert shard is not None
-        shard_used = False
-        ag_done = False
+        rs_state = _CollectiveStageState()
+        ag_state = _CollectiveStageState()
         try:
-            shard_used = True
-            ccu_reduce_scatter_tensor(shard, in_det.view(-1), group=group, async_op=False, cache_handles=cache_handles)
+            try:
+                in_flat = in_det.view(-1)
+            except Exception as exc:
+                try:
+                    ccu_reduce_scatter_tensor(
+                        None,  # type: ignore[arg-type]
+                        shard,
+                        group=group,
+                        async_op=False,
+                        cache_handles=cache_handles,
+                        _injected_err=(str(exc) or type(exc).__name__),
+                        _injected_err_cls=_err_cls_from_exc(exc),
+                    )
+                except Exception:
+                    pass
+                raise
+            try:
+                ccu_reduce_scatter_tensor(
+                    shard,
+                    in_flat,
+                    group=group,
+                    async_op=False,
+                    cache_handles=cache_handles,
+                    _stage_state=rs_state,
+                )
+            except Exception as exc:
+                if rs_state.exchanged:
+                    try:
+                        ccu_all_gather_into_tensor(
+                            None,  # type: ignore[arg-type]
+                            shard,
+                            group=group,
+                            async_op=False,
+                            include_self=True,
+                            cache_handles=cache_handles,
+                            _injected_err=(str(exc) or type(exc).__name__),
+                            _injected_err_cls=_err_cls_from_exc(exc),
+                        )
+                    except Exception:
+                        pass
+                raise
+            try:
+                out_flat = output.view(-1)
+            except Exception as exc:
+                try:
+                    ccu_all_gather_into_tensor(
+                        None,  # type: ignore[arg-type]
+                        shard,
+                        group=group,
+                        async_op=False,
+                        include_self=True,
+                        cache_handles=cache_handles,
+                        _injected_err=(str(exc) or type(exc).__name__),
+                        _injected_err_cls=_err_cls_from_exc(exc),
+                    )
+                except Exception:
+                    pass
+                raise
             work = ccu_all_gather_into_tensor(
-                output.view(-1),
+                out_flat,
                 shard,
                 group=group,
                 async_op=async_op,
                 include_self=True,
                 cache_handles=cache_handles,
                 _extra_version_inputs=(input, ),
+                _stage_state=ag_state,
             )
-            ag_done = True
             _finish_mutation_versions(output, ov_ar, dst_already_bumped=True)
             return work
         finally:
-            if shard_used:
-                ctx.mark_workspace_used(shard, ctx.ccu_stream if (async_op and ag_done) else caller_stream)
+            shard_on_ccu = ((rs_state.dispatched and not rs_state.joined)
+                            or (ag_state.dispatched and not ag_state.joined))
+            if rs_state.exchanged or rs_state.dispatched or ag_state.exchanged or ag_state.dispatched:
+                ctx.mark_workspace_used(shard, ctx.ccu_stream if shard_on_ccu else caller_stream)
 
     assert pad_in is not None and pad_out is not None and shard is not None
     pad_in_used = False
-    shard_used = False
-    pad_out_used = False
+    rs_pad_state = _CollectiveStageState()
+    ag_pad_state = _CollectiveStageState()
     try:
         try:
             pad_in_used = True
@@ -1106,29 +1207,64 @@ def ccu_all_reduce(
                 pad_in[:numel].copy_(in_det.view(-1))
                 pad_in[numel:].zero_()
         except Exception as exc:
+            try:
+                ccu_reduce_scatter_tensor(
+                    None,  # type: ignore[arg-type]
+                    pad_in,
+                    group=group,
+                    async_op=False,
+                    cache_handles=True,
+                    _injected_err=(str(exc) or type(exc).__name__),
+                    _injected_err_cls=_err_cls_from_exc(exc),
+                )
+            except Exception:
+                pass
+            raise
+        try:
             ccu_reduce_scatter_tensor(
-                None,  # type: ignore[arg-type]
+                shard,
                 pad_in,
                 group=group,
                 async_op=False,
                 cache_handles=True,
-                _injected_err=(str(exc) or type(exc).__name__),
-                _injected_err_cls=_err_cls_from_exc(exc),
+                _stage_state=rs_pad_state,
             )
+        except Exception as exc:
+            if rs_pad_state.exchanged:
+                try:
+                    ccu_all_gather_into_tensor(
+                        None,  # type: ignore[arg-type]
+                        shard,
+                        group=group,
+                        async_op=False,
+                        include_self=True,
+                        cache_handles=True,
+                        _injected_err=(str(exc) or type(exc).__name__),
+                        _injected_err_cls=_err_cls_from_exc(exc),
+                    )
+                except Exception:
+                    pass
             raise
-        shard_used = True
-        ccu_reduce_scatter_tensor(shard, pad_in, group=group, async_op=False, cache_handles=True)
-        pad_out_used = True
-        ccu_all_gather_into_tensor(pad_out, shard, group=group, async_op=False, include_self=True, cache_handles=True)
+        ccu_all_gather_into_tensor(
+            pad_out,
+            shard,
+            group=group,
+            async_op=False,
+            include_self=True,
+            cache_handles=True,
+            _stage_state=ag_pad_state,
+        )
         output.view(-1).copy_(_detach_tensor(pad_out)[:numel])
         _finish_mutation_versions(output, ov_ar, dst_already_bumped=True)
     finally:
-        if pad_in_used:
-            ctx.mark_workspace_used(pad_in, caller_stream)
-        if pad_out_used:
-            ctx.mark_workspace_used(pad_out, caller_stream)
-        if shard_used:
-            ctx.mark_workspace_used(shard, caller_stream)
+        rs_pad_unjoined = rs_pad_state.dispatched and not rs_pad_state.joined
+        ag_pad_unjoined = ag_pad_state.dispatched and not ag_pad_state.joined
+        if pad_in_used or rs_pad_state.dispatched:
+            ctx.mark_workspace_used(pad_in, ctx.ccu_stream if rs_pad_unjoined else caller_stream)
+        if ag_pad_state.exchanged or ag_pad_state.dispatched:
+            ctx.mark_workspace_used(pad_out, ctx.ccu_stream if ag_pad_unjoined else caller_stream)
+        if rs_pad_state.exchanged or rs_pad_state.dispatched or ag_pad_state.exchanged or ag_pad_state.dispatched:
+            ctx.mark_workspace_used(shard, ctx.ccu_stream if (rs_pad_unjoined or ag_pad_unjoined) else caller_stream)
     if async_op:
         ev, ptr = ctx._acquire_event_pair()
         ev.record(caller_stream)

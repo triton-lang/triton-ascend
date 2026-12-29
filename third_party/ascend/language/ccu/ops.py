@@ -34,6 +34,7 @@ import torch
 import torch.distributed as dist
 
 from .collectives import (
+    _CollectiveStageState,
     _check_dense_strided_layout,
     _err_cls_from_exc,
     _err_cls_from_name,
@@ -51,9 +52,47 @@ from .collectives import (
     ccu_all_to_all_v_gm,
     ccu_reduce_scatter_tensor,
 )
-from .context import CcuContext
+from .context import CcuContext, CcuWork
 
 _DEFAULT_AG_MM_OVERLAP_WORK_THRESHOLD = 50_000_000_000
+_ORIG_ALL_GATHER_FN = ccu_all_gather_into_tensor
+_ORIG_REDUCE_SCATTER_FN = ccu_reduce_scatter_tensor
+
+
+def _accepts_stage_state(fn: object, orig_fn: object) -> bool:
+    if fn is orig_fn:
+        return True
+    try:
+        params = inspect.signature(fn).parameters  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return False
+    return "_stage_state" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _invoke_ag_with_state(stage_state: _CollectiveStageState, *args: object, **kwargs: object) -> CcuWork | None:
+    fn = ccu_all_gather_into_tensor
+    if _accepts_stage_state(fn, _ORIG_ALL_GATHER_FN):
+        work = fn(*args, _stage_state=stage_state, **kwargs)  # type: ignore[arg-type]
+    else:
+        work = fn(*args, **kwargs)  # type: ignore[arg-type]
+    stage_state.exchanged = True
+    stage_state.dispatched = True
+    if not bool(kwargs.get("async_op", False)):
+        stage_state.joined = True
+    return work
+
+
+def _invoke_rs_with_state(stage_state: _CollectiveStageState, *args: object, **kwargs: object) -> CcuWork | None:
+    fn = ccu_reduce_scatter_tensor
+    if _accepts_stage_state(fn, _ORIG_REDUCE_SCATTER_FN):
+        work = fn(*args, _stage_state=stage_state, **kwargs)  # type: ignore[arg-type]
+    else:
+        work = fn(*args, **kwargs)  # type: ignore[arg-type]
+    stage_state.exchanged = True
+    stage_state.dispatched = True
+    if not bool(kwargs.get("async_op", False)):
+        stage_state.joined = True
+    return work
 
 
 def _cached_row_slice(buf: torch.Tensor, r0: int, r1: int) -> torch.Tensor:
@@ -573,18 +612,22 @@ def _allgather_matmul_impl(
     out_cand_snaps = _snapshot_candidate_versions(x_local, x, weight, ag_buffer) if user_supplied_out else []
     out_ver_before = _safe_tensor_version(out) if user_supplied_out else None
     if 2 * m_local * k * n < int(overlap_threshold):
-        ccu_all_gather_into_tensor(
-            ag_buffer,
-            x,
-            group=group,
-            async_op=False,
-            include_self=True,
-            cache_handles=True,
-            _extra_meta=ag_mm_meta,
-            _extra_version_inputs=ag_ver_extras,
-        )
+        ag_sync_state = _CollectiveStageState()
+        did_sync_gemm = False
         try:
+            _invoke_ag_with_state(
+                ag_sync_state,
+                ag_buffer,
+                x,
+                group=group,
+                async_op=False,
+                include_self=True,
+                cache_handles=True,
+                _extra_meta=ag_mm_meta,
+                _extra_version_inputs=ag_ver_extras,
+            )
             torch.matmul(ag_buffer, weight, out=out)
+            did_sync_gemm = True
             if user_supplied_out and out.numel() > 0:
                 b_full = _tensor_abs_bounds(out)
                 ov_full = _filter_overlapping_snapshots(out, out_cand_snaps, [b_full] if b_full is not None else [])
@@ -592,23 +635,28 @@ def _allgather_matmul_impl(
                 _finish_mutation_versions(out, ov_full, dst_already_bumped=out_bumped)
         finally:
             if owns_ws:
-                ctx.mark_workspace_used(ag_buffer, caller_stream)
+                if ag_sync_state.dispatched and not ag_sync_state.joined:
+                    ctx.mark_workspace_used(ag_buffer, ctx.ccu_stream)
+                elif ag_sync_state.exchanged or ag_sync_state.dispatched or did_sync_gemm:
+                    ctx.mark_workspace_used(ag_buffer, caller_stream)
         return out
 
-    work = ccu_all_gather_into_tensor(
-        ag_buffer,
-        x,
-        group=group,
-        async_op=True,
-        include_self=False,
-        cache_handles=True,
-        _extra_meta=ag_mm_meta,
-        _extra_version_inputs=ag_ver_extras,
-    )
+    ag_async_state = _CollectiveStageState()
+    work: CcuWork | None = None
     out_written_ranges: list[tuple[int, int]] = []
-    work_joined = False
     work_wait_attempted = False
     try:
+        work = _invoke_ag_with_state(
+            ag_async_state,
+            ag_buffer,
+            x,
+            group=group,
+            async_op=True,
+            include_self=False,
+            cache_handles=True,
+            _extra_meta=ag_mm_meta,
+            _extra_version_inputs=ag_ver_extras,
+        )
         local_out_slice = out[rank * m_local:(rank + 1) * m_local]
         torch.matmul(x, weight, out=local_out_slice)
         if user_supplied_out:
@@ -618,7 +666,7 @@ def _allgather_matmul_impl(
         assert work is not None
         work_wait_attempted = True
         work.wait()
-        work_joined = True
+        ag_async_state.joined = True
 
         if rank > 0:
             top_out_slice = out[:rank * m_local]
@@ -635,10 +683,10 @@ def _allgather_matmul_impl(
                 if b_bot is not None and b_bot[1] > b_bot[0]:
                     out_written_ranges.append(b_bot)
     finally:
-        if work is not None and not work_joined and not work_wait_attempted:
+        if work is not None and not ag_async_state.joined and not work_wait_attempted:
             try:
                 work.wait()
-                work_joined = True
+                ag_async_state.joined = True
             except Exception:
                 pass
         if out_written_ranges and user_supplied_out and out.numel() > 0:
@@ -646,7 +694,10 @@ def _allgather_matmul_impl(
             out_bumped = out_ver_before is not None and _safe_tensor_version(out) != out_ver_before
             _finish_mutation_versions(out, ov_ag_actual, dst_already_bumped=out_bumped)
         if owns_ws:
-            ctx.mark_workspace_used(ag_buffer, caller_stream if work_joined else ctx.ccu_stream)
+            if ag_async_state.dispatched and not ag_async_state.joined:
+                ctx.mark_workspace_used(ag_buffer, ctx.ccu_stream)
+            elif ag_async_state.exchanged or ag_async_state.dispatched:
+                ctx.mark_workspace_used(ag_buffer, caller_stream)
     return out
 
 
@@ -824,6 +875,9 @@ def _matmul_reduce_scatter_impl(
         owns_ws = gemm_buffer is None
         local_inbox: torch.Tensor | None = None
         did_gemm_1 = False
+        rs1_state = _CollectiveStageState()
+        ov_rs1: list[tuple[torch.Tensor, int]] = []
+        rs1_ver_before: int | None = None
         try:
             try:
                 if gemm_buffer is None:
@@ -843,22 +897,27 @@ def _matmul_reduce_scatter_impl(
                 if user_gemm_buffer is not None and gemm_buffer.numel() > 0:
                     gb_bumped = gb_ver_before is not None and _safe_tensor_version(gemm_buffer) != gb_ver_before
                     _finish_mutation_versions(gemm_buffer, ov_gb, dst_already_bumped=gb_bumped)
+                if rs_output is not None:
+                    ov_rs1 = _record_overlapping_versions(rs_output, x, x_c, weight, gemm_buffer)
+                    rs1_ver_before = _safe_tensor_version(rs_output)
             except Exception as exc:
-                ccu_reduce_scatter_tensor(
-                    None,  # type: ignore[arg-type]
-                    x_c,
-                    group=group,
-                    async_op=False,
-                    cache_handles=True,
-                    _injected_err=(str(exc) or type(exc).__name__),
-                    _injected_err_cls=_err_cls_from_exc(exc),
-                )
+                try:
+                    ccu_reduce_scatter_tensor(
+                        None,  # type: ignore[arg-type]
+                        x_c,
+                        group=group,
+                        async_op=False,
+                        cache_handles=True,
+                        _injected_err=(str(exc) or type(exc).__name__),
+                        _injected_err_cls=_err_cls_from_exc(exc),
+                    )
+                except Exception:
+                    pass
                 raise
             assert gemm_buffer is not None
             if rs_output is not None:
-                ov_rs1 = _record_overlapping_versions(rs_output, x, x_c, weight, gemm_buffer)
-                rs1_ver_before = _safe_tensor_version(rs_output)
-                ccu_reduce_scatter_tensor(
+                _invoke_rs_with_state(
+                    rs1_state,
                     rs_output,
                     gemm_buffer,
                     group=group,
@@ -871,11 +930,21 @@ def _matmul_reduce_scatter_impl(
                     _finish_mutation_versions(rs_output, ov_rs1, dst_already_bumped=rs1_bumped)
                 return rs_output
             assert local_inbox is not None
-            ccu_reduce_scatter_tensor(local_inbox, gemm_buffer, group=group, async_op=False, cache_handles=True)
+            _invoke_rs_with_state(
+                rs1_state,
+                local_inbox,
+                gemm_buffer,
+                group=group,
+                async_op=False,
+                cache_handles=True,
+            )
             return local_inbox.clone()
         finally:
-            if owns_ws and did_gemm_1 and gemm_buffer is not None:
-                ctx.mark_workspace_used(gemm_buffer, caller_stream)
+            if owns_ws and gemm_buffer is not None:
+                if rs1_state.dispatched and not rs1_state.joined:
+                    ctx.mark_workspace_used(gemm_buffer, ctx.ccu_stream)
+                elif did_gemm_1 or rs1_state.dispatched:
+                    ctx.mark_workspace_used(gemm_buffer, caller_stream)
 
     spans: list[tuple[int, int]] = []
     col = 0
@@ -897,31 +966,34 @@ def _matmul_reduce_scatter_impl(
             for gp, iv in zip(gemm_panels, inbox_views):
                 tok_fn_mm(gp)
                 tok_fn_mm(iv)
-    except Exception as exc:
-        ccu_reduce_scatter_tensor(
-            None,  # type: ignore[arg-type]
+        rs_cand_snaps = (_snapshot_candidate_versions(
+            x,
             x_c,
-            group=group,
-            async_op=False,
-            cache_handles=True,
-            _injected_err=(str(exc) or type(exc).__name__),
-            _injected_err_cls=_err_cls_from_exc(exc),
-        )
+            weight,
+            *(() if user_gemm_buffer is None else (user_gemm_buffer, )),
+        ) if user_rs_output is not None else [])
+        rs_chunked_ver_before = _safe_tensor_version(rs_output) if user_rs_output is not None else None
+    except Exception as exc:
+        try:
+            ccu_reduce_scatter_tensor(
+                None,  # type: ignore[arg-type]
+                x_c,
+                group=group,
+                async_op=False,
+                cache_handles=True,
+                _injected_err=(str(exc) or type(exc).__name__),
+                _injected_err_cls=_err_cls_from_exc(exc),
+            )
+        except Exception:
+            pass
         raise
 
     assert rs_output is not None
-    rs_cand_snaps = (_snapshot_candidate_versions(
-        x,
-        x_c,
-        weight,
-        *(() if user_gemm_buffer is None else (user_gemm_buffer, )),
-    ) if user_rs_output is not None else [])
-    rs_chunked_ver_before = _safe_tensor_version(rs_output) if user_rs_output is not None else None
-
-    prev_work = None
+    prev_work: CcuWork | None = None
     prev_idx = -1
     prev_wait_attempted = False
     panel_used = [False] * len(gemm_panels)
+    panel_states = [_CollectiveStageState() for _ in gemm_panels]
     completed_col_end = 0
     try:
         for i, (c0, c1) in enumerate(spans):
@@ -931,6 +1003,7 @@ def _matmul_reduce_scatter_impl(
                 if prev_work is not None:
                     prev_wait_attempted = True
                     prev_work.wait()
+                    panel_states[prev_idx].joined = True
                     prev_work = None
                     pc0, pc1 = spans[prev_idx]
                     rs_output[:, pc0:pc1].copy_(inbox_views[prev_idx])
@@ -940,32 +1013,54 @@ def _matmul_reduce_scatter_impl(
                     prev_wait_attempted = True
                     try:
                         prev_work.wait()
+                        panel_states[prev_idx].joined = True
                         prev_work = None
                     except Exception:
                         pass
-                ccu_reduce_scatter_tensor(
-                    None,  # type: ignore[arg-type]
-                    x_c,
-                    group=group,
-                    async_op=False,
-                    cache_handles=True,
-                    _injected_err=(str(exc) or type(exc).__name__),
-                    _injected_err_cls=_err_cls_from_exc(exc),
-                )
+                try:
+                    ccu_reduce_scatter_tensor(
+                        None,  # type: ignore[arg-type]
+                        x_c,
+                        group=group,
+                        async_op=False,
+                        cache_handles=True,
+                        _injected_err=(str(exc) or type(exc).__name__),
+                        _injected_err_cls=_err_cls_from_exc(exc),
+                    )
+                except Exception:
+                    pass
                 raise
-            prev_work = ccu_reduce_scatter_tensor(
-                inbox_views[i],
-                gemm_panels[i],
-                group=group,
-                async_op=True,
-                cache_handles=True,
-            )
+            try:
+                prev_work = _invoke_rs_with_state(
+                    panel_states[i],
+                    inbox_views[i],
+                    gemm_panels[i],
+                    group=group,
+                    async_op=True,
+                    cache_handles=True,
+                )
+            except Exception as exc:
+                if panel_states[i].exchanged and (i + 1) < len(spans):
+                    try:
+                        ccu_reduce_scatter_tensor(
+                            None,  # type: ignore[arg-type]
+                            x_c,
+                            group=group,
+                            async_op=False,
+                            cache_handles=True,
+                            _injected_err=(str(exc) or type(exc).__name__),
+                            _injected_err_cls=_err_cls_from_exc(exc),
+                        )
+                    except Exception:
+                        pass
+                raise
             prev_idx = i
             prev_wait_attempted = False
 
         if prev_work is not None:
             prev_wait_attempted = True
             prev_work.wait()
+            panel_states[prev_idx].joined = True
             prev_work = None
             pc0, pc1 = spans[prev_idx]
             rs_output[:, pc0:pc1].copy_(inbox_views[prev_idx])
@@ -975,6 +1070,7 @@ def _matmul_reduce_scatter_impl(
             prev_wait_attempted = True
             try:
                 prev_work.wait()
+                panel_states[prev_idx].joined = True
                 prev_work = None
             except Exception:
                 pass
@@ -983,11 +1079,10 @@ def _matmul_reduce_scatter_impl(
             rs_c_bumped = (rs_chunked_ver_before is not None
                            and _safe_tensor_version(rs_output) != rs_chunked_ver_before)
             _finish_mutation_versions(rs_output, ov_rs_actual, dst_already_bumped=rs_c_bumped)
-        unjoined_idx = prev_idx if prev_work is not None else -1
         for idx_gp, gp in enumerate(gemm_panels):
-            if idx_gp == unjoined_idx:
+            if panel_states[idx_gp].dispatched and not panel_states[idx_gp].joined:
                 ctx.mark_workspace_used(gp, ctx.ccu_stream)
-            elif panel_used[idx_gp]:
+            elif panel_used[idx_gp] or panel_states[idx_gp].dispatched:
                 ctx.mark_workspace_used(gp, caller_stream)
     return rs_output
 

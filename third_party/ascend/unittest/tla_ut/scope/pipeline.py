@@ -2,7 +2,6 @@
 import linecache
 
 import pytest
-import torch
 import triton.language as tl
 import triton.language.extra.tla as tla
 from triton._C.libtriton.ascend import ir as ascend_ir
@@ -44,6 +43,27 @@ def staged_copy(X, Y, count, MIX: tl.constexpr, SINGLE: tl.constexpr = False, IN
             if INVALID == "sync":
                 with tla.scope.vector().task("sync", stage=2):
                     tla.sync.barrier(tla.sync.PIPE.ALL)
+
+
+@tla.jit
+def write_indices(dst, count):
+    for i in tla.pipeline(count):
+        with tla.scope.vector().task("store", stage=0):
+            tla.store_scalar(tla.subview(dst, (i, ), (1, )), i)
+
+
+@tla.jit
+def nested_write_indices(Y, count):
+    write_indices(tla.view(Y, (64, )), count)
+
+
+def test_ir_pipeline_in_jit_helper():
+    with pytest.warns(UserWarning, match="TLA API pipeline is experimental"):
+        module, ctx = compile_offline(nested_write_indices, {"Y": "*i64", "count": "i32"}, {})
+    assert "tla.pipeline" in str(module)
+    text = str(lower_offline(module, ctx))
+    assert "tla.pipeline" not in text
+    assert text.count("hivm.cv_pipelined_loop") == 1
 
 
 def _signature(mix):
@@ -93,6 +113,8 @@ def test_rejects_handwritten_pipeline_sync():
 
 @pytest.mark.parametrize("mix", [False, True])
 def test_compile(mix):
+    import torch
+
     dtype = torch.float16 if mix else torch.float32
     size = 256 if mix else 128
     src = torch.zeros(4 * size, dtype=dtype, device="npu")
@@ -108,6 +130,8 @@ def test_compile(mix):
     (True, False, ("--enable-tla-cv-pipelining=false", ), (4, )),
 ])
 def test_run(mix, single, extra, counts):
+    import torch
+
     dtype = torch.float16 if mix else torch.float32
     size = 256 if mix else 128
     host = torch.arange(4 * size, dtype=dtype)

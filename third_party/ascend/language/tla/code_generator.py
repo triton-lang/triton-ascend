@@ -24,6 +24,7 @@ import triton.language as tl
 from triton.compiler.code_generator import CodeGenerator, enter_sub_region, flatten_values_to_ir
 from triton.language.core import _unwrap_if_constexpr, base_value
 
+from ._backend import _bind
 from ._options import _EXTRA_OPTIONS, _PIPELINE_MODE, _PRELOAD_LOOP, preload_override
 from .scope import cube, pipeline, vector
 
@@ -118,6 +119,15 @@ class TLACodeGenerator(CodeGenerator):
     _tla_pipeline = None
     _scope_depth = 0
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        from triton._C.libtriton.ascend import ir as ascend_ir
+        from .builder import setup_unified_builder
+
+        tla_builder = ascend_ir.tla_builder(self.context, getattr(self.builder.options, "arch", None) or "")
+        tla_builder.set_loc(self.file_name, self.begin_line + 1, 0)
+        setup_unified_builder(self.builder, tla_builder)
+
     def visit_With(self, node):
         self._scope_depth += 1
         try:
@@ -183,3 +193,8 @@ class TLACodeGenerator(CodeGenerator):
             elif name not in self.local_defs:
                 continue
             raise ValueError(f"tla.pipeline does not support loop-carried values: {name}")
+
+
+# Triton constructs helpers by name. Keep that binding local to TLA so
+# nested functions also use the TLA builder and pipeline visitor.
+TLACodeGenerator.call_JitFunction = _bind(CodeGenerator.call_JitFunction, CodeGenerator=TLACodeGenerator)

@@ -1474,7 +1474,8 @@ static LogicalResult
 storeWithUnitBoundaryGuard(triton::StoreOp op, Value value, Value pointer,
                            ArrayRef<OpFoldResult> offsets,
                            ArrayRef<OpFoldResult> sizes,
-                           ConversionPatternRewriter &rewriter) {
+                           ConversionPatternRewriter &rewriter,
+                           std::function<void(Value, Value)> createStore) {
   if (!hacc::utils::isAscend910_95(op->getParentOfType<ModuleOp>()))
     return failure();
   auto type = dyn_cast<RankedTensorType>(value.getType());
@@ -1508,15 +1509,7 @@ storeWithUnitBoundaryGuard(triton::StoreOp op, Value value, Value pointer,
   {
     OpBuilder::InsertionGuard insertionGuard(rewriter);
     rewriter.setInsertionPointToStart(guard.thenBlock());
-    auto store = rewriter.create<bufferization::MaterializeInDestinationOp>(
-        loc, value, pointer);
-    store.setWritable(true);
-    // Propagate SIMD store cache modifier hint to ttadapter.
-    if (auto cache = op.getCache();
-        cache == CacheModifier::WB || cache == CacheModifier::CG ||
-        cache == CacheModifier::CS || cache == CacheModifier::WT)
-      store->setAttr("cache_modifier",
-                     rewriter.getStringAttr(stringifyCacheModifier(cache)));
+    createStore(value, pointer);
   }
   rewriter.eraseOp(op);
   return success();
@@ -1535,13 +1528,17 @@ StoreConverter::matchAndRewrite(triton::StoreOp op, OpAdaptor adaptor,
 
   // Propagate cache modifier hints from the original store to each individual
   // materialize operation. The backend selects the DMA write strategy.
-  auto applyStoreCacheModifier = [&](Operation *materializeOp) {
+  auto createStore = [&](Value src, Value dst) {
+    auto store = rewriter.create<bufferization::MaterializeInDestinationOp>(
+        loc, src, dst);
+    store.setWritable(true);
+    // Keep the hint on the individual transfer. The backend selects the DMA
+    // instruction and decides whether cache maintenance is required.
     auto cache = op.getCache();
     if (cache == CacheModifier::WB || cache == CacheModifier::CG ||
         cache == CacheModifier::CS || cache == CacheModifier::WT)
-      materializeOp->setAttr(
-          "cache_modifier",
-          rewriter.getStringAttr(stringifyCacheModifier(cache)));
+      store->setAttr("cache_modifier",
+                     rewriter.getStringAttr(stringifyCacheModifier(cache)));
   };
 
   auto boundaryCheck = op.getBoundaryCheck();
@@ -1558,27 +1555,22 @@ StoreConverter::matchAndRewrite(triton::StoreOp op, OpAdaptor adaptor,
                           pointerInfos, rewriter);
     if (failed(boundary))
       return rewriter.notifyMatchFailure(op, "missing block boundary facts");
-    if (succeeded(storeWithUnitBoundaryGuard(op, val, ptr, boundary->tileStarts,
-                                             boundary->sizes, rewriter)))
+    if (succeeded(storeWithUnitBoundaryGuard(
+            op, val, ptr, boundary->tileStarts, boundary->sizes, rewriter,
+            createStore)))
       return success();
     auto srcSlice = mlir::ConverterUtils::makeExtractSliceOp(
         val, boundary->tileStarts, boundary->sizes, loc, rewriter);
     auto dstSubview = mlir::ConverterUtils::makeSubViewOp(
         ptr, boundary->gmStarts, boundary->sizes, loc, rewriter);
-    auto storeOp = rewriter.create<bufferization::MaterializeInDestinationOp>(
-        loc, srcSlice, dstSubview);
-    storeOp.setWritable(true);
-    applyStoreCacheModifier(storeOp.getOperation());
+    createStore(srcSlice, dstSubview);
     rewriter.eraseOp(op);
     return success();
   }
 
   // 2. Simple load with no mask
   if (!mask) {
-    auto storeOp = rewriter.create<bufferization::MaterializeInDestinationOp>(
-        loc, val, ptr);
-    storeOp.setWritable(true);
-    applyStoreCacheModifier(storeOp.getOperation());
+    createStore(val, ptr);
     rewriter.eraseOp(op);
     return success();
   }
@@ -1595,10 +1587,7 @@ StoreConverter::matchAndRewrite(triton::StoreOp op, OpAdaptor adaptor,
   LLVM_DEBUG({ llvm::dbgs() << *getModuleOpFromOperation(op) << "\n"; });
   auto srcSlice = mstate.getExtractSlice(val, loc, rewriter);
   auto dstSubview = mstate.getSubview(ptr, loc, rewriter);
-  auto storeOp = rewriter.create<bufferization::MaterializeInDestinationOp>(
-      loc, srcSlice, dstSubview);
-  storeOp.setWritable(true);
-  applyStoreCacheModifier(storeOp.getOperation());
+  createStore(srcSlice, dstSubview);
   rewriter.eraseOp(op);
   return success();
 }

@@ -254,7 +254,7 @@ def get_triton_ascend_patch_file():
 
 
 def _apply_npuir_patch():
-    """Apply AscendNPU-IR adaptations for LLVM 24 (Triton Ascend 3.9)."""
+    """Apply AscendNPU-IR adaptations for LLVM 24 (Triton Ascend 3.10)."""
     patch_path = os.path.join("third_party", "ascend", "patch", "npuir_adapter_to_llvm_24.patch")
     npuir_dir = os.path.join("third_party", "ascend", "AscendNPU-IR")
     if not os.path.isfile(patch_path):
@@ -491,7 +491,7 @@ def _ensure_distributed_submodule():
 
 
 def _copy_ascend_tools(extdir, cmake_dir):
-    # triton-mlir-opt is deprecated for Triton Ascend 3.9 / LLVM 24.
+    # triton-mlir-opt is deprecated for Triton Ascend 3.10 / LLVM 24.
     for rel_src, name in [
         ("bin/triton-opt", "triton-opt"),
     ]:

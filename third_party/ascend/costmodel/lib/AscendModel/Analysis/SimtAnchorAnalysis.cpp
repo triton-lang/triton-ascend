@@ -477,14 +477,17 @@ analyzeAnchor(Operation *op, bool compileOn91095,
     const std::string inputType = input ? getScalarTypeName(input) : "unknown";
     const std::string resultType =
         result ? getScalarTypeName(result) : "unknown";
+    // Histogram has no SIMD implementation, but the A5 vector histogram helper
+    // is legal inside a whole-kernel SIMT route.  Allowing allSimtOnly lets
+    // Auto compare whole-kernel SIMT against mixed instead of forcing mixed.
     descriptor.lowerability.allSimd = false;
-    descriptor.lowerability.allSimtOnly = false;
     bool supported = input && result && input.hasStaticShape() &&
                      result.hasStaticShape() && input.getRank() == 1 &&
                      result.getRank() == 1 &&
                      (inputType == "i8" || inputType == "i16" ||
                       inputType == "i32" || inputType == "i64") &&
                      resultType == "i32" && inputElements > 0 && numBins > 0;
+    descriptor.lowerability.allSimtOnly = supported;
     if (!supported)
       descriptor.lowerability.mixed = false;
   } else if (name == "tt.scan") {
@@ -661,6 +664,19 @@ bool mlir::ascend::hasSimtAnchorInBody(Operation *operation) {
 SimtAnchorPlan mlir::ascend::buildMixedSimtAnchorPlan(ModuleOp module,
                                                       bool compileOn91095) {
   SimtAnchorPlan plan;
+  // Kernel-wide SIMT unsupported-pattern deny list.  A loaded-index gather
+  // feeding tt.dot crashes mixed lowering at runtime (A5 device error 507015)
+  // while whole-kernel SIMT executes the same pattern correctly.  Only mixed
+  // is denied; gather-only kernels without dot keep mixed.
+  bool loadedIndexLoad = false;
+  bool dotOperation = false;
+  module.walk<WalkOrder::PreOrder>([&](Operation *operation) {
+    llvm::StringRef name = operation->getName().getStringRef();
+    if (isLoadedIndexDependentMemoryOp(operation) && name == "tt.load")
+      loadedIndexLoad = true;
+    dotOperation |= name == "tt.dot";
+  });
+  const bool mixedDeniedByPattern = loadedIndexLoad && dotOperation;
   auto memory = collectUnstructuredMemoryOps(module);
   llvm::DenseSet<Operation *> unstructuredMemory(memory.begin(), memory.end());
   llvm::DenseSet<Operation *> operationsInPlannedScope;
@@ -697,6 +713,7 @@ SimtAnchorPlan mlir::ascend::buildMixedSimtAnchorPlan(ModuleOp module,
     anyMixed |= anchor.lowerability.mixed;
     mixedBlocked |= !anchor.lowerability.mixed && !anchor.lowerability.allSimd;
   }
-  plan.kernelLowerability.mixed = anyMixed && !mixedBlocked;
+  plan.kernelLowerability.mixed =
+      anyMixed && !mixedBlocked && !mixedDeniedByPattern;
   return plan;
 }

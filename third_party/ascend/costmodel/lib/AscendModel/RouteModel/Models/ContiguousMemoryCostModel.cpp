@@ -543,9 +543,20 @@ static double simtOpAlignPenaltyNs(const ContiguousMemoryParameters &params,
   if (maskVb < ptrVb) {
     // Mode 1: mask-restricted — Coalesce kept aligned sizePerThread, then
     // LoadStoreOpToLLVM sliced vec width via getMaskAlignment(mask).
+    if (!op.isStore && op.isDiscreteMask) {
+      if (!isCold)
+        return 0.0; // Modeled directly by unified discrete-mask SIMT Load roof.
+      const int64_t eb = std::max<int64_t>(1, (op.elementBits + 7) / 8);
+      const double actEpt =
+          static_cast<double>(std::max<int64_t>(1, op.bytes)) /
+          (static_cast<double>(eb) * 32.0 *
+           static_cast<double>(std::max<int64_t>(1, wBase)));
+      return std::max(
+          0.0, actEpt * params.discreteMask.simtLoadColdNsPerActEpt[vecIdx]);
+    }
     double c = op.isStore ? ap.maskStoreC[vecIdx] : ap.maskLoadC[vecIdx];
     if (op.isStore) {
-      if (vecIdx == 0 && isDynMaskKind(op.maskKind))
+      if (vecIdx == 0 && (isDynMaskKind(op.maskKind) || op.isDiscreteMask))
         c = ap.maskStore1BDynC;
       // Fewer active warps (W=1,2; Triton num_warps is always a power of 2)
       // have lower write-coalescer contention on 1B/2B.
@@ -1399,6 +1410,33 @@ ContiguousMemoryParameters::load(llvm::StringRef path) {
     result->sb.straightLineLog2fSlope =
         getNumOr(sb, "straight_line_log2f_slope", 0.18);
   }
+  if (const auto *dm = root->getObject("discrete_mask")) {
+    auto &d = result->discreteMask;
+    d.simdLoadVselNsPer1kElem = getNumOr(dm, "simd_load_vsel_ns_per_1k_elem",
+                                         d.simdLoadVselNsPer1kElem);
+    d.simdStoreRmwColdLatNs =
+        getNumOr(dm, "simd_store_rmw_cold_lat_ns", d.simdStoreRmwColdLatNs);
+    d.simdStoreRmwColdNsPerKB = getNumOr(dm, "simd_store_rmw_cold_ns_per_kb",
+                                         d.simdStoreRmwColdNsPerKB);
+    d.simdStoreRmwHotLatNs =
+        getNumOr(dm, "simd_store_rmw_hot_lat_ns", d.simdStoreRmwHotLatNs);
+    d.simdStoreRmwHotNsPerKB =
+        getNumOr(dm, "simd_store_rmw_hot_ns_per_kb", d.simdStoreRmwHotNsPerKB);
+    parseFixedArray(dm, "simt_load_cold_ns_per_act_ept",
+                    d.simtLoadColdNsPerActEpt);
+    d.simtLoadHotFloorNs =
+        getNumOr(dm, "simt_load_hot_floor_ns", d.simtLoadHotFloorNs);
+    d.simtLoadHotBaseNs =
+        getNumOr(dm, "simt_load_hot_base_ns", d.simtLoadHotBaseNs);
+    d.simtLoadHotActELoNs =
+        getNumOr(dm, "simt_load_hot_act_e_lo_ns", d.simtLoadHotActELoNs);
+    d.simtLoadHotActEHiNs =
+        getNumOr(dm, "simt_load_hot_act_e_hi_ns", d.simtLoadHotActEHiNs);
+    d.simtLoadHotL128OverSqrtWNs = getNumOr(
+        dm, "simt_load_hot_l128_over_sqrtw_ns", d.simtLoadHotL128OverSqrtWNs);
+    d.simtLoadHotCongAt56 =
+        getNumOr(dm, "simt_load_hot_cong_at56", d.simtLoadHotCongAt56);
+  }
   result->redFirstWaveRampNs = getNumOr(root, "red_first_wave_ramp_ns", 1800.0);
   return result;
 }
@@ -1414,10 +1452,7 @@ bool ContiguousMemoryCostModel::isStageEligible(
       existingResources.multiResultReductionGroupBody > 0.0 ||
       existingResources.gridStridePrefixScanBody > 0.0 ||
       existingResources.recurrenceGroupCriticalPath > 0.0 ||
-      existingResources.stridedShortLoadCompletion > 0.0 ||
-      existingResources.stridedShortStoreCompletion > 0.0 ||
-      existingResources.swideLoadCompletion > 0.0 ||
-      existingResources.swideStoreCompletion > 0.0)
+      existingResources.stridedMemoryClaimed)
     return false;
   if (stage.costModelKind == StageCostModelKind::LoopCarriedRecurrence &&
       (stage.features.loopBackedgeCount > 1 ||
@@ -1496,6 +1531,7 @@ ContiguousMemoryCostModel::describeOp(const StageMemoryAccess &access) {
   desc.isFloat = access.isFloatElement;
   desc.isBf16 = access.isBf16Element;
   desc.hasMaskOther = access.hasMaskOther;
+  desc.isDiscreteMask = access.isDiscreteMask;
   desc.basePointerId = access.basePointerId;
   desc.simtPtrVecBytes = std::clamp<int64_t>(access.simtPtrVecBytes, 1, 16);
   desc.simtMaskVecBytes = std::clamp<int64_t>(access.simtMaskVecBytes, 1, 16);
@@ -1571,15 +1607,68 @@ ContiguousMemoryCostModel::evaluateStageOps(
   const int64_t kIters = std::max<int64_t>(1, iterations);
   const bool isMultiWave = multiWaveHint || (gPhys >= 2 * pCores);
 
+  auto effectiveOpBytes = [&](const ContiguousOpDesc &op) -> double {
+    if (op.isDiscreteMask) {
+      if (mode == StageMode::SIMD)
+        return static_cast<double>(op.blockBytes);
+      if (!op.isStore) {
+        const double ratio = static_cast<double>(op.bytes) /
+                             std::max(1.0, static_cast<double>(op.blockBytes));
+        const double maskFrac = std::min(1.0, ratio * 2.0);
+        return static_cast<double>(op.blockBytes) * (0.25 + 0.75 * maskFrac);
+      }
+    }
+    return static_cast<double>(op.bytes);
+  };
+  const auto &dm = params.discreteMask;
+  auto simdDiscreteLoadVselNs = [&](const ContiguousOpDesc &l) -> double {
+    if (!l.isDiscreteMask)
+      return 0.0;
+    const int64_t eb = std::max<int64_t>(1, (l.elementBits + 7) / 8);
+    const double elems =
+        static_cast<double>(l.blockBytes * factor) / static_cast<double>(eb);
+    return dm.simdLoadVselNsPer1kElem * (elems / 1024.0);
+  };
+  auto simtDiscreteLoadHotNs = [&](const ContiguousOpDesc &l,
+                                   int64_t ga) -> double {
+    const int64_t eb = std::max<int64_t>(1, (l.elementBits + 7) / 8);
+    const double ratio = static_cast<double>(std::max<int64_t>(1, l.bytes)) /
+                         std::max(1.0, static_cast<double>(l.blockBytes));
+    const double actE =
+        static_cast<double>(std::max<int64_t>(1, l.bytes) * factor) /
+        (static_cast<double>(eb) * 32.0 * std::max(1.0, rEff));
+    const double l128 =
+        std::ceil(static_cast<double>(l.blockBytes * factor) / 128.0);
+    const double l128Eff = l128 * (0.50 + 0.50 * std::min(1.0, 2.0 * ratio));
+    const double baseNs =
+        std::max(dm.simtLoadHotFloorNs,
+                 dm.simtLoadHotBaseNs + dm.simtLoadHotActELoNs * actE +
+                     dm.simtLoadHotActEHiNs * std::max(0.0, actE - 16.0) +
+                     dm.simtLoadHotL128OverSqrtWNs * l128Eff /
+                         std::sqrt(std::max(1.0, rEff)));
+    const double cong =
+        1.0 +
+        dm.simtLoadHotCongAt56 *
+            std::min(1.0,
+                     static_cast<double>(std::max<int64_t>(0, ga - 1)) / 55.0);
+    return baseNs * cong;
+  };
+  auto simdDiscreteStoreRmwNs = [&](const ContiguousOpDesc &s) -> double {
+    const double payKB = static_cast<double>(s.blockBytes * factor) / 1024.0;
+    return isCold
+               ? (dm.simdStoreRmwColdLatNs + dm.simdStoreRmwColdNsPerKB * payKB)
+               : (dm.simdStoreRmwHotLatNs + dm.simdStoreRmwHotNsPerKB * payKB);
+  };
+
   double rBytesCore = 0.0, wBytesCore = 0.0, maxOpBytesCore = 0.0;
   for (const auto &l : loads) {
-    rBytesCore += static_cast<double>(l.bytes) * static_cast<double>(factor);
+    rBytesCore += effectiveOpBytes(l) * static_cast<double>(factor);
     maxOpBytesCore =
         std::max(maxOpBytesCore, static_cast<double>(l.blockBytes) *
                                      static_cast<double>(factor));
   }
   for (const auto &s : stores) {
-    wBytesCore += static_cast<double>(s.bytes) * static_cast<double>(factor);
+    wBytesCore += effectiveOpBytes(s) * static_cast<double>(factor);
     maxOpBytesCore =
         std::max(maxOpBytesCore, static_cast<double>(s.blockBytes) *
                                      static_cast<double>(factor));
@@ -1624,65 +1713,122 @@ ContiguousMemoryCostModel::evaluateStageOps(
     if (isStoreOnly) {
       const auto *mainS = &stores.front();
       double sumS = 0.0;
+      bool anyDiscreteStore = false;
+      double discreteStoreRmwNs = 0.0;
       for (const auto &s : stores) {
-        sumS += static_cast<double>(s.bytes);
-        if (s.bytes > mainS->bytes)
+        const double sb = effectiveOpBytes(s);
+        sumS += sb;
+        if (sb > effectiveOpBytes(*mainS))
           mainS = &s;
         hasDyn |= isDynMaskKind(s.maskKind);
         s2d |= s.isStride2D;
+        if (s.isDiscreteMask) {
+          anyDiscreteStore = true;
+          discreteStoreRmwNs += simdDiscreteStoreRmwNs(s);
+        }
       }
-      mainBytes = static_cast<double>(mainS->bytes);
+      mainBytes = effectiveOpBytes(*mainS);
       nsEff = std::max(1.0, sumS / std::max(1.0, mainBytes));
       dtype = dtypeNameFromOp(*mainS);
       mainMask = hasDyn ? ContiguousMaskKind::DynAllTrue : mainS->maskKind;
       bCore = mainBytes * static_cast<double>(factor);
-      const auto ab =
-          loopABG1(params, mode, /*isStoreOnly=*/true,
-                   /*hasStore=*/false, bCore, rEff, isCold, nlEff, nsEff, sameP,
-                   dtype, s2d, mainMask, productionAutoBlockify, hasReduction,
-                   hasDyn, dynPart, hasOther, isLongLoop);
-      a1 = ab.first;
-      b1 = ab.second;
+      if (mode == StageMode::SIMD && anyDiscreteStore) {
+        a1 = 180.0;
+        b1 = discreteStoreRmwNs;
+      } else {
+        const auto ab =
+            loopABG1(params, mode, /*isStoreOnly=*/true,
+                     /*hasStore=*/false, bCore, rEff, isCold, nlEff, nsEff,
+                     sameP, dtype, s2d, mainMask, productionAutoBlockify,
+                     hasReduction, hasDyn, dynPart, hasOther, isLongLoop);
+        a1 = ab.first;
+        b1 = ab.second;
+      }
     } else {
       const auto *mainL = &loads.front();
       double sumL = 0.0, sumS = 0.0;
+      double simdDiscVselNs = 0.0;
+      bool anySimdDiscStore = false;
+      double simdDiscStoreRmwNs = 0.0;
       for (const auto &l : loads) {
-        sumL += static_cast<double>(l.bytes);
-        if (l.bytes > mainL->bytes)
+        const double lb = effectiveOpBytes(l);
+        sumL += lb;
+        if (lb > effectiveOpBytes(*mainL))
           mainL = &l;
-        hasDyn |= isDynMaskKind(l.maskKind);
-        if (l.maskKind != ContiguousMaskKind::None)
-          hasOther |= l.hasMaskOther;
-        if (l.maskKind == ContiguousMaskKind::DynPart)
-          dynPart = true;
+        if (l.isDiscreteMask) {
+          if (mode == StageMode::SIMT)
+            hasDyn = true;
+          else
+            simdDiscVselNs += simdDiscreteLoadVselNs(l);
+        } else {
+          hasDyn |= isDynMaskKind(l.maskKind);
+          if (l.maskKind != ContiguousMaskKind::None)
+            hasOther |= l.hasMaskOther;
+          if (l.maskKind == ContiguousMaskKind::DynPart)
+            dynPart = true;
+        }
         s2d |= l.isStride2D;
       }
       bool anyStoreDep = false;
       for (const auto &s : stores) {
-        sumS += static_cast<double>(s.bytes);
-        hasDyn |= isDynMaskKind(s.maskKind);
+        sumS += effectiveOpBytes(s);
+        if (!s.isDiscreteMask)
+          hasDyn |= isDynMaskKind(s.maskKind);
+        else if (mode == StageMode::SIMD) {
+          anySimdDiscStore = true;
+          simdDiscStoreRmwNs += simdDiscreteStoreRmwNs(s);
+        }
         anyStoreDep |= s.depOnLoad;
       }
-      mainBytes = static_cast<double>(mainL->bytes);
+      mainBytes = effectiveOpBytes(*mainL);
       nlEff = std::max(1.0, sumL / std::max(1.0, mainBytes));
       nsEff = stores.empty() ? 0.0 : (sumS / std::max(1.0, mainBytes));
       dtype = dtypeNameFromOp(*mainL);
       mainMask = hasDyn ? (dynPart ? ContiguousMaskKind::DynPart
                                    : ContiguousMaskKind::DynAllTrue)
-                        : mainL->maskKind;
+                        : (mainL->isDiscreteMask ? ContiguousMaskKind::None
+                                                 : mainL->maskKind);
 
       bCore = mainBytes * static_cast<double>(factor);
       hasStore = !stores.empty();
-      if (hasStore && !anyStoreDep && !hasReduction) {
+      if (mode == StageMode::SIMT && !isCold && !hasStore &&
+          mainL->isDiscreteMask) {
+        double sumDiscNs = 0.0;
+        for (const auto &l : loads) {
+          double ns = simtDiscreteLoadHotNs(l, gAct);
+          // Compile-time W*F register-cap spill for discrete-mask SIMT Load
+          // (regsPerTile = packed acc bpt/4 + active elements ept*ratio).
+          if (factor > 1) {
+            const int64_t eb = std::max<int64_t>(1, (l.elementBits + 7) / 8);
+            const double bpt = static_cast<double>(l.blockBytes) /
+                               (32.0 * static_cast<double>(wBase));
+            const double actE =
+                static_cast<double>(std::max<int64_t>(1, l.bytes)) /
+                (static_cast<double>(eb) * 32.0 * static_cast<double>(wBase));
+            const double estRegs = 32.0 + 2.0 * (bpt / 4.0 + actE);
+            const double capRegs = 1024.0 / std::max(1.0, rEff);
+            if (estRegs > capRegs) {
+              const double over = (estRegs - capRegs) / capRegs;
+              ns *= (1.0 + 0.65 * over);
+            }
+          }
+          sumDiscNs += ns;
+        }
+        a1 = 120.0;
+        b1 = sumDiscNs;
+      } else if (hasStore && !anyStoreDep && !hasReduction) {
         // Independent load + store loop (store does not depend on load).
         const auto abLd =
             loopABG1(params, mode, false, false, bCore, rEff, isCold, nlEff,
                      0.0, false, dtype, s2d, mainMask, productionAutoBlockify,
                      false, hasDyn, dynPart, hasOther, isLongLoop);
         const auto abSt =
-            loopABG1(params, mode, true, false, bCore, rEff, isCold, 0.0, nsEff,
-                     sameP, dtype, s2d, mainMask, productionAutoBlockify, false,
-                     hasDyn, dynPart, hasOther, isLongLoop);
+            (mode == StageMode::SIMD && anySimdDiscStore)
+                ? std::make_pair(180.0, simdDiscStoreRmwNs)
+                : loopABG1(params, mode, true, false, bCore, rEff, isCold, 0.0,
+                           nsEff, sameP, dtype, s2d, mainMask,
+                           productionAutoBlockify, false, hasDyn, dynPart,
+                           hasOther, isLongLoop);
         if (mode == StageMode::SIMT && rEff >= 64.0) {
           b1 = (abLd.second + abSt.second) * 0.90;
           a1 = abLd.first + abSt.first * 0.50;
@@ -1695,12 +1841,15 @@ ContiguousMemoryCostModel::evaluateStageOps(
         }
       } else {
         const auto ab =
-            loopABG1(params, mode, false, hasStore, bCore, rEff, isCold, nlEff,
-                     nsEff, sameP, dtype, s2d, mainMask, productionAutoBlockify,
-                     hasReduction, hasDyn, dynPart, hasOther, isLongLoop);
+            loopABG1(params, mode, false, hasStore && !anySimdDiscStore, bCore,
+                     rEff, isCold, nlEff, nsEff, sameP, dtype, s2d, mainMask,
+                     productionAutoBlockify, hasReduction, hasDyn, dynPart,
+                     hasOther, isLongLoop);
         a1 = ab.first;
-        b1 = ab.second;
+        b1 = ab.second + (anySimdDiscStore ? simdDiscStoreRmwNs : 0.0);
       }
+      if (mode == StageMode::SIMD && simdDiscVselNs > 0.0)
+        b1 += simdDiscVselNs;
     }
 
     const double rB = isStoreOnly ? 0.0 : std::max(1.0, nlEff) * bCore;
@@ -1788,8 +1937,11 @@ ContiguousMemoryCostModel::evaluateStageOps(
       tLd = simdSingle(params, false, rBytesCore, isCold) +
             static_cast<double>(loads.size() - 1) * m.deltaLoadNs;
       for (const auto &l : loads) {
-        if (l.hasMaskOther && (l.maskKind == ContiguousMaskKind::StatPart ||
-                               l.maskKind == ContiguousMaskKind::DynPart)) {
+        if (l.isDiscreteMask) {
+          tLd += simdDiscreteLoadVselNs(l);
+        } else if (l.hasMaskOther &&
+                   (l.maskKind == ContiguousMaskKind::StatPart ||
+                    l.maskKind == ContiguousMaskKind::DynPart)) {
           tLd += evalSimdMaskFill(params, static_cast<double>(l.blockBytes) *
                                               static_cast<double>(factor));
         }
@@ -1801,6 +1953,10 @@ ContiguousMemoryCostModel::evaluateStageOps(
       double diffBytes = 0.0;
       int64_t diffCnt = 0;
       for (const auto &s : stores) {
+        if (s.isDiscreteMask) {
+          tSt += simdDiscreteStoreRmwNs(s);
+          continue;
+        }
         const double sb =
             static_cast<double>(s.bytes) * static_cast<double>(factor);
         if (s.basePointerId == 0) {
@@ -1852,6 +2008,12 @@ ContiguousMemoryCostModel::evaluateStageOps(
   // SIMT straight-line
   const auto &m = params.simt;
   auto simtEffBytes = [](const ContiguousOpDesc &op) -> double {
+    if (op.isDiscreteMask && !op.isStore) {
+      const double ratio = static_cast<double>(op.bytes) /
+                           std::max(1.0, static_cast<double>(op.blockBytes));
+      const double maskFrac = std::min(1.0, ratio * 2.0);
+      return static_cast<double>(op.blockBytes) * (0.25 + 0.75 * maskFrac);
+    }
     // Statically known partial mask (StatPart) executes only active lanes.
     return (op.maskKind == ContiguousMaskKind::StatPart)
                ? static_cast<double>(op.bytes)

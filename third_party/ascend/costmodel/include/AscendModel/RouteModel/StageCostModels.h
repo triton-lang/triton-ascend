@@ -12,9 +12,6 @@
 #include "AscendModel/RouteModel/Reduction/ReductionProfile.h"
 #include "AscendModel/RouteModel/StageRouteCostModel.h"
 
-#include "AscendModel/RouteModel/Models/StridedShortCostModel.h"
-#include "AscendModel/RouteModel/Models/StridedWideCostModel.h"
-
 #include "mlir/IR/Operation.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringRef.h"
@@ -255,33 +252,6 @@ struct StageMemoryLayoutCost {
   std::optional<double> evaluate(double count) const;
 };
 
-struct PipelinedStridedStoreGroupCost {
-  double kernelStartupCycles = 0.0;
-  double firstStoreCycles = 0.0;
-  double incrementalStoreCycles = 0.0;
-  double extraLaneCycles = 0.0;
-  int64_t minimumRows = 0;
-  int64_t maximumRows = 0;
-  int64_t minimumStores = 0;
-  int64_t maximumStores = 0;
-  std::string evidence;
-
-  bool isValid() const;
-};
-
-struct MaskedStridedCopyCompletionCost {
-  double baseSystemCycles = 0.0;
-  double additionalRowSystemCycles = 0.0;
-  int64_t minimumRows = 0;
-  int64_t maximumRows = 0;
-  int64_t minimumIterations = 0;
-  int64_t maximumIterations = 0;
-  std::string evidence;
-
-  bool isValid() const;
-  std::optional<double> evaluate(int64_t rows, int64_t iterations) const;
-};
-
 struct StageAtomicRate {
   double logicalElementsPerCycle = 0.0;
   double operationStartupCycles = 0.0;
@@ -359,22 +329,6 @@ struct StageModeProfile {
   std::map<int64_t, std::map<int64_t, double>>
       maskedLoadStoreRmwResidualCyclesByRowBytesAndActiveRows;
   std::string maskedLoadStoreRmwEvidence;
-  /// SIMD scalar-row store groups indexed by row stride in bytes.
-  std::map<int64_t, PipelinedStridedStoreGroupCost>
-      pipelinedStridedStoreGroupsByRowStrideBytes;
-  std::map<std::string, StridedShortCompletionFit>
-      stridedShortCompletionFits; // key: stringifyStridedShortFormula(slot)
-  std::map<std::string, SwideCompletionFit>
-      swideCompletionFits; // key: stringifySwideFormula(slot)
-  /// Directional completion floors for masked FP32 strided copies.  The key
-  /// is the physical byte stride of the strided side.
-  std::map<int64_t, MaskedStridedCopyCompletionCost>
-      maskedStridedLoadCopyCompletionByStrideBytes;
-  std::map<int64_t, MaskedStridedCopyCompletionCost>
-      maskedStridedStoreCopyCompletionByStrideBytes;
-  /// One-time MTE3 establishment for a masked strided-store loop. Per-row
-  /// service remains in maskedStridedStoreCopyCompletionByStrideBytes.
-  double maskedStridedStoreKernelStartupCycles = 0.0;
   /// Generic SIMD completion floor for statically padded rectangular tiles.
   bool irregularTileCompletionEnabled = false;
   int64_t irregularTilePhysicalThresholdElements = 0;
@@ -642,10 +596,12 @@ struct StageModeProfile {
 
 class IndirectMemoryParameters;
 class ContiguousMemoryParameters;
+class StridedMemoryParameters;
 
 struct HardwareProfile {
   std::shared_ptr<const IndirectMemoryParameters> indirectMemoryParameters;
   std::shared_ptr<const ContiguousMemoryParameters> contiguousMemoryParameters;
+  std::shared_ptr<const StridedMemoryParameters> stridedMemoryParameters;
   std::optional<ReductionProfile> reductionProfile;
   int64_t logicalProgramCountHint = 0;
   int64_t physicalCoreCountHint = 0;

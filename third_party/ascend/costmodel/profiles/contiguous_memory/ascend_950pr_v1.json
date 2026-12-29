@@ -318,5 +318,23 @@
     "loop_log2f_slope_32k": 0.015,
     "straight_line_log2f_slope": 0.18
   },
+  "discrete_mask": {
+    "simd_load_vsel_ns_per_1k_elem": 24.0,
+    "simd_store_rmw_cold_lat_ns": 635.76,
+    "simd_store_rmw_cold_ns_per_kb": 19.7,
+    "simd_store_rmw_hot_lat_ns": 205.0,
+    "simd_store_rmw_hot_ns_per_kb": 23.8,
+    "simt_load_cold_ns_per_act_ept": [
+      6.0,
+      25.0,
+      42.0
+    ],
+    "simt_load_hot_floor_ns": 205.0,
+    "simt_load_hot_base_ns": 95.0,
+    "simt_load_hot_act_e_lo_ns": 20.0,
+    "simt_load_hot_act_e_hi_ns": 17.0,
+    "simt_load_hot_l128_over_sqrtw_ns": 4.5,
+    "simt_load_hot_cong_at56": 0.0933
+  },
   "red_first_wave_ramp_ns": 1800.0
 }

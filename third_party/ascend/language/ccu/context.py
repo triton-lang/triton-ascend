@@ -595,8 +595,12 @@ class CcuContext:
 
     def sync_entry_stream(self, caller_stream: Any) -> None:
         if caller_stream.npu_stream != self.ccu_stream.npu_stream:
-            self._entry_event.record(caller_stream)
-            self.ccu_stream.wait_event(self._entry_event)
+            ev = getattr(self, "_entry_event", None)
+            if ev is None:
+                ev = torch.npu.Event()
+                self._entry_event = ev
+            ev.record(caller_stream)
+            self.ccu_stream.wait_event(ev)
 
     def record_completion(self, caller_stream: Any, async_op: bool) -> CcuWork | None:
         if async_op:
@@ -757,12 +761,14 @@ class CcuContext:
         caller_stream = torch.npu.current_stream()
         caller_ptr = int(caller_stream.npu_stream)
         buf = self._workspaces.get(key)
+        is_quarantined = int(getattr(buf, "_ccu_ws_last_stream", 0) or 0) < 0 if buf is not None else False
         is_inf_buf = bool(buf is not None and callable(getattr(buf, "is_inference", None)) and buf.is_inference())
-        if buf is None or (is_inf_buf and not torch.is_inference_mode_enabled()):
+        if buf is None or is_quarantined or (is_inf_buf and not torch.is_inference_mode_enabled()):
             with torch.inference_mode(False), torch.no_grad():
                 buf = torch.empty(shape, dtype=dtype, device=self.device)
             setattr(buf, "_ccu_ws_event", torch.npu.Event())
             setattr(buf, "_ccu_ws_last_stream", 0)
+            setattr(buf, "_ccu_ws_key", key)
             self._workspaces[key] = buf
         else:
             has_ws_names = bool(callable(getattr(buf, "has_names", None)) and buf.has_names())
@@ -776,6 +782,7 @@ class CcuContext:
                     buf = buf.rename(None)
                 setattr(buf, "_ccu_ws_event", ws_ev_old)
                 setattr(buf, "_ccu_ws_last_stream", last_s_old)
+                setattr(buf, "_ccu_ws_key", key)
                 self._workspaces[key] = buf
             last_stream = int(getattr(buf, "_ccu_ws_last_stream", 0) or 0)
             ws_ev = getattr(buf, "_ccu_ws_event", None)
@@ -787,15 +794,41 @@ class CcuContext:
         buf.record_stream(caller_stream)
         return buf
 
+    def _evict_workspace_buf(self, buf: torch.Tensor) -> None:
+        ws_key = getattr(buf, "_ccu_ws_key", None)
+        if ws_key is not None and self._workspaces.get(ws_key) is buf:
+            self._workspaces.pop(ws_key, None)
+            return
+        for k, v in list(self._workspaces.items()):
+            if v is buf:
+                self._workspaces.pop(k, None)
+
     def mark_workspace_used(self, buf: torch.Tensor, stream: Any = None) -> None:
         """Record the last consumer stream reading/writing ``buf`` so concurrent streams wait before reuse."""
+        s = torch.npu.current_stream() if stream is None else stream
+        rec_err: Exception | None = None
+        try:
+            buf.record_stream(s)
+        except Exception as exc:
+            rec_err = exc
         ws_ev = getattr(buf, "_ccu_ws_event", None)
         if ws_ev is None:
+            if rec_err is not None:
+                self._evict_workspace_buf(buf)
+                setattr(buf, "_ccu_ws_last_stream", -1)
+                raise rec_err
             return
-        s = torch.npu.current_stream() if stream is None else stream
-        ws_ev.record(s)
-        setattr(buf, "_ccu_ws_last_stream", int(s.npu_stream))
-        buf.record_stream(s)
+        try:
+            ws_ev.record(s)
+            setattr(buf, "_ccu_ws_last_stream", int(s.npu_stream))
+        except Exception as exc:
+            self._evict_workspace_buf(buf)
+            setattr(buf, "_ccu_ws_last_stream", -1)
+            raise exc
+        if rec_err is not None:
+            self._evict_workspace_buf(buf)
+            setattr(buf, "_ccu_ws_last_stream", -1)
+            raise rec_err
 
     def write_reduce_kernel_for_dtype(self, dtype: torch.dtype) -> tuple[int, int]:
         if dtype == torch.float16:

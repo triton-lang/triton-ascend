@@ -2010,51 +2010,75 @@ class CcuPipelinedMailbox:
 
         dst_t = getattr(self, "dst_tensor", None)
         has_peers = bool(getattr(self.ctx, "ordered_peers", None)) or int(getattr(self.ctx, "n_peers", 0)) > 0
-        if has_peers and dst_t is not None and callable(getattr(dst_t, "numel", None)) and int(dst_t.numel()) > 0:
-            from .collectives import _finish_mutation_versions, _record_overlapping_versions
+        if dst_t is not None and callable(getattr(dst_t, "numel", None)):
+            from .collectives import (
+                _finish_mutation_versions,
+                _record_dma_tensors_on_ccu_stream,
+                _record_overlapping_versions,
+            )
 
-            ov_mb = _record_overlapping_versions(dst_t, *getattr(self, "src_tensors", ()))
-            _finish_mutation_versions(dst_t, ov_mb, dst_already_bumped=False)
+            if has_peers and int(dst_t.numel()) > 0:
+                ov_mb = _record_overlapping_versions(dst_t, *getattr(self, "src_tensors", ()))
+                _finish_mutation_versions(dst_t, ov_mb, dst_already_bumped=False)
+            _record_dma_tensors_on_ccu_stream(
+                self.ctx,
+                dst_t,
+                *getattr(self, "src_tensors", ()),
+                getattr(self, "ctrl_tensor", None),
+                getattr(self, "ready_tensor", None),
+                getattr(self, "_peer_err_ring", None),
+                getattr(self, "_err_meta_tensor", None),
+                getattr(self, "_src_meta_tensor", None),
+                getattr(self, "_peer_meta_tensor", None),
+                getattr(rec, "tensor", None),
+            )
 
         handles = self._kernel_handle if isinstance(self._kernel_handle, tuple) else (self._kernel_handle, )
-        for sub_i, sub_h in enumerate(handles[:-1]):
-            self.ctx.launch(sub_h, stage_args, flush_host_queue=(sub_i == 0 and flush_host_queue))
-        last_h = handles[-1]
-        last_flush = flush_host_queue if len(handles) == 1 else False
+        cb_installed = False
+        try:
+            for sub_i, sub_h in enumerate(handles[:-1]):
+                self.ctx.launch(sub_h, stage_args, flush_host_queue=(sub_i == 0 and flush_host_queue))
+            last_h = handles[-1]
+            last_flush = flush_host_queue if len(handles) == 1 else False
 
-        if record_event and not last_flush:
-            work = self.ctx.launch_and_record(last_h, stage_args, status_check_cb=_check_status)
-            orig_rel = work._release_cb
+            if record_event and not last_flush:
+                work = self.ctx.launch_and_record(last_h, stage_args, status_check_cb=_check_status)
+                orig_rel = work._release_cb
 
-            def _rel(wait_streams: tuple[Any, ...] = ()) -> None:
-                if orig_rel is not None:
+                def _rel(wait_streams: tuple[Any, ...] = ()) -> None:
+                    if orig_rel is not None:
+                        try:
+                            orig_rel(wait_streams)
+                        except TypeError:
+                            orig_rel()
+                    self._decref_status_record(rec)
+
+                work._release_cb = _rel
+                cb_installed = True
+                return work
+
+            self.ctx.launch(last_h, stage_args, flush_host_queue=last_flush)
+            if not record_event:
+                return None
+            ev, ptr = self.ctx._acquire_event_pair()
+            ev.record(self.ctx.ccu_stream)
+            work = self.ctx._make_work(ev, ptr, status_check_cb=_check_status)
+            orig_rel2 = work._release_cb
+
+            def _rel2(wait_streams: tuple[Any, ...] = ()) -> None:
+                if orig_rel2 is not None:
                     try:
-                        orig_rel(wait_streams)
+                        orig_rel2(wait_streams)
                     except TypeError:
-                        orig_rel()
+                        orig_rel2()
                 self._decref_status_record(rec)
 
-            work._release_cb = _rel
+            work._release_cb = _rel2
+            cb_installed = True
             return work
-
-        self.ctx.launch(last_h, stage_args, flush_host_queue=last_flush)
-        if not record_event:
-            return None
-        ev, ptr = self.ctx._acquire_event_pair()
-        ev.record(self.ctx.ccu_stream)
-        work = self.ctx._make_work(ev, ptr, status_check_cb=_check_status)
-        orig_rel2 = work._release_cb
-
-        def _rel2(wait_streams: tuple[Any, ...] = ()) -> None:
-            if orig_rel2 is not None:
-                try:
-                    orig_rel2(wait_streams)
-                except TypeError:
-                    orig_rel2()
-            self._decref_status_record(rec)
-
-        work._release_cb = _rel2
-        return work
+        finally:
+            if record_event and not cb_installed:
+                self._decref_status_record(rec)
 
     @staticmethod
     @lru_cache(maxsize=None)

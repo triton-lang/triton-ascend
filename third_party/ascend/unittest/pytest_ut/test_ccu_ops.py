@@ -2981,6 +2981,7 @@ def test_ccu_program_builder_and_mailbox_layout():
     _check_round22_regressions()
     _check_round23_regressions()
     _check_round24_regressions()
+    _check_round25_regressions()
     init_get_15 = vars(ctx_mod.CcuContext)["get"]
     alloc_bar_15 = threading.Barrier(2, timeout=3)
     first_alloc_15 = threading.Event()
@@ -7628,6 +7629,295 @@ def _check_round24_regressions() -> None:
             r0, r1, gcnt = _run_completion_case(ag_case, fm_ag, 1)
             assert f"injected {fm_ag} after launch" in r0[0] and r1[0] == "ok"
             assert gcnt == [1, 1] and r0[2] == {"ag_mm_buf": (2, [2])}
+
+
+def _check_round25_regressions() -> None:
+    """Verify Round 25 pre-agreement entry-stream coordination, temporary DMA tensor `record_stream(ccu_stream)` lifetime, and workspace quarantine on cleanup failure."""
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import nullcontext
+    import gc
+    from importlib import import_module
+    import threading
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    import weakref
+
+    co_m = import_module(".collectives", ccu.__name__)
+    ctx_m = import_module(".context", ccu.__name__)
+    ops_m = import_module(".ops", ccu.__name__)
+    tls25 = threading.local()
+
+    def _noop(*_a, **_kw):
+        return None
+
+    # 1. Pre-agreement `sync_entry_stream` coordination ensures matched CCU launch counts across peers
+    def _run_entry_case(case: str, stage: int):
+        gate25 = threading.Barrier(2, timeout=2.5)
+        gathers25: list[list] = [[], []]
+
+        def _gather25(dst, payload, group=None):
+            rk = tls25.rk
+            idx = len(gathers25[rk])
+            gathers25[rk].append(payload)
+            gate25.wait()
+            dst[:] = [g[idx] for g in gathers25]
+
+        class _Ev25:
+
+            def __init__(self, completion: bool = False):
+                self.completion = completion
+                self.stream = None
+
+            def record(self, s):
+                self.stream = s.npu_stream
+                c_cur = getattr(tls25, "ctx", None)
+                if (c_cur is not None and self is c_cur._entry_event and tls25.rk == 0
+                        and len(tls25.launches) + 1 == stage):
+                    raise RuntimeError("injected entry record before launch")
+
+            def query(self) -> bool:
+                return True
+
+        def _wk25(rk: int):
+            tls25.rk = rk
+            launches_r: list[str] = []
+            waits_r: list[int] = []
+            tls25.launches = launches_r
+            caller = SimpleNamespace(npu_stream=1, wait_event=lambda ev: waits_r.append(ev.stream))
+            ccu_s = SimpleNamespace(npu_stream=2, wait_event=_noop)
+            tls25.cur_stream = caller
+            c = object.__new__(ctx_m.CcuContext)
+            c.__dict__.update(
+                world_size=2,
+                rank=rk,
+                ordered_peers=[1 - rk],
+                device="cpu",
+                device_index=0,
+                ccu_stream=ccu_s,
+                parent_group=None,
+                _workspaces={},
+                _k_p2p_multi=1,
+                _k_reduce_fp32=1,
+                _entry_event=_Ev25(),
+                _sync_done_event=_Ev25(True),
+                _acquire_event_pair=lambda: (_Ev25(True), 0),
+                _make_work=lambda ev, ptr: ctx_m.CcuWork(ccu_s, ev),
+                get_workspace=ctx_m.CcuContext.get_workspace.__get__(c),
+                _evict_workspace_buf=ctx_m.CcuContext._evict_workspace_buf.__get__(c),
+                mark_workspace_used=ctx_m.CcuContext.mark_workspace_used.__get__(c),
+                exchange_tensor_handles=ctx_m.CcuContext.exchange_tensor_handles.__get__(c),
+                validate_collective_args=ctx_m.CcuContext.validate_collective_args.__get__(c),
+                sync_entry_stream=ctx_m.CcuContext.sync_entry_stream.__get__(c),
+                record_completion=ctx_m.CcuContext.record_completion.__get__(c),
+                tensor_ptr_and_token=lambda t: (int(t.data_ptr()), 42),
+                write_reduce_kernel_for_dtype=lambda _dt: (1, 0),
+                launch_p2p_multi=lambda *_a, **_kw: launches_r.append("AG"),
+                launch_write_reduce=lambda *_a, **_kw: launches_r.append("RS"),
+            )
+            tls25.ctx = c
+            try:
+                if case.startswith("ar"):
+                    n_el = int(case[2:])
+                    co_m.ccu_all_reduce(torch.empty(n_el), torch.ones(n_el))
+                elif case == "a2a":
+                    co_m.ccu_all_to_all_single(torch.empty(4, 2), torch.ones(4, 2))
+                else:
+                    ops_m.matmul_reduce_scatter(torch.ones(4, 2), torch.ones(2, 256), num_chunks=2)
+                res = "ok"
+            except Exception as exc:
+                res = f"{type(exc).__name__}:{exc}"
+            return res, list(launches_r)
+
+        with patch.object(dist, "is_initialized", return_value=True), \
+             patch.object(dist, "get_world_size", return_value=2), \
+             patch.object(dist, "all_gather_object", _gather25), \
+             patch.object(ctx_m.CcuContext, "get", side_effect=lambda *_a, **_kw: tls25.ctx), \
+             patch.object(torch.Tensor, "record_stream", _noop), \
+             patch.object(torch.npu, "Event", _Ev25), \
+             patch.object(torch.npu, "stream", lambda *_: nullcontext()), \
+             patch.object(torch.npu, "current_stream", side_effect=lambda: tls25.cur_stream), \
+             ThreadPoolExecutor(max_workers=2) as pool:
+            r0, r1 = list(pool.map(_wk25, (0, 1)))
+        return r0, r1
+
+    for e_case, e_stg, exp_launches in (
+        ("panels", 1, []),
+        ("panels", 2, ["RS"]),
+        ("ar4", 1, []),
+        ("ar5", 2, ["RS"]),
+        ("a2a", 1, []),
+    ):
+        r0_e, r1_e = _run_entry_case(e_case, e_stg)
+        assert "injected entry record before launch" in r0_e[0], (e_case, e_stg, r0_e)
+        assert ("Peer rank 0 failed collective validation" in r1_e[0]
+                or "Rank 0 invalid all_to_all splits" in r1_e[0]), (e_case, e_stg, r1_e)
+        assert r0_e[1] == exp_launches and r1_e[1] == exp_launches, (e_case, e_stg, r0_e[1], r1_e[1])
+
+    # 2. Temporary DMA tensors (`async AG`, `all_reduce`, `all_gather`, `reduce_scatter`, `allgather_matmul`, `all_to_all`) record `ccu_stream`
+    def _mirror25(out, payload, group=None):
+        out[:] = [payload, payload]
+
+    for kind25 in ("async_ag", "all_reduce", "all_gather", "reduce_scatter", "ag_mm", "all_to_all"):
+        launches_l: list[str] = []
+        rec_streams: dict[int, list[int]] = {}
+        tok_ptrs: list[int] = []
+
+        class _EvL:
+
+            def record(self, s):
+                self.stream = s.npu_stream
+
+            def query(self) -> bool:
+                return True
+
+        def _tok_l(t, _tp=tok_ptrs):
+            p = int(t.data_ptr())
+            if p not in _tp:
+                _tp.append(p)
+            weakref.ref(t)
+            return p, 42
+
+        def _wait_l(_ev, _k=kind25, _ll=launches_l):
+            if len(_ll) == (2 if _k == "all_reduce" else 1):
+                raise RuntimeError("injected wait_event")
+
+        def _rec_s(t, s, _rs=rec_streams):
+            _rs.setdefault(int(t.data_ptr()), []).append(int(s.npu_stream))
+
+        caller_l = SimpleNamespace(npu_stream=1, wait_event=_wait_l)
+        ccu_l = SimpleNamespace(npu_stream=2, wait_event=_noop)
+        c_l = object.__new__(ctx_m.CcuContext)
+        c_l.__dict__.update(
+            world_size=2,
+            rank=0,
+            ordered_peers=[1],
+            device="cpu",
+            device_index=0,
+            ccu_stream=ccu_l,
+            parent_group=None,
+            _workspaces={},
+            _k_p2p_multi=1,
+            _k_reduce_fp32=1,
+            _entry_event=_EvL(),
+            _sync_done_event=_EvL(),
+            _acquire_event_pair=lambda: (_EvL(), 0),
+            _make_work=lambda ev, ptr: ctx_m.CcuWork(ccu_l, ev),
+            get_workspace=ctx_m.CcuContext.get_workspace.__get__(c_l),
+            _evict_workspace_buf=ctx_m.CcuContext._evict_workspace_buf.__get__(c_l),
+            mark_workspace_used=ctx_m.CcuContext.mark_workspace_used.__get__(c_l),
+            exchange_tensor_handles=ctx_m.CcuContext.exchange_tensor_handles.__get__(c_l),
+            validate_collective_args=ctx_m.CcuContext.validate_collective_args.__get__(c_l),
+            sync_entry_stream=ctx_m.CcuContext.sync_entry_stream.__get__(c_l),
+            record_completion=ctx_m.CcuContext.record_completion.__get__(c_l),
+            tensor_ptr_and_token=_tok_l,
+            write_reduce_kernel_for_dtype=lambda _dt: (1, 0),
+            launch_p2p_multi=lambda *_a, **_kw: launches_l.append("AG"),
+            launch_write_reduce=lambda *_a, **_kw: launches_l.append("RS"),
+        )
+        x_nc = torch.ones(4, 2).t()
+        w_l = torch.ones(4, 2)
+        with patch.object(ctx_m.CcuContext, "get", return_value=c_l), \
+             patch.object(torch.npu, "current_stream", return_value=caller_l), \
+             patch.object(torch.npu, "Event", _EvL), \
+             patch.object(torch.npu, "stream", lambda *_: nullcontext()), \
+             patch.object(torch.Tensor, "record_stream", _rec_s), \
+             patch.object(dist, "is_initialized", return_value=True), \
+             patch.object(dist, "all_gather_object", _mirror25), \
+             patch.object(dist, "get_world_size", return_value=2):
+            if kind25 == "async_ag":
+                out_ag_l = torch.empty(8)
+                wk_l = co_m.ccu_all_gather_into_tensor(out_ag_l, torch.ones(4), async_op=True)
+                assert isinstance(wk_l, ctx_m.CcuWork)
+            else:
+                with pytest.raises(RuntimeError, match="injected wait_event"):
+                    if kind25 == "all_reduce":
+                        ops_m.all_reduce(x_nc)
+                    elif kind25 == "all_gather":
+                        ops_m.all_gather(x_nc)
+                    elif kind25 == "reduce_scatter":
+                        ops_m.reduce_scatter(x_nc)
+                    elif kind25 == "all_to_all":
+                        ops_m.all_to_all(x_nc)
+                    else:
+                        ops_m.allgather_matmul(x_nc, w_l, overlap_threshold=1)
+        gc.collect()
+        if kind25 == "ag_mm":
+            # `tok_ptrs` order: `[contiguous_input, weight, ag_mm_buf, gemm_output]`
+            assert 2 in rec_streams.get(tok_ptrs[0], []) and 2 in rec_streams.get(tok_ptrs[2], []), (kind25,
+                                                                                                     rec_streams)
+        else:
+            for p_dma in tok_ptrs:
+                assert 2 in rec_streams.get(p_dma, []), (kind25, p_dma, rec_streams)
+
+    # 3. Workspace cleanup failure evicts/quarantines affected workspace, continues protecting sibling workspaces, and rethrows
+    waits_cl: list[int] = []
+    fail_once = [True]
+
+    class _EvCl:
+
+        def __init__(self, ws_ev: bool = False):
+            self.ws_ev = ws_ev
+            self.stream = None
+
+        def record(self, s):
+            if self.ws_ev and fail_once[0]:
+                fail_once[0] = False
+                raise RuntimeError("injected one-off workspace event record failure")
+            self.stream = s.npu_stream
+
+        def query(self) -> bool:
+            return True
+
+    caller_cl = SimpleNamespace(npu_stream=1, wait_event=lambda ev: waits_cl.append(ev.stream))
+    ccu_cl = SimpleNamespace(npu_stream=2, wait_event=_noop)
+    cons_cl = SimpleNamespace(npu_stream=3, wait_event=lambda ev: waits_cl.append(ev.stream))
+    c_cl = object.__new__(ctx_m.CcuContext)
+    c_cl.__dict__.update(
+        world_size=2,
+        rank=0,
+        ordered_peers=[1],
+        device="cpu",
+        device_index=0,
+        ccu_stream=ccu_cl,
+        parent_group=None,
+        _workspaces={},
+        _k_p2p_multi=1,
+        _k_reduce_fp32=1,
+        _entry_event=_EvCl(False),
+        _sync_done_event=_EvCl(False),
+        _acquire_event_pair=lambda: (_EvCl(False), 0),
+        _make_work=lambda ev, ptr: ctx_m.CcuWork(ccu_cl, ev),
+        get_workspace=ctx_m.CcuContext.get_workspace.__get__(c_cl),
+        _evict_workspace_buf=ctx_m.CcuContext._evict_workspace_buf.__get__(c_cl),
+        mark_workspace_used=ctx_m.CcuContext.mark_workspace_used.__get__(c_cl),
+        exchange_tensor_handles=ctx_m.CcuContext.exchange_tensor_handles.__get__(c_cl),
+        validate_collective_args=ctx_m.CcuContext.validate_collective_args.__get__(c_cl),
+        sync_entry_stream=ctx_m.CcuContext.sync_entry_stream.__get__(c_cl),
+        record_completion=ctx_m.CcuContext.record_completion.__get__(c_cl),
+        tensor_ptr_and_token=lambda t: (int(t.data_ptr()), 42),
+        write_reduce_kernel_for_dtype=lambda _dt: (1, 0),
+        launch_p2p_multi=_noop,
+        launch_write_reduce=_noop,
+    )
+    with patch.object(ctx_m.CcuContext, "get", return_value=c_cl), \
+         patch.object(torch.npu, "current_stream", return_value=caller_cl), \
+         patch.object(torch.npu, "Event", side_effect=lambda: _EvCl(True)), \
+         patch.object(torch.npu, "stream", lambda *_: nullcontext()), \
+         patch.object(torch.Tensor, "record_stream", _noop), \
+         patch.object(dist, "is_initialized", return_value=True), \
+         patch.object(dist, "get_world_size", return_value=2), \
+         patch.object(dist, "all_gather_object", _mirror25):
+        with pytest.raises(RuntimeError, match="injected one-off workspace event record failure"):
+            ops_m.matmul_reduce_scatter(torch.ones(4, 2), torch.ones(2, 256), num_chunks=2)
+        cached_tags = [k[0] for k in c_cl._workspaces]
+        assert cached_tags == ["mm_rs_gp_1_128"], cached_tags
+        with patch.object(torch.npu, "current_stream", return_value=cons_cl):
+            waits_cl.clear()
+            b1 = c_cl.get_workspace("mm_rs_gp_1_128", (4, 128), torch.float32)
+            assert int(b1._ccu_ws_last_stream) == 1 and waits_cl == [1]
+            waits_cl.clear()
+            b0_fresh = c_cl.get_workspace("mm_rs_gp_0_128", (4, 128), torch.float32)
+            assert int(b0_fresh._ccu_ws_last_stream) == 0 and waits_cl == []
 
 
 if __name__ == "__main__":

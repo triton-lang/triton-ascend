@@ -36,6 +36,7 @@ import torch.distributed as dist
 from .collectives import (
     _CollectiveStageState,
     _check_dense_strided_layout,
+    _cleanup_workspaces,
     _err_cls_from_exc,
     _err_cls_from_name,
     _finish_mutation_versions,
@@ -614,6 +615,7 @@ def _allgather_matmul_impl(
     if 2 * m_local * k * n < int(overlap_threshold):
         ag_sync_state = _CollectiveStageState()
         did_sync_gemm = False
+        ag_sync_ok = False
         try:
             _invoke_ag_with_state(
                 ag_sync_state,
@@ -633,18 +635,22 @@ def _allgather_matmul_impl(
                 ov_full = _filter_overlapping_snapshots(out, out_cand_snaps, [b_full] if b_full is not None else [])
                 out_bumped = out_ver_before is not None and _safe_tensor_version(out) != out_ver_before
                 _finish_mutation_versions(out, ov_full, dst_already_bumped=out_bumped)
+            ag_sync_ok = True
         finally:
             if owns_ws:
+                ag_sync_pairs: list[tuple[torch.Tensor, object]] = []
                 if ag_sync_state.dispatched and not ag_sync_state.joined:
-                    ctx.mark_workspace_used(ag_buffer, ctx.ccu_stream)
+                    ag_sync_pairs.append((ag_buffer, ctx.ccu_stream))
                 elif ag_sync_state.exchanged or ag_sync_state.dispatched or did_sync_gemm:
-                    ctx.mark_workspace_used(ag_buffer, caller_stream)
+                    ag_sync_pairs.append((ag_buffer, caller_stream))
+                _cleanup_workspaces(ctx, ag_sync_pairs, has_primary_exc=not ag_sync_ok)
         return out
 
     ag_async_state = _CollectiveStageState()
     work: CcuWork | None = None
     out_written_ranges: list[tuple[int, int]] = []
     work_wait_attempted = False
+    ag_async_ok = False
     try:
         work = _invoke_ag_with_state(
             ag_async_state,
@@ -682,6 +688,7 @@ def _allgather_matmul_impl(
                 b_bot = _tensor_abs_bounds(bot_out_slice)
                 if b_bot is not None and b_bot[1] > b_bot[0]:
                     out_written_ranges.append(b_bot)
+        ag_async_ok = True
     finally:
         if work is not None and not ag_async_state.joined and not work_wait_attempted:
             try:
@@ -694,10 +701,12 @@ def _allgather_matmul_impl(
             out_bumped = out_ver_before is not None and _safe_tensor_version(out) != out_ver_before
             _finish_mutation_versions(out, ov_ag_actual, dst_already_bumped=out_bumped)
         if owns_ws:
+            ag_async_pairs: list[tuple[torch.Tensor, object]] = []
             if ag_async_state.dispatched and not ag_async_state.joined:
-                ctx.mark_workspace_used(ag_buffer, ctx.ccu_stream)
+                ag_async_pairs.append((ag_buffer, ctx.ccu_stream))
             elif ag_async_state.exchanged or ag_async_state.dispatched:
-                ctx.mark_workspace_used(ag_buffer, caller_stream)
+                ag_async_pairs.append((ag_buffer, caller_stream))
+            _cleanup_workspaces(ctx, ag_async_pairs, has_primary_exc=not ag_async_ok)
     return out
 
 
@@ -878,6 +887,7 @@ def _matmul_reduce_scatter_impl(
         rs1_state = _CollectiveStageState()
         ov_rs1: list[tuple[torch.Tensor, int]] = []
         rs1_ver_before: int | None = None
+        mm1_ok = False
         try:
             try:
                 if gemm_buffer is None:
@@ -928,6 +938,7 @@ def _matmul_reduce_scatter_impl(
                 if rs_output.numel() > 0:
                     rs1_bumped = rs1_ver_before is not None and _safe_tensor_version(rs_output) != rs1_ver_before
                     _finish_mutation_versions(rs_output, ov_rs1, dst_already_bumped=rs1_bumped)
+                mm1_ok = True
                 return rs_output
             assert local_inbox is not None
             _invoke_rs_with_state(
@@ -938,13 +949,17 @@ def _matmul_reduce_scatter_impl(
                 async_op=False,
                 cache_handles=True,
             )
-            return local_inbox.clone()
+            out_1 = local_inbox.clone()
+            mm1_ok = True
+            return out_1
         finally:
             if owns_ws and gemm_buffer is not None:
+                mm1_pairs: list[tuple[torch.Tensor, object]] = []
                 if rs1_state.dispatched and not rs1_state.joined:
-                    ctx.mark_workspace_used(gemm_buffer, ctx.ccu_stream)
+                    mm1_pairs.append((gemm_buffer, ctx.ccu_stream))
                 elif did_gemm_1 or rs1_state.dispatched:
-                    ctx.mark_workspace_used(gemm_buffer, caller_stream)
+                    mm1_pairs.append((gemm_buffer, caller_stream))
+                _cleanup_workspaces(ctx, mm1_pairs, has_primary_exc=not mm1_ok)
 
     spans: list[tuple[int, int]] = []
     col = 0
@@ -995,6 +1010,7 @@ def _matmul_reduce_scatter_impl(
     panel_used = [False] * len(gemm_panels)
     panel_states = [_CollectiveStageState() for _ in gemm_panels]
     completed_col_end = 0
+    panels_ok = False
     try:
         for i, (c0, c1) in enumerate(spans):
             try:
@@ -1065,6 +1081,7 @@ def _matmul_reduce_scatter_impl(
             pc0, pc1 = spans[prev_idx]
             rs_output[:, pc0:pc1].copy_(inbox_views[prev_idx])
             completed_col_end = pc1
+        panels_ok = True
     finally:
         if prev_work is not None and not prev_wait_attempted:
             prev_wait_attempted = True
@@ -1079,11 +1096,13 @@ def _matmul_reduce_scatter_impl(
             rs_c_bumped = (rs_chunked_ver_before is not None
                            and _safe_tensor_version(rs_output) != rs_chunked_ver_before)
             _finish_mutation_versions(rs_output, ov_rs_actual, dst_already_bumped=rs_c_bumped)
+        panel_ws_pairs: list[tuple[torch.Tensor, object]] = []
         for idx_gp, gp in enumerate(gemm_panels):
             if panel_states[idx_gp].dispatched and not panel_states[idx_gp].joined:
-                ctx.mark_workspace_used(gp, ctx.ccu_stream)
+                panel_ws_pairs.append((gp, ctx.ccu_stream))
             elif panel_used[idx_gp] or panel_states[idx_gp].dispatched:
-                ctx.mark_workspace_used(gp, caller_stream)
+                panel_ws_pairs.append((gp, caller_stream))
+        _cleanup_workspaces(ctx, panel_ws_pairs, has_primary_exc=not panels_ok)
     return rs_output
 
 

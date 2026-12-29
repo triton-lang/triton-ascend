@@ -594,8 +594,17 @@ static PyObject *py_launch(PyObject *, PyObject *args) {
   if (ev_u != 0 && stream_u != 0 && g_api.aclrtRecordEvent != nullptr) {
     int rc_ev = g_api.aclrtRecordEvent(reinterpret_cast<void *>(ev_u),
                                        reinterpret_cast<void *>(stream_u));
-    if (!chk_rc(rc_ev, "aclrtRecordEvent"))
+    if (!chk_rc(rc_ev, "aclrtRecordEvent")) {
+      PyObject *etype = nullptr, *eval = nullptr, *etb = nullptr;
+      PyErr_Fetch(&etype, &eval, &etb);
+      PyErr_NormalizeException(&etype, &eval, &etb);
+      if (eval != nullptr &&
+          PyObject_SetAttrString(eval, "_ccu_launched", Py_True) < 0) {
+        PyErr_Clear();
+      }
+      PyErr_Restore(etype, eval, etb);
       return nullptr;
+    }
     Py_RETURN_TRUE;
   }
   Py_RETURN_FALSE;

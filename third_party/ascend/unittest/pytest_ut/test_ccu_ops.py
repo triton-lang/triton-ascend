@@ -2673,6 +2673,22 @@ def test_ccu_program_builder_and_mailbox_layout():
             assert _run_r15_one(s_seed, 0, 2, exp15=2) == (0, 2, 16 * chk_r15)
             assert _run_r15_one(s_seed, 1) == (mb_mod.STATUS_TIMEOUT, -102, 0)
 
+            # (d) INT64_MAX epoch exhaustion clamps cursor at -INT64_MAX without wrapping positive
+            max_ep15 = (1 << 63) - 1
+            for mode_sat in (mb_mod._EPOCH_MODE_AUTO, mb_mod._EPOCH_MODE_PER_STAGE, mb_mod._EPOCH_MODE_GLOBAL):
+                sa_sat = _mk_r15_state(mode_sat, seed_v15=max_ep15)
+                sb_sat = _mk_r15_state(mode_sat, seed_v15=max_ep15)
+                for step_sat in range(4):
+                    cmt_sat = max_ep15 if step_sat == 3 else None
+                    ra_sat, rb_sat = _run_r15_pair_step(sa_sat, sb_sat, 0, cmt_sat, cmt_sat)
+                    assert ra_sat == rb_sat == (mb_mod.STATUS_TIMEOUT, -max_ep15, 0), (
+                        chk_r15,
+                        sp_r15,
+                        mode_sat,
+                        step_sat,
+                        ra_sat,
+                    )
+
     for ws_ch15, sl_ch15, nch_15, mu_15 in ((16, 4, 2, False), (128, 4, 2, False), (32, 16, 1, True)):
         c_ch15 = _MockMailboxCtx(ws_ch15)
         rb_ch15 = mb_mod.compute_ready_base_word((ws_ch15 - 1) * sl_ch15)
@@ -2983,6 +2999,7 @@ def test_ccu_program_builder_and_mailbox_layout():
     _check_round24_regressions()
     _check_round25_regressions()
     _check_round26_regressions()
+    _check_round27_regressions()
     init_get_15 = vars(ctx_mod.CcuContext)["get"]
     alloc_bar_15 = threading.Barrier(2, timeout=3)
     first_alloc_15 = threading.Event()
@@ -8226,6 +8243,262 @@ def _check_round26_regressions() -> None:
         assert "injected rank-0 record_stream failure" in rets_mb[0]
         assert "Peer rank 0 failed" in rets_mb[1]
         assert n_mb_launches == [0, 0] and len(ex_mb[0]) == len(ex_mb[1])
+
+
+def _check_round27_regressions() -> None:
+    """Verify Round 27 native event-record commit, GM self-copy agreement, PyTorch 2.11 Dynamo fullgraph, explicit prelaunch rollback, event-pool atomicity, stream/split collective agreement, and MoE non-contiguous reshape."""
+    import ast
+    from concurrent.futures import ThreadPoolExecutor
+    from importlib import import_module
+    import textwrap
+    import threading
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    co_m = import_module(".collectives", ccu.__name__)
+    ctx_m = import_module(".context", ccu.__name__)
+    mb_m = import_module(".mailbox", ccu.__name__)
+    ops_m = import_module(".ops", ccu.__name__)
+
+    src_txt27 = Path(__file__).read_text()
+    ns27: dict = {"ccu": ccu, "pytest": pytest, "torch": torch}
+    for nd27 in ast.walk(ast.parse(src_txt27)):
+        if getattr(nd27, "name", "") in {"_RecordingMockExt", "_MockMailboxCtx"}:
+            exec(textwrap.dedent(ast.get_source_segment(src_txt27, nd27)), ns27)
+    _MockMbCtx27 = ns27["_MockMailboxCtx"]
+
+    # 1. Native `aclrtRecordEvent` failure after `HcommCcuKernelLaunch` marks `_ccu_launched=True` and commits dispatch state
+    c_evfail = _MockMbCtx27(2)
+    c_evfail.device, c_evfail.parent_group, c_evfail.ccu_stream = "cpu", None, SimpleNamespace(npu_stream=2)
+    c_evfail.thread_handle = 3
+    c_evfail._ccu_stream_ptr = 5
+    c_evfail._events_since_flush = 0
+    c_evfail._flush_host_task_queue = None
+    c_evfail._has_c_record_event = True
+    c_evfail._acquire_event_pair = lambda: (SimpleNamespace(npu_event=7), 7)
+    c_evfail.ext.has_record_event = lambda: True
+
+    def _fail_acl_rec(*_a):
+        raise RuntimeError("aclrtRecordEvent failed with rc=17")
+
+    c_evfail.ext.launch = _fail_acl_rec
+    c_evfail.launch_and_record = ctx_m.CcuContext.launch_and_record.__get__(c_evfail)
+    c_evfail.tensor_ptr_and_token = lambda t: (int(t.data_ptr()), 1)
+    c_evfail.exchange_tensor_handles = lambda t, **_kw: [c_evfail.tensor_ptr_and_token(t)] * 2
+    with patch.object(torch.Tensor, "record_stream", lambda *_a: None):
+        dst_ev = torch.nn.Parameter(torch.zeros(2))
+        mb_ev = mb_m.CcuPipelinedMailbox(c_evfail, dst_ev, dst_ev, num_local_slots=1)
+    ver_ev0 = int(dst_ev._version)
+    free_ev0 = len(mb_ev._free_status_slots)
+    with pytest.raises(RuntimeError, match="aclrtRecordEvent failed with rc=17") as ei_ev:
+        mb_ev.prelaunch(0)
+    assert bool(getattr(ei_ev.value, "_ccu_launched", False)) is True
+    assert mb_ev._launch_seq == 1
+    assert len(mb_ev._free_status_slots) == free_ev0 - 1
+    assert 0 in mb_ev._stage_status_owners
+    assert int(dst_ev._version) > ver_ev0
+
+    # 2. Explicit `expected_epoch` prelaunch failure rolls back stage control override (tensor and `__setitem__`-only)
+    c_st = _MockMbCtx27(2)
+    c_st.device, c_st.parent_group, c_st.ccu_stream = "cpu", None, SimpleNamespace(npu_stream=2)
+    c_st.tensor_ptr_and_token = lambda t: (int(t.data_ptr()), 1)
+    c_st.exchange_tensor_handles = lambda t, **_kw: [c_st.tensor_ptr_and_token(t)] * 2
+    c_st.launch = lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("pre-dispatch abort"))
+    with patch.object(torch.Tensor, "record_stream", lambda *_a: None):
+        mb_st = mb_m.CcuPipelinedMailbox(c_st, torch.ones(2), torch.zeros(2), num_local_slots=1, num_stages=2)
+    with pytest.raises(RuntimeError, match="pre-dispatch abort"):
+        mb_st.prelaunch(0, expected_epoch=100, record_event=False)
+    assert int(mb_st.ctrl_tensor[0, mb_st.ctrl_stage_words - 1].item()) == 0
+    assert mb_st._launch_seq == 0
+
+    class _WriteOnlyCtrl:
+        val = 0
+
+        def __setitem__(self, _k, v):
+            self.val = v
+
+    wo_ctrl = _WriteOnlyCtrl()
+    mb_st.ctrl_tensor = wo_ctrl  # type: ignore[assignment]
+    with pytest.raises(RuntimeError, match="pre-dispatch abort"):
+        mb_st.prelaunch(0, expected_epoch=100, record_event=False)
+    assert wo_ctrl.val == 0
+
+    # 3. `_reclaim_completed_events` preserves disjoint ownership when a subsequent `ev.query()` throws
+    class _SeqEv:
+
+        def __init__(self, seq):
+            self._it = iter(seq)
+            self.npu_event = id(self)
+
+        def query(self):
+            v = next(self._it)
+            if v == "err":
+                raise RuntimeError("injected event.query failure")
+            return bool(v)
+
+    ev_ok = _SeqEv([True, True])
+    ev_flaky = _SeqEv(["err", False, False])
+    ev_fresh = _SeqEv([False])
+    c_pool = object.__new__(ctx_m.CcuContext)
+    c_pool._flush_host_task_queue = None
+    c_pool._free_events = []
+    c_pool.ccu_stream = SimpleNamespace(npu_stream=2)
+    c_pool._pending_event_recycle = [(ev_ok, 100, ()), (ev_flaky, 200, ())]
+    with pytest.raises(RuntimeError, match="injected event.query failure"):
+        c_pool._acquire_event_pair()
+    assert c_pool._free_events == []
+    assert [t[1] for t in c_pool._pending_event_recycle] == [100, 200]
+    c_pool.ext = SimpleNamespace(has_record_event=lambda: True, launch=lambda *_a: True)
+    c_pool.thread_handle = 1
+    c_pool._ccu_stream_ptr = 1
+    with patch.object(torch.npu, "Event", side_effect=lambda: ev_fresh):
+        w_ev1 = c_pool.launch_and_record(1, ())
+        w_ev2 = c_pool.launch_and_record(2, ())
+    assert w_ev1.event is ev_ok and w_ev2.event is ev_fresh and (w_ev1.event is not w_ev2.event)
+
+    # 4. `torch.compile(fullgraph=True, backend="eager")` captures all 6 functional wrappers without `callable()` graph breaks
+    if hasattr(torch, "compile") and ops_m._HAS_TORCH_CUSTOM_OP:
+        x_meta = torch.empty((4, 4), device="meta")
+        tr_mod = sys.modules.get("triton")
+        is_stub_triton = tr_mod is not None and not hasattr(tr_mod, "Config")
+        saved_tr = {k: sys.modules.pop(k) for k in ("triton", "triton.language") if is_stub_triton and k in sys.modules}
+        try:
+            with patch.object(dist, "get_world_size", lambda: 2):
+                for fn_nm, exp_sh in (
+                    ("all_reduce", (4, 4)),
+                    ("all_gather", (8, 4)),
+                    ("reduce_scatter", (2, 4)),
+                    ("all_to_all", (4, 4)),
+                    ("allgather_matmul", (8, 4)),
+                    ("matmul_reduce_scatter", (2, 4)),
+                ):
+                    fn_c = getattr(ops_m, fn_nm)
+                    c_args = (x_meta, x_meta) if "matmul" in fn_nm else (x_meta, )
+                    out_meta = torch.compile(fn_c, fullgraph=True, backend="eager")(*c_args)
+                    assert tuple(out_meta.shape) == exp_sh, (fn_nm, out_meta.shape)
+        finally:
+            sys.modules.update(saved_tr)
+
+    # 5. Two-rank collective agreement on GM self-copy JIT failure, `current_stream()` errors, invalid splits, and MoE combine OOM
+    def _run_r27_pair(case27: str):
+        tls27 = threading.local()
+        gate27 = threading.Barrier(2, timeout=2.5)
+        gathers27: list[list] = [[], []]
+        launches27 = [0, 0]
+        s_dummy = SimpleNamespace(npu_stream=1)
+
+        def _gather27(dst, payload, group=None):
+            rk = tls27.rk
+            idx = len(gathers27[rk])
+            gathers27[rk].append(payload)
+            gate27.wait()
+            dst[:] = [lst[idx] for lst in gathers27]
+
+        def _cur_stream27():
+            rk = getattr(tls27, "rk", 0)
+            if rk == 0 and getattr(tls27, "fail_stream", False):
+                tls27.fail_stream = False
+                raise RuntimeError("stream lookup failed")
+            return s_dummy
+
+        class _JitSelfCopy27:
+
+            def __getitem__(self, _grid):
+
+                def _run(*_a, **_kw):
+                    if tls27.rk == 0 and case27 == "gm_jit":
+                        raise RuntimeError("self-copy compile failed")
+
+                return _run
+
+        orig_contig27 = torch.Tensor.contiguous
+
+        def _contig27(self_t, *a, **kw):
+            if getattr(tls27, "rk", -1) == 0 and case27 == "moe_oom" and not self_t.is_contiguous():
+                raise torch.OutOfMemoryError("moe reshape contiguous OOM")
+            return orig_contig27(self_t, *a, **kw)
+
+        def _worker27(rk: int):
+            tls27.rk = rk
+            tls27.fail_stream = case27 in ("ag_stream", "rs_stream")
+            c27 = object.__new__(ctx_m.CcuContext)
+            c27.__dict__.update(
+                world_size=2,
+                rank=rk,
+                ordered_peers=[1 - rk],
+                device="cpu",
+                device_index=0,
+                ccu_stream=s_dummy,
+                parent_group=None,
+                _workspaces={},
+                _k_p2p_multi=1,
+                _k_reduce_fp32=1,
+                _k_gm_a2av=1,
+                tensor_ptr_and_token=lambda t: (int(t.data_ptr()), 55),
+                write_reduce_kernel_for_dtype=lambda _dt: (1, 0),
+                exchange_tensor_handles=ctx_m.CcuContext.exchange_tensor_handles.__get__(c27),
+                validate_collective_args=ctx_m.CcuContext.validate_collective_args.__get__(c27),
+                get_workspace=ctx_m.CcuContext.get_workspace.__get__(c27),
+                mark_workspace_used=lambda *_a, **_kw: None,
+                record_completion=lambda *_a: SimpleNamespace(wait=lambda *_w: None),
+                launch_gm_a2av=lambda *_a, **_kw: launches27.__setitem__(rk, launches27[rk] + 1),
+                launch_p2p_multi=lambda *_a, **_kw: launches27.__setitem__(rk, launches27[rk] + 1),
+                launch_write_reduce=lambda *_a, **_kw: launches27.__setitem__(rk, launches27[rk] + 1),
+            )
+            tls27.ctx = c27
+            a27 = torch.tensor([1.0, 2.0])
+            b27 = torch.zeros(2)
+            d27 = torch.tensor([[0, 4], [4 * rk, 4 * rk], [4, 4]], dtype=torch.int64)
+            try:
+                if case27 in ("gm_ok", "gm_jit"):
+                    co_m.ccu_all_to_all_v_gm(b27, a27, d27)
+                elif case27 == "ag_stream":
+                    ops_m.allgather_matmul(torch.ones(4, 4), torch.eye(4), ag_buffer=torch.empty(8, 4))
+                elif case27 == "rs_stream":
+                    ops_m.matmul_reduce_scatter(torch.ones(4, 4), torch.eye(4), num_chunks=1)
+                elif case27 == "split_none":
+                    ops_m.all_to_all(a27, [1, 1], [None, 1] if rk == 0 else [1, 1])  # type: ignore[list-item]
+                elif case27 == "split_bool":
+                    co_m.ccu_all_to_all_single(b27, a27, [1, 1], [True, 1] if rk == 0 else [1, 1])
+                elif case27 in ("moe_nc_ok", "moe_oom"):
+                    x_nc = torch.arange(12, dtype=torch.float32).view(4, 3).T
+                    if case27 == "moe_oom":
+                        x_nc = torch.arange(24, dtype=torch.float32).view(4, 6)[::2, :]
+                        assert not x_nc.reshape((2, 2, 3)).is_contiguous()
+                    y_nc = torch.empty((2, 3), dtype=torch.float32)
+                    sh_out, comb_out = ops_m.moe_shared_expert_overlap(
+                        lambda: torch.tensor(5.0),
+                        x_nc,
+                        y_nc,
+                        combine_reduce=True,
+                    )
+                    if case27 == "moe_nc_ok" and rk == 0:
+                        assert float(sh_out.item()) == 5.0
+                        assert comb_out.tolist() == [[0.0, 3.0, 6.0], [9.0, 1.0, 4.0]]
+                return "ok"
+            except Exception as exc:
+                return type(exc).__name__
+
+        with patch.object(ctx_m.CcuContext, "get", side_effect=lambda *_a, **_kw: tls27.ctx), \
+             patch.object(dist, "is_initialized", return_value=True), \
+             patch.object(dist, "get_world_size", lambda *_a, **_kw: 2), \
+             patch.object(dist, "all_gather_object", _gather27), \
+             patch.object(co_m, "_gm_a2av_self_copy_kernel", _JitSelfCopy27()), \
+             patch.object(torch.npu, "current_stream", _cur_stream27), \
+             patch.object(torch.Tensor, "record_stream", lambda *_a, **_kw: None), \
+             patch.object(torch.Tensor, "contiguous", _contig27), \
+             ThreadPoolExecutor(max_workers=2) as pool:
+            res27 = list(pool.map(_worker27, (0, 1)))
+        return res27, [len(g) for g in gathers27], launches27
+
+    assert _run_r27_pair("gm_ok") == (["ok", "ok"], [2, 2], [1, 1])
+    assert _run_r27_pair("gm_jit") == (["RuntimeError", "RuntimeError"], [2, 2], [0, 0])
+    assert _run_r27_pair("ag_stream") == (["RuntimeError", "RuntimeError"], [1, 1], [0, 0])
+    assert _run_r27_pair("rs_stream") == (["RuntimeError", "RuntimeError"], [1, 1], [0, 0])
+    assert _run_r27_pair("split_none") == (["TypeError", "TypeError"], [1, 1], [0, 0])
+    assert _run_r27_pair("split_bool") == (["TypeError", "TypeError"], [1, 1], [0, 0])
+    assert _run_r27_pair("moe_nc_ok") == (["ok", "ok"], [1, 1], [1, 1])
+    assert _run_r27_pair("moe_oom") == (["OutOfMemoryError", "OutOfMemoryError"], [1, 1], [0, 0])
 
 
 if __name__ == "__main__":

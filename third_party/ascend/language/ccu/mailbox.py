@@ -87,6 +87,7 @@ _DESC_PENDING_GEN = -2
 _NEG_DESC_PENDING_U64 = -_DESC_PENDING_GEN
 _LAUNCH_STATUS_POOL_CAP = 256
 _READY_ERR_U64 = (1 << 64) - 1
+_MAX_EPOCH_POS_U64 = (1 << 63) - 1
 
 STATUS_OK = 0
 STATUS_TIMEOUT = 2
@@ -470,6 +471,16 @@ class _TrackedEpochHelper:
             b.add(dst_var, dst_var, dst_var=dst_var)
             b.add(dst_var, dst_var, dst_var=dst_var)
 
+    def _dec_neg_epoch_sat(self, src_var: int, dst_var: int, lbl: str) -> None:
+        """Advance negated epoch ``src_var`` by ``-1`` while clamping at ``-INT64_MAX``."""
+        b = self.b
+        b.assign_var(self.v_bit_cur, src_var)
+        b.assign_imm(self.v_bit_sh, _MAX_EPOCH_POS_U64)
+        b.add(self.v_bit_cur, self.v_bit_sh, dst_var=self.v_bit_sh)
+        with b.if_block(self.v_bit_sh, 0, CCU_COND_NE, label=lbl):
+            b.add(self.v_bit_cur, self.v_neg_one, dst_var=self.v_bit_cur)
+        b.assign_var(dst_var, self.v_bit_cur)
+
     def emit_launch_entry(self) -> None:
         """Clear recycling ring slots and resolve ``(v_cur_mode, v_has_hist, v_res_gen)`` once per launch."""
         b = self.b
@@ -555,7 +566,7 @@ class _TrackedEpochHelper:
                         with b.if_block(self.v_eptr, _ERR_RING_SLOTS * _READY_STRIDE_WORDS * 8, CCU_COND_EQ,
                                         label=f"{pfx}_stw"):
                             b.assign_imm(self.v_eptr, 0)
-                        b.add(self.v_res_gen, self.v_neg_one, dst_var=self.v_res_gen)
+                        self._dec_neg_epoch_sat(self.v_res_gen, self.v_res_gen, f"{pfx}_stdec")
                         b.add(self.v_eptr, self.v_neg_done, dst_var=self.v_tmp)
                         b._ext.dowhile_end(self.v_tmp, 0, CCU_COND_NE, f"{pfx}_stlp")
 
@@ -632,7 +643,7 @@ class _TrackedEpochHelper:
             with b.if_block(self.v_old_prev_neg, 0, CCU_COND_EQ, label=f"{pfx}_p0_{tag}"):
                 b.assign_var(self.v_exp_neg, self.v_init_seed)
             with b.if_block(self.v_old_prev_neg, 0, CCU_COND_NE, label=f"{pfx}_pn_{tag}"):
-                b.add(self.v_old_prev_neg, self.v_neg_one, dst_var=self.v_exp_neg)
+                self._dec_neg_epoch_sat(self.v_old_prev_neg, self.v_exp_neg, f"{pfx}_pnd_{tag}")
 
         with b.if_block(self.v_tmp, 0, CCU_COND_NE, label=f"{pfx}_sgen_{tag}"):
             b.assign_imm(self.v_off, stage_gen_off)
@@ -663,7 +674,7 @@ class _TrackedEpochHelper:
             with b.if_block(self.v_neg_done, 1, CCU_COND_EQ, label=f"{pfx}_fkp_{tag}"):
                 b.assign_var(self.v_poll_floor_neg, self.v_old_exp_neg)
                 with b.if_block(self.v_is_explicit, 0, CCU_COND_EQ, label=f"{pfx}_fadv_{tag}"):
-                    b.add(self.v_old_exp_neg, self.v_neg_one, dst_var=self.v_exp_neg)
+                    self._dec_neg_epoch_sat(self.v_old_exp_neg, self.v_exp_neg, f"{pfx}_fad_{tag}")
                     self.negate_u64(self.v_exp_neg, self.v_zero, self.v_exp_pos, f"kpa_{tag}", input_is_neg=True)
             with b.if_block(self.v_neg_done, 0, CCU_COND_EQ, label=f"{pfx}_fgt_{tag}"):
                 with b.if_block(self.v_poll_floor_neg, 0, CCU_COND_EQ, label=f"{pfx}_fz0_{tag}"):
@@ -957,7 +968,7 @@ class _TrackedEpochHelper:
                             b.assign_var(self.v_ver_neg, self.v_launch_max_neg)
                 b.assign_imm(self.v_off, _ERR_GEN_BYTE_OFF)
                 b.add(self.my_err_base, self.v_off, dst_var=self.v_dptr)
-                b.add(self.v_ver_neg, self.v_neg_one, dst_var=self.rec_blk[0])
+                self._dec_neg_epoch_sat(self.v_ver_neg, self.rec_blk[0], f"{pfx}_gwd")
                 b.assign_imm(self.rec_blk[1], 1)
                 b.assign_var(self.rec_blk[2], self.cur_err_off)
                 b.store_gm(self.v_dptr, self.rec_blk[0], 3)
@@ -1992,6 +2003,7 @@ class CcuPipelinedMailbox:
             raise ValueError(f"Multi-stage prelaunch(stage={stage_i} -> {s}) with stages_per_launch="
                              f"{self.stages_per_launch} exceeds num_stages={self.num_stages}; "
                              f"require (stage % num_stages) + stages_per_launch <= num_stages")
+        ep_i: int | None = None
         if expected_epoch is not None:
             max_i64 = (1 << 63) - 1
             if type(expected_epoch) is bool:
@@ -1999,36 +2011,39 @@ class CcuPipelinedMailbox:
             ep_i = int(expected_epoch)
             if not (1 <= ep_i <= max_i64):
                 raise ValueError(f"expected_epoch must be in [1, {max_i64}], got {ep_i}")
-            ctrl_t = getattr(self, "ctrl_tensor", None)
-            csw = getattr(self, "ctrl_stage_words", None)
-            ring = getattr(self, "_peer_err_ring", None)
-            if ctrl_t is not None and isinstance(csw, int) and hasattr(ctrl_t, "__setitem__"):
-                import torch
-
-                # Scope explicit `expected_epoch` strictly to the launched stage(s) without mutating
-                # the mailbox-wide `initial_epoch` seed or erasing prior per-stage expiration state.
-                npu_mod = getattr(torch, "npu", None)
-                stream_fn = getattr(npu_mod, "stream", None)
-                stream_cls = getattr(npu_mod, "Stream", None)
-                if callable(stream_fn) and (stream_cls is None or isinstance(self.ctx.ccu_stream, stream_cls)):
-                    with stream_fn(self.ctx.ccu_stream):
-                        ctrl_t[s:s + self.stages_per_launch, csw - 1] = -ep_i
-                        flush_fn = getattr(self.ctx, "_flush_host_task_queue", None)
-                        if flush_fn is not None:
-                            flush_fn(self.ctx.device_index)
-                else:
-                    ctrl_t[s:s + self.stages_per_launch, csw - 1] = -ep_i
-                    flush_fn = getattr(self.ctx, "_flush_host_task_queue", None)
-                    if flush_fn is not None:
-                        flush_fn(self.ctx.device_index)
-            elif ring is not None and hasattr(ring, "__setitem__"):
-                ring[self._err_ring_slots, 0] = -ep_i
 
         rec, status_out_ptr = self._acquire_launch_status_record(
             s,
             add_work_ref=bool(record_event),
             commit_owner=False,
         )
+        ctrl_t = getattr(self, "ctrl_tensor", None)
+        csw = getattr(self, "ctrl_stage_words", None)
+        ring = getattr(self, "_peer_err_ring", None)
+        wrote_ctrl_epoch = False
+        prev_ctrl_epoch: Any = 0
+        wrote_ring_epoch = False
+        prev_ring_epoch: Any = 0
+
+        def _write_ctrl_stage_gen(val: Any) -> None:
+            import torch
+
+            npu_mod = getattr(torch, "npu", None)
+            stream_fn = getattr(npu_mod, "stream", None)
+            stream_cls = getattr(npu_mod, "Stream", None)
+            ccu_s = getattr(self.ctx, "ccu_stream", None)
+            if callable(stream_fn) and ccu_s is not None and (stream_cls is None or isinstance(ccu_s, stream_cls)):
+                with stream_fn(ccu_s):
+                    ctrl_t[s:s + self.stages_per_launch, csw - 1] = val  # type: ignore[index]
+                    flush_fn = getattr(self.ctx, "_flush_host_task_queue", None)
+                    if flush_fn is not None:
+                        flush_fn(self.ctx.device_index)
+            else:
+                ctrl_t[s:s + self.stages_per_launch, csw - 1] = val  # type: ignore[index]
+                flush_fn = getattr(self.ctx, "_flush_host_task_queue", None)
+                if flush_fn is not None:
+                    flush_fn(self.ctx.device_index)
+
         has_err_meta = hasattr(self, "_err_meta_ptr")
         seq = self._launch_seq if has_err_meta else 0
         if has_err_meta:
@@ -2078,6 +2093,28 @@ class CcuPipelinedMailbox:
                 _finish_mutation_versions(dst_t, ov_mb, dst_already_bumped=False)
 
         try:
+            if ep_i is not None:
+                if ctrl_t is not None and isinstance(csw, int) and hasattr(ctrl_t, "__setitem__"):
+                    # Scope explicit `expected_epoch` strictly to the launched stage(s) without mutating
+                    # the mailbox-wide `initial_epoch` seed or erasing prior per-stage expiration state.
+                    if hasattr(ctrl_t, "__getitem__"):
+                        try:
+                            cur_slice = ctrl_t[s:s + self.stages_per_launch, csw - 1]
+                            prev_ctrl_epoch = cur_slice.clone() if hasattr(cur_slice, "clone") else cur_slice
+                        except Exception:
+                            prev_ctrl_epoch = 0
+                    _write_ctrl_stage_gen(-ep_i)
+                    wrote_ctrl_epoch = True
+                elif ring is not None and hasattr(ring, "__setitem__"):
+                    if hasattr(ring, "__getitem__"):
+                        try:
+                            cur_ring_v = ring[self._err_ring_slots, 0]
+                            prev_ring_epoch = cur_ring_v.clone() if hasattr(cur_ring_v, "clone") else cur_ring_v
+                        except Exception:
+                            prev_ring_epoch = 0
+                    ring[self._err_ring_slots, 0] = -ep_i
+                    wrote_ring_epoch = True
+
             for sub_i, sub_h in enumerate(handles[:-1]):
                 self.ctx.launch(sub_h, stage_args, flush_host_queue=(sub_i == 0 and flush_host_queue))
                 launch_dispatched = True
@@ -2132,6 +2169,16 @@ class CcuPipelinedMailbox:
             return work
         finally:
             if not launch_dispatched:
+                if wrote_ctrl_epoch:
+                    try:
+                        _write_ctrl_stage_gen(prev_ctrl_epoch)
+                    except Exception:
+                        pass
+                elif wrote_ring_epoch and ring is not None:
+                    try:
+                        ring[self._err_ring_slots, 0] = prev_ring_epoch
+                    except Exception:
+                        pass
                 self._abort_uncommitted_status_record(rec)
             elif record_event and not cb_installed:
                 self._decref_status_record(rec)

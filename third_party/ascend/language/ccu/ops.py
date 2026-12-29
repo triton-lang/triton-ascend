@@ -134,11 +134,18 @@ def _is_default_world_group(group: dist.ProcessGroup | None) -> bool:
     return group is None or (dist.is_initialized() and group is dist.group.WORLD)
 
 
+_HAS_TORCH_COMPILER_IS_COMPILING = hasattr(getattr(torch, "compiler", None), "is_compiling")
+
+
+def _is_torch_compiling() -> bool:
+    return bool(_HAS_TORCH_COMPILER_IS_COMPILING and torch.compiler.is_compiling())
+
+
 def _has_tensor_names(tensor: object) -> bool:
-    if not isinstance(tensor, torch.Tensor):
+    if not isinstance(tensor, torch.Tensor) or _is_torch_compiling():
         return False
     has_names_fn = getattr(tensor, "has_names", None)
-    return bool(callable(has_names_fn) and has_names_fn())
+    return bool(has_names_fn is not None and has_names_fn())
 
 
 def _is_fx_proxy(tensor: object) -> bool:
@@ -575,8 +582,10 @@ def _allgather_matmul_impl(
         ag_mm_cls = RuntimeError
     owns_ws = ag_buffer is None
     user_supplied_out = out is not None
+    caller_stream: object = None
     if ag_mm_err is None:
         try:
+            caller_stream = torch.npu.current_stream()
             m_local_p, k_p = int(x.shape[0]), int(x.shape[1])
             n_p = int(weight.shape[1])
             if ag_buffer is None:
@@ -609,7 +618,6 @@ def _allgather_matmul_impl(
     ag_mm_meta = ("allgather_matmul", int(m_local), int(k))
     ag_ver_extras: tuple[object, ...] = (() if owns_ws else (x_local, weight, *(() if not user_supplied_out else
                                                                                 (out, ))))
-    caller_stream = torch.npu.current_stream()
     out_cand_snaps = _snapshot_candidate_versions(x_local, x, weight, ag_buffer) if user_supplied_out else []
     out_ver_before = _safe_tensor_version(out) if user_supplied_out else None
     if 2 * m_local * k * n < int(overlap_threshold):
@@ -812,8 +820,10 @@ def _matmul_reduce_scatter_impl(
 
     tok_fn_mm = getattr(ctx, "tensor_ptr_and_token", None)
     wr_fn_mm = getattr(ctx, "write_reduce_kernel_for_dtype", None)
+    caller_stream: object = None
     if local_err is None:
         try:
+            caller_stream = torch.npu.current_stream()
             if callable(wr_fn_mm):
                 wr_fn_mm(x_c.dtype)
             if callable(tok_fn_mm):
@@ -871,7 +881,6 @@ def _matmul_reduce_scatter_impl(
         raise err_cls_mm(local_err)
 
     m_shard = m_total // w
-    caller_stream = torch.npu.current_stream()
     panel_n = n
     if chunks > 1:
         panel_n = ((n // chunks + 127) // 128) * 128
@@ -1117,19 +1126,28 @@ def moe_shared_expert_overlap(
     """Overlap a full-chip Shared-Expert (or MLA) compute pass with ``0-AIV`` CCU MoE communication."""
     if combine_reduce:
         ctx = CcuContext.get(group)
+        prep_err: str | None = None
+        prep_cls: type[Exception] = ValueError
+        peer_inputs = routed_send
         if (_check_dense_strided_layout(routed_recv, "")[0] is None
-                and _check_dense_strided_layout(routed_send, "")[0] is None):
+                and _check_dense_strided_layout(routed_send, "")[0] is None and not _has_tensor_names(routed_send)):
             expected_shape = (ctx.world_size, *routed_recv.shape)
-            if tuple(routed_send.shape) == expected_shape:
-                peer_inputs = routed_send
-            elif (not _has_tensor_names(routed_send) and routed_send.is_contiguous()
-                  and routed_send.numel() == ctx.world_size * routed_recv.numel()):
-                peer_inputs = routed_send.reshape(expected_shape)
-            else:
-                peer_inputs = routed_send
-        else:
-            peer_inputs = routed_send
-        work = ccu_all_to_all_reduce(routed_recv, peer_inputs, group=group, async_op=True)
+            if tuple(routed_send.shape) != expected_shape and routed_send.numel(
+            ) == ctx.world_size * routed_recv.numel():
+                try:
+                    reshaped = routed_send.reshape(expected_shape)
+                    peer_inputs = reshaped if reshaped.is_contiguous() else reshaped.contiguous()
+                except Exception as exc:
+                    prep_err = str(exc) or type(exc).__name__
+                    prep_cls = _err_cls_from_exc(exc)
+        work = ccu_all_to_all_reduce(
+            routed_recv,
+            peer_inputs,
+            group=group,
+            async_op=True,
+            _injected_err=prep_err,
+            _injected_err_cls=prep_cls,
+        )
     elif gm_descriptor is not None:
         work = ccu_all_to_all_v_gm(routed_recv, routed_send, gm_descriptor, group=group, async_op=True)
     else:

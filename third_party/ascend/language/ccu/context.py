@@ -509,15 +509,17 @@ class CcuContext:
                         seen_streams.add(id(ws))
                         self._drain_stream_host_queue(ws)
         self._events_since_flush = 0
+        newly_free: list[tuple[Any, int]] = []
         still_busy: list[tuple[Any, ...]] = []
         for item in self._pending_event_recycle:
             ev, ptr = item[0], item[1]
             wait_streams = item[2] if len(item) > 2 else ()
             p = ptr or int(getattr(ev, "npu_event", 0) or 0)
             if ev.query():
-                self._free_events.append((ev, p))
+                newly_free.append((ev, p))
             else:
                 still_busy.append((ev, p, wait_streams))
+        self._free_events.extend(newly_free)
         self._pending_event_recycle = still_busy
 
     def _acquire_event_pair(self) -> tuple[Any, int]:
@@ -583,7 +585,13 @@ class CcuContext:
         ev, ev_ptr = self._acquire_event_pair()
         has_rec = bool(getattr(self.ext, "has_record_event", lambda: self._has_c_record_event)())
         if ev_ptr and has_rec:
-            recorded = bool(self.ext.launch(self.thread_handle, int(kernel_handle), args, ev_ptr, self._ccu_stream_ptr))
+            try:
+                recorded = bool(
+                    self.ext.launch(self.thread_handle, int(kernel_handle), args, ev_ptr, self._ccu_stream_ptr))
+            except Exception as exc:
+                if bool(getattr(exc, "_ccu_launched", False)) or "aclrtRecordEvent" in str(exc):
+                    setattr(exc, "_ccu_launched", True)
+                raise
             if not recorded:
                 try:
                     if self._flush_host_task_queue is not None:

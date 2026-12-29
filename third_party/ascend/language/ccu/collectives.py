@@ -456,19 +456,32 @@ def ccu_all_to_all_single(
                 chunk_rows = input.shape[0] // w
                 in_splits = [chunk_rows] * w
                 out_splits = [chunk_rows] * w
+        elif input_split_sizes is None or output_split_sizes is None:
+            local_err = "Provide both input_split_sizes and output_split_sizes or neither"
         else:
-            if input_split_sizes is None or output_split_sizes is None:
-                local_err = "Provide both input_split_sizes and output_split_sizes or neither"
-            elif len(input_split_sizes) != w or len(output_split_sizes) != w:
-                local_err = "Split lists must have length world_size"
-            else:
-                in_splits = [int(x) for x in input_split_sizes]
-                out_splits = [int(x) for x in output_split_sizes]
-                if any(s < 0 for s in in_splits) or any(s < 0 for s in out_splits):
-                    local_err = "input_split_sizes and output_split_sizes must be non-negative"
-                elif sum(in_splits) > input.shape[0] or sum(out_splits) > output.shape[0]:
-                    local_err = (f"Split sums ({sum(in_splits)}, {sum(out_splits)}) exceed tensor dim 0 "
-                                 f"({input.shape[0]}, {output.shape[0]})")
+            try:
+                raw_in_splits = list(input_split_sizes)
+                raw_out_splits = list(output_split_sizes)
+                if len(raw_in_splits) != w or len(raw_out_splits) != w:
+                    local_err = "Split lists must have length world_size"
+                elif any(isinstance(x, bool)
+                         for x in raw_in_splits) or any(isinstance(x, bool) for x in raw_out_splits):
+                    local_err = "Split sizes must be integers, not bool"
+                    err_cls = TypeError
+                else:
+                    parsed_in = [int(x) for x in raw_in_splits]
+                    parsed_out = [int(x) for x in raw_out_splits]
+                    if any(s < 0 for s in parsed_in) or any(s < 0 for s in parsed_out):
+                        local_err = "input_split_sizes and output_split_sizes must be non-negative"
+                    elif sum(parsed_in) > input.shape[0] or sum(parsed_out) > output.shape[0]:
+                        local_err = (f"Split sums ({sum(parsed_in)}, {sum(parsed_out)}) exceed tensor dim 0 "
+                                     f"({input.shape[0]}, {output.shape[0]})")
+                    else:
+                        in_splits = parsed_in
+                        out_splits = parsed_out
+            except Exception as exc:
+                local_err = str(exc) or type(exc).__name__
+                err_cls = _err_cls_from_exc(exc)
 
     local_rows = in_splits[rank]
     in_row_start = sum(in_splits[:rank])
@@ -722,7 +735,7 @@ def ccu_all_to_all_v_gm(
         raise err_cls_gm(local_err)
     if "meta" in ex_gm_params or has_var_kw_gm:
         gm_dtype_str = str(output.dtype) if local_err is None else ""
-        gm_kw["meta"] = ("all_to_all_v_gm", gm_dtype_str)
+        gm_kw["meta"] = ("all_to_all_v_gm", gm_dtype_str, bool(include_self))
     out_handles = ctx.exchange_tensor_handles(output if local_err is None else None, cache=cache_handles, **gm_kw)
     if src_handle_gm is None:
         raise RuntimeError("ccu_all_to_all_v_gm missing prepared source handle")
@@ -733,21 +746,50 @@ def ccu_all_to_all_v_gm(
     on_ccu_stream_gm = caller_stream.npu_stream == ctx.ccu_stream.npu_stream  # type: ignore[union-attr]
     ov_gm = _record_overlapping_versions(output, input, gm_descriptor)
 
-    if include_self and out_nbytes > 0 and in_nbytes > 0:
-        assert out_u8 is not None and in_u8 is not None and desc_flat is not None
-        same_buf = int(out_u8.data_ptr()) == int(in_u8.data_ptr())
-        with _maybe_ccu_stream_ctx(ctx, on_ccu_stream_gm):
-            _gm_a2av_self_copy_kernel[(8, )](
-                out_u8,
-                in_u8,
-                desc_flat,
-                out_nbytes,
-                in_nbytes,
-                SAME_BUF=same_buf,
-                RANK=ctx.rank,
-                WORLD_SIZE=w,
-            )
-    if out_nbytes > 0 and ((include_self and in_nbytes > 0) or bool(ctx.ordered_peers)):
+    did_gm_self_copy = False
+    if include_self:
+        sc_err: str | None = None
+        sc_cls: type[Exception] = RuntimeError
+        if out_nbytes > 0 and in_nbytes > 0:
+            assert out_u8 is not None and in_u8 is not None and desc_flat is not None
+            same_buf = int(out_u8.data_ptr()) == int(in_u8.data_ptr())
+            try:
+                with _maybe_ccu_stream_ctx(ctx, on_ccu_stream_gm):
+                    _gm_a2av_self_copy_kernel[(8, )](
+                        out_u8,
+                        in_u8,
+                        desc_flat,
+                        out_nbytes,
+                        in_nbytes,
+                        SAME_BUF=same_buf,
+                        RANK=ctx.rank,
+                        WORLD_SIZE=w,
+                    )
+                did_gm_self_copy = True
+                _finish_mutation_versions(output, ov_gm, dst_already_bumped=False)
+            except Exception as exc:
+                sc_err = str(exc) or type(exc).__name__
+                sc_cls = _err_cls_from_exc(exc)
+        if dist.is_initialized() and callable(getattr(dist, "all_gather_object", None)):
+            sc_statuses: list[object] = [None] * w
+            my_sc_status = (sc_cls.__name__, sc_err) if sc_err is not None else None
+            dist.all_gather_object(sc_statuses, my_sc_status, group=ctx.parent_group)
+            if sc_err is not None:
+                raise sc_cls(sc_err)
+            for peer_r, st_item in enumerate(sc_statuses):
+                if st_item is not None:
+                    if did_gm_self_copy:
+                        try:
+                            ctx.record_completion(caller_stream, False)
+                        except Exception:
+                            pass
+                    if isinstance(st_item, tuple) and len(st_item) == 2:
+                        p_cls = _err_cls_from_name(st_item[0])
+                        raise p_cls(f"Peer rank {peer_r} failed ccu_all_to_all_v_gm self-copy: {st_item[1]}")
+                    raise RuntimeError(f"Peer rank {peer_r} failed ccu_all_to_all_v_gm self-copy: {st_item!r}")
+        elif sc_err is not None:
+            raise sc_cls(sc_err)
+    if not did_gm_self_copy and out_nbytes > 0 and bool(ctx.ordered_peers):
         _finish_mutation_versions(output, ov_gm, dst_already_bumped=False)
 
     peer_pairs: list[int] = []

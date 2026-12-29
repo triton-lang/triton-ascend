@@ -1,6 +1,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Export callable Ascend device functions as relocatable objects."""
 
+from copy import copy
 import fcntl
 import hashlib
 import os
@@ -38,11 +39,12 @@ def _toolchain_key(module):
 
 def compile_device_library(backend, source, options, env_vars):
     """Compile through Triton's cache and return paths in the requested output location."""
-    from .compiler import _is_a5_target_arch, _split_bitcode_options
+    from .compiler import _compile_device_limit, _is_a5_target_arch, _split_bitcode_options, get_simt_stack_limit
 
-    if not _is_a5_target_arch(options.target_arch) or options.is_pure_simt:
-        # Pure SIMT has a separate pipeline without the Linalg export stage.
-        raise NotImplementedError("Device library export currently requires the A5 Linalg pipeline")
+    if not _is_a5_target_arch(options.target_arch):
+        raise NotImplementedError("Device library export requires an A5 target")
+    if options.is_pure_simt and options.enable_tla_mode:
+        raise ValueError("SIMT device exports require a Triton source")
     output = Path(options.output_file) if options.output_file is not None else None
     if output is not None and not output.is_dir() and output.suffix != ".o":
         raise ValueError("output_file must be a .o filename or an existing directory")
@@ -61,6 +63,15 @@ def compile_device_library(backend, source, options, env_vars):
     scalar_types = {"i1", "i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64", "fp16", "bf16", "fp32", "fp64"}
     if any(not isinstance(ty, str) or ty not in scalar_types for ty in signature):
         raise ValueError("Device exports require scalar signatures; use u64 for GM addresses")
+
+    if options.is_pure_simt and options.block_compile_context is None:
+        # Snapshot the stack and core limits once for the cache key and lowering.
+        # Offline exports get core counts from the full SoC name.
+        offline = knobs.ascend.compile_only and not os.getenv("NPU_DEVICE_LIMIT")
+        limit = None if offline else _compile_device_limit(options)
+        context = (backend.target.arch, None, limit, get_simt_stack_limit())
+        options = copy(options)
+        object.__setattr__(options, "block_compile_context", context)
 
     # Imported bitcode paths are attached to calls when the Python helper is traced.
     # Include their contents in the cache key before reusing a native object.
@@ -127,8 +138,6 @@ def _lower_object(backend, module, language, options, symbol, digest, link_input
     }
     stages = {}
     backend.add_stages(stages, options, language)
-    if "ttadapter" not in stages:
-        raise NotImplementedError("Device object export requires the TA Linalg pipeline")
     try:
         for stage in stages.values():
             module = stage(module, metadata)

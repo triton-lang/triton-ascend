@@ -27,15 +27,10 @@ def test_reject_invalid_export(options, signature, error):
                        options=options)
 
 
-@pytest.mark.parametrize("arch,options", [
-    ("Ascend960", {}),
-    ("Ascend910B1", {}),
-    ("Ascend950DT", {"compile_mode": "simt_only"}),
-])
-def test_export_requires_a5_linalg(arch, options):
-    with pytest.raises(NotImplementedError, match="A5 Linalg"):
-        triton.compile(ASTSource(device_noop, {"X": "u64"}), target=GPUTarget("npu", arch, 0),
-                       options={"emit": "obj", **options})
+@pytest.mark.parametrize("arch", ["Ascend960", "Ascend910B1"])
+def test_export_requires_a5(arch):
+    with pytest.raises(NotImplementedError, match="A5"):
+        triton.compile(ASTSource(device_noop, {"X": "u64"}), target=GPUTarget("npu", arch, 0), options={"emit": "obj"})
 
 
 @pytest.mark.parametrize("mode", ["aic", "aiv", "mix"])

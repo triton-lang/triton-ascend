@@ -587,8 +587,10 @@ static bool isCustomOpOperandTypesLegal(TypeRange types) {
 
 static bool isSIMTOp(Operation *op) {
   if (auto custom_op = dyn_cast<hivm::CustomOp>(op)) {
+    auto mode = custom_op.getVFMode();
     return custom_op.getCoreType() == hivm::TCoreType::VECTOR &&
-           custom_op.getVFMode() == hivm::VFMode::SIMT;
+           (mode == hivm::VFMode::SIMT ||
+            (custom_op->hasAttr("device_object") && mode == hivm::VFMode::MIX));
   }
 
   if (isa<triton::GatherOp>(op) && compileOn91095Flag) {
@@ -1888,15 +1890,14 @@ void TritonToLinalgPass::populateTritonToLinalgConversionPatterns(
 }
 
 void TritonToLinalgPass::getDependentDialects(DialectRegistry &registry) const {
-  registry
-      .insert<func::FuncDialect, arith::ArithDialect, math::MathDialect,
-              linalg::LinalgDialect, affine::AffineDialect, scf::SCFDialect,
-              tensor::TensorDialect, bufferization::BufferizationDialect,
-              memref::MemRefDialect, hfusion::HFusionDialect, hivm::HIVMDialect,
-              arithExt::ArithExtDialect, mathExt::MathExtDialect,
-              annotation::AnnotationDialect, hacc::HACCDialect,
-              LLVM::LLVMDialect,
-              triton::ascend::TritonAscendDialect, scope::ScopeDialect>();
+  registry.insert<func::FuncDialect, arith::ArithDialect, math::MathDialect,
+                  linalg::LinalgDialect, affine::AffineDialect, scf::SCFDialect,
+                  tensor::TensorDialect, bufferization::BufferizationDialect,
+                  memref::MemRefDialect, hfusion::HFusionDialect,
+                  hivm::HIVMDialect, arithExt::ArithExtDialect,
+                  mathExt::MathExtDialect, annotation::AnnotationDialect,
+                  hacc::HACCDialect, LLVM::LLVMDialect,
+                  triton::ascend::TritonAscendDialect, scope::ScopeDialect>();
 }
 
 LogicalResult

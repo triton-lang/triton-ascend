@@ -1030,11 +1030,13 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
     _finalize_program_launch_policy(metadata, opt)
     explicit = metadata.get("program_context") == "explicit"
     if explicit:
-        if (not relocatable or metadata["parallel_mode"] != "simd" or metadata["program_grid_mapping_applied"]
-                or metadata["row_coalescing_applied"] or metadata.get("enable_sync_block_lock")
-                or metadata.get("sync_block_lock_layout") or metadata.get("workspace_size")
-                or metadata.get("profile_scratch_size") or re.search(r"\bsync_block_lock\b", linalg)):
-            raise ValueError("program exports require one SIMD program without launch-only state")
+        mixed_aiv = metadata["mix_mode"] == "aiv" and metadata["parallel_mode"] == "mix_simd_simt"
+        if (not relocatable or (metadata["parallel_mode"] != "simd" and not mixed_aiv)
+                or metadata["program_grid_mapping_applied"] or metadata["row_coalescing_applied"]
+                or metadata.get("enable_sync_block_lock") or metadata.get("sync_block_lock_layout")
+                or metadata.get("workspace_size") or metadata.get("profile_scratch_size")
+                or re.search(r"\bsync_block_lock\b", linalg)):
+            raise ValueError("program exports require one logical program without launch-only state")
         metadata["auto_blockify_enabled"] = False
     objects = (*metadata.get("device_objects", ()), *metadata.get("extern_device_objects", ()))
     temp_parent = "/tmp" if "," in tempfile.gettempdir() else None
@@ -1800,6 +1802,7 @@ class NPUOptions:
                 raise ValueError(f"Unsupported program_context: {self.program_context!r}")
             if self.emit != "obj":
                 raise ValueError("program_context='explicit' requires emit='obj'")
+        if self.program_context == "explicit" or (self.emit == "obj" and self.compile_mode == "simt_only"):
             if (not _is_a5_target_arch(arch) or self.block_batching_factor != 1 or self.superblock_factor != 1
                     or self.enable_cube_block_merge or self.enable_auto_bind_sub_block):
                 raise ValueError("program exports require A5 without program regrouping")
@@ -1964,6 +1967,7 @@ def _normalize_bishengir_simt_optimization_for_context(options: NPUOptions, raw_
 
 
 def ttir_to_npubin(mod, metadata, opt):
+    export_symbol = metadata.get("export_symbol")
     _export_program_grid_metadata(mod, metadata, require_row_contract=True)
     ttir_code = _serialize_module(mod, opt)
     metadata = _parse_ttir_metadata(ttir_code, metadata)
@@ -1977,7 +1981,10 @@ def ttir_to_npubin(mod, metadata, opt):
         bin_file = os.path.join(tmpdir, "kernel")
         bin_path = os.path.join(tmpdir, "kernel.o")
         # build compile options
-        _compile_option_list = get_common_bishengir_compile_options(metadata)
+        context = getattr(opt, "block_compile_context", None)
+        offline_object = export_symbol is not None and context is not None and context[2] is None
+        _compile_option_list = ([f"--target={opt.target_arch}"]
+                                if offline_object else get_common_bishengir_compile_options(metadata))
         if opt.is_pure_simt:
             if _is_ascend_sanitizer_enabled():
                 _compile_option_list += ["--enable-sanitizer=true"]
@@ -1992,14 +1999,13 @@ def ttir_to_npubin(mod, metadata, opt):
             _compile_option_list += [f"--threads-per-warp={opt.warp_size}"]
             if opt.simt_optimization_mode != 0000000:
                 _compile_option_list += [f"--simt-optimization-mode={opt.simt_optimization_mode}"]
-            context = getattr(opt, "block_compile_context", None)
             stack = context[3] if context is not None else get_simt_stack_limit()
             _compile_option_list += [f"--simt-stack-limit={stack}"]
             if opt.shared_mem_dynamic_size is not None:
                 _compile_option_list += [f"--shared-mem-dynamic-size={opt.shared_mem_dynamic_size}"]
             if opt.disable_fma or not opt.enable_fp_fusion:
                 _compile_option_list += [f"--disable-fma"]
-            if opt.compile_on_910_95:
+            if opt.compile_on_910_95 and not offline_object:
                 has_limit, aic, aiv = _compile_device_limit(opt)
                 if _is_a5_target_arch(metadata["target"].arch) or has_limit:
                     _compile_option_list += [
@@ -2007,8 +2013,15 @@ def ttir_to_npubin(mod, metadata, opt):
                         f"--custom-aiv-number={aiv}",
                     ]
 
-            bisheng_options = metadata["bisheng_options"]
-            if bisheng_options is not None:
+            if export_symbol is not None:
+                if metadata["program_grid_mapping_applied"] or metadata["row_coalescing_applied"]:
+                    raise ValueError("SIMT device exports require one logical program per call")
+                _compile_option_list.append("--enable-bin-relocation=false")
+                bisheng_options, bitcodes = metadata["export_link_inputs"]
+                _compile_option_list.extend(f"--link-aicore-bitcode={path}" for path in bitcodes)
+            else:
+                bisheng_options = metadata["bisheng_options"]
+            if bisheng_options:
                 _compile_option_list += [f"--append-bisheng-options={bisheng_options}"]
 
             if _is_auto_map_parallel_blocks_enabled() and not metadata.get("row_coalescing_applied", False):
@@ -2024,6 +2037,8 @@ def ttir_to_npubin(mod, metadata, opt):
             print(f"[DEBUG] {bin_path} is not found")
             print(f"[DEBUG] Stderr:\n{error_msg}")
             raise subprocess.CalledProcessError(ret.returncode, cmd_list, ret.stdout, ret.stderr)
+        if export_symbol is not None:
+            device_object.localize_export(bin_path, export_symbol, "aiv")
         return Path(bin_path).read_bytes()
 
 

@@ -20,6 +20,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("library", type=Path)
     parser.add_argument("--symbol", default="vector_add")
+    parser.add_argument("--vf-mode", choices=("simd", "simt", "mix"), default="simd")
     parser.add_argument("--device", type=int, default=0)
     parser.add_argument("--compile-only", type=Path, metavar="CALLER.npubin",
                         help="Link the caller kernel with the helper and save the binary without launching it")
@@ -32,7 +33,7 @@ def main():
         name = "add_tile"
         core = al.CORE.VECTOR
         pipe = al.PIPE.PIPE_ALL
-        mode = al.MODE.SIMD
+        mode = al.MODE[args.vf_mode.upper()]
         symbol = args.symbol
         object_file = library
         auto_bind_sub_block = False

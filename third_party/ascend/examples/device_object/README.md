@@ -53,6 +53,47 @@ for a fingerprinted filename, or a path ending in `.o` to choose its name.
 For operators with handwritten intra-core synchronization, set
 `disable_hivm_auto_inject_sync=True` on the export.
 
+## A5 vector functions
+
+A single Vector entry can use SIMD, SIMT or both. The caller declares
+which modes the object uses, including any functions it calls.
+
+| Helper implementation | Export option | Caller declaration |
+| --- | --- | --- |
+| SIMD | `compile_mode="simd"` | `al.MODE.SIMD` |
+| Pure SIMT | `compile_mode="simt_only"` | `al.MODE.SIMT` |
+| SIMD and SIMT templates | `compile_mode="simd_simt_template"` | `al.MODE.MIX` |
+
+For a mixed AIV helper such as FP32 `tl.sin(x) + y`, the core remains
+`al.CORE.VECTOR`. The mode tells the compiler which launch resources the
+caller needs. Use an NPUIR build with [SIMT export](https://gitcode.com/Ascend/AscendNPU-IR/merge_requests/6445)
+and [imported VF modes](https://gitcode.com/Ascend/AscendNPU-IR/merge_requests/6597).
+The 2026-12-23 compiler package predates both changes. It can emit a
+launchable entry for a SIMT helper and omit the caller's VF requirements
+even when the object links successfully.
+
+To export the same vector addition through the pure SIMT pipeline, run
+this Python example from the directory containing `vector_add.py`.
+
+```python
+import triton
+from triton.backends.compiler import GPUTarget
+from triton.compiler import ASTSource
+from vector_add import vector_add
+
+target = GPUTarget("npu", "Ascend950PR_9579", 0)
+src = ASTSource(vector_add, {"X": "u64", "Y": "u64", "Z": "u64",
+                             "N": "i32", "tile_id": "i32"}, {"BLOCK": 256})
+op = triton.compile(src, target=target, options={
+    "emit": "obj", "compile_mode": "simt_only", "output_file": "vector_add.o",
+    "num_warps": 4, "num_stages": 1,
+})
+```
+
+Then run `python call.py vector_add.o --vf-mode simt --compile-only caller.npubin`.
+The exported wrapper launches a private SIMT function. The caller must
+synchronize before reusing UB.
+
 ## Exporting one logical program
 
 An A5 scheduler can call an existing Triton kernel once per logical program.
@@ -92,9 +133,9 @@ For a grid of four tiles, the call for tile 2 passes
 `(out_address, 4, 1, 1, 2, 0, 0)`. It writes 6 to elements 64 through 95.
 The scheduler supplies the logical tile ID even if one physical core handles
 several tiles. TA replaces the grid queries with these arguments before
-lowering to Linalg.
+lowering to Linalg or entering the pure SIMT pipeline.
 
-This mode requires the Triton SIMD pipeline. Helpers that read the grid must
-inline. Launch-time workspace, program regrouping and manual synchronization
-are unsupported. For a MIX object, call both variants with the same program
-context and keep automatic Cube/Vector synchronization enabled.
+Helpers that read the grid must inline. Launch-time workspace, program
+regrouping and manual synchronization are unsupported. For paired Cube
+and Vector entries, pass the same program context to both and keep
+automatic Cube/Vector synchronization enabled.

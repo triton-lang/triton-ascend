@@ -93,8 +93,11 @@ def main():
             with TemporaryDirectory() as cache, (logs / f"{name}.log").open("w") as log:
                 child["TRITON_CACHE_DIR"] = cache
                 result = subprocess.run(
-                    [sys.executable, "-m", "coverage", "run", "-m", "pytest", "-q", str(test)],
-                    env=child, stdout=log, stderr=subprocess.STDOUT,
+                    [sys.executable, "-m", "coverage", "run", "-m", "pytest", "-q",
+                     str(test)],
+                    env=child,
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
                 )
             # Directory discovery includes helpers such as test_common.py.
             if result.returncode == 5:

@@ -246,8 +246,8 @@ def _normalize_crlf(files, *, cwd=None):
 
 def get_triton_ascend_patch_file():
     patch_dir = _REPO_ROOT / "third_party" / "ascend" / "patch"
-    dev_patch = patch_dir / "triton-ascend-dev-3.9.0.patch"
-    patch = patch_dir / "triton-ascend-3.9.0.patch"
+    dev_patch = patch_dir / "triton-ascend-dev-3.10.0.patch"
+    patch = patch_dir / "triton-ascend-3.10.0.patch"
     dev_patch_files = _get_patch_files(dev_patch) if dev_patch.is_file() else []
     patch_files = _get_patch_files(patch) if patch.is_file() else []
     return patch_files, dev_patch_files
@@ -281,8 +281,8 @@ def _apply_npuir_patch():
 
 def _apply_triton_ascend_patch():
     patch_path = os.path.join("third_party", "ascend", "patch")
-    dev_patch = os.path.join(patch_path, "triton-ascend-dev-3.9.0.patch")
-    patch = os.path.join(patch_path, "triton-ascend-3.9.0.patch")
+    dev_patch = os.path.join(patch_path, "triton-ascend-dev-3.10.0.patch")
+    patch = os.path.join(patch_path, "triton-ascend-3.10.0.patch")
     if _is_dev_mode() and os.path.isfile(dev_patch):
         dev_patch_files = _get_patch_files(dev_patch)
         if dev_patch_files:
@@ -329,9 +329,9 @@ def _get_default_version():
     version_file = _REPO_ROOT / "version.txt"
     if version_file.exists():
         return version_file.read_text().strip()
-    # Fallback tracks the upstream Triton version (3.9.0 since this sync);
+    # Fallback tracks the upstream Triton version (3.10.0 since this sync);
     # version.txt is authoritative when present.
-    return "3.9.0-dev"
+    return "3.10.0-dev"
 
 
 def _get_version(is_manylinux, get_git_commit_hash):
@@ -598,7 +598,7 @@ def _get_install_requirements():
         "nanobind",
         "pandas",
         "pyelftools>=0.29",
-        "triton==3.9.0",
+        "triton==3.10.0",
     ]
     if os.getenv("TRITON_BUILD_PROTON", "OFF").lower() not in ("0", "false", "off", "no"):
         install_requires.append("llnl-hatchet")

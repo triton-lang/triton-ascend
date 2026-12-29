@@ -366,7 +366,7 @@ def ccu_all_to_all_single(
         dtype_str = str(input.dtype)
     else:
         row_bytes = 0
-        dtype_str = str(getattr(input, "dtype", ""))
+        dtype_str = ""
     in_splits = [0] * w
     out_splits = [0] * w
 
@@ -634,7 +634,8 @@ def ccu_all_to_all_v_gm(
     elif local_err is not None:
         raise err_cls_gm(local_err)
     if "meta" in ex_gm_params or has_var_kw_gm:
-        gm_kw["meta"] = ("all_to_all_v_gm", str(getattr(output, "dtype", getattr(input, "dtype", ""))))
+        gm_dtype_str = str(output.dtype) if local_err is None else ""
+        gm_kw["meta"] = ("all_to_all_v_gm", gm_dtype_str)
     out_handles = ctx.exchange_tensor_handles(output if local_err is None else None, cache=cache_handles, **gm_kw)
     if src_handle_gm is None:
         raise RuntimeError("ccu_all_to_all_v_gm missing prepared source handle")
@@ -679,6 +680,7 @@ def ccu_all_gather_into_tensor(
     cache_handles: bool = True,
     *,
     _extra_meta: object = None,
+    _extra_version_inputs: tuple[object, ...] = (),
     _injected_err: str | None = None,
     _injected_err_cls: type[Exception] = ValueError,
 ) -> CcuWork | None:
@@ -702,7 +704,7 @@ def ccu_all_gather_into_tensor(
     w = ctx.world_size
     rank = ctx.rank
     shard_bytes = int(input.numel() * input.element_size()) if local_err is None else 0
-    ag_dtype_str = str(input.dtype) if local_err is None else str(getattr(input, "dtype", ""))
+    ag_dtype_str = str(input.dtype) if local_err is None else ""
     if local_err is None and output.numel() != input.numel() * w:
         local_err = (f"output.numel() ({output.numel()}) must equal input.numel() * world_size ({input.numel() * w})")
     if local_err is None and shard_bytes > 0 and _tensors_byte_overlap(output, input):
@@ -752,7 +754,7 @@ def ccu_all_gather_into_tensor(
             ag_write_ranges.append((out_base_ag + rank * shard_bytes, out_base_ag + (rank + 1) * shard_bytes))
         for peer in ctx.ordered_peers:
             ag_write_ranges.append((out_base_ag + peer * shard_bytes, out_base_ag + (peer + 1) * shard_bytes))
-    ov_ag = _record_overlapping_versions(output, input, write_ranges=ag_write_ranges)
+    ov_ag = _record_overlapping_versions(output, input, *_extra_version_inputs, write_ranges=ag_write_ranges)
     did_aten_copy = False
     if need_ag_self_copy:
         out_view = output.view(w, -1)
@@ -818,7 +820,7 @@ def ccu_reduce_scatter_tensor(
         raise err_cls(local_err)
 
     shard_bytes = int(output.numel() * output.element_size()) if local_err is None else 0
-    rs_dtype_str = str(output.dtype) if local_err is None else str(getattr(input, "dtype", ""))
+    rs_dtype_str = str(output.dtype) if local_err is None else ""
     if local_err is None and shard_bytes > 0 and _tensors_byte_overlap(output, input):
         if int(output.data_ptr()) != int(input.data_ptr()) + rank * shard_bytes:
             local_err = "ccu_reduce_scatter_tensor output partially overlaps input outside rank's own shard"
@@ -915,7 +917,7 @@ def ccu_all_to_all_reduce(
         raise err_cls(local_err)
 
     nbytes = int(output.numel() * output.element_size()) if local_err is None else 0
-    a2ar_dtype_str = str(output.dtype) if local_err is None else str(getattr(peer_inputs, "dtype", ""))
+    a2ar_dtype_str = str(output.dtype) if local_err is None else ""
     if local_err is None and nbytes > 0 and _tensors_byte_overlap(output, peer_inputs):
         if not initialize_from_self or int(output.data_ptr()) != int(peer_inputs[rank].data_ptr()):
             local_err = "ccu_all_to_all_reduce output overlaps peer_inputs outside rank's own shard"
@@ -997,12 +999,16 @@ def ccu_all_reduce(
     ctx = CcuContext.get(group)
     w = ctx.world_size
     rank = ctx.rank
-    numel = int(input.numel()) if local_err is None else (int(input.numel()) if hasattr(input, "numel") else 0)
-    ar_dtype_str = str(input.dtype) if local_err is None else str(getattr(input, "dtype", ""))
+    numel = int(input.numel()) if local_err is None else 0
+    ar_dtype_str = str(input.dtype) if local_err is None else ""
     if local_err is None and numel > 0:
         ar_self_err = _check_inplace_autograd_copy_safe(output, "ccu_all_reduce output")
         if ar_self_err is not None:
             local_err, err_cls = ar_self_err, RuntimeError
+    shard: torch.Tensor | None = None
+    pad_in: torch.Tensor | None = None
+    pad_out: torch.Tensor | None = None
+    padded = ((numel + w - 1) // w) * w if numel > 0 else 0
     if local_err is None:
         try:
             ctx.write_reduce_kernel_for_dtype(input.dtype)
@@ -1014,6 +1020,16 @@ def ccu_all_reduce(
                 else:
                     ctx.tensor_ptr_and_token(input)
                     ctx.tensor_ptr_and_token(output)
+                    if numel % w == 0:
+                        shard = ctx.get_workspace("ar_shard", (numel // w, ), input.dtype)
+                        ctx.tensor_ptr_and_token(shard)
+                    else:
+                        pad_in = ctx.get_workspace("ar_pad_in", (padded, ), input.dtype)
+                        pad_out = ctx.get_workspace("ar_pad_out", (padded, ), input.dtype)
+                        shard = ctx.get_workspace("ar_pad_shard", (padded // w, ), input.dtype)
+                        ctx.tensor_ptr_and_token(pad_in)
+                        ctx.tensor_ptr_and_token(pad_out)
+                        ctx.tensor_ptr_and_token(shard)
         except Exception as exc:
             local_err = str(exc) or type(exc).__name__
             err_cls = _err_cls_from_exc(exc)
@@ -1056,7 +1072,7 @@ def ccu_all_reduce(
     ov_ar = _record_overlapping_versions(output, input)
     in_det = _detach_tensor(input)
     if numel % w == 0:
-        shard = ctx.get_workspace("ar_shard", (numel // w, ), input.dtype)
+        assert shard is not None
         ccu_reduce_scatter_tensor(shard, in_det.view(-1), group=group, async_op=False, cache_handles=cache_handles)
         work = ccu_all_gather_into_tensor(output.view(-1), shard, group=group, async_op=async_op, include_self=True,
                                           cache_handles=cache_handles)
@@ -1064,10 +1080,7 @@ def ccu_all_reduce(
         ctx.mark_workspace_used(shard, ctx.ccu_stream if async_op else caller_stream)
         return work
 
-    padded = ((numel + w - 1) // w) * w
-    pad_in = ctx.get_workspace("ar_pad_in", (padded, ), input.dtype)
-    pad_out = ctx.get_workspace("ar_pad_out", (padded, ), input.dtype)
-    shard = ctx.get_workspace("ar_pad_shard", (padded // w, ), input.dtype)
+    assert pad_in is not None and pad_out is not None and shard is not None
     with torch.no_grad():
         pad_in[:numel].copy_(in_det.view(-1))
         pad_in[numel:].zero_()

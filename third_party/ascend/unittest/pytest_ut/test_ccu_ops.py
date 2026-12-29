@@ -2977,6 +2977,7 @@ def test_ccu_program_builder_and_mailbox_layout():
     _check_round18_regressions()
     _check_round19_regressions()
     _check_round20_regressions()
+    _check_round21_regressions()
     init_get_15 = vars(ctx_mod.CcuContext)["get"]
     alloc_bar_15 = threading.Barrier(2, timeout=3)
     first_alloc_15 = threading.Event()
@@ -6800,6 +6801,241 @@ def _check_round20_regressions() -> None:
             bx_ep.prelaunch(0, expected_epoch=ok_ep, record_event=False)
             assert int(bx_ep.ctrl_tensor[0, bx_ep.ctrl_stage_words - 1].item()) == -ok_ep
         assert len(ep_launches) == 2
+
+
+def _check_round21_regressions() -> None:
+    """Verify Round 21 workspace OOM agreement, AG+MM DLPack parent versions, partial chunk failures, NestedTensor agreement, and mixed-chunk allocation."""
+    import ast
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import nullcontext
+    from importlib import import_module
+    import textwrap
+    import threading
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    import warnings
+    import weakref
+
+    co_m = import_module(".collectives", ccu.__name__)
+    ctx_m = import_module(".context", ccu.__name__)
+    ops_m = import_module(".ops", ccu.__name__)
+
+    src_txt = Path(__file__).read_text()
+    ns_h: dict = {"ccu": ccu, "pytest": pytest, "torch": torch}
+    for nd in ast.walk(ast.parse(src_txt)):
+        if getattr(nd, "name", "") in {"_RecordingMockExt", "_MockMailboxCtx"}:
+            exec(textwrap.dedent(ast.get_source_segment(src_txt, nd)), ns_h)
+    _MockCtxCls = ns_h["_MockMailboxCtx"]
+    oom_cls = getattr(torch, "OutOfMemoryError", RuntimeError)
+
+    c21 = object.__new__(ctx_m.CcuContext)
+    c21.__dict__.update(
+        world_size=2,
+        rank=0,
+        ordered_peers=[1],
+        device="cpu",
+        device_index=0,
+        ccu_stream=SimpleNamespace(npu_stream=1),
+        parent_group=None,
+        _workspaces={},
+        _k_p2p_multi=1,
+        _k_reduce_fp32=1,
+        get_workspace=ctx_m.CcuContext.get_workspace.__get__(c21),
+        exchange_tensor_handles=ctx_m.CcuContext.exchange_tensor_handles.__get__(c21),
+        validate_collective_args=ctx_m.CcuContext.validate_collective_args.__get__(c21),
+        tensor_ptr_and_token=lambda t: (int(t.data_ptr()), 42),
+        write_reduce_kernel_for_dtype=lambda _dt: (1, 0),
+        mark_workspace_used=lambda *_a, **_kw: None,
+        sync_entry_stream=lambda *_a, **_kw: None,
+        launch_p2p_multi=lambda *_a, **_kw: None,
+        launch_write_reduce=lambda *_a, **_kw: None,
+        record_completion=lambda _s, async_op: SimpleNamespace(wait=lambda *_a: None) if async_op else None,
+    )
+
+    def _mirror21(out, payload, group=None):
+        out[:] = [payload, payload]
+
+    with patch.object(ctx_m.CcuContext, "get", return_value=c21), \
+         patch.object(dist, "is_initialized", return_value=True), \
+         patch.object(dist, "get_world_size", return_value=2), \
+         patch.object(dist, "all_gather_object", _mirror21), \
+         patch.object(torch.Tensor, "record_stream", lambda *_a: None), \
+         patch.object(torch.npu, "Event", side_effect=lambda: SimpleNamespace(record=lambda *_a: None, query=lambda: True)), \
+         patch.object(torch.npu, "current_stream", lambda: c21.ccu_stream):
+        # 1. `allgather_matmul` with DLPack `ag_buffer` sharing parent storage with `x_local` (contiguous or transposed) or `weight`
+        for thresh in (ops_m._DEFAULT_AG_MM_OVERLAP_WORK_THRESHOLD, 0):
+            for ag_case in ("contiguous_x", "weight", "transposed_x"):
+                p_ag = torch.nn.Parameter(torch.arange(1.0, 13.0))
+                loss_ag = p_ag.square().sum()
+                v_ag = p_ag[:4].view(2, 2)
+                ag_buf = torch.from_dlpack(p_ag.detach()[4:]).view(4, 2)
+                x_in, w_in = {
+                    "contiguous_x": (v_ag, torch.eye(2)),
+                    "weight": (torch.zeros(2, 2), v_ag),
+                    "transposed_x": (v_ag.t(), torch.eye(2)),
+                }[ag_case]
+                with torch.no_grad():
+                    ops_m.allgather_matmul(x_in, w_in, ag_buffer=ag_buf, overlap_threshold=thresh)
+                assert int(p_ag._version) >= 1, (ag_case, thresh)
+                with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+                    loss_ag.backward()
+
+        # 2. Chunked `matmul_reduce_scatter`: preflight 2nd-panel token failure aborts before writing; mid-loop failure still bumps `_version`
+        seen_ptrs: set[int] = set()
+
+        def _fail_panel2_tok(t):
+            if tuple(t.shape) == (4, 128):
+                seen_ptrs.add(int(t.data_ptr()))
+                if len(seen_ptrs) == 2:
+                    raise RuntimeError("second GEMM panel token failed")
+            return int(t.data_ptr()), 42
+
+        gb_pre = torch.nn.Parameter(torch.zeros(4, 256))
+        loss_pre = gb_pre.square().sum()
+        dst_pre = torch.from_dlpack(gb_pre.detach()[:2])
+        with patch.object(c21, "tensor_ptr_and_token", _fail_panel2_tok), torch.no_grad():
+            with pytest.raises(RuntimeError, match="second GEMM panel token failed"):
+                ops_m.matmul_reduce_scatter(torch.ones(4, 2), torch.ones(2, 256), gemm_buffer=gb_pre, rs_output=dst_pre,
+                                            num_chunks=2)
+        assert float(gb_pre.detach()[0, 0]) == 0.0 and float(gb_pre.detach()[0, -1]) == 0.0
+        assert int(gb_pre._version) == 0
+        loss_pre.backward()
+        assert gb_pre.grad is not None and float(gb_pre.grad[0, 0]) == 0.0
+
+        rs_calls = [0]
+
+        def _fail_panel2_launch(*_a, **_kw):
+            rs_calls[0] += 1
+            if rs_calls[0] == 2:
+                raise RuntimeError("injected mid-loop second panel launch failure")
+
+        gb_mid = torch.nn.Parameter(torch.zeros(4, 256))
+        loss_mid = gb_mid.square().sum()
+        dst_mid = torch.from_dlpack(gb_mid.detach()[:2])
+        with patch.object(c21, "launch_write_reduce", _fail_panel2_launch), torch.no_grad():
+            with pytest.raises(RuntimeError, match="injected mid-loop second panel launch failure"):
+                ops_m.matmul_reduce_scatter(torch.ones(4, 2), torch.ones(2, 256), gemm_buffer=gb_mid, rs_output=dst_mid,
+                                            num_chunks=2)
+        assert float(gb_mid.detach()[0, 0]) == 2.0 and float(gb_mid.detach()[0, -1]) == 0.0
+        assert int(gb_mid._version) >= 1
+        with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+            loss_mid.backward()
+
+        # 3. Mixed `num_chunks=2` vs `1` never leaves a duplicate `(2, 256)` output live during `local_inbox.clone()`
+        orig_empty21, orig_clone21 = torch.empty, torch.Tensor.clone
+        live_at_clone: dict[int, list[tuple[int, ...]]] = {}
+        for req_chunks in (1, 2):
+            c21._workspaces.clear()
+            refs21: list[tuple[tuple[int, ...], weakref.ReferenceType]] = []
+
+            def _plan_mix(out, p, group=None):
+                out[:] = [p, p[:4] + (1, ) + p[5:] if isinstance(p, tuple) and p[0] == "__ccu_mm_rs__" else p]
+
+            def _track_empty(*a, **kw):
+                t = orig_empty21(*a, **kw)
+                refs21.append((tuple(t.shape), weakref.ref(t)))
+                return t
+
+            def _spy_clone(t, *a, _rc=req_chunks, _refs=refs21, **kw):
+                live_at_clone[_rc] = [sz for sz, r in _refs if r() is not None]
+                return orig_clone21(t, *a, **kw)
+
+            with patch.object(dist, "all_gather_object", _plan_mix), \
+                 patch.object(torch, "empty", _track_empty), \
+                 patch.object(torch.Tensor, "clone", _spy_clone):
+                ops_m.matmul_reduce_scatter(torch.ones(4, 2), torch.ones(2, 256), num_chunks=req_chunks)
+        assert live_at_clone[1] == [(4, 256)] and live_at_clone[2] == [(4, 256)], live_at_clone
+
+    # 4. Workspace allocation OOM (`ag_mm_buf`, `ar_shard`, `ar_pad_in`, `mm_rs_full`, `mm_rs_gp_0_128`, `mm_rs_gp_1_128`)
+    #    and ragged `NestedTensor` inputs propagate collectively across peers with zero launches
+    tls_w21 = threading.local()
+
+    def _run_ws_or_nested_pair(case_kind: str):
+        gate_w = threading.Barrier(2, timeout=2.0)
+        gathers_w: list[list] = [[], []]
+        launches_w = [0, 0]
+
+        def _gather_w(dst, payload, group=None):
+            rk = tls_w21.rk
+            idx = len(gathers_w[rk])
+            gathers_w[rk].append(payload)
+            gate_w.wait()
+            dst[:] = [g[idx] for g in gathers_w]
+
+        def _wk_w(rk: int):
+            tls_w21.rk = rk
+            c = _MockCtxCls(2)
+            c.rank, c.ordered_peers, c.device, c.parent_group = rk, [1 - rk], "cpu", None
+            c.ccu_stream = SimpleNamespace(npu_stream=1)
+            c.sync_entry_stream = lambda *_a: None
+            c.record_completion = lambda _s, async_op: SimpleNamespace(wait=lambda *_a: None) if async_op else None
+            c.exchange_tensor_handles = ctx_m.CcuContext.exchange_tensor_handles.__get__(c)
+            c.validate_collective_args = ctx_m.CcuContext.validate_collective_args.__get__(c)
+            c._workspaces = {}
+            real_get_ws = ctx_m.CcuContext.get_workspace.__get__(c)
+
+            def _get_ws(tag: str, *a, **kw):
+                if rk == 0 and case_kind.startswith("ws:") and tag.startswith(case_kind[3:]):
+                    raise oom_cls(f"Injected OOM allocating {tag}")
+                return real_get_ws(tag, *a, **kw)
+
+            c.get_workspace = _get_ws
+            c.mark_workspace_used = lambda *_a: None
+            c.tensor_ptr_and_token = lambda t: (int(t.data_ptr()), 1)
+            c.write_reduce_kernel_for_dtype = lambda _dt: (1, 0)
+            c.launch_p2p_multi = lambda *_a, **_kw: launches_w.__setitem__(rk, launches_w[rk] + 1)
+            c.launch_write_reduce = lambda *_a, **_kw: launches_w.__setitem__(rk, launches_w[rk] + 1)
+            tls_w21.ctx = c
+
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", UserWarning)
+                x = torch.ones(3) if case_kind == "ws:ar_pad_" else torch.ones(4, 2)
+                w = torch.ones(2, 256)
+                if rk == 0 and case_kind.startswith("nested:"):
+                    x = torch.nested.nested_tensor([torch.ones(1, 2), torch.ones(3, 2)])
+                try:
+                    if case_kind in ("ws:ar_shard", "ws:ar_pad_", "nested:all_reduce"):
+                        ops_m.all_reduce(x)
+                    elif case_kind in ("ws:ag_mm_buf", "nested:allgather_matmul"):
+                        ops_m.allgather_matmul(x, w)
+                    elif case_kind == "nested:all_gather":
+                        ops_m.all_gather(x)
+                    elif case_kind == "nested:reduce_scatter":
+                        ops_m.reduce_scatter(x)
+                    elif case_kind == "nested:all_to_all":
+                        ops_m.all_to_all(x)
+                    else:
+                        n_c = 1 if case_kind == "ws:mm_rs_full" else 2
+                        ops_m.matmul_reduce_scatter(x, w, num_chunks=n_c)
+                    return "ok"
+                except Exception as exc:
+                    return type(exc).__name__
+
+        with patch.object(dist, "is_initialized", return_value=True), \
+             patch.object(dist, "get_world_size", return_value=2), \
+             patch.object(dist, "all_gather_object", _gather_w), \
+             patch.object(ctx_m.CcuContext, "get", side_effect=lambda *_a, **_kw: tls_w21.ctx), \
+             patch.object(torch.Tensor, "record_stream", lambda *_a: None), \
+             patch.object(torch.npu, "Event", side_effect=lambda: SimpleNamespace(record=lambda *_a: None, query=lambda: True)), \
+             patch.object(torch.npu, "stream", lambda *_: nullcontext()), \
+             patch.object(torch.npu, "current_stream", lambda: SimpleNamespace(npu_stream=1)), \
+             ThreadPoolExecutor(max_workers=2) as pool:
+            res_w = list(pool.map(_wk_w, (0, 1)))
+        return res_w, list(map(len, gathers_w)), launches_w
+
+    for ws_tag, exp_g in (
+        ("ws:ag_mm_buf", [1, 1]),
+        ("ws:ar_shard", [1, 1]),
+        ("ws:ar_pad_", [1, 1]),
+        ("ws:mm_rs_full", [2, 2]),
+        ("ws:mm_rs_gp_0_", [2, 2]),
+        ("ws:mm_rs_gp_1_", [2, 2]),
+    ):
+        assert _run_ws_or_nested_pair(ws_tag) == ([oom_cls.__name__, oom_cls.__name__], exp_g, [0, 0]), ws_tag
+
+    for nt_op in ("all_reduce", "all_gather", "reduce_scatter", "all_to_all", "allgather_matmul",
+                  "matmul_reduce_scatter"):
+        assert _run_ws_or_nested_pair(f"nested:{nt_op}") == (["TypeError", "TypeError"], [1, 1], [0, 0]), nt_op
 
 
 if __name__ == "__main__":

@@ -484,6 +484,8 @@ def _allgather_matmul_impl(
     _, n = weight.shape
 
     ag_mm_meta = ("allgather_matmul", int(m_local), int(k))
+    ag_ver_extras: tuple[object, ...] = (() if owns_ws else (x_local, weight, *(() if not user_supplied_out else
+                                                                                (out, ))))
     caller_stream = torch.npu.current_stream()
     ov_ag_mm_out = (_record_overlapping_versions(out, x_local, x, weight, ag_buffer) if user_supplied_out else [])
     out_ver_before = _safe_tensor_version(out) if user_supplied_out else None
@@ -496,6 +498,7 @@ def _allgather_matmul_impl(
             include_self=True,
             cache_handles=True,
             _extra_meta=ag_mm_meta,
+            _extra_version_inputs=ag_ver_extras,
         )
         torch.matmul(ag_buffer, weight, out=out)
         if user_supplied_out and out.numel() > 0:
@@ -513,18 +516,23 @@ def _allgather_matmul_impl(
         include_self=False,
         cache_handles=True,
         _extra_meta=ag_mm_meta,
+        _extra_version_inputs=ag_ver_extras,
     )
-    torch.matmul(x, weight, out=out[rank * m_local:(rank + 1) * m_local])
-    assert work is not None
-    work.wait()
+    did_any_out_write = False
+    try:
+        torch.matmul(x, weight, out=out[rank * m_local:(rank + 1) * m_local])
+        did_any_out_write = True
+        assert work is not None
+        work.wait()
 
-    if rank > 0:
-        torch.matmul(ag_buffer[:rank * m_local], weight, out=out[:rank * m_local])
-    if rank + 1 < w:
-        torch.matmul(ag_buffer[(rank + 1) * m_local:], weight, out=out[(rank + 1) * m_local:])
-    if user_supplied_out and out.numel() > 0:
-        out_bumped = out_ver_before is not None and _safe_tensor_version(out) != out_ver_before
-        _finish_mutation_versions(out, ov_ag_mm_out, dst_already_bumped=out_bumped)
+        if rank > 0:
+            torch.matmul(ag_buffer[:rank * m_local], weight, out=out[:rank * m_local])
+        if rank + 1 < w:
+            torch.matmul(ag_buffer[(rank + 1) * m_local:], weight, out=out[(rank + 1) * m_local:])
+    finally:
+        if did_any_out_write and user_supplied_out and out.numel() > 0:
+            out_bumped = out_ver_before is not None and _safe_tensor_version(out) != out_ver_before
+            _finish_mutation_versions(out, ov_ag_mm_out, dst_already_bumped=out_bumped)
     if owns_ws:
         ctx.mark_workspace_used(ag_buffer, caller_stream)
     return out
@@ -560,12 +568,14 @@ def _matmul_reduce_scatter_impl(
             except Exception as exc:
                 local_err = str(exc) or type(exc).__name__
                 err_cls_mm = _err_cls_from_exc(exc)
-    x_shape_ref = getattr(x_c, "shape", ())
-    w_shape_ref = getattr(weight, "shape", ())
-    m_total = int(x_shape_ref[0]) if len(x_shape_ref) >= 1 else 0
-    k = int(x_shape_ref[1]) if len(x_shape_ref) >= 2 else 0
-    n = int(w_shape_ref[1]) if len(w_shape_ref) >= 2 else 0
-    mm_dtype_str = str(getattr(x_c, "dtype", ""))
+    if local_err is None:
+        m_total = int(x_c.shape[0]) if x_c.ndim >= 1 else 0
+        k = int(x_c.shape[1]) if x_c.ndim >= 2 else 0
+        n = int(weight.shape[1]) if weight.ndim >= 2 else 0
+        mm_dtype_str = str(x_c.dtype)
+    else:
+        m_total, k, n = 0, 0, 0
+        mm_dtype_str = ""
     if local_err is None:
         x_mm_err, x_mm_cls = _validate_gemm_operand(x_c, "matmul_reduce_scatter x", require_contiguous=True)
         if x_mm_err is not None:
@@ -628,12 +638,12 @@ def _matmul_reduce_scatter_impl(
         if panel_n <= 0 or panel_n >= n:
             chunks = 1
 
-    prealloc_rs_out: torch.Tensor | None = None
     tok_fn_mm = getattr(ctx, "tensor_ptr_and_token", None)
+    wr_fn_mm = getattr(ctx, "write_reduce_kernel_for_dtype", None)
     if local_err is None:
         try:
-            if chunks > 1 and rs_output is None:
-                prealloc_rs_out = torch.empty((m_total // w, n), dtype=x_c.dtype, device=x_c.device)
+            if callable(wr_fn_mm):
+                wr_fn_mm(x_c.dtype)
             if callable(tok_fn_mm):
                 tok_fn_mm(x_c)
                 tok_fn_mm(weight)
@@ -641,8 +651,6 @@ def _matmul_reduce_scatter_impl(
                     tok_fn_mm(gemm_buffer)
                 if rs_output is not None:
                     tok_fn_mm(rs_output)
-                elif prealloc_rs_out is not None:
-                    tok_fn_mm(prealloc_rs_out)
         except Exception as exc:
             local_err = str(exc) or type(exc).__name__
             err_cls_mm = _err_cls_from_exc(exc)
@@ -702,8 +710,28 @@ def _matmul_reduce_scatter_impl(
     user_rs_output = rs_output
     if chunks == 1:
         owns_ws = gemm_buffer is None
-        if gemm_buffer is None:
-            gemm_buffer = ctx.get_workspace("mm_rs_full", (m_total, n), x_c.dtype)
+        local_inbox: torch.Tensor | None = None
+        try:
+            if gemm_buffer is None:
+                gemm_buffer = ctx.get_workspace("mm_rs_full", (m_total, n), x_c.dtype)
+            if rs_output is None:
+                local_inbox = _cached_row_slice(gemm_buffer, rank * m_shard, (rank + 1) * m_shard)
+            if callable(tok_fn_mm):
+                tok_fn_mm(gemm_buffer)
+                if local_inbox is not None:
+                    tok_fn_mm(local_inbox)
+        except Exception as exc:
+            ccu_reduce_scatter_tensor(
+                None,  # type: ignore[arg-type]
+                x_c,
+                group=group,
+                async_op=False,
+                cache_handles=True,
+                _injected_err=(str(exc) or type(exc).__name__),
+                _injected_err_cls=_err_cls_from_exc(exc),
+            )
+            raise
+        assert gemm_buffer is not None
         ov_gb = (_record_overlapping_versions(gemm_buffer, x, x_c, weight, *(() if rs_output is None else
                                                                              (rs_output, )))
                  if user_gemm_buffer is not None else [])
@@ -722,16 +750,46 @@ def _matmul_reduce_scatter_impl(
             if owns_ws:
                 ctx.mark_workspace_used(gemm_buffer, caller_stream)
             return rs_output
-        local_inbox = _cached_row_slice(gemm_buffer, rank * m_shard, (rank + 1) * m_shard)
+        assert local_inbox is not None
         ccu_reduce_scatter_tensor(local_inbox, gemm_buffer, group=group, async_op=False, cache_handles=True)
         out_cloned = local_inbox.clone()
         if owns_ws:
             ctx.mark_workspace_used(gemm_buffer, caller_stream)
         return out_cloned
 
-    if rs_output is None:
-        rs_output = (prealloc_rs_out if prealloc_rs_out is not None else torch.empty(
-            (m_shard, n), dtype=x_c.dtype, device=x_c.device))
+    spans: list[tuple[int, int]] = []
+    col = 0
+    while col < n:
+        nxt = min(n, col + panel_n)
+        spans.append((col, nxt))
+        col = nxt
+
+    try:
+        if rs_output is None:
+            rs_output = torch.empty((m_shard, n), dtype=x_c.dtype, device=x_c.device)
+        gemm_panels = [
+            ctx.get_workspace(f"mm_rs_gp_{i}_{c1 - c0}", (m_total, c1 - c0), x_c.dtype)
+            for i, (c0, c1) in enumerate(spans)
+        ]
+        inbox_views = [_cached_row_slice(gp, rank * m_shard, (rank + 1) * m_shard) for gp in gemm_panels]
+        if callable(tok_fn_mm):
+            tok_fn_mm(rs_output)
+            for gp, iv in zip(gemm_panels, inbox_views):
+                tok_fn_mm(gp)
+                tok_fn_mm(iv)
+    except Exception as exc:
+        ccu_reduce_scatter_tensor(
+            None,  # type: ignore[arg-type]
+            x_c,
+            group=group,
+            async_op=False,
+            cache_handles=True,
+            _injected_err=(str(exc) or type(exc).__name__),
+            _injected_err_cls=_err_cls_from_exc(exc),
+        )
+        raise
+
+    assert rs_output is not None
     ov_rs_chunked = (_record_overlapping_versions(
         rs_output,
         x,
@@ -741,42 +799,36 @@ def _matmul_reduce_scatter_impl(
     ) if user_rs_output is not None else [])
     rs_chunked_ver_before = _safe_tensor_version(rs_output) if user_rs_output is not None else None
 
-    spans: list[tuple[int, int]] = []
-    col = 0
-    while col < n:
-        nxt = min(n, col + panel_n)
-        spans.append((col, nxt))
-        col = nxt
-
-    gemm_panels = [
-        ctx.get_workspace(f"mm_rs_gp_{i}_{c1 - c0}", (m_total, c1 - c0), x_c.dtype) for i, (c0, c1) in enumerate(spans)
-    ]
-    inbox_views = [_cached_row_slice(gp, rank * m_shard, (rank + 1) * m_shard) for gp in gemm_panels]
-
     prev_work = None
     prev_idx = -1
-    for i, (c0, c1) in enumerate(spans):
-        torch.matmul(x_c, weight[:, c0:c1], out=gemm_panels[i])
+    did_any_rs_write = False
+    try:
+        for i, (c0, c1) in enumerate(spans):
+            torch.matmul(x_c, weight[:, c0:c1], out=gemm_panels[i])
+            if prev_work is not None:
+                prev_work.wait()
+                pc0, pc1 = spans[prev_idx]
+                rs_output[:, pc0:pc1].copy_(inbox_views[prev_idx])
+                did_any_rs_write = True
+            prev_work = ccu_reduce_scatter_tensor(
+                inbox_views[i],
+                gemm_panels[i],
+                group=group,
+                async_op=True,
+                cache_handles=True,
+            )
+            prev_idx = i
+
         if prev_work is not None:
             prev_work.wait()
             pc0, pc1 = spans[prev_idx]
             rs_output[:, pc0:pc1].copy_(inbox_views[prev_idx])
-        prev_work = ccu_reduce_scatter_tensor(
-            inbox_views[i],
-            gemm_panels[i],
-            group=group,
-            async_op=True,
-            cache_handles=True,
-        )
-        prev_idx = i
-
-    if prev_work is not None:
-        prev_work.wait()
-        pc0, pc1 = spans[prev_idx]
-        rs_output[:, pc0:pc1].copy_(inbox_views[prev_idx])
-    if user_rs_output is not None and rs_output.numel() > 0:
-        rs_c_bumped = rs_chunked_ver_before is not None and _safe_tensor_version(rs_output) != rs_chunked_ver_before
-        _finish_mutation_versions(rs_output, ov_rs_chunked, dst_already_bumped=rs_c_bumped)
+            did_any_rs_write = True
+    finally:
+        if did_any_rs_write and user_rs_output is not None and rs_output.numel() > 0:
+            rs_c_bumped = (rs_chunked_ver_before is not None
+                           and _safe_tensor_version(rs_output) != rs_chunked_ver_before)
+            _finish_mutation_versions(rs_output, ov_rs_chunked, dst_already_bumped=rs_c_bumped)
     for gp in gemm_panels:
         ctx.mark_workspace_used(gp, caller_stream)
     return rs_output

@@ -2982,6 +2982,7 @@ def test_ccu_program_builder_and_mailbox_layout():
     _check_round23_regressions()
     _check_round24_regressions()
     _check_round25_regressions()
+    _check_round26_regressions()
     init_get_15 = vars(ctx_mod.CcuContext)["get"]
     alloc_bar_15 = threading.Barrier(2, timeout=3)
     first_alloc_15 = threading.Event()
@@ -7918,6 +7919,313 @@ def _check_round25_regressions() -> None:
             waits_cl.clear()
             b0_fresh = c_cl.get_workspace("mm_rs_gp_0_128", (4, 128), torch.float32)
             assert int(b0_fresh._ccu_ws_last_stream) == 0 and waits_cl == []
+
+
+def _check_round26_regressions() -> None:
+    """Verify Round 26 async self-copy CCU-stream ordering, pre-launch self-copy workspace dispatch tracking, and mailbox construction/status-pool lifetime safety."""
+    import ast
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import contextmanager, nullcontext
+    import gc
+    from importlib import import_module
+    import textwrap
+    import threading
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    import weakref
+
+    co_m = import_module(".collectives", ccu.__name__)
+    ctx_m = import_module(".context", ccu.__name__)
+    mb_m = import_module(".mailbox", ccu.__name__)
+    ops_m = import_module(".ops", ccu.__name__)
+
+    def _noop(*_a, **_kw):
+        return None
+
+    def _mirror26(out, payload, group=None):
+        out[:] = [payload, payload]
+
+    # 1. Three-stream lazy schedule: `work.wait(consumer)` and `work.synchronize()` cover local self-copies across all async collectives
+    orig_copy26 = torch.Tensor.copy_
+    orig_mm26 = torch.matmul
+    active_s: list = [None]
+
+    class _LazyStream26:
+
+        def __init__(self, sid: int):
+            self.npu_stream = sid
+            self.ops: list = []
+            self.head = 0
+
+        def run(self, n: int | None = None) -> None:
+            lim = len(self.ops) if n is None else n
+            while self.head < lim:
+                op = self.ops[self.head]
+                self.head += 1
+                op()
+
+        def wait_event(self, ev) -> None:
+            drain = ev.synchronize
+            self.ops.append(drain)
+
+    class _LazyEvent26:
+
+        def __init__(self):
+            self.synchronize = _noop
+
+        def record(self, s: _LazyStream26) -> None:
+            n = len(s.ops)
+            self.synchronize = lambda: s.run(n)
+
+        def query(self) -> bool:
+            return True
+
+    @contextmanager
+    def _select_s26(s):
+        prev = active_s[0]
+        active_s[0] = s
+        try:
+            yield
+        finally:
+            active_s[0] = prev
+
+    def _queue_copy26(dst, src, *a, **kw):
+        active_s[0].ops.append(lambda: orig_copy26(dst, src, *a, **kw))
+        return dst
+
+    class _GM26:
+
+        def __getitem__(self, _grid):
+
+            def _launch_gm_self(out_u8, in_u8, _desc, *_a, **_kw):
+                _queue_copy26(out_u8[:8], in_u8[:8])
+
+            return _launch_gm_self
+
+    for kind26 in ("AG", "A2A", "GM", "AR", "AR_PAD", "RS", "A2AR"):
+        for mode26 in ("wait_other", "sync"):
+            caller26, ccu26, cons26 = _LazyStream26(1), _LazyStream26(2), _LazyStream26(3)
+            active_s[0] = caller26
+            c26 = object.__new__(ctx_m.CcuContext)
+            c26.__dict__.update(
+                world_size=2,
+                rank=0,
+                ordered_peers=[1],
+                device="cpu",
+                device_index=0,
+                ccu_stream=ccu26,
+                parent_group=None,
+                _workspaces={},
+                _k_p2p_multi=1,
+                _k_reduce_fp32=1,
+                _k_gm_a2av=1,
+                _entry_event=_LazyEvent26(),
+                _sync_done_event=_LazyEvent26(),
+                _acquire_event_pair=lambda: (_LazyEvent26(), 0),
+                _make_work=lambda ev, ptr: ctx_m.CcuWork(ccu26, ev),
+                get_workspace=ctx_m.CcuContext.get_workspace.__get__(c26),
+                _evict_workspace_buf=ctx_m.CcuContext._evict_workspace_buf.__get__(c26),
+                mark_workspace_used=ctx_m.CcuContext.mark_workspace_used.__get__(c26),
+                exchange_tensor_handles=ctx_m.CcuContext.exchange_tensor_handles.__get__(c26),
+                validate_collective_args=ctx_m.CcuContext.validate_collective_args.__get__(c26),
+                sync_entry_stream=ctx_m.CcuContext.sync_entry_stream.__get__(c26),
+                record_completion=ctx_m.CcuContext.record_completion.__get__(c26),
+                tensor_ptr_and_token=lambda t: (int(t.data_ptr()), 42),
+                write_reduce_kernel_for_dtype=lambda _dt: (1, 0),
+                launch_p2p_multi=_noop,
+                launch_write_reduce=_noop,
+                launch_gm_a2av=_noop,
+            )
+            x26 = torch.arange(1.0, 6.0 if kind26 == "AR_PAD" else 5.0)
+            out_len26 = 2 if kind26 in ("RS", "A2AR") else (5 if kind26 == "AR_PAD" else 4)
+            out26 = torch.full((out_len26, ), -1.0)
+            with patch.object(ctx_m.CcuContext, "get", return_value=c26), \
+                 patch.object(torch.npu, "current_stream", side_effect=lambda: active_s[0]), \
+                 patch.object(torch.npu, "Event", _LazyEvent26), \
+                 patch.object(torch.npu, "Stream", _LazyStream26), \
+                 patch.object(torch.npu, "stream", _select_s26), \
+                 patch.object(torch.Tensor, "copy_", _queue_copy26), \
+                 patch.object(torch.Tensor, "record_stream", _noop), \
+                 patch.object(dist, "is_initialized", return_value=True), \
+                 patch.object(dist, "all_gather_object", _mirror26), \
+                 patch.object(dist, "get_world_size", return_value=2), \
+                 patch.object(co_m, "_gm_a2av_self_copy_kernel", _GM26()):
+                if kind26 == "AG":
+                    wk26 = co_m.ccu_all_gather_into_tensor(out26, x26[:2], async_op=True)
+                elif kind26 == "A2A":
+                    wk26 = co_m.ccu_all_to_all_single(out26, x26, async_op=True)
+                elif kind26 == "GM":
+                    wk26 = co_m.ccu_all_to_all_v_gm(out26, x26, torch.tensor([0, 8, 0, 8, 8, 8]), async_op=True)
+                elif kind26 in ("AR", "AR_PAD"):
+                    wk26 = co_m.ccu_all_reduce(out26, x26, async_op=True)
+                elif kind26 == "RS":
+                    wk26 = co_m.ccu_reduce_scatter_tensor(out26, x26, async_op=True)
+                else:
+                    wk26 = co_m.ccu_all_to_all_reduce(out26, x26.view(2, 2), async_op=True)
+                assert wk26 is not None
+                if mode26 == "wait_other":
+                    wk26.wait(cons26)
+                    cons26.run()
+                else:
+                    wk26.synchronize()
+                assert out26[:2].tolist() == [1.0, 2.0], (kind26, mode26, out26.tolist())
+
+    # 2. Failed `launch_write_reduce` / `launch_p2p_multi` after CCU-stream self-copy retains `ccu_stream` workspace ownership
+    def _queued_mm26(a, b, out):
+        active_s[0].ops.append(lambda: orig_mm26(a, b, out=out))
+        return out
+
+    caller_r, ccu_r = _LazyStream26(1), _LazyStream26(2)
+    active_s[0] = caller_r
+    c_rt = object.__new__(ctx_m.CcuContext)
+    c_rt.__dict__.update(
+        world_size=2,
+        rank=0,
+        ordered_peers=[1],
+        device="cpu",
+        device_index=0,
+        ccu_stream=ccu_r,
+        parent_group=None,
+        _workspaces={},
+        _k_p2p_multi=1,
+        _k_reduce_fp32=1,
+        _entry_event=_LazyEvent26(),
+        _sync_done_event=_LazyEvent26(),
+        _acquire_event_pair=lambda: (_LazyEvent26(), 0),
+        _make_work=lambda ev, ptr: ctx_m.CcuWork(ccu_r, ev),
+        get_workspace=ctx_m.CcuContext.get_workspace.__get__(c_rt),
+        _evict_workspace_buf=ctx_m.CcuContext._evict_workspace_buf.__get__(c_rt),
+        mark_workspace_used=ctx_m.CcuContext.mark_workspace_used.__get__(c_rt),
+        exchange_tensor_handles=ctx_m.CcuContext.exchange_tensor_handles.__get__(c_rt),
+        validate_collective_args=ctx_m.CcuContext.validate_collective_args.__get__(c_rt),
+        sync_entry_stream=ctx_m.CcuContext.sync_entry_stream.__get__(c_rt),
+        record_completion=ctx_m.CcuContext.record_completion.__get__(c_rt),
+        tensor_ptr_and_token=lambda t: (int(t.data_ptr()), 42),
+        write_reduce_kernel_for_dtype=lambda _dt: (1, 0),
+        launch_p2p_multi=_noop,
+        launch_write_reduce=lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("injected launch_write_reduce")),
+    )
+    with patch.object(ctx_m.CcuContext, "get", return_value=c_rt), \
+         patch.object(torch.npu, "current_stream", side_effect=lambda: active_s[0]), \
+         patch.object(torch.npu, "Event", _LazyEvent26), \
+         patch.object(torch.npu, "Stream", _LazyStream26), \
+         patch.object(torch.npu, "stream", _select_s26), \
+         patch.object(torch.Tensor, "copy_", _queue_copy26), \
+         patch.object(torch.Tensor, "record_stream", _noop), \
+         patch.object(torch, "matmul", _queued_mm26), \
+         patch.object(dist, "is_initialized", return_value=True), \
+         patch.object(dist, "all_gather_object", _mirror26), \
+         patch.object(dist, "get_world_size", return_value=2):
+        out_r1 = torch.full((2, 2), -1.0)
+        with pytest.raises(RuntimeError, match="injected launch_write_reduce"):
+            ops_m.matmul_reduce_scatter(torch.ones(4, 2), torch.ones(2, 2), rs_output=out_r1, num_chunks=1)
+        ws_full = next(iter(c_rt._workspaces.values()))
+        assert int(ws_full._ccu_ws_last_stream) == 2
+        c_rt.launch_write_reduce = _noop
+        out_r2 = torch.full((2, 2), -2.0)
+        ops_m.matmul_reduce_scatter(torch.ones(4, 2) * 9.0, torch.ones(2, 2), rs_output=out_r2, num_chunks=1)
+        caller_r.run()
+        ccu_r.run()
+        assert out_r1[0, 0].item() == 2.0 and out_r2[0, 0].item() == 18.0
+
+        # Padded `ccu_all_reduce` stage-1 launch failure also retains `ar_pad_in` and `ar_pad_shard` on `ccu_stream`
+        c_rt._workspaces.clear()
+        c_rt.launch_write_reduce = lambda *_a, **_kw: (_ for _ in
+                                                       ()).throw(RuntimeError("injected pad launch_write_reduce"))
+        with pytest.raises(RuntimeError, match="injected pad launch_write_reduce"):
+            co_m.ccu_all_reduce(torch.empty(5), torch.ones(5))
+        pad_streams = {k[0]: int(v._ccu_ws_last_stream) for k, v in c_rt._workspaces.items()}
+        assert pad_streams == {"ar_pad_in": 2, "ar_pad_out": 0, "ar_pad_shard": 2}, pad_streams
+
+    # 3. Mailbox status-pool `record_stream`, prelaunch failure rollback, and construction-time `record_stream` agreement
+    src_txt26 = Path(__file__).read_text()
+    ns26: dict = {"ccu": ccu, "pytest": pytest, "torch": torch}
+    for nd26 in ast.walk(ast.parse(src_txt26)):
+        if getattr(nd26, "name", "") in {"_RecordingMockExt", "_MockMailboxCtx"}:
+            exec(textwrap.dedent(ast.get_source_segment(src_txt26, nd26)), ns26)
+    _MockMbCtx = ns26["_MockMailboxCtx"]
+
+    mb_launches: list = []
+    mb_records: list[tuple[int, int]] = []
+
+    def _on_mb_stream(t, s):
+        mb_records.append((int(t.untyped_storage().data_ptr()), int(s.npu_stream)))
+
+    with patch.object(torch.Tensor, "record_stream", _on_mb_stream):
+        c_mb = _MockMbCtx(2)
+        c_mb.device, c_mb.parent_group, c_mb.ccu_stream = "cpu", None, SimpleNamespace(npu_stream=2)
+        c_mb.tensor_ptr_and_token = lambda t: (int(t.data_ptr()), 1)
+        c_mb.exchange_tensor_handles = lambda t, **_kw: [c_mb.tensor_ptr_and_token(t)] * 2
+        c_mb.launch = lambda _h, args, **_kw: mb_launches.append(args)
+        m_pool = mb_m.CcuPipelinedMailbox(c_mb, torch.ones(2), torch.zeros(2), num_local_slots=1)
+        pool_ptr = int(m_pool._launch_status_pool.data_ptr())
+        ctrl_ptr = int(m_pool.ctrl_tensor.data_ptr())
+        m_pool.prelaunch(0, record_event=False)
+        assert mb_launches[0][-1] == pool_ptr
+        assert (pool_ptr, 2) in mb_records and (ctrl_ptr, 2) in mb_records
+        weakref.ref(m_pool._launch_status_pool)
+        del m_pool
+        gc.collect()
+
+    # Pre-dispatch failure inside `prelaunch` rolls back status slot, `_launch_seq`, and `dst_tensor._version`
+    c_fail_mb = _MockMbCtx(2)
+    c_fail_mb.device, c_fail_mb.parent_group, c_fail_mb.ccu_stream = "cpu", None, SimpleNamespace(npu_stream=2)
+    c_fail_mb.tensor_ptr_and_token = lambda t: (int(t.data_ptr()), 1)
+    c_fail_mb.exchange_tensor_handles = lambda t, **_kw: [c_fail_mb.tensor_ptr_and_token(t)] * 2
+    c_fail_mb.launch = lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("injected mb launch fail"))
+    m_rb = mb_m.CcuPipelinedMailbox(c_fail_mb, torch.ones(2), torch.zeros(2), num_local_slots=1)
+    init_free = len(m_rb._free_status_slots)
+    for _ in range(3):
+        with pytest.raises(RuntimeError, match="injected mb launch fail"):
+            m_rb.prelaunch(0, record_event=False)
+    assert m_rb._launch_seq == 0 and len(m_rb._free_status_slots) == init_free
+    assert not m_rb._stage_status_owners and int(m_rb.dst_tensor._version) == 0
+
+    # One-sided `record_stream` failure during mailbox setup (Stage 1 fixed buffers or Stage 4 meta buffers) strands 0 peers
+    for fail_meta_only in (False, True):
+        tls_mb = threading.local()
+        gate_mb = threading.Barrier(2, timeout=2.5)
+        ex_mb: list[list] = [[], []]
+        n_mb_launches = [0, 0]
+        rs_mb_cnt = [0, 0]
+
+        def _gather_mb(dst, payload, group=None):
+            rk = tls_mb.rk
+            idx = len(ex_mb[rk])
+            ex_mb[rk].append(payload)
+            gate_mb.wait()
+            dst[:] = [lst[idx] for lst in ex_mb]
+
+        def _fail_mb_rs(_t, _s):
+            rk = tls_mb.rk
+            rs_mb_cnt[rk] += 1
+            if rk == 0 and (not fail_meta_only or rs_mb_cnt[rk] == 7):
+                raise RuntimeError("injected rank-0 record_stream failure")
+
+        def _run_mb_rk(rk: int):
+            tls_mb.rk = rk
+            cm = _MockMbCtx(2)
+            cm.rank, cm.ordered_peers = rk, [1 - rk]
+            cm.device, cm.parent_group, cm.ccu_stream = "cpu", None, SimpleNamespace(npu_stream=2)
+            cm.tensor_ptr_and_token = lambda t: (int(t.data_ptr()), 1)
+            cm.exchange_tensor_handles = ctx_m.CcuContext.exchange_tensor_handles.__get__(cm)
+            cm.validate_collective_args = ctx_m.CcuContext.validate_collective_args.__get__(cm)
+            cm.launch = lambda *_a, **_kw: n_mb_launches.__setitem__(rk, n_mb_launches[rk] + 1)
+            try:
+                mm = mb_m.CcuPipelinedMailbox(cm, torch.ones(2), torch.zeros(2), num_local_slots=1)
+                mm.prelaunch(0, record_event=False)
+                return "ok"
+            except Exception as exc:
+                return str(exc)
+
+        with patch.object(dist, "is_initialized", return_value=True), \
+             patch.object(dist, "all_gather_object", _gather_mb), \
+             patch.object(torch.Tensor, "record_stream", _fail_mb_rs), \
+             ThreadPoolExecutor(max_workers=2) as pool:
+            rets_mb = list(pool.map(_run_mb_rk, (0, 1)))
+        assert "injected rank-0 record_stream failure" in rets_mb[0]
+        assert "Peer rank 0 failed" in rets_mb[1]
+        assert n_mb_launches == [0, 0] and len(ex_mb[0]) == len(ex_mb[1])
 
 
 if __name__ == "__main__":

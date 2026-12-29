@@ -1613,6 +1613,17 @@ class CcuPipelinedMailbox:
             self.ready_base_ptr, _ = ctx.tensor_ptr_and_token(self.ready_tensor)
             self._peer_err_base_ptr, self._peer_err_tok = ctx.tensor_ptr_and_token(self._peer_err_ring)
             ctx.tensor_ptr_and_token(self.dst_tensor)
+            from .collectives import _record_dma_tensors_on_ccu_stream
+
+            _record_dma_tensors_on_ccu_stream(
+                ctx,
+                self.dst_tensor,
+                *self.src_tensors,
+                self.ctrl_tensor,
+                self.ready_tensor,
+                self._peer_err_ring,
+                self._launch_status_pool,
+            )
         except Exception as exc:
             setup_err = str(exc) or type(exc).__name__
             setup_err_cls = (TypeError if isinstance(exc, TypeError) else
@@ -1763,6 +1774,14 @@ class CcuPipelinedMailbox:
                     self._peer_meta_tensor = torch.tensor(rows, dtype=torch.int64, device=ctx.device).contiguous()
                     self._peer_meta_ptr = int(self._peer_meta_tensor.data_ptr())
             torch.npu.synchronize()
+            from .collectives import _record_dma_tensors_on_ccu_stream
+
+            _record_dma_tensors_on_ccu_stream(
+                ctx,
+                self._err_meta_tensor,
+                self._src_meta_tensor,
+                self._peer_meta_tensor,
+            )
             self._err_meta_ptr = int(self._err_meta_tensor.data_ptr())
             self._stage_args = [self._launch_args(s) for s in range(self.num_stages)]
         except Exception as exc:
@@ -1843,9 +1862,8 @@ class CcuPipelinedMailbox:
             slot, rec.pool_slot = rec.pool_slot, None
             self._free_status_slots.append(slot)
 
-    def _acquire_launch_status_record(self, base_stage: int, *, add_work_ref: bool) -> tuple[_LaunchStatusRecord, int]:
+    def _commit_launch_status_record(self, base_stage: int, rec: _LaunchStatusRecord) -> None:
         pool = getattr(self, "_launch_status_pool", None)
-        tmo = getattr(self, "spin_timeout_iters", 50_000_000)
         owners = getattr(self, "_stage_status_owners", None)
         if owners is None:
             owners = {}
@@ -1854,14 +1872,32 @@ class CcuPipelinedMailbox:
         if pool is None:
             if prev is not None and prev.codes is None:
                 prev.freeze_from_ctrl(self, reset=True)
+        elif prev is not None:
+            self._decref_status_record(prev)
+        owners[base_stage] = rec
+
+    def _abort_uncommitted_status_record(self, rec: _LaunchStatusRecord) -> None:
+        rec.refs = 0
+        if rec.pool_slot is not None:
+            slot, rec.pool_slot = rec.pool_slot, None
+            self._free_status_slots.append(slot)
+
+    def _acquire_launch_status_record(
+        self,
+        base_stage: int,
+        *,
+        add_work_ref: bool,
+        commit_owner: bool = True,
+    ) -> tuple[_LaunchStatusRecord, int]:
+        pool = getattr(self, "_launch_status_pool", None)
+        tmo = getattr(self, "spin_timeout_iters", 50_000_000)
+        if pool is None:
             rec = _LaunchStatusRecord(base_stage, self.stages_per_launch, tmo)
             if add_work_ref:
                 rec.refs += 1
-            owners[base_stage] = rec
+            if commit_owner:
+                self._commit_launch_status_record(base_stage, rec)
             return rec, 0
-
-        if prev is not None:
-            self._decref_status_record(prev)
 
         # Do NOT reset `row` on caller_stream here: CCU unconditionally writes every substage word
         # of `status_out_ptr` on `ccu_stream`, avoiding any asynchronous caller-stream zeroing race.
@@ -1879,6 +1915,7 @@ class CcuPipelinedMailbox:
         else:
             import contextlib
             import torch
+            from .collectives import _record_dma_tensors_on_ccu_stream
 
             npu_mod = getattr(torch, "npu", None)
             stream_fn = getattr(npu_mod, "stream", None)
@@ -1887,8 +1924,7 @@ class CcuPipelinedMailbox:
             with torch.inference_mode(False):
                 with stream_fn(self.ctx.ccu_stream) if use_stream else contextlib.nullcontext():
                     extra = torch.empty((self.stages_per_launch, ), dtype=torch.int64, device=self.ctx.device)
-            if hasattr(extra, "record_stream"):
-                extra.record_stream(self.ctx.ccu_stream)
+            _record_dma_tensors_on_ccu_stream(self.ctx, extra)
             ptr, _ = self.ctx.tensor_ptr_and_token(extra)
             rec = _LaunchStatusRecord(
                 base_stage,
@@ -1899,7 +1935,8 @@ class CcuPipelinedMailbox:
             )
         if add_work_ref:
             rec.refs += 1
-        owners[base_stage] = rec
+        if commit_owner:
+            self._commit_launch_status_record(base_stage, rec)
         return rec, ptr
 
     def _launch_args(self, s: int) -> tuple[int, ...]:
@@ -1987,10 +2024,14 @@ class CcuPipelinedMailbox:
             elif ring is not None and hasattr(ring, "__setitem__"):
                 ring[self._err_ring_slots, 0] = -ep_i
 
-        rec, status_out_ptr = self._acquire_launch_status_record(s, add_work_ref=bool(record_event))
-        if hasattr(self, "_err_meta_ptr"):
-            seq = self._launch_seq
-            self._launch_seq = seq + 1
+        rec, status_out_ptr = self._acquire_launch_status_record(
+            s,
+            add_work_ref=bool(record_event),
+            commit_owner=False,
+        )
+        has_err_meta = hasattr(self, "_err_meta_ptr")
+        seq = self._launch_seq if has_err_meta else 0
+        if has_err_meta:
             cur_err_off = (seq % self._err_ring_slots) * _READY_STRIDE_WORDS * 8
             clr_err_off = ((seq + self._err_ring_slots // 2) % self._err_ring_slots) * _READY_STRIDE_WORDS * 8
             stage_args = (
@@ -2010,39 +2051,50 @@ class CcuPipelinedMailbox:
 
         dst_t = getattr(self, "dst_tensor", None)
         has_peers = bool(getattr(self.ctx, "ordered_peers", None)) or int(getattr(self.ctx, "n_peers", 0)) > 0
-        if dst_t is not None and callable(getattr(dst_t, "numel", None)):
-            from .collectives import (
-                _finish_mutation_versions,
-                _record_dma_tensors_on_ccu_stream,
-                _record_overlapping_versions,
-            )
+        need_ver_bump = bool(has_peers and dst_t is not None and callable(getattr(dst_t, "numel", None))
+                             and int(dst_t.numel()) > 0)
+        ov_mb: list[tuple[torch.Tensor, int]] = []
+        if need_ver_bump:
+            from .collectives import _record_overlapping_versions
 
-            if has_peers and int(dst_t.numel()) > 0:
-                ov_mb = _record_overlapping_versions(dst_t, *getattr(self, "src_tensors", ()))
-                _finish_mutation_versions(dst_t, ov_mb, dst_already_bumped=False)
-            _record_dma_tensors_on_ccu_stream(
-                self.ctx,
-                dst_t,
-                *getattr(self, "src_tensors", ()),
-                getattr(self, "ctrl_tensor", None),
-                getattr(self, "ready_tensor", None),
-                getattr(self, "_peer_err_ring", None),
-                getattr(self, "_err_meta_tensor", None),
-                getattr(self, "_src_meta_tensor", None),
-                getattr(self, "_peer_meta_tensor", None),
-                getattr(rec, "tensor", None),
-            )
+            ov_mb = _record_overlapping_versions(dst_t, *getattr(self, "src_tensors", ()))
 
         handles = self._kernel_handle if isinstance(self._kernel_handle, tuple) else (self._kernel_handle, )
+        launch_dispatched = False
+        state_committed = False
         cb_installed = False
+
+        def _commit_dispatched_launch() -> None:
+            nonlocal state_committed
+            if state_committed:
+                return
+            state_committed = True
+            if has_err_meta:
+                self._launch_seq = seq + 1
+            self._commit_launch_status_record(s, rec)
+            if need_ver_bump and dst_t is not None:
+                from .collectives import _finish_mutation_versions
+
+                _finish_mutation_versions(dst_t, ov_mb, dst_already_bumped=False)
+
         try:
             for sub_i, sub_h in enumerate(handles[:-1]):
                 self.ctx.launch(sub_h, stage_args, flush_host_queue=(sub_i == 0 and flush_host_queue))
+                launch_dispatched = True
+                _commit_dispatched_launch()
             last_h = handles[-1]
             last_flush = flush_host_queue if len(handles) == 1 else False
 
             if record_event and not last_flush:
-                work = self.ctx.launch_and_record(last_h, stage_args, status_check_cb=_check_status)
+                try:
+                    work = self.ctx.launch_and_record(last_h, stage_args, status_check_cb=_check_status)
+                except Exception as exc:
+                    if bool(getattr(exc, "_ccu_launched", False)):
+                        launch_dispatched = True
+                        _commit_dispatched_launch()
+                    raise
+                launch_dispatched = True
+                _commit_dispatched_launch()
                 orig_rel = work._release_cb
 
                 def _rel(wait_streams: tuple[Any, ...] = ()) -> None:
@@ -2058,6 +2110,8 @@ class CcuPipelinedMailbox:
                 return work
 
             self.ctx.launch(last_h, stage_args, flush_host_queue=last_flush)
+            launch_dispatched = True
+            _commit_dispatched_launch()
             if not record_event:
                 return None
             ev, ptr = self.ctx._acquire_event_pair()
@@ -2077,7 +2131,9 @@ class CcuPipelinedMailbox:
             cb_installed = True
             return work
         finally:
-            if record_event and not cb_installed:
+            if not launch_dispatched:
+                self._abort_uncommitted_status_record(rec)
+            elif record_event and not cb_installed:
                 self._decref_status_record(rec)
 
     @staticmethod

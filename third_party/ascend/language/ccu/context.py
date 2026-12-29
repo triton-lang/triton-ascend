@@ -585,12 +585,20 @@ class CcuContext:
         if ev_ptr and has_rec:
             recorded = bool(self.ext.launch(self.thread_handle, int(kernel_handle), args, ev_ptr, self._ccu_stream_ptr))
             if not recorded:
-                if self._flush_host_task_queue is not None:
-                    self._flush_host_task_queue(self.device_index)
-                ev.record(self.ccu_stream)
+                try:
+                    if self._flush_host_task_queue is not None:
+                        self._flush_host_task_queue(self.device_index)
+                    ev.record(self.ccu_stream)
+                except Exception as exc:
+                    setattr(exc, "_ccu_launched", True)
+                    raise
         else:
             self.launch(kernel_handle, args, flush_host_queue=True)
-            ev.record(self.ccu_stream)
+            try:
+                ev.record(self.ccu_stream)
+            except Exception as exc:
+                setattr(exc, "_ccu_launched", True)
+                raise
         return self._make_work(ev, ev_ptr, status_check_cb=status_check_cb)
 
     def sync_entry_stream(self, caller_stream: Any) -> None:

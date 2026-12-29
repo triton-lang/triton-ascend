@@ -57,13 +57,18 @@ def _record_dma_tensors_on_ccu_stream(ctx: object, *tensors: object) -> None:
     is_patched = torch.Tensor.record_stream is not _ORIG_TENSOR_RECORD_STREAM
     seen: set[int] = set()
     for t in tensors:
-        if not isinstance(t, torch.Tensor) or id(t) in seen:
+        if t is None or id(t) in seen:
             continue
         seen.add(id(t))
-        if t.numel() <= 0:
-            continue
-        if is_patched or getattr(getattr(t, "device", None), "type", "") == "npu":
-            t.record_stream(ccu_s)
+        if isinstance(t, torch.Tensor):
+            if t.numel() <= 0:
+                continue
+            if is_patched or getattr(getattr(t, "device", None), "type", "") == "npu":
+                t.record_stream(ccu_s)
+        else:
+            rec_fn = getattr(t, "record_stream", None)
+            if callable(rec_fn):
+                rec_fn(ccu_s)
 
 
 def _maybe_ccu_stream_ctx(ctx: object, on_ccu_stream: bool):
@@ -593,8 +598,9 @@ def ccu_all_to_all_single(
     ov_a2a = _record_overlapping_versions(output, input, write_ranges=a2a_write_ranges)
     did_aten_copy = False
     if need_self_copy:
-        output[local_out_row_off:local_out_row_off + local_rows].copy_(
-            _detach_tensor(src_tensor_a2a)[in_row_start:in_row_start + local_rows])
+        with _maybe_ccu_stream_ctx(ctx, on_ccu_stream):
+            output[local_out_row_off:local_out_row_off + local_rows].copy_(
+                _detach_tensor(src_tensor_a2a)[in_row_start:in_row_start + local_rows])
         did_aten_copy = True
     if a2a_write_ranges:
         _finish_mutation_versions(output, ov_a2a, dst_already_bumped=did_aten_copy)
@@ -724,21 +730,23 @@ def ccu_all_to_all_v_gm(
 
     if caller_stream is None:
         caller_stream = torch.npu.current_stream()
+    on_ccu_stream_gm = caller_stream.npu_stream == ctx.ccu_stream.npu_stream  # type: ignore[union-attr]
     ov_gm = _record_overlapping_versions(output, input, gm_descriptor)
 
     if include_self and out_nbytes > 0 and in_nbytes > 0:
         assert out_u8 is not None and in_u8 is not None and desc_flat is not None
         same_buf = int(out_u8.data_ptr()) == int(in_u8.data_ptr())
-        _gm_a2av_self_copy_kernel[(8, )](
-            out_u8,
-            in_u8,
-            desc_flat,
-            out_nbytes,
-            in_nbytes,
-            SAME_BUF=same_buf,
-            RANK=ctx.rank,
-            WORLD_SIZE=w,
-        )
+        with _maybe_ccu_stream_ctx(ctx, on_ccu_stream_gm):
+            _gm_a2av_self_copy_kernel[(8, )](
+                out_u8,
+                in_u8,
+                desc_flat,
+                out_nbytes,
+                in_nbytes,
+                SAME_BUF=same_buf,
+                RANK=ctx.rank,
+                WORLD_SIZE=w,
+            )
     if out_nbytes > 0 and ((include_self and in_nbytes > 0) or bool(ctx.ordered_peers)):
         _finish_mutation_versions(output, ov_gm, dst_already_bumped=False)
 
@@ -847,8 +855,11 @@ def ccu_all_gather_into_tensor(
     ov_ag = _record_overlapping_versions(output, input, *_extra_version_inputs, write_ranges=ag_write_ranges)
     did_aten_copy = False
     if need_ag_self_copy:
+        if _stage_state is not None:
+            _stage_state.dispatched = True
         out_view = output.view(w, -1)
-        out_view[rank].copy_(_detach_tensor(input).view(-1))
+        with _maybe_ccu_stream_ctx(ctx, on_ccu_stream):
+            out_view[rank].copy_(_detach_tensor(input).view(-1))
         did_aten_copy = True
     if ag_write_ranges:
         _finish_mutation_versions(output, ov_ag, dst_already_bumped=did_aten_copy)
@@ -962,6 +973,8 @@ def ccu_reduce_scatter_tensor(
     in_view = _detach_tensor(input).view(w, -1)
     did_aten_copy = False
     if shard_bytes > 0 and int(output.data_ptr()) != int(in_view[rank].data_ptr()):
+        if _stage_state is not None:
+            _stage_state.dispatched = True
         with _maybe_ccu_stream_ctx(ctx, on_ccu_stream):
             output.view(-1).copy_(in_view[rank])
         did_aten_copy = True
@@ -1362,7 +1375,11 @@ def ccu_all_reduce(
             pad_ws_pairs.append((shard, ctx.ccu_stream if (rs_pad_unjoined or ag_pad_unjoined) else caller_stream))
         _cleanup_workspaces(ctx, pad_ws_pairs, has_primary_exc=not ar_pad_ok)
     if async_op:
+        _record_dma_tensors_on_ccu_stream(SimpleNamespace_s := type("_S", (), {"ccu_stream": caller_stream})(), output)
         ev, ptr = ctx._acquire_event_pair()
         ev.record(caller_stream)
-        return ctx._make_work(ev, ptr)
+        work_pad = ctx._make_work(ev, ptr)
+        if caller_stream is not None:
+            work_pad._wait_streams.append(caller_stream)
+        return work_pad
     return None

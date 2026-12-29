@@ -21,6 +21,7 @@
  */
 
 #include "ascend/include/TritonToLinalg/LoadStoreConverter.h"
+#include "TritonMemoryAccess/NativeSimtLoad.h"
 #include "TritonMemoryAccess/PtrAnalysis.h"
 #include "TritonMemoryAccess/Utils.h"
 #include "Utils/PtrAnalysisUtils.h"
@@ -272,6 +273,8 @@ LogicalResult scalarizeIndirectAccesses(ModuleOp module) {
   });
   IRRewriter rewriter(module.getContext());
   for (Operation *op : accesses) {
+    if (mlir::triton::memory_access::isNativeSimtLoad(op))
+      continue;
     LogicalResult result =
         llvm::TypeSwitch<Operation *, LogicalResult>(op)
             .Case<triton::LoadOp, triton::StoreOp, triton::AtomicRMWOp,

@@ -37,6 +37,7 @@
 #include "mlir/Dialect/Arith/Utils/Utils.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 
+#include "TritonMemoryAccess/NativeSimtLoad.h"
 #include "TritonToLinalg/MemoryPointer.h"
 
 namespace LoadStoreConverter {
@@ -115,6 +116,8 @@ public:
   using OpRewritePattern<OpTy>::OpRewritePattern;
   LogicalResult matchAndRewrite(OpTy op,
                                 PatternRewriter &rewriter) const override {
+    if (mlir::triton::memory_access::isNativeSimtLoad(op))
+      return failure();
     Value ptrVal = op.getPtr();
 
     // A uniform scalar pointer can be broadcast and immediately extracted at

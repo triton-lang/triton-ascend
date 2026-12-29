@@ -22,6 +22,7 @@
 
 #include "TritonToUnstructure/UnstructureConversionPass.h"
 #include "AscendModel/Transforms/SimtSelection.h"
+#include "TritonMemoryAccess/NativeSimtLoad.h"
 #include "TritonMemoryAccess/PtrAnalysis.h"
 #include "TritonMemoryAccess/Utils.h"
 #include "TritonToLinalg/MaskAnalysis.h"
@@ -1400,6 +1401,9 @@ static bool isFromTensorArg(Value v,
 template <typename OpTy>
 static LogicalResult lowerMemoryAccess(OpTy op, bool forceScalarize,
                                        PatternRewriter &rewriter) {
+  if (mlir::triton::memory_access::isNativeSimtLoad(op))
+    return success();
+
   if (!resolvePtrTensorType(op.getPtr()) ||
       op->hasAttr(ConverterUtils::discreteAttrName))
     return success();

@@ -25,6 +25,7 @@
 
 #include "AscendModel/Transforms/SimtSelection.h"
 #include "TritonControlFlowOpt/ControlFlowRewrite.h"
+#include "TritonMemoryAccess/NativeSimtLoad.h"
 #include "TritonMemoryAccess/OpFoldResultUtils.h"
 #include "TritonToGraph/LayoutMemoryOptimization.h"
 #include "TritonToLinalg/MemoryPointer.h"
@@ -1157,6 +1158,18 @@ void TritonToLinalgPass::addDynamicLegal(
 
   target.addDynamicallyLegalDialect<arith::ArithDialect, math::MathDialect>(
       isArithOrMathOpLegal);
+
+  // Keep the surviving load and its TTIR address/mask producers together.
+  // Outside SIMT scopes leave the original partial conversion rules in force.
+  target.addDynamicallyLegalDialect<triton::TritonDialect>(
+      [](Operation *op) -> std::optional<bool> {
+        if (mlir::ascend::simt_selection::hasEnclosingVectorMode(op, "simt") &&
+            isa<triton::LoadOp, triton::AddPtrOp, triton::SplatOp,
+                triton::BroadcastOp, triton::ExpandDimsOp, triton::MakeRangeOp>(
+                op))
+          return true;
+        return std::nullopt;
+      });
 }
 
 static void addMemoryConversionLegalities(ConversionTarget &target,
@@ -1185,7 +1198,7 @@ static void addMemoryConversionLegalities(ConversionTarget &target,
   // rule above; listing them explicitly makes the invariant robust if an
   // earlier pass has already adapted the pointer operand to a memref.
   target.addIllegalOp<
-      triton::LoadOp, triton::StoreOp, triton::AtomicRMWOp, triton::AtomicCASOp,
+      triton::StoreOp, triton::AtomicRMWOp, triton::AtomicCASOp,
       triton::ascend::UnstructuredLoadOp, triton::ascend::UnstructuredStoreOp,
       triton::ascend::StrideLoadOp, triton::ascend::StrideStoreOp,
       triton::ascend::GatherOutToUbOp, triton::ascend::ScatterUbToOutOp,
@@ -1248,11 +1261,41 @@ static void removePointerConversionHandoffAttrs(ModuleOp moduleOp) {
   });
 }
 
+// Signature conversion can share a memref-to-pointer cast across SIMT
+// scopes. Each outlined region needs its own cast of the captured memref.
+// Do this after CSE so no raw pointer needs to cross the scope boundary.
+static void sinkSimtPointerCasts(ModuleOp moduleOp) {
+  SmallVector<UnrealizedConversionCastOp> casts;
+  moduleOp.walk([&](UnrealizedConversionCastOp castOp) {
+    if (castOp->getNumOperands() == 1 && castOp->getNumResults() == 1 &&
+        isa<MemRefType>(castOp->getOperand(0).getType()) &&
+        isa<triton::PointerType>(castOp->getResult(0).getType()) &&
+        !mlir::ascend::simt_selection::hasEnclosingVectorMode(castOp, "simt"))
+      casts.push_back(castOp);
+  });
+  for (auto castOp : casts) {
+    for (OpOperand &use :
+         llvm::make_early_inc_range(castOp->getResult(0).getUses())) {
+      Operation *user = use.getOwner();
+      if (!mlir::ascend::simt_selection::hasEnclosingVectorMode(user, "simt"))
+        continue;
+      OpBuilder builder(user);
+      use.set(builder.clone(*castOp)->getResult(0));
+    }
+    if (castOp->use_empty())
+      castOp.erase();
+  }
+}
+
 // Establish the structural boundary required by numerical conversion.
 // Include signatures and region arguments, not just operation results.
 static LogicalResult verifyNoTritonPointers(ModuleOp moduleOp) {
   bool valid = true;
   moduleOp.walk([&](Operation *op) {
+    if (isa<UnrealizedConversionCastOp, triton::AddPtrOp, triton::SplatOp,
+            triton::BroadcastOp, triton::ExpandDimsOp, triton::LoadOp>(op) &&
+        mlir::ascend::simt_selection::hasEnclosingVectorMode(op, "simt"))
+      return;
     if (!hasPointerFreeTypes(op->getOperandTypes()) ||
         !hasPointerFreeTypes(op->getResultTypes())) {
       op->emitError("pointer-bearing operation survived memory conversion");
@@ -1290,6 +1333,7 @@ static LogicalResult finishMemoryConversion(ModuleOp moduleOp) {
   if (failed(cleanupPipeline.run(moduleOp)))
     return failure();
 
+  sinkSimtPointerCasts(moduleOp);
   return verifyNoTritonPointers(moduleOp);
 }
 
@@ -1947,6 +1991,8 @@ TritonToLinalgPass::processPtrBroadcastOperations(ModuleOp moduleOp) {
   target.addLegalOp<triton::AddPtrOp>();
   target.addDynamicallyLegalOp<triton::BroadcastOp>([](triton::BroadcastOp op) {
     auto resultType = dyn_cast<RankedTensorType>(op.getType());
+    if (mlir::ascend::simt_selection::hasEnclosingVectorMode(op, "simt"))
+      return true;
     HoistBroadcast::BroadcastHoister hoister(op);
     return !(isa<triton::PointerType>(resultType.getElementType()) &&
              hoister.canBroadcast());
@@ -2226,6 +2272,15 @@ LogicalResult TritonToLinalgPass::convertMemoryAndPointers(ModuleOp moduleOp) {
   ConversionTarget memoryTarget(getContext());
   MemoryTypeConverter memoryTypeConverter;
   addMemoryConversionLegalities(memoryTarget, memoryTypeConverter);
+  // Decide before signature conversion detaches the old entry block.
+  // Its base arguments have no parent function during legalization.
+  llvm::SmallPtrSet<Operation *, 8> nativeLoads;
+  moduleOp.walk([&](triton::LoadOp load) {
+    if (mlir::triton::memory_access::isNativeSimtLoad(load))
+      nativeLoads.insert(load);
+  });
+  memoryTarget.addDynamicallyLegalOp<triton::LoadOp>(
+      [&](Operation *op) { return nativeLoads.contains(op); });
   this->populateTritonToLinalgConversionPatterns(
       memoryTypeConverter, memoryPatterns, LAUNCH_GRID_RANK);
 

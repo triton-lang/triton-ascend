@@ -160,6 +160,13 @@ class _Recorder:
     def create_simd_pst(self, *args):
         return self._record("pst", *args)
 
+    def create_simd_vlds(self, *args):
+        return self._record("vlds", *args)
+
+    def create_simd_vdintlv(self, lhs, rhs):
+        self._record("vdintlv", lhs, rhs)
+        return _Handle("even"), _Handle("odd")
+
     def create_simd_vgather(self, *args):
         return self._record("vgather", *args)
 
@@ -1537,3 +1544,28 @@ def test_vunpack_rejects_unsupported_widths(src, dst):
 def test_byte_gather_is_explicitly_unsupported(dtype, mask):
     with pytest.raises(ValueError, match="only 16/32-bit"):
         simd.vgather(_buffer(dtype), (_vec(128, tl.uint16), _vec(128, tl.uint16)), mask, _semantic=_Semantic())
+
+
+@pytest.mark.parametrize("size", [512, None])
+def test_vld2_combines_offsets_before_loading_both_registers(size):
+    sem = _Semantic()
+    src = _buffer(tl.float16, shape=(size, ))
+    simd.vld2(src[tl.constexpr(128)], off=128, _semantic=sem)
+    assert [name for name, _ in sem.builder.calls] == ["vlds", "vlds", "vdintlv"]
+    assert [args[1][0].ty for _, args in sem.builder.calls[:2]] == [256, 384]
+
+
+@pytest.mark.parametrize("offset", (-1, 257, 1.5, True))
+def test_vld2_rejects_invalid_offsets(offset):
+    sem = _Semantic()
+    with pytest.raises((TypeError, ValueError)):
+        simd.vld2(_buffer(tl.float16, shape=(512, ))[offset], _semantic=sem)
+    assert not sem.builder.calls
+
+
+@pytest.mark.parametrize("dist", ("DINTLV_B16", "DINTLV_B32"))
+def test_single_load_rejects_dual_result_distribution(dist):
+    sem = _Semantic()
+    with pytest.raises(ValueError, match="use vld2"):
+        simd.vlds(_buffer(tl.float16, shape=(512, ))[0], dist=dist, _semantic=sem)
+    assert not sem.builder.calls

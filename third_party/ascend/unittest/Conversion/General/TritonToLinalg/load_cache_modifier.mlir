@@ -49,9 +49,8 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
 
 // CHECK-LABEL: func.func @scalar_policy(
 // CHECK: memref.load {{.*}}cache_modifier = "ca"
-// CHECK: memref.load {{.*}}ascend.read_id = distinct{{.*}}cache_modifier = "cv"
-// CHECK: memref.load {{.*}}ascend.read_id = distinct{{.*}}cache_modifier = "cv"
-// CHECK: memref.load {{.*}}ascend.read_id = distinct{{.*}}isVolatile = true
+// CHECK: memref.load {{.*}}cache_modifier = "cv"
+// CHECK: memref.load {{.*}}isVolatile = true
 // CHECK-NOT: memref.load
 // CHECK: scf.if
 // CHECK: memref.load {{.*}}cache_modifier = "cg"

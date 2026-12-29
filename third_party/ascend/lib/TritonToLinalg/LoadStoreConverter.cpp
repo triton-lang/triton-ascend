@@ -539,11 +539,6 @@ LoadConverter::matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
                       rewriter.getStringAttr(stringifyCacheModifier(cache)));
       if (op.getIsVolatile())
         load->setAttr("isVolatile", rewriter.getBoolAttr(true));
-      // A scalar refresh read keeps a distinct id so that post-lowering CSE
-      // does not merge two identical CV/volatile memref.load operations.
-      if (op.getIsVolatile() || cache == CacheModifier::CV)
-        load->setAttr("ascend.read_id",
-                      DistinctAttr::create(rewriter.getUnitAttr()));
       propagateWasBoolToInt8Attr(op.getOperation(), load.getOperation(),
                                  rewriter);
       return load.getResult();

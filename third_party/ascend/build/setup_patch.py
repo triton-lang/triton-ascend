@@ -246,15 +246,15 @@ def _normalize_crlf(files, *, cwd=None):
 
 def get_triton_ascend_patch_file():
     patch_dir = _REPO_ROOT / "third_party" / "ascend" / "patch"
-    dev_patch = patch_dir / "triton-ascend-dev-3.9.0.patch"
-    patch = patch_dir / "triton-ascend-3.9.0.patch"
+    dev_patch = patch_dir / "triton-ascend-dev-3.10.0.patch"
+    patch = patch_dir / "triton-ascend-3.10.0.patch"
     dev_patch_files = _get_patch_files(dev_patch) if dev_patch.is_file() else []
     patch_files = _get_patch_files(patch) if patch.is_file() else []
     return patch_files, dev_patch_files
 
 
 def _apply_npuir_patch():
-    """Apply AscendNPU-IR adaptations for LLVM 24 (Triton Ascend 3.9)."""
+    """Apply AscendNPU-IR adaptations for LLVM 24 (Triton Ascend 3.10)."""
     patch_path = os.path.join("third_party", "ascend", "patch", "npuir_adapter_to_llvm_24.patch")
     npuir_dir = os.path.join("third_party", "ascend", "AscendNPU-IR")
     if not os.path.isfile(patch_path):
@@ -281,8 +281,8 @@ def _apply_npuir_patch():
 
 def _apply_triton_ascend_patch():
     patch_path = os.path.join("third_party", "ascend", "patch")
-    dev_patch = os.path.join(patch_path, "triton-ascend-dev-3.9.0.patch")
-    patch = os.path.join(patch_path, "triton-ascend-3.9.0.patch")
+    dev_patch = os.path.join(patch_path, "triton-ascend-dev-3.10.0.patch")
+    patch = os.path.join(patch_path, "triton-ascend-3.10.0.patch")
     if _is_dev_mode() and os.path.isfile(dev_patch):
         dev_patch_files = _get_patch_files(dev_patch)
         if dev_patch_files:
@@ -329,9 +329,9 @@ def _get_default_version():
     version_file = _REPO_ROOT / "version.txt"
     if version_file.exists():
         return version_file.read_text().strip()
-    # Fallback tracks the upstream Triton version (3.9.0 since this sync);
+    # Fallback tracks the upstream Triton version (3.10.0 since this sync);
     # version.txt is authoritative when present.
-    return "3.9.0-dev"
+    return "3.10.0-dev"
 
 
 def _get_version(is_manylinux, get_git_commit_hash):
@@ -491,7 +491,7 @@ def _ensure_distributed_submodule():
 
 
 def _copy_ascend_tools(extdir, cmake_dir):
-    # triton-mlir-opt is deprecated for Triton Ascend 3.9 / LLVM 24.
+    # triton-mlir-opt is deprecated for Triton Ascend 3.10 / LLVM 24.
     for rel_src, name in [
         ("bin/triton-opt", "triton-opt"),
     ]:
@@ -598,7 +598,7 @@ def _get_install_requirements():
         "nanobind",
         "pandas",
         "pyelftools>=0.29",
-        "triton==3.9.0",
+        "triton==3.10.0",
     ]
     if os.getenv("TRITON_BUILD_PROTON", "OFF").lower() not in ("0", "false", "off", "no"):
         install_requires.append("llnl-hatchet")
@@ -692,10 +692,18 @@ def patch_module(mod):
             ascend_llvm_syspath = _provision_ascend_llvm(mod)
             if ascend_llvm_syspath:
                 asc_extra_args.append("-DLLVM_SYSPATH=" + ascend_llvm_syspath)
-            if "TRITON_GSAN_CLANGXX" not in os.environ.get("TRITON_APPEND_CMAKE_ARGS", ""):
+            append_cmake_args = os.environ.get("TRITON_APPEND_CMAKE_ARGS", "")
+            if "TRITON_GSAN_CLANGXX" not in append_cmake_args:
                 gsan_clangxx = shutil.which("clang++")
                 if gsan_clangxx:
                     asc_extra_args.append("-DTRITON_GSAN_CLANGXX=" + gsan_clangxx)
+            # The upstream AMD GSan runtime (aafeec2925, #13232) builds for
+            # gfx1250 with a clang++ that knows that target.  The Ascend
+            # toolchain ships no such clang++ (the Ascend LLVM package has no
+            # clang; the system clang 20 rejects gfx1250), so keep the AMD GSan
+            # runtime disabled for Ascend builds unless explicitly enabled.
+            if "TRITON_BUILD_AMD_GSAN_RUNTIME" not in append_cmake_args:
+                asc_extra_args.append("-DTRITON_BUILD_AMD_GSAN_RUNTIME=OFF")
             # Upstream now passes its TRITON_VERSION to CMake (Version.h);
             # pass the Ascend wheel version instead so the compiled version
             # matches the wheel.

@@ -38,7 +38,7 @@ bool TransposeWorkload::canMergeWith(const TransposeWorkload &other) const {
          legacyInnermostExtent == other.legacyInnermostExtent &&
          legacyFallbackElementsOverride ==
              other.legacyFallbackElementsOverride &&
-         directSimdCubeDotRhsOnly == other.directSimdCubeDotRhsOnly;
+         owner == other.owner;
 }
 
 int64_t TransposeWorkload::legacyFallbackWorkElements() const {
@@ -68,7 +68,10 @@ llvm::json::Object TransposeWorkload::toJSON() const {
       {"has_static_geometry", hasStaticGeometry},
       {"legacy_innermost_extent", legacyInnermostExtent},
       {"legacy_fallback_work_elements", legacyFallbackWorkElements()},
-      {"direct_simd_cube_dot_rhs_only", directSimdCubeDotRhsOnly},
+      {"direct_simd_cube_dot_rhs_only", owner == TransposeOwner::DotRhs},
+      {"direct_simd_cube_dot_lhs_only", owner == TransposeOwner::DotLhs},
+      {"direct_simd_cube_dot_both", owner == TransposeOwner::DotBoth},
+      {"direct_simd_fixpipe_gm", owner == TransposeOwner::FixpipeGM},
   };
 }
 
@@ -78,29 +81,48 @@ llvm::StringRef stringifyTransposePricingMode(TransposePricingMode mode) {
     return "legacy_materialized_fallback";
   case TransposePricingMode::CubeDotRhsAbsorbed:
     return "cube_dot_rhs_absorbed";
+  case TransposePricingMode::CubeDotLhsAbsorbed:
+    return "cube_dot_lhs_absorbed";
+  case TransposePricingMode::CubeDotBothAbsorbed:
+    return "cube_dot_both_absorbed";
+  case TransposePricingMode::FixpipeGMAbsorbed:
+    return "fixpipe_gm_absorbed";
   }
   llvm_unreachable("unknown TransposePricingMode");
 }
 
-bool isVerifiedSimdCubeDotRhsTarget(llvm::StringRef actualTarget) {
-  // Only Ascend950PR_9579 has verified SIMD Cube `LOAD_L1_TO_L0B_2DV2`
-  // dot-RHS absorption. Empty targets, profile names, generic A5/dav-c310
-  // aliases, and unverified SKUs conservatively fall back.
+bool isVerifiedSimdCubeTransposeTarget(llvm::StringRef actualTarget) {
+  // Only Ascend950PR_9579 has verified SIMD Cube `LOAD_L1_TO_L0{A,B}_2DV2`
+  // input and NZ2DN output absorption. Empty targets, profile names, generic
+  // A5/dav-c310 aliases, and unverified SKUs conservatively fall back.
   return actualTarget == "Ascend950PR_9579";
 }
 
 TransposeCostResult
 evaluateTransposeWorkload(const TransposeWorkload &workload,
                           const StageModeProfile &modeProfile, StageMode mode,
-                          bool verifiedSimdCubeDotRhsAbsorption) {
+                          bool verifiedSimdCubeAbsorption) {
   TransposeCostResult result;
-  if (mode == StageMode::SIMD && verifiedSimdCubeDotRhsAbsorption &&
-      workload.directSimdCubeDotRhsOnly) {
-    // Verified SIMD Cube absorption folds static 2D [1, 0] FP16/BF16 plain
-    // `tt.dot` RHS transposes into `LOAD_L1_TO_L0B_2DV2` + `MMAD` with no
-    // standalone exchange. Remove compute, issue, completion, and
-    // transpose-only startup while keeping real load/dot/store costs.
-    result.pricingMode = TransposePricingMode::CubeDotRhsAbsorbed;
+  if (mode == StageMode::SIMD && verifiedSimdCubeAbsorption &&
+      workload.owner != TransposeOwner::Materialized) {
+    // The host resource keeps its own cost. Do not add standalone exchange,
+    // issue, completion or grid-stride startup for the same work.
+    switch (workload.owner) {
+    case TransposeOwner::DotLhs:
+      result.pricingMode = TransposePricingMode::CubeDotLhsAbsorbed;
+      break;
+    case TransposeOwner::DotRhs:
+      result.pricingMode = TransposePricingMode::CubeDotRhsAbsorbed;
+      break;
+    case TransposeOwner::DotBoth:
+      result.pricingMode = TransposePricingMode::CubeDotBothAbsorbed;
+      break;
+    case TransposeOwner::FixpipeGM:
+      result.pricingMode = TransposePricingMode::FixpipeGMAbsorbed;
+      break;
+    case TransposeOwner::Materialized:
+      llvm_unreachable("materialized transposes use the fallback below");
+    }
     result.hasPricingRate = true;
     result.triggersGridStrideStartup = false;
     return result;

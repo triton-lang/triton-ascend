@@ -679,7 +679,7 @@ struct HardwareProfile {
   /// Per-invocation flag set from the concrete actual device target. Defaults
   /// to false on cached profiles so missing or unverified targets
   /// conservatively keep legacy transpose pricing.
-  bool simdCubeDotRhsTransposeAbsorptionVerified = false;
+  bool simdCubeTransposeAbsorptionVerified = false;
   StageModeProfile simd;
   StageModeProfile simt;
   ScopeHandoffCost scopeHandoff;

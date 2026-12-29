@@ -271,7 +271,7 @@ def _last(sem):
 def test_exports_and_module_mode_constants():
     for name in ("MODE", "POS", "vdiv", "vmax", "vmin", "vmaxs", "vexp", "vdup", "vdups", "vdupv", "vabs", "vneg",
                  "vnot", "vrelu", "vsqrt", "vabsdif", "vexpdif", "vpack", "vshl", "vshls", "vshr", "vshrs", "vlrelu",
-                 "vprelu"):
+                 "vprelu", "vtrc"):
         assert name in simd.__all__, f"{name} missing from simd.__all__"
         assert hasattr(simd, name), f"{name} missing from simd"
     assert simd.MODE.ZEROING == "MODE_ZEROING"
@@ -514,6 +514,21 @@ def test_vexp_uses_vexp_op():
     assert _last(sem)[1][0] == "exp"
 
 
+def test_vtrc_requires_one_full_float32_register():
+    sem = _Semantic()
+    src = _vec(64, tl.float32)
+    result = simd.vtrc(src, _semantic=sem)
+    assert result.type == src.type
+    name, args = _last(sem)
+    assert name == "unary" and args[0] == "trc" and args[1] is src.handle
+    with pytest.raises(ValueError, match="vtrc does not support element type i32"):
+        simd.vtrc(_vec(64, tl.int32), _semantic=sem)
+    with pytest.raises(ValueError, match="64-lane"):
+        simd.vtrc(_vec(32, tl.float32), _semantic=sem)
+    with pytest.raises(ValueError, match="mask must be vector"):
+        simd.vtrc(src, mask=_mask(128), _semantic=sem)
+
+
 def test_new_unary_and_binary_ops_use_expected_kinds():
     for op, kind, dtype in ((simd.vabs, "abs", tl.float32), (simd.vneg, "neg", tl.float32),
                             (simd.vnot, "not", tl.int32), (simd.vrelu, "relu", tl.int32), (simd.vsqrt, "sqrt",
@@ -530,7 +545,7 @@ def test_new_unary_and_binary_ops_use_expected_kinds():
         assert (name, args[0]) == ("binary", kind), (op.__name__, sem.builder.calls)
 
     mask = _mask(64)
-    for op in (simd.vabs, simd.vneg, simd.vnot, simd.vrelu, simd.vsqrt):
+    for op in (simd.vabs, simd.vneg, simd.vnot, simd.vrelu, simd.vsqrt, simd.vtrc):
         sem = _Semantic()
         dtype = tl.int32 if op in (simd.vnot, simd.vrelu) else tl.float32
         op(_vec(64, dtype), mask=mask, mode=simd.MODE.MERGING, _semantic=sem)

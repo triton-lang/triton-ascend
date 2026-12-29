@@ -159,6 +159,7 @@ __all__ = [
     "vnot",
     "vrelu",
     "vsqrt",
+    "vtrc",
     "vrsqrt",
     "vlrelu",
     "vprelu",
@@ -458,6 +459,12 @@ _OP_ELEM_SUPPORT = {
         "signed": ("i32", ),
         "unsigned": (),
         "hint": "f16/f32/i32",
+    },
+    "vtrc": {
+        "float": ("f32", ),
+        "signed": (),
+        "unsigned": (),
+        "hint": "f32",
     },
     # VFSqrtOp lowers only to the f16/f32 SFU intrinsic; there is no integer
     # or 64-bit library fallback.
@@ -2951,6 +2958,29 @@ def _unary_op(op, kind, src, mask, mode, _semantic):
     mask = _resolve_mask(mask, lanes, _semantic)
     handle = _semantic.builder.create_simd_unary(kind, src.handle, mask.handle, _MODE_BUILDER_NAMES[mode])
     return vector(handle, src.type)
+
+
+@builtin
+def vtrc(src, mask=None, mode=MODE.ZEROING, _semantic=None) -> vector:
+    """Round active FP32 lanes to the nearest integral FP32 value, ties to even.
+
+    Emits ``ave.hir.vtrc`` with ``rint`` rounding. No integer conversion is
+    needed, so integral values outside the signed int32 range stay in range.
+
+    :param src: A full 64-lane float32 register.
+    :type src: tla.vector
+    :param mask: Optional 64-lane predicate. Defaults to all lanes active.
+    :type mask: tla.vector or None
+    :param mode: Predication mode. Both ZEROING and MERGING use zero for
+        inactive lanes, as for the other unary operations.
+    :type mode: tla.simd.MODE
+    :return: A register with the same type as ``src``.
+    :rtype: tla.vector
+    """
+    _require_vector(src, "src")
+    if src.type.lanes != 64:
+        raise ValueError("vtrc requires a full 64-lane register")
+    return _unary_op("vtrc", "trc", src, mask, mode, _semantic)
 
 
 @builtin

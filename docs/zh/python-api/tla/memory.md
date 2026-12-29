@@ -135,6 +135,14 @@ def load_scalar_kernel(input_ptr, element_index):
         element_value = tla.load_scalar(tla.view(input_ptr, (1,), offsets=(element_index,)))
 ```
 
+在 ScatterBlockUpdate 中，先把 128 个 INT32 索引搬入 UB 缓冲区 `ids`。等待读入完成后，在 SIMD 作用域外选取偏移 64 处的单元素视图，得到目标行号。
+
+```python
+tla.sync.set_flag(tla.sync.PIPE.MTE2, tla.sync.PIPE.S, 0)
+tla.sync.wait_flag(tla.sync.PIPE.MTE2, tla.sync.PIPE.S, 0)
+row = tla.load_scalar(tla.subview(ids, (64,), (1,)))
+```
+
 (tla-load-gm-to-ub)=
 
 ## tla.load_gm_to_ub
@@ -150,7 +158,7 @@ def load_scalar_kernel(input_ptr, element_index):
 | `src` | 待搬运的源缓冲区 | tla.buffer | 地址空间：GM<br />数据类型：与dst相同（不含`float64`） | 源地址需要按照对应数据类型所占字节数对齐，与dst的rank、逻辑shape相同。 | 必填 |
 | `dst` | 接收数据的目标缓冲区 | tla.buffer | 地址空间：UB<br />数据类型：与src相同 | 目的地址需要32字节对齐。 | 必填 |
 | `params` | L2缓存配置 | tla.LoadGM2UBParams或None | None / tla.LoadGM2UBParams实例 | None等价于默认配置。 | None |
-| `params.l2_cache_ctrl` | GM→UB的L2缓存策略 | tla.L2CachePolicy | `NORMAL_FV`表示普通模式优先淘汰<br />`NORMAL_LV`表示普通模式、优先保留 | 无 | `None`（使用`NORMAL_FV`） |
+| `params.l2_cache_ctrl` | GM→UB的L2缓存策略 | tla.LoadL2CachePolicy | `NORMAL_FV`表示普通模式优先淘汰<br />`NORMAL_LV`表示普通模式、优先保留 | 无 | `None`（使用`NORMAL_FV`） |
 
 本接口在`tla.scope.vector()`内、向量函数区域外调用。
 
@@ -173,8 +181,18 @@ def load_padded_tile_kernel(input_ptr):
     with tla.scope.vector():
         padded_ub = tla.alloc((2, 32), tl.float32)
         valid_ub = tla.subview(padded_ub, offsets=(0, 0), sizes=(2, 30))
-        load_params: tl.constexpr = tla.LoadGM2UBParams(l2_cache_ctrl=tla.L2CachePolicy.NORMAL_LV)
+        load_params: tl.constexpr = tla.LoadGM2UBParams(l2_cache_ctrl=tla.LoadL2CachePolicy.NORMAL_LV)
         tla.load_gm_to_ub(tla.view(input_ptr, (2, 30)), valid_ub, load_params)
+```
+
+每次读取都可以单独选择策略。Exp 只读一次的输入可用 `NOTALLOC_KEEP`（读模式 4），不分配新缓存行，保留已有行。SwiGlu 的两半输入可用 `NOTALLOC_CLEAN`（读模式 5），不分配新缓存行，将已有行标为干净。两种读策略均不改变输出的写回策略。
+
+```python
+keep: tl.constexpr = tla.LoadGM2UBParams(l2_cache_ctrl=tla.LoadL2CachePolicy.NOTALLOC_KEEP)
+stream: tl.constexpr = tla.LoadGM2UBParams(l2_cache_ctrl=tla.LoadL2CachePolicy.NOTALLOC_CLEAN)
+tla.load_gm_to_ub(exp_input, exp_tile, keep)
+tla.load_gm_to_ub(gate_input, gate_tile, stream)
+tla.load_gm_to_ub(value_input, value_tile, stream)
 ```
 
 ## tla.store_ub_to_gm

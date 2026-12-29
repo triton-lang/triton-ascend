@@ -76,6 +76,14 @@ Returns the only element of a GM or UB `tla.buffer` as a Triton scalar of the sa
 
 For example, `element_value = tla.load_scalar(tla.view(input_ptr, (1,), offsets=(element_index,)))`.
 
+ScatterBlockUpdate can read an int32 destination index from a tile already in UB. After the DMA transfer completes, select one element outside the SIMD scope. Here `ids` holds 128 entries and the index at offset 64 selects the output row.
+
+```python
+tla.sync.set_flag(tla.sync.PIPE.MTE2, tla.sync.PIPE.S, 0)
+tla.sync.wait_flag(tla.sync.PIPE.MTE2, tla.sync.PIPE.S, 0)
+row = tla.load_scalar(tla.subview(ids, (64,), (1,)))
+```
+
 (tla-load-gm-to-ub)=
 
 ## tla.load_gm_to_ub
@@ -91,7 +99,7 @@ Copies `src` (GM) to `dst` (UB) in a Vector scope outside a vector function, upd
 | `src` | `tla.buffer` | GM. Align the effective address to the element size. Match the destination rank, shape, and dtype, excluding float64. | Required |
 | `dst` | `tla.buffer` | UB. Align the effective address to 32 bytes and reserve padding as described below. | Required |
 | `params` | Compile-time `tla.LoadGM2UBParams` or `None` | `None` uses the default configuration. | `None` |
-| `params.l2_cache_ctrl` | `tla.L2CachePolicy` or `None` | `NORMAL_FV` evicts first. `NORMAL_LV` retains data longer. | `None` (`NORMAL_FV`) |
+| `params.l2_cache_ctrl` | `tla.LoadL2CachePolicy` or `None` | `NORMAL_FV` evicts first. `NORMAL_LV` retains data longer. | `None` (`NORMAL_FV`) |
 
 Reserve padding based on the UB layout for both directions of GM↔UB transfer. For contiguous 1-D data or tightly packed 2-D rows, allocate at least the valid byte count rounded up to 32 bytes from the view start. For 2-D data with gaps between rows, each UB row must be contiguous and the pitch must fit a row and be a multiple of 32 bytes. Reserve a full pitch for the last row as well. GM-to-UB transfer can write padding bytes. Pass only the valid-data view to `dst`. For pitched allocations, select that region with `tla.subview`.
 
@@ -99,11 +107,21 @@ Reserve padding based on the UB layout for both directions of GM↔UB transfer. 
 with tla.scope.vector():
     padded_ub = tla.alloc((2, 32), tl.float32)
     valid_ub = tla.subview(padded_ub, (0, 0), (2, 30))
-    load_params: tla.constexpr = tla.LoadGM2UBParams(l2_cache_ctrl=tla.L2CachePolicy.NORMAL_LV)
+    load_params: tl.constexpr = tla.LoadGM2UBParams(l2_cache_ctrl=tla.LoadL2CachePolicy.NORMAL_LV)
     tla.load_gm_to_ub(tla.view(input_ptr, (2, 30)), valid_ub, load_params)
 ```
 
 `input_ptr` points to 60 contiguous float32 elements. Each UB row reserves eight bytes of padding.
+
+Choose the policy independently for each input. For example, an Exp input read once can use `NOTALLOC_KEEP` (load mode 4) to skip allocation and retain existing lines. A SwiGLU kernel can use `NOTALLOC_CLEAN` (load mode 5) for both input halves to skip allocation and mark existing lines clean. These settings leave the output store policy unchanged.
+
+```python
+keep: tl.constexpr = tla.LoadGM2UBParams(l2_cache_ctrl=tla.LoadL2CachePolicy.NOTALLOC_KEEP)
+stream: tl.constexpr = tla.LoadGM2UBParams(l2_cache_ctrl=tla.LoadL2CachePolicy.NOTALLOC_CLEAN)
+tla.load_gm_to_ub(exp_input, exp_tile, keep)
+tla.load_gm_to_ub(gate_input, gate_tile, stream)
+tla.load_gm_to_ub(value_input, value_tile, stream)
+```
 
 ## tla.store_ub_to_gm
 

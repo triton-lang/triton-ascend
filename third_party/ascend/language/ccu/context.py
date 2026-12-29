@@ -693,8 +693,10 @@ class CcuContext:
         for peer_r, item in enumerate(gathered):
             if isinstance(item, tuple) and len(item) == 3 and item[0] == "__ccu_err__":
                 _, cls_name, msg = item
-                peer_cls = (TypeError if cls_name == "TypeError" else
-                            (RuntimeError if cls_name == "RuntimeError" else ValueError))
+                oom_cls = getattr(torch, "OutOfMemoryError", RuntimeError)
+                peer_cls = (oom_cls if cls_name == "OutOfMemoryError" else
+                            (TypeError if cls_name == "TypeError" else
+                             (RuntimeError if cls_name == "RuntimeError" else ValueError)))
                 raise peer_cls(f"Peer rank {peer_r} failed collective validation: {msg}")
         for peer_r, item in enumerate(gathered):
             if not (isinstance(item, tuple) and len(item) in (2, 3) and isinstance(item[0], int)

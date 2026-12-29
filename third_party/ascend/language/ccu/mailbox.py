@@ -1426,6 +1426,12 @@ class CcuPipelinedMailbox:
         def _check_mb_tensor(t: Any, lbl: str, *, writable: bool) -> None:
             if not hasattr(t, "data_ptr"):
                 raise TypeError(f"{lbl} must be a tensor")
+            layout = getattr(t, "layout", torch.strided)
+            if layout is not None and layout is not torch.strided:
+                raise TypeError(f"{lbl} requires a dense strided tensor, got layout={layout}")
+            for flag_attr in ("is_sparse", "is_sparse_csr", "is_quantized", "is_nested", "is_mkldnn"):
+                if bool(getattr(t, flag_attr, False)):
+                    raise TypeError(f"{lbl} requires a dense strided tensor ({flag_attr}=True is unsupported)")
             if writable:
                 is_inf_fn = getattr(t, "is_inference", None)
                 if callable(is_inf_fn) and is_inf_fn() and not torch.is_inference_mode_enabled():
@@ -1648,9 +1654,23 @@ class CcuPipelinedMailbox:
         # Stage 2: All ranks have validated tokens and agreed on `eff_req_channels`, so secondary UBC
         # channel acquisition (`HcclChannelAcquire`) executes symmetrically across all peers; any channel
         # or CCU program registration failure is propagated collectively on the final error-ring exchange.
+        # Roll back newly cached channel lanes + kernel LRU entries if Stage 2/3 fails on any rank so
+        # subsequent constructor retries re-enter channel acquisition symmetrically across all peers.
+        raw_lanes_ref = getattr(ctx, "_channel_lanes", None)
+        prev_lane_count = len(raw_lanes_ref) if isinstance(raw_lanes_ref, list) else None
+
+        def _rollback_uncommitted_channels() -> None:
+            lanes_now = getattr(ctx, "_channel_lanes", None)
+            if prev_lane_count is not None and isinstance(lanes_now, list) and len(lanes_now) > prev_lane_count:
+                del lanes_now[prev_lane_count:]
+                self._register_sidecar_kernel.cache_clear()
+                self._register_chunked_kernel.cache_clear()
+
         reg_err: str | None = None
         reg_err_cls: type[Exception] = RuntimeError
         try:
+            if eff_req_channels > 1 and callable(getattr(ctx, "get_channel_lanes", None)):
+                ctx.get_channel_lanes(eff_req_channels)
             if self.num_chunks > 1:
                 self._kernel_handle = self._register_chunked_kernel(
                     ctx,
@@ -1690,19 +1710,23 @@ class CcuPipelinedMailbox:
             reg_err_cls = (TypeError if isinstance(exc, TypeError) else
                            (ValueError if isinstance(exc, ValueError) else RuntimeError))
 
-        if "local_err" in ex_mb_params or has_mb_kw:
-            err_ring_kw: dict[str, object] = {"local_err": reg_err}
-            if "err_cls" in ex_mb_params or has_mb_kw:
-                err_ring_kw["err_cls"] = reg_err_cls
-            self.peer_err_handles = ctx.exchange_tensor_handles(
-                self._peer_err_ring if reg_err is None else None,
-                cache=False,
-                **err_ring_kw,
-            )
-        else:
-            if reg_err is not None:
-                raise reg_err_cls(reg_err)
-            self.peer_err_handles = ctx.exchange_tensor_handles(self._peer_err_ring, cache=False)
+        try:
+            if "local_err" in ex_mb_params or has_mb_kw:
+                err_ring_kw: dict[str, object] = {"local_err": reg_err}
+                if "err_cls" in ex_mb_params or has_mb_kw:
+                    err_ring_kw["err_cls"] = reg_err_cls
+                self.peer_err_handles = ctx.exchange_tensor_handles(
+                    self._peer_err_ring if reg_err is None else None,
+                    cache=False,
+                    **err_ring_kw,
+                )
+            else:
+                if reg_err is not None:
+                    raise reg_err_cls(reg_err)
+                self.peer_err_handles = ctx.exchange_tensor_handles(self._peer_err_ring, cache=False)
+        except Exception:
+            _rollback_uncommitted_channels()
+            raise
 
         meta_err: str | None = None
         meta_err_cls: type[Exception] = RuntimeError
@@ -1746,20 +1770,24 @@ class CcuPipelinedMailbox:
             meta_err_cls = (TypeError if isinstance(exc, TypeError) else
                             (ValueError if isinstance(exc, ValueError) else RuntimeError))
 
-        if can_collective_err and callable(getattr(dist, "all_gather_object", None)):
-            post_meta_status: list[object] = [None] * ctx.world_size
-            my_post_meta = None if meta_err is None else ("__ccu_err__", meta_err_cls.__name__, meta_err)
-            dist.all_gather_object(post_meta_status, my_post_meta, group=getattr(ctx, "parent_group", None))
-            if meta_err is not None:
+        try:
+            if can_collective_err and callable(getattr(dist, "all_gather_object", None)):
+                post_meta_status: list[object] = [None] * ctx.world_size
+                my_post_meta = None if meta_err is None else ("__ccu_err__", meta_err_cls.__name__, meta_err)
+                dist.all_gather_object(post_meta_status, my_post_meta, group=getattr(ctx, "parent_group", None))
+                if meta_err is not None:
+                    raise meta_err_cls(meta_err)
+                for peer_r, item in enumerate(post_meta_status):
+                    if isinstance(item, tuple) and len(item) == 3 and item[0] == "__ccu_err__":
+                        _, cls_nm, msg = item
+                        peer_cls = (TypeError if cls_nm == "TypeError" else
+                                    (ValueError if cls_nm == "ValueError" else RuntimeError))
+                        raise peer_cls(f"Peer rank {peer_r} failed mailbox metadata setup: {msg}")
+            elif meta_err is not None:
                 raise meta_err_cls(meta_err)
-            for peer_r, item in enumerate(post_meta_status):
-                if isinstance(item, tuple) and len(item) == 3 and item[0] == "__ccu_err__":
-                    _, cls_nm, msg = item
-                    peer_cls = (TypeError if cls_nm == "TypeError" else
-                                (ValueError if cls_nm == "ValueError" else RuntimeError))
-                    raise peer_cls(f"Peer rank {peer_r} failed mailbox metadata setup: {msg}")
-        elif meta_err is not None:
-            raise meta_err_cls(meta_err)
+        except Exception:
+            _rollback_uncommitted_channels()
+            raise
 
     @property
     def commit_params(self) -> dict[str, int | bool]:
@@ -1928,9 +1956,12 @@ class CcuPipelinedMailbox:
                              f"{self.stages_per_launch} exceeds num_stages={self.num_stages}; "
                              f"require (stage % num_stages) + stages_per_launch <= num_stages")
         if expected_epoch is not None:
+            max_i64 = (1 << 63) - 1
+            if type(expected_epoch) is bool:
+                raise ValueError(f"expected_epoch must be in [1, {max_i64}], got {expected_epoch!r}")
             ep_i = int(expected_epoch)
-            if ep_i < 1:
-                raise ValueError(f"expected_epoch must be >= 1, got {ep_i}")
+            if not (1 <= ep_i <= max_i64):
+                raise ValueError(f"expected_epoch must be in [1, {max_i64}], got {ep_i}")
             ctrl_t = getattr(self, "ctrl_tensor", None)
             csw = getattr(self, "ctrl_stage_words", None)
             ring = getattr(self, "_peer_err_ring", None)

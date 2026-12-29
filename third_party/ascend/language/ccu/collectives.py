@@ -51,6 +51,97 @@ def _is_inference_tensor(tensor: object) -> bool:
     return bool(callable(is_inf_fn) and is_inf_fn())
 
 
+def _safe_tensor_version(tensor: object) -> int | None:
+    if not isinstance(tensor, torch.Tensor) or _is_inference_tensor(tensor):
+        return None
+    try:
+        ver = getattr(tensor, "_version", None)
+    except RuntimeError:
+        return None
+    return int(ver) if isinstance(ver, int) else None
+
+
+def _err_cls_from_name(cls_name: object) -> type[Exception]:
+    oom_cls = getattr(torch, "OutOfMemoryError", RuntimeError)
+    if cls_name == "OutOfMemoryError":
+        return oom_cls
+    if cls_name == "TypeError":
+        return TypeError
+    if cls_name == "RuntimeError":
+        return RuntimeError
+    return ValueError
+
+
+def _err_cls_from_exc(exc: BaseException) -> type[Exception]:
+    oom_cls = getattr(torch, "OutOfMemoryError", RuntimeError)
+    if isinstance(exc, oom_cls):
+        return oom_cls
+    if isinstance(exc, TypeError):
+        return TypeError
+    if isinstance(exc, RuntimeError):
+        return RuntimeError
+    return ValueError
+
+
+def _check_dense_strided_layout(tensor: object, label: str) -> tuple[str | None, type[Exception]]:
+    """Verify ``tensor`` is a dense strided tensor before querying storage pointers, strides, or contiguity."""
+    if not hasattr(tensor, "data_ptr") and not isinstance(tensor, torch.Tensor):
+        return (f"{label} must be a torch.Tensor, got {type(tensor).__name__}", TypeError)
+    layout = getattr(tensor, "layout", torch.strided)
+    if layout is not None and layout is not torch.strided:
+        return (f"{label} requires a dense strided tensor, got layout={layout}", TypeError)
+    for flag_attr in ("is_sparse", "is_sparse_csr", "is_quantized", "is_nested", "is_mkldnn"):
+        if bool(getattr(tensor, flag_attr, False)):
+            return (f"{label} requires a dense strided tensor ({flag_attr}=True is unsupported)", TypeError)
+    return (None, ValueError)
+
+
+def _tensor_abs_bounds(t: torch.Tensor) -> tuple[int, int] | None:
+    """Return ``(lo_byte_ptr, hi_byte_ptr)`` spanned by view ``t``, or ``None`` if empty/non-strided."""
+    if _check_dense_strided_layout(t, "")[0] is not None:
+        return None
+    numel_fn = getattr(t, "numel", None)
+    if not callable(numel_fn) or int(numel_fn()) <= 0:
+        return None
+    eb = int(t.element_size())
+    if eb <= 0:
+        return None
+    base_ptr = int(t.data_ptr())
+    st_fn = getattr(t, "stride", None)
+    if not callable(st_fn):
+        return base_ptr, base_ptr + int(t.numel()) * eb
+    strides = st_fn()
+    min_off = sum((int(sz) - 1) * int(st) for sz, st in zip(t.shape, strides) if int(sz) > 1 and int(st) < 0)
+    max_off = sum((int(sz) - 1) * int(st) for sz, st in zip(t.shape, strides) if int(sz) > 1 and int(st) > 0)
+    return base_ptr + min_off * eb, base_ptr + (max_off + 1) * eb
+
+
+def _tensor_storage_bounds(t: torch.Tensor) -> tuple[int, int] | None:
+    """Return the underlying storage byte interval whose mutation invalidates ``t._version``.
+
+    Ordinary PyTorch slices (e.g. ``x[:2]`` of saved ``Parameter`` ``x``) share ``x``'s
+    ``UntypedStorage`` and ``VersionCounter``, so mutating a disjoint slice of ``x`` via an
+    unlinked ``DLPack`` alias must still advance ``x._version``. Conversely, an independently
+    versioned ``torch.from_dlpack(dst[:2])`` source exports only its own ``[0..8)`` slice
+    storage, so writes strictly outside ``[0..8)`` do not spuriously bump its version counter.
+    """
+    vb = _tensor_abs_bounds(t)
+    ust_fn = getattr(t, "untyped_storage", None)
+    if callable(ust_fn):
+        try:
+            st = ust_fn()
+            s_nbytes = int(st.nbytes())
+            if s_nbytes > 0:
+                s_lo = int(st.data_ptr())
+                s_hi = s_lo + s_nbytes
+                if vb is None:
+                    return (s_lo, s_hi)
+                return (min(s_lo, vb[0]), max(s_hi, vb[1]))
+        except Exception:
+            pass
+    return vb
+
+
 def _bump_autograd_version(tensor: torch.Tensor) -> None:
     """Increment ``tensor``'s autograd version counter when raw CCU/Triton DMA mutates storage outside ATen."""
     if isinstance(tensor, torch.Tensor) and not _is_inference_tensor(tensor):
@@ -59,19 +150,35 @@ def _bump_autograd_version(tensor: torch.Tensor) -> None:
             inc_fn([tensor])
 
 
-def _record_overlapping_versions(dst: torch.Tensor, *others: object) -> list[tuple[torch.Tensor, int]]:
-    """Snapshot ``(tensor, _version)`` for inputs overlapping ``dst`` before ``dst``'s storage is mutated."""
+def _record_overlapping_versions(
+    dst: torch.Tensor,
+    *others: object,
+    write_ranges: list[tuple[int, int]] | None = None,
+) -> list[tuple[torch.Tensor, int]]:
+    """Snapshot ``(tensor, _version)`` for inputs whose underlying storage overlaps actual ``dst`` write ranges."""
     recorded: list[tuple[torch.Tensor, int]] = []
     if not isinstance(dst, torch.Tensor) or dst.numel() <= 0:
         return recorded
+    if write_ranges is None:
+        dst_bounds = _tensor_abs_bounds(dst)
+        eff_ranges = [dst_bounds] if dst_bounds is not None and dst_bounds[1] > dst_bounds[0] else []
+    else:
+        eff_ranges = [(int(lo), int(hi)) for lo, hi in write_ranges if int(hi) > int(lo)]
+    if not eff_ranges:
+        return recorded
+    dev_dst = getattr(dst, "device", None)
     seen_ids: set[int] = {id(dst)}
     for other in others:
         if isinstance(other, torch.Tensor) and id(other) not in seen_ids and not _is_inference_tensor(other):
             seen_ids.add(id(other))
-            if _tensors_byte_overlap(dst, other):
-                ver = getattr(other, "_version", None)
-                if isinstance(ver, int):
-                    recorded.append((other, int(ver)))
+            dev_other = getattr(other, "device", None)
+            if dev_dst is not None and dev_other is not None and dev_dst != dev_other:
+                continue
+            ob = _tensor_storage_bounds(other)
+            if ob is not None and any(w_lo < ob[1] and ob[0] < w_hi for w_lo, w_hi in eff_ranges):
+                ver = _safe_tensor_version(other)
+                if ver is not None:
+                    recorded.append((other, ver))
     return recorded
 
 
@@ -85,10 +192,8 @@ def _finish_mutation_versions(
     if not dst_already_bumped:
         _bump_autograd_version(dst)
     for other, prev_ver in overlap_versions:
-        if _is_inference_tensor(other):
-            continue
-        cur_ver = getattr(other, "_version", None)
-        if isinstance(cur_ver, int) and int(cur_ver) == prev_ver:
+        cur_ver = _safe_tensor_version(other)
+        if cur_ver is not None and cur_ver == prev_ver:
             _bump_autograd_version(other)
 
 
@@ -116,7 +221,10 @@ def _prewarm_cached_kernel(ctx: CcuContext, prop_name: str, builder_name: str, l
 
 
 def _validate_raw_dma_tensor(tensor: torch.Tensor, label: str) -> tuple[str | None, type[Exception]]:
-    """Verify ``tensor`` has no unresolved negative/conjugate view bits, named dims, or non-contiguous layout."""
+    """Verify ``tensor`` is dense strided, free of negative/conjugate view bits or named dims, and contiguous."""
+    layout_err, layout_cls = _check_dense_strided_layout(tensor, label)
+    if layout_err is not None:
+        return (layout_err, layout_cls)
     is_neg_fn = getattr(tensor, "is_neg", None)
     if callable(is_neg_fn) and is_neg_fn():
         return (f"{label} has an unresolved negative view bit; materialize with resolve_neg() or clone() first",
@@ -135,6 +243,9 @@ def _validate_raw_dma_tensor(tensor: torch.Tensor, label: str) -> tuple[str | No
 
 def _validate_writable_dst_tensor(tensor: torch.Tensor, label: str) -> tuple[str | None, type[Exception]]:
     """Verify ``tensor`` is writable outside ``InferenceMode``, free of internal stride-0 overlap, and DMA-ready."""
+    layout_err, layout_cls = _check_dense_strided_layout(tensor, label)
+    if layout_err is not None:
+        return (layout_err, layout_cls)
     is_inf_fn = getattr(tensor, "is_inference", None)
     if callable(is_inf_fn) and is_inf_fn() and not torch.is_inference_mode_enabled():
         return (f"{label} cannot write to an inference tensor outside InferenceMode", RuntimeError)
@@ -147,27 +258,15 @@ def _validate_writable_dst_tensor(tensor: torch.Tensor, label: str) -> tuple[str
 
 def _tensors_byte_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
     """Return True if ``a`` and ``b`` share overlapping absolute byte ranges on the same device."""
-    if a.numel() <= 0 or b.numel() <= 0:
-        return False
     dev_a = getattr(a, "device", None)
     dev_b = getattr(b, "device", None)
     if dev_a is not None and dev_b is not None and dev_a != dev_b:
         return False
-
-    def _abs_bounds(t: torch.Tensor) -> tuple[int, int]:
-        eb = int(t.element_size())
-        base_ptr = int(t.data_ptr())
-        st_fn = getattr(t, "stride", None)
-        if not callable(st_fn):
-            return base_ptr, base_ptr + int(t.numel()) * eb
-        strides = st_fn()
-        min_off = sum((int(sz) - 1) * int(st) for sz, st in zip(t.shape, strides) if int(sz) > 1 and int(st) < 0)
-        max_off = sum((int(sz) - 1) * int(st) for sz, st in zip(t.shape, strides) if int(sz) > 1 and int(st) > 0)
-        return base_ptr + min_off * eb, base_ptr + (max_off + 1) * eb
-
-    a_lo, a_hi = _abs_bounds(a)
-    b_lo, b_hi = _abs_bounds(b)
-    return a_lo < b_hi and b_lo < a_hi
+    ab = _tensor_abs_bounds(a)
+    bb = _tensor_abs_bounds(b)
+    if ab is None or bb is None:
+        return False
+    return ab[0] < bb[1] and bb[0] < ab[1]
 
 
 def _flat_u8_view(tensor: torch.Tensor) -> torch.Tensor:
@@ -227,6 +326,7 @@ def ccu_all_to_all_single(
     cache_handles: bool = True,
     *,
     _injected_err: str | None = None,
+    _injected_err_cls: type[Exception] = ValueError,
 ) -> CcuWork | None:
     """Multi-port ``0-AIV`` IO-Die CCU ``all_to_all_single`` driving all UB links simultaneously.
 
@@ -238,7 +338,7 @@ def ccu_all_to_all_single(
     ``ValueError`` consistently on every rank in ``group``.
     """
     local_err: str | None = _injected_err
-    err_cls: type[Exception] = ValueError
+    err_cls: type[Exception] = _injected_err_cls if _injected_err is not None else ValueError
     if local_err is None:
         dst_err, dst_cls = _validate_writable_dst_tensor(output, "ccu_all_to_all_single output")
         in_err, in_cls = _validate_raw_dma_tensor(input, "ccu_all_to_all_single input")
@@ -259,9 +359,14 @@ def ccu_all_to_all_single(
     ctx = CcuContext.get(group)
     w = ctx.world_size
     rank = ctx.rank
-    elem_bytes = input.element_size()
-    row_elems = math.prod(input.shape[1:]) if input.ndim > 1 else 1
-    row_bytes = row_elems * elem_bytes
+    if local_err is None:
+        elem_bytes = int(input.element_size())
+        row_elems = math.prod(input.shape[1:]) if input.ndim > 1 else 1
+        row_bytes = row_elems * elem_bytes
+        dtype_str = str(input.dtype)
+    else:
+        row_bytes = 0
+        dtype_str = str(getattr(input, "dtype", ""))
     in_splits = [0] * w
     out_splits = [0] * w
 
@@ -311,8 +416,7 @@ def ccu_all_to_all_single(
             ctx.tensor_ptr_and_token(output)
         except Exception as exc:
             local_err = str(exc) or type(exc).__name__
-            err_cls = (TypeError if isinstance(exc, TypeError) else
-                       (RuntimeError if isinstance(exc, RuntimeError) else ValueError))
+            err_cls = _err_cls_from_exc(exc)
 
     all_split_info: list[object] = [None] * w
     my_split_info = (
@@ -321,7 +425,7 @@ def ccu_all_to_all_single(
         local_err,
         err_cls.__name__,
         row_bytes,
-        str(input.dtype),
+        dtype_str,
         bool(pre_sync),
         bool(did_src_clone),
     )
@@ -336,8 +440,7 @@ def ccu_all_to_all_single(
     for r_idx, info in enumerate(all_split_info):
         if isinstance(info, tuple) and len(info) == 3 and info[0] == "__ccu_err__":
             _, cls_name, msg = info
-            r_cls = (TypeError if cls_name == "TypeError" else
-                     (RuntimeError if cls_name == "RuntimeError" else ValueError))
+            r_cls = _err_cls_from_name(cls_name)
             raise r_cls(f"Peer rank {r_idx} failed collective validation: {msg}")
     if any(item is not None for item in all_split_info):
         for r_idx, info in enumerate(all_split_info):
@@ -351,12 +454,11 @@ def ccu_all_to_all_single(
             r_err = info[2]
             if r_err is not None:
                 cls_nm = info[3] if len(info) >= 4 else "ValueError"
-                r_cls = (TypeError if cls_nm == "TypeError" else
-                         (RuntimeError if cls_nm == "RuntimeError" else ValueError))
+                r_cls = _err_cls_from_name(cls_nm)
                 raise r_cls(f"Rank {r_idx} invalid all_to_all splits: {r_err}")
-            if len(info) >= 6 and (info[4] != row_bytes or info[5] != str(input.dtype)):
+            if len(info) >= 6 and (info[4] != row_bytes or info[5] != dtype_str):
                 raise ValueError(f"all_to_all row_bytes/dtype mismatch across ranks: rank {rank} has "
-                                 f"{(row_bytes, str(input.dtype))}, rank {r_idx} has {(info[4], info[5])}")
+                                 f"{(row_bytes, dtype_str)}, rank {r_idx} has {(info[4], info[5])}")
             if len(info) >= 7 and info[6] != bool(pre_sync):
                 raise ValueError(f"all_to_all pre_sync mismatch across ranks: rank {rank} has {bool(pre_sync)}, "
                                  f"rank {r_idx} has {info[6]}")
@@ -398,14 +500,24 @@ def ccu_all_to_all_single(
     caller_stream = torch.npu.current_stream()
     on_ccu_stream = caller_stream.npu_stream == ctx.ccu_stream.npu_stream
 
-    ov_a2a = _record_overlapping_versions(output, input)
-    peer_recv_bytes = sum(out_splits[peer] for peer in ctx.ordered_peers) * row_bytes
+    peer_set_a2a = set(ctx.ordered_peers)
+    a2a_write_ranges: list[tuple[int, int]] = []
+    if row_bytes > 0 and output.numel() > 0:
+        out_base_a2a = int(output.data_ptr())
+        off_rows_a2a = 0
+        for sender_r, recv_rows_r in enumerate(out_splits):
+            n_b_r = int(recv_rows_r) * row_bytes
+            if n_b_r > 0 and ((sender_r == rank and need_self_copy) or (sender_r in peer_set_a2a)):
+                b0_a2a = out_base_a2a + off_rows_a2a * row_bytes
+                a2a_write_ranges.append((b0_a2a, b0_a2a + n_b_r))
+            off_rows_a2a += int(recv_rows_r)
+    ov_a2a = _record_overlapping_versions(output, input, write_ranges=a2a_write_ranges)
     did_aten_copy = False
     if need_self_copy:
         output[local_out_row_off:local_out_row_off + local_rows].copy_(
             _detach_tensor(src_tensor_a2a)[in_row_start:in_row_start + local_rows])
         did_aten_copy = True
-    if output.numel() > 0 and (did_aten_copy or (peer_recv_bytes > 0 and bool(ctx.ordered_peers))):
+    if a2a_write_ranges:
         _finish_mutation_versions(output, ov_a2a, dst_already_bumped=did_aten_copy)
 
     ctx.sync_entry_stream(caller_stream)
@@ -438,6 +550,7 @@ def ccu_all_to_all_v_gm(
     *,
     include_self: bool = True,
     _injected_err: str | None = None,
+    _injected_err_cls: type[Exception] = ValueError,
 ) -> CcuWork | None:
     """Zero-D2H dynamic MoE ``AllToAllv`` reading byte offsets/lengths directly from NPU GM.
 
@@ -452,7 +565,7 @@ def ccu_all_to_all_v_gm(
     receive complete outputs matching ``dist.all_to_all_single``.
     """
     local_err: str | None = _injected_err
-    err_cls_gm_pre: type[Exception] = ValueError
+    err_cls_gm_pre: type[Exception] = _injected_err_cls if _injected_err is not None else ValueError
     if local_err is None:
         dst_gm_err, dst_gm_cls = _validate_writable_dst_tensor(output, "ccu_all_to_all_v_gm output")
         in_gm_err, in_gm_cls = _validate_raw_dma_tensor(input, "ccu_all_to_all_v_gm input")
@@ -509,8 +622,7 @@ def ccu_all_to_all_v_gm(
             desc_ptr, _ = ctx.tensor_ptr_and_token(desc_tensor)
         except Exception as exc:
             local_err = str(exc) or type(exc).__name__
-            err_cls_gm = (TypeError if isinstance(exc, TypeError) else
-                          (RuntimeError if isinstance(exc, RuntimeError) else ValueError))
+            err_cls_gm = _err_cls_from_exc(exc)
 
     ex_gm_params = inspect.signature(ctx.exchange_tensor_handles).parameters
     has_var_kw_gm = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in ex_gm_params.values())
@@ -522,7 +634,7 @@ def ccu_all_to_all_v_gm(
     elif local_err is not None:
         raise err_cls_gm(local_err)
     if "meta" in ex_gm_params or has_var_kw_gm:
-        gm_kw["meta"] = ("all_to_all_v_gm", str(output.dtype))
+        gm_kw["meta"] = ("all_to_all_v_gm", str(getattr(output, "dtype", getattr(input, "dtype", ""))))
     out_handles = ctx.exchange_tensor_handles(output if local_err is None else None, cache=cache_handles, **gm_kw)
     if src_handle_gm is None:
         raise RuntimeError("ccu_all_to_all_v_gm missing prepared source handle")
@@ -567,26 +679,30 @@ def ccu_all_gather_into_tensor(
     cache_handles: bool = True,
     *,
     _extra_meta: object = None,
+    _injected_err: str | None = None,
+    _injected_err_cls: type[Exception] = ValueError,
 ) -> CcuWork | None:
     """Multi-port ``0-AIV`` IO-Die CCU ``AllGather`` pushing shards across all UB ports in parallel."""
-    local_err: str | None = None
-    err_cls: type[Exception] = ValueError
-    dst_ag_err, dst_ag_cls = _validate_writable_dst_tensor(output, "ccu_all_gather_into_tensor output")
-    in_ag_err, in_ag_cls = _validate_raw_dma_tensor(input, "ccu_all_gather_into_tensor input")
-    if dst_ag_err is not None:
-        local_err, err_cls = dst_ag_err, dst_ag_cls
-    elif in_ag_err is not None:
-        local_err, err_cls = in_ag_err, in_ag_cls
-    elif input.dtype != output.dtype:
-        local_err = "input and output dtypes must match"
-        err_cls = TypeError
+    local_err: str | None = _injected_err
+    err_cls: type[Exception] = _injected_err_cls if _injected_err is not None else ValueError
+    if local_err is None:
+        dst_ag_err, dst_ag_cls = _validate_writable_dst_tensor(output, "ccu_all_gather_into_tensor output")
+        in_ag_err, in_ag_cls = _validate_raw_dma_tensor(input, "ccu_all_gather_into_tensor input")
+        if dst_ag_err is not None:
+            local_err, err_cls = dst_ag_err, dst_ag_cls
+        elif in_ag_err is not None:
+            local_err, err_cls = in_ag_err, in_ag_cls
+        elif input.dtype != output.dtype:
+            local_err = "input and output dtypes must match"
+            err_cls = TypeError
     if local_err is not None and not dist.is_initialized():
         raise err_cls(local_err)
 
     ctx = CcuContext.get(group)
     w = ctx.world_size
     rank = ctx.rank
-    shard_bytes = input.numel() * input.element_size()
+    shard_bytes = int(input.numel() * input.element_size()) if local_err is None else 0
+    ag_dtype_str = str(input.dtype) if local_err is None else str(getattr(input, "dtype", ""))
     if local_err is None and output.numel() != input.numel() * w:
         local_err = (f"output.numel() ({output.numel()}) must equal input.numel() * world_size ({input.numel() * w})")
     if local_err is None and shard_bytes > 0 and _tensors_byte_overlap(output, input):
@@ -605,14 +721,13 @@ def ccu_all_gather_into_tensor(
             src_handle_ag = ctx.tensor_ptr_and_token(input)
         except Exception as exc:
             local_err = str(exc) or type(exc).__name__
-            err_cls = (TypeError if isinstance(exc, TypeError) else
-                       (RuntimeError if isinstance(exc, RuntimeError) else ValueError))
+            err_cls = _err_cls_from_exc(exc)
 
     ex_params = inspect.signature(ctx.exchange_tensor_handles).parameters
     has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in ex_params.values())
-    ag_meta: tuple[object, ...] = (("all_gather", int(shard_bytes), str(input.dtype),
-                                    bool(pre_sync)) if _extra_meta is None else
-                                   ("all_gather", int(shard_bytes), str(input.dtype), bool(pre_sync), _extra_meta))
+    ag_meta: tuple[object,
+                   ...] = (("all_gather", int(shard_bytes), ag_dtype_str, bool(pre_sync)) if _extra_meta is None else
+                           ("all_gather", int(shard_bytes), ag_dtype_str, bool(pre_sync), _extra_meta))
     if "local_err" in ex_params or has_var_kw:
         ag_kw: dict[str, object] = {"local_err": local_err, "err_cls": err_cls}
         if "meta" in ex_params or has_var_kw:
@@ -628,14 +743,22 @@ def ccu_all_gather_into_tensor(
 
     caller_stream = torch.npu.current_stream()
     on_ccu_stream = caller_stream.npu_stream == ctx.ccu_stream.npu_stream
-    ov_ag = _record_overlapping_versions(output, input)
+    need_ag_self_copy = bool(include_self and shard_bytes > 0
+                             and int(output.data_ptr()) + rank * shard_bytes != int(input.data_ptr()))
+    ag_write_ranges: list[tuple[int, int]] = []
+    if shard_bytes > 0:
+        out_base_ag = int(output.data_ptr())
+        if need_ag_self_copy:
+            ag_write_ranges.append((out_base_ag + rank * shard_bytes, out_base_ag + (rank + 1) * shard_bytes))
+        for peer in ctx.ordered_peers:
+            ag_write_ranges.append((out_base_ag + peer * shard_bytes, out_base_ag + (peer + 1) * shard_bytes))
+    ov_ag = _record_overlapping_versions(output, input, write_ranges=ag_write_ranges)
     did_aten_copy = False
-    if include_self and shard_bytes > 0:
+    if need_ag_self_copy:
         out_view = output.view(w, -1)
-        if int(out_view[rank].data_ptr()) != int(input.data_ptr()):
-            out_view[rank].copy_(_detach_tensor(input).view(-1))
-            did_aten_copy = True
-    if shard_bytes > 0 and (did_aten_copy or bool(ctx.ordered_peers)):
+        out_view[rank].copy_(_detach_tensor(input).view(-1))
+        did_aten_copy = True
+    if ag_write_ranges:
         _finish_mutation_versions(output, ov_ag, dst_already_bumped=did_aten_copy)
 
     ctx.sync_entry_stream(caller_stream)
@@ -660,19 +783,23 @@ def ccu_reduce_scatter_tensor(
     group: dist.ProcessGroup | None = None,
     async_op: bool = False,
     cache_handles: bool = True,
+    *,
+    _injected_err: str | None = None,
+    _injected_err_cls: type[Exception] = ValueError,
 ) -> CcuWork | None:
     """Multi-port ``0-AIV`` hardware atomic ``CcuWriteMemToMemReduce`` ``ReduceScatter`` (``FP16``/``BF16``/``FP32`` ``SUM``)."""
-    local_err: str | None = None
-    err_cls: type[Exception] = ValueError
-    dst_rs_err, dst_rs_cls = _validate_writable_dst_tensor(output, "ccu_reduce_scatter_tensor output")
-    in_rs_err, in_rs_cls = _validate_raw_dma_tensor(input, "ccu_reduce_scatter_tensor input")
-    if dst_rs_err is not None:
-        local_err, err_cls = dst_rs_err, dst_rs_cls
-    elif in_rs_err is not None:
-        local_err, err_cls = in_rs_err, in_rs_cls
-    elif input.dtype != output.dtype:
-        local_err = "input and output dtypes must match"
-        err_cls = TypeError
+    local_err: str | None = _injected_err
+    err_cls: type[Exception] = _injected_err_cls if _injected_err is not None else ValueError
+    if local_err is None:
+        dst_rs_err, dst_rs_cls = _validate_writable_dst_tensor(output, "ccu_reduce_scatter_tensor output")
+        in_rs_err, in_rs_cls = _validate_raw_dma_tensor(input, "ccu_reduce_scatter_tensor input")
+        if dst_rs_err is not None:
+            local_err, err_cls = dst_rs_err, dst_rs_cls
+        elif in_rs_err is not None:
+            local_err, err_cls = in_rs_err, in_rs_cls
+        elif input.dtype != output.dtype:
+            local_err = "input and output dtypes must match"
+            err_cls = TypeError
     if local_err is not None and not dist.is_initialized():
         raise err_cls(local_err)
     ctx = CcuContext.get(group)
@@ -682,8 +809,7 @@ def ccu_reduce_scatter_tensor(
             kernel, _ = ctx.write_reduce_kernel_for_dtype(input.dtype)
         except Exception as exc:
             local_err = str(exc) or type(exc).__name__
-            err_cls = (TypeError if isinstance(exc, TypeError) else
-                       (RuntimeError if isinstance(exc, RuntimeError) else ValueError))
+            err_cls = _err_cls_from_exc(exc)
     w = ctx.world_size
     rank = ctx.rank
     if local_err is None and input.numel() != output.numel() * w:
@@ -691,7 +817,8 @@ def ccu_reduce_scatter_tensor(
     if local_err is not None and not dist.is_initialized():
         raise err_cls(local_err)
 
-    shard_bytes = output.numel() * output.element_size()
+    shard_bytes = int(output.numel() * output.element_size()) if local_err is None else 0
+    rs_dtype_str = str(output.dtype) if local_err is None else str(getattr(input, "dtype", ""))
     if local_err is None and shard_bytes > 0 and _tensors_byte_overlap(output, input):
         if int(output.data_ptr()) != int(input.data_ptr()) + rank * shard_bytes:
             local_err = "ccu_reduce_scatter_tensor output partially overlaps input outside rank's own shard"
@@ -706,11 +833,10 @@ def ccu_reduce_scatter_tensor(
             src_handle_rs = ctx.tensor_ptr_and_token(input)
         except Exception as exc:
             local_err = str(exc) or type(exc).__name__
-            err_cls = (TypeError if isinstance(exc, TypeError) else
-                       (RuntimeError if isinstance(exc, RuntimeError) else ValueError))
+            err_cls = _err_cls_from_exc(exc)
     ex_params = inspect.signature(ctx.exchange_tensor_handles).parameters
     has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in ex_params.values())
-    rs_meta = ("reduce_scatter", int(shard_bytes), str(output.dtype))
+    rs_meta = ("reduce_scatter", int(shard_bytes), rs_dtype_str)
     if "local_err" in ex_params or has_var_kw:
         rs_kw: dict[str, object] = {"local_err": local_err, "err_cls": err_cls}
         if "meta" in ex_params or has_var_kw:
@@ -752,19 +878,23 @@ def ccu_all_to_all_reduce(
     group: dist.ProcessGroup | None = None,
     async_op: bool = False,
     cache_handles: bool = True,
+    *,
+    _injected_err: str | None = None,
+    _injected_err_cls: type[Exception] = ValueError,
 ) -> CcuWork | None:
     """Multi-port ``0-AIV`` shared-destination MoE Combine via hardware ``CcuWriteMemToMemReduce``."""
-    local_err: str | None = None
-    err_cls: type[Exception] = ValueError
-    dst_a2ar_err, dst_a2ar_cls = _validate_writable_dst_tensor(output, "ccu_all_to_all_reduce output")
-    in_a2ar_err, in_a2ar_cls = _validate_raw_dma_tensor(peer_inputs, "ccu_all_to_all_reduce peer_inputs")
-    if dst_a2ar_err is not None:
-        local_err, err_cls = dst_a2ar_err, dst_a2ar_cls
-    elif in_a2ar_err is not None:
-        local_err, err_cls = in_a2ar_err, in_a2ar_cls
-    elif peer_inputs.dtype != output.dtype:
-        local_err = f"dtype mismatch: {peer_inputs.dtype} vs {output.dtype}"
-        err_cls = TypeError
+    local_err: str | None = _injected_err
+    err_cls: type[Exception] = _injected_err_cls if _injected_err is not None else ValueError
+    if local_err is None:
+        dst_a2ar_err, dst_a2ar_cls = _validate_writable_dst_tensor(output, "ccu_all_to_all_reduce output")
+        in_a2ar_err, in_a2ar_cls = _validate_raw_dma_tensor(peer_inputs, "ccu_all_to_all_reduce peer_inputs")
+        if dst_a2ar_err is not None:
+            local_err, err_cls = dst_a2ar_err, dst_a2ar_cls
+        elif in_a2ar_err is not None:
+            local_err, err_cls = in_a2ar_err, in_a2ar_cls
+        elif peer_inputs.dtype != output.dtype:
+            local_err = f"dtype mismatch: {peer_inputs.dtype} vs {output.dtype}"
+            err_cls = TypeError
     if local_err is not None and not dist.is_initialized():
         raise err_cls(local_err)
 
@@ -775,8 +905,7 @@ def ccu_all_to_all_reduce(
             kernel, _ = ctx.write_reduce_kernel_for_dtype(output.dtype)
         except Exception as exc:
             local_err = str(exc) or type(exc).__name__
-            err_cls = (TypeError if isinstance(exc, TypeError) else
-                       (RuntimeError if isinstance(exc, RuntimeError) else ValueError))
+            err_cls = _err_cls_from_exc(exc)
     w = ctx.world_size
     rank = ctx.rank
     if local_err is None and (peer_inputs.ndim < 1 or peer_inputs.shape[0] != w
@@ -785,7 +914,8 @@ def ccu_all_to_all_reduce(
     if local_err is not None and not dist.is_initialized():
         raise err_cls(local_err)
 
-    nbytes = output.numel() * output.element_size()
+    nbytes = int(output.numel() * output.element_size()) if local_err is None else 0
+    a2ar_dtype_str = str(output.dtype) if local_err is None else str(getattr(peer_inputs, "dtype", ""))
     if local_err is None and nbytes > 0 and _tensors_byte_overlap(output, peer_inputs):
         if not initialize_from_self or int(output.data_ptr()) != int(peer_inputs[rank].data_ptr()):
             local_err = "ccu_all_to_all_reduce output overlaps peer_inputs outside rank's own shard"
@@ -801,8 +931,7 @@ def ccu_all_to_all_reduce(
             src_handle_ar = ctx.tensor_ptr_and_token(peer_inputs)
         except Exception as exc:
             local_err = str(exc) or type(exc).__name__
-            err_cls = (TypeError if isinstance(exc, TypeError) else
-                       (RuntimeError if isinstance(exc, RuntimeError) else ValueError))
+            err_cls = _err_cls_from_exc(exc)
     ex_ar_params = inspect.signature(ctx.exchange_tensor_handles).parameters
     has_var_kw_ar = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in ex_ar_params.values())
     ar_kw: dict[str, object] = {}
@@ -812,7 +941,7 @@ def ccu_all_to_all_reduce(
     elif local_err is not None:
         raise err_cls(local_err)
     if "meta" in ex_ar_params or has_var_kw_ar:
-        ar_kw["meta"] = ("all_to_all_reduce", int(nbytes), str(output.dtype))
+        ar_kw["meta"] = ("all_to_all_reduce", int(nbytes), a2ar_dtype_str)
     out_handles = ctx.exchange_tensor_handles(output if local_err is None else None, cache=cache_handles, **ar_kw)
     if src_handle_ar is None:
         raise RuntimeError("ccu_all_to_all_reduce missing prepared source handle")
@@ -843,28 +972,33 @@ def ccu_all_reduce(
     group: dist.ProcessGroup | None = None,
     async_op: bool = False,
     cache_handles: bool = True,
+    *,
+    _injected_err: str | None = None,
+    _injected_err_cls: type[Exception] = ValueError,
 ) -> CcuWork | None:
     """Bandwidth-optimal ``0-AIV`` ``AllReduce`` (``FP16``/``BF16``/``FP32`` ``SUM``) via ``WriteReduce`` RS + AG."""
-    local_err: str | None = None
-    err_cls: type[Exception] = ValueError
-    dst_ar_err, dst_ar_cls = _validate_writable_dst_tensor(output, "ccu_all_reduce output")
-    in_ar_err, in_ar_cls = _validate_raw_dma_tensor(input, "ccu_all_reduce input")
-    if dst_ar_err is not None:
-        local_err, err_cls = dst_ar_err, dst_ar_cls
-    elif in_ar_err is not None:
-        local_err, err_cls = in_ar_err, in_ar_cls
-    elif input.dtype != output.dtype:
-        local_err = "ccu_all_reduce requires matching input and output dtype"
-        err_cls = TypeError
-    elif input.shape != output.shape:
-        local_err = "ccu_all_reduce requires matching input and output shape and dtype"
+    local_err: str | None = _injected_err
+    err_cls: type[Exception] = _injected_err_cls if _injected_err is not None else ValueError
+    if local_err is None:
+        dst_ar_err, dst_ar_cls = _validate_writable_dst_tensor(output, "ccu_all_reduce output")
+        in_ar_err, in_ar_cls = _validate_raw_dma_tensor(input, "ccu_all_reduce input")
+        if dst_ar_err is not None:
+            local_err, err_cls = dst_ar_err, dst_ar_cls
+        elif in_ar_err is not None:
+            local_err, err_cls = in_ar_err, in_ar_cls
+        elif input.dtype != output.dtype:
+            local_err = "ccu_all_reduce requires matching input and output dtype"
+            err_cls = TypeError
+        elif input.shape != output.shape:
+            local_err = "ccu_all_reduce requires matching input and output shape and dtype"
     if local_err is not None and not dist.is_initialized():
         raise err_cls(local_err)
 
     ctx = CcuContext.get(group)
     w = ctx.world_size
     rank = ctx.rank
-    numel = int(input.numel())
+    numel = int(input.numel()) if local_err is None else (int(input.numel()) if hasattr(input, "numel") else 0)
+    ar_dtype_str = str(input.dtype) if local_err is None else str(getattr(input, "dtype", ""))
     if local_err is None and numel > 0:
         ar_self_err = _check_inplace_autograd_copy_safe(output, "ccu_all_reduce output")
         if ar_self_err is not None:
@@ -882,21 +1016,19 @@ def ccu_all_reduce(
                     ctx.tensor_ptr_and_token(output)
         except Exception as exc:
             local_err = str(exc) or type(exc).__name__
-            err_cls = (TypeError if isinstance(exc, TypeError) else
-                       (RuntimeError if isinstance(exc, RuntimeError) else ValueError))
+            err_cls = _err_cls_from_exc(exc)
 
     if dist.is_initialized() and callable(getattr(dist, "all_gather_object", None)):
         ar_plans: list[object] = [None] * w
         ar_err_entry = (err_cls.__name__, local_err) if local_err is not None else None
-        my_ar_plan = ("__ccu_all_reduce__", numel, str(input.dtype), ar_err_entry)
+        my_ar_plan = ("__ccu_all_reduce__", numel, ar_dtype_str, ar_err_entry)
         dist.all_gather_object(ar_plans, my_ar_plan, group=ctx.parent_group)
         if local_err is not None:
             raise err_cls(local_err)
         for peer_r, p_item in enumerate(ar_plans):
             if isinstance(p_item, tuple) and len(p_item) == 3 and p_item[0] == "__ccu_err__":
                 _, cls_name, msg = p_item
-                p_cls = (TypeError if cls_name == "TypeError" else
-                         (RuntimeError if cls_name == "RuntimeError" else ValueError))
+                p_cls = _err_cls_from_name(cls_name)
                 raise p_cls(f"Peer rank {peer_r} failed collective validation: {msg}")
         if any(p is not None for p in ar_plans):
             for peer_r, p_item in enumerate(ar_plans):
@@ -906,15 +1038,14 @@ def ccu_all_reduce(
                 if p_item[3] is not None:
                     p_ev = p_item[3]
                     if isinstance(p_ev, tuple) and len(p_ev) == 2:
-                        p_cls = (TypeError if p_ev[0] == "TypeError" else
-                                 (RuntimeError if p_ev[0] == "RuntimeError" else ValueError))
+                        p_cls = _err_cls_from_name(p_ev[0])
                         raise p_cls(f"Peer rank {peer_r} failed all_reduce validation: {p_ev[1]}")
                     raise ValueError(f"Peer rank {peer_r} failed all_reduce validation: {p_ev}")
             for peer_r, p_item in enumerate(ar_plans):
                 assert isinstance(p_item, tuple)
-                if (p_item[1], p_item[2]) != (numel, str(input.dtype)):
+                if (p_item[1], p_item[2]) != (numel, ar_dtype_str):
                     raise ValueError(f"ccu_all_reduce numel/dtype mismatch across ranks: rank {rank} has "
-                                     f"{(numel, str(input.dtype))}, peer rank {peer_r} has {(p_item[1], p_item[2])}")
+                                     f"{(numel, ar_dtype_str)}, peer rank {peer_r} has {(p_item[1], p_item[2])}")
     elif local_err is not None:
         raise err_cls(local_err)
 

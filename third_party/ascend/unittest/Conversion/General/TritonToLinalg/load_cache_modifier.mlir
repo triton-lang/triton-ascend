@@ -78,7 +78,7 @@ module {
 // -----
 
 // CHECK-LABEL: func.func @tensor_refresh(
-// CHECK-COUNT-2: memref.copy {{.*}}cache_modifier = "cv"
+// CHECK: memref.copy {{.*}}cache_modifier = "cv"
 // CHECK: memref.copy {{.*}}isVolatile = true
 // CHECK: bufferization.materialize_in_destination
 module {

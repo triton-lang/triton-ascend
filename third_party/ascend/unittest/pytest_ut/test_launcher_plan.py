@@ -145,6 +145,25 @@ def test_nested_descriptor_and_tuple_expansion():
         wrapped(*([None] * 9), (7, ), 5678)
 
 
+def test_nested_pointer_groups_preserve_following_arguments():
+    # Two decoding steps each pass nine buffers in a single nested argument.
+    group = ("*i32", ) * 9
+    tail = ("*i32", ) * 3 + ("i32", ) * 3 + ("constexpr", ) * 4
+    signature = dict(enumerate(((group, group), *tail)))
+    prefix = tuple(range(9))
+    steps = (tuple(range(10, 19)), tuple(range(20, 29)))
+    args = (30, 31, 32, 8192, 1, 0, 205, 4, 8, 64)
+    wrapped = launcher.wrap_handle_tensordesc(lambda *values: values, signature)
+    actual = wrapped(*prefix, steps, *args)
+    assert actual == prefix + steps[0] + steps[1] + args
+
+    # A folded batch size is indexed before expansion, after the stride.
+    plan = launcher.argument_types(signature, {(5, ): 1})
+    flat = group + group + tail[:4] + ("constexpr", ) + tail[5:]
+    assert plan == launcher.argument_types(dict(enumerate(flat)))
+    assert len(prefix) + len(plan) == len(actual) == 37
+
+
 def test_simple_signature_keeps_native_callable():
     native = object()
     assert launcher.wrap_handle_tensordesc(native, {0: "*fp32", 1: "i32"}) is native
